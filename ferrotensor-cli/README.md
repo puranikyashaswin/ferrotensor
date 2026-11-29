@@ -137,6 +137,34 @@ ferrotensor chat --model HuggingFaceTB/SmolLM2-135M
   dashboard, and `ferrotensor benchmark` prints how to run the kernel
   benchmarks.
 
+## LoRA variants: `--rslora` and `--lora-plus-ratio`
+
+Both are off by default, for `train` and `finetune` with `--train-modules
+lora`. `pretrain` has neither, and either flag with another
+`--train-modules` exits with 2.
+
+- `--rslora` scales the adapter by `alpha / sqrt(rank)` instead of
+  `alpha / rank` (rsLoRA, arXiv 2312.03732). The adapter file stores the
+  effective alpha, `--lora-alpha` times `sqrt(rank)`, in its `alpha`
+  metadata. Every reader (`merge`, `export-adapter`, `export-gguf`, `eval`,
+  `generate` and `chat`) takes `alpha / rank` from the file, so a merged
+  model holds `W + alpha / sqrt(rank) * (A B)^T` with no flag on the reader.
+  `export-adapter` writes that stored alpha as `lora_alpha` with
+  `use_rslora: false`, and PEFT computes the same scale. `--resume` builds
+  the adapter from the flags, so a file whose scale is the other one (trained
+  with `--rslora`, resumed without it, or the reverse) exits with 2 and names
+  the flag to pass. A file that differs by `--lora-alpha` or `--lora-rank`
+  only prints a warning.
+- `--lora-plus-ratio F` gives each `lora_B` matrix `F` times the learning
+  rate of `lora_A` (LoRA+, arXiv 2402.12354). A value that is not finite or
+  not above 0 exits with 2, and so does a run in which no `lora_B` matrix
+  trains. stderr shows `lora+:  N B matrices train at ...`. Only the
+  optimizer changes, so the adapter file has the usual layout. The ratio is
+  saved in `.state.json` (a state without it reads as 1), and `--resume`
+  with another ratio exits with 2 and names the saved one. The weight decay of `lora_B` uses the same scaled
+  rate, and the run takes the per-tensor AdamW step instead of the single
+  flat dispatch.
+
 ## Scripting: `--json` and exit codes
 
 `plan`, `finetune`, `train`, `eval`, `generate`, `chat`, `merge`,

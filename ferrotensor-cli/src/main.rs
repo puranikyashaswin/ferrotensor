@@ -21,6 +21,7 @@ mod classify;
 mod export_gguf;
 mod finetune;
 mod info;
+mod lora_variants;
 mod memory_report;
 mod merge;
 mod model_id;
@@ -403,7 +404,8 @@ struct TrainArgs {
     /// LoRA rank.
     #[arg(long, default_value_t = 8)]
     lora_rank: usize,
-    /// LoRA alpha (updates are scaled by alpha / rank).
+    /// LoRA alpha (updates are scaled by alpha / rank, or by alpha / sqrt(rank)
+    /// with --rslora).
     #[arg(long, default_value_t = 16.0)]
     lora_alpha: f32,
     /// Comma-separated projections that get LoRA adapters.
@@ -413,6 +415,16 @@ struct TrainArgs {
         default_value = "q_proj,k_proj,v_proj,o_proj"
     )]
     lora_targets: Vec<String>,
+    /// rsLoRA: scale the adapter by alpha / sqrt(rank) instead of alpha / rank.
+    /// The adapter file stores alpha * sqrt(rank), so merge, export, eval and
+    /// generate apply the same scale; a resume must pass the same flag.
+    #[arg(long)]
+    rslora: bool,
+    /// LoRA+: train each B matrix with this many times the learning rate of
+    /// the A matrices. Default off (1). Steps one tensor at a time, not in one
+    /// flat update; a resume must pass the same value.
+    #[arg(long, value_name = "RATIO")]
+    lora_plus_ratio: Option<f32>,
     /// What to train: lora, or base weights by group (all, attn, mlp, norm,
     /// lm_head, embed, layers.N, layers.A-B, or another name part such as
     /// q_proj). `all` is every base weight but the token embedding,
@@ -1735,6 +1747,11 @@ async fn train(mut args: TrainArgs) -> Result<TrainSummary> {
             "--batch-size, --grad-accum and --lora-rank must be positive",
         ));
     }
+    lora_variants::validate(
+        args.rslora,
+        args.lora_plus_ratio,
+        args.train_modules.eq_ignore_ascii_case("lora"),
+    )?;
     if args.world_size == 0 || args.rank >= args.world_size {
         return Err(unmet(format!(
             "--rank {} must be below --world-size {}",
@@ -1762,7 +1779,7 @@ async fn train(mut args: TrainArgs) -> Result<TrainSummary> {
     let lora_on = args.train_modules.eq_ignore_ascii_case("lora");
     let meta = LoraMetadata {
         rank: args.lora_rank,
-        alpha: args.lora_alpha,
+        alpha: lora_variants::stored_alpha(args.lora_alpha, args.lora_rank, args.rslora),
         target_modules: args.lora_targets.clone(),
         trained_modules: None,
     };
@@ -1850,13 +1867,50 @@ async fn train(mut args: TrainArgs) -> Result<TrainSummary> {
             );
         }
     }
-    let optimizer = pretrain::build_optimizer(
-        args.optimizer,
-        base.engine.clone(),
-        args.lr,
-        args.weight_decay,
-        &named_params,
-    )?;
+    let optimizer: Box<dyn ferrotensor_autograd::Optimizer> =
+        if let Some(ratio) = args.lora_plus_ratio {
+            // LoRA+ gives the B matrices their own rate, which only AdamW does.
+            if args.optimizer != pretrain::OptimizerKind::Adamw {
+                return Err(unmet(format!(
+                    "--lora-plus-ratio needs the adamw optimizer, not {}",
+                    args.optimizer.state_kind()
+                )));
+            }
+            let b_params: Vec<_> = named_params
+                .iter()
+                .filter(|(name, _)| lora_variants::is_lora_b(name))
+                .map(|(_, t)| t.clone())
+                .collect();
+            if b_params.is_empty() {
+                return Err(unmet(
+                "--lora-plus-ratio is set, but no lora_B matrix is among the parameters that train \
+                 (check --lora-targets)",
+            ));
+            }
+            let mut adamw = ferrotensor_autograd::AdamW::new(base.engine.clone(), args.lr);
+            adamw.weight_decay = args.weight_decay;
+            adamw.set_lr_scale(&b_params, ratio).map_err(unmet)?;
+            eprintln!(
+                "lora+:  {} B matrices train at {ratio} x the learning rate",
+                b_params.len()
+            );
+            Box::new(adamw)
+        } else {
+            pretrain::build_optimizer(
+                args.optimizer,
+                base.engine.clone(),
+                args.lr,
+                args.weight_decay,
+                &named_params,
+            )?
+        };
+    if args.rslora {
+        eprintln!(
+            "rslora: scale alpha / sqrt(rank) = {} (stored alpha {})",
+            lora_variants::file_scale(meta.alpha, meta.rank),
+            meta.alpha
+        );
+    }
     let scheduler = WarmupCosineScheduler::new(args.lr, args.lr * 0.1, warmup, total_steps);
     let mut trainer = Trainer::new(model, optimizer, base.ctx.clone(), base.engine.clone())
         .with_grad_accum_steps(micro_per_step)
@@ -1892,6 +1946,30 @@ async fn train(mut args: TrainArgs) -> Result<TrainSummary> {
         ensure_not_empty(&file, resume)?;
         check_resume_file(file.metadata.as_ref(), &args.train_modules)
             .map_err(|e| format!("{}: {e}", resume.display()))?;
+        if let Some(saved) = file.metadata.as_ref().filter(|m| m.rank > 0) {
+            if lora_on {
+                if let Some(message) = lora_variants::resume_scale_error(
+                    saved.alpha,
+                    saved.rank,
+                    args.lora_alpha,
+                    args.lora_rank,
+                    args.rslora,
+                ) {
+                    return Err(unmet(format!("{}: {message}", resume.display())));
+                }
+                let (was, now) = (
+                    lora_variants::file_scale(saved.alpha, saved.rank),
+                    lora_variants::file_scale(meta.alpha, meta.rank),
+                );
+                if (was - now).abs() > 1e-5 * was.abs().max(now.abs()) {
+                    eprintln!(
+                        "warning: {} was trained at scale {was}, this run uses {now} \
+                         (--lora-alpha or --lora-rank differ)",
+                        resume.display()
+                    );
+                }
+            }
+        }
         let n = restore_checkpoint(&base, &trainer.model, &file, resume)?;
         let resume_state = state_path_for(resume);
         if resume_state.is_file() {
@@ -1913,6 +1991,8 @@ async fn train(mut args: TrainArgs) -> Result<TrainSummary> {
                     )));
                 }
             }
+            lora_variants::check_resume_ratio(ckpt.training_state.lora_plus_ratio, args.lora_plus_ratio)
+                .map_err(|e| unmet(format!("{}: {e}", resume_state.display())))?;
             if let Some(mut opt) = ckpt.optimizer_state.clone() {
                 upgrade_optimizer_names(&mut opt, &named_params);
                 let _tag = base.ctx.memory().scope(MemoryCategory::OptimizerState);
@@ -2027,6 +2107,7 @@ async fn train(mut args: TrainArgs) -> Result<TrainSummary> {
             dataset_path: args.data.data.display().to_string(),
             seed: args.seed,
             q4_weights: q4_weights.clone(),
+            lora_plus_ratio: args.lora_plus_ratio.unwrap_or(1.0),
         };
         state.save(args.out.join("training_state.json"))?;
         TrainingCheckpoint {

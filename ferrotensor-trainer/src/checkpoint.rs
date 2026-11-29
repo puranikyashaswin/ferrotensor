@@ -347,6 +347,10 @@ pub struct TrainingState {
     /// `--q4-weights`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub q4_weights: Option<Q4Record>,
+    /// The LoRA+ ratio of the run (`--lora-plus-ratio`); 1 means none. A state
+    /// written before the field existed reads as 1.
+    #[serde(default = "default_lora_plus_ratio")]
+    pub lora_plus_ratio: f32,
 }
 
 /// Which frozen base weights a run stored at 4 bits, so it can be repeated.
@@ -364,6 +368,10 @@ pub struct Q4Record {
 
 fn default_task() -> String {
     "sft".to_string()
+}
+
+fn default_lora_plus_ratio() -> f32 {
+    1.0
 }
 
 impl TrainingState {
@@ -385,6 +393,7 @@ impl TrainingState {
             dataset_path: String::new(),
             seed: 0,
             q4_weights: None,
+            lora_plus_ratio: 1.0,
         }
     }
 

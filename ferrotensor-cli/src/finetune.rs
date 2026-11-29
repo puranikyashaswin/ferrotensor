@@ -157,6 +157,11 @@ pub fn run(args: FinetuneArgs, user_set: UserSet) -> Result<()> {
             "finetune picks the memory settings itself; drop --lite or use train --lite",
         ));
     }
+    crate::lora_variants::validate(
+        train_args.rslora,
+        train_args.lora_plus_ratio,
+        train_args.train_modules.eq_ignore_ascii_case("lora"),
+    )?;
     let (precision, precision_source) =
         match (train_args.model.q4_weights, train_args.model.f32_weights) {
             (true, _) => (Precision::Q4, "user"),

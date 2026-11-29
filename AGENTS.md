@@ -125,7 +125,12 @@ id that is not in the Hugging Face cache or whose snapshot has no `config.json` 
 `hf download <id>`); a flag
 value out of range; a `--q4-modules` / `--q4-skip` selection that matches no
 weight; a dataset with no usable examples; no GPU adapter;
-`plan` or `finetune` finding no configuration that fits; `generate` with a
+`plan` or `finetune` finding no configuration that fits; `train` or
+`finetune` with a `--lora-plus-ratio` that is not finite and above 0, with
+`--rslora` or `--lora-plus-ratio` and a `--train-modules` other than `lora`,
+with `--lora-plus-ratio` when no `lora_B` matrix trains, or with `--resume`
+from an adapter trained with the other `--rslora` setting or from a state
+saved with another `--lora-plus-ratio`; `generate` with a
 prompt that encodes to no tokens or is longer than the model's context; `chat`
 refusing a tokenizer without ChatML tokens or a message longer than the
 model's context; and `merge`
@@ -148,6 +153,31 @@ the flags ask for, `--vocab-size` without `--tokenizer bpe`, and for `bpe` a
 corpus that is not UTF-8, and a `--resume` whose saved training state
 comes from the other `--optimizer`. clap's usage errors
 also exit with 2, with the usage text on stderr and nothing on stdout.
+
+## LoRA variants: rsLoRA and LoRA+
+
+Both are off by default and apply to `train` and `finetune` with
+`--train-modules lora`; `pretrain` has neither. Either flag with another
+`--train-modules` exits with 2.
+
+- `--rslora` scales the adapter by `alpha / sqrt(rank)` in place of
+  `alpha / rank` (arXiv 2312.03732). The file stores the effective alpha,
+  `--lora-alpha` times `sqrt(rank)`, so `merge`, `export-adapter`,
+  `export-gguf`, `eval`, `generate` and `chat` all read `alpha / rank` as
+  before and get the rsLoRA scale. `--resume` builds the adapter from the
+  flags, so a resume whose saved scale is the other one exits with 2 and
+  names the flag to pass: `--rslora` for an adapter trained with it, none
+  for one trained without. `export-adapter`
+  writes `lora_alpha` as that stored alpha with `use_rslora: false`, which
+  PEFT scales to the same value.
+- `--lora-plus-ratio F` trains each `lora_B` matrix at `F` times the
+  learning rate of `lora_A` (arXiv 2402.12354). `F` must be finite and above
+  0, else exit code 2, and so does a run in which no `lora_B` matrix trains.
+  It changes the optimizer only, so the adapter file is unchanged. The scale
+  also applies to the weight decay of `lora_B`, and a run that sets it uses
+  the per-tensor AdamW step. The ratio is saved in `.state.json` (a state
+  without it reads as 1), and a `--resume` with another ratio exits with 2
+  and names the saved one.
 
 ## Picking a model
 

@@ -298,6 +298,8 @@ fn train_args(args: &PretrainArgs, seq_len: usize) -> TrainArgs {
         lora_rank: 8,
         lora_alpha: 16.0,
         lora_targets: Vec::new(),
+        rslora: false,
+        lora_plus_ratio: None,
         train_modules: "full".to_string(),
         log_every: args.log_every,
         save_every: args.save_every,
