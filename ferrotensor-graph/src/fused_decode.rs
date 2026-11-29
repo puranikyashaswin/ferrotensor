@@ -65,6 +65,9 @@ pub(crate) struct DecodeSlot {
     /// stream in place. Set with the group; see
     /// [`Lfm2Model::set_decode_folds`](crate::Lfm2Model::set_decode_folds).
     residual_fold: Cell<bool>,
+    /// Whether the rotated keys and the values of a decode step go straight
+    /// into the KV cache from the split kernel. Set with the group.
+    kv_fold: Cell<bool>,
 }
 
 impl DecodeSlot {
@@ -73,9 +76,15 @@ impl DecodeSlot {
         self.residual_fold.get()
     }
 
+    /// Whether the split kernel may write the keys and values into the cache.
+    pub(crate) fn kv_fold(&self) -> bool {
+        self.kv_fold.get()
+    }
+
     /// Turns the folds on or off for this layer.
-    pub(crate) fn set_folds(&self, residual: bool) {
+    pub(crate) fn set_folds(&self, residual: bool, kv: bool) {
         self.residual_fold.set(residual);
+        self.kv_fold.set(kv);
     }
 
     /// The group, when the layer has one.
@@ -86,7 +95,7 @@ impl DecodeSlot {
     fn set(&self, group: Rc<DecodeGroup>) {
         *self.group.borrow_mut() = Some(group);
         *self.restored.borrow_mut() = None;
-        self.set_folds(true);
+        self.set_folds(true, true);
     }
 
     /// The weights of the group's projections as separate frozen tensors, or
@@ -509,6 +518,45 @@ impl Attention {
             return None;
         }
         Some([q, k, v])
+    }
+
+    /// [`decode_qkv`](Self::decode_qkv) that writes the rotated keys and the
+    /// values into rows `pos` onward of the cache `(key, value)` instead of
+    /// returning them, and returns only the rotated q. `None` when the cache
+    /// is not one the kernel writes or the kernel refuses the call, before
+    /// any work has been recorded.
+    pub(crate) fn decode_qkv_cached(
+        &self,
+        engine: &ComputeEngine,
+        group: &DecodeGroup,
+        x: &Tensor,
+        pos: usize,
+        (key, value): (&UnifiedTensor, &UnifiedTensor),
+    ) -> Option<UnifiedTensor> {
+        let ctx = &x.ctx;
+        let seq = x.data.shape[1];
+        let q_width = self.n_heads * self.head_dim;
+        let kv_width = self.num_kv_heads * self.head_dim;
+        if !engine.rope_qkv_cache_ready(ctx, (key, value), kv_width) {
+            return None;
+        }
+        let qkv = group.project(engine, &Tensor::reshape_2d(x));
+        let q = UnifiedTensor::empty(ctx, &[1, seq, q_width]);
+        let split = QkvSplit {
+            head_dim: self.head_dim,
+            q_width,
+            kv_width,
+            rows: seq,
+            pos,
+            theta: self.rope_theta,
+            inv_freq: self.rope_inv_freq.as_ref(),
+            bias: group.bias.as_ref().map(|b| &*b.data),
+        };
+        if let Err(e) = engine.rope_qkv_split_cached(ctx, &qkv.data, &split, &q, (key, value)) {
+            log::warn!("the fused q, k and v split with the cache write refused its input: {e}");
+            return None;
+        }
+        Some(q)
     }
 }
 

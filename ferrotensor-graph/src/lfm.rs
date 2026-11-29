@@ -1284,22 +1284,26 @@ impl Lfm2Model {
         Ok((qkv, gate_up))
     }
 
-    /// Turns the fold of the residual add into the output projections of the
-    /// fused decode path on or off in every layer that has a group (see
-    /// [`crate::fused_decode`]); it is on after
+    /// Turns the folds of the fused decode path on or off in every layer that
+    /// has a group (see [`crate::fused_decode`]); both are on after
     /// [`enable_fused_decode`](Self::enable_fused_decode).
     ///
-    /// On, the output projections of a decode step (attention `o_proj`,
-    /// feed-forward `down_proj`) add their product into the hidden state in
-    /// place, which removes the `add` of each residual. Off, the step runs the
+    /// `residual` is the first fold. On, the output projections of a decode
+    /// step (attention `o_proj`, feed-forward `down_proj`) add their product
+    /// into the hidden state in place, which removes the `add` of each
+    /// residual. Off, the step runs the
     /// kernels it ran before, which is what `--profile` asks for and what a
     /// test compares against. A layer without a group is unaffected.
-    pub fn set_decode_folds(&self, residual: bool) {
+    ///
+    /// `kv` is the second fold: the split kernel writes the rotated keys and
+    /// the values into the KV cache, which removes the copy (f32 cache) or the
+    /// two packing dispatches (f16 cache) of each attention layer.
+    pub fn set_decode_folds(&self, residual: bool, kv: bool) {
         for layer in &self.layers {
             if let Lfm2LayerOp::Attention(attn) = &layer.op {
-                attn.fused.decode.set_folds(residual);
+                attn.fused.decode.set_folds(residual, kv);
             }
-            layer.mlp.fused.decode.set_folds(residual);
+            layer.mlp.fused.decode.set_folds(residual, kv);
         }
     }
 

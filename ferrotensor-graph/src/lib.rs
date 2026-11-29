@@ -657,7 +657,9 @@ impl Attention {
     /// The attention output of `x` (see [`attend_written`](Self::attend_written))
     /// through the fused decode group, or `None` when the layer has no group
     /// that can serve `x` or the split kernel refuses it. Nothing has been
-    /// written to the cache then.
+    /// written to the cache then. When the layer's key and value fold is on
+    /// and the cache is f32 or f16 of shape `[1, positions, kv_width]`, the
+    /// split kernel writes the cache and no copy or packing runs.
     pub(crate) fn decode_attention(
         &self,
         engine: &ComputeEngine,
@@ -666,6 +668,13 @@ impl Attention {
         (c, mask): (&KVCacheLayer, Option<&UnifiedTensor>),
     ) -> Option<Tensor> {
         let group = self.decode_group_for(x)?;
+        if self.fused.decode.kv_fold() {
+            // The split kernel writes the keys and values into the cache. A
+            // cache or device it cannot write falls through to the old write.
+            if let Some(q) = self.decode_qkv_cached(engine, &group, x, pos, (&c.key, &c.value)) {
+                return Some(self.attend_rows(engine, x, &q, (pos, c, mask)));
+            }
+        }
         let [q, k, v] = self.decode_qkv(engine, &group, x, pos)?;
         Some(self.attend_written(engine, x, [&q, &k, &v], (pos, c, mask)))
     }
