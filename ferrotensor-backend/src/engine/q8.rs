@@ -510,7 +510,9 @@ mod tests {
             u64::from(splits - 1) * u64::from(per) < 8192,
             "no empty split"
         );
-        // A CPU adapter's target of 8 never splits a grid of 4 or more.
-        assert_eq!(auto_split(8192, 128, 8), None);
+        // A CPU adapter's target of 8: a grid of 8 groups keeps the single
+        // pass, a grid of 4 splits in 2 (32 steps of 256, 16 per split).
+        assert_eq!(auto_split(8192, 256, 8), None);
+        assert_eq!(auto_split(8192, 128, 8), Some((2, 4096)));
     }
 }

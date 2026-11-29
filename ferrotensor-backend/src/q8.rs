@@ -327,7 +327,7 @@ mod tests {
     /// The f16 scale of block `b`, read straight from the layout.
     fn scale_at(words: &[u32], k: usize, n: usize, b: usize) -> f64 {
         let word = words[code_words(k, n) + b / 2];
-        let bits = if b % 2 == 0 {
+        let bits = if b.is_multiple_of(2) {
             word & 0xffff
         } else {
             word >> 16
