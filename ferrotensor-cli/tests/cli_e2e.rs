@@ -1603,3 +1603,359 @@ fn chat_refuses_a_tokenizer_without_chatml_tokens() {
     assert!(stderr.contains("ChatML models only"), "stderr: {stderr}");
     assert!(stderr.contains("generate --raw"), "stderr: {stderr}");
 }
+
+// ---------------------------------------------------------------------------
+// serve
+
+/// A running `ferrotensor serve` on a free port, killed when dropped.
+struct Server {
+    child: std::process::Child,
+    /// Where to connect: the loopback address and the port it listens on.
+    addr: String,
+    /// What the server printed to stderr before it listened.
+    log: String,
+}
+
+impl Server {
+    /// Starts `serve` on the tiny model with greedy sampling and an f32 KV
+    /// cache, as the `chat` runs it is compared with.
+    fn start(model: &Path, extra: &[&str]) -> Self {
+        let mut child = Command::new(env!("CARGO_BIN_EXE_ferrotensor"))
+            .args(["serve", "--model", s(model), "--port", "0"])
+            .args([
+                "--temperature",
+                "0",
+                "--f32-kv-cache",
+                "--max-new-tokens",
+                "4",
+            ])
+            .args(extra)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("run the ferrotensor binary");
+        let stderr = child.stderr.take().expect("piped stderr");
+        let (sender, receiver) = std::sync::mpsc::channel::<Result<(String, String), String>>();
+        std::thread::spawn(move || {
+            use std::io::BufRead as _;
+            let mut log = String::new();
+            let mut sent = false;
+            for line in std::io::BufReader::new(stderr).lines() {
+                let Ok(line) = line else { break };
+                if !sent {
+                    if let Some(addr) = line.strip_prefix("listening on http://") {
+                        sent = true;
+                        if sender.send(Ok((addr.to_owned(), log.clone()))).is_err() {
+                            return;
+                        }
+                    }
+                    log.push_str(&line);
+                    log.push('\n');
+                }
+                // After it listens, the lines are read and dropped so that a
+                // full pipe never blocks the server.
+            }
+            if !sent && sender.send(Err(log)).is_err() {
+                // Nobody waits any more: the test ended first.
+                eprintln!("the server log has no reader");
+            }
+        });
+        let listening = receiver
+            .recv_timeout(std::time::Duration::from_secs(300))
+            .expect("the server printed neither `listening` nor ended");
+        let (addr, log) = listening.unwrap_or_else(|log| panic!("the server ended: {log}"));
+        let port = addr.rsplit(':').next().expect("a port").to_owned();
+        Self {
+            child,
+            addr: format!("127.0.0.1:{port}"),
+            log,
+        }
+    }
+}
+
+impl Drop for Server {
+    fn drop(&mut self) {
+        if let Err(e) = self.child.kill() {
+            eprintln!("cannot stop the server: {e}");
+        }
+        if let Err(e) = self.child.wait() {
+            eprintln!("cannot wait for the server: {e}");
+        }
+    }
+}
+
+/// Sends one HTTP request and reads the reply to the end of the connection;
+/// returns the status code and the body.
+fn http(addr: &str, request: &str) -> (u16, String) {
+    use std::io::Read as _;
+    let mut stream = std::net::TcpStream::connect(addr).expect("connect to the server");
+    stream
+        .set_read_timeout(Some(std::time::Duration::from_secs(120)))
+        .expect("set a read timeout");
+    stream
+        .write_all(request.as_bytes())
+        .expect("send the request");
+    let mut bytes = Vec::new();
+    stream.read_to_end(&mut bytes).expect("read the reply");
+    let reply = String::from_utf8(bytes).expect("a UTF-8 reply");
+    let (head, body) = reply.split_once("\r\n\r\n").expect("a response head");
+    let status = head
+        .split(' ')
+        .nth(1)
+        .expect("a status")
+        .parse()
+        .expect("a status number");
+    (status, body.to_owned())
+}
+
+fn http_get(addr: &str, path: &str) -> (u16, String) {
+    http(addr, &format!("GET {path} HTTP/1.1\r\nHost: x\r\n\r\n"))
+}
+
+fn http_post(addr: &str, path: &str, body: &str) -> (u16, String) {
+    let request = format!(
+        "POST {path} HTTP/1.1\r\nHost: x\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+        body.len()
+    );
+    http(addr, &request)
+}
+
+/// A chat completions body for `messages` (role and text pairs).
+fn chat_body(messages: &[(&str, &str)], extra: serde_json::Value) -> String {
+    let messages: Vec<serde_json::Value> = messages
+        .iter()
+        .map(|(role, content)| serde_json::json!({"role": role, "content": content}))
+        .collect();
+    let mut body = serde_json::json!({"messages": messages, "max_tokens": 4});
+    for (key, value) in extra.as_object().expect("extra fields are an object") {
+        body[key] = value.clone();
+    }
+    body.to_string()
+}
+
+fn json_body(body: &str) -> serde_json::Value {
+    serde_json::from_str(body).unwrap_or_else(|e| panic!("not JSON ({e}): {body}"))
+}
+
+/// The events of a stream: the JSON of each `data:` line, without the final
+/// `[DONE]`, which must be the last line.
+fn stream_events(body: &str) -> Vec<serde_json::Value> {
+    assert!(body.ends_with("data: [DONE]\n\n"), "no [DONE]: {body}");
+    body.split("\n\n")
+        .filter(|event| !event.is_empty() && *event != "data: [DONE]")
+        .map(|event| json_body(event.strip_prefix("data: ").expect("a data line")))
+        .collect()
+}
+
+/// The text of a stream and the finish reason of its last choice chunk.
+fn stream_text_and_reason(body: &str) -> (String, String) {
+    let events = stream_events(body);
+    let first = &events[0]["choices"][0]["delta"];
+    assert_eq!(first["role"], "assistant", "first chunk: {first}");
+    let mut text = String::new();
+    let mut reason = None;
+    for event in &events {
+        assert_eq!(event["object"], "chat.completion.chunk");
+        if let Some(piece) = event["choices"][0]["delta"]["content"].as_str() {
+            text.push_str(piece);
+        }
+        if let Some(r) = event["choices"][0]["finish_reason"].as_str() {
+            reason = Some(r.to_owned());
+        }
+    }
+    (text, reason.expect("a chunk with a finish reason"))
+}
+
+#[test]
+#[ignore = "needs a GPU"]
+fn serve_matches_chat_greedy_output_streamed_and_not() {
+    let model = chatml_model_dir("serve-model");
+    let flags = ["--json", "--temperature", "0", "--f32-kv-cache"];
+    let mut chat_flags = flags.to_vec();
+    chat_flags.extend(["--system", "be brief"]);
+    let run = chat(model.path(), &chat_flags, "w5 w6\nw7\n");
+    assert_success(&run);
+    let replies: Vec<serde_json::Value> = text(&run.stdout).lines().map(json_body).collect();
+    assert_eq!(replies.len(), 2);
+    let reply = |i: usize| replies[i]["reply"].as_str().expect("a reply").to_owned();
+    let (reply1, reply2) = (reply(0), reply(1));
+
+    let server = Server::start(model.path(), &[]);
+    let addr = server.addr.as_str();
+    let path = "/v1/chat/completions";
+    let first = [("system", "be brief"), ("user", "w5 w6")];
+    let second = [
+        ("system", "be brief"),
+        ("user", "w5 w6"),
+        ("assistant", reply1.as_str()),
+        ("user", "w7"),
+    ];
+
+    // The one model, and the health check.
+    let (status, body) = http_get(addr, "/v1/models");
+    assert_eq!(status, 200, "{body}");
+    let models = json_body(&body);
+    let dir_name = model.path().file_name().expect("a directory name");
+    assert_eq!(models["object"], "list");
+    assert_eq!(models["data"].as_array().expect("data").len(), 1);
+    let dir_name = dir_name.to_string_lossy();
+    assert_eq!(models["data"][0]["id"], &*dir_name);
+    assert_eq!(models["data"][0]["object"], "model");
+    let (status, body) = http_get(addr, "/health");
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(json_body(&body)["status"], "ok");
+
+    // Not streamed: the first turn, then the second on the kept cache.
+    let (status, body) = http_post(addr, path, &chat_body(&first, serde_json::json!({})));
+    assert_eq!(status, 200, "{body}");
+    let completion = json_body(&body);
+    assert_eq!(completion["object"], "chat.completion");
+    assert_eq!(completion["choices"][0]["message"]["role"], "assistant");
+    assert_eq!(
+        completion["choices"][0]["message"]["content"],
+        reply1.as_str()
+    );
+    assert_eq!(
+        completion["usage"]["prompt_tokens"],
+        replies[0]["prompt_tokens"]
+    );
+    assert_eq!(
+        completion["usage"]["completion_tokens"],
+        replies[0]["new_tokens"]
+    );
+    let new_tokens = replies[0]["new_tokens"].as_u64().expect("new_tokens");
+    let reason = if new_tokens < 4 { "stop" } else { "length" };
+    assert_eq!(completion["choices"][0]["finish_reason"], reason);
+    let (status, body) = http_post(addr, path, &chat_body(&second, serde_json::json!({})));
+    assert_eq!(status, 200, "{body}");
+    let completion = json_body(&body);
+    assert_eq!(
+        completion["choices"][0]["message"]["content"],
+        reply2.as_str()
+    );
+    assert_eq!(
+        completion["usage"]["prompt_tokens"],
+        replies[1]["prompt_tokens"]
+    );
+
+    // Streamed: the same second turn.
+    let stream = serde_json::json!({"stream": true, "stream_options": {"include_usage": true}});
+    let (status, body) = http_post(addr, path, &chat_body(&second, stream));
+    assert_eq!(status, 200, "{body}");
+    let (streamed, reason) = stream_text_and_reason(&body);
+    assert_eq!(streamed, reply2);
+    let new_tokens = replies[1]["new_tokens"].as_u64().expect("new_tokens");
+    assert_eq!(reason, if new_tokens < 4 { "stop" } else { "length" });
+    let events = stream_events(&body);
+    let usage = events.last().expect("events");
+    assert_eq!(usage["choices"], serde_json::json!([]));
+    assert_eq!(usage["usage"]["prompt_tokens"], replies[1]["prompt_tokens"]);
+
+    // A stop string ends the reply early, streamed or not.
+    let (messages, full): (&[(&str, &str)], &str) = if reply2.split_whitespace().next().is_some() {
+        (&second[..], reply2.as_str())
+    } else {
+        (&first[..], reply1.as_str())
+    };
+    let stop = full
+        .split_whitespace()
+        .next_back()
+        .expect("a reply with a word");
+    let want = &full[..full.find(stop).expect("the stop is in the reply")];
+    let extra = serde_json::json!({"stop": [stop]});
+    let (status, body) = http_post(addr, path, &chat_body(messages, extra.clone()));
+    assert_eq!(status, 200, "{body}");
+    let stopped = json_body(&body);
+    assert_eq!(stopped["choices"][0]["message"]["content"], want);
+    assert_eq!(stopped["choices"][0]["finish_reason"], "stop");
+    let mut streaming = extra;
+    streaming["stream"] = serde_json::json!(true);
+    let (status, body) = http_post(addr, path, &chat_body(messages, streaming));
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(
+        stream_text_and_reason(&body),
+        (want.to_owned(), "stop".to_owned())
+    );
+
+    // The server still answers after a stopped reply.
+    let (status, body) = http_post(addr, path, &chat_body(&second, serde_json::json!({})));
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(
+        json_body(&body)["choices"][0]["message"]["content"],
+        reply2.as_str()
+    );
+
+    // Errors are OpenAI-style.
+    let (status, body) = http_get(addr, "/nope");
+    assert_eq!(status, 404, "{body}");
+    assert_eq!(json_body(&body)["error"]["type"], "not_found_error");
+    let (status, body) = http_post(addr, path, r#"{"messages":[]}"#);
+    assert_eq!(status, 400, "{body}");
+    let error = json_body(&body);
+    assert_eq!(error["error"]["type"], "invalid_request_error");
+    assert!(error["error"]["message"].is_string());
+    let (status, _) = http_post(addr, path, "not json");
+    assert_eq!(status, 400);
+    let (status, _) = http_get(addr, path);
+    assert_eq!(status, 405);
+    assert!(
+        !server.log.contains("no authentication"),
+        "the loopback default warns: {}",
+        server.log
+    );
+}
+
+#[test]
+#[ignore = "needs a GPU"]
+fn serve_warns_when_it_listens_beyond_the_loopback_address() {
+    let model = chatml_model_dir("serve-warn");
+    let server = Server::start(model.path(), &["--host", "0.0.0.0"]);
+    assert!(
+        server.log.contains("no authentication"),
+        "log: {}",
+        server.log
+    );
+    let (status, _) = http_get(&server.addr, "/health");
+    assert_eq!(status, 200);
+}
+
+#[test]
+#[ignore = "needs a GPU"]
+fn serve_refuses_a_tokenizer_without_chatml_tokens() {
+    let model = model_dir("serve-no-chatml");
+    let run = ferrotensor(&["serve", "--model", s(model.path()), "--port", "0"]);
+    let stderr = text(&run.stderr);
+    assert_eq!(run.status.code(), Some(2), "stderr: {stderr}");
+    assert!(stderr.contains("ChatML models only"), "stderr: {stderr}");
+}
+
+#[test]
+fn serve_with_a_port_in_use_exits_with_2_before_it_loads_the_model() {
+    let taken = std::net::TcpListener::bind("127.0.0.1:0").expect("bind a port");
+    let port = taken
+        .local_addr()
+        .expect("the bound address")
+        .port()
+        .to_string();
+    let tmp = common::TempDir::new("serve-port");
+    let missing = tmp.path().join("does-not-exist");
+    let run = ferrotensor(&["serve", "--model", s(&missing), "--port", &port]);
+    let stderr = text(&run.stderr);
+    assert_eq!(run.status.code(), Some(2), "stderr: {stderr}");
+    assert!(
+        stderr.contains("cannot listen on 127.0.0.1"),
+        "stderr: {stderr}"
+    );
+    assert!(stderr.contains(&port), "stderr: {stderr}");
+}
+
+#[test]
+fn serve_on_a_missing_model_exits_with_2() {
+    let tmp = common::TempDir::new("serve-missing");
+    let missing = tmp.path().join("does-not-exist");
+    let run = ferrotensor(&["serve", "--model", s(&missing), "--port", "0"]);
+    let stderr = text(&run.stderr);
+    assert_eq!(run.status.code(), Some(2), "stderr: {stderr}");
+    assert!(stderr.contains("does not exist"), "stderr: {stderr}");
+}
