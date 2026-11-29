@@ -88,6 +88,11 @@ pub(crate) fn build_optimizer(
                 ));
             }
             optimizer.set_weight_decay(weight_decay);
+            let matrices = optimizer.matrix_count();
+            eprintln!(
+                "optimizer: muon on {matrices} projection matrices, adamw on {} other tensors",
+                params.len() - matrices
+            );
             Ok(Box::new(optimizer))
         }
     }

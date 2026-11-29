@@ -191,6 +191,25 @@ fn json_error(out: &Output) -> String {
 }
 
 #[test]
+fn an_unknown_optimizer_exits_with_2() {
+    let run = ferrotensor(&[
+        "pretrain",
+        "--data",
+        "corpus.txt",
+        "--out",
+        "model",
+        "--optimizer",
+        "sgd",
+    ]);
+    assert_eq!(run.status.code(), Some(2), "{}", text(&run.stderr));
+    let stderr = text(&run.stderr);
+    assert!(
+        stderr.contains("adamw") && stderr.contains("muon"),
+        "{stderr}"
+    );
+}
+
+#[test]
 #[ignore = "needs a GPU"]
 fn pretrain_learns_a_repeated_sentence_and_the_directory_reloads() {
     let dir = common::TempDir::new("pretrain-overfit");
@@ -219,6 +238,7 @@ fn pretrain_learns_a_repeated_sentence_and_the_directory_reloads() {
     );
     assert_eq!(summary["vocab_size"], 259);
     assert_eq!(summary["tokenizer"], "byte");
+    assert_eq!(summary["optimizer"], "adamw");
     assert_eq!(summary["steps"], 150);
     let first = summary["first_loss"].as_f64().expect("first loss");
     let last = summary["final_loss"].as_f64().expect("final loss");
@@ -479,4 +499,87 @@ fn resume_at_the_saved_step_exports_an_interrupted_run() {
         (exported - in_training_layout).abs() < 1e-5,
         "exported {exported}, trained {in_training_layout}"
     );
+}
+
+/// Muon trains the tiny model on the repeated sentence: the loss falls well
+/// below its first logged value, the summary names the optimizer, and the
+/// run says how it split the weights.
+#[test]
+#[ignore = "needs a GPU"]
+fn pretrain_with_muon_lowers_the_loss() {
+    let dir = common::TempDir::new("pretrain-muon");
+    let corpus = dir.path().join("corpus.txt");
+    std::fs::write(&corpus, SENTENCE.repeat(100)).expect("write corpus");
+    let model = dir.path().join("model");
+    let run = pretrain(
+        &corpus,
+        &model,
+        &[
+            "--optimizer",
+            "muon",
+            "--max-steps",
+            "150",
+            "--warmup-steps",
+            "20",
+            "--lr",
+            "3e-3",
+            "--log-every",
+            "10",
+        ],
+    );
+    let stderr = text(&run.stderr);
+    let summary = json_of(&run);
+    assert_eq!(summary["optimizer"], "muon");
+    // Per block the four attention and three MLP projections are matrices:
+    // 2 blocks give 14. The embedding, the output head, two norms per block
+    // and the final norm stay with AdamW: 7 tensors.
+    assert!(
+        stderr.contains("optimizer: muon on 14 projection matrices, adamw on 7 other tensors"),
+        "{stderr}"
+    );
+    let first = summary["first_loss"].as_f64().expect("first loss");
+    let last = summary["final_loss"].as_f64().expect("final loss");
+    eprintln!("muon loss: first logged {first:.4}, final {last:.4}");
+    // The first logged loss is the mean of the first 10 steps. Guessing over
+    // 259 tokens costs ln 259 = 5.56, so it starts above 1. The bound is
+    // half of the first logged value; it fails an optimizer that does not
+    // learn the sentence.
+    assert!(first > 1.0, "first logged loss {first}");
+    assert!(last < 0.5 * first, "first {first}, final {last}");
+}
+
+/// A resume needs the optimizer of the first run: the state of the other
+/// one is refused with exit code 2, and the same one continues the run.
+#[test]
+#[ignore = "needs a GPU"]
+fn resume_needs_the_same_optimizer() {
+    let dir = common::TempDir::new("pretrain-muon-resume");
+    let corpus = dir.path().join("corpus.txt");
+    std::fs::write(&corpus, SENTENCE.repeat(20)).expect("write corpus");
+    let model = dir.path().join("model");
+    let first = json_of(&pretrain(
+        &corpus,
+        &model,
+        &["--optimizer", "muon", "--max-steps", "2"],
+    ));
+    assert_eq!(first["steps"], 2);
+
+    let wrong = pretrain(&corpus, &model, &["--max-steps", "4", "--resume"]);
+    assert_eq!(wrong.status.code(), Some(2), "{}", text(&wrong.stderr));
+    let error = json_error(&wrong);
+    assert!(
+        error.contains("holds the state of muon") && error.contains("--optimizer adamw"),
+        "{error}"
+    );
+
+    let resumed = pretrain(
+        &corpus,
+        &model,
+        &["--optimizer", "muon", "--max-steps", "4", "--resume"],
+    );
+    let stderr = text(&resumed.stderr);
+    let summary = json_of(&resumed);
+    assert_eq!(summary["steps"], 4);
+    assert_eq!(summary["optimizer"], "muon");
+    assert!(stderr.contains("continuing at step 2"), "{stderr}");
 }
