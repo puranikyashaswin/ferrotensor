@@ -740,15 +740,74 @@ impl Lfm2Model {
 
         // 1. Embedding
         // Note: Generic Embedding.forward usually handles this, manual here for LFM specific
-        let mut x = self.embed(engine, &ctx, &[input_ids], pos);
+        let x = self.embed(engine, &ctx, &[input_ids], pos);
 
         // 2. Layers
+        self.run_blocks(engine, x, pos, cache, mask, dropout_seed)
+    }
+
+    /// Every block, from the embedding output `x` whose first position is `pos`.
+    fn run_blocks(
+        &self,
+        engine: &ComputeEngine,
+        mut x: Tensor,
+        pos: usize,
+        cache: Option<&mut crate::KVCache>,
+        mask: Option<&UnifiedTensor>,
+        dropout_seed: Option<u64>,
+    ) -> Tensor {
         for (i, layer) in self.layers.iter().enumerate() {
             let layer_cache = cache.as_ref().map(|c| &c.layers[i]);
             let seed = dropout_seed.map(|s| crate::dropout::layer_seed(s, i));
             x = self.run_block(layer, engine, &x, pos, layer_cache, mask, seed);
         }
         x
+    }
+
+    /// Whether [`forward_token_buffer`](Self::forward_token_buffer) can run
+    /// here: the embedding table is f32 or f16 and this device can gather
+    /// from it (an f16 table needs a kernel that is compiled on the first
+    /// call), and the model has no learned position embeddings (GPT-2), whose
+    /// rows the host would have to look up.
+    pub fn supports_token_buffer(&self, engine: &ComputeEngine) -> bool {
+        self.embed_positions.is_none()
+            && self.embed_tokens.data.shape.len() == 2
+            && engine.embedding_gather_ready(&self.embed_tokens.ctx, self.embed_tokens.data.dtype)
+    }
+
+    /// The logits `[1, vocab]` of the one token whose id is the first `u32` of
+    /// `token`, a GPU buffer such as the output of
+    /// [`argmax_rows`](ComputeEngine::argmax_rows), at position `pos`. The row
+    /// of the embedding table is gathered on the GPU, so the id never reaches
+    /// the host and the pass can be recorded before the step that produced
+    /// the id has finished. The values equal those of
+    /// [`forward_last_row`](Self::forward_last_row) with that id.
+    ///
+    /// # Errors
+    /// When the gather cannot run: see
+    /// [`supports_token_buffer`](Self::supports_token_buffer).
+    pub fn forward_token_buffer(
+        &self,
+        engine: &ComputeEngine,
+        token: &UnifiedTensor,
+        pos: usize,
+        cache: Option<&mut crate::KVCache>,
+    ) -> Result<Tensor, String> {
+        if self.embed_positions.is_some() || self.embed_tokens.data.shape.len() != 2 {
+            return Err("this model cannot take its token id from a GPU buffer".to_string());
+        }
+        let ctx = self.embed_tokens.ctx.clone();
+        let hidden = self.embed_tokens.data.shape[1];
+        let gathered = UnifiedTensor::empty(&ctx, &[1, 1, hidden]);
+        engine.embedding_gather_table(&ctx, &self.embed_tokens.data, token, &gathered)?;
+        let mut x = Tensor::frozen(ctx, gathered);
+        if let Some(norm) = &self.embedding_norm {
+            x = norm.forward(engine, &x);
+        }
+        let x = self.run_blocks(engine, x, pos, cache, None, None);
+        Ok(self
+            .lm_head
+            .forward(engine, &self.norm_f.forward(engine, &x)))
     }
 
     /// Logits `[head_rows.len(), vocab]` of the positions `head_rows` of the
