@@ -444,6 +444,11 @@ impl ComputeEngine {
                     );
                 }
             }
+            MatmulPath::DecodeMatvecWide { .. } | MatmulPath::DecodeMatvecNk => {
+                return Err(
+                    "matmul_with_path: the wide and [N, K] decode matvecs read f32 or f16 b".into(),
+                );
+            }
         }
         Ok(None)
     }

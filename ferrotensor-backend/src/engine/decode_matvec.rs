@@ -133,14 +133,16 @@ const TEMPLATE: &str = include_str!("../shaders/matvec_decode.wgsl");
 
 const SPLIT_TEMPLATE: &str = include_str!("../shaders/matvec_decode_split.wgsl");
 
-const ROW_F32: &str = "\
+/// The row loader of f32 weights, shared with the wide kernel.
+pub(super) const ROW_F32: &str = "\
 // Columns 8 * c .. 8 * c + 8 of row k of w: two 16-byte loads.
 fn mvd_row(k: u32, n8: u32, c: u32) -> MvdRow {
     let i = (k * n8 + c) * 2u;
     return MvdRow(mvd_w[i], mvd_w[i + 1u]);
 }";
 
-const ROW_F16: &str = "\
+/// The row loader of f16 weights, shared with the wide kernel.
+pub(super) const ROW_F16: &str = "\
 // Columns 8 * c .. 8 * c + 8 of row k of w: one 16-byte load of 8 f16.
 fn mvd_row(k: u32, n8: u32, c: u32) -> MvdRow {
     let v = mvd_w[k * n8 + c];
