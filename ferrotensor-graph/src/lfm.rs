@@ -463,12 +463,11 @@ impl Lfm2Model {
             &mut self.norm_f.weight,
             &mut self.lm_head.weight,
         ];
-        weights.extend(self.embedding_norm.iter_mut().map(|n| &mut n.weight));
-        weights.extend(
-            self.embedding_norm
-                .iter_mut()
-                .flat_map(|n| n.bias.iter_mut()),
-        );
+        // One borrow of the norm gives both its weight and its bias.
+        if let Some(norm) = &mut self.embedding_norm {
+            weights.push(&mut norm.weight);
+            weights.extend(norm.bias.iter_mut());
+        }
         weights.extend(self.norm_f.bias.iter_mut());
         weights.extend(self.embed_positions.iter_mut());
         weights.extend(self.lm_head.bias.iter_mut());
@@ -480,14 +479,16 @@ impl Lfm2Model {
                 &mut mlp.up_proj.weight,
                 &mut mlp.down_proj.weight,
             ]);
-            weights.extend(mlp.gate_proj.iter_mut().map(|g| &mut g.weight));
             let mut biases = vec![
                 &mut layer.operator_norm.bias,
                 &mut layer.ffn_norm.bias,
                 &mut mlp.up_proj.bias,
                 &mut mlp.down_proj.bias,
             ];
-            biases.extend(mlp.gate_proj.iter_mut().map(|g| &mut g.bias));
+            if let Some(gate) = &mut mlp.gate_proj {
+                weights.push(&mut gate.weight);
+                biases.push(&mut gate.bias);
+            }
             match &mut layer.op {
                 Lfm2LayerOp::Attention(a) => {
                     weights.extend([

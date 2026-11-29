@@ -996,7 +996,11 @@ fn export_adapter(args: ExportAdapterArgs) -> Result<()> {
 // ---------------------------------------------------------------------------
 // Data
 
-fn load_dataset(args: &DataArgs, tokenizer: &Tokenizer) -> Result<TextDataset> {
+fn load_dataset(
+    args: &DataArgs,
+    tokenizer: &Tokenizer,
+    config: &Lfm2Config,
+) -> Result<TextDataset> {
     let path = &args.data;
     if !path.is_file() {
         return Err(unmet(format!(
@@ -1007,6 +1011,10 @@ fn load_dataset(args: &DataArgs, tokenizer: &Tokenizer) -> Result<TextDataset> {
     if args.seq_len < 2 {
         return Err(unmet("--seq-len must be at least 2"));
     }
+    // A model with learned positions (GPT-2) cannot run past its table.
+    family_spec(config)
+        .and_then(|spec| spec.check_positions(config, args.seq_len, "--seq-len"))
+        .map_err(|e| unmet(e.to_string()))?;
     let ext = path
         .extension()
         .and_then(|e| e.to_str())
@@ -1169,7 +1177,7 @@ async fn evaluate(
 
 async fn eval(args: EvalArgs) -> Result<()> {
     let base = load_base(&args.model, KernelTiming::Off).await?;
-    let ds = load_dataset(&args.data, &base.tokenizer)?;
+    let ds = load_dataset(&args.data, &base.tokenizer, &base.config)?;
     let meta = args.lora.as_deref().map(adapter_metadata).transpose()?;
     let model = build_model(&base, meta.as_ref(), false)?;
     if let Some(path) = &args.lora {
@@ -1694,13 +1702,13 @@ async fn train(mut args: TrainArgs) -> Result<TrainSummary> {
     let is_root = args.rank == 0;
 
     let base = load_base(&args.model, profile_report::kernel_timing(args.profile)).await?;
-    let mut dataset = load_dataset(&args.data, &base.tokenizer)?;
+    let mut dataset = load_dataset(&args.data, &base.tokenizer, &base.config)?;
     let eval_ds = match &args.eval_data {
         Some(path) => {
             let mut eval_args = args.data.clone();
             eval_args.data = path.clone();
             eval_args.max_samples = Some(args.eval_samples);
-            Some(load_dataset(&eval_args, &base.tokenizer)?)
+            Some(load_dataset(&eval_args, &base.tokenizer, &base.config)?)
         }
         None => None,
     };

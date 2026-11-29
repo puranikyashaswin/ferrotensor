@@ -248,6 +248,36 @@ impl FamilySpec {
     pub fn has_window(&self) -> bool {
         self.windows.iter().any(Option::is_some)
     }
+
+    /// How many positions the model can run when it has a learned position
+    /// table (GPT-2: `n_positions`); `None` for a family that rotates q and k
+    /// with RoPE, which has no hard limit.
+    pub fn position_limit(&self, config: &Lfm2Config) -> Option<usize> {
+        (self.positions == Positions::Learned)
+            .then_some(config.max_position_embeddings)
+            .flatten()
+    }
+
+    /// Checks that `tokens` positions fit the learned position table, so that
+    /// a command refuses a too long `--seq-len` or prompt before it runs the
+    /// model (the forward pass has no error path). `what` names the flag or
+    /// the input.
+    ///
+    /// # Errors
+    /// A [`BuildError`] that names `what` and the limit.
+    pub fn check_positions(
+        &self,
+        config: &Lfm2Config,
+        tokens: usize,
+        what: &str,
+    ) -> Result<(), BuildError> {
+        match self.position_limit(config) {
+            Some(limit) if tokens > limit => Err(BuildError(format!(
+                "{what} {tokens} is longer than the {limit} learned position embeddings of the model (n_positions)"
+            ))),
+            _ => Ok(()),
+        }
+    }
 }
 
 /// The window of each layer, as `transformers` 5.20.2 decides it, for the
@@ -1145,6 +1175,32 @@ mod tests {
         assert!(!spec.has_window());
         assert_eq!(spec.layer(0), Ok(LayerKind::Attention));
         assert_eq!(spec.layer(11), Ok(LayerKind::Attention));
+    }
+
+    #[test]
+    fn a_sequence_longer_than_the_position_table_is_refused() {
+        let gpt2_config = config(gpt2_config());
+        let gpt2 = family_spec(&gpt2_config).expect("spec");
+        assert_eq!(gpt2.position_limit(&gpt2_config), Some(1024));
+        assert_eq!(
+            gpt2.check_positions(&gpt2_config, 1024, "--seq-len"),
+            Ok(())
+        );
+        assert_eq!(
+            gpt2.check_positions(&gpt2_config, 2048, "--seq-len"),
+            Err(BuildError(
+                "--seq-len 2048 is longer than the 1024 learned position embeddings of the model (n_positions)"
+                    .to_string()
+            ))
+        );
+        // RoPE has no limit, whatever max_position_embeddings says.
+        let llama_config = config(llama_config());
+        let llama = family_spec(&llama_config).expect("spec");
+        assert_eq!(llama.position_limit(&llama_config), None);
+        assert_eq!(
+            llama.check_positions(&llama_config, 1 << 20, "--seq-len"),
+            Ok(())
+        );
     }
 
     #[test]
