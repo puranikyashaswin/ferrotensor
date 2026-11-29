@@ -958,7 +958,8 @@ fn fuse_decode_enabled(value: Option<&str>) -> bool {
 /// after the adapter is loaded: `train`, `finetune`, `merge`, `export-gguf`,
 /// `export-adapter` and `eval` keep the separate weights.
 fn fuse_for_decode(base: &Loaded, model: &mut Lfm2Model) -> Result<()> {
-    if !fuse_decode_enabled(std::env::var(FUSE_DECODE_ENV).ok().as_deref()) {
+    let value = std::env::var_os(FUSE_DECODE_ENV);
+    if !fuse_decode_enabled(value.as_deref().and_then(std::ffi::OsStr::to_str)) {
         return Ok(());
     }
     model
