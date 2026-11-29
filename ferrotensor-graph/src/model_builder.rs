@@ -385,9 +385,7 @@ impl<'a> Lfm2ModelBuilder<'a> {
                 // The rounding of `from_f32_as_f16`, so the host copy is the
                 // widened GPU table. A tied head made from it later rounds to
                 // the same f16 values, since rounding twice changes nothing.
-                for value in &mut data {
-                    *value = half::f16::from_f32(*value).to_f32();
-                }
+                UnifiedTensor::round_through_f16(&mut data);
                 table
             }
             _ => UnifiedTensor::new(&self.ctx, &data, &shape),

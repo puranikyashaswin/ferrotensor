@@ -317,6 +317,14 @@ impl UnifiedTensor {
         }
     }
 
+    /// Rounds each value to the nearest f16 and widens it back, the rounding
+    /// [`from_f32_as_f16`](Self::from_f32_as_f16) applies.
+    pub fn round_through_f16(data: &mut [f32]) {
+        for value in data {
+            *value = half::f16::from_f32(*value).to_f32();
+        }
+    }
+
     /// Uploads `data` rounded to f16, two values packed per 32-bit word
     /// (the first in the low half), as an [`DType::FP16`] tensor of `shape`.
     /// Half the memory of [`new`](Self::new); read it with the `*_f16b`
