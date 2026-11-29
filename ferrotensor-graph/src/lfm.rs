@@ -1213,6 +1213,37 @@ impl Lfm2Model {
         Ok((qkv, gate_up))
     }
 
+    /// Gives every eligible layer fused q, k and v and gate and up weights for
+    /// decoding (see [`crate::fused_decode`]) and returns how many groups of
+    /// each kind it built. A layer that does not qualify keeps its separate
+    /// weights.
+    ///
+    /// Each group keeps the only copy of its projections' weights and a copy
+    /// of their adapters, so call this once the adapters and the weights are
+    /// final, and only on a model that will not train, merge or export: those
+    /// need the separate weights, which this takes away.
+    ///
+    /// # Errors
+    ///
+    /// When building a group fails, such as a failed GPU readback.
+    pub fn enable_fused_decode(
+        &mut self,
+        engine: &ComputeEngine,
+    ) -> Result<(usize, usize), String> {
+        let ctx = self.embed_tokens.ctx.clone();
+        // The groups hold the frozen weights now, so the memory report counts
+        // them with the base weights.
+        let _tag = ctx.memory().scope(MemoryCategory::BaseWeights);
+        let (mut qkv, mut gate_up) = (0, 0);
+        for layer in &mut self.layers {
+            if let Lfm2LayerOp::Attention(attn) = &mut layer.op {
+                qkv += usize::from(attn.enable_fused_decode(&ctx, engine)?);
+            }
+            gate_up += usize::from(layer.mlp.enable_fused_decode(&ctx, engine)?);
+        }
+        Ok((qkv, gate_up))
+    }
+
     /// Rewrites the f16 mirror of every fused group's LoRA `A` matrices from
     /// the f32 tensors. A model without fused groups does nothing.
     ///

@@ -19,6 +19,7 @@
 //! resume. A layer that is not eligible, or a model that was never enabled,
 //! runs the unfused code of before.
 
+use crate::fused_decode::DecodeSlot;
 use crate::{Attention, Linear, MLP};
 use ferrotensor_autograd::{AttentionGeometry, FusedLora, FusedProjections, Tensor};
 use ferrotensor_backend::{ComputeEngine, DType, UnifiedTensor, WgpuContext, LORA_GROUP_MAX_RANK};
@@ -181,6 +182,8 @@ pub struct FusedSlot {
     /// The projections copied back out of the group, made the first time a
     /// pass needs them.
     restored: RefCell<Option<Vec<Tensor>>>,
+    /// The fused projections of decoding, see [`crate::fused_decode`].
+    pub(crate) decode: DecodeSlot,
 }
 
 impl FusedSlot {
@@ -218,7 +221,7 @@ impl FusedSlot {
 }
 
 /// `lin` with `weight` in place of its own.
-fn with_weight(lin: &Linear, weight: &Tensor) -> Linear {
+pub(crate) fn with_weight(lin: &Linear, weight: &Tensor) -> Linear {
     Linear {
         weight: weight.clone(),
         bias: lin.bias.clone(),
@@ -228,7 +231,7 @@ fn with_weight(lin: &Linear, weight: &Tensor) -> Linear {
 }
 
 /// What stands in for a weight whose real copy lives in a fused group.
-fn placeholder(ctx: &Arc<WgpuContext>) -> Tensor {
+pub(crate) fn placeholder(ctx: &Arc<WgpuContext>) -> Tensor {
     Tensor::frozen(ctx.clone(), UnifiedTensor::new(ctx, &[0.0], &[1, 1]))
 }
 

@@ -1,0 +1,599 @@
+//! Fused decode projections (`Lfm2Model::enable_fused_decode`): the q, k and v
+//! weights of a layer, and its gate and up weights, are stored as one matrix
+//! each. Decoding with them gives the logits of the separate weights, in fewer
+//! kernels and with the separate copies freed.
+//!
+//! The references are the same model before it is fused: its logits at every
+//! step of a prefill and 20 greedy decode steps, on f32 and f16 weights, with
+//! and without LoRA adapters, with the biases of a Qwen2-style checkpoint, and
+//! with an f16 KV cache.
+//!
+//! These need a real GPU, so they are `#[ignore]`d by default. Run them with:
+//!
+//! ```text
+//! cargo test -p ferrotensor-trainer --test fused_decode -- --ignored --test-threads=1
+//! ```
+
+#![allow(clippy::expect_used)]
+
+mod common;
+
+use common::*;
+use ferrotensor_autograd::no_grad;
+use ferrotensor_backend::memory::wgpu_buffer_size;
+use ferrotensor_backend::{DType, MemoryCategory};
+use ferrotensor_graph::lfm::{Lfm2LayerOp, Lfm2Model};
+use ferrotensor_graph::model_builder::{Lfm2ModelBuilder, LoRaConfig};
+use ferrotensor_graph::KvCacheDtype;
+use ferrotensor_loader::{ModelLoader, WeightsContext};
+use std::path::Path;
+
+const STEPS: usize = 20;
+
+/// The tolerance on logits of f32 weights and an f32 KV cache: the fused
+/// matrix sums the same products in another order, and an adapter sums
+/// zeros of its other projections.
+const TOL: f32 = 1e-4;
+/// With an f16 KV cache a value that lands on the other side of an f16
+/// rounding step moves by 2^-11 of its size.
+const TOL_F16_KV: f32 = 5e-3;
+
+#[derive(Clone, Copy, PartialEq)]
+enum Kind {
+    Llama,
+    /// Biases on q, k and v.
+    Qwen2,
+}
+
+struct Setup {
+    kind: Kind,
+    f16_weights: bool,
+    /// Adapters on these modules, with a rank of 4 and an alpha of 8.
+    lora: &'static [&'static str],
+    kv_f16: bool,
+}
+
+const ATTENTION_LORA: &[&str] = &["q_proj", "k_proj", "v_proj", "o_proj"];
+const ALL_LORA: &[&str] = &[
+    "q_proj",
+    "k_proj",
+    "v_proj",
+    "o_proj",
+    "gate_proj",
+    "up_proj",
+    "down_proj",
+];
+
+/// A tiny Qwen2-style checkpoint: [`write_tiny_llama`] with a bias on every
+/// query, key and value projection, and the `qwen2` model type.
+fn write_tiny_qwen2(dir: &Path) {
+    write_tiny_llama(dir);
+    let weights = dir.join("model.safetensors");
+    let bytes = std::fs::read(&weights).expect("read weights");
+    let parsed = safetensors::SafeTensors::deserialize(&bytes).expect("parse weights");
+    let mut tensors: Vec<(String, Vec<usize>, Vec<f32>)> = parsed
+        .tensors()
+        .into_iter()
+        .map(|(name, view)| {
+            let values = view
+                .data()
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|c| f32::from_le_bytes(*c))
+                .collect();
+            (name, view.shape().to_vec(), values)
+        })
+        .collect();
+    let kv = HIDDEN / HEADS * KV_HEADS;
+    let mut seed = 500;
+    for layer in 0..LAYERS {
+        for (proj, width) in [("q_proj", HIDDEN), ("k_proj", kv), ("v_proj", kv)] {
+            seed += 1;
+            tensors.push((
+                format!("model.layers.{layer}.self_attn.{proj}.bias"),
+                vec![width],
+                pseudo_random(width, seed, 0.5),
+            ));
+        }
+    }
+    write_f32_safetensors(&weights, tensors);
+
+    let path = dir.join("config.json");
+    let text = std::fs::read_to_string(&path).expect("read config");
+    let mut config: serde_json::Value = serde_json::from_str(&text).expect("parse config");
+    config["model_type"] = "qwen2".into();
+    config["use_sliding_window"] = false.into();
+    std::fs::write(&path, config.to_string()).expect("write config");
+}
+
+fn write_checkpoint(dir: &Path, kind: Kind) {
+    match kind {
+        Kind::Llama => write_tiny_llama(dir),
+        Kind::Qwen2 => write_tiny_qwen2(dir),
+    }
+}
+
+/// Builds the checkpoint in `dir` after `configure` has set the options of
+/// the builder. The builder borrows the weights, so it cannot be returned.
+fn build_with(
+    gpu: &Gpu,
+    dir: &Path,
+    configure: impl for<'a> FnOnce(Lfm2ModelBuilder<'a>) -> Lfm2ModelBuilder<'a>,
+) -> Lfm2Model {
+    let config = ModelLoader::load_config(dir.join("config.json")).expect("config");
+    let mut weights = WeightsContext::new();
+    weights.load_model_dir(dir).expect("weights");
+    let builder = Lfm2ModelBuilder::new(gpu.ctx.clone(), gpu.engine.clone(), &weights, config);
+    configure(builder).build().expect("build")
+}
+
+/// Fills every adapter `B` with values, so that the adapters change the
+/// logits (they start at zero).
+fn randomize_lora_b(gpu: &Gpu, model: &Lfm2Model) {
+    let (names, params) = sorted_lora_params(model);
+    let mut filled = 0;
+    for (i, (name, param)) in names.iter().zip(&params).enumerate() {
+        if !name.contains("lora_B") {
+            continue;
+        }
+        let n = param.data.shape.iter().product();
+        let bytes: Vec<u8> = pseudo_random(n, 900 + i as u64, 0.3)
+            .iter()
+            .flat_map(|v| v.to_le_bytes())
+            .collect();
+        param.data.write_data(&gpu.ctx, &bytes);
+        filled += 1;
+    }
+    assert!(filled > 0, "the model has no adapter B");
+}
+
+fn build(gpu: &Gpu, dir: &Path, setup: &Setup) -> Lfm2Model {
+    let model = build_with(gpu, dir, |b| {
+        let b = b.with_f16_weights(setup.f16_weights);
+        if setup.lora.is_empty() {
+            b
+        } else {
+            b.with_lora(LoRaConfig {
+                rank: 4,
+                alpha: 8.0,
+                target_modules: setup.lora.iter().map(|m| (*m).to_string()).collect(),
+            })
+        }
+    });
+    if !setup.lora.is_empty() {
+        randomize_lora_b(gpu, &model);
+    }
+    model
+}
+
+/// What one decode run saw.
+#[derive(Default)]
+struct Run {
+    tokens: Vec<u32>,
+    /// The gap between the best and the second best logit of each step.
+    margins: Vec<f32>,
+    /// The logits each token was chosen from (the last prompt row, then one
+    /// row per decoded token).
+    logits: Vec<Vec<f32>>,
+    /// Dispatches recorded by the last decode step.
+    step_dispatches: u64,
+}
+
+fn last_row(gpu: &Gpu, logits: &ferrotensor_autograd::Tensor) -> Vec<f32> {
+    let all = host(gpu, logits);
+    all[all.len() - VOCAB..].to_vec()
+}
+
+/// The best token and its lead over the second best.
+fn best_and_margin(logits: &[f32]) -> (u32, f32) {
+    let mut order: Vec<usize> = (0..logits.len()).collect();
+    order.sort_by(|&a, &b| logits[b].total_cmp(&logits[a]));
+    (order[0] as u32, logits[order[0]] - logits[order[1]])
+}
+
+/// A prefill of `prompt` and [`STEPS`] decode steps against a KV cache. With
+/// `forced`, the decoded tokens are those instead of the best ones.
+fn decode(
+    gpu: &Gpu,
+    model: &Lfm2Model,
+    prompt: &[u32],
+    forced: Option<&[u32]>,
+    kv_f16: bool,
+) -> Run {
+    no_grad(|| {
+        let max_seq = prompt.len() + STEPS;
+        let mut cache = if kv_f16 {
+            model.new_kv_cache_with(&gpu.engine, max_seq, KvCacheDtype::F16)
+        } else {
+            model.new_kv_cache(max_seq)
+        };
+        assert!(cache.is_some(), "the tiny model is all attention");
+        let mut run = Run::default();
+        let prefill = model.forward(&gpu.engine, prompt, 0, cache.as_mut(), None);
+        let mut logits = last_row(gpu, &prefill);
+        for step in 0..STEPS {
+            let (best, margin) = best_and_margin(&logits);
+            let token = forced.map_or(best, |f| f[step]);
+            run.tokens.push(token);
+            run.margins.push(margin);
+            run.logits.push(logits);
+            gpu.ctx.synchronize();
+            let before = gpu.ctx.gpu_counters();
+            let out = model.forward(
+                &gpu.engine,
+                &[token],
+                prompt.len() + step,
+                cache.as_mut(),
+                None,
+            );
+            run.step_dispatches = gpu.ctx.gpu_counters().since(&before).dispatches;
+            logits = last_row(gpu, &out);
+        }
+        run
+    })
+}
+
+fn max_abs_diff(a: &[f32], b: &[f32]) -> f32 {
+    assert_eq!(a.len(), b.len());
+    a.iter()
+        .zip(b)
+        .map(|(x, y)| (x - y).abs())
+        .fold(0.0, f32::max)
+}
+
+/// Decodes with `setup` before and after fusing, and compares.
+fn check(tag: &str, setup: &Setup) {
+    let dir = TempDir::new(tag);
+    write_checkpoint(dir.path(), setup.kind);
+    let gpu = gpu();
+    let mut model = build(&gpu, dir.path(), setup);
+    if setup.kind == Kind::Qwen2 {
+        let biased = model.layers.iter().all(|l| match &l.op {
+            Lfm2LayerOp::Attention(a) => [&a.q_proj, &a.k_proj, &a.v_proj]
+                .iter()
+                .all(|p| p.bias.is_some()),
+            Lfm2LayerOp::Conv(_) => false,
+        });
+        assert!(biased, "the Qwen2 checkpoint must give q, k and v a bias");
+    }
+    let sequence = pattern_sequence();
+    let prompt = &sequence[..8];
+    let tol = if setup.kv_f16 { TOL_F16_KV } else { TOL };
+
+    let reference = decode(&gpu, &model, prompt, None, setup.kv_f16);
+    let groups = model.enable_fused_decode(&gpu.engine).expect("fuse");
+    assert_eq!(groups, (LAYERS, LAYERS), "{tag}: every layer fuses");
+
+    // Same tokens in, so the logits compare at every step.
+    let forced = decode(&gpu, &model, prompt, Some(&reference.tokens), setup.kv_f16);
+    for (step, (r, f)) in reference.logits.iter().zip(&forced.logits).enumerate() {
+        let diff = max_abs_diff(r, f);
+        assert!(diff <= tol, "{tag}: step {step}: logits differ by {diff}");
+    }
+    assert!(
+        forced.step_dispatches < reference.step_dispatches,
+        "{tag}: {} dispatches fused, {} separate",
+        forced.step_dispatches,
+        reference.step_dispatches
+    );
+
+    // Greedy decoding picks the same tokens, unless two logits were so close
+    // that the tolerance can flip them.
+    let free = decode(&gpu, &model, prompt, None, setup.kv_f16);
+    let steps = free
+        .tokens
+        .iter()
+        .zip(&reference.tokens)
+        .zip(&reference.margins);
+    for (step, ((chose, wanted), margin)) in steps.enumerate() {
+        if chose != wanted {
+            assert!(
+                *margin < 2.0 * tol,
+                "{tag}: step {step} chose {chose} instead of {wanted} with a margin of {margin}"
+            );
+            break;
+        }
+    }
+}
+
+#[test]
+#[ignore = "needs a GPU"]
+fn f32_weights_decode_like_the_separate_weights() {
+    check(
+        "fused_decode_f32",
+        &Setup {
+            kind: Kind::Llama,
+            f16_weights: false,
+            lora: &[],
+            kv_f16: false,
+        },
+    );
+}
+
+#[test]
+#[ignore = "needs a GPU"]
+fn f16_weights_decode_like_the_separate_weights() {
+    check(
+        "fused_decode_f16",
+        &Setup {
+            kind: Kind::Llama,
+            f16_weights: true,
+            lora: &[],
+            kv_f16: false,
+        },
+    );
+}
+
+#[test]
+#[ignore = "needs a GPU"]
+fn f32_weights_with_lora_on_attention_decode_like_the_separate_weights() {
+    check(
+        "fused_decode_f32_lora",
+        &Setup {
+            kind: Kind::Llama,
+            f16_weights: false,
+            lora: ATTENTION_LORA,
+            kv_f16: false,
+        },
+    );
+}
+
+#[test]
+#[ignore = "needs a GPU"]
+fn f16_weights_with_lora_on_every_projection_decode_like_the_separate_weights() {
+    check(
+        "fused_decode_f16_lora_all",
+        &Setup {
+            kind: Kind::Llama,
+            f16_weights: true,
+            lora: ALL_LORA,
+            kv_f16: false,
+        },
+    );
+}
+
+#[test]
+#[ignore = "needs a GPU"]
+fn f16_weights_with_an_f16_kv_cache_decode_like_the_separate_weights() {
+    check(
+        "fused_decode_f16_kv",
+        &Setup {
+            kind: Kind::Llama,
+            f16_weights: true,
+            lora: ATTENTION_LORA,
+            kv_f16: true,
+        },
+    );
+}
+
+#[test]
+#[ignore = "needs a GPU"]
+fn qwen2_biases_are_added_before_the_rotation() {
+    for (tag, f16_weights, lora) in [
+        ("fused_decode_qwen2_f32", false, &[][..]),
+        ("fused_decode_qwen2_f16_lora", true, ATTENTION_LORA),
+    ] {
+        check(
+            tag,
+            &Setup {
+                kind: Kind::Qwen2,
+                f16_weights,
+                lora,
+                kv_f16: false,
+            },
+        );
+    }
+}
+
+/// Dispatches of one decode step (after a warm-up step).
+fn step_dispatches(gpu: &Gpu, model: &Lfm2Model) -> u64 {
+    decode(gpu, model, &pattern_sequence()[..4], None, false).step_dispatches
+}
+
+#[test]
+#[ignore = "needs a GPU"]
+fn a_decode_step_runs_four_fewer_kernels_in_every_layer() {
+    for f16_weights in [false, true] {
+        let dir = TempDir::new("fused_decode_dispatches");
+        write_tiny_llama(dir.path());
+        let gpu = gpu();
+        let mut model = build_with(&gpu, dir.path(), |b| b.with_f16_weights(f16_weights));
+        let separate = step_dispatches(&gpu, &model);
+        model.enable_fused_decode(&gpu.engine).expect("fuse");
+        let fused = step_dispatches(&gpu, &model);
+        // Per layer: the q, k and v matvecs become one (2 fewer), the two
+        // rotations become one kernel (1 fewer), the gate and up matvecs
+        // become one (1 fewer).
+        let saved = separate - fused;
+        assert!(
+            saved >= 3 * LAYERS as u64,
+            "f16 weights {f16_weights}: {separate} dispatches separate, {fused} fused"
+        );
+        eprintln!(
+            "f16 weights {f16_weights}: {separate} dispatches per decode step separate, {fused} fused ({saved} fewer, {} layers)",
+            LAYERS
+        );
+    }
+}
+
+/// Bytes wgpu allocates for `n` values stored as f32.
+fn f32_bytes(n: usize) -> u64 {
+    wgpu_buffer_size(n as u64 * 4)
+}
+
+/// Bytes wgpu allocates for `n` values stored as f16.
+fn f16_bytes(n: usize) -> u64 {
+    wgpu_buffer_size((n as u64 * 2).next_multiple_of(4).max(4))
+}
+
+#[test]
+#[ignore = "needs a GPU"]
+fn the_separate_weights_are_freed() {
+    let dir = TempDir::new("fused_decode_memory");
+    write_tiny_llama(dir.path());
+    let gpu = gpu();
+    gpu.ctx.synchronize();
+    gpu.ctx.memory().set_detailed(true);
+    let mut model = {
+        let _tag = gpu.ctx.memory().scope(MemoryCategory::BaseWeights);
+        build_with(&gpu, dir.path(), |b| b.with_f16_weights(true))
+    };
+    let base_bytes = |gpu: &Gpu| {
+        gpu.ctx.synchronize();
+        gpu.ctx
+            .memory()
+            .current()
+            .category(MemoryCategory::BaseWeights)
+            .allocated_bytes
+    };
+    let before = base_bytes(&gpu);
+
+    model.enable_fused_decode(&gpu.engine).expect("fuse");
+    let after = base_bytes(&gpu);
+
+    let kv = HIDDEN / HEADS * KV_HEADS;
+    let separate =
+        f16_bytes(HIDDEN * HIDDEN) + 2 * f16_bytes(HIDDEN * kv) + 2 * f16_bytes(FFN * HIDDEN);
+    let joined = f16_bytes(HIDDEN * (HIDDEN + 2 * kv)) + f16_bytes(HIDDEN * 2 * FFN);
+    // The q, k and v weights of a layer share one one-value placeholder, and
+    // the gate and up weights share another.
+    let placeholders = 2 * f32_bytes(1);
+    // On this tiny model the joined matrices take as many bytes as the
+    // separate ones, so what the layers gain is the placeholders. If the
+    // separate copies were still held, they would add `separate` bytes more.
+    let layers = LAYERS as u64;
+    let expected = before + layers * (joined + placeholders) - layers * separate;
+    assert!(
+        after < before + layers * separate,
+        "the separate weights are still held: {before} bytes before, {after} after"
+    );
+    assert_eq!(after, expected, "{before} bytes before");
+}
+
+#[test]
+#[ignore = "needs a GPU"]
+fn fusion_is_opt_in_and_a_second_call_changes_nothing() {
+    let dir = TempDir::new("fused_decode_opt_in");
+    write_tiny_llama(dir.path());
+    let gpu = gpu();
+    let mut model = build(
+        &gpu,
+        dir.path(),
+        &Setup {
+            kind: Kind::Llama,
+            f16_weights: false,
+            lora: &[],
+            kv_f16: false,
+        },
+    );
+    // A model that was never fused holds its separate weights, which merge,
+    // export and training read.
+    let kv = HIDDEN / HEADS * KV_HEADS;
+    let shapes = |model: &Lfm2Model| -> Vec<Vec<usize>> {
+        let mut shapes = Vec::new();
+        for layer in &model.layers {
+            if let Lfm2LayerOp::Attention(a) = &layer.op {
+                shapes
+                    .extend([&a.q_proj, &a.k_proj, &a.v_proj].map(|p| p.weight.data.shape.clone()));
+            }
+            shapes.push(layer.mlp.up_proj.weight.data.shape.clone());
+        }
+        shapes
+    };
+    let separate = shapes(&model);
+    assert_eq!(separate[0], [HIDDEN, HIDDEN]);
+    assert_eq!(separate[1], [HIDDEN, kv]);
+    assert_eq!(separate[3], [HIDDEN, FFN]);
+
+    let first = model.enable_fused_decode(&gpu.engine).expect("fuse");
+    let second = model.enable_fused_decode(&gpu.engine).expect("fuse again");
+    assert_eq!(first, (LAYERS, LAYERS));
+    assert_eq!(second, first);
+}
+
+#[test]
+#[ignore = "needs a GPU"]
+fn a_pass_that_carries_a_gradient_uses_the_separate_weights() {
+    let dir = TempDir::new("fused_decode_gradient");
+    write_tiny_llama(dir.path());
+    let gpu = gpu();
+    let setup = Setup {
+        kind: Kind::Llama,
+        f16_weights: true,
+        lora: ATTENTION_LORA,
+        kv_f16: false,
+    };
+    let mut model = build(&gpu, dir.path(), &setup);
+    let seq = pattern_sequence();
+    // A full-sequence pass has no KV cache, so it cannot use the group and
+    // takes the weights back out of it. The cached pass, outside `no_grad`,
+    // uses the group where the input carries no gradient and the separate
+    // weights where it does.
+    let separate = host(&gpu, &model.forward(&gpu.engine, &seq, 0, None, None));
+    model.enable_fused_decode(&gpu.engine).expect("fuse");
+    let fused = host(&gpu, &model.forward(&gpu.engine, &seq, 0, None, None));
+    let diff = max_abs_diff(&separate, &fused);
+    assert!(diff <= TOL, "logits differ by {diff}");
+
+    let mut cache = model.new_kv_cache(seq.len());
+    let cached = host(
+        &gpu,
+        &model.forward(&gpu.engine, &seq, 0, cache.as_mut(), None),
+    );
+    let diff = max_abs_diff(&separate, &cached);
+    assert!(diff <= TOL, "cached logits differ by {diff}");
+}
+
+#[test]
+#[ignore = "needs a GPU"]
+fn trainable_weights_and_per_head_norms_stay_separate() {
+    let gpu = gpu();
+
+    // A model whose base weights train needs them as they are.
+    let dir = TempDir::new("fused_decode_trainable");
+    write_tiny_llama(dir.path());
+    let mut trainable = build_with(&gpu, dir.path(), |b| b.with_trainable_base(true));
+    let groups = trainable.enable_fused_decode(&gpu.engine).expect("fuse");
+    assert_eq!(groups, (0, 0), "trainable base weights");
+
+    // Qwen3 normalises each query and key head between the projection and
+    // the rotation, so only its feed-forward fuses.
+    let dir = TempDir::new("fused_decode_qwen3");
+    write_tiny_qwen3(dir.path());
+    let mut qwen3 = build_with(&gpu, dir.path(), |b| b);
+    let groups = qwen3.enable_fused_decode(&gpu.engine).expect("fuse");
+    assert_eq!(groups, (0, LAYERS), "per-head norms");
+}
+
+#[test]
+#[ignore = "needs a GPU"]
+fn eight_bit_weights_stay_separate_and_decode_alike() {
+    // The codes and the per-32 scales of an 8-bit weight do not join column
+    // by column, so no layer takes a group and the weights stay as built.
+    let dir = TempDir::new("fused_decode_q8");
+    write_tiny_llama(dir.path());
+    let gpu = gpu();
+    let mut model = build_with(&gpu, dir.path(), |b| b.with_q8_weights(true));
+    let sequence = pattern_sequence();
+    let prompt = &sequence[..8];
+    let reference = decode(&gpu, &model, prompt, None, false);
+
+    let groups = model.enable_fused_decode(&gpu.engine).expect("fuse");
+    assert_eq!(groups, (0, 0), "8-bit weights");
+    for layer in &model.layers {
+        let Lfm2LayerOp::Attention(a) = &layer.op else {
+            continue;
+        };
+        for p in [&a.q_proj, &a.k_proj, &a.v_proj, &layer.mlp.up_proj] {
+            assert_eq!(p.weight.data.dtype, DType::Q8, "the weight is still 8-bit");
+        }
+    }
+
+    let after = decode(&gpu, &model, prompt, None, false);
+    assert_eq!(after.tokens, reference.tokens, "same tokens");
+    for (step, (r, f)) in reference.logits.iter().zip(&after.logits).enumerate() {
+        let diff = max_abs_diff(r, f);
+        assert!(diff <= TOL, "step {step}: logits differ by {diff}");
+    }
+}

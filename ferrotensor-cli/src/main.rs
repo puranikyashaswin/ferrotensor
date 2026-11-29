@@ -947,6 +947,34 @@ fn restore_checkpoint(
     Ok(restored)
 }
 
+/// The environment variable that turns the fused decode projections off
+/// (`off`, `0` or `false`), to compare a run with and without them.
+const FUSE_DECODE_ENV: &str = "FERROTENSOR_FUSE_DECODE";
+
+/// Whether the value of [`FUSE_DECODE_ENV`] leaves the fused decode
+/// projections on: it does unless it names one of the off values.
+fn fuse_decode_enabled(value: Option<&str>) -> bool {
+    !matches!(
+        value.map(|v| v.trim().to_ascii_lowercase()).as_deref(),
+        Some("off" | "0" | "false")
+    )
+}
+
+/// Stores the q, k and v and the gate and up weights of `model` as one matrix
+/// each, so decoding runs fewer kernels. Only `generate` and `chat` call it,
+/// after the adapter is loaded: `train`, `finetune`, `merge`, `export-gguf`,
+/// `export-adapter` and `eval` keep the separate weights.
+fn fuse_for_decode(base: &Loaded, model: &mut Lfm2Model) -> Result<()> {
+    let value = std::env::var_os(FUSE_DECODE_ENV);
+    if !fuse_decode_enabled(value.as_deref().and_then(std::ffi::OsStr::to_str)) {
+        return Ok(());
+    }
+    model
+        .enable_fused_decode(&base.engine)
+        .map_err(|e| format!("fusing the projections for decoding: {e}"))?;
+    Ok(())
+}
+
 /// Reject a file without tensors. Versions before trained base weights were
 /// saved wrote such a file when training with `--train-modules` other than
 /// `lora`; nothing in it can be loaded.
@@ -1321,10 +1349,13 @@ struct EvalSummary {
 async fn generate(args: GenerateArgs) -> Result<()> {
     let base = load_base(&args.model, profile_report::kernel_timing(args.profile)).await?;
     let meta = args.lora.as_deref().map(adapter_metadata).transpose()?;
-    let model = build_model(&base, meta.as_ref(), false)?;
+    let mut model = build_model(&base, meta.as_ref(), false)?;
     if let Some(path) = &args.lora {
         let n = restore_adapter(&base, &model, path)?;
         eprintln!("{}", loaded_line(path, n, meta.as_ref()));
+    }
+    if !args.no_kv_cache {
+        fuse_for_decode(&base, &mut model)?;
     }
     let mut sampler = args.sampling.sampler()?;
     let prompt = if args.raw {
@@ -3289,6 +3320,16 @@ mod tests {
                 "shapes_open": 1, "budget_exhausted": false, "cache_file": "cache/autotune.txt",
             })
         );
+    }
+
+    #[test]
+    fn the_fuse_decode_variable_turns_fusion_off_only_by_name() {
+        assert!(fuse_decode_enabled(None));
+        assert!(fuse_decode_enabled(Some("on")));
+        assert!(fuse_decode_enabled(Some("auto")));
+        for off in ["off", "OFF", " off ", "0", "false"] {
+            assert!(!fuse_decode_enabled(Some(off)), "{off:?}");
+        }
     }
 
     #[test]

@@ -2,9 +2,9 @@
 //! user message per line of stdin.
 
 use crate::{
-    adapter_metadata, build_model, generate_tokens, load_base, loaded_line, restore_adapter,
-    stream_text, unmet, DecodeCache, GenerateSummary, KvCacheArgs, ModelArgs, Prompt, Result,
-    SamplingArgs,
+    adapter_metadata, build_model, fuse_for_decode, generate_tokens, load_base, loaded_line,
+    restore_adapter, stream_text, unmet, DecodeCache, GenerateSummary, KvCacheArgs, ModelArgs,
+    Prompt, Result, SamplingArgs,
 };
 use clap::Args;
 use ferrotensor_backend::KernelTiming;
@@ -50,11 +50,12 @@ pub async fn run(args: ChatArgs) -> Result<()> {
         ));
     }
     let meta = args.lora.as_deref().map(adapter_metadata).transpose()?;
-    let model = build_model(&base, meta.as_ref(), false)?;
+    let mut model = build_model(&base, meta.as_ref(), false)?;
     if let Some(path) = &args.lora {
         let n = restore_adapter(&base, &model, path)?;
         eprintln!("{}", loaded_line(path, n, meta.as_ref()));
     }
+    fuse_for_decode(&base, &mut model)?;
     let mut sampler = args.sampling.sampler()?;
     let max_new = args.sampling.max_new_tokens;
     let system = args.system.as_deref();

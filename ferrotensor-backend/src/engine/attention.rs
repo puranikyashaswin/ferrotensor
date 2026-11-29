@@ -16,7 +16,7 @@ use std::sync::Arc;
 #[derive(Debug, Clone)]
 pub struct RopeFreqs {
     host: Arc<[f32]>,
-    device: UnifiedTensor,
+    pub(super) device: UnifiedTensor,
     head_dim: usize,
 }
 
