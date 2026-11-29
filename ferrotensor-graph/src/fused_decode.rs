@@ -25,7 +25,7 @@ use crate::fused::{placeholder, with_weight};
 use crate::{Attention, Linear, MLP};
 use ferrotensor_autograd::Tensor;
 use ferrotensor_backend::{ComputeEngine, DType, QkvSplit, UnifiedTensor, WgpuContext};
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use std::sync::Arc;
 
@@ -60,9 +60,24 @@ pub(crate) struct DecodeSlot {
     /// The projections copied back out of the group, made the first time a
     /// pass needs them.
     restored: RefCell<Option<Vec<Tensor>>>,
+    /// Whether the output projection of this layer (attention `o_proj`, the
+    /// feed-forward's `down_proj`) may add its product into the residual
+    /// stream in place. Set with the group; see
+    /// [`Lfm2Model::set_decode_folds`](crate::Lfm2Model::set_decode_folds).
+    residual_fold: Cell<bool>,
 }
 
 impl DecodeSlot {
+    /// Whether the residual add may fold into the output projection.
+    pub(crate) fn residual_fold(&self) -> bool {
+        self.residual_fold.get()
+    }
+
+    /// Turns the folds on or off for this layer.
+    pub(crate) fn set_folds(&self, residual: bool) {
+        self.residual_fold.set(residual);
+    }
+
     /// The group, when the layer has one.
     pub(crate) fn get(&self) -> Option<Rc<DecodeGroup>> {
         self.group.borrow().clone()
@@ -71,6 +86,7 @@ impl DecodeSlot {
     fn set(&self, group: Rc<DecodeGroup>) {
         *self.group.borrow_mut() = Some(group);
         *self.restored.borrow_mut() = None;
+        self.set_folds(true);
     }
 
     /// The weights of the group's projections as separate frozen tensors, or
@@ -205,7 +221,7 @@ fn concat_matrices(
 
 /// The scale `Linear` applies to its adapter: `alpha / rank`, with a value
 /// within an epsilon of 1 taken as exactly 1.
-fn lora_scale(alpha: f32, rank: usize) -> f32 {
+pub(crate) fn lora_scale(alpha: f32, rank: usize) -> f32 {
     let scale = alpha / rank as f32;
     if (scale - 1.0).abs() <= f32::EPSILON {
         1.0
@@ -561,6 +577,14 @@ impl MLP {
         engine: &ComputeEngine,
         input: &Tensor,
     ) -> Option<Tensor> {
+        let gated = self.decode_gated(engine, input)?;
+        Some(self.down_proj.forward(engine, &gated))
+    }
+
+    /// `silu(gate(input)) * up(input)` through the fused group, the input of
+    /// the down projection, or `None` in the cases of
+    /// [`forward_decode_fused`](Self::forward_decode_fused).
+    fn decode_gated(&self, engine: &ComputeEngine, input: &Tensor) -> Option<Tensor> {
         let group = self.fused.decode.get()?;
         let gate = self.gate_proj.as_ref()?;
         let shape = input.data.shape.clone();
@@ -589,10 +613,39 @@ impl MLP {
             log::warn!("the fused gate and up split refused its input, running unfused: {e}");
             return None;
         }
-        Some(
-            self.down_proj
-                .forward(engine, &Tensor::frozen(ctx.clone(), out)),
-        )
+        Some(Tensor::frozen(ctx.clone(), out))
+    }
+
+    /// `residual + feed_forward(normed)`, where `normed` is the normalized
+    /// `residual`.
+    ///
+    /// With `in_place` the down projection of a decode step adds its product
+    /// into the buffer of `residual` and the result is `residual` itself,
+    /// with no tensor of the projection and no add. The caller promises that
+    /// nothing else uses `residual` afterwards and that no gradient is
+    /// recorded. The fold runs only for one token through the fused decode
+    /// group, with a down projection [`Linear::can_accumulate`] accepts;
+    /// otherwise this is [`forward`](Self::forward) followed by
+    /// [`Tensor::add`].
+    pub(crate) fn forward_residual(
+        &self,
+        engine: &ComputeEngine,
+        (normed, residual): (&Tensor, &Tensor),
+        in_place: bool,
+    ) -> Tensor {
+        let one_token = matches!(normed.data.shape.as_slice(), [1, 1, _]);
+        if in_place
+            && one_token
+            && self.fused.decode.residual_fold()
+            && self.down_proj.can_accumulate()
+        {
+            if let Some(gated) = self.decode_gated(engine, normed) {
+                self.down_proj
+                    .accumulate_decode(engine, &gated, &residual.data);
+                return residual.clone();
+            }
+        }
+        Tensor::add(residual, &self.forward(engine, normed), engine)
     }
 }
 

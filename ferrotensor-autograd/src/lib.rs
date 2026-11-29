@@ -57,6 +57,12 @@ pub fn adapters_enabled() -> bool {
     ADAPTERS_ENABLED.with(Cell::get)
 }
 
+/// Whether ops are recorded for a gradient on this thread: `false` inside
+/// [`no_grad`].
+pub fn grad_enabled() -> bool {
+    GRAD_ENABLED.with(Cell::get)
+}
+
 /// Run `f` without recording ops on this thread: every tensor an op returns
 /// inside `f` has no creator and requires no gradient, so the op's inputs are
 /// released as soon as nothing else holds them (inference and evaluation).

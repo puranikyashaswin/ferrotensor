@@ -986,6 +986,12 @@ fn fuse_for_decode(base: &Loaded, model: &mut Lfm2Model) -> Result<()> {
     model
         .enable_fused_decode(&base.engine)
         .map_err(|e| format!("fusing the projections for decoding: {e}"))?;
+    // `--profile` lists the time of each kernel by name. The fold of the
+    // residual add into the output projections removes the `add` rows, so a
+    // profiled run keeps the adds.
+    if base.ctx.kernel_timing_mode().is_some() {
+        model.set_decode_folds(false);
+    }
     Ok(())
 }
 

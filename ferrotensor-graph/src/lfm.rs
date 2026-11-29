@@ -122,20 +122,54 @@ impl Lfm2Block {
         mask: Option<&UnifiedTensor>,
         dropout_seed: Option<u64>,
     ) -> Tensor {
+        self.forward_residuals(engine, x, (pos, cache, mask), dropout_seed, false)
+    }
+
+    /// [`forward`](Self::forward) that consumes `x`, the input of a decode
+    /// step. When `x` is one token against a cache, nothing else holds it and
+    /// no gradient is recorded, the output projections add into its buffer
+    /// (see [`Attention::forward_residual`]) and the block returns it; any
+    /// other call is [`forward`](Self::forward).
+    pub(crate) fn forward_owned(
+        &self,
+        engine: &ComputeEngine,
+        x: Tensor,
+        (pos, cache, mask): (usize, Option<&KVCacheLayer>, Option<&UnifiedTensor>),
+    ) -> Tensor {
+        // Nothing else holds the tensor when the caller's handle is the only
+        // one; a view of its buffer made earlier would still alias it, so the
+        // callers of this method hand over a tensor made for this pass.
+        let in_place = cache.is_some()
+            && !ferrotensor_autograd::grad_enabled()
+            && !x.requires_grad
+            && Arc::strong_count(&x.data) == 1
+            && x.data.dtype == DType::FP32
+            && matches!(x.data.shape.as_slice(), [1, 1, _]);
+        self.forward_residuals(engine, &x, (pos, cache, mask), None, in_place)
+    }
+
+    /// The block, with the residual adds folded into the output projections
+    /// when `in_place` (see [`forward_owned`](Self::forward_owned)).
+    fn forward_residuals(
+        &self,
+        engine: &ComputeEngine,
+        x: &Tensor,
+        (pos, cache, mask): (usize, Option<&KVCacheLayer>, Option<&UnifiedTensor>),
+        dropout_seed: Option<u64>,
+        in_place: bool,
+    ) -> Tensor {
         // Residual 1: x + Op(Norm(x))
-        let h = self.operator_norm.forward(engine, x);
+        let n = self.operator_norm.forward(engine, x);
         let h = match &self.op {
-            Lfm2LayerOp::Conv(conv) => conv.forward(engine, &h),
+            Lfm2LayerOp::Conv(conv) => Tensor::add(x, &conv.forward(engine, &n), engine),
             Lfm2LayerOp::Attention(attn) => {
-                attn.forward_with_dropout(engine, &h, pos, cache, mask, dropout_seed)
+                attn.forward_residual(engine, (&n, x), (pos, cache, mask), dropout_seed, in_place)
             }
         };
-        let h = Tensor::add(x, &h, engine);
 
         // Residual 2: h + MLP(Norm(h))
         let m = self.ffn_norm.forward(engine, &h);
-        let m = self.mlp.forward(engine, &m);
-        Tensor::add(&h, &m, engine)
+        self.mlp.forward_residual(engine, (&m, &h), in_place)
     }
 
     /// Trainable tensors (weights, then any LoRA adapters).
@@ -809,7 +843,13 @@ impl Lfm2Model {
         for (i, layer) in self.layers.iter().enumerate() {
             let layer_cache = cache.as_ref().map(|c| &c.layers[i]);
             let seed = dropout_seed.map(|s| crate::dropout::layer_seed(s, i));
-            x = self.run_block(layer, engine, &x, pos, layer_cache, mask, seed);
+            x = match layer_cache {
+                // Decoding: the hidden state is this pass's own, so the block
+                // may add into it. `run_block` does no more than the block
+                // for a pass with a cache.
+                Some(c) => layer.forward_owned(engine, x, (pos, Some(c), mask)),
+                None => self.run_block(layer, engine, &x, pos, None, mask, seed),
+            };
         }
         x
     }
@@ -1242,6 +1282,25 @@ impl Lfm2Model {
             gate_up += usize::from(layer.mlp.enable_fused_decode(&ctx, engine)?);
         }
         Ok((qkv, gate_up))
+    }
+
+    /// Turns the fold of the residual add into the output projections of the
+    /// fused decode path on or off in every layer that has a group (see
+    /// [`crate::fused_decode`]); it is on after
+    /// [`enable_fused_decode`](Self::enable_fused_decode).
+    ///
+    /// On, the output projections of a decode step (attention `o_proj`,
+    /// feed-forward `down_proj`) add their product into the hidden state in
+    /// place, which removes the `add` of each residual. Off, the step runs the
+    /// kernels it ran before, which is what `--profile` asks for and what a
+    /// test compares against. A layer without a group is unaffected.
+    pub fn set_decode_folds(&self, residual: bool) {
+        for layer in &self.layers {
+            if let Lfm2LayerOp::Attention(attn) = &layer.op {
+                attn.fused.decode.set_folds(residual);
+            }
+            layer.mlp.fused.decode.set_folds(residual);
+        }
     }
 
     /// Rewrites the f16 mirror of every fused group's LoRA `A` matrices from
