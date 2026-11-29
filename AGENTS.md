@@ -102,8 +102,8 @@ is `null`. On an error stdout carries `{"error": "<message>"}` instead.
 | `finetune` | `chosen` (`batch_size`, `seq_len`, `rank`, `precision`, `checkpoint_blocks`), `grad_accum`, `budget_mib`, `estimated_peak_mib`, `fits`, then every `train` key |
 | `train` | `steps`, `first_loss`, `final_loss`, `eval_loss_before`, `eval_loss_after` (null without `--eval-data`), `measured_peak_mib`, `seconds`, `out_dir`, `adapter` (null on ranks above 0, which save nothing), and with `--q4-weights` only, `q4_weights` (`modules`, `skip`, `group`, `tensors`: the 4-bit selection and how many tensors it stored at 4 bits), and with `FERROTENSOR_EXPERIMENTAL=1` on a GPU with f16 cooperative matrices only, `loss_scaler` (`scale`, `skipped_steps`, `f16_overflows`: the dynamic loss scale at the end, the optimizer steps it skipped on overflow, and the matmul workgroups that clamped an input past the f16 range), and with `FERROTENSOR_AUTOTUNE` on in that setting only, `autotune` (`mode`, `seconds` spent on trials, `shapes_tuned`, `shapes_cached`, `shapes_open`, `budget_exhausted`, `cache_file`), and with `--task dpo` only, `rewards_chosen` and `rewards_rejected` (`dpo_beta` times the log-ratio of the policy to the reference, the mean over the pairs of the last logged window), `reward_accuracy` (the share of those pairs whose chosen reward is above the rejected one) and `dpo_beta`; `first_loss`, `final_loss` and the eval losses are then DPO losses |
 | `eval` | `examples`, `tokens`, `loss`, `perplexity`, `seconds`; with `--task dpo`, `examples` counts pairs, `loss` is the DPO loss, `perplexity` is absent, and `rewards_chosen`, `rewards_rejected`, `reward_accuracy` and `dpo_beta` are the means over the whole file |
-| `generate` | `text`, `prompt_tokens`, `new_tokens`, `tokens_per_second` (decode speed: one-token forward passes after the prompt per second, prompt time left out; null when none ran), `prefill_seconds` (time to run the prompt), `kv_cache`, and with `--profile` only, `profile` (`kernel_timing`, `prefill` and `decode`: see [GPU time by kernel](#gpu-time-by-kernel---profile)) |
-| `chat` | one object per reply, each on its own line: `reply`, `prompt_tokens` (the whole conversation), `cached_tokens` (prompt tokens taken from the KV cache of earlier turns, not run again), `new_tokens`, `tokens_per_second` and `prefill_seconds` (as for `generate`; with the kept cache the prefill runs only the uncached tokens) |
+| `generate` | `text`, `prompt_tokens`, `new_tokens`, `tokens_per_second` (decode speed: tokens picked after the first per second of decode time, prompt time left out; null when none were), `prefill_seconds` (time to run the prompt), `kv_cache`, `draft_tokens_proposed` and `draft_tokens_accepted` (guessed tokens that went into a pass with `--speculate`, and the ones that were the model's own pick; both 0 without it), and with `--profile` only, `profile` (`kernel_timing`, `prefill` and `decode`: see [GPU time by kernel](#gpu-time-by-kernel---profile)) |
+| `chat` | one object per reply, each on its own line: `reply`, `prompt_tokens` (the whole conversation), `cached_tokens` (prompt tokens taken from the KV cache of earlier turns, not run again), `new_tokens`, `tokens_per_second`, `prefill_seconds`, `draft_tokens_proposed` and `draft_tokens_accepted` (as for `generate`; with the kept cache the prefill runs only the uncached tokens) |
 | `merge` | `out_dir`, `merged` (tensors with the adapter added), `copied` (tensors copied byte for byte) |
 | `export-gguf` | `out_file`, `tensors` (tensors in the GGUF file), `merged` (tensors with the `--lora` adapter added; 0 without it) |
 | `pretrain` | every `train` key, then `parameters`, `vocab_size` (259 for the byte-level tokenizer, `--vocab-size` for BPE), `tokenizer` (`"byte"` or `"bpe"`) and `optimizer` (`"adamw"` or `"muon"`), `precision` (`"f32"` or `"f16-mixed"`) and, with `--precision f16-mixed` only, `f16_tensors` (the weights that have an f16 copy); `loss_scaler` (`scale`, `skipped_steps`, `f16_overflows`) is present when a loss scaler ran |
@@ -287,6 +287,25 @@ A layer whose shape the split decode kernel cannot read (a head size that is
 not a multiple of 4 or is above 128, or more than 8 query heads per KV head),
 or a device without the f16 loads in shaders (wgpu's `SHADER_F16_IN_F32`
 downlevel flag), keeps f32 whatever the flag says.
+
+## Speculative decoding
+
+`generate` and `chat` take `--speculate ngram` (off by default) and
+`--draft-tokens N` (default 8, used with `--speculate`). At each step the
+drafter takes the last 3, then 2, then 1 tokens of the prompt and the reply so
+far, finds the latest earlier copy, and guesses the tokens that followed it, at
+most N. One pass of the model runs the last picked token and the guesses over
+the KV cache. The guesses that equal the model's own picks are kept, with the
+pick after the last of them, so a repeated text takes fewer passes than tokens.
+The tokens are those of decoding one token per pass, up to rounding in the
+kernels that run more than one row. Only greedy decoding with a KV cache
+(`--temperature 0`, not `--no-kv-cache`) uses it; a run that cannot says so on
+stderr and decodes as usual. The loop reads the ids of each pass before it
+builds the next one, so it does not record steps ahead as the plain greedy loop
+does. A stop token ends the run when it is picked or kept as a guess, `--max-new-tokens`
+cuts the guesses of the last pass short, and the cache ends with the ids that
+plain decoding leaves, so `chat` reuses it as before. `tokens_per_second` stays
+the tokens picked after the first per second of decode time.
 
 ## 4-bit weights (experimental)
 

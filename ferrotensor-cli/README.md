@@ -882,6 +882,18 @@ which counts the one-token forward passes after the prompt and leaves the
 prefill out; `--json` reports them as `prefill_seconds` and
 `tokens_per_second` (null when no such pass ran).
 
+`--speculate ngram` (with `--draft-tokens N`, default 8) lets greedy decoding
+with a KV cache check guessed tokens: the drafter looks up the last 3, 2 or 1
+tokens of the prompt and the reply so far earlier in that text and guesses the
+tokens that followed, one pass of the model checks the guesses, and the ones
+that equal the model's own picks are kept. The tokens are those of decoding one
+token per pass, up to rounding in the kernels that run more than one row, and
+a text that repeats takes fewer passes than tokens. `--json` reports
+`draft_tokens_proposed` and `draft_tokens_accepted`, both 0 without the flag;
+the stats line adds them when guesses were made. A run with a temperature or
+with `--no-kv-cache` says on stderr that it cannot use the flag and decodes as
+usual. `tokens_per_second` still counts the tokens picked after the first.
+
 Each decode step runs one token through the model. Its linear layers use a
 matrix-vector kernel (f32, f16 and 4-bit weights) and its attention a kernel
 whose threads split the cached keys, instead of the kernels training uses
@@ -938,9 +950,10 @@ Only models whose tokenizer has the ChatML tokens `<|im_start|>` and
 
 Input can be piped, which is how scripts and the tests drive it. With
 `--json` each reply is one JSON object per line on stdout,
-`{"reply", "prompt_tokens", "cached_tokens", "new_tokens", "tokens_per_second", "prefill_seconds"}`
+`{"reply", "prompt_tokens", "cached_tokens", "new_tokens", "tokens_per_second", "prefill_seconds", "draft_tokens_proposed", "draft_tokens_accepted"}`
 (`cached_tokens`: prompt tokens taken from the cache, not run again, so the
-prefill runs only the rest), and the
+prefill runs only the rest; the draft counts are those of `--speculate ngram`,
+which `chat` takes as `generate` does), and the
 streamed text goes to stderr.
 
 ## Serve a model over HTTP: `serve`
