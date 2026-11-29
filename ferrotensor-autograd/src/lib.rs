@@ -30,6 +30,31 @@ pub use muon::{is_muon_param, muon_scale, Muon, MuonCheckpoint, MUON_MOMENTUM};
 
 thread_local! {
     static GRAD_ENABLED: Cell<bool> = const { Cell::new(true) };
+    static ADAPTERS_ENABLED: Cell<bool> = const { Cell::new(true) };
+}
+
+/// Run `f` with every LoRA adapter switched off on this thread: a layer that
+/// holds an adapter returns the output of its base weight alone, as if the
+/// adapter were not there. The base weights are read in place, so a
+/// reference model costs no second copy of them.
+///
+/// Calls nest, and the previous state is restored when `f` returns or
+/// panics. Run it inside [`no_grad`] when no gradient is wanted.
+pub fn without_adapters<R>(f: impl FnOnce() -> R) -> R {
+    struct Restore(bool);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            ADAPTERS_ENABLED.with(|enabled| enabled.set(self.0));
+        }
+    }
+    let _restore = Restore(ADAPTERS_ENABLED.with(|enabled| enabled.replace(false)));
+    f()
+}
+
+/// Whether LoRA adapters are applied on this thread: `false` inside
+/// [`without_adapters`].
+pub fn adapters_enabled() -> bool {
+    ADAPTERS_ENABLED.with(Cell::get)
 }
 
 /// Run `f` without recording ops on this thread: every tensor an op returns

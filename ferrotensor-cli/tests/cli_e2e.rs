@@ -1994,3 +1994,206 @@ fn serve_on_a_missing_model_exits_with_2() {
     assert_eq!(run.status.code(), Some(2), "stderr: {stderr}");
     assert!(stderr.contains("does not exist"), "stderr: {stderr}");
 }
+
+/// Preference pairs over the words of the tiny tokenizer, written as JSONL.
+fn write_preferences(path: &Path, pairs: usize) {
+    let mut lines = String::new();
+    for i in 0..pairs {
+        let a = 4 + (i * 3) % 50;
+        lines.push_str(&format!(
+            "{{\"prompt\": \"w{a} w{}\", \"chosen\": \"w{} w{}\", \"rejected\": \"w{} w{}\"}}\n",
+            a + 1,
+            a + 2,
+            a + 3,
+            a + 5,
+            a + 6
+        ));
+    }
+    std::fs::write(path, lines).expect("write preferences");
+}
+
+fn dpo_train_args<'a>(model: &'a Path, data: &'a Path, out: &'a Path) -> Vec<&'a str> {
+    vec![
+        "train",
+        "--model",
+        s(model),
+        "--data",
+        s(data),
+        "--task",
+        "dpo",
+        "--no-chat-template",
+        "--seq-len",
+        "16",
+        "--out",
+        s(out),
+        "--lora-rank",
+        "4",
+    ]
+}
+
+/// A preference file with a line that lacks `rejected` is refused with exit
+/// code 2, naming the line and the field, before the model loads.
+#[test]
+fn dpo_data_with_a_missing_field_exits_with_2() {
+    let model = model_dir("dpo-missing-field");
+    let tmp = common::TempDir::new("dpo-missing-field-data");
+    let data = tmp.path().join("pairs.jsonl");
+    std::fs::write(
+        &data,
+        "{\"prompt\": \"w5\", \"chosen\": \"w6\", \"rejected\": \"w7\"}\n\
+         {\"prompt\": \"w5\", \"chosen\": \"w6\"}\n",
+    )
+    .expect("write data");
+    let mut args = dpo_train_args(model.path(), &data, tmp.path());
+    args.push("--json");
+    let run = ferrotensor(&args);
+    let stdout = text(&run.stdout);
+    assert_eq!(run.status.code(), Some(2), "stdout: {stdout}");
+    let json: serde_json::Value = serde_json::from_str(&stdout).expect("error json");
+    let error = json["error"].as_str().expect("error string");
+    assert!(error.contains("line 2"), "{error}");
+    assert!(error.contains("rejected"), "{error}");
+    assert!(!text(&run.stderr).contains("panicked"));
+}
+
+/// The flags and files `--task dpo` does not support exit with 2.
+#[test]
+fn dpo_refuses_what_it_does_not_support_with_2() {
+    let model = model_dir("dpo-refusals");
+    let tmp = common::TempDir::new("dpo-refusals-data");
+    let data = tmp.path().join("pairs.jsonl");
+    write_preferences(&data, 4);
+    let text_file = tmp.path().join("corpus.txt");
+    std::fs::write(&text_file, "w5 w6 w7\n").expect("write text");
+    let (m, d) = (s(model.path()), s(&data));
+    let finetune = ["finetune", "--model", m, "--data", d, "--task", "dpo"];
+    let full_weights = ["train", "--model", m, "--data", d, "--task", "dpo"];
+    let ranks = ["--world-size", "2", "--rank", "0"];
+    let cases: Vec<(Vec<&str>, &str)> = vec![
+        (finetune.to_vec(), "finetune does not plan --task dpo"),
+        (
+            [&full_weights[..], &["--train-modules", "mlp"]].concat(),
+            "--train-modules lora",
+        ),
+        ([&full_weights[..], &ranks[..]].concat(), "--world-size"),
+        (
+            [&full_weights[..], &["--dpo-beta", "0"]].concat(),
+            "--dpo-beta",
+        ),
+        (
+            vec![
+                "train",
+                "--model",
+                m,
+                "--data",
+                s(&text_file),
+                "--task",
+                "dpo",
+            ],
+            "{\"prompt\", \"chosen\", \"rejected\"}",
+        ),
+    ];
+    for (args, message) in cases {
+        let run = ferrotensor(&args);
+        let stderr = text(&run.stderr);
+        assert_eq!(run.status.code(), Some(2), "{args:?}\nstderr: {stderr}");
+        assert!(stderr.contains(message), "{args:?}\nstderr: {stderr}");
+    }
+}
+
+/// Training on preference pairs writes the adapter and the DPO keys, and
+/// `eval --task dpo` reports the same keys on a held-out file.
+#[test]
+#[ignore = "needs a GPU"]
+fn dpo_trains_and_evaluates_with_reward_keys() {
+    let model = model_dir("dpo-train");
+    let out = common::TempDir::new("dpo-train-out");
+    let data = out.path().join("pairs.jsonl");
+    write_preferences(&data, 8);
+    let mut args = dpo_train_args(model.path(), &data, out.path());
+    args.extend([
+        "--max-steps",
+        "4",
+        "--batch-size",
+        "2",
+        "--grad-accum",
+        "1",
+        "--log-every",
+        "1",
+        "--lr",
+        "0.01",
+        "--dpo-beta",
+        "0.5",
+        "--eval-data",
+        s(&data),
+        "--json",
+    ]);
+    let run = ferrotensor(&args);
+    assert_success(&run);
+    let summary: serde_json::Value = serde_json::from_str(&text(&run.stdout)).expect("summary");
+    assert_eq!(summary["steps"], 4);
+    assert_eq!(summary["dpo_beta"], 0.5);
+    for key in ["rewards_chosen", "rewards_rejected", "reward_accuracy"] {
+        assert!(summary[key].is_number(), "{key} in {summary}");
+    }
+    let accuracy = summary["reward_accuracy"].as_f64().expect("number");
+    assert!((0.0..=1.0).contains(&accuracy), "{summary}");
+    // The adapters start at zero, so the first loss is that of equal policies.
+    let first = summary["first_loss"].as_f64().expect("first loss");
+    assert!((first - std::f64::consts::LN_2).abs() < 0.2, "{summary}");
+    assert!(summary["eval_loss_before"].is_number(), "{summary}");
+    assert!(summary["eval_loss_after"].is_number(), "{summary}");
+    let metrics = std::fs::read_to_string(out.path().join("metrics.jsonl")).expect("metrics");
+    let logged = metrics
+        .lines()
+        .filter_map(|l| serde_json::from_str::<serde_json::Value>(l).ok())
+        .filter(|row| row.get("reward_accuracy").is_some())
+        .count();
+    assert_eq!(logged, 4, "one logged window per step: {metrics}");
+
+    let adapter = out.path().join("lora_adapters.safetensors");
+    let eval = ferrotensor(&[
+        "eval",
+        "--model",
+        s(model.path()),
+        "--data",
+        s(&data),
+        "--task",
+        "dpo",
+        "--no-chat-template",
+        "--seq-len",
+        "16",
+        "--dpo-beta",
+        "0.5",
+        "--lora",
+        s(&adapter),
+        "--json",
+    ]);
+    assert_success(&eval);
+    let report: serde_json::Value = serde_json::from_str(&text(&eval.stdout)).expect("report");
+    assert_eq!(report["examples"], 8);
+    assert_eq!(report["dpo_beta"], 0.5);
+    assert!(report["loss"].is_number() && report.get("perplexity").is_none());
+    for key in ["rewards_chosen", "rewards_rejected", "reward_accuracy"] {
+        assert!(report[key].is_number(), "{key} in {report}");
+    }
+    // Without an adapter the policy is the reference: zero rewards.
+    let base = ferrotensor(&[
+        "eval",
+        "--model",
+        s(model.path()),
+        "--data",
+        s(&data),
+        "--task",
+        "dpo",
+        "--no-chat-template",
+        "--seq-len",
+        "16",
+        "--json",
+    ]);
+    assert_success(&base);
+    let report: serde_json::Value = serde_json::from_str(&text(&base.stdout)).expect("report");
+    assert!(report["rewards_chosen"].as_f64().expect("number").abs() < 1e-3);
+    let loss = report["loss"].as_f64().expect("loss");
+    assert!((loss - std::f64::consts::LN_2).abs() < 1e-3, "{report}");
+}

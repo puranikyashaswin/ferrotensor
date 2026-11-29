@@ -29,6 +29,7 @@ pub mod classify;
 pub mod data;
 pub mod demo;
 pub mod distributed;
+pub mod dpo;
 pub mod gguf;
 mod head_loss;
 pub mod memory;
@@ -38,8 +39,12 @@ pub mod pretrain;
 pub mod scaler;
 
 pub use classify::{ClassifierStepStats, ClassifierTrainer};
-pub use data::{build_sft_example, Batch, DataLoader, Dataset, TextDataset, TrainingExample};
+pub use data::{
+    build_sft_example, Batch, DataLoader, Dataset, PreferencePair, PreferenceRecord, TextDataset,
+    TrainingExample,
+};
 pub use demo::{print_banner, run_demo, DemoConfig};
+pub use dpo::{DpoMeans, DpoStats};
 pub use scaler::{GradScaler, GradScalerStats};
 
 pub use distributed::FileGradSyncConfig;

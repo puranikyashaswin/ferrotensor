@@ -4,7 +4,7 @@
 //! [`flash_attention`].
 
 use crate::family::Act;
-use ferrotensor_autograd::Tensor;
+use ferrotensor_autograd::{adapters_enabled, Tensor};
 use ferrotensor_backend::{ComputeEngine, DType, RopeFreqs, UnifiedTensor, WgpuContext};
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -126,7 +126,9 @@ pub struct Linear {
 
 impl Linear {
     fn project_2d(&self, engine: &ComputeEngine, x: &Tensor) -> Tensor {
-        let mut out = match &self.lora {
+        // Inside `without_adapters` the layer is its base weight alone.
+        let adapter = self.lora.as_ref().filter(|_| adapters_enabled());
+        let mut out = match adapter {
             Some(lora) => {
                 // The scale goes on (x @ A), which is [rows, rank]. A scale
                 // within an epsilon of 1 is taken as exactly 1.

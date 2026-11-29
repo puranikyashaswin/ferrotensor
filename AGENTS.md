@@ -81,6 +81,14 @@ its `.state.json` and `.state.safetensors` for `--resume`, `metrics.jsonl` and
   `--no-chat-template`.
 - Pretraining (`--task pretrain`): `.txt` lines, a `.json` array of strings or
   token ids, or packed little-endian `u32` tokens in `.bin`.
+- Preferences (`--task dpo`, with `train` and `eval`): `.jsonl`, one
+  `{"prompt": ..., "chosen": ..., "rejected": ...}` object per line with an
+  optional `"system"`, or a `.json` array of them. Wrapped in ChatML as for
+  SFT unless `--no-chat-template`. `--dpo-beta` (default 0.1) is the
+  temperature of the loss. DPO trains LoRA adapters only: the reference is the
+  frozen base with the adapter off, so no second copy of the weights is kept.
+  `--batch-size` counts pairs; a forward pass holds at most 4 pairs, and a
+  larger batch runs in several passes.
 
 ## JSON output
 
@@ -92,8 +100,8 @@ is `null`. On an error stdout carries `{"error": "<message>"}` instead.
 |---|---|
 | `plan` | `adapter`, `backend`, `device_type`, `budget_mib`, `budget_source`, `model`, `parameters`, `chosen`, `estimated_peak_mib`, `margin`, `fits`, `train_command`, `notes`; without `--model` the per-model keys are in a `models` array |
 | `finetune` | `chosen` (`batch_size`, `seq_len`, `rank`, `precision`, `checkpoint_blocks`), `grad_accum`, `budget_mib`, `estimated_peak_mib`, `fits`, then every `train` key |
-| `train` | `steps`, `first_loss`, `final_loss`, `eval_loss_before`, `eval_loss_after` (null without `--eval-data`), `measured_peak_mib`, `seconds`, `out_dir`, `adapter` (null on ranks above 0, which save nothing), and with `--q4-weights` only, `q4_weights` (`modules`, `skip`, `group`, `tensors`: the 4-bit selection and how many tensors it stored at 4 bits), and with `FERROTENSOR_EXPERIMENTAL=1` on a GPU with f16 cooperative matrices only, `loss_scaler` (`scale`, `skipped_steps`, `f16_overflows`: the dynamic loss scale at the end, the optimizer steps it skipped on overflow, and the matmul workgroups that clamped an input past the f16 range), and with `FERROTENSOR_AUTOTUNE` on in that setting only, `autotune` (`mode`, `seconds` spent on trials, `shapes_tuned`, `shapes_cached`, `shapes_open`, `budget_exhausted`, `cache_file`) |
-| `eval` | `examples`, `tokens`, `loss`, `perplexity`, `seconds` |
+| `train` | `steps`, `first_loss`, `final_loss`, `eval_loss_before`, `eval_loss_after` (null without `--eval-data`), `measured_peak_mib`, `seconds`, `out_dir`, `adapter` (null on ranks above 0, which save nothing), and with `--q4-weights` only, `q4_weights` (`modules`, `skip`, `group`, `tensors`: the 4-bit selection and how many tensors it stored at 4 bits), and with `FERROTENSOR_EXPERIMENTAL=1` on a GPU with f16 cooperative matrices only, `loss_scaler` (`scale`, `skipped_steps`, `f16_overflows`: the dynamic loss scale at the end, the optimizer steps it skipped on overflow, and the matmul workgroups that clamped an input past the f16 range), and with `FERROTENSOR_AUTOTUNE` on in that setting only, `autotune` (`mode`, `seconds` spent on trials, `shapes_tuned`, `shapes_cached`, `shapes_open`, `budget_exhausted`, `cache_file`), and with `--task dpo` only, `rewards_chosen` and `rewards_rejected` (`dpo_beta` times the log-ratio of the policy to the reference, the mean over the pairs of the last logged window), `reward_accuracy` (the share of those pairs whose chosen reward is above the rejected one) and `dpo_beta`; `first_loss`, `final_loss` and the eval losses are then DPO losses |
+| `eval` | `examples`, `tokens`, `loss`, `perplexity`, `seconds`; with `--task dpo`, `examples` counts pairs, `loss` is the DPO loss, `perplexity` is absent, and `rewards_chosen`, `rewards_rejected`, `reward_accuracy` and `dpo_beta` are the means over the whole file |
 | `generate` | `text`, `prompt_tokens`, `new_tokens`, `tokens_per_second` (decode speed: one-token forward passes after the prompt per second, prompt time left out; null when none ran), `prefill_seconds` (time to run the prompt), `kv_cache`, and with `--profile` only, `profile` (`kernel_timing`, `prefill` and `decode`: see [GPU time by kernel](#gpu-time-by-kernel---profile)) |
 | `chat` | one object per reply, each on its own line: `reply`, `prompt_tokens` (the whole conversation), `cached_tokens` (prompt tokens taken from the KV cache of earlier turns, not run again), `new_tokens`, `tokens_per_second` and `prefill_seconds` (as for `generate`; with the kept cache the prefill runs only the uncached tokens) |
 | `merge` | `out_dir`, `merged` (tensors with the adapter added), `copied` (tensors copied byte for byte) |
@@ -153,7 +161,12 @@ id that is not in the Hugging Face cache or whose snapshot has no `config.json` 
 `hf download <id>`); a flag
 value out of range; `serve` finding its address in use or not bindable (the
 message names it, and the model is not loaded) or a model whose tokenizer has no
-ChatML tokens; a `--q4-modules` / `--q4-skip` selection that matches no
+ChatML tokens; `--task dpo` with `finetune` (the planner does not count
+two sequences per pair or the reference pass yet; use `train`), with
+`--train-modules` other than `lora`, with `--world-size` above 1, with a
+`--dpo-beta` that is not a positive number, with a `.txt` or `.bin` file, with
+a record that lacks `prompt`, `chosen` or `rejected`, or with no usable pair;
+a `--q4-modules` / `--q4-skip` selection that matches no
 weight; `--q8-weights` on `finetune`, `train` or `classify-train`, or with a file of
 trained base weights; a dataset with no usable examples; no GPU adapter;
 `plan` or `finetune` finding no configuration that fits; `train` or

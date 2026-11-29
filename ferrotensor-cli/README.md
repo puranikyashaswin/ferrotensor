@@ -114,6 +114,9 @@ ferrotensor chat --model HuggingFaceTB/SmolLM2-135M
   `{"prompt": ..., "response": ...}` objects, optional `"system"`.
 - Pretraining data (`--task pretrain`): `.txt` lines, a `.json` array of
   strings or token ids, or packed little-endian `u32` tokens in `.bin`.
+- Preference data (`--task dpo`): `.jsonl` or a `.json` array of
+  `{"prompt": ..., "chosen": ..., "rejected": ...}` objects, optional
+  `"system"`. See [Preference tuning](#preference-tuning---task-dpo).
 - Outputs in `--out`: `lora_adapters.safetensors` (+ `.state.json` and
   `.state.safetensors` for `--resume`; with `--train-modules` other than `lora` the file is
   `trained_weights.safetensors` and holds the f32 base weights that
@@ -285,6 +288,40 @@ lies more than `√(n − 1)` standard deviations from the mean (3.9 for 16). Wi
 `name`, `shape`, `relative_error`, `max_abs_error`, `groups`,
 `outlier_groups` and `outlier_fraction`. The embedding is reported too: with
 tied embeddings it is also `lm_head`.
+
+## Preference tuning: `--task dpo`
+
+`train --task dpo` runs Direct Preference Optimization on a LoRA adapter. Each
+line of the data file holds a prompt and two answers:
+
+```json
+{"prompt": "Name a prime above 10.", "chosen": "11 is prime.", "rejected": "12 is prime."}
+{"system": "Answer in one line.", "prompt": "Capital of France?", "chosen": "Paris.", "rejected": "Lyon."}
+```
+
+```bash
+ferrotensor train --model DIR --task dpo --data prefs.jsonl --eval-data prefs-val.jsonl \
+  --batch-size 2 --grad-accum 4 --seq-len 256 --dpo-beta 0.1 --json
+ferrotensor eval --model DIR --task dpo --data prefs-val.jsonl \
+  --lora outputs/run/lora_adapters.safetensors --json
+```
+
+The loss of a pair is `-log sigmoid(beta * ((policy_chosen - ref_chosen) -
+(policy_rejected - ref_rejected)))`, where each term is the summed log
+probability of the response tokens and the prompt is masked. The reference is
+the frozen base model with the adapter switched off, so no second copy of the
+weights is loaded. `--dpo-beta` defaults to 0.1. `--batch-size` counts pairs,
+and one forward pass holds at most 4 of them.
+
+Every logged step adds `rewards_chosen`, `rewards_rejected` (`beta` times the
+log-ratio, averaged over the logged window), `reward_accuracy` (the share of
+pairs with a higher chosen reward) and `dpo_beta` to `metrics.jsonl`, and the
+last window to the `--json` object. `eval --task dpo` reports the same keys
+over the whole file, with the loss in place of `perplexity`.
+
+DPO needs `--train-modules lora` and one process (`--world-size 1`).
+`finetune --task dpo` exits with 2, because the planner does not count the
+reference pass; set `--batch-size`, `--grad-accum` and `--seq-len` on `train`.
 
 ## Fine-tune in one command: `finetune`
 

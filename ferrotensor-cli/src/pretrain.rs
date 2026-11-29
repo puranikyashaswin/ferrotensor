@@ -335,6 +335,7 @@ fn train_args(args: &PretrainArgs, seq_len: usize) -> TrainArgs {
             seq_len,
             max_samples: None,
             no_chat_template: true,
+            dpo_beta: ferrotensor_trainer::dpo::DEFAULT_BETA,
         },
         out: args.out.clone(),
         save_lora: None,

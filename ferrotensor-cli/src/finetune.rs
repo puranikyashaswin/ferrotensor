@@ -153,6 +153,13 @@ pub fn run(args: FinetuneArgs, user_set: UserSet) -> Result<()> {
         force,
     } = args;
     super::refuse_q8_training(&train_args.model)?;
+    if train_args.data.task == crate::Task::Dpo {
+        return Err(unmet(
+            "finetune does not plan --task dpo yet: its memory estimate is fitted to SFT \
+             and does not count two sequences per pair or the reference pass; \
+             use train --task dpo with --batch-size, --grad-accum and --seq-len set",
+        ));
+    }
     if train_args.lite {
         return Err(unmet(
             "finetune picks the memory settings itself; drop --lite or use train --lite",
@@ -408,6 +415,7 @@ mod tests {
                 f16_tensors: None,
                 loss_scaler: None,
                 autotune: None,
+                dpo: None,
             },
         };
         assert_eq!(
