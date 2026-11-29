@@ -1,0 +1,274 @@
+//! `--rslora` and `--lora-plus-ratio` of `train` and `finetune`: flag checks
+//! on the host, and on the GPU the scale an adapter file carries and what
+//! `merge` makes of it.
+//!
+//! The GPU tests are `#[ignore]`d by default. Run them with:
+//!
+//! ```text
+//! cargo test -p ferrotensor-cli --test lora_variants -- --ignored --test-threads=1
+//! ```
+
+#![allow(clippy::expect_used, clippy::panic)]
+
+mod common;
+
+use std::path::Path;
+use std::process::{Command, Output};
+
+fn ferrotensor(args: &[&str]) -> Output {
+    Command::new(env!("CARGO_BIN_EXE_ferrotensor"))
+        .args(args)
+        .output()
+        .expect("run the ferrotensor binary")
+}
+
+fn text(bytes: &[u8]) -> String {
+    String::from_utf8_lossy(bytes).into_owned()
+}
+
+fn s(p: &Path) -> &str {
+    p.to_str().expect("utf-8 path")
+}
+
+fn model_dir(tag: &str) -> common::TempDir {
+    let dir = common::TempDir::new(tag);
+    common::write_tiny_llama(dir.path());
+    common::write_tiny_tokenizer(dir.path());
+    dir
+}
+
+/// `command` (`train` or `finetune`) on a pretrain-task token file, with
+/// `extra` appended.
+fn run(command: &str, model: &Path, out: &Path, extra: &[&str]) -> Output {
+    let data = out.join("tokens.bin");
+    if !data.exists() {
+        common::write_token_bin(&data, 400);
+    }
+    let mut args = vec![
+        command,
+        "--model",
+        s(model),
+        "--data",
+        s(&data),
+        "--task",
+        "pretrain",
+        "--seq-len",
+        "16",
+        "--out",
+        s(out),
+        "--max-steps",
+        "2",
+        "--grad-accum",
+        "1",
+        "--log-every",
+        "1",
+    ];
+    args.extend_from_slice(extra);
+    ferrotensor(&args)
+}
+
+#[test]
+fn a_bad_ratio_or_a_variant_without_lora_exits_with_2_and_trains_nothing() {
+    let model = model_dir("variants-flags");
+    for command in ["train", "finetune"] {
+        for (extra, mention) in [
+            (vec!["--lora-plus-ratio", "0"], "--lora-plus-ratio"),
+            (vec!["--lora-plus-ratio=-1"], "--lora-plus-ratio"),
+            (vec!["--lora-plus-ratio", "nan"], "--lora-plus-ratio"),
+            (vec!["--lora-plus-ratio", "inf"], "--lora-plus-ratio"),
+            (vec!["--rslora", "--train-modules", "attn"], "--rslora"),
+            (
+                vec!["--lora-plus-ratio", "2", "--train-modules", "full"],
+                "--lora-plus-ratio",
+            ),
+        ] {
+            let out = common::TempDir::new("variants-flags-out");
+            let result = run(command, model.path(), out.path(), &extra);
+            let stderr = text(&result.stderr);
+            assert_eq!(
+                result.status.code(),
+                Some(2),
+                "{command} {extra:?}\nstdout: {}\nstderr: {stderr}",
+                text(&result.stdout)
+            );
+            assert!(
+                stderr.contains(mention),
+                "{command} {extra:?} should name {mention}: {stderr}"
+            );
+            assert!(
+                !out.path().join("lora_adapters.safetensors").exists(),
+                "{command} {extra:?} wrote an adapter"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_json_run_with_a_bad_ratio_prints_the_error_object() {
+    let model = model_dir("variants-json");
+    let out = common::TempDir::new("variants-json-out");
+    let result = run(
+        "train",
+        model.path(),
+        out.path(),
+        &["--lora-plus-ratio", "0", "--json"],
+    );
+    assert_eq!(result.status.code(), Some(2));
+    let json: serde_json::Value = serde_json::from_slice(&result.stdout).expect("one JSON object");
+    assert!(
+        json["error"]
+            .as_str()
+            .is_some_and(|e| e.contains("--lora-plus-ratio")),
+        "{json}"
+    );
+}
+
+#[test]
+fn pretrain_has_neither_flag() {
+    for flag in ["--rslora", "--lora-plus-ratio=2"] {
+        let result = ferrotensor(&["pretrain", "--data", "x.txt", "--out", "y", flag]);
+        assert_eq!(result.status.code(), Some(2), "{flag}");
+        assert!(
+            text(&result.stderr).contains("unexpected argument"),
+            "{flag}: {}",
+            text(&result.stderr)
+        );
+    }
+}
+
+/// The `rank` and `alpha` metadata of an adapter file.
+fn rank_and_alpha(adapter: &Path) -> (usize, f32) {
+    let bytes = std::fs::read(adapter).expect("read adapter");
+    let (_, header) = safetensors::tensor::SafeTensors::read_metadata(&bytes).expect("header");
+    let meta = header.metadata().clone().expect("metadata");
+    (
+        meta["rank"].parse().expect("rank"),
+        meta["alpha"].parse().expect("alpha"),
+    )
+}
+
+fn floats(view: &safetensors::tensor::TensorView<'_>) -> Vec<f32> {
+    view.data()
+        .chunks_exact(4)
+        .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+        .collect()
+}
+
+#[test]
+#[ignore = "needs a GPU"]
+fn the_adapter_scale_is_alpha_over_sqrt_rank_with_rslora_and_alpha_over_rank_without() {
+    let model = model_dir("variants-scale");
+    let (rank, alpha) = (8usize, 16.0f64);
+    for (rslora, want) in [
+        (false, alpha / rank as f64),
+        (true, alpha / (rank as f64).sqrt()),
+    ] {
+        let out = common::TempDir::new("variants-scale-out");
+        let mut extra = vec!["--lora-rank", "8", "--lora-alpha", "16"];
+        if rslora {
+            extra.push("--rslora");
+        }
+        let result = run("train", model.path(), out.path(), &extra);
+        assert!(result.status.success(), "stderr: {}", text(&result.stderr));
+        let (saved_rank, saved_alpha) =
+            rank_and_alpha(&out.path().join("lora_adapters.safetensors"));
+        assert_eq!(saved_rank, rank);
+        let scale = f64::from(saved_alpha) / saved_rank as f64;
+        assert!(
+            (scale - want).abs() <= 1e-6 * want,
+            "rslora {rslora}: scale {scale}, want {want}"
+        );
+    }
+}
+
+#[test]
+#[ignore = "needs a GPU"]
+fn merge_adds_alpha_over_sqrt_rank_times_b_a_for_an_rslora_adapter() {
+    let model = model_dir("variants-merge");
+    let out = common::TempDir::new("variants-merge-out");
+    let result = run(
+        "train",
+        model.path(),
+        out.path(),
+        &[
+            "--lora-rank",
+            "8",
+            "--lora-alpha",
+            "16",
+            "--rslora",
+            "--lr",
+            "1e-2",
+            "--warmup-steps",
+            "0",
+        ],
+    );
+    assert!(result.status.success(), "stderr: {}", text(&result.stderr));
+    let adapter = out.path().join("lora_adapters.safetensors");
+    let merged_dir = out.path().join("merged");
+    let merge = ferrotensor(&[
+        "merge",
+        "--model",
+        s(model.path()),
+        "--lora",
+        s(&adapter),
+        "--out",
+        s(&merged_dir),
+    ]);
+    assert!(merge.status.success(), "stderr: {}", text(&merge.stderr));
+
+    let adapter_bytes = std::fs::read(&adapter).expect("adapter");
+    let adapter_file =
+        safetensors::tensor::SafeTensors::deserialize(&adapter_bytes).expect("adapter file");
+    let base_bytes = std::fs::read(model.path().join("model.safetensors")).expect("base");
+    let base_file = safetensors::tensor::SafeTensors::deserialize(&base_bytes).expect("base file");
+    let merged_bytes = std::fs::read(merged_dir.join("model.safetensors")).expect("merged");
+    let merged_file =
+        safetensors::tensor::SafeTensors::deserialize(&merged_bytes).expect("merged file");
+
+    // The scale from the arguments, not from the file: 16 / sqrt(8).
+    let scale = 16.0f64 / 8.0f64.sqrt();
+    let (rank, hidden) = (8usize, common::HIDDEN);
+    let mut largest_delta = 0.0f64;
+    for layer in 0..common::LAYERS {
+        let module = format!("model.layers.{layer}.self_attn.q_proj");
+        let a = floats(
+            &adapter_file
+                .tensor(&format!("{module}.lora_A.weight"))
+                .expect("A"),
+        );
+        let b = floats(
+            &adapter_file
+                .tensor(&format!("{module}.lora_B.weight"))
+                .expect("B"),
+        );
+        let base = floats(
+            &base_file
+                .tensor(&format!("{module}.weight"))
+                .expect("base weight"),
+        );
+        let merged = floats(
+            &merged_file
+                .tensor(&format!("{module}.weight"))
+                .expect("merged weight"),
+        );
+        // A is [in, rank], B is [rank, out], the weight is [out, in].
+        for o in 0..hidden {
+            for i in 0..hidden {
+                let delta: f64 = (0..rank)
+                    .map(|r| f64::from(a[i * rank + r]) * f64::from(b[r * hidden + o]))
+                    .sum::<f64>()
+                    * scale;
+                let want = f64::from(base[o * hidden + i]) + delta;
+                let got = f64::from(merged[o * hidden + i]);
+                assert!(
+                    (got - want).abs() <= 2e-6,
+                    "{module}[{o}][{i}]: merged {got}, want {want}"
+                );
+                largest_delta = largest_delta.max(delta.abs());
+            }
+        }
+    }
+    // The check is not vacuous: the adapter moved the weights by far more
+    // than the tolerance, and a scale of alpha / rank would be caught.
+    assert!(largest_delta > 1e-3, "largest delta {largest_delta}");
+}
