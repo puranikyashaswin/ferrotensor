@@ -1,6 +1,6 @@
-//! `--rslora` and `--lora-plus-ratio` of `train` and `finetune`: flag checks
-//! on the host, and on the GPU the scale an adapter file carries and what
-//! `merge` makes of it.
+//! `--rslora`, `--lora-plus-ratio` and `--lora-init pissa` of `train` and
+//! `finetune`: flag checks on the host, and on the GPU the scale an adapter
+//! file carries and what `merge` makes of it.
 //!
 //! The GPU tests are `#[ignore]`d by default. Run them with:
 //!
@@ -341,4 +341,146 @@ fn a_resume_with_another_rslora_flag_or_ratio_exits_with_2() {
         &["--resume", adapter, "--rslora", "--lora-plus-ratio", "4"],
     );
     assert!(result.status.success(), "stderr: {}", text(&result.stderr));
+}
+
+#[test]
+fn pissa_is_refused_for_quantized_or_trainable_bases_with_exit_2_and_trains_nothing() {
+    let model = model_dir("pissa-flags");
+    for command in ["train", "finetune"] {
+        for extra in [
+            vec!["--lora-init", "pissa", "--q4-weights"],
+            vec!["--lora-init", "pissa", "--q8-weights"],
+            vec!["--lora-init", "pissa", "--train-modules", "attn"],
+            vec!["--lora-init", "pissa", "--train-modules", "full"],
+        ] {
+            let out = common::TempDir::new("pissa-flags-out");
+            let result = run(command, model.path(), out.path(), &extra);
+            let stderr = text(&result.stderr);
+            assert_eq!(
+                result.status.code(),
+                Some(2),
+                "{command} {extra:?}\nstdout: {}\nstderr: {stderr}",
+                text(&result.stdout)
+            );
+            assert!(
+                stderr.contains("--lora-init pissa"),
+                "{command} {extra:?} should name the flag: {stderr}"
+            );
+            let written: Vec<_> = std::fs::read_dir(out.path())
+                .expect("read the output directory")
+                .filter_map(|e| e.ok())
+                .map(|e| e.file_name())
+                .filter(|n| n.to_string_lossy().contains("safetensors"))
+                .collect();
+            assert!(written.is_empty(), "{command} {extra:?} wrote {written:?}");
+        }
+    }
+}
+
+#[test]
+fn an_unknown_init_is_a_usage_error() {
+    let result = ferrotensor(&["train", "--lora-init", "svd", "--data", "x", "--model", "m"]);
+    assert_eq!(result.status.code(), Some(2));
+    assert!(
+        text(&result.stderr).contains("possible values"),
+        "{}",
+        text(&result.stderr)
+    );
+}
+
+#[test]
+#[ignore = "needs a GPU"]
+fn merge_of_a_pissa_run_adds_the_trained_adapter_to_the_residual_weights() {
+    let model = model_dir("pissa-merge");
+    let out = common::TempDir::new("pissa-merge-out");
+    let result = run(
+        "train",
+        model.path(),
+        out.path(),
+        &[
+            "--lora-init",
+            "pissa",
+            "--lora-rank",
+            "8",
+            "--lora-alpha",
+            "16",
+            "--lr",
+            "1e-2",
+            "--warmup-steps",
+            "0",
+            "--f32-weights",
+        ],
+    );
+    assert!(result.status.success(), "stderr: {}", text(&result.stderr));
+    let adapter = out.path().join("lora_adapters.safetensors");
+    let residual = out
+        .path()
+        .join("lora_adapters.safetensors.pissa_base.safetensors");
+    assert!(
+        residual.is_file(),
+        "the residual file is next to the adapter"
+    );
+    let merged_dir = out.path().join("merged");
+    let merge = ferrotensor(&[
+        "merge",
+        "--model",
+        s(model.path()),
+        "--lora",
+        s(&adapter),
+        "--out",
+        s(&merged_dir),
+    ]);
+    assert!(merge.status.success(), "stderr: {}", text(&merge.stderr));
+
+    let adapter_bytes = std::fs::read(&adapter).expect("adapter");
+    let adapter_file =
+        safetensors::tensor::SafeTensors::deserialize(&adapter_bytes).expect("adapter file");
+    let residual_bytes = std::fs::read(&residual).expect("residual");
+    let residual_file =
+        safetensors::tensor::SafeTensors::deserialize(&residual_bytes).expect("residual file");
+    let base_bytes = std::fs::read(model.path().join("model.safetensors")).expect("base");
+    let base_file = safetensors::tensor::SafeTensors::deserialize(&base_bytes).expect("base file");
+    let merged_bytes = std::fs::read(merged_dir.join("model.safetensors")).expect("merged");
+    let merged_file =
+        safetensors::tensor::SafeTensors::deserialize(&merged_bytes).expect("merged file");
+
+    let scale = 16.0f64 / 8.0f64;
+    let (rank, hidden) = (8usize, common::HIDDEN);
+    let mut largest_delta = 0.0f64;
+    let mut residual_vs_base = 0.0f64;
+    for layer in 0..common::LAYERS {
+        let module = format!("model.layers.{layer}.self_attn.q_proj");
+        let get = |file: &safetensors::tensor::SafeTensors<'_>, name: String| {
+            floats(&file.tensor(&name).expect("tensor"))
+        };
+        let a = get(&adapter_file, format!("{module}.lora_A.weight"));
+        let b = get(&adapter_file, format!("{module}.lora_B.weight"));
+        let base = get(&base_file, format!("{module}.weight"));
+        let res = get(&residual_file, format!("{module}.weight"));
+        let merged = get(&merged_file, format!("{module}.weight"));
+        for o in 0..hidden {
+            for i in 0..hidden {
+                let delta: f64 = (0..rank)
+                    .map(|r| f64::from(a[i * rank + r]) * f64::from(b[r * hidden + o]))
+                    .sum::<f64>()
+                    * scale;
+                let want = f64::from(res[o * hidden + i]) + delta;
+                let got = f64::from(merged[o * hidden + i]);
+                assert!(
+                    (got - want).abs() <= 2e-6,
+                    "{module}[{o}][{i}]: merged {got}, want {want}"
+                );
+                largest_delta = largest_delta.max(delta.abs());
+                residual_vs_base = residual_vs_base
+                    .max((f64::from(res[o * hidden + i]) - f64::from(base[o * hidden + i])).abs());
+            }
+        }
+    }
+    // Not vacuous: the adapter is large (it holds the top of the weight) and
+    // the residual is not the base weight.
+    assert!(largest_delta > 1e-3, "largest delta {largest_delta}");
+    assert!(
+        residual_vs_base > 1e-3,
+        "residual differs by {residual_vs_base}"
+    );
 }
