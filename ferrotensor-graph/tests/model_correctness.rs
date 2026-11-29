@@ -382,6 +382,61 @@ fn last_row_logits_with_f16_weights_match_the_cpu_reference() {
     assert_last_rows_match_the_reference("last-row-f16", true, 1e-2);
 }
 
+/// Cached decoding over 310 positions, so that the single-token steps attend
+/// over several chunks of keys. The model has 4 heads on 2 KV heads of size 8,
+/// which the decode attention takes in 32-key chunks here. Each row must equal
+/// the row of the CPU reference, and the greedy token must agree wherever the
+/// best logit leads the second by more than the tolerance.
+#[test]
+#[ignore = "needs a GPU"]
+fn cached_decoding_over_a_long_context_matches_the_cpu_reference() {
+    let (_dir, gpu, weights, model) = setup("long-context", false, false);
+    let total = 310;
+    let prompt = 300;
+    let ids: Vec<u32> = (0..total).map(|i| ((i * 7 + 3) % VOCAB) as u32).collect();
+    let expected = reference_forward(&weights, &ids);
+    let row = |pos: usize| &expected[pos * VOCAB..(pos + 1) * VOCAB];
+    let argmax = |x: &[f32]| {
+        x.iter()
+            .enumerate()
+            .fold((0, f32::NEG_INFINITY), |best, (i, &v)| {
+                if v > best.1 {
+                    (i, v)
+                } else {
+                    best
+                }
+            })
+    };
+    let mut cache = model.new_kv_cache(total).expect("all-attention model");
+    let out = model.forward_last_row(&gpu.engine, &ids[..prompt], 0, Some(&mut cache));
+    assert_close(
+        &host(&gpu, &out),
+        row(prompt - 1),
+        REFERENCE_TOL,
+        "prefill last row",
+    );
+    for pos in prompt..total {
+        let out = model.forward_last_row(&gpu.engine, &ids[pos..=pos], pos, Some(&mut cache));
+        let actual = host(&gpu, &out);
+        assert_close(
+            &actual,
+            row(pos),
+            REFERENCE_TOL,
+            &format!("cached step {pos}"),
+        );
+        let (want_id, best) = argmax(row(pos));
+        let second = row(pos)
+            .iter()
+            .enumerate()
+            .filter(|&(i, _)| i != want_id)
+            .map(|(_, &v)| v)
+            .fold(f32::NEG_INFINITY, f32::max);
+        if best - second > 2.0 * REFERENCE_TOL {
+            assert_eq!(argmax(&actual).0, want_id, "greedy token at step {pos}");
+        }
+    }
+}
+
 /// Without a cache: `forward_head_rows` at the last position of a prompt, and
 /// `forward_last_row` on a single id, both against the CPU reference.
 #[test]
