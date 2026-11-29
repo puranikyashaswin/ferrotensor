@@ -1,5 +1,6 @@
 //! Matrix multiplication kernels.
 
+use super::decode_matvec;
 use super::skinny::SkinnyTile;
 use super::small_m::{self, SmallMLaunch, SmallMTile};
 use super::{grid, uniform, ComputeEngine, Kernel};
@@ -86,6 +87,13 @@ pub enum MatmulPath {
         /// How many slices to split K into, or `None` for the heuristic's
         /// count.
         split: Option<u32>,
+    },
+    /// The decode matvec, for one row against a plainly stored f32 or f16
+    /// weight with a multiple of 8 columns.
+    DecodeMatvec {
+        /// Reduce with subgroup operations (the device must have them at one
+        /// size) instead of in workgroup memory.
+        subgroup: bool,
     },
 }
 
@@ -362,16 +370,43 @@ impl ComputeEngine {
                     ep,
                 )))
             }
+            MatmulPath::DecodeMatvec { subgroup } => {
+                if m != 1 || transposed_b {
+                    return Err(format!(
+                        "matmul_with_path: the decode matvec takes one row against a [K, N] weight, got {m} rows (transposed_b {transposed_b})"
+                    ));
+                }
+                if !matches!(b.dtype, DType::FP32 | DType::FP16) || !n.is_multiple_of(8) {
+                    return Err(format!(
+                        "matmul_with_path: the decode matvec reads an f32 or f16 b with a multiple of 8 columns, got {:?} with {n}",
+                        b.dtype
+                    ));
+                }
+                if !self.decode_matvec_fits() {
+                    return Err("matmul_with_path: this device cannot run the decode matvec".into());
+                }
+                let size = if subgroup {
+                    Some(self.decode_matvec_subgroup_size().ok_or_else(|| {
+                        "matmul_with_path: this device has no fixed subgroup size".to_string()
+                    })?)
+                } else {
+                    None
+                };
+                self.matvec_decode(ctx, (k, n), [a, b, out], size, ep);
+                Ok(None)
+            }
         }
     }
 
     /// Runs `out[M, N] = alpha * op(a) @ op(b) + beta * out` with the kernel
     /// that suits the shape and `b`'s storage, trying in order: the
     /// cooperative-matrix kernel for f16 weights when it is turned on, the
-    /// skinny kernel for f32 products with at most 64 columns, the small-M
-    /// kernel when [`small_m::routes`] takes the shape and a tile fits the
-    /// device, else [`matmul_previous`](Self::matmul_previous). Returns the
-    /// small-M tile and split when that kernel ran.
+    /// skinny kernel for f32 products with at most 64 columns, the decode
+    /// matvec for one row against a plainly stored weight that
+    /// [`decode_matvec::routes`] takes, the small-M kernel when
+    /// [`small_m::routes`] takes the shape and a tile fits the device, else
+    /// [`matmul_previous`](Self::matmul_previous). Returns the small-M tile
+    /// and split when that kernel ran.
     fn matmul_run(
         &self,
         ctx: &WgpuContext,
@@ -392,6 +427,15 @@ impl ComputeEngine {
         }
         if let Some((transposed_b, tile)) = self.skinny_route(layout, b.dtype, (m, n)) {
             self.matmul_skinny(ctx, transposed_b, (m, k, n), [a, b, out], tile, ep);
+            return None;
+        }
+        if m == 1
+            && matches!(layout, Layout::Plain)
+            && decode_matvec::routes(b.dtype, (k, n))
+            && self.decode_matvec_fits()
+        {
+            let subgroup = self.decode_matvec_subgroup_size();
+            self.matvec_decode(ctx, (k, n), [a, b, out], subgroup, ep);
             return None;
         }
         if let Some((transposed_b, tile)) = self.small_m_route(layout, b.dtype, (m, k, n)) {

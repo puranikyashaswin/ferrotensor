@@ -3162,6 +3162,178 @@ fn matvec_matches_cpu_for_every_storage_kind() {
     }
 }
 
+/// `(name, k, n)` of the one-row products the decode matvec is tested on: the
+/// SmolLM2 projections, then shapes that stress its tiling. A thread loads
+/// 4 rows of 8 columns and a workgroup covers 16 columns, so K off a
+/// multiple of 4 reaches the tail of the K loop, and N of 8 times an odd
+/// number leaves the last workgroup one block of columns short. The last two
+/// shapes have N off a multiple of 8, which the router keeps on the
+/// previous kernel.
+const DECODE_SHAPES: &[(&str, usize, usize)] = &[
+    ("135M q/o", 576, 576),
+    ("135M k/v", 576, 192),
+    ("135M gate/up", 576, 1536),
+    ("135M down", 1536, 576),
+    ("1.7B q/k/v/o", 2048, 2048),
+    ("1.7B gate/up", 2048, 8192),
+    ("1.7B down", 8192, 2048),
+    ("1.7B lm_head", 2048, 49152),
+    ("K 130", 130, 136),
+    ("K 131", 131, 264),
+    ("K 1001, N 200", 1001, 200),
+    ("N 152", 640, 152),
+    ("N 8", 192, 8),
+    ("K 577, N 97", 577, 97),
+    ("K 130, N 131", 130, 131),
+];
+
+#[test]
+#[ignore = "needs a GPU; run with --ignored --test-threads=1"]
+fn decode_matvec_matches_f64_at_smollm2_shapes() {
+    // One row against a [K, N] weight runs the decode matvec when the router
+    // takes the shape. Each shape runs as the router sends it, on the
+    // previous kernel, and on both variants of the decode matvec (the
+    // subgroup one only where the device has fixed-size subgroups), with
+    // f16 and f32 weights, and with the plain store and with
+    // `0.5 * product + 0.25 * out`. The store starts from an `out` of NaN,
+    // so a read of `out` with beta = 0 fails. The reference is f64 on the
+    // f16-rounded weight. The tolerance of 1e-3 + 1e-4 * |want| is far above
+    // the f32 summation noise (about 1e-5 at K = 8192, where an output has
+    // a magnitude near 5) and far below the 0.03 or so that one wrong product
+    // moves an output by.
+    let g = gpu();
+    let mut forced = vec![MatmulPath::DecodeMatvec { subgroup: false }];
+    if g.engine.decode_matvec_subgroup_size().is_some() {
+        forced.push(MatmulPath::DecodeMatvec { subgroup: true });
+    }
+    // A kernel binds a whole buffer, so a weight, input or output larger than
+    // the device's storage binding limit cannot run on it (software Vulkan
+    // allows 128 MiB, the 2048 x 49152 f16 weight is 192 MiB). Such a shape
+    // is skipped there, with a message, and runs where the limit allows.
+    let limit = g.ctx.device.limits().max_storage_buffer_binding_size;
+    let fits = |name: &str, kind: &str, bytes: usize| {
+        let ok = bytes as u64 <= limit;
+        if !ok {
+            eprintln!(
+                "skipping {name} {kind}: a buffer of {bytes} bytes is over this device's \
+                 max_storage_buffer_binding_size of {limit}"
+            );
+        }
+        ok
+    };
+    for (seed, &(name, k, n)) in DECODE_SHAPES.iter().enumerate() {
+        let seed = seed as u64;
+        let io_bytes = 4 * k.max(n);
+        let f16_fits = fits(name, "f16", (2 * k * n).max(io_bytes));
+        let f32_fits = k * n <= 4_000_000 && fits(name, "f32", (4 * k * n).max(io_bytes));
+        if !f16_fits && !f32_fits {
+            continue;
+        }
+        let w: Vec<f32> = rand_vec(k * n, 8000 + seed)
+            .iter()
+            .map(|v| v * 0.1)
+            .collect();
+        let mut weights = Vec::new();
+        if f16_fits {
+            weights.push((
+                "f16",
+                UnifiedTensor::from_f32_as_f16(&g.ctx, &w, &[k, n]),
+                f16_round(&w),
+            ));
+        }
+        if f32_fits {
+            weights.push(("f32", upload(&w, &[k, n]), w.clone()));
+        }
+        let x = rand_vec(k, 8100 + seed);
+        let x_up = upload(&x, &[1, k]);
+        let before = rand_vec(n, 8200 + seed);
+        let blend = Epilogue {
+            alpha: 0.5,
+            beta: 0.25,
+        };
+        let mut paths = vec![MatmulPath::Auto, MatmulPath::Previous];
+        if n.is_multiple_of(8) {
+            paths.extend(&forced);
+        }
+        for (dtype, b, b_ref) in &weights {
+            let product = f64_matmul(&x, b_ref, (1, k, n), false);
+            for (label, ep, init) in [
+                ("store", Epilogue::STORE, vec![f32::NAN; n]),
+                ("blend", blend, before.clone()),
+            ] {
+                let want: Vec<f32> = product
+                    .iter()
+                    .zip(&init)
+                    .map(|(&p, &o)| {
+                        // With beta = 0 the NaN in `out` must not reach the result.
+                        let kept = if ep == Epilogue::STORE {
+                            0.0
+                        } else {
+                            ep.beta * o
+                        };
+                        ep.alpha * p + kept
+                    })
+                    .collect();
+                for &path in &paths {
+                    let out = upload(&init, &[1, n]);
+                    let launch = g
+                        .engine
+                        .matmul_with_path_into(&g.ctx, false, [&x_up, b, &out], path, ep)
+                        .unwrap();
+                    assert_eq!(launch, None, "{name} {dtype} {path:?}: no small-M launch");
+                    assert_close(
+                        &format!("{name} {dtype} {label} 1x{k}x{n} {path:?}"),
+                        &read(&out),
+                        &want,
+                        1e-3,
+                        1e-4,
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+#[ignore = "needs a GPU; run with --ignored --test-threads=1"]
+fn decode_matvec_refuses_what_it_cannot_run() {
+    let g = gpu();
+    let path = MatmulPath::DecodeMatvec { subgroup: false };
+    let w = rand_vec(256 * 256, 8300);
+    let b = upload(&w, &[256, 256]);
+    let out = zeros(&[2, 256]);
+    // Two rows, a transposed weight, a column count off 8 and a 4-bit weight.
+    assert!(g
+        .engine
+        .matmul_with_path(&g.ctx, false, &upload(&w[..512], &[2, 256]), &b, &out, path)
+        .is_err());
+    let out = zeros(&[1, 256]);
+    let x = upload(&w[..256], &[1, 256]);
+    assert!(g
+        .engine
+        .matmul_with_path(&g.ctx, true, &x, &b, &out, path)
+        .is_err());
+    let odd = upload(&w[..256 * 255], &[256, 255]);
+    assert!(g
+        .engine
+        .matmul_with_path(&g.ctx, false, &x, &odd, &zeros(&[1, 255]), path)
+        .is_err());
+    let q4 = UnifiedTensor::from_f32_as_q4(&g.ctx, &w, &[256, 256], Q4Group::DEFAULT).unwrap();
+    assert!(g
+        .engine
+        .matmul_with_path(&g.ctx, false, &x, &q4, &out, path)
+        .is_err());
+    // The subgroup variant only runs where the device has fixed-size subgroups.
+    let subgroup = MatmulPath::DecodeMatvec { subgroup: true };
+    let result = g
+        .engine
+        .matmul_with_path(&g.ctx, false, &x, &b, &out, subgroup);
+    assert_eq!(
+        result.is_ok(),
+        g.engine.decode_matvec_subgroup_size().is_some()
+    );
+}
+
 #[test]
 #[ignore = "needs a GPU; run with --ignored --test-threads=1"]
 fn one_query_attention_matches_the_many_query_kernel() {

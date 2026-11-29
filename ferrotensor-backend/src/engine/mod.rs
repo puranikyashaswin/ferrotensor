@@ -11,6 +11,7 @@ use wgpu::{util::DeviceExt, Buffer};
 
 mod attention;
 mod coop;
+mod decode_matvec;
 mod elementwise;
 mod flash_coop;
 mod lora_group;
@@ -438,6 +439,8 @@ pub struct ComputeEngine {
     small_m_max_threads: u32,
     /// Workgroups a small-M matmul's K split aims for on this device.
     split_target: u32,
+    /// The decode matvec kernels, compiled the first time a variant runs.
+    decode_matvec: decode_matvec::DecodeMatvec,
     /// Cooperative-matrix matmul kernels, when the device has them.
     coop: Option<coop::Coop>,
     /// Skinny matmul kernels, compiled the first time a tile and layout run.
@@ -552,6 +555,7 @@ impl ComputeEngine {
                 .max_compute_invocations_per_workgroup
                 .min(limits.max_compute_workgroup_size_x),
             split_target: small_m::split_target(ctx.adapter.get_info().device_type),
+            decode_matvec: decode_matvec::DecodeMatvec::new(ctx),
             coop: coop::Coop::new(
                 ctx,
                 small_m::split_target(ctx.adapter.get_info().device_type),
