@@ -1470,6 +1470,8 @@ fn chat_answers_each_line_until_exit() {
             keys,
             [
                 "cached_tokens",
+                "draft_tokens_accepted",
+                "draft_tokens_proposed",
                 "new_tokens",
                 "prefill_seconds",
                 "prompt_tokens",
