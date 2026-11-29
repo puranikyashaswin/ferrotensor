@@ -124,7 +124,8 @@ a `rope_scaling` or `rope_parameters` type other than `default` and `llama3`
 id that is not in the Hugging Face cache or whose snapshot has no `config.json` (`error` names the cache and
 `hf download <id>`); a flag
 value out of range; a `--q4-modules` / `--q4-skip` selection that matches no
-weight; a dataset with no usable examples; no GPU adapter;
+weight; `--q8-weights` on `finetune`, `train` or `classify-train`, or with a file of
+trained base weights; a dataset with no usable examples; no GPU adapter;
 `plan` or `finetune` finding no configuration that fits; `train` or
 `finetune` with a `--lora-plus-ratio` that is not finite and above 0, with
 `--rslora` or `--lora-plus-ratio` and a `--train-modules` other than `lora`,
