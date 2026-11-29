@@ -18,14 +18,15 @@ const COLS: u32 = 16;
 /// reduction keeps 8 f32 partial sums per thread plus 8 slots of 16 columns.
 const MAX_WORKGROUP_BYTES: u32 = 4 * (THREADS * 8 + 8 * COLS);
 
-/// Fewest columns and fewest K the router sends to the decode matvec, so the
-/// products of a LoRA adapter of a small rank keep the previous kernel. Not
-/// tuned yet.
+/// Fewest columns and fewest K the router sends to the decode matvec.
+// The floor keeps the products of a LoRA adapter of a small rank on the
+// previous kernel. It is not tuned yet.
 pub(super) const MIN_DIM: u32 = 128;
 
 /// Whether the router sends `out[1, N] = a[1, K] @ b[K, N]` with a `dtype`
-/// weight to the decode matvec: an f32 or f16 weight, N a multiple of 8 (a
-/// thread loads 8 whole columns), and N and K both at least [`MIN_DIM`].
+/// weight to the decode matvec.
+// It takes an f32 or f16 weight with N a multiple of 8 (a thread loads 8
+// whole columns), and N and K both at least MIN_DIM.
 pub(super) fn routes(dtype: DType, (k, n): (u32, u32)) -> bool {
     matches!(dtype, DType::FP32 | DType::FP16)
         && n.is_multiple_of(8)
@@ -33,9 +34,9 @@ pub(super) fn routes(dtype: DType, (k, n): (u32, u32)) -> bool {
         && k >= MIN_DIM
 }
 
-/// The fixed subgroup size of the device behind `ctx`, when it has subgroup
-/// operations and every subgroup has that size (a power of two that divides
-/// the workgroup), so the shader can size its workgroup memory by it.
+/// The fixed subgroup size of the device behind `ctx`, if it has subgroup operations.
+// Every subgroup must have that size, a power of two that divides the
+// workgroup, so the shader can size its workgroup memory by it.
 pub(super) fn fixed_subgroup_size(ctx: &WgpuContext) -> Option<u32> {
     let info = ctx.adapter.get_info();
     let size = info.subgroup_min_size;
@@ -63,8 +64,7 @@ impl DecodeMatvec {
     }
 }
 
-/// A compiled variant: the subgroup size it reduces with (`None`: in
-/// workgroup memory) and the storage of the weight.
+/// A compiled variant: its subgroup size (`None`: reduce in workgroup memory) and weight storage.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 struct Key {
     subgroup: Option<u32>,
@@ -90,11 +90,12 @@ fn mvd_row(k: u32, n8: u32, c: u32) -> MvdRow {
     );
 }";
 
-const ARGS_SUBGROUP: &str = "    @builtin(subgroup_invocation_id) sg_id: u32,";
+const ARGS_SUBGROUP: &str =
+    "    @builtin(subgroup_invocation_id) sg_id: u32,\n    @builtin(subgroup_id) sg_index: u32,";
 
-/// The partial sums of the 64 K slices of a column, added in workgroup memory
-/// in two steps: every thread stores its 8 sums, then 128 threads each add 8
-/// slices of one column into one of 8 slots.
+/// The reduction of the 64 K slices of a column in workgroup memory.
+// Every thread stores its 8 sums, then each of the 128 threads adds 8
+// slices of one column into one of 8 slots.
 const REDUCE_SHARED: &str = "\
     let base = lid * 8u;
     mvd_raw[base] = acc.first.x;
@@ -119,9 +120,9 @@ const REDUCE_SHARED: &str = "\
         mvd_slots[part * MVD_COLS + q] = total;
     }";
 
-/// The WGSL of the decode matvec for the weight storage `half_w` (f16 pairs
-/// in `u32` words, else f32), reducing with `subgroup`-sized subgroups, or in
-/// workgroup memory when it is `None`.
+/// The WGSL of the decode matvec for f16 (`half_w`) or f32 weights, reduced with `subgroup`.
+// The f16 weights are pairs in `u32` words. A `subgroup` of `None` reduces in
+// workgroup memory.
 pub(super) fn source(subgroup: Option<u32>, half_w: bool) -> String {
     let (args, shared, reduce, slots) = match subgroup {
         Some(size) => {
@@ -142,7 +143,7 @@ pub(super) fn source(subgroup: Option<u32>, half_w: bool) -> String {
     let hi_second = subgroupAdd(select(zero, acc.second, odd));
     if (sg_id == 0u) {{
         // One slot of 16 columns per subgroup, which has {size} threads.
-        let slot = (lid / {size}u) * MVD_COLS;
+        let slot = sg_index * MVD_COLS;
         mvd_slots[slot] = lo_first.x;
         mvd_slots[slot + 1u] = lo_first.y;
         mvd_slots[slot + 2u] = lo_first.z;
@@ -186,22 +187,20 @@ pub(super) fn source(subgroup: Option<u32>, half_w: bool) -> String {
 }
 
 impl ComputeEngine {
-    /// Whether this device can run the decode matvec: threads and workgroup
-    /// memory within its limits.
+    /// Whether this device has the threads and workgroup memory the decode matvec needs.
     pub(super) fn decode_matvec_fits(&self) -> bool {
         THREADS <= self.small_m_max_threads && MAX_WORKGROUP_BYTES <= self.small_m_max_bytes
     }
 
-    /// The subgroup size the decode matvec reduces with on this device, or
-    /// `None` when it reduces in workgroup memory.
+    /// The subgroup size the decode matvec reduces with here, or `None` for workgroup memory.
     #[doc(hidden)]
     pub fn decode_matvec_subgroup_size(&self) -> Option<u32> {
         self.decode_matvec.subgroup
     }
 
-    /// The decode matvec for `key`, compiled on first use. Each variant is
-    /// its own shader module, so a device without subgroups never compiles
-    /// the subgroup source.
+    /// The decode matvec for `key`, compiled on first use.
+    // Each variant is its own shader module, so a device without subgroups
+    // never compiles the subgroup source.
     fn decode_matvec_kernel(&self, ctx: &WgpuContext, key: Key) -> Arc<Kernel> {
         let mut cache = self
             .decode_matvec
@@ -220,13 +219,9 @@ impl ComputeEngine {
         }))
     }
 
-    /// Records `out[1, N] = alpha * a[1, K] @ w[K, N] + beta * out` (`ep`)
-    /// with the decode matvec, `w` stored as f32 or f16. It reduces with
-    /// subgroups of `subgroup` threads, or in workgroup memory when that is
-    /// `None`. The caller checks [`routes`] and
-    /// [`decode_matvec_fits`](Self::decode_matvec_fits), and that `subgroup`
-    /// is [`decode_matvec_subgroup_size`](Self::decode_matvec_subgroup_size)
-    /// or `None`.
+    /// Records `out[1, N] = alpha * a[1, K] @ w[K, N] + beta * out` (`ep`) with the decode matvec.
+    // `w` is f32 or f16. The caller checks `routes` and `decode_matvec_fits`,
+    // and that `subgroup` is `decode_matvec_subgroup_size` or `None`.
     pub(super) fn matvec_decode(
         &self,
         ctx: &WgpuContext,
@@ -335,6 +330,9 @@ mod tests {
         // 128 threads in subgroups of 32 are 4 slots of 16 columns.
         assert!(source(Some(32), false).contains("array<f32, 64>"));
         assert!(source(Some(32), false).contains("i < 4u"));
+        // A subgroup's slot is its own index, not a division of the thread index.
+        assert!(source(Some(32), false).contains("@builtin(subgroup_id) sg_index: u32"));
+        assert!(!source(None, false).contains("@builtin(subgroup"));
         assert!(source(Some(8), false).contains("array<f32, 256>"));
         // Workgroup memory: 1024 partial sums and 8 slots.
         assert!(source(None, false).contains("array<f32, 1024>"));
