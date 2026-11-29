@@ -619,6 +619,28 @@ impl WgpuContext {
         self.shader_checks
     }
 
+    /// Runs `build` inside wgpu error scopes and returns its value.
+    ///
+    /// # Errors
+    ///
+    /// The message of the validation or internal error that `build` raised.
+    // A backend that cannot translate a shader (MSL, HLSL, SPIR-V) reports an
+    // internal error; a failed check of a module or pipeline is a validation
+    // error. wgpu panics on an error that no scope catches, so a kernel built
+    // at run time needs both scopes to fall back instead of ending the process.
+    pub(crate) fn catch_errors<T>(&self, build: impl FnOnce() -> T) -> Result<T, String> {
+        let internal = self.device.push_error_scope(wgpu::ErrorFilter::Internal);
+        let validation = self.device.push_error_scope(wgpu::ErrorFilter::Validation);
+        let value = build();
+        // wgpu requires the innermost scope to be popped first.
+        let validation_error = pollster::block_on(validation.pop());
+        let internal_error = pollster::block_on(internal.pop());
+        match validation_error.or(internal_error) {
+            Some(e) => Err(e.to_string()),
+            None => Ok(value),
+        }
+    }
+
     /// Where this context writes kernel timestamps; `None` when it was
     /// opened without [`KernelTiming::On`] or the adapter has no timestamp
     /// queries.

@@ -145,30 +145,20 @@ pub(super) struct SplitKernels {
 impl SplitKernels {
     /// Compiles both kernels, or returns why the device refused them.
     // The module is its own, not part of the combined one, so a shader error
-    // on one backend costs this route and not the engine. wgpu reports a
-    // shader or pipeline error to the innermost error scope; without a scope
-    // it would panic.
+    // on one backend costs this route and not the engine.
     fn compile(ctx: &WgpuContext, immediates: bool) -> Result<Self, String> {
         let mut src = source();
         if immediates {
             src = immediate_params(&src);
         }
-        let scope = ctx.device.push_error_scope(wgpu::ErrorFilter::Validation);
-        let module = ctx
-            .shader_checks()
-            .module(&ctx.device, "flash_attention_decode_split", src);
-        if let Some(e) = pollster::block_on(scope.pop()) {
-            return Err(e.to_string());
-        }
-        let scope = ctx.device.push_error_scope(wgpu::ErrorFilter::Validation);
-        let kernels = Self {
+        let module = ctx.catch_errors(|| {
+            ctx.shader_checks()
+                .module(&ctx.device, "flash_attention_decode_split", src)
+        })?;
+        ctx.catch_errors(|| Self {
             split: Kernel::new(ctx, &module, "flash_attention_decode_split"),
             reduce: Kernel::new(ctx, &module, "flash_attention_decode_reduce"),
-        };
-        match pollster::block_on(scope.pop()) {
-            Some(e) => Err(e.to_string()),
-            None => Ok(kernels),
-        }
+        })
     }
 }
 
