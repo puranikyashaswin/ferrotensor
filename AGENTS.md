@@ -302,8 +302,9 @@ kernels that run more than one row. Only greedy decoding with a KV cache
 (`--temperature 0`, not `--no-kv-cache`) uses it; a run that cannot says so on
 stderr and decodes as usual. The loop reads the ids of each pass before it
 builds the next one, so it does not record steps ahead as the plain greedy loop
-does. A stop token ends the run when it is picked or kept as a guess, `--max-new-tokens`
-cuts the guesses of the last pass short, and the cache ends with the ids that
+does. A stop token ends the run when it is picked or kept as a guess, a stop string
+or a cancel (as in `serve`) ends it at the token where plain decoding ends,
+`--max-new-tokens` cuts the guesses of the last pass short, and the cache ends with the ids that
 plain decoding leaves, so `chat` reuses it as before. `tokens_per_second` stays
 the tokens picked after the first per second of decode time.
 

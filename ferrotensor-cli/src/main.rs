@@ -4929,6 +4929,8 @@ mod tests {
                 let prompt = Prompt {
                     ids: ids.clone(),
                     stop: stop.clone(),
+                    stop_text: Vec::new(),
+                    cancel: None,
                 };
                 let mut drafter = NgramDrafter::default();
                 for &token in &ids {
@@ -4973,6 +4975,8 @@ mod tests {
             let first = Prompt {
                 ids: ids.clone(),
                 stop: stop.clone(),
+                stop_text: Vec::new(),
+                cancel: None,
             };
             let expected = expected_new(&reference, &stop, max_new);
             let capacity = ids.len() + max_new;
@@ -4993,6 +4997,8 @@ mod tests {
             let second = Prompt {
                 ids: second_ids,
                 stop: Vec::new(),
+                stop_text: Vec::new(),
+                cancel: None,
             };
             let held = kept
                 .ids
@@ -5047,6 +5053,8 @@ mod tests {
                 prompt: Prompt {
                     ids: ids.clone(),
                     stop: stop.clone(),
+                    stop_text: Vec::new(),
+                    cancel: None,
                 },
                 reference: &reference,
                 max_new,
@@ -5086,6 +5094,53 @@ mod tests {
         }
     }
 
+    /// With a stop string or a set cancel flag, speculation ends at the token
+    /// where plain decoding ends: the same text, tokens and cache ids.
+    fn check_stop_text_and_cancel(base: &Loaded, model: &Lfm2Model, kv: KvCacheDtype) {
+        let count = 24;
+        let (ids, reference) = repetitive_prompt(base, model, count);
+        let capacity = ids.len() + count;
+        let run = |stop_text: Vec<String>,
+                   cancel: Option<Arc<std::sync::atomic::AtomicBool>>,
+                   drafts: usize| {
+            let prompt = Prompt {
+                ids: ids.clone(),
+                stop: Vec::new(),
+                stop_text,
+                cancel,
+            };
+            let mut cache = DecodeCache::new(base, model, capacity, kv).unwrap();
+            let (text, decoded) =
+                run_with_drafts(base, model, &prompt, count, Some(&mut cache), drafts);
+            (text, decoded, cache.ids.clone())
+        };
+        // The last two characters of the text up to a middle token.
+        let tail = (count / 2..count)
+            .find_map(|end| {
+                let text = base.tokenizer.decode(&reference[..=end]).unwrap();
+                let chars: Vec<char> = text.chars().collect();
+                (chars.len() >= 2).then(|| chars[chars.len() - 2..].iter().collect::<String>())
+            })
+            .expect("a stop string");
+        let (plain_text, plain, plain_ids) = run(vec![tail.clone()], None, 0);
+        let (spec_text, spec, spec_ids) = run(vec![tail.clone()], None, 8);
+        let label = format!("stop string {tail:?}, {kv:?}");
+        assert!(plain.new_tokens < count, "{label}: plain run stopped");
+        assert_eq!(spec.new_tokens, plain.new_tokens, "{label}: new tokens");
+        assert_eq!(spec_text, plain_text, "{label}: text");
+        assert_eq!(spec_ids, plain_ids, "{label}: cache ids");
+        assert_eq!(spec.decode_steps, plain.decode_steps, "{label}: steps");
+        // A flag that is set from the start ends the run after one token.
+        let flag = || Some(Arc::new(std::sync::atomic::AtomicBool::new(true)));
+        let (plain_text, plain, plain_ids) = run(Vec::new(), flag(), 0);
+        let (spec_text, spec, spec_ids) = run(Vec::new(), flag(), 8);
+        let label = format!("cancel, {kv:?}");
+        assert_eq!(plain.new_tokens, 1, "{label}: plain run stopped");
+        assert_eq!(spec.new_tokens, 1, "{label}: new tokens");
+        assert_eq!(spec_text, plain_text, "{label}: text");
+        assert_eq!(spec_ids, plain_ids, "{label}: cache ids");
+    }
+
     #[test]
     #[ignore = "needs a GPU"]
     fn speculation_decodes_what_plain_decoding_decodes() {
@@ -5098,6 +5153,7 @@ mod tests {
             for kv in [KvCacheDtype::F32, KvCacheDtype::F16] {
                 check_oracle_speculation(&base, &model, kv);
                 check_ngram_speculation(&base, &model, kv);
+                check_stop_text_and_cancel(&base, &model, kv);
             }
             fs::remove_dir_all(&dir).unwrap();
         }
@@ -5113,6 +5169,8 @@ mod tests {
         let prompt = Prompt {
             ids,
             stop: Vec::new(),
+            stop_text: Vec::new(),
+            cancel: None,
         };
         // No cache: the loop that runs a whole pass per token.
         let (_, no_cache) = run_with_drafts(&base, &model, &prompt, 12, None, 8);

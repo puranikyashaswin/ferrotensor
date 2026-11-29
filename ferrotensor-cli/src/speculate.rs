@@ -149,7 +149,10 @@ pub(crate) struct Speculated {
 /// token and all but the last at `max_new`.
 ///
 /// A stop token ends the run when it is picked or when it is a kept guess;
-/// the tokens after it are dropped. Returns what the run did.
+/// the tokens after it are dropped. A stop string of `prompt.stop_text` or the
+/// cancel flag of `prompt` is looked at after every token, kept guesses
+/// included, so the run ends at the token where a plain run ends, and that
+/// token is not fed. Returns what the run did.
 ///
 /// # Errors
 /// When the tokenizer cannot decode the reply or a readback fails.
@@ -181,6 +184,11 @@ pub(crate) async fn decode_speculative(
         }
         stream_token(base, &mut generated, &mut printed, next, emit)?;
         drafter.push(next);
+        // Nothing would pick a token after a stop string or a cancel; the
+        // token is not fed, as in the other loops.
+        if prompt.halted(&printed) {
+            break;
+        }
         // Nothing would pick a token after the last one.
         let Some(room) = plan.max_new.checked_sub(generated.len()).filter(|r| *r > 0) else {
             break;
@@ -203,6 +211,12 @@ pub(crate) async fn decode_speculative(
             }
             stream_token(base, &mut generated, &mut printed, token, emit)?;
             drafter.push(token);
+            // A stop string or a cancel ends the run at this token, which is
+            // not fed, so the cache ends as in the other loops.
+            if prompt.halted(&printed) {
+                stopped = true;
+                break;
+            }
             cache.ids.push(token);
         }
         if stopped {
