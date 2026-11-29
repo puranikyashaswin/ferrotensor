@@ -256,6 +256,23 @@ Use it only when nothing else fits. `--q4-modules KEYS`, `--q4-skip KEYS`
 weight matrix on the host, without a GPU. See
 [ferrotensor-cli/README.md](ferrotensor-cli/README.md#finding-where-the-4-bit-loss-comes-from).
 
+## 8-bit weights (experimental, inference only)
+
+`--q8-weights` stores every frozen linear weight, `lm_head` included (a tied
+head is made from the embedding table), as symmetric int8 codes with one f16
+scale per 32 weights along the input dimension, about 8.5 bits per weight. The
+embedding table stays f16, and norms and LoRA adapters stay f32. It changes the
+model's outputs, since the product runs on the decoded weights. It works on
+`eval`, `generate`, `chat` and `classify-predict`, with or without `--lora`.
+It conflicts with `--f32-weights` and `--q4-weights`, and the commands that
+train (`finetune`, `train`, `classify-train`) refuse it with exit
+code 2, because 8-bit weights have no backward pass. A checkpoint that is
+already quantised is rejected, as with `--q4-weights`. One row of the input
+(decoding one token) runs on a matvec that reads four codes per `u32`; other
+shapes, and a device that refuses that shader, run on a tile kernel with the
+same decoding. No JSON key is added. No GPU run has measured the loss or the
+speed of 8-bit weights yet.
+
 ## Cooperative-matrix matmuls (experimental)
 
 With `FERROTENSOR_EXPERIMENTAL=1`, on a GPU whose adapter offers 16x16x16 f16
