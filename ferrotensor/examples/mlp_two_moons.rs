@@ -47,6 +47,10 @@ fn main() {
     };
     println!("device: {} ({})", device.name(), device.backend());
 
+    // Seed the weight initialisation too, not only the data and the loader:
+    // an unseeded start sometimes lands near 85% held-out accuracy and fails
+    // the check below.
+    ferrotensor::manual_seed(7);
     let mut rng = StdRng::seed_from_u64(7);
     let (train_x, train_y) = two_moons(400, 0.25, &mut rng);
     let (test_x, test_y) = two_moons(200, 0.25, &mut rng);
