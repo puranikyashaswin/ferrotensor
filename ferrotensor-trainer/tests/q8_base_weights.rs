@@ -518,8 +518,7 @@ fn trainer_refuses_a_model_with_q8_base_weights() {
     let seq = pattern_sequence();
     let err = trainer
         .train_step(&seq[..8], &seq[1..9], &params)
-        .err()
-        .expect("training on 8-bit base weights must fail");
+        .expect_err("training on 8-bit base weights must fail");
     assert!(err.to_string().contains("8 bits"), "{err}");
     let plain = build(&gpu, dir.path(), false, true);
     assert!(!plain.has_q8_weights());
