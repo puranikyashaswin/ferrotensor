@@ -5,7 +5,7 @@ build-backend = "maturin"
 [project]
 name = "ferrotensor"
 dynamic = ["version"]
-description = "PyTorch-style tensors, autograd and nn on wgpu (Metal, Vulkan, DX12) or the CPU, written in Rust"
+description = "Train and run models on the GPU from Python: PyTorch-style tensors, autograd and nn on Vulkan, Metal and DX12, written in Rust"
 readme = "README.md"
 requires-python = ">=3.10"
 license = "MIT OR Apache-2.0"

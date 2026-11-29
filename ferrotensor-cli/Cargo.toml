@@ -2,7 +2,7 @@
 name = "ferrotensor-cli"
 version = "0.7.3"
 edition = "2021"
-description = "Command-line interface for training and running models with Ferrotensor"
+description = "Train, fine-tune and run language models on your own GPU: plan memory, train LoRA, chat, merge, export GGUF"
 authors.workspace = true
 license.workspace = true
 repository.workspace = true

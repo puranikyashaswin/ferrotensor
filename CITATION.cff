@@ -3,8 +3,9 @@ message: "If you use Ferrotensor in your work, please cite it as below."
 type: software
 title: "Ferrotensor: LoRA fine-tuning in Rust on portable GPU APIs through wgpu"
 abstract: >-
-  Ferrotensor is a Rust machine learning framework that trains and fine-tunes
-  models through wgpu (Vulkan, Metal or DX12) with hand-written WGSL kernels.
+  Ferrotensor trains, fine-tunes and runs language models on your own GPU. It is
+  a Rust framework that works through wgpu (Vulkan, Metal or DX12) with
+  hand-written WGSL kernels.
   It runs LoRA fine-tuning of Llama-style language
   models from 135M to 1.7B parameters. Its LoRA loss and gradients are checked
   against PyTorch autograd in CI, and it writes adapters in the PEFT format.

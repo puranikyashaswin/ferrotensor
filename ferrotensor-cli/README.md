@@ -1,6 +1,7 @@
 # ferrotensor-cli
 
-The `ferrotensor-cli` command line for [Ferrotensor](../README.md): a GPU
+Ferrotensor trains, fine-tunes and runs language models on your own GPU. This is
+its command line, `ferrotensor-cli` (see the [main README](../README.md)): a GPU
 check (`info`), memory planning (`plan`), LoRA fine-tuning (`finetune`, `train`),
 evaluation (`eval`), sampling (`generate`, alias `infer`), conversation (`chat`),
 adapter export and merging (`export-adapter`, `merge`), GGUF export for

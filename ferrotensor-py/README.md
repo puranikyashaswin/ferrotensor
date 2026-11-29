@@ -1,6 +1,7 @@
 # ferrotensor (Python)
 
-Python bindings for [ferrotensor](https://github.com/puranikyashaswin/ferrotensor),
+Ferrotensor trains, fine-tunes and runs language models on your own GPU. These are
+the Python bindings for [ferrotensor](https://github.com/puranikyashaswin/ferrotensor),
 a pure-Rust ML framework: PyTorch-style tensors, autograd, `nn` layers and
 optimizers that run on the CPU or on a GPU through wgpu (Metal, Vulkan, DX12)
 with hand-written WGSL kernels. The wheel has no runtime dependencies.
