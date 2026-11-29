@@ -546,13 +546,17 @@ fn generate_profile_times_the_prefill_and_each_decode_token() {
                 decode_names.iter().any(|n| n.starts_with("matvec")),
                 "{decode}"
             );
-            // The one-query kernel is the plain `flash_attention_decode` or,
-            // split over the keys, `flash_attention_decode_split` (and
-            // `flash_attention_decode_reduce` when the keys fill several chunks).
+            // The tiny model (head size 8, two query heads per KV head, f32
+            // cache) is a shape the split kernels take, and a prompt this
+            // short fits one chunk, so there is no reduce pass. The earlier
+            // one-query kernel must not run.
             assert!(
-                decode_names
-                    .iter()
-                    .any(|n| n.starts_with("flash_attention_decode")),
+                has(&decode_names, "flash_attention_decode_split"),
+                "{decode}"
+            );
+            assert!(!has(&decode_names, "flash_attention_decode"), "{decode}");
+            assert!(
+                !has(&decode_names, "flash_attention_decode_reduce"),
                 "{decode}"
             );
             assert!(has(&decode_names, "argmax_rows"), "{decode}");

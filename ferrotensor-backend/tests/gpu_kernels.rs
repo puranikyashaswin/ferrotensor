@@ -3840,7 +3840,8 @@ fn run_decode(c: Decode, chunk: Option<u32>, seed: u64) -> (Vec<f32>, Vec<f32>) 
     match chunk {
         Some(chunk) => assert!(
             g.engine
-                .flash_attention_decode_split(&g.ctx, [&tq, &tk, &tv, &out], &opts, chunk),
+                .flash_attention_decode_split(&g.ctx, [&tq, &tk, &tv, &out], &opts, chunk)
+                .unwrap(),
             "the split kernels refused {c:?} at chunk {chunk}"
         ),
         None => g
@@ -3877,6 +3878,19 @@ fn split_decode_attention_matches_f64_at_the_model_shapes() {
                 let seed = 9000 + (100 * i + 10 * j + head_dim / 64) as u64;
                 let (got, want) = run_decode(c, None, seed);
                 assert_close(&format!("{c:?}"), &got, &want, SPLIT_ATOL, SPLIT_RTOL);
+                // The router falls back to the earlier kernel when the split
+                // kernels cannot run, so the same call at a forced chunk size
+                // proves the split kernels ran. 16 and 32 keys give many
+                // chunks, 128 the fewest.
+                let chunk = [32, 128, 16][(i + j) % 3];
+                let (got, want) = run_decode(c, Some(chunk), seed);
+                assert_close(
+                    &format!("chunk {chunk} {c:?}"),
+                    &got,
+                    &want,
+                    SPLIT_ATOL,
+                    SPLIT_RTOL,
+                );
             }
         }
     }
@@ -3891,8 +3905,21 @@ fn split_decode_attention_keeps_the_window() {
         for window in [1, 100, 256] {
             for (heads, head_dim) in [((9, 3), 64), ((4, 4), 128)] {
                 let c = Decode::causal(n, heads, head_dim).windowed(window);
-                let (got, want) = run_decode(c, None, 9500 + (10 * i + window % 7) as u64);
+                let seed = 9500 + (10 * i + window % 7) as u64;
+                let (got, want) = run_decode(c, None, seed);
                 assert_close(&format!("{c:?}"), &got, &want, SPLIT_ATOL, SPLIT_RTOL);
+                // The same call through the split kernels at chunk sizes that
+                // cut the window mid-chunk.
+                for chunk in [16, 48, 128] {
+                    let (got, want) = run_decode(c, Some(chunk), seed);
+                    assert_close(
+                        &format!("chunk {chunk} {c:?}"),
+                        &got,
+                        &want,
+                        SPLIT_ATOL,
+                        SPLIT_RTOL,
+                    );
+                }
             }
         }
     }
@@ -3921,8 +3948,16 @@ fn split_decode_attention_keeps_the_window() {
         },
     ];
     for (i, c) in cases.into_iter().enumerate() {
-        let (got, want) = run_decode(c, None, 9600 + i as u64);
-        assert_close(&format!("{c:?}"), &got, &want, SPLIT_ATOL, SPLIT_RTOL);
+        for chunk in [None, Some(32), Some(100)] {
+            let (got, want) = run_decode(c, chunk, 9600 + i as u64);
+            assert_close(
+                &format!("{chunk:?} {c:?}"),
+                &got,
+                &want,
+                SPLIT_ATOL,
+                SPLIT_RTOL,
+            );
+        }
     }
 }
 
@@ -3988,7 +4023,8 @@ fn split_decode_attention_refuses_what_it_cannot_run_and_the_router_falls_back()
         };
         assert!(
             !g.engine
-                .flash_attention_decode_split(&g.ctx, [&tq, &tk, &tk, &out], &opts, chunk),
+                .flash_attention_decode_split(&g.ctx, [&tq, &tk, &tk, &out], &opts, chunk)
+                .unwrap(),
             "{c:?} chunk {chunk} should be refused"
         );
         // The router sends the same shapes (but the chunk) to the one-query
@@ -3998,4 +4034,37 @@ fn split_decode_attention_refuses_what_it_cannot_run_and_the_router_falls_back()
             assert_close(&format!("{c:?}"), &got, &want, SPLIT_ATOL, SPLIT_RTOL);
         }
     }
+}
+
+#[test]
+#[ignore = "needs a GPU; run with --ignored --test-threads=1"]
+fn split_decode_attention_entry_point_rejects_bad_inputs() {
+    let g = gpu();
+    let (h, hkv, d, n) = (4, 2, 64, 40);
+    let q = upload(&rand_vec(h * d, 9900), &[1, 1, h, d]);
+    let k = upload(&rand_vec(n * hkv * d, 9901), &[1, n, hkv, d]);
+    let out = zeros(&[1, 1, h, d]);
+    let opts = AttentionOptions::default();
+    let call = |v: &UnifiedTensor, out: &UnifiedTensor, opts: &AttentionOptions| {
+        g.engine
+            .flash_attention_decode_split(&g.ctx, [&q, &k, v, out], opts, 32)
+    };
+    assert_eq!(call(&k, &out, &opts), Ok(true));
+    // A value tensor and an output of the wrong shape, and dropout.
+    let short_v = upload(&rand_vec((n - 1) * hkv * d, 9902), &[1, n - 1, hkv, d]);
+    assert!(call(&short_v, &out, &opts).is_err());
+    let wide_out = zeros(&[1, 1, h + 1, d]);
+    assert!(call(&k, &wide_out, &opts).is_err());
+    let dropout = AttentionOptions {
+        dropout_prob: 0.1,
+        ..opts
+    };
+    assert!(call(&k, &out, &dropout).is_err());
+    // A query of more than one row is not decoding.
+    let q2 = upload(&rand_vec(2 * h * d, 9903), &[1, 2, h, d]);
+    let out2 = zeros(&[1, 2, h, d]);
+    assert!(g
+        .engine
+        .flash_attention_decode_split(&g.ctx, [&q2, &k, &k, &out2], &opts, 32)
+        .is_err());
 }

@@ -3,7 +3,9 @@
 //! workgroups, then combined by a second pass (see
 //! flash_attention_decode_split.wgsl).
 
-use super::{dummy_storage, uniform, Arg, AttentionOptions, ComputeEngine};
+use super::{
+    dummy_storage, immediate_params, uniform, Arg, AttentionOptions, ComputeEngine, Kernel,
+};
 use crate::{DType, UnifiedTensor, WgpuContext};
 
 /// Most keys one workgroup takes, fixed by the shader's score storage.
@@ -129,7 +131,62 @@ pub(super) fn plan(
     })
 }
 
+/// The WGSL of the split kernels, which is a module of its own.
+pub(super) fn source() -> String {
+    include_str!("../shaders/flash_attention_decode_split.wgsl").to_string()
+}
+
+/// The split and reduce kernels of one engine.
+pub(super) struct SplitKernels {
+    split: Kernel,
+    reduce: Kernel,
+}
+
+impl SplitKernels {
+    /// Compiles both kernels, or returns why the device refused them.
+    // The module is its own, not part of the combined one, so a shader error
+    // on one backend costs this route and not the engine. wgpu reports a
+    // shader or pipeline error to the innermost error scope; without a scope
+    // it would panic.
+    fn compile(ctx: &WgpuContext, immediates: bool) -> Result<Self, String> {
+        let mut src = source();
+        if immediates {
+            src = immediate_params(&src);
+        }
+        let scope = ctx.device.push_error_scope(wgpu::ErrorFilter::Validation);
+        let module = ctx
+            .shader_checks()
+            .module(&ctx.device, "flash_attention_decode_split", src);
+        if let Some(e) = pollster::block_on(scope.pop()) {
+            return Err(e.to_string());
+        }
+        let scope = ctx.device.push_error_scope(wgpu::ErrorFilter::Validation);
+        let kernels = Self {
+            split: Kernel::new(ctx, &module, "flash_attention_decode_split"),
+            reduce: Kernel::new(ctx, &module, "flash_attention_decode_reduce"),
+        };
+        match pollster::block_on(scope.pop()) {
+            Some(e) => Err(e.to_string()),
+            None => Ok(kernels),
+        }
+    }
+}
+
 impl ComputeEngine {
+    /// The split kernels, compiled on the first call, or `None` when this
+    /// device cannot build them.
+    fn decode_split_kernels(&self, ctx: &WgpuContext) -> Option<&SplitKernels> {
+        self.decode_split
+            .get_or_init(|| match SplitKernels::compile(ctx, self.immediates) {
+                Ok(kernels) => Some(kernels),
+                Err(e) => {
+                    log::warn!("split decode attention is off, the earlier kernel runs: {e}");
+                    None
+                }
+            })
+            .as_ref()
+    }
+
     /// Whether this device has the threads and workgroup memory of the split kernel.
     fn decode_split_fits(&self) -> bool {
         THREADS <= self.small_m_max_threads && WORKGROUP_BYTES <= self.small_m_max_bytes
@@ -151,6 +208,9 @@ impl ComputeEngine {
             return false;
         }
         let Some(plan) = plan(shape, opts, chunk) else {
+            return false;
+        };
+        let Some(kernels) = self.decode_split_kernels(ctx) else {
             return false;
         };
         let scale = 1.0 / (shape.head_dim as f32).sqrt();
@@ -177,7 +237,7 @@ impl ComputeEngine {
             let (opart, ml) = (dummy_storage(ctx), dummy_storage(ctx));
             self.run(
                 ctx,
-                &self.flash_decode_split,
+                &kernels.split,
                 &[
                     (0, q.buffer()),
                     (1, k.buffer()),
@@ -196,7 +256,7 @@ impl ComputeEngine {
         let ml = UnifiedTensor::empty(ctx, &[rows, 2]);
         self.run(
             ctx,
-            &self.flash_decode_split,
+            &kernels.split,
             &[
                 (0, q.buffer()),
                 (1, k.buffer()),
@@ -214,22 +274,20 @@ impl ComputeEngine {
             (5, opart.buffer()),
             (6, ml.buffer()),
         ];
-        self.run(
-            ctx,
-            &self.flash_decode_reduce,
-            &reduce,
-            (shape.heads, shape.batch, 1),
-        );
+        self.run(ctx, &kernels.reduce, &reduce, (shape.heads, shape.batch, 1));
         true
     }
 
-    /// Runs one-query attention through the split kernels with `chunk` keys
-    /// per workgroup, and returns whether they could run it.
+    /// Runs one-query attention through the split kernels with `chunk` keys per workgroup.
     ///
-    /// `q` is `[batch, 1, heads, head_dim]`, `k` and `v` are
-    /// `[batch, seq_k, kv_heads, head_dim]` and `out` is shaped like `q`.
-    /// For tests of the chunk boundaries; `flash_attention_v2_with` picks the
-    /// chunk size itself.
+    /// # Errors
+    ///
+    /// Returns an error for tensors that are not `q` `[batch, 1, heads, head_dim]`,
+    /// `k` and `v` `[batch, seq_k, kv_heads, head_dim]` and `out` shaped like `q`, for
+    /// a nonzero dropout probability, and for a dimension above `u32::MAX`.
+    // Returns `Ok(false)`, with nothing recorded, when the kernels cannot run
+    // the shape, the dtype or the chunk size. This is for tests of the chunk
+    // boundaries; `flash_attention_v2_with` picks the chunk size itself.
     #[doc(hidden)]
     pub fn flash_attention_decode_split(
         &self,
@@ -237,27 +295,51 @@ impl ComputeEngine {
         [q, k, v, out]: [&UnifiedTensor; 4],
         opts: &AttentionOptions,
         chunk: u32,
-    ) -> bool {
-        if q.shape.len() != 4 || k.shape.len() != 4 {
-            return false;
-        }
-        let shape = DecodeShape {
-            batch: q.shape[0] as u32,
-            heads: q.shape[2] as u32,
-            kv_heads: k.shape[2] as u32,
-            head_dim: q.shape[3] as u32,
-            seq_k: k.shape[1] as u32,
+    ) -> Result<bool, String> {
+        let [batch, 1, heads, head_dim] = q.shape[..] else {
+            return Err(format!(
+                "q must be [batch, 1, heads, head_dim], not {:?}",
+                q.shape
+            ));
         };
-        if q.shape[1] != 1 {
-            return false;
+        let [k_batch, seq_k, kv_heads, k_dim] = k.shape[..] else {
+            return Err(format!("k must have 4 dimensions, not {:?}", k.shape));
+        };
+        if k_batch != batch || k_dim != head_dim {
+            return Err(format!("k {:?} does not match q {:?}", k.shape, q.shape));
         }
-        self.flash_decode_split(ctx, shape, [q, k, v, out], opts, Some(chunk))
+        if v.shape != k.shape {
+            return Err(format!(
+                "v {:?} is not shaped like k {:?}",
+                v.shape, k.shape
+            ));
+        }
+        if out.shape != q.shape {
+            return Err(format!(
+                "out {:?} is not shaped like q {:?}",
+                out.shape, q.shape
+            ));
+        }
+        if opts.dropout_prob != 0.0 {
+            return Err("the split decode kernels have no dropout".to_string());
+        }
+        let to_u32 =
+            |n: usize| u32::try_from(n).map_err(|_| format!("dimension {n} does not fit in a u32"));
+        let shape = DecodeShape {
+            batch: to_u32(batch)?,
+            heads: to_u32(heads)?,
+            kv_heads: to_u32(kv_heads)?,
+            head_dim: to_u32(head_dim)?,
+            seq_k: to_u32(seq_k)?,
+        };
+        Ok(self.flash_decode_split(ctx, shape, [q, k, v, out], opts, Some(chunk)))
     }
 }
 
 #[cfg(test)]
+#[allow(clippy::panic)]
 mod tests {
-    use super::{plan, visible_keys, AttentionOptions, DecodeShape, SplitPlan};
+    use super::{plan, source, visible_keys, AttentionOptions, DecodeShape, SplitPlan};
 
     fn shape(batch: u32, heads: u32, kv_heads: u32, head_dim: u32, seq_k: u32) -> DecodeShape {
         DecodeShape {
@@ -283,7 +365,7 @@ mod tests {
         assert_eq!(visible_keys(300, &at(299, true, 0)), (0, 300));
         assert_eq!(visible_keys(300, &at(140, true, 0)), (0, 141));
         assert_eq!(visible_keys(300, &at(140, false, 0)), (0, 300));
-        // Keys at distance 60 or more are hidden: 91..=140 when causal.
+        // Keys at distance 60 or more are hidden: 91..=150 when causal.
         assert_eq!(visible_keys(300, &at(150, true, 60)), (91, 151));
         assert_eq!(visible_keys(300, &at(150, false, 60)), (91, 210));
         // A window wider than the position starts at key 0.
@@ -337,5 +419,48 @@ mod tests {
         assert_eq!(plan(shape(1, 2, 2, 64, 64), &ok, Some(0)), None);
         assert_eq!(plan(shape(1, 2, 2, 64, 64), &ok, Some(129)), None);
         assert_eq!(plan(shape(1, 2, 2, 64, 0), &ok, None), None);
+    }
+
+    fn validate(src: &str, what: &str, capabilities: naga::valid::Capabilities) {
+        let module = match naga::front::wgsl::parse_str(src) {
+            Ok(m) => m,
+            Err(e) => panic!("{what}: WGSL parse error:\n{}", e.emit_to_string(src)),
+        };
+        let mut validator =
+            naga::valid::Validator::new(naga::valid::ValidationFlags::all(), capabilities);
+        if let Err(e) = validator.validate(&module) {
+            panic!("{what}: WGSL validation error:\n{}", e.emit_to_string(src));
+        }
+    }
+
+    // The kernels are not in the combined module, so `combined_wgsl_validates`
+    // does not cover them; this keeps a shader error a failure of plain
+    // `cargo test`. Validation includes the uniformity of the barriers.
+    #[test]
+    fn the_split_shader_validates() {
+        validate(
+            &source(),
+            "split decode attention",
+            naga::valid::Capabilities::empty(),
+        );
+    }
+
+    #[test]
+    fn the_split_shader_validates_with_immediates() {
+        let src = super::immediate_params(&source());
+        assert!(!src.contains("var<uniform>"));
+        validate(
+            &src,
+            "split decode attention with immediates",
+            naga::valid::Capabilities::IMMEDIATES,
+        );
+        let module = match naga::front::wgsl::parse_str(&src) {
+            Ok(m) => m,
+            Err(e) => panic!("WGSL parse error:\n{}", e.emit_to_string(&src)),
+        };
+        assert_eq!(
+            naga::valid::ImmediateSlots::size_for_module(&module),
+            super::super::IMMEDIATE_BYTES
+        );
     }
 }
