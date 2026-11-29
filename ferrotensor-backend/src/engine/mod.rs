@@ -12,6 +12,7 @@ use wgpu::{util::DeviceExt, Buffer};
 mod attention;
 mod coop;
 mod decode_matvec;
+mod decode_split;
 mod elementwise;
 mod flash_coop;
 mod lora_group;
@@ -44,6 +45,7 @@ fn shader_source() -> String {
     let matmul_src = &include_str!("../shaders/matmul.wgsl").replace("\r\n", "\n");
     let flash_v2_src = include_str!("../shaders/flash_attention_v2.wgsl");
     let flash_v2_bw_src = include_str!("../shaders/flash_attention_v2_backward.wgsl");
+    let decode_split_src = include_str!("../shaders/flash_attention_decode_split.wgsl");
     let matmul_h_src = half_b_matmul(matmul_src);
     let matmul_q4_src = q4_b_matmul(matmul_src);
     let matvec_src = &include_str!("../shaders/matvec.wgsl").replace("\r\n", "\n");
@@ -53,7 +55,7 @@ fn shader_source() -> String {
     let thin_h_src = half_w_thin_matmul(thin_src);
     let split_reduce_src = include_str!("../shaders/matmul_split_reduce.wgsl");
     format!(
-        "{kernels_src}\n{matmul_src}\n{matmul_h_src}\n{matmul_q4_src}\n{matvec_src}\n{matvec_h_src}\n{matvec_q4_src}\n{thin_src}\n{thin_h_src}\n{split_reduce_src}\n{flash_v2_src}\n{flash_v2_bw_src}"
+        "{kernels_src}\n{matmul_src}\n{matmul_h_src}\n{matmul_q4_src}\n{matvec_src}\n{matvec_h_src}\n{matvec_q4_src}\n{thin_src}\n{thin_h_src}\n{split_reduce_src}\n{flash_v2_src}\n{flash_v2_bw_src}\n{decode_split_src}"
     )
 }
 
@@ -427,6 +429,8 @@ pub struct ComputeEngine {
     sum_squares: Kernel,
     flash_attn_v2: Kernel,
     flash_attn_decode: Kernel,
+    flash_decode_split: Kernel,
+    flash_decode_reduce: Kernel,
     flash_attn_v2_bw_dq: Kernel,
     flash_attn_v2_bw_dkdv: Kernel,
     flash_group_sum: Kernel,
@@ -545,6 +549,8 @@ impl ComputeEngine {
             sum_squares: k("sum_squares_partial"),
             flash_attn_v2: k("flash_attention_v2_metal"),
             flash_attn_decode: k("flash_attention_decode"),
+            flash_decode_split: k("flash_attention_decode_split"),
+            flash_decode_reduce: k("flash_attention_decode_reduce"),
             flash_attn_v2_bw_dq: k("flash_bwd_dq"),
             flash_attn_v2_bw_dkdv: k("flash_bwd_dk_dv"),
             flash_group_sum: k("flash_group_sum"),
