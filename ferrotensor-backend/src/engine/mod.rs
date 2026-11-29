@@ -12,6 +12,8 @@ use wgpu::{util::DeviceExt, Buffer};
 mod attention;
 mod coop;
 mod decode_matvec;
+mod decode_matvec_nk;
+mod decode_matvec_wide;
 mod decode_split;
 mod elementwise;
 mod embedding_half;
@@ -447,6 +449,15 @@ pub struct ComputeEngine {
     split_target: u32,
     /// The decode matvec kernels, compiled the first time a variant runs.
     decode_matvec: decode_matvec::DecodeMatvec,
+    /// The wide decode matvec kernels, compiled the first time a variant runs;
+    /// `None` inside is a variant this device refused.
+    decode_wide: decode_matvec_wide::DecodeWide,
+    /// The decode matvec kernel `Auto` runs, read once from
+    /// `FERROTENSOR_DECODE_MATVEC` when the engine is built.
+    decode_mode: decode_matvec_wide::DecodeMode,
+    /// The decode kernels for a weight stored `[N, K]`, reached only by a
+    /// forced path; compiled the first time each runs.
+    decode_nk: decode_matvec_nk::DecodeNk,
     /// The split decode attention kernels, compiled the first time a decode
     /// call routes to them; `None` inside when the device refused them.
     decode_split: std::sync::OnceLock<Option<decode_split::SplitKernels>>,
@@ -580,6 +591,9 @@ impl ComputeEngine {
                 .min(limits.max_compute_workgroup_size_x),
             split_target: small_m::split_target(ctx.adapter.get_info().device_type),
             decode_matvec: decode_matvec::DecodeMatvec::new(ctx),
+            decode_wide: decode_matvec_wide::DecodeWide::default(),
+            decode_mode: decode_matvec_wide::DecodeMode::from_env(),
+            decode_nk: decode_matvec_nk::DecodeNk::default(),
             decode_split: std::sync::OnceLock::new(),
             decode_split_half: std::sync::OnceLock::new(),
             kv_half: std::sync::OnceLock::new(),

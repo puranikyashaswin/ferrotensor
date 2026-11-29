@@ -344,6 +344,14 @@ them once; the adapter file, `merge` and `export-gguf` still use the original
 tensors and layout, and a pass with a KV cache copies the weights back out of
 the group once.
 
+`FERROTENSOR_DECODE_MATVEC` (`single` or `wide`, read once when the engine is
+built, default `single`) is a benchmarking switch for the kernel that runs one
+token of `generate` or `chat` against an f32 or f16 weight: `single` is the
+earlier kernels, `wide` takes a wide-tile kernel for products with at least 64
+workgroups of 32 or 64 columns. The wide kernel has not been timed on a GPU, so
+it is never the default; set it in two runs of one binary to compare the
+two. Any other value is `single` with a warning.
+
 ## Working on the code
 
 - GitHub CI is the reference build: `cargo fmt --all -- --check`,

@@ -1,8 +1,8 @@
 //! Matrix multiplication kernels.
 
-use super::decode_matvec;
 use super::skinny::SkinnyTile;
 use super::small_m::{self, SmallMLaunch, SmallMTile};
+use super::{decode_matvec, decode_matvec_wide};
 use super::{grid, uniform, ComputeEngine, Kernel};
 use crate::kernel_timing::KernelLabel;
 use crate::{DType, UnifiedTensor, WgpuContext};
@@ -107,6 +107,24 @@ pub enum MatmulPath {
         /// steps of 16 rows, so a large count can give fewer.
         splits: u32,
     },
+    /// The decode matvec with a wide column tile, for the same products as
+    /// [`DecodeMatvec`](Self::DecodeMatvec): a workgroup covers `cols`
+    /// columns, so a row of the weight is read in segments of `2 * cols`
+    /// bytes of f16, and a thread loads `rows` rows before it uses them. It
+    /// reduces in workgroup memory, so it has no subgroup variant. `Auto`
+    /// takes it only with `FERROTENSOR_DECODE_MATVEC=wide`, see
+    /// [`ComputeEngine::matmul`].
+    DecodeMatvecWide {
+        /// Output columns of a workgroup: 16, 32 or 64.
+        cols: u32,
+        /// Rows a thread loads per step, 1 to 8.
+        rows: u32,
+    },
+    /// A decode matvec for a weight stored `[N, K]` (pass `transposed_b`),
+    /// the layout of a checkpoint, where an output column is one contiguous
+    /// row of `K` values. Only this forced path runs it, to measure the
+    /// layout against the `[K, N]` kernels; `K` must be a multiple of 8.
+    DecodeMatvecNk,
 }
 
 /// The operand the thin kernel reads as its thin side `t`.
@@ -431,6 +449,51 @@ impl ComputeEngine {
                 }
                 Ok(None)
             }
+            MatmulPath::DecodeMatvecWide { cols, rows } => {
+                let tile = decode_matvec_wide::Tile { cols, rows };
+                if !tile.is_valid() {
+                    return Err(format!(
+                        "matmul_with_path: the wide decode matvec takes 16, 32 or 64 columns and 1 to {} rows, got {cols} and {rows}",
+                        decode_matvec_wide::MAX_ROWS
+                    ));
+                }
+                self.forced_decode_matvec(transposed_b, (m, n), b, false)?;
+                if !self.decode_matvec_wide_fits() {
+                    return Err(
+                        "matmul_with_path: this device cannot run the wide decode matvec".into(),
+                    );
+                }
+                if !self.matvec_decode_wide(ctx, (k, n), [a, b, out], tile, ep) {
+                    return Err(
+                        "matmul_with_path: this device refused the wide decode matvec".into(),
+                    );
+                }
+                Ok(None)
+            }
+            MatmulPath::DecodeMatvecNk => {
+                if m != 1 || !transposed_b {
+                    return Err(format!(
+                        "matmul_with_path: the [N, K] decode matvec takes one row against a transposed b, got {m} rows (transposed_b {transposed_b})"
+                    ));
+                }
+                if !matches!(b.dtype, DType::FP32 | DType::FP16) || !k.is_multiple_of(8) {
+                    return Err(format!(
+                        "matmul_with_path: the [N, K] decode matvec reads an f32 or f16 b with K a multiple of 8, got {:?} with K {k}",
+                        b.dtype
+                    ));
+                }
+                if !self.decode_matvec_nk_fits() {
+                    return Err(
+                        "matmul_with_path: this device cannot run the [N, K] decode matvec".into(),
+                    );
+                }
+                if !self.matvec_decode_nk(ctx, (k, n), [a, b, out], ep) {
+                    return Err(
+                        "matmul_with_path: this device refused the [N, K] decode matvec".into(),
+                    );
+                }
+                Ok(None)
+            }
         }
     }
 
@@ -472,8 +535,10 @@ impl ComputeEngine {
     /// cooperative-matrix kernel for f16 weights when it is turned on, the
     /// skinny kernel for f32 products with at most 64 columns, the decode
     /// matvec for one row against a plainly stored weight that
-    /// [`decode_matvec::routes`] takes (always the single pass; see
-    /// [`decode_matvec::auto_split`]), the small-M kernel when
+    /// [`decode_matvec::routes`] takes (the wide tile of
+    /// [`decode_matvec_wide::auto_tile`] when `FERROTENSOR_DECODE_MATVEC=wide`
+    /// was set at engine creation and the grid is large enough, else always
+    /// the single pass; see [`decode_matvec::auto_split`]), the small-M kernel when
     /// [`small_m::routes`] takes the shape and a tile fits the device, else
     /// [`matmul_previous`](Self::matmul_previous). Returns the small-M tile
     /// and split when that kernel ran.
@@ -505,6 +570,13 @@ impl ComputeEngine {
         }
         if let Some((transposed_b, tile)) = self.skinny_route(layout, b.dtype, (m, n)) {
             self.matmul_skinny(ctx, transposed_b, (m, k, n), [a, b, out], tile, ep);
+            return None;
+        }
+        if m == 1
+            && matches!(layout, Layout::Plain)
+            && decode_matvec::routes(b.dtype, (k, n))
+            && self.matvec_decode_wide_routed(ctx, (k, n), [a, b, out], ep)
+        {
             return None;
         }
         if m == 1

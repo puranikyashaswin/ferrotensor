@@ -1,0 +1,195 @@
+//! The decode matvec for a weight stored `[N, K]`: one row of activations
+//! against an f32 or f16 weight whose output column is one contiguous row of
+//! `K` values, the order of a checkpoint (see matvec_decode_nk.wgsl). It is
+//! reached only through `MatmulPath::DecodeMatvecNk`, to measure what this
+//! layout gives against the `[K, N]` kernels.
+
+use super::decode_matvec::{ROW_F16, ROW_F32};
+use super::{grid, immediate_params, uniform, ComputeEngine, Epilogue, Kernel};
+use crate::kernel_timing::KernelLabel;
+use crate::{DType, UnifiedTensor, WgpuContext};
+use std::sync::{Arc, OnceLock};
+
+/// Threads of one workgroup, fixed by the shader.
+const THREADS: u32 = 128;
+
+/// Output columns of one workgroup, fixed by the shader.
+pub(super) const COLS: u32 = 4;
+
+/// Bytes of workgroup memory: 512 + 128 + 16 f32 of partial sums.
+const WORKGROUP_BYTES: u32 = 4 * (512 + 128 + 16);
+
+/// The `[N, K]` decode kernels of one engine, compiled the first time each
+/// runs: index 0 for f32 weights, 1 for f16. `None` is a variant this device
+/// refused.
+#[derive(Default)]
+pub(super) struct DecodeNk {
+    kernels: [OnceLock<Option<Arc<Kernel>>>; 2],
+}
+
+const TEMPLATE: &str = include_str!("../shaders/matvec_decode_nk.wgsl");
+
+/// The WGSL of the `[N, K]` decode matvec for f16 (`half_w`) or f32 weights.
+// The row loaders are those of the `[K, N]` kernel: `mvd_row(column, K / 8,
+// block)` reads block `block` of row `column`.
+pub(super) fn source(half_w: bool) -> String {
+    TEMPLATE
+        .replace("\r\n", "\n")
+        .replace("%W_VEC4%", if half_w { "vec4<u32>" } else { "vec4<f32>" })
+        .replace("%ROW%", if half_w { ROW_F16 } else { ROW_F32 })
+}
+
+/// Builds the kernel for f16 (`half_w`) or f32 weights, or returns why the device refused it.
+fn compile(ctx: &WgpuContext, immediates: bool, half_w: bool) -> Result<Kernel, String> {
+    let mut src = source(half_w);
+    if immediates {
+        src = immediate_params(&src);
+    }
+    let module = ctx.catch_errors(|| {
+        ctx.shader_checks()
+            .module(&ctx.device, "matvec_decode_nk", src)
+    })?;
+    ctx.catch_errors(|| Kernel::new(ctx, &module, "matvec_decode_nk"))
+}
+
+impl ComputeEngine {
+    /// Whether this device has the threads and workgroup memory the `[N, K]` decode matvec needs.
+    pub(super) fn decode_matvec_nk_fits(&self) -> bool {
+        THREADS <= self.small_m_max_threads && WORKGROUP_BYTES <= self.small_m_max_bytes
+    }
+
+    /// The kernel for f16 (`half_w`) or f32 weights, compiled on first use,
+    /// or `None` when this device refused it.
+    // The module is its own, so a shader error costs this kernel and not the
+    // engine; `catch_errors` opens the scopes wgpu needs to report it.
+    fn decode_nk_kernel(&self, ctx: &WgpuContext, half_w: bool) -> Option<Arc<Kernel>> {
+        self.decode_nk.kernels[usize::from(half_w)]
+            .get_or_init(|| match compile(ctx, self.immediates, half_w) {
+                Ok(kernel) => Some(Arc::new(kernel)),
+                Err(e) => {
+                    log::warn!("the [N, K] decode matvec is off on this device: {e}");
+                    None
+                }
+            })
+            .as_ref()
+            .map(Arc::clone)
+    }
+
+    /// Records `out[1, N] = alpha * a[1, K] @ w[N, K]^T + beta * out` (`ep`)
+    /// and returns whether it did; `false` records nothing.
+    // `w` is f32 or f16 and `K` is a multiple of 8; the caller checks both
+    // and `decode_matvec_nk_fits`.
+    pub(super) fn matvec_decode_nk(
+        &self,
+        ctx: &WgpuContext,
+        (k, n): (u32, u32),
+        [a, w, out]: [&UnifiedTensor; 3],
+        ep: Epilogue,
+    ) -> bool {
+        let half_w = matches!(w.dtype, DType::FP16);
+        let Some(kernel) = self.decode_nk_kernel(ctx, half_w) else {
+            return false;
+        };
+        let label = KernelLabel {
+            entry: if half_w {
+                "matvec_decode_nk_h"
+            } else {
+                "matvec_decode_nk"
+            },
+            layout: "a@bt",
+            size_class: "m<=4",
+        };
+        let params = uniform(
+            ctx,
+            bytemuck::cast_slice(&[k, n, ep.alpha.to_bits(), ep.beta.to_bits()]),
+        );
+        self.run_labeled(
+            ctx,
+            &kernel,
+            label,
+            &[
+                (0, a.buffer()),
+                (1, w.buffer()),
+                (2, out.buffer()),
+                (3, &params),
+            ],
+            grid(n.div_ceil(COLS)),
+        );
+        true
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::panic)]
+mod tests {
+    use super::{source, THREADS, WORKGROUP_BYTES};
+
+    fn validator(extra: naga::valid::Capabilities) -> naga::valid::Validator {
+        naga::valid::Validator::new(
+            naga::valid::ValidationFlags::all(),
+            // `unpack2x16float` needs this capability (see decode_matvec.rs).
+            naga::valid::Capabilities::SHADER_FLOAT16_IN_FLOAT32 | extra,
+        )
+    }
+
+    #[test]
+    fn both_variants_validate_and_leave_no_marker() {
+        for half_w in [false, true] {
+            let src = source(half_w);
+            assert!(
+                !["%W_VEC4%", "%ROW%"]
+                    .iter()
+                    .any(|marker| src.contains(marker)),
+                "half_w {half_w}: a marker is left"
+            );
+            assert!(src.contains("fn matvec_decode_nk("));
+            let module = match naga::front::wgsl::parse_str(&src) {
+                Ok(m) => m,
+                Err(e) => panic!(
+                    "half_w {half_w}: WGSL parse error:\n{}",
+                    e.emit_to_string(&src)
+                ),
+            };
+            if let Err(e) = validator(naga::valid::Capabilities::empty()).validate(&module) {
+                panic!(
+                    "half_w {half_w}: WGSL validation error:\n{}",
+                    e.emit_to_string(&src)
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn the_immediates_form_validates() {
+        for half_w in [false, true] {
+            let src = super::immediate_params(&source(half_w));
+            assert!(!src.contains("var<uniform>"));
+            let module = match naga::front::wgsl::parse_str(&src) {
+                Ok(m) => m,
+                Err(e) => panic!("WGSL parse error:\n{}", e.emit_to_string(&src)),
+            };
+            assert_eq!(
+                naga::valid::ImmediateSlots::size_for_module(&module),
+                super::super::IMMEDIATE_BYTES
+            );
+            if let Err(e) = validator(naga::valid::Capabilities::IMMEDIATES).validate(&module) {
+                panic!(
+                    "nk immediates half_w {half_w}: WGSL validation error:\n{}",
+                    e.emit_to_string(&src)
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn the_constants_match_the_shader() {
+        let src = source(true);
+        assert!(src.contains("const MVN_COLS: u32 = 4u;"));
+        assert!(src.contains("const MVN_THREADS: u32 = 128u;"));
+        assert!(src.contains("array<f32, 512>"));
+        assert!(src.contains("array<f32, 128>"));
+        assert!(src.contains("array<f32, 16>"));
+        assert_eq!(THREADS, 128);
+        assert_eq!(WORKGROUP_BYTES, 2624);
+    }
+}
