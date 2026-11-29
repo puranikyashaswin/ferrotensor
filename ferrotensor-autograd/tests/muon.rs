@@ -414,9 +414,8 @@ fn one_and_three_steps_match_the_host_reference() {
             );
         }
     }
-    // The hidden weights moved by the Muon rule and not by AdamW's: after
-    // one step every element of an orthogonalised update is small, so the
-    // weight is still close to its start.
+    // The comparison with the host reference above is what shows the Muon
+    // rule ran; this only checks that the hidden weights moved at all.
     let end = weights_of(&rig, &params);
     for i in 0..3 {
         let moved: f64 = end[i]

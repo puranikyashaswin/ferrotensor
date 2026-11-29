@@ -503,7 +503,9 @@ fn resume_at_the_saved_step_exports_an_interrupted_run() {
 
 /// Muon trains the tiny model on the repeated sentence: the loss falls well
 /// below its first logged value, the summary names the optimizer, and the
-/// run says how it split the weights.
+/// run says how it split the weights. The loss check alone could pass with
+/// only the AdamW tensors learning; the f64 reference tests in
+/// `ferrotensor-autograd/tests/muon.rs` show the Muon rule itself.
 #[test]
 #[ignore = "needs a GPU"]
 fn pretrain_with_muon_lowers_the_loss() {

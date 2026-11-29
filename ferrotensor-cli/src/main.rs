@@ -30,7 +30,7 @@ mod profile_report;
 mod q4_report;
 
 use clap::{Args, CommandFactory, FromArgMatches, Parser, Subcommand, ValueEnum};
-use ferrotensor_autograd::{no_grad, AdamW, OptimizerLoad, WarmupCosineScheduler};
+use ferrotensor_autograd::{no_grad, OptimizerLoad, WarmupCosineScheduler};
 use ferrotensor_backend::q4::Q4Group;
 use ferrotensor_backend::{
     ComputeEngine, ContextError, DType, KernelTiming, MemoryCategory, UnifiedTensor, WgpuContext,
@@ -2220,6 +2220,7 @@ async fn train(mut args: TrainArgs) -> Result<TrainSummary> {
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
     use super::*;
+    use ferrotensor_autograd::AdamW;
 
     fn parse(args: &[&str]) -> std::result::Result<Cli, clap::Error> {
         Cli::try_parse_from(std::iter::once("ferrotensor-cli").chain(args.iter().copied()))

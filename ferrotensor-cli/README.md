@@ -740,7 +740,9 @@ of the first run: the state of the other one exits with 2.
 
 Host memory while training is about 20 bytes per token of the corpus (the
 token windows, held twice). GPU memory is the f32 weights, their gradients
-and two AdamW moments (16 bytes per parameter) plus activations; `plan` does
+and the optimizer state plus activations: with AdamW two moments (16 bytes
+per parameter in all); with `--optimizer muon` the hidden matrices keep one
+momentum buffer and Newton-Schulz scratch instead. `plan` does
 not cover `pretrain`. Not included: tied embeddings, mixed precision, and
 document boundaries (the corpus is one stream).
 
