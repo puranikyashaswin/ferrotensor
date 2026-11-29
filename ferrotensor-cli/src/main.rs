@@ -4914,12 +4914,11 @@ mod tests {
     /// The n-gram drafter, through `generate_tokens`, decodes what plain greedy
     /// decoding decodes for a prompt the reply does not repeat and for one it
     /// does; on the repeating one it runs fewer passes than tokens.
-    fn check_ngram_speculation(base: &Loaded, kv: KvCacheDtype) {
-        let model = build_model(base, None, false).unwrap();
+    fn check_ngram_speculation(base: &Loaded, model: &Lfm2Model, kv: KvCacheDtype) {
         let count = 24;
-        let (repeat_ids, repeat_reference) = repetitive_prompt(base, &model, count);
+        let (repeat_ids, repeat_reference) = repetitive_prompt(base, model, count);
         let plain_ids = vec![10, 20, 30, 40, 50, 60, 70];
-        let plain_reference = full_forward_greedy(base, &model, &plain_ids, count);
+        let plain_reference = full_forward_greedy(base, model, &plain_ids, count);
         let mut saved_passes = false;
         for (name, ids, reference) in [
             ("plain", plain_ids, plain_reference),
@@ -4944,8 +4943,8 @@ mod tests {
                     max_new,
                     kv,
                 };
-                let run = check_speculation_case(base, &model, &case, &sim, |cache| {
-                    counted_generate(base, &model, &case.prompt, max_new, cache, 8)
+                let run = check_speculation_case(base, model, &case, &sim, |cache| {
+                    counted_generate(base, model, &case.prompt, max_new, cache, 8)
                 });
                 if name == "repeating" && stop.is_empty() && max_new == count {
                     // Every pass after the prompt's gives at least one token,
@@ -4957,7 +4956,7 @@ mod tests {
             }
         }
         assert!(saved_passes);
-        check_speculation_over_turns(base, &model, kv);
+        check_speculation_over_turns(base, model, kv);
     }
 
     /// A chat on the kept cache: a second turn that starts with the first
@@ -5023,11 +5022,10 @@ mod tests {
     /// Guesses that are the model's own tokens, wrong at one place, and cut
     /// off by a stop token or by `max_new`: the tokens, the cache and the
     /// counts are those of plain decoding in each case.
-    fn check_oracle_speculation(base: &Loaded, kv: KvCacheDtype) {
-        let model = build_model(base, None, false).unwrap();
+    fn check_oracle_speculation(base: &Loaded, model: &Lfm2Model, kv: KvCacheDtype) {
         let count = 24;
         let ids = INPUT.to_vec();
-        let reference = full_forward_greedy(base, &model, &ids, count);
+        let reference = full_forward_greedy(base, model, &ids, count);
         let mid = late_new_pick(&reference);
         let cases: [(&str, Vec<u32>, usize, Option<usize>); 6] = [
             ("all right", Vec::new(), count, None),
@@ -5054,8 +5052,8 @@ mod tests {
                 max_new,
                 kv,
             };
-            let run = check_speculation_case(base, &model, &case, &sim, |cache| {
-                counted_drafts(base, &model, &case.prompt, max_new, cache, &mut make())
+            let run = check_speculation_case(base, model, &case, &sim, |cache| {
+                counted_drafts(base, model, &case.prompt, max_new, cache, &mut make())
             });
             match name {
                 "all right" => {
@@ -5095,9 +5093,11 @@ mod tests {
             let dir = std::env::temp_dir()
                 .join(format!("ferrotensor-spec-{name}-{}", std::process::id()));
             let base = tiny_base_with(&dir, f32_weights);
+            // The build takes the checkpoint, so one model serves both KV types.
+            let model = build_model(&base, None, false).unwrap();
             for kv in [KvCacheDtype::F32, KvCacheDtype::F16] {
-                check_oracle_speculation(&base, kv);
-                check_ngram_speculation(&base, kv);
+                check_oracle_speculation(&base, &model, kv);
+                check_ngram_speculation(&base, &model, kv);
             }
             fs::remove_dir_all(&dir).unwrap();
         }
