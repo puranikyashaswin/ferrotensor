@@ -14,6 +14,7 @@ pub mod dropout;
 pub mod family;
 pub mod flash_attention;
 pub mod fused;
+pub mod fused_decode;
 /// LFM2 (Liquid foundation model) blocks.
 pub mod lfm;
 pub mod model_builder;
@@ -466,8 +467,19 @@ impl Attention {
                 return self.forward_fused(engine, &group, x, pos, dropout_seed);
             }
         }
+        if let Some(c) = cache {
+            // Decoding with frozen weights: one matvec for q, k and v, and the
+            // split folded into the rotation.
+            if let Some(group) = self.decode_group_for(x) {
+                if let Some([q, k, v]) = self.decode_qkv(engine, &group, x, pos) {
+                    return self.attend_cached(engine, x, [&q, &k, &v], (pos, c, mask));
+                }
+            }
+        }
         // A layer whose weights moved into a fused group gets them back here.
-        let restored = self.unfused_qkv(&x.ctx);
+        let restored = self
+            .unfused_qkv(&x.ctx)
+            .or_else(|| self.decode_unfused_qkv(&x.ctx));
         let [q_proj, k_proj, v_proj] = match &restored {
             Some([q, k, v]) => [q, k, v],
             None => [&self.q_proj, &self.k_proj, &self.v_proj],
@@ -519,10 +531,22 @@ impl Attention {
             return self.o_proj.forward(engine, &out);
         };
 
+        self.attend_cached(engine, x, [&*q.data, &*k.data, &*v.data], (pos, c, mask))
+    }
+
+    /// Attention of the rotated `q` and the new `k` and `v` (`[batch, seq,
+    /// width]`) against the KV cache, after writing `k` and `v` at `pos`.
+    fn attend_cached(
+        &self,
+        engine: &ComputeEngine,
+        x: &Tensor,
+        [q, k, v]: [&UnifiedTensor; 3],
+        (pos, c, mask): (usize, &KVCacheLayer, Option<&UnifiedTensor>),
+    ) -> Tensor {
+        let batch = q.shape[0];
+        let seq_len = q.shape[1];
         // Incremental decoding against a KV cache (inference only, no autograd).
-        let q_4d = q
-            .data
-            .reshaped(&[batch, seq_len, self.n_heads, self.head_dim]);
+        let q_4d = q.reshaped(&[batch, seq_len, self.n_heads, self.head_dim]);
         let gqa = GroupedQueryAttention::new(
             self.n_heads * self.head_dim,
             self.n_heads,
@@ -534,8 +558,8 @@ impl Attention {
 
         // Write the new keys/values at `pos` (cache is `[1, max_seq, kv * head_dim]`).
         let width = self.num_kv_heads * self.head_dim;
-        write_cache_rows(engine, &x.ctx, (&k.data, &c.key), pos * width);
-        write_cache_rows(engine, &x.ctx, (&v.data, &c.value), pos * width);
+        write_cache_rows(engine, &x.ctx, (k, &c.key), pos * width);
+        write_cache_rows(engine, &x.ctx, (v, &c.value), pos * width);
 
         let cache_shape = &c.key.shape;
         let kv_shape = [
@@ -632,7 +656,12 @@ impl MLP {
             let fused = Tensor::fused_gate_up_silu(input, &group, engine);
             return self.down_proj.forward(engine, &fused);
         }
-        let restored = self.unfused_gate_up(&input.ctx);
+        if let Some(out) = self.forward_decode_fused(engine, input) {
+            return out;
+        }
+        let restored = self
+            .unfused_gate_up(&input.ctx)
+            .or_else(|| self.decode_unfused_gate_up(&input.ctx));
         let [gate_proj, up_proj] = match &restored {
             Some([gate, up]) => [gate, up],
             None => [gate_proj, &self.up_proj],

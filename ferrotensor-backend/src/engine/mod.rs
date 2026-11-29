@@ -16,6 +16,7 @@ mod decode_split;
 mod elementwise;
 mod embedding_half;
 mod flash_coop;
+mod fused_decode;
 mod kv_half;
 mod lora_group;
 mod matmul;
@@ -32,6 +33,7 @@ pub use attention::{AttentionOptions, RopeFreqs, RopeTableError};
 pub(crate) use coop::autotune_requested;
 pub use coop::{AutotuneReport, CoopConfig, CoopTile, AUTOTUNE_ENV};
 pub use flash_coop::FLASH_COOP_ENV;
+pub use fused_decode::QkvSplit;
 pub use lora_group::{LoraGrad, LoraMirror, LoraProj, LORA_GROUP_MAX, LORA_GROUP_MAX_RANK};
 pub use matmul::{Epilogue, MatmulPath};
 pub use matmul_fused::{FusedA, FusedOut, FusedSpec};
@@ -459,6 +461,10 @@ pub struct ComputeEngine {
     embedding_half: std::sync::OnceLock<Option<embedding_half::EmbeddingHalfKernel>>,
     /// The 8-bit weight kernels, compiled the first time a product runs.
     q8: q8::Q8Kernels,
+    /// The kernels that split the output of the fused decode projections,
+    /// compiled the first time one is needed; `None` inside when the device
+    /// refused them.
+    fused_decode: std::sync::OnceLock<Option<fused_decode::FusedDecodeKernels>>,
     /// Cooperative-matrix matmul kernels, when the device has them.
     coop: Option<coop::Coop>,
     /// Skinny matmul kernels, compiled the first time a tile and layout run.
@@ -579,6 +585,7 @@ impl ComputeEngine {
             kv_half: std::sync::OnceLock::new(),
             embedding_half: std::sync::OnceLock::new(),
             q8: q8::Q8Kernels::new(),
+            fused_decode: std::sync::OnceLock::new(),
             coop: coop::Coop::new(
                 ctx,
                 small_m::split_target(ctx.adapter.get_info().device_type),
