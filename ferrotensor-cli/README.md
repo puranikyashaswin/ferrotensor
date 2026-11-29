@@ -789,11 +789,16 @@ that does not fit alone is an error (exit code 2). A model without a
 `generate`, `chat` and `train --sample-prompt` keep the KV cache in f16: two
 values per 32-bit word, each rounded to nearest even as it is written, and
 attention still adds in f32. The cache takes half the bytes of an f32 one.
-Rounding changes each stored key and value by at most 2^-11 of its size, so
-logits differ slightly and a greedy token at a near tie can differ.
-`--f32-kv-cache` keeps the cache in f32. A layer whose head size is not a
-multiple of 4 or is above 128, or that has more than 8 query heads per KV
-head, keeps f32 either way.
+Rounding changes each stored key and value by at most 2^-11 of its size when
+that size is from 2^-14 to 65504. Smaller values are f16 subnormals with a
+fixed step of 2^-24 and lose more precision, and a finite value above 65504 is
+stored as 65504 with its sign. Logits differ slightly, and a greedy token at a
+near tie can differ. `--f32-kv-cache` (a flag of `generate`, `chat` and
+`train`, where it applies to `--sample-prompt`) keeps the cache in f32. A layer
+whose head size is not a multiple of 4 or is above 128, or that has more than 8
+query heads per KV head, keeps f32 either way, and so does every layer on a
+device whose adapter lacks the f16 loads in shaders (wgpu's
+`SHADER_F16_IN_F32` downlevel flag).
 
 Only models whose tokenizer has the ChatML tokens `<|im_start|>` and
 `<|im_end|>` are supported for now (SmolLM2 has them); for other models

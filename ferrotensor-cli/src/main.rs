@@ -234,14 +234,6 @@ struct ModelArgs {
     /// Frozen base weights are already f16 by default; kept for compatibility.
     #[arg(long, hide = true, conflicts_with = "f32_weights")]
     f16_weights: bool,
-    /// Keep the KV cache of `generate`, `chat` and `train --sample-prompt` in
-    /// f32 instead of the default f16. f16 halves the cache and attention
-    /// still adds in f32; each cached key and value is rounded to f16, so
-    /// logits differ slightly from an f32 cache. A layer the split decode
-    /// kernel cannot read (a head size off a multiple of 4 or above 128, more
-    /// than 8 query heads per KV head) keeps f32 either way.
-    #[arg(long)]
-    f32_kv_cache: bool,
     /// Store the frozen weights of the decoder blocks at 4 bits (affine,
     /// groups of 64, about 4.5 bits per weight; computation stays f32).
     /// This changes the model's outputs: it computes with the decoded
@@ -256,9 +248,23 @@ struct ModelArgs {
     q4: Q4Args,
 }
 
-impl ModelArgs {
+/// The KV cache type of the commands that decode with a cache.
+#[derive(Args, Debug, Clone, Default)]
+struct KvCacheArgs {
+    /// Keep the KV cache in f32 instead of the default f16 (`train` uses it
+    /// for `--sample-prompt`). f16 halves the cache and attention still adds
+    /// in f32; each cached key and value is rounded to f16, so logits differ
+    /// slightly from an f32 cache. A layer the split decode kernel cannot
+    /// read (a head size off a multiple of 4 or above 128, more than 8 query
+    /// heads per KV head), or a device without the adapter flag that the f16
+    /// loads need, keeps f32 either way.
+    #[arg(long)]
+    f32_kv_cache: bool,
+}
+
+impl KvCacheArgs {
     /// The stored type of the KV caches this run makes.
-    fn kv_cache_dtype(&self) -> KvCacheDtype {
+    fn dtype(&self) -> KvCacheDtype {
         if self.f32_kv_cache {
             KvCacheDtype::F32
         } else {
@@ -343,6 +349,8 @@ struct DataArgs {
 struct TrainArgs {
     #[command(flatten)]
     model: ModelArgs,
+    #[command(flatten)]
+    kv_cache: KvCacheArgs,
     #[command(flatten)]
     data: DataArgs,
     /// Output directory for the adapter, checkpoints and metrics.jsonl.
@@ -525,6 +533,8 @@ struct ExportAdapterArgs {
 struct GenerateArgs {
     #[command(flatten)]
     model: ModelArgs,
+    #[command(flatten)]
+    kv_cache: KvCacheArgs,
     /// LoRA adapter to apply: a Ferrotensor file (rank, alpha and targets are
     /// read from it) or a PEFT adapter directory. A file of trained base
     /// weights (from --train-modules other than lora) also works; the model
@@ -1276,7 +1286,7 @@ async fn generate(args: GenerateArgs) -> Result<()> {
             &base,
             &model,
             prompt.ids.len() + max_new,
-            args.model.kv_cache_dtype(),
+            args.kv_cache.dtype(),
         )
     };
     let kv_cache = cache.is_some();
@@ -2181,7 +2191,7 @@ async fn train(mut args: TrainArgs) -> Result<TrainSummary> {
             &base,
             &trainer.model,
             sample_prompt.ids.len() + 96,
-            args.model.kv_cache_dtype(),
+            args.kv_cache.dtype(),
         );
         generate_tokens(
             &base,
@@ -2374,7 +2384,7 @@ mod tests {
             let Command::Generate(g) = parse(&args).expect("parse").command else {
                 panic!("expected generate");
             };
-            g.model.kv_cache_dtype()
+            g.kv_cache.dtype()
         };
         assert_eq!(dtype(&[]), KvCacheDtype::F16);
         assert_eq!(dtype(&["--f32-kv-cache"]), KvCacheDtype::F32);
@@ -3049,7 +3059,6 @@ mod tests {
                 device: Device::Auto,
                 f32_weights: true,
                 f16_weights: false,
-                f32_kv_cache: true,
                 q4_weights: false,
                 q4: Q4Args::default(),
             },
@@ -3283,9 +3292,10 @@ mod tests {
     /// grows, and gives the last row of the full forward within the rounding
     /// of its keys and values.
     // Each stored key and value differs from its f32 value by at most 2^-11
-    // of its size (4.9e-4). The model is one layer of small random weights, so
-    // the logits are of order 1 or less and that error reaches them at about
-    // 1e-3 at most; 5e-3 leaves a margin and is still far below the spread
+    // of its size (these values are in the normal f16 range). The model is
+    // one layer of small random weights, so the logits are of order 1 or
+    // less and the error reaches them as a small fraction of that; 5e-3 is a
+    // bound set by argument, not measured, and is far below the spread
     // of logits that would change a decoded token. The tokens fed are those
     // of the full forward, so a near tie in the logits cannot split the runs.
     #[test]

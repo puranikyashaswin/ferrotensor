@@ -79,10 +79,11 @@ impl ComputeEngine {
         ctx: &WgpuContext,
         (heads, kv_heads, head_dim): (usize, usize, usize),
     ) -> bool {
-        let to_u32 = |n: usize| u32::try_from(n).ok();
-        let (Some(heads), Some(kv_heads), Some(head_dim)) =
-            (to_u32(heads), to_u32(kv_heads), to_u32(head_dim))
-        else {
+        let (Ok(heads), Ok(kv_heads), Ok(head_dim)) = (
+            u32::try_from(heads),
+            u32::try_from(kv_heads),
+            u32::try_from(head_dim),
+        ) else {
             return false;
         };
         decode_split::half_cache_shape_ok(heads, kv_heads, head_dim)

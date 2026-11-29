@@ -4452,10 +4452,12 @@ fn attention_over_an_f16_cache_widens_what_the_split_kernel_does_not_take() {
 }
 
 // The f16 bits are those of half::f16::from_f32 (round to nearest even), so
-// the comparison is exact. The values hold ties between two f16 numbers
-// (1 + 2^-11 goes to 1, 1 + 3 * 2^-11 goes up to 1 + 2^-9), f16 subnormals and
-// the largest ones, a value that rounds up to 65504 and one that overflows,
-// both signs of zero, and random values of both signs.
+// the comparison is exact, with one rule on top: a finite value that rounds
+// past 65504 is stored as +-65504 where from_f32 gives an infinity. The values
+// hold ties between two f16 numbers (1 + 2^-11 goes to 1, 1 + 3 * 2^-11 goes
+// up to 1 + 2^-9), f16 subnormals and the largest ones, values that round up
+// to 65504 and ones that overflow in both signs, f32::MAX, an infinity, both
+// signs of zero, and random values of both signs.
 #[test]
 #[ignore = "needs a GPU; run with --ignored --test-threads=1"]
 fn kv_store_f16_writes_the_host_rounding_bits_at_an_offset() {
@@ -4473,6 +4475,11 @@ fn kv_store_f16_writes_the_host_rounding_bits_at_an_offset() {
         65519.0,
         65520.0,
         7e4,
+        -65520.0,
+        -7e4,
+        f32::MAX,
+        f32::INFINITY,
+        f32::NEG_INFINITY,
         0.0,
         -0.0,
         -1.0 - 2.0f32.powi(-11),
@@ -4487,7 +4494,14 @@ fn kv_store_f16_writes_the_host_rounding_bits_at_an_offset() {
     let got = pollster::block_on(dst.to_vec_widened(&g.ctx)).unwrap();
     let rounded: Vec<f32> = values
         .iter()
-        .map(|&v| half::f16::from_f32(v).to_f32())
+        .map(|&v| {
+            let h = half::f16::from_f32(v);
+            if h.is_infinite() && v.is_finite() {
+                65504.0f32.copysign(v)
+            } else {
+                h.to_f32()
+            }
+        })
         .collect();
     assert_eq!(bits(&got[..1024]), bits(&[-2.0; 1024]), "before");
     assert_eq!(bits(&got[1024..1024 + n]), bits(&rounded), "stored rows");

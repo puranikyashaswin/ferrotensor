@@ -627,12 +627,13 @@ fn greedy_tokens_do_not_depend_on_where_generation_stops() {
     }
 }
 
-/// The default f16 cache decodes the same way twice, and `--f32-kv-cache`
-/// keeps the cache on and decodes as many tokens. The words of the two caches
-/// are not compared: rounding the keys and values may change a near tie.
+/// The default cache decodes the same way twice, and `--f32-kv-cache` keeps
+/// the cache on and decodes tokens. The JSON does not show the cache type
+/// (the unit test of the CLI checks that it is f16), and the words of the two
+/// caches are not compared: rounding the keys and values may change a near tie.
 #[test]
 #[ignore = "needs a GPU; run with --ignored --test-threads=1"]
-fn the_f16_kv_cache_decodes_and_the_flag_keeps_f32() {
+fn generate_with_the_default_cache_is_repeatable_and_the_flag_decodes() {
     let model = model_dir("generate-kv-f16");
     let first = greedy_generate(model.path(), "w5 w6 w7", "6", &["--raw"]);
     let second = greedy_generate(model.path(), "w5 w6 w7", "6", &["--raw"]);
@@ -1501,7 +1502,9 @@ fn chat_replies(run: &Output) -> Vec<serde_json::Value> {
 /// Greedy replies of `chat` on `input` with the KV cache kept across turns,
 /// after checking them against a run of the whole conversation every turn.
 fn kept_cache_replies(model: &Path, input: &str) -> Vec<serde_json::Value> {
-    let greedy = ["--json", "--temperature", "0"];
+    // The f32 cache: the kept run and the rerun build the keys of a reply
+    // token with different kernels, and an f16 rounding edge could split them.
+    let greedy = ["--json", "--temperature", "0", "--f32-kv-cache"];
     let kept = chat_replies(&chat(model, &greedy, input));
     let rerun_flags = [&greedy[..], &["--rerun-conversation"][..]].concat();
     let rerun = chat_replies(&chat(model, &rerun_flags, input));

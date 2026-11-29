@@ -819,8 +819,11 @@ pub enum KvCacheDtype {
     F32,
     /// `f16`, rounded to nearest even on the GPU as the rows are written, and
     /// read back as `f32` values (attention still adds in `f32`). Half the
-    /// bytes of [`F32`](Self::F32); each stored value differs from the `f32`
-    /// one by at most 2^-11 of its size.
+    /// bytes of [`F32`](Self::F32). A stored value differs from the `f32`
+    /// one by at most 2^-11 of its size when that size is from 2^-14 to 65504.
+    /// Smaller values are f16 subnormals with a fixed step of 2^-24 and lose
+    /// more, and a finite value above 65504 is stored as 65504 with its sign
+    /// (an infinity stays one).
     F16,
 }
 

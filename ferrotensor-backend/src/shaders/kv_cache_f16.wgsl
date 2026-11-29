@@ -44,15 +44,20 @@ struct KvParams {
 
 // The f16 bits of the f32 whose bits are `x`, rounded to nearest even exactly
 // like half::f16::from_f32: ties go to the even mantissa, f16 subnormals are
-// kept, a value that rounds past 65504 and an infinity become an infinity, a
-// zero or a value below half the smallest subnormal becomes a zero of the same
-// sign, and a NaN keeps its sign and top ten payload bits with the quiet bit
-// set. The same function as f16_bits_rne in lora_group.wgsl.
+// kept, a zero or a value below half the smallest subnormal becomes a zero of
+// the same sign, and a NaN keeps its sign and top ten payload bits with the
+// quiet bit set. It differs from f16_bits_rne in lora_group.wgsl in one way:
+// a finite value that rounds past 65504 is stored as +-65504 and not as an
+// infinity, since an infinite key or value turns the whole attention row into
+// NaN. An infinity stays an infinity.
 fn kv_f16_bits_rne(x: u32) -> u32 {
     let sign = (x >> 16u) & 0x8000u;
     let mag = x & 0x7fffffffu;
     if (mag > 0x7f800000u) { return sign | 0x7e00u | ((mag >> 13u) & 0x3ffu); }
-    if (mag >= 0x47800000u) { return sign | 0x7c00u; }
+    if (mag >= 0x47800000u) {
+        if (mag == 0x7f800000u) { return sign | 0x7c00u; }
+        return sign | 0x7bffu;
+    }
     if (mag < 0x38800000u) {
         let e = mag >> 23u;
         if (e < 102u) { return sign; }
@@ -65,7 +70,8 @@ fn kv_f16_bits_rne(x: u32) -> u32 {
     }
     var h = (mag - 0x38000000u) >> 13u;
     if ((mag & 0x1000u) != 0u && (mag & 0x2fffu) != 0u) { h += 1u; }
-    return sign | h;
+    // 65520 up to 65536 round up to the infinity by the carry; keep 65504.
+    return sign | min(h, 0x7bffu);
 }
 
 @compute @workgroup_size(256, 1, 1)
