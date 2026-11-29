@@ -174,7 +174,12 @@ a dataset with no usable examples; no GPU adapter;
 `--rslora` or `--lora-plus-ratio` and a `--train-modules` other than `lora`,
 with `--lora-plus-ratio` when no `lora_B` matrix trains, or with `--resume`
 from an adapter trained with the other `--rslora` setting or from a state
-saved with another `--lora-plus-ratio`; `generate` with a
+saved with another `--lora-plus-ratio`; `train` or `finetune` with
+`--lora-init pissa` and 4-bit or 8-bit base weights, a `--train-modules` other
+than `lora`, `--task dpo`, `--world-size` above 1, a GPT-2 model, a target that
+reaches a tied `lm_head`, a rank above the smaller side of a targeted weight,
+or a `--resume` whose file was made with the other `--lora-init`;
+`export-adapter` of a PiSSA adapter; `generate` with a
 prompt that encodes to no tokens or is longer than the model's context; `chat`
 refusing a tokenizer without ChatML tokens or a message longer than the
 model's context; and `merge`
@@ -222,6 +227,21 @@ Both are off by default and apply to `train` and `finetune` with
   the per-tensor AdamW step. The ratio is saved in `.state.json` (a state
   without it reads as 1), and a `--resume` with another ratio exits with 2
   and names the saved one.
+
+## PiSSA start
+
+`--lora-init pissa` on `train` and `finetune` (default `default`: random `A`,
+zero `B`) starts the adapter of each targeted weight from its top
+`--lora-rank` singular components (arXiv 2404.02948), computed on the host in
+f64, and replaces the weight with the residual, so the model at step 0 is the
+base model. The residual weights (f32, targeted modules only) are saved as
+`<adapter>.pissa_base.safetensors` next to the adapter, and the adapter's
+`pissa_base` metadata names that file; every command that loads the adapter
+reads it in place of the checkpoint's own tensors of those modules, and
+`merge` and `export-gguf` write `W_res + alpha / rank * (A B)^T` with f32
+tensors for those modules. It needs f16 or f32 base weights and
+`--train-modules lora`. `export-adapter` refuses a PiSSA adapter, and a
+`--resume` needs the same `--lora-init` as the file.
 
 ## Picking a model
 
