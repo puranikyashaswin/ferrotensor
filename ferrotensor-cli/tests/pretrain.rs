@@ -585,3 +585,141 @@ fn resume_needs_the_same_optimizer() {
     assert_eq!(summary["optimizer"], "muon");
     assert!(stderr.contains("continuing at step 2"), "{stderr}");
 }
+
+/// An unknown `--precision` is a usage error: exit code 2, the accepted
+/// names on stderr, nothing written.
+#[test]
+fn an_unknown_precision_exits_with_2() {
+    let dir = common::TempDir::new("pretrain-precision-flag");
+    let corpus = dir.path().join("corpus.txt");
+    std::fs::write(&corpus, SENTENCE.repeat(4)).expect("write corpus");
+    let model = dir.path().join("model");
+    let run = pretrain(&corpus, &model, &["--precision", "bf16"]);
+    assert_eq!(run.status.code(), Some(2), "{}", text(&run.stderr));
+    let stderr = text(&run.stderr);
+    assert!(
+        stderr.contains("f32") && stderr.contains("f16-mixed"),
+        "{stderr}"
+    );
+    assert!(!model.exists(), "nothing is written for a usage error");
+}
+
+/// With `--precision f16-mixed` the tiny model learns the repeated sentence
+/// as it does in f32: the loss falls below half of its first logged value.
+/// The summary names the precision and counts the f16 copies (the seven
+/// projections of each of two blocks, and the head), and the loss scaler
+/// reports its state. A default run has `"precision": "f32"` and no copies.
+#[test]
+#[ignore = "needs a GPU"]
+fn pretrain_f16_mixed_lowers_the_loss() {
+    let dir = common::TempDir::new("pretrain-mixed");
+    let corpus = dir.path().join("corpus.txt");
+    std::fs::write(&corpus, SENTENCE.repeat(100)).expect("write corpus");
+    let model = dir.path().join("model");
+    let run = pretrain(
+        &corpus,
+        &model,
+        &[
+            "--precision",
+            "f16-mixed",
+            "--max-steps",
+            "150",
+            "--warmup-steps",
+            "20",
+            "--lr",
+            "3e-3",
+            "--log-every",
+            "10",
+        ],
+    );
+    let summary = json_of(&run);
+    assert_eq!(summary["precision"], "f16-mixed");
+    assert_eq!(summary["f16_tensors"], 15);
+    let scaler = &summary["loss_scaler"];
+    assert!(scaler["scale"].as_f64().expect("scale") >= 1.0, "{scaler}");
+    let skipped = scaler["skipped_steps"].as_u64().expect("skipped steps");
+    assert!(skipped < 75, "{skipped} of 150 steps were skipped");
+    let first = summary["first_loss"].as_f64().expect("first loss");
+    let last = summary["final_loss"].as_f64().expect("final loss");
+    eprintln!("f16-mixed loss: first logged {first:.4}, final {last:.4}");
+    assert!(first > 1.0, "first logged loss {first}");
+    assert!(last < 0.5 * first, "first {first}, final {last}");
+
+    let plain_dir = dir.path().join("plain");
+    let plain = json_of(&pretrain(&corpus, &plain_dir, &["--max-steps", "2"]));
+    assert_eq!(plain["precision"], "f32");
+    assert!(plain.get("f16_tensors").is_none(), "{plain}");
+}
+
+/// Muon steps the f32 masters under `f16-mixed`: the loss falls below half
+/// of its first logged value, as in the f32 Muon run.
+#[test]
+#[ignore = "needs a GPU"]
+fn pretrain_with_muon_and_f16_mixed_lowers_the_loss() {
+    let dir = common::TempDir::new("pretrain-muon-mixed");
+    let corpus = dir.path().join("corpus.txt");
+    std::fs::write(&corpus, SENTENCE.repeat(100)).expect("write corpus");
+    let model = dir.path().join("model");
+    let run = pretrain(
+        &corpus,
+        &model,
+        &[
+            "--optimizer",
+            "muon",
+            "--precision",
+            "f16-mixed",
+            "--max-steps",
+            "150",
+            "--warmup-steps",
+            "20",
+            "--lr",
+            "3e-3",
+            "--log-every",
+            "10",
+        ],
+    );
+    let summary = json_of(&run);
+    assert_eq!(summary["optimizer"], "muon");
+    assert_eq!(summary["precision"], "f16-mixed");
+    let first = summary["first_loss"].as_f64().expect("first loss");
+    let last = summary["final_loss"].as_f64().expect("final loss");
+    eprintln!("muon f16-mixed loss: first logged {first:.4}, final {last:.4}");
+    assert!(first > 1.0, "first logged loss {first}");
+    assert!(last < 0.5 * first, "first {first}, final {last}");
+}
+
+/// A resume keeps the precision of the first run: the other one is refused
+/// with exit code 2, and the same one continues the run.
+#[test]
+#[ignore = "needs a GPU"]
+fn resume_needs_the_same_precision() {
+    let dir = common::TempDir::new("pretrain-mixed-resume");
+    let corpus = dir.path().join("corpus.txt");
+    std::fs::write(&corpus, SENTENCE.repeat(20)).expect("write corpus");
+    let model = dir.path().join("model");
+    let first = json_of(&pretrain(
+        &corpus,
+        &model,
+        &["--precision", "f16-mixed", "--max-steps", "2"],
+    ));
+    assert_eq!(first["steps"], 2);
+
+    let wrong = pretrain(&corpus, &model, &["--max-steps", "4", "--resume"]);
+    assert_eq!(wrong.status.code(), Some(2), "{}", text(&wrong.stderr));
+    let error = json_error(&wrong);
+    assert!(
+        error.contains("--precision f16-mixed") && error.contains("asks for f32"),
+        "{error}"
+    );
+
+    let resumed = pretrain(
+        &corpus,
+        &model,
+        &["--precision", "f16-mixed", "--max-steps", "4", "--resume"],
+    );
+    let stderr = text(&resumed.stderr);
+    let summary = json_of(&resumed);
+    assert_eq!(summary["steps"], 4);
+    assert_eq!(summary["precision"], "f16-mixed");
+    assert!(stderr.contains("continuing at step 2"), "{stderr}");
+}
