@@ -3206,18 +3206,42 @@ fn decode_matvec_matches_f64_at_smollm2_shapes() {
     if g.engine.decode_matvec_subgroup_size().is_some() {
         forced.push(MatmulPath::DecodeMatvec { subgroup: true });
     }
+    // A kernel binds a whole buffer, so a weight, input or output larger than
+    // the device's storage binding limit cannot run on it (software Vulkan
+    // allows 128 MiB, the 2048 x 49152 f16 weight is 192 MiB). Such a shape
+    // is skipped there, with a message, and runs where the limit allows.
+    let limit = g.ctx.device.limits().max_storage_buffer_binding_size;
+    let fits = |name: &str, kind: &str, bytes: usize| {
+        let ok = bytes as u64 <= limit;
+        if !ok {
+            eprintln!(
+                "skipping {name} {kind}: a buffer of {bytes} bytes is over this device's \
+                 max_storage_buffer_binding_size of {limit}"
+            );
+        }
+        ok
+    };
     for (seed, &(name, k, n)) in DECODE_SHAPES.iter().enumerate() {
         let seed = seed as u64;
+        let io_bytes = 4 * k.max(n);
+        let f16_fits = fits(name, "f16", (2 * k * n).max(io_bytes));
+        let f32_fits = k * n <= 4_000_000 && fits(name, "f32", (4 * k * n).max(io_bytes));
+        if !f16_fits && !f32_fits {
+            continue;
+        }
         let w: Vec<f32> = rand_vec(k * n, 8000 + seed)
             .iter()
             .map(|v| v * 0.1)
             .collect();
-        let mut weights = vec![(
-            "f16",
-            UnifiedTensor::from_f32_as_f16(&g.ctx, &w, &[k, n]),
-            f16_round(&w),
-        )];
-        if k * n <= 4_000_000 {
+        let mut weights = Vec::new();
+        if f16_fits {
+            weights.push((
+                "f16",
+                UnifiedTensor::from_f32_as_f16(&g.ctx, &w, &[k, n]),
+                f16_round(&w),
+            ));
+        }
+        if f32_fits {
             weights.push(("f32", upload(&w, &[k, n]), w.clone()));
         }
         let x = rand_vec(k, 8100 + seed);
