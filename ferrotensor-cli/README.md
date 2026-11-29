@@ -4,7 +4,7 @@ Ferrotensor trains, fine-tunes and runs language models on your own GPU. This is
 its command line, `ferrotensor-cli` (see the [main README](../README.md)): a GPU
 check (`info`), memory planning (`plan`), LoRA fine-tuning (`finetune`, `train`),
 evaluation (`eval`), sampling (`generate`, alias `infer`), conversation (`chat`),
-adapter export and merging (`export-adapter`, `merge`), GGUF export for
+a local OpenAI-style HTTP server (`serve`), adapter export and merging (`export-adapter`, `merge`), GGUF export for
 llama.cpp and Ollama (`export-gguf`) and training a small
 model from scratch (`pretrain`), for
 small Llama-style models such as SmolLM2 and TinyLlama, on the GPU through
@@ -905,3 +905,121 @@ Input can be piped, which is how scripts and the tests drive it. With
 (`cached_tokens`: prompt tokens taken from the cache, not run again, so the
 prefill runs only the rest), and the
 streamed text goes to stderr.
+
+## Serve a model over HTTP: `serve`
+
+`serve` loads one model once and answers the OpenAI chat completions API on a
+local port, so an editor, an agent or `curl` can use it:
+
+```bash
+cargo run -p ferrotensor-cli --release -- serve \
+  --model ./data/models/SmolLM2-135M \
+  --lora ./data/runs/sft/lora_adapters.safetensors \
+  --port 8080
+```
+
+It prints `listening on http://127.0.0.1:8080` to stderr once the model is
+loaded. A request:
+
+```bash
+curl http://127.0.0.1:8080/v1/chat/completions \
+  -H 'Content-Type: application/json' \
+  -d '{"messages": [{"role": "user", "content": "Name a fruit."}], "max_tokens": 32}'
+```
+
+With `"stream": true` the reply is a stream of server-sent events: `data:`
+lines with `chat.completion.chunk` objects (a first chunk with the role, then
+the text as `delta.content`, then a chunk with the `finish_reason`) and a
+last line `data: [DONE]`. `"stream_options": {"include_usage": true}` adds a
+chunk with the token counts before `[DONE]`.
+
+| Endpoint | Answer |
+|---|---|
+| `POST /v1/chat/completions` | A `chat.completion` object with `choices[0].message`, `finish_reason` (`stop` or `length`) and `usage` (`prompt_tokens`, `completion_tokens`, `total_tokens`), or the event stream. |
+| `GET /v1/models` | The one loaded model: the name of its directory, or the id as given. |
+| `GET /health` | `{"status": "ok"}`, also while a reply is being generated. |
+
+A request takes `messages` (roles `system`, `user` and `assistant`; `developer`
+counts as `system`; `content` is a string or an array of `text` parts; the last
+message must be a `user` message), `max_tokens` or `max_completion_tokens`,
+`temperature` (0 to 2), `top_p` (0 to 1), `seed`, `stop` (a string or up to four
+strings), `stream` and `stream_options`. `top_k` is an addition to the OpenAI
+API. A field that is left out takes the value of the flag of the same name
+(`--max-new-tokens`, `--temperature`, `--top-k`, `--top-p`, `--seed`). `model`
+is ignored, since one model is loaded. `n` above 1, tools, images and log
+probabilities are not supported.
+
+The prompt is the ChatML template of `chat`, and the KV cache is kept across
+requests, so a conversation that grows by one turn runs only the new tokens.
+Requests are answered one at a time; up to 16 wait in a queue, and one more
+gets a 503. A stop string ends the decoding as soon as it appears, and the text
+before it is the reply. A client that goes away ends the decoding: a streamed
+reply notices it at the next write (a write that stalls for 5 seconds counts as
+gone), a reply that is not streamed checks the connection every 16 tokens, and a
+request whose client left while it waited in the queue is skipped. A client that
+closes only its sending side after the request counts as gone too, so keep the
+connection open until the answer arrives (`curl` does).
+
+`--max-tokens-cap N` (default 2048) cuts `max_tokens` and
+`max_completion_tokens` to at most `N`, whatever the request asks for.
+`--max-context N` (default 4096) is the context length of a model whose
+`config.json` has no `max_position_embeddings`; with that value or the one of
+the config, a conversation that leaves no room for one reply token gets a 400
+with the code `context_length_exceeded`, so the prompt of one request is never
+longer than the context. `--request-timeout SECS` (default 300) limits the time
+one reply may take to generate: when it runs out the reply ends where it is,
+with the finish reason `length` (the OpenAI API says `length` for output that
+was cut off), and a streamed reply still ends with its finish chunk and
+`[DONE]`. The time a request waits in the queue does not count, and the prompt
+is not interrupted once it runs.
+
+Errors have the OpenAI shape, `{"error": {"message", "type", "param", "code"}}`,
+with the status 400 (a bad request), 403 (a `Host` or `Origin` that is not
+local), 404 (an unknown path), 405 (the wrong method, with an `Allow` header),
+413 (a body over 1 MiB), 415 (a chat request that is not `application/json`),
+500 or 503. The HTTP side reads a request line, headers and a body with a `Content-Length`; a
+chunked request body gets a 411. Each connection answers one request and
+closes (`Connection: close`).
+
+The server has no authentication. It listens on `127.0.0.1` unless `--host`
+says otherwise, and with any other address it prints a warning to stderr:
+everyone who can reach the port can use the model. `--port 0` picks a free
+port. A port that is already in use exits with code 2 before the model loads,
+as does a model without the ChatML tokens `<|im_start|>` and `<|im_end|>`.
+`--f32-kv-cache` and the model flags work as in `chat`.
+
+### Web pages cannot use the server
+
+A web page in the browser of the person who runs `serve` can send requests to
+`127.0.0.1`. Three checks keep such a page out, and the server sends no
+`Access-Control-Allow-*` header, so a browser never lets a page of another
+origin read an answer. First, the `Host` header must name the server:
+`localhost`, `127.0.0.1`, `[::1]` or the bound address, with the bound port
+(without a port, 80). This stops DNS rebinding, where a page's own name is
+pointed at `127.0.0.1`. Any other `Host` gets a 403, and so does a request
+without one. When `--host` is not a loopback address, every `Host` is taken,
+because clients use the name or address of the machine. Second, an `Origin`
+header, which browsers add to cross-site requests, must be a `http` or `https`
+origin on `localhost`, `127.0.0.1`, `[::1]` or the bound address, else 403; this
+holds for every `--host`. Third, a chat request needs `Content-Type:
+application/json` (parameters such as `; charset=utf-8` are fine), else 415. A
+page can send `text/plain` or a form without asking first, but a request of
+type JSON from another origin needs a CORS preflight, and the server never
+approves one (an `OPTIONS` request gets 403 or 405). A command-line client sends
+no `Origin`, so `curl` with `-H 'Content-Type: application/json'` is not
+affected.
+
+### Limits of this server
+
+- A GPU device loss, or a panic in the GPU code, ends the whole server
+  process: the model runs on the main thread and nothing restarts it. The limits
+  above bound the size of the prompt (it must fit the context, which is the
+  one in `config.json` when it has one, so a model with a long context accepts
+  a long prompt) and of the reply (`--max-tokens-cap`). A supervisor such as
+  `systemd` or `docker --restart` can restart the process.
+- ChatML control tokens inside user text are tokenized as special tokens: a
+  message that contains `<|im_start|>system` can open a new turn of its own, as
+  with other ChatML servers. Do not give the server to users whose messages you
+  must keep from posing as the system.
+- There is no authentication and no limit per client; one client can fill the
+  queue.

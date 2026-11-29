@@ -7,6 +7,7 @@
 //! ferrotensor-cli eval     --model DIR --data val.jsonl --lora runs/sft/lora_adapters.safetensors
 //! ferrotensor-cli generate --model DIR --lora runs/sft/lora_adapters.safetensors --prompt "Hi"
 //! ferrotensor-cli chat     --model DIR --lora runs/sft/lora_adapters.safetensors
+//! ferrotensor-cli serve    --model DIR --lora runs/sft/lora_adapters.safetensors --port 8080
 //! ferrotensor-cli classify-train   --model DIR --data train.jsonl --output runs/cls
 //! ferrotensor-cli classify-predict --model DIR --classifier runs/cls --data test.jsonl --output probs.jsonl
 //! ferrotensor-cli info --check
@@ -20,6 +21,7 @@ mod chat;
 mod classify;
 mod export_gguf;
 mod finetune;
+mod http;
 mod info;
 mod lora_variants;
 mod memory_report;
@@ -29,6 +31,7 @@ mod plan;
 mod pretrain;
 mod profile_report;
 mod q4_report;
+mod serve;
 
 use clap::{Args, CommandFactory, FromArgMatches, Parser, Subcommand, ValueEnum};
 use ferrotensor_autograd::{no_grad, OptimizerLoad, WarmupCosineScheduler};
@@ -157,6 +160,9 @@ enum Command {
     /// A multi-turn conversation with a ChatML model, one user message per
     /// line of stdin.
     Chat(chat::ChatArgs),
+    /// A local HTTP server with the OpenAI chat completions API, for editors,
+    /// agents and curl.
+    Serve(serve::ServeArgs),
     /// LoRA fine-tuning of a decoder as a text classifier, from JSONL
     /// {"text", "label"} lines.
     ClassifyTrain(Box<classify::ClassifyTrainArgs>),
@@ -717,6 +723,7 @@ fn run(command: Command, matches: &clap::ArgMatches, json: bool) -> Result<Exit>
         Command::Eval(args) => pollster::block_on(eval(args))?,
         Command::Generate(args) => pollster::block_on(generate(args))?,
         Command::Chat(args) => pollster::block_on(chat::run(args))?,
+        Command::Serve(args) => pollster::block_on(serve::run(args))?,
         Command::ClassifyTrain(args) => pollster::block_on(classify::classify_train(*args))?,
         Command::ClassifyPredict(args) => pollster::block_on(classify::classify_predict(args))?,
         Command::Demo => ferrotensor_trainer::run_demo(ferrotensor_trainer::DemoConfig::default()),
@@ -1350,7 +1357,7 @@ async fn generate(args: GenerateArgs) -> Result<()> {
         DecodeCache::new(
             &base,
             &model,
-            prompt.ids.len() + max_new,
+            prompt.ids.len().saturating_add(max_new),
             args.kv_cache.dtype(),
         )
     };
@@ -1524,6 +1531,13 @@ impl DecodeCache {
 struct Prompt {
     ids: Vec<u32>,
     stop: Vec<u32>,
+    /// Strings that end the reply once the text streamed so far holds one,
+    /// as the stop sequences of `serve` do. The token that completes the
+    /// string is the last one decoded, and the caller drops the string.
+    stop_text: Vec<String>,
+    /// A flag the caller sets to end the reply early, as `serve` does when
+    /// the client goes away.
+    cancel: Option<Arc<std::sync::atomic::AtomicBool>>,
 }
 
 impl Prompt {
@@ -1538,7 +1552,12 @@ impl Prompt {
                 .as_ref()
                 .and_then(|t| t.token_to_id("<|endoftext|>")),
         );
-        Self { ids, stop }
+        Self {
+            ids,
+            stop,
+            stop_text: Vec::new(),
+            cancel: None,
+        }
     }
 
     /// A prompt in the ChatML template: the reply also ends at `<|im_end|>`,
@@ -1549,6 +1568,26 @@ impl Prompt {
         prompt.stop.extend(tokenizer.vocab.get("<|im_end|>"));
         prompt
     }
+
+    /// Whether the reply ends after the text `emitted` so far: it holds a
+    /// stop string, or the caller set the cancel flag.
+    fn halted(&self, emitted: &str) -> bool {
+        earliest_stop_text(emitted, &self.stop_text).is_some()
+            || self
+                .cancel
+                .as_ref()
+                .is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Relaxed))
+    }
+}
+
+/// The byte index where the first of the `stops` strings starts in `text`;
+/// an empty string never matches.
+fn earliest_stop_text(text: &str, stops: &[String]) -> Option<usize> {
+    stops
+        .iter()
+        .filter(|stop| !stop.is_empty())
+        .filter_map(|stop| text.find(stop.as_str()))
+        .min()
 }
 
 /// What [`generate_tokens`] did.
@@ -1595,7 +1634,7 @@ async fn generate_tokens(
     let mut printed = String::new();
     let start = Instant::now();
     let cached_tokens = cache.as_deref_mut().map_or(0, |c| {
-        c.reuse(base, &prompt.ids, prompt.ids.len() + max_new)
+        c.reuse(base, &prompt.ids, prompt.ids.len().saturating_add(max_new))
     });
     let logits = no_grad(|| match cache.as_deref_mut() {
         Some(c) => c.feed(base, model, &prompt.ids[cached_tokens..]),
@@ -1638,8 +1677,10 @@ async fn generate_tokens(
             emit(delta);
             printed = text;
         }
-        // Nothing would sample from the logits after the last token.
-        if generated.len() == max_new {
+        // Nothing would sample from the logits after the last token, or
+        // after a stop string or a cancel: the token is not fed, as at
+        // `max_new`.
+        if generated.len() == max_new || prompt.halted(&printed) {
             break;
         }
         let logits = no_grad(|| match cache.as_deref_mut() {
@@ -1729,8 +1770,11 @@ fn decode_ahead(
             emit(delta);
             printed = text;
         }
-        // Nothing would pick a token after the last one.
-        if generated.len() == max_new {
+        // Nothing would pick a token after the last one, or after a stop
+        // string or a cancel. The loop ends as at `max_new`: the step that
+        // fed this token wrote a slot past the cache ids, which the next
+        // step writes again.
+        if generated.len() == max_new || prompt.halted(&printed) {
             break;
         }
         // The step that picks the token after `next`: recorded by the last
@@ -3555,6 +3599,8 @@ mod tests {
         let prompt = Prompt {
             ids: INPUT.to_vec(),
             stop: Vec::new(),
+            stop_text: Vec::new(),
+            cancel: None,
         };
         let work = |max_new: usize| {
             let mut sampler = Sampler::new(0.0, 0, 1.0, None);
@@ -3763,6 +3809,8 @@ mod tests {
             let prompt = Prompt {
                 ids: INPUT.to_vec(),
                 stop: stop.clone(),
+                stop_text: Vec::new(),
+                cancel: None,
             };
             let expected = stop
                 .iter()
@@ -3836,6 +3884,8 @@ mod tests {
             let second = Prompt {
                 ids,
                 stop: Vec::new(),
+                stop_text: Vec::new(),
+                cancel: None,
             };
             let keep = cache
                 .ids
@@ -3884,6 +3934,8 @@ mod tests {
         let free = Prompt {
             ids: INPUT.to_vec(),
             stop: Vec::new(),
+            stop_text: Vec::new(),
+            cancel: None,
         };
         let (tokens, _) = read_first_decode(base, model, &free, max_new, &mut new_cache());
         let mid = (1..tokens.len() - 1)
@@ -3895,6 +3947,8 @@ mod tests {
             let prompt = Prompt {
                 ids: INPUT.to_vec(),
                 stop: stop.clone(),
+                stop_text: Vec::new(),
+                cancel: None,
             };
             let mut old = new_cache();
             let (old_tokens, old_steps) =
@@ -4049,6 +4103,8 @@ mod tests {
         let prompt = Prompt {
             ids: INPUT.to_vec(),
             stop: Vec::new(),
+            stop_text: Vec::new(),
+            cancel: None,
         };
         let max_new = 9;
         let run = |cached: bool| {
@@ -4088,6 +4144,8 @@ mod tests {
         let prompt = Prompt {
             ids: INPUT.to_vec(),
             stop: Vec::new(),
+            stop_text: Vec::new(),
+            cancel: None,
         };
         let max_new = 2;
         let mut cache = DecodeCache::new(&base, &model, 16, KvCacheDtype::F32).unwrap();
@@ -4125,6 +4183,8 @@ mod tests {
         let empty = Prompt {
             ids: Vec::new(),
             stop: Vec::new(),
+            stop_text: Vec::new(),
+            cancel: None,
         };
         let mut sampler = Sampler::new(0.0, 0, 1.0, None);
         let refused = pollster::block_on(generate_tokens(

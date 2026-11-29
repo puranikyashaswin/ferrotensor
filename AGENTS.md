@@ -30,6 +30,7 @@ ferrotensor plan --model DIR --json                       # what fits this GPU
 ferrotensor finetune --model DIR --data train.jsonl --json # train with that plan
 ferrotensor eval --model DIR --data val.jsonl --lora outputs/run/lora_adapters.safetensors --json
 ferrotensor chat --model DIR --lora outputs/run/lora_adapters.safetensors --json < questions.txt
+ferrotensor serve --model DIR --lora outputs/run/lora_adapters.safetensors --port 8080  # OpenAI chat API on localhost
 ferrotensor merge --model DIR --lora outputs/run/lora_adapters.safetensors --out outputs/merged --json
 ferrotensor export-gguf --model outputs/merged --out model.gguf --json  # for llama.cpp and Ollama
 ferrotensor pretrain --data corpus.txt --out outputs/tiny --json  # from random weights; generate --raw loads it
@@ -41,6 +42,32 @@ ferrotensor pretrain --data corpus.txt --out outputs/tiny-mixed --precision f16-
 `chat` needs a ChatML model such as SmolLM2 (the tokenizers of TinyLlama and
 Llama 3 lack the tokens; train a Llama 3 model with `--no-chat-template`);
 `generate --raw` works with any model.
+
+`serve` loads one ChatML model once and answers the OpenAI chat completions
+API with the standard library only: `POST /v1/chat/completions` (`messages`,
+`max_tokens`, `temperature`, `top_p`, `top_k`, `stop`, `seed`, `stream`; a
+stream is server-sent events that end with `data: [DONE]`), `GET /v1/models`
+and `GET /health`. It listens on `--host 127.0.0.1` and `--port 8080` (`--port
+0` picks a free one), prints `listening on http://ADDR` to stderr when the model
+is loaded, and warns on stderr when `--host` is not a loopback address, because
+the server has no authentication. Requests run one at a time, the KV cache is
+kept across them, and errors are `{"error": {"message", "type"}}` objects with
+the status 400, 403, 404, 405, 413, 415, 500 or 503. A body over 1 MiB gets 413
+and a chunked request body 411; every connection closes after one answer. A
+request is refused with 403 when its `Host` header does not name the server
+(`localhost`, `127.0.0.1`, `[::1]` or the bound address, with the bound port;
+any `Host` is taken when `--host` is not a loopback address) or when it has an
+`Origin` header that is not a loopback origin, and a chat request is refused with
+415 unless its `Content-Type` is `application/json` (parameters such as
+`; charset=utf-8` are fine). No CORS headers are sent. `--max-tokens-cap N`
+(default 2048) cuts `max_tokens`, `--max-context N` (default 4096) is the
+context length of a model whose `config.json` has none, and a prompt that
+leaves no room for one reply token gets 400. `--request-timeout SECS` (default
+300) ends a reply that takes longer with the finish reason `length`. A client
+that goes away is noticed before its request starts and while it generates, and
+the model stops. Sampling flags give the defaults of a request that sets none.
+`serve` has no `--json`.
+See [ferrotensor-cli/README.md](ferrotensor-cli/README.md#serve-a-model-over-http-serve).
 
 `finetune` writes into `--out` (default `outputs/run`): `lora_adapters.safetensors`,
 its `.state.json` and `.state.safetensors` for `--resume`, `metrics.jsonl` and
@@ -98,7 +125,7 @@ idle gaps and is not an exact budget (see
 
 `measured_peak_mib` counts the GPU buffers Ferrotensor tracks, not the driver
 context, so it is below what `nvidia-smi` shows. `classify-train`,
-`classify-predict`, `export-adapter`, `monitor`, `demo` and `benchmark` take
+`classify-predict`, `export-adapter`, `serve`, `monitor`, `demo` and `benchmark` take
 no `--json`.
 
 ## Exit codes
@@ -124,7 +151,9 @@ a `rope_scaling` or `rope_parameters` type other than `default` and `llama3`
 `mistral` and `qwen2`, a `sliding_attention` layer without a window, a head size above 128); a model
 id that is not in the Hugging Face cache or whose snapshot has no `config.json` (`error` names the cache and
 `hf download <id>`); a flag
-value out of range; a `--q4-modules` / `--q4-skip` selection that matches no
+value out of range; `serve` finding its address in use or not bindable (the
+message names it, and the model is not loaded) or a model whose tokenizer has no
+ChatML tokens; a `--q4-modules` / `--q4-skip` selection that matches no
 weight; `--q8-weights` on `finetune`, `train` or `classify-train`, or with a file of
 trained base weights; a dataset with no usable examples; no GPU adapter;
 `plan` or `finetune` finding no configuration that fits; `train` or
