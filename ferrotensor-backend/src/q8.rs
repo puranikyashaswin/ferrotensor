@@ -593,4 +593,32 @@ mod tests {
         assert!(round_trip_error(&[f32::NAN], 1).is_err());
         assert_eq!(round_trip_error(&[0.0; 64], 32).unwrap().relative, 0.0);
     }
+
+    #[test]
+    fn exact_ties_round_away_from_zero() {
+        // A block with amax 127 has the scale 127 / 127 = 1 exactly (f16
+        // holds it), so each value below is its own quotient and the halves
+        // are exact ties. Round half to even would give 2, -2, 0, 0 and 126.
+        let mut data = vec![0.0f32; 32];
+        let ties = [
+            (1, 2.5, 3),
+            (2, -2.5, -3),
+            (3, 0.5, 1),
+            (4, -0.5, -1),
+            (5, 1.5, 2),
+            (6, 126.5, 127),
+            (7, -126.5, -127),
+        ];
+        data[0] = 127.0;
+        for (i, v, _) in ties {
+            data[i] = v;
+        }
+        let words = quantize(&data, 32, 1).unwrap();
+        assert_eq!(scale_at(&words, 32, 1, 0), 1.0);
+        assert_eq!(byte_at(&words, 0) as i8, 127);
+        for (i, v, code) in ties {
+            assert_eq!(byte_at(&words, i) as i8, code, "{v} at {i}");
+        }
+        assert_eq!(dequantize(&words, 32, 1)[1], 3.0);
+    }
 }

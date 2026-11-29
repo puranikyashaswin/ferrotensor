@@ -594,6 +594,13 @@ impl Lfm2Model {
             .all(|l| matches!(l.op, Lfm2LayerOp::Attention(_)))
     }
 
+    /// Whether the linear weights are stored at 8 bits
+    /// ([`Lfm2ModelBuilder::with_q8_weights`](crate::model_builder::Lfm2ModelBuilder::with_q8_weights)
+    /// stores every one, `lm_head` included, so the head tells).
+    pub fn has_q8_weights(&self) -> bool {
+        self.lm_head.weight.data.dtype == DType::Q8
+    }
+
     /// An empty KV cache for sequences of up to `max_seq` tokens, or `None`
     /// when [`supports_kv_cache`](Self::supports_kv_cache) is false.
     pub fn new_kv_cache(&self, max_seq: usize) -> Option<crate::KVCache> {

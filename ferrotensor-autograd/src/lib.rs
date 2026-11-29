@@ -331,6 +331,10 @@ impl AutogradNode for MatMulNode {
                 DType::FP16 => engine.matmul_bt_f16b(&self.a.ctx, grad, &self.b.data, &g),
                 DType::Q4 => engine.matmul_bt_q4b(&self.a.ctx, grad, &self.b.data, &g),
                 DType::FP32 => engine.matmul_bt(&self.a.ctx, grad, &self.b.data, &g),
+                // `Trainer` and `ClassifierTrainer` refuse a model with 8-bit
+                // weights before they run backward, and the trait returns no
+                // error, so a direct caller that gets here has built a graph
+                // that cannot be differentiated.
                 DType::Q8 => unreachable!("8-bit weights are inference only: no input gradient"),
             }
             g

@@ -89,7 +89,9 @@ pub enum MatmulPath {
         split: Option<u32>,
     },
     /// The decode matvec, for one row against a plainly stored f32 or f16
-    /// weight with a multiple of 8 columns.
+    /// weight with a multiple of 8 columns, or against an 8-bit weight (K a
+    /// multiple of 4; the 8-bit matvec ignores `subgroup`, which must be
+    /// false).
     DecodeMatvec {
         /// Reduce with subgroup operations (the device must have them at one
         /// size) instead of in workgroup memory.

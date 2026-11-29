@@ -496,7 +496,9 @@ mod tests {
         // K = 576 is below four passes: no split however narrow N is.
         assert_eq!(auto_split(576, 128, 160), None);
         // Narrow N and a long K split until the grid reaches the target.
-        let (splits, per) = auto_split(8192, 128, 160).unwrap();
+        let Some((splits, per)) = auto_split(8192, 128, 160) else {
+            panic!("a narrow N with a long K must split");
+        };
         assert!(splits > 1 && splits <= MAX_SPLITS);
         assert_eq!(per % SPLIT_STEP, 0);
         assert!(u64::from(splits) * u64::from(per) >= 8192);

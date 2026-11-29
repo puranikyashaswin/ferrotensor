@@ -186,6 +186,19 @@ const EMPTY_STATS: StepStats = StepStats {
     lr: None,
 };
 
+/// The error for a model with 8-bit base weights: their matmul has no
+/// backward pass, so a gradient cannot flow through them to the adapters.
+pub(crate) fn refuse_q8_base(model: &Lfm2Model) -> Result<(), TrainError> {
+    if model.has_q8_weights() {
+        return Err(TrainError(
+            "this model stores its base weights at 8 bits, which have no backward pass: \
+             train on f16, f32 or 4-bit base weights"
+                .into(),
+        ));
+    }
+    Ok(())
+}
+
 impl Trainer {
     /// A trainer with no clipping, accumulation, scaler or schedule.
     pub fn new(
@@ -369,6 +382,7 @@ impl Trainer {
         loss_mask: Option<&[u8]>,
         train_params: &[Tensor],
     ) -> Result<(), TrainError> {
+        refuse_q8_base(&self.model)?;
         let len = input_ids.len().min(target_ids.len());
         let padded_len = padded_length(len, 1, self.length_bucket);
         let mut inputs = input_ids[..len].to_vec();

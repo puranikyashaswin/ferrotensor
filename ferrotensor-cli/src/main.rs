@@ -847,6 +847,17 @@ fn build_model(
         .take()
         .ok_or("the checkpoint was already used to build a model")?;
     let weights_file = saved.is_some_and(|m| m.trained_modules.is_some());
+    if weights_file && base.q8 {
+        return Err(unmet(
+            "--q8-weights cannot be used with a file of trained base weights: \
+             that file holds f32 weights and the model loads them as they are",
+        ));
+    }
+    if weights_file && base.q4.is_some() {
+        eprintln!(
+            "note: the file holds trained base weights, so the model loads them as f32 and --q4-weights is not applied"
+        );
+    }
     let mut builder = Lfm2ModelBuilder::new(
         base.ctx.clone(),
         base.engine.clone(),

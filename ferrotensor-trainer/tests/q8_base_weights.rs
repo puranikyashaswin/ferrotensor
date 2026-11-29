@@ -502,3 +502,25 @@ fn q8_with_a_trainable_base_or_q4_is_an_error() {
         .expect("8-bit with 4-bit must fail");
     assert!(err.0.contains("cannot be combined"), "{err}");
 }
+
+#[test]
+#[ignore = "needs a GPU"]
+fn trainer_refuses_a_model_with_q8_base_weights() {
+    // 8-bit weights have no backward pass: the trainer says so before it
+    // runs the forward pass, instead of failing inside backward.
+    let dir = TempDir::new("q8-trainer");
+    write_tiny_llama(dir.path());
+    let gpu = gpu();
+    let model = build(&gpu, dir.path(), true, true);
+    assert!(model.has_q8_weights());
+    let (_, params) = sorted_lora_params(&model);
+    let mut trainer = trainer(&gpu, model, 1e-3);
+    let seq = pattern_sequence();
+    let err = trainer
+        .train_step(&seq[..8], &seq[1..9], &params)
+        .err()
+        .expect("training on 8-bit base weights must fail");
+    assert!(err.to_string().contains("8 bits"), "{err}");
+    let plain = build(&gpu, dir.path(), false, true);
+    assert!(!plain.has_q8_weights());
+}
