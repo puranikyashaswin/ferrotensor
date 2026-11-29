@@ -730,10 +730,42 @@ refused. A run that stops early (Ctrl-C, a crash) leaves no
 `training_state.json` trains nothing and exports the weights saved at that
 step.
 `--json` prints every `train` key plus `parameters`, `vocab_size`,
-`tokenizer` (`"byte"` or `"bpe"`) and `optimizer` (`"adamw"` or `"muon"`).
+`tokenizer` (`"byte"` or `"bpe"`), `optimizer` (`"adamw"` or `"muon"`) and
+`precision` (see [Mixed precision](#mixed-precision---precision-f16-mixed)).
 `--device`, `--checkpoint-blocks`, `--grad-clip`, `--weight-decay` and
 `--log-every` work as in `train`, and `--seed` also seeds the initial weights;
 `pretrain --help` lists every flag and default.
+
+### Mixed precision: `--precision f16-mixed`
+
+`--precision f32` (the default) changes nothing. With `--precision f16-mixed`
+the master weights and the optimizer state stay f32, and every linear weight
+of the decoder blocks and the output head (seven matrices per block, plus the
+head) also gets an f16 copy. The matmuls of the forward pass and of the input
+gradient read the copy; the weight gradient is an f32 product of the f32
+input and the output gradient, so it lands on the f32 master. After every
+optimizer step the copies are written again from the masters on the GPU, and
+a resume or a weight load does the same. Products and sums in every matmul,
+attention and norm are f32. The embedding, the norm scales and the
+activations stay f32, so the activation memory does not shrink.
+
+The loss scaler (`GradScaler`) runs with the loss scaled by 65536: the loss
+gradient is scaled, the gradients are unscaled in the same read that
+computes the clip, and a step whose gradient norm is not finite is skipped,
+halves the scale and leaves the weights and the optimizer state unchanged.
+The scale doubles after 2,000 clean steps. Because the activations and
+gradients are f32, nothing underflows, so here the scaler is a guard against
+overflow. A finite weight above 65504 is stored as 65504 in the copy (the
+store saturates), so a weight cannot become an infinity there. AdamW and Muon
+both see the unscaled f32 gradients.
+
+`--resume` needs the precision of the first run (the other one exits with 2).
+`--json` adds `precision` and, for `f16-mixed`, `f16_tensors` (15 for the two
+blocks of the CI model) next to `loss_scaler`. The tests compare the matmul
+and its two gradients with an f64 product on weights rounded by the `half`
+crate, one step of the mixed model with an f32 step, 30 steps of both, an
+injected overflow, and a resume. No run has measured the step time, the
+memory or the loss curve against `f32` on a real GPU.
 
 ### Muon: `--optimizer muon`
 
@@ -773,7 +805,7 @@ token windows, held twice). GPU memory is the f32 weights, their gradients
 and the optimizer state plus activations: with AdamW two moments (16 bytes
 per parameter in all); with `--optimizer muon` the hidden matrices keep one
 momentum buffer and Newton-Schulz scratch instead. `plan` does
-not cover `pretrain`. Not included: tied embeddings, mixed precision, and
+not cover `pretrain`. Not included: tied embeddings and
 document boundaries (the corpus is one stream).
 
 The CI test trains a tiny model (2 layers, hidden 64, 4 heads, context 64,

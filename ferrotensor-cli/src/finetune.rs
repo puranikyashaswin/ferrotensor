@@ -404,6 +404,7 @@ mod tests {
                 out_dir: "runs/a".into(),
                 adapter: Some("runs/a/lora_adapters.safetensors".into()),
                 q4_weights: None,
+                f16_tensors: None,
                 loss_scaler: None,
                 autotune: None,
             },
