@@ -2,6 +2,7 @@
 //! stored `[K, N]`, the product of every linear layer when decoding one token
 //! (see matvec_decode.wgsl).
 
+use super::small_m::{split_count, split_k};
 use super::{grid, immediate_params, uniform, ComputeEngine, Epilogue, Kernel};
 use crate::kernel_timing::KernelLabel;
 use crate::{DType, UnifiedTensor, WgpuContext};
@@ -18,6 +19,14 @@ const COLS: u32 = 16;
 /// reduction keeps 8 f32 partial sums per thread plus 8 slots of 16 columns.
 const MAX_WORKGROUP_BYTES: u32 = 4 * (THREADS * 8 + 8 * COLS);
 
+/// Rows of `w` one K split is a whole number of: a thread slice of the shader
+/// reads 4 rows at a time, and a workgroup of 64 slices covers 256.
+const SPLIT_ROWS: u32 = 16;
+
+/// Most splits of K a decode matvec takes, which bounds the partial sums at
+/// `MAX_SPLITS * N` f32 and the grid's y dimension.
+pub(super) const MAX_SPLITS: u32 = 64;
+
 /// Fewest columns and fewest K the router sends to the decode matvec.
 // The floor keeps the products of a LoRA adapter of a small rank on the
 // previous kernel. It is not tuned yet.
@@ -32,6 +41,34 @@ pub(super) fn routes(dtype: DType, (k, n): (u32, u32)) -> bool {
         && n.is_multiple_of(8)
         && n >= MIN_DIM
         && k >= MIN_DIM
+}
+
+/// A split of K into ranges of `rows` rows, the last one possibly shorter.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct Split {
+    pub(super) splits: u32,
+    pub(super) rows: u32,
+}
+
+/// The split of `k` rows into about `requested` ranges of whole [`SPLIT_ROWS`] steps.
+// The count is limited to 1 ..= MAX_SPLITS. The rounding can leave fewer
+// ranges than requested, and none is empty.
+pub(super) fn split_of(k: u32, requested: u32) -> Split {
+    let (splits, rows) = split_k(k, SPLIT_ROWS, requested.clamp(1, MAX_SPLITS));
+    Split { splits, rows }
+}
+
+/// The split the router gives a decode product of `[K, N]` on a device whose
+/// fill target is `target` workgroups, or `None` for the single pass.
+// A grid of N / 16 workgroups that reaches the target keeps the single pass.
+// Below it K is split until the grid does, but never into ranges of fewer
+// than 4 steps of SPLIT_ROWS (see `split_count`). The target is the one the
+// small-M kernel uses: 160 on a discrete GPU, two workgroups per streaming
+// multiprocessor of an A10G. It is not tuned for this kernel.
+pub(super) fn auto_split(k: u32, n: u32, target: u32) -> Option<Split> {
+    let wanted = split_count(n.div_ceil(COLS), k, SPLIT_ROWS, target);
+    let split = split_of(k, wanted);
+    (split.splits > 1).then_some(split)
 }
 
 /// The fixed subgroup size of the device behind `ctx`, if it has subgroup operations.
@@ -53,6 +90,9 @@ pub(super) struct DecodeMatvec {
     pub(super) subgroup: Option<u32>,
     /// The kernels, compiled the first time a variant runs.
     kernels: Mutex<HashMap<Key, Arc<Kernel>>>,
+    /// The split-K kernels, compiled the first time a variant runs; `None`
+    /// is a variant this device refused.
+    split_kernels: Mutex<HashMap<Key, Option<Arc<Kernel>>>>,
 }
 
 impl DecodeMatvec {
@@ -60,6 +100,7 @@ impl DecodeMatvec {
         Self {
             subgroup: fixed_subgroup_size(ctx),
             kernels: Mutex::new(HashMap::new()),
+            split_kernels: Mutex::new(HashMap::new()),
         }
     }
 }
@@ -72,6 +113,8 @@ struct Key {
 }
 
 const TEMPLATE: &str = include_str!("../shaders/matvec_decode.wgsl");
+
+const SPLIT_TEMPLATE: &str = include_str!("../shaders/matvec_decode_split.wgsl");
 
 const ROW_F32: &str = "\
 // Columns 8 * c .. 8 * c + 8 of row k of w: two 16-byte loads.
@@ -120,11 +163,12 @@ const REDUCE_SHARED: &str = "\
         mvd_slots[part * MVD_COLS + q] = total;
     }";
 
-/// The WGSL of the decode matvec for f16 (`half_w`) or f32 weights, reduced with `subgroup`.
-// The f16 weights are pairs in `u32` words. A `subgroup` of `None` reduces in
-// workgroup memory.
-pub(super) fn source(subgroup: Option<u32>, half_w: bool) -> String {
-    let (args, shared, reduce, slots) = match subgroup {
+/// The `(args, shared, reduce, slots)` text of the shader markers for a
+/// reduction of the 64 K slices with `subgroup`.
+// A `subgroup` of `None` reduces in workgroup memory. Both kernels share it,
+// so the two stay one reduction.
+fn reduction(subgroup: Option<u32>) -> (String, String, String, u32) {
+    match subgroup {
         Some(size) => {
             let slots = THREADS / size;
             (
@@ -175,8 +219,13 @@ pub(super) fn source(subgroup: Option<u32>, half_w: bool) -> String {
             REDUCE_SHARED.to_string(),
             8,
         ),
-    };
-    TEMPLATE
+    }
+}
+
+/// `template` with its markers filled for f16 (`half_w`) or f32 weights.
+fn fill(template: &str, subgroup: Option<u32>, half_w: bool) -> String {
+    let (args, shared, reduce, slots) = reduction(subgroup);
+    template
         .replace("\r\n", "\n")
         .replace("%W_VEC4%", if half_w { "vec4<u32>" } else { "vec4<f32>" })
         .replace("%ROW%", if half_w { ROW_F16 } else { ROW_F32 })
@@ -184,6 +233,18 @@ pub(super) fn source(subgroup: Option<u32>, half_w: bool) -> String {
         .replace("%ARGS%", &args)
         .replace("%REDUCE%", &reduce)
         .replace("%SLOTS%", &format!("{slots}u"))
+}
+
+/// The WGSL of the decode matvec for f16 (`half_w`) or f32 weights, reduced with `subgroup`.
+// The f16 weights are pairs in `u32` words. A `subgroup` of `None` reduces in
+// workgroup memory.
+pub(super) fn source(subgroup: Option<u32>, half_w: bool) -> String {
+    fill(TEMPLATE, subgroup, half_w)
+}
+
+/// The WGSL of the split-K partial-sum kernel, a module of its own.
+pub(super) fn split_source(subgroup: Option<u32>, half_w: bool) -> String {
+    fill(SPLIT_TEMPLATE, subgroup, half_w)
 }
 
 impl ComputeEngine {
@@ -258,12 +319,144 @@ impl ComputeEngine {
             grid(n.div_ceil(COLS)),
         );
     }
+
+    /// The splits of K the router gives a decode product of `[K, N]` on this
+    /// device, 1 for the single pass.
+    #[doc(hidden)]
+    pub fn decode_matvec_auto_splits(&self, k: u32, n: u32) -> u32 {
+        auto_split(k, n, self.split_target).map_or(1, |split| split.splits)
+    }
+
+    /// Records a decode product the way the router does: through the split
+    /// kernels when [`auto_split`] asks for a split and this device built
+    /// them, else through the single pass.
+    // The caller checks `routes` and `decode_matvec_fits`, and that
+    // `subgroup` is `decode_matvec_subgroup_size`.
+    pub(super) fn matvec_decode_routed(
+        &self,
+        ctx: &WgpuContext,
+        (k, n): (u32, u32),
+        tensors: [&UnifiedTensor; 3],
+        subgroup: Option<u32>,
+        ep: Epilogue,
+    ) {
+        let split_ran = auto_split(k, n, self.split_target).is_some_and(|split| {
+            self.matvec_decode_split(ctx, (k, n), tensors, subgroup, split, ep)
+        });
+        if !split_ran {
+            self.matvec_decode(ctx, (k, n), tensors, subgroup, ep);
+        }
+    }
+
+    /// The split-K kernel for `key`, compiled on first use, or `None` when
+    /// this device refused it.
+    // The module is its own, so a shader error on one backend costs the split
+    // and not the engine. wgpu reports a shader or pipeline error to the
+    // innermost error scope; without a scope it would panic.
+    fn decode_matvec_split_kernel(&self, ctx: &WgpuContext, key: Key) -> Option<Arc<Kernel>> {
+        let mut cache = self
+            .decode_matvec
+            .split_kernels
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        cache
+            .entry(key)
+            .or_insert_with(|| match compile_split(ctx, self.immediates, key) {
+                Ok(kernel) => Some(Arc::new(kernel)),
+                Err(e) => {
+                    log::warn!("the split decode matvec is off, the single pass runs: {e}");
+                    None
+                }
+            })
+            .as_ref()
+            .map(Arc::clone)
+    }
+
+    /// Records `out[1, N] = alpha * a[1, K] @ w[K, N] + beta * out` (`ep`) as
+    /// partial sums over the ranges of `split` and a second kernel that adds
+    /// them, and returns whether it did; `false` records nothing.
+    // `w` is f32 or f16. The caller checks `routes` or the like,
+    // `decode_matvec_fits`, a grid within the dispatch limit, and that
+    // `subgroup` is `decode_matvec_subgroup_size` or `None`. The partial
+    // sums have no epilogue; the reduction adds them in order and applies it.
+    pub(super) fn matvec_decode_split(
+        &self,
+        ctx: &WgpuContext,
+        (k, n): (u32, u32),
+        [a, w, out]: [&UnifiedTensor; 3],
+        subgroup: Option<u32>,
+        split: Split,
+        ep: Epilogue,
+    ) -> bool {
+        let half_w = matches!(w.dtype, DType::FP16);
+        let Some(kernel) = self.decode_matvec_split_kernel(ctx, Key { subgroup, half_w }) else {
+            return false;
+        };
+        let label = KernelLabel {
+            entry: if half_w {
+                "matvec_decode_split_h"
+            } else {
+                "matvec_decode_split"
+            },
+            layout: "a@b",
+            size_class: "m<=4",
+        };
+        let parts = UnifiedTensor::empty(ctx, &[split.splits as usize, n as usize]);
+        let params = uniform(ctx, bytemuck::cast_slice(&[k, n, split.rows, 0]));
+        self.run_labeled(
+            ctx,
+            &kernel,
+            label,
+            &[
+                (0, a.buffer()),
+                (1, w.buffer()),
+                (2, parts.buffer()),
+                (3, &params),
+            ],
+            (n.div_ceil(COLS), split.splits, 1),
+        );
+        let params = uniform(
+            ctx,
+            bytemuck::cast_slice(&[n, split.splits, ep.alpha.to_bits(), ep.beta.to_bits()]),
+        );
+        self.run(
+            ctx,
+            &self.split_reduce,
+            &[(0, parts.buffer()), (1, out.buffer()), (2, &params)],
+            grid(n.div_ceil(256)),
+        );
+        true
+    }
+}
+
+/// Builds the split-K kernel for `key`, or returns why the device refused it.
+fn compile_split(ctx: &WgpuContext, immediates: bool, key: Key) -> Result<Kernel, String> {
+    let mut src = split_source(key.subgroup, key.half_w);
+    if immediates {
+        src = immediate_params(&src);
+    }
+    let scope = ctx.device.push_error_scope(wgpu::ErrorFilter::Validation);
+    let module = ctx
+        .shader_checks()
+        .module(&ctx.device, "matvec_decode_split", src);
+    if let Some(e) = pollster::block_on(scope.pop()) {
+        return Err(e.to_string());
+    }
+    let scope = ctx.device.push_error_scope(wgpu::ErrorFilter::Validation);
+    let kernel = Kernel::new(ctx, &module, "matvec_decode_split");
+    match pollster::block_on(scope.pop()) {
+        Some(e) => Err(e.to_string()),
+        None => Ok(kernel),
+    }
 }
 
 #[cfg(test)]
 #[allow(clippy::panic)]
 mod tests {
-    use super::{routes, source, MAX_WORKGROUP_BYTES, MIN_DIM, THREADS};
+    use super::{
+        auto_split, routes, source, split_of, split_source, Split, MAX_SPLITS, MAX_WORKGROUP_BYTES,
+        MIN_DIM, THREADS,
+    };
     use crate::DType;
 
     fn validate(src: &str, what: &str) {
@@ -368,5 +561,242 @@ mod tests {
         assert!(!routes(DType::FP32, (MIN_DIM - 8, MIN_DIM)));
         // 4-bit weights keep their own kernel.
         assert!(!routes(DType::Q4, (2048, 2048)));
+    }
+
+    const MARKERS: [&str; 6] = [
+        "%W_VEC4%", "%ROW%", "%SHARED%", "%ARGS%", "%REDUCE%", "%SLOTS%",
+    ];
+
+    // The split kernel is its own module, which the combined-module test of
+    // engine/mod.rs does not cover; validation includes the uniformity of
+    // its barriers and subgroup operations.
+    #[test]
+    fn every_split_variant_validates_and_leaves_no_marker() {
+        for subgroup in [
+            None,
+            Some(4),
+            Some(8),
+            Some(16),
+            Some(32),
+            Some(64),
+            Some(128),
+        ] {
+            for half_w in [false, true] {
+                let src = split_source(subgroup, half_w);
+                let what = format!("split, subgroup {subgroup:?} half_w {half_w}");
+                assert!(
+                    !MARKERS.iter().any(|marker| src.contains(marker)),
+                    "{what}: a marker is left"
+                );
+                assert!(src.contains("fn matvec_decode_split("));
+                validate(&src, &what);
+            }
+        }
+    }
+
+    #[test]
+    fn the_split_immediates_form_validates() {
+        for subgroup in [None, Some(32)] {
+            for half_w in [false, true] {
+                let src = super::immediate_params(&split_source(subgroup, half_w));
+                assert!(!src.contains("var<uniform>"));
+                let module = match naga::front::wgsl::parse_str(&src) {
+                    Ok(m) => m,
+                    Err(e) => panic!("WGSL parse error:\n{}", e.emit_to_string(&src)),
+                };
+                assert_eq!(
+                    naga::valid::ImmediateSlots::size_for_module(&module),
+                    super::super::IMMEDIATE_BYTES
+                );
+                let mut validator = naga::valid::Validator::new(
+                    naga::valid::ValidationFlags::all(),
+                    naga::valid::Capabilities::IMMEDIATES
+                        | naga::valid::Capabilities::SHADER_FLOAT16_IN_FLOAT32
+                        | naga::valid::Capabilities::SUBGROUP,
+                );
+                if let Err(e) = validator.validate(&module) {
+                    panic!(
+                        "split immediates, subgroup {subgroup:?} half_w {half_w}: \
+                         WGSL validation error:\n{}",
+                        e.emit_to_string(&src)
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn the_split_kernel_reduces_like_the_single_pass() {
+        // The reduction text is shared, so the slot counts and the workgroup
+        // memory match for every subgroup size.
+        for subgroup in [None, Some(8), Some(32)] {
+            let single = source(subgroup, false);
+            let split = split_source(subgroup, false);
+            for needle in [
+                "array<f32, 1024>",
+                "array<f32, 64>",
+                "array<f32, 256>",
+                "i < 4u",
+                "i < 8u",
+                "i < 16u",
+            ] {
+                assert_eq!(
+                    single.contains(needle),
+                    split.contains(needle),
+                    "subgroup {subgroup:?}: {needle}"
+                );
+            }
+        }
+        // The partial sums carry no epilogue: the split kernel never reads
+        // alpha, beta or the output, and writes plane s of the partial sums.
+        let split = split_source(Some(32), true);
+        assert!(!split.contains("bitcast<f32>"));
+        assert!(split.contains("mvd_parts[wg.y * n + col] = sum;"));
+        // A range past the end of K is empty, and the last one is cut at K.
+        assert!(split.contains("let hi = min(k, lo + mvd_params.z);"));
+    }
+
+    #[test]
+    fn router_splits_narrow_products_and_keeps_wide_ones() {
+        // A discrete GPU: 160 workgroups. Every narrow shape of SmolLM2-135M,
+        // 360M and 1.7B, Qwen2.5-0.5B and Llama-3.2-1B, as (K, N, splits, rows).
+        let discrete = 160;
+        for (k, n, splits, rows) in [
+            (576, 576, 5, 128),
+            (576, 192, 9, 64),
+            (576, 1536, 2, 288),
+            (1536, 576, 5, 320),
+            (960, 960, 3, 320),
+            (960, 320, 8, 128),
+            (2560, 960, 3, 864),
+            (2048, 2048, 2, 1024),
+            (8192, 2048, 2, 4096),
+            (896, 896, 3, 304),
+            (896, 128, 14, 64),
+            (4864, 896, 3, 1632),
+            (2048, 512, 5, 416),
+        ] {
+            assert_eq!(
+                auto_split(k, n, discrete),
+                Some(Split { splits, rows }),
+                "{k} x {n}"
+            );
+            // The ranges cover K, and only the last one is short.
+            assert!(splits * rows >= k && (splits - 1) * rows < k, "{k} x {n}");
+        }
+        // N = 192 splits; the wide products and the vocabulary projections
+        // already fill the GPU and keep the single pass.
+        assert!(auto_split(576, 192, discrete).is_some());
+        for (k, n) in [
+            (960, 2560),
+            (2048, 8192),
+            (896, 4864),
+            (576, 49152),
+            (2048, 49152),
+            (2048, 128_256),
+            (896, 151_936),
+        ] {
+            assert_eq!(auto_split(k, n, discrete), None, "{k} x {n}");
+        }
+        // A CPU adapter (target 8) never splits a routed shape; an integrated
+        // GPU (target 48) splits fewer.
+        assert_eq!(auto_split(576, 192, 8), None);
+        assert_eq!(auto_split(576, 576, 8), None);
+        assert_eq!(
+            auto_split(576, 576, 48),
+            Some(Split {
+                splits: 2,
+                rows: 288
+            })
+        );
+        assert_eq!(auto_split(960, 960, 48), None);
+        // Few rows keep ranges of at least 4 steps of 16: K = 128 gives 2.
+        assert_eq!(
+            auto_split(MIN_DIM, MIN_DIM, discrete),
+            Some(Split {
+                splits: 2,
+                rows: 64
+            })
+        );
+    }
+
+    #[test]
+    fn splits_are_whole_steps_and_none_is_empty() {
+        assert_eq!(MAX_SPLITS, 64);
+        assert_eq!(
+            split_of(576, 5),
+            Split {
+                splits: 5,
+                rows: 128
+            }
+        );
+        // The last range is the short one: 131 rows in 2 ranges are 80 and 51.
+        assert_eq!(
+            split_of(131, 2),
+            Split {
+                splits: 2,
+                rows: 80
+            }
+        );
+        assert_eq!(
+            split_of(1001, 3),
+            Split {
+                splits: 3,
+                rows: 336
+            }
+        );
+        // One split is one range as long as K rounded up to a step.
+        assert_eq!(
+            split_of(100, 1),
+            Split {
+                splits: 1,
+                rows: 112
+            }
+        );
+        // More splits than steps leave one range per step.
+        assert_eq!(
+            split_of(130, 64),
+            Split {
+                splits: 9,
+                rows: 16
+            }
+        );
+        assert_eq!(
+            split_of(2048, 64),
+            Split {
+                splits: 64,
+                rows: 32
+            }
+        );
+        // A request past MAX_SPLITS is cut to it, and 0 is read as 1.
+        assert_eq!(
+            split_of(576, 1000),
+            Split {
+                splits: 36,
+                rows: 16
+            }
+        );
+        assert_eq!(
+            split_of(2048, 1000),
+            Split {
+                splits: 64,
+                rows: 32
+            }
+        );
+        assert_eq!(split_of(576, 0).splits, 1);
+        for k in [128, 130, 131, 576, 1001, 4864, 8192] {
+            for requested in [1, 2, 3, 5, 9, 64] {
+                let Split { splits, rows } = split_of(k, requested);
+                assert_eq!(rows % 16, 0, "{k} / {requested}");
+                assert!(
+                    (1..=requested.max(1)).contains(&splits),
+                    "{k} / {requested}"
+                );
+                assert!(
+                    splits * rows >= k && (splits - 1) * rows < k,
+                    "{k} / {requested}"
+                );
+            }
+        }
     }
 }
