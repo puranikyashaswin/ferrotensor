@@ -59,4 +59,4 @@ pub use kernel_timing::{KernelTime, KernelTimes, KernelTiming, KernelTimingMode}
 pub use memory::{MemoryCategory, MemorySnapshot, MemoryTracker};
 pub use profile::GpuCounterSnapshot;
 pub use shader_checks::{ShaderChecks, SHADER_CHECKS_ENV};
-pub use tensor::{DType, ReadbackError, UnifiedTensor};
+pub use tensor::{DType, PendingReadback, ReadbackError, UnifiedTensor};

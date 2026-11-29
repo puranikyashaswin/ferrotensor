@@ -435,6 +435,38 @@ impl UnifiedTensor {
         Ok(res)
     }
 
+    /// Starts the copy of the tensor back to the CPU and returns without
+    /// waiting for it: the copy is queued behind the work recorded so far,
+    /// that work is submitted, and work recorded afterwards runs after the
+    /// copy, so [`PendingReadback::finish`] waits for the work recorded
+    /// before this call and not for any recorded after it. Counts as one
+    /// readback, like [`to_vec`](Self::to_vec).
+    pub fn start_readback(&self, context: &WgpuContext) -> PendingReadback {
+        let size = self.size_in_bytes();
+        context.counters.readbacks.fetch_add(1, Ordering::Relaxed);
+        context
+            .counters
+            .readback_bytes
+            .fetch_add(size, Ordering::Relaxed);
+        let staging = context.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("Staging"),
+            size,
+            usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let counted = context.memory().allocate_raw(MemoryCategory::Staging, size);
+        context.record(|encoder| {
+            encoder.copy_buffer_to_buffer(&self.data.buffer, 0, &staging, 0, size);
+        });
+        context.flush();
+        let state = request_map(&staging.slice(..));
+        PendingReadback {
+            staging,
+            state,
+            _counted: counted,
+        }
+    }
+
     /// Copies the tensor back to the CPU as f32 values: a [`DType::FP16`]
     /// buffer is widened, where [`to_vec`](Self::to_vec) would return its
     /// packed words as if they were f32. A [`DType::Q4`] buffer is returned as
@@ -659,22 +691,69 @@ fn map_for_read(
     context: &WgpuContext,
     slice: &wgpu::BufferSlice<'_>,
 ) -> Result<wgpu::BufferView, ReadbackError> {
-    // 0 while the mapping is pending, then MAPPED or FAILED.
-    const MAPPED: u8 = 1;
-    const FAILED: u8 = 2;
+    let state = request_map(slice);
+    context.poll_until(|| state.load(Ordering::Acquire) != 0);
+    if state.load(Ordering::Acquire) == MAP_FAILED {
+        return Err(ReadbackError::Map(wgpu::BufferAsyncError));
+    }
+    slice.get_mapped_range().map_err(ReadbackError::Range)
+}
+
+/// [`request_map`] state once the mapping succeeded.
+const MAP_MAPPED: u8 = 1;
+/// [`request_map`] state once the mapping failed.
+const MAP_FAILED: u8 = 2;
+
+/// Asks wgpu to map `slice` for reading and returns the state the request
+/// reaches: 0 while it is pending, then [`MAP_MAPPED`] or [`MAP_FAILED`]. The
+/// state changes only while the device is polled, after the submission that
+/// writes the buffer has finished.
+fn request_map(slice: &wgpu::BufferSlice<'_>) -> Arc<AtomicU8> {
     let state = Arc::new(AtomicU8::new(0));
     let flag = state.clone();
     slice.map_async(wgpu::MapMode::Read, move |result| {
         flag.store(
-            if result.is_ok() { MAPPED } else { FAILED },
+            if result.is_ok() {
+                MAP_MAPPED
+            } else {
+                MAP_FAILED
+            },
             Ordering::Release,
         )
     });
-    context.poll_until(|| state.load(Ordering::Acquire) != 0);
-    if state.load(Ordering::Acquire) == FAILED {
-        return Err(ReadbackError::Map(wgpu::BufferAsyncError));
+    state
+}
+
+/// A copy of a tensor to host memory that the GPU has been asked to make, as
+/// [`UnifiedTensor::start_readback`] returns it. [`finish`](Self::finish)
+/// waits for the copy and returns the values.
+#[must_use = "a started readback gives its values only through `finish`"]
+pub struct PendingReadback {
+    staging: Buffer,
+    state: Arc<AtomicU8>,
+    _counted: Allocation,
+}
+
+impl PendingReadback {
+    /// Waits for the copy to finish and returns the values of the tensor as
+    /// they were when the copy ran.
+    ///
+    /// # Errors
+    /// As [`UnifiedTensor::to_vec`].
+    pub fn finish(self, context: &WgpuContext) -> Result<Vec<f32>, ReadbackError> {
+        let start = Instant::now();
+        context.poll_until(|| self.state.load(Ordering::Acquire) != 0);
+        if self.state.load(Ordering::Acquire) == MAP_FAILED {
+            return Err(ReadbackError::Map(wgpu::BufferAsyncError));
+        }
+        let slice = self.staging.slice(..);
+        let data = slice.get_mapped_range().map_err(ReadbackError::Range)?;
+        let res = bytemuck::cast_slice(&data).to_vec();
+        drop(data);
+        self.staging.unmap();
+        GpuCounters::add_elapsed(&context.counters.readback_nanos, start);
+        Ok(res)
     }
-    slice.get_mapped_range().map_err(ReadbackError::Range)
 }
 
 #[cfg(test)]

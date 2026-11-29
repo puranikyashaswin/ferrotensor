@@ -14,6 +14,7 @@ mod coop;
 mod decode_matvec;
 mod decode_split;
 mod elementwise;
+mod embedding_half;
 mod flash_coop;
 mod kv_half;
 mod lora_group;
@@ -452,6 +453,9 @@ pub struct ComputeEngine {
     /// The kernels that write and widen an f16 key-value cache, compiled the
     /// first time one is needed; `None` inside when the device refused them.
     kv_half: std::sync::OnceLock<Option<kv_half::KvHalfKernels>>,
+    /// The lookup kernel for an f16 embedding table, compiled the first time
+    /// one is needed; `None` inside when the device refused it.
+    embedding_half: std::sync::OnceLock<Option<embedding_half::EmbeddingHalfKernel>>,
     /// Cooperative-matrix matmul kernels, when the device has them.
     coop: Option<coop::Coop>,
     /// Skinny matmul kernels, compiled the first time a tile and layout run.
@@ -570,6 +574,7 @@ impl ComputeEngine {
             decode_split: std::sync::OnceLock::new(),
             decode_split_half: std::sync::OnceLock::new(),
             kv_half: std::sync::OnceLock::new(),
+            embedding_half: std::sync::OnceLock::new(),
             coop: coop::Coop::new(
                 ctx,
                 small_m::split_target(ctx.adapter.get_info().device_type),

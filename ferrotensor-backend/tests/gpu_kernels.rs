@@ -3714,6 +3714,78 @@ fn embedding_gather_and_scatter_match_the_host_bit_for_bit() {
     assert_eq!(bits(&read(&table_grad)), bits(&want), "scatter");
 }
 
+/// The lookup from an f16 table against the host: each row is the exact
+/// widening of the stored f16 values, an id past the table gives zeros, and
+/// an f32 table goes through the same entry. 71 is odd, so rows start in
+/// either half of a word.
+#[test]
+#[ignore = "needs a GPU; run with --ignored --test-threads=1"]
+fn embedding_gather_table_reads_f16_rows_exactly_and_zeros_past_the_table() {
+    let g = gpu();
+    let (vocab, hidden) = (300usize, 71usize);
+    let table = rand_vec(vocab * hidden, 61);
+    let ids: Vec<u32> = (0..130u32).map(|p| (p * 41 + p / 3) % 330).collect();
+    let n = ids.len();
+    assert!(ids.iter().any(|&id| id as usize >= vocab));
+    let id_buf = UnifiedTensor::from_bytes(&g.ctx, bytemuck::cast_slice(&ids), &[n]);
+    let half_table = UnifiedTensor::from_f32_as_f16(&g.ctx, &table, &[vocab, hidden]);
+    let stored = pollster::block_on(half_table.to_vec_widened(&g.ctx)).unwrap();
+    let want = |values: &[f32]| {
+        let mut rows = Vec::with_capacity(n * hidden);
+        for &id in &ids {
+            let start = id as usize * hidden;
+            match values.get(start..start + hidden) {
+                Some(row) => rows.extend_from_slice(row),
+                None => rows.extend(std::iter::repeat_n(0.0, hidden)),
+            }
+        }
+        rows
+    };
+    assert!(g.engine.embedding_gather_ready(&g.ctx, DType::FP16));
+    assert!(g.engine.embedding_gather_ready(&g.ctx, DType::FP32));
+    assert!(!g.engine.embedding_gather_ready(&g.ctx, DType::Q4));
+    let out = UnifiedTensor::empty(&g.ctx, &[n, hidden]);
+    g.engine
+        .embedding_gather_table(&g.ctx, &half_table, &id_buf, &out)
+        .unwrap();
+    assert_eq!(bits(&read(&out)), bits(&want(&stored)), "f16 table");
+
+    let out = UnifiedTensor::empty(&g.ctx, &[n, hidden]);
+    g.engine
+        .embedding_gather_table(&g.ctx, &upload(&table, &[vocab, hidden]), &id_buf, &out)
+        .unwrap();
+    assert_eq!(bits(&read(&out)), bits(&want(&table)), "f32 table");
+
+    let bad_out = UnifiedTensor::zeros_f16(&g.ctx, &[n, hidden]);
+    assert!(g
+        .engine
+        .embedding_gather_table(&g.ctx, &half_table, &id_buf, &bad_out)
+        .is_err());
+}
+
+/// A started readback holds the values the tensor had when it started, even
+/// when later recorded work changes the tensor before `finish`, and counts
+/// as one readback.
+#[test]
+#[ignore = "needs a GPU; run with --ignored --test-threads=1"]
+fn start_readback_returns_the_values_from_before_later_work() {
+    let g = gpu();
+    let n = 1024;
+    let a = upload(&vec![1.0; n], &[n]);
+    let b = upload(&vec![2.0; n], &[n]);
+    let c = UnifiedTensor::empty(&g.ctx, &[n]);
+    let before = g.ctx.gpu_counters();
+    g.engine.add(&g.ctx, &a, &b, &c);
+    let pending = c.start_readback(&g.ctx);
+    g.engine.gradient_scale(&g.ctx, &c, 10.0);
+    let first = pending.finish(&g.ctx).unwrap();
+    assert_eq!(first, vec![3.0; n]);
+    assert_eq!(read(&c), vec![30.0; n]);
+    let counted = g.ctx.gpu_counters().since(&before);
+    assert_eq!(counted.readbacks, 2, "the started one and `read`");
+    assert_eq!(counted.readback_bytes, 2 * 4 * n as u64);
+}
+
 /// The scatter index of ids [2, 0, 2, 9, 0, 2] in a 4-row table: row 2 is
 /// slot 0 (positions 0, 2, 5), row 0 slot 1 (positions 1, 4), rows 1 and 3
 /// and the id 9 have no slot.
