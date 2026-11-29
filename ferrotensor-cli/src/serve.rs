@@ -20,7 +20,7 @@ use ferrotensor_graph::KvCacheDtype;
 use ferrotensor_loader::Sampler;
 use serde_json::{json, Map, Value};
 use std::io::{self, BufReader, Read, Write};
-use std::net::{Shutdown, TcpListener, TcpStream};
+use std::net::{IpAddr, Shutdown, SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{sync_channel, SyncSender, TrySendError};
@@ -36,8 +36,13 @@ const MAX_CONNECTIONS: usize = 64;
 const READ_TIMEOUT: Duration = Duration::from_secs(5);
 /// How long a whole request may take to arrive.
 const REQUEST_DEADLINE: Duration = Duration::from_secs(30);
-/// How long one write to the client may block.
+/// How long one write may block while a connection thread answers.
 const WRITE_TIMEOUT: Duration = Duration::from_secs(30);
+/// How long one write may block while the model thread answers: a client that
+/// stalls longer is dropped, so that it cannot hold up the model.
+const REPLY_WRITE_TIMEOUT: Duration = Duration::from_secs(5);
+/// Tokens between two checks whether a client of a non-streamed reply is gone.
+const CLIENT_CHECK_TOKENS: usize = 16;
 /// How long to read and drop what a rejected client still sends.
 const DRAIN_TIME: Duration = Duration::from_secs(1);
 /// The most bytes read and dropped from a rejected client.
@@ -67,6 +72,16 @@ pub struct ServeArgs {
     /// Port to listen on (0 picks a free one).
     #[arg(long, default_value_t = 8080)]
     port: u16,
+    /// Context length in tokens for a model whose config.json has none.
+    #[arg(long, default_value_t = 4096, value_name = "N")]
+    max_context: usize,
+    /// The most tokens one reply may have, whatever the request asks for.
+    #[arg(long, default_value_t = 2048, value_name = "N")]
+    max_tokens_cap: usize,
+    /// Seconds one reply may take to generate; a longer one ends with the
+    /// finish reason `length`.
+    #[arg(long, default_value_t = 300, value_name = "SECS")]
+    request_timeout: u64,
     #[command(flatten)]
     sampling: SamplingArgs,
 }
@@ -75,6 +90,7 @@ pub struct ServeArgs {
 #[derive(Debug, Clone, PartialEq)]
 struct Defaults {
     max_tokens: usize,
+    max_tokens_cap: usize,
     temperature: f32,
     top_k: usize,
     top_p: f32,
@@ -82,9 +98,10 @@ struct Defaults {
 }
 
 impl Defaults {
-    fn from_args(args: &SamplingArgs) -> Self {
+    fn from_args(args: &SamplingArgs, max_tokens_cap: usize) -> Self {
         Self {
             max_tokens: args.max_new_tokens,
+            max_tokens_cap,
             temperature: args.temperature,
             top_k: args.top_k,
             top_p: args.top_p,
@@ -102,6 +119,15 @@ pub async fn run(args: ServeArgs) -> Result<()> {
     args.sampling.sampler()?;
     if args.sampling.max_new_tokens == 0 {
         return Err(unmet("--max-new-tokens must be at least 1"));
+    }
+    for (name, value) in [
+        ("--max-context", args.max_context as u64),
+        ("--max-tokens-cap", args.max_tokens_cap as u64),
+        ("--request-timeout", args.request_timeout),
+    ] {
+        if value == 0 {
+            return Err(unmet(format!("{name} must be at least 1")));
+        }
     }
     // Bind first: a port that is taken fails now, not after the model loads.
     let listener = TcpListener::bind((args.host.as_str(), args.port))
@@ -133,8 +159,9 @@ pub async fn run(args: ServeArgs) -> Result<()> {
         created: unix_now(),
         queue,
         active: AtomicUsize::new(0),
+        guard: Guard::new(addr),
     });
-    let defaults = Arc::new(Defaults::from_args(&args.sampling));
+    let defaults = Arc::new(Defaults::from_args(&args.sampling, args.max_tokens_cap));
     let acceptor = {
         let (shared, defaults) = (Arc::clone(&shared), defaults);
         thread::Builder::new()
@@ -151,6 +178,8 @@ pub async fn run(args: ServeArgs) -> Result<()> {
         name: shared.name.clone(),
         started: unix_now(),
         counter: AtomicU64::new(0),
+        context: args.max_context,
+        timeout: Duration::from_secs(args.request_timeout),
     };
     // The queue has a sender here and one in the listener thread, so this
     // loop runs until the process is stopped.
@@ -243,7 +272,7 @@ fn usage_json(prompt_tokens: usize, completion_tokens: usize) -> Value {
     json!({
         "prompt_tokens": prompt_tokens,
         "completion_tokens": completion_tokens,
-        "total_tokens": prompt_tokens + completion_tokens,
+        "total_tokens": prompt_tokens.saturating_add(completion_tokens),
     })
 }
 
@@ -303,9 +332,15 @@ fn models_json(name: &str, created: u64) -> Value {
 }
 
 /// Why a reply ended: the model or a stop string ended it (`stop`), or the
-/// token limit did (`length`).
-fn finish_reason(stopped: bool, new_tokens: usize, max_new: usize) -> &'static str {
-    if stopped || new_tokens < max_new {
+/// token limit or the request timeout did (`length`, as the OpenAI API says
+/// for output that was cut off).
+fn finish_reason(
+    stopped: bool,
+    timed_out: bool,
+    new_tokens: usize,
+    max_new: usize,
+) -> &'static str {
+    if stopped || (new_tokens < max_new && !timed_out) {
         "stop"
     } else {
         "length"
@@ -526,7 +561,8 @@ impl ChatRequest {
         ) {
             (Some(n), _) | (None, Some(n)) => to_usize(n, "max_tokens")?,
             (None, None) => defaults.max_tokens,
-        };
+        }
+        .min(defaults.max_tokens_cap);
         let temperature =
             number(obj, "temperature", 0.0, 2.0)?.map_or(defaults.temperature, |t| t as f32);
         let top_p = number(obj, "top_p", 0.0, 1.0)?.map_or(defaults.top_p, |p| p as f32);
@@ -623,6 +659,132 @@ impl StopFilter {
 // ---------------------------------------------------------------------------
 // Sockets
 
+/// Which `Host` and `Origin` headers the server accepts, so that a web page
+/// cannot use the model through the visitor's browser: a page can send a
+/// request to 127.0.0.1 (cross-site), and with DNS rebinding can read the
+/// answer under its own host name.
+#[derive(Debug, Clone)]
+struct Guard {
+    /// The listener is not on a loopback address, so every `Host` is taken.
+    any_host: bool,
+    /// The port the listener is bound to.
+    port: u16,
+    /// The bound address as it appears in a `Host` header, in lower case.
+    bound: String,
+}
+
+impl Guard {
+    fn new(addr: SocketAddr) -> Self {
+        let bound = match addr.ip() {
+            IpAddr::V4(ip) => ip.to_string(),
+            IpAddr::V6(ip) => format!("[{ip}]"),
+        };
+        Self {
+            any_host: !addr.ip().is_loopback(),
+            port: addr.port(),
+            bound,
+        }
+    }
+
+    /// Whether `name` (lower case, with brackets for IPv6) names this machine.
+    fn is_local_name(&self, name: &str) -> bool {
+        matches!(name, "localhost" | "127.0.0.1" | "[::1]") || name == self.bound
+    }
+
+    /// Refuses a request with a foreign `Host` (403) or a foreign `Origin`
+    /// (403).
+    fn check(&self, request: &Request) -> ApiResult<()> {
+        if !self.any_host {
+            let accepted = request
+                .host
+                .as_deref()
+                .and_then(split_host_port)
+                .is_some_and(|(name, port)| {
+                    self.is_local_name(&name) && port.unwrap_or(80) == self.port
+                });
+            if !accepted {
+                return Err(ApiError::new(
+                    403,
+                    format!(
+                        "the Host header must name this server (localhost:{port} or 127.0.0.1:{port})",
+                        port = self.port
+                    ),
+                ));
+            }
+        }
+        if let Some(origin) = &request.origin {
+            let local = origin_host(origin).is_some_and(|name| self.is_local_name(&name));
+            if !local {
+                return Err(ApiError::new(
+                    403,
+                    "requests from a web page of another origin are refused",
+                ));
+            }
+        }
+        Ok(())
+    }
+}
+
+/// A port: digits only, and within `u16`.
+fn parse_port(text: &str) -> Option<u16> {
+    if text.is_empty() || !text.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    text.bytes().try_fold(0_u16, |port, digit| {
+        port.checked_mul(10)?.checked_add(u16::from(digit - b'0'))
+    })
+}
+
+/// Splits `host`, `host:port`, `[v6]` or `[v6]:port` into the lower-case name
+/// (brackets kept for IPv6) and the port. `None` for anything else, such as
+/// a value with a path or user name in it.
+fn split_host_port(value: &str) -> Option<(String, Option<u16>)> {
+    let odd = |b: u8| b <= b' ' || b == 0x7f || matches!(b, b'/' | b'\\' | b'@' | b'?' | b'#');
+    if value.is_empty() || value.bytes().any(odd) {
+        return None;
+    }
+    let (name, port) = if let Some(rest) = value.strip_prefix('[') {
+        let (inner, after) = rest.split_once(']')?;
+        let port = if after.is_empty() {
+            None
+        } else {
+            Some(after.strip_prefix(':')?)
+        };
+        (format!("[{inner}]"), port)
+    } else {
+        match value.split_once(':') {
+            Some((name, port)) => (name.to_string(), Some(port)),
+            None => (value.to_string(), None),
+        }
+    };
+    if name.is_empty() {
+        return None;
+    }
+    let port = match port {
+        None => None,
+        Some(text) => Some(parse_port(text)?),
+    };
+    Some((name.to_ascii_lowercase(), port))
+}
+
+/// The host name of an `Origin` value such as `http://localhost:3000`; `None`
+/// for `null` and anything that is not an http or https origin.
+fn origin_host(origin: &str) -> Option<String> {
+    let lower = origin.to_ascii_lowercase();
+    let rest = lower
+        .strip_prefix("http://")
+        .or_else(|| lower.strip_prefix("https://"))?;
+    split_host_port(rest).map(|(name, _)| name)
+}
+
+/// Whether a `Content-Type` value is `application/json`, with parameters such
+/// as `; charset=utf-8` allowed.
+fn is_json(content_type: Option<&str>) -> bool {
+    content_type
+        .and_then(|value| value.split(';').next())
+        .is_some_and(|media| media.trim().eq_ignore_ascii_case("application/json"))
+}
+
 /// A chat request that waits for the model, and the connection to answer on.
 struct Job {
     request: ChatRequest,
@@ -635,6 +797,7 @@ struct Shared {
     created: u64,
     queue: SyncSender<Job>,
     active: AtomicUsize,
+    guard: Guard,
 }
 
 /// Counts one open connection until it is dropped.
@@ -731,6 +894,9 @@ fn route(
     shared: &Shared,
     defaults: &Defaults,
 ) -> io::Result<()> {
+    if let Err(error) = shared.guard.check(&request) {
+        return send_api_error(&mut stream, &error);
+    }
     match (request.method.as_str(), request.path.as_str()) {
         ("GET", "/health") => send_json(&mut stream, 200, &[], &json!({"status": "ok"})),
         ("GET", "/v1/models") => send_json(
@@ -739,6 +905,14 @@ fn route(
             &[],
             &models_json(&shared.name, shared.created),
         ),
+        ("POST", "/v1/chat/completions") if !is_json(request.content_type.as_deref()) => {
+            // A form from another site cannot send this type without a
+            // preflight, which the server never approves.
+            send_api_error(
+                &mut stream,
+                &ApiError::new(415, "the Content-Type must be application/json"),
+            )
+        }
         ("POST", "/v1/chat/completions") => chat(&request.body, stream, shared, defaults),
         (_, "/health" | "/v1/models") => method_not_allowed(&mut stream, &request, "GET"),
         (_, "/v1/chat/completions") => method_not_allowed(&mut stream, &request, "POST"),
@@ -799,17 +973,65 @@ struct Engine<'a> {
     name: String,
     started: u64,
     counter: AtomicU64,
+    /// The context length for a model whose config has none.
+    context: usize,
+    /// How long one reply may take to generate.
+    timeout: Duration,
+}
+
+/// Whether the client of `stream` has closed or reset the connection, found
+/// with a peek that does not block and takes no bytes (a client that closed
+/// only its sending side counts as gone too).
+fn client_left(stream: &TcpStream) -> bool {
+    if let Err(e) = stream.set_nonblocking(true) {
+        log::debug!("cannot check the client: {e}");
+        return false;
+    }
+    let mut byte = [0_u8; 1];
+    let left = match stream.peek(&mut byte) {
+        Ok(0) => true,
+        Ok(_) => false,
+        Err(e) => !matches!(
+            e.kind(),
+            io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted | io::ErrorKind::TimedOut
+        ),
+    };
+    if let Err(e) = stream.set_nonblocking(false) {
+        log::debug!("cannot restore the connection mode: {e}");
+        return true;
+    }
+    left
+}
+
+/// The reply tokens that fit after a prompt of `prompt_len` tokens in a
+/// context of `limit` positions, at most `max_tokens`.
+///
+/// # Errors
+/// A 400 when not even one token fits.
+fn fit_reply(limit: usize, prompt_len: usize, max_tokens: usize) -> ApiResult<usize> {
+    match new_tokens_within(limit, prompt_len, max_tokens) {
+        Some(room) if room > 0 => Ok(room),
+        _ => Err(ApiError::invalid(format!(
+            "the conversation has {prompt_len} tokens and the context holds {limit}, so no reply fits"
+        ))
+        .with_code("context_length_exceeded")),
+    }
 }
 
 impl Engine<'_> {
-    /// Answers one request on its connection and closes the connection.
+    /// Answers one request on its connection and closes the connection. A
+    /// client that left while it waited in the queue is skipped.
     async fn answer(&mut self, job: Job) {
         let Job {
             request,
             mut stream,
         } = job;
-        if let Err(e) = self.reply(&request, &mut stream).await {
-            log::warn!("cannot write the reply: {e}");
+        if client_left(&stream) {
+            log::debug!("the client left before its request started");
+        } else if let Err(e) = stream.set_write_timeout(Some(REPLY_WRITE_TIMEOUT)) {
+            log::debug!("cannot set the write timeout: {e}");
+        } else if let Err(e) = self.reply(&request, &mut stream).await {
+            log::debug!("the client did not take the reply: {e}");
         }
         if let Err(e) = stream.shutdown(Shutdown::Both) {
             log::debug!("cannot close the connection: {e}");
@@ -832,19 +1054,12 @@ impl Engine<'_> {
             .tokenizer
             .encode(&request.prompt)
             .map_err(|e| ApiError::new(500, e))?;
-        let max_new = match self.base.config.max_position_embeddings {
-            None => request.max_tokens,
-            Some(limit) => match new_tokens_within(limit, ids.len(), request.max_tokens) {
-                Some(room) if room > 0 => room,
-                _ => {
-                    return Err(ApiError::invalid(format!(
-                        "the conversation has {} tokens and the model's context holds {limit}, so no reply fits",
-                        ids.len()
-                    ))
-                    .with_code("context_length_exceeded"))
-                }
-            },
-        };
+        let limit = self
+            .base
+            .config
+            .max_position_embeddings
+            .unwrap_or(self.context);
+        let max_new = fit_reply(limit, ids.len(), request.max_tokens)?;
         Ok((
             Prompt::chatml(&self.base.tokenizer, &self.base.config, ids),
             max_new,
@@ -858,12 +1073,12 @@ impl Engine<'_> {
             return;
         }
         let wanted = needed.max(MIN_CACHE_POSITIONS);
-        let capacity = self
+        let limit = self
             .base
             .config
             .max_position_embeddings
-            .map_or(wanted, |limit| wanted.min(limit))
-            .max(needed);
+            .unwrap_or(self.context);
+        let capacity = wanted.min(limit).max(needed);
         self.cache = DecodeCache::new(self.base, self.model, capacity, self.kv_dtype);
     }
 
@@ -881,7 +1096,7 @@ impl Engine<'_> {
             let role = json!({"role": "assistant", "content": ""});
             write_event(stream, &chunk_json(&ids, &role, None))?;
         }
-        self.ensure_cache(prompt.ids.len() + max_new);
+        self.ensure_cache(prompt.ids.len().saturating_add(max_new));
         let mut sampler = Sampler::new(
             request.temperature,
             request.top_k,
@@ -891,6 +1106,11 @@ impl Engine<'_> {
         let mut filter = StopFilter::new(&request.stop);
         let mut text = String::new();
         let mut write_error: Option<io::Error> = None;
+        // The deadline of this reply; no deadline when the sum overflows.
+        let deadline = Instant::now().checked_add(self.timeout);
+        let mut timed_out = false;
+        let mut client_gone = false;
+        let mut until_check = CLIENT_CHECK_TOKENS;
         let result = generate_tokens(
             self.base,
             self.model,
@@ -899,6 +1119,21 @@ impl Engine<'_> {
             &mut sampler,
             self.cache.as_mut(),
             |delta| {
+                // The model loop looks at `cancel` after every token, so the
+                // reasons to stop are decided here, once per token.
+                if !cancel.load(Ordering::Relaxed) {
+                    until_check = until_check.saturating_sub(1);
+                    if deadline.is_some_and(|at| Instant::now() >= at) {
+                        timed_out = true;
+                        cancel.store(true, Ordering::Relaxed);
+                    } else if !request.stream && until_check == 0 && client_left(stream) {
+                        client_gone = true;
+                        cancel.store(true, Ordering::Relaxed);
+                    }
+                }
+                if until_check == 0 {
+                    until_check = CLIENT_CHECK_TOKENS;
+                }
                 let piece = filter.push(delta);
                 if piece.is_empty() {
                     return;
@@ -916,14 +1151,17 @@ impl Engine<'_> {
             },
         )
         .await;
-        if let Some(e) = write_error {
-            return Err(e);
-        }
         let decoded = match result {
             Ok(decoded) => decoded,
             Err(e) => {
                 // The cache may hold a half-run request: start a new one.
                 self.cache = None;
+                if let Some(io_error) = write_error {
+                    return Err(io_error);
+                }
+                if client_gone {
+                    return Ok(());
+                }
                 let status = if e.is::<Unmet>() { 400 } else { 500 };
                 let error = ApiError::new(status, e.to_string());
                 if request.stream {
@@ -933,8 +1171,15 @@ impl Engine<'_> {
                 return send_api_error(stream, &error);
             }
         };
+        if let Some(io_error) = write_error {
+            return Err(io_error);
+        }
+        if client_gone {
+            log::debug!("the client left during a reply");
+            return Ok(());
+        }
         let tail = filter.finish();
-        let reason = finish_reason(filter.stopped, decoded.new_tokens, max_new);
+        let reason = finish_reason(filter.stopped, timed_out, decoded.new_tokens, max_new);
         let (prompt_tokens, completion_tokens) = (prompt.ids.len(), decoded.new_tokens);
         if request.stream {
             let usage = request
@@ -960,6 +1205,7 @@ mod tests {
     fn defaults() -> Defaults {
         Defaults {
             max_tokens: 128,
+            max_tokens_cap: 2048,
             temperature: 0.7,
             top_k: 50,
             top_p: 0.9,
@@ -1001,7 +1247,30 @@ mod tests {
         assert_eq!(args.host, "127.0.0.1");
         assert_eq!(args.port, 8080);
         assert!(args.lora.is_none());
-        assert_eq!(Defaults::from_args(&args.sampling), defaults());
+        assert_eq!(
+            Defaults::from_args(&args.sampling, args.max_tokens_cap),
+            defaults()
+        );
+    }
+
+    #[test]
+    fn the_limit_flags_have_safe_defaults_and_are_taken() {
+        let args = serve_args(&[]);
+        assert_eq!(args.max_context, 4096);
+        assert_eq!(args.max_tokens_cap, 2048);
+        assert_eq!(args.request_timeout, 300);
+        let args = serve_args(&[
+            "--max-context",
+            "100",
+            "--max-tokens-cap",
+            "7",
+            "--request-timeout",
+            "9",
+        ]);
+        assert_eq!(
+            (args.max_context, args.max_tokens_cap, args.request_timeout),
+            (100, 7, 9)
+        );
     }
 
     #[test]
@@ -1030,7 +1299,10 @@ mod tests {
             seed: Some(3),
             ..defaults()
         };
-        assert_eq!(Defaults::from_args(&args.sampling), want);
+        assert_eq!(
+            Defaults::from_args(&args.sampling, args.max_tokens_cap),
+            want
+        );
     }
 
     // --- request mapping ---------------------------------------------------
@@ -1080,6 +1352,66 @@ mod tests {
         )
         .unwrap();
         assert_eq!(request.max_tokens, 7);
+    }
+
+    #[test]
+    fn max_tokens_is_cut_to_the_cap() {
+        let body =
+            |field: &str| format!(r#"{{"messages":[{{"role":"user","content":"x"}}],{field}}}"#);
+        for field in [
+            r#""max_tokens":2049"#,
+            r#""max_tokens":4000000000"#,
+            r#""max_completion_tokens":4000000000"#,
+        ] {
+            assert_eq!(parse(&body(field)).unwrap().max_tokens, 2048, "{field}");
+        }
+        assert_eq!(
+            parse(&body(r#""max_tokens":2048"#)).unwrap().max_tokens,
+            2048
+        );
+        assert_eq!(
+            parse(&body(r#""max_tokens":2047"#)).unwrap().max_tokens,
+            2047
+        );
+        // The largest whole number: cut to the cap, or refused where a
+        // `usize` is too small for it. Never a wrap-around.
+        match parse(&body(r#""max_tokens":18446744073709551615"#)) {
+            Ok(request) => assert_eq!(request.max_tokens, 2048),
+            Err(error) => assert_eq!(error.status, 400),
+        }
+        // The flag default is cut too.
+        let big_default = Defaults {
+            max_tokens: 5000,
+            ..defaults()
+        };
+        let request = ChatRequest::parse(
+            br#"{"messages":[{"role":"user","content":"x"}]}"#,
+            &big_default,
+        )
+        .unwrap();
+        assert_eq!(request.max_tokens, 2048);
+    }
+
+    #[test]
+    fn the_reply_room_follows_the_context_without_overflow() {
+        assert_eq!(fit_reply(4096, 100, 2048).unwrap(), 2048);
+        assert_eq!(fit_reply(4096, 4000, 2048).unwrap(), 96);
+        assert_eq!(fit_reply(4096, 4095, 10).unwrap(), 1);
+        assert_eq!(fit_reply(usize::MAX, 0, usize::MAX).unwrap(), usize::MAX);
+        for (limit, prompt, max_tokens) in [
+            (4096, 4096, 1),
+            (4096, 4097, 1),
+            (4096, usize::MAX, usize::MAX),
+            (0, 0, 1),
+        ] {
+            let error = fit_reply(limit, prompt, max_tokens).unwrap_err();
+            assert_eq!(error.status, 400, "{limit} {prompt} {max_tokens}");
+            assert_eq!(error.code, Some("context_length_exceeded"));
+            assert!(error.message.contains(&prompt.to_string()));
+        }
+        // The sums the server takes of these stay put at the top.
+        assert_eq!(usize::MAX.saturating_add(usize::MAX), usize::MAX);
+        assert_eq!(usage_json(usize::MAX, 1)["total_tokens"], json!(usize::MAX));
     }
 
     #[test]
@@ -1281,9 +1613,15 @@ mod tests {
 
     #[test]
     fn finish_reason_is_length_only_at_the_limit() {
-        assert_eq!(finish_reason(false, 5, 5), "length");
-        assert_eq!(finish_reason(false, 4, 5), "stop");
-        assert_eq!(finish_reason(true, 5, 5), "stop");
+        assert_eq!(finish_reason(false, false, 5, 5), "length");
+        assert_eq!(finish_reason(false, false, 4, 5), "stop");
+        assert_eq!(finish_reason(true, false, 5, 5), "stop");
+    }
+
+    #[test]
+    fn a_reply_cut_off_by_the_timeout_is_length() {
+        assert_eq!(finish_reason(false, true, 4, 5), "length");
+        assert_eq!(finish_reason(true, true, 4, 5), "stop");
     }
 
     #[test]
@@ -1402,6 +1740,199 @@ mod tests {
         assert!(prompt.halted("text"));
     }
 
+    // --- Host, Origin and Content-Type ---------------------------------------
+
+    fn request(host: Option<&str>, origin: Option<&str>) -> Request {
+        Request {
+            method: "GET".into(),
+            path: "/health".into(),
+            host: host.map(str::to_owned),
+            origin: origin.map(str::to_owned),
+            content_type: None,
+            body: Vec::new(),
+        }
+    }
+
+    fn guard(addr: &str) -> Guard {
+        Guard::new(addr.parse().unwrap())
+    }
+
+    #[test]
+    fn a_loopback_server_takes_its_own_names_with_its_port() {
+        let guard = guard("127.0.0.1:8080");
+        for host in [
+            "localhost:8080",
+            "LocalHost:8080",
+            "127.0.0.1:8080",
+            "[::1]:8080",
+        ] {
+            assert!(guard.check(&request(Some(host), None)).is_ok(), "{host}");
+        }
+        for host in [
+            "",
+            "example.com",
+            "example.com:8080",
+            "localhost",
+            "localhost:9999",
+            "localhost:80a",
+            "localhost:",
+            "localhost:65536",
+            "localhost:99999999999999999999",
+            "localhost:+8080",
+            "localhost:8080:1",
+            "127.0.0.1.example.com:8080",
+            "localhost.:8080",
+            "localhost:8080@example.com",
+            "example.com/localhost:8080",
+            "[::1",
+            "[::1]x",
+            "192.168.1.5:8080",
+        ] {
+            let error = guard.check(&request(Some(host), None)).unwrap_err();
+            assert_eq!(error.status, 403, "{host:?}");
+        }
+        let missing = guard.check(&request(None, None)).unwrap_err();
+        assert_eq!(missing.status, 403);
+    }
+
+    #[test]
+    fn the_bound_address_and_port_80_are_taken() {
+        assert!(guard("127.0.0.2:8081")
+            .check(&request(Some("127.0.0.2:8081"), None))
+            .is_ok());
+        assert!(guard("[::1]:7")
+            .check(&request(Some("[::1]:7"), None))
+            .is_ok());
+        let port80 = guard("127.0.0.1:80");
+        assert!(port80.check(&request(Some("localhost"), None)).is_ok());
+        assert!(port80.check(&request(Some("localhost:80"), None)).is_ok());
+        assert!(port80.check(&request(Some("localhost:81"), None)).is_err());
+    }
+
+    #[test]
+    fn a_server_on_another_address_takes_any_host() {
+        let guard = guard("0.0.0.0:8080");
+        for host in [Some("example.com"), Some("192.168.1.5:8080"), None] {
+            assert!(guard.check(&request(host, None)).is_ok(), "{host:?}");
+        }
+        // A web page is still refused: the server serves no page.
+        let error = guard
+            .check(&request(Some("example.com"), Some("https://example.com")))
+            .unwrap_err();
+        assert_eq!(error.status, 403);
+    }
+
+    #[test]
+    fn an_origin_must_be_a_loopback_origin() {
+        let guard = guard("127.0.0.1:8080");
+        let host = Some("localhost:8080");
+        for origin in [
+            "http://localhost:3000",
+            "https://127.0.0.1",
+            "http://[::1]:5173",
+            "HTTP://LOCALHOST:1",
+        ] {
+            assert!(
+                guard.check(&request(host, Some(origin))).is_ok(),
+                "{origin}"
+            );
+        }
+        for origin in [
+            "https://example.com",
+            "http://example.com:8080",
+            "null",
+            "",
+            "http://localhost.example.com",
+            "http://localhost@example.com",
+            "http://example.com@localhost",
+            "http://localhost/path",
+            "file://localhost",
+            "localhost",
+            "http://",
+        ] {
+            let error = guard.check(&request(host, Some(origin))).unwrap_err();
+            assert_eq!(error.status, 403, "{origin:?}");
+        }
+    }
+
+    #[test]
+    fn only_application_json_is_a_json_content_type() {
+        for value in [
+            "application/json",
+            "Application/JSON",
+            "application/json; charset=utf-8",
+            " application/json ;charset=utf-8",
+        ] {
+            assert!(is_json(Some(value)), "{value}");
+        }
+        for value in [
+            "",
+            "text/plain",
+            "text/plain; charset=utf-8",
+            "application/x-www-form-urlencoded",
+            "multipart/form-data; boundary=application/json",
+            "application/jsonx",
+            "application/json-seq",
+            "json",
+        ] {
+            assert!(!is_json(Some(value)), "{value}");
+        }
+        assert!(!is_json(None));
+    }
+
+    // --- a client that left ------------------------------------------------
+
+    fn connected_pair() -> (TcpStream, TcpStream) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (server, _) = listener.accept().unwrap();
+        (server, client)
+    }
+
+    #[test]
+    fn a_client_that_is_still_there_is_not_gone() {
+        let (server, mut client) = connected_pair();
+        assert!(!client_left(&server));
+        // Bytes the client sent are left unread by the check.
+        client.write_all(b"x").unwrap();
+        thread::sleep(Duration::from_millis(50));
+        assert!(!client_left(&server));
+        let mut byte = [0_u8; 1];
+        server
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        assert_eq!((&server).read(&mut byte).unwrap(), 1);
+        assert_eq!(byte[0], b'x');
+    }
+
+    #[test]
+    fn a_client_that_closed_is_gone() {
+        let (server, client) = connected_pair();
+        drop(client);
+        let start = Instant::now();
+        while !client_left(&server) {
+            assert!(
+                start.elapsed() < Duration::from_secs(5),
+                "the close was not seen"
+            );
+            thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    #[test]
+    fn the_check_leaves_the_connection_in_blocking_mode() {
+        let (server, _client) = connected_pair();
+        assert!(!client_left(&server));
+        server
+            .set_read_timeout(Some(Duration::from_millis(200)))
+            .unwrap();
+        let start = Instant::now();
+        let mut byte = [0_u8; 1];
+        assert!((&server).read(&mut byte).is_err());
+        // A non-blocking read would have failed at once.
+        assert!(start.elapsed() >= Duration::from_millis(100));
+    }
+
     // --- sockets, without a model ------------------------------------------
 
     fn start(depth: usize) -> (SocketAddr, Receiver<Job>) {
@@ -1413,6 +1944,7 @@ mod tests {
             created: 5,
             queue,
             active: AtomicUsize::new(0),
+            guard: Guard::new(addr),
         });
         thread::spawn(move || accept_loop(listener, shared, Arc::new(defaults())));
         (addr, jobs)
@@ -1426,9 +1958,26 @@ mod tests {
         stream
     }
 
-    /// Sends `raw`, reads to the end of the connection, and returns the
-    /// status code and the body.
+    /// Adds a `Host` header naming `addr` to a request that has none.
+    fn with_host(addr: SocketAddr, raw: &str) -> String {
+        if raw.to_ascii_lowercase().contains("\r\nhost:") {
+            return raw.to_owned();
+        }
+        match raw.split_once("\r\n") {
+            Some((first, rest)) => format!("{first}\r\nHost: {addr}\r\n{rest}"),
+            None => raw.to_owned(),
+        }
+    }
+
+    /// Sends `raw` with a `Host` header for `addr` unless it has one, reads to
+    /// the end of the connection, and returns the status code, head and body.
     fn exchange(addr: SocketAddr, raw: &str) -> (u16, String, String) {
+        exchange_raw(addr, &with_host(addr, raw))
+    }
+
+    /// Sends `raw` as it is, reads to the end of the connection, and returns
+    /// the status code, head and body.
+    fn exchange_raw(addr: SocketAddr, raw: &str) -> (u16, String, String) {
         let mut stream = connect(addr);
         stream.write_all(raw.as_bytes()).unwrap();
         let mut bytes = Vec::new();
@@ -1444,7 +1993,7 @@ mod tests {
 
     fn post(body: &str) -> String {
         format!(
-            "POST /v1/chat/completions HTTP/1.1\r\nHost: x\r\nContent-Length: {}\r\n\r\n{body}",
+            "POST /v1/chat/completions HTTP/1.1\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
             body.len()
         )
     }
@@ -1455,7 +2004,7 @@ mod tests {
     #[test]
     fn health_and_models_answer_without_the_model() {
         let (addr, _jobs) = start(0);
-        let (status, head, body) = exchange(addr, "GET /health HTTP/1.1\r\nHost: x\r\n\r\n");
+        let (status, head, body) = exchange(addr, "GET /health HTTP/1.1\r\n\r\n");
         assert_eq!(status, 200);
         assert!(head.contains("application/json"));
         assert!(head.to_ascii_lowercase().contains("connection: close"));
@@ -1537,7 +2086,9 @@ mod tests {
     fn a_valid_chat_request_reaches_the_queue_with_its_connection() {
         let (addr, jobs) = start(4);
         let mut client = connect(addr);
-        client.write_all(post(HELLO).as_bytes()).unwrap();
+        client
+            .write_all(with_host(addr, &post(HELLO)).as_bytes())
+            .unwrap();
         let mut job = jobs.recv_timeout(Duration::from_secs(10)).unwrap();
         assert_eq!(job.request.max_tokens, 3);
         assert!(job.request.stream);
@@ -1571,6 +2122,98 @@ mod tests {
         let _idle = connect(addr);
         let (status, _, _) = exchange(addr, "GET /health HTTP/1.1\r\n\r\n");
         assert_eq!(status, 200);
+    }
+
+    #[test]
+    fn a_foreign_host_is_403_and_never_reaches_the_queue() {
+        let (addr, jobs) = start(4);
+        let port = addr.port();
+        let get = |host: &str| format!("GET /health HTTP/1.1\r\nHost: {host}\r\n\r\n");
+        let named = format!("example.com:{port}");
+        for host in ["example.com", named.as_str(), "localhost:1"] {
+            let (status, head, body) = exchange_raw(addr, &get(host));
+            assert_eq!(status, 403, "{host}");
+            assert!(!head.to_ascii_lowercase().contains("access-control"));
+            let body: Value = serde_json::from_str(&body).unwrap();
+            assert_eq!(body["error"]["type"], "invalid_request_error");
+            assert!(body["error"]["message"].as_str().unwrap().contains("Host"));
+        }
+        let (status, _, _) = exchange_raw(addr, "GET /health HTTP/1.0\r\n\r\n");
+        assert_eq!(status, 403);
+        for host in [format!("localhost:{port}"), format!("127.0.0.1:{port}")] {
+            let (status, _, _) = exchange_raw(addr, &get(&host));
+            assert_eq!(status, 200, "{host}");
+        }
+        // A rebinding page posts a chat request under its own name.
+        let raw = post(HELLO).replacen("\r\n", "\r\nHost: attacker.example\r\n", 1);
+        let (status, _, _) = exchange_raw(addr, &raw);
+        assert_eq!(status, 403);
+        assert!(jobs.recv_timeout(Duration::from_millis(200)).is_err());
+    }
+
+    #[test]
+    fn a_foreign_origin_is_403_and_no_cors_header_is_ever_sent() {
+        let (addr, jobs) = start(4);
+        let with_origin = |origin: &str, first: &str| {
+            let raw = format!("{first} HTTP/1.1\r\nOrigin: {origin}\r\nContent-Length: 0\r\n\r\n");
+            exchange(addr, &raw)
+        };
+        let (status, head, _) = with_origin("https://example.com", "GET /health");
+        assert_eq!(status, 403);
+        assert!(!head.to_ascii_lowercase().contains("access-control"));
+        let (status, head, _) = with_origin("null", "GET /v1/models");
+        assert_eq!(status, 403);
+        assert!(!head.to_ascii_lowercase().contains("access-control"));
+        // A browser preflight from a foreign page is refused ...
+        let (status, head, _) = with_origin("https://example.com", "OPTIONS /v1/chat/completions");
+        assert_eq!(status, 403);
+        assert!(!head.to_ascii_lowercase().contains("access-control"));
+        // ... and from a local page it gets no approval either.
+        let (status, head, _) =
+            with_origin("http://localhost:3000", "OPTIONS /v1/chat/completions");
+        assert_eq!(status, 405);
+        assert!(!head.to_ascii_lowercase().contains("access-control"));
+        // A local page with a plain GET is served, still without CORS headers.
+        let (status, head, _) = with_origin("http://localhost:3000", "GET /health");
+        assert_eq!(status, 200);
+        assert!(!head.to_ascii_lowercase().contains("access-control"));
+        assert!(jobs.recv_timeout(Duration::from_millis(100)).is_err());
+    }
+
+    #[test]
+    fn a_chat_request_needs_a_json_content_type() {
+        let (addr, jobs) = start(4);
+        let body = HELLO;
+        let with_type = |value: Option<&str>| {
+            let header = value.map_or(String::new(), |v| format!("Content-Type: {v}\r\n"));
+            format!(
+                "POST /v1/chat/completions HTTP/1.1\r\n{header}Content-Length: {}\r\n\r\n{body}",
+                body.len()
+            )
+        };
+        // The types a cross-site form can send without a preflight, and none.
+        for value in [
+            None,
+            Some("text/plain"),
+            Some("text/plain;charset=UTF-8"),
+            Some("application/x-www-form-urlencoded"),
+            Some("multipart/form-data; boundary=x"),
+        ] {
+            let (status, _, body) = exchange(addr, &with_type(value));
+            assert_eq!(status, 415, "{value:?}");
+            let body: Value = serde_json::from_str(&body).unwrap();
+            assert!(body["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("application/json"));
+        }
+        assert!(jobs.recv_timeout(Duration::from_millis(200)).is_err());
+        // Parameters are fine.
+        let mut client = connect(addr);
+        let raw = with_host(addr, &with_type(Some("application/json; charset=utf-8")));
+        client.write_all(raw.as_bytes()).unwrap();
+        let job = jobs.recv_timeout(Duration::from_secs(10)).unwrap();
+        assert_eq!(job.request.max_tokens, 3);
     }
 
     #[test]

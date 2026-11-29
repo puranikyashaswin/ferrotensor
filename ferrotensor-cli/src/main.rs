@@ -1357,7 +1357,7 @@ async fn generate(args: GenerateArgs) -> Result<()> {
         DecodeCache::new(
             &base,
             &model,
-            prompt.ids.len() + max_new,
+            prompt.ids.len().saturating_add(max_new),
             args.kv_cache.dtype(),
         )
     };
@@ -1634,7 +1634,7 @@ async fn generate_tokens(
     let mut printed = String::new();
     let start = Instant::now();
     let cached_tokens = cache.as_deref_mut().map_or(0, |c| {
-        c.reuse(base, &prompt.ids, prompt.ids.len() + max_new)
+        c.reuse(base, &prompt.ids, prompt.ids.len().saturating_add(max_new))
     });
     let logits = no_grad(|| match cache.as_deref_mut() {
         Some(c) => c.feed(base, model, &prompt.ids[cached_tokens..]),

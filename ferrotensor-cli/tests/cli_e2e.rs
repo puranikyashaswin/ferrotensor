@@ -1710,12 +1710,15 @@ fn http(addr: &str, request: &str) -> (u16, String) {
 }
 
 fn http_get(addr: &str, path: &str) -> (u16, String) {
-    http(addr, &format!("GET {path} HTTP/1.1\r\nHost: x\r\n\r\n"))
+    http(
+        addr,
+        &format!("GET {path} HTTP/1.1\r\nHost: {addr}\r\n\r\n"),
+    )
 }
 
 fn http_post(addr: &str, path: &str, body: &str) -> (u16, String) {
     let request = format!(
-        "POST {path} HTTP/1.1\r\nHost: x\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+        "POST {path} HTTP/1.1\r\nHost: {addr}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
         body.len()
     );
     http(addr, &request)
@@ -1899,11 +1902,43 @@ fn serve_matches_chat_greedy_output_streamed_and_not() {
     assert_eq!(status, 400);
     let (status, _) = http_get(addr, path);
     assert_eq!(status, 405);
+
+    // A request from a web page is refused: a foreign Host (DNS rebinding),
+    // a foreign Origin, and a body that is not JSON (a cross-site form).
+    let (status, _) = http(addr, "GET /health HTTP/1.1\r\nHost: example.com\r\n\r\n");
+    assert_eq!(status, 403);
+    let origin =
+        format!("GET /health HTTP/1.1\r\nHost: {addr}\r\nOrigin: https://example.com\r\n\r\n");
+    let (status, _) = http(addr, &origin);
+    assert_eq!(status, 403);
+    let form = format!("POST {path} HTTP/1.1\r\nHost: {addr}\r\nContent-Type: text/plain\r\nContent-Length: 2\r\n\r\n{{}}");
+    let (status, _) = http(addr, &form);
+    assert_eq!(status, 415);
     assert!(
         !server.log.contains("no authentication"),
         "the loopback default warns: {}",
         server.log
     );
+}
+
+#[test]
+#[ignore = "needs a GPU"]
+fn serve_caps_the_reply_length_whatever_the_request_asks_for() {
+    let model = chatml_model_dir("serve-cap");
+    let server = Server::start(model.path(), &["--max-tokens-cap", "2"]);
+    let messages = [("user", "w5 w6")];
+    let ask = serde_json::json!({"max_tokens": u32::MAX});
+    let (status, body) = http_post(
+        &server.addr,
+        "/v1/chat/completions",
+        &chat_body(&messages, ask),
+    );
+    assert_eq!(status, 200, "{body}");
+    let completion = json_body(&body);
+    let used = completion["usage"]["completion_tokens"]
+        .as_u64()
+        .expect("completion_tokens");
+    assert!(used <= 2, "{completion}");
 }
 
 #[test]

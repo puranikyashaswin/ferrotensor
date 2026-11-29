@@ -52,9 +52,21 @@ and `GET /health`. It listens on `--host 127.0.0.1` and `--port 8080` (`--port
 is loaded, and warns on stderr when `--host` is not a loopback address, because
 the server has no authentication. Requests run one at a time, the KV cache is
 kept across them, and errors are `{"error": {"message", "type"}}` objects with
-the status 400, 404, 405, 413, 500 or 503. A body over 1 MiB gets 413 and a
-chunked request body 411; every connection closes after one answer. Sampling
-flags give the defaults of a request that sets none. `serve` has no `--json`.
+the status 400, 403, 404, 405, 413, 415, 500 or 503. A body over 1 MiB gets 413
+and a chunked request body 411; every connection closes after one answer. A
+request is refused with 403 when its `Host` header does not name the server
+(`localhost`, `127.0.0.1`, `[::1]` or the bound address, with the bound port;
+any `Host` is taken when `--host` is not a loopback address) or when it has an
+`Origin` header that is not a loopback origin, and a chat request is refused with
+415 unless its `Content-Type` is `application/json` (parameters such as
+`; charset=utf-8` are fine). No CORS headers are sent. `--max-tokens-cap N`
+(default 2048) cuts `max_tokens`, `--max-context N` (default 4096) is the
+context length of a model whose `config.json` has none, and a prompt that
+leaves no room for one reply token gets 400. `--request-timeout SECS` (default
+300) ends a reply that takes longer with the finish reason `length`. A client
+that goes away is noticed before its request starts and while it generates, and
+the model stops. Sampling flags give the defaults of a request that sets none.
+`serve` has no `--json`.
 See [ferrotensor-cli/README.md](ferrotensor-cli/README.md#serve-a-model-over-http-serve).
 
 `finetune` writes into `--out` (default `outputs/run`): `lora_adapters.safetensors`,

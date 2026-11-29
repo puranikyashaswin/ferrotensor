@@ -30,13 +30,20 @@ pub const LIMITS: Limits = Limits {
     body: 1024 * 1024,
 };
 
-/// A parsed request: the method, the path without its query, and the body.
+/// A parsed request: the method, the path without its query, the headers the
+/// server checks, and the body.
 #[derive(Debug)]
 pub struct Request {
     /// The method as sent, such as `GET`.
     pub method: String,
     /// The target up to the first `?`.
     pub path: String,
+    /// The `Host` header, trimmed; `None` when the request has none.
+    pub host: Option<String>,
+    /// The `Origin` header, trimmed; `None` when the request has none.
+    pub origin: Option<String>,
+    /// The `Content-Type` header, trimmed; `None` when the request has none.
+    pub content_type: Option<String>,
     /// The bytes after the headers, as many as `Content-Length` said.
     pub body: Vec<u8>,
 }
@@ -235,6 +242,18 @@ fn parse_length(value: &str) -> Result<usize, HttpError> {
     })
 }
 
+/// Stores a header that may appear once; a second one is a 400, because two
+/// values leave it open which one a proxy and this server each take.
+fn set_once(slot: &mut Option<String>, name: &str, value: &str) -> Result<(), HttpError> {
+    if slot.is_some() {
+        return Err(HttpError::BadRequest(format!(
+            "two {name} headers in one request"
+        )));
+    }
+    *slot = Some(value.to_string());
+    Ok(())
+}
+
 /// Reads one request from `reader` within `limits`. When the client asked
 /// for `Expect: 100-continue` and the body is acceptable, writes the interim
 /// reply to `writer` before it reads the body.
@@ -261,6 +280,9 @@ pub fn read_request(
     let mut content_length: Option<usize> = None;
     let mut transfer_encoding = false;
     let mut expect_continue = false;
+    let mut host: Option<String> = None;
+    let mut origin: Option<String> = None;
+    let mut content_type: Option<String> = None;
     let mut used = 0usize;
     let mut count = 0usize;
     loop {
@@ -299,6 +321,9 @@ pub fn read_request(
                 content_length = Some(length);
             }
             "transfer-encoding" => transfer_encoding = true,
+            "host" => set_once(&mut host, "Host", value)?,
+            "origin" => set_once(&mut origin, "Origin", value)?,
+            "content-type" => set_once(&mut content_type, "Content-Type", value)?,
             "expect" if value.eq_ignore_ascii_case("100-continue") => expect_continue = true,
             "expect" => {
                 return Err(HttpError::ExpectationFailed(format!(
@@ -353,6 +378,9 @@ pub fn read_request(
     Ok(Request {
         method: method.to_string(),
         path: path.to_string(),
+        host,
+        origin,
+        content_type,
         body,
     })
 }
@@ -362,12 +390,14 @@ fn reason(status: u16) -> &'static str {
     match status {
         200 => "OK",
         400 => "Bad Request",
+        403 => "Forbidden",
         404 => "Not Found",
         405 => "Method Not Allowed",
         408 => "Request Timeout",
         411 => "Length Required",
         413 => "Content Too Large",
         414 => "URI Too Long",
+        415 => "Unsupported Media Type",
         417 => "Expectation Failed",
         431 => "Request Header Fields Too Large",
         500 => "Internal Server Error",
@@ -480,6 +510,32 @@ mod tests {
         assert_eq!(r.method, "POST");
         assert_eq!(r.path, "/v1/chat/completions");
         assert_eq!(r.body, b"{\"a\":1}");
+    }
+
+    #[test]
+    fn the_host_origin_and_content_type_headers_are_kept_trimmed() {
+        let r = parse(
+            b"POST /p HTTP/1.1\r\nHOST:  localhost:8080 \r\norigin:\thttp://localhost:3000\r\ncontent-TYPE: application/json; charset=utf-8\r\nContent-Length: 0\r\n\r\n",
+        )
+        .unwrap();
+        assert_eq!(r.host.as_deref(), Some("localhost:8080"));
+        assert_eq!(r.origin.as_deref(), Some("http://localhost:3000"));
+        assert_eq!(
+            r.content_type.as_deref(),
+            Some("application/json; charset=utf-8")
+        );
+        let bare = parse(b"GET /health HTTP/1.0\r\n\r\n").unwrap();
+        assert!(bare.host.is_none() && bare.origin.is_none() && bare.content_type.is_none());
+    }
+
+    #[test]
+    fn a_header_sent_twice_is_a_400() {
+        for name in ["Host", "Origin", "Content-Type"] {
+            let raw = format!("GET /health HTTP/1.1\r\n{name}: a\r\n{name}: a\r\n\r\n");
+            let error = parse(raw.as_bytes()).unwrap_err();
+            assert_eq!(error.status(), Some(400), "{name}");
+            assert!(error.to_string().contains(name), "{error}");
+        }
     }
 
     #[test]
@@ -729,7 +785,9 @@ mod tests {
             text,
             "HTTP/1.1 405 Method Not Allowed\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\nAllow: GET\r\n\r\n{}"
         );
-        for status in [200, 400, 404, 408, 411, 413, 414, 417, 431, 500, 503, 505] {
+        for status in [
+            200, 400, 403, 404, 405, 408, 411, 413, 414, 415, 417, 431, 500, 503, 505,
+        ] {
             assert_ne!(reason(status), "Error", "{status}");
         }
     }
