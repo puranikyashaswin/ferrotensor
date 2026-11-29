@@ -3724,7 +3724,10 @@ fn embedding_gather_table_reads_f16_rows_exactly_and_zeros_past_the_table() {
     let g = gpu();
     let (vocab, hidden) = (300usize, 71usize);
     let table = rand_vec(vocab * hidden, 61);
-    let ids: Vec<u32> = (0..130u32).map(|p| (p * 41 + p / 3) % 330).collect();
+    // In-range ids in a scrambled order, then two past the table, which must
+    // gather zero rows.
+    let mut ids: Vec<u32> = (0..128u32).map(|p| (p * 41 + p / 3) % 300).collect();
+    ids.extend([300, 329]);
     let n = ids.len();
     assert!(ids.iter().any(|&id| id as usize >= vocab));
     let id_buf = UnifiedTensor::from_bytes(&g.ctx, bytemuck::cast_slice(&ids), &[n]);
