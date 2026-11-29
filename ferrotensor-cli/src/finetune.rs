@@ -5,7 +5,7 @@ use crate::plan::{self, BudgetArgs, Checkpointing, LengthProfile, Pinned, Precis
 use crate::{unmet, Result, TrainArgs, TrainSummary};
 use clap::parser::ValueSource;
 use clap::{ArgMatches, Args};
-use ferrotensor_loader::Tokenizer;
+use ferrotensor_loader::{ModelLoader, Tokenizer};
 use serde::Serialize;
 use serde_json::Value;
 use std::num::NonZeroUsize;
@@ -114,7 +114,10 @@ fn measure_lengths(args: &TrainArgs) -> Result<Option<LengthProfile>> {
     let tok_path = dir.join("tokenizer.json");
     let tokenizer = Tokenizer::from_file(&tok_path)
         .map_err(|e| format!("cannot load {}: {e}", tok_path.display()))?;
-    let dataset = crate::load_dataset(&args.data, &tokenizer)?;
+    let config_path = dir.join("config.json");
+    let config = ModelLoader::load_config(&config_path)
+        .map_err(|e| unmet(format!("cannot read {}: {e}", config_path.display())))?;
+    let dataset = crate::load_dataset(&args.data, &tokenizer, &config)?;
     Ok(LengthProfile::new(
         dataset
             .examples()
