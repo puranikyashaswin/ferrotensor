@@ -263,7 +263,10 @@ impl<'a> Lfm2ModelBuilder<'a> {
     /// bits per weight). The matmul decodes them and computes in f32. As for
     /// 4-bit weights, the model computes with the decoded weights, not the
     /// checkpoint's; the token embedding is a host lookup table and stays as
-    /// [`with_f16_weights`](Self::with_f16_weights) leaves it.
+    /// [`with_f16_weights`](Self::with_f16_weights) leaves it. LoRA adapters
+    /// train on the frozen 8-bit weights: the backward pass reads them
+    /// transposed to get the gradient of the input, and no gradient is made
+    /// for the weights.
     ///
     /// [`build`](Self::build) fails when this is combined with
     /// [`with_trainable_base`](Self::with_trainable_base) (8-bit weights
@@ -847,7 +850,7 @@ impl<'a> Lfm2ModelBuilder<'a> {
         if self.q8 && self.trainable_base {
             return Err(BuildError(
                 "8-bit base weights (with_q8_weights / --q8-weights) cannot train: \
-                 use them for inference, or load the base weights without 8-bit storage"
+                 use them with LoRA adapters only, or load the base weights without 8-bit storage"
                     .into(),
             ));
         }

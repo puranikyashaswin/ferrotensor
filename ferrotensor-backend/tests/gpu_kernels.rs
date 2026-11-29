@@ -5395,6 +5395,94 @@ fn q8_tile_kernel_matches_f64_for_many_rows() {
 
 #[test]
 #[ignore = "needs a GPU; run with --ignored --test-threads=1"]
+fn q8_input_gradient_matches_f64_of_the_decoded_weights() {
+    // dX = dY . W^T for a frozen 8-bit W[K, N]: the tile kernel reads the
+    // weight transposed, with the reduction over N. The reference is f64 on
+    // the decoded weight, so only the f32 summation differs; the tolerance
+    // is that of the forward test above. Every shape of Q8_SHAPES runs, the
+    // SmolLM2 and Llama-3.2-1B projections and the odd ones, with rows
+    // around the 64-row tile edge; a shape whose packed weight is over this
+    // device's binding limit is skipped. STORE must not read a NaN in `out`,
+    // and the blend reads it.
+    let g = gpu();
+    let limit = g.ctx.device.limits().max_storage_buffer_binding_size;
+    let blend = Epilogue {
+        alpha: 0.5,
+        beta: 0.25,
+    };
+    for (seed, &(name, k, n)) in Q8_SHAPES.iter().enumerate() {
+        let seed = seed as u64;
+        if 4 * q8::packed_words(k, n) as u64 > limit {
+            eprintln!("skipping {name}: over this device's max_storage_buffer_binding_size");
+            continue;
+        }
+        let w: Vec<f32> = rand_vec(k * n, 15_000 + seed)
+            .iter()
+            .map(|v| v * 0.1)
+            .collect();
+        let (b, seen) = q8_weight(&w, k, n);
+        // The big shapes get fewer row counts: the f64 reference is slow,
+        // and the small shapes already cross the tile edge.
+        let rows: &[usize] = if k * n > 4_000_000 {
+            &[1, 33]
+        } else {
+            &[1, 2, 16, 63, 64, 65, 130]
+        };
+        for &m in rows {
+            let dy = rand_vec(m * n, 15_100 + 200 * seed + m as u64);
+            let dy_up = upload(&dy, &[m, n]);
+            // a is [M, N], the reduction runs over N, out is [M, K].
+            let product = f64_matmul(&dy, &seen, (m, n, k), true);
+            for path in [MatmulPath::Auto, MatmulPath::Previous] {
+                let out = upload(&vec![f32::NAN; m * k], &[m, k]);
+                let launch = g
+                    .engine
+                    .matmul_with_path(&g.ctx, true, &dy_up, &b, &out, path)
+                    .unwrap();
+                assert_eq!(launch, None, "{name} {path:?}: no small-M launch");
+                assert_close(
+                    &format!("q8 dX {name} {m}x{n}x{k} {path:?}"),
+                    &read(&out),
+                    &product,
+                    2e-4,
+                    1e-4,
+                );
+            }
+            // The public wrapper takes the same route as Auto.
+            let out = upload(&vec![f32::NAN; m * k], &[m, k]);
+            g.engine.matmul_bt_q8b(&g.ctx, &dy_up, &b, &out);
+            assert_close(
+                &format!("matmul_bt_q8b {name} {m}x{n}x{k}"),
+                &read(&out),
+                &product,
+                2e-4,
+                1e-4,
+            );
+            // The accumulate and blend epilogues: the autograd graph
+            // accumulates the gradients of a tensor used twice this way.
+            let before = rand_vec(m * k, 15_300 + 200 * seed + m as u64);
+            for (label, ep) in [("accumulate", Epilogue::ACCUMULATE), ("blend", blend)] {
+                let want: Vec<f32> = product
+                    .iter()
+                    .zip(&before)
+                    .map(|(&p, &o)| ep.alpha * p + ep.beta * o)
+                    .collect();
+                let out = upload(&before, &[m, k]);
+                g.engine.matmul_bt_into(&g.ctx, &dy_up, &b, &out, ep);
+                assert_close(
+                    &format!("matmul_bt_into {label} {name} {m}x{n}x{k}"),
+                    &read(&out),
+                    &want,
+                    2e-4,
+                    1e-4,
+                );
+            }
+        }
+    }
+}
+
+#[test]
+#[ignore = "needs a GPU; run with --ignored --test-threads=1"]
 fn q8_matvec_is_deterministic_and_the_paths_agree_with_each_other() {
     // The slices and the splits are added in a fixed order, so two runs give
     // the same bits; the single pass and the tile kernel add in another
@@ -5457,6 +5545,9 @@ fn q8_matmul_refuses_what_it_cannot_run() {
     let x2 = upload(&rand_vec(2 * k, 14_002), &[2, k]);
     let out1 = zeros(&[1, n]);
     let out2 = zeros(&[2, n]);
+    // A transposed product reduces over N and writes K columns.
+    let xt = upload(&rand_vec(n, 14_005), &[1, n]);
+    let out_t = zeros(&[1, k]);
     let run = |transposed_b, a: &UnifiedTensor, out: &UnifiedTensor, path| {
         g.engine
             .matmul_with_path(&g.ctx, transposed_b, a, &b, out, path)
@@ -5466,8 +5557,39 @@ fn q8_matmul_refuses_what_it_cannot_run() {
         splits,
     };
     assert!(run(false, &x1, &out1, MatmulPath::Auto).is_ok());
+    // The tile kernel reads the weight transposed for the input gradient.
+    assert!(run(true, &xt, &out_t, MatmulPath::Auto).is_ok());
+    assert!(run(true, &xt, &out_t, MatmulPath::Previous).is_ok());
     let refusals = [
-        ("transposed b", run(true, &x1, &out1, MatmulPath::Auto)),
+        (
+            "transposed b with the matvec",
+            run(
+                true,
+                &xt,
+                &out_t,
+                MatmulPath::DecodeMatvec { subgroup: false },
+            ),
+        ),
+        (
+            "transposed b with the split matvec",
+            run(true, &xt, &out_t, split(2)),
+        ),
+        (
+            "transposed b with small-M",
+            run(
+                true,
+                &xt,
+                &out_t,
+                MatmulPath::SmallM {
+                    tile: None,
+                    split: None,
+                },
+            ),
+        ),
+        (
+            "transposed b with the wrong inner size",
+            run(true, &x1, &out1, MatmulPath::Auto),
+        ),
         (
             "small-M",
             run(

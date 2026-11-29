@@ -264,9 +264,12 @@ struct ModelArgs {
     /// (symmetric int8 codes with one f16 scale per 32 weights, about 8.5
     /// bits per weight; computation stays f32). This changes the model's
     /// outputs: it computes with the decoded weights. The frozen embedding
-    /// table stays f16; norms and LoRA adapters stay f32. For inference
-    /// (eval, generate, chat, classify-predict, with or without an adapter):
-    /// the training commands refuse it.
+    /// table stays f16; norms and LoRA adapters stay f32. Works for
+    /// inference (eval, generate, chat, classify-predict) and for training
+    /// LoRA adapters (train, finetune, classify-train; the gradient passes
+    /// through the 8-bit weights to the adapters). Not allowed when base
+    /// weights train. Use the same setting to evaluate or generate with an
+    /// adapter trained this way.
     #[arg(long, conflicts_with_all = ["f32_weights", "q4_weights"])]
     q8_weights: bool,
     #[command(flatten)]
@@ -841,6 +844,17 @@ async fn load_base(args: &ModelArgs, timing: KernelTiming) -> Result<Loaded> {
     })
 }
 
+/// What a run of `base` stored at 8 bits in `model`, for its records.
+fn q8_record(base: &Loaded, model: &Lfm2Model) -> Option<Q8Record> {
+    base.q8.then(|| Q8Record {
+        tensors: model
+            .named_params()
+            .values()
+            .filter(|t| t.data.dtype == DType::Q8)
+            .count(),
+    })
+}
+
 /// What a run of `base` stored at 4 bits in `model`, for its records.
 fn q4_record(base: &Loaded, model: &Lfm2Model) -> Option<Q4Record> {
     base.q4.as_ref().map(|q4| Q4Record {
@@ -1314,18 +1328,6 @@ async fn evaluate(
     } else {
         Ok(((loss_sum / tokens as f64) as f32, tokens))
     }
-}
-
-/// The error for `--q8-weights` on a command that trains: 8-bit weights have
-/// no backward pass.
-fn refuse_q8_training(model: &ModelArgs) -> Result<()> {
-    if model.q8_weights {
-        return Err(unmet(
-            "--q8-weights is for inference (eval, generate, chat, classify-predict): \
-             training needs f16, f32 or --q4-weights base weights",
-        ));
-    }
-    Ok(())
 }
 
 /// Scores held-out preference pairs during `train --task dpo`, prints the
@@ -2062,6 +2064,14 @@ fn state_path_for(adapter: &Path) -> PathBuf {
     adapter.with_file_name(format!("{name}.state.json"))
 }
 
+/// Which frozen base weights a run stored at 8 bits. `--q8-weights` takes
+/// every linear weight, so there is no selection to record.
+#[derive(serde::Serialize, Debug, Clone, PartialEq, Eq)]
+struct Q8Record {
+    /// Number of weight tensors stored at 8 bits.
+    tensors: usize,
+}
+
 /// What `train --json` prints at the end of a run. A loss that was never
 /// measured is NaN, which serializes as null.
 #[derive(serde::Serialize, Debug)]
@@ -2080,6 +2090,9 @@ struct TrainSummary {
     /// The base weights stored at 4 bits; left out without `--q4-weights`.
     #[serde(skip_serializing_if = "Option::is_none")]
     q4_weights: Option<Q4Record>,
+    /// The base weights stored at 8 bits; left out without `--q8-weights`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    q8_weights: Option<Q8Record>,
     /// The dynamic loss scaler; left out unless matmuls ran on f16
     /// cooperative matrices.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -2145,7 +2158,6 @@ struct LossScalerRecord {
 
 /// Runs `train` and returns its summary.
 async fn train(mut args: TrainArgs) -> Result<TrainSummary> {
-    refuse_q8_training(&args.model)?;
     if args.lite {
         // Explicit flags win; only defaults are replaced.
         if args.data.seq_len == 256 {
@@ -2259,6 +2271,7 @@ async fn train(mut args: TrainArgs) -> Result<TrainSummary> {
         build_model(&base, lora_on.then_some(&meta), !lora_on)?
     };
     let q4_weights = q4_record(&base, &model);
+    let q8_weights = q8_record(&base, &model);
     let named_params = select_train_params(&model, &args.train_modules)?;
     // Base weights outside the selection are frozen, so backward neither
     // computes nor keeps a gradient the optimizer would never use.
@@ -2909,6 +2922,7 @@ async fn train(mut args: TrainArgs) -> Result<TrainSummary> {
         out_dir: args.out,
         adapter: is_root.then_some(adapter_path),
         q4_weights,
+        q8_weights,
         loss_scaler,
         f16_tensors,
         autotune,
@@ -3315,13 +3329,16 @@ mod tests {
                 assert!(parse(&both).is_err(), "{both:?}");
             }
         }
+        // Training takes it too: the gradient passes through the 8-bit
+        // weights to the LoRA adapters.
         let train = ["train", "--model", "m", "--data", "d.jsonl", "--q8-weights"];
         let t = model(&train);
-        let err = refuse_q8_training(&t).expect_err("training refuses 8-bit weights");
-        assert!(err.to_string().contains("--q8-weights is for inference"));
-        let mut off = t.clone();
-        off.q8_weights = false;
-        assert!(refuse_q8_training(&off).is_ok());
+        assert!(t.q8_weights && !t.q4_weights && !t.f32_weights);
+        for other in ["--q4-weights", "--f32-weights"] {
+            let mut both = train.to_vec();
+            both.push(other);
+            assert!(parse(&both).is_err(), "{both:?}");
+        }
     }
 
     #[test]
@@ -3551,6 +3568,7 @@ mod tests {
             out_dir: PathBuf::from("runs/a"),
             adapter: Some(PathBuf::from("runs/a/lora_adapters.safetensors")),
             q4_weights: None,
+            q8_weights: None,
             loss_scaler: None,
             f16_tensors: None,
             autotune: None,

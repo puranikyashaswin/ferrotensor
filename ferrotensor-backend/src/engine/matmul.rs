@@ -270,6 +270,28 @@ impl ComputeEngine {
         self.matmul_run(ctx, Layout::Plain, dims, [a, b, out], Epilogue::STORE);
     }
 
+    /// [`matmul_bt`](Self::matmul_bt) with `b[N, K]` stored in the 8-bit
+    /// format. With `b` a frozen 8-bit weight `W` of shape `[K', N']` and
+    /// `a = dY[M, N']`, this is the input gradient `dX = dY · Wᵀ` of
+    /// `Y = X · W`, read from the same tensor as [`matmul_q8b`](Self::matmul_q8b)
+    /// by the 64x64-tile kernel. Products and sums are f32.
+    ///
+    /// # Panics
+    ///
+    /// When `b` is not Q8, or the device cannot run 8-bit weights (see
+    /// [`q8_available`](Self::q8_available)).
+    pub fn matmul_bt_q8b(
+        &self,
+        ctx: &WgpuContext,
+        a: &UnifiedTensor,
+        b: &UnifiedTensor,
+        out: &UnifiedTensor,
+    ) {
+        assert_eq!(b.dtype, DType::Q8, "matmul_bt_q8b: b must be Q8");
+        let dims = (a.shape[0] as u32, a.shape[1] as u32, b.shape[0] as u32);
+        self.matmul_run(ctx, Layout::TransposedB, dims, [a, b, out], Epilogue::STORE);
+    }
+
     /// [`matmul_bt`](Self::matmul_bt) with `b[N, K]` stored in the 4-bit
     /// format. With `b` a frozen 4-bit weight `W` of shape `[K', N']` and
     /// `a = dY[M, N']`, this is the input gradient `dX = dY · Wᵀ` of
@@ -301,7 +323,7 @@ impl ComputeEngine {
     }
 
     /// `out = alpha * a[M, K] @ b[N, K]^T + beta * out`, with `b` stored as
-    /// f32, f16 or 4-bit (`ep` holds alpha and beta).
+    /// f32, f16, 4-bit or 8-bit (`ep` holds alpha and beta).
     pub fn matmul_bt_into(
         &self,
         ctx: &WgpuContext,
@@ -552,10 +574,11 @@ impl ComputeEngine {
     ) -> Option<SmallMLaunch> {
         if b.dtype == DType::Q8 {
             assert!(
-                matches!(layout, Layout::Plain),
-                "a Q8 weight is read as `a @ b` only"
+                !matches!(layout, Layout::TransposedA),
+                "a Q8 weight is read as `a @ b` or `a @ b^T` only"
             );
-            self.matmul_q8(ctx, (m, k, n), [a, b, out], ep);
+            let transposed_b = matches!(layout, Layout::TransposedB);
+            self.matmul_q8(ctx, transposed_b, (m, k, n), [a, b, out], ep);
             return None;
         }
         let coop_layout = match layout {

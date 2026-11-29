@@ -11,7 +11,7 @@
 //! [`eval_dpo`] scores held-out pairs.
 
 use crate::data::PreferencePair;
-use crate::{memory, padded_length, refuse_q8_base, StepStats, TrainError, Trainer};
+use crate::{memory, padded_length, refuse_q8_trainable, StepStats, TrainError, Trainer};
 use ferrotensor_autograd::{no_grad, without_adapters, AutogradNode, Tensor};
 use ferrotensor_backend::{
     ComputeEngine, MemoryCategory, UnifiedTensor, WgpuContext, MASKED_CE_SKIP,
@@ -664,16 +664,15 @@ impl Trainer {
     ///
     /// # Errors
     ///
-    /// If a pair has no response token to score, the base weights are 8-bit
-    /// (they have no backward pass), or the optimizer step fails (gradient
-    /// sync).
+    /// If a pair has no response token to score, an 8-bit weight is among
+    /// `train_params`, or the optimizer step fails (gradient sync).
     pub fn train_dpo(
         &mut self,
         pairs: &[PreferencePair],
         beta: f32,
         train_params: &[Tensor],
     ) -> Result<Vec<DpoStats>, TrainError> {
-        refuse_q8_base(&self.model)?;
+        refuse_q8_trainable(train_params)?;
         let mut out = Vec::with_capacity(pairs.len());
         let mut rest = pairs;
         while !rest.is_empty() {

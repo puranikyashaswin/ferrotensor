@@ -874,6 +874,67 @@ fn q4_weights_train_and_generate_without_the_checkpoint() {
     assert!(stderr.contains("new tokens"), "stderr: {stderr}");
 }
 
+/// LoRA trains on 8-bit base weights: the loss is finite, the JSON summary
+/// counts the 8-bit tensors, the adapter generates with the same flag, and
+/// a trainable base with 8-bit weights is refused.
+#[test]
+#[ignore = "needs a GPU"]
+fn q8_weights_train_lora_and_generate() {
+    let model = model_dir("q8-model");
+    let out = common::TempDir::new("q8-out");
+    let data = out.path().join("tokens.bin");
+    common::write_token_bin(&data, 400);
+
+    let run = train(
+        model.path(),
+        &data,
+        out.path(),
+        2,
+        &["--q8-weights", "--json"],
+    );
+    assert_success(&run);
+    let summary: serde_json::Value =
+        serde_json::from_str(&text(&run.stdout)).unwrap_or_else(|e| panic!("{e}"));
+    assert!(
+        summary["q8_weights"]["tensors"]
+            .as_u64()
+            .is_some_and(|n| n > 0),
+        "{summary}"
+    );
+    assert!(summary.get("q4_weights").is_none(), "{summary}");
+    assert!(summary["final_loss"].as_f64().is_some_and(f64::is_finite));
+
+    let adapter = out.path().join("lora_adapters.safetensors");
+    let run = ferrotensor(&[
+        "generate",
+        "--model",
+        s(model.path()),
+        "--lora",
+        s(&adapter),
+        "--q8-weights",
+        "--prompt",
+        "w5 w6 w7",
+        "--raw",
+        "--max-new-tokens",
+        "4",
+        "--seed",
+        "1",
+    ]);
+    assert_success(&run);
+
+    let other = common::TempDir::new("q8-base-out");
+    let run = train(
+        model.path(),
+        &data,
+        other.path(),
+        1,
+        &["--q8-weights", "--train-modules", "attn"],
+    );
+    assert!(!run.status.success(), "a trainable 8-bit base must fail");
+    let stderr = text(&run.stderr);
+    assert!(stderr.contains("cannot train"), "stderr: {stderr}");
+}
+
 /// Run `plan` and parse its JSON; returns the exit code too.
 fn plan_json(args: &[&str]) -> (Option<i32>, serde_json::Value) {
     let out = ferrotensor(args);

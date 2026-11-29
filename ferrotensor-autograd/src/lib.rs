@@ -361,12 +361,8 @@ impl AutogradNode for MatMulNode {
             match self.b.data.dtype {
                 DType::FP16 => engine.matmul_bt_f16b(&self.a.ctx, grad, &self.b.data, &g),
                 DType::Q4 => engine.matmul_bt_q4b(&self.a.ctx, grad, &self.b.data, &g),
+                DType::Q8 => engine.matmul_bt_q8b(&self.a.ctx, grad, &self.b.data, &g),
                 DType::FP32 => engine.matmul_bt(&self.a.ctx, grad, &self.b.data, &g),
-                // `Trainer` and `ClassifierTrainer` refuse a model with 8-bit
-                // weights before they run backward, and the trait returns no
-                // error, so a direct caller that gets here has built a graph
-                // that cannot be differentiated.
-                DType::Q8 => unreachable!("8-bit weights are inference only: no input gradient"),
             }
             g
         } else {
@@ -455,7 +451,7 @@ impl AutogradNode for MatMulHalfNode {
 pub struct LoraMatMulNode {
     /// Input `[M, K]`.
     pub x: Tensor,
-    /// Base weight `[K, N]` (f32, f16 or 4-bit).
+    /// Base weight `[K, N]` (f32, f16, 4-bit or 8-bit).
     pub w: Tensor,
     /// Adapter down-projection `[K, R]`.
     pub a: Tensor,
@@ -1423,13 +1419,13 @@ impl Tensor {
     /// is still computed in f32. `b` may also be 4-bit
     /// ([`UnifiedTensor::from_f32_as_q4`]) under the same condition; the
     /// input gradient then reads the same 4-bit tensor. An 8-bit `b`
-    /// ([`UnifiedTensor::from_f32_as_q8`]) is for inference: its product
-    /// runs forward only.
+    /// ([`UnifiedTensor::from_f32_as_q8`]) works the same way: forward reads
+    /// it as `a @ b` and the input gradient reads the same tensor as `dY @ bᵀ`.
     ///
     /// # Panics
     ///
     /// If `b` is f16, 4-bit or 8-bit and requires a gradient: such weights
-    /// are never trainable. Backward through an 8-bit `b` panics too.
+    /// are never trainable.
     pub fn matmul(a: &Tensor, b: &Tensor, engine: &ComputeEngine) -> Tensor {
         let out_shape = vec![a.data.shape[0], b.data.shape[1]];
         let out_data = UnifiedTensor::empty(&a.ctx, &out_shape);
@@ -1495,7 +1491,7 @@ impl Tensor {
         Tensor::with_creator(a.ctx.clone(), out_data, node)
     }
     /// `x @ w + scale * (x @ a) @ b`: a linear layer with a low-rank adapter,
-    /// in three matmuls. `x` is `[M, K]`, `w` `[K, N]` (f32, f16 or 4-bit),
+    /// in three matmuls. `x` is `[M, K]`, `w` `[K, N]` (f32, f16, 4-bit or 8-bit),
     /// and the adapter's `a` `[K, R]` and `b` `[R, N]` are f32.
     ///
     /// The values are those of [`matmul`](Self::matmul), [`scale`](Self::scale)

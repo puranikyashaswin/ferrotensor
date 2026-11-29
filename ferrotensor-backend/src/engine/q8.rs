@@ -69,23 +69,34 @@ pub(super) fn matvec_source() -> String {
     MATVEC_SRC.replace("\r\n", "\n")
 }
 
-/// The loader of one element of `b` in the tile kernel: storage index
-/// `gn * kp + gk` of the `[N, KP]` order, the int8 code with `extractBits`,
-/// the f16 scale of its block after the codes. Only layout 0 (`a @ b`) reads
-/// it.
+/// The loader of one element of `b` in the tile kernel. Layout 0 (`a @ b`)
+/// reads storage index `gn * kp + gk` of the `[N, KP]` order, `kp` being `k`
+/// rounded up to 32. Layout 1 (`a @ b^T`, the input gradient of a frozen
+/// weight `W[K', N']` with `k = N'` and `n = K'`) reads the same storage
+/// from the other side: `gk * kp + gn` with `kp` being `n` rounded up to 32,
+/// where consecutive `gn` are adjacent. Either way the code is the int8 at
+/// that index (`extractBits`) and the f16 scale of its block of 32 follows
+/// all the codes, which are `n * kp / 4` words in layout 0 and `k * kp / 4`
+/// in layout 1.
 const TILE_B_LOAD: &str = "\
-    let kp = (k + 31u) & ~31u;
-    let s = gn * kp + gk;
+    var kp = (k + 31u) & ~31u;
+    var s = gn * kp + gk;
+    var words = (n * kp) >> 2u;
+    if (mode == 1u) {
+        kp = (n + 31u) & ~31u;
+        s = gk * kp + gn;
+        words = (k * kp) >> 2u;
+    }
     let code = extractBits(bitcast<i32>(mmb_b[s >> 2u]), (s & 3u) * 8u, 8u);
     let blk = s >> 5u;
-    let scale = unpack2x16float(mmb_b[((n * kp) >> 2u) + (blk >> 1u)])[blk & 1u];
+    let scale = unpack2x16float(mmb_b[words + (blk >> 1u)])[blk & 1u];
     return f32(code) * scale;";
 
 /// `matmul_blocked_q8`: the matmul kernel with `b` in the 8-bit format of
 /// [`crate::q8`], generated from matmul.wgsl like the f16 and 4-bit kernels:
 /// only the `b` binding, its loader and the layout whose `b` runs along k
-/// differ. Layout 0 is the only one it reads, and the one whose `b` runs
-/// along k in storage.
+/// differ. It reads layouts 0 (`a @ b`) and 1 (`a @ b^T`), see
+/// [`TILE_B_LOAD`]; layout 0 is the one whose `b` runs along k in storage.
 pub(super) fn tile_source() -> Result<String, String> {
     const B_DECL: &str = "var<storage, read> mmb_b: array<f32>;";
     const B_LOAD: &str =
@@ -166,10 +177,10 @@ fn compile_matvec(ctx: &WgpuContext, immediates: bool) -> Result<MatvecKernels, 
 }
 
 /// The kernel timing label of a Q8 dispatch.
-fn label(entry: &'static str, m: u32) -> KernelLabel {
+fn label(entry: &'static str, layout: &'static str, m: u32) -> KernelLabel {
     KernelLabel {
         entry,
-        layout: "a@b",
+        layout,
         size_class: if m <= 4 { "m<=4" } else { "m>4" },
     }
 }
@@ -221,7 +232,8 @@ impl ComputeEngine {
     /// Records `out[M, N] = alpha * a[M, K] @ b[K, N] + beta * out` (`ep`)
     /// for a [`DType::Q8`](crate::DType::Q8) `b`: the decode matvec for one row of a K that
     /// is a multiple of 4, split over K when its grid is small, else the
-    /// tile kernel.
+    /// tile kernel. With `transposed_b`, `b` is the stored weight `W[N, K]`
+    /// and the product is `a[M, K] @ W^T`: the tile kernel always.
     ///
     /// # Panics
     ///
@@ -230,14 +242,15 @@ impl ComputeEngine {
     pub(super) fn matmul_q8(
         &self,
         ctx: &WgpuContext,
+        transposed_b: bool,
         (m, k, n): (u32, u32, u32),
         tensors: [&UnifiedTensor; 3],
         ep: Epilogue,
     ) {
-        if m == 1 && self.matvec_q8_routed(ctx, (k, n), tensors, ep) {
+        if m == 1 && !transposed_b && self.matvec_q8_routed(ctx, (k, n), tensors, ep) {
             return;
         }
-        self.matmul_q8_tile(ctx, (m, k, n), tensors, ep);
+        self.matmul_q8_tile(ctx, transposed_b, (m, k, n), tensors, ep);
     }
 
     /// Whether the matvec can take `[1, K] @ [K, N]` here.
@@ -287,7 +300,7 @@ impl ComputeEngine {
         self.run_labeled(
             ctx,
             &kernels.single,
-            label("matvec_decode_q8", 1),
+            label("matvec_decode_q8", "a@b", 1),
             &[
                 (0, a.buffer()),
                 (1, b.buffer()),
@@ -320,7 +333,7 @@ impl ComputeEngine {
         self.run_labeled(
             ctx,
             &kernels.split,
-            label("matvec_decode_q8_split", 1),
+            label("matvec_decode_q8_split", "a@b", 1),
             &[
                 (0, a.buffer()),
                 (1, b.buffer()),
@@ -343,7 +356,7 @@ impl ComputeEngine {
     }
 
     /// Records the product with the 64x64-tile kernel, one 16x16 workgroup
-    /// per output tile.
+    /// per output tile; `transposed_b` reads the weight as `b^T`.
     ///
     /// # Panics
     ///
@@ -351,6 +364,7 @@ impl ComputeEngine {
     pub(super) fn matmul_q8_tile(
         &self,
         ctx: &WgpuContext,
+        transposed_b: bool,
         (m, k, n): (u32, u32, u32),
         [a, b, out]: [&UnifiedTensor; 3],
         ep: Epilogue,
@@ -360,12 +374,25 @@ impl ComputeEngine {
         };
         let params = uniform(
             ctx,
-            bytemuck::cast_slice(&[m, k, n, 0, ep.alpha.to_bits(), ep.beta.to_bits(), 0, 0]),
+            bytemuck::cast_slice(&[
+                m,
+                k,
+                n,
+                u32::from(transposed_b),
+                ep.alpha.to_bits(),
+                ep.beta.to_bits(),
+                0,
+                0,
+            ]),
         );
         self.run_labeled(
             ctx,
             kernel,
-            label("matmul_blocked_q8", m),
+            label(
+                "matmul_blocked_q8",
+                if transposed_b { "a@bT" } else { "a@b" },
+                m,
+            ),
             &[
                 (0, a.buffer()),
                 (1, b.buffer()),
@@ -381,8 +408,8 @@ impl ComputeEngine {
     ///
     /// # Errors
     ///
-    /// When the product is not `a @ b`, or `path` asks for a kernel a Q8
-    /// weight does not have or this device cannot build.
+    /// When `path` asks for a kernel a Q8 weight does not have (every kernel
+    /// but the tile kernel, for a transposed `b`) or this device cannot build.
     pub(super) fn matmul_q8_with_path(
         &self,
         ctx: &WgpuContext,
@@ -392,8 +419,12 @@ impl ComputeEngine {
         path: MatmulPath,
         ep: Epilogue,
     ) -> Result<Option<SmallMLaunch>, String> {
-        if transposed_b {
-            return Err("matmul_with_path: a Q8 weight is read as `a @ b` only".into());
+        if transposed_b && !matches!(path, MatmulPath::Auto | MatmulPath::Previous) {
+            return Err(
+                "matmul_with_path: a transposed Q8 weight runs the tile kernel only \
+                 (the Auto and Previous paths)"
+                    .into(),
+            );
         }
         if !self.q8_available(ctx) {
             return Err("matmul_with_path: this device cannot run 8-bit weights".into());
@@ -413,8 +444,8 @@ impl ComputeEngine {
             Ok(())
         };
         match path {
-            MatmulPath::Auto => self.matmul_q8(ctx, (m, k, n), tensors, ep),
-            MatmulPath::Previous => self.matmul_q8_tile(ctx, (m, k, n), tensors, ep),
+            MatmulPath::Auto => self.matmul_q8(ctx, transposed_b, (m, k, n), tensors, ep),
+            MatmulPath::Previous => self.matmul_q8_tile(ctx, transposed_b, (m, k, n), tensors, ep),
             MatmulPath::SmallM { .. } => {
                 return Err("matmul_with_path: the small-M kernel reads f32 or f16 b".into());
             }
@@ -459,6 +490,7 @@ impl ComputeEngine {
 mod tests {
     use super::{auto_split, fill_split, matvec_source, tile_source, MAX_SPLITS, SPLIT_STEP};
     use crate::engine::immediate_params;
+    use crate::q8;
 
     fn validate(src: &str, what: &str, immediates: bool) {
         let module = match naga::front::wgsl::parse_str(src) {
@@ -506,6 +538,59 @@ mod tests {
         validate(&src, "matmul_blocked_q8", false);
         let imm = immediate_params(&src);
         validate(&imm, "matmul_blocked_q8 with immediates", true);
+    }
+
+    /// The index arithmetic of `TILE_B_LOAD`, written out in Rust: the
+    /// element `(gk, gn)` of the product's `b` in layout `mode`, for a
+    /// product of `k` (reduction) by `n` (columns).
+    fn tile_load(words: &[u32], mode: u32, (k, n): (u32, u32), (gk, gn): (u32, u32)) -> f32 {
+        let mut kp = (k + 31) & !31;
+        let mut s = gn * kp + gk;
+        let mut scales = (n * kp) >> 2;
+        if mode == 1 {
+            kp = (n + 31) & !31;
+            s = gk * kp + gn;
+            scales = (k * kp) >> 2;
+        }
+        let code = i32::from((words[(s >> 2) as usize] >> ((s & 3) * 8)) as u8 as i8);
+        let blk = s >> 5;
+        let pair = words[(scales + (blk >> 1)) as usize];
+        let scale = half::f16::from_bits((pair >> (16 * (blk & 1))) as u16).to_f32();
+        code as f32 * scale
+    }
+
+    #[test]
+    fn the_tile_loader_reads_the_weight_in_both_layouts() {
+        // A weight W[K, N] read plain is element (gk, gn) = W[gk][gn]; read
+        // transposed for the input gradient (k = N, n = K) it is
+        // (gk, gn) = W[gn][gk]. Both must give the decoded weight, also with
+        // K and N off the grid of 32 and with scales spread over many blocks.
+        for (wk, wn) in [(64usize, 40usize), (33, 5), (100, 70), (7, 3), (1030, 131)] {
+            let w: Vec<f32> = (0..wk * wn)
+                .map(|i| ((i * 37 % 101) as f32 - 50.0) * 0.013 * (1.0 + (i / 32) as f32 * 0.1))
+                .collect();
+            let words = q8::quantize(&w, wk, wn).unwrap_or_else(|e| panic!("{e}"));
+            let seen = q8::dequantize(&words, wk, wn);
+            for i in 0..wk {
+                for j in 0..wn {
+                    let want = seen[i * wn + j];
+                    let plain = tile_load(&words, 0, (wk as u32, wn as u32), (i as u32, j as u32));
+                    assert_eq!(plain, want, "plain W[{i}][{j}] of {wk} x {wn}");
+                    let transposed =
+                        tile_load(&words, 1, (wn as u32, wk as u32), (j as u32, i as u32));
+                    assert_eq!(transposed, want, "transposed W[{i}][{j}] of {wk} x {wn}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn the_tile_loader_has_both_layouts() {
+        let src = tile_source().unwrap_or_else(|e| panic!("{e}"));
+        assert!(src.contains("if (mode == 1u) {"));
+        assert!(src.contains("s = gk * kp + gn;"), "the transposed index");
+        assert!(src.contains("s = gn * kp + gk;"), "the plain index");
+        assert!(src.contains("fn mmb_b_k_inner(mode: u32) -> bool { return mode == 0u; }"));
     }
 
     #[test]

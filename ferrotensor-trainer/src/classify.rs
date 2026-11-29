@@ -204,8 +204,8 @@ impl ClassifierTrainer {
     /// Every [`grad_accum`](Self::grad_accum) batches the accumulated
     /// gradients are clipped and applied.
     ///
-    /// Fails, before running anything, on a model with 8-bit base weights,
-    /// an empty batch or row, a label
+    /// Fails, before running anything, on an 8-bit weight among the
+    /// parameters to train, an empty batch or row, a label
     /// count that differs from the row count, or a label not below the
     /// number of classes.
     pub fn train_batch(
@@ -213,7 +213,7 @@ impl ClassifierTrainer {
         rows: &[&[u32]],
         labels: &[u32],
     ) -> Result<ClassifierStepStats, TrainError> {
-        crate::refuse_q8_base(&self.model)?;
+        crate::refuse_q8_trainable(self.lora_params.iter().chain(&self.head_params))?;
         let classes = self.head.classes();
         if labels.len() != rows.len() {
             return Err(TrainError(format!(
