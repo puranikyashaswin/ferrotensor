@@ -1278,6 +1278,7 @@ mod tests {
                 alpha: 1.0,
                 target_modules: vec!["q_proj".to_string()],
                 trained_modules: None,
+                pissa_base: None,
             }),
         };
         let out = dir.join("tiny.gguf");
@@ -1645,6 +1646,7 @@ mod tests {
                 alpha: 1.0,
                 target_modules: vec!["q_proj".to_string()],
                 trained_modules: None,
+                pissa_base: None,
             }),
         };
         let merged = dir.join("merged.gguf");

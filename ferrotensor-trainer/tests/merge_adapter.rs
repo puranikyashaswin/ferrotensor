@@ -31,6 +31,7 @@ fn metadata() -> LoraMetadata {
         alpha: ALPHA,
         target_modules: Vec::new(),
         trained_modules: None,
+        pissa_base: None,
     }
 }
 

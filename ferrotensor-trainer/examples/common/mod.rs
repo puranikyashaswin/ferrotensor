@@ -192,6 +192,7 @@ pub fn lora_metadata() -> LoraMetadata {
         alpha: c.alpha,
         target_modules: c.target_modules,
         trained_modules: None,
+        pissa_base: None,
     }
 }
 

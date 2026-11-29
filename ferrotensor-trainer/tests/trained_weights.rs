@@ -163,6 +163,7 @@ fn a_lora_save_keeps_its_tensors_and_metadata() {
         alpha: 8.0,
         target_modules: lora_config().target_modules,
         trained_modules: None,
+        pissa_base: None,
     };
     let path = dir.path().join("lora_adapters.safetensors");
     let named = t.model.named_lora_params();

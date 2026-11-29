@@ -39,6 +39,7 @@ fn lora_meta() -> LoraMetadata {
         alpha: 8.0,
         target_modules: TARGETS.iter().map(|t| t.to_string()).collect(),
         trained_modules: None,
+        pissa_base: None,
     }
 }
 

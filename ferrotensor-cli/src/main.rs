@@ -2266,6 +2266,7 @@ async fn train(mut args: TrainArgs) -> Result<TrainSummary> {
         alpha: lora_variants::stored_alpha(args.lora_alpha, args.lora_rank, args.rslora),
         target_modules: args.lora_targets.clone(),
         trained_modules: None,
+        pissa_base: None,
     };
     let mut memory = args.memory_report.map(|steps| {
         let json = is_root.then(|| args.out.join(memory_report::FILE_NAME));
@@ -3409,6 +3410,7 @@ mod tests {
             alpha: 16.0,
             target_modules: vec!["q_proj".into()],
             trained_modules: None,
+            pissa_base: None,
         }
     }
 

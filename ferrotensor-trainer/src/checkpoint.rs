@@ -53,6 +53,15 @@ pub struct LoraMetadata {
     /// `--train-modules` value (`all`, `attn`, `mlp`, ...). `None` for a LoRA
     /// adapter.
     pub trained_modules: Option<String>,
+    /// The file of residual base weights a PiSSA adapter was trained on
+    /// (`--lora-init pissa`), or `None` for any other adapter. The file holds
+    /// the targeted weights with the initial low-rank part taken out, so the
+    /// adapter only makes sense on those weights, not on the base model.
+    ///
+    /// The metadata of the file holds the bare file name; reading the adapter
+    /// with [`load_lora_checkpoint`] joins it with the directory of the
+    /// adapter, so a loaded value is a path that can be opened.
+    pub pissa_base: Option<PathBuf>,
 }
 
 impl LoraMetadata {
@@ -65,6 +74,7 @@ impl LoraMetadata {
             alpha: 0.0,
             target_modules: Vec::new(),
             trained_modules: Some(trained_modules.to_string()),
+            pissa_base: None,
         }
     }
 
@@ -81,6 +91,12 @@ impl LoraMetadata {
         ]);
         if let Some(modules) = &self.trained_modules {
             map.insert("trained_modules".to_string(), modules.clone());
+        }
+        if let Some(name) = self.pissa_base.as_deref().and_then(Path::file_name) {
+            map.insert(
+                "pissa_base".to_string(),
+                name.to_string_lossy().into_owned(),
+            );
         }
         map
     }
@@ -99,6 +115,10 @@ impl LoraMetadata {
                 .get("trained_modules")
                 .filter(|m| !m.is_empty())
                 .cloned(),
+            pissa_base: map
+                .get("pissa_base")
+                .filter(|m| !m.is_empty())
+                .map(PathBuf::from),
         })
     }
 }
@@ -176,7 +196,24 @@ pub fn load_lora_checkpoint<P: AsRef<Path>>(
         .map_err(|e| format!("cannot read adapter file {}: {e}", path.display()))?;
     let (_, header) = safetensors::tensor::SafeTensors::read_metadata(&data)
         .map_err(|e| format!("{} is not a safetensors file: {e}", path.display()))?;
-    let metadata = header.metadata().as_ref().and_then(LoraMetadata::from_map);
+    let mut metadata = header.metadata().as_ref().and_then(LoraMetadata::from_map);
+    if let Some(name) = metadata.as_mut().and_then(|m| m.pissa_base.as_mut()) {
+        // The metadata holds a bare file name next to the adapter. A name
+        // with a directory part would let an adapter file point anywhere.
+        let bare = name.components().count() == 1
+            && name
+                .components()
+                .all(|c| matches!(c, std::path::Component::Normal(_)));
+        if !bare {
+            return Err(format!(
+                "{}: pissa_base {} is not a bare file name next to the adapter",
+                path.display(),
+                name.display()
+            )
+            .into());
+        }
+        *name = path.with_file_name(&*name);
+    }
     let tensors = safetensors::tensor::SafeTensors::deserialize(&data)?;
 
     let mut result = HashMap::new();
@@ -780,6 +817,7 @@ mod tests {
             alpha: 16.0,
             target_modules: vec!["q_proj".into(), "v_proj".into()],
             trained_modules: None,
+            pissa_base: None,
         };
         let map = lora.to_map();
         assert_eq!(map["format"], "ferrotensor-lora");
@@ -800,6 +838,51 @@ mod tests {
             ("target_modules".to_string(), "q_proj".to_string()),
         ]);
         assert_eq!(LoraMetadata::from_map(&old).unwrap().trained_modules, None);
+    }
+
+    /// Writes a one-tensor adapter file whose metadata is `map`.
+    fn write_adapter_file(path: &Path, map: HashMap<String, String>) {
+        let bytes = [0u8; 4];
+        let view =
+            safetensors::tensor::TensorView::new(safetensors::Dtype::F32, vec![1], &bytes).unwrap();
+        let tensors = HashMap::from([("x".to_string(), view)]);
+        let data = safetensors::tensor::serialize(tensors, &Some(map)).unwrap();
+        std::fs::write(path, data).unwrap();
+    }
+
+    #[test]
+    fn the_pissa_base_is_saved_as_a_file_name_and_read_back_next_to_the_adapter() {
+        let dir =
+            std::env::temp_dir().join(format!("ferrotensor-pissa-meta-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let meta = LoraMetadata {
+            rank: 2,
+            alpha: 4.0,
+            target_modules: vec!["q_proj".into()],
+            trained_modules: None,
+            pissa_base: Some(dir.join("a.safetensors.pissa_base.safetensors")),
+        };
+        let map = meta.to_map();
+        assert_eq!(map["pissa_base"], "a.safetensors.pissa_base.safetensors");
+        let adapter = dir.join("a.safetensors");
+        write_adapter_file(&adapter, map);
+        let loaded = load_lora_checkpoint(&adapter).unwrap();
+        assert_eq!(loaded.metadata, Some(meta));
+
+        // A name with a directory part is refused instead of followed.
+        for bad in [
+            "../other.safetensors",
+            "sub/other.safetensors",
+            "/etc/other",
+            "..",
+        ] {
+            let mut map = loaded.metadata.as_ref().unwrap().to_map();
+            map.insert("pissa_base".to_string(), bad.to_string());
+            write_adapter_file(&adapter, map);
+            let e = load_lora_checkpoint(&adapter).unwrap_err().to_string();
+            assert!(e.contains("bare file name"), "{bad}: {e}");
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
