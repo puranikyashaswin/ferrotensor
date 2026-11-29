@@ -58,14 +58,31 @@ pub(super) fn split_of(k: u32, requested: u32) -> Split {
     Split { splits, rows }
 }
 
+/// Whether the router may split K of a decode product by itself.
+// Off: on an NVIDIA A10G (29 Nov 2026) the split was slower than the single
+// pass at decode in all 8 cells of the model and context grid (see the
+// CHANGELOG). The kernel stays for the forced path,
+// `MatmulPath::DecodeMatvecSplit`, for benchmarks and later tuning.
+const AUTO_SPLIT: bool = false;
+
 /// The split the router gives a decode product of `[K, N]` on a device whose
 /// fill target is `target` workgroups, or `None` for the single pass.
+// The single pass is the only automatic choice while AUTO_SPLIT is off.
+pub(super) fn auto_split(k: u32, n: u32, target: u32) -> Option<Split> {
+    if AUTO_SPLIT {
+        fill_split(k, n, target)
+    } else {
+        None
+    }
+}
+
+/// The split that fills a device whose fill target is `target` workgroups.
 // A grid of N / 16 workgroups that reaches the target keeps the single pass.
 // Below it K is split until the grid does, but never into ranges of fewer
 // than 4 steps of SPLIT_ROWS (see `split_count`). The target is the one the
 // small-M kernel uses: 160 on a discrete GPU, two workgroups per streaming
 // multiprocessor of an A10G. It is not tuned for this kernel.
-pub(super) fn auto_split(k: u32, n: u32, target: u32) -> Option<Split> {
+fn fill_split(k: u32, n: u32, target: u32) -> Option<Split> {
     let wanted = split_count(n.div_ceil(COLS), k, SPLIT_ROWS, target);
     let split = split_of(k, wanted);
     (split.splits > 1).then_some(split)
@@ -322,7 +339,7 @@ impl ComputeEngine {
 
     /// Records a decode product the way the router does: through the split
     /// kernels when [`auto_split`] asks for a split and this device built
-    /// them, else through the single pass.
+    /// them, else through the single pass (always, while `AUTO_SPLIT` is off).
     // The caller checks `routes` and `decode_matvec_fits`, and that
     // `subgroup` is `decode_matvec_subgroup_size`.
     pub(super) fn matvec_decode_routed(
@@ -439,8 +456,8 @@ fn compile_split(ctx: &WgpuContext, immediates: bool, key: Key) -> Result<Kernel
 #[allow(clippy::panic)]
 mod tests {
     use super::{
-        auto_split, routes, source, split_of, split_source, Split, MAX_SPLITS, MAX_WORKGROUP_BYTES,
-        MIN_DIM, THREADS,
+        auto_split, fill_split, routes, source, split_of, split_source, Split, MAX_SPLITS,
+        MAX_WORKGROUP_BYTES, MIN_DIM, THREADS,
     };
     use crate::DType;
 
@@ -642,9 +659,9 @@ mod tests {
     }
 
     #[test]
-    fn router_splits_narrow_products_and_keeps_wide_ones() {
-        // A discrete GPU: 160 workgroups. Every narrow shape of SmolLM2-135M,
-        // 360M and 1.7B, Qwen2.5-0.5B and Llama-3.2-1B, as (K, N, splits, rows).
+    fn fill_heuristic_splits_narrow_products_and_keeps_wide_ones() {
+        // The fill heuristic behind AUTO_SPLIT, which is off. A discrete GPU:
+        // 160 workgroups. Every narrow shape of SmolLM2-135M, 360M and 1.7B, Qwen2.5-0.5B and Llama-3.2-1B, as (K, N, splits, rows).
         let discrete = 160;
         for (k, n, splits, rows) in [
             (576, 576, 5, 128),
@@ -662,7 +679,7 @@ mod tests {
             (2048, 512, 5, 416),
         ] {
             assert_eq!(
-                auto_split(k, n, discrete),
+                fill_split(k, n, discrete),
                 Some(Split { splits, rows }),
                 "{k} x {n}"
             );
@@ -671,7 +688,7 @@ mod tests {
         }
         // N = 192 splits; the wide products and the vocabulary projections
         // already fill the GPU and keep the single pass.
-        assert!(auto_split(576, 192, discrete).is_some());
+        assert!(fill_split(576, 192, discrete).is_some());
         for (k, n) in [
             (960, 2560),
             (2048, 8192),
@@ -681,28 +698,59 @@ mod tests {
             (2048, 128_256),
             (896, 151_936),
         ] {
-            assert_eq!(auto_split(k, n, discrete), None, "{k} x {n}");
+            assert_eq!(fill_split(k, n, discrete), None, "{k} x {n}");
         }
         // A CPU adapter (target 8) never splits a routed shape; an integrated
         // GPU (target 48) splits fewer.
-        assert_eq!(auto_split(576, 192, 8), None);
-        assert_eq!(auto_split(576, 576, 8), None);
+        assert_eq!(fill_split(576, 192, 8), None);
+        assert_eq!(fill_split(576, 576, 8), None);
         assert_eq!(
-            auto_split(576, 576, 48),
+            fill_split(576, 576, 48),
             Some(Split {
                 splits: 2,
                 rows: 288
             })
         );
-        assert_eq!(auto_split(960, 960, 48), None);
+        assert_eq!(fill_split(960, 960, 48), None);
         // Few rows keep ranges of at least 4 steps of 16: K = 128 gives 2.
         assert_eq!(
-            auto_split(MIN_DIM, MIN_DIM, discrete),
+            fill_split(MIN_DIM, MIN_DIM, discrete),
             Some(Split {
                 splits: 2,
                 rows: 64
             })
         );
+    }
+
+    #[test]
+    fn router_never_splits_by_itself() {
+        // The shapes the fill heuristic splits at 160 workgroups still take
+        // the single pass, on a discrete GPU, an integrated GPU and a CPU.
+        for (k, n) in [
+            (576, 576),
+            (576, 192),
+            (576, 1536),
+            (1536, 576),
+            (960, 960),
+            (960, 320),
+            (2560, 960),
+            (2048, 2048),
+            (8192, 2048),
+            (896, 896),
+            (896, 128),
+            (4864, 896),
+            (2048, 512),
+            (MIN_DIM, MIN_DIM),
+        ] {
+            assert!(fill_split(k, n, 160).is_some(), "{k} x {n}");
+            for target in [8, 48, 160] {
+                assert_eq!(auto_split(k, n, target), None, "{k} x {n} at {target}");
+            }
+        }
+        // The wide products and the vocabulary projections were never split.
+        for (k, n) in [(960, 2560), (2048, 8192), (576, 49152), (896, 151_936)] {
+            assert_eq!(auto_split(k, n, 160), None, "{k} x {n}");
+        }
     }
 
     #[test]
