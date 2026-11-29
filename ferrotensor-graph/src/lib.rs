@@ -5,7 +5,7 @@
 
 use crate::family::Act;
 use ferrotensor_autograd::{adapters_enabled, Tensor};
-use ferrotensor_backend::{ComputeEngine, DType, RopeFreqs, UnifiedTensor, WgpuContext};
+use ferrotensor_backend::{ComputeEngine, DType, Epilogue, RopeFreqs, UnifiedTensor, WgpuContext};
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -158,6 +158,56 @@ impl Linear {
         }
 
         out
+    }
+
+    /// Whether [`accumulate_decode`](Self::accumulate_decode) gives this layer's
+    /// output: an f32 or f16 weight, no bias and no f16 training copy, and an
+    /// f32 adapter when one is applied (see [`without_adapters`](ferrotensor_autograd::without_adapters)).
+    pub(crate) fn can_accumulate(&self) -> bool {
+        let adapter_fits = self
+            .lora
+            .as_ref()
+            .filter(|_| adapters_enabled())
+            .is_none_or(|lora| {
+                lora.rank > 0
+                    && lora.a.data.dtype == DType::FP32
+                    && lora.b.data.dtype == DType::FP32
+            });
+        self.bias.is_none()
+            && self.half.is_none()
+            && matches!(self.weight.data.dtype, DType::FP32 | DType::FP16)
+            && adapter_fits
+    }
+
+    /// Adds the output of this layer for the one row `x` (`[1, .., in]`) to
+    /// `out` (`[1, .., out]`) in place, with no tensor of the projection and no
+    /// gradient: the matrix-vector product accumulates into `out`, and the
+    /// adapter's delta follows into the same buffer. `out` must not be a buffer
+    /// that `x` was computed from or still reads, and the layer must pass
+    /// [`can_accumulate`](Self::can_accumulate).
+    ///
+    /// The base product is added to `out` as [`Tensor::add`] would add the
+    /// separate product, bit for bit. With an adapter the order is
+    /// `(out + x @ W) + delta` where the layer alone gives `out + (x @ W +
+    /// delta)`, so the two can differ by one f32 rounding.
+    pub(crate) fn accumulate_decode(
+        &self,
+        engine: &ComputeEngine,
+        x: &Tensor,
+        out: &UnifiedTensor,
+    ) {
+        let ctx = &x.ctx;
+        let inputs = x.data.shape.last().copied().unwrap_or(0);
+        let outputs = self.weight.data.shape[1];
+        let x2 = x.data.reshaped(&[1, inputs]);
+        let out2 = out.reshaped(&[1, outputs]);
+        engine.matmul_into(ctx, &x2, &self.weight.data, &out2, Epilogue::ACCUMULATE);
+        if let Some(lora) = self.lora.as_ref().filter(|_| adapters_enabled()) {
+            let xa = UnifiedTensor::empty(ctx, &[1, lora.rank]);
+            let scale = fused_decode::lora_scale(lora.alpha, lora.rank);
+            engine.matmul_into(ctx, &x2, &lora.a.data, &xa, Epilogue::scaled(scale));
+            engine.matmul_into(ctx, &xa, &lora.b.data, &out2, Epilogue::ACCUMULATE);
+        }
     }
 
     /// A layer without bias or LoRA.
@@ -472,10 +522,8 @@ impl Attention {
         if let Some(c) = cache {
             // Decoding with frozen weights: one matvec for q, k and v, and the
             // split folded into the rotation.
-            if let Some(group) = self.decode_group_for(x) {
-                if let Some([q, k, v]) = self.decode_qkv(engine, &group, x, pos) {
-                    return self.attend_cached(engine, x, [&q, &k, &v], (pos, c, mask));
-                }
+            if let Some(attended) = self.decode_attention(engine, x, pos, (c, mask)) {
+                return self.o_proj.forward(engine, &attended);
             }
         }
         // A layer whose weights moved into a fused group gets them back here.
@@ -537,12 +585,43 @@ impl Attention {
     }
 
     /// Attention of the rotated `q` and the new `k` and `v` (`[batch, seq,
-    /// width]`) against the KV cache, after writing `k` and `v` at `pos`.
+    /// width]`) against the KV cache, after writing `k` and `v` at `pos`, and
+    /// the output projection of the result.
     fn attend_cached(
         &self,
         engine: &ComputeEngine,
         x: &Tensor,
         [q, k, v]: [&UnifiedTensor; 3],
+        (pos, c, mask): (usize, &KVCacheLayer, Option<&UnifiedTensor>),
+    ) -> Tensor {
+        let attended = self.attend_written(engine, x, [q, k, v], (pos, c, mask));
+        self.o_proj.forward(engine, &attended)
+    }
+
+    /// [`attend_cached`](Self::attend_cached) up to the output projection: the
+    /// attention output `[batch, seq, n_heads * head_dim]`, as a tensor that
+    /// carries no gradient.
+    fn attend_written(
+        &self,
+        engine: &ComputeEngine,
+        x: &Tensor,
+        [q, k, v]: [&UnifiedTensor; 3],
+        (pos, c, mask): (usize, &KVCacheLayer, Option<&UnifiedTensor>),
+    ) -> Tensor {
+        // Write the new keys/values at `pos` (cache is `[1, max_seq, kv * head_dim]`).
+        let width = self.num_kv_heads * self.head_dim;
+        write_cache_rows(engine, &x.ctx, (k, &c.key), pos * width);
+        write_cache_rows(engine, &x.ctx, (v, &c.value), pos * width);
+        self.attend_rows(engine, x, q, (pos, c, mask))
+    }
+
+    /// Attention of the rotated `q` against the cache, whose rows up to the
+    /// last of `q` are already written.
+    fn attend_rows(
+        &self,
+        engine: &ComputeEngine,
+        x: &Tensor,
+        q: &UnifiedTensor,
         (pos, c, mask): (usize, &KVCacheLayer, Option<&UnifiedTensor>),
     ) -> Tensor {
         let batch = q.shape[0];
@@ -558,11 +637,6 @@ impl Attention {
         )
         .with_window(self.window.unwrap_or(0));
 
-        // Write the new keys/values at `pos` (cache is `[1, max_seq, kv * head_dim]`).
-        let width = self.num_kv_heads * self.head_dim;
-        write_cache_rows(engine, &x.ctx, (k, &c.key), pos * width);
-        write_cache_rows(engine, &x.ctx, (v, &c.value), pos * width);
-
         let cache_shape = &c.key.shape;
         let kv_shape = [
             cache_shape[0],
@@ -577,8 +651,64 @@ impl Attention {
         // hides the cache slots that have not been written yet.
         let attn_out_4d = gqa.forward_at(&q_4d, &c_k_4d, &c_v_4d, mask, pos, &x.ctx, engine);
         let attn_out = attn_out_4d.reshaped(&[batch, seq_len, self.n_heads * self.head_dim]);
-        let attn_tensor = Tensor::frozen(x.ctx.clone(), attn_out);
-        self.o_proj.forward(engine, &attn_tensor)
+        Tensor::frozen(x.ctx.clone(), attn_out)
+    }
+
+    /// The attention output of `x` (see [`attend_written`](Self::attend_written))
+    /// through the fused decode group, or `None` when the layer has no group
+    /// that can serve `x` or the split kernel refuses it. Nothing has been
+    /// written to the cache then. When the layer's key and value fold is on
+    /// and the cache is f32 or f16 of shape `[1, positions, kv_width]`, the
+    /// split kernel writes the cache and no copy or packing runs.
+    pub(crate) fn decode_attention(
+        &self,
+        engine: &ComputeEngine,
+        x: &Tensor,
+        pos: usize,
+        (c, mask): (&KVCacheLayer, Option<&UnifiedTensor>),
+    ) -> Option<Tensor> {
+        let group = self.decode_group_for(x)?;
+        if self.fused.decode.kv_fold() {
+            // The split kernel writes the keys and values into the cache. A
+            // cache or device it cannot write falls through to the old write.
+            if let Some(q) = self.decode_qkv_cached(engine, &group, x, pos, (&c.key, &c.value)) {
+                return Some(self.attend_rows(engine, x, &q, (pos, c, mask)));
+            }
+        }
+        let [q, k, v] = self.decode_qkv(engine, &group, x, pos)?;
+        Some(self.attend_written(engine, x, [&q, &k, &v], (pos, c, mask)))
+    }
+
+    /// `residual + attention(normed)`, where `normed` is the normalized
+    /// `residual` and the layer's input.
+    ///
+    /// With `in_place` the output projection of a decode step adds its product
+    /// into the buffer of `residual` and the result is `residual` itself: no
+    /// tensor of the projection and no add. The caller promises that nothing
+    /// else uses `residual` afterwards and that no gradient is recorded. The
+    /// fold runs only for one token against a cache, through the fused decode
+    /// group, with an output projection [`Linear::can_accumulate`] accepts;
+    /// otherwise this is the plain projection followed by [`Tensor::add`].
+    pub(crate) fn forward_residual(
+        &self,
+        engine: &ComputeEngine,
+        (normed, residual): (&Tensor, &Tensor),
+        (pos, cache, mask): (usize, Option<&KVCacheLayer>, Option<&UnifiedTensor>),
+        dropout_seed: Option<u64>,
+        in_place: bool,
+    ) -> Tensor {
+        if let (true, Some(c)) = (in_place, cache) {
+            let one_token = matches!(normed.data.shape.as_slice(), [1, 1, _]);
+            if one_token && self.fused.decode.residual_fold() && self.o_proj.can_accumulate() {
+                if let Some(attended) = self.decode_attention(engine, normed, pos, (c, mask)) {
+                    self.o_proj
+                        .accumulate_decode(engine, &attended, &residual.data);
+                    return residual.clone();
+                }
+            }
+        }
+        let out = self.forward_with_dropout(engine, normed, pos, cache, mask, dropout_seed);
+        Tensor::add(residual, &out, engine)
     }
 
     /// Trainable tensors (weights, then any LoRA adapters).

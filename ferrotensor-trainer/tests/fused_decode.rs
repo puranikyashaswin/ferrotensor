@@ -21,10 +21,10 @@ mod common;
 use common::*;
 use ferrotensor_autograd::no_grad;
 use ferrotensor_backend::memory::wgpu_buffer_size;
-use ferrotensor_backend::{DType, MemoryCategory};
+use ferrotensor_backend::{DType, MemoryCategory, UnifiedTensor};
 use ferrotensor_graph::lfm::{Lfm2LayerOp, Lfm2Model};
 use ferrotensor_graph::model_builder::{Lfm2ModelBuilder, LoRaConfig};
-use ferrotensor_graph::KvCacheDtype;
+use ferrotensor_graph::{KVCache, KvCacheDtype};
 use ferrotensor_loader::{ModelLoader, WeightsContext};
 use std::path::Path;
 
@@ -201,6 +201,17 @@ fn decode(
     forced: Option<&[u32]>,
     kv_f16: bool,
 ) -> Run {
+    decode_kept(gpu, model, prompt, forced, kv_f16).0
+}
+
+/// [`decode`] that also returns the KV cache it filled.
+fn decode_kept(
+    gpu: &Gpu,
+    model: &Lfm2Model,
+    prompt: &[u32],
+    forced: Option<&[u32]>,
+    kv_f16: bool,
+) -> (Run, KVCache) {
     no_grad(|| {
         let max_seq = prompt.len() + STEPS;
         let mut cache = if kv_f16 {
@@ -230,7 +241,7 @@ fn decode(
             run.step_dispatches = gpu.ctx.gpu_counters().since(&before).dispatches;
             logits = last_row(gpu, &out);
         }
-        run
+        (run, cache.expect("the cache was made above"))
     })
 }
 
@@ -596,4 +607,296 @@ fn eight_bit_weights_stay_separate_and_decode_alike() {
         let diff = max_abs_diff(r, f);
         assert!(diff <= TOL, "step {step}: logits differ by {diff}");
     }
+}
+
+// The folds of the fused decode path: the residual add into the matvec
+// epilogue of the output projections, and the KV cache write in the split
+// kernel. The references are the same fused model with the folds off.
+
+/// Runs the prefill and [`STEPS`] decode steps with the folds `(residual,
+/// kv)`, choosing the tokens `forced` names when given.
+fn decode_folds(
+    gpu: &Gpu,
+    model: &Lfm2Model,
+    folds: (bool, bool),
+    forced: Option<&[u32]>,
+    kv_f16: bool,
+) -> (Run, KVCache) {
+    model.set_decode_folds(folds.0, folds.1);
+    let prompt = &pattern_sequence()[..8];
+    decode_kept(gpu, model, prompt, forced, kv_f16)
+}
+
+/// The raw words of `t` as `u32`: the bit patterns of f32 values, or the
+/// packed words of an f16 tensor.
+fn words(gpu: &Gpu, t: &UnifiedTensor) -> Vec<u32> {
+    pollster::block_on(t.to_vec(&gpu.ctx))
+        .expect("GPU readback")
+        .iter()
+        .map(|v| v.to_bits())
+        .collect()
+}
+
+fn fused_model(gpu: &Gpu, tag: &str, setup: &Setup) -> (TempDir, Lfm2Model) {
+    let dir = TempDir::new(tag);
+    write_checkpoint(dir.path(), setup.kind);
+    let mut model = build(gpu, dir.path(), setup);
+    let groups = model.enable_fused_decode(&gpu.engine).expect("fuse");
+    assert_eq!(groups, (LAYERS, LAYERS), "{tag}: every layer fuses");
+    (dir, model)
+}
+
+/// The decode with both folds gives the tokens and the logits of the decode
+/// with both off.
+fn check_folds(tag: &str, setup: &Setup) {
+    let gpu = gpu();
+    let (_dir, model) = fused_model(&gpu, tag, setup);
+    let tol = if setup.kv_f16 { TOL_F16_KV } else { TOL };
+    let (reference, _) = decode_folds(&gpu, &model, (false, false), None, setup.kv_f16);
+    let (folded, _) = decode_folds(
+        &gpu,
+        &model,
+        (true, true),
+        Some(&reference.tokens),
+        setup.kv_f16,
+    );
+    for (step, (r, f)) in reference.logits.iter().zip(&folded.logits).enumerate() {
+        let diff = max_abs_diff(r, f);
+        assert!(diff <= tol, "{tag}: step {step}: logits differ by {diff}");
+    }
+    let (free, _) = decode_folds(&gpu, &model, (true, true), None, setup.kv_f16);
+    let steps = free
+        .tokens
+        .iter()
+        .zip(&reference.tokens)
+        .zip(&reference.margins);
+    for (step, ((chose, wanted), margin)) in steps.enumerate() {
+        if chose != wanted {
+            assert!(
+                *margin < 2.0 * tol,
+                "{tag}: step {step} chose {chose} instead of {wanted} with a margin of {margin}"
+            );
+            break;
+        }
+    }
+}
+
+#[test]
+#[ignore = "needs a GPU"]
+fn the_folds_keep_the_tokens_and_logits_of_f32_weights() {
+    check_folds(
+        "fold_f32",
+        &Setup {
+            kind: Kind::Llama,
+            f16_weights: false,
+            lora: &[],
+            kv_f16: false,
+        },
+    );
+}
+
+#[test]
+#[ignore = "needs a GPU"]
+fn the_folds_keep_the_tokens_and_logits_of_f16_weights_and_an_f16_cache() {
+    check_folds(
+        "fold_f16_kv",
+        &Setup {
+            kind: Kind::Llama,
+            f16_weights: true,
+            lora: &[],
+            kv_f16: true,
+        },
+    );
+}
+
+/// The adapter delta of `o_proj` and `down_proj` is added into the residual
+/// after the base product, which sums in another order than the unfused
+/// path: the tolerance of the other LoRA tests covers it.
+#[test]
+#[ignore = "needs a GPU"]
+fn the_folds_keep_the_logits_with_lora_on_the_output_projections() {
+    for (tag, f16_weights, kv_f16) in [
+        ("fold_lora_f32", false, false),
+        ("fold_lora_f16_kv", true, true),
+    ] {
+        check_folds(
+            tag,
+            &Setup {
+                kind: Kind::Llama,
+                f16_weights,
+                lora: ALL_LORA,
+                kv_f16,
+            },
+        );
+    }
+}
+
+#[test]
+#[ignore = "needs a GPU"]
+fn the_folds_keep_the_logits_with_qwen2_biases() {
+    for (tag, f16_weights, kv_f16) in [
+        ("fold_qwen2_f32", false, false),
+        ("fold_qwen2_f16_kv", true, true),
+    ] {
+        check_folds(
+            tag,
+            &Setup {
+                kind: Kind::Qwen2,
+                f16_weights,
+                lora: ATTENTION_LORA,
+                kv_f16,
+            },
+        );
+    }
+}
+
+/// With the residual fold the same in both runs, the cache that the split
+/// kernel writes holds the bytes that the split followed by the copy or the
+/// f16 packing writes, bit for bit, in every layer.
+#[test]
+#[ignore = "needs a GPU"]
+fn the_split_kernel_writes_the_bytes_of_the_separate_cache_write() {
+    for (kind, kv_f16) in [
+        (Kind::Llama, false),
+        (Kind::Llama, true),
+        (Kind::Qwen2, false),
+        (Kind::Qwen2, true),
+    ] {
+        let tag = format!(
+            "fold_cache_{}_{}",
+            if kind == Kind::Llama {
+                "llama"
+            } else {
+                "qwen2"
+            },
+            if kv_f16 { "f16" } else { "f32" }
+        );
+        let gpu = gpu();
+        let (_dir, model) = fused_model(
+            &gpu,
+            &tag,
+            &Setup {
+                kind,
+                f16_weights: false,
+                lora: &[],
+                kv_f16,
+            },
+        );
+        let (old, old_cache) = decode_folds(&gpu, &model, (true, false), None, kv_f16);
+        let (new, new_cache) = decode_folds(&gpu, &model, (true, true), Some(&old.tokens), kv_f16);
+        assert_eq!(new.tokens, old.tokens, "{tag}: forced tokens");
+        let wanted = if kv_f16 { DType::FP16 } else { DType::FP32 };
+        for (layer, (a, b)) in old_cache.layers.iter().zip(&new_cache.layers).enumerate() {
+            // A device without the f16 kernels keeps an f32 cache; the
+            // bytes still have to match.
+            assert_eq!(a.key.dtype, b.key.dtype, "{tag}: layer {layer} dtype");
+            if kv_f16 && a.key.dtype != wanted {
+                eprintln!("{tag}: this device keeps the f16 cache in f32");
+            }
+            assert_eq!(
+                words(&gpu, &a.key),
+                words(&gpu, &b.key),
+                "{tag}: layer {layer} keys"
+            );
+            assert_eq!(
+                words(&gpu, &a.value),
+                words(&gpu, &b.value),
+                "{tag}: layer {layer} values"
+            );
+        }
+    }
+}
+
+/// Dispatches of the last decode step with the folds `folds`, and the type
+/// of the cache.
+fn folded_dispatches(
+    gpu: &Gpu,
+    model: &Lfm2Model,
+    folds: (bool, bool),
+    kv_f16: bool,
+) -> (u64, DType) {
+    model.set_decode_folds(folds.0, folds.1);
+    let (run, cache) = decode_kept(gpu, model, &pattern_sequence()[..4], None, kv_f16);
+    (run.step_dispatches, cache.layers[0].key.dtype)
+}
+
+#[test]
+#[ignore = "needs a GPU"]
+fn the_folds_remove_the_adds_and_the_cache_packing_dispatches() {
+    let layers = LAYERS as u64;
+    for kv_f16 in [false, true] {
+        let gpu = gpu();
+        let (_dir, model) = fused_model(
+            &gpu,
+            "fold_dispatches",
+            &Setup {
+                kind: Kind::Llama,
+                f16_weights: false,
+                lora: &[],
+                kv_f16,
+            },
+        );
+        let (base, dtype) = folded_dispatches(&gpu, &model, (false, false), kv_f16);
+        let (residual, _) = folded_dispatches(&gpu, &model, (true, false), kv_f16);
+        let (kv_only, _) = folded_dispatches(&gpu, &model, (false, true), kv_f16);
+        let (both, _) = folded_dispatches(&gpu, &model, (true, true), kv_f16);
+        // The residual fold removes the two adds of each layer. The cache
+        // fold removes the two packing dispatches of an f16 cache and, for
+        // an f32 cache, a copy, which is not a dispatch.
+        let packing = if dtype == DType::FP16 { 2 * layers } else { 0 };
+        assert_eq!(base - residual, 2 * layers, "residual fold");
+        assert_eq!(base - kv_only, packing, "cache fold");
+        assert_eq!(base - both, 2 * layers + packing, "both folds");
+        // 9 per layer plus the embedding-side and head dispatches.
+        eprintln!(
+            "cache {dtype:?}: {base} dispatches per decode step, {both} with both folds ({layers} layers)"
+        );
+    }
+}
+
+/// A pass that carries a gradient, and a pass without a cache (the training
+/// forward), never fold the residual: the logits are those of the separate
+/// adds, bit for bit, and the dispatches are the same.
+#[test]
+#[ignore = "needs a GPU"]
+fn a_gradient_pass_and_a_training_forward_keep_the_adds() {
+    let gpu = gpu();
+    let (_dir, model) = fused_model(
+        &gpu,
+        "fold_gradient",
+        &Setup {
+            kind: Kind::Llama,
+            f16_weights: false,
+            lora: ATTENTION_LORA,
+            kv_f16: false,
+        },
+    );
+    let seq = pattern_sequence();
+    let run = |residual: bool| {
+        model.set_decode_folds(residual, false);
+        // Outside `no_grad`: the adapters train, so the pass records a graph.
+        let mut cache = model.new_kv_cache(seq.len());
+        let prefill = model.forward(&gpu.engine, &seq[..4], 0, cache.as_mut(), None);
+        let mut logits = host(&gpu, &prefill);
+        gpu.ctx.synchronize();
+        let before = gpu.ctx.gpu_counters();
+        let step = model.forward(&gpu.engine, &seq[4..5], 4, cache.as_mut(), None);
+        let dispatches = gpu.ctx.gpu_counters().since(&before).dispatches;
+        logits.extend(host(&gpu, &step));
+        let training = host(&gpu, &model.forward(&gpu.engine, &seq, 0, None, None));
+        (logits, dispatches, training)
+    };
+    let (off_logits, off_dispatches, off_training) = run(false);
+    let (on_logits, on_dispatches, on_training) = run(true);
+    assert_eq!(
+        on_dispatches, off_dispatches,
+        "dispatches of a gradient pass"
+    );
+    let bits = |v: &[f32]| v.iter().map(|x| x.to_bits()).collect::<Vec<u32>>();
+    assert_eq!(
+        bits(&on_logits),
+        bits(&off_logits),
+        "cached pass with a gradient"
+    );
+    assert_eq!(bits(&on_training), bits(&off_training), "training forward");
 }
