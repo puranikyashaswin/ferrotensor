@@ -103,7 +103,8 @@ pub(crate) fn experimental_opt_in() -> bool {
 
 /// The optional features [`WgpuContext`] asks for when `adapter` has them:
 /// `f16` in shaders, immediates when they hold the largest kernel
-/// parameters (not on DX12), and cooperative matrices when
+/// parameters (not on DX12), subgroup operations on an adapter whose
+/// subgroups all have one size, and cooperative matrices when
 /// [`EXPERIMENTAL_ENV`] is `1`. None of them is required.
 pub fn optional_features(adapter: &wgpu::Adapter) -> wgpu::Features {
     let mut wanted = wgpu::Features::SHADER_F16;
@@ -113,6 +114,13 @@ pub fn optional_features(adapter: &wgpu::Adapter) -> wgpu::Features {
     let hlsl = adapter.get_info().backend == wgpu::Backend::Dx12;
     if !hlsl && adapter.limits().max_immediate_size >= crate::engine::IMMEDIATE_BYTES {
         wanted |= wgpu::Features::IMMEDIATES;
+    }
+    // Asking for subgroup operations changes how Vulkan builds every
+    // pipeline, and the decode matvec sizes its workgroup memory by the
+    // subgroup size, so they are asked for only when there is one size.
+    let info = adapter.get_info();
+    if info.subgroup_min_size == info.subgroup_max_size {
+        wanted |= wgpu::Features::SUBGROUP;
     }
     if experimental_opt_in() {
         wanted |= wgpu::Features::EXPERIMENTAL_COOPERATIVE_MATRIX;
