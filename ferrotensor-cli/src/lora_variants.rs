@@ -56,6 +56,55 @@ pub(crate) fn file_scale(alpha: f32, rank: usize) -> f32 {
     alpha / rank as f32
 }
 
+/// What is wrong with resuming an adapter of `saved_rank` and `saved_alpha`
+/// under the current flags, when only `--rslora` explains the difference.
+///
+/// A scale that differs for another reason (`--lora-alpha`, `--lora-rank`)
+/// gives `None`, and the caller only warns.
+pub(crate) fn resume_scale_error(
+    saved_alpha: f32,
+    saved_rank: usize,
+    alpha: f32,
+    rank: usize,
+    rslora: bool,
+) -> Option<String> {
+    let was = file_scale(saved_alpha, saved_rank);
+    let scale_of = |on: bool| file_scale(stored_alpha(alpha, rank, on), rank);
+    if same_scale(was, scale_of(rslora)) || !same_scale(was, scale_of(!rslora)) {
+        return None;
+    }
+    Some(if rslora {
+        "the adapter was trained without --rslora (scale alpha / rank); resume without --rslora"
+            .to_string()
+    } else {
+        "the adapter was trained with --rslora (scale alpha / sqrt(rank)); resume with --rslora"
+            .to_string()
+    })
+}
+
+/// Whether a resume under `requested` can continue a run that saved `saved`.
+///
+/// # Errors
+/// A message when the two ratios differ; no ratio means 1.
+pub(crate) fn check_resume_ratio(
+    saved: f32,
+    requested: Option<f32>,
+) -> std::result::Result<(), String> {
+    let now = requested.unwrap_or(1.0);
+    if same_scale(saved, now) {
+        Ok(())
+    } else {
+        Err(format!(
+            "the run used --lora-plus-ratio {saved}, this run asks for {now}; resume with --lora-plus-ratio {saved}"
+        ))
+    }
+}
+
+/// Whether two scales are equal up to f32 rounding.
+fn same_scale(a: f32, b: f32) -> bool {
+    (a - b).abs() <= 1e-5 * a.abs().max(b.abs())
+}
+
 #[cfg(test)]
 #[allow(clippy::expect_used)]
 mod tests {
@@ -112,5 +161,31 @@ mod tests {
         assert!(is_lora_b("model.layers.0.self_attn.q_proj.lora_B.weight"));
         assert!(!is_lora_b("model.layers.0.self_attn.q_proj.lora_A.weight"));
         assert!(!is_lora_b("model.layers.0.self_attn.q_proj.weight"));
+    }
+
+    #[test]
+    fn a_resume_names_the_rslora_flag_to_pass() {
+        // Saved without rsLoRA: alpha 16 at rank 8.
+        let without = resume_scale_error(16.0, 8, 16.0, 8, true).expect("mismatch");
+        assert!(without.contains("without --rslora"), "{without}");
+        // Saved with rsLoRA: alpha 16 * sqrt(8).
+        let stored = stored_alpha(16.0, 8, true);
+        let with = resume_scale_error(stored, 8, 16.0, 8, false).expect("mismatch");
+        assert!(with.contains("with --rslora"), "{with}");
+        assert!(resume_scale_error(stored, 8, 16.0, 8, true).is_none());
+        assert!(resume_scale_error(16.0, 8, 16.0, 8, false).is_none());
+        // A different alpha is not an rsLoRA question.
+        assert!(resume_scale_error(32.0, 8, 16.0, 8, false).is_none());
+    }
+
+    #[test]
+    fn a_resume_needs_the_ratio_of_the_run() {
+        assert!(check_resume_ratio(1.0, None).is_ok());
+        assert!(check_resume_ratio(1.0, Some(1.0)).is_ok());
+        assert!(check_resume_ratio(16.0, Some(16.0)).is_ok());
+        let err = check_resume_ratio(16.0, Some(8.0)).expect_err("differs");
+        assert!(err.contains("--lora-plus-ratio 16"), "{err}");
+        assert!(check_resume_ratio(16.0, None).is_err());
+        assert!(check_resume_ratio(1.0, Some(2.0)).is_err());
     }
 }

@@ -390,12 +390,12 @@ struct TrainArgs {
     lora_targets: Vec<String>,
     /// rsLoRA: scale the adapter by alpha / sqrt(rank) instead of alpha / rank.
     /// The adapter file stores alpha * sqrt(rank), so merge, export, eval and
-    /// generate apply the same scale; resume with the same flag.
+    /// generate apply the same scale; a resume must pass the same flag.
     #[arg(long)]
     rslora: bool,
     /// LoRA+: train each B matrix with this many times the learning rate of
     /// the A matrices. Default off (1). Steps one tensor at a time, not in one
-    /// flat update; resume with the same value.
+    /// flat update; a resume must pass the same value.
     #[arg(long, value_name = "RATIO")]
     lora_plus_ratio: Option<f32>,
     /// What to train: lora, or base weights by group (all, attn, mlp, norm,
@@ -1903,16 +1903,27 @@ async fn train(mut args: TrainArgs) -> Result<TrainSummary> {
         check_resume_file(file.metadata.as_ref(), &args.train_modules)
             .map_err(|e| format!("{}: {e}", resume.display()))?;
         if let Some(saved) = file.metadata.as_ref().filter(|m| m.rank > 0) {
-            let (was, now) = (
-                lora_variants::file_scale(saved.alpha, saved.rank),
-                lora_variants::file_scale(meta.alpha, meta.rank),
-            );
-            if lora_on && (was - now).abs() > 1e-5 * was.abs().max(now.abs()) {
-                eprintln!(
-                    "warning: {} was trained at scale {was}, this run uses {now} \
-                     (--lora-alpha, --lora-rank or --rslora differ)",
-                    resume.display()
+            if lora_on {
+                if let Some(message) = lora_variants::resume_scale_error(
+                    saved.alpha,
+                    saved.rank,
+                    args.lora_alpha,
+                    args.lora_rank,
+                    args.rslora,
+                ) {
+                    return Err(unmet(format!("{}: {message}", resume.display())));
+                }
+                let (was, now) = (
+                    lora_variants::file_scale(saved.alpha, saved.rank),
+                    lora_variants::file_scale(meta.alpha, meta.rank),
                 );
+                if (was - now).abs() > 1e-5 * was.abs().max(now.abs()) {
+                    eprintln!(
+                        "warning: {} was trained at scale {was}, this run uses {now} \
+                         (--lora-alpha or --lora-rank differ)",
+                        resume.display()
+                    );
+                }
             }
         }
         let n = restore_checkpoint(&base, &trainer.model, &file, resume)?;
@@ -1936,6 +1947,8 @@ async fn train(mut args: TrainArgs) -> Result<TrainSummary> {
                     )));
                 }
             }
+            lora_variants::check_resume_ratio(ckpt.training_state.lora_plus_ratio, args.lora_plus_ratio)
+                .map_err(|e| unmet(format!("{}: {e}", resume_state.display())))?;
             if let Some(mut opt) = ckpt.optimizer_state.clone() {
                 upgrade_optimizer_names(&mut opt, &named_params);
                 let _tag = base.ctx.memory().scope(MemoryCategory::OptimizerState);
@@ -2050,6 +2063,7 @@ async fn train(mut args: TrainArgs) -> Result<TrainSummary> {
             dataset_path: args.data.data.display().to_string(),
             seed: args.seed,
             q4_weights: q4_weights.clone(),
+            lora_plus_ratio: args.lora_plus_ratio.unwrap_or(1.0),
         };
         state.save(args.out.join("training_state.json"))?;
         TrainingCheckpoint {

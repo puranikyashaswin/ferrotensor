@@ -272,3 +272,71 @@ fn merge_adds_alpha_over_sqrt_rank_times_b_a_for_an_rslora_adapter() {
     // than the tolerance, and a scale of alpha / rank would be caught.
     assert!(largest_delta > 1e-3, "largest delta {largest_delta}");
 }
+
+#[test]
+#[ignore = "needs a GPU"]
+fn lora_plus_scales_four_b_matrices_per_layer_of_the_tiny_model() {
+    let model = model_dir("variants-count");
+    let out = common::TempDir::new("variants-count-out");
+    let result = run(
+        "train",
+        model.path(),
+        out.path(),
+        &["--lora-plus-ratio", "4"],
+    );
+    let stderr = text(&result.stderr);
+    assert!(result.status.success(), "stderr: {stderr}");
+    // The default targets are q, k, v and o, one B matrix each per layer.
+    let want = format!("lora+:  {} B matrices", 4 * common::LAYERS);
+    assert!(stderr.contains(&want), "want `{want}` in: {stderr}");
+}
+
+#[test]
+#[ignore = "needs a GPU"]
+fn a_resume_with_another_rslora_flag_or_ratio_exits_with_2() {
+    let model = model_dir("variants-resume");
+    let first = common::TempDir::new("variants-resume-first");
+    let trained = run(
+        "train",
+        model.path(),
+        first.path(),
+        &["--rslora", "--lora-plus-ratio", "4"],
+    );
+    assert!(
+        trained.status.success(),
+        "stderr: {}",
+        text(&trained.stderr)
+    );
+    let adapter = first.path().join("lora_adapters.safetensors");
+    let adapter = s(&adapter);
+
+    for (extra, mention) in [
+        (vec!["--lora-plus-ratio", "4"], "resume with --rslora"),
+        (vec!["--rslora"], "resume with --lora-plus-ratio 4"),
+        (
+            vec!["--rslora", "--lora-plus-ratio", "8"],
+            "resume with --lora-plus-ratio 4",
+        ),
+    ] {
+        let out = common::TempDir::new("variants-resume-out");
+        let mut args = vec!["--resume", adapter];
+        args.extend(extra.iter().copied());
+        let result = run("train", model.path(), out.path(), &args);
+        let stderr = text(&result.stderr);
+        assert_eq!(result.status.code(), Some(2), "{extra:?}: {stderr}");
+        assert!(
+            stderr.contains(mention),
+            "{extra:?} want `{mention}`: {stderr}"
+        );
+    }
+
+    // The same flags resume.
+    let out = common::TempDir::new("variants-resume-same");
+    let result = run(
+        "train",
+        model.path(),
+        out.path(),
+        &["--resume", adapter, "--rslora", "--lora-plus-ratio", "4"],
+    );
+    assert!(result.status.success(), "stderr: {}", text(&result.stderr));
+}
