@@ -370,6 +370,9 @@ struct TrainArgs {
     /// AdamW weight decay.
     #[arg(long, default_value_t = 0.0)]
     weight_decay: f32,
+    /// The optimizer; `pretrain` sets it, every other command uses AdamW.
+    #[arg(skip)]
+    optimizer: pretrain::OptimizerKind,
     /// LoRA rank.
     #[arg(long, default_value_t = 8)]
     lora_rank: usize,
@@ -1804,19 +1807,19 @@ async fn train(mut args: TrainArgs) -> Result<TrainSummary> {
             );
         }
     }
-    let mut optimizer = AdamW::new(base.engine.clone(), args.lr);
-    optimizer.weight_decay = args.weight_decay;
-    let scheduler = WarmupCosineScheduler::new(args.lr, args.lr * 0.1, warmup, total_steps);
-    let mut trainer = Trainer::new(
-        model,
-        Box::new(optimizer),
-        base.ctx.clone(),
+    let optimizer = pretrain::build_optimizer(
+        args.optimizer,
         base.engine.clone(),
-    )
-    .with_grad_accum_steps(micro_per_step)
-    .with_clip_grad_norm(args.grad_clip)
-    .with_lr_scheduler(Box::new(scheduler))
-    .with_deferred_loss_readback();
+        args.lr,
+        args.weight_decay,
+        &named_params,
+    )?;
+    let scheduler = WarmupCosineScheduler::new(args.lr, args.lr * 0.1, warmup, total_steps);
+    let mut trainer = Trainer::new(model, optimizer, base.ctx.clone(), base.engine.clone())
+        .with_grad_accum_steps(micro_per_step)
+        .with_clip_grad_norm(args.grad_clip)
+        .with_lr_scheduler(Box::new(scheduler))
+        .with_deferred_loss_readback();
     if let Some(tokens) = args.length_bucket {
         trainer = trainer.with_length_bucket(usize::try_from(tokens).unwrap_or(usize::MAX));
     }
@@ -1856,6 +1859,17 @@ async fn train(mut args: TrainArgs) -> Result<TrainSummary> {
                 args.data.seq_len,
                 &args.model.model.display().to_string(),
             )?;
+            if let Some(saved) = &ckpt.optimizer_state {
+                if saved.kind() != args.optimizer.state_kind() {
+                    return Err(unmet(format!(
+                        "{} holds the state of {}, and this run uses --optimizer {}; \
+                         pass the optimizer of the first run",
+                        resume_state.display(),
+                        saved.kind(),
+                        args.optimizer.state_kind()
+                    )));
+                }
+            }
             if let Some(mut opt) = ckpt.optimizer_state.clone() {
                 upgrade_optimizer_names(&mut opt, &named_params);
                 let _tag = base.ctx.memory().scope(MemoryCategory::OptimizerState);

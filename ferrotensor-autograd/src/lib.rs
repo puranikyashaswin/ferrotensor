@@ -25,6 +25,8 @@ mod fused;
 pub use fused::{
     AttentionGeometry, FusedAttentionNode, FusedGateUpNode, FusedLora, FusedProjections,
 };
+mod muon;
+pub use muon::{is_muon_param, muon_scale, Muon, MuonCheckpoint, MUON_MOMENTUM};
 
 thread_local! {
     static GRAD_ENABLED: Cell<bool> = const { Cell::new(true) };
@@ -2084,6 +2086,18 @@ pub struct AdamWCheckpoint {
 pub enum OptimizerCheckpoint {
     /// State of an [`AdamW`] optimizer.
     AdamW(AdamWCheckpoint),
+    /// State of a [`Muon`] optimizer.
+    Muon(MuonCheckpoint),
+}
+
+impl OptimizerCheckpoint {
+    /// The name of the optimizer that wrote the state: `"adamw"` or `"muon"`.
+    pub fn kind(&self) -> &'static str {
+        match self {
+            Self::AdamW(_) => "adamw",
+            Self::Muon(_) => "muon",
+        }
+    }
 }
 
 /// AdamW optimizer running its update as one GPU kernel per parameter.
@@ -2426,7 +2440,12 @@ impl Optimizer for AdamW {
         named_params: &HashMap<String, Tensor>,
         state: &OptimizerCheckpoint,
     ) -> Result<OptimizerLoad, String> {
-        let OptimizerCheckpoint::AdamW(state) = state;
+        let OptimizerCheckpoint::AdamW(state) = state else {
+            return Err(format!(
+                "the saved state is {}'s, and this run uses AdamW",
+                state.kind()
+            ));
+        };
         let shapes: HashMap<&str, &[usize]> = named_params
             .iter()
             .map(|(name, p)| (name.as_str(), p.data.shape.as_slice()))

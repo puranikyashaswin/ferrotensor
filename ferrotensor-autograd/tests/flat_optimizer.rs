@@ -267,6 +267,7 @@ fn flat_step_matches_per_tensor_steps_bit_for_bit() {
             .collect();
         match opt.save_state(&rig.ctx, &named).expect("state") {
             OptimizerCheckpoint::AdamW(state) => state,
+            OptimizerCheckpoint::Muon(_) => panic!("AdamW saved a Muon state"),
         }
     };
     let s_per = saved(&per_tensor, &opt_per);
@@ -320,7 +321,9 @@ fn flat_step_first_update_has_the_closed_form_values() {
         ("a".to_string(), p[0].clone()),
         ("b".to_string(), p[1].clone()),
     ]);
-    let OptimizerCheckpoint::AdamW(state) = opt.save_state(&rig.ctx, &named).expect("state");
+    let OptimizerCheckpoint::AdamW(state) = opt.save_state(&rig.ctx, &named).expect("state") else {
+        panic!("AdamW saved a Muon state");
+    };
     let tight = (1e-5, 1e-6);
     // beta2 = 0.999 is stored as an f32, so 1 - beta2 is off by about 1e-6
     // in relative terms and the second moment inherits that.
