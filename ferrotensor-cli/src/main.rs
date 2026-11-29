@@ -1824,42 +1824,43 @@ async fn train(mut args: TrainArgs) -> Result<TrainSummary> {
             );
         }
     }
-    let optimizer: Box<dyn ferrotensor_autograd::Optimizer> = if let Some(ratio) = args.lora_plus_ratio {
-        // LoRA+ gives the B matrices their own rate, which only AdamW does.
-        if args.optimizer != pretrain::OptimizerKind::Adamw {
-            return Err(unmet(format!(
-                "--lora-plus-ratio needs the adamw optimizer, not {}",
-                args.optimizer.state_kind()
-            )));
-        }
-        let b_params: Vec<_> = named_params
-            .iter()
-            .filter(|(name, _)| lora_variants::is_lora_b(name))
-            .map(|(_, t)| t.clone())
-            .collect();
-        if b_params.is_empty() {
-            return Err(unmet(
+    let optimizer: Box<dyn ferrotensor_autograd::Optimizer> =
+        if let Some(ratio) = args.lora_plus_ratio {
+            // LoRA+ gives the B matrices their own rate, which only AdamW does.
+            if args.optimizer != pretrain::OptimizerKind::Adamw {
+                return Err(unmet(format!(
+                    "--lora-plus-ratio needs the adamw optimizer, not {}",
+                    args.optimizer.state_kind()
+                )));
+            }
+            let b_params: Vec<_> = named_params
+                .iter()
+                .filter(|(name, _)| lora_variants::is_lora_b(name))
+                .map(|(_, t)| t.clone())
+                .collect();
+            if b_params.is_empty() {
+                return Err(unmet(
                 "--lora-plus-ratio is set, but no lora_B matrix is among the parameters that train \
                  (check --lora-targets)",
             ));
-        }
-        let mut adamw = ferrotensor_autograd::AdamW::new(base.engine.clone(), args.lr);
-        adamw.weight_decay = args.weight_decay;
-        adamw.set_lr_scale(&b_params, ratio).map_err(unmet)?;
-        eprintln!(
-            "lora+:  {} B matrices train at {ratio} x the learning rate",
-            b_params.len()
-        );
-        Box::new(adamw)
-    } else {
-        pretrain::build_optimizer(
-            args.optimizer,
-            base.engine.clone(),
-            args.lr,
-            args.weight_decay,
-            &named_params,
-        )?
-    };
+            }
+            let mut adamw = ferrotensor_autograd::AdamW::new(base.engine.clone(), args.lr);
+            adamw.weight_decay = args.weight_decay;
+            adamw.set_lr_scale(&b_params, ratio).map_err(unmet)?;
+            eprintln!(
+                "lora+:  {} B matrices train at {ratio} x the learning rate",
+                b_params.len()
+            );
+            Box::new(adamw)
+        } else {
+            pretrain::build_optimizer(
+                args.optimizer,
+                base.engine.clone(),
+                args.lr,
+                args.weight_decay,
+                &named_params,
+            )?
+        };
     if args.rslora {
         eprintln!(
             "rslora: scale alpha / sqrt(rank) = {} (stored alpha {})",
