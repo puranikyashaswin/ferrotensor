@@ -4,7 +4,7 @@ Ferrotensor trains, fine-tunes and runs language models on your own GPU. This is
 its command line, `ferrotensor-cli` (see the [main README](../README.md)): a GPU
 check (`info`), memory planning (`plan`), LoRA fine-tuning (`finetune`, `train`),
 evaluation (`eval`), sampling (`generate`, alias `infer`), conversation (`chat`),
-adapter export and merging (`export-adapter`, `merge`), GGUF export for
+a local OpenAI-style HTTP server (`serve`), adapter export and merging (`export-adapter`, `merge`), GGUF export for
 llama.cpp and Ollama (`export-gguf`) and training a small
 model from scratch (`pretrain`), for
 small Llama-style models such as SmolLM2 and TinyLlama, on the GPU through
@@ -905,3 +905,67 @@ Input can be piped, which is how scripts and the tests drive it. With
 (`cached_tokens`: prompt tokens taken from the cache, not run again, so the
 prefill runs only the rest), and the
 streamed text goes to stderr.
+
+## Serve a model over HTTP: `serve`
+
+`serve` loads one model once and answers the OpenAI chat completions API on a
+local port, so an editor, an agent or `curl` can use it:
+
+```bash
+cargo run -p ferrotensor-cli --release -- serve \
+  --model ./data/models/SmolLM2-135M \
+  --lora ./data/runs/sft/lora_adapters.safetensors \
+  --port 8080
+```
+
+It prints `listening on http://127.0.0.1:8080` to stderr once the model is
+loaded. A request:
+
+```bash
+curl http://127.0.0.1:8080/v1/chat/completions \
+  -H 'Content-Type: application/json' \
+  -d '{"messages": [{"role": "user", "content": "Name a fruit."}], "max_tokens": 32}'
+```
+
+With `"stream": true` the reply is a stream of server-sent events: `data:`
+lines with `chat.completion.chunk` objects (a first chunk with the role, then
+the text as `delta.content`, then a chunk with the `finish_reason`) and a
+last line `data: [DONE]`. `"stream_options": {"include_usage": true}` adds a
+chunk with the token counts before `[DONE]`.
+
+| Endpoint | Answer |
+|---|---|
+| `POST /v1/chat/completions` | A `chat.completion` object with `choices[0].message`, `finish_reason` (`stop` or `length`) and `usage` (`prompt_tokens`, `completion_tokens`, `total_tokens`), or the event stream. |
+| `GET /v1/models` | The one loaded model: the name of its directory, or the id as given. |
+| `GET /health` | `{"status": "ok"}`, also while a reply is being generated. |
+
+A request takes `messages` (roles `system`, `user` and `assistant`; `developer`
+counts as `system`; `content` is a string or an array of `text` parts; the last
+message must be a `user` message), `max_tokens` or `max_completion_tokens`,
+`temperature` (0 to 2), `top_p` (0 to 1), `seed`, `stop` (a string or up to four
+strings), `stream` and `stream_options`. `top_k` is an addition to the OpenAI
+API. A field that is left out takes the value of the flag of the same name
+(`--max-new-tokens`, `--temperature`, `--top-k`, `--top-p`, `--seed`). `model`
+is ignored, since one model is loaded. `n` above 1, tools, images and log
+probabilities are not supported.
+
+The prompt is the ChatML template of `chat`, and the KV cache is kept across
+requests, so a conversation that grows by one turn runs only the new tokens.
+Requests are answered one at a time; up to 16 wait in a queue, and one more
+gets a 503. A stop string ends the decoding as soon as it appears, and the text
+before it is the reply. A client that goes away during a stream ends the
+decoding.
+
+Errors have the OpenAI shape, `{"error": {"message", "type", "param", "code"}}`,
+with the status 400 (a bad request), 404 (an unknown path), 405 (the wrong
+method, with an `Allow` header), 413 (a body over 1 MiB), 500 or 503. The HTTP
+side reads a request line, headers and a body with a `Content-Length`; a
+chunked request body gets a 411. Each connection answers one request and
+closes (`Connection: close`).
+
+The server has no authentication. It listens on `127.0.0.1` unless `--host`
+says otherwise, and with any other address it prints a warning to stderr:
+everyone who can reach the port can use the model. `--port 0` picks a free
+port. A port that is already in use exits with code 2 before the model loads,
+as does a model without the ChatML tokens `<|im_start|>` and `<|im_end|>`.
+`--f32-kv-cache` and the model flags work as in `chat`.
