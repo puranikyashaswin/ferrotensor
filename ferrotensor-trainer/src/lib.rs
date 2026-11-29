@@ -10,6 +10,7 @@
 //! optimizer state, [`peft`] converts adapters to and from the Hugging Face
 //! PEFT format, [`merge`] folds an adapter into the base weights, [`gguf`]
 //! writes a model as a GGUF file for llama.cpp,
+//! [`pissa`] starts an adapter from the top singular triplets of its weight,
 //! [`pretrain`] writes a randomly initialised model and exports trained
 //! weights as a Hugging Face checkpoint, and [`classify`] fine-tunes a decoder with LoRA as a sequence
 //! classifier ([`ClassifierTrainer`]).
@@ -35,6 +36,7 @@ mod head_loss;
 pub mod memory;
 pub mod merge;
 pub mod peft;
+pub mod pissa;
 pub mod pretrain;
 pub mod scaler;
 
