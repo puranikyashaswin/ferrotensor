@@ -374,7 +374,16 @@ fn q4_weights_are_stored_at_four_bits() {
                 ("k_proj", &attn.k_proj, HIDDEN, kv),
                 ("v_proj", &attn.v_proj, HIDDEN, kv),
                 ("o_proj", &attn.o_proj, HIDDEN, HIDDEN),
-                ("gate_proj", &layer.mlp.gate_proj, HIDDEN, FFN),
+                (
+                    "gate_proj",
+                    layer
+                        .mlp
+                        .gate_proj
+                        .as_ref()
+                        .expect("a Llama MLP has a gate"),
+                    HIDDEN,
+                    FFN,
+                ),
                 ("up_proj", &layer.mlp.up_proj, HIDDEN, FFN),
                 ("down_proj", &layer.mlp.down_proj, FFN, HIDDEN),
             ] {

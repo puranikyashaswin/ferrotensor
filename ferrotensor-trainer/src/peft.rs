@@ -397,11 +397,8 @@ fn adapters(model: &Lfm2Model) -> Vec<&Linear> {
             }
             Lfm2LayerOp::Conv(c) => out.extend([&c.in_proj, &c.out_proj]),
         }
-        out.extend([
-            &layer.mlp.gate_proj,
-            &layer.mlp.up_proj,
-            &layer.mlp.down_proj,
-        ]);
+        out.extend(layer.mlp.gate_proj.iter());
+        out.extend([&layer.mlp.up_proj, &layer.mlp.down_proj]);
     }
     out.push(&model.lm_head);
     out.retain(|l| l.lora.is_some());

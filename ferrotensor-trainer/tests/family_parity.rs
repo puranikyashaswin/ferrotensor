@@ -1,7 +1,9 @@
 //! Tiny random checkpoints of each supported model family against Hugging
 //! Face transformers: Qwen2 (biased query, key and value projections), Qwen2
 //! with a sliding window on its second layer, Mistral (a sliding window on
-//! every layer) and Llama 3 (scaled RoPE).
+//! every layer), Llama 3 (scaled RoPE) and GPT-2 (LayerNorm, learned
+//! positions, no RoPE, a fused `c_attn`, a plain GELU MLP, an odd vocabulary
+//! of 97).
 //!
 //! `scripts/gen_family_fixtures.py` builds one tiny random model per family,
 //! saves it, and records its logits and the gradients of a cross-entropy
@@ -14,7 +16,7 @@
 //! `FERROTENSOR_FAMILY_FIXTURES` they print a message and skip; CI sets it:
 //!
 //! ```text
-//! python scripts/gen_family_fixtures.py /tmp/family-fixtures
+//! python scripts/gen_family_fixtures.py /tmp/family-fixtures   # add --only gpt2 for one row
 //! FERROTENSOR_FAMILY_FIXTURES=/tmp/family-fixtures \
 //!   cargo test --release -p ferrotensor-trainer --test family_parity -- --ignored --test-threads=1
 //! ```
@@ -45,7 +47,7 @@ const REFERENCE_TOL: f32 = 1e-3;
 const ATOL: f32 = 1e-4;
 const RTOL: f32 = 1e-3;
 
-const LINEARS: [&str; 7] = [
+const LLAMA_LINEARS: &[&str] = &[
     "self_attn.q_proj",
     "self_attn.k_proj",
     "self_attn.v_proj",
@@ -55,10 +57,28 @@ const LINEARS: [&str; 7] = [
     "mlp.down_proj",
 ];
 
+/// GPT-2 names its output and MLP projections `c_proj`, `c_fc` and `c_proj`;
+/// the model keeps `c_attn` as three projections.
+const GPT2_LINEARS: &[&str] = &[
+    "self_attn.q_proj",
+    "self_attn.k_proj",
+    "self_attn.v_proj",
+    "self_attn.c_proj",
+    "mlp.c_fc",
+    "mlp.c_proj",
+];
+
 /// What differs between the rows of the fixture table.
 struct Family {
     /// The row of `gen_family_fixtures.py` and the fixture subdirectory.
     name: &'static str,
+    /// The decoder-block linear layers, by weight name without the layer
+    /// prefix and `.weight`, in the order of the fixture's gradients.
+    linears: &'static [&'static str],
+    /// LoRA target modules that select each of `linears` exactly once.
+    lora_targets: &'static [&'static str],
+    /// Rows of the output head, as written in the checkpoint's config.
+    vocab: usize,
     /// The linear modules that carry a bias in the checkpoint.
     biased: &'static [&'static str],
     /// Entries of each layer's RoPE table when the family scales RoPE.
@@ -82,6 +102,10 @@ fn drop_biases(model: &mut Lfm2Model) {
     }
 }
 
+fn drop_positions(model: &mut Lfm2Model) {
+    model.embed_positions = None;
+}
+
 fn drop_rope_scaling(model: &mut Lfm2Model) {
     for layer in &mut model.layers {
         if let Lfm2LayerOp::Attention(attn) = &mut layer.op {
@@ -98,8 +122,21 @@ fn drop_windows(model: &mut Lfm2Model) {
     }
 }
 
+const LLAMA_TARGETS: &[&str] = &[
+    "q_proj",
+    "k_proj",
+    "v_proj",
+    "o_proj",
+    "gate_proj",
+    "up_proj",
+    "down_proj",
+];
+
 const QWEN2: Family = Family {
     name: "qwen2",
+    linears: LLAMA_LINEARS,
+    lora_targets: LLAMA_TARGETS,
+    vocab: 96,
     biased: &["q_proj", "k_proj", "v_proj"],
     rope_table: None,
     // `use_sliding_window` is false, so the config's `sliding_window` of 128
@@ -113,6 +150,9 @@ const QWEN2: Family = Family {
 /// whole sequence and layer 1 to the last 4 tokens.
 const QWEN2_WINDOW: Family = Family {
     name: "qwen2_window",
+    linears: LLAMA_LINEARS,
+    lora_targets: LLAMA_TARGETS,
+    vocab: 96,
     biased: &["q_proj", "k_proj", "v_proj"],
     rope_table: None,
     windows: &[None, Some(4)],
@@ -123,6 +163,9 @@ const QWEN2_WINDOW: Family = Family {
 /// Mistral windows every layer to 4 tokens.
 const MISTRAL: Family = Family {
     name: "mistral",
+    linears: LLAMA_LINEARS,
+    lora_targets: LLAMA_TARGETS,
+    vocab: 96,
     biased: &[],
     rope_table: None,
     windows: &[Some(4), Some(4)],
@@ -132,12 +175,41 @@ const MISTRAL: Family = Family {
 
 const LLAMA3: Family = Family {
     name: "llama3",
+    linears: LLAMA_LINEARS,
+    lora_targets: LLAMA_TARGETS,
+    vocab: 96,
     biased: &[],
     windows: &[None, None],
     // One entry per rotation pair of the 16-wide head.
     rope_table: Some(8),
     control: drop_rope_scaling,
     unread: &[],
+};
+
+/// GPT-2: biases on every projection, learned positions instead of RoPE, and
+/// the two attention buffers of old checkpoints, which nothing reads. The
+/// control drops the position table, which moves the logits.
+const GPT2: Family = Family {
+    name: "gpt2",
+    linears: GPT2_LINEARS,
+    // `q_proj`, `k_proj` and `v_proj` match the three halves of `c_attn`;
+    // the others name the output and MLP projections without matching one
+    // another.
+    lora_targets: &[
+        "q_proj",
+        "k_proj",
+        "v_proj",
+        "attn.c_proj",
+        "mlp.c_fc",
+        "mlp.c_proj",
+    ],
+    vocab: 97,
+    biased: &["q_proj", "k_proj", "v_proj", "c_proj", "c_fc"],
+    rope_table: None,
+    windows: &[None, None],
+    control: drop_positions,
+    // With the dot: "attn.bias" alone would also match `c_attn.bias`.
+    unread: &[".attn.bias", ".attn.masked_bias"],
 };
 
 #[derive(Deserialize)]
@@ -228,23 +300,23 @@ impl Fixture {
 }
 
 /// Every decoder-block linear layer with its weight name.
-fn linears(model: &Lfm2Model) -> Vec<(String, &Linear)> {
+fn linears<'a>(family: &Family, model: &'a Lfm2Model) -> Vec<(String, &'a Linear)> {
     let mut out = Vec::new();
     for (l, layer) in model.layers.iter().enumerate() {
         let Lfm2LayerOp::Attention(attn) = &layer.op else {
             panic!("layer {l} should be attention");
         };
         let mlp = &layer.mlp;
-        let layer_linears = [
-            &attn.q_proj,
-            &attn.k_proj,
-            &attn.v_proj,
-            &attn.o_proj,
-            &mlp.gate_proj,
-            &mlp.up_proj,
-            &mlp.down_proj,
-        ];
-        for (name, linear) in LINEARS.iter().zip(layer_linears) {
+        let mut layer_linears = vec![&attn.q_proj, &attn.k_proj, &attn.v_proj, &attn.o_proj];
+        layer_linears.extend(mlp.gate_proj.as_ref());
+        layer_linears.push(&mlp.up_proj);
+        layer_linears.push(&mlp.down_proj);
+        assert_eq!(
+            layer_linears.len(),
+            family.linears.len(),
+            "linear layers of block {l}"
+        );
+        for (name, linear) in family.linears.iter().zip(layer_linears) {
             out.push((format!("model.layers.{l}.{name}.weight"), linear));
         }
     }
@@ -271,7 +343,7 @@ fn logits_match_transformers(family: &Family) {
     };
     let gpu = gpu();
     let mut model = fixture.build(&gpu, None, false);
-    for (name, linear) in linears(&model) {
+    for (name, linear) in linears(family, &model) {
         let biased = family.biased.iter().any(|p| name.contains(p));
         assert_eq!(linear.bias.is_some(), biased, "bias of {name}");
     }
@@ -286,7 +358,7 @@ fn logits_match_transformers(family: &Family) {
     }
     assert_eq!(windows, family.windows, "attention window of each layer");
     // Tied: no lm_head.weight in the file, so the head is embed_tokens^T.
-    assert_eq!(model.lm_head.weight.data.shape, vec![64, 96]);
+    assert_eq!(model.lm_head.weight.data.shape, vec![64, family.vocab]);
 
     let (shape, expected) = fixture.expected("logits");
     let logits = model.forward(&gpu.engine, &fixture.case.ids, 0, None, None);
@@ -363,14 +435,15 @@ fn lora_gradients_match_transformers(family: &Family) {
     let lora = LoRaConfig {
         rank: 4,
         alpha: 8.0,
-        target_modules: LINEARS
+        target_modules: family
+            .lora_targets
             .iter()
-            .map(|m| m.rsplit('.').next().expect("module name").to_string())
+            .map(|m| (*m).to_string())
             .collect(),
     };
     let scale = lora.alpha / lora.rank as f32;
     let model = fixture.build(&gpu, Some(lora), false);
-    assert_eq!(model.lora_params().len(), 2 * 2 * LINEARS.len());
+    assert_eq!(model.lora_params().len(), 2 * 2 * family.linears.len());
 
     let ids = &fixture.case.ids;
     let logits = model.forward(&gpu.engine, ids, 0, None, None);
@@ -385,7 +458,7 @@ fn lora_gradients_match_transformers(family: &Family) {
     );
     loss.tensor.backward(&gpu.engine);
 
-    for (name, linear) in linears(&model) {
+    for (name, linear) in linears(family, &model) {
         if let Some(bias) = &linear.bias {
             assert!(!bias.requires_grad, "{name}: bias trains");
             assert!(bias.grad.borrow().is_none(), "{name}: bias got a gradient");
@@ -505,6 +578,7 @@ family!(qwen2, QWEN2);
 family!(qwen2_window, QWEN2_WINDOW);
 family!(mistral, MISTRAL);
 family!(llama3, LLAMA3);
+family!(gpt2, GPT2);
 
 /// The fused q/k/v attention rotates Q and K inside its own kernels, so it
 /// reads the scaled table and the window too: its logits and loss stay with
@@ -568,4 +642,35 @@ fn llama3_fused_attention_applies_the_scaling() {
 #[ignore = "needs a GPU; skipped without FERROTENSOR_FAMILY_FIXTURES"]
 fn mistral_fused_attention_applies_the_window() {
     fused_attention_applies_the_feature(&MISTRAL);
+}
+
+/// GPT-2 has no RoPE and a bias on every projection, so no projection group
+/// fuses: forcing the fused mode builds none, and the training forward still
+/// matches transformers (a fused attention kernel would rotate Q and K with
+/// a table GPT-2 does not have).
+#[test]
+#[ignore = "needs a GPU; skipped without FERROTENSOR_FAMILY_FIXTURES"]
+fn gpt2_fused_projections_refuse_no_rope_attention() {
+    let Some(fixture) = Fixture::load(GPT2.name) else {
+        return;
+    };
+    let gpu = gpu();
+    let lora = LoRaConfig {
+        rank: 4,
+        alpha: 8.0,
+        target_modules: ["q_proj", "k_proj", "v_proj"].map(String::from).to_vec(),
+    };
+    let mut model = fixture.build(&gpu, Some(lora), false);
+    let groups = model
+        .enable_fused_projections(&gpu.engine, FusedMode::Force)
+        .expect("enable");
+    assert_eq!(groups, 0, "GPT-2 has nothing to fuse");
+    let (_, expected) = fixture.expected("logits");
+    let logits = model.forward_with_dropout(&gpu.engine, &fixture.case.ids, 0, None, None, None);
+    assert_close(
+        &host(&gpu, &logits),
+        expected,
+        REFERENCE_TOL,
+        "training forward vs transformers",
+    );
 }

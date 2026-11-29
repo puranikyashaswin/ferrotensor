@@ -338,6 +338,7 @@ impl Attention {
         if !mode.allows(engine)
             || self.q_norm.is_some()
             || self.k_norm.is_some()
+            || !self.rope
             || !choice.wants(FuseKind::Qkv, self.qkv_shape(rows))
         {
             return Ok(false);
@@ -392,6 +393,10 @@ impl Attention {
     /// per-head norm: the weights are still frozen and the adapters still
     /// train.
     pub(crate) fn fused_for(&self, input: &Tensor) -> Option<Arc<FusedProjections>> {
+        if !self.rope {
+            // The fused kernel rotates q and k inside itself.
+            return None;
+        }
         let group = self.fused.get()?;
         let frozen = [&self.q_proj, &self.k_proj, &self.v_proj]
             .iter()
@@ -432,19 +437,12 @@ impl Attention {
 impl MLP {
     /// The input width and summed output width of the gate and up
     /// projections.
-    fn gate_up_shape(&self, rows: usize) -> FuseShape {
-        let widths = [&self.gate_proj, &self.up_proj]
-            .map(|l| l.weight.data.shape.get(1).copied().unwrap_or(0));
+    fn gate_up_shape(&self, gate_proj: &Linear, rows: usize) -> FuseShape {
+        let widths =
+            [gate_proj, &self.up_proj].map(|l| l.weight.data.shape.get(1).copied().unwrap_or(0));
         FuseShape {
             rows,
-            hidden: self
-                .gate_proj
-                .weight
-                .data
-                .shape
-                .first()
-                .copied()
-                .unwrap_or(0),
+            hidden: gate_proj.weight.data.shape.first().copied().unwrap_or(0),
             width: widths.iter().sum(),
         }
     }
@@ -469,18 +467,26 @@ impl MLP {
         if self.fused.get().is_some() {
             return Ok(true);
         }
-        if !mode.allows(engine) || !choice.wants(FuseKind::GateUp, self.gate_up_shape(rows)) {
+        // A plain MLP (GPT-2) has no gate to fuse with.
+        let Some(gate_proj) = &self.gate_proj else {
+            return Ok(false);
+        };
+        if !mode.allows(engine)
+            || !choice.wants(FuseKind::GateUp, self.gate_up_shape(gate_proj, rows))
+        {
             return Ok(false);
         }
-        let same_width = self.gate_proj.weight.data.shape == self.up_proj.weight.data.shape;
+        let same_width = gate_proj.weight.data.shape == self.up_proj.weight.data.shape;
         if !same_width {
             return Ok(false);
         }
-        let group = build(ctx, engine, &[&self.gate_proj, &self.up_proj])?;
+        let group = build(ctx, engine, &[gate_proj, &self.up_proj])?;
         let on = group.is_some();
         if on {
             let gone = placeholder(ctx);
-            self.gate_proj.weight = gone.clone();
+            if let Some(gate_proj) = &mut self.gate_proj {
+                gate_proj.weight = gone.clone();
+            }
             self.up_proj.weight = gone;
         }
         self.fused.set(group);
@@ -507,7 +513,7 @@ impl MLP {
             return None;
         };
         Some([
-            with_weight(&self.gate_proj, gate),
+            with_weight(self.gate_proj.as_ref()?, gate),
             with_weight(&self.up_proj, up),
         ])
     }
@@ -516,7 +522,8 @@ impl MLP {
     /// train and `input` has the group's input size.
     pub(crate) fn fused_for(&self, input: &Tensor) -> Option<Arc<FusedProjections>> {
         let group = self.fused.get()?;
-        let frozen = !self.gate_proj.weight.requires_grad && !self.up_proj.weight.requires_grad;
+        let frozen =
+            !self.gate_proj.as_ref()?.weight.requires_grad && !self.up_proj.weight.requires_grad;
         let shape = &input.data.shape;
         let fits = (2..=3).contains(&shape.len()) && shape.last() == Some(&group.input_size());
         (frozen && fits && group.adapters_train()).then_some(group)

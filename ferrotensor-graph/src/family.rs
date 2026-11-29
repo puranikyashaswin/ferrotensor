@@ -18,6 +18,8 @@
 
 use crate::model_builder::BuildError;
 use crate::rope::{rope_scaling, Llama3Scaling};
+use ferrotensor_autograd::Tensor;
+use ferrotensor_backend::ComputeEngine;
 use ferrotensor_loader::Lfm2Config;
 
 /// Weight-naming family of a checkpoint.
@@ -27,6 +29,11 @@ pub enum Architecture {
     Llama,
     /// Liquid LFM2 naming; conv and attention blocks per `layer_types`.
     Lfm2,
+    /// GPT-2 naming: LayerNorm with a bias, learned position embeddings, no
+    /// RoPE, biases on every projection and a plain two-matrix MLP. The
+    /// checkpoint stores q, k and v as one `c_attn` tensor; the model
+    /// splits it into three projections.
+    Gpt2,
 }
 
 impl Architecture {
@@ -36,6 +43,7 @@ impl Architecture {
         match self {
             Self::Llama => &LLAMA_NAMES,
             Self::Lfm2 => &LFM2_NAMES,
+            Self::Gpt2 => &GPT2_NAMES,
         }
     }
 }
@@ -43,8 +51,49 @@ impl Architecture {
 /// The MLP activation of a family.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Act {
-    /// `x * sigmoid(x)`, the gate of a SwiGLU MLP.
+    /// `x * sigmoid(x)`, the gate of a SwiGLU MLP, or the activation of a
+    /// plain MLP.
     Silu,
+    /// GELU in the tanh form (`gelu_new`, `gelu_pytorch_tanh` and
+    /// `gelu_fast` of `transformers`), the default of GPT-2.
+    GeluTanh,
+    /// GELU in the exact form (`gelu`).
+    GeluErf,
+    /// `max(0, x)` (`relu`).
+    Relu,
+}
+
+impl Act {
+    /// Applies the activation to `input`.
+    #[must_use]
+    pub fn apply(self, engine: &ComputeEngine, input: &Tensor) -> Tensor {
+        match self {
+            Self::Silu => Tensor::silu(input, engine),
+            Self::GeluTanh => Tensor::gelu_tanh(input, engine),
+            Self::GeluErf => Tensor::gelu_erf(input, engine),
+            Self::Relu => Tensor::relu(input, engine),
+        }
+    }
+}
+
+/// The kind of norm a family puts before its operators and after its last
+/// block.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NormKind {
+    /// Root-mean-square norm with a weight (Llama, LFM2).
+    Rms,
+    /// LayerNorm with a weight and a bias (GPT-2).
+    Layer,
+}
+
+/// How a family tells a token its position.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Positions {
+    /// RoPE inside attention.
+    Rope,
+    /// A learned table added to the token embeddings, row `p` for position
+    /// `p`; attention has no RoPE.
+    Learned,
 }
 
 /// What one decoder layer computes.
@@ -109,6 +158,24 @@ pub(crate) const LFM2_NAMES: Names = Names {
     final_norms: &["model.norm", "model.embedding_norm"],
 };
 
+/// GPT-2 names, as the checkpoint has them relative to the optional
+/// `transformer.` prefix, and as the model names its own blocks and MLPs
+/// (`ln_1`, `ln_2`, `mlp.c_fc`, `mlp.c_proj`). The checkpoint's `c_attn` holds q, k and
+/// v side by side, so the model names the three projections `q_proj`,
+/// `k_proj` and `v_proj` and the output projection `c_proj` itself
+/// (`lfm::attn_names`). The empty gate name says the MLP has no gate.
+pub(crate) const GPT2_NAMES: Names = Names {
+    layers: "h",
+    operator_norm: "ln_1",
+    ffn_norm: "ln_2",
+    attn: "attn",
+    attn_proj: ["c_attn", "c_attn", "c_attn", "c_proj"],
+    head_norms: ["q_norm", "k_norm"],
+    mlp: "mlp",
+    mlp_proj: ["", "c_fc", "c_proj"],
+    final_norms: &["ln_f"],
+};
+
 /// Everything the model builder takes from a `config.json` besides sizes.
 #[derive(Clone, Debug, PartialEq)]
 pub struct FamilySpec {
@@ -118,6 +185,13 @@ pub struct FamilySpec {
     pub names: Names,
     /// The MLP activation.
     pub act: Act,
+    /// The norm before each operator and after the last block.
+    pub norm: NormKind,
+    /// RoPE or learned position embeddings.
+    pub positions: Positions,
+    /// Whether the MLP is gated (SwiGLU: gate, up and down projections) or
+    /// plain (up and down only, `down(act(up(x)))`).
+    pub gated_mlp: bool,
     /// RoPE scaling over the plain table, if the config asks for it.
     pub rope: Option<Llama3Scaling>,
     /// RoPE base frequency.
@@ -140,17 +214,19 @@ impl FamilySpec {
     pub fn layer(&self, index: usize) -> Result<LayerKind, BuildError> {
         let layer_type = self.layer_types.get(index).map(String::as_str);
         match self.architecture {
-            Architecture::Llama => match layer_type.filter(|t| *t != "full_attention") {
-                None => Ok(LayerKind::Attention),
-                // Only a family that reads the window gets here with a window
-                // set; `family_spec` has checked the type against it.
-                Some("sliding_attention") if self.window(index).is_some() => {
-                    Ok(LayerKind::Attention)
+            Architecture::Llama | Architecture::Gpt2 => {
+                match layer_type.filter(|t| *t != "full_attention") {
+                    None => Ok(LayerKind::Attention),
+                    // Only a family that reads the window gets here with a window
+                    // set; `family_spec` has checked the type against it.
+                    Some("sliding_attention") if self.window(index).is_some() => {
+                        Ok(LayerKind::Attention)
+                    }
+                    Some(t) => Err(BuildError(format!(
+                        "layer {index} is {t:?}; only full attention is supported"
+                    ))),
                 }
-                Some(t) => Err(BuildError(format!(
-                    "layer {index} is {t:?}; only full attention is supported"
-                ))),
-            },
+            }
             Architecture::Lfm2 => match layer_type.unwrap_or("full_attention") {
                 "conv" => Ok(LayerKind::Conv),
                 "full_attention" | "attention" => Ok(LayerKind::Attention),
@@ -171,6 +247,36 @@ impl FamilySpec {
     /// Whether any layer has an attention window.
     pub fn has_window(&self) -> bool {
         self.windows.iter().any(Option::is_some)
+    }
+
+    /// How many positions the model can run when it has a learned position
+    /// table (GPT-2: `n_positions`); `None` for a family that rotates q and k
+    /// with RoPE, which has no hard limit.
+    pub fn position_limit(&self, config: &Lfm2Config) -> Option<usize> {
+        (self.positions == Positions::Learned)
+            .then_some(config.max_position_embeddings)
+            .flatten()
+    }
+
+    /// Checks that `tokens` positions fit the learned position table, so that
+    /// a command refuses a too long `--seq-len` or prompt before it runs the
+    /// model (the forward pass has no error path). `what` names the flag or
+    /// the input.
+    ///
+    /// # Errors
+    /// A [`BuildError`] that names `what` and the limit.
+    pub fn check_positions(
+        &self,
+        config: &Lfm2Config,
+        tokens: usize,
+        what: &str,
+    ) -> Result<(), BuildError> {
+        match self.position_limit(config) {
+            Some(limit) if tokens > limit => Err(BuildError(format!(
+                "{what} {tokens} is longer than the {limit} learned position embeddings of the model (n_positions)"
+            ))),
+            _ => Ok(()),
+        }
     }
 }
 
@@ -252,11 +358,15 @@ fn qwen2_sliding_layers(config: &Lfm2Config) -> Result<(Option<usize>, Vec<bool>
 const QWEN2_MAX_WINDOW_LAYERS: usize = 28;
 
 /// Reads the family of `config` and refuses what the forward pass does not
-/// compute: a non-SiLU activation, a RoPE scheme other than `default` and
-/// `llama3`, a window for a family other than Mistral and Qwen2.
+/// compute: a non-SiLU activation (GPT-2: one of `gelu_new`, `gelu`, `relu`
+/// and `silu`), a RoPE scheme other than `default` and `llama3`, a window for
+/// a family other than Mistral and Qwen2, and the GPT-2 options
+/// `scale_attn_by_inverse_layer_idx`, `reorder_and_upcast_attn` and
+/// `scale_attn_weights: false`.
 ///
-/// `model_type: lfm2`, a `conv` entry in `layer_types`, or `layer_types`
-/// without a `model_type` mean LFM2; everything else is Llama-style.
+/// `model_type: gpt2` means GPT-2. `model_type: lfm2`, a `conv` entry in
+/// `layer_types`, or `layer_types` without a `model_type` mean LFM2;
+/// everything else is Llama-style.
 /// `layer_types` alone does not mean LFM2: recent `transformers` versions
 /// also write it (`full_attention` / `sliding_attention`) into Qwen3 and
 /// other configs.
@@ -265,23 +375,34 @@ const QWEN2_MAX_WINDOW_LAYERS: usize = 28;
 /// A [`BuildError`] naming the config field and its value.
 pub fn family_spec(config: &Lfm2Config) -> Result<FamilySpec, BuildError> {
     let model_type = config.model_type.as_deref();
-    let lfm2 = model_type.is_some_and(|t| t.eq_ignore_ascii_case("lfm2"))
-        || config.layer_types.iter().any(|t| t == "conv")
-        || (model_type.is_none() && !config.layer_types.is_empty());
-    let (architecture, names) = if lfm2 {
+    let gpt2 = model_type == Some("gpt2");
+    let lfm2 = !gpt2
+        && (model_type.is_some_and(|t| t.eq_ignore_ascii_case("lfm2"))
+            || config.layer_types.iter().any(|t| t == "conv")
+            || (model_type.is_none() && !config.layer_types.is_empty()));
+    let (architecture, names) = if gpt2 {
+        (Architecture::Gpt2, GPT2_NAMES)
+    } else if lfm2 {
         (Architecture::Lfm2, LFM2_NAMES)
     } else {
         (Architecture::Llama, LLAMA_NAMES)
     };
 
-    let act = match config.hidden_act.as_deref() {
-        None | Some("silu" | "swish") => Act::Silu,
-        Some(act) => {
-            return Err(BuildError(format!(
-                "hidden_act {act:?} is not supported: the MLP computes SiLU (silu) only"
-            )))
+    let act = if gpt2 {
+        gpt2_act(config.hidden_act.as_deref())?
+    } else {
+        match config.hidden_act.as_deref() {
+            None | Some("silu" | "swish") => Act::Silu,
+            Some(act) => {
+                return Err(BuildError(format!(
+                    "hidden_act {act:?} is not supported: the MLP computes SiLU (silu) only"
+                )))
+            }
         }
     };
+    if gpt2 {
+        refuse_gpt2_attention_options(config)?;
+    }
 
     let rope = rope_scaling(config).map_err(BuildError)?;
     let rope_theta = config
@@ -309,11 +430,60 @@ pub fn family_spec(config: &Lfm2Config) -> Result<FamilySpec, BuildError> {
         architecture,
         names,
         act,
+        norm: if gpt2 { NormKind::Layer } else { NormKind::Rms },
+        positions: if gpt2 {
+            Positions::Learned
+        } else {
+            Positions::Rope
+        },
+        gated_mlp: !gpt2,
         rope,
         rope_theta,
         layer_types: config.layer_types.clone(),
         windows,
     })
+}
+
+/// The activation of a GPT-2 `activation_function`; a config without the key
+/// has `gelu_new`, the default of `GPT2Config`.
+fn gpt2_act(name: Option<&str>) -> Result<Act, BuildError> {
+    match name {
+        None | Some("gelu_new" | "gelu_pytorch_tanh" | "gelu_fast") => Ok(Act::GeluTanh),
+        Some("gelu") => Ok(Act::GeluErf),
+        Some("relu") => Ok(Act::Relu),
+        Some("silu" | "swish") => Ok(Act::Silu),
+        Some(other) => Err(BuildError(format!(
+            "activation_function {other:?} is not supported: the MLP computes gelu_new, \
+             gelu_pytorch_tanh, gelu_fast, gelu, relu or silu"
+        ))),
+    }
+}
+
+/// Refuses the GPT-2 attention options that change the scores in a way the
+/// attention kernels do not compute: they would run, and give wrong logits.
+fn refuse_gpt2_attention_options(config: &Lfm2Config) -> Result<(), BuildError> {
+    if config.scale_attn_by_inverse_layer_idx == Some(true) {
+        return Err(BuildError(
+            "scale_attn_by_inverse_layer_idx is not supported: \
+             the attention scores would also be divided by the layer index plus one"
+                .into(),
+        ));
+    }
+    if config.reorder_and_upcast_attn == Some(true) {
+        return Err(BuildError(
+            "reorder_and_upcast_attn is not supported: \
+             attention computes its scores the usual way, not upcast to f32 and reordered"
+                .into(),
+        ));
+    }
+    if config.scale_attn_weights == Some(false) {
+        return Err(BuildError(
+            "scale_attn_weights false is not supported: \
+             attention divides its scores by the square root of the head size"
+                .into(),
+        ));
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -955,5 +1125,141 @@ mod tests {
                 "rope_scaling type \"linear\" is not supported: only \"default\" and \"llama3\" RoPE are".into()
             ))
         );
+    }
+
+    /// The `config.json` of `gpt2` (124M): its own key names, with
+    /// `n_inner` null as in the Hub file.
+    fn gpt2_config() -> serde_json::Value {
+        serde_json::json!({
+            "activation_function": "gelu_new",
+            "architectures": ["GPT2LMHeadModel"],
+            "attn_pdrop": 0.1,
+            "bos_token_id": 50256,
+            "embd_pdrop": 0.1,
+            "eos_token_id": 50256,
+            "initializer_range": 0.02,
+            "layer_norm_epsilon": 1e-05,
+            "model_type": "gpt2",
+            "n_ctx": 1024,
+            "n_embd": 768,
+            "n_head": 12,
+            "n_inner": null,
+            "n_layer": 12,
+            "n_positions": 1024,
+            "reorder_and_upcast_attn": false,
+            "resid_pdrop": 0.1,
+            "scale_attn_by_inverse_layer_idx": false,
+            "scale_attn_weights": true,
+            "use_cache": true,
+            "vocab_size": 50257
+        })
+    }
+
+    #[test]
+    fn gpt2_spec_reads_the_gpt2_key_names() {
+        let json = gpt2_config();
+        let config = config(json);
+        assert_eq!(config.hidden_size, 768);
+        assert_eq!(config.num_attention_heads, 12);
+        assert_eq!(config.num_hidden_layers, 12);
+        assert_eq!(config.max_position_embeddings, Some(1024));
+        assert_eq!(config.norm_eps, 1e-5);
+        let spec = family_spec(&config).expect("spec");
+        assert_eq!(spec.architecture, Architecture::Gpt2);
+        assert_eq!(spec.names, GPT2_NAMES);
+        assert_eq!(spec.act, Act::GeluTanh);
+        assert_eq!(spec.norm, NormKind::Layer);
+        assert_eq!(spec.positions, Positions::Learned);
+        assert!(!spec.gated_mlp);
+        assert_eq!(spec.rope, None);
+        assert!(!spec.has_window());
+        assert_eq!(spec.layer(0), Ok(LayerKind::Attention));
+        assert_eq!(spec.layer(11), Ok(LayerKind::Attention));
+    }
+
+    #[test]
+    fn a_sequence_longer_than_the_position_table_is_refused() {
+        let gpt2_config = config(gpt2_config());
+        let gpt2 = family_spec(&gpt2_config).expect("spec");
+        assert_eq!(gpt2.position_limit(&gpt2_config), Some(1024));
+        assert_eq!(
+            gpt2.check_positions(&gpt2_config, 1024, "--seq-len"),
+            Ok(())
+        );
+        assert_eq!(
+            gpt2.check_positions(&gpt2_config, 2048, "--seq-len"),
+            Err(BuildError(
+                "--seq-len 2048 is longer than the 1024 learned position embeddings of the model (n_positions)"
+                    .to_string()
+            ))
+        );
+        // RoPE has no limit, whatever max_position_embeddings says.
+        let llama_config = config(llama_config());
+        let llama = family_spec(&llama_config).expect("spec");
+        assert_eq!(llama.position_limit(&llama_config), None);
+        assert_eq!(
+            llama.check_positions(&llama_config, 1 << 20, "--seq-len"),
+            Ok(())
+        );
+    }
+
+    #[test]
+    fn gpt2_activation_names_map_to_their_formulas() {
+        let act = |name: serde_json::Value| {
+            family_spec(&config(with(
+                gpt2_config(),
+                serde_json::json!({"activation_function": name}),
+            )))
+            .map(|spec| spec.act)
+        };
+        for name in ["gelu_new", "gelu_pytorch_tanh", "gelu_fast"] {
+            assert_eq!(act(serde_json::json!(name)), Ok(Act::GeluTanh), "{name}");
+        }
+        // No activation_function means gelu_new, the default of GPT2Config.
+        assert_eq!(act(serde_json::Value::Null), Ok(Act::GeluTanh));
+        assert_eq!(act(serde_json::json!("gelu")), Ok(Act::GeluErf));
+        assert_eq!(act(serde_json::json!("relu")), Ok(Act::Relu));
+        assert_eq!(act(serde_json::json!("silu")), Ok(Act::Silu));
+        assert_eq!(
+            act(serde_json::json!("quick_gelu")),
+            Err(BuildError(
+                "activation_function \"quick_gelu\" is not supported: the MLP computes gelu_new, \
+                 gelu_pytorch_tanh, gelu_fast, gelu, relu or silu"
+                    .into()
+            ))
+        );
+    }
+
+    #[test]
+    fn gpt2_attention_options_that_change_the_scores_are_refused() {
+        let cases = [
+            (
+                serde_json::json!({"scale_attn_by_inverse_layer_idx": true}),
+                "scale_attn_by_inverse_layer_idx is not supported: the attention scores would also be divided by the layer index plus one",
+            ),
+            (
+                serde_json::json!({"reorder_and_upcast_attn": true}),
+                "reorder_and_upcast_attn is not supported: attention computes its scores the usual way, not upcast to f32 and reordered",
+            ),
+            (
+                serde_json::json!({"scale_attn_weights": false}),
+                "scale_attn_weights false is not supported: attention divides its scores by the square root of the head size",
+            ),
+        ];
+        for (changes, message) in cases {
+            let result = family_spec(&config(with(gpt2_config(), changes)));
+            assert_eq!(result, Err(BuildError(message.into())), "{message}");
+        }
+    }
+
+    #[test]
+    fn the_gpt2_options_do_not_reach_other_families() {
+        // Llama configs never carry these keys, and the refusals are GPT-2's.
+        let spec = refused(serde_json::json!({"scale_attn_by_inverse_layer_idx": true}))
+            .expect("qwen2 ignores a GPT-2 key");
+        assert_eq!(spec.architecture, Architecture::Llama);
+        assert_eq!(spec.norm, NormKind::Rms);
+        assert_eq!(spec.positions, Positions::Rope);
+        assert!(spec.gated_mlp);
     }
 }

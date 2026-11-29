@@ -72,18 +72,30 @@ pub struct QuantizationConfig {
 /// Model hyperparameters read from `config.json` (Llama and LFM2 layouts).
 #[derive(Debug, Deserialize, Clone)]
 pub struct Lfm2Config {
-    /// Width of the residual stream.
+    /// Width of the residual stream (`n_embd` in GPT-2 configs).
+    #[serde(alias = "n_embd")]
     pub hidden_size: usize,
-    /// Width of the feed-forward (MLP) hidden layer.
+    /// Width of the feed-forward (MLP) hidden layer. GPT-2 calls it `n_inner`
+    /// and leaves it `null` for four times the hidden size;
+    /// [`ModelLoader::load_config`] fills that in, so a config parsed any
+    /// other way has 0 here. Another family without the key fails validation.
+    #[serde(default, alias = "n_inner", deserialize_with = "zero_if_null")]
     pub intermediate_size: usize,
-    /// Number of attention heads.
+    /// Number of attention heads (`n_head` in GPT-2 configs).
+    #[serde(alias = "n_head")]
     pub num_attention_heads: usize,
-    /// Number of transformer layers.
+    /// Number of transformer layers (`n_layer` in GPT-2 configs).
+    #[serde(alias = "n_layer")]
     pub num_hidden_layers: usize,
     /// Number of tokens in the vocabulary.
     pub vocab_size: usize,
-    /// Epsilon added inside RMSNorm; defaults to 1e-5.
-    #[serde(default = "default_norm_eps", alias = "rms_norm_eps")]
+    /// Epsilon added inside RMSNorm, or inside LayerNorm for GPT-2
+    /// (`layer_norm_epsilon`); defaults to 1e-5.
+    #[serde(
+        default = "default_norm_eps",
+        alias = "rms_norm_eps",
+        alias = "layer_norm_epsilon"
+    )]
     pub norm_eps: f32,
     /// Hidden width used by LFM2 blocks, if set.
     #[serde(default)]
@@ -121,15 +133,18 @@ pub struct Lfm2Config {
     /// Per-head dimension when it is not `hidden_size / num_attention_heads`.
     #[serde(default)]
     pub head_dim: Option<usize>,
-    /// Longest sequence, in tokens, the model was trained on, if set.
-    #[serde(default)]
+    /// Longest sequence, in tokens, the model was trained on, if set
+    /// (`n_positions` in GPT-2 configs, where it is also the size of the
+    /// learned position table).
+    #[serde(default, alias = "n_positions")]
     pub max_position_embeddings: Option<usize>,
     /// Top-level `original_max_position_embeddings`, which a Llama 3 RoPE
     /// object without its own value falls back to.
     #[serde(default)]
     pub original_max_position_embeddings: Option<f64>,
-    /// MLP activation, e.g. `"silu"`.
-    #[serde(default)]
+    /// MLP activation, e.g. `"silu"` (`activation_function` in GPT-2
+    /// configs, e.g. `"gelu_new"`).
+    #[serde(default, alias = "activation_function")]
     pub hidden_act: Option<String>,
     /// RoPE scaling (`transformers` 4 layout); `null` means none.
     #[serde(default)]
@@ -150,6 +165,18 @@ pub struct Lfm2Config {
     /// no `layer_types` (layers before it attend to the whole sequence).
     #[serde(default)]
     pub max_window_layers: Option<usize>,
+    /// GPT-2: divide the attention scores of layer `i` by `i + 1` as well
+    /// (a stability option of some large checkpoints). Not computed.
+    #[serde(default)]
+    pub scale_attn_by_inverse_layer_idx: Option<bool>,
+    /// GPT-2: compute the attention scores in f32 with the scaling folded
+    /// into the matrix product. Not computed.
+    #[serde(default)]
+    pub reorder_and_upcast_attn: Option<bool>,
+    /// GPT-2: divide the attention scores by the square root of the head
+    /// size; `transformers` defaults to `true`, and `false` is not computed.
+    #[serde(default)]
+    pub scale_attn_weights: Option<bool>,
 }
 
 /// `sliding_window` of a config that does not have the key (`transformers`
@@ -194,6 +221,11 @@ impl RopeConfig {
 
 fn default_norm_eps() -> f32 {
     1e-5
+}
+
+/// A `usize` that may be `null`, as 0: GPT-2 writes `"n_inner": null`.
+fn zero_if_null<'de, D: serde::Deserializer<'de>>(de: D) -> Result<usize, D::Error> {
+    Ok(Option::<usize>::deserialize(de)?.unwrap_or(0))
 }
 
 #[derive(Deserialize)]
@@ -372,7 +404,11 @@ impl ModelLoader {
     /// or inconsistent sizes. Error messages name the file and the field.
     pub fn load_config<P: AsRef<Path>>(path: P) -> Result<LlamaConfig, LoaderError> {
         let path = path.as_ref();
-        let config: LlamaConfig = read_json(path)?;
+        let mut config: LlamaConfig = read_json(path)?;
+        // GPT-2 leaves `n_inner` out or null for four times the hidden size.
+        if config.intermediate_size == 0 && config.model_type.as_deref() == Some("gpt2") {
+            config.intermediate_size = config.hidden_size.saturating_mul(4);
+        }
         validate_config(path, &config)?;
         Ok(config)
     }

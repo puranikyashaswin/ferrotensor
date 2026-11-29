@@ -1,6 +1,6 @@
 //! Model builder: constructs an [`Lfm2Model`] from a [`WeightsContext`].
 //!
-//! Loads Hugging Face safetensors checkpoints of two families into the same
+//! Loads Hugging Face safetensors checkpoints of three families into the same
 //! decoder structure, with optional LoRA adapters:
 //!
 //! * **Llama-style** (any `model_type` but `lfm2`, e.g. SmolLM2, TinyLlama,
@@ -16,6 +16,16 @@
 //! * **LFM2** (see [`family_spec`]): blocks are short convolutions or
 //!   attention, named `operator_norm`, `ffn_norm`, `feed_forward.w{1,2,3}`,
 //!   with the final norm stored as `model.embedding_norm`.
+//! * **GPT-2** (`model_type` `gpt2`, see [`family_spec`]): LayerNorm with a
+//!   bias, learned position embeddings instead of RoPE, a plain two-matrix
+//!   MLP and a bias on every projection. The checkpoint's `Conv1D` weights
+//!   are stored `[in, out]`, so they are not transposed, and its `c_attn`
+//!   (q, k and v side by side) is split into three projections. The model
+//!   names them `model.layers.N.self_attn.{q,k,v}_proj`, `.self_attn.c_proj`,
+//!   `.mlp.c_fc` and `.mlp.c_proj`, never the checkpoint's names, so that
+//!   code that matches adapter names to checkpoint tensors (`merge`) does
+//!   not find a weight with the wrong layout. The `attn.bias` and
+//!   `attn.masked_bias` buffers of old checkpoints are never read.
 //!
 //! Base weights are frozen ([`Tensor::frozen`]) unless
 //! [`Lfm2ModelBuilder::with_trainable_base`] is set, so LoRA training skips
@@ -26,7 +36,7 @@
 //! outputs). Pre-quantized checkpoints (`<name>.scales` tensors) are
 //! rejected.
 
-use crate::family::{family_spec, FamilySpec, LayerKind};
+use crate::family::{family_spec, FamilySpec, LayerKind, NormKind, Positions};
 use crate::lfm::{Lfm2Block, Lfm2Conv, Lfm2LayerOp, Lfm2Model};
 use crate::{Attention, FusedSlot, Linear, LoRAAdapter, RMSNorm, MLP};
 use ferrotensor_autograd::Tensor;
@@ -43,7 +53,7 @@ pub use crate::family::Architecture;
 ///
 /// `key` is case-insensitive: `all` is every weight but the token
 /// embedding, `full` every weight, `embed` (or `embedding`) the token
-/// embedding, `attn` (or `attention`) the attention or LFM2 attention
+/// embedding and the learned position embedding of GPT-2, `attn` (or `attention`) the attention or LFM2 attention
 /// blocks, `mlp` the MLPs (`mlp` in Llama blocks, `feed_forward` in LFM2),
 /// `head` the `lm_head`, `layers.N` the blocks of layer `N` and
 /// `layers.A-B` those of layers `A` to `B` inclusive. Any other key matches
@@ -56,7 +66,7 @@ pub fn module_matches(key: &str, name: &str) -> bool {
     let parts: &[&str] = match key.as_str() {
         "all" => return !name.contains("embed_tokens"),
         "full" => return true,
-        "embed" | "embedding" => &["embed_tokens"],
+        "embed" | "embedding" => &["embed_tokens", "embed_positions"],
         "attn" | "attention" => &["self_attn"],
         "mlp" => &[".mlp.", ".feed_forward."],
         "head" => &["lm_head"],
@@ -351,7 +361,7 @@ impl<'a> Lfm2ModelBuilder<'a> {
         self.load_raw_tensor(&format!("{name}.weight"))
     }
 
-    /// The token embeddings, and, unless they are stored quantized, the f32
+    /// The token embeddings `{name}.weight`, and, unless they are stored quantized, the f32
     /// values and shape read for them: the model keeps those as its host
     /// lookup table, and a tied `lm_head` is made from them, so the
     /// checkpoint's table is read once and never read back from the GPU.
@@ -360,11 +370,11 @@ impl<'a> Lfm2ModelBuilder<'a> {
     /// is stored at the linear weight type ([`linear_dtype`](Self::linear_dtype)):
     /// half the memory with f16 weights. A table that trains stays f32.
     #[allow(clippy::type_complexity)]
-    fn load_embeddings(&self) -> Result<(Tensor, Option<(Vec<f32>, Vec<usize>)>)> {
-        if self.has("model.embed_tokens.scales")? {
-            return Ok((self.load_tensor("model.embed_tokens")?, None));
+    fn load_embeddings(&self, name: &str) -> Result<(Tensor, Option<(Vec<f32>, Vec<usize>)>)> {
+        if self.has(&format!("{name}.scales"))? {
+            return Ok((self.load_tensor(name)?, None));
         }
-        let (data, shape) = self.read("model.embed_tokens.weight")?;
+        let (data, shape) = self.read(&format!("{name}.weight"))?;
         let table = match self.linear_dtype() {
             DType::FP16 => UnifiedTensor::from_f32_as_f16(&self.ctx, &data, &shape),
             _ => UnifiedTensor::new(&self.ctx, &data, &shape),
@@ -440,6 +450,30 @@ impl<'a> Lfm2ModelBuilder<'a> {
         Ok(RMSNorm::new(weight, self.config.norm_eps))
     }
 
+    /// A LayerNorm from `{prefix}.weight` and `{prefix}.bias`, both of the
+    /// hidden size.
+    fn build_layer_norm(&self, prefix: &str) -> Result<RMSNorm> {
+        let hidden = self.config.hidden_size;
+        let weight = self.load_raw_tensor(&format!("{prefix}.weight"))?;
+        let bias = self.load_raw_tensor(&format!("{prefix}.bias"))?;
+        for (part, tensor) in [("weight", &weight), ("bias", &bias)] {
+            if tensor.data.shape != [hidden] {
+                return Err(BuildError(format!(
+                    "{prefix}.{part} has shape {:?}, expected [{hidden}]",
+                    tensor.data.shape
+                )));
+            }
+        }
+        Ok(RMSNorm::layer_norm(weight, bias, self.config.norm_eps))
+    }
+
+    fn build_norm(&self, prefix: &str, kind: NormKind) -> Result<RMSNorm> {
+        match kind {
+            NormKind::Rms => self.build_rms_norm(prefix),
+            NormKind::Layer => self.build_layer_norm(prefix),
+        }
+    }
+
     /// The per-head norm `{prefix}.weight` (`[head_dim]`) if the checkpoint
     /// has it.
     fn build_head_norm(&self, prefix: &str, head_dim: usize) -> Result<Option<RMSNorm>> {
@@ -459,9 +493,10 @@ impl<'a> Lfm2ModelBuilder<'a> {
     fn build_mlp(&self, spec: &FamilySpec, prefix: &str, seed: u64) -> Result<MLP> {
         let [gate, up, down] = spec.names.mlp_proj;
         Ok(MLP {
-            gate_proj: self.build_linear(&format!("{prefix}.{gate}"), gate, seed)?,
+            gate_proj: Some(self.build_linear(&format!("{prefix}.{gate}"), gate, seed)?),
             up_proj: self.build_linear(&format!("{prefix}.{up}"), up, seed)?,
             down_proj: self.build_linear(&format!("{prefix}.{down}"), down, seed)?,
+            act: spec.act,
             fused: FusedSlot::default(),
         })
     }
@@ -521,8 +556,206 @@ impl<'a> Lfm2ModelBuilder<'a> {
             q_norm: self.build_head_norm(&format!("{prefix}.{q_norm}"), head_dim)?,
             k_norm: self.build_head_norm(&format!("{prefix}.{k_norm}"), head_dim)?,
             window: spec.window(layer_idx),
+            rope: true,
             fused: FusedSlot::default(),
         })
+    }
+
+    /// A projection of a GPT-2 block from a weight already read as
+    /// `[in, out]` (the `Conv1D` layout, so no transpose) and its bias.
+    /// `internal` names the weight for the 4-bit and f16 selection, and
+    /// `module_name` is matched against the LoRA target modules.
+    fn gpt2_linear(
+        &self,
+        internal: &str,
+        data: &[f32],
+        shape: [usize; 2],
+        bias: &[f32],
+        module_name: &str,
+        seed: u64,
+    ) -> Result<Linear> {
+        let weight = self.wrap(self.upload_linear(&format!("{internal}.weight"), data, &shape)?);
+        let linear = self.maybe_add_lora(Linear::new(weight), module_name, seed);
+        let bias = self.wrap(UnifiedTensor::new(&self.ctx, bias, &[bias.len()]));
+        Ok(Linear {
+            bias: Some(bias),
+            ..linear
+        })
+    }
+
+    /// Reads the `Conv1D` weight `{prefix}.weight` and bias `{prefix}.bias`
+    /// and checks that they are `[rows, cols]` and `[cols]`.
+    fn read_conv1d(&self, prefix: &str, rows: usize, cols: usize) -> Result<(Vec<f32>, Vec<f32>)> {
+        self.reject_pre_quantized(prefix)?;
+        let (data, shape) = self.read(&format!("{prefix}.weight"))?;
+        if shape != [rows, cols] {
+            return Err(BuildError(format!(
+                "{prefix}.weight has shape {shape:?}, expected [{rows}, {cols}] (GPT-2 stores a projection as [in, out])"
+            )));
+        }
+        let (bias, bias_shape) = self.read(&format!("{prefix}.bias"))?;
+        if bias_shape != [cols] {
+            return Err(BuildError(format!(
+                "{prefix}.bias has shape {bias_shape:?}, expected [{cols}]"
+            )));
+        }
+        Ok((data, bias))
+    }
+
+    /// One GPT-2 block. `ckpt_prefix` is `transformer.` or empty, and the
+    /// weights are named `model.layers.N....` inside the model.
+    fn build_gpt2_layer(
+        &self,
+        spec: &FamilySpec,
+        ckpt_prefix: &str,
+        layer_idx: usize,
+    ) -> Result<Lfm2Block> {
+        let names = &spec.names;
+        let ckpt = format!("{ckpt_prefix}{}.{layer_idx}", names.layers);
+        let own = format!("model.layers.{layer_idx}");
+        let seed = layer_idx as u64 + 1;
+        let hidden = self.config.hidden_size;
+        let inner = self.config.intermediate_size;
+        let n_heads = self.config.num_attention_heads;
+        if n_heads == 0 || !hidden.is_multiple_of(n_heads) {
+            return Err(BuildError(format!(
+                "n_embd ({hidden}) must be a positive multiple of n_head ({n_heads})"
+            )));
+        }
+        let head_dim = hidden / n_heads;
+        if head_dim > 128 || !head_dim.is_multiple_of(2) {
+            return Err(BuildError(format!(
+                "head_dim {head_dim} is not supported (the attention kernel needs an even size of at most 128)"
+            )));
+        }
+
+        // c_attn holds q, k and v side by side: [hidden, 3 * hidden], and a
+        // bias of 3 * hidden.
+        let attn = format!("{ckpt}.{}", names.attn);
+        let (qkv, qkv_bias) = self.read_conv1d(&format!("{attn}.c_attn"), hidden, 3 * hidden)?;
+        let [q_w, k_w, v_w] = split_columns(&qkv, hidden);
+        let [q_b, k_b, v_b] = split_columns(&qkv_bias, 1);
+        let own_attn = format!("{own}.self_attn");
+        let square = [hidden, hidden];
+        let (o_w, o_b) = self.read_conv1d(&format!("{attn}.c_proj"), hidden, hidden)?;
+        // The module names hold "c_attn" so that a target of `c_attn` picks
+        // all three, as it does in PEFT, and `q_proj` picks one.
+        let attention = Attention {
+            q_proj: self.gpt2_linear(
+                &format!("{own_attn}.q_proj"),
+                &q_w,
+                square,
+                &q_b,
+                "c_attn.q_proj",
+                seed,
+            )?,
+            k_proj: self.gpt2_linear(
+                &format!("{own_attn}.k_proj"),
+                &k_w,
+                square,
+                &k_b,
+                "c_attn.k_proj",
+                seed,
+            )?,
+            v_proj: self.gpt2_linear(
+                &format!("{own_attn}.v_proj"),
+                &v_w,
+                square,
+                &v_b,
+                "c_attn.v_proj",
+                seed,
+            )?,
+            o_proj: self.gpt2_linear(
+                &format!("{own_attn}.c_proj"),
+                &o_w,
+                square,
+                &o_b,
+                "attn.c_proj",
+                seed,
+            )?,
+            n_heads,
+            head_dim,
+            num_kv_heads: n_heads,
+            dropout_prob: self.config.attention_dropout.unwrap_or(0.0),
+            rope_theta: spec.rope_theta as f32,
+            rope_inv_freq: None,
+            q_norm: None,
+            k_norm: None,
+            window: None,
+            rope: false,
+            fused: FusedSlot::default(),
+        };
+
+        let [_, up, down] = names.mlp_proj;
+        let mlp_ckpt = format!("{ckpt}.{}", names.mlp);
+        let own_mlp = format!("{own}.mlp");
+        let (up_w, up_b) = self.read_conv1d(&format!("{mlp_ckpt}.{up}"), hidden, inner)?;
+        let (down_w, down_b) = self.read_conv1d(&format!("{mlp_ckpt}.{down}"), inner, hidden)?;
+        let mlp = MLP {
+            gate_proj: None,
+            up_proj: self.gpt2_linear(
+                &format!("{own_mlp}.{up}"),
+                &up_w,
+                [hidden, inner],
+                &up_b,
+                &format!("mlp.{up}"),
+                seed,
+            )?,
+            down_proj: self.gpt2_linear(
+                &format!("{own_mlp}.{down}"),
+                &down_w,
+                [inner, hidden],
+                &down_b,
+                &format!("mlp.{down}"),
+                seed,
+            )?,
+            act: spec.act,
+            fused: FusedSlot::default(),
+        };
+        Ok(Lfm2Block {
+            operator_norm: self.build_layer_norm(&format!("{ckpt}.{}", names.operator_norm))?,
+            op: Lfm2LayerOp::Attention(attention),
+            ffn_norm: self.build_layer_norm(&format!("{ckpt}.{}", names.ffn_norm))?,
+            mlp,
+        })
+    }
+
+    /// The learned position table `{ckpt_prefix}wpe.weight`, `[positions, hidden]`,
+    /// as an f32 tensor.
+    fn load_positions(&self, ckpt_prefix: &str) -> Result<Tensor> {
+        let name = format!("{ckpt_prefix}wpe.weight");
+        let (data, shape) = self.read(&name)?;
+        let hidden = self.config.hidden_size;
+        let [positions, width] = shape[..] else {
+            return Err(BuildError(format!("{name} must be 2-D, got {shape:?}")));
+        };
+        if width != hidden || positions == 0 {
+            return Err(BuildError(format!(
+                "{name} has shape {shape:?}, expected [positions, {hidden}]"
+            )));
+        }
+        if let Some(n) = self.config.max_position_embeddings {
+            if n != positions {
+                return Err(BuildError(format!(
+                    "{name} has {positions} positions but the config says n_positions is {n}"
+                )));
+            }
+        }
+        Ok(self.wrap(UnifiedTensor::new(&self.ctx, &data, &shape)))
+    }
+
+    /// The checkpoint's prefix for the GPT-2 names: `transformer.` for a
+    /// `GPT2LMHeadModel` file, empty for a base `GPT2Model` file.
+    fn gpt2_prefix(&self) -> Result<&'static str> {
+        if self.has("transformer.wte.weight")? {
+            Ok("transformer.")
+        } else if self.has("wte.weight")? {
+            Ok("")
+        } else {
+            Err(BuildError(
+                "no GPT-2 token embedding (transformer.wte.weight or wte.weight)".into(),
+            ))
+        }
     }
 
     fn build_conv(&self, prefix: &str, seed: u64) -> Result<Lfm2Conv> {
@@ -574,16 +807,28 @@ impl<'a> Lfm2ModelBuilder<'a> {
         let n_layers = self.config.num_hidden_layers;
         log::info!("building {arch:?} model with {n_layers} layers");
 
-        let (embed_tokens, embed_table) = self.load_embeddings()?;
+        let gpt2 = arch == Architecture::Gpt2;
+        let ckpt_prefix = if gpt2 { self.gpt2_prefix()? } else { "" };
+        let embed_name = if gpt2 {
+            format!("{ckpt_prefix}wte")
+        } else {
+            "model.embed_tokens".to_string()
+        };
+        let (embed_tokens, embed_table) = self.load_embeddings(&embed_name)?;
         let mut layers = Vec::with_capacity(n_layers);
         for i in 0..n_layers {
-            layers.push(self.build_layer(&spec, i)?);
+            layers.push(if gpt2 {
+                self.build_gpt2_layer(&spec, ckpt_prefix, i)?
+            } else {
+                self.build_layer(&spec, i)?
+            });
         }
 
         let mut final_norm = None;
         for name in spec.names.final_norms {
+            let name = format!("{ckpt_prefix}{name}");
             if self.has(&format!("{name}.weight"))? {
-                final_norm = Some(self.build_rms_norm(name)?);
+                final_norm = Some(self.build_norm(&name, spec.norm)?);
                 break;
             }
         }
@@ -592,7 +837,7 @@ impl<'a> Lfm2ModelBuilder<'a> {
                 .names
                 .final_norms
                 .iter()
-                .map(|name| format!("{name}.weight"))
+                .map(|name| format!("{ckpt_prefix}{name}.weight"))
                 .collect();
             BuildError(format!("no final norm ({})", tried.join(" or ")))
         })?;
@@ -606,21 +851,24 @@ impl<'a> Lfm2ModelBuilder<'a> {
             let (data, shape) = match &embed_table {
                 Some((data, shape)) => (data.as_slice(), shape.as_slice()),
                 None => {
-                    read_again = self.read("model.embed_tokens.weight")?;
+                    read_again = self.read(&format!("{embed_name}.weight"))?;
                     (read_again.0.as_slice(), read_again.1.as_slice())
                 }
             };
             let [vocab, hidden] = shape[..] else {
                 return Err(BuildError(format!(
-                    "model.embed_tokens.weight must be 2-D, got {shape:?}"
+                    "{embed_name}.weight must be 2-D, got {shape:?}"
                 )));
             };
             let weight = self.upload_linear_transposed("lm_head.weight", data, vocab, hidden)?;
             self.maybe_add_lora(Linear::new(self.wrap(weight)), "lm_head", 0)
         };
 
-        let model =
+        let mut model =
             Lfm2Model::new(embed_tokens, None, layers, norm_f, lm_head).with_architecture(arch);
+        if spec.positions == Positions::Learned {
+            model = model.with_learned_positions(self.load_positions(ckpt_prefix)?);
+        }
         if let Some(q4) = &self.q4 {
             if !model
                 .named_params()
@@ -638,6 +886,27 @@ impl<'a> Lfm2ModelBuilder<'a> {
             None => model,
         })
     }
+}
+
+/// Splits the row-major matrix `data` of `rows` rows and `3 * width` columns
+/// into three `[rows, width]` matrices by columns: the q, k and v of a GPT-2
+/// `c_attn`. A bias is one row.
+fn split_columns(data: &[f32], rows: usize) -> [Vec<f32>; 3] {
+    let width = data.len() / (3 * rows.max(1));
+    let mut parts = [
+        Vec::with_capacity(rows * width),
+        Vec::with_capacity(rows * width),
+        Vec::with_capacity(rows * width),
+    ];
+    if width == 0 {
+        return parts;
+    }
+    for row in data.chunks_exact(3 * width) {
+        for (part, columns) in parts.iter_mut().zip(row.chunks_exact(width)) {
+            part.extend_from_slice(columns);
+        }
+    }
+    parts
 }
 
 /// Load the model in `model_path` (`config.json` plus safetensors).
@@ -692,7 +961,7 @@ fn lora_seed(layer_seed: u64, module_name: &str) -> u64 {
 #[cfg(test)]
 #[allow(clippy::expect_used)]
 mod tests {
-    use super::{lora_seed, module_matches, Lfm2ModelBuilder, Q4Group, Q4Selection};
+    use super::{lora_seed, module_matches, split_columns, Lfm2ModelBuilder, Q4Group, Q4Selection};
 
     #[test]
     fn lora_seed_is_pinned() {
@@ -730,6 +999,37 @@ mod tests {
         seeds.insert(lora_seed(0, "lm_head"));
         count += 1;
         assert_eq!(seeds.len(), count, "two adapters would share a seed");
+    }
+
+    #[test]
+    fn split_columns_cuts_q_k_and_v_out_of_each_row() {
+        // Two rows of three columns of width 2: [q0 q1 k0 k1 v0 v1].
+        let data = [
+            1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0, 10.0, 11.0, 12.0,
+        ];
+        let [q, k, v] = split_columns(&data, 2);
+        assert_eq!(q, [1.0, 2.0, 7.0, 8.0]);
+        assert_eq!(k, [3.0, 4.0, 9.0, 10.0]);
+        assert_eq!(v, [5.0, 6.0, 11.0, 12.0]);
+        // A bias is one row.
+        let [q, k, v] = split_columns(&data[..6], 1);
+        assert_eq!((q, k, v), (vec![1.0, 2.0], vec![3.0, 4.0], vec![5.0, 6.0]));
+    }
+
+    #[test]
+    fn the_embed_key_covers_the_position_table() {
+        assert!(module_matches("embed", "model.embed_positions.weight"));
+        assert!(module_matches("all", "model.embed_positions.weight"));
+        assert!(!module_matches("attn", "model.layers.0.mlp.c_fc.weight"));
+        assert!(module_matches("mlp", "model.layers.0.mlp.c_fc.weight"));
+        assert!(module_matches(
+            "attn",
+            "model.layers.0.self_attn.c_proj.weight"
+        ));
+        assert!(module_matches(
+            "layers",
+            "model.layers.0.self_attn.q_proj.weight"
+        ));
     }
 
     #[test]

@@ -244,7 +244,14 @@ fn linears_mut(model: &mut Lfm2Model) -> Vec<(String, &mut Linear)> {
             out.push((format!("{p}.self_attn.v_proj"), &mut attn.v_proj));
             out.push((format!("{p}.self_attn.o_proj"), &mut attn.o_proj));
         }
-        out.push((format!("{p}.mlp.gate_proj"), &mut layer.mlp.gate_proj));
+        out.push((
+            format!("{p}.mlp.gate_proj"),
+            layer
+                .mlp
+                .gate_proj
+                .as_mut()
+                .expect("a Llama MLP has a gate"),
+        ));
         out.push((format!("{p}.mlp.up_proj"), &mut layer.mlp.up_proj));
         out.push((format!("{p}.mlp.down_proj"), &mut layer.mlp.down_proj));
     }

@@ -9,7 +9,9 @@ and norm scales, is random and of order 0.1 to 1, so a dropped bias or a
 missing RoPE scaling moves the logits visibly. The config is written in the
 layout of the configs on the Hugging Face hub and read back by transformers,
 so both sides load the same file. A row has its own generator, so adding a row
-does not change the others.
+does not change the others. The gpt2 row has its own writer too: GPT-2 names,
+fused `c_attn` and Conv1D weights stored as [in, out] differ from the Llama
+layout of the other rows.
 
 `ferrotensor-trainer/tests/family_parity.rs` loads each checkpoint on the GPU
 and compares its logits, and the gradients of its LoRA adapters, with the
@@ -25,11 +27,18 @@ Output, for each family NAME:
     OUT_DIR/NAME/model/config.json         the checkpoint config
     OUT_DIR/NAME/model/model.safetensors   weights in Hugging Face layout,
                                            f32, without lm_head.weight when
-                                           the embeddings are tied
+                                           the embeddings are tied (gpt2: the
+                                           names of the hub checkpoint, with no
+                                           `transformer.` prefix, and the
+                                           `attn.bias` and `attn.masked_bias`
+                                           buffers)
     OUT_DIR/NAME/expected.safetensors      `logits` [1, seq, vocab] and
                                            `grad.<name>` [out, in] of the
                                            loss below for every decoder-block
-                                           linear weight
+                                           linear weight (gpt2: in the
+                                           Ferrotensor names, with `c_attn`
+                                           split into q, k and v and every
+                                           Conv1D weight transposed)
     OUT_DIR/NAME/cases.json                input ids, targets, loss, versions
 
 `--real` records transformers' float32 logits of a real checkpoint on 8
@@ -61,6 +70,14 @@ FFN = 128
 
 IDS = [3, 17, 5, 29, 0, 11, 23, 8, 60, 42, 7, 51]
 TARGETS = IDS[1:] + [33]
+
+# GPT-2: vocabulary of 97 (odd, so no kernel can rely on a multiple of 4) and
+# an MLP of 4 * HIDDEN, which is what `n_inner: null` means.
+GPT2_VOCAB = 97
+GPT2_POSITIONS = 128
+GPT2_EPS = 1e-5
+GPT2_LINEARS = ["self_attn.q_proj", "self_attn.k_proj", "self_attn.v_proj", "self_attn.c_proj",
+                "mlp.c_fc", "mlp.c_proj"]
 
 LINEARS = ["self_attn.q_proj", "self_attn.k_proj", "self_attn.v_proj", "self_attn.o_proj",
            "mlp.gate_proj", "mlp.up_proj", "mlp.down_proj"]
@@ -186,6 +203,29 @@ def check_qwen2_window(model, config):
     logits_without_window(model, window_layers={1})
 
 
+def check_gpt2(model, config):
+    """GELU tanh, LayerNorm with epsilon 1e-5 and biases, a fused `c_attn`
+    and learned positions that move the logits."""
+    block = model.transformer.h[0]
+    assert config.activation_function == "gelu_new" and config.n_inner is None
+    assert type(block.mlp.act).__name__ == "NewGELUActivation", type(block.mlp.act)
+    assert block.ln_1.eps == GPT2_EPS and model.transformer.ln_f.eps == GPT2_EPS
+    assert block.ln_1.bias is not None and block.ln_1.bias.abs().max() > 0.1
+    assert block.attn.c_attn.weight.shape == (HIDDEN, 3 * HIDDEN)
+    assert block.attn.c_attn.bias.abs().max() > 0.1, "the biases are not random"
+    assert block.mlp.c_fc.weight.shape == (HIDDEN, 4 * HIDDEN)
+    assert model.transformer.wpe.weight.shape == (GPT2_POSITIONS, HIDDEN)
+    ids = torch.tensor([IDS])
+    with torch.no_grad():
+        with_positions = model(input_ids=ids).logits
+        saved = model.transformer.wpe.weight.clone()
+        model.transformer.wpe.weight.zero_()
+        without_positions = model(input_ids=ids).logits
+        model.transformer.wpe.weight.copy_(saved)
+    moved = (with_positions - without_positions).abs().max().item()
+    assert moved > 0.05, f"the position table does not change the logits ({moved})"
+
+
 @dataclass
 class Row:
     """One family: its transformers class, config and live-feature check."""
@@ -194,6 +234,7 @@ class Row:
     config: dict
     check: Callable
     seed: int = 0
+    kind: str = "llama"
 
 
 FAMILIES = {
@@ -273,10 +314,47 @@ FAMILIES = {
         },
         check=check_llama3,
     ),
+    # GPT-2 as in openai-community/gpt2, small: LayerNorm with a bias,
+    # learned positions, no RoPE, biases on every projection, a fused
+    # `c_attn`, Conv1D weights stored [in, out], an MLP of 4 * HIDDEN with
+    # GELU tanh and a tied head. The vocabulary of 97 is odd.
+    "gpt2": Row(
+        cls="GPT2LMHeadModel",
+        config={
+            "activation_function": "gelu_new",
+            "architectures": ["GPT2LMHeadModel"],
+            "attn_pdrop": 0.0,
+            "bos_token_id": 95,
+            "embd_pdrop": 0.0,
+            "eos_token_id": 96,
+            "initializer_range": 0.02,
+            "layer_norm_epsilon": GPT2_EPS,
+            "model_type": "gpt2",
+            "n_embd": HIDDEN,
+            "n_head": HEADS,
+            "n_inner": None,
+            "n_layer": LAYERS,
+            "n_positions": GPT2_POSITIONS,
+            "reorder_and_upcast_attn": False,
+            "resid_pdrop": 0.0,
+            "scale_attn_by_inverse_layer_idx": False,
+            "scale_attn_weights": True,
+            "tie_word_embeddings": True,
+            "torch_dtype": "float32",
+            "use_cache": False,
+            "vocab_size": GPT2_VOCAB,
+        },
+        check=check_gpt2,
+        seed=3,
+        kind="gpt2",
+    ),
 }
 
 
 def write_family(name, row, out):
+    if row.kind == "gpt2":
+        write_gpt2(name, row, out)
+        return
     family_dir = out / name
     model_dir = family_dir / "model"
     model_dir.mkdir(parents=True, exist_ok=True)
@@ -329,6 +407,87 @@ def write_family(name, row, out):
     weights = {n: p.detach().contiguous() for n, p in model.named_parameters()}
     if tied:
         assert "lm_head.weight" not in weights, "tied lm_head is listed once, as embed_tokens"
+    save_file(weights, model_dir / "model.safetensors")
+    save_file(expected, family_dir / "expected.safetensors")
+    meta = {
+        "generator": "scripts/gen_family_fixtures.py",
+        "family": name,
+        "torch": torch.__version__,
+        "transformers": transformers.__version__,
+        "ids": IDS,
+        "targets": TARGETS,
+        "loss": loss.item(),
+    }
+    (family_dir / "cases.json").write_text(json.dumps(meta, indent=2) + "\n")
+    print(f"wrote {family_dir}: loss {loss.item():.6f}, logits |max| {logits.abs().max().item():.3f}")
+
+
+def write_gpt2(name, row, out):
+    """The GPT-2 fixture: same files as `write_family`, GPT-2 layout."""
+    family_dir = out / name
+    model_dir = family_dir / "model"
+    model_dir.mkdir(parents=True, exist_ok=True)
+    (model_dir / "config.json").write_text(json.dumps(row.config, indent=2) + "\n")
+
+    config = transformers.AutoConfig.from_pretrained(model_dir, attn_implementation="eager")
+    model = getattr(transformers, row.cls)(config).to(torch.float32).eval()
+
+    # Norm scales near 1, biases and both embedding tables wide, everything
+    # else of order 0.1.
+    generator = torch.Generator().manual_seed(row.seed)
+    with torch.no_grad():
+        for param_name, param in model.named_parameters():
+            if param_name.endswith((".ln_1.weight", ".ln_2.weight", "ln_f.weight")):
+                param.copy_(1 + uniform(param.shape, 0.25, generator))
+            elif param_name.endswith(".bias"):
+                param.copy_(uniform(param.shape, 0.5, generator))
+            elif param_name.endswith(("wte.weight", "wpe.weight")):
+                param.copy_(uniform(param.shape, 0.5, generator))
+            else:
+                param.copy_(uniform(param.shape, 0.2, generator))
+
+    assert type(model).__name__ == row.cls, type(model).__name__
+    assert model.config.vocab_size == GPT2_VOCAB and max(IDS) < GPT2_VOCAB
+    assert model.lm_head.weight.data_ptr() == model.transformer.wte.weight.data_ptr(), \
+        f"{name}: GPT-2 ties lm_head to wte"
+    row.check(model, config)
+
+    ids = torch.tensor([IDS])
+    logits = model(input_ids=ids).logits
+    loss = torch.nn.functional.cross_entropy(logits[0], torch.tensor(TARGETS))
+    loss.backward()
+
+    # The gradients in the [out, in] layout of Ferrotensor's weights: a
+    # Conv1D weight is stored [in, out], and `c_attn` holds q, k and v side
+    # by side as column blocks.
+    expected = {"logits": logits.detach().contiguous()}
+
+    def record(internal, grad):
+        assert grad is not None and grad.abs().max() > 0, f"zero gradient for {internal}"
+        expected[f"grad.model.layers.{layer}.{internal}.weight"] = grad.t().contiguous()
+
+    for layer, block in enumerate(model.transformer.h):
+        c_attn = block.attn.c_attn.weight.grad
+        assert c_attn is not None and c_attn.shape == (HIDDEN, 3 * HIDDEN)
+        for part, proj in enumerate(["q_proj", "k_proj", "v_proj"]):
+            record(f"self_attn.{proj}", c_attn[:, part * HIDDEN:(part + 1) * HIDDEN])
+        record("self_attn.c_proj", block.attn.c_proj.weight.grad)
+        record("mlp.c_fc", block.mlp.c_fc.weight.grad)
+        record("mlp.c_proj", block.mlp.c_proj.weight.grad)
+
+    # The names of the hub checkpoint of gpt2: no `transformer.` prefix, no
+    # lm_head, and the two attention buffers that older checkpoints store and
+    # that the model does not read.
+    weights = {}
+    for param_name, param in model.named_parameters():
+        assert param_name.startswith(("transformer.", "lm_head.")), param_name
+        if not param_name.startswith("lm_head."):
+            weights[param_name.removeprefix("transformer.")] = param.detach().contiguous()
+    causal = torch.tril(torch.ones(GPT2_POSITIONS, GPT2_POSITIONS)).view(
+        1, 1, GPT2_POSITIONS, GPT2_POSITIONS)
+    for layer in range(LAYERS):
+        weights[f"h.{layer}.attn.bias"] = causal.clone()
+        weights[f"h.{layer}.attn.masked_bias"] = torch.tensor(-1e4)
     save_file(weights, model_dir / "model.safetensors")
     save_file(expected, family_dir / "expected.safetensors")
     meta = {

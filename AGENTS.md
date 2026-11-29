@@ -110,7 +110,10 @@ no `--json`.
 
 Code 2 covers: a missing model directory, `config.json` or data file; a
 checkpoint the model builder cannot load (a missing or misshapen weight, or a
-`config.json` feature the forward pass lacks: a `hidden_act` other than SiLU,
+`config.json` feature the forward pass lacks: a `hidden_act` other than SiLU
+(for `gpt2`, an `activation_function` other than `gelu_new`, `gelu_pytorch_tanh`,
+`gelu_fast`, `gelu`, `relu` or `silu`, and `scale_attn_by_inverse_layer_idx`,
+`reorder_and_upcast_attn` or `scale_attn_weights: false`),
 a `rope_scaling` or `rope_parameters` type other than `default` and `llama3`
 (linear, dynamic, yarn and longrope are refused), a `llama3` object without
 `factor`, `low_freq_factor` or `high_freq_factor`, or with no context length

@@ -326,7 +326,11 @@ fn uploaded_weights_match_the_old_path_in_every_dtype() {
                     ("self_attn.k_proj", &attn.k_proj, [HIDDEN, HIDDEN]),
                     ("self_attn.v_proj", &attn.v_proj, [HIDDEN, HIDDEN]),
                     ("self_attn.o_proj", &attn.o_proj, [HIDDEN, HIDDEN]),
-                    ("mlp.gate_proj", &mlp.gate_proj, [HIDDEN, FFN]),
+                    (
+                        "mlp.gate_proj",
+                        mlp.gate_proj.as_ref().expect("a Llama MLP has a gate"),
+                        [HIDDEN, FFN],
+                    ),
                     ("mlp.up_proj", &mlp.up_proj, [HIDDEN, FFN]),
                     ("mlp.down_proj", &mlp.down_proj, [FFN, HIDDEN]),
                 ];
