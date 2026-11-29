@@ -1198,6 +1198,17 @@ fn export_adapter(args: ExportAdapterArgs) -> Result<()> {
         )
         .into());
     }
+    if ckpt
+        .metadata
+        .as_ref()
+        .is_some_and(|m| m.pissa_base.is_some())
+    {
+        return Err(unmet(format!(
+            "{}: {}",
+            args.lora.display(),
+            ferrotensor_trainer::peft::PISSA_REFUSAL
+        )));
+    }
     let base_model = args
         .base_model
         .unwrap_or_else(|| args.model.display().to_string());

@@ -12,6 +12,7 @@
 //! the small Gram matrix of the projected matrix. Every random draw comes from
 //! a seeded generator, so a run is reproducible.
 
+use crate::checkpoint::LoraCheckpoint;
 use ferrotensor_graph::family::{family_spec, Architecture};
 use ferrotensor_loader::{Lfm2Config, WeightsContext};
 use std::collections::HashMap;
@@ -641,6 +642,65 @@ pub fn prepare(
             Err(e)
         }
     }
+}
+
+/// Loads the residual weights of a PiSSA `adapter` over the base weights in
+/// `weights`, and returns whether the adapter had any. Merge and export call
+/// it after the base is loaded, so the adapter is added to the weights it was
+/// trained on.
+///
+/// # Errors
+/// When the residual file cannot be read, or holds a tensor that the base does
+/// not have or that has another shape.
+pub fn overlay_residual(
+    weights: &mut WeightsContext,
+    adapter: &LoraCheckpoint,
+) -> Result<bool, String> {
+    let Some(path) = adapter
+        .metadata
+        .as_ref()
+        .and_then(|m| m.pissa_base.as_deref())
+    else {
+        return Ok(false);
+    };
+    let mut residual = WeightsContext::new();
+    residual.load_file(path).map_err(|e| {
+        format!(
+            "cannot read {}, the residual base weights of this PiSSA adapter: {e}",
+            path.display()
+        )
+    })?;
+    for name in residual.tensor_names() {
+        let own = residual
+            .get_tensor_info(name)
+            .map_err(|e| format!("{}: {e}", path.display()))?
+            .ok_or_else(|| format!("{}: {name} has no data", path.display()))?;
+        let base = weights
+            .get_tensor_info(name)
+            .map_err(|e| format!("{name}: {e}"))?
+            .ok_or_else(|| {
+                format!(
+                    "{}: the base model has no tensor {name}; the residual weights are for another model",
+                    path.display()
+                )
+            })?;
+        if base.shape != own.shape {
+            return Err(format!(
+                "{}: {name} is {:?} but the base has {:?}; the residual weights are for another model",
+                path.display(),
+                own.shape,
+                base.shape
+            ));
+        }
+    }
+    drop(residual);
+    weights.load_file(path).map_err(|e| {
+        format!(
+            "cannot read {}, the residual base weights of this PiSSA adapter: {e}",
+            path.display()
+        )
+    })?;
+    Ok(true)
 }
 
 #[cfg(test)]

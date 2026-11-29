@@ -731,6 +731,11 @@ pub fn export_gguf(
 
     let mut weights = WeightsContext::new();
     weights.load_model_dir(model_dir)?;
+    // A PiSSA adapter was trained on residual weights; they replace the
+    // checkpoint's weights of the modules it adapts.
+    if let Some(adapter) = adapter {
+        crate::pissa::overlay_residual(&mut weights, adapter)?;
+    }
     let mut hf_names: Vec<&str> = weights.tensor_names().collect();
     hf_names.sort_unstable();
     if let Some(scales) = hf_names.iter().find(|n| n.ends_with(".scales")) {

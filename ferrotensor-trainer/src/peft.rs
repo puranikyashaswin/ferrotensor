@@ -330,6 +330,11 @@ fn write_peft(
     })
 }
 
+/// Why a PiSSA adapter is not exported to PEFT.
+pub const PISSA_REFUSAL: &str =
+    "this is a PiSSA adapter: it was trained on residual base weights, \
+and PEFT would add it to the checkpoint's own weights; use merge or export-gguf instead";
+
 /// Write `checkpoint` (a Ferrotensor adapter file, read with
 /// [`load_lora_checkpoint`](crate::checkpoint::load_lora_checkpoint)) for
 /// the model described by `config` as a PEFT adapter directory `dir`.
@@ -338,7 +343,9 @@ fn write_peft(
 /// of the base model). Adapters written with the old Llama-block names load
 /// too. Fails, writing nothing, when the model is not Llama-style or its
 /// config is one the builder refuses, the file has no LoRA metadata, or a
-/// tensor is not one PEFT can represent.
+/// tensor is not one PEFT can represent. A PiSSA adapter (`pissa_base` in
+/// its metadata) is refused: PEFT would add it to the checkpoint's own
+/// weights, not to the residual weights it was trained on.
 pub fn export_peft_adapter(
     checkpoint: &LoraCheckpoint,
     config: &Lfm2Config,
@@ -348,6 +355,9 @@ pub fn export_peft_adapter(
     let meta = checkpoint.metadata.as_ref().ok_or(
         "the adapter file has no LoRA metadata (rank/alpha); it was not written by Ferrotensor",
     )?;
+    if meta.pissa_base.is_some() {
+        return Err(PISSA_REFUSAL.into());
+    }
     write_peft_checked(
         checkpoint,
         family_spec(config)?.architecture,
