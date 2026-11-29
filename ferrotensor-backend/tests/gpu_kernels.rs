@@ -3142,6 +3142,7 @@ fn matvec_matches_cpu_for_every_storage_kind() {
                 DType::FP32 => g.engine.matmul(&g.ctx, &xt, w_stored, &y),
                 DType::FP16 => g.engine.matmul_f16b(&g.ctx, &xt, w_stored, &y),
                 DType::Q4 => g.engine.matmul_q4b(&g.ctx, &xt, w_stored, &y),
+                DType::Q8 => g.engine.matmul_q8b(&g.ctx, &xt, w_stored, &y),
             }
             assert_close(
                 &format!("matvec {kind} 1x{k}x{n}"),

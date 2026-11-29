@@ -38,6 +38,7 @@ pub mod memory;
 pub mod pool;
 mod profile;
 pub mod q4;
+pub mod q8;
 mod shader_checks;
 mod tensor;
 
