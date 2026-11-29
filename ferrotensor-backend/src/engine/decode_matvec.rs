@@ -320,13 +320,6 @@ impl ComputeEngine {
         );
     }
 
-    /// The splits of K the router gives a decode product of `[K, N]` on this
-    /// device, 1 for the single pass.
-    #[doc(hidden)]
-    pub fn decode_matvec_auto_splits(&self, k: u32, n: u32) -> u32 {
-        auto_split(k, n, self.split_target).map_or(1, |split| split.splits)
-    }
-
     /// Records a decode product the way the router does: through the split
     /// kernels when [`auto_split`] asks for a split and this device built
     /// them, else through the single pass.
@@ -351,8 +344,8 @@ impl ComputeEngine {
     /// The split-K kernel for `key`, compiled on first use, or `None` when
     /// this device refused it.
     // The module is its own, so a shader error on one backend costs the split
-    // and not the engine. wgpu reports a shader or pipeline error to the
-    // innermost error scope; without a scope it would panic.
+    // and not the engine. `catch_errors` opens the scopes that wgpu needs to
+    // report a validation or internal error; without them it would panic.
     fn decode_matvec_split_kernel(&self, ctx: &WgpuContext, key: Key) -> Option<Arc<Kernel>> {
         let mut cache = self
             .decode_matvec
@@ -435,19 +428,11 @@ fn compile_split(ctx: &WgpuContext, immediates: bool, key: Key) -> Result<Kernel
     if immediates {
         src = immediate_params(&src);
     }
-    let scope = ctx.device.push_error_scope(wgpu::ErrorFilter::Validation);
-    let module = ctx
-        .shader_checks()
-        .module(&ctx.device, "matvec_decode_split", src);
-    if let Some(e) = pollster::block_on(scope.pop()) {
-        return Err(e.to_string());
-    }
-    let scope = ctx.device.push_error_scope(wgpu::ErrorFilter::Validation);
-    let kernel = Kernel::new(ctx, &module, "matvec_decode_split");
-    match pollster::block_on(scope.pop()) {
-        Some(e) => Err(e.to_string()),
-        None => Ok(kernel),
-    }
+    let module = ctx.catch_errors(|| {
+        ctx.shader_checks()
+            .module(&ctx.device, "matvec_decode_split", src)
+    })?;
+    ctx.catch_errors(|| Kernel::new(ctx, &module, "matvec_decode_split"))
 }
 
 #[cfg(test)]
