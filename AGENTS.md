@@ -198,6 +198,16 @@ margin. On the A10G, SmolLM2-1.7B at batch 8 x 1 on a 2,000-example Alpaca
 split (longest sequence 214 tokens) peaked at 19,296 MiB, and the estimate for
 8 x 214 rows is 20,409 MiB, 5.8% above it.
 
+## KV cache type
+
+`generate`, `chat` and `train --sample-prompt` keep the KV cache in f16 by
+default. Each key and value is rounded to f16 as it is written, and attention
+adds in f32, so logits differ slightly from the f32 cache and a greedy token at
+a near tie can differ from earlier runs. `--f32-kv-cache` keeps the f32 cache.
+A layer whose shape the split decode kernel cannot read (a head size that is
+not a multiple of 4 or is above 128, or more than 8 query heads per KV head),
+or a device that cannot build the kernels, keeps f32 whatever the flag says.
+
 ## 4-bit weights (experimental)
 
 `--q4-weights` still fails its quality gate: the untouched base model has a
