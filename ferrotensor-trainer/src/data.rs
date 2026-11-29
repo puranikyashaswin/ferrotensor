@@ -279,12 +279,27 @@ pub fn build_sft_example(
         )
     };
 
+    Ok(sft_example_from_tokens(
+        prompt_tokens,
+        response_tokens,
+        max_len,
+    ))
+}
+
+/// The tokenized half of [`build_sft_example`]: `prompt_tokens` followed by
+/// `response_tokens`, response-masked and cut to `max_len` input tokens, or
+/// `None` when the prompt leaves no room for a supervised response token.
+fn sft_example_from_tokens(
+    prompt_tokens: Vec<u32>,
+    response_tokens: Vec<u32>,
+    max_len: usize,
+) -> Option<TrainingExample> {
     if prompt_tokens.is_empty() || response_tokens.is_empty() {
-        return Ok(None);
+        return None;
     }
     // The first supervised target sits at index prompt_len - 1.
     if max_len < 2 || prompt_tokens.len() > max_len {
-        return Ok(None);
+        return None;
     }
 
     let mut example = TrainingExample::from_sft_prompt_response(prompt_tokens, response_tokens);
@@ -294,9 +309,172 @@ pub fn build_sft_example(
         example.loss_mask.truncate(max_len);
     }
     if example.input_ids.len() < 2 || !example.loss_mask.contains(&1) {
-        return Ok(None);
+        return None;
     }
-    Ok(Some(example))
+    Some(example)
+}
+
+/// One DPO example: a prompt with a preferred (`chosen`) and a dispreferred
+/// (`rejected`) response, each a response-masked [`TrainingExample`] built
+/// as [`build_sft_example`] builds one, so both start with the same prompt.
+#[derive(Clone, Debug)]
+pub struct PreferencePair {
+    /// The prompt followed by the preferred response.
+    pub chosen: TrainingExample,
+    /// The prompt followed by the dispreferred response.
+    pub rejected: TrainingExample,
+}
+
+impl PreferencePair {
+    /// A pair from token ids: `prompt` followed by each response, with the
+    /// loss mask on response targets only and each side cut to `max_len`
+    /// input tokens. `None` when either side keeps no supervised token.
+    pub fn from_tokens(
+        prompt: &[u32],
+        chosen: &[u32],
+        rejected: &[u32],
+        max_len: usize,
+    ) -> Option<Self> {
+        Some(Self {
+            chosen: sft_example_from_tokens(prompt.to_vec(), chosen.to_vec(), max_len)?,
+            rejected: sft_example_from_tokens(prompt.to_vec(), rejected.to_vec(), max_len)?,
+        })
+    }
+
+    /// Supervised (response) target tokens of both sides together.
+    pub fn supervised_tokens(&self) -> usize {
+        [&self.chosen, &self.rejected]
+            .iter()
+            .map(|e| e.loss_mask.iter().filter(|&&m| m != 0).count())
+            .sum()
+    }
+}
+
+/// Tokenize one preference example into a [`PreferencePair`], with the chat
+/// template and response-only masking of [`build_sft_example`]. Pairs where
+/// either side keeps no response token within `max_len` are dropped
+/// (`Ok(None)`).
+///
+/// # Errors
+///
+/// If the tokenizer fails to encode the prompt or a response.
+pub fn build_preference_pair(
+    tokenizer: &Tokenizer,
+    prompt: &str,
+    chosen: &str,
+    rejected: &str,
+    system: Option<&str>,
+    use_chat_template: bool,
+    max_len: usize,
+) -> Result<Option<PreferencePair>, String> {
+    let prompt_tokens = if use_chat_template {
+        tokenizer.encode_chat(system, prompt)?
+    } else {
+        tokenizer.encode(prompt)?
+    };
+    let response = |text: &str| -> Result<Vec<u32>, String> {
+        let mut tokens = tokenizer.encode_continuation(text)?;
+        if use_chat_template {
+            tokens.push(tokenizer.eos_token_id);
+        }
+        Ok(tokens)
+    };
+    Ok(PreferencePair::from_tokens(
+        &prompt_tokens,
+        &response(chosen)?,
+        &response(rejected)?,
+        max_len,
+    ))
+}
+
+/// One raw line or array entry of a preference dataset, before tokenizing.
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
+pub struct PreferenceRecord {
+    /// The user prompt.
+    pub prompt: String,
+    /// The preferred response.
+    pub chosen: String,
+    /// The dispreferred response.
+    pub rejected: String,
+    /// An optional system message.
+    #[serde(default)]
+    pub system: Option<String>,
+}
+
+/// The records of a preference dataset in `content`: a JSON array of
+/// objects when `json_array` is set, else one object per line (blank lines
+/// are skipped). Each object needs `"prompt"`, `"chosen"` and `"rejected"`
+/// and may hold `"system"`.
+///
+/// # Errors
+///
+/// If the content is not that shape. The message names the line of a JSONL
+/// record, and the field serde found missing.
+pub fn parse_preference_records(
+    content: &str,
+    json_array: bool,
+) -> Result<Vec<PreferenceRecord>, String> {
+    const SHAPE: &str = "{\"prompt\": ..., \"chosen\": ..., \"rejected\": ...}";
+    if json_array {
+        return serde_json::from_str(content)
+            .map_err(|e| format!("expected a JSON array of {SHAPE} objects: {e}"));
+    }
+    let mut records = Vec::new();
+    for (line_no, line) in content.lines().enumerate() {
+        if line.trim().is_empty() {
+            continue;
+        }
+        let record = serde_json::from_str::<PreferenceRecord>(line)
+            .map_err(|e| format!("line {}: expected {SHAPE}: {e}", line_no + 1))?;
+        records.push(record);
+    }
+    Ok(records)
+}
+
+/// Read a preference dataset file with [`parse_preference_records`]: a
+/// `.json` file is an array, any other extension is JSONL.
+///
+/// # Errors
+///
+/// If the file cannot be read or is not a preference dataset; the message
+/// starts with the path.
+pub fn read_preference_records<P: AsRef<Path>>(path: P) -> Result<Vec<PreferenceRecord>, String> {
+    let path = path.as_ref();
+    let content = fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let json_array = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("json"));
+    parse_preference_records(&content, json_array).map_err(|e| format!("{}: {e}", path.display()))
+}
+
+/// Tokenize `records` with [`build_preference_pair`]. Pairs where either
+/// side keeps no response token within `max_len` are dropped.
+///
+/// # Errors
+///
+/// If the tokenizer fails to encode a record; the message names its position.
+pub fn build_preference_pairs(
+    records: &[PreferenceRecord],
+    tokenizer: &Tokenizer,
+    use_chat_template: bool,
+    max_len: usize,
+) -> Result<Vec<PreferencePair>, String> {
+    let mut pairs = Vec::with_capacity(records.len());
+    for (i, r) in records.iter().enumerate() {
+        let pair = build_preference_pair(
+            tokenizer,
+            &r.prompt,
+            &r.chosen,
+            &r.rejected,
+            r.system.as_deref(),
+            use_chat_template,
+            max_len,
+        )
+        .map_err(|e| format!("record {}: {e}", i + 1))?;
+        pairs.extend(pair);
+    }
+    Ok(pairs)
 }
 
 impl Default for TextDataset {
@@ -510,6 +688,19 @@ impl<D: Dataset> Iterator for DataLoader<D> {
     }
 }
 
+/// The order of `0..len` for `epoch` of a run seeded with `seed`: the
+/// shuffle a seeded [`DataLoader`] uses, for data it does not hold (such as
+/// preference pairs).
+pub fn shuffled_indices(len: usize, seed: u64, epoch: u64) -> Vec<usize> {
+    let mut indices: Vec<usize> = (0..len).collect();
+    let mut rng = SimpleRng::new(seed ^ epoch.wrapping_mul(0x9E37_79B9_7F4A_7C15));
+    for i in (1..indices.len()).rev() {
+        let j = (rng.next() >> 33) as usize % (i + 1);
+        indices.swap(i, j);
+    }
+    indices
+}
+
 /// Simple LCG random number generator (no external deps)
 struct SimpleRng {
     state: u64,
@@ -589,6 +780,75 @@ mod tests {
     }
 
     #[test]
+    fn preference_pair_masks_only_each_response() {
+        let pair = PreferencePair::from_tokens(&[10, 11, 12], &[20, 21], &[30, 31, 32], 16)
+            .expect("both sides fit");
+        // chosen full = [10,11,12,20,21]; rejected full = [10,11,12,30,31,32].
+        assert_eq!(pair.chosen.input_ids, vec![10, 11, 12, 20]);
+        assert_eq!(pair.chosen.target_ids, vec![11, 12, 20, 21]);
+        assert_eq!(pair.chosen.loss_mask, vec![0, 0, 1, 1]);
+        assert_eq!(pair.rejected.input_ids, vec![10, 11, 12, 30, 31]);
+        assert_eq!(pair.rejected.target_ids, vec![11, 12, 30, 31, 32]);
+        assert_eq!(pair.rejected.loss_mask, vec![0, 0, 1, 1, 1]);
+        assert_eq!(pair.supervised_tokens(), 5);
+        // The same masking as an SFT example of each side.
+        let sft = TrainingExample::from_sft_prompt_response(vec![10, 11, 12], vec![30, 31, 32]);
+        assert_eq!(pair.rejected.loss_mask, sft.loss_mask);
+    }
+
+    #[test]
+    fn preference_pair_is_cut_per_side_and_dropped_without_room() {
+        // max_len 4 keeps the prompt and the first response tokens of each side.
+        let pair = PreferencePair::from_tokens(&[10, 11, 12], &[20, 21], &[30, 31, 32], 4)
+            .expect("both sides keep a response token");
+        assert_eq!(pair.chosen.loss_mask, vec![0, 0, 1, 1]);
+        assert_eq!(pair.rejected.input_ids, vec![10, 11, 12, 30]);
+        assert_eq!(pair.rejected.target_ids, vec![11, 12, 30, 31]);
+        assert_eq!(pair.rejected.loss_mask, vec![0, 0, 1, 1]);
+        // A prompt longer than max_len leaves no response token on either side.
+        assert!(PreferencePair::from_tokens(&[10, 11, 12], &[20], &[30], 2).is_none());
+        // An empty response on one side drops the whole pair.
+        assert!(PreferencePair::from_tokens(&[10, 11, 12], &[20], &[], 16).is_none());
+    }
+
+    #[test]
+    fn preference_records_parse_jsonl_with_an_optional_system() {
+        let text = "{\"prompt\": \"p1\", \"chosen\": \"c1\", \"rejected\": \"r1\"}\n\n\
+                    {\"prompt\": \"p2\", \"chosen\": \"c2\", \"rejected\": \"r2\", \"system\": \"s\"}\n";
+        let records = parse_preference_records(text, false).expect("two records");
+        assert_eq!(records.len(), 2);
+        assert_eq!(records[0].system, None);
+        assert_eq!(records[1].system.as_deref(), Some("s"));
+        assert_eq!(records[1].rejected, "r2");
+    }
+
+    #[test]
+    fn preference_records_parse_a_json_array() {
+        let text = "[{\"prompt\": \"p\", \"chosen\": \"c\", \"rejected\": \"r\"}]";
+        let records = parse_preference_records(text, true).expect("one record");
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0].chosen, "c");
+    }
+
+    #[test]
+    fn preference_records_name_the_line_and_field_that_is_missing() {
+        let text = "{\"prompt\": \"p\", \"chosen\": \"c\", \"rejected\": \"r\"}\n\
+                    {\"prompt\": \"p\", \"chosen\": \"c\"}\n";
+        let err = parse_preference_records(text, false).expect_err("rejected is missing");
+        assert!(err.starts_with("line 2:"), "{err}");
+        assert!(err.contains("missing field `rejected`"), "{err}");
+        let err =
+            parse_preference_records("[{\"prompt\": \"p\"}]", true).expect_err("chosen is missing");
+        assert!(err.contains("missing field `chosen`"), "{err}");
+        // An SFT file is not a preference file.
+        let sft = "{\"prompt\": \"p\", \"response\": \"r\"}";
+        assert!(parse_preference_records(sft, false).is_err());
+        // A JSON object where an array is expected.
+        let object = "{\"prompt\": \"p\", \"chosen\": \"c\", \"rejected\": \"r\"}";
+        assert!(parse_preference_records(object, true).is_err());
+    }
+
+    #[test]
     fn test_dataloader_batching() {
         let dataset = TextDataset::from_sequences(vec![
             vec![1, 2],
@@ -599,6 +859,23 @@ mod tests {
         ]);
         let loader = DataLoader::new(dataset, 2, false);
         assert_eq!(loader.num_batches(), 3);
+    }
+
+    #[test]
+    fn shuffled_indices_follow_the_seeded_loader() {
+        let sequences: Vec<Vec<u32>> = (0..9u32).map(|i| vec![i, i + 100]).collect();
+        let mut loader =
+            DataLoader::new(TextDataset::from_sequences(sequences), 1, true).with_seed(7);
+        loader.set_epoch(3);
+        loader.reset();
+        let from_loader: Vec<usize> = loader.map(|b| b.input_ids[0][0] as usize).collect();
+        let order = shuffled_indices(9, 7, 3);
+        assert_eq!(order, from_loader);
+        assert_ne!(order, (0..9).collect::<Vec<_>>());
+        assert_ne!(order, shuffled_indices(9, 7, 4));
+        let mut sorted = order.clone();
+        sorted.sort_unstable();
+        assert_eq!(sorted, (0..9).collect::<Vec<_>>());
     }
 
     #[test]

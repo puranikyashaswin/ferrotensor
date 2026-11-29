@@ -23,7 +23,7 @@
 //! buffer is the only copy a caller needs to keep: it can drop the separate
 //! weights and ask for one back with [`FusedProjections::projection`].
 
-use super::{AutogradNode, Tensor, GRAD_ENABLED};
+use super::{adapters_enabled, AutogradNode, Tensor, GRAD_ENABLED};
 use ferrotensor_backend::{
     AttentionOptions, ComputeEngine, DType, FusedA, FusedOut, FusedSpec, LoraGrad, LoraMirror,
     LoraProj, RopeFreqs, UnifiedTensor, WgpuContext, LORA_GROUP_MAX, LORA_GROUP_MAX_RANK,
@@ -315,7 +315,8 @@ impl FusedProjections {
                 },
             },
         ));
-        if let (Some(l), Some(u)) = (&self.lora, u) {
+        // Inside `without_adapters` the outputs stay those of the base weights.
+        if let (Some(l), Some(u), true) = (&self.lora, u, adapters_enabled()) {
             let projs: Vec<LoraProj<'_>> =
                 l.b.iter()
                     .zip(outs)
