@@ -112,11 +112,18 @@ fn write_checkpoint(dir: &Path, kind: Kind) {
     }
 }
 
-fn builder(gpu: &Gpu, dir: &Path) -> Lfm2ModelBuilder {
+/// Builds the checkpoint in `dir` after `configure` has set the options of
+/// the builder. The builder borrows the weights, so it cannot be returned.
+fn build_with(
+    gpu: &Gpu,
+    dir: &Path,
+    configure: impl for<'a> FnOnce(Lfm2ModelBuilder<'a>) -> Lfm2ModelBuilder<'a>,
+) -> Lfm2Model {
     let config = ModelLoader::load_config(dir.join("config.json")).expect("config");
     let mut weights = WeightsContext::new();
     weights.load_model_dir(dir).expect("weights");
-    Lfm2ModelBuilder::new(gpu.ctx.clone(), gpu.engine.clone(), &weights, config)
+    let builder = Lfm2ModelBuilder::new(gpu.ctx.clone(), gpu.engine.clone(), &weights, config);
+    configure(builder).build().expect("build")
 }
 
 /// Fills every adapter `B` with values, so that the adapters change the
@@ -140,15 +147,18 @@ fn randomize_lora_b(gpu: &Gpu, model: &Lfm2Model) {
 }
 
 fn build(gpu: &Gpu, dir: &Path, setup: &Setup) -> Lfm2Model {
-    let mut b = builder(gpu, dir).with_f16_weights(setup.f16_weights);
-    if !setup.lora.is_empty() {
-        b = b.with_lora(LoRaConfig {
-            rank: 4,
-            alpha: 8.0,
-            target_modules: setup.lora.iter().map(|m| (*m).to_string()).collect(),
-        });
-    }
-    let model = b.build().expect("build");
+    let model = build_with(gpu, dir, |b| {
+        let b = b.with_f16_weights(setup.f16_weights);
+        if setup.lora.is_empty() {
+            b
+        } else {
+            b.with_lora(LoRaConfig {
+                rank: 4,
+                alpha: 8.0,
+                target_modules: setup.lora.iter().map(|m| (*m).to_string()).collect(),
+            })
+        }
+    });
     if !setup.lora.is_empty() {
         randomize_lora_b(gpu, &model);
     }
@@ -386,10 +396,7 @@ fn a_decode_step_runs_four_fewer_kernels_in_every_layer() {
         let dir = TempDir::new("fused_decode_dispatches");
         write_tiny_llama(dir.path());
         let gpu = gpu();
-        let mut model = builder(&gpu, dir.path())
-            .with_f16_weights(f16_weights)
-            .build()
-            .expect("build");
+        let mut model = build_with(&gpu, dir.path(), |b| b.with_f16_weights(f16_weights));
         let separate = step_dispatches(&gpu, &model);
         model.enable_fused_decode(&gpu.engine).expect("fuse");
         let fused = step_dispatches(&gpu, &model);
@@ -428,10 +435,7 @@ fn the_separate_weights_are_freed() {
     gpu.ctx.memory().set_detailed(true);
     let mut model = {
         let _tag = gpu.ctx.memory().scope(MemoryCategory::BaseWeights);
-        builder(&gpu, dir.path())
-            .with_f16_weights(true)
-            .build()
-            .expect("build")
+        build_with(&gpu, dir.path(), |b| b.with_f16_weights(true))
     };
     let base_bytes = |gpu: &Gpu| {
         gpu.ctx.synchronize();
@@ -539,10 +543,7 @@ fn trainable_weights_and_per_head_norms_stay_separate() {
     // A model whose base weights train needs them as they are.
     let dir = TempDir::new("fused_decode_trainable");
     write_tiny_llama(dir.path());
-    let mut trainable = builder(&gpu, dir.path())
-        .with_trainable_base(true)
-        .build()
-        .expect("build");
+    let mut trainable = build_with(&gpu, dir.path(), |b| b.with_trainable_base(true));
     let groups = trainable.enable_fused_decode(&gpu.engine).expect("fuse");
     assert_eq!(groups, (0, 0), "trainable base weights");
 
@@ -550,7 +551,7 @@ fn trainable_weights_and_per_head_norms_stay_separate() {
     // the rotation, so only its feed-forward fuses.
     let dir = TempDir::new("fused_decode_qwen3");
     write_tiny_qwen3(dir.path());
-    let mut qwen3 = builder(&gpu, dir.path()).build().expect("build");
+    let mut qwen3 = build_with(&gpu, dir.path(), |b| b);
     let groups = qwen3.enable_fused_decode(&gpu.engine).expect("fuse");
     assert_eq!(groups, (0, LAYERS), "per-head norms");
 }

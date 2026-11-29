@@ -233,6 +233,7 @@ impl DecodeGroup {
             && lins.iter().zip(widths).all(|(l, &width)| {
                 l.weight.data.dtype == dtype
                     && !l.weight.requires_grad
+                    && l.half.is_none()
                     && l.weight.data.shape == [rows, width]
             });
         if rows == 0 || !weights_fit {
