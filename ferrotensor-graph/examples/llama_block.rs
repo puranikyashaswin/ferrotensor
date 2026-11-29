@@ -9,6 +9,7 @@
 
 use ferrotensor_autograd::Tensor;
 use ferrotensor_backend::{ComputeEngine, UnifiedTensor, WgpuContext};
+use ferrotensor_graph::family::Act;
 use ferrotensor_graph::{Attention, FusedSlot, Linear, LlamaBlock, RMSNorm, MLP};
 use std::sync::Arc;
 
@@ -35,9 +36,10 @@ fn main() {
 
         // --- Build Layer ---
         let mlp = MLP {
-            gate_proj: Linear::new(w_gate),
+            gate_proj: Some(Linear::new(w_gate)),
             up_proj: Linear::new(w_up),
             down_proj: Linear::new(w_down),
+            act: Act::Silu,
             fused: FusedSlot::default(),
         };
 
@@ -59,6 +61,7 @@ fn main() {
                 q_norm: None,
                 k_norm: None,
                 window: None,
+                rope: true,
                 fused: FusedSlot::default(),
             },
             norm2: RMSNorm::new(w_norm.clone(), 1e-5),

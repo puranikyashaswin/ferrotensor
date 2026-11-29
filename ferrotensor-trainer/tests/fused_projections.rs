@@ -112,7 +112,14 @@ fn groups(model: &Lfm2Model) -> Vec<(Arc<FusedProjections>, Vec<Tensor>)> {
             }
         }
         if let Some(g) = layer.mlp.fused.get() {
-            let a = a_of(&[&layer.mlp.gate_proj, &layer.mlp.up_proj]);
+            let a = a_of(&[
+                layer
+                    .mlp
+                    .gate_proj
+                    .as_ref()
+                    .expect("a Llama MLP has a gate"),
+                &layer.mlp.up_proj,
+            ]);
             out.push((g, a));
         }
     }
@@ -318,7 +325,17 @@ fn base_weights(gpu: &Gpu, model: &Lfm2Model) -> Vec<(String, Vec<f32>)> {
                 out.push((format!("{i}.{n}"), host(gpu, &l.weight)));
             }
         }
-        for (n, l) in [("gate", &layer.mlp.gate_proj), ("up", &layer.mlp.up_proj)] {
+        for (n, l) in [
+            (
+                "gate",
+                layer
+                    .mlp
+                    .gate_proj
+                    .as_ref()
+                    .expect("a Llama MLP has a gate"),
+            ),
+            ("up", &layer.mlp.up_proj),
+        ] {
             out.push((format!("{i}.{n}"), host(gpu, &l.weight)));
         }
     }

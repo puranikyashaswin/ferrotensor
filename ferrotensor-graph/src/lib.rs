@@ -3,6 +3,7 @@
 //! decoders, a sequence [`classifier`] head, and the fused attention layers in
 //! [`flash_attention`].
 
+use crate::family::Act;
 use ferrotensor_autograd::Tensor;
 use ferrotensor_backend::{ComputeEngine, RopeFreqs, UnifiedTensor, WgpuContext};
 use std::collections::HashMap;
@@ -266,35 +267,66 @@ impl Embedding {
     }
 }
 
-/// Root-mean-square layer norm over the last dimension.
+/// Root-mean-square norm over the last dimension, or a LayerNorm (subtract
+/// the mean, divide by the standard deviation, scale and shift) when
+/// [`bias`](Self::bias) is set, as in GPT-2.
 #[derive(Clone)]
 pub struct RMSNorm {
     /// Per-feature scale `[hidden]`.
     pub weight: Tensor,
-    /// Epsilon added to the mean square.
+    /// Epsilon added to the mean square (the variance of a LayerNorm).
     pub eps: f32,
+    /// Per-feature shift `[hidden]` of a LayerNorm; `None` for an RMSNorm.
+    pub bias: Option<Tensor>,
 }
 
 impl RMSNorm {
     /// Wraps a scale vector and epsilon.
     pub fn new(weight: Tensor, eps: f32) -> Self {
-        Self { weight, eps }
+        Self {
+            weight,
+            eps,
+            bias: None,
+        }
+    }
+
+    /// A LayerNorm with scale `weight`, shift `bias` (both `[hidden]`) and
+    /// epsilon `eps`.
+    pub fn layer_norm(weight: Tensor, bias: Tensor, eps: f32) -> Self {
+        Self {
+            weight,
+            eps,
+            bias: Some(bias),
+        }
     }
 
     /// Normalises `input` over its last dimension.
+    #[expect(
+        clippy::expect_used,
+        reason = "the model builder checks that weight and bias have the hidden size, the width of every input"
+    )]
     pub fn forward(&self, engine: &ComputeEngine, input: &Tensor) -> Tensor {
-        Tensor::rms_norm(input, &self.weight, self.eps, engine)
+        match &self.bias {
+            None => Tensor::rms_norm(input, &self.weight, self.eps, engine),
+            Some(bias) => Tensor::layer_norm(input, &self.weight, bias, self.eps, engine)
+                .expect("a LayerNorm whose weight and bias have the width of its input"),
+        }
     }
 
     /// Trainable tensors (weights, then any LoRA adapters).
     pub fn params(&self) -> Vec<Tensor> {
-        vec![self.weight.clone()]
+        let mut p = vec![self.weight.clone()];
+        p.extend(self.bias.iter().cloned());
+        p
     }
 
     /// Parameters keyed by Hugging Face-style names under `prefix`.
     pub fn named_params(&self, prefix: &str) -> HashMap<String, Tensor> {
         let mut map = HashMap::new();
         map.insert(format!("{}.weight", prefix), self.weight.clone());
+        if let Some(bias) = &self.bias {
+            map.insert(format!("{}.bias", prefix), bias.clone());
+        }
         map
     }
 }
@@ -333,6 +365,10 @@ pub struct Attention {
     /// How many positions a token attends to, itself included (Mistral and
     /// Qwen2 sliding-window layers); `None` attends to the whole sequence.
     pub window: Option<u32>,
+    /// Whether q and k are rotated by RoPE. `false` for a family with learned
+    /// position embeddings (GPT-2): the fused path, which rotates inside its
+    /// kernel, refuses such a layer.
+    pub rope: bool,
     /// The fused q, k and v group of a training run, empty unless
     /// [`Lfm2Model::enable_fused_projections`] gave the layer one.
     pub fused: FusedSlot,
@@ -413,9 +449,15 @@ impl Attention {
         let q = per_head_norm(self.q_norm.as_ref(), engine, q, self.head_dim);
         let k = per_head_norm(self.k_norm.as_ref(), engine, k, self.head_dim);
 
-        let freqs = (self.rope_theta, self.rope_inv_freq.as_ref());
-        let q = Tensor::rope_freqs(&q, self.head_dim, pos, freqs, engine);
-        let k = Tensor::rope_freqs(&k, self.head_dim, pos, freqs, engine);
+        let (q, k) = if self.rope {
+            let freqs = (self.rope_theta, self.rope_inv_freq.as_ref());
+            (
+                Tensor::rope_freqs(&q, self.head_dim, pos, freqs, engine),
+                Tensor::rope_freqs(&k, self.head_dim, pos, freqs, engine),
+            )
+        } else {
+            (q, k)
+        };
 
         // Reshape for GQA [batch, seq, n_heads, head_dim]
         let batch = q.data.shape[0];
@@ -496,11 +538,18 @@ impl Attention {
 
     /// Parameters keyed by Hugging Face-style names under `prefix`.
     pub fn named_params(&self, prefix: &str) -> HashMap<String, Tensor> {
+        self.named_params_as(prefix, ["q_proj", "k_proj", "v_proj", "o_proj"])
+    }
+
+    /// [`named_params`](Self::named_params) with `names` for the query, key,
+    /// value and output projections.
+    pub fn named_params_as(&self, prefix: &str, names: [&str; 4]) -> HashMap<String, Tensor> {
+        let [q, k, v, o] = names;
         let mut map = HashMap::new();
-        map.extend(self.q_proj.named_params(&format!("{}.q_proj", prefix)));
-        map.extend(self.k_proj.named_params(&format!("{}.k_proj", prefix)));
-        map.extend(self.v_proj.named_params(&format!("{}.v_proj", prefix)));
-        map.extend(self.o_proj.named_params(&format!("{}.o_proj", prefix)));
+        map.extend(self.q_proj.named_params(&format!("{}.{q}", prefix)));
+        map.extend(self.k_proj.named_params(&format!("{}.{k}", prefix)));
+        map.extend(self.v_proj.named_params(&format!("{}.{v}", prefix)));
+        map.extend(self.o_proj.named_params(&format!("{}.{o}", prefix)));
         if let Some(norm) = &self.q_norm {
             map.extend(norm.named_params(&format!("{}.q_norm", prefix)));
         }
@@ -521,23 +570,32 @@ impl Attention {
     }
 }
 
-/// SwiGLU feed-forward: `down(silu(gate(x)) * up(x))`.
+/// Feed-forward: SwiGLU, `down(silu(gate(x)) * up(x))`, or, without a gate
+/// (GPT-2), `down(act(up(x)))`.
 #[derive(Clone)]
 pub struct MLP {
-    /// Gate projection (passed through SiLU).
-    pub gate_proj: Linear,
+    /// Gate projection (passed through SiLU); `None` for a plain MLP.
+    pub gate_proj: Option<Linear>,
     /// Up projection.
     pub up_proj: Linear,
     /// Down projection back to the hidden size.
     pub down_proj: Linear,
+    /// The activation of a plain MLP; a gated MLP always gates with SiLU.
+    pub act: Act,
     /// The fused gate and up group of a training run, empty unless
-    /// [`Lfm2Model::enable_fused_projections`] gave the layer one.
+    /// [`Lfm2Model::enable_fused_projections`] gave the layer one. A plain
+    /// MLP never has one.
     pub fused: FusedSlot,
 }
 
 impl MLP {
     /// Applies the feed-forward to `[tokens, hidden]` or `[batch, seq, hidden]`.
     pub fn forward(&self, engine: &ComputeEngine, input: &Tensor) -> Tensor {
+        let Some(gate_proj) = &self.gate_proj else {
+            let hidden = self.up_proj.forward(engine, input);
+            let hidden = self.act.apply(engine, &hidden);
+            return self.down_proj.forward(engine, &hidden);
+        };
         if let Some(group) = self.fused_for(input) {
             let fused = Tensor::fused_gate_up_silu(input, &group, engine);
             return self.down_proj.forward(engine, &fused);
@@ -545,7 +603,7 @@ impl MLP {
         let restored = self.unfused_gate_up(&input.ctx);
         let [gate_proj, up_proj] = match &restored {
             Some([gate, up]) => [gate, up],
-            None => [&self.gate_proj, &self.up_proj],
+            None => [gate_proj, &self.up_proj],
         };
         let up = up_proj.forward(engine, input);
         let gate = gate_proj.forward(engine, input);
@@ -557,7 +615,9 @@ impl MLP {
     /// Trainable tensors (weights, then any LoRA adapters).
     pub fn params(&self) -> Vec<Tensor> {
         let mut p = Vec::new();
-        p.extend(self.gate_proj.params());
+        if let Some(gate) = &self.gate_proj {
+            p.extend(gate.params());
+        }
         p.extend(self.up_proj.params());
         p.extend(self.down_proj.params());
         p
@@ -565,23 +625,28 @@ impl MLP {
 
     /// Parameters keyed by Hugging Face-style names under `prefix`.
     pub fn named_params(&self, prefix: &str) -> HashMap<String, Tensor> {
+        self.named_params_as(prefix, ["gate_proj", "up_proj", "down_proj"])
+    }
+
+    /// [`named_params`](Self::named_params) with `names` for the gate, up and
+    /// down projections (the gate name is unused without a gate).
+    pub fn named_params_as(&self, prefix: &str, names: [&str; 3]) -> HashMap<String, Tensor> {
+        let [gate, up, down] = names;
         let mut map = HashMap::new();
-        map.extend(
-            self.gate_proj
-                .named_params(&format!("{}.gate_proj", prefix)),
-        );
-        map.extend(self.up_proj.named_params(&format!("{}.up_proj", prefix)));
-        map.extend(
-            self.down_proj
-                .named_params(&format!("{}.down_proj", prefix)),
-        );
+        if let Some(gate_proj) = &self.gate_proj {
+            map.extend(gate_proj.named_params(&format!("{}.{gate}", prefix)));
+        }
+        map.extend(self.up_proj.named_params(&format!("{}.{up}", prefix)));
+        map.extend(self.down_proj.named_params(&format!("{}.{down}", prefix)));
         map
     }
 
     /// Only the LoRA adapter tensors (what LoRA fine-tuning updates).
     pub fn lora_params(&self) -> Vec<Tensor> {
         let mut p = Vec::new();
-        p.extend(self.gate_proj.lora_params());
+        if let Some(gate) = &self.gate_proj {
+            p.extend(gate.lora_params());
+        }
         p.extend(self.up_proj.lora_params());
         p.extend(self.down_proj.lora_params());
         p

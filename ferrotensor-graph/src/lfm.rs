@@ -179,14 +179,17 @@ impl Lfm2Block {
         match &self.op {
             Lfm2LayerOp::Conv(c) => map.extend(c.named_params(&format!("{}.conv", prefix))),
             Lfm2LayerOp::Attention(a) => {
-                map.extend(a.named_params(&format!("{}.self_attn", prefix)))
+                map.extend(a.named_params_as(&format!("{}.self_attn", prefix), attn_names(arch)))
             }
         }
         map.extend(
             self.ffn_norm
                 .named_params(&format!("{}.{mlp_norm}", prefix)),
         );
-        map.extend(self.mlp.named_params(&format!("{}.{mlp}", prefix)));
+        map.extend(
+            self.mlp
+                .named_params_as(&format!("{}.{mlp}", prefix), mlp_names(arch)),
+        );
         map
     }
 
@@ -206,14 +209,14 @@ impl Lfm2Block {
         let mut map = match &self.op {
             Lfm2LayerOp::Conv(c) => c.named_lora_params(&format!("{}.conv", prefix)),
             Lfm2LayerOp::Attention(a) => a
-                .named_params(&format!("{}.self_attn", prefix))
+                .named_params_as(&format!("{}.self_attn", prefix), attn_names(arch))
                 .into_iter()
                 .filter(|(name, _)| name.contains("lora_"))
                 .collect(),
         };
         map.extend(
             self.mlp
-                .named_params(&format!("{}.{mlp}", prefix))
+                .named_params_as(&format!("{}.{mlp}", prefix), mlp_names(arch))
                 .into_iter()
                 .filter(|(name, _)| name.contains("lora_")),
         );
@@ -225,6 +228,27 @@ impl Lfm2Block {
 fn block_names(arch: Architecture) -> [&'static str; 3] {
     let names = arch.names();
     [names.operator_norm, names.ffn_norm, names.mlp]
+}
+
+/// The names the model gives the query, key, value and output projections of
+/// an attention layer of `arch`. Llama and LFM2 models have always used the
+/// Llama names here; GPT-2 names the output projection `c_proj`, and the
+/// checkpoint's single `c_attn` is already split into the three others.
+pub(crate) fn attn_names(arch: Architecture) -> [&'static str; 4] {
+    match arch {
+        Architecture::Gpt2 => ["q_proj", "k_proj", "v_proj", "c_proj"],
+        Architecture::Llama | Architecture::Lfm2 => ["q_proj", "k_proj", "v_proj", "o_proj"],
+    }
+}
+
+/// The names the model gives the gate, up and down projections of an MLP of
+/// `arch`: the Llama names for Llama and LFM2 models (as always), and the
+/// names of the family table for GPT-2, whose gate name is empty and unused.
+pub(crate) fn mlp_names(arch: Architecture) -> [&'static str; 3] {
+    match arch {
+        Architecture::Gpt2 => arch.names().mlp_proj,
+        Architecture::Llama | Architecture::Lfm2 => ["gate_proj", "up_proj", "down_proj"],
+    }
 }
 
 /// Pairs of (Hugging Face Llama name, name earlier releases used) for the
@@ -275,6 +299,12 @@ pub struct Lfm2Model {
     /// Optional norm applied right after the embedding (neither Llama nor
     /// Hugging Face LFM2 use one; LFM2's `embedding_norm` is its final norm).
     pub embedding_norm: Option<RMSNorm>,
+    /// Learned position embeddings `[positions, hidden]`, added to the token
+    /// embeddings (GPT-2); `None` for a model that rotates q and k with RoPE.
+    /// Frozen unless a call of
+    /// [`with_trainable_base_weights`](Self::with_trainable_base_weights)
+    /// selects it.
+    pub embed_positions: Option<Tensor>,
     /// Blocks.
     pub layers: Vec<Lfm2Block>,
     /// Final norm.
@@ -310,6 +340,7 @@ impl Lfm2Model {
                 ..embed_tokens
             },
             embedding_norm,
+            embed_positions: None,
             layers,
             norm_f,
             lm_head,
@@ -317,6 +348,17 @@ impl Lfm2Model {
             architecture: Architecture::Lfm2,
             checkpoint_blocks: false,
         }
+    }
+
+    /// Adds learned position embeddings `table` (`[positions, hidden]`), which
+    /// the model adds to the token embeddings at positions `start..start + seq`
+    /// of each pass, as GPT-2 does. The table is frozen.
+    pub fn with_learned_positions(mut self, table: Tensor) -> Self {
+        self.embed_positions = Some(Tensor {
+            requires_grad: false,
+            ..table
+        });
+        self
     }
 
     /// Set the family whose parameter names [`named_params`](Self::named_params)
@@ -422,21 +464,30 @@ impl Lfm2Model {
             &mut self.lm_head.weight,
         ];
         weights.extend(self.embedding_norm.iter_mut().map(|n| &mut n.weight));
+        weights.extend(
+            self.embedding_norm
+                .iter_mut()
+                .flat_map(|n| n.bias.iter_mut()),
+        );
+        weights.extend(self.norm_f.bias.iter_mut());
+        weights.extend(self.embed_positions.iter_mut());
         weights.extend(self.lm_head.bias.iter_mut());
         for layer in &mut self.layers {
             let mlp = &mut layer.mlp;
             weights.extend([
                 &mut layer.operator_norm.weight,
                 &mut layer.ffn_norm.weight,
-                &mut mlp.gate_proj.weight,
                 &mut mlp.up_proj.weight,
                 &mut mlp.down_proj.weight,
             ]);
+            weights.extend(mlp.gate_proj.iter_mut().map(|g| &mut g.weight));
             let mut biases = vec![
-                &mut mlp.gate_proj.bias,
+                &mut layer.operator_norm.bias,
+                &mut layer.ffn_norm.bias,
                 &mut mlp.up_proj.bias,
                 &mut mlp.down_proj.bias,
             ];
+            biases.extend(mlp.gate_proj.iter_mut().map(|g| &mut g.bias));
             match &mut layer.op {
                 Lfm2LayerOp::Attention(a) => {
                     weights.extend([
@@ -651,10 +702,7 @@ impl Lfm2Model {
 
         // 1. Embedding
         // Note: Generic Embedding.forward usually handles this, manual here for LFM specific
-        let mut x = self.lookup_embeddings(engine, &ctx, &[input_ids]);
-        if let Some(norm) = &self.embedding_norm {
-            x = norm.forward(engine, &x);
-        }
+        let mut x = self.embed(engine, &ctx, &[input_ids], pos);
 
         // 2. Layers
         for (i, layer) in self.layers.iter().enumerate() {
@@ -814,10 +862,7 @@ impl Lfm2Model {
             "forward_batch: rows must have the same length"
         );
         let ctx = self.embed_tokens.ctx.clone();
-        let mut x = self.lookup_embeddings(engine, &ctx, rows);
-        if let Some(norm) = &self.embedding_norm {
-            x = norm.forward(engine, &x);
-        }
+        let mut x = self.embed(engine, &ctx, rows, 0);
         for (i, layer) in self.layers.iter().enumerate() {
             let seed = dropout_seed.map(|s| crate::dropout::layer_seed(s, i));
             x = self.run_block(layer, engine, &x, 0, None, None, seed);
@@ -860,10 +905,7 @@ impl Lfm2Model {
             self.layers.len()
         );
         let ctx = self.embed_tokens.ctx.clone();
-        let mut x = self.lookup_embeddings(engine, &ctx, rows);
-        if let Some(norm) = &self.embedding_norm {
-            x = norm.forward(engine, &x);
-        }
+        let mut x = self.embed(engine, &ctx, rows, 0);
         let mut states = Vec::with_capacity(deepest + 1);
         states.push(x.clone());
         for layer in &self.layers[..deepest] {
@@ -871,6 +913,40 @@ impl Lfm2Model {
             states.push(x.clone());
         }
         taps.iter().map(|&tap| states[tap].clone()).collect()
+    }
+
+    /// The input of the first block for equally long rows of ids that start
+    /// at position `pos`: the token embeddings, plus the learned position
+    /// embeddings of positions `pos..pos + seq` when the model has them
+    /// (GPT-2), then the embedding norm if there is one.
+    ///
+    /// # Panics
+    /// When the positions run past the end of the position table.
+    fn embed(
+        &self,
+        engine: &ComputeEngine,
+        ctx: &Arc<ferrotensor_backend::WgpuContext>,
+        rows: &[&[u32]],
+        pos: usize,
+    ) -> Tensor {
+        let mut x = self.lookup_embeddings(engine, ctx, rows);
+        if let Some(table) = &self.embed_positions {
+            let seq_len = rows.first().map_or(0, |r| r.len());
+            let positions = table.data.shape.first().copied().unwrap_or(0);
+            assert!(
+                pos + seq_len <= positions,
+                "positions {pos}..{} run past the {positions} learned position embeddings of the model",
+                pos + seq_len
+            );
+            let ids: Vec<u32> = (pos..pos + seq_len).map(|p| p as u32).collect();
+            let position_rows = vec![ids.as_slice(); rows.len()];
+            let learned = Tensor::embedding_gpu(table, &position_rows, engine);
+            x = Tensor::add(&x, &learned, engine);
+        }
+        if let Some(norm) = &self.embedding_norm {
+            x = norm.forward(engine, &x);
+        }
+        x
     }
 
     /// Embeddings `[rows, seq, hidden]` for equally long rows of ids.
@@ -1020,6 +1096,7 @@ impl Lfm2Model {
     /// All trainable tensors.
     pub fn params(&self) -> Vec<Tensor> {
         let mut p = vec![self.embed_tokens.clone()];
+        p.extend(self.embed_positions.iter().cloned());
         if let Some(norm) = &self.embedding_norm {
             p.extend(norm.params());
         }
@@ -1038,6 +1115,9 @@ impl Lfm2Model {
             "model.embed_tokens.weight".to_string(),
             self.embed_tokens.clone(),
         );
+        if let Some(table) = &self.embed_positions {
+            map.insert("model.embed_positions.weight".to_string(), table.clone());
+        }
         if let Some(norm) = &self.embedding_norm {
             map.extend(norm.named_params("model.embedding_norm"));
         }

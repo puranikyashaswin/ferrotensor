@@ -181,7 +181,14 @@ fn linears(model: &Lfm2Model) -> Vec<(String, &Linear)> {
         out.push((format!("{p}.self_attn.k_proj"), &attn.k_proj));
         out.push((format!("{p}.self_attn.v_proj"), &attn.v_proj));
         out.push((format!("{p}.self_attn.o_proj"), &attn.o_proj));
-        out.push((format!("{p}.mlp.gate_proj"), &layer.mlp.gate_proj));
+        out.push((
+            format!("{p}.mlp.gate_proj"),
+            layer
+                .mlp
+                .gate_proj
+                .as_ref()
+                .expect("a Llama MLP has a gate"),
+        ));
         out.push((format!("{p}.mlp.up_proj"), &layer.mlp.up_proj));
         out.push((format!("{p}.mlp.down_proj"), &layer.mlp.down_proj));
     }
@@ -243,7 +250,14 @@ fn load_adapters(gpu: &Gpu, model: &mut Lfm2Model, adapters: &Tensors) {
             set(format!("{p}.self_attn.v_proj"), &mut attn.v_proj);
             set(format!("{p}.self_attn.o_proj"), &mut attn.o_proj);
         }
-        set(format!("{p}.mlp.gate_proj"), &mut layer.mlp.gate_proj);
+        set(
+            format!("{p}.mlp.gate_proj"),
+            layer
+                .mlp
+                .gate_proj
+                .as_mut()
+                .expect("a Llama MLP has a gate"),
+        );
         set(format!("{p}.mlp.up_proj"), &mut layer.mlp.up_proj);
         set(format!("{p}.mlp.down_proj"), &mut layer.mlp.down_proj);
     }
