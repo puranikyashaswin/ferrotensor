@@ -2118,6 +2118,9 @@ pub struct AdamW {
     pub t: f32,
     m_states: HashMap<usize, UnifiedTensor>,
     v_states: HashMap<usize, UnifiedTensor>,
+    /// Learning-rate multiplier of the parameters that have one other than 1,
+    /// keyed like the moments.
+    lr_scales: HashMap<usize, f32>,
     /// While [`step_flat`](Optimizer::step_flat) is in use, the moments of
     /// the parameters it covers live here and not in the maps above.
     flat: Option<FlatState>,
@@ -2148,8 +2151,33 @@ impl AdamW {
             t: 0.0,
             m_states: HashMap::new(),
             v_states: HashMap::new(),
+            lr_scales: HashMap::new(),
             flat: None,
         }
+    }
+
+    /// Gives `params` a learning rate of `scale` times [`lr`](Self::lr), as LoRA+ does for the `B` matrices.
+    ///
+    /// # Errors
+    /// When `scale` is not finite and positive. Nothing is changed then.
+    pub fn set_lr_scale(&mut self, params: &[Tensor], scale: f32) -> Result<(), String> {
+        // A scale of 1 clears the entry. While any entry is left,
+        // `supports_flat_step` is false and the trainer steps one tensor at a
+        // time, because the flat step has one learning rate.
+        if !scale.is_finite() || scale <= 0.0 {
+            return Err(format!(
+                "the learning-rate scale must be finite and positive, got {scale}"
+            ));
+        }
+        for param in params {
+            let key = Arc::as_ptr(&param.data) as usize;
+            if scale == 1.0 {
+                self.lr_scales.remove(&key);
+            } else {
+                self.lr_scales.insert(key, scale);
+            }
+        }
+        Ok(())
     }
 
     /// Take one optimization step. Every parameter that holds a gradient
@@ -2207,8 +2235,18 @@ impl AdamW {
                     .entry(key)
                     .or_insert_with(|| UnifiedTensor::zeros(&param.ctx, &param.data.shape));
 
-                self.engine
-                    .adamw_update(&param.ctx, &param.data, grad, m, v, &p);
+                let scaled = self
+                    .lr_scales
+                    .get(&key)
+                    .map(|&s| AdamParams { lr: p.lr * s, ..p });
+                self.engine.adamw_update(
+                    &param.ctx,
+                    &param.data,
+                    grad,
+                    m,
+                    v,
+                    scaled.as_ref().unwrap_or(&p),
+                );
             }
         }
     }
@@ -2271,6 +2309,11 @@ impl AdamW {
     /// into a temporary buffer, updated by one dispatch against `grads` and the
     /// flat moments, and copied back.
     fn apply_flat_step(&mut self, params: &[Tensor], grads: &FlatGrads) -> Result<(), String> {
+        if !self.lr_scales.is_empty() {
+            return Err(
+                "a flat step uses one learning rate, but some parameters have a scale".to_string(),
+            );
+        }
         let ts: Vec<&Tensor> = params
             .iter()
             .filter(|p| p.grad.borrow().is_some())
@@ -2336,7 +2379,8 @@ impl Optimizer for AdamW {
         AdamW::try_step(self, params)
     }
     fn supports_flat_step(&self) -> bool {
-        true
+        // One dispatch over all parameters uses one learning rate.
+        self.lr_scales.is_empty()
     }
     fn step_flat(&mut self, params: &[Tensor], grads: &FlatGrads) -> Result<(), String> {
         self.apply_flat_step(params, grads)
