@@ -614,6 +614,29 @@ impl Lfm2Model {
         self.head_on_rows(engine, x, head_rows)
     }
 
+    /// The logits of the last of `input_ids` (one row of `vocab` values), the
+    /// first of which is at `pos`, with the final norm and `lm_head` run on
+    /// that position alone: a cached prefill skips the vocab-sized matmul and
+    /// the logits buffer of every other prompt row. The keys and values of all
+    /// of `input_ids` still join `cache`. A single id has no other row to
+    /// skip and takes the plain head, which saves the gather on every decode
+    /// step. `input_ids` must not be empty.
+    pub fn forward_last_row(
+        &self,
+        engine: &ComputeEngine,
+        input_ids: &[u32],
+        pos: usize,
+        cache: Option<&mut crate::KVCache>,
+    ) -> Tensor {
+        let x = self.blocks_output(engine, input_ids, pos, cache, None, None);
+        match input_ids.len() {
+            0 | 1 => self
+                .lm_head
+                .forward(engine, &self.norm_f.forward(engine, &x)),
+            n => self.head_on_rows(engine, x, &[(n - 1) as u32]),
+        }
+    }
+
     /// The embedding and every block: hidden states `[1, seq, hidden]`.
     fn blocks_output(
         &self,

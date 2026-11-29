@@ -338,6 +338,69 @@ fn kv_cache_decoding_matches_the_full_forward() {
     assert_close(&decoded, &full, 1e-4, "cached decoding vs full forward");
 }
 
+/// Cached decoding with `forward_last_row`: every call returns one row of
+/// `VOCAB` logits, which must equal the row of the CPU reference at the
+/// position of the call's last id. The prompt of 4 ids and each later single
+/// id run the two shapes of the head (gathered row, plain head).
+fn assert_last_rows_match_the_reference(tag: &str, f16_weights: bool, tol: f32) {
+    let (_dir, gpu, weights, model) = setup(tag, false, f16_weights);
+    let expected = reference_forward(&weights, &IDS);
+    let row = |pos: usize| &expected[pos * VOCAB..(pos + 1) * VOCAB];
+    let mut cache = model.new_kv_cache(IDS.len()).expect("all-attention model");
+    let prompt = 4;
+    let out = model.forward_last_row(&gpu.engine, &IDS[..prompt], 0, Some(&mut cache));
+    assert!(!out.requires_grad, "cached prefill requires a gradient");
+    let actual = host(&gpu, &out);
+    assert_eq!(actual.len(), VOCAB, "prefill must return one row");
+    assert_close(&actual, row(prompt - 1), tol, "prefill last row");
+    for pos in prompt..IDS.len() {
+        let out = model.forward_last_row(&gpu.engine, &IDS[pos..=pos], pos, Some(&mut cache));
+        let actual = host(&gpu, &out);
+        assert_eq!(actual.len(), VOCAB, "step {pos} must return one row");
+        assert_close(&actual, row(pos), tol, &format!("cached step {pos}"));
+    }
+}
+
+#[test]
+#[ignore = "needs a GPU"]
+fn last_row_logits_with_a_kv_cache_match_the_cpu_reference() {
+    assert_last_rows_match_the_reference("last-row-f32", false, REFERENCE_TOL);
+}
+
+/// Same with f16 weights, where the final norm and head run on the gathered
+/// row too; the bound is that of `f16_base_weights_stay_close_to_f32`.
+#[test]
+#[ignore = "needs a GPU"]
+fn last_row_logits_with_f16_weights_match_the_cpu_reference() {
+    assert_last_rows_match_the_reference("last-row-f16", true, 1e-2);
+}
+
+/// Without a cache: `forward_head_rows` at the last position of a prompt, and
+/// `forward_last_row` on a single id, both against the CPU reference.
+#[test]
+#[ignore = "needs a GPU"]
+fn last_row_logits_without_a_cache_match_the_cpu_reference() {
+    let (_dir, gpu, weights, model) = setup("last-row-nocache", false, false);
+    let expected = reference_forward(&weights, &IDS);
+    let last = IDS.len() - 1;
+    let out = model.forward_head_rows(&gpu.engine, &IDS, None, &[last as u32]);
+    let actual = host(&gpu, &out);
+    assert_eq!(actual.len(), VOCAB, "one row");
+    assert_close(
+        &actual,
+        &expected[last * VOCAB..],
+        REFERENCE_TOL,
+        "head_rows last row",
+    );
+    let single = model.forward_last_row(&gpu.engine, &IDS[..1], 0, None);
+    assert_close(
+        &host(&gpu, &single),
+        &expected[..VOCAB],
+        REFERENCE_TOL,
+        "one-id pass",
+    );
+}
+
 #[test]
 #[ignore = "needs a GPU"]
 fn embedding_lookup_copies_rows_as_a_constant() {
