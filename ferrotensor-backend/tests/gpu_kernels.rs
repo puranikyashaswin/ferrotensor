@@ -15,8 +15,9 @@ mod common;
 
 use common::attention::{causal_rule, cpu_attention, cpu_attention_backward, cpu_attention_lse};
 use ferrotensor_backend::{
-    q4, AdamParams, AttentionOptions, ComputeEngine, DType, Epilogue, MatmulPath, MemoryCategory,
-    SkinnyTile, SmallMTile, UnifiedTensor, WgpuContext, MASKED_CE_SKIP, SUM_SQUARES_CHUNK,
+    q4, q8, AdamParams, AttentionOptions, ComputeEngine, DType, Epilogue, MatmulPath,
+    MemoryCategory, SkinnyTile, SmallMTile, UnifiedTensor, WgpuContext, MASKED_CE_SKIP,
+    SUM_SQUARES_CHUNK,
 };
 use q4::Q4Group;
 use std::io::Write as _;
@@ -4806,4 +4807,376 @@ fn an_f16_cache_holds_half_the_bytes() {
         let back = pollster::block_on(half.to_vec_widened(&g.ctx)).unwrap();
         assert_eq!(back, vec![0.0; values as usize]);
     }
+}
+
+// ---------------------------------------------------------------------------
+// 8-bit base weights
+// ---------------------------------------------------------------------------
+
+/// The 8-bit weight and the f32 values it decodes to, the reference of
+/// every Q8 test: the host round trip, which the unit tests of `q8.rs`
+/// check against an f64 quantiser.
+fn q8_weight(w: &[f32], k: usize, n: usize) -> (UnifiedTensor, Vec<f32>) {
+    let g = gpu();
+    let seen = q8::dequantize(&q8::quantize(w, k, n).unwrap(), k, n);
+    (
+        UnifiedTensor::from_f32_as_q8(&g.ctx, w, &[k, n]).unwrap(),
+        seen,
+    )
+}
+
+#[test]
+#[ignore = "needs a GPU; run with --ignored --test-threads=1"]
+fn q8_weights_take_eight_and_a_half_bits_each() {
+    // 1 byte per weight plus one f16 scale per 32 weights, counted by the
+    // memory tracker under the current category, apart from f16 and 4-bit.
+    let g = gpu();
+    assert!(g.engine.q8_available(&g.ctx), "this device cannot run Q8");
+    let (k, n) = (2048, 2048);
+    let w = rand_vec(k * n, 810);
+    let before = *g
+        .ctx
+        .memory()
+        .current()
+        .category(MemoryCategory::BaseWeights);
+    let w_q = {
+        let _tag = g.ctx.memory().scope(MemoryCategory::BaseWeights);
+        UnifiedTensor::from_f32_as_q8(&g.ctx, &w, &[k, n]).unwrap()
+    };
+    let bytes = (k * n + 2 * (k * n / 32)) as u64;
+    assert_eq!(bytes, 4_456_448);
+    assert_eq!(w_q.dtype, DType::Q8);
+    assert_eq!(w_q.shape, vec![k, n]);
+    assert_eq!(w_q.size_in_bytes(), bytes);
+    assert_eq!(w_q.size_in_bytes(), 4 * q8::packed_words(k, n) as u64);
+    assert_eq!(w_q.memory_category(), MemoryCategory::BaseWeights);
+    let after = *g
+        .ctx
+        .memory()
+        .current()
+        .category(MemoryCategory::BaseWeights);
+    assert_eq!(after.allocated_bytes - before.allocated_bytes, bytes);
+    assert_eq!(after.q8_bytes - before.q8_bytes, bytes);
+    assert_eq!(after.q4_bytes, before.q4_bytes);
+    assert_eq!(after.f16_bytes, before.f16_bytes);
+    drop(w_q);
+    let freed = *g
+        .ctx
+        .memory()
+        .current()
+        .category(MemoryCategory::BaseWeights);
+    assert_eq!(freed.q8_bytes, before.q8_bytes);
+}
+
+#[test]
+#[ignore = "needs a GPU; run with --ignored --test-threads=1"]
+fn q8_upload_rejects_non_finite_weights_and_other_ranks() {
+    let g = gpu();
+    let live = g.ctx.memory().live_bytes();
+    let err =
+        UnifiedTensor::from_f32_as_q8(&g.ctx, &[0.0, f32::NAN, 1.0, 2.0], &[2, 2]).unwrap_err();
+    assert!(
+        matches!(err, q8::Q8Error::NonFinite { row: 0, col: 1, .. }),
+        "{err:?}"
+    );
+    let err = UnifiedTensor::from_f32_as_q8(&g.ctx, &[0.0; 8], &[2, 2, 2]).unwrap_err();
+    assert!(matches!(err, q8::Q8Error::NotMatrix { rank: 3 }), "{err:?}");
+    assert_eq!(g.ctx.memory().live_bytes(), live, "nothing was uploaded");
+}
+
+/// Shapes of a linear layer as (name, K, N): the SmolLM2 projections of
+/// `SMOLLM2_PROJECTIONS` and the Llama-3.2-1B ones (hidden 2048, 8 KV heads
+/// of 64, MLP 8192; its 128256-row `lm_head` is left out, which would hold
+/// a gigabyte of f32 on the host), then odd sizes: K not a multiple of 32
+/// or of 4, and N not a multiple of 32.
+const Q8_SHAPES: &[(&str, usize, usize)] = &[
+    ("smollm2 135M q/o", 576, 576),
+    ("smollm2 135M k/v", 576, 192),
+    ("smollm2 135M gate/up", 576, 1536),
+    ("smollm2 135M down", 1536, 576),
+    ("smollm2 135M lm_head", 576, 49152),
+    ("smollm2 360M q/o", 960, 960),
+    ("smollm2 360M k/v", 960, 320),
+    ("smollm2 360M down", 2560, 960),
+    ("smollm2 1.7B q/o", 2048, 2048),
+    ("smollm2 1.7B gate/up", 2048, 8192),
+    ("smollm2 1.7B down", 8192, 2048),
+    ("llama 1B q/o", 2048, 2048),
+    ("llama 1B k/v", 2048, 512),
+    ("llama 1B gate/up", 2048, 8192),
+    ("llama 1B down", 8192, 2048),
+    ("odd 100x70", 100, 70),
+    ("odd 33x5", 33, 5),
+    ("odd 7x3", 7, 3),
+    ("odd 4x1", 4, 1),
+    ("odd 300x299", 300, 299),
+    ("odd 1030x131", 1030, 131),
+];
+
+#[test]
+#[ignore = "needs a GPU; run with --ignored --test-threads=1"]
+fn q8_decode_matches_f64_of_the_decoded_weights() {
+    // One row against every shape, on every path a Q8 weight has: the
+    // router, the tile kernel, the single-pass matvec and the matvec split
+    // over 1, 2, 5 and 64 ranges of K. The matvec paths need a K that is a
+    // multiple of 4 and refuse the others; those shapes run the router and
+    // the tile kernel only. The reference is f64 on the decoded weight, so
+    // only the f32 summation differs (about 1e-5 at K = 8192). The
+    // tolerance is 2e-4 + 1e-4 * |want|: a wrong scale or a wrong index
+    // moves whole blocks by far more, and one wrong code by about
+    // |x| * 8e-4, which is the least it can see.
+    // Epilogue::STORE must not read a NaN in `out`; the blend reads it.
+    let g = gpu();
+    let limit = g.ctx.device.limits().max_storage_buffer_binding_size;
+    let blend = Epilogue {
+        alpha: 0.5,
+        beta: 0.25,
+    };
+    for (seed, &(name, k, n)) in Q8_SHAPES.iter().enumerate() {
+        let seed = seed as u64;
+        if 4 * q8::packed_words(k, n) as u64 > limit {
+            eprintln!("skipping {name}: over this device's max_storage_buffer_binding_size");
+            continue;
+        }
+        let w: Vec<f32> = rand_vec(k * n, 11_000 + seed)
+            .iter()
+            .map(|v| v * 0.1)
+            .collect();
+        let (b, seen) = q8_weight(&w, k, n);
+        let x = rand_vec(k, 11_100 + seed);
+        let x_up = upload(&x, &[1, k]);
+        let before = rand_vec(n, 11_200 + seed);
+        let mut paths = vec![MatmulPath::Auto, MatmulPath::Previous];
+        if k % 4 == 0 {
+            paths.push(MatmulPath::DecodeMatvec { subgroup: false });
+            for splits in [1, 2, 5, 64] {
+                paths.push(MatmulPath::DecodeMatvecSplit {
+                    subgroup: false,
+                    splits,
+                });
+            }
+        }
+        let product = f64_matmul(&x, &seen, (1, k, n), false);
+        for (label, ep, init) in [
+            ("store", Epilogue::STORE, vec![f32::NAN; n]),
+            ("blend", blend, before.clone()),
+        ] {
+            let want: Vec<f32> = product
+                .iter()
+                .zip(&init)
+                .map(|(&p, &o)| {
+                    let kept = if ep == Epilogue::STORE {
+                        0.0
+                    } else {
+                        ep.beta * o
+                    };
+                    ep.alpha * p + kept
+                })
+                .collect();
+            for &path in &paths {
+                let out = upload(&init, &[1, n]);
+                let launch = g
+                    .engine
+                    .matmul_with_path_into(&g.ctx, false, [&x_up, &b, &out], path, ep)
+                    .unwrap();
+                assert_eq!(launch, None, "{name} {path:?}: no small-M launch");
+                assert_close(
+                    &format!("{name} {label} 1x{k}x{n} {path:?}"),
+                    &read(&out),
+                    &want,
+                    2e-4,
+                    1e-4,
+                );
+            }
+        }
+    }
+}
+
+#[test]
+#[ignore = "needs a GPU; run with --ignored --test-threads=1"]
+fn q8_tile_kernel_matches_f64_for_many_rows() {
+    // Prefill and every product of more than one row run the tile kernel,
+    // the router's pick and the forced one alike; rows around the 64-row
+    // tile edge, with K and N off the 32 and 64 grids.
+    let g = gpu();
+    for (seed, &(k, n)) in [(576, 576), (960, 320), (100, 70), (33, 5), (2048, 2048)]
+        .iter()
+        .enumerate()
+    {
+        let seed = seed as u64;
+        let w: Vec<f32> = rand_vec(k * n, 12_000 + seed)
+            .iter()
+            .map(|v| v * 0.1)
+            .collect();
+        let (b, seen) = q8_weight(&w, k, n);
+        for m in [2, 8, 16, 63, 64, 65, 130] {
+            let a = rand_vec(m * k, 12_100 + 200 * seed + m as u64);
+            let a_up = upload(&a, &[m, k]);
+            let want = f64_matmul(&a, &seen, (m, k, n), false);
+            for path in [MatmulPath::Auto, MatmulPath::Previous] {
+                let out = zeros(&[m, n]);
+                g.engine
+                    .matmul_with_path(&g.ctx, false, &a_up, &b, &out, path)
+                    .unwrap();
+                assert_close(
+                    &format!("q8 {m}x{k}x{n} {path:?}"),
+                    &read(&out),
+                    &want,
+                    2e-4,
+                    1e-4,
+                );
+            }
+            // The public wrapper takes the same route as Auto.
+            let out = zeros(&[m, n]);
+            g.engine.matmul_q8b(&g.ctx, &a_up, &b, &out);
+            assert_close(
+                &format!("matmul_q8b {m}x{k}x{n}"),
+                &read(&out),
+                &want,
+                2e-4,
+                1e-4,
+            );
+        }
+    }
+}
+
+#[test]
+#[ignore = "needs a GPU; run with --ignored --test-threads=1"]
+fn q8_matvec_is_deterministic_and_the_paths_agree_with_each_other() {
+    // The slices and the splits are added in a fixed order, so two runs give
+    // the same bits; the single pass and the tile kernel add in another
+    // order and agree to f32 noise.
+    let g = gpu();
+    let (k, n) = (2048, 2048);
+    let w: Vec<f32> = rand_vec(k * n, 13_000).iter().map(|v| v * 0.1).collect();
+    let (b, _) = q8_weight(&w, k, n);
+    let x_up = upload(&rand_vec(k, 13_001), &[1, k]);
+    for path in [
+        MatmulPath::Auto,
+        MatmulPath::DecodeMatvec { subgroup: false },
+        MatmulPath::DecodeMatvecSplit {
+            subgroup: false,
+            splits: 5,
+        },
+        MatmulPath::Previous,
+    ] {
+        let run = || {
+            let out = zeros(&[1, n]);
+            g.engine
+                .matmul_with_path(&g.ctx, false, &x_up, &b, &out, path)
+                .unwrap();
+            read(&out)
+        };
+        let first = run();
+        let again = run();
+        assert!(
+            first
+                .iter()
+                .zip(&again)
+                .all(|(a, b)| a.to_bits() == b.to_bits()),
+            "{path:?} is not deterministic"
+        );
+    }
+    let read_path = |path| {
+        let out = zeros(&[1, n]);
+        g.engine
+            .matmul_with_path(&g.ctx, false, &x_up, &b, &out, path)
+            .unwrap();
+        read(&out)
+    };
+    assert_close(
+        "single pass vs tile",
+        &read_path(MatmulPath::DecodeMatvec { subgroup: false }),
+        &read_path(MatmulPath::Previous),
+        2e-4,
+        1e-4,
+    );
+}
+
+#[test]
+#[ignore = "needs a GPU; run with --ignored --test-threads=1"]
+fn q8_matmul_refuses_what_it_cannot_run() {
+    let g = gpu();
+    let (k, n) = (64, 40);
+    let w = rand_vec(k * n, 14_000);
+    let (b, _) = q8_weight(&w, k, n);
+    let x1 = upload(&rand_vec(k, 14_001), &[1, k]);
+    let x2 = upload(&rand_vec(2 * k, 14_002), &[2, k]);
+    let out1 = zeros(&[1, n]);
+    let out2 = zeros(&[2, n]);
+    let run = |transposed_b, a: &UnifiedTensor, out: &UnifiedTensor, path| {
+        g.engine
+            .matmul_with_path(&g.ctx, transposed_b, a, &b, out, path)
+    };
+    let split = |splits| MatmulPath::DecodeMatvecSplit {
+        subgroup: false,
+        splits,
+    };
+    assert!(run(false, &x1, &out1, MatmulPath::Auto).is_ok());
+    let refusals = [
+        ("transposed b", run(true, &x1, &out1, MatmulPath::Auto)),
+        (
+            "small-M",
+            run(
+                false,
+                &x2,
+                &out2,
+                MatmulPath::SmallM {
+                    tile: None,
+                    split: None,
+                },
+            ),
+        ),
+        (
+            "matvec on two rows",
+            run(
+                false,
+                &x2,
+                &out2,
+                MatmulPath::DecodeMatvec { subgroup: false },
+            ),
+        ),
+        (
+            "subgroup matvec",
+            run(
+                false,
+                &x1,
+                &out1,
+                MatmulPath::DecodeMatvec { subgroup: true },
+            ),
+        ),
+        ("zero splits", run(false, &x1, &out1, split(0))),
+        ("65 splits", run(false, &x1, &out1, split(65))),
+    ];
+    for (what, result) in refusals {
+        assert!(result.is_err(), "{what} must be refused");
+    }
+    // K = 7 is not a multiple of 4: the matvec refuses it, the router runs
+    // the tile kernel.
+    let w7 = rand_vec(7 * n, 14_003);
+    let (b7, seen7) = q8_weight(&w7, 7, n);
+    let x7 = rand_vec(7, 14_004);
+    let x7_up = upload(&x7, &[1, 7]);
+    let out = zeros(&[1, n]);
+    assert!(g
+        .engine
+        .matmul_with_path(
+            &g.ctx,
+            false,
+            &x7_up,
+            &b7,
+            &out,
+            MatmulPath::DecodeMatvec { subgroup: false }
+        )
+        .is_err());
+    g.engine
+        .matmul_with_path(&g.ctx, false, &x7_up, &b7, &out, MatmulPath::Auto)
+        .unwrap();
+    assert_close(
+        "k = 7 through the router",
+        &read(&out),
+        &f64_matmul(&x7, &seen7, (1, 7, n), false),
+        1e-4,
+        1e-4,
+    );
 }
