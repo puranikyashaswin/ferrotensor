@@ -259,6 +259,13 @@ impl UnifiedTensor {
         Self::new(context, &data, shape)
     }
 
+    /// A zero-filled `f16` tensor: two values per 32-bit word, so an odd
+    /// count gets one word of padding.
+    pub fn zeros_f16(context: &WgpuContext, shape: &[usize]) -> Self {
+        let words = shape.iter().product::<usize>().div_ceil(2).max(1);
+        Self::from_bytes_with_dtype(context, &vec![0u8; words * 4], shape, DType::FP16)
+    }
+
     /// A zero-filled `f32` tensor from the buffer pool, cleared on the GPU.
     ///
     /// Unlike [`zeros`](Self::zeros) it uploads nothing from the host, so a

@@ -197,6 +197,7 @@ fn train_args(args: &PretrainArgs, seq_len: usize) -> TrainArgs {
             device: args.device,
             f32_weights: true,
             f16_weights: false,
+            f32_kv_cache: false,
             q4_weights: false,
             q4: Q4Args::default(),
         },

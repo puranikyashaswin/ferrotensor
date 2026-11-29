@@ -38,7 +38,7 @@ use ferrotensor_backend::{
 use ferrotensor_graph::family::family_spec;
 use ferrotensor_graph::lfm::{legacy_llama_name, Lfm2Model};
 use ferrotensor_graph::model_builder::{module_matches, Lfm2ModelBuilder, LoRaConfig, Q4Selection};
-use ferrotensor_graph::{FuseChoice, FusedMode, KVCache, KVCacheLayer};
+use ferrotensor_graph::{FuseChoice, FusedMode, KVCache, KVCacheLayer, KvCacheDtype};
 use ferrotensor_loader::{Lfm2Config, ModelLoader, Sampler, Tokenizer, WeightsContext};
 use ferrotensor_trainer::checkpoint::{
     apply_checkpoint, load_lora_checkpoint, save_lora_checkpoint, upgrade_optimizer_names,
@@ -234,6 +234,14 @@ struct ModelArgs {
     /// Frozen base weights are already f16 by default; kept for compatibility.
     #[arg(long, hide = true, conflicts_with = "f32_weights")]
     f16_weights: bool,
+    /// Keep the KV cache of `generate`, `chat` and `train --sample-prompt` in
+    /// f32 instead of the default f16. f16 halves the cache and attention
+    /// still adds in f32; each cached key and value is rounded to f16, so
+    /// logits differ slightly from an f32 cache. A layer the split decode
+    /// kernel cannot read (a head size off a multiple of 4 or above 128, more
+    /// than 8 query heads per KV head) keeps f32 either way.
+    #[arg(long)]
+    f32_kv_cache: bool,
     /// Store the frozen weights of the decoder blocks at 4 bits (affine,
     /// groups of 64, about 4.5 bits per weight; computation stays f32).
     /// This changes the model's outputs: it computes with the decoded
@@ -246,6 +254,17 @@ struct ModelArgs {
     q4_weights: bool,
     #[command(flatten)]
     q4: Q4Args,
+}
+
+impl ModelArgs {
+    /// The stored type of the KV caches this run makes.
+    fn kv_cache_dtype(&self) -> KvCacheDtype {
+        if self.f32_kv_cache {
+            KvCacheDtype::F32
+        } else {
+            KvCacheDtype::F16
+        }
+    }
 }
 
 /// Which weights `--q4-weights` stores at 4 bits, and in what groups.
@@ -1253,7 +1272,12 @@ async fn generate(args: GenerateArgs) -> Result<()> {
     let mut cache = if args.no_kv_cache {
         None
     } else {
-        DecodeCache::new(&model, prompt.ids.len() + max_new)
+        DecodeCache::new(
+            &base,
+            &model,
+            prompt.ids.len() + max_new,
+            args.model.kv_cache_dtype(),
+        )
     };
     let kv_cache = cache.is_some();
     let mut text = String::new();
@@ -1358,14 +1382,17 @@ struct DecodeCache {
 }
 
 impl DecodeCache {
-    /// An empty cache for `capacity` positions; `None` when the model has
-    /// conv blocks.
-    fn new(model: &Lfm2Model, capacity: usize) -> Option<Self> {
-        model.new_kv_cache(capacity).map(|kv| Self {
-            kv,
-            capacity,
-            ids: Vec::new(),
-        })
+    /// An empty cache for `capacity` positions, stored as `dtype` where the
+    /// device and the layer shape allow it; `None` when the model has conv
+    /// blocks.
+    fn new(base: &Loaded, model: &Lfm2Model, capacity: usize, dtype: KvCacheDtype) -> Option<Self> {
+        model
+            .new_kv_cache_with(&base.engine, capacity, dtype)
+            .map(|kv| Self {
+                kv,
+                capacity,
+                ids: Vec::new(),
+            })
     }
 
     /// Keeps the cached ids that `prompt` starts with, leaving at least the
@@ -1382,7 +1409,13 @@ impl DecodeCache {
             let limit = base.config.max_position_embeddings;
             let capacity = limit.map_or(doubled, |l| doubled.min(l)).max(len);
             let grow = |old: &UnifiedTensor| {
-                let new = UnifiedTensor::zeros(&base.ctx, &[1, capacity, old.shape[2]]);
+                // The new tensor keeps the stored type; the copy is of bytes.
+                let shape = [1, capacity, old.shape[2]];
+                let new = if old.dtype == DType::FP16 {
+                    UnifiedTensor::zeros_f16(&base.ctx, &shape)
+                } else {
+                    UnifiedTensor::zeros(&base.ctx, &shape)
+                };
                 base.engine.copy_tensor(&base.ctx, old, &new, 0);
                 new
             };
@@ -2144,7 +2177,12 @@ async fn train(mut args: TrainArgs) -> Result<TrainSummary> {
         let sample_prompt = Prompt::chatml(&base.tokenizer, &base.config, ids);
         let mut sampler = Sampler::new(0.0, 0, 1.0, None);
         eprintln!("sample ({prompt:?}):");
-        let mut cache = DecodeCache::new(&trainer.model, sample_prompt.ids.len() + 96);
+        let mut cache = DecodeCache::new(
+            &base,
+            &trainer.model,
+            sample_prompt.ids.len() + 96,
+            args.model.kv_cache_dtype(),
+        );
         generate_tokens(
             &base,
             &trainer.model,
@@ -2323,6 +2361,25 @@ mod tests {
         };
         assert_eq!(g.sampling.top_k, 5);
         assert_eq!(g.prompt, "hi");
+    }
+
+    #[test]
+    fn the_kv_cache_is_f16_unless_the_flag_says_f32() {
+        let dtype = |flags: &[&str]| {
+            let args: Vec<&str> = ["generate", "--model", "m"]
+                .iter()
+                .chain(flags)
+                .copied()
+                .collect();
+            let Command::Generate(g) = parse(&args).expect("parse").command else {
+                panic!("expected generate");
+            };
+            g.model.kv_cache_dtype()
+        };
+        assert_eq!(dtype(&[]), KvCacheDtype::F16);
+        assert_eq!(dtype(&["--f32-kv-cache"]), KvCacheDtype::F32);
+        // The weights flags do not touch the cache.
+        assert_eq!(dtype(&["--f32-weights"]), KvCacheDtype::F16);
     }
 
     #[test]
@@ -2992,6 +3049,7 @@ mod tests {
                 device: Device::Auto,
                 f32_weights: true,
                 f16_weights: false,
+                f32_kv_cache: true,
                 q4_weights: false,
                 q4: Q4Args::default(),
             },
@@ -3140,7 +3198,8 @@ mod tests {
         };
         let work = |max_new: usize| {
             let mut sampler = Sampler::new(0.0, 0, 1.0, None);
-            let mut cache = DecodeCache::new(&model, INPUT.len() + max_new);
+            let mut cache =
+                DecodeCache::new(&base, &model, INPUT.len() + max_new, KvCacheDtype::F32);
             assert!(cache.is_some());
             let before = base.ctx.gpu_counters();
             let decoded = pollster::block_on(generate_tokens(
@@ -3191,7 +3250,8 @@ mod tests {
             pollster::block_on(t.data.to_vec(&base.ctx)).expect("GPU readback")
         };
         let steps = 9;
-        let mut cache = DecodeCache::new(&model, INPUT.len() + steps).unwrap();
+        let mut cache =
+            DecodeCache::new(&base, &model, INPUT.len() + steps, KvCacheDtype::F32).unwrap();
         assert_eq!(cache.reuse(&base, &INPUT, INPUT.len() + steps), 0);
         let mut sampler = Sampler::new(0.0, 0, 1.0, None);
         let mut tokens = INPUT.to_vec();
@@ -3216,6 +3276,68 @@ mod tests {
             fed = vec![expected];
         }
         assert_eq!(cache.ids.len(), INPUT.len() + steps - 1);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// An f16 cache holds half the bytes of an f32 one, stays f16 when it
+    /// grows, and gives the last row of the full forward within the rounding
+    /// of its keys and values.
+    // Each stored key and value differs from its f32 value by at most 2^-11
+    // of its size (4.9e-4). The model is one layer of small random weights, so
+    // the logits are of order 1 or less and that error reaches them at about
+    // 1e-3 at most; 5e-3 leaves a margin and is still far below the spread
+    // of logits that would change a decoded token. The tokens fed are those
+    // of the full forward, so a near tie in the logits cannot split the runs.
+    #[test]
+    #[ignore = "needs a GPU; run with --ignored --test-threads=1"]
+    fn an_f16_cache_halves_the_bytes_and_matches_the_full_forward_within_rounding() {
+        let dir = std::env::temp_dir().join(format!("ferrotensor-kv16-{}", std::process::id()));
+        let base = tiny_base(&dir);
+        let model = build_model(&base, None, false).unwrap();
+        let vocab = base.config.vocab_size;
+        let host = |t: &ferrotensor_autograd::Tensor| {
+            pollster::block_on(t.data.to_vec(&base.ctx)).expect("GPU readback")
+        };
+        let steps = 6;
+        let capacity = INPUT.len() + 3;
+        let mut cache = DecodeCache::new(&base, &model, capacity, KvCacheDtype::F16).unwrap();
+        let wide = DecodeCache::new(&base, &model, capacity, KvCacheDtype::F32).unwrap();
+        for (half, full) in cache.kv.layers.iter().zip(&wide.kv.layers) {
+            for (h, f) in [(&half.key, &full.key), (&half.value, &full.value)] {
+                assert_eq!(h.dtype, DType::FP16);
+                assert_eq!(f.dtype, DType::FP32);
+                assert_eq!(h.shape, f.shape);
+                assert_eq!(2 * h.size_in_bytes(), f.size_in_bytes());
+            }
+        }
+        let mut tokens = INPUT.to_vec();
+        let mut fed = INPUT.to_vec();
+        for step in 0..steps {
+            if step == 4 {
+                // The cache holds 10 positions and the next step needs an 11th:
+                // it doubles, as the model's 64 positions allow.
+                let keep = cache.reuse(&base, &tokens, tokens.len() + 1);
+                assert_eq!(keep, tokens.len() - 1);
+                assert_eq!(cache.capacity, 2 * capacity);
+                for layer in &cache.kv.layers {
+                    assert_eq!(layer.key.dtype, DType::FP16);
+                    assert_eq!(layer.value.dtype, DType::FP16);
+                    assert_eq!(layer.key.shape[1], 2 * capacity);
+                }
+            }
+            let cached_row = host(&no_grad(|| cache.feed(&base, &model, &fed)));
+            assert_eq!(cached_row.len(), vocab, "step {step}: one row of logits");
+            let full = host(&no_grad(|| {
+                model.forward(&base.engine, &tokens, 0, None, None)
+            }));
+            let full_row = &full[full.len() - vocab..];
+            for (i, (a, b)) in cached_row.iter().zip(full_row).enumerate() {
+                assert!((a - b).abs() <= 5e-3, "step {step}, logit {i}: {a} vs {b}");
+            }
+            let next = host_argmax(full_row);
+            tokens.push(next);
+            fed = vec![next];
+        }
         fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -3246,7 +3368,9 @@ mod tests {
         let max_new = 9;
         let run = |cached: bool| {
             let mut sampler = Sampler::new(0.0, 0, 1.0, None);
-            let mut cache = DecodeCache::new(&model, INPUT.len() + max_new).filter(|_| cached);
+            let mut cache =
+                DecodeCache::new(&base, &model, INPUT.len() + max_new, KvCacheDtype::F32)
+                    .filter(|_| cached);
             assert_eq!(cache.is_some(), cached);
             let mut text = String::new();
             let decoded = pollster::block_on(generate_tokens(
@@ -3281,7 +3405,7 @@ mod tests {
             stop: Vec::new(),
         };
         let max_new = 2;
-        let mut cache = DecodeCache::new(&model, 16).unwrap();
+        let mut cache = DecodeCache::new(&base, &model, 16, KvCacheDtype::F32).unwrap();
         let run = |cache: &mut DecodeCache, prompt: &Prompt| {
             let mut sampler = Sampler::new(0.0, 0, 1.0, None);
             let mut text = String::new();
@@ -3345,7 +3469,7 @@ mod tests {
         let row = 4 * base.config.vocab_size as u64;
         let memory = base.ctx.memory();
         let measure = |last_row_only: bool| {
-            let mut cache = DecodeCache::new(&model, ids.len()).unwrap();
+            let mut cache = DecodeCache::new(&base, &model, ids.len(), KvCacheDtype::F32).unwrap();
             let before = memory.live_bytes();
             memory.reset_peak();
             let logits = no_grad(|| {

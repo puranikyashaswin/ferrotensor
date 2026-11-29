@@ -605,8 +605,9 @@ fn words(json: &serde_json::Value) -> Vec<String> {
 #[ignore = "needs a GPU"]
 fn greedy_tokens_do_not_depend_on_where_generation_stops() {
     let model = model_dir("generate-prefix");
-    let short = greedy_generate(model.path(), "w5 w6 w7", "3", &["--raw"]);
-    let long = greedy_generate(model.path(), "w5 w6 w7", "6", &["--raw"]);
+    // The f32 cache, so that the words match the pass without a cache exactly.
+    let short = greedy_generate(model.path(), "w5 w6 w7", "3", &["--raw", "--f32-kv-cache"]);
+    let long = greedy_generate(model.path(), "w5 w6 w7", "6", &["--raw", "--f32-kv-cache"]);
     let uncached = greedy_generate(model.path(), "w5 w6 w7", "6", &["--raw", "--no-kv-cache"]);
     // Each id of the word-level vocabulary decodes to its own word.
     assert_eq!(words(&long), words(&uncached), "{long}\n{uncached}");
@@ -623,6 +624,23 @@ fn greedy_tokens_do_not_depend_on_where_generation_stops() {
             json["prefill_seconds"].as_f64().is_some_and(|s| s >= 0.0),
             "{json}"
         );
+    }
+}
+
+/// The default f16 cache decodes the same way twice, and `--f32-kv-cache`
+/// keeps the cache on and decodes as many tokens. The words of the two caches
+/// are not compared: rounding the keys and values may change a near tie.
+#[test]
+#[ignore = "needs a GPU; run with --ignored --test-threads=1"]
+fn the_f16_kv_cache_decodes_and_the_flag_keeps_f32() {
+    let model = model_dir("generate-kv-f16");
+    let first = greedy_generate(model.path(), "w5 w6 w7", "6", &["--raw"]);
+    let second = greedy_generate(model.path(), "w5 w6 w7", "6", &["--raw"]);
+    let wide = greedy_generate(model.path(), "w5 w6 w7", "6", &["--raw", "--f32-kv-cache"]);
+    assert_eq!(first["text"], second["text"], "{first}\n{second}");
+    for json in [&first, &wide] {
+        assert_eq!(json["kv_cache"], true, "{json}");
+        assert!(as_count(&json["new_tokens"]) > 0, "{json}");
     }
 }
 

@@ -98,7 +98,12 @@ pub async fn run(args: ChatArgs) -> Result<()> {
         }
         let prompt = Prompt::chatml(&base.tokenizer, &base.config, prompt_ids);
         if args.rerun_conversation || cache.is_none() {
-            cache = DecodeCache::new(&model, prompt.ids.len() + max_new);
+            cache = DecodeCache::new(
+                &base,
+                &model,
+                prompt.ids.len() + max_new,
+                args.model.kv_cache_dtype(),
+            );
         }
         let mut reply = String::new();
         let decoded = generate_tokens(

@@ -5,7 +5,7 @@
 
 use crate::family::Act;
 use ferrotensor_autograd::Tensor;
-use ferrotensor_backend::{ComputeEngine, RopeFreqs, UnifiedTensor, WgpuContext};
+use ferrotensor_backend::{ComputeEngine, DType, RopeFreqs, UnifiedTensor, WgpuContext};
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -397,6 +397,27 @@ fn per_head_norm(
     Tensor::reshape(&norm.forward(engine, &heads), &shape)
 }
 
+/// Writes the f32 rows `src` into `cache` starting at value `offset`, as
+/// a byte copy for an f32 cache and as rounded f16 for an f16 cache.
+#[expect(
+    clippy::panic,
+    reason = "a cache that cannot take the rows is a caller error; the forward pass returns no Result"
+)]
+fn write_cache_rows(
+    engine: &ComputeEngine,
+    ctx: &WgpuContext,
+    (src, cache): (&UnifiedTensor, &UnifiedTensor),
+    offset: usize,
+) {
+    if cache.dtype == DType::FP16 {
+        if let Err(e) = engine.kv_store_f16(ctx, src, cache, offset) {
+            panic!("cannot write the f16 KV cache: {e}");
+        }
+    } else {
+        engine.copy_tensor(ctx, src, cache, offset * 4);
+    }
+}
+
 impl Attention {
     /// Attends over `x` (`[batch, seq, hidden]`) whose first token is at
     /// position `pos`. With `cache`, the new keys/values are written at `pos`
@@ -501,9 +522,9 @@ impl Attention {
         .with_window(self.window.unwrap_or(0));
 
         // Write the new keys/values at `pos` (cache is `[1, max_seq, kv * head_dim]`).
-        let offset = pos * self.num_kv_heads * self.head_dim * 4;
-        engine.copy_tensor(&x.ctx, &k.data, &c.key, offset);
-        engine.copy_tensor(&x.ctx, &v.data, &c.value, offset);
+        let width = self.num_kv_heads * self.head_dim;
+        write_cache_rows(engine, &x.ctx, (&k.data, &c.key), pos * width);
+        write_cache_rows(engine, &x.ctx, (&v.data, &c.value), pos * width);
 
         let cache_shape = &c.key.shape;
         let kv_shape = [
@@ -790,11 +811,24 @@ impl LlamaModel {
     }
 }
 
+/// How a KV cache stores its keys and values.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum KvCacheDtype {
+    /// `f32`, written by a byte copy.
+    #[default]
+    F32,
+    /// `f16`, rounded to nearest even on the GPU as the rows are written, and
+    /// read back as `f32` values (attention still adds in `f32`). Half the
+    /// bytes of [`F32`](Self::F32); each stored value differs from the `f32`
+    /// one by at most 2^-11 of its size.
+    F16,
+}
+
 /// Cached keys and values of one layer for incremental decoding.
 pub struct KVCacheLayer {
-    /// Keys `[batch, max_seq, num_kv_heads * head_dim]`.
+    /// Keys `[batch, max_seq, num_kv_heads * head_dim]`, `f32` or `f16`.
     pub key: UnifiedTensor,
-    /// Values, same shape as `key`.
+    /// Values, same shape and type as `key`.
     pub value: UnifiedTensor,
 }
 /// Per-layer KV caches of a model.

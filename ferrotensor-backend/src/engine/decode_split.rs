@@ -131,9 +131,46 @@ pub(super) fn plan(
     })
 }
 
-/// The WGSL of the split kernels, which is a module of its own.
-pub(super) fn source() -> String {
-    include_str!("../shaders/flash_attention_decode_split.wgsl").to_string()
+/// The bindings and loads of `k` and `v` for an f32 cache.
+const KV_F32: &str = "\
+@group(0) @binding(1) var<storage, read> fds_k: array<vec4<f32>>;
+@group(0) @binding(2) var<storage, read> fds_v: array<f32>;
+fn fds_load_k(i: u32) -> vec4<f32> { return fds_k[i]; }
+fn fds_load_v(i: u32) -> f32 { return fds_v[i]; }
+";
+
+/// The bindings and loads of `k` and `v` for an f16 cache: two values per
+/// u32 word, the first in the low half. A key vec4 is one `vec2<u32>`; a
+/// value is picked from its word by the parity of its index.
+const KV_F16: &str = "\
+@group(0) @binding(1) var<storage, read> fds_k: array<vec2<u32>>;
+@group(0) @binding(2) var<storage, read> fds_v: array<u32>;
+fn fds_load_k(i: u32) -> vec4<f32> {
+    let w = fds_k[i];
+    return vec4<f32>(unpack2x16float(w.x), unpack2x16float(w.y));
+}
+fn fds_load_v(i: u32) -> f32 {
+    let h = unpack2x16float(fds_v[i >> 1u]);
+    return select(h.x, h.y, (i & 1u) == 1u);
+}
+";
+
+/// The WGSL of the split kernels, which is a module of its own: the one for
+/// an f16 cache when `half`, else the one for an f32 cache.
+pub(super) fn source(half: bool) -> String {
+    include_str!("../shaders/flash_attention_decode_split.wgsl")
+        .replace("%FDS_KV%", if half { KV_F16 } else { KV_F32 })
+}
+
+/// Whether the split kernel can read the f16 cache of a layer with these
+/// head counts and this head size (the limits of [`plan`], without a length).
+pub(super) fn half_cache_shape_ok(heads: u32, kv_heads: u32, head_dim: u32) -> bool {
+    kv_heads != 0
+        && heads.is_multiple_of(kv_heads)
+        && heads / kv_heads <= MAX_GROUP
+        && head_dim != 0
+        && head_dim <= MAX_HEAD_DIM
+        && head_dim.is_multiple_of(4)
 }
 
 /// The split and reduce kernels of one engine.
@@ -146,8 +183,8 @@ impl SplitKernels {
     /// Compiles both kernels, or returns why the device refused them.
     // The module is its own, not part of the combined one, so a shader error
     // on one backend costs this route and not the engine.
-    fn compile(ctx: &WgpuContext, immediates: bool) -> Result<Self, String> {
-        let mut src = source();
+    fn compile(ctx: &WgpuContext, immediates: bool, half: bool) -> Result<Self, String> {
+        let mut src = source(half);
         if immediates {
             src = immediate_params(&src);
         }
@@ -163,22 +200,30 @@ impl SplitKernels {
 }
 
 impl ComputeEngine {
-    /// The split kernels, compiled on the first call, or `None` when this
-    /// device cannot build them.
-    fn decode_split_kernels(&self, ctx: &WgpuContext) -> Option<&SplitKernels> {
-        self.decode_split
-            .get_or_init(|| match SplitKernels::compile(ctx, self.immediates) {
-                Ok(kernels) => Some(kernels),
-                Err(e) => {
-                    log::warn!("split decode attention is off, the earlier kernel runs: {e}");
-                    None
-                }
-            })
-            .as_ref()
+    /// The split kernels for an f16 cache when `half`, else for an f32 cache,
+    /// compiled on the first call, or `None` when this device cannot build them.
+    pub(super) fn decode_split_kernels(
+        &self,
+        ctx: &WgpuContext,
+        half: bool,
+    ) -> Option<&SplitKernels> {
+        let cell = if half {
+            &self.decode_split_half
+        } else {
+            &self.decode_split
+        };
+        cell.get_or_init(|| match SplitKernels::compile(ctx, self.immediates, half) {
+            Ok(kernels) => Some(kernels),
+            Err(e) => {
+                log::warn!("split decode attention is off, the earlier kernel runs: {e}");
+                None
+            }
+        })
+        .as_ref()
     }
 
     /// Whether this device has the threads and workgroup memory of the split kernel.
-    fn decode_split_fits(&self) -> bool {
+    pub(super) fn decode_split_fits(&self) -> bool {
         THREADS <= self.small_m_max_threads && WORKGROUP_BYTES <= self.small_m_max_bytes
     }
 
@@ -194,13 +239,19 @@ impl ComputeEngine {
         opts: &AttentionOptions,
         chunk: Option<u32>,
     ) -> bool {
-        if [q, k, v, out].iter().any(|t| t.dtype != DType::FP32) || !self.decode_split_fits() {
+        // q and out are f32. k and v are both f32 or both f16, which picks the kernel.
+        let half = k.dtype == DType::FP16;
+        let cache = if half { DType::FP16 } else { DType::FP32 };
+        if [q, out].iter().any(|t| t.dtype != DType::FP32)
+            || [k, v].iter().any(|t| t.dtype != cache)
+            || !self.decode_split_fits()
+        {
             return false;
         }
         let Some(plan) = plan(shape, opts, chunk) else {
             return false;
         };
-        let Some(kernels) = self.decode_split_kernels(ctx) else {
+        let Some(kernels) = self.decode_split_kernels(ctx, half) else {
             return false;
         };
         let scale = 1.0 / (shape.head_dim as f32).sqrt();
@@ -275,6 +326,8 @@ impl ComputeEngine {
     /// Returns an error for tensors that are not `q` `[batch, 1, heads, head_dim]`,
     /// `k` and `v` `[batch, seq_k, kv_heads, head_dim]` and `out` shaped like `q`, for
     /// a nonzero dropout probability, and for a dimension above `u32::MAX`.
+    ///
+    /// `k` and `v` may be f16 (both or neither); `q` and `out` are f32.
     // Returns `Ok(false)`, with nothing recorded, when the kernels cannot run
     // the shape, the dtype or the chunk size. This is for tests of the chunk
     // boundaries; `flash_attention_v2_with` picks the chunk size itself.
@@ -329,7 +382,9 @@ impl ComputeEngine {
 #[cfg(test)]
 #[allow(clippy::panic)]
 mod tests {
-    use super::{plan, source, visible_keys, AttentionOptions, DecodeShape, SplitPlan};
+    use super::{
+        half_cache_shape_ok, plan, source, visible_keys, AttentionOptions, DecodeShape, SplitPlan,
+    };
 
     fn shape(batch: u32, heads: u32, kv_heads: u32, head_dim: u32, seq_k: u32) -> DecodeShape {
         DecodeShape {
@@ -429,28 +484,76 @@ mod tests {
     #[test]
     fn the_split_shader_validates() {
         validate(
-            &source(),
+            &source(false),
             "split decode attention",
             naga::valid::Capabilities::empty(),
         );
     }
 
+    // The f16 loads use unpack2x16float, which naga 30 gates by this capability;
+    // wgpu grants it from the adapter's `SHADER_F16_IN_F32` downlevel flag.
     #[test]
-    fn the_split_shader_validates_with_immediates() {
-        let src = super::immediate_params(&source());
-        assert!(!src.contains("var<uniform>"));
+    fn the_f16_split_shader_validates() {
+        let src = source(true);
+        assert!(!src.contains("%FDS_KV%"));
         validate(
             &src,
-            "split decode attention with immediates",
-            naga::valid::Capabilities::IMMEDIATES,
+            "split decode attention over an f16 cache",
+            naga::valid::Capabilities::SHADER_FLOAT16_IN_FLOAT32,
         );
-        let module = match naga::front::wgsl::parse_str(&src) {
-            Ok(m) => m,
-            Err(e) => panic!("WGSL parse error:\n{}", e.emit_to_string(&src)),
-        };
-        assert_eq!(
-            naga::valid::ImmediateSlots::size_for_module(&module),
-            super::super::IMMEDIATE_BYTES
-        );
+    }
+
+    #[test]
+    fn the_f32_shader_needs_no_f16_capability() {
+        let src = source(false);
+        assert!(!src.contains("%FDS_KV%"));
+        assert!(!src.contains("unpack2x16float"));
+    }
+
+    #[test]
+    fn the_split_shader_validates_with_immediates() {
+        for (half, capabilities) in [
+            (false, naga::valid::Capabilities::IMMEDIATES),
+            (
+                true,
+                naga::valid::Capabilities::IMMEDIATES
+                    | naga::valid::Capabilities::SHADER_FLOAT16_IN_FLOAT32,
+            ),
+        ] {
+            let src = super::immediate_params(&source(half));
+            assert!(!src.contains("var<uniform>"));
+            validate(&src, "split decode attention with immediates", capabilities);
+            let module = match naga::front::wgsl::parse_str(&src) {
+                Ok(m) => m,
+                Err(e) => panic!("WGSL parse error:\n{}", e.emit_to_string(&src)),
+            };
+            assert_eq!(
+                naga::valid::ImmediateSlots::size_for_module(&module),
+                super::super::IMMEDIATE_BYTES
+            );
+        }
+    }
+
+    #[test]
+    fn the_f16_cache_shapes_match_the_plan_limits() {
+        // Group 1, 3, 4, 7 and 8 with head sizes 64 and 128 are served.
+        for (heads, kv_heads) in [(4, 4), (9, 3), (8, 2), (14, 2), (7, 1), (8, 1)] {
+            for head_dim in [64, 128] {
+                assert!(half_cache_shape_ok(heads, kv_heads, head_dim));
+                assert!(plan(
+                    shape(1, heads, kv_heads, head_dim, 64),
+                    &at(10, true, 0),
+                    None
+                )
+                .is_some());
+            }
+        }
+        // Group 9, an uneven group, no KV heads, and head sizes off 4, zero, over 128.
+        assert!(!half_cache_shape_ok(9, 1, 64));
+        assert!(!half_cache_shape_ok(3, 2, 64));
+        assert!(!half_cache_shape_ok(4, 0, 64));
+        assert!(!half_cache_shape_ok(4, 4, 6));
+        assert!(!half_cache_shape_ok(4, 4, 0));
+        assert!(!half_cache_shape_ok(4, 4, 132));
     }
 }
