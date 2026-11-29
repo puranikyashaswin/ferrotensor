@@ -19,6 +19,7 @@
 
 mod chat;
 mod classify;
+mod dpo;
 mod export_gguf;
 mod finetune;
 mod http;
@@ -52,7 +53,7 @@ use ferrotensor_trainer::checkpoint::{
 use ferrotensor_trainer::peft::{export_peft_adapter, is_peft_adapter_dir, load_peft_adapter};
 use ferrotensor_trainer::{
     build_sft_example, chunked_head_loss, head_chunk_rows, masked_cross_entropy_from_logits,
-    DataLoader, Dataset, FileGradSyncConfig, GradScaler, TextDataset, Trainer,
+    DataLoader, Dataset, FileGradSyncConfig, GradScaler, PreferencePair, TextDataset, Trainer,
 };
 use model_id::resolve_model;
 use std::collections::HashMap;
@@ -204,6 +205,10 @@ enum Task {
     /// Next-token prediction on .txt lines, .json text/token arrays or
     /// packed little-endian u32 .bin tokens.
     Pretrain,
+    /// Direct Preference Optimization of a LoRA adapter: JSON/JSONL
+    /// `{prompt, chosen, rejected[, system]}`; the reference is the base
+    /// model with the adapter off.
+    Dpo,
 }
 
 impl Task {
@@ -211,6 +216,7 @@ impl Task {
         match self {
             Self::Sft => "sft",
             Self::Pretrain => "pretrain",
+            Self::Dpo => "dpo",
         }
     }
 }
@@ -360,6 +366,10 @@ struct DataArgs {
     /// Do not wrap SFT prompts in the ChatML template.
     #[arg(long)]
     no_chat_template: bool,
+    /// Temperature of the DPO loss (--task dpo): how strongly the policy is
+    /// held to the reference.
+    #[arg(long, default_value_t = ferrotensor_trainer::dpo::DEFAULT_BETA, value_name = "BETA")]
+    dpo_beta: f32,
 }
 
 #[derive(Args, Debug)]
@@ -1120,6 +1130,11 @@ fn load_dataset(
         }
         (Task::Sft, _) => TextDataset::from_jsonl_sft(path, tokenizer, chat, seq)
             .map_err(|e| format!("{}: {e}", path.display()))?,
+        (Task::Dpo, _) => {
+            return Err(unmet(
+                "--task dpo reads preference pairs, not text examples",
+            ))
+        }
         (Task::Pretrain, "bin") => TextDataset::from_token_bin(path, seq)?,
         (Task::Pretrain, "json") => {
             let content = fs::read_to_string(path)?;
@@ -1276,8 +1291,50 @@ fn refuse_q8_training(model: &ModelArgs) -> Result<()> {
     Ok(())
 }
 
+/// Scores held-out preference pairs during `train --task dpo`, prints the
+/// means, appends them to `metrics.jsonl` and returns the DPO loss.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "one call site per eval moment, each a plain value of the run"
+)]
+fn dpo_eval_line(
+    base: &Loaded,
+    model: &Lfm2Model,
+    pairs: &[PreferencePair],
+    beta: f32,
+    limit: usize,
+    step: usize,
+    when: &str,
+    metrics: &mut fs::File,
+) -> Result<f32> {
+    let (means, tokens) = dpo::eval_means(base, model, pairs, beta, limit)?;
+    eprintln!(
+        "eval {when}: dpo loss {:.4} accuracy {:.3} rewards {:+.4} / {:+.4} ({tokens} tokens)",
+        means.loss, means.reward_accuracy, means.rewards_chosen, means.rewards_rejected
+    );
+    writeln!(
+        metrics,
+        "{}",
+        serde_json::json!({
+            "step": step, "eval_loss": means.loss,
+            "eval_rewards_chosen": means.rewards_chosen,
+            "eval_rewards_rejected": means.rewards_rejected,
+            "eval_reward_accuracy": means.reward_accuracy,
+        })
+    )?;
+    Ok(means.loss as f32)
+}
+
 async fn eval(args: EvalArgs) -> Result<()> {
+    // A preference file is read before the model loads, so a bad one fails
+    // without a GPU.
+    let preferences = (args.data.task == Task::Dpo)
+        .then(|| dpo::read_records(&args.data))
+        .transpose()?;
     let base = load_base(&args.model, KernelTiming::Off).await?;
+    if let Some(records) = &preferences {
+        return dpo::eval(&args, &base, records);
+    }
     let ds = load_dataset(&args.data, &base.tokenizer, &base.config)?;
     let meta = args.lora.as_deref().map(adapter_metadata).transpose()?;
     let model = build_model(&base, meta.as_ref(), false)?;
@@ -1291,15 +1348,18 @@ async fn eval(args: EvalArgs) -> Result<()> {
         examples: ds.len(),
         tokens,
         loss,
-        perplexity: loss.exp(),
+        perplexity: Some(loss.exp()),
         seconds: t.elapsed().as_secs_f32(),
+        dpo: None,
     };
     if args.json {
         return print_json(&summary);
     }
     println!(
         "eval: {} examples, {tokens} tokens, loss {loss:.4}, perplexity {:.3} ({:.1}s)",
-        summary.examples, summary.perplexity, summary.seconds
+        summary.examples,
+        loss.exp(),
+        summary.seconds
     );
     Ok(())
 }
@@ -1311,8 +1371,13 @@ struct EvalSummary {
     examples: usize,
     tokens: usize,
     loss: f32,
-    perplexity: f32,
+    /// Left out for `--task dpo`, whose loss is not a perplexity.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    perplexity: Option<f32>,
     seconds: f32,
+    /// The reward means of `--task dpo`; left out for other tasks.
+    #[serde(flatten)]
+    dpo: Option<dpo::DpoRecord>,
 }
 
 // ---------------------------------------------------------------------------
@@ -1918,6 +1983,10 @@ struct TrainSummary {
     /// turned it on for this run.
     #[serde(skip_serializing_if = "Option::is_none")]
     autotune: Option<AutotuneRecord>,
+    /// The reward means of the last logged window of `--task dpo`; left out
+    /// for other tasks.
+    #[serde(flatten)]
+    dpo: Option<dpo::DpoRecord>,
 }
 
 /// What the cooperative-matrix autotuner did during a run.
@@ -2003,17 +2072,67 @@ async fn train(mut args: TrainArgs) -> Result<TrainSummary> {
     }
     let is_root = args.rank == 0;
 
-    let base = load_base(&args.model, profile_report::kernel_timing(args.profile)).await?;
-    let mut dataset = load_dataset(&args.data, &base.tokenizer, &base.config)?;
-    let eval_ds = match &args.eval_data {
-        Some(path) => {
-            let mut eval_args = args.data.clone();
-            eval_args.data = path.clone();
-            eval_args.max_samples = Some(args.eval_samples);
-            Some(load_dataset(&eval_args, &base.tokenizer, &base.config)?)
-        }
-        None => None,
+    // Preference files are read before the model loads, so a bad file or an
+    // unsupported flag fails without a GPU.
+    let dpo_task = args.data.task == Task::Dpo;
+    let dpo_beta = args.data.dpo_beta;
+    let (dpo_records, dpo_eval_records) = if dpo_task {
+        dpo::check_train(
+            args.train_modules.eq_ignore_ascii_case("lora"),
+            args.world_size,
+        )?;
+        let eval_records = match &args.eval_data {
+            Some(path) => {
+                let mut eval_args = args.data.clone();
+                eval_args.data = path.clone();
+                eval_args.max_samples = Some(args.eval_samples);
+                Some(dpo::read_records(&eval_args)?)
+            }
+            None => None,
+        };
+        (Some(dpo::read_records(&args.data)?), eval_records)
+    } else {
+        (None, None)
     };
+
+    let base = load_base(&args.model, profile_report::kernel_timing(args.profile)).await?;
+    let (mut dataset, pairs, eval_ds, eval_pairs) = if dpo_task {
+        let pairs = match &dpo_records {
+            Some(records) => dpo::build_pairs(records, &args.data, &base.tokenizer, &base.config)?,
+            None => Vec::new(),
+        };
+        let eval_pairs = match &dpo_eval_records {
+            Some(records) => {
+                let mut eval_args = args.data.clone();
+                if let Some(path) = &args.eval_data {
+                    eval_args.data = path.clone();
+                }
+                eval_args.max_samples = Some(args.eval_samples);
+                Some(dpo::build_pairs(
+                    records,
+                    &eval_args,
+                    &base.tokenizer,
+                    &base.config,
+                )?)
+            }
+            None => None,
+        };
+        (TextDataset::new(), pairs, None, eval_pairs)
+    } else {
+        let dataset = load_dataset(&args.data, &base.tokenizer, &base.config)?;
+        let eval_ds = match &args.eval_data {
+            Some(path) => {
+                let mut eval_args = args.data.clone();
+                eval_args.data = path.clone();
+                eval_args.max_samples = Some(args.eval_samples);
+                Some(load_dataset(&eval_args, &base.tokenizer, &base.config)?)
+            }
+            None => None,
+        };
+        (dataset, Vec::new(), eval_ds, None)
+    };
+    // Sequences (SFT) or preference pairs (DPO) of one pass over the data.
+    let examples = if dpo_task { pairs.len() } else { dataset.len() };
 
     let lora_on = args.train_modules.eq_ignore_ascii_case("lora");
     let meta = LoraMetadata {
@@ -2079,7 +2198,7 @@ async fn train(mut args: TrainArgs) -> Result<TrainSummary> {
     }
 
     let micro_per_step = args.batch_size * args.grad_accum;
-    let steps_per_epoch = dataset.len().div_ceil(micro_per_step).max(1);
+    let steps_per_epoch = examples.div_ceil(micro_per_step).max(1);
     let total_steps = args
         .max_steps
         .unwrap_or(steps_per_epoch * args.epochs.max(1))
@@ -2292,10 +2411,20 @@ async fn train(mut args: TrainArgs) -> Result<TrainSummary> {
     // Attention-dropout masks follow the run seed (restored on resume).
     trainer.dropout_seed = args.seed;
 
-    let sup = supervised_tokens(&dataset);
+    let sup = if dpo_task {
+        pairs
+            .iter()
+            .map(PreferencePair::supervised_tokens)
+            .sum::<usize>()
+    } else {
+        supervised_tokens(&dataset)
+    };
+    if dpo_task {
+        eprintln!("dpo:    beta {dpo_beta}, the reference is the base model with the adapter off");
+    }
     eprintln!(
         "data:   {} examples ({} task), {} supervised tokens, seq-len {}",
-        dataset.len(),
+        examples,
         args.data.task.as_str(),
         sup,
         args.data.seq_len
@@ -2316,8 +2445,8 @@ async fn train(mut args: TrainArgs) -> Result<TrainSummary> {
         .append(true)
         .open(&metrics_path)?;
 
-    let eval_loss_before = match &eval_ds {
-        Some(ds) => {
+    let eval_loss_before = match (&eval_ds, &eval_pairs) {
+        (Some(ds), _) => {
             let (loss, tokens) = evaluate(&base, &trainer.model, ds, args.eval_samples).await?;
             eprintln!(
                 "eval before: loss {loss:.4} ppl {:.3} ({tokens} tokens)",
@@ -2330,7 +2459,17 @@ async fn train(mut args: TrainArgs) -> Result<TrainSummary> {
             )?;
             Some(loss)
         }
-        None => None,
+        (None, Some(held_out)) => Some(dpo_eval_line(
+            &base,
+            &trainer.model,
+            held_out,
+            dpo_beta,
+            args.eval_samples,
+            start_step,
+            "before",
+            &mut metrics,
+        )?),
+        (None, None) => None,
     };
 
     let save = |trainer: &Trainer, step: usize, best: Option<f32>| -> Result<()> {
@@ -2396,6 +2535,8 @@ async fn train(mut args: TrainArgs) -> Result<TrainSummary> {
     let mut best: Option<f32> = None;
     let mut first_loss: Option<f32> = None;
     let mut last_loss = f32::NAN;
+    let mut dpo_window = dpo::Window::default();
+    let mut last_dpo: Option<dpo::DpoRecord> = None;
     let mut last_norm = 0.0f32;
     let mut last_lr = 0.0f32;
     if let Some(m) = &memory {
@@ -2413,14 +2554,36 @@ async fn train(mut args: TrainArgs) -> Result<TrainSummary> {
         loader.set_epoch(epoch as u64);
         loader.reset();
         let mut any = false;
-        for batch in &mut loader {
+        let micro_batches: Box<dyn Iterator<Item = dpo::Micro> + '_> = if dpo_task {
+            Box::new(
+                dpo::epoch_batches(&pairs, args.batch_size, args.seed, epoch as u64)
+                    .map(dpo::Micro::Pairs),
+            )
+        } else {
+            Box::new((&mut loader).map(|b| dpo::Micro::Text(Box::new(b))))
+        };
+        for micro in micro_batches {
             any = true;
+            let size = match &micro {
+                dpo::Micro::Text(batch) => batch.batch_size,
+                dpo::Micro::Pairs(chunk) => chunk.len(),
+            };
             if micro_seen < skip_micro {
-                micro_seen += batch.batch_size;
+                micro_seen += size;
                 continue;
             }
-            micro_seen += batch.batch_size;
-            for s in trainer.train_batch(&batch, &train_params)? {
+            micro_seen += size;
+            let stats = match micro {
+                dpo::Micro::Text(batch) => trainer.train_batch(&batch, &train_params)?,
+                dpo::Micro::Pairs(chunk) => {
+                    let stats = trainer.train_dpo(&chunk, dpo_beta, &train_params)?;
+                    for s in &stats {
+                        dpo_window.push(*s);
+                    }
+                    stats.iter().map(dpo::step_stats).collect()
+                }
+            };
+            for s in stats {
                 win_loss += s.loss as f64 * s.tokens as f64;
                 win_tok += s.tokens;
                 win_seq += 1;
@@ -2441,7 +2604,11 @@ async fn train(mut args: TrainArgs) -> Result<TrainSummary> {
                     m.after_step(step, step - start_step)?;
                 }
                 if step.is_multiple_of(args.log_every.max(1)) || step == total_steps {
-                    let loss = (win_loss / win_tok.max(1) as f64) as f32;
+                    let dpo_means = dpo_window.take();
+                    let loss = match &dpo_means {
+                        Some(m) => m.loss as f32,
+                        None => (win_loss / win_tok.max(1) as f64) as f32,
+                    };
                     let secs = win_start.elapsed().as_secs_f32();
                     let steps_in_win = win_seq as f32 / micro_per_step as f32;
                     eprintln!(
@@ -2449,15 +2616,20 @@ async fn train(mut args: TrainArgs) -> Result<TrainSummary> {
                         win_tok as f32 / secs.max(1e-6),
                         secs / steps_in_win.max(1e-6)
                     );
-                    writeln!(
-                        metrics,
-                        "{}",
-                        serde_json::json!({
-                            "step": step, "loss": loss, "grad_norm": last_norm, "lr": last_lr,
-                            "tokens": win_tok, "seconds": secs,
-                            "elapsed": run_start.elapsed().as_secs_f32(),
-                        })
-                    )?;
+                    let mut row = serde_json::json!({
+                        "step": step, "loss": loss, "grad_norm": last_norm, "lr": last_lr,
+                        "tokens": win_tok, "seconds": secs,
+                        "elapsed": run_start.elapsed().as_secs_f32(),
+                    });
+                    if let Some(m) = &dpo_means {
+                        eprintln!(
+                            "       rewards: chosen {:+.4} rejected {:+.4} accuracy {:.3}",
+                            m.rewards_chosen, m.rewards_rejected, m.reward_accuracy
+                        );
+                        dpo::add_metrics(&mut row, m, dpo_beta);
+                        last_dpo = Some(dpo::DpoRecord::new(m, dpo_beta));
+                    }
+                    writeln!(metrics, "{row}")?;
                     first_loss.get_or_insert(loss);
                     last_loss = loss;
                     best = Some(best.map_or(loss, |b: f32| b.min(loss)));
@@ -2480,6 +2652,23 @@ async fn train(mut args: TrainArgs) -> Result<TrainSummary> {
                             metrics,
                             "{}",
                             serde_json::json!({"step": step, "eval_loss": loss})
+                        )?;
+                    }
+                }
+                if let Some(held_out) = &eval_pairs {
+                    if args.eval_every > 0
+                        && step.is_multiple_of(args.eval_every)
+                        && step < total_steps
+                    {
+                        dpo_eval_line(
+                            &base,
+                            &trainer.model,
+                            held_out,
+                            dpo_beta,
+                            args.eval_samples,
+                            step,
+                            &format!("@ {step}"),
+                            &mut metrics,
                         )?;
                     }
                 }
@@ -2520,8 +2709,8 @@ async fn train(mut args: TrainArgs) -> Result<TrainSummary> {
         eprintln!("metrics: {}", metrics_path.display());
     }
 
-    let eval_loss_after = match &eval_ds {
-        Some(ds) => {
+    let eval_loss_after = match (&eval_ds, &eval_pairs) {
+        (Some(ds), _) => {
             let (loss, tokens) = evaluate(&base, &trainer.model, ds, args.eval_samples).await?;
             eprintln!(
                 "eval after: loss {loss:.4} ppl {:.3} ({tokens} tokens)",
@@ -2534,7 +2723,17 @@ async fn train(mut args: TrainArgs) -> Result<TrainSummary> {
             )?;
             Some(loss)
         }
-        None => None,
+        (None, Some(held_out)) => Some(dpo_eval_line(
+            &base,
+            &trainer.model,
+            held_out,
+            dpo_beta,
+            args.eval_samples,
+            step,
+            "after",
+            &mut metrics,
+        )?),
+        (None, None) => None,
     };
 
     if let Some(prompt) = &args.sample_prompt {
@@ -2603,6 +2802,7 @@ async fn train(mut args: TrainArgs) -> Result<TrainSummary> {
         loss_scaler,
         f16_tensors,
         autotune,
+        dpo: last_dpo,
     })
 }
 
@@ -3243,6 +3443,7 @@ mod tests {
             loss_scaler: None,
             f16_tensors: None,
             autotune: None,
+            dpo: None,
         };
         assert_eq!(
             serde_json::to_value(&summary).unwrap(),
@@ -3297,8 +3498,9 @@ mod tests {
             examples: 3,
             tokens: 40,
             loss: 2.0,
-            perplexity: 7.5,
+            perplexity: Some(7.5),
             seconds: 0.25,
+            dpo: None,
         };
         assert_eq!(
             serde_json::to_value(&eval).unwrap(),
