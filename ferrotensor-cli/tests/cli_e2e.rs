@@ -1993,6 +1993,8 @@ fn serve_on_a_missing_model_exits_with_2() {
     let stderr = text(&run.stderr);
     assert_eq!(run.status.code(), Some(2), "stderr: {stderr}");
     assert!(stderr.contains("does not exist"), "stderr: {stderr}");
+}
+
 /// Preference pairs over the words of the tiny tokenizer, written as JSONL.
 fn write_preferences(path: &Path, pairs: usize) {
     let mut lines = String::new();
