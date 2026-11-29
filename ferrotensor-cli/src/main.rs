@@ -246,6 +246,15 @@ struct ModelArgs {
     /// --q4-group exist to find out why.
     #[arg(long, conflicts_with = "f32_weights")]
     q4_weights: bool,
+    /// Store every frozen linear weight, lm_head included, at 8 bits
+    /// (symmetric int8 codes with one f16 scale per 32 weights, about 8.5
+    /// bits per weight; computation stays f32). This changes the model's
+    /// outputs: it computes with the decoded weights. The frozen embedding
+    /// table stays f16; norms and LoRA adapters stay f32. For inference
+    /// (eval, generate, chat, classify-predict, with or without an adapter):
+    /// the training commands refuse it.
+    #[arg(long, conflicts_with_all = ["f32_weights", "q4_weights"])]
+    q8_weights: bool,
     #[command(flatten)]
     q4: Q4Args,
 }
@@ -741,6 +750,8 @@ struct Loaded {
     f16_weights: bool,
     /// The weights `--q4-weights` stores at 4 bits; `None` without it.
     q4: Option<Q4Selection>,
+    /// Whether `--q8-weights` stores the linear weights at 8 bits.
+    q8: bool,
 }
 
 async fn load_base(args: &ModelArgs, timing: KernelTiming) -> Result<Loaded> {
@@ -792,6 +803,11 @@ async fn load_base(args: &ModelArgs, timing: KernelTiming) -> Result<Loaded> {
             q4.group.size()
         );
     }
+    if args.q8_weights {
+        eprintln!(
+            "weights: 8-bit (groups of 32) for every linear weight, lm_head included; embedding table f16"
+        );
+    }
     Ok(Loaded {
         ctx,
         engine,
@@ -800,6 +816,7 @@ async fn load_base(args: &ModelArgs, timing: KernelTiming) -> Result<Loaded> {
         weights: std::cell::Cell::new(Some(weights)),
         f16_weights: !args.f32_weights,
         q4,
+        q8: args.q8_weights,
     })
 }
 
@@ -834,6 +851,17 @@ fn build_model(
         .take()
         .ok_or("the checkpoint was already used to build a model")?;
     let weights_file = saved.is_some_and(|m| m.trained_modules.is_some());
+    if weights_file && base.q8 {
+        return Err(unmet(
+            "--q8-weights cannot be used with a file of trained base weights: \
+             that file holds f32 weights and the model loads them as they are",
+        ));
+    }
+    if weights_file && base.q4.is_some() {
+        eprintln!(
+            "note: the file holds trained base weights, so the model loads them as f32 and --q4-weights is not applied"
+        );
+    }
     let mut builder = Lfm2ModelBuilder::new(
         base.ctx.clone(),
         base.engine.clone(),
@@ -845,6 +873,7 @@ fn build_model(
     if let Some(q4) = base.q4.clone().filter(|_| !weights_file) {
         builder = builder.with_q4_selection(q4);
     }
+    builder = builder.with_q8_weights(base.q8 && !weights_file);
     if let Some(meta) = saved.filter(|m| m.trained_modules.is_none()) {
         builder = builder.with_lora(LoRaConfig {
             rank: meta.rank,
@@ -1226,6 +1255,18 @@ async fn evaluate(
     } else {
         Ok(((loss_sum / tokens as f64) as f32, tokens))
     }
+}
+
+/// The error for `--q8-weights` on a command that trains: 8-bit weights have
+/// no backward pass.
+fn refuse_q8_training(model: &ModelArgs) -> Result<()> {
+    if model.q8_weights {
+        return Err(unmet(
+            "--q8-weights is for inference (eval, generate, chat, classify-predict): \
+             training needs f16, f32 or --q4-weights base weights",
+        ));
+    }
+    Ok(())
 }
 
 async fn eval(args: EvalArgs) -> Result<()> {
@@ -1882,6 +1923,7 @@ struct LossScalerRecord {
 
 /// Runs `train` and returns its summary.
 async fn train(mut args: TrainArgs) -> Result<TrainSummary> {
+    refuse_q8_training(&args.model)?;
     if args.lite {
         // Explicit flags win; only defaults are replaced.
         if args.data.seq_len == 256 {
@@ -2897,6 +2939,37 @@ mod tests {
     }
 
     #[test]
+    fn q8_weights_parse_on_the_inference_commands_and_conflict_with_the_others() {
+        let model = |args: &[&str]| match parse(args).expect("parse").command {
+            Command::Train(t) => t.model,
+            Command::Eval(e) => e.model,
+            Command::Generate(g) => g.model,
+            _ => panic!("expected train, eval or generate"),
+        };
+        let eval = ["eval", "--model", "m", "--data", "d.jsonl"];
+        let generate = ["generate", "--model", "m"];
+        for cmd in [&eval[..], &generate[..]] {
+            assert!(!model(cmd).q8_weights, "{cmd:?}: off by default");
+            let mut with = cmd.to_vec();
+            with.push("--q8-weights");
+            let m = model(&with);
+            assert!(m.q8_weights && !m.q4_weights && !m.f32_weights, "{with:?}");
+            for other in ["--q4-weights", "--f32-weights"] {
+                let mut both = with.clone();
+                both.push(other);
+                assert!(parse(&both).is_err(), "{both:?}");
+            }
+        }
+        let train = ["train", "--model", "m", "--data", "d.jsonl", "--q8-weights"];
+        let t = model(&train);
+        let err = refuse_q8_training(&t).expect_err("training refuses 8-bit weights");
+        assert!(err.to_string().contains("--q8-weights is for inference"));
+        let mut off = t.clone();
+        off.q8_weights = false;
+        assert!(refuse_q8_training(&off).is_ok());
+    }
+
+    #[test]
     fn q4_selection_flags_parse_on_every_command_and_need_q4_weights() {
         let model = |args: &[&str]| match parse(args).expect("parse").command {
             Command::Train(t) => t.model,
@@ -3337,6 +3410,7 @@ mod tests {
                 f32_weights,
                 f16_weights: false,
                 q4_weights: false,
+                q8_weights: false,
                 q4: Q4Args::default(),
             },
             KernelTiming::Off,

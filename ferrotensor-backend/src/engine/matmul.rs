@@ -89,7 +89,9 @@ pub enum MatmulPath {
         split: Option<u32>,
     },
     /// The decode matvec, for one row against a plainly stored f32 or f16
-    /// weight with a multiple of 8 columns.
+    /// weight with a multiple of 8 columns, or against an 8-bit weight (K a
+    /// multiple of 4; the 8-bit matvec ignores `subgroup`, which must be
+    /// false).
     DecodeMatvec {
         /// Reduce with subgroup operations (the device must have them at one
         /// size) instead of in workgroup memory.
@@ -128,7 +130,7 @@ fn thin_side(dtype: DType, m: u32, n: u32) -> Option<Thin> {
     let (thin, rows, cols) = match dtype {
         DType::FP32 if n < m => (Thin::B, n, m),
         DType::FP32 | DType::FP16 => (Thin::A, m, n),
-        DType::Q4 => return None,
+        DType::Q4 | DType::Q8 => return None,
     };
     // The grid's y dimension counts 32-column blocks.
     (rows <= THIN_MAX_ROWS && cols.div_ceil(32) <= 65_535).then_some(thin)
@@ -230,6 +232,26 @@ impl ComputeEngine {
         self.matmul_run(ctx, Layout::Plain, dims, [a, b, out], Epilogue::STORE);
     }
 
+    /// [`matmul`](Self::matmul) with `b[K, N]` stored in the 8-bit format
+    /// ([`UnifiedTensor::from_f32_as_q8`]). Products and sums are f32. This
+    /// is the forward product `x · W` of a frozen 8-bit weight `W[K, N]`.
+    ///
+    /// # Panics
+    ///
+    /// When `b` is not Q8, or the device cannot run 8-bit weights (see
+    /// [`q8_available`](Self::q8_available)).
+    pub fn matmul_q8b(
+        &self,
+        ctx: &WgpuContext,
+        a: &UnifiedTensor,
+        b: &UnifiedTensor,
+        out: &UnifiedTensor,
+    ) {
+        assert_eq!(b.dtype, DType::Q8, "matmul_q8b: b must be Q8");
+        let dims = (a.shape[0] as u32, a.shape[1] as u32, b.shape[1] as u32);
+        self.matmul_run(ctx, Layout::Plain, dims, [a, b, out], Epilogue::STORE);
+    }
+
     /// [`matmul_bt`](Self::matmul_bt) with `b[N, K]` stored in the 4-bit
     /// format. With `b` a frozen 4-bit weight `W` of shape `[K', N']` and
     /// `a = dY[M, N']`, this is the input gradient `dX = dY · Wᵀ` of
@@ -247,7 +269,7 @@ impl ComputeEngine {
     }
 
     /// `out = alpha * a[M, K] @ b[K, N] + beta * out`, with `b` stored as
-    /// f32, f16 or 4-bit (`ep` holds alpha and beta).
+    /// f32, f16, 4-bit or 8-bit (`ep` holds alpha and beta).
     pub fn matmul_into(
         &self,
         ctx: &WgpuContext,
@@ -340,6 +362,9 @@ impl ComputeEngine {
             ));
         }
         let (m, k, n) = (*m as u32, *k as u32, *n as u32);
+        if b.dtype == DType::Q8 {
+            return self.matmul_q8_with_path(ctx, transposed_b, (m, k, n), [a, b, out], path, ep);
+        }
         let layout = if transposed_b {
             Layout::TransposedB
         } else {
@@ -460,6 +485,14 @@ impl ComputeEngine {
         [a, b, out]: [&UnifiedTensor; 3],
         ep: Epilogue,
     ) -> Option<SmallMLaunch> {
+        if b.dtype == DType::Q8 {
+            assert!(
+                matches!(layout, Layout::Plain),
+                "a Q8 weight is read as `a @ b` only"
+            );
+            self.matmul_q8(ctx, (m, k, n), [a, b, out], ep);
+            return None;
+        }
         let coop_layout = match layout {
             Layout::Plain => Some(false),
             Layout::TransposedB => Some(true),
@@ -605,6 +638,7 @@ impl ComputeEngine {
             DType::FP32 => &self.matmul,
             DType::FP16 => &self.matmul_h,
             DType::Q4 => &self.matmul_q4,
+            DType::Q8 => unreachable!("Q8 products run in matmul_q8"),
         };
         // The 4-bit kernel reads log2 of the group size above the layout.
         let mode = layout as u32 | b.q4_group().map_or(0, |g| g.size().trailing_zeros() << 8);
@@ -647,6 +681,7 @@ impl ComputeEngine {
                 8,
                 b.q4_group().map_or(0, |g| g.size().trailing_zeros()),
             ),
+            DType::Q8 => unreachable!("Q8 products run in matmul_q8"),
         };
         // The f32 and f16 kernels read the epilogue where the 4-bit one reads
         // the group size; the 4-bit kernel only runs with Epilogue::STORE.
@@ -654,6 +689,7 @@ impl ComputeEngine {
         let tail = match b.dtype {
             DType::Q4 => [log2_group, 0],
             DType::FP32 | DType::FP16 => [alpha, beta],
+            DType::Q8 => unreachable!("Q8 products run in matmul_q8"),
         };
         let params = uniform(ctx, bytemuck::cast_slice(&[k, n, tail[0], tail[1]]));
         self.run(

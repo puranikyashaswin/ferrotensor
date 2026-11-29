@@ -141,6 +141,8 @@ pub struct CategoryBytes {
     pub f16_bytes: u64,
     /// Part of `allocated_bytes` in 4-bit ([`DType::Q4`]) tensors.
     pub q4_bytes: u64,
+    /// Part of `allocated_bytes` in 8-bit ([`DType::Q8`]) tensors.
+    pub q8_bytes: u64,
     /// Number of live buffers.
     pub buffers: u64,
 }
@@ -203,6 +205,7 @@ struct Counters {
     logical: AtomicU64,
     f16: AtomicU64,
     q4: AtomicU64,
+    q8: AtomicU64,
     buffers: AtomicU64,
 }
 
@@ -481,6 +484,7 @@ impl MemoryTracker {
                 logical_bytes: c.logical.load(Relaxed),
                 f16_bytes: c.f16.load(Relaxed),
                 q4_bytes: c.q4.load(Relaxed),
+                q8_bytes: c.q8.load(Relaxed),
                 buffers: c.buffers.load(Relaxed),
             };
             snap.live_bytes += out.allocated_bytes;
@@ -515,6 +519,7 @@ impl MemoryTracker {
         match dtype {
             DType::FP16 => op(&c.f16, allocated),
             DType::Q4 => op(&c.q4, allocated),
+            DType::Q8 => op(&c.q8, allocated),
             DType::FP32 => {}
         }
         op(&c.buffers, 1);
@@ -772,6 +777,7 @@ impl MemoryTracker {
                 match a.dtype {
                     DType::FP16 => from.f16_bytes -= a.allocated,
                     DType::Q4 => from.q4_bytes -= a.allocated,
+                    DType::Q8 => from.q8_bytes -= a.allocated,
                     DType::FP32 => {}
                 }
                 let to = &mut snap.categories[category as usize];
@@ -781,6 +787,7 @@ impl MemoryTracker {
                 match a.dtype {
                     DType::FP16 => to.f16_bytes += a.allocated,
                     DType::Q4 => to.q4_bytes += a.allocated,
+                    DType::Q8 => to.q8_bytes += a.allocated,
                     DType::FP32 => {}
                 }
                 if a.id != 0 {
@@ -970,6 +977,33 @@ mod tests {
         let snap = t.current();
         assert_eq!(snap.category(MemoryCategory::Other).q4_bytes, 0);
         assert_eq!(snap.live_bytes, 0);
+    }
+
+    #[test]
+    fn eight_bit_weights_are_counted_apart_and_follow_retags() {
+        let t = tracker();
+        t.set_detailed(true);
+        let q = {
+            let _s = t.scope(MemoryCategory::BaseWeights);
+            // A [32, 4] Q8 weight: 32 code words, 2 scale words, padded to 36.
+            t.allocate(DType::Q8, &[32, 4], 144, 144, 144, false)
+        };
+        let base = *t.current().category(MemoryCategory::BaseWeights);
+        assert_eq!(base.allocated_bytes, 144);
+        assert_eq!(base.q8_bytes, 144);
+        assert_eq!(base.q4_bytes, 0);
+        assert_eq!(base.f16_bytes, 0);
+
+        q.set_category(MemoryCategory::Other);
+        let snap = t.current();
+        assert_eq!(snap.category(MemoryCategory::BaseWeights).q8_bytes, 0);
+        assert_eq!(snap.category(MemoryCategory::Other).q8_bytes, 144);
+        let peak = t.peak().unwrap();
+        assert_eq!(peak.category(MemoryCategory::BaseWeights).q8_bytes, 0);
+        assert_eq!(peak.category(MemoryCategory::Other).q8_bytes, 144);
+
+        drop(q);
+        assert_eq!(t.current().category(MemoryCategory::Other).q8_bytes, 0);
     }
 
     #[test]

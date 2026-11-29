@@ -331,6 +331,11 @@ impl AutogradNode for MatMulNode {
                 DType::FP16 => engine.matmul_bt_f16b(&self.a.ctx, grad, &self.b.data, &g),
                 DType::Q4 => engine.matmul_bt_q4b(&self.a.ctx, grad, &self.b.data, &g),
                 DType::FP32 => engine.matmul_bt(&self.a.ctx, grad, &self.b.data, &g),
+                // `Trainer` and `ClassifierTrainer` refuse a model with 8-bit
+                // weights before they run backward, and the trait returns no
+                // error, so a direct caller that gets here has built a graph
+                // that cannot be differentiated.
+                DType::Q8 => unreachable!("8-bit weights are inference only: no input gradient"),
             }
             g
         } else {
@@ -1386,12 +1391,14 @@ impl Tensor {
     /// does not require a gradient, as for frozen base weights; the product
     /// is still computed in f32. `b` may also be 4-bit
     /// ([`UnifiedTensor::from_f32_as_q4`]) under the same condition; the
-    /// input gradient then reads the same 4-bit tensor.
+    /// input gradient then reads the same 4-bit tensor. An 8-bit `b`
+    /// ([`UnifiedTensor::from_f32_as_q8`]) is for inference: its product
+    /// runs forward only.
     ///
     /// # Panics
     ///
-    /// If `b` is f16 or 4-bit and requires a gradient: such weights are
-    /// never trainable.
+    /// If `b` is f16, 4-bit or 8-bit and requires a gradient: such weights
+    /// are never trainable. Backward through an 8-bit `b` panics too.
     pub fn matmul(a: &Tensor, b: &Tensor, engine: &ComputeEngine) -> Tensor {
         let out_shape = vec![a.data.shape[0], b.data.shape[1]];
         let out_data = UnifiedTensor::empty(&a.ctx, &out_shape);
@@ -1409,6 +1416,13 @@ impl Tensor {
                     "matmul: a 4-bit right operand must not require a gradient"
                 );
                 engine.matmul_q4b(&a.ctx, &a.data, &b.data, &out_data);
+            }
+            DType::Q8 => {
+                assert!(
+                    !b.requires_grad,
+                    "matmul: an 8-bit right operand must not require a gradient"
+                );
+                engine.matmul_q8b(&a.ctx, &a.data, &b.data, &out_data);
             }
             DType::FP32 => engine.matmul(&a.ctx, &a.data, &b.data, &out_data),
         }

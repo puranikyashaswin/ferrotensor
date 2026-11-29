@@ -22,6 +22,7 @@ mod matmul;
 mod matmul_fused;
 mod misc;
 mod norm;
+mod q8;
 mod quant;
 mod skinny;
 mod small_m;
@@ -456,6 +457,8 @@ pub struct ComputeEngine {
     /// The lookup kernel for an f16 embedding table, compiled the first time
     /// one is needed; `None` inside when the device refused it.
     embedding_half: std::sync::OnceLock<Option<embedding_half::EmbeddingHalfKernel>>,
+    /// The 8-bit weight kernels, compiled the first time a product runs.
+    q8: q8::Q8Kernels,
     /// Cooperative-matrix matmul kernels, when the device has them.
     coop: Option<coop::Coop>,
     /// Skinny matmul kernels, compiled the first time a tile and layout run.
@@ -575,6 +578,7 @@ impl ComputeEngine {
             decode_split_half: std::sync::OnceLock::new(),
             kv_half: std::sync::OnceLock::new(),
             embedding_half: std::sync::OnceLock::new(),
+            q8: q8::Q8Kernels::new(),
             coop: coop::Coop::new(
                 ctx,
                 small_m::split_target(ctx.adapter.get_info().device_type),

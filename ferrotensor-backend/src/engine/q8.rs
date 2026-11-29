@@ -1,0 +1,542 @@
+//! The 8-bit weight kernels: a decode matvec for one row against a
+//! [`DType::Q8`](crate::DType::Q8) weight, single pass or split over K (matvec_decode_q8.wgsl),
+//! and the 64x64-tile matmul for every other row count, generated from
+//! matmul.wgsl.
+//!
+//! Both are modules of their own, built the first time a Q8 product runs and
+//! inside `catch_errors`, so a shader error on one backend costs the Q8
+//! route and never the f16 and f32 kernels. A device that refuses the matvec
+//! runs one-row products through the tile kernel; a device that refuses the
+//! tile kernel cannot run Q8 weights at all, which
+//! [`ComputeEngine::q8_available`] reports before any is built.
+
+use super::matmul::MatmulPath;
+use super::small_m::{split_count, split_k, SmallMLaunch};
+use super::{grid, immediate_params, uniform, ComputeEngine, Epilogue, Kernel};
+use crate::kernel_timing::KernelLabel;
+use crate::q8::BLOCK;
+use crate::{UnifiedTensor, WgpuContext};
+use std::sync::OnceLock;
+
+/// Threads of one matvec workgroup, fixed by the shader: 32 columns by 8
+/// slices of each column's blocks.
+const THREADS: u32 = 256;
+
+/// Output columns one matvec workgroup covers, fixed by the shader.
+const COLS: u32 = 32;
+
+/// Bytes of workgroup memory the matvec declares: one f32 per thread.
+const WORKGROUP_BYTES: u32 = 4 * THREADS;
+
+/// Elements of K one pass of the 8 slices covers (one block each); a split
+/// is a whole number of these, so it starts on a block of slice 0.
+const SPLIT_STEP: u32 = 8 * BLOCK as u32;
+
+/// Most splits of K a Q8 decode matvec takes, which bounds the partial sums
+/// at `MAX_SPLITS * N` f32 and the grid's y dimension.
+pub(super) const MAX_SPLITS: u32 = 64;
+
+/// Most column workgroups of a split launch: the split index takes the y
+/// dimension, so x cannot spill.
+const MAX_SPLIT_GROUPS: u32 = 65_535;
+
+const MATVEC_SRC: &str = include_str!("../shaders/matvec_decode_q8.wgsl");
+
+/// The matvec's two entry points.
+struct MatvecKernels {
+    single: Kernel,
+    split: Kernel,
+}
+
+/// The Q8 kernels of one engine, each compiled the first time it is asked
+/// for; `None` inside is a kernel this device refused.
+pub(super) struct Q8Kernels {
+    tile: OnceLock<Option<Kernel>>,
+    matvec: OnceLock<Option<MatvecKernels>>,
+}
+
+impl Q8Kernels {
+    pub(super) fn new() -> Self {
+        Self {
+            tile: OnceLock::new(),
+            matvec: OnceLock::new(),
+        }
+    }
+}
+
+/// The WGSL of the Q8 decode matvec, a module of its own.
+pub(super) fn matvec_source() -> String {
+    MATVEC_SRC.replace("\r\n", "\n")
+}
+
+/// The loader of one element of `b` in the tile kernel: storage index
+/// `gn * kp + gk` of the `[N, KP]` order, the int8 code with `extractBits`,
+/// the f16 scale of its block after the codes. Only layout 0 (`a @ b`) reads
+/// it.
+const TILE_B_LOAD: &str = "\
+    let kp = (k + 31u) & ~31u;
+    let s = gn * kp + gk;
+    let code = extractBits(bitcast<i32>(mmb_b[s >> 2u]), (s & 3u) * 8u, 8u);
+    let blk = s >> 5u;
+    let scale = unpack2x16float(mmb_b[((n * kp) >> 2u) + (blk >> 1u)])[blk & 1u];
+    return f32(code) * scale;";
+
+/// `matmul_blocked_q8`: the matmul kernel with `b` in the 8-bit format of
+/// [`crate::q8`], generated from matmul.wgsl like the f16 and 4-bit kernels:
+/// only the `b` binding, its loader and the layout whose `b` runs along k
+/// differ. Layout 0 is the only one it reads, and the one whose `b` runs
+/// along k in storage.
+pub(super) fn tile_source() -> Result<String, String> {
+    const B_DECL: &str = "var<storage, read> mmb_b: array<f32>;";
+    const B_LOAD: &str =
+        "    if (mode == 1u) { return mmb_b[gn * k + gk]; }\n    return mmb_b[gk * n + gn];";
+    const K_INNER: &str = "fn mmb_b_k_inner(mode: u32) -> bool { return mode == 1u; }";
+    // A Windows checkout with core.autocrlf has CRLF line ends, which the
+    // multi-line pattern would not match.
+    let src = include_str!("../shaders/matmul.wgsl").replace("\r\n", "\n");
+    if ![B_DECL, B_LOAD, K_INNER].iter().all(|p| src.contains(p)) {
+        return Err("matmul.wgsl no longer has the loader the 8-bit kernel rewrites".into());
+    }
+    Ok(src
+        .replace(B_LOAD, TILE_B_LOAD)
+        .replace(
+            K_INNER,
+            "fn mmb_b_k_inner(mode: u32) -> bool { return mode == 0u; }",
+        )
+        .replace(B_DECL, "var<storage, read> mmb_b: array<u32>;")
+        .replace("matmul_blocked", "matmul_blocked_q8"))
+}
+
+/// The split of K into ranges, as `(splits, elements per split)`, the router
+/// gives a decode product of `[K, N]` on a device whose fill target is
+/// `target` workgroups, or `None` for the single pass.
+// A grid of N / 32 workgroups that reaches the target keeps the single pass.
+// Below it K is split until the grid does, but never into ranges of fewer
+// than 4 passes of the slices (see `split_count`). The target is the one of
+// the f16 decode matvec. It is not tuned for this kernel.
+pub(super) fn auto_split(k: u32, n: u32, target: u32) -> Option<(u32, u32)> {
+    if AUTO_SPLIT {
+        fill_split(k, n, target)
+    } else {
+        None
+    }
+}
+
+/// Off: the f16 split decode matvec ran slower than its single pass in every
+/// decode cell of an NVIDIA A10G run (29 Nov 2026), and this kernel's split
+/// is unmeasured, so the router keeps the single pass until a run shows a win.
+/// The forced path still runs the split.
+const AUTO_SPLIT: bool = false;
+
+/// The fill heuristic behind [`auto_split`], kept for a later tuning run.
+fn fill_split(k: u32, n: u32, target: u32) -> Option<(u32, u32)> {
+    let kp = k.next_multiple_of(BLOCK as u32);
+    let wanted = split_count(n.div_ceil(COLS), kp, SPLIT_STEP, target);
+    let (splits, per) = split_k(kp, SPLIT_STEP, wanted.clamp(1, MAX_SPLITS));
+    (splits > 1).then_some((splits, per))
+}
+
+/// Compiles the tile kernel, or returns why the device refused it.
+fn compile_tile(ctx: &WgpuContext, immediates: bool) -> Result<Kernel, String> {
+    let mut src = tile_source()?;
+    if immediates {
+        src = immediate_params(&src);
+    }
+    let module = ctx.catch_errors(|| {
+        ctx.shader_checks()
+            .module(&ctx.device, "matmul_blocked_q8", src)
+    })?;
+    ctx.catch_errors(|| Kernel::new(ctx, &module, "matmul_blocked_q8"))
+}
+
+/// Compiles the matvec entry points, or returns why the device refused them.
+fn compile_matvec(ctx: &WgpuContext, immediates: bool) -> Result<MatvecKernels, String> {
+    let mut src = matvec_source();
+    if immediates {
+        src = immediate_params(&src);
+    }
+    let module = ctx.catch_errors(|| {
+        ctx.shader_checks()
+            .module(&ctx.device, "matvec_decode_q8", src)
+    })?;
+    ctx.catch_errors(|| MatvecKernels {
+        single: Kernel::new(ctx, &module, "matvec_decode_q8"),
+        split: Kernel::new(ctx, &module, "matvec_decode_q8_split"),
+    })
+}
+
+/// The kernel timing label of a Q8 dispatch.
+fn label(entry: &'static str, m: u32) -> KernelLabel {
+    KernelLabel {
+        entry,
+        layout: "a@b",
+        size_class: if m <= 4 { "m<=4" } else { "m>4" },
+    }
+}
+
+impl ComputeEngine {
+    /// The tile kernel, compiled on the first call, or `None` when this
+    /// device cannot build it.
+    fn q8_tile_kernel(&self, ctx: &WgpuContext) -> Option<&Kernel> {
+        self.q8
+            .tile
+            .get_or_init(|| match compile_tile(ctx, self.immediates) {
+                Ok(kernel) => Some(kernel),
+                Err(e) => {
+                    log::warn!("8-bit weights are off, the tile kernel did not build: {e}");
+                    None
+                }
+            })
+            .as_ref()
+    }
+
+    /// The decode matvec, compiled on the first call, or `None` when this
+    /// device cannot build it.
+    fn q8_matvec_kernels(&self, ctx: &WgpuContext) -> Option<&MatvecKernels> {
+        self.q8
+            .matvec
+            .get_or_init(|| match compile_matvec(ctx, self.immediates) {
+                Ok(kernels) => Some(kernels),
+                Err(e) => {
+                    log::warn!("the 8-bit decode matvec is off, the tile kernel runs: {e}");
+                    None
+                }
+            })
+            .as_ref()
+    }
+
+    /// Whether this device runs 8-bit weights: whether the tile kernel, which
+    /// every product of a Q8 weight can fall back to, builds here. Builds it
+    /// on the first call.
+    pub fn q8_available(&self, ctx: &WgpuContext) -> bool {
+        self.q8_tile_kernel(ctx).is_some()
+    }
+
+    /// Whether this device has the threads and workgroup memory of the
+    /// decode matvec.
+    fn q8_matvec_fits(&self) -> bool {
+        THREADS <= self.small_m_max_threads && WORKGROUP_BYTES <= self.small_m_max_bytes
+    }
+
+    /// Records `out[M, N] = alpha * a[M, K] @ b[K, N] + beta * out` (`ep`)
+    /// for a [`DType::Q8`](crate::DType::Q8) `b`: the decode matvec for one row of a K that
+    /// is a multiple of 4, split over K when its grid is small, else the
+    /// tile kernel.
+    ///
+    /// # Panics
+    ///
+    /// When the device cannot build the tile kernel; check
+    /// [`q8_available`](Self::q8_available) before building Q8 weights.
+    pub(super) fn matmul_q8(
+        &self,
+        ctx: &WgpuContext,
+        (m, k, n): (u32, u32, u32),
+        tensors: [&UnifiedTensor; 3],
+        ep: Epilogue,
+    ) {
+        if m == 1 && self.matvec_q8_routed(ctx, (k, n), tensors, ep) {
+            return;
+        }
+        self.matmul_q8_tile(ctx, (m, k, n), tensors, ep);
+    }
+
+    /// Whether the matvec can take `[1, K] @ [K, N]` here.
+    fn matvec_q8_fits(&self, k: u32) -> bool {
+        k.is_multiple_of(4) && self.q8_matvec_fits()
+    }
+
+    /// Records the decode product the way the router does, and returns
+    /// whether it did; `false` records nothing.
+    fn matvec_q8_routed(
+        &self,
+        ctx: &WgpuContext,
+        (k, n): (u32, u32),
+        tensors: [&UnifiedTensor; 3],
+        ep: Epilogue,
+    ) -> bool {
+        if !self.matvec_q8_fits(k) {
+            return false;
+        }
+        let split =
+            auto_split(k, n, self.split_target).filter(|_| n.div_ceil(COLS) <= MAX_SPLIT_GROUPS);
+        match split {
+            Some((splits, per)) => {
+                self.matvec_q8_split(ctx, (k, n), tensors, (splits, per), ep)
+                    || self.matvec_q8(ctx, (k, n), tensors, ep)
+            }
+            None => self.matvec_q8(ctx, (k, n), tensors, ep),
+        }
+    }
+
+    /// Records the single-pass matvec and returns whether it did; `false`
+    /// records nothing.
+    fn matvec_q8(
+        &self,
+        ctx: &WgpuContext,
+        (k, n): (u32, u32),
+        [a, b, out]: [&UnifiedTensor; 3],
+        ep: Epilogue,
+    ) -> bool {
+        let Some(kernels) = self.q8_matvec_kernels(ctx) else {
+            return false;
+        };
+        let params = uniform(
+            ctx,
+            bytemuck::cast_slice(&[k, n, ep.alpha.to_bits(), ep.beta.to_bits()]),
+        );
+        self.run_labeled(
+            ctx,
+            &kernels.single,
+            label("matvec_decode_q8", 1),
+            &[
+                (0, a.buffer()),
+                (1, b.buffer()),
+                (2, out.buffer()),
+                (3, &params),
+            ],
+            grid(n.div_ceil(COLS)),
+        );
+        true
+    }
+
+    /// Records the partial sums over `splits` ranges of `per` elements of K
+    /// and the kernel that adds them and applies `ep`, and returns whether
+    /// it did; `false` records nothing.
+    // The partial sums have no epilogue; the reduction adds them in order
+    // and applies it, so a product gives the same bits on every run.
+    fn matvec_q8_split(
+        &self,
+        ctx: &WgpuContext,
+        (k, n): (u32, u32),
+        [a, b, out]: [&UnifiedTensor; 3],
+        (splits, per): (u32, u32),
+        ep: Epilogue,
+    ) -> bool {
+        let Some(kernels) = self.q8_matvec_kernels(ctx) else {
+            return false;
+        };
+        let parts = UnifiedTensor::empty(ctx, &[splits as usize, n as usize]);
+        let params = uniform(ctx, bytemuck::cast_slice(&[k, n, per, 0]));
+        self.run_labeled(
+            ctx,
+            &kernels.split,
+            label("matvec_decode_q8_split", 1),
+            &[
+                (0, a.buffer()),
+                (1, b.buffer()),
+                (2, parts.buffer()),
+                (3, &params),
+            ],
+            (n.div_ceil(COLS), splits, 1),
+        );
+        let params = uniform(
+            ctx,
+            bytemuck::cast_slice(&[n, splits, ep.alpha.to_bits(), ep.beta.to_bits()]),
+        );
+        self.run(
+            ctx,
+            &self.split_reduce,
+            &[(0, parts.buffer()), (1, out.buffer()), (2, &params)],
+            grid(n.div_ceil(256)),
+        );
+        true
+    }
+
+    /// Records the product with the 64x64-tile kernel, one 16x16 workgroup
+    /// per output tile.
+    ///
+    /// # Panics
+    ///
+    /// As [`matmul_q8`](Self::matmul_q8).
+    pub(super) fn matmul_q8_tile(
+        &self,
+        ctx: &WgpuContext,
+        (m, k, n): (u32, u32, u32),
+        [a, b, out]: [&UnifiedTensor; 3],
+        ep: Epilogue,
+    ) {
+        let Some(kernel) = self.q8_tile_kernel(ctx) else {
+            unreachable!("a Q8 weight on a device that cannot build the 8-bit tile kernel");
+        };
+        let params = uniform(
+            ctx,
+            bytemuck::cast_slice(&[m, k, n, 0, ep.alpha.to_bits(), ep.beta.to_bits(), 0, 0]),
+        );
+        self.run_labeled(
+            ctx,
+            kernel,
+            label("matmul_blocked_q8", m),
+            &[
+                (0, a.buffer()),
+                (1, b.buffer()),
+                (2, out.buffer()),
+                (3, &params),
+            ],
+            (n.div_ceil(64), m.div_ceil(64), 1),
+        );
+    }
+
+    /// [`matmul_with_path_into`](Self::matmul_with_path_into) for a Q8 `b`:
+    /// the router, or the kernel `path` forces, so a test can compare them.
+    ///
+    /// # Errors
+    ///
+    /// When the product is not `a @ b`, or `path` asks for a kernel a Q8
+    /// weight does not have or this device cannot build.
+    pub(super) fn matmul_q8_with_path(
+        &self,
+        ctx: &WgpuContext,
+        transposed_b: bool,
+        (m, k, n): (u32, u32, u32),
+        tensors: [&UnifiedTensor; 3],
+        path: MatmulPath,
+        ep: Epilogue,
+    ) -> Result<Option<SmallMLaunch>, String> {
+        if transposed_b {
+            return Err("matmul_with_path: a Q8 weight is read as `a @ b` only".into());
+        }
+        if !self.q8_available(ctx) {
+            return Err("matmul_with_path: this device cannot run 8-bit weights".into());
+        }
+        let forced_matvec = |subgroup: bool| -> Result<(), String> {
+            if m != 1 || !self.matvec_q8_fits(k) {
+                return Err(format!(
+                    "matmul_with_path: the 8-bit decode matvec takes one row and a K that \
+                     is a multiple of 4 on a device with its threads, got {m} rows, K {k}"
+                ));
+            }
+            if subgroup {
+                return Err(
+                    "matmul_with_path: the 8-bit decode matvec has no subgroup form".into(),
+                );
+            }
+            Ok(())
+        };
+        match path {
+            MatmulPath::Auto => self.matmul_q8(ctx, (m, k, n), tensors, ep),
+            MatmulPath::Previous => self.matmul_q8_tile(ctx, (m, k, n), tensors, ep),
+            MatmulPath::SmallM { .. } => {
+                return Err("matmul_with_path: the small-M kernel reads f32 or f16 b".into());
+            }
+            MatmulPath::DecodeMatvec { subgroup } => {
+                forced_matvec(subgroup)?;
+                if !self.matvec_q8(ctx, (k, n), tensors, ep) {
+                    return Err("matmul_with_path: this device refused the 8-bit matvec".into());
+                }
+            }
+            MatmulPath::DecodeMatvecSplit { subgroup, splits } => {
+                forced_matvec(subgroup)?;
+                if !(1..=MAX_SPLITS).contains(&splits) {
+                    return Err(format!(
+                        "matmul_with_path: the decode matvec takes 1 to {MAX_SPLITS} splits, got {splits}"
+                    ));
+                }
+                if n.div_ceil(COLS) > MAX_SPLIT_GROUPS {
+                    return Err(format!(
+                        "matmul_with_path: {n} columns are past the dispatch limit of the split 8-bit matvec"
+                    ));
+                }
+                let kp = k.next_multiple_of(BLOCK as u32);
+                let (splits, per) = split_k(kp, SPLIT_STEP, splits);
+                if !self.matvec_q8_split(ctx, (k, n), tensors, (splits, per), ep) {
+                    return Err(
+                        "matmul_with_path: this device refused the split 8-bit matvec".into(),
+                    );
+                }
+            }
+        }
+        Ok(None)
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::panic)]
+mod tests {
+    use super::{auto_split, fill_split, matvec_source, tile_source, MAX_SPLITS, SPLIT_STEP};
+    use crate::engine::immediate_params;
+
+    fn validate(src: &str, what: &str, immediates: bool) {
+        let module = match naga::front::wgsl::parse_str(src) {
+            Ok(m) => m,
+            Err(e) => panic!("{what}: WGSL parse error:\n{}", e.emit_to_string(src)),
+        };
+        let mut caps = naga::valid::Capabilities::SHADER_FLOAT16_IN_FLOAT32;
+        if immediates {
+            caps |= naga::valid::Capabilities::IMMEDIATES;
+            assert_eq!(
+                naga::valid::ImmediateSlots::size_for_module(&module),
+                crate::engine::IMMEDIATE_BYTES,
+                "{what}"
+            );
+        }
+        let mut validator = naga::valid::Validator::new(naga::valid::ValidationFlags::all(), caps);
+        if let Err(e) = validator.validate(&module) {
+            panic!("{what}: WGSL validation error:\n{}", e.emit_to_string(src));
+        }
+    }
+
+    #[test]
+    fn the_matvec_validates_with_and_without_immediates() {
+        let src = matvec_source();
+        assert!(!src.contains('%'), "a marker is left");
+        validate(&src, "matvec_decode_q8", false);
+        let imm = immediate_params(&src);
+        assert!(!imm.contains("var<uniform>"));
+        validate(&imm, "matvec_decode_q8 with immediates", true);
+        for entry in ["fn matvec_decode_q8(", "fn matvec_decode_q8_split("] {
+            assert!(src.contains(entry), "{entry}");
+        }
+    }
+
+    #[test]
+    fn the_tile_kernel_validates_with_and_without_immediates() {
+        let src = tile_source().unwrap_or_else(|e| panic!("{e}"));
+        assert!(src.contains("fn matmul_blocked_q8("));
+        assert!(
+            !src.contains("mmb_b[gk * n + gn]"),
+            "the f32 loader is left"
+        );
+        assert!(src.contains("extractBits"));
+        assert!(src.contains("var<storage, read> mmb_b: array<u32>;"));
+        validate(&src, "matmul_blocked_q8", false);
+        let imm = immediate_params(&src);
+        validate(&imm, "matmul_blocked_q8 with immediates", true);
+    }
+
+    #[test]
+    fn fill_split_follows_the_grid_and_keeps_whole_steps() {
+        // A grid at or above the target keeps the single pass: N = 5120 is
+        // 160 groups of 32 columns, N = 8192 is 256.
+        assert_eq!(fill_split(2048, 5120, 160), None);
+        assert_eq!(fill_split(2048, 8192, 160), None);
+        // N = 2048 is 64 groups, under the target: K = 2048 is 8 steps of 256,
+        // and at least 4 steps per split allows 2 splits of 1024.
+        assert_eq!(fill_split(2048, 2048, 160), Some((2, 1024)));
+        // K = 576 is below four passes: no split however narrow N is.
+        assert_eq!(fill_split(576, 128, 160), None);
+        // Narrow N and a long K split until the grid reaches the target.
+        let Some((splits, per)) = fill_split(8192, 128, 160) else {
+            panic!("a narrow N with a long K must split");
+        };
+        assert!(splits > 1 && splits <= MAX_SPLITS);
+        assert_eq!(per % SPLIT_STEP, 0);
+        assert!(u64::from(splits) * u64::from(per) >= 8192);
+        assert!(
+            u64::from(splits - 1) * u64::from(per) < 8192,
+            "no empty split"
+        );
+        // A CPU adapter's target of 8: a grid of 8 groups keeps the single
+        // pass, a grid of 4 splits in 2 (32 steps of 256, 16 per split).
+        assert_eq!(fill_split(8192, 256, 8), None);
+        assert_eq!(fill_split(8192, 128, 8), Some((2, 4096)));
+    }
+
+    #[test]
+    fn the_router_never_splits_by_itself() {
+        for (k, n) in [(2048, 2048), (8192, 128), (8192, 2048), (576, 576)] {
+            for target in [8, 48, 160] {
+                assert_eq!(auto_split(k, n, target), None, "{k} x {n} at {target}");
+            }
+        }
+    }
+}

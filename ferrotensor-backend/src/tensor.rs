@@ -5,6 +5,7 @@ use crate::memory::{Allocation, MemoryCategory};
 use crate::pool::BufferPool;
 use crate::profile::GpuCounters;
 use crate::q4::{Q4Error, Q4Group};
+use crate::q8::Q8Error;
 use crate::WgpuContext;
 use std::fmt;
 use std::sync::atomic::{AtomicU8, Ordering};
@@ -58,6 +59,9 @@ pub enum DType {
     /// 4-bit affine codes with per-group f16 scale and minimum (see
     /// [`crate::q4`]); built only with [`UnifiedTensor::from_f32_as_q4`].
     Q4,
+    /// 8-bit symmetric codes with one f16 scale per 32 weights (see
+    /// [`crate::q8`]); built only with [`UnifiedTensor::from_f32_as_q8`].
+    Q8,
 }
 
 impl DType {
@@ -65,11 +69,12 @@ impl DType {
     ///
     /// # Panics
     ///
-    /// For [`DType::Q4`], which has no per-element size (codes and group
-    /// scales share one buffer, see [`crate::q4::packed_words`]).
+    /// For [`DType::Q4`] and [`DType::Q8`], which have no per-element size
+    /// (codes and block scales share one buffer, see
+    /// [`crate::q4::packed_words`] and [`crate::q8::packed_words`]).
     #[expect(
         clippy::panic,
-        reason = "documented panic for DType::Q4, which has no per-element size"
+        reason = "documented panic for the quantised types, which have no per-element size"
     )]
     pub fn size_bytes(&self) -> usize {
         match self {
@@ -77,6 +82,9 @@ impl DType {
             DType::FP16 => 2,
             DType::Q4 => panic!(
                 "DType::Q4 has no per-element size; build Q4 tensors with UnifiedTensor::from_f32_as_q4"
+            ),
+            DType::Q8 => panic!(
+                "DType::Q8 has no per-element size; build Q8 tensors with UnifiedTensor::from_f32_as_q8"
             ),
         }
     }
@@ -119,7 +127,7 @@ impl TensorData {
         let numel = shape.iter().product::<usize>() as u64;
         let logical = match dtype {
             // Codes and group scales: the packed buffer is what the shape needs.
-            DType::Q4 => size_in_bytes,
+            DType::Q4 | DType::Q8 => size_in_bytes,
             _ => (numel * dtype.size_bytes() as u64).min(size_in_bytes),
         };
         // A buffer without a pool is dropped with the tensor; a pooled one
@@ -232,8 +240,8 @@ impl UnifiedTensor {
     /// An uninitialised tensor of `dtype` drawn from the buffer pool.
     pub fn empty_with_dtype(context: &WgpuContext, shape: &[usize], dtype: DType) -> Self {
         assert!(
-            dtype != DType::Q4,
-            "empty_with_dtype: Q4 tensors are built with from_f32_as_q4"
+            dtype != DType::Q4 && dtype != DType::Q8,
+            "empty_with_dtype: Q4 and Q8 tensors are built with from_f32_as_q4 and from_f32_as_q8"
         );
         let size_in_bytes = (shape.iter().product::<usize>() * dtype.size_bytes()) as u64;
         let buffer = context.pool.get(&context.device, size_in_bytes);
@@ -369,6 +377,32 @@ impl UnifiedTensor {
         self.q4_group
     }
 
+    /// Quantises row-major `data` of 2-D `shape` `[k, n]` to the 8-bit
+    /// format of [`crate::q8`] as a [`DType::Q8`] tensor of logical shape
+    /// `shape` (8.5 bits per weight). Read it with the `*_q8b` matmuls, not
+    /// [`to_vec`](Self::to_vec).
+    ///
+    /// # Errors
+    ///
+    /// [`Q8Error`] on NaN or infinite values, on values beyond the f16
+    /// range and when `shape` is not 2-D; nothing is uploaded then.
+    pub fn from_f32_as_q8(
+        context: &WgpuContext,
+        data: &[f32],
+        shape: &[usize],
+    ) -> Result<Self, Q8Error> {
+        let [k, n] = shape[..] else {
+            return Err(Q8Error::NotMatrix { rank: shape.len() });
+        };
+        let words = crate::q8::quantize(data, k, n)?;
+        Ok(Self::from_bytes_with_dtype(
+            context,
+            bytemuck::cast_slice(&words),
+            shape,
+            DType::Q8,
+        ))
+    }
+
     /// Create an empty FP16 tensor. No code in this workspace calls it.
     pub fn empty_fp16(context: &WgpuContext, shape: &[usize]) -> Self {
         Self::empty_with_dtype(context, shape, DType::FP16)
@@ -384,10 +418,10 @@ impl UnifiedTensor {
             "Cannot reshape tensor of size {} to {:?}",
             current_elements, new_shape
         );
-        // The 4-bit storage order and grouping depend on the 2-D shape.
+        // The 4-bit and 8-bit storage order and grouping depend on the 2-D shape.
         assert!(
-            self.dtype != DType::Q4 || new_shape == self.shape.as_slice(),
-            "Cannot reshape a Q4 tensor of shape {:?} to {:?}",
+            !matches!(self.dtype, DType::Q4 | DType::Q8) || new_shape == self.shape.as_slice(),
+            "Cannot reshape a quantised tensor of shape {:?} to {:?}",
             self.shape,
             new_shape
         );
@@ -477,8 +511,8 @@ impl UnifiedTensor {
 
     /// Copies the tensor back to the CPU as f32 values: a [`DType::FP16`]
     /// buffer is widened, where [`to_vec`](Self::to_vec) would return its
-    /// packed words as if they were f32. A [`DType::Q4`] buffer is returned as
-    /// stored, since its words are not values.
+    /// packed words as if they were f32. A [`DType::Q4`] or [`DType::Q8`] buffer is
+    /// returned as stored, since its words are not values.
     ///
     /// # Errors
     /// As [`to_vec`](Self::to_vec).
@@ -557,8 +591,9 @@ impl UnifiedTensor {
     /// [`from_f32_as_f16`](Self::from_f32_as_f16) ([`DType::FP16`]).
     ///
     /// # Panics
-    /// If `data.len() != rows * cols`, or if `dtype` is [`DType::Q4`] (build
-    /// 4-bit tensors with [`from_f32_as_q4`](Self::from_f32_as_q4)).
+    /// If `data.len() != rows * cols`, or if `dtype` is [`DType::Q4`] or
+    /// [`DType::Q8`] (build those with [`from_f32_as_q4`](Self::from_f32_as_q4)
+    /// and [`from_f32_as_q8`](Self::from_f32_as_q8)).
     pub fn from_f32_transposed(
         context: &WgpuContext,
         data: &[f32],
@@ -573,8 +608,8 @@ impl UnifiedTensor {
             data.len()
         );
         assert!(
-            dtype != DType::Q4,
-            "from_f32_transposed: DType::Q4 is not supported; use UnifiedTensor::from_f32_as_q4"
+            dtype != DType::Q4 && dtype != DType::Q8,
+            "from_f32_transposed: DType::Q4 and DType::Q8 are not supported; use UnifiedTensor::from_f32_as_q4 or from_f32_as_q8"
         );
         let len = upload_len(data.len(), dtype);
         Self::from_fill(context, len, &[cols, rows], dtype, |out| {
@@ -633,7 +668,9 @@ fn upload_len(n: usize, dtype: DType) -> usize {
     match dtype {
         DType::FP32 => n * 4,
         DType::FP16 => (n * 2).next_multiple_of(4).max(4),
-        DType::Q4 => unreachable!("from_f32_transposed rejects DType::Q4"),
+        DType::Q4 | DType::Q8 => {
+            unreachable!("from_f32_transposed rejects the quantised types")
+        }
     }
 }
 
@@ -669,7 +706,9 @@ fn write_transposed(src: &[f32], rows: usize, cols: usize, dtype: DType, out: &m
                 }
             }
         }
-        DType::Q4 => unreachable!("from_f32_transposed rejects DType::Q4"),
+        DType::Q4 | DType::Q8 => {
+            unreachable!("from_f32_transposed rejects the quantised types")
+        }
     }
 }
 
@@ -793,7 +832,7 @@ mod tests {
                 bytes.resize(bytes.len().next_multiple_of(4).max(4), 0);
                 bytes
             }
-            DType::Q4 => unreachable!("the reference covers f32 and f16 only"),
+            DType::Q4 | DType::Q8 => unreachable!("the reference covers f32 and f16 only"),
         }
     }
 

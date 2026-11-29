@@ -152,6 +152,7 @@ pub fn run(args: FinetuneArgs, user_set: UserSet) -> Result<()> {
         budget,
         force,
     } = args;
+    super::refuse_q8_training(&train_args.model)?;
     if train_args.lite {
         return Err(unmet(
             "finetune picks the memory settings itself; drop --lite or use train --lite",

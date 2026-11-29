@@ -326,6 +326,7 @@ fn train_args(args: &PretrainArgs, seq_len: usize) -> TrainArgs {
             f32_weights: true,
             f16_weights: false,
             q4_weights: false,
+            q8_weights: false,
             q4: Q4Args::default(),
         },
         data: DataArgs {
