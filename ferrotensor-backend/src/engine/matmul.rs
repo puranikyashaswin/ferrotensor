@@ -95,6 +95,16 @@ pub enum MatmulPath {
         /// size) instead of in workgroup memory.
         subgroup: bool,
     },
+    /// The decode matvec with K split across workgroups and the partial sums
+    /// added by a second kernel, for the same products as
+    /// [`DecodeMatvec`](Self::DecodeMatvec).
+    DecodeMatvecSplit {
+        /// Reduce with subgroup operations, as for `DecodeMatvec`.
+        subgroup: bool,
+        /// How many ranges of K to ask for, 1 to 64; the ranges are whole
+        /// steps of 16 rows, so a large count can give fewer.
+        splits: u32,
+    },
 }
 
 /// The operand the thin kernel reads as its thin side `t`.
@@ -371,30 +381,64 @@ impl ComputeEngine {
                 )))
             }
             MatmulPath::DecodeMatvec { subgroup } => {
-                if m != 1 || transposed_b {
-                    return Err(format!(
-                        "matmul_with_path: the decode matvec takes one row against a [K, N] weight, got {m} rows (transposed_b {transposed_b})"
-                    ));
-                }
-                if !matches!(b.dtype, DType::FP32 | DType::FP16) || !n.is_multiple_of(8) {
-                    return Err(format!(
-                        "matmul_with_path: the decode matvec reads an f32 or f16 b with a multiple of 8 columns, got {:?} with {n}",
-                        b.dtype
-                    ));
-                }
-                if !self.decode_matvec_fits() {
-                    return Err("matmul_with_path: this device cannot run the decode matvec".into());
-                }
-                let size = if subgroup {
-                    Some(self.decode_matvec_subgroup_size().ok_or_else(|| {
-                        "matmul_with_path: this device has no fixed subgroup size".to_string()
-                    })?)
-                } else {
-                    None
-                };
+                let size = self.forced_decode_matvec(transposed_b, (m, n), b, subgroup)?;
                 self.matvec_decode(ctx, (k, n), [a, b, out], size, ep);
                 Ok(None)
             }
+            MatmulPath::DecodeMatvecSplit { subgroup, splits } => {
+                let size = self.forced_decode_matvec(transposed_b, (m, n), b, subgroup)?;
+                if !(1..=decode_matvec::MAX_SPLITS).contains(&splits) {
+                    return Err(format!(
+                        "matmul_with_path: the decode matvec takes 1 to {} splits, got {splits}",
+                        decode_matvec::MAX_SPLITS
+                    ));
+                }
+                if n.div_ceil(16) > 65_535 {
+                    return Err(format!(
+                        "matmul_with_path: {n} columns are past the dispatch limit of the split decode matvec"
+                    ));
+                }
+                let split = decode_matvec::split_of(k, splits);
+                if !self.matvec_decode_split(ctx, (k, n), [a, b, out], size, split, ep) {
+                    return Err(
+                        "matmul_with_path: this device refused the split decode matvec".into(),
+                    );
+                }
+                Ok(None)
+            }
+        }
+    }
+
+    /// The subgroup size a forced decode matvec reduces with (`None`: in
+    /// workgroup memory), or why this product or device cannot run it.
+    fn forced_decode_matvec(
+        &self,
+        transposed_b: bool,
+        (m, n): (u32, u32),
+        b: &UnifiedTensor,
+        subgroup: bool,
+    ) -> Result<Option<u32>, String> {
+        if m != 1 || transposed_b {
+            return Err(format!(
+                "matmul_with_path: the decode matvec takes one row against a [K, N] weight, got {m} rows (transposed_b {transposed_b})"
+            ));
+        }
+        if !matches!(b.dtype, DType::FP32 | DType::FP16) || !n.is_multiple_of(8) {
+            return Err(format!(
+                "matmul_with_path: the decode matvec reads an f32 or f16 b with a multiple of 8 columns, got {:?} with {n}",
+                b.dtype
+            ));
+        }
+        if !self.decode_matvec_fits() {
+            return Err("matmul_with_path: this device cannot run the decode matvec".into());
+        }
+        if subgroup {
+            let size = self.decode_matvec_subgroup_size().ok_or_else(|| {
+                "matmul_with_path: this device has no fixed subgroup size".to_string()
+            })?;
+            Ok(Some(size))
+        } else {
+            Ok(None)
         }
     }
 
@@ -403,7 +447,8 @@ impl ComputeEngine {
     /// cooperative-matrix kernel for f16 weights when it is turned on, the
     /// skinny kernel for f32 products with at most 64 columns, the decode
     /// matvec for one row against a plainly stored weight that
-    /// [`decode_matvec::routes`] takes, the small-M kernel when
+    /// [`decode_matvec::routes`] takes (split over K when its grid is small,
+    /// see [`decode_matvec::auto_split`]), the small-M kernel when
     /// [`small_m::routes`] takes the shape and a tile fits the device, else
     /// [`matmul_previous`](Self::matmul_previous). Returns the small-M tile
     /// and split when that kernel ran.
@@ -435,7 +480,7 @@ impl ComputeEngine {
             && self.decode_matvec_fits()
         {
             let subgroup = self.decode_matvec_subgroup_size();
-            self.matvec_decode(ctx, (k, n), [a, b, out], subgroup, ep);
+            self.matvec_decode_routed(ctx, (k, n), [a, b, out], subgroup, ep);
             return None;
         }
         if let Some((transposed_b, tile)) = self.small_m_route(layout, b.dtype, (m, k, n)) {
