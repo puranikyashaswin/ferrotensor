@@ -3324,11 +3324,9 @@ mod tests {
     }
 
     /// A cached prefill of 64 ids under `no_grad`: with the head on the last
-    /// row, the logits that stay alive are one row instead of 64, and the
-    /// peak of live GPU bytes drops by more than 8 rows of logits. The tiny
-    /// model has 259 logits per row against 128 hidden-sized floats per row
-    /// in its widest block, so the 64 rows of logits set the peak of the
-    /// full pass (about 74 KB against about 40 KB for the blocks).
+    /// row, the logits that stay alive are one row `[1, vocab]` instead of 64
+    /// rows `[1, 64, vocab]`, and the peak of live GPU bytes is lower by at
+    /// least 8 rows of logits.
     #[test]
     #[ignore = "needs a GPU"]
     fn the_last_row_head_lowers_the_prefill_memory() {
@@ -3349,13 +3347,15 @@ mod tests {
                     model.forward(&base.engine, &ids, 0, Some(&mut cache.kv), None)
                 }
             });
-            let live = memory.live_bytes() - before;
-            let peak = memory.peak_live_bytes() - before;
+            let live = memory.live_bytes().saturating_sub(before);
+            let peak = memory.peak_live_bytes().saturating_sub(before);
             drop(logits);
             (live, peak)
         };
-        // One pass first, so buffers made once (and the pool) are in place.
+        // One pass of each first, so buffers made once (and the pool) are in
+        // place on both sides.
         measure(false);
+        measure(true);
         let (full_live, full_peak) = measure(false);
         let (last_live, last_peak) = measure(true);
         eprintln!(
