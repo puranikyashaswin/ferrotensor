@@ -77,8 +77,10 @@ fn write_tiny_qwen2(dir: &Path) {
         .map(|(name, view)| {
             let values = view
                 .data()
-                .chunks_exact(4)
-                .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|c| f32::from_le_bytes(*c))
                 .collect();
             (name, view.shape().to_vec(), values)
         })
@@ -454,10 +456,18 @@ fn the_separate_weights_are_freed() {
     let separate =
         f16_bytes(HIDDEN * HIDDEN) + 2 * f16_bytes(HIDDEN * kv) + 2 * f16_bytes(FFN * HIDDEN);
     let joined = f16_bytes(HIDDEN * (HIDDEN + 2 * kv)) + f16_bytes(HIDDEN * 2 * FFN);
-    // The five weights of each layer keep a one-value placeholder.
-    let placeholders = 5 * f32_bytes(1);
-    let expected = before - LAYERS as u64 * (separate - joined - placeholders);
-    assert!(after < before, "{before} bytes before, {after} after");
+    // The q, k and v weights of a layer share one one-value placeholder, and
+    // the gate and up weights share another.
+    let placeholders = 2 * f32_bytes(1);
+    // On this tiny model the joined matrices take as many bytes as the
+    // separate ones, so what the layers gain is the placeholders. If the
+    // separate copies were still held, they would add `separate` bytes more.
+    let layers = LAYERS as u64;
+    let expected = before + layers * (joined + placeholders) - layers * separate;
+    assert!(
+        after < before + layers * separate,
+        "the separate weights are still held: {before} bytes before, {after} after"
+    );
     assert_eq!(after, expected, "{before} bytes before");
 }
 
