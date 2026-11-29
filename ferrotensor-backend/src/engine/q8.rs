@@ -490,9 +490,13 @@ mod tests {
 
     #[test]
     fn auto_split_follows_the_grid_and_keeps_whole_steps() {
-        // Wide grids keep the single pass.
-        assert_eq!(auto_split(2048, 2048, 160), None);
+        // A grid at or above the target keeps the single pass: N = 5120 is
+        // 160 groups of 32 columns, N = 8192 is 256.
+        assert_eq!(auto_split(2048, 5120, 160), None);
         assert_eq!(auto_split(2048, 8192, 160), None);
+        // N = 2048 is 64 groups, under the target: K = 2048 is 8 steps of 256,
+        // and at least 4 steps per split allows 2 splits of 1024.
+        assert_eq!(auto_split(2048, 2048, 160), Some((2, 1024)));
         // K = 576 is below four passes: no split however narrow N is.
         assert_eq!(auto_split(576, 128, 160), None);
         // Narrow N and a long K split until the grid reaches the target.
