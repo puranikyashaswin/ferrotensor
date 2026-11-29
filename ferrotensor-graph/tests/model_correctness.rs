@@ -20,7 +20,7 @@ use common::*;
 use ferrotensor_autograd::Tensor;
 use ferrotensor_backend::{DType, UnifiedTensor};
 use ferrotensor_graph::lfm::{Lfm2LayerOp, Lfm2Model};
-use ferrotensor_graph::{Embedding, Linear};
+use ferrotensor_graph::{Embedding, KvCacheDtype, Linear};
 use std::collections::HashMap;
 
 /// Tokens of the test prompt (every id is in the vocabulary).
@@ -135,6 +135,13 @@ fn add_in_place(x: &mut [f32], y: &[f32]) {
 
 /// Logits `[seq, VOCAB]` of the decoder for `ids`, the first at position 0.
 fn reference_forward(w: &Weights, ids: &[u32]) -> Vec<f32> {
+    reference_forward_with(w, ids, false)
+}
+
+/// [`reference_forward`], with the keys (after RoPE) and the values rounded to
+/// f16 before attention when `round_kv`: what a model that keeps an f16 KV
+/// cache computes, with every layer attending over the rounded values.
+fn reference_forward_with(w: &Weights, ids: &[u32], round_kv: bool) -> Vec<f32> {
     let embed = get(w, "model.embed_tokens.weight");
     let mut x: Vec<f32> = ids
         .iter()
@@ -147,9 +154,14 @@ fn reference_forward(w: &Weights, ids: &[u32]) -> Vec<f32> {
         let h = rms_norm(&x, lw("input_layernorm"), EPS);
         let mut q = linear(&h, lw("self_attn.q_proj"), HIDDEN);
         let mut k = linear(&h, lw("self_attn.k_proj"), HIDDEN);
-        let v = linear(&h, lw("self_attn.v_proj"), HIDDEN);
+        let mut v = linear(&h, lw("self_attn.v_proj"), HIDDEN);
         rope(&mut q, HEADS, HEAD_DIM, THETA);
         rope(&mut k, KV_HEADS, HEAD_DIM, THETA);
+        if round_kv {
+            for x in k.iter_mut().chain(v.iter_mut()) {
+                *x = half::f16::from_f32(*x).to_f32();
+            }
+        }
         let attn = attention(&q, &k, &v);
         add_in_place(
             &mut x,
@@ -434,6 +446,101 @@ fn cached_decoding_over_a_long_context_matches_the_cpu_reference() {
         if best - second > 2.0 * REFERENCE_TOL {
             assert_eq!(argmax(&actual).0, want_id, "greedy token at step {pos}");
         }
+    }
+}
+
+/// Tolerance against the CPU reference over unrounded keys and values.
+///
+/// The GPU reads f16-rounded values, so against the rounded reference it
+/// matches within `REFERENCE_TOL`. Against the unrounded reference it differs
+/// by the rounding itself: each stored entry is off by at most 2^-11 of its
+/// size (relative), and the error passes through attention and the layers
+/// above it. 5e-3 allows for that and is still far below the shift that a
+/// wrong cache row or a wrong position gives, which is of the order of the
+/// logits themselves.
+const F16_CACHE_TOL: f32 = 5e-3;
+
+/// The same 300-token prefill and 10 cached steps with an f16 cache: prefill
+/// reads the widened rows, each step reads the f16 cache in the split kernel.
+/// The cache is f16 in every layer and holds half the bytes of the f32 one.
+#[test]
+#[ignore = "needs a GPU"]
+fn cached_decoding_over_an_f16_cache_matches_the_cpu_reference() {
+    let (_dir, gpu, weights, model) = setup("long-context-f16", false, false);
+    let total = 310;
+    let prompt = 300;
+    let ids: Vec<u32> = (0..total).map(|i| ((i * 7 + 3) % VOCAB) as u32).collect();
+    let rounded = reference_forward_with(&weights, &ids, true);
+    let exact = reference_forward(&weights, &ids);
+    let row = |logits: &[f32], pos: usize| logits[pos * VOCAB..(pos + 1) * VOCAB].to_vec();
+    let argmax = |x: &[f32]| {
+        x.iter()
+            .enumerate()
+            .fold((0, f32::NEG_INFINITY), |best, (i, &v)| {
+                if v > best.1 {
+                    (i, v)
+                } else {
+                    best
+                }
+            })
+    };
+    let mut cache = model
+        .new_kv_cache_with(&gpu.engine, total, KvCacheDtype::F16)
+        .expect("all-attention model");
+    let wide = model.new_kv_cache(total).expect("all-attention model");
+    assert_eq!(cache.layers.len(), wide.layers.len());
+    for (half, full) in cache.layers.iter().zip(&wide.layers) {
+        for (h, f) in [(&half.key, &full.key), (&half.value, &full.value)] {
+            assert_eq!((h.dtype, f.dtype), (DType::FP16, DType::FP32));
+            assert_eq!(h.shape, f.shape);
+            assert_eq!(2 * h.size_in_bytes(), f.size_in_bytes());
+        }
+    }
+    let out = model.forward_last_row(&gpu.engine, &ids[..prompt], 0, Some(&mut cache));
+    let actual = host(&gpu, &out);
+    assert_close(
+        &actual,
+        &row(&rounded, prompt - 1),
+        REFERENCE_TOL,
+        "prefill last row vs rounded reference",
+    );
+    assert_close(
+        &actual,
+        &row(&exact, prompt - 1),
+        F16_CACHE_TOL,
+        "prefill last row vs unrounded reference",
+    );
+    for pos in prompt..total {
+        let out = model.forward_last_row(&gpu.engine, &ids[pos..=pos], pos, Some(&mut cache));
+        let actual = host(&gpu, &out);
+        assert_close(
+            &actual,
+            &row(&rounded, pos),
+            REFERENCE_TOL,
+            &format!("cached step {pos} vs rounded reference"),
+        );
+        assert_close(
+            &actual,
+            &row(&exact, pos),
+            F16_CACHE_TOL,
+            &format!("cached step {pos} vs unrounded reference"),
+        );
+        let (want_id, best) = argmax(&row(&rounded, pos));
+        let second = row(&rounded, pos)
+            .iter()
+            .enumerate()
+            .filter(|&(i, _)| i != want_id)
+            .map(|(_, &v)| v)
+            .fold(f32::NEG_INFINITY, f32::max);
+        if best - second > 2.0 * REFERENCE_TOL {
+            assert_eq!(argmax(&actual).0, want_id, "greedy token at step {pos}");
+        }
+    }
+    for layer in &cache.layers {
+        assert_eq!(
+            (layer.key.dtype, layer.value.dtype),
+            (DType::FP16, DType::FP16)
+        );
     }
 }
 

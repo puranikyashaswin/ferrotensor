@@ -605,8 +605,9 @@ fn words(json: &serde_json::Value) -> Vec<String> {
 #[ignore = "needs a GPU"]
 fn greedy_tokens_do_not_depend_on_where_generation_stops() {
     let model = model_dir("generate-prefix");
-    let short = greedy_generate(model.path(), "w5 w6 w7", "3", &["--raw"]);
-    let long = greedy_generate(model.path(), "w5 w6 w7", "6", &["--raw"]);
+    // The f32 cache, so that the words match the pass without a cache exactly.
+    let short = greedy_generate(model.path(), "w5 w6 w7", "3", &["--raw", "--f32-kv-cache"]);
+    let long = greedy_generate(model.path(), "w5 w6 w7", "6", &["--raw", "--f32-kv-cache"]);
     let uncached = greedy_generate(model.path(), "w5 w6 w7", "6", &["--raw", "--no-kv-cache"]);
     // Each id of the word-level vocabulary decodes to its own word.
     assert_eq!(words(&long), words(&uncached), "{long}\n{uncached}");
@@ -623,6 +624,24 @@ fn greedy_tokens_do_not_depend_on_where_generation_stops() {
             json["prefill_seconds"].as_f64().is_some_and(|s| s >= 0.0),
             "{json}"
         );
+    }
+}
+
+/// The default cache decodes the same way twice, and `--f32-kv-cache` keeps
+/// the cache on and decodes tokens. The JSON does not show the cache type
+/// (the unit test of the CLI checks that it is f16), and the words of the two
+/// caches are not compared: rounding the keys and values may change a near tie.
+#[test]
+#[ignore = "needs a GPU; run with --ignored --test-threads=1"]
+fn generate_with_the_default_cache_is_repeatable_and_the_flag_decodes() {
+    let model = model_dir("generate-kv-f16");
+    let first = greedy_generate(model.path(), "w5 w6 w7", "6", &["--raw"]);
+    let second = greedy_generate(model.path(), "w5 w6 w7", "6", &["--raw"]);
+    let wide = greedy_generate(model.path(), "w5 w6 w7", "6", &["--raw", "--f32-kv-cache"]);
+    assert_eq!(first["text"], second["text"], "{first}\n{second}");
+    for json in [&first, &wide] {
+        assert_eq!(json["kv_cache"], true, "{json}");
+        assert!(as_count(&json["new_tokens"]) > 0, "{json}");
     }
 }
 
@@ -1483,7 +1502,9 @@ fn chat_replies(run: &Output) -> Vec<serde_json::Value> {
 /// Greedy replies of `chat` on `input` with the KV cache kept across turns,
 /// after checking them against a run of the whole conversation every turn.
 fn kept_cache_replies(model: &Path, input: &str) -> Vec<serde_json::Value> {
-    let greedy = ["--json", "--temperature", "0"];
+    // The f32 cache: the kept run and the rerun build the keys of a reply
+    // token with different kernels, and an f16 rounding edge could split them.
+    let greedy = ["--json", "--temperature", "0", "--f32-kv-cache"];
     let kept = chat_replies(&chat(model, &greedy, input));
     let rerun_flags = [&greedy[..], &["--rerun-conversation"][..]].concat();
     let rerun = chat_replies(&chat(model, &rerun_flags, input));

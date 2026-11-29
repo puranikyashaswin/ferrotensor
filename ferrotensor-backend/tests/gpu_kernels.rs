@@ -4258,3 +4258,476 @@ fn split_decode_attention_entry_point_rejects_bad_inputs() {
         .flash_attention_decode_split(&g.ctx, [&q2, &k, &k, &out2], &opts, 32)
         .is_err());
 }
+
+// ---------------------------------------------------------------------------
+// f16 key-value cache
+// ---------------------------------------------------------------------------
+
+/// `x` rounded to f16 and back: the values an f16 cache holds.
+fn round_f16(x: &[f32]) -> Vec<f32> {
+    x.iter().map(|&v| half::f16::from_f32(v).to_f32()).collect()
+}
+
+// A cache entry differs from its f32 value by at most 2^-11 of its size
+// (4.9e-4; keys and values here are below 1). With the queries scaled by 4, a
+// key row of 128 entries moves a score by about 3.7e-4 for random data (the
+// root of the sum of squares, 4.9e-4 / sqrt(3) per entry, times 1 / sqrt(128)),
+// and the output, an average of values below 1, by less than that. 3e-3 is
+// eight times the score shift and still far below what a wrong key range,
+// weight or head does (1e-2 or more). The tight bound against f16-rounded
+// references does the exact checking.
+const F16_LOOSE_ATOL: f32 = 3e-3;
+
+/// Runs `c` over an f16 cache and returns the kernel's output, the f64
+/// reference over the f16-rounded keys and values (what the kernel reads)
+/// and the f64 reference over the unrounded ones. With a `chunk` it calls the
+/// split kernels at that chunk size and checks that they ran.
+fn run_decode_f16(c: Decode, chunk: Option<u32>, seed: u64) -> (Vec<f32>, Vec<f32>, Vec<f32>) {
+    let g = gpu();
+    let Decode {
+        batch: b,
+        cache: sk,
+        heads: h,
+        kv_heads: hkv,
+        head_dim: d,
+        pos,
+        causal,
+        window,
+    } = c;
+    let q: Vec<f32> = rand_vec(b * h * d, seed).iter().map(|x| 4.0 * x).collect();
+    let k = rand_vec(b * sk * hkv * d, seed + 1);
+    let v = rand_vec(b * sk * hkv * d, seed + 2);
+    let tq = upload(&q, &[b, 1, h, d]);
+    let tk = UnifiedTensor::from_f32_as_f16(&g.ctx, &k, &[b, sk, hkv, d]);
+    let tv = UnifiedTensor::from_f32_as_f16(&g.ctx, &v, &[b, sk, hkv, d]);
+    assert_eq!((tk.dtype, tv.dtype), (DType::FP16, DType::FP16));
+    let out = zeros(&[b, 1, h, d]);
+    let opts = AttentionOptions {
+        causal,
+        causal_offset: pos as u32,
+        window: window as u32,
+        ..AttentionOptions::default()
+    };
+    match chunk {
+        Some(chunk) => assert!(
+            g.engine
+                .flash_attention_decode_split(&g.ctx, [&tq, &tk, &tv, &out], &opts, chunk)
+                .unwrap(),
+            "the split kernels refused {c:?} over an f16 cache at chunk {chunk}"
+        ),
+        None => g
+            .engine
+            .flash_attention_v2_with(&g.ctx, &tq, &tk, &tv, &out, &opts, None),
+    }
+    let dims = (b, sk, h, hkv, d);
+    let visible = |j: usize| (!causal || j <= pos) && (window == 0 || pos.abs_diff(j) < window);
+    let rounded = decode_reference((&q, &round_f16(&k), &round_f16(&v)), dims, visible);
+    let exact = decode_reference((&q, &k, &v), dims, visible);
+    (read(&out), rounded, exact)
+}
+
+/// Checks `c` over an f16 cache against both references.
+#[track_caller]
+fn check_decode_f16(c: Decode, chunk: Option<u32>, seed: u64) {
+    let (got, rounded, exact) = run_decode_f16(c, chunk, seed);
+    let name = format!("f16 cache, chunk {chunk:?}, {c:?}");
+    assert_close(
+        &format!("{name}, f16-rounded reference"),
+        &got,
+        &rounded,
+        SPLIT_ATOL,
+        SPLIT_RTOL,
+    );
+    assert_close(
+        &format!("{name}, unrounded reference"),
+        &got,
+        &exact,
+        F16_LOOSE_ATOL,
+        0.0,
+    );
+}
+
+#[test]
+#[ignore = "needs a GPU; run with --ignored --test-threads=1"]
+fn split_decode_attention_over_an_f16_cache_matches_f64_at_the_model_shapes() {
+    // GQA ratios 1, 3, 7 and 4 as in the f32 test, head sizes 64 and 128, key
+    // counts around the chunk sizes and the long prompts of the A10G run.
+    for (i, n) in [1, 127, 128, 129, 255, 256, 257, 1557, 4096]
+        .into_iter()
+        .enumerate()
+    {
+        for (j, heads) in [(4, 4), (9, 3), (14, 2), (32, 8)].into_iter().enumerate() {
+            for head_dim in [64, 128] {
+                let c = Decode::causal(n, heads, head_dim);
+                let seed = 11000 + (100 * i + 10 * j + head_dim / 64) as u64;
+                check_decode_f16(c, None, seed);
+                // The forced chunk size proves the split kernels ran.
+                check_decode_f16(c, Some([32, 128, 16][(i + j) % 3]), seed);
+            }
+        }
+    }
+}
+
+#[test]
+#[ignore = "needs a GPU; run with --ignored --test-threads=1"]
+fn split_decode_attention_over_an_f16_cache_keeps_the_window() {
+    for (i, n) in [129, 257, 1557].into_iter().enumerate() {
+        for window in [1, 100, 256] {
+            for (heads, head_dim) in [((9, 3), 64), ((4, 4), 128)] {
+                let c = Decode::causal(n, heads, head_dim).windowed(window);
+                let seed = 11500 + (10 * i + window % 7) as u64;
+                check_decode_f16(c, None, seed);
+                for chunk in [16, 48, 128] {
+                    check_decode_f16(c, Some(chunk), seed);
+                }
+            }
+        }
+    }
+    // A window wider than the position, and the two non-causal forms.
+    let base = Decode {
+        batch: 1,
+        cache: 300,
+        heads: 9,
+        kv_heads: 3,
+        head_dim: 64,
+        pos: 140,
+        causal: true,
+        window: 200,
+    };
+    let cases = [
+        base,
+        Decode {
+            causal: false,
+            window: 60,
+            ..base
+        },
+        Decode {
+            causal: false,
+            window: 0,
+            ..base
+        },
+    ];
+    for (i, c) in cases.into_iter().enumerate() {
+        for chunk in [None, Some(32), Some(100)] {
+            check_decode_f16(c, chunk, 11600 + i as u64);
+        }
+    }
+}
+
+#[test]
+#[ignore = "needs a GPU; run with --ignored --test-threads=1"]
+fn split_decode_attention_over_an_f16_cache_is_exact_at_every_chunk_boundary() {
+    // Chunk sizes 16, 48 and 128 with key counts one either side of each
+    // boundary. The layouts cover GQA ratios 3, 1, 8 and 7 (with a batch of 2,
+    // so the batch stride of the f16 cache is checked).
+    let layouts = [
+        (1, (9, 3), 64),
+        (1, (4, 4), 128),
+        (1, (8, 1), 64),
+        (2, (14, 2), 64),
+    ];
+    for chunk in [16u32, 48, 128] {
+        for (i, n) in [1, 15, 16, 17, 47, 48, 49, 127, 128, 129, 300]
+            .into_iter()
+            .enumerate()
+        {
+            for (j, (batch, heads, head_dim)) in layouts.into_iter().enumerate() {
+                let c = Decode {
+                    batch,
+                    ..Decode::causal(n, heads, head_dim)
+                };
+                let seed = 11700 + (100 * i + 10 * j) as u64 + u64::from(chunk);
+                check_decode_f16(c, Some(chunk), seed);
+            }
+        }
+    }
+}
+
+#[test]
+#[ignore = "needs a GPU; run with --ignored --test-threads=1"]
+fn split_decode_attention_refuses_an_f16_cache_it_cannot_read() {
+    let g = gpu();
+    // 16 query heads on one KV head, a head size off 4 and a chunk over 128
+    // are outside the kernels. The call records nothing and says so, and the
+    // router widens the cache and runs the earlier kernel instead.
+    let refused = [
+        (Decode::causal(40, (16, 1), 64), 64),
+        (Decode::causal(40, (2, 2), 6), 64),
+        (Decode::causal(40, (2, 2), 64), 129),
+    ];
+    for (c, chunk) in refused {
+        let d = c.head_dim;
+        let n = c.cache * c.kv_heads * d;
+        let q = rand_vec(c.heads * d, 11800);
+        let (k, v) = (rand_vec(n, 11801), rand_vec(n, 11802));
+        let shape = [1, c.cache, c.kv_heads, d];
+        let (tq, tk, tv) = (
+            upload(&q, &[1, 1, c.heads, d]),
+            UnifiedTensor::from_f32_as_f16(&g.ctx, &k, &shape),
+            UnifiedTensor::from_f32_as_f16(&g.ctx, &v, &shape),
+        );
+        let out = zeros(&[1, 1, c.heads, d]);
+        let opts = AttentionOptions {
+            causal: true,
+            causal_offset: c.pos as u32,
+            ..AttentionOptions::default()
+        };
+        assert_eq!(
+            g.engine
+                .flash_attention_decode_split(&g.ctx, [&tq, &tk, &tv, &out], &opts, chunk),
+            Ok(false),
+            "{c:?} chunk {chunk} should be refused"
+        );
+        if chunk <= 128 {
+            g.engine
+                .flash_attention_v2_with(&g.ctx, &tq, &tk, &tv, &out, &opts, None);
+            let want = decode_reference(
+                (&q, &round_f16(&k), &round_f16(&v)),
+                (1, c.cache, c.heads, c.kv_heads, d),
+                |j| j <= c.pos,
+            );
+            assert_close(
+                &format!("widened {c:?}"),
+                &read(&out),
+                &want,
+                SPLIT_ATOL,
+                SPLIT_RTOL,
+            );
+        }
+    }
+    // Keys in f16 and values in f32 are not a cache the kernels read.
+    let c = Decode::causal(40, (4, 2), 64);
+    let n = c.cache * c.kv_heads * c.head_dim;
+    let shape = [1, c.cache, c.kv_heads, c.head_dim];
+    let tq = upload(
+        &rand_vec(c.heads * c.head_dim, 11810),
+        &[1, 1, c.heads, c.head_dim],
+    );
+    let tk = UnifiedTensor::from_f32_as_f16(&g.ctx, &rand_vec(n, 11811), &shape);
+    let tv = upload(&rand_vec(n, 11812), &shape);
+    let out = zeros(&[1, 1, c.heads, c.head_dim]);
+    let opts = AttentionOptions {
+        causal: true,
+        causal_offset: c.pos as u32,
+        ..AttentionOptions::default()
+    };
+    assert_eq!(
+        g.engine
+            .flash_attention_decode_split(&g.ctx, [&tq, &tk, &tv, &out], &opts, 32),
+        Ok(false)
+    );
+}
+
+/// One attention call over an f16 cache that the split kernel does not take:
+/// `sq` queries from position `pos` (many queries, a mask, a window or a
+/// shape the kernel refuses).
+#[derive(Clone, Copy, Debug)]
+struct Widened {
+    sq: usize,
+    cache: usize,
+    heads: usize,
+    kv_heads: usize,
+    head_dim: usize,
+    pos: usize,
+    causal: bool,
+    window: usize,
+    masked: bool,
+}
+
+#[test]
+#[ignore = "needs a GPU; run with --ignored --test-threads=1"]
+fn attention_over_an_f16_cache_widens_what_the_split_kernel_does_not_take() {
+    let g = gpu();
+    let base = Widened {
+        sq: 5,
+        cache: 40,
+        heads: 9,
+        kv_heads: 3,
+        head_dim: 64,
+        pos: 20,
+        causal: true,
+        window: 0,
+        masked: false,
+    };
+    // Many queries at an offset into the cache, at position 0 (only the first
+    // sq rows are widened, the rest of the cache is not read), with a window,
+    // without causality, with a padding mask, one query with a mask, and a
+    // head size the kernels handle in 8 query heads per KV head or fewer.
+    let cases = [
+        base,
+        Widened { pos: 0, ..base },
+        Widened { window: 8, ..base },
+        Widened {
+            causal: false,
+            ..base
+        },
+        Widened {
+            masked: true,
+            ..base
+        },
+        Widened {
+            sq: 1,
+            pos: 30,
+            masked: true,
+            ..base
+        },
+        Widened {
+            heads: 4,
+            kv_heads: 2,
+            head_dim: 128,
+            ..base
+        },
+    ];
+    for (i, c) in cases.into_iter().enumerate() {
+        let Widened {
+            sq,
+            cache: sk,
+            heads: h,
+            kv_heads: hkv,
+            head_dim: d,
+            pos,
+            causal,
+            window,
+            masked,
+        } = c;
+        let seed = 12000 + 10 * i as u64;
+        let q = rand_vec(sq * h * d, seed);
+        let k = rand_vec(sk * hkv * d, seed + 1);
+        let v = rand_vec(sk * hkv * d, seed + 2);
+        // A padding mask over the keys: keys 3, 10, 17, ... are hidden.
+        let mask: Vec<f32> = (0..sk)
+            .map(|j| if j % 7 == 3 { -1e9 } else { 0.0 })
+            .collect();
+        let tmask = upload(&mask, &[1, 1, 1, sk]);
+        let (tq, tk, tv) = (
+            upload(&q, &[1, sq, h, d]),
+            UnifiedTensor::from_f32_as_f16(&g.ctx, &k, &[1, sk, hkv, d]),
+            UnifiedTensor::from_f32_as_f16(&g.ctx, &v, &[1, sk, hkv, d]),
+        );
+        let out = zeros(&[1, sq, h, d]);
+        let opts = AttentionOptions {
+            causal,
+            causal_offset: pos as u32,
+            window: window as u32,
+            ..AttentionOptions::default()
+        };
+        g.engine.flash_attention_v2_with(
+            &g.ctx,
+            &tq,
+            &tk,
+            &tv,
+            &out,
+            &opts,
+            masked.then_some(&tmask),
+        );
+        let mask_full: Vec<f32> = (0..h * sq * sk).map(|idx| mask[idx % sk]).collect();
+        let (want, _) = cpu_attention(
+            &q,
+            &round_f16(&k),
+            &round_f16(&v),
+            masked.then_some(mask_full.as_slice()),
+            (1, sq, sk, h, hkv, d),
+            |qi, j| (!causal || j <= qi + pos) && (window == 0 || (qi + pos).abs_diff(j) < window),
+        );
+        // The many-query kernels sum in f32 against an f32 reference over the
+        // same values, so the bound of the f32 tests holds.
+        assert_close(
+            &format!("{c:?}"),
+            &read(&out),
+            &want,
+            SPLIT_ATOL,
+            SPLIT_RTOL,
+        );
+    }
+}
+
+// The f16 bits are those of half::f16::from_f32 (round to nearest even), so
+// the comparison is exact, with one rule on top: a finite value that rounds
+// past 65504 is stored as +-65504 where from_f32 gives an infinity. The values
+// hold ties between two f16 numbers (1 + 2^-11 goes to 1, 1 + 3 * 2^-11 goes
+// up to 1 + 2^-9), f16 subnormals and the largest ones, values that round up
+// to 65504 and ones that overflow in both signs, f32::MAX, an infinity, both
+// signs of zero, and random values of both signs.
+#[test]
+#[ignore = "needs a GPU; run with --ignored --test-threads=1"]
+fn kv_store_f16_writes_the_host_rounding_bits_at_an_offset() {
+    let g = gpu();
+    let mut values = vec![
+        1.0 + 2.0f32.powi(-11),
+        1.0 + 3.0 * 2.0f32.powi(-11),
+        1.0 - 2.0f32.powi(-12),
+        2.0f32.powi(-24),
+        2.0f32.powi(-25),
+        1.5 * 2.0f32.powi(-24),
+        2.0f32.powi(-14),
+        1e-8,
+        65504.0,
+        65519.0,
+        65520.0,
+        7e4,
+        -65520.0,
+        -7e4,
+        f32::MAX,
+        f32::INFINITY,
+        f32::NEG_INFINITY,
+        0.0,
+        -0.0,
+        -1.0 - 2.0f32.powi(-11),
+        -3.1e-6,
+    ];
+    values.extend(rand_vec(2048 - values.len(), 12500).iter().map(|x| 3.0 * x));
+    let n = values.len();
+    let src = upload(&values, &[n]);
+    // A cache of 4,096 values; the rows land at value 1,024 (word 512).
+    let dst = UnifiedTensor::from_f32_as_f16(&g.ctx, &[-2.0; 4096], &[4096]);
+    g.engine.kv_store_f16(&g.ctx, &src, &dst, 1024).unwrap();
+    let got = pollster::block_on(dst.to_vec_widened(&g.ctx)).unwrap();
+    let rounded: Vec<f32> = values
+        .iter()
+        .map(|&v| {
+            let h = half::f16::from_f32(v);
+            if h.is_infinite() && v.is_finite() {
+                65504.0f32.copysign(v)
+            } else {
+                h.to_f32()
+            }
+        })
+        .collect();
+    assert_eq!(bits(&got[..1024]), bits(&[-2.0; 1024]), "before");
+    assert_eq!(bits(&got[1024..1024 + n]), bits(&rounded), "stored rows");
+    assert_eq!(
+        bits(&got[1024 + n..]),
+        bits(&vec![-2.0; 4096 - 1024 - n]),
+        "after"
+    );
+    // Bad calls change nothing and say why.
+    let odd = upload(&[1.0, 2.0, 3.0], &[3]);
+    assert!(g.engine.kv_store_f16(&g.ctx, &odd, &dst, 0).is_err());
+    assert!(g.engine.kv_store_f16(&g.ctx, &src, &dst, 3).is_err());
+    assert!(g.engine.kv_store_f16(&g.ctx, &src, &dst, 4096).is_err());
+    assert!(g.engine.kv_store_f16(&g.ctx, &src, &src, 0).is_err());
+}
+
+#[test]
+#[ignore = "needs a GPU; run with --ignored --test-threads=1"]
+fn an_f16_cache_holds_half_the_bytes() {
+    let g = gpu();
+    for shape in [[1, 4096, 512], [1, 7, 256], [1, 1, 64]] {
+        let values = shape.iter().product::<usize>() as u64;
+        let live = g.ctx.memory().live_bytes();
+        let wide = UnifiedTensor::zeros(&g.ctx, &shape);
+        let after_wide = g.ctx.memory().live_bytes();
+        let half = UnifiedTensor::zeros_f16(&g.ctx, &shape);
+        let after_half = g.ctx.memory().live_bytes();
+        assert_eq!(half.dtype, DType::FP16);
+        assert_eq!(half.shape, wide.shape);
+        assert_eq!(wide.size_in_bytes(), 4 * values);
+        assert_eq!(half.size_in_bytes(), 2 * values);
+        // The tracked bytes of the two buffers differ by the same half.
+        assert_eq!(after_wide - live, 4 * values, "{shape:?}");
+        assert_eq!(after_half - after_wide, 2 * values, "{shape:?}");
+        // And a new f16 cache reads back as zeros.
+        let back = pollster::block_on(half.to_vec_widened(&g.ctx)).unwrap();
+        assert_eq!(back, vec![0.0; values as usize]);
+    }
+}

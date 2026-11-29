@@ -461,7 +461,10 @@ processed but not counted.
 Without `--lora`, the same commands give the base-model rows above.
 `generate` also takes `--temperature`, `--top-k`, `--top-p`, `--seed`,
 `--system`, `--max-new-tokens`, `--raw` (no chat template) and
-`--no-kv-cache`. Greedy output is identical with and without the cache.
+`--no-kv-cache` and `--f32-kv-cache` (`chat` and `train` take the latter
+too). The cache is f16 by default, which rounds each stored key and value and
+can change a token at a near tie.
+Greedy output is identical with and without the cache when it is f32.
 
 ### 5. Resume
 

@@ -7,7 +7,10 @@
 // head_dim is a multiple of 4 and at most 128, and a KV head serves at most
 // FDS_MAX_G query heads. The host passes the visible key range
 // [k_begin, k_end) (causal offset and window already applied), so no key in
-// a chunk is masked. No mask and no dropout.
+// a chunk is masked. No mask and no dropout. k and v are f32, or f16 pairs
+// in u32 words (two values per word, the first in the low half, as
+// UnifiedTensor::from_f32_as_f16 stores them) and widened on load; the
+// arithmetic is f32 either way.
 //
 // flash_attention_decode_split: one workgroup per (chunk, KV head, batch).
 // It reads each key and value row once for all query heads of the KV head.
@@ -36,8 +39,9 @@ const FDS_MAX_D4: u32 = 32u; // vec4s of head_dim
 const FDS_NEG: f32 = -1.0e30;
 
 @group(0) @binding(0) var<storage, read> fds_q_in: array<vec4<f32>>;
-@group(0) @binding(1) var<storage, read> fds_k: array<vec4<f32>>;
-@group(0) @binding(2) var<storage, read> fds_v: array<f32>;
+// Bindings 1 and 2 (k and v) and the loads fds_load_k and fds_load_v are
+// written by decode_split.rs: f32 values, or f16 pairs packed in u32 words.
+%FDS_KV%
 @group(0) @binding(3) var<storage, read_write> fds_out: array<f32>;
 
 struct FdsParams {
@@ -105,7 +109,7 @@ fn flash_attention_decode_split(
         if (j < chunk_len) {
             let row = ((batch_idx * p.seq_k + chunk_start + j) * p.num_kv_heads + kv_idx) * d4;
             for (var c = lane; c < d4; c += FDS_LANES) {
-                let kv = fds_k[row + c];
+                let kv = fds_load_k(row + c);
                 for (var g = 0u; g < gsize; g++) {
                     dots[g] += dot(fds_q[g * FDS_MAX_D4 + c], kv);
                 }
@@ -171,7 +175,7 @@ fn flash_attention_decode_split(
     if (vp < parts) {
         var acc: array<f32, 8>;
         for (var j = vp; j < chunk_len; j += parts) {
-            let v = fds_v[((batch_idx * p.seq_k + chunk_start + j) * p.num_kv_heads + kv_idx) * d_len + vd];
+            let v = fds_load_v(((batch_idx * p.seq_k + chunk_start + j) * p.num_kv_heads + kv_idx) * d_len + vd);
             for (var g = 0u; g < gsize; g++) {
                 acc[g] = fma(fds_sc[g * FDS_MAX_C + j], v, acc[g]);
             }

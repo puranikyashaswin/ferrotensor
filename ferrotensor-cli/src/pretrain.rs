@@ -4,8 +4,8 @@
 //! loads.
 
 use crate::{
-    print_json, train, unmet, DataArgs, Device, ModelArgs, Q4Args, Result, Task, TrainArgs,
-    TrainSummary,
+    print_json, train, unmet, DataArgs, Device, KvCacheArgs, ModelArgs, Q4Args, Result, Task,
+    TrainArgs, TrainSummary,
 };
 use clap::{Args, ValueEnum};
 use ferrotensor_autograd::{AdamW, Muon, Optimizer, Tensor};
@@ -265,6 +265,7 @@ fn model_size(args: &PretrainArgs) -> Result<LlamaSize> {
 /// is named, so a new `train` flag must be decided here.
 fn train_args(args: &PretrainArgs, seq_len: usize) -> TrainArgs {
     TrainArgs {
+        kv_cache: KvCacheArgs::default(),
         model: ModelArgs {
             model: args.out.join(INIT_DIR),
             device: args.device,

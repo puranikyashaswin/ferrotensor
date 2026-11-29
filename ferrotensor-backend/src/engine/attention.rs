@@ -414,6 +414,77 @@ impl ComputeEngine {
         self.attention_forward(ctx, q, k, v, out, stats, opts, None, rope);
     }
 
+    /// Attention over a key-value cache kept in f16 (see
+    /// [`kv_store_f16`](Self::kv_store_f16)); `q` and `out` are f32.
+    // The split decode kernel reads the f16 cache as it is. Every other call
+    // (many queries, a mask, saved statistics, dropout, a device that cannot
+    // build the kernel) widens the rows it can see to f32 and runs the f32
+    // route, so a cache that is f16 never changes what a call computes beyond
+    // the rounding already in the cache.
+    fn attention_over_f16_cache(
+        &self,
+        ctx: &WgpuContext,
+        [q, k, v, out]: [&UnifiedTensor; 4],
+        stats: Option<&UnifiedTensor>,
+        opts: &AttentionOptions,
+        (mask, rope): (Option<&UnifiedTensor>, Option<Rope<'_>>),
+    ) {
+        assert!(
+            k.dtype == DType::FP16 && v.dtype == DType::FP16 && k.shape == v.shape,
+            "an f16 cache needs k and v both f16 and shaped alike, got {:?} {:?} and {:?} {:?}",
+            k.dtype,
+            k.shape,
+            v.dtype,
+            v.shape
+        );
+        let dims = AttentionDims::new(q, k);
+        if dims.seq_q == 1
+            && stats.is_none()
+            && mask.is_none()
+            && rope.is_none()
+            && opts.dropout_prob <= 0.0
+            && self.flash_decode_split(
+                ctx,
+                DecodeShape {
+                    batch: dims.batch,
+                    heads: dims.heads,
+                    kv_heads: dims.kv_heads,
+                    head_dim: dims.head_dim,
+                    seq_k: dims.seq_k,
+                },
+                [q, k, v, out],
+                opts,
+                None,
+            )
+        {
+            return;
+        }
+        // The last key any query can see is at `causal_offset + seq_q - 1`, so
+        // later rows are not widened. A mask or a rotation indexes all rows.
+        let seq_k = k.shape[1];
+        let rows = if mask.is_none() && rope.is_none() && opts.causal {
+            seq_k
+                .min((opts.causal_offset as usize).saturating_add(dims.seq_q as usize))
+                .max(1)
+        } else {
+            seq_k
+        };
+        let (k32, v32) = widen_or_panic(self.widen_pair(ctx, [k, v], rows));
+        self.attention_forward(ctx, q, &k32, &v32, out, stats, opts, mask, rope);
+    }
+
+    /// The first `rows` rows of two f16 caches, as f32 tensors.
+    fn widen_pair(
+        &self,
+        ctx: &WgpuContext,
+        [k, v]: [&UnifiedTensor; 2],
+        rows: usize,
+    ) -> Result<(UnifiedTensor, UnifiedTensor), String> {
+        let k32 = self.kv_widen_f16(ctx, k, rows)?;
+        let v32 = self.kv_widen_f16(ctx, v, rows)?;
+        Ok((k32, v32))
+    }
+
     /// Shared body of the forward entry points; `stats`, when given,
     /// receives the per-row log-sum-exp, and `rope` rotates `q` and `k`.
     #[expect(
@@ -432,6 +503,10 @@ impl ComputeEngine {
         mask: Option<&UnifiedTensor>,
         rope: Option<Rope<'_>>,
     ) {
+        if k.dtype == DType::FP16 || v.dtype == DType::FP16 {
+            self.attention_over_f16_cache(ctx, [q, k, v, out], stats, opts, (mask, rope));
+            return;
+        }
         let dims = AttentionDims::new(q, k);
         if let Some(table) = rope.and_then(|r| r.inv_freq) {
             assert!(
@@ -919,6 +994,20 @@ struct AttentionDims {
     heads: u32,
     kv_heads: u32,
     head_dim: u32,
+}
+
+/// The widened cache, or a panic that names why the f16 cache could not be read.
+#[expect(
+    clippy::panic,
+    reason = "attention returns no Result; a cache that cannot be widened is a caller error"
+)]
+fn widen_or_panic(
+    widened: Result<(UnifiedTensor, UnifiedTensor), String>,
+) -> (UnifiedTensor, UnifiedTensor) {
+    match widened {
+        Ok(pair) => pair,
+        Err(e) => panic!("cannot read the f16 key-value cache: {e}"),
+    }
 }
 
 impl AttentionDims {

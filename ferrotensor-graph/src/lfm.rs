@@ -595,6 +595,35 @@ impl Lfm2Model {
     /// An empty KV cache for sequences of up to `max_seq` tokens, or `None`
     /// when [`supports_kv_cache`](Self::supports_kv_cache) is false.
     pub fn new_kv_cache(&self, max_seq: usize) -> Option<crate::KVCache> {
+        self.kv_cache_layers(max_seq, |_| false)
+    }
+
+    /// [`new_kv_cache`](Self::new_kv_cache) with the stored type of `dtype`.
+    ///
+    /// With [`KvCacheDtype::F16`](crate::KvCacheDtype::F16) a layer is kept in
+    /// f16 when the split decode kernel can read its shape and this device
+    /// can build the kernels
+    /// ([`kv_cache_f16_ready`](ComputeEngine::kv_cache_f16_ready)); any other
+    /// layer stays f32, so the cache is still correct on every device.
+    pub fn new_kv_cache_with(
+        &self,
+        engine: &ComputeEngine,
+        max_seq: usize,
+        dtype: crate::KvCacheDtype,
+    ) -> Option<crate::KVCache> {
+        let ctx = &self.embed_tokens.ctx;
+        self.kv_cache_layers(max_seq, |a| {
+            dtype == crate::KvCacheDtype::F16
+                && engine.kv_cache_f16_ready(ctx, (a.n_heads, a.num_kv_heads, a.head_dim))
+        })
+    }
+
+    /// The layers of a cache; `half` says per attention layer whether it is f16.
+    fn kv_cache_layers(
+        &self,
+        max_seq: usize,
+        half: impl Fn(&Attention) -> bool,
+    ) -> Option<crate::KVCache> {
         if !self.supports_kv_cache() {
             return None;
         }
@@ -605,9 +634,17 @@ impl Lfm2Model {
             .filter_map(|l| match &l.op {
                 Lfm2LayerOp::Attention(a) => {
                     let shape = [1, max_seq, a.num_kv_heads * a.head_dim];
+                    let make = |f16: bool| {
+                        if f16 {
+                            UnifiedTensor::zeros_f16(ctx, &shape)
+                        } else {
+                            UnifiedTensor::zeros(ctx, &shape)
+                        }
+                    };
+                    let f16 = half(a);
                     Some(crate::KVCacheLayer {
-                        key: UnifiedTensor::zeros(ctx, &shape),
-                        value: UnifiedTensor::zeros(ctx, &shape),
+                        key: make(f16),
+                        value: make(f16),
                     })
                 }
                 Lfm2LayerOp::Conv(_) => None,

@@ -3,7 +3,8 @@
 
 use crate::{
     adapter_metadata, build_model, generate_tokens, load_base, loaded_line, restore_adapter,
-    stream_text, unmet, DecodeCache, GenerateSummary, ModelArgs, Prompt, Result, SamplingArgs,
+    stream_text, unmet, DecodeCache, GenerateSummary, KvCacheArgs, ModelArgs, Prompt, Result,
+    SamplingArgs,
 };
 use clap::Args;
 use ferrotensor_backend::KernelTiming;
@@ -16,6 +17,8 @@ use std::path::PathBuf;
 pub struct ChatArgs {
     #[command(flatten)]
     model: ModelArgs,
+    #[command(flatten)]
+    kv_cache: KvCacheArgs,
     /// LoRA adapter to apply: a Ferrotensor file or a PEFT adapter directory.
     #[arg(long, value_name = "FILE")]
     lora: Option<PathBuf>,
@@ -98,7 +101,12 @@ pub async fn run(args: ChatArgs) -> Result<()> {
         }
         let prompt = Prompt::chatml(&base.tokenizer, &base.config, prompt_ids);
         if args.rerun_conversation || cache.is_none() {
-            cache = DecodeCache::new(&model, prompt.ids.len() + max_new);
+            cache = DecodeCache::new(
+                &base,
+                &model,
+                prompt.ids.len() + max_new,
+                args.kv_cache.dtype(),
+            );
         }
         let mut reply = String::new();
         let decoded = generate_tokens(
