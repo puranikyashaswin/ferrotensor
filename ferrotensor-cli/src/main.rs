@@ -33,6 +33,7 @@ mod pretrain;
 mod profile_report;
 mod q4_report;
 mod serve;
+mod speculate;
 
 use clap::{Args, CommandFactory, FromArgMatches, Parser, Subcommand, ValueEnum};
 use ferrotensor_autograd::{no_grad, OptimizerLoad, WarmupCosineScheduler};
@@ -56,6 +57,7 @@ use ferrotensor_trainer::{
     DataLoader, Dataset, FileGradSyncConfig, GradScaler, PreferencePair, TextDataset, Trainer,
 };
 use model_id::resolve_model;
+use speculate::{decode_speculative, Drafter, NgramDrafter, Plan, SpeculateArgs};
 use std::collections::HashMap;
 use std::fs;
 use std::io::Write as _;
@@ -597,6 +599,8 @@ struct GenerateArgs {
     raw: bool,
     #[command(flatten)]
     sampling: SamplingArgs,
+    #[command(flatten)]
+    speculate: SpeculateArgs,
     /// Recompute the whole sequence every token instead of using the KV cache.
     #[arg(long)]
     no_kv_cache: bool,
@@ -1458,6 +1462,7 @@ async fn generate(args: GenerateArgs) -> Result<()> {
         )
     };
     let kv_cache = cache.is_some();
+    args.speculate.explain_unused(sampler.is_greedy(), kv_cache);
     let mut text = String::new();
     if args.profile {
         // Kernels from loading the model are timed by this wait, not the prefill.
@@ -1471,6 +1476,7 @@ async fn generate(args: GenerateArgs) -> Result<()> {
         max_new,
         &mut sampler,
         cache.as_mut(),
+        args.speculate.max_draft(),
         |delta| {
             text.push_str(delta);
             stream_text(delta, args.json);
@@ -1504,6 +1510,10 @@ struct GenerateSummary {
     tokens_per_second: f32,
     prefill_seconds: f32,
     kv_cache: bool,
+    /// Guessed tokens that went into a pass of `--speculate`; 0 without it.
+    draft_tokens_proposed: usize,
+    /// Guessed tokens that were the model's own pick.
+    draft_tokens_accepted: usize,
     /// With `--profile`: the GPU work of the prefill and of a decode step.
     #[serde(skip_serializing_if = "Option::is_none")]
     profile: Option<serde_json::Value>,
@@ -1523,6 +1533,8 @@ impl GenerateSummary {
             tokens_per_second,
             prefill_seconds: decoded.prefill.as_secs_f32(),
             kv_cache,
+            draft_tokens_proposed: decoded.draft_proposed,
+            draft_tokens_accepted: decoded.draft_accepted,
             profile: None,
         }
     }
@@ -1534,8 +1546,16 @@ impl GenerateSummary {
         } else {
             format!("{:.1} tok/s", self.tokens_per_second)
         };
+        let drafts = if self.draft_tokens_proposed == 0 {
+            String::new()
+        } else {
+            format!(
+                ", {} of {} draft tokens accepted",
+                self.draft_tokens_accepted, self.draft_tokens_proposed
+            )
+        };
         format!(
-            "[{} prompt + {} new tokens, prefill {:.2}s, {speed}, kv cache {}]",
+            "[{} prompt + {} new tokens, prefill {:.2}s, {speed}, kv cache {}{drafts}]",
             self.prompt_tokens,
             self.new_tokens,
             self.prefill_seconds,
@@ -1695,24 +1715,38 @@ struct Decoded {
     prefill: Duration,
     /// GPU work totals when the prefill's logits were read.
     after_prefill: profile_report::GpuMark,
-    /// One-token forward passes after the prompt.
+    /// Tokens picked after the first: one-token forward passes after the
+    /// prompt, or with `--speculate` the picks of passes of several rows.
     decode_steps: usize,
     /// Time from the end of the prefill to the last new token.
     decode: Duration,
+    /// Guessed tokens that went into a pass; 0 without `--speculate`.
+    draft_proposed: usize,
+    /// Guessed tokens that were the model's own pick.
+    draft_accepted: usize,
 }
 
 /// Sample up to `max_new` tokens after `prompt`, streaming decoded text to
 /// `emit`. With `cache`, only the prompt tokens it does not already hold are
 /// run.
 ///
-/// Greedy decoding with a cache on a model whose next token can be looked up
-/// on the GPU runs [`decode_ahead`], which records each step before the id of
-/// the step before it is read. Sampling with a temperature, a run without a
-/// cache and every other model take the loop below, which reads each id
-/// before it records the next step.
+/// Greedy decoding with a cache and `draft_tokens` above 0 runs
+/// [`decode_speculative`], which checks guessed tokens with one pass each and
+/// keeps the ones the model would have picked. Without it, greedy decoding
+/// with a cache on a model whose next token can be looked up on the GPU runs
+/// [`decode_ahead`], which records each step before the id of the step before
+/// it is read. Sampling with a temperature, a run without a cache and every
+/// other model take the loop below, which reads each id before it records the
+/// next step. The speculative loop does not record steps ahead: it reads the
+/// ids of every pass before it builds the next one, because the guesses of
+/// that pass depend on them.
 ///
 /// # Errors
 /// [`Unmet`] when `prompt` is empty.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the model, the prompt, the sampler, the cache, the draft length and the output each need an argument"
+)]
 async fn generate_tokens(
     base: &Loaded,
     model: &Lfm2Model,
@@ -1720,6 +1754,7 @@ async fn generate_tokens(
     max_new: usize,
     sampler: &mut Sampler,
     mut cache: Option<&mut DecodeCache>,
+    draft_tokens: usize,
     mut emit: impl FnMut(&str),
 ) -> Result<Decoded> {
     if prompt.ids.is_empty() {
@@ -1736,7 +1771,11 @@ async fn generate_tokens(
         Some(c) => c.feed(base, model, &prompt.ids[cached_tokens..]),
         None => last_row_logits(base, model, &tokens),
     });
-    let ahead = cache.is_some() && sampler.is_greedy() && model.supports_token_buffer(&base.engine);
+    let speculate = draft_tokens > 0 && cache.is_some() && sampler.is_greedy();
+    let ahead = !speculate
+        && cache.is_some()
+        && sampler.is_greedy()
+        && model.supports_token_buffer(&base.engine);
     let mut first_picks = None;
     let mut next = if ahead {
         let picks = argmax_buffer(base, &logits.data);
@@ -1749,6 +1788,36 @@ async fn generate_tokens(
     let prefill = start.elapsed();
     let after_prefill = profile_report::GpuMark::now(&base.ctx);
     let decode_start = Instant::now();
+    if let Some(c) = cache.as_deref_mut().filter(|_| speculate) {
+        let mut drafter = NgramDrafter::default();
+        for &token in &prompt.ids {
+            drafter.push(token);
+        }
+        let plan = Plan {
+            max_new,
+            max_draft: draft_tokens,
+        };
+        let run = decode_speculative(
+            base,
+            model,
+            prompt,
+            plan,
+            c,
+            (&mut drafter, next),
+            &mut emit,
+        )
+        .await?;
+        return Ok(Decoded {
+            new_tokens: run.new_tokens,
+            cached_tokens,
+            prefill,
+            after_prefill,
+            decode_steps: run.decode_steps,
+            decode: decode_start.elapsed(),
+            draft_proposed: run.proposed,
+            draft_accepted: run.accepted,
+        });
+    }
     if let (Some(picks), Some(c)) = (first_picks, cache.as_deref_mut()) {
         let (new_tokens, decode_steps) =
             decode_ahead(base, model, prompt, max_new, c, (picks, next), &mut emit)?;
@@ -1759,6 +1828,8 @@ async fn generate_tokens(
             after_prefill,
             decode_steps,
             decode: decode_start.elapsed(),
+            draft_proposed: 0,
+            draft_accepted: 0,
         });
     }
     let mut decode_steps = 0;
@@ -1793,6 +1864,8 @@ async fn generate_tokens(
         after_prefill,
         decode_steps,
         decode: decode_start.elapsed(),
+        draft_proposed: 0,
+        draft_accepted: 0,
     })
 }
 
@@ -2785,6 +2858,7 @@ async fn train(mut args: TrainArgs) -> Result<TrainSummary> {
             96,
             &mut sampler,
             cache.as_mut(),
+            0,
             |t| stream_text(t, args.json),
         )
         .await?;
@@ -2841,6 +2915,7 @@ async fn train(mut args: TrainArgs) -> Result<TrainSummary> {
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
     use super::*;
+    use crate::speculate::Speculated;
     use ferrotensor_autograd::AdamW;
 
     fn parse(args: &[&str]) -> std::result::Result<Cli, clap::Error> {
@@ -3556,6 +3631,8 @@ mod tests {
             tokens_per_second: 8.0,
             prefill_seconds: 0.5,
             kv_cache: true,
+            draft_tokens_proposed: 5,
+            draft_tokens_accepted: 3,
             profile: None,
         };
         assert_eq!(
@@ -3563,8 +3640,12 @@ mod tests {
             serde_json::json!({
                 "text": "w5 w6", "prompt_tokens": 3, "new_tokens": 2,
                 "tokens_per_second": 8.0, "prefill_seconds": 0.5, "kv_cache": true,
+                "draft_tokens_proposed": 5, "draft_tokens_accepted": 3,
             })
         );
+        assert!(generate
+            .stats_line()
+            .ends_with("kv cache on, 3 of 5 draft tokens accepted]"));
     }
 
     #[test]
@@ -3606,6 +3687,8 @@ mod tests {
             after_prefill: profile_report::GpuMark::default(),
             decode_steps,
             decode: Duration::from_millis(decode_ms),
+            draft_proposed: 0,
+            draft_accepted: 0,
         }
     }
 
@@ -3858,6 +3941,7 @@ mod tests {
                 max_new,
                 &mut sampler,
                 cache.as_mut(),
+                0,
                 |_| {},
             ))
             .unwrap();
@@ -4004,6 +4088,7 @@ mod tests {
             max_new,
             &mut sampler,
             cache,
+            0,
             |delta| text.push_str(delta),
         ))
         .unwrap();
@@ -4364,6 +4449,7 @@ mod tests {
                 max_new,
                 &mut sampler,
                 cache.as_mut(),
+                0,
                 |delta| text.push_str(delta),
             ))
             .unwrap();
@@ -4402,6 +4488,7 @@ mod tests {
                 max_new,
                 &mut sampler,
                 Some(cache),
+                0,
                 |delta| text.push_str(delta),
             ))
             .unwrap();
@@ -4437,6 +4524,7 @@ mod tests {
             max_new,
             &mut sampler,
             Some(&mut cache),
+            0,
             |_| {},
         ));
         assert!(refused.is_err(), "an empty prompt must be refused");
@@ -4489,6 +4577,625 @@ mod tests {
             "peak {last_peak} B is not 8 rows ({} B) below {full_peak} B",
             8 * row
         );
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    // ----- speculative decoding -----
+
+    /// `generate_tokens` with a greedy sampler and `draft_tokens` guesses per
+    /// pass: the text it streams and what it reports.
+    fn run_with_drafts(
+        base: &Loaded,
+        model: &Lfm2Model,
+        prompt: &Prompt,
+        max_new: usize,
+        cache: Option<&mut DecodeCache>,
+        draft_tokens: usize,
+    ) -> (String, Decoded) {
+        let mut sampler = Sampler::new(0.0, 0, 1.0, None);
+        let mut text = String::new();
+        let decoded = pollster::block_on(generate_tokens(
+            base,
+            model,
+            prompt,
+            max_new,
+            &mut sampler,
+            cache,
+            draft_tokens,
+            |delta| text.push_str(delta),
+        ))
+        .unwrap();
+        (text, decoded)
+    }
+
+    /// What a speculative run reported and how many readbacks it took.
+    struct SpecRun {
+        text: String,
+        run: Speculated,
+        readbacks: u64,
+        readback_bytes: u64,
+    }
+
+    /// `generate_tokens` with `draft_tokens` guesses per pass, as a [`SpecRun`].
+    fn counted_generate(
+        base: &Loaded,
+        model: &Lfm2Model,
+        prompt: &Prompt,
+        max_new: usize,
+        cache: &mut DecodeCache,
+        draft_tokens: usize,
+    ) -> SpecRun {
+        let before = base.ctx.gpu_counters();
+        let (text, decoded) =
+            run_with_drafts(base, model, prompt, max_new, Some(cache), draft_tokens);
+        let counted = base.ctx.gpu_counters().since(&before);
+        SpecRun {
+            text,
+            run: Speculated {
+                new_tokens: decoded.new_tokens,
+                decode_steps: decoded.decode_steps,
+                proposed: decoded.draft_proposed,
+                accepted: decoded.draft_accepted,
+            },
+            readbacks: counted.readbacks,
+            readback_bytes: counted.readback_bytes,
+        }
+    }
+
+    /// [`decode_speculative`] with `drafter` after a prompt pass, as a
+    /// [`SpecRun`]: the entry for drafters that do not read the text.
+    fn counted_drafts(
+        base: &Loaded,
+        model: &Lfm2Model,
+        prompt: &Prompt,
+        max_new: usize,
+        cache: &mut DecodeCache,
+        drafter: &mut impl Drafter,
+    ) -> SpecRun {
+        let before = base.ctx.gpu_counters();
+        let held = cache.reuse(base, &prompt.ids, prompt.ids.len() + max_new);
+        let logits = no_grad(|| cache.feed(base, model, &prompt.ids[held..]));
+        let mut sampler = Sampler::new(0.0, 0, 1.0, None);
+        let first = pollster::block_on(sample_last_row(base, &mut sampler, &logits.data)).unwrap();
+        let mut text = String::new();
+        let plan = Plan {
+            max_new,
+            max_draft: 8,
+        };
+        let run = pollster::block_on(decode_speculative(
+            base,
+            model,
+            prompt,
+            plan,
+            cache,
+            (drafter, first),
+            &mut |delta: &str| text.push_str(delta),
+        ))
+        .unwrap();
+        let counted = base.ctx.gpu_counters().since(&before);
+        SpecRun {
+            text,
+            run,
+            readbacks: counted.readbacks,
+            readback_bytes: counted.readback_bytes,
+        }
+    }
+
+    /// A drafter that proposes the tokens of `table` after the ones pushed,
+    /// whatever the text is: with the model's own tokens in `table` every
+    /// guess is right, and a changed entry makes the guess that reaches it
+    /// wrong.
+    struct Oracle {
+        table: Vec<u32>,
+        pushed: usize,
+    }
+
+    impl Oracle {
+        fn new(table: &[u32]) -> Self {
+            Self {
+                table: table.to_vec(),
+                pushed: 0,
+            }
+        }
+
+        /// The table with entry `at` changed to another id.
+        fn wrong_at(table: &[u32], at: usize) -> Self {
+            let mut oracle = Self::new(table);
+            oracle.table[at] = (oracle.table[at] + 1) % 250;
+            oracle
+        }
+    }
+
+    impl Drafter for Oracle {
+        fn push(&mut self, _token: u32) {
+            self.pushed += 1;
+        }
+
+        fn draft(&self, max: usize) -> &[u32] {
+            let from = self.pushed.min(self.table.len());
+            &self.table[from..self.table.len().min(from + max)]
+        }
+    }
+
+    /// What the speculative loop does, by its definition, when the model's
+    /// greedy picks are `reference`: `reference[i]` is the pick after the
+    /// prompt and `reference[..i]`. Nothing here reads a model, so it is the
+    /// host mirror of the loop.
+    #[derive(Debug, PartialEq)]
+    struct Sim {
+        tokens: Vec<u32>,
+        passes: usize,
+        proposed: usize,
+        accepted: usize,
+    }
+
+    fn simulate(
+        drafter: &mut impl Drafter,
+        reference: &[u32],
+        stop: &[u32],
+        max_new: usize,
+        max_draft: usize,
+    ) -> Sim {
+        let mut sim = Sim {
+            tokens: Vec::new(),
+            passes: 0,
+            proposed: 0,
+            accepted: 0,
+        };
+        // `next` is `reference[at]`.
+        let mut at = 0;
+        while sim.tokens.len() < max_new {
+            let next = reference[at];
+            if stop.contains(&next) {
+                break;
+            }
+            sim.tokens.push(next);
+            drafter.push(next);
+            let room = max_new - sim.tokens.len();
+            if room == 0 {
+                break;
+            }
+            let drafts = drafter.draft(max_draft.min(room - 1)).to_vec();
+            sim.passes += 1;
+            sim.proposed += drafts.len();
+            // The pass picks `reference[at + 1 + i]` after the guess `i`.
+            let mut kept = 0;
+            while kept < drafts.len() && drafts[kept] == reference[at + 1 + kept] {
+                kept += 1;
+            }
+            sim.accepted += kept;
+            let mut stopped = false;
+            for &guess in &drafts[..kept] {
+                if stop.contains(&guess) {
+                    stopped = true;
+                    break;
+                }
+                sim.tokens.push(guess);
+                drafter.push(guess);
+            }
+            if stopped {
+                break;
+            }
+            at += 1 + kept;
+        }
+        sim
+    }
+
+    /// A speculative run to compare with plain greedy decoding.
+    struct Case<'a> {
+        label: String,
+        prompt: Prompt,
+        /// The greedy picks after the prompt from a pass over every prefix.
+        reference: &'a [u32],
+        max_new: usize,
+        kv: KvCacheDtype,
+    }
+
+    /// Runs `speculative` on a new cache and checks it against `sim` and
+    /// against plain decoding of the same case, which runs one token per
+    /// pass: the same tokens, text, count of passes and ids in the cache, and
+    /// the readbacks of `sim.passes` passes (each reads one id per row).
+    /// Returns what the run did.
+    fn check_speculation_case(
+        base: &Loaded,
+        model: &Lfm2Model,
+        case: &Case<'_>,
+        sim: &Sim,
+        speculative: impl FnOnce(&mut DecodeCache) -> SpecRun,
+    ) -> Speculated {
+        let Case {
+            label,
+            prompt,
+            reference,
+            max_new,
+            kv,
+        } = case;
+        let capacity = prompt.ids.len() + max_new;
+        let mut plain_cache = DecodeCache::new(base, model, capacity, *kv).unwrap();
+        let (plain_text, plain) =
+            run_with_drafts(base, model, prompt, *max_new, Some(&mut plain_cache), 0);
+        let mut cache = DecodeCache::new(base, model, capacity, *kv).unwrap();
+        let spec = speculative(&mut cache);
+        let tokens = &sim.tokens;
+        assert_eq!(
+            tokens[..],
+            reference[..tokens.len()],
+            "{label}: simulated tokens"
+        );
+        assert_eq!(spec.run.new_tokens, tokens.len(), "{label}: new tokens");
+        assert_eq!(
+            spec.run.new_tokens, plain.new_tokens,
+            "{label}: plain count"
+        );
+        assert_eq!(spec.text, plain_text, "{label}: streamed text");
+        assert_eq!(spec.run.decode_steps, plain.decode_steps, "{label}: steps");
+        assert_eq!(cache.ids, plain_cache.ids, "{label}: ids in the cache");
+        let fed = cache.ids.len() - prompt.ids.len();
+        assert_eq!(
+            cache.ids[prompt.ids.len()..],
+            reference[..fed],
+            "{label}: fed tokens"
+        );
+        assert_eq!(spec.run.proposed, sim.proposed, "{label}: proposed");
+        assert_eq!(spec.run.accepted, sim.accepted, "{label}: accepted");
+        assert_eq!(spec.readbacks, 1 + sim.passes as u64, "{label}: passes");
+        assert_eq!(
+            spec.readback_bytes,
+            4 * (1 + sim.passes + sim.proposed) as u64,
+            "{label}: only the picked ids"
+        );
+        spec.run
+    }
+
+    /// Prompts of one repeated token, pair or triple, in the order that
+    /// `repetitive_prompt` tries them.
+    fn repeating_prompts() -> Vec<Vec<u32>> {
+        let mut prompts = Vec::new();
+        for a in [3u32, 17, 40, 66, 100, 150, 201] {
+            prompts.push([a].repeat(8));
+            prompts.push([a, a + 1].repeat(5));
+            prompts.push([a, a + 2, a + 1].repeat(4));
+        }
+        prompts
+    }
+
+    /// The first of `repeating_prompts` after which the n-gram drafter saves
+    /// at least a third of the passes over `count` tokens when the model
+    /// picks `reference`, with the model's greedy picks after it.
+    fn repetitive_prompt(base: &Loaded, model: &Lfm2Model, count: usize) -> (Vec<u32>, Vec<u32>) {
+        for ids in repeating_prompts() {
+            let reference = full_forward_greedy(base, model, &ids, count);
+            let mut drafter = NgramDrafter::default();
+            for &token in &ids {
+                drafter.push(token);
+            }
+            let sim = simulate(&mut drafter, &reference, &[], count, 8);
+            eprintln!("prompt {ids:?}: {} passes for {count} tokens", sim.passes);
+            if 3 * sim.passes <= 2 * count {
+                return (ids, reference);
+            }
+        }
+        panic!("no repeating prompt gives the drafter a repeating reply");
+    }
+
+    /// Index of the last pick in `reference[1..count - 1]` that no pick before
+    /// it equals: a stop token that ends a run in the middle.
+    fn late_new_pick(reference: &[u32]) -> usize {
+        (1..reference.len() - 1)
+            .filter(|&i| !reference[..i].contains(&reference[i]))
+            .max()
+            .unwrap_or(0)
+    }
+
+    /// The runs that end at `max_new`, at a stop token in the middle, at a
+    /// stop token that is the first pick, and after one or two tokens.
+    fn speculation_cases(reference: &[u32]) -> Vec<(Vec<u32>, usize)> {
+        let count = reference.len();
+        let mid = late_new_pick(reference);
+        vec![
+            (Vec::new(), count),
+            (vec![reference[mid]], count),
+            (vec![reference[0]], count),
+            (Vec::new(), 1),
+            (Vec::new(), 2),
+            (Vec::new(), 5),
+            (Vec::new(), 13),
+        ]
+    }
+
+    /// Tokens before `max_new` or the first stop token.
+    fn expected_new(reference: &[u32], stop: &[u32], max_new: usize) -> usize {
+        stop.iter()
+            .filter_map(|s| reference.iter().position(|r| r == s))
+            .min()
+            .map_or(max_new, |p| p.min(max_new))
+    }
+
+    /// The n-gram drafter, through `generate_tokens`, decodes what plain greedy
+    /// decoding decodes for a prompt the reply does not repeat and for one it
+    /// does; on the repeating one it runs fewer passes than tokens.
+    fn check_ngram_speculation(base: &Loaded, model: &Lfm2Model, kv: KvCacheDtype) {
+        let count = 24;
+        let (repeat_ids, repeat_reference) = repetitive_prompt(base, model, count);
+        let plain_ids = vec![10, 20, 30, 40, 50, 60, 70];
+        let plain_reference = full_forward_greedy(base, model, &plain_ids, count);
+        let mut saved_passes = false;
+        for (name, ids, reference) in [
+            ("plain", plain_ids, plain_reference),
+            ("repeating", repeat_ids, repeat_reference),
+        ] {
+            for (stop, max_new) in speculation_cases(&reference) {
+                let label = format!("{name} prompt, stop {stop:?}, max_new {max_new}, {kv:?}");
+                let prompt = Prompt {
+                    ids: ids.clone(),
+                    stop: stop.clone(),
+                    stop_text: Vec::new(),
+                    cancel: None,
+                };
+                let mut drafter = NgramDrafter::default();
+                for &token in &ids {
+                    drafter.push(token);
+                }
+                let sim = simulate(&mut drafter, &reference, &stop, max_new, 8);
+                assert_eq!(sim.tokens.len(), expected_new(&reference, &stop, max_new));
+                let case = Case {
+                    label: label.clone(),
+                    prompt,
+                    reference: &reference,
+                    max_new,
+                    kv,
+                };
+                let run = check_speculation_case(base, model, &case, &sim, |cache| {
+                    counted_generate(base, model, &case.prompt, max_new, cache, 8)
+                });
+                if name == "repeating" && stop.is_empty() && max_new == count {
+                    // Every pass after the prompt's gives at least one token,
+                    // and the first token comes with the prompt.
+                    assert!(run.accepted > 0, "{label}: no guess was kept");
+                    assert!(sim.passes + 1 < run.new_tokens, "{label}: no pass saved");
+                    saved_passes = true;
+                }
+            }
+        }
+        assert!(saved_passes);
+        check_speculation_over_turns(base, model, kv);
+    }
+
+    /// A chat on the kept cache: a second turn that starts with the first
+    /// turn's prompt and reply reuses its cache and decodes what plain
+    /// decoding decodes, and the cache ends with the ids plain decoding
+    /// leaves. The first turn rejected guesses, so the cache holds keys and
+    /// values past its ids, which the second turn writes over.
+    fn check_speculation_over_turns(base: &Loaded, model: &Lfm2Model, kv: KvCacheDtype) {
+        let count = 24;
+        let (ids, reference) = repetitive_prompt(base, model, count);
+        let mid = late_new_pick(&reference);
+        for (stop, max_new) in [(Vec::new(), count), (vec![reference[mid]], count)] {
+            let label = format!("two turns, stop {stop:?}, {kv:?}");
+            let first = Prompt {
+                ids: ids.clone(),
+                stop: stop.clone(),
+                stop_text: Vec::new(),
+                cancel: None,
+            };
+            let expected = expected_new(&reference, &stop, max_new);
+            let capacity = ids.len() + max_new;
+            let mut kept = DecodeCache::new(base, model, capacity, kv).unwrap();
+            let mut plain = DecodeCache::new(base, model, capacity, kv).unwrap();
+            let (_, kept_run) = run_with_drafts(base, model, &first, max_new, Some(&mut kept), 8);
+            let (_, plain_first) =
+                run_with_drafts(base, model, &first, max_new, Some(&mut plain), 0);
+            assert_eq!(kept_run.new_tokens, expected, "{label}");
+            assert_eq!(plain_first.new_tokens, expected, "{label}");
+            assert_eq!(kept.ids, plain.ids, "{label}: ids after the first turn");
+
+            // The reply, the stop token if one ended it, and a new message.
+            let mut second_ids = ids.clone();
+            second_ids.extend(&reference[..expected]);
+            second_ids.extend(stop.iter().take(usize::from(expected < max_new)));
+            second_ids.extend([40, 41]);
+            let second = Prompt {
+                ids: second_ids,
+                stop: Vec::new(),
+                stop_text: Vec::new(),
+                cancel: None,
+            };
+            let held = kept
+                .ids
+                .iter()
+                .zip(&second.ids)
+                .take_while(|(a, b)| a == b)
+                .count()
+                .min(second.ids.len() - 1);
+            let (spec_text, spec) = run_with_drafts(base, model, &second, 8, Some(&mut kept), 8);
+            let (plain_text, plain_second) =
+                run_with_drafts(base, model, &second, 8, Some(&mut plain), 0);
+            assert_eq!(spec.cached_tokens, held, "{label}: cached tokens");
+            assert_eq!(spec.cached_tokens, plain_second.cached_tokens, "{label}");
+            assert_eq!(spec.new_tokens, 8, "{label}");
+            assert_eq!(spec.new_tokens, plain_second.new_tokens, "{label}");
+            assert_eq!(spec_text, plain_text, "{label}: second turn text");
+            assert_eq!(kept.ids, plain.ids, "{label}: ids after the second turn");
+            let second_reference = full_forward_greedy(base, model, &second.ids, 8);
+            assert_eq!(
+                kept.ids[second.ids.len()..],
+                second_reference[..7],
+                "{label}: second turn tokens"
+            );
+        }
+    }
+
+    /// Guesses that are the model's own tokens, wrong at one place, and cut
+    /// off by a stop token or by `max_new`: the tokens, the cache and the
+    /// counts are those of plain decoding in each case.
+    fn check_oracle_speculation(base: &Loaded, model: &Lfm2Model, kv: KvCacheDtype) {
+        let count = 24;
+        let ids = INPUT.to_vec();
+        let reference = full_forward_greedy(base, model, &ids, count);
+        let mid = late_new_pick(&reference);
+        let cases: [(&str, Vec<u32>, usize, Option<usize>); 6] = [
+            ("all right", Vec::new(), count, None),
+            ("stop in a run", vec![reference[mid]], count, None),
+            ("max_new in a run", Vec::new(), 5, None),
+            ("wrong at 3", Vec::new(), count, Some(3)),
+            ("wrong at 12", Vec::new(), count, Some(12)),
+            ("wrong at 20", Vec::new(), count, Some(20)),
+        ];
+        for (name, stop, max_new, wrong) in cases {
+            let label = format!("{name}, {kv:?}");
+            let make = || match wrong {
+                Some(at) => Oracle::wrong_at(&reference, at),
+                None => Oracle::new(&reference),
+            };
+            let sim = simulate(&mut make(), &reference, &stop, max_new, 8);
+            let case = Case {
+                label: label.clone(),
+                prompt: Prompt {
+                    ids: ids.clone(),
+                    stop: stop.clone(),
+                    stop_text: Vec::new(),
+                    cancel: None,
+                },
+                reference: &reference,
+                max_new,
+                kv,
+            };
+            let run = check_speculation_case(base, model, &case, &sim, |cache| {
+                counted_drafts(base, model, &case.prompt, max_new, cache, &mut make())
+            });
+            match name {
+                "all right" => {
+                    // Passes of 9, 9 and 5 tokens: 8 + 8 + 4 guesses, all kept.
+                    assert_eq!(
+                        (sim.passes, run.proposed, run.accepted),
+                        (3, 20, 20),
+                        "{label}"
+                    );
+                    assert_eq!(run.new_tokens, count, "{label}");
+                }
+                "max_new in a run" => {
+                    // The guesses stop one short of max_new: 3 of them.
+                    assert_eq!(
+                        (sim.passes, run.proposed, run.accepted),
+                        (1, 3, 3),
+                        "{label}"
+                    );
+                }
+                "stop in a run" => {
+                    assert_eq!(run.new_tokens, mid, "{label}");
+                    // The guesses begin at the second token, so a stop token
+                    // after the first one is a guess or the pick after one.
+                    if mid >= 1 {
+                        assert!(run.accepted > 0, "{label}");
+                    }
+                }
+                _ => assert!(run.accepted < run.proposed, "{label}: a guess was wrong"),
+            }
+        }
+    }
+
+    /// With a stop string or a set cancel flag, speculation ends at the token
+    /// where plain decoding ends: the same text, tokens and cache ids.
+    fn check_stop_text_and_cancel(base: &Loaded, model: &Lfm2Model, kv: KvCacheDtype) {
+        let count = 24;
+        let (ids, reference) = repetitive_prompt(base, model, count);
+        let capacity = ids.len() + count;
+        let run = |stop_text: Vec<String>,
+                   cancel: Option<Arc<std::sync::atomic::AtomicBool>>,
+                   drafts: usize| {
+            let prompt = Prompt {
+                ids: ids.clone(),
+                stop: Vec::new(),
+                stop_text,
+                cancel,
+            };
+            let mut cache = DecodeCache::new(base, model, capacity, kv).unwrap();
+            let (text, decoded) =
+                run_with_drafts(base, model, &prompt, count, Some(&mut cache), drafts);
+            (text, decoded, cache.ids.clone())
+        };
+        // The last two characters of the text up to a middle token.
+        let tail = (count / 2..count)
+            .find_map(|end| {
+                let text = base.tokenizer.decode(&reference[..=end]).unwrap();
+                let chars: Vec<char> = text.chars().collect();
+                (chars.len() >= 2).then(|| chars[chars.len() - 2..].iter().collect::<String>())
+            })
+            .expect("a stop string");
+        let (plain_text, plain, plain_ids) = run(vec![tail.clone()], None, 0);
+        let (spec_text, spec, spec_ids) = run(vec![tail.clone()], None, 8);
+        let label = format!("stop string {tail:?}, {kv:?}");
+        assert!(plain.new_tokens < count, "{label}: plain run stopped");
+        assert_eq!(spec.new_tokens, plain.new_tokens, "{label}: new tokens");
+        assert_eq!(spec_text, plain_text, "{label}: text");
+        assert_eq!(spec_ids, plain_ids, "{label}: cache ids");
+        assert_eq!(spec.decode_steps, plain.decode_steps, "{label}: steps");
+        // A flag that is set from the start ends the run after one token.
+        let flag = || Some(Arc::new(std::sync::atomic::AtomicBool::new(true)));
+        let (plain_text, plain, plain_ids) = run(Vec::new(), flag(), 0);
+        let (spec_text, spec, spec_ids) = run(Vec::new(), flag(), 8);
+        let label = format!("cancel, {kv:?}");
+        assert_eq!(plain.new_tokens, 1, "{label}: plain run stopped");
+        assert_eq!(spec.new_tokens, 1, "{label}: new tokens");
+        assert_eq!(spec_text, plain_text, "{label}: text");
+        assert_eq!(spec_ids, plain_ids, "{label}: cache ids");
+    }
+
+    #[test]
+    #[ignore = "needs a GPU"]
+    fn speculation_decodes_what_plain_decoding_decodes() {
+        for (name, f32_weights) in [("f32", true), ("f16", false)] {
+            let dir = std::env::temp_dir()
+                .join(format!("ferrotensor-spec-{name}-{}", std::process::id()));
+            let base = tiny_base_with(&dir, f32_weights);
+            // The build takes the checkpoint, so one model serves both KV types.
+            let model = build_model(&base, None, false).unwrap();
+            for kv in [KvCacheDtype::F32, KvCacheDtype::F16] {
+                check_oracle_speculation(&base, &model, kv);
+                check_ngram_speculation(&base, &model, kv);
+                check_stop_text_and_cancel(&base, &model, kv);
+            }
+            fs::remove_dir_all(&dir).unwrap();
+        }
+    }
+
+    #[test]
+    #[ignore = "needs a GPU"]
+    fn speculation_only_runs_for_greedy_decoding_with_a_cache() {
+        let dir = std::env::temp_dir().join(format!("ferrotensor-spec-off-{}", std::process::id()));
+        let base = tiny_base(&dir);
+        let model = build_model(&base, None, false).unwrap();
+        let (ids, _) = repetitive_prompt(&base, &model, 24);
+        let prompt = Prompt {
+            ids,
+            stop: Vec::new(),
+            stop_text: Vec::new(),
+            cancel: None,
+        };
+        // No cache: the loop that runs a whole pass per token.
+        let (_, no_cache) = run_with_drafts(&base, &model, &prompt, 12, None, 8);
+        assert_eq!((no_cache.draft_proposed, no_cache.draft_accepted), (0, 0));
+        assert_eq!(no_cache.new_tokens, 12);
+        // Sampling with a temperature.
+        let mut cache = DecodeCache::new(&base, &model, prompt.ids.len() + 12, KvCacheDtype::F32);
+        let mut sampler = Sampler::new(0.8, 0, 1.0, Some(1));
+        let sampled = pollster::block_on(generate_tokens(
+            &base,
+            &model,
+            &prompt,
+            12,
+            &mut sampler,
+            cache.as_mut(),
+            8,
+            |_| {},
+        ))
+        .unwrap();
+        assert_eq!((sampled.draft_proposed, sampled.draft_accepted), (0, 0));
+        assert_eq!(sampled.new_tokens, 12);
+        // Speculation on, but no guess to give: the run is plain decoding.
+        let mut cache = DecodeCache::new(&base, &model, prompt.ids.len() + 12, KvCacheDtype::F32);
+        let (_, off) = run_with_drafts(&base, &model, &prompt, 12, cache.as_mut(), 0);
+        assert_eq!((off.draft_proposed, off.draft_accepted), (0, 0));
         fs::remove_dir_all(&dir).unwrap();
     }
 }

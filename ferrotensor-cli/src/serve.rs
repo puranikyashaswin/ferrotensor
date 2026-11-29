@@ -1118,6 +1118,7 @@ impl Engine<'_> {
             max_new,
             &mut sampler,
             self.cache.as_mut(),
+            0,
             |delta| {
                 // The model loop looks at `cancel` after every token, so the
                 // reasons to stop are decided here, once per token.
