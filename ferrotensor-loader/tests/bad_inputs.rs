@@ -241,6 +241,52 @@ fn config_field_with_the_wrong_type_is_an_error() {
     }
 }
 
+/// The `config.json` of GPT-2 (124M) on the Hugging Face hub, cut to the keys
+/// that matter here.
+fn gpt2_config() -> Value {
+    json!({
+        "activation_function": "gelu_new",
+        "layer_norm_epsilon": 1e-05,
+        "model_type": "gpt2",
+        "n_ctx": 1024,
+        "n_embd": 768,
+        "n_head": 12,
+        "n_inner": null,
+        "n_layer": 12,
+        "n_positions": 1024,
+        "scale_attn_weights": true,
+        "vocab_size": 50257
+    })
+}
+
+#[test]
+fn gpt2_config_keys_read_as_the_common_fields() {
+    let config = load_config_text(gpt2_config().to_string().as_bytes()).expect("gpt2 config");
+    assert_eq!(config.hidden_size, 768);
+    assert_eq!(config.num_attention_heads, 12);
+    assert_eq!(config.num_hidden_layers, 12);
+    // `n_inner: null` means four times the hidden size.
+    assert_eq!(config.intermediate_size, 3072);
+    assert_eq!(config.max_position_embeddings, Some(1024));
+    assert_eq!(config.hidden_act.as_deref(), Some("gelu_new"));
+    assert_eq!(config.norm_eps, 1e-5);
+    assert_eq!(config.scale_attn_weights, Some(true));
+    assert_eq!(config.scale_attn_by_inverse_layer_idx, None);
+
+    let mut explicit = gpt2_config();
+    explicit["n_inner"] = json!(512);
+    let config = load_config_text(explicit.to_string().as_bytes()).expect("n_inner");
+    assert_eq!(config.intermediate_size, 512);
+}
+
+#[test]
+fn a_config_that_is_not_gpt2_still_needs_intermediate_size() {
+    let mut config = gpt2_config();
+    config["model_type"] = json!("llama");
+    let msg = config_error(&config);
+    assert!(msg.contains("intermediate_size"), "{msg}");
+}
+
 #[test]
 fn config_with_zero_absurd_or_inconsistent_sizes_names_the_field() {
     let cases = [
