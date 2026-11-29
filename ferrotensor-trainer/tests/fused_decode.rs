@@ -21,7 +21,7 @@ mod common;
 use common::*;
 use ferrotensor_autograd::no_grad;
 use ferrotensor_backend::memory::wgpu_buffer_size;
-use ferrotensor_backend::MemoryCategory;
+use ferrotensor_backend::{DType, MemoryCategory};
 use ferrotensor_graph::lfm::{Lfm2LayerOp, Lfm2Model};
 use ferrotensor_graph::model_builder::{Lfm2ModelBuilder, LoRaConfig};
 use ferrotensor_graph::KvCacheDtype;
@@ -564,4 +564,36 @@ fn trainable_weights_and_per_head_norms_stay_separate() {
     let mut qwen3 = build_with(&gpu, dir.path(), |b| b);
     let groups = qwen3.enable_fused_decode(&gpu.engine).expect("fuse");
     assert_eq!(groups, (0, LAYERS), "per-head norms");
+}
+
+#[test]
+#[ignore = "needs a GPU"]
+fn eight_bit_weights_stay_separate_and_decode_alike() {
+    // The codes and the per-32 scales of an 8-bit weight do not join column
+    // by column, so no layer takes a group and the weights stay as built.
+    let dir = TempDir::new("fused_decode_q8");
+    write_tiny_llama(dir.path());
+    let gpu = gpu();
+    let mut model = build_with(&gpu, dir.path(), |b| b.with_q8_weights(true));
+    let sequence = pattern_sequence();
+    let prompt = &sequence[..8];
+    let reference = decode(&gpu, &model, prompt, None, false);
+
+    let groups = model.enable_fused_decode(&gpu.engine).expect("fuse");
+    assert_eq!(groups, (0, 0), "8-bit weights");
+    for layer in &model.layers {
+        let Lfm2LayerOp::Attention(a) = &layer.op else {
+            continue;
+        };
+        for p in [&a.q_proj, &a.k_proj, &a.v_proj, &layer.mlp.up_proj] {
+            assert_eq!(p.weight.data.dtype, DType::Q8, "the weight is still 8-bit");
+        }
+    }
+
+    let after = decode(&gpu, &model, prompt, None, false);
+    assert_eq!(after.tokens, reference.tokens, "same tokens");
+    for (step, (r, f)) in reference.logits.iter().zip(&after.logits).enumerate() {
+        let diff = max_abs_diff(r, f);
+        assert!(diff <= TOL, "step {step}: logits differ by {diff}");
+    }
 }

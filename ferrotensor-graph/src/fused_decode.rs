@@ -199,6 +199,7 @@ fn concat_matrices(
             ))
         }
         DType::Q4 => Err("a 4-bit weight cannot join a fused decode group".to_string()),
+        DType::Q8 => Err("an 8-bit weight cannot join a fused decode group".to_string()),
     }
 }
 
@@ -229,7 +230,9 @@ impl DecodeGroup {
             return Ok(None);
         };
         let dtype = lins[0].weight.data.dtype;
-        let weights_fit = dtype != DType::Q4
+        // Packed 4-bit and 8-bit codes carry their scales beside them, so
+        // they do not join column by column as f16 and f32 matrices do.
+        let weights_fit = !matches!(dtype, DType::Q4 | DType::Q8)
             && lins.iter().zip(widths).all(|(l, &width)| {
                 l.weight.data.dtype == dtype
                     && !l.weight.requires_grad
