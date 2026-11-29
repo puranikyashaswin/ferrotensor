@@ -351,6 +351,11 @@ pub struct TrainingState {
     /// written before the field existed reads as 1.
     #[serde(default = "default_lora_plus_ratio")]
     pub lora_plus_ratio: f32,
+    /// The number format of the run's forward and backward matmuls: `f32`, or
+    /// `f16-mixed` (f32 master weights, f16 weight copies). A state written
+    /// before the field existed reads as `f32`.
+    #[serde(default = "default_precision")]
+    pub precision: String,
 }
 
 /// Which frozen base weights a run stored at 4 bits, so it can be repeated.
@@ -374,6 +379,10 @@ fn default_lora_plus_ratio() -> f32 {
     1.0
 }
 
+fn default_precision() -> String {
+    "f32".to_string()
+}
+
 impl TrainingState {
     /// A fresh state for a run of `total_steps` steps.
     pub fn new(total_steps: usize) -> Self {
@@ -394,6 +403,7 @@ impl TrainingState {
             seed: 0,
             q4_weights: None,
             lora_plus_ratio: 1.0,
+            precision: default_precision(),
         }
     }
 

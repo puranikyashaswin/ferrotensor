@@ -115,6 +115,12 @@ pub struct Linear {
     pub bias: Option<Tensor>,
     /// Optional low-rank adapter added to the output.
     pub lora: Option<LoRAAdapter>,
+    /// An f16 copy of `weight` for mixed-precision training, given by
+    /// [`Lfm2Model::enable_half_weights`](crate::lfm::Lfm2Model::enable_half_weights)
+    /// and rewritten in place by `refresh_half_weights`. Forward and the
+    /// input gradient read it; `weight` stays the f32 master that the
+    /// optimizer updates. Clones of the layer share its buffer.
+    pub half: Option<UnifiedTensor>,
 }
 
 impl Linear {
@@ -129,7 +135,10 @@ impl Linear {
                 }
                 Tensor::lora_matmul(x, &self.weight, (&lora.a, &lora.b), scale, engine)
             }
-            None => Tensor::matmul(x, &self.weight, engine),
+            None => match &self.half {
+                Some(half) => Tensor::matmul_half(x, &self.weight, half, engine),
+                None => Tensor::matmul(x, &self.weight, engine),
+            },
         };
 
         if let Some(bias) = &self.bias {
@@ -154,6 +163,7 @@ impl Linear {
             weight,
             bias: None,
             lora: None,
+            half: None,
         }
     }
 
@@ -163,6 +173,7 @@ impl Linear {
             weight,
             bias: None,
             lora: Some(lora),
+            half: None,
         }
     }
 

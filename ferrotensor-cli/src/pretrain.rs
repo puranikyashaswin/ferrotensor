@@ -61,6 +61,51 @@ impl OptimizerKind {
     }
 }
 
+/// The number format of the forward and backward matmuls.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, ValueEnum, serde::Serialize)]
+pub(crate) enum Precision {
+    /// f32 weights in every matmul.
+    #[default]
+    #[value(name = "f32")]
+    #[serde(rename = "f32")]
+    F32,
+    /// f32 master weights, optimizer state and gradients, with an f16 copy of
+    /// each projection weight that the matmuls read, refreshed after every
+    /// optimizer step, and dynamic loss scaling. Products and sums are f32.
+    #[value(name = "f16-mixed")]
+    #[serde(rename = "f16-mixed")]
+    F16Mixed,
+}
+
+impl Precision {
+    /// The name the flag, the training state and the JSON summary use.
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::F32 => "f32",
+            Self::F16Mixed => "f16-mixed",
+        }
+    }
+}
+
+/// Whether a resume under `requested` can continue a run that saved `saved`.
+///
+/// # Errors
+///
+/// A message when the two differ.
+pub(crate) fn check_resume_precision(
+    saved: &str,
+    requested: Precision,
+) -> std::result::Result<(), String> {
+    if saved == requested.as_str() {
+        Ok(())
+    } else {
+        Err(format!(
+            "the run used --precision {saved}, this run asks for {}; resume with --precision {saved}",
+            requested.as_str()
+        ))
+    }
+}
+
 /// The optimizer `kind` for the trainable `params`, at learning rate `lr`
 /// and decoupled weight decay `weight_decay`.
 ///
@@ -173,6 +218,14 @@ pub struct PretrainArgs {
     /// optimizer of the first run.
     #[arg(long, value_enum, default_value_t = OptimizerKind::Adamw)]
     optimizer: OptimizerKind,
+    /// Number format of the matmuls. `f16-mixed` keeps f32 master weights,
+    /// optimizer state and gradients, runs the forward and backward matmuls
+    /// on an f16 copy of each projection weight (the copy is refreshed after
+    /// every optimizer step), accumulates in f32 everywhere and scales the
+    /// loss dynamically: a step with a non-finite gradient is skipped and the
+    /// scale halves. --resume needs the precision of the first run.
+    #[arg(long, value_enum, default_value_t = Precision::F32)]
+    precision: Precision,
     /// Log every N optimizer steps.
     #[arg(long, default_value_t = 50)]
     log_every: usize,
@@ -206,6 +259,7 @@ struct PretrainSummary {
     vocab_size: usize,
     tokenizer: TokenizerKind,
     optimizer: OptimizerKind,
+    precision: Precision,
 }
 
 /// The vocabulary size `args` asks for, or the flag that is out of range.
@@ -295,6 +349,7 @@ fn train_args(args: &PretrainArgs, seq_len: usize) -> TrainArgs {
         grad_clip: args.grad_clip,
         weight_decay: args.weight_decay,
         optimizer: args.optimizer,
+        precision: args.precision,
         lora_rank: 8,
         lora_alpha: 16.0,
         lora_targets: Vec::new(),
@@ -374,6 +429,7 @@ pub async fn run(args: PretrainArgs) -> Result<()> {
             vocab_size: size.vocab,
             tokenizer: args.tokenizer,
             optimizer: args.optimizer,
+            precision: args.precision,
         });
     }
     eprintln!("next:");
@@ -495,4 +551,34 @@ fn write_tokens(
         .map_err(|e| e.into_error())?
         .sync_all()?;
     Ok(count)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn precision_names_match_the_flag_and_the_saved_state() {
+        assert_eq!(Precision::default(), Precision::F32);
+        assert_eq!(Precision::F32.as_str(), "f32");
+        assert_eq!(Precision::F16Mixed.as_str(), "f16-mixed");
+        for precision in [Precision::F32, Precision::F16Mixed] {
+            let value = precision.to_possible_value();
+            assert_eq!(
+                value.map(|v| v.get_name().to_string()),
+                Some(precision.as_str().to_string())
+            );
+        }
+    }
+
+    #[test]
+    fn a_resume_must_keep_the_precision() {
+        assert!(check_resume_precision("f32", Precision::F32).is_ok());
+        assert!(check_resume_precision("f16-mixed", Precision::F16Mixed).is_ok());
+        assert!(matches!(
+            check_resume_precision("f32", Precision::F16Mixed),
+            Err(message) if message.contains("--precision f32")
+        ));
+        assert!(check_resume_precision("f16-mixed", Precision::F32).is_err());
+    }
 }

@@ -223,6 +223,7 @@ fn with_weight(lin: &Linear, weight: &Tensor) -> Linear {
         weight: weight.clone(),
         bias: lin.bias.clone(),
         lora: lin.lora.clone(),
+        half: None,
     }
 }
 

@@ -754,6 +754,11 @@ impl Trainer {
         self.model
             .refresh_lora_mirrors(&self.engine)
             .map_err(TrainError)?;
+        // Mixed precision: the f16 weight copies must follow the f32 masters
+        // the step just changed. A model without copies does nothing here.
+        self.model
+            .refresh_half_weights(&self.engine)
+            .map_err(TrainError)?;
         self.optimizer_step_count += 1;
         stats.optimizer_step = true;
         Ok(())

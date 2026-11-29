@@ -289,6 +289,47 @@ pub fn llama_name_from_legacy(name: &str) -> Option<String> {
         .map(|(new, old)| name.replacen(old, new, 1))
 }
 
+impl Lfm2Block {
+    /// The block's projections: the operator's, then the MLP's.
+    fn linears(&self) -> Vec<&Linear> {
+        let mut found: Vec<&Linear> = match &self.op {
+            Lfm2LayerOp::Attention(a) => vec![&a.q_proj, &a.k_proj, &a.v_proj, &a.o_proj],
+            Lfm2LayerOp::Conv(c) => vec![&c.in_proj, &c.out_proj],
+        };
+        found.extend(self.mlp.gate_proj.iter());
+        found.push(&self.mlp.up_proj);
+        found.push(&self.mlp.down_proj);
+        found
+    }
+
+    /// [`linears`](Self::linears), mutable.
+    fn linears_mut(&mut self) -> Vec<&mut Linear> {
+        let mut found: Vec<&mut Linear> = match &mut self.op {
+            Lfm2LayerOp::Attention(a) => {
+                vec![&mut a.q_proj, &mut a.k_proj, &mut a.v_proj, &mut a.o_proj]
+            }
+            Lfm2LayerOp::Conv(c) => vec![&mut c.in_proj, &mut c.out_proj],
+        };
+        found.extend(self.mlp.gate_proj.iter_mut());
+        found.push(&mut self.mlp.up_proj);
+        found.push(&mut self.mlp.down_proj);
+        found
+    }
+}
+
+/// Whether `linear` gets an f16 copy of its weight: a trainable f32 matrix
+/// without an adapter and with an even number of values (the f16 store
+/// packs pairs).
+fn wants_half_copy(linear: &Linear) -> bool {
+    let values: usize = linear.weight.data.shape.iter().product();
+    linear.weight.requires_grad
+        && linear.lora.is_none()
+        && linear.weight.data.dtype == DType::FP32
+        && linear.weight.data.shape.len() == 2
+        && values > 0
+        && values.is_multiple_of(2)
+}
+
 /// A decoder-only language model: LFM2 (mixed conv/attention blocks) or
 /// Llama-style (every block is attention), as built by
 /// [`Lfm2ModelBuilder`](crate::model_builder::Lfm2ModelBuilder).
@@ -1178,6 +1219,59 @@ impl Lfm2Model {
                 attn.refresh_fused(ctx, engine)?;
             }
             layer.mlp.refresh_fused(ctx, engine)?;
+        }
+        Ok(())
+    }
+
+    /// Gives every trainable f32 projection (and `lm_head`) an f16 copy of its
+    /// weight, filled from the f32 master, so that forward and backward read
+    /// half the bytes of the weights. Returns how many weights got a copy.
+    ///
+    /// The embedding table, the norms, the biases and any weight with an
+    /// adapter, an odd number of values or a type other than f32 stay as
+    /// they are. Call this after the trainable set is final, and
+    /// [`refresh_half_weights`](Self::refresh_half_weights) after every
+    /// optimizer step, weight load and resume.
+    ///
+    /// # Errors
+    ///
+    /// When the device cannot build the f16 store kernel.
+    pub fn enable_half_weights(&mut self, engine: &ComputeEngine) -> Result<usize, String> {
+        let ctx = self.embed_tokens.ctx.clone();
+        let _tag = ctx.memory().scope(MemoryCategory::BaseWeights);
+        let mut linears: Vec<&mut Linear> = self
+            .layers
+            .iter_mut()
+            .flat_map(Lfm2Block::linears_mut)
+            .collect();
+        linears.push(&mut self.lm_head);
+        let mut made = 0;
+        for linear in linears {
+            if !wants_half_copy(linear) {
+                linear.half = None;
+                continue;
+            }
+            let half = UnifiedTensor::zeros_f16(&ctx, &linear.weight.data.shape);
+            engine.kv_store_f16(&ctx, &linear.weight.data, &half, 0)?;
+            linear.half = Some(half);
+            made += 1;
+        }
+        Ok(made)
+    }
+
+    /// Rewrites every f16 weight copy from its f32 master, in place. A model
+    /// without copies does nothing.
+    ///
+    /// # Errors
+    ///
+    /// When the device cannot build the f16 store kernel.
+    pub fn refresh_half_weights(&self, engine: &ComputeEngine) -> Result<(), String> {
+        let ctx = &self.embed_tokens.ctx;
+        let layer_linears = self.layers.iter().flat_map(Lfm2Block::linears);
+        for linear in layer_linears.chain(std::iter::once(&self.lm_head)) {
+            if let Some(half) = &linear.half {
+                engine.kv_store_f16(ctx, &linear.weight.data, half, 0)?;
+            }
         }
         Ok(())
     }
