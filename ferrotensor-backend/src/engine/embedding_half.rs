@@ -58,7 +58,7 @@ impl ComputeEngine {
         match dtype {
             DType::FP32 => true,
             DType::FP16 => self.embedding_half_kernel(ctx).is_some(),
-            DType::Q4 => false,
+            DType::Q4 | DType::Q8 => false,
         }
     }
 
@@ -115,7 +115,9 @@ impl ComputeEngine {
                 );
                 Ok(())
             }
-            DType::Q4 => Err("the lookup does not read a 4-bit table".to_string()),
+            DType::Q4 | DType::Q8 => {
+                Err("the lookup does not read a 4-bit or 8-bit table".to_string())
+            }
         }
     }
 }
