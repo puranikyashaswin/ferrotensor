@@ -472,8 +472,8 @@ impl ComputeEngine {
     /// cooperative-matrix kernel for f16 weights when it is turned on, the
     /// skinny kernel for f32 products with at most 64 columns, the decode
     /// matvec for one row against a plainly stored weight that
-    /// [`decode_matvec::routes`] takes (split over K when its grid is small,
-    /// see [`decode_matvec::auto_split`]), the small-M kernel when
+    /// [`decode_matvec::routes`] takes (always the single pass; see
+    /// [`decode_matvec::auto_split`]), the small-M kernel when
     /// [`small_m::routes`] takes the shape and a tile fits the device, else
     /// [`matmul_previous`](Self::matmul_previous). Returns the small-M tile
     /// and split when that kernel ran.
