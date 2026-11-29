@@ -390,7 +390,9 @@ fn optimizer_state_load_reports_what_it_matched() {
 
     // A moment of the wrong shape is an error that names the parameter, and
     // nothing is applied.
-    let OptimizerCheckpoint::AdamW(mut bad) = state.clone();
+    let OptimizerCheckpoint::AdamW(mut bad) = state.clone() else {
+        unreachable!("AdamW saved a Muon state");
+    };
     let victim = named.keys().min().expect("a parameter").clone();
     let numel: usize = named[&victim].data.shape.iter().product();
     bad.v_states.get_mut(&victim).expect("moment").shape = vec![numel];

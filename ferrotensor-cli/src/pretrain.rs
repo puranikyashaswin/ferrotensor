@@ -8,6 +8,8 @@ use crate::{
     TrainSummary,
 };
 use clap::{Args, ValueEnum};
+use ferrotensor_autograd::{AdamW, Muon, Optimizer, Tensor};
+use ferrotensor_backend::ComputeEngine;
 use ferrotensor_loader::tokenizer::{
     byte_level_tokenizer_json, train_byte_level_bpe, Tokenizer, BYTE_LEVEL_FIRST_BYTE_ID,
     BYTE_LEVEL_VOCAB_SIZE,
@@ -15,9 +17,11 @@ use ferrotensor_loader::tokenizer::{
 use ferrotensor_trainer::checkpoint::load_lora_checkpoint;
 use ferrotensor_trainer::merge::MERGED_WEIGHTS_FILE;
 use ferrotensor_trainer::pretrain::{write_hf_weights, write_random_llama, LlamaSize};
+use std::collections::HashMap;
 use std::fs::{self, File};
 use std::io::{BufWriter, Write as _};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 /// Subdirectory of `--out` that holds the random initial model training
 /// starts from, so `--out` holds `model.safetensors` only once trained
@@ -32,6 +36,66 @@ enum TokenizerKind {
     Byte,
     /// Byte-level BPE learned from --data, of --vocab-size tokens.
     Bpe,
+}
+
+/// Which optimizer updates the weights.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, ValueEnum, serde::Serialize)]
+#[serde(rename_all = "lowercase")]
+pub(crate) enum OptimizerKind {
+    /// AdamW on every weight.
+    #[default]
+    Adamw,
+    /// Muon on the 2-D projection weights of the decoder blocks, AdamW on
+    /// the embedding, the output head and the norm scales.
+    Muon,
+}
+
+impl OptimizerKind {
+    /// The name `OptimizerCheckpoint::kind` gives the state this optimizer
+    /// saves.
+    pub(crate) fn state_kind(self) -> &'static str {
+        match self {
+            Self::Adamw => "adamw",
+            Self::Muon => "muon",
+        }
+    }
+}
+
+/// The optimizer `kind` for the trainable `params`, at learning rate `lr`
+/// and decoupled weight decay `weight_decay`.
+///
+/// # Errors
+///
+/// When `kind` is Muon and `params` holds no 2-D projection weight.
+pub(crate) fn build_optimizer(
+    kind: OptimizerKind,
+    engine: Arc<ComputeEngine>,
+    lr: f32,
+    weight_decay: f32,
+    params: &HashMap<String, Tensor>,
+) -> Result<Box<dyn Optimizer>> {
+    match kind {
+        OptimizerKind::Adamw => {
+            let mut optimizer = AdamW::new(engine, lr);
+            optimizer.weight_decay = weight_decay;
+            Ok(Box::new(optimizer))
+        }
+        OptimizerKind::Muon => {
+            let mut optimizer = Muon::new(engine, lr, params);
+            if optimizer.matrix_count() == 0 {
+                return Err(unmet(
+                    "--optimizer muon needs 2-D projection weights to train, and this run trains none",
+                ));
+            }
+            optimizer.set_weight_decay(weight_decay);
+            let matrices = optimizer.matrix_count();
+            eprintln!(
+                "optimizer: muon on {matrices} projection matrices, adamw on {} other tensors",
+                params.len() - matrices
+            );
+            Ok(Box::new(optimizer))
+        }
+    }
 }
 
 /// Options for `ferrotensor pretrain`. The training defaults are
@@ -98,9 +162,17 @@ pub struct PretrainArgs {
     /// Clip the global gradient norm.
     #[arg(long, default_value_t = 1.0)]
     grad_clip: f32,
-    /// AdamW weight decay (also applied to norm scales and the embedding).
+    /// Weight decay, decoupled from the gradient step; AdamW applies it to
+    /// every weight, also the norm scales and the embedding.
     #[arg(long, default_value_t = 0.0)]
     weight_decay: f32,
+    /// Optimizer. `muon` updates the 2-D projection weights of the decoder
+    /// blocks with orthogonalised momentum (Newton-Schulz, 5 steps, scaled
+    /// to the update size of AdamW, so --lr and --weight-decay mean the same
+    /// for both) and everything else with AdamW. --resume needs the
+    /// optimizer of the first run.
+    #[arg(long, value_enum, default_value_t = OptimizerKind::Adamw)]
+    optimizer: OptimizerKind,
     /// Log every N optimizer steps.
     #[arg(long, default_value_t = 50)]
     log_every: usize,
@@ -125,7 +197,7 @@ pub struct PretrainArgs {
 }
 
 /// What `pretrain --json` prints: every `train` key, plus the model's
-/// parameter count, vocabulary size and tokenizer.
+/// parameter count, vocabulary size, tokenizer and optimizer.
 #[derive(serde::Serialize, Debug)]
 struct PretrainSummary {
     #[serde(flatten)]
@@ -133,6 +205,7 @@ struct PretrainSummary {
     parameters: usize,
     vocab_size: usize,
     tokenizer: TokenizerKind,
+    optimizer: OptimizerKind,
 }
 
 /// The vocabulary size `args` asks for, or the flag that is out of range.
@@ -220,6 +293,7 @@ fn train_args(args: &PretrainArgs, seq_len: usize) -> TrainArgs {
         grad_accum: args.grad_accum,
         grad_clip: args.grad_clip,
         weight_decay: args.weight_decay,
+        optimizer: args.optimizer,
         lora_rank: 8,
         lora_alpha: 16.0,
         lora_targets: Vec::new(),
@@ -296,6 +370,7 @@ pub async fn run(args: PretrainArgs) -> Result<()> {
             parameters,
             vocab_size: size.vocab,
             tokenizer: args.tokenizer,
+            optimizer: args.optimizer,
         });
     }
     eprintln!("next:");

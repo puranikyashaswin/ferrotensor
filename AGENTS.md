@@ -34,6 +34,7 @@ ferrotensor merge --model DIR --lora outputs/run/lora_adapters.safetensors --out
 ferrotensor export-gguf --model outputs/merged --out model.gguf --json  # for llama.cpp and Ollama
 ferrotensor pretrain --data corpus.txt --out outputs/tiny --json  # from random weights; generate --raw loads it
 ferrotensor pretrain --data corpus.txt --out outputs/tiny-bpe --tokenizer bpe --vocab-size 4096 --json  # BPE learned from the corpus
+ferrotensor pretrain --data corpus.txt --out outputs/tiny-muon --optimizer muon --json  # Muon on the projection matrices, AdamW on the rest
 ```
 
 `chat` needs a ChatML model such as SmolLM2 (the tokenizers of TinyLlama and
@@ -69,7 +70,7 @@ is `null`. On an error stdout carries `{"error": "<message>"}` instead.
 | `chat` | one object per reply, each on its own line: `reply`, `prompt_tokens` (the whole conversation), `cached_tokens` (prompt tokens taken from the KV cache of earlier turns, not run again), `new_tokens`, `tokens_per_second` and `prefill_seconds` (as for `generate`; with the kept cache the prefill runs only the uncached tokens) |
 | `merge` | `out_dir`, `merged` (tensors with the adapter added), `copied` (tensors copied byte for byte) |
 | `export-gguf` | `out_file`, `tensors` (tensors in the GGUF file), `merged` (tensors with the `--lora` adapter added; 0 without it) |
-| `pretrain` | every `train` key, then `parameters`, `vocab_size` (259 for the byte-level tokenizer, `--vocab-size` for BPE) and `tokenizer` (`"byte"` or `"bpe"`) |
+| `pretrain` | every `train` key, then `parameters`, `vocab_size` (259 for the byte-level tokenizer, `--vocab-size` for BPE), `tokenizer` (`"byte"` or `"bpe"`) and `optimizer` (`"adamw"` or `"muon"`) |
 | `info` | `ferrotensor`, `os`, `arch`, `adapters` (one object per GPU, `selected` marks the one used, `kernel_timing` the mode `--profile` would time kernels in, or null, `cooperative_matrix` the cooperative-matrix shapes it offers: `m`, `n`, `k`, `ab_type`, `cr_type`, `saturating_accumulation`; the device asks for them only with `FERROTENSOR_EXPERIMENTAL=1`), `checks` (null without `--check`), and `error` only on failure |
 | `q4-report` | `model`, `group`, `tensors` (one object per 2-D weight, by name: `name`, `shape` as stored, `relative_error`, `max_abs_error`, `groups`, `outlier_groups`, `outlier_fraction`) |
 
@@ -144,7 +145,8 @@ above 128), a `--seq-len` above `--context`, an `--out` that already holds
 `trained_weights.safetensors` or with a saved tokenizer of another size than
 the flags ask for, `--vocab-size` without `--tokenizer bpe`, and for `bpe` a
 `--vocab-size` of 259 or less, one the corpus has too few pairs for, or a
-corpus that is not UTF-8. clap's usage errors
+corpus that is not UTF-8, and a `--resume` whose saved training state
+comes from the other `--optimizer`. clap's usage errors
 also exit with 2, with the usage text on stderr and nothing on stdout.
 
 ## Picking a model

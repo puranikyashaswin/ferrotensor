@@ -9,7 +9,9 @@
 //! moments and loss-scaler state for resuming: settings as JSON, the moments
 //! as F32 safetensors next to it.
 
-use ferrotensor_autograd::{AdamWCheckpoint, OptimizerCheckpoint, OptimizerTensorState, Tensor};
+use ferrotensor_autograd::{
+    AdamWCheckpoint, MuonCheckpoint, OptimizerCheckpoint, OptimizerTensorState, Tensor,
+};
 use ferrotensor_backend::{DType, WgpuContext};
 use ferrotensor_graph::lfm::legacy_llama_name;
 use ferrotensor_loader::{LoaderError, WeightsContext};
@@ -287,9 +289,8 @@ pub fn upgrade_optimizer_names(
     state: &mut OptimizerCheckpoint,
     params: &HashMap<String, Tensor>,
 ) -> usize {
-    let OptimizerCheckpoint::AdamW(adam) = state;
     let mut renamed = 0;
-    for states in [&mut adam.m_states, &mut adam.v_states] {
+    for (_, states) in groups_mut(state) {
         for name in params.keys() {
             if states.contains_key(name) {
                 continue;
@@ -463,20 +464,11 @@ impl TrainingCheckpoint {
             optimizer_state: None,
             grad_scaler_state: self.grad_scaler_state.clone(),
         };
-        if let Some(OptimizerCheckpoint::AdamW(adam)) = &self.optimizer_state {
-            if moment_count(adam) > 0 {
-                write_moments(&moments_path(path), adam, self.training_state.step)?;
+        if let Some(state) = &self.optimizer_state {
+            if tensor_count(state) > 0 {
+                write_moments(&moments_path(path), state, self.training_state.step)?;
             }
-            light.optimizer_state = Some(OptimizerCheckpoint::AdamW(AdamWCheckpoint {
-                lr: adam.lr,
-                beta1: adam.beta1,
-                beta2: adam.beta2,
-                eps: adam.eps,
-                weight_decay: adam.weight_decay,
-                t: adam.t,
-                m_states: shapes_only(&adam.m_states),
-                v_states: shapes_only(&adam.v_states),
-            }));
+            light.optimizer_state = Some(light_state(state));
         }
         let json = serde_json::to_string_pretty(&light)?;
         let tmp = path.with_extension("json.tmp");
@@ -492,14 +484,13 @@ impl TrainingCheckpoint {
         let json = std::fs::read_to_string(path)?;
         let mut state: Self = serde_json::from_str(&json)?;
         let step = state.training_state.step;
-        if let Some(OptimizerCheckpoint::AdamW(adam)) = &mut state.optimizer_state {
-            let missing = adam
-                .m_states
-                .values()
-                .chain(adam.v_states.values())
+        if let Some(optimizer) = &mut state.optimizer_state {
+            let missing = groups(optimizer)
+                .into_iter()
+                .flat_map(|(_, states)| states.values())
                 .any(|t| t.data.is_empty() && t.shape.iter().product::<usize>() > 0);
             if missing {
-                read_moments(&moments_path(path), adam, step)?;
+                read_moments(&moments_path(path), optimizer, step)?;
             }
         }
         Ok(state)
@@ -513,10 +504,78 @@ pub fn moments_path(path: &Path) -> PathBuf {
     path.with_extension("safetensors")
 }
 
-const MOMENTS_FORMAT: &str = "ferrotensor-adamw-moments";
+/// What the moments file says it holds, by optimizer.
+fn moments_format(state: &OptimizerCheckpoint) -> String {
+    format!("ferrotensor-{}-moments", state.kind())
+}
 
-fn moment_count(adam: &AdamWCheckpoint) -> usize {
-    adam.m_states.len() + adam.v_states.len()
+/// The tensor groups of an optimizer state with the prefix each group has in
+/// the moments file: the two AdamW moments, and for Muon also its momentum
+/// buffers.
+fn groups(
+    state: &OptimizerCheckpoint,
+) -> Vec<(&'static str, &HashMap<String, OptimizerTensorState>)> {
+    match state {
+        OptimizerCheckpoint::AdamW(adam) => vec![("m/", &adam.m_states), ("v/", &adam.v_states)],
+        OptimizerCheckpoint::Muon(muon) => vec![
+            ("m/", &muon.adamw.m_states),
+            ("v/", &muon.adamw.v_states),
+            ("b/", &muon.buffers),
+        ],
+    }
+}
+
+/// [`groups`] with the tensors open to change.
+fn groups_mut(
+    state: &mut OptimizerCheckpoint,
+) -> Vec<(&'static str, &mut HashMap<String, OptimizerTensorState>)> {
+    match state {
+        OptimizerCheckpoint::AdamW(adam) => {
+            vec![("m/", &mut adam.m_states), ("v/", &mut adam.v_states)]
+        }
+        OptimizerCheckpoint::Muon(muon) => vec![
+            ("m/", &mut muon.adamw.m_states),
+            ("v/", &mut muon.adamw.v_states),
+            ("b/", &mut muon.buffers),
+        ],
+    }
+}
+
+/// The step count of the AdamW part of a state, which the moments file
+/// records to catch a file from another save.
+fn adam_steps(state: &OptimizerCheckpoint) -> f32 {
+    match state {
+        OptimizerCheckpoint::AdamW(adam) => adam.t,
+        OptimizerCheckpoint::Muon(muon) => muon.adamw.t,
+    }
+}
+
+fn tensor_count(state: &OptimizerCheckpoint) -> usize {
+    groups(state).iter().map(|(_, states)| states.len()).sum()
+}
+
+/// A copy of `state` that keeps every shape and no values, for the JSON file.
+fn light_state(state: &OptimizerCheckpoint) -> OptimizerCheckpoint {
+    fn light_adam(adam: &AdamWCheckpoint) -> AdamWCheckpoint {
+        AdamWCheckpoint {
+            lr: adam.lr,
+            beta1: adam.beta1,
+            beta2: adam.beta2,
+            eps: adam.eps,
+            weight_decay: adam.weight_decay,
+            t: adam.t,
+            m_states: shapes_only(&adam.m_states),
+            v_states: shapes_only(&adam.v_states),
+        }
+    }
+    match state {
+        OptimizerCheckpoint::AdamW(adam) => OptimizerCheckpoint::AdamW(light_adam(adam)),
+        OptimizerCheckpoint::Muon(muon) => OptimizerCheckpoint::Muon(MuonCheckpoint {
+            momentum: muon.momentum,
+            buffers: shapes_only(&muon.buffers),
+            adamw: light_adam(&muon.adamw),
+        }),
+    }
 }
 
 fn shapes_only(
@@ -536,11 +595,11 @@ fn shapes_only(
 
 fn write_moments(
     path: &Path,
-    adam: &AdamWCheckpoint,
+    state: &OptimizerCheckpoint,
     step: usize,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let mut entries = Vec::with_capacity(moment_count(adam));
-    for (prefix, states) in [("m/", &adam.m_states), ("v/", &adam.v_states)] {
+    let mut entries = Vec::with_capacity(tensor_count(state));
+    for (prefix, states) in groups(state) {
         for (name, t) in states {
             let bytes: Vec<u8> = t.data.iter().flat_map(|v| v.to_le_bytes()).collect();
             entries.push((format!("{prefix}{name}"), t.shape.clone(), bytes));
@@ -554,9 +613,9 @@ fn write_moments(
         );
     }
     let metadata = HashMap::from([
-        ("format".to_string(), MOMENTS_FORMAT.to_string()),
+        ("format".to_string(), moments_format(state)),
         ("step".to_string(), step.to_string()),
-        ("t".to_string(), adam.t.to_string()),
+        ("t".to_string(), adam_steps(state).to_string()),
     ]);
     let data = safetensors::tensor::serialize(views, &Some(metadata))?;
     let tmp = path.with_extension("safetensors.tmp");
@@ -567,14 +626,14 @@ fn write_moments(
 
 fn read_moments(
     path: &Path,
-    adam: &mut AdamWCheckpoint,
+    state: &mut OptimizerCheckpoint,
     step: usize,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let data = std::fs::read(path)
         .map_err(|e| format!("cannot read optimizer moments {}: {e}", path.display()))?;
     let (_, header) = safetensors::tensor::SafeTensors::read_metadata(&data)?;
     let meta = header.metadata().clone().unwrap_or_default();
-    if meta.get("format").map(String::as_str) != Some(MOMENTS_FORMAT) {
+    if meta.get("format").map(String::as_str) != Some(moments_format(state).as_str()) {
         return Err(format!("{} is not an optimizer moments file", path.display()).into());
     }
     let saved_step: usize = meta
@@ -585,7 +644,7 @@ fn read_moments(
         .get("t")
         .and_then(|s| s.parse().ok())
         .unwrap_or(f32::NAN);
-    if saved_step != step || saved_t != adam.t {
+    if saved_step != step || saved_t != adam_steps(state) {
         return Err(format!(
             "optimizer moments in {} are from step {saved_step}, but the checkpoint is at step {step};              the run was probably interrupted while saving",
             path.display()
@@ -593,7 +652,7 @@ fn read_moments(
         .into());
     }
     let tensors = safetensors::tensor::SafeTensors::deserialize(&data)?;
-    for (prefix, states) in [("m/", &mut adam.m_states), ("v/", &mut adam.v_states)] {
+    for (prefix, states) in groups_mut(state) {
         for (name, t) in states.iter_mut() {
             let key = format!("{prefix}{name}");
             let view = tensors
@@ -621,11 +680,13 @@ fn read_moments(
 }
 
 #[cfg(test)]
-#[allow(clippy::unwrap_used, clippy::expect_used)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
     use super::{moments_path, LoraMetadata, Q4Record, TrainingCheckpoint, TrainingState};
     use crate::scaler::GradScalerCheckpoint;
-    use ferrotensor_autograd::{AdamWCheckpoint, OptimizerCheckpoint, OptimizerTensorState};
+    use ferrotensor_autograd::{
+        AdamWCheckpoint, MuonCheckpoint, OptimizerCheckpoint, OptimizerTensorState,
+    };
     use std::collections::HashMap;
     use std::path::PathBuf;
 
@@ -783,6 +844,7 @@ mod tests {
             .is_ok());
         match loaded.optimizer_state.as_ref().unwrap() {
             OptimizerCheckpoint::AdamW(state) => assert_eq!(state.t, 42.0),
+            OptimizerCheckpoint::Muon(_) => panic!("an AdamW state came back as Muon's"),
         }
         assert_eq!(loaded.grad_scaler_state.as_ref().unwrap().scale, 1024.0);
     }
@@ -826,7 +888,81 @@ mod tests {
     fn adam(ckpt: &TrainingCheckpoint) -> &AdamWCheckpoint {
         match ckpt.optimizer_state.as_ref().expect("optimizer state") {
             OptimizerCheckpoint::AdamW(a) => a,
+            OptimizerCheckpoint::Muon(_) => panic!("an AdamW state came back as Muon's"),
         }
+    }
+
+    fn muon_checkpoint_at(step: usize, values: usize) -> TrainingCheckpoint {
+        let mut ckpt = checkpoint_at(step, values);
+        let buffer = |seed: f32| OptimizerTensorState {
+            shape: vec![values / 4, 4],
+            data: (0..values).map(|i| seed - i as f32 * 1e-3).collect(),
+        };
+        let Some(OptimizerCheckpoint::AdamW(adamw)) = ckpt.optimizer_state.take() else {
+            panic!("checkpoint_at saves AdamW");
+        };
+        ckpt.optimizer_state = Some(OptimizerCheckpoint::Muon(MuonCheckpoint {
+            momentum: 0.95,
+            buffers: HashMap::from([
+                ("layers.0.q_proj.weight".to_string(), buffer(0.75)),
+                ("layers.0.k_proj.weight".to_string(), buffer(-0.125)),
+            ]),
+            adamw,
+        }));
+        ckpt
+    }
+
+    #[test]
+    fn muon_state_round_trips_through_safetensors_bit_for_bit() {
+        let path = temp_path("muon_round_trip");
+        let ckpt = muon_checkpoint_at(9, 40_000);
+        ckpt.save(&path).expect("save");
+        let json = std::fs::read_to_string(&path).expect("read json");
+        let loaded = TrainingCheckpoint::load(&path).expect("load");
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(moments_path(&path));
+
+        // 6 tensors of 40,000 f32 live in the safetensors file.
+        assert!(json.len() < 6_000, "JSON is {} bytes", json.len());
+        let (Some(OptimizerCheckpoint::Muon(a)), Some(OptimizerCheckpoint::Muon(b))) =
+            (&ckpt.optimizer_state, &loaded.optimizer_state)
+        else {
+            panic!("a Muon state came back as another optimizer's");
+        };
+        assert_eq!(b.momentum, 0.95);
+        assert_eq!(b.adamw.t, 9.0);
+        let bits = |v: &[f32]| v.iter().map(|x| x.to_bits()).collect::<Vec<_>>();
+        for (orig, back) in [
+            (&a.buffers, &b.buffers),
+            (&a.adamw.m_states, &b.adamw.m_states),
+            (&a.adamw.v_states, &b.adamw.v_states),
+        ] {
+            assert_eq!(orig.len(), back.len());
+            for (name, t) in orig {
+                assert_eq!(back[name].shape, t.shape);
+                assert_eq!(bits(&back[name].data), bits(&t.data), "{name}");
+            }
+        }
+        assert_eq!(
+            loaded.optimizer_state.as_ref().map(|s| s.kind()),
+            Some("muon")
+        );
+    }
+
+    #[test]
+    fn a_moments_file_of_the_other_optimizer_is_rejected() {
+        let path = temp_path("muon_wrong_file");
+        let adamw_path = temp_path("muon_wrong_file_adamw");
+        muon_checkpoint_at(4, 400).save(&path).expect("save muon");
+        checkpoint_at(4, 400).save(&adamw_path).expect("save adamw");
+        // The JSON says Muon and the moments file is AdamW's.
+        std::fs::copy(moments_path(&adamw_path), moments_path(&path)).expect("swap files");
+        let err = TrainingCheckpoint::load(&path).unwrap_err().to_string();
+        for p in [&path, &adamw_path] {
+            let _ = std::fs::remove_file(p);
+            let _ = std::fs::remove_file(moments_path(p));
+        }
+        assert!(err.contains("is not an optimizer moments file"), "{err}");
     }
 
     #[test]

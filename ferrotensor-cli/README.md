@@ -701,15 +701,50 @@ refused. A run that stops early (Ctrl-C, a crash) leaves no
 `pretrain --resume`; a resume with `--max-steps` at or below the step in
 `training_state.json` trains nothing and exports the weights saved at that
 step.
-`--json` prints every `train` key plus `parameters`, `vocab_size` and
-`tokenizer` (`"byte"` or `"bpe"`).
+`--json` prints every `train` key plus `parameters`, `vocab_size`,
+`tokenizer` (`"byte"` or `"bpe"`) and `optimizer` (`"adamw"` or `"muon"`).
 `--device`, `--checkpoint-blocks`, `--grad-clip`, `--weight-decay` and
 `--log-every` work as in `train`, and `--seed` also seeds the initial weights;
 `pretrain --help` lists every flag and default.
 
+### Muon: `--optimizer muon`
+
+`--optimizer adamw` (the default) updates every weight with AdamW.
+`--optimizer muon` updates the 2-D projection weights of the decoder blocks
+(`q_proj`, `k_proj`, `v_proj`, `o_proj`, `gate_proj`, `up_proj` and
+`down_proj`) with Muon, and the embedding, the output head and the norm
+scales with AdamW. The rule is the one in Keller Jordan's post
+["Muon: An optimizer for hidden layers in neural networks"](https://kellerjordan.github.io/posts/muon/)
+(2024), with the step size of Moonshot AI's
+["Muon is Scalable for LLM Training"](https://arxiv.org/abs/2502.16982):
+
+1. the momentum is `m = 0.95 * m + g`, and the update is the Nesterov one,
+   `u = g + 0.95 * m`;
+2. `u` is divided by its Frobenius norm plus 1e-7 and passed through five
+   Newton-Schulz iterations, `X = a X + (b A + c A A) X` with `A = X X^T`
+   (`A = X^T X` and the product on the other side for a matrix with more
+   rows than columns) and `(a, b, c) = (3.4445, -4.7750, 2.0315)`. This runs on
+   the GPU in f32 with the same matmul kernels as the model, and no
+   transpose is written;
+3. the weight is multiplied by `1 - lr * weight_decay` when `--weight-decay`
+   is above 0, then changes by `-lr * 0.2 * sqrt(max(rows, cols)) * O`, where
+   `O` is the orthogonalised update.
+
+The factor `0.2 * sqrt(max(rows, cols))` gives the update the root-mean-square
+size an AdamW update has, whatever the shape of the matrix, so `--lr` and
+`--weight-decay` mean the same for both optimizers and there is no separate
+Muon learning rate. The momentum, the five iterations and the coefficients are
+fixed. The run prints how many matrices Muon took and how many tensors stayed
+with AdamW. The matrices keep one momentum buffer each instead of two AdamW
+moments, plus scratch buffers for the iteration. Muon has no flat step, so
+the gradient is clipped one tensor at a time. `--resume` needs the optimizer
+of the first run: the state of the other one exits with 2.
+
 Host memory while training is about 20 bytes per token of the corpus (the
 token windows, held twice). GPU memory is the f32 weights, their gradients
-and two AdamW moments (16 bytes per parameter) plus activations; `plan` does
+and the optimizer state plus activations: with AdamW two moments (16 bytes
+per parameter in all); with `--optimizer muon` the hidden matrices keep one
+momentum buffer and Newton-Schulz scratch instead. `plan` does
 not cover `pretrain`. Not included: tied embeddings, mixed precision, and
 document boundaries (the corpus is one stream).
 
