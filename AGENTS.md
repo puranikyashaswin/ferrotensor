@@ -149,6 +149,25 @@ corpus that is not UTF-8, and a `--resume` whose saved training state
 comes from the other `--optimizer`. clap's usage errors
 also exit with 2, with the usage text on stderr and nothing on stdout.
 
+## LoRA variants: rsLoRA and LoRA+
+
+Both are off by default and apply to `train` and `finetune` with
+`--train-modules lora`; `pretrain` has neither. Either flag with another
+`--train-modules` exits with 2.
+
+- `--rslora` scales the adapter by `alpha / sqrt(rank)` in place of
+  `alpha / rank` (arXiv 2312.03732). The file stores the effective alpha,
+  `--lora-alpha` times `sqrt(rank)`, so `merge`, `export-adapter`,
+  `export-gguf`, `eval`, `generate`, `chat` and `--resume` all read
+  `alpha / rank` as before and get the rsLoRA scale. `export-adapter`
+  writes `lora_alpha` as that stored alpha with `use_rslora: false`, which
+  PEFT scales to the same value.
+- `--lora-plus-ratio F` trains each `lora_B` matrix at `F` times the
+  learning rate of `lora_A` (arXiv 2402.12354). `F` must be finite and above
+  0, else exit code 2. It changes the optimizer only, so the adapter file is
+  unchanged. The scale also applies to the weight decay of `lora_B`, and a
+  run that sets it uses the per-tensor AdamW step.
+
 ## Picking a model
 
 Run `ferrotensor plan --json` (no `--model`) to see which documented SmolLM2
