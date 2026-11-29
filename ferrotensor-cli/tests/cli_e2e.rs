@@ -1550,6 +1550,77 @@ fn chat_with_the_kept_kv_cache_replies_like_a_full_rerun() {
     }
 }
 
+/// `--speculate ngram` keeps the tokens of greedy decoding for `generate` and
+/// for `chat` with the cache kept across turns, and reports the draft counts.
+#[test]
+#[ignore = "needs a GPU"]
+fn speculation_decodes_like_plain_greedy_decoding() {
+    // The f32 cache, so that no f16 rounding edge splits the runs.
+    let model = model_dir("generate-speculate");
+    let flags = ["--raw", "--f32-kv-cache"];
+    let plain = greedy_generate(model.path(), "w5 w6 w7 w5 w6 w7 w5 w6", "6", &flags);
+    let speculative = [&flags[..], &["--speculate", "ngram"][..]].concat();
+    let spec = greedy_generate(model.path(), "w5 w6 w7 w5 w6 w7 w5 w6", "6", &speculative);
+    assert_eq!(spec["text"], plain["text"], "{spec}\n{plain}");
+    assert_eq!(spec["new_tokens"], plain["new_tokens"], "{spec}\n{plain}");
+    assert_eq!(plain["draft_tokens_proposed"], 0, "{plain}");
+    assert_eq!(plain["draft_tokens_accepted"], 0, "{plain}");
+    assert!(
+        as_count(&spec["draft_tokens_accepted"]) <= as_count(&spec["draft_tokens_proposed"]),
+        "{spec}"
+    );
+
+    let model = chatml_model_dir("chat-speculate");
+    let input = "w5 w6\nw7\nw8 w9 w10\nw11\n";
+    let greedy = ["--json", "--temperature", "0", "--f32-kv-cache"];
+    let plain = chat_replies(&chat(model.path(), &greedy, input));
+    let speculative = [&greedy[..], &["--speculate", "ngram"][..]].concat();
+    let spec = chat_replies(&chat(model.path(), &speculative, input));
+    assert_eq!(spec.len(), plain.len());
+    for (turn, (sp, p)) in spec.iter().zip(&plain).enumerate() {
+        for key in ["reply", "new_tokens", "prompt_tokens", "cached_tokens"] {
+            assert_eq!(sp[key], p[key], "turn {turn}: {sp} vs {p}");
+        }
+        assert_eq!(p["draft_tokens_proposed"], 0, "turn {turn}: {p}");
+        assert!(
+            as_count(&sp["draft_tokens_accepted"]) <= as_count(&sp["draft_tokens_proposed"]),
+            "turn {turn}: {sp}"
+        );
+    }
+}
+
+/// Sampling and a run without the cache keep the normal loop: the flag
+/// changes nothing and the draft counts are 0.
+#[test]
+#[ignore = "needs a GPU"]
+fn speculation_is_ignored_without_greedy_decoding_or_a_cache() {
+    let model = model_dir("generate-speculate-off");
+    for extra in [&["--no-kv-cache"][..], &["--temperature", "0.8"][..]] {
+        let mut args = vec![
+            "generate",
+            "--model",
+            s(model.path()),
+            "--prompt",
+            "w5 w6 w7",
+            "--raw",
+            "--speculate",
+            "ngram",
+            "--max-new-tokens",
+            "4",
+            "--seed",
+            "1",
+            "--json",
+        ];
+        args.extend_from_slice(extra);
+        let run = ferrotensor(&args);
+        assert_success(&run);
+        let json: serde_json::Value =
+            serde_json::from_str(&text(&run.stdout)).expect("generate json");
+        assert_eq!(json["draft_tokens_proposed"], 0, "{json}");
+        assert!(text(&run.stderr).contains("--speculate needs"), "{extra:?}");
+    }
+}
+
 #[test]
 #[ignore = "needs a GPU"]
 fn chat_rebuilds_the_kv_cache_after_dropping_turns() {

@@ -4,7 +4,7 @@
 use crate::{
     adapter_metadata, build_model, fuse_for_decode, generate_tokens, load_base, loaded_line,
     restore_adapter, stream_text, unmet, DecodeCache, GenerateSummary, KvCacheArgs, ModelArgs,
-    Prompt, Result, SamplingArgs,
+    Prompt, Result, SamplingArgs, SpeculateArgs,
 };
 use clap::Args;
 use ferrotensor_backend::KernelTiming;
@@ -27,6 +27,8 @@ pub struct ChatArgs {
     system: Option<String>,
     #[command(flatten)]
     sampling: SamplingArgs,
+    #[command(flatten)]
+    speculate: SpeculateArgs,
     /// Stream each reply to stderr and print one JSON object per reply to
     /// stdout.
     #[arg(long)]
@@ -57,6 +59,7 @@ pub async fn run(args: ChatArgs) -> Result<()> {
     }
     fuse_for_decode(&base, &mut model)?;
     let mut sampler = args.sampling.sampler()?;
+    args.speculate.explain_unused(sampler.is_greedy(), true);
     let max_new = args.sampling.max_new_tokens;
     let system = args.system.as_deref();
     let interactive = std::io::stdin().is_terminal();
@@ -117,6 +120,7 @@ pub async fn run(args: ChatArgs) -> Result<()> {
             max_new,
             &mut sampler,
             cache.as_mut(),
+            args.speculate.max_draft(),
             |delta| {
                 reply.push_str(delta);
                 stream_text(delta, args.json);
@@ -135,6 +139,8 @@ pub async fn run(args: ChatArgs) -> Result<()> {
                 "new_tokens": summary.new_tokens,
                 "tokens_per_second": summary.tokens_per_second,
                 "prefill_seconds": summary.prefill_seconds,
+                "draft_tokens_proposed": summary.draft_tokens_proposed,
+                "draft_tokens_accepted": summary.draft_tokens_accepted,
             });
             println!("{line}");
         }
