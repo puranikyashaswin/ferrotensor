@@ -2198,6 +2198,11 @@ async fn train(mut args: TrainArgs) -> Result<TrainSummary> {
     let dpo_task = args.data.task == Task::Dpo;
     let dpo_beta = args.data.dpo_beta;
     let (dpo_records, dpo_eval_records) = if dpo_task {
+        if args.model.q8_weights {
+            return Err(unmet(
+                "--task dpo does not run on --q8-weights base weights yet: use f16 or f32 base weights",
+            ));
+        }
         dpo::check_train(
             args.train_modules.eq_ignore_ascii_case("lora"),
             args.world_size,
