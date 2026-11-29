@@ -26,6 +26,7 @@
 mod common;
 
 use common::{gpu, host, Gpu};
+use ferrotensor_autograd::no_grad;
 use ferrotensor_graph::lfm::{Lfm2LayerOp, Lfm2Model};
 use ferrotensor_graph::model_builder::{Lfm2ModelBuilder, LoRaConfig};
 use ferrotensor_graph::{FusedMode, Linear};
@@ -673,4 +674,35 @@ fn gpt2_fused_projections_refuse_no_rope_attention() {
         REFERENCE_TOL,
         "training forward vs transformers",
     );
+}
+
+/// GPT-2 has no RoPE and no gate projection, so `enable_fused_decode` builds
+/// no group and neither fold of the fused decode path (the residual add into
+/// the output projections, the KV cache write in the split kernel) can run:
+/// decoding without a gradient still matches transformers.
+#[test]
+#[ignore = "needs a GPU; skipped without FERROTENSOR_FAMILY_FIXTURES"]
+fn gpt2_decoding_takes_no_fused_decode_path() {
+    let Some(fixture) = Fixture::load(GPT2.name) else {
+        return;
+    };
+    let gpu = gpu();
+    let mut model = fixture.build(&gpu, None, false);
+    let groups = model.enable_fused_decode(&gpu.engine).expect("enable");
+    assert_eq!(groups, (0, 0), "GPT-2 has no fused decode group");
+
+    let ids = &fixture.case.ids;
+    let (_, expected) = fixture.expected("logits");
+    let decoded = no_grad(|| {
+        let mut cache = model.new_kv_cache(ids.len()).expect("all-attention model");
+        let prompt = 5;
+        let prefill = model.forward(&gpu.engine, &ids[..prompt], 0, Some(&mut cache), None);
+        let mut decoded = host(&gpu, &prefill);
+        for pos in prompt..ids.len() {
+            let step = model.forward(&gpu.engine, &ids[pos..=pos], pos, Some(&mut cache), None);
+            decoded.extend(host(&gpu, &step));
+        }
+        decoded
+    });
+    assert_close(&decoded, expected, REFERENCE_TOL, "GPT-2 cached decoding");
 }
