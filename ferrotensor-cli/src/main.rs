@@ -1389,8 +1389,8 @@ impl DecodeCache {
         keep
     }
 
-    /// Logits for `ids`, which follow the cached ids; their keys and values
-    /// join the cache.
+    /// Logits of the last of `ids`, which follow the cached ids; the keys and
+    /// values of all of `ids` join the cache. `ids` must not be empty.
     fn feed(
         &mut self,
         base: &Loaded,
@@ -1398,7 +1398,7 @@ impl DecodeCache {
         ids: &[u32],
     ) -> ferrotensor_autograd::Tensor {
         let pos = self.ids.len();
-        let logits = model.forward(&base.engine, ids, pos, Some(&mut self.kv), None);
+        let logits = model.forward_last_row(&base.engine, ids, pos, Some(&mut self.kv));
         self.ids.extend_from_slice(ids);
         logits
     }
@@ -1477,7 +1477,7 @@ async fn generate_tokens(
     });
     let logits = no_grad(|| match cache.as_deref_mut() {
         Some(c) => c.feed(base, model, &prompt.ids[cached_tokens..]),
-        None => model.forward(&base.engine, &tokens, 0, None, None),
+        None => last_row_logits(base, model, &tokens),
     });
     let mut next = sample_last_row(base, sampler, &logits.data).await?;
     let prefill = start.elapsed();
@@ -1501,7 +1501,7 @@ async fn generate_tokens(
         }
         let logits = no_grad(|| match cache.as_deref_mut() {
             Some(c) => c.feed(base, model, &[next]),
-            None => model.forward(&base.engine, &tokens, 0, None, None),
+            None => last_row_logits(base, model, &tokens),
         });
         next = sample_last_row(base, sampler, &logits.data).await?;
         decode_steps += 1;
@@ -1514,6 +1514,17 @@ async fn generate_tokens(
         decode_steps,
         decode: decode_start.elapsed(),
     })
+}
+
+/// Logits of the last of `tokens`, a whole pass without a KV cache, with the
+/// head run on that position alone. `tokens` must not be empty.
+fn last_row_logits(
+    base: &Loaded,
+    model: &Lfm2Model,
+    tokens: &[u32],
+) -> ferrotensor_autograd::Tensor {
+    let last = tokens.len().saturating_sub(1) as u32;
+    model.forward_head_rows(&base.engine, tokens, None, &[last])
 }
 
 /// The token `sampler` picks from the last row of `logits` `[.., vocab]`.
@@ -3148,6 +3159,216 @@ mod tests {
         );
         assert_eq!(nine.readbacks - one.readbacks, steps);
         assert_eq!(readback_bytes, 4);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Index of the largest value: the host reference for greedy decoding.
+    fn host_argmax(row: &[f32]) -> u32 {
+        let best = row.iter().enumerate().max_by(|a, b| a.1.total_cmp(b.1));
+        best.map_or(0, |(index, _)| index as u32)
+    }
+
+    /// Prefill with the head on the last row only, then single-token steps:
+    /// every returned row equals the last row of the full forward over the
+    /// same ids, and the greedy token (host argmax, and the GPU argmax of
+    /// `sample_last_row`) is the host argmax of that full row.
+    #[test]
+    #[ignore = "needs a GPU"]
+    fn cached_steps_give_the_last_row_of_the_full_forward() {
+        let dir = std::env::temp_dir().join(format!("ferrotensor-lastrow-{}", std::process::id()));
+        let base = tiny_base(&dir);
+        let model = build_model(&base, None, false).unwrap();
+        let vocab = base.config.vocab_size;
+        let host = |t: &ferrotensor_autograd::Tensor| {
+            pollster::block_on(t.data.to_vec(&base.ctx)).expect("GPU readback")
+        };
+        let steps = 9;
+        let mut cache = DecodeCache::new(&model, INPUT.len() + steps).unwrap();
+        assert_eq!(cache.reuse(&base, &INPUT, INPUT.len() + steps), 0);
+        let mut sampler = Sampler::new(0.0, 0, 1.0, None);
+        let mut tokens = INPUT.to_vec();
+        let mut fed = INPUT.to_vec();
+        for step in 0..steps {
+            let cached = no_grad(|| cache.feed(&base, &model, &fed));
+            let cached_row = host(&cached);
+            assert_eq!(cached_row.len(), vocab, "step {step}: one row of logits");
+            let full = host(&no_grad(|| {
+                model.forward(&base.engine, &tokens, 0, None, None)
+            }));
+            let full_row = &full[full.len() - vocab..];
+            for (i, (a, b)) in cached_row.iter().zip(full_row).enumerate() {
+                assert!((a - b).abs() <= 1e-3, "step {step}, logit {i}: {a} vs {b}");
+            }
+            let expected = host_argmax(full_row);
+            assert_eq!(host_argmax(&cached_row), expected, "step {step}");
+            let picked =
+                pollster::block_on(sample_last_row(&base, &mut sampler, &cached.data)).unwrap();
+            assert_eq!(picked, expected, "step {step}: GPU argmax");
+            tokens.push(expected);
+            fed = vec![expected];
+        }
+        assert_eq!(cache.ids.len(), INPUT.len() + steps - 1);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// The pass without a cache runs the head on the last row too, and
+    /// decodes the same text as the pass with one.
+    #[test]
+    #[ignore = "needs a GPU"]
+    fn decoding_without_a_cache_matches_decoding_with_one() {
+        let dir = std::env::temp_dir().join(format!("ferrotensor-nocache-{}", std::process::id()));
+        let base = tiny_base(&dir);
+        let model = build_model(&base, None, false).unwrap();
+        let vocab = base.config.vocab_size;
+        let host = |t: &ferrotensor_autograd::Tensor| {
+            pollster::block_on(t.data.to_vec(&base.ctx)).expect("GPU readback")
+        };
+        let single = host(&no_grad(|| last_row_logits(&base, &model, &INPUT)));
+        let full = host(&no_grad(|| {
+            model.forward(&base.engine, &INPUT, 0, None, None)
+        }));
+        assert_eq!(single.len(), vocab);
+        for (i, (a, b)) in single.iter().zip(&full[full.len() - vocab..]).enumerate() {
+            assert!((a - b).abs() <= 1e-3, "logit {i}: {a} vs {b}");
+        }
+        let prompt = Prompt {
+            ids: INPUT.to_vec(),
+            stop: Vec::new(),
+        };
+        let max_new = 9;
+        let run = |cached: bool| {
+            let mut sampler = Sampler::new(0.0, 0, 1.0, None);
+            let mut cache = DecodeCache::new(&model, INPUT.len() + max_new).filter(|_| cached);
+            assert_eq!(cache.is_some(), cached);
+            let mut text = String::new();
+            let decoded = pollster::block_on(generate_tokens(
+                &base,
+                &model,
+                &prompt,
+                max_new,
+                &mut sampler,
+                cache.as_mut(),
+                |delta| text.push_str(delta),
+            ))
+            .unwrap();
+            (text, decoded.new_tokens)
+        };
+        let (with_cache, without_cache) = (run(true), run(false));
+        assert_eq!(with_cache.1, max_new);
+        assert_eq!(with_cache, without_cache);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// `reuse` always leaves the last prompt token to run, so `feed` never
+    /// gets an empty slice: an identical prompt, a prompt that is a prefix of
+    /// the cached ids, a one-token prompt and an empty one.
+    #[test]
+    #[ignore = "needs a GPU"]
+    fn reuse_never_caches_the_whole_prompt() {
+        let dir = std::env::temp_dir().join(format!("ferrotensor-reuse-{}", std::process::id()));
+        let base = tiny_base(&dir);
+        let model = build_model(&base, None, false).unwrap();
+        let prompt = Prompt {
+            ids: INPUT.to_vec(),
+            stop: Vec::new(),
+        };
+        let max_new = 2;
+        let mut cache = DecodeCache::new(&model, 16).unwrap();
+        let run = |cache: &mut DecodeCache, prompt: &Prompt| {
+            let mut sampler = Sampler::new(0.0, 0, 1.0, None);
+            let mut text = String::new();
+            let decoded = pollster::block_on(generate_tokens(
+                &base,
+                &model,
+                prompt,
+                max_new,
+                &mut sampler,
+                Some(cache),
+                |delta| text.push_str(delta),
+            ))
+            .unwrap();
+            (decoded.cached_tokens, text)
+        };
+        let (first_cached, first_text) = run(&mut cache, &prompt);
+        assert_eq!(first_cached, 0);
+        // The cache now holds the prompt and one generated token; the same
+        // prompt again reuses all but its last token and decodes the same.
+        let (again_cached, again_text) = run(&mut cache, &prompt);
+        assert_eq!(again_cached, INPUT.len() - 1);
+        assert_eq!(again_text, first_text);
+
+        let total = INPUT.len() + max_new;
+        assert_eq!(cache.reuse(&base, &INPUT, total), INPUT.len() - 1);
+        assert_eq!(cache.reuse(&base, &INPUT[..3], total), 2);
+        assert_eq!(cache.reuse(&base, &INPUT[..1], total), 0);
+        assert_eq!(cache.reuse(&base, &[], total), 0);
+        cache.feed(&base, &model, &INPUT);
+        assert_eq!(cache.reuse(&base, &INPUT, total), INPUT.len() - 1);
+
+        let empty = Prompt {
+            ids: Vec::new(),
+            stop: Vec::new(),
+        };
+        let mut sampler = Sampler::new(0.0, 0, 1.0, None);
+        let refused = pollster::block_on(generate_tokens(
+            &base,
+            &model,
+            &empty,
+            max_new,
+            &mut sampler,
+            Some(&mut cache),
+            |_| {},
+        ));
+        assert!(refused.is_err(), "an empty prompt must be refused");
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A cached prefill of 64 ids under `no_grad`: with the head on the last
+    /// row, the logits that stay alive are one row `[1, vocab]` instead of 64
+    /// rows `[1, 64, vocab]`, and the peak of live GPU bytes is lower by at
+    /// least 8 rows of logits.
+    #[test]
+    #[ignore = "needs a GPU"]
+    fn the_last_row_head_lowers_the_prefill_memory() {
+        let dir = std::env::temp_dir().join(format!("ferrotensor-prefill-{}", std::process::id()));
+        let base = tiny_base(&dir);
+        let model = build_model(&base, None, false).unwrap();
+        let ids: Vec<u32> = (0..64).map(|i| (i * 7 + 3) % 250).collect();
+        let row = 4 * base.config.vocab_size as u64;
+        let memory = base.ctx.memory();
+        let measure = |last_row_only: bool| {
+            let mut cache = DecodeCache::new(&model, ids.len()).unwrap();
+            let before = memory.live_bytes();
+            memory.reset_peak();
+            let logits = no_grad(|| {
+                if last_row_only {
+                    cache.feed(&base, &model, &ids)
+                } else {
+                    model.forward(&base.engine, &ids, 0, Some(&mut cache.kv), None)
+                }
+            });
+            let live = memory.live_bytes().saturating_sub(before);
+            let peak = memory.peak_live_bytes().saturating_sub(before);
+            drop(logits);
+            (live, peak)
+        };
+        // One pass of each first, so buffers made once (and the pool) are in
+        // place on both sides.
+        measure(false);
+        measure(true);
+        let (full_live, full_peak) = measure(false);
+        let (last_live, last_peak) = measure(true);
+        eprintln!(
+            "prefill of 64 ids: live after {full_live} B full, {last_live} B last row; \
+             peak {full_peak} B full, {last_peak} B last row"
+        );
+        assert!(full_live >= 64 * row, "the full pass keeps 64 rows");
+        assert!(last_live <= 4 * row, "the last-row pass keeps one row");
+        assert!(
+            last_peak + 8 * row <= full_peak,
+            "peak {last_peak} B is not 8 rows ({} B) below {full_peak} B",
+            8 * row
+        );
         fs::remove_dir_all(&dir).unwrap();
     }
 }
