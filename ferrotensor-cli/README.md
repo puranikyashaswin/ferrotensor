@@ -518,7 +518,9 @@ fewer (`out<1M`) or at least (`out>=1M`) 2^20 output elements;
 has at most 64 rows (`m<=64`) or, with f32 `b`, at most 64 columns
 (`n<=64`, such as LoRA `x @ A`). A one-row product `a@b` runs as `matvec`,
 `matvec_h` or `matvec_q4` instead, one-query attention as
-`flash_attention_decode`, and greedy picks as `argmax_rows`; in
+`flash_attention_decode_split` (with `flash_attention_decode_reduce` after it
+when the keys fill more than one chunk), or as `flash_attention_decode` for
+the shapes the split kernels refuse, and greedy picks as `argmax_rows`; in
 `generate --profile` these make up most of the decode table.
 
 `generate --profile` prints the same table for the prefill (one pass over

@@ -12,6 +12,7 @@ use wgpu::{util::DeviceExt, Buffer};
 mod attention;
 mod coop;
 mod decode_matvec;
+mod decode_split;
 mod elementwise;
 mod flash_coop;
 mod lora_group;
@@ -441,6 +442,9 @@ pub struct ComputeEngine {
     split_target: u32,
     /// The decode matvec kernels, compiled the first time a variant runs.
     decode_matvec: decode_matvec::DecodeMatvec,
+    /// The split decode attention kernels, compiled the first time a decode
+    /// call routes to them; `None` inside when the device refused them.
+    decode_split: std::sync::OnceLock<Option<decode_split::SplitKernels>>,
     /// Cooperative-matrix matmul kernels, when the device has them.
     coop: Option<coop::Coop>,
     /// Skinny matmul kernels, compiled the first time a tile and layout run.
@@ -556,6 +560,7 @@ impl ComputeEngine {
                 .min(limits.max_compute_workgroup_size_x),
             split_target: small_m::split_target(ctx.adapter.get_info().device_type),
             decode_matvec: decode_matvec::DecodeMatvec::new(ctx),
+            decode_split: std::sync::OnceLock::new(),
             coop: coop::Coop::new(
                 ctx,
                 small_m::split_target(ctx.adapter.get_info().device_type),

@@ -531,9 +531,14 @@ fn generate_profile_times_the_prefill_and_each_decode_token() {
         let prefill_names = names(&prefill);
         assert!(has(&prefill_names, "flash_attention_v2_metal"), "{prefill}");
         assert!(has(&prefill_names, "argmax_rows"), "{prefill}");
-        assert!(!has(&prefill_names, "flash_attention_decode"), "{prefill}");
+        assert!(
+            !prefill_names
+                .iter()
+                .any(|n| n.starts_with("flash_attention_decode")),
+            "{prefill}"
+        );
         // Each decode token is one row: matrix-vector products and the
-        // one-query attention kernel, each under its own name.
+        // one-query attention kernels, each under its own name.
         if decode_tokens > 0 {
             let decode_names = names(&decode);
             // f16 base weights by default: matvec_h.
@@ -541,9 +546,20 @@ fn generate_profile_times_the_prefill_and_each_decode_token() {
                 decode_names.iter().any(|n| n.starts_with("matvec")),
                 "{decode}"
             );
-            for name in ["flash_attention_decode", "argmax_rows"] {
-                assert!(has(&decode_names, name), "{name}: {decode}");
-            }
+            // The tiny model (head size 8, two query heads per KV head, f32
+            // cache) is a shape the split kernels take, and a prompt this
+            // short fits one chunk, so there is no reduce pass. The earlier
+            // one-query kernel must not run.
+            assert!(
+                has(&decode_names, "flash_attention_decode_split"),
+                "{decode}"
+            );
+            assert!(!has(&decode_names, "flash_attention_decode"), "{decode}");
+            assert!(
+                !has(&decode_names, "flash_attention_decode_reduce"),
+                "{decode}"
+            );
+            assert!(has(&decode_names, "argmax_rows"), "{decode}");
             assert!(!has(&decode_names, "flash_attention_v2_metal"), "{decode}");
         }
     }

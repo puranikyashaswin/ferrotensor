@@ -1,5 +1,6 @@
 //! Rotary embeddings and fused (flash) attention.
 
+use super::decode_split::DecodeShape;
 use super::flash_coop::{Rope, Shape};
 use super::{dummy_storage, grid, groups64, uniform, Arg, ComputeEngine, Params, Scratch};
 use crate::{DType, UnifiedTensor, WgpuContext};
@@ -451,6 +452,30 @@ impl ComputeEngine {
                 self.attention_forward(ctx, &q_rot, &k_rot, v, out, stats, opts, mask, None);
                 return;
             }
+        }
+        // One query against a cache, with no mask, dropout, stats or rotation,
+        // runs split over the keys when the split kernels can take it; the
+        // kernels below stay for everything else.
+        if dims.seq_q == 1
+            && stats.is_none()
+            && mask.is_none()
+            && rope.is_none()
+            && opts.dropout_prob <= 0.0
+            && self.flash_decode_split(
+                ctx,
+                DecodeShape {
+                    batch: dims.batch,
+                    heads: dims.heads,
+                    kv_heads: dims.kv_heads,
+                    head_dim: dims.head_dim,
+                    seq_k: dims.seq_k,
+                },
+                [q, k, v, out],
+                opts,
+                None,
+            )
+        {
+            return;
         }
         let params = dims.params(ctx, opts, mask, (stats.is_some(), rope.is_some()));
         let dummy;
