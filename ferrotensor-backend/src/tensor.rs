@@ -742,7 +742,10 @@ impl PendingReadback {
     /// As [`UnifiedTensor::to_vec`].
     pub fn finish(self, context: &WgpuContext) -> Result<Vec<f32>, ReadbackError> {
         let start = Instant::now();
-        context.poll_until(|| self.state.load(Ordering::Acquire) != 0);
+        // Not `poll_until`: work recorded after the copy may still be
+        // running, and `poll_until` would mark it finished for the memory
+        // tracker and let the pool free buffers it still reads.
+        context.poll_until_done(|| self.state.load(Ordering::Acquire) != 0);
         if self.state.load(Ordering::Acquire) == MAP_FAILED {
             return Err(ReadbackError::Map(wgpu::BufferAsyncError));
         }

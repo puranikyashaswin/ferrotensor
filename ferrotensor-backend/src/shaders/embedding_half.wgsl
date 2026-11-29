@@ -4,7 +4,8 @@
 // embedding_gather_f16 is embedding_gather of kernels.wgsl for a table kept as
 // f16: two values per 32-bit word, the first in the low half, like
 // UnifiedTensor::from_f32_as_f16. The unpack is exact, so every value equals
-// the one the host lookup reads from the widened copy of the table.
+// the one the host lookup reads from the host copy, which holds the table
+// rounded to f16 (see load_embeddings in model_builder.rs).
 //
 // emb_out[p * hidden + c] = table[emb_ids[p] * hidden + c], and zero for an id
 // outside the table. The ids are `u32`s, such as the output of argmax_rows.

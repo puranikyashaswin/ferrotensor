@@ -369,14 +369,27 @@ impl<'a> Lfm2ModelBuilder<'a> {
     /// A frozen table is looked up from that host copy only, so its GPU copy
     /// is stored at the linear weight type ([`linear_dtype`](Self::linear_dtype)):
     /// half the memory with f16 weights. A table that trains stays f32.
+    /// With an f16 GPU table the host copy holds the values rounded to f16,
+    /// the ones the GPU table holds, so the lookup on the host and the gather
+    /// on the GPU read the same numbers (as `transformers` does in float16).
     #[allow(clippy::type_complexity)]
     fn load_embeddings(&self, name: &str) -> Result<(Tensor, Option<(Vec<f32>, Vec<usize>)>)> {
         if self.has(&format!("{name}.scales"))? {
             return Ok((self.load_tensor(name)?, None));
         }
         let (data, shape) = self.read(&format!("{name}.weight"))?;
+        let mut data = data;
         let table = match self.linear_dtype() {
-            DType::FP16 => UnifiedTensor::from_f32_as_f16(&self.ctx, &data, &shape),
+            DType::FP16 => {
+                let table = UnifiedTensor::from_f32_as_f16(&self.ctx, &data, &shape);
+                // The rounding of `from_f32_as_f16`, so the host copy is the
+                // widened GPU table. A tied head made from it later rounds to
+                // the same f16 values, since rounding twice changes nothing.
+                for value in &mut data {
+                    *value = half::f16::from_f32(*value).to_f32();
+                }
+                table
+            }
             _ => UnifiedTensor::new(&self.ctx, &data, &shape),
         };
         Ok((self.wrap(table), Some((data, shape))))

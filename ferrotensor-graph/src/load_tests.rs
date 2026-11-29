@@ -358,7 +358,7 @@ fn host_embeddings_come_from_the_checkpoint_and_match_the_gpu_table() {
         let dir = TempDir::new("embed-host");
         write_checkpoint(&dir.0, dtype, true);
         for f16 in [false, true] {
-            let (model, _weights) = build(&gpu, &dir.0, f16);
+            let (model, weights) = build(&gpu, &dir.0, f16);
             // Filled by the builder, so the first forward pass finds it and
             // does not read the table back from the GPU.
             let host = model
@@ -368,7 +368,16 @@ fn host_embeddings_come_from_the_checkpoint_and_match_the_gpu_table() {
             let gpu_table = gpu_bytes(&gpu.ctx, &model.embed_tokens.data);
             let what = format!("embed_host ({dtype:?}, f16 weights {f16})");
             if f16 {
+                // The host copy is the f16 upload, widened: the lookup on the
+                // host and the gather on the GPU read the same numbers.
+                let widened = pollster::block_on(model.embed_tokens.data.to_vec_widened(&gpu.ctx))
+                    .expect("GPU readback");
+                assert_values_eq(&what, &host, &widened);
                 assert_bytes_eq(&what, &gpu_table, &f16_upload_bytes(&host));
+                let (table, _) = weights
+                    .read_f32_tensor("model.embed_tokens.weight")
+                    .expect("read");
+                assert_values_eq(&what, &host, &through_f16(&table));
             } else {
                 assert_bytes_eq(&what, &host_bytes, &gpu_table);
             }
@@ -424,7 +433,9 @@ fn a_frozen_f16_table_becomes_f32_when_it_trains() {
         assert!(model.embed_tokens.requires_grad, "{case}");
         assert_eq!(model.embed_tokens.data.dtype, DType::FP32, "{case}");
         assert_eq!(model.embed_tokens.data.shape, vec![VOCAB, HIDDEN], "{case}");
-        // The host copy of the checkpoint, bit for bit.
+        // The host copy of the f16 table, which is the checkpoint rounded to
+        // f16: the model keeps the function it computed while frozen.
+        let table = through_f16(&table);
         let table_bytes: Vec<u8> = table.iter().flat_map(|v| v.to_ne_bytes()).collect();
         let gpu_table = gpu_bytes(&gpu.ctx, &model.embed_tokens.data);
         assert_bytes_eq(&format!("embed_tokens ({case})"), &gpu_table, &table_bytes);
@@ -578,7 +589,6 @@ fn q4_load_keeps_the_tied_head_and_host_table_unquantised_without_the_file() {
     drop(weights);
     std::fs::remove_file(dir.0.join("model.safetensors")).expect("delete weights");
 
-    let table_bytes: Vec<u8> = table.iter().flat_map(|v| v.to_ne_bytes()).collect();
     // The table is never 4-bit; with f16 weights it is stored as f16.
     assert_eq!(model.embed_tokens.data.dtype, DType::FP16);
     let gpu_table = gpu_bytes(&gpu.ctx, &model.embed_tokens.data);
@@ -586,8 +596,8 @@ fn q4_load_keeps_the_tied_head_and_host_table_unquantised_without_the_file() {
     let host = model
         .host_embeddings()
         .expect("the builder fills the host table");
-    let host_bytes: Vec<u8> = host.iter().flat_map(|v| v.to_ne_bytes()).collect();
-    assert_bytes_eq("embed_host (q4)", &host_bytes, &table_bytes);
+    // The f16 table, widened.
+    assert_values_eq("embed_host (q4)", &host, &through_f16(&table));
 
     // The tied head follows the f16 setting, never 4-bit.
     assert_eq!(model.lm_head.weight.data.dtype, DType::FP16);

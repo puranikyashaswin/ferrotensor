@@ -3521,7 +3521,8 @@ mod tests {
         let mut out = Vec::new();
         for layer in &cache.kv.layers {
             for tensor in [&layer.key, &layer.value] {
-                let all = pollster::block_on(tensor.to_vec(&base.ctx)).expect("GPU readback");
+                let all =
+                    pollster::block_on(tensor.to_vec_widened(&base.ctx)).expect("GPU readback");
                 out.push(all[..rows * tensor.shape[2]].to_vec());
             }
         }
@@ -3539,10 +3540,11 @@ mod tests {
         let count = 24;
         let reference = full_forward_greedy(base, &model, &INPUT, count);
         // A stop token that first appears late in the reference run.
-        let mid = (0..count)
+        let mid = (1..count - 1)
             .filter(|&i| !reference[..i].contains(&reference[i]))
             .max()
             .unwrap_or(0);
+        let mut saw_dropped_step = false;
         eprintln!("mid-run stop token {} at step {mid}", reference[mid]);
         let cases = [
             (Vec::new(), count),
@@ -3572,9 +3574,41 @@ mod tests {
                 "{label}: read-first loop"
             );
 
+            let before = base.ctx.gpu_counters();
             let (plain_text, plain) = greedy_run(base, &model, &prompt, max_new, None);
+            let plain_counted = base.ctx.gpu_counters().since(&before);
             let mut cache = DecodeCache::new(base, &model, capacity, KvCacheDtype::F32).unwrap();
+            let before = base.ctx.gpu_counters();
             let (text, decoded) = greedy_run(base, &model, &prompt, max_new, Some(&mut cache));
+            let counted = base.ctx.gpu_counters().since(&before);
+            // Readbacks of the loop that reads each id first: one for the
+            // prompt and one per step. The new loop starts one readback per
+            // step it records, and a step is recorded before the id of the
+            // step before it is read, so after the last id is read (the stop
+            // token, read in turn `i` of `i` generated tokens) the step that
+            // would pick the token after it has been recorded too: `i + 1`
+            // steps for `i` read ids, while a step is recorded only if a
+            // token can still follow it (`i + 1 < max_new`). That step is the
+            // dropped one, and with it the new loop has one readback more
+            // than the old one. With no stop token, or a stop token that is
+            // the first pick or the last token that fits, nothing is dropped.
+            let dropped = usize::from(expected >= 1 && expected + 1 < max_new);
+            saw_dropped_step |= dropped == 1;
+            assert_eq!(
+                plain_counted.readbacks,
+                plain.decode_steps as u64 + 1,
+                "{label}: readbacks of the read-first loop"
+            );
+            assert_eq!(
+                counted.readbacks,
+                (decoded.decode_steps + 1 + dropped) as u64,
+                "{label}: readbacks of the loop that reads a step behind"
+            );
+            assert_eq!(
+                counted.readback_bytes,
+                4 * counted.readbacks,
+                "{label}: only ids"
+            );
             assert_eq!(decoded.new_tokens, expected, "{label}");
             assert_eq!(decoded.new_tokens, plain.new_tokens, "{label}");
             assert_eq!(text, plain_text, "{label}: streamed text");
@@ -3619,6 +3653,58 @@ mod tests {
                 cached_rows(base, &cache, cache.ids.len()),
                 cached_rows(base, &old, old.ids.len()),
                 "{label}: keys and values after the second turn"
+            );
+        }
+        if mid >= 1 {
+            assert!(
+                saw_dropped_step,
+                "the mid-run stop token must drop a recorded step"
+            );
+        }
+        check_f16_cache(base, &model);
+    }
+
+    /// The default f16 KV cache, where the device keeps it: the loop that
+    /// reads a step behind and the loop that reads each id first run the same
+    /// kernels over it, so tokens, ids, keys and values are equal, for a run
+    /// to `max_new` and for a stop token in the middle.
+    fn check_f16_cache(base: &Loaded, model: &Lfm2Model) {
+        let max_new = 24;
+        let capacity = INPUT.len() + max_new;
+        let new_cache = || DecodeCache::new(base, model, capacity, KvCacheDtype::F16).unwrap();
+        if new_cache().kv.layers[0].key.dtype != DType::FP16 {
+            eprintln!("skipped: this device keeps the KV cache in f32");
+            return;
+        }
+        let free = Prompt {
+            ids: INPUT.to_vec(),
+            stop: Vec::new(),
+        };
+        let (tokens, _) = read_first_decode(base, model, &free, max_new, &mut new_cache());
+        let mid = (1..tokens.len() - 1)
+            .filter(|&i| !tokens[..i].contains(&tokens[i]))
+            .max()
+            .unwrap_or(0);
+        for stop in [Vec::new(), vec![tokens[mid]]] {
+            let label = format!("f16 cache, stop {stop:?}");
+            let prompt = Prompt {
+                ids: INPUT.to_vec(),
+                stop: stop.clone(),
+            };
+            let mut old = new_cache();
+            let (old_tokens, old_steps) =
+                read_first_decode(base, model, &prompt, max_new, &mut old);
+            let mut cache = new_cache();
+            let (_, decoded) = greedy_run(base, model, &prompt, max_new, Some(&mut cache));
+            let expected = if stop.is_empty() { max_new } else { mid };
+            assert_eq!(old_tokens.len(), expected, "{label}");
+            assert_eq!(decoded.new_tokens, expected, "{label}");
+            assert_eq!(decoded.decode_steps, old_steps, "{label}");
+            assert_eq!(cache.ids, old.ids, "{label}: ids");
+            assert_eq!(
+                cached_rows(base, &cache, cache.ids.len()),
+                cached_rows(base, &old, old.ids.len()),
+                "{label}: keys and values"
             );
         }
     }

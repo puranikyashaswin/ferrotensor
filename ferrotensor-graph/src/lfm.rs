@@ -312,8 +312,10 @@ pub struct Lfm2Model {
     /// Projection to vocabulary logits.
     pub lm_head: Linear,
     /// Host copy of `embed_tokens` for the embedding lookup, which runs on
-    /// the CPU: given by the model builder from the checkpoint, or else read
-    /// back from the GPU once on first use. Unused while the table trains.
+    /// the CPU: given by the model builder from the checkpoint (rounded to f16
+    /// when the GPU table is f16), or else read back from the GPU once on
+    /// first use. It equals the GPU table, widened. Unused while the table
+    /// trains.
     embed_host: RefCell<Option<Vec<f32>>>,
     /// Naming family of [`named_params`](Self::named_params).
     architecture: Architecture,

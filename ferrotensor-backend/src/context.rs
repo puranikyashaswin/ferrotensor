@@ -515,7 +515,9 @@ impl WgpuContext {
 
     /// Polls the device until `done` returns true, counting the time as GPU
     /// wait; see [`poll_until`](Self::poll_until) for why it never blocks.
-    fn poll_until_done(&self, done: impl Fn() -> bool) {
+    /// Unlike `poll_until` it does not treat all submitted work as finished,
+    /// so it is the wait for a result while later work is still queued.
+    pub(crate) fn poll_until_done(&self, done: impl Fn() -> bool) {
         let start = Instant::now();
         let mut polls = 0u32;
         loop {
