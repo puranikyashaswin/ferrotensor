@@ -115,6 +115,21 @@ pub(super) fn tile_source() -> Result<String, String> {
 // than 4 passes of the slices (see `split_count`). The target is the one of
 // the f16 decode matvec. It is not tuned for this kernel.
 pub(super) fn auto_split(k: u32, n: u32, target: u32) -> Option<(u32, u32)> {
+    if AUTO_SPLIT {
+        fill_split(k, n, target)
+    } else {
+        None
+    }
+}
+
+/// Off: the f16 split decode matvec ran slower than its single pass in every
+/// decode cell of an NVIDIA A10G run (29 Nov 2026), and this kernel's split
+/// is unmeasured, so the router keeps the single pass until a run shows a win.
+/// The forced path still runs the split.
+const AUTO_SPLIT: bool = false;
+
+/// The fill heuristic behind [`auto_split`], kept for a later tuning run.
+fn fill_split(k: u32, n: u32, target: u32) -> Option<(u32, u32)> {
     let kp = k.next_multiple_of(BLOCK as u32);
     let wanted = split_count(n.div_ceil(COLS), kp, SPLIT_STEP, target);
     let (splits, per) = split_k(kp, SPLIT_STEP, wanted.clamp(1, MAX_SPLITS));
@@ -437,7 +452,7 @@ impl ComputeEngine {
 #[cfg(test)]
 #[allow(clippy::panic)]
 mod tests {
-    use super::{auto_split, matvec_source, tile_source, MAX_SPLITS, SPLIT_STEP};
+    use super::{auto_split, fill_split, matvec_source, tile_source, MAX_SPLITS, SPLIT_STEP};
     use crate::engine::immediate_params;
 
     fn validate(src: &str, what: &str, immediates: bool) {
@@ -489,18 +504,18 @@ mod tests {
     }
 
     #[test]
-    fn auto_split_follows_the_grid_and_keeps_whole_steps() {
+    fn fill_split_follows_the_grid_and_keeps_whole_steps() {
         // A grid at or above the target keeps the single pass: N = 5120 is
         // 160 groups of 32 columns, N = 8192 is 256.
-        assert_eq!(auto_split(2048, 5120, 160), None);
-        assert_eq!(auto_split(2048, 8192, 160), None);
+        assert_eq!(fill_split(2048, 5120, 160), None);
+        assert_eq!(fill_split(2048, 8192, 160), None);
         // N = 2048 is 64 groups, under the target: K = 2048 is 8 steps of 256,
         // and at least 4 steps per split allows 2 splits of 1024.
-        assert_eq!(auto_split(2048, 2048, 160), Some((2, 1024)));
+        assert_eq!(fill_split(2048, 2048, 160), Some((2, 1024)));
         // K = 576 is below four passes: no split however narrow N is.
-        assert_eq!(auto_split(576, 128, 160), None);
+        assert_eq!(fill_split(576, 128, 160), None);
         // Narrow N and a long K split until the grid reaches the target.
-        let Some((splits, per)) = auto_split(8192, 128, 160) else {
+        let Some((splits, per)) = fill_split(8192, 128, 160) else {
             panic!("a narrow N with a long K must split");
         };
         assert!(splits > 1 && splits <= MAX_SPLITS);
@@ -512,7 +527,16 @@ mod tests {
         );
         // A CPU adapter's target of 8: a grid of 8 groups keeps the single
         // pass, a grid of 4 splits in 2 (32 steps of 256, 16 per split).
-        assert_eq!(auto_split(8192, 256, 8), None);
-        assert_eq!(auto_split(8192, 128, 8), Some((2, 4096)));
+        assert_eq!(fill_split(8192, 256, 8), None);
+        assert_eq!(fill_split(8192, 128, 8), Some((2, 4096)));
+    }
+
+    #[test]
+    fn the_router_never_splits_by_itself() {
+        for (k, n) in [(2048, 2048), (8192, 128), (8192, 2048), (576, 576)] {
+            for target in [8, 48, 160] {
+                assert_eq!(auto_split(k, n, target), None, "{k} x {n} at {target}");
+            }
+        }
     }
 }
