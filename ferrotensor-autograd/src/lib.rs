@@ -363,6 +363,58 @@ impl AutogradNode for MatMulNode {
     }
 }
 
+/// Backward node of [`Tensor::matmul_half`]: `y = x @ half(w)` where `w` is an
+/// f32 master weight and `half` its f16 copy.
+pub struct MatMulHalfNode {
+    /// Input `[M, K]`.
+    pub x: Tensor,
+    /// The f32 master weight `[K, N]`, which receives the weight gradient.
+    pub w: Tensor,
+    /// The f16 copy of `w` that forward and the input gradient read.
+    pub half: UnifiedTensor,
+}
+impl AutogradNode for MatMulHalfNode {
+    fn inputs(&self) -> Vec<Tensor> {
+        vec![self.x.clone(), self.w.clone()]
+    }
+    /// Gradients for each of [`inputs`](AutogradNode::inputs), in order.
+    fn backward(&self, grad: &UnifiedTensor, engine: &ComputeEngine) -> Vec<UnifiedTensor> {
+        // Inputs that need no gradient get a placeholder that backward
+        // never reads, as in MatMulNode.
+        let grad_x = if self.x.requires_grad {
+            let g = UnifiedTensor::empty(&self.x.ctx, &self.x.data.shape);
+            engine.matmul_bt_f16b(&self.x.ctx, grad, &self.half, &g);
+            g
+        } else {
+            UnifiedTensor::empty(&self.x.ctx, &[1])
+        };
+        let grad_w = if self.w.requires_grad {
+            let g = UnifiedTensor::empty(&self.w.ctx, &self.w.data.shape);
+            engine.matmul_at(&self.x.ctx, &self.x.data, grad, &g);
+            g
+        } else {
+            UnifiedTensor::empty(&self.w.ctx, &[1])
+        };
+        vec![grad_x, grad_w]
+    }
+    /// The same gradients as [`backward`](AutogradNode::backward), each
+    /// added into its input's slot by the matmul that computes it.
+    fn backward_accumulate(&self, grad: &UnifiedTensor, engine: &ComputeEngine) -> bool {
+        let ctx = &self.x.ctx;
+        if self.x.requires_grad {
+            self.x.accumulate_grad_with(engine, |out, ep| {
+                engine.matmul_bt_into(ctx, grad, &self.half, out, ep);
+            });
+        }
+        if self.w.requires_grad {
+            self.w.accumulate_grad_with(engine, |out, ep| {
+                engine.matmul_at_into(ctx, &self.x.data, grad, out, ep);
+            });
+        }
+        true
+    }
+}
+
 /// Backward node of [`Tensor::lora_matmul`]: `y = x @ w + scale * (x @ a) @ b`.
 pub struct LoraMatMulNode {
     /// Input `[M, K]`.
@@ -1363,6 +1415,37 @@ impl Tensor {
         let node = Arc::new(MatMulNode {
             a: a.clone(),
             b: b.clone(),
+        });
+        Tensor::with_creator(a.ctx.clone(), out_data, node)
+    }
+    /// Matrix product of `[M, K]` and `[K, N]` that reads the f16 copy `half`
+    /// of the f32 master weight `w`, and sends the weight gradient to `w`.
+    ///
+    /// The products and sums are f32, as in [`matmul`](Self::matmul) with an
+    /// f16 right operand. Only the values of the weight are rounded to f16,
+    /// in forward and in the input gradient; the weight gradient is an f32
+    /// product of the f32 input and the output gradient.
+    ///
+    /// # Panics
+    ///
+    /// If `half` is not f16 or does not have the shape of `w`.
+    pub fn matmul_half(
+        a: &Tensor,
+        w: &Tensor,
+        half: &UnifiedTensor,
+        engine: &ComputeEngine,
+    ) -> Tensor {
+        assert_eq!(
+            half.shape, w.data.shape,
+            "matmul_half: the f16 copy must have the shape of the weight"
+        );
+        let out_shape = vec![a.data.shape[0], w.data.shape[1]];
+        let out_data = UnifiedTensor::empty(&a.ctx, &out_shape);
+        engine.matmul_f16b(&a.ctx, &a.data, half, &out_data);
+        let node = Arc::new(MatMulHalfNode {
+            x: a.clone(),
+            w: w.clone(),
+            half: half.clone(),
         });
         Tensor::with_creator(a.ctx.clone(), out_data, node)
     }

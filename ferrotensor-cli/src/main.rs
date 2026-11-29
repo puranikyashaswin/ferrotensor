@@ -401,6 +401,10 @@ struct TrainArgs {
     /// The optimizer; `pretrain` sets it, every other command uses AdamW.
     #[arg(skip)]
     optimizer: pretrain::OptimizerKind,
+    /// The number format of the matmuls; `pretrain` sets it, every other
+    /// command trains in f32.
+    #[arg(skip)]
+    precision: pretrain::Precision,
     /// LoRA rank.
     #[arg(long, default_value_t = 8)]
     lora_rank: usize,
@@ -898,6 +902,10 @@ fn restore_checkpoint(
     // A fused projection reads an f16 copy of each LoRA `A`.
     model
         .refresh_lora_mirrors(&base.engine)
+        .map_err(|e| format!("{}: {e}", path.display()))?;
+    // Under `--precision f16-mixed` the weights just loaded need new f16 copies.
+    model
+        .refresh_half_weights(&base.engine)
         .map_err(|e| format!("{}: {e}", path.display()))?;
     Ok(restored)
 }
@@ -1676,6 +1684,10 @@ struct TrainSummary {
     /// cooperative matrices.
     #[serde(skip_serializing_if = "Option::is_none")]
     loss_scaler: Option<LossScalerRecord>,
+    /// Weights that kept an f16 copy under `--precision f16-mixed`; left out
+    /// in f32.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    f16_tensors: Option<usize>,
     /// What the matmul autotuner did; left out unless `FERROTENSOR_AUTOTUNE`
     /// turned it on for this run.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1851,6 +1863,22 @@ async fn train(mut args: TrainArgs) -> Result<TrainSummary> {
     if args.checkpoint_blocks {
         eprintln!("block checkpointing: on");
     }
+    let mixed = args.precision == pretrain::Precision::F16Mixed;
+    let mut f16_tensors = None;
+    if mixed {
+        // The f32 weights stay the masters: the optimizer, the checkpoints
+        // and the gradients are f32, and only the matmuls read the copies.
+        let made = model.enable_half_weights(&base.engine).map_err(unmet)?;
+        if made == 0 {
+            return Err(unmet(
+                "--precision f16-mixed found no trainable f32 weight to keep an f16 copy of",
+            ));
+        }
+        eprintln!(
+            "precision: f16-mixed, {made} weights have an f16 copy (f32 master weights, f32 accumulation), dynamic loss scaling on"
+        );
+        f16_tensors = Some(made);
+    }
     if lora_on {
         // The switches are read here, once, for the whole run.
         let rows = args.batch_size * args.data.seq_len;
@@ -1927,6 +1955,8 @@ async fn train(mut args: TrainArgs) -> Result<TrainSummary> {
             "matmuls: f16 cooperative matrices ({}=1), dynamic loss scaling on",
             ferrotensor_backend::adapters::EXPERIMENTAL_ENV
         );
+    }
+    if mixed || base.engine.coop_matmul_active() {
         trainer = trainer.with_grad_scaler(GradScaler::new());
     }
     if distributed {
@@ -1992,6 +2022,8 @@ async fn train(mut args: TrainArgs) -> Result<TrainSummary> {
                 }
             }
             lora_variants::check_resume_ratio(ckpt.training_state.lora_plus_ratio, args.lora_plus_ratio)
+                .map_err(|e| unmet(format!("{}: {e}", resume_state.display())))?;
+            pretrain::check_resume_precision(&ckpt.training_state.precision, args.precision)
                 .map_err(|e| unmet(format!("{}: {e}", resume_state.display())))?;
             if let Some(mut opt) = ckpt.optimizer_state.clone() {
                 upgrade_optimizer_names(&mut opt, &named_params);
@@ -2108,6 +2140,7 @@ async fn train(mut args: TrainArgs) -> Result<TrainSummary> {
             seed: args.seed,
             q4_weights: q4_weights.clone(),
             lora_plus_ratio: args.lora_plus_ratio.unwrap_or(1.0),
+            precision: args.precision.as_str().to_string(),
         };
         state.save(args.out.join("training_state.json"))?;
         TrainingCheckpoint {
@@ -2341,6 +2374,7 @@ async fn train(mut args: TrainArgs) -> Result<TrainSummary> {
         adapter: is_root.then_some(adapter_path),
         q4_weights,
         loss_scaler,
+        f16_tensors,
         autotune,
     })
 }
@@ -2949,6 +2983,7 @@ mod tests {
             adapter: Some(PathBuf::from("runs/a/lora_adapters.safetensors")),
             q4_weights: None,
             loss_scaler: None,
+            f16_tensors: None,
             autotune: None,
         };
         assert_eq!(
