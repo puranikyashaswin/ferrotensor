@@ -33,7 +33,8 @@ use clap::{Args, CommandFactory, FromArgMatches, Parser, Subcommand, ValueEnum};
 use ferrotensor_autograd::{no_grad, AdamW, OptimizerLoad, WarmupCosineScheduler};
 use ferrotensor_backend::q4::Q4Group;
 use ferrotensor_backend::{
-    ComputeEngine, ContextError, DType, KernelTiming, MemoryCategory, UnifiedTensor, WgpuContext,
+    ComputeEngine, ContextError, DType, KernelTiming, MemoryCategory, PendingReadback,
+    UnifiedTensor, WgpuContext,
 };
 use ferrotensor_graph::family::family_spec;
 use ferrotensor_graph::lfm::{legacy_llama_name, Lfm2Model};
@@ -1505,6 +1506,12 @@ struct Decoded {
 /// `emit`. With `cache`, only the prompt tokens it does not already hold are
 /// run.
 ///
+/// Greedy decoding with a cache on a model whose next token can be looked up
+/// on the GPU runs [`decode_ahead`], which records each step before the id of
+/// the step before it is read. Sampling with a temperature, a run without a
+/// cache and every other model take the loop below, which reads each id
+/// before it records the next step.
+///
 /// # Errors
 /// [`Unmet`] when `prompt` is empty.
 async fn generate_tokens(
@@ -1530,10 +1537,31 @@ async fn generate_tokens(
         Some(c) => c.feed(base, model, &prompt.ids[cached_tokens..]),
         None => last_row_logits(base, model, &tokens),
     });
-    let mut next = sample_last_row(base, sampler, &logits.data).await?;
+    let ahead = cache.is_some() && sampler.is_greedy() && model.supports_token_buffer(&base.engine);
+    let mut first_picks = None;
+    let mut next = if ahead {
+        let picks = argmax_buffer(base, &logits.data);
+        let ids = picks.to_vec(&base.ctx).await?;
+        first_picks = Some(picks);
+        ids.last().map_or(0, |id| id.to_bits())
+    } else {
+        sample_last_row(base, sampler, &logits.data).await?
+    };
     let prefill = start.elapsed();
     let after_prefill = profile_report::GpuMark::now(&base.ctx);
     let decode_start = Instant::now();
+    if let (Some(picks), Some(c)) = (first_picks, cache.as_deref_mut()) {
+        let (new_tokens, decode_steps) =
+            decode_ahead(base, model, prompt, max_new, c, (picks, next), &mut emit)?;
+        return Ok(Decoded {
+            new_tokens,
+            cached_tokens,
+            prefill,
+            after_prefill,
+            decode_steps,
+            decode: decode_start.elapsed(),
+        });
+    }
     let mut decode_steps = 0;
     while generated.len() < max_new {
         if prompt.stop.contains(&next) {
@@ -1567,6 +1595,113 @@ async fn generate_tokens(
     })
 }
 
+/// A decode step that has been recorded and submitted: the GPU buffer that
+/// holds the id it picks, and the copy of that id to the host.
+struct AheadStep {
+    picks: UnifiedTensor,
+    read: PendingReadback,
+}
+
+/// Records and submits the one-token pass of the token whose id is in the GPU
+/// buffer `token`, at position `pos`, then the argmax of its logits and the
+/// copy of the picked id to the host. The id never reaches the host before the
+/// pass: the embedding row is gathered on the GPU.
+fn issue_step(
+    base: &Loaded,
+    model: &Lfm2Model,
+    kv: &mut KVCache,
+    pos: usize,
+    token: &UnifiedTensor,
+) -> Result<AheadStep> {
+    let logits = no_grad(|| model.forward_token_buffer(&base.engine, token, pos, Some(kv)))?;
+    let picks = argmax_buffer(base, &logits.data);
+    let read = picks.start_readback(&base.ctx);
+    Ok(AheadStep { picks, read })
+}
+
+/// The greedy loop of [`generate_tokens`] for a cache: the step after token
+/// `k` is recorded and submitted before the id of token `k` is read, so the
+/// GPU has the next step queued while the host waits for an id and reads it a
+/// step behind. `first` is the GPU buffer and the host value of the id the
+/// prompt's pass picked, which the caller has already read. Returns the
+/// number of tokens streamed and the number of ids read after the first.
+///
+/// A stop token is seen one step late, after the step that fed it was
+/// recorded. That step is dropped: `cache` keeps the ids the loop that reads
+/// every id first would leave, the prompt and the generated tokens it fed,
+/// and the slot the extra step wrote lies past them, where the next step
+/// writes again. A step is recorded only while a token is still to come, so a
+/// run that reaches `max_new` records the steps of the other loop and no more.
+///
+/// # Errors
+/// When the tokenizer cannot decode the reply, a readback fails, or the pass
+/// cannot gather its embedding.
+fn decode_ahead(
+    base: &Loaded,
+    model: &Lfm2Model,
+    prompt: &Prompt,
+    max_new: usize,
+    cache: &mut DecodeCache,
+    first: (UnifiedTensor, u32),
+    emit: &mut impl FnMut(&str),
+) -> Result<(usize, usize)> {
+    let (mut token, mut next) = first;
+    let held = cache.ids.len();
+    // Steps recorded so far; the next one writes position `held + issued`.
+    let mut issued = 0;
+    let mut generated: Vec<u32> = Vec::new();
+    let mut printed = String::new();
+    let mut decode_steps = 0;
+    let mut recorded: Option<AheadStep> = None;
+    let mut stopped = false;
+    while generated.len() < max_new {
+        if prompt.stop.contains(&next) {
+            stopped = true;
+            break;
+        }
+        generated.push(next);
+        let text = base.tokenizer.decode(&generated)?;
+        if let Some(delta) = text.strip_prefix(printed.as_str()) {
+            emit(delta);
+            printed = text;
+        }
+        // Nothing would pick a token after the last one.
+        if generated.len() == max_new {
+            break;
+        }
+        // The step that picks the token after `next`: recorded by the last
+        // turn, except in the first.
+        let step = match recorded.take() {
+            Some(step) => step,
+            None => {
+                let pos = held + issued;
+                issued += 1;
+                issue_step(base, model, &mut cache.kv, pos, &token)?
+            }
+        };
+        // The step after that, recorded before the id of this one is read.
+        if generated.len() + 1 < max_new {
+            let pos = held + issued;
+            issued += 1;
+            recorded = Some(issue_step(base, model, &mut cache.kv, pos, &step.picks)?);
+        }
+        let ids = step.read.finish(&base.ctx)?;
+        next = ids.last().map_or(0, |id| id.to_bits());
+        token = step.picks;
+        decode_steps += 1;
+    }
+    // The tokens a step fed: all of them after a stop token, which the loop
+    // that reads first feeds before it samples the stop, and all but the last
+    // at `max_new`.
+    let fed = if stopped {
+        generated.len()
+    } else {
+        generated.len().saturating_sub(1)
+    };
+    cache.ids.extend_from_slice(&generated[..fed]);
+    Ok((generated.len(), decode_steps))
+}
+
 /// Logits of the last of `tokens`, a whole pass without a KV cache, with the
 /// head run on that position alone. `tokens` must not be empty.
 fn last_row_logits(
@@ -1576,6 +1711,15 @@ fn last_row_logits(
 ) -> ferrotensor_autograd::Tensor {
     let last = tokens.len().saturating_sub(1) as u32;
     model.forward_head_rows(&base.engine, tokens, None, &[last])
+}
+
+/// A GPU buffer with the index of the largest value of every row of `logits`
+/// `[.., vocab]`, one `u32` per row.
+fn argmax_buffer(base: &Loaded, logits: &UnifiedTensor) -> UnifiedTensor {
+    let rows = logits.shape.iter().product::<usize>() / base.config.vocab_size;
+    let picks = UnifiedTensor::empty(&base.ctx, &[rows]);
+    base.engine.argmax_rows(&base.ctx, logits, &picks);
+    picks
 }
 
 /// The token `sampler` picks from the last row of `logits` `[.., vocab]`.
@@ -1588,10 +1732,7 @@ async fn sample_last_row(
 ) -> Result<u32> {
     let vocab = base.config.vocab_size;
     if sampler.is_greedy() {
-        let rows = logits.shape.iter().product::<usize>() / vocab;
-        let picks = UnifiedTensor::empty(&base.ctx, &[rows]);
-        base.engine.argmax_rows(&base.ctx, logits, &picks);
-        let picks = picks.to_vec(&base.ctx).await?;
+        let picks = argmax_buffer(base, logits).to_vec(&base.ctx).await?;
         return Ok(picks.last().map_or(0, |id| id.to_bits()));
     }
     let host = logits.to_vec(&base.ctx).await?;
@@ -3040,6 +3181,11 @@ mod tests {
     /// A random one-block byte-level model in `dir`, loaded as `train` loads
     /// a base whose weights train.
     fn tiny_base(dir: &Path) -> Loaded {
+        tiny_base_with(dir, true)
+    }
+
+    /// [`tiny_base`] with the frozen weights stored as f32 or, by default, f16.
+    fn tiny_base_with(dir: &Path, f32_weights: bool) -> Loaded {
         let size = ferrotensor_trainer::pretrain::LlamaSize {
             layers: 1,
             hidden: 16,
@@ -3057,7 +3203,7 @@ mod tests {
             &ModelArgs {
                 model: dir.to_path_buf(),
                 device: Device::Auto,
-                f32_weights: true,
+                f32_weights,
                 f16_weights: false,
                 q4_weights: false,
                 q4: Q4Args::default(),
@@ -3285,6 +3431,244 @@ mod tests {
             fed = vec![expected];
         }
         assert_eq!(cache.ids.len(), INPUT.len() + steps - 1);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// The tokens greedy decoding picks after `prompt`, from a pass over every
+    /// prefix with no cache, a host embedding lookup and a host argmax.
+    fn full_forward_greedy(
+        base: &Loaded,
+        model: &Lfm2Model,
+        prompt: &[u32],
+        count: usize,
+    ) -> Vec<u32> {
+        let vocab = base.config.vocab_size;
+        let mut tokens = prompt.to_vec();
+        let mut picked = Vec::new();
+        for _ in 0..count {
+            let logits = no_grad(|| model.forward(&base.engine, &tokens, 0, None, None));
+            let full = pollster::block_on(logits.data.to_vec(&base.ctx)).expect("GPU readback");
+            let next = host_argmax(&full[full.len() - vocab..]);
+            tokens.push(next);
+            picked.push(next);
+        }
+        picked
+    }
+
+    /// The loop `generate_tokens` ran for greedy decoding with a cache before
+    /// ids were read a step behind: every id is read before the next step is
+    /// recorded, and the lookup of its embedding is on the host. Returns the
+    /// tokens and the number of steps after the prompt's; `cache.ids` is left
+    /// as that loop leaves it.
+    fn read_first_decode(
+        base: &Loaded,
+        model: &Lfm2Model,
+        prompt: &Prompt,
+        max_new: usize,
+        cache: &mut DecodeCache,
+    ) -> (Vec<u32>, usize) {
+        let vocab = base.config.vocab_size;
+        let held = cache.reuse(base, &prompt.ids, prompt.ids.len() + max_new);
+        let pick = |logits: &ferrotensor_autograd::Tensor| {
+            let row = pollster::block_on(logits.data.to_vec(&base.ctx)).expect("GPU readback");
+            host_argmax(&row[row.len() - vocab..])
+        };
+        let logits = no_grad(|| cache.feed(base, model, &prompt.ids[held..]));
+        let mut next = pick(&logits);
+        let mut generated = Vec::new();
+        let mut steps = 0;
+        while generated.len() < max_new {
+            if prompt.stop.contains(&next) {
+                break;
+            }
+            generated.push(next);
+            if generated.len() == max_new {
+                break;
+            }
+            let logits = no_grad(|| cache.feed(base, model, &[next]));
+            next = pick(&logits);
+            steps += 1;
+        }
+        (generated, steps)
+    }
+
+    /// `generate_tokens` with a greedy sampler: the text it streams and what
+    /// it reports.
+    fn greedy_run(
+        base: &Loaded,
+        model: &Lfm2Model,
+        prompt: &Prompt,
+        max_new: usize,
+        cache: Option<&mut DecodeCache>,
+    ) -> (String, Decoded) {
+        let mut sampler = Sampler::new(0.0, 0, 1.0, None);
+        let mut text = String::new();
+        let decoded = pollster::block_on(generate_tokens(
+            base,
+            model,
+            prompt,
+            max_new,
+            &mut sampler,
+            cache,
+            |delta| text.push_str(delta),
+        ))
+        .unwrap();
+        (text, decoded)
+    }
+
+    /// The keys and values a cache holds at its first `rows` positions.
+    fn cached_rows(base: &Loaded, cache: &DecodeCache, rows: usize) -> Vec<Vec<f32>> {
+        let mut out = Vec::new();
+        for layer in &cache.kv.layers {
+            for tensor in [&layer.key, &layer.value] {
+                let all = pollster::block_on(tensor.to_vec(&base.ctx)).expect("GPU readback");
+                out.push(all[..rows * tensor.shape[2]].to_vec());
+            }
+        }
+        out
+    }
+
+    /// Reading ids a step behind gives the tokens, the text, the step count
+    /// and the cache of the loop that reads each id first, and the tokens of a
+    /// pass over every prefix, for 24 steps. The runs end at `max_new`, at a
+    /// stop token in the middle, and at a stop token that is the first pick;
+    /// a second turn then reuses the cache the first one left.
+    fn check_ahead_parity(base: &Loaded) {
+        let model = build_model(base, None, false).unwrap();
+        assert!(model.supports_token_buffer(&base.engine));
+        let count = 24;
+        let reference = full_forward_greedy(base, &model, &INPUT, count);
+        // A stop token that first appears late in the reference run.
+        let mid = (0..count)
+            .filter(|&i| !reference[..i].contains(&reference[i]))
+            .max()
+            .unwrap_or(0);
+        eprintln!("mid-run stop token {} at step {mid}", reference[mid]);
+        let cases = [
+            (Vec::new(), count),
+            (vec![reference[mid]], count),
+            (vec![reference[0]], count),
+            (Vec::new(), 1),
+            (Vec::new(), 2),
+        ];
+        for (stop, max_new) in cases {
+            let label = format!("stop {stop:?}, max_new {max_new}");
+            let prompt = Prompt {
+                ids: INPUT.to_vec(),
+                stop: stop.clone(),
+            };
+            let expected = stop
+                .iter()
+                .filter_map(|s| reference.iter().position(|r| r == s))
+                .min()
+                .map_or(max_new, |p| p.min(max_new));
+            let capacity = INPUT.len() + max_new;
+            let mut old = DecodeCache::new(base, &model, capacity, KvCacheDtype::F32).unwrap();
+            let (old_tokens, old_steps) =
+                read_first_decode(base, &model, &prompt, max_new, &mut old);
+            assert_eq!(
+                old_tokens,
+                reference[..expected],
+                "{label}: read-first loop"
+            );
+
+            let (plain_text, plain) = greedy_run(base, &model, &prompt, max_new, None);
+            let mut cache = DecodeCache::new(base, &model, capacity, KvCacheDtype::F32).unwrap();
+            let (text, decoded) = greedy_run(base, &model, &prompt, max_new, Some(&mut cache));
+            assert_eq!(decoded.new_tokens, expected, "{label}");
+            assert_eq!(decoded.new_tokens, plain.new_tokens, "{label}");
+            assert_eq!(text, plain_text, "{label}: streamed text");
+            assert_eq!(decoded.decode_steps, old_steps, "{label}: steps");
+            assert_eq!(decoded.decode_steps, plain.decode_steps, "{label}: steps");
+            assert_eq!(cache.ids, old.ids, "{label}: ids in the cache");
+            assert_eq!(
+                cached_rows(base, &cache, cache.ids.len()),
+                cached_rows(base, &old, old.ids.len()),
+                "{label}: keys and values"
+            );
+
+            // The next chat turn: the reply, the stop token if there was
+            // one, and a new message. The slot the dropped step wrote lies
+            // inside the new prompt and is written again.
+            let mut ids = INPUT.to_vec();
+            ids.extend(&old_tokens);
+            ids.extend(stop.iter().take(usize::from(expected < max_new)));
+            ids.extend([40, 41]);
+            let second = Prompt {
+                ids,
+                stop: Vec::new(),
+            };
+            let keep = cache
+                .ids
+                .iter()
+                .zip(&second.ids)
+                .take_while(|(a, b)| a == b)
+                .count()
+                .min(second.ids.len() - 1);
+            let (again_tokens, _) = read_first_decode(base, &model, &second, 8, &mut old);
+            let (again_plain, plain_second) = greedy_run(base, &model, &second, 8, None);
+            let (again_text, again) = greedy_run(base, &model, &second, 8, Some(&mut cache));
+            assert_eq!(again.cached_tokens, keep, "{label}: cached tokens");
+            assert_eq!(again.new_tokens, 8, "{label}");
+            assert_eq!(again.new_tokens, plain_second.new_tokens, "{label}");
+            assert_eq!(again_text, again_plain, "{label}: second turn text");
+            let second_reference = full_forward_greedy(base, &model, &second.ids, 8);
+            assert_eq!(again_tokens, second_reference, "{label}: second turn");
+            assert_eq!(cache.ids, old.ids, "{label}: ids after the second turn");
+            assert_eq!(
+                cached_rows(base, &cache, cache.ids.len()),
+                cached_rows(base, &old, old.ids.len()),
+                "{label}: keys and values after the second turn"
+            );
+        }
+    }
+
+    #[test]
+    #[ignore = "needs a GPU"]
+    fn reading_ids_a_step_behind_decodes_what_the_read_first_loop_decodes() {
+        for (name, f32_weights) in [("f32", true), ("f16", false)] {
+            let dir = std::env::temp_dir()
+                .join(format!("ferrotensor-ahead-{name}-{}", std::process::id()));
+            let base = tiny_base_with(&dir, f32_weights);
+            check_ahead_parity(&base);
+            fs::remove_dir_all(&dir).unwrap();
+        }
+    }
+
+    /// Step `n + 1` is recorded before step `n` is read: after two
+    /// `issue_step` calls, both steps are in the counters while neither id has
+    /// been read, each step has started one 4-byte readback, and the ids they
+    /// give are those of a pass over every prefix.
+    #[test]
+    #[ignore = "needs a GPU"]
+    fn the_next_step_is_recorded_before_the_last_id_is_read() {
+        let dir = std::env::temp_dir().join(format!("ferrotensor-order-{}", std::process::id()));
+        let base = tiny_base(&dir);
+        let model = build_model(&base, None, false).unwrap();
+        let mut cache =
+            DecodeCache::new(&base, &model, INPUT.len() + 4, KvCacheDtype::F32).unwrap();
+        let logits = no_grad(|| cache.feed(&base, &model, &INPUT));
+        let first = argmax_buffer(&base, &logits.data);
+        let first_id = pollster::block_on(first.to_vec(&base.ctx)).unwrap()[0].to_bits();
+        let before = base.ctx.gpu_counters();
+        let a = issue_step(&base, &model, &mut cache.kv, INPUT.len(), &first).unwrap();
+        let one = base.ctx.gpu_counters().since(&before);
+        let b = issue_step(&base, &model, &mut cache.kv, INPUT.len() + 1, &a.picks).unwrap();
+        let two = base.ctx.gpu_counters().since(&before);
+        assert!(one.dispatches > 0);
+        assert_eq!(
+            two.dispatches,
+            2 * one.dispatches,
+            "step 2 is recorded before step 1 is read"
+        );
+        assert_eq!((one.readbacks, two.readbacks), (1, 2));
+        assert_eq!((one.readback_bytes, two.readback_bytes), (4, 8));
+        let a_id = a.read.finish(&base.ctx).unwrap()[0].to_bits();
+        let b_id = b.read.finish(&base.ctx).unwrap()[0].to_bits();
+        let mut tokens = INPUT.to_vec();
+        tokens.push(first_id);
+        let expected = full_forward_greedy(&base, &model, &tokens, 2);
+        assert_eq!([a_id, b_id], [expected[0], expected[1]]);
         fs::remove_dir_all(&dir).unwrap();
     }
 
