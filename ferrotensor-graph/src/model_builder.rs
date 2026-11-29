@@ -33,7 +33,8 @@
 //! ([`Lfm2ModelBuilder::with_f16_weights`]), and those of the decoder blocks,
 //! or any [`Q4Selection`] of linear weights, at 4 bits
 //! ([`Lfm2ModelBuilder::with_q4_weights`], which changes the model's
-//! outputs). Pre-quantized checkpoints (`<name>.scales` tensors) are
+//! outputs), or every one of them, the `lm_head` included, at 8 bits
+//! ([`Lfm2ModelBuilder::with_q8_weights`]). Pre-quantized checkpoints (`<name>.scales` tensors) are
 //! rejected.
 
 use crate::family::{family_spec, FamilySpec, LayerKind, NormKind, Positions};
@@ -165,8 +166,7 @@ type Result<T> = std::result::Result<T, BuildError>;
 /// Builds an [`Lfm2Model`] from loaded weights.
 pub struct Lfm2ModelBuilder<'a> {
     ctx: Arc<WgpuContext>,
-    // Kept for API compatibility; unused since pre-quantized loading was removed.
-    #[allow(dead_code)]
+    // Asked whether the device runs 8-bit weights.
     engine: Arc<ComputeEngine>,
     weights: &'a WeightsContext,
     config: Lfm2Config,
@@ -174,6 +174,7 @@ pub struct Lfm2ModelBuilder<'a> {
     trainable_base: bool,
     f16_weights: bool,
     q4: Option<Q4Selection>,
+    q8: bool,
 }
 
 impl<'a> Lfm2ModelBuilder<'a> {
@@ -203,6 +204,7 @@ impl<'a> Lfm2ModelBuilder<'a> {
             trainable_base: false,
             f16_weights: false,
             q4: None,
+            q8: false,
         }
     }
 
@@ -255,6 +257,29 @@ impl<'a> Lfm2ModelBuilder<'a> {
         self
     }
 
+    /// Store every frozen linear weight, `lm_head` (tied or not) included, at
+    /// 8 bits ([`UnifiedTensor::from_f32_as_q8`]: symmetric int8 codes with
+    /// one f16 scale per 32 weights along the input dimension, about 8.5
+    /// bits per weight). The matmul decodes them and computes in f32. As for
+    /// 4-bit weights, the model computes with the decoded weights, not the
+    /// checkpoint's; the token embedding is a host lookup table and stays as
+    /// [`with_f16_weights`](Self::with_f16_weights) leaves it.
+    ///
+    /// [`build`](Self::build) fails when this is combined with
+    /// [`with_trainable_base`](Self::with_trainable_base) (8-bit weights
+    /// cannot train), with 4-bit weights, when the device cannot run 8-bit
+    /// weights, and when a weight cannot be quantised (NaN, infinite or
+    /// beyond the f16 range). Off by default.
+    pub fn with_q8_weights(mut self, q8: bool) -> Self {
+        self.q8 = q8;
+        self
+    }
+
+    /// Whether the 8-bit setting stores the linear weight `shape`.
+    fn q8_for(&self, shape: &[usize]) -> bool {
+        self.q8 && shape.len() == 2
+    }
+
     /// The 4-bit settings for the linear weight `name` of `shape`, if
     /// [`with_q4_selection`](Self::with_q4_selection) selects it.
     fn q4_for(&self, name: &str, shape: &[usize]) -> Option<&Q4Selection> {
@@ -264,11 +289,15 @@ impl<'a> Lfm2ModelBuilder<'a> {
     }
 
     /// Uploads the linear-layer weight `name`: f32 when the base trains,
-    /// 4-bit when the 4-bit selection picks it, else f16 when
+    /// 8-bit when [`with_q8_weights`](Self::with_q8_weights) is on, 4-bit when
+    /// the 4-bit selection picks it, else f16 when
     /// [`with_f16_weights`](Self::with_f16_weights) applies, else f32.
     fn upload_linear(&self, name: &str, data: &[f32], shape: &[usize]) -> Result<UnifiedTensor> {
         Ok(if self.trainable_base {
             UnifiedTensor::new(&self.ctx, data, shape)
+        } else if self.q8_for(shape) {
+            UnifiedTensor::from_f32_as_q8(&self.ctx, data, shape)
+                .map_err(|e| BuildError(format!("{name}: {e}")))?
         } else if let Some(q4) = self.q4_for(name, shape) {
             UnifiedTensor::from_f32_as_q4(&self.ctx, data, shape, q4.group)
                 .map_err(|e| BuildError(format!("{name}: {e}")))?
@@ -294,7 +323,9 @@ impl<'a> Lfm2ModelBuilder<'a> {
         rows: usize,
         cols: usize,
     ) -> Result<UnifiedTensor> {
-        if !self.trainable_base && self.q4_for(name, &[cols, rows]).is_some() {
+        let logical = [cols, rows];
+        if !self.trainable_base && (self.q8_for(&logical) || self.q4_for(name, &logical).is_some())
+        {
             let transposed = Self::transpose_2d(data, rows, cols);
             return self.upload_linear(name, &transposed, &[cols, rows]);
         }
@@ -813,6 +844,27 @@ impl<'a> Lfm2ModelBuilder<'a> {
                     .into(),
             ));
         }
+        if self.q8 && self.trainable_base {
+            return Err(BuildError(
+                "8-bit base weights (with_q8_weights / --q8-weights) cannot train: \
+                 use them for inference, or load the base weights without 8-bit storage"
+                    .into(),
+            ));
+        }
+        if self.q8 && self.q4.is_some() {
+            return Err(BuildError(
+                "8-bit and 4-bit base weights cannot be combined: choose one of \
+                 with_q8_weights and with_q4_weights"
+                    .into(),
+            ));
+        }
+        if self.q8 && !self.engine.q8_available(&self.ctx) {
+            return Err(BuildError(
+                "8-bit base weights are not available on this device: its shader \
+                 compiler refused the 8-bit kernel"
+                    .into(),
+            ));
+        }
         let spec = family_spec(&self.config)?;
         let arch = spec.architecture;
         let n_layers = self.config.num_hidden_layers;
@@ -891,6 +943,16 @@ impl<'a> Lfm2ModelBuilder<'a> {
                     q4.modules, q4.skip
                 )));
             }
+        }
+        if self.q8
+            && !model
+                .named_params()
+                .values()
+                .any(|t| t.data.dtype == DType::Q8)
+        {
+            return Err(BuildError(
+                "the 8-bit setting matches no linear weight".into(),
+            ));
         }
         Ok(match embed_table {
             Some((table, _)) => model.with_host_embeddings(table),
