@@ -359,7 +359,10 @@ fn logits_match_transformers(family: &Family) {
     }
     assert_eq!(windows, family.windows, "attention window of each layer");
     // Tied: no lm_head.weight in the file, so the head is embed_tokens^T.
-    assert_eq!(model.lm_head.weight.data.shape, vec![64, family.vocab]);
+    assert_eq!(
+        (model.lm_head.in_features(), model.lm_head.out_features()),
+        (64, family.vocab)
+    );
 
     let (shape, expected) = fixture.expected("logits");
     let logits = model.forward(&gpu.engine, &fixture.case.ids, 0, None, None);

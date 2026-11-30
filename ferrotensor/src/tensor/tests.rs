@@ -9,7 +9,10 @@
 use rand::rngs::StdRng;
 use rand::{Rng, SeedableRng};
 
-use std::sync::OnceLock;
+use std::cell::RefCell;
+use std::ops::Deref;
+use std::rc::{Rc, Weak};
+use std::sync::{Mutex, MutexGuard, OnceLock, PoisonError};
 
 use crate::device::GroupSummary;
 use crate::{no_grad, Device, Tensor};
@@ -556,7 +559,7 @@ fn where_cond_copies_non_finite_values_on_gpu() {
 // ============================================================================
 
 /// The GPU when `FERROTENSOR_RUN_GPU_TESTS=1`.
-fn test_gpu() -> Option<Device> {
+fn test_gpu() -> Option<SharedGpu> {
     if std::env::var("FERROTENSOR_RUN_GPU_TESTS").as_deref() != Ok("1") {
         eprintln!("skipping GPU reductions; set FERROTENSOR_RUN_GPU_TESTS=1 to enable");
         return None;
@@ -564,15 +567,58 @@ fn test_gpu() -> Option<Device> {
     Some(shared_gpu())
 }
 
-/// One GPU device for every test in the process. On WARP, the DX12 software
-/// adapter, creating a device per test failed with `OutOfMemory` after about
-/// 20 devices in one process; lavapipe and Metal did not, and a program uses
-/// one device anyway.
-pub(crate) fn shared_gpu() -> Device {
+/// Makes the GPU tests of this binary run one at a time. They share one
+/// device, so the fusion switch, the last fused group, the buffer pool and
+/// the memory category kept on it belong to whichever test ran last: two
+/// tests on two threads overwrite each other's settings and read each other's
+/// counts. A test holds its [`SharedGpu`] for its whole body, so
+/// `--test-threads` of any value gives the results of `--test-threads=1`.
+static GPU_LOCK: Mutex<()> = Mutex::new(());
+
+thread_local! {
+    /// The guard this thread holds, if any, so that a helper called from a
+    /// test that already holds the lock does not wait for it.
+    static HELD: RefCell<Weak<MutexGuard<'static, ()>>> = const { RefCell::new(Weak::new()) };
+}
+
+/// The shared GPU device, which derefs to [`Device`], with the lock that keeps
+/// the other tests off it until the last one of this thread is dropped.
+pub(crate) struct SharedGpu {
+    device: Device,
+    _guard: Rc<MutexGuard<'static, ()>>,
+}
+
+impl Deref for SharedGpu {
+    type Target = Device;
+
+    fn deref(&self) -> &Device {
+        &self.device
+    }
+}
+
+/// One GPU device for every test in the process, behind [`GPU_LOCK`]. On
+/// WARP, the DX12 software adapter, creating a device per test failed with
+/// `OutOfMemory` after about 20 devices in one process; lavapipe and Metal did
+/// not, and a program uses one device anyway.
+pub(crate) fn shared_gpu() -> SharedGpu {
+    let guard = HELD.with(|held| {
+        if let Some(guard) = held.borrow().upgrade() {
+            return guard;
+        }
+        // A test that panicked while holding the lock does not stop the others.
+        let guard = Rc::new(GPU_LOCK.lock().unwrap_or_else(PoisonError::into_inner));
+        *held.borrow_mut() = Rc::downgrade(&guard);
+        guard
+    });
     static GPU: OnceLock<Option<Device>> = OnceLock::new();
-    GPU.get_or_init(Device::gpu)
+    let device = GPU
+        .get_or_init(Device::gpu)
         .clone()
-        .expect("FERROTENSOR_RUN_GPU_TESTS=1 but no GPU is available")
+        .expect("FERROTENSOR_RUN_GPU_TESTS=1 but no GPU is available");
+    SharedGpu {
+        device,
+        _guard: guard,
+    }
 }
 
 #[test]

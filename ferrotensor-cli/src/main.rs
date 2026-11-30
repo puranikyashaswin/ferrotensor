@@ -680,16 +680,38 @@ fn looks_like_gpu_memory_loss(message: &str) -> bool {
     m.contains("device is lost") || m.contains("out of memory") || m.contains("outofmemory")
 }
 
+/// The error printed, with exit code 1, when a wait for the GPU ran past its
+/// limit and a readback inside the training or inference code panicked.
+const GPU_STALL_ERROR: &str = "the GPU did not finish its work within the wait limit; \
+the driver may be stuck. Check it (nvidia-smi, dmesg), or raise the limit with \
+FERROTENSOR_GPU_TIMEOUT_SECS (seconds; 0 waits without a limit)";
+
+/// The text of a panic payload, or "" when it is neither a `String` nor a `&str`.
+fn panic_message(payload: &(dyn std::any::Any + Send)) -> &str {
+    payload
+        .downcast_ref::<String>()
+        .map(String::as_str)
+        .or_else(|| payload.downcast_ref::<&str>().copied())
+        .unwrap_or("")
+}
+
+/// Turns a panic that follows a stalled GPU wait into an error, so the run
+/// exits with code 1 and a message instead of 101; any other panic goes on
+/// unwinding. The readbacks inside the model code `expect` the wait, so a
+/// stall reaches here as a panic, and `gpu_stalled` says it was one.
+fn gpu_stall_or_resume(payload: Box<dyn std::any::Any + Send>) -> Result<Exit> {
+    if ferrotensor_backend::gpu_stalled() {
+        Err(GPU_STALL_ERROR.into())
+    } else {
+        std::panic::resume_unwind(payload)
+    }
+}
+
 fn install_gpu_memory_hint() {
     let default_hook = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
         default_hook(info);
-        let payload = info.payload();
-        let message = payload
-            .downcast_ref::<String>()
-            .map(String::as_str)
-            .or_else(|| payload.downcast_ref::<&str>().copied())
-            .unwrap_or("");
+        let message = panic_message(info.payload());
         if looks_like_gpu_memory_loss(message) {
             eprintln!("{GPU_MEMORY_HINT}");
         }
@@ -719,7 +741,10 @@ fn main() {
     };
     // `chat --json` writes one object per line, so its error is one line too.
     let one_line = matches!(cli.command, Command::Chat(_));
-    let code = match run(cli.command, &matches, json) {
+    let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        run(cli.command, &matches, json)
+    }));
+    let code = match outcome.unwrap_or_else(gpu_stall_or_resume) {
         Ok(code) => code,
         Err(e) => {
             if json {
@@ -1655,7 +1680,7 @@ async fn generate(args: GenerateArgs) -> Result<()> {
     let mut text = String::new();
     if args.profile {
         // Kernels from loading the model are timed by this wait, not the prefill.
-        base.ctx.synchronize();
+        base.ctx.try_synchronize()?;
     }
     let start = profile_report::GpuMark::now(&base.ctx);
     let decoded = generate_tokens(
@@ -3266,6 +3291,23 @@ mod tests {
             "Not enough memory left: OutOfMemory"
         ));
         assert!(!looks_like_gpu_memory_loss("expected train"));
+    }
+
+    #[test]
+    fn gpu_stall_panic_becomes_a_runtime_error_with_exit_code_1() {
+        // A stall sets the process-wide flag; the panic text does not matter.
+        ferrotensor_backend::record_gpu_stall();
+        assert!(ferrotensor_backend::gpu_stalled());
+        let message = "any text from a readback that panicked".to_string();
+        let payload: Box<dyn std::any::Any + Send> = Box::new(message);
+        let err = gpu_stall_or_resume(payload).expect_err("a stall is an error");
+        assert_eq!(Exit::for_error(err.as_ref()), Exit::RuntimeError);
+        let text = err.to_string();
+        assert!(text.contains("FERROTENSOR_GPU_TIMEOUT_SECS"), "{text}");
+        assert!(
+            text.contains("nvidia-smi") && text.contains("dmesg"),
+            "{text}"
+        );
     }
 
     #[test]

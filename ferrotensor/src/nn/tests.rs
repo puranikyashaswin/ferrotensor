@@ -15,7 +15,7 @@ use super::*;
 use crate::serialize;
 use crate::{Device, Tensor};
 
-fn gpu() -> Option<Device> {
+fn gpu() -> Option<crate::tensor::tests::SharedGpu> {
     if std::env::var("FERROTENSOR_RUN_GPU_TESTS").as_deref() != Ok("1") {
         eprintln!("skipping GPU layer parity; set FERROTENSOR_RUN_GPU_TESTS=1 to enable");
         return None;
