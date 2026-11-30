@@ -26,6 +26,13 @@ cargo install ferrotensor-cli
 ferrotensor --help
 ```
 
+On Linux, run `sudo apt-get install -y build-essential pkg-config libvulkan1
+mesa-vulkan-drivers` first (a C linker for cargo, the Vulkan loader and Mesa's
+Vulkan drivers; NVIDIA cards use NVIDIA's own driver) and take Rust 1.88+ from
+[rustup](https://rustup.rs). `vulkaninfo --summary` (package `vulkan-tools`)
+checks Vulkan. The full note is in the
+[README](https://github.com/puranikyashaswin/ferrotensor#on-linux).
+
 ```bash
 cargo run -p ferrotensor-cli --release -- --help            # commands
 cargo run -p ferrotensor-cli --release -- train --help      # every training flag
@@ -94,6 +101,9 @@ such as `HuggingFaceTB/SmolLM2-135M` that is already in the local cache:
 hf download HuggingFaceTB/SmolLM2-135M
 ferrotensor chat --model HuggingFaceTB/SmolLM2-135M
 ```
+
+On Ubuntu, get `hf` with `sudo apt-get install -y pipx`, then
+`pipx install "huggingface_hub[cli]"` and `pipx ensurepath`.
 
 - An existing directory always wins, so `--model org/name` uses `./org/name`
   when it exists.
@@ -699,6 +709,10 @@ output, as one GGUF version 3 file:
 cargo run -p ferrotensor-cli --release -- export-gguf \
   --model ./data/models/SmolLM2-135M-sft --out ./data/SmolLM2-135M-sft.gguf
 ```
+
+To run the file in Ollama, write a `Modelfile` that holds `FROM ./model.gguf`, then
+`ollama create NAME -f Modelfile` and `ollama run NAME`. Ollama picks the chat
+template from the file (checked with Ollama 0.40.17).
 
 2-D weights are stored in f16 and 1-D tensors and norms in f32, as
 llama.cpp's converter does; `--f32` stores every tensor in f32. The tensor

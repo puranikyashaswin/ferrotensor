@@ -52,6 +52,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `ferrotensor`: `Tensor::where_cond` (`ft.where` in Python) returned NaN wherever the side it did not pick held an infinity or a NaN, because it computed `a * mask + b * (1 - mask)`: `where_cond(x > 0, x.log(), 0)` was NaN where `x` is 0. A `where_select` kernel now copies the picked value, and an element's gradient goes only to the side that supplied it.
 
 ### Documentation
+- The README, `AGENTS.md`, the CLI README and `docs/testing-on-your-gpu.md` list the Linux packages a fresh Ubuntu needs (`build-essential`, `pkg-config`, `libvulkan1`, `mesa-vulkan-drivers`), how to get Rust 1.88+ and `hf`, and the three Ollama commands for an exported GGUF file. Checked on a fresh Ubuntu 24.04 machine (AWS c7i.xlarge, software Vulkan) on 30 November 2026 with release 0.7.3; AMD and Intel GPUs were not tested.
 - `benchmarks/RESULTS.md` gains the inference and pretraining measurements of 29 and 30 November 2026 on one NVIDIA A10G (decode against a baseline and against llama.cpp on Vulkan, 8-bit speed and held-out loss, the 4-bit rounding test, speculation, Muon and `f16-mixed`), and `AGENTS.md` gives the new held-out losses for f16, `--q8-weights` and `--q4-weights` and the 8-bit decode speed.
 
 ## [0.7.3] - 2026-11-26

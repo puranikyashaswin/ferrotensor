@@ -44,6 +44,17 @@ is in the [CLI README](ferrotensor-cli/README.md).
 | 6 | `ferrotensor export-gguf --model outputs/merged --out model.gguf` | Writes the model as one GGUF v3 file (f16, or `--f32`) for llama.cpp and Ollama; `--lora` adds an adapter while writing. Written to the GGUF v3 specification; llama.cpp loaded the SmolLM2-1.7B file on one A10G run and matched Ferrotensor's greedy completion of one prompt, two tokens ([results](benchmarks/RESULTS.md#real-hardware-run-16-november-2026)) |
 | 7 | `ferrotensor pretrain --data corpus.txt --out outputs/tiny` | Trains a small model from random weights with a byte-level tokenizer, or with `--tokenizer bpe` a BPE one learned from the corpus, for learning and experiments; `generate --raw` loads the result |
 
+To run the exported file in Ollama, write a `Modelfile` with the one line
+`FROM ./model.gguf`, then:
+
+```bash
+ollama create NAME -f Modelfile
+ollama run NAME
+```
+
+Ollama picks the chat template from the file (it logged `using autodetected
+template chatml` with Ollama 0.40.17).
+
 `eval`, `generate` and `train` (every setting chosen by hand) are in the same
 CLI. For scripts and coding agents, `--json` and shared exit codes are listed
 in [AGENTS.md](AGENTS.md).
@@ -122,7 +133,8 @@ the same recipe to the same held-out loss as the A10G with that build (2.4250
 
 ## Install
 
-You need Rust 1.88+ (`rustup` is enough). On macOS no other setup is needed.
+You need Rust 1.88+ (`rustup` is enough). On Linux, see [On Linux](#on-linux)
+below for the packages a fresh machine needs.
 
 ```bash
 cargo add ferrotensor           # the tensor API, in your project
@@ -133,6 +145,28 @@ pip install ferrotensor         # Python bindings (macOS arm64 and Linux x86_64 
 To check your GPU in one command, `ferrotensor info --check` lists the adapters
 wgpu can see and runs the matmul, softmax and RMSNorm kernels against a CPU
 reference ([details](docs/testing-on-your-gpu.md)).
+
+### On Linux
+
+A fresh Ubuntu needs these packages before `cargo install` and before the first run:
+
+```bash
+sudo apt-get install -y build-essential pkg-config libvulkan1 mesa-vulkan-drivers
+```
+
+`build-essential` gives cargo a C linker; without it `cargo install` stops with
+``error: linker `cc` not found``. `libvulkan1` is the Vulkan loader and
+`mesa-vulkan-drivers` holds Mesa's Vulkan drivers, including lavapipe, the
+software one for a machine with no GPU. NVIDIA cards use NVIDIA's own driver.
+Take Rust 1.88+ from [rustup](https://rustup.rs): the `rustc` in Ubuntu's apt
+is older. To see which Vulkan devices exist, install `vulkan-tools` and run
+`vulkaninfo --summary`; `ferrotensor info --check` then runs the kernel check.
+
+Checked on a fresh Ubuntu 24.04 machine (AWS c7i.xlarge, software Vulkan) on
+30 November 2026 with release 0.7.3: these packages and a rustup toolchain were
+enough for `cargo install ferrotensor-cli --locked`, `info --check`, `finetune`,
+`eval`, `chat`, `merge` and `export-gguf`, and Ollama 0.40.17 ran the exported
+file. Other GPUs on Linux were not part of that check.
 
 ## Quickstart
 
@@ -316,6 +350,14 @@ hf download HuggingFaceTB/SmolLM2-135M
 cargo run -p ferrotensor-cli --release -- finetune \
   --model HuggingFaceTB/SmolLM2-135M \
   --data ./data/train.jsonl
+```
+
+On Ubuntu, get `hf` from pipx, and put `~/.local/bin` on your `PATH`:
+
+```bash
+sudo apt-get install -y pipx
+pipx install "huggingface_hub[cli]"
+pipx ensurepath
 ```
 
 `chat` needs a tokenizer with the ChatML tokens for now (SmolLM2 has them,
