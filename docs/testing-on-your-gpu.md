@@ -44,6 +44,10 @@ cargo install ferrotensor-cli
 ferrotensor info
 ```
 
+On Linux, install the packages in the
+[README](../README.md#on-linux) first, and check Vulkan with
+`vulkaninfo --summary`.
+
 `info` is in `ferrotensor-cli` 0.4.0 and later.
 
 This lists every adapter wgpu can open on your machine and marks the one

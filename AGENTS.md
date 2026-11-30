@@ -17,11 +17,26 @@ ferrotensor info --check --json # the GPU wgpu uses, and a kernel self-check
 ```
 
 From a checkout, replace `ferrotensor` with `cargo run -p ferrotensor-cli --release --`.
+
+On Linux, install the C linker and the Vulkan packages first, and take Rust
+1.88+ from [rustup](https://rustup.rs) (Ubuntu's apt `rustc` is older):
+
+```bash
+sudo apt-get install -y build-essential pkg-config libvulkan1 mesa-vulkan-drivers
+```
+
+Without `build-essential`, `cargo install` stops with ``error: linker `cc` not found``.
+`mesa-vulkan-drivers` includes the software Vulkan driver for a machine with no
+GPU; NVIDIA cards use NVIDIA's own driver. `vulkaninfo --summary` (package
+`vulkan-tools`) lists the Vulkan devices. The full note and the machine that
+checked it are in the [README](README.md#on-linux).
+
 A model is a Hugging Face checkpoint directory with `config.json`,
 `tokenizer.json` and `*.safetensors`. `--model` also takes a Hugging Face model
 id that is already in the cache (`hf download HuggingFaceTB/SmolLM2-135M`, then
 `--model HuggingFaceTB/SmolLM2-135M`); an existing directory of that name wins,
-and nothing is downloaded.
+and nothing is downloaded. On Ubuntu, get `hf` with `sudo apt-get install -y pipx`,
+`pipx install "huggingface_hub[cli]"` and `pipx ensurepath`.
 
 ## The one-command path
 
@@ -38,6 +53,10 @@ ferrotensor pretrain --data corpus.txt --out outputs/tiny-bpe --tokenizer bpe --
 ferrotensor pretrain --data corpus.txt --out outputs/tiny-muon --optimizer muon --json  # Muon on the projection matrices, AdamW on the rest
 ferrotensor pretrain --data corpus.txt --out outputs/tiny-mixed --precision f16-mixed --json  # f32 weights, f16 copies for the matmuls, dynamic loss scale
 ```
+
+To run the GGUF file in Ollama, write a `Modelfile` that holds `FROM ./model.gguf`,
+then `ollama create NAME -f Modelfile` and `ollama run NAME`. Ollama picks the chat
+template from the file (checked with Ollama 0.40.17).
 
 `chat` needs a ChatML model such as SmolLM2 (the tokenizers of TinyLlama and
 Llama 3 lack the tokens; train a Llama 3 model with `--no-chat-template`);
