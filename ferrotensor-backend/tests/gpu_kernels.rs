@@ -33,7 +33,9 @@ fn gpu() -> &'static Gpu {
     GPU.get_or_init(|| {
         let ctx = pollster::block_on(WgpuContext::new());
         let engine = ComputeEngine::new(&ctx);
-        // The f32 tolerances below are for the scalar attention kernels.
+        // The f32 tolerances below are for the scalar attention kernels. The
+        // matmul stays on the router's choice: cooperative matrices by default
+        // on Vulkan NVIDIA, which `maybe_f16` and `coop_active` below allow for.
         engine.set_flash_coop(false);
         Gpu { ctx, engine }
     })

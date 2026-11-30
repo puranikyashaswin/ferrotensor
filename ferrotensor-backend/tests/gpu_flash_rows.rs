@@ -2,12 +2,12 @@
 //! inside the kernels, against CPU references.
 //!
 //! The cooperative kernels need a GPU with f16 cooperative matrices (16x16x16,
-//! f32 accumulation), subgroups of 32 threads and `FERROTENSOR_EXPERIMENTAL=1`;
-//! without them those tests print why they skipped and pass. The RoPE
+//! f32 accumulation) and subgroups of 32 threads (on by default for Vulkan
+//! NVIDIA, else with `FERROTENSOR_EXPERIMENTAL=1`); without them those tests print why they skipped and pass. The RoPE
 //! fallback test runs on any GPU. Run them with:
 //!
 //! ```text
-//! FERROTENSOR_EXPERIMENTAL=1 cargo test -p ferrotensor-backend --test gpu_flash_rows -- --ignored --test-threads=1
+//! cargo test -p ferrotensor-backend --test gpu_flash_rows -- --ignored --test-threads=1
 //! ```
 
 #![allow(clippy::unwrap_used, clippy::panic, clippy::too_many_arguments)]
@@ -44,7 +44,7 @@ fn flash_gpu(test: &str) -> Option<&'static Gpu> {
     } else {
         eprintln!(
             "{test}: skipped, {} has no f16 cooperative matrices with f32 accumulation \
-             (or FERROTENSOR_EXPERIMENTAL is not 1)",
+             (or the adapter is not Vulkan NVIDIA and FERROTENSOR_EXPERIMENTAL is not 1, or it is 0)",
             g.ctx.adapter_info()
         );
         None
@@ -158,11 +158,11 @@ const fn case(b: usize, (sq, sk): (usize, usize), (h, hkv): (usize, usize), caus
     }
 }
 
-/// Lengths around the 16-row blocks and the 32- and 64-row tiles (1 to 17,
-/// 33, 65, 255, 256), GQA with groups of 3, 3 and 1 (9/3, 15/5, 32/32 heads),
+/// Lengths around the 16-row blocks and the 32- and 64-row tiles (32, 33,
+/// 65, 255, 256; shorter calls stay scalar, see `short_prompts_stay_scalar`), GQA with groups of 3, 3 and 1 (9/3, 15/5, 32/32 heads),
 /// and non-causal calls with other key lengths.
 const CASES: &[Case] = &[
-    case(1, (17, 17), (2, 2), true),
+    case(1, (32, 32), (2, 2), true),
     case(1, (33, 33), (2, 2), true),
     case(1, (65, 65), (3, 3), true),
     case(1, (255, 255), (9, 3), true),
@@ -350,6 +350,37 @@ fn a_single_query_ignores_the_row_size() {
     assert_near("one query", &read(g, &out), &v, (1e-6, 1e-5));
 }
 
+/// Fewer than `FLASH_MIN_ROWS` (32) query rows run on the scalar kernels,
+/// where the coop pipelines cost more to compile than the call saves; 32 rows
+/// and more run on the coop kernels. Both give the CPU result.
+#[test]
+#[ignore = "needs a GPU; run with --ignored --test-threads=1"]
+fn short_prompts_stay_scalar() {
+    let Some(g) = flash_gpu("short_prompts_stay_scalar") else {
+        return;
+    };
+    g.engine.set_flash_rows(0);
+    for (n, (sq, routed)) in [(1, false), (7, false), (17, false), (31, false), (32, true)]
+        .into_iter()
+        .enumerate()
+    {
+        let c = case(1, (sq, sq), (3, 3), true);
+        let name = c.name();
+        let inputs = c.inputs(1_100 + 4 * n as u64);
+        let [q, k, v, _] = &inputs;
+        let (want, _) = cpu_attention(q, k, v, None, c.dims(), c.visible());
+        let runs = g.engine.flash_coop_runs();
+        let got = run(g, &c, &inputs);
+        let step = u64::from(routed);
+        assert_eq!(
+            g.engine.flash_coop_runs(),
+            (runs.0 + step, runs.1 + step),
+            "{name}: routed={routed}"
+        );
+        assert_near(&format!("fwd {name}"), &got.out, &want, (2e-3, 1e-2));
+    }
+}
+
 // ---------------------------------------------------------------------------
 // RoPE inside the kernels
 // ---------------------------------------------------------------------------
@@ -413,7 +444,7 @@ fn rope_host(
 /// Calls with RoPE: a base frequency and the position of the first row. The
 /// positions start at 0 and past it; the bases are the common ones.
 const ROPE_CASES: &[(Case, f32, u32)] = &[
-    (case(1, (17, 17), (2, 2), true), 10_000.0, 0),
+    (case(1, (47, 47), (2, 2), true), 10_000.0, 0),
     (case(1, (100, 100), (3, 3), true), 10_000.0, 5),
     (case(1, (256, 256), (9, 3), true), 100_000.0, 0),
     (case(2, (130, 130), (15, 5), true), 100_000.0, 37),

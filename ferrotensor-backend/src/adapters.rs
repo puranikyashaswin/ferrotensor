@@ -511,4 +511,77 @@ mod tests {
         assert_eq!(max_abs_diff(&[1.0], &[1.0, 2.0]), f32::INFINITY);
         assert_eq!(max_abs_diff(&[1.0, 2.0], &[1.5, 2.0]), 0.5);
     }
+
+    #[test]
+    fn the_policy_follows_the_experimental_variable() {
+        use CoopPolicy::{Default, Forced, Off};
+        for (value, want) in [
+            (None, Default),
+            (Some(""), Default),
+            (Some("  "), Default),
+            (Some("1"), Forced),
+            (Some(" 1 "), Forced),
+            (Some("0"), Off),
+            // What 1 alone opted in to before the default changed: anything
+            // else keeps the feature off.
+            (Some("true"), Off),
+            (Some("on"), Off),
+            (Some("2"), Off),
+            (Some("off"), Off),
+        ] {
+            assert_eq!(CoopPolicy::from_env_value(value), want, "{value:?}");
+        }
+    }
+
+    fn config(m: u32, n: u32, k: u32, ab: &'static str, cr: &'static str) -> CoopMatrixConfig {
+        CoopMatrixConfig {
+            m,
+            n,
+            k,
+            ab_type: ab,
+            cr_type: cr,
+            saturating_accumulation: false,
+        }
+    }
+
+    #[test]
+    fn only_vulkan_nvidia_with_the_f16_shape_and_32_thread_subgroups_is_on_by_default() {
+        use wgpu::Backend::{Dx12, Metal, Vulkan};
+        let good = [
+            config(8, 8, 8, "f32", "f32"),
+            config(16, 16, 16, "f16", "f32"),
+        ];
+        let allowed = |backend, vendor, sizes, configs: &[CoopMatrixConfig]| {
+            coop_default_allowed(backend, vendor, sizes, configs)
+        };
+        assert!(allowed(Vulkan, 0x10de, (32, 32), &good));
+        // Each of the four conditions alone turns it off.
+        assert!(!allowed(Metal, 0x10de, (32, 32), &good));
+        assert!(!allowed(Dx12, 0x10de, (32, 32), &good));
+        assert!(!allowed(Vulkan, 0x1002, (32, 32), &good), "AMD");
+        assert!(!allowed(Vulkan, 0x8086, (32, 32), &good), "Intel");
+        assert!(!allowed(Vulkan, 0x10de, (32, 64), &good), "subgroup range");
+        assert!(!allowed(Vulkan, 0x10de, (16, 16), &good), "subgroup size");
+        assert!(!allowed(Vulkan, 0x10de, (32, 32), &[]), "no shapes");
+        for bad in [
+            config(16, 16, 16, "f16", "f16"),
+            config(16, 16, 8, "f16", "f32"),
+            config(8, 8, 8, "f16", "f32"),
+            config(16, 16, 16, "f32", "f32"),
+        ] {
+            assert!(!allowed(Vulkan, 0x10de, (32, 32), &[bad]));
+        }
+    }
+
+    #[test]
+    fn the_default_states_have_stable_names() {
+        for (state, name) in [
+            (CoopDefault::On, "on"),
+            (CoopDefault::Off, "off"),
+            (CoopDefault::Forced, "forced"),
+            (CoopDefault::Refused, "refused by self-check"),
+        ] {
+            assert_eq!(state.as_str(), name);
+        }
+    }
 }

@@ -1,12 +1,13 @@
 //! The cooperative-matrix matmul and flash attention against CPU references.
 //!
 //! These need a GPU with f16 cooperative matrices (16x16x16, f32
-//! accumulation) and subgroups of 32 threads, and `FERROTENSOR_EXPERIMENTAL=1`
-//! so the device asks for them; otherwise each test prints why it skipped and
-//! passes. Run them with:
+//! accumulation) and subgroups of 32 threads. A Vulkan NVIDIA device asks for
+//! them by default; any other device needs `FERROTENSOR_EXPERIMENTAL=1`, and
+//! `FERROTENSOR_EXPERIMENTAL=0` turns them off. Otherwise each test prints why
+//! it skipped and passes. Run them with:
 //!
 //! ```text
-//! FERROTENSOR_EXPERIMENTAL=1 cargo test -p ferrotensor-backend --test gpu_coop -- --ignored --test-threads=1
+//! cargo test -p ferrotensor-backend --test gpu_coop -- --ignored --test-threads=1
 //! ```
 
 #![allow(clippy::unwrap_used, clippy::panic)]
@@ -42,7 +43,7 @@ fn coop_gpu(test: &str) -> Option<&'static Gpu> {
     } else {
         eprintln!(
             "{test}: skipped, {} has no f16 cooperative matrices with f32 accumulation \
-             (or FERROTENSOR_EXPERIMENTAL is not 1)",
+             (or the adapter is not Vulkan NVIDIA and FERROTENSOR_EXPERIMENTAL is not 1, or it is 0)",
             g.ctx.adapter_info()
         );
         None
@@ -353,6 +354,62 @@ fn products_of_32_to_63_rows_take_the_coop_kernel() {
             assert!(e < 2e-5, "{m}x{k}x{n} transposed_b {transposed_b}: {e:e}");
         }
     }
+}
+
+/// `set_coop_routed(false)` in the middle of a run sends the next product to
+/// the f32 kernel: its error against f64 drops from f16 rounding of `a`
+/// (about 1e-3) to f32 rounding (below 1e-5), and the router sends the call
+/// after `set_coop_routed(true)` back to the coop kernel. This is what the
+/// overflow guards rely on.
+#[test]
+#[ignore = "needs a GPU; run with --ignored --test-threads=1"]
+fn turning_coop_off_mid_run_gives_the_f32_result_from_that_call() {
+    let Some(g) = coop_gpu("turning_coop_off_mid_run_gives_the_f32_result_from_that_call") else {
+        return;
+    };
+    if !g.engine.coop_matmul_active() {
+        eprintln!(
+            "turning_coop_off_mid_run_gives_the_f32_result_from_that_call: skipped, the kernel is off here"
+        );
+        return;
+    }
+    let (m, k, n) = (64, 256, 128);
+    // `a` is not f16-representable, so the coop kernel's rounding shows.
+    let a = rand_vec(m * k, 41);
+    let b = f16_round(&rand_vec(k * n, 42));
+    let want = cpu_matmul(&a, &b, (m, k, n));
+    let a_t = UnifiedTensor::new(&g.ctx, &a, &[m, k]);
+    let b_t = UnifiedTensor::from_f32_as_f16(&g.ctx, &b, &[k, n]);
+    let product = || {
+        let out = UnifiedTensor::zeros(&g.ctx, &[m, n]);
+        g.engine.matmul_f16b(&g.ctx, &a_t, &b_t, &out);
+        pollster::block_on(out.to_vec(&g.ctx)).unwrap()
+    };
+    let error = |got: &[f32]| {
+        got.iter()
+            .zip(&want)
+            .map(|(&x, &w)| (f64::from(x) - w).abs())
+            .fold(0.0f64, f64::max)
+    };
+    let routed = error(&product());
+    g.engine.set_coop_routed(false);
+    assert!(!g.engine.coop_matmul_active());
+    let scalar = error(&product());
+    g.engine.set_coop_routed(true);
+    assert!(g.engine.coop_matmul_active());
+    let routed_again = error(&product());
+    assert!(
+        routed > 1e-4,
+        "the coop call rounds a to f16: error {routed}"
+    );
+    assert!(
+        scalar < 1e-4,
+        "the f32 call after the switch: error {scalar}"
+    );
+    assert!(
+        routed_again > 1e-4,
+        "turning it back on routes to coop: error {routed_again}"
+    );
 }
 
 #[test]
@@ -686,7 +743,7 @@ fn flash_gpu(test: &str) -> Option<&'static Gpu> {
     } else {
         eprintln!(
             "{test}: skipped, {} has no f16 cooperative matrices with f32 accumulation \
-             (or FERROTENSOR_EXPERIMENTAL is not 1)",
+             (or the adapter is not Vulkan NVIDIA and FERROTENSOR_EXPERIMENTAL is not 1, or it is 0)",
             g.ctx.adapter_info()
         );
         None
@@ -795,8 +852,8 @@ const FLASH_CASES: &[FlashCase] = &[
     },
     FlashCase {
         b: 1,
-        sq: 17,
-        sk: 17,
+        sq: 47,
+        sk: 47,
         h: 2,
         hkv: 2,
         causal: true,

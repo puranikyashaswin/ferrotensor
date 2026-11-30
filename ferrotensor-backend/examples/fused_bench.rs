@@ -2,12 +2,13 @@
 //! they replace, on the projections of SmolLM2-135M and SmolLM2-1.7B.
 //!
 //! Run with:
-//! `FERROTENSOR_EXPERIMENTAL=1 cargo run --release -p ferrotensor-backend --example fused_bench`
+//! `cargo run --release -p ferrotensor-backend --example fused_bench`
 //!
 //! Flags: `--quick` runs one small model, one batch and one repetition;
 //! `--calls N` (default 20) and `--reps N` (default 5) set the timing loop:
 //! `reps` batches of `calls` back-to-back runs, each batch ending with a wait
-//! for the GPU. Without f16 cooperative matrices it says so and exits.
+//! for the GPU. Without f16 cooperative matrices (on by default for Vulkan
+//! NVIDIA, else with `FERROTENSOR_EXPERIMENTAL=1`) it says so and exits.
 //!
 //! Output: one JSON object per line and variant, with `model`, `case`, `m`
 //! (rows: tokens per step), `variant` (`"separate"`: the kernels the fused
@@ -420,8 +421,8 @@ fn main() {
     );
     if !engine.coop_matmul_available() {
         eprintln!(
-            "fused_bench: this device has no f16 cooperative matrices (or FERROTENSOR_EXPERIMENTAL \
-             is not 1); nothing to time"
+            "fused_bench: this device has no f16 cooperative matrices (or it is not Vulkan NVIDIA \
+             and FERROTENSOR_EXPERIMENTAL is not 1, or it is 0); nothing to time"
         );
         return;
     }
