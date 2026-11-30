@@ -136,10 +136,8 @@ fn merge_adds_the_adapter_to_the_residual_and_the_start_gives_back_the_base() {
     let mut trained = start_ckpt;
     for (i, (name, (_, values))) in trained.tensors.iter_mut().enumerate() {
         if name.contains("lora_B") {
-            for (v, d) in values
-                .iter_mut()
-                .zip(pseudo_random(values.len(), 9 + i as u64, 0.05))
-            {
+            let shift = pseudo_random(values.len(), 9 + i as u64, 0.05);
+            for (v, d) in values.iter_mut().zip(shift) {
                 *v += d;
             }
         }
