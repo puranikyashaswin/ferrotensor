@@ -11,7 +11,7 @@
 //! failed verdict keeps the kernels off for that adapter, driver and version.
 //! `FERROTENSOR_EXPERIMENTAL=1` skips the check.
 
-use super::autotune_cache::{cache_path, header_text, write_atomic, Platform};
+use super::autotune_cache::{cache_path, write_atomic, Platform};
 use super::{adapter_header, CoopConfig, CoopTile};
 use crate::adapters::CheckResult;
 use crate::engine::{ComputeEngine, Epilogue, MatmulPath};
@@ -311,6 +311,7 @@ impl ComputeEngine {
 #[cfg(test)]
 #[allow(clippy::expect_used)]
 mod tests {
+    use super::super::autotune_cache::header_text;
     use super::*;
 
     fn header() -> String {
