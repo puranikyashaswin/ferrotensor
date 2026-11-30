@@ -1380,10 +1380,20 @@ async fn evaluate(
     Ok((loss, tokens))
 }
 
-/// Fewest rows of a pass that the cooperative-matrix kernels can take (the
-/// matmul's and the flash attention's minimum). A pass of fewer rows runs on
-/// the f32 kernels and needs no overflow check.
-const COOP_MIN_ROWS: usize = 32;
+/// Fewest rows of a pass whose projections can run on the cooperative-matrix
+/// matmul (the backend's minimum). Only an f16 weight takes that kernel.
+const COOP_MIN_ROWS: usize = ferrotensor_backend::COOP_MIN_ROWS as usize;
+
+/// Fewest rows of a pass whose attention can run on the cooperative-matrix
+/// flash kernels, whatever the weight type (`FLASH_MIN_ROWS` in the backend).
+const FLASH_COOP_MIN_ROWS: usize = 32;
+
+/// Whether a pass of `rows` rows can reach a cooperative-matrix kernel, so its
+/// overflow counter is worth reading. A shorter pass with f32 weights runs on
+/// the f32 kernels and needs no check or counter readback.
+fn coop_may_run(base: &Loaded, rows: usize) -> bool {
+    rows >= FLASH_COOP_MIN_ROWS || (rows >= COOP_MIN_ROWS && base.f16_weights)
+}
 
 /// Whether a coop-fallback warning has been printed in this process.
 static COOP_FALLBACK_WARNED: std::sync::atomic::AtomicBool =
@@ -1961,7 +1971,7 @@ async fn generate_tokens(
     } else {
         tokens.len()
     };
-    let coop_before = if prompt_rows >= COOP_MIN_ROWS {
+    let coop_before = if coop_may_run(base, prompt_rows) {
         coop_overflows_before(base).await?
     } else {
         None
@@ -4448,6 +4458,12 @@ mod tests {
     /// stop token in the middle, and at a stop token that is the first pick;
     /// a second turn then reuses the cache the first one left.
     fn check_ahead_parity(base: &Loaded) {
+        // The counts below are of ids read. A pass of 2 rows or more with f16
+        // weights also reads the overflow counter around it when the coop
+        // kernels are routed, so they are off here, as the kernels were for
+        // these short passes before.
+        base.engine.set_coop_routed(false);
+        base.engine.set_flash_coop(false);
         let model = build_model(base, None, false).unwrap();
         assert!(model.supports_token_buffer(&base.engine));
         let count = 24;
@@ -5483,6 +5499,10 @@ mod tests {
             let dir = std::env::temp_dir()
                 .join(format!("ferrotensor-spec-{name}-{}", std::process::id()));
             let base = tiny_base_with(&dir, f32_weights);
+            // The readback counts are of ids; keep the overflow counter out of
+            // them (see `check_ahead_parity`).
+            base.engine.set_coop_routed(false);
+            base.engine.set_flash_coop(false);
             // The build takes the checkpoint, so one model serves both KV types.
             let model = build_model(&base, None, false).unwrap();
             for kv in [KvCacheDtype::F32, KvCacheDtype::F16] {

@@ -33,7 +33,7 @@ mod training;
 
 pub use attention::{AttentionOptions, RopeFreqs, RopeTableError};
 pub(crate) use coop::{autotune_requested, coop_check_failed};
-pub use coop::{AutotuneReport, CoopConfig, CoopTile, AUTOTUNE_ENV};
+pub use coop::{AutotuneReport, CoopConfig, CoopTile, AUTOTUNE_ENV, MIN_ROWS as COOP_MIN_ROWS};
 pub use flash_coop::FLASH_COOP_ENV;
 pub use fused_decode::QkvSplit;
 pub use lora_group::{LoraGrad, LoraMirror, LoraProj, LORA_GROUP_MAX, LORA_GROUP_MAX_RANK};
