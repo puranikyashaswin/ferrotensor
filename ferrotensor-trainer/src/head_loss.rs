@@ -72,11 +72,11 @@ fn head_dims(
     chunk_rows: usize,
 ) -> Result<(usize, usize, usize), TrainError> {
     let width = hidden.data.shape.last().copied().unwrap_or(0);
-    let vocab = head.weight.data.shape.last().copied().unwrap_or(0);
+    let vocab = head.out_features();
     if chunk_rows == 0 {
         return Err(TrainError("a chunk needs at least one row".into()));
     }
-    if width == 0 || head.weight.data.shape.first() != Some(&width) {
+    if width == 0 || head.in_features() != width {
         return Err(TrainError(format!(
             "hidden states of width {width} do not fit a head of shape {:?}",
             head.weight.data.shape

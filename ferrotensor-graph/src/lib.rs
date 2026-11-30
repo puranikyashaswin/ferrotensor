@@ -6,6 +6,7 @@
 use crate::family::Act;
 use ferrotensor_autograd::{adapters_enabled, Tensor};
 use ferrotensor_backend::{ComputeEngine, DType, Epilogue, RopeFreqs, UnifiedTensor, WgpuContext};
+use std::cell::RefCell;
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -122,6 +123,11 @@ pub struct Linear {
     /// input gradient read it; `weight` stays the f32 master that the
     /// optimizer updates. Clones of the layer share its buffer.
     pub half: Option<UnifiedTensor>,
+    /// Whether `weight` is stored `[out, in]`, as the embedding table a tied
+    /// `lm_head` reads, instead of `[in, out]`. Only [`Linear::tied`] sets
+    /// it. Read the sizes through [`in_features`](Self::in_features) and
+    /// [`out_features`](Self::out_features), which know the layout.
+    pub transposed: bool,
 }
 
 impl Linear {
@@ -138,6 +144,9 @@ impl Linear {
                 }
                 Tensor::lora_matmul(x, &self.weight, (&lora.a, &lora.b), scale, engine)
             }
+            // The head of a tied model reads the embedding table as it is
+            // stored. `tied` makes it with no adapter or f16 copy.
+            None if self.transposed => Tensor::matmul_bt(x, &self.weight, engine),
             None => match &self.half {
                 Some(half) => Tensor::matmul_half(x, &self.weight, half, engine),
                 None => Tensor::matmul(x, &self.weight, engine),
@@ -173,7 +182,9 @@ impl Linear {
                     && lora.a.data.dtype == DType::FP32
                     && lora.b.data.dtype == DType::FP32
             });
-        self.bias.is_none()
+        // The decode kernels read a `[in, out]` weight.
+        !self.transposed
+            && self.bias.is_none()
             && self.half.is_none()
             && matches!(self.weight.data.dtype, DType::FP32 | DType::FP16)
             && adapter_fits
@@ -198,7 +209,7 @@ impl Linear {
     ) {
         let ctx = &x.ctx;
         let inputs = x.data.shape.last().copied().unwrap_or(0);
-        let outputs = self.weight.data.shape[1];
+        let outputs = self.out_features();
         let x2 = x.data.reshaped(&[1, inputs]);
         let out2 = out.reshaped(&[1, outputs]);
         engine.matmul_into(ctx, &x2, &self.weight.data, &out2, Epilogue::ACCUMULATE);
@@ -217,7 +228,54 @@ impl Linear {
             bias: None,
             lora: None,
             half: None,
+            transposed: false,
         }
+    }
+
+    /// The head of a tied model: a layer that reads the frozen f16 embedding
+    /// `table` (`[vocab, hidden]`) as its `[out, in]` weight, so the model
+    /// keeps one copy of it.
+    ///
+    /// Returns `None` unless `table` is a 2-D f16 tensor that needs no
+    /// gradient; any other head keeps a `[in, out]` copy of its own.
+    #[expect(
+        clippy::arc_with_non_send_sync,
+        reason = "tensors are single-threaded handles (the autograd crate allows the same)"
+    )]
+    pub fn tied(table: &Tensor) -> Option<Self> {
+        if table.data.dtype != DType::FP16 || table.requires_grad || table.data.shape.len() != 2 {
+            return None;
+        }
+        // A new leaf over the same buffer: it has a gradient slot of its own,
+        // and `requires_grad` does not follow the table when that trains.
+        let weight = Tensor {
+            data: Arc::clone(&table.data),
+            grad: Arc::new(RefCell::new(None)),
+            ctx: table.ctx.clone(),
+            creator: None,
+            requires_grad: false,
+        };
+        Some(Self {
+            transposed: true,
+            ..Self::new(weight)
+        })
+    }
+
+    /// The width of the input: `weight` rows, or its columns when
+    /// [`transposed`](Self::transposed).
+    pub fn in_features(&self) -> usize {
+        self.weight_dim(usize::from(self.transposed))
+    }
+
+    /// The width of the output: `weight` columns, or its rows when
+    /// [`transposed`](Self::transposed).
+    pub fn out_features(&self) -> usize {
+        self.weight_dim(usize::from(!self.transposed))
+    }
+
+    /// Size `axis` of the weight, 0 for a weight that is not 2-D.
+    fn weight_dim(&self, axis: usize) -> usize {
+        self.weight.data.shape.get(axis).copied().unwrap_or(0)
     }
 
     /// A layer with a LoRA adapter and no bias.
@@ -227,6 +285,7 @@ impl Linear {
             bias: None,
             lora: Some(lora),
             half: None,
+            transposed: false,
         }
     }
 

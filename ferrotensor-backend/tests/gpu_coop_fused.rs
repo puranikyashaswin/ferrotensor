@@ -20,10 +20,14 @@
 
 #![allow(clippy::unwrap_used, clippy::panic, clippy::too_many_arguments)]
 
+#[path = "common/gpu_lock.rs"]
+mod gpu_lock;
+
 use ferrotensor_backend::{
     ComputeEngine, CoopConfig, CoopTile, Epilogue, FusedA, FusedOut, FusedSpec, UnifiedTensor,
     WgpuContext,
 };
+use gpu_lock::GpuLock;
 use std::sync::OnceLock;
 
 struct Gpu {
@@ -31,13 +35,18 @@ struct Gpu {
     engine: ComputeEngine,
 }
 
-fn gpu() -> &'static Gpu {
+/// The shared GPU and the lock that keeps every other test of this binary
+/// off it; hold the lock (`let (_lock, g) = gpu();`) for the whole test.
+fn gpu() -> (GpuLock, &'static Gpu) {
+    // Take the lock before the first test creates the device.
+    let lock = gpu_lock::lock();
     static GPU: OnceLock<Gpu> = OnceLock::new();
-    GPU.get_or_init(|| {
+    let gpu = GPU.get_or_init(|| {
         let ctx = pollster::block_on(WgpuContext::new());
         let engine = ComputeEngine::new(&ctx);
         Gpu { ctx, engine }
-    })
+    });
+    (lock, gpu)
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -292,7 +301,7 @@ const TAILS: [Tail; 4] = [
 #[test]
 #[ignore = "needs a GPU; run with --ignored --test-threads=1"]
 fn plain_loader_matches_cpu_with_every_tail() {
-    let g = gpu();
+    let (_lock, g) = gpu();
     for mode in modes(g, "plain_loader_matches_cpu_with_every_tail") {
         for &(m, k, n) in SHAPES {
             let a = f16_round(&rand_vec(m * k, 1));
@@ -333,7 +342,7 @@ const SOURCE_WIDTHS: &[&[usize]] = &[
 #[test]
 #[ignore = "needs a GPU; run with --ignored --test-threads=1"]
 fn sources_loader_reads_the_matrices_side_by_side() {
-    let g = gpu();
+    let (_lock, g) = gpu();
     for mode in modes(g, "sources_loader_reads_the_matrices_side_by_side") {
         for (&widths, (m, n)) in SOURCE_WIDTHS.iter().zip([
             (256, 576),
@@ -388,7 +397,7 @@ fn sources_loader_reads_the_matrices_side_by_side() {
 #[test]
 #[ignore = "needs a GPU; run with --ignored --test-threads=1"]
 fn swiglu_loader_reads_silu_gate_times_up() {
-    let g = gpu();
+    let (_lock, g) = gpu();
     for mode in modes(g, "swiglu_loader_reads_silu_gate_times_up") {
         for &(m, k, n) in SHAPES {
             let gu: Vec<f32> = rand_vec(m * 2 * k, 5).iter().map(|v| v * 3.0).collect();
@@ -426,7 +435,7 @@ fn swiglu_loader_reads_silu_gate_times_up() {
 #[test]
 #[ignore = "needs a GPU; run with --ignored --test-threads=1"]
 fn swiglu_backward_epilogue_matches_cpu() {
-    let g = gpu();
+    let (_lock, g) = gpu();
     for mode in modes(g, "swiglu_backward_epilogue_matches_cpu") {
         for &(m, k, n) in SHAPES {
             // `dy[M, K] @ w[K, N]` is dH over the intermediate width N.
@@ -488,7 +497,7 @@ const SPLIT_WIDTHS: &[(usize, usize, &[usize])] = &[
 #[test]
 #[ignore = "needs a GPU; run with --ignored --test-threads=1"]
 fn column_split_equals_separate_products() {
-    let g = gpu();
+    let (_lock, g) = gpu();
     for mode in modes(g, "column_split_equals_separate_products") {
         for &(m, k, all_widths) in SPLIT_WIDTHS {
             for segments in 1..=4usize {
@@ -556,7 +565,7 @@ fn column_split_equals_separate_products() {
 #[test]
 #[ignore = "needs a GPU; run with --ignored --test-threads=1"]
 fn fused_qkv_equals_three_products_on_the_same_kernel() {
-    let g = gpu();
+    let (_lock, g) = gpu();
     for mode in modes(g, "fused_qkv_equals_three_products_on_the_same_kernel") {
         let (m, k) = (256usize, 576usize);
         let widths = [576usize, 192, 192];
@@ -618,7 +627,7 @@ fn fused_qkv_equals_three_products_on_the_same_kernel() {
 #[test]
 #[ignore = "needs a GPU; run with --ignored --test-threads=1"]
 fn invalid_specs_are_refused() {
-    let g = gpu();
+    let (_lock, g) = gpu();
     let (m, k, n) = (32usize, 16usize, 16usize);
     let a = tensor(g, &f16_round(&rand_vec(m * k, 41)), &[m, k]);
     let b = weight(g, &f16_round(&rand_vec(k * n, 42)), k, n, false);
@@ -757,7 +766,7 @@ fn invalid_specs_are_refused() {
 #[test]
 #[ignore = "needs a GPU; run with --ignored --test-threads=1"]
 fn fused_coop_counts_f16_overflow_and_poisons_its_tile() {
-    let g = gpu();
+    let (_lock, g) = gpu();
     if !g.engine.coop_matmul_available() {
         eprintln!(
             "fused_coop_counts_f16_overflow_and_poisons_its_tile: skipped, no cooperative matrices"
@@ -848,7 +857,7 @@ fn fused_coop_counts_f16_overflow_and_poisons_its_tile() {
 #[test]
 #[ignore = "needs a GPU; run with --ignored --test-threads=1"]
 fn split_fused_product_adds_the_slices_then_runs_the_epilogue_once() {
-    let g = gpu();
+    let (_lock, g) = gpu();
     if !g.engine.coop_matmul_available() {
         eprintln!(
             "split_fused_product_adds_the_slices_then_runs_the_epilogue_once: skipped, no cooperative matrices"

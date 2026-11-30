@@ -395,6 +395,45 @@ impl AutogradNode for MatMulNode {
     }
 }
 
+/// Backward node of [`Tensor::matmul_bt`]: `y = a @ b^T`.
+pub struct MatMulBtNode {
+    /// Left operand `[M, K]`.
+    pub a: Tensor,
+    /// Right operand `[N, K]`, used as its transpose.
+    pub b: Tensor,
+}
+impl AutogradNode for MatMulBtNode {
+    fn inputs(&self) -> Vec<Tensor> {
+        vec![self.a.clone(), self.b.clone()]
+    }
+    /// Gradients for each of [`inputs`](AutogradNode::inputs), in order.
+    fn backward(&self, grad: &UnifiedTensor, engine: &ComputeEngine) -> Vec<UnifiedTensor> {
+        // As in MatMulNode, an input that needs no gradient gets a
+        // placeholder that backward never reads.
+        let grad_a = if self.a.requires_grad {
+            // dA[M, K] = grad[M, N] @ b[N, K]: the plain layout, so b is
+            // read in the order it is stored.
+            let g = UnifiedTensor::empty(&self.a.ctx, &self.a.data.shape);
+            match self.b.data.dtype {
+                DType::FP16 => engine.matmul_f16b(&self.a.ctx, grad, &self.b.data, &g),
+                _ => engine.matmul(&self.a.ctx, grad, &self.b.data, &g),
+            }
+            g
+        } else {
+            UnifiedTensor::empty(&self.a.ctx, &[1])
+        };
+        let grad_b = if self.b.requires_grad {
+            // dB[N, K] = grad[M, N]^T @ a[M, K]
+            let g = UnifiedTensor::empty(&self.b.ctx, &self.b.data.shape);
+            engine.matmul_at(&self.a.ctx, grad, &self.a.data, &g);
+            g
+        } else {
+            UnifiedTensor::empty(&self.b.ctx, &[1])
+        };
+        vec![grad_a, grad_b]
+    }
+}
+
 /// Backward node of [`Tensor::matmul_half`]: `y = x @ half(w)` where `w` is an
 /// f32 master weight and `half` its f16 copy.
 pub struct MatMulHalfNode {
@@ -1454,6 +1493,45 @@ impl Tensor {
             DType::FP32 => engine.matmul(&a.ctx, &a.data, &b.data, &out_data),
         }
         let node = Arc::new(MatMulNode {
+            a: a.clone(),
+            b: b.clone(),
+        });
+        Tensor::with_creator(a.ctx.clone(), out_data, node)
+    }
+    /// Matrix product of `[M, K]` and the transpose of `[N, K]`: `[M, N]`,
+    /// with `b` read in the order it is stored.
+    ///
+    /// A tied `lm_head` uses this to read the embedding table `[vocab,
+    /// hidden]` directly, so the model keeps one copy of it. An f16 `b` is
+    /// widened inside the kernel and must not require a gradient; the
+    /// products and sums are f32. The input gradient is `grad @ b` and, for
+    /// an f32 `b` that requires one, the weight gradient is `grad^T @ a`.
+    ///
+    /// # Panics
+    ///
+    /// If `b` is f16 and requires a gradient, or is 4-bit or 8-bit: the
+    /// transposed read exists for f32 and f16 only.
+    #[expect(
+        clippy::panic,
+        reason = "documented precondition of an op that returns Tensor"
+    )]
+    pub fn matmul_bt(a: &Tensor, b: &Tensor, engine: &ComputeEngine) -> Tensor {
+        let out_shape = vec![a.data.shape[0], b.data.shape[0]];
+        let out_data = UnifiedTensor::empty(&a.ctx, &out_shape);
+        match b.data.dtype {
+            DType::FP16 => {
+                assert!(
+                    !b.requires_grad,
+                    "matmul_bt: an f16 right operand must not require a gradient"
+                );
+                engine.matmul_bt_f16b(&a.ctx, &a.data, &b.data, &out_data);
+            }
+            DType::FP32 => engine.matmul_bt(&a.ctx, &a.data, &b.data, &out_data),
+            DType::Q4 | DType::Q8 => {
+                panic!("matmul_bt: a 4-bit or 8-bit right operand is not supported")
+            }
+        }
+        let node = Arc::new(MatMulBtNode {
             a: a.clone(),
             b: b.clone(),
         });
