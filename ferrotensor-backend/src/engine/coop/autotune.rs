@@ -165,12 +165,12 @@ fn mode_from(get: &dyn Fn(&str) -> Option<String>) -> Mode {
 }
 
 /// Whether the environment asks for autotuning on a device that routes
-/// matmuls to the cooperative-matrix kernel. A context uses it to ask for
-/// timestamp queries.
-pub(crate) fn autotune_requested() -> bool {
+/// matmuls to the cooperative-matrix kernel (`coop_routes`: the policy asks
+/// the adapter for the feature). A context uses it to ask for timestamp
+/// queries. Autotuning stays opt-in whatever the policy.
+pub(crate) fn autotune_requested(coop_routes: bool) -> bool {
     let value = std::env::var(AUTOTUNE_ENV).ok();
-    crate::adapters::experimental_opt_in()
-        && matches!(parse_mode(value.as_deref()), Some(Mode::On | Mode::Retune))
+    coop_routes && matches!(parse_mode(value.as_deref()), Some(Mode::On | Mode::Retune))
 }
 
 /// The budget [`BUDGET_ENV`] sets, or the default when it is unset or not a

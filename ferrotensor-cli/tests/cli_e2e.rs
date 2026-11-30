@@ -1533,6 +1533,7 @@ fn chat_answers_each_line_until_exit() {
                 "cached_tokens",
                 "draft_tokens_accepted",
                 "draft_tokens_proposed",
+                "f16_overflows",
                 "new_tokens",
                 "prefill_seconds",
                 "prompt_tokens",

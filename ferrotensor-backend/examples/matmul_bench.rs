@@ -31,7 +31,8 @@
 //! `model`, `op`, `layout`, `m`, `k`, `n`, `tile` and `split` (the
 //! cooperative configuration, null for `router`), `us`, `tflops`, `gbs`
 //! (weight, `a` and output bytes over `us`), `gpu_us` and `reduce_us`. The
-//! fused products and `coop` need `FERROTENSOR_EXPERIMENTAL=1`.
+//! fused products and `coop` need the cooperative matrices: on by default
+//! for Vulkan NVIDIA, else with `FERROTENSOR_EXPERIMENTAL=1`.
 //!
 //! `--tiles` runs the same products on the cooperative kernel with every
 //! tile of `CoopTile::ALL` and `CoopTile::PIPELINED` forced (see
