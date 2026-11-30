@@ -56,15 +56,15 @@ impl Tile {
 }
 
 /// Environment variable that picks the kernel `Auto` runs for a decode
-/// product: `single` (the default) or `wide`. A benchmarking switch.
+/// product: `wide` (the default) or `single`. A benchmarking switch.
 pub(super) const DECODE_MATVEC_ENV: &str = "FERROTENSOR_DECODE_MATVEC";
 
 /// Whether `Auto` takes the wide kernel when the variable is unset.
-// Off: the wide kernel has not been timed on a GPU, and an unmeasured kernel
-// is not the automatic choice (the split decode matvec was automatic before
-// it was timed, and was slower). `FERROTENSOR_DECODE_MATVEC=wide` and
-// `MatmulPath::DecodeMatvecWide` run it for benchmarks.
-const AUTO_WIDE: bool = false;
+// On: in an NVIDIA A10G run (30 November 2026, benchmarks/RESULTS.md) the
+// wide kernel decoded faster than the single pass for every model and prompt
+// measured. `FERROTENSOR_DECODE_MATVEC=single` runs the single pass for
+// comparison.
+const AUTO_WIDE: bool = true;
 
 /// The decode matvec kernel `Auto` runs, fixed when the engine is built.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -76,7 +76,7 @@ pub(super) enum DecodeMode {
 }
 
 impl DecodeMode {
-    /// The mode without the variable: [`DecodeMode::Single`] while `AUTO_WIDE` is off.
+    /// The mode without the variable: [`DecodeMode::Wide`] while `AUTO_WIDE` is on.
     fn default_mode() -> Self {
         if AUTO_WIDE {
             Self::Wide
@@ -515,9 +515,9 @@ mod tests {
             Some(Tile { cols: 64, rows: 8 })
         );
         assert_eq!(auto_tile(DecodeMode::Wide, DType::FP16, 512), None);
-        // Without the variable the mode is today's: the single pass.
-        assert_eq!(DecodeMode::parse(None), Ok(DecodeMode::Single));
-        assert_eq!(DecodeMode::default_mode(), DecodeMode::Single);
+        // Without the variable the mode is the wide kernel.
+        assert_eq!(DecodeMode::parse(None), Ok(DecodeMode::Wide));
+        assert_eq!(DecodeMode::default_mode(), DecodeMode::Wide);
     }
 
     #[test]
