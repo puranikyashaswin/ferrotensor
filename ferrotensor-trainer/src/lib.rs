@@ -39,6 +39,7 @@ pub mod peft;
 pub mod pissa;
 pub mod pretrain;
 pub mod scaler;
+pub mod stall;
 
 pub use classify::{ClassifierStepStats, ClassifierTrainer};
 pub use data::{
@@ -48,6 +49,7 @@ pub use data::{
 pub use demo::{print_banner, run_demo, DemoConfig};
 pub use dpo::{DpoMeans, DpoStats};
 pub use scaler::{GradScaler, GradScalerStats};
+pub use stall::{StallGuard, DEFAULT_STALL_LIMIT};
 
 pub use distributed::FileGradSyncConfig;
 pub use head_loss::{
@@ -146,6 +148,8 @@ pub struct Trainer {
     /// [`with_deferred_loss_readback`](Self::with_deferred_loss_readback)).
     pub defer_loss_readback: bool,
     optimizer_step_count: usize,
+    /// Stops the run when it can no longer train (see [`StallGuard`]).
+    pub stall_guard: StallGuard,
     /// Per-row loss buffers of the current window, not yet read back.
     pending_rows: Vec<UnifiedTensor>,
     /// Stats of the sequences trained so far and not yet returned, in order.
@@ -234,6 +238,7 @@ impl Trainer {
             dropout_seed: 0,
             defer_loss_readback: false,
             optimizer_step_count: 0,
+            stall_guard: StallGuard::default(),
             pending_rows: Vec::new(),
             deferred: Vec::new(),
             backward_mark: None,
@@ -299,6 +304,14 @@ impl Trainer {
     /// The CLI does not call this.
     pub fn with_grad_scaler(mut self, scaler: GradScaler) -> Self {
         self.scaler = Some(scaler);
+        self
+    }
+
+    /// Stop with an error after `limit` optimizer steps in a row that were
+    /// skipped, or that had a non-finite loss (default
+    /// [`DEFAULT_STALL_LIMIT`]; 0 never stops).
+    pub fn with_stall_limit(mut self, limit: u32) -> Self {
+        self.stall_guard = StallGuard::new(limit);
         self
     }
 
@@ -734,9 +747,11 @@ impl Trainer {
         };
         let norm = scaled_norm * unscale.unwrap_or(1.0);
         stats.grad_norm = Some(norm);
+        // A window with no supervised tokens has no loss to judge.
+        let loss_not_finite = stats.tokens > 0 && !stats.loss.is_finite();
         let Some(unscale) = unscale else {
             log::warn!("gradient norm is {scaled_norm}; skipping optimizer step");
-            return Ok(());
+            return self.stall_guard.record(true, loss_not_finite);
         };
         let clip = match self.clip_grad_norm {
             Some(max_norm) if norm > max_norm => max_norm / (norm + 1e-6),
@@ -785,7 +800,7 @@ impl Trainer {
             .map_err(TrainError)?;
         self.optimizer_step_count += 1;
         stats.optimizer_step = true;
-        Ok(())
+        self.stall_guard.record(false, loss_not_finite)
     }
 
     /// Train on every sequence of `batch`. Sequences without supervised
