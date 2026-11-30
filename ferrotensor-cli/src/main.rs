@@ -2013,7 +2013,7 @@ async fn generate_tokens(
             decode: decode_start.elapsed(),
             draft_proposed: run.proposed,
             draft_accepted: run.accepted,
-            f16_overflows,
+            f16_overflows: f16_overflows + run.f16_overflows,
         });
     }
     if let (Some(picks), Some(c)) = (first_picks, cache.as_deref_mut()) {
@@ -4954,6 +4954,7 @@ mod tests {
                 decode_steps: decoded.decode_steps,
                 proposed: decoded.draft_proposed,
                 accepted: decoded.draft_accepted,
+                f16_overflows: decoded.f16_overflows,
             },
             readbacks: counted.readbacks,
             readback_bytes: counted.readback_bytes,

@@ -4,7 +4,10 @@
 //! model picks after it. The tokens equal those of the loop that runs one
 //! token per pass; a repeated text takes fewer passes.
 
-use crate::{argmax_buffer, DecodeCache, Loaded, Prompt, Result};
+use crate::{
+    argmax_buffer, coop_overflow_fallback, coop_overflows_before, DecodeCache, Loaded, Prompt,
+    Result,
+};
 use clap::{Args, ValueEnum};
 use ferrotensor_autograd::no_grad;
 use ferrotensor_graph::lfm::Lfm2Model;
@@ -129,6 +132,9 @@ pub(crate) struct Speculated {
     pub(crate) proposed: usize,
     /// Guessed tokens that were the model's own pick.
     pub(crate) accepted: usize,
+    /// Staging threads of the passes that went past the f16 range in the
+    /// cooperative-matrix kernels; each such pass ran again on the f32 ones.
+    pub(crate) f16_overflows: u64,
 }
 
 /// Greedy decoding after the prompt with guessed tokens. `first` is the token
@@ -173,6 +179,7 @@ pub(crate) async fn decode_speculative(
         decode_steps: 0,
         proposed: 0,
         accepted: 0,
+        f16_overflows: 0,
     };
     // Tokens the model picked, the first included.
     let mut picked = 0usize;
@@ -196,7 +203,8 @@ pub(crate) async fn decode_speculative(
         inputs.clear();
         inputs.push(next);
         inputs.extend_from_slice(drafter.draft(plan.max_draft.min(room - 1)));
-        let ids = pick_rows(base, model, cache, &inputs).await?;
+        let (ids, grown) = pick_rows(base, model, cache, &inputs).await?;
+        run.f16_overflows += grown;
         let drafts = inputs.get(1..).unwrap_or(&[]);
         run.proposed += drafts.len();
         let accepted = drafts.iter().zip(&ids).take_while(|(d, p)| d == p).count();
@@ -249,20 +257,42 @@ fn stream_token(
     Ok(())
 }
 
+/// Fewest rows of a pass that the cooperative-matrix kernels can take (the
+/// matmul's and the flash attention's minimum). A pass of fewer rows runs on
+/// the f32 kernels and needs no overflow check.
+const COOP_MIN_ROWS: usize = 32;
+
 /// Runs `inputs` after the ids `cache` holds, in one pass that writes their
 /// keys and values at the positions after those ids, and returns the id the
-/// model picks after each of them. `cache.ids` does not change.
+/// model picks after each of them, and how many f16 overflows made the pass
+/// run again on the f32 kernels. `cache.ids` does not change; a rerun writes
+/// the same positions again.
 async fn pick_rows(
     base: &Loaded,
     model: &Lfm2Model,
     cache: &mut DecodeCache,
     inputs: &[u32],
-) -> Result<Vec<u32>> {
+) -> Result<(Vec<u32>, u64)> {
     let pos = cache.ids.len();
-    let logits = no_grad(|| model.forward(&base.engine, inputs, pos, Some(&mut cache.kv), None));
-    let picks = argmax_buffer(base, &logits.data);
-    let ids = picks.to_vec(&base.ctx).await?;
-    Ok(ids.iter().map(|id| id.to_bits()).collect())
+    let before = if inputs.len() >= COOP_MIN_ROWS {
+        coop_overflows_before(base).await?
+    } else {
+        None
+    };
+    let mut overflows = 0u64;
+    loop {
+        let logits =
+            no_grad(|| model.forward(&base.engine, inputs, pos, Some(&mut cache.kv), None));
+        let picks = argmax_buffer(base, &logits.data);
+        let ids = picks.to_vec(&base.ctx).await?;
+        match coop_overflow_fallback(base, before).await? {
+            Some(grown) => overflows += grown,
+            None => {
+                let ids = ids.iter().map(|id| id.to_bits()).collect();
+                return Ok((ids, overflows));
+            }
+        }
+    }
 }
 
 #[cfg(test)]
