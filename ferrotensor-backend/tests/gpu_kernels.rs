@@ -5439,7 +5439,9 @@ fn q8_input_gradient_matches_f64_of_the_decoded_weights() {
                     .engine
                     .matmul_with_path(&g.ctx, true, &dy_up, &b, &out, path)
                     .unwrap();
-                assert_eq!(launch, None, "{name} {path:?}: no small-M launch");
+                if path == MatmulPath::Previous {
+                    assert_eq!(launch, None, "{name}: the tile kernel is no small-M launch");
+                }
                 assert_close(
                     &format!("q8 dX {name} {m}x{n}x{k} {path:?}"),
                     &read(&out),
@@ -5479,6 +5481,164 @@ fn q8_input_gradient_matches_f64_of_the_decoded_weights() {
             }
         }
     }
+}
+
+#[test]
+#[ignore = "needs a GPU; run with --ignored --test-threads=1"]
+fn q8_small_m_matches_f64_of_the_decoded_weights() {
+    // The small-M split-K kernel reads the 8-bit weight in both layouts:
+    // x @ W (the kernel's [N, K] layout) and dY @ W^T (its [K, N] layout).
+    // The shapes put K and N off the grids of 32 (blocks that end short),
+    // of 64 (the column tile) and of the K steps of the tiles below; the
+    // rows are 1, 2, 17, 49 and 64. The reference is f64 on the decoded
+    // weight, so only the f32 summation differs. `out` starts as NaN, which
+    // STORE must not read, with the heuristic split, none, and 3 slices.
+    let g = gpu();
+    let tiles = [
+        None,
+        Some(SmallMTile {
+            tm: 2,
+            tn: 4,
+            tx: 16,
+            ty: 8,
+            bk: 16,
+        }),
+        Some(SmallMTile {
+            tm: 4,
+            tn: 8,
+            tx: 8,
+            ty: 4,
+            bk: 8,
+        }),
+    ];
+    let blend = Epilogue {
+        alpha: 0.5,
+        beta: 0.25,
+    };
+    for (seed, &(k, n)) in [
+        (300, 299),
+        (1030, 131),
+        (100, 70),
+        (33, 5),
+        (576, 576),
+        (2048, 512),
+    ]
+    .iter()
+    .enumerate()
+    {
+        let seed = seed as u64;
+        let w: Vec<f32> = rand_vec(k * n, 18_000 + seed)
+            .iter()
+            .map(|v| v * 0.1)
+            .collect();
+        let (b, seen) = q8_weight(&w, k, n);
+        for m in [1, 2, 17, 49, 64] {
+            let a = rand_vec(m * k, 18_100 + 200 * seed + m as u64);
+            let dy = rand_vec(m * n, 18_150 + 200 * seed + m as u64);
+            let (a_up, dy_up) = (upload(&a, &[m, k]), upload(&dy, &[m, n]));
+            let forward = f64_matmul(&a, &seen, (m, k, n), false);
+            let input_gradient = f64_matmul(&dy, &seen, (m, n, k), true);
+            for tile in tiles {
+                for split in [None, Some(1), Some(3)] {
+                    let path = MatmulPath::SmallM { tile, split };
+                    let out = upload(&vec![f32::NAN; m * n], &[m, n]);
+                    let launch = g
+                        .engine
+                        .matmul_with_path(&g.ctx, false, &a_up, &b, &out, path)
+                        .unwrap()
+                        .unwrap();
+                    if split == Some(1) {
+                        assert_eq!(launch.split, 1);
+                    }
+                    assert_close(
+                        &format!("q8 small-M x @ W {m}x{k}x{n} {path:?}"),
+                        &read(&out),
+                        &forward,
+                        2e-4,
+                        1e-4,
+                    );
+                    let out = upload(&vec![f32::NAN; m * k], &[m, k]);
+                    g.engine
+                        .matmul_with_path(&g.ctx, true, &dy_up, &b, &out, path)
+                        .unwrap()
+                        .unwrap();
+                    assert_close(
+                        &format!("q8 small-M dY @ W^T {m}x{n}x{k} {path:?}"),
+                        &read(&out),
+                        &input_gradient,
+                        2e-4,
+                        1e-4,
+                    );
+                }
+            }
+            // The blend epilogue, on a split that needs the reduction pass.
+            let path = MatmulPath::SmallM {
+                tile: None,
+                split: Some(3),
+            };
+            let before = rand_vec(m * n, 18_300 + 200 * seed + m as u64);
+            let want: Vec<f32> = forward
+                .iter()
+                .zip(&before)
+                .map(|(&p, &o)| blend.alpha * p + blend.beta * o)
+                .collect();
+            let out = upload(&before, &[m, n]);
+            g.engine
+                .matmul_with_path_into(&g.ctx, false, [&a_up, &b, &out], path, blend)
+                .unwrap();
+            assert_close(
+                &format!("q8 small-M blend {m}x{k}x{n}"),
+                &read(&out),
+                &want,
+                2e-4,
+                1e-4,
+            );
+        }
+    }
+}
+
+#[test]
+#[ignore = "needs a GPU; run with --ignored --test-threads=1"]
+fn q8_router_takes_the_small_m_kernel_for_up_to_256_rows_of_wide_weights() {
+    let g = gpu();
+    let (k, n) = (512, 384);
+    let w = rand_vec(k * n, 18_900);
+    let (b, _) = q8_weight(&w, k, n);
+    // One row of x @ W runs the decode matvec; everything else up to 256
+    // rows runs the small-M kernel.
+    for m in [1, 2, 15, 16, 49, 256, 257] {
+        let a = upload(&rand_vec(m * k, 18_901), &[m, k]);
+        let out = zeros(&[m, n]);
+        let launch = g
+            .engine
+            .matmul_with_path(&g.ctx, false, &a, &b, &out, MatmulPath::Auto)
+            .unwrap();
+        assert_eq!(
+            launch.is_some(),
+            (2..=256).contains(&m),
+            "x @ W at {m} rows"
+        );
+        let dy = upload(&rand_vec(m * n, 18_902), &[m, n]);
+        let out = zeros(&[m, k]);
+        let launch = g
+            .engine
+            .matmul_with_path(&g.ctx, true, &dy, &b, &out, MatmulPath::Auto)
+            .unwrap();
+        assert_eq!(launch.is_some(), m <= 256, "dY @ W^T at {m} rows");
+        if let Some(launch) = launch {
+            assert!(launch.tile.bk <= 16, "{:?}", launch.tile);
+        }
+    }
+    // A narrow weight keeps the tile kernel at any row count.
+    let (k, n) = (512, 128);
+    let (narrow, _) = q8_weight(&rand_vec(k * n, 18_903), k, n);
+    let a = upload(&rand_vec(64 * k, 18_904), &[64, k]);
+    let out = zeros(&[64, n]);
+    let launch = g
+        .engine
+        .matmul_with_path(&g.ctx, false, &a, &narrow, &out, MatmulPath::Auto)
+        .unwrap();
+    assert_eq!(launch, None);
 }
 
 #[test]
@@ -5575,32 +5735,8 @@ fn q8_matmul_refuses_what_it_cannot_run() {
             run(true, &xt, &out_t, split(2)),
         ),
         (
-            "transposed b with small-M",
-            run(
-                true,
-                &xt,
-                &out_t,
-                MatmulPath::SmallM {
-                    tile: None,
-                    split: None,
-                },
-            ),
-        ),
-        (
             "transposed b with the wrong inner size",
             run(true, &x1, &out1, MatmulPath::Auto),
-        ),
-        (
-            "small-M",
-            run(
-                false,
-                &x2,
-                &out2,
-                MatmulPath::SmallM {
-                    tile: None,
-                    split: None,
-                },
-            ),
         ),
         (
             "matvec on two rows",
