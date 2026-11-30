@@ -19,7 +19,7 @@
 mod common;
 
 use common::*;
-use ferrotensor_autograd::no_grad;
+use ferrotensor_autograd::{no_grad, without_adapters};
 use ferrotensor_backend::memory::wgpu_buffer_size;
 use ferrotensor_backend::{DType, MemoryCategory, UnifiedTensor};
 use ferrotensor_graph::lfm::{Lfm2LayerOp, Lfm2Model};
@@ -899,4 +899,73 @@ fn a_gradient_pass_and_a_training_forward_keep_the_adds() {
         "cached pass with a gradient"
     );
     assert_eq!(bits(&on_training), bits(&off_training), "training forward");
+}
+
+/// Inside `without_adapters` the fused group is its base weights alone: the
+/// logits of a model with adapters equal those of the same model unfused and
+/// those of the model built without adapters. With the adapters on, the
+/// logits move, so the check is not vacuous.
+#[test]
+#[ignore = "needs a GPU"]
+fn without_adapters_the_fused_group_gives_the_base_logits() {
+    let dir = TempDir::new("fused_without_adapters");
+    write_tiny_llama(dir.path());
+    let gpu = gpu();
+    let plain = Setup {
+        kind: Kind::Llama,
+        f16_weights: false,
+        lora: &[],
+        kv_f16: false,
+    };
+    let adapted = Setup {
+        lora: ALL_LORA,
+        ..plain
+    };
+    let base = build(&gpu, dir.path(), &plain);
+    let unfused = build(&gpu, dir.path(), &adapted);
+    let mut fused = build(&gpu, dir.path(), &adapted);
+    // The adapters of the two models must be the same for the comparison.
+    let (_, from) = sorted_lora_params(&unfused);
+    let (_, to) = sorted_lora_params(&fused);
+    for (src, dst) in from.iter().zip(&to) {
+        let bytes: Vec<u8> = pollster::block_on(src.data.to_vec(&gpu.ctx))
+            .expect("GPU readback")
+            .iter()
+            .flat_map(|v| v.to_le_bytes())
+            .collect();
+        dst.data.write_data(&gpu.ctx, &bytes);
+    }
+    let groups = fused.enable_fused_decode(&gpu.engine).expect("fuse");
+    assert_eq!(groups, (LAYERS, LAYERS), "every layer fuses");
+
+    let prompt = &pattern_sequence()[..8];
+    let off = |model: &Lfm2Model, forced: Option<&[u32]>| {
+        without_adapters(|| decode(&gpu, model, prompt, forced, false))
+    };
+    let base_off = off(&base, None);
+    let unfused_off = off(&unfused, Some(&base_off.tokens));
+    let fused_off = off(&fused, Some(&base_off.tokens));
+    for step in 0..STEPS {
+        let (b, u, f) = (
+            &base_off.logits[step],
+            &unfused_off.logits[step],
+            &fused_off.logits[step],
+        );
+        let unfused_gap = max_abs_diff(b, u);
+        let fused_gap = max_abs_diff(b, f);
+        let between = max_abs_diff(u, f);
+        assert!(
+            unfused_gap <= TOL,
+            "step {step}: unfused vs base {unfused_gap}"
+        );
+        assert!(fused_gap <= TOL, "step {step}: fused vs base {fused_gap}");
+        assert!(between <= TOL, "step {step}: fused vs unfused {between}");
+    }
+
+    let on = decode(&gpu, &fused, prompt, Some(&base_off.tokens), false);
+    let moved = max_abs_diff(&on.logits[0], &base_off.logits[0]);
+    assert!(
+        moved > 10.0 * TOL,
+        "the adapters must move the logits when they are on, moved by {moved}"
+    );
 }

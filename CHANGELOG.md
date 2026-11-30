@@ -48,6 +48,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `RMSNorm` gains an optional `bias` (LayerNorm when set), `Attention` gains a `rope: bool` field, `MLP::gate_proj` is an `Option<Linear>` with a new `act` field, and `Lfm2Model` gains `embed_positions`, which can break code that builds these with struct literals or reads `gate_proj` directly. The fused attention and the fused projections stay off for an attention without RoPE.
 
 ### Fixed
+- Decoding with a fused decode group applied the LoRA adapter even inside `without_adapters`, so the reference pass of DPO and any other adapter-off pass on a fused model gave the logits of the adapted model. The group now reads the same flag as an unfused layer, and a GPU test compares the adapter-off logits of a fused model, an unfused model and a model built without adapters. No run on a real GPU has executed that test yet.
 - Mistral checkpoints with a `sliding_window` (Mistral-7B-v0.1 has 4096) gave wrong logits past that many tokens, because every attention path ran over the whole sequence while `transformers` applies the window. The model builder now applies it. Output for sequences up to the window length is unchanged.
 - `ferrotensor`: `Tensor::where_cond` (`ft.where` in Python) returned NaN wherever the side it did not pick held an infinity or a NaN, because it computed `a * mask + b * (1 - mask)`: `where_cond(x > 0, x.log(), 0)` was NaN where `x` is 0. A `where_select` kernel now copies the picked value, and an element's gradient goes only to the side that supplied it.
 
