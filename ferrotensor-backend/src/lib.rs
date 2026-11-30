@@ -34,6 +34,7 @@ mod context;
 mod engine;
 mod kernel_timing;
 pub mod memory;
+mod par;
 /// Size-keyed reuse of GPU buffers.
 pub mod pool;
 mod profile;

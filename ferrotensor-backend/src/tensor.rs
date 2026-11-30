@@ -403,6 +403,61 @@ impl UnifiedTensor {
         ))
     }
 
+    /// Quantises the PyTorch `[out, in]` weight `data`, row-major as `rows`
+    /// x `cols`, to the 4-bit format of [`crate::q4`] as a [`DType::Q4`]
+    /// tensor of logical shape `[cols, rows]`: the tensor
+    /// [`from_f32_as_q4`](Self::from_f32_as_q4) builds from the transpose of
+    /// `data`, without making that transpose (see
+    /// [`q4::quantize_rows`](crate::q4::quantize_rows)).
+    ///
+    /// # Errors
+    ///
+    /// As for [`from_f32_as_q4`](Self::from_f32_as_q4).
+    pub fn from_f32_transposed_as_q4(
+        context: &WgpuContext,
+        data: &[f32],
+        rows: usize,
+        cols: usize,
+        group: Q4Group,
+    ) -> Result<Self, Q4Error> {
+        let words = crate::q4::quantize_rows(data, rows, cols, group)?;
+        let tensor = Self::from_bytes_with_dtype(
+            context,
+            bytemuck::cast_slice(&words),
+            &[cols, rows],
+            DType::Q4,
+        );
+        Ok(Self {
+            q4_group: Some(group),
+            ..tensor
+        })
+    }
+
+    /// Quantises the PyTorch `[out, in]` weight `data`, row-major as `rows`
+    /// x `cols`, to the 8-bit format of [`crate::q8`] as a [`DType::Q8`]
+    /// tensor of logical shape `[cols, rows]`: the tensor
+    /// [`from_f32_as_q8`](Self::from_f32_as_q8) builds from the transpose of
+    /// `data`, without making that transpose (see
+    /// [`q8::quantize_rows`](crate::q8::quantize_rows)).
+    ///
+    /// # Errors
+    ///
+    /// As for [`from_f32_as_q8`](Self::from_f32_as_q8).
+    pub fn from_f32_transposed_as_q8(
+        context: &WgpuContext,
+        data: &[f32],
+        rows: usize,
+        cols: usize,
+    ) -> Result<Self, Q8Error> {
+        let words = crate::q8::quantize_rows(data, rows, cols)?;
+        Ok(Self::from_bytes_with_dtype(
+            context,
+            bytemuck::cast_slice(&words),
+            &[cols, rows],
+            DType::Q8,
+        ))
+    }
+
     /// Create an empty FP16 tensor. No code in this workspace calls it.
     pub fn empty_fp16(context: &WgpuContext, shape: &[usize]) -> Self {
         Self::empty_with_dtype(context, shape, DType::FP16)
@@ -592,8 +647,9 @@ impl UnifiedTensor {
     ///
     /// # Panics
     /// If `data.len() != rows * cols`, or if `dtype` is [`DType::Q4`] or
-    /// [`DType::Q8`] (build those with [`from_f32_as_q4`](Self::from_f32_as_q4)
-    /// and [`from_f32_as_q8`](Self::from_f32_as_q8)).
+    /// [`DType::Q8`] (build those with
+    /// [`from_f32_transposed_as_q4`](Self::from_f32_transposed_as_q4) and
+    /// [`from_f32_transposed_as_q8`](Self::from_f32_transposed_as_q8)).
     pub fn from_f32_transposed(
         context: &WgpuContext,
         data: &[f32],
@@ -609,7 +665,7 @@ impl UnifiedTensor {
         );
         assert!(
             dtype != DType::Q4 && dtype != DType::Q8,
-            "from_f32_transposed: DType::Q4 and DType::Q8 are not supported; use UnifiedTensor::from_f32_as_q4 or from_f32_as_q8"
+            "from_f32_transposed: DType::Q4 and DType::Q8 are not supported; use UnifiedTensor::from_f32_transposed_as_q4 or from_f32_transposed_as_q8"
         );
         let len = upload_len(data.len(), dtype);
         Self::from_fill(context, len, &[cols, rows], dtype, |out| {
