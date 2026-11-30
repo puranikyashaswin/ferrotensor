@@ -125,6 +125,23 @@ pub enum MatmulPath {
     /// row of `K` values. Only this forced path runs it, to measure the
     /// layout against the `[K, N]` kernels; `K` must be a multiple of 8.
     DecodeMatvecNk,
+    /// The multi-row matvec, for 2 to 16 rows against a plainly stored f32 or
+    /// f16 weight with a multiple of 8 columns and a K that is a multiple of
+    /// 4, or against an 8-bit weight (K a multiple of 4): the weight is read
+    /// once and every row of `a` is accumulated against it. `Auto` takes it
+    /// for 2 to 15 rows unless `FERROTENSOR_MULTIROW=off` was set at engine
+    /// creation, see [`ComputeEngine::matmul`]; [`Previous`](Self::Previous)
+    /// is the kernel it replaces.
+    MultiRow {
+        /// Output columns of a workgroup for an f32 or f16 weight: 16, 32 or
+        /// 64, or `None` for the router's choice. `None` for an 8-bit
+        /// weight, which has one tile.
+        cols: Option<u32>,
+        /// Rows of the weight a thread loads per step for an f32 or f16
+        /// weight: 4 or 8, or `None` for the router's choice. `None` for an
+        /// 8-bit weight.
+        rows: Option<u32>,
+    },
 }
 
 /// The operand the thin kernel reads as its thin side `t`.
@@ -492,6 +509,13 @@ impl ComputeEngine {
                 }
                 Ok(None)
             }
+            MatmulPath::MultiRow { cols, rows } => {
+                let tile = self.forced_multirow(transposed_b, (m, k, n), b.dtype, (cols, rows))?;
+                if !self.matvec_multirow(ctx, (m, k, n), [a, b, out], tile, ep) {
+                    return Err("matmul_with_path: this device refused the multi-row matvec".into());
+                }
+                Ok(None)
+            }
             MatmulPath::DecodeMatvecNk => {
                 if m != 1 || !transposed_b {
                     return Err(format!(
@@ -560,7 +584,9 @@ impl ComputeEngine {
     /// [`decode_matvec::routes`] takes (the wide tile of
     /// [`decode_matvec_wide::auto_tile`] when `FERROTENSOR_DECODE_MATVEC=wide`
     /// was set at engine creation and the grid is large enough, else always
-    /// the single pass; see [`decode_matvec::auto_split`]), the small-M kernel when
+    /// the single pass; see [`decode_matvec::auto_split`]), the multi-row
+    /// matvec for 2 to 15 rows against such a weight when `FERROTENSOR_MULTIROW`
+    /// is not `off` (see `multirow::routes`), the small-M kernel when
     /// [`small_m::routes`] takes the shape and a tile fits the device, else
     /// [`matmul_previous`](Self::matmul_previous). Returns the small-M tile
     /// and split when that kernel ran.
@@ -609,6 +635,11 @@ impl ComputeEngine {
         {
             let subgroup = self.decode_matvec_subgroup_size();
             self.matvec_decode_routed(ctx, (k, n), [a, b, out], subgroup, ep);
+            return None;
+        }
+        if matches!(layout, Layout::Plain)
+            && self.matvec_multirow_routed(ctx, (m, k, n), [a, b, out], ep)
+        {
             return None;
         }
         if let Some((transposed_b, tile)) = self.small_m_route(layout, b.dtype, (m, k, n)) {

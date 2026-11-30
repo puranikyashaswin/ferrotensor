@@ -475,6 +475,9 @@ impl ComputeEngine {
                     );
                 }
             }
+            MatmulPath::MultiRow { .. } => {
+                return Err("matmul_with_path: the multi-row matvec reads f32 or f16 b".into());
+            }
             MatmulPath::DecodeMatvecWide { .. } | MatmulPath::DecodeMatvecNk => {
                 return Err(
                     "matmul_with_path: the wide and [N, K] decode matvecs read f32 or f16 b".into(),

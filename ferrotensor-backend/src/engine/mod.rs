@@ -24,6 +24,7 @@ mod lora_group;
 mod matmul;
 mod matmul_fused;
 mod misc;
+mod multirow;
 mod norm;
 mod q8;
 mod quant;
@@ -455,6 +456,12 @@ pub struct ComputeEngine {
     /// The decode matvec kernel `Auto` runs, read once from
     /// `FERROTENSOR_DECODE_MATVEC` when the engine is built.
     decode_mode: decode_matvec_wide::DecodeMode,
+    /// The multi-row matvec kernels for 2 to 15 rows, compiled the first time
+    /// a variant runs; `None` inside is a variant this device refused.
+    multirow: multirow::MultiRow,
+    /// Whether `Auto` runs them, read once from `FERROTENSOR_MULTIROW` when
+    /// the engine is built.
+    multirow_mode: multirow::MultirowMode,
     /// The decode kernels for a weight stored `[N, K]`, reached only by a
     /// forced path; compiled the first time each runs.
     decode_nk: decode_matvec_nk::DecodeNk,
@@ -593,6 +600,8 @@ impl ComputeEngine {
             decode_matvec: decode_matvec::DecodeMatvec::new(ctx),
             decode_wide: decode_matvec_wide::DecodeWide::default(),
             decode_mode: decode_matvec_wide::DecodeMode::from_env(),
+            multirow: multirow::MultiRow::default(),
+            multirow_mode: multirow::MultirowMode::from_env(),
             decode_nk: decode_matvec_nk::DecodeNk::default(),
             decode_split: std::sync::OnceLock::new(),
             decode_split_half: std::sync::OnceLock::new(),
