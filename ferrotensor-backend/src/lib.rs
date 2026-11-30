@@ -44,8 +44,8 @@ mod shader_checks;
 mod tensor;
 
 pub use context::{
-    ContextError, WgpuContext, PASS_DISPATCHES_ENV, PENDING_OPS_ENV, UNIFORM_PARAMS_ENV,
-    UPLOAD_RELEASE_BYTES,
+    gpu_stalled, record_gpu_stall, ContextError, WgpuContext, GPU_TIMEOUT_ENV, PASS_DISPATCHES_ENV,
+    PENDING_OPS_ENV, UNIFORM_PARAMS_ENV, UPLOAD_RELEASE_BYTES,
 };
 pub use engine::{
     AdamParams, AttentionOptions, AutotuneReport, ComputeEngine, Epilogue, FlatLayout, FusedA,
