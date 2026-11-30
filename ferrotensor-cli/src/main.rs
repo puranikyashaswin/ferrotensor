@@ -58,7 +58,7 @@ use ferrotensor_trainer::{
     DataLoader, Dataset, FileGradSyncConfig, GradScaler, PreferencePair, TextDataset, Trainer,
 };
 use model_id::resolve_model;
-use speculate::{decode_speculative, Drafter, NgramDrafter, Plan, SpeculateArgs};
+use speculate::{decode_speculative, Drafter, NgramDrafter, Plan, Reply, SpeculateArgs};
 use std::collections::HashMap;
 use std::fs;
 use std::io::Write as _;
@@ -1830,9 +1830,11 @@ struct Decoded {
 /// [`decode_ahead`], which records each step before the id of the step before
 /// it is read. Sampling with a temperature, a run without a cache and every
 /// other model take the loop below, which reads each id before it records the
-/// next step. The speculative loop does not record steps ahead: it reads the
-/// ids of every pass before it builds the next one, because the guesses of
-/// that pass depend on them.
+/// next step. The speculative loop does not record steps ahead while it
+/// guesses: it reads the ids of every pass before it builds the next one,
+/// because the guesses of that pass depend on them. It runs `decode_ahead`
+/// for stretches of tokens when guessing does not pay (see
+/// `speculate::Controller`), and the output is the same.
 ///
 /// # Errors
 /// [`Unmet`] when `prompt` is empty.
@@ -1889,6 +1891,7 @@ async fn generate_tokens(
         let plan = Plan {
             max_new,
             max_draft: draft_tokens,
+            adaptive: true,
         };
         let run = decode_speculative(
             base,
@@ -1912,14 +1915,20 @@ async fn generate_tokens(
         });
     }
     if let (Some(picks), Some(c)) = (first_picks, cache.as_deref_mut()) {
-        let (new_tokens, decode_steps) =
-            decode_ahead(base, model, prompt, max_new, c, (picks, next), &mut emit)?;
+        let stretch = Stretch {
+            token: picks,
+            next,
+            max_new,
+            pause_at: max_new,
+        };
+        let mut reply = Reply::default();
+        let run = decode_ahead(base, model, prompt, c, stretch, &mut reply, &mut emit)?;
         return Ok(Decoded {
-            new_tokens,
+            new_tokens: reply.tokens.len(),
             cached_tokens,
             prefill,
             after_prefill,
-            decode_steps,
+            decode_steps: run.decode_steps,
             decode: decode_start.elapsed(),
             draft_proposed: 0,
             draft_accepted: 0,
@@ -1986,12 +1995,44 @@ fn issue_step(
     Ok(AheadStep { picks, read })
 }
 
+/// Where a run of [`decode_ahead`] starts and where it stops.
+struct Stretch {
+    /// The GPU buffer that holds the id `next`.
+    token: UnifiedTensor,
+    /// The id the last pass picked, not streamed or fed yet.
+    next: u32,
+    /// The reply ends at this many tokens.
+    max_new: usize,
+    /// The run pauses once the reply is this long; `max_new` or more never
+    /// pauses.
+    pause_at: usize,
+}
+
+/// How [`decode_ahead`] ended.
+#[derive(Debug, PartialEq, Eq)]
+enum AheadEnd {
+    /// At a stop token, a stop string, a cancel or `max_new`.
+    Done,
+    /// At `pause_at`, with the id the last step picked, which is not streamed
+    /// or fed yet.
+    Paused(u32),
+}
+
+/// What [`decode_ahead`] did.
+struct Ahead {
+    /// Ids read after the one it started with.
+    decode_steps: usize,
+    end: AheadEnd,
+}
+
 /// The greedy loop of [`generate_tokens`] for a cache: the step after token
 /// `k` is recorded and submitted before the id of token `k` is read, so the
 /// GPU has the next step queued while the host waits for an id and reads it a
-/// step behind. `first` is the GPU buffer and the host value of the id the
-/// prompt's pass picked, which the caller has already read. Returns the
-/// number of tokens streamed and the number of ids read after the first.
+/// step behind. `stretch` holds the GPU buffer and the host value of the id
+/// the last pass picked, which the caller has already read. The tokens go to
+/// `reply`, which may hold the tokens of earlier stretches, and `cache.ids`
+/// holds the tokens a step fed when the loop ends. Returns the number of ids
+/// read after the first and how the loop ended.
 ///
 /// A stop token is seen one step late, after the step that fed it was
 /// recorded. That step is dropped: `cache` keeps the ids the loop that reads
@@ -2000,6 +2041,12 @@ fn issue_step(
 /// writes again. A step is recorded only while a token is still to come, so a
 /// run that reaches `max_new` records the steps of the other loop and no more.
 ///
+/// At `stretch.pause_at` the loop feeds the token that made the reply that
+/// long, reads the id picked after it, and returns it as
+/// [`AheadEnd::Paused`] without recording a step ahead, so nothing is dropped
+/// and `cache.ids` ends with every token that was streamed. The next stretch
+/// or pass starts from that id.
+///
 /// # Errors
 /// When the tokenizer cannot decode the reply, a readback fails, or the pass
 /// cannot gather its embedding.
@@ -2007,38 +2054,39 @@ fn decode_ahead(
     base: &Loaded,
     model: &Lfm2Model,
     prompt: &Prompt,
-    max_new: usize,
     cache: &mut DecodeCache,
-    first: (UnifiedTensor, u32),
+    stretch: Stretch,
+    reply: &mut Reply,
     emit: &mut impl FnMut(&str),
-) -> Result<(usize, usize)> {
-    let (mut token, mut next) = first;
+) -> Result<Ahead> {
+    let Stretch {
+        mut token,
+        mut next,
+        max_new,
+        pause_at,
+    } = stretch;
     let held = cache.ids.len();
+    let began = reply.tokens.len();
     // Steps recorded so far; the next one writes position `held + issued`.
     let mut issued = 0;
-    let mut generated: Vec<u32> = Vec::new();
-    let mut printed = String::new();
     let mut decode_steps = 0;
     let mut recorded: Option<AheadStep> = None;
     let mut stopped = false;
-    while generated.len() < max_new {
+    let mut end = AheadEnd::Done;
+    while reply.tokens.len() < max_new {
         if prompt.stop.contains(&next) {
             stopped = true;
             break;
         }
-        generated.push(next);
-        let text = base.tokenizer.decode(&generated)?;
-        if let Some(delta) = text.strip_prefix(printed.as_str()) {
-            emit(delta);
-            printed = text;
-        }
+        reply.push(base, next, emit)?;
         // Nothing would pick a token after the last one, or after a stop
         // string or a cancel. The loop ends as at `max_new`: the step that
         // fed this token wrote a slot past the cache ids, which the next
         // step writes again.
-        if generated.len() == max_new || prompt.halted(&printed) {
+        if reply.tokens.len() == max_new || prompt.halted(&reply.printed) {
             break;
         }
+        let pause = reply.tokens.len() >= pause_at;
         // The step that picks the token after `next`: recorded by the last
         // turn, except in the first.
         let step = match recorded.take() {
@@ -2050,7 +2098,7 @@ fn decode_ahead(
             }
         };
         // The step after that, recorded before the id of this one is read.
-        if generated.len() + 1 < max_new {
+        if !pause && reply.tokens.len() + 1 < max_new {
             let pos = held + issued;
             issued += 1;
             recorded = Some(issue_step(base, model, &mut cache.kv, pos, &step.picks)?);
@@ -2059,17 +2107,24 @@ fn decode_ahead(
         next = ids.last().map_or(0, |id| id.to_bits());
         token = step.picks;
         decode_steps += 1;
+        if pause {
+            end = AheadEnd::Paused(next);
+            break;
+        }
     }
     // The tokens a step fed: all of them after a stop token, which the loop
-    // that reads first feeds before it samples the stop, and all but the last
-    // at `max_new`.
-    let fed = if stopped {
-        generated.len()
+    // that reads first feeds before it samples the stop, and at a pause, and
+    // all but the last at `max_new`.
+    let streamed = reply.tokens.len() - began;
+    let fed = if stopped || end != AheadEnd::Done {
+        streamed
     } else {
-        generated.len().saturating_sub(1)
+        streamed.saturating_sub(1)
     };
-    cache.ids.extend_from_slice(&generated[..fed]);
-    Ok((generated.len(), decode_steps))
+    cache
+        .ids
+        .extend_from_slice(&reply.tokens[began..began + fed]);
+    Ok(Ahead { decode_steps, end })
 }
 
 /// Logits of the last of `tokens`, a whole pass without a KV cache, with the
@@ -4850,14 +4905,16 @@ mod tests {
     }
 
     /// [`decode_speculative`] with `drafter` after a prompt pass, as a
-    /// [`SpecRun`]: the entry for drafters that do not read the text.
+    /// [`SpecRun`]: the entry for drafters that do not read the text. With
+    /// `adaptive` false every pass has 8 guesses, which the exact counts of
+    /// `simulate` need; with it the controller reads the clock.
     fn counted_drafts(
         base: &Loaded,
         model: &Lfm2Model,
         prompt: &Prompt,
         max_new: usize,
         cache: &mut DecodeCache,
-        drafter: &mut impl Drafter,
+        (drafter, adaptive): (&mut impl Drafter, bool),
     ) -> SpecRun {
         let before = base.ctx.gpu_counters();
         let held = cache.reuse(base, &prompt.ids, prompt.ids.len() + max_new);
@@ -4868,6 +4925,7 @@ mod tests {
         let plan = Plan {
             max_new,
             max_draft: 8,
+            adaptive,
         };
         let run = pollster::block_on(decode_speculative(
             base,
@@ -5118,9 +5176,9 @@ mod tests {
             .map_or(max_new, |p| p.min(max_new))
     }
 
-    /// The n-gram drafter, through `generate_tokens`, decodes what plain greedy
-    /// decoding decodes for a prompt the reply does not repeat and for one it
-    /// does; on the repeating one it runs fewer passes than tokens.
+    /// The n-gram drafter, with every pass at 8 guesses, decodes what plain
+    /// greedy decoding decodes for a prompt the reply does not repeat and for
+    /// one it does; on the repeating one it runs fewer passes than tokens.
     fn check_ngram_speculation(base: &Loaded, model: &Lfm2Model, kv: KvCacheDtype) {
         let count = 24;
         let (repeat_ids, repeat_reference) = repetitive_prompt(base, model, count);
@@ -5153,7 +5211,18 @@ mod tests {
                     kv,
                 };
                 let run = check_speculation_case(base, model, &case, &sim, |cache| {
-                    counted_generate(base, model, &case.prompt, max_new, cache, 8)
+                    let mut ngram = NgramDrafter::default();
+                    for &token in &case.prompt.ids {
+                        ngram.push(token);
+                    }
+                    counted_drafts(
+                        base,
+                        model,
+                        &case.prompt,
+                        max_new,
+                        cache,
+                        (&mut ngram, false),
+                    )
                 });
                 if name == "repeating" && stop.is_empty() && max_new == count {
                     // Every pass after the prompt's gives at least one token,
@@ -5268,7 +5337,14 @@ mod tests {
                 kv,
             };
             let run = check_speculation_case(base, model, &case, &sim, |cache| {
-                counted_drafts(base, model, &case.prompt, max_new, cache, &mut make())
+                counted_drafts(
+                    base,
+                    model,
+                    &case.prompt,
+                    max_new,
+                    cache,
+                    (&mut make(), false),
+                )
             });
             match name {
                 "all right" => {
@@ -5348,6 +5424,107 @@ mod tests {
         assert_eq!(spec_ids, plain_ids, "{label}: cache ids");
     }
 
+    /// Prompts that do and do not repeat, through `generate_tokens` with the
+    /// controller on: the same text, tokens and cache ids as plain decoding.
+    /// The two loops read one id per pass and a pass gives at least one
+    /// token, so the run takes no more readbacks than plain decoding; the
+    /// slack of 2 is the step that plain decoding records past a stop.
+    fn check_adaptive_speculation(base: &Loaded, model: &Lfm2Model, kv: KvCacheDtype) {
+        let count = 72;
+        let prompts = [
+            ("plain", vec![10, 20, 30, 40, 50, 60, 70]),
+            ("repeating", [3u32, 4].repeat(5)),
+        ];
+        for (name, ids) in prompts {
+            let label = format!("{name} prompt, {kv:?}");
+            let prompt = Prompt {
+                ids: ids.clone(),
+                stop: Vec::new(),
+                stop_text: Vec::new(),
+                cancel: None,
+            };
+            let capacity = ids.len() + count;
+            let mut plain_cache = DecodeCache::new(base, model, capacity, kv).unwrap();
+            let plain = counted_generate(base, model, &prompt, count, &mut plain_cache, 0);
+            let mut cache = DecodeCache::new(base, model, capacity, kv).unwrap();
+            let spec = counted_generate(base, model, &prompt, count, &mut cache, 8);
+            assert_eq!(spec.run.new_tokens, count, "{label}: new tokens");
+            assert_eq!(spec.run.new_tokens, plain.run.new_tokens, "{label}");
+            assert_eq!(spec.text, plain.text, "{label}: text");
+            assert_eq!(cache.ids, plain_cache.ids, "{label}: ids in the cache");
+            assert_eq!(spec.run.decode_steps, plain.run.decode_steps, "{label}");
+            assert!(spec.run.accepted <= spec.run.proposed, "{label}");
+            assert!(
+                spec.readbacks <= plain.readbacks + 2,
+                "{label}: {} readbacks against {} for plain decoding",
+                spec.readbacks,
+                plain.readbacks
+            );
+        }
+    }
+
+    /// Guesses that are always wrong end the first drafting phase without a
+    /// look at the clock, so the run goes through plain stretches of
+    /// `decode_ahead` and new drafting phases. It still decodes what plain
+    /// decoding decodes, with and without a stop string that ends it inside
+    /// a stretch, and it wastes a bounded number of rows: the first phase
+    /// proposes 8, 4 and 2 guesses, and every later phase 1 guess in each of
+    /// 3 passes. The 64 tokens hold at most 3 phases, 14 + 3 + 3 rows; the
+    /// bound is 14 + 3 * 3.
+    fn check_adaptive_fallback(base: &Loaded, model: &Lfm2Model, kv: KvCacheDtype) {
+        let count = 64;
+        let ids = INPUT.to_vec();
+        let reference = full_forward_greedy(base, model, &ids, count);
+        let wrong: Vec<u32> = reference.iter().map(|r| (r + 1) % 250).collect();
+        // The last two characters of the text up to a token inside the
+        // second plain stretch of the run.
+        let tail = (40..count)
+            .find_map(|end| {
+                let text = base.tokenizer.decode(&reference[..=end]).unwrap();
+                let chars: Vec<char> = text.chars().collect();
+                (chars.len() >= 2).then(|| chars[chars.len() - 2..].iter().collect::<String>())
+            })
+            .expect("a stop string");
+        for (name, stop_text) in [("to the end", Vec::new()), ("stop string", vec![tail])] {
+            let label = format!("wrong guesses, {name}, {kv:?}");
+            let prompt = Prompt {
+                ids: ids.clone(),
+                stop: Vec::new(),
+                stop_text,
+                cancel: None,
+            };
+            let capacity = ids.len() + count;
+            let mut plain_cache = DecodeCache::new(base, model, capacity, kv).unwrap();
+            let plain = counted_generate(base, model, &prompt, count, &mut plain_cache, 0);
+            let mut cache = DecodeCache::new(base, model, capacity, kv).unwrap();
+            let spec = counted_drafts(
+                base,
+                model,
+                &prompt,
+                count,
+                &mut cache,
+                (&mut Oracle::new(&wrong), true),
+            );
+            assert_eq!(spec.run.new_tokens, plain.run.new_tokens, "{label}: count");
+            assert_eq!(spec.text, plain.text, "{label}: text");
+            assert_eq!(cache.ids, plain_cache.ids, "{label}: ids in the cache");
+            assert_eq!(spec.run.decode_steps, plain.run.decode_steps, "{label}");
+            assert_eq!(spec.run.accepted, 0, "{label}: every guess is wrong");
+            assert!(spec.run.proposed > 0, "{label}: the first pass guesses");
+            assert!(
+                spec.run.proposed <= 14 + 3 * 3,
+                "{label}: {} rows wasted",
+                spec.run.proposed
+            );
+            assert!(
+                spec.readbacks <= plain.readbacks + 2,
+                "{label}: {} readbacks against {} for plain decoding",
+                spec.readbacks,
+                plain.readbacks
+            );
+        }
+    }
+
     #[test]
     #[ignore = "needs a GPU"]
     fn speculation_decodes_what_plain_decoding_decodes() {
@@ -5361,6 +5538,8 @@ mod tests {
                 check_oracle_speculation(&base, &model, kv);
                 check_ngram_speculation(&base, &model, kv);
                 check_stop_text_and_cancel(&base, &model, kv);
+                check_adaptive_speculation(&base, &model, kv);
+                check_adaptive_fallback(&base, &model, kv);
             }
             fs::remove_dir_all(&dir).unwrap();
         }
