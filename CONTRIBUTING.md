@@ -100,7 +100,8 @@ everywhere, and CI runs clippy with `-D warnings`:
 ## Pull requests
 
 1. Open or comment on an issue first for anything larger than a small fix.
-2. Branch from `main`, keep the change focused, and add tests.
+2. Branch from `develop` (`feat/...`, `fix/...`, `perf/...` or `docs/...`),
+   keep the change focused, add tests, and open the PR against `develop`.
 3. Make sure fmt, clippy, tests and docs pass as above.
 4. Write a clear commit message: a short imperative subject (about 50
    characters), and a body saying why when it is not obvious. Conventional
@@ -109,6 +110,14 @@ everywhere, and CI runs clippy with `-D warnings`:
    the GPU tests, and on what hardware), and anything you are unsure about.
 6. Expect review comments; push fixes as new commits and they will be squashed
    or rebased on merge.
+
+Work collects on `develop`, and `main` holds the releases. Every change goes
+from a topic branch into `develop` by a pull request, and the branch is deleted
+after the merge. `main` changes only by one pull request from `develop` when the
+work there is ready for a release. An urgent fix for a release goes from `main`
+to a `fix/...` branch and a pull request into `main`, and `main` is then merged
+back into `develop`. Both branches are protected: no direct pushes, and every
+change needs a pull request with the required checks green.
 
 Docs follow the same rule as code: every command and number in them must be
 something you ran.

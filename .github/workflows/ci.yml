@@ -2,9 +2,9 @@ name: CI
 
 on:
   push:
-    branches: [main]
+    branches: [main, develop]
   pull_request:
-    branches: [main]
+    branches: [main, develop]
   schedule:
     - cron: "0 0 * * 0"
   workflow_dispatch:
@@ -84,7 +84,7 @@ jobs:
       # falls back from the Azure mirror to archive.ubuntu.com, which covers one
       # bad mirror but not an outage of every host; a miss during such an outage
       # still fails. A cache saved on a PR branch is visible only to that PR, so
-      # other PRs are protected once this workflow has run on main.
+      # other PRs are protected once this workflow has run on main or develop.
       - name: Runner image id
         id: image
         run: echo "id=${ImageOS}-${ImageVersion}" >> "$GITHUB_OUTPUT"
@@ -191,7 +191,7 @@ jobs:
     timeout-minutes: 360
     # The full DX12 run is not reliably green yet (docs/testing-on-your-gpu.md
     # has the failure): its failures show in the job but do not fail the
-    # workflow on main. The pull-request subset and Metal are blocking.
+    # workflow on main and develop. The pull-request subset and Metal are blocking.
     continue-on-error: ${{ matrix.backend == 'dx12' && github.event_name != 'pull_request' }}
     strategy:
       fail-fast: false
@@ -250,7 +250,7 @@ jobs:
       # each ferrotensor-cli end-to-end test, which starts the CLI as a new
       # process, took up to 14 minutes. So on DX12 the CLI's 25 GPU tests are
       # skipped (they run on Metal and Vulkan), and the rest of the suite, 17
-      # min on WARP without the zeroing, runs only on main, weekly and by
+      # min on WARP without the zeroing, runs only on main and develop, weekly and by
       # hand; a pull request runs the subset in the next step.
       - name: GPU suites (ignored tests)
         if: ${{ !cancelled() && env.FULL_SUITE == 'true' }}
@@ -270,7 +270,7 @@ jobs:
       - name: GPU kernels (DX12 pull-request subset)
         if: ${{ !cancelled() && env.FULL_SUITE != 'true' }}
         run: |
-          echo "pull request on DX12: running the subset; the full suite runs on main, weekly and by workflow_dispatch"
+          echo "pull request on DX12: running the subset; the full suite runs on main and develop, weekly and by workflow_dispatch"
           cargo test --release -p ferrotensor-backend --test gpu_kernels --test gpu_counters --no-fail-fast -- --ignored --test-threads=1
       # The same kernels with the zeroing of workgroup memory on, which is how
       # a DX12 user builds them. Each pipeline costs minutes on WARP, so one
