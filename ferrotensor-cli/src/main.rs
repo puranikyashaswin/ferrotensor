@@ -1064,7 +1064,7 @@ fn fuse_decode_enabled(value: Option<&str>) -> bool {
 }
 
 /// Stores the q, k and v and the gate and up weights of `model` as one matrix
-/// each, so decoding runs fewer kernels. Only `generate` and `chat` call it,
+/// each, so decoding runs fewer kernels. Only `generate`, `chat` and `serve` call it,
 /// after the adapter is loaded: `train`, `finetune`, `merge`, `export-gguf`,
 /// `export-adapter` and `eval` keep the separate weights.
 fn fuse_for_decode(base: &Loaded, model: &mut Lfm2Model) -> Result<()> {

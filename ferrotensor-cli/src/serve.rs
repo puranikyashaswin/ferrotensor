@@ -9,9 +9,9 @@
 
 use crate::http::{self, Deadline, HttpError, Request, LIMITS};
 use crate::{
-    adapter_metadata, build_model, generate_tokens, load_base, loaded_line, new_tokens_within,
-    restore_adapter, unmet, DecodeCache, KvCacheArgs, Loaded, ModelArgs, Prompt, Result,
-    SamplingArgs, Unmet,
+    adapter_metadata, build_model, fuse_for_decode, generate_tokens, load_base, loaded_line,
+    new_tokens_within, restore_adapter, unmet, DecodeCache, KvCacheArgs, Loaded, ModelArgs, Prompt,
+    Result, SamplingArgs, Unmet,
 };
 use clap::Args;
 use ferrotensor_backend::KernelTiming;
@@ -148,11 +148,14 @@ pub async fn run(args: ServeArgs) -> Result<()> {
         ));
     }
     let meta = args.lora.as_deref().map(adapter_metadata).transpose()?;
-    let model = build_model(&base, meta.as_ref(), false)?;
+    let mut model = build_model(&base, meta.as_ref(), false)?;
     if let Some(path) = &args.lora {
         let n = restore_adapter(&base, &model, path)?;
         eprintln!("{}", loaded_line(path, n, meta.as_ref()));
     }
+    // After the adapter is loaded, as in `chat`; `FERROTENSOR_FUSE_DECODE=off`
+    // keeps the separate weights.
+    fuse_for_decode(&base, &mut model)?;
     let (queue, jobs) = sync_channel(QUEUE_DEPTH);
     let shared = Arc::new(Shared {
         name: model_name(&args.model.model),
