@@ -21,15 +21,16 @@ pub(super) const MAX_ROWS: u32 = 16;
 /// thread and 128 slots, the wide kernel's.
 const WORKGROUP_BYTES: u32 = 4 * (THREADS * 8 + THREADS);
 
-/// Environment variable that turns the multi-row kernels off for `Auto`
-/// (`off`) or leaves them on (`on`, the default). A benchmarking switch.
+/// Environment variable that turns the multi-row kernels on for `Auto`
+/// (`on`) or leaves them off (`off`, the default). A benchmarking switch.
 pub(super) const MULTIROW_ENV: &str = "FERROTENSOR_MULTIROW";
 
 /// Whether `Auto` takes the multi-row kernels when the variable is unset.
-// On: the router sends 2 to 15 rows to them, where the thin kernel (f16 and
-// f32) and the 64x64 tile kernel (8-bit) ran before. `off` runs those for
-// comparison in the same binary.
-const AUTO_MULTIROW: bool = true;
+// Off until a GPU run times them: an unmeasured kernel is not the automatic
+// choice (the split decode matvec was automatic before it was timed, and was
+// slower). `FERROTENSOR_MULTIROW=on` sends 2 to 15 rows to them, where the
+// thin kernel (f16 and f32) and the 64x64 tile kernel (8-bit) run today.
+const AUTO_MULTIROW: bool = false;
 
 /// Whether `Auto` runs the multi-row kernels, fixed when the engine is built.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -941,9 +942,9 @@ mod tests {
 
     #[test]
     fn the_variable_value_picks_the_mode() {
-        // Without the variable the kernels are on.
-        assert_eq!(MultirowMode::parse(None), Ok(MultirowMode::On));
-        assert_eq!(MultirowMode::default_mode(), MultirowMode::On);
+        // Without the variable the kernels are off until a GPU run times them.
+        assert_eq!(MultirowMode::parse(None), Ok(MultirowMode::Off));
+        assert_eq!(MultirowMode::default_mode(), MultirowMode::Off);
         assert_eq!(MultirowMode::parse(Some("off")), Ok(MultirowMode::Off));
         assert_eq!(MultirowMode::parse(Some(" off\n")), Ok(MultirowMode::Off));
         assert_eq!(MultirowMode::parse(Some("on")), Ok(MultirowMode::On));
