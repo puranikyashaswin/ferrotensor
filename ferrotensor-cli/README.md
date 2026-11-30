@@ -931,6 +931,19 @@ the stats line adds them when guesses were made. A run with a temperature or
 with `--no-kv-cache` says on stderr that it cannot use the flag and decodes as
 usual. `tokens_per_second` still counts the tokens picked after the first.
 
+`--draft-tokens` is the most guesses of one pass. The run guesses fewer while
+the guesses are rejected and more while they are kept. It decodes one token
+per pass, as without the flag, while that is faster: when fewer than 15% of
+the guesses are kept, or when that loop did more tokens per second than the
+passes did, it decodes 16 tokens (the first time, to time it) or 32 tokens
+(then twice as many after each lost try, up to 512) that way, and then tries
+guesses again. The tokens do not depend on any of this, and `--json` counts
+only the guesses that went into a pass. Before this controller existed, the
+flag was slower than decoding without it on a long prompt for three of four
+models, 0.423 to 0.690 times on one NVIDIA A10G
+([run](../benchmarks/RESULTS.md#speculation-with---speculate-ngram)); no run
+has yet measured the speed with the controller.
+
 Each decode step runs one token through the model. Its linear layers use a
 matrix-vector kernel (f32, f16 and 4-bit weights) and its attention a kernel
 whose threads split the cached keys, instead of the kernels training uses

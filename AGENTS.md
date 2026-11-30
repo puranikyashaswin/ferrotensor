@@ -320,9 +320,16 @@ pick after the last of them, so a repeated text takes fewer passes than tokens.
 The tokens are those of decoding one token per pass, up to rounding in the
 kernels that run more than one row. Only greedy decoding with a KV cache
 (`--temperature 0`, not `--no-kv-cache`) uses it; a run that cannot says so on
-stderr and decodes as usual. The loop reads the ids of each pass before it
-builds the next one, so it does not record steps ahead as the plain greedy loop
-does. A stop token ends the run when it is picked or kept as a guess, a stop string
+stderr and decodes as usual. N is the most guesses of a pass. A controller
+guesses fewer while the guesses are rejected and more while they are kept, and
+it hands the run to the plain one-token loop, which reads each id one step
+behind, when the share of kept guesses is below 15% or when that loop did more
+tokens per second than the passes did. The plain stretches grow after each
+lost try (32 tokens, then twice as many, up to 512), and each one is followed
+by a new try, so a repeated text later in the reply is still found. The first
+stretch is 16 tokens and times the plain loop. The constants are not tuned,
+and the tokens are the same in every mode. No run has yet measured the speed
+with the controller. A stop token ends the run when it is picked or kept as a guess, a stop string
 or a cancel (as in `serve`) ends it at the token where plain decoding ends,
 `--max-new-tokens` cuts the guesses of the last pass short, and the cache ends with the ids that
 plain decoding leaves, so `chat` reuses it as before. `tokens_per_second` stays
