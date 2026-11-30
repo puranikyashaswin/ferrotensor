@@ -302,7 +302,7 @@ fn uploaded_weights_match_the_old_path_in_every_dtype() {
             write_checkpoint(&dir.0, dtype, tied);
             for f16 in [false, true] {
                 let case = format!("{dtype:?}, tied {tied}, f16 weights {f16}");
-                let (model, weights) = build(&gpu, &dir.0, f16);
+                let (mut model, weights) = build(&gpu, &dir.0, f16);
 
                 let head_source = if tied {
                     "model.embed_tokens.weight"
@@ -311,9 +311,32 @@ fn uploaded_weights_match_the_old_path_in_every_dtype() {
                 };
                 let (values, shape) = weights.read_f32_tensor(head_source).expect("read");
                 let want = old_upload_bytes(&values, shape[0], shape[1], f16);
+                if tied && f16 {
+                    // A frozen f16 tied head reads the table it already has.
+                    assert!(model.lm_head.transposed, "tied head ({case})");
+                    assert!(
+                        Arc::ptr_eq(&model.lm_head.weight.data, &model.embed_tokens.data),
+                        "the tied head must share the table ({case})"
+                    );
+                    let got = gpu_bytes(&gpu.ctx, &model.lm_head.weight.data);
+                    assert_bytes_eq(
+                        &format!("tied head ({case})"),
+                        &got,
+                        &f16_upload_bytes(&values),
+                    );
+                    assert_eq!(model.lm_head.weight.data.shape, vec![VOCAB, HIDDEN]);
+                    // The copy a trainable head would get is the old upload.
+                    model.untie_head().expect("untie");
+                } else {
+                    assert!(!model.lm_head.transposed, "head ({case})");
+                }
                 let got = gpu_bytes(&gpu.ctx, &model.lm_head.weight.data);
                 assert_bytes_eq(&format!("lm_head ({case})"), &got, &want);
                 assert_eq!(model.lm_head.weight.data.shape, vec![HIDDEN, VOCAB]);
+                assert_eq!(
+                    (model.lm_head.in_features(), model.lm_head.out_features()),
+                    (HIDDEN, VOCAB)
+                );
 
                 // Every 2-D linear weight of the block: square ones and the
                 // wide and tall MLP matrices, whose transposes differ in shape.
@@ -440,10 +463,23 @@ fn a_frozen_f16_table_becomes_f32_when_it_trains() {
         let gpu_table = gpu_bytes(&gpu.ctx, &model.embed_tokens.data);
         assert_bytes_eq(&format!("embed_tokens ({case})"), &gpu_table, &table_bytes);
         assert!(model.host_embeddings().is_none(), "{case}");
-        // The tied head was made from the f32 host table and keeps f16 of it.
+        // The tied head still reads the f16 table it had, which is no longer
+        // `embed_tokens`; its own copy holds the same values.
+        let got = gpu_bytes(&gpu.ctx, &model.lm_head.weight.data);
+        assert_bytes_eq(
+            &format!("lm_head ({case})"),
+            &got,
+            &f16_upload_bytes(&table),
+        );
+        assert!(!Arc::ptr_eq(
+            &model.lm_head.weight.data,
+            &model.embed_tokens.data
+        ));
+        let mut model = model;
+        model.untie_head().expect("untie");
         let want = old_upload_bytes(&table, VOCAB, HIDDEN, true);
         let got = gpu_bytes(&gpu.ctx, &model.lm_head.weight.data);
-        assert_bytes_eq(&format!("lm_head ({case})"), &got, &want);
+        assert_bytes_eq(&format!("untied lm_head ({case})"), &got, &want);
     }
 }
 
@@ -601,9 +637,16 @@ fn q4_load_keeps_the_tied_head_and_host_table_unquantised_without_the_file() {
 
     // The tied head follows the f16 setting, never 4-bit.
     assert_eq!(model.lm_head.weight.data.dtype, DType::FP16);
-    let want = old_upload_bytes(&table, shape[0], shape[1], true);
+    // The default selection leaves the head out, so it reads the f16 table.
+    assert!(model.lm_head.transposed);
     let got = gpu_bytes(&gpu.ctx, &model.lm_head.weight.data);
-    assert_bytes_eq("lm_head (q4)", &got, &want);
+    assert_bytes_eq("lm_head (q4)", &got, &f16_upload_bytes(&table));
+    let mut untied = model;
+    untied.untie_head().expect("untie");
+    let want = old_upload_bytes(&table, shape[0], shape[1], true);
+    let got = gpu_bytes(&gpu.ctx, &untied.lm_head.weight.data);
+    assert_bytes_eq("untied lm_head (q4)", &got, &want);
+    let model = untied;
 
     let Lfm2LayerOp::Attention(attn) = &model.layers[0].op else {
         panic!("layer 0 is not attention");
