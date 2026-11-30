@@ -1,6 +1,6 @@
-//! The multi-row matvec: two to sixteen rows of activations against an f32
-//! or f16 weight stored `[K, N]`, with the weight read once for all the rows
-//! (see matvec_multirow.wgsl). It is the wide decode matvec
+//! The multi-row matvec: two to sixteen rows of activations against an f32,
+//! f16 or 8-bit weight stored `[K, N]`, with the weight read once for all the
+//! rows (see matvec_multirow.wgsl and matvec_multirow_q8.wgsl). It is the wide decode matvec
 //! ([`decode_matvec_wide`](super::decode_matvec_wide)) with `MR`
 //! accumulators of 8 columns per thread, for the prompts and chat turns of
 //! fewer rows than the small-M kernel takes.
@@ -36,7 +36,8 @@ const AUTO_MULTIROW: bool = true;
 pub(super) enum MultirowMode {
     /// The previous kernels run every product of 2 to 15 rows.
     Off,
-    /// The multi-row kernels run the products [`routes`] takes.
+    /// The multi-row kernels run the products [`routes`] and
+    /// [`routes_q8`] take.
     On,
 }
 
@@ -116,10 +117,11 @@ pub(super) fn auto_tile(dtype: DType, n: u32) -> Option<Tile> {
     wide_tile(dtype, n).or(Some(Tile { cols: 16, rows }))
 }
 
-/// Whether the shader can be built for `tile`: a wide tile whose rows per
-/// step are a multiple of 4, so that a step starts on a vec4 of x.
+/// Whether the shader can be built for `tile`: a wide tile of 4 or 8 rows per
+/// step, so that a step starts on a vec4 of x and a thread keeps no more than
+/// 8 rows of w and `MR * 8` sums in registers.
 pub(super) fn tile_is_valid(tile: Tile) -> bool {
-    tile.is_valid() && tile.rows.is_multiple_of(4)
+    tile.is_valid() && matches!(tile.rows, 4 | 8)
 }
 
 /// A compiled variant: its tile, whether the weights are f16, and its row bound.
@@ -131,6 +133,9 @@ pub(super) struct MultiRow {
     /// The f32 and f16 kernels, compiled the first time a variant runs;
     /// `None` is a variant this device refused.
     kernels: Mutex<HashMap<Key, Option<Arc<Kernel>>>>,
+    /// The 8-bit kernels by row bound, compiled the first time a bound runs;
+    /// `None` is a bound this device refused.
+    q8_kernels: Mutex<HashMap<u32, Option<Arc<Kernel>>>>,
 }
 
 const TEMPLATE: &str = include_str!("../shaders/matvec_multirow.wgsl");
@@ -438,12 +443,237 @@ impl ComputeEngine {
     }
 }
 
+const TEMPLATE_Q8: &str = include_str!("../shaders/matvec_multirow_q8.wgsl");
+
+/// Threads of the 8-bit kernel's workgroup, fixed by the shader: 32 columns
+/// by 8 slices of each column's blocks.
+const Q8_THREADS: u32 = 256;
+
+/// Output columns one 8-bit workgroup covers, fixed by the shader.
+const Q8_COLS: u32 = 32;
+
+/// Bytes of workgroup memory the 8-bit kernel of `mr` rows declares: one f32
+/// per thread and row.
+const fn q8_workgroup_bytes(mr: u32) -> u32 {
+    4 * Q8_THREADS * mr
+}
+
+/// Whether the router sends `out[M, N] = a[M, K] @ b[K, N]` with an 8-bit
+/// weight to the multi-row kernel.
+// The rows are those below the small-M floor, 2 to 15. Any N does: a
+// column past the end is not read. K is a multiple of 4 because x is read as
+// vec4, as in the 8-bit decode matvec.
+pub(super) fn routes_q8(m: u32, k: u32) -> bool {
+    (2..SMALL_M_MIN_ROWS).contains(&m) && k.is_multiple_of(4)
+}
+
+/// The declarations of the accumulators of `mr` rows of the 8-bit kernel.
+fn q8_decls(mr: u32) -> String {
+    (0..mr)
+        .map(|i| format!("    var a{i} = 0.0;"))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// The products of one block of 32 codes with every row of x: the sum of
+/// the eight vec4 dot products in the order of the single-row kernel, then
+/// one multiplication by the scale.
+fn q8_block(mr: u32) -> String {
+    let mut lines = Vec::new();
+    for i in 0..mr {
+        let dots: Vec<String> = (0..8)
+            .map(|j| {
+                let at = if j == 0 {
+                    "xi".to_string()
+                } else {
+                    format!("xi + {j}u")
+                };
+                format!("dot(q{j}, mqr_x4({i}u, {at}, kv, m))")
+            })
+            .collect();
+        lines.push(format!("            let s{i} = {};", dots.join(" + ")));
+        lines.push(format!("            a{i} = fma(sc, s{i}, a{i});"));
+    }
+    lines.join("\n")
+}
+
+/// The sums of all `mr` rows into workgroup memory, one barrier, then the
+/// slices of every column added in slice order and stored. Thread row `y`
+/// takes the rows `y`, `y + 8`, ... so the 256 threads share the work.
+fn q8_reduce(mr: u32) -> String {
+    let mut lines = Vec::new();
+    for i in 0..mr {
+        lines.push(format!(
+            "    mqr_part[({i}u * MQR_SLICES + lid.y) * MQR_COLS + lid.x] = a{i};"
+        ));
+    }
+    lines.push("    workgroupBarrier();".to_string());
+    lines.push(format!(
+        "    for (var i = lid.y; i < {mr}u; i += MQR_SLICES) {{"
+    ));
+    lines.push("        if (col < n && i < m) {".to_string());
+    lines.push("            var sum = 0.0;".to_string());
+    lines.push("            for (var s = 0u; s < MQR_SLICES; s++) {".to_string());
+    lines.push(
+        "                sum += mqr_part[(i * MQR_SLICES + s) * MQR_COLS + lid.x];".to_string(),
+    );
+    lines.push("            }".to_string());
+    lines.push("            var o = alpha * sum;".to_string());
+    lines.push("            if (beta != 0.0) { o = o + beta * mqr_out[i * n + col]; }".to_string());
+    lines.push("            mqr_out[i * n + col] = o;".to_string());
+    lines.push("        }".to_string());
+    lines.push("    }".to_string());
+    lines.join("\n")
+}
+
+/// The WGSL of the 8-bit multi-row kernel for a row bound of `mr`.
+pub(super) fn q8_source(mr: u32) -> String {
+    TEMPLATE_Q8
+        .replace("\r\n", "\n")
+        .replace("%PART%", &(mr * Q8_THREADS).to_string())
+        .replace("%DECLS%", &q8_decls(mr))
+        .replace("%BLOCK%", &q8_block(mr))
+        .replace("%REDUCE%", &q8_reduce(mr))
+}
+
+/// Builds the 8-bit kernel, or returns why the device refused it.
+fn q8_compile(ctx: &WgpuContext, immediates: bool, mr: u32) -> Result<Kernel, String> {
+    let mut src = q8_source(mr);
+    if immediates {
+        src = immediate_params(&src);
+    }
+    let module = ctx.catch_errors(|| {
+        ctx.shader_checks()
+            .module(&ctx.device, "matvec_multirow_q8", src)
+    })?;
+    ctx.catch_errors(|| Kernel::new(ctx, &module, "matvec_multirow_q8"))
+}
+
+impl ComputeEngine {
+    /// Whether this device has the threads and workgroup memory the 8-bit
+    /// kernel of `mr` rows needs.
+    pub(super) fn multirow_q8_fits(&self, mr: u32) -> bool {
+        Q8_THREADS <= self.small_m_max_threads && q8_workgroup_bytes(mr) <= self.small_m_max_bytes
+    }
+
+    /// The 8-bit kernel for `mr` rows, compiled on first use, or `None` when
+    /// this device refused it.
+    fn multirow_q8_kernel(&self, ctx: &WgpuContext, mr: u32) -> Option<Arc<Kernel>> {
+        let mut cache = self
+            .multirow
+            .q8_kernels
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        cache
+            .entry(mr)
+            .or_insert_with(|| match q8_compile(ctx, self.immediates, mr) {
+                Ok(kernel) => Some(Arc::new(kernel)),
+                Err(e) => {
+                    log::warn!(
+                        "the 8-bit multi-row matvec for {mr} rows is off, the tile kernel runs: {e}"
+                    );
+                    None
+                }
+            })
+            .as_ref()
+            .map(Arc::clone)
+    }
+
+    /// Records `out[M, N] = alpha * a[M, K] @ b[K, N] + beta * out` (`ep`)
+    /// for an 8-bit `b` with the multi-row kernel, and returns whether it
+    /// did; `false` records nothing.
+    // The caller checks 2 <= M <= MAX_ROWS, K a multiple of 4 and
+    // `multirow_q8_fits`.
+    pub(super) fn matvec_multirow_q8(
+        &self,
+        ctx: &WgpuContext,
+        (m, k, n): (u32, u32, u32),
+        [a, b, out]: [&UnifiedTensor; 3],
+        ep: Epilogue,
+    ) -> bool {
+        let Some(kernel) = self.multirow_q8_kernel(ctx, bucket(m)) else {
+            return false;
+        };
+        let label = KernelLabel {
+            entry: "matvec_multirow_q8",
+            layout: "a@b",
+            size_class: "m<16",
+        };
+        let params = uniform(
+            ctx,
+            bytemuck::cast_slice(&[k, n, ep.alpha.to_bits(), ep.beta.to_bits(), m, 0, 0, 0]),
+        );
+        self.run_labeled(
+            ctx,
+            &kernel,
+            label,
+            &[
+                (0, a.buffer()),
+                (1, b.buffer()),
+                (2, out.buffer()),
+                (3, &params),
+            ],
+            grid(n.div_ceil(Q8_COLS)),
+        );
+        true
+    }
+
+    /// Records a product of 2 to 15 rows against an 8-bit weight when the
+    /// engine's [`MultirowMode`] is `On` and [`routes_q8`] takes the shape,
+    /// and returns whether it did; `false` records nothing and the caller
+    /// runs the tile kernel.
+    pub(super) fn matvec_multirow_q8_routed(
+        &self,
+        ctx: &WgpuContext,
+        dims: (u32, u32, u32),
+        tensors: [&UnifiedTensor; 3],
+        ep: Epilogue,
+    ) -> bool {
+        let (m, k, _) = dims;
+        if self.multirow_mode != MultirowMode::On
+            || !routes_q8(m, k)
+            || !self.multirow_q8_fits(bucket(m))
+        {
+            return false;
+        }
+        self.matvec_multirow_q8(ctx, dims, tensors, ep)
+    }
+
+    /// Whether a forced multi-row product of an 8-bit `b` can run, or why not.
+    // `cols` and `rows` are the f32 and f16 kernel's tile; the 8-bit kernel
+    // has one, so a value is refused instead of ignored.
+    pub(super) fn forced_multirow_q8(
+        &self,
+        (m, k): (u32, u32),
+        (cols, rows): (Option<u32>, Option<u32>),
+    ) -> Result<(), String> {
+        if cols.is_some() || rows.is_some() {
+            return Err(
+                "matmul_with_path: the 8-bit multi-row matvec has one tile, pass cols and rows as None"
+                    .into(),
+            );
+        }
+        if !(2..=MAX_ROWS).contains(&m) || !k.is_multiple_of(4) {
+            return Err(format!(
+                "matmul_with_path: the 8-bit multi-row matvec takes 2 to {MAX_ROWS} rows and a K that is a multiple of 4, got {m} rows, K {k}"
+            ));
+        }
+        if !self.multirow_q8_fits(bucket(m)) {
+            return Err(
+                "matmul_with_path: this device cannot run the 8-bit multi-row matvec".into(),
+            );
+        }
+        Ok(())
+    }
+}
+
 #[cfg(test)]
 #[allow(clippy::panic)]
 mod tests {
     use super::{
-        auto_tile, bucket, decls, reduce, routes, source, step, tail, tile_is_valid, MultirowMode,
-        MAX_ROWS, MULTIROW_ENV,
+        auto_tile, bucket, decls, q8_block, q8_decls, q8_reduce, q8_source, q8_workgroup_bytes,
+        reduce, routes, routes_q8, source, step, tail, tile_is_valid, MultirowMode, MAX_ROWS,
+        MULTIROW_ENV,
     };
     use crate::engine::decode_matvec_wide::{Tile, TILE_COLS};
     use crate::DType;
@@ -699,7 +929,9 @@ mod tests {
                 assert!(tile_is_valid(tile), "{dtype:?} {n}: {tile:?}");
             }
         }
-        // Rows per step must be a multiple of 4: a step starts on a vec4 of x.
+        // Rows per step are 4 or 8: a step starts on a vec4 of x.
+        assert!(!tile_is_valid(Tile { cols: 32, rows: 12 }));
+        assert!(!tile_is_valid(Tile { cols: 32, rows: 16 }));
         assert!(tile_is_valid(Tile { cols: 16, rows: 4 }));
         assert!(tile_is_valid(Tile { cols: 64, rows: 8 }));
         assert!(!tile_is_valid(Tile { cols: 32, rows: 3 }));
@@ -782,6 +1014,157 @@ mod tests {
                     }
                 }
             }
+        }
+    }
+
+    const Q8_MARKERS: [&str; 4] = ["%PART%", "%DECLS%", "%BLOCK%", "%REDUCE%"];
+
+    #[test]
+    fn every_8_bit_variant_validates_with_and_without_immediates() {
+        for mr in BOUNDS {
+            let plain = q8_source(mr);
+            assert!(
+                !Q8_MARKERS.iter().any(|marker| plain.contains(marker)),
+                "mr {mr}: a marker is left"
+            );
+            assert!(plain.contains("fn matvec_multirow_q8("), "mr {mr}");
+            assert!(
+                plain.contains(&format!("array<f32, {}>", mr * 256)),
+                "mr {mr}"
+            );
+            let immediates = super::immediate_params(&plain);
+            assert!(!immediates.contains("var<uniform>"));
+            for (src, caps) in [
+                (&plain, naga::valid::Capabilities::empty()),
+                (&immediates, naga::valid::Capabilities::IMMEDIATES),
+            ] {
+                let module = match naga::front::wgsl::parse_str(src) {
+                    Ok(m) => m,
+                    Err(e) => panic!(
+                        "8-bit mr {mr}: WGSL parse error:\n{}",
+                        e.emit_to_string(src)
+                    ),
+                };
+                if let Err(e) = validator(caps).validate(&module) {
+                    panic!(
+                        "8-bit mr {mr}: WGSL validation error:\n{}",
+                        e.emit_to_string(src)
+                    );
+                }
+            }
+            let module = match naga::front::wgsl::parse_str(&immediates) {
+                Ok(m) => m,
+                Err(e) => panic!(
+                    "8-bit mr {mr}: WGSL parse error:\n{}",
+                    e.emit_to_string(&immediates)
+                ),
+            };
+            assert_eq!(
+                naga::valid::ImmediateSlots::size_for_module(&module),
+                super::super::IMMEDIATE_BYTES
+            );
+        }
+    }
+
+    #[test]
+    fn the_8_bit_block_sums_the_eight_dots_in_order_then_scales() {
+        let text = q8_block(2);
+        let row1 = "            let s1 = dot(q0, mqr_x4(1u, xi, kv, m)) + \
+                    dot(q1, mqr_x4(1u, xi + 1u, kv, m)) + \
+                    dot(q2, mqr_x4(1u, xi + 2u, kv, m)) + \
+                    dot(q3, mqr_x4(1u, xi + 3u, kv, m)) + \
+                    dot(q4, mqr_x4(1u, xi + 4u, kv, m)) + \
+                    dot(q5, mqr_x4(1u, xi + 5u, kv, m)) + \
+                    dot(q6, mqr_x4(1u, xi + 6u, kv, m)) + \
+                    dot(q7, mqr_x4(1u, xi + 7u, kv, m));";
+        assert!(text.contains(row1), "{text}");
+        assert!(text.contains("a1 = fma(sc, s1, a1);"));
+        assert!(text.contains("a0 = fma(sc, s0, a0);"));
+        for mr in BOUNDS {
+            let text = q8_block(mr);
+            assert_eq!(text.matches("fma(").count(), mr as usize);
+            assert_eq!(text.matches("dot(").count(), (8 * mr) as usize);
+            assert_eq!(q8_decls(mr).matches("var a").count(), mr as usize);
+        }
+    }
+
+    #[test]
+    fn the_8_bit_reduction_has_one_barrier_and_covers_every_row_once() {
+        for mr in BOUNDS {
+            let text = q8_reduce(mr);
+            assert_eq!(text.matches("workgroupBarrier();").count(), 1, "mr {mr}");
+            assert!(text.contains("\n    workgroupBarrier();\n"), "mr {mr}");
+            assert_eq!(
+                text.matches("mqr_part[(").count(),
+                mr as usize + 1,
+                "mr {mr}"
+            );
+            for i in 0..mr {
+                let write =
+                    format!("    mqr_part[({i}u * MQR_SLICES + lid.y) * MQR_COLS + lid.x] = a{i};");
+                assert!(text.contains(&write), "mr {mr} row {i}");
+            }
+            assert!(
+                text.contains(&format!("i < {mr}u; i += MQR_SLICES")),
+                "mr {mr}"
+            );
+            // The loop `for i = y; i < mr; i += 8` gives each row to one thread row.
+            let mut taken = vec![0u32; mr as usize];
+            for y in 0..8u32 {
+                let mut i = y;
+                while i < mr {
+                    taken[i as usize] += 1;
+                    i += 8;
+                }
+            }
+            assert!(taken.iter().all(|&t| t == 1), "mr {mr}: {taken:?}");
+            // The store of a row is at i * n + col, and only for a row below m.
+            assert!(text.contains("if (col < n && i < m) {"));
+            assert!(text.contains("mqr_out[i * n + col] = o;"));
+        }
+        // The buffers are the workgroup memory the fit check counts.
+        assert_eq!(q8_workgroup_bytes(2), 2048);
+        assert_eq!(q8_workgroup_bytes(MAX_ROWS), 16_384);
+    }
+
+    #[test]
+    fn the_8_bit_router_takes_two_to_fifteen_rows_and_a_k_of_four() {
+        for m in [2, 7, 8, 15] {
+            for k in [4, 32, 36, 576, 2048, 8192] {
+                assert!(routes_q8(m, k), "m {m} k {k}");
+            }
+        }
+        assert!(!routes_q8(0, 2048));
+        assert!(!routes_q8(1, 2048));
+        assert!(!routes_q8(16, 2048));
+        assert!(!routes_q8(8, 2050));
+        assert!(!routes_q8(8, 2049));
+    }
+
+    /// Follows the loop of the 8-bit shader on the CPU: the 8 slices of a
+    /// column read every block once, and the vec4s of x a block meets are
+    /// the 8 that start at 8 times its index.
+    #[test]
+    fn the_8_bit_slices_read_every_block_once() {
+        for k in [4u32, 32, 36, 64, 100, 256, 2048] {
+            let blocks = ((k + 31) & !31) >> 5;
+            let kv = k >> 2;
+            let mut hits = vec![0u32; blocks as usize];
+            let mut x_hits = vec![0u32; (blocks * 8) as usize];
+            for slice in 0..8u32 {
+                let mut b = slice;
+                while b < blocks {
+                    hits[b as usize] += 1;
+                    for j in 0..8u32 {
+                        x_hits[(b * 8 + j) as usize] += 1;
+                    }
+                    b += 8;
+                }
+            }
+            assert!(hits.iter().all(|&h| h == 1), "k {k}");
+            assert!(x_hits.iter().all(|&h| h == 1), "k {k}");
+            // The vec4s from `kv` on are the padding of the last block, read as 0.
+            assert!(kv <= blocks * 8 && blocks * 8 - kv < 8, "k {k}");
         }
     }
 }

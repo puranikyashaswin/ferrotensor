@@ -1,5 +1,6 @@
 //! The 8-bit weight kernels: a decode matvec for one row against a
 //! [`DType::Q8`](crate::DType::Q8) weight, single pass or split over K (matvec_decode_q8.wgsl),
+//! the multi-row matvec for 2 to 15 rows (multirow.rs),
 //! and the 64x64-tile matmul for every other row count, generated from
 //! matmul.wgsl.
 //!
@@ -231,9 +232,11 @@ impl ComputeEngine {
 
     /// Records `out[M, N] = alpha * a[M, K] @ b[K, N] + beta * out` (`ep`)
     /// for a [`DType::Q8`](crate::DType::Q8) `b`: the decode matvec for one row of a K that
-    /// is a multiple of 4, split over K when its grid is small, else the
-    /// tile kernel. With `transposed_b`, `b` is the stored weight `W[N, K]`
-    /// and the product is `a[M, K] @ W^T`: the tile kernel always.
+    /// is a multiple of 4, split over K when its grid is small, the
+    /// multi-row matvec for 2 to 15 rows of such a K unless
+    /// `FERROTENSOR_MULTIROW=off`, else the tile kernel. With `transposed_b`,
+    /// `b` is the stored weight `W[N, K]` and the product is `a[M, K] @ W^T`:
+    /// the tile kernel always.
     ///
     /// # Panics
     ///
@@ -248,6 +251,9 @@ impl ComputeEngine {
         ep: Epilogue,
     ) {
         if m == 1 && !transposed_b && self.matvec_q8_routed(ctx, (k, n), tensors, ep) {
+            return;
+        }
+        if !transposed_b && self.matvec_multirow_q8_routed(ctx, (m, k, n), tensors, ep) {
             return;
         }
         self.matmul_q8_tile(ctx, transposed_b, (m, k, n), tensors, ep);
@@ -475,8 +481,13 @@ impl ComputeEngine {
                     );
                 }
             }
-            MatmulPath::MultiRow { .. } => {
-                return Err("matmul_with_path: the multi-row matvec reads f32 or f16 b".into());
+            MatmulPath::MultiRow { cols, rows } => {
+                self.forced_multirow_q8((m, k), (cols, rows))?;
+                if !self.matvec_multirow_q8(ctx, (m, k, n), tensors, ep) {
+                    return Err(
+                        "matmul_with_path: this device refused the 8-bit multi-row matvec".into(),
+                    );
+                }
             }
             MatmulPath::DecodeMatvecWide { .. } | MatmulPath::DecodeMatvecNk => {
                 return Err(
