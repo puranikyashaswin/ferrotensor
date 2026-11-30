@@ -365,14 +365,19 @@ fn values(n: usize, phase: f32) -> Vec<f32> {
         .collect()
 }
 
+/// Largest absolute difference of `a` and `b`: NaN when a difference is NaN,
+/// infinite when the lengths differ.
 fn max_abs_diff(a: &[f32], b: &[f32]) -> f32 {
     if a.len() != b.len() {
         return f32::INFINITY;
     }
-    a.iter()
-        .zip(b)
-        .map(|(x, y)| (x - y).abs())
-        .fold(0.0, f32::max)
+    let diffs = a.iter().zip(b).map(|(x, y)| (x - y).abs());
+    // `f32::max` returns the other value when one is NaN, so the fold alone
+    // would drop a NaN from the GPU and the check would pass.
+    if diffs.clone().any(f32::is_nan) {
+        return f32::NAN;
+    }
+    diffs.fold(0.0, f32::max)
 }
 
 /// Run matmul (odd, non-square sizes), softmax and RMSNorm on `ctx`'s GPU
@@ -583,5 +588,19 @@ mod tests {
         ] {
             assert_eq!(state.as_str(), name);
         }
+    }
+
+    #[test]
+    fn a_nan_in_the_gpu_result_fails_the_check() {
+        let nan = f32::NAN;
+        assert!(max_abs_diff(&[nan, 2.0], &[1.0, 2.0]).is_nan());
+        assert!(max_abs_diff(&[1.0, 2.5, nan], &[1.0, 2.0, 3.0]).is_nan());
+        assert!(max_abs_diff(&[nan; 3], &[0.0; 3]).is_nan());
+        let r = CheckResult {
+            name: String::new(),
+            max_abs_err: max_abs_diff(&[nan, 1.0], &[1.0, 1.0]),
+            tolerance: 1e-4,
+        };
+        assert!(!r.passed());
     }
 }
