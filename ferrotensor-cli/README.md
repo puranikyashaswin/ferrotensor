@@ -263,8 +263,11 @@ weights and 3,741 MiB with `--q4-weights`, and the held-out loss after 30 steps 
 training): 4-bit is still worse. Peaks for the same setting vary between sessions by
 up to about 70 MiB.
 
-The format is plain round-to-nearest in groups of 64, not the NF4 format
-of QLoRA.
+The format is 4-bit codes with an f16 scale and an f16 minimum per group of 64,
+not the NF4 format of QLoRA. The scale and minimum of each group are chosen by
+least squared weight error (see [AGENTS.md](../AGENTS.md#4-bit-weights-experimental));
+the loss numbers above were measured before that change, with the range from the
+group's smallest to its largest weight.
 
 - `--q4-weights` conflicts with `--f32-weights`, and is an error when base
   weights train (`--train-modules` other than `lora`): 4-bit weights are

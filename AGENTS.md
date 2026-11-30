@@ -342,6 +342,19 @@ give 2.8965 on the 1.7B model, the same as `--q4-weights`. An earlier run (16
 November 2026, SmolLM2-1.7B, held-out examples of the fine-tuning set, so a
 different text and build) gave 2.6474 with f16 and 3.7470 with 4-bit
 ([A10G run](benchmarks/RESULTS.md#4-bit-weights-the-gap-is-there-before-training)).
+The scale and minimum of each group are chosen by a search on the host
+(`q4::Q4Fit::Search`, the default). It starts from the range between the
+smallest and the largest weight of the group, tries eight other scales around
+it, refits each candidate by least squares on its own codes, rounds the pair to
+f16 and keeps the one with the smallest squared weight error. A candidate
+replaces the best only when it is strictly lower, so no group has a larger
+error than with the range alone (`Q4Fit::MinMax`, the quantizer of the runs
+above). The error is the plain squared error of the weights, with no
+activation weighting, because no calibration data is read. The stored layout,
+the group sizes and the kernels are unchanged, and loading a 4-bit model takes
+longer (17 error evaluations per group, run on several threads for large
+tensors). The loss numbers above were measured with `Q4Fit::MinMax`; no run has
+measured the searched fit yet.
 Use 4-bit only when nothing else fits. `--q4-modules KEYS`, `--q4-skip KEYS`
 (keys as `--train-modules`, plus `layers.N` and `layers.A-B`) and
 `--q4-group 16|32|64|128` exist to study where that loss comes from, and
