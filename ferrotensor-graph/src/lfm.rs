@@ -1326,7 +1326,9 @@ impl Lfm2Model {
 
     /// Gives every trainable f32 projection (and `lm_head`) an f16 copy of its
     /// weight, filled from the f32 master, so that forward and backward read
-    /// half the bytes of the weights. Returns how many weights got a copy.
+    /// the f16 copy. Returns how many weights got a copy. The copy is rounded
+    /// to nearest even; a finite weight above 65504 is stored as 65504 with its
+    /// sign, an infinity stays an infinity and a NaN stays a NaN.
     ///
     /// The embedding table, the norms, the biases and any weight with an
     /// adapter, an odd number of values or a type other than f32 stay as

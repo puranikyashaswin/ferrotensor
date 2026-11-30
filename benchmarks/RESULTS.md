@@ -596,3 +596,244 @@ transformers 5.23.0. Each number is from one run.
 - Peak GPU memory by Ferrotensor's count was 4,853 MiB.
 - Tests on the same box: `cargo fmt` clean, clippy with `-D warnings` clean,
   467 host tests and 209 GPU tests passed.
+
+# Inference on one NVIDIA A10G, 29 and 30 November 2026
+
+This section holds the decode, 8-bit, 4-bit, speculation and pretraining
+measurements of two launches of the same machine type. Every number is from the
+runs described here.
+
+## Machine and builds
+
+- GPU: one NVIDIA A10G, 23,028 MiB, driver 595.112.07, Vulkan 1.4.329 through
+  wgpu, 4 vCPU, 15 GiB RAM, kernel 7.0.0-1017-aws, rustc 1.100.1. The power
+  limit is 300 W and the maximum SM clock 1710 MHz. A log of `nvidia-smi` at
+  2-second steps has 606 samples above 50 percent utilization in the run of
+  30 November: the SM clock was 1680 to 1710 MHz in all of them, and 13 carry
+  the software power cap as a reason. The log is not dense enough to rule out
+  short throttling.
+- Builds: `ferrotensor-cli` 0.7.3. Two commits are compared: `7d7a088` (the
+  baseline, called BASE0) and `4231145` (called MAIN, with the fused decode
+  projections). Both were built in one target directory, one checked out after
+  the other. `main` has moved on since `4231145`; the numbers describe that
+  commit. Two more binaries ran on the same box: `6a6d589` (the wide decode
+  matvec behind a switch) and `b37b73c` (the commit of the speculation branch
+  before it was merged).
+- Models (Hugging Face revisions): SmolLM2-135M-Instruct `12fd25f7`,
+  SmolLM2-1.7B-Instruct `31b70e2e`, Qwen2.5-0.5B-Instruct `7ae55760`,
+  unsloth/Llama-3.2-1B-Instruct `5a8abab4` (an ungated copy of Llama-3.2-1B-Instruct).
+- Prompts: short is `The history of the Roman Empire begins`, which gives 128 new
+  tokens on all four models. Long is the first 1,557 tokens of `AGENTS.md` as it
+  was at `7d7a088`, cut with each model's own tokenizer (Llama adds one token,
+  so it has 1,558). The repetitive prompt for speculation is a Python file of
+  numbered functions `add_one` to `add_seven` that ends in the start of
+  `def add_eight(x):`.
+- Method: `generate --raw --temperature 0 --max-new-tokens 128 --json`, f16
+  weights and the default f16 KV cache. Each cell is one warmup process and 5
+  timed processes per arm. The arms run in turn inside every round, so a change
+  in the machine over time affects every arm the same way. Tables give the median of the 5 timed runs of
+  `tokens_per_second` (decode speed, prompt time left out). The A/A check is
+  MAIN run a second time in the same rounds (MAIN2): MAIN2 / MAIN is 1.000 in
+  all 8 cells. The largest max/min spread inside a set of 5 is 1.014 (BASE0,
+  SmolLM2-135M, short prompt); it is 1.002 or less for MAIN. Timed runs carry no
+  `--profile`. Peak memory is the maximum of `nvidia-smi` samples taken every
+  200 ms.
+- Greedy text: MAIN gives the same text as BASE0 in all 8 cells (same SHA-256).
+
+## Decode: MAIN against the baseline
+
+Decode speed in tokens per second. The last two columns turn the fused decode
+projections off with `FERROTENSOR_FUSE_DECODE=off` on the MAIN binary.
+
+| Model | Prompt | Prompt tokens | BASE0 | MAIN | MAIN / BASE0 | MAIN, fusion off | off / MAIN |
+|---|---|---:|---:|---:|---:|---:|---:|
+| Qwen2.5-0.5B-Instruct | short | 7 | 168.7 | 200.4 | 1.188 | 185.2 | 0.924 |
+| Qwen2.5-0.5B-Instruct | long | 1557 | 82.9 | 209.1 | 2.521 | 192.0 | 0.918 |
+| SmolLM2-135M-Instruct | short | 7 | 293.8 | 364.5 | 1.241 | 325.6 | 0.893 |
+| SmolLM2-135M-Instruct | long | 1557 | 90.1 | 387.7 | 4.304 | 347.4 | 0.896 |
+| Llama-3.2-1B-Instruct | short | 8 | 95.2 | 94.4 | 0.991 | 104.1 | 1.103 |
+| Llama-3.2-1B-Instruct | long | 1558 | 68.3 | 93.3 | 1.366 | 102.7 | 1.101 |
+| SmolLM2-1.7B-Instruct | short | 7 | 74.9 | 72.1 | 0.962 | 83.6 | 1.159 |
+| SmolLM2-1.7B-Instruct | long | 1557 | 50.8 | 68.1 | 1.342 | 78.3 | 1.149 |
+
+- MAIN is slower than BASE0 on the short prompt for Llama-3.2-1B (0.991) and
+  SmolLM2-1.7B (0.962).
+- The fused decode projections are slower on Llama-3.2-1B and SmolLM2-1.7B:
+  with them off, those four cells run 10 to 16 percent faster. They are faster
+  on Qwen2.5-0.5B and SmolLM2-135M. The default is fusion on.
+- BASE0 slows down with a long context: from 168.7 to 82.9 tokens per second on
+  Qwen2.5-0.5B and from 293.8 to 90.1 on SmolLM2-135M. MAIN does not (200.4 to
+  209.1 and 364.5 to 387.7), which is where the gains of 2.521 and 4.304 on
+  the long prompt come from.
+
+### Wide decode matvec against the single-pass one
+
+The binary built at `6a6d589` has a switch, `FERROTENSOR_DECODE_MATVEC=single`
+or `=wide`. Each side ran twice, back to back, and the table pools the 10 timed
+runs of each side (median).
+
+| Model | Prompt | single | wide | wide / single |
+|---|---|---:|---:|---:|
+| Qwen2.5-0.5B-Instruct | short | 185.1 | 223.4 | 1.207 |
+| Qwen2.5-0.5B-Instruct | long | 191.9 | 233.3 | 1.216 |
+| SmolLM2-135M-Instruct | short | 325.6 | 349.4 | 1.073 |
+| SmolLM2-135M-Instruct | long | 347.5 | 375.2 | 1.080 |
+| Llama-3.2-1B-Instruct | short | 104.1 | 149.7 | 1.438 |
+| Llama-3.2-1B-Instruct | long | 102.7 | 146.7 | 1.428 |
+| SmolLM2-1.7B-Instruct | short | 83.6 | 109.6 | 1.312 |
+| SmolLM2-1.7B-Instruct | long | 78.3 | 100.6 | 1.285 |
+
+The two repeats of each side differ by at most 0.001 in the ratio, and the greedy
+text is the same on both sides in every cell.
+
+## Against llama.cpp on Vulkan
+
+llama.cpp v1.1.0 (commit `171527522610996f5f0acf12334e185156ca8f44`), Vulkan
+backend only, `-ngl 99`, f16 and Q4_K_M files of the same four models, 5
+repeats. These numbers come from an earlier launch of 29 November, on another
+physical A10G of the same type; llama.cpp was not run again on the box of the
+Ferrotensor runs, so read the percentages with that in mind. The short prompt is
+compared with `tg128` and the long prompt with `tg128` after a context of 1,557
+tokens (`-d 1557`). Percent is the Ferrotensor median over the llama.cpp
+number. The f16 column is the closer comparison, since Ferrotensor's default
+weights are f16.
+
+Decode, tokens per second:
+
+| Model | Prompt | llama.cpp f16 | llama.cpp Q4_K_M | MAIN | MAIN % of f16 | MAIN % of Q4_K_M |
+|---|---|---:|---:|---:|---:|---:|
+| Qwen2.5-0.5B-Instruct | short | 327.3 | 448.2 | 200.4 | 61.2% | 44.7% |
+| Qwen2.5-0.5B-Instruct | long | 317.3 | 429.5 | 209.1 | 65.9% | 48.7% |
+| SmolLM2-135M-Instruct | short | 527.1 | 615.0 | 364.5 | 69.2% | 59.3% |
+| SmolLM2-135M-Instruct | long | 491.9 | 565.3 | 387.7 | 78.8% | 68.6% |
+| Llama-3.2-1B-Instruct | short | 178.1 | 409.0 | 94.4 | 53.0% | 23.1% |
+| Llama-3.2-1B-Instruct | long | 173.5 | 384.1 | 93.3 | 53.8% | 24.3% |
+| SmolLM2-1.7B-Instruct | short | 130.9 | 315.9 | 72.1 | 55.1% | 22.8% |
+| SmolLM2-1.7B-Instruct | long | 120.6 | 261.2 | 68.1 | 56.5% | 26.1% |
+
+Prefill of the long prompt, tokens per second (Ferrotensor is the prompt tokens
+over the median `prefill_seconds`; llama.cpp is `pp1557`):
+
+| Model | Prompt tokens | llama.cpp f16 | llama.cpp Q4_K_M | MAIN | MAIN % of f16 | MAIN % of Q4_K_M |
+|---|---:|---:|---:|---:|---:|---:|
+| Qwen2.5-0.5B-Instruct | 1557 | 23440 | 17629 | 6729 | 28.7% | 38.2% |
+| SmolLM2-135M-Instruct | 1557 | 34283 | 23966 | 11686 | 34.1% | 48.8% |
+| Llama-3.2-1B-Instruct | 1558 | 14869 | 14859 | 3452 | 23.2% | 23.2% |
+| SmolLM2-1.7B-Instruct | 1557 | 9279 | 9140 | 2158 | 23.3% | 23.6% |
+
+Ferrotensor decodes at 53.0 to 78.8 percent of llama.cpp f16 and prefills at
+23.2 to 34.1 percent of it.
+
+## 8-bit weights, `--q8-weights`
+
+Same method and the MAIN binary. Decode speed in tokens per second, and the peak
+memory of the process (MiB):
+
+| Model | Prompt | f16 | `--q8-weights` | q8 / f16 | peak MiB f16 | peak MiB q8 | q8 % of llama.cpp f16 | q8 % of llama.cpp Q4_K_M |
+|---|---|---:|---:|---:|---:|---:|---:|---:|
+| Qwen2.5-0.5B-Instruct | short | 200.4 | 241.4 | 1.204 | 1966 | 1200 | 73.7% | 53.9% |
+| Qwen2.5-0.5B-Instruct | long | 209.1 | 253.1 | 1.210 | 1966 | 1322 | 79.8% | 58.9% |
+| SmolLM2-135M-Instruct | short | 364.5 | 360.4 | 0.989 | 746 | 618 | 68.4% | 58.6% |
+| SmolLM2-135M-Instruct | long | 387.7 | 387.6 | 1.000 | 806 | 678 | 78.8% | 68.6% |
+| Llama-3.2-1B-Instruct | short | 94.4 | 195.4 | 2.071 | 3970 | 2476 | 109.7% | 47.8% |
+| Llama-3.2-1B-Instruct | long | 93.3 | 193.0 | 2.069 | 3970 | 2476 | 111.2% | 50.2% |
+| SmolLM2-1.7B-Instruct | short | 72.1 | 149.4 | 2.072 | 4647 | 2342 | 114.1% | 47.3% |
+| SmolLM2-1.7B-Instruct | long | 68.1 | 133.9 | 1.966 | 4903 | 2855 | 111.1% | 51.3% |
+
+- On Llama-3.2-1B and SmolLM2-1.7B the decode speed is about twice that of f16.
+  It is 1.2 times on Qwen2.5-0.5B and 0.989 to 1.000 on SmolLM2-135M, where it gives no gain.
+- The prefill is slower with 8-bit weights. The median `prefill_seconds` of the
+  short prompt is 2.790 to 3.382 times that of f16 (0.0264 to 0.0742 s against
+  0.0078 to 0.0233 s), and of the long prompt 1.018 to 1.094 times.
+- The greedy text differs from the f16 text in 3 of the 8 cells (Qwen2.5-0.5B
+  long prompt, SmolLM2-135M short prompt, SmolLM2-1.7B short prompt). The 8-bit
+  product runs on decoded weights, so the outputs change; the held-out loss
+  below shows by how much.
+
+### Held-out loss with f16, 8-bit and 4-bit weights
+
+`ferrotensor eval --task pretrain --seq-len 256 --max-samples 500` on the test
+split of WikiText-2 (Salesforce/wikitext, `wikitext-2-raw-v1`, dataset revision
+`b08601e04326c79dfdd32d625aee71d232d685c3`, fetched through the Hugging Face
+datasets-server rows API; the 4,358 rows as one text file of 1,287,656 bytes
+with SHA-256 `bbf94c53a05abe9ee670d3b6343608095822c85e26de37c70b24fc571964574a`).
+That is 500 windows and 96,277 tokens for both models. These are the
+instruct checkpoints with no training; one run each, and f16 was run twice
+with the same result.
+
+| Model | f16 | f32 | `--q8-weights` | `--q4-weights` |
+|---|---:|---:|---:|---:|
+| SmolLM2-1.7B-Instruct | 2.6880 | 2.6880 | 2.6879 | 2.8965 |
+| SmolLM2-135M-Instruct | 3.4037 | 3.4037 | 3.4076 | 3.7047 |
+
+In perplexity: SmolLM2-1.7B 14.702 (f16), 14.701 (8-bit), 18.112 (4-bit);
+SmolLM2-135M 30.076, 30.194, 40.638. The 8-bit loss is 0.0001 below f16 on the 1.7B model and
+0.0039 above it on the 135M model. The 4-bit loss is above f16 by 0.2086 and
+0.3010.
+
+### Where the 4-bit loss comes from
+
+A Python script rounded the 168 two-dimensional tensors with `layers` in their
+name in SmolLM2-1.7B-Instruct through Ferrotensor's 4-bit format (affine, group
+of 64 along the input dimension, f16 scale and minimum, codes 0 to 15, round to
+nearest) and wrote them as f32. The embedding table was left as it was. The
+held-out loss of that checkpoint is 2.8965 as f16 weights (perplexity 18.111)
+and 2.8965 as f32 weights (18.112), the same as `--q4-weights` on the original
+checkpoint (2.8965, 18.112). The script's errors match `q4-report` on the same
+168 tensors (the largest difference in relative error is 3.5e-14). The relative error of one tensor is 0.0883 to 0.1093, with a median of
+0.0909. Rounding to the 4-bit format therefore accounts for the whole gap, and
+the GPU kernel adds no difference that shows at four decimals.
+
+## Speculation with `--speculate ngram`
+
+The binary built at `b37b73c`, greedy, 128 new tokens, f16 weights, the same
+model and prompt run without and with the flag in the same rounds (1 warmup and 5
+timed). The accept rate is the sum of `draft_tokens_accepted` over the sum of
+`draft_tokens_proposed`. The repetitive prompt is the Python file described
+above. The long prompt is the text of `AGENTS.md`.
+
+| Model | Prompt | Prompt tokens | tokens/s off | tokens/s on | on / off | Accept rate | Text equal |
+|---|---|---:|---:|---:|---:|---:|---|
+| Qwen2.5-0.5B-Instruct | long | 1557 | 192.0 | 90.8 | 0.473 | 37.0% | yes |
+| Qwen2.5-0.5B-Instruct | repetitive | 92 | 189.7 | 271.5 | 1.431 | 46.4% | yes |
+| SmolLM2-135M-Instruct | long | 1557 | 345.9 | 146.2 | 0.423 | 58.4% | yes |
+| SmolLM2-135M-Instruct | repetitive | 112 | 354.1 | 428.1 | 1.209 | 53.5% | yes |
+| Llama-3.2-1B-Instruct | long | 1558 | 102.7 | 150.6 | 1.467 | 53.4% | yes |
+| Llama-3.2-1B-Instruct | repetitive | 93 | 104.9 | 183.1 | 1.746 | 42.9% | yes |
+| SmolLM2-1.7B-Instruct | long | 1557 | 78.3 | 54.0 | 0.690 | 24.2% | yes |
+| SmolLM2-1.7B-Instruct | repetitive | 112 | 84.5 | 161.7 | 1.914 | 53.5% | yes |
+
+- On the repetitive prompt the flag is faster on all four models (1.209 to 1.914 times).
+- On the long prompt it is slower on three of four models: 0.473 times on
+  Qwen2.5-0.5B, 0.423 on SmolLM2-135M and 0.690 on SmolLM2-1.7B. Only Llama-3.2-1B is faster (1.467).
+  The flag is off by default.
+- The greedy text with the flag was the same as without it in all 6 runs of
+  each cell.
+
+## Pretraining: AdamW and Muon, f32 and f16-mixed
+
+`ferrotensor pretrain` on the first 90 percent of the lines of tiny-shakespeare
+(karpathy/char-rnn, `input.txt`, SHA-256
+`86c4e6aa9db7c042ec79f339dcb96d42b0075e16b8fc2e86bf0ca57e2dc565ed`, 40,001
+lines): 36,000 lines for training. The held-out text is the last 4,001
+lines (99,152 bytes). Default small config (4 layers, hidden 128, 4 heads,
+context 256, batch 8, 1,116,032 parameters), byte-level tokenizer, `--seed 1234`, the
+default warmup of 100 steps, and 2,000 steps for every arm. The binary is MAIN
+(`4231145`). The held-out loss is `eval --f32-weights` of each exported model.
+One run per arm.
+
+| Arm | First loss | Final loss | Held-out loss | Seconds | Seconds per step | Peak MiB |
+|---|---:|---:|---:|---:|---:|---:|
+| AdamW, f32 | 5.0541 | 1.3773 | 2.2385 | 29.2 | 0.0146 | 498 |
+| Muon, f32 | 5.3843 | 1.2560 | 2.0917 | 56.3 | 0.0282 | 498 |
+| AdamW, `--precision f16-mixed` | 5.0541 | 1.3773 | 2.1971 | 29.1 | 0.0146 | 498 |
+| Muon, `--precision f16-mixed` | 5.3843 | 1.2560 | 2.0916 | 56.4 | 0.0282 | 498 |
+
+- Muon reached a held-out loss 0.1468 below AdamW (f32) after the same 2,000
+  steps, and each step took 1.93 times as long.
+- `f16-mixed` changed neither the speed nor the peak memory at this size. The final training loss is the
+  same to four decimals in both pairs. The held-out loss of AdamW is 0.0414 lower with
+  `f16-mixed`; with one run per arm and one seed, that gap is not an estimate of an
+  effect of the precision.
+- The model is small, so these runs give no speed or memory figure for
+  `f16-mixed` on a larger one.

@@ -311,9 +311,18 @@ the tokens picked after the first per second of decode time.
 ## 4-bit weights (experimental)
 
 `--q4-weights` still fails its quality gate: the untouched base model has a
-higher held-out loss with it than with f16
+higher held-out loss with it than with f16. On the WikiText-2 test text (500
+windows of 256 tokens, one NVIDIA A10G, 30 November 2026) SmolLM2-1.7B-Instruct
+has 2.6880 with f16, 2.6879 with `--q8-weights` and 2.8965 with `--q4-weights`;
+SmolLM2-135M-Instruct has 3.4037, 3.4076 and 3.7047
+([A10G run](benchmarks/RESULTS.md#held-out-loss-with-f16-8-bit-and-4-bit-weights)).
+`--q8-weights` is within 0.0039 of f16 on both models. A rounding test puts the
+whole 4-bit gap in the format: weights rounded to it on the host and run as f16
+give 2.8965 on the 1.7B model, the same as `--q4-weights`. An earlier run (16
+November 2026, SmolLM2-1.7B, held-out examples of the fine-tuning set, so a
+different text and build) gave 2.6474 with f16 and 3.7470 with 4-bit
 ([A10G run](benchmarks/RESULTS.md#4-bit-weights-the-gap-is-there-before-training)).
-Use it only when nothing else fits. `--q4-modules KEYS`, `--q4-skip KEYS`
+Use 4-bit only when nothing else fits. `--q4-modules KEYS`, `--q4-skip KEYS`
 (keys as `--train-modules`, plus `layers.N` and `layers.A-B`) and
 `--q4-group 16|32|64|128` exist to study where that loss comes from, and
 `ferrotensor q4-report --model DIR --json` measures the 4-bit error of every
@@ -342,8 +351,15 @@ tile kernel with the same decoding. `train --json` adds `q8_weights`
 (`tensors`, how many tensors it stored at 8 bits) when the flag is set.
 `plan --weights q8` and `finetune --q8-weights` count a decoder or `lm_head`
 weight at 1.0625 bytes; that estimate is not fitted to a measured peak. No GPU
-run has measured the loss after training, the peak memory or the speed of 8-bit
-weights yet.
+run has measured the loss after training or the peak memory of 8-bit training
+yet. On one NVIDIA A10G (30 November 2026, f16 weights as the baseline)
+decoding is 2.071 and 2.069 times as fast on
+Llama-3.2-1B and 2.072 and 1.966 times as fast on SmolLM2-1.7B (short and long
+prompt), 1.204 and 1.210 times on Qwen2.5-0.5B, and no faster on
+SmolLM2-135M (0.989 and 1.000). Prefill is slower: the median prefill time of a
+short prompt is 2.790 to 3.382 times that of f16, and of a 1,557-token prompt
+1.018 to 1.094 times
+([A10G run](benchmarks/RESULTS.md#8-bit-weights---q8-weights)).
 
 ## Cooperative-matrix matmuls (experimental)
 
