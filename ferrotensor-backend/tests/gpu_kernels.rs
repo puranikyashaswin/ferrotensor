@@ -5514,7 +5514,7 @@ fn q8_small_m_matches_f64_of_the_decoded_weights() {
     // rows are 1, 2, 17, 49 and 64. The reference is f64 on the decoded
     // weight, so only the f32 summation differs. `out` starts as NaN, which
     // STORE must not read, with the heuristic split, none, and 3 slices.
-    let g = gpu();
+    let (_lock, g) = gpu();
     let tiles = [
         None,
         Some(SmallMTile {
@@ -5621,7 +5621,7 @@ fn q8_small_m_matches_f64_of_the_decoded_weights() {
 #[test]
 #[ignore = "needs a GPU; run with --ignored --test-threads=1"]
 fn q8_router_takes_the_small_m_kernel_for_up_to_256_rows_of_wide_weights() {
-    let g = gpu();
+    let (_lock, g) = gpu();
     let (k, n) = (512, 384);
     let w = rand_vec(k * n, 18_900);
     let (b, _) = q8_weight(&w, k, n);
