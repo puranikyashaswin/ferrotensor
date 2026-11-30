@@ -68,6 +68,16 @@ fn tiny_lora_bytes() -> u64 {
     LAYERS as u64 * per_layer
 }
 
+/// The f16 overflow counter of the cooperative-matrix kernels: one u32 on a
+/// device that has them, whether or not they are routed.
+fn counter_bytes(gpu: &Gpu) -> u64 {
+    if gpu.ctx.cooperative_matrix().is_empty() {
+        0
+    } else {
+        4
+    }
+}
+
 fn assert_consistent(s: &MemorySnapshot) {
     let sum: u64 = s.categories.iter().map(|c| c.allocated_bytes).sum();
     assert_eq!(
@@ -114,7 +124,7 @@ fn memory_report_adds_up_and_does_not_change_training() {
     }
     assert_eq!(
         load.live.live_bytes - load.live.pool_slack_bytes,
-        base + lora
+        base + lora + counter_bytes(&gpu_on)
     );
     assert!(!load.peak.largest.is_empty());
 
@@ -182,7 +192,7 @@ fn memory_report_adds_up_and_does_not_change_training() {
         );
         assert_eq!(
             live.live_bytes - live.pool_slack_bytes,
-            base + lora + moments,
+            base + lora + moments + counter_bytes(&gpu_on),
             "something else stayed live"
         );
     }

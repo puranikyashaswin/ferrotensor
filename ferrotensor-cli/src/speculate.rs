@@ -6,7 +6,7 @@
 
 use crate::{
     argmax_buffer, coop_overflow_fallback, coop_overflows_before, DecodeCache, Loaded, Prompt,
-    Result,
+    Result, COOP_MIN_ROWS,
 };
 use clap::{Args, ValueEnum};
 use ferrotensor_autograd::no_grad;
@@ -256,11 +256,6 @@ fn stream_token(
     }
     Ok(())
 }
-
-/// Fewest rows of a pass that the cooperative-matrix kernels can take (the
-/// matmul's and the flash attention's minimum). A pass of fewer rows runs on
-/// the f32 kernels and needs no overflow check.
-const COOP_MIN_ROWS: usize = 32;
 
 /// Runs `inputs` after the ids `cache` holds, in one pass that writes their
 /// keys and values at the positions after those ids, and returns the id the

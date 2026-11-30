@@ -105,7 +105,14 @@ fn the_self_check_verdict_is_stored_and_read_back() {
     ) {
         return;
     }
+    // `info --json` only reads a verdict; the first use of the kernels, here
+    // the engine that `info --check` builds, runs the check and stores it.
     let file = cache.path().join("coop-check.txt");
+    json(&ferrotensor(
+        &["info", "--check", "--json"],
+        None,
+        cache.path(),
+    ));
     let stored = std::fs::read_to_string(&file).expect("the first run stores a verdict");
     assert!(stored.ends_with("result=pass\n"), "{stored}");
 
@@ -124,6 +131,11 @@ fn the_self_check_verdict_is_stored_and_read_back() {
 
     // A verdict for another driver is not read: the check runs again.
     std::fs::write(&file, "adapter=other\nresult=fail\tstale\n").expect("write a stale verdict");
+    json(&ferrotensor(
+        &["info", "--check", "--json"],
+        None,
+        cache.path(),
+    ));
     assert_eq!(coop_default(None, cache.path()), "on");
     let stored = std::fs::read_to_string(&file).expect("the check stored a new verdict");
     assert!(stored.ends_with("result=pass\n"), "{stored}");
@@ -283,7 +295,9 @@ fn training_turns_the_coop_kernels_off_after_skipped_steps() {
     ) {
         return;
     }
-    let model = model_dir("coop-train-model", 1.0e5);
+    // Large enough that the MLP's f16 staging overflows, small enough that the
+    // f32 gradients (and their norm, a sum of squares) stay finite.
+    let model = model_dir("coop-train-model", 3.0e3);
     let out = common::TempDir::new("coop-train-out");
     let data = out.path().join("tokens.bin");
     common::write_token_bin(&data, 2_000);
@@ -340,12 +354,13 @@ fn an_f16_overflow_in_a_speculative_verify_pass_reruns_it_on_the_f32_kernels() {
     ) {
         return;
     }
-    // The prompt has fewer than 32 tokens, so its pass runs on the f32
-    // kernels. A small random model soon repeats itself, the n-gram drafter
-    // then guesses 31 tokens or more, and the verify pass has 32 rows or more.
+    // The prompt has 31 tokens, so its pass runs on the f32 kernels. The
+    // n-gram drafter guesses from the earlier copy of the last token; a
+    // prompt that starts and ends on the same word gives it 30 tokens at
+    // once, and a verify pass with 31 guesses has 32 rows. Which word does
+    // it depends on the model, so the test looks for one on the f32 kernels.
     let model = model_dir("coop-speculate-model", 1.0e5);
-    let prompt = "w5 w6 w7 w8 w9 w10";
-    let run = |policy| {
+    let run = |policy, prompt: &str| {
         let out = ferrotensor(
             &[
                 "generate",
@@ -369,12 +384,18 @@ fn an_f16_overflow_in_a_speculative_verify_pass_reruns_it_on_the_f32_kernels() {
         );
         (json(&out), text(&out.stderr))
     };
-    let (guarded, stderr) = run(None);
-    let (scalar, _) = run(Some("0"));
-    assert!(
-        guarded["draft_tokens_proposed"].as_u64() >= Some(31),
-        "the drafter should have guessed 31 tokens or more: {guarded}"
-    );
+    let prompts: Vec<String> = (4..64)
+        .map(|c| {
+            let middle: Vec<String> = (5..34).map(|i| format!("w{i}")).collect();
+            format!("w{c} {} w{c}", middle.join(" "))
+        })
+        .collect();
+    let prompt = prompts
+        .iter()
+        .find(|p| run(Some("0"), p).0["draft_tokens_proposed"].as_u64() >= Some(31))
+        .expect("some prompt makes the drafter guess 31 tokens or more");
+    let (guarded, stderr) = run(None, prompt);
+    let (scalar, _) = run(Some("0"), prompt);
     assert!(
         guarded["f16_overflows"].as_u64() > Some(0),
         "a verify pass of 32 rows should overflow f16: {guarded}"

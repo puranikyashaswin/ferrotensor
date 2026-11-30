@@ -1380,6 +1380,11 @@ async fn evaluate(
     Ok((loss, tokens))
 }
 
+/// Fewest rows of a pass that the cooperative-matrix kernels can take (the
+/// matmul's and the flash attention's minimum). A pass of fewer rows runs on
+/// the f32 kernels and needs no overflow check.
+const COOP_MIN_ROWS: usize = 32;
+
 /// Whether a coop-fallback warning has been printed in this process.
 static COOP_FALLBACK_WARNED: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
@@ -1945,11 +1950,22 @@ async fn generate_tokens(
     let mut tokens = prompt.ids.clone();
     let mut generated: Vec<u32> = Vec::new();
     let mut printed = String::new();
-    let coop_before = coop_overflows_before(base).await?;
     let start = Instant::now();
     let cached_tokens = cache.as_deref_mut().map_or(0, |c| {
         c.reuse(base, &prompt.ids, prompt.ids.len().saturating_add(max_new))
     });
+    // A prompt pass of fewer rows than the coop kernels take runs on the f32
+    // kernels, so it needs no overflow check and no counter readbacks.
+    let prompt_rows = if cache.is_some() {
+        prompt.ids.len() - cached_tokens
+    } else {
+        tokens.len()
+    };
+    let coop_before = if prompt_rows >= COOP_MIN_ROWS {
+        coop_overflows_before(base).await?
+    } else {
+        None
+    };
     let speculate = draft_tokens > 0 && cache.is_some() && sampler.is_greedy();
     let ahead = !speculate
         && cache.is_some()
