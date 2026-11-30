@@ -50,6 +50,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Fixed
 - Mistral checkpoints with a `sliding_window` (Mistral-7B-v0.1 has 4096) gave wrong logits past that many tokens, because every attention path ran over the whole sequence while `transformers` applies the window. The model builder now applies it. Output for sequences up to the window length is unchanged.
 - `ferrotensor`: `Tensor::where_cond` (`ft.where` in Python) returned NaN wherever the side it did not pick held an infinity or a NaN, because it computed `a * mask + b * (1 - mask)`: `where_cond(x > 0, x.log(), 0)` was NaN where `x` is 0. A `where_select` kernel now copies the picked value, and an element's gradient goes only to the side that supplied it.
+- `scripts/check_gguf.sh` printed `match` when `ferrotensor generate` gave an empty completion, or one of only spaces and newlines, because such a completion is part of any text, so the check passed whatever llama.cpp printed. It now prints `mismatch` and exits with 1.
 
 ### Documentation
 - `benchmarks/RESULTS.md` gains the inference and pretraining measurements of 29 and 30 November 2026 on one NVIDIA A10G (decode against a baseline and against llama.cpp on Vulkan, 8-bit speed and held-out loss, the 4-bit rounding test, speculation, Muon and `f16-mixed`), and `AGENTS.md` gives the new held-out losses for f16, `--q8-weights` and `--q4-weights` and the 8-bit decode speed.
