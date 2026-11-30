@@ -21,7 +21,7 @@ mod common;
 use common::*;
 use ferrotensor_autograd::Tensor;
 use ferrotensor_backend::memory::wgpu_buffer_size;
-use ferrotensor_backend::q4::Q4Group;
+use ferrotensor_backend::q4::{Q4Fit, Q4Group};
 use ferrotensor_backend::{q4, DType, MemoryCategory, UnifiedTensor};
 use ferrotensor_graph::lfm::{Lfm2LayerOp, Lfm2Model};
 use ferrotensor_graph::model_builder::{Lfm2ModelBuilder, Q4Selection};
@@ -115,8 +115,13 @@ fn write_model(src: &Path, dst: &Path, tensors: &[(String, Vec<usize>, Vec<f32>)
 /// transposed to the logical `[in, out]`, quantised and decoded there, and
 /// transposed back.
 fn round_trip(values: &[f32], out: usize, inp: usize, group: Q4Group) -> Vec<f32> {
+    round_trip_with(values, out, inp, group, Q4Fit::default())
+}
+
+/// [`round_trip`] with the scale and minimum of each group chosen by `fit`.
+fn round_trip_with(values: &[f32], out: usize, inp: usize, group: Q4Group, fit: Q4Fit) -> Vec<f32> {
     let logical = transpose(values, out, inp);
-    let words = q4::quantize(&logical, inp, out, group).expect("quantise");
+    let words = q4::quantize_with(&logical, inp, out, group, fit).expect("quantise");
     transpose(&q4::dequantize(&words, inp, out, group), inp, out)
 }
 
@@ -124,6 +129,11 @@ fn round_trip(values: &[f32], out: usize, inp: usize, group: Q4Group) -> Vec<f32
 /// replaced by its 4-bit round trip; every other tensor is unchanged.
 /// Returns how many tensors were replaced.
 fn write_dequantised_copy(src: &Path, dst: &Path) -> usize {
+    write_dequantised_copy_with(src, dst, Q4Fit::default())
+}
+
+/// [`write_dequantised_copy`] with the groups fitted by `fit`.
+fn write_dequantised_copy_with(src: &Path, dst: &Path, fit: Q4Fit) -> usize {
     let mut replaced = 0;
     let tensors: Vec<_> = read_tensors(src)
         .into_iter()
@@ -133,7 +143,7 @@ fn write_dequantised_copy(src: &Path, dst: &Path) -> usize {
                     panic!("{name} is not 2-D: {shape:?}");
                 };
                 replaced += 1;
-                let values = round_trip(&values, out, inp, Q4Group::DEFAULT);
+                let values = round_trip_with(&values, out, inp, Q4Group::DEFAULT, fit);
                 (name, shape, values)
             } else {
                 (name, shape, values)
@@ -869,4 +879,217 @@ fn memory_report_counts_the_q4_weights() {
         LAYERS * shapes.len(),
         row.trim()
     ));
+}
+
+// ---------------------------------------------------------------------------
+// Closeness to the original weights
+// ---------------------------------------------------------------------------
+
+/// `y = W x` in f64 for every row `x`, with `W` in `[out, in]` layout.
+fn linear64(rows: &[f64], w: &[f64], in_dim: usize) -> Vec<f64> {
+    rows.chunks(in_dim)
+        .flat_map(|x| {
+            w.chunks(in_dim)
+                .map(move |w_row| x.iter().zip(w_row).map(|(a, b)| a * b).sum::<f64>())
+        })
+        .collect()
+}
+
+/// `x / sqrt(mean(x^2) + eps) * g` in f64 for every row `x`.
+fn rms_norm64(rows: &[f64], g: &[f64]) -> Vec<f64> {
+    rows.chunks(g.len())
+        .flat_map(|x| {
+            let mean_square = x.iter().map(|v| v * v).sum::<f64>() / x.len() as f64;
+            let inv = 1.0 / (mean_square + 1e-5).sqrt();
+            x.iter().zip(g).map(move |(v, w)| v * inv * w)
+        })
+        .collect()
+}
+
+/// Rotary embedding in the "rotate half" form on `[seq, heads * d]` rows,
+/// token `t` at position `t`.
+fn rope64(rows: &mut [f64], heads: usize, d: usize) {
+    let half = d / 2;
+    for (pos, token) in rows.chunks_mut(heads * d).enumerate() {
+        for head in token.chunks_mut(d) {
+            let (first, second) = head.split_at_mut(half);
+            for (i, (x1, x2)) in first.iter_mut().zip(second.iter_mut()).enumerate() {
+                let angle = pos as f64 * 10000f64.powf(-2.0 * i as f64 / d as f64);
+                let (sin, cos) = angle.sin_cos();
+                let (a, b) = (*x1, *x2);
+                *x1 = a * cos - b * sin;
+                *x2 = a * sin + b * cos;
+            }
+        }
+    }
+}
+
+/// Causal grouped-query attention in f64.
+fn attention64(q: &[f64], k: &[f64], v: &[f64]) -> Vec<f64> {
+    let d = HIDDEN / HEADS;
+    let group = HEADS / KV_HEADS;
+    let seq = q.len() / (HEADS * d);
+    let kv_row = |t: usize, kv_head: usize| (t * KV_HEADS + kv_head) * d;
+    let mut out = vec![0.0; q.len()];
+    for t in 0..seq {
+        for head in 0..HEADS {
+            let kv_head = head / group;
+            let q_start = (t * HEADS + head) * d;
+            let query = &q[q_start..q_start + d];
+            let scores: Vec<f64> = (0..=t)
+                .map(|j| {
+                    let key = &k[kv_row(j, kv_head)..kv_row(j, kv_head) + d];
+                    query.iter().zip(key).map(|(a, b)| a * b).sum::<f64>() / (d as f64).sqrt()
+                })
+                .collect();
+            let max = scores.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+            let exps: Vec<f64> = scores.iter().map(|s| (s - max).exp()).collect();
+            let total: f64 = exps.iter().sum();
+            let o = &mut out[q_start..q_start + d];
+            for (j, e) in exps.iter().enumerate() {
+                let value = &v[kv_row(j, kv_head)..kv_row(j, kv_head) + d];
+                for (oi, vi) in o.iter_mut().zip(value) {
+                    *oi += e / total * vi;
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Logits `[seq, VOCAB]` of the tiny model in f64 from its original weights
+/// (tied head), computed on the host with no GPU code in the path.
+fn reference_logits64(tensors: &[(String, Vec<usize>, Vec<f32>)], ids: &[u32]) -> Vec<f64> {
+    let get = |name: &str| -> Vec<f64> {
+        let (_, _, values) = tensors
+            .iter()
+            .find(|t| t.0 == name)
+            .unwrap_or_else(|| panic!("missing weight {name}"));
+        values.iter().map(|&v| f64::from(v)).collect()
+    };
+    let embed = get("model.embed_tokens.weight");
+    let mut x: Vec<f64> = ids
+        .iter()
+        .flat_map(|&id| embed[id as usize * HIDDEN..(id as usize + 1) * HIDDEN].to_vec())
+        .collect();
+    let d = HIDDEN / HEADS;
+    for l in 0..LAYERS {
+        let lw = |name: &str| get(&format!("model.layers.{l}.{name}.weight"));
+        let h = rms_norm64(&x, &lw("input_layernorm"));
+        let mut q = linear64(&h, &lw("self_attn.q_proj"), HIDDEN);
+        let mut k = linear64(&h, &lw("self_attn.k_proj"), HIDDEN);
+        let v = linear64(&h, &lw("self_attn.v_proj"), HIDDEN);
+        rope64(&mut q, HEADS, d);
+        rope64(&mut k, KV_HEADS, d);
+        let attn = attention64(&q, &k, &v);
+        for (a, b) in x
+            .iter_mut()
+            .zip(linear64(&attn, &lw("self_attn.o_proj"), HIDDEN))
+        {
+            *a += b;
+        }
+        let h = rms_norm64(&x, &lw("post_attention_layernorm"));
+        let gate = linear64(&h, &lw("mlp.gate_proj"), HIDDEN);
+        let up = linear64(&h, &lw("mlp.up_proj"), HIDDEN);
+        let act: Vec<f64> = gate
+            .iter()
+            .zip(&up)
+            .map(|(g, u)| g / (1.0 + (-g).exp()) * u)
+            .collect();
+        for (a, b) in x.iter_mut().zip(linear64(&act, &lw("mlp.down_proj"), FFN)) {
+            *a += b;
+        }
+    }
+    let h = rms_norm64(&x, &get("model.norm.weight"));
+    linear64(&h, &embed, HIDDEN)
+}
+
+/// Logits of the model in `dir` for `ids`, on the GPU.
+fn gpu_logits(gpu: &Gpu, dir: &Path, q4: bool, ids: &[u32]) -> Vec<f32> {
+    let model = build(gpu, dir, q4);
+    let out = model.forward(&gpu.engine, ids, 0, None, None);
+    assert_eq!(out.data.shape, vec![1, ids.len(), VOCAB]);
+    host(gpu, &out)
+}
+
+fn squared_error(got: &[f32], reference: &[f64]) -> f64 {
+    assert_eq!(got.len(), reference.len());
+    got.iter()
+        .zip(reference)
+        .map(|(g, r)| (f64::from(*g) - r).powi(2))
+        .sum()
+}
+
+#[test]
+#[ignore = "needs a GPU"]
+fn searched_q4_scales_give_logits_closer_to_the_original_weights() {
+    // Eight tiny models with different random weights. For each, the logits
+    // of the 4-bit model (the default, error-minimising fit) and of an f32
+    // model built from a min/max-fitted round trip are compared with an
+    // independent f64 forward pass of the original weights. A single tiny
+    // model is too small a sample for a per-model claim, so the squared
+    // errors are summed over the eight.
+    let gpu = gpu();
+    let base = TempDir::new("q4-fit-base");
+    write_tiny_llama(base.path());
+    let template = read_tensors(base.path());
+    let ids = &pattern_sequence()[..23];
+
+    let (mut sum_search, mut sum_minmax) = (0.0f64, 0.0f64);
+    for v in 1..=8u64 {
+        let tensors: Vec<(String, Vec<usize>, Vec<f32>)> = template
+            .iter()
+            .enumerate()
+            .map(|(idx, (name, shape, values))| {
+                if name.contains("norm") {
+                    return (name.clone(), shape.clone(), values.clone());
+                }
+                let scale = if name == "model.embed_tokens.weight" {
+                    0.5
+                } else {
+                    0.2
+                };
+                let fresh = pseudo_random(values.len(), 10_000 * v + idx as u64 + 1, scale);
+                (name.clone(), shape.clone(), fresh)
+            })
+            .collect();
+        let original = TempDir::new(&format!("q4-fit-{v}-orig"));
+        let minmax = TempDir::new(&format!("q4-fit-{v}-minmax"));
+        write_model(base.path(), original.path(), &tensors);
+        assert_eq!(
+            write_dequantised_copy_with(original.path(), minmax.path(), Q4Fit::MinMax),
+            LAYERS * 7
+        );
+
+        let reference = reference_logits64(&tensors, ids);
+        // The reference must be right before it can judge anything: the f32
+        // model of the original weights has to agree with it.
+        let exact = gpu_logits(&gpu, original.path(), false, ids);
+        let drift = exact
+            .iter()
+            .zip(&reference)
+            .map(|(g, r)| (f64::from(*g) - r).abs())
+            .fold(0.0, f64::max);
+        assert!(
+            drift < 5e-3,
+            "variant {v}: f32 model vs f64 reference {drift}"
+        );
+
+        let search = squared_error(&gpu_logits(&gpu, original.path(), true, ids), &reference);
+        let old = squared_error(&gpu_logits(&gpu, minmax.path(), false, ids), &reference);
+        report(&format!(
+            "variant {v}: squared logit error vs f64 reference: min/max {old:.4}, search {search:.4}, rms ratio {:.3}",
+            (search / old).sqrt()
+        ));
+        sum_search += search;
+        sum_minmax += old;
+    }
+    report(&format!(
+        "summed over 8 models: min/max {sum_minmax:.4}, search {sum_search:.4}, rms ratio {:.3}",
+        (sum_search / sum_minmax).sqrt()
+    ));
+    assert!(
+        sum_search < sum_minmax,
+        "search {sum_search} is not below min/max {sum_minmax}"
+    );
 }
