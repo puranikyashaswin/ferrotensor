@@ -727,8 +727,7 @@ fn trainer_refuses_an_8_bit_weight_among_the_parameters() {
     let (_, mut params) = sorted_lora_params(&model);
     let frozen = model
         .named_params()
-        .into_iter()
-        .map(|(_, t)| t)
+        .into_values()
         .find(|t| t.data.dtype == DType::Q8)
         .expect("an 8-bit weight");
     params.push(frozen);
