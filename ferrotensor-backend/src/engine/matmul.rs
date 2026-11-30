@@ -112,7 +112,8 @@ pub enum MatmulPath {
     /// columns, so a row of the weight is read in segments of `2 * cols`
     /// bytes of f16, and a thread loads `rows` rows before it uses them. It
     /// reduces in workgroup memory, so it has no subgroup variant. `Auto`
-    /// takes it only with `FERROTENSOR_DECODE_MATVEC=wide`, see
+    /// takes it by default for the products the wide heuristic accepts, and
+    /// `FERROTENSOR_DECODE_MATVEC=single` turns that off, see
     /// [`ComputeEngine::matmul`].
     DecodeMatvecWide {
         /// Output columns of a workgroup: 16, 32 or 64.
@@ -558,9 +559,10 @@ impl ComputeEngine {
     /// skinny kernel for f32 products with at most 64 columns, the decode
     /// matvec for one row against a plainly stored weight that
     /// [`decode_matvec::routes`] takes (the wide tile of
-    /// [`decode_matvec_wide::auto_tile`] when `FERROTENSOR_DECODE_MATVEC=wide`
-    /// was set at engine creation and the grid is large enough, else always
-    /// the single pass; see [`decode_matvec::auto_split`]), the small-M kernel when
+    /// [`decode_matvec_wide::auto_tile`] when the grid is large enough, which
+    /// is the default, else the single pass, and always the single pass when
+    /// `FERROTENSOR_DECODE_MATVEC=single` was set at engine creation; see
+    /// [`decode_matvec::auto_split`]), the small-M kernel when
     /// [`small_m::routes`] takes the shape and a tile fits the device, else
     /// [`matmul_previous`](Self::matmul_previous). Returns the small-M tile
     /// and split when that kernel ran.
