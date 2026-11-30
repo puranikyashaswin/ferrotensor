@@ -602,7 +602,9 @@ impl Trainer {
             // previous backward pass keeps the host one micro-batch ahead
             // (this forward is already submitted and keeps the GPU busy).
             if let Some(mark) = self.backward_mark.take() {
-                self.ctx.wait_for_submission(mark);
+                self.ctx
+                    .try_wait_for_submission(mark)
+                    .map_err(|e| TrainError(e.to_string()))?;
             }
             let _tag = self.ctx.memory().scope(MemoryCategory::BackwardScratch);
             loss.backward(&self.engine);
