@@ -178,16 +178,6 @@ pub struct Lfm2ModelBuilder<'a> {
 }
 
 impl<'a> Lfm2ModelBuilder<'a> {
-    fn transpose_2d(data: &[f32], rows: usize, cols: usize) -> Vec<f32> {
-        let mut transposed = vec![0.0; data.len()];
-        for row in 0..rows {
-            for col in 0..cols {
-                transposed[col * rows + row] = data[row * cols + col];
-            }
-        }
-        transposed
-    }
-
     /// A builder for `config` reading tensors from `weights`.
     pub fn new(
         ctx: Arc<WgpuContext>,
@@ -315,10 +305,11 @@ impl<'a> Lfm2ModelBuilder<'a> {
     /// row-major in `data` as `rows` x `cols`, as an `[in, out]` tensor of
     /// the type [`upload_linear`](Self::upload_linear) would choose.
     ///
-    /// A weight that is not 4-bit is transposed and converted while it is
-    /// written to the upload bytes, so the host holds no transposed f32 copy
-    /// of it. Quantising needs the logical `[in, out]` order, so a 4-bit
-    /// weight still makes that copy.
+    /// The weight is transposed and converted while it is written to the
+    /// upload bytes, so the host holds no transposed f32 copy of it. An
+    /// 8-bit or 4-bit weight is quantised straight from the `[out, in]`
+    /// order, which is the order those formats store, so nothing is
+    /// transposed for it either.
     fn upload_linear_transposed(
         &self,
         name: &str,
@@ -327,10 +318,17 @@ impl<'a> Lfm2ModelBuilder<'a> {
         cols: usize,
     ) -> Result<UnifiedTensor> {
         let logical = [cols, rows];
-        if !self.trainable_base && (self.q8_for(&logical) || self.q4_for(name, &logical).is_some())
-        {
-            let transposed = Self::transpose_2d(data, rows, cols);
-            return self.upload_linear(name, &transposed, &[cols, rows]);
+        if !self.trainable_base {
+            if self.q8_for(&logical) {
+                return UnifiedTensor::from_f32_transposed_as_q8(&self.ctx, data, rows, cols)
+                    .map_err(|e| BuildError(format!("{name}: {e}")));
+            }
+            if let Some(q4) = self.q4_for(name, &logical) {
+                return UnifiedTensor::from_f32_transposed_as_q4(
+                    &self.ctx, data, rows, cols, q4.group,
+                )
+                .map_err(|e| BuildError(format!("{name}: {e}")));
+            }
         }
         Ok(UnifiedTensor::from_f32_transposed(
             &self.ctx,
@@ -1037,7 +1035,7 @@ fn lora_seed(layer_seed: u64, module_name: &str) -> u64 {
 #[cfg(test)]
 #[allow(clippy::expect_used)]
 mod tests {
-    use super::{lora_seed, module_matches, split_columns, Lfm2ModelBuilder, Q4Group, Q4Selection};
+    use super::{lora_seed, module_matches, split_columns, Q4Group, Q4Selection};
 
     #[test]
     fn lora_seed_is_pinned() {
@@ -1106,13 +1104,6 @@ mod tests {
             "layers",
             "model.layers.0.self_attn.q_proj.weight"
         ));
-    }
-
-    #[test]
-    fn transpose_2d_swaps_rows_and_columns() {
-        let data = vec![1.0, 2.0, 3.0, 4.0, 5.0, 6.0];
-        let transposed = Lfm2ModelBuilder::transpose_2d(&data, 2, 3);
-        assert_eq!(transposed, vec![1.0, 4.0, 2.0, 5.0, 3.0, 6.0]);
     }
 
     /// The linear weights of a three-layer Llama model and an LFM2 block.
