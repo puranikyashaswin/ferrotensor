@@ -670,7 +670,9 @@ impl SamplingArgs {
 const GPU_MEMORY_HINT: &str =
     "\nhint: the GPU device was lost, most often because it ran out of memory. \
 Try a smaller --batch-size (with a larger --grad-accum for the same sequences per step), \
-a shorter --seq-len, or --lite; keep the default f16 base weights (no --f32-weights).";
+a shorter --seq-len, or --lite; keep the default f16 base weights (no --f32-weights). \
+If memory is not the cause, FERROTENSOR_EXPERIMENTAL=0 turns off the f16 cooperative-matrix \
+kernels this run may have used.";
 
 /// Whether a panic message means the GPU device was lost or ran out of memory.
 fn looks_like_gpu_memory_loss(message: &str) -> bool {
@@ -2604,7 +2606,7 @@ async fn train(mut args: TrainArgs) -> Result<TrainSummary> {
         // The matmuls round activations and gradients to f16, so small
         // gradients need the loss scaled up to stay representable.
         eprintln!(
-            "matmuls: f16 cooperative matrices ({}=1), dynamic loss scaling on",
+            "matmuls: f16 cooperative matrices ({}=0 turns them off), dynamic loss scaling on",
             ferrotensor_backend::adapters::EXPERIMENTAL_ENV
         );
     }

@@ -162,7 +162,9 @@ impl FuseChoice {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FusedMode {
     /// Only when the engine routes matmuls to the cooperative-matrix kernels
-    /// (`FERROTENSOR_EXPERIMENTAL=1` on a device that has them).
+    /// (on by default on a Vulkan NVIDIA GPU that passes the first-use
+    /// check, and with `FERROTENSOR_EXPERIMENTAL=1` on any device that has
+    /// them; `FERROTENSOR_EXPERIMENTAL=0` turns it off).
     Auto,
     /// Whether or not the cooperative kernels run: the fused ops then use
     /// their reference kernels. For tests.

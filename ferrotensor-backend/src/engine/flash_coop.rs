@@ -25,8 +25,9 @@ use wgpu::{util::DeviceExt, Buffer};
 
 /// Environment variable that switches the cooperative-matrix attention
 /// kernels: `0` keeps the scalar kernels, `1` turns them on when the device
-/// has cooperative matrices, and unset follows
-/// [`EXPERIMENTAL_ENV`](crate::adapters::EXPERIMENTAL_ENV).
+/// has cooperative matrices (a failed first-use check still keeps them off),
+/// and unset turns them on whenever the device has them, which
+/// [`EXPERIMENTAL_ENV`](crate::adapters::EXPERIMENTAL_ENV) decides.
 pub const FLASH_COOP_ENV: &str = "FERROTENSOR_FLASH_COOP";
 
 /// Environment variable that sets the rows per workgroup of the
@@ -77,12 +78,13 @@ pub(super) fn source(rows: u32) -> String {
 }
 
 /// Whether `value` of [`FLASH_COOP_ENV`] turns the kernels on, given whether
-/// the experimental opt-in is set.
-fn enabled_by(value: Option<&str>, experimental: bool) -> bool {
+/// they are on without it (a device that has them, which the experimental
+/// policy lets in).
+fn enabled_by(value: Option<&str>, on_by_default: bool) -> bool {
     match value {
         Some("0") => false,
         Some("1") => true,
-        _ => experimental,
+        _ => on_by_default,
     }
 }
 
@@ -197,10 +199,9 @@ impl FlashCoop {
         let rows = std::env::var(FLASH_ROWS_ENV).ok();
         Self {
             kernels: [Kernels::new(), Kernels::new()],
-            enabled: AtomicBool::new(enabled_by(
-                value.as_deref(),
-                crate::adapters::experimental_opt_in(),
-            )),
+            // The engine builds this only on a device the policy let have
+            // cooperative matrices, so the kernels are on unless the variable says no.
+            enabled: AtomicBool::new(enabled_by(value.as_deref(), true)),
             rows: AtomicU32::new(rows_from_env(rows.as_deref())),
             runs: (AtomicU64::new(0), AtomicU64::new(0)),
             narrow_runs: (AtomicU64::new(0), AtomicU64::new(0)),
@@ -564,7 +565,7 @@ mod tests {
     }
 
     #[test]
-    fn the_switch_follows_the_env_and_the_opt_in() {
+    fn the_switch_follows_the_env_and_the_default() {
         assert!(!enabled_by(None, false));
         assert!(enabled_by(None, true));
         assert!(!enabled_by(Some("0"), true));

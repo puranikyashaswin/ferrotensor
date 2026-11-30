@@ -119,14 +119,14 @@ is `null`. On an error stdout carries `{"error": "<message>"}` instead.
 |---|---|
 | `plan` | `adapter`, `backend`, `device_type`, `budget_mib`, `budget_source`, `model`, `parameters`, `chosen`, `estimated_peak_mib`, `margin`, `fits`, `train_command`, `notes`; without `--model` the per-model keys are in a `models` array |
 | `finetune` | `chosen` (`batch_size`, `seq_len`, `rank`, `precision`, `checkpoint_blocks`), `grad_accum`, `budget_mib`, `estimated_peak_mib`, `fits`, then every `train` key |
-| `train` | `steps`, `first_loss`, `final_loss`, `eval_loss_before`, `eval_loss_after` (null without `--eval-data`), `measured_peak_mib`, `seconds`, `out_dir`, `adapter` (null on ranks above 0, which save nothing), and with `--q4-weights` only, `q4_weights` (`modules`, `skip`, `group`, `tensors`: the 4-bit selection and how many tensors it stored at 4 bits), and with `--q8-weights` only, `q8_weights` (`tensors`: how many tensors it stored at 8 bits), and with `FERROTENSOR_EXPERIMENTAL=1` on a GPU with f16 cooperative matrices only, `loss_scaler` (`scale`, `skipped_steps`, `f16_overflows`: the dynamic loss scale at the end, the optimizer steps it skipped on overflow, and the matmul workgroups that clamped an input past the f16 range), and with `FERROTENSOR_AUTOTUNE` on in that setting only, `autotune` (`mode`, `seconds` spent on trials, `shapes_tuned`, `shapes_cached`, `shapes_open`, `budget_exhausted`, `cache_file`), and with `--task dpo` only, `rewards_chosen` and `rewards_rejected` (`dpo_beta` times the log-ratio of the policy to the reference, the mean over the pairs of the last logged window), `reward_accuracy` (the share of those pairs whose chosen reward is above the rejected one) and `dpo_beta`; `first_loss`, `final_loss` and the eval losses are then DPO losses |
+| `train` | `steps`, `first_loss`, `final_loss`, `eval_loss_before`, `eval_loss_after` (null without `--eval-data`), `measured_peak_mib`, `seconds`, `out_dir`, `adapter` (null on ranks above 0, which save nothing), and with `--q4-weights` only, `q4_weights` (`modules`, `skip`, `group`, `tensors`: the 4-bit selection and how many tensors it stored at 4 bits), and with `--q8-weights` only, `q8_weights` (`tensors`: how many tensors it stored at 8 bits), and when the cooperative-matrix kernels run only, `loss_scaler` (`scale`, `skipped_steps`, `f16_overflows`: the dynamic loss scale at the end, the optimizer steps it skipped on overflow, and the matmul workgroups that clamped an input past the f16 range), and with `FERROTENSOR_AUTOTUNE` on in that setting only, `autotune` (`mode`, `seconds` spent on trials, `shapes_tuned`, `shapes_cached`, `shapes_open`, `budget_exhausted`, `cache_file`), and with `--task dpo` only, `rewards_chosen` and `rewards_rejected` (`dpo_beta` times the log-ratio of the policy to the reference, the mean over the pairs of the last logged window), `reward_accuracy` (the share of those pairs whose chosen reward is above the rejected one) and `dpo_beta`; `first_loss`, `final_loss` and the eval losses are then DPO losses |
 | `eval` | `examples`, `tokens`, `loss`, `perplexity`, `seconds`; with `--task dpo`, `examples` counts pairs, `loss` is the DPO loss, `perplexity` is absent, and `rewards_chosen`, `rewards_rejected`, `reward_accuracy` and `dpo_beta` are the means over the whole file |
 | `generate` | `text`, `prompt_tokens`, `new_tokens`, `tokens_per_second` (decode speed: tokens picked after the first per second of decode time, prompt time left out; null when none were), `prefill_seconds` (time to run the prompt), `kv_cache`, `draft_tokens_proposed` and `draft_tokens_accepted` (guessed tokens that went into a pass with `--speculate`, and the ones that were the model's own pick; both 0 without it), and with `--profile` only, `profile` (`kernel_timing`, `prefill` and `decode`: see [GPU time by kernel](#gpu-time-by-kernel---profile)) |
 | `chat` | one object per reply, each on its own line: `reply`, `prompt_tokens` (the whole conversation), `cached_tokens` (prompt tokens taken from the KV cache of earlier turns, not run again), `new_tokens`, `tokens_per_second`, `prefill_seconds`, `draft_tokens_proposed` and `draft_tokens_accepted` (as for `generate`; with the kept cache the prefill runs only the uncached tokens) |
 | `merge` | `out_dir`, `merged` (tensors with the adapter added), `copied` (tensors copied byte for byte) |
 | `export-gguf` | `out_file`, `tensors` (tensors in the GGUF file), `merged` (tensors with the `--lora` adapter added; 0 without it) |
 | `pretrain` | every `train` key, then `parameters`, `vocab_size` (259 for the byte-level tokenizer, `--vocab-size` for BPE), `tokenizer` (`"byte"` or `"bpe"`) and `optimizer` (`"adamw"` or `"muon"`), `precision` (`"f32"` or `"f16-mixed"`) and, with `--precision f16-mixed` only, `f16_tensors` (the weights that have an f16 copy); `loss_scaler` (`scale`, `skipped_steps`, `f16_overflows`) is present when a loss scaler ran |
-| `info` | `ferrotensor`, `os`, `arch`, `adapters` (one object per GPU, `selected` marks the one used, `kernel_timing` the mode `--profile` would time kernels in, or null, `cooperative_matrix` the cooperative-matrix shapes it offers: `m`, `n`, `k`, `ab_type`, `cr_type`, `saturating_accumulation`; the device asks for them only with `FERROTENSOR_EXPERIMENTAL=1`), `checks` (null without `--check`), and `error` only on failure |
+| `info` | `ferrotensor`, `os`, `arch`, `adapters` (one object per GPU, `selected` marks the one used, `kernel_timing` the mode `--profile` would time kernels in, or null, `cooperative_matrix` the cooperative-matrix shapes it offers: `m`, `n`, `k`, `ab_type`, `cr_type`, `saturating_accumulation`; the device asks for them by default only on a Vulkan NVIDIA GPU, and on any GPU with `FERROTENSOR_EXPERIMENTAL=1`), `coop_default` (`"on"`, `"off"`, `"forced"` or `"refused by self-check"`: whether the cooperative-matrix kernels run on the selected GPU), `checks` (null without `--check`; with it, one entry per kernel check, the cooperative-matrix ones included), and `error` only on failure |
 | `q4-report` | `model`, `group`, `tensors` (one object per 2-D weight, by name: `name`, `shape` as stored, `relative_error`, `max_abs_error`, `groups`, `outlier_groups`, `outlier_fraction`) |
 
 `chat` is the one command that prints more than one object: it reads one
@@ -400,15 +400,31 @@ short prompt is 2.790 to 3.382 times that of f16, and of a 1,557-token prompt
 1.018 to 1.094 times
 ([A10G run](benchmarks/RESULTS.md#8-bit-weights---q8-weights)).
 
-## Cooperative-matrix matmuls (experimental)
+## Cooperative-matrix matmuls and attention
 
-With `FERROTENSOR_EXPERIMENTAL=1`, on a GPU whose adapter offers 16x16x16 f16
-cooperative matrices with f32 accumulation and 32-thread subgroups, matmuls
-against f16 base weights (at least 32 rows) round their f32 input to f16 and
-run on those matrices; LoRA's thin matmuls stay in f32. `train` then turns on
-dynamic loss scaling (start 65536, x2 after 2,000 good steps, x0.5 and a
-skipped step on overflow) and reports it as `loss_scaler`. Any other value of
-the variable, or another GPU, keeps the f32 path.
+On a GPU whose adapter offers 16x16x16 f16 cooperative matrices with f32
+accumulation and 32-thread subgroups, matmuls against f16 base weights (at
+least 32 rows) round their f32 input to f16 and run on those matrices, and
+attention of head size 64 with at least 32 query rows runs on them too; LoRA's
+thin matmuls stay in f32. They are on by default on a Vulkan NVIDIA GPU (PCI
+vendor 0x10de) and off on every other adapter: Metal, DX12, software
+rasterisers and other vendors keep the f32 kernels. `FERROTENSOR_EXPERIMENTAL=0`
+keeps the f32 kernels everywhere and does not ask wgpu for the experimental
+feature; `FERROTENSOR_EXPERIMENTAL=1` turns the kernels on for any adapter
+that offers those matrices, with no self-check; any other value of the variable
+counts as `0`. `FERROTENSOR_FLASH_COOP=0` keeps the f32 attention kernels
+whatever the policy. `train` turns on dynamic loss scaling when the kernels
+run (start 65536, x2 after 2,000 good steps, x0.5 and a skipped step on
+overflow) and reports it as `loss_scaler`.
+
+By default, the first run on an adapter, driver and Ferrotensor version checks
+the kernels against the f32 ones: a matmul that runs in one pass, a matmul that
+splits K, and the attention forward pass, on tiny shapes. The verdict is
+stored in `coop-check.txt` next to the autotune cache file. A failure turns the
+kernels off with one warning on stderr, and later runs on that driver skip them
+without a recheck. `ferrotensor info --json` reports `coop_default` (`on`,
+`off`, `forced`, or `refused by self-check`), and `info --check` runs the same
+checks and reports each one.
 
 The tile and K split of each of those matmuls come from static rules that were
 measured on one GPU. `FERROTENSOR_AUTOTUNE=1` times candidates instead, inside
@@ -474,7 +490,10 @@ warning.
   `#[allow(...)]` on `mod tests`.
 - `unsafe` is denied, except the loader's two documented memory-map sites and
   `enable_experimental_features` in `ferrotensor-backend/src/adapters.rs`, which
-  opts in to wgpu's experimental features only with `FERROTENSOR_EXPERIMENTAL=1`,
+  opts in to wgpu's experimental features when the cooperative-matrix feature is
+  requested: with `FERROTENSOR_EXPERIMENTAL=1`, or with the variable unset on a
+  Vulkan NVIDIA adapter that offers 16x16x16 f16 matrices and 32-thread
+  subgroups (never with `FERROTENSOR_EXPERIMENTAL=0`),
   and `ShaderChecks::module` in `ferrotensor-backend/src/shader_checks.rs`, which
   builds the crate's own WGSL kernels with `create_shader_module_trusted`
   without naga's forced loop bounding, and without the other runtime checks
