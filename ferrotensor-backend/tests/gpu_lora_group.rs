@@ -8,10 +8,14 @@
 
 #![allow(clippy::unwrap_used)]
 
+#[path = "common/gpu_lock.rs"]
+mod gpu_lock;
+
 use ferrotensor_backend::{
     AdamParams, ComputeEngine, LoraGrad, LoraMirror, LoraProj, UnifiedTensor, WgpuContext,
     LORA_GROUP_MAX_RANK,
 };
+use gpu_lock::GpuLock;
 use std::sync::OnceLock;
 
 struct Gpu {
@@ -19,13 +23,18 @@ struct Gpu {
     engine: ComputeEngine,
 }
 
-fn gpu() -> &'static Gpu {
+/// The shared GPU and the lock that keeps every other test of this binary
+/// off it; hold the lock (`let (_lock, g) = gpu();`) for the whole test.
+fn gpu() -> (GpuLock, &'static Gpu) {
+    // Take the lock before the first test creates the device.
+    let lock = gpu_lock::lock();
     static GPU: OnceLock<Gpu> = OnceLock::new();
-    GPU.get_or_init(|| {
+    let gpu = GPU.get_or_init(|| {
         let ctx = pollster::block_on(WgpuContext::new());
         let engine = ComputeEngine::new(&ctx);
         Gpu { ctx, engine }
-    })
+    });
+    (lock, gpu)
 }
 
 /// Deterministic pseudo-random values in [-1, 1).
@@ -44,11 +53,11 @@ fn rand_vec(n: usize, seed: u64) -> Vec<f32> {
 }
 
 fn upload(data: &[f32], shape: &[usize]) -> UnifiedTensor {
-    UnifiedTensor::new(&gpu().ctx, data, shape)
+    UnifiedTensor::new(&gpu().1.ctx, data, shape)
 }
 
 fn read(t: &UnifiedTensor) -> Vec<f32> {
-    pollster::block_on(t.to_vec(&gpu().ctx)).unwrap()
+    pollster::block_on(t.to_vec(&gpu().1.ctx)).unwrap()
 }
 
 #[track_caller]
@@ -185,7 +194,7 @@ fn data(c: &Case, seed: u64) -> Data {
 #[test]
 #[ignore = "needs a GPU; run with --ignored --test-threads=1"]
 fn ub_grouped_matches_cpu() {
-    let g = gpu();
+    let (_lock, g) = gpu();
     for (seed, c) in CASES.iter().enumerate() {
         let d = data(c, 100 * seed as u64);
         let (m, rank, ld) = (c.m, c.rank, c.ld());
@@ -231,7 +240,7 @@ fn ub_grouped_matches_cpu() {
 #[test]
 #[ignore = "needs a GPU; run with --ignored --test-threads=1"]
 fn du_grouped_matches_cpu_and_leaves_other_columns() {
-    let g = gpu();
+    let (_lock, g) = gpu();
     for (seed, c) in CASES.iter().enumerate() {
         let d = data(c, 100 * seed as u64 + 50);
         let (m, rank, ld) = (c.m, c.rank, c.ld());
@@ -271,7 +280,7 @@ fn du_grouped_matches_cpu_and_leaves_other_columns() {
 #[test]
 #[ignore = "needs a GPU; run with --ignored --test-threads=1"]
 fn grads_grouped_match_cpu_when_accumulating_and_storing() {
-    let g = gpu();
+    let (_lock, g) = gpu();
     for (seed, c) in CASES.iter().enumerate() {
         let d = data(c, 100 * seed as u64 + 70);
         let (m, rank, ld, k) = (c.m, c.rank, c.ld(), c.k);
@@ -365,7 +374,7 @@ fn grads_grouped_match_cpu_when_accumulating_and_storing() {
 #[test]
 #[ignore = "needs a GPU; run with --ignored --test-threads=1"]
 fn reducing_kernels_give_the_same_bits_every_run() {
-    let g = gpu();
+    let (_lock, g) = gpu();
     let c = &CASES[1];
     let d = data(c, 4242);
     let (m, rank, ld, k) = (c.m, c.rank, c.ld(), c.k);
@@ -417,7 +426,7 @@ fn reducing_kernels_give_the_same_bits_every_run() {
 #[test]
 #[ignore = "needs a GPU; run with --ignored --test-threads=1"]
 fn grouped_kernels_reject_what_they_cannot_run() {
-    let g = gpu();
+    let (_lock, g) = gpu();
     let (m, n, rank) = (8usize, 16usize, 4usize);
     let u = upload(&rand_vec(m * 3 * rank, 1), &[m, 3 * rank]);
     let b: Vec<_> = (0..4)
@@ -531,7 +540,7 @@ const LAYOUTS: &[Layout] = &[
 #[test]
 #[ignore = "needs a GPU; run with --ignored --test-threads=1"]
 fn mirror_equals_f16_of_a_bit_for_bit_after_each_optimizer_step() {
-    let g = gpu();
+    let (_lock, g) = gpu();
     for (case, l) in LAYOUTS.iter().enumerate() {
         let seed = 10_000 * case as u64;
         let (rows, ld, rank) = (l.rows, l.ld, l.rank);
@@ -624,7 +633,7 @@ fn mirror_equals_f16_of_a_bit_for_bit_after_each_optimizer_step() {
 #[test]
 #[ignore = "needs a GPU; run with --ignored --test-threads=1"]
 fn mirror_rounds_ties_to_even_and_keeps_subnormals_and_signed_zero() {
-    let g = gpu();
+    let (_lock, g) = gpu();
     let (rows, ld, rank) = (4usize, 8usize, 8usize);
     let ulp = 2.0f32.powi(-10);
     let half_ulp = ulp / 2.0;
@@ -665,7 +674,7 @@ fn mirror_rounds_ties_to_even_and_keeps_subnormals_and_signed_zero() {
 #[test]
 #[ignore = "needs a GPU; run with --ignored --test-threads=1"]
 fn mirror_matches_the_host_conversion_for_every_kind_of_f32() {
-    let g = gpu();
+    let (_lock, g) = gpu();
     // (f32 bits, f16 bits): the expected value is written out, and the host
     // conversion must agree with it too.
     #[rustfmt::skip]
@@ -770,7 +779,7 @@ fn mirror_matches_the_host_conversion_for_every_kind_of_f32() {
 #[test]
 #[ignore = "needs a GPU; run with --ignored --test-threads=1"]
 fn mirror_rejects_layouts_it_cannot_copy_whole_words_for() {
-    let g = gpu();
+    let (_lock, g) = gpu();
     let (rows, ld, rank) = (4usize, 24usize, 8usize);
     let dst = UnifiedTensor::from_f32_as_f16(&g.ctx, &vec![0.0; rows * ld], &[rows, ld]);
     let a = upload(&rand_vec(rows * rank, 1), &[rows, rank]);

@@ -13,9 +13,12 @@
 #![allow(clippy::unwrap_used, clippy::panic, clippy::too_many_arguments)]
 
 mod common;
+#[path = "common/gpu_lock.rs"]
+mod gpu_lock;
 
 use common::attention::{cpu_attention, cpu_attention_backward, cpu_attention_lse};
 use ferrotensor_backend::{AttentionOptions, ComputeEngine, RopeFreqs, UnifiedTensor, WgpuContext};
+use gpu_lock::GpuLock;
 use std::sync::OnceLock;
 
 const HEAD: usize = 64;
@@ -25,22 +28,27 @@ struct Gpu {
     engine: ComputeEngine,
 }
 
-fn gpu() -> &'static Gpu {
+/// The shared GPU and the lock that keeps every other test of this binary
+/// off it; hold the lock (`let (_lock, g) = gpu();`) for the whole test.
+fn gpu() -> (GpuLock, &'static Gpu) {
+    // Take the lock before the first test creates the device.
+    let lock = gpu_lock::lock();
     static GPU: OnceLock<Gpu> = OnceLock::new();
-    GPU.get_or_init(|| {
+    let gpu = GPU.get_or_init(|| {
         let ctx = pollster::block_on(WgpuContext::new());
         let engine = ComputeEngine::new(&ctx);
         Gpu { ctx, engine }
-    })
+    });
+    (lock, gpu)
 }
 
 /// The shared GPU with the attention kernels switched on; prints why the
 /// test skips if the device lacks them.
-fn flash_gpu(test: &str) -> Option<&'static Gpu> {
-    let g = gpu();
+fn flash_gpu(test: &str) -> Option<(GpuLock, &'static Gpu)> {
+    let (lock, g) = gpu();
     if g.engine.flash_coop_available() {
         g.engine.set_flash_coop(true);
-        Some(g)
+        Some((lock, g))
     } else {
         eprintln!(
             "{test}: skipped, {} has no f16 cooperative matrices with f32 accumulation \
@@ -214,7 +222,8 @@ fn run(g: &Gpu, c: &Case, [q, k, v, dout]: &[Vec<f32>; 4]) -> Outputs {
 #[test]
 #[ignore = "needs a GPU; run with --ignored --test-threads=1"]
 fn flash_rows_32_and_64_agree_with_each_other_and_with_cpu() {
-    let Some(g) = flash_gpu("flash_rows_32_and_64_agree_with_each_other_and_with_cpu") else {
+    let Some((_lock, g)) = flash_gpu("flash_rows_32_and_64_agree_with_each_other_and_with_cpu")
+    else {
         return;
     };
     let overflows = || pollster::block_on(g.engine.coop_f16_overflows(&g.ctx)).unwrap();
@@ -303,7 +312,8 @@ fn flash_rows_32_and_64_agree_with_each_other_and_with_cpu() {
 #[test]
 #[ignore = "needs a GPU; run with --ignored --test-threads=1"]
 fn flash_picks_32_rows_only_when_64_would_leave_sms_idle() {
-    let Some(g) = flash_gpu("flash_picks_32_rows_only_when_64_would_leave_sms_idle") else {
+    let Some((_lock, g)) = flash_gpu("flash_picks_32_rows_only_when_64_would_leave_sms_idle")
+    else {
         return;
     };
     g.engine.set_flash_rows(0);
@@ -327,7 +337,7 @@ fn flash_picks_32_rows_only_when_64_would_leave_sms_idle() {
 #[test]
 #[ignore = "needs a GPU; run with --ignored --test-threads=1"]
 fn a_single_query_ignores_the_row_size() {
-    let g = gpu();
+    let (_lock, g) = gpu();
     let (sq, sk, h) = (1, 1, 2);
     let q = rand_vec(sq * h * HEAD, 11);
     let k = rand_vec(sk * h * HEAD, 12);
@@ -516,7 +526,7 @@ fn check_rope(g: &Gpu, rows: u32, coop: bool) {
 #[test]
 #[ignore = "needs a GPU; run with --ignored --test-threads=1"]
 fn coop_flash_rope_matches_cpu_at_both_row_sizes() {
-    let Some(g) = flash_gpu("coop_flash_rope_matches_cpu_at_both_row_sizes") else {
+    let Some((_lock, g)) = flash_gpu("coop_flash_rope_matches_cpu_at_both_row_sizes") else {
         return;
     };
     for rows in [32, 64] {
@@ -527,7 +537,7 @@ fn coop_flash_rope_matches_cpu_at_both_row_sizes() {
 #[test]
 #[ignore = "needs a GPU; run with --ignored --test-threads=1"]
 fn flash_rope_on_the_scalar_kernels_rotates_copies() {
-    let g = gpu();
+    let (_lock, g) = gpu();
     g.engine.set_flash_coop(false);
     check_rope(g, 0, false);
     if g.engine.flash_coop_available() {
