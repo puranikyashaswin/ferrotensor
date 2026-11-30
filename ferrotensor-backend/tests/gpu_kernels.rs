@@ -1039,7 +1039,16 @@ fn small_m_matmul_matches_f64_at_smollm2_shapes() {
                 let a_up = upload(&a, &[m, k]);
                 for (dtype, b, b_ref) in &weights {
                     let want = f64_matmul(&a, b_ref, (m, k, n), transposed_b);
+                    // With the cooperative-matrix kernel routed, the router
+                    // sends f16 weights with 32 or more rows there, and that
+                    // kernel reads `a` as f16, so its reference rounds `a` too.
+                    let want_coop = (*dtype == "f16" && m >= 32 && g.engine.coop_matmul_active())
+                        .then(|| f64_matmul(&f16_round(&a), b_ref, (m, k, n), transposed_b));
                     for path in paths {
+                        let want = match (&want_coop, path) {
+                            (Some(coop), MatmulPath::Auto) => coop,
+                            _ => &want,
+                        };
                         let out = zeros(&[m, n]);
                         let launch = g
                             .engine
@@ -1048,7 +1057,7 @@ fn small_m_matmul_matches_f64_at_smollm2_shapes() {
                         assert_close(
                             &format!("{name} {dtype} {product} {m}x{k}x{n} {path:?} -> {launch:?}"),
                             &read(&out),
-                            &want,
+                            want,
                             1e-3,
                             1e-4,
                         );
