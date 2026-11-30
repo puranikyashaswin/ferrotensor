@@ -25,12 +25,22 @@
 //! which is valid but slightly less accurate. The buffer does not record
 //! `G`: the tensor carries it, and the matmul passes it to the kernel.
 //!
-//! Quantising group `g`: with `mn`, `mx` the minimum and maximum of its real
-//! elements, `scale = f16((mx - mn) / 15)`, `min = f16(mn)`, and each value
-//! `v` gets `q = round((v - min) / scale)` clamped to `0..=15` (`q = 0` when
-//! the scale is 0). Decoding is `w = q as f32 * scale + min`.
+//! Quantising group `g`: given its f16 `scale` and `min`, each value `v` gets
+//! `q = round((v - min) / scale)` clamped to `0..=15` (`q = 0` when the scale
+//! is 0). Decoding is `w = q as f32 * scale + min`. Which `scale` and `min`
+//! a group gets is the choice of a [`Q4Fit`]; the stored format is the same
+//! for both, so the matmul kernels read either:
 //!
-//! # Round-trip error
+//! - [`Q4Fit::MinMax`]: with `mn`, `mx` the minimum and maximum of its real
+//!   elements, `scale = f16((mx - mn) / 15)` and `min = f16(mn)`.
+//! - [`Q4Fit::Search`] (the default): the pair of f16 values with the lowest
+//!   squared error `sum((v - w)^2)` of the group among 17 candidates (the
+//!   min/max pair and 16 refits, see [`Q4Fit`]), so a group is never coded
+//!   with a larger squared error than min/max gives it. The error is the
+//!   plain squared error of the weights: there is no activation signal when
+//!   a weight is quantised, so no weighting by input scale.
+//!
+//! # Round-trip error of [`Q4Fit::MinMax`]
 //!
 //! For every element `v` of a group with real minimum `mn` and maximum `mx`,
 //! [`max_round_trip_error`]`(mn, mx)` bounds `|v - w|`. Rounding to the
@@ -41,7 +51,9 @@
 //! `(mx - mn) · 2⁻¹¹ + |mn| · 2⁻¹¹ + 16 · 2⁻²⁵`; the f32 arithmetic adds a
 //! few units in the last place of `max(|mn|, |mx|)`. A smaller group holds
 //! a subset of the values of the larger group around it, so its bound is
-//! never larger.
+//! never larger. [`Q4Fit::Search`] may clip the largest and smallest values
+//! of a group to lower the error of the rest, so that bound does not hold
+//! for it; its squared error per group is never above that of min/max.
 
 use std::fmt;
 
@@ -72,6 +84,25 @@ impl Q4Group {
     pub fn size(self) -> usize {
         self.0
     }
+}
+
+/// How the scale and minimum of a group are chosen. The stored format and the
+/// decoder are the same for both.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Q4Fit {
+    /// The range of the group is its minimum and maximum: round-to-nearest
+    /// codes over the full range. The quantizer of `--q4-weights` before the
+    /// error search.
+    MinMax,
+    /// The pair of f16 scale and minimum with the lowest squared error of
+    /// the group among the min/max pair and 16 refits: for each of 8 inverse
+    /// scales `(15 + x) / (max - min)`, `x` from -0.5 to 1.0, the codes with
+    /// the minimum at the group minimum, then twice a least-squares fit of
+    /// scale and minimum to those codes, rounded to f16 and re-coded (the
+    /// search of llama.cpp's `make_qkx2_quants`). Ties keep the earlier
+    /// candidate, so min/max wins unless a refit is strictly better.
+    #[default]
+    Search,
 }
 
 /// Largest finite f16 value; group scales and minimums must fit in f16.
@@ -205,10 +236,142 @@ fn code(v: f32, scale: f32, min: f32) -> u32 {
     }
 }
 
+/// Largest group size, for the buffers that hold one group.
+const MAX_GROUP: usize = 128;
+
+/// Inverse scales tried by [`Q4Fit::Search`]: `(15 + x) / (max - min)` for
+/// `SWEEP_POINTS` values of `x` from `SWEEP_FROM` to `SWEEP_TO`.
+const SWEEP_POINTS: usize = 8;
+const SWEEP_FROM: f32 = -0.5;
+const SWEEP_TO: f32 = 1.0;
+
+/// Least-squares fits after each inverse scale; each is one candidate.
+const REFITS: usize = 2;
+
+/// [`quantize_with`] fits groups on several threads from this many groups on.
+const PARALLEL_GROUPS: usize = 4096;
+
+/// Squared error of coding `values` with `scale` and `min` (as f16 decodes
+/// them), summed in order in f64; `codes` receives the codes.
+fn encode_error(values: &[f32], scale: f32, min: f32, codes: &mut [u32]) -> f64 {
+    let mut sum = 0.0f64;
+    for (&v, c) in values.iter().zip(codes.iter_mut()) {
+        let q = code(v, scale, min);
+        *c = q;
+        sum += f64::from(v - (q as f32 * scale + min)).powi(2);
+    }
+    sum
+}
+
+/// The scale and minimum that minimise `sum((v - (q * scale + min))^2)` for
+/// fixed `codes`; `None` when all codes are equal (the fit is not unique).
+fn least_squares(values: &[f32], codes: &[u32]) -> Option<(f32, f32)> {
+    let n = values.len() as f64;
+    let (mut sq, mut sqq, mut sv, mut sqv) = (0.0f64, 0.0f64, 0.0f64, 0.0f64);
+    for (&v, &c) in values.iter().zip(codes) {
+        let (v, c) = (f64::from(v), f64::from(c));
+        sq += c;
+        sqq += c * c;
+        sv += v;
+        sqv += c * v;
+    }
+    let det = n * sqq - sq * sq;
+    if det <= 0.0 {
+        return None;
+    }
+    let scale = (n * sqv - sq * sv) / det;
+    let min = (sv - scale * sq) / n;
+    Some((scale as f32, min as f32))
+}
+
+/// The f16 scale and minimum of group `g`, whose real values are `values`
+/// (at most [`MAX_GROUP`]), chosen as `fit` says. Fails where [`group_scale`]
+/// fails for the group's minimum and maximum.
+fn fit_group(g: usize, values: &[f32], fit: Q4Fit) -> Result<(half::f16, half::f16), Q4Error> {
+    let (mn, mx) = min_max(values.iter().copied());
+    let baseline = group_scale(g, mn, mx)?;
+    if fit == Q4Fit::MinMax || mx <= mn {
+        return Ok(baseline);
+    }
+    let mut buffer = [0u32; MAX_GROUP];
+    let codes = &mut buffer[..values.len()];
+    let mut best = baseline;
+    let mut best_error = encode_error(values, baseline.0.to_f32(), baseline.1.to_f32(), codes);
+    for i in 0..SWEEP_POINTS {
+        let x = SWEEP_FROM + (SWEEP_TO - SWEEP_FROM) * i as f32 / (SWEEP_POINTS - 1) as f32;
+        let inverse_scale = (15.0 + x) / (mx - mn);
+        for (&v, c) in values.iter().zip(codes.iter_mut()) {
+            *c = ((v - mn) * inverse_scale).round().clamp(0.0, 15.0) as u32;
+        }
+        for _ in 0..REFITS {
+            let Some((scale, min)) = least_squares(values, codes) else {
+                break;
+            };
+            let (s16, m16) = (half::f16::from_f32(scale), half::f16::from_f32(min));
+            if !s16.is_finite() || !m16.is_finite() {
+                break;
+            }
+            let error = encode_error(values, s16.to_f32(), m16.to_f32(), codes);
+            if error < best_error {
+                best = (s16, m16);
+                best_error = error;
+            }
+        }
+    }
+    Ok(best)
+}
+
+/// Quantises the groups `first .. first + scales.len()` of a weight of
+/// `numel` elements in storage order (`at(s)` is element `s`): `codes` holds
+/// their code words and `scales` their scale words.
+fn fit_groups(
+    at: &(impl Fn(usize) -> f32 + Sync),
+    first: usize,
+    numel: usize,
+    group: Q4Group,
+    fit: Q4Fit,
+    codes: &mut [u32],
+    scales: &mut [u32],
+) -> Result<(), Q4Error> {
+    let mut values = [0.0f32; MAX_GROUP];
+    for (i, (code_words, scale_word)) in codes
+        .chunks_mut(group.0 / 8)
+        .zip(scales.iter_mut())
+        .enumerate()
+    {
+        let g = first + i;
+        let range = g * group.0..((g + 1) * group.0).min(numel);
+        let values = &mut values[..range.len()];
+        for (value, s) in values.iter_mut().zip(range) {
+            *value = at(s);
+        }
+        let (s16, m16) = fit_group(g, values, fit)?;
+        let (scale, min) = (s16.to_f32(), m16.to_f32());
+        for (j, &v) in values.iter().enumerate() {
+            code_words[j / 8] |= code(v, scale, min) << (4 * (j % 8));
+        }
+        *scale_word = u32::from(s16.to_bits()) | (u32::from(m16.to_bits()) << 16);
+    }
+    Ok(())
+}
+
 /// Quantise row-major `data` of logical shape `[k, n]` to the format in the
-/// [module docs](self), `group` weights per scale. Fails on NaN or infinite
-/// values and on groups whose minimum or scale does not fit in f16.
+/// [module docs](self), `group` weights per scale, with the default
+/// [`Q4Fit`]. Fails on NaN or infinite values and on groups whose minimum or
+/// scale does not fit in f16.
 pub fn quantize(data: &[f32], k: usize, n: usize, group: Q4Group) -> Result<Vec<u32>, Q4Error> {
+    quantize_with(data, k, n, group, Q4Fit::default())
+}
+
+/// [`quantize`] with the scale and minimum of each group chosen as `fit`
+/// says. The result does not depend on the number of threads used.
+pub fn quantize_with(
+    data: &[f32],
+    k: usize,
+    n: usize,
+    group: Q4Group,
+    fit: Q4Fit,
+) -> Result<Vec<u32>, Q4Error> {
     let numel = numel(k, n);
     assert_eq!(data.len(), numel, "q4::quantize: data is not {k} x {n}");
     if let Some(i) = data.iter().position(|v| !v.is_finite()) {
@@ -222,19 +385,43 @@ pub fn quantize(data: &[f32], k: usize, n: usize, group: Q4Group) -> Result<Vec<
     if numel == 0 {
         return Ok(words);
     }
-    let nib = nib_words(k, n, group);
+    let total = groups(k, n, group);
+    let workers = std::thread::available_parallelism().map_or(1, usize::from);
+    let per_chunk = if total >= PARALLEL_GROUPS && workers > 1 {
+        total.div_ceil(workers)
+    } else {
+        total
+    };
     // Storage index `s` holds logical element [s % k][s / k].
     let at = |s: usize| data[(s % k) * n + s / k];
-    for g in 0..groups(k, n, group) {
-        let range = g * group.0..((g + 1) * group.0).min(numel);
-        let (mn, mx) = min_max(range.clone().map(at));
-        let (s16, m16) = group_scale(g, mn, mx)?;
-        let (scale, min) = (s16.to_f32(), m16.to_f32());
-        for s in range {
-            words[s / 8] |= code(at(s), scale, min) << (4 * (s % 8));
-        }
-        words[nib + g] = u32::from(s16.to_bits()) | (u32::from(m16.to_bits()) << 16);
+    let (codes, scales) = words.split_at_mut(nib_words(k, n, group));
+    if per_chunk == total {
+        fit_groups(&at, 0, numel, group, fit, codes, scales)?;
+        return Ok(words);
     }
+    let shared = &at;
+    let results: Vec<Result<(), Q4Error>> = std::thread::scope(|scope| {
+        let handles: Vec<_> = codes
+            .chunks_mut(per_chunk * (group.0 / 8))
+            .zip(scales.chunks_mut(per_chunk))
+            .enumerate()
+            .map(move |(i, (codes, scales))| {
+                scope.spawn(move || {
+                    fit_groups(shared, i * per_chunk, numel, group, fit, codes, scales)
+                })
+            })
+            .collect();
+        handles
+            .into_iter()
+            .map(|handle| {
+                handle
+                    .join()
+                    .unwrap_or_else(|payload| std::panic::resume_unwind(payload))
+            })
+            .collect()
+    });
+    // The chunks are in group order, so the first error is the first group's.
+    results.into_iter().collect::<Result<(), Q4Error>>()?;
     Ok(words)
 }
 
@@ -282,6 +469,16 @@ pub fn round_trip_error(
     k: usize,
     group: Q4Group,
 ) -> Result<RoundTripError, Q4Error> {
+    round_trip_error_with(storage, k, group, Q4Fit::default())
+}
+
+/// [`round_trip_error`] for [`quantize_with`] and `fit`.
+pub fn round_trip_error_with(
+    storage: &[f32],
+    k: usize,
+    group: Q4Group,
+    fit: Q4Fit,
+) -> Result<RoundTripError, Q4Error> {
     if let Some(s) = storage.iter().position(|v| !v.is_finite()) {
         return Err(Q4Error::NonFinite {
             row: s % k,
@@ -298,7 +495,7 @@ pub fn round_trip_error(
     };
     for (g, values) in storage.chunks(group.0).enumerate() {
         let (mn, mx) = min_max(values.iter().copied());
-        let (s16, m16) = group_scale(g, mn, mx)?;
+        let (s16, m16) = fit_group(g, values, fit)?;
         let (scale, min) = (s16.to_f32(), m16.to_f32());
         for &v in values {
             let err = v - (code(v, scale, min) as f32 * scale + min);
@@ -370,8 +567,13 @@ mod tests {
         let _ = writeln!(std::io::stderr(), "{line}");
     }
 
+    /// Round trip with the min/max quantizer, whose bound the format tests check.
     fn round_trip(data: &[f32], k: usize, n: usize, group: Q4Group) -> Vec<f32> {
-        dequantize(&quantize(data, k, n, group).unwrap(), k, n, group)
+        round_trip_with(data, k, n, group, Q4Fit::MinMax)
+    }
+
+    fn round_trip_with(data: &[f32], k: usize, n: usize, group: Q4Group, fit: Q4Fit) -> Vec<f32> {
+        dequantize(&quantize_with(data, k, n, group, fit).unwrap(), k, n, group)
     }
 
     /// Row-major `[k, n]` `data` in storage order (`[n, k]`).
@@ -401,11 +603,11 @@ mod tests {
             .collect()
     }
 
-    /// Checks every element of `data` against [`max_round_trip_error`] of its
-    /// own group and returns the measured errors.
+    /// Checks every element of `data`, quantised as [`Q4Fit::MinMax`], against
+    /// [`max_round_trip_error`] of its own group and returns the measured errors.
     #[track_caller]
     fn check_bound(name: &str, data: &[f32], k: usize, n: usize, group: Q4Group) -> Errors {
-        let words = quantize(data, k, n, group).unwrap();
+        let words = quantize_with(data, k, n, group, Q4Fit::MinMax).unwrap();
         let got = dequantize(&words, k, n, group);
         let nib = nib_words(k, n, group);
         let mut e = Errors::default();
@@ -678,14 +880,17 @@ mod tests {
 
     #[test]
     fn host_error_report_matches_the_round_trip() {
-        for size in Q4Group::SIZES {
+        for (size, fit) in Q4Group::SIZES
+            .into_iter()
+            .flat_map(|size| [Q4Fit::MinMax, Q4Fit::Search].map(|fit| (size, fit)))
+        {
             let group = Q4Group::new(size).unwrap();
             for (seed, &(k, n)) in [(1, 1), (33, 65), (64, 2), (128, 96)].iter().enumerate() {
                 let data: Vec<f32> = rand_vec(k * n, 1300 + seed as u64)
                     .iter()
                     .map(|v| v * 0.1)
                     .collect();
-                let got = round_trip(&data, k, n, group);
+                let got = round_trip_with(&data, k, n, group, fit);
                 let (mut max_abs, mut sum_sq_err, mut sum_sq) = (0f32, 0f64, 0f64);
                 for (v, w) in storage_order(&data, k, n)
                     .iter()
@@ -695,9 +900,13 @@ mod tests {
                     sum_sq_err += f64::from(v - w).powi(2);
                     sum_sq += f64::from(*v).powi(2);
                 }
-                let e = round_trip_error(&storage_order(&data, k, n), k, group).unwrap();
-                assert_eq!(e.max_abs, max_abs, "G={size} {k}x{n}");
-                assert_eq!(e.relative, (sum_sq_err / sum_sq).sqrt(), "G={size} {k}x{n}");
+                let e = round_trip_error_with(&storage_order(&data, k, n), k, group, fit).unwrap();
+                assert_eq!(e.max_abs, max_abs, "{fit:?} G={size} {k}x{n}");
+                assert_eq!(
+                    e.relative,
+                    (sum_sq_err / sum_sq).sqrt(),
+                    "{fit:?} G={size} {k}x{n}"
+                );
                 assert_eq!(e.groups, (k * n).div_ceil(size));
             }
         }
@@ -738,5 +947,179 @@ mod tests {
         two_ends[3] = 2.0;
         two_ends[9] = 2.0;
         assert_eq!(count(&two_ends, 64), 0);
+    }
+
+    /// Squared error of every group of a `[k, n]` weight after a round trip
+    /// with `fit`, summed in storage order as the quantizer sums it.
+    fn group_errors(data: &[f32], k: usize, n: usize, group: Q4Group, fit: Q4Fit) -> Vec<f64> {
+        let back = storage_order(&round_trip_with(data, k, n, group, fit), k, n);
+        storage_order(data, k, n)
+            .chunks(group.0)
+            .zip(back.chunks(group.0))
+            .map(|(v, w)| {
+                v.iter()
+                    .zip(w)
+                    .map(|(a, b)| f64::from(a - b).powi(2))
+                    .sum::<f64>()
+            })
+            .collect()
+    }
+
+    /// Weights as trained models have them, three ways: Gaussian with a few
+    /// large values, Student-t like (the cube of a Gaussian) and plain Gaussian.
+    fn synthetic_weights(k: usize, n: usize) -> Vec<(&'static str, Vec<f32>)> {
+        let mut spiked: Vec<f32> = gaussian_vec(k * n, 1500).iter().map(|v| v * 0.02).collect();
+        for v in spiked.iter_mut().step_by(997) {
+            *v *= 8.0;
+        }
+        let cubed: Vec<f32> = gaussian_vec(k * n, 1501)
+            .iter()
+            .map(|v| v.powi(3))
+            .collect();
+        vec![
+            ("gaussian", gaussian_vec(k * n, 1502)),
+            ("gaussian, every 997th x8", spiked),
+            ("cube of gaussian", cubed),
+        ]
+    }
+
+    #[test]
+    fn search_never_has_more_squared_error_than_min_max() {
+        let (k, n) = (256, 256);
+        for (name, data) in synthetic_weights(k, n) {
+            for size in Q4Group::SIZES {
+                let group = Q4Group::new(size).unwrap();
+                let old = group_errors(&data, k, n, group, Q4Fit::MinMax);
+                let new = group_errors(&data, k, n, group, Q4Fit::Search);
+                assert_eq!(old.len(), new.len());
+                let lower = old.iter().zip(&new).filter(|(o, w)| w < o).count();
+                for (g, (o, w)) in old.iter().zip(&new).enumerate() {
+                    assert!(
+                        *w <= o * (1.0 + 1e-12),
+                        "{name} G={size} group {g}: search {w} above min/max {o}"
+                    );
+                }
+                assert!(
+                    lower * 10 >= old.len() * 9,
+                    "{name} G={size}: only {lower} of {} groups are strictly lower",
+                    old.len()
+                );
+                let norm: f64 = data.iter().map(|&v| f64::from(v).powi(2)).sum();
+                let relative = |e: &[f64]| (e.iter().sum::<f64>() / norm).sqrt();
+                if size == 64 {
+                    report(&format!(
+                        "q4 error search, {name}, G=64: relative error min/max {:.4}, search {:.4}; \
+                         {lower} of {} groups strictly lower",
+                        relative(&old[..]),
+                        relative(&new[..]),
+                        old.len()
+                    ));
+                }
+                assert!(
+                    relative(&new[..]) < 0.97 * relative(&old[..]),
+                    "{name} G={size}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn search_output_decodes_with_the_unchanged_layout() {
+        for &(k, n) in &[(1, 1), (33, 65), (64, 3), (70, 3), (128, 8)] {
+            for size in Q4Group::SIZES {
+                let group = Q4Group::new(size).unwrap();
+                let data: Vec<f32> = gaussian_vec(k * n, 1600 + size as u64);
+                let words = quantize_with(&data, k, n, group, Q4Fit::Search).unwrap();
+                assert_eq!(words.len(), packed_words(k, n, group), "{k}x{n} G={size}");
+                let nib = nib_words(k, n, group);
+                let decoded = dequantize(&words, k, n, group);
+                for s in 0..k * n {
+                    // The decoder of the format doc, written out: nibble `s % 8`
+                    // of word `s / 8`, scale in the low half and minimum in
+                    // the high half of the group's word.
+                    let q = (words[s / 8] >> (4 * (s % 8))) & 15;
+                    let sm = words[nib + s / size];
+                    let scale = half::f16::from_bits(sm as u16).to_f32();
+                    let min = half::f16::from_bits((sm >> 16) as u16).to_f32();
+                    let v = data[(s % k) * n + s / k];
+                    assert_eq!(decoded[(s % k) * n + s / k], q as f32 * scale + min);
+                    // Each code is the nearest one to the value for the
+                    // stored scale and minimum.
+                    assert_eq!(q, code(v, scale, min), "{k}x{n} G={size} element {s}");
+                }
+                for s in k * n..nib * 8 {
+                    assert_eq!((words[s / 8] >> (4 * (s % 8))) & 15, 0, "padding code {s}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn search_leaves_exact_groups_exact() {
+        // A group of the 16 values 0..=15 and a constant group are decoded
+        // exactly by min/max, so the search cannot change them.
+        let ramp: Vec<f32> = (0..16).map(|v| v as f32).collect();
+        let g16 = Q4Group::new(16).unwrap();
+        for fit in [Q4Fit::MinMax, Q4Fit::Search] {
+            assert_eq!(
+                quantize_with(&ramp, 16, 1, g16, fit).unwrap(),
+                vec![0x7654_3210, 0xFEDC_BA98, 0x0000_3C00]
+            );
+            let constant = vec![0.37f32; 64];
+            let back = round_trip_with(&constant, 64, 1, D, fit);
+            assert!(back
+                .iter()
+                .all(|&w| w == half::f16::from_f32(0.37).to_f32()));
+        }
+    }
+
+    #[test]
+    fn search_reports_the_same_errors_as_the_round_trip_and_beats_min_max() {
+        let (k, n) = (256, 64);
+        let data = synthetic_weights(k, n).remove(1).1;
+        let storage = storage_order(&data, k, n);
+        let old = round_trip_error_with(&storage, k, D, Q4Fit::MinMax).unwrap();
+        let new = round_trip_error(&storage, k, D).unwrap();
+        assert_eq!(
+            new,
+            round_trip_error_with(&storage, k, D, Q4Fit::Search).unwrap(),
+            "the default fit is the search"
+        );
+        assert!(
+            new.relative < old.relative,
+            "{} {}",
+            new.relative,
+            old.relative
+        );
+        // The outlier count describes the data, not the fit.
+        assert_eq!(new.outlier_groups, old.outlier_groups);
+    }
+
+    #[test]
+    fn groups_are_fitted_the_same_on_many_threads() {
+        // 8192 groups of 64: above the threshold for threads. A serial fit of
+        // the same groups must give the same words.
+        let (k, n) = (1024, 512);
+        let data = gaussian_vec(k * n, 1700);
+        let words = quantize_with(&data, k, n, D, Q4Fit::Search).unwrap();
+        let at = |s: usize| data[(s % k) * n + s / k];
+        let mut serial = vec![0u32; packed_words(k, n, D)];
+        let (codes, scales) = serial.split_at_mut(nib_words(k, n, D));
+        fit_groups(&at, 0, k * n, D, Q4Fit::Search, codes, scales).unwrap();
+        assert!(words == serial, "threaded and serial words differ");
+    }
+
+    #[test]
+    fn the_first_bad_group_is_reported_with_threads() {
+        let (k, n) = (1024, 512);
+        let mut data = gaussian_vec(k * n, 1701);
+        for group in [5000usize, 7000] {
+            let s = group * 64 + 3;
+            data[(s % k) * n + s / k] = 1.0e6;
+        }
+        assert!(matches!(
+            quantize_with(&data, k, n, D, Q4Fit::Search),
+            Err(Q4Error::OutOfF16Range { group: 5000, .. })
+        ));
     }
 }
