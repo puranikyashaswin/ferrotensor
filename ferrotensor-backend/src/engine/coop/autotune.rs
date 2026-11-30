@@ -22,9 +22,15 @@
 //!
 //! The settled choices are saved to a cache file (see
 //! [`autotune_cache`](super::autotune_cache)), so a later run on the same
-//! adapter and driver starts settled. A trial's dispatches change the order a
-//! K split sums its slices in, so the first steps of a tuning run differ from
-//! an untuned run by rounding; with the cache they do not.
+//! adapter and driver starts settled. A trial still open when the run ends
+//! settles on the fastest candidate timed so far, by the same margin over the
+//! static pick (see [`Tuner::finish`]), and is saved too: a product that comes
+//! about once a step, such as the input gradient of the LM head at a row
+//! bucket of up to 256 rows, cannot time 48 candidates three times in one run,
+//! and it used to start its trial again in every run, compiling and timing
+//! the candidates each time. A trial's dispatches change the order a K split
+//! sums its slices in, so the first steps of a tuning run differ from an
+//! untuned run by rounding; with the cache they do not.
 //!
 //! The cost is bounded three ways: at most [`MAX_CANDIDATES`] configurations
 //! (a K split shares its tile's kernel, so at most six kernels for a product
@@ -194,7 +200,9 @@ pub struct AutotuneReport {
     pub shapes_tuned: usize,
     /// Products that took their choice from the cache file.
     pub shapes_cached: usize,
-    /// Products whose trial had not settled when the report was made.
+    /// Products whose trial had not settled when the report was made, with
+    /// those that [`ComputeEngine::autotune_finish`](crate::ComputeEngine::autotune_finish)
+    /// settled on their fastest candidate timed so far.
     pub shapes_open: usize,
     /// Whether the budget stopped a product from starting a trial.
     pub budget_exhausted: bool,
@@ -355,9 +363,29 @@ fn winner(times: &[Vec<u64>]) -> Option<(usize, u64)> {
     if times.is_empty() || times.iter().any(|t| t.len() < TIMINGS) {
         return None;
     }
-    let medians: Vec<u64> = times.iter().map(|t| median(t)).collect();
-    let static_median = *medians.first()?;
-    let (best, &best_median) = medians.iter().enumerate().min_by_key(|&(i, &m)| (m, i))?;
+    let medians: Vec<(usize, u64)> = times.iter().map(|t| median(t)).enumerate().collect();
+    choose(&medians)
+}
+
+/// What a trial that has not finished settles on when the run ends: the
+/// rule of [`winner`] over the candidates timed at least once. `None` while
+/// the static pick has no timing.
+fn incumbent(times: &[Vec<u64>]) -> Option<(usize, u64)> {
+    let medians: Vec<(usize, u64)> = times
+        .iter()
+        .enumerate()
+        .filter(|(_, t)| !t.is_empty())
+        .map(|(i, t)| (i, median(t)))
+        .collect();
+    choose(&medians)
+}
+
+/// The candidate with the lowest of `medians` (candidate index and median
+/// nanoseconds) when that median is at least [`MARGIN`] below the static
+/// pick's (candidate 0), else the static pick. `None` without candidate 0.
+fn choose(medians: &[(usize, u64)]) -> Option<(usize, u64)> {
+    let static_median = medians.iter().find(|&&(i, _)| i == 0)?.1;
+    let &(best, best_median) = medians.iter().min_by_key(|&&(i, m)| (m, i))?;
     let faster = (best_median as f64) < (static_median as f64) * (1.0 - MARGIN);
     Some(if faster {
         (best, best_median)
@@ -415,6 +443,9 @@ pub(super) struct Tuner {
     spent: Duration,
     tuned: usize,
     cached: usize,
+    /// Keys whose trial was still open when the run ended (see
+    /// [`Tuner::finish`]).
+    unfinished: usize,
     budget_hit: bool,
 }
 
@@ -440,6 +471,7 @@ impl Tuner {
             spent: Duration::ZERO,
             tuned: 0,
             cached: 0,
+            unfinished: 0,
             budget_hit: false,
         }
     }
@@ -614,19 +646,49 @@ impl Tuner {
 
     /// Settles `key` if every candidate has its timings.
     fn settle(&mut self, key: TuneKey) {
-        let Some(trial) = self.trials.get(&key) else {
+        let Some(choice) = self.trials.get(&key).and_then(|t| winner(&t.times)) else {
             return;
         };
-        let Some((best, nanos)) = winner(&trial.times) else {
-            return;
+        if self.commit(key, choice, "") {
+            self.tuned += 1;
+        }
+    }
+
+    /// Ends a run: every trial still open settles on its fastest candidate
+    /// timed so far (see [`incumbent`]), so that the next run on this cache
+    /// starts settled, and the cache file is written. A trial whose static
+    /// pick has no timing yet stays open and is not saved.
+    pub(super) fn finish(&mut self) {
+        let mut open: Vec<TuneKey> = self.trials.keys().copied().collect();
+        open.sort_by_cached_key(TuneKey::line_key);
+        for key in open {
+            let Some((choice, timed)) = self.trials.get(&key).and_then(|t| {
+                let timed = t.times.iter().filter(|times| !times.is_empty()).count();
+                incumbent(&t.times).map(|choice| (choice, timed))
+            }) else {
+                continue;
+            };
+            let note = format!(" when the run ended, {timed} of them timed");
+            if self.commit(key, choice, &note) {
+                self.unfinished += 1;
+            }
+        }
+        self.save();
+    }
+
+    /// Settles `key` on candidate `best` of its trial, whose median is
+    /// `nanos`, and logs it with `note` appended. Returns whether it settled.
+    fn commit(&mut self, key: TuneKey, (best, nanos): (usize, u64), note: &str) -> bool {
+        let Some(trial) = self.trials.get(&key) else {
+            return false;
         };
         let Some(&config) = trial.candidates.get(best) else {
-            return;
+            return false;
         };
         if let Some((&first, times)) = trial.candidates.first().zip(trial.times.first()) {
             let name = |c: CoopConfig| format!("{} split {}", c.tile.name(), c.split);
             log::info!(
-                "autotune: {} chose {} ({} ns median) over the static {} ({} ns) from {} candidates",
+                "autotune: {} chose {} ({} ns median) over the static {} ({} ns) from {} candidates{note}",
                 key.line_key(),
                 name(config),
                 nanos,
@@ -637,7 +699,6 @@ impl Tuner {
         }
         self.trials.remove(&key);
         self.settled.insert(key, config);
-        self.tuned += 1;
         // A key whose timings were all unusable runs the static pick this run
         // and is not saved.
         if nanos != u64::MAX {
@@ -646,6 +707,7 @@ impl Tuner {
                 .insert(key.line_key(), Choice { config, median_us });
             self.dirty = true;
         }
+        true
     }
 
     /// Writes the cache file when a key settled since the last write; a
@@ -670,7 +732,7 @@ impl Tuner {
             seconds: self.spent.as_secs_f64(),
             shapes_tuned: self.tuned,
             shapes_cached: self.cached,
-            shapes_open: self.trials.len(),
+            shapes_open: self.trials.len() + self.unfinished,
             budget_exhausted: self.budget_hit,
             cache_file: self.file.clone(),
         }
@@ -899,6 +961,94 @@ mod tests {
         assert_eq!(drive(&mut t, key(), (A, &[A]), &time_of), (A, 0));
         assert_eq!(t.report().shapes_open, 0);
         assert!(t.entries.is_empty());
+    }
+
+    /// Makes `count` timed runs of `key`, answering each with `nanos(config)`.
+    fn time_runs(
+        t: &mut Tuner,
+        key: TuneKey,
+        (static_cfg, others): (CoopConfig, &[CoopConfig]),
+        count: usize,
+        nanos: &dyn Fn(CoopConfig) -> u64,
+    ) {
+        let list = || others.to_vec();
+        for _ in 0..count {
+            let pick = t.pick(key, key.m_bucket(), static_cfg, &any, &list);
+            let sample = pick.sample.expect("a timing");
+            t.record(sample, Some(Duration::from_nanos(nanos(pick.config))));
+        }
+    }
+
+    #[test]
+    fn a_trial_still_open_when_the_run_ends_settles_on_its_fastest_timing() {
+        let mut t = tuner(BTreeMap::new(), DEFAULT_BUDGET);
+        // Six runs of four candidates: A and B timed twice, C and D once.
+        time_runs(&mut t, key(), (A, &[B, C, D]), 6, &time_of);
+        assert_eq!(t.report().shapes_open, 1);
+        t.finish();
+        let report = t.report();
+        assert_eq!((report.shapes_tuned, report.shapes_open), (0, 1));
+        // C (500 us) beat A (1000 us); the key now runs it untimed, and the
+        // file image holds it.
+        assert_eq!(drive(&mut t, key(), (A, &[B, C, D]), &time_of), (C, 0));
+        let entry = t.entries[&key().line_key()];
+        assert_eq!(entry.config, C);
+        assert!((entry.median_us - 500.0).abs() < 1e-9);
+        assert!(t.dirty);
+    }
+
+    #[test]
+    fn an_unfinished_trial_keeps_the_static_pick_unless_another_beats_the_margin() {
+        assert_eq!(incumbent(&[vec![100], vec![98], vec![]]), Some((0, 100)));
+        assert_eq!(
+            incumbent(&[vec![100, 100], vec![], vec![90]]),
+            Some((2, 90))
+        );
+        // The static pick not timed yet, or nothing timed: nothing to settle.
+        assert_eq!(incumbent(&[vec![], vec![90]]), None);
+        assert_eq!(incumbent(&[]), None);
+        // A static pick whose only timing was unusable runs this run and is
+        // not saved.
+        let mut t = tuner(BTreeMap::new(), DEFAULT_BUDGET);
+        let pick = t.pick(key(), 256, A, &any, &|| vec![B]);
+        assert_eq!(pick.config, A);
+        t.record(pick.sample.expect("a timing"), None);
+        t.finish();
+        assert_eq!(drive(&mut t, key(), (A, &[B]), &time_of), (A, 0));
+        assert!(t.entries.is_empty());
+    }
+
+    #[test]
+    fn the_next_run_takes_an_unfinished_trial_from_the_cache() {
+        let dir = std::env::temp_dir().join(format!(
+            "ferrotensor-tuner-unfinished-{}",
+            std::process::id()
+        ));
+        let path = dir.join("autotune.txt");
+        let get = env(vec![
+            (AUTOTUNE_ENV, "1".to_owned()),
+            (autotune_cache::CACHE_ENV, path.display().to_string()),
+        ]);
+        let header = || HEADER.to_owned();
+        let mut first = Tuner::from_env(&get, (true, true), header).expect("on");
+        time_runs(&mut first, key(), (A, &[B, C, D]), 6, &time_of);
+        first.finish();
+        assert!(!first.dirty);
+        drop(first);
+
+        // No trial starts again: the key runs C from the first timed run on.
+        let mut second = Tuner::from_env(&get, (true, true), header).expect("on");
+        assert_eq!(drive(&mut second, key(), (A, &[B, C, D]), &time_of), (C, 0));
+        let report = second.report();
+        assert_eq!(
+            (
+                report.shapes_cached,
+                report.shapes_tuned,
+                report.shapes_open
+            ),
+            (1, 0, 0)
+        );
+        std::fs::remove_dir_all(&dir).expect("clean up");
     }
 
     #[test]

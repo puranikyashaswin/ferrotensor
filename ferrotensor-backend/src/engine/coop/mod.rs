@@ -554,16 +554,18 @@ impl ComputeEngine {
             .is_some()
     }
 
-    /// Reads the autotuner's timings that have arrived, saves its cache file
-    /// and reports what it did; `None` when autotuning is off (or the
-    /// device has no cooperative matrices). The GPU work should have been
-    /// waited for, or its last timings are missed.
+    /// Reads the autotuner's timings that have arrived, settles every product
+    /// still on trial on its fastest candidate timed so far, saves the cache
+    /// file and reports what it did; `None` when autotuning is off (or the
+    /// device has no cooperative matrices). It is meant for the end of a run,
+    /// after the GPU work has been waited for; otherwise its last timings are
+    /// missed.
     pub fn autotune_finish(&self, ctx: &WgpuContext) -> Option<AutotuneReport> {
         let mut tuner = self.coop.as_ref()?.tuner()?;
         for (sample, time) in ctx.take_tune_samples() {
             tuner.record(sample, time);
         }
-        tuner.save();
+        tuner.finish();
         Some(tuner.report())
     }
 
