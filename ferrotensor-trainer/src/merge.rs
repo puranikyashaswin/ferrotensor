@@ -380,6 +380,11 @@ fn write_weights(
 /// `tie_word_embeddings` to false in the copied `config.json`, since the
 /// embeddings themselves stay unchanged.
 ///
+/// A PiSSA adapter (`pissa_base` in its metadata) is added to the residual
+/// weights it names, which replace the checkpoint's weights of the modules it
+/// adapts, so the merged tensors of those modules are F32; the file must hold
+/// tensors of the base with their shapes.
+///
 /// # Errors
 ///
 /// Fails, before writing any weights, when `out_dir` exists and is not
@@ -423,6 +428,9 @@ pub fn merge_adapter(
 
     let mut weights = WeightsContext::new();
     weights.load_model_dir(model_dir)?;
+    // A PiSSA adapter was trained on residual weights; they replace the
+    // checkpoint's weights of the modules it adapts.
+    crate::pissa::overlay_residual(&mut weights, adapter)?;
     let mut base_names: Vec<&str> = weights.tensor_names().collect();
     base_names.sort_unstable();
     if let Some(name) = base_names.iter().find(|n| n.ends_with(".scales")) {

@@ -357,6 +357,7 @@ fn train_args(args: &PretrainArgs, seq_len: usize) -> TrainArgs {
         lora_targets: Vec::new(),
         rslora: false,
         lora_plus_ratio: None,
+        lora_init: crate::lora_variants::LoraInit::Default,
         train_modules: "full".to_string(),
         log_every: args.log_every,
         save_every: args.save_every,

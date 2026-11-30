@@ -52,6 +52,7 @@ use ferrotensor_trainer::checkpoint::{
     LoraCheckpoint, LoraMetadata, Q4Record, TrainingCheckpoint, TrainingState,
 };
 use ferrotensor_trainer::peft::{export_peft_adapter, is_peft_adapter_dir, load_peft_adapter};
+use ferrotensor_trainer::pissa;
 use ferrotensor_trainer::{
     build_sft_example, chunked_head_loss, head_chunk_rows, masked_cross_entropy_from_logits,
     DataLoader, Dataset, FileGradSyncConfig, GradScaler, PreferencePair, TextDataset, Trainer,
@@ -460,6 +461,18 @@ struct TrainArgs {
     /// flat update; a resume must pass the same value.
     #[arg(long, value_name = "RATIO")]
     lora_plus_ratio: Option<f32>,
+    /// How the adapters start: `default` (random A, zero B) or `pissa` (Meng,
+    /// Wang and Zhang, arXiv 2404.02948): A and B start as the top singular
+    /// components of each targeted base weight, and the weight becomes the
+    /// rest, so the model at step 0 is the base model. The residual weights
+    /// (f32, the targeted modules only) are written next to the adapter as
+    /// `<adapter>.pissa_base.safetensors`, and every command that loads the
+    /// adapter reads them instead of the checkpoint's own weights. Needs f16
+    /// or f32 base weights and --train-modules lora; not for GPT-2, a tied
+    /// lm_head, --task dpo or --world-size above 1. A resume must pass the
+    /// same value.
+    #[arg(long, value_enum, default_value_t = lora_variants::LoraInit::Default)]
+    lora_init: lora_variants::LoraInit,
     /// What to train: lora, or base weights by group (all, attn, mlp, norm,
     /// lm_head, embed, layers.N, layers.A-B, or another name part such as
     /// q_proj). `all` is every base weight but the token embedding,
@@ -869,8 +882,60 @@ fn q4_record(base: &Loaded, model: &Lfm2Model) -> Option<Q4Record> {
     })
 }
 
+/// Runs `f` on the index of the checkpoint without using it up, so the model
+/// can still be built from it afterwards.
+fn with_weights<R>(base: &Loaded, f: impl FnOnce(&WeightsContext) -> R) -> Result<R> {
+    let weights = base
+        .weights
+        .take()
+        .ok_or("the checkpoint was already used to build a model")?;
+    let result = f(&weights);
+    base.weights.set(Some(weights));
+    Ok(result)
+}
+
+/// Refuses `--lora-init pissa` for a model family it does not handle, before
+/// any GPU is opened.
+fn refuse_pissa_family(args: &ModelArgs) -> Result<()> {
+    let dir = resolve_model(&args.model)?;
+    let config_path = dir.join("config.json");
+    let config = ModelLoader::load_config(&config_path)
+        .map_err(|e| unmet(format!("cannot read {}: {e}", config_path.display())))?;
+    pissa::check_family(&config).map_err(|e| unmet(format!("{}: {e}", config_path.display())))
+}
+
+/// Copies the residual base weights of a resumed PiSSA adapter to the place
+/// next to the adapter this run writes. The copy goes through a temporary
+/// name, so a file is never copied onto itself.
+fn copy_residual(from: &Path, to: &Path) -> Result<()> {
+    if from == to {
+        return Ok(());
+    }
+    let mut tmp = to.as_os_str().to_owned();
+    tmp.push(".tmp");
+    let tmp = PathBuf::from(tmp);
+    fs::copy(from, &tmp).map_err(|e| {
+        format!(
+            "cannot copy the residual base weights {} to {}: {e}",
+            from.display(),
+            tmp.display()
+        )
+    })?;
+    fs::rename(&tmp, to)
+        .map_err(|e| format!("cannot move {} to {}: {e}", tmp.display(), to.display()))?;
+    Ok(())
+}
+
+/// Removes a residual file of a run that failed before it could use it.
+fn remove_residual(path: &Path) {
+    if let Err(e) = fs::remove_file(path) {
+        eprintln!("warning: cannot remove {}: {e}", path.display());
+    }
+}
+
 /// Build the model. `saved` is the metadata of the file the model will load,
-/// if any: LoRA settings give the model adapters of that shape; trained base
+/// if any: LoRA settings give the model adapters of that shape (and, with a
+/// `pissa_base`, the residual weights that adapter was made for); trained base
 /// weights give it none and store every weight as f32 (what the file holds,
 /// and what training used), whatever `--f32-weights` or `--q4-weights` says.
 fn build_model(
@@ -881,11 +946,21 @@ fn build_model(
     // Taken, so the checkpoint is unmapped when the model is built: the
     // model holds its own copies of the weights, and nothing reads the file
     // afterwards.
-    let weights = base
+    let mut weights = base
         .weights
         .take()
         .ok_or("the checkpoint was already used to build a model")?;
     let weights_file = saved.is_some_and(|m| m.trained_modules.is_some());
+    // A PiSSA adapter was made for residual weights, which replace the
+    // checkpoint's weights of the modules it adapts.
+    if let Some(path) = saved.and_then(|m| m.pissa_base.as_deref()) {
+        weights.load_file(path).map_err(|e| {
+            unmet(format!(
+                "cannot read {}, the residual base weights of this PiSSA adapter: {e}",
+                path.display()
+            ))
+        })?;
+    }
     if weights_file && base.q8 {
         return Err(unmet(
             "--q8-weights cannot be used with a file of trained base weights: \
@@ -1122,6 +1197,17 @@ fn export_adapter(args: ExportAdapterArgs) -> Result<()> {
             args.lora.display()
         )
         .into());
+    }
+    if ckpt
+        .metadata
+        .as_ref()
+        .is_some_and(|m| m.pissa_base.is_some())
+    {
+        return Err(unmet(format!(
+            "{}: {}",
+            args.lora.display(),
+            ferrotensor_trainer::peft::PISSA_REFUSAL
+        )));
     }
     let base_model = args
         .base_model
@@ -2181,6 +2267,17 @@ async fn train(mut args: TrainArgs) -> Result<TrainSummary> {
         args.lora_plus_ratio,
         args.train_modules.eq_ignore_ascii_case("lora"),
     )?;
+    lora_variants::validate_init(
+        args.lora_init,
+        args.train_modules.eq_ignore_ascii_case("lora"),
+        args.model.q4_weights,
+        args.model.q8_weights,
+        args.data.task == Task::Dpo,
+        args.world_size,
+    )?;
+    if args.lora_init == lora_variants::LoraInit::Pissa {
+        refuse_pissa_family(&args.model)?;
+    }
     if args.world_size == 0 || args.rank >= args.world_size {
         return Err(unmet(format!(
             "--rank {} must be below --world-size {}",
@@ -2261,19 +2358,108 @@ async fn train(mut args: TrainArgs) -> Result<TrainSummary> {
     let examples = if dpo_task { pairs.len() } else { dataset.len() };
 
     let lora_on = args.train_modules.eq_ignore_ascii_case("lora");
+    let adapter_path = args.save_lora.clone().unwrap_or_else(|| {
+        args.out.join(if lora_on {
+            "lora_adapters.safetensors"
+        } else {
+            "trained_weights.safetensors"
+        })
+    });
+    let pissa_on = args.lora_init == lora_variants::LoraInit::Pissa;
+    // The file to resume is read now: a PiSSA adapter says which residual
+    // base weights it was trained on, and the model must be built on them.
+    let resume_file = match &args.resume {
+        Some(path) => Some(read_adapter(path)?),
+        None => None,
+    };
+    let resumed_pissa_base = resume_file
+        .as_ref()
+        .and_then(|f| f.metadata.as_ref())
+        .and_then(|m| m.pissa_base.clone());
+    if let (Some(path), Some(_)) = (&args.resume, &resume_file) {
+        if let Some(why) =
+            lora_variants::resume_init_error(args.lora_init, resumed_pissa_base.is_some())
+        {
+            return Err(unmet(format!("{}: {why}", path.display())));
+        }
+    }
+    let residual_path = pissa_on.then(|| lora_variants::residual_path_for(&adapter_path));
     let meta = LoraMetadata {
         rank: args.lora_rank,
         alpha: lora_variants::stored_alpha(args.lora_alpha, args.lora_rank, args.rslora),
         target_modules: args.lora_targets.clone(),
         trained_modules: None,
+        pissa_base: residual_path.clone(),
     };
+    // PiSSA: factor the targeted weights, or take the residual weights of the
+    // adapter that is resumed. `fresh_residual` is the file to remove when
+    // the run fails before it can use it.
+    let mut pissa_init = None;
+    let mut fresh_residual = None;
+    if let Some(residual) = &residual_path {
+        if let Some(dir) = residual.parent().filter(|d| !d.as_os_str().is_empty()) {
+            fs::create_dir_all(dir).map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
+        }
+        if let Some(saved) = &resumed_pissa_base {
+            copy_residual(saved, residual)?;
+        } else {
+            let started = Instant::now();
+            let prepared = with_weights(&base, |weights| {
+                pissa::prepare(
+                    weights,
+                    &args.lora_targets,
+                    args.lora_rank,
+                    meta.alpha,
+                    residual,
+                )
+            })?
+            .map_err(unmet)?;
+            eprintln!(
+                "pissa:  {} weights factored at rank {} in {:.1} s, residual base weights in {}",
+                prepared.modules,
+                args.lora_rank,
+                started.elapsed().as_secs_f32(),
+                residual.display()
+            );
+            pissa_init = Some(prepared.tensors);
+            fresh_residual = Some(residual.clone());
+        }
+    }
     let mut memory = args.memory_report.map(|steps| {
         let json = is_root.then(|| args.out.join(memory_report::FILE_NAME));
         memory_report::MemoryReportRun::start(&base.ctx, steps, json)
     });
     let model = {
         let _tag = base.ctx.memory().scope(MemoryCategory::BaseWeights);
-        build_model(&base, lora_on.then_some(&meta), !lora_on)?
+        let built = build_model(&base, lora_on.then_some(&meta), !lora_on).and_then(|model| {
+            if let (Some(tensors), Some(residual)) = (pissa_init.take(), &residual_path) {
+                let init = LoraCheckpoint {
+                    tensors,
+                    metadata: None,
+                };
+                restore_checkpoint(&base, &model, &init, residual)
+                    .map_err(|e| unmet(format!("--lora-init pissa: {e}")))?;
+                // The adapter file that pairs with the new residual file is
+                // written at once, so an older adapter in the same place never
+                // meets a residual it was not trained on.
+                pollster::block_on(save_lora_checkpoint(
+                    &base.ctx,
+                    &adapter_path,
+                    &model.named_lora_params(),
+                    Some(&meta),
+                ))?;
+            }
+            Ok(model)
+        });
+        match built {
+            Ok(model) => model,
+            Err(e) => {
+                if let Some(path) = &fresh_residual {
+                    remove_residual(path);
+                }
+                return Err(e);
+            }
+        }
     };
     let q4_weights = q4_record(&base, &model);
     let q8_weights = q8_record(&base, &model);
@@ -2300,13 +2486,6 @@ async fn train(mut args: TrainArgs) -> Result<TrainSummary> {
     if let Some(m) = memory.as_mut() {
         m.after_load()?;
     }
-    let adapter_path = args.save_lora.clone().unwrap_or_else(|| {
-        args.out.join(if lora_on {
-            "lora_adapters.safetensors"
-        } else {
-            "trained_weights.safetensors"
-        })
-    });
     let saved_meta = saved_metadata(&meta, &args.train_modules);
     let state_path = state_path_for(&adapter_path);
 
@@ -2444,9 +2623,8 @@ async fn train(mut args: TrainArgs) -> Result<TrainSummary> {
 
     // Resume: adapter or trained base weights, optimizer moments, step counter.
     let mut start_step = 0usize;
-    if let Some(resume) = &args.resume {
-        let file = read_adapter(resume)?;
-        ensure_not_empty(&file, resume)?;
+    if let (Some(resume), Some(file)) = (&args.resume, &resume_file) {
+        ensure_not_empty(file, resume)?;
         check_resume_file(file.metadata.as_ref(), &args.train_modules)
             .map_err(|e| format!("{}: {e}", resume.display()))?;
         if let Some(saved) = file.metadata.as_ref().filter(|m| m.rank > 0) {
@@ -2473,7 +2651,7 @@ async fn train(mut args: TrainArgs) -> Result<TrainSummary> {
                 }
             }
         }
-        let n = restore_checkpoint(&base, &trainer.model, &file, resume)?;
+        let n = restore_checkpoint(&base, &trainer.model, file, resume)?;
         let resume_state = state_path_for(resume);
         if resume_state.is_file() {
             let ckpt = TrainingCheckpoint::load(&resume_state)?;
@@ -3409,6 +3587,7 @@ mod tests {
             alpha: 16.0,
             target_modules: vec!["q_proj".into()],
             trained_modules: None,
+            pissa_base: None,
         }
     }
 

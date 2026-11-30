@@ -168,6 +168,43 @@ lora`. `pretrain` has neither, and either flag with another
   rate, and the run takes the per-tensor AdamW step instead of the single
   flat dispatch.
 
+## PiSSA start: `--lora-init pissa`
+
+`--lora-init default` (the default) starts the adapter from a random `A` and a
+zero `B`. `--lora-init pissa` (PiSSA, Meng, Wang and Zhang, arXiv 2404.02948)
+starts `A` and `B` from the top `--lora-rank` singular components of each
+targeted weight and replaces the weight with what is left, so the model at
+step 0 is the base model and training moves the part of the weight that
+carries the most. It applies to `train` and `finetune` with `--train-modules
+lora`; `pretrain` has no such flag.
+
+- The SVD runs on the host in f64 (randomized subspace iteration with a fixed
+  seed, no GPU and no new dependency), one weight at a time, and `A` and `B`
+  carry the adapter scale so that the adapter output at step 0 is exactly
+  `U_r S_r V_r^T`. stderr shows `pissa:  N weights factored ...` when it is
+  done.
+- The residual weights (f32, only the targeted modules, under the
+  checkpoint's tensor names) are written next to the adapter as
+  `<adapter>.pissa_base.safetensors`, and the adapter file records that name
+  in its `pissa_base` metadata. `train`, `eval`, `generate`, `chat`, `serve`,
+  `merge` and `export-gguf` read that file in place of the checkpoint's own
+  tensors of those modules, so an adapter is always used with the weights it
+  was trained on. Keep the two files together. A model built with the default
+  f16 base weights holds the residual rounded to f16; `--f32-weights` keeps
+  it as it is.
+- `merge` and `export-gguf` write `W_res + alpha / rank * (A B)^T`; the merged
+  tensors of the targeted modules are f32. `export-adapter` refuses a PiSSA
+  adapter with exit code 2, since a PEFT adapter is added to the original
+  weights.
+- `--resume` of a PiSSA adapter needs `--lora-init pissa` and copies the
+  residual file next to the new adapter without a new SVD; the other
+  combination exits with 2.
+- Exit code 2: 4-bit or 8-bit base weights, a `--train-modules` other than
+  `lora`, `--task dpo` (its reference is the base with the adapter off),
+  `--world-size` above 1, a GPT-2 model, a target that reaches a `lm_head`
+  tied to the embeddings, a rank above the smaller side of a targeted weight,
+  or a weight that is not finite.
+
 ## Scripting: `--json` and exit codes
 
 `plan`, `finetune`, `train`, `eval`, `generate`, `chat`, `merge`,

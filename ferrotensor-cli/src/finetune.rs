@@ -169,6 +169,14 @@ pub fn run(args: FinetuneArgs, user_set: UserSet) -> Result<()> {
         train_args.lora_plus_ratio,
         train_args.train_modules.eq_ignore_ascii_case("lora"),
     )?;
+    crate::lora_variants::validate_init(
+        train_args.lora_init,
+        train_args.train_modules.eq_ignore_ascii_case("lora"),
+        train_args.model.q4_weights,
+        train_args.model.q8_weights,
+        train_args.data.task == crate::Task::Dpo,
+        train_args.world_size,
+    )?;
     let (precision, precision_source) = match (
         train_args.model.q4_weights,
         train_args.model.q8_weights,
