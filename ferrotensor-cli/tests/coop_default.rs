@@ -87,6 +87,7 @@ fn long_prompt() -> String {
 }
 
 #[test]
+#[ignore = "needs a GPU"]
 fn the_off_switch_and_the_override_are_reported() {
     let cache = common::TempDir::new("coop-policy");
     assert_eq!(coop_default(Some("0"), cache.path()), "off");
