@@ -738,13 +738,16 @@ fn read_moments(
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
-    use super::{moments_path, LoraMetadata, Q4Record, TrainingCheckpoint, TrainingState};
+    use super::{
+        load_lora_checkpoint, moments_path, LoraMetadata, Q4Record, TrainingCheckpoint,
+        TrainingState,
+    };
     use crate::scaler::GradScalerCheckpoint;
     use ferrotensor_autograd::{
         AdamWCheckpoint, MuonCheckpoint, OptimizerCheckpoint, OptimizerTensorState,
     };
     use std::collections::HashMap;
-    use std::path::PathBuf;
+    use std::path::{Path, PathBuf};
 
     #[test]
     fn resume_validation_rejects_task_mismatch() {

@@ -293,7 +293,7 @@ pub fn randomized_svd(
 
 /// Mixed into the hash of a module name, so the sketch of a weight is a
 /// fixed value that belongs to PiSSA alone.
-const SEED_SALT: u64 = 0x5049_5353_41;
+const SEED_SALT: u64 = 0x0050_4953_5341;
 
 /// The most weights factored at the same time, one thread each. Every one
 /// holds an f64 copy of its weight while it runs.
