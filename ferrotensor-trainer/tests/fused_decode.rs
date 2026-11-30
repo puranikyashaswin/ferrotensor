@@ -969,3 +969,81 @@ fn without_adapters_the_fused_group_gives_the_base_logits() {
         "the adapters must move the logits when they are on, moved by {moved}"
     );
 }
+
+/// The passes of a speculative decode: a prefill, a verify pass of several
+/// rows, a second verify pass that starts inside the rows the first one wrote
+/// (the guesses after the first wrong one were dropped, so the next pass
+/// begins earlier than the cache's end), and a single-row step. Returns the
+/// logits of each pass and the cache.
+fn verify_passes(
+    gpu: &Gpu,
+    model: &Lfm2Model,
+    folds: (bool, bool),
+    kv_f16: bool,
+) -> (Vec<Vec<f32>>, KVCache) {
+    model.set_decode_folds(folds.0, folds.1);
+    let seq = pattern_sequence();
+    let passes: [(usize, &[u32]); 4] = [
+        (0, &seq[..4]),
+        (4, &seq[4..9]),
+        (7, &seq[12..15]),
+        (10, &seq[15..16]),
+    ];
+    no_grad(|| {
+        let mut cache = if kv_f16 {
+            model.new_kv_cache_with(&gpu.engine, 16, KvCacheDtype::F16)
+        } else {
+            model.new_kv_cache(16)
+        };
+        assert!(cache.is_some(), "the tiny model is all attention");
+        let logits: Vec<Vec<f32>> = passes
+            .iter()
+            .map(|(pos, ids)| {
+                let out = model.forward(&gpu.engine, ids, *pos, cache.as_mut(), None);
+                host(gpu, &out)
+            })
+            .collect();
+        (logits, cache.expect("the cache was made above"))
+    })
+}
+
+/// A pass of several rows at a position above 0 writes the same cache rows
+/// with the fold of the keys and values as without it, including a pass that
+/// starts inside rows an earlier pass wrote, as speculative decoding does.
+#[test]
+#[ignore = "needs a GPU"]
+fn the_kv_fold_writes_the_rows_of_a_multi_row_verify_pass() {
+    for (kv_f16, lora) in [(false, false), (true, false), (false, true)] {
+        let tag = format!("fold_verify_{kv_f16}_{lora}");
+        let gpu = gpu();
+        let (_dir, model) = fused_model(
+            &gpu,
+            &tag,
+            &Setup {
+                kind: Kind::Llama,
+                f16_weights: false,
+                lora: if lora { ALL_LORA } else { &[] },
+                kv_f16,
+            },
+        );
+        let tol = if kv_f16 { TOL_F16_KV } else { TOL };
+        let (old, old_cache) = verify_passes(&gpu, &model, (true, false), kv_f16);
+        let (new, new_cache) = verify_passes(&gpu, &model, (true, true), kv_f16);
+        for (pass, (a, b)) in old.iter().zip(&new).enumerate() {
+            let diff = max_abs_diff(a, b);
+            assert!(diff <= tol, "{tag}: pass {pass}: logits differ by {diff}");
+        }
+        for (layer, (a, b)) in old_cache.layers.iter().zip(&new_cache.layers).enumerate() {
+            assert_eq!(
+                words(&gpu, &a.key),
+                words(&gpu, &b.key),
+                "{tag}: layer {layer} keys"
+            );
+            assert_eq!(
+                words(&gpu, &a.value),
+                words(&gpu, &b.value),
+                "{tag}: layer {layer} values"
+            );
+        }
+    }
+}
