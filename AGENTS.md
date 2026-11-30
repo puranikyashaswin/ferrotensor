@@ -432,6 +432,9 @@ warning.
 
 ## Working on the code
 
+- Agents branch from `develop` and open pull requests into `develop`. `main`
+  changes only by a release pull request from `develop`. No proof, measurement
+  or scratch branches go to the public repo.
 - GitHub CI is the reference build: `cargo fmt --all -- --check`,
   `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace`,
   docs and MSRV. Format with `cargo fmt --all` before every commit.
@@ -439,7 +442,7 @@ warning.
   need a GPU are `#[ignore]` and run in CI with `--ignored` on software Vulkan,
   on Metal (GitHub's Apple silicon runners) and on DX12 (WARP; there without
   the `ferrotensor-cli` tests, which take too long, and on pull requests only
-  the backend kernel and parity tests; the rest runs on `main`, weekly and by
+  the backend kernel and parity tests; the rest runs on `main` and `develop`, weekly and by
   `workflow_dispatch`).
   The family parity tests (`ferrotensor-trainer/tests/family_parity.rs`, one
   set per row of `scripts/gen_family_fixtures.py`) also read
