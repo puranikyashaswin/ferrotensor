@@ -129,8 +129,8 @@ pub enum MatmulPath {
     /// f16 weight with a multiple of 8 columns and a K that is a multiple of
     /// 4, or against an 8-bit weight (K a multiple of 4): the weight is read
     /// once and every row of `a` is accumulated against it. `Auto` takes it
-    /// for 2 to 15 rows unless `FERROTENSOR_MULTIROW=off` was set at engine
-    /// creation, see [`ComputeEngine::matmul`]; [`Previous`](Self::Previous)
+    /// for 2 to 15 rows only when `FERROTENSOR_MULTIROW=on` was set at engine
+    /// creation (it is off by default), see [`ComputeEngine::matmul`]; [`Previous`](Self::Previous)
     /// is the kernel it replaces.
     MultiRow {
         /// Output columns of a workgroup for an f32 or f16 weight: 16, 32 or
@@ -586,7 +586,7 @@ impl ComputeEngine {
     /// was set at engine creation and the grid is large enough, else always
     /// the single pass; see [`decode_matvec::auto_split`]), the multi-row
     /// matvec for 2 to 15 rows against such a weight when `FERROTENSOR_MULTIROW`
-    /// is not `off` (see `multirow::routes`), the small-M kernel when
+    /// is `on` (off by default; see `multirow::routes`), the small-M kernel when
     /// [`small_m::routes`] takes the shape and a tile fits the device, else
     /// [`matmul_previous`](Self::matmul_previous). Returns the small-M tile
     /// and split when that kernel ran.

@@ -5867,7 +5867,6 @@ fn multirow_matches_f64_for_8_bit_weights() {
     // only the f32 summation differs. The tolerance is 2e-4 + 1e-4 * |want|,
     // as for the single-row Q8 test: a wrong scale or index moves whole
     // blocks by far more.
-    let g = gpu();
     let shapes = MULTIROW_SHAPES
         .iter()
         .filter(|s| !s.4 && s.1.is_multiple_of(4))

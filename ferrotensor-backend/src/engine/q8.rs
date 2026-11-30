@@ -233,8 +233,8 @@ impl ComputeEngine {
     /// Records `out[M, N] = alpha * a[M, K] @ b[K, N] + beta * out` (`ep`)
     /// for a [`DType::Q8`](crate::DType::Q8) `b`: the decode matvec for one row of a K that
     /// is a multiple of 4, split over K when its grid is small, the
-    /// multi-row matvec for 2 to 15 rows of such a K unless
-    /// `FERROTENSOR_MULTIROW=off`, else the tile kernel. With `transposed_b`,
+    /// multi-row matvec for 2 to 15 rows of such a K only when
+    /// `FERROTENSOR_MULTIROW=on` (off by default), else the tile kernel. With `transposed_b`,
     /// `b` is the stored weight `W[N, K]` and the product is `a[M, K] @ W^T`:
     /// the tile kernel always.
     ///
