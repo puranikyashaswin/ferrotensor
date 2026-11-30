@@ -430,6 +430,32 @@ impl<'a> Lfm2ModelBuilder<'a> {
         Ok(self.wrap(UnifiedTensor::new(&self.ctx, &data, &shape)))
     }
 
+    /// The head of a tied model as a layer over the f16 embedding table
+    /// `embed`, or `None` when the head needs a copy of its own: the weights
+    /// are not frozen f16, the 8-bit or 4-bit setting takes the head, or a
+    /// LoRA adapter is on it. Such a head is made from the host copy of the
+    /// table, which holds the same f16 values, so both give the same logits.
+    fn tied_head(&self, embed: &Tensor, table: Option<&(Vec<f32>, Vec<usize>)>) -> Option<Linear> {
+        let [vocab, hidden] = table?.1[..] else {
+            return None;
+        };
+        let taken_by_q4 = self.q4_for("lm_head.weight", &[hidden, vocab]).is_some();
+        let has_lora = self.lora_config.as_ref().is_some_and(|cfg| {
+            cfg.target_modules
+                .iter()
+                .any(|m| "lm_head".contains(m.as_str()))
+        });
+        if self.trainable_base
+            || self.linear_dtype() != DType::FP16
+            || self.q8_for(&[hidden, vocab])
+            || taken_by_q4
+            || has_lora
+        {
+            return None;
+        }
+        Linear::tied(embed)
+    }
+
     /// Load a PyTorch `[out, in]` weight transposed to `[in, out]`.
     fn load_linear_weight_tensor(&self, prefix: &str) -> Result<Tensor> {
         let name = format!("{prefix}.weight");
@@ -908,6 +934,10 @@ impl<'a> Lfm2ModelBuilder<'a> {
 
         let lm_head = if self.has("lm_head.weight")? {
             self.build_linear("lm_head", "lm_head", 0)?
+        } else if let Some(head) = self.tied_head(&embed_tokens, embed_table.as_ref()) {
+            // Tied embeddings with a frozen f16 table: the head reads the
+            // table as it is stored, so there is no second copy on the GPU.
+            head
         } else {
             // Tied embeddings: the head is embed_tokens^T, `[hidden, vocab]`,
             // made from the table already in memory.
