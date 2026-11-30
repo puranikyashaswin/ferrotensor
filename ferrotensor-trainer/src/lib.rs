@@ -446,7 +446,7 @@ impl Trainer {
         if !self.head_on_supervised_rows {
             return None;
         }
-        let vocab = *self.model.lm_head.weight.data.shape.last()?;
+        let vocab = self.model.lm_head.out_features();
         HeadRows::select(targets, masks, sequences, vocab)
     }
 
@@ -476,7 +476,7 @@ impl Trainer {
         positions: usize,
     ) -> Result<HeadOut, TrainError> {
         let rows = head.map_or(positions, |h| h.positions.len());
-        let vocab = self.model.lm_head.weight.data.shape.last().copied();
+        let vocab = Some(self.model.lm_head.out_features());
         let head_rows = head.map(|h| h.positions.as_slice());
         let chunk_rows = vocab
             .filter(|_| self.model.supports_head_input())
@@ -554,7 +554,7 @@ impl Trainer {
             // loss node below carries the hidden states' gradient.
             (HeadOut::Hidden { hidden, chunk_rows }, labels) => {
                 let head = &self.model.lm_head;
-                let vocab = head.weight.data.shape.last().copied().unwrap_or(0);
+                let vocab = head.out_features();
                 let width = hidden.data.shape.last().copied().unwrap_or(1).max(1);
                 let rows = hidden.data.shape.iter().product::<usize>() / width;
                 // A spec that does not fit the rows is an error. After
@@ -609,7 +609,9 @@ impl Trainer {
             // previous backward pass keeps the host one micro-batch ahead
             // (this forward is already submitted and keeps the GPU busy).
             if let Some(mark) = self.backward_mark.take() {
-                self.ctx.wait_for_submission(mark);
+                self.ctx
+                    .try_wait_for_submission(mark)
+                    .map_err(|e| TrainError(e.to_string()))?;
             }
             let _tag = self.ctx.memory().scope(MemoryCategory::BackwardScratch);
             loss.backward(&self.engine);

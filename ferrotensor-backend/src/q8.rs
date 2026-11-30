@@ -211,6 +211,118 @@ pub fn quantize(data: &[f32], k: usize, n: usize) -> Result<Vec<u32>, Q8Error> {
     Ok(words)
 }
 
+/// Source elements one piece of [`quantize_rows`] work covers: enough to
+/// hide the cost of handing it to a thread, small enough to stay in cache.
+const CHUNK_ELEMENTS: usize = 1 << 16;
+
+/// Quantise a PyTorch `[out, in]` weight, held row-major in `data` as `rows`
+/// (outputs) x `cols` (inputs), to the format in the [module docs](self) for
+/// the logical `[cols, rows]` weight. The result equals
+/// `quantize(&transpose(data), cols, rows)` word for word.
+///
+/// Storage order is the order of `data`, so each source row is read once, in
+/// order, for its block maxima and its codes together, and rows are split
+/// across the cores. [`quantize`] on the transpose writes every code to a
+/// different page, which on a 4096-wide layer takes minutes per weight.
+///
+/// Fails like [`quantize`]. With several bad values the error names the first
+/// non-finite one in `data` order (not in logical row-major order), else the
+/// first block whose scale does not fit in f16.
+pub fn quantize_rows(data: &[f32], rows: usize, cols: usize) -> Result<Vec<u32>, Q8Error> {
+    let kp = padded_k(cols);
+    stored_elements(cols, rows);
+    assert_eq!(
+        data.len(),
+        rows * cols,
+        "q8::quantize_rows: data is not {rows} x {cols}"
+    );
+    let mut words = vec![0u32; packed_words(cols, rows)];
+    if rows == 0 || cols == 0 {
+        return Ok(words);
+    }
+    let per_row = kp / BLOCK;
+    let scale_base = code_words(cols, rows);
+    // The scale words are shared by neighbouring rows when a row has an odd
+    // number of blocks, so the threads keep the scales apart and one pass
+    // packs them afterwards.
+    let mut scale_bits = vec![0u16; per_row * rows];
+    let rows_per_chunk = (CHUNK_ELEMENTS / cols).max(1);
+    let items: Vec<_> = data
+        .chunks(rows_per_chunk * cols)
+        .zip(words[..scale_base].chunks_mut(rows_per_chunk * kp / 4))
+        .zip(scale_bits.chunks_mut(rows_per_chunk * per_row))
+        .enumerate()
+        .map(|(i, ((src, codes), scales))| (i * rows_per_chunk, src, codes, scales))
+        .collect();
+    let results = crate::par::map(items, |(first_row, src, codes, scales)| {
+        quantize_chunk(src, cols, first_row, codes, scales)
+    });
+    let mut first_other = None;
+    for result in results {
+        match result {
+            Ok(()) => {}
+            Err(e @ Q8Error::NonFinite { .. }) => return Err(e),
+            Err(e) => first_other = first_other.or(Some(e)),
+        }
+    }
+    if let Some(e) = first_other {
+        return Err(e);
+    }
+    for (b, &bits) in scale_bits.iter().enumerate() {
+        words[scale_base + b / 2] |= u32::from(bits) << (16 * (b % 2));
+    }
+    Ok(words)
+}
+
+/// The codes and scale bits of the source rows `src` (`cols` inputs each,
+/// the first being row `first_row` of the weight) for [`quantize_rows`]:
+/// `codes` is the `kp / 4` words of each row, `scales` the f16 bits of its
+/// blocks.
+fn quantize_chunk(
+    src: &[f32],
+    cols: usize,
+    first_row: usize,
+    codes: &mut [u32],
+    scales: &mut [u16],
+) -> Result<(), Q8Error> {
+    if let Some(i) = src.iter().position(|v| !v.is_finite()) {
+        return Err(Q8Error::NonFinite {
+            row: i % cols,
+            col: first_row + i / cols,
+            value: src[i],
+        });
+    }
+    let per_row = padded_k(cols) / BLOCK;
+    let words_per_row = padded_k(cols) / 4;
+    for (r, ((row, row_codes), row_scales)) in src
+        .chunks_exact(cols)
+        .zip(codes.chunks_exact_mut(words_per_row))
+        .zip(scales.chunks_exact_mut(per_row))
+        .enumerate()
+    {
+        let (blocks_codes, _) = row_codes.as_chunks_mut::<{ BLOCK / 4 }>();
+        for (blk, (values, (block_codes, scale_bits))) in row
+            .chunks(BLOCK)
+            .zip(blocks_codes.iter_mut().zip(row_scales))
+            .enumerate()
+        {
+            let amax = values.iter().fold(0.0f32, |m, v| m.max(v.abs()));
+            let scale = block_scale((first_row + r) * per_row + blk, amax)?;
+            *scale_bits = scale.to_bits();
+            let scale = scale.to_f32();
+            // The padding after the last input of a row keeps code 0.
+            let mut bytes = [0u8; BLOCK];
+            for (byte, &v) in bytes.iter_mut().zip(values) {
+                *byte = (code(v, scale) & 0xff) as u8;
+            }
+            for (word, quad) in block_codes.iter_mut().zip(bytes.as_chunks::<4>().0) {
+                *word = u32::from_le_bytes(*quad);
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Decode the output of [`quantize`] back to row-major `[k, n]` f32.
 pub fn dequantize(words: &[u32], k: usize, n: usize) -> Vec<f32> {
     stored_elements(k, n);
@@ -620,5 +732,64 @@ mod tests {
             assert_eq!(byte_at(&words, i) as i8, code, "{v} at {i}");
         }
         assert_eq!(dequantize(&words, 32, 1)[1], 3.0);
+    }
+
+    /// The `[cols, rows]` transpose of row-major `rows` x `cols` `data`: the
+    /// reference the weight loader used to build before [`quantize_rows`].
+    fn transpose(data: &[f32], rows: usize, cols: usize) -> Vec<f32> {
+        let mut out = vec![0.0; data.len()];
+        for r in 0..rows {
+            for c in 0..cols {
+                out[c * rows + r] = data[r * cols + c];
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn quantize_rows_matches_quantize_of_the_transpose() {
+        // 7 x 33 has a one-element tail block and 3 blocks per row of 64
+        // (odd, so rows share scale words); 64 x 4096 spans four threads'
+        // chunks; 1000 x 96 has 3 blocks per row across two chunks;
+        // 5 x 1 and 1 x 5000 are the thin cases.
+        for (seed, &(rows, cols)) in [(7, 33), (64, 4096), (1000, 96), (5, 1), (1, 5000), (3, 64)]
+            .iter()
+            .enumerate()
+        {
+            let seed = 900 + seed as u64;
+            // Gaussian values with a few large outliers, so block scales differ.
+            let mut data = gaussian_vec(rows * cols, seed);
+            for i in (0..data.len()).step_by(97) {
+                data[i] *= 40.0;
+            }
+            let want = quantize(&transpose(&data, rows, cols), cols, rows).unwrap();
+            let got = quantize_rows(&data, rows, cols).unwrap();
+            assert_eq!(got, want, "{rows} x {cols}");
+            assert_eq!(got.len(), packed_words(cols, rows));
+        }
+    }
+
+    #[test]
+    fn quantize_rows_of_an_empty_weight_is_four_zero_words() {
+        assert_eq!(quantize_rows(&[], 0, 5).unwrap(), vec![0; 4]);
+        assert_eq!(quantize_rows(&[], 5, 0).unwrap(), vec![0; 4]);
+    }
+
+    #[test]
+    fn quantize_rows_refuses_what_quantize_refuses() {
+        // Row 1 (output) input 2 is NaN: the logical element is [2, 1].
+        let mut data = vec![0.5f32; 3 * 40];
+        data[40 + 2] = f32::NAN;
+        let err = quantize_rows(&data, 3, 40).unwrap_err();
+        assert!(
+            matches!(err, Q8Error::NonFinite { row: 2, col: 1, value } if value.is_nan()),
+            "{err:?}"
+        );
+        // A value beyond 127 * 65504 names the same block as `quantize`.
+        let mut data = vec![1.0f32; 3 * 40];
+        data[2 * 40 + 35] = 1e30;
+        let want = quantize(&transpose(&data, 3, 40), 40, 3).unwrap_err();
+        assert_eq!(quantize_rows(&data, 3, 40).unwrap_err(), want);
+        assert!(matches!(want, Q8Error::OutOfF16Range { block: 5, .. }));
     }
 }

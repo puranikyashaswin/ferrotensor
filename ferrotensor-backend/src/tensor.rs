@@ -14,8 +14,9 @@ use std::time::Instant;
 use wgpu::{util::DeviceExt, Buffer};
 
 /// Why a readback ([`UnifiedTensor::to_vec`], [`UnifiedTensor::read_many`])
-/// returned no values: wgpu could not map the staging buffer, which happens
-/// when the GPU device was lost.
+/// or another wait for the GPU returned no result: wgpu could not map the
+/// staging buffer, which happens when the GPU device was lost, or the GPU did
+/// not finish within the wait limit.
 #[derive(Debug, Clone)]
 #[non_exhaustive]
 pub enum ReadbackError {
@@ -23,6 +24,14 @@ pub enum ReadbackError {
     Map(wgpu::BufferAsyncError),
     /// The mapped range of the staging buffer could not be read.
     Range(wgpu::MapRangeError),
+    /// The GPU had not finished the work after `waited`, the limit set by
+    /// [`GPU_TIMEOUT_ENV`](crate::GPU_TIMEOUT_ENV). Its driver may be stuck.
+    Stalled {
+        /// How long the wait lasted.
+        waited: std::time::Duration,
+    },
+    /// Polling the device failed.
+    Poll(Arc<wgpu::PollError>),
 }
 
 impl fmt::Display for ReadbackError {
@@ -30,6 +39,14 @@ impl fmt::Display for ReadbackError {
         match self {
             Self::Map(e) => write!(f, "GPU readback failed to map its staging buffer: {e}"),
             Self::Range(e) => write!(f, "GPU readback failed to read its staging buffer: {e}"),
+            Self::Stalled { waited } => write!(
+                f,
+                "the GPU did not finish its work within {waited:?}; the driver may be stuck. \
+                 Check it (nvidia-smi, dmesg), or raise the limit with {} \
+                 (seconds; 0 waits without a limit)",
+                crate::GPU_TIMEOUT_ENV
+            ),
+            Self::Poll(e) => write!(f, "polling the GPU device failed: {e}"),
         }
     }
 }
@@ -39,6 +56,8 @@ impl std::error::Error for ReadbackError {
         match self {
             Self::Map(e) => Some(e),
             Self::Range(e) => Some(e),
+            Self::Stalled { .. } => None,
+            Self::Poll(e) => Some(e.as_ref()),
         }
     }
 }
@@ -403,6 +422,61 @@ impl UnifiedTensor {
         ))
     }
 
+    /// Quantises the PyTorch `[out, in]` weight `data`, row-major as `rows`
+    /// x `cols`, to the 4-bit format of [`crate::q4`] as a [`DType::Q4`]
+    /// tensor of logical shape `[cols, rows]`: the tensor
+    /// [`from_f32_as_q4`](Self::from_f32_as_q4) builds from the transpose of
+    /// `data`, without making that transpose (see
+    /// [`q4::quantize_rows`](crate::q4::quantize_rows)).
+    ///
+    /// # Errors
+    ///
+    /// As for [`from_f32_as_q4`](Self::from_f32_as_q4).
+    pub fn from_f32_transposed_as_q4(
+        context: &WgpuContext,
+        data: &[f32],
+        rows: usize,
+        cols: usize,
+        group: Q4Group,
+    ) -> Result<Self, Q4Error> {
+        let words = crate::q4::quantize_rows(data, rows, cols, group)?;
+        let tensor = Self::from_bytes_with_dtype(
+            context,
+            bytemuck::cast_slice(&words),
+            &[cols, rows],
+            DType::Q4,
+        );
+        Ok(Self {
+            q4_group: Some(group),
+            ..tensor
+        })
+    }
+
+    /// Quantises the PyTorch `[out, in]` weight `data`, row-major as `rows`
+    /// x `cols`, to the 8-bit format of [`crate::q8`] as a [`DType::Q8`]
+    /// tensor of logical shape `[cols, rows]`: the tensor
+    /// [`from_f32_as_q8`](Self::from_f32_as_q8) builds from the transpose of
+    /// `data`, without making that transpose (see
+    /// [`q8::quantize_rows`](crate::q8::quantize_rows)).
+    ///
+    /// # Errors
+    ///
+    /// As for [`from_f32_as_q8`](Self::from_f32_as_q8).
+    pub fn from_f32_transposed_as_q8(
+        context: &WgpuContext,
+        data: &[f32],
+        rows: usize,
+        cols: usize,
+    ) -> Result<Self, Q8Error> {
+        let words = crate::q8::quantize_rows(data, rows, cols)?;
+        Ok(Self::from_bytes_with_dtype(
+            context,
+            bytemuck::cast_slice(&words),
+            &[cols, rows],
+            DType::Q8,
+        ))
+    }
+
     /// Create an empty FP16 tensor. No code in this workspace calls it.
     pub fn empty_fp16(context: &WgpuContext, shape: &[usize]) -> Self {
         Self::empty_with_dtype(context, shape, DType::FP16)
@@ -592,8 +666,9 @@ impl UnifiedTensor {
     ///
     /// # Panics
     /// If `data.len() != rows * cols`, or if `dtype` is [`DType::Q4`] or
-    /// [`DType::Q8`] (build those with [`from_f32_as_q4`](Self::from_f32_as_q4)
-    /// and [`from_f32_as_q8`](Self::from_f32_as_q8)).
+    /// [`DType::Q8`] (build those with
+    /// [`from_f32_transposed_as_q4`](Self::from_f32_transposed_as_q4) and
+    /// [`from_f32_transposed_as_q8`](Self::from_f32_transposed_as_q8)).
     pub fn from_f32_transposed(
         context: &WgpuContext,
         data: &[f32],
@@ -609,7 +684,7 @@ impl UnifiedTensor {
         );
         assert!(
             dtype != DType::Q4 && dtype != DType::Q8,
-            "from_f32_transposed: DType::Q4 and DType::Q8 are not supported; use UnifiedTensor::from_f32_as_q4 or from_f32_as_q8"
+            "from_f32_transposed: DType::Q4 and DType::Q8 are not supported; use UnifiedTensor::from_f32_transposed_as_q4 or from_f32_transposed_as_q8"
         );
         let len = upload_len(data.len(), dtype);
         Self::from_fill(context, len, &[cols, rows], dtype, |out| {
@@ -733,13 +808,14 @@ fn widen_f16_words(words: &[f32], len: usize) -> Vec<f32> {
 /// polling the device until wgpu reports the mapping.
 ///
 /// # Errors
-/// [`ReadbackError`] when the mapping or the mapped range fails.
+/// [`ReadbackError`] when the mapping or the mapped range fails, or the GPU
+/// does not finish within the wait limit.
 fn map_for_read(
     context: &WgpuContext,
     slice: &wgpu::BufferSlice<'_>,
 ) -> Result<wgpu::BufferView, ReadbackError> {
     let state = request_map(slice);
-    context.poll_until(|| state.load(Ordering::Acquire) != 0);
+    context.poll_until(|| state.load(Ordering::Acquire) != 0)?;
     if state.load(Ordering::Acquire) == MAP_FAILED {
         return Err(ReadbackError::Map(wgpu::BufferAsyncError));
     }
@@ -792,7 +868,7 @@ impl PendingReadback {
         // Not `poll_until`: work recorded after the copy may still be
         // running, and `poll_until` would mark it finished for the memory
         // tracker and let the pool free buffers it still reads.
-        context.poll_until_done(|| self.state.load(Ordering::Acquire) != 0);
+        context.poll_until_done(|| self.state.load(Ordering::Acquire) != 0)?;
         if self.state.load(Ordering::Acquire) == MAP_FAILED {
             return Err(ReadbackError::Map(wgpu::BufferAsyncError));
         }
