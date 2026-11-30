@@ -191,13 +191,16 @@ const EMPTY_STATS: StepStats = StepStats {
     lr: None,
 };
 
-/// The error for a model with 8-bit base weights: their matmul has no
-/// backward pass, so a gradient cannot flow through them to the adapters.
-pub(crate) fn refuse_q8_base(model: &Lfm2Model) -> Result<(), TrainError> {
-    if model.has_q8_weights() {
+/// The error for an 8-bit weight among the parameters to train. A frozen
+/// 8-bit base weight lets the gradient through to the adapters, but has no
+/// gradient of its own, so a trainable base cannot be stored at 8 bits.
+pub(crate) fn refuse_q8_trainable<'a>(
+    params: impl IntoIterator<Item = &'a Tensor>,
+) -> Result<(), TrainError> {
+    if params.into_iter().any(|p| p.data.dtype == DType::Q8) {
         return Err(TrainError(
-            "this model stores its base weights at 8 bits, which have no backward pass: \
-             train on f16, f32 or 4-bit base weights"
+            "an 8-bit weight is among the parameters to train: 8-bit base weights are \
+             frozen, so train LoRA adapters on them, or load the base weights without 8-bit storage"
                 .into(),
         ));
     }
@@ -387,7 +390,7 @@ impl Trainer {
         loss_mask: Option<&[u8]>,
         train_params: &[Tensor],
     ) -> Result<(), TrainError> {
-        refuse_q8_base(&self.model)?;
+        refuse_q8_trainable(train_params)?;
         let len = input_ids.len().min(target_ids.len());
         let padded_len = padded_length(len, 1, self.length_bucket);
         let mut inputs = input_ids[..len].to_vec();

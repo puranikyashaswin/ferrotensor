@@ -342,7 +342,6 @@ pub(crate) async fn classify_train(args: ClassifyTrainArgs) -> Result<()> {
         None => None,
     };
 
-    super::refuse_q8_training(&args.model)?;
     let mut base = load_base(&args.model, KernelTiming::Off).await?;
     let taps = args
         .taps

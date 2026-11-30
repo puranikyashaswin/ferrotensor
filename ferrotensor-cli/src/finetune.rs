@@ -152,7 +152,6 @@ pub fn run(args: FinetuneArgs, user_set: UserSet) -> Result<()> {
         budget,
         force,
     } = args;
-    super::refuse_q8_training(&train_args.model)?;
     if train_args.data.task == crate::Task::Dpo {
         return Err(unmet(
             "finetune does not plan --task dpo yet: its memory estimate is fitted to SFT \
@@ -170,12 +169,16 @@ pub fn run(args: FinetuneArgs, user_set: UserSet) -> Result<()> {
         train_args.lora_plus_ratio,
         train_args.train_modules.eq_ignore_ascii_case("lora"),
     )?;
-    let (precision, precision_source) =
-        match (train_args.model.q4_weights, train_args.model.f32_weights) {
-            (true, _) => (Precision::Q4, "user"),
-            (_, true) => (Precision::F32, "user"),
-            _ => (Precision::F16, "default"),
-        };
+    let (precision, precision_source) = match (
+        train_args.model.q4_weights,
+        train_args.model.q8_weights,
+        train_args.model.f32_weights,
+    ) {
+        (true, _, _) => (Precision::Q4, "user"),
+        (_, true, _) => (Precision::Q8, "user"),
+        (_, _, true) => (Precision::F32, "user"),
+        _ => (Precision::F16, "default"),
+    };
     // Training pads each micro-batch to its longest sequence, so the memory
     // follows the data, not --seq-len. A dataset that cannot be read here is
     // reported by `train` below; the plan then assumes full-length rows.
@@ -412,6 +415,7 @@ mod tests {
                 out_dir: "runs/a".into(),
                 adapter: Some("runs/a/lora_adapters.safetensors".into()),
                 q4_weights: None,
+                q8_weights: None,
                 f16_tensors: None,
                 loss_scaler: None,
                 autotune: None,

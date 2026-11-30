@@ -90,6 +90,8 @@ pub enum Precision {
     F32,
     /// 4-bit decoder weights, f16 lm_head (`--q4-weights`, experimental).
     Q4,
+    /// 8-bit decoder weights and lm_head, f16 embedding table (`--q8-weights`).
+    Q8,
 }
 
 impl Precision {
@@ -99,6 +101,7 @@ impl Precision {
             Self::F16 => "f16",
             Self::F32 => "f32",
             Self::Q4 => "q4",
+            Self::Q8 => "q8",
         }
     }
 
@@ -108,6 +111,8 @@ impl Precision {
             Self::F32 => 4.0,
             // 4 bits plus an f16 scale and bias per group of 64.
             Self::Q4 => 4.5 / 8.0,
+            // One int8 code per weight plus an f16 scale per block of 32.
+            Self::Q8 => 1.0 + 2.0 / 32.0,
         }
     }
 
@@ -115,13 +120,19 @@ impl Precision {
         match self {
             Self::F16 | Self::Q4 => 2.0,
             Self::F32 => 4.0,
+            // `--q8-weights` stores lm_head at 8 bits too.
+            Self::Q8 => 1.0 + 2.0 / 32.0,
         }
     }
 
     /// The frozen embedding table is stored at the same type as `lm_head`,
-    /// since a LoRA run looks it up from a host copy only.
+    /// since a LoRA run looks it up from a host copy only; with 8-bit
+    /// weights `lm_head` is 8-bit and the table stays f16.
     fn embedding_bytes_per_weight(self) -> f64 {
-        self.lm_head_bytes_per_weight()
+        match self {
+            Self::Q8 => 2.0,
+            Self::F16 | Self::F32 | Self::Q4 => self.lm_head_bytes_per_weight(),
+        }
     }
 
     fn train_flag(self) -> &'static str {
@@ -129,6 +140,7 @@ impl Precision {
             Self::F16 => "",
             Self::F32 => " --f32-weights",
             Self::Q4 => " --q4-weights",
+            Self::Q8 => " --q8-weights",
         }
     }
 }
@@ -919,6 +931,21 @@ fn plan_model(
         );
     }
     if !plan.fits && precision == Precision::F16 {
+        let q8 = choose_for(
+            &shape,
+            budget_mib,
+            Precision::Q8,
+            lora_rank,
+            pinned,
+            lengths,
+        );
+        if q8.fits {
+            notes.push(format!(
+                "with --weights q8 (the estimate is not calibrated for 8-bit weights) this fits: {}, {} MiB",
+                describe(&q8.config),
+                q8.estimate.peak_mib
+            ));
+        }
         let q4 = choose_for(
             &shape,
             budget_mib,
@@ -1728,5 +1755,32 @@ mod tests {
             "ferrotensor train --model models/m --data train.jsonl --batch-size 2 \
              --grad-accum 4 --seq-len 256 --lora-rank 8 --checkpoint-blocks --q4-weights"
         );
+        c.precision = Precision::Q8;
+        assert_eq!(
+            train_command("models/m", &c),
+            "ferrotensor train --model models/m --data train.jsonl --batch-size 2 \
+             --grad-accum 4 --seq-len 256 --lora-rank 8 --checkpoint-blocks --q8-weights"
+        );
+    }
+
+    #[test]
+    fn eight_bit_weights_take_a_code_byte_and_a_scale_per_block_of_32() {
+        // SmolLM2-360M: the decoder blocks and lm_head hold one byte per
+        // weight plus an f16 scale per 32 weights (1.0625 bytes); the
+        // frozen embedding table stays f16 (2 bytes).
+        let shape = smollm2("SmolLM2-360M");
+        let table_weights = 49_152.0 * 960.0;
+        let mut c = config(1, Checkpointing::Off);
+        c.precision = Precision::Q8;
+        let by_hand =
+            (shape.decoder_weights() as f64 * 1.0625 + table_weights * (2.0 + 1.0625)) / MIB;
+        assert_eq!(
+            estimate_peak_mib(&shape, &c).weights_mib,
+            by_hand.ceil() as u64
+        );
+        let q8 = estimate_peak_mib(&shape, &c).weights_mib;
+        c.precision = Precision::F16;
+        assert!(q8 < estimate_peak_mib(&shape, &c).weights_mib);
+        assert_eq!(Precision::Q8.as_str(), "q8");
     }
 }

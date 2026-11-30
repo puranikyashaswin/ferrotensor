@@ -100,7 +100,7 @@ is `null`. On an error stdout carries `{"error": "<message>"}` instead.
 |---|---|
 | `plan` | `adapter`, `backend`, `device_type`, `budget_mib`, `budget_source`, `model`, `parameters`, `chosen`, `estimated_peak_mib`, `margin`, `fits`, `train_command`, `notes`; without `--model` the per-model keys are in a `models` array |
 | `finetune` | `chosen` (`batch_size`, `seq_len`, `rank`, `precision`, `checkpoint_blocks`), `grad_accum`, `budget_mib`, `estimated_peak_mib`, `fits`, then every `train` key |
-| `train` | `steps`, `first_loss`, `final_loss`, `eval_loss_before`, `eval_loss_after` (null without `--eval-data`), `measured_peak_mib`, `seconds`, `out_dir`, `adapter` (null on ranks above 0, which save nothing), and with `--q4-weights` only, `q4_weights` (`modules`, `skip`, `group`, `tensors`: the 4-bit selection and how many tensors it stored at 4 bits), and with `FERROTENSOR_EXPERIMENTAL=1` on a GPU with f16 cooperative matrices only, `loss_scaler` (`scale`, `skipped_steps`, `f16_overflows`: the dynamic loss scale at the end, the optimizer steps it skipped on overflow, and the matmul workgroups that clamped an input past the f16 range), and with `FERROTENSOR_AUTOTUNE` on in that setting only, `autotune` (`mode`, `seconds` spent on trials, `shapes_tuned`, `shapes_cached`, `shapes_open`, `budget_exhausted`, `cache_file`), and with `--task dpo` only, `rewards_chosen` and `rewards_rejected` (`dpo_beta` times the log-ratio of the policy to the reference, the mean over the pairs of the last logged window), `reward_accuracy` (the share of those pairs whose chosen reward is above the rejected one) and `dpo_beta`; `first_loss`, `final_loss` and the eval losses are then DPO losses |
+| `train` | `steps`, `first_loss`, `final_loss`, `eval_loss_before`, `eval_loss_after` (null without `--eval-data`), `measured_peak_mib`, `seconds`, `out_dir`, `adapter` (null on ranks above 0, which save nothing), and with `--q4-weights` only, `q4_weights` (`modules`, `skip`, `group`, `tensors`: the 4-bit selection and how many tensors it stored at 4 bits), and with `--q8-weights` only, `q8_weights` (`tensors`: how many tensors it stored at 8 bits), and with `FERROTENSOR_EXPERIMENTAL=1` on a GPU with f16 cooperative matrices only, `loss_scaler` (`scale`, `skipped_steps`, `f16_overflows`: the dynamic loss scale at the end, the optimizer steps it skipped on overflow, and the matmul workgroups that clamped an input past the f16 range), and with `FERROTENSOR_AUTOTUNE` on in that setting only, `autotune` (`mode`, `seconds` spent on trials, `shapes_tuned`, `shapes_cached`, `shapes_open`, `budget_exhausted`, `cache_file`), and with `--task dpo` only, `rewards_chosen` and `rewards_rejected` (`dpo_beta` times the log-ratio of the policy to the reference, the mean over the pairs of the last logged window), `reward_accuracy` (the share of those pairs whose chosen reward is above the rejected one) and `dpo_beta`; `first_loss`, `final_loss` and the eval losses are then DPO losses |
 | `eval` | `examples`, `tokens`, `loss`, `perplexity`, `seconds`; with `--task dpo`, `examples` counts pairs, `loss` is the DPO loss, `perplexity` is absent, and `rewards_chosen`, `rewards_rejected`, `reward_accuracy` and `dpo_beta` are the means over the whole file |
 | `generate` | `text`, `prompt_tokens`, `new_tokens`, `tokens_per_second` (decode speed: tokens picked after the first per second of decode time, prompt time left out; null when none were), `prefill_seconds` (time to run the prompt), `kv_cache`, `draft_tokens_proposed` and `draft_tokens_accepted` (guessed tokens that went into a pass with `--speculate`, and the ones that were the model's own pick; both 0 without it), and with `--profile` only, `profile` (`kernel_timing`, `prefill` and `decode`: see [GPU time by kernel](#gpu-time-by-kernel---profile)) |
 | `chat` | one object per reply, each on its own line: `reply`, `prompt_tokens` (the whole conversation), `cached_tokens` (prompt tokens taken from the KV cache of earlier turns, not run again), `new_tokens`, `tokens_per_second`, `prefill_seconds`, `draft_tokens_proposed` and `draft_tokens_accepted` (as for `generate`; with the kept cache the prefill runs only the uncached tokens) |
@@ -167,8 +167,8 @@ two sequences per pair or the reference pass yet; use `train`), with
 `--dpo-beta` that is not a positive number, with a `.txt` or `.bin` file, with
 a record that lacks `prompt`, `chosen` or `rejected`, or with no usable pair;
 a `--q4-modules` / `--q4-skip` selection that matches no
-weight; `--q8-weights` on `finetune`, `train` or `classify-train`, or with a file of
-trained base weights; a dataset with no usable examples; no GPU adapter;
+weight; `--q8-weights` with a file of trained base weights or with `--task dpo`;
+a dataset with no usable examples; no GPU adapter;
 `plan` or `finetune` finding no configuration that fits; `train` or
 `finetune` with a `--lora-plus-ratio` that is not finite and above 0, with
 `--rslora` or `--lora-plus-ratio` and a `--train-modules` other than `lora`,
@@ -320,22 +320,30 @@ Use it only when nothing else fits. `--q4-modules KEYS`, `--q4-skip KEYS`
 weight matrix on the host, without a GPU. See
 [ferrotensor-cli/README.md](ferrotensor-cli/README.md#finding-where-the-4-bit-loss-comes-from).
 
-## 8-bit weights (experimental, inference only)
+## 8-bit weights (experimental)
 
 `--q8-weights` stores every frozen linear weight, `lm_head` included (a tied
 head is made from the embedding table), as symmetric int8 codes with one f16
 scale per 32 weights along the input dimension, about 8.5 bits per weight. The
 embedding table stays f16, and norms and LoRA adapters stay f32. It changes the
 model's outputs, since the product runs on the decoded weights. It works on
-`eval`, `generate`, `chat` and `classify-predict`, with or without `--lora`.
-It conflicts with `--f32-weights` and `--q4-weights`, and the commands that
-train (`finetune`, `train`, `classify-train`) refuse it with exit
-code 2, because 8-bit weights have no backward pass. A checkpoint that is
+`eval`, `generate`, `chat` and `classify-predict`, with or without `--lora`, and
+LoRA adapters train on it with `train`, `finetune` and `classify-train`: the
+forward pass reads the codes, the backward pass reads the same tensor
+transposed for the input gradient, and the base weights get no gradient.
+A file of trained base weights and `--task dpo` are refused with exit code 2;
+training the base weights themselves (`--train-modules` other than `lora`) is
+an error from the model builder, with exit code 1.
+It conflicts with `--f32-weights` and `--q4-weights`. A checkpoint that is
 already quantised is rejected, as with `--q4-weights`. One row of the input
 (decoding one token) runs on a matvec that reads four codes per `u32`; other
-shapes, and a device that refuses that shader, run on a tile kernel with the
-same decoding. No JSON key is added. No GPU run has measured the loss or the
-speed of 8-bit weights yet.
+shapes, every backward product and a device that refuses that shader run on a
+tile kernel with the same decoding. `train --json` adds `q8_weights`
+(`tensors`, how many tensors it stored at 8 bits) when the flag is set.
+`plan --weights q8` and `finetune --q8-weights` count a decoder or `lm_head`
+weight at 1.0625 bytes; that estimate is not fitted to a measured peak. No GPU
+run has measured the loss after training, the peak memory or the speed of 8-bit
+weights yet.
 
 ## Cooperative-matrix matmuls (experimental)
 

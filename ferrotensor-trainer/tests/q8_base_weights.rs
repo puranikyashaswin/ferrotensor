@@ -12,6 +12,10 @@
 //! The checkpoint of the tiny model has a tied head, so the tests with a
 //! reference copy add an `lm_head.weight` equal to the embedding table.
 //!
+//! LoRA adapters train on the frozen 8-bit weights. The reference for the
+//! gradients is the dequantised f32 model: the backward pass through an
+//! 8-bit weight must give the gradients of the same matrix in f32.
+//!
 //! Most tests need a GPU, so they are `#[ignore]`d by default:
 //!
 //! ```text
@@ -23,6 +27,7 @@
 mod common;
 
 use common::*;
+use ferrotensor_autograd::Tensor;
 use ferrotensor_backend::{q8, DType};
 use ferrotensor_graph::lfm::{Lfm2LayerOp, Lfm2Model};
 use ferrotensor_graph::model_builder::Lfm2ModelBuilder;
@@ -503,23 +508,235 @@ fn q8_with_a_trainable_base_or_q4_is_an_error() {
     assert!(err.0.contains("cannot be combined"), "{err}");
 }
 
+/// One forward and backward pass: logits, loss and the gradient of every
+/// LoRA tensor (sorted by name).
+struct Pass {
+    logits: Vec<f32>,
+    loss: f32,
+    grads: Vec<(String, Option<Vec<f32>>)>,
+}
+
+/// Runs one row through `forward` or several equally long rows through
+/// `forward_batch`, then the loss and its backward pass.
+fn pass(gpu: &Gpu, model: &Lfm2Model, rows: &[Vec<u32>], targets: &[Vec<u32>]) -> Pass {
+    let logits_t = if rows.len() == 1 {
+        model.forward(&gpu.engine, &rows[0], 0, None, None)
+    } else {
+        let refs: Vec<&[u32]> = rows.iter().map(Vec::as_slice).collect();
+        model.forward_batch(&gpu.engine, &refs)
+    };
+    let logits = host(gpu, &logits_t);
+    let (tensor, loss): (Tensor, f32) = if rows.len() == 1 {
+        let mask = vec![1u8; targets[0].len()];
+        let l =
+            ferrotensor_trainer::masked_cross_entropy(&logits_t, &targets[0], &mask, &gpu.engine)
+                .expect("loss");
+        (l.tensor, l.value)
+    } else {
+        let flat: Vec<u32> = targets.iter().flatten().copied().collect();
+        let mask = vec![1u8; flat.len()];
+        let l = ferrotensor_trainer::masked_cross_entropy_batch(
+            &logits_t,
+            &flat,
+            &mask,
+            rows.len(),
+            &gpu.engine,
+        )
+        .expect("loss");
+        (l.tensor, l.per_sequence.iter().map(|(v, _)| v).sum())
+    };
+    tensor.backward(&gpu.engine);
+    let (names, params) = sorted_lora_params(model);
+    let grads = names
+        .into_iter()
+        .zip(params)
+        .map(|(name, t)| {
+            let g = t
+                .grad
+                .borrow()
+                .as_ref()
+                .map(|g| pollster::block_on(g.to_vec(&gpu.ctx)).expect("GPU readback"));
+            (name, g)
+        })
+        .collect();
+    Pass {
+        logits,
+        loss,
+        grads,
+    }
+}
+
+/// The next-token targets of `one_row`.
+fn one_row_targets() -> Vec<Vec<u32>> {
+    vec![pattern_sequence()[1..24].to_vec()]
+}
+
+/// The next-token targets of `three_rows`.
+fn three_rows_targets() -> Vec<Vec<u32>> {
+    let seq = pattern_sequence();
+    [0, 3, 6].map(|s| seq[s + 1..s + 17].to_vec()).to_vec()
+}
+
+/// The gradients of the LoRA adapters through 8-bit base weights equal
+/// those through the dequantised f32 weights. Both sides multiply by the
+/// same values; only the order of the f32 sums differs.
+fn compare_training_pass(tag: &str, rows: &[Vec<u32>], targets: &[Vec<u32>]) {
+    let (a, b) = fixtures(tag);
+    let gpu = gpu();
+    let m_q8 = build(&gpu, a.path(), true, true);
+    let m_ref = build(&gpu, b.path(), false, true);
+    for m in [&m_q8, &m_ref] {
+        set_lora_b(&gpu, m);
+    }
+    let q = pass(&gpu, &m_q8, rows, targets);
+    let r = pass(&gpu, &m_ref, rows, targets);
+    let (d, at) = worst(&q.logits, &r.logits, 1e-3);
+    assert!(
+        d <= 1e-4,
+        "{tag}: logit {at}: 8-bit {} vs dequantised f32 {}",
+        q.logits[at],
+        r.logits[at]
+    );
+    assert!(
+        (q.loss - r.loss).abs() <= 1e-4 * r.loss.abs(),
+        "{tag}: loss 8-bit {} vs dequantised f32 {}",
+        q.loss,
+        r.loss
+    );
+    assert_eq!(q.grads.len(), LAYERS * 4 * 2, "q/k/v/o adapters, A and B");
+    assert_eq!(q.grads.len(), r.grads.len());
+    let mut max_grad = 0.0f32;
+    for ((name, x), (name_r, y)) in q.grads.iter().zip(&r.grads) {
+        assert_eq!(name, name_r);
+        let (Some(x), Some(y)) = (x, y) else {
+            panic!(
+                "{tag}: {name}: gradient present 8-bit {}, dequantised f32 {}",
+                x.is_some(),
+                y.is_some()
+            );
+        };
+        assert!(y.iter().any(|v| *v != 0.0), "{tag}: {name} is all zero");
+        let (d, at) = worst(x, y, 1e-3);
+        assert!(
+            d <= 1e-5,
+            "{tag}: {name}[{at}]: 8-bit {} vs dequantised f32 {}",
+            x[at],
+            y[at]
+        );
+        max_grad = max_grad.max(max_abs_diff(x, y));
+    }
+    report(&format!(
+        "{tag}: 8-bit vs dequantised f32: loss {} vs {}, max |LoRA grad diff| {:.3e}",
+        q.loss, r.loss, max_grad
+    ));
+}
+
 #[test]
 #[ignore = "needs a GPU"]
-fn trainer_refuses_a_model_with_q8_base_weights() {
-    // 8-bit weights have no backward pass: the trainer says so before it
-    // runs the forward pass, instead of failing inside backward.
-    let dir = TempDir::new("q8-trainer");
+fn q8_lora_gradients_match_dequantised_f32_batch_1() {
+    compare_training_pass("q8-grad-1", &one_row(), &one_row_targets());
+}
+
+#[test]
+#[ignore = "needs a GPU"]
+fn q8_lora_gradients_match_dequantised_f32_batch_3() {
+    compare_training_pass("q8-grad-3", &three_rows(), &three_rows_targets());
+}
+
+#[test]
+#[ignore = "needs a GPU"]
+fn q8_training_matches_dequantised_f32_training() {
+    let (a, b) = fixtures("q8-train");
+    let gpu = gpu();
+    let seq = pattern_sequence();
+    // Six sequences of three lengths; two per optimizer step.
+    let windows: Vec<(Vec<u32>, Vec<u32>)> = [(0, 20), (2, 23), (1, 15), (4, 24), (0, 23), (3, 18)]
+        .iter()
+        .map(|&(s, e)| (seq[s..e - 1].to_vec(), seq[s + 1..e].to_vec()))
+        .collect();
+    let mut losses = Vec::new();
+    for dir in [a.path(), b.path()] {
+        let model = build(&gpu, dir, dir == a.path(), true);
+        let (_, params) = sorted_lora_params(&model);
+        let mut t = trainer(&gpu, model, 1e-2).with_grad_accum_steps(2);
+        let mut run = Vec::new();
+        for (input, target) in &windows {
+            let stats = t.train_step(input, target, &params).expect("step");
+            assert!(stats.loss.is_finite());
+            run.push((stats.loss, stats.optimizer_step, stats.grad_norm));
+        }
+        losses.push(run);
+    }
+    let (q, r) = (&losses[0], &losses[1]);
+    for (i, (x, y)) in q.iter().zip(r).enumerate() {
+        assert_eq!(x.1, y.1, "call {i}: optimizer step");
+        assert!(
+            (x.0 - y.0).abs() <= 1e-4 * y.0.abs(),
+            "call {i}: loss 8-bit {} vs dequantised f32 {}",
+            x.0,
+            y.0
+        );
+        if let (Some(gx), Some(gy)) = (x.2, y.2) {
+            assert!(
+                (gx - gy).abs() <= 1e-3 * gy,
+                "call {i}: grad norm {gx} vs {gy}"
+            );
+        }
+    }
+    assert_eq!(q.iter().filter(|s| s.1).count(), 3, "three optimizer steps");
+    report(&format!(
+        "training, 3 steps x accum 2: losses 8-bit {:?} vs dequantised f32 {:?}",
+        q.iter().map(|s| s.0).collect::<Vec<_>>(),
+        r.iter().map(|s| s.0).collect::<Vec<_>>()
+    ));
+}
+
+#[test]
+#[ignore = "needs a GPU"]
+fn q8_base_weights_still_learn() {
+    let dir = TempDir::new("q8-learn");
     write_tiny_llama(dir.path());
     let gpu = gpu();
     let model = build(&gpu, dir.path(), true, true);
     assert!(model.has_q8_weights());
     let (_, params) = sorted_lora_params(&model);
+    let mut t = trainer(&gpu, model, 1e-2);
+    let seq = pattern_sequence();
+    let (input, target) = (&seq[..seq.len() - 1], &seq[1..]);
+    let losses: Vec<f32> = (0..40)
+        .map(|_| t.train_step(input, target, &params).expect("step").loss)
+        .collect();
+    assert!(losses.iter().all(|l| l.is_finite()));
+    assert!(
+        losses[39] < 0.5 * losses[0],
+        "8-bit base weights should still learn the sequence: {losses:?}"
+    );
+}
+
+#[test]
+#[ignore = "needs a GPU"]
+fn trainer_refuses_an_8_bit_weight_among_the_parameters() {
+    // The builder never hands out a trainable 8-bit weight, so a direct
+    // caller is the only way to reach the trainer's own check: it names the
+    // problem before the forward pass instead of failing in backward.
+    let dir = TempDir::new("q8-trainer");
+    write_tiny_llama(dir.path());
+    let gpu = gpu();
+    let model = build(&gpu, dir.path(), true, true);
+    assert!(model.has_q8_weights());
+    let (_, mut params) = sorted_lora_params(&model);
+    let frozen = model
+        .named_params()
+        .into_values()
+        .find(|t| t.data.dtype == DType::Q8)
+        .expect("an 8-bit weight");
+    params.push(frozen);
     let mut trainer = trainer(&gpu, model, 1e-3);
     let seq = pattern_sequence();
     let err = trainer
         .train_step(&seq[..8], &seq[1..9], &params)
-        .expect_err("training on 8-bit base weights must fail");
-    assert!(err.to_string().contains("8 bits"), "{err}");
+        .expect_err("an 8-bit weight among the parameters must fail");
+    assert!(err.to_string().contains("8-bit"), "{err}");
     let plain = build(&gpu, dir.path(), false, true);
     assert!(!plain.has_q8_weights());
 }
