@@ -392,12 +392,19 @@ has not been benchmarked against them. Kernel-level numbers for Ferrotensor alon
 
 ### Next
 
-- More model families
-- Op fusion on by default (needs a measurement on more GPUs)
-- Results from AMD and Intel GPUs, and from DX12 on a real GPU
+- The GPU test suite every night on real GPUs through Vulkan (NVIDIA T4, A10G, L4 and T4G on Arm64, and AMD Radeon Pro V520) and on pull requests that change kernels, with results kept per commit
+- DX12 on real GPUs (NVIDIA T4 and AMD Radeon Pro V520)
+- The cause of the `Buffer is not mapped` failure in the full DX12 run on WARP
+- Op fusion on by default, once it has been measured on each of these GPUs
+- Release benchmarks on four GPU types (A10G, L4, L40S and V520), against PyTorch + PEFT on the NVIDIA GPUs, with a matched memory comparison
+- More model families, and LoRA measured on models larger than 1.7B on a 48 GB GPU
+- `f16`/`bf16` tensors in the `ferrotensor` API and f16/bf16 training, convolutions, sort/top-k
+- Linux arm64 wheels and CLI, tested on Arm64 with an NVIDIA GPU
+- Multi-GPU data-parallel LoRA on one machine, replacing the `--world-size` prototype
 - Parallel-reduction softmax and layer norm kernels
-- `f16`/`bf16` tensors in the `ferrotensor` API, convolutions, sort/top-k
 - Unify the `ferrotensor` tensor API with the LLM stack
+- A tested guide to LoRA fine-tuning on cloud GPU instances
+- Results from Intel GPUs ([reports welcome](docs/testing-on-your-gpu.md))
 
 ## Contributing
 
