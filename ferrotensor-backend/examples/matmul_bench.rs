@@ -17,6 +17,16 @@
 //! (from `ms`) and `max_abs_diff` (against `previous`). A tile the device
 //! cannot run gives a line with `error` instead.
 //!
+//! `--q8` times the products of a LoRA step on frozen 8-bit weights (the
+//! Llama-3.2-1B and SmolLM2-1.7B projections, forward `x @ W` and input
+//! gradient `dY @ W^T`) at 16, 32, 49, 64, 128 and 256 rows (`--rows A,B,C`
+//! sets others), the 64x64-tile kernel (`"previous"`) against the small-M
+//! kernel (`"router"`: the tile the router picks; `"small_m_q8"`: the
+//! default tile, and with `--sweep` other tiles and splits around the
+//! router's). Output as
+//! above, with `w` `"q8"`, `gbs` (the 8-bit weight bytes over `ms`) and
+//! `max_abs_diff` against `previous`.
+//!
 //! `--fused` times the base-weight products of a SmolLM2 training step
 //! instead (135M, 360M and 1.7B; `--model NAME` keeps one): the fused QKV
 //! (and, at 135M, gate and up) forward with a column-split epilogue, their
@@ -50,6 +60,7 @@ struct Options {
     quick: bool,
     sweep: bool,
     fused: bool,
+    q8: bool,
     tiles: bool,
     model: Option<String>,
     rows: Vec<usize>,
@@ -62,6 +73,7 @@ fn options() -> Options {
         quick: false,
         sweep: false,
         fused: false,
+        q8: false,
         tiles: false,
         model: None,
         rows: vec![32, 48, 64, 80, 96, 128, 1024],
@@ -74,6 +86,10 @@ fn options() -> Options {
             "--quick" => o.quick = true,
             "--sweep" => o.sweep = true,
             "--fused" => o.fused = true,
+            "--q8" => {
+                o.q8 = true;
+                o.rows = vec![16, 32, 49, 64, 128, 256];
+            }
             "--tiles" => o.tiles = true,
             "--model" => o.model = Some(args.next().expect("--model takes a size")),
             "--rows" => {
@@ -260,6 +276,10 @@ fn main() {
         fused_main(&o);
         return;
     }
+    if o.q8 {
+        q8_main(&o);
+        return;
+    }
     let ctx = pollster::block_on(WgpuContext::try_new_with_timing(
         wgpu::PowerPreference::HighPerformance,
         false,
@@ -383,6 +403,143 @@ fn main() {
                             tile: Some(launch.tile),
                             split: Some(other),
                         });
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// The 8-bit products: the frozen weights `W[k, n]` of Llama-3.2-1B and
+/// SmolLM2-1.7B (hidden 2048; MLP 8192; key and value 512 in Llama) as
+/// `(name, k, n)`; the forward product is `x[m, k] @ W` and the input
+/// gradient `dY[m, n] @ W^T`.
+const Q8_WEIGHTS: [(&str, usize, usize); 4] = [
+    ("2048x2048 (q, o)", 2048, 2048),
+    ("2048x512 (llama k, v)", 2048, 512),
+    ("2048x8192 (gate, up)", 2048, 8192),
+    ("8192x2048 (down)", 8192, 2048),
+];
+
+fn q8_main(o: &Options) {
+    let ctx = pollster::block_on(WgpuContext::try_new_with_timing(
+        wgpu::PowerPreference::HighPerformance,
+        false,
+        KernelTiming::On,
+    ))
+    .expect("no GPU adapter");
+    let engine = ComputeEngine::new(&ctx);
+    eprintln!(
+        "adapter: {}; kernel timing: {}",
+        ctx.adapter_info(),
+        ctx.kernel_timing_mode().map_or("off", |m| m.name())
+    );
+    let bench = Bench {
+        ctx: &ctx,
+        engine: &engine,
+        calls: o.calls,
+        reps: o.reps,
+    };
+    for (name, wk, wn) in Q8_WEIGHTS {
+        let scale = 0.1 / (wk as f32).sqrt();
+        let w_data: Vec<f32> = values(wk * wn, 2).iter().map(|v| v * scale).collect();
+        let w = UnifiedTensor::from_f32_as_q8(&ctx, &w_data, &[wk, wn]).expect("finite weights");
+        drop(w_data);
+        let weight_bytes = w.size_in_bytes() as f64;
+        for &m in &o.rows {
+            // Forward reads W as b (k = wk, n = wn); the input gradient reads
+            // it transposed (k = wn, n = wk).
+            for transposed_b in [false, true] {
+                let (k, n) = if transposed_b { (wn, wk) } else { (wk, wn) };
+                let s = Shape {
+                    transposed_b,
+                    half: false,
+                    m,
+                    n,
+                    k,
+                };
+                let a = UnifiedTensor::new(&ctx, &values(m * k, 1), &[m, k]);
+                let out = UnifiedTensor::zeros(&ctx, &[m, n]);
+                let head = format!(
+                    "\"w\":\"q8\",\"weight\":\"{name}\",\"layout\":\"{}\",\"m\":{m},\"n\":{n},\"k\":{k}",
+                    if transposed_b { "a@bT" } else { "a@b" },
+                );
+                let buffers = [&a, &w, &out];
+                let (ms, gpu_ms, _) = bench
+                    .time(s, buffers, MatmulPath::Previous)
+                    .expect("the tile kernel takes every shape");
+                let reference = read(&ctx, &out);
+                println!(
+                    "{{\"kernel\":\"previous\",{head},\"tile\":null,\"split\":null,\"ms\":{},\"gpu_ms\":{},\"gbs\":{},\"max_abs_diff\":null}}",
+                    json_f64(Some(ms)),
+                    json_f64(gpu_ms),
+                    json_f64(Some(weight_bytes / (ms * 1e-3) / 1e9)),
+                );
+                // The router's own tile first (a Q8 weight takes a K step of
+                // 16), then the kernel's default tile.
+                let mut paths = vec![
+                    ("router", MatmulPath::Auto),
+                    (
+                        "small_m_q8",
+                        MatmulPath::SmallM {
+                            tile: None,
+                            split: None,
+                        },
+                    ),
+                ];
+                let mut i = 0;
+                while i < paths.len() {
+                    let (kernel, path) = paths[i];
+                    i += 1;
+                    let (ms, gpu_ms, launch) = match bench.time(s, buffers, path) {
+                        Ok((ms, gpu_ms, Some(launch))) => (ms, gpu_ms, launch),
+                        Ok((_, _, None)) => {
+                            println!("{{\"kernel\":\"{kernel}\",{head},\"launch\":null}}");
+                            continue;
+                        }
+                        Err(e) => {
+                            println!(
+                                "{{\"kernel\":\"{kernel}\",{head},\"error\":\"{}\"}}",
+                                e.replace('"', "'")
+                            );
+                            continue;
+                        }
+                    };
+                    let diff = read(&ctx, &out)
+                        .iter()
+                        .zip(&reference)
+                        .map(|(g, r)| (g - r).abs())
+                        .fold(0.0f32, f32::max);
+                    let SmallMTile { tm, tn, tx, ty, bk } = launch.tile;
+                    println!(
+                        "{{\"kernel\":\"{kernel}\",{head},\"tile\":{{\"tm\":{tm},\"tn\":{tn},\"tx\":{tx},\"ty\":{ty},\"bk\":{bk}}},\"split\":{},\"ms\":{},\"gpu_ms\":{},\"gbs\":{},\"max_abs_diff\":{}}}",
+                        launch.split,
+                        json_f64(Some(ms)),
+                        json_f64(gpu_ms),
+                        json_f64(Some(weight_bytes / (ms * 1e-3) / 1e9)),
+                        json_f64(Some(f64::from(diff))),
+                    );
+                    if o.sweep && i == 1 {
+                        for tile in sweep_tiles(launch.tile) {
+                            paths.push((
+                                "small_m_q8",
+                                MatmulPath::SmallM {
+                                    tile: Some(tile),
+                                    split: None,
+                                },
+                            ));
+                        }
+                        for other in [1, launch.split * 2] {
+                            if other != launch.split {
+                                paths.push((
+                                    "small_m_q8",
+                                    MatmulPath::SmallM {
+                                        tile: Some(launch.tile),
+                                        split: Some(other),
+                                    },
+                                ));
+                            }
+                        }
                     }
                 }
             }
