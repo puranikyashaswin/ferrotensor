@@ -41,6 +41,8 @@ from safetensors.torch import load_file
 from transformers import AutoModelForCausalLM
 
 
+# Each check asks whether a difference is good and calls this otherwise: a
+# NaN compares false with everything, so a NaN difference fails.
 def fail(message: str) -> None:
     print(f"FAIL: {message}", file=sys.stderr)
     sys.exit(1)
@@ -66,7 +68,7 @@ def check_pretrained(model_dir: Path, eval_path: Path, tolerance: float) -> None
         f"pretrained loss on {window} tokens: transformers {loss:.6f}, "
         f"Ferrotensor {reported['loss']:.6f}, difference {diff:.3e} (tolerance {tolerance:g})"
     )
-    if diff > tolerance:
+    if not diff <= tolerance:
         fail("the pretrained model gives a different loss in transformers")
 
 
@@ -123,9 +125,9 @@ def main() -> None:
         f"over {reference.numel()} values (tolerance {args.tolerance:g})"
     )
     print(f"without the adapter the difference is {base_diff:.3e}")
-    if base_diff <= 10 * args.tolerance:
+    if not base_diff > 10 * args.tolerance:
         fail("the adapter changes the logits too little for this comparison to mean anything")
-    if diff > args.tolerance:
+    if not diff <= args.tolerance:
         fail("PyTorch + PEFT and Ferrotensor disagree")
 
     if args.merged:
@@ -140,7 +142,7 @@ def main() -> None:
             f"max |logits(merged, PyTorch) - logits(Ferrotensor)| = {merged_diff:.3e} "
             f"(tolerance {args.tolerance:g})"
         )
-        if merged_diff > args.tolerance:
+        if not merged_diff <= args.tolerance:
             fail("the merged model and Ferrotensor with the adapter disagree")
     if args.pretrained:
         check_pretrained(Path(args.pretrained), Path(args.pretrained_eval), args.tolerance)
