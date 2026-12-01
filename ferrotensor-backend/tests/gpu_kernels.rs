@@ -18,8 +18,8 @@ mod gpu_lock;
 use common::attention::{causal_rule, cpu_attention, cpu_attention_backward, cpu_attention_lse};
 use ferrotensor_backend::{
     q4, q8, AdamParams, AttentionOptions, ComputeEngine, DType, Epilogue, MatmulPath,
-    MemoryCategory, SkinnyTile, SmallMTile, UnifiedTensor, WgpuContext, MASKED_CE_SKIP,
-    SUM_SQUARES_CHUNK,
+    MemoryCategory, SkinnyTile, SmallMTile, UnifiedTensor, WgpuContext, COOP_MIN_ROWS,
+    MASKED_CE_SKIP, SUM_SQUARES_CHUNK,
 };
 use gpu_lock::GpuLock;
 use q4::Q4Group;
@@ -1048,10 +1048,13 @@ fn small_m_matmul_matches_f64_at_smollm2_shapes() {
                 for (dtype, b, b_ref) in &weights {
                     let want = f64_matmul(&a, b_ref, (m, k, n), transposed_b);
                     // With the cooperative-matrix kernel routed, the router
-                    // sends f16 weights with 32 or more rows there, and that
-                    // kernel reads `a` as f16, so its reference rounds `a` too.
-                    let want_coop = (*dtype == "f16" && m >= 32 && g.engine.coop_matmul_active())
-                        .then(|| f64_matmul(&f16_round(&a), b_ref, (m, k, n), transposed_b));
+                    // sends f16 weights with `COOP_MIN_ROWS` or more rows there,
+                    // and that kernel reads `a` as f16, so its reference rounds
+                    // `a` too.
+                    let want_coop = (*dtype == "f16"
+                        && m >= COOP_MIN_ROWS as usize
+                        && g.engine.coop_matmul_active())
+                    .then(|| f64_matmul(&f16_round(&a), b_ref, (m, k, n), transposed_b));
                     for path in paths {
                         let want = match (&want_coop, path) {
                             (Some(coop), MatmulPath::Auto) => coop,

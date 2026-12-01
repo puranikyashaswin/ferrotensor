@@ -5,8 +5,8 @@
 //! token per pass; a repeated text takes fewer passes.
 
 use crate::{
-    argmax_buffer, coop_overflow_fallback, coop_overflows_before, DecodeCache, Loaded, Prompt,
-    Result, COOP_MIN_ROWS,
+    argmax_buffer, coop_may_run, coop_overflow_fallback, coop_overflows_before, DecodeCache,
+    Loaded, Prompt, Result,
 };
 use clap::{Args, ValueEnum};
 use ferrotensor_autograd::no_grad;
@@ -269,7 +269,7 @@ async fn pick_rows(
     inputs: &[u32],
 ) -> Result<(Vec<u32>, u64)> {
     let pos = cache.ids.len();
-    let before = if inputs.len() >= COOP_MIN_ROWS {
+    let before = if coop_may_run(base, inputs.len()) {
         coop_overflows_before(base).await?
     } else {
         None

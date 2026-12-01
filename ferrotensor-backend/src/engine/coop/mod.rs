@@ -59,12 +59,25 @@ use plan::{grid_fits, plan, split_k};
 pub use tiles::{CoopConfig, CoopTile};
 use tiles::{PAD, SUBGROUP};
 
-/// Fewest output rows routed to the kernel: decode steps and thin products
-/// stay on the f32 kernels. At 32 to 63 rows the kernel with the planner's
-/// split beat the small-M kernel in 46 of 48 products of SmolLM2 135M, 360M
-/// and 1.7B on an A10G (`matmul_bench --fused`, 20 November 2026), so those
-/// rows run here too.
-const MIN_ROWS: u32 = 32;
+/// Fewest output rows routed to the kernel: a single row is a decode step and
+/// stays on the matvec (592 us against 600 us for the head on an A10G). From 2
+/// rows up the kernel reads the weight at the bandwidth of 32 rows, while the
+/// thin and small-M kernels lose 1.2x to 5x. Head products of SmolLM2 1.7B on
+/// an A10G (`matmul_bench --fused`, 1 December 2026), in microseconds, router
+/// before this change against the coop kernel forced: at 4 rows 727 against
+/// 603 (forward) and 2148 against 429 (input gradient), at 16 rows 716 against
+/// 616 and 850 against 437, at 28 rows 1016 against 622 and 1064 against 445.
+/// Earlier, at 32 to 63 rows the kernel with the planner's split beat the
+/// small-M kernel in 46 of 48 products of SmolLM2 135M, 360M and 1.7B (20
+/// November 2026).
+pub const MIN_ROWS: u32 = 2;
+
+/// Whether the shape of a product suits the kernel, apart from whether the
+/// device runs it: an f16 weight, at least [`MIN_ROWS`] rows, and 16 or more
+/// for K and N.
+fn shape_routes(dtype: DType, (m, k, n): (u32, u32, u32)) -> bool {
+    dtype == DType::FP16 && m >= MIN_ROWS && k >= 16 && n >= 16
+}
 
 /// Fewest output rows of a product whose kernel is compiled without index
 /// bounds clamps and without loop bounding (see [`Coop::kernel`]).
@@ -427,7 +440,7 @@ impl ComputeEngine {
     /// Whether [`matmul_run`](Self::matmul_run) sends an `m x k x n` product
     /// against a `dtype` weight to the cooperative-matrix kernel.
     pub(super) fn coop_routes(&self, dtype: DType, (m, k, n): (u32, u32, u32)) -> bool {
-        self.coop_matmul_active() && dtype == DType::FP16 && m >= MIN_ROWS && k >= 16 && n >= 16
+        self.coop_matmul_active() && shape_routes(dtype, (m, k, n))
     }
 
     /// Runs `out = alpha * a[M, K] @ op(b) + beta * out` (`ep`) on the
@@ -779,8 +792,24 @@ fn matmul_coop(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_i
 #[allow(clippy::expect_used, clippy::panic)]
 mod tests {
     use super::{
-        grouped_raster, immediate_source, plan, source, CoopKey, CoopTile, EpilogueKind, LoaderKind,
+        grouped_raster, immediate_source, plan, shape_routes, source, CoopKey, CoopTile,
+        EpilogueKind, LoaderKind,
     };
+    use crate::DType;
+
+    #[test]
+    fn products_of_two_rows_up_route_to_the_kernel_and_one_row_does_not() {
+        // The head of Llama-3.2-1B (128256 columns) and a layer projection.
+        for n in [128_256, 2048] {
+            for m in [2, 8, 31, 32, 49, 256] {
+                assert!(shape_routes(DType::FP16, (m, 2048, n)), "{m} rows, n {n}");
+            }
+            assert!(!shape_routes(DType::FP16, (1, 2048, n)), "decode, n {n}");
+        }
+        assert!(!shape_routes(DType::FP32, (8, 2048, 2048)), "f32 weight");
+        assert!(!shape_routes(DType::FP16, (8, 8, 2048)), "k under 16");
+        assert!(!shape_routes(DType::FP16, (8, 2048, 8)), "n under 16");
+    }
 
     /// Every kernel, ungrouped and grouped.
     fn keys() -> Vec<CoopKey> {

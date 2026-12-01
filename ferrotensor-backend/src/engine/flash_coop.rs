@@ -49,7 +49,8 @@ const MAX_GROUPS: u32 = 65_535;
 /// Fewest query rows a call needs to run on the cooperative kernels. A prompt
 /// below it gains nothing on the GPU, and the first call would pay for
 /// compiling the pipelines inside the timed prefill (8 to 9 ms measured).
-/// Equal to the cooperative matmul's `MIN_ROWS`.
+/// Larger than the cooperative matmul's `MIN_ROWS`: a short pass keeps its
+/// attention off the kernels the projections no longer avoid.
 const FLASH_MIN_ROWS: u32 = 32;
 
 /// The WGSL of the three entry points for `rows` (32 or 64) rows per

@@ -365,6 +365,45 @@ fn products_of_32_to_63_rows_take_the_coop_kernel() {
     }
 }
 
+/// Products of 2 to 31 rows go to the cooperative kernel too, with the forward
+/// (`a @ b^T`) and input-gradient (`a @ b`) layouts of a 2048 x 4096 weight.
+#[test]
+#[ignore = "needs a GPU; run with --ignored --test-threads=1"]
+fn products_of_2_to_31_rows_take_the_coop_kernel() {
+    let Some((_lock, g)) = coop_gpu("products_of_2_to_31_rows_take_the_coop_kernel") else {
+        return;
+    };
+    if !g.engine.coop_matmul_active() {
+        eprintln!("products_of_2_to_31_rows_take_the_coop_kernel: skipped, the kernel is off here");
+        return;
+    }
+    let (k, n) = (2048, 4096);
+    for (seed, m) in [2usize, 4, 8, 16, 17, 31].into_iter().enumerate() {
+        let a = rand_vec(m * k, seed as u64);
+        let b = rand_vec(k * n, 100 + seed as u64);
+        // The kernel rounds a and b to f16; a kernel that keeps a in f32 is off
+        // by about 1e-3 against this reference, far above the bound.
+        let want = cpu_matmul(&f16_round(&a), &f16_round(&b), (m, k, n));
+        for transposed_b in [false, true] {
+            let a_t = UnifiedTensor::new(&g.ctx, &a, &[m, k]);
+            let b_t = if transposed_b {
+                UnifiedTensor::from_f32_as_f16(&g.ctx, &transpose(&b, k, n), &[n, k])
+            } else {
+                UnifiedTensor::from_f32_as_f16(&g.ctx, &b, &[k, n])
+            };
+            let out = UnifiedTensor::zeros(&g.ctx, &[m, n]);
+            let launch = g
+                .engine
+                .matmul_with_path(&g.ctx, transposed_b, &a_t, &b_t, &out, MatmulPath::Auto)
+                .unwrap();
+            assert!(launch.is_none(), "{m} rows took the small-M kernel");
+            let got = pollster::block_on(out.to_vec(&g.ctx)).unwrap();
+            let e = max_rel_error(&got, &want);
+            assert!(e < 2e-5, "{m}x{k}x{n} transposed_b {transposed_b}: {e:e}");
+        }
+    }
+}
+
 /// `set_coop_routed(false)` in the middle of a run sends the next product to
 /// the f32 kernel: its error against f64 drops from f16 rounding of `a`
 /// (about 1e-3) to f32 rounding (below 1e-5), and the router sends the call
