@@ -192,7 +192,9 @@ impl Tensor {
     /// without keeping the activation alive until backward. Only a node whose
     /// backward never reads the input's values may store one. A leaf has no
     /// activation to free (its owner holds it), so it is returned as it is.
-    pub fn without_values(&self) -> Tensor {
+    /// It stays inside the crate because an op run on the result would read
+    /// past the one-element buffer.
+    pub(crate) fn without_values(&self) -> Tensor {
         if self.creator.is_none() {
             return self.clone();
         }
