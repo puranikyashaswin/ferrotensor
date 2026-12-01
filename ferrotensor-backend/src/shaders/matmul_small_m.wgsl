@@ -6,7 +6,9 @@
 // either
 //   a@bT: b is [N, K] (a linear weight in Hugging Face layout, forward), or
 //   a@b:  b is [K, N] (the same weight, input gradient).
-// b is f32, or f16 pairs packed into u32 words.
+// b is f32, f16 pairs packed into u32 words, or the 8-bit blocks of q8.rs
+// (int8 codes four to a word, then the f16 scales). A row of b is stored
+// BSTRIDE elements apart: the row length, or for 8-bit that rounded up to 32.
 //
 // Workgroup (x, y, z) covers rows x * BM.., columns y * BN.. and the z-th
 // slice of K (params.w elements of K each). One row block holds every row of
@@ -48,7 +50,7 @@ const SKM_B_HALF: u32 = %B_HALF%u;
 @group(0) @binding(0) var<storage, read> skm_a: array<f32>;
 @group(0) @binding(1) var<storage, read> skm_b: array<%B_ELEM%>;
 @group(0) @binding(2) var<storage, read_write> skm_out: array<f32>;
-@group(0) @binding(3) var<uniform> skm_params: array<vec4<u32>, 2>; // [M, K, N, K per slice], [alpha, beta, 0, 0]
+@group(0) @binding(3) var<uniform> skm_params: array<vec4<u32>, 2>; // [M, K, N, K per slice], [alpha, beta, first scale word of an 8-bit b, 0]
 
 // Stores alpha * v + beta * out[i] to out[i].
 fn skm_store(i: u32, v: f32) {
@@ -98,6 +100,7 @@ fn matmul_small_m(
     let ty = lidx / SKM_TX;
     let a_row = ty * SKM_KS;
     let b_col = tx * SKM_KS;
+    let bstride = %BSTRIDE%;
 
 %ACC%
 %STAGE%
