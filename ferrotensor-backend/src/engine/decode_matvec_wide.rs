@@ -11,7 +11,7 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex, PoisonError};
 
 /// Threads of one workgroup, fixed by the shader.
-const THREADS: u32 = 128;
+pub(super) const THREADS: u32 = 128;
 
 /// Bytes of workgroup memory: 8 f32 partial sums per thread and 128 slots.
 const WORKGROUP_BYTES: u32 = 4 * (THREADS * 8 + THREADS);
@@ -45,12 +45,12 @@ impl Tile {
     }
 
     /// Threads that read one row: 8 columns each.
-    fn lanes(self) -> u32 {
+    pub(super) fn lanes(self) -> u32 {
         self.cols / 8
     }
 
     /// Rows one step of the whole workgroup covers.
-    fn stride(self) -> u32 {
+    pub(super) fn stride(self) -> u32 {
         THREADS / self.lanes() * self.rows
     }
 }
@@ -124,7 +124,7 @@ pub(super) fn auto_tile(mode: DecodeMode, dtype: DType, n: u32) -> Option<Tile> 
 // A narrower product keeps the 16-column kernel, which has the most
 // workgroups. An f32 row is twice the bytes of an f16 row, so it loads 4 rows
 // per step where f16 loads 8, for the same bytes in flight.
-fn wide_tile(dtype: DType, n: u32) -> Option<Tile> {
+pub(super) fn wide_tile(dtype: DType, n: u32) -> Option<Tile> {
     let rows = match dtype {
         DType::FP16 => 8,
         DType::FP32 => 4,

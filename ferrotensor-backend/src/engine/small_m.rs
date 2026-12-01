@@ -142,12 +142,35 @@ pub struct SmallMLaunch {
     pub split: u32,
 }
 
+/// How the weight `b` of a small-M product is stored.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(super) enum BFormat {
+    /// Plain f32.
+    F32,
+    /// f16 pairs in `u32` words.
+    F16,
+    /// The 8-bit blocks of [`crate::q8`]: int8 codes, then one f16 scale per
+    /// 32 codes.
+    Q8,
+}
+
+impl BFormat {
+    /// The format of a weight of `dtype`, which must be f32, f16 or Q8.
+    pub(super) fn of(dtype: DType) -> Self {
+        match dtype {
+            DType::FP16 => Self::F16,
+            DType::Q8 => Self::Q8,
+            _ => Self::F32,
+        }
+    }
+}
+
 /// A compiled small-M kernel: its tile, `b`'s layout and `b`'s storage.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(super) struct SmallMKey {
     tile: SmallMTile,
     transposed_b: bool,
-    half_b: bool,
+    format: BFormat,
 }
 
 /// Whether the router sends `out[M, N] = a[M, K] @ op(b)` with a `dtype`
@@ -189,6 +212,15 @@ pub(super) fn split_k(k: u32, bk: u32, requested: u32) -> (u32, u32) {
     (k.div_ceil(per).max(1), per)
 }
 
+/// The word of a Q8 weight where the scales start, after the codes: the
+/// stored rows, `n` of them with `b` as `[N, K]` and `k` otherwise, of
+/// `round32(k)` or `round32(n)` codes each, 4 to a word. The other formats
+/// ignore it.
+fn q8_scale_words(transposed_b: bool, (k, n): (u32, u32)) -> u32 {
+    let (rows, row) = if transposed_b { (n, k) } else { (k, n) };
+    rows * (row.next_multiple_of(32) / 4)
+}
+
 const TEMPLATE: &str = include_str!("../shaders/matmul_small_m.wgsl");
 
 const B4_F32: &str = "\
@@ -225,6 +257,35 @@ fn skm_b4(i: u32, valid: u32) -> vec4<f32> {
     return v;
 }";
 
+// The codes of an 8-bit weight are whole words here: a run of 4 starts at a
+// multiple of 4, because the stored row stride is a multiple of 32 and a
+// slice of K or a column group starts at a multiple of 4, and a run never
+// crosses a block of 32, so it needs one code word and one scale. The scales
+// start at word `skm_params[1].z`, after the codes (see crate::q8).
+const B4_Q8: &str = "\
+// Elements i..i+3 of b, as the codes times their block's scale; those from
+// `valid` on are 0.
+fn skm_b4(i: u32, valid: u32) -> vec4<f32> {
+    if (valid == 0u) {
+        return vec4<f32>(0.0);
+    }
+    let w = bitcast<i32>(skm_b[i >> 2u]);
+    let blk = i >> 5u;
+    let scale = unpack2x16float(skm_b[skm_params[1].z + (blk >> 1u)])[blk & 1u];
+    var v = vec4<f32>(
+        f32(extractBits(w, 0u, 8u)),
+        f32(extractBits(w, 8u, 8u)),
+        f32(extractBits(w, 16u, 8u)),
+        f32(extractBits(w, 24u, 8u)),
+    ) * scale;
+    if (valid < 4u) {
+        if (valid < 3u) { v.z = 0.0; }
+        if (valid < 2u) { v.y = 0.0; }
+        v.w = 0.0;
+    }
+    return v;
+}";
+
 const COMPONENTS: [char; 4] = ['x', 'y', 'z', 'w'];
 
 /// One block per vec4 a thread stages: unit `u = lidx + t * threads` of
@@ -246,10 +307,10 @@ fn per_unit(count: u32, threads: u32, body: impl Fn(u32) -> String) -> String {
 }
 
 /// The WGSL of the small-M kernel for `tile`, with `b` stored `[N, K]`
-/// (`transposed_b`) or `[K, N]`, as f16 pairs in `u32` words (`half_b`) or
-/// as f32. The register tile, staging and stores are unrolled here, since a
-/// loop over a local array may not stay in registers.
-pub(super) fn source(tile: SmallMTile, transposed_b: bool, half_b: bool) -> String {
+/// (`transposed_b`) or `[K, N]`, in the storage `format`. The register tile,
+/// staging and stores are unrolled here, since a loop over a local array may
+/// not stay in registers.
+pub(super) fn source(tile: SmallMTile, transposed_b: bool, format: BFormat) -> String {
     let SmallMTile { tm, tn, tx, ty, bk } = tile;
     let threads = tile.threads();
     let (k4, ks) = (bk / 4, bk / 4 + 1);
@@ -280,7 +341,7 @@ pub(super) fn source(tile: SmallMTile, transposed_b: bool, half_b: bool) -> Stri
         load += &per_unit(b_units, threads, |t| {
             format!(
                 "let kk = kb + (u % SKM_K4) * 4u;\n\
-                 rb{t} = skm_b4(min(col0 + u / SKM_K4, n - 1u) * k + kk, skm_valid(k, kk));\n"
+                 rb{t} = skm_b4(min(col0 + u / SKM_K4, n - 1u) * bstride + kk, skm_valid(k, kk));\n"
             )
         });
         store += &per_unit(b_units, threads, |t| {
@@ -293,7 +354,7 @@ pub(super) fn source(tile: SmallMTile, transposed_b: bool, half_b: bool) -> Stri
                  let nn = col0 + (u % SKM_N4) * 4u;\n\
                  var valid = 0u;\n\
                  if (kk < k) {{ valid = skm_valid(n, nn); }}\n\
-                 rb{t} = skm_b4(kk * n + nn, valid);\n"
+                 rb{t} = skm_b4(kk * bstride + nn, valid);\n"
             )
         });
         store += &per_unit(b_units, threads, |t| {
@@ -391,9 +452,28 @@ pub(super) fn source(tile: SmallMTile, transposed_b: bool, half_b: bool) -> Stri
         .replace("%B_HALF%", &b_half.to_string())
         .replace("%A_LEN%", &(2 * a_half).to_string())
         .replace("%B_LEN%", &(2 * b_half).to_string())
-        .replace("%B_ELEM%", if half_b { "u32" } else { "f32" })
+        .replace(
+            "%B_ELEM%",
+            if format == BFormat::F32 { "f32" } else { "u32" },
+        )
         .replace("%THREADS%", &threads.to_string())
-        .replace("%B4%", if half_b { B4_F16 } else { B4_F32 })
+        .replace(
+            "%B4%",
+            match format {
+                BFormat::F32 => B4_F32,
+                BFormat::F16 => B4_F16,
+                BFormat::Q8 => B4_Q8,
+            },
+        )
+        .replace(
+            "%BSTRIDE%",
+            match (format, transposed_b) {
+                (BFormat::Q8, true) => "(k + 31u) & ~31u",
+                (BFormat::Q8, false) => "(n + 31u) & ~31u",
+                (_, true) => "k",
+                (_, false) => "n",
+            },
+        )
         .replace("%ACC%", &acc)
         .replace("%STAGE%", &stage)
         .replace("%LOAD%", &load)
@@ -423,7 +503,7 @@ impl ComputeEngine {
     fn small_m_kernel(&self, ctx: &WgpuContext, key: SmallMKey) -> Arc<Kernel> {
         let mut cache = self.small_m.lock().unwrap_or_else(PoisonError::into_inner);
         Arc::clone(cache.entry(key).or_insert_with(|| {
-            let mut src = source(key.tile, key.transposed_b, key.half_b);
+            let mut src = source(key.tile, key.transposed_b, key.format);
             if self.immediates {
                 src = immediate_params(&src);
             }
@@ -450,13 +530,13 @@ impl ComputeEngine {
         (tile, split): (SmallMTile, Option<u32>),
         ep: Epilogue,
     ) -> SmallMLaunch {
-        let half_b = matches!(b.dtype, DType::FP16);
+        let format = BFormat::of(b.dtype);
         let kernel = self.small_m_kernel(
             ctx,
             SmallMKey {
                 tile,
                 transposed_b,
-                half_b,
+                format,
             },
         );
         let (rows, cols) = (m.div_ceil(tile.bm()), n.div_ceil(tile.bn()));
@@ -465,10 +545,10 @@ impl ComputeEngine {
             .min(MAX_GROUPS);
         let (split, k_per_split) = split_k(k, tile.bk, wanted);
         let label = KernelLabel {
-            entry: if half_b {
-                "matmul_small_m_h"
-            } else {
-                "matmul_small_m"
+            entry: match format {
+                BFormat::F32 => "matmul_small_m",
+                BFormat::F16 => "matmul_small_m_h",
+                BFormat::Q8 => "matmul_small_m_q8",
             },
             layout: if transposed_b { "a@bT" } else { "a@b" },
             size_class: "m<=256",
@@ -485,7 +565,7 @@ impl ComputeEngine {
                 k_per_split,
                 kernel_ep.alpha.to_bits(),
                 kernel_ep.beta.to_bits(),
-                0,
+                q8_scale_words(transposed_b, (k, n)),
                 0,
             ]),
         );
@@ -543,7 +623,7 @@ impl ComputeEngine {
 #[cfg(test)]
 #[allow(clippy::panic)]
 mod tests {
-    use super::{routes, source, split_count, split_k, split_target, SmallMTile};
+    use super::{routes, source, split_count, split_k, split_target, BFormat, SmallMTile};
     use crate::DType;
     use std::collections::HashSet;
 
@@ -686,10 +766,10 @@ mod tests {
         ]);
         for t in tiles {
             for transposed_b in [true, false] {
-                for half_b in [true, false] {
+                for format in [BFormat::F16, BFormat::F32, BFormat::Q8] {
                     validate(
-                        &source(t, transposed_b, half_b),
-                        &format!("{t:?} transposed_b {transposed_b} half_b {half_b}"),
+                        &source(t, transposed_b, format),
+                        &format!("{t:?} transposed_b {transposed_b} {format:?}"),
                     );
                 }
             }

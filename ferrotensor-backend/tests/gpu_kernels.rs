@@ -5474,7 +5474,9 @@ fn q8_input_gradient_matches_f64_of_the_decoded_weights() {
                     .engine
                     .matmul_with_path(&g.ctx, true, &dy_up, &b, &out, path)
                     .unwrap();
-                assert_eq!(launch, None, "{name} {path:?}: no small-M launch");
+                if path == MatmulPath::Previous {
+                    assert_eq!(launch, None, "{name}: the tile kernel is no small-M launch");
+                }
                 assert_close(
                     &format!("q8 dX {name} {m}x{n}x{k} {path:?}"),
                     &read(&out),
@@ -5514,6 +5516,164 @@ fn q8_input_gradient_matches_f64_of_the_decoded_weights() {
             }
         }
     }
+}
+
+#[test]
+#[ignore = "needs a GPU; run with --ignored --test-threads=1"]
+fn q8_small_m_matches_f64_of_the_decoded_weights() {
+    // The small-M split-K kernel reads the 8-bit weight in both layouts:
+    // x @ W (the kernel's [N, K] layout) and dY @ W^T (its [K, N] layout).
+    // The shapes put K and N off the grids of 32 (blocks that end short),
+    // of 64 (the column tile) and of the K steps of the tiles below; the
+    // rows are 1, 2, 17, 49 and 64. The reference is f64 on the decoded
+    // weight, so only the f32 summation differs. `out` starts as NaN, which
+    // STORE must not read, with the heuristic split, none, and 3 slices.
+    let (_lock, g) = gpu();
+    let tiles = [
+        None,
+        Some(SmallMTile {
+            tm: 2,
+            tn: 4,
+            tx: 16,
+            ty: 8,
+            bk: 16,
+        }),
+        Some(SmallMTile {
+            tm: 4,
+            tn: 8,
+            tx: 8,
+            ty: 4,
+            bk: 8,
+        }),
+    ];
+    let blend = Epilogue {
+        alpha: 0.5,
+        beta: 0.25,
+    };
+    for (seed, &(k, n)) in [
+        (300, 299),
+        (1030, 131),
+        (100, 70),
+        (33, 5),
+        (576, 576),
+        (2048, 512),
+    ]
+    .iter()
+    .enumerate()
+    {
+        let seed = seed as u64;
+        let w: Vec<f32> = rand_vec(k * n, 18_000 + seed)
+            .iter()
+            .map(|v| v * 0.1)
+            .collect();
+        let (b, seen) = q8_weight(&w, k, n);
+        for m in [1, 2, 17, 49, 64] {
+            let a = rand_vec(m * k, 18_100 + 200 * seed + m as u64);
+            let dy = rand_vec(m * n, 18_150 + 200 * seed + m as u64);
+            let (a_up, dy_up) = (upload(&a, &[m, k]), upload(&dy, &[m, n]));
+            let forward = f64_matmul(&a, &seen, (m, k, n), false);
+            let input_gradient = f64_matmul(&dy, &seen, (m, n, k), true);
+            for tile in tiles {
+                for split in [None, Some(1), Some(3)] {
+                    let path = MatmulPath::SmallM { tile, split };
+                    let out = upload(&vec![f32::NAN; m * n], &[m, n]);
+                    let launch = g
+                        .engine
+                        .matmul_with_path(&g.ctx, false, &a_up, &b, &out, path)
+                        .unwrap()
+                        .unwrap();
+                    if split == Some(1) {
+                        assert_eq!(launch.split, 1);
+                    }
+                    assert_close(
+                        &format!("q8 small-M x @ W {m}x{k}x{n} {path:?}"),
+                        &read(&out),
+                        &forward,
+                        2e-4,
+                        1e-4,
+                    );
+                    let out = upload(&vec![f32::NAN; m * k], &[m, k]);
+                    g.engine
+                        .matmul_with_path(&g.ctx, true, &dy_up, &b, &out, path)
+                        .unwrap()
+                        .unwrap();
+                    assert_close(
+                        &format!("q8 small-M dY @ W^T {m}x{n}x{k} {path:?}"),
+                        &read(&out),
+                        &input_gradient,
+                        2e-4,
+                        1e-4,
+                    );
+                }
+            }
+            // The blend epilogue, on a split that needs the reduction pass.
+            let path = MatmulPath::SmallM {
+                tile: None,
+                split: Some(3),
+            };
+            let before = rand_vec(m * n, 18_300 + 200 * seed + m as u64);
+            let want: Vec<f32> = forward
+                .iter()
+                .zip(&before)
+                .map(|(&p, &o)| blend.alpha * p + blend.beta * o)
+                .collect();
+            let out = upload(&before, &[m, n]);
+            g.engine
+                .matmul_with_path_into(&g.ctx, false, [&a_up, &b, &out], path, blend)
+                .unwrap();
+            assert_close(
+                &format!("q8 small-M blend {m}x{k}x{n}"),
+                &read(&out),
+                &want,
+                2e-4,
+                1e-4,
+            );
+        }
+    }
+}
+
+#[test]
+#[ignore = "needs a GPU; run with --ignored --test-threads=1"]
+fn q8_router_takes_the_small_m_kernel_for_up_to_256_rows_of_wide_weights() {
+    let (_lock, g) = gpu();
+    let (k, n) = (512, 384);
+    let w = rand_vec(k * n, 18_900);
+    let (b, _) = q8_weight(&w, k, n);
+    // One row of x @ W runs the decode matvec; everything else up to 256
+    // rows runs the small-M kernel.
+    for m in [1, 2, 15, 16, 49, 256, 257] {
+        let a = upload(&rand_vec(m * k, 18_901), &[m, k]);
+        let out = zeros(&[m, n]);
+        let launch = g
+            .engine
+            .matmul_with_path(&g.ctx, false, &a, &b, &out, MatmulPath::Auto)
+            .unwrap();
+        assert_eq!(
+            launch.is_some(),
+            (2..=256).contains(&m),
+            "x @ W at {m} rows"
+        );
+        let dy = upload(&rand_vec(m * n, 18_902), &[m, n]);
+        let out = zeros(&[m, k]);
+        let launch = g
+            .engine
+            .matmul_with_path(&g.ctx, true, &dy, &b, &out, MatmulPath::Auto)
+            .unwrap();
+        assert_eq!(launch.is_some(), m <= 256, "dY @ W^T at {m} rows");
+        if let Some(launch) = launch {
+            assert!(launch.tile.bk <= 16, "{:?}", launch.tile);
+        }
+    }
+    // A narrow weight keeps the tile kernel at any row count.
+    let (k, n) = (512, 128);
+    let (narrow, _) = q8_weight(&rand_vec(k * n, 18_903), k, n);
+    let a = upload(&rand_vec(64 * k, 18_904), &[64, k]);
+    let out = zeros(&[64, n]);
+    let launch = g
+        .engine
+        .matmul_with_path(&g.ctx, false, &a, &narrow, &out, MatmulPath::Auto)
+        .unwrap();
+    assert_eq!(launch, None);
 }
 
 #[test]
@@ -5610,32 +5770,8 @@ fn q8_matmul_refuses_what_it_cannot_run() {
             run(true, &xt, &out_t, split(2)),
         ),
         (
-            "transposed b with small-M",
-            run(
-                true,
-                &xt,
-                &out_t,
-                MatmulPath::SmallM {
-                    tile: None,
-                    split: None,
-                },
-            ),
-        ),
-        (
             "transposed b with the wrong inner size",
             run(true, &x1, &out1, MatmulPath::Auto),
-        ),
-        (
-            "small-M",
-            run(
-                false,
-                &x2,
-                &out2,
-                MatmulPath::SmallM {
-                    tile: None,
-                    split: None,
-                },
-            ),
         ),
         (
             "matvec on two rows",
@@ -5689,4 +5825,348 @@ fn q8_matmul_refuses_what_it_cannot_run() {
         1e-4,
         1e-4,
     );
+}
+
+// ---------------------------------------------------------------------------
+// Multi-row matvec: 2 to 15 rows against an f32, f16 or 8-bit weight
+// ---------------------------------------------------------------------------
+
+/// Row counts of the products: two rows, an odd count inside a bucket, the
+/// bucket bounds below the floor, and 16, which the small-M kernel takes
+/// and `Auto` does not send to the multi-row kernel.
+const MULTIROW_ROWS: &[usize] = &[2, 7, 8, 15, 16];
+
+/// One shape under test: (name, K, N, row counts, too large for the f32 and
+/// 8-bit runs).
+type MultirowShape = (&'static str, usize, usize, &'static [usize], bool);
+
+/// The projections of Llama-3.2-1B, SmolLM2 (135M, 360M) and Qwen2.5-0.5B as
+/// [K, N], then shapes with a K that has a tail after the last whole step of
+/// every tile and an N that leaves the last workgroup short.
+const MULTIROW_SHAPES: &[MultirowShape] = &[
+    ("Llama-3.2-1B q/o", 2048, 2048, MULTIROW_ROWS, false),
+    ("Llama-3.2-1B k/v", 2048, 512, MULTIROW_ROWS, false),
+    ("Llama-3.2-1B gate/up", 2048, 8192, MULTIROW_ROWS, false),
+    ("Llama-3.2-1B down", 8192, 2048, MULTIROW_ROWS, false),
+    ("Llama-3.2-1B lm_head", 2048, 128_256, &[2], true),
+    ("SmolLM2-135M q/o", 576, 576, MULTIROW_ROWS, false),
+    ("SmolLM2-135M k/v", 576, 192, MULTIROW_ROWS, false),
+    ("SmolLM2-135M gate/up", 576, 1536, MULTIROW_ROWS, false),
+    ("SmolLM2-135M down", 1536, 576, MULTIROW_ROWS, false),
+    ("SmolLM2-135M lm_head", 576, 49_152, &[2, 15], true),
+    ("SmolLM2-360M q/o", 960, 960, MULTIROW_ROWS, false),
+    ("SmolLM2-360M k/v", 960, 320, MULTIROW_ROWS, false),
+    ("SmolLM2-360M gate/up", 960, 2560, MULTIROW_ROWS, false),
+    ("SmolLM2-360M down", 2560, 960, MULTIROW_ROWS, false),
+    ("Qwen2.5-0.5B q/o", 896, 896, MULTIROW_ROWS, false),
+    ("Qwen2.5-0.5B k/v", 896, 128, MULTIROW_ROWS, false),
+    ("Qwen2.5-0.5B gate/up", 896, 4864, MULTIROW_ROWS, false),
+    ("Qwen2.5-0.5B down", 4864, 896, MULTIROW_ROWS, false),
+    ("K 132, N 136", 132, 136, MULTIROW_ROWS, false),
+    ("K 140, N 200", 140, 200, MULTIROW_ROWS, false),
+    ("K 1004, N 136", 1004, 136, MULTIROW_ROWS, false),
+    ("K 2052, N 264", 2052, 264, MULTIROW_ROWS, false),
+];
+
+/// Shapes for the 8-bit weight only, which takes any N: a K that is not a
+/// multiple of 32 (the last block is padded) and an N that is not a
+/// multiple of 8.
+const MULTIROW_Q8_ONLY_SHAPES: &[MultirowShape] = &[
+    ("K 36, N 33", 36, 33, MULTIROW_ROWS, false),
+    ("K 100, N 97", 100, 97, MULTIROW_ROWS, false),
+    ("K 1028, N 131", 1028, 131, MULTIROW_ROWS, false),
+    ("K 4, N 5", 4, 5, MULTIROW_ROWS, false),
+];
+
+/// Tiles of the f32 and f16 kernel: columns of a workgroup, rows a thread
+/// loads per step.
+const MULTIROW_TILES: [(u32, u32); 6] = [(16, 4), (16, 8), (32, 4), (32, 8), (64, 4), (64, 8)];
+
+/// Whether a buffer of `bytes` bytes fits the device's storage binding, with
+/// a message when it does not.
+fn multirow_fits_binding(name: &str, kind: &str, bytes: usize) -> bool {
+    let limit = gpu().1.ctx.device.limits().max_storage_buffer_binding_size;
+    let ok = bytes as u64 <= limit;
+    if !ok {
+        eprintln!(
+            "skipping {name} {kind}: a buffer of {bytes} bytes is over this device's \
+             max_storage_buffer_binding_size of {limit}"
+        );
+    }
+    ok
+}
+
+/// Runs `a[M, K] @ b` on every path in `paths` with the plain store over an
+/// `out` of NaN, and with a blend over random values, and compares with the
+/// f64 `product`.
+fn multirow_check_paths(
+    label: &str,
+    (m, k, n): (usize, usize, usize),
+    (a, b): (&UnifiedTensor, &UnifiedTensor),
+    product: &[f32],
+    paths: &[MatmulPath],
+    (atol, rtol): (f32, f32),
+) {
+    let (_lock, g) = gpu();
+    let blend = Epilogue {
+        alpha: 0.5,
+        beta: 0.25,
+    };
+    let before = rand_vec(m * n, 9_000 + (m * 31 + n) as u64);
+    for (name, ep, init) in [
+        ("store", Epilogue::STORE, vec![f32::NAN; m * n]),
+        ("blend", blend, before),
+    ] {
+        let want: Vec<f32> = product
+            .iter()
+            .zip(&init)
+            .map(|(&p, &o)| {
+                // With beta = 0 the NaN in `out` must not reach the result.
+                let kept = if ep == Epilogue::STORE {
+                    0.0
+                } else {
+                    ep.beta * o
+                };
+                ep.alpha * p + kept
+            })
+            .collect();
+        for &path in paths {
+            let out = upload(&init, &[m, n]);
+            let launch = g
+                .engine
+                .matmul_with_path_into(&g.ctx, false, [a, b, &out], path, ep)
+                .unwrap();
+            // The small-M kernel reports a launch; the multi-row kernel does not.
+            if matches!(path, MatmulPath::MultiRow { .. }) {
+                assert_eq!(launch, None, "{label} {path:?}: no small-M launch");
+            }
+            assert_close(
+                &format!("{label} {name} {m}x{k}x{n} {path:?}"),
+                &read(&out),
+                &want,
+                atol,
+                rtol,
+            );
+        }
+    }
+}
+
+#[test]
+#[ignore = "needs a GPU; run with --ignored --test-threads=1"]
+fn multirow_matches_f64_for_f16_and_f32_weights() {
+    // Every shape at every row count, as the router sends it, on the
+    // previous kernel, and on the multi-row kernel with the router's tile
+    // and with each of the 6 tiles (2 of them on the large shapes); with f16
+    // and f32 weights; with the plain store (over NaN) and a blend. The
+    // reference is f64 on the f16-rounded weight. The tolerance of
+    // 1e-3 + 1e-4 * |want| is far above the f32 summation noise (about 1e-5
+    // at K = 8192, where an output has a magnitude near 5) and far below the
+    // 0.03 or so that one wrong product moves an output by.
+    let (_lock, g) = gpu();
+    for (seed, &(name, k, n, rows, big)) in MULTIROW_SHAPES.iter().enumerate() {
+        let seed = seed as u64;
+        let max_m = rows.iter().copied().max().unwrap_or(1);
+        let io = 4 * (max_m * k).max(max_m * n);
+        let f16_fits = multirow_fits_binding(name, "f16", (2 * k * n).max(io));
+        let f32_fits =
+            !big && k * n <= 4_200_000 && multirow_fits_binding(name, "f32", (4 * k * n).max(io));
+        if !f16_fits && !f32_fits {
+            continue;
+        }
+        let w: Vec<f32> = rand_vec(k * n, 21_000 + seed)
+            .iter()
+            .map(|v| v * 0.1)
+            .collect();
+        let mut weights = Vec::new();
+        if f16_fits {
+            weights.push((
+                "f16",
+                UnifiedTensor::from_f32_as_f16(&g.ctx, &w, &[k, n]),
+                f16_round(&w),
+            ));
+        }
+        if f32_fits {
+            weights.push(("f32", upload(&w, &[k, n]), w.clone()));
+        }
+        let mut paths = vec![
+            MatmulPath::Auto,
+            MatmulPath::Previous,
+            MatmulPath::MultiRow {
+                cols: None,
+                rows: None,
+            },
+        ];
+        let tiles: &[(u32, u32)] = if k * n <= 1_600_000 {
+            &MULTIROW_TILES
+        } else {
+            &[(16, 8), (64, 4)]
+        };
+        for &(cols, tile_rows) in tiles {
+            paths.push(MatmulPath::MultiRow {
+                cols: Some(cols),
+                rows: Some(tile_rows),
+            });
+        }
+        for &m in rows {
+            let x = rand_vec(m * k, 21_100 + 16 * seed + m as u64);
+            for (dtype, b, b_ref) in &weights {
+                let x = if *dtype == "f16" {
+                    maybe_f16(x.clone())
+                } else {
+                    x.clone()
+                };
+                let x_up = upload(&x, &[m, k]);
+                let product = f64_matmul(&x, b_ref, (m, k, n), false);
+                multirow_check_paths(
+                    &format!("{name} {dtype}"),
+                    (m, k, n),
+                    (&x_up, b),
+                    &product,
+                    &paths,
+                    (1e-3, 1e-4),
+                );
+            }
+        }
+    }
+}
+
+#[test]
+#[ignore = "needs a GPU; run with --ignored --test-threads=1"]
+fn multirow_matches_f64_for_8_bit_weights() {
+    // As the f16 test, with an 8-bit weight: the router, the tile kernel and
+    // the multi-row kernel. The reference is f64 on the decoded weight, so
+    // only the f32 summation differs. The tolerance is 2e-4 + 1e-4 * |want|,
+    // as for the single-row Q8 test: a wrong scale or index moves whole
+    // blocks by far more.
+    let shapes = MULTIROW_SHAPES
+        .iter()
+        .filter(|s| !s.4 && s.1.is_multiple_of(4))
+        .chain(MULTIROW_Q8_ONLY_SHAPES);
+    for (seed, &(name, k, n, rows, _)) in shapes.enumerate() {
+        let seed = seed as u64;
+        if !multirow_fits_binding(name, "8-bit", 4 * q8::packed_words(k, n)) {
+            continue;
+        }
+        let w: Vec<f32> = rand_vec(k * n, 23_000 + seed)
+            .iter()
+            .map(|v| v * 0.1)
+            .collect();
+        let (b, seen) = q8_weight(&w, k, n);
+        let paths = [
+            MatmulPath::Auto,
+            MatmulPath::Previous,
+            MatmulPath::MultiRow {
+                cols: None,
+                rows: None,
+            },
+        ];
+        for &m in rows {
+            let x = rand_vec(m * k, 23_100 + 16 * seed + m as u64);
+            let x_up = upload(&x, &[m, k]);
+            let product = f64_matmul(&x, &seen, (m, k, n), false);
+            multirow_check_paths(
+                &format!("{name} 8-bit"),
+                (m, k, n),
+                (&x_up, &b),
+                &product,
+                &paths,
+                (2e-4, 1e-4),
+            );
+        }
+    }
+}
+
+#[test]
+#[ignore = "needs a GPU; run with --ignored --test-threads=1"]
+fn multirow_is_deterministic() {
+    // The slices of a column are added in a fixed order, so two runs of a
+    // product give the same bits, for each kind of weight.
+    let (_lock, g) = gpu();
+    let (m, k, n) = (7, 576, 1536);
+    let w: Vec<f32> = rand_vec(k * n, 25_000).iter().map(|v| v * 0.1).collect();
+    let x_up = upload(&rand_vec(m * k, 25_100), &[m, k]);
+    let weights = [
+        ("f16", UnifiedTensor::from_f32_as_f16(&g.ctx, &w, &[k, n])),
+        ("f32", upload(&w, &[k, n])),
+        ("8-bit", q8_weight(&w, k, n).0),
+    ];
+    let forced = MatmulPath::MultiRow {
+        cols: None,
+        rows: None,
+    };
+    let bits = |v: &[f32]| v.iter().map(|f| f.to_bits()).collect::<Vec<u32>>();
+    for (dtype, b) in &weights {
+        let mut runs = Vec::new();
+        for _ in 0..2 {
+            let out = upload(&vec![f32::NAN; m * n], &[m, n]);
+            g.engine
+                .matmul_with_path_into(&g.ctx, false, [&x_up, b, &out], forced, Epilogue::STORE)
+                .unwrap();
+            runs.push(bits(&read(&out)));
+        }
+        assert_eq!(runs[0], runs[1], "{dtype}: two runs differ");
+    }
+}
+
+#[test]
+#[ignore = "needs a GPU; run with --ignored --test-threads=1"]
+fn multirow_refuses_what_it_cannot_run() {
+    let (_lock, g) = gpu();
+    let (k, n) = (576, 576);
+    let w = rand_vec(k * n, 27_000);
+    let weights = [
+        ("f16", UnifiedTensor::from_f32_as_f16(&g.ctx, &w, &[k, n])),
+        ("f32", upload(&w, &[k, n])),
+        ("8-bit", q8_weight(&w, k, n).0),
+    ];
+    let multi = |cols, rows| MatmulPath::MultiRow { cols, rows };
+    let run = |transposed_b: bool, m: usize, b: &UnifiedTensor, path: MatmulPath| {
+        let x_up = upload(&rand_vec(m * k, 27_100), &[m, k]);
+        let out = zeros(&[m, n]);
+        g.engine.matmul_with_path_into(
+            &g.ctx,
+            transposed_b,
+            [&x_up, b, &out],
+            path,
+            Epilogue::STORE,
+        )
+    };
+    for (dtype, b) in &weights {
+        // One row has the decode matvecs, 17 and more the small-M kernel.
+        for m in [1, 17] {
+            let result = run(false, m, b, multi(None, None));
+            assert!(result.is_err(), "{dtype} m {m}: ran outside 2 to 16 rows");
+            let e = result.unwrap_err();
+            assert!(e.contains("2 to 16 rows"), "{dtype} m {m}: {e}");
+        }
+        // A transposed weight is the tile kernel's.
+        assert!(run(true, 8, b, multi(None, None)).is_err(), "{dtype}");
+        // A tile this kernel does not have.
+        for (cols, rows) in [(Some(128), None), (Some(32), Some(3)), (None, Some(16))] {
+            assert!(
+                run(false, 8, b, multi(cols, rows)).is_err(),
+                "{dtype} {cols:?} {rows:?}"
+            );
+        }
+    }
+    // The 8-bit kernel has one tile: a value is refused, not ignored.
+    let result = run(false, 8, &weights[2].1, multi(Some(32), None));
+    assert!(result.is_err(), "8-bit: a tile was accepted");
+    let e = result.unwrap_err();
+    assert!(e.contains("one tile"), "{e}");
+    // A K that is not a multiple of 4, an N that is not a multiple of 8.
+    for (k, n) in [(30usize, 24usize), (32, 21)] {
+        let w = rand_vec(k * n, 27_200);
+        let b = UnifiedTensor::from_f32_as_f16(&g.ctx, &w, &[k, n]);
+        let x_up = upload(&rand_vec(8 * k, 27_300), &[8, k]);
+        let out = zeros(&[8, n]);
+        let result = g.engine.matmul_with_path_into(
+            &g.ctx,
+            false,
+            [&x_up, &b, &out],
+            multi(None, None),
+            Epilogue::STORE,
+        );
+        assert!(result.is_err(), "f16 K {k} N {n}");
+    }
 }
