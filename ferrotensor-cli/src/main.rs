@@ -2369,6 +2369,9 @@ struct AutotuneRecord {
     shapes_cached: usize,
     /// Products whose trial had not settled by the end of the run.
     shapes_open: usize,
+    /// Products whose trial was still open at the end of the run and settled
+    /// then on the candidates timed so far.
+    shapes_settled_at_end: usize,
     /// Whether the time budget stopped a product from starting a trial.
     budget_exhausted: bool,
     /// The cache file; null when no location is known.
@@ -2383,6 +2386,7 @@ impl From<ferrotensor_backend::AutotuneReport> for AutotuneRecord {
             shapes_tuned: report.shapes_tuned,
             shapes_cached: report.shapes_cached,
             shapes_open: report.shapes_open,
+            shapes_settled_at_end: report.shapes_settled_at_end,
             budget_exhausted: report.budget_exhausted,
             cache_file: report.cache_file,
         }
@@ -3969,6 +3973,7 @@ mod tests {
                 shapes_tuned: 7,
                 shapes_cached: 2,
                 shapes_open: 1,
+                shapes_settled_at_end: 3,
                 budget_exhausted: false,
                 cache_file: Some(PathBuf::from("cache/autotune.txt")),
             }),
@@ -3978,7 +3983,8 @@ mod tests {
             serde_json::to_value(&tuned).unwrap()["autotune"],
             serde_json::json!({
                 "mode": "on", "seconds": 1.25, "shapes_tuned": 7, "shapes_cached": 2,
-                "shapes_open": 1, "budget_exhausted": false, "cache_file": "cache/autotune.txt",
+                "shapes_open": 1, "shapes_settled_at_end": 3, "budget_exhausted": false,
+                "cache_file": "cache/autotune.txt",
             })
         );
     }

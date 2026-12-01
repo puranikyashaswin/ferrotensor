@@ -28,9 +28,11 @@
 //! about once a step, such as the input gradient of the LM head at a row
 //! bucket of up to 256 rows, cannot time 48 candidates three times in one run,
 //! and it used to start its trial again in every run, compiling and timing
-//! the candidates each time. A trial's dispatches change the order a K split
-//! sums its slices in, so the first steps of a tuning run differ from an
-//! untuned run by rounding; with the cache they do not.
+//! the candidates each time. Products of up to 64 rows settle then only on
+//! candidates with all their timings (see [`timings_to_settle_at_end`]). A
+//! trial's dispatches change the order a K split sums its slices in, so the
+//! first steps of a tuning run differ from an untuned run by rounding; with
+//! the cache they do not.
 //!
 //! The cost is bounded three ways: at most [`MAX_CANDIDATES`] configurations
 //! (a K split shares its tile's kernel, so at most six kernels for a product
@@ -196,14 +198,16 @@ pub struct AutotuneReport {
     /// Time spent on trials: the host time compiling their kernels plus the
     /// GPU time of their dispatches (which also did the step's work).
     pub seconds: f64,
-    /// Products timed and settled in this run.
+    /// Products whose trial finished in this run.
     pub shapes_tuned: usize,
     /// Products that took their choice from the cache file.
     pub shapes_cached: usize,
-    /// Products whose trial had not settled when the report was made, with
-    /// those that [`ComputeEngine::autotune_finish`](crate::ComputeEngine::autotune_finish)
-    /// settled on their fastest candidate timed so far.
+    /// Products whose trial had not settled when the report was made.
     pub shapes_open: usize,
+    /// Products whose trial was still open when the run ended and that
+    /// [`ComputeEngine::autotune_finish`](crate::ComputeEngine::autotune_finish)
+    /// settled on the candidates timed so far.
+    pub shapes_settled_at_end: usize,
     /// Whether the budget stopped a product from starting a trial.
     pub budget_exhausted: bool,
     /// The cache file; `None` when no location is known.
@@ -368,16 +372,33 @@ fn winner(times: &[Vec<u64>]) -> Option<(usize, u64)> {
 }
 
 /// What a trial that has not finished settles on when the run ends: the
-/// rule of [`winner`] over the candidates timed at least once. `None` while
-/// the static pick has no timing.
-fn incumbent(times: &[Vec<u64>]) -> Option<(usize, u64)> {
+/// rule of [`winner`] over the candidates with at least `need` timings.
+/// `None` while the static pick has fewer.
+fn incumbent(times: &[Vec<u64>], need: usize) -> Option<(usize, u64)> {
     let medians: Vec<(usize, u64)> = times
         .iter()
         .enumerate()
-        .filter(|(_, t)| !t.is_empty())
+        .filter(|(_, t)| t.len() >= need)
         .map(|(i, t)| (i, median(t)))
         .collect();
     choose(&medians)
+}
+
+/// Timings a candidate needs before a trial still open when the run ends
+/// settles on it (see [`Tuner::finish`]): one, or all [`TIMINGS`] in the
+/// bucket of up to 64 rows. Reading the K x N operand bounds a product of so
+/// few rows, so its time hardly grows with them, but [`nanos_at_bucket_rows`]
+/// scales a timing to 64 rows from its rows rounded up to 16: one taken at 16
+/// rows or fewer comes out about 4 times too high, and candidates timed at
+/// different rows compare wrongly. The median of three timings, as in a
+/// finished trial, ignores one such timing; a single timing would decide the
+/// key for good.
+fn timings_to_settle_at_end(bucket: u32) -> usize {
+    if bucket <= 64 {
+        TIMINGS
+    } else {
+        1
+    }
 }
 
 /// The candidate with the lowest of `medians` (candidate index and median
@@ -443,9 +464,9 @@ pub(super) struct Tuner {
     spent: Duration,
     tuned: usize,
     cached: usize,
-    /// Keys whose trial was still open when the run ended (see
-    /// [`Tuner::finish`]).
-    unfinished: usize,
+    /// Keys whose trial was still open when the run ended and settled then
+    /// (see [`Tuner::finish`]).
+    settled_at_end: usize,
     budget_hit: bool,
 }
 
@@ -471,7 +492,7 @@ impl Tuner {
             spent: Duration::ZERO,
             tuned: 0,
             cached: 0,
-            unfinished: 0,
+            settled_at_end: 0,
             budget_hit: false,
         }
     }
@@ -656,21 +677,27 @@ impl Tuner {
 
     /// Ends a run: every trial still open settles on its fastest candidate
     /// timed so far (see [`incumbent`]), so that the next run on this cache
-    /// starts settled, and the cache file is written. A trial whose static
-    /// pick has no timing yet stays open and is not saved.
+    /// starts settled, and the cache file is written. In the bucket of up to
+    /// 64 rows only candidates with all their timings count (see
+    /// [`timings_to_settle_at_end`]). A trial whose static pick has fewer
+    /// timings than that stays open and is not saved.
     pub(super) fn finish(&mut self) {
         let mut open: Vec<TuneKey> = self.trials.keys().copied().collect();
         open.sort_by_cached_key(TuneKey::line_key);
         for key in open {
+            let need = timings_to_settle_at_end(key.m_bucket);
             let Some((choice, timed)) = self.trials.get(&key).and_then(|t| {
-                let timed = t.times.iter().filter(|times| !times.is_empty()).count();
-                incumbent(&t.times).map(|choice| (choice, timed))
+                let timed = t.times.iter().filter(|times| times.len() >= need).count();
+                incumbent(&t.times, need).map(|choice| (choice, timed))
             }) else {
                 continue;
             };
-            let note = format!(" when the run ended, {timed} of them timed");
+            let note = match need {
+                1 => format!(" when the run ended, {timed} of them timed"),
+                _ => format!(" when the run ended, {timed} of them timed {need} times"),
+            };
             if self.commit(key, choice, &note) {
-                self.unfinished += 1;
+                self.settled_at_end += 1;
             }
         }
         self.save();
@@ -732,7 +759,8 @@ impl Tuner {
             seconds: self.spent.as_secs_f64(),
             shapes_tuned: self.tuned,
             shapes_cached: self.cached,
-            shapes_open: self.trials.len() + self.unfinished,
+            shapes_open: self.trials.len(),
+            shapes_settled_at_end: self.settled_at_end,
             budget_exhausted: self.budget_hit,
             cache_file: self.file.clone(),
         }
@@ -987,7 +1015,14 @@ mod tests {
         assert_eq!(t.report().shapes_open, 1);
         t.finish();
         let report = t.report();
-        assert_eq!((report.shapes_tuned, report.shapes_open), (0, 1));
+        assert_eq!(
+            (
+                report.shapes_tuned,
+                report.shapes_settled_at_end,
+                report.shapes_open
+            ),
+            (0, 1, 0)
+        );
         // C (500 us) beat A (1000 us); the key now runs it untimed, and the
         // file image holds it.
         assert_eq!(drive(&mut t, key(), (A, &[B, C, D]), &time_of), (C, 0));
@@ -999,14 +1034,21 @@ mod tests {
 
     #[test]
     fn an_unfinished_trial_keeps_the_static_pick_unless_another_beats_the_margin() {
-        assert_eq!(incumbent(&[vec![100], vec![98], vec![]]), Some((0, 100)));
+        assert_eq!(incumbent(&[vec![100], vec![98], vec![]], 1), Some((0, 100)));
         assert_eq!(
-            incumbent(&[vec![100, 100], vec![], vec![90]]),
+            incumbent(&[vec![100, 100], vec![], vec![90]], 1),
             Some((2, 90))
         );
         // The static pick not timed yet, or nothing timed: nothing to settle.
-        assert_eq!(incumbent(&[vec![], vec![90]]), None);
-        assert_eq!(incumbent(&[]), None);
+        assert_eq!(incumbent(&[vec![], vec![90]], 1), None);
+        assert_eq!(incumbent(&[], 1), None);
+        // Where three timings are needed, candidates with fewer are left out,
+        // and the whole trial while the static pick has fewer.
+        assert_eq!(
+            incumbent(&[vec![100, 100, 100], vec![90, 90], vec![95, 95, 95]], 3),
+            Some((2, 95))
+        );
+        assert_eq!(incumbent(&[vec![100, 100], vec![90, 90, 90]], 3), None);
         // A static pick whose only timing was unusable runs this run and is
         // not saved.
         let mut t = tuner(BTreeMap::new(), DEFAULT_BUDGET);
@@ -1016,6 +1058,27 @@ mod tests {
         t.finish();
         assert_eq!(drive(&mut t, key(), (A, &[B]), &time_of), (A, 0));
         assert!(t.entries.is_empty());
+    }
+
+    #[test]
+    fn a_trial_of_up_to_64_rows_settles_at_the_end_only_on_three_timings() {
+        let few_rows = TuneKey::new(true, KEY, (8, 2048, 2048));
+        assert_eq!(few_rows.m_bucket(), 64);
+        // Four runs: every candidate timed once. Nothing settles or is saved.
+        let mut t = tuner(BTreeMap::new(), DEFAULT_BUDGET);
+        time_runs(&mut t, few_rows, (A, &[B, C, D]), 4, &time_of);
+        t.finish();
+        let report = t.report();
+        assert_eq!((report.shapes_settled_at_end, report.shapes_open), (0, 1));
+        assert!(t.entries.is_empty());
+        // Ten runs: A and B timed three times, C and D twice. C (500 us) is
+        // left out, so B (800 us) beats A (1000 us).
+        let mut t = tuner(BTreeMap::new(), DEFAULT_BUDGET);
+        time_runs(&mut t, few_rows, (A, &[B, C, D]), 10, &time_of);
+        t.finish();
+        let report = t.report();
+        assert_eq!((report.shapes_settled_at_end, report.shapes_open), (1, 0));
+        assert_eq!(t.entries[&few_rows.line_key()].config, B);
     }
 
     #[test]
