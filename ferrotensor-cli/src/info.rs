@@ -3,7 +3,9 @@
 
 use crate::Exit;
 use clap::Args;
-use ferrotensor_backend::adapters::{self, AdapterReport, CheckResult, CoopMatrixConfig};
+use ferrotensor_backend::adapters::{
+    self, AdapterReport, CheckResult, CoopDefault, CoopMatrixConfig,
+};
 use ferrotensor_backend::{KernelTimingMode, WgpuContext};
 use serde_json::{json, Value};
 
@@ -11,7 +13,8 @@ use serde_json::{json, Value};
 #[derive(Args, Debug)]
 pub struct InfoArgs {
     /// Also run matmul, softmax and RMSNorm on the selected GPU and compare
-    /// them with a CPU reference.
+    /// them with a CPU reference, and the cooperative-matrix kernels (when
+    /// the GPU has them) with the scalar kernels.
     #[arg(long)]
     pub check: bool,
     /// Print JSON (paste it into a bug report).
@@ -67,12 +70,24 @@ fn check_json(r: &CheckResult) -> Value {
 /// because a bug report needs it.
 pub fn run(args: InfoArgs) -> Result<Exit, Box<dyn std::error::Error>> {
     let adapters = adapters::list_adapters();
-    let checks = if args.check && adapters.iter().any(|a| a.selected) {
-        let ctx = pollster::block_on(WgpuContext::try_new())?;
-        Some(pollster::block_on(adapters::self_check(&ctx))?)
+    // A plain `info` still reports without a device when one cannot be opened.
+    let ctx = if adapters.iter().any(|a| a.selected) {
+        match pollster::block_on(WgpuContext::try_new()) {
+            Ok(ctx) => Some(ctx),
+            Err(e) if args.check => return Err(e.into()),
+            Err(_) => None,
+        }
     } else {
         None
     };
+    let checks = match &ctx {
+        Some(ctx) if args.check => Some(pollster::block_on(adapters::self_check(ctx))?),
+        _ => None,
+    };
+    // Read after the check, which stores a failed verdict.
+    let coop_default = ctx
+        .as_ref()
+        .map_or(CoopDefault::Off, adapters::coop_default);
     let failure = if adapters.is_empty() {
         Some((Exit::Unmet, "no GPU adapter found".to_string()))
     } else {
@@ -93,6 +108,7 @@ pub fn run(args: InfoArgs) -> Result<Exit, Box<dyn std::error::Error>> {
             "os": std::env::consts::OS,
             "arch": std::env::consts::ARCH,
             "adapters": adapters.iter().map(adapter_json).collect::<Vec<_>>(),
+            "coop_default": coop_default.as_str(),
             "checks": checks.as_ref().map(|c| c.iter().map(check_json).collect::<Vec<_>>()),
         });
         if let Some((_, message)) = &failure {
@@ -139,6 +155,7 @@ pub fn run(args: InfoArgs) -> Result<Exit, Box<dyn std::error::Error>> {
         }
         if adapters.iter().any(|a| a.selected) {
             println!("\n* = the adapter Ferrotensor uses");
+            println!("cooperative matrices: {}", coop_default.as_str());
         }
         if let Some(checks) = &checks {
             println!("\nKernel check against a CPU reference:");

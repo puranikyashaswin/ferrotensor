@@ -3,14 +3,15 @@
 //! Every case runs on the plain reference kernel, which needs only a GPU, and
 //! when the device allows it on the cooperative-matrix kernel, which needs a
 //! GPU with f16 cooperative matrices (16x16x16, f32 accumulation), subgroups
-//! of 32 threads and `FERROTENSOR_EXPERIMENTAL=1`: with the router's
+//! of 32 threads (on by default for Vulkan NVIDIA, else with
+//! `FERROTENSOR_EXPERIMENTAL=1`): with the router's
 //! configuration and with each of `SPLITS`, tiles that run K in 2 to 4
 //! slices, whose partial sums a reduction pass adds before the epilogue runs.
 //! Without cooperative matrices the second half is skipped with a message.
 //! Run them with:
 //!
 //! ```text
-//! FERROTENSOR_EXPERIMENTAL=1 cargo test -p ferrotensor-backend --test gpu_coop_fused -- --ignored --test-threads=1
+//! cargo test -p ferrotensor-backend --test gpu_coop_fused -- --ignored --test-threads=1
 //! ```
 //!
 //! The `a` inputs are rounded to f16 before the CPU sums them, so the only
@@ -87,7 +88,7 @@ fn modes(g: &Gpu, test: &str) -> Vec<Mode> {
     } else {
         eprintln!(
             "{test}: the cooperative kernel is skipped, {} has no f16 cooperative matrices \
-             with f32 accumulation (or FERROTENSOR_EXPERIMENTAL is not 1)",
+             with f32 accumulation (or the adapter is not Vulkan NVIDIA and FERROTENSOR_EXPERIMENTAL is not 1, or it is 0)",
             g.ctx.adapter_info()
         );
     }

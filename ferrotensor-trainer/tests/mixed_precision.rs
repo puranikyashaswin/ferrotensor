@@ -187,6 +187,7 @@ fn half_matmul_matches_an_f64_reference_on_rounded_weights() {
     *y.grad.borrow_mut() = Some(UnifiedTensor::new(&gpu.ctx, &gs, &[m, n]));
     y.backward(&gpu.engine);
 
+    // The cooperative kernel is on by default for Vulkan NVIDIA and stages `a` in f16.
     let (atol, rtol) = if gpu.engine.coop_matmul_active() {
         (5e-3, 5e-3)
     } else {

@@ -387,7 +387,7 @@ impl WgpuContext {
 
         // The autotuner times the dispatches it tags, so it needs timestamps
         // even when kernel timing is off.
-        let tuning = crate::engine::autotune_requested();
+        let tuning = crate::engine::autotune_requested(crate::adapters::coop_requested(&adapter));
         let timing_mode = match timing {
             KernelTiming::Off if !tuning => None,
             KernelTiming::Off | KernelTiming::On => {

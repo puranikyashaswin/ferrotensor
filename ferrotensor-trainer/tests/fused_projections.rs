@@ -295,6 +295,7 @@ fn a_model_without_fused_projections_runs_exactly_as_before() {
         .enable_fused_projections(&gpu.engine, FusedMode::Auto)
         .expect("enable");
     if gpu.engine.coop_matmul_active() {
+        // On by default for Vulkan NVIDIA; FERROTENSOR_EXPERIMENTAL=0 runs the f32 comparison below.
         eprintln!("cooperative matmul is on here: Auto builds groups, nothing to compare");
         assert_eq!(built, LAYERS * 2);
         return;
