@@ -337,6 +337,41 @@ fn batched_forward_matches_each_sequence_alone() {
 
 #[test]
 #[ignore = "needs a GPU"]
+fn packed_batch_matches_the_padded_batch_on_its_real_rows() {
+    let (_dir, gpu, _weights, model) = setup("packed", true, false);
+    let first: [u32; 8] = IDS;
+    // Five real tokens, padded on the right with the last one, as the
+    // trainer pads.
+    let second: [u32; 8] = [30, 2, 19, 7, 26, 26, 26, 26];
+    let rows = [&first[..], &second[..]];
+    let lens = [8, 5];
+    let head: Vec<u32> = (0..13).collect();
+    let padded = model.forward_batch_head_rows(&gpu.engine, &rows, None, &head);
+    let packed = model
+        .forward_batch_head_rows_packed(&gpu.engine, (&rows, &lens), None, &head)
+        .expect("a padded all-attention batch packs");
+    assert_eq!(packed.data.shape, vec![head.len(), VOCAB]);
+    assert_eq!(packed.data.shape, padded.data.shape);
+    // Same math on every real row; only the row counts of the kernels
+    // change, which may change how sums are blocked.
+    assert_close(
+        &host(&gpu, &packed),
+        &host(&gpu, &padded),
+        1e-4,
+        "packed vs padded logits",
+    );
+    // A head row on a pad, or a batch without padding, is not packed.
+    let pad = [13];
+    assert!(model
+        .forward_batch_head_rows_packed(&gpu.engine, (&rows, &lens), None, &pad)
+        .is_none());
+    assert!(model
+        .forward_batch_head_rows_packed(&gpu.engine, (&rows, &[8, 8]), None, &head)
+        .is_none());
+}
+
+#[test]
+#[ignore = "needs a GPU"]
 fn kv_cache_decoding_matches_the_full_forward() {
     let (_dir, gpu, _weights, model) = setup("kv-cache", false, false);
     let full = logits(&gpu, &model, &IDS);

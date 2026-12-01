@@ -1150,6 +1150,28 @@ impl AutogradNode for GpuEmbeddingNode {
     }
 }
 
+/// Backward node of [`Tensor::scatter_rows`].
+pub struct ScatterRowsNode {
+    /// Input `[rows.len(), hidden]`.
+    pub input: Tensor,
+    /// The output row of each input row, in order.
+    pub rows: Vec<u32>,
+}
+impl AutogradNode for ScatterRowsNode {
+    fn inputs(&self) -> Vec<Tensor> {
+        vec![self.input.clone()]
+    }
+    /// Gradients for each of [`inputs`](AutogradNode::inputs), in order.
+    fn backward(&self, grad: &UnifiedTensor, engine: &ComputeEngine) -> Vec<UnifiedTensor> {
+        let ctx = &self.input.ctx;
+        let id_bytes: Vec<u8> = self.rows.iter().flat_map(|id| id.to_le_bytes()).collect();
+        let id_buf = UnifiedTensor::from_bytes(ctx, &id_bytes, &[self.rows.len()]);
+        let input_grad = UnifiedTensor::empty(ctx, &self.input.data.shape);
+        engine.embedding_gather(ctx, grad, &id_buf, &input_grad);
+        vec![input_grad]
+    }
+}
+
 /// Backward node of [`Tensor::mse_loss`].
 pub struct MSELossNode {
     /// Predictions.
@@ -1929,6 +1951,38 @@ impl Tensor {
         let node = Arc::new(GpuEmbeddingNode {
             table: table.clone(),
             ids: rows.to_vec(),
+        });
+        Some(Tensor::with_creator(ctx.clone(), out_data, node))
+    }
+
+    /// `input` (`[rows.len(), hidden]`) written to the rows `rows` of a
+    /// `[total, hidden]` tensor whose other rows are zero, on the GPU: the
+    /// inverse of [`gather_rows`](Self::gather_rows) for distinct indices
+    /// below `total`. Input rows sent to the same index add up, and an index
+    /// past the end drops its row. The gradient of an input row is the
+    /// gradient of the row it went to. `None` for an input that is not `f32`
+    /// or not `[rows.len(), hidden]`, or an empty `rows`.
+    pub fn scatter_rows(
+        input: &Tensor,
+        rows: &[u32],
+        total: usize,
+        engine: &ComputeEngine,
+    ) -> Option<Tensor> {
+        let [n, hidden] = input.data.shape[..] else {
+            return None;
+        };
+        if input.data.dtype != DType::FP32 || rows.is_empty() || n != rows.len() || hidden == 0 {
+            return None;
+        }
+        let ctx = &input.ctx;
+        let (index, slots) = ComputeEngine::embedding_scatter_index(rows, total);
+        let index_bytes: Vec<u8> = index.iter().flat_map(|i| i.to_le_bytes()).collect();
+        let index_buf = UnifiedTensor::from_bytes(ctx, &index_bytes, &[index.len()]);
+        let out_data = UnifiedTensor::empty(ctx, &[total, hidden]);
+        engine.embedding_scatter(ctx, &input.data, &index_buf, slots, &out_data);
+        let node = Arc::new(ScatterRowsNode {
+            input: input.clone(),
+            rows: rows.to_vec(),
         });
         Some(Tensor::with_creator(ctx.clone(), out_data, node))
     }
