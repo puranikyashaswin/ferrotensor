@@ -77,6 +77,17 @@ impl Tuned {
 /// 2048 rows. They replace rows tuned at exactly 1024, 1152 and 1280 rows,
 /// whose picks took 1.07 to 1.36 times as long in sum as the best tile at
 /// 320 to 768 rows and 1.16 to 1.18 times at 1352 and 1408 rows.
+///
+/// The last section holds rows for the projection shapes of Llama-3.2-1B
+/// (fused QKV with its LoRA columns) and Qwen2.5-0.5B that no earlier sweep
+/// covered. Each is the winner of `FERROTENSOR_AUTOTUNE=1` on an NVIDIA A10G
+/// (g5.2xlarge), in a LoRA rank 8 fine-tune of batch 1 x 8 accumulation at
+/// sequence length 256, that beat the static pick of that shape by at least
+/// 5%, and it keeps no row an earlier sweep measured. The rows are used on any
+/// discrete GPU whose tiles fit them (see [`plan`]); on another card they are
+/// a guess from this one, and `FERROTENSOR_AUTOTUNE=1` times that card's own
+/// candidates and replaces them in its cache. A card whose tile does not fit
+/// gets the tile lists, as before.
 const TUNED: &[Tuned] = &[
     // SmolLM2-135M
     Tuned::new(256, true, 576, 192, CoopTile::T32X64_W16X16_K64_DB, 1),
@@ -448,6 +459,41 @@ const TUNED: &[Tuned] = &[
         CoopTile::T128X128_W64X64_K32_PF,
         5,
     ),
+    // Llama-3.2-1B, autotuned on an A10G
+    Tuned::new(64, true, 3096, 2048, CoopTile::T64X64_W16X32_K32_DB, 5),
+    Tuned::new(128, true, 3096, 2048, CoopTile::T64X64_W16X32_K32_DB, 3),
+    Tuned::new(192, true, 3096, 2048, CoopTile::T32X64_W16X16_K64_DB, 1),
+    Tuned::new(64, false, 2048, 3096, CoopTile::T64X64_W16X32_K32_DB, 3),
+    Tuned::new(128, false, 2048, 3096, CoopTile::T128X64_W32X32_K32_PF, 3),
+    Tuned::new(192, false, 2048, 3096, CoopTile::T64X64_W32X32_K32_PF, 1),
+    // Qwen2.5-0.5B, autotuned on an A10G
+    Tuned::new(64, false, 896, 128, CoopTile::T32X32_W16X16_K32, 14),
+    Tuned::new(128, false, 896, 128, CoopTile::T32X32_W16X16_K64_DB, 5),
+    Tuned::new(192, false, 896, 128, CoopTile::T64X64_W16X32_K32_DB, 7),
+    Tuned::new(64, true, 128, 896, CoopTile::T32X32_W16X16_K64_DB, 1),
+    Tuned::new(128, true, 128, 896, CoopTile::T32X32_W16X16_K64_DB, 1),
+    Tuned::new(192, true, 128, 896, CoopTile::T32X64_W16X16_K64_DB, 1),
+    Tuned::new(128, false, 896, 896, CoopTile::T32X32_W16X16_K64_DB, 1),
+    Tuned::new(192, false, 896, 896, CoopTile::T64X64_W16X32_K32_DB, 3),
+    Tuned::new(64, true, 896, 896, CoopTile::T32X32_W16X16_K32, 7),
+    Tuned::new(128, true, 896, 896, CoopTile::T32X64_W16X16_K64_DB, 3),
+    Tuned::new(192, true, 896, 896, CoopTile::T64X64_W16X32_K32_DB, 3),
+    Tuned::new(64, false, 4864, 896, CoopTile::T32X64_W16X16_K64_DB, 11),
+    Tuned::new(128, false, 4864, 896, CoopTile::T64X64_W32X32_K32_PF, 8),
+    Tuned::new(192, false, 4864, 896, CoopTile::T64X64_W32X32_K32_PF, 6),
+    Tuned::new(64, true, 4864, 896, CoopTile::T32X64_W16X16_K64_DB, 8),
+    Tuned::new(128, true, 4864, 896, CoopTile::T64X64_W32X32_K32_PF, 8),
+    Tuned::new(192, true, 4864, 896, CoopTile::T64X64_W32X32_K32, 8),
+    Tuned::new(64, false, 151936, 896, CoopTile::T64X64_W32X32_K32_PF, 12),
+    Tuned::new(128, false, 151936, 896, CoopTile::T64X64_W32X32_K32_PF, 8),
+    Tuned::new(64, false, 896, 4864, CoopTile::T32X64_W16X16_K64_DB, 1),
+    Tuned::new(128, false, 896, 4864, CoopTile::T128X64_W32X32_K32_PF, 1),
+    Tuned::new(192, false, 896, 4864, CoopTile::T64X64_W32X32_K32_PF, 1),
+    Tuned::new(64, true, 896, 4864, CoopTile::T32X32_W16X16_K64_DB, 1),
+    Tuned::new(128, true, 896, 4864, CoopTile::T64X64_W16X32_K32_DB, 1),
+    Tuned::new(192, true, 896, 4864, CoopTile::T64X64_W32X32_K32_PF, 1),
+    Tuned::new(64, true, 896, 151936, CoopTile::T32X32_W16X16_K64_DB, 1),
+    Tuned::new(128, true, 896, 151936, CoopTile::T64X64_W32X32_K32_PF, 1),
 ];
 
 /// The size of a fragment row: the rows of a product are rounded up to a
@@ -1107,6 +1153,47 @@ mod tests {
         (1280, false, 49152, 2048, "128x128/w64x64/k32/db/pf s5"),
     ];
 
+    /// The winners of `FERROTENSOR_AUTOTUNE=1` on an NVIDIA A10G for the
+    /// products of LoRA training at up to 256 rows that had no row: `(bucket
+    /// rows, a@bT, k, n, configuration)`.
+    const BENCH_AUTOTUNE: &[(u32, bool, u32, u32, &str)] = &[
+        // Llama-3.2-1B
+        (64, true, 3096, 2048, "64x64/w16x32/k32/db s5"),
+        (128, true, 3096, 2048, "64x64/w16x32/k32/db s3"),
+        (192, true, 3096, 2048, "32x64/w16x16/k64/db s1"),
+        (64, false, 2048, 3096, "64x64/w16x32/k32/db s3"),
+        (128, false, 2048, 3096, "128x64/w32x32/k32/db/pf s3"),
+        (192, false, 2048, 3096, "64x64/w32x32/k32/db/pf s1"),
+        // Qwen2.5-0.5B
+        (64, false, 896, 128, "32x32/w16x16/k32 s14"),
+        (128, false, 896, 128, "32x32/w16x16/k64/db s5"),
+        (192, false, 896, 128, "64x64/w16x32/k32/db s7"),
+        (64, true, 128, 896, "32x32/w16x16/k64/db s1"),
+        (128, true, 128, 896, "32x32/w16x16/k64/db s1"),
+        (192, true, 128, 896, "32x64/w16x16/k64/db s1"),
+        (128, false, 896, 896, "32x32/w16x16/k64/db s1"),
+        (192, false, 896, 896, "64x64/w16x32/k32/db s3"),
+        (64, true, 896, 896, "32x32/w16x16/k32 s7"),
+        (128, true, 896, 896, "32x64/w16x16/k64/db s3"),
+        (192, true, 896, 896, "64x64/w16x32/k32/db s3"),
+        (64, false, 4864, 896, "32x64/w16x16/k64/db s11"),
+        (128, false, 4864, 896, "64x64/w32x32/k32/db/pf s8"),
+        (192, false, 4864, 896, "64x64/w32x32/k32/db/pf s6"),
+        (64, true, 4864, 896, "32x64/w16x16/k64/db s8"),
+        (128, true, 4864, 896, "64x64/w32x32/k32/db/pf s8"),
+        (192, true, 4864, 896, "64x64/w32x32/k32 s8"),
+        (64, false, 151936, 896, "64x64/w32x32/k32/db/pf s12"),
+        (128, false, 151936, 896, "64x64/w32x32/k32/db/pf s8"),
+        (64, false, 896, 4864, "32x64/w16x16/k64/db s1"),
+        (128, false, 896, 4864, "128x64/w32x32/k32/db/pf s1"),
+        (192, false, 896, 4864, "64x64/w32x32/k32/db/pf s1"),
+        (64, true, 896, 4864, "32x32/w16x16/k64/db s1"),
+        (128, true, 896, 4864, "64x64/w16x32/k32/db s1"),
+        (192, true, 896, 4864, "64x64/w32x32/k32/db/pf s1"),
+        (64, true, 896, 151936, "32x32/w16x16/k64/db s1"),
+        (128, true, 896, 151936, "64x64/w32x32/k32/db/pf s1"),
+    ];
+
     /// The products whose selected configuration differs from the bench's:
     /// the bench winner split K and the best unsplit one was within 10% of it.
     const UNSPLIT: &[(u32, bool, u32, u32, &str)] = &[
@@ -1122,14 +1209,16 @@ mod tests {
                 + BENCH_1024.len()
                 + BENCH_MID.len()
                 + BENCH_LARGE.len()
-                + BENCH_SMALL.len(),
+                + BENCH_SMALL.len()
+                + BENCH_AUTOTUNE.len(),
             TUNED.len()
         );
         let tables = BENCH_1024
             .iter()
             .chain(BENCH_MID)
             .chain(BENCH_LARGE)
-            .chain(BENCH_SMALL);
+            .chain(BENCH_SMALL)
+            .chain(BENCH_AUTOTUNE);
         for &(m, transposed_b, k, n, winner) in tables {
             let got = plan((m, k, n), transposed_b, (160, true), all).expect("a tile fits");
             let name = format!("{} s{}", got.tile.name(), got.split);
@@ -1316,7 +1405,7 @@ mod tests {
         let all = |_: CoopTile| true;
         // Each row count of a bucket (rounded up to a multiple of 16) runs
         // what the bucket's own row count runs, split included.
-        for &(bucket, transposed_b, k, n, _) in BENCH_SMALL {
+        for &(bucket, transposed_b, k, n, _) in BENCH_SMALL.iter().chain(BENCH_AUTOTUNE) {
             let rows: &[u32] = match bucket {
                 64 => &[17, 33, 50, 64],
                 128 => &[65, 100, 128],
