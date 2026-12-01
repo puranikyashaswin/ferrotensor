@@ -580,8 +580,7 @@ impl ComputeEngine {
                 "a Q8 weight is read as `a @ b` or `a @ b^T` only"
             );
             let transposed_b = matches!(layout, Layout::TransposedB);
-            self.matmul_q8(ctx, transposed_b, (m, k, n), [a, b, out], ep);
-            return None;
+            return self.matmul_q8(ctx, transposed_b, (m, k, n), [a, b, out], ep);
         }
         let coop_layout = match layout {
             Layout::Plain => Some(false),
