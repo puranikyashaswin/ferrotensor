@@ -7,18 +7,35 @@
 //!
 //! With `FERROTENSOR_AUTOTUNE=1`, each product (a [`TuneKey`]: layout, kernel
 //! variant, row bucket, N and K) starts a trial on its first occurrence. The
-//! candidates are the static pick and up to seven other tiles, each with K
-//! whole or split to fill the GPU. Products of up to 256 rows (a batch of 1
-//! at 256 tokens, or a padded micro-batch) have six tiles per row bucket and
-//! K split into 1, 2, 3, 4, 6 or 8 slices or to fill the GPU, since a
-//! `matmul_bench --tiles` sweep on an A10G found the static rule 1.4 to 3
-//! times slower than the best of those at many of them. Every later occurrence runs the candidate
-//! with the fewest timings so far as the real dispatch, since all candidates
-//! compute the same product, and tags it so the context reads its GPU time
-//! back from timestamp queries (see `kernel_timing`), at the wait the trainer
-//! already does. After [`TIMINGS`] timings of each candidate the key settles
-//! on the one with the lowest median, unless the static pick is within
-//! [`MARGIN`] of it. Settled keys cost one hash lookup per product.
+//! candidates are the static pick and up to seven others, the largest tiles
+//! first, each with K whole or split into 2 or 4 slices or to fill the GPU.
+//! Products of up to 256 rows (a batch of 1 at 256 tokens, or a padded
+//! micro-batch) have six tiles per row bucket and K split into 1, 2, 3, 4, 6
+//! or 8 slices or to fill the GPU, since a `matmul_bench --tiles` sweep on an
+//! A10G found the static rule 1.4 to 3 times slower than the best of those at
+//! many of them. An occurrence runs the candidate with the fewest timings so
+//! far as the real dispatch, since all candidates compute the same product,
+//! and tags it so the context reads its GPU time back from timestamp queries
+//! (see `kernel_timing`), at the wait the trainer already does. After
+//! [`TIMINGS`] timings of each candidate the key settles on the fastest
+//! candidate, unless the static pick is within [`MARGIN`] of it. Settled keys
+//! cost one hash lookup per product.
+//!
+//! Above 256 rows, the products of a training step at the batch's rows, which
+//! come once per layer, a product takes one timing at a time: until that one
+//! is read back, its other occurrences run the static pick untimed, and a
+//! candidate's time is the fastest of its timings (up to 256 rows, the
+//! median). On an H100 NVL such a product used to take all its timings in the
+//! run's first one or two steps, while kernels were still being compiled and
+//! the GPU idled between them at 345 to 630 MHz, where tiles without prefetch
+//! timed faster than tiles twice as fast at full clock. Spread over the steps,
+//! the static pick still takes its first timings in those steps, since each
+//! round of timings starts with it; the fastest of three passes over them.
+//! The candidates there are ordered by tile size first: ordered by how full
+//! the last wave is, the eight were the static pick and seven tiles 32 or 64
+//! wide, never a `128x256` tile, which, replayed one at a time on that GPU,
+//! was the fastest tile on 14 of the 22 products of SmolLM2-1.7B's step at 492
+//! and 888 rows (see [`candidates`]).
 //!
 //! The settled choices are saved to a cache file (see
 //! [`autotune_cache`](super::autotune_cache)), so a later run on the same
@@ -80,6 +97,13 @@ const SMALL_MAX_CANDIDATES: usize = 48;
 /// Slices of K, besides one and the split that fills the GPU, that a product
 /// of up to 256 rows tries.
 const SMALL_SPLITS: [u32; 5] = [2, 3, 4, 6, 8];
+
+/// Slices of K, besides one and the split that fills the GPU, that a product
+/// of more than 256 rows tries. Replayed one at a time on an H100 NVL under a
+/// `128x256` tile, the products of SmolLM2-1.7B with N 2048 at 888 rows ran
+/// 1.4 to 2.2 times slower with K whole than with their best split, 1.3 to
+/// 1.5 times slower in 3 slices, and within 13% of it in 2 or 4.
+const LARGE_SPLITS: [u32; 2] = [2, 4];
 
 /// Most candidates the key's row bucket may time.
 fn max_candidates(bucket: u32) -> usize {
@@ -291,10 +315,12 @@ fn fill(workgroups: u64, target: u32) -> f64 {
 /// The configurations worth timing for an `m x k x n` product, best first:
 /// every tile that fits the device and has at most twice the bucket's rows
 /// in a workgroup, each with K whole and, when its grid reaches under twice
-/// `target` workgroups, with K split to fill the GPU. Up to 256 rows only the
-/// bucket's [`tune_tiles`] are tried, each also with K split into
-/// [`SMALL_SPLITS`] slices. They are ordered by how full the last wave of
-/// workgroups is, then by tile size, then by their order in the tile list.
+/// `target` workgroups, with K split to fill the GPU and into
+/// [`LARGE_SPLITS`] slices. They are ordered by tile size, largest first, then
+/// by how full the last wave of workgroups is, then by their order in the
+/// tile list. Up to 256 rows only the bucket's [`tune_tiles`] are tried, with
+/// K split into [`SMALL_SPLITS`] slices instead, ordered by how full the last
+/// wave is first and then by tile size.
 pub(super) fn candidates(
     (m, k, n): (u32, u32, u32),
     bucket: u32,
@@ -320,9 +346,8 @@ pub(super) fn candidates(
         found.push((CoopConfig { tile, split: 1 }, fill(groups, target)));
         if groups < 2 * u64::from(target) {
             let mut splits = vec![split_to_fill(tile, (m, k, n), target)];
-            if small {
-                splits.extend(SMALL_SPLITS.iter().map(|&s| split_k(k, tile.bk, s).0));
-            }
+            let more: &[u32] = if small { &SMALL_SPLITS } else { &LARGE_SPLITS };
+            splits.extend(more.iter().map(|&s| split_k(k, tile.bk, s).0));
             let mut seen = vec![1];
             for split in splits {
                 if !seen.contains(&split) {
@@ -334,10 +359,18 @@ pub(super) fn candidates(
         }
     }
     let area = |c: &CoopConfig| c.tile.bm * c.tile.bn;
-    found.sort_by(|a, b| {
-        b.1.total_cmp(&a.1)
-            .then_with(|| area(&b.0).cmp(&area(&a.0)))
-    });
+    if small {
+        found.sort_by(|a, b| {
+            b.1.total_cmp(&a.1)
+                .then_with(|| area(&b.0).cmp(&area(&a.0)))
+        });
+    } else {
+        found.sort_by(|a, b| {
+            area(&b.0)
+                .cmp(&area(&a.0))
+                .then_with(|| b.1.total_cmp(&a.1))
+        });
+    }
     found.into_iter().map(|(config, _)| config).collect()
 }
 
@@ -346,6 +379,26 @@ fn median(times: &[u64]) -> u64 {
     let mut sorted = times.to_vec();
     sorted.sort_unstable();
     sorted.get(sorted.len() / 2).copied().unwrap_or(u64::MAX)
+}
+
+/// A candidate's time from its timings `times` in a key of the `bucket`
+/// (`u64::MAX` for none): the fastest above 256 rows, the median up to 256
+/// (see the module documentation).
+fn candidate_time(times: &[u64], bucket: u32) -> u64 {
+    if bucket > 256 {
+        times.iter().copied().min().unwrap_or(u64::MAX)
+    } else {
+        median(times)
+    }
+}
+
+/// What [`candidate_time`] takes in the `bucket`, for the log.
+fn time_kind(bucket: u32) -> &'static str {
+    if bucket > 256 {
+        "fastest"
+    } else {
+        "median"
+    }
 }
 
 /// `nanos` that a dispatch of `rows` rows took, as it would take at the
@@ -359,29 +412,34 @@ fn nanos_at_bucket_rows(nanos: u64, rows: u32, bucket: u32) -> u64 {
     u64::try_from(u128::from(nanos) * reference / rows).unwrap_or(u64::MAX)
 }
 
-/// The index of the candidate to settle on and its median time in
-/// nanoseconds, once every candidate has [`TIMINGS`] timings (`u64::MAX` for
-/// a timing that was unusable). Candidate 0 is the static pick: another
-/// candidate wins only with a median at least [`MARGIN`] below its.
-fn winner(times: &[Vec<u64>]) -> Option<(usize, u64)> {
+/// The index of the candidate to settle on and its time in nanoseconds (see
+/// [`candidate_time`]) in a key of the `bucket`, once every candidate has
+/// [`TIMINGS`] timings (`u64::MAX` for a timing that was unusable). Candidate
+/// 0 is the static pick: another candidate wins only with a time at least
+/// [`MARGIN`] below its.
+fn winner(times: &[Vec<u64>], bucket: u32) -> Option<(usize, u64)> {
     if times.is_empty() || times.iter().any(|t| t.len() < TIMINGS) {
         return None;
     }
-    let medians: Vec<(usize, u64)> = times.iter().map(|t| median(t)).enumerate().collect();
-    choose(&medians)
+    let each: Vec<(usize, u64)> = times
+        .iter()
+        .map(|t| candidate_time(t, bucket))
+        .enumerate()
+        .collect();
+    choose(&each)
 }
 
 /// What a trial that has not finished settles on when the run ends: the
 /// rule of [`winner`] over the candidates with at least `need` timings.
 /// `None` while the static pick has fewer.
-fn incumbent(times: &[Vec<u64>], need: usize) -> Option<(usize, u64)> {
-    let medians: Vec<(usize, u64)> = times
+fn incumbent(times: &[Vec<u64>], need: usize, bucket: u32) -> Option<(usize, u64)> {
+    let each: Vec<(usize, u64)> = times
         .iter()
         .enumerate()
         .filter(|(_, t)| t.len() >= need)
-        .map(|(i, t)| (i, median(t)))
+        .map(|(i, t)| (i, candidate_time(t, bucket)))
         .collect();
-    choose(&medians)
+    choose(&each)
 }
 
 /// Timings a candidate needs before a trial still open when the run ends
@@ -401,17 +459,17 @@ fn timings_to_settle_at_end(bucket: u32) -> usize {
     }
 }
 
-/// The candidate with the lowest of `medians` (candidate index and median
-/// nanoseconds) when that median is at least [`MARGIN`] below the static
+/// The candidate with the lowest of `times` (candidate index and time in
+/// nanoseconds) when that time is at least [`MARGIN`] below the static
 /// pick's (candidate 0), else the static pick. `None` without candidate 0.
-fn choose(medians: &[(usize, u64)]) -> Option<(usize, u64)> {
-    let static_median = medians.iter().find(|&&(i, _)| i == 0)?.1;
-    let &(best, best_median) = medians.iter().min_by_key(|&&(i, m)| (m, i))?;
-    let faster = (best_median as f64) < (static_median as f64) * (1.0 - MARGIN);
+fn choose(times: &[(usize, u64)]) -> Option<(usize, u64)> {
+    let static_time = times.iter().find(|&&(i, _)| i == 0)?.1;
+    let &(best, best_time) = times.iter().min_by_key(|&&(i, t)| (t, i))?;
+    let faster = (best_time as f64) < (static_time as f64) * (1.0 - MARGIN);
     Some(if faster {
-        (best, best_median)
+        (best, best_time)
     } else {
-        (0, static_median)
+        (0, static_time)
     })
 }
 
@@ -422,6 +480,9 @@ struct Trial {
     dispatched: Vec<usize>,
     /// Timings of each candidate in nanoseconds.
     times: Vec<Vec<u64>>,
+    /// Whether a timing of a product of more than 256 rows is on its way
+    /// back; until it arrives the product runs the static pick untimed.
+    waiting: bool,
 }
 
 /// A dispatch (or two, with K split) whose timestamps have not all arrived.
@@ -584,12 +645,16 @@ impl Tuner {
                     candidates: list,
                     dispatched: vec![0; count],
                     times: vec![Vec::new(); count],
+                    waiting: false,
                 },
             );
         }
         let Some(trial) = self.trials.get_mut(&key) else {
             return run(static_cfg);
         };
+        if trial.waiting {
+            return run(static_cfg);
+        }
         let next = trial
             .dispatched
             .iter()
@@ -610,6 +675,10 @@ impl Tuner {
         if let Some(count) = trial.dispatched.get_mut(candidate) {
             *count += 1;
         }
+        // Above 256 rows the next timing waits until this one is read back,
+        // at a wait for the GPU, so that a product's timings fall in
+        // different steps.
+        trial.waiting = key.m_bucket > 256;
         let sample = self.next_sample;
         self.next_sample += 1;
         let split = split_k(key.k, config.tile.bk, config.split).0;
@@ -658,6 +727,7 @@ impl Tuner {
             nanos_at_bucket_rows(done.nanos, done.rows, done.key.m_bucket)
         };
         if let Some(trial) = self.trials.get_mut(&done.key) {
+            trial.waiting = false;
             if let Some(times) = trial.times.get_mut(done.candidate) {
                 times.push(value);
             }
@@ -667,7 +737,11 @@ impl Tuner {
 
     /// Settles `key` if every candidate has its timings.
     fn settle(&mut self, key: TuneKey) {
-        let Some(choice) = self.trials.get(&key).and_then(|t| winner(&t.times)) else {
+        let Some(choice) = self
+            .trials
+            .get(&key)
+            .and_then(|t| winner(&t.times, key.m_bucket))
+        else {
             return;
         };
         if self.commit(key, choice, "") {
@@ -688,7 +762,7 @@ impl Tuner {
             let need = timings_to_settle_at_end(key.m_bucket);
             let Some((choice, timed)) = self.trials.get(&key).and_then(|t| {
                 let timed = t.times.iter().filter(|times| times.len() >= need).count();
-                incumbent(&t.times, need).map(|choice| (choice, timed))
+                incumbent(&t.times, need, key.m_bucket).map(|choice| (choice, timed))
             }) else {
                 continue;
             };
@@ -703,8 +777,9 @@ impl Tuner {
         self.save();
     }
 
-    /// Settles `key` on candidate `best` of its trial, whose median is
-    /// `nanos`, and logs it with `note` appended. Returns whether it settled.
+    /// Settles `key` on candidate `best` of its trial, whose time is `nanos`
+    /// (see [`candidate_time`]), and logs it with `note` appended. Returns
+    /// whether it settled.
     fn commit(&mut self, key: TuneKey, (best, nanos): (usize, u64), note: &str) -> bool {
         let Some(trial) = self.trials.get(&key) else {
             return false;
@@ -715,12 +790,13 @@ impl Tuner {
         if let Some((&first, times)) = trial.candidates.first().zip(trial.times.first()) {
             let name = |c: CoopConfig| format!("{} split {}", c.tile.name(), c.split);
             log::info!(
-                "autotune: {} chose {} ({} ns median) over the static {} ({} ns) from {} candidates{note}",
+                "autotune: {} chose {} ({} ns {}) over the static {} ({} ns) from {} candidates{note}",
                 key.line_key(),
                 name(config),
                 nanos,
+                time_kind(key.m_bucket),
                 name(first),
-                median(times),
+                candidate_time(times, key.m_bucket),
                 trial.candidates.len()
             );
         }
@@ -729,9 +805,9 @@ impl Tuner {
         // A key whose timings were all unusable runs the static pick this run
         // and is not saved.
         if nanos != u64::MAX {
-            let median_us = nanos as f64 / 1000.0;
+            let time_us = nanos as f64 / 1000.0;
             self.entries
-                .insert(key.line_key(), Choice { config, median_us });
+                .insert(key.line_key(), Choice { config, time_us });
             self.dirty = true;
         }
         true
@@ -780,6 +856,10 @@ mod tests {
 
     const KEY: (LoaderKind, EpilogueKind) = (LoaderKind::Plain, EpilogueKind::AlphaBeta);
     const HEADER: &str = "adapter=fake";
+
+    /// A row bucket of up to 256 rows, and one above.
+    const SMALL: u32 = 256;
+    const LARGE: u32 = 1024;
 
     fn cfg(tile: CoopTile, split: u32) -> CoopConfig {
         CoopConfig { tile, split }
@@ -869,7 +949,7 @@ mod tests {
         assert_eq!(drive(&mut t, key(), (A, &[B, C, D]), &time_of), (C, 0));
         let entry = t.entries[&key().line_key()];
         assert_eq!(entry.config, C);
-        assert!((entry.median_us - 500.0).abs() < 1e-9);
+        assert!((entry.time_us - 500.0).abs() < 1e-9);
         assert!(t.dirty);
     }
 
@@ -896,17 +976,95 @@ mod tests {
         let clear = |c: CoopConfig| if c == B { 960_000 } else { 1_000_000 };
         let mut t = tuner(BTreeMap::new(), DEFAULT_BUDGET);
         assert_eq!(drive(&mut t, key(), (A, &[B]), &clear).0, B);
-        // The median ignores one slow timing in three.
+        // Up to 256 rows the median ignores one slow timing in three.
         assert_eq!(
-            winner(&[vec![100, 100, 100], vec![10, 90, 5_000]]),
+            winner(&[vec![100, 100, 100], vec![10, 90, 5_000]], SMALL),
             Some((1, 90))
         );
         assert_eq!(
-            winner(&[vec![100, 100, 100], vec![10, 99, 5_000]]),
+            winner(&[vec![100, 100, 100], vec![10, 99, 5_000]], SMALL),
             Some((0, 100))
         );
-        assert_eq!(winner(&[vec![100, 100]]), None);
-        assert_eq!(winner(&[]), None);
+        assert_eq!(winner(&[vec![100, 100]], SMALL), None);
+        assert_eq!(winner(&[], SMALL), None);
+    }
+
+    #[test]
+    fn above_256_rows_a_candidate_counts_its_fastest_timing() {
+        // A static pick timed in three steps of an H100 run, the first two
+        // still compiling kernels at a low clock (us at 888 rows): its
+        // fastest timing is its time, and a candidate of 600 us is slower.
+        let times = [vec![1_431, 769, 385], vec![600, 600, 600]];
+        assert_eq!(winner(&times, LARGE), Some((0, 385)));
+        // Up to 256 rows the median still decides.
+        assert_eq!(winner(&times, SMALL), Some((1, 600)));
+        // So does a trial settled when the run ends.
+        assert_eq!(
+            incumbent(&[vec![1_431, 385], vec![600]], 1, LARGE),
+            Some((0, 385))
+        );
+        // Through the tuner: the static pick A (1000 us) is timed first in
+        // each round, its first two timings 3 and 2 times slow; B takes
+        // 980 us, within the margin of A.
+        let a_timings = std::cell::Cell::new(0_u32);
+        let time = |c: CoopConfig| {
+            if c != A {
+                return 980_000;
+            }
+            a_timings.set(a_timings.get() + 1);
+            match a_timings.get() {
+                1 => 3_000_000,
+                2 => 2_000_000,
+                _ => 1_000_000,
+            }
+        };
+        let large = TuneKey::new(true, KEY, (LARGE, 2048, 2048));
+        let mut t = tuner(BTreeMap::new(), DEFAULT_BUDGET);
+        assert_eq!(drive(&mut t, large, (A, &[B]), &time).0, A);
+        a_timings.set(0);
+        let mut t = tuner(BTreeMap::new(), DEFAULT_BUDGET);
+        assert_eq!(drive(&mut t, key(), (A, &[B]), &time).0, B);
+    }
+
+    #[test]
+    fn above_256_rows_a_product_takes_its_next_timing_after_the_last_is_read_back() {
+        let large = TuneKey::new(true, KEY, (LARGE, 2048, 2048));
+        let mut t = tuner(BTreeMap::new(), DEFAULT_BUDGET);
+        let list = || vec![B, C, D];
+        let first = t.pick(large, LARGE, A, &any, &list);
+        let Some(sample) = first.sample else {
+            panic!("the first occurrence starts the trial with a timing");
+        };
+        // Until that timing is read back, the product's other occurrences
+        // run the static pick untimed.
+        for _ in 0..5 {
+            let again = t.pick(large, LARGE, A, &any, &list);
+            assert_eq!((again.config, again.sample), (A, None));
+        }
+        // Another product is not held back by it.
+        let other = TuneKey::new(false, KEY, (LARGE, 2048, 2048));
+        assert!(t.pick(other, LARGE, A, &any, &list).sample.is_some());
+        t.record(sample, Some(Duration::from_nanos(time_of(first.config))));
+        let next = t.pick(large, LARGE, A, &any, &list);
+        assert_eq!(next.config, B);
+        assert!(next.sample.is_some());
+        // A timing with K split waits for both of its dispatches.
+        let split = cfg(B.tile, 2);
+        let mut t = tuner(BTreeMap::new(), DEFAULT_BUDGET);
+        let list = || vec![A];
+        let first = t.pick(large, LARGE, split, &any, &list);
+        let sample = first.sample.expect("a timing");
+        t.record(sample, Some(Duration::from_micros(300)));
+        assert_eq!(t.pick(large, LARGE, split, &any, &list).sample, None);
+        t.record(sample, Some(Duration::from_micros(100)));
+        assert_eq!(t.pick(large, LARGE, split, &any, &list).config, A);
+        // Up to 256 rows every occurrence is a timing, as before.
+        let mut t = tuner(BTreeMap::new(), DEFAULT_BUDGET);
+        let list = || vec![B, C, D];
+        let timed = (0..4)
+            .filter(|_| t.pick(key(), SMALL, A, &any, &list).sample.is_some())
+            .count();
+        assert_eq!(timed, 4);
     }
 
     #[test]
@@ -1028,27 +1186,37 @@ mod tests {
         assert_eq!(drive(&mut t, key(), (A, &[B, C, D]), &time_of), (C, 0));
         let entry = t.entries[&key().line_key()];
         assert_eq!(entry.config, C);
-        assert!((entry.median_us - 500.0).abs() < 1e-9);
+        assert!((entry.time_us - 500.0).abs() < 1e-9);
         assert!(t.dirty);
     }
 
     #[test]
     fn an_unfinished_trial_keeps_the_static_pick_unless_another_beats_the_margin() {
-        assert_eq!(incumbent(&[vec![100], vec![98], vec![]], 1), Some((0, 100)));
         assert_eq!(
-            incumbent(&[vec![100, 100], vec![], vec![90]], 1),
+            incumbent(&[vec![100], vec![98], vec![]], 1, SMALL),
+            Some((0, 100))
+        );
+        assert_eq!(
+            incumbent(&[vec![100, 100], vec![], vec![90]], 1, SMALL),
             Some((2, 90))
         );
         // The static pick not timed yet, or nothing timed: nothing to settle.
-        assert_eq!(incumbent(&[vec![], vec![90]], 1), None);
-        assert_eq!(incumbent(&[], 1), None);
+        assert_eq!(incumbent(&[vec![], vec![90]], 1, SMALL), None);
+        assert_eq!(incumbent(&[], 1, SMALL), None);
         // Where three timings are needed, candidates with fewer are left out,
         // and the whole trial while the static pick has fewer.
         assert_eq!(
-            incumbent(&[vec![100, 100, 100], vec![90, 90], vec![95, 95, 95]], 3),
+            incumbent(
+                &[vec![100, 100, 100], vec![90, 90], vec![95, 95, 95]],
+                3,
+                SMALL
+            ),
             Some((2, 95))
         );
-        assert_eq!(incumbent(&[vec![100, 100], vec![90, 90, 90]], 3), None);
+        assert_eq!(
+            incumbent(&[vec![100, 100], vec![90, 90, 90]], 3, SMALL),
+            None
+        );
         // A static pick whose only timing was unusable runs this run and is
         // not saved.
         let mut t = tuner(BTreeMap::new(), DEFAULT_BUDGET);
@@ -1121,7 +1289,7 @@ mod tests {
             key().line_key(),
             Choice {
                 config: D,
-                median_us: 321.0,
+                time_us: 321.0,
             },
         );
         let mut t = tuner(entries, DEFAULT_BUDGET);
@@ -1137,7 +1305,7 @@ mod tests {
             key().line_key(),
             Choice {
                 config: D,
-                median_us: 1.0,
+                time_us: 1.0,
             },
         );
         let mut t = tuner(entries, DEFAULT_BUDGET);
@@ -1249,20 +1417,44 @@ mod tests {
     }
 
     #[test]
-    fn large_buckets_keep_the_old_candidates_and_cap() {
+    fn large_buckets_list_the_largest_tiles_first_with_k_split_2_and_4() {
         let all = |_: CoopTile| true;
         assert_eq!(max_candidates(256), SMALL_MAX_CANDIDATES);
         assert_eq!(max_candidates(512), MAX_CANDIDATES);
-        // At 1024 rows a tile has K whole or K split to fill: never 2, 3, 4
-        // slices unless that is the fill split.
-        for c in candidates((1024, 2048, 2048), 1024, 160, &all) {
-            let (gx, gy) = c.tile.groups(1024, 2048);
-            let groups = u64::from(gx) * u64::from(gy);
-            let fill_split = split_to_fill(c.tile, (1024, 2048, 2048), 160);
-            assert!(
-                c.split == 1 || (groups < 320 && c.split == fill_split),
-                "{c:?}"
-            );
+        let dims = (1024, 2048, 2048);
+        let got = candidates(dims, 1024, 160, &all);
+        // The 128x256 and 256x128 tiles come first, and no tile comes after
+        // a smaller one.
+        let area = |c: &CoopConfig| c.tile.bm * c.tile.bn;
+        assert_eq!(got.first().map(area), Some(128 * 256));
+        for pair in got.windows(2) {
+            assert!(area(&pair[0]) >= area(&pair[1]), "{pair:?}");
+        }
+        // 1024 x 2048 under a 128x256 tile is 64 groups, under two waves of
+        // 160: K whole, in 2 and 4 slices, and split to fill.
+        let first = got[0].tile;
+        let splits: Vec<u32> = got
+            .iter()
+            .filter(|c| c.tile == first)
+            .map(|c| c.split)
+            .collect();
+        for s in [1, 2, 4, split_to_fill(first, dims, 160)] {
+            assert!(splits.contains(&s), "{first:?} {splits:?}");
+        }
+        // No other slices: never 3, 6 or 8 unless that is the fill split.
+        for c in &got {
+            let listed = [
+                1,
+                split_k(2048, c.tile.bk, 2).0,
+                split_k(2048, c.tile.bk, 4).0,
+                split_to_fill(c.tile, dims, 160),
+            ];
+            assert!(listed.contains(&c.split), "{c:?}");
+        }
+        // A grid of two waves or more is timed with K whole only: 4096 x 8192
+        // is 1024 groups or more under every tile.
+        for c in candidates((4096, 2048, 8192), 4096, 160, &all) {
+            assert_eq!(c.split, 1, "{c:?}");
         }
     }
 
