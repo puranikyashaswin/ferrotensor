@@ -728,6 +728,28 @@ once, to the file's type, not first to the base's). The export runs on the host 
 one row at a time, like `merge`. `--json` prints
 `{"out_file", "tensors", "merged"}`.
 
+`--adapter-only` (with `--lora`) writes the adapter alone, as llama.cpp's
+`convert_lora_to_gguf.py` writes one, to apply over the model's own GGUF
+with llama.cpp's `--lora FILE`:
+
+```bash
+cargo run -p ferrotensor-cli --release -- export-gguf --model ./data/models/SmolLM2-360M-Instruct \
+  --lora ./runs/sft/lora_adapters.safetensors --adapter-only --out ./data/sft-adapter.gguf
+llama-server -m ./data/SmolLM2-360M-Instruct.gguf --lora ./data/sft-adapter.gguf
+```
+
+The file holds `general.type` `adapter`, `adapter.type` `lora` and
+`adapter.lora.alpha`, and for each adapted weight `<tensor>.lora_a`
+(`[rank, in]`) and `<tensor>.lora_b` (`[out, rank]`) in f32, named after
+the weight's tensor in the model's GGUF; for `llama` the rows of `lora_b`
+of the query and key projections move as the weights' rows do. llama.cpp
+adds `alpha / rank * lora_b lora_a` to each weight, which is what the merged
+export adds. The adapter holds no positions, so a scaled RoPE or a sliding
+window in `config.json` does not stop it. A PiSSA adapter (trained on
+residual weights the model's GGUF does not hold), an adapter of the
+embeddings and one of an `lm_head` tied to them are refused with exit code
+2: export those merged. `--json` prints `{"out_file", "tensors", "adapted"}`.
+
 `model_type` `llama` and `qwen2` are written, each as the llama.cpp
 architecture of that name. A `qwen2` file also holds the query, key and value
 biases (`blk.N.attn_q.bias` and so on) and keeps the query and key rows in the
