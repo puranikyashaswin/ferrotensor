@@ -31,7 +31,7 @@ fn ops_inside_no_grad_record_nothing_and_release_their_inputs() {
     let x = Tensor::new(ctx.clone(), UnifiedTensor::new(&ctx, &[1.0, -2.0], &[1, 2]));
 
     let h = Tensor::add(&x, &x, &engine);
-    let h_data = Arc::downgrade(&h.data);
+    let h_data = Arc::downgrade(&h.grad);
     let y = no_grad(|| Tensor::scale(&h, 3.0, &engine));
     drop(h);
     assert!(y.creator.is_none());
@@ -42,9 +42,11 @@ fn ops_inside_no_grad_record_nothing_and_release_their_inputs() {
     );
     assert_eq!(host(&ctx, &y.data), [6.0, -12.0]);
 
-    // Without no_grad the node keeps its input alive.
+    // Without no_grad the node keeps its input in the graph. Scale does not
+    // read the values in backward, so the node holds a stub that shares the
+    // gradient slot, and the slot is what shows the input is still reachable.
     let h = Tensor::add(&x, &x, &engine);
-    let h_data = Arc::downgrade(&h.data);
+    let h_data = Arc::downgrade(&h.grad);
     let y = Tensor::scale(&h, 3.0, &engine);
     drop(h);
     assert!(y.creator.is_some());

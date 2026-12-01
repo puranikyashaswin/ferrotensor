@@ -184,6 +184,40 @@ impl Tensor {
         }
     }
 
+    /// This tensor as a graph edge that holds no values.
+    ///
+    /// The result shares this tensor's gradient slot, creator and
+    /// `requires_grad`, and reports its shape, but its buffer is one element:
+    /// a node that stores it keeps the graph walk and the gradient routing
+    /// without keeping the activation alive until backward. Only a node whose
+    /// backward never reads the input's values may store one. A leaf has no
+    /// activation to free (its owner holds it), so it is returned as it is.
+    pub fn without_values(&self) -> Tensor {
+        if self.creator.is_none() {
+            return self.clone();
+        }
+        let mut stub = UnifiedTensor::empty(&self.ctx, &[1]);
+        stub.shape.clone_from(&self.data.shape);
+        Tensor {
+            data: Arc::new(stub),
+            grad: self.grad.clone(),
+            ctx: self.ctx.clone(),
+            creator: self.creator.clone(),
+            requires_grad: self.requires_grad,
+        }
+    }
+
+    /// The input of a matmul against `weight`, as the node should store it:
+    /// backward reads the input only for the weight's gradient, so a frozen
+    /// weight (a leaf that needs no gradient) leaves it unread.
+    fn saved_for(&self, weight: &Tensor) -> Tensor {
+        if weight.creator.is_none() && !weight.requires_grad {
+            self.without_values()
+        } else {
+            self.clone()
+        }
+    }
+
     /// Backpropagate from this tensor (seeded with ones unless a gradient is
     /// already set) and accumulate gradients into the leaves of its graph.
     /// Gradients of intermediate tensors, this one included (when it requires
@@ -199,7 +233,7 @@ impl Tensor {
             sorted: &mut Vec<Tensor>,
             visited: &mut std::collections::HashSet<*const ()>,
         ) {
-            let ptr = Arc::as_ptr(&tensor.data) as *const ();
+            let ptr = Arc::as_ptr(&tensor.grad) as *const ();
             if visited.contains(&ptr) {
                 return;
             }
@@ -322,7 +356,7 @@ impl Tensor {
             sorted: &mut Vec<Tensor>,
             visited: &mut std::collections::HashSet<*const ()>,
         ) {
-            let ptr = Arc::as_ptr(&tensor.data) as *const ();
+            let ptr = Arc::as_ptr(&tensor.grad) as *const ();
             if visited.contains(&ptr) {
                 return;
             }
@@ -343,7 +377,8 @@ impl Tensor {
 
 /// Backward node of [`Tensor::matmul`].
 pub struct MatMulNode {
-    /// Left operand `[M, K]`.
+    /// Left operand `[M, K]`; holds no values when `b` is a frozen leaf,
+    /// whose backward does not read it.
     pub a: Tensor,
     /// Right operand `[K, N]`.
     pub b: Tensor,
@@ -397,7 +432,7 @@ impl AutogradNode for MatMulNode {
 
 /// Backward node of [`Tensor::matmul_bt`]: `y = a @ b^T`.
 pub struct MatMulBtNode {
-    /// Left operand `[M, K]`.
+    /// Left operand `[M, K]`; holds no values when `b` is a frozen leaf.
     pub a: Tensor,
     /// Right operand `[N, K]`, used as its transpose.
     pub b: Tensor,
@@ -589,9 +624,9 @@ impl AutogradNode for LoraMatMulNode {
 
 /// Backward node of [`Tensor::add`].
 pub struct AddNode {
-    /// Left operand.
+    /// Left operand; holds no values, as backward only reads the gradient.
     pub a: Tensor,
-    /// Right operand.
+    /// Right operand; holds no values.
     pub b: Tensor,
 }
 impl AutogradNode for AddNode {
@@ -1418,7 +1453,7 @@ impl Tensor {
     pub fn reshape(input: &Tensor, new_shape: &[usize]) -> Tensor {
         let out_data = input.data.reshaped(new_shape);
         let node = Arc::new(ReshapeNode {
-            input: input.clone(),
+            input: input.without_values(),
             original_shape: input.data.shape.clone(),
         });
         Tensor::with_creator(input.ctx.clone(), out_data, node)
@@ -1493,7 +1528,7 @@ impl Tensor {
             DType::FP32 => engine.matmul(&a.ctx, &a.data, &b.data, &out_data),
         }
         let node = Arc::new(MatMulNode {
-            a: a.clone(),
+            a: a.saved_for(b),
             b: b.clone(),
         });
         Tensor::with_creator(a.ctx.clone(), out_data, node)
@@ -1532,7 +1567,7 @@ impl Tensor {
             }
         }
         let node = Arc::new(MatMulBtNode {
-            a: a.clone(),
+            a: a.saved_for(b),
             b: b.clone(),
         });
         Tensor::with_creator(a.ctx.clone(), out_data, node)
@@ -1562,7 +1597,7 @@ impl Tensor {
         let out_data = UnifiedTensor::empty(&a.ctx, &out_shape);
         engine.matmul_f16b(&a.ctx, &a.data, half, &out_data);
         let node = Arc::new(MatMulHalfNode {
-            x: a.clone(),
+            x: a.saved_for(w),
             w: w.clone(),
             half: half.clone(),
         });
@@ -1605,8 +1640,8 @@ impl Tensor {
         let out_data = UnifiedTensor::empty(&a.ctx, &a.data.shape);
         engine.add(&a.ctx, &a.data, &b.data, &out_data);
         let node = Arc::new(AddNode {
-            a: a.clone(),
-            b: b.clone(),
+            a: a.without_values(),
+            b: b.without_values(),
         });
         Tensor::with_creator(a.ctx.clone(), out_data, node)
     }
@@ -1626,7 +1661,7 @@ impl Tensor {
         engine.copy_tensor(&input.ctx, &input.data, &out_data, 0);
         engine.gradient_scale(&input.ctx, &out_data, factor);
         let node = Arc::new(ScaleNode {
-            input: input.clone(),
+            input: input.without_values(),
             factor,
         });
         Tensor::with_creator(input.ctx.clone(), out_data, node)
@@ -1636,8 +1671,8 @@ impl Tensor {
         let out_data = UnifiedTensor::empty(&a.ctx, &a.data.shape);
         engine.sub(&a.ctx, &a.data, &b.data, &out_data);
         let node = Arc::new(SubNode {
-            a: a.clone(),
-            b: b.clone(),
+            a: a.without_values(),
+            b: b.without_values(),
         });
         Tensor::with_creator(a.ctx.clone(), out_data, node)
     }
@@ -1748,7 +1783,7 @@ impl Tensor {
         let io = (input.data.as_ref(), &out_data);
         engine.rope_freqs_to(&input.ctx, io, head_dim, pos, (theta, inv_freq));
         let node = Arc::new(RoPENode {
-            input: input.clone(),
+            input: input.without_values(),
             head_dim,
             pos,
             theta,
