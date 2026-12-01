@@ -11,4 +11,10 @@ ours=$("${FERROTENSOR:-ferrotensor}" generate --model "$model" --raw --prompt "$
 theirs=$("$llama" -m "$gguf" -n 16 "$prompt" 2>/dev/null)
 echo "ferrotensor: $ours"
 echo "llama.cpp:   $theirs"
+# A completion with no visible character is part of any text, so it would
+# match whatever llama.cpp printed.
+if [[ "$ours" != *[![:space:]]* ]]; then
+  echo "mismatch: the ferrotensor completion is empty"
+  exit 1
+fi
 if [[ "$theirs" == *"$ours"* ]]; then echo "match"; else echo "mismatch"; exit 1; fi

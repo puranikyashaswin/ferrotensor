@@ -139,6 +139,7 @@ pub async fn run(args: ChatArgs) -> Result<()> {
                 "new_tokens": summary.new_tokens,
                 "tokens_per_second": summary.tokens_per_second,
                 "prefill_seconds": summary.prefill_seconds,
+                "f16_overflows": summary.f16_overflows,
                 "draft_tokens_proposed": summary.draft_tokens_proposed,
                 "draft_tokens_accepted": summary.draft_tokens_accepted,
             });

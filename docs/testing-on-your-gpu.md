@@ -9,7 +9,7 @@ through Metal on GitHub's Apple silicon runners (a virtualised GPU, reported
 as `Apple Paravirtual device`) and through DX12 on WARP (`Microsoft Basic
 Render Driver`, Microsoft's software adapter). On WARP the CLI end-to-end
 tests are skipped because they take too long there, and the rest of the suite
-(2 h 22 min) runs on `main`, weekly and on demand; a pull request runs only
+(2 h 22 min) runs on `main` and `develop`, weekly and on demand; a pull request runs only
 the backend kernel tests and the Tensor API parity tests (forward values and
 gradients against the CPU) there. These runs check
 correctness on the two backends; they are not real-hardware results and say
@@ -43,6 +43,10 @@ is missing).
 cargo install ferrotensor-cli
 ferrotensor info
 ```
+
+On Linux, install the packages in the
+[README](../README.md#on-linux) first, and check Vulkan with
+`vulkaninfo --summary`.
 
 `info` is in `ferrotensor-cli` 0.4.0 and later.
 

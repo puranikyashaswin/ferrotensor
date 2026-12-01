@@ -12,7 +12,7 @@
 //! [`ComputeEngine::q8_available`] reports before any is built.
 
 use super::matmul::MatmulPath;
-use super::small_m::{split_count, split_k, SmallMLaunch};
+use super::small_m::{split_count, split_k, SmallMLaunch, SmallMTile};
 use super::{grid, immediate_params, uniform, ComputeEngine, Epilogue, Kernel};
 use crate::kernel_timing::KernelLabel;
 use crate::q8::BLOCK;
@@ -40,6 +40,18 @@ pub(super) const MAX_SPLITS: u32 = 64;
 /// Most column workgroups of a split launch: the split index takes the y
 /// dimension, so x cannot spill.
 const MAX_SPLIT_GROUPS: u32 = 65_535;
+
+/// Most rows the router sends to the small-M kernel for a Q8 weight. The
+/// kernel beat the tile kernel at every row count from 1 to 256 on an A10G
+/// (`matmul_bench --q8`), by 1.0x to 13x; above this the f16 limit of the
+/// kernel applies. One row of the plain product runs the decode matvec
+/// first.
+pub(super) const SMALL_M_Q8_MAX_ROWS: u32 = 256;
+
+/// The K step of the small-M tile for a Q8 weight. Half the default 32 halves
+/// the workgroup memory, so more workgroups share a compute unit: 12 to 15%
+/// faster at 32 to 64 rows on an A10G, 2% slower at 16.
+const SMALL_M_Q8_BK: u32 = 16;
 
 const MATVEC_SRC: &str = include_str!("../shaders/matvec_decode_q8.wgsl");
 
@@ -234,9 +246,11 @@ impl ComputeEngine {
     /// for a [`DType::Q8`](crate::DType::Q8) `b`: the decode matvec for one row of a K that
     /// is a multiple of 4, split over K when its grid is small, the
     /// multi-row matvec for 2 to 15 rows of such a K only when
-    /// `FERROTENSOR_MULTIROW=on` (off by default), else the tile kernel. With `transposed_b`,
-    /// `b` is the stored weight `W[N, K]` and the product is `a[M, K] @ W^T`:
-    /// the tile kernel always.
+    /// `FERROTENSOR_MULTIROW=on` (off by default), the small-M split-K kernel
+    /// for the rows [`small_m_q8_tile`](Self::small_m_q8_tile) takes, else the
+    /// tile kernel. With `transposed_b`, `b` is the stored weight `W[N, K]`
+    /// and the product is `a[M, K] @ W^T`: the small-M or the tile kernel.
+    /// Returns the small-M tile and split when that kernel ran.
     ///
     /// # Panics
     ///
@@ -249,14 +263,66 @@ impl ComputeEngine {
         (m, k, n): (u32, u32, u32),
         tensors: [&UnifiedTensor; 3],
         ep: Epilogue,
-    ) {
+    ) -> Option<SmallMLaunch> {
         if m == 1 && !transposed_b && self.matvec_q8_routed(ctx, (k, n), tensors, ep) {
-            return;
+            return None;
         }
         if !transposed_b && self.matvec_multirow_q8_routed(ctx, (m, k, n), tensors, ep) {
-            return;
+            return None;
+        }
+        if let Some(tile) = self.small_m_q8_tile(transposed_b, (m, k, n)) {
+            return Some(self.matmul_small_m_q8(
+                ctx,
+                transposed_b,
+                (m, k, n),
+                tensors,
+                (tile, None),
+                ep,
+            ));
         }
         self.matmul_q8_tile(ctx, transposed_b, (m, k, n), tensors, ep);
+        None
+    }
+
+    /// The tile of the small-M kernel for a Q8 product, when the router sends
+    /// it there: up to [`SMALL_M_Q8_MAX_ROWS`] rows, N and K at least
+    /// [`SMALL_M_MIN_WIDTH`](super::small_m::SMALL_M_MIN_WIDTH), and a tile
+    /// that fits this device and the dispatch limit.
+    fn small_m_q8_tile(
+        &self,
+        transposed_b: bool,
+        (m, k, n): (u32, u32, u32),
+    ) -> Option<SmallMTile> {
+        if m > SMALL_M_Q8_MAX_ROWS
+            || n < super::small_m::SMALL_M_MIN_WIDTH
+            || k < super::small_m::SMALL_M_MIN_WIDTH
+        {
+            return None;
+        }
+        let tile = self.small_m_tile(m, !transposed_b)?;
+        let tile = SmallMTile {
+            bk: tile.bk.min(SMALL_M_Q8_BK),
+            ..tile
+        };
+        (self.small_m_fits(tile, !transposed_b)
+            && tile.bk >= super::small_m::ROUTE_MIN_BK
+            && Self::small_m_grid_fits(tile, m, n, None))
+        .then_some(tile)
+    }
+
+    /// Records the product with the small-M kernel. A Q8 weight is stored
+    /// `[N, KP]`, so the plain product `a @ b` is the kernel's `[N, K]`
+    /// layout and the input gradient `a @ b^T` its `[K, N]` layout.
+    fn matmul_small_m_q8(
+        &self,
+        ctx: &WgpuContext,
+        transposed_b: bool,
+        dims: (u32, u32, u32),
+        tensors: [&UnifiedTensor; 3],
+        (tile, split): (SmallMTile, Option<u32>),
+        ep: Epilogue,
+    ) -> SmallMLaunch {
+        self.matmul_small_m(ctx, !transposed_b, dims, tensors, (tile, split), ep)
     }
 
     /// Whether the matvec can take `[1, K] @ [K, N]` here.
@@ -425,10 +491,15 @@ impl ComputeEngine {
         path: MatmulPath,
         ep: Epilogue,
     ) -> Result<Option<SmallMLaunch>, String> {
-        if transposed_b && !matches!(path, MatmulPath::Auto | MatmulPath::Previous) {
+        if transposed_b
+            && !matches!(
+                path,
+                MatmulPath::Auto | MatmulPath::Previous | MatmulPath::SmallM { .. }
+            )
+        {
             return Err(
-                "matmul_with_path: a transposed Q8 weight runs the tile kernel only \
-                 (the Auto and Previous paths)"
+                "matmul_with_path: a transposed Q8 weight runs the small-M and tile kernels \
+                 only (the Auto, Previous and SmallM paths)"
                     .into(),
             );
         }
@@ -450,10 +521,36 @@ impl ComputeEngine {
             Ok(())
         };
         match path {
-            MatmulPath::Auto => self.matmul_q8(ctx, transposed_b, (m, k, n), tensors, ep),
+            MatmulPath::Auto => {
+                return Ok(self.matmul_q8(ctx, transposed_b, (m, k, n), tensors, ep));
+            }
             MatmulPath::Previous => self.matmul_q8_tile(ctx, transposed_b, (m, k, n), tensors, ep),
-            MatmulPath::SmallM { .. } => {
-                return Err("matmul_with_path: the small-M kernel reads f32 or f16 b".into());
+            MatmulPath::SmallM { tile, split } => {
+                let kernel_b = !transposed_b;
+                let tile = match tile {
+                    Some(tile) => tile,
+                    None => self.small_m_tile(m, kernel_b).ok_or_else(|| {
+                        format!("matmul_with_path: no small-M tile for {m} rows fits this device")
+                    })?,
+                };
+                if !self.small_m_fits(tile, kernel_b) {
+                    return Err(format!(
+                        "matmul_with_path: this device cannot run the small-M tile {tile:?}"
+                    ));
+                }
+                if !Self::small_m_grid_fits(tile, m, n, split) {
+                    return Err(format!(
+                        "matmul_with_path: the grid of {tile:?} over {m} x {n} with split {split:?} is past the dispatch limit"
+                    ));
+                }
+                return Ok(Some(self.matmul_small_m_q8(
+                    ctx,
+                    transposed_b,
+                    (m, k, n),
+                    tensors,
+                    (tile, split),
+                    ep,
+                )));
             }
             MatmulPath::DecodeMatvec { subgroup } => {
                 forced_matvec(subgroup)?;

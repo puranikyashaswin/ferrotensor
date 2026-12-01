@@ -1,5 +1,6 @@
 ## What and why
 
+<!-- Open this pull request against `develop`, not `main`. -->
 <!-- A short description of the change and the motivation. Link issues with "Fixes #123". -->
 
 ## Checklist

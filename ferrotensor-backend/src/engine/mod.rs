@@ -33,7 +33,7 @@ mod small_m;
 mod training;
 
 pub use attention::{AttentionOptions, RopeFreqs, RopeTableError};
-pub(crate) use coop::autotune_requested;
+pub(crate) use coop::{autotune_requested, coop_check_failed};
 pub use coop::{AutotuneReport, CoopConfig, CoopTile, AUTOTUNE_ENV};
 pub use flash_coop::FLASH_COOP_ENV;
 pub use fused_decode::QkvSplit;
@@ -515,8 +515,18 @@ impl ComputeEngine {
     }
 
     /// Compiles every kernel for `ctx`'s device, reading its parameters from
-    /// immediates when [`WgpuContext::uses_immediates`] says so.
+    /// immediates when [`WgpuContext::uses_immediates`] says so. On a device
+    /// that runs the cooperative-matrix kernels by default, the first engine
+    /// for an adapter and driver also checks them against the scalar kernels
+    /// (see [`coop_check`](Self::coop_check)).
     pub fn new(ctx: &WgpuContext) -> Self {
+        let engine = Self::build(ctx);
+        engine.coop_first_use_check(ctx);
+        engine
+    }
+
+    /// The engine with every kernel compiled and no check run.
+    fn build(ctx: &WgpuContext) -> Self {
         let immediates = ctx.uses_immediates();
         let combined_src = if immediates {
             immediate_params(&shader_source())
@@ -816,7 +826,11 @@ mod shader_tests {
         };
         let sources = [
             super::immediate_params(&super::shader_source()),
-            super::immediate_params(&super::small_m::source(tile, true, true)),
+            super::immediate_params(&super::small_m::source(
+                tile,
+                true,
+                super::small_m::BFormat::F16,
+            )),
         ];
         for src in &sources {
             assert!(!src.contains("var<uniform>"));

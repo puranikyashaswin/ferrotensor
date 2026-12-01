@@ -10,7 +10,7 @@
 
 #![allow(clippy::expect_used, clippy::panic, clippy::arc_with_non_send_sync)]
 
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 
 use ferrotensor_autograd::Tensor;
 use ferrotensor_backend::{ComputeEngine, UnifiedTensor, WgpuContext};
@@ -19,13 +19,22 @@ const ROWS: usize = 5;
 const HIDDEN: usize = 37;
 
 /// One device for every run: creating several is unreliable on some drivers.
-fn gpu() -> &'static (Arc<WgpuContext>, ComputeEngine) {
+/// The lock goes with it: the tests share the device's pool and counters, so
+/// each holds the guard for its whole body and they run one at a time.
+fn gpu() -> (
+    MutexGuard<'static, ()>,
+    &'static (Arc<WgpuContext>, ComputeEngine),
+) {
+    static LOCK: Mutex<()> = Mutex::new(());
     static GPU: OnceLock<(Arc<WgpuContext>, ComputeEngine)> = OnceLock::new();
-    GPU.get_or_init(|| {
+    // A test that panicked while holding the lock does not stop the other.
+    let lock = LOCK.lock().unwrap_or_else(PoisonError::into_inner);
+    let gpu = GPU.get_or_init(|| {
         let ctx = Arc::new(pollster::block_on(WgpuContext::new()));
         let engine = ComputeEngine::new(&ctx);
         (ctx, engine)
-    })
+    });
+    (lock, gpu)
 }
 
 fn rand_vec(n: usize, seed: u64) -> Vec<f32> {
@@ -43,7 +52,7 @@ fn rand_vec(n: usize, seed: u64) -> Vec<f32> {
 /// Gradients `(x, weight, bias)` of `sum(seed * layer_norm(x, w, b))`, each
 /// `None` when that input was frozen or got no gradient.
 fn run(freeze_weight: bool, freeze_bias: bool) -> [Option<Vec<f32>>; 3] {
-    let (ctx, engine) = gpu();
+    let (_lock, (ctx, engine)) = gpu();
     let leaf = |data: &[f32], shape: &[usize], frozen: bool| {
         let t = UnifiedTensor::new(ctx, data, shape);
         if frozen {
@@ -108,7 +117,7 @@ fn a_frozen_weight_or_bias_gets_no_gradient() {
 #[test]
 #[ignore = "needs a GPU; run with --ignored --test-threads=1"]
 fn a_parameter_of_the_wrong_length_is_an_error() {
-    let (ctx, engine) = gpu();
+    let (_lock, (ctx, engine)) = gpu();
     let leaf = |len: usize| {
         Tensor::new(
             ctx.clone(),

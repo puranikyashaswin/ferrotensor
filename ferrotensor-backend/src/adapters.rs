@@ -90,22 +90,123 @@ pub fn cooperative_matrix_configs(adapter: &wgpu::Adapter) -> Vec<CoopMatrixConf
         .collect()
 }
 
-/// Environment variable that opts in to wgpu's experimental features. Only
-/// with `FERROTENSOR_EXPERIMENTAL=1` does [`optional_features`] ask for
-/// cooperative matrices, so a default run never enables an experimental
-/// feature.
+/// Environment variable that sets the policy for wgpu's experimental
+/// cooperative-matrix feature, see [`CoopPolicy`]: `0` keeps the scalar
+/// kernels and never asks for the feature, `1` asks for it on any adapter
+/// that has it, and unset asks for it only on an adapter in the allowlist of
+/// [`coop_default_allowed`].
 pub const EXPERIMENTAL_ENV: &str = "FERROTENSOR_EXPERIMENTAL";
 
-/// Whether [`EXPERIMENTAL_ENV`] is set to `1`.
-pub(crate) fn experimental_opt_in() -> bool {
-    std::env::var(EXPERIMENTAL_ENV).is_ok_and(|v| v == "1")
+/// Whether the cooperative-matrix kernels are wanted, from
+/// [`EXPERIMENTAL_ENV`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CoopPolicy {
+    /// `FERROTENSOR_EXPERIMENTAL=0` (or any value other than `1`): the
+    /// feature is not requested and every kernel is the scalar one.
+    Off,
+    /// `FERROTENSOR_EXPERIMENTAL=1`: the feature is requested on any adapter
+    /// that has it, and no self-check can turn it off.
+    Forced,
+    /// Unset: the feature is requested on an adapter that passes
+    /// [`coop_default_allowed`], and a failed self-check turns it off.
+    Default,
+}
+
+impl CoopPolicy {
+    /// The policy a value of [`EXPERIMENTAL_ENV`] names; unset or empty is
+    /// [`Default`](Self::Default), and a value other than `1` keeps what it
+    /// meant before the default changed, [`Off`](Self::Off).
+    #[must_use]
+    pub fn from_env_value(value: Option<&str>) -> Self {
+        match value.map(str::trim) {
+            None | Some("") => Self::Default,
+            Some("1") => Self::Forced,
+            Some(_) => Self::Off,
+        }
+    }
+
+    /// The policy of this process's environment.
+    #[must_use]
+    pub fn current() -> Self {
+        Self::from_env_value(std::env::var(EXPERIMENTAL_ENV).ok().as_deref())
+    }
+}
+
+/// What the cooperative-matrix kernels are doing on an engine, as `info`
+/// reports it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CoopDefault {
+    /// Routing matmuls and attention to them because of the allowlist and a
+    /// passed self-check.
+    On,
+    /// Not in use: the policy, the adapter or the device keeps the scalar
+    /// kernels.
+    Off,
+    /// In use because `FERROTENSOR_EXPERIMENTAL=1` asked for them.
+    Forced,
+    /// The allowlist let them in and the self-check failed, now or in an
+    /// earlier run on this adapter and driver.
+    Refused,
+}
+
+impl CoopDefault {
+    /// The word `info --json` writes for it.
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::On => "on",
+            Self::Off => "off",
+            Self::Forced => "forced",
+            Self::Refused => "refused by self-check",
+        }
+    }
+}
+
+/// Whether an adapter is one the cooperative kernels were measured on and
+/// may run by default: Vulkan on an NVIDIA GPU (PCI vendor 0x10de) whose
+/// subgroups all have 32 threads and that offers 16x16x16 f16 fragments
+/// accumulated in f32. Metal, DX12, software rasterisers and other vendors
+/// are never in it.
+#[must_use]
+pub fn coop_default_allowed(
+    backend: wgpu::Backend,
+    vendor: u32,
+    subgroup_sizes: (u32, u32),
+    configs: &[CoopMatrixConfig],
+) -> bool {
+    backend == wgpu::Backend::Vulkan
+        && vendor == 0x10de
+        && subgroup_sizes == (32, 32)
+        && configs
+            .iter()
+            .any(|c| (c.m, c.n, c.k) == (16, 16, 16) && c.ab_type == "f16" && c.cr_type == "f32")
+}
+
+/// Whether the device for `adapter` is asked for the cooperative-matrix
+/// feature under the process's [`CoopPolicy`].
+pub(crate) fn coop_requested(adapter: &wgpu::Adapter) -> bool {
+    match CoopPolicy::current() {
+        CoopPolicy::Off => false,
+        CoopPolicy::Forced => adapter
+            .features()
+            .contains(wgpu::Features::EXPERIMENTAL_COOPERATIVE_MATRIX),
+        CoopPolicy::Default => {
+            let info = adapter.get_info();
+            coop_default_allowed(
+                info.backend,
+                info.vendor,
+                (info.subgroup_min_size, info.subgroup_max_size),
+                &cooperative_matrix_configs(adapter),
+            )
+        }
+    }
 }
 
 /// The optional features [`WgpuContext`] asks for when `adapter` has them:
 /// `f16` in shaders, immediates when they hold the largest kernel
 /// parameters (not on DX12), subgroup operations on an adapter whose
-/// subgroups all have one size, and cooperative matrices when
-/// [`EXPERIMENTAL_ENV`] is `1`. None of them is required.
+/// subgroups all have one size, and cooperative matrices when the
+/// [`CoopPolicy`] wants them on this adapter. None of them is required.
 pub fn optional_features(adapter: &wgpu::Adapter) -> wgpu::Features {
     let mut wanted = wgpu::Features::SHADER_F16;
     // naga's HLSL writer cannot yet translate an immediate that is not a
@@ -122,7 +223,7 @@ pub fn optional_features(adapter: &wgpu::Adapter) -> wgpu::Features {
     if info.subgroup_min_size == info.subgroup_max_size {
         wanted |= wgpu::Features::SUBGROUP;
     }
-    if experimental_opt_in() {
+    if coop_requested(adapter) {
         wanted |= wgpu::Features::EXPERIMENTAL_COOPERATIVE_MATRIX;
     }
     adapter.features() & wanted
@@ -143,10 +244,16 @@ pub(crate) fn experimental_features(features: wgpu::Features) -> wgpu::Experimen
     reason = "wgpu marks opting in to experimental features unsafe; see the SAFETY note"
 )]
 fn enable_experimental_features() -> wgpu::ExperimentalFeatures {
-    // SAFETY: the opt-in only lets the device enable the experimental
-    // cooperative-matrix feature. Ferrotensor dispatches no shader that uses
-    // cooperative matrices, so none of that feature's code paths run. It is
-    // reached only when `FERROTENSOR_EXPERIMENTAL=1` asks for the feature.
+    // SAFETY: the opt-in lets the device enable the experimental
+    // cooperative-matrix feature, and wgpu warns that its implementation may
+    // have undefined behaviour. Ferrotensor does dispatch cooperative-matrix
+    // shaders then, so this call is reached only when the feature is
+    // requested: with `FERROTENSOR_EXPERIMENTAL=1`, or with it unset on a
+    // Vulkan NVIDIA adapter that passes `coop_default_allowed`. Both
+    // cases rest on parity tests against the scalar kernels on an NVIDIA A10G;
+    // the first use on a driver is checked against the scalar kernels (a
+    // failure keeps the feature off from then on), and
+    // `FERROTENSOR_EXPERIMENTAL=0` never reaches this call.
     unsafe { wgpu::ExperimentalFeatures::enabled() }
 }
 
@@ -269,7 +376,8 @@ fn max_abs_diff(a: &[f32], b: &[f32]) -> f32 {
 }
 
 /// Run matmul (odd, non-square sizes), softmax and RMSNorm on `ctx`'s GPU
-/// and compare each with a CPU reference computed in f64.
+/// and compare each with a CPU reference computed in f64, then the
+/// cooperative-matrix kernels (if the device has them) with the scalar ones.
 ///
 /// # Errors
 /// [`ReadbackError`] when a result cannot be read back from the GPU.
@@ -346,7 +454,28 @@ pub async fn self_check(ctx: &WgpuContext) -> Result<Vec<CheckResult>, ReadbackE
         tolerance: 1e-4,
     });
 
+    // The cooperative-matrix kernels, when the device has them: each is
+    // compared with the scalar kernels rather than a CPU reference.
+    results.extend(engine.coop_check(ctx).await?);
+
     Ok(results)
+}
+
+/// What the cooperative-matrix kernels do on `ctx`'s device under this
+/// process's [`CoopPolicy`], without building an engine: a stored failed
+/// self-check counts as [`Refused`](CoopDefault::Refused), and a device that
+/// has the feature but no stored verdict yet as [`On`](CoopDefault::On),
+/// because the first engine will check it.
+pub fn coop_default(ctx: &WgpuContext) -> CoopDefault {
+    if ctx.cooperative_matrix().is_empty() {
+        return CoopDefault::Off;
+    }
+    match CoopPolicy::current() {
+        CoopPolicy::Off => CoopDefault::Off,
+        CoopPolicy::Forced => CoopDefault::Forced,
+        CoopPolicy::Default if crate::engine::coop_check_failed(ctx) => CoopDefault::Refused,
+        CoopPolicy::Default => CoopDefault::On,
+    }
 }
 
 #[cfg(test)]
@@ -381,5 +510,78 @@ mod tests {
     fn diff_of_mismatched_lengths_fails() {
         assert_eq!(max_abs_diff(&[1.0], &[1.0, 2.0]), f32::INFINITY);
         assert_eq!(max_abs_diff(&[1.0, 2.0], &[1.5, 2.0]), 0.5);
+    }
+
+    #[test]
+    fn the_policy_follows_the_experimental_variable() {
+        use CoopPolicy::{Default, Forced, Off};
+        for (value, want) in [
+            (None, Default),
+            (Some(""), Default),
+            (Some("  "), Default),
+            (Some("1"), Forced),
+            (Some(" 1 "), Forced),
+            (Some("0"), Off),
+            // What 1 alone opted in to before the default changed: anything
+            // else keeps the feature off.
+            (Some("true"), Off),
+            (Some("on"), Off),
+            (Some("2"), Off),
+            (Some("off"), Off),
+        ] {
+            assert_eq!(CoopPolicy::from_env_value(value), want, "{value:?}");
+        }
+    }
+
+    fn config(m: u32, n: u32, k: u32, ab: &'static str, cr: &'static str) -> CoopMatrixConfig {
+        CoopMatrixConfig {
+            m,
+            n,
+            k,
+            ab_type: ab,
+            cr_type: cr,
+            saturating_accumulation: false,
+        }
+    }
+
+    #[test]
+    fn only_vulkan_nvidia_with_the_f16_shape_and_32_thread_subgroups_is_on_by_default() {
+        use wgpu::Backend::{Dx12, Metal, Vulkan};
+        let good = [
+            config(8, 8, 8, "f32", "f32"),
+            config(16, 16, 16, "f16", "f32"),
+        ];
+        let allowed = |backend, vendor, sizes, configs: &[CoopMatrixConfig]| {
+            coop_default_allowed(backend, vendor, sizes, configs)
+        };
+        assert!(allowed(Vulkan, 0x10de, (32, 32), &good));
+        // Each of the four conditions alone turns it off.
+        assert!(!allowed(Metal, 0x10de, (32, 32), &good));
+        assert!(!allowed(Dx12, 0x10de, (32, 32), &good));
+        assert!(!allowed(Vulkan, 0x1002, (32, 32), &good), "AMD");
+        assert!(!allowed(Vulkan, 0x8086, (32, 32), &good), "Intel");
+        assert!(!allowed(Vulkan, 0x10de, (32, 64), &good), "subgroup range");
+        assert!(!allowed(Vulkan, 0x10de, (16, 16), &good), "subgroup size");
+        assert!(!allowed(Vulkan, 0x10de, (32, 32), &[]), "no shapes");
+        for bad in [
+            config(16, 16, 16, "f16", "f16"),
+            config(16, 16, 8, "f16", "f32"),
+            config(8, 8, 8, "f16", "f32"),
+            config(16, 16, 16, "f32", "f32"),
+        ] {
+            assert!(!allowed(Vulkan, 0x10de, (32, 32), &[bad]));
+        }
+    }
+
+    #[test]
+    fn the_default_states_have_stable_names() {
+        for (state, name) in [
+            (CoopDefault::On, "on"),
+            (CoopDefault::Off, "off"),
+            (CoopDefault::Forced, "forced"),
+            (CoopDefault::Refused, "refused by self-check"),
+        ] {
+            assert_eq!(state.as_str(), name);
+        }
     }
 }

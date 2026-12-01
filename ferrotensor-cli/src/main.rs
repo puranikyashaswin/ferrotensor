@@ -670,7 +670,9 @@ impl SamplingArgs {
 const GPU_MEMORY_HINT: &str =
     "\nhint: the GPU device was lost, most often because it ran out of memory. \
 Try a smaller --batch-size (with a larger --grad-accum for the same sequences per step), \
-a shorter --seq-len, or --lite; keep the default f16 base weights (no --f32-weights).";
+a shorter --seq-len, or --lite; keep the default f16 base weights (no --f32-weights). \
+If memory is not the cause, FERROTENSOR_EXPERIMENTAL=0 turns off the f16 cooperative-matrix \
+kernels this run may have used.";
 
 /// Whether a panic message means the GPU device was lost or ran out of memory.
 fn looks_like_gpu_memory_loss(message: &str) -> bool {
@@ -678,16 +680,38 @@ fn looks_like_gpu_memory_loss(message: &str) -> bool {
     m.contains("device is lost") || m.contains("out of memory") || m.contains("outofmemory")
 }
 
+/// The error printed, with exit code 1, when a wait for the GPU ran past its
+/// limit and a readback inside the training or inference code panicked.
+const GPU_STALL_ERROR: &str = "the GPU did not finish its work within the wait limit; \
+the driver may be stuck. Check it (nvidia-smi, dmesg), or raise the limit with \
+FERROTENSOR_GPU_TIMEOUT_SECS (seconds; 0 waits without a limit)";
+
+/// The text of a panic payload, or "" when it is neither a `String` nor a `&str`.
+fn panic_message(payload: &(dyn std::any::Any + Send)) -> &str {
+    payload
+        .downcast_ref::<String>()
+        .map(String::as_str)
+        .or_else(|| payload.downcast_ref::<&str>().copied())
+        .unwrap_or("")
+}
+
+/// Turns a panic that follows a stalled GPU wait into an error, so the run
+/// exits with code 1 and a message instead of 101; any other panic goes on
+/// unwinding. The readbacks inside the model code `expect` the wait, so a
+/// stall reaches here as a panic, and `gpu_stalled` says it was one.
+fn gpu_stall_or_resume(payload: Box<dyn std::any::Any + Send>) -> Result<Exit> {
+    if ferrotensor_backend::gpu_stalled() {
+        Err(GPU_STALL_ERROR.into())
+    } else {
+        std::panic::resume_unwind(payload)
+    }
+}
+
 fn install_gpu_memory_hint() {
     let default_hook = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
         default_hook(info);
-        let payload = info.payload();
-        let message = payload
-            .downcast_ref::<String>()
-            .map(String::as_str)
-            .or_else(|| payload.downcast_ref::<&str>().copied())
-            .unwrap_or("");
+        let message = panic_message(info.payload());
         if looks_like_gpu_memory_loss(message) {
             eprintln!("{GPU_MEMORY_HINT}");
         }
@@ -717,7 +741,10 @@ fn main() {
     };
     // `chat --json` writes one object per line, so its error is one line too.
     let one_line = matches!(cli.command, Command::Chat(_));
-    let code = match run(cli.command, &matches, json) {
+    let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        run(cli.command, &matches, json)
+    }));
+    let code = match outcome.unwrap_or_else(gpu_stall_or_resume) {
         Ok(code) => code,
         Err(e) => {
             if json {
@@ -1064,7 +1091,7 @@ fn fuse_decode_enabled(value: Option<&str>) -> bool {
 }
 
 /// Stores the q, k and v and the gate and up weights of `model` as one matrix
-/// each, so decoding runs fewer kernels. Only `generate` and `chat` call it,
+/// each, so decoding runs fewer kernels. Only `generate`, `chat` and `serve` call it,
 /// after the adapter is loaded: `train`, `finetune`, `merge`, `export-gguf`,
 /// `export-adapter` and `eval` keep the separate weights.
 fn fuse_for_decode(base: &Loaded, model: &mut Lfm2Model) -> Result<()> {
@@ -1374,35 +1401,79 @@ async fn evaluate(
     ds: &TextDataset,
     limit: usize,
 ) -> Result<(f32, usize)> {
+    let (loss, tokens, _) = evaluate_counted(base, model, ds, limit).await?;
+    Ok((loss, tokens))
+}
+
+/// Fewest rows of a pass that the cooperative-matrix kernels can take (the
+/// matmul's and the flash attention's minimum). A pass of fewer rows runs on
+/// the f32 kernels and needs no overflow check.
+const COOP_MIN_ROWS: usize = 32;
+
+/// Whether a coop-fallback warning has been printed in this process.
+static COOP_FALLBACK_WARNED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// The f16 overflow count before a forward that may run on the cooperative-
+/// matrix kernels, or `None` when none of them is routed (nothing to guard).
+async fn coop_overflows_before(base: &Loaded) -> Result<Option<u64>> {
+    if base.engine.coop_matmul_active() || base.engine.flash_coop_active() {
+        Ok(Some(base.engine.coop_f16_overflows(&base.ctx).await?))
+    } else {
+        Ok(None)
+    }
+}
+
+/// Checks the overflow counter after a forward whose result the host has
+/// already read. When the count grew past `before`, the staged f16 values
+/// left the f16 range and the cooperative-matrix kernels gave NaN or clamped
+/// results for them: this turns those kernels off for the rest of the process,
+/// warns once on stderr and returns how many staging threads overflowed, so
+/// the caller runs the forward again on the f32 kernels. `None` when nothing
+/// overflowed or the kernels were not routed.
+async fn coop_overflow_fallback(base: &Loaded, before: Option<u64>) -> Result<Option<u64>> {
+    let Some(before) = before else {
+        return Ok(None);
+    };
+    if !(base.engine.coop_matmul_active() || base.engine.flash_coop_active()) {
+        return Ok(None);
+    }
+    let now = base.engine.coop_f16_overflows(&base.ctx).await?;
+    let grown = now.saturating_sub(before);
+    if grown == 0 {
+        return Ok(None);
+    }
+    base.engine.disable_coop();
+    if !COOP_FALLBACK_WARNED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+        eprintln!(
+            "warning: {grown} values went past the f16 range in the cooperative-matrix \
+             kernels; they are off for the rest of this run and the forward pass is \
+             run again on the f32 kernels (set FERROTENSOR_EXPERIMENTAL=0 to start \
+             without them)"
+        );
+    }
+    Ok(Some(grown))
+}
+
+/// The loss and token count of [`evaluate`], and how many f16 overflows made
+/// an example run again on the f32 kernels.
+async fn evaluate_counted(
+    base: &Loaded,
+    model: &Lfm2Model,
+    ds: &TextDataset,
+    limit: usize,
+) -> Result<(f32, usize, u64)> {
     let mut loss_sum = 0.0f64;
     let mut tokens = 0usize;
+    let mut overflows = 0u64;
     for ex in ds.examples().iter().take(limit) {
-        // As in training, a head whose logits and gradient would pass 1 GiB
-        // runs over row chunks, so a long example over a large vocabulary
-        // neither fills the GPU nor reads all its logits to the host.
-        let chunk_rows = head_chunk_rows(ex.input_ids.len(), base.config.vocab_size)
-            .filter(|_| model.supports_head_input());
-        let scored = if let Some(chunk_rows) = chunk_rows {
-            let hidden =
-                no_grad(|| model.forward_head_input(&base.engine, &ex.input_ids, None, None))
-                    .ok_or("the model gave no hidden states for the chunked evaluation")?;
-            chunked_head_loss(
-                &model.lm_head,
-                &hidden,
-                &ex.target_ids,
-                &ex.loss_mask,
-                chunk_rows,
-                &base.engine,
-            )?
-        } else {
-            let logits = no_grad(|| model.forward(&base.engine, &ex.input_ids, 0, None, None));
-            let host = logits.data.to_vec(&base.ctx).await?;
-            masked_cross_entropy_from_logits(
-                &host,
-                base.config.vocab_size,
-                &ex.target_ids,
-                &ex.loss_mask,
-            )
+        let before = coop_overflows_before(base).await?;
+        let scored = loop {
+            let scored = score_example(base, model, ex).await?;
+            match coop_overflow_fallback(base, before).await? {
+                Some(grown) => overflows += grown,
+                None => break scored,
+            }
         };
         if let Some((loss, n)) = scored {
             loss_sum += loss as f64 * n as f64;
@@ -1410,10 +1481,44 @@ async fn evaluate(
         }
     }
     if tokens == 0 {
-        Ok((f32::NAN, 0))
+        Ok((f32::NAN, 0, overflows))
     } else {
-        Ok(((loss_sum / tokens as f64) as f32, tokens))
+        Ok(((loss_sum / tokens as f64) as f32, tokens, overflows))
     }
+}
+
+/// The summed loss and the token count of one example.
+async fn score_example(
+    base: &Loaded,
+    model: &Lfm2Model,
+    ex: &ferrotensor_trainer::TrainingExample,
+) -> Result<Option<(f32, usize)>> {
+    // As in training, a head whose logits and gradient would pass 1 GiB
+    // runs over row chunks, so a long example over a large vocabulary
+    // neither fills the GPU nor reads all its logits to the host.
+    let chunk_rows = head_chunk_rows(ex.input_ids.len(), base.config.vocab_size)
+        .filter(|_| model.supports_head_input());
+    Ok(if let Some(chunk_rows) = chunk_rows {
+        let hidden = no_grad(|| model.forward_head_input(&base.engine, &ex.input_ids, None, None))
+            .ok_or("the model gave no hidden states for the chunked evaluation")?;
+        chunked_head_loss(
+            &model.lm_head,
+            &hidden,
+            &ex.target_ids,
+            &ex.loss_mask,
+            chunk_rows,
+            &base.engine,
+        )?
+    } else {
+        let logits = no_grad(|| model.forward(&base.engine, &ex.input_ids, 0, None, None));
+        let host = logits.data.to_vec(&base.ctx).await?;
+        masked_cross_entropy_from_logits(
+            &host,
+            base.config.vocab_size,
+            &ex.target_ids,
+            &ex.loss_mask,
+        )
+    })
 }
 
 /// Scores held-out preference pairs during `train --task dpo`, prints the
@@ -1468,13 +1573,14 @@ async fn eval(args: EvalArgs) -> Result<()> {
         eprintln!("{}", loaded_line(path, n, meta.as_ref()));
     }
     let t = Instant::now();
-    let (loss, tokens) = evaluate(&base, &model, &ds, usize::MAX).await?;
+    let (loss, tokens, f16_overflows) = evaluate_counted(&base, &model, &ds, usize::MAX).await?;
     let summary = EvalSummary {
         examples: ds.len(),
         tokens,
         loss,
         perplexity: Some(loss.exp()),
         seconds: t.elapsed().as_secs_f32(),
+        f16_overflows: Some(f16_overflows),
         dpo: None,
     };
     if args.json {
@@ -1500,6 +1606,11 @@ struct EvalSummary {
     #[serde(skip_serializing_if = "Option::is_none")]
     perplexity: Option<f32>,
     seconds: f32,
+    /// Staging threads that went past the f16 range in the cooperative-matrix
+    /// kernels, which made an example run again on the f32 kernels; 0 when
+    /// none did. Left out for `--task dpo`, which has no such guard.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    f16_overflows: Option<u64>,
     /// The reward means of `--task dpo`; left out for other tasks.
     #[serde(flatten)]
     dpo: Option<dpo::DpoRecord>,
@@ -1559,7 +1670,7 @@ async fn generate(args: GenerateArgs) -> Result<()> {
     let mut text = String::new();
     if args.profile {
         // Kernels from loading the model are timed by this wait, not the prefill.
-        base.ctx.synchronize();
+        base.ctx.try_synchronize()?;
     }
     let start = profile_report::GpuMark::now(&base.ctx);
     let decoded = generate_tokens(
@@ -1603,6 +1714,10 @@ struct GenerateSummary {
     tokens_per_second: f32,
     prefill_seconds: f32,
     kv_cache: bool,
+    /// Staging threads that went past the f16 range in the cooperative-matrix
+    /// kernels of the prompt's pass, which then ran again on the f32 kernels;
+    /// 0 when none did.
+    f16_overflows: u64,
     /// Guessed tokens that went into a pass of `--speculate`; 0 without it.
     draft_tokens_proposed: usize,
     /// Guessed tokens that were the model's own pick.
@@ -1626,6 +1741,7 @@ impl GenerateSummary {
             tokens_per_second,
             prefill_seconds: decoded.prefill.as_secs_f32(),
             kv_cache,
+            f16_overflows: decoded.f16_overflows,
             draft_tokens_proposed: decoded.draft_proposed,
             draft_tokens_accepted: decoded.draft_accepted,
             profile: None,
@@ -1817,6 +1933,9 @@ struct Decoded {
     draft_proposed: usize,
     /// Guessed tokens that were the model's own pick.
     draft_accepted: usize,
+    /// Staging threads of the prompt's pass that went past the f16 range, so
+    /// the pass ran again on the f32 kernels; 0 when none did.
+    f16_overflows: u64,
 }
 
 /// Sample up to `max_new` tokens after `prompt`, streaming decoded text to
@@ -1860,23 +1979,49 @@ async fn generate_tokens(
     let cached_tokens = cache.as_deref_mut().map_or(0, |c| {
         c.reuse(base, &prompt.ids, prompt.ids.len().saturating_add(max_new))
     });
-    let logits = no_grad(|| match cache.as_deref_mut() {
-        Some(c) => c.feed(base, model, &prompt.ids[cached_tokens..]),
-        None => last_row_logits(base, model, &tokens),
-    });
+    // A prompt pass of fewer rows than the coop kernels take runs on the f32
+    // kernels, so it needs no overflow check and no counter readbacks.
+    let prompt_rows = if cache.is_some() {
+        prompt.ids.len() - cached_tokens
+    } else {
+        tokens.len()
+    };
+    let coop_before = if prompt_rows >= COOP_MIN_ROWS {
+        coop_overflows_before(base).await?
+    } else {
+        None
+    };
     let speculate = draft_tokens > 0 && cache.is_some() && sampler.is_greedy();
     let ahead = !speculate
         && cache.is_some()
         && sampler.is_greedy()
         && model.supports_token_buffer(&base.engine);
-    let mut first_picks = None;
-    let mut next = if ahead {
-        let picks = argmax_buffer(base, &logits.data);
-        let ids = picks.to_vec(&base.ctx).await?;
-        first_picks = Some(picks);
-        ids.last().map_or(0, |id| id.to_bits())
-    } else {
-        sample_last_row(base, sampler, &logits.data).await?
+    let mut f16_overflows = 0u64;
+    // The prompt's pass is the one that can run on the cooperative-matrix
+    // kernels (one-token passes are too short for them). When their f16
+    // staging overflowed, the pass runs again on the f32 kernels.
+    let (mut next, first_picks) = loop {
+        let logits = no_grad(|| match cache.as_deref_mut() {
+            Some(c) => c.feed(base, model, &prompt.ids[cached_tokens..]),
+            None => last_row_logits(base, model, &tokens),
+        });
+        let (next, first_picks) = if ahead {
+            let picks = argmax_buffer(base, &logits.data);
+            let ids = picks.to_vec(&base.ctx).await?;
+            (ids.last().map_or(0, |id| id.to_bits()), Some(picks))
+        } else {
+            (sample_last_row(base, sampler, &logits.data).await?, None)
+        };
+        match coop_overflow_fallback(base, coop_before).await? {
+            Some(grown) => {
+                f16_overflows += grown;
+                if let Some(c) = cache.as_deref_mut() {
+                    // The keys and values of the rerun overwrite the same positions.
+                    c.ids.truncate(cached_tokens);
+                }
+            }
+            None => break (next, first_picks),
+        }
     };
     let prefill = start.elapsed();
     let after_prefill = profile_report::GpuMark::now(&base.ctx);
@@ -1909,6 +2054,7 @@ async fn generate_tokens(
             decode: decode_start.elapsed(),
             draft_proposed: run.proposed,
             draft_accepted: run.accepted,
+            f16_overflows: f16_overflows + run.f16_overflows,
         });
     }
     if let (Some(picks), Some(c)) = (first_picks, cache.as_deref_mut()) {
@@ -1923,6 +2069,7 @@ async fn generate_tokens(
             decode: decode_start.elapsed(),
             draft_proposed: 0,
             draft_accepted: 0,
+            f16_overflows,
         });
     }
     let mut decode_steps = 0;
@@ -1959,6 +2106,7 @@ async fn generate_tokens(
         decode: decode_start.elapsed(),
         draft_proposed: 0,
         draft_accepted: 0,
+        f16_overflows,
     })
 }
 
@@ -2604,7 +2752,7 @@ async fn train(mut args: TrainArgs) -> Result<TrainSummary> {
         // The matmuls round activations and gradients to f16, so small
         // gradients need the loss scaled up to stay representable.
         eprintln!(
-            "matmuls: f16 cooperative matrices ({}=1), dynamic loss scaling on",
+            "matmuls: f16 cooperative matrices ({}=0 turns them off), dynamic loss scaling on",
             ferrotensor_backend::adapters::EXPERIMENTAL_ENV
         );
     }
@@ -3133,6 +3281,23 @@ mod tests {
             "Not enough memory left: OutOfMemory"
         ));
         assert!(!looks_like_gpu_memory_loss("expected train"));
+    }
+
+    #[test]
+    fn gpu_stall_panic_becomes_a_runtime_error_with_exit_code_1() {
+        // A stall sets the process-wide flag; the panic text does not matter.
+        ferrotensor_backend::record_gpu_stall();
+        assert!(ferrotensor_backend::gpu_stalled());
+        let message = "any text from a readback that panicked".to_string();
+        let payload: Box<dyn std::any::Any + Send> = Box::new(message);
+        let err = gpu_stall_or_resume(payload).expect_err("a stall is an error");
+        assert_eq!(Exit::for_error(err.as_ref()), Exit::RuntimeError);
+        let text = err.to_string();
+        assert!(text.contains("FERROTENSOR_GPU_TIMEOUT_SECS"), "{text}");
+        assert!(
+            text.contains("nvidia-smi") && text.contains("dmesg"),
+            "{text}"
+        );
     }
 
     #[test]
@@ -3823,12 +3988,14 @@ mod tests {
             loss: 2.0,
             perplexity: Some(7.5),
             seconds: 0.25,
+            f16_overflows: Some(0),
             dpo: None,
         };
         assert_eq!(
             serde_json::to_value(&eval).unwrap(),
             serde_json::json!({
                 "examples": 3, "tokens": 40, "loss": 2.0, "perplexity": 7.5, "seconds": 0.25,
+                "f16_overflows": 0,
             })
         );
         let generate = GenerateSummary {
@@ -3838,6 +4005,7 @@ mod tests {
             tokens_per_second: 8.0,
             prefill_seconds: 0.5,
             kv_cache: true,
+            f16_overflows: 0,
             draft_tokens_proposed: 5,
             draft_tokens_accepted: 3,
             profile: None,
@@ -3847,7 +4015,7 @@ mod tests {
             serde_json::json!({
                 "text": "w5 w6", "prompt_tokens": 3, "new_tokens": 2,
                 "tokens_per_second": 8.0, "prefill_seconds": 0.5, "kv_cache": true,
-                "draft_tokens_proposed": 5, "draft_tokens_accepted": 3,
+                "f16_overflows": 0, "draft_tokens_proposed": 5, "draft_tokens_accepted": 3,
             })
         );
         assert!(generate
@@ -3896,6 +4064,7 @@ mod tests {
             decode: Duration::from_millis(decode_ms),
             draft_proposed: 0,
             draft_accepted: 0,
+            f16_overflows: 0,
         }
     }
 
@@ -4843,6 +5012,7 @@ mod tests {
                 decode_steps: decoded.decode_steps,
                 proposed: decoded.draft_proposed,
                 accepted: decoded.draft_accepted,
+                f16_overflows: decoded.f16_overflows,
             },
             readbacks: counted.readbacks,
             readback_bytes: counted.readback_bytes,

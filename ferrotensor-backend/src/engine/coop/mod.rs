@@ -32,6 +32,7 @@ use crate::kernel_timing::KernelLabel;
 use crate::shader_checks::ShaderChecks;
 use crate::{DType, ReadbackError, UnifiedTensor, WgpuContext};
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::Instant;
 
@@ -42,6 +43,7 @@ mod fused;
 mod loader;
 mod mainloop;
 mod plan;
+mod selfcheck;
 mod tiles;
 
 pub(crate) use autotune::autotune_requested;
@@ -135,8 +137,15 @@ pub(super) struct Coop {
     pub(super) overflows: UnifiedTensor,
     /// The attention kernels, compiled with the matmul's.
     pub(super) flash: Option<super::flash_coop::FlashCoop>,
-    /// Whether [`EXPERIMENTAL_ENV`](crate::adapters::EXPERIMENTAL_ENV) routes f16-weight matmuls here.
-    routed: bool,
+    /// Whether f16-weight matmuls are routed here: true from the start on a
+    /// device that has the kernel, and cleared by the first-use check, an
+    /// overflow guard or [`ComputeEngine::set_coop_routed`].
+    routed: AtomicBool,
+    /// Whether `FERROTENSOR_EXPERIMENTAL=1` forced the kernels on, so that
+    /// the first-use check does not apply.
+    forced: bool,
+    /// Whether the first-use check failed, here or in an earlier run.
+    refused: AtomicBool,
     /// Workgroups a grid aims for, as for the small-M kernel.
     target: u32,
     /// Whether the `TUNED` table of `plan` applies: it was measured on a discrete GPU.
@@ -159,6 +168,17 @@ fn adapter_header(ctx: &WgpuContext) -> String {
         (&info.driver, &info.driver_info),
         &format!("{:?}", info.backend),
     )
+}
+
+/// Whether a stored first-use check says the cooperative kernels fail on
+/// `ctx`'s adapter and driver.
+pub(crate) fn coop_check_failed(ctx: &WgpuContext) -> bool {
+    selfcheck::check_path(
+        &|name| std::env::var(name).ok(),
+        autotune_cache::Platform::current(),
+    )
+    .and_then(|path| selfcheck::load(&path, &adapter_header(ctx)))
+    .is_some_and(|verdict| matches!(verdict, selfcheck::Verdict::Fail(_)))
 }
 
 /// The kernel `tile` runs a product with `b` stored as `transposed_b` says
@@ -205,11 +225,14 @@ impl Coop {
         if !device_supports(ctx) {
             return None;
         }
+        let policy = crate::adapters::CoopPolicy::current();
+        if policy == crate::adapters::CoopPolicy::Off {
+            return None;
+        }
         let limits = ctx.device.limits();
-        let routed = crate::adapters::experimental_opt_in();
         let tuner = Tuner::from_env(
             &|name| std::env::var(name).ok(),
-            (routed, ctx.has_timestamps()),
+            (true, ctx.has_timestamps()),
             || adapter_header(ctx),
         );
         Some(Self {
@@ -217,7 +240,9 @@ impl Coop {
             fused_reduce: Mutex::new(HashMap::new()),
             overflows: UnifiedTensor::zeros(ctx, &[1]),
             flash: Some(super::flash_coop::FlashCoop::new()),
-            routed,
+            routed: AtomicBool::new(true),
+            forced: policy == crate::adapters::CoopPolicy::Forced,
+            refused: AtomicBool::new(false),
             target,
             tuned: ctx.adapter.get_info().device_type == wgpu::DeviceType::DiscreteGpu,
             max_bytes: limits.max_compute_workgroup_storage_size,
@@ -338,10 +363,46 @@ impl ComputeEngine {
     }
 
     /// Whether matmuls against f16 weights run on cooperative matrices: the
-    /// device has them and [`EXPERIMENTAL_ENV`](crate::adapters::EXPERIMENTAL_ENV) is `1`.
+    /// device has them (see [`CoopPolicy`](crate::adapters::CoopPolicy)) and
+    /// nothing has turned them off.
     #[must_use]
     pub fn coop_matmul_active(&self) -> bool {
-        self.coop.as_ref().is_some_and(|c| c.routed)
+        self.coop.as_ref().is_some_and(|c| c.routed.load(Relaxed))
+    }
+
+    /// Turns the routing of matmuls to the cooperative-matrix kernels on or
+    /// off, overriding the policy; a no-op on a device without them.
+    #[doc(hidden)]
+    pub fn set_coop_routed(&self, on: bool) {
+        if let Some(coop) = self.coop.as_ref() {
+            coop.routed.store(on, Relaxed);
+        }
+    }
+
+    /// Turns off every cooperative-matrix kernel, matmul and attention, for
+    /// the rest of the process; what the overflow guards call.
+    pub fn disable_coop(&self) {
+        self.set_coop_routed(false);
+        self.set_flash_coop(false);
+    }
+
+    /// What the cooperative-matrix kernels are doing on this engine.
+    #[must_use]
+    pub fn coop_default(&self) -> crate::adapters::CoopDefault {
+        use crate::adapters::CoopDefault;
+        let Some(coop) = self.coop.as_ref() else {
+            return CoopDefault::Off;
+        };
+        let routed = coop.routed.load(Relaxed);
+        if coop.refused.load(Relaxed) {
+            CoopDefault::Refused
+        } else if !routed {
+            CoopDefault::Off
+        } else if coop.forced {
+            CoopDefault::Forced
+        } else {
+            CoopDefault::On
+        }
     }
 
     /// Staging threads of the cooperative-matrix matmul that met an input

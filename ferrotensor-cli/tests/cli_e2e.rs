@@ -1533,6 +1533,7 @@ fn chat_answers_each_line_until_exit() {
                 "cached_tokens",
                 "draft_tokens_accepted",
                 "draft_tokens_proposed",
+                "f16_overflows",
                 "new_tokens",
                 "prefill_seconds",
                 "prompt_tokens",
@@ -1649,6 +1650,75 @@ fn speculation_decodes_like_plain_greedy_decoding() {
             as_count(&sp["draft_tokens_accepted"]) <= as_count(&sp["draft_tokens_proposed"]),
             "turn {turn}: {sp}"
         );
+    }
+}
+
+/// Greedy `generate` with `FERROTENSOR_FUSE_DECODE` set to `fuse` when given.
+fn greedy_generate_fused(
+    model: &Path,
+    prompt: &str,
+    extra: &[&str],
+    fuse: Option<&str>,
+) -> serde_json::Value {
+    let mut args = vec![
+        "generate",
+        "--model",
+        s(model),
+        "--prompt",
+        prompt,
+        "--max-new-tokens",
+        "12",
+        "--temperature",
+        "0",
+        "--json",
+        "--raw",
+        "--f32-kv-cache",
+    ];
+    args.extend_from_slice(extra);
+    let mut command = Command::new(env!("CARGO_BIN_EXE_ferrotensor"));
+    command.args(&args);
+    match fuse {
+        Some(value) => command.env("FERROTENSOR_FUSE_DECODE", value),
+        None => command.env_remove("FERROTENSOR_FUSE_DECODE"),
+    };
+    let run = command.output().expect("run the ferrotensor binary");
+    assert_success(&run);
+    serde_json::from_str(&text(&run.stdout)).expect("generate json")
+}
+
+/// The verify pass of `--speculate ngram` is a multi-row pass, which the fused
+/// decode group serves and whose keys and values the split kernel writes into
+/// the cache. With the fused projections on (the default) and off, on a prompt
+/// that repeats and on one that does not, the tokens equal plain greedy.
+#[test]
+#[ignore = "needs a GPU"]
+fn speculation_decodes_like_plain_greedy_with_fused_decode_on_and_off() {
+    let model = model_dir("generate-speculate-fused");
+    for fuse in [None, Some("off")] {
+        for (prompt, repeats) in [
+            ("w5 w6 w7 w5 w6 w7 w5 w6 w7 w5 w6", true),
+            ("w1 w9 w3 w12 w2", false),
+        ] {
+            let plain = greedy_generate_fused(model.path(), prompt, &[], fuse);
+            let spec = greedy_generate_fused(
+                model.path(),
+                prompt,
+                &["--speculate", "ngram", "--draft-tokens", "4"],
+                fuse,
+            );
+            let tag = format!("fuse {fuse:?}, prompt {prompt:?}");
+            assert_eq!(spec["text"], plain["text"], "{tag}: {spec}\n{plain}");
+            assert_eq!(
+                spec["new_tokens"], plain["new_tokens"],
+                "{tag}: {spec}\n{plain}"
+            );
+            if repeats {
+                assert!(
+                    as_count(&spec["draft_tokens_proposed"]) > 0,
+                    "{tag}: no guess was made, so no verify pass ran: {spec}"
+                );
+            }
+        }
     }
 }
 

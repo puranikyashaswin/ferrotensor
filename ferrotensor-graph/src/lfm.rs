@@ -474,8 +474,8 @@ impl Lfm2Model {
     /// Let `embed_tokens` receive a gradient (it is frozen otherwise, even
     /// when the other base weights train). While it trains, every lookup
     /// gathers its rows on the GPU, so it sees each optimizer step; the host
-    /// copy is dropped. A tied `lm_head` is a separate copy and does
-    /// not follow the table.
+    /// copy is dropped. A tied `lm_head` that read the table does not
+    /// follow it from then on: it keeps the f16 values it had.
     ///
     /// A frozen table the builder stored as f16 is uploaded again as f32
     /// from the host copy, so `embed_tokens.data` is a new buffer: take the
@@ -528,6 +528,12 @@ impl Lfm2Model {
         mut self,
         trains: impl Fn(&str) -> bool,
     ) -> Result<Self, String> {
+        // A tied head shares the embedding table's buffer, which would make
+        // the two train together: the head gets a copy of its own first,
+        // when either of them is selected.
+        if trains("lm_head.weight") || trains("model.embed_tokens.weight") {
+            self.untie_head()?;
+        }
         // Matched by buffer, so the names are those of `named_params` alone.
         let trainable: HashSet<*const UnifiedTensor> = self
             .named_params()
@@ -604,6 +610,32 @@ impl Lfm2Model {
         }
         let embedding = self.embed_tokens.requires_grad;
         self.with_trainable_embedding(embedding)
+    }
+
+    /// Gives a tied head a `[hidden, vocab]` f16 copy of its own, as a model
+    /// built with a trainable or quantized head has one. The head of a frozen
+    /// f16 tied model reads the embedding table instead, and the steps that
+    /// train or replace the head's weight need it as its own tensor. A head
+    /// that is not tied is left as it is.
+    ///
+    /// # Errors
+    /// When the head's table cannot be read back from the GPU.
+    pub fn untie_head(&mut self) -> Result<(), String> {
+        if !self.lm_head.transposed {
+            return Ok(());
+        }
+        let ctx = self.embed_tokens.ctx.clone();
+        let _tag = ctx.memory().scope(MemoryCategory::BaseWeights);
+        let table = self.lm_head.weight.data.clone();
+        let values = pollster::block_on(table.to_vec_widened(&ctx))
+            .map_err(|e| format!("reading the tied head back: {e}"))?;
+        let [vocab, hidden] = table.shape[..] else {
+            return Err(format!("the tied head is not 2-D: {:?}", table.shape));
+        };
+        let copy = UnifiedTensor::from_f32_transposed(&ctx, &values, vocab, hidden, table.dtype);
+        self.lm_head.weight = Tensor::frozen(ctx.clone(), copy);
+        self.lm_head.transposed = false;
+        Ok(())
     }
 
     /// Drop the host copy of `embed_tokens`, so the next lookup reads the

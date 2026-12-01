@@ -1,23 +1,27 @@
 //! The cooperative-matrix matmul and flash attention against CPU references.
 //!
 //! These need a GPU with f16 cooperative matrices (16x16x16, f32
-//! accumulation) and subgroups of 32 threads, and `FERROTENSOR_EXPERIMENTAL=1`
-//! so the device asks for them; otherwise each test prints why it skipped and
-//! passes. Run them with:
+//! accumulation) and subgroups of 32 threads. A Vulkan NVIDIA device asks for
+//! them by default; any other device needs `FERROTENSOR_EXPERIMENTAL=1`, and
+//! `FERROTENSOR_EXPERIMENTAL=0` turns them off. Otherwise each test prints why
+//! it skipped and passes. Run them with:
 //!
 //! ```text
-//! FERROTENSOR_EXPERIMENTAL=1 cargo test -p ferrotensor-backend --test gpu_coop -- --ignored --test-threads=1
+//! cargo test -p ferrotensor-backend --test gpu_coop -- --ignored --test-threads=1
 //! ```
 
 #![allow(clippy::unwrap_used, clippy::panic)]
 
 mod common;
+#[path = "common/gpu_lock.rs"]
+mod gpu_lock;
 
 use common::attention::{cpu_attention, cpu_attention_backward, cpu_attention_lse};
 use ferrotensor_backend::{
     AttentionOptions, ComputeEngine, CoopConfig, CoopTile, Epilogue, MatmulPath, UnifiedTensor,
     WgpuContext,
 };
+use gpu_lock::GpuLock;
 use std::sync::OnceLock;
 
 struct Gpu {
@@ -25,24 +29,29 @@ struct Gpu {
     engine: ComputeEngine,
 }
 
-fn gpu() -> &'static Gpu {
+/// The shared GPU and the lock that keeps every other test of this binary
+/// off it; hold the lock (`let (_lock, g) = gpu();`) for the whole test.
+fn gpu() -> (GpuLock, &'static Gpu) {
+    // Take the lock before the first test creates the device.
+    let lock = gpu_lock::lock();
     static GPU: OnceLock<Gpu> = OnceLock::new();
-    GPU.get_or_init(|| {
+    let gpu = GPU.get_or_init(|| {
         let ctx = pollster::block_on(WgpuContext::new());
         let engine = ComputeEngine::new(&ctx);
         Gpu { ctx, engine }
-    })
+    });
+    (lock, gpu)
 }
 
 /// The shared GPU when it has the kernel; prints why the test skips if not.
-fn coop_gpu(test: &str) -> Option<&'static Gpu> {
-    let g = gpu();
+fn coop_gpu(test: &str) -> Option<(GpuLock, &'static Gpu)> {
+    let (lock, g) = gpu();
     if g.engine.coop_matmul_available() {
-        Some(g)
+        Some((lock, g))
     } else {
         eprintln!(
             "{test}: skipped, {} has no f16 cooperative matrices with f32 accumulation \
-             (or FERROTENSOR_EXPERIMENTAL is not 1)",
+             (or the adapter is not Vulkan NVIDIA and FERROTENSOR_EXPERIMENTAL is not 1, or it is 0)",
             g.ctx.adapter_info()
         );
         None
@@ -199,7 +208,7 @@ const SHAPES: &[(usize, usize, usize)] = &[
 #[test]
 #[ignore = "needs a GPU; run with --ignored --test-threads=1"]
 fn coop_matmul_matches_cpu_on_f16_rounded_inputs() {
-    let Some(g) = coop_gpu("coop_matmul_matches_cpu_on_f16_rounded_inputs") else {
+    let Some((_lock, g)) = coop_gpu("coop_matmul_matches_cpu_on_f16_rounded_inputs") else {
         return;
     };
     for (seed, &(m, k, n)) in SHAPES.iter().enumerate() {
@@ -252,7 +261,8 @@ const UNCHECKED_SHAPES: &[(usize, usize, usize)] = &[
 #[test]
 #[ignore = "needs a GPU; run with --ignored --test-threads=1"]
 fn coop_large_m_without_bounds_checks_matches_f64_off_the_tile() {
-    let Some(g) = coop_gpu("coop_large_m_without_bounds_checks_matches_f64_off_the_tile") else {
+    let Some((_lock, g)) = coop_gpu("coop_large_m_without_bounds_checks_matches_f64_off_the_tile")
+    else {
         return;
     };
     let checks = std::env::var("FERROTENSOR_SHADER_CHECKS").unwrap_or_else(|_| "unset".into());
@@ -319,7 +329,7 @@ fn coop_large_m_without_bounds_checks_matches_f64_off_the_tile() {
 #[test]
 #[ignore = "needs a GPU; run with --ignored --test-threads=1"]
 fn products_of_32_to_63_rows_take_the_coop_kernel() {
-    let Some(g) = coop_gpu("products_of_32_to_63_rows_take_the_coop_kernel") else {
+    let Some((_lock, g)) = coop_gpu("products_of_32_to_63_rows_take_the_coop_kernel") else {
         return;
     };
     if !g.engine.coop_matmul_active() {
@@ -355,10 +365,67 @@ fn products_of_32_to_63_rows_take_the_coop_kernel() {
     }
 }
 
+/// `set_coop_routed(false)` in the middle of a run sends the next product to
+/// the f32 kernel: its error against f64 drops from f16 rounding of `a`
+/// (about 1e-3) to f32 rounding (below 1e-5), and the router sends the call
+/// after `set_coop_routed(true)` back to the coop kernel. This is what the
+/// overflow guards rely on.
+#[test]
+#[ignore = "needs a GPU; run with --ignored --test-threads=1"]
+fn turning_coop_off_mid_run_gives_the_f32_result_from_that_call() {
+    let Some((_lock, g)) = coop_gpu("turning_coop_off_mid_run_gives_the_f32_result_from_that_call")
+    else {
+        return;
+    };
+    if !g.engine.coop_matmul_active() {
+        eprintln!(
+            "turning_coop_off_mid_run_gives_the_f32_result_from_that_call: skipped, the kernel is off here"
+        );
+        return;
+    }
+    let (m, k, n) = (64, 256, 128);
+    // `a` is not f16-representable, so the coop kernel's rounding shows.
+    let a = rand_vec(m * k, 41);
+    let b = f16_round(&rand_vec(k * n, 42));
+    let want = cpu_matmul(&a, &b, (m, k, n));
+    let a_t = UnifiedTensor::new(&g.ctx, &a, &[m, k]);
+    let b_t = UnifiedTensor::from_f32_as_f16(&g.ctx, &b, &[k, n]);
+    let product = || {
+        let out = UnifiedTensor::zeros(&g.ctx, &[m, n]);
+        g.engine.matmul_f16b(&g.ctx, &a_t, &b_t, &out);
+        pollster::block_on(out.to_vec(&g.ctx)).unwrap()
+    };
+    let error = |got: &[f32]| {
+        got.iter()
+            .zip(&want)
+            .map(|(&x, &w)| (f64::from(x) - w).abs())
+            .fold(0.0f64, f64::max)
+    };
+    let routed = error(&product());
+    g.engine.set_coop_routed(false);
+    assert!(!g.engine.coop_matmul_active());
+    let scalar = error(&product());
+    g.engine.set_coop_routed(true);
+    assert!(g.engine.coop_matmul_active());
+    let routed_again = error(&product());
+    assert!(
+        routed > 1e-4,
+        "the coop call rounds a to f16: error {routed}"
+    );
+    assert!(
+        scalar < 1e-4,
+        "the f32 call after the switch: error {scalar}"
+    );
+    assert!(
+        routed_again > 1e-4,
+        "turning it back on routes to coop: error {routed_again}"
+    );
+}
+
 #[test]
 #[ignore = "needs a GPU; run with --ignored --test-threads=1"]
 fn coop_matmul_applies_alpha_and_beta() {
-    let Some(g) = coop_gpu("coop_matmul_applies_alpha_and_beta") else {
+    let Some((_lock, g)) = coop_gpu("coop_matmul_applies_alpha_and_beta") else {
         return;
     };
     let (m, k, n) = (96, 80, 72);
@@ -403,7 +470,7 @@ fn coop_matmul_applies_alpha_and_beta() {
 #[test]
 #[ignore = "needs a GPU; run with --ignored --test-threads=1"]
 fn coop_matmul_counts_f16_overflow_and_poisons_its_tile() {
-    let Some(g) = coop_gpu("coop_matmul_counts_f16_overflow_and_poisons_its_tile") else {
+    let Some((_lock, g)) = coop_gpu("coop_matmul_counts_f16_overflow_and_poisons_its_tile") else {
         return;
     };
     // N = 16 is one column of workgroups whatever the tile, so exactly one
@@ -447,7 +514,7 @@ fn coop_matmul_counts_f16_overflow_and_poisons_its_tile() {
 #[test]
 #[ignore = "needs a GPU; run with --ignored --test-threads=1"]
 fn coop_matmul_times_identity_returns_a_unshifted() {
-    let Some(g) = coop_gpu("coop_matmul_times_identity_returns_a_unshifted") else {
+    let Some((_lock, g)) = coop_gpu("coop_matmul_times_identity_returns_a_unshifted") else {
         return;
     };
     // Integers below 2048 are exact in f16, so `a @ I` must equal `a`
@@ -476,7 +543,7 @@ fn coop_matmul_times_identity_returns_a_unshifted() {
 #[test]
 #[ignore = "needs a GPU; run with --ignored --test-threads=1"]
 fn every_coop_tile_and_split_matches_cpu() {
-    let Some(g) = coop_gpu("every_coop_tile_and_split_matches_cpu") else {
+    let Some((_lock, g)) = coop_gpu("every_coop_tile_and_split_matches_cpu") else {
         return;
     };
     for (seed, &(m, k, n)) in SHAPES.iter().enumerate() {
@@ -508,7 +575,7 @@ fn every_coop_tile_and_split_matches_cpu() {
 #[test]
 #[ignore = "needs a GPU; run with --ignored --test-threads=1"]
 fn every_coop_tile_and_split_times_identity_returns_a() {
-    let Some(g) = coop_gpu("every_coop_tile_and_split_times_identity_returns_a") else {
+    let Some((_lock, g)) = coop_gpu("every_coop_tile_and_split_times_identity_returns_a") else {
         return;
     };
     // M not a multiple of 16; K = 160 is 5 steps of 32 or 3 of 64, so with a
@@ -541,7 +608,8 @@ fn every_coop_tile_and_split_times_identity_returns_a() {
 #[test]
 #[ignore = "needs a GPU; run with --ignored --test-threads=1"]
 fn split_k_applies_alpha_beta_and_keeps_the_overflow_poison() {
-    let Some(g) = coop_gpu("split_k_applies_alpha_beta_and_keeps_the_overflow_poison") else {
+    let Some((_lock, g)) = coop_gpu("split_k_applies_alpha_beta_and_keeps_the_overflow_poison")
+    else {
         return;
     };
     let (m, k, n) = (96, 200, 72);
@@ -603,7 +671,7 @@ fn split_k_applies_alpha_beta_and_keeps_the_overflow_poison() {
 #[test]
 #[ignore = "needs a GPU; run with --ignored --test-threads=1"]
 fn coop_overflow_count_is_per_column_workgroup() {
-    let Some(g) = coop_gpu("coop_overflow_count_is_per_column_workgroup") else {
+    let Some((_lock, g)) = coop_gpu("coop_overflow_count_is_per_column_workgroup") else {
         return;
     };
     // The counter counts staging threads per workgroup, so one bad value of
@@ -640,7 +708,7 @@ fn coop_overflow_count_is_per_column_workgroup() {
 #[test]
 #[ignore = "needs a GPU; run with --ignored --test-threads=1"]
 fn coop_rounds_unrepresentable_a_within_one_ulp() {
-    let Some(g) = coop_gpu("coop_rounds_unrepresentable_a_within_one_ulp") else {
+    let Some((_lock, g)) = coop_gpu("coop_rounds_unrepresentable_a_within_one_ulp") else {
         return;
     };
     // The kernel converts `a` to f16 on load, so with f32 `a` the output is
@@ -678,15 +746,15 @@ fn coop_rounds_unrepresentable_a_within_one_ulp() {
 
 /// The shared GPU with the attention kernels switched on; prints why the
 /// test skips if the device lacks them.
-fn flash_gpu(test: &str) -> Option<&'static Gpu> {
-    let g = gpu();
+fn flash_gpu(test: &str) -> Option<(GpuLock, &'static Gpu)> {
+    let (lock, g) = gpu();
     if g.engine.flash_coop_available() {
         g.engine.set_flash_coop(true);
-        Some(g)
+        Some((lock, g))
     } else {
         eprintln!(
             "{test}: skipped, {} has no f16 cooperative matrices with f32 accumulation \
-             (or FERROTENSOR_EXPERIMENTAL is not 1)",
+             (or the adapter is not Vulkan NVIDIA and FERROTENSOR_EXPERIMENTAL is not 1, or it is 0)",
             g.ctx.adapter_info()
         );
         None
@@ -795,8 +863,8 @@ const FLASH_CASES: &[FlashCase] = &[
     },
     FlashCase {
         b: 1,
-        sq: 17,
-        sk: 17,
+        sq: 47,
+        sk: 47,
         h: 2,
         hkv: 2,
         causal: true,
@@ -854,7 +922,8 @@ fn flash_inputs(case: &FlashCase, seed: u64) -> [Vec<f32>; 4] {
 #[test]
 #[ignore = "needs a GPU; run with --ignored --test-threads=1"]
 fn coop_flash_attention_matches_cpu_on_f16_rounded_inputs() {
-    let Some(g) = flash_gpu("coop_flash_attention_matches_cpu_on_f16_rounded_inputs") else {
+    let Some((_lock, g)) = flash_gpu("coop_flash_attention_matches_cpu_on_f16_rounded_inputs")
+    else {
         return;
     };
     for (n, case) in FLASH_CASES.iter().enumerate() {
@@ -930,7 +999,8 @@ fn coop_flash_attention_matches_cpu_on_f16_rounded_inputs() {
 #[test]
 #[ignore = "needs a GPU; run with --ignored --test-threads=1"]
 fn coop_flash_attention_agrees_with_a_numerical_gradient() {
-    let Some(g) = flash_gpu("coop_flash_attention_agrees_with_a_numerical_gradient") else {
+    let Some((_lock, g)) = flash_gpu("coop_flash_attention_agrees_with_a_numerical_gradient")
+    else {
         return;
     };
     let case = FlashCase {
@@ -1003,7 +1073,8 @@ fn coop_flash_attention_agrees_with_a_numerical_gradient() {
 #[test]
 #[ignore = "needs a GPU; run with --ignored --test-threads=1"]
 fn coop_flash_attention_counts_f16_overflow_and_poisons_its_output() {
-    let Some(g) = flash_gpu("coop_flash_attention_counts_f16_overflow_and_poisons_its_output")
+    let Some((_lock, g)) =
+        flash_gpu("coop_flash_attention_counts_f16_overflow_and_poisons_its_output")
     else {
         return;
     };
@@ -1067,7 +1138,7 @@ fn coop_flash_attention_counts_f16_overflow_and_poisons_its_output() {
 #[test]
 #[ignore = "needs a GPU; run with --ignored --test-threads=1"]
 fn flash_attention_keeps_the_scalar_kernels_for_what_the_coop_kernels_do_not_cover() {
-    let Some(g) = flash_gpu(
+    let Some((_lock, g)) = flash_gpu(
         "flash_attention_keeps_the_scalar_kernels_for_what_the_coop_kernels_do_not_cover",
     ) else {
         return;
@@ -1136,7 +1207,7 @@ fn flash_attention_keeps_the_scalar_kernels_for_what_the_coop_kernels_do_not_cov
 #[test]
 #[ignore = "needs a GPU; run with --ignored --test-threads=1"]
 fn pipelined_tiles_match_cpu_at_large_m() {
-    let Some(g) = coop_gpu("pipelined_tiles_match_cpu_at_large_m") else {
+    let Some((_lock, g)) = coop_gpu("pipelined_tiles_match_cpu_at_large_m") else {
         return;
     };
     // M just under and at a multiple of 128 and 256 and well past 256, N not
@@ -1178,7 +1249,7 @@ fn pipelined_tiles_match_cpu_at_large_m() {
 #[test]
 #[ignore = "needs a GPU; run with --ignored --test-threads=1"]
 fn pipelined_tiles_times_identity_return_a_at_large_m() {
-    let Some(g) = coop_gpu("pipelined_tiles_times_identity_return_a_at_large_m") else {
+    let Some((_lock, g)) = coop_gpu("pipelined_tiles_times_identity_return_a_at_large_m") else {
         return;
     };
     // Integers below 2048 are exact in f16 and so are their sums: `a @ I`
@@ -1214,7 +1285,7 @@ fn pipelined_tiles_times_identity_return_a_at_large_m() {
 #[test]
 #[ignore = "needs a GPU; run with --ignored --test-threads=1"]
 fn pipelined_tiles_apply_alpha_beta_and_count_overflow() {
-    let Some(g) = coop_gpu("pipelined_tiles_apply_alpha_beta_and_count_overflow") else {
+    let Some((_lock, g)) = coop_gpu("pipelined_tiles_apply_alpha_beta_and_count_overflow") else {
         return;
     };
     let (m, k, n) = (300, 96, 136);
@@ -1296,7 +1367,7 @@ const RASTER_SHAPES: &[(usize, usize, usize)] = &[
 #[test]
 #[ignore = "needs a GPU; run with --ignored --test-threads=1"]
 fn coop_grouped_raster_matches_f64_with_partial_groups() {
-    let Some(g) = coop_gpu("coop_grouped_raster_matches_f64_with_partial_groups") else {
+    let Some((_lock, g)) = coop_gpu("coop_grouped_raster_matches_f64_with_partial_groups") else {
         return;
     };
     for (seed, &(m, k, n)) in RASTER_SHAPES.iter().enumerate() {
@@ -1384,7 +1455,7 @@ fn raster_output_bytes(g: &Gpu) -> Vec<u8> {
 #[ignore = "needs a GPU; run with --ignored --test-threads=1"]
 fn coop_grouped_raster_is_bit_identical_to_the_column_fastest_order() {
     let name = "coop_grouped_raster_is_bit_identical_to_the_column_fastest_order";
-    let Some(g) = coop_gpu(name) else {
+    let Some((_lock, g)) = coop_gpu(name) else {
         return;
     };
     let bytes = raster_output_bytes(g);

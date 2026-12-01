@@ -6,6 +6,7 @@ use crate::kernel_timing::{
 use crate::pool::BufferPool;
 use crate::profile::{GpuCounterSnapshot, GpuCounters};
 use crate::shader_checks::ShaderChecks;
+use crate::tensor::ReadbackError;
 use std::fmt;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -34,6 +35,99 @@ pub const PASS_DISPATCHES_ENV: &str = "FERROTENSOR_PASS_DISPATCHES";
 /// kernel parameters in uniform buffers even on a device with immediates (see
 /// [`WgpuContext::uses_immediates`]).
 pub const UNIFORM_PARAMS_ENV: &str = "FERROTENSOR_UNIFORM_PARAMS";
+
+/// How long a wait for the GPU may last before it fails with
+/// [`ReadbackError::Stalled`], unless [`GPU_TIMEOUT_ENV`] says otherwise. A
+/// healthy wait ends far sooner; the limit exists so that a GPU that never
+/// reports its work done ends the run with a message instead of a silent
+/// spin at full CPU.
+const DEFAULT_GPU_TIMEOUT: Duration = Duration::from_secs(600);
+
+/// Environment variable that sets, in whole seconds, how long a wait for the
+/// GPU may last when the context is created: `0` waits without a limit, an
+/// unset, empty or invalid value keeps the default of 600 s.
+pub const GPU_TIMEOUT_ENV: &str = "FERROTENSOR_GPU_TIMEOUT_SECS";
+
+/// The wait limit [`GPU_TIMEOUT_ENV`] asks for, from its `value`; `None` is
+/// no limit.
+fn gpu_timeout_from_env_value(value: Option<&str>) -> Option<Duration> {
+    let Some(text) = value.map(str::trim).filter(|v| !v.is_empty()) else {
+        return Some(DEFAULT_GPU_TIMEOUT);
+    };
+    match text.parse::<u64>() {
+        Ok(0) => None,
+        Ok(secs) => Some(Duration::from_secs(secs)),
+        Err(_) => {
+            log::warn!(
+                "{GPU_TIMEOUT_ENV}={text}: not a whole number of seconds; using {} s",
+                DEFAULT_GPU_TIMEOUT.as_secs()
+            );
+            Some(DEFAULT_GPU_TIMEOUT)
+        }
+    }
+}
+
+/// Set once any wait for the GPU in this process has run past its limit.
+static ANY_GPU_STALLED: AtomicBool = AtomicBool::new(false);
+
+/// Whether a wait for the GPU in this process has run past its limit
+/// ([`GPU_TIMEOUT_ENV`]). Code that catches a panic from a readback can use
+/// it to tell a stalled GPU from another failure.
+pub fn gpu_stalled() -> bool {
+    ANY_GPU_STALLED.load(Ordering::Acquire)
+}
+
+/// Records that a wait for the GPU ran past its limit, as a real stall does.
+/// Exists so that callers can test what they do after a stall without a
+/// hung GPU.
+#[doc(hidden)]
+pub fn record_gpu_stall() {
+    ANY_GPU_STALLED.store(true, Ordering::Release);
+}
+
+/// Calls `poll` until `done` returns true, pausing between calls, and gives
+/// up with [`ReadbackError::Stalled`] once `timeout` has passed.
+///
+/// A wait that gives up sets `stalled`, and every later wait with the same
+/// flag fails at once with a `waited` of zero, so that a run which goes on
+/// after the first stall does not wait out the limit again each time. It
+/// also sets the process-wide flag behind [`gpu_stalled`].
+///
+/// # Errors
+/// What `poll` returns, or [`ReadbackError::Stalled`] on expiry or after an
+/// earlier expiry.
+fn wait_until(
+    timeout: Option<Duration>,
+    stalled: &AtomicBool,
+    mut poll: impl FnMut() -> Result<(), ReadbackError>,
+    done: impl Fn() -> bool,
+) -> Result<(), ReadbackError> {
+    if stalled.load(Ordering::Acquire) {
+        return Err(ReadbackError::Stalled {
+            waited: Duration::ZERO,
+        });
+    }
+    let start = Instant::now();
+    let mut polls = 0u32;
+    loop {
+        poll()?;
+        if done() {
+            return Ok(());
+        }
+        let waited = start.elapsed();
+        if timeout.is_some_and(|limit| waited >= limit) {
+            stalled.store(true, Ordering::Release);
+            record_gpu_stall();
+            return Err(ReadbackError::Stalled { waited });
+        }
+        if polls < 100 {
+            std::thread::yield_now();
+        } else {
+            std::thread::sleep(Duration::from_micros(50));
+        }
+        polls = polls.saturating_add(1);
+    }
+}
 
 /// A positive integer limit from an environment variable's `value`, or
 /// `default` when it is unset, zero or not a number.
@@ -100,6 +194,10 @@ pub struct WgpuContext {
     /// Runtime checks for the built-in kernels, from
     /// [`SHADER_CHECKS_ENV`](crate::SHADER_CHECKS_ENV).
     shader_checks: ShaderChecks,
+    /// Longest wait for the GPU, from [`GPU_TIMEOUT_ENV`]; `None` is no limit.
+    gpu_timeout: Option<Duration>,
+    /// Set when a wait on this context ran past `gpu_timeout`; see [`wait_until`].
+    gpu_stalled: AtomicBool,
 }
 
 /// Recorded work not yet submitted: the encoder, and the dispatches not yet
@@ -289,7 +387,7 @@ impl WgpuContext {
 
         // The autotuner times the dispatches it tags, so it needs timestamps
         // even when kernel timing is off.
-        let tuning = crate::engine::autotune_requested();
+        let tuning = crate::engine::autotune_requested(crate::adapters::coop_requested(&adapter));
         let timing_mode = match timing {
             KernelTiming::Off if !tuning => None,
             KernelTiming::Off | KernelTiming::On => {
@@ -349,6 +447,8 @@ impl WgpuContext {
             max_pending_ops,
             max_pass_dispatches,
             shader_checks: ShaderChecks::from_env(),
+            gpu_timeout: gpu_timeout_from_env_value(env(GPU_TIMEOUT_ENV).as_deref()),
+            gpu_stalled: AtomicBool::new(false),
             immediates,
         })
     }
@@ -464,7 +564,23 @@ impl WgpuContext {
 
     /// Submits all recorded work and pending uploads and blocks until the
     /// GPU has finished them. Staging buffers of finished uploads are freed.
+    ///
+    /// A GPU that stays silent past the wait limit ([`GPU_TIMEOUT_ENV`]) is
+    /// logged as an error and the call returns; use
+    /// [`try_synchronize`](Self::try_synchronize) to get the error.
     pub fn synchronize(&self) {
+        if let Err(e) = self.try_synchronize() {
+            log::error!("GPU synchronize failed: {e}");
+        }
+    }
+
+    /// As [`synchronize`](Self::synchronize), but returns the error when the
+    /// wait fails.
+    ///
+    /// # Errors
+    /// [`ReadbackError::Stalled`] when the GPU has not finished within the
+    /// wait limit, [`ReadbackError::Poll`] when wgpu fails to poll the device.
+    pub fn try_synchronize(&self) -> Result<(), ReadbackError> {
         self.counters.synchronizes.fetch_add(1, Ordering::Relaxed);
         self.staged.store(0, Ordering::Relaxed);
         self.flush();
@@ -474,7 +590,7 @@ impl WgpuContext {
         let flag = done.clone();
         self.queue
             .on_submitted_work_done(move || flag.store(true, Ordering::Release));
-        self.poll_until(|| done.load(Ordering::Acquire));
+        self.poll_until(|| done.load(Ordering::Acquire))
     }
 
     /// Records that `bytes` were uploaded through a staging buffer (by
@@ -501,9 +617,16 @@ impl WgpuContext {
     /// Never blocks in a waiting poll: wgpu-core 0.19 gave up waiting
     /// there after 5 s and then frees the still-running submission's
     /// resources as if it had finished, which crashed drivers that were still
-    /// reading them (seen with long batches on lavapipe).
-    pub(crate) fn poll_until(&self, done: impl Fn() -> bool) {
-        self.poll_until_done(done);
+    /// reading them (seen with long batches on lavapipe). A waiting poll
+    /// (`PollType::Wait` with a timeout) exists in wgpu 30 but names the
+    /// newest submission, not the one `done` is about, so the wait limit is
+    /// kept here instead.
+    ///
+    /// # Errors
+    /// As [`poll_until_done`](Self::poll_until_done). On error the work is
+    /// not treated as finished.
+    pub(crate) fn poll_until(&self, done: impl Fn() -> bool) -> Result<(), ReadbackError> {
+        self.poll_until_done(done)?;
         // Callers wait for the last submitted work, so that poll let wgpu
         // destroy every buffer dropped before it.
         self.memory().gpu_reclaimed();
@@ -511,28 +634,35 @@ impl WgpuContext {
         if let Some(timer) = &self.timer {
             timer.collect();
         }
+        Ok(())
     }
 
     /// Polls the device until `done` returns true, counting the time as GPU
     /// wait; see [`poll_until`](Self::poll_until) for why it never blocks.
     /// Unlike `poll_until` it does not treat all submitted work as finished,
     /// so it is the wait for a result while later work is still queued.
-    pub(crate) fn poll_until_done(&self, done: impl Fn() -> bool) {
+    ///
+    /// # Errors
+    /// [`ReadbackError::Stalled`] when `done` is still false after the wait
+    /// limit ([`GPU_TIMEOUT_ENV`]), [`ReadbackError::Poll`] when wgpu fails
+    /// to poll the device.
+    pub(crate) fn poll_until_done(&self, done: impl Fn() -> bool) -> Result<(), ReadbackError> {
         let start = Instant::now();
-        let mut polls = 0u32;
-        loop {
-            self.poll();
-            if done() {
-                GpuCounters::add_elapsed(&self.counters.gpu_wait_nanos, start);
-                return;
+        let result = wait_until(self.gpu_timeout, &self.gpu_stalled, || self.poll(), done);
+        GpuCounters::add_elapsed(&self.counters.gpu_wait_nanos, start);
+        // A wait that fails at once because of an earlier stall is not logged again.
+        match &result {
+            Err(ReadbackError::Stalled { waited }) if !waited.is_zero() => {
+                let memory = self.memory();
+                log::error!(
+                    "GPU wait gave up after {waited:?}: submission {} of {} finished",
+                    memory.completed_serial(),
+                    memory.recording_serial().saturating_sub(1)
+                );
             }
-            if polls < 100 {
-                std::thread::yield_now();
-            } else {
-                std::thread::sleep(Duration::from_micros(50));
-            }
-            polls += 1;
+            _ => {}
         }
+        result
     }
 
     /// Submits the recorded work and returns the number of the last
@@ -552,11 +682,28 @@ impl WgpuContext {
     /// stays at most one micro-batch ahead; otherwise, on a GPU-bound model,
     /// the pool cannot trim and holds the idle buffers of several
     /// micro-batches at once.
+    ///
+    /// A GPU that stays silent past the wait limit ([`GPU_TIMEOUT_ENV`]) is
+    /// logged as an error and the call returns; use
+    /// [`try_wait_for_submission`](Self::try_wait_for_submission) to get the
+    /// error.
     pub fn wait_for_submission(&self, mark: u64) {
+        if let Err(e) = self.try_wait_for_submission(mark) {
+            log::error!("waiting for GPU submission {mark} failed: {e}");
+        }
+    }
+
+    /// As [`wait_for_submission`](Self::wait_for_submission), but returns the
+    /// error when the wait fails.
+    ///
+    /// # Errors
+    /// As [`try_synchronize`](Self::try_synchronize).
+    pub fn try_wait_for_submission(&self, mark: u64) -> Result<(), ReadbackError> {
         self.flush();
         let memory = self.memory();
-        self.poll_until_done(|| memory.completed_serial() >= mark);
+        self.poll_until_done(|| memory.completed_serial() >= mark)?;
         self.release_idle_buffers();
+        Ok(())
     }
 
     fn submit(&self, pending: &mut Pending) {
@@ -589,19 +736,25 @@ impl WgpuContext {
     /// than at the next submission.
     fn release_idle_buffers(&self) {
         if self.pool.trim() > 0 {
-            self.poll();
+            if let Err(e) = self.poll() {
+                log::warn!("non-blocking device poll failed: {e}");
+            }
         }
     }
 
     /// Polls the device without blocking. Each poll runs wgpu's device
     /// maintenance, whose cost grows with the number of live buffers.
-    fn poll(&self) {
+    ///
+    /// # Errors
+    /// [`ReadbackError::Poll`] when wgpu reports a poll error. `PollType::Poll`
+    /// neither waits nor names a submission, so the two `PollError`s (a wait
+    /// timeout, a wrong submission index) are not expected.
+    fn poll(&self) -> Result<(), ReadbackError> {
         self.counters.device_polls.fetch_add(1, Ordering::Relaxed);
-        // `PollType::Poll` neither waits nor names a submission, so neither
-        // `PollError` (a wait timeout, a wrong submission index) can occur.
-        if let Err(e) = self.device.poll(wgpu::PollType::Poll) {
-            log::warn!("non-blocking device poll failed: {e}");
-        }
+        self.device
+            .poll(wgpu::PollType::Poll)
+            .map(|_status| ())
+            .map_err(|e| ReadbackError::Poll(Arc::new(e)))
     }
 
     /// Byte counters of this context's tensors: live, peak, idle in the
@@ -713,6 +866,116 @@ mod tests {
         for bad in ["0", "-3", "eight", ""] {
             assert_eq!(limit_from_env_value(Some(bad), 8usize), 8, "{bad:?}");
         }
+    }
+
+    #[test]
+    fn gpu_timeout_env_value_is_seconds_zero_for_none_default_otherwise() {
+        let default = Some(Duration::from_secs(600));
+        assert_eq!(gpu_timeout_from_env_value(None), default);
+        assert_eq!(gpu_timeout_from_env_value(Some("")), default);
+        assert_eq!(gpu_timeout_from_env_value(Some("  ")), default);
+        assert_eq!(gpu_timeout_from_env_value(Some("abc")), default);
+        assert_eq!(gpu_timeout_from_env_value(Some("-5")), default);
+        assert_eq!(gpu_timeout_from_env_value(Some("1.5")), default);
+        assert_eq!(gpu_timeout_from_env_value(Some("0")), None);
+        assert_eq!(gpu_timeout_from_env_value(Some(" 0 ")), None);
+        assert_eq!(
+            gpu_timeout_from_env_value(Some("30")),
+            Some(Duration::from_secs(30))
+        );
+        assert_eq!(
+            gpu_timeout_from_env_value(Some(" 7200 ")),
+            Some(Duration::from_secs(7200))
+        );
+    }
+
+    #[test]
+    fn wait_that_never_finishes_fails_with_stalled_after_the_deadline() {
+        let start = Instant::now();
+        let polls = std::cell::Cell::new(0u32);
+        let stalled = AtomicBool::new(false);
+        let result = wait_until(
+            Some(Duration::from_millis(40)),
+            &stalled,
+            || {
+                polls.set(polls.get() + 1);
+                Ok(())
+            },
+            || false,
+        );
+        let elapsed = start.elapsed();
+        assert!(
+            matches!(
+                result,
+                Err(ReadbackError::Stalled { waited })
+                    if waited >= Duration::from_millis(40) && waited < Duration::from_secs(5)
+            ),
+            "{result:?}"
+        );
+        assert!(elapsed < Duration::from_secs(5), "{elapsed:?}");
+        assert!(polls.get() > 1, "the wait polled {} times", polls.get());
+        assert!(stalled.load(Ordering::Acquire));
+        assert!(gpu_stalled());
+
+        // After one stall the next wait fails at once, without polling.
+        let polls_before = polls.get();
+        let again_start = Instant::now();
+        let again = wait_until(
+            Some(Duration::from_secs(600)),
+            &stalled,
+            || {
+                polls.set(polls.get() + 1);
+                Ok(())
+            },
+            || true,
+        );
+        assert!(
+            matches!(
+                again,
+                Err(ReadbackError::Stalled { waited }) if waited.is_zero()
+            ),
+            "{again:?}"
+        );
+        assert_eq!(polls.get(), polls_before, "the second wait polled");
+        assert!(again_start.elapsed() < Duration::from_secs(1));
+    }
+
+    #[test]
+    fn wait_that_finishes_returns_ok_and_one_that_polls_wrongly_returns_the_error() {
+        let polls = std::cell::Cell::new(0u32);
+        let ok = wait_until(
+            Some(Duration::from_secs(5)),
+            &AtomicBool::new(false),
+            || {
+                polls.set(polls.get() + 1);
+                Ok(())
+            },
+            || polls.get() >= 3,
+        );
+        assert!(ok.is_ok());
+        assert_eq!(polls.get(), 3);
+
+        let failed = wait_until(
+            None,
+            &AtomicBool::new(false),
+            || Err(ReadbackError::Poll(Arc::new(wgpu::PollError::Timeout))),
+            || false,
+        );
+        assert!(matches!(failed, Err(ReadbackError::Poll(_))), "{failed:?}");
+    }
+
+    #[test]
+    fn stalled_message_names_the_variable_and_the_driver_checks() {
+        let text = ReadbackError::Stalled {
+            waited: Duration::from_secs(600),
+        }
+        .to_string();
+        assert!(text.contains("FERROTENSOR_GPU_TIMEOUT_SECS"), "{text}");
+        assert!(
+            text.contains("nvidia-smi") && text.contains("dmesg"),
+            "{text}"
+        );
+        assert!(text.contains("600s"), "{text}");
     }
 
     #[test]

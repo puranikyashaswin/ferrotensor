@@ -146,6 +146,8 @@ pub struct Trainer {
     /// [`with_deferred_loss_readback`](Self::with_deferred_loss_readback)).
     pub defer_loss_readback: bool,
     optimizer_step_count: usize,
+    /// Optimizer steps skipped in a row for a non-finite gradient norm.
+    skipped_in_a_row: u32,
     /// Per-row loss buffers of the current window, not yet read back.
     pending_rows: Vec<UnifiedTensor>,
     /// Stats of the sequences trained so far and not yet returned, in order.
@@ -163,6 +165,10 @@ struct DeferredStats {
     /// `Trainer::pending_rows`, and its rows there.
     rows: Option<(usize, std::ops::Range<usize>)>,
 }
+
+/// Optimizer steps skipped in a row after which the cooperative-matrix
+/// kernels are turned off and training continues on the f32 kernels.
+pub const COOP_FALLBACK_SKIPS: u32 = 3;
 
 /// The most sequences in a micro-batch that is padded to a multiple of
 /// [`SMALL_BATCH_BUCKET`] when [`Trainer::length_bucket`] is 0.
@@ -234,6 +240,7 @@ impl Trainer {
             dropout_seed: 0,
             defer_loss_readback: false,
             optimizer_step_count: 0,
+            skipped_in_a_row: 0,
             pending_rows: Vec::new(),
             deferred: Vec::new(),
             backward_mark: None,
@@ -439,7 +446,7 @@ impl Trainer {
         if !self.head_on_supervised_rows {
             return None;
         }
-        let vocab = *self.model.lm_head.weight.data.shape.last()?;
+        let vocab = self.model.lm_head.out_features();
         HeadRows::select(targets, masks, sequences, vocab)
     }
 
@@ -469,7 +476,7 @@ impl Trainer {
         positions: usize,
     ) -> Result<HeadOut, TrainError> {
         let rows = head.map_or(positions, |h| h.positions.len());
-        let vocab = self.model.lm_head.weight.data.shape.last().copied();
+        let vocab = Some(self.model.lm_head.out_features());
         let head_rows = head.map(|h| h.positions.as_slice());
         let chunk_rows = vocab
             .filter(|_| self.model.supports_head_input())
@@ -547,7 +554,7 @@ impl Trainer {
             // loss node below carries the hidden states' gradient.
             (HeadOut::Hidden { hidden, chunk_rows }, labels) => {
                 let head = &self.model.lm_head;
-                let vocab = head.weight.data.shape.last().copied().unwrap_or(0);
+                let vocab = head.out_features();
                 let width = hidden.data.shape.last().copied().unwrap_or(1).max(1);
                 let rows = hidden.data.shape.iter().product::<usize>() / width;
                 // A spec that does not fit the rows is an error. After
@@ -602,7 +609,9 @@ impl Trainer {
             // previous backward pass keeps the host one micro-batch ahead
             // (this forward is already submitted and keeps the GPU busy).
             if let Some(mark) = self.backward_mark.take() {
-                self.ctx.wait_for_submission(mark);
+                self.ctx
+                    .try_wait_for_submission(mark)
+                    .map_err(|e| TrainError(e.to_string()))?;
             }
             let _tag = self.ctx.memory().scope(MemoryCategory::BackwardScratch);
             loss.backward(&self.engine);
@@ -695,6 +704,34 @@ impl Trainer {
         Some(packed)
     }
 
+    /// Counts a skipped optimizer step, and after
+    /// [`COOP_FALLBACK_SKIPS`] in a row, or one at a loss scale that cannot
+    /// fall further, turns the cooperative-matrix kernels off. A forward
+    /// activation past the f16 range overflows whatever the scale, so every
+    /// step would be skipped; the f32 kernels have no such limit. The skipped
+    /// steps stay counted by the scaler.
+    fn note_skipped_step(&mut self) {
+        self.skipped_in_a_row += 1;
+        if !self.engine.coop_matmul_active() {
+            return;
+        }
+        let at_floor = self
+            .scaler
+            .as_ref()
+            .is_some_and(|s| s.scale_factor() <= 1.0);
+        if self.skipped_in_a_row >= COOP_FALLBACK_SKIPS || at_floor {
+            self.engine.disable_coop();
+            log::warn!(
+                "{} optimizer steps in a row were skipped for a non-finite gradient; \
+                 the f16 cooperative-matrix kernels are off from now on and training \
+                 continues on the f32 kernels (set FERROTENSOR_EXPERIMENTAL=0 to start \
+                 without them)",
+                self.skipped_in_a_row
+            );
+            self.skipped_in_a_row = 0;
+        }
+    }
+
     /// Sync, unscale, clip and apply the accumulated gradients.
     fn apply_gradients(
         &mut self,
@@ -736,8 +773,10 @@ impl Trainer {
         stats.grad_norm = Some(norm);
         let Some(unscale) = unscale else {
             log::warn!("gradient norm is {scaled_norm}; skipping optimizer step");
+            self.note_skipped_step();
             return Ok(());
         };
+        self.skipped_in_a_row = 0;
         let clip = match self.clip_grad_norm {
             Some(max_norm) if norm > max_norm => max_norm / (norm + 1e-6),
             _ => 1.0,
