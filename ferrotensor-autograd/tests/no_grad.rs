@@ -31,25 +31,40 @@ fn ops_inside_no_grad_record_nothing_and_release_their_inputs() {
     let x = Tensor::new(ctx.clone(), UnifiedTensor::new(&ctx, &[1.0, -2.0], &[1, 2]));
 
     let h = Tensor::add(&x, &x, &engine);
-    let h_data = Arc::downgrade(&h.data);
+    let h_values = Arc::downgrade(&h.data);
+    let h_slot = Arc::downgrade(&h.grad);
     let y = no_grad(|| Tensor::scale(&h, 3.0, &engine));
     drop(h);
     assert!(y.creator.is_none());
     assert!(!y.requires_grad);
     assert!(
-        h_data.upgrade().is_none(),
-        "the input of a no_grad op is released"
+        h_values.upgrade().is_none(),
+        "the values of the input of a no_grad op are released"
+    );
+    assert!(
+        h_slot.upgrade().is_none(),
+        "the graph does not reach the input of a no_grad op"
     );
     assert_eq!(host(&ctx, &y.data), [6.0, -12.0]);
 
-    // Without no_grad the node keeps its input alive.
+    // Without no_grad the node keeps its input in the graph. Scale does not
+    // read the values in backward, so the node holds a stub: the gradient slot
+    // stays reachable and the values are released.
     let h = Tensor::add(&x, &x, &engine);
-    let h_data = Arc::downgrade(&h.data);
+    let h_values = Arc::downgrade(&h.data);
+    let h_slot = Arc::downgrade(&h.grad);
     let y = Tensor::scale(&h, 3.0, &engine);
     drop(h);
     assert!(y.creator.is_some());
     assert!(y.requires_grad);
-    assert!(h_data.upgrade().is_some());
+    assert!(
+        h_slot.upgrade().is_some(),
+        "the graph still reaches the input"
+    );
+    assert!(
+        h_values.upgrade().is_none(),
+        "scale's backward does not read the input, so its values are released"
+    );
 }
 
 #[test]
