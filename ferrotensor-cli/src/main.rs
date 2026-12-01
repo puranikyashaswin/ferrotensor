@@ -3163,6 +3163,9 @@ async fn train(mut args: TrainArgs) -> Result<TrainSummary> {
         elapsed.as_secs_f32(),
         first_loss.map_or("n/a".to_string(), |l| format!("{l:.4}")),
     );
+    if let Some(warning) = trainer.stall_guard.warning() {
+        eprintln!("{warning}");
+    }
     if is_root {
         eprintln!(
             "saved:  {} (+ {})",

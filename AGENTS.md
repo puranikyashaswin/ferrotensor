@@ -150,6 +150,10 @@ or null when the adapter has none), `kernel_gpu_seconds_per_step` and
 idle gaps and is not an exact budget (see
 [ferrotensor-cli/README.md](ferrotensor-cli/README.md#gpu-time-by-kernel)).
 
+A run that finishes with more than half of its optimizer steps skipped
+prints one warning on stderr with the counts and still exits with 0; read
+`final_loss` and `loss_scaler.skipped_steps` before shipping its adapter.
+
 `measured_peak_mib` counts the GPU buffers Ferrotensor tracks, not the driver
 context, so it is below what `nvidia-smi` shows. `classify-train`,
 `classify-predict`, `export-adapter`, `serve`, `monitor`, `demo` and `benchmark` take
@@ -160,7 +164,7 @@ no `--json`.
 | Code | Meaning | What to do |
 |---|---|---|
 | 0 | Success | Read the JSON on stdout. |
-| 1 | Runtime error: I/O, the GPU, a kernel out of tolerance, or a wait for the GPU that ran past `FERROTENSOR_GPU_TIMEOUT_SECS` | Read `error`; retrying with the same input gives the same result, except after a timeout: check the driver (`nvidia-smi`, `dmesg`), or raise the limit (whole seconds, default 600, `0` for none). |
+| 1 | Runtime error: I/O, the GPU, a kernel out of tolerance, or a wait for the GPU that ran past `FERROTENSOR_GPU_TIMEOUT_SECS`; or `train`, `finetune` or `pretrain` stopped because 32 optimizer steps in a row were skipped (non-finite gradients) or had a non-finite loss | Read `error`; retrying with the same input gives the same result, except after a timeout: check the driver (`nvidia-smi`, `dmesg`), or raise the limit (whole seconds, default 600, `0` for none). For a stopped run, lower `--lr`, set `--grad-clip`, or check the data for huge values. No adapter is saved. |
 | 2 | The request cannot be met on this machine, or the input is invalid | Change the request: fix the path or flag named in `error`; when nothing fits, use a smaller model, `--q4-weights`, or `--force` to try the smallest configuration. |
 | 101 | A panic, with no JSON on stdout | wgpu panics when the GPU device is lost, most often because it ran out of memory (stderr then ends with a hint). Lower `--batch-size` or `--seq-len`, or use `finetune`. |
 
