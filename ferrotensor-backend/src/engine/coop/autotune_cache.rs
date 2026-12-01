@@ -4,8 +4,9 @@
 //! The file is plain text. The first line names the adapter, driver, backend,
 //! Ferrotensor version and file schema the entries were timed with, and a
 //! file whose first line differs from this run's is not used. Every other
-//! line is one entry, `<key>\t<tile>;split=<n>;us=<median>`, where the key
-//! names the product (see [`TuneKey::line_key`](super::autotune::TuneKey)).
+//! line is one entry, `<key>\t<tile>;split=<n>;us=<time>`, where the key
+//! names the product (see [`TuneKey::line_key`](super::autotune::TuneKey))
+//! and the time is the one the key settled on.
 
 use super::{CoopConfig, CoopTile};
 use std::collections::BTreeMap;
@@ -19,12 +20,13 @@ pub(super) const CACHE_ENV: &str = "FERROTENSOR_AUTOTUNE_CACHE";
 /// older files unusable.
 const SCHEMA: u32 = 2;
 
-/// The configuration a key settled on and its median time.
+/// The configuration a key settled on and its time.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(super) struct Choice {
     pub(super) config: CoopConfig,
-    /// Median GPU time of the winning configuration in training context.
-    pub(super) median_us: f64,
+    /// GPU time of the winning configuration in training context: the
+    /// median of its timings, or above 256 rows the fastest.
+    pub(super) time_us: f64,
 }
 
 /// Why a cache file was not used.
@@ -119,7 +121,7 @@ pub(super) fn render(header: &str, entries: &BTreeMap<String, Choice>) -> String
             "{key}\t{};split={};us={:.3}\n",
             choice.config.tile.name(),
             choice.config.split,
-            choice.median_us
+            choice.time_us
         ));
     }
     text
@@ -150,15 +152,15 @@ pub(super) fn parse(text: &str, header: &str) -> Result<BTreeMap<String, Choice>
         let split: u32 = number(fields.next(), "split=")?
             .parse()
             .map_err(|_| corrupt("bad split"))?;
-        let median_us: f64 = number(fields.next(), "us=")?
+        let time_us: f64 = number(fields.next(), "us=")?
             .parse()
             .map_err(|_| corrupt("bad time"))?;
-        if split == 0 || !median_us.is_finite() || median_us < 0.0 || fields.next().is_some() {
+        if split == 0 || !time_us.is_finite() || time_us < 0.0 || fields.next().is_some() {
             return Err(corrupt("value out of range"));
         }
         let choice = Choice {
             config: CoopConfig { tile, split },
-            median_us,
+            time_us,
         };
         if entries.insert(key.to_owned(), choice).is_some() {
             return Err(corrupt("duplicate key"));
@@ -230,9 +232,9 @@ mod tests {
     }
 
     fn entries() -> BTreeMap<String, Choice> {
-        let choice = |tile, split, median_us| Choice {
+        let choice = |tile, split, time_us| Choice {
             config: CoopConfig { tile, split },
-            median_us,
+            time_us,
         };
         [
             (
@@ -282,7 +284,7 @@ mod tests {
         for (key, want) in entries() {
             let got = back[&key];
             assert_eq!(got.config, want.config, "{key}");
-            assert!((got.median_us - want.median_us).abs() < 1e-3, "{key}");
+            assert!((got.time_us - want.time_us).abs() < 1e-3, "{key}");
         }
         assert_eq!(render(&header(), &back), text);
     }
@@ -306,7 +308,7 @@ mod tests {
                     ),
                     Choice {
                         config,
-                        median_us: 1.5,
+                        time_us: 1.5,
                     },
                 )
             })
