@@ -2401,3 +2401,90 @@ fn dpo_trains_and_evaluates_with_reward_keys() {
     let loss = report["loss"].as_f64().expect("loss");
     assert!((loss - std::f64::consts::LN_2).abs() < 1e-3, "{report}");
 }
+
+/// Replace the final norm weight of the tiny model in `dir` with NaN, so
+/// that the loss and every gradient are NaN from the first step.
+fn poison_final_norm(dir: &Path) {
+    let path = dir.join("model.safetensors");
+    let bytes = std::fs::read(&path).expect("read weights");
+    let tensors = safetensors::SafeTensors::deserialize(&bytes).expect("parse weights");
+    let mut views = std::collections::HashMap::new();
+    let nan = f32::NAN.to_le_bytes();
+    let poisoned: Vec<u8> = nan.repeat(common::HIDDEN);
+    for (name, view) in tensors.tensors() {
+        let data = if name == "model.norm.weight" {
+            poisoned.clone()
+        } else {
+            view.data().to_vec()
+        };
+        views.insert(name, (view.shape().to_vec(), data));
+    }
+    let views: std::collections::HashMap<String, safetensors::tensor::TensorView<'_>> = views
+        .iter()
+        .map(|(name, (shape, data))| {
+            (
+                name.clone(),
+                safetensors::tensor::TensorView::new(safetensors::Dtype::F32, shape.clone(), data)
+                    .expect("tensor view"),
+            )
+        })
+        .collect();
+    let out = safetensors::tensor::serialize(views, &None).expect("serialize");
+    std::fs::write(&path, out).expect("write weights");
+}
+
+#[test]
+#[ignore = "needs a GPU"]
+fn a_run_whose_steps_are_all_skipped_stops_with_exit_code_1_and_names_the_cause() {
+    let model = model_dir("stall-model");
+    poison_final_norm(model.path());
+    let out = common::TempDir::new("stall-out");
+    let data = out.path().join("tokens.bin");
+    common::write_token_bin(&data, 4000);
+
+    // 1000 steps would run for minutes if nothing stopped the run.
+    let run = ferrotensor(&[
+        "train",
+        "--model",
+        s(model.path()),
+        "--data",
+        s(&data),
+        "--task",
+        "pretrain",
+        "--seq-len",
+        "16",
+        "--out",
+        s(out.path()),
+        "--max-steps",
+        "1000",
+        "--grad-accum",
+        "1",
+        "--log-every",
+        "1",
+        "--lora-rank",
+        "4",
+        "--json",
+    ]);
+    let stdout = text(&run.stdout);
+    let stderr = text(&run.stderr);
+    assert_eq!(
+        run.status.code(),
+        Some(1),
+        "stdout: {stdout}\nstderr: {stderr}"
+    );
+    let report: serde_json::Value = serde_json::from_str(&stdout).expect("one JSON object");
+    let error = report["error"].as_str().expect("an error message");
+    assert!(
+        error.starts_with("training stopped: the loss was not finite"),
+        "{error}"
+    );
+    assert!(error.contains("32 optimizer steps in a row"), "{error}");
+    assert!(error.contains("Lower the learning rate"), "{error}");
+    // The guard stops at 32; a few more would mean the count is wrong.
+    let skipped = stderr.matches("skipping optimizer step").count();
+    assert_eq!(skipped, 32, "stderr: {stderr}");
+    assert!(
+        !out.path().join("lora_adapters.safetensors").exists(),
+        "a run that never trained must not leave an adapter"
+    );
+}
