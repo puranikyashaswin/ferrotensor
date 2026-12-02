@@ -80,6 +80,8 @@ enum Exit {
     RuntimeError = 1,
     /// The input is invalid, or this machine cannot meet the request.
     Unmet = 2,
+    /// A first Ctrl-C stopped `train` after it saved; the shell's 128 + SIGINT.
+    Interrupted = 130,
 }
 
 impl Exit {
@@ -91,7 +93,9 @@ impl Exit {
             error.downcast_ref::<ContextError>(),
             Some(ContextError::NoAdapter { .. })
         );
-        if no_adapter || error.is::<Unmet>() {
+        if error.is::<Interrupted>() {
+            Self::Interrupted
+        } else if no_adapter || error.is::<Unmet>() {
             Self::Unmet
         } else {
             Self::RuntimeError
@@ -114,6 +118,62 @@ impl std::error::Error for Unmet {}
 
 fn unmet(message: impl Into<String>) -> Box<dyn std::error::Error> {
     Box::new(Unmet(message.into()))
+}
+
+/// A training run that a first Ctrl-C stopped after the current optimizer
+/// step, once it had saved the adapter and its state; exits with
+/// [`Exit::Interrupted`].
+#[derive(Debug)]
+struct Interrupted {
+    /// Optimizer steps done, as saved in the state file.
+    step: usize,
+    /// The file that was saved, the one `--resume` takes.
+    saved: PathBuf,
+    /// The flag that continues this run; `pretrain` has its own.
+    resume: String,
+}
+
+impl Interrupted {
+    fn new(step: usize, saved: PathBuf) -> Self {
+        let resume = format!("--resume {}", saved.display());
+        Self {
+            step,
+            saved,
+            resume,
+        }
+    }
+
+    /// The one line `main` writes to stderr.
+    fn hint(&self) -> String {
+        format!(
+            "interrupted at step {}: saved {}; continue with {}",
+            self.step,
+            self.saved.display(),
+            self.resume
+        )
+    }
+}
+
+impl std::fmt::Display for Interrupted {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "interrupted at step {}", self.step)
+    }
+}
+
+impl std::error::Error for Interrupted {}
+
+/// Makes a first SIGINT set `flag` and a second end the process at once with
+/// the code of [`Exit::Interrupted`].
+fn catch_interrupt(flag: &std::sync::Arc<std::sync::atomic::AtomicBool>) -> std::io::Result<()> {
+    // The shutdown is registered first: it ends the process only when the
+    // flag is already set, so the first SIGINT passes it and sets the flag.
+    signal_hook::flag::register_conditional_shutdown(
+        signal_hook::consts::SIGINT,
+        Exit::Interrupted as i32,
+        std::sync::Arc::clone(flag),
+    )?;
+    signal_hook::flag::register(signal_hook::consts::SIGINT, std::sync::Arc::clone(flag))?;
+    Ok(())
 }
 
 /// Prints `value` as the one JSON object a `--json` run writes to stdout.
@@ -747,14 +807,23 @@ fn main() {
     let code = match outcome.unwrap_or_else(gpu_stall_or_resume) {
         Ok(code) => code,
         Err(e) => {
+            let interrupted = e.downcast_ref::<Interrupted>();
+            if let Some(i) = interrupted {
+                eprintln!("{}", i.hint());
+            }
             if json {
-                let error = serde_json::json!({ "error": e.to_string() });
+                let mut error = serde_json::json!({ "error": e.to_string() });
+                if let Some(i) = interrupted {
+                    error["step"] = serde_json::json!(i.step);
+                    error["saved"] = serde_json::json!(i.saved);
+                    error["resume"] = serde_json::json!(i.resume);
+                }
                 if one_line {
                     println!("{error}");
                 } else {
                     println!("{error:#}");
                 }
-            } else {
+            } else if interrupted.is_none() {
                 eprintln!("error: {e}");
             }
             Exit::for_error(e.as_ref())
@@ -2415,7 +2484,20 @@ struct LossScalerRecord {
 }
 
 /// Runs `train` and returns its summary.
-async fn train(mut args: TrainArgs) -> Result<TrainSummary> {
+async fn train(args: TrainArgs) -> Result<TrainSummary> {
+    let interrupted = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    train_with_flag(args, &interrupted, true).await
+}
+
+/// [`train`] with the flag its loop reads after every optimizer step: when it
+/// is set, the loop saves as `--save-every` does and ends with
+/// [`Interrupted`]. `catch_sigint` makes a SIGINT set it, once the model is
+/// loaded and the loop is about to start.
+async fn train_with_flag(
+    mut args: TrainArgs,
+    interrupted: &Arc<std::sync::atomic::AtomicBool>,
+    catch_sigint: bool,
+) -> Result<TrainSummary> {
     if args.lite {
         // Explicit flags win; only defaults are replaced.
         if args.data.seq_len == 256 {
@@ -2995,6 +3077,11 @@ async fn train(mut args: TrainArgs) -> Result<TrainSummary> {
         Ok(())
     };
 
+    // A run of several processes cannot resume, so it keeps Ctrl-C as it was.
+    if catch_sigint && !distributed {
+        catch_interrupt(interrupted)?;
+    }
+
     eprintln!("  step |   loss | grad norm |       lr | tok/s | s/step");
     let mut loader = DataLoader::new_with_pad_token(
         dataset.clone(),
@@ -3148,6 +3235,10 @@ async fn train(mut args: TrainArgs) -> Result<TrainSummary> {
                             &mut metrics,
                         )?;
                     }
+                }
+                if interrupted.load(std::sync::atomic::Ordering::SeqCst) {
+                    save(&trainer, step, best)?;
+                    return Err(Box::new(Interrupted::new(step, adapter_path.clone())));
                 }
                 if step >= total_steps {
                     break 'outer;
@@ -3992,6 +4083,82 @@ mod tests {
             message.contains("bad.json: expected a JSON array of"),
             "{message}"
         );
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn an_interrupted_run_exits_with_130_and_names_the_step_and_the_resume_file() {
+        assert_eq!(Exit::Interrupted as i32, 130);
+        let saved = PathBuf::from("out/lora_adapters.safetensors");
+        let error: Box<dyn std::error::Error> = Box::new(Interrupted::new(7, saved));
+        assert_eq!(Exit::for_error(error.as_ref()), Exit::Interrupted);
+        assert_eq!(error.to_string(), "interrupted at step 7");
+        let interrupted = error.downcast_ref::<Interrupted>().unwrap();
+        assert_eq!(interrupted.resume, "--resume out/lora_adapters.safetensors");
+        assert_eq!(
+            interrupted.hint(),
+            "interrupted at step 7: saved out/lora_adapters.safetensors; \
+             continue with --resume out/lora_adapters.safetensors"
+        );
+    }
+
+    /// The flag is set before the loop's first check, so the first optimizer
+    /// step is the last: the adapter and its state are saved as `--save-every`
+    /// saves them, and the error reports step 1 and the file to resume.
+    #[test]
+    #[ignore = "needs a GPU"]
+    fn a_set_interrupt_flag_saves_after_the_current_step_and_reports_it() {
+        let dir = std::env::temp_dir().join(format!("ferrotensor-sigint-{}", std::process::id()));
+        drop(tiny_base(&dir));
+        let corpus = dir.join("corpus.txt");
+        fs::write(
+            &corpus,
+            "the quick brown fox jumps over the lazy dog\n".repeat(16),
+        )
+        .unwrap();
+        let out = dir.join("out");
+        let cli = parse(&[
+            "train",
+            "--model",
+            dir.to_str().unwrap(),
+            "--data",
+            corpus.to_str().unwrap(),
+            "--task",
+            "pretrain",
+            "--seq-len",
+            "16",
+            "--out",
+            out.to_str().unwrap(),
+            "--max-steps",
+            "3",
+            "--batch-size",
+            "1",
+            "--grad-accum",
+            "1",
+            "--warmup-steps",
+            "0",
+            "--f32-weights",
+        ])
+        .unwrap();
+        let Command::Train(args) = cli.command else {
+            panic!("not a train command");
+        };
+        let flag = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let error = pollster::block_on(train_with_flag(*args, &flag, false))
+            .expect_err("the flag is set, so the run stops");
+        let interrupted = error.downcast_ref::<Interrupted>().expect("Interrupted");
+        let adapter = out.join("lora_adapters.safetensors");
+        assert_eq!(interrupted.step, 1);
+        assert_eq!(interrupted.saved, adapter);
+        assert_eq!(
+            interrupted.resume,
+            format!("--resume {}", adapter.display())
+        );
+        assert_eq!(Exit::for_error(error.as_ref()), Exit::Interrupted);
+        assert!(adapter.is_file());
+        assert!(state_path_for(&adapter).is_file());
+        let state = TrainingState::load(out.join("training_state.json")).unwrap();
+        assert_eq!((state.step, state.total_steps), (1, 3));
         fs::remove_dir_all(&dir).unwrap();
     }
 

@@ -600,6 +600,7 @@ dependencies = [
  "safetensors",
  "serde",
  "serde_json",
+ "signal-hook",
 ]
 
 [[package]]
