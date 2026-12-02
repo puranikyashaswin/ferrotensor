@@ -1309,3 +1309,33 @@ fn embedding_scatter(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num
     }
     embg_out[i] = sum;
 }
+
+// The [rows, width] matrix whose columns are those of up to four [rows, w]
+// sources side by side, the matrix FusedA::Sources reads in place: column c
+// comes from the first source whose end in pc_params[1] is above c. Unused
+// source slots are bound to the first source and never read.
+@group(0) @binding(0) var<storage, read> pc_s0: array<f32>;
+@group(0) @binding(1) var<storage, read> pc_s1: array<f32>;
+@group(0) @binding(2) var<storage, read> pc_s2: array<f32>;
+@group(0) @binding(3) var<storage, read> pc_s3: array<f32>;
+@group(0) @binding(4) var<storage, read_write> pc_out: array<f32>;
+@group(0) @binding(5) var<uniform> pc_params: array<vec4<u32>, 2>; // [rows, width, 0, 0], the column end of each source
+
+@compute @workgroup_size(64)
+fn pack_columns(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>) {
+    let i = gid.x + gid.y * nwg.x * 64u;
+    let width = pc_params[0].y;
+    if (i >= pc_params[0].x * width) { return; }
+    let r = i / width;
+    let c = i % width;
+    let e = pc_params[1];
+    if (c < e.x) {
+        pc_out[i] = pc_s0[r * e.x + c];
+    } else if (c < e.y) {
+        pc_out[i] = pc_s1[r * (e.y - e.x) + c - e.x];
+    } else if (c < e.z) {
+        pc_out[i] = pc_s2[r * (e.z - e.y) + c - e.y];
+    } else {
+        pc_out[i] = pc_s3[r * (e.w - e.z) + c - e.z];
+    }
+}
