@@ -1292,8 +1292,18 @@ fn load_dataset(
                 "SFT expects .json/.jsonl with {\"prompt\", \"response\"}; use --task pretrain for .txt/.bin",
             ))
         }
-        (Task::Sft, _) => TextDataset::from_jsonl_sft(path, tokenizer, chat, seq)
-            .map_err(|e| format!("{}: {e}", path.display()))?,
+        (Task::Sft, _) => {
+            TextDataset::from_jsonl_sft(path, tokenizer, chat, seq).map_err(|e| {
+                let message = format!("{}: {e}", path.display());
+                // The reader marks a line that does not parse as InvalidData;
+                // the caller fixes that file, so it is not a runtime failure.
+                if e.kind() == std::io::ErrorKind::InvalidData {
+                    unmet(message)
+                } else {
+                    message.into()
+                }
+            })?
+        }
         (Task::Dpo, _) => {
             return Err(unmet(
                 "--task dpo reads preference pairs, not text examples",
@@ -1363,10 +1373,10 @@ fn load_json_sft(
     }
     let content = fs::read_to_string(path)?;
     let samples: Vec<Sample> = serde_json::from_str(&content).map_err(|e| {
-        format!(
+        unmet(format!(
             "{}: expected a JSON array of {{\"prompt\", \"response\"}} objects: {e}",
             path.display()
-        )
+        ))
     })?;
     let mut ds = TextDataset::new();
     for s in samples {
@@ -3919,6 +3929,70 @@ mod tests {
             force_fallback_adapter: false,
         });
         assert_eq!(Exit::for_error(no_adapter.as_ref()), Exit::Unmet);
+    }
+
+    /// What `load_dataset` needs to read an SFT file: the byte-level
+    /// tokenizer and a Llama-style config; no GPU.
+    fn dataset_fixture(tag: &str) -> (PathBuf, Tokenizer, Lfm2Config) {
+        let dir =
+            std::env::temp_dir().join(format!("ferrotensor-data-{tag}-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let tokenizer_path = dir.join("tokenizer.json");
+        let tokenizer_json = ferrotensor_loader::tokenizer::byte_level_tokenizer_json();
+        fs::write(&tokenizer_path, tokenizer_json.to_string()).unwrap();
+        let tokenizer = Tokenizer::from_file(&tokenizer_path).unwrap();
+        let config: Lfm2Config = serde_json::from_value(serde_json::json!({
+            "hidden_size": 8, "intermediate_size": 16, "num_attention_heads": 2,
+            "num_hidden_layers": 1, "vocab_size": 259,
+        }))
+        .unwrap();
+        (dir, tokenizer, config)
+    }
+
+    fn sft_args(data: PathBuf) -> DataArgs {
+        DataArgs {
+            data,
+            task: Task::Sft,
+            seq_len: 64,
+            max_samples: None,
+            no_chat_template: false,
+            dpo_beta: ferrotensor_trainer::dpo::DEFAULT_BETA,
+        }
+    }
+
+    #[test]
+    fn a_jsonl_line_that_does_not_parse_exits_with_2_and_names_the_line() {
+        let (dir, tokenizer, config) = dataset_fixture("jsonl");
+        let path = dir.join("bad.jsonl");
+        fs::write(
+            &path,
+            "{\"prompt\": \"a\", \"response\": \"b\"}\n{\"prompt\": \"x\", \"response\":\n",
+        )
+        .unwrap();
+        let error = load_dataset(&sft_args(path), &tokenizer, &config)
+            .err()
+            .expect("line 2 is broken JSON");
+        assert_eq!(Exit::for_error(error.as_ref()), Exit::Unmet);
+        let message = error.to_string();
+        assert!(message.contains("bad.jsonl: line 2: expected"), "{message}");
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_json_array_that_does_not_parse_exits_with_2() {
+        let (dir, tokenizer, config) = dataset_fixture("json");
+        let path = dir.join("bad.json");
+        fs::write(&path, "[{\"prompt\": \"x\", \"response\":").unwrap();
+        let error = load_dataset(&sft_args(path), &tokenizer, &config)
+            .err()
+            .expect("the array is cut off");
+        assert_eq!(Exit::for_error(error.as_ref()), Exit::Unmet);
+        let message = error.to_string();
+        assert!(
+            message.contains("bad.json: expected a JSON array of"),
+            "{message}"
+        );
+        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
