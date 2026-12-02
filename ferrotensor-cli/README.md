@@ -132,7 +132,10 @@ On Ubuntu, get `hf` with `sudo apt-get install -y pipx`, then
   `trained_weights.safetensors` and holds the f32 base weights that
   trained, which `eval --lora`, `generate --lora` and `--resume` load),
   `metrics.jsonl` (one line per logged step / eval) and
-  `training_state.json` (read by `ferrotensor monitor`).
+  `training_state.json` (read by `ferrotensor monitor`). A first Ctrl-C during
+  `train`, `finetune` or `pretrain` finishes the current optimizer step, saves
+  the adapter and its state, prints the step and the `--resume FILE` to pass,
+  and exits with 130; a second Ctrl-C ends the process at once.
 - `--train-modules` picks what trains: `lora` (the default), or base weights
   by group: `attn`, `mlp`, `norm`, `head`, `all` (every base weight but the
   token embedding), `embed` (only the token embedding) and `full` (`all`
@@ -230,7 +233,9 @@ Every command exits with 0 on success, 1 on a runtime error (I/O, the GPU, a
 kernel out of tolerance) and 2 when the input is invalid or this machine
 cannot meet the request: a missing model or data file, a flag value out of
 range, no GPU adapter, or no configuration that fits. clap's usage errors
-also exit with 2.
+also exit with 2. A training run that a first Ctrl-C stopped after saving
+exits with 130; with `--json` its error object also has `step`, `saved` and
+`resume`.
 
 ## Frozen base weights: f16, f32 or 4-bit (experimental)
 

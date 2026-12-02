@@ -4,8 +4,8 @@
 //! loads.
 
 use crate::{
-    print_json, train, unmet, DataArgs, Device, KvCacheArgs, ModelArgs, Q4Args, Result, Task,
-    TrainArgs, TrainSummary,
+    print_json, train, unmet, DataArgs, Device, Interrupted, KvCacheArgs, ModelArgs, Q4Args,
+    Result, Task, TrainArgs, TrainSummary,
 };
 use clap::{Args, ValueEnum};
 use ferrotensor_autograd::{AdamW, Muon, Optimizer, Tensor};
@@ -413,7 +413,19 @@ pub async fn run(args: PretrainArgs) -> Result<()> {
     }
     tokenize_corpus(&args, &size)?;
 
-    let summary = train(train_args(&args, seq_len)).await?;
+    let summary =
+        train(train_args(&args, seq_len))
+            .await
+            .map_err(|e| -> Box<dyn std::error::Error> {
+                match e.downcast::<Interrupted>() {
+                    // `pretrain` resumes by its own flag, not by the file.
+                    Ok(mut interrupted) => {
+                        interrupted.resume = "pretrain --resume with the same flags".to_string();
+                        interrupted as Box<dyn std::error::Error>
+                    }
+                    Err(other) => other,
+                }
+            })?;
     let trained = load_lora_checkpoint(&trained_path)?;
     let parameters = trained
         .tensors
