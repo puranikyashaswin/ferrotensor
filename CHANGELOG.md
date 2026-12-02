@@ -10,6 +10,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Added
 - `ferrotensor-backend`: four forward kernels for the gates and norms of linear attention (Gated DeltaNet in Qwen3-Next and Qwen4), as `ComputeEngine` methods: `sigmoid`, `softplus`, `l2_norm` (`x / sqrt(sum(x^2) + eps)` over the last dimension) and `exp_gate` (the decay `exp(-exp(a_log[h]) * softplus(a + dt_bias[h]))`, with `h` the last index of `a`; it returns `ExpGateError` when `a_log` or `dt_bias` does not hold one value per head). They have no backward pass and no model uses them yet. WGSL has no `log1p` and the GPU `log` is inaccurate near 1, so `softplus` sums the series of `ln(1 + e^-|x|)` in `s = e / (2 + e)` and keeps full relative precision for a negative `x`. On an Apple GPU (Metal), against f64 references, the largest relative error is 8.6e-7 for `softplus` and 9.9e-7 for `sigmoid` on random inputs in [-20, 20] (1.2e-6 at x = -30), 1.4e-7 for `l2_norm` on rows of 97 to 2048 (measured against the largest element of the row), and 1.0e-6 for `exp_gate` with 32 to 48 heads and a step as in the reference's initialisation. The error of `exp` grows with its argument, about 6e-8 per unit, so `exp_gate` reaches 4.2e-6 where the decay is 1e-13; software Vulkan (lavapipe) reached 2.0e-6 where the decay is 3e-3. The tests allow 2e-7 + 6e-7 times `|ln result|`. The tests run only with `--ignored`.
 
+### Changed
+- `WeightsContext::read_f32_tensor` widens an F16 or BF16 (or reads an F32) tensor of more than 262,144 values on every core, in one run of values per core, where it widened one value at a time on one core. The values are the same. On a 16-core x86 machine the bf16 linear weights of SmolLM2-1.7B take about 0.5 s to widen where they took about 2.5 s.
+
 ## [0.7.4] - 2026-12-05
 
 ### Added
