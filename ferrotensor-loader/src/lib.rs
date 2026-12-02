@@ -470,6 +470,77 @@ impl ModelLoader {
 
 /// Reinterprets little-endian bytes as `f32` values; the length must be a
 /// multiple of 4.
+/// Values per thread below which [`widen_to_f32`] stays on the calling
+/// thread: a norm weight or a bias is not worth a thread.
+const WIDEN_PER_THREAD: usize = 1 << 18;
+
+/// The `numel` little-endian F32, F16 or BF16 values of `bytes` as `f32`,
+/// or `None` when `bytes` does not hold exactly that many values of
+/// `dtype` (or `dtype` is another type). A large tensor is split into one
+/// run of values per core, and the calling thread and helper threads widen
+/// the runs as they take them, so a helper that cannot start leaves its run
+/// to the others. Each value is widened exactly, as one at a time.
+fn widen_to_f32(bytes: &[u8], dtype: safetensors::Dtype, numel: usize) -> Option<Vec<f32>> {
+    let width = match dtype {
+        safetensors::Dtype::F32 => 4,
+        safetensors::Dtype::F16 | safetensors::Dtype::BF16 => 2,
+        _ => return None,
+    };
+    if bytes.len() != numel * width {
+        return None;
+    }
+    let mut out = vec![0f32; numel];
+    let threads = std::thread::available_parallelism()
+        .map_or(1, usize::from)
+        .min(numel / WIDEN_PER_THREAD)
+        .max(1);
+    let run = numel.div_ceil(threads).max(1);
+    let queue = Mutex::new(out.chunks_mut(run).zip(bytes.chunks(run * width)));
+    let drain = || loop {
+        // The queue is only read under the lock, so a poisoned lock still
+        // holds a consistent iterator.
+        let next = queue.lock().unwrap_or_else(PoisonError::into_inner).next();
+        let Some((dst, src)) = next else {
+            return;
+        };
+        widen_into(dst, src, dtype);
+    };
+    std::thread::scope(|scope| {
+        for _ in 1..threads {
+            if std::thread::Builder::new()
+                .spawn_scoped(scope, drain)
+                .is_err()
+            {
+                break;
+            }
+        }
+        drain();
+    });
+    Some(out)
+}
+
+/// Widens the little-endian values of `src` into `dst`, one per slot.
+fn widen_into(dst: &mut [f32], src: &[u8], dtype: safetensors::Dtype) {
+    match dtype {
+        safetensors::Dtype::F32 => {
+            for (d, c) in dst.iter_mut().zip(src.as_chunks::<4>().0) {
+                *d = f32::from_le_bytes(*c);
+            }
+        }
+        safetensors::Dtype::F16 => {
+            for (d, c) in dst.iter_mut().zip(src.as_chunks::<2>().0) {
+                *d = half::f16::from_le_bytes(*c).to_f32();
+            }
+        }
+        safetensors::Dtype::BF16 => {
+            for (d, c) in dst.iter_mut().zip(src.as_chunks::<2>().0) {
+                *d = half::bf16::from_le_bytes(*c).to_f32();
+            }
+        }
+        _ => {}
+    }
+}
+
 fn le_bytes_to_f32(name: &str, bytes: &[u8]) -> Result<Vec<f32>, LoaderError> {
     let (chunks, rest) = bytes.as_chunks::<4>();
     if !rest.is_empty() {
@@ -855,43 +926,14 @@ impl WeightsContext {
             });
         }
         let numel: usize = meta.shape.iter().product();
-        let mut out = Vec::with_capacity(numel);
+        let mut out = Vec::new();
         let mut actual_len = 0usize;
 
         self.read_bytes(name, |bytes, shape| {
             debug_assert_eq!(shape, meta.shape.as_slice());
             actual_len = bytes.len();
-            match meta.dtype {
-                safetensors::Dtype::F32 => {
-                    if bytes.len() != numel * 4 {
-                        out = Vec::new();
-                        return;
-                    }
-                    out.extend(
-                        bytes.as_chunks::<4>().0.iter().map(|chunk| {
-                            f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]])
-                        }),
-                    );
-                }
-                safetensors::Dtype::F16 => {
-                    if bytes.len() != numel * 2 {
-                        out = Vec::new();
-                        return;
-                    }
-                    out.extend(bytes.as_chunks::<2>().0.iter().map(|chunk| {
-                        half::f16::from_bits(u16::from_le_bytes([chunk[0], chunk[1]])).to_f32()
-                    }));
-                }
-                safetensors::Dtype::BF16 => {
-                    if bytes.len() != numel * 2 {
-                        out = Vec::new();
-                        return;
-                    }
-                    out.extend(bytes.as_chunks::<2>().0.iter().map(|chunk| {
-                        half::bf16::from_bits(u16::from_le_bytes([chunk[0], chunk[1]])).to_f32()
-                    }));
-                }
-                _ => out = vec![],
+            if let Some(values) = widen_to_f32(bytes, meta.dtype, numel) {
+                out = values;
             }
         })?;
 
@@ -1073,6 +1115,50 @@ mod tests {
         }
         let bad = format!(r#"{{{sizes}, "eos_token_id": "</s>"}}"#);
         assert!(serde_json::from_str::<Lfm2Config>(&bad).is_err());
+    }
+
+    #[test]
+    fn widening_on_cores_gives_every_value_as_the_one_at_a_time_reading() {
+        use super::{widen_to_f32, WIDEN_PER_THREAD};
+        use safetensors::Dtype;
+        // Several runs with a ragged end; an odd step visits every 16-bit
+        // pattern (NaN payloads, subnormals, infinities) many times.
+        let n = 3 * WIDEN_PER_THREAD + 7;
+        let halves: Vec<u8> = (0..n)
+            .flat_map(|i| ((i * 40_503) as u16).to_le_bytes())
+            .collect();
+        let f16 = widen_to_f32(&halves, Dtype::F16, n).unwrap();
+        let bf16 = widen_to_f32(&halves, Dtype::BF16, n).unwrap();
+        for (i, c) in halves.as_chunks::<2>().0.iter().enumerate() {
+            let bits = u16::from_le_bytes([c[0], c[1]]);
+            assert_eq!(
+                f16[i].to_bits(),
+                half::f16::from_bits(bits).to_f32().to_bits(),
+                "f16 value {i}"
+            );
+            assert_eq!(
+                bf16[i].to_bits(),
+                half::bf16::from_bits(bits).to_f32().to_bits(),
+                "bf16 value {i}"
+            );
+        }
+        let words: Vec<u8> = (0..n as u64)
+            .flat_map(|i| ((i.wrapping_mul(2_654_435_761) >> 3) as u32).to_le_bytes())
+            .collect();
+        let f32s = widen_to_f32(&words, Dtype::F32, n).unwrap();
+        for (i, c) in words.as_chunks::<4>().0.iter().enumerate() {
+            assert_eq!(f32s[i].to_bits(), u32::from_le_bytes(*c), "f32 value {i}");
+        }
+        // One thread for a small tensor, nothing for none.
+        assert_eq!(
+            widen_to_f32(&[0x00, 0x3c, 0x00, 0xc0], Dtype::F16, 2),
+            Some(vec![1.0, -2.0])
+        );
+        assert_eq!(widen_to_f32(&[], Dtype::BF16, 0), Some(vec![]));
+        // A partial or extra value, or another type, gives nothing.
+        assert_eq!(widen_to_f32(&[0u8; 6], Dtype::F16, 4), None);
+        assert_eq!(widen_to_f32(&[0u8; 8], Dtype::F32, 1), None);
+        assert_eq!(widen_to_f32(&[0u8; 4], Dtype::I32, 1), None);
     }
 
     #[test]
