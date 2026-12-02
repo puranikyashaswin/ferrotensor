@@ -400,6 +400,17 @@ impl Attention {
     /// per-head norm: the weights are still frozen and the adapters still
     /// train.
     pub(crate) fn fused_for(&self, input: &Tensor) -> Option<Arc<FusedProjections>> {
+        self.fused_for_rank(input, 3)
+    }
+
+    /// [`fused_for`](Self::fused_for) for an input of `rank` dimensions: 3
+    /// for `[batch, seq, in]`, 2 for the real rows `[rows, in]` of a packed
+    /// batch.
+    pub(crate) fn fused_for_rank(
+        &self,
+        input: &Tensor,
+        rank: usize,
+    ) -> Option<Arc<FusedProjections>> {
         if !self.rope {
             // The fused kernel rotates q and k inside itself.
             return None;
@@ -408,8 +419,29 @@ impl Attention {
         let frozen = [&self.q_proj, &self.k_proj, &self.v_proj]
             .iter()
             .all(|l| !l.weight.requires_grad);
-        let fits = input.data.shape.len() == 3 && input.data.shape[2] == group.input_size();
+        let shape = &input.data.shape;
+        let fits = shape.len() == rank && shape.last() == Some(&group.input_size());
         (frozen && fits && group.adapters_train()).then_some(group)
+    }
+
+    /// The geometry of the fused op for tokens from position `pos`, with
+    /// attention dropout when `dropout_seed` is `Some`.
+    fn geometry(&self, pos: usize, dropout_seed: Option<u64>) -> AttentionGeometry {
+        let (dropout_prob, seed) = match dropout_seed {
+            Some(seed) => (self.dropout_prob, seed),
+            None => (0.0, 0),
+        };
+        AttentionGeometry {
+            n_heads: self.n_heads,
+            n_kv_heads: self.num_kv_heads,
+            head_dim: self.head_dim,
+            theta: self.rope_theta,
+            inv_freq: self.rope_inv_freq.clone(),
+            pos: pos as u32,
+            window: self.window.unwrap_or(0),
+            dropout_prob,
+            seed,
+        }
     }
 
     /// The attention of `x` through the fused group.
@@ -421,23 +453,25 @@ impl Attention {
         pos: usize,
         dropout_seed: Option<u64>,
     ) -> Tensor {
-        let (dropout_prob, seed) = match dropout_seed {
-            Some(seed) => (self.dropout_prob, seed),
-            None => (0.0, 0),
-        };
-        let geom = AttentionGeometry {
-            n_heads: self.n_heads,
-            n_kv_heads: self.num_kv_heads,
-            head_dim: self.head_dim,
-            theta: self.rope_theta,
-            inv_freq: self.rope_inv_freq.clone(),
-            pos: pos as u32,
-            window: self.window.unwrap_or(0),
-            dropout_prob,
-            seed,
-        };
+        let geom = self.geometry(pos, dropout_seed);
         let out = Tensor::fused_attention(x, group, &geom, engine);
         self.o_proj.forward(engine, &out)
+    }
+
+    /// The attention of the real rows `x` (`[rows.len(), in]`) of a batch
+    /// padded on the right through the fused group, as
+    /// [`Attention::forward_rows`] describes it: `[rows.len(), hidden]`.
+    pub(crate) fn forward_fused_rows(
+        &self,
+        engine: &ComputeEngine,
+        group: &Arc<FusedProjections>,
+        x: &Tensor,
+        layout: (usize, usize, &[u32]),
+        dropout_seed: Option<u64>,
+    ) -> Option<Tensor> {
+        let geom = self.geometry(0, dropout_seed);
+        let out = Tensor::fused_attention_rows(x, group, &geom, layout, engine)?;
+        Some(self.o_proj.forward(engine, &out))
     }
 }
 
