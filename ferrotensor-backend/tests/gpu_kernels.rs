@@ -3771,6 +3771,49 @@ fn decode_matvec_nk_refuses_what_it_cannot_run() {
         .is_err());
 }
 
+#[test]
+#[ignore = "needs a GPU; run with --ignored --test-threads=1"]
+fn one_row_bt_products_match_f64_through_the_router() {
+    // The head of a tied model reads the embedding table `[vocab, hidden]` as
+    // `b^T`: one row against it is the default route of `matmul_bt` (no forced
+    // path). Shapes: SmolLM2-135M's head, a smaller one, and a K that is not a
+    // multiple of 8, which the router leaves to the general kernels. The
+    // reference is f64 on the f16-rounded table.
+    let (_lock, g) = gpu();
+    for (seed, &(k, n)) in [(576usize, 49_152usize), (960, 4_096), (130, 1_000)]
+        .iter()
+        .enumerate()
+    {
+        let seed = seed as u64;
+        let table: Vec<f32> = rand_vec(n * k, 13_000 + seed)
+            .iter()
+            .map(|v| v * 0.1)
+            .collect();
+        let x = rand_vec(k, 13_100 + seed);
+        let x_up = upload(&x, &[1, k]);
+        let f16_table = UnifiedTensor::from_f32_as_f16(&g.ctx, &table, &[n, k]);
+        let out = zeros(&[1, n]);
+        g.engine.matmul_bt_f16b(&g.ctx, &x_up, &f16_table, &out);
+        assert_close(
+            &format!("f16 1x{k}x{n} matmul_bt_f16b"),
+            &read(&out),
+            &f64_matmul(&x, &f16_round(&table), (1, k, n), true),
+            1e-3,
+            1e-4,
+        );
+        let f32_table = upload(&table, &[n, k]);
+        let out = zeros(&[1, n]);
+        g.engine.matmul_bt(&g.ctx, &x_up, &f32_table, &out);
+        assert_close(
+            &format!("f32 1x{k}x{n} matmul_bt"),
+            &read(&out),
+            &f64_matmul(&x, &table, (1, k, n), true),
+            1e-3,
+            1e-4,
+        );
+    }
+}
+
 /// `(name, k, n)` of the one-row products the split decode matvec is tested
 /// on: the narrow projections of the five model families the router splits
 /// on a discrete GPU, then shapes with K off a multiple of the 16-row step
