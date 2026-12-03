@@ -142,6 +142,23 @@ cargo install ferrotensor-cli   # the `ferrotensor` command: plan, fine-tune, ch
 pip install ferrotensor         # Python bindings (macOS arm64 and Linux x86_64 wheels)
 ```
 
+On a Mac with Apple silicon you can skip Rust and take the prebuilt binary from
+the [latest release](https://github.com/puranikyashaswin/ferrotensor/releases/latest).
+Download it with `curl`, as below: macOS marks a file that a browser
+downloads, and Gatekeeper then stops the binary because it is not notarized.
+
+```bash
+V=0.7.3; T=ferrotensor-cli-v$V-aarch64-apple-darwin
+curl -LO https://github.com/puranikyashaswin/ferrotensor/releases/download/v$V/$T.tar.gz
+curl -LO https://github.com/puranikyashaswin/ferrotensor/releases/download/v$V/$T.tar.gz.sha256
+shasum -a 256 -c $T.tar.gz.sha256 && tar xzf $T.tar.gz
+./$T/ferrotensor info --check
+```
+
+If you downloaded the archive in a browser, clear the mark on the archive before
+you extract it: `xattr -d com.apple.quarantine $T.tar.gz`, then `tar xzf
+$T.tar.gz` into a new folder.
+
 To check your GPU in one command, `ferrotensor info --check` lists the adapters
 wgpu can see and runs the matmul, softmax and RMSNorm kernels against a CPU
 reference ([details](docs/testing-on-your-gpu.md)).
