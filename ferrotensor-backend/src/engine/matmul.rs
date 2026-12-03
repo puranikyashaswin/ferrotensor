@@ -2,7 +2,7 @@
 
 use super::skinny::SkinnyTile;
 use super::small_m::{self, SmallMLaunch, SmallMTile};
-use super::{decode_matvec, decode_matvec_wide};
+use super::{decode_matvec, decode_matvec_nk, decode_matvec_wide};
 use super::{grid, uniform, ComputeEngine, Kernel};
 use crate::kernel_timing::KernelLabel;
 use crate::{DType, UnifiedTensor, WgpuContext};
@@ -123,8 +123,8 @@ pub enum MatmulPath {
     },
     /// A decode matvec for a weight stored `[N, K]` (pass `transposed_b`),
     /// the layout of a checkpoint, where an output column is one contiguous
-    /// row of `K` values. Only this forced path runs it, to measure the
-    /// layout against the `[K, N]` kernels; `K` must be a multiple of 8.
+    /// row of `K` values; `K` must be a multiple of 8. `Auto` takes it for one
+    /// row against such an f32 or f16 weight (see [`decode_matvec_nk::routes`]).
     DecodeMatvecNk,
     /// The multi-row matvec, for 2 to 16 rows against a plainly stored f32 or
     /// f16 weight with a multiple of 8 columns and a K that is a multiple of
@@ -603,7 +603,9 @@ impl ComputeEngine {
     /// that suits the shape and `b`'s storage, trying in order: the
     /// cooperative-matrix kernel for f16 weights when it is turned on, the
     /// skinny kernel for f32 products with at most 64 columns, the decode
-    /// matvec for one row against a plainly stored weight that
+    /// `[N, K]` decode matvec for one row against a transposed f32 or f16
+    /// weight ([`decode_matvec_nk::routes`]), the decode matvec for one row
+    /// against a plainly stored weight that
     /// [`decode_matvec::routes`] takes (the wide tile of
     /// [`decode_matvec_wide::auto_tile`] when the grid is large enough, which
     /// is the default, else the single pass, and always the single pass when
@@ -643,6 +645,14 @@ impl ComputeEngine {
         }
         if let Some((transposed_b, tile)) = self.skinny_route(layout, b.dtype, (m, n)) {
             self.matmul_skinny(ctx, transposed_b, (m, k, n), [a, b, out], tile, ep);
+            return None;
+        }
+        if m == 1
+            && matches!(layout, Layout::TransposedB)
+            && decode_matvec_nk::routes(b.dtype, (k, n))
+            && self.decode_matvec_nk_fits()
+            && self.matvec_decode_nk(ctx, (k, n), [a, b, out], ep)
+        {
             return None;
         }
         if m == 1

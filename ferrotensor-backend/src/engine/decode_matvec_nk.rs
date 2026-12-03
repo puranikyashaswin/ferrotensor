@@ -1,10 +1,11 @@
 //! The decode matvec for a weight stored `[N, K]`: one row of activations
 //! against an f32 or f16 weight whose output column is one contiguous row of
-//! `K` values, the order of a checkpoint (see matvec_decode_nk.wgsl). It is
-//! reached only through `MatmulPath::DecodeMatvecNk`, to measure what this
-//! layout gives against the `[K, N]` kernels.
+//! `K` values, the order of a checkpoint (see matvec_decode_nk.wgsl). The
+//! router sends one-row products against such a weight to it (see
+//! [`routes`]), which is how the head of a tied model reads the embedding
+//! table; `MatmulPath::DecodeMatvecNk` forces it.
 
-use super::decode_matvec::{ROW_F16, ROW_F32};
+use super::decode_matvec::{MIN_DIM, ROW_F16, ROW_F32};
 use super::{grid, immediate_params, uniform, ComputeEngine, Epilogue, Kernel};
 use crate::kernel_timing::KernelLabel;
 use crate::{DType, UnifiedTensor, WgpuContext};
@@ -28,6 +29,20 @@ pub(super) struct DecodeNk {
 }
 
 const TEMPLATE: &str = include_str!("../shaders/matvec_decode_nk.wgsl");
+
+/// Whether the router sends `out[1, N] = a[1, K] @ b[N, K]^T` with a `dtype`
+/// weight to the `[N, K]` decode matvec.
+// It takes an f32 or f16 weight with K a multiple of 8 (a thread loads 8
+// values of a row), and N and K both at least MIN_DIM, as `decode_matvec::routes`
+// does for a `[K, N]` weight. Without this route the head of a tied model ran
+// on the general matmul kernels: 47 ms per token against 5.8 ms with it
+// (SmolLM2-135M on an Apple M2).
+pub(super) fn routes(dtype: DType, (k, n): (u32, u32)) -> bool {
+    matches!(dtype, DType::FP32 | DType::FP16)
+        && k.is_multiple_of(8)
+        && k >= MIN_DIM
+        && n >= MIN_DIM
+}
 
 /// The WGSL of the `[N, K]` decode matvec for f16 (`half_w`) or f32 weights.
 // The row loaders are those of the `[K, N]` kernel: `mvd_row(column, K / 8,
@@ -122,7 +137,22 @@ impl ComputeEngine {
 #[cfg(test)]
 #[allow(clippy::panic)]
 mod tests {
-    use super::{source, THREADS, WORKGROUP_BYTES};
+    use super::{routes, source, THREADS, WORKGROUP_BYTES};
+    use crate::DType;
+
+    #[test]
+    fn routes_take_wide_f16_and_f32_weights_with_k_a_multiple_of_8() {
+        // The tied head of SmolLM2-135M, [vocab, hidden] f16.
+        assert!(routes(DType::FP16, (576, 49_152)));
+        assert!(routes(DType::FP32, (576, 49_152)));
+        assert!(routes(DType::FP16, (128, 128)));
+        // K off a multiple of 8, a side under 128, and the packed formats.
+        assert!(!routes(DType::FP16, (130, 49_152)));
+        assert!(!routes(DType::FP16, (576, 127)));
+        assert!(!routes(DType::FP16, (120, 49_152)));
+        assert!(!routes(DType::Q4, (576, 49_152)));
+        assert!(!routes(DType::Q8, (576, 49_152)));
+    }
 
     fn validator(extra: naga::valid::Capabilities) -> naga::valid::Validator {
         naga::valid::Validator::new(
