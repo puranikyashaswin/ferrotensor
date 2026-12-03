@@ -85,9 +85,14 @@ fn f64s(x: &[f32]) -> Vec<f64> {
 
 #[track_caller]
 fn assert_close(name: &str, got: &[f32], want: &[f64]) {
+    assert_close_within(name, got, want, 1e-4);
+}
+
+/// As [`assert_close`] with `t` as both the absolute and the relative tolerance.
+fn assert_close_within(name: &str, got: &[f32], want: &[f64], t: f64) {
     assert_eq!(got.len(), want.len(), "{name}: length");
     for (i, (g, w)) in got.iter().zip(want).enumerate() {
-        let tol = 1e-4 + 1e-4 * w.abs();
+        let tol = t + t * w.abs();
         assert!(
             (f64::from(*g) - w).abs() <= tol,
             "{name}[{i}]: got {g}, want {w}"
@@ -279,11 +284,18 @@ fn lora_matmul_matches_the_separate_ops_bit_for_bit_and_the_cpu() {
         if train_w {
             want.extend(gw);
         }
-        assert_close(&format!("{label}: output"), &fused_out, &y);
+        // The cooperative matmul (on by default for Vulkan NVIDIA and Apple
+        // GPUs) stages `x` in f16 for the f16 weight, about 2^-11 relative.
+        let t = if half_w && engine.coop_matmul_active() {
+            5e-3
+        } else {
+            1e-4
+        };
+        assert_close_within(&format!("{label}: output"), &fused_out, &y, t);
         let names = layers.leaves().into_iter().map(|(name, _)| name);
         for ((name, got), (want_name, want)) in names.zip(&fused_grads).zip(&want) {
             assert_eq!(name, *want_name);
-            assert_close(&format!("{label}: gradient of {name}"), got, want);
+            assert_close_within(&format!("{label}: gradient of {name}"), got, want, t);
         }
     }
 }
