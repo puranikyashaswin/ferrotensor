@@ -275,8 +275,7 @@ impl Coop {
             fused_reduce: Mutex::new(HashMap::new()),
             overflows: UnifiedTensor::zeros(ctx, &[1]),
             frag,
-            // The attention kernels are 16x16 only.
-            flash: (frag == Frag::Sixteen).then(super::flash_coop::FlashCoop::new),
+            flash: Some(super::flash_coop::FlashCoop::new(frag)),
             routed: AtomicBool::new(true),
             forced: policy == crate::adapters::CoopPolicy::Forced,
             refused: AtomicBool::new(false),

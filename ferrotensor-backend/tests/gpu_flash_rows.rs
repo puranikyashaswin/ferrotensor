@@ -1,9 +1,10 @@
 //! Flash attention with 32-row and 64-row workgroups, and with RoPE applied
 //! inside the kernels, against CPU references.
 //!
-//! The cooperative kernels need a GPU with f16 cooperative matrices (16x16x16,
-//! f32 accumulation) and subgroups of 32 threads (on by default for Vulkan
-//! NVIDIA, else with `FERROTENSOR_EXPERIMENTAL=1`); without them those tests print why they skipped and pass. The RoPE
+//! The cooperative kernels need a GPU with f16 cooperative matrices (16x16x16
+//! or 8x8x8, f32 accumulation) and subgroups of 32 threads (on by default for
+//! Vulkan NVIDIA and Apple GPUs, else with `FERROTENSOR_EXPERIMENTAL=1`);
+//! without them those tests print why they skipped and pass. The RoPE
 //! fallback test runs on any GPU. Run them with:
 //!
 //! ```text
@@ -55,6 +56,18 @@ fn flash_gpu(test: &str) -> Option<(GpuLock, &'static Gpu)> {
              (or the adapter is not Vulkan NVIDIA and FERROTENSOR_EXPERIMENTAL is not 1, or it is 0)",
             g.ctx.adapter_info()
         );
+        None
+    }
+}
+
+/// The shared GPU when it runs the 16x16 attention kernels, the ones with a
+/// 32-row and a 64-row variant; the 8x8 kernels have 32 rows only.
+fn wide_gpu(test: &str) -> Option<(GpuLock, &'static Gpu)> {
+    let (lock, g) = flash_gpu(test)?;
+    if g.engine.flash_coop_fragment() == 16 {
+        Some((lock, g))
+    } else {
+        eprintln!("{test}: skipped, the 8x8 kernels run 32 rows only");
         None
     }
 }
@@ -222,7 +235,7 @@ fn run(g: &Gpu, c: &Case, [q, k, v, dout]: &[Vec<f32>; 4]) -> Outputs {
 #[test]
 #[ignore = "needs a GPU; run with --ignored --test-threads=1"]
 fn flash_rows_32_and_64_agree_with_each_other_and_with_cpu() {
-    let Some((_lock, g)) = flash_gpu("flash_rows_32_and_64_agree_with_each_other_and_with_cpu")
+    let Some((_lock, g)) = wide_gpu("flash_rows_32_and_64_agree_with_each_other_and_with_cpu")
     else {
         return;
     };
@@ -312,8 +325,7 @@ fn flash_rows_32_and_64_agree_with_each_other_and_with_cpu() {
 #[test]
 #[ignore = "needs a GPU; run with --ignored --test-threads=1"]
 fn flash_picks_32_rows_only_when_64_would_leave_sms_idle() {
-    let Some((_lock, g)) = flash_gpu("flash_picks_32_rows_only_when_64_would_leave_sms_idle")
-    else {
+    let Some((_lock, g)) = wide_gpu("flash_picks_32_rows_only_when_64_would_leave_sms_idle") else {
         return;
     };
     g.engine.set_flash_rows(0);
@@ -560,7 +572,12 @@ fn coop_flash_rope_matches_cpu_at_both_row_sizes() {
     let Some((_lock, g)) = flash_gpu("coop_flash_rope_matches_cpu_at_both_row_sizes") else {
         return;
     };
-    for rows in [32, 64] {
+    let sizes: &[u32] = if g.engine.flash_coop_fragment() == 8 {
+        &[32]
+    } else {
+        &[32, 64]
+    };
+    for &rows in sizes {
         check_rope(g, rows, true);
     }
 }
@@ -574,4 +591,233 @@ fn flash_rope_on_the_scalar_kernels_rotates_copies() {
     if g.engine.flash_coop_available() {
         g.engine.set_flash_coop(true);
     }
+}
+
+// ---------------------------------------------------------------------------
+// Apple GPUs: the kernels on 8x8 fragments (flash_coop8.wgsl), 32 rows only.
+// ---------------------------------------------------------------------------
+
+/// The shared GPU when it runs the 8x8 attention kernels (Metal on an Apple
+/// GPU); prints why the test skips on any other device.
+fn metal_gpu(test: &str) -> Option<(GpuLock, &'static Gpu)> {
+    let (lock, g) = flash_gpu(test)?;
+    if g.engine.flash_coop_fragment() == 8 {
+        Some((lock, g))
+    } else {
+        eprintln!(
+            "{test}: skipped, {} has no 8x8 fragments",
+            g.ctx.adapter_info()
+        );
+        None
+    }
+}
+
+/// Sequence lengths around the 8-row fragments and the 32-row tiles, with the
+/// SmolLM2-135M head layout (9 query heads over 3 KV heads), and one head
+/// each; `(batch, length, heads, KV heads)`.
+const METAL_CASES: &[(usize, usize, usize, usize)] = &[
+    (2, 32, 9, 3),
+    (2, 33, 9, 3),
+    (2, 64, 9, 3),
+    (8, 120, 9, 3),
+    (2, 127, 9, 3),
+    (1, 256, 9, 3),
+    (2, 100, 1, 1),
+];
+
+#[test]
+#[ignore = "needs a GPU; run with --ignored --test-threads=1"]
+fn metal_flash_forward_matches_cpu_and_the_scalar_statistics() {
+    let Some((_lock, g)) = metal_gpu("metal_flash_forward_matches_cpu_and_the_scalar_statistics")
+    else {
+        return;
+    };
+    let overflows = || pollster::block_on(g.engine.coop_f16_overflows(&g.ctx)).unwrap();
+    let before = overflows();
+    for (n, &(b, t, h, hkv)) in METAL_CASES.iter().enumerate() {
+        let c = case(b, (t, t), (h, hkv), true);
+        let name = c.name();
+        let [q, k, v, _] = c.inputs(1_300 + 4 * n as u64);
+        let rope = (100_000.0_f32, 0u32, None);
+        let q_rot = f16_round(&rope_host(&q, (b, t, h), rope, false));
+        let k_rot = f16_round(&rope_host(&k, (b, t, hkv), rope, false));
+        let (want, _) = cpu_attention(&q_rot, &k_rot, &v, None, c.dims(), c.visible());
+        let want_lse = cpu_attention_lse(&q_rot, &k_rot, None, c.dims(), c.visible());
+
+        let (tq, tk, tv) = (
+            upload(g, &q, &[b, t, h, HEAD]),
+            upload(g, &k, &[b, t, hkv, HEAD]),
+            upload(g, &v, &[b, t, hkv, HEAD]),
+        );
+        let opts = c.options();
+        let mut lses = Vec::new();
+        for on in [true, false] {
+            g.engine.set_flash_coop(on);
+            let out = zeros(g, &[b, t, h, HEAD]);
+            let stats = zeros(g, &[b, h, t, 2]);
+            let runs = g.engine.flash_coop_runs();
+            g.engine.flash_attention_v2_rope_with_stats(
+                &g.ctx,
+                &tq,
+                &tk,
+                &tv,
+                &out,
+                Some(&stats),
+                &opts,
+                (rope.0, rope.1, None),
+            );
+            let got = read(g, &out);
+            let lse: Vec<f32> = read(g, &stats).iter().skip(1).step_by(2).copied().collect();
+            assert_eq!(
+                g.engine.flash_coop_runs().0,
+                runs.0 + u64::from(on),
+                "{name}: routed={on}"
+            );
+            if on {
+                assert_near(&format!("fwd {name} 8x8"), &got, &want, (2e-3, 1e-2));
+                assert_near(&format!("lse {name} 8x8"), &lse, &want_lse, (2e-3, 1e-3));
+            }
+            lses.push(lse);
+        }
+        g.engine.set_flash_coop(true);
+        assert_near(
+            &format!("lse {name} 8x8 vs scalar"),
+            &lses[0],
+            &lses[1],
+            // The scalar kernels keep the rotated values in f32, the 8x8 ones stage f16.
+            (5e-3, 2e-3),
+        );
+    }
+    assert_eq!(overflows(), before, "finite inputs count no f16 overflow");
+}
+
+#[test]
+#[ignore = "needs a GPU; run with --ignored --test-threads=1"]
+fn metal_flash_backward_matches_cpu() {
+    let Some((_lock, g)) = metal_gpu("metal_flash_backward_matches_cpu") else {
+        return;
+    };
+    let overflows = || pollster::block_on(g.engine.coop_f16_overflows(&g.ctx)).unwrap();
+    let before = overflows();
+    g.engine.set_flash_coop(true);
+    for (n, &(b, t, h, hkv)) in METAL_CASES.iter().enumerate() {
+        let c = case(b, (t, t), (h, hkv), true);
+        let name = c.name();
+        let [q, k, v, dout] = c.inputs(1_500 + 4 * n as u64);
+        let rope = (100_000.0_f32, 0u32, None);
+        let q_rot = f16_round(&rope_host(&q, (b, t, h), rope, false));
+        let k_rot = f16_round(&rope_host(&k, (b, t, hkv), rope, false));
+        let (_, probs) = cpu_attention(&q_rot, &k_rot, &v, None, c.dims(), c.visible());
+        let (dq_rot, dk_rot, want_dv) =
+            cpu_attention_backward(&q_rot, &k_rot, &v, &dout, &probs, c.dims());
+        let want_dq = rope_host(&dq_rot, (b, t, h), rope, true);
+        let want_dk = rope_host(&dk_rot, (b, t, hkv), rope, true);
+
+        let (tq, tk, tv, tdo) = (
+            upload(g, &q, &[b, t, h, HEAD]),
+            upload(g, &k, &[b, t, hkv, HEAD]),
+            upload(g, &v, &[b, t, hkv, HEAD]),
+            upload(g, &dout, &[b, t, h, HEAD]),
+        );
+        let opts = c.options();
+        let out = zeros(g, &[b, t, h, HEAD]);
+        let stats = zeros(g, &[b, h, t, 2]);
+        g.engine.flash_attention_v2_rope_with_stats(
+            &g.ctx,
+            &tq,
+            &tk,
+            &tv,
+            &out,
+            Some(&stats),
+            &opts,
+            (rope.0, rope.1, None),
+        );
+        let (gq, gk, gv) = (
+            zeros(g, &[b, t, h, HEAD]),
+            zeros(g, &[b, t, hkv, HEAD]),
+            zeros(g, &[b, t, hkv, HEAD]),
+        );
+        let runs = g.engine.flash_coop_runs();
+        g.engine.flash_attention_v2_rope_backward_with_stats(
+            &g.ctx,
+            &tq,
+            &tk,
+            &tv,
+            &out,
+            &tdo,
+            [&gq, &gk, &gv],
+            &stats,
+            &opts,
+            (rope.0, rope.1, None),
+        );
+        assert_eq!(g.engine.flash_coop_runs().1, runs.1 + 1, "{name}: routed");
+        for (label, got, want) in [
+            ("dq", read(g, &gq), want_dq),
+            ("dk", read(g, &gk), want_dk),
+            ("dv", read(g, &gv), want_dv),
+        ] {
+            let atol = 0.01 * max_abs(&want);
+            assert_near(&format!("{label} {name} 8x8"), &got, &want, (atol, 2e-2));
+        }
+    }
+    assert_eq!(overflows(), before, "finite inputs count no f16 overflow");
+}
+
+#[test]
+#[ignore = "needs a GPU; run with --ignored --test-threads=1"]
+fn metal_flash_counts_f16_overflow_and_poisons_its_output() {
+    let Some((_lock, g)) = metal_gpu("metal_flash_counts_f16_overflow_and_poisons_its_output")
+    else {
+        return;
+    };
+    let c = case(1, (64, 64), (1, 1), true);
+    let shape = [1, 64, 1, HEAD];
+    let count = || pollster::block_on(g.engine.coop_f16_overflows(&g.ctx)).unwrap();
+    let [q, k, v, dout] = c.inputs(1_700);
+    let run = |q: &[f32], dout: &[f32]| {
+        let (tq, tk, tv, tdo) = (
+            upload(g, q, &shape),
+            upload(g, &k, &shape),
+            upload(g, &v, &shape),
+            upload(g, dout, &shape),
+        );
+        let opts = c.options();
+        let (out, stats) = (zeros(g, &shape), zeros(g, &[1, 1, 64, 2]));
+        g.engine
+            .flash_attention_v2_with_stats(&g.ctx, &tq, &tk, &tv, &out, &stats, &opts, None);
+        let (gq, gk, gv) = (zeros(g, &shape), zeros(g, &shape), zeros(g, &shape));
+        let runs = g.engine.flash_coop_runs();
+        g.engine.flash_attention_v2_backward_with_stats(
+            &g.ctx, &tq, &tk, &tv, &out, &tdo, &gq, &gk, &gv, &stats, &opts, None,
+        );
+        assert_eq!(g.engine.flash_coop_runs().1, runs.1 + 1, "backward routed");
+        (read(g, &out), read(g, &gq), read(g, &gk))
+    };
+
+    let before = count();
+    let (out, gq, gk) = run(&q, &dout);
+    assert_eq!(count(), before, "finite inputs count nothing");
+    assert!(out.iter().chain(&gq).chain(&gk).all(|v| v.is_finite()));
+
+    // One q value past the f16 range: the one thread that stages it counts it.
+    let mut big = q.clone();
+    big[5] = 100_000.0;
+    let before = count();
+    let (out, _, _) = run(&big, &dout);
+    assert!(count() > before, "the overflow is counted");
+    assert!(out[0].is_nan(), "the workgroup's first output is poisoned");
+
+    // A dO value past the range poisons dQ of the workgroup that stages it
+    // and dK of the key blocks, and the forward pass stays clean.
+    let mut big = dout.clone();
+    big[7] = 100_000.0;
+    let before = count();
+    let (out, gq, gk) = run(&q, &big);
+    assert!(count() > before, "the dO overflow is counted");
+    assert!(
+        out.iter().all(|v| v.is_finite()),
+        "the forward pass is clean"
+    );
+    assert!(gq[0].is_nan(), "dQ of the first row block is poisoned");
+    assert!(gk[0].is_nan(), "dK of the first key block is poisoned");
 }

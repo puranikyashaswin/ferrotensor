@@ -252,7 +252,7 @@ impl ComputeEngine {
             self.coop_matmul_check(ctx, (32, 1024, 64), (Some(4), false), "split-K")
                 .await?,
         ];
-        // The attention kernels are 16x16 only, so an 8x8 device has none.
+        // Both fragment sizes have attention kernels.
         if self.flash_coop_available() {
             results.push(self.coop_flash_check(ctx).await?);
         }
