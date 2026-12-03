@@ -169,6 +169,26 @@ impl CoopTile {
         Self::T32X32_W16X16_K64_DB,
     ];
 
+    /// The tiles the Metal router can pick that are in neither
+    /// [`ALL`](Self::ALL) nor [`PIPELINED`](Self::PIPELINED). They are kept
+    /// apart because the pinned source hashes of the NVIDIA kernels walk `ALL`
+    /// in order. The tests and the cache lookup by name visit them as they do
+    /// the other two lists.
+    pub const METAL_ONLY: [Self; 1] = [Self::T64X32_W32X16_K32];
+
+    /// Every tile of `ALL`, `PIPELINED` and `METAL_ONLY`.
+    pub fn every() -> impl Iterator<Item = Self> {
+        Self::ALL
+            .into_iter()
+            .chain(Self::PIPELINED)
+            .chain(Self::METAL_ONLY)
+    }
+
+    /// The tile with `name` (see [`name`](Self::name)), if any list has one.
+    pub fn by_name(name: &str) -> Option<Self> {
+        Self::every().find(|t| t.name() == name)
+    }
+
     /// A short name such as `128x64/w64x32/k32/db`.
     pub fn name(self) -> String {
         format!(
@@ -243,7 +263,7 @@ mod tests {
 
     #[test]
     fn tiles_split_evenly_over_their_threads() {
-        for t in CoopTile::ALL.into_iter().chain(CoopTile::PIPELINED) {
+        for t in CoopTile::every() {
             let nt = t.threads();
             let bk = t.bk;
             assert!(bk == 32 || bk == 64, "{t:?}");
@@ -283,6 +303,22 @@ mod tests {
             CoopTile::T128X256_W64X64_K32_PF1.name(),
             "128x256/w64x64/k32/pf"
         );
+    }
+
+    #[test]
+    fn metal_only_tiles_are_new_and_distinct_from_every_other_tile() {
+        for t in CoopTile::METAL_ONLY {
+            assert!(!CoopTile::ALL.contains(&t) && !CoopTile::PIPELINED.contains(&t));
+        }
+        let names: Vec<String> = CoopTile::every().map(CoopTile::name).collect();
+        for (i, name) in names.iter().enumerate() {
+            assert!(!names[..i].contains(name), "{name} is in two lists");
+            assert_eq!(
+                CoopTile::by_name(name).map(CoopTile::name),
+                Some(name.clone())
+            );
+        }
+        assert_eq!(CoopTile::by_name("no such tile"), None);
     }
 
     #[test]

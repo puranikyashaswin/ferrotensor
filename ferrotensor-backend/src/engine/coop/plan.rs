@@ -28,11 +28,11 @@ const SMALL_M_TILES: [CoopTile; 2] = [
 
 /// Tiles the router tries on Metal, in order, for a product of any row count:
 /// the first whose grid reaches the target runs, else the last one runs with
-/// K split. The order is that of the `coop_spike` example on an Apple M2 (8x8
+/// K split. The order is that of a spike run on an Apple M2 (8x8
 /// fragments, 952 x 576 x 1536 and 952 x 1536 x 576, both layouts): the 64x64
 /// tile ran at 1.77 to 1.96 TFLOP/s, the 64x32 tile at 1.70 to 1.76 and the
 /// 32x32 tile at 1.64 to 1.73. None needs more than 14 KiB of workgroup memory.
-const METAL_TILES: [CoopTile; 3] = [
+pub(super) const METAL_TILES: [CoopTile; 3] = [
     CoopTile::T64X64_W32X32_K32,
     CoopTile::T64X32_W32X16_K32,
     CoopTile::T32X32_W16X16_K32,

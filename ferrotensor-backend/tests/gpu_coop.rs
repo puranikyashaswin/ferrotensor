@@ -153,13 +153,11 @@ fn run_coop_config(
     Ok((pollster::block_on(out.to_vec(&g.ctx)).unwrap(), ran))
 }
 
-/// Every tile, the register-prefetch ones included, with K whole and split
+/// Every tile, the register-prefetch and Metal-only ones included, with K whole and split
 /// in 3 (fewer when K has fewer steps).
 fn configs() -> Vec<CoopConfig> {
-    CoopTile::ALL
-        .iter()
-        .chain(&CoopTile::PIPELINED)
-        .flat_map(|&tile| [1, 3].map(|split| CoopConfig { tile, split }))
+    CoopTile::every()
+        .flat_map(|tile| [1, 3].map(|split| CoopConfig { tile, split }))
         .collect()
 }
 

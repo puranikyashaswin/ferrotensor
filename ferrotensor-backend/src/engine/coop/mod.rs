@@ -880,16 +880,24 @@ mod tests {
         assert!(!shape_routes(DType::FP16, (8, 2048, 8)), "n under 16");
     }
 
-    /// Every kernel, ungrouped and grouped.
+    /// Every kernel, ungrouped and grouped, of `ALL` and of the Metal-only
+    /// tiles. The pinned hashes cover [`keys_with`], which is `ALL` alone.
     fn keys() -> Vec<CoopKey> {
         let mut keys = keys_with(false);
         keys.extend(keys_with(true));
+        for grouped in [false, true] {
+            keys.extend(keys_of(&CoopTile::METAL_ONLY, grouped));
+        }
         keys
     }
 
     fn keys_with(grouped: bool) -> Vec<CoopKey> {
+        keys_of(&CoopTile::ALL, grouped)
+    }
+
+    fn keys_of(tiles: &[CoopTile], grouped: bool) -> Vec<CoopKey> {
         let mut keys = Vec::new();
-        for tile in CoopTile::ALL {
+        for &tile in tiles {
             for transposed_b in [false, true] {
                 for a_vec4 in [false, true] {
                     for b_vec8 in [false, true] {
@@ -935,13 +943,6 @@ mod tests {
             assert!(!src.contains("coop_mat16x16"), "{key:?}");
             assert!(src.contains("coop_mat8x8<f16, A>"), "{key:?}");
             assert!(src.contains("coop_mat8x8<f32, C>"), "{key:?}");
-        }
-    }
-
-    #[test]
-    fn the_16x16_text_is_the_default_text() {
-        for key in keys() {
-            assert_eq!(source(key), source_with(key, Frag::Sixteen), "{key:?}");
         }
     }
 

@@ -134,32 +134,38 @@ fn failed(name: String) -> CheckResult {
 
 impl ComputeEngine {
     /// Runs one coop matmul `m x k x n` (with K split `split` ways when
-    /// given) and the scalar matmul on the same f16 weight; the check of
-    /// their difference.
+    /// given, and with the weight stored as `[n, k]` when `transposed_b`)
+    /// and the scalar matmul on the same f16 weight; the check of their
+    /// difference.
     async fn coop_matmul_check(
         &self,
         ctx: &WgpuContext,
         (m, k, n): (usize, usize, usize),
-        split: Option<u32>,
+        (split, transposed_b): (Option<u32>, bool),
         label: &str,
     ) -> Result<CheckResult, ReadbackError> {
-        let name = format!("coop matmul {label} {m}x{k} @ {k}x{n}");
+        let name = if transposed_b {
+            format!("coop matmul {label} {m}x{k} @ ({n}x{k})^T")
+        } else {
+            format!("coop matmul {label} {m}x{k} @ {k}x{n}")
+        };
+        let b_shape = if transposed_b { [n, k] } else { [k, n] };
         let a = UnifiedTensor::new(ctx, &values(m * k, 1), &[m, k]);
-        let b = UnifiedTensor::from_f32_as_f16(ctx, &values(k * n, 2), &[k, n]);
+        let b = UnifiedTensor::from_f32_as_f16(ctx, &values(k * n, 2), &b_shape);
         let (coop, scalar) = (
             UnifiedTensor::empty(ctx, &[m, n]),
             UnifiedTensor::empty(ctx, &[m, n]),
         );
         let tensors = [&a, &b, &coop];
         let ran = match split {
-            None => self.matmul_coop_config_into(ctx, false, tensors, None, Epilogue::STORE),
+            None => self.matmul_coop_config_into(ctx, transposed_b, tensors, None, Epilogue::STORE),
             Some(split) => {
                 // The first tile that fits the device, with K split.
                 let mut last = Err("no tile".to_owned());
                 for tile in CoopTile::ALL {
                     last = self.matmul_coop_config_into(
                         ctx,
-                        false,
+                        transposed_b,
                         tensors,
                         Some(CoopConfig { tile, split }),
                         Epilogue::STORE,
@@ -177,7 +183,7 @@ impl ComputeEngine {
         };
         let scalar_ran = self.matmul_with_path_into(
             ctx,
-            false,
+            transposed_b,
             [&a, &b, &scalar],
             MatmulPath::Previous,
             Epilogue::STORE,
@@ -226,7 +232,7 @@ impl ComputeEngine {
     }
 
     /// Checks the cooperative-matrix kernels against the scalar ones: a
-    /// matmul on the one-pass route, one with K split, flash attention at
+    /// matmul on the one-pass route (`a @ b` and `a @ b^T`), one with K split, flash attention at
     /// head size 64 (where the device has the kernels), and that none of them
     /// counted an f16 overflow. Empty on a device without the kernels.
     ///
@@ -239,9 +245,11 @@ impl ComputeEngine {
         }
         let before = self.coop_f16_overflows(ctx).await?;
         let mut results = vec![
-            self.coop_matmul_check(ctx, (64, 128, 96), None, "routed")
+            self.coop_matmul_check(ctx, (64, 128, 96), (None, false), "routed")
                 .await?,
-            self.coop_matmul_check(ctx, (32, 1024, 64), Some(4), "split-K")
+            self.coop_matmul_check(ctx, (64, 128, 96), (None, true), "routed")
+                .await?,
+            self.coop_matmul_check(ctx, (32, 1024, 64), (Some(4), false), "split-K")
                 .await?,
         ];
         // The attention kernels are 16x16 only, so an 8x8 device has none.
