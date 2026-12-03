@@ -248,7 +248,10 @@ fn enable_experimental_features() -> wgpu::ExperimentalFeatures {
     // cooperative-matrix feature, and wgpu warns that its implementation may
     // have undefined behaviour. Ferrotensor does dispatch cooperative-matrix
     // shaders then, so this call is reached only when the feature is
-    // requested: with `FERROTENSOR_EXPERIMENTAL=1`, or with it unset on a
+    // requested: with `FERROTENSOR_EXPERIMENTAL=1` (on Metal only on an Apple
+    // GPU, where the kernels use naga's `coop_mat8x8` lowering to
+    // `simdgroup_multiply_accumulate`, which the first-use check and the
+    // parity tests exercise), or with it unset on a
     // Vulkan NVIDIA adapter that passes `coop_default_allowed`. Both
     // cases rest on parity tests against the scalar kernels on an NVIDIA A10G;
     // the first use on a driver is checked against the scalar kernels (a
