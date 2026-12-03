@@ -29,9 +29,21 @@ const MIN_CLASSED_BYTES: u64 = 256;
 const CLASS_STEPS_LOG2: u32 = 3;
 
 /// The most a reused idle buffer may be larger than the class of the request
-/// it serves, as a ratio: 4 means an idle buffer of up to four times the class
-/// is taken when none of the class itself is idle.
-const MAX_REUSE_RATIO: u64 = 4;
+/// it serves, as a ratio: 2 means an idle buffer of up to twice the class
+/// is taken when none of the class itself is idle. The bytes a larger buffer
+/// has beyond its tensor are live for as long as the tensor is. In a SmolLM2-135M
+/// fine-tune on an Apple M2 with 8x8 cooperative matrices, a ratio of 4 held
+/// 563 MiB of such slack at the peak, against 75 MiB with a ratio of 2 (the
+/// tracked peak fell from 1,940 to 1,697 MiB at the same step time); a ratio
+/// of 1, which reuses only the class itself, raised the peak to 2,113 MiB
+/// because the idle pool then grew.
+const MAX_REUSE_RATIO: u64 = 2;
+
+/// The largest idle buffer, in bytes, that may serve a request of size class
+/// `class` when none of the class itself is idle.
+fn max_reuse_size(class: u64) -> u64 {
+    class.saturating_mul(MAX_REUSE_RATIO)
+}
 
 /// The size in bytes of the buffer a request of `requested` bytes is served
 /// from.
@@ -54,8 +66,8 @@ pub fn size_class(requested: u64) -> u64 {
 ///
 /// A tensor's buffer is returned when its last reference drops. A request is
 /// rounded up to its [`size_class`] and served by an idle buffer of exactly
-/// that size, else by the smallest idle buffer of up to four times that size,
-/// so a buffer can be up to four times as large as the tensor in it.
+/// that size, else by the smallest idle buffer of up to twice that size,
+/// so a buffer can be up to twice as large as the tensor in it.
 /// Kernels still see the tensor's own size: the engine binds only the tensor's
 /// bytes of such a buffer, not the whole of it, since kernels bound their
 /// loops by `arrayLength`.
@@ -309,7 +321,7 @@ impl BufferPool {
     }
 
     /// A free buffer for a tensor of `size` bytes: an idle one of the
-    /// [`size_class`] of `size`, else the smallest idle one of up to four times
+    /// [`size_class`] of `size`, else the smallest idle one of up to twice
     /// that, else a new one of that size.
     #[expect(
         clippy::unwrap_used,
@@ -330,9 +342,7 @@ impl BufferPool {
         // length came back. A larger idle buffer, up to `MAX_REUSE_RATIO`
         // times the class, serves the request instead of a new one.
         if idle.is_none() {
-            idle = state
-                .lists
-                .take_up_to(class, class.saturating_mul(MAX_REUSE_RATIO));
+            idle = state.lists.take_up_to(class, max_reuse_size(class));
         }
         if let Some((taken, buffer)) = idle {
             drop(state);
@@ -561,6 +571,23 @@ mod tests {
         assert!(classes.len() <= 17, "{} classes", classes.len());
         let exact = (64..256u64).count();
         assert!(classes.len() * 10 < exact, "{} of {exact}", classes.len());
+    }
+
+    #[test]
+    fn a_request_is_served_by_at_most_twice_its_class() {
+        assert_eq!(max_reuse_size(4096), 8192);
+        assert_eq!(max_reuse_size(u64::MAX), u64::MAX, "no overflow");
+        // The activation of a longer micro-batch finds the idle buffer of a
+        // shorter one in range, a buffer three times the class does not.
+        let request = size_class(1000 * 576 * 4);
+        let mut l = FreeLists::default();
+        l.put(request * 3, 1, "three times");
+        assert_eq!(l.take_up_to(request, max_reuse_size(request)), None);
+        l.put(request * 2, 1, "twice");
+        assert_eq!(
+            l.take_up_to(request, max_reuse_size(request)),
+            Some((request * 2, "twice"))
+        );
     }
 
     #[test]
