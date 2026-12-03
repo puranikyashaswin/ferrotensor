@@ -718,7 +718,7 @@ impl ComputeEngine {
 
     /// Runs `out[M, N] = alpha * op(a) @ op(b) + beta * out` with the kernels
     /// from before the small-M kernel: the matrix-vector kernel for one row
-    /// stored plainly, the thin kernel when [`thin_side`] finds a thin
+    /// stored plainly, the thin kernel when [`thin_route`] finds a thin
     /// operand, else the 64x64-tile kernel.
     fn matmul_previous(
         &self,
@@ -956,26 +956,31 @@ mod tests {
 
     #[test]
     fn transposed_a_skips_thin_only_when_the_flag_is_set() {
-        // The LoRA gradient shapes (m, k, n): a^T @ b with 8 output rows or columns.
-        for (m, n) in [(8, 576), (576, 8)] {
+        // The LoRA gradient shapes (m, n): a^T @ b with 8 output rows or columns.
+        let shapes = [(8, 576), (576, 8)];
+        for (m, n) in shapes {
             let thin = if m < n { Thin::A } else { Thin::B };
             assert_eq!(
                 thin_route(Layout::TransposedA, DType::FP32, (m, n), false),
                 Some(thin)
             );
-            assert_eq!(
-                thin_route(Layout::TransposedA, DType::FP32, (m, n), true),
-                None
-            );
         }
-        // Plain and transposed-b products keep the thin kernel with the flag set.
-        for layout in [Layout::Plain, Layout::TransposedB] {
-            for (m, n) in [(8, 576), (576, 8)] {
-                for flag in [false, true] {
-                    assert_eq!(
-                        thin_route(layout, DType::FP32, (m, n), flag),
-                        thin_side(DType::FP32, m, n)
-                    );
+        for dtype in [DType::FP32, DType::FP16] {
+            for (m, n) in shapes {
+                assert_eq!(thin_route(Layout::TransposedA, dtype, (m, n), true), None);
+                // Without the flag, and in the other layouts with it, the
+                // route is that of `thin_side`.
+                assert_eq!(
+                    thin_route(Layout::TransposedA, dtype, (m, n), false),
+                    thin_side(dtype, m, n)
+                );
+                for layout in [Layout::Plain, Layout::TransposedB] {
+                    for flag in [false, true] {
+                        assert_eq!(
+                            thin_route(layout, dtype, (m, n), flag),
+                            thin_side(dtype, m, n)
+                        );
+                    }
                 }
             }
         }

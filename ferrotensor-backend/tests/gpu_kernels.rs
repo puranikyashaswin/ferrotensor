@@ -4265,7 +4265,7 @@ fn transposed_a_matmul_matches_f64_at_lora_gradient_shapes() {
         Epilogue::ACCUMULATE,
         Epilogue {
             alpha: -0.5,
-            beta: 1.0,
+            beta: 0.25,
         },
     ];
     for (seed, (m, k, n)) in shapes.into_iter().enumerate() {
