@@ -135,11 +135,9 @@ pub(crate) struct LowRank<'a> {
 }
 
 impl LowRank<'_> {
-    /// The two factors in the layout of a PEFT adapter, which llama.cpp reads:
-    /// `lora_A` as `[rank, in]` and `lora_B` as `[out, rank]`, so the delta is
-    /// `scale * lora_B lora_A`. Row `o` of `lora_B` is row `source_row(o)` of
-    /// the adapter's, for a weight whose rows are written reordered. The scale
-    /// is not applied.
+    /// The unscaled factors `lora_A` (`[rank, in]`) and `lora_B`
+    /// (`[out, rank]`, row `o` from row `source_row(o)` of the adapter's) in
+    /// the layout of a PEFT adapter, which llama.cpp reads.
     pub(crate) fn factors(&self, source_row: impl Fn(usize) -> usize) -> (Vec<f32>, Vec<f32>) {
         let rank = self.a_t.len() / self.in_dim.max(1);
         let mut b = Vec::with_capacity(self.out_dim * rank);

@@ -124,7 +124,7 @@ is `null`. On an error stdout carries `{"error": "<message>"}` instead.
 | `generate` | `text`, `prompt_tokens`, `new_tokens`, `tokens_per_second` (decode speed: tokens picked after the first per second of decode time, prompt time left out; null when none were), `prefill_seconds` (time to run the prompt), `kv_cache`, `f16_overflows` (as for `eval`, for the pass over the prompt), `draft_tokens_proposed` and `draft_tokens_accepted` (guessed tokens that went into a pass with `--speculate`, and the ones that were the model's own pick; both 0 without it), and with `--profile` only, `profile` (`kernel_timing`, `prefill` and `decode`: see [GPU time by kernel](#gpu-time-by-kernel---profile)) |
 | `chat` | one object per reply, each on its own line: `reply`, `prompt_tokens` (the whole conversation), `cached_tokens` (prompt tokens taken from the KV cache of earlier turns, not run again), `new_tokens`, `tokens_per_second`, `prefill_seconds`, `f16_overflows`, `draft_tokens_proposed` and `draft_tokens_accepted` (as for `generate`; with the kept cache the prefill runs only the uncached tokens) |
 | `merge` | `out_dir`, `merged` (tensors with the adapter added), `copied` (tensors copied byte for byte) |
-| `export-gguf` | `out_file`, `tensors` (tensors in the GGUF file), `merged` (tensors with the `--lora` adapter added; 0 without it) |
+| `export-gguf` | `out_file`, `tensors` (tensors in the GGUF file), `merged` (tensors with the `--lora` adapter added; 0 without it); with `--adapter-only`, `adapted` (the weights the adapter changes, each written as a `lora_a` and a `lora_b` tensor) in place of `merged` |
 | `pretrain` | every `train` key, then `parameters`, `vocab_size` (259 for the byte-level tokenizer, `--vocab-size` for BPE), `tokenizer` (`"byte"` or `"bpe"`) and `optimizer` (`"adamw"` or `"muon"`), `precision` (`"f32"` or `"f16-mixed"`) and, with `--precision f16-mixed` only, `f16_tensors` (the weights that have an f16 copy); `loss_scaler` (`scale`, `skipped_steps`, `f16_overflows`) is present when a loss scaler ran |
 | `info` | `ferrotensor`, `os`, `arch`, `adapters` (one object per GPU, `selected` marks the one used, `kernel_timing` the mode `--profile` would time kernels in, or null, `cooperative_matrix` the cooperative-matrix shapes it offers: `m`, `n`, `k`, `ab_type`, `cr_type`, `saturating_accumulation`; the device asks for them by default only on a Vulkan NVIDIA GPU, and on any GPU with `FERROTENSOR_EXPERIMENTAL=1`), `coop_default` (`"on"`, `"off"`, `"forced"` or `"refused by self-check"`: whether the cooperative-matrix kernels run on the selected GPU), `checks` (null without `--check`; with it, one entry per kernel check, the cooperative-matrix ones included), and `error` only on failure |
 | `q4-report` | `model`, `group`, `tensors` (one object per 2-D weight, by name: `name`, `shape` as stored, `relative_error`, `max_abs_error`, `groups`, `outlier_groups`, `outlier_fraction`) |
@@ -216,7 +216,11 @@ with `use_sliding_window`: the builder runs it, the file has no window), a bias 
 `qwen2` model, a quantized base, a tokenizer that
 is neither byte-level BPE with the GPT-2, SmolLM or Qwen2 pre-tokenizer nor SentencePiece in
 TinyLlama's form, an adapter that
-does not match the base); and `pretrain` refusing a model size the kernels
+does not match the base; with `--adapter-only`, which writes the adapter
+alone, a scaled RoPE, a sliding window, a bias and the tokenizer do not stop
+the export, and it refuses a PiSSA adapter, an adapter of the embeddings or
+of an `lm_head` tied to them, and alpha 0, which llama.cpp reads as scale
+1); and `pretrain` refusing a model size the kernels
 cannot run (`--hidden` not a multiple of `--heads`, an odd head size or one
 above 128), a `--seq-len` above `--context`, an `--out` that already holds
 `model.safetensors` or `init/` without `--resume`, `--resume` without

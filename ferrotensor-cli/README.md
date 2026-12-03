@@ -747,8 +747,9 @@ adds `alpha / rank * lora_b lora_a` to each weight, which is what the merged
 export adds. The adapter holds no positions, so a scaled RoPE or a sliding
 window in `config.json` does not stop it. A PiSSA adapter (trained on
 residual weights the model's GGUF does not hold), an adapter of the
-embeddings and one of an `lm_head` tied to them are refused with exit code
-2: export those merged. `--json` prints `{"out_file", "tensors", "adapted"}`.
+embeddings, one of an `lm_head` tied to them and one with alpha 0 (which
+llama.cpp reads as scale 1) are refused with exit code 2: export those
+merged. `--json` prints `{"out_file", "tensors", "adapted"}`.
 
 `model_type` `llama` and `qwen2` are written, each as the llama.cpp
 architecture of that name. A `qwen2` file also holds the query, key and value

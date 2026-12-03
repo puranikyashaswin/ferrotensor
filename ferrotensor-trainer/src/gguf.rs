@@ -856,31 +856,18 @@ pub fn export_gguf(
     })
 }
 
-/// Write the LoRA `adapter` of the Llama or Qwen2 model in `model_dir`, on
-/// its own, to the new GGUF file `out` named `name`, as llama.cpp's
-/// `convert_lora_to_gguf.py` writes an adapter: `general.type` `adapter`,
-/// `adapter.type` `lora` and `adapter.lora.alpha`, and for each adapted
-/// weight `<tensor>.lora_a` (`[rank, in]`) and `<tensor>.lora_b`
-/// (`[out, rank]`) in f32, named after the tensor llama.cpp's converter (and
-/// [`export_gguf`]) writes for that weight. `llama.cpp --lora FILE` then adds
-/// `alpha / rank * lora_b lora_a` to the weights of the model's GGUF, which
-/// is what `export_gguf` with the adapter writes. For a `llama` model the
-/// rows of `lora_b` of the query and key projections are reordered as the
-/// rows of those weights.
-///
-/// The adapter holds no positions, so a scaled RoPE or a sliding window,
-/// which [`export_gguf`] refuses, does not stop it: a base GGUF from
-/// llama.cpp's converter carries them.
+/// Write the LoRA `adapter` of the Llama or Qwen2 model in `model_dir` on its
+/// own to the new GGUF file `out` named `name`, in the layout of llama.cpp's
+/// `convert_lora_to_gguf.py`, so that `llama.cpp --lora` adds to the model's
+/// GGUF what [`export_gguf`] with the adapter adds.
 ///
 /// # Errors
 ///
 /// Fails, before writing, when `out` exists, when `config.json` is not
 /// `model_type` `llama` or `qwen2`, when the adapter has no LoRA metadata,
-/// holds trained base weights, does not match the base, or is a PiSSA
-/// adapter (trained on residual weights that a base GGUF does not hold:
-/// export it merged), and when it adapts the embeddings or an `lm_head` tied
-/// to them (llama.cpp's converter writes no adapter for a tied `lm_head`).
-/// I/O errors while writing are returned as they occur, as
+/// holds trained base weights, does not match the base, has alpha 0 or is a
+/// PiSSA adapter, and when it adapts the embeddings or an `lm_head` tied to
+/// them. I/O errors while writing are returned as they occur, as
 /// `std::io::Error`.
 pub fn export_gguf_adapter(
     model_dir: &Path,
@@ -900,6 +887,9 @@ pub fn export_gguf_adapter(
             config.model_type.as_deref().unwrap_or("(none)")
         )
     })?;
+    // No check of the config's family, as `export_gguf` makes: the adapter
+    // holds no positions, and a base GGUF from llama.cpp's converter carries
+    // a scaled RoPE or a sliding window that `export_gguf` cannot write.
     let meta = adapter.metadata.as_ref().ok_or(
         "the adapter has no LoRA metadata (rank/alpha); it was not written by Ferrotensor",
     )?;
@@ -907,6 +897,15 @@ pub fn export_gguf_adapter(
         return Err(
             "the adapter is a PiSSA adapter, trained on residual weights that the base \
                     model's GGUF does not hold; export it merged (without --adapter-only)"
+                .into(),
+        );
+    }
+    // llama.cpp applies an adapter whose alpha is 0 at scale 1, where the
+    // merged export adds nothing.
+    if meta.alpha == 0.0 {
+        return Err(
+            "the adapter has alpha 0, which llama.cpp reads as scale 1 where the merged \
+             export adds nothing; export it merged (without --adapter-only)"
                 .into(),
         );
     }
@@ -937,6 +936,9 @@ pub fn export_gguf_adapter(
                 )
             })?;
         let (rank, in_dim, out_dim) = low_rank.dims();
+        // llama.cpp's converter reorders the rows of a llama query or key
+        // projection within each head (for the key, each key/value head), and
+        // the rows of their lora_b the same way.
         let rope_heads = if arch != Arch::Llama {
             None
         } else if target.ends_with(".self_attn.q_proj.weight") {
@@ -977,6 +979,8 @@ pub fn export_gguf_adapter(
     if tensors.is_empty() {
         return Err("the adapter holds no LoRA tensors".into());
     }
+    // The keys `convert_lora_to_gguf.py` writes; llama.cpp adds
+    // `alpha / rank * lora_b lora_a` to each weight named in the file.
     let metadata = vec![
         (
             "general.architecture".to_string(),
@@ -1649,6 +1653,73 @@ mod tests {
         std::fs::remove_dir_all(dir).unwrap();
     }
 
+    /// Tensors of a tiny grouped-query Llama model: 8 tokens, width 16, 4
+    /// query heads and 2 key/value heads of size 4, feed-forward width 4, one
+    /// block, untied output.
+    fn gqa_tensors() -> Vec<(&'static str, Vec<usize>)> {
+        vec![
+            ("lm_head.weight", vec![8, 16]),
+            ("model.embed_tokens.weight", vec![8, 16]),
+            ("model.layers.0.input_layernorm.weight", vec![16]),
+            ("model.layers.0.mlp.down_proj.weight", vec![16, 4]),
+            ("model.layers.0.mlp.gate_proj.weight", vec![4, 16]),
+            ("model.layers.0.mlp.up_proj.weight", vec![4, 16]),
+            ("model.layers.0.post_attention_layernorm.weight", vec![16]),
+            ("model.layers.0.self_attn.k_proj.weight", vec![8, 16]),
+            ("model.layers.0.self_attn.o_proj.weight", vec![16, 16]),
+            ("model.layers.0.self_attn.q_proj.weight", vec![16, 16]),
+            ("model.layers.0.self_attn.v_proj.weight", vec![8, 16]),
+            ("model.norm.weight", vec![16]),
+        ]
+    }
+
+    #[test]
+    fn a_grouped_query_adapter_alone_reorders_the_key_rows_per_key_value_head() {
+        let mut config = tiny_config();
+        config["hidden_size"] = 16.into();
+        config["num_attention_heads"] = 4.into();
+        config["num_key_value_heads"] = 2.into();
+        let tensors = gqa_tensors();
+        let k_index = tensors
+            .iter()
+            .position(|t| t.0 == "model.layers.0.self_attn.k_proj.weight")
+            .unwrap();
+        let dir = write_model("adapter_gqa", &config, tensors, write_tiny_tokenizer);
+        let adapter = rank2_adapter(&[
+            ("model.layers.0.self_attn.k_proj", 16, 8),
+            ("model.layers.0.self_attn.q_proj", 16, 16),
+        ]);
+        let file = check_adapter_alone(
+            &dir,
+            &adapter,
+            &["blk.0.attn_k.weight", "blk.0.attn_q.weight"],
+        );
+        // Written by hand for llama.cpp: in a head of 4 rows, row 2i + j of
+        // the file is row i + 2j of the checkpoint, so 0 2 1 3. The key has 2
+        // heads (the key/value heads), the query 4.
+        let key_order: [usize; 8] = [0, 2, 1, 3, 4, 6, 5, 7];
+        let query_order: [usize; 16] = [0, 2, 1, 3, 4, 6, 5, 7, 8, 10, 9, 11, 12, 14, 13, 15];
+        for (lora_b, module, order) in [
+            (&file.lora_bs[0], "k_proj", &key_order[..]),
+            (&file.lora_bs[1], "q_proj", &query_order[..]),
+        ] {
+            let b = &adapter.tensors[&format!("model.layers.0.self_attn.{module}.lora_B.weight")].1;
+            let out = order.len();
+            let expected: Vec<f32> = order.iter().flat_map(|&o| [b[o], b[out + o]]).collect();
+            assert_eq!(lora_b, &expected, "{module}");
+        }
+        // The base export moves the rows of the key weight the same way.
+        let bytes = std::fs::read(dir.join("base.gguf")).unwrap();
+        let (_, k) = tensor_f32(&bytes, &parse(&bytes), "blk.0.attn_k.weight");
+        let hf = tiny_values(k_index, 8 * 16);
+        let expected: Vec<f32> = key_order
+            .iter()
+            .flat_map(|&r| hf[r * 16..(r + 1) * 16].iter().copied())
+            .collect();
+        assert_eq!(k, expected);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
     #[test]
     fn an_adapter_alone_is_refused_where_llama_cpp_cannot_apply_it() {
         let dir = write_tiny_model("adapter_refused");
@@ -1664,6 +1735,18 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(err.contains("exists"), "{err}");
+        let mut zero = rank2_adapter(&q);
+        zero.metadata.as_mut().unwrap().alpha = 0.0;
+        let err = export_gguf_adapter(&dir, "tiny", &zero, &dir.join("z.gguf"))
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("alpha 0"), "{err}");
+        let embeddings = rank2_adapter(&[("model.embed_tokens", 8, 8)]);
+        let err = export_gguf_adapter(&dir, "tiny", &embeddings, &dir.join("e.gguf"))
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("adapts model.embed_tokens.weight"), "{err}");
+        assert!(!dir.join("z.gguf").exists() && !dir.join("e.gguf").exists());
         std::fs::remove_dir_all(dir).unwrap();
 
         // Qwen2's fixture ties lm_head to the embeddings.
