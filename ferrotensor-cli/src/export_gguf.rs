@@ -3,7 +3,7 @@
 
 use crate::{print_json, resolve_model, unmet, Result};
 use clap::Args;
-use ferrotensor_trainer::gguf::{export_gguf, GgufPrecision};
+use ferrotensor_trainer::gguf::{export_gguf, export_gguf_adapter, GgufPrecision};
 use std::path::PathBuf;
 
 /// Options for `ferrotensor export-gguf`.
@@ -21,8 +21,14 @@ pub struct ExportGgufArgs {
     #[arg(long, alias = "adapter", value_name = "FILE")]
     lora: Option<PathBuf>,
     /// Store every tensor in f32 instead of f16.
-    #[arg(long)]
+    #[arg(long, conflicts_with = "adapter_only")]
     f32: bool,
+    /// Write only the adapter given with `--lora`, as a llama.cpp LoRA adapter
+    /// (`llama.cpp --lora FILE` over the model's own GGUF, or a `lora`
+    /// checkpoint in Lemonade), in f32, instead of the model with the adapter
+    /// added.
+    #[arg(long, requires = "lora")]
+    adapter_only: bool,
     /// Print one JSON object with the output file and tensor counts.
     #[arg(long)]
     pub json: bool,
@@ -49,20 +55,37 @@ pub fn run(args: ExportGgufArgs, json: bool) -> Result<()> {
         .to_string_lossy();
     // I/O failures while writing stay runtime errors; everything else
     // `export_gguf` reports is about its input.
-    let report =
-        export_gguf(&model_dir, &name, adapter.as_ref(), &args.out, precision).map_err(|e| {
-            if e.is::<std::io::Error>() {
-                e
-            } else {
-                unmet(e.to_string())
-            }
-        })?;
-    if json {
+    let written = match (&adapter, args.adapter_only) {
+        (Some(adapter), true) => export_gguf_adapter(&model_dir, &name, adapter, &args.out),
+        _ => export_gguf(&model_dir, &name, adapter.as_ref(), &args.out, precision),
+    };
+    let report = written.map_err(|e| {
+        if e.is::<std::io::Error>() {
+            e
+        } else {
+            unmet(e.to_string())
+        }
+    })?;
+    if json && args.adapter_only {
+        print_json(&serde_json::json!({
+            "out_file": args.out,
+            "tensors": report.tensors,
+            "adapted": report.merged,
+        }))
+    } else if json {
         print_json(&serde_json::json!({
             "out_file": args.out,
             "tensors": report.tensors,
             "merged": report.merged,
         }))
+    } else if args.adapter_only {
+        println!(
+            "wrote {} (a LoRA adapter of {} weights, {} tensors)",
+            args.out.display(),
+            report.merged,
+            report.tensors
+        );
+        Ok(())
     } else {
         println!(
             "wrote {} ({} tensors, {} with the adapter added)",
