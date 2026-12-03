@@ -55,7 +55,7 @@ use fused::params_vec4s;
 pub(super) use fused::{params_vec4s as kind_params_vec4s, reference_source};
 pub(super) use loader::{LoaderKind, MAX_SOURCES, SOURCE_BINDING};
 use mainloop::main_loop;
-use plan::{grid_fits, plan, split_k};
+use plan::{grid_fits, plan, plan_fused, plan_metal, split_k};
 pub use tiles::{CoopConfig, CoopTile};
 use tiles::{PAD, SUBGROUP};
 
@@ -331,6 +331,33 @@ impl Coop {
         (pick.config, pick.sample)
     }
 
+    /// The configuration the router runs an `m x k x n` product with: the
+    /// Metal tile list on 8x8 fragments, else [`plan`].
+    fn planned(
+        &self,
+        dims: (u32, u32, u32),
+        transposed_b: bool,
+        fits: impl Fn(CoopTile) -> bool,
+    ) -> Option<CoopConfig> {
+        match self.frag {
+            Frag::Eight => plan_metal(dims, transposed_b, self.target, fits),
+            Frag::Sixteen => plan(dims, transposed_b, (self.target, self.tuned), fits),
+        }
+    }
+
+    /// As [`planned`](Self::planned) for a fused product.
+    fn planned_fused(
+        &self,
+        dims: (u32, u32, u32),
+        transposed_b: bool,
+        fits: impl Fn(CoopTile) -> bool,
+    ) -> Option<CoopConfig> {
+        match self.frag {
+            Frag::Eight => plan_metal(dims, transposed_b, self.target, fits),
+            Frag::Sixteen => plan_fused(dims, transposed_b, (self.target, self.tuned), fits),
+        }
+    }
+
     fn fits(&self, tile: CoopTile, transposed_b: bool) -> bool {
         tile.threads() <= self.max_threads && tile.workgroup_bytes(transposed_b) <= self.max_bytes
     }
@@ -539,7 +566,7 @@ impl ComputeEngine {
                     c.split
                 ));
             }
-            None => plan(dims, transposed_b, (coop.target, coop.tuned), fits),
+            None => coop.planned(dims, transposed_b, fits),
         };
         let Some(config) = config else {
             return Err(format!(
@@ -563,8 +590,7 @@ impl ComputeEngine {
         let Some(coop) = self.coop.as_ref() else {
             return false;
         };
-        let target = (coop.target, coop.tuned);
-        let Some(config) = plan(dims, transposed_b, target, |t| coop.fits(t, transposed_b)) else {
+        let Some(config) = coop.planned(dims, transposed_b, |t| coop.fits(t, transposed_b)) else {
             return false;
         };
         let (config, tune) = coop.autotuned(

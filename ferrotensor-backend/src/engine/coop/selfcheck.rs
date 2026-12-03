@@ -227,8 +227,8 @@ impl ComputeEngine {
 
     /// Checks the cooperative-matrix kernels against the scalar ones: a
     /// matmul on the one-pass route, one with K split, flash attention at
-    /// head size 64, and that none of them counted an f16 overflow. Empty on
-    /// a device without the kernels.
+    /// head size 64 (where the device has the kernels), and that none of them
+    /// counted an f16 overflow. Empty on a device without the kernels.
     ///
     /// # Errors
     ///
@@ -243,8 +243,11 @@ impl ComputeEngine {
                 .await?,
             self.coop_matmul_check(ctx, (32, 1024, 64), Some(4), "split-K")
                 .await?,
-            self.coop_flash_check(ctx).await?,
         ];
+        // The attention kernels are 16x16 only, so an 8x8 device has none.
+        if self.flash_coop_available() {
+            results.push(self.coop_flash_check(ctx).await?);
+        }
         let grown = self.coop_f16_overflows(ctx).await?.saturating_sub(before);
         results.push(CheckResult {
             name: "coop f16 overflows on in-range inputs".into(),

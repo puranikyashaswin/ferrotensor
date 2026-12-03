@@ -62,6 +62,9 @@ impl CoopTile {
     /// The 32x32 tile of 16x16 per subgroup, K 32, one staging buffer.
     pub(super) const T32X32_W16X16_K32: Self = Self::new(32, 32, (16, 16), 32, false);
 
+    /// The 64x32 tile of 32x16 per subgroup, K 32, one staging buffer.
+    pub(super) const T64X32_W32X16_K32: Self = Self::new(64, 32, (32, 16), 32, false);
+
     /// The 128x64 tile of 64x32 per subgroup, K 32, two staging buffers.
     pub(super) const T128X64_W64X32_K32_DB: Self = Self::new(128, 64, (64, 32), 32, true);
 
