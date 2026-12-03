@@ -448,6 +448,8 @@ pub struct ComputeEngine {
     small_m_max_threads: u32,
     /// Workgroups a small-M matmul's K split aims for on this device.
     split_target: u32,
+    /// Whether `a^T @ b` products skip the thin kernel for the 64x64-tile kernel.
+    transposed_a_skips_thin: bool,
     /// The decode matvec kernels, compiled the first time a variant runs.
     decode_matvec: decode_matvec::DecodeMatvec,
     /// The wide decode matvec kernels, compiled the first time a variant runs;
@@ -607,6 +609,10 @@ impl ComputeEngine {
                 .max_compute_invocations_per_workgroup
                 .min(limits.max_compute_workgroup_size_x),
             split_target: small_m::split_target(ctx.adapter.get_info().device_type),
+            // On an Apple M2 a LoRA step of SmolLM2-135M (rank 8, 8 sequences)
+            // took 1.26 s with the thin kernel for the gradient products and
+            // 1.03 s with the tile kernel (3 December 2026).
+            transposed_a_skips_thin: ctx.adapter.get_info().backend == wgpu::Backend::Metal,
             decode_matvec: decode_matvec::DecodeMatvec::new(ctx),
             decode_wide: decode_matvec_wide::DecodeWide::default(),
             decode_mode: decode_matvec_wide::DecodeMode::from_env(),
