@@ -187,6 +187,13 @@ fn thin_route(
     thin_side(dtype, m, n)
 }
 
+/// Whether the router may send this product to the small-M kernel: that of
+/// [`small_m::routes`], except never when `skips` is set (the engine sets it
+/// on Metal).
+fn small_m_shape_routes(dtype: DType, dims: (u32, u32, u32), skips: bool) -> bool {
+    !skips && small_m::routes(dtype, dims)
+}
+
 /// The thin kernel's first two param rows, `[rows, K, cols, mode]` then the
 /// strides `[t row, t k, out row, out col]` (see matmul_thin.wgsl); the
 /// third row carries the epilogue. With `b` thin
@@ -604,7 +611,8 @@ impl ComputeEngine {
     /// [`decode_matvec::auto_split`]), the multi-row matvec for 2 to 15 rows
     /// against such a weight when `FERROTENSOR_MULTIROW` is `on` (off by
     /// default; see `multirow::routes`), the small-M kernel when
-    /// [`small_m::routes`] takes the shape and a tile fits the device, else
+    /// [`small_m::routes`] takes the shape, a tile fits the device and the
+    /// device does not skip that kernel (Metal), else
     /// [`matmul_previous`](Self::matmul_previous). Returns the small-M tile
     /// and split when that kernel ran.
     fn matmul_run(
@@ -707,7 +715,7 @@ impl ComputeEngine {
             Layout::TransposedB => true,
             Layout::TransposedA => return None,
         };
-        if !small_m::routes(dtype, (m, k, n)) {
+        if !small_m_shape_routes(dtype, (m, k, n), self.small_m_skips) {
             return None;
         }
         let tile = self
@@ -870,7 +878,7 @@ fn matmul_label(kernel: &Kernel, layout: Layout, m: u32, k: u32, n: u32) -> Kern
 
 #[cfg(test)]
 mod tests {
-    use super::{thin_params, thin_route, thin_side, DType, Layout, Thin};
+    use super::{small_m_shape_routes, thin_params, thin_route, thin_side, DType, Layout, Thin};
 
     /// The thin kernel's indexing on the host: `out(r, c) = sum t(r, k) w(k, c)`
     /// through the params' strides and layout mode.
@@ -983,6 +991,24 @@ mod tests {
                     }
                 }
             }
+        }
+    }
+
+    #[test]
+    fn small_m_skips_only_when_the_flag_is_set() {
+        // The LM-head product of a batch of 8 and a projection at batch 2.
+        let shapes = [(168, 576, 49_152), (256, 576, 1536), (16, 576, 576)];
+        for dtype in [DType::FP32, DType::FP16] {
+            for dims in shapes {
+                assert!(small_m_shape_routes(dtype, dims, false), "{dims:?}");
+                assert!(!small_m_shape_routes(dtype, dims, true), "{dims:?}");
+            }
+        }
+        // Shapes the kernel never takes stay off it either way, and so does Q8.
+        for flag in [false, true] {
+            assert!(!small_m_shape_routes(DType::FP16, (15, 576, 576), flag));
+            assert!(!small_m_shape_routes(DType::FP16, (257, 576, 576), flag));
+            assert!(!small_m_shape_routes(DType::Q8, (168, 576, 4096), flag));
         }
     }
 }
