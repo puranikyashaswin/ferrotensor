@@ -136,6 +136,7 @@ impl ProfileRun {
         if print_mode(mode) {
             eprintln!("profile: GPU time by kernel in that step");
             print_kernels(&median.work.kernels, 1.0, median.work.counters.gpu_wait);
+            note_untimed(&self.ctx);
         }
 
         if let Some(path) = json {
@@ -179,6 +180,7 @@ pub fn generate_report(
         print_kernels(&prefill.kernels, 1.0, prefill.counters.gpu_wait);
         eprintln!("profile: GPU time by kernel per decode token, mean of {decode_steps}");
         print_kernels(&decode.kernels, tokens, wait_per_token);
+        note_untimed(ctx);
     }
 
     let mut prefill_json = Map::new();
@@ -199,6 +201,19 @@ pub fn generate_report(
         "prefill": prefill_json,
         "decode": decode_json,
     })
+}
+
+/// Says on stderr how many dispatches ran untimed, when any did: the device
+/// has a limited number of timestamp query sets, and a run that submits
+/// faster than the GPU finishes can use them all.
+fn note_untimed(ctx: &WgpuContext) {
+    let untimed = ctx.untimed_dispatches();
+    if untimed > 0 {
+        eprintln!(
+            "profile: {untimed} dispatches ran untimed because every timestamp query set was in flight; \
+             their GPU time is missing from the table"
+        );
+    }
 }
 
 /// Prints how kernels were timed, or that they were not; true when they were.

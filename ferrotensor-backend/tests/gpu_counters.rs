@@ -216,6 +216,37 @@ fn kernel_times_span_several_submissions() {
     assert_eq!(times[0].1.dispatches, 300);
 }
 
+#[test]
+#[ignore = "needs a GPU"]
+fn kernel_timing_survives_more_submissions_than_query_sets() {
+    let Some(ctx) = timing_context() else {
+        return;
+    };
+    let engine = ComputeEngine::new(&ctx);
+    let x = UnifiedTensor::new(&ctx, &[1.0; N], &[N]);
+    ctx.synchronize();
+
+    // Decode submits many times without waiting for the GPU. Metal stops
+    // making timestamp query sets at 32 per device, so 200 submissions in a
+    // row must not need one query set each.
+    let submissions = 200;
+    for _ in 0..submissions {
+        engine.gradient_scale(&ctx, &x, 1.0);
+        ctx.flush();
+    }
+    let values = pollster::block_on(x.to_vec(&ctx)).unwrap();
+    assert_eq!(values, vec![1.0; N]);
+
+    let times = ctx.kernel_times();
+    let timed: u64 = times.by_gpu_time().iter().map(|(_, t)| t.dispatches).sum();
+    assert_eq!(
+        timed + ctx.untimed_dispatches(),
+        submissions,
+        "every dispatch is timed or counted as untimed"
+    );
+    assert!(timed > 0, "some dispatches are timed");
+}
+
 /// Runs gradient_scale, rms_norm_eps, softmax, matmul and causal
 /// flash_attention_v2 on fixed inputs and reads every result back.
 fn param_kernels(ctx: &WgpuContext, engine: &ComputeEngine) -> Vec<(&'static str, Vec<f32>)> {

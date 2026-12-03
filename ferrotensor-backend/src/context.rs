@@ -528,12 +528,13 @@ impl WgpuContext {
             return encoder;
         }
         let timer = self.timer.as_ref().filter(|t| t.times_any(dispatches));
-        if let Some(timer) = timer {
-            let passes = timer.encode(&self.device, encoder, dispatches, times);
+        // `None` when every timing slot is in flight: the dispatches then run
+        // untimed, as without a timer.
+        let timed = timer.and_then(|timer| timer.encode(&self.device, encoder, dispatches, times));
+        if let Some(passes) = timed {
             self.counters
                 .compute_passes
                 .fetch_add(passes, Ordering::Relaxed);
-            dispatches.clear();
         } else {
             self.counters.compute_passes.fetch_add(1, Ordering::Relaxed);
             let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor::default());
@@ -546,8 +547,8 @@ impl WgpuContext {
                 dispatch.encode(&mut pass);
             }
             drop(pass);
-            dispatches.clear();
         }
+        dispatches.clear();
         encoder
     }
 
@@ -831,6 +832,14 @@ impl WgpuContext {
                 timer.collect();
                 timer.totals()
             })
+    }
+
+    /// Dispatches that ran untimed because every timing slot was still in
+    /// flight (a timer makes at most 16 slots); 0 without
+    /// kernel timing. Their GPU time is missing from
+    /// [`kernel_times`](Self::kernel_times).
+    pub fn untimed_dispatches(&self) -> u64 {
+        self.timer.as_ref().map_or(0, KernelTimer::untimed)
     }
 
     /// The cooperative-matrix configurations this device can run; empty when
