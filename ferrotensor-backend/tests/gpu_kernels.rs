@@ -4236,6 +4236,98 @@ fn transposed_a_matmul_accumulates_into_out() {
     }
 }
 
+#[test]
+#[ignore = "needs a GPU; run with --ignored --test-threads=1"]
+fn transposed_a_matmul_matches_f64_at_lora_gradient_shapes() {
+    // The LoRA gradient products a^T @ b through `matmul_at_into`, as the
+    // autograd runs them, so this checks the kernel the router picks on this
+    // machine: [8, 576] and [576, 8] outputs at the K of a 229 and a 917
+    // token batch, odd K, and sizes off the 8-row and 32 or 64-column tiles.
+    // `a` is stored [K, M] and `b` [K, N], so both strides of the kernels
+    // are used. The reference is f64 on the same values; f32 summation noise
+    // is far below the tolerance, a wrong stride or a skipped epilogue is far
+    // above it.
+    let (_lock, g) = gpu();
+    let shapes = [
+        (8, 229, 576),
+        (8, 917, 576),
+        (576, 229, 8),
+        (576, 917, 8),
+        (8, 231, 576),
+        (576, 1, 8),
+        (7, 917, 577),
+        (577, 229, 7),
+        (63, 229, 65),
+    ];
+    let epilogues = [
+        Epilogue::STORE,
+        Epilogue::scaled(0.375),
+        Epilogue::ACCUMULATE,
+        Epilogue {
+            alpha: -0.5,
+            beta: 1.0,
+        },
+    ];
+    for (seed, (m, k, n)) in shapes.into_iter().enumerate() {
+        let seed = 9200 + 10 * seed as u64;
+        let a = rand_vec(k * m, seed);
+        // Multiples of 1/64 in [-1, 1] are exact in f16, so the f16 copy of
+        // `b` holds the same values as the f32 one.
+        let b: Vec<f32> = rand_vec(k * n, seed + 1)
+            .iter()
+            .map(|v| (v * 64.0).round() / 64.0)
+            .collect();
+        let init = rand_vec(m * n, seed + 2);
+        let a_up = upload(&a, &[k, m]);
+        let product = f64_matmul(&transpose(&a, k, m), &b, (m, k, n), false);
+        // Fixed per K: the sum of K products of a unit and a 1/64 grid value
+        // has an f32 error of about 1e-6 at K 917.
+        let (atol, rtol) = if k <= 256 { (1e-4, 1e-4) } else { (2e-4, 2e-4) };
+        // The first element, the last, and the first one past a 64-wide tile.
+        let past_tile = if n > 64 { 64 } else { 64 * n };
+        let probes = [0, past_tile, m * n - 1];
+        let weights = [
+            ("f32", upload(&b, &[k, n])),
+            ("f16", UnifiedTensor::from_f32_as_f16(&g.ctx, &b, &[k, n])),
+        ];
+        for (dtype, b_up) in &weights {
+            for ep in epilogues {
+                let label = format!("aT@b {dtype} {m}x{k}x{n} {ep:?}");
+                // An out of NaN shows that beta = 0 never reads it.
+                let start = if ep.beta == 0.0 {
+                    vec![f32::NAN; m * n]
+                } else {
+                    init.clone()
+                };
+                let out = upload(&start, &[m, n]);
+                g.engine.matmul_at_into(&g.ctx, &a_up, b_up, &out, ep);
+                let got = read(&out);
+                let want: Vec<f32> = product
+                    .iter()
+                    .zip(&init)
+                    .map(|(&p, &i)| {
+                        let mut v = f64::from(ep.alpha) * f64::from(p);
+                        if ep.beta != 0.0 {
+                            v += f64::from(ep.beta) * f64::from(i);
+                        }
+                        v as f32
+                    })
+                    .collect();
+                assert_close(&label, &got, &want, atol, rtol);
+                for i in probes {
+                    let tol = atol + rtol * want[i].abs();
+                    assert!(
+                        (got[i] - want[i]).abs() <= tol,
+                        "{label}: element {i} is {} but should be {}",
+                        got[i],
+                        want[i]
+                    );
+                }
+            }
+        }
+    }
+}
+
 /// The GPU embedding lookup and its gradient against the host: rows copied
 /// exactly, zeros for ids outside the table, and each table row's gradient
 /// summed in position order, so both match bit for bit. 300 x 70 spans many

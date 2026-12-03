@@ -172,6 +172,21 @@ fn thin_side(dtype: DType, m: u32, n: u32) -> Option<Thin> {
     (rows <= THIN_MAX_ROWS && cols.div_ceil(32) <= 65_535).then_some(thin)
 }
 
+/// The thin operand the thin kernel runs for this product, if any: that of
+/// [`thin_side`], except that `a^T @ b` goes to the tile kernel when
+/// `transposed_a_skips_thin` is set (the engine sets it on Metal).
+fn thin_route(
+    layout: Layout,
+    dtype: DType,
+    (m, n): (u32, u32),
+    transposed_a_skips_thin: bool,
+) -> Option<Thin> {
+    if transposed_a_skips_thin && matches!(layout, Layout::TransposedA) {
+        return None;
+    }
+    thin_side(dtype, m, n)
+}
+
 /// The thin kernel's first two param rows, `[rows, K, cols, mode]` then the
 /// strides `[t row, t k, out row, out col]` (see matmul_thin.wgsl); the
 /// third row carries the epilogue. With `b` thin
@@ -722,7 +737,7 @@ impl ComputeEngine {
             self.matvec(ctx, (k, n), [a, b, out], ep);
             return;
         }
-        if let Some(thin) = thin_side(b.dtype, m, n) {
+        if let Some(thin) = thin_route(layout, b.dtype, (m, n), self.transposed_a_skips_thin) {
             let kernel = match b.dtype {
                 DType::FP16 => &self.matmul_thin_h,
                 _ => &self.matmul_thin,
@@ -855,7 +870,7 @@ fn matmul_label(kernel: &Kernel, layout: Layout, m: u32, k: u32, n: u32) -> Kern
 
 #[cfg(test)]
 mod tests {
-    use super::{thin_params, thin_side, DType, Layout, Thin};
+    use super::{thin_params, thin_route, thin_side, DType, Layout, Thin};
 
     /// The thin kernel's indexing on the host: `out(r, c) = sum t(r, k) w(k, c)`
     /// through the params' strides and layout mode.
@@ -937,5 +952,32 @@ mod tests {
         assert_eq!(thin_side(DType::Q4, 3, 2048), None);
         // More 32-column blocks than one grid dimension holds.
         assert_eq!(thin_side(DType::FP32, 8, 65_535 * 32 + 1), None);
+    }
+
+    #[test]
+    fn transposed_a_skips_thin_only_when_the_flag_is_set() {
+        // The LoRA gradient shapes (m, k, n): a^T @ b with 8 output rows or columns.
+        for (m, n) in [(8, 576), (576, 8)] {
+            let thin = if m < n { Thin::A } else { Thin::B };
+            assert_eq!(
+                thin_route(Layout::TransposedA, DType::FP32, (m, n), false),
+                Some(thin)
+            );
+            assert_eq!(
+                thin_route(Layout::TransposedA, DType::FP32, (m, n), true),
+                None
+            );
+        }
+        // Plain and transposed-b products keep the thin kernel with the flag set.
+        for layout in [Layout::Plain, Layout::TransposedB] {
+            for (m, n) in [(8, 576), (576, 8)] {
+                for flag in [false, true] {
+                    assert_eq!(
+                        thin_route(layout, DType::FP32, (m, n), flag),
+                        thin_side(DType::FP32, m, n)
+                    );
+                }
+            }
+        }
     }
 }
