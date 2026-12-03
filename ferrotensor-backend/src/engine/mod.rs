@@ -450,6 +450,9 @@ pub struct ComputeEngine {
     split_target: u32,
     /// Whether `a^T @ b` products skip the thin kernel for the 64x64-tile kernel.
     transposed_a_skips_thin: bool,
+    /// Whether f16 and f32 products of 16 to 256 rows skip the small-M kernel
+    /// for the 64x64-tile kernel.
+    small_m_skips: bool,
     /// The decode matvec kernels, compiled the first time a variant runs.
     decode_matvec: decode_matvec::DecodeMatvec,
     /// The wide decode matvec kernels, compiled the first time a variant runs;
@@ -613,6 +616,12 @@ impl ComputeEngine {
             // took 1.26 s with the thin kernel for the gradient products and
             // 1.03 s with the tile kernel (3 December 2026).
             transposed_a_skips_thin: ctx.adapter.get_info().backend == wgpu::Backend::Metal,
+            // On an Apple M2 the small-M kernel ran the LM-head product of a
+            // SmolLM2-135M LoRA step (168 rows, K 576, N 49,152) at about 77
+            // GFLOP/s, 123 ms, where the tile kernel runs the base projections
+            // at about 650 GFLOP/s; at batch 2 every projection took it, about
+            // 6 ms a call (3 December 2026).
+            small_m_skips: ctx.adapter.get_info().backend == wgpu::Backend::Metal,
             decode_matvec: decode_matvec::DecodeMatvec::new(ctx),
             decode_wide: decode_matvec_wide::DecodeWide::default(),
             decode_mode: decode_matvec_wide::DecodeMode::from_env(),

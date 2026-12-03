@@ -871,7 +871,11 @@ fn matmul_routes_few_rows_against_wide_weights_to_small_m() {
         ty: 8,
         bk,
     };
-    let want = if bytes >= 36 * 1024 {
+    // On Metal the router leaves f16 and f32 products to the tile kernels.
+    let metal = g.ctx.adapter.get_info().backend == wgpu::Backend::Metal;
+    let want = if metal {
+        None
+    } else if bytes >= 36 * 1024 {
         Some(tile(32))
     } else if bytes >= 20 * 1024 {
         Some(tile(16))
@@ -887,7 +891,7 @@ fn matmul_routes_few_rows_against_wide_weights_to_small_m() {
     // 160 rows: two row blocks of 80, with K steps of 16 in 22.5 KiB.
     assert_eq!(
         route((160, 256, 300), true, DType::FP16).map(SmallMTile::bm),
-        (bytes >= 23_040 && !coop).then_some(80),
+        (bytes >= 23_040 && !coop && !metal).then_some(80),
         "{bytes} B"
     );
     // Too narrow, too shallow, too few or too many rows: the previous kernels.
@@ -1075,6 +1079,56 @@ fn small_m_matmul_matches_f64_at_smollm2_shapes() {
                     }
                 }
             }
+        }
+    }
+}
+
+#[test]
+#[ignore = "needs a GPU; run with --ignored --test-threads=1"]
+fn matmul_auto_matches_f64_at_few_rows_against_wide_f16_weights() {
+    // The router's own choice for products of 16 to 256 rows (the small-M
+    // kernel, or the tile kernels on Metal): the LM-head shape of a batch of
+    // 8 with a narrower N, as `a @ b^T`, and a projection as `a @ b`. The
+    // reference is f64 on the f16-rounded weight; the tolerance is that of
+    // the small-M test above.
+    let (_lock, g) = gpu();
+    for (seed, (m, k, n, transposed_b)) in [(168, 576, 4096, true), (200, 576, 1536, false)]
+        .into_iter()
+        .enumerate()
+    {
+        let seed = 9300 + 10 * seed as u64;
+        let a = rand_vec(m * k, seed);
+        let w: Vec<f32> = rand_vec(k * n, seed + 1).iter().map(|v| v * 0.1).collect();
+        let shape = if transposed_b { [n, k] } else { [k, n] };
+        let b = UnifiedTensor::from_f32_as_f16(&g.ctx, &w, &shape);
+        let want = f64_matmul(&a, &f16_round(&w), (m, k, n), transposed_b);
+        let out = zeros(&[m, n]);
+        let launch = g
+            .engine
+            .matmul_with_path(
+                &g.ctx,
+                transposed_b,
+                &upload(&a, &[m, k]),
+                &b,
+                &out,
+                MatmulPath::Auto,
+            )
+            .unwrap();
+        // With the cooperative-matrix kernel routed, `a` is read as f16.
+        let want = if g.engine.coop_matmul_active() && launch.is_none() {
+            f64_matmul(&f16_round(&a), &f16_round(&w), (m, k, n), transposed_b)
+        } else {
+            want
+        };
+        assert_close(
+            &format!("auto f16 {m}x{k}x{n} bT {transposed_b} -> {launch:?}"),
+            &read(&out),
+            &want,
+            1e-3,
+            1e-4,
+        );
+        if g.ctx.adapter.get_info().backend == wgpu::Backend::Metal {
+            assert!(launch.is_none(), "{m}x{k}x{n} ran on the small-M kernel");
         }
     }
 }
