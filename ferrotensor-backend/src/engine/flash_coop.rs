@@ -15,7 +15,7 @@
 //! size. A call may also rotate Q and K inside the kernels (RoPE) and get the
 //! gradients of the un-rotated tensors back.
 
-use super::coop::immediate_source;
+use super::coop::{immediate_source, Frag};
 use super::{attention::AttentionOptions, Arg, ComputeEngine, Kernel, Params};
 use crate::RopeFreqs;
 use crate::{UnifiedTensor, WgpuContext};
@@ -76,6 +76,12 @@ pub(super) fn source(rows: u32) -> String {
         .replace("@TA@", &(rows * 72).to_string())
         .replace("@SS@", &(rows * 68).to_string())
         .replace("@NC@", &(rows / 2).to_string())
+}
+
+/// The WGSL of the three entry points for 8x8 fragments (Apple GPUs): one
+/// file, 32 rows per workgroup, so its tags are not used.
+pub(super) fn source8() -> String {
+    include_str!("../shaders/flash_coop8.wgsl").to_string()
 }
 
 /// Whether `value` of [`FLASH_COOP_ENV`] turns the kernels on, given whether
@@ -179,6 +185,8 @@ struct RopeTable {
 /// The kernels, compiled the first time a call runs on them, and the switch
 /// that routes calls to them.
 pub(super) struct FlashCoop {
+    /// The hardware fragment: [`Frag::Eight`] runs the 8x8 file at 32 rows.
+    frag: Frag,
     /// Kernels for 64 rows, then for 32.
     kernels: [Kernels; 2],
     enabled: AtomicBool,
@@ -194,11 +202,12 @@ pub(super) struct FlashCoop {
 }
 
 impl FlashCoop {
-    /// The switch for a device that has cooperative matrices.
-    pub(super) fn new() -> Self {
+    /// The switch for a device that has cooperative matrices of `frag`.
+    pub(super) fn new(frag: Frag) -> Self {
         let value = std::env::var(FLASH_COOP_ENV).ok();
         let rows = std::env::var(FLASH_ROWS_ENV).ok();
         Self {
+            frag,
             kernels: [Kernels::new(), Kernels::new()],
             // The engine builds this only on a device the policy let have
             // cooperative matrices, so the kernels are on unless the variable says no.
@@ -213,6 +222,9 @@ impl FlashCoop {
 
     /// The rows per workgroup this call runs with.
     fn rows(&self, shape: Shape) -> u32 {
+        if self.frag == Frag::Eight {
+            return NARROW;
+        }
         rows_for(self.rows.load(Relaxed), shape)
     }
 
@@ -221,7 +233,10 @@ impl FlashCoop {
         self.kernels[usize::from(rows == NARROW)]
             .module
             .get_or_init(|| {
-                let mut src = source(rows);
+                let mut src = match self.frag {
+                    Frag::Eight => source8(),
+                    Frag::Sixteen => source(rows),
+                };
                 if ctx.uses_immediates() {
                     src = immediate_source(&src);
                 }
@@ -341,6 +356,17 @@ impl ComputeEngine {
     #[must_use]
     pub fn flash_coop_available(&self) -> bool {
         self.coop.as_ref().is_some_and(|c| c.flash.is_some())
+    }
+
+    /// The side of the hardware matrix the attention kernels use (16 or 8),
+    /// or 0 on a device without them.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn flash_coop_fragment(&self) -> u32 {
+        self.coop
+            .as_ref()
+            .and_then(|c| c.flash.as_ref())
+            .map_or(0, |f| if f.frag == Frag::Eight { 8 } else { 16 })
     }
 
     /// Whether attention calls that fit the kernels run on cooperative
@@ -547,7 +573,9 @@ impl ComputeEngine {
 #[cfg(test)]
 #[allow(clippy::panic, clippy::needless_range_loop)]
 mod tests {
-    use super::{enabled_by, immediate_source, rope_table, rows_for, rows_from_env, source, Shape};
+    use super::{
+        enabled_by, immediate_source, rope_table, rows_for, rows_from_env, source, source8, Shape,
+    };
 
     fn capabilities() -> naga::valid::Capabilities {
         naga::valid::Capabilities::COOPERATIVE_MATRIX
@@ -675,6 +703,98 @@ mod tests {
                 );
             }
         }
+    }
+
+    fn validated8(src: &str) -> (naga::Module, naga::valid::ModuleInfo) {
+        let module = match naga::front::wgsl::parse_str(src) {
+            Ok(m) => m,
+            Err(e) => panic!("WGSL parse error (8x8):\n{}", e.emit_to_string(src)),
+        };
+        let mut validator =
+            naga::valid::Validator::new(naga::valid::ValidationFlags::all(), capabilities());
+        match validator.validate(&module) {
+            Ok(info) => (module, info),
+            Err(e) => panic!("WGSL validation error (8x8):\n{}", e.emit_to_string(src)),
+        }
+    }
+
+    #[test]
+    fn the_8x8_kernels_validate_with_the_three_entry_points() {
+        let src = source8();
+        assert!(!src.contains("coop_mat16x16"));
+        assert!(src.contains("coop_mat8x8<f16, A>") && src.contains("coop_mat8x8<f32, C>"));
+        let (module, _) = validated8(&src);
+        let entries: Vec<&str> = module
+            .entry_points
+            .iter()
+            .map(|e| e.name.as_str())
+            .collect();
+        assert_eq!(
+            entries,
+            ["flash_coop_fwd", "flash_coop_bwd_dq", "flash_coop_bwd_dkdv"]
+        );
+    }
+
+    #[test]
+    fn the_8x8_kernels_validate_with_immediates() {
+        let src = immediate_source(&source8());
+        assert!(!src.contains("var<uniform>"));
+        let module = match naga::front::wgsl::parse_str(&src) {
+            Ok(m) => m,
+            Err(e) => panic!("WGSL parse error (8x8):\n{}", e.emit_to_string(&src)),
+        };
+        assert_eq!(
+            naga::valid::ImmediateSlots::size_for_module(&module),
+            crate::engine::IMMEDIATE_BYTES
+        );
+        let mut validator = naga::valid::Validator::new(
+            naga::valid::ValidationFlags::all(),
+            capabilities() | naga::valid::Capabilities::IMMEDIATES,
+        );
+        if let Err(e) = validator.validate(&module) {
+            panic!("WGSL validation error (8x8):\n{}", e.emit_to_string(&src));
+        }
+    }
+
+    /// The 8x8 kernels run on Metal, whose threadgroup memory is 32,768
+    /// bytes: the arrays of the module add up to no more than that.
+    #[test]
+    fn the_8x8_workgroup_memory_fits_metal() {
+        let src = source8();
+        let (module, _) = validated8(&src);
+        let bytes: u32 = module
+            .global_variables
+            .iter()
+            .filter(|(_, v)| v.space == naga::AddressSpace::WorkGroup)
+            .map(|(_, v)| module.types[v.ty].inner.size(module.to_ctx()))
+            .sum();
+        assert!(bytes <= 32_768, "{bytes} bytes of workgroup memory");
+        // The tiles are f16 with row stride 72 and the exchange tile f32 with 68.
+        assert_eq!(bytes, 23_552);
+    }
+
+    /// naga's Metal writer turns the 8x8 fragments into simdgroup matrices.
+    /// Only on macOS, where wgpu's Metal back end enables `naga/msl-out`.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn the_8x8_kernels_become_simdgroup_matrix_code_on_metal() {
+        let src = source8();
+        let (module, info) = validated8(&src);
+        let options = naga::back::msl::Options {
+            lang_version: (2, 3),
+            ..Default::default()
+        };
+        let (msl, _) = naga::back::msl::write_string(
+            &module,
+            &info,
+            &options,
+            &naga::back::msl::PipelineOptions::default(),
+        )
+        .unwrap_or_else(|e| panic!("MSL error: {e}"));
+        assert!(msl.contains("simdgroup_half8x8"));
+        assert!(msl.contains("simdgroup_float8x8"));
+        assert!(msl.contains("simdgroup_multiply_accumulate"));
+        assert!(msl.contains("simdgroup_load") && msl.contains("simdgroup_store"));
     }
 
     /// The workgroup arrays of every entry point fit the smallest limit the

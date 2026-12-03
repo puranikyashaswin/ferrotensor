@@ -20,17 +20,27 @@
 //! `A` matrices folded in as columns), gate and up, the down projection that
 //! reads `silu(gate) * up` and adds its residual, the backward `[dQ | dK |
 //! dV | dU] @ W^T` over four sources, and the down projection's backward.
+//!
+//! `--attention` times instead the flash attention of one SmolLM2-135M layer
+//! at batch 8 and 120 tokens (9 query heads, 3 KV heads, head size 64, RoPE
+//! with base 100,000, causal, saved statistics), forward and backward, on the
+//! scalar kernels and on the cooperative-matrix ones: the median over
+//! `--calls` single runs (default 20 here; pass 50), `gpu_ms` the GPU time of
+//! every kernel of the call and `flash_ms` that of the kernels named flash.
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use ferrotensor_backend::{
-    wgpu, ComputeEngine, Epilogue, FusedA, FusedOut, FusedSpec, KernelTiming, UnifiedTensor,
-    WgpuContext,
+    wgpu, AttentionOptions, ComputeEngine, Epilogue, FusedA, FusedOut, FusedSpec, KernelTiming,
+    UnifiedTensor, WgpuContext,
 };
 use std::time::Instant;
 
 struct Options {
     quick: bool,
+    attention: bool,
+    /// With `--attention`, only this pass ("forward" or "backward").
+    pass: Option<String>,
     calls: usize,
     reps: usize,
 }
@@ -38,6 +48,8 @@ struct Options {
 fn options() -> Options {
     let mut o = Options {
         quick: false,
+        attention: false,
+        pass: None,
         calls: 20,
         reps: 5,
     };
@@ -45,6 +57,8 @@ fn options() -> Options {
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--quick" => o.quick = true,
+            "--attention" => o.attention = true,
+            "--pass" => o.pass = args.next(),
             "--calls" | "--reps" => {
                 let v: usize = args
                     .next()
@@ -404,6 +418,95 @@ impl Bench<'_> {
     }
 }
 
+/// Times one attention call per run, `calls` runs, and prints the medians.
+fn attention_case(ctx: &WgpuContext, engine: &ComputeEngine, calls: usize, only: Option<&str>) {
+    let (b, t, h, hkv, d) = (8usize, 120usize, 9usize, 3usize, 64usize);
+    let q = UnifiedTensor::new(ctx, &values(b * t * h * d, 1), &[b, t, h, d]);
+    let k = UnifiedTensor::new(ctx, &values(b * t * hkv * d, 2), &[b, t, hkv, d]);
+    let v = UnifiedTensor::new(ctx, &values(b * t * hkv * d, 3), &[b, t, hkv, d]);
+    let dout = UnifiedTensor::new(ctx, &values(b * t * h * d, 4), &[b, t, h, d]);
+    let out = UnifiedTensor::zeros(ctx, &[b, t, h, d]);
+    let stats = UnifiedTensor::zeros(ctx, &[b, h, t, 2]);
+    let (gq, gk, gv) = (
+        UnifiedTensor::zeros(ctx, &[b, t, h, d]),
+        UnifiedTensor::zeros(ctx, &[b, t, hkv, d]),
+        UnifiedTensor::zeros(ctx, &[b, t, hkv, d]),
+    );
+    let opts = AttentionOptions {
+        causal: true,
+        ..AttentionOptions::default()
+    };
+    let rope = (100_000.0_f32, 0u32, None);
+    let forward = || {
+        engine.flash_attention_v2_rope_with_stats(ctx, &q, &k, &v, &out, Some(&stats), &opts, rope);
+    };
+    let backward = || {
+        engine.flash_attention_v2_rope_backward_with_stats(
+            ctx,
+            &q,
+            &k,
+            &v,
+            &out,
+            &dout,
+            [&gq, &gk, &gv],
+            &stats,
+            &opts,
+            rope,
+        );
+    };
+    for (variant, on) in [("scalar", false), ("coop", true)] {
+        if on && !engine.flash_coop_available() {
+            continue;
+        }
+        engine.set_flash_coop(on);
+        for (name, run) in [
+            ("forward", &forward as &dyn Fn()),
+            ("backward", &backward as &dyn Fn()),
+        ] {
+            if only.is_some_and(|p| p != name) {
+                continue;
+            }
+            // The backward pass reads what the forward pass saved.
+            forward();
+            ctx.synchronize();
+            run();
+            ctx.synchronize();
+            let routed = engine.flash_coop_runs();
+            let (mut total, mut flash, mut last) = (Vec::new(), Vec::new(), String::new());
+            for _ in 0..calls {
+                let before = ctx.kernel_times();
+                run();
+                ctx.synchronize();
+                let times = ctx.kernel_times().since(&before);
+                total.push(times.total().as_secs_f64() * 1e3);
+                flash.push(
+                    times
+                        .by_gpu_time()
+                        .iter()
+                        .filter(|(n, _)| n.contains("flash"))
+                        .map(|(_, t)| t.gpu_time.as_secs_f64() * 1e3)
+                        .sum(),
+                );
+                last = times
+                    .by_gpu_time()
+                    .iter()
+                    .map(|(n, t)| format!("{n}={:.3}", t.gpu_time.as_secs_f64() * 1e3))
+                    .collect::<Vec<_>>()
+                    .join(",");
+            }
+            let ran = engine.flash_coop_runs();
+            println!(
+                "{{\"case\":\"attention b8 t120 h9/3 d64 rope causal stats\",\"pass\":\"{name}\",\
+                 \"variant\":\"{variant}\",\"gpu_ms\":{:.4},\"flash_ms\":{:.4},\"coop_calls\":{},\
+                 \"kernels\":\"{last}\"}}",
+                median(total),
+                median(flash),
+                (ran.0 + ran.1) - (routed.0 + routed.1)
+            );
+        }
+    }
+}
+
 fn main() {
     env_logger::init();
     let o = options();
@@ -419,6 +522,15 @@ fn main() {
         ctx.adapter_info(),
         ctx.kernel_timing_mode().map_or("off", |m| m.name())
     );
+    if o.attention {
+        attention_case(
+            &ctx,
+            &engine,
+            if o.calls == 20 { 50 } else { o.calls },
+            o.pass.as_deref(),
+        );
+        return;
+    }
     if !engine.coop_matmul_available() {
         eprintln!(
             "fused_bench: this device has no f16 cooperative matrices (or it is not Vulkan NVIDIA \
