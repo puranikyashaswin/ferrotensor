@@ -213,8 +213,7 @@ fn ub_grouped_matches_cpu() {
             })
             .collect();
         g.engine.lora_ub_grouped(&g.ctx, &u, &projs).unwrap();
-        for p in 0..c.ns.len() {
-            let n = c.ns[p];
+        for (p, (&n, y_p)) in c.ns.iter().zip(&y).enumerate() {
             let mut want = d.y[p].clone();
             for i in 0..m {
                 for col in 0..n {
@@ -228,7 +227,7 @@ fn ub_grouped_matches_cpu() {
             }
             assert_close(
                 &format!("ub {} projection {p}", c.name()),
-                &read(&y[p]),
+                &read(y_p),
                 &want,
                 1e-5,
                 1e-5,

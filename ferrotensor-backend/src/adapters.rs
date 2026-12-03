@@ -165,21 +165,28 @@ impl CoopDefault {
 /// Whether an adapter is one the cooperative kernels were measured on and
 /// may run by default: Vulkan on an NVIDIA GPU (PCI vendor 0x10de) whose
 /// subgroups all have 32 threads and that offers 16x16x16 f16 fragments
-/// accumulated in f32. Metal, DX12, software rasterisers and other vendors
-/// are never in it.
+/// accumulated in f32, or Metal on an Apple GPU (its name starts with
+/// "Apple") that offers 8x8x8 f16 fragments accumulated in f32. wgpu-hal
+/// reports a Metal subgroup size of 4 to 64, so the Apple name stands for the
+/// 32-wide simdgroups the kernels need. DX12, software rasterisers, other
+/// vendors and Macs with an AMD or Intel GPU are never in it.
 #[must_use]
 pub fn coop_default_allowed(
     backend: wgpu::Backend,
-    vendor: u32,
+    (vendor, name): (u32, &str),
     subgroup_sizes: (u32, u32),
     configs: &[CoopMatrixConfig],
 ) -> bool {
-    backend == wgpu::Backend::Vulkan
-        && vendor == 0x10de
-        && subgroup_sizes == (32, 32)
-        && configs
-            .iter()
-            .any(|c| (c.m, c.n, c.k) == (16, 16, 16) && c.ab_type == "f16" && c.cr_type == "f32")
+    let has = |size: u32| {
+        configs.iter().any(|c| {
+            (c.m, c.n, c.k) == (size, size, size) && c.ab_type == "f16" && c.cr_type == "f32"
+        })
+    };
+    match backend {
+        wgpu::Backend::Vulkan => vendor == 0x10de && subgroup_sizes == (32, 32) && has(16),
+        wgpu::Backend::Metal => name.starts_with("Apple") && has(8),
+        _ => false,
+    }
 }
 
 /// Whether the device for `adapter` is asked for the cooperative-matrix
@@ -194,7 +201,7 @@ pub(crate) fn coop_requested(adapter: &wgpu::Adapter) -> bool {
             let info = adapter.get_info();
             coop_default_allowed(
                 info.backend,
-                info.vendor,
+                (info.vendor, &info.name),
                 (info.subgroup_min_size, info.subgroup_max_size),
                 &cooperative_matrix_configs(adapter),
             )
@@ -248,9 +255,13 @@ fn enable_experimental_features() -> wgpu::ExperimentalFeatures {
     // cooperative-matrix feature, and wgpu warns that its implementation may
     // have undefined behaviour. Ferrotensor does dispatch cooperative-matrix
     // shaders then, so this call is reached only when the feature is
-    // requested: with `FERROTENSOR_EXPERIMENTAL=1`, or with it unset on a
-    // Vulkan NVIDIA adapter that passes `coop_default_allowed`. Both
-    // cases rest on parity tests against the scalar kernels on an NVIDIA A10G;
+    // requested: with `FERROTENSOR_EXPERIMENTAL=1` (on Metal only on an Apple
+    // GPU, where the kernels use naga's `coop_mat8x8` lowering to
+    // `simdgroup_multiply_accumulate`, which the first-use check and the
+    // parity tests exercise), or with it unset on a Vulkan NVIDIA or Metal
+    // Apple adapter that passes `coop_default_allowed`. Both cases rest on
+    // parity tests against the scalar kernels, on an NVIDIA A10G and an Apple
+    // M2;
     // the first use on a driver is checked against the scalar kernels (a
     // failure keeps the feature off from then on), and
     // `FERROTENSOR_EXPERIMENTAL=0` never reaches this call.
@@ -550,14 +561,14 @@ mod tests {
     }
 
     #[test]
-    fn only_vulkan_nvidia_with_the_f16_shape_and_32_thread_subgroups_is_on_by_default() {
+    fn only_vulkan_nvidia_and_metal_apple_with_the_f16_shape_are_on_by_default() {
         use wgpu::Backend::{Dx12, Metal, Vulkan};
         let good = [
             config(8, 8, 8, "f32", "f32"),
             config(16, 16, 16, "f16", "f32"),
         ];
         let allowed = |backend, vendor, sizes, configs: &[CoopMatrixConfig]| {
-            coop_default_allowed(backend, vendor, sizes, configs)
+            coop_default_allowed(backend, (vendor, "NVIDIA A10G"), sizes, configs)
         };
         assert!(allowed(Vulkan, 0x10de, (32, 32), &good));
         // Each of the four conditions alone turns it off.
@@ -576,6 +587,33 @@ mod tests {
         ] {
             assert!(!allowed(Vulkan, 0x10de, (32, 32), &[bad]));
         }
+    }
+
+    #[test]
+    fn metal_on_an_apple_gpu_with_the_8x8_f16_shape_is_on_by_default() {
+        use wgpu::Backend::{Dx12, Metal, Vulkan};
+        let m2 = [config(8, 8, 8, "f32", "f32"), config(8, 8, 8, "f16", "f32")];
+        // wgpu-hal reports Metal subgroups as 4 to 64 and no PCI vendor.
+        let allowed = |backend, name, configs: &[CoopMatrixConfig]| {
+            coop_default_allowed(backend, (0, name), (4, 64), configs)
+        };
+        assert!(allowed(Metal, "Apple M2", &m2));
+        assert!(allowed(Metal, "Apple M1 Pro", &m2));
+        assert!(!allowed(Metal, "AMD Radeon Pro 5500M", &m2), "AMD Mac");
+        assert!(!allowed(Metal, "Intel(R) Iris(TM) Plus", &m2), "Intel Mac");
+        assert!(!allowed(Metal, "Apple M2", &[]), "no shapes");
+        for bad in [
+            config(8, 8, 8, "f32", "f32"),
+            config(8, 8, 8, "f16", "f16"),
+            config(16, 16, 16, "f16", "f32"),
+        ] {
+            assert!(!allowed(Metal, "Apple M2", &[bad]), "{bad:?}");
+        }
+        assert!(
+            !allowed(Vulkan, "Apple M2", &m2),
+            "8x8 only counts on Metal"
+        );
+        assert!(!allowed(Dx12, "Apple M2", &m2));
     }
 
     #[test]

@@ -2,12 +2,73 @@
 //! order of loads, multiplies and barriers around them.
 
 use super::loader::{load_step, LoaderKind};
-use super::CoopKey;
+use super::{CoopKey, Frag};
 
 /// The 16x16 fragments of one K substep `kk` from the staged tiles `sa` and
 /// `sb`: loads of `a` and `b`, then every multiply-add of the subgroup's
 /// block.
-fn fragment_step(key: CoopKey, kk: u32, (sa, sb): (&str, &str)) -> String {
+fn fragment_step(key: CoopKey, frag: Frag, kk: u32, bufs: (&str, &str)) -> String {
+    match frag {
+        Frag::Sixteen => fragment_step16(key, kk, bufs),
+        Frag::Eight => (0..2)
+            .map(|dk| fragment_step8(key, kk * 2 + dk, bufs))
+            .collect(),
+    }
+}
+
+/// One 16-wide K substep as two substeps of 8 on 8x8 hardware fragments. Each
+/// logical 16x16 accumulator `(i, j)` is four, `acc{i}_{j}_{2 * di + dj}`,
+/// where `(di, dj)` is the 8x8 quarter of the 16x16 block. `k8` counts 8-wide
+/// substeps.
+fn fragment_step8(key: CoopKey, k8: u32, (sa, sb): (&str, &str)) -> String {
+    let (ti, tj) = (key.tile.wm / 16, key.tile.wn / 16);
+    let mut s = String::from("    {\n");
+    for i in 0..ti {
+        for di in 0..2 {
+            s.push_str(&format!(
+                "      let fa{i}_{di} = coopLoadT<coop_mat8x8<f16, A>>(&{sa}[(wr + {}u) * AP + {}u], AP);\n",
+                i * 16 + di * 8,
+                k8 * 8
+            ));
+        }
+    }
+    for j in 0..tj {
+        for dj in 0..2 {
+            let line = if key.transposed_b {
+                format!(
+                    "      let fb{j}_{dj} = coopLoad<coop_mat8x8<f16, B>>(&{sb}[(wc + {}u) * AP + {}u], AP);",
+                    j * 16 + dj * 8,
+                    k8 * 8
+                )
+            } else {
+                format!(
+                    "      let fb{j}_{dj} = coopLoadT<coop_mat8x8<f16, B>>(&{sb}[{}u * BP + wc + {}u], BP);",
+                    k8 * 8,
+                    j * 16 + dj * 8
+                )
+            };
+            s.push_str(&line);
+            s.push('\n');
+        }
+    }
+    for i in 0..ti {
+        for j in 0..tj {
+            for di in 0..2 {
+                for dj in 0..2 {
+                    let q = 2 * di + dj;
+                    s.push_str(&format!(
+                        "      acc{i}_{j}_{q} = coopMultiplyAdd(fa{i}_{di}, fb{j}_{dj}, acc{i}_{j}_{q});\n"
+                    ));
+                }
+            }
+        }
+    }
+    s.push_str("    }\n");
+    s
+}
+
+/// The 16x16 form of [`fragment_step`].
+fn fragment_step16(key: CoopKey, kk: u32, (sa, sb): (&str, &str)) -> String {
     let (ti, tj) = (key.tile.wm / 16, key.tile.wn / 16);
     let mut s = String::from("    {\n");
     for i in 0..ti {
@@ -48,9 +109,9 @@ fn fragment_step(key: CoopKey, kk: u32, (sa, sb): (&str, &str)) -> String {
 }
 
 /// The multiplies of one K step from the staging pair `bufs`.
-fn compute_step(key: CoopKey, bufs: (&str, &str)) -> String {
+fn compute_step(key: CoopKey, frag: Frag, bufs: (&str, &str)) -> String {
     (0..key.tile.bk / 16)
-        .map(|kk| fragment_step(key, kk, bufs))
+        .map(|kk| fragment_step(key, frag, kk, bufs))
         .collect()
 }
 
@@ -60,16 +121,16 @@ fn compute_step(key: CoopKey, bufs: (&str, &str)) -> String {
 /// barrier per step separates a pair's reads from its next writes. A tile
 /// with `prefetch` (and the plain loader, the only one that has a register
 /// form) runs [`pipelined_loop`] instead.
-pub(super) fn main_loop(key: CoopKey) -> String {
+pub(super) fn main_loop(key: CoopKey, frag: Frag) -> String {
     if key.tile.prefetch && key.loader == LoaderKind::Plain {
-        return pipelined_loop(key);
+        return pipelined_loop(key, frag);
     }
     let p0 = ("sa0", "sb0");
     if !key.tile.double {
         return format!(
             "  for (var t = 0u; t < steps; t++) {{\n{}    workgroupBarrier();\n{}    workgroupBarrier();\n  }}\n",
             load_step(key, "kb + t * BK", p0),
-            compute_step(key, p0)
+            compute_step(key, frag, p0)
         );
     }
     let p1 = ("sa1", "sb1");
@@ -94,9 +155,9 @@ pub(super) fn main_loop(key: CoopKey) -> String {
 ",
         first = load_step(key, "kb", p0),
         load1 = load_step(key, "kb + (2u * p + 1u) * BK", p1),
-        mul0 = compute_step(key, p0),
+        mul0 = compute_step(key, frag, p0),
         load0 = load_step(key, "kb + (2u * p + 2u) * BK", p0),
-        mul1 = compute_step(key, p1),
+        mul1 = compute_step(key, frag, p1),
     )
 }
 
@@ -341,7 +402,7 @@ fn prefetch_store(key: CoopKey, k0: &str, (sa, sb): (&str, &str)) -> String {
 /// plain double-buffered loop the buffers alternate over whole pairs of steps
 /// and an odd last step follows the loop; only loads and stores sit under the
 /// per-step `if`s, and they do not wait for anything.
-fn pipelined_loop(key: CoopKey) -> String {
+fn pipelined_loop(key: CoopKey, frag: Frag) -> String {
     let p0 = ("sa0", "sb0");
     let decls = prefetch_decls(key);
     let first = format!(
@@ -360,7 +421,7 @@ fn pipelined_loop(key: CoopKey) -> String {
   }}
 ",
             load = prefetch_load(key, next),
-            mul = compute_step(key, p0),
+            mul = compute_step(key, frag, p0),
             store = prefetch_store(key, next, p0),
         );
     }
@@ -380,10 +441,10 @@ fn pipelined_loop(key: CoopKey) -> String {
   }}
 ",
         load1 = prefetch_load(key, odd_next),
-        mul0 = compute_step(key, p0),
+        mul0 = compute_step(key, frag, p0),
         store1 = prefetch_store(key, odd_next, p1),
         load0 = prefetch_load(key, even_next),
-        mul1 = compute_step(key, p1),
+        mul1 = compute_step(key, frag, p1),
         store0 = prefetch_store(key, even_next, p0),
     )
 }

@@ -26,6 +26,18 @@ const SMALL_M_TILES: [CoopTile; 2] = [
     CoopTile::T64X64_W16X32_K32_DB,
 ];
 
+/// Tiles the router tries on Metal, in order, for a product of any row count:
+/// the first whose grid reaches the target runs, else the last one runs with
+/// K split. The order is that of a spike run on an Apple M2 (8x8
+/// fragments, 952 x 576 x 1536 and 952 x 1536 x 576, both layouts): the 64x64
+/// tile ran at 1.77 to 1.96 TFLOP/s, the 64x32 tile at 1.70 to 1.76 and the
+/// 32x32 tile at 1.64 to 1.73. None needs more than 14 KiB of workgroup memory.
+pub(super) const METAL_TILES: [CoopTile; 3] = [
+    CoopTile::T64X64_W32X32_K32,
+    CoopTile::T64X32_W32X16_K32,
+    CoopTile::T32X32_W16X16_K32,
+];
+
 /// A product `matmul-tune` timed on an A10G and the fastest configuration it
 /// found.
 struct Tuned {
@@ -628,7 +640,7 @@ pub(super) fn plan(
     } else {
         &SMALL_M_TILES
     };
-    plan_with(dims, transposed_b, target, small, fits)
+    plan_with(dims, transposed_b, target, (&LARGE_M_TILES, small), fits)
 }
 
 /// Weight elements (`k * n`) from which a fused product of up to 256 rows
@@ -655,15 +667,33 @@ pub(super) fn plan_fused(
     } else {
         &SMALL_M_TILES
     };
-    plan_with(dims, transposed_b, target, small, fits)
+    plan_with(dims, transposed_b, target, (&LARGE_M_TILES, small), fits)
 }
 
-/// [`plan`] with `small` as the tile list of products of up to 256 rows.
+/// The configuration a product runs with on Metal: [`METAL_TILES`] for every
+/// row count, and none of the A10G's [`TUNED`] rows.
+pub(super) fn plan_metal(
+    dims: (u32, u32, u32),
+    transposed_b: bool,
+    target: u32,
+    fits: impl Fn(CoopTile) -> bool,
+) -> Option<CoopConfig> {
+    plan_with(
+        dims,
+        transposed_b,
+        (target, false),
+        (&METAL_TILES, &METAL_TILES),
+        fits,
+    )
+}
+
+/// [`plan`] with `small` as the tile list of products of up to 256 rows and
+/// `large` as that of the others.
 fn plan_with(
     (m, k, n): (u32, u32, u32),
     transposed_b: bool,
     (target, use_tuned): (u32, bool),
-    small: &[CoopTile],
+    (large, small): (&[CoopTile], &[CoopTile]),
     fits: impl Fn(CoopTile) -> bool,
 ) -> Option<CoopConfig> {
     let measured = tuned(m, transposed_b, k, n)
@@ -671,7 +701,7 @@ fn plan_with(
     if measured.is_some() {
         return measured;
     }
-    let list: &[CoopTile] = if m > 256 { &LARGE_M_TILES } else { small };
+    let list: &[CoopTile] = if m > 256 { large } else { small };
     let usable = |tile: &CoopTile| fits(*tile) && grid_fits(*tile, m, n, 1);
     let mut tiles: Vec<CoopTile> = list.iter().copied().filter(usable).collect();
     if tiles.is_empty() {
@@ -704,9 +734,50 @@ pub(super) fn split_to_fill(tile: CoopTile, (m, k, n): (u32, u32, u32), target: 
 #[allow(clippy::expect_used)]
 mod tests {
     use super::{
-        bucket_of, plan, plan_fused, split_k, CoopTile, LARGE_M_TILES, SMALL_M_TILES, STEP_TILES,
-        TUNED,
+        bucket_of, plan, plan_fused, plan_metal, split_k, CoopTile, LARGE_M_TILES, METAL_TILES,
+        SMALL_M_TILES, STEP_TILES, TUNED,
     };
+
+    #[test]
+    fn metal_plan_takes_the_first_tile_that_reaches_the_target_at_any_row_count() {
+        let all = |_: CoopTile| true;
+        let got = |dims, target, fits: &dyn Fn(CoopTile) -> bool| {
+            plan_metal(dims, true, target, fits).map(|c| (c.tile, c.split))
+        };
+        // The target of an Apple GPU is 48 workgroups. 952 x 576 x 1536 has
+        // 15 x 24 tiles of 64x64, and 168 x 576 x 4096 has 3 x 64.
+        assert_eq!(
+            got((952, 576, 1536), 48, &all),
+            Some((CoopTile::T64X64_W32X32_K32, 1))
+        );
+        assert_eq!(
+            got((168, 576, 4096), 48, &all),
+            Some((CoopTile::T64X64_W32X32_K32, 1))
+        );
+        // 128 x 576 x 576 has 2 x 9 tiles of 64x64 and 2 x 18 of 64x32, below
+        // the target; the 32x32 tile has 4 x 18 = 72, so it runs whole.
+        assert_eq!(
+            got((128, 576, 576), 48, &all),
+            Some((CoopTile::T32X32_W16X16_K32, 1))
+        );
+        // 16 rows: 1 x 18 tiles of 32x32, K = 576 splits in 3.
+        assert_eq!(
+            got((16, 576, 576), 48, &all),
+            Some((CoopTile::T32X32_W16X16_K32, 3))
+        );
+        // The A10G's TUNED rows do not apply.
+        assert_eq!(
+            got((2048, 576, 576), 48, &all),
+            Some((CoopTile::T64X64_W32X32_K32, 1))
+        );
+        // A tile the device cannot hold is skipped.
+        let no_64x64 = |t: CoopTile| t != CoopTile::T64X64_W32X32_K32;
+        assert_eq!(
+            got((952, 576, 1536), 48, &no_64x64),
+            Some((CoopTile::T64X32_W32X16_K32, 1))
+        );
+        assert_eq!(METAL_TILES[0], CoopTile::T64X64_W32X32_K32);
+    }
 
     #[test]
     fn split_k_keeps_whole_steps_and_no_empty_slice() {

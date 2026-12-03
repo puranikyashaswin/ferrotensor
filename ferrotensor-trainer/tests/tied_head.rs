@@ -160,7 +160,14 @@ fn tied_logits_equal_an_f64_head_and_the_copy_path() {
         }
     }
     let gap = relative_gap(&logits_tied, &want);
-    assert!(gap <= 1e-5, "tied logits vs an f64 head: {gap:e}");
+    // The cooperative matmul (on by default for Vulkan NVIDIA and Apple GPUs)
+    // stages the hidden states in f16, about 2^-11 relative per value.
+    let limit = if gpu.engine.coop_matmul_active() {
+        2e-3
+    } else {
+        1e-5
+    };
+    assert!(gap <= limit, "tied logits vs an f64 head: {gap:e}");
 }
 
 #[test]

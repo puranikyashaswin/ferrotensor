@@ -140,11 +140,7 @@ pub(super) fn parse(text: &str, header: &str) -> Result<BTreeMap<String, Choice>
         let (key, value) = line.split_once('\t').ok_or_else(|| corrupt("no tab"))?;
         let mut fields = value.split(';');
         let tile = fields.next().ok_or_else(|| corrupt("no tile"))?;
-        let tile = CoopTile::ALL
-            .into_iter()
-            .chain(CoopTile::PIPELINED)
-            .find(|t| t.name() == tile)
-            .ok_or_else(|| corrupt("unknown tile"))?;
+        let tile = CoopTile::by_name(tile).ok_or_else(|| corrupt("unknown tile"))?;
         let number = |field: Option<&str>, name: &str| {
             field
                 .and_then(|f| f.strip_prefix(name))
@@ -289,6 +285,41 @@ mod tests {
             assert!((got.median_us - want.median_us).abs() < 1e-3, "{key}");
         }
         assert_eq!(render(&header(), &back), text);
+    }
+
+    #[test]
+    fn every_tile_the_metal_router_can_pick_round_trips_through_the_name_lookup() {
+        let tiles = super::super::plan::METAL_TILES;
+        assert!(tiles.contains(&CoopTile::T64X32_W32X16_K32));
+        let entries: BTreeMap<String, Choice> = tiles
+            .into_iter()
+            .enumerate()
+            .map(|(i, tile)| {
+                let config = CoopConfig {
+                    tile,
+                    split: 1 + i as u32,
+                };
+                (
+                    format!(
+                        "layout=a@b;variant=Plain/AlphaBeta;m=64;n=64;k={}",
+                        64 * (i + 1)
+                    ),
+                    Choice {
+                        config,
+                        median_us: 1.5,
+                    },
+                )
+            })
+            .collect();
+        let back = parse(&render(&header(), &entries), &header())
+            .expect("a cache of the Metal tiles parses");
+        assert_eq!(back.len(), entries.len());
+        for (key, want) in &entries {
+            assert_eq!(back[key].config, want.config, "{key}");
+        }
+        for tile in tiles {
+            assert_eq!(CoopTile::by_name(&tile.name()), Some(tile));
+        }
     }
 
     #[test]

@@ -1,10 +1,11 @@
 //! The cooperative-matrix matmul and flash attention against CPU references.
 //!
-//! These need a GPU with f16 cooperative matrices (16x16x16, f32
-//! accumulation) and subgroups of 32 threads. A Vulkan NVIDIA device asks for
-//! them by default; any other device needs `FERROTENSOR_EXPERIMENTAL=1`, and
-//! `FERROTENSOR_EXPERIMENTAL=0` turns them off. Otherwise each test prints why
-//! it skipped and passes. Run them with:
+//! These need a GPU with f16 cooperative matrices (16x16x16 with subgroups of
+//! 32 threads, or 8x8x8 on Metal on an Apple GPU, f32 accumulation). A Vulkan
+//! NVIDIA device and a Metal Apple device ask for them by default; any other
+//! device needs `FERROTENSOR_EXPERIMENTAL=1`, and `FERROTENSOR_EXPERIMENTAL=0`
+//! turns them off. The attention tests need the 16x16 kernels, so they skip on
+//! Metal. Otherwise each test prints why it skipped and passes. Run them with:
 //!
 //! ```text
 //! cargo test -p ferrotensor-backend --test gpu_coop -- --ignored --test-threads=1
@@ -51,7 +52,7 @@ fn coop_gpu(test: &str) -> Option<(GpuLock, &'static Gpu)> {
     } else {
         eprintln!(
             "{test}: skipped, {} has no f16 cooperative matrices with f32 accumulation \
-             (or the adapter is not Vulkan NVIDIA and FERROTENSOR_EXPERIMENTAL is not 1, or it is 0)",
+             (or the adapter is not Vulkan NVIDIA or Metal Apple and FERROTENSOR_EXPERIMENTAL is not 1, or it is 0)",
             g.ctx.adapter_info()
         );
         None
@@ -152,13 +153,11 @@ fn run_coop_config(
     Ok((pollster::block_on(out.to_vec(&g.ctx)).unwrap(), ran))
 }
 
-/// Every tile, the register-prefetch ones included, with K whole and split
+/// Every tile, the register-prefetch and Metal-only ones included, with K whole and split
 /// in 3 (fewer when K has fewer steps).
 fn configs() -> Vec<CoopConfig> {
-    CoopTile::ALL
-        .iter()
-        .chain(&CoopTile::PIPELINED)
-        .flat_map(|&tile| [1, 3].map(|split| CoopConfig { tile, split }))
+    CoopTile::every()
+        .flat_map(|tile| [1, 3].map(|split| CoopConfig { tile, split }))
         .collect()
 }
 
@@ -401,6 +400,51 @@ fn products_of_2_to_31_rows_take_the_coop_kernel() {
             let e = max_rel_error(&got, &want);
             assert!(e < 2e-5, "{m}x{k}x{n} transposed_b {transposed_b}: {e:e}");
         }
+    }
+}
+
+/// The default router on Metal runs the 8x8 cooperative kernel for the
+/// forward products (`a @ b^T`) of SmolLM2-135M at 952 rows and for a head-like
+/// product of 168 rows. The reference is f64 over `a` and `b` rounded to f16,
+/// which the kernel multiplies; a kernel that keeps `a` in f32 is off by about
+/// 1e-4, five times the bound.
+#[test]
+#[ignore = "needs a GPU; run with --ignored --test-threads=1"]
+fn the_default_router_runs_the_8x8_kernel_on_metal_projection_shapes() {
+    let test = "the_default_router_runs_the_8x8_kernel_on_metal_projection_shapes";
+    let Some((_lock, g)) = coop_gpu(test) else {
+        return;
+    };
+    if !g.ctx.adapter_info().contains("Metal") || !g.engine.coop_matmul_active() {
+        eprintln!("{test}: skipped, this is not Metal with the kernel on");
+        return;
+    }
+    for (seed, (m, k, n)) in [(952usize, 576usize, 1536usize), (168, 576, 4096)]
+        .into_iter()
+        .enumerate()
+    {
+        let a = rand_vec(m * k, 7 + seed as u64);
+        let b = rand_vec(n * k, 107 + seed as u64);
+        // The counter is the engine's, and earlier tests of this binary raise it.
+        let before = pollster::block_on(g.engine.coop_f16_overflows(&g.ctx)).unwrap();
+        // `b` is stored [N, K], so the reference reads it transposed.
+        let want = cpu_matmul(&f16_round(&a), &transpose(&f16_round(&b), n, k), (m, k, n));
+        let a_t = UnifiedTensor::new(&g.ctx, &a, &[m, k]);
+        let b_t = UnifiedTensor::from_f32_as_f16(&g.ctx, &b, &[n, k]);
+        let out = UnifiedTensor::zeros(&g.ctx, &[m, n]);
+        let launch = g
+            .engine
+            .matmul_with_path(&g.ctx, true, &a_t, &b_t, &out, MatmulPath::Auto)
+            .unwrap();
+        assert!(launch.is_none(), "{m} rows took the small-M kernel");
+        let got = pollster::block_on(out.to_vec(&g.ctx)).unwrap();
+        let e = max_rel_error(&got, &want);
+        assert!(e < 2e-5, "{m}x{k}x{n} a @ b^T: {e:e}");
+        assert_eq!(
+            pollster::block_on(g.engine.coop_f16_overflows(&g.ctx)).unwrap(),
+            before,
+            "in-range inputs counted an f16 overflow"
+        );
     }
 }
 
@@ -793,7 +837,7 @@ fn flash_gpu(test: &str) -> Option<(GpuLock, &'static Gpu)> {
     } else {
         eprintln!(
             "{test}: skipped, {} has no f16 cooperative matrices with f32 accumulation \
-             (or the adapter is not Vulkan NVIDIA and FERROTENSOR_EXPERIMENTAL is not 1, or it is 0)",
+             (or the adapter is not Vulkan NVIDIA or Metal Apple and FERROTENSOR_EXPERIMENTAL is not 1, or it is 0)",
             g.ctx.adapter_info()
         );
         None

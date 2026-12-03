@@ -8,6 +8,8 @@
 //! reduction pass of `fused.rs` adds them and then calls the same `ep_store`
 //! once per element.
 
+use super::Frag;
+
 /// The epilogue a kernel ends with.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(in crate::engine) enum EpilogueKind {
@@ -171,20 +173,37 @@ pub(in crate::engine) fn poison(kind: EpilogueKind) -> &'static str {
 }
 
 /// The epilogue of fragment `(i, j)` for `kind`.
-pub(super) fn store_fragment(kind: EpilogueKind, i: u32, j: u32) -> String {
+pub(super) fn store_fragment(kind: EpilogueKind, frag: Frag, i: u32, j: u32) -> String {
+    let stores = fragment_stores(frag, i, j);
     match kind {
-        EpilogueKind::AlphaBeta => alpha_beta_fragment(i, j),
-        _ => element_fragment(i, j),
+        EpilogueKind::AlphaBeta => alpha_beta_fragment(&stores, i, j),
+        _ => element_fragment(&stores, i, j),
+    }
+}
+
+/// The stores of logical accumulator `(i, j)` into the subgroup's 16x16
+/// staging fragment `cs[warp * 256 ..]`, row-major with stride 16. On 8x8
+/// hardware the four fragments of the accumulator fill its quarters.
+fn fragment_stores(frag: Frag, i: u32, j: u32) -> String {
+    match frag {
+        Frag::Sixteen => format!("  coopStoreT(acc{i}_{j}, &cs[warp * 256u], 16u);\n"),
+        Frag::Eight => (0..4)
+            .map(|q| {
+                format!(
+                    "  coopStoreT(acc{i}_{j}_{q}, &cs[warp * 256u + {}u], 16u);\n",
+                    (q / 2) * 128 + (q % 2) * 8
+                )
+            })
+            .collect(),
     }
 }
 
 /// [`EpilogueKind::AlphaBeta`]'s epilogue of fragment `(i, j)`: through the
 /// subgroup's staging fragment to `c` (this slice's partial sums when K is
 /// split), guarded at the edges, with alpha and beta.
-fn alpha_beta_fragment(i: u32, j: u32) -> String {
+fn alpha_beta_fragment(stores: &str, i: u32, j: u32) -> String {
     format!(
-        "  coopStoreT(acc{i}_{j}, &cs[warp * 256u], 16u);
-  workgroupBarrier();
+        "{stores}  workgroupBarrier();
   for (var e = 0u; e < 8u; e++) {{
     let idx = lane + e * 32u;
     let r = m0 + wr + {ri}u + idx / 16u;
@@ -206,10 +225,9 @@ fn alpha_beta_fragment(i: u32, j: u32) -> String {
 /// The epilogue of fragment `(i, j)` for every kind with an `ep_store`: the
 /// same staging through the subgroup's fragment, then `ep_store` per element
 /// inside the matrix. Both barriers stay outside the guard.
-fn element_fragment(i: u32, j: u32) -> String {
+fn element_fragment(stores: &str, i: u32, j: u32) -> String {
     format!(
-        "  coopStoreT(acc{i}_{j}, &cs[warp * 256u], 16u);
-  workgroupBarrier();
+        "{stores}  workgroupBarrier();
   for (var e = 0u; e < 8u; e++) {{
     let idx = lane + e * 32u;
     let r = m0 + wr + {ri}u + idx / 16u;

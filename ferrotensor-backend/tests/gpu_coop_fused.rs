@@ -2,9 +2,10 @@
 //!
 //! Every case runs on the plain reference kernel, which needs only a GPU, and
 //! when the device allows it on the cooperative-matrix kernel, which needs a
-//! GPU with f16 cooperative matrices (16x16x16, f32 accumulation), subgroups
-//! of 32 threads (on by default for Vulkan NVIDIA, else with
-//! `FERROTENSOR_EXPERIMENTAL=1`): with the router's
+//! GPU with f16 cooperative matrices (16x16x16 with subgroups of 32 threads,
+//! or 8x8x8 on Metal on an Apple GPU, f32 accumulation; on by default for
+//! Vulkan NVIDIA and Metal Apple, else with `FERROTENSOR_EXPERIMENTAL=1`):
+//! with the router's
 //! configuration and with each of `SPLITS`, tiles that run K in 2 to 4
 //! slices, whose partial sums a reduction pass adds before the epilogue runs.
 //! Without cooperative matrices the second half is skipped with a message.
@@ -84,11 +85,23 @@ fn modes(g: &Gpu, test: &str) -> Vec<Mode> {
     let mut modes = vec![Mode::Reference];
     if g.engine.coop_matmul_available() {
         modes.push(Mode::Coop);
-        modes.extend(splits().map(Mode::CoopWith));
+        // A tile that needs more workgroup memory than the device has (32 KiB
+        // on Apple GPUs) cannot run, so it is left out.
+        let bytes = g.ctx.device.limits().max_compute_workgroup_storage_size;
+        modes.extend(
+            splits()
+                .into_iter()
+                .filter(|c| {
+                    [false, true]
+                        .iter()
+                        .all(|&t| c.tile.workgroup_bytes(t) <= bytes)
+                })
+                .map(Mode::CoopWith),
+        );
     } else {
         eprintln!(
             "{test}: the cooperative kernel is skipped, {} has no f16 cooperative matrices \
-             with f32 accumulation (or the adapter is not Vulkan NVIDIA and FERROTENSOR_EXPERIMENTAL is not 1, or it is 0)",
+             with f32 accumulation (or the adapter is not Vulkan NVIDIA or Metal Apple and FERROTENSOR_EXPERIMENTAL is not 1, or it is 0)",
             g.ctx.adapter_info()
         );
     }
