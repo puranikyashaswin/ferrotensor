@@ -810,6 +810,44 @@ above. The long prompt is the text of `AGENTS.md`.
 - The greedy text with the flag was the same as without it in all 6 runs of
   each cell.
 
+## Batches cut by length on the M2
+
+MLX-LM sorts the SFT examples by token length, cuts neighbours into batches
+and shuffles the order of the batches (`iterate_batches` in
+`mlx_lm/tuner/trainer.py`), so a batch pads to a length close to that of each
+of its rows. Until this change Ferrotensor shuffled the examples and padded
+each batch to its longest row, so in the comparison against MLX-LM it did more
+padding work. From this change on `train` and `finetune` batch SFT examples
+by length as well (`--no-length-buckets` keeps the plain shuffle; see
+[Batches by length](../ferrotensor-cli/README.md#batches-by-length---no-length-buckets)).
+
+- Machine: Apple M2 MacBook Air (10-core GPU), 8 GB, Metal, release builds.
+- Model: SmolLM2-135M-Instruct, LoRA rank 8, 800 training and 50 held-out
+  examples of an instruction set whose replies are JSON objects (46 to 152
+  characters of prompt and response per training example). The command is
+  `finetune --max-steps 100 --lr 2e-3`, with the settings the plan chose
+  (batch 8 x accumulation 1). Four runs in the order A B B A with 4 minutes
+  between them, nothing else running.
+- A is `develop` at acf8a79 and B is the same commit with this change.
+
+| Run | Median seconds per step | Held-out loss after | Peak GPU memory (tracked) |
+|---|---:|---:|---:|
+| A, plain shuffle | 0.3370 | 0.00158 | 1,697 MiB |
+| B, by length | 0.3039 | 0.00438 | 1,979 MiB |
+| B, by length (second run) | 0.3104 | 0.00438 | 1,979 MiB |
+| A, plain shuffle (second run) | 0.3372 | 0.00158 | 1,697 MiB |
+
+- The two runs of each arm give the same losses, so a run is repeatable; the
+  medians are over the ten-step windows of one run. B took 0.3072 s per step
+  (mean of its two medians) against 0.3371 for A, 8.9% less.
+- Greedy `generate` with the saved adapter on 100 further test prompts
+  gave 81 exact matches for B and 83 for A (valid JSON 100 and 100; one run
+  each). The two arms see the examples in a different order, so their losses
+  differ as two seeds would.
+- Peak GPU memory is higher by length, 1,979 against 1,697 MiB: one batch of
+  an epoch now holds the eight longest examples. `plan` already sizes its
+  estimate on the longest batch (4,088 MiB for these examples).
+
 ## Pretraining: AdamW and Muon, f32 and f16-mixed
 
 `ferrotensor pretrain` on the first 90 percent of the lines of tiny-shakespeare

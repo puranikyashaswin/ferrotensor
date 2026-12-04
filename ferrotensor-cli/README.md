@@ -467,6 +467,35 @@ classes, at least 512); the two Qwen2.5-0.5B peaks above were measured
 before that and are not a check on it. Other GPUs, f32 and 4-bit weights and
 LFM2 models are not calibrated.
 
+## Batches by length: `--no-length-buckets`
+
+SFT batches are cut by length. Each epoch of `train` and `finetune` with
+`--task sft` shuffles the examples with the run seed, sorts them by token
+count (a stable sort, so equal lengths keep their shuffled order), cuts the
+sorted list into batches of `--batch-size` and shuffles the order of the
+batches with the same seed. A batch then holds examples of nearly one length
+and pads little. MLX-LM batches the same way (`iterate_batches` in
+`mlx_lm/tuner/trainer.py`).
+
+- Every example is in exactly one batch per epoch; the last batch of the
+  sorted list holds the longest examples and can be shorter than the rest.
+- The order depends only on `--seed` and the epoch, so a rerun or a
+  `--resume` sees the same batches.
+- The loss does not change in meaning: each sequence still contributes its
+  own mean loss over its supervised tokens, and an optimizer step still falls
+  after `--batch-size` x `--grad-accum` sequences. Only which sequences share
+  a step changes, so the losses of a run differ from those of the plain
+  shuffle, as they do from one seed to another.
+- One batch of each epoch holds the longest examples, so the measured peak
+  can be above that of the plain shuffle (1,979 against 1,697 MiB for
+  SmolLM2-135M-Instruct at batch 8 on the M2,
+  [results](../benchmarks/RESULTS.md#batches-cut-by-length-on-the-m2)).
+  `plan` already sizes its estimate on the longest batch.
+- `--no-length-buckets` brings back the plain shuffle of every earlier
+  release. `pretrain`, `--task pretrain` and `--task dpo` always use it, and
+  so does a run of several processes (`--world-size` above 1).
+- `eval` scores one example at a time and has no padding to save.
+
 ## Less GPU memory: `--checkpoint-blocks`
 
 `train --checkpoint-blocks` (off by default) keeps only each decoder

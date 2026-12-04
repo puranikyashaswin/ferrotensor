@@ -24,6 +24,14 @@ pub trait Dataset: Send + Sync {
         Some(vec![1u8; targets.len()])
     }
 
+    /// Tokens a batch pads sample `idx` to: the longer of its input and
+    /// target. The default reads the sample; datasets that hold their
+    /// samples should answer without a copy.
+    fn sequence_len(&self, idx: usize) -> usize {
+        let (inputs, targets) = self.get(idx);
+        inputs.len().max(targets.len())
+    }
+
     /// Check if dataset is empty
     fn is_empty(&self) -> bool {
         self.len() == 0
@@ -496,6 +504,11 @@ impl Dataset for TextDataset {
     fn get_loss_mask(&self, idx: usize) -> Option<Vec<u8>> {
         Some(self.samples[idx].loss_mask.clone())
     }
+
+    fn sequence_len(&self, idx: usize) -> usize {
+        let sample = &self.samples[idx];
+        sample.input_ids.len().max(sample.target_ids.len())
+    }
 }
 
 /// Batch of training data
@@ -524,6 +537,7 @@ pub struct DataLoader<D: Dataset> {
     batch_size: usize,
     pad_token_id: u32,
     shuffle: bool,
+    length_buckets: bool,
     base_indices: Vec<usize>,
     indices: Vec<usize>,
     current_idx: usize,
@@ -550,6 +564,7 @@ impl<D: Dataset> DataLoader<D> {
             batch_size: batch_size.max(1),
             pad_token_id,
             shuffle,
+            length_buckets: false,
             base_indices: indices.clone(),
             indices,
             current_idx: 0,
@@ -576,6 +591,17 @@ impl<D: Dataset> DataLoader<D> {
         self
     }
 
+    /// Batch samples of similar length together: each epoch sorts the
+    /// shuffled order by [`Dataset::sequence_len`] (stable, so equal lengths
+    /// keep their shuffled order), cuts it into batches of `batch_size` and
+    /// shuffles the order of the batches. A batch then pads to a length close
+    /// to that of each of its rows. It has no effect without shuffling, and
+    /// the last batch of an epoch can be the shorter one anywhere in it.
+    pub fn with_length_buckets(mut self) -> Self {
+        self.length_buckets = true;
+        self
+    }
+
     /// Select the epoch whose order the next [`reset`](Self::reset) produces.
     pub fn set_epoch(&mut self, epoch: u64) {
         self.epoch = epoch;
@@ -599,10 +625,15 @@ impl<D: Dataset> DataLoader<D> {
                 }
             };
             let mut rng = SimpleRng::new(seed);
-            // Fisher-Yates
-            for i in (1..self.indices.len()).rev() {
-                let j = (rng.next() >> 33) as usize % (i + 1);
-                self.indices.swap(i, j);
+            shuffle_in_place(&mut self.indices, &mut rng);
+            if self.length_buckets {
+                let dataset = &self.dataset;
+                // `sort_by_cached_key` is stable.
+                self.indices
+                    .sort_by_cached_key(|&i| dataset.sequence_len(i));
+                let mut batches: Vec<&[usize]> = self.indices.chunks(self.batch_size).collect();
+                shuffle_in_place(&mut batches, &mut rng);
+                self.indices = batches.concat();
             }
         }
     }
@@ -694,11 +725,16 @@ impl<D: Dataset> Iterator for DataLoader<D> {
 pub fn shuffled_indices(len: usize, seed: u64, epoch: u64) -> Vec<usize> {
     let mut indices: Vec<usize> = (0..len).collect();
     let mut rng = SimpleRng::new(seed ^ epoch.wrapping_mul(0x9E37_79B9_7F4A_7C15));
-    for i in (1..indices.len()).rev() {
-        let j = (rng.next() >> 33) as usize % (i + 1);
-        indices.swap(i, j);
-    }
+    shuffle_in_place(&mut indices, &mut rng);
     indices
+}
+
+/// Fisher-Yates shuffle of `items`.
+fn shuffle_in_place<T>(items: &mut [T], rng: &mut SimpleRng) {
+    for i in (1..items.len()).rev() {
+        let j = (rng.next() >> 33) as usize % (i + 1);
+        items.swap(i, j);
+    }
 }
 
 /// Simple LCG random number generator (no external deps)
@@ -876,6 +912,133 @@ mod tests {
         let mut sorted = order.clone();
         sorted.sort_unstable();
         assert_eq!(sorted, (0..9).collect::<Vec<_>>());
+    }
+
+    /// `lengths[i]` input tokens for example `i`, whose first token is `i`.
+    fn dataset_of_lengths(lengths: &[usize]) -> TextDataset {
+        TextDataset::from_sequences(
+            lengths
+                .iter()
+                .enumerate()
+                .map(|(i, &len)| {
+                    let mut tokens = vec![7u32; len + 1];
+                    tokens[0] = i as u32;
+                    tokens
+                })
+                .collect(),
+        )
+    }
+
+    /// The batches of one epoch, each as the example numbers it holds.
+    fn epoch_batches_of(loader: &mut DataLoader<TextDataset>, epoch: u64) -> Vec<Vec<usize>> {
+        loader.set_epoch(epoch);
+        loader.reset();
+        loader
+            .map(|b| b.input_ids.iter().map(|row| row[0] as usize).collect())
+            .collect()
+    }
+
+    fn mixed_lengths() -> Vec<usize> {
+        (0..23).map(|i| 3 + (i * 7) % 11).collect()
+    }
+
+    #[test]
+    fn length_buckets_hold_every_example_once_per_epoch() {
+        let lengths = mixed_lengths();
+        let mut loader = DataLoader::new(dataset_of_lengths(&lengths), 4, true)
+            .with_seed(5)
+            .with_length_buckets();
+        for epoch in 0..3 {
+            let batches = epoch_batches_of(&mut loader, epoch);
+            assert_eq!(batches.len(), 6);
+            // Every batch is full except one of 3 rows.
+            assert_eq!(batches.iter().filter(|b| b.len() == 3).count(), 1);
+            let mut seen: Vec<usize> = batches.concat();
+            seen.sort_unstable();
+            assert_eq!(seen, (0..23).collect::<Vec<_>>());
+        }
+    }
+
+    #[test]
+    fn length_buckets_group_neighbours_in_sorted_length() {
+        let lengths = mixed_lengths();
+        let mut loader = DataLoader::new(dataset_of_lengths(&lengths), 4, true)
+            .with_seed(5)
+            .with_length_buckets();
+        let batches = epoch_batches_of(&mut loader, 0);
+        let mut ranges: Vec<(usize, usize)> = Vec::new();
+        for batch in &batches {
+            let in_batch: Vec<usize> = batch.iter().map(|&i| lengths[i]).collect();
+            // Rows inside a batch are in non-decreasing length.
+            assert!(in_batch.windows(2).all(|w| w[0] <= w[1]), "{in_batch:?}");
+            ranges.push((in_batch[0], in_batch[in_batch.len() - 1]));
+        }
+        // Taken by length, the batches do not overlap: the longest row of one
+        // is no longer than the shortest row of the next.
+        ranges.sort_unstable();
+        assert!(ranges.windows(2).all(|w| w[0].1 <= w[1].0), "{ranges:?}");
+        // The batch order is shuffled, not sorted.
+        let mins: Vec<usize> = batches.iter().map(|b| lengths[b[0]]).collect();
+        assert!(mins.windows(2).any(|w| w[0] > w[1]), "{mins:?}");
+    }
+
+    #[test]
+    fn length_buckets_pad_to_the_sorted_minimum() {
+        // Lengths 1..=8 in batches of 2 pad to 2, 4, 6 and 8 whatever the order
+        // is: 2 * (2 + 4 + 6 + 8) = 40 cells for 36 real tokens.
+        let lengths: Vec<usize> = (1..=8).collect();
+        let mut loader = DataLoader::new(dataset_of_lengths(&lengths), 2, true)
+            .with_seed(11)
+            .with_length_buckets();
+        loader.reset();
+        let padded: usize = loader.map(|b| b.max_seq_len * b.batch_size).sum();
+        assert_eq!(padded, 40);
+        let mut loader = DataLoader::new(dataset_of_lengths(&lengths), 2, true).with_seed(11);
+        loader.reset();
+        let unbucketed: usize = loader.map(|b| b.max_seq_len * b.batch_size).sum();
+        assert!(unbucketed > 40, "{unbucketed}");
+    }
+
+    #[test]
+    fn length_buckets_are_deterministic_per_seed_and_epoch() {
+        // Few distinct lengths, so ties are common and the tie order shows.
+        let lengths: Vec<usize> = (0..30).map(|i| 4 + i % 3).collect();
+        let make = |seed: u64| {
+            DataLoader::new(dataset_of_lengths(&lengths), 4, true)
+                .with_seed(seed)
+                .with_length_buckets()
+        };
+        let first = epoch_batches_of(&mut make(9), 2);
+        assert_eq!(first, epoch_batches_of(&mut make(9), 2));
+        assert_ne!(first, epoch_batches_of(&mut make(9), 3));
+        assert_ne!(first, epoch_batches_of(&mut make(10), 2));
+        // A loader that already ran other epochs gives the same epoch order.
+        let mut used = make(9);
+        let _ = epoch_batches_of(&mut used, 0);
+        assert_eq!(first, epoch_batches_of(&mut used, 2));
+    }
+
+    #[test]
+    fn without_length_buckets_the_order_is_the_old_shuffle() {
+        let lengths = mixed_lengths();
+        let mut loader = DataLoader::new(dataset_of_lengths(&lengths), 4, true).with_seed(5);
+        for epoch in 0..3 {
+            let expected: Vec<Vec<usize>> = shuffled_indices(23, 5, epoch)
+                .chunks(4)
+                .map(<[usize]>::to_vec)
+                .collect();
+            assert_eq!(epoch_batches_of(&mut loader, epoch), expected);
+        }
+    }
+
+    #[test]
+    fn length_buckets_leave_an_unshuffled_loader_alone() {
+        let lengths = mixed_lengths();
+        let mut loader = DataLoader::new(dataset_of_lengths(&lengths), 4, false)
+            .with_seed(5)
+            .with_length_buckets();
+        let batches = epoch_batches_of(&mut loader, 0);
+        assert_eq!(batches.concat(), (0..23).collect::<Vec<_>>());
     }
 
     #[test]

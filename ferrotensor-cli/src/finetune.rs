@@ -297,6 +297,19 @@ mod tests {
     }
 
     #[test]
+    fn length_buckets_are_on_for_sft_and_off_by_flag_task_or_processes() {
+        let (args, _) = parse(&[]);
+        assert!(crate::length_buckets_on(&args, false));
+        assert!(!crate::length_buckets_on(&args, true));
+        let (args, _) = parse(&["--no-length-buckets"]);
+        assert!(!crate::length_buckets_on(&args, false));
+        let (args, _) = parse(&["--task", "pretrain"]);
+        assert!(!crate::length_buckets_on(&args, false));
+        let (args, _) = parse(&["--task", "dpo"]);
+        assert!(!crate::length_buckets_on(&args, false));
+    }
+
+    #[test]
     fn flags_left_at_their_defaults_are_not_user_set() {
         let (_, user_set) = parse(&[]);
         assert_eq!(user_set, UserSet::default());

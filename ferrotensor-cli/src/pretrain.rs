@@ -347,6 +347,7 @@ fn train_args(args: &PretrainArgs, seq_len: usize) -> TrainArgs {
         epochs: 1,
         max_steps: Some(args.max_steps),
         batch_size: args.batch_size,
+        no_length_buckets: true,
         grad_accum: args.grad_accum,
         grad_clip: args.grad_clip,
         weight_decay: args.weight_decay,
