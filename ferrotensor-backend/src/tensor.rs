@@ -753,19 +753,13 @@ fn upload_len(n: usize, dtype: DType) -> usize {
 /// [`write_transposed`] work, and source rows in one of its tiles.
 const TRANSPOSE_TILE: usize = 64;
 
-/// Writes the `[cols, rows]` transpose of the row-major `[rows, cols]`
-/// matrix `src` into `out` as `dtype` values: f32 in native byte order (as
-/// `bytemuck` casts them for [`UnifiedTensor::new`]) or little-endian f16
-/// rounded as `half::f16::from_f32` rounds (as in
-/// [`UnifiedTensor::from_f32_as_f16`]). Bytes past the values are left as
-/// they are.
-///
-/// Bands of [`TRANSPOSE_TILE`] rows of the transpose go to the cores, and
-/// each band is filled in tiles of that many source rows, so the strided
-/// reads down each source column stay in the cache. Written one value at a
-/// time down whole source columns on one core, the linear weights of
-/// SmolLM2-1.7B took about 14 s on a 16-core x86 machine; this way they
-/// take under a second there.
+/// Writes the `[cols, rows]` transpose of the row-major `[rows, cols]` matrix `src` into `out` as `dtype` values.
+// f32 goes in native byte order (as `bytemuck` casts them for `UnifiedTensor::new`) and f16 in
+// little-endian order, rounded as `half::f16::from_f32` rounds (as in
+// `UnifiedTensor::from_f32_as_f16`); bytes past the values are left as they are. Bands of
+// `TRANSPOSE_TILE` rows of the transpose go to the cores, and each band is filled in tiles of that
+// many source rows, so the strided reads down each source column stay in the cache instead of
+// walking whole columns one value at a time.
 fn write_transposed(src: &[f32], rows: usize, cols: usize, dtype: DType, out: &mut [u8]) {
     use half::slice::HalfFloatSliceExt;
     let size = match dtype {
