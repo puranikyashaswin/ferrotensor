@@ -461,6 +461,8 @@ pub struct ComputeEngine {
     /// The decode matvec kernel `Auto` runs, read once from
     /// `FERROTENSOR_DECODE_MATVEC` when the engine is built.
     decode_mode: decode_matvec_wide::DecodeMode,
+    /// Whether the wide decode matvec takes the Metal tile ([`decode_matvec_wide::metal_tile`]).
+    decode_metal: bool,
     /// The multi-row matvec kernels for 2 to 15 rows, compiled the first time
     /// a variant runs; `None` inside is a variant this device refused.
     multirow: multirow::MultiRow,
@@ -625,6 +627,7 @@ impl ComputeEngine {
             decode_matvec: decode_matvec::DecodeMatvec::new(ctx),
             decode_wide: decode_matvec_wide::DecodeWide::default(),
             decode_mode: decode_matvec_wide::DecodeMode::from_env(),
+            decode_metal: ctx.adapter.get_info().backend == wgpu::Backend::Metal,
             multirow: multirow::MultiRow::default(),
             multirow_mode: multirow::MultirowMode::from_env(),
             decode_nk: decode_matvec_nk::DecodeNk::default(),
