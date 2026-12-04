@@ -97,6 +97,47 @@ pub struct Lfm2Block {
     pub mlp: MLP,
 }
 
+/// Where the real rows of a batch padded on the right sit in its flattened
+/// `[batch * seq]` rows: sequence `s` of length `len_s` holds rows
+/// `s * seq + p` for `p < len_s`, in ascending order.
+#[derive(Clone)]
+struct PackedRows {
+    batch: usize,
+    seq: usize,
+    rows: Arc<[u32]>,
+}
+
+impl PackedRows {
+    /// The layout of sequences of `lens` real tokens padded to `seq`; `None`
+    /// when a length is zero or past `seq`, or when no sequence is padded
+    /// (the padded pass then does the same work).
+    fn new(seq: usize, lens: &[usize]) -> Option<Self> {
+        if lens.iter().any(|&len| len == 0 || len > seq) || lens.iter().all(|&len| len == seq) {
+            return None;
+        }
+        let rows = lens
+            .iter()
+            .enumerate()
+            .flat_map(|(s, &len)| (0..len).map(move |p| u32::try_from(s * seq + p).ok()))
+            .collect::<Option<Vec<u32>>>()?;
+        Some(Self {
+            batch: lens.len(),
+            seq,
+            rows: rows.into(),
+        })
+    }
+
+    /// The real row of each of `head_rows`, rows of the padded batch as
+    /// [`Lfm2Model::forward_batch_head_rows`] takes them; `None` if one is a
+    /// pad.
+    fn head_rows(&self, head_rows: &[u32]) -> Option<Vec<u32>> {
+        head_rows
+            .iter()
+            .map(|row| u32::try_from(self.rows.binary_search(row).ok()?).ok())
+            .collect()
+    }
+}
+
 impl Lfm2Block {
     /// Runs the block; `pos`, `cache` and `mask` are used by attention layers.
     /// No attention dropout (evaluation).
@@ -170,6 +211,35 @@ impl Lfm2Block {
         // Residual 2: h + MLP(Norm(h))
         let m = self.ffn_norm.forward(engine, &h);
         self.mlp.forward_residual(engine, (&m, &h), in_place)
+    }
+
+    /// The block on the real rows `x` (`[rows, hidden]`) of a batch padded
+    /// on the right, laid out as `packed` says. Attention runs on the padded
+    /// `[batch, seq, hidden]` layout with zeros at the pads (it is causal, so
+    /// no real row attends to a pad) and its output is gathered back to the
+    /// real rows; the norms, the MLP and the residual adds run on the real
+    /// rows only. `None` for a conv block, or for rows that are not `f32`.
+    fn forward_packed(
+        &self,
+        engine: &ComputeEngine,
+        x: &Tensor,
+        packed: &PackedRows,
+        dropout_seed: Option<u64>,
+    ) -> Option<Tensor> {
+        let Lfm2LayerOp::Attention(attn) = &self.op else {
+            return None;
+        };
+        let n = self.operator_norm.forward(engine, x);
+        let padded = Tensor::scatter_rows(&n, &packed.rows, packed.batch * packed.seq, engine)?;
+        let padded = Tensor::unflatten_last(&padded, packed.batch, packed.seq);
+        let attended = attn.forward_with_dropout(engine, &padded, 0, None, None, dropout_seed);
+        let h = Tensor::add(
+            x,
+            &Tensor::gather_rows(&attended, &packed.rows, engine)?,
+            engine,
+        );
+        let m = self.ffn_norm.forward(engine, &h);
+        Some(self.mlp.forward_residual(engine, (&m, &h), false))
     }
 
     /// Trainable tensors (weights, then any LoRA adapters).
@@ -1064,6 +1134,102 @@ impl Lfm2Model {
         self.head_on_rows(engine, x, head_rows)
     }
 
+    /// [`forward_batch_head_input`](Self::forward_batch_head_input) with the
+    /// blocks run on the real rows only: `lens` are the real lengths of
+    /// `rows`, each padded on the right, and `head_rows` index the padded
+    /// batch as there. Every op but attention works per row, so the result
+    /// is the padded pass's (up to rounding) with less work in the
+    /// projections after attention, the MLP and the norms; attention still
+    /// runs on the padded layout, with zeros at the pads. `None`, before any
+    /// GPU work, when the batch cannot be packed: a conv block, a length of
+    /// zero or past the rows, a head row on a pad, or no padding at all.
+    pub fn forward_batch_head_input_packed(
+        &self,
+        engine: &ComputeEngine,
+        (rows, lens): (&[&[u32]], &[usize]),
+        dropout_seed: Option<u64>,
+        head_rows: &[u32],
+    ) -> Option<Tensor> {
+        let (x, head) = self.packed_blocks_output(engine, (rows, lens), dropout_seed, head_rows)?;
+        self.head_input(engine, x, Some(&head))
+    }
+
+    /// [`forward_batch_head_rows`](Self::forward_batch_head_rows) with the
+    /// blocks run on the real rows only, as
+    /// [`forward_batch_head_input_packed`](Self::forward_batch_head_input_packed).
+    pub fn forward_batch_head_rows_packed(
+        &self,
+        engine: &ComputeEngine,
+        (rows, lens): (&[&[u32]], &[usize]),
+        dropout_seed: Option<u64>,
+        head_rows: &[u32],
+    ) -> Option<Tensor> {
+        let (x, head) = self.packed_blocks_output(engine, (rows, lens), dropout_seed, head_rows)?;
+        Some(self.head_on_rows(engine, x, &head))
+    }
+
+    /// The real rows `[rows, hidden]` after every block, and `head_rows` as
+    /// rows of them. Every check runs before the first GPU op.
+    fn packed_blocks_output(
+        &self,
+        engine: &ComputeEngine,
+        (rows, lens): (&[&[u32]], &[usize]),
+        dropout_seed: Option<u64>,
+        head_rows: &[u32],
+    ) -> Option<(Tensor, Vec<u32>)> {
+        let seq = rows.first().map_or(0, |r| r.len());
+        if !self.supports_batching()
+            || !self.supports_head_input()
+            || head_rows.is_empty()
+            || rows.len() != lens.len()
+            || rows.iter().any(|r| r.len() != seq)
+        {
+            return None;
+        }
+        let packed = PackedRows::new(seq, lens)?;
+        let head = packed.head_rows(head_rows)?;
+        let ctx = self.embed_tokens.ctx.clone();
+        let x = self.embed(engine, &ctx, rows, 0);
+        let mut x = Tensor::gather_rows(&x, &packed.rows, engine)?;
+        for (i, layer) in self.layers.iter().enumerate() {
+            let seed = dropout_seed.map(|s| crate::dropout::layer_seed(s, i));
+            x = self.run_block_packed(layer, engine, &x, &packed, seed)?;
+        }
+        Some((x, head))
+    }
+
+    /// [`run_block`](Self::run_block) for [`Lfm2Block::forward_packed`].
+    #[expect(
+        clippy::expect_used,
+        reason = "the replay runs the attention block of the first pass on the same f32 rows"
+    )]
+    fn run_block_packed(
+        &self,
+        layer: &Lfm2Block,
+        engine: &ComputeEngine,
+        x: &Tensor,
+        packed: &PackedRows,
+        dropout_seed: Option<u64>,
+    ) -> Option<Tensor> {
+        if !self.checkpoint_blocks || !matches!(layer.op, Lfm2LayerOp::Attention(_)) {
+            return layer.forward_packed(engine, x, packed, dropout_seed);
+        }
+        let block = layer.clone();
+        let params = block.params();
+        let packed = packed.clone();
+        ferrotensor_autograd::checkpoint_with_params(
+            vec![x.clone()],
+            &params,
+            move |inputs, eng| {
+                vec![block
+                    .forward_packed(eng, &inputs[0], &packed, dropout_seed)
+                    .expect("an attention block on f32 rows")]
+            },
+            engine,
+        )
+        .pop()
+    }
+
     /// The embedding and every block for a batch: `[batch, seq, hidden]`.
     fn batch_blocks_output(
         &self,
@@ -1476,8 +1642,11 @@ impl Lfm2Model {
 }
 
 #[cfg(test)]
+#[allow(clippy::expect_used)]
 mod tests {
-    use super::{block_names, legacy_llama_name, llama_name_from_legacy, LLAMA_RENAMES};
+    use super::{
+        block_names, legacy_llama_name, llama_name_from_legacy, PackedRows, LLAMA_RENAMES,
+    };
     use crate::model_builder::Architecture;
 
     /// The block names `named_params_as` writes and the legacy renames are
@@ -1550,5 +1719,17 @@ mod tests {
             assert_eq!(legacy_llama_name(name), None, "{name}");
             assert_eq!(llama_name_from_legacy(name), None, "{name}");
         }
+    }
+
+    #[test]
+    fn packed_rows_list_the_real_rows_and_map_head_rows_onto_them() {
+        let packed = PackedRows::new(4, &[3, 1, 4]).expect("two sequences are padded");
+        assert_eq!(&packed.rows[..], &[0, 1, 2, 4, 8, 9, 10, 11]);
+        assert_eq!((packed.batch, packed.seq), (3, 4));
+        assert_eq!(packed.head_rows(&[1, 4, 11]), Some(vec![1, 3, 7]));
+        assert_eq!(packed.head_rows(&[2, 3]), None, "row 3 is a pad");
+        assert!(PackedRows::new(4, &[4, 4]).is_none(), "nothing is padded");
+        assert!(PackedRows::new(4, &[0, 4]).is_none(), "an empty sequence");
+        assert!(PackedRows::new(4, &[5, 1]).is_none(), "longer than its row");
     }
 }

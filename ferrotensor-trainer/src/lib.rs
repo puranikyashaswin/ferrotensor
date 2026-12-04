@@ -500,12 +500,23 @@ impl Trainer {
                     self.model
                         .forward_head_input(&self.engine, ids, dropout_seed, head_rows)
                 }
-                Tokens::Batch(batch) => self.model.forward_batch_head_input(
-                    &self.engine,
-                    batch,
-                    dropout_seed,
-                    head_rows,
-                ),
+                Tokens::Batch(batch, lens) => head_rows
+                    .and_then(|rows| {
+                        self.model.forward_batch_head_input_packed(
+                            &self.engine,
+                            (batch, lens),
+                            dropout_seed,
+                            rows,
+                        )
+                    })
+                    .or_else(|| {
+                        self.model.forward_batch_head_input(
+                            &self.engine,
+                            batch,
+                            dropout_seed,
+                            head_rows,
+                        )
+                    }),
             };
             let hidden = hidden.ok_or_else(|| {
                 TrainError("the model gave no hidden states for the chunked head".into())
@@ -521,11 +532,14 @@ impl Trainer {
                 self.model
                     .forward_with_dropout(&self.engine, ids, 0, None, None, dropout_seed)
             }
-            (Tokens::Batch(batch), Some(rows)) => {
-                self.model
-                    .forward_batch_head_rows(&self.engine, batch, dropout_seed, rows)
-            }
-            (Tokens::Batch(batch), None) => {
+            (Tokens::Batch(batch, lens), Some(rows)) => self
+                .model
+                .forward_batch_head_rows_packed(&self.engine, (batch, lens), dropout_seed, rows)
+                .unwrap_or_else(|| {
+                    self.model
+                        .forward_batch_head_rows(&self.engine, batch, dropout_seed, rows)
+                }),
+            (Tokens::Batch(batch, _), None) => {
                 self.model
                     .forward_batch_with_dropout(&self.engine, batch, dropout_seed)
             }
@@ -915,6 +929,7 @@ impl Trainer {
             .unwrap_or(0);
         let padded_len = padded_length(longest, chunk.len(), self.length_bucket);
         let mut inputs = Vec::with_capacity(chunk.len());
+        let mut lens = Vec::with_capacity(chunk.len());
         let mut targets = Vec::with_capacity(chunk.len() * padded_len);
         let mut masks = Vec::with_capacity(chunk.len() * padded_len);
         for &(input_ids, target_ids, loss_mask) in chunk {
@@ -923,6 +938,7 @@ impl Trainer {
             let mut row = input_ids[..len].to_vec();
             row.resize(padded_len, pad);
             inputs.push(row);
+            lens.push(len);
             targets.extend_from_slice(&target_ids[..len]);
             targets.resize(targets.len() + padded_len - len, pad);
             masks.extend((0..len).map(|i| loss_mask.get(i).copied().unwrap_or(0)));
@@ -934,7 +950,7 @@ impl Trainer {
         let out = {
             let _tag = self.ctx.memory().scope(MemoryCategory::Activations);
             self.forward_to_head(
-                Tokens::Batch(&rows),
+                Tokens::Batch(&rows, &lens),
                 dropout_seed,
                 head.as_ref(),
                 padded_len * chunk.len(),
@@ -1103,8 +1119,10 @@ enum Labels<'a> {
 enum Tokens<'a> {
     /// One sequence.
     One(&'a [u32]),
-    /// Equally long sequences, as for `forward_batch`.
-    Batch(&'a [&'a [u32]]),
+    /// Equally long sequences, as for `forward_batch`, and the real length
+    /// of each before its padding on the right. With supervised head rows
+    /// the blocks run on the real rows only (`forward_batch_head_*_packed`).
+    Batch(&'a [&'a [u32]], &'a [usize]),
 }
 
 /// What a forward pass leaves for the loss.
