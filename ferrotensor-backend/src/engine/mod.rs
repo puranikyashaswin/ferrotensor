@@ -2,6 +2,7 @@
 
 use crate::context::Dispatch;
 use crate::kernel_timing::KernelLabel;
+use crate::profile::GpuCounters;
 use crate::{UnifiedTensor, WgpuContext};
 use std::cell::OnceCell;
 use std::collections::HashMap;
@@ -696,6 +697,7 @@ impl ComputeEngine {
         groups: (u32, u32, u32),
         tune: Option<u64>,
     ) {
+        let started = ctx.counters.clock();
         let mut immediates = None;
         // A group that binds a buffer made for this dispatch alone is not
         // worth caching.
@@ -766,6 +768,7 @@ impl ComputeEngine {
             create()
         };
         ctx.counters.dispatches.fetch_add(1, Relaxed);
+        GpuCounters::add_since(&ctx.counters.record_nanos, started);
         ctx.record_dispatch(Dispatch {
             pipeline: Arc::clone(&kernel.pipeline),
             bind_group,

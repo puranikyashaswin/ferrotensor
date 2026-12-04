@@ -614,6 +614,14 @@ profile: median of <steps> optimizer steps by wall time
   step wall time             <ms> ms
   waiting on the GPU         <ms> ms
   in readbacks               <ms> ms
+  recording dispatches       <ms> ms
+  encoding passes            <ms> ms
+  in queue submit            <ms> ms
+  creating pool buffers      <ms> ms
+  in device polls            <ms> ms
+  other host work            <ms> ms
+  GPU first to last stamp    <ms> ms
+  GPU idle between kernels   <ms> ms
   dispatches                 <count> /step
   compute passes             <count> /step
   bind groups                <count> /step
@@ -626,7 +634,35 @@ profile: median of <steps> optimizer steps by wall time
   upload bytes               <bytes> /step
   readbacks                  <count> /step
   readback bytes             <bytes> /step
+  pool buffers created       <count> /step
+  pool buffers reused        <count> /step
+  empty dispatch floor       <ms> ms (<n> dispatches x <us> us, one-element add)
 ```
+
+The host times are measured only under `--profile` (the context counts
+them from the first step; without `--profile` each place costs one relaxed
+load). `recording dispatches` is the time to prepare each dispatch (bind
+group lookup or creation, uniform buffers) before it is queued; `encoding
+passes` is the time to write the queued dispatches into compute passes;
+`in queue submit` is `finish` and `queue.submit`, in which wgpu also runs
+its device maintenance; `creating pool buffers` is the time in
+`create_buffer` for requests no idle buffer served. `in device polls` is
+inside the waits as well as outside them, so it is not part of the sum.
+`other host work` is the step wall time minus recording, encoding, submit,
+pool creation and the wait for the GPU: the data loader, the autograd graph
+and the optimizer's host code. `GPU first to last stamp` and `GPU idle
+between kernels` come from the timestamps (zero without them): the first is
+the GPU time from the first to the last timestamp of each submission, the
+second the part of it between one dispatch's end and the next one's start.
+The empty dispatch floor is the wall time of one add of two one-element
+tensors, measured after the run from 2,048 of them in one submission,
+times the dispatches of the step: the cheapest the step's dispatch count can
+be on that context.
+
+On an adapter that gives each dispatch its own pass for timestamps (Apple
+GPUs), the timestamps change the host times. `FERROTENSOR_PROFILE_KERNEL_TIMES=0`
+keeps `--profile` but writes no timestamps, so the host times are those of
+a normal run; the kernel table is then empty.
 
 The values in angle brackets are placeholders. Step time minus the time
 waiting on the GPU is roughly the time the host spends recording work;

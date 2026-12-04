@@ -527,6 +527,7 @@ impl WgpuContext {
         if dispatches.is_empty() {
             return encoder;
         }
+        let started = self.counters.clock();
         let timer = self.timer.as_ref().filter(|t| t.times_any(dispatches));
         // `None` when every timing slot is in flight: the dispatches then run
         // untimed, as without a timer.
@@ -548,6 +549,7 @@ impl WgpuContext {
             }
             drop(pass);
         }
+        GpuCounters::add_since(&self.counters.encode_nanos, started);
         dispatches.clear();
         encoder
     }
@@ -721,7 +723,9 @@ impl WgpuContext {
             self.counters.submits.fetch_add(1, Ordering::Relaxed);
             // wgpu maintains the device here: it destroys buffers whose work
             // has finished and runs the callbacks of finished submissions.
+            let started = self.counters.clock();
             self.queue.submit(Some(encoder.finish()));
+            GpuCounters::add_since(&self.counters.submit_nanos, started);
             if let Some(timer) = &self.timer {
                 timer.submitted(&mut pending.times);
             }
@@ -752,10 +756,14 @@ impl WgpuContext {
     /// timeout, a wrong submission index) are not expected.
     fn poll(&self) -> Result<(), ReadbackError> {
         self.counters.device_polls.fetch_add(1, Ordering::Relaxed);
-        self.device
+        let started = self.counters.clock();
+        let result = self
+            .device
             .poll(wgpu::PollType::Poll)
             .map(|_status| ())
-            .map_err(|e| ReadbackError::Poll(Arc::new(e)))
+            .map_err(|e| ReadbackError::Poll(Arc::new(e)));
+        GpuCounters::add_since(&self.counters.poll_nanos, started);
+        result
     }
 
     /// Byte counters of this context's tensors: live, peak, idle in the
@@ -766,7 +774,21 @@ impl WgpuContext {
 
     /// Totals of the GPU work recorded and waited for on this context.
     pub fn gpu_counters(&self) -> GpuCounterSnapshot {
-        self.counters.snapshot()
+        let mut snapshot = self.counters.snapshot();
+        snapshot.pool_alloc_time = self.pool.creation_time();
+        if let Some(timer) = self.timer.as_ref().filter(|timer| timer.all) {
+            (snapshot.gpu_span_time, snapshot.gpu_gap_time) = timer.span_and_gap();
+        }
+        snapshot
+    }
+
+    /// Starts timing the host side of the GPU work: recording dispatches,
+    /// encoding and submitting them, device polls and creating pool buffers.
+    /// The times appear in [`gpu_counters`](Self::gpu_counters) from now on.
+    /// Until this is called each timed place costs one relaxed load.
+    pub fn enable_host_timing(&self) {
+        self.counters.host_timing.store(true, Ordering::Relaxed);
+        self.pool.enable_creation_timing();
     }
 
     /// The runtime checks the built-in kernels are compiled with, read from

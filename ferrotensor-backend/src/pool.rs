@@ -1,7 +1,7 @@
 use crate::bind_cache::BindGroupCache;
 use crate::memory::{wgpu_buffer_size, MemoryTracker};
 use std::collections::{BTreeMap, HashMap, VecDeque};
-use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Mutex};
 use wgpu::{Buffer, BufferDescriptor, BufferUsages, Device};
 
@@ -101,6 +101,10 @@ pub struct BufferPool {
     bind_groups: Arc<BindGroupCache>,
     created: AtomicU64,
     reused: AtomicU64,
+    /// Whether `create_nanos` runs (host timing for `--profile`).
+    time_creates: AtomicBool,
+    /// Wall time spent in `create_buffer` for requests no idle buffer served.
+    create_nanos: AtomicU64,
     /// Buffers in use that are larger than the tensor they hold, with the
     /// tensor's bytes after wgpu's rounding.
     bound: Mutex<HashMap<Buffer, u64>>,
@@ -231,6 +235,8 @@ impl BufferPool {
             bind_groups: Arc::new(BindGroupCache::default()),
             created: AtomicU64::new(0),
             reused: AtomicU64::new(0),
+            time_creates: AtomicBool::new(false),
+            create_nanos: AtomicU64::new(0),
             bound: Mutex::new(HashMap::new()),
         }
     }
@@ -315,6 +321,18 @@ impl BufferPool {
         self.created.load(Relaxed)
     }
 
+    /// Starts timing the buffers this pool creates, for
+    /// [`creation_time`](Self::creation_time).
+    pub fn enable_creation_timing(&self) {
+        self.time_creates.store(true, Relaxed);
+    }
+
+    /// Wall time spent creating buffers since
+    /// [`enable_creation_timing`](Self::enable_creation_timing).
+    pub fn creation_time(&self) -> std::time::Duration {
+        std::time::Duration::from_nanos(self.create_nanos.load(Relaxed))
+    }
+
     /// Requests served by an idle buffer.
     pub fn buffers_reused(&self) -> u64 {
         self.reused.load(Relaxed)
@@ -359,12 +377,20 @@ impl BufferPool {
         } else {
             exact
         };
+        let started = self
+            .time_creates
+            .load(Relaxed)
+            .then(std::time::Instant::now);
         let buffer = Arc::new(device.create_buffer(&BufferDescriptor {
             label: Some("Pooled Buffer"),
             size: created,
             usage: self.usage,
             mapped_at_creation: false,
         }));
+        if let Some(started) = started {
+            let nanos = u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX);
+            self.create_nanos.fetch_add(nanos, Relaxed);
+        }
         self.note_bound(&buffer, exact);
         buffer
     }
