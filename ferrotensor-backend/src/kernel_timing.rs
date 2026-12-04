@@ -7,6 +7,11 @@
 //! wait for the GPU reads the mapped buffers and adds each pair's difference
 //! to its kernel. Timing never adds a wait of its own.
 //!
+//! A device allows only so many query sets (Metal fails the 33rd), so a timer
+//! makes at most `MAX_SLOTS` of them. When all are in flight, the dispatches
+//! of the next submission run untimed and are counted in
+//! `KernelTimer::untimed`, rather than waiting for the GPU or failing.
+//!
 //! A timestamp records when the GPU reached that point of its command
 //! stream, so a kernel's time includes the barrier before it, and the sum
 //! over kernels leaves out time the GPU spent idle between them. The table
@@ -188,6 +193,34 @@ fn add_timestamp_pairs(
     }
 }
 
+/// Most slots (query set and two buffers) one timer makes. Metal's counter
+/// sample buffers stop at 32 per device (the 33rd fails with "Cannot
+/// allocate sample buffer" and the wgpu error that follows is fatal), so a
+/// timer stays well below that.
+pub(crate) const MAX_SLOTS: usize = 16;
+
+/// Where the slot for a submission comes from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SlotSource {
+    /// A slot whose readback has been collected.
+    Free,
+    /// A new slot, below the cap.
+    Create,
+    /// All slots are in flight: the submission is not timed.
+    None,
+}
+
+/// Where a slot comes from when `free` slots are idle and `created` exist.
+fn slot_source(free: usize, created: usize, max: usize) -> SlotSource {
+    if free > 0 {
+        SlotSource::Free
+    } else if created < max {
+        SlotSource::Create
+    } else {
+        SlotSource::None
+    }
+}
+
 const MAPPING: u8 = 0;
 const MAPPED: u8 = 1;
 const MAP_FAILED: u8 = 2;
@@ -223,6 +256,10 @@ pub(crate) struct PendingTimes {
 #[derive(Debug, Default)]
 struct TimerState {
     free: Vec<TimingSlot>,
+    /// Slots made so far, free or in flight.
+    created: usize,
+    /// Dispatches that ran untimed because every slot was in flight.
+    untimed: u64,
     in_flight: Vec<InFlight>,
     totals: HashMap<KernelLabel, KernelTime>,
     /// Times of tagged dispatches read back and not yet taken.
@@ -260,10 +297,36 @@ impl KernelTimer {
         }
     }
 
-    fn slot(&self, device: &Device) -> TimingSlot {
-        if let Some(slot) = self.lock().free.pop() {
-            return slot;
+    /// Gives `times` a slot if it has none, reading back finished
+    /// submissions first. Returns false, with nothing changed, when every slot
+    /// is in flight; the caller then encodes `dispatches` untimed.
+    fn reserve(&self, device: &Device, times: &mut PendingTimes, dispatches: usize) -> bool {
+        if times.slot.is_some() {
+            return true;
         }
+        self.collect();
+        let mut state = self.lock();
+        match slot_source(state.free.len(), state.created, MAX_SLOTS) {
+            SlotSource::Free => times.slot = state.free.pop(),
+            SlotSource::Create => {
+                state.created += 1;
+                drop(state);
+                times.slot = Some(self.new_slot(device));
+            }
+            SlotSource::None => {
+                state.untimed += dispatches as u64;
+                return false;
+            }
+        }
+        true
+    }
+
+    /// Dispatches that ran untimed because every slot was in flight.
+    pub(crate) fn untimed(&self) -> u64 {
+        self.lock().untimed
+    }
+
+    fn new_slot(&self, device: &Device) -> TimingSlot {
         let bytes = u64::from(self.queries_per_submit) * u64::from(wgpu::QUERY_SIZE);
         let buffer = |usage| {
             device.create_buffer(&wgpu::BufferDescriptor {
@@ -303,20 +366,24 @@ impl KernelTimer {
     }
 
     /// Encodes `dispatches`, a timestamp pair for each that gets one, and
-    /// returns how many compute passes that took.
+    /// returns how many compute passes that took; `None`, with nothing
+    /// encoded, when every slot is in flight.
     pub(crate) fn encode(
         &self,
         device: &Device,
         encoder: &mut CommandEncoder,
         dispatches: &[Dispatch],
         times: &mut PendingTimes,
-    ) -> u64 {
+    ) -> Option<u64> {
+        if !self.reserve(device, times, dispatches.len()) {
+            return None;
+        }
         let PendingTimes {
             slot,
             labels,
             tunes,
         } = times;
-        let queries = &slot.get_or_insert_with(|| self.slot(device)).queries;
+        let queries = &slot.as_ref()?.queries;
         debug_assert!(
             2 * (labels.len() + dispatches.len()) <= self.queries_per_submit as usize,
             "a submission holds at most queries_per_submit / 2 dispatches"
@@ -341,7 +408,7 @@ impl KernelTimer {
                         dispatch.encode(&mut pass);
                     }
                 }
-                1
+                Some(1)
             }
             KernelTimingMode::PassBoundaries => {
                 let mut passes = 0;
@@ -373,7 +440,7 @@ impl KernelTimer {
                     }
                     passes += 1;
                 }
-                passes
+                Some(passes)
             }
         }
     }
@@ -419,6 +486,7 @@ impl KernelTimer {
             in_flight,
             totals,
             samples,
+            ..
         } = &mut *state;
         let mut i = 0;
         while i < in_flight.len() {
@@ -557,6 +625,17 @@ mod tests {
         );
         assert_eq!(step.total(), Duration::from_nanos(2_600));
         assert_eq!(later.since(&later), KernelTimes::default());
+    }
+
+    #[test]
+    fn a_slot_comes_from_the_free_ones_then_new_ones_up_to_the_cap() {
+        assert_eq!(slot_source(2, 5, 16), SlotSource::Free);
+        assert_eq!(slot_source(1, 16, 16), SlotSource::Free);
+        assert_eq!(slot_source(0, 0, 16), SlotSource::Create);
+        assert_eq!(slot_source(0, 15, 16), SlotSource::Create);
+        assert_eq!(slot_source(0, 16, 16), SlotSource::None);
+        // Below Metal's limit of 32 counter sample buffers per device.
+        const { assert!(MAX_SLOTS < 32) };
     }
 
     #[test]
