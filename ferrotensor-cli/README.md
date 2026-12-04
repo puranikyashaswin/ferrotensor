@@ -221,7 +221,7 @@ lora`; `pretrain` has no such flag.
 ## Scripting: `--json` and exit codes
 
 `plan`, `finetune`, `train`, `eval`, `generate`, `chat`, `merge`,
-`export-gguf`, `pretrain` and `info` take `--json`: stdout then carries one JSON object when the
+`export-gguf`, `pack`, `pretrain` and `info` take `--json`: stdout then carries one JSON object when the
 command ends, and progress and other text go to stderr (`generate` and `chat`
 stream their text there too). On an error stdout carries
 `{"error": "<message>"}`. `chat --json` is the exception: it prints one JSON
@@ -844,6 +844,40 @@ comparison; the numbers are in
 [benchmarks/RESULTS.md](../benchmarks/RESULTS.md#real-hardware-run-16-november-2026).
 For Qwen2.5-0.5B-Instruct the script matched 16 tokens on each of three prompts, with
 llama.cpp at `244640b` (CPU build) and `generate` on an NVIDIA H100 NVL.
+
+## One file for every runtime: `pack`
+
+`pack` writes the same model directory as `export-gguf` does, as a FerroPack
+file, named `FILE.ft.gguf`: a valid GGUF version 3 file with a Ferrotensor
+tail after its data region.
+
+```bash
+cargo run -p ferrotensor-cli --release -- pack \
+  --model ./data/models/SmolLM2-135M-sft --out ./data/SmolLM2-135M-sft.ft.gguf
+```
+
+llama.cpp, Ollama, LM Studio and Lemonade load the file as any GGUF file and
+ignore the tail, so `llama-cli -m FILE.ft.gguf` and an Ollama `Modelfile` with
+`FROM ./FILE.ft.gguf` work as with an `export-gguf` file. The GGUF part holds
+the same tensors, in f16 for 2-D weights and f32 for norms and biases, with
+`general.alignment` 16384 and the extra keys `ferrotensor.format`,
+`ferrotensor.version`, `ferrotensor.min_reader`, `ferrotensor.tail.offset`,
+`ferrotensor.tail.size` and `ferrotensor.tail.hash`.
+
+The tail holds a 64-byte header (`FTPK`), a JSON index and blobs that each
+start on a 16 KiB boundary. The blobs are an own `[K, N]` f16 copy of every
+linear weight, which is the layout the loader uploads (the transpose of the
+Hugging Face `[out, in]` rows, rounded to f16), the bytes of `tokenizer.json`
+and `config.json`, and, with `--lora`, the adapter unmerged (f32 tensors and a
+`lora.json`). The embedding, the norms and the biases have no second copy: the
+index points into the GGUF part. A tied head has no tensor of its own; an
+untied `lm_head` is a linear and has a copy. The hash fields are placeholders
+that readers ignore. `--lora` keeps the adapter next to the base model, so
+llama.cpp and Ollama run the base model; use `export-gguf --lora` for a
+merged file. A PiSSA adapter, an existing `--out`, a tokenizer that
+`export-gguf` refuses and the other inputs `export-gguf` refuses exit with
+code 2. `--json` prints
+`{"out_file", "gguf_tensors", "tail_tensors", "tail_bytes", "file_bytes"}`.
 
 ## Train from scratch: `pretrain`
 
