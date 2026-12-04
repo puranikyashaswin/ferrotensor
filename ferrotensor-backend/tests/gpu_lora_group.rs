@@ -157,6 +157,43 @@ const CASES: &[Case] = &[
         spare: 0,
         k: 1000,
     },
+    // Row counts around the tile of the gradient kernel: below it, an exact
+    // tile, one row more, and more rows than the most tiles allow.
+    Case {
+        m: 7,
+        ns: &[70, 33, 33],
+        rank: 8,
+        spare: 0,
+        k: 45,
+    },
+    Case {
+        m: 64,
+        ns: &[70, 33, 33],
+        rank: 8,
+        spare: 0,
+        k: 45,
+    },
+    Case {
+        m: 65,
+        ns: &[70, 33, 33],
+        rank: 8,
+        spare: 0,
+        k: 45,
+    },
+    Case {
+        m: 4100,
+        ns: &[96, 40, 40],
+        rank: 8,
+        spare: 0,
+        k: 70,
+    },
+    Case {
+        m: 4100,
+        ns: &[130],
+        rank: 5,
+        spare: 0,
+        k: 70,
+    },
 ];
 
 /// The inputs of one case, as host vectors.
@@ -366,6 +403,77 @@ fn grads_grouped_match_cpu_when_accumulating_and_storing() {
                     1e-4,
                 );
             }
+        }
+    }
+}
+
+#[test]
+#[ignore = "needs a GPU; run with --ignored --test-threads=1"]
+fn zero_b_gives_zero_grad_a_exactly_and_the_right_grad_b() {
+    let (_lock, g) = gpu();
+    for (seed, c) in CASES.iter().enumerate() {
+        let d = data(c, 100 * seed as u64 + 5000);
+        let (m, rank, ld, k) = (c.m, c.rank, c.ld(), c.k);
+        let zeros: Vec<_> = (0..c.ns.len())
+            .map(|p| upload(&vec![0.0; rank * c.ns[p]], &[rank, c.ns[p]]))
+            .collect();
+        let dy: Vec<_> = (0..c.ns.len())
+            .map(|p| upload(&d.dy[p], &[m, c.ns[p]]))
+            .collect();
+        let du = upload(&vec![f32::NAN; m * ld], &[m, ld]);
+        let projs: Vec<_> = (0..c.ns.len())
+            .map(|p| LoraProj {
+                b: &zeros[p],
+                act: &dy[p],
+                scale: scale(p),
+            })
+            .collect();
+        g.engine.lora_du_grouped(&g.ctx, &du, &projs).unwrap();
+        let (x, u) = (upload(&d.x, &[m, k]), upload(&d.u, &[m, ld]));
+        let ga: Vec<_> = (0..c.ns.len())
+            .map(|_| upload(&vec![f32::NAN; k * rank], &[k, rank]))
+            .collect();
+        let gb: Vec<_> = (0..c.ns.len())
+            .map(|p| upload(&vec![f32::NAN; rank * c.ns[p]], &[rank, c.ns[p]]))
+            .collect();
+        let gp: Vec<_> = (0..c.ns.len())
+            .map(|p| LoraGrad {
+                dy: &dy[p],
+                grad_a: &ga[p],
+                grad_b: &gb[p],
+                scale: scale(p),
+            })
+            .collect();
+        g.engine
+            .lora_grads_grouped(&g.ctx, [&x, &u, &du], &gp, 0.0)
+            .unwrap();
+        for p in 0..c.ns.len() {
+            // B = 0 makes dU = 0 (the NaN fill is overwritten), so every
+            // element of grad_A is exactly 0, not just close to it.
+            assert!(
+                read(&ga[p]).iter().all(|v| *v == 0.0),
+                "grad_A of {} projection {p} is not 0",
+                c.name()
+            );
+            let n = c.ns[p];
+            let mut want_b = vec![0.0f32; rank * n];
+            for j in 0..rank {
+                for col in 0..n {
+                    let mut acc = 0.0f64;
+                    for i in 0..m {
+                        acc +=
+                            f64::from(d.u[i * ld + p * rank + j]) * f64::from(d.dy[p][i * n + col]);
+                    }
+                    want_b[j * n + col] = (f64::from(scale(p)) * acc) as f32;
+                }
+            }
+            assert_close(
+                &format!("grad_B {} projection {p}", c.name()),
+                &read(&gb[p]),
+                &want_b,
+                1e-3,
+                1e-4,
+            );
         }
     }
 }

@@ -1,6 +1,8 @@
 //! Gradients that matmuls add straight into a gradient slot, and the fused
-//! LoRA linear op: the same bits as the separate ops, and the values of a
-//! CPU reference.
+//! LoRA linear op: the same bits as the separate ops for the output and the
+//! gradients of `x` and `w`, the same values to 1e-5 for the adapter
+//! gradients (their row sums run in tiles), and the values of a CPU
+//! reference.
 //!
 //! These need a real GPU, so they are `#[ignore]`d by default. Run them with:
 //!
@@ -214,7 +216,7 @@ fn two_passes(
 
 #[test]
 #[ignore = "needs a GPU"]
-fn lora_matmul_matches_the_separate_ops_bit_for_bit_and_the_cpu() {
+fn lora_matmul_matches_the_separate_ops_and_the_cpu() {
     let (ctx, engine) = setup();
     // 16 / 12 is not a power of two, so its rounding shows; 2 and 1 are exact.
     for (half_w, train_w, scale) in [
@@ -230,7 +232,18 @@ fn lora_matmul_matches_the_separate_ops_bit_for_bit_and_the_cpu() {
         assert_eq!(bits(&fused_out), bits(&sep_out), "{label}: output");
         let names = layers.leaves().into_iter().map(|(name, _)| name);
         for (name, (f, s)) in names.zip(fused_grads.iter().zip(&sep_grads)) {
-            assert_eq!(bits(f), bits(s), "{label}: gradient of {name}");
+            if name.starts_with('a') || name.starts_with('b') {
+                // The adapter gradients sum the rows in tiles, so the last
+                // bits differ from the separate matmuls.
+                assert_close_within(
+                    &format!("{label}: gradient of {name}, fused against separate"),
+                    f,
+                    &f64s(s),
+                    1e-5,
+                );
+            } else {
+                assert_eq!(bits(f), bits(s), "{label}: gradient of {name}");
+            }
         }
 
         // CPU reference, f64: y = sum_i x w_i + s (x a_i) b_i, and with

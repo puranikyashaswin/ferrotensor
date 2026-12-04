@@ -13,7 +13,9 @@
 //! - [`ComputeEngine::lora_du_grouped`]: `dU_g = s_g * dY_g @ B_g^T`, written
 //!   to the same side-by-side layout.
 //! - [`ComputeEngine::lora_grads_grouped`]: `grad_A_g += x^T @ dU_g` and
-//!   `grad_B_g += s_g * U_g^T @ dY_g`.
+//!   `grad_B_g += s_g * U_g^T @ dY_g`, as sums over the rows in tiles of
+//!   [`GRADS_TILE_ROWS`] rows (one dispatch) and a second dispatch that adds
+//!   the tile sums in a fixed order.
 //! - [`ComputeEngine::lora_mirror_f16`]: copies each f32 `A_g` into its
 //!   columns of an f16 weight matrix, to run again after every optimizer
 //!   step, adapter load and resume, or the copy goes stale.
@@ -39,6 +41,15 @@ const THREADS: u32 = 256;
 
 /// Largest workgroup count per grid dimension.
 const MAX_GROUPS: u32 = 65_535;
+
+/// Rows of `x` (tokens) one workgroup of the gradient kernel sums: a multiple
+/// of the 8 lanes that split them. A step has thousands of rows and only
+/// `k / 32` columns of workgroups per task, so the rows are cut into tiles
+/// to fill the device, and the tile sums are added by a second dispatch.
+const GRADS_TILE_ROWS: u32 = 64;
+
+/// Most tiles the rows are cut into.
+const GRADS_MAX_TILES: u32 = 64;
 
 /// A projection of [`ComputeEngine::lora_ub_grouped`] and
 /// [`ComputeEngine::lora_du_grouped`].
@@ -82,6 +93,7 @@ enum Kind {
     Ub,
     Du,
     Grads,
+    GradsReduce,
     Mirror,
 }
 
@@ -92,6 +104,7 @@ impl Kind {
             Self::Ub => "ub",
             Self::Du => "du",
             Self::Grads => "grads",
+            Self::GradsReduce => "gradsr",
             Self::Mirror => "mirror",
         }
     }
@@ -101,6 +114,7 @@ impl Kind {
             Self::Ub => "lora_ub",
             Self::Du => "lora_du",
             Self::Grads => "lora_grads",
+            Self::GradsReduce => "lora_grads_reduce",
             Self::Mirror => "lora_mirror",
         }
     }
@@ -151,6 +165,10 @@ fn slots(key: Key) -> Vec<Slot> {
             s.push(slot("u".into(), "read", "f32"));
             s.push(slot("du".into(), "read", "f32"));
             s.extend(per("dy", "read", "f32"));
+            s.push(slot("part".into(), "read_write", "f32"));
+        }
+        Kind::GradsReduce => {
+            s.push(slot("part".into(), "read", "f32"));
             s.extend(per("ga", "read_write", "f32"));
             s.extend(per("gb", "read_write", "f32"));
         }
@@ -223,7 +241,11 @@ pub(super) fn source(key: Key) -> Result<String, String> {
             ty = s.ty,
         );
     }
-    let params_len = if key.kind == Kind::Mirror { 2 } else { 3 };
+    let params_len = match key.kind {
+        Kind::Mirror => 2,
+        Kind::Grads | Kind::GradsReduce => 5,
+        Kind::Ub | Kind::Du => 3,
+    };
     decls += &format!(
         "@group(0) @binding({}) var<uniform> params: array<vec4<u32>, {params_len}>;\n",
         slots.len()
@@ -336,6 +358,15 @@ fn grid_check(what: &str, (x, y, z): (u32, u32, u32)) -> Result<(), String> {
         return Err(format!("{what}: a grid of {x} x {y} x {z} is too large"));
     }
     Ok(())
+}
+
+/// The rows per tile and the number of tiles for `m` rows: tiles of
+/// [`GRADS_TILE_ROWS`] rows, at most [`GRADS_MAX_TILES`] of them, with the
+/// rows per tile rounded up to the 8 lanes. A function of `m` alone.
+fn grads_tiles(m: u32) -> (u32, u32) {
+    let wanted = m.div_ceil(GRADS_TILE_ROWS).clamp(1, GRADS_MAX_TILES);
+    let rows = m.div_ceil(wanted).next_multiple_of(8);
+    (rows, m.div_ceil(rows))
 }
 
 impl ComputeEngine {
@@ -468,12 +499,17 @@ impl ComputeEngine {
         self.lora_group_run(ctx, key, &buffers, &params, groups)
     }
 
-    /// Accumulates both gradients of each projection in one dispatch:
+    /// Accumulates both gradients of each projection:
     /// `grad_A_g = beta * grad_A_g + x^T @ dU_g` and
     /// `grad_B_g = beta * grad_B_g + s_g * U_g^T @ dY_g`, where `U_g` and
     /// `dU_g` are columns `g * rank ..` of `u` and `du`. A `beta` of 0
     /// overwrites the gradients without reading them, 1 accumulates.
     /// `x` is f32 `[m, k]`, `u` and `du` f32 `[m, ld]`.
+    ///
+    /// Two dispatches: the first sums tiles of [`GRADS_TILE_ROWS`] rows in
+    /// separate workgroups into f32 partial sums, the second adds the tiles
+    /// of each element in order. The tile size depends on `m` alone, so the
+    /// bits depend on the inputs and nothing else.
     ///
     /// # Errors
     ///
@@ -500,24 +536,74 @@ impl ComputeEngine {
         for p in projs {
             sized(what, "grad_A", p.grad_a, k * d.rank as usize)?;
         }
+        let count = projs.len();
+        // The tasks in kernel order: grad_A of projection 0, grad_B of
+        // projection 0, grad_A of projection 1, ...; each task's sums sit at
+        // its offset in a tile, in the layout of the gradient itself.
+        let mut offsets = [0u32; 6];
+        let mut per_tile = 0u32;
+        for g in 0..count {
+            offsets[2 * g] = per_tile;
+            per_tile = per_tile
+                .checked_add(k32 * d.rank)
+                .ok_or_else(|| format!("{what}: the tile sums do not fit 32 bits"))?;
+            offsets[2 * g + 1] = per_tile;
+            per_tile = per_tile
+                .checked_add(d.ns[g] * d.rank)
+                .ok_or_else(|| format!("{what}: the tile sums do not fit 32 bits"))?;
+        }
+        let (tile_rows, tiles) = grads_tiles(d.m);
+        to_u32(
+            what,
+            "tiles * sums per tile",
+            per_tile as usize * tiles as usize,
+        )?;
+        let part = UnifiedTensor::empty(ctx, &[tiles as usize, per_tile as usize]);
+        let scales = scale_words(projs.iter().map(|p| p.scale));
+        let params = [
+            [d.m, k32, d.ld, beta.to_bits()],
+            [d.ns[0], d.ns[1], d.ns[2], tile_rows],
+            scales,
+            [offsets[0], offsets[1], offsets[2], offsets[3]],
+            [offsets[4], offsets[5], per_tile, tiles],
+        ]
+        .concat();
+        let cols = k32.max(d.max_n());
         let key = Key {
             kind: Kind::Grads,
-            count: projs.len() as u32,
+            count: count as u32,
             rank: d.rank,
         };
         let mut buffers: Vec<&Buffer> = vec![x.buffer(), u.buffer(), du.buffer()];
         buffers.extend(projs.iter().map(|p| p.dy.buffer()));
+        buffers.push(part.buffer());
+        self.lora_group_run(
+            ctx,
+            key,
+            &buffers,
+            &params,
+            (cols.div_ceil(32), tiles, 2 * key.count),
+        )?;
+        let key = Key {
+            kind: Kind::GradsReduce,
+            ..key
+        };
+        let mut buffers: Vec<&Buffer> = vec![part.buffer()];
         buffers.extend(projs.iter().map(|p| p.grad_a.buffer()));
         buffers.extend(projs.iter().map(|p| p.grad_b.buffer()));
-        let scales = scale_words(projs.iter().map(|p| p.scale));
-        let params = [
-            [d.m, k32, d.ld, beta.to_bits()],
-            [d.ns[0], d.ns[1], d.ns[2], 0],
-            scales,
-        ]
-        .concat();
-        let groups = (k32.max(d.max_n()).div_ceil(32), 1, 2 * key.count);
+        let groups = ((cols * d.rank).div_ceil(THREADS), 1, 2 * key.count);
         self.lora_group_run(ctx, key, &buffers, &params, groups)
+    }
+
+    /// Whether the kernels that reduce over rows ([`lora_du_grouped`](Self::lora_du_grouped)
+    /// and [`lora_grads_grouped`](Self::lora_grads_grouped)) run on this
+    /// device at `rank`: they need 256 threads and `rank * 1024` bytes of
+    /// workgroup memory.
+    pub fn lora_group_reduces(&self, rank: usize) -> bool {
+        rank > 0
+            && rank <= LORA_GROUP_MAX_RANK
+            && THREADS <= self.small_m_max_threads
+            && rank as u32 * THREADS * 4 <= self.small_m_max_bytes
     }
 
     /// Copies each f32 `A_g` (`[rows, rank]`) into columns `col0 ..
@@ -632,7 +718,13 @@ mod tests {
 
     fn keys() -> Vec<Key> {
         let mut keys = Vec::new();
-        for kind in [Kind::Ub, Kind::Du, Kind::Grads, Kind::Mirror] {
+        for kind in [
+            Kind::Ub,
+            Kind::Du,
+            Kind::Grads,
+            Kind::GradsReduce,
+            Kind::Mirror,
+        ] {
             for count in 1..=LORA_GROUP_MAX as u32 {
                 for rank in [1, 2, 3, 4, 8, 12, LORA_GROUP_MAX_RANK as u32] {
                     let key = Key { kind, count, rank };
@@ -717,7 +809,8 @@ mod tests {
             };
             assert_eq!(n(Kind::Ub), 1 + 2 * count);
             assert_eq!(n(Kind::Du), 1 + 2 * count);
-            assert_eq!(n(Kind::Grads), 3 + 3 * count);
+            assert_eq!(n(Kind::Grads), 4 + count);
+            assert_eq!(n(Kind::GradsReduce), 1 + 2 * count);
             assert_eq!(n(Kind::Mirror), 1 + count);
         }
         let names: Vec<_> = slots(Key {
@@ -728,10 +821,7 @@ mod tests {
         .into_iter()
         .map(|s| s.name)
         .collect();
-        assert_eq!(
-            names,
-            ["x", "u", "du", "dy0", "dy1", "ga0", "ga1", "gb0", "gb1"]
-        );
+        assert_eq!(names, ["x", "u", "du", "dy0", "dy1", "part"]);
     }
 
     #[test]
