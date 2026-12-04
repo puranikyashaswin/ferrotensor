@@ -584,23 +584,7 @@ impl Trainer {
                 let vocab = head.out_features();
                 let width = hidden.data.shape.last().copied().unwrap_or(1).max(1);
                 let rows = hidden.data.shape.iter().product::<usize>() / width;
-                // A spec that does not fit the rows is an error. After
-                // these checks `None` means that nothing is supervised.
-                check_row_split(rows, vocab, sequences)?;
-                let spec = match labels {
-                    Labels::Full(targets, masks) => {
-                        masked_ce_rows(rows, vocab, targets, masks, sequences, seed)
-                    }
-                    Labels::Gathered(head_rows) => {
-                        if head_rows.positions.len() != rows {
-                            return Err(TrainError(format!(
-                                "{} head rows for {rows} rows of hidden states",
-                                head_rows.positions.len()
-                            )));
-                        }
-                        head_rows.ce_rows(rows, seed)
-                    }
-                };
+                let spec = head_spec(rows, vocab, labels, sequences, seed)?;
                 match spec {
                     Some(spec) => Some(run_chunked_head(
                         head,
@@ -1106,6 +1090,33 @@ impl GpuCrossEntropy {
     }
 }
 
+/// The targets and gradient weights for the `rows` rows of hidden states of a
+/// chunked head over `vocab` classes. A spec that does not fit the rows is an
+/// error; after that, `None` means that nothing is supervised.
+fn head_spec(
+    rows: usize,
+    vocab: usize,
+    labels: Labels<'_>,
+    sequences: usize,
+    seed: f32,
+) -> Result<Option<CeRows>, TrainError> {
+    check_row_split(rows, vocab, sequences)?;
+    match labels {
+        Labels::Full(targets, masks) => {
+            Ok(masked_ce_rows(rows, vocab, targets, masks, sequences, seed))
+        }
+        Labels::Gathered(head_rows) => {
+            if head_rows.positions.len() != rows {
+                return Err(TrainError(format!(
+                    "{} head rows for {rows} rows of hidden states",
+                    head_rows.positions.len()
+                )));
+            }
+            Ok(head_rows.ce_rows(rows, seed))
+        }
+    }
+}
+
 /// What a micro-batch's loss is computed against.
 enum Labels<'a> {
     /// Logits of every position, with one target and mask entry per row.
@@ -1531,7 +1542,7 @@ pub fn masked_cross_entropy_from_logits(
 #[cfg(test)]
 #[allow(clippy::expect_used)]
 mod tests {
-    use super::{masked_cross_entropy_from_logits, padded_length};
+    use super::{head_spec, masked_cross_entropy_from_logits, padded_length, HeadRows, Labels};
     use crate::data::TrainingExample;
 
     #[test]
@@ -1543,6 +1554,48 @@ mod tests {
         assert_eq!(padded_length(61, 3, 0), 61);
         assert_eq!(padded_length(61, 4, 0), 61);
         assert_eq!(padded_length(214, 8, 0), 214);
+    }
+
+    /// Two sequences of 2,048 positions whose supervised positions (the
+    /// response tokens) number 600 and 413, so the gathered head has 1,013
+    /// rows: more than a Qwen-sized head forms whole, and odd.
+    #[test]
+    fn gathered_head_rows_need_no_even_split_over_the_sequences() {
+        let (seq_len, supervised) = (2_048_usize, [600_usize, 413]);
+        let vocab = 151_936;
+        let mut masks = vec![0u8; 2 * seq_len];
+        for (s, &count) in supervised.iter().enumerate() {
+            // The response is the tail of the real tokens, which end at 1,500.
+            masks[s * seq_len + 1_500 - count..s * seq_len + 1_500].fill(1);
+        }
+        let targets = vec![5u32; 2 * seq_len];
+        let head = HeadRows::select(&targets, &masks, 2, vocab).expect("some rows are supervised");
+        assert_eq!(head.positions.len(), 1_013);
+        let spec = head_spec(1_013, vocab, Labels::Gathered(&head), 2, 1.0)
+            .expect("a gathered head with an odd row count is valid")
+            .expect("rows are supervised");
+        assert_eq!(spec.tokens, vec![600, 413]);
+        assert_eq!(spec.ranges, vec![0..600, 600..1_013]);
+        // Each row's weight is seed over the supervised tokens of its sequence.
+        assert_eq!(spec.weights[0], 1.0 / 600.0);
+        assert_eq!(spec.weights[1_012], 1.0 / 413.0);
+    }
+
+    #[test]
+    fn full_head_rows_must_split_over_the_sequences() {
+        let targets = vec![5u32; 7];
+        let masks = vec![1u8; 7];
+        let err = head_spec(7, 10, Labels::Full(&targets, &masks), 2, 1.0)
+            .err()
+            .expect("7 rows are not 2 sequences");
+        assert_eq!(
+            err.to_string(),
+            "7 rows do not split into 2 equally long sequences"
+        );
+        let spec = head_spec(8, 10, Labels::Full(&[5; 8], &[1; 8]), 2, 1.0)
+            .expect("8 rows split")
+            .expect("rows are supervised");
+        assert_eq!(spec.tokens, vec![4, 4]);
     }
 
     #[test]
