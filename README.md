@@ -54,6 +54,9 @@ software versions and the commit.
   300-step row, and 100 test rows cannot tell 0.85 from 0.80 (standard error
   about 4 points). At the same default rate Ferrotensor 0.7.3 reached 0.77.
   MLX-LM decodes faster than Ferrotensor (206 against 182 tokens per second).
+- MLX-LM batches SFT examples by sorted length. The M2 speed numbers above
+  were measured before Ferrotensor did the same; `train` and `finetune` now
+  do ([results](benchmarks/RESULTS.md#batches-cut-by-length-on-the-m2)).
 - The M2 speed numbers come from builds whose changes are now in `develop`
   (#311, #313, #316) but not in a release. The A10G numbers come from the
   branch of #292, now in `develop`.

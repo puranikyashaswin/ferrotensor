@@ -848,6 +848,21 @@ by length as well (`--no-length-buckets` keeps the plain shuffle; see
   an epoch now holds the eight longest examples. `plan` already sizes its
   estimate on the longest batch (4,088 MiB for these examples).
 
+The same four-run race on `develop` after #318 (each batch's blocks run on
+its real rows, which already removed part of the padding cost): A is 20eb5fa,
+B is 4c7efeb, which adds this change.
+
+| Run | Median seconds per step | Held-out loss after | Peak GPU memory (tracked) |
+|---|---:|---:|---:|
+| A, plain shuffle | 0.3185 | 0.00158 | 1,568 MiB |
+| B, by length | 0.2984 | 0.00438 | 2,266 MiB |
+| B, by length (second run) | 0.2978 | 0.00438 | 2,266 MiB |
+| A, plain shuffle (second run) | 0.3174 | 0.00158 | 1,568 MiB |
+
+B took 0.2981 s per step against 0.3180 for A, 6.3% less. The peak is higher
+by 698 MiB because the batch of the longest examples is now always formed;
+the plain shuffle rarely forms it.
+
 ## Pretraining: AdamW and Muon, f32 and f16-mixed
 
 `ferrotensor pretrain` on the first 90 percent of the lines of tiny-shakespeare
