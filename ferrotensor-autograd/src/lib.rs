@@ -15,7 +15,7 @@
 
 use ferrotensor_backend::{
     AdamParams, AttentionOptions, ComputeEngine, DType, Epilogue, FlatLayout, LayerNormError,
-    RopeFreqs, UnifiedTensor, WgpuContext,
+    LoraGrad, RopeFreqs, UnifiedTensor, WgpuContext,
 };
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
@@ -547,6 +547,79 @@ impl LoraMatMulNode {
         engine.matmul_bt_into(&self.x.ctx, grad, &self.b.data, &g, ep);
         g
     }
+
+    /// Writes `grad_a = beta * grad_a + x^T g_xa` and `grad_b = beta * grad_b +
+    /// xa^T grad` with the token-tiled kernels of the grouped LoRA path: the
+    /// rows are summed in tiles by separate workgroups and the tile sums are
+    /// added in a fixed order, so the bits do not change from run to run.
+    /// Returns whether it ran; when it did not (an adapter that needs no
+    /// gradient, a tensor that is not f32, a device without the kernels)
+    /// nothing was written and the caller runs the separate matmuls.
+    fn tiled_grads(
+        &self,
+        engine: &ComputeEngine,
+        grad: &UnifiedTensor,
+        g_xa: &UnifiedTensor,
+        (grad_a, grad_b, beta): (&UnifiedTensor, &UnifiedTensor, f32),
+    ) -> bool {
+        if !(self.a.requires_grad && self.b.requires_grad)
+            || !engine.lora_group_reduces(self.xa.shape[1])
+        {
+            return false;
+        }
+        // `xa` already holds the scale, which `g_xa` has too: no scale here.
+        let proj = LoraGrad {
+            dy: grad,
+            grad_a,
+            grad_b,
+            scale: 1.0,
+        };
+        engine
+            .lora_grads_grouped(&self.x.ctx, [&self.x.data, &self.xa, g_xa], &[proj], beta)
+            .is_ok()
+    }
+
+    /// [`tiled_grads`](Self::tiled_grads) into the gradient slots of `a` and
+    /// `b`: in place when both slots hold a gradient nothing else shares,
+    /// else through fresh buffers that are added to what a slot held.
+    fn tiled_grads_into_slots(
+        &self,
+        engine: &ComputeEngine,
+        grad: &UnifiedTensor,
+        g_xa: &UnifiedTensor,
+    ) -> bool {
+        let ctx = &self.x.ctx;
+        let size = |t: &UnifiedTensor| t.shape.iter().product::<usize>();
+        let params = [&self.a, &self.b];
+        let in_place = params.iter().all(|p| {
+            p.grad
+                .borrow()
+                .as_ref()
+                .is_some_and(|g| g.is_unique() && size(g) == size(&p.data))
+        });
+        let targets = params.map(|p| match p.grad.borrow().as_ref() {
+            Some(g) if in_place => g.clone(),
+            _ => UnifiedTensor::empty(ctx, &p.data.shape),
+        });
+        let beta = if in_place { 1.0 } else { 0.0 };
+        if !self.tiled_grads(engine, grad, g_xa, (&targets[0], &targets[1], beta)) {
+            return false;
+        }
+        if !in_place {
+            for (p, target) in params.into_iter().zip(targets) {
+                let mut slot = p.grad.borrow_mut();
+                *slot = Some(match slot.take() {
+                    Some(existing) => {
+                        let sum = UnifiedTensor::empty(ctx, &p.data.shape);
+                        engine.add(ctx, &existing, &target, &sum);
+                        sum
+                    }
+                    None => target,
+                });
+            }
+        }
+        true
+    }
 }
 impl AutogradNode for LoraMatMulNode {
     fn inputs(&self) -> Vec<Tensor> {
@@ -567,12 +640,14 @@ impl AutogradNode for LoraMatMulNode {
         };
         let (grad_x, grad_w, grad_a, grad_b) =
             (slot(&self.x), slot(&self.w), slot(&self.a), slot(&self.b));
+        let mut tiled = false;
         if self.x.requires_grad || self.a.requires_grad {
             let g_xa = self.grad_xa(grad, engine);
             if self.x.requires_grad {
                 engine.matmul_bt_into(ctx, &g_xa, &self.a.data, &grad_x, Epilogue::STORE);
             }
-            if self.a.requires_grad {
+            tiled = self.tiled_grads(engine, grad, &g_xa, (&grad_a, &grad_b, 0.0));
+            if self.a.requires_grad && !tiled {
                 engine.matmul_at_into(ctx, &self.x.data, &g_xa, &grad_a, Epilogue::STORE);
             }
         }
@@ -582,7 +657,7 @@ impl AutogradNode for LoraMatMulNode {
         if self.w.requires_grad {
             engine.matmul_at_into(ctx, &self.x.data, grad, &grad_w, Epilogue::STORE);
         }
-        if self.b.requires_grad {
+        if self.b.requires_grad && !tiled {
             engine.matmul_at_into(ctx, &self.xa, grad, &grad_b, Epilogue::STORE);
         }
         vec![grad_x, grad_w, grad_a, grad_b]
@@ -592,11 +667,7 @@ impl AutogradNode for LoraMatMulNode {
     /// gradient before the base weight's, so every sum keeps its bits.
     fn backward_accumulate(&self, grad: &UnifiedTensor, engine: &ComputeEngine) -> bool {
         let ctx = &self.x.ctx;
-        if self.b.requires_grad {
-            self.b.accumulate_grad_with(engine, |out, ep| {
-                engine.matmul_at_into(ctx, &self.xa, grad, out, ep);
-            });
-        }
+        let mut tiled = false;
         if self.x.requires_grad || self.a.requires_grad {
             let g_xa = self.grad_xa(grad, engine);
             if self.x.requires_grad {
@@ -604,11 +675,17 @@ impl AutogradNode for LoraMatMulNode {
                     engine.matmul_bt_into(ctx, &g_xa, &self.a.data, out, ep);
                 });
             }
-            if self.a.requires_grad {
+            tiled = self.tiled_grads_into_slots(engine, grad, &g_xa);
+            if self.a.requires_grad && !tiled {
                 self.a.accumulate_grad_with(engine, |out, ep| {
                     engine.matmul_at_into(ctx, &self.x.data, &g_xa, out, ep);
                 });
             }
+        }
+        if self.b.requires_grad && !tiled {
+            self.b.accumulate_grad_with(engine, |out, ep| {
+                engine.matmul_at_into(ctx, &self.xa, grad, out, ep);
+            });
         }
         if self.x.requires_grad {
             self.x.accumulate_grad_with(engine, |out, ep| {
@@ -1634,7 +1711,11 @@ impl Tensor {
     /// The values are those of [`matmul`](Self::matmul), [`scale`](Self::scale)
     /// and [`add`](Self::add) applied in that order: the scale is applied to
     /// the rounded `x @ a`, and the adapter's product is added to the rounded
-    /// base product. Backward adds into the gradients in the same order.
+    /// base product. Backward adds into the gradients in the same order. The
+    /// gradients of `a` and `b` are sums over the rows that run in tiles with
+    /// the tile sums added in a fixed order (the grouped LoRA kernels): the
+    /// same bits on every run, and equal to the separate matmuls up to the
+    /// rounding of the sum.
     pub fn lora_matmul(
         x: &Tensor,
         w: &Tensor,

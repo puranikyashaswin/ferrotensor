@@ -85,34 +85,46 @@ fn lora_du(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index
 }
 
 //#kernel grads
-// Two products per projection, each a sum over the rows:
-//   grad_A_g[k, RANK] = beta * grad_A_g + x^T @ dU[:, g * RANK ..]
-//   grad_B_g[RANK, n_g] = beta * grad_B_g + s_g * U[:, g * RANK ..]^T @ dY_g
-// (a beta of 0 never reads the gradient). x is [rows, k]; U and dU have row
-// length params[0].z. Task t = workgroup_id.z is grad_A of projection t / 2
-// when even and grad_B when odd. A workgroup is 32 output rows of the
-// gradient (columns of x or dY_g) by 8 lanes that split the sum over rows,
-// added by a tree in a fixed order. params[0] = (rows, k, ld of U and dU,
-// beta bits).
+// Per-tile partial sums of two products per projection, each a sum over the
+// rows (tokens):
+//   dA_g[k, RANK] = x^T @ dU[:, g * RANK ..]
+//   dB_g[RANK, n_g] = U[:, g * RANK ..]^T @ dY_g
+// x is [rows, k]; U and dU have row length params[0].z. Task t =
+// workgroup_id.z is dA of projection t / 2 when even and dB when odd. The
+// rows are cut into tiles of params[1].w rows (a multiple of 8), tile =
+// workgroup_id.y. A workgroup is 32 output rows of the gradient (columns of
+// x or dY_g) by 8 lanes that split the rows of its tile, added by a tree in
+// a fixed order. Its sums go to part[tile * params[4].z + task_off(task) +
+// the element's index in the gradient's own layout]; lora_grads_reduce adds
+// the tiles. Nothing depends on the order workgroups run in, so every run
+// gives the same bits. params[0] = (rows, k, ld of U and dU, beta bits),
+// params[3] = (offsets of tasks 0 to 3), params[4] = (offsets of tasks 4
+// and 5, floats per tile, tiles, 0).
 var<workgroup> red: array<f32, RED_LEN>;
+
+fn task_off(t: u32) -> u32 {
+  if (t < 4u) { return params[3][t]; }
+  return params[4][t - 4u];
+}
 
 @compute @workgroup_size(256)
 fn lora_grads(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index) li: u32) {
   let m = params[0].x;
   let k = params[0].y;
   let ld = params[0].z;
-  let beta = bitcast<f32>(params[0].w);
   let task = wg.z;
   let cl = li % 32u;
   let lane = li / 32u;
   let c0 = wg.x * 32u + cl;
+  let r0 = wg.y * params[1].w;
+  let r1 = min(r0 + params[1].w, m);
   var acc: array<f32, RANK>;
   for (var j = 0u; j < RANK; j += 1u) { acc[j] = 0.0; }
 //#repeat
   if (task == $t0) {
     // Columns past the end read the last one; their sums are not stored.
     let cc = min(c0, k - 1u);
-    for (var r = lane; r < m; r += 8u) {
+    for (var r = r0 + lane; r < r1; r += 8u) {
       let p = x[r * k + cc];
       for (var j = 0u; j < RANK; j += 1u) {
         acc[j] = fma(p, du[r * ld + $gu * RANK + j], acc[j]);
@@ -122,7 +134,7 @@ fn lora_grads(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_in
   if (task == $t1) {
     let n = params[1][$gu];
     let cc = min(c0, n - 1u);
-    for (var r = lane; r < m; r += 8u) {
+    for (var r = r0 + lane; r < r1; r += 8u) {
       let p = dy$g[r * n + cc];
       for (var j = 0u; j < RANK; j += 1u) {
         acc[j] = fma(p, u[r * ld + $gu * RANK + j], acc[j]);
@@ -141,25 +153,58 @@ fn lora_grads(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_in
     workgroupBarrier();
   }
   if (lane == 0u) {
+    let base = wg.y * params[4].z + task_off(task);
 //#repeat
     if (task == $t0 && c0 < k) {
       for (var j = 0u; j < RANK; j += 1u) {
-        let i = c0 * RANK + j;
-        var o = red[j * 256u + li];
-        if (beta != 0.0) { o = o + beta * ga$g[i]; }
-        ga$g[i] = o;
+        part[base + c0 * RANK + j] = red[j * 256u + li];
       }
     }
     if (task == $t1 && c0 < params[1][$gu]) {
       for (var j = 0u; j < RANK; j += 1u) {
-        let i = j * params[1][$gu] + c0;
-        var o = bitcast<f32>(params[2][$gu]) * red[j * 256u + li];
-        if (beta != 0.0) { o = o + beta * gb$g[i]; }
-        gb$g[i] = o;
+        part[base + j * params[1][$gu] + c0] = red[j * 256u + li];
       }
     }
 //#end
   }
+}
+
+//#kernel gradsr
+// The gradients from the tile sums of the `grads` kernel, one thread per
+// element of one task (workgroup_id.z), the tiles added in order 0, 1, ...:
+//   grad_A_g = beta * grad_A_g + sum of tiles
+//   grad_B_g = beta * grad_B_g + s_g * sum of tiles
+// (a beta of 0 never reads the gradient). Parameters as for `grads`;
+// params[4].w is the number of tiles.
+fn task_off(t: u32) -> u32 {
+  if (t < 4u) { return params[3][t]; }
+  return params[4][t - 4u];
+}
+
+@compute @workgroup_size(256)
+fn lora_grads_reduce(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index) li: u32) {
+  let k = params[0].y;
+  let beta = bitcast<f32>(params[0].w);
+  let task = wg.z;
+  let i = wg.x * 256u + li;
+  let off = task_off(task);
+  let per_tile = params[4].z;
+  let tiles = params[4].w;
+//#repeat
+  if (task == $t0 && i < k * RANK) {
+    var sum = part[off + i];
+    for (var t = 1u; t < tiles; t += 1u) { sum += part[t * per_tile + off + i]; }
+    if (beta != 0.0) { sum = sum + beta * ga$g[i]; }
+    ga$g[i] = sum;
+  }
+  if (task == $t1 && i < params[1][$gu] * RANK) {
+    var sum = part[off + i];
+    for (var t = 1u; t < tiles; t += 1u) { sum += part[t * per_tile + off + i]; }
+    var o = bitcast<f32>(params[2][$gu]) * sum;
+    if (beta != 0.0) { o = o + beta * gb$g[i]; }
+    gb$g[i] = o;
+  }
+//#end
 }
 
 //#kernel mirror
