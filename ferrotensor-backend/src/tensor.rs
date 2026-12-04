@@ -749,42 +749,62 @@ fn upload_len(n: usize, dtype: DType) -> usize {
     }
 }
 
-/// Writes the `[cols, rows]` transpose of the row-major `[rows, cols]`
-/// matrix `src` into `out` as `dtype` values: f32 in native byte order (as
-/// `bytemuck` casts them for [`UnifiedTensor::new`]) or little-endian f16
-/// rounded by `half::f16::from_f32` (as in
-/// [`UnifiedTensor::from_f32_as_f16`]). Bytes past the values are left as
-/// they are. `out` is filled front to back.
-#[expect(
-    clippy::expect_used,
-    reason = "out holds one slot per value, see the length contract above"
-)]
+/// Source columns (rows of the transpose) in one piece of
+/// [`write_transposed`] work, and source rows in one of its tiles.
+const TRANSPOSE_TILE: usize = 64;
+
+/// Writes the `[cols, rows]` transpose of the row-major `[rows, cols]` matrix `src` into `out` as `dtype` values.
+// f32 goes in native byte order (as `bytemuck` casts them for `UnifiedTensor::new`) and f16 in
+// little-endian order, rounded as `half::f16::from_f32` rounds (as in
+// `UnifiedTensor::from_f32_as_f16`); bytes past the values are left as they are. Bands of
+// `TRANSPOSE_TILE` rows of the transpose go to the cores, and each band is filled in tiles of that
+// many source rows, so the strided reads down each source column stay in the cache instead of
+// walking whole columns one value at a time.
 fn write_transposed(src: &[f32], rows: usize, cols: usize, dtype: DType, out: &mut [u8]) {
-    debug_assert_eq!(src.len(), rows * cols);
-    debug_assert!(out.len() >= src.len() * dtype.size_bytes());
-    match dtype {
-        DType::FP32 => {
-            let mut chunks = out.as_chunks_mut::<4>().0.iter_mut();
-            for col in 0..cols {
-                for row in 0..rows {
-                    *chunks.next().expect("output holds every value") =
-                        src[row * cols + col].to_ne_bytes();
-                }
-            }
-        }
-        DType::FP16 => {
-            let mut chunks = out.as_chunks_mut::<2>().0.iter_mut();
-            for col in 0..cols {
-                for row in 0..rows {
-                    *chunks.next().expect("output holds every value") =
-                        half::f16::from_f32(src[row * cols + col]).to_le_bytes();
-                }
-            }
-        }
+    use half::slice::HalfFloatSliceExt;
+    let size = match dtype {
+        DType::FP32 => 4,
+        DType::FP16 => 2,
         DType::Q4 | DType::Q8 => {
             unreachable!("from_f32_transposed rejects the quantised types")
         }
+    };
+    debug_assert_eq!(src.len(), rows * cols);
+    debug_assert!(out.len() >= src.len() * size);
+    if src.is_empty() {
+        return;
     }
+    let bands: Vec<(usize, &mut [u8])> = out[..src.len() * size]
+        .chunks_mut(TRANSPOSE_TILE * rows * size)
+        .enumerate()
+        .collect();
+    crate::par::map(bands, |(band, bytes)| {
+        let first = band * TRANSPOSE_TILE;
+        let mut out_rows: Vec<&mut [u8]> = bytes.chunks_mut(rows * size).collect();
+        let mut values = [0f32; TRANSPOSE_TILE];
+        let mut halves = [half::f16::ZERO; TRANSPOSE_TILE];
+        for start in (0..rows).step_by(TRANSPOSE_TILE) {
+            let end = (start + TRANSPOSE_TILE).min(rows);
+            let values = &mut values[..end - start];
+            for (c, out_row) in out_rows.iter_mut().enumerate() {
+                for (v, row) in values.iter_mut().zip(start..end) {
+                    *v = src[row * cols + first + c];
+                }
+                let dst = &mut out_row[start * size..end * size];
+                if dtype == DType::FP32 {
+                    for (d, v) in dst.as_chunks_mut::<4>().0.iter_mut().zip(values.iter()) {
+                        *d = v.to_ne_bytes();
+                    }
+                } else {
+                    let halves = &mut halves[..values.len()];
+                    halves.convert_from_f32_slice(values);
+                    for (d, h) in dst.as_chunks_mut::<2>().0.iter_mut().zip(halves.iter()) {
+                        *d = h.to_le_bytes();
+                    }
+                }
+            }
+        }
+    });
 }
 
 /// The first `len` half-precision values packed two to a word in `words`
@@ -1043,6 +1063,12 @@ mod tests {
             (5, 5),
             (17, 33),
             (64, 48),
+            // Several bands and tiles, with a part-filled last one of each.
+            (65, 129),
+            (129, 65),
+            (1, 200),
+            (200, 1),
+            (150, 257),
         ] {
             let src = pseudo_random_bits(rows * cols, (rows * 131 + cols) as u64);
             assert_same(&src, rows, cols);
