@@ -557,3 +557,43 @@ fn exact_size_groups_follow_the_tensor_length() {
     engine.add(&ctx, &a, &b, &out);
     assert_eq!(bind_counts(&ctx, &before), (0, 1, 0), "the same length");
 }
+
+#[test]
+#[ignore = "needs a GPU"]
+fn host_time_is_zero_until_enabled_then_counts_the_host_side() {
+    let ctx = pollster::block_on(WgpuContext::new());
+    let engine = ComputeEngine::new(&ctx);
+    let a = UnifiedTensor::new(&ctx, &[1.0; N], &[N]);
+    let b = UnifiedTensor::new(&ctx, &[2.0; N], &[N]);
+    let c = UnifiedTensor::empty(&ctx, &[N]);
+    ctx.synchronize();
+
+    let before = ctx.gpu_counters();
+    engine.add(&ctx, &a, &b, &c);
+    ctx.synchronize();
+    let off = ctx.gpu_counters().since(&before);
+    assert_eq!(off.record_time, std::time::Duration::ZERO);
+    assert_eq!(off.encode_time, std::time::Duration::ZERO);
+    assert_eq!(off.submit_time, std::time::Duration::ZERO);
+    assert_eq!(off.poll_time, std::time::Duration::ZERO);
+
+    ctx.enable_host_timing();
+    let before = ctx.gpu_counters();
+    let started = Instant::now();
+    for _ in 0..16 {
+        engine.add(&ctx, &a, &b, &c);
+    }
+    ctx.synchronize();
+    let wall = started.elapsed();
+    let on = ctx.gpu_counters().since(&before);
+    assert_eq!(on.dispatches, 16);
+    assert_eq!(on.submits, 1);
+    assert!(on.record_time > std::time::Duration::ZERO, "{on:?}");
+    assert!(on.encode_time > std::time::Duration::ZERO, "{on:?}");
+    assert!(on.submit_time > std::time::Duration::ZERO, "{on:?}");
+    assert!(on.poll_time > std::time::Duration::ZERO, "{on:?}");
+    assert!(
+        on.record_time + on.encode_time + on.submit_time <= wall,
+        "host work is a part of the wall time: {on:?} in {wall:?}"
+    );
+}

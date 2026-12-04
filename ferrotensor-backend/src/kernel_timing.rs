@@ -193,6 +193,33 @@ fn add_timestamp_pairs(
     }
 }
 
+/// The GPU time one submission took from its first timestamp to its last, and
+/// the part of it between the end of one dispatch's pair and the start of the
+/// next: the idle time between kernels. A pair that runs backwards (a counter
+/// that wrapped) is skipped.
+fn span_and_gap(ticks: &[u64], period_ns: f32) -> (Duration, Duration) {
+    let to_duration =
+        |ticks: u64| Duration::from_nanos((ticks as f64 * f64::from(period_ns)) as u64);
+    let mut pairs = ticks
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .filter(|pair| pair[1] >= pair[0]);
+    let Some(first) = pairs.next() else {
+        return (Duration::ZERO, Duration::ZERO);
+    };
+    let mut last_end = first[1];
+    let mut gap_ticks = 0u64;
+    for pair in pairs {
+        gap_ticks += pair[0].saturating_sub(last_end);
+        last_end = last_end.max(pair[1]);
+    }
+    (
+        to_duration(last_end.saturating_sub(first[0])),
+        to_duration(gap_ticks),
+    )
+}
+
 /// Most slots (query set and two buffers) one timer makes. Metal's counter
 /// sample buffers stop at 32 per device (the 33rd fails with "Cannot
 /// allocate sample buffer" and the wgpu error that follows is fatal), so a
@@ -262,6 +289,10 @@ struct TimerState {
     untimed: u64,
     in_flight: Vec<InFlight>,
     totals: HashMap<KernelLabel, KernelTime>,
+    /// Sum over submissions of the GPU time from first to last timestamp,
+    /// and the idle time between kernels inside it.
+    span: Duration,
+    gap: Duration,
     /// Times of tagged dispatches read back and not yet taken.
     samples: Vec<(u64, Option<Duration>)>,
 }
@@ -486,6 +517,8 @@ impl KernelTimer {
             in_flight,
             totals,
             samples,
+            span,
+            gap,
             ..
         } = &mut *state;
         let mut i = 0;
@@ -506,6 +539,10 @@ impl KernelTimer {
                         drop(view);
                         if self.all {
                             add_timestamp_pairs(totals, &done.labels, &ticks, self.period_ns);
+                            let (submission_span, submission_gap) =
+                                span_and_gap(&ticks, self.period_ns);
+                            *span += submission_span;
+                            *gap += submission_gap;
                         }
                         samples.extend(tagged_samples(&done.tunes, &ticks, self.period_ns));
                         done.slot.readback.unmap();
@@ -526,6 +563,13 @@ impl KernelTimer {
     /// forgotten once taken.
     pub(crate) fn take_samples(&self) -> Vec<(u64, Option<Duration>)> {
         std::mem::take(&mut self.lock().samples)
+    }
+
+    /// The summed GPU time from first to last timestamp of each collected
+    /// submission, and the idle time between kernels inside those spans.
+    pub(crate) fn span_and_gap(&self) -> (Duration, Duration) {
+        let state = self.lock();
+        (state.span, state.gap)
     }
 
     /// Totals of every timestamp collected so far.
@@ -577,6 +621,24 @@ mod tests {
                 gpu_time: Duration::from_nanos(14),
             }
         );
+    }
+
+    #[test]
+    fn span_and_gap_split_a_submission_into_busy_and_idle_time() {
+        // Ticks of 2 ns: kernels at 1000..1100, 1110..1117 and 1120..1170,
+        // so the span is 170 ticks and the gaps are 10 and 3 ticks.
+        let ticks = [1_000, 1_100, 1_110, 1_117, 1_120, 1_170];
+        assert_eq!(
+            span_and_gap(&ticks, 2.0),
+            (Duration::from_nanos(340), Duration::from_nanos(26))
+        );
+        // A pair that runs backwards is skipped and adds no gap.
+        let wrapped = [1_000, 1_100, 900, 10, 1_110, 1_117];
+        assert_eq!(
+            span_and_gap(&wrapped, 1.0),
+            (Duration::from_nanos(117), Duration::from_nanos(10))
+        );
+        assert_eq!(span_and_gap(&[], 2.0), (Duration::ZERO, Duration::ZERO));
     }
 
     #[test]

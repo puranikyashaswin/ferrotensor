@@ -4,7 +4,8 @@
 //! the GPU time of each kernel when the adapter has timestamp queries.
 
 use ferrotensor_backend::{
-    GpuCounterSnapshot, KernelTimes, KernelTiming, KernelTimingMode, WgpuContext,
+    ComputeEngine, GpuCounterSnapshot, KernelTimes, KernelTiming, KernelTimingMode, UnifiedTensor,
+    WgpuContext,
 };
 use serde_json::{json, Map, Value};
 use std::path::Path;
@@ -14,9 +15,21 @@ use std::time::{Duration, Instant};
 /// File name of the JSON report in the run's output directory.
 pub const FILE_NAME: &str = "profile.json";
 
+/// Environment variable that turns the timestamps of `--profile` off when it
+/// is `0`, `false`, `off` or `no`: the report then has the host times and the
+/// counts only. On an adapter that cannot write timestamps inside a pass
+/// (Apple GPUs), timestamps give every dispatch its own compute pass, which
+/// changes the host time being measured.
+pub const KERNEL_TIMES_ENV: &str = "FERROTENSOR_PROFILE_KERNEL_TIMES";
+
 /// The kernel timing a command with `--profile` opens its context with.
 pub fn kernel_timing(profile: bool) -> KernelTiming {
-    if profile {
+    kernel_timing_from(profile, std::env::var(KERNEL_TIMES_ENV).ok().as_deref())
+}
+
+fn kernel_timing_from(profile: bool, env: Option<&str>) -> KernelTiming {
+    let off = matches!(env.map(str::trim), Some("0" | "false" | "off" | "no"));
+    if profile && !off {
         KernelTiming::On
     } else {
         KernelTiming::Off
@@ -78,8 +91,10 @@ pub struct ProfileRun {
 }
 
 impl ProfileRun {
-    /// Start the first step now.
+    /// Start the first step now, and start timing the host side of the GPU
+    /// work.
     pub fn start(ctx: &Arc<WgpuContext>) -> Self {
+        ctx.enable_host_timing();
         Self {
             at_step_start: GpuMark::now(ctx),
             ctx: ctx.clone(),
@@ -119,6 +134,7 @@ impl ProfileRun {
                 median.work.counters.readback_time,
             ),
         ];
+        let host = host_times(median.wall, &median.work.counters);
         let mut counts = median.work.counters.counts().to_vec();
         counts.extend(median.work.pool_counts());
 
@@ -129,8 +145,22 @@ impl ProfileRun {
         for (_, label, time) in times {
             eprintln!("  {label:<26} {:>12.3} ms", time.as_secs_f64() * 1e3);
         }
+        for &(_, label, time) in &host {
+            eprintln!("  {label:<26} {:>12.3} ms", time.as_secs_f64() * 1e3);
+        }
         for &(name, count) in &counts {
             eprintln!("  {:<26} {count:>12} /step", name.replace('_', " "));
+        }
+        let floor = empty_dispatch_floor(&self.ctx);
+        match &floor {
+            Ok(each) => eprintln!(
+                "  {:<26} {:>12.3} ms ({} dispatches x {:.2} us, one-element add)",
+                "empty dispatch floor",
+                each.as_secs_f64() * median.work.counters.dispatches as f64 * 1e3,
+                median.work.counters.dispatches,
+                each.as_secs_f64() * 1e6
+            ),
+            Err(e) => eprintln!("profile: the empty dispatch floor was not measured: {e}"),
         }
         let mode = self.ctx.kernel_timing_mode();
         if print_mode(mode) {
@@ -144,6 +174,16 @@ impl ProfileRun {
             report.insert("steps_profiled".into(), self.steps.len().into());
             for (key, _, time) in times {
                 report.insert(key.into(), time.as_secs_f64().into());
+            }
+            for &(key, _, time) in &host {
+                report.insert(key.into(), time.as_secs_f64().into());
+            }
+            if let Ok(each) = &floor {
+                report.insert("empty_dispatch_seconds".into(), each.as_secs_f64().into());
+                report.insert(
+                    "empty_dispatch_floor_seconds".into(),
+                    (each.as_secs_f64() * median.work.counters.dispatches as f64).into(),
+                );
             }
             for &(name, count) in &counts {
                 report.insert(format!("{name}_per_step"), count.into());
@@ -159,6 +199,81 @@ impl ProfileRun {
         }
         Ok(())
     }
+}
+
+/// The host side of a step, as (JSON key, label, time): where the host spent
+/// the step apart from waiting for the GPU. The first five run on the one
+/// host thread and add up to at most `wall` with `gpu_wait`; `host_other` is
+/// what is left (the loader, the autograd graph, the optimizer's host code).
+/// Polls are inside the waits as well as outside them, so they are not part
+/// of that sum. The last two are GPU time from the timestamps.
+fn host_times(
+    wall: Duration,
+    counters: &GpuCounterSnapshot,
+) -> [(&'static str, &'static str, Duration); 8] {
+    let busy = counters.record_time
+        + counters.encode_time
+        + counters.submit_time
+        + counters.pool_alloc_time
+        + counters.gpu_wait;
+    [
+        (
+            "record_seconds",
+            "recording dispatches",
+            counters.record_time,
+        ),
+        ("encode_seconds", "encoding passes", counters.encode_time),
+        ("submit_seconds", "in queue submit", counters.submit_time),
+        (
+            "pool_alloc_seconds",
+            "creating pool buffers",
+            counters.pool_alloc_time,
+        ),
+        ("poll_seconds", "in device polls", counters.poll_time),
+        (
+            "host_other_seconds",
+            "other host work",
+            wall.saturating_sub(busy),
+        ),
+        (
+            "gpu_span_seconds",
+            "GPU first to last stamp",
+            counters.gpu_span_time,
+        ),
+        (
+            "gpu_gap_seconds",
+            "GPU idle between kernels",
+            counters.gpu_gap_time,
+        ),
+    ]
+}
+
+/// Dispatches in the batch that measures the empty dispatch floor.
+const FLOOR_DISPATCHES: usize = 2048;
+
+/// The wall time of one dispatch that does almost nothing (adding two
+/// one-element tensors, bind group cached), from recording
+/// [`FLOOR_DISPATCHES`] of them in a row to the GPU finishing them. A step of
+/// n dispatches cannot be faster than n times this on the same context.
+///
+/// # Errors
+/// The text of the error when the engine cannot be built or the GPU does not
+/// finish in time.
+fn empty_dispatch_floor(ctx: &WgpuContext) -> Result<Duration, String> {
+    let engine = ComputeEngine::new(ctx);
+    let a = UnifiedTensor::new(ctx, &[1.0], &[1]);
+    let b = UnifiedTensor::new(ctx, &[2.0], &[1]);
+    let out = UnifiedTensor::empty(ctx, &[1]);
+    let run = |count: usize| -> Result<Duration, String> {
+        let start = Instant::now();
+        for _ in 0..count {
+            engine.add(ctx, &a, &b, &out);
+        }
+        ctx.try_synchronize().map_err(|e| e.to_string())?;
+        Ok(start.elapsed())
+    };
+    run(FLOOR_DISPATCHES / 8)?;
+    Ok(run(FLOOR_DISPATCHES)? / FLOOR_DISPATCHES as u32)
 }
 
 /// `generate --profile`: prints the GPU work of the prefill (`start` to
@@ -219,7 +334,9 @@ fn note_untimed(ctx: &WgpuContext) {
 /// Prints how kernels were timed, or that they were not; true when they were.
 fn print_mode(mode: Option<KernelTimingMode>) -> bool {
     match mode {
-        None => eprintln!("profile: the adapter has no timestamp queries; kernel times are not measured"),
+        None => eprintln!(
+            "profile: kernel times are not measured (the adapter has no timestamp queries, or {KERNEL_TIMES_ENV} is off)"
+        ),
         Some(KernelTimingMode::InsidePasses) => eprintln!(
             "profile: kernel timestamps before and after each dispatch, inside passes of up to 128 dispatches"
         ),
@@ -372,5 +489,39 @@ mod tests {
         );
         assert_eq!(work.kernels, later.kernels);
         assert_eq!(later.since(&later).kernels, KernelTimes::default());
+    }
+
+    #[test]
+    fn host_times_leave_the_rest_of_the_step_as_other_host_work() {
+        let counters = GpuCounterSnapshot {
+            record_time: Duration::from_millis(40),
+            encode_time: Duration::from_millis(30),
+            submit_time: Duration::from_millis(10),
+            pool_alloc_time: Duration::from_millis(2),
+            poll_time: Duration::from_millis(25),
+            gpu_wait: Duration::from_millis(150),
+            gpu_span_time: Duration::from_millis(200),
+            gpu_gap_time: Duration::from_millis(12),
+            ..GpuCounterSnapshot::default()
+        };
+        let rows = host_times(Duration::from_millis(300), &counters);
+        let get = |key: &str| rows.iter().find(|r| r.0 == key).map(|r| r.2);
+        assert_eq!(get("record_seconds"), Some(Duration::from_millis(40)));
+        assert_eq!(get("poll_seconds"), Some(Duration::from_millis(25)));
+        // 300 - (40 + 30 + 10 + 2 + 150); the polls are inside the waits.
+        assert_eq!(get("host_other_seconds"), Some(Duration::from_millis(68)));
+        assert_eq!(get("gpu_gap_seconds"), Some(Duration::from_millis(12)));
+        // Never negative when the counters add up to more than the wall time.
+        let short = host_times(Duration::from_millis(100), &counters);
+        assert_eq!(short[5].2, Duration::ZERO);
+    }
+
+    #[test]
+    fn the_environment_turns_kernel_times_off_only_under_profile() {
+        assert_eq!(kernel_timing_from(true, None), KernelTiming::On);
+        assert_eq!(kernel_timing_from(true, Some("1")), KernelTiming::On);
+        assert_eq!(kernel_timing_from(true, Some("0")), KernelTiming::Off);
+        assert_eq!(kernel_timing_from(true, Some(" off ")), KernelTiming::Off);
+        assert_eq!(kernel_timing_from(false, None), KernelTiming::Off);
     }
 }
