@@ -26,6 +26,25 @@ const WORKGROUP_BYTES: u32 = 4 * (512 + 128 + 16);
 #[derive(Default)]
 pub(super) struct DecodeNk {
     kernels: [OnceLock<Option<Arc<Kernel>>>; 2],
+    /// The few-lanes f16 kernel of Metal, see [`lanes_source`].
+    lanes: OnceLock<Option<Arc<Kernel>>>,
+}
+
+const LANES_TEMPLATE: &str = include_str!("../shaders/matvec_decode_nk_lanes.wgsl");
+
+/// Threads that share one column in the few-lanes kernel.
+// On an Apple M2 (the tied head of SmolLM2-135M, K 576, N 49,152, weights
+// rotated through 256 MB) 2 and 4 lanes ran in 599 and 603 us where 8, 16 and
+// 32 took 616 to 635 us and the 128-slice kernel 798 us (3 December 2026).
+const LANES: u32 = 4;
+
+/// The WGSL of the few-lanes `[N, K]` decode matvec for f16 weights.
+pub(super) fn lanes_source(lanes: u32) -> String {
+    LANES_TEMPLATE
+        .replace("\r\n", "\n")
+        .replace("%W_VEC4%", "vec4<u32>")
+        .replace("%ROW%", ROW_F16)
+        .replace("%LANES%", &lanes.to_string())
 }
 
 const TEMPLATE: &str = include_str!("../shaders/matvec_decode_nk.wgsl");
@@ -90,6 +109,36 @@ impl ComputeEngine {
             .map(Arc::clone)
     }
 
+    /// The few-lanes f16 kernel, compiled on first use, or `None` when this
+    /// device refused it.
+    fn decode_nk_lanes_kernel(&self, ctx: &WgpuContext) -> Option<Arc<Kernel>> {
+        self.decode_nk
+            .lanes
+            .get_or_init(|| {
+                let mut src = lanes_source(LANES);
+                if self.immediates {
+                    src = immediate_params(&src);
+                }
+                let built = ctx
+                    .catch_errors(|| {
+                        ctx.shader_checks()
+                            .module(&ctx.device, "matvec_decode_nk_lanes", src)
+                    })
+                    .and_then(|module| {
+                        ctx.catch_errors(|| Kernel::new(ctx, &module, "matvec_decode_nk_lanes"))
+                    });
+                match built {
+                    Ok(kernel) => Some(Arc::new(kernel)),
+                    Err(e) => {
+                        log::warn!("the few-lanes decode matvec is off on this device: {e}");
+                        None
+                    }
+                }
+            })
+            .as_ref()
+            .map(Arc::clone)
+    }
+
     /// Records `out[1, N] = alpha * a[1, K] @ w[N, K]^T + beta * out` (`ep`)
     /// and returns whether it did; `false` records nothing.
     // `w` is f32 or f16 and `K` is a multiple of 8; the caller checks both
@@ -102,15 +151,24 @@ impl ComputeEngine {
         ep: Epilogue,
     ) -> bool {
         let half_w = matches!(w.dtype, DType::FP16);
-        let Some(kernel) = self.decode_nk_kernel(ctx, half_w) else {
-            return false;
-        };
-        let label = KernelLabel {
-            entry: if half_w {
+        let lanes = (half_w && self.decode_metal)
+            .then(|| self.decode_nk_lanes_kernel(ctx))
+            .flatten();
+        let (kernel, entry, cols) = if let Some(kernel) = lanes {
+            (kernel, "matvec_decode_nk_lanes_h", THREADS / LANES)
+        } else {
+            let Some(kernel) = self.decode_nk_kernel(ctx, half_w) else {
+                return false;
+            };
+            let entry = if half_w {
                 "matvec_decode_nk_h"
             } else {
                 "matvec_decode_nk"
-            },
+            };
+            (kernel, entry, COLS)
+        };
+        let label = KernelLabel {
+            entry,
             layout: "a@bt",
             size_class: "m<=4",
         };
@@ -128,7 +186,7 @@ impl ComputeEngine {
                 (2, out.buffer()),
                 (3, &params),
             ],
-            grid(n.div_ceil(COLS)),
+            grid(n.div_ceil(cols)),
         );
         true
     }
@@ -208,6 +266,31 @@ mod tests {
                     e.emit_to_string(&src)
                 );
             }
+        }
+    }
+
+    #[test]
+    fn the_few_lanes_variant_validates_and_leaves_no_marker() {
+        let src = super::lanes_source(super::LANES);
+        assert!(!["%W_VEC4%", "%ROW%", "%LANES%"]
+            .iter()
+            .any(|marker| src.contains(marker)));
+        assert!(src.contains("fn matvec_decode_nk_lanes("));
+        assert!(src.contains("const MVL_LANES: u32 = 4u;"));
+        let module = match naga::front::wgsl::parse_str(&src) {
+            Ok(m) => m,
+            Err(e) => panic!("WGSL parse error:\n{}", e.emit_to_string(&src)),
+        };
+        if let Err(e) = validator(naga::valid::Capabilities::empty()).validate(&module) {
+            panic!("WGSL validation error:\n{}", e.emit_to_string(&src));
+        }
+        let imm = super::immediate_params(&src);
+        let module = match naga::front::wgsl::parse_str(&imm) {
+            Ok(m) => m,
+            Err(e) => panic!("WGSL parse error:\n{}", e.emit_to_string(&imm)),
+        };
+        if let Err(e) = validator(naga::valid::Capabilities::IMMEDIATES).validate(&module) {
+            panic!("immediates validation error:\n{}", e.emit_to_string(&imm));
         }
     }
 

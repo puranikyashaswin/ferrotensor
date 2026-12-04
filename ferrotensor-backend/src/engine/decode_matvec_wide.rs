@@ -136,6 +136,19 @@ pub(super) fn wide_tile(dtype: DType, n: u32) -> Option<Tile> {
         .map(|cols| Tile { cols, rows })
 }
 
+/// The tile `Auto` gives an f16 decode product on Metal, or `None` for the
+/// heuristic of [`wide_tile`].
+// On an Apple M2 (SmolLM2-135M shapes, weights rotated through 256 MB so the
+// system cache does not hold them) 64 columns and 4 rows ran every projection
+// as fast as or faster than the single pass and the 8-row tile: the fused QKV
+// product (N 960) took 20.5 us against 25 to 37 us.
+pub(super) fn metal_tile(dtype: DType, n: u32) -> Option<Tile> {
+    (dtype == DType::FP16 && n >= METAL_MIN_N).then_some(Tile { cols: 64, rows: 4 })
+}
+
+/// Fewest columns of a product the Metal tile takes.
+const METAL_MIN_N: u32 = 512;
+
 /// A compiled variant: its tile and whether the weights are f16.
 type Key = (Tile, bool);
 
@@ -314,7 +327,12 @@ impl ComputeEngine {
         if !self.decode_matvec_wide_fits() {
             return false;
         }
-        let Some(tile) = auto_tile(self.decode_mode, tensors[1].dtype, n) else {
+        let metal = self
+            .decode_metal
+            .then(|| metal_tile(tensors[1].dtype, n))
+            .flatten()
+            .filter(|_| self.decode_mode == DecodeMode::Wide);
+        let Some(tile) = metal.or_else(|| auto_tile(self.decode_mode, tensors[1].dtype, n)) else {
             return false;
         };
         self.matvec_decode_wide(ctx, (k, n), tensors, tile, ep)
@@ -325,8 +343,8 @@ impl ComputeEngine {
 #[allow(clippy::panic)]
 mod tests {
     use super::{
-        accumulate, auto_tile, source, wide_tile, DecodeMode, Tile, DECODE_MATVEC_ENV, MAX_ROWS,
-        THREADS, TILE_COLS, WORKGROUP_BYTES,
+        accumulate, auto_tile, metal_tile, source, wide_tile, DecodeMode, Tile, DECODE_MATVEC_ENV,
+        MAX_ROWS, THREADS, TILE_COLS, WORKGROUP_BYTES,
     };
     use crate::DType;
 
@@ -435,6 +453,18 @@ mod tests {
         assert_eq!(WORKGROUP_BYTES, 4608);
         assert!(source(Tile { cols: 64, rows: 8 }, true).contains("array<f32, 1024>"));
         assert!(source(Tile { cols: 64, rows: 8 }, true).contains("array<f32, 128>"));
+    }
+
+    #[test]
+    fn the_metal_tile_takes_wide_f16_products_only() {
+        let tile = Some(Tile { cols: 64, rows: 4 });
+        assert_eq!(metal_tile(DType::FP16, 960), tile);
+        assert_eq!(metal_tile(DType::FP16, 576), tile);
+        assert_eq!(metal_tile(DType::FP16, 512), tile);
+        assert_eq!(metal_tile(DType::FP16, 511), None);
+        assert_eq!(metal_tile(DType::FP32, 3072), None);
+        assert_eq!(metal_tile(DType::Q8, 3072), None);
+        assert!(tile.is_some_and(Tile::is_valid));
     }
 
     #[test]
