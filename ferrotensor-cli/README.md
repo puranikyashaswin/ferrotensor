@@ -879,6 +879,44 @@ merged file. A PiSSA adapter, an existing `--out`, a tokenizer that
 code 2. `--json` prints
 `{"out_file", "gguf_tensors", "tail_tensors", "tail_bytes", "file_bytes"}`.
 
+### Run a model from the file
+
+`--model` of `plan`, `finetune`, `train`, `eval`, `generate`, `chat`, `serve`,
+`classify-train`, `classify-predict` and `export-adapter` takes a `FILE.ft.gguf`
+in place of a model directory.
+
+```bash
+ferrotensor generate --model ./data/SmolLM2-135M-sft.ft.gguf --raw --prompt "Hello" --json
+```
+
+The config and the tokenizer come from the `config.json`, `tokenizer.json` and
+`tokenizer_config.json` blobs of the tail (a file written before the tail kept
+`tokenizer_config.json` has no bos token and uses `<|im_start|>`, with a note on
+stderr), the embedding, the norms and the biases from the GGUF part, and an
+adapter packed with `--lora` is loaded as the adapter of the run (a `--lora`
+flag on the command line wins). A frozen f16 linear weight goes to the GPU
+buffer from the tail's own `f16_kn` bytes as they are: no widening to f32, no
+transpose and no second rounding. Every other mode (trainable weights, 8-bit or
+4-bit weights, f32 weights) reads the same tensors through the f32 path.
+`pack`, `export-gguf`, `merge`, `q4-report` and `pretrain` need a model
+directory and exit with code 2 for a GGUF file.
+
+On one NVIDIA A10G (AWS g5.xlarge, Vulkan, driver 595.112.07) with SmolLM2-1.7B,
+`generate --raw --prompt "The capital of France is" --max-new-tokens 1`, which
+times the process start, the GPU setup, the load and one token, took a median of
+9.62 s from the pack and 16.58 s from the model directory with both in the page
+cache (5 runs each in alternating order: 9.59 to 9.66 s and 16.41 to 16.74 s).
+With the page cache dropped before each run it took 34.04 s and 33.88 s: the
+disk read decides there. `eval` on a fixed 30-example file gave the loss
+5.2048297 from both. The pack file is 6.65 GB; the bf16 `model.safetensors` is
+3.42 GB.
+
+The loader refuses a file it cannot trust, with exit code 2 and no panic: a
+`hash_alg` it does not know, a required layout it does not know, an entry whose
+bytes do not fill its shape, a linear weight without an `f16_kn` copy, a
+truncated file, a GGUF file with no Ferrotensor tail, and tensors whose shapes
+disagree with the `config.json` in the tail.
+
 ## Train from scratch: `pretrain`
 
 `pretrain` trains a small Llama-style model from random weights on a text

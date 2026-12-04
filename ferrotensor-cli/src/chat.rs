@@ -2,9 +2,9 @@
 //! user message per line of stdin.
 
 use crate::{
-    adapter_metadata, build_model, fuse_for_decode, generate_tokens, load_base, loaded_line,
-    restore_adapter, stream_text, unmet, DecodeCache, GenerateSummary, KvCacheArgs, ModelArgs,
-    Prompt, Result, SamplingArgs, SpeculateArgs,
+    build_with_adapter, fuse_for_decode, generate_tokens, load_base, stream_text, unmet,
+    DecodeCache, GenerateSummary, KvCacheArgs, ModelArgs, Prompt, Result, SamplingArgs,
+    SpeculateArgs,
 };
 use clap::Args;
 use ferrotensor_backend::KernelTiming;
@@ -51,12 +51,7 @@ pub async fn run(args: ChatArgs) -> Result<()> {
             "chat supports ChatML models only for now: the tokenizer has no <|im_start|> and <|im_end|> tokens; use generate --raw",
         ));
     }
-    let meta = args.lora.as_deref().map(adapter_metadata).transpose()?;
-    let mut model = build_model(&base, meta.as_ref(), false)?;
-    if let Some(path) = &args.lora {
-        let n = restore_adapter(&base, &model, path)?;
-        eprintln!("{}", loaded_line(path, n, meta.as_ref()));
-    }
+    let mut model = build_with_adapter(&base, args.lora.as_deref())?;
     fuse_for_decode(&base, &mut model)?;
     let mut sampler = args.sampling.sampler()?;
     args.speculate.explain_unused(sampler.is_greedy(), true);

@@ -144,6 +144,62 @@ impl LoraCheckpoint {
     }
 }
 
+/// The adapter that the tail of a FerroPack file holds, as the checkpoint a
+/// `--lora` file would give; `None` when the tail holds none.
+///
+/// # Errors
+///
+/// A message when `lora.json` is not an object with a positive integer
+/// `rank`, a finite number `alpha` and a list of strings `target_modules`,
+/// or an adapter tensor cannot be read.
+pub fn lora_checkpoint_from_pack(
+    pack: &ferrotensor_loader::pack::PackFile,
+) -> Result<Option<LoraCheckpoint>, String> {
+    if !pack.has_lora() {
+        return Ok(None);
+    }
+    let origin = pack.path().display();
+    let bytes = pack
+        .blob("lora.json")
+        .map_err(|e| format!("{origin}: {e}"))?
+        .ok_or_else(|| format!("{origin}: the tail holds adapter tensors but no lora.json"))?;
+    let json: serde_json::Value =
+        serde_json::from_slice(bytes).map_err(|e| format!("{origin}: lora.json: {e}"))?;
+    let rank = json["rank"]
+        .as_u64()
+        .and_then(|r| usize::try_from(r).ok())
+        .filter(|r| *r > 0)
+        .ok_or_else(|| format!("{origin}: lora.json has no positive integer rank"))?;
+    let alpha = json["alpha"]
+        .as_f64()
+        .filter(|a| a.is_finite())
+        .ok_or_else(|| format!("{origin}: lora.json has no numeric alpha"))? as f32;
+    let target_modules = json["target_modules"]
+        .as_array()
+        .and_then(|list| {
+            list.iter()
+                .map(|m| m.as_str().map(str::to_string))
+                .collect::<Option<Vec<_>>>()
+        })
+        .ok_or_else(|| format!("{origin}: lora.json has no list of target_modules"))?;
+    let tensors = pack
+        .lora_tensors()
+        .map_err(|e| format!("{origin}: {e}"))?
+        .into_iter()
+        .map(|(name, shape, values)| (name, (shape, values)))
+        .collect();
+    Ok(Some(LoraCheckpoint {
+        tensors,
+        metadata: Some(LoraMetadata {
+            rank,
+            alpha,
+            target_modules,
+            trained_modules: None,
+            pissa_base: None,
+        }),
+    }))
+}
+
 /// Save LoRA adapter weights, or trained base weights, as F32 safetensors to
 /// `path`, with `metadata` in the header. The file is written to a temporary
 /// name and renamed, so a crash never leaves a truncated file behind.

@@ -366,6 +366,49 @@ impl UnifiedTensor {
         Self::from_bytes_with_dtype(context, &bytes, shape, DType::FP16)
     }
 
+    /// Uploads little-endian f16 bytes as they are, as an [`DType::FP16`]
+    /// tensor of `shape`: the buffer [`from_f32_as_f16`](Self::from_f32_as_f16)
+    /// makes for the same values, without the widening or the rounding. The
+    /// bytes are copied once, to the GPU buffer, and padded to whole 32-bit
+    /// words only when their count is not a multiple of 4.
+    ///
+    /// # Errors
+    ///
+    /// If `bytes` does not hold exactly two bytes for each element of
+    /// `shape`; nothing is uploaded then.
+    pub fn from_f16_bytes(
+        context: &WgpuContext,
+        bytes: &[u8],
+        shape: &[usize],
+    ) -> Result<Self, String> {
+        let expected = shape
+            .iter()
+            .try_fold(2usize, |n, d| n.checked_mul(*d))
+            .ok_or_else(|| format!("shape {shape:?} is too large"))?;
+        if bytes.len() != expected {
+            return Err(format!(
+                "{} bytes of f16 do not fill the shape {shape:?}, which needs {expected}",
+                bytes.len()
+            ));
+        }
+        if bytes.len().is_multiple_of(4) && !bytes.is_empty() {
+            return Ok(Self::from_bytes_with_dtype(
+                context,
+                bytes,
+                shape,
+                DType::FP16,
+            ));
+        }
+        let mut padded = bytes.to_vec();
+        padded.resize(padded.len().next_multiple_of(4).max(4), 0);
+        Ok(Self::from_bytes_with_dtype(
+            context,
+            &padded,
+            shape,
+            DType::FP16,
+        ))
+    }
+
     /// Quantises row-major `data` of 2-D `shape` `[k, n]` to the 4-bit
     /// format of [`crate::q4`] as a [`DType::Q4`] tensor of logical shape
     /// `shape`, `group` weights per scale (4 + 32 / `group` bits per weight,

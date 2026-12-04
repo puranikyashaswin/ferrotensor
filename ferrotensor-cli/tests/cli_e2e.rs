@@ -2563,3 +2563,188 @@ fn a_run_whose_steps_are_all_skipped_stops_with_exit_code_1_and_names_the_cause(
         "a run that never trained must not leave an adapter"
     );
 }
+
+/// A tiny model that `pack` and `export-gguf` accept: a byte-level BPE
+/// tokenizer of one token for each of 64 characters (a to z, A to Z, 0 to 9,
+/// the byte-level space and `!`), and a context length.
+fn packable_model(tag: &str) -> common::TempDir {
+    let model = common::TempDir::new(tag);
+    common::write_tiny_llama(model.path());
+    let config_path = model.path().join("config.json");
+    let mut config = read_json(&config_path);
+    config["max_position_embeddings"] = 64.into();
+    std::fs::write(&config_path, config.to_string()).expect("write config");
+    let letters = ('a'..='z').chain('A'..='Z').chain('0'..='9');
+    let vocab: serde_json::Map<String, serde_json::Value> = letters
+        .map(String::from)
+        .chain(["\u{120}".to_string(), "!".to_string()])
+        .enumerate()
+        .map(|(id, token)| (token, serde_json::json!(id)))
+        .collect();
+    assert_eq!(vocab.len(), 64);
+    let tokenizer = serde_json::json!({
+        "added_tokens": [],
+        "pre_tokenizer": { "type": "ByteLevel", "add_prefix_space": false, "trim_offsets": true, "use_regex": true },
+        "decoder": { "type": "ByteLevel", "add_prefix_space": false, "trim_offsets": true, "use_regex": true },
+        "model": { "type": "BPE", "vocab": vocab, "merges": [] }
+    });
+    std::fs::write(model.path().join("tokenizer.json"), tokenizer.to_string())
+        .expect("write tokenizer");
+    model
+}
+
+/// The pack of `model` and the byte where its tail starts.
+fn pack_of(model: &common::TempDir) -> (std::path::PathBuf, usize) {
+    let out = model.path().join("model.ft.gguf");
+    let run = ferrotensor(&[
+        "pack",
+        "--model",
+        s(model.path()),
+        "--out",
+        s(&out),
+        "--json",
+    ]);
+    assert_success(&run);
+    let report: serde_json::Value = serde_json::from_slice(&run.stdout).expect("one JSON object");
+    let size = std::fs::metadata(&out).expect("pack size").len();
+    let tail = size - report["tail_bytes"].as_u64().expect("tail_bytes");
+    (out, usize::try_from(tail).expect("tail offset"))
+}
+
+/// `bytes[from..]` with the first `old` replaced by `new`, which is as long.
+fn patch_after(bytes: &mut [u8], from: usize, old: &[u8], new: &[u8]) {
+    assert_eq!(old.len(), new.len());
+    let at = bytes[from..]
+        .windows(old.len())
+        .position(|w| w == old)
+        .expect("the bytes to patch are in the tail");
+    bytes[from + at..from + at + new.len()].copy_from_slice(new);
+}
+
+#[test]
+#[ignore = "needs a GPU"]
+fn generate_from_a_pack_prints_what_the_directory_prints() {
+    let model = packable_model("pack-generate");
+    let (file, _) = pack_of(&model);
+    let run = |path: &Path| {
+        let out = ferrotensor(&[
+            "generate",
+            "--model",
+            s(path),
+            "--raw",
+            "--prompt",
+            "abc DEF 123",
+            "--max-new-tokens",
+            "8",
+            "--seed",
+            "1",
+            "--json",
+        ]);
+        assert_success(&out);
+        let json: serde_json::Value = serde_json::from_slice(&out.stdout).expect("one object");
+        (
+            json["text"].clone(),
+            json["prompt_tokens"].clone(),
+            json["new_tokens"].clone(),
+        )
+    };
+    let from_dir = run(model.path());
+    let from_pack = run(&file);
+    assert_eq!(from_dir.1, 11);
+    assert_eq!(from_dir.2, 8);
+    assert_eq!(from_pack, from_dir);
+}
+
+#[test]
+fn hostile_packs_exit_with_2_and_never_panic() {
+    let model = packable_model("pack-hostile");
+    let (file, tail) = pack_of(&model);
+    let good = std::fs::read(&file).expect("read pack");
+
+    let mut cases: Vec<(&str, Vec<u8>, &str)> = Vec::new();
+    let mut hashed = good.clone();
+    hashed[tail + 12] = 1;
+    cases.push(("hash_alg", hashed, "hash_alg 1 is not known"));
+    let mut layout = good.clone();
+    patch_after(
+        &mut layout,
+        tail,
+        b"\"layout\":\"f16_nk\"",
+        b"\"layout\":\"f16_zz\"",
+    );
+    cases.push(("unknown required layout", layout, "does not know"));
+    let mut own = good.clone();
+    patch_after(
+        &mut own,
+        tail,
+        b"\"layout\":\"f16_kn\"",
+        b"\"layout\":\"f16_zz\"",
+    );
+    cases.push(("linear without an own copy", own, "has no f16_kn copy"));
+    // config.json is the blob in the tail: 65 rows of the MLP do not match
+    // the 64 the tensors have.
+    let mut config = good.clone();
+    patch_after(
+        &mut config,
+        tail,
+        b"\"intermediate_size\":64",
+        b"\"intermediate_size\":65",
+    );
+    cases.push(("config.json that disagrees", config, "config.json"));
+    cases.push((
+        "truncated",
+        good[..good.len() - 100].to_vec(),
+        "truncated or changed",
+    ));
+
+    let plain = model.path().join("plain.gguf");
+    let export = ferrotensor(&[
+        "export-gguf",
+        "--model",
+        s(model.path()),
+        "--out",
+        s(&plain),
+        "--json",
+    ]);
+    assert_success(&export);
+    cases.push((
+        "a GGUF file without a tail",
+        std::fs::read(&plain).expect("read gguf"),
+        "without ferrotensor.format",
+    ));
+
+    for (what, bytes, message) in cases {
+        let bad = model.path().join("hostile.ft.gguf");
+        std::fs::write(&bad, bytes).expect("write hostile pack");
+        let out = ferrotensor(&[
+            "generate",
+            "--model",
+            s(&bad),
+            "--raw",
+            "--prompt",
+            "abc",
+            "--json",
+        ]);
+        let stdout = text(&out.stdout);
+        let stderr = text(&out.stderr);
+        assert_eq!(out.status.code(), Some(2), "{what}: {stdout} {stderr}");
+        assert!(!stderr.contains("panicked"), "{what}: {stderr}");
+        let json: serde_json::Value = serde_json::from_str(&stdout).expect("error json");
+        let error = json["error"].as_str().expect("error string");
+        assert!(error.contains(message), "{what}: {error}");
+    }
+
+    // Commands that need a directory say so for a pack.
+    let out = ferrotensor(&[
+        "merge",
+        "--model",
+        s(&file),
+        "--lora",
+        s(&file),
+        "--out",
+        s(&model.path().join("merged")),
+        "--json",
+    ]);
+    assert_eq!(out.status.code(), Some(2));
+    assert!(text(&out.stdout).contains("is a GGUF file, and this command needs a model directory"));
+}

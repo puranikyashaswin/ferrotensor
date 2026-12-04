@@ -456,9 +456,51 @@ impl<'a> Lfm2ModelBuilder<'a> {
         Linear::tied(embed)
     }
 
+    /// The frozen f16 weight `name` of a FerroPack file, uploaded from the
+    /// `[in, out]` f16 bytes the file holds: one copy from the map to the GPU
+    /// buffer, with no widening, transpose or rounding. `None` when the
+    /// weight does not come from a pack or this build stores it another way
+    /// (trainable, 8-bit, 4-bit or f32 weights), so the caller reads it as
+    /// f32.
+    fn upload_packed_linear(&self, name: &str) -> Result<Option<UnifiedTensor>> {
+        if self.trainable_base
+            || self.linear_dtype() != DType::FP16
+            || self.weights.pack().is_none()
+        {
+            return Ok(None);
+        }
+        let Some(meta) = self
+            .weights
+            .get_tensor_info(name)
+            .map_err(|e| BuildError(format!("cannot read {name} from the checkpoint: {e}")))?
+        else {
+            return Ok(None);
+        };
+        let logical: Vec<usize> = meta.shape.iter().rev().copied().collect();
+        if self.q8_for(&logical) || self.q4_for(name, &logical).is_some() {
+            return Ok(None);
+        }
+        let mut uploaded = None;
+        let found = self
+            .weights
+            .read_packed_linear(name, |bytes, shape| {
+                uploaded = Some(UnifiedTensor::from_f16_bytes(&self.ctx, bytes, shape));
+            })
+            .map_err(|e| BuildError(format!("failed to load weight {name}: {e}")))?;
+        match uploaded.filter(|_| found) {
+            Some(result) => result
+                .map(Some)
+                .map_err(|e| BuildError(format!("{name}: {e}"))),
+            None => Ok(None),
+        }
+    }
+
     /// Load a PyTorch `[out, in]` weight transposed to `[in, out]`.
     fn load_linear_weight_tensor(&self, prefix: &str) -> Result<Tensor> {
         let name = format!("{prefix}.weight");
+        if let Some(weight) = self.upload_packed_linear(&name)? {
+            return Ok(self.wrap(weight));
+        }
         let (data, shape) = self.read(&name)?;
         let weight = if let [rows, cols] = shape[..] {
             self.upload_linear_transposed(&name, &data, rows, cols)?

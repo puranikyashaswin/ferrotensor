@@ -5,7 +5,7 @@
 use crate::Exit;
 use clap::{Args, ValueEnum};
 use ferrotensor_backend::adapters::{self, AdapterReport};
-use ferrotensor_loader::{Lfm2Config, ModelLoader};
+use ferrotensor_loader::Lfm2Config;
 use serde_json::{json, Map, Value};
 use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
@@ -900,9 +900,7 @@ fn plan_model(
     pinned: Pinned,
     lengths: Option<&LengthProfile>,
 ) -> Result<(Plan, Report), Box<dyn std::error::Error>> {
-    let config_path = crate::resolve_model(dir)?.join("config.json");
-    let config = ModelLoader::load_config(&config_path)
-        .map_err(|e| crate::unmet(format!("cannot read {}: {e}", config_path.display())))?;
+    let config = crate::model_id::open_model(dir)?.config()?;
     let model_arg = dir.display().to_string();
     let shape = ModelShape::from_config(model_arg.clone(), &config);
     let plan = choose_for(&shape, budget_mib, precision, lora_rank, pinned, lengths);

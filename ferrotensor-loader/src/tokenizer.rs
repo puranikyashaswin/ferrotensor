@@ -62,26 +62,51 @@ impl Tokenizer {
         let file = crate::open_regular_file(path, Some(MAX_TOKENIZER_FILE_BYTES))
             .map_err(|e| format!("Failed to read tokenizer.json: {e}"))?;
         let declared_bos = declared_bos_token(path)?;
+        let mut content = String::new();
+        std::io::Read::read_to_string(&mut std::io::BufReader::new(file), &mut content)
+            .map_err(|e| format!("Failed to read {}: {}", path.display(), e))?;
+        Self::from_json(path, &content, declared_bos.as_deref())
+    }
 
-        let hf_error = match tokenizers::Tokenizer::from_file(path) {
+    /// Loads a tokenizer from the text of a `tokenizer.json` that `origin`
+    /// names in messages, and the text of its `tokenizer_config.json` when
+    /// there is one. Fails as [`from_file`](Self::from_file) does, for text
+    /// that is not valid or too large.
+    pub fn from_json_text(
+        origin: &Path,
+        tokenizer_json: &str,
+        tokenizer_config: Option<&str>,
+    ) -> Result<Self, String> {
+        if tokenizer_json.len() as u64 > MAX_TOKENIZER_FILE_BYTES {
+            return Err(format!("{}: file is too large", origin.display()));
+        }
+        let declared_bos = match tokenizer_config {
+            Some(text) => declared_bos_from(text).map_err(|e| {
+                format!(
+                    "Failed to parse tokenizer_config.json of {}: {e}",
+                    origin.display()
+                )
+            })?,
+            None => None,
+        };
+        Self::from_json(origin, tokenizer_json, declared_bos.as_deref())
+    }
+
+    fn from_json(path: &Path, content: &str, declared_bos: Option<&str>) -> Result<Self, String> {
+        let hf_error = match content.parse::<tokenizers::Tokenizer>() {
             Ok(hf_tokenizer) => {
-                drop(file);
-                return Self::from_hf_tokenizer(path, hf_tokenizer, declared_bos.as_deref());
+                return Self::from_hf_tokenizer(path, hf_tokenizer, declared_bos);
             }
             Err(e) => e,
         };
 
-        let mut content = String::new();
-        std::io::Read::read_to_string(&mut std::io::BufReader::new(file), &mut content)
-            .map_err(|e| format!("Failed to read {}: {}", path.display(), e))?;
-
         // Newer files (Qwen3) store each merge as a `["left", "right"]` pair,
         // which the pinned `tokenizers` reader refuses; read them as "left right".
-        if let Some(hf_tokenizer) = read_with_pair_merges(&content) {
-            return Self::from_hf_tokenizer(path, hf_tokenizer, declared_bos.as_deref());
+        if let Some(hf_tokenizer) = read_with_pair_merges(content) {
+            return Self::from_hf_tokenizer(path, hf_tokenizer, declared_bos);
         }
 
-        let parsed: TokenizerJson = serde_json::from_str(&content)
+        let parsed: TokenizerJson = serde_json::from_str(content)
             .map_err(|e| format!("Failed to parse {}: {}", path.display(), e))?;
         if let Some(kind) = parsed.model.kind {
             return Err(format!(
@@ -105,7 +130,6 @@ impl Tokenizer {
         }
 
         let bos_token_id = *declared_bos
-            .as_deref()
             .and_then(|token| vocab.get(token))
             .or_else(|| vocab.get("<|im_start|>"))
             .or_else(|| vocab.get("<s>"))
@@ -527,8 +551,15 @@ fn declared_bos_token(tokenizer_path: &Path) -> Result<Option<String>, String> {
     }
     let file = crate::open_regular_file(&config_path, Some(MAX_TOKENIZER_FILE_BYTES))
         .map_err(|e| format!("Failed to read tokenizer_config.json: {e}"))?;
-    let config: serde_json::Value = serde_json::from_reader(std::io::BufReader::new(file))
-        .map_err(|e| format!("Failed to parse {}: {e}", config_path.display()))?;
+    let mut text = String::new();
+    std::io::Read::read_to_string(&mut std::io::BufReader::new(file), &mut text)
+        .map_err(|e| format!("Failed to read {}: {e}", config_path.display()))?;
+    declared_bos_from(&text).map_err(|e| format!("Failed to parse {}: {e}", config_path.display()))
+}
+
+/// The `bos_token` in the text of a `tokenizer_config.json`.
+fn declared_bos_from(text: &str) -> Result<Option<String>, serde_json::Error> {
+    let config: serde_json::Value = serde_json::from_str(text)?;
     let bos = &config["bos_token"];
     Ok(bos
         .as_str()
