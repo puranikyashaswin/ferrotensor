@@ -12,20 +12,54 @@
   <img src="https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue" alt="MIT OR Apache-2.0">
 </p>
 
-Ferrotensor is a Rust framework for training, fine-tuning and running
-language models on the GPU. Its own WGSL kernels run through wgpu on Vulkan, Metal and DX12, on NVIDIA GPUs and Apple silicon.
-`cargo install ferrotensor-cli` gives one command that plans a run to fit
-your GPU's memory, trains a LoRA adapter, chats with the result, and
-exports a GGUF file for llama.cpp and Ollama. `cargo build` is the whole toolchain, with no Python at
-runtime.
+Ferrotensor is one binary that takes a language model from a GPU check to a
+model that runs in Ollama. `cargo install ferrotensor-cli` gives you one
+command path: pretrain from random weights, fine-tune with LoRA on a plan that
+fits your GPU's memory, evaluate, chat, merge the adapter and export a GGUF
+file for llama.cpp and Ollama. The kernels are written in WGSL and run through
+wgpu on Vulkan, Metal and DX12, the graphics APIs of NVIDIA, AMD, Apple and
+Intel GPUs. It has run on an 8 GB MacBook Air and on a 24 GB A10G. There is no
+Python at runtime: `cargo build` is the whole toolchain.
 
 - Gradients match PyTorch autograd to within 1e-6, checked on every pull request.
-- SmolLM2-1.7B fine-tunes in 5,313 MiB of GPU memory on one A10G.
-- Every number in this README comes from a run on a named machine.
+- `ferrotensor plan` picks the batch size, sequence length and checkpointing
+  that fit the memory of the GPU in your machine.
+- Every number in this README comes from a run on a named machine. NVIDIA and
+  Apple GPUs have run it; [AMD and Intel are not yet tested on real hardware](#tested-on).
 
-- [The commands](#the-commands) · [Tested on](#tested-on) · [Install](#install) · [Quickstart](#quickstart) · [Python](#python) · [Features](#feature-matrix) · [Architecture](#architecture) · [How it compares with candle, burn and tch-rs](#how-it-compares-with-candle-burn-and-tch-rs) · [Roadmap](#roadmap)
+- [Results](#results-on-three-machines) · [The commands](#the-commands) · [Tested on](#tested-on) · [Install](#install) · [Quickstart](#quickstart) · [Python](#python) · [Features](#feature-matrix) · [Architecture](#architecture) · [How it compares with candle, burn and tch-rs](#how-it-compares-with-candle-burn-and-tch-rs) · [Roadmap](#roadmap)
 - Docs: [how-to guide](https://ferrotensor.dev/guide/) · [architecture](docs/architecture.md) · [writing a kernel](docs/writing-a-kernel.md) · [use cases](docs/use-cases.md) · [CLI reference](ferrotensor-cli/README.md) · [LoRA SFT walkthrough](docs/examples/lora-sft.md) · [adapters in PyTorch (PEFT)](docs/examples/peft-export.md) · [benchmarks](benchmarks/RESULTS.md) · [testing on your GPU](docs/testing-on-your-gpu.md) · [Mac benchmark harness](docs/benchmarks-mac.md) · [API docs](https://docs.rs/ferrotensor)
 
+
+## Results on three machines
+
+Each row is one machine and one run. The last column links to the recipe, the
+software versions and the commit.
+
+| Machine | Task | Ferrotensor | Compared with | Source |
+|---|---|---|---|---|
+| NVIDIA A10G 24 GB, Vulkan | LoRA fine-tune of SmolLM2-1.7B, seconds per step | 0.249 | PyTorch `torch.compile` 0.219; Unsloth 0.501 | [A10G run](benchmarks/RESULTS.md#a10g-fine-tune-against-pytorch-and-unsloth) |
+| NVIDIA A10G 24 GB, Vulkan | LoRA fine-tune of Llama-3.2-1B, seconds per step | 0.184 | PyTorch `torch.compile` 0.149; Unsloth 0.336 | [A10G run](benchmarks/RESULTS.md#a10g-fine-tune-against-pytorch-and-unsloth) |
+| Apple M2 MacBook Air 8 GB, Metal | LoRA fine-tune of SmolLM2-135M, batch 8, seconds per step | 0.336 | MLX-LM 0.356 | [M2 run](benchmarks/RESULTS.md#apple-m2-fine-tune-and-decode-against-mlx-lm-and-ollama) |
+| Apple M2 MacBook Air 8 GB, Metal | The same fine-tune, exact match on 100 test rows after 300 steps (Ferrotensor at `--lr 2e-3`, MLX-LM at its default 2e-4) | 0.85 | MLX-LM 0.80 | [M2 run](benchmarks/RESULTS.md#apple-m2-fine-tune-and-decode-against-mlx-lm-and-ollama) |
+| Apple M2 MacBook Air 8 GB, Metal | Decode of SmolLM2-135M-Instruct, tokens per second | 182 | MLX-LM 206; Ollama 129 | [M2 run](benchmarks/RESULTS.md#apple-m2-fine-tune-and-decode-against-mlx-lm-and-ollama) |
+| Apple M2 MacBook Air 8 GB, Metal | `pretrain` from random weights on Tiny Shakespeare (2,000 steps, 1.1M parameters) | 171 s, readable text | none | [M2 pretraining](benchmarks/RESULTS.md#apple-m2-pretraining-from-random-weights) |
+| NVIDIA Tesla T4 16 GB, Vulkan | LoRA fine-tune of SmolLM2-1.7B, 250 steps, held-out loss 2.6474 to 1.0598 | fits at 11,138 MiB peak | none | [T4 run](benchmarks/RESULTS.md#second-card-nvidia-tesla-t4-16-gb) |
+
+- On the A10G, compiled PyTorch is still faster than Ferrotensor on both
+  models (12% and 19% less time per step), and Ferrotensor uses more GPU
+  memory than PyTorch and Unsloth. It is about twice as fast as Unsloth.
+- On the M2, Ferrotensor is 5.6% faster per step than MLX-LM and uses more
+  memory (2.35 GB against 1.79 GB). The two learning rates differ in the
+  300-step row, and 100 test rows cannot tell 0.85 from 0.80 (standard error
+  about 4 points). At the same default rate Ferrotensor 0.7.3 reached 0.77.
+  MLX-LM decodes faster than Ferrotensor (206 against 182 tokens per second).
+- The M2 speed numbers come from builds whose changes are now in `develop`
+  (#311, #313, #316) but not in a release. The A10G numbers come from the
+  branch of #292, now in `develop`.
+- AMD and Intel GPUs: no real-hardware numbers exist. They run through
+  Vulkan and DX12, and CI covers those backends on software adapters only.
+  [Reports from your GPU are welcome](docs/testing-on-your-gpu.md).
 
 ## The commands
 
@@ -61,13 +95,22 @@ in [AGENTS.md](AGENTS.md).
 
 ## Tested on
 
-It has been tested on an NVIDIA A10G (24 GB) and an NVIDIA Tesla T4 (16 GB)
-through Vulkan, an Apple M2 (8 GB) through Metal, and software Vulkan (Mesa lavapipe) in CI. The GPU test
-suite also runs in CI through Metal on GitHub's Apple silicon runners (a
-virtualised GPU) and through DX12 on WARP, Microsoft's software adapter;
-neither is a real-hardware result. The same tensor API also runs on a CPU device, which the test suite uses as
-the reference for the GPU. Other GPUs are untested, and
-[reports are welcome](docs/testing-on-your-gpu.md).
+| GPU | API | What ran |
+|---|---|---|
+| NVIDIA A10G (24 GB) | Vulkan | The full command flow, the benchmarks and the GPU test suite |
+| NVIDIA Tesla T4 (16 GB) | Vulkan | Fine-tuning, `pretrain` and the GPU test suite |
+| Apple M2 (8 GB, MacBook Air) | Metal | Fine-tuning, decode, `pretrain` and the Ollama export |
+| Mesa lavapipe (software) | Vulkan | CI: the GPU test suite on every pull request |
+| Apple Paravirtual device (virtualised, GitHub's Apple silicon runners) | Metal | CI: the GPU test suite |
+| Microsoft WARP (software) | DX12 | CI: the backend kernel and parity tests on pull requests, the full suite weekly |
+
+The three CI rows check correctness on each backend; they are not
+real-hardware results and say nothing about speed. The same tensor API also
+runs on a CPU device, which the test suite uses as the reference for the GPU.
+
+AMD and Intel GPUs, and DX12 on a real GPU, have not been tested. They are
+reachable through the same Vulkan and DX12 backends, so Ferrotensor may run on
+them, but nobody has checked. [Reports are welcome](docs/testing-on-your-gpu.md).
 
 ## Highlights
 
@@ -97,6 +140,8 @@ sequences per optimizer step.
   batch 1 × 8, Ferrotensor runs at 0.26× of its speed. No matched memory
   comparison with PyTorch has been run since 0.6
   ([comparison](docs/examples/lora-sft.md#against-pytorch--peft-on-the-same-gpu)).
+  A newer comparison with compiled PyTorch and Unsloth is in the
+  [results table](#results-on-three-machines).
 - **Less GPU memory for LoRA.** Peak GPU memory (`nvidia-smi`, MiB) for 30
   optimizer steps with f16 base weights, batch 1 × 8-step accumulation
   unless noted, all measured in one session on one A10G: 0.6 is the
@@ -129,7 +174,8 @@ sequences per optimizer step.
 
 On an Apple M2 (8 GB) through Metal, a 0.4 build fine-tuned SmolLM2-135M with
 the same recipe to the same held-out loss as the A10G with that build (2.4250
-→ 1.6519). There are no current speed or memory numbers for the Mac.
+→ 1.6519). Current Mac speed numbers are in the
+[results table](#results-on-three-machines).
 
 ## Install
 

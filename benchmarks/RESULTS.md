@@ -837,3 +837,113 @@ One run per arm.
   effect of the precision.
 - The model is small, so these runs give no speed or memory figure for
   `f16-mixed` on a larger one.
+
+# Fine-tuning and decode on an A10G and an Apple M2, 1 to 4 December 2026
+
+These sections compare Ferrotensor with other tools on the same machine. The
+numbers are copied from the run records; one run per cell unless a section says
+otherwise.
+
+## A10G fine-tune against PyTorch and Unsloth
+
+One NVIDIA A10G (23,028 MiB, driver 595.112.07, Vulkan through wgpu, 4 vCPU,
+15 GiB RAM), run on 1 December 2026. Ferrotensor is `f41b861`, the head of
+the branch that became pull request #292 (the cooperative-matrix matmul on by
+default); it is in `develop` as `c26e5e0`. Recipe for every arm: LoRA, batch
+1 × 8-step accumulation, sequence length 256, 250 optimizer steps, learning
+rate 5e-4, 2,000 rows of `yahma/alpaca-cleaned` (revision
+`12567cab`) for training and 64 rows held out. Ferrotensor used f16 base
+weights (rank 8 in its `finetune` plan). PyTorch + PEFT used bf16 base weights
+with `torch.compile` in `reduce-overhead` mode (torch 2.15.0, transformers
+5.23.0, peft 0.21.3). Unsloth is 2026.11.12 (torch 2.14.1, peft 0.22.0). Models:
+SmolLM2-1.7B-Instruct `31b70e2e` and unsloth/Llama-3.2-1B-Instruct `5a8abab4`.
+
+| Model | Tool | Seconds per step | Peak MiB (`nvidia-smi`) | Held-out loss after |
+|---|---|---:|---:|---:|
+| SmolLM2-1.7B | Ferrotensor | 0.249 | 6,199 | 1.0137 |
+| SmolLM2-1.7B | PyTorch + PEFT, `torch.compile` | 0.219 | 4,893 | 1.0125 |
+| SmolLM2-1.7B | Unsloth | 0.501 | 4,165 | 1.0129 |
+| Llama-3.2-1B | Ferrotensor | 0.184 | 4,891 | 1.2086 |
+| Llama-3.2-1B | PyTorch + PEFT, `torch.compile` | 0.149 | 4,121 | 1.2130 |
+| Llama-3.2-1B | Unsloth | 0.336 | 3,231 | 1.2130 |
+
+- Compiled PyTorch is faster than Ferrotensor on both models: it takes 12%
+  (1.7B) and 19% (1B) less time per step. Ferrotensor is 2.0 and 1.8 times as fast as
+  Unsloth.
+- Ferrotensor's own `develop` before the change (`c049efb`) took 0.584 and
+  0.365 seconds per step; a repeat of that arm and an arm with
+  `FERROTENSOR_EXPERIMENTAL=0` agreed with it to 0.2%.
+- Ferrotensor uses more GPU memory than both other tools in this run.
+- Held-out losses are within 0.0012 (1.7B) and 0.0044 (1B) of each other.
+
+## Apple M2 fine-tune and decode against MLX-LM and Ollama
+
+One MacBook Air with an Apple M2 (10-core GPU, 8 GB), through Metal, run on the
+night of 3 to 4 December 2026. The task is a LoRA fine-tune of
+SmolLM2-135M-Instruct (rank 8 on q/k/v/o, batch 8, sequence length 256) on a
+data set of short phone commands answered as a JSON object, with 100 test
+rows scored by exact match of the JSON. Seconds per step leaves out the
+evaluations and the model load. The runs went in the order A B B A with
+four-minute pauses.
+
+Training build: the `perf/metal-flash-coop` branch at `716ce5a`, which holds
+the content of pull requests #311 and #313 (matmuls and flash attention on 8×8
+cooperative matrices on Apple GPUs), both now in `develop`. MLX-LM is 0.32.2
+(mlx 0.32.5) with the same data, rank, scale, batch, sequence length and
+learning-rate shape, mapped to its config file.
+
+| Run (100 steps, learning rate 2e-4) | Seconds per step | Memory footprint |
+|---|---:|---:|
+| Ferrotensor, first run | 0.337 | 2.35 GB |
+| Ferrotensor, second run | 0.336 | 2.35 GB |
+| MLX-LM, first run | 0.356 | 1.79 GB |
+| MLX-LM, second run | 0.356 | 1.79 GB |
+
+- Ferrotensor is 5.6% faster per step and uses more memory (footprint of the
+  process from `/usr/bin/time -l`).
+- Quality at 100 steps and the default learning rate: exact match 0.44 for
+  Ferrotensor and 0.82 for MLX-LM. MLX-LM's AdamW has no bias correction by
+  default, so it learns faster per step at the same rate.
+- A sweep of the learning rate on the Ferrotensor side (100 steps, exact
+  match): 4e-4 0.52, 8e-4 0.72, 1.2e-3 0.73, 2e-3 0.83. At `--lr 2e-3` and 300
+  steps Ferrotensor reached exact match 0.85 (valid JSON 1.00). MLX-LM at 300
+  steps and its default learning rate of 2e-4 reached 0.80; it was not run at
+  2e-3. At 2e-4 and 300 steps Ferrotensor 0.7.3 reached 0.77. The 100 test
+  rows give a standard error of about 4 points, so 0.85 against 0.80 is not a
+  difference this test can resolve.
+
+Decode, greedy, 128 tokens requested, prompt `Explain why the sky is blue in a
+short paragraph.`, median of three runs with 30-second pauses, SmolLM2-135M-
+Instruct:
+
+| Tool | Decode tokens per second |
+|---|---:|
+| MLX-LM 0.32.2 (bf16) | 206 |
+| Ferrotensor with the Metal decode change (#316), f16 | 182 |
+| Ollama 0.40.19 (f16 GGUF exported by `export-gguf`) | 129 |
+
+- MLX-LM decodes faster than Ferrotensor on this Mac, by 13%.
+- The race itself (S13) measured Ferrotensor before #316 at 162.6 tokens per
+  second. The 182 comes from a separate session in which the same change was
+  measured against its own base: 164.5 before and 182.3 after (+10.8%, three
+  runs each, same output text). MLX-LM and Ollama were not rerun in that
+  session. The record of that session does not name the prompt.
+- The three tools used different chat templates (MLX-LM's default system
+  prompt gave 41 prompt tokens, Ferrotensor and Ollama 20), and MLX-LM's output
+  text differs from the other two.
+
+## Apple M2 pretraining from random weights
+
+The same MacBook Air, the prebuilt `ferrotensor-cli` 0.7.3 binary for
+`aarch64-apple-darwin` (SHA-256 checked against the published file). Data:
+Tiny Shakespeare (1,115,394 bytes, SHA-256
+`86c4e6aa9db7c042ec79f339dcb96d42b0075e16b8fc2e86bf0ca57e2dc565ed`).
+
+```bash
+ferrotensor pretrain --data shakespeare.txt --out out-p2 --max-steps 2000 --json
+```
+
+The default model (4 layers, hidden 128, 4 heads, 1,116,032 parameters,
+byte-level tokenizer) went from loss 4.5612 to 1.3756 in 171.25 seconds, with a
+tracked peak of 162 MiB. `generate --raw --prompt ROMEO:` then gave readable
+English-like lines with invented words. The untrained weights gave random bytes.
