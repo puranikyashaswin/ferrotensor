@@ -24,9 +24,15 @@ use std::collections::HashMap;
 use std::io::Write;
 use std::path::Path;
 
+mod pack;
+pub use pack::{
+    pack, read_pack_index, IndexEntry, PackError, PackIndex, PackReport, PACK_ALIGNMENT,
+};
+
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
-/// Byte alignment of the tensor data, also written as `general.alignment`.
+/// Default byte alignment of the tensor data, also written as
+/// `general.alignment`; a FerroPack file uses a larger one.
 const ALIGNMENT: usize = 32;
 
 /// `tokenizer.ggml.token_type` values (llama.cpp's `TokenType`).
@@ -87,6 +93,7 @@ pub struct GgufReport {
 #[derive(Clone, Debug, PartialEq)]
 enum MetaValue {
     U32(u32),
+    U64(u64),
     F32(f32),
     Bool(bool),
     Str(String),
@@ -106,6 +113,10 @@ impl MetaValue {
         match self {
             Self::U32(v) => {
                 out.extend(4u32.to_le_bytes());
+                out.extend(v.to_le_bytes());
+            }
+            Self::U64(v) => {
+                out.extend(10u32.to_le_bytes());
                 out.extend(v.to_le_bytes());
             }
             Self::F32(v) => {
@@ -598,8 +609,12 @@ fn tokenizer_metadata(
 }
 
 /// Everything before the tensor data: magic, version, counts, metadata and
-/// tensor infos, padded with zeros to the alignment.
-fn gguf_header(metadata: &[(String, MetaValue)], tensors: &[GgufTensor<'_>]) -> Vec<u8> {
+/// tensor infos, padded with zeros to `alignment`.
+fn gguf_header(
+    metadata: &[(String, MetaValue)],
+    tensors: &[GgufTensor<'_>],
+    alignment: usize,
+) -> Vec<u8> {
     let mut header = b"GGUF".to_vec();
     header.extend(3u32.to_le_bytes());
     header.extend((tensors.len() as u64).to_le_bytes());
@@ -622,9 +637,9 @@ fn gguf_header(metadata: &[(String, MetaValue)], tensors: &[GgufTensor<'_>]) -> 
         };
         header.extend(ggml_type.to_le_bytes());
         header.extend((offset as u64).to_le_bytes());
-        offset += tensor.byte_len().next_multiple_of(ALIGNMENT);
+        offset += tensor.byte_len().next_multiple_of(alignment);
     }
-    header.resize(header.len().next_multiple_of(ALIGNMENT), 0);
+    header.resize(header.len().next_multiple_of(alignment), 0);
     header
 }
 
@@ -638,12 +653,24 @@ fn rope_source_row(r: usize, rows: usize, heads: usize) -> usize {
     head * head_dim + (i % 2) * (head_dim / 2) + i / 2
 }
 
+/// Writes `count` zero bytes.
+fn write_zeros(out: &mut impl Write, mut count: usize) -> std::io::Result<()> {
+    const ZEROS: [u8; 4096] = [0; 4096];
+    while count > 0 {
+        let chunk = count.min(ZEROS.len());
+        out.write_all(&ZEROS[..chunk])?;
+        count -= chunk;
+    }
+    Ok(())
+}
+
 /// Writes the rows of `tensor` from its source `bytes`, with the adapter
-/// added, in the target type, then zeros up to the alignment.
+/// added, in the target type, then zeros up to `alignment`.
 fn write_tensor(
     tensor: &GgufTensor<'_>,
     bytes: &[u8],
     out: &mut impl Write,
+    alignment: usize,
 ) -> std::io::Result<()> {
     let cols = tensor.cols();
     let rows = tensor.shape.iter().product::<usize>() / cols;
@@ -667,33 +694,28 @@ fn write_tensor(
         out.write_all(&encoded)?;
     }
     let len = tensor.byte_len();
-    out.write_all(&[0; ALIGNMENT][..len.next_multiple_of(ALIGNMENT) - len])
+    write_zeros(out, len.next_multiple_of(alignment) - len)
 }
 
-/// Write the Llama or Qwen2 model in `model_dir`, with `adapter` added to
-/// its weights when given, to the new GGUF file `out`, named `name`.
-///
-/// # Errors
-///
-/// Fails, before writing, when `out` exists, when `config.json` is not
-/// `model_type` `llama` or `qwen2` or has no `max_position_embeddings`, when
-/// the base is quantized (`quantization` in `config.json`, `.scales` tensors
-/// or a tensor that is not F32, F16 or BF16), when a tensor is not one the
-/// export writes for that architecture (a projection bias in a `llama`
-/// model, say), when the tokenizer is not byte-level BPE with a
-/// pre-tokenizer llama.cpp knows, or when the adapter does not match the
-/// base. I/O errors while writing are returned as they occur, as
-/// `std::io::Error`.
-pub fn export_gguf(
+/// The tensors and metadata of a Llama or Qwen2 export, before any byte is
+/// written.
+struct PreparedExport<'a> {
+    weights: WeightsContext,
+    tensors: Vec<GgufTensor<'a>>,
+    metadata: Vec<(String, MetaValue)>,
+}
+
+/// Reads the model in `model_dir` and decides what an export writes: checks
+/// that llama.cpp can run it, lists the tensors in file order and builds the
+/// metadata with `general.alignment` set to `alignment`. The arguments and
+/// refusals are those of [`export_gguf`].
+fn prepare_export<'a>(
     model_dir: &Path,
     name: &str,
-    adapter: Option<&LoraCheckpoint>,
-    out: &Path,
+    adapter: Option<&'a LoraCheckpoint>,
     precision: GgufPrecision,
-) -> Result<GgufReport> {
-    if out.exists() {
-        return Err(format!("{} exists; export-gguf writes a new file", out.display()).into());
-    }
+    alignment: usize,
+) -> Result<PreparedExport<'a>> {
     let config_path = model_dir.join("config.json");
     let config = ModelLoader::load_config(&config_path)?;
     let arch = Arch::of(config.model_type.as_deref()).ok_or_else(|| {
@@ -802,7 +824,7 @@ pub fn export_gguf(
             MetaValue::Str(arch.name().to_string()),
         ),
         ("general.name".to_string(), MetaValue::Str(name.to_string())),
-        u32_of("general.alignment", ALIGNMENT),
+        u32_of("general.alignment", alignment),
         u32_of(
             "general.file_type",
             usize::from(precision == GgufPrecision::F16),
@@ -835,7 +857,43 @@ pub fn export_gguf(
         u32_of(&key("vocab_size"), n_vocab),
     ];
     metadata.extend(tokenizer_metadata(model_dir, &config, n_vocab)?);
-    let header = gguf_header(&metadata, &tensors);
+    Ok(PreparedExport {
+        weights,
+        tensors,
+        metadata,
+    })
+}
+
+/// Write the Llama or Qwen2 model in `model_dir`, with `adapter` added to
+/// its weights when given, to the new GGUF file `out`, named `name`.
+///
+/// # Errors
+///
+/// Fails, before writing, when `out` exists, when `config.json` is not
+/// `model_type` `llama` or `qwen2` or has no `max_position_embeddings`, when
+/// the base is quantized (`quantization` in `config.json`, `.scales` tensors
+/// or a tensor that is not F32, F16 or BF16), when a tensor is not one the
+/// export writes for that architecture (a projection bias in a `llama`
+/// model, say), when the tokenizer is not byte-level BPE with a
+/// pre-tokenizer llama.cpp knows, or when the adapter does not match the
+/// base. I/O errors while writing are returned as they occur, as
+/// `std::io::Error`.
+pub fn export_gguf(
+    model_dir: &Path,
+    name: &str,
+    adapter: Option<&LoraCheckpoint>,
+    out: &Path,
+    precision: GgufPrecision,
+) -> Result<GgufReport> {
+    if out.exists() {
+        return Err(format!("{} exists; export-gguf writes a new file", out.display()).into());
+    }
+    let PreparedExport {
+        weights,
+        tensors,
+        metadata,
+    } = prepare_export(model_dir, name, adapter, precision, ALIGNMENT)?;
+    let header = gguf_header(&metadata, &tensors, ALIGNMENT);
 
     write_through_temp_file(out, |file| {
         file.write_all(&header)?;
@@ -843,7 +901,7 @@ pub fn export_gguf(
             let mut written = Ok(());
             weights
                 .read_bytes(&tensor.source, |bytes, _| {
-                    written = write_tensor(tensor, bytes, &mut *file);
+                    written = write_tensor(tensor, bytes, &mut *file, ALIGNMENT);
                 })
                 .map_err(std::io::Error::other)?;
             written?;
@@ -1001,7 +1059,7 @@ pub fn export_gguf_adapter(
         ),
         ("adapter.lora.alpha".to_string(), MetaValue::F32(meta.alpha)),
     ];
-    let header = gguf_header(&metadata, &tensors);
+    let header = gguf_header(&metadata, &tensors, ALIGNMENT);
     write_through_temp_file(out, |file| {
         file.write_all(&header)?;
         let mut bytes = Vec::new();
@@ -1059,6 +1117,7 @@ mod tests {
         fn value(&mut self) -> MetaValue {
             match self.u32() {
                 4 => MetaValue::U32(self.u32()),
+                10 => MetaValue::U64(self.u64()),
                 6 => MetaValue::F32(f32::from_le_bytes(self.take())),
                 7 => MetaValue::Bool(self.take::<1>()[0] == 1),
                 8 => MetaValue::Str(self.string()),
@@ -1081,19 +1140,19 @@ mod tests {
         }
     }
 
-    struct Parsed {
-        metadata: Vec<(String, MetaValue)>,
-        tensors: Vec<(String, Vec<u64>, u32, u64)>,
-        data_start: usize,
+    pub(super) struct Parsed {
+        pub(super) metadata: Vec<(String, MetaValue)>,
+        pub(super) tensors: Vec<(String, Vec<u64>, u32, u64)>,
+        pub(super) data_start: usize,
     }
 
-    fn parse(bytes: &[u8]) -> Parsed {
+    pub(super) fn parse(bytes: &[u8]) -> Parsed {
         let mut cursor = Cursor { bytes, at: 0 };
         assert_eq!(&cursor.take::<4>(), b"GGUF");
         assert_eq!(cursor.u32(), 3, "version");
         let n_tensors = cursor.u64();
         let n_metadata = cursor.u64();
-        let metadata = (0..n_metadata)
+        let metadata: Vec<(String, MetaValue)> = (0..n_metadata)
             .map(|_| (cursor.string(), cursor.value()))
             .collect();
         let tensors = (0..n_tensors)
@@ -1104,14 +1163,21 @@ mod tests {
                 (name, dims, cursor.u32(), cursor.u64())
             })
             .collect();
+        let alignment = metadata
+            .iter()
+            .find_map(|(key, value)| match (key.as_str(), value) {
+                ("general.alignment", MetaValue::U32(a)) => Some(*a as usize),
+                _ => None,
+            })
+            .unwrap_or(ALIGNMENT);
         Parsed {
             metadata,
             tensors,
-            data_start: cursor.at.next_multiple_of(ALIGNMENT),
+            data_start: cursor.at.next_multiple_of(alignment),
         }
     }
 
-    fn temp_dir(tag: &str) -> PathBuf {
+    pub(super) fn temp_dir(tag: &str) -> PathBuf {
         let dir =
             std::env::temp_dir().join(format!("ferrotensor_gguf_{}_{tag}", std::process::id()));
         if dir.exists() {
@@ -1121,7 +1187,7 @@ mod tests {
         dir
     }
 
-    fn write_json(path: &Path, value: &Json) {
+    pub(super) fn write_json(path: &Path, value: &Json) {
         std::fs::write(path, value.to_string()).unwrap();
     }
 
@@ -1202,7 +1268,7 @@ mod tests {
     /// Tensors of the tiny model: 8 tokens, width 8, 2 query heads of size
     /// 4, 1 key/value head, feed-forward width 4, one block, untied output.
     /// Values are multiples of 0.25 in [-5, 5], exact in f16.
-    fn tiny_tensors() -> Vec<(&'static str, Vec<usize>)> {
+    pub(super) fn tiny_tensors() -> Vec<(&'static str, Vec<usize>)> {
         vec![
             ("lm_head.weight", vec![8, 8]),
             ("model.embed_tokens.weight", vec![8, 8]),
@@ -1220,7 +1286,7 @@ mod tests {
         ]
     }
 
-    fn tiny_values(tensor_idx: usize, len: usize) -> Vec<f32> {
+    pub(super) fn tiny_values(tensor_idx: usize, len: usize) -> Vec<f32> {
         (0..len)
             .map(|e| ((e + 3 * tensor_idx) % 41) as f32 * 0.25 - 5.0)
             .collect()
@@ -1242,7 +1308,7 @@ mod tests {
         })
     }
 
-    fn write_tiny_model(tag: &str) -> PathBuf {
+    pub(super) fn write_tiny_model(tag: &str) -> PathBuf {
         write_model(tag, &tiny_config(), tiny_tensors(), write_tiny_tokenizer)
     }
 
@@ -1493,7 +1559,7 @@ mod tests {
 
     /// A rank-2, alpha-3 adapter on each of `modules` (name, in, out), with
     /// different values in every tensor.
-    fn rank2_adapter(modules: &[(&str, usize, usize)]) -> LoraCheckpoint {
+    pub(super) fn rank2_adapter(modules: &[(&str, usize, usize)]) -> LoraCheckpoint {
         let rank = 2;
         let mut tensors = HashMap::new();
         for (m, &(module, in_dim, out_dim)) in modules.iter().enumerate() {

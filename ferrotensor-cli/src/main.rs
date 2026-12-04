@@ -15,6 +15,7 @@
 //! ferrotensor-cli pretrain --data corpus.txt --out runs/tiny
 //! ferrotensor-cli export-adapter --lora runs/sft/lora_adapters.safetensors --model DIR --output runs/sft/peft
 //! ferrotensor-cli export-gguf --model DIR --out model.gguf
+//! ferrotensor-cli pack --model DIR --out model.ft.gguf
 //! ```
 
 mod chat;
@@ -28,6 +29,7 @@ mod lora_variants;
 mod memory_report;
 mod merge;
 mod model_id;
+mod pack;
 mod plan;
 mod pretrain;
 mod profile_report;
@@ -249,6 +251,9 @@ enum Command {
     Merge(merge::MergeArgs),
     /// Write a Llama-style model as one GGUF file for llama.cpp and Ollama.
     ExportGguf(export_gguf::ExportGgufArgs),
+    /// Write a Llama-style model as one FerroPack file: a GGUF file for
+    /// llama.cpp and Ollama with a Ferrotensor tail after its data.
+    Pack(pack::PackArgs),
     /// How much 4-bit storage (--q4-weights) changes each weight matrix of
     /// a checkpoint, measured on the host without a GPU.
     Q4Report(q4_report::Q4ReportArgs),
@@ -801,6 +806,7 @@ fn main() {
         Command::Plan(args) => args.json,
         Command::Merge(args) => args.json,
         Command::ExportGguf(args) => args.json,
+        Command::Pack(args) => args.json,
         Command::Q4Report(args) => args.json,
         Command::Pretrain(args) => args.json,
         _ => false,
@@ -864,6 +870,7 @@ fn run(command: Command, matches: &clap::ArgMatches, json: bool) -> Result<Exit>
         Command::ExportAdapter(args) => export_adapter(args)?,
         Command::Merge(args) => merge::run(args, json)?,
         Command::ExportGguf(args) => export_gguf::run(args, json)?,
+        Command::Pack(args) => pack::run(args, json)?,
         Command::Q4Report(args) => q4_report::run(args, json)?,
         Command::Pretrain(args) => pollster::block_on(pretrain::run(*args))?,
         Command::Monitor => ferrotensor_monitor::run().map_err(|e| format!("monitor: {e}"))?,

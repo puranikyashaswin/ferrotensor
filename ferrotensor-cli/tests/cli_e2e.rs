@@ -1450,6 +1450,81 @@ fn export_gguf_refuses_a_word_level_tokenizer_and_an_existing_file_with_2() {
 }
 
 #[test]
+fn pack_refuses_a_word_level_tokenizer_and_an_existing_file_with_2() {
+    let model = model_dir("pack-refuse");
+    let config_path = model.path().join("config.json");
+    let mut config = read_json(&config_path);
+    config["max_position_embeddings"] = 64.into();
+    std::fs::write(&config_path, config.to_string()).expect("write config");
+    let out = model.path().join("model.ft.gguf");
+    let run = ferrotensor(&[
+        "pack",
+        "--model",
+        s(model.path()),
+        "--out",
+        s(&out),
+        "--json",
+    ]);
+    assert_eq!(run.status.code(), Some(2), "stderr: {}", text(&run.stderr));
+    let report: serde_json::Value = serde_json::from_slice(&run.stdout).expect("one JSON object");
+    assert_eq!(
+        report["error"],
+        "tokenizer.json has a \"WordLevel\" model; export-gguf writes only BPE tokenizers, \
+         byte-level or SentencePiece BPE with byte fallback such as TinyLlama's"
+    );
+    assert!(!out.exists());
+
+    std::fs::write(&out, b"keep").expect("write file");
+    let run = ferrotensor(&["pack", "--model", s(model.path()), "--out", s(&out)]);
+    assert_eq!(run.status.code(), Some(2));
+    let stderr = text(&run.stderr);
+    assert!(
+        stderr.contains("model.ft.gguf exists; pack writes a new file"),
+        "stderr: {stderr}"
+    );
+    assert_eq!(std::fs::read(&out).expect("read file"), b"keep");
+}
+
+#[test]
+fn pack_writes_a_file_with_a_ferropack_tail_and_reports_its_sizes() {
+    let model = model_dir("pack-ok");
+    let config_path = model.path().join("config.json");
+    let mut config = read_json(&config_path);
+    config["max_position_embeddings"] = 64.into();
+    std::fs::write(&config_path, config.to_string()).expect("write config");
+    let vocab: serde_json::Map<String, serde_json::Value> = (0..64)
+        .map(|id| (format!("t{id}"), serde_json::json!(id)))
+        .collect();
+    let tokenizer = serde_json::json!({
+        "added_tokens": [],
+        "pre_tokenizer": { "type": "ByteLevel", "add_prefix_space": false, "use_regex": true },
+        "model": { "type": "BPE", "vocab": vocab, "merges": [] }
+    });
+    std::fs::write(model.path().join("tokenizer.json"), tokenizer.to_string())
+        .expect("write tokenizer");
+    let out = model.path().join("model.ft.gguf");
+    let run = ferrotensor(&[
+        "pack",
+        "--model",
+        s(model.path()),
+        "--out",
+        s(&out),
+        "--json",
+    ]);
+    assert_success(&run);
+    let report: serde_json::Value = serde_json::from_slice(&run.stdout).expect("one JSON object");
+    let bytes = std::fs::read(&out).expect("read pack");
+    assert_eq!(report["out_file"], s(&out));
+    assert_eq!(report["file_bytes"], bytes.len());
+    assert_eq!(&bytes[..4], b"GGUF");
+    let tail_start = bytes.len() - report["tail_bytes"].as_u64().expect("tail_bytes") as usize;
+    assert_eq!(&bytes[tail_start..tail_start + 4], b"FTPK");
+    // 2 layers x 7 linears, and the tied head has no copy of its own.
+    assert_eq!(report["tail_tensors"], 14);
+    assert!(report["gguf_tensors"].as_u64().expect("gguf_tensors") > 14);
+}
+
+#[test]
 fn chat_on_a_missing_model_exits_with_2() {
     let tmp = common::TempDir::new("chat-missing");
     let missing = tmp.path().join("does-not-exist");
