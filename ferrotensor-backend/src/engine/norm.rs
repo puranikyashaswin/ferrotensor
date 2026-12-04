@@ -69,6 +69,50 @@ impl ComputeEngine {
         );
     }
 
+    /// A residual add and an RMSNorm in one dispatch:
+    /// `sum = a + b` and `out = sum / sqrt(mean(sum^2) + eps) * weight`.
+    ///
+    /// Both outputs have the bits of [`add`](Self::add) followed by
+    /// [`rms_norm_eps`](Self::rms_norm_eps). `a`, `b`, `sum` and `out` have
+    /// one shape; `weight` has the length of the last dimension.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the two summands, the weight and the two outputs are separate buffers"
+    )]
+    pub fn add_rms_norm(
+        &self,
+        ctx: &WgpuContext,
+        a: &UnifiedTensor,
+        b: &UnifiedTensor,
+        weight: &UnifiedTensor,
+        sum: &UnifiedTensor,
+        out: &UnifiedTensor,
+        eps: f32,
+    ) {
+        let size = *a.shape.last().unwrap_or(&1);
+        let rows = a.shape.iter().product::<usize>() / size.max(1);
+        if rows == 0 || size == 0 {
+            return;
+        }
+        let params = uniform(
+            ctx,
+            bytemuck::cast_slice(&[size as u32, rows as u32, eps.to_bits(), 0]),
+        );
+        self.run(
+            ctx,
+            &self.add_rms_norm,
+            &[
+                (0, a.buffer()),
+                (1, b.buffer()),
+                (2, weight.buffer()),
+                (3, sum.buffer()),
+                (4, out.buffer()),
+                (5, &params),
+            ],
+            grid(rows as u32),
+        );
+    }
+
     /// Gradients of [`rms_norm_eps`](Self::rms_norm_eps) with respect to
     /// `input` and `weight`, given the output gradient `grad_out`.
     ///
