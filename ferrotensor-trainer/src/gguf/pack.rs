@@ -17,31 +17,16 @@ use super::{
 };
 use crate::checkpoint::LoraCheckpoint;
 use crate::merge::{adapters_by_target, write_through_temp_file};
-use serde::{Deserialize, Serialize};
+pub use ferrotensor_loader::pack::{
+    read_pack_index, IndexEntry, PackError, PackIndex, PACK_ALIGNMENT,
+};
+use ferrotensor_loader::pack::{
+    IndexFile, FORMAT, HASH_ALG_NONE, MAX_ENTRIES, MAX_INDEX_BYTES, TAIL_HEADER_LEN, TAIL_MAGIC,
+    TAIL_VERSION, VERSION,
+};
 use std::io::{Seek, Write};
 use std::path::Path;
 
-/// Byte alignment of every tensor, the tail and every blob.
-pub const PACK_ALIGNMENT: usize = 16_384;
-
-/// Value of `ferrotensor.format`.
-const FORMAT: &str = "ferropack";
-/// Value of `ferrotensor.version` and `ferrotensor.min_reader` written now.
-const VERSION: u32 = 1;
-/// Magic at the start of the tail.
-const TAIL_MAGIC: &[u8; 4] = b"FTPK";
-/// The `tail_version` field of the tail header.
-const TAIL_VERSION: u32 = 1;
-/// Size of the tail header, which the index follows.
-const TAIL_HEADER_LEN: usize = 64;
-/// `hash_alg` 0: no hash is stored, and readers ignore the hash fields.
-const HASH_ALG_NONE: u32 = 0;
-/// A reader refuses an index bigger than this.
-const MAX_INDEX_BYTES: u64 = 16 * 1024 * 1024;
-/// A reader refuses an index with more entries than this.
-const MAX_ENTRIES: usize = 100_000;
-/// Layout codes of the entries a reader of version 1 understands.
-const KNOWN_LAYOUTS: [&str; 5] = ["f32", "f16_nk", "f16_nk+rows_llama_pairs", "f16_kn", "raw"];
 /// The GGUF tensor that is shared and never copied to the tail.
 const EMBEDDING: &str = "token_embd.weight";
 
@@ -56,45 +41,6 @@ pub struct PackReport {
     pub tail_bytes: u64,
     /// Bytes of the whole file.
     pub file_bytes: u64,
-}
-
-/// One tensor or blob of a FerroPack file, as the index lists it.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct IndexEntry {
-    /// The GGUF name for a base tensor, else the name of the blob or adapter tensor.
-    pub name: String,
-    /// `base`, `lora` or `blob`.
-    pub role: String,
-    /// `gguf` (an offset inside the data region) or `tail`.
-    pub store: String,
-    /// Absolute offset from the start of the file.
-    pub offset: u64,
-    /// Length in bytes, without the padding after it.
-    pub bytes: u64,
-    /// `f32`, `f16_nk`, `f16_nk+rows_llama_pairs`, `f16_kn` or `raw`.
-    pub layout: String,
-    /// `f32`, `f16` or `u8`.
-    pub dtype: String,
-    /// Dimensions in the order the bytes are laid out, outermost first.
-    pub shape: Vec<usize>,
-    /// The Hugging Face tensor name of a base tensor.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub hf_name: Option<String>,
-    /// Whether a reader that does not know the layout must refuse the file.
-    #[serde(default = "yes")]
-    pub required: bool,
-    /// Reserved for the content hash; `null` while `hash_alg` is 0.
-    #[serde(default)]
-    pub hash: Option<String>,
-}
-
-fn yes() -> bool {
-    true
-}
-
-#[derive(Serialize, Deserialize)]
-struct IndexFile {
-    entries: Vec<IndexEntry>,
 }
 
 /// Where the bytes of a tail item come from.
@@ -348,7 +294,13 @@ pub fn pack(
             items.push(blob("lora", "lora.json", serde_json::to_vec(&text)?));
         }
     }
-    for file in ["tokenizer.json", "config.json", "generation_config.json"] {
+    // tokenizer_config.json names the bos token, which the tokenizer reads.
+    for file in [
+        "tokenizer.json",
+        "tokenizer_config.json",
+        "config.json",
+        "generation_config.json",
+    ] {
         let path = model_dir.join(file);
         if path.is_file() {
             let bytes =
@@ -456,363 +408,13 @@ pub fn pack(
     })
 }
 
-/// A file [`read_pack_index`] refused.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct PackError(String);
-
-impl std::fmt::Display for PackError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(&self.0)
-    }
-}
-
-impl std::error::Error for PackError {}
-
-fn refuse<T>(message: impl Into<String>) -> std::result::Result<T, PackError> {
-    Err(PackError(message.into()))
-}
-
-/// What [`read_pack_index`] found in a file.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct PackIndex {
-    /// `general.alignment` of the GGUF part.
-    pub alignment: u64,
-    /// Where the GGUF data region starts.
-    pub data_offset: u64,
-    /// Where the tail starts (`ferrotensor.tail.offset`).
-    pub tail_offset: u64,
-    /// Bytes from the start of the tail to the end of the file.
-    pub tail_size: u64,
-    /// The entries a reader of this version understands.
-    pub entries: Vec<IndexEntry>,
-    /// Entries left out because they are not required and have a layout or
-    /// store this reader does not know.
-    pub skipped: usize,
-}
-
-/// A cursor over the bytes of a file that never reads past the end.
-struct Bytes<'a> {
-    data: &'a [u8],
-    at: usize,
-}
-
-impl<'a> Bytes<'a> {
-    fn take(&mut self, n: u64) -> std::result::Result<&'a [u8], PackError> {
-        let end = usize::try_from(n)
-            .ok()
-            .and_then(|n| self.at.checked_add(n))
-            .filter(|end| *end <= self.data.len());
-        let Some(end) = end else {
-            return refuse(format!(
-                "the file ends inside its GGUF header at byte {} ({} bytes)",
-                self.at,
-                self.data.len()
-            ));
-        };
-        let taken = &self.data[self.at..end];
-        self.at = end;
-        Ok(taken)
-    }
-
-    fn u32(&mut self) -> std::result::Result<u32, PackError> {
-        let b = self.take(4)?;
-        Ok(u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
-    }
-
-    fn u64(&mut self) -> std::result::Result<u64, PackError> {
-        let b = self.take(8)?;
-        Ok(u64::from_le_bytes([
-            b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7],
-        ]))
-    }
-
-    fn string(&mut self) -> std::result::Result<String, PackError> {
-        let len = self.u64()?;
-        let raw = self.take(len)?;
-        String::from_utf8(raw.to_vec()).or_else(|_| refuse("a GGUF string is not UTF-8"))
-    }
-
-    /// Skips a metadata value of GGUF type `kind`.
-    fn skip(&mut self, kind: u32, depth: u32) -> std::result::Result<(), PackError> {
-        let fixed = match kind {
-            0 | 1 | 7 => 1,
-            2 | 3 => 2,
-            4..=6 => 4,
-            10..=12 => 8,
-            8 => {
-                self.string()?;
-                return Ok(());
-            }
-            9 if depth < 2 => {
-                let item = self.u32()?;
-                let len = self.u64()?;
-                if matches!(item, 8 | 9) {
-                    for _ in 0..len {
-                        self.skip(item, depth + 1)?;
-                    }
-                    return Ok(());
-                }
-                self.skip_fixed(item, len)?;
-                return Ok(());
-            }
-            other => return refuse(format!("a GGUF metadata value has the type {other}")),
-        };
-        self.take(fixed)?;
-        Ok(())
-    }
-
-    fn skip_fixed(&mut self, kind: u32, count: u64) -> std::result::Result<(), PackError> {
-        let width: u64 = match kind {
-            0 | 1 | 7 => 1,
-            2 | 3 => 2,
-            4..=6 => 4,
-            10..=12 => 8,
-            other => return refuse(format!("a GGUF array has the element type {other}")),
-        };
-        match width.checked_mul(count) {
-            Some(total) => self.take(total).map(|_| ()),
-            None => refuse("a GGUF array is longer than the file"),
-        }
-    }
-}
-
-/// The values of the keys the reader looks at.
-#[derive(Default)]
-struct Keys {
-    alignment: Option<u64>,
-    format: Option<String>,
-    version: Option<u32>,
-    min_reader: Option<u32>,
-    tail_offset: Option<u64>,
-    tail_size: Option<u64>,
-}
-
-/// Parses the GGUF header of `bytes` with the rules of llama.cpp b12633
-/// (magic, version 3, unique keys, power-of-two alignment) and returns the
-/// keys that matter and the offset where the data region starts.
-fn read_gguf_header(bytes: &[u8]) -> std::result::Result<(Keys, u64), PackError> {
-    let mut cursor = Bytes { data: bytes, at: 0 };
-    match cursor.take(4)? {
-        b"GGUF" => {}
-        b"FUGG" => return refuse(
-            "the file starts with FUGG: a big-endian GGUF file; FerroPack is little-endian only",
-        ),
-        _ => return refuse("the file does not start with the GGUF magic"),
-    }
-    let version = cursor.u32()?;
-    if version != 3 {
-        return refuse(format!(
-            "GGUF version {version}: only version 3 is supported"
-        ));
-    }
-    let n_tensors = cursor.u64()?;
-    let n_keys = cursor.u64()?;
-    let mut keys = Keys::default();
-    let mut seen = std::collections::HashSet::new();
-    for _ in 0..n_keys {
-        let key = cursor.string()?;
-        let kind = cursor.u32()?;
-        if !seen.insert(key.clone()) {
-            return refuse(format!("the GGUF key {key} appears twice"));
-        }
-        let wrong = |expected: &str| refuse(format!("{key} must be a {expected}"));
-        match key.as_str() {
-            "general.alignment" if kind == 4 => keys.alignment = Some(u64::from(cursor.u32()?)),
-            "general.alignment" => return wrong("u32"),
-            "ferrotensor.format" if kind == 8 => keys.format = Some(cursor.string()?),
-            "ferrotensor.format" => return wrong("string"),
-            "ferrotensor.version" if kind == 4 => keys.version = Some(cursor.u32()?),
-            "ferrotensor.version" => return wrong("u32"),
-            "ferrotensor.min_reader" if kind == 4 => keys.min_reader = Some(cursor.u32()?),
-            "ferrotensor.min_reader" => return wrong("u32"),
-            "ferrotensor.tail.offset" if kind == 10 => keys.tail_offset = Some(cursor.u64()?),
-            "ferrotensor.tail.offset" => return wrong("u64"),
-            "ferrotensor.tail.size" if kind == 10 => keys.tail_size = Some(cursor.u64()?),
-            "ferrotensor.tail.size" => return wrong("u64"),
-            _ => cursor.skip(kind, 0)?,
-        }
-    }
-    let alignment = keys.alignment.unwrap_or(32);
-    if alignment == 0 || !alignment.is_power_of_two() {
-        return refuse(format!("general.alignment {alignment} is not a power of 2"));
-    }
-    keys.alignment = Some(alignment);
-    for _ in 0..n_tensors {
-        cursor.string()?;
-        let dims = cursor.u32()?;
-        if dims > 4 {
-            return refuse(format!("a GGUF tensor has {dims} dimensions"));
-        }
-        for _ in 0..dims {
-            cursor.u64()?;
-        }
-        cursor.u32()?;
-        cursor.u64()?;
-    }
-    let data = (cursor.at as u64).next_multiple_of(alignment);
-    Ok((keys, data))
-}
-
-/// Checks the FerroPack file in `bytes` and returns its index.
-///
-/// The checks: the GGUF header as llama.cpp reads it, the `ferrotensor.*`
-/// keys, the tail header, and every offset and length of the index against
-/// the size of the file, with no overlap between entries. The hash fields are
-/// ignored: `hash_alg` is 0 until a later format step fills them.
-///
-/// # Errors
-///
-/// A [`PackError`] naming the first fault: a magic other than `GGUF` (`FUGG`
-/// is a big-endian file), a GGUF version other than 3, a truncated file, a
-/// tail that disagrees with the keys, an index over 16 MiB, an entry outside
-/// its region or overlapping another, or a required entry whose layout this
-/// reader does not know.
-pub fn read_pack_index(bytes: &[u8]) -> std::result::Result<PackIndex, PackError> {
-    let file_len = bytes.len() as u64;
-    let (keys, data_offset) = read_gguf_header(bytes)?;
-    if keys.format.as_deref() != Some(FORMAT) {
-        return refuse("the file is a GGUF file without ferrotensor.format \"ferropack\"");
-    }
-    let (Some(_), Some(min_reader), Some(tail_offset), Some(tail_size)) = (
-        keys.version,
-        keys.min_reader,
-        keys.tail_offset,
-        keys.tail_size,
-    ) else {
-        return refuse("ferrotensor.version, min_reader, tail.offset or tail.size is missing");
-    };
-    if min_reader > VERSION {
-        return refuse(format!(
-            "the file needs a reader of FerroPack version {min_reader}, this one reads version {VERSION}; update ferrotensor"
-        ));
-    }
-    let tail_end = tail_offset.checked_add(tail_size);
-    if tail_end != Some(file_len) || tail_offset < data_offset {
-        return refuse(format!(
-            "the file is truncated or changed: the tail starts at {tail_offset} and is {tail_size} bytes, but the file has {file_len} bytes"
-        ));
-    }
-    let header_start = usize::try_from(tail_offset).or_else(|_| refuse("tail offset too big"))?;
-    let mut tail = Bytes {
-        data: bytes,
-        at: header_start,
-    };
-    if tail.take(4)? != TAIL_MAGIC {
-        return refuse(format!("no FTPK tail header at offset {tail_offset}"));
-    }
-    let tail_version = tail.u32()?;
-    let _flags = tail.u32()?;
-    let hash_alg = tail.u32()?;
-    let index_offset = tail.u64()?;
-    let index_len = tail.u64()?;
-    let gguf_data_offset = tail.u64()?;
-    let gguf_data_len = tail.u64()?;
-    if tail_version > TAIL_VERSION {
-        return refuse(format!(
-            "tail version {tail_version} is newer than this reader"
-        ));
-    }
-    // A hash_alg other than 0 would need a hash this reader does not have.
-    if hash_alg != HASH_ALG_NONE {
-        return refuse(format!("hash_alg {hash_alg} is not known to this reader"));
-    }
-    if gguf_data_offset != data_offset
-        || gguf_data_offset.checked_add(gguf_data_len) != Some(tail_offset)
-    {
-        return refuse("the tail header disagrees with the GGUF header about the data region");
-    }
-    if index_len > MAX_INDEX_BYTES {
-        return refuse(format!(
-            "the index is {index_len} bytes, over the limit of {MAX_INDEX_BYTES}"
-        ));
-    }
-    let index_start = tail_offset
-        .checked_add(index_offset)
-        .filter(|start| start.checked_add(index_len).is_some_and(|e| e <= file_len));
-    let Some(index_start) = index_start else {
-        return refuse("the index lies past the end of the file");
-    };
-    let index_end = index_start + index_len;
-    let json = &bytes[index_start as usize..index_end as usize];
-    let parsed: IndexFile = serde_json::from_slice(json).map_err(|e| {
-        PackError(format!(
-            "the index is not valid JSON of the expected shape: {e}"
-        ))
-    })?;
-    if parsed.entries.len() > MAX_ENTRIES {
-        return refuse(format!("the index has {} entries", parsed.entries.len()));
-    }
-
-    let mut entries = Vec::with_capacity(parsed.entries.len());
-    let mut skipped = 0;
-    for entry in parsed.entries {
-        let known = KNOWN_LAYOUTS.contains(&entry.layout.as_str())
-            && matches!(entry.store.as_str(), "gguf" | "tail");
-        if !known {
-            if entry.required {
-                return refuse(format!(
-                    "index entry {} has the layout {} in the store {}, which this reader does not know; rewrite the file with ferrotensor pack",
-                    entry.name, entry.layout, entry.store
-                ));
-            }
-            skipped += 1;
-            continue;
-        }
-        let Some(end) = entry.offset.checked_add(entry.bytes) else {
-            return refuse(format!("index entry {} overflows", entry.name));
-        };
-        if end > file_len {
-            return refuse(format!(
-                "index entry {} ends at {end}, past the end of the file ({file_len} bytes)",
-                entry.name
-            ));
-        }
-        let (low, high) = if entry.store == "gguf" {
-            (data_offset, tail_offset)
-        } else {
-            (index_end, file_len)
-        };
-        if entry.offset < low || end > high {
-            return refuse(format!(
-                "index entry {} lies outside the {} region ({low} to {high})",
-                entry.name, entry.store
-            ));
-        }
-        entries.push(entry);
-    }
-    let mut spans: Vec<(&str, u64, u64, &str)> = entries
-        .iter()
-        .filter(|e| e.bytes > 0)
-        .map(|e| {
-            (
-                e.store.as_str(),
-                e.offset,
-                e.offset + e.bytes,
-                e.name.as_str(),
-            )
-        })
-        .collect();
-    spans.sort_unstable();
-    for pair in spans.windows(2) {
-        if pair[0].0 == pair[1].0 && pair[0].2 > pair[1].1 {
-            return refuse(format!(
-                "index entries {} and {} overlap",
-                pair[0].3, pair[1].3
-            ));
-        }
-    }
-    Ok(PackIndex {
-        alignment: keys.alignment.unwrap_or(32),
-        data_offset,
-        tail_offset,
-        tail_size,
-        entries,
-        skipped,
-    })
-}
-
 #[cfg(test)]
-#[allow(clippy::unwrap_used, clippy::panic)]
+#[allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    clippy::type_complexity
+)]
 mod tests {
     use super::*;
     use crate::gguf::tests::{parse, rank2_adapter, tiny_values, write_tiny_model, Parsed};
@@ -898,8 +500,9 @@ mod tests {
         assert_eq!(report.file_bytes, bytes.len() as u64);
         assert_eq!(report.tail_bytes, bytes.len() as u64 - index.tail_offset);
         assert_eq!((index.alignment, index.skipped), (16_384, 0));
-        // 12 shared + 8 own + tokenizer.json + config.json.
-        assert_eq!(index.entries.len(), 22);
+        // 12 shared + 8 own + 3 blobs of the model directory
+        // (tokenizer.json, tokenizer_config.json, config.json).
+        assert_eq!(index.entries.len(), 23);
 
         let source = source(&dir);
         let (mut shared, mut own, mut blobs) = (0, 0, 0);
@@ -941,7 +544,7 @@ mod tests {
                 shared += 1;
             }
         }
-        assert_eq!((shared, own, blobs), (12, 8, 2));
+        assert_eq!((shared, own, blobs), (12, 8, 3));
 
         // Two values worked out by hand from `tiny_values`. down_proj is the
         // fourth tensor: element e is (e + 9) % 41 * 0.25 - 5, so source
@@ -1099,7 +702,7 @@ mod tests {
         // 8 own copies, lora_A, lora_B; lora.json is a blob.
         assert_eq!(report.tail_tensors, 10);
         let lora_index = read_pack_index(&with_lora).unwrap();
-        assert_eq!(lora_index.entries.len(), 22 + 3);
+        assert_eq!(lora_index.entries.len(), 23 + 3);
         let a = lora_index
             .entries
             .iter()
@@ -1224,7 +827,7 @@ mod tests {
             "{message}"
         );
         let skipped = read_pack_index(&unknown(false)).unwrap();
-        assert_eq!((skipped.skipped, skipped.entries.len()), (1, 21));
+        assert_eq!((skipped.skipped, skipped.entries.len()), (1, 22));
 
         // A hash algorithm this reader lacks, and an index over the cap.
         let tail = index.tail_offset as usize;
@@ -1304,6 +907,245 @@ mod tests {
             "model.layers.0.mlp.up_proj.weight has the value 70000, which is above the f16 range; pack stores f16 weights"
         );
         assert!(!out.exists() && !dir.join("tiny.ft.gguf.tmp").exists());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    // ---- Loading (S2): the reader side, against the source tensors. ----
+
+    use ferrotensor_loader::pack::PackFile;
+    use ferrotensor_loader::{LoaderError, ModelLoader, WeightsContext};
+
+    /// A packed tiny model, opened: its directory, file path and the source
+    /// tensors.
+    fn opened(
+        tag: &str,
+        adapter: Option<&LoraCheckpoint>,
+    ) -> (PathBuf, PathBuf, HashMap<String, (Vec<usize>, Vec<f32>)>) {
+        let (dir, _, _) = packed(tag, adapter);
+        let source = source(&dir);
+        let file = dir.join("tiny.ft.gguf");
+        (dir, file, source)
+    }
+
+    /// `bytes` with the first `from` replaced by `to`, which is as long.
+    fn patched(bytes: &[u8], from: &[u8], to: &[u8]) -> Vec<u8> {
+        assert_eq!(from.len(), to.len());
+        let at = bytes
+            .windows(from.len())
+            .position(|w| w == from)
+            .expect("the bytes to patch are in the file");
+        let mut out = bytes.to_vec();
+        out[at..at + to.len()].copy_from_slice(to);
+        out
+    }
+
+    fn open_message(path: &Path, bytes: &[u8]) -> String {
+        let bad = path.with_file_name("hostile.ft.gguf");
+        std::fs::write(&bad, bytes).unwrap();
+        match PackFile::open(&bad) {
+            Ok(_) => panic!("the hostile file opened"),
+            Err(LoaderError::Pack(e)) => e.to_string(),
+            Err(e) => panic!("not a pack error: {e}"),
+        }
+    }
+
+    #[test]
+    fn s2_every_tensor_reads_back_as_the_f16_rounded_source() {
+        let (dir, file, source) = opened("pack_s2_read", None);
+        let mut weights = WeightsContext::new();
+        weights.load_pack(PackFile::open(&file).unwrap());
+        let mut names: Vec<&str> = weights.tensor_names().collect();
+        names.sort_unstable();
+        let mut want: Vec<&str> = source
+            .keys()
+            .map(String::as_str)
+            .filter(|n| !n.ends_with("inv_freq"))
+            .collect();
+        want.sort_unstable();
+        assert_eq!(names, want);
+        for name in want {
+            let (shape, values) = &source[name];
+            let one_d = shape.len() == 1;
+            let meta = weights.get_tensor_metadata(name).unwrap();
+            assert_eq!(&meta.shape, shape, "{name}");
+            assert_eq!(
+                meta.dtype,
+                if one_d {
+                    safetensors::Dtype::F32
+                } else {
+                    safetensors::Dtype::F16
+                },
+                "{name}"
+            );
+            let (got, got_shape) = weights.read_f32_tensor(name).unwrap();
+            assert_eq!(&got_shape, shape, "{name}");
+            // Norms keep f32; every 2-D tensor is the f16 rounding of the
+            // source, in the source order (a linear is stored transposed).
+            let expect: Vec<u32> = values
+                .iter()
+                .map(|v| {
+                    if one_d {
+                        *v
+                    } else {
+                        half::f16::from_f32(*v).to_f32()
+                    }
+                })
+                .map(f32::to_bits)
+                .collect();
+            let got: Vec<u32> = got.iter().map(|v| v.to_bits()).collect();
+            assert_eq!(got, expect, "{name}");
+        }
+        assert_eq!(weights.tensors_read().len(), 12);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn s2_a_linear_reads_as_the_f16_bytes_the_gpu_buffer_holds() {
+        let (dir, file, source) = opened("pack_s2_linear", None);
+        let mut weights = WeightsContext::new();
+        weights.load_pack(PackFile::open(&file).unwrap());
+        let name = "model.layers.0.mlp.down_proj.weight";
+        let (shape, values) = &source[name];
+        let (rows, cols) = (shape[0], shape[1]);
+        let mut got = None;
+        let found = weights
+            .read_packed_linear(name, |bytes, shape| {
+                got = Some((bytes.to_vec(), shape.to_vec()))
+            })
+            .unwrap();
+        assert!(found);
+        // [in, out] row-major f16: element (k, n) is the source (n, k).
+        let mut want = Vec::new();
+        for k in 0..cols {
+            for n in 0..rows {
+                want.extend(half::f16::from_f32(values[n * cols + k]).to_le_bytes());
+            }
+        }
+        assert_eq!(got, Some((want, vec![cols, rows])));
+        // The embedding is shared, not a linear; an unknown name is not found.
+        assert!(!weights
+            .read_packed_linear("model.embed_tokens.weight", |_, _| {})
+            .unwrap());
+        assert!(!weights.read_packed_linear("nope", |_, _| {}).unwrap());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn s2_a_safetensors_file_overrides_the_pack() {
+        let (dir, file, _) = opened("pack_s2_override", None);
+        let mut weights = WeightsContext::new();
+        weights.load_pack(PackFile::open(&file).unwrap());
+        weights.load_file(dir.join("model.safetensors")).unwrap();
+        let name = "model.layers.0.mlp.down_proj.weight";
+        // The f32 source, not the f16 pack: the file wins and the packed
+        // reader steps aside.
+        assert_eq!(
+            weights.get_tensor_metadata(name).unwrap().dtype,
+            safetensors::Dtype::F32
+        );
+        assert!(!weights.read_packed_linear(name, |_, _| {}).unwrap());
+        let count = weights.tensor_names().filter(|n| *n == name).count();
+        assert_eq!(count, 1);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn s2_config_and_tokenizer_come_from_the_tail_and_the_config_is_checked() {
+        let (dir, file, _) = opened("pack_s2_blobs", None);
+        let pack = PackFile::open(&file).unwrap();
+        for name in ["config.json", "tokenizer.json", "tokenizer_config.json"] {
+            assert_eq!(
+                pack.blob(name).unwrap().unwrap(),
+                std::fs::read(dir.join(name)).unwrap(),
+                "{name}"
+            );
+        }
+        let bytes = pack.blob("config.json").unwrap().unwrap();
+        let config = ModelLoader::config_from_bytes(&file, bytes).unwrap();
+        pack.check_config(&config).unwrap();
+
+        let mut wider = config.clone();
+        wider.intermediate_size += 1;
+        let message = pack.check_config(&wider).unwrap_err().to_string();
+        assert!(
+            message.contains("has the shape [4, 8], but config.json gives [5, 8]"),
+            "{message}"
+        );
+        let mut deeper = config.clone();
+        deeper.num_hidden_layers = 2;
+        let message = pack.check_config(&deeper).unwrap_err().to_string();
+        assert!(
+            message.contains("has no tensor model.layers.1."),
+            "{message}"
+        );
+        let mut shallower = config;
+        shallower.num_hidden_layers = 0;
+        let message = pack.check_config(&shallower).unwrap_err().to_string();
+        assert!(message.contains("does not describe"), "{message}");
+
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn s2_the_adapter_in_the_tail_is_the_adapter_that_was_packed() {
+        let adapter = rank2_adapter(&[("model.layers.0.self_attn.q_proj", 8, 8)]);
+        let (dir, file, _) = opened("pack_s2_lora", Some(&adapter));
+        let pack = PackFile::open(&file).unwrap();
+        let got = crate::checkpoint::lora_checkpoint_from_pack(&pack)
+            .unwrap()
+            .expect("an adapter");
+        assert_eq!(got.metadata, adapter.metadata);
+        assert_eq!(got.tensors, adapter.tensors);
+        // A pack without one has none.
+        let (dir2, file2, _) = opened("pack_s2_nolora", None);
+        let none = crate::checkpoint::lora_checkpoint_from_pack(&PackFile::open(&file2).unwrap());
+        assert!(none.unwrap().is_none());
+        std::fs::remove_dir_all(dir).unwrap();
+        std::fs::remove_dir_all(dir2).unwrap();
+    }
+
+    #[test]
+    fn s2_hostile_packs_are_refused_with_a_message() {
+        let (dir, file, _) = opened("pack_s2_hostile", None);
+        let bytes = std::fs::read(&file).unwrap();
+        let index = read_pack_index(&bytes).unwrap();
+        let tail = index.tail_offset as usize;
+
+        // A hash algorithm this reader does not have.
+        let mut hashed = bytes.clone();
+        hashed[tail + 12] = 1;
+        let message = open_message(&file, &hashed);
+        assert!(message.contains("hash_alg 1 is not known"), "{message}");
+
+        // A required entry with a layout it does not know.
+        let message = open_message(
+            &file,
+            &patched(&bytes, b"\"layout\":\"f16_nk\"", b"\"layout\":\"f16_zz\""),
+        );
+        assert!(message.contains("does not know"), "{message}");
+
+        // An own copy it cannot read leaves a linear without one.
+        let message = open_message(
+            &file,
+            &patched(&bytes, b"\"layout\":\"f16_kn\"", b"\"layout\":\"f16_zz\""),
+        );
+        assert!(message.contains("has no f16_kn copy"), "{message}");
+
+        // A truncated file, and a file that is not GGUF at all.
+        let message = open_message(&file, &bytes[..bytes.len() - 100]);
+        assert!(message.contains("truncated or changed"), "{message}");
+        let message = open_message(&file, b"not a model file at all");
+        assert!(
+            message.contains("magic") || message.contains("short"),
+            "{message}"
+        );
+
+        // A plain GGUF file, which has no tail.
+        let plain = dir.join("plain.gguf");
+        crate::gguf::export_gguf(&dir, "tiny", None, &plain, crate::gguf::GgufPrecision::F16)
+            .unwrap();
+        let message = open_message(&file, &std::fs::read(&plain).unwrap());
+        assert!(message.contains("without ferrotensor.format"), "{message}");
         std::fs::remove_dir_all(dir).unwrap();
     }
 }

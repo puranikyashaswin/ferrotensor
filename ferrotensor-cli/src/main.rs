@@ -48,7 +48,7 @@ use ferrotensor_graph::family::family_spec;
 use ferrotensor_graph::lfm::{legacy_llama_name, Lfm2Model};
 use ferrotensor_graph::model_builder::{module_matches, Lfm2ModelBuilder, LoRaConfig, Q4Selection};
 use ferrotensor_graph::{FuseChoice, FusedMode, KVCache, KVCacheLayer, KvCacheDtype};
-use ferrotensor_loader::{Lfm2Config, ModelLoader, Sampler, Tokenizer, WeightsContext};
+use ferrotensor_loader::{Lfm2Config, Sampler, Tokenizer, WeightsContext};
 use ferrotensor_trainer::checkpoint::{
     apply_checkpoint, load_lora_checkpoint, save_lora_checkpoint, upgrade_optimizer_names,
     LoraCheckpoint, LoraMetadata, Q4Record, TrainingCheckpoint, TrainingState,
@@ -59,7 +59,7 @@ use ferrotensor_trainer::{
     build_sft_example, chunked_head_loss, head_chunk_rows, masked_cross_entropy_from_logits,
     DataLoader, Dataset, FileGradSyncConfig, GradScaler, PreferencePair, TextDataset, Trainer,
 };
-use model_id::resolve_model;
+use model_id::{open_model, resolve_model};
 use speculate::{decode_speculative, Drafter, NgramDrafter, Plan, SpeculateArgs};
 use std::collections::HashMap;
 use std::fs;
@@ -893,6 +893,9 @@ struct Loaded {
     config: Lfm2Config,
     /// The memory-mapped checkpoint, until `build_model` takes it.
     weights: std::cell::Cell<Option<WeightsContext>>,
+    /// The adapter in the tail of a FerroPack file, which `eval`, `generate`
+    /// and `chat` apply when no `--lora` is given.
+    packed_adapter: Option<LoraCheckpoint>,
     f16_weights: bool,
     /// The weights `--q4-weights` stores at 4 bits; `None` without it.
     q4: Option<Q4Selection>,
@@ -901,23 +904,20 @@ struct Loaded {
 }
 
 async fn load_base(args: &ModelArgs, timing: KernelTiming) -> Result<Loaded> {
-    let dir = &resolve_model(&args.model)?;
-    let config_path = dir.join("config.json");
-    let config = ModelLoader::load_config(&config_path)
-        .map_err(|e| unmet(format!("cannot read {}: {e}", config_path.display())))?;
-    family_spec(&config).map_err(|e| unmet(format!("{}: {e}", config_path.display())))?;
-    let tok_path = dir.join("tokenizer.json");
-    let tokenizer = Tokenizer::from_file(&tok_path)
-        .map_err(|e| format!("cannot load {}: {e}", tok_path.display()))?;
-    let mut weights = WeightsContext::new();
-    weights.load_model_dir(dir).map_err(|e| {
-        let unfinished = if dir.join(pretrain::INIT_DIR).is_dir() {
-            "; it is an unfinished `pretrain` run: `pretrain --resume` with the run's flags continues it and writes model.safetensors, and with --max-steps at or below the step it saved (training_state.json) it writes the saved weights without training further"
-        } else {
-            ""
-        };
-        format!("cannot load weights from {}: {e}{unfinished}", dir.display())
-    })?;
+    let source = open_model(&args.model)?;
+    let config = source.config()?;
+    family_spec(&config).map_err(|e| unmet(format!("{}: {e}", source.config_label().display())))?;
+    let tokenizer = source.tokenizer()?;
+    // The adapter in the tail of a pack, read before the pack moves into the
+    // weights.
+    let packed_adapter = match &source {
+        model_id::ModelSource::Pack(pack) => {
+            ferrotensor_trainer::checkpoint::lora_checkpoint_from_pack(pack).map_err(unmet)?
+        }
+        model_id::ModelSource::Dir(_) => None,
+    };
+    let dir = &source.path().to_path_buf();
+    let weights = source.into_weights()?;
 
     let (power, fallback) = match args.device {
         Device::Auto | Device::Gpu => (
@@ -960,6 +960,7 @@ async fn load_base(args: &ModelArgs, timing: KernelTiming) -> Result<Loaded> {
         tokenizer,
         config,
         weights: std::cell::Cell::new(Some(weights)),
+        packed_adapter,
         f16_weights: !args.f32_weights,
         q4,
         q8: args.q8_weights,
@@ -1006,11 +1007,10 @@ fn with_weights<R>(base: &Loaded, f: impl FnOnce(&WeightsContext) -> R) -> Resul
 /// Refuses `--lora-init pissa` for a model family it does not handle, before
 /// any GPU is opened.
 fn refuse_pissa_family(args: &ModelArgs) -> Result<()> {
-    let dir = resolve_model(&args.model)?;
-    let config_path = dir.join("config.json");
-    let config = ModelLoader::load_config(&config_path)
-        .map_err(|e| unmet(format!("cannot read {}: {e}", config_path.display())))?;
-    pissa::check_family(&config).map_err(|e| unmet(format!("{}: {e}", config_path.display())))
+    let source = open_model(&args.model)?;
+    let config = source.config()?;
+    pissa::check_family(&config)
+        .map_err(|e| unmet(format!("{}: {e}", source.config_label().display())))
 }
 
 /// Copies the residual base weights of a resumed PiSSA adapter to the place
@@ -1103,6 +1103,27 @@ fn build_model(
     // Every build error is a checkpoint this code cannot load: a missing or
     // misshapen weight, or a feature it does not implement.
     builder.build().map_err(|e| unmet(e.to_string()))
+}
+
+/// Builds the model for `eval`, `generate` and `chat` with the adapter of
+/// `--lora`; without one, with the adapter in the tail of a FerroPack file,
+/// if it holds one.
+fn build_with_adapter(base: &Loaded, lora: Option<&Path>) -> Result<Lfm2Model> {
+    if let Some(path) = lora {
+        let meta = adapter_metadata(path)?;
+        let model = build_model(base, Some(&meta), false)?;
+        let n = restore_adapter(base, &model, path)?;
+        eprintln!("{}", loaded_line(path, n, Some(&meta)));
+        return Ok(model);
+    }
+    let Some(packed) = &base.packed_adapter else {
+        return build_model(base, None, false);
+    };
+    let model = build_model(base, packed.metadata.as_ref(), false)?;
+    let label = Path::new("the adapter in the FerroPack file");
+    let n = restore_checkpoint(base, &model, packed, label)?;
+    eprintln!("{}", loaded_line(label, n, packed.metadata.as_ref()));
+    Ok(model)
 }
 
 /// Read an adapter: a Ferrotensor safetensors file or a PEFT directory.
@@ -1289,12 +1310,11 @@ fn adapter_metadata(path: &Path) -> Result<LoraMetadata> {
 
 /// Convert an adapter file without loading the model's weights or a GPU.
 fn export_adapter(args: ExportAdapterArgs) -> Result<()> {
-    let config_path = resolve_model(&args.model)?.join("config.json");
-    let config = ModelLoader::load_config(&config_path)
-        .map_err(|e| unmet(format!("cannot read {}: {e}", config_path.display())))?;
+    let source = open_model(&args.model)?;
+    let config = source.config()?;
     // The refusal is the builder's, so the exit code is 2 as for every other
     // command; `export_peft_adapter` repeats it for library callers.
-    family_spec(&config).map_err(|e| unmet(format!("{}: {e}", config_path.display())))?;
+    family_spec(&config).map_err(|e| unmet(format!("{}: {e}", source.config_label().display())))?;
     let ckpt = load_lora_checkpoint(&args.lora)?;
     if let Some(modules) = ckpt
         .metadata
@@ -1668,12 +1688,7 @@ async fn eval(args: EvalArgs) -> Result<()> {
         return dpo::eval(&args, &base, records);
     }
     let ds = load_dataset(&args.data, &base.tokenizer, &base.config)?;
-    let meta = args.lora.as_deref().map(adapter_metadata).transpose()?;
-    let model = build_model(&base, meta.as_ref(), false)?;
-    if let Some(path) = &args.lora {
-        let n = restore_adapter(&base, &model, path)?;
-        eprintln!("{}", loaded_line(path, n, meta.as_ref()));
-    }
+    let model = build_with_adapter(&base, args.lora.as_deref())?;
     let t = Instant::now();
     let (loss, tokens, f16_overflows) = evaluate_counted(&base, &model, &ds, usize::MAX).await?;
     let summary = EvalSummary {
@@ -1723,12 +1738,7 @@ struct EvalSummary {
 
 async fn generate(args: GenerateArgs) -> Result<()> {
     let base = load_base(&args.model, profile_report::kernel_timing(args.profile)).await?;
-    let meta = args.lora.as_deref().map(adapter_metadata).transpose()?;
-    let mut model = build_model(&base, meta.as_ref(), false)?;
-    if let Some(path) = &args.lora {
-        let n = restore_adapter(&base, &model, path)?;
-        eprintln!("{}", loaded_line(path, n, meta.as_ref()));
-    }
+    let mut model = build_with_adapter(&base, args.lora.as_deref())?;
     if !args.no_kv_cache {
         fuse_for_decode(&base, &mut model)?;
     }

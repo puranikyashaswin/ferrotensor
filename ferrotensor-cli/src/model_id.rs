@@ -3,6 +3,8 @@
 
 use crate::{unmet, Result};
 use ferrotensor_hub::{FerrotensorHub, HubError};
+use ferrotensor_loader::pack::PackFile;
+use ferrotensor_loader::{Lfm2Config, ModelLoader, Tokenizer, WeightsContext};
 use std::path::{Path, PathBuf};
 use std::sync::Once;
 
@@ -15,7 +17,177 @@ use std::sync::Once;
 /// When `arg` is no directory and either not an id, an id that is not
 /// cached, or an id whose snapshot has no `config.json`.
 pub fn resolve_model(arg: &Path) -> Result<PathBuf> {
+    if is_gguf_file(arg) {
+        return Err(unmet(format!(
+            "{} is a GGUF file, and this command needs a model directory with config.json and safetensors files",
+            arg.display()
+        )));
+    }
     resolve_in(arg, &FerrotensorHub::new())
+}
+
+/// Whether `arg` is a regular file that starts with the GGUF magic.
+fn is_gguf_file(arg: &Path) -> bool {
+    arg.is_file() && PackFile::looks_like_gguf(arg)
+}
+
+/// What `--model` names for a command that loads a model: a directory, or a
+/// FerroPack file, which holds the weights, the config and the tokenizer.
+pub enum ModelSource {
+    /// A model directory, or the cached snapshot of a Hugging Face id.
+    Dir(PathBuf),
+    /// A FerroPack (`.ft.gguf`) file, opened and checked.
+    Pack(PackFile),
+}
+
+/// Opens what `--model arg` names. An existing directory wins; a regular
+/// file that starts with the GGUF magic is opened as a FerroPack file,
+/// whatever its extension; anything else is a Hugging Face id, as for
+/// [`resolve_model`].
+///
+/// # Errors
+///
+/// As [`resolve_model`], and for a file that is not a valid FerroPack file
+/// (exit code 2, before any GPU is opened).
+pub fn open_model(arg: &Path) -> Result<ModelSource> {
+    if is_gguf_file(arg) {
+        return PackFile::open(arg).map(ModelSource::Pack).map_err(|e| {
+            unmet(format!(
+                "cannot open the FerroPack file {}: {e}",
+                arg.display()
+            ))
+        });
+    }
+    resolve_model(arg).map(ModelSource::Dir)
+}
+
+impl ModelSource {
+    /// The directory or file, for messages.
+    pub fn path(&self) -> &Path {
+        match self {
+            Self::Dir(dir) => dir,
+            Self::Pack(pack) => pack.path(),
+        }
+    }
+
+    /// What messages name for the config: `config.json` of the directory, or
+    /// the pack file.
+    pub fn config_label(&self) -> PathBuf {
+        match self {
+            Self::Dir(dir) => dir.join("config.json"),
+            Self::Pack(pack) => pack.path().to_path_buf(),
+        }
+    }
+
+    /// The model's config, checked. A pack's config comes from its tail, and
+    /// every tensor of the pack has to have the shape it gives.
+    ///
+    /// # Errors
+    ///
+    /// Exit code 2: no config, an invalid one, or a pack that disagrees with
+    /// it.
+    pub fn config(&self) -> Result<Lfm2Config> {
+        match self {
+            Self::Dir(dir) => {
+                let path = dir.join("config.json");
+                ModelLoader::load_config(&path)
+                    .map_err(|e| unmet(format!("cannot read {}: {e}", path.display())))
+            }
+            Self::Pack(pack) => {
+                let origin = pack.path();
+                let bytes = pack
+                    .blob("config.json")
+                    .map_err(|e| {
+                        unmet(format!(
+                            "cannot read config.json of {}: {e}",
+                            origin.display()
+                        ))
+                    })?
+                    .ok_or_else(|| unmet(format!("{} holds no config.json", origin.display())))?;
+                let config = ModelLoader::config_from_bytes(origin, bytes).map_err(|e| {
+                    unmet(format!(
+                        "cannot read config.json of {}: {e}",
+                        origin.display()
+                    ))
+                })?;
+                pack.check_config(&config)
+                    .map_err(|e| unmet(e.to_string()))?;
+                Ok(config)
+            }
+        }
+    }
+
+    /// The tokenizer: `tokenizer.json` of the directory, or the one in the
+    /// tail of the pack.
+    ///
+    /// # Errors
+    ///
+    /// When it is missing or invalid.
+    pub fn tokenizer(&self) -> Result<Tokenizer> {
+        match self {
+            Self::Dir(dir) => {
+                let path = dir.join("tokenizer.json");
+                Ok(Tokenizer::from_file(&path)
+                    .map_err(|e| format!("cannot load {}: {e}", path.display()))?)
+            }
+            Self::Pack(pack) => {
+                let origin = pack.path();
+                let text = |name: &str| -> Result<Option<&str>> {
+                    pack.blob(name)
+                        .map_err(|e| unmet(format!("{}: {e}", origin.display())))?
+                        .map(|bytes| {
+                            std::str::from_utf8(bytes).map_err(|e| {
+                                unmet(format!(
+                                    "{}: {name} is not UTF-8 text: {e}",
+                                    origin.display()
+                                ))
+                            })
+                        })
+                        .transpose()
+                };
+                let tokenizer = text("tokenizer.json")?.ok_or_else(|| {
+                    unmet(format!("{} holds no tokenizer.json", origin.display()))
+                })?;
+                let config = text("tokenizer_config.json")?;
+                if config.is_none() {
+                    eprintln!(
+                        "note: {} holds no tokenizer_config.json (it was written by an older ferrotensor), so the beginning-of-text token is guessed from the vocabulary",
+                        origin.display()
+                    );
+                }
+                Tokenizer::from_json_text(origin, tokenizer, config).map_err(|e| {
+                    unmet(format!(
+                        "cannot load the tokenizer of {}: {e}",
+                        origin.display()
+                    ))
+                })
+            }
+        }
+    }
+
+    /// The weights, mapped. Consumes the source: a pack moves into the
+    /// returned context.
+    ///
+    /// # Errors
+    ///
+    /// When the directory holds no readable weights.
+    pub fn into_weights(self) -> Result<WeightsContext> {
+        let mut weights = WeightsContext::new();
+        match self {
+            Self::Dir(dir) => {
+                weights.load_model_dir(&dir).map_err(|e| {
+                    let unfinished = if dir.join(crate::pretrain::INIT_DIR).is_dir() {
+                        "; it is an unfinished `pretrain` run: `pretrain --resume` with the run's flags continues it and writes model.safetensors, and with --max-steps at or below the step it saved (training_state.json) it writes the saved weights without training further"
+                    } else {
+                        ""
+                    };
+                    format!("cannot load weights from {}: {e}{unfinished}", dir.display())
+                })?;
+            }
+            Self::Pack(pack) => weights.load_pack(pack),
+        }
+        Ok(weights)
+    }
 }
 
 fn resolve_in(arg: &Path, hub: &FerrotensorHub) -> Result<PathBuf> {

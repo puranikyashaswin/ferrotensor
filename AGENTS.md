@@ -49,6 +49,7 @@ ferrotensor serve --model DIR --lora outputs/run/lora_adapters.safetensors --por
 ferrotensor merge --model DIR --lora outputs/run/lora_adapters.safetensors --out outputs/merged --json
 ferrotensor export-gguf --model outputs/merged --out model.gguf --json  # for llama.cpp and Ollama
 ferrotensor pack --model outputs/merged --out model.ft.gguf --json  # the same GGUF plus a Ferrotensor tail
+ferrotensor generate --model model.ft.gguf --raw --prompt Hello --json  # --model takes the pack file too
 ferrotensor pretrain --data corpus.txt --out outputs/tiny --json  # from random weights; generate --raw loads it
 ferrotensor pretrain --data corpus.txt --out outputs/tiny-bpe --tokenizer bpe --vocab-size 4096 --json  # BPE learned from the corpus
 ferrotensor pretrain --data corpus.txt --out outputs/tiny-muon --optimizer muon --json  # Muon on the projection matrices, AdamW on the rest
@@ -58,6 +59,14 @@ ferrotensor pretrain --data corpus.txt --out outputs/tiny-mixed --precision f16-
 To run the GGUF file in Ollama, write a `Modelfile` that holds `FROM ./model.gguf`,
 then `ollama create NAME -f Modelfile` and `ollama run NAME`. Ollama picks the chat
 template from the file (checked with Ollama 0.40.17).
+
+A `.ft.gguf` file from `pack` can stand in for the model directory in `--model` of
+`plan`, `finetune`, `train`, `eval`, `generate`, `chat`, `serve`, `classify-train`,
+`classify-predict` and `export-adapter`: the config, the tokenizer and an adapter
+come from its tail, and a frozen f16 linear is uploaded from the tail's `f16_kn`
+copy. `pack`, `export-gguf`, `merge`, `q4-report` and `pretrain` need a directory
+and exit with code 2 for a GGUF file; a pack that is hostile or does not match its
+`config.json` also exits with 2.
 
 `chat` needs a ChatML model such as SmolLM2 (the tokenizers of TinyLlama and
 Llama 3 lack the tokens; train a Llama 3 model with `--no-chat-template`);
