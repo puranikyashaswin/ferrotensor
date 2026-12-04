@@ -1100,12 +1100,18 @@ fn head_spec(
     sequences: usize,
     seed: f32,
 ) -> Result<Option<CeRows>, TrainError> {
-    check_row_split(rows, vocab, sequences)?;
     match labels {
         Labels::Full(targets, masks) => {
+            // One row per padded position: the rows split over the sequences.
+            check_row_split(rows, vocab, sequences)?;
             Ok(masked_ce_rows(rows, vocab, targets, masks, sequences, seed))
         }
         Labels::Gathered(head_rows) => {
+            // The supervised rows of every sequence together: any count is
+            // valid, and `ranges` says which rows belong to which sequence.
+            if vocab == 0 {
+                return Err(TrainError("the head has no classes".into()));
+            }
             if head_rows.positions.len() != rows {
                 return Err(TrainError(format!(
                     "{} head rows for {rows} rows of hidden states",
