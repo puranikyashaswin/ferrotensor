@@ -17,6 +17,10 @@ const THREADS: u32 = 128;
 /// Output columns of one workgroup, fixed by the shader.
 pub(super) const COLS: u32 = 4;
 
+/// The least K at which an f16 weight with fewer than `MIN_DIM` columns is
+/// routed to the `[N, K]` decode matvec.
+const NARROW_MIN_K: u32 = 1024;
+
 /// Bytes of workgroup memory: 512 + 128 + 16 f32 of partial sums.
 const WORKGROUP_BYTES: u32 = 4 * (512 + 128 + 16);
 
@@ -56,11 +60,15 @@ const TEMPLATE: &str = include_str!("../shaders/matvec_decode_nk.wgsl");
 // does for a `[K, N]` weight. Without this route the head of a tied model ran
 // on the general matmul kernels: 47 ms per token against 5.8 ms with it
 // (SmolLM2-135M on an Apple M2).
+//
+// An f16 weight with a long K and fewer than MIN_DIM columns takes it too: the
+// thin kernel runs such a product in one or two workgroups, each stepping
+// through all of K (the four stream gates of a Qwen4 hyper-connection, K 8192
+// and N 4, took 2 ms per dispatch on an Apple M2).
 pub(super) fn routes(dtype: DType, (k, n): (u32, u32)) -> bool {
-    matches!(dtype, DType::FP32 | DType::FP16)
-        && k.is_multiple_of(8)
-        && k >= MIN_DIM
-        && n >= MIN_DIM
+    let wide = matches!(dtype, DType::FP32 | DType::FP16) && k >= MIN_DIM && n >= MIN_DIM;
+    let narrow = dtype == DType::FP16 && k >= NARROW_MIN_K && (1..MIN_DIM).contains(&n);
+    (wide || narrow) && k.is_multiple_of(8)
 }
 
 /// The WGSL of the `[N, K]` decode matvec for f16 (`half_w`) or f32 weights.
@@ -151,7 +159,9 @@ impl ComputeEngine {
         ep: Epilogue,
     ) -> bool {
         let half_w = matches!(w.dtype, DType::FP16);
-        let lanes = (half_w && self.decode_metal)
+        // Few columns leave the few-lanes kernel with almost no threads at
+        // work: the kernel that splits K over 128 threads takes them.
+        let lanes = (half_w && self.decode_metal && n >= MIN_DIM)
             .then(|| self.decode_nk_lanes_kernel(ctx))
             .flatten();
         let (kernel, entry, cols) = if let Some(kernel) = lanes {
@@ -207,9 +217,24 @@ mod tests {
         // K off a multiple of 8, a side under 128, and the packed formats.
         assert!(!routes(DType::FP16, (130, 49_152)));
         assert!(!routes(DType::FP16, (576, 127)));
+        assert!(!routes(DType::FP16, (576, 0)));
         assert!(!routes(DType::FP16, (120, 49_152)));
         assert!(!routes(DType::Q4, (576, 49_152)));
         assert!(!routes(DType::Q8, (576, 49_152)));
+    }
+
+    #[test]
+    fn routes_take_a_narrow_f16_weight_only_with_a_long_k() {
+        // The stream gates of a Qwen4 hyper-connection, and a narrow
+        // projection of a DeltaNet layer.
+        assert!(routes(DType::FP16, (8192, 4)));
+        assert!(routes(DType::FP16, (2048, 32)));
+        assert!(routes(DType::FP16, (1024, 127)));
+        // A short K, a K off a multiple of 8, f32 and the packed formats.
+        assert!(!routes(DType::FP16, (1016, 4)));
+        assert!(!routes(DType::FP16, (8190, 4)));
+        assert!(!routes(DType::FP32, (8192, 4)));
+        assert!(!routes(DType::Q4, (8192, 4)));
     }
 
     fn validator(extra: naga::valid::Capabilities) -> naga::valid::Validator {

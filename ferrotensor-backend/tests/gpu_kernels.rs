@@ -3780,9 +3780,18 @@ fn one_row_bt_products_match_f64_through_the_router() {
     // multiple of 8, which the router leaves to the general kernels. The
     // reference is f64 on the f16-rounded table.
     let (_lock, g) = gpu();
-    for (seed, &(k, n)) in [(576usize, 49_152usize), (960, 4_096), (130, 1_000)]
-        .iter()
-        .enumerate()
+    // (8192, 4) and (2048, 32) are the stream gates of a Qwen4
+    // hyper-connection and a narrow projection of a DeltaNet layer, which the
+    // router sends to the `[N, K]` kernel for f16 weights.
+    for (seed, &(k, n)) in [
+        (576usize, 49_152usize),
+        (960, 4_096),
+        (130, 1_000),
+        (8_192, 4),
+        (2_048, 32),
+    ]
+    .iter()
+    .enumerate()
     {
         let seed = seed as u64;
         let table: Vec<f32> = rand_vec(n * k, 13_000 + seed)
