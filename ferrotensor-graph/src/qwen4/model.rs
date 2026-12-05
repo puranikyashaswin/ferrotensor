@@ -4,6 +4,7 @@
 //! token goes through [`Qwen4Model::step`]; a prompt is a loop of steps.
 
 use super::source::{Qwen4Source, SourceRows};
+use super::trace::{TokenEvent, Trace};
 use super::{
     vector, GatedDeltaNet, GatedDeltaNetConfig, GatedDeltaNetWeights, HyperConnection, NgramConfig,
     NgramPle, NgramPleWeights, Proj, Qwen4Error,
@@ -15,6 +16,7 @@ use ferrotensor_backend::{
 use ferrotensor_loader::qwen4_config::{Qwen4Config, Qwen4LayerKind};
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::time::Instant;
 
 /// Rows of the head that one matrix covers at most, in bytes of f16 weights,
 /// so that no matrix passes one storage binding.
@@ -49,6 +51,16 @@ impl Default for Qwen4Options {
     }
 }
 
+/// What loading one expert read from the source.
+#[derive(Clone, Copy, Debug, Default)]
+struct ReadCost {
+    /// Bytes of expert data the source gave.
+    bytes: u64,
+    /// Time inside the source's read (with the host decode, for a source
+    /// that gives f16 values), in nanoseconds.
+    ns: u64,
+}
+
 /// Writes expert `expert` of layer `layer` into `slot`: the entry of the pack
 /// as it is for q4 slots, else the values decoded on the host as f16.
 fn load_expert(
@@ -58,22 +70,50 @@ fn load_expert(
     layer: usize,
     slot: usize,
     expert: usize,
-) -> Result<(), Qwen4Error> {
+) -> Result<ReadCost, Qwen4Error> {
     match slots.encoding() {
         ExpertEncoding::Q4 { .. } => {
             let mut entry = vec![0u8; slots.slot_bytes()];
+            let started = Instant::now();
             source.expert_raw(layer, expert, &mut entry)?;
+            let ns = elapsed_ns(started);
             slots
                 .write_slot_bytes(ctx, slot, &entry)
-                .map_err(Qwen4Error)
+                .map_err(Qwen4Error)?;
+            Ok(ReadCost {
+                bytes: entry.len() as u64,
+                ns,
+            })
         }
         _ => {
+            let started = Instant::now();
             let (gu, d) = source.expert(layer, expert)?;
+            let ns = elapsed_ns(started);
             slots
                 .write_expert_f32(ctx, slot, &gu, &d)
-                .map_err(Qwen4Error)
+                .map_err(Qwen4Error)?;
+            // The source holds 2 bytes per weight (f16 or bf16).
+            Ok(ReadCost {
+                bytes: 2 * (gu.len() + d.len()) as u64,
+                ns,
+            })
         }
     }
+}
+
+fn elapsed_ns(since: Instant) -> u64 {
+    u64::try_from(since.elapsed().as_nanos()).unwrap_or(u64::MAX)
+}
+
+/// What the experts of one token cost, summed over the layers.
+#[derive(Clone, Copy, Debug, Default)]
+struct StepTally {
+    hits: u32,
+    misses: u32,
+    reads: u32,
+    bytes: u64,
+    read_ns: u64,
+    read_max_ns: u32,
 }
 
 /// The slot of each expert asked for, and the (slot, expert) pairs to load.
@@ -186,6 +226,10 @@ pub struct Qwen4Model {
     expert_encoding: ExpertEncoding,
     positions: usize,
     pos: usize,
+    trace: Option<Arc<Trace>>,
+    /// Experts picked in each layer by the token that ran last, `top_k` per
+    /// layer, for the trace.
+    route: Vec<u16>,
 }
 
 /// What the expert slots did over a run.
@@ -405,6 +449,7 @@ impl Qwen4Model {
             ));
             first += count;
         }
+        let route = vec![0u16; config.layers * config.top_k];
         Ok(Self {
             config,
             source,
@@ -415,6 +460,8 @@ impl Qwen4Model {
             expert_encoding,
             positions: options.positions,
             pos: 0,
+            trace: None,
+            route,
         })
     }
 
@@ -516,6 +563,18 @@ impl Qwen4Model {
         self.layers
             .first()
             .map_or(0, |l| l.moe.table.expert_of.len())
+    }
+
+    /// Starts recording every step to `trace`, or stops with `None`. A model
+    /// without a trace reads no clock and counts nothing for it.
+    pub fn set_trace(&mut self, trace: Option<Arc<Trace>>) {
+        self.trace = trace;
+    }
+
+    /// The trace the model records to.
+    #[must_use]
+    pub fn trace(&self) -> Option<&Arc<Trace>> {
+        self.trace.as_ref()
     }
 
     /// Gives GPU memory back by keeping `slots` expert slots per layer. The
@@ -624,6 +683,10 @@ impl Qwen4Model {
             .collect();
         let mut x = vector(ctx, &repeated);
         let pos = self.pos;
+        let top_k = self.config.top_k;
+        let trace = self.trace.as_ref();
+        let step_start = trace.map(|_| (Instant::now(), ctx.gpu_wait_time()));
+        let mut tally = StepTally::default();
         let attn_shape = Qwen4AttnShape {
             heads: self.config.heads,
             kv_heads: self.config.kv_heads,
@@ -687,12 +750,29 @@ impl Qwen4Model {
                 let table = &mut moe.table;
                 let slots = &moe.experts;
                 let source = &self.source;
+                let mut route = trace.map(|_| &mut self.route[l * top_k..(l + 1) * top_k]);
+                let tally = &mut tally;
                 engine
                     .moe_block_forward(ctx, &block, &mixed.block_input, &moe_out, &mut |picks| {
+                        let (hits, misses) = (table.hits, table.misses);
                         let (placed, loads) = table.place(picks).map_err(|e| e.0)?;
+                        tally.hits += u32::try_from(table.hits - hits).unwrap_or(u32::MAX);
+                        tally.misses += u32::try_from(table.misses - misses).unwrap_or(u32::MAX);
                         for (slot, expert) in loads {
-                            load_expert(ctx, source.as_ref(), slots, l, slot, expert as usize)
-                                .map_err(|e| e.0)?;
+                            let cost =
+                                load_expert(ctx, source.as_ref(), slots, l, slot, expert as usize)
+                                    .map_err(|e| e.0)?;
+                            tally.reads += 1;
+                            tally.bytes += cost.bytes;
+                            tally.read_ns += cost.ns;
+                            tally.read_max_ns = tally
+                                .read_max_ns
+                                .max(u32::try_from(cost.ns).unwrap_or(u32::MAX));
+                        }
+                        if let Some(route) = route.as_deref_mut() {
+                            for (id, &pick) in route.iter_mut().zip(picks) {
+                                *id = u16::try_from(pick).unwrap_or(u16::MAX);
+                            }
                         }
                         Ok(placed)
                     })
@@ -708,6 +788,24 @@ impl Qwen4Model {
             logits.extend(
                 pollster::block_on(part.to_vec(ctx)).map_err(|e| Qwen4Error(e.to_string()))?,
             );
+        }
+        if let (Some(trace), Some((started, gpu_wait))) = (trace, step_start) {
+            trace.token(&TokenEvent {
+                pos: u32::try_from(pos).unwrap_or(u32::MAX),
+                token,
+                hits: tally.hits,
+                misses: tally.misses,
+                prefetch: None,
+                draft: None,
+                ssd_reads: tally.reads,
+                ssd_bytes: tally.bytes,
+                ssd_max_ns: tally.read_max_ns,
+                wall_ns: elapsed_ns(started),
+                ssd_ns: tally.read_ns,
+                gpu_wait_ns: u64::try_from(ctx.gpu_wait_time().saturating_sub(gpu_wait).as_nanos())
+                    .unwrap_or(u64::MAX),
+                experts: &self.route,
+            });
         }
         self.pos += 1;
         Ok(logits)

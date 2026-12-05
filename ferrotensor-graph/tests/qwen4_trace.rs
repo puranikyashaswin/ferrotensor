@@ -1,0 +1,318 @@
+//! The runtime trace of a Qwen4 run against counters worked out by an
+//! independent replay, and its cost on the tiny fixture.
+//!
+//! Needs a GPU and `QWEN4_TINY_FIXTURE` (the checkpoint directory); the
+//! 4-bit tests also need `QWEN4_TINY_PACK`. Run with `--ignored`.
+
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
+use ferrotensor_backend::{ComputeEngine, WgpuContext};
+use ferrotensor_graph::qwen4::{
+    read_trace, DirSource, Layout, PackSource, Qwen4Model, Qwen4Options, Qwen4Source, Record,
+    SystemSample, TokenEvent, Trace, TraceConfig,
+};
+use ferrotensor_loader::qwen4_config::Qwen4Config;
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+fn fixture(var: &str) -> Option<PathBuf> {
+    let Ok(dir) = std::env::var(var) else {
+        eprintln!("skipping: set {var}");
+        return None;
+    };
+    Some(PathBuf::from(dir))
+}
+
+fn config(dir: &Path) -> Qwen4Config {
+    let text = std::fs::read_to_string(dir.join("config.json")).expect("config.json");
+    Qwen4Config::from_json(&text).expect("config")
+}
+
+#[derive(Clone, Default)]
+struct Mem(Arc<Mutex<Vec<u8>>>);
+
+impl Write for Mem {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(buf);
+        Ok(buf.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+fn start_trace(cfg: &Qwen4Config, sink: Box<dyn Write + Send>, real_sampler: bool) -> Arc<Trace> {
+    Arc::new(
+        Trace::start(
+            TraceConfig {
+                header_json: "{}".to_string(),
+                layout: Layout::new(cfg.layers, cfg.top_k, cfg.experts),
+                ring_records: 1024,
+                sample_every: Duration::from_secs(1),
+            },
+            sink,
+            if real_sampler {
+                ferrotensor_graph::qwen4::system_sampler()
+            } else {
+                Box::new(|| {
+                    Some(SystemSample {
+                        ..SystemSample::default()
+                    })
+                })
+            },
+        )
+        .expect("trace"),
+    )
+}
+
+fn argmax(v: &[f32]) -> u32 {
+    v.iter()
+        .enumerate()
+        .fold(
+            (0, f32::MIN),
+            |m, (i, x)| if *x > m.1 { (i, *x) } else { m },
+        )
+        .0 as u32
+}
+
+/// Least-recently-used slots of one layer, written from the rule alone: a
+/// pick takes its slot when it holds the expert; else the slot that is empty
+/// or was used longest ago, never one that another pick of the same token
+/// holds or touched.
+struct Replay {
+    slots: Vec<Option<(u32, u64)>>,
+    tick: u64,
+}
+
+impl Replay {
+    fn new(n: usize) -> Self {
+        Self {
+            slots: vec![None; n],
+            tick: 0,
+        }
+    }
+
+    /// (hits, misses) of one token's picks.
+    fn token(&mut self, picks: &[u32]) -> (u32, u32) {
+        self.tick += 1;
+        let (mut hits, mut misses) = (0, 0);
+        for &p in picks {
+            if let Some(s) = self.slots.iter_mut().flatten().find(|s| s.0 == p) {
+                s.1 = self.tick;
+                hits += 1;
+                continue;
+            }
+            let victim = (0..self.slots.len())
+                .filter(|&i| match self.slots[i] {
+                    None => true,
+                    Some((e, used)) => !picks.contains(&e) && used != self.tick,
+                })
+                .min_by_key(|&i| self.slots[i].map(|(_, used)| used + 1).unwrap_or(0))
+                .expect("a slot is free");
+            self.slots[victim] = Some((p, self.tick));
+            misses += 1;
+        }
+        (hits, misses)
+    }
+}
+
+/// Runs `steps` greedy tokens through a model with 3 slots per layer and a
+/// trace, and checks every record against the replay.
+fn check_counters(dir: &Path, source: Arc<dyn Qwen4Source>, options: Qwen4Options, entry: u64) {
+    let cfg = config(dir);
+    let ctx = pollster::block_on(WgpuContext::new());
+    let engine = ComputeEngine::new(&ctx);
+    let mem = Mem::default();
+    let trace = start_trace(&cfg, Box::new(mem.clone()), false);
+    let mut model = Qwen4Model::build(&ctx, cfg.clone(), source, options).expect("build");
+    model.set_trace(Some(trace.clone()));
+    let mut token = 1u32;
+    let steps = 20;
+    let mut fed = Vec::new();
+    for _ in 0..steps {
+        fed.push(token);
+        let logits = model.step(&ctx, &engine, token).expect("step");
+        token = argmax(&logits);
+    }
+    let stats = model.expert_stats();
+    let summary = trace.finish().expect("finish");
+    let layout = Layout::new(cfg.layers, cfg.top_k, cfg.experts);
+    let (_, records) = read_trace(&mem.0.lock().unwrap(), &layout).expect("read");
+    let tokens: Vec<(TokenEvent<'static>, Vec<u16>)> = records
+        .into_iter()
+        .filter_map(|r| match r {
+            Record::Token(e, ids) => Some((e, ids)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(tokens.len(), steps);
+    let mut replays: Vec<Replay> = (0..cfg.layers)
+        .map(|_| Replay::new(options.expert_slots))
+        .collect();
+    let (mut hits, mut misses) = (0u64, 0u64);
+    for (i, (event, ids)) in tokens.iter().enumerate() {
+        assert_eq!(event.pos as usize, i);
+        let (mut h, mut m) = (0, 0);
+        for (l, replay) in replays.iter_mut().enumerate() {
+            let picks: Vec<u32> = ids[l * cfg.top_k..(l + 1) * cfg.top_k]
+                .iter()
+                .map(|&x| u32::from(x))
+                .collect();
+            let mut distinct = picks.clone();
+            distinct.sort_unstable();
+            distinct.dedup();
+            assert_eq!(distinct.len(), cfg.top_k, "token {i} layer {l}: {picks:?}");
+            assert!(picks.iter().all(|&p| (p as usize) < cfg.experts));
+            let (dh, dm) = replay.token(&picks);
+            h += dh;
+            m += dm;
+        }
+        assert_eq!((event.hits, event.misses), (h, m), "token {i}");
+        assert_eq!(event.ssd_reads, m, "token {i}");
+        assert_eq!(event.ssd_bytes, u64::from(m) * entry, "token {i}");
+        assert_eq!(event.hits + event.misses, (cfg.layers * cfg.top_k) as u32);
+        assert!(event.wall_ns > 0);
+        assert!(event.gpu_wait_ns <= event.wall_ns);
+        assert!(event.ssd_ns <= event.wall_ns);
+        assert_eq!(event.ssd_max_ns == 0, m == 0);
+        assert_eq!(event.token, fed[i]);
+        hits += u64::from(h);
+        misses += u64::from(m);
+    }
+    assert_eq!((summary.totals.hits, summary.totals.misses), (hits, misses));
+    assert_eq!((stats.hits, stats.misses), (hits, misses));
+    assert_eq!(summary.totals.ssd_bytes, misses * entry);
+    assert_eq!(summary.totals.dropped, 0);
+    eprintln!(
+        "trace: {steps} tokens, {hits} hits, {misses} misses, hit rate {:.3}, {:.4} MB read per token, split {:?}",
+        summary.hit_rate().unwrap(),
+        summary.mb_read_per_token().unwrap(),
+        summary.split().unwrap()
+    );
+    assert!(misses > 0 && hits > 0, "the run must exercise both");
+}
+
+fn slots3(q4: bool) -> Qwen4Options {
+    Qwen4Options {
+        f16_weights: false,
+        positions: 64,
+        expert_slots: 3,
+        q4_experts: q4,
+    }
+}
+
+#[test]
+#[ignore = "needs a GPU and QWEN4_TINY_FIXTURE"]
+fn trace_counters_of_f16_slots_match_the_replay() {
+    let Some(dir) = fixture("QWEN4_TINY_FIXTURE") else {
+        return;
+    };
+    let cfg = config(&dir);
+    let source: Arc<dyn Qwen4Source> = Arc::new(DirSource::open(&dir).expect("source"));
+    let entry = (3 * cfg.moe_inter * cfg.hidden * 2) as u64;
+    check_counters(&dir, source, slots3(false), entry);
+}
+
+#[test]
+#[ignore = "needs a GPU, QWEN4_TINY_FIXTURE and QWEN4_TINY_PACK"]
+fn trace_counters_of_q4_slots_match_the_replay() {
+    let (Some(dir), Some(pack)) = (fixture("QWEN4_TINY_FIXTURE"), fixture("QWEN4_TINY_PACK"))
+    else {
+        return;
+    };
+    let source: Arc<dyn Qwen4Source> = Arc::new(PackSource::open(&pack).expect("pack"));
+    let entry = source.raw_experts().expect("raw").entry_bytes as u64;
+    check_counters(&dir, source, slots3(true), entry);
+}
+
+/// The cost of the always-on trace: 20 tokens with the trace off and on,
+/// alternating, 30 rounds; the median of the paired differences, and the
+/// cost of the pushes alone.
+#[test]
+#[ignore = "needs a GPU, QWEN4_TINY_FIXTURE and QWEN4_TINY_PACK"]
+fn always_on_trace_costs_under_one_percent_of_the_token_time() {
+    let (Some(dir), Some(pack)) = (fixture("QWEN4_TINY_FIXTURE"), fixture("QWEN4_TINY_PACK"))
+    else {
+        return;
+    };
+    let cfg = config(&dir);
+    let source: Arc<dyn Qwen4Source> = Arc::new(PackSource::open(&pack).expect("pack"));
+    let ctx = pollster::block_on(WgpuContext::new());
+    let engine = ComputeEngine::new(&ctx);
+    let mut model = Qwen4Model::build(&ctx, cfg.clone(), source, slots3(true)).expect("build");
+    let trace = start_trace(&cfg, Box::new(std::io::sink()), true);
+    let steps = 20usize;
+    let round = |model: &mut Qwen4Model, on: bool| -> f64 {
+        model.set_trace(on.then(|| trace.clone()));
+        model.reset(&ctx);
+        let mut token = 1u32;
+        let start = Instant::now();
+        for _ in 0..steps {
+            token = argmax(&model.step(&ctx, &engine, token).expect("step"));
+        }
+        start.elapsed().as_secs_f64() * 1e3 / steps as f64
+    };
+    round(&mut model, false);
+    round(&mut model, true);
+    let (mut off, mut diff) = (Vec::new(), Vec::new());
+    for r in 0..30 {
+        // Alternate which comes first so that drift cancels.
+        let (a, b) = if r % 2 == 0 {
+            let a = round(&mut model, false);
+            (a, round(&mut model, true))
+        } else {
+            let b = round(&mut model, true);
+            (round(&mut model, false), b)
+        };
+        off.push(a);
+        diff.push((b - a) / a * 100.0);
+    }
+    let median = |v: &mut Vec<f64>| {
+        v.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        v[v.len() / 2]
+    };
+    let off_ms = median(&mut off);
+    let overhead = median(&mut diff);
+    let (lo, hi) = (diff[0], diff[diff.len() - 1]);
+
+    // The pushes alone, into a ring big enough that nothing drops.
+    let push_trace = Arc::new(
+        Trace::start(
+            TraceConfig {
+                header_json: "{}".to_string(),
+                layout: Layout::new(cfg.layers, cfg.top_k, cfg.experts),
+                ring_records: 1 << 18,
+                sample_every: Duration::from_secs(3600),
+            },
+            Box::new(std::io::sink()),
+            Box::new(|| None),
+        )
+        .expect("trace"),
+    );
+    let ids = vec![3u16; cfg.layers * cfg.top_k];
+    let event = TokenEvent {
+        hits: 10,
+        misses: 2,
+        ssd_reads: 2,
+        ssd_bytes: 9216,
+        wall_ns: 1_000_000,
+        experts: &ids,
+        ..TokenEvent::default()
+    };
+    let n = 100_000u32;
+    let start = Instant::now();
+    for _ in 0..n {
+        push_trace.token(&event);
+    }
+    let push_us = start.elapsed().as_secs_f64() * 1e6 / f64::from(n);
+    let pushed = push_trace.finish().expect("finish");
+    assert_eq!(pushed.totals.dropped, 0);
+    eprintln!(
+        "token time off {off_ms:.3} ms; paired difference of the trace on: median {overhead:.2}% (range of rounds {lo:.2}% to {hi:.2}%); one push {push_us:.3} us = {:.5}% of a token",
+        push_us / 1e3 / off_ms * 100.0,
+    );
+    assert!(push_us / 1e3 < 0.01 * off_ms, "the push alone is over 1%");
+    assert!(overhead < 1.0, "the trace costs {overhead:.2}% of a token");
+}

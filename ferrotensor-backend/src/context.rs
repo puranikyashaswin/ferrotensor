@@ -782,6 +782,13 @@ impl WgpuContext {
         snapshot
     }
 
+    /// Wall time the host has spent waiting for the GPU on this context, the
+    /// `gpu_wait` of [`gpu_counters`](Self::gpu_counters) alone: one relaxed
+    /// load, for a counter that a hot path reads twice per step.
+    pub fn gpu_wait_time(&self) -> Duration {
+        Duration::from_nanos(self.counters.gpu_wait_nanos.load(Ordering::Relaxed))
+    }
+
     /// Starts timing the host side of the GPU work: recording dispatches,
     /// encoding and submitting them, device polls and creating pool buffers.
     /// The times appear in [`gpu_counters`](Self::gpu_counters) from now on.

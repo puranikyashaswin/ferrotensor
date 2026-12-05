@@ -64,3 +64,128 @@ fn what_is_not_built_exits_with_2() {
     let pool = generate(&model, "6", &["--raw", "--expert-slots", "1"]);
     assert_eq!(pool.status.code(), Some(2));
 }
+
+fn stdout_json(out: &Output) -> serde_json::Value {
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    serde_json::from_slice(&out.stdout).expect("one JSON object")
+}
+
+fn scratch(name: &str) -> std::path::PathBuf {
+    let dir = std::env::temp_dir().join(format!("ft-qwen4-{name}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("scratch dir");
+    dir
+}
+
+#[test]
+#[ignore = "needs a GPU and QWEN4_TINY_MODEL"]
+fn the_trace_object_agrees_with_the_expert_counters() {
+    let Some(model) = model() else { return };
+    let json = stdout_json(&generate(&model, "6", &["--raw", "--expert-slots", "3"]));
+    let trace = &json["trace"];
+    let hits = json["expert_hits"].as_u64().expect("hits");
+    let misses = json["expert_misses"].as_u64().expect("misses");
+    assert!(misses > 0, "a pool of 3 must miss");
+    let rate = trace["hit_rate"].as_f64().expect("hit_rate");
+    let want = hits as f64 / (hits + misses) as f64;
+    assert!((rate - want).abs() < 1e-9, "{rate} vs {want}");
+    assert_eq!(trace["ssd_reads"].as_u64(), Some(misses));
+    assert_eq!(trace["dropped_records"].as_u64(), Some(0));
+    let ms = &trace["ms_per_token"];
+    let total = ms["total"].as_f64().expect("total");
+    let parts = ms["gpu_wait"].as_f64().expect("gpu")
+        + ms["ssd_wait"].as_f64().expect("ssd")
+        + ms["other"].as_f64().expect("other");
+    assert!(
+        (total - parts).abs() < 1e-6 * total.max(1.0),
+        "{total} vs {parts}"
+    );
+    assert!(trace["prefetch"].is_null() && trace["draft"].is_null());
+}
+
+#[test]
+#[ignore = "needs a GPU and QWEN4_TINY_MODEL"]
+fn a_trace_file_has_a_header_and_per_layer_records() {
+    let Some(model) = model() else { return };
+    let dir = scratch("trace");
+    let file = dir.join("run.ftrace");
+    let json = stdout_json(&generate(
+        &model,
+        "4",
+        &[
+            "--raw",
+            "--expert-slots",
+            "3",
+            "--trace",
+            file.to_str().expect("utf8"),
+        ],
+    ));
+    let bytes = std::fs::read(&file).expect("trace file");
+    assert_eq!(&bytes[..8], b"FTRACE01");
+    let len = u32::from_le_bytes(bytes[8..12].try_into().expect("4 bytes")) as usize;
+    let header: serde_json::Value =
+        serde_json::from_slice(&bytes[12..12 + len]).expect("header JSON");
+    assert_eq!(header["run"]["layer_taps"], true);
+    assert!(header["commit"].as_str().is_some_and(|c| !c.is_empty()));
+    assert!(header["model"]["config_hash"].as_str().is_some());
+    let record = header["records"]["record_bytes"]
+        .as_u64()
+        .expect("record_bytes") as usize;
+    let body = &bytes[12 + len..];
+    assert_eq!(body.len() % record, 0);
+    let mut kinds = [0usize; 4];
+    for r in body.chunks(record) {
+        kinds[usize::from(r[0]).min(3)] += 1;
+    }
+    let layers = header["config"]["layers"].as_u64().expect("layers") as usize;
+    let tokens = json["trace"]["tokens"].as_u64().expect("tokens") as usize;
+    assert_eq!(kinds[1], tokens, "one token record per token");
+    assert_eq!(
+        kinds[2],
+        tokens * layers,
+        "one layer record per layer per token"
+    );
+    assert!(kinds[3] >= 2, "a sample at the start and at the close");
+    assert_eq!(json["trace"]["file"].as_str(), file.to_str());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+#[ignore = "needs a GPU and QWEN4_TINY_MODEL"]
+fn dump_layers_writes_one_file_per_layer_of_the_right_size() {
+    let Some(model) = model() else { return };
+    let dir = scratch("dump");
+    let out = dir.join("dump");
+    let json = stdout_json(&generate(
+        &model,
+        "2",
+        &[
+            "--raw",
+            "--expert-slots",
+            "8",
+            "--dump-layers",
+            out.to_str().expect("utf8"),
+        ],
+    ));
+    let manifest: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(out.join("manifest.json")).expect("manifest"))
+            .expect("manifest JSON");
+    let layers = manifest["layers"].as_u64().expect("layers") as usize;
+    let streams = manifest["hc_streams"].as_u64().expect("streams") as usize;
+    let hidden = manifest["hidden"].as_u64().expect("hidden") as usize;
+    let tokens = manifest["tokens"].as_array().expect("tokens").len();
+    assert_eq!(Some(tokens as u64), json["prompt_tokens"].as_u64());
+    for l in 0..layers {
+        let len = std::fs::metadata(out.join(format!("layer_{l:02}.f32")))
+            .expect("layer file")
+            .len() as usize;
+        assert_eq!(len, tokens * streams * hidden * 4, "layer {l}");
+    }
+    let logits = std::fs::read(out.join("logits_last.f32")).expect("logits");
+    assert!(!logits.is_empty() && logits.len().is_multiple_of(4));
+    let _ = std::fs::remove_dir_all(&dir);
+}

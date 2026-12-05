@@ -4,15 +4,20 @@
 
 use crate::{unmet, GenerateArgs, Result};
 use ferrotensor_backend::{ComputeEngine, WgpuContext};
-use ferrotensor_graph::qwen4::{DirSource, PackSource, Qwen4Model, Qwen4Options, Qwen4Source};
+use ferrotensor_graph::qwen4::{
+    system_sampler, tensor_stats, DirSource, LayerEvent, Layout, PackSource, Qwen4Model,
+    Qwen4Options, Qwen4Source, Trace, TraceConfig, TraceSummary,
+};
 use ferrotensor_loader::admission::{self, Demand, Governor, Policy};
 use ferrotensor_loader::q4pack::{Encoding, Q4Pack};
 use ferrotensor_loader::qwen4_config::Qwen4Config;
 use ferrotensor_loader::Tokenizer;
 use ferrotensor_trainer::gguf::is_qwen4_model;
+use std::fs::File;
+use std::io::{BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 const MIB: u64 = 1 << 20;
 /// Bytes kept for the activations, the head scratch and the staging buffers.
@@ -58,6 +63,97 @@ struct Qwen4Summary {
     expert_hits: u64,
     /// Expert uses that loaded the expert into a slot first.
     expert_misses: u64,
+    /// The always-on runtime trace of the run.
+    trace: TraceReport,
+}
+
+/// The `trace` object of `generate --json`: sums over every token the model
+/// ran, the prompt included.
+#[derive(serde::Serialize, Debug)]
+struct TraceReport {
+    /// Tokens the model ran.
+    tokens: u64,
+    /// Expert picks served from a slot over all picks; null before any.
+    hit_rate: Option<f64>,
+    /// Reads from the pack or checkpoint (one per expert loaded).
+    ssd_reads: u64,
+    /// Megabytes (10^6 bytes) of expert data read per token.
+    mb_read_per_token: Option<f64>,
+    /// Longest single read, in milliseconds.
+    ssd_read_ms_max: f64,
+    /// Mean milliseconds per token, split into the wait for the GPU, the
+    /// reads from the source and the rest.
+    ms_per_token: Option<MsSplit>,
+    /// Resident memory of the process at the last sample, in megabytes.
+    rss_mb: Option<f64>,
+    /// Largest resident memory of any sample, in megabytes.
+    peak_rss_mb: Option<f64>,
+    /// Swap in use at the first and the last sample, in megabytes.
+    swap_mb_start: Option<f64>,
+    swap_mb_end: Option<f64>,
+    /// Pages paged in by the last sample: major faults of the process on
+    /// Linux, the machine-wide `vm_stat` counter on macOS.
+    page_ins: Option<u64>,
+    /// Memory pressure at the last sample.
+    pressure: Option<&'static str>,
+    /// System samples taken.
+    samples: u64,
+    /// Prefetches issued and used: null, the run has no prefetch.
+    prefetch: Option<()>,
+    /// Draft tokens proposed and accepted: null, the run has no draft model.
+    draft: Option<()>,
+    /// Records the ring took, and the ones it dropped for lack of room.
+    records: u64,
+    dropped_records: u64,
+    /// The `--trace` file, when given; the per-layer taps ran then.
+    file: Option<String>,
+}
+
+/// Mean milliseconds of one token.
+#[derive(serde::Serialize, Debug)]
+struct MsSplit {
+    total: f64,
+    gpu_wait: f64,
+    ssd_wait: f64,
+    other: f64,
+}
+
+impl TraceReport {
+    fn new(summary: &TraceSummary, file: Option<&Path>) -> Self {
+        let t = &summary.totals;
+        let mb = |bytes: u64| bytes as f64 / 1e6;
+        let samples = &summary.samples;
+        Self {
+            tokens: t.tokens,
+            hit_rate: summary.hit_rate(),
+            ssd_reads: t.ssd_reads,
+            mb_read_per_token: summary.mb_read_per_token(),
+            ssd_read_ms_max: f64::from(t.ssd_max_ns) / 1e6,
+            ms_per_token: summary.split().map(|s| MsSplit {
+                total: s.total_ms,
+                gpu_wait: s.gpu_wait_ms,
+                ssd_wait: s.ssd_wait_ms,
+                other: s.other_ms,
+            }),
+            rss_mb: samples.last.map(|s| mb(s.rss_bytes)),
+            peak_rss_mb: (samples.count > 0).then(|| mb(samples.peak_rss)),
+            swap_mb_start: samples.first.map(|s| mb(s.swap_used)),
+            swap_mb_end: samples.last.map(|s| mb(s.swap_used)),
+            page_ins: samples.last.map(|s| s.page_ins),
+            pressure: samples.last.map(|s| match s.pressure {
+                0 => "normal",
+                1 => "warn",
+                2 => "critical",
+                _ => "unknown",
+            }),
+            samples: samples.count,
+            prefetch: None,
+            draft: None,
+            records: t.records,
+            dropped_records: t.dropped,
+            file: file.map(|p| p.display().to_string()),
+        }
+    }
 }
 
 fn read_text(path: &Path) -> Result<String> {
@@ -246,6 +342,249 @@ fn govern(
     Ok(Some(slots))
 }
 
+/// FNV-1a 64 of the size, the first MiB and the last MiB of the pack at
+/// `path`: it names a pack file in the trace header without reading all of
+/// it. A pack with another weight in the middle keeps its hash; the header
+/// says what the hash covers.
+fn pack_hash(path: &Path) -> Result<String> {
+    use ferrotensor_graph::qwen4::{fnv1a, FNV_OFFSET};
+    let io = |e: std::io::Error| unmet(format!("{}: {e}", path.display()));
+    let mut file = File::open(path).map_err(io)?;
+    let len = file.metadata().map_err(io)?.len();
+    let mut hash = fnv1a(FNV_OFFSET, &len.to_le_bytes());
+    let mut buf = vec![0u8; MIB as usize];
+    for start in [0, len.saturating_sub(MIB)] {
+        file.seek(SeekFrom::Start(start)).map_err(io)?;
+        let n = file.read(&mut buf).map_err(io)?;
+        hash = fnv1a(hash, &buf[..n]);
+    }
+    Ok(format!("fnv1a64:{hash:016x}"))
+}
+
+/// FNV-1a 64 of the text of a file or blob, as `fnv1a64:...`.
+fn text_hash(text: &str) -> String {
+    use ferrotensor_graph::qwen4::{fnv1a, FNV_OFFSET};
+    format!("fnv1a64:{:016x}", fnv1a(FNV_OFFSET, text.as_bytes()))
+}
+
+/// The header of a trace file, as JSON text.
+fn trace_header(
+    input: &Qwen4Input,
+    config: &Qwen4Config,
+    options: &Qwen4Options,
+    layout: &Layout,
+    device: &str,
+    taps: bool,
+) -> Result<String> {
+    let (kind, path, pack) = match input {
+        Qwen4Input::Dir(dir) => ("checkpoint directory", dir, None),
+        Qwen4Input::Pack(path) => ("FerroPack", path, Some(pack_hash(path)?)),
+    };
+    let config_text = match input {
+        Qwen4Input::Dir(dir) => read_text(&dir.join("config.json"))?,
+        Qwen4Input::Pack(path) => {
+            let pack = Q4Pack::open(path).map_err(|e| unmet(e.to_string()))?;
+            let bytes = pack
+                .blob("config.json")
+                .map_err(|e| unmet(e.to_string()))?
+                .unwrap_or_default();
+            String::from_utf8_lossy(bytes).into_owned()
+        }
+    };
+    let tokenizer_text = match input {
+        Qwen4Input::Dir(dir) => {
+            let compat = dir.join("tokenizer-compat").join("tokenizer.json");
+            read_text(&if compat.is_file() {
+                compat
+            } else {
+                dir.join("tokenizer.json")
+            })?
+        }
+        Qwen4Input::Pack(path) => {
+            let pack = Q4Pack::open(path).map_err(|e| unmet(e.to_string()))?;
+            let bytes = pack
+                .blob("tokenizer.json")
+                .map_err(|e| unmet(e.to_string()))?
+                .unwrap_or_default();
+            String::from_utf8_lossy(bytes).into_owned()
+        }
+    };
+    Ok(serde_json::to_string(&serde_json::json!({
+        "format": "ferrotensor runtime trace, version 1",
+        "ferrotensor": env!("CARGO_PKG_VERSION"),
+        "commit": env!("FERROTENSOR_COMMIT"),
+        "model": {
+            "kind": kind,
+            "path": path.display().to_string(),
+            "pack_hash": pack,
+            "pack_hash_covers": "file size, first MiB and last MiB",
+            "config_hash": text_hash(&config_text),
+        },
+        "tokenizer": {"hash": text_hash(&tokenizer_text), "vocab": config.vocab, "eos": config.eos},
+        "device": device,
+        "config": {
+            "layers": config.layers,
+            "hidden": config.hidden,
+            "hc_streams": config.hc_streams,
+            "experts": config.experts,
+            "top_k": config.top_k,
+            "moe_inter": config.moe_inter,
+            "vocab": config.vocab,
+        },
+        "run": {
+            "f16_weights": options.f16_weights,
+            "positions": options.positions,
+            "expert_slots": options.expert_slots,
+            "q4_experts": options.q4_experts,
+            "layer_taps": taps,
+        },
+        "records": {
+            "record_bytes": layout.record_bytes,
+            "expert_id_bytes": layout.id_width,
+            "token_kind": 1,
+            "layer_kind": 2,
+            "sample_kind": 3,
+            "prefetch": "none",
+            "draft": "none",
+        },
+    }))?)
+}
+
+fn nanos(d: Duration) -> u64 {
+    u64::try_from(d.as_nanos()).unwrap_or(u64::MAX)
+}
+
+/// The files of `--dump-layers`: one per layer, written as the prompt runs.
+struct LayerDump {
+    dir: PathBuf,
+    files: Vec<BufWriter<File>>,
+}
+
+impl LayerDump {
+    fn create(dir: &Path, layers: usize) -> Result<Self> {
+        let io = |e: std::io::Error| unmet(format!("{}: {e}", dir.display()));
+        std::fs::create_dir_all(dir).map_err(io)?;
+        let files = (0..layers)
+            .map(|l| File::create(dir.join(format!("layer_{l:02}.f32"))).map(BufWriter::new))
+            .collect::<std::io::Result<Vec<_>>>()
+            .map_err(io)?;
+        Ok(Self {
+            dir: dir.to_path_buf(),
+            files,
+        })
+    }
+
+    fn write(&mut self, layer: usize, values: &[f32]) -> std::io::Result<()> {
+        let Some(file) = self.files.get_mut(layer) else {
+            return Ok(());
+        };
+        for v in values {
+            file.write_all(&v.to_le_bytes())?;
+        }
+        Ok(())
+    }
+
+    /// Flushes the layer files and writes `logits_last.f32` and the manifest.
+    fn finish(mut self, manifest: &serde_json::Value, logits: &[f32]) -> Result<()> {
+        let io = |e: std::io::Error| unmet(format!("{}: {e}", self.dir.display()));
+        for file in &mut self.files {
+            file.flush().map_err(io)?;
+        }
+        let mut last = BufWriter::new(File::create(self.dir.join("logits_last.f32")).map_err(io)?);
+        for v in logits {
+            last.write_all(&v.to_le_bytes()).map_err(io)?;
+        }
+        last.flush().map_err(io)?;
+        std::fs::write(
+            self.dir.join("manifest.json"),
+            serde_json::to_string_pretty(manifest)?,
+        )
+        .map_err(io)?;
+        Ok(())
+    }
+}
+
+/// The taps on the layers of a step: the per-layer records of `--trace` and
+/// the files of `--dump-layers`. Without either, a step is a plain step.
+struct Taps {
+    /// Receives layer records; set with `--trace`.
+    trace: Option<Arc<Trace>>,
+    dump: Option<LayerDump>,
+    prev_gpu: Duration,
+    prev_untimed: u64,
+}
+
+impl Taps {
+    /// Runs one token; `prefill` is whether it is a prompt token (the dump
+    /// takes those only).
+    fn step(
+        &mut self,
+        ctx: &WgpuContext,
+        engine: &ComputeEngine,
+        model: &mut Qwen4Model,
+        token: u32,
+        prefill: bool,
+    ) -> Result<Vec<f32>> {
+        let tapping = self.trace.is_some();
+        let dumping = prefill && self.dump.is_some();
+        if !tapping && !dumping {
+            return Ok(model.step(ctx, engine, token)?);
+        }
+        if tapping {
+            ctx.synchronize();
+            self.prev_gpu = ctx.kernel_times().total();
+            self.prev_untimed = ctx.untimed_dispatches();
+        }
+        let pos = u32::try_from(model.position()).unwrap_or(u32::MAX);
+        let mut failed: Option<String> = None;
+        let logits = model.step_probe(ctx, engine, token, &mut |layer, x| {
+            if failed.is_some() {
+                return;
+            }
+            if tapping {
+                // The layer's kernels must have finished before their times
+                // are read.
+                ctx.synchronize();
+            }
+            let values = match pollster::block_on(x.to_vec(ctx)) {
+                Ok(values) => values,
+                Err(e) => {
+                    failed = Some(format!("cannot read the streams after layer {layer}: {e}"));
+                    return;
+                }
+            };
+            if let Some(trace) = &self.trace {
+                let total = ctx.kernel_times().total();
+                let untimed = ctx.untimed_dispatches();
+                let (checksum, l2, max_abs) = tensor_stats(&values);
+                trace.layer(&LayerEvent {
+                    pos,
+                    layer: u16::try_from(layer).unwrap_or(u16::MAX),
+                    gpu_ns: nanos(total.saturating_sub(self.prev_gpu)),
+                    checksum,
+                    l2,
+                    max_abs,
+                    untimed: u32::try_from(untimed.saturating_sub(self.prev_untimed))
+                        .unwrap_or(u32::MAX),
+                });
+                self.prev_gpu = total;
+                self.prev_untimed = untimed;
+            }
+            if dumping {
+                if let Some(dump) = self.dump.as_mut() {
+                    if let Err(e) = dump.write(layer, &values) {
+                        failed = Some(format!("cannot write the dump of layer {layer}: {e}"));
+                    }
+                }
+            }
+        })?;
+        match failed {
+            Some(message) => Err(message.into()),
+            None => Ok(logits),
+        }
+    }
+}
+
 /// Runs `generate` for a Qwen4 model.
 pub async fn generate(args: GenerateArgs, input: Qwen4Input) -> Result<()> {
     if !args.raw {
@@ -281,7 +620,7 @@ pub async fn generate(args: GenerateArgs, input: Qwen4Input) -> Result<()> {
         WgpuContext::try_new_with_timing(
             ferrotensor_backend::wgpu::PowerPreference::HighPerformance,
             false,
-            crate::profile_report::kernel_timing(false),
+            crate::profile_report::kernel_timing(args.trace.is_some()),
         )
         .await?,
     );
@@ -299,11 +638,70 @@ pub async fn generate(args: GenerateArgs, input: Qwen4Input) -> Result<()> {
         expert_slots,
         q4_experts: true,
     };
+    let layout = Layout::new(config.layers, config.top_k, config.experts);
+    let header = trace_header(
+        &input,
+        &config,
+        &options,
+        &layout,
+        &ctx.adapter_info(),
+        args.trace.is_some(),
+    )?;
+    let sink: Box<dyn Write + Send> = match &args.trace {
+        Some(path) => {
+            Box::new(BufWriter::new(File::create(path).map_err(|e| {
+                unmet(format!("cannot create {}: {e}", path.display()))
+            })?))
+        }
+        None => Box::new(std::io::sink()),
+    };
+    let trace = Arc::new(Trace::start(
+        TraceConfig {
+            header_json: header,
+            layout,
+            ring_records: 4096,
+            sample_every: Duration::from_secs(1),
+        },
+        sink,
+        system_sampler(),
+    )?);
+    let dump_layers = args.dump_layers.clone();
+    let dump_config = dump_layers
+        .as_deref()
+        .map(|dir| LayerDump::create(dir, config.layers))
+        .transpose()?;
+    let (layers, streams, hidden) = (config.layers, config.hc_streams, config.hidden);
     let mut model = Qwen4Model::build(&ctx, config, source, options)?;
+    model.set_trace(Some(trace.clone()));
+    let mut taps = Taps {
+        trace: args.trace.is_some().then(|| trace.clone()),
+        dump: dump_config,
+        prev_gpu: Duration::ZERO,
+        prev_untimed: 0,
+    };
 
     let start = Instant::now();
-    let mut logits = model.prefill(&ctx, &engine, &prompt)?;
+    let mut logits = Vec::new();
+    for &token in &prompt {
+        logits = taps.step(&ctx, &engine, &mut model, token, true)?;
+    }
     let prefill = start.elapsed();
+    if let (Some(dump), Some(dir)) = (taps.dump.take(), dump_layers.as_deref()) {
+        let manifest = serde_json::json!({
+            "tokens": prompt,
+            "layers": layers,
+            "hc_streams": streams,
+            "hidden": hidden,
+            "dtype": "f32 little-endian",
+            "layer_files": "layer_NN.f32 holds [token][stream][hidden] after layer NN: the attention block, its hyper-connection combine, the MoE block and its combine",
+            "logits_last": "logits_last.f32 holds the logits after the last prompt token",
+            "f16_weights": !args.model.f32_weights,
+            "model": args.model.model.display().to_string(),
+            "commit": env!("FERROTENSOR_COMMIT"),
+            "directory": dir.display().to_string(),
+        });
+        dump.finish(&manifest, &logits)?;
+    }
     let decode_start = Instant::now();
     let mut ids = Vec::new();
     let mut text = String::new();
@@ -322,7 +720,7 @@ pub async fn generate(args: GenerateArgs, input: Qwen4Input) -> Result<()> {
         if ids.len() == max_new {
             break;
         }
-        logits = model.step(&ctx, &engine, next)?;
+        logits = taps.step(&ctx, &engine, &mut model, next, false)?;
         decode_steps += 1;
         if decode_steps.is_multiple_of(GOVERN_EVERY) {
             if let Some(governor) = governor.as_mut() {
@@ -334,6 +732,10 @@ pub async fn generate(args: GenerateArgs, input: Qwen4Input) -> Result<()> {
     }
     crate::stream_text("\n", args.json);
     let stats = model.expert_stats();
+    model.set_trace(None);
+    let trace_summary = trace
+        .finish()
+        .map_err(|e| unmet(format!("cannot finish the trace: {e}")))?;
     let tokens_per_second = if decode_steps == 0 {
         f32::NAN
     } else {
@@ -350,6 +752,7 @@ pub async fn generate(args: GenerateArgs, input: Qwen4Input) -> Result<()> {
         experts,
         expert_hits: stats.hits,
         expert_misses: stats.misses,
+        trace: TraceReport::new(&trace_summary, args.trace.as_deref()),
     };
     eprintln!(
         "{} prompt tokens in {:.2}s, {} new tokens at {:.2} tokens/s, experts: {} slots of {}, {} hits, {} misses",

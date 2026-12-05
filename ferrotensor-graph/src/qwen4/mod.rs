@@ -9,6 +9,7 @@ mod hyper;
 mod model;
 mod ngram;
 mod source;
+mod trace;
 
 pub use delta_net::{GatedDeltaNet, GatedDeltaNetConfig, GatedDeltaNetWeights};
 pub use hyper::{HyperConnection, HyperMixed};
@@ -18,6 +19,11 @@ pub use ngram::{
     VecRows,
 };
 pub use source::{DirSource, PackSource, Qwen4Source, RawExperts, SourceRows};
+pub use trace::{
+    fnv1a, read_trace, system_sampler, tensor_stats, LayerEvent, Layout, Record, SampleStats,
+    Sampler, SystemSample, TokenEvent, TokenSplit, Totals, Trace, TraceConfig, TraceSummary,
+    FNV_OFFSET, NOT_RECORDED,
+};
 
 /// Why a Qwen4 layer could not be built or run.
 #[derive(Debug, Clone, PartialEq, Eq)]
