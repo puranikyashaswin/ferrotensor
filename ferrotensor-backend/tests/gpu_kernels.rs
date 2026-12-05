@@ -6359,3 +6359,279 @@ fn multirow_refuses_what_it_cannot_run() {
         assert!(result.is_err(), "f16 K {k} N {n}");
     }
 }
+
+// ---------------------------------------------------------------------------
+// Gates and norms of linear attention (Qwen3-Next and Qwen4 Gated DeltaNet)
+// ---------------------------------------------------------------------------
+
+/// Checks `got` against the f64 `want` by relative error and returns the
+/// largest one. The plan's bound is 1e-6 in f32. The GPU `exp` computes
+/// `exp2(x * log2 e)`, so the rounding of its argument `x` becomes a relative
+/// error of about `|x|` times 6e-8 in the result, and the exp gate adds the
+/// roundings of its own exp, softplus and product on top. For a result `w`
+/// the argument is about `ln w`, so the bound is 2e-7 + 6e-7 `|ln w|`: below
+/// 1e-6 for `|ln w|` up to 1.3 (a decay of 0.27 or more), growing in the tails,
+/// where the value is tiny. Metal stays under half of this bound; software
+/// Vulkan (lavapipe) reached 2e-6 at `|ln w|` = 5.8, so the slope leaves it a
+/// factor of 2. Panics on a zero `want`, so no absolute error hides behind it.
+#[track_caller]
+fn max_rel_err(name: &str, got: &[f32], want: &[f64]) -> f64 {
+    assert_eq!(got.len(), want.len(), "{name}: length mismatch");
+    let mut worst = 0.0f64;
+    for (i, (&g, &w)) in got.iter().zip(want).enumerate() {
+        assert!(g.is_finite(), "{name}: index {i}: got {g}, want {w}");
+        assert!(w != 0.0, "{name}: index {i}: the reference is 0");
+        let rel = (f64::from(g) - w).abs() / w.abs();
+        let allowed = 2e-7 + 6e-7 * w.abs().ln().abs();
+        assert!(
+            rel <= allowed,
+            "{name}: index {i}: got {g:e}, want {w:e}, rel {rel:e} > {allowed:e}"
+        );
+        worst = worst.max(rel);
+    }
+    worst
+}
+
+fn f64_sigmoid(x: f32) -> f64 {
+    1.0 / (1.0 + (-f64::from(x)).exp())
+}
+
+/// `ln(1 + e^x)` in f64 without cancellation.
+fn f64_softplus(x: f64) -> f64 {
+    x.max(0.0) + (-x.abs()).exp().ln_1p()
+}
+
+/// The plan's relative error bound for these ops in f32.
+const GATE_REL_TOL: f64 = 1e-6;
+
+#[test]
+#[ignore = "needs a GPU; run with --ignored --test-threads=1"]
+fn sigmoid_matches_f64_reference() {
+    let (_lock, g) = gpu();
+    // Worked values: sigmoid(0) is exactly one half, and the tails.
+    let edge = [
+        -80.0f32, -30.0, -17.0, -1e-3, 0.0, 1e-3, 1.0, 17.0, 30.0, 80.0,
+    ];
+    let t = upload(&edge, &[edge.len()]);
+    let out = zeros(&[edge.len()]);
+    g.engine.sigmoid(&g.ctx, &t, &out);
+    let got = read(&out);
+    assert_eq!(got[4], 0.5);
+    let want: Vec<f64> = edge.iter().map(|&v| f64_sigmoid(v)).collect();
+    let err = max_rel_err("sigmoid edge", &got, &want);
+    eprintln!("sigmoid edge max rel err {err:e}");
+
+    // 2048 hidden units for 7 tokens, and a count that is not a multiple of 64.
+    for &n in &[7 * 2048, 1000] {
+        let x: Vec<f32> = rand_vec(n, 71).iter().map(|v| v * 20.0).collect();
+        let out = zeros(&[n]);
+        g.engine.sigmoid(&g.ctx, &upload(&x, &[n]), &out);
+        let want: Vec<f64> = x.iter().map(|&v| f64_sigmoid(v)).collect();
+        let err = max_rel_err("sigmoid", &read(&out), &want);
+        eprintln!("sigmoid n={n} max rel err {err:e}");
+    }
+}
+
+#[test]
+#[ignore = "needs a GPU; run with --ignored --test-threads=1"]
+fn softplus_matches_f64_reference() {
+    let (_lock, g) = gpu();
+    // softplus(0) = ln 2; for large x it is x; for very negative x it is e^x,
+    // where a plain ln(1 + e^x) in f32 returns 0.
+    let edge = [
+        -80.0f32, -40.0, -20.0, -17.0, -16.0, -8.0, -1e-3, 0.0, 1e-3, 1.0, 17.0, 88.0, 1000.0,
+    ];
+    let t = upload(&edge, &[edge.len()]);
+    let out = zeros(&[edge.len()]);
+    g.engine.softplus(&g.ctx, &t, &out);
+    let got = read(&out);
+    assert!(
+        (got[7] - std::f32::consts::LN_2).abs() <= 1e-7,
+        "{}",
+        got[7]
+    );
+    let want: Vec<f64> = edge.iter().map(|&v| f64_softplus(f64::from(v))).collect();
+    let err = max_rel_err("softplus edge", &got, &want);
+    eprintln!("softplus edge max rel err {err:e}");
+
+    for &n in &[7 * 2048, 1000] {
+        let x: Vec<f32> = rand_vec(n, 72).iter().map(|v| v * 20.0).collect();
+        let out = zeros(&[n]);
+        g.engine.softplus(&g.ctx, &upload(&x, &[n]), &out);
+        let want: Vec<f64> = x.iter().map(|&v| f64_softplus(f64::from(v))).collect();
+        let err = max_rel_err("softplus", &read(&out), &want);
+        eprintln!("softplus n={n} max rel err {err:e}");
+    }
+}
+
+/// `x / sqrt(sum(x^2) + eps)` per row in f64.
+fn f64_l2_norm(x: &[f32], len: usize, eps: f64) -> Vec<f64> {
+    let mut out = Vec::with_capacity(x.len());
+    for row in x.chunks(len) {
+        let ss: f64 = row.iter().map(|&v| f64::from(v) * f64::from(v)).sum();
+        let inv = 1.0 / (ss + eps).sqrt();
+        out.extend(row.iter().map(|&v| f64::from(v) * inv));
+    }
+    out
+}
+
+#[test]
+#[ignore = "needs a GPU; run with --ignored --test-threads=1"]
+fn l2_norm_matches_f64_reference() {
+    let (_lock, g) = gpu();
+    // Worked row: (3, 4) has norm 5, so with a tiny eps the result is (0.6, 0.8).
+    let t = upload(&[3.0, 4.0, 0.0, 0.0], &[2, 2]);
+    let out = zeros(&[2, 2]);
+    g.engine.l2_norm(&g.ctx, &t, &out, 0.0);
+    let got = read(&out);
+    assert!(
+        (got[0] - 0.6).abs() <= 1e-7 && (got[1] - 0.8).abs() <= 1e-7,
+        "{got:?}"
+    );
+    assert!(
+        got[2].is_nan(),
+        "a zero row with eps 0 divides by zero: {got:?}"
+    );
+    // With the reference's eps a zero row stays zero.
+    g.engine.l2_norm(&g.ctx, &t, &out, 1e-6);
+    assert_eq!(&read(&out)[2..], &[0.0, 0.0]);
+
+    // 128 is the key head size of Qwen3-Next, 256 the head size of Qwen4, 97
+    // an odd size, and 2048 more than the 256 threads of a row.
+    for &(rows, len, scale) in &[
+        (16 * 7, 128, 1.0f32),
+        (32, 256, 1.0),
+        (5, 97, 1.0),
+        (3, 2048, 1.0),
+        // The sum of squares is near eps, so eps decides the result.
+        (8, 128, 1e-3),
+        (8, 128, 50.0),
+    ] {
+        let x: Vec<f32> = rand_vec(rows * len, (rows * 31 + len) as u64)
+            .iter()
+            .map(|v| v * scale)
+            .collect();
+        let out = zeros(&[rows, len]);
+        g.engine
+            .l2_norm(&g.ctx, &upload(&x, &[rows, len]), &out, 1e-6);
+        let want = f64_l2_norm(&x, len, 1e-6);
+        let got = read(&out);
+        // Elements near 0 have no relative accuracy to ask for: compare them
+        // to the largest element of the row.
+        let mut worst = 0.0f64;
+        for (r, (gr, wr)) in got.chunks(len).zip(want.chunks(len)).enumerate() {
+            let top = wr.iter().fold(0.0f64, |m, v| m.max(v.abs()));
+            for (i, (&gv, &wv)) in gr.iter().zip(wr).enumerate() {
+                assert!(gv.is_finite(), "l2 {rows}x{len} row {r} index {i}: {gv}");
+                worst = worst.max((f64::from(gv) - wv).abs() / top);
+            }
+        }
+        eprintln!("l2_norm {rows}x{len} scale {scale}: max err / row max {worst:e}");
+        assert!(
+            worst <= GATE_REL_TOL,
+            "l2_norm {rows}x{len} scale {scale}: {worst:e}"
+        );
+        // Where the reference is not tiny, the plain relative error holds too.
+        let (mut worst_rel, mut checked) = (0.0f64, 0usize);
+        for (&gv, &wv) in got.iter().zip(&want) {
+            if wv.abs() > 1e-3 {
+                worst_rel = worst_rel.max((f64::from(gv) - wv).abs() / wv.abs());
+                checked += 1;
+            }
+        }
+        assert!(
+            worst_rel <= GATE_REL_TOL,
+            "l2_norm {rows}x{len}: {worst_rel:e} over {checked}"
+        );
+    }
+}
+
+/// `exp(-exp(a_log[h]) * softplus(a + dt_bias[h]))` in f64.
+fn f64_exp_gate(a: &[f32], a_log: &[f32], dt_bias: &[f32]) -> Vec<f64> {
+    let heads = a_log.len();
+    a.iter()
+        .enumerate()
+        .map(|(i, &v)| {
+            let h = i % heads;
+            let step = f64_softplus(f64::from(v) + f64::from(dt_bias[h]));
+            (-f64::from(a_log[h]).exp() * step).exp()
+        })
+        .collect()
+}
+
+#[test]
+#[ignore = "needs a GPU; run with --ignored --test-threads=1"]
+fn exp_gate_matches_f64_reference() {
+    let (_lock, g) = gpu();
+    // Worked values: with a_log = 0 and a + dt_bias = 0 the gate is exp(-ln 2) = 0.5.
+    let t = upload(&[0.0, 0.0], &[1, 2]);
+    let zero = upload(&[0.0, 0.0], &[2]);
+    let out = zeros(&[1, 2]);
+    g.engine.exp_gate(&g.ctx, &t, &zero, &zero, &out).unwrap();
+    let got = read(&out);
+    assert!(got.iter().all(|v| (v - 0.5).abs() <= 1e-7), "{got:?}");
+    // A very large step makes the decay 0: the gate closes.
+    let big = upload(&[200.0, -200.0], &[1, 2]);
+    g.engine.exp_gate(&g.ctx, &big, &zero, &zero, &out).unwrap();
+    let got = read(&out);
+    assert_eq!(got[0], 0.0);
+    assert!((got[1] - 1.0).abs() <= 1e-7, "{got:?}");
+
+    // 32 value heads. A_log is the log of a value in [1, 16] and dt_bias the
+    // inverse softplus of a step in [0.001, 0.1], as the reference
+    // initialises them; `a` is the projection output.
+    for &(tokens, heads, a_scale) in &[
+        (1usize, 32usize, 1.0f32),
+        (7, 32, 1.0),
+        (64, 32, 4.0),
+        (5, 48, 1.0),
+    ] {
+        let a: Vec<f32> = rand_vec(tokens * heads, (tokens * 7 + heads) as u64)
+            .iter()
+            .map(|v| v * a_scale)
+            .collect();
+        let a_log: Vec<f32> = rand_vec(heads, 91)
+            .iter()
+            .map(|v| (1.0 + 7.5 * (v + 1.0)).ln())
+            .collect();
+        let dt_bias: Vec<f32> = rand_vec(heads, 92)
+            .iter()
+            .map(|v| {
+                let dt = 0.001 + 0.0495 * (v + 1.0);
+                (dt.exp() - 1.0).ln()
+            })
+            .collect();
+        let out = zeros(&[tokens, heads]);
+        g.engine
+            .exp_gate(
+                &g.ctx,
+                &upload(&a, &[tokens, heads]),
+                &upload(&a_log, &[heads]),
+                &upload(&dt_bias, &[heads]),
+                &out,
+            )
+            .unwrap();
+        let want = f64_exp_gate(&a, &a_log, &dt_bias);
+        let err = max_rel_err("exp_gate", &read(&out), &want);
+        eprintln!("exp_gate {tokens}x{heads} a scale {a_scale}: max rel err {err:e}");
+    }
+
+    // A parameter that is not one value per head is refused before any dispatch.
+    let a = upload(&[0.0; 6], &[2, 3]);
+    let short = upload(&[0.0; 2], &[2]);
+    let ok = upload(&[0.0; 3], &[3]);
+    let out = zeros(&[2, 3]);
+    let err = g
+        .engine
+        .exp_gate(&g.ctx, &a, &short, &ok, &out)
+        .unwrap_err();
+    assert_eq!(
+        err,
+        ferrotensor_backend::ExpGateError {
+            heads: 3,
+            a_log_len: 2,
+            dt_bias_len: 3
+        }
+    );
+    assert!(g.engine.exp_gate(&g.ctx, &a, &ok, &short, &out).is_err());
+}

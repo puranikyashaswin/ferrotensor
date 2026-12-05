@@ -36,6 +36,7 @@ mod training;
 pub use attention::{AttentionOptions, RopeFreqs, RopeTableError};
 pub(crate) use coop::{autotune_requested, coop_check_failed};
 pub use coop::{AutotuneReport, CoopConfig, CoopTile, AUTOTUNE_ENV, MIN_ROWS as COOP_MIN_ROWS};
+pub use elementwise::ExpGateError;
 pub use flash_coop::FLASH_COOP_ENV;
 pub use fused_decode::QkvSplit;
 pub use lora_group::{LoraGrad, LoraMirror, LoraProj, LORA_GROUP_MAX, LORA_GROUP_MAX_RANK};
@@ -197,7 +198,7 @@ fn q4_b_matmul(src: &str) -> String {
 /// Entry points of kernels.wgsl that call `arrayLength`, so they must be
 /// bound to exactly their tensors' bytes (see [`needs_exact_size`]). A test
 /// checks this list against the shader source.
-const EXACT_SIZE_ENTRIES: [&str; 33] = [
+const EXACT_SIZE_ENTRIES: [&str; 36] = [
     "rope",
     "rope_out",
     "silu",
@@ -212,6 +213,9 @@ const EXACT_SIZE_ENTRIES: [&str; 33] = [
     "gelu_tanh_backward",
     "gelu_erf",
     "gelu_erf_backward",
+    "sigmoid",
+    "softplus",
+    "exp_gate",
     "sgd_update",
     "adamw_update",
     "sub",
@@ -402,6 +406,10 @@ pub struct ComputeEngine {
     gelu_tanh_bw: Kernel,
     gelu_erf: Kernel,
     gelu_erf_bw: Kernel,
+    sigmoid: Kernel,
+    softplus: Kernel,
+    l2_norm: Kernel,
+    exp_gate: Kernel,
     silu: Kernel,
     softmax: Kernel,
     add: Kernel,
@@ -570,6 +578,10 @@ impl ComputeEngine {
             gelu_tanh_bw: k("gelu_tanh_backward"),
             gelu_erf: k("gelu_erf"),
             gelu_erf_bw: k("gelu_erf_backward"),
+            sigmoid: k("sigmoid"),
+            softplus: k("softplus"),
+            l2_norm: k("l2_norm"),
+            exp_gate: k("exp_gate"),
             silu: k("silu"),
             softmax: k("softmax"),
             add: k("add"),
