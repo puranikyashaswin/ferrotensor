@@ -1,0 +1,678 @@
+//! The whole Qwen4 mixture-of-experts model for decode: embedding, the
+//! hyper-connection streams, every decoder layer (Gated DeltaNet or full
+//! attention, n-gram layer, MoE block), the final mixer and the head. One
+//! token goes through [`Qwen4Model::step`]; a prompt is a loop of steps.
+
+use super::source::{Qwen4Source, SourceRows};
+use super::{
+    vector, GatedDeltaNet, GatedDeltaNetConfig, GatedDeltaNetWeights, HyperConnection, NgramConfig,
+    NgramPle, NgramPleWeights, Proj, Qwen4Error,
+};
+use ferrotensor_backend::{
+    qwen4_rope_table, ComputeEngine, ExpertSlots, MoeBlock, Qwen4AttnArgs, Qwen4AttnShape,
+    UnifiedTensor, WgpuContext,
+};
+use ferrotensor_loader::qwen4_config::{Qwen4Config, Qwen4LayerKind};
+use std::collections::HashMap;
+use std::sync::Arc;
+
+/// Rows of the head that one matrix covers at most, in bytes of f16 weights,
+/// so that no matrix passes one storage binding.
+const HEAD_CHUNK_BYTES: usize = 256 << 20;
+
+/// How the model is placed on the GPU.
+#[derive(Clone, Copy, Debug)]
+pub struct Qwen4Options {
+    /// Dense projections as f16 (false keeps f32, for exact parity runs).
+    pub f16_weights: bool,
+    /// Positions of the KV cache. The sparse indexer of the model keeps every
+    /// key up to 2,048 tokens, so dense attention is exact up to there and
+    /// the model refuses a longer sequence.
+    pub positions: usize,
+    /// Expert slots per layer on the GPU; 0 keeps every expert resident.
+    pub expert_slots: usize,
+}
+
+impl Default for Qwen4Options {
+    fn default() -> Self {
+        Self {
+            f16_weights: true,
+            positions: Qwen4Config::QSA_BUDGET_TOKENS,
+            expert_slots: 0,
+        }
+    }
+}
+
+/// The slot of each expert asked for, and the (slot, expert) pairs to load.
+type Placement = (Vec<u32>, Vec<(usize, u32)>);
+
+/// Which routed experts sit in which slots of one layer, least recently used
+/// out first.
+struct SlotTable {
+    expert_of: Vec<Option<u32>>,
+    slot_of: HashMap<u32, usize>,
+    used: Vec<u64>,
+    tick: u64,
+    hits: u64,
+    misses: u64,
+}
+
+impl SlotTable {
+    fn new(slots: usize) -> Self {
+        Self {
+            expert_of: vec![None; slots],
+            slot_of: HashMap::new(),
+            used: vec![0; slots],
+            tick: 0,
+            hits: 0,
+            misses: 0,
+        }
+    }
+
+    /// The slot of each of `picks`, and the (slot, expert) pairs to load. A
+    /// slot that one of `picks` holds is never chosen for another.
+    fn place(&mut self, picks: &[u32]) -> Result<Placement, Qwen4Error> {
+        self.tick += 1;
+        let mut slots = Vec::with_capacity(picks.len());
+        let mut loads = Vec::new();
+        for &expert in picks {
+            if let Some(&slot) = self.slot_of.get(&expert) {
+                self.hits += 1;
+                self.used[slot] = self.tick;
+                slots.push(slot as u32);
+                continue;
+            }
+            let victim = (0..self.expert_of.len())
+                .filter(|s| {
+                    self.expert_of[*s].is_none_or(|e| !picks.contains(&e))
+                        && self.used[*s] != self.tick
+                })
+                .min_by_key(|s| (self.expert_of[*s].is_some(), self.used[*s]))
+                .ok_or_else(|| {
+                    Qwen4Error(format!(
+                        "{} expert slots cannot hold the {} experts of one token",
+                        self.expert_of.len(),
+                        picks.len()
+                    ))
+                })?;
+            if let Some(old) = self.expert_of[victim] {
+                self.slot_of.remove(&old);
+            }
+            self.misses += 1;
+            self.expert_of[victim] = Some(expert);
+            self.slot_of.insert(expert, victim);
+            self.used[victim] = self.tick;
+            loads.push((victim, expert));
+            slots.push(victim as u32);
+        }
+        Ok((slots, loads))
+    }
+}
+
+struct AttnLayer {
+    q: Proj,
+    k: Proj,
+    v: Proj,
+    o: Proj,
+    q_norm: UnifiedTensor,
+    k_norm: UnifiedTensor,
+    k_cache: UnifiedTensor,
+    v_cache: UnifiedTensor,
+}
+
+enum Mixer {
+    Linear(Box<GatedDeltaNet>),
+    Attention(Box<AttnLayer>),
+}
+
+struct MoeLayer {
+    router: UnifiedTensor,
+    experts: ExpertSlots,
+    shared: ExpertSlots,
+    shared_gate: UnifiedTensor,
+    table: SlotTable,
+}
+
+struct Layer {
+    ple: Option<NgramPle>,
+    attn_hc: HyperConnection,
+    mlp_hc: HyperConnection,
+    mixer: Mixer,
+    moe: MoeLayer,
+}
+
+/// A Qwen4 mixture-of-experts model on the GPU, with the state of one
+/// sequence.
+pub struct Qwen4Model {
+    config: Qwen4Config,
+    source: Arc<dyn Qwen4Source>,
+    layers: Vec<Layer>,
+    mixer_hc: HyperConnection,
+    head: Vec<(Proj, usize)>,
+    head_name: &'static str,
+    positions: usize,
+    pos: usize,
+}
+
+/// What the expert slots did over a run.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ExpertStats {
+    /// Picks that found their expert in a slot.
+    pub hits: u64,
+    /// Picks that loaded their expert.
+    pub misses: u64,
+}
+
+impl Qwen4Model {
+    /// Builds the model from `source`, uploading the dense weights and
+    /// creating the expert slots (experts load on first use unless
+    /// `options.expert_slots` is 0, which loads them all now).
+    ///
+    /// # Errors
+    /// Returns a [`Qwen4Error`] when a weight is missing or has the wrong
+    /// size, or the GPU cannot take a buffer.
+    pub fn build(
+        ctx: &WgpuContext,
+        config: Qwen4Config,
+        source: Arc<dyn Qwen4Source>,
+        options: Qwen4Options,
+    ) -> Result<Self, Qwen4Error> {
+        let Qwen4Config {
+            hidden,
+            hc_streams: streams,
+            hc_lowrank: lowrank,
+            eps,
+            ..
+        } = config;
+        let f16 = options.f16_weights;
+        if options.positions == 0 || options.positions > Qwen4Config::QSA_BUDGET_TOKENS {
+            return Err(Qwen4Error(format!(
+                "{} positions: the sparse indexer is not built, so a sequence may hold up to {} tokens",
+                options.positions,
+                Qwen4Config::QSA_BUDGET_TOKENS
+            )));
+        }
+        let slots = if options.expert_slots == 0 {
+            config.experts
+        } else {
+            options.expert_slots.min(config.experts)
+        };
+        if slots < config.top_k {
+            return Err(Qwen4Error(format!(
+                "{slots} expert slots are fewer than the {} experts of a token",
+                config.top_k
+            )));
+        }
+        let t = |name: String| source.tensor(&name);
+        let hc = |name: &str, inject: bool| -> Result<HyperConnection, Qwen4Error> {
+            let norm = t(format!("{name}.hc_norm.weight"))?;
+            let down = t(format!("{name}.input_mix_weight_down.weight"))?;
+            let up = t(format!("{name}.input_mix_weight_up.weight"))?;
+            let inject = inject
+                .then(|| t(format!("{name}.block_inject_weight.weight")))
+                .transpose()?;
+            HyperConnection::new(
+                ctx,
+                (hidden, streams, lowrank),
+                eps,
+                &norm,
+                &down,
+                &up,
+                inject.as_deref(),
+                f16,
+            )
+        };
+        let mut layers = Vec::with_capacity(config.layers);
+        for l in 0..config.layers {
+            let p = format!("model.layers.{l}");
+            let mixer = match config.layer_kinds[l] {
+                Qwen4LayerKind::Linear => {
+                    let w = |n: &str| t(format!("{p}.linear_attn.{n}"));
+                    let (qkv, z, b, a) = (
+                        w("in_proj_qkv.weight")?,
+                        w("in_proj_z.weight")?,
+                        w("in_proj_b.weight")?,
+                        w("in_proj_a.weight")?,
+                    );
+                    let (conv, a_log, dt_bias, norm, out) = (
+                        w("conv1d.weight")?,
+                        w("A_log")?,
+                        w("dt_bias")?,
+                        w("norm.weight")?,
+                        w("out_proj.weight")?,
+                    );
+                    Mixer::Linear(Box::new(GatedDeltaNet::new(
+                        ctx,
+                        GatedDeltaNetConfig {
+                            hidden,
+                            key_heads: config.linear_key_heads,
+                            value_heads: config.linear_value_heads,
+                            key_dim: config.linear_key_dim,
+                            value_dim: config.linear_value_dim,
+                            conv_taps: config.linear_conv_taps,
+                            eps,
+                        },
+                        GatedDeltaNetWeights {
+                            in_proj_qkv: &qkv,
+                            in_proj_z: &z,
+                            in_proj_b: &b,
+                            in_proj_a: &a,
+                            conv1d: &conv,
+                            a_log: &a_log,
+                            dt_bias: &dt_bias,
+                            norm: &norm,
+                            out_proj: &out,
+                        },
+                        f16,
+                    )?))
+                }
+                Qwen4LayerKind::Attention => {
+                    let (heads, kv, dim) = (config.heads, config.kv_heads, config.head_dim);
+                    let proj = |n: &str, dims: (usize, usize)| -> Result<Proj, Qwen4Error> {
+                        let w = t(format!("{p}.self_attn.{n}.weight"))?;
+                        Proj::new(ctx, n, &w, dims, 1.0, f16)
+                    };
+                    let norm = |n: &str| -> Result<UnifiedTensor, Qwen4Error> {
+                        let w = t(format!("{p}.self_attn.{n}.weight"))?;
+                        super::expect_len(n, &w, dim)?;
+                        Ok(UnifiedTensor::new(ctx, &w, &[dim]))
+                    };
+                    Mixer::Attention(Box::new(AttnLayer {
+                        q: proj("q_proj", (heads * 2 * dim, hidden))?,
+                        k: proj("k_proj", (kv * dim, hidden))?,
+                        v: proj("v_proj", (kv * dim, hidden))?,
+                        o: proj("o_proj", (hidden, heads * dim))?,
+                        q_norm: norm("q_norm")?,
+                        k_norm: norm("k_norm")?,
+                        k_cache: UnifiedTensor::zeros_f16(ctx, &[options.positions, kv, dim]),
+                        v_cache: UnifiedTensor::zeros_f16(ctx, &[options.positions, kv, dim]),
+                    }))
+                }
+            };
+            let ple = if config.has_ple(l) {
+                Some(Self::build_ple(ctx, &config, &source, l, f16)?)
+            } else {
+                None
+            };
+            let experts =
+                ExpertSlots::new(ctx, slots, hidden, config.moe_inter).map_err(Qwen4Error)?;
+            let shared =
+                ExpertSlots::new(ctx, 1, hidden, config.shared_inter).map_err(Qwen4Error)?;
+            let (gate_up, down) = (
+                t(format!("{p}.mlp.shared_expert.gate_proj.weight"))?,
+                t(format!("{p}.mlp.shared_expert.up_proj.weight"))?,
+            );
+            let shared_down = t(format!("{p}.mlp.shared_expert.down_proj.weight"))?;
+            shared
+                .write_expert_f32(ctx, 0, &[gate_up, down].concat(), &shared_down)
+                .map_err(Qwen4Error)?;
+            let router = t(format!("{p}.mlp.gate.weight"))?;
+            super::expect_len("router", &router, config.experts * hidden)?;
+            let shared_gate = t(format!("{p}.mlp.shared_expert_gate.weight"))?;
+            super::expect_len("shared_expert_gate", &shared_gate, hidden)?;
+            let mut table = SlotTable::new(slots);
+            if slots == config.experts {
+                // Everything fits: load it now, in expert order, so that
+                // expert e sits in slot e.
+                for e in 0..config.experts {
+                    let (gu, d) = source.expert(l, e)?;
+                    experts
+                        .write_expert_f32(ctx, e, &gu, &d)
+                        .map_err(Qwen4Error)?;
+                    table.expert_of[e] = Some(e as u32);
+                    table.slot_of.insert(e as u32, e);
+                }
+            }
+            layers.push(Layer {
+                ple,
+                attn_hc: hc(&format!("{p}.attn_hyper_connection"), true)?,
+                mlp_hc: hc(&format!("{p}.mlp_hyper_connection"), true)?,
+                mixer,
+                moe: MoeLayer {
+                    router: UnifiedTensor::new(ctx, &router, &[config.experts, hidden]),
+                    experts,
+                    shared,
+                    shared_gate: UnifiedTensor::new(ctx, &shared_gate, &[hidden]),
+                    table,
+                },
+            });
+        }
+        let mixer_hc = hc("model.hyper_connection_mixer", false)?;
+        let head_name = if source.shape("lm_head.weight").is_some() {
+            "lm_head.weight"
+        } else if config.tie_word_embeddings {
+            "model.embed_tokens.weight"
+        } else {
+            return Err(Qwen4Error("lm_head.weight is missing".to_string()));
+        };
+        let chunk = (HEAD_CHUNK_BYTES / (2 * hidden)).max(1);
+        let mut head = Vec::new();
+        let mut first = 0;
+        while first < config.vocab {
+            let count = chunk.min(config.vocab - first);
+            let rows = source.rows(head_name, first, count)?;
+            head.push((
+                Proj::new(ctx, "lm_head", &rows, (count, hidden), 1.0, f16)?,
+                count,
+            ));
+            first += count;
+        }
+        Ok(Self {
+            config,
+            source,
+            layers,
+            mixer_hc,
+            head,
+            head_name,
+            positions: options.positions,
+            pos: 0,
+        })
+    }
+
+    fn build_ple(
+        ctx: &WgpuContext,
+        config: &Qwen4Config,
+        source: &Arc<dyn Qwen4Source>,
+        layer: usize,
+        f16: bool,
+    ) -> Result<NgramPle, Qwen4Error> {
+        let p = format!("model.layers.{layer}.ple");
+        let w = |n: &str| source.tensor(&format!("{p}.{n}"));
+        let (key_proj, value_proj, norm_key, norm_query, norm_conv, conv1d) = (
+            w("key_proj.weight")?,
+            w("value_proj.weight")?,
+            w("norm_key.weight")?,
+            w("norm_query.weight")?,
+            w("norm_conv.weight")?,
+            w("conv1d.weight")?,
+        );
+        let ple_index = config
+            .ple_layer_ids
+            .iter()
+            .position(|&id| id == layer + 1)
+            .unwrap_or(0);
+        let table = SourceRows::new(
+            source.clone(),
+            &format!("{p}.ple_embedding.ngram_embedding"),
+            config.ngram_shards,
+        )?;
+        NgramPle::new(
+            ctx,
+            NgramConfig {
+                vocab: config.vocab,
+                ngram_size: config.ngram_size,
+                heads_per_ngram: config.heads_per_ngram,
+                seed: config.seed,
+                eos: config.eos,
+                ple_index,
+                vocab_base: config.ngram_vocab_base,
+                vocab_divisor: config.ngram_vocab_divisor,
+                embed_dim: config.ple_embed_dim,
+                hidden: config.hidden,
+                streams: config.hc_streams,
+                conv_taps: config.ple_conv_taps,
+                eps: config.eps,
+            },
+            NgramPleWeights {
+                key_proj: &key_proj,
+                value_proj: &value_proj,
+                norm_key: &norm_key,
+                norm_query: &norm_query,
+                norm_conv: &norm_conv,
+                conv1d: &conv1d,
+            },
+            Box::new(table),
+            f16,
+        )
+    }
+
+    /// The settings of the model.
+    #[must_use]
+    pub fn config(&self) -> &Qwen4Config {
+        &self.config
+    }
+
+    /// Tokens run since the last [`reset`](Self::reset).
+    #[must_use]
+    pub fn position(&self) -> usize {
+        self.pos
+    }
+
+    /// The most tokens one sequence may hold.
+    #[must_use]
+    pub fn positions(&self) -> usize {
+        self.positions
+    }
+
+    /// Hits and loads of the expert slots, summed over the layers.
+    #[must_use]
+    pub fn expert_stats(&self) -> ExpertStats {
+        self.layers
+            .iter()
+            .fold(ExpertStats::default(), |acc, l| ExpertStats {
+                hits: acc.hits + l.moe.table.hits,
+                misses: acc.misses + l.moe.table.misses,
+            })
+    }
+
+    /// Starts a new sequence: clears the recurrent states, the n-gram history
+    /// and the position. The KV caches need no clearing, since a position is
+    /// read only after it is written.
+    pub fn reset(&mut self, ctx: &WgpuContext) {
+        for layer in &mut self.layers {
+            if let Mixer::Linear(gdn) = &layer.mixer {
+                gdn.reset(ctx);
+            }
+            if let Some(ple) = &mut layer.ple {
+                ple.reset(ctx);
+            }
+        }
+        self.pos = 0;
+    }
+
+    /// Runs one token and returns the logits of the next.
+    ///
+    /// # Errors
+    /// Returns a [`Qwen4Error`] for a token outside the vocabulary, for a
+    /// sequence longer than [`positions`](Self::positions), or when a kernel
+    /// or a weight read fails.
+    pub fn step(
+        &mut self,
+        ctx: &WgpuContext,
+        engine: &ComputeEngine,
+        token: u32,
+    ) -> Result<Vec<f32>, Qwen4Error> {
+        self.step_probe(ctx, engine, token, &mut |_, _| {})
+    }
+
+    /// [`step`](Self::step) that also hands the hyper-connection streams
+    /// (`[1, streams * hidden]`) after every layer to `probe` with the layer
+    /// number, for tests and diagnosis.
+    ///
+    /// # Errors
+    /// As [`step`](Self::step).
+    pub fn step_probe(
+        &mut self,
+        ctx: &WgpuContext,
+        engine: &ComputeEngine,
+        token: u32,
+        probe: &mut dyn FnMut(usize, &UnifiedTensor),
+    ) -> Result<Vec<f32>, Qwen4Error> {
+        let Qwen4Config {
+            hidden,
+            hc_streams: streams,
+            eps,
+            vocab,
+            ..
+        } = self.config;
+        if token as usize >= vocab {
+            return Err(Qwen4Error(format!(
+                "token {token} is outside the vocabulary of {vocab}"
+            )));
+        }
+        if self.pos >= self.positions {
+            return Err(Qwen4Error(format!(
+                "the sequence is {} tokens: the sparse indexer for more is not built",
+                self.positions
+            )));
+        }
+        let embedding = self
+            .source
+            .rows("model.embed_tokens.weight", token as usize, 1)?;
+        let repeated: Vec<f32> = (0..streams)
+            .flat_map(|_| embedding.iter().copied())
+            .collect();
+        let mut x = vector(ctx, &repeated);
+        let pos = self.pos;
+        let attn_shape = Qwen4AttnShape {
+            heads: self.config.heads,
+            kv_heads: self.config.kv_heads,
+            head_dim: self.config.head_dim,
+            rot_dim: self.config.rot_dim,
+        };
+        for (l, layer) in self.layers.iter_mut().enumerate() {
+            if let Some(ple) = &mut layer.ple {
+                x = ple.apply(ctx, engine, &x, token)?;
+            }
+            let mixed = layer.attn_hc.mix(ctx, engine, &x)?;
+            let block = match &layer.mixer {
+                Mixer::Linear(gdn) => gdn.step(ctx, engine, &mixed.block_input)?,
+                Mixer::Attention(a) => {
+                    let qg = a.q.forward(ctx, engine, &mixed.block_input);
+                    let k = a.k.forward(ctx, engine, &mixed.block_input);
+                    let v = a.v.forward(ctx, engine, &mixed.block_input);
+                    let rope = UnifiedTensor::new(
+                        ctx,
+                        &qwen4_rope_table(self.config.rope_theta, self.config.rot_dim, pos, 1),
+                        &[1, self.config.rot_dim],
+                    );
+                    let out =
+                        UnifiedTensor::empty(ctx, &[1, self.config.heads * self.config.head_dim]);
+                    engine
+                        .qwen4_attention(
+                            ctx,
+                            attn_shape,
+                            &Qwen4AttnArgs {
+                                qg: &qg,
+                                k: &k,
+                                v: &v,
+                                q_norm: &a.q_norm,
+                                k_norm: &a.k_norm,
+                                rope: &rope,
+                                k_cache: &a.k_cache,
+                                v_cache: &a.v_cache,
+                                pos0: pos,
+                                out: &out,
+                                eps,
+                            },
+                        )
+                        .map_err(Qwen4Error)?;
+                    a.o.forward(ctx, engine, &out)
+                }
+            };
+            x = layer.attn_hc.combine(ctx, engine, &x, &block, &mixed)?;
+
+            let mixed = layer.mlp_hc.mix(ctx, engine, &x)?;
+            let moe_out = UnifiedTensor::empty(ctx, &[1, hidden]);
+            {
+                let moe = &mut layer.moe;
+                let block = MoeBlock {
+                    router: &moe.router,
+                    experts: &moe.experts,
+                    shared: &moe.shared,
+                    shared_gate: &moe.shared_gate,
+                    top_k: self.config.top_k,
+                    norm_topk_prob: self.config.norm_topk_prob,
+                };
+                let table = &mut moe.table;
+                let slots = &moe.experts;
+                let source = &self.source;
+                engine
+                    .moe_block_forward(ctx, &block, &mixed.block_input, &moe_out, &mut |picks| {
+                        let (placed, loads) = table.place(picks).map_err(|e| e.0)?;
+                        for (slot, expert) in loads {
+                            let (gu, d) = source.expert(l, expert as usize).map_err(|e| e.0)?;
+                            slots.write_expert_f32(ctx, slot, &gu, &d)?;
+                        }
+                        Ok(placed)
+                    })
+                    .map_err(Qwen4Error)?;
+            }
+            x = layer.mlp_hc.combine(ctx, engine, &x, &moe_out, &mixed)?;
+            probe(l, &x);
+        }
+        let last = self.mixer_hc.mix(ctx, engine, &x)?;
+        let mut logits = Vec::with_capacity(vocab);
+        for (proj, _) in &self.head {
+            let part = proj.forward(ctx, engine, &last.block_input);
+            logits.extend(
+                pollster::block_on(part.to_vec(ctx)).map_err(|e| Qwen4Error(e.to_string()))?,
+            );
+        }
+        self.pos += 1;
+        Ok(logits)
+    }
+
+    /// Runs `tokens` in order and returns the logits after the last: a
+    /// prompt is a loop of decode steps.
+    ///
+    /// # Errors
+    /// As [`step`](Self::step), and when `tokens` is empty.
+    pub fn prefill(
+        &mut self,
+        ctx: &WgpuContext,
+        engine: &ComputeEngine,
+        tokens: &[u32],
+    ) -> Result<Vec<f32>, Qwen4Error> {
+        let mut logits = None;
+        for &t in tokens {
+            logits = Some(self.step(ctx, engine, t)?);
+        }
+        logits.ok_or_else(|| Qwen4Error("no tokens to run".to_string()))
+    }
+
+    /// Name of the tensor the head reads (`lm_head.weight`, or the embedding
+    /// when the model ties them).
+    #[must_use]
+    pub fn head_tensor(&self) -> &'static str {
+        self.head_name
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::SlotTable;
+
+    #[test]
+    fn slots_load_misses_and_keep_hits() {
+        let mut t = SlotTable::new(3);
+        let (slots, loads) = t.place(&[5, 6]).unwrap();
+        assert_eq!(loads.len(), 2);
+        assert_ne!(slots[0], slots[1]);
+        let (again, loads) = t.place(&[6, 5]).unwrap();
+        assert!(loads.is_empty());
+        assert_eq!(again, vec![slots[1], slots[0]]);
+        assert_eq!((t.hits, t.misses), (2, 2));
+    }
+
+    #[test]
+    fn the_least_recent_expert_goes_first_and_picks_are_safe() {
+        let mut t = SlotTable::new(3);
+        t.place(&[1, 2]).unwrap();
+        t.place(&[3, 1]).unwrap(); // 3 takes the free slot
+                                   // 2 is the least recent; 4 evicts it, and 1 (a pick) stays.
+        let (slots, loads) = t.place(&[4, 1]).unwrap();
+        assert_eq!(loads.len(), 1);
+        assert!(!t.slot_of.contains_key(&2));
+        assert!(t.slot_of.contains_key(&1) && t.slot_of.contains_key(&3));
+        assert_eq!(slots[1] as usize, t.slot_of[&1]);
+    }
+
+    #[test]
+    fn too_few_slots_for_one_token_is_an_error() {
+        let mut t = SlotTable::new(2);
+        t.place(&[1, 2]).unwrap();
+        assert!(t.place(&[3, 4, 5]).is_err());
+    }
+}

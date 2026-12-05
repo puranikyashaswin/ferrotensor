@@ -619,7 +619,7 @@ pub fn parse_nvidia_smi_total_mib(output: &str) -> Result<u64, String> {
     smallest.ok_or_else(|| "nvidia-smi listed no GPU".into())
 }
 
-fn nvidia_smi_total_mib() -> Result<u64, String> {
+pub(crate) fn nvidia_smi_total_mib() -> Result<u64, String> {
     let out = std::process::Command::new("nvidia-smi")
         .args(["--query-gpu=memory.total", "--format=csv,noheader,nounits"])
         .output()

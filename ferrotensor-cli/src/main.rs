@@ -34,6 +34,7 @@ mod plan;
 mod pretrain;
 mod profile_report;
 mod q4_report;
+mod qwen4_run;
 mod serve;
 mod speculate;
 
@@ -691,6 +692,11 @@ struct GenerateArgs {
     /// Recompute the whole sequence every token instead of using the KV cache.
     #[arg(long)]
     no_kv_cache: bool,
+    /// Qwen4 mixture-of-experts models only: routed experts kept on the GPU
+    /// per layer. Without it the memory the machine has free decides, and a
+    /// machine that is short of it refuses the run (exit code 2).
+    #[arg(long, value_name = "N")]
+    expert_slots: Option<usize>,
     /// Print the GPU work of the prefill and of a mean decode step, with the
     /// GPU time of each kernel when the adapter has timestamp queries; with
     /// --json also under `profile`.
@@ -1737,6 +1743,9 @@ struct EvalSummary {
 // generate
 
 async fn generate(args: GenerateArgs) -> Result<()> {
+    if let Some(input) = qwen4_run::detect(&args.model.model) {
+        return qwen4_run::generate(args, input).await;
+    }
     let base = load_base(&args.model, profile_report::kernel_timing(args.profile)).await?;
     let mut model = build_with_adapter(&base, args.lora.as_deref())?;
     if !args.no_kv_cache {

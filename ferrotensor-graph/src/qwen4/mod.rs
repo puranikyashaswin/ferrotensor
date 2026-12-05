@@ -6,14 +6,18 @@ use ferrotensor_backend::{ComputeEngine, LinearAttnError, UnifiedTensor, WgpuCon
 
 mod delta_net;
 mod hyper;
+mod model;
 mod ngram;
+mod source;
 
 pub use delta_net::{GatedDeltaNet, GatedDeltaNetConfig, GatedDeltaNetWeights};
 pub use hyper::{HyperConnection, HyperMixed};
+pub use model::{ExpertStats, Qwen4Model, Qwen4Options};
 pub use ngram::{
     ByteSlice, NgramConfig, NgramHasher, NgramPle, NgramPleWeights, NgramRows, ShardedBf16Rows,
     VecRows,
 };
+pub use source::{DirSource, PackSource, Qwen4Source, SourceRows};
 
 /// Why a Qwen4 layer could not be built or run.
 #[derive(Debug, Clone, PartialEq, Eq)]
