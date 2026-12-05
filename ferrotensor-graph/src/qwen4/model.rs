@@ -3,6 +3,8 @@
 //! attention, n-gram layer, MoE block), the final mixer and the head. One
 //! token goes through [`Qwen4Model::step`]; a prompt is a loop of steps.
 
+mod mtp;
+
 use super::read_ahead::{Key, ReadAhead};
 use super::source::{Qwen4Source, SourceRows};
 use super::trace::{TokenEvent, Trace};
@@ -297,6 +299,115 @@ struct AttnLayer {
     v_cache: UnifiedTensor,
 }
 
+impl AttnLayer {
+    /// Loads the projections and norms under the prefix `p` (`model.layers.N`
+    /// or `mtp.layers.0`) and a KV cache of `positions`.
+    fn load(
+        ctx: &WgpuContext,
+        source: &dyn Qwen4Source,
+        config: &Qwen4Config,
+        p: &str,
+        positions: usize,
+        f16: bool,
+    ) -> Result<Self, Qwen4Error> {
+        let (heads, kv, dim, hidden) = (
+            config.heads,
+            config.kv_heads,
+            config.head_dim,
+            config.hidden,
+        );
+        let proj = |n: &str, dims: (usize, usize)| -> Result<Proj, Qwen4Error> {
+            Proj::load(ctx, source, &format!("{p}.self_attn.{n}.weight"), dims, f16)
+        };
+        let norm = |n: &str| -> Result<UnifiedTensor, Qwen4Error> {
+            let w = source.tensor(&format!("{p}.self_attn.{n}.weight"))?;
+            super::expect_len(n, &w, dim)?;
+            Ok(UnifiedTensor::new(ctx, &w, &[dim]))
+        };
+        Ok(Self {
+            q: proj("q_proj", (heads * 2 * dim, hidden))?,
+            k: proj("k_proj", (kv * dim, hidden))?,
+            v: proj("v_proj", (kv * dim, hidden))?,
+            o: proj("o_proj", (hidden, heads * dim))?,
+            q_norm: norm("q_norm")?,
+            k_norm: norm("k_norm")?,
+            k_cache: UnifiedTensor::zeros_f16(ctx, &[positions, kv, dim]),
+            v_cache: UnifiedTensor::zeros_f16(ctx, &[positions, kv, dim]),
+        })
+    }
+}
+
+/// The attention of one token at position `pos` up to the output projection:
+/// writes the key and value into the cache of `a` and returns the attended
+/// values `[1, heads * head_dim]`.
+fn attention_block(
+    ctx: &WgpuContext,
+    engine: &ComputeEngine,
+    a: &AttnLayer,
+    config: &Qwen4Config,
+    shape: Qwen4AttnShape,
+    block_input: &UnifiedTensor,
+    pos: usize,
+) -> Result<UnifiedTensor, Qwen4Error> {
+    let qg = a.q.forward(ctx, engine, block_input);
+    let k = a.k.forward(ctx, engine, block_input);
+    let v = a.v.forward(ctx, engine, block_input);
+    let rope = UnifiedTensor::new(
+        ctx,
+        &qwen4_rope_table(config.rope_theta, config.rot_dim, pos, 1),
+        &[1, config.rot_dim],
+    );
+    let out = UnifiedTensor::empty(ctx, &[1, config.heads * config.head_dim]);
+    engine
+        .qwen4_attention(
+            ctx,
+            shape,
+            &Qwen4AttnArgs {
+                qg: &qg,
+                k: &k,
+                v: &v,
+                q_norm: &a.q_norm,
+                k_norm: &a.k_norm,
+                rope: &rope,
+                k_cache: &a.k_cache,
+                v_cache: &a.v_cache,
+                pos0: pos,
+                out: &out,
+                eps: config.eps,
+            },
+        )
+        .map_err(Qwen4Error)?;
+    Ok(out)
+}
+
+/// One hyper-connection of the tensors under `name`; `inject` is whether it
+/// has the combine weight (all but the final mixers).
+fn load_hc(
+    ctx: &WgpuContext,
+    source: &dyn Qwen4Source,
+    config: &Qwen4Config,
+    name: &str,
+    inject: bool,
+    (f16, q4): (bool, bool),
+) -> Result<HyperConnection, Qwen4Error> {
+    let norm = source.tensor(&format!("{name}.hc_norm.weight"))?;
+    let down = source.tensor(&format!("{name}.input_mix_weight_down.weight"))?;
+    let up = source.tensor(&format!("{name}.input_mix_weight_up.weight"))?;
+    let inject = inject
+        .then(|| source.tensor(&format!("{name}.block_inject_weight.weight")))
+        .transpose()?;
+    HyperConnection::new(
+        ctx,
+        (config.hidden, config.hc_streams, config.hc_lowrank),
+        config.eps,
+        &norm,
+        &down,
+        &up,
+        inject.as_deref(),
+        (f16, q4),
+    )
+}
+
 enum Mixer {
     Linear(Box<GatedDeltaNet>),
     Attention(Box<AttnLayer>),
@@ -328,6 +439,7 @@ pub struct Qwen4Model {
     head: Vec<(Proj, usize)>,
     head_name: &'static str,
     expert_encoding: ExpertEncoding,
+    f16_weights: bool,
     positions: usize,
     pos: usize,
     trace: Option<Arc<Trace>>,
@@ -337,6 +449,10 @@ pub struct Qwen4Model {
     /// Experts picked in each layer by the token that ran last, `top_k` per
     /// layer, for the trace.
     route: Vec<u16>,
+    /// The draft head, once [`enable_mtp`](Self::enable_mtp) has loaded it.
+    mtp: Option<mtp::MtpHead>,
+    /// The streams of the last step before the final mixer, kept for the head.
+    last_streams: Option<UnifiedTensor>,
 }
 
 /// What the expert slots did over a run.
@@ -362,13 +478,7 @@ impl Qwen4Model {
         source: Arc<dyn Qwen4Source>,
         options: Qwen4Options,
     ) -> Result<Self, Qwen4Error> {
-        let Qwen4Config {
-            hidden,
-            hc_streams: streams,
-            hc_lowrank: lowrank,
-            eps,
-            ..
-        } = config;
+        let hidden = config.hidden;
         let f16 = options.f16_weights;
         if options.positions == 0 || options.positions > Qwen4Config::QSA_BUDGET_TOKENS {
             return Err(Qwen4Error(format!(
@@ -405,21 +515,13 @@ impl Qwen4Model {
             _ => ExpertEncoding::F16,
         };
         let t = |name: String| source.tensor(&name);
-        let hc = |name: &str, inject: bool| -> Result<HyperConnection, Qwen4Error> {
-            let norm = t(format!("{name}.hc_norm.weight"))?;
-            let down = t(format!("{name}.input_mix_weight_down.weight"))?;
-            let up = t(format!("{name}.input_mix_weight_up.weight"))?;
-            let inject = inject
-                .then(|| t(format!("{name}.block_inject_weight.weight")))
-                .transpose()?;
-            HyperConnection::new(
+        let hc = |name: &str, inject: bool| {
+            load_hc(
                 ctx,
-                (hidden, streams, lowrank),
-                eps,
-                &norm,
-                &down,
-                &up,
-                inject.as_deref(),
+                source.as_ref(),
+                &config,
+                name,
+                inject,
                 (f16, options.q4_hyper),
             )
         };
@@ -436,39 +538,20 @@ impl Qwen4Model {
                         key_dim: config.linear_key_dim,
                         value_dim: config.linear_value_dim,
                         conv_taps: config.linear_conv_taps,
-                        eps,
+                        eps: config.eps,
                     },
                     source.as_ref(),
                     &format!("{p}.linear_attn"),
                     f16,
                 )?)),
-                Qwen4LayerKind::Attention => {
-                    let (heads, kv, dim) = (config.heads, config.kv_heads, config.head_dim);
-                    let proj = |n: &str, dims: (usize, usize)| -> Result<Proj, Qwen4Error> {
-                        Proj::load(
-                            ctx,
-                            source.as_ref(),
-                            &format!("{p}.self_attn.{n}.weight"),
-                            dims,
-                            f16,
-                        )
-                    };
-                    let norm = |n: &str| -> Result<UnifiedTensor, Qwen4Error> {
-                        let w = t(format!("{p}.self_attn.{n}.weight"))?;
-                        super::expect_len(n, &w, dim)?;
-                        Ok(UnifiedTensor::new(ctx, &w, &[dim]))
-                    };
-                    Mixer::Attention(Box::new(AttnLayer {
-                        q: proj("q_proj", (heads * 2 * dim, hidden))?,
-                        k: proj("k_proj", (kv * dim, hidden))?,
-                        v: proj("v_proj", (kv * dim, hidden))?,
-                        o: proj("o_proj", (hidden, heads * dim))?,
-                        q_norm: norm("q_norm")?,
-                        k_norm: norm("k_norm")?,
-                        k_cache: UnifiedTensor::zeros_f16(ctx, &[options.positions, kv, dim]),
-                        v_cache: UnifiedTensor::zeros_f16(ctx, &[options.positions, kv, dim]),
-                    }))
-                }
+                Qwen4LayerKind::Attention => Mixer::Attention(Box::new(AttnLayer::load(
+                    ctx,
+                    source.as_ref(),
+                    &config,
+                    &p,
+                    options.positions,
+                    f16,
+                )?)),
             };
             let ple = if config.has_ple(l) {
                 Some(Self::build_ple(ctx, &config, &source, l, f16)?)
@@ -547,12 +630,15 @@ impl Qwen4Model {
             head,
             head_name,
             expert_encoding,
+            f16_weights: f16,
             positions: options.positions,
             pos: 0,
             trace: None,
             read_ahead,
             predict: options.read_ahead == ReadAheadMode::Predict,
             route,
+            mtp: None,
+            last_streams: None,
         })
     }
 
@@ -772,7 +858,6 @@ impl Qwen4Model {
         let Qwen4Config {
             hidden,
             hc_streams: streams,
-            eps,
             vocab,
             ..
         } = self.config;
@@ -816,35 +901,15 @@ impl Qwen4Model {
             let block = match &layer.mixer {
                 Mixer::Linear(gdn) => gdn.step(ctx, engine, &mixed.block_input)?,
                 Mixer::Attention(a) => {
-                    let qg = a.q.forward(ctx, engine, &mixed.block_input);
-                    let k = a.k.forward(ctx, engine, &mixed.block_input);
-                    let v = a.v.forward(ctx, engine, &mixed.block_input);
-                    let rope = UnifiedTensor::new(
+                    let out = attention_block(
                         ctx,
-                        &qwen4_rope_table(self.config.rope_theta, self.config.rot_dim, pos, 1),
-                        &[1, self.config.rot_dim],
-                    );
-                    let out =
-                        UnifiedTensor::empty(ctx, &[1, self.config.heads * self.config.head_dim]);
-                    engine
-                        .qwen4_attention(
-                            ctx,
-                            attn_shape,
-                            &Qwen4AttnArgs {
-                                qg: &qg,
-                                k: &k,
-                                v: &v,
-                                q_norm: &a.q_norm,
-                                k_norm: &a.k_norm,
-                                rope: &rope,
-                                k_cache: &a.k_cache,
-                                v_cache: &a.v_cache,
-                                pos0: pos,
-                                out: &out,
-                                eps,
-                            },
-                        )
-                        .map_err(Qwen4Error)?;
+                        engine,
+                        a,
+                        &self.config,
+                        attn_shape,
+                        &mixed.block_input,
+                        pos,
+                    )?;
                     a.o.forward(ctx, engine, &out)
                 }
             };
@@ -929,6 +994,9 @@ impl Qwen4Model {
             }
             x = layer.mlp_hc.combine(ctx, engine, &x, &moe_out, &mixed)?;
             probe(l, &x);
+        }
+        if self.mtp.is_some() {
+            self.last_streams = Some(x.clone());
         }
         let last = self.mixer_hc.mix(ctx, engine, &x)?;
         let mut logits = Vec::with_capacity(vocab);

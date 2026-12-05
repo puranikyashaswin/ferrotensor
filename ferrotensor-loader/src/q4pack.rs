@@ -632,7 +632,7 @@ impl Q4Pack {
             let Encoding::Q4 { group } = entry.encoding else {
                 return Ok(None);
             };
-            let (rows, cols) = entry.matrix()?;
+            let (rows, cols) = entry.stored_matrix()?;
             if first.checked_add(count).is_none_or(|end| end > rows) {
                 return Err(bad(format!(
                     "rows {first}..{} of {name} are past its {rows} rows",

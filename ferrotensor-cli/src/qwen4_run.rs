@@ -65,6 +65,21 @@ struct Qwen4Summary {
     expert_misses: u64,
     /// The always-on runtime trace of the run.
     trace: TraceReport,
+    /// How often the draft head guessed the next token; with
+    /// `--speculate mtp` only.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    mtp: Option<MtpReport>,
+}
+
+/// The guesses of the draft head against the tokens the model then chose.
+#[derive(serde::Serialize, Debug, Default)]
+struct MtpReport {
+    /// Guesses compared with a chosen token.
+    drafts: usize,
+    /// Guesses equal to the chosen token.
+    accepted: usize,
+    /// `accepted / drafts`.
+    acceptance: f32,
 }
 
 /// The `trace` object of `generate --json`: sums over every token the model
@@ -283,6 +298,9 @@ pub(crate) fn discrete_gpu_budget() -> Option<u64> {
 
 /// Tokens between two looks at the swap and the memory pressure.
 pub(crate) const GOVERN_EVERY: usize = 8;
+
+/// Expert slots of the draft head of `--speculate mtp`: the experts of one token.
+const MTP_SLOTS: usize = 8;
 
 /// The slots a run starts with, and the governor that watches the machine
 /// while it runs. There is no governor when `--expert-slots` fixed the pool.
@@ -736,10 +754,20 @@ pub async fn generate(args: GenerateArgs, input: Qwen4Input) -> Result<()> {
         prev_untimed: 0,
     };
 
+    let mtp = args.speculate.mtp();
+    if mtp {
+        model.enable_mtp(&ctx, MTP_SLOTS, args.hyper_q4)?;
+    }
+    let mut report = MtpReport::default();
     let start = Instant::now();
     let mut logits = Vec::new();
-    for &token in &prompt {
+    for (i, &token) in prompt.iter().enumerate() {
         logits = taps.step(&ctx, &engine, &mut model, token, true)?;
+        // The head keeps a key and a value for every position, which the
+        // token after it gives.
+        if let (true, Some(&after)) = (mtp, prompt.get(i + 1)) {
+            model.mtp_next(&ctx, &engine, after, false)?;
+        }
     }
     let prefill = start.elapsed();
     if let (Some(dump), Some(dir)) = (taps.dump.take(), dump_layers.as_deref()) {
@@ -762,10 +790,18 @@ pub async fn generate(args: GenerateArgs, input: Qwen4Input) -> Result<()> {
     let mut ids = Vec::new();
     let mut text = String::new();
     let mut decode_steps = 0usize;
+    let mut guess: Option<u32> = None;
     while ids.len() < max_new {
         let next = sampler.sample(&logits);
         if next == eos {
             break;
+        }
+        if let Some(g) = guess.take() {
+            report.drafts += 1;
+            report.accepted += usize::from(g == next);
+        }
+        if mtp {
+            guess = model.mtp_next(&ctx, &engine, next, true)?;
         }
         ids.push(next);
         let piece = tokenizer.decode(&ids)?;
@@ -797,6 +833,17 @@ pub async fn generate(args: GenerateArgs, input: Qwen4Input) -> Result<()> {
     } else {
         decode_steps as f32 / decode_start.elapsed().as_secs_f32().max(1e-6)
     };
+    report.acceptance = if report.drafts == 0 {
+        f32::NAN
+    } else {
+        report.accepted as f32 / report.drafts as f32
+    };
+    if mtp {
+        eprintln!(
+            "draft head: {} of {} guesses equal the chosen token ({:.3})",
+            report.accepted, report.drafts, report.acceptance
+        );
+    }
     let summary = Qwen4Summary {
         text,
         prompt_tokens: prompt.len(),
@@ -809,6 +856,7 @@ pub async fn generate(args: GenerateArgs, input: Qwen4Input) -> Result<()> {
         expert_hits: stats.hits,
         expert_misses: stats.misses,
         trace: TraceReport::new(&trace_summary, args.trace.as_deref(), entry_bytes),
+        mtp: mtp.then_some(report),
     };
     eprintln!(
         "{} prompt tokens in {:.2}s, {} new tokens at {:.2} tokens/s, experts: {} slots of {}, {} hits, {} misses",

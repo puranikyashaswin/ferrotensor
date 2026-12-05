@@ -179,14 +179,39 @@ impl Proj {
     ) -> UnifiedTensor {
         let out = UnifiedTensor::empty(ctx, &[1, self.out_dim]);
         debug_assert_eq!(x.shape.iter().product::<usize>(), self.in_dim);
-        if self.weight.dtype == ferrotensor_backend::DType::Q4 {
-            engine.matmul_q4b(ctx, x, &self.weight, &out);
-        } else if self.weight.dtype == ferrotensor_backend::DType::FP16 {
-            engine.matmul_bt_f16b(ctx, x, &self.weight, &out);
-        } else {
-            engine.matmul_bt(ctx, x, &self.weight, &out);
-        }
+        self.run(ctx, engine, x, &out);
         out
+    }
+
+    /// `x[rows, in] @ W^T` as a new `[rows, out]` tensor, for `x` of any
+    /// shape that holds `rows * in` values.
+    pub(crate) fn forward_rows(
+        &self,
+        ctx: &WgpuContext,
+        engine: &ComputeEngine,
+        x: &UnifiedTensor,
+        rows: usize,
+    ) -> UnifiedTensor {
+        let out = UnifiedTensor::empty(ctx, &[rows, self.out_dim]);
+        debug_assert_eq!(x.shape.iter().product::<usize>(), rows * self.in_dim);
+        self.run(ctx, engine, &x.reshaped(&[rows, self.in_dim]), &out);
+        out
+    }
+
+    fn run(
+        &self,
+        ctx: &WgpuContext,
+        engine: &ComputeEngine,
+        x: &UnifiedTensor,
+        out: &UnifiedTensor,
+    ) {
+        if self.weight.dtype == ferrotensor_backend::DType::Q4 {
+            engine.matmul_q4b(ctx, x, &self.weight, out);
+        } else if self.weight.dtype == ferrotensor_backend::DType::FP16 {
+            engine.matmul_bt_f16b(ctx, x, &self.weight, out);
+        } else {
+            engine.matmul_bt(ctx, x, &self.weight, out);
+        }
     }
 }
 
