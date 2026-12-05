@@ -26,6 +26,13 @@ cargo install ferrotensor-cli
 ferrotensor --help
 ```
 
+On Linux, run `sudo apt-get install -y build-essential pkg-config libvulkan1
+mesa-vulkan-drivers` first (a C linker for cargo, the Vulkan loader and Mesa's
+Vulkan drivers; NVIDIA cards use NVIDIA's own driver) and take Rust 1.88+ from
+[rustup](https://rustup.rs). `vulkaninfo --summary` (package `vulkan-tools`)
+checks Vulkan. The full note is in the
+[README](https://github.com/puranikyashaswin/ferrotensor#on-linux).
+
 ```bash
 cargo run -p ferrotensor-cli --release -- --help            # commands
 cargo run -p ferrotensor-cli --release -- train --help      # every training flag
@@ -95,6 +102,9 @@ hf download HuggingFaceTB/SmolLM2-135M
 ferrotensor chat --model HuggingFaceTB/SmolLM2-135M
 ```
 
+On Ubuntu, get `hf` with `sudo apt-get install -y pipx`, then
+`pipx install "huggingface_hub[cli]"` and `pipx ensurepath`.
+
 - An existing directory always wins, so `--model org/name` uses `./org/name`
   when it exists.
 - Otherwise an id (`org/name`, letters, digits, `-`, `_` and `.`) is looked up
@@ -122,7 +132,10 @@ ferrotensor chat --model HuggingFaceTB/SmolLM2-135M
   `trained_weights.safetensors` and holds the f32 base weights that
   trained, which `eval --lora`, `generate --lora` and `--resume` load),
   `metrics.jsonl` (one line per logged step / eval) and
-  `training_state.json` (read by `ferrotensor monitor`).
+  `training_state.json` (read by `ferrotensor monitor`). A first Ctrl-C during
+  `train`, `finetune` or `pretrain` finishes the current optimizer step, saves
+  the adapter and its state, prints the step and the `--resume FILE` to pass,
+  and exits with 130; a second Ctrl-C ends the process at once.
 - `--train-modules` picks what trains: `lora` (the default), or base weights
   by group: `attn`, `mlp`, `norm`, `head`, `all` (every base weight but the
   token embedding), `embed` (only the token embedding) and `full` (`all`
@@ -208,7 +221,7 @@ lora`; `pretrain` has no such flag.
 ## Scripting: `--json` and exit codes
 
 `plan`, `finetune`, `train`, `eval`, `generate`, `chat`, `merge`,
-`export-gguf`, `pretrain` and `info` take `--json`: stdout then carries one JSON object when the
+`export-gguf`, `pack`, `pretrain` and `info` take `--json`: stdout then carries one JSON object when the
 command ends, and progress and other text go to stderr (`generate` and `chat`
 stream their text there too). On an error stdout carries
 `{"error": "<message>"}`. `chat --json` is the exception: it prints one JSON
@@ -220,7 +233,9 @@ Every command exits with 0 on success, 1 on a runtime error (I/O, the GPU, a
 kernel out of tolerance) and 2 when the input is invalid or this machine
 cannot meet the request: a missing model or data file, a flag value out of
 range, no GPU adapter, or no configuration that fits. clap's usage errors
-also exit with 2.
+also exit with 2. A training run that a first Ctrl-C stopped after saving
+exits with 130; with `--json` its error object also has `step`, `saved` and
+`resume`.
 
 ## Frozen base weights: f16, f32 or 4-bit (experimental)
 
@@ -452,6 +467,35 @@ classes, at least 512); the two Qwen2.5-0.5B peaks above were measured
 before that and are not a check on it. Other GPUs, f32 and 4-bit weights and
 LFM2 models are not calibrated.
 
+## Batches by length: `--no-length-buckets`
+
+SFT batches are cut by length. Each epoch of `train` and `finetune` with
+`--task sft` shuffles the examples with the run seed, sorts them by token
+count (a stable sort, so equal lengths keep their shuffled order), cuts the
+sorted list into batches of `--batch-size` and shuffles the order of the
+batches with the same seed. A batch then holds examples of nearly one length
+and pads little. MLX-LM batches the same way (`iterate_batches` in
+`mlx_lm/tuner/trainer.py`).
+
+- Every example is in exactly one batch per epoch; the last batch of the
+  sorted list holds the longest examples and can be shorter than the rest.
+- The order depends only on `--seed` and the epoch, so a rerun or a
+  `--resume` sees the same batches.
+- The loss does not change in meaning: each sequence still contributes its
+  own mean loss over its supervised tokens, and an optimizer step still falls
+  after `--batch-size` x `--grad-accum` sequences. Only which sequences share
+  a step changes, so the losses of a run differ from those of the plain
+  shuffle, as they do from one seed to another.
+- One batch of each epoch holds the longest examples, so the measured peak
+  can be above that of the plain shuffle (1,979 against 1,697 MiB for
+  SmolLM2-135M-Instruct at batch 8 on the M2,
+  [results](../benchmarks/RESULTS.md#batches-cut-by-length-on-the-m2)).
+  `plan` already sizes its estimate on the longest batch.
+- `--no-length-buckets` brings back the plain shuffle of every earlier
+  release. `pretrain`, `--task pretrain` and `--task dpo` always use it, and
+  so does a run of several processes (`--world-size` above 1).
+- `eval` scores one example at a time and has no padding to save.
+
 ## Less GPU memory: `--checkpoint-blocks`
 
 `train --checkpoint-blocks` (off by default) keeps only each decoder
@@ -570,6 +614,14 @@ profile: median of <steps> optimizer steps by wall time
   step wall time             <ms> ms
   waiting on the GPU         <ms> ms
   in readbacks               <ms> ms
+  recording dispatches       <ms> ms
+  encoding passes            <ms> ms
+  in queue submit            <ms> ms
+  creating pool buffers      <ms> ms
+  in device polls            <ms> ms
+  other host work            <ms> ms
+  GPU first to last stamp    <ms> ms
+  GPU idle between kernels   <ms> ms
   dispatches                 <count> /step
   compute passes             <count> /step
   bind groups                <count> /step
@@ -582,7 +634,35 @@ profile: median of <steps> optimizer steps by wall time
   upload bytes               <bytes> /step
   readbacks                  <count> /step
   readback bytes             <bytes> /step
+  pool buffers created       <count> /step
+  pool buffers reused        <count> /step
+  empty dispatch floor       <ms> ms (<n> dispatches x <us> us, one-element add)
 ```
+
+The host times are measured only under `--profile` (the context counts
+them from the first step; without `--profile` each place costs one relaxed
+load). `recording dispatches` is the time to prepare each dispatch (bind
+group lookup or creation, uniform buffers) before it is queued; `encoding
+passes` is the time to write the queued dispatches into compute passes;
+`in queue submit` is `finish` and `queue.submit`, in which wgpu also runs
+its device maintenance; `creating pool buffers` is the time in
+`create_buffer` for requests no idle buffer served. `in device polls` is
+inside the waits as well as outside them, so it is not part of the sum.
+`other host work` is the step wall time minus recording, encoding, submit,
+pool creation and the wait for the GPU: the data loader, the autograd graph
+and the optimizer's host code. `GPU first to last stamp` and `GPU idle
+between kernels` come from the timestamps (zero without them): the first is
+the GPU time from the first to the last timestamp of each submission, the
+second the part of it between one dispatch's end and the next one's start.
+The empty dispatch floor is the wall time of one add of two one-element
+tensors, measured after the run from 2,048 of them in one submission,
+times the dispatches of the step: the cheapest the step's dispatch count can
+be on that context.
+
+On an adapter that gives each dispatch its own pass for timestamps (Apple
+GPUs), the timestamps change the host times. `FERROTENSOR_PROFILE_KERNEL_TIMES=0`
+keeps `--profile` but writes no timestamps, so the host times are those of
+a normal run; the kernel table is then empty.
 
 The values in angle brackets are placeholders. Step time minus the time
 waiting on the GPU is roughly the time the host spends recording work;
@@ -700,6 +780,10 @@ cargo run -p ferrotensor-cli --release -- export-gguf \
   --model ./data/models/SmolLM2-135M-sft --out ./data/SmolLM2-135M-sft.gguf
 ```
 
+To run the file in Ollama, write a `Modelfile` that holds `FROM ./model.gguf`, then
+`ollama create NAME -f Modelfile` and `ollama run NAME`. Ollama picks the chat
+template from the file (checked with Ollama 0.40.17).
+
 2-D weights are stored in f16 and 1-D tensors and norms in f32, as
 llama.cpp's converter does; `--f32` stores every tensor in f32. The tensor
 names, the dimension order, the reordered query and key rows and the
@@ -708,6 +792,29 @@ adapter while writing, with the same maths as `merge` (the sum is rounded
 once, to the file's type, not first to the base's). The export runs on the host and streams
 one row at a time, like `merge`. `--json` prints
 `{"out_file", "tensors", "merged"}`.
+
+`--adapter-only` (with `--lora`) writes the adapter alone, as llama.cpp's
+`convert_lora_to_gguf.py` writes one, to apply over the model's own GGUF
+with llama.cpp's `--lora FILE`:
+
+```bash
+cargo run -p ferrotensor-cli --release -- export-gguf --model ./data/models/SmolLM2-360M-Instruct \
+  --lora ./runs/sft/lora_adapters.safetensors --adapter-only --out ./data/sft-adapter.gguf
+llama-server -m ./data/SmolLM2-360M-Instruct.gguf --lora ./data/sft-adapter.gguf
+```
+
+The file holds `general.type` `adapter`, `adapter.type` `lora` and
+`adapter.lora.alpha`, and for each adapted weight `<tensor>.lora_a`
+(`[rank, in]`) and `<tensor>.lora_b` (`[out, rank]`) in f32, named after
+the weight's tensor in the model's GGUF; for `llama` the rows of `lora_b`
+of the query and key projections move as the weights' rows do. llama.cpp
+adds `alpha / rank * lora_b lora_a` to each weight, which is what the merged
+export adds. The adapter holds no positions, so a scaled RoPE or a sliding
+window in `config.json` does not stop it. A PiSSA adapter (trained on
+residual weights the model's GGUF does not hold), an adapter of the
+embeddings, one of an `lm_head` tied to them and one with alpha 0 (which
+llama.cpp reads as scale 1) are refused with exit code 2: export those
+merged. `--json` prints `{"out_file", "tensors", "adapted"}`.
 
 `model_type` `llama` and `qwen2` are written, each as the llama.cpp
 architecture of that name. A `qwen2` file also holds the query, key and value
@@ -737,6 +844,78 @@ comparison; the numbers are in
 [benchmarks/RESULTS.md](../benchmarks/RESULTS.md#real-hardware-run-16-november-2026).
 For Qwen2.5-0.5B-Instruct the script matched 16 tokens on each of three prompts, with
 llama.cpp at `244640b` (CPU build) and `generate` on an NVIDIA H100 NVL.
+
+## One file for every runtime: `pack`
+
+`pack` writes the same model directory as `export-gguf` does, as a FerroPack
+file, named `FILE.ft.gguf`: a valid GGUF version 3 file with a Ferrotensor
+tail after its data region.
+
+```bash
+cargo run -p ferrotensor-cli --release -- pack \
+  --model ./data/models/SmolLM2-135M-sft --out ./data/SmolLM2-135M-sft.ft.gguf
+```
+
+llama.cpp, Ollama, LM Studio and Lemonade load the file as any GGUF file and
+ignore the tail, so `llama-cli -m FILE.ft.gguf` and an Ollama `Modelfile` with
+`FROM ./FILE.ft.gguf` work as with an `export-gguf` file. The GGUF part holds
+the same tensors, in f16 for 2-D weights and f32 for norms and biases, with
+`general.alignment` 16384 and the extra keys `ferrotensor.format`,
+`ferrotensor.version`, `ferrotensor.min_reader`, `ferrotensor.tail.offset`,
+`ferrotensor.tail.size` and `ferrotensor.tail.hash`.
+
+The tail holds a 64-byte header (`FTPK`), a JSON index and blobs that each
+start on a 16 KiB boundary. The blobs are an own `[K, N]` f16 copy of every
+linear weight, which is the layout the loader uploads (the transpose of the
+Hugging Face `[out, in]` rows, rounded to f16), the bytes of `tokenizer.json`
+and `config.json`, and, with `--lora`, the adapter unmerged (f32 tensors and a
+`lora.json`). The embedding, the norms and the biases have no second copy: the
+index points into the GGUF part. A tied head has no tensor of its own; an
+untied `lm_head` is a linear and has a copy. The hash fields are placeholders
+that readers ignore. `--lora` keeps the adapter next to the base model, so
+llama.cpp and Ollama run the base model; use `export-gguf --lora` for a
+merged file. A PiSSA adapter, an existing `--out`, a tokenizer that
+`export-gguf` refuses and the other inputs `export-gguf` refuses exit with
+code 2. `--json` prints
+`{"out_file", "gguf_tensors", "tail_tensors", "tail_bytes", "file_bytes"}`.
+
+### Run a model from the file
+
+`--model` of `plan`, `finetune`, `train`, `eval`, `generate`, `chat`, `serve`,
+`classify-train`, `classify-predict` and `export-adapter` takes a `FILE.ft.gguf`
+in place of a model directory.
+
+```bash
+ferrotensor generate --model ./data/SmolLM2-135M-sft.ft.gguf --raw --prompt "Hello" --json
+```
+
+The config and the tokenizer come from the `config.json`, `tokenizer.json` and
+`tokenizer_config.json` blobs of the tail (a file written before the tail kept
+`tokenizer_config.json` has no bos token and uses `<|im_start|>`, with a note on
+stderr), the embedding, the norms and the biases from the GGUF part, and an
+adapter packed with `--lora` is loaded as the adapter of the run (a `--lora`
+flag on the command line wins). A frozen f16 linear weight goes to the GPU
+buffer from the tail's own `f16_kn` bytes as they are: no widening to f32, no
+transpose and no second rounding. Every other mode (trainable weights, 8-bit or
+4-bit weights, f32 weights) reads the same tensors through the f32 path.
+`pack`, `export-gguf`, `merge`, `q4-report` and `pretrain` need a model
+directory and exit with code 2 for a GGUF file.
+
+On one NVIDIA A10G (AWS g5.xlarge, Vulkan, driver 595.112.07) with SmolLM2-1.7B,
+`generate --raw --prompt "The capital of France is" --max-new-tokens 1`, which
+times the process start, the GPU setup, the load and one token, took a median of
+9.62 s from the pack and 16.58 s from the model directory with both in the page
+cache (5 runs each in alternating order: 9.59 to 9.66 s and 16.41 to 16.74 s).
+With the page cache dropped before each run it took 34.04 s and 33.88 s: the
+disk read decides there. `eval` on a fixed 30-example file gave the loss
+5.2048297 from both. The pack file is 6.65 GB; the bf16 `model.safetensors` is
+3.42 GB.
+
+The loader refuses a file it cannot trust, with exit code 2 and no panic: a
+`hash_alg` it does not know, a required layout it does not know, an entry whose
+bytes do not fill its shape, a linear weight without an `f16_kn` copy, a
+truncated file, a GGUF file with no Ferrotensor tail, and tensors whose shapes
+disagree with the `config.json` in the tail.
 
 ## Train from scratch: `pretrain`
 

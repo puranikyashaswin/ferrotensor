@@ -7,6 +7,11 @@
 //! wait for the GPU reads the mapped buffers and adds each pair's difference
 //! to its kernel. Timing never adds a wait of its own.
 //!
+//! A device allows only so many query sets (Metal fails the 33rd), so a timer
+//! makes at most `MAX_SLOTS` of them. When all are in flight, the dispatches
+//! of the next submission run untimed and are counted in
+//! `KernelTimer::untimed`, rather than waiting for the GPU or failing.
+//!
 //! A timestamp records when the GPU reached that point of its command
 //! stream, so a kernel's time includes the barrier before it, and the sum
 //! over kernels leaves out time the GPU spent idle between them. The table
@@ -188,6 +193,61 @@ fn add_timestamp_pairs(
     }
 }
 
+/// The GPU time one submission took from its first timestamp to its last, and
+/// the part of it between the end of one dispatch's pair and the start of the
+/// next: the idle time between kernels. A pair that runs backwards (a counter
+/// that wrapped) is skipped.
+fn span_and_gap(ticks: &[u64], period_ns: f32) -> (Duration, Duration) {
+    let to_duration =
+        |ticks: u64| Duration::from_nanos((ticks as f64 * f64::from(period_ns)) as u64);
+    let mut pairs = ticks
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .filter(|pair| pair[1] >= pair[0]);
+    let Some(first) = pairs.next() else {
+        return (Duration::ZERO, Duration::ZERO);
+    };
+    let mut last_end = first[1];
+    let mut gap_ticks = 0u64;
+    for pair in pairs {
+        gap_ticks += pair[0].saturating_sub(last_end);
+        last_end = last_end.max(pair[1]);
+    }
+    (
+        to_duration(last_end.saturating_sub(first[0])),
+        to_duration(gap_ticks),
+    )
+}
+
+/// Most slots (query set and two buffers) one timer makes. Metal's counter
+/// sample buffers stop at 32 per device (the 33rd fails with "Cannot
+/// allocate sample buffer" and the wgpu error that follows is fatal), so a
+/// timer stays well below that.
+pub(crate) const MAX_SLOTS: usize = 16;
+
+/// Where the slot for a submission comes from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SlotSource {
+    /// A slot whose readback has been collected.
+    Free,
+    /// A new slot, below the cap.
+    Create,
+    /// All slots are in flight: the submission is not timed.
+    None,
+}
+
+/// Where a slot comes from when `free` slots are idle and `created` exist.
+fn slot_source(free: usize, created: usize, max: usize) -> SlotSource {
+    if free > 0 {
+        SlotSource::Free
+    } else if created < max {
+        SlotSource::Create
+    } else {
+        SlotSource::None
+    }
+}
+
 const MAPPING: u8 = 0;
 const MAPPED: u8 = 1;
 const MAP_FAILED: u8 = 2;
@@ -223,8 +283,16 @@ pub(crate) struct PendingTimes {
 #[derive(Debug, Default)]
 struct TimerState {
     free: Vec<TimingSlot>,
+    /// Slots made so far, free or in flight.
+    created: usize,
+    /// Dispatches that ran untimed because every slot was in flight.
+    untimed: u64,
     in_flight: Vec<InFlight>,
     totals: HashMap<KernelLabel, KernelTime>,
+    /// Sum over submissions of the GPU time from first to last timestamp,
+    /// and the idle time between kernels inside it.
+    span: Duration,
+    gap: Duration,
     /// Times of tagged dispatches read back and not yet taken.
     samples: Vec<(u64, Option<Duration>)>,
 }
@@ -260,10 +328,36 @@ impl KernelTimer {
         }
     }
 
-    fn slot(&self, device: &Device) -> TimingSlot {
-        if let Some(slot) = self.lock().free.pop() {
-            return slot;
+    /// Gives `times` a slot if it has none, reading back finished
+    /// submissions first. Returns false, with nothing changed, when every slot
+    /// is in flight; the caller then encodes `dispatches` untimed.
+    fn reserve(&self, device: &Device, times: &mut PendingTimes, dispatches: usize) -> bool {
+        if times.slot.is_some() {
+            return true;
         }
+        self.collect();
+        let mut state = self.lock();
+        match slot_source(state.free.len(), state.created, MAX_SLOTS) {
+            SlotSource::Free => times.slot = state.free.pop(),
+            SlotSource::Create => {
+                state.created += 1;
+                drop(state);
+                times.slot = Some(self.new_slot(device));
+            }
+            SlotSource::None => {
+                state.untimed += dispatches as u64;
+                return false;
+            }
+        }
+        true
+    }
+
+    /// Dispatches that ran untimed because every slot was in flight.
+    pub(crate) fn untimed(&self) -> u64 {
+        self.lock().untimed
+    }
+
+    fn new_slot(&self, device: &Device) -> TimingSlot {
         let bytes = u64::from(self.queries_per_submit) * u64::from(wgpu::QUERY_SIZE);
         let buffer = |usage| {
             device.create_buffer(&wgpu::BufferDescriptor {
@@ -303,20 +397,24 @@ impl KernelTimer {
     }
 
     /// Encodes `dispatches`, a timestamp pair for each that gets one, and
-    /// returns how many compute passes that took.
+    /// returns how many compute passes that took; `None`, with nothing
+    /// encoded, when every slot is in flight.
     pub(crate) fn encode(
         &self,
         device: &Device,
         encoder: &mut CommandEncoder,
         dispatches: &[Dispatch],
         times: &mut PendingTimes,
-    ) -> u64 {
+    ) -> Option<u64> {
+        if !self.reserve(device, times, dispatches.len()) {
+            return None;
+        }
         let PendingTimes {
             slot,
             labels,
             tunes,
         } = times;
-        let queries = &slot.get_or_insert_with(|| self.slot(device)).queries;
+        let queries = &slot.as_ref()?.queries;
         debug_assert!(
             2 * (labels.len() + dispatches.len()) <= self.queries_per_submit as usize,
             "a submission holds at most queries_per_submit / 2 dispatches"
@@ -341,7 +439,7 @@ impl KernelTimer {
                         dispatch.encode(&mut pass);
                     }
                 }
-                1
+                Some(1)
             }
             KernelTimingMode::PassBoundaries => {
                 let mut passes = 0;
@@ -373,7 +471,7 @@ impl KernelTimer {
                     }
                     passes += 1;
                 }
-                passes
+                Some(passes)
             }
         }
     }
@@ -419,6 +517,9 @@ impl KernelTimer {
             in_flight,
             totals,
             samples,
+            span,
+            gap,
+            ..
         } = &mut *state;
         let mut i = 0;
         while i < in_flight.len() {
@@ -438,6 +539,10 @@ impl KernelTimer {
                         drop(view);
                         if self.all {
                             add_timestamp_pairs(totals, &done.labels, &ticks, self.period_ns);
+                            let (submission_span, submission_gap) =
+                                span_and_gap(&ticks, self.period_ns);
+                            *span += submission_span;
+                            *gap += submission_gap;
                         }
                         samples.extend(tagged_samples(&done.tunes, &ticks, self.period_ns));
                         done.slot.readback.unmap();
@@ -458,6 +563,13 @@ impl KernelTimer {
     /// forgotten once taken.
     pub(crate) fn take_samples(&self) -> Vec<(u64, Option<Duration>)> {
         std::mem::take(&mut self.lock().samples)
+    }
+
+    /// The summed GPU time from first to last timestamp of each collected
+    /// submission, and the idle time between kernels inside those spans.
+    pub(crate) fn span_and_gap(&self) -> (Duration, Duration) {
+        let state = self.lock();
+        (state.span, state.gap)
     }
 
     /// Totals of every timestamp collected so far.
@@ -512,6 +624,24 @@ mod tests {
     }
 
     #[test]
+    fn span_and_gap_split_a_submission_into_busy_and_idle_time() {
+        // Ticks of 2 ns: kernels at 1000..1100, 1110..1117 and 1120..1170,
+        // so the span is 170 ticks and the gaps are 10 and 3 ticks.
+        let ticks = [1_000, 1_100, 1_110, 1_117, 1_120, 1_170];
+        assert_eq!(
+            span_and_gap(&ticks, 2.0),
+            (Duration::from_nanos(340), Duration::from_nanos(26))
+        );
+        // A pair that runs backwards is skipped and adds no gap.
+        let wrapped = [1_000, 1_100, 900, 10, 1_110, 1_117];
+        assert_eq!(
+            span_and_gap(&wrapped, 1.0),
+            (Duration::from_nanos(117), Duration::from_nanos(10))
+        );
+        assert_eq!(span_and_gap(&[], 2.0), (Duration::ZERO, Duration::ZERO));
+    }
+
+    #[test]
     fn tagged_pairs_give_their_sample_and_skip_the_rest() {
         // Ticks of 2 ns: pairs of 100, 7 and 5 ticks; the middle one has no
         // sample, the last runs backwards.
@@ -557,6 +687,17 @@ mod tests {
         );
         assert_eq!(step.total(), Duration::from_nanos(2_600));
         assert_eq!(later.since(&later), KernelTimes::default());
+    }
+
+    #[test]
+    fn a_slot_comes_from_the_free_ones_then_new_ones_up_to_the_cap() {
+        assert_eq!(slot_source(2, 5, 16), SlotSource::Free);
+        assert_eq!(slot_source(1, 16, 16), SlotSource::Free);
+        assert_eq!(slot_source(0, 0, 16), SlotSource::Create);
+        assert_eq!(slot_source(0, 15, 16), SlotSource::Create);
+        assert_eq!(slot_source(0, 16, 16), SlotSource::None);
+        // Below Metal's limit of 32 counter sample buffers per device.
+        const { assert!(MAX_SLOTS < 32) };
     }
 
     #[test]

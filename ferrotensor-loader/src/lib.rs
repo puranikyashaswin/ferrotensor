@@ -17,6 +17,7 @@ use std::path::{Component, Path};
 use std::sync::{Arc, Mutex, PoisonError};
 use thiserror::Error;
 
+pub mod pack;
 mod release;
 pub mod tokenizer;
 pub use tokenizer::{argmax, Sampler, Tokenizer};
@@ -35,6 +36,9 @@ pub enum LoaderError {
     /// Failure parsing a JSON file.
     #[error("JSON Error: {0}")]
     Json(#[from] serde_json::Error),
+    /// A FerroPack file that is damaged, changed or not understood.
+    #[error("{0}")]
+    Pack(#[from] pack::PackError),
     /// A requested tensor name is not present in any loaded file.
     #[error("Weight not found: {0}")]
     MissingWeight(String),
@@ -393,6 +397,16 @@ fn validate_config(path: &Path, c: &Lfm2Config) -> Result<(), LoaderError> {
 /// Alias kept for older code that used the Llama-specific config name.
 pub type LlamaConfig = Lfm2Config;
 
+/// The checks both ways of reading a config share.
+fn finish_config(path: &Path, mut config: LlamaConfig) -> Result<LlamaConfig, LoaderError> {
+    // GPT-2 leaves `n_inner` out or null for four times the hidden size.
+    if config.intermediate_size == 0 && config.model_type.as_deref() == Some("gpt2") {
+        config.intermediate_size = config.hidden_size.saturating_mul(4);
+    }
+    validate_config(path, &config)?;
+    Ok(config)
+}
+
 /// Reads model config files and raw safetensors files.
 pub struct ModelLoader {
     // Map weight name -> (mmap_index, tensor_view) logic
@@ -404,13 +418,21 @@ impl ModelLoader {
     /// or inconsistent sizes. Error messages name the file and the field.
     pub fn load_config<P: AsRef<Path>>(path: P) -> Result<LlamaConfig, LoaderError> {
         let path = path.as_ref();
-        let mut config: LlamaConfig = read_json(path)?;
-        // GPT-2 leaves `n_inner` out or null for four times the hidden size.
-        if config.intermediate_size == 0 && config.model_type.as_deref() == Some("gpt2") {
-            config.intermediate_size = config.hidden_size.saturating_mul(4);
-        }
-        validate_config(path, &config)?;
-        Ok(config)
+        let config: LlamaConfig = read_json(path)?;
+        finish_config(path, config)
+    }
+
+    /// Parses and checks the bytes of a `config.json` that `origin` names,
+    /// as [`load_config`](Self::load_config) does for a file.
+    ///
+    /// # Errors
+    ///
+    /// If the bytes are not a config or a size is zero, absurdly large or
+    /// inconsistent; the message names `origin`.
+    pub fn config_from_bytes(origin: &Path, bytes: &[u8]) -> Result<LlamaConfig, LoaderError> {
+        let config: LlamaConfig =
+            serde_json::from_slice(bytes).map_err(|e| json_error(origin, e))?;
+        finish_config(origin, config)
     }
 
     // Helper to load a single safetensors file
@@ -460,6 +482,9 @@ pub struct WeightsContext {
     weight_map: HashMap<String, String>, // weight_name -> filename
     // Names handed to `read_bytes`, for `tensors_read`.
     read: Mutex<BTreeSet<String>>,
+    // A FerroPack file, whose tensors are read when no safetensors file
+    // holds the name.
+    pack: Option<pack::PackFile>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -489,7 +514,53 @@ impl WeightsContext {
             mmaps: HashMap::new(),
             weight_map: HashMap::new(),
             read: Mutex::new(BTreeSet::new()),
+            pack: None,
         }
+    }
+
+    /// Adds the tensors of a FerroPack file. A name that a loaded
+    /// safetensors file holds is read from that file instead.
+    pub fn load_pack(&mut self, pack: pack::PackFile) {
+        self.pack = Some(pack);
+    }
+
+    /// The FerroPack file this context reads from, if any.
+    pub fn pack(&self) -> Option<&pack::PackFile> {
+        self.pack.as_ref()
+    }
+
+    fn note_read(&self, name: &str) {
+        self.read
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(name.to_string());
+    }
+
+    /// Calls `callback` with the f16 bytes of the linear weight `name` as
+    /// the GPU stores it, `[in, out]` row-major, and that shape, when the
+    /// weight comes from a FerroPack file. Returns `false` without calling
+    /// it otherwise: no pack, a name a safetensors file overrides, or no
+    /// such weight.
+    ///
+    /// # Errors
+    ///
+    /// If the kernel refuses to release the pages afterwards.
+    pub fn read_packed_linear<F>(&self, name: &str, callback: F) -> Result<bool, LoaderError>
+    where
+        F: FnOnce(&[u8], &[usize]),
+    {
+        let Some(pack) = self
+            .pack
+            .as_ref()
+            .filter(|_| !self.weight_map.contains_key(name))
+        else {
+            return Ok(false);
+        };
+        let found = pack.read_linear(name, callback)?;
+        if found {
+            self.note_read(name);
+        }
+        Ok(found)
     }
 
     /// Maps one safetensors file and indexes its tensor names.
@@ -571,7 +642,12 @@ impl WeightsContext {
 
     /// Names of every tensor in the loaded files, in no particular order.
     pub fn tensor_names(&self) -> impl Iterator<Item = &str> {
-        self.weight_map.keys().map(String::as_str)
+        let packed = self
+            .pack
+            .iter()
+            .flat_map(pack::PackFile::tensor_names)
+            .filter(|name| !self.weight_map.contains_key(*name));
+        self.weight_map.keys().map(String::as_str).chain(packed)
     }
 
     /// The names of the tensors read so far, sorted: a test checks with it
@@ -589,7 +665,12 @@ impl WeightsContext {
     /// If the file that holds the tensor no longer parses.
     pub fn get_tensor_info(&self, name: &str) -> Result<Option<TensorMetadata>, LoaderError> {
         let Some(filename) = self.weight_map.get(name) else {
-            return Ok(None);
+            return Ok(self.pack.as_ref().and_then(|pack| pack.info(name)).map(
+                |(shape, dtype)| TensorMetadata {
+                    shape: shape.to_vec(),
+                    dtype,
+                },
+            ));
         };
         let mmap = self
             .mmaps
@@ -633,10 +714,7 @@ impl WeightsContext {
         F: FnOnce(&[u8], &[usize]),
     {
         if let Some(filename) = self.weight_map.get(name) {
-            self.read
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .insert(name.to_string());
+            self.note_read(name);
             let mmap = self
                 .mmaps
                 .get(filename)
@@ -650,6 +728,9 @@ impl WeightsContext {
                     format!("cannot release the pages of {name} ({filename}): {e}"),
                 ))
             })
+        } else if let Some(pack) = &self.pack {
+            self.note_read(name);
+            pack.read_shared(name, callback)
         } else {
             Err(LoaderError::MissingWeight(name.to_string()))
         }
@@ -657,6 +738,34 @@ impl WeightsContext {
 
     /// Reads an F32, F16 or BF16 tensor as `f32` values plus its shape.
     pub fn read_f32_tensor(&self, name: &str) -> Result<(Vec<f32>, Vec<usize>), LoaderError> {
+        // A linear weight of a pack is stored as f16 `[in, out]`: widen it
+        // and put it back in the `[out, in]` order every other source has.
+        if let Some(pack) = self
+            .pack
+            .as_ref()
+            .filter(|pack| pack.is_linear(name) && !self.weight_map.contains_key(name))
+        {
+            let mut result = None;
+            let found = pack.read_linear(name, |bytes, shape| {
+                if let [inner, outer] = shape[..] {
+                    let mut out = vec![0.0f32; bytes.len() / 2];
+                    for (i, chunk) in bytes.as_chunks::<2>().0.iter().enumerate() {
+                        let value = half::f16::from_bits(u16::from_le_bytes(*chunk)).to_f32();
+                        if let (Some(row), Some(col)) = (i.checked_div(outer), i.checked_rem(outer))
+                        {
+                            if let Some(slot) = out.get_mut(col * inner + row) {
+                                *slot = value;
+                            }
+                        }
+                    }
+                    result = Some((out, vec![outer, inner]));
+                }
+            })?;
+            if found {
+                self.note_read(name);
+            }
+            return result.ok_or_else(|| LoaderError::MissingWeight(name.to_string()));
+        }
         let meta = self.get_tensor_metadata(name)?;
         // Check the dtype before allocating: a large tensor of an unsupported
         // dtype must not reserve memory only to be rejected.

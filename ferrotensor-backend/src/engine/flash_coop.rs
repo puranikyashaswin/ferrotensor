@@ -3,8 +3,8 @@
 //!
 //! The kernels run when the device has cooperative matrices and
 //! [`FLASH_COOP_ENV`] allows them, for calls without a mask, dropout or a
-//! sliding window; every other call, and `seq_q == 1`, keeps the scalar
-//! kernels. Q, K, V, dO, P and dS are rounded to f16 (an out-of-range value is
+//! sliding window; every other call, and one with fewer than 32 query rows,
+//! keeps the scalar kernels. Q, K, V, dO, P and dS are rounded to f16 (an out-of-range value is
 //! clamped, counted in the matmul's overflow counter, and the workgroup
 //! writes NaN into its first output element).
 //!
@@ -15,7 +15,7 @@
 //! size. A call may also rotate Q and K inside the kernels (RoPE) and get the
 //! gradients of the un-rotated tensors back.
 
-use super::coop::immediate_source;
+use super::coop::{immediate_source, Frag};
 use super::{attention::AttentionOptions, Arg, ComputeEngine, Kernel, Params};
 use crate::RopeFreqs;
 use crate::{UnifiedTensor, WgpuContext};
@@ -25,8 +25,9 @@ use wgpu::{util::DeviceExt, Buffer};
 
 /// Environment variable that switches the cooperative-matrix attention
 /// kernels: `0` keeps the scalar kernels, `1` turns them on when the device
-/// has cooperative matrices, and unset follows
-/// [`EXPERIMENTAL_ENV`](crate::adapters::EXPERIMENTAL_ENV).
+/// has cooperative matrices (a failed first-use check still keeps them off),
+/// and unset turns them on whenever the device has them, which
+/// [`EXPERIMENTAL_ENV`](crate::adapters::EXPERIMENTAL_ENV) decides.
 pub const FLASH_COOP_ENV: &str = "FERROTENSOR_FLASH_COOP";
 
 /// Environment variable that sets the rows per workgroup of the
@@ -45,6 +46,12 @@ const FILL: u64 = 160;
 const HEAD_DIM: u32 = 64;
 /// Largest workgroup count per grid dimension.
 const MAX_GROUPS: u32 = 65_535;
+/// Fewest query rows a call needs to run on the cooperative kernels. A prompt
+/// below it gains nothing on the GPU, and the first call would pay for
+/// compiling the pipelines inside the timed prefill (8 to 9 ms measured).
+/// Larger than the cooperative matmul's `MIN_ROWS`: a short pass keeps its
+/// attention off the kernels the projections no longer avoid.
+const FLASH_MIN_ROWS: u32 = 32;
 
 /// The WGSL of the three entry points for `rows` (32 or 64) rows per
 /// workgroup: the lines tagged for the other size are dropped and the size
@@ -71,13 +78,20 @@ pub(super) fn source(rows: u32) -> String {
         .replace("@NC@", &(rows / 2).to_string())
 }
 
+/// The WGSL of the three entry points for 8x8 fragments (Apple GPUs): one
+/// file, 32 rows per workgroup, so its tags are not used.
+pub(super) fn source8() -> String {
+    include_str!("../shaders/flash_coop8.wgsl").to_string()
+}
+
 /// Whether `value` of [`FLASH_COOP_ENV`] turns the kernels on, given whether
-/// the experimental opt-in is set.
-fn enabled_by(value: Option<&str>, experimental: bool) -> bool {
+/// they are on without it (a device that has them, which the experimental
+/// policy lets in).
+fn enabled_by(value: Option<&str>, on_by_default: bool) -> bool {
     match value {
         Some("0") => false,
         Some("1") => true,
-        _ => experimental,
+        _ => on_by_default,
     }
 }
 
@@ -138,11 +152,23 @@ fn rope_table((theta, pos): (f32, u32), inv_freq: Option<&[f32]>, len: u32) -> V
     out
 }
 
-/// The pipelines of one row size.
+/// The pipelines of one row size, each group compiled on its first use: a
+/// forward-only run (inference) never builds the backward pair.
 struct Kernels {
-    fwd: Kernel,
-    dq: Kernel,
-    dkdv: Kernel,
+    /// The module of all three entry points, shared by the groups.
+    module: OnceLock<wgpu::ShaderModule>,
+    fwd: OnceLock<Kernel>,
+    bwd: OnceLock<(Kernel, Kernel)>,
+}
+
+impl Kernels {
+    const fn new() -> Self {
+        Self {
+            module: OnceLock::new(),
+            fwd: OnceLock::new(),
+            bwd: OnceLock::new(),
+        }
+    }
 }
 
 /// The table last built for RoPE calls, reused while the call's base
@@ -159,8 +185,10 @@ struct RopeTable {
 /// The kernels, compiled the first time a call runs on them, and the switch
 /// that routes calls to them.
 pub(super) struct FlashCoop {
+    /// The hardware fragment: [`Frag::Eight`] runs the 8x8 file at 32 rows.
+    frag: Frag,
     /// Kernels for 64 rows, then for 32.
-    kernels: [OnceLock<Kernels>; 2],
+    kernels: [Kernels; 2],
     enabled: AtomicBool,
     /// Rows per workgroup forced by the environment or a test; 0 picks per call.
     rows: AtomicU32,
@@ -174,16 +202,16 @@ pub(super) struct FlashCoop {
 }
 
 impl FlashCoop {
-    /// The switch for a device that has cooperative matrices.
-    pub(super) fn new() -> Self {
+    /// The switch for a device that has cooperative matrices of `frag`.
+    pub(super) fn new(frag: Frag) -> Self {
         let value = std::env::var(FLASH_COOP_ENV).ok();
         let rows = std::env::var(FLASH_ROWS_ENV).ok();
         Self {
-            kernels: [OnceLock::new(), OnceLock::new()],
-            enabled: AtomicBool::new(enabled_by(
-                value.as_deref(),
-                crate::adapters::experimental_opt_in(),
-            )),
+            frag,
+            kernels: [Kernels::new(), Kernels::new()],
+            // The engine builds this only on a device the policy let have
+            // cooperative matrices, so the kernels are on unless the variable says no.
+            enabled: AtomicBool::new(enabled_by(value.as_deref(), true)),
             rows: AtomicU32::new(rows_from_env(rows.as_deref())),
             runs: (AtomicU64::new(0), AtomicU64::new(0)),
             narrow_runs: (AtomicU64::new(0), AtomicU64::new(0)),
@@ -194,46 +222,69 @@ impl FlashCoop {
 
     /// The rows per workgroup this call runs with.
     fn rows(&self, shape: Shape) -> u32 {
+        if self.frag == Frag::Eight {
+            return NARROW;
+        }
         rows_for(self.rows.load(Relaxed), shape)
     }
 
-    /// The pipelines for `rows` rows, compiled for `ctx` on first use.
-    fn kernels(&self, ctx: &WgpuContext, rows: u32) -> &Kernels {
-        let slot = &self.kernels[usize::from(rows == NARROW)];
-        slot.get_or_init(|| {
-            let mut src = source(rows);
-            if ctx.uses_immediates() {
-                src = immediate_source(&src);
-            }
-            let module = ctx.shader_checks().module(&ctx.device, "flash_coop", src);
-            let kernel = |entry_point: &'static str| {
-                let pipeline = Arc::new(ctx.device.create_compute_pipeline(
-                    &wgpu::ComputePipelineDescriptor {
-                        label: Some(entry_point),
-                        layout: None,
-                        module: &module,
-                        entry_point: Some(entry_point),
-                        // Every workgroup value is written before it is read.
-                        compilation_options: wgpu::PipelineCompilationOptions {
-                            zero_initialize_workgroup_memory: false,
-                            ..Default::default()
-                        },
-                        cache: None,
-                    },
-                ));
-                let layout = pipeline.get_bind_group_layout(0);
-                Kernel {
-                    pipeline,
-                    layout,
-                    entry_point,
+    /// The shader module for `rows` rows, built for `ctx` on first use.
+    fn module<'a>(&'a self, ctx: &WgpuContext, rows: u32) -> &'a wgpu::ShaderModule {
+        self.kernels[usize::from(rows == NARROW)]
+            .module
+            .get_or_init(|| {
+                let mut src = match self.frag {
+                    Frag::Eight => source8(),
+                    Frag::Sixteen => source(rows),
+                };
+                if ctx.uses_immediates() {
+                    src = immediate_source(&src);
                 }
-            };
-            Kernels {
-                fwd: kernel("flash_coop_fwd"),
-                dq: kernel("flash_coop_bwd_dq"),
-                dkdv: kernel("flash_coop_bwd_dkdv"),
-            }
-        })
+                ctx.shader_checks().module(&ctx.device, "flash_coop", src)
+            })
+    }
+
+    /// One pipeline of the module for `rows` rows.
+    fn kernel(&self, ctx: &WgpuContext, rows: u32, entry_point: &'static str) -> Kernel {
+        let pipeline = Arc::new(ctx.device.create_compute_pipeline(
+            &wgpu::ComputePipelineDescriptor {
+                label: Some(entry_point),
+                layout: None,
+                module: self.module(ctx, rows),
+                entry_point: Some(entry_point),
+                // Every workgroup value is written before it is read.
+                compilation_options: wgpu::PipelineCompilationOptions {
+                    zero_initialize_workgroup_memory: false,
+                    ..Default::default()
+                },
+                cache: None,
+            },
+        ));
+        let layout = pipeline.get_bind_group_layout(0);
+        Kernel {
+            pipeline,
+            layout,
+            entry_point,
+        }
+    }
+
+    /// The forward pipeline for `rows` rows, compiled on first use.
+    fn forward_kernel(&self, ctx: &WgpuContext, rows: u32) -> &Kernel {
+        self.kernels[usize::from(rows == NARROW)]
+            .fwd
+            .get_or_init(|| self.kernel(ctx, rows, "flash_coop_fwd"))
+    }
+
+    /// The dQ and dK/dV pipelines for `rows` rows, compiled on first use.
+    fn backward_kernels(&self, ctx: &WgpuContext, rows: u32) -> &(Kernel, Kernel) {
+        self.kernels[usize::from(rows == NARROW)]
+            .bwd
+            .get_or_init(|| {
+                (
+                    self.kernel(ctx, rows, "flash_coop_bwd_dq"),
+                    self.kernel(ctx, rows, "flash_coop_bwd_dkdv"),
+                )
+            })
     }
 
     /// The buffer for binding 18: the cos/sin table of `rope` with at least
@@ -307,6 +358,17 @@ impl ComputeEngine {
         self.coop.as_ref().is_some_and(|c| c.flash.is_some())
     }
 
+    /// The side of the hardware matrix the attention kernels use (16 or 8),
+    /// or 0 on a device without them.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn flash_coop_fragment(&self) -> u32 {
+        self.coop
+            .as_ref()
+            .and_then(|c| c.flash.as_ref())
+            .map_or(0, |f| if f.frag == Frag::Eight { 8 } else { 16 })
+    }
+
     /// Whether attention calls that fit the kernels run on cooperative
     /// matrices: the device has them and [`FLASH_COOP_ENV`] allows them.
     #[must_use]
@@ -377,7 +439,7 @@ impl ComputeEngine {
             && !has_mask
             && opts.window == 0
             && opts.dropout_prob == 0.0
-            && shape.seq_q > 1
+            && shape.seq_q >= FLASH_MIN_ROWS
             && shape.seq_q.div_ceil(rows) <= MAX_GROUPS
             && shape.seq_k.div_ceil(rows) <= MAX_GROUPS
             && shape.batch * shape.heads <= MAX_GROUPS
@@ -410,7 +472,7 @@ impl ComputeEngine {
         let table = flash.rope_buffer(ctx, params.1, shape.seq_q.max(shape.seq_k));
         self.run(
             ctx,
-            &flash.kernels(ctx, rows).fwd,
+            flash.forward_kernel(ctx, rows),
             &[
                 (0, q.buffer()),
                 (1, k.buffer()),
@@ -450,7 +512,7 @@ impl ComputeEngine {
         let table = flash.rope_buffer(ctx, rope, shape.seq_q.max(shape.seq_k));
         self.run(
             ctx,
-            &flash.kernels(ctx, rows).dq,
+            &flash.backward_kernels(ctx, rows).0,
             &[
                 (0, q.buffer()),
                 (1, k.buffer()),
@@ -490,7 +552,7 @@ impl ComputeEngine {
         let table = flash.rope_buffer(ctx, rope, shape.seq_q.max(shape.seq_k));
         self.run(
             ctx,
-            &flash.kernels(ctx, rows).dkdv,
+            &flash.backward_kernels(ctx, rows).1,
             &[
                 (0, q.buffer()),
                 (1, k.buffer()),
@@ -511,7 +573,9 @@ impl ComputeEngine {
 #[cfg(test)]
 #[allow(clippy::panic, clippy::needless_range_loop)]
 mod tests {
-    use super::{enabled_by, immediate_source, rope_table, rows_for, rows_from_env, source, Shape};
+    use super::{
+        enabled_by, immediate_source, rope_table, rows_for, rows_from_env, source, source8, Shape,
+    };
 
     fn capabilities() -> naga::valid::Capabilities {
         naga::valid::Capabilities::COOPERATIVE_MATRIX
@@ -530,7 +594,7 @@ mod tests {
     }
 
     #[test]
-    fn the_switch_follows_the_env_and_the_opt_in() {
+    fn the_switch_follows_the_env_and_the_default() {
         assert!(!enabled_by(None, false));
         assert!(enabled_by(None, true));
         assert!(!enabled_by(Some("0"), true));
@@ -639,6 +703,98 @@ mod tests {
                 );
             }
         }
+    }
+
+    fn validated8(src: &str) -> (naga::Module, naga::valid::ModuleInfo) {
+        let module = match naga::front::wgsl::parse_str(src) {
+            Ok(m) => m,
+            Err(e) => panic!("WGSL parse error (8x8):\n{}", e.emit_to_string(src)),
+        };
+        let mut validator =
+            naga::valid::Validator::new(naga::valid::ValidationFlags::all(), capabilities());
+        match validator.validate(&module) {
+            Ok(info) => (module, info),
+            Err(e) => panic!("WGSL validation error (8x8):\n{}", e.emit_to_string(src)),
+        }
+    }
+
+    #[test]
+    fn the_8x8_kernels_validate_with_the_three_entry_points() {
+        let src = source8();
+        assert!(!src.contains("coop_mat16x16"));
+        assert!(src.contains("coop_mat8x8<f16, A>") && src.contains("coop_mat8x8<f32, C>"));
+        let (module, _) = validated8(&src);
+        let entries: Vec<&str> = module
+            .entry_points
+            .iter()
+            .map(|e| e.name.as_str())
+            .collect();
+        assert_eq!(
+            entries,
+            ["flash_coop_fwd", "flash_coop_bwd_dq", "flash_coop_bwd_dkdv"]
+        );
+    }
+
+    #[test]
+    fn the_8x8_kernels_validate_with_immediates() {
+        let src = immediate_source(&source8());
+        assert!(!src.contains("var<uniform>"));
+        let module = match naga::front::wgsl::parse_str(&src) {
+            Ok(m) => m,
+            Err(e) => panic!("WGSL parse error (8x8):\n{}", e.emit_to_string(&src)),
+        };
+        assert_eq!(
+            naga::valid::ImmediateSlots::size_for_module(&module),
+            crate::engine::IMMEDIATE_BYTES
+        );
+        let mut validator = naga::valid::Validator::new(
+            naga::valid::ValidationFlags::all(),
+            capabilities() | naga::valid::Capabilities::IMMEDIATES,
+        );
+        if let Err(e) = validator.validate(&module) {
+            panic!("WGSL validation error (8x8):\n{}", e.emit_to_string(&src));
+        }
+    }
+
+    /// The 8x8 kernels run on Metal, whose threadgroup memory is 32,768
+    /// bytes: the arrays of the module add up to no more than that.
+    #[test]
+    fn the_8x8_workgroup_memory_fits_metal() {
+        let src = source8();
+        let (module, _) = validated8(&src);
+        let bytes: u32 = module
+            .global_variables
+            .iter()
+            .filter(|(_, v)| v.space == naga::AddressSpace::WorkGroup)
+            .map(|(_, v)| module.types[v.ty].inner.size(module.to_ctx()))
+            .sum();
+        assert!(bytes <= 32_768, "{bytes} bytes of workgroup memory");
+        // The tiles are f16 with row stride 72 and the exchange tile f32 with 68.
+        assert_eq!(bytes, 23_552);
+    }
+
+    /// naga's Metal writer turns the 8x8 fragments into simdgroup matrices.
+    /// Only on macOS, where wgpu's Metal back end enables `naga/msl-out`.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn the_8x8_kernels_become_simdgroup_matrix_code_on_metal() {
+        let src = source8();
+        let (module, info) = validated8(&src);
+        let options = naga::back::msl::Options {
+            lang_version: (2, 3),
+            ..Default::default()
+        };
+        let (msl, _) = naga::back::msl::write_string(
+            &module,
+            &info,
+            &options,
+            &naga::back::msl::PipelineOptions::default(),
+        )
+        .unwrap_or_else(|e| panic!("MSL error: {e}"));
+        assert!(msl.contains("simdgroup_half8x8"));
+        assert!(msl.contains("simdgroup_float8x8"));
+        assert!(msl.contains("simdgroup_multiply_accumulate"));
+        assert!(msl.contains("simdgroup_load") && msl.contains("simdgroup_store"));
     }
 
     /// The workgroup arrays of every entry point fit the smallest limit the

@@ -216,6 +216,37 @@ fn kernel_times_span_several_submissions() {
     assert_eq!(times[0].1.dispatches, 300);
 }
 
+#[test]
+#[ignore = "needs a GPU"]
+fn kernel_timing_survives_more_submissions_than_query_sets() {
+    let Some(ctx) = timing_context() else {
+        return;
+    };
+    let engine = ComputeEngine::new(&ctx);
+    let x = UnifiedTensor::new(&ctx, &[1.0; N], &[N]);
+    ctx.synchronize();
+
+    // Decode submits many times without waiting for the GPU. Metal stops
+    // making timestamp query sets at 32 per device, so 200 submissions in a
+    // row must not need one query set each.
+    let submissions = 200;
+    for _ in 0..submissions {
+        engine.gradient_scale(&ctx, &x, 1.0);
+        ctx.flush();
+    }
+    let values = pollster::block_on(x.to_vec(&ctx)).unwrap();
+    assert_eq!(values, vec![1.0; N]);
+
+    let times = ctx.kernel_times();
+    let timed: u64 = times.by_gpu_time().iter().map(|(_, t)| t.dispatches).sum();
+    assert_eq!(
+        timed + ctx.untimed_dispatches(),
+        submissions,
+        "every dispatch is timed or counted as untimed"
+    );
+    assert!(timed > 0, "some dispatches are timed");
+}
+
 /// Runs gradient_scale, rms_norm_eps, softmax, matmul and causal
 /// flash_attention_v2 on fixed inputs and reads every result back.
 fn param_kernels(ctx: &WgpuContext, engine: &ComputeEngine) -> Vec<(&'static str, Vec<f32>)> {
@@ -525,4 +556,44 @@ fn exact_size_groups_follow_the_tensor_length() {
     let before = ctx.gpu_counters();
     engine.add(&ctx, &a, &b, &out);
     assert_eq!(bind_counts(&ctx, &before), (0, 1, 0), "the same length");
+}
+
+#[test]
+#[ignore = "needs a GPU"]
+fn host_time_is_zero_until_enabled_then_counts_the_host_side() {
+    let ctx = pollster::block_on(WgpuContext::new());
+    let engine = ComputeEngine::new(&ctx);
+    let a = UnifiedTensor::new(&ctx, &[1.0; N], &[N]);
+    let b = UnifiedTensor::new(&ctx, &[2.0; N], &[N]);
+    let c = UnifiedTensor::empty(&ctx, &[N]);
+    ctx.synchronize();
+
+    let before = ctx.gpu_counters();
+    engine.add(&ctx, &a, &b, &c);
+    ctx.synchronize();
+    let off = ctx.gpu_counters().since(&before);
+    assert_eq!(off.record_time, std::time::Duration::ZERO);
+    assert_eq!(off.encode_time, std::time::Duration::ZERO);
+    assert_eq!(off.submit_time, std::time::Duration::ZERO);
+    assert_eq!(off.poll_time, std::time::Duration::ZERO);
+
+    ctx.enable_host_timing();
+    let before = ctx.gpu_counters();
+    let started = Instant::now();
+    for _ in 0..16 {
+        engine.add(&ctx, &a, &b, &c);
+    }
+    ctx.synchronize();
+    let wall = started.elapsed();
+    let on = ctx.gpu_counters().since(&before);
+    assert_eq!(on.dispatches, 16);
+    assert_eq!(on.submits, 1);
+    assert!(on.record_time > std::time::Duration::ZERO, "{on:?}");
+    assert!(on.encode_time > std::time::Duration::ZERO, "{on:?}");
+    assert!(on.submit_time > std::time::Duration::ZERO, "{on:?}");
+    assert!(on.poll_time > std::time::Duration::ZERO, "{on:?}");
+    assert!(
+        on.record_time + on.encode_time + on.submit_time <= wall,
+        "host work is a part of the wall time: {on:?} in {wall:?}"
+    );
 }

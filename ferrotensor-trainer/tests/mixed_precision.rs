@@ -187,6 +187,7 @@ fn half_matmul_matches_an_f64_reference_on_rounded_weights() {
     *y.grad.borrow_mut() = Some(UnifiedTensor::new(&gpu.ctx, &gs, &[m, n]));
     y.backward(&gpu.engine);
 
+    // The cooperative kernel is on by default for Vulkan NVIDIA and stages `a` in f16.
     let (atol, rtol) = if gpu.engine.coop_matmul_active() {
         (5e-3, 5e-3)
     } else {
@@ -369,8 +370,17 @@ fn the_copies_follow_the_masters_after_each_step() {
         "training changed nothing"
     );
     let gap = max_abs_diff(&after, &logits(&gpu, &reference));
+    // The cooperative matmul (on by default for Vulkan NVIDIA and Apple GPUs)
+    // runs the mixed model's f16 projections with activations staged in f16,
+    // and the f32 reference does not; that gap was 3.0e-3 on GitHub's Apple
+    // runner (4 December 2026).
+    let limit = if gpu.engine.coop_matmul_active() {
+        1e-2
+    } else {
+        1e-4
+    };
     assert!(
-        gap < 1e-4,
+        gap < limit,
         "mixed logits differ from the reference by {gap}"
     );
 }

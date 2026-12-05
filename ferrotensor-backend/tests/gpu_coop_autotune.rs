@@ -1,12 +1,13 @@
 //! The cooperative-matrix autotuner on a GPU: every trial run computes the
 //! product, and the tuner settles and saves its choice.
 //!
-//! This needs a GPU with f16 cooperative matrices and timestamp queries, and
+//! This needs a GPU with f16 cooperative matrices (on by default for Vulkan
+//! NVIDIA, else with `FERROTENSOR_EXPERIMENTAL=1`) and timestamp queries, and
 //! the tuner turned on at the start of the process; otherwise the test
 //! prints why it skipped and passes. Run it with:
 //!
 //! ```text
-//! FERROTENSOR_EXPERIMENTAL=1 FERROTENSOR_AUTOTUNE=1 FERROTENSOR_AUTOTUNE_CACHE=/tmp/autotune-test.txt \
+//! FERROTENSOR_AUTOTUNE=1 FERROTENSOR_AUTOTUNE_CACHE=/tmp/autotune-test.txt \
 //!   cargo test -p ferrotensor-backend --test gpu_coop_autotune -- --ignored --test-threads=1
 //! ```
 
@@ -93,7 +94,11 @@ fn trials_compute_the_product_and_the_tuner_settles() {
     }
     let report = engine.autotune_finish(&ctx).expect("the tuner is on");
     eprintln!("{report:?}");
-    assert_eq!(report.shapes_tuned + report.shapes_open, 1, "{report:?}");
+    assert_eq!(
+        report.shapes_tuned + report.shapes_settled_at_end + report.shapes_open,
+        1,
+        "{report:?}"
+    );
     assert_eq!(report.shapes_cached, 0, "{report:?}");
     assert!(report.seconds > 0.0, "{report:?}");
     assert!(!report.budget_exhausted, "{report:?}");

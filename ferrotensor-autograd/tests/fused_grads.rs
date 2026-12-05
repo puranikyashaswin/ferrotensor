@@ -1,6 +1,8 @@
 //! Gradients that matmuls add straight into a gradient slot, and the fused
-//! LoRA linear op: the same bits as the separate ops, and the values of a
-//! CPU reference.
+//! LoRA linear op: the same bits as the separate ops for the output and the
+//! gradients of `x` and `w`, the same values to 1e-5 for the adapter
+//! gradients (their row sums run in tiles), and the values of a CPU
+//! reference.
 //!
 //! These need a real GPU, so they are `#[ignore]`d by default. Run them with:
 //!
@@ -85,9 +87,14 @@ fn f64s(x: &[f32]) -> Vec<f64> {
 
 #[track_caller]
 fn assert_close(name: &str, got: &[f32], want: &[f64]) {
+    assert_close_within(name, got, want, 1e-4);
+}
+
+/// As [`assert_close`] with `t` as both the absolute and the relative tolerance.
+fn assert_close_within(name: &str, got: &[f32], want: &[f64], t: f64) {
     assert_eq!(got.len(), want.len(), "{name}: length");
     for (i, (g, w)) in got.iter().zip(want).enumerate() {
-        let tol = 1e-4 + 1e-4 * w.abs();
+        let tol = t + t * w.abs();
         assert!(
             (f64::from(*g) - w).abs() <= tol,
             "{name}[{i}]: got {g}, want {w}"
@@ -209,7 +216,7 @@ fn two_passes(
 
 #[test]
 #[ignore = "needs a GPU"]
-fn lora_matmul_matches_the_separate_ops_bit_for_bit_and_the_cpu() {
+fn lora_matmul_matches_the_separate_ops_and_the_cpu() {
     let (ctx, engine) = setup();
     // 16 / 12 is not a power of two, so its rounding shows; 2 and 1 are exact.
     for (half_w, train_w, scale) in [
@@ -225,7 +232,18 @@ fn lora_matmul_matches_the_separate_ops_bit_for_bit_and_the_cpu() {
         assert_eq!(bits(&fused_out), bits(&sep_out), "{label}: output");
         let names = layers.leaves().into_iter().map(|(name, _)| name);
         for (name, (f, s)) in names.zip(fused_grads.iter().zip(&sep_grads)) {
-            assert_eq!(bits(f), bits(s), "{label}: gradient of {name}");
+            if name.starts_with('a') || name.starts_with('b') {
+                // The adapter gradients sum the rows in tiles, so the last
+                // bits differ from the separate matmuls.
+                assert_close_within(
+                    &format!("{label}: gradient of {name}, fused against separate"),
+                    f,
+                    &f64s(s),
+                    1e-5,
+                );
+            } else {
+                assert_eq!(bits(f), bits(s), "{label}: gradient of {name}");
+            }
         }
 
         // CPU reference, f64: y = sum_i x w_i + s (x a_i) b_i, and with
@@ -279,11 +297,18 @@ fn lora_matmul_matches_the_separate_ops_bit_for_bit_and_the_cpu() {
         if train_w {
             want.extend(gw);
         }
-        assert_close(&format!("{label}: output"), &fused_out, &y);
+        // The cooperative matmul (on by default for Vulkan NVIDIA and Apple
+        // GPUs) stages `x` in f16 for the f16 weight, about 2^-11 relative.
+        let t = if half_w && engine.coop_matmul_active() {
+            5e-3
+        } else {
+            1e-4
+        };
+        assert_close_within(&format!("{label}: output"), &fused_out, &y, t);
         let names = layers.leaves().into_iter().map(|(name, _)| name);
         for ((name, got), (want_name, want)) in names.zip(&fused_grads).zip(&want) {
             assert_eq!(name, *want_name);
-            assert_close(&format!("{label}: gradient of {name}"), got, want);
+            assert_close_within(&format!("{label}: gradient of {name}"), got, want, t);
         }
     }
 }

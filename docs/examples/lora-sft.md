@@ -506,8 +506,9 @@ training normally (losses 1.4960 and 1.6540).
   fails its quality gate)
   ([details](../../ferrotensor-cli/README.md#frozen-base-weights-f16-f32-or-4-bit-experimental)).
 - `--batch-size 1` is the default. `--batch-size N` runs N sequences through
-  a Llama-style model in one pass, padded to the longest, with the same
-  result as one at a time; the logits and their gradient grow with N (about
+  a Llama-style model in one pass, padded to the longest (SFT batches are cut
+  from examples sorted by length, so that is little padding; `--no-length-buckets`
+  turns it off), with the same result as one at a time; the logits and their gradient grow with N (about
   50 MB each per SmolLM2 sequence of 256 tokens), so GPU memory grows with N.
 - The tested architecture is Llama-style. Qwen2 checkpoints, whose query,
   key and value projections have a bias, load; a tiny random

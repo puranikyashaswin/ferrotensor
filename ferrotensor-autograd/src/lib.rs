@@ -15,7 +15,7 @@
 
 use ferrotensor_backend::{
     AdamParams, AttentionOptions, ComputeEngine, DType, Epilogue, FlatLayout, LayerNormError,
-    RopeFreqs, UnifiedTensor, WgpuContext,
+    LoraGrad, RopeFreqs, UnifiedTensor, WgpuContext,
 };
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
@@ -184,6 +184,42 @@ impl Tensor {
         }
     }
 
+    /// This tensor as a graph edge that holds no values.
+    ///
+    /// The result shares this tensor's gradient slot, creator and
+    /// `requires_grad`, and reports its shape, but its buffer is one element:
+    /// a node that stores it keeps the graph walk and the gradient routing
+    /// without keeping the activation alive until backward. Only a node whose
+    /// backward never reads the input's values may store one. A leaf has no
+    /// activation to free (its owner holds it), so it is returned as it is.
+    /// It stays inside the crate because an op run on the result would read
+    /// past the one-element buffer.
+    pub(crate) fn without_values(&self) -> Tensor {
+        if self.creator.is_none() {
+            return self.clone();
+        }
+        let mut stub = UnifiedTensor::empty(&self.ctx, &[1]);
+        stub.shape.clone_from(&self.data.shape);
+        Tensor {
+            data: Arc::new(stub),
+            grad: self.grad.clone(),
+            ctx: self.ctx.clone(),
+            creator: self.creator.clone(),
+            requires_grad: self.requires_grad,
+        }
+    }
+
+    /// The input of a matmul against `weight`, as the node should store it:
+    /// backward reads the input only for the weight's gradient, so a frozen
+    /// weight (a leaf that needs no gradient) leaves it unread.
+    fn saved_for(&self, weight: &Tensor) -> Tensor {
+        if weight.creator.is_none() && !weight.requires_grad {
+            self.without_values()
+        } else {
+            self.clone()
+        }
+    }
+
     /// Backpropagate from this tensor (seeded with ones unless a gradient is
     /// already set) and accumulate gradients into the leaves of its graph.
     /// Gradients of intermediate tensors, this one included (when it requires
@@ -199,7 +235,7 @@ impl Tensor {
             sorted: &mut Vec<Tensor>,
             visited: &mut std::collections::HashSet<*const ()>,
         ) {
-            let ptr = Arc::as_ptr(&tensor.data) as *const ();
+            let ptr = Arc::as_ptr(&tensor.grad) as *const ();
             if visited.contains(&ptr) {
                 return;
             }
@@ -322,7 +358,7 @@ impl Tensor {
             sorted: &mut Vec<Tensor>,
             visited: &mut std::collections::HashSet<*const ()>,
         ) {
-            let ptr = Arc::as_ptr(&tensor.data) as *const ();
+            let ptr = Arc::as_ptr(&tensor.grad) as *const ();
             if visited.contains(&ptr) {
                 return;
             }
@@ -343,7 +379,8 @@ impl Tensor {
 
 /// Backward node of [`Tensor::matmul`].
 pub struct MatMulNode {
-    /// Left operand `[M, K]`.
+    /// Left operand `[M, K]`; holds no values when `b` is a frozen leaf,
+    /// whose backward does not read it.
     pub a: Tensor,
     /// Right operand `[K, N]`.
     pub b: Tensor,
@@ -392,6 +429,45 @@ impl AutogradNode for MatMulNode {
             });
         }
         true
+    }
+}
+
+/// Backward node of [`Tensor::matmul_bt`]: `y = a @ b^T`.
+pub struct MatMulBtNode {
+    /// Left operand `[M, K]`; holds no values when `b` is a frozen leaf.
+    pub a: Tensor,
+    /// Right operand `[N, K]`, used as its transpose.
+    pub b: Tensor,
+}
+impl AutogradNode for MatMulBtNode {
+    fn inputs(&self) -> Vec<Tensor> {
+        vec![self.a.clone(), self.b.clone()]
+    }
+    /// Gradients for each of [`inputs`](AutogradNode::inputs), in order.
+    fn backward(&self, grad: &UnifiedTensor, engine: &ComputeEngine) -> Vec<UnifiedTensor> {
+        // As in MatMulNode, an input that needs no gradient gets a
+        // placeholder that backward never reads.
+        let grad_a = if self.a.requires_grad {
+            // dA[M, K] = grad[M, N] @ b[N, K]: the plain layout, so b is
+            // read in the order it is stored.
+            let g = UnifiedTensor::empty(&self.a.ctx, &self.a.data.shape);
+            match self.b.data.dtype {
+                DType::FP16 => engine.matmul_f16b(&self.a.ctx, grad, &self.b.data, &g),
+                _ => engine.matmul(&self.a.ctx, grad, &self.b.data, &g),
+            }
+            g
+        } else {
+            UnifiedTensor::empty(&self.a.ctx, &[1])
+        };
+        let grad_b = if self.b.requires_grad {
+            // dB[N, K] = grad[M, N]^T @ a[M, K]
+            let g = UnifiedTensor::empty(&self.b.ctx, &self.b.data.shape);
+            engine.matmul_at(&self.a.ctx, grad, &self.a.data, &g);
+            g
+        } else {
+            UnifiedTensor::empty(&self.b.ctx, &[1])
+        };
+        vec![grad_a, grad_b]
     }
 }
 
@@ -471,6 +547,79 @@ impl LoraMatMulNode {
         engine.matmul_bt_into(&self.x.ctx, grad, &self.b.data, &g, ep);
         g
     }
+
+    /// Writes `grad_a = beta * grad_a + x^T g_xa` and `grad_b = beta * grad_b +
+    /// xa^T grad` with the token-tiled kernels of the grouped LoRA path: the
+    /// rows are summed in tiles by separate workgroups and the tile sums are
+    /// added in a fixed order, so the bits do not change from run to run.
+    /// Returns whether it ran; when it did not (an adapter that needs no
+    /// gradient, a tensor that is not f32, a device without the kernels)
+    /// nothing was written and the caller runs the separate matmuls.
+    fn tiled_grads(
+        &self,
+        engine: &ComputeEngine,
+        grad: &UnifiedTensor,
+        g_xa: &UnifiedTensor,
+        (grad_a, grad_b, beta): (&UnifiedTensor, &UnifiedTensor, f32),
+    ) -> bool {
+        if !(self.a.requires_grad && self.b.requires_grad)
+            || !engine.lora_group_reduces(self.xa.shape[1])
+        {
+            return false;
+        }
+        // `xa` already holds the scale, which `g_xa` has too: no scale here.
+        let proj = LoraGrad {
+            dy: grad,
+            grad_a,
+            grad_b,
+            scale: 1.0,
+        };
+        engine
+            .lora_grads_grouped(&self.x.ctx, [&self.x.data, &self.xa, g_xa], &[proj], beta)
+            .is_ok()
+    }
+
+    /// [`tiled_grads`](Self::tiled_grads) into the gradient slots of `a` and
+    /// `b`: in place when both slots hold a gradient nothing else shares,
+    /// else through fresh buffers that are added to what a slot held.
+    fn tiled_grads_into_slots(
+        &self,
+        engine: &ComputeEngine,
+        grad: &UnifiedTensor,
+        g_xa: &UnifiedTensor,
+    ) -> bool {
+        let ctx = &self.x.ctx;
+        let size = |t: &UnifiedTensor| t.shape.iter().product::<usize>();
+        let params = [&self.a, &self.b];
+        let in_place = params.iter().all(|p| {
+            p.grad
+                .borrow()
+                .as_ref()
+                .is_some_and(|g| g.is_unique() && size(g) == size(&p.data))
+        });
+        let targets = params.map(|p| match p.grad.borrow().as_ref() {
+            Some(g) if in_place => g.clone(),
+            _ => UnifiedTensor::empty(ctx, &p.data.shape),
+        });
+        let beta = if in_place { 1.0 } else { 0.0 };
+        if !self.tiled_grads(engine, grad, g_xa, (&targets[0], &targets[1], beta)) {
+            return false;
+        }
+        if !in_place {
+            for (p, target) in params.into_iter().zip(targets) {
+                let mut slot = p.grad.borrow_mut();
+                *slot = Some(match slot.take() {
+                    Some(existing) => {
+                        let sum = UnifiedTensor::empty(ctx, &p.data.shape);
+                        engine.add(ctx, &existing, &target, &sum);
+                        sum
+                    }
+                    None => target,
+                });
+            }
+        }
+        true
+    }
 }
 impl AutogradNode for LoraMatMulNode {
     fn inputs(&self) -> Vec<Tensor> {
@@ -491,12 +640,14 @@ impl AutogradNode for LoraMatMulNode {
         };
         let (grad_x, grad_w, grad_a, grad_b) =
             (slot(&self.x), slot(&self.w), slot(&self.a), slot(&self.b));
+        let mut tiled = false;
         if self.x.requires_grad || self.a.requires_grad {
             let g_xa = self.grad_xa(grad, engine);
             if self.x.requires_grad {
                 engine.matmul_bt_into(ctx, &g_xa, &self.a.data, &grad_x, Epilogue::STORE);
             }
-            if self.a.requires_grad {
+            tiled = self.tiled_grads(engine, grad, &g_xa, (&grad_a, &grad_b, 0.0));
+            if self.a.requires_grad && !tiled {
                 engine.matmul_at_into(ctx, &self.x.data, &g_xa, &grad_a, Epilogue::STORE);
             }
         }
@@ -506,7 +657,7 @@ impl AutogradNode for LoraMatMulNode {
         if self.w.requires_grad {
             engine.matmul_at_into(ctx, &self.x.data, grad, &grad_w, Epilogue::STORE);
         }
-        if self.b.requires_grad {
+        if self.b.requires_grad && !tiled {
             engine.matmul_at_into(ctx, &self.xa, grad, &grad_b, Epilogue::STORE);
         }
         vec![grad_x, grad_w, grad_a, grad_b]
@@ -516,11 +667,7 @@ impl AutogradNode for LoraMatMulNode {
     /// gradient before the base weight's, so every sum keeps its bits.
     fn backward_accumulate(&self, grad: &UnifiedTensor, engine: &ComputeEngine) -> bool {
         let ctx = &self.x.ctx;
-        if self.b.requires_grad {
-            self.b.accumulate_grad_with(engine, |out, ep| {
-                engine.matmul_at_into(ctx, &self.xa, grad, out, ep);
-            });
-        }
+        let mut tiled = false;
         if self.x.requires_grad || self.a.requires_grad {
             let g_xa = self.grad_xa(grad, engine);
             if self.x.requires_grad {
@@ -528,11 +675,17 @@ impl AutogradNode for LoraMatMulNode {
                     engine.matmul_bt_into(ctx, &g_xa, &self.a.data, out, ep);
                 });
             }
-            if self.a.requires_grad {
+            tiled = self.tiled_grads_into_slots(engine, grad, &g_xa);
+            if self.a.requires_grad && !tiled {
                 self.a.accumulate_grad_with(engine, |out, ep| {
                     engine.matmul_at_into(ctx, &self.x.data, &g_xa, out, ep);
                 });
             }
+        }
+        if self.b.requires_grad && !tiled {
+            self.b.accumulate_grad_with(engine, |out, ep| {
+                engine.matmul_at_into(ctx, &self.xa, grad, out, ep);
+            });
         }
         if self.x.requires_grad {
             self.x.accumulate_grad_with(engine, |out, ep| {
@@ -550,9 +703,9 @@ impl AutogradNode for LoraMatMulNode {
 
 /// Backward node of [`Tensor::add`].
 pub struct AddNode {
-    /// Left operand.
+    /// Left operand; holds no values, as backward only reads the gradient.
     pub a: Tensor,
-    /// Right operand.
+    /// Right operand; holds no values.
     pub b: Tensor,
 }
 impl AutogradNode for AddNode {
@@ -1074,6 +1227,28 @@ impl AutogradNode for GpuEmbeddingNode {
     }
 }
 
+/// Backward node of [`Tensor::scatter_rows`].
+pub struct ScatterRowsNode {
+    /// Input `[rows.len(), hidden]`.
+    pub input: Tensor,
+    /// The output row of each input row, in order.
+    pub rows: Vec<u32>,
+}
+impl AutogradNode for ScatterRowsNode {
+    fn inputs(&self) -> Vec<Tensor> {
+        vec![self.input.clone()]
+    }
+    /// Gradients for each of [`inputs`](AutogradNode::inputs), in order.
+    fn backward(&self, grad: &UnifiedTensor, engine: &ComputeEngine) -> Vec<UnifiedTensor> {
+        let ctx = &self.input.ctx;
+        let id_bytes: Vec<u8> = self.rows.iter().flat_map(|id| id.to_le_bytes()).collect();
+        let id_buf = UnifiedTensor::from_bytes(ctx, &id_bytes, &[self.rows.len()]);
+        let input_grad = UnifiedTensor::empty(ctx, &self.input.data.shape);
+        engine.embedding_gather(ctx, grad, &id_buf, &input_grad);
+        vec![input_grad]
+    }
+}
+
 /// Backward node of [`Tensor::mse_loss`].
 pub struct MSELossNode {
     /// Predictions.
@@ -1379,7 +1554,7 @@ impl Tensor {
     pub fn reshape(input: &Tensor, new_shape: &[usize]) -> Tensor {
         let out_data = input.data.reshaped(new_shape);
         let node = Arc::new(ReshapeNode {
-            input: input.clone(),
+            input: input.without_values(),
             original_shape: input.data.shape.clone(),
         });
         Tensor::with_creator(input.ctx.clone(), out_data, node)
@@ -1454,7 +1629,46 @@ impl Tensor {
             DType::FP32 => engine.matmul(&a.ctx, &a.data, &b.data, &out_data),
         }
         let node = Arc::new(MatMulNode {
-            a: a.clone(),
+            a: a.saved_for(b),
+            b: b.clone(),
+        });
+        Tensor::with_creator(a.ctx.clone(), out_data, node)
+    }
+    /// Matrix product of `[M, K]` and the transpose of `[N, K]`: `[M, N]`,
+    /// with `b` read in the order it is stored.
+    ///
+    /// A tied `lm_head` uses this to read the embedding table `[vocab,
+    /// hidden]` directly, so the model keeps one copy of it. An f16 `b` is
+    /// widened inside the kernel and must not require a gradient; the
+    /// products and sums are f32. The input gradient is `grad @ b` and, for
+    /// an f32 `b` that requires one, the weight gradient is `grad^T @ a`.
+    ///
+    /// # Panics
+    ///
+    /// If `b` is f16 and requires a gradient, or is 4-bit or 8-bit: the
+    /// transposed read exists for f32 and f16 only.
+    #[expect(
+        clippy::panic,
+        reason = "documented precondition of an op that returns Tensor"
+    )]
+    pub fn matmul_bt(a: &Tensor, b: &Tensor, engine: &ComputeEngine) -> Tensor {
+        let out_shape = vec![a.data.shape[0], b.data.shape[0]];
+        let out_data = UnifiedTensor::empty(&a.ctx, &out_shape);
+        match b.data.dtype {
+            DType::FP16 => {
+                assert!(
+                    !b.requires_grad,
+                    "matmul_bt: an f16 right operand must not require a gradient"
+                );
+                engine.matmul_bt_f16b(&a.ctx, &a.data, &b.data, &out_data);
+            }
+            DType::FP32 => engine.matmul_bt(&a.ctx, &a.data, &b.data, &out_data),
+            DType::Q4 | DType::Q8 => {
+                panic!("matmul_bt: a 4-bit or 8-bit right operand is not supported")
+            }
+        }
+        let node = Arc::new(MatMulBtNode {
+            a: a.saved_for(b),
             b: b.clone(),
         });
         Tensor::with_creator(a.ctx.clone(), out_data, node)
@@ -1484,7 +1698,7 @@ impl Tensor {
         let out_data = UnifiedTensor::empty(&a.ctx, &out_shape);
         engine.matmul_f16b(&a.ctx, &a.data, half, &out_data);
         let node = Arc::new(MatMulHalfNode {
-            x: a.clone(),
+            x: a.saved_for(w),
             w: w.clone(),
             half: half.clone(),
         });
@@ -1497,7 +1711,11 @@ impl Tensor {
     /// The values are those of [`matmul`](Self::matmul), [`scale`](Self::scale)
     /// and [`add`](Self::add) applied in that order: the scale is applied to
     /// the rounded `x @ a`, and the adapter's product is added to the rounded
-    /// base product. Backward adds into the gradients in the same order.
+    /// base product. Backward adds into the gradients in the same order. The
+    /// gradients of `a` and `b` are sums over the rows that run in tiles with
+    /// the tile sums added in a fixed order (the grouped LoRA kernels): the
+    /// same bits on every run, and equal to the separate matmuls up to the
+    /// rounding of the sum.
     pub fn lora_matmul(
         x: &Tensor,
         w: &Tensor,
@@ -1527,8 +1745,8 @@ impl Tensor {
         let out_data = UnifiedTensor::empty(&a.ctx, &a.data.shape);
         engine.add(&a.ctx, &a.data, &b.data, &out_data);
         let node = Arc::new(AddNode {
-            a: a.clone(),
-            b: b.clone(),
+            a: a.without_values(),
+            b: b.without_values(),
         });
         Tensor::with_creator(a.ctx.clone(), out_data, node)
     }
@@ -1548,7 +1766,7 @@ impl Tensor {
         engine.copy_tensor(&input.ctx, &input.data, &out_data, 0);
         engine.gradient_scale(&input.ctx, &out_data, factor);
         let node = Arc::new(ScaleNode {
-            input: input.clone(),
+            input: input.without_values(),
             factor,
         });
         Tensor::with_creator(input.ctx.clone(), out_data, node)
@@ -1558,8 +1776,8 @@ impl Tensor {
         let out_data = UnifiedTensor::empty(&a.ctx, &a.data.shape);
         engine.sub(&a.ctx, &a.data, &b.data, &out_data);
         let node = Arc::new(SubNode {
-            a: a.clone(),
-            b: b.clone(),
+            a: a.without_values(),
+            b: b.without_values(),
         });
         Tensor::with_creator(a.ctx.clone(), out_data, node)
     }
@@ -1670,7 +1888,7 @@ impl Tensor {
         let io = (input.data.as_ref(), &out_data);
         engine.rope_freqs_to(&input.ctx, io, head_dim, pos, (theta, inv_freq));
         let node = Arc::new(RoPENode {
-            input: input.clone(),
+            input: input.without_values(),
             head_dim,
             pos,
             theta,
@@ -1814,6 +2032,38 @@ impl Tensor {
         let node = Arc::new(GpuEmbeddingNode {
             table: table.clone(),
             ids: rows.to_vec(),
+        });
+        Some(Tensor::with_creator(ctx.clone(), out_data, node))
+    }
+
+    /// `input` (`[rows.len(), hidden]`) written to the rows `rows` of a
+    /// `[total, hidden]` tensor whose other rows are zero, on the GPU: the
+    /// inverse of [`gather_rows`](Self::gather_rows) for distinct indices
+    /// below `total`. Input rows sent to the same index add up, and an index
+    /// past the end drops its row. The gradient of an input row is the
+    /// gradient of the row it went to. `None` for an input that is not `f32`
+    /// or not `[rows.len(), hidden]`, or an empty `rows`.
+    pub fn scatter_rows(
+        input: &Tensor,
+        rows: &[u32],
+        total: usize,
+        engine: &ComputeEngine,
+    ) -> Option<Tensor> {
+        let [n, hidden] = input.data.shape[..] else {
+            return None;
+        };
+        if input.data.dtype != DType::FP32 || rows.is_empty() || n != rows.len() || hidden == 0 {
+            return None;
+        }
+        let ctx = &input.ctx;
+        let (index, slots) = ComputeEngine::embedding_scatter_index(rows, total);
+        let index_bytes: Vec<u8> = index.iter().flat_map(|i| i.to_le_bytes()).collect();
+        let index_buf = UnifiedTensor::from_bytes(ctx, &index_bytes, &[index.len()]);
+        let out_data = UnifiedTensor::empty(ctx, &[total, hidden]);
+        engine.embedding_scatter(ctx, &input.data, &index_buf, slots, &out_data);
+        let node = Arc::new(ScatterRowsNode {
+            input: input.clone(),
+            rows: rows.to_vec(),
         });
         Some(Tensor::with_creator(ctx.clone(), out_data, node))
     }

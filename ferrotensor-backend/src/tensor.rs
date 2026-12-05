@@ -14,8 +14,9 @@ use std::time::Instant;
 use wgpu::{util::DeviceExt, Buffer};
 
 /// Why a readback ([`UnifiedTensor::to_vec`], [`UnifiedTensor::read_many`])
-/// returned no values: wgpu could not map the staging buffer, which happens
-/// when the GPU device was lost.
+/// or another wait for the GPU returned no result: wgpu could not map the
+/// staging buffer, which happens when the GPU device was lost, or the GPU did
+/// not finish within the wait limit.
 #[derive(Debug, Clone)]
 #[non_exhaustive]
 pub enum ReadbackError {
@@ -23,6 +24,14 @@ pub enum ReadbackError {
     Map(wgpu::BufferAsyncError),
     /// The mapped range of the staging buffer could not be read.
     Range(wgpu::MapRangeError),
+    /// The GPU had not finished the work after `waited`, the limit set by
+    /// [`GPU_TIMEOUT_ENV`](crate::GPU_TIMEOUT_ENV). Its driver may be stuck.
+    Stalled {
+        /// How long the wait lasted.
+        waited: std::time::Duration,
+    },
+    /// Polling the device failed.
+    Poll(Arc<wgpu::PollError>),
 }
 
 impl fmt::Display for ReadbackError {
@@ -30,6 +39,14 @@ impl fmt::Display for ReadbackError {
         match self {
             Self::Map(e) => write!(f, "GPU readback failed to map its staging buffer: {e}"),
             Self::Range(e) => write!(f, "GPU readback failed to read its staging buffer: {e}"),
+            Self::Stalled { waited } => write!(
+                f,
+                "the GPU did not finish its work within {waited:?}; the driver may be stuck. \
+                 Check it (nvidia-smi, dmesg), or raise the limit with {} \
+                 (seconds; 0 waits without a limit)",
+                crate::GPU_TIMEOUT_ENV
+            ),
+            Self::Poll(e) => write!(f, "polling the GPU device failed: {e}"),
         }
     }
 }
@@ -39,6 +56,8 @@ impl std::error::Error for ReadbackError {
         match self {
             Self::Map(e) => Some(e),
             Self::Range(e) => Some(e),
+            Self::Stalled { .. } => None,
+            Self::Poll(e) => Some(e.as_ref()),
         }
     }
 }
@@ -347,6 +366,49 @@ impl UnifiedTensor {
         Self::from_bytes_with_dtype(context, &bytes, shape, DType::FP16)
     }
 
+    /// Uploads little-endian f16 bytes as they are, as an [`DType::FP16`]
+    /// tensor of `shape`: the buffer [`from_f32_as_f16`](Self::from_f32_as_f16)
+    /// makes for the same values, without the widening or the rounding. The
+    /// bytes are copied once, to the GPU buffer, and padded to whole 32-bit
+    /// words only when their count is not a multiple of 4.
+    ///
+    /// # Errors
+    ///
+    /// If `bytes` does not hold exactly two bytes for each element of
+    /// `shape`; nothing is uploaded then.
+    pub fn from_f16_bytes(
+        context: &WgpuContext,
+        bytes: &[u8],
+        shape: &[usize],
+    ) -> Result<Self, String> {
+        let expected = shape
+            .iter()
+            .try_fold(2usize, |n, d| n.checked_mul(*d))
+            .ok_or_else(|| format!("shape {shape:?} is too large"))?;
+        if bytes.len() != expected {
+            return Err(format!(
+                "{} bytes of f16 do not fill the shape {shape:?}, which needs {expected}",
+                bytes.len()
+            ));
+        }
+        if bytes.len().is_multiple_of(4) && !bytes.is_empty() {
+            return Ok(Self::from_bytes_with_dtype(
+                context,
+                bytes,
+                shape,
+                DType::FP16,
+            ));
+        }
+        let mut padded = bytes.to_vec();
+        padded.resize(padded.len().next_multiple_of(4).max(4), 0);
+        Ok(Self::from_bytes_with_dtype(
+            context,
+            &padded,
+            shape,
+            DType::FP16,
+        ))
+    }
+
     /// Quantises row-major `data` of 2-D `shape` `[k, n]` to the 4-bit
     /// format of [`crate::q4`] as a [`DType::Q4`] tensor of logical shape
     /// `shape`, `group` weights per scale (4 + 32 / `group` bits per weight,
@@ -399,6 +461,61 @@ impl UnifiedTensor {
             context,
             bytemuck::cast_slice(&words),
             shape,
+            DType::Q8,
+        ))
+    }
+
+    /// Quantises the PyTorch `[out, in]` weight `data`, row-major as `rows`
+    /// x `cols`, to the 4-bit format of [`crate::q4`] as a [`DType::Q4`]
+    /// tensor of logical shape `[cols, rows]`: the tensor
+    /// [`from_f32_as_q4`](Self::from_f32_as_q4) builds from the transpose of
+    /// `data`, without making that transpose (see
+    /// [`q4::quantize_rows`](crate::q4::quantize_rows)).
+    ///
+    /// # Errors
+    ///
+    /// As for [`from_f32_as_q4`](Self::from_f32_as_q4).
+    pub fn from_f32_transposed_as_q4(
+        context: &WgpuContext,
+        data: &[f32],
+        rows: usize,
+        cols: usize,
+        group: Q4Group,
+    ) -> Result<Self, Q4Error> {
+        let words = crate::q4::quantize_rows(data, rows, cols, group)?;
+        let tensor = Self::from_bytes_with_dtype(
+            context,
+            bytemuck::cast_slice(&words),
+            &[cols, rows],
+            DType::Q4,
+        );
+        Ok(Self {
+            q4_group: Some(group),
+            ..tensor
+        })
+    }
+
+    /// Quantises the PyTorch `[out, in]` weight `data`, row-major as `rows`
+    /// x `cols`, to the 8-bit format of [`crate::q8`] as a [`DType::Q8`]
+    /// tensor of logical shape `[cols, rows]`: the tensor
+    /// [`from_f32_as_q8`](Self::from_f32_as_q8) builds from the transpose of
+    /// `data`, without making that transpose (see
+    /// [`q8::quantize_rows`](crate::q8::quantize_rows)).
+    ///
+    /// # Errors
+    ///
+    /// As for [`from_f32_as_q8`](Self::from_f32_as_q8).
+    pub fn from_f32_transposed_as_q8(
+        context: &WgpuContext,
+        data: &[f32],
+        rows: usize,
+        cols: usize,
+    ) -> Result<Self, Q8Error> {
+        let words = crate::q8::quantize_rows(data, rows, cols)?;
+        Ok(Self::from_bytes_with_dtype(
+            context,
+            bytemuck::cast_slice(&words),
+            &[cols, rows],
             DType::Q8,
         ))
     }
@@ -592,8 +709,9 @@ impl UnifiedTensor {
     ///
     /// # Panics
     /// If `data.len() != rows * cols`, or if `dtype` is [`DType::Q4`] or
-    /// [`DType::Q8`] (build those with [`from_f32_as_q4`](Self::from_f32_as_q4)
-    /// and [`from_f32_as_q8`](Self::from_f32_as_q8)).
+    /// [`DType::Q8`] (build those with
+    /// [`from_f32_transposed_as_q4`](Self::from_f32_transposed_as_q4) and
+    /// [`from_f32_transposed_as_q8`](Self::from_f32_transposed_as_q8)).
     pub fn from_f32_transposed(
         context: &WgpuContext,
         data: &[f32],
@@ -609,7 +727,7 @@ impl UnifiedTensor {
         );
         assert!(
             dtype != DType::Q4 && dtype != DType::Q8,
-            "from_f32_transposed: DType::Q4 and DType::Q8 are not supported; use UnifiedTensor::from_f32_as_q4 or from_f32_as_q8"
+            "from_f32_transposed: DType::Q4 and DType::Q8 are not supported; use UnifiedTensor::from_f32_transposed_as_q4 or from_f32_transposed_as_q8"
         );
         let len = upload_len(data.len(), dtype);
         Self::from_fill(context, len, &[cols, rows], dtype, |out| {
@@ -674,42 +792,62 @@ fn upload_len(n: usize, dtype: DType) -> usize {
     }
 }
 
-/// Writes the `[cols, rows]` transpose of the row-major `[rows, cols]`
-/// matrix `src` into `out` as `dtype` values: f32 in native byte order (as
-/// `bytemuck` casts them for [`UnifiedTensor::new`]) or little-endian f16
-/// rounded by `half::f16::from_f32` (as in
-/// [`UnifiedTensor::from_f32_as_f16`]). Bytes past the values are left as
-/// they are. `out` is filled front to back.
-#[expect(
-    clippy::expect_used,
-    reason = "out holds one slot per value, see the length contract above"
-)]
+/// Source columns (rows of the transpose) in one piece of
+/// [`write_transposed`] work, and source rows in one of its tiles.
+const TRANSPOSE_TILE: usize = 64;
+
+/// Writes the `[cols, rows]` transpose of the row-major `[rows, cols]` matrix `src` into `out` as `dtype` values.
+// f32 goes in native byte order (as `bytemuck` casts them for `UnifiedTensor::new`) and f16 in
+// little-endian order, rounded as `half::f16::from_f32` rounds (as in
+// `UnifiedTensor::from_f32_as_f16`); bytes past the values are left as they are. Bands of
+// `TRANSPOSE_TILE` rows of the transpose go to the cores, and each band is filled in tiles of that
+// many source rows, so the strided reads down each source column stay in the cache instead of
+// walking whole columns one value at a time.
 fn write_transposed(src: &[f32], rows: usize, cols: usize, dtype: DType, out: &mut [u8]) {
-    debug_assert_eq!(src.len(), rows * cols);
-    debug_assert!(out.len() >= src.len() * dtype.size_bytes());
-    match dtype {
-        DType::FP32 => {
-            let mut chunks = out.as_chunks_mut::<4>().0.iter_mut();
-            for col in 0..cols {
-                for row in 0..rows {
-                    *chunks.next().expect("output holds every value") =
-                        src[row * cols + col].to_ne_bytes();
-                }
-            }
-        }
-        DType::FP16 => {
-            let mut chunks = out.as_chunks_mut::<2>().0.iter_mut();
-            for col in 0..cols {
-                for row in 0..rows {
-                    *chunks.next().expect("output holds every value") =
-                        half::f16::from_f32(src[row * cols + col]).to_le_bytes();
-                }
-            }
-        }
+    use half::slice::HalfFloatSliceExt;
+    let size = match dtype {
+        DType::FP32 => 4,
+        DType::FP16 => 2,
         DType::Q4 | DType::Q8 => {
             unreachable!("from_f32_transposed rejects the quantised types")
         }
+    };
+    debug_assert_eq!(src.len(), rows * cols);
+    debug_assert!(out.len() >= src.len() * size);
+    if src.is_empty() {
+        return;
     }
+    let bands: Vec<(usize, &mut [u8])> = out[..src.len() * size]
+        .chunks_mut(TRANSPOSE_TILE * rows * size)
+        .enumerate()
+        .collect();
+    crate::par::map(bands, |(band, bytes)| {
+        let first = band * TRANSPOSE_TILE;
+        let mut out_rows: Vec<&mut [u8]> = bytes.chunks_mut(rows * size).collect();
+        let mut values = [0f32; TRANSPOSE_TILE];
+        let mut halves = [half::f16::ZERO; TRANSPOSE_TILE];
+        for start in (0..rows).step_by(TRANSPOSE_TILE) {
+            let end = (start + TRANSPOSE_TILE).min(rows);
+            let values = &mut values[..end - start];
+            for (c, out_row) in out_rows.iter_mut().enumerate() {
+                for (v, row) in values.iter_mut().zip(start..end) {
+                    *v = src[row * cols + first + c];
+                }
+                let dst = &mut out_row[start * size..end * size];
+                if dtype == DType::FP32 {
+                    for (d, v) in dst.as_chunks_mut::<4>().0.iter_mut().zip(values.iter()) {
+                        *d = v.to_ne_bytes();
+                    }
+                } else {
+                    let halves = &mut halves[..values.len()];
+                    halves.convert_from_f32_slice(values);
+                    for (d, h) in dst.as_chunks_mut::<2>().0.iter_mut().zip(halves.iter()) {
+                        *d = h.to_le_bytes();
+                    }
+                }
+            }
+        }
+    });
 }
 
 /// The first `len` half-precision values packed two to a word in `words`
@@ -733,13 +871,14 @@ fn widen_f16_words(words: &[f32], len: usize) -> Vec<f32> {
 /// polling the device until wgpu reports the mapping.
 ///
 /// # Errors
-/// [`ReadbackError`] when the mapping or the mapped range fails.
+/// [`ReadbackError`] when the mapping or the mapped range fails, or the GPU
+/// does not finish within the wait limit.
 fn map_for_read(
     context: &WgpuContext,
     slice: &wgpu::BufferSlice<'_>,
 ) -> Result<wgpu::BufferView, ReadbackError> {
     let state = request_map(slice);
-    context.poll_until(|| state.load(Ordering::Acquire) != 0);
+    context.poll_until(|| state.load(Ordering::Acquire) != 0)?;
     if state.load(Ordering::Acquire) == MAP_FAILED {
         return Err(ReadbackError::Map(wgpu::BufferAsyncError));
     }
@@ -792,7 +931,7 @@ impl PendingReadback {
         // Not `poll_until`: work recorded after the copy may still be
         // running, and `poll_until` would mark it finished for the memory
         // tracker and let the pool free buffers it still reads.
-        context.poll_until_done(|| self.state.load(Ordering::Acquire) != 0);
+        context.poll_until_done(|| self.state.load(Ordering::Acquire) != 0)?;
         if self.state.load(Ordering::Acquire) == MAP_FAILED {
             return Err(ReadbackError::Map(wgpu::BufferAsyncError));
         }
@@ -967,6 +1106,12 @@ mod tests {
             (5, 5),
             (17, 33),
             (64, 48),
+            // Several bands and tiles, with a part-filled last one of each.
+            (65, 129),
+            (129, 65),
+            (1, 200),
+            (200, 1),
+            (150, 257),
         ] {
             let src = pseudo_random_bits(rows * cols, (rows * 131 + cols) as u64);
             assert_same(&src, rows, cols);

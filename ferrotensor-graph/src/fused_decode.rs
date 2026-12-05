@@ -23,7 +23,7 @@
 
 use crate::fused::{placeholder, with_weight};
 use crate::{Attention, Linear, MLP};
-use ferrotensor_autograd::Tensor;
+use ferrotensor_autograd::{adapters_enabled, Tensor};
 use ferrotensor_backend::{ComputeEngine, DType, QkvSplit, UnifiedTensor, WgpuContext};
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
@@ -362,9 +362,12 @@ impl DecodeGroup {
     }
 
     /// `x @ weight` (`[rows, in]` to `[rows, total]`), with the adapter when
-    /// the group has one. The bias is not added here.
+    /// the group has one and adapters are on (inside
+    /// [`without_adapters`](ferrotensor_autograd::without_adapters) the group
+    /// is its base weights alone, as an unfused layer is). The bias is not
+    /// added here.
     fn project(&self, engine: &ComputeEngine, x: &Tensor) -> Tensor {
-        match &self.lora {
+        match self.lora.as_ref().filter(|_| adapters_enabled()) {
             Some(l) => Tensor::lora_matmul(x, &self.weight, (&l.a, &l.b), l.scale, engine),
             None => Tensor::matmul(x, &self.weight, engine),
         }

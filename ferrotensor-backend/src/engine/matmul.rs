@@ -2,7 +2,7 @@
 
 use super::skinny::SkinnyTile;
 use super::small_m::{self, SmallMLaunch, SmallMTile};
-use super::{decode_matvec, decode_matvec_wide};
+use super::{decode_matvec, decode_matvec_nk, decode_matvec_wide};
 use super::{grid, uniform, ComputeEngine, Kernel};
 use crate::kernel_timing::KernelLabel;
 use crate::{DType, UnifiedTensor, WgpuContext};
@@ -112,7 +112,8 @@ pub enum MatmulPath {
     /// columns, so a row of the weight is read in segments of `2 * cols`
     /// bytes of f16, and a thread loads `rows` rows before it uses them. It
     /// reduces in workgroup memory, so it has no subgroup variant. `Auto`
-    /// takes it only with `FERROTENSOR_DECODE_MATVEC=wide`, see
+    /// takes it by default for the products the wide heuristic accepts, and
+    /// `FERROTENSOR_DECODE_MATVEC=single` turns that off, see
     /// [`ComputeEngine::matmul`].
     DecodeMatvecWide {
         /// Output columns of a workgroup: 16, 32 or 64.
@@ -122,9 +123,26 @@ pub enum MatmulPath {
     },
     /// A decode matvec for a weight stored `[N, K]` (pass `transposed_b`),
     /// the layout of a checkpoint, where an output column is one contiguous
-    /// row of `K` values. Only this forced path runs it, to measure the
-    /// layout against the `[K, N]` kernels; `K` must be a multiple of 8.
+    /// row of `K` values; `K` must be a multiple of 8. `Auto` takes it for one
+    /// row against such an f32 or f16 weight (see [`decode_matvec_nk::routes`]).
     DecodeMatvecNk,
+    /// The multi-row matvec, for 2 to 16 rows against a plainly stored f32 or
+    /// f16 weight with a multiple of 8 columns and a K that is a multiple of
+    /// 4, or against an 8-bit weight (K a multiple of 4): the weight is read
+    /// once and every row of `a` is accumulated against it. `Auto` takes it
+    /// for 2 to 15 rows only when `FERROTENSOR_MULTIROW=on` was set at engine
+    /// creation (it is off by default), see [`ComputeEngine::matmul`]; [`Previous`](Self::Previous)
+    /// is the kernel it replaces.
+    MultiRow {
+        /// Output columns of a workgroup for an f32 or f16 weight: 16, 32 or
+        /// 64, or `None` for the router's choice. `None` for an 8-bit
+        /// weight, which has one tile.
+        cols: Option<u32>,
+        /// Rows of the weight a thread loads per step for an f32 or f16
+        /// weight: 4 or 8, or `None` for the router's choice. `None` for an
+        /// 8-bit weight.
+        rows: Option<u32>,
+    },
 }
 
 /// The operand the thin kernel reads as its thin side `t`.
@@ -152,6 +170,28 @@ fn thin_side(dtype: DType, m: u32, n: u32) -> Option<Thin> {
     };
     // The grid's y dimension counts 32-column blocks.
     (rows <= THIN_MAX_ROWS && cols.div_ceil(32) <= 65_535).then_some(thin)
+}
+
+/// The thin operand the thin kernel runs for this product, if any: that of
+/// [`thin_side`], except that `a^T @ b` goes to the tile kernel when
+/// `transposed_a_skips_thin` is set (the engine sets it on Metal).
+fn thin_route(
+    layout: Layout,
+    dtype: DType,
+    (m, n): (u32, u32),
+    transposed_a_skips_thin: bool,
+) -> Option<Thin> {
+    if transposed_a_skips_thin && matches!(layout, Layout::TransposedA) {
+        return None;
+    }
+    thin_side(dtype, m, n)
+}
+
+/// Whether the router may send this product to the small-M kernel: that of
+/// [`small_m::routes`], except never when `skips` is set (the engine sets it
+/// on Metal).
+fn small_m_shape_routes(dtype: DType, dims: (u32, u32, u32), skips: bool) -> bool {
+    !skips && small_m::routes(dtype, dims)
 }
 
 /// The thin kernel's first two param rows, `[rows, K, cols, mode]` then the
@@ -492,6 +532,13 @@ impl ComputeEngine {
                 }
                 Ok(None)
             }
+            MatmulPath::MultiRow { cols, rows } => {
+                let tile = self.forced_multirow(transposed_b, (m, k, n), b.dtype, (cols, rows))?;
+                if !self.matvec_multirow(ctx, (m, k, n), [a, b, out], tile, ep) {
+                    return Err("matmul_with_path: this device refused the multi-row matvec".into());
+                }
+                Ok(None)
+            }
             MatmulPath::DecodeMatvecNk => {
                 if m != 1 || !transposed_b {
                     return Err(format!(
@@ -556,12 +603,18 @@ impl ComputeEngine {
     /// that suits the shape and `b`'s storage, trying in order: the
     /// cooperative-matrix kernel for f16 weights when it is turned on, the
     /// skinny kernel for f32 products with at most 64 columns, the decode
-    /// matvec for one row against a plainly stored weight that
+    /// `[N, K]` decode matvec for one row against a transposed f32 or f16
+    /// weight ([`decode_matvec_nk::routes`]), the decode matvec for one row
+    /// against a plainly stored weight that
     /// [`decode_matvec::routes`] takes (the wide tile of
-    /// [`decode_matvec_wide::auto_tile`] when `FERROTENSOR_DECODE_MATVEC=wide`
-    /// was set at engine creation and the grid is large enough, else always
-    /// the single pass; see [`decode_matvec::auto_split`]), the small-M kernel when
-    /// [`small_m::routes`] takes the shape and a tile fits the device, else
+    /// [`decode_matvec_wide::auto_tile`] when the grid is large enough, which
+    /// is the default, else the single pass, and always the single pass when
+    /// `FERROTENSOR_DECODE_MATVEC=single` was set at engine creation; see
+    /// [`decode_matvec::auto_split`]), the multi-row matvec for 2 to 15 rows
+    /// against such a weight when `FERROTENSOR_MULTIROW` is `on` (off by
+    /// default; see `multirow::routes`), the small-M kernel when
+    /// [`small_m::routes`] takes the shape, a tile fits the device and the
+    /// device does not skip that kernel (Metal), else
     /// [`matmul_previous`](Self::matmul_previous). Returns the small-M tile
     /// and split when that kernel ran.
     fn matmul_run(
@@ -578,8 +631,7 @@ impl ComputeEngine {
                 "a Q8 weight is read as `a @ b` or `a @ b^T` only"
             );
             let transposed_b = matches!(layout, Layout::TransposedB);
-            self.matmul_q8(ctx, transposed_b, (m, k, n), [a, b, out], ep);
-            return None;
+            return self.matmul_q8(ctx, transposed_b, (m, k, n), [a, b, out], ep);
         }
         let coop_layout = match layout {
             Layout::Plain => Some(false),
@@ -596,6 +648,14 @@ impl ComputeEngine {
             return None;
         }
         if m == 1
+            && matches!(layout, Layout::TransposedB)
+            && decode_matvec_nk::routes(b.dtype, (k, n))
+            && self.decode_matvec_nk_fits()
+            && self.matvec_decode_nk(ctx, (k, n), [a, b, out], ep)
+        {
+            return None;
+        }
+        if m == 1
             && matches!(layout, Layout::Plain)
             && decode_matvec::routes(b.dtype, (k, n))
             && self.matvec_decode_wide_routed(ctx, (k, n), [a, b, out], ep)
@@ -609,6 +669,11 @@ impl ComputeEngine {
         {
             let subgroup = self.decode_matvec_subgroup_size();
             self.matvec_decode_routed(ctx, (k, n), [a, b, out], subgroup, ep);
+            return None;
+        }
+        if matches!(layout, Layout::Plain)
+            && self.matvec_multirow_routed(ctx, (m, k, n), [a, b, out], ep)
+        {
             return None;
         }
         if let Some((transposed_b, tile)) = self.small_m_route(layout, b.dtype, (m, k, n)) {
@@ -660,7 +725,7 @@ impl ComputeEngine {
             Layout::TransposedB => true,
             Layout::TransposedA => return None,
         };
-        if !small_m::routes(dtype, (m, k, n)) {
+        if !small_m_shape_routes(dtype, (m, k, n), self.small_m_skips) {
             return None;
         }
         let tile = self
@@ -671,7 +736,7 @@ impl ComputeEngine {
 
     /// Runs `out[M, N] = alpha * op(a) @ op(b) + beta * out` with the kernels
     /// from before the small-M kernel: the matrix-vector kernel for one row
-    /// stored plainly, the thin kernel when [`thin_side`] finds a thin
+    /// stored plainly, the thin kernel when [`thin_route`] finds a thin
     /// operand, else the 64x64-tile kernel.
     fn matmul_previous(
         &self,
@@ -690,7 +755,7 @@ impl ComputeEngine {
             self.matvec(ctx, (k, n), [a, b, out], ep);
             return;
         }
-        if let Some(thin) = thin_side(b.dtype, m, n) {
+        if let Some(thin) = thin_route(layout, b.dtype, (m, n), self.transposed_a_skips_thin) {
             let kernel = match b.dtype {
                 DType::FP16 => &self.matmul_thin_h,
                 _ => &self.matmul_thin,
@@ -823,7 +888,7 @@ fn matmul_label(kernel: &Kernel, layout: Layout, m: u32, k: u32, n: u32) -> Kern
 
 #[cfg(test)]
 mod tests {
-    use super::{thin_params, thin_side, DType, Layout, Thin};
+    use super::{small_m_shape_routes, thin_params, thin_route, thin_side, DType, Layout, Thin};
 
     /// The thin kernel's indexing on the host: `out(r, c) = sum t(r, k) w(k, c)`
     /// through the params' strides and layout mode.
@@ -905,5 +970,55 @@ mod tests {
         assert_eq!(thin_side(DType::Q4, 3, 2048), None);
         // More 32-column blocks than one grid dimension holds.
         assert_eq!(thin_side(DType::FP32, 8, 65_535 * 32 + 1), None);
+    }
+
+    #[test]
+    fn transposed_a_skips_thin_only_when_the_flag_is_set() {
+        // The LoRA gradient shapes (m, n): a^T @ b with 8 output rows or columns.
+        let shapes = [(8, 576), (576, 8)];
+        for (m, n) in shapes {
+            let thin = if m < n { Thin::A } else { Thin::B };
+            assert_eq!(
+                thin_route(Layout::TransposedA, DType::FP32, (m, n), false),
+                Some(thin)
+            );
+        }
+        for dtype in [DType::FP32, DType::FP16] {
+            for (m, n) in shapes {
+                assert_eq!(thin_route(Layout::TransposedA, dtype, (m, n), true), None);
+                // Without the flag, and in the other layouts with it, the
+                // route is that of `thin_side`.
+                assert_eq!(
+                    thin_route(Layout::TransposedA, dtype, (m, n), false),
+                    thin_side(dtype, m, n)
+                );
+                for layout in [Layout::Plain, Layout::TransposedB] {
+                    for flag in [false, true] {
+                        assert_eq!(
+                            thin_route(layout, dtype, (m, n), flag),
+                            thin_side(dtype, m, n)
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn small_m_skips_only_when_the_flag_is_set() {
+        // The LM-head product of a batch of 8 and a projection at batch 2.
+        let shapes = [(168, 576, 49_152), (256, 576, 1536), (16, 576, 576)];
+        for dtype in [DType::FP32, DType::FP16] {
+            for dims in shapes {
+                assert!(small_m_shape_routes(dtype, dims, false), "{dims:?}");
+                assert!(!small_m_shape_routes(dtype, dims, true), "{dims:?}");
+            }
+        }
+        // Shapes the kernel never takes stay off it either way, and so does Q8.
+        for flag in [false, true] {
+            assert!(!small_m_shape_routes(DType::FP16, (15, 576, 576), flag));
+            assert!(!small_m_shape_routes(DType::FP16, (257, 576, 576), flag));
+            assert!(!small_m_shape_routes(DType::Q8, (168, 576, 4096), flag));
+        }
     }
 }

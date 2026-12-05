@@ -135,6 +135,28 @@ pub(crate) struct LowRank<'a> {
 }
 
 impl LowRank<'_> {
+    /// The unscaled factors `lora_A` (`[rank, in]`) and `lora_B`
+    /// (`[out, rank]`, row `o` from row `source_row(o)` of the adapter's) in
+    /// the layout of a PEFT adapter, which llama.cpp reads.
+    pub(crate) fn factors(&self, source_row: impl Fn(usize) -> usize) -> (Vec<f32>, Vec<f32>) {
+        let rank = self.a_t.len() / self.in_dim.max(1);
+        let mut b = Vec::with_capacity(self.out_dim * rank);
+        for o in 0..self.out_dim {
+            let from = source_row(o);
+            b.extend((0..rank).map(|r| self.b[r * self.out_dim + from]));
+        }
+        (self.a_t.clone(), b)
+    }
+
+    /// `(rank, in, out)`.
+    pub(crate) fn dims(&self) -> (usize, usize, usize) {
+        (
+            self.a_t.len() / self.in_dim.max(1),
+            self.in_dim,
+            self.out_dim,
+        )
+    }
+
     /// Adds row `o` of `scale * (A B)^T` to `row` (`[in]`).
     pub(crate) fn add_to_row(&self, o: usize, row: &mut [f32]) {
         for (r, a_row) in self.a_t.chunks_exact(self.in_dim).enumerate() {

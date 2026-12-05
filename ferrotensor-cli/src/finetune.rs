@@ -5,7 +5,6 @@ use crate::plan::{self, BudgetArgs, Checkpointing, LengthProfile, Pinned, Precis
 use crate::{unmet, Result, TrainArgs, TrainSummary};
 use clap::parser::ValueSource;
 use clap::{ArgMatches, Args};
-use ferrotensor_loader::{ModelLoader, Tokenizer};
 use serde::Serialize;
 use serde_json::Value;
 use std::num::NonZeroUsize;
@@ -110,13 +109,9 @@ fn apply_plan(args: &mut TrainArgs, user_set: UserSet, config: &TrainConfig) -> 
 ///
 /// When the model has no readable tokenizer or the dataset does not load.
 fn measure_lengths(args: &TrainArgs) -> Result<Option<LengthProfile>> {
-    let dir = crate::resolve_model(&args.model.model)?;
-    let tok_path = dir.join("tokenizer.json");
-    let tokenizer = Tokenizer::from_file(&tok_path)
-        .map_err(|e| format!("cannot load {}: {e}", tok_path.display()))?;
-    let config_path = dir.join("config.json");
-    let config = ModelLoader::load_config(&config_path)
-        .map_err(|e| unmet(format!("cannot read {}: {e}", config_path.display())))?;
+    let source = crate::model_id::open_model(&args.model.model)?;
+    let tokenizer = source.tokenizer()?;
+    let config = source.config()?;
     let dataset = crate::load_dataset(&args.data, &tokenizer, &config)?;
     Ok(LengthProfile::new(
         dataset
@@ -294,6 +289,19 @@ mod tests {
             precision: Precision::F16,
             checkpointing,
         }
+    }
+
+    #[test]
+    fn length_buckets_are_on_for_sft_and_off_by_flag_task_or_processes() {
+        let (args, _) = parse(&[]);
+        assert!(crate::length_buckets_on(&args, false));
+        assert!(!crate::length_buckets_on(&args, true));
+        let (args, _) = parse(&["--no-length-buckets"]);
+        assert!(!crate::length_buckets_on(&args, false));
+        let (args, _) = parse(&["--task", "pretrain"]);
+        assert!(!crate::length_buckets_on(&args, false));
+        let (args, _) = parse(&["--task", "dpo"]);
+        assert!(!crate::length_buckets_on(&args, false));
     }
 
     #[test]

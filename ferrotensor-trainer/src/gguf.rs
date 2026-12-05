@@ -10,6 +10,9 @@
 //! and value biases are written next to the weights. Like
 //! [`merge`](crate::merge) the export streams: one row of one tensor is in
 //! memory at a time, plus the adapter and the tokenizer.
+//!
+//! [`export_gguf_adapter`] writes a LoRA adapter alone, as llama.cpp's
+//! `convert_lora_to_gguf.py` does, for `llama.cpp --lora` over the model's GGUF.
 
 use crate::checkpoint::LoraCheckpoint;
 use crate::merge::{adapters_by_target, write_through_temp_file, Float, LowRank};
@@ -21,9 +24,15 @@ use std::collections::HashMap;
 use std::io::Write;
 use std::path::Path;
 
+mod pack;
+pub use pack::{
+    pack, read_pack_index, IndexEntry, PackError, PackIndex, PackReport, PACK_ALIGNMENT,
+};
+
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
-/// Byte alignment of the tensor data, also written as `general.alignment`.
+/// Default byte alignment of the tensor data, also written as
+/// `general.alignment`; a FerroPack file uses a larger one.
 const ALIGNMENT: usize = 32;
 
 /// `tokenizer.ggml.token_type` values (llama.cpp's `TokenType`).
@@ -70,12 +79,13 @@ impl Arch {
     }
 }
 
-/// What [`export_gguf`] wrote.
+/// What [`export_gguf`] or [`export_gguf_adapter`] wrote.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct GgufReport {
     /// Tensors in the file.
     pub tensors: usize,
-    /// Tensors with an adapter added.
+    /// Tensors with an adapter added; for [`export_gguf_adapter`], the
+    /// weights the adapter changes.
     pub merged: usize,
 }
 
@@ -83,6 +93,7 @@ pub struct GgufReport {
 #[derive(Clone, Debug, PartialEq)]
 enum MetaValue {
     U32(u32),
+    U64(u64),
     F32(f32),
     Bool(bool),
     Str(String),
@@ -102,6 +113,10 @@ impl MetaValue {
         match self {
             Self::U32(v) => {
                 out.extend(4u32.to_le_bytes());
+                out.extend(v.to_le_bytes());
+            }
+            Self::U64(v) => {
+                out.extend(10u32.to_le_bytes());
                 out.extend(v.to_le_bytes());
             }
             Self::F32(v) => {
@@ -594,8 +609,12 @@ fn tokenizer_metadata(
 }
 
 /// Everything before the tensor data: magic, version, counts, metadata and
-/// tensor infos, padded with zeros to the alignment.
-fn gguf_header(metadata: &[(String, MetaValue)], tensors: &[GgufTensor<'_>]) -> Vec<u8> {
+/// tensor infos, padded with zeros to `alignment`.
+fn gguf_header(
+    metadata: &[(String, MetaValue)],
+    tensors: &[GgufTensor<'_>],
+    alignment: usize,
+) -> Vec<u8> {
     let mut header = b"GGUF".to_vec();
     header.extend(3u32.to_le_bytes());
     header.extend((tensors.len() as u64).to_le_bytes());
@@ -618,18 +637,40 @@ fn gguf_header(metadata: &[(String, MetaValue)], tensors: &[GgufTensor<'_>]) -> 
         };
         header.extend(ggml_type.to_le_bytes());
         header.extend((offset as u64).to_le_bytes());
-        offset += tensor.byte_len().next_multiple_of(ALIGNMENT);
+        offset += tensor.byte_len().next_multiple_of(alignment);
     }
-    header.resize(header.len().next_multiple_of(ALIGNMENT), 0);
+    header.resize(header.len().next_multiple_of(alignment), 0);
     header
 }
 
+/// The Hugging Face row that row `r` of a `llama` query or key projection of
+/// `rows` rows and `heads` heads comes from: row 2k + j of a head is row
+/// k + j * head_dim / 2 in Hugging Face, which rotates the two halves of a
+/// head where llama.cpp rotates adjacent pairs.
+fn rope_source_row(r: usize, rows: usize, heads: usize) -> usize {
+    let head_dim = rows / heads;
+    let (head, i) = (r / head_dim, r % head_dim);
+    head * head_dim + (i % 2) * (head_dim / 2) + i / 2
+}
+
+/// Writes `count` zero bytes.
+fn write_zeros(out: &mut impl Write, mut count: usize) -> std::io::Result<()> {
+    const ZEROS: [u8; 4096] = [0; 4096];
+    while count > 0 {
+        let chunk = count.min(ZEROS.len());
+        out.write_all(&ZEROS[..chunk])?;
+        count -= chunk;
+    }
+    Ok(())
+}
+
 /// Writes the rows of `tensor` from its source `bytes`, with the adapter
-/// added, in the target type, then zeros up to the alignment.
+/// added, in the target type, then zeros up to `alignment`.
 fn write_tensor(
     tensor: &GgufTensor<'_>,
     bytes: &[u8],
     out: &mut impl Write,
+    alignment: usize,
 ) -> std::io::Result<()> {
     let cols = tensor.cols();
     let rows = tensor.shape.iter().product::<usize>() / cols;
@@ -638,12 +679,7 @@ fn write_tensor(
     let mut encoded = Vec::with_capacity(cols * tensor.target.width());
     for r in 0..rows {
         let source_row = match tensor.rope_heads {
-            // Row 2k + j of a head is row k + j * head_dim / 2 in Hugging Face.
-            Some(heads) => {
-                let head_dim = rows / heads;
-                let (head, i) = (r / head_dim, r % head_dim);
-                head * head_dim + (i % 2) * (head_dim / 2) + i / 2
-            }
+            Some(heads) => rope_source_row(r, rows, heads),
             None => r,
         };
         let start = source_row * row_bytes;
@@ -658,33 +694,28 @@ fn write_tensor(
         out.write_all(&encoded)?;
     }
     let len = tensor.byte_len();
-    out.write_all(&[0; ALIGNMENT][..len.next_multiple_of(ALIGNMENT) - len])
+    write_zeros(out, len.next_multiple_of(alignment) - len)
 }
 
-/// Write the Llama or Qwen2 model in `model_dir`, with `adapter` added to
-/// its weights when given, to the new GGUF file `out`, named `name`.
-///
-/// # Errors
-///
-/// Fails, before writing, when `out` exists, when `config.json` is not
-/// `model_type` `llama` or `qwen2` or has no `max_position_embeddings`, when
-/// the base is quantized (`quantization` in `config.json`, `.scales` tensors
-/// or a tensor that is not F32, F16 or BF16), when a tensor is not one the
-/// export writes for that architecture (a projection bias in a `llama`
-/// model, say), when the tokenizer is not byte-level BPE with a
-/// pre-tokenizer llama.cpp knows, or when the adapter does not match the
-/// base. I/O errors while writing are returned as they occur, as
-/// `std::io::Error`.
-pub fn export_gguf(
+/// The tensors and metadata of a Llama or Qwen2 export, before any byte is
+/// written.
+struct PreparedExport<'a> {
+    weights: WeightsContext,
+    tensors: Vec<GgufTensor<'a>>,
+    metadata: Vec<(String, MetaValue)>,
+}
+
+/// Reads the model in `model_dir` and decides what an export writes: checks
+/// that llama.cpp can run it, lists the tensors in file order and builds the
+/// metadata with `general.alignment` set to `alignment`. The arguments and
+/// refusals are those of [`export_gguf`].
+fn prepare_export<'a>(
     model_dir: &Path,
     name: &str,
-    adapter: Option<&LoraCheckpoint>,
-    out: &Path,
+    adapter: Option<&'a LoraCheckpoint>,
     precision: GgufPrecision,
-) -> Result<GgufReport> {
-    if out.exists() {
-        return Err(format!("{} exists; export-gguf writes a new file", out.display()).into());
-    }
+    alignment: usize,
+) -> Result<PreparedExport<'a>> {
     let config_path = model_dir.join("config.json");
     let config = ModelLoader::load_config(&config_path)?;
     let arch = Arch::of(config.model_type.as_deref()).ok_or_else(|| {
@@ -793,7 +824,7 @@ pub fn export_gguf(
             MetaValue::Str(arch.name().to_string()),
         ),
         ("general.name".to_string(), MetaValue::Str(name.to_string())),
-        u32_of("general.alignment", ALIGNMENT),
+        u32_of("general.alignment", alignment),
         u32_of(
             "general.file_type",
             usize::from(precision == GgufPrecision::F16),
@@ -826,7 +857,43 @@ pub fn export_gguf(
         u32_of(&key("vocab_size"), n_vocab),
     ];
     metadata.extend(tokenizer_metadata(model_dir, &config, n_vocab)?);
-    let header = gguf_header(&metadata, &tensors);
+    Ok(PreparedExport {
+        weights,
+        tensors,
+        metadata,
+    })
+}
+
+/// Write the Llama or Qwen2 model in `model_dir`, with `adapter` added to
+/// its weights when given, to the new GGUF file `out`, named `name`.
+///
+/// # Errors
+///
+/// Fails, before writing, when `out` exists, when `config.json` is not
+/// `model_type` `llama` or `qwen2` or has no `max_position_embeddings`, when
+/// the base is quantized (`quantization` in `config.json`, `.scales` tensors
+/// or a tensor that is not F32, F16 or BF16), when a tensor is not one the
+/// export writes for that architecture (a projection bias in a `llama`
+/// model, say), when the tokenizer is not byte-level BPE with a
+/// pre-tokenizer llama.cpp knows, or when the adapter does not match the
+/// base. I/O errors while writing are returned as they occur, as
+/// `std::io::Error`.
+pub fn export_gguf(
+    model_dir: &Path,
+    name: &str,
+    adapter: Option<&LoraCheckpoint>,
+    out: &Path,
+    precision: GgufPrecision,
+) -> Result<GgufReport> {
+    if out.exists() {
+        return Err(format!("{} exists; export-gguf writes a new file", out.display()).into());
+    }
+    let PreparedExport {
+        weights,
+        tensors,
+        metadata,
+    } = prepare_export(model_dir, name, adapter, precision, ALIGNMENT)?;
+    let header = gguf_header(&metadata, &tensors, ALIGNMENT);
 
     write_through_temp_file(out, |file| {
         file.write_all(&header)?;
@@ -834,7 +901,7 @@ pub fn export_gguf(
             let mut written = Ok(());
             weights
                 .read_bytes(&tensor.source, |bytes, _| {
-                    written = write_tensor(tensor, bytes, &mut *file);
+                    written = write_tensor(tensor, bytes, &mut *file, ALIGNMENT);
                 })
                 .map_err(std::io::Error::other)?;
             written?;
@@ -844,6 +911,170 @@ pub fn export_gguf(
     Ok(GgufReport {
         tensors: tensors.len(),
         merged: tensors.iter().filter(|t| t.low_rank.is_some()).count(),
+    })
+}
+
+/// Write the LoRA `adapter` of the Llama or Qwen2 model in `model_dir` on its
+/// own to the new GGUF file `out` named `name`, in the layout of llama.cpp's
+/// `convert_lora_to_gguf.py`, so that `llama.cpp --lora` adds to the model's
+/// GGUF what [`export_gguf`] with the adapter adds.
+///
+/// # Errors
+///
+/// Fails, before writing, when `out` exists, when `config.json` is not
+/// `model_type` `llama` or `qwen2`, when the adapter has no LoRA metadata,
+/// holds trained base weights, does not match the base, has alpha 0 or is a
+/// PiSSA adapter, and when it adapts the embeddings or an `lm_head` tied to
+/// them. I/O errors while writing are returned as they occur, as
+/// `std::io::Error`.
+pub fn export_gguf_adapter(
+    model_dir: &Path,
+    name: &str,
+    adapter: &LoraCheckpoint,
+    out: &Path,
+) -> Result<GgufReport> {
+    if out.exists() {
+        return Err(format!("{} exists; export-gguf writes a new file", out.display()).into());
+    }
+    let config_path = model_dir.join("config.json");
+    let config = ModelLoader::load_config(&config_path)?;
+    let arch = Arch::of(config.model_type.as_deref()).ok_or_else(|| {
+        format!(
+            "{} has model_type {}; export-gguf writes llama and qwen2 models only",
+            config_path.display(),
+            config.model_type.as_deref().unwrap_or("(none)")
+        )
+    })?;
+    // No check of the config's family, as `export_gguf` makes: the adapter
+    // holds no positions, and a base GGUF from llama.cpp's converter carries
+    // a scaled RoPE or a sliding window that `export_gguf` cannot write.
+    let meta = adapter.metadata.as_ref().ok_or(
+        "the adapter has no LoRA metadata (rank/alpha); it was not written by Ferrotensor",
+    )?;
+    if meta.pissa_base.is_some() {
+        return Err(
+            "the adapter is a PiSSA adapter, trained on residual weights that the base \
+                    model's GGUF does not hold; export it merged (without --adapter-only)"
+                .into(),
+        );
+    }
+    // llama.cpp applies an adapter whose alpha is 0 at scale 1, where the
+    // merged export adds nothing.
+    if meta.alpha == 0.0 {
+        return Err(
+            "the adapter has alpha 0, which llama.cpp reads as scale 1 where the merged \
+             export adds nothing; export it merged (without --adapter-only)"
+                .into(),
+        );
+    }
+    let mut weights = WeightsContext::new();
+    weights.load_model_dir(model_dir)?;
+    let mut adapted: Vec<(String, (String, LowRank<'_>))> =
+        adapters_by_target(adapter, &weights)?.into_iter().collect();
+    adapted.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+
+    let heads = config.num_attention_heads;
+    let mut tensors = Vec::with_capacity(2 * adapted.len());
+    let mut factors = Vec::with_capacity(2 * adapted.len());
+    for (target, (source, low_rank)) in &adapted {
+        if target != source {
+            return Err(format!(
+                "the adapter adapts {target}, which this model ties to {source}; llama.cpp has \
+                 no separate output weight to apply it to, so export it merged (without \
+                 --adapter-only)"
+            )
+            .into());
+        }
+        let tensor = gguf_tensor_name(target, arch)
+            .filter(|t| t != "token_embd.weight")
+            .ok_or_else(|| {
+                format!(
+                    "the adapter adapts {target}; --adapter-only writes adapters of the \
+                     attention and MLP projections and of an untied lm_head"
+                )
+            })?;
+        let (rank, in_dim, out_dim) = low_rank.dims();
+        // llama.cpp's converter reorders the rows of a llama query or key
+        // projection within each head (for the key, each key/value head), and
+        // the rows of their lora_b the same way.
+        let rope_heads = if arch != Arch::Llama {
+            None
+        } else if target.ends_with(".self_attn.q_proj.weight") {
+            Some(heads)
+        } else if target.ends_with(".self_attn.k_proj.weight") {
+            Some(config.num_key_value_heads.unwrap_or(heads))
+        } else {
+            None
+        };
+        if let Some(heads) = rope_heads {
+            if out_dim % (2 * heads) != 0 {
+                return Err(format!(
+                    "{target} has {out_dim} rows; they must split into {heads} heads of even size"
+                )
+                .into());
+            }
+        }
+        let (a, b) = low_rank.factors(|o| match rope_heads {
+            Some(heads) => rope_source_row(o, out_dim, heads),
+            None => o,
+        });
+        for (suffix, shape, values) in [
+            ("lora_a", vec![rank, in_dim], a),
+            ("lora_b", vec![out_dim, rank], b),
+        ] {
+            tensors.push(GgufTensor {
+                name: format!("{tensor}.{suffix}"),
+                source: String::new(),
+                shape,
+                stored: Float::F32,
+                target: Float::F32,
+                rope_heads: None,
+                low_rank: None,
+            });
+            factors.push(values);
+        }
+    }
+    if tensors.is_empty() {
+        return Err("the adapter holds no LoRA tensors".into());
+    }
+    // The keys `convert_lora_to_gguf.py` writes; llama.cpp adds
+    // `alpha / rank * lora_b lora_a` to each weight named in the file.
+    let metadata = vec![
+        (
+            "general.architecture".to_string(),
+            MetaValue::Str(arch.name().to_string()),
+        ),
+        (
+            "general.type".to_string(),
+            MetaValue::Str("adapter".to_string()),
+        ),
+        ("general.name".to_string(), MetaValue::Str(name.to_string())),
+        (
+            "general.alignment".to_string(),
+            MetaValue::U32(ALIGNMENT as u32),
+        ),
+        (
+            "adapter.type".to_string(),
+            MetaValue::Str("lora".to_string()),
+        ),
+        ("adapter.lora.alpha".to_string(), MetaValue::F32(meta.alpha)),
+    ];
+    let header = gguf_header(&metadata, &tensors, ALIGNMENT);
+    write_through_temp_file(out, |file| {
+        file.write_all(&header)?;
+        let mut bytes = Vec::new();
+        for values in &factors {
+            bytes.clear();
+            Float::F32.encode(values, &mut bytes);
+            file.write_all(&bytes)?;
+            let len = bytes.len();
+            file.write_all(&[0; ALIGNMENT][..len.next_multiple_of(ALIGNMENT) - len])?;
+        }
+        Ok(())
+    })?;
+    Ok(GgufReport {
+        tensors: tensors.len(),
+        merged: adapted.len(),
     })
 }
 
@@ -886,6 +1117,7 @@ mod tests {
         fn value(&mut self) -> MetaValue {
             match self.u32() {
                 4 => MetaValue::U32(self.u32()),
+                10 => MetaValue::U64(self.u64()),
                 6 => MetaValue::F32(f32::from_le_bytes(self.take())),
                 7 => MetaValue::Bool(self.take::<1>()[0] == 1),
                 8 => MetaValue::Str(self.string()),
@@ -908,19 +1140,19 @@ mod tests {
         }
     }
 
-    struct Parsed {
-        metadata: Vec<(String, MetaValue)>,
-        tensors: Vec<(String, Vec<u64>, u32, u64)>,
-        data_start: usize,
+    pub(super) struct Parsed {
+        pub(super) metadata: Vec<(String, MetaValue)>,
+        pub(super) tensors: Vec<(String, Vec<u64>, u32, u64)>,
+        pub(super) data_start: usize,
     }
 
-    fn parse(bytes: &[u8]) -> Parsed {
+    pub(super) fn parse(bytes: &[u8]) -> Parsed {
         let mut cursor = Cursor { bytes, at: 0 };
         assert_eq!(&cursor.take::<4>(), b"GGUF");
         assert_eq!(cursor.u32(), 3, "version");
         let n_tensors = cursor.u64();
         let n_metadata = cursor.u64();
-        let metadata = (0..n_metadata)
+        let metadata: Vec<(String, MetaValue)> = (0..n_metadata)
             .map(|_| (cursor.string(), cursor.value()))
             .collect();
         let tensors = (0..n_tensors)
@@ -931,14 +1163,21 @@ mod tests {
                 (name, dims, cursor.u32(), cursor.u64())
             })
             .collect();
+        let alignment = metadata
+            .iter()
+            .find_map(|(key, value)| match (key.as_str(), value) {
+                ("general.alignment", MetaValue::U32(a)) => Some(*a as usize),
+                _ => None,
+            })
+            .unwrap_or(ALIGNMENT);
         Parsed {
             metadata,
             tensors,
-            data_start: cursor.at.next_multiple_of(ALIGNMENT),
+            data_start: cursor.at.next_multiple_of(alignment),
         }
     }
 
-    fn temp_dir(tag: &str) -> PathBuf {
+    pub(super) fn temp_dir(tag: &str) -> PathBuf {
         let dir =
             std::env::temp_dir().join(format!("ferrotensor_gguf_{}_{tag}", std::process::id()));
         if dir.exists() {
@@ -948,7 +1187,7 @@ mod tests {
         dir
     }
 
-    fn write_json(path: &Path, value: &Json) {
+    pub(super) fn write_json(path: &Path, value: &Json) {
         std::fs::write(path, value.to_string()).unwrap();
     }
 
@@ -1029,7 +1268,7 @@ mod tests {
     /// Tensors of the tiny model: 8 tokens, width 8, 2 query heads of size
     /// 4, 1 key/value head, feed-forward width 4, one block, untied output.
     /// Values are multiples of 0.25 in [-5, 5], exact in f16.
-    fn tiny_tensors() -> Vec<(&'static str, Vec<usize>)> {
+    pub(super) fn tiny_tensors() -> Vec<(&'static str, Vec<usize>)> {
         vec![
             ("lm_head.weight", vec![8, 8]),
             ("model.embed_tokens.weight", vec![8, 8]),
@@ -1047,7 +1286,7 @@ mod tests {
         ]
     }
 
-    fn tiny_values(tensor_idx: usize, len: usize) -> Vec<f32> {
+    pub(super) fn tiny_values(tensor_idx: usize, len: usize) -> Vec<f32> {
         (0..len)
             .map(|e| ((e + 3 * tensor_idx) % 41) as f32 * 0.25 - 5.0)
             .collect()
@@ -1069,7 +1308,7 @@ mod tests {
         })
     }
 
-    fn write_tiny_model(tag: &str) -> PathBuf {
+    pub(super) fn write_tiny_model(tag: &str) -> PathBuf {
         write_model(tag, &tiny_config(), tiny_tensors(), write_tiny_tokenizer)
     }
 
@@ -1297,6 +1536,303 @@ mod tests {
         );
         check_export(&out, true, 0.25);
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// The f32 values of tensor `name` of a parsed GGUF file, with its dims.
+    fn tensor_f32(bytes: &[u8], parsed: &Parsed, name: &str) -> (Vec<u64>, Vec<f32>) {
+        let (_, dims, ggml_type, offset) = parsed
+            .tensors
+            .iter()
+            .find(|t| t.0 == name)
+            .unwrap_or_else(|| panic!("no tensor {name}"));
+        assert_eq!(*ggml_type, 0, "{name} is f32");
+        let len = dims.iter().product::<u64>() as usize;
+        let start = parsed.data_start + *offset as usize;
+        let values = bytes[start..start + 4 * len]
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|c| f32::from_le_bytes(*c))
+            .collect();
+        (dims.clone(), values)
+    }
+
+    /// A rank-2, alpha-3 adapter on each of `modules` (name, in, out), with
+    /// different values in every tensor.
+    pub(super) fn rank2_adapter(modules: &[(&str, usize, usize)]) -> LoraCheckpoint {
+        let rank = 2;
+        let mut tensors = HashMap::new();
+        for (m, &(module, in_dim, out_dim)) in modules.iter().enumerate() {
+            let a = (0..in_dim * rank)
+                .map(|e| ((e + 5 * m) % 7) as f32 * 0.125 - 0.375)
+                .collect();
+            let b = (0..rank * out_dim)
+                .map(|e| ((e + 3 * m) % 5) as f32 * 0.25 - 0.5)
+                .collect();
+            tensors.insert(format!("{module}.lora_A.weight"), (vec![in_dim, rank], a));
+            tensors.insert(format!("{module}.lora_B.weight"), (vec![rank, out_dim], b));
+        }
+        LoraCheckpoint {
+            tensors,
+            metadata: Some(LoraMetadata {
+                rank,
+                alpha: 3.0,
+                target_modules: modules.iter().map(|m| m.0.to_string()).collect(),
+                trained_modules: None,
+                pissa_base: None,
+            }),
+        }
+    }
+
+    /// What [`check_adapter_alone`] read from the adapter file.
+    struct AdapterFile {
+        metadata: Vec<(String, MetaValue)>,
+        names: Vec<String>,
+        /// `lora_b` of each checked weight, in order.
+        lora_bs: Vec<Vec<f32>>,
+    }
+
+    /// Exports the model in `dir` without and with `adapter` and the adapter
+    /// alone, all in f32, and checks that what llama.cpp adds for the adapter,
+    /// `alpha / rank * lora_b lora_a` with its shape checks, is what the merged
+    /// export added to each of `weights`.
+    fn check_adapter_alone(dir: &Path, adapter: &LoraCheckpoint, weights: &[&str]) -> AdapterFile {
+        let (base, merged, alone) = (
+            dir.join("base.gguf"),
+            dir.join("merged.gguf"),
+            dir.join("adapter.gguf"),
+        );
+        export_gguf(dir, "tiny", None, &base, GgufPrecision::F32).unwrap();
+        export_gguf(dir, "tiny", Some(adapter), &merged, GgufPrecision::F32).unwrap();
+        let report = export_gguf_adapter(dir, "tiny", adapter, &alone).unwrap();
+        assert_eq!(
+            report,
+            GgufReport {
+                tensors: 2 * weights.len(),
+                merged: weights.len()
+            }
+        );
+        let read = |path: &Path| {
+            let bytes = std::fs::read(path).unwrap();
+            let parsed = parse(&bytes);
+            (bytes, parsed)
+        };
+        let ((base_bytes, base), (merged_bytes, merged), (bytes, parsed)) =
+            (read(&base), read(&merged), read(&alone));
+        let mut lora_bs = Vec::new();
+        for weight in weights {
+            let (dims, w0) = tensor_f32(&base_bytes, &base, weight);
+            let (_, w1) = tensor_f32(&merged_bytes, &merged, weight);
+            let (a_dims, a) = tensor_f32(&bytes, &parsed, &format!("{weight}.lora_a"));
+            let (b_dims, b) = tensor_f32(&bytes, &parsed, &format!("{weight}.lora_b"));
+            // llama.cpp: a is [in, rank] and b [rank, out], innermost first.
+            assert_eq!(
+                (a_dims[0], b_dims[1], a_dims[1]),
+                (dims[0], dims[1], b_dims[0]),
+                "{weight}"
+            );
+            let (cols, rows, rank) = (dims[0] as usize, dims[1] as usize, a_dims[1] as usize);
+            for o in 0..rows {
+                for i in 0..cols {
+                    let delta = (0..rank)
+                        .map(|r| b[o * rank + r] * a[r * cols + i])
+                        .sum::<f32>()
+                        * 3.0
+                        / rank as f32;
+                    let added = w1[o * cols + i] - w0[o * cols + i];
+                    assert!(
+                        (added - delta).abs() < 1e-5,
+                        "{weight}[{o}][{i}]: the merged export adds {added}, the adapter {delta}"
+                    );
+                }
+            }
+            lora_bs.push(b);
+        }
+        AdapterFile {
+            names: parsed.tensors.iter().map(|t| t.0.clone()).collect(),
+            metadata: parsed.metadata,
+            lora_bs,
+        }
+    }
+
+    fn adapter_metadata(arch: &str) -> Vec<(String, MetaValue)> {
+        [
+            ("general.architecture", MetaValue::Str(arch.to_string())),
+            ("general.type", MetaValue::Str("adapter".to_string())),
+            ("general.name", MetaValue::Str("tiny".to_string())),
+            ("general.alignment", MetaValue::U32(32)),
+            ("adapter.type", MetaValue::Str("lora".to_string())),
+            ("adapter.lora.alpha", MetaValue::F32(3.0)),
+        ]
+        .into_iter()
+        .map(|(k, v)| (k.to_string(), v))
+        .collect()
+    }
+
+    #[test]
+    fn an_adapter_alone_adds_over_the_base_what_the_merged_export_adds() {
+        let dir = write_tiny_model("adapter");
+        let adapter = rank2_adapter(&[
+            ("model.layers.0.self_attn.q_proj", 8, 8),
+            ("model.layers.0.self_attn.k_proj", 8, 4),
+            ("model.layers.0.mlp.down_proj", 4, 8),
+            ("lm_head", 8, 8),
+        ]);
+        let weights = [
+            "output.weight",
+            "blk.0.ffn_down.weight",
+            "blk.0.attn_k.weight",
+            "blk.0.attn_q.weight",
+        ];
+        let AdapterFile {
+            metadata,
+            names,
+            lora_bs,
+        } = check_adapter_alone(&dir, &adapter, &weights);
+        assert_eq!(metadata, adapter_metadata("llama"));
+        let expected: Vec<String> = weights
+            .iter()
+            .flat_map(|w| [format!("{w}.lora_a"), format!("{w}.lora_b")])
+            .collect();
+        assert_eq!(names, expected);
+        // The query's lora_b rows move as the weight's: row 1 of the file is
+        // row 2 of the adapter's B transposed (heads of 4 rows, pairs 0 2 1 3).
+        let b = &adapter.tensors["model.layers.0.self_attn.q_proj.lora_B.weight"].1;
+        assert_eq!(lora_bs[3][2..4], [b[2], b[8 + 2]]);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_qwen2_adapter_alone_keeps_the_rows_of_lora_b_as_stored() {
+        let dir = write_model(
+            "adapter_qwen2",
+            &qwen2_config(),
+            qwen2_tensors(),
+            write_qwen2_tokenizer,
+        );
+        let adapter = rank2_adapter(&[("model.layers.0.self_attn.q_proj", 8, 8)]);
+        let file = check_adapter_alone(&dir, &adapter, &["blk.0.attn_q.weight"]);
+        assert_eq!(file.metadata, adapter_metadata("qwen2"));
+        let b = &adapter.tensors["model.layers.0.self_attn.q_proj.lora_B.weight"].1;
+        let transposed: Vec<f32> = (0..8).flat_map(|o| [b[o], b[8 + o]]).collect();
+        assert_eq!(file.lora_bs[0], transposed);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// Tensors of a tiny grouped-query Llama model: 8 tokens, width 16, 4
+    /// query heads and 2 key/value heads of size 4, feed-forward width 4, one
+    /// block, untied output.
+    fn gqa_tensors() -> Vec<(&'static str, Vec<usize>)> {
+        vec![
+            ("lm_head.weight", vec![8, 16]),
+            ("model.embed_tokens.weight", vec![8, 16]),
+            ("model.layers.0.input_layernorm.weight", vec![16]),
+            ("model.layers.0.mlp.down_proj.weight", vec![16, 4]),
+            ("model.layers.0.mlp.gate_proj.weight", vec![4, 16]),
+            ("model.layers.0.mlp.up_proj.weight", vec![4, 16]),
+            ("model.layers.0.post_attention_layernorm.weight", vec![16]),
+            ("model.layers.0.self_attn.k_proj.weight", vec![8, 16]),
+            ("model.layers.0.self_attn.o_proj.weight", vec![16, 16]),
+            ("model.layers.0.self_attn.q_proj.weight", vec![16, 16]),
+            ("model.layers.0.self_attn.v_proj.weight", vec![8, 16]),
+            ("model.norm.weight", vec![16]),
+        ]
+    }
+
+    #[test]
+    fn a_grouped_query_adapter_alone_reorders_the_key_rows_per_key_value_head() {
+        let mut config = tiny_config();
+        config["hidden_size"] = 16.into();
+        config["num_attention_heads"] = 4.into();
+        config["num_key_value_heads"] = 2.into();
+        let tensors = gqa_tensors();
+        let k_index = tensors
+            .iter()
+            .position(|t| t.0 == "model.layers.0.self_attn.k_proj.weight")
+            .unwrap();
+        let dir = write_model("adapter_gqa", &config, tensors, write_tiny_tokenizer);
+        let adapter = rank2_adapter(&[
+            ("model.layers.0.self_attn.k_proj", 16, 8),
+            ("model.layers.0.self_attn.q_proj", 16, 16),
+        ]);
+        let file = check_adapter_alone(
+            &dir,
+            &adapter,
+            &["blk.0.attn_k.weight", "blk.0.attn_q.weight"],
+        );
+        // Written by hand for llama.cpp: in a head of 4 rows, row 2i + j of
+        // the file is row i + 2j of the checkpoint, so 0 2 1 3. The key has 2
+        // heads (the key/value heads), the query 4.
+        let key_order: [usize; 8] = [0, 2, 1, 3, 4, 6, 5, 7];
+        let query_order: [usize; 16] = [0, 2, 1, 3, 4, 6, 5, 7, 8, 10, 9, 11, 12, 14, 13, 15];
+        for (lora_b, module, order) in [
+            (&file.lora_bs[0], "k_proj", &key_order[..]),
+            (&file.lora_bs[1], "q_proj", &query_order[..]),
+        ] {
+            let b = &adapter.tensors[&format!("model.layers.0.self_attn.{module}.lora_B.weight")].1;
+            let out = order.len();
+            let expected: Vec<f32> = order.iter().flat_map(|&o| [b[o], b[out + o]]).collect();
+            assert_eq!(lora_b, &expected, "{module}");
+        }
+        // The base export moves the rows of the key weight the same way.
+        let bytes = std::fs::read(dir.join("base.gguf")).unwrap();
+        let (_, k) = tensor_f32(&bytes, &parse(&bytes), "blk.0.attn_k.weight");
+        let hf = tiny_values(k_index, 8 * 16);
+        let expected: Vec<f32> = key_order
+            .iter()
+            .flat_map(|&r| hf[r * 16..(r + 1) * 16].iter().copied())
+            .collect();
+        assert_eq!(k, expected);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn an_adapter_alone_is_refused_where_llama_cpp_cannot_apply_it() {
+        let dir = write_tiny_model("adapter_refused");
+        let q = [("model.layers.0.self_attn.q_proj", 8, 8)];
+        let mut pissa = rank2_adapter(&q);
+        pissa.metadata.as_mut().unwrap().pissa_base = Some(dir.join("residual.safetensors"));
+        let err = export_gguf_adapter(&dir, "tiny", &pissa, &dir.join("p.gguf"))
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("PiSSA"), "{err}");
+        std::fs::write(dir.join("taken.gguf"), b"").unwrap();
+        let err = export_gguf_adapter(&dir, "tiny", &rank2_adapter(&q), &dir.join("taken.gguf"))
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("exists"), "{err}");
+        let mut zero = rank2_adapter(&q);
+        zero.metadata.as_mut().unwrap().alpha = 0.0;
+        let err = export_gguf_adapter(&dir, "tiny", &zero, &dir.join("z.gguf"))
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("alpha 0"), "{err}");
+        let embeddings = rank2_adapter(&[("model.embed_tokens", 8, 8)]);
+        let err = export_gguf_adapter(&dir, "tiny", &embeddings, &dir.join("e.gguf"))
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("adapts model.embed_tokens.weight"), "{err}");
+        assert!(!dir.join("z.gguf").exists() && !dir.join("e.gguf").exists());
+        std::fs::remove_dir_all(dir).unwrap();
+
+        // Qwen2's fixture ties lm_head to the embeddings.
+        let tied = write_model(
+            "adapter_tied",
+            &qwen2_config(),
+            qwen2_tensors(),
+            write_qwen2_tokenizer,
+        );
+        let err = export_gguf_adapter(
+            &tied,
+            "tiny",
+            &rank2_adapter(&[("lm_head", 8, 8)]),
+            &tied.join("t.gguf"),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("ties"), "{err}");
+        assert!(!tied.join("t.gguf").exists());
+        std::fs::remove_dir_all(tied).unwrap();
     }
 
     #[test]

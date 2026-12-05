@@ -33,6 +33,85 @@ const SPIN_WAIT: Duration = Duration::from_millis(10);
 /// Sleep between polls once [`SPIN_WAIT`] has passed.
 const POLL_SLEEP: Duration = Duration::from_micros(50);
 
+/// Default limit on a wait for the GPU, after which the wait panics.
+const DEFAULT_GPU_TIMEOUT: Duration = Duration::from_secs(600);
+
+/// Environment variable that sets the wait limit in whole seconds: `0` waits
+/// without a limit; unset, empty or invalid keeps the default of 600 s.
+const GPU_TIMEOUT_ENV: &str = "FERROTENSOR_GPU_TIMEOUT_SECS";
+
+/// Set once a wait for the GPU in this process has run past its limit; every
+/// later wait then fails at once.
+static GPU_STALLED: AtomicBool = AtomicBool::new(false);
+
+/// The wait limit that [`GPU_TIMEOUT_ENV`] asks for, from its `value`;
+/// `None` is no limit.
+fn gpu_timeout_from_env_value(value: Option<&str>) -> Option<Duration> {
+    match value.map(str::trim).filter(|v| !v.is_empty()) {
+        None => Some(DEFAULT_GPU_TIMEOUT),
+        Some(text) => match text.parse::<u64>() {
+            Ok(0) => None,
+            Ok(secs) => Some(Duration::from_secs(secs)),
+            Err(_) => Some(DEFAULT_GPU_TIMEOUT),
+        },
+    }
+}
+
+/// The wait limit for this process, read from the environment once.
+fn gpu_timeout() -> Option<Duration> {
+    static LIMIT: std::sync::OnceLock<Option<Duration>> = std::sync::OnceLock::new();
+    *LIMIT
+        .get_or_init(|| gpu_timeout_from_env_value(std::env::var(GPU_TIMEOUT_ENV).ok().as_deref()))
+}
+
+/// Why [`wait_on_channel`] gave up.
+#[derive(Debug, PartialEq, Eq)]
+enum WaitFailure {
+    /// The callback sender was dropped: the device is lost.
+    Disconnected,
+    /// The wait limit passed (or an earlier wait passed it) after this long.
+    Stalled(Duration),
+}
+
+/// Calls `poll` and then looks at `rx` until a value arrives, busy-polling
+/// for [`SPIN_WAIT`] and sleeping [`POLL_SLEEP`] after that.
+///
+/// # Errors
+/// [`WaitFailure::Stalled`] with the time waited when `timeout` passed first,
+/// which also sets `stalled`, or with zero when `stalled` was already set;
+/// [`WaitFailure::Disconnected`] when the sender was dropped.
+fn wait_on_channel<T>(
+    rx: &Receiver<T>,
+    timeout: Option<Duration>,
+    stalled: &AtomicBool,
+    mut poll: impl FnMut(),
+) -> Result<T, WaitFailure> {
+    if stalled.load(Ordering::Acquire) {
+        return Err(WaitFailure::Stalled(Duration::ZERO));
+    }
+    let start = Instant::now();
+    loop {
+        poll();
+        match rx.try_recv() {
+            Ok(value) => return Ok(value),
+            Err(TryRecvError::Empty) => {}
+            // The callback sender lives until wgpu fires it, so a dropped one
+            // means the device is lost.
+            Err(TryRecvError::Disconnected) => return Err(WaitFailure::Disconnected),
+        }
+        let waited = start.elapsed();
+        if timeout.is_some_and(|limit| waited >= limit) {
+            stalled.store(true, Ordering::Release);
+            return Err(WaitFailure::Stalled(waited));
+        }
+        if waited < SPIN_WAIT {
+            std::thread::yield_now();
+        } else {
+            std::thread::sleep(POLL_SLEEP);
+        }
+    }
+}
+
 /// Largest total size of freed tensor buffers kept for reuse.
 const POOL_BYTES: u64 = 128 << 20;
 
@@ -609,26 +688,32 @@ impl GpuContext {
     /// there after 5 s and then freed the still-running submission's
     /// resources as if it had finished, which crashed drivers that were still
     /// reading them.
+    ///
+    /// # Panics
+    /// When the GPU has not answered within the wait limit
+    /// ([`GPU_TIMEOUT_ENV`]), and on every later wait; and when the callback
+    /// sender is dropped.
     #[expect(
         clippy::panic,
         reason = "the callback sender lives until wgpu fires it, so a dropped one means the device is lost"
     )]
     pub(crate) fn wait_for<T>(&self, rx: &Receiver<T>) -> T {
-        let start = Instant::now();
-        loop {
-            // `PollType::Poll` neither waits nor names a submission, so
-            // neither `PollError` (a wait timeout, a wrong submission index)
-            // can occur; were one returned, `rx` stays empty and the loop
-            // polls again.
+        // `PollType::Poll` neither waits nor names a submission, so neither
+        // `PollError` (a wait timeout, a wrong submission index) can occur;
+        // were one returned, `rx` stays empty and the loop polls again.
+        let result = wait_on_channel(rx, gpu_timeout(), &GPU_STALLED, || {
             if let Err(e) = self.device.poll(wgpu::PollType::Poll) {
                 eprintln!("ferrotensor: non-blocking device poll failed: {e}");
             }
-            match rx.try_recv() {
-                Ok(value) => return value,
-                Err(TryRecvError::Empty) if start.elapsed() < SPIN_WAIT => std::thread::yield_now(),
-                Err(TryRecvError::Empty) => std::thread::sleep(POLL_SLEEP),
-                Err(TryRecvError::Disconnected) => panic!("GPU callback dropped"),
-            }
+        });
+        match result {
+            Ok(value) => value,
+            Err(WaitFailure::Disconnected) => panic!("GPU callback dropped"),
+            Err(WaitFailure::Stalled(waited)) => panic!(
+                "the GPU did not finish its work within the wait limit (waited {waited:?}); \
+                 the driver may be stuck. Check it (nvidia-smi, dmesg), or raise the limit \
+                 with {GPU_TIMEOUT_ENV} (seconds; 0 waits without a limit)"
+            ),
         }
     }
 
@@ -864,6 +949,50 @@ mod tests {
 
     use super::*;
     use std::sync::RwLock;
+
+    #[test]
+    fn gpu_timeout_env_value_is_seconds_zero_for_none_default_otherwise() {
+        let default = Some(DEFAULT_GPU_TIMEOUT);
+        assert_eq!(gpu_timeout_from_env_value(None), default);
+        assert_eq!(gpu_timeout_from_env_value(Some(" ")), default);
+        assert_eq!(gpu_timeout_from_env_value(Some("abc")), default);
+        assert_eq!(gpu_timeout_from_env_value(Some("0")), None);
+        assert_eq!(
+            gpu_timeout_from_env_value(Some(" 30 ")),
+            Some(Duration::from_secs(30))
+        );
+    }
+
+    #[test]
+    fn wait_on_channel_gives_up_after_the_limit_then_fails_at_once() {
+        let (_tx, rx) = std::sync::mpsc::channel::<u32>();
+        let stalled = AtomicBool::new(false);
+        let first = wait_on_channel(&rx, Some(Duration::from_millis(30)), &stalled, || {});
+        assert!(
+            matches!(first, Err(WaitFailure::Stalled(w)) if w >= Duration::from_millis(30)),
+            "{first:?}"
+        );
+        let mut polled = false;
+        let start = Instant::now();
+        let second = wait_on_channel(&rx, Some(Duration::from_secs(600)), &stalled, || {
+            polled = true;
+        });
+        assert_eq!(second, Err(WaitFailure::Stalled(Duration::ZERO)));
+        assert!(!polled && start.elapsed() < Duration::from_secs(1));
+    }
+
+    #[test]
+    fn wait_on_channel_returns_the_value_and_reports_a_dropped_sender() {
+        let (tx, rx) = std::sync::mpsc::channel::<u32>();
+        tx.send(7).expect("receiver alive");
+        let stalled = AtomicBool::new(false);
+        assert_eq!(wait_on_channel(&rx, None, &stalled, || {}), Ok(7));
+        drop(tx);
+        assert_eq!(
+            wait_on_channel(&rx, None, &stalled, || {}),
+            Err(WaitFailure::Disconnected)
+        );
+    }
 
     fn storage() -> Arc<Storage> {
         Arc::new(Storage::Cpu(RwLock::new(Vec::new())))

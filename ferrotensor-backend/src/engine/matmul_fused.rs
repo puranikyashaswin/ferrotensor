@@ -21,8 +21,8 @@
 //! sends those columns to the `U` buffer.
 //!
 //! [`ComputeEngine::matmul_fused_into`] runs the cooperative-matrix kernel
-//! when the device has it and
-//! [`EXPERIMENTAL_ENV`](crate::adapters::EXPERIMENTAL_ENV) is `1`.
+//! when the device has it and routing to it is on (see
+//! [`CoopPolicy`](crate::adapters::CoopPolicy)).
 //! [`ComputeEngine::matmul_fused_reference_into`] runs the same product on any
 //! device through a plain kernel with one thread per output element that
 //! shares the loaders' and epilogues' element code and rounds `a` to f16 like

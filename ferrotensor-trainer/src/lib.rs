@@ -39,6 +39,7 @@ pub mod peft;
 pub mod pissa;
 pub mod pretrain;
 pub mod scaler;
+pub mod stall;
 
 pub use classify::{ClassifierStepStats, ClassifierTrainer};
 pub use data::{
@@ -48,6 +49,7 @@ pub use data::{
 pub use demo::{print_banner, run_demo, DemoConfig};
 pub use dpo::{DpoMeans, DpoStats};
 pub use scaler::{GradScaler, GradScalerStats};
+pub use stall::{StallGuard, DEFAULT_STALL_LIMIT};
 
 pub use distributed::FileGradSyncConfig;
 pub use head_loss::{
@@ -146,6 +148,10 @@ pub struct Trainer {
     /// [`with_deferred_loss_readback`](Self::with_deferred_loss_readback)).
     pub defer_loss_readback: bool,
     optimizer_step_count: usize,
+    /// Stops the run when it can no longer train (see [`StallGuard`]).
+    pub stall_guard: StallGuard,
+    /// Optimizer steps skipped in a row for a non-finite gradient norm.
+    skipped_in_a_row: u32,
     /// Per-row loss buffers of the current window, not yet read back.
     pending_rows: Vec<UnifiedTensor>,
     /// Stats of the sequences trained so far and not yet returned, in order.
@@ -163,6 +169,10 @@ struct DeferredStats {
     /// `Trainer::pending_rows`, and its rows there.
     rows: Option<(usize, std::ops::Range<usize>)>,
 }
+
+/// Optimizer steps skipped in a row after which the cooperative-matrix
+/// kernels are turned off and training continues on the f32 kernels.
+pub const COOP_FALLBACK_SKIPS: u32 = 3;
 
 /// The most sequences in a micro-batch that is padded to a multiple of
 /// [`SMALL_BATCH_BUCKET`] when [`Trainer::length_bucket`] is 0.
@@ -234,6 +244,8 @@ impl Trainer {
             dropout_seed: 0,
             defer_loss_readback: false,
             optimizer_step_count: 0,
+            stall_guard: StallGuard::default(),
+            skipped_in_a_row: 0,
             pending_rows: Vec::new(),
             deferred: Vec::new(),
             backward_mark: None,
@@ -299,6 +311,14 @@ impl Trainer {
     /// The CLI does not call this.
     pub fn with_grad_scaler(mut self, scaler: GradScaler) -> Self {
         self.scaler = Some(scaler);
+        self
+    }
+
+    /// Stop with an error after `limit` optimizer steps in a row that were
+    /// skipped, or that had a non-finite loss (default
+    /// [`DEFAULT_STALL_LIMIT`]; 0 never stops).
+    pub fn with_stall_limit(mut self, limit: u32) -> Self {
+        self.stall_guard = StallGuard::new(limit);
         self
     }
 
@@ -439,7 +459,7 @@ impl Trainer {
         if !self.head_on_supervised_rows {
             return None;
         }
-        let vocab = *self.model.lm_head.weight.data.shape.last()?;
+        let vocab = self.model.lm_head.out_features();
         HeadRows::select(targets, masks, sequences, vocab)
     }
 
@@ -469,7 +489,7 @@ impl Trainer {
         positions: usize,
     ) -> Result<HeadOut, TrainError> {
         let rows = head.map_or(positions, |h| h.positions.len());
-        let vocab = self.model.lm_head.weight.data.shape.last().copied();
+        let vocab = Some(self.model.lm_head.out_features());
         let head_rows = head.map(|h| h.positions.as_slice());
         let chunk_rows = vocab
             .filter(|_| self.model.supports_head_input())
@@ -480,12 +500,23 @@ impl Trainer {
                     self.model
                         .forward_head_input(&self.engine, ids, dropout_seed, head_rows)
                 }
-                Tokens::Batch(batch) => self.model.forward_batch_head_input(
-                    &self.engine,
-                    batch,
-                    dropout_seed,
-                    head_rows,
-                ),
+                Tokens::Batch(batch, lens) => head_rows
+                    .and_then(|rows| {
+                        self.model.forward_batch_head_input_packed(
+                            &self.engine,
+                            (batch, lens),
+                            dropout_seed,
+                            rows,
+                        )
+                    })
+                    .or_else(|| {
+                        self.model.forward_batch_head_input(
+                            &self.engine,
+                            batch,
+                            dropout_seed,
+                            head_rows,
+                        )
+                    }),
             };
             let hidden = hidden.ok_or_else(|| {
                 TrainError("the model gave no hidden states for the chunked head".into())
@@ -501,11 +532,14 @@ impl Trainer {
                 self.model
                     .forward_with_dropout(&self.engine, ids, 0, None, None, dropout_seed)
             }
-            (Tokens::Batch(batch), Some(rows)) => {
-                self.model
-                    .forward_batch_head_rows(&self.engine, batch, dropout_seed, rows)
-            }
-            (Tokens::Batch(batch), None) => {
+            (Tokens::Batch(batch, lens), Some(rows)) => self
+                .model
+                .forward_batch_head_rows_packed(&self.engine, (batch, lens), dropout_seed, rows)
+                .unwrap_or_else(|| {
+                    self.model
+                        .forward_batch_head_rows(&self.engine, batch, dropout_seed, rows)
+                }),
+            (Tokens::Batch(batch, _), None) => {
                 self.model
                     .forward_batch_with_dropout(&self.engine, batch, dropout_seed)
             }
@@ -547,26 +581,10 @@ impl Trainer {
             // loss node below carries the hidden states' gradient.
             (HeadOut::Hidden { hidden, chunk_rows }, labels) => {
                 let head = &self.model.lm_head;
-                let vocab = head.weight.data.shape.last().copied().unwrap_or(0);
+                let vocab = head.out_features();
                 let width = hidden.data.shape.last().copied().unwrap_or(1).max(1);
                 let rows = hidden.data.shape.iter().product::<usize>() / width;
-                // A spec that does not fit the rows is an error. After
-                // these checks `None` means that nothing is supervised.
-                check_row_split(rows, vocab, sequences)?;
-                let spec = match labels {
-                    Labels::Full(targets, masks) => {
-                        masked_ce_rows(rows, vocab, targets, masks, sequences, seed)
-                    }
-                    Labels::Gathered(head_rows) => {
-                        if head_rows.positions.len() != rows {
-                            return Err(TrainError(format!(
-                                "{} head rows for {rows} rows of hidden states",
-                                head_rows.positions.len()
-                            )));
-                        }
-                        head_rows.ce_rows(rows, seed)
-                    }
-                };
+                let spec = head_spec(rows, vocab, labels, sequences, seed)?;
                 match spec {
                     Some(spec) => Some(run_chunked_head(
                         head,
@@ -602,7 +620,9 @@ impl Trainer {
             // previous backward pass keeps the host one micro-batch ahead
             // (this forward is already submitted and keeps the GPU busy).
             if let Some(mark) = self.backward_mark.take() {
-                self.ctx.wait_for_submission(mark);
+                self.ctx
+                    .try_wait_for_submission(mark)
+                    .map_err(|e| TrainError(e.to_string()))?;
             }
             let _tag = self.ctx.memory().scope(MemoryCategory::BackwardScratch);
             loss.backward(&self.engine);
@@ -695,6 +715,34 @@ impl Trainer {
         Some(packed)
     }
 
+    /// Counts a skipped optimizer step, and after
+    /// [`COOP_FALLBACK_SKIPS`] in a row, or one at a loss scale that cannot
+    /// fall further, turns the cooperative-matrix kernels off. A forward
+    /// activation past the f16 range overflows whatever the scale, so every
+    /// step would be skipped; the f32 kernels have no such limit. The skipped
+    /// steps stay counted by the scaler.
+    fn note_skipped_step(&mut self) {
+        self.skipped_in_a_row += 1;
+        if !self.engine.coop_matmul_active() {
+            return;
+        }
+        let at_floor = self
+            .scaler
+            .as_ref()
+            .is_some_and(|s| s.scale_factor() <= 1.0);
+        if self.skipped_in_a_row >= COOP_FALLBACK_SKIPS || at_floor {
+            self.engine.disable_coop();
+            log::warn!(
+                "{} optimizer steps in a row were skipped for a non-finite gradient; \
+                 the f16 cooperative-matrix kernels are off from now on and training \
+                 continues on the f32 kernels (set FERROTENSOR_EXPERIMENTAL=0 to start \
+                 without them)",
+                self.skipped_in_a_row
+            );
+            self.skipped_in_a_row = 0;
+        }
+    }
+
     /// Sync, unscale, clip and apply the accumulated gradients.
     fn apply_gradients(
         &mut self,
@@ -734,10 +782,16 @@ impl Trainer {
         };
         let norm = scaled_norm * unscale.unwrap_or(1.0);
         stats.grad_norm = Some(norm);
+        // A window with no supervised tokens has no loss to judge.
+        let loss_not_finite = stats.tokens > 0 && !stats.loss.is_finite();
         let Some(unscale) = unscale else {
             log::warn!("gradient norm is {scaled_norm}; skipping optimizer step");
-            return Ok(());
+            // The coop fallback (three skips) acts first; the stall guard
+            // stops the run only if f32 kernels skip as well.
+            self.note_skipped_step();
+            return self.stall_guard.record(true, loss_not_finite);
         };
+        self.skipped_in_a_row = 0;
         let clip = match self.clip_grad_norm {
             Some(max_norm) if norm > max_norm => max_norm / (norm + 1e-6),
             _ => 1.0,
@@ -785,7 +839,7 @@ impl Trainer {
             .map_err(TrainError)?;
         self.optimizer_step_count += 1;
         stats.optimizer_step = true;
-        Ok(())
+        self.stall_guard.record(false, loss_not_finite)
     }
 
     /// Train on every sequence of `batch`. Sequences without supervised
@@ -859,6 +913,7 @@ impl Trainer {
             .unwrap_or(0);
         let padded_len = padded_length(longest, chunk.len(), self.length_bucket);
         let mut inputs = Vec::with_capacity(chunk.len());
+        let mut lens = Vec::with_capacity(chunk.len());
         let mut targets = Vec::with_capacity(chunk.len() * padded_len);
         let mut masks = Vec::with_capacity(chunk.len() * padded_len);
         for &(input_ids, target_ids, loss_mask) in chunk {
@@ -867,6 +922,7 @@ impl Trainer {
             let mut row = input_ids[..len].to_vec();
             row.resize(padded_len, pad);
             inputs.push(row);
+            lens.push(len);
             targets.extend_from_slice(&target_ids[..len]);
             targets.resize(targets.len() + padded_len - len, pad);
             masks.extend((0..len).map(|i| loss_mask.get(i).copied().unwrap_or(0)));
@@ -878,7 +934,7 @@ impl Trainer {
         let out = {
             let _tag = self.ctx.memory().scope(MemoryCategory::Activations);
             self.forward_to_head(
-                Tokens::Batch(&rows),
+                Tokens::Batch(&rows, &lens),
                 dropout_seed,
                 head.as_ref(),
                 padded_len * chunk.len(),
@@ -1034,6 +1090,39 @@ impl GpuCrossEntropy {
     }
 }
 
+/// The targets and gradient weights for the `rows` rows of hidden states of a
+/// chunked head over `vocab` classes. A spec that does not fit the rows is an
+/// error; after that, `None` means that nothing is supervised.
+fn head_spec(
+    rows: usize,
+    vocab: usize,
+    labels: Labels<'_>,
+    sequences: usize,
+    seed: f32,
+) -> Result<Option<CeRows>, TrainError> {
+    match labels {
+        Labels::Full(targets, masks) => {
+            // One row per padded position: the rows split over the sequences.
+            check_row_split(rows, vocab, sequences)?;
+            Ok(masked_ce_rows(rows, vocab, targets, masks, sequences, seed))
+        }
+        Labels::Gathered(head_rows) => {
+            // The supervised rows of every sequence together: any count is
+            // valid, and `ranges` says which rows belong to which sequence.
+            if vocab == 0 {
+                return Err(TrainError("the head has no classes".into()));
+            }
+            if head_rows.positions.len() != rows {
+                return Err(TrainError(format!(
+                    "{} head rows for {rows} rows of hidden states",
+                    head_rows.positions.len()
+                )));
+            }
+            Ok(head_rows.ce_rows(rows, seed))
+        }
+    }
+}
+
 /// What a micro-batch's loss is computed against.
 enum Labels<'a> {
     /// Logits of every position, with one target and mask entry per row.
@@ -1047,8 +1136,10 @@ enum Labels<'a> {
 enum Tokens<'a> {
     /// One sequence.
     One(&'a [u32]),
-    /// Equally long sequences, as for `forward_batch`.
-    Batch(&'a [&'a [u32]]),
+    /// Equally long sequences, as for `forward_batch`, and the real length
+    /// of each before its padding on the right. With supervised head rows
+    /// the blocks run on the real rows only (`forward_batch_head_*_packed`).
+    Batch(&'a [&'a [u32]], &'a [usize]),
 }
 
 /// What a forward pass leaves for the loss.
@@ -1457,7 +1548,7 @@ pub fn masked_cross_entropy_from_logits(
 #[cfg(test)]
 #[allow(clippy::expect_used)]
 mod tests {
-    use super::{masked_cross_entropy_from_logits, padded_length};
+    use super::{head_spec, masked_cross_entropy_from_logits, padded_length, HeadRows, Labels};
     use crate::data::TrainingExample;
 
     #[test]
@@ -1469,6 +1560,48 @@ mod tests {
         assert_eq!(padded_length(61, 3, 0), 61);
         assert_eq!(padded_length(61, 4, 0), 61);
         assert_eq!(padded_length(214, 8, 0), 214);
+    }
+
+    /// Two sequences of 2,048 positions whose supervised positions (the
+    /// response tokens) number 600 and 413, so the gathered head has 1,013
+    /// rows: more than a Qwen-sized head forms whole, and odd.
+    #[test]
+    fn gathered_head_rows_need_no_even_split_over_the_sequences() {
+        let (seq_len, supervised) = (2_048_usize, [600_usize, 413]);
+        let vocab = 151_936;
+        let mut masks = vec![0u8; 2 * seq_len];
+        for (s, &count) in supervised.iter().enumerate() {
+            // The response is the tail of the real tokens, which end at 1,500.
+            masks[s * seq_len + 1_500 - count..s * seq_len + 1_500].fill(1);
+        }
+        let targets = vec![5u32; 2 * seq_len];
+        let head = HeadRows::select(&targets, &masks, 2, vocab).expect("some rows are supervised");
+        assert_eq!(head.positions.len(), 1_013);
+        let spec = head_spec(1_013, vocab, Labels::Gathered(&head), 2, 1.0)
+            .expect("a gathered head with an odd row count is valid")
+            .expect("rows are supervised");
+        assert_eq!(spec.tokens, vec![600, 413]);
+        assert_eq!(spec.ranges, vec![0..600, 600..1_013]);
+        // Each row's weight is seed over the supervised tokens of its sequence.
+        assert_eq!(spec.weights[0], 1.0 / 600.0);
+        assert_eq!(spec.weights[1_012], 1.0 / 413.0);
+    }
+
+    #[test]
+    fn full_head_rows_must_split_over_the_sequences() {
+        let targets = vec![5u32; 7];
+        let masks = vec![1u8; 7];
+        let err = head_spec(7, 10, Labels::Full(&targets, &masks), 2, 1.0)
+            .err()
+            .expect("7 rows are not 2 sequences");
+        assert_eq!(
+            err.to_string(),
+            "7 rows do not split into 2 equally long sequences"
+        );
+        let spec = head_spec(8, 10, Labels::Full(&[5; 8], &[1; 8]), 2, 1.0)
+            .expect("8 rows split")
+            .expect("rows are supervised");
+        assert_eq!(spec.tokens, vec![4, 4]);
     }
 
     #[test]

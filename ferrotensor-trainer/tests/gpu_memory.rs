@@ -32,8 +32,9 @@ fn f16_bytes(n: usize) -> u64 {
 }
 
 /// Frozen weights of `write_tiny_llama` built with f16 weights:
-/// `(total, of which f16)`. Linear layers, the tied head and the frozen
-/// embedding are f16; the norms stay f32.
+/// `(total, of which f16)`. Linear layers and the frozen
+/// embedding are f16; the norms stay f32. The tied head reads the embedding
+/// table, so it adds no tensor of its own.
 fn tiny_base_weight_bytes() -> (u64, u64) {
     let kv = HIDDEN / HEADS * KV_HEADS;
     let linears = [
@@ -46,7 +47,7 @@ fn tiny_base_weight_bytes() -> (u64, u64) {
         HIDDEN * FFN,    // down
     ];
     let f16: u64 = LAYERS as u64 * linears.iter().map(|&n| f16_bytes(n)).sum::<u64>()
-        + 2 * f16_bytes(VOCAB * HIDDEN); // tied head and embedding
+        + f16_bytes(VOCAB * HIDDEN); // embedding, which the tied head reads
     let f32 = LAYERS as u64 * 2 * f32_bytes(HIDDEN) // two norms per layer
         + f32_bytes(HIDDEN); // final norm
     (f16 + f32, f16)
@@ -66,6 +67,16 @@ fn tiny_lora_bytes() -> u64 {
     .map(|&(i, o)| f32_bytes(i * r) + f32_bytes(r * o))
     .sum();
     LAYERS as u64 * per_layer
+}
+
+/// The f16 overflow counter of the cooperative-matrix kernels: one u32 on a
+/// device that has them, whether or not they are routed.
+fn counter_bytes(gpu: &Gpu) -> u64 {
+    if gpu.ctx.cooperative_matrix().is_empty() {
+        0
+    } else {
+        4
+    }
 }
 
 fn assert_consistent(s: &MemorySnapshot) {
@@ -114,7 +125,7 @@ fn memory_report_adds_up_and_does_not_change_training() {
     }
     assert_eq!(
         load.live.live_bytes - load.live.pool_slack_bytes,
-        base + lora
+        base + lora + counter_bytes(&gpu_on)
     );
     assert!(!load.peak.largest.is_empty());
 
@@ -182,7 +193,7 @@ fn memory_report_adds_up_and_does_not_change_training() {
         );
         assert_eq!(
             live.live_bytes - live.pool_slack_bytes,
-            base + lora + moments,
+            base + lora + moments + counter_bytes(&gpu_on),
             "something else stayed live"
         );
     }

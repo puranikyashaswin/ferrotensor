@@ -8,10 +8,14 @@
 
 #![allow(clippy::unwrap_used)]
 
+#[path = "common/gpu_lock.rs"]
+mod gpu_lock;
+
 use ferrotensor_backend::{
     AdamParams, ComputeEngine, LoraGrad, LoraMirror, LoraProj, UnifiedTensor, WgpuContext,
     LORA_GROUP_MAX_RANK,
 };
+use gpu_lock::GpuLock;
 use std::sync::OnceLock;
 
 struct Gpu {
@@ -19,13 +23,18 @@ struct Gpu {
     engine: ComputeEngine,
 }
 
-fn gpu() -> &'static Gpu {
+/// The shared GPU and the lock that keeps every other test of this binary
+/// off it; hold the lock (`let (_lock, g) = gpu();`) for the whole test.
+fn gpu() -> (GpuLock, &'static Gpu) {
+    // Take the lock before the first test creates the device.
+    let lock = gpu_lock::lock();
     static GPU: OnceLock<Gpu> = OnceLock::new();
-    GPU.get_or_init(|| {
+    let gpu = GPU.get_or_init(|| {
         let ctx = pollster::block_on(WgpuContext::new());
         let engine = ComputeEngine::new(&ctx);
         Gpu { ctx, engine }
-    })
+    });
+    (lock, gpu)
 }
 
 /// Deterministic pseudo-random values in [-1, 1).
@@ -44,11 +53,11 @@ fn rand_vec(n: usize, seed: u64) -> Vec<f32> {
 }
 
 fn upload(data: &[f32], shape: &[usize]) -> UnifiedTensor {
-    UnifiedTensor::new(&gpu().ctx, data, shape)
+    UnifiedTensor::new(&gpu().1.ctx, data, shape)
 }
 
 fn read(t: &UnifiedTensor) -> Vec<f32> {
-    pollster::block_on(t.to_vec(&gpu().ctx)).unwrap()
+    pollster::block_on(t.to_vec(&gpu().1.ctx)).unwrap()
 }
 
 #[track_caller]
@@ -148,6 +157,43 @@ const CASES: &[Case] = &[
         spare: 0,
         k: 1000,
     },
+    // Row counts around the tile of the gradient kernel: below it, an exact
+    // tile, one row more, and more rows than the most tiles allow.
+    Case {
+        m: 7,
+        ns: &[70, 33, 33],
+        rank: 8,
+        spare: 0,
+        k: 45,
+    },
+    Case {
+        m: 64,
+        ns: &[70, 33, 33],
+        rank: 8,
+        spare: 0,
+        k: 45,
+    },
+    Case {
+        m: 65,
+        ns: &[70, 33, 33],
+        rank: 8,
+        spare: 0,
+        k: 45,
+    },
+    Case {
+        m: 4100,
+        ns: &[96, 40, 40],
+        rank: 8,
+        spare: 0,
+        k: 70,
+    },
+    Case {
+        m: 4100,
+        ns: &[130],
+        rank: 5,
+        spare: 0,
+        k: 70,
+    },
 ];
 
 /// The inputs of one case, as host vectors.
@@ -185,7 +231,7 @@ fn data(c: &Case, seed: u64) -> Data {
 #[test]
 #[ignore = "needs a GPU; run with --ignored --test-threads=1"]
 fn ub_grouped_matches_cpu() {
-    let g = gpu();
+    let (_lock, g) = gpu();
     for (seed, c) in CASES.iter().enumerate() {
         let d = data(c, 100 * seed as u64);
         let (m, rank, ld) = (c.m, c.rank, c.ld());
@@ -204,8 +250,7 @@ fn ub_grouped_matches_cpu() {
             })
             .collect();
         g.engine.lora_ub_grouped(&g.ctx, &u, &projs).unwrap();
-        for p in 0..c.ns.len() {
-            let n = c.ns[p];
+        for (p, (&n, y_p)) in c.ns.iter().zip(&y).enumerate() {
             let mut want = d.y[p].clone();
             for i in 0..m {
                 for col in 0..n {
@@ -219,7 +264,7 @@ fn ub_grouped_matches_cpu() {
             }
             assert_close(
                 &format!("ub {} projection {p}", c.name()),
-                &read(&y[p]),
+                &read(y_p),
                 &want,
                 1e-5,
                 1e-5,
@@ -231,7 +276,7 @@ fn ub_grouped_matches_cpu() {
 #[test]
 #[ignore = "needs a GPU; run with --ignored --test-threads=1"]
 fn du_grouped_matches_cpu_and_leaves_other_columns() {
-    let g = gpu();
+    let (_lock, g) = gpu();
     for (seed, c) in CASES.iter().enumerate() {
         let d = data(c, 100 * seed as u64 + 50);
         let (m, rank, ld) = (c.m, c.rank, c.ld());
@@ -271,7 +316,7 @@ fn du_grouped_matches_cpu_and_leaves_other_columns() {
 #[test]
 #[ignore = "needs a GPU; run with --ignored --test-threads=1"]
 fn grads_grouped_match_cpu_when_accumulating_and_storing() {
-    let g = gpu();
+    let (_lock, g) = gpu();
     for (seed, c) in CASES.iter().enumerate() {
         let d = data(c, 100 * seed as u64 + 70);
         let (m, rank, ld, k) = (c.m, c.rank, c.ld(), c.k);
@@ -364,8 +409,79 @@ fn grads_grouped_match_cpu_when_accumulating_and_storing() {
 
 #[test]
 #[ignore = "needs a GPU; run with --ignored --test-threads=1"]
+fn zero_b_gives_zero_grad_a_exactly_and_the_right_grad_b() {
+    let (_lock, g) = gpu();
+    for (seed, c) in CASES.iter().enumerate() {
+        let d = data(c, 100 * seed as u64 + 5000);
+        let (m, rank, ld, k) = (c.m, c.rank, c.ld(), c.k);
+        let zeros: Vec<_> = (0..c.ns.len())
+            .map(|p| upload(&vec![0.0; rank * c.ns[p]], &[rank, c.ns[p]]))
+            .collect();
+        let dy: Vec<_> = (0..c.ns.len())
+            .map(|p| upload(&d.dy[p], &[m, c.ns[p]]))
+            .collect();
+        let du = upload(&vec![f32::NAN; m * ld], &[m, ld]);
+        let projs: Vec<_> = (0..c.ns.len())
+            .map(|p| LoraProj {
+                b: &zeros[p],
+                act: &dy[p],
+                scale: scale(p),
+            })
+            .collect();
+        g.engine.lora_du_grouped(&g.ctx, &du, &projs).unwrap();
+        let (x, u) = (upload(&d.x, &[m, k]), upload(&d.u, &[m, ld]));
+        let ga: Vec<_> = (0..c.ns.len())
+            .map(|_| upload(&vec![f32::NAN; k * rank], &[k, rank]))
+            .collect();
+        let gb: Vec<_> = (0..c.ns.len())
+            .map(|p| upload(&vec![f32::NAN; rank * c.ns[p]], &[rank, c.ns[p]]))
+            .collect();
+        let gp: Vec<_> = (0..c.ns.len())
+            .map(|p| LoraGrad {
+                dy: &dy[p],
+                grad_a: &ga[p],
+                grad_b: &gb[p],
+                scale: scale(p),
+            })
+            .collect();
+        g.engine
+            .lora_grads_grouped(&g.ctx, [&x, &u, &du], &gp, 0.0)
+            .unwrap();
+        for p in 0..c.ns.len() {
+            // B = 0 makes dU = 0 (the NaN fill is overwritten), so every
+            // element of grad_A is exactly 0, not just close to it.
+            assert!(
+                read(&ga[p]).iter().all(|v| *v == 0.0),
+                "grad_A of {} projection {p} is not 0",
+                c.name()
+            );
+            let n = c.ns[p];
+            let mut want_b = vec![0.0f32; rank * n];
+            for j in 0..rank {
+                for col in 0..n {
+                    let mut acc = 0.0f64;
+                    for i in 0..m {
+                        acc +=
+                            f64::from(d.u[i * ld + p * rank + j]) * f64::from(d.dy[p][i * n + col]);
+                    }
+                    want_b[j * n + col] = (f64::from(scale(p)) * acc) as f32;
+                }
+            }
+            assert_close(
+                &format!("grad_B {} projection {p}", c.name()),
+                &read(&gb[p]),
+                &want_b,
+                1e-3,
+                1e-4,
+            );
+        }
+    }
+}
+
+#[test]
+#[ignore = "needs a GPU; run with --ignored --test-threads=1"]
 fn reducing_kernels_give_the_same_bits_every_run() {
-    let g = gpu();
+    let (_lock, g) = gpu();
     let c = &CASES[1];
     let d = data(c, 4242);
     let (m, rank, ld, k) = (c.m, c.rank, c.ld(), c.k);
@@ -417,7 +533,7 @@ fn reducing_kernels_give_the_same_bits_every_run() {
 #[test]
 #[ignore = "needs a GPU; run with --ignored --test-threads=1"]
 fn grouped_kernels_reject_what_they_cannot_run() {
-    let g = gpu();
+    let (_lock, g) = gpu();
     let (m, n, rank) = (8usize, 16usize, 4usize);
     let u = upload(&rand_vec(m * 3 * rank, 1), &[m, 3 * rank]);
     let b: Vec<_> = (0..4)
@@ -531,7 +647,7 @@ const LAYOUTS: &[Layout] = &[
 #[test]
 #[ignore = "needs a GPU; run with --ignored --test-threads=1"]
 fn mirror_equals_f16_of_a_bit_for_bit_after_each_optimizer_step() {
-    let g = gpu();
+    let (_lock, g) = gpu();
     for (case, l) in LAYOUTS.iter().enumerate() {
         let seed = 10_000 * case as u64;
         let (rows, ld, rank) = (l.rows, l.ld, l.rank);
@@ -624,7 +740,7 @@ fn mirror_equals_f16_of_a_bit_for_bit_after_each_optimizer_step() {
 #[test]
 #[ignore = "needs a GPU; run with --ignored --test-threads=1"]
 fn mirror_rounds_ties_to_even_and_keeps_subnormals_and_signed_zero() {
-    let g = gpu();
+    let (_lock, g) = gpu();
     let (rows, ld, rank) = (4usize, 8usize, 8usize);
     let ulp = 2.0f32.powi(-10);
     let half_ulp = ulp / 2.0;
@@ -665,7 +781,7 @@ fn mirror_rounds_ties_to_even_and_keeps_subnormals_and_signed_zero() {
 #[test]
 #[ignore = "needs a GPU; run with --ignored --test-threads=1"]
 fn mirror_matches_the_host_conversion_for_every_kind_of_f32() {
-    let g = gpu();
+    let (_lock, g) = gpu();
     // (f32 bits, f16 bits): the expected value is written out, and the host
     // conversion must agree with it too.
     #[rustfmt::skip]
@@ -770,7 +886,7 @@ fn mirror_matches_the_host_conversion_for_every_kind_of_f32() {
 #[test]
 #[ignore = "needs a GPU; run with --ignored --test-threads=1"]
 fn mirror_rejects_layouts_it_cannot_copy_whole_words_for() {
-    let g = gpu();
+    let (_lock, g) = gpu();
     let (rows, ld, rank) = (4usize, 24usize, 8usize);
     let dst = UnifiedTensor::from_f32_as_f16(&g.ctx, &vec![0.0; rows * ld], &[rows, ld]);
     let a = upload(&rand_vec(rows * rank, 1), &[rows, rank]);

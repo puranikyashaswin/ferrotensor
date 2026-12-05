@@ -2,6 +2,7 @@
 
 use crate::context::Dispatch;
 use crate::kernel_timing::KernelLabel;
+use crate::profile::GpuCounters;
 use crate::{UnifiedTensor, WgpuContext};
 use std::cell::OnceCell;
 use std::collections::HashMap;
@@ -24,6 +25,7 @@ mod lora_group;
 mod matmul;
 mod matmul_fused;
 mod misc;
+mod multirow;
 mod norm;
 mod q8;
 mod quant;
@@ -32,8 +34,8 @@ mod small_m;
 mod training;
 
 pub use attention::{AttentionOptions, RopeFreqs, RopeTableError};
-pub(crate) use coop::autotune_requested;
-pub use coop::{AutotuneReport, CoopConfig, CoopTile, AUTOTUNE_ENV};
+pub(crate) use coop::{autotune_requested, coop_check_failed};
+pub use coop::{AutotuneReport, CoopConfig, CoopTile, AUTOTUNE_ENV, MIN_ROWS as COOP_MIN_ROWS};
 pub use flash_coop::FLASH_COOP_ENV;
 pub use fused_decode::QkvSplit;
 pub use lora_group::{LoraGrad, LoraMirror, LoraProj, LORA_GROUP_MAX, LORA_GROUP_MAX_RANK};
@@ -447,6 +449,11 @@ pub struct ComputeEngine {
     small_m_max_threads: u32,
     /// Workgroups a small-M matmul's K split aims for on this device.
     split_target: u32,
+    /// Whether `a^T @ b` products skip the thin kernel for the 64x64-tile kernel.
+    transposed_a_skips_thin: bool,
+    /// Whether f16 and f32 products of 16 to 256 rows skip the small-M kernel
+    /// for the 64x64-tile kernel.
+    small_m_skips: bool,
     /// The decode matvec kernels, compiled the first time a variant runs.
     decode_matvec: decode_matvec::DecodeMatvec,
     /// The wide decode matvec kernels, compiled the first time a variant runs;
@@ -455,6 +462,14 @@ pub struct ComputeEngine {
     /// The decode matvec kernel `Auto` runs, read once from
     /// `FERROTENSOR_DECODE_MATVEC` when the engine is built.
     decode_mode: decode_matvec_wide::DecodeMode,
+    /// Whether the wide decode matvec takes the Metal tile ([`decode_matvec_wide::metal_tile`]).
+    decode_metal: bool,
+    /// The multi-row matvec kernels for 2 to 15 rows, compiled the first time
+    /// a variant runs; `None` inside is a variant this device refused.
+    multirow: multirow::MultiRow,
+    /// Whether `Auto` runs them, read once from `FERROTENSOR_MULTIROW` when
+    /// the engine is built.
+    multirow_mode: multirow::MultirowMode,
     /// The decode kernels for a weight stored `[N, K]`, reached only by a
     /// forced path; compiled the first time each runs.
     decode_nk: decode_matvec_nk::DecodeNk,
@@ -508,8 +523,18 @@ impl ComputeEngine {
     }
 
     /// Compiles every kernel for `ctx`'s device, reading its parameters from
-    /// immediates when [`WgpuContext::uses_immediates`] says so.
+    /// immediates when [`WgpuContext::uses_immediates`] says so. On a device
+    /// that runs the cooperative-matrix kernels by default, the first engine
+    /// for an adapter and driver also checks them against the scalar kernels
+    /// (see [`coop_check`](Self::coop_check)).
     pub fn new(ctx: &WgpuContext) -> Self {
+        let engine = Self::build(ctx);
+        engine.coop_first_use_check(ctx);
+        engine
+    }
+
+    /// The engine with every kernel compiled and no check run.
+    fn build(ctx: &WgpuContext) -> Self {
         let immediates = ctx.uses_immediates();
         let combined_src = if immediates {
             immediate_params(&shader_source())
@@ -590,9 +615,22 @@ impl ComputeEngine {
                 .max_compute_invocations_per_workgroup
                 .min(limits.max_compute_workgroup_size_x),
             split_target: small_m::split_target(ctx.adapter.get_info().device_type),
+            // On an Apple M2 a LoRA step of SmolLM2-135M (rank 8, 8 sequences)
+            // took 1.26 s with the thin kernel for the gradient products and
+            // 1.03 s with the tile kernel (3 December 2026).
+            transposed_a_skips_thin: ctx.adapter.get_info().backend == wgpu::Backend::Metal,
+            // On an Apple M2 the small-M kernel ran the LM-head product of a
+            // SmolLM2-135M LoRA step (168 rows, K 576, N 49,152) at about 77
+            // GFLOP/s, 123 ms, where the tile kernel runs the base projections
+            // at about 650 GFLOP/s; at batch 2 every projection took it, about
+            // 6 ms a call (3 December 2026).
+            small_m_skips: ctx.adapter.get_info().backend == wgpu::Backend::Metal,
             decode_matvec: decode_matvec::DecodeMatvec::new(ctx),
             decode_wide: decode_matvec_wide::DecodeWide::default(),
             decode_mode: decode_matvec_wide::DecodeMode::from_env(),
+            decode_metal: ctx.adapter.get_info().backend == wgpu::Backend::Metal,
+            multirow: multirow::MultiRow::default(),
+            multirow_mode: multirow::MultirowMode::from_env(),
             decode_nk: decode_matvec_nk::DecodeNk::default(),
             decode_split: std::sync::OnceLock::new(),
             decode_split_half: std::sync::OnceLock::new(),
@@ -659,6 +697,7 @@ impl ComputeEngine {
         groups: (u32, u32, u32),
         tune: Option<u64>,
     ) {
+        let started = ctx.counters.clock();
         let mut immediates = None;
         // A group that binds a buffer made for this dispatch alone is not
         // worth caching.
@@ -729,6 +768,7 @@ impl ComputeEngine {
             create()
         };
         ctx.counters.dispatches.fetch_add(1, Relaxed);
+        GpuCounters::add_since(&ctx.counters.record_nanos, started);
         ctx.record_dispatch(Dispatch {
             pipeline: Arc::clone(&kernel.pipeline),
             bind_group,
@@ -807,7 +847,11 @@ mod shader_tests {
         };
         let sources = [
             super::immediate_params(&super::shader_source()),
-            super::immediate_params(&super::small_m::source(tile, true, true)),
+            super::immediate_params(&super::small_m::source(
+                tile,
+                true,
+                super::small_m::BFormat::F16,
+            )),
         ];
         for src in &sources {
             assert!(!src.contains("var<uniform>"));

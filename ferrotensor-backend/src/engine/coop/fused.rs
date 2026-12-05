@@ -10,7 +10,6 @@
 
 use super::super::matmul_fused::Resolved;
 use super::super::{grid, immediate_params, uniform, ComputeEngine, Kernel};
-use super::plan::plan_fused;
 use super::{
     epilogue, grid_fits, grouped_raster, loader, split_k, Coop, CoopConfig, CoopKey, EpilogueKind,
     LoaderKind,
@@ -175,9 +174,7 @@ impl ComputeEngine {
                 ));
             }
             None => {
-                let Some(planned) =
-                    plan_fused(r.dims, transposed_b, (coop.target, coop.tuned), fits)
-                else {
+                let Some(planned) = coop.planned_fused(r.dims, transposed_b, fits) else {
                     return Err(format!(
                         "matmul_fused: no tile fits {m} x {n} on this device"
                     ));

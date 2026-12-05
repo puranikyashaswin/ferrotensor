@@ -32,6 +32,7 @@ use crate::kernel_timing::KernelLabel;
 use crate::shader_checks::ShaderChecks;
 use crate::{DType, ReadbackError, UnifiedTensor, WgpuContext};
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::Instant;
 
@@ -42,6 +43,7 @@ mod fused;
 mod loader;
 mod mainloop;
 mod plan;
+mod selfcheck;
 mod tiles;
 
 pub(crate) use autotune::autotune_requested;
@@ -53,16 +55,29 @@ use fused::params_vec4s;
 pub(super) use fused::{params_vec4s as kind_params_vec4s, reference_source};
 pub(super) use loader::{LoaderKind, MAX_SOURCES, SOURCE_BINDING};
 use mainloop::main_loop;
-use plan::{grid_fits, plan, split_k};
+use plan::{grid_fits, plan, plan_fused, plan_metal, split_k};
 pub use tiles::{CoopConfig, CoopTile};
 use tiles::{PAD, SUBGROUP};
 
-/// Fewest output rows routed to the kernel: decode steps and thin products
-/// stay on the f32 kernels. At 32 to 63 rows the kernel with the planner's
-/// split beat the small-M kernel in 46 of 48 products of SmolLM2 135M, 360M
-/// and 1.7B on an A10G (`matmul_bench --fused`, 20 November 2026), so those
-/// rows run here too.
-const MIN_ROWS: u32 = 32;
+/// Fewest output rows routed to the kernel: a single row is a decode step and
+/// stays on the matvec (592 us against 600 us for the head on an A10G). From 2
+/// rows up the kernel reads the weight at the bandwidth of 32 rows, while the
+/// thin and small-M kernels lose 1.2x to 5x. Head products of SmolLM2 1.7B on
+/// an A10G (`matmul_bench --fused`, 1 December 2026), in microseconds, router
+/// before this change against the coop kernel forced: at 4 rows 727 against
+/// 603 (forward) and 2148 against 429 (input gradient), at 16 rows 716 against
+/// 616 and 850 against 437, at 28 rows 1016 against 622 and 1064 against 445.
+/// Earlier, at 32 to 63 rows the kernel with the planner's split beat the
+/// small-M kernel in 46 of 48 products of SmolLM2 135M, 360M and 1.7B (20
+/// November 2026).
+pub const MIN_ROWS: u32 = 2;
+
+/// Whether the shape of a product suits the kernel, apart from whether the
+/// device runs it: an f16 weight, at least [`MIN_ROWS`] rows, and 16 or more
+/// for K and N.
+fn shape_routes(dtype: DType, (m, k, n): (u32, u32, u32)) -> bool {
+    dtype == DType::FP16 && m >= MIN_ROWS && k >= 16 && n >= 16
+}
 
 /// Fewest output rows of a product whose kernel is compiled without index
 /// bounds clamps and without loop bounding (see [`Coop::kernel`]).
@@ -133,10 +148,19 @@ pub(super) struct Coop {
     /// One `u32` counter of staging threads that clamped an `a` value (or a
     /// value the attention kernels staged).
     pub(super) overflows: UnifiedTensor,
+    /// The hardware fragment the kernels are generated for.
+    frag: Frag,
     /// The attention kernels, compiled with the matmul's.
     pub(super) flash: Option<super::flash_coop::FlashCoop>,
-    /// Whether [`EXPERIMENTAL_ENV`](crate::adapters::EXPERIMENTAL_ENV) routes f16-weight matmuls here.
-    routed: bool,
+    /// Whether f16-weight matmuls are routed here: true from the start on a
+    /// device that has the kernel, and cleared by the first-use check, an
+    /// overflow guard or [`ComputeEngine::set_coop_routed`].
+    routed: AtomicBool,
+    /// Whether `FERROTENSOR_EXPERIMENTAL=1` forced the kernels on, so that
+    /// the first-use check does not apply.
+    forced: bool,
+    /// Whether the first-use check failed, here or in an earlier run.
+    refused: AtomicBool,
     /// Workgroups a grid aims for, as for the small-M kernel.
     target: u32,
     /// Whether the `TUNED` table of `plan` applies: it was measured on a discrete GPU.
@@ -159,6 +183,17 @@ fn adapter_header(ctx: &WgpuContext) -> String {
         (&info.driver, &info.driver_info),
         &format!("{:?}", info.backend),
     )
+}
+
+/// Whether a stored first-use check says the cooperative kernels fail on
+/// `ctx`'s adapter and driver.
+pub(crate) fn coop_check_failed(ctx: &WgpuContext) -> bool {
+    selfcheck::check_path(
+        &|name| std::env::var(name).ok(),
+        autotune_cache::Platform::current(),
+    )
+    .and_then(|path| selfcheck::load(&path, &adapter_header(ctx)))
+    .is_some_and(|verdict| matches!(verdict, selfcheck::Verdict::Fail(_)))
 }
 
 /// The kernel `tile` runs a product with `b` stored as `transposed_b` says
@@ -185,39 +220,65 @@ pub(super) fn immediate_source(src: &str) -> String {
     format!("{directives}{}", immediate_params(body))
 }
 
-/// Whether `ctx` can run the kernel: f16 in shaders, 16x16x16 f16
-/// fragments accumulated in f32, and subgroups of exactly 32 threads.
-fn device_supports(ctx: &WgpuContext) -> bool {
+/// The hardware matrix a device multiplies. The tiles, the staging and the
+/// epilogue always use 16x16 logical fragments; on [`Frag::Eight`] each one is
+/// four 8x8 fragments, and only the generated text differs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(super) enum Frag {
+    /// `coop_mat8x8`: Metal on an Apple GPU.
+    Eight,
+    /// `coop_mat16x16`: Vulkan with 32-thread subgroups.
+    Sixteen,
+}
+
+/// The fragment size `ctx` runs the kernel with: f16 in shaders and either
+/// 16x16x16 f16 fragments accumulated in f32 with subgroups of exactly 32
+/// threads, or, on Metal on an Apple GPU, 8x8x8 f16 fragments accumulated in
+/// f32 (wgpu-hal reports its subgroup size as 4 to 64, and Apple GPUs run 32
+/// wide simdgroups, which the kernel's `warp = li / 32u` needs).
+fn device_supports(ctx: &WgpuContext) -> Option<Frag> {
     let wanted = wgpu::Features::SHADER_F16 | wgpu::Features::EXPERIMENTAL_COOPERATIVE_MATRIX;
+    if !ctx.device.features().contains(wanted) {
+        return None;
+    }
     let info = ctx.adapter.get_info();
-    ctx.device.features().contains(wanted)
-        && info.subgroup_min_size == SUBGROUP
-        && info.subgroup_max_size == SUBGROUP
-        && ctx
-            .cooperative_matrix()
-            .iter()
-            .any(|c| (c.m, c.n, c.k) == (16, 16, 16) && c.ab_type == "f16" && c.cr_type == "f32")
+    let has = |size: u32| {
+        ctx.cooperative_matrix().iter().any(|c| {
+            (c.m, c.n, c.k) == (size, size, size) && c.ab_type == "f16" && c.cr_type == "f32"
+        })
+    };
+    if info.subgroup_min_size == SUBGROUP && info.subgroup_max_size == SUBGROUP && has(16) {
+        Some(Frag::Sixteen)
+    } else if info.backend == wgpu::Backend::Metal && info.name.starts_with("Apple") && has(8) {
+        Some(Frag::Eight)
+    } else {
+        None
+    }
 }
 
 impl Coop {
     /// The kernels for `ctx`, or `None` when its device cannot run them.
     pub(super) fn new(ctx: &WgpuContext, target: u32) -> Option<Self> {
-        if !device_supports(ctx) {
+        let frag = device_supports(ctx)?;
+        let policy = crate::adapters::CoopPolicy::current();
+        if policy == crate::adapters::CoopPolicy::Off {
             return None;
         }
         let limits = ctx.device.limits();
-        let routed = crate::adapters::experimental_opt_in();
         let tuner = Tuner::from_env(
             &|name| std::env::var(name).ok(),
-            (routed, ctx.has_timestamps()),
+            (true, ctx.has_timestamps()),
             || adapter_header(ctx),
         );
         Some(Self {
             kernels: Mutex::new(HashMap::new()),
             fused_reduce: Mutex::new(HashMap::new()),
             overflows: UnifiedTensor::zeros(ctx, &[1]),
-            flash: Some(super::flash_coop::FlashCoop::new()),
-            routed,
+            frag,
+            flash: Some(super::flash_coop::FlashCoop::new(frag)),
+            routed: AtomicBool::new(true),
+            forced: policy == crate::adapters::CoopPolicy::Forced,
+            refused: AtomicBool::new(false),
             target,
             tuned: ctx.adapter.get_info().device_type == wgpu::DeviceType::DiscreteGpu,
             max_bytes: limits.max_compute_workgroup_storage_size,
@@ -269,6 +330,33 @@ impl Coop {
         (pick.config, pick.sample)
     }
 
+    /// The configuration the router runs an `m x k x n` product with: the
+    /// Metal tile list on 8x8 fragments, else [`plan`].
+    fn planned(
+        &self,
+        dims: (u32, u32, u32),
+        transposed_b: bool,
+        fits: impl Fn(CoopTile) -> bool,
+    ) -> Option<CoopConfig> {
+        match self.frag {
+            Frag::Eight => plan_metal(dims, transposed_b, self.target, fits),
+            Frag::Sixteen => plan(dims, transposed_b, (self.target, self.tuned), fits),
+        }
+    }
+
+    /// As [`planned`](Self::planned) for a fused product.
+    fn planned_fused(
+        &self,
+        dims: (u32, u32, u32),
+        transposed_b: bool,
+        fits: impl Fn(CoopTile) -> bool,
+    ) -> Option<CoopConfig> {
+        match self.frag {
+            Frag::Eight => plan_metal(dims, transposed_b, self.target, fits),
+            Frag::Sixteen => plan_fused(dims, transposed_b, (self.target, self.tuned), fits),
+        }
+    }
+
     fn fits(&self, tile: CoopTile, transposed_b: bool) -> bool {
         tile.threads() <= self.max_threads && tile.workgroup_bytes(transposed_b) <= self.max_bytes
     }
@@ -291,7 +379,7 @@ impl Coop {
         let unchecked = rows >= UNCHECKED_MIN_ROWS && !ShaderChecks::env_is_set();
         let mut cache = self.kernels.lock().unwrap_or_else(PoisonError::into_inner);
         Arc::clone(cache.entry((key, unchecked)).or_insert_with(|| {
-            let mut src = source(key);
+            let mut src = source_with(key, self.frag);
             if self.immediates {
                 src = immediate_source(&src);
             }
@@ -338,10 +426,46 @@ impl ComputeEngine {
     }
 
     /// Whether matmuls against f16 weights run on cooperative matrices: the
-    /// device has them and [`EXPERIMENTAL_ENV`](crate::adapters::EXPERIMENTAL_ENV) is `1`.
+    /// device has them (see [`CoopPolicy`](crate::adapters::CoopPolicy)) and
+    /// nothing has turned them off.
     #[must_use]
     pub fn coop_matmul_active(&self) -> bool {
-        self.coop.as_ref().is_some_and(|c| c.routed)
+        self.coop.as_ref().is_some_and(|c| c.routed.load(Relaxed))
+    }
+
+    /// Turns the routing of matmuls to the cooperative-matrix kernels on or
+    /// off, overriding the policy; a no-op on a device without them.
+    #[doc(hidden)]
+    pub fn set_coop_routed(&self, on: bool) {
+        if let Some(coop) = self.coop.as_ref() {
+            coop.routed.store(on, Relaxed);
+        }
+    }
+
+    /// Turns off every cooperative-matrix kernel, matmul and attention, for
+    /// the rest of the process; what the overflow guards call.
+    pub fn disable_coop(&self) {
+        self.set_coop_routed(false);
+        self.set_flash_coop(false);
+    }
+
+    /// What the cooperative-matrix kernels are doing on this engine.
+    #[must_use]
+    pub fn coop_default(&self) -> crate::adapters::CoopDefault {
+        use crate::adapters::CoopDefault;
+        let Some(coop) = self.coop.as_ref() else {
+            return CoopDefault::Off;
+        };
+        let routed = coop.routed.load(Relaxed);
+        if coop.refused.load(Relaxed) {
+            CoopDefault::Refused
+        } else if !routed {
+            CoopDefault::Off
+        } else if coop.forced {
+            CoopDefault::Forced
+        } else {
+            CoopDefault::On
+        }
     }
 
     /// Staging threads of the cooperative-matrix matmul that met an input
@@ -366,7 +490,7 @@ impl ComputeEngine {
     /// Whether [`matmul_run`](Self::matmul_run) sends an `m x k x n` product
     /// against a `dtype` weight to the cooperative-matrix kernel.
     pub(super) fn coop_routes(&self, dtype: DType, (m, k, n): (u32, u32, u32)) -> bool {
-        self.coop_matmul_active() && dtype == DType::FP16 && m >= MIN_ROWS && k >= 16 && n >= 16
+        self.coop_matmul_active() && shape_routes(dtype, (m, k, n))
     }
 
     /// Runs `out = alpha * a[M, K] @ op(b) + beta * out` (`ep`) on the
@@ -441,7 +565,7 @@ impl ComputeEngine {
                     c.split
                 ));
             }
-            None => plan(dims, transposed_b, (coop.target, coop.tuned), fits),
+            None => coop.planned(dims, transposed_b, fits),
         };
         let Some(config) = config else {
             return Err(format!(
@@ -465,8 +589,7 @@ impl ComputeEngine {
         let Some(coop) = self.coop.as_ref() else {
             return false;
         };
-        let target = (coop.target, coop.tuned);
-        let Some(config) = plan(dims, transposed_b, target, |t| coop.fits(t, transposed_b)) else {
+        let Some(config) = coop.planned(dims, transposed_b, |t| coop.fits(t, transposed_b)) else {
             return false;
         };
         let (config, tune) = coop.autotuned(
@@ -480,16 +603,18 @@ impl ComputeEngine {
             .is_some()
     }
 
-    /// Reads the autotuner's timings that have arrived, saves its cache file
-    /// and reports what it did; `None` when autotuning is off (or the
-    /// device has no cooperative matrices). The GPU work should have been
-    /// waited for, or its last timings are missed.
+    /// Reads the autotuner's timings that have arrived, settles every product
+    /// still on trial on its fastest candidate timed so far, saves the cache
+    /// file and reports what it did; `None` when autotuning is off (or the
+    /// device has no cooperative matrices). It is meant for the end of a run,
+    /// after the GPU work has been waited for; otherwise its last timings are
+    /// missed.
     pub fn autotune_finish(&self, ctx: &WgpuContext) -> Option<AutotuneReport> {
         let mut tuner = self.coop.as_ref()?.tuner()?;
         for (sample, time) in ctx.take_tune_samples() {
             tuner.record(sample, time);
         }
-        tuner.save();
+        tuner.finish();
         Some(tuner.report())
     }
 
@@ -607,11 +732,19 @@ const GROUPED_TILE_MAP: &str =
   let n0 = (within / rows) * BN;
 ";
 
-/// The WGSL of the kernel for `key`, entry point `matmul_coop`. Params are
+/// The 16x16 kernel for `key`: what the pinned source hashes of the tests
+/// are taken of.
+#[cfg(test)]
+pub(super) fn source(key: CoopKey) -> String {
+    source_with(key, Frag::Sixteen)
+}
+
+/// The WGSL of the kernel for `key` on hardware fragments of size `frag`,
+/// entry point `matmul_coop`. Params are
 /// `[M, K, N, K per slice]` and `[alpha bits, beta bits, 0, 0]`, then, for a
 /// fused loader or epilogue, its column bounds; workgroup z is the slice of
 /// K, whose sums go to `c[z * M * N ..]`.
-pub(super) fn source(key: CoopKey) -> String {
+pub(super) fn source_with(key: CoopKey, frag: Frag) -> String {
     let t = key.tile;
     let (ti, tj) = (t.wm / 16, t.wn / 16);
     let warps = t.warps();
@@ -619,10 +752,19 @@ pub(super) fn source(key: CoopKey) -> String {
     let mut store = String::new();
     for i in 0..ti {
         for j in 0..tj {
-            init.push_str(&format!(
-                "  var acc{i}_{j} = coopLoadT<coop_mat16x16<f32, C>>(&cs[0], 16u);\n"
-            ));
-            store.push_str(&store_fragment(key.epilogue, i, j));
+            match frag {
+                Frag::Sixteen => init.push_str(&format!(
+                    "  var acc{i}_{j} = coopLoadT<coop_mat16x16<f32, C>>(&cs[0], 16u);\n"
+                )),
+                Frag::Eight => {
+                    for q in 0..4 {
+                        init.push_str(&format!(
+                            "  var acc{i}_{j}_{q} = coopLoadT<coop_mat8x8<f32, C>>(&cs[0], 8u);\n"
+                        ));
+                    }
+                }
+            }
+            store.push_str(&store_fragment(key.epilogue, frag, i, j));
         }
     }
     let (a_len, b_len) = (t.a_len(), t.b_len(key.transposed_b));
@@ -710,7 +852,7 @@ fn matmul_coop(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_i
         warps_n = t.bn / t.wn,
         wm = t.wm,
         wn = t.wn,
-        main = main_loop(key),
+        main = main_loop(key, frag),
     )
 }
 
@@ -718,19 +860,43 @@ fn matmul_coop(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_i
 #[allow(clippy::expect_used, clippy::panic)]
 mod tests {
     use super::{
-        grouped_raster, immediate_source, plan, source, CoopKey, CoopTile, EpilogueKind, LoaderKind,
+        grouped_raster, immediate_source, plan, shape_routes, source, source_with, CoopKey,
+        CoopTile, EpilogueKind, Frag, LoaderKind,
     };
+    use crate::DType;
 
-    /// Every kernel, ungrouped and grouped.
+    #[test]
+    fn products_of_two_rows_up_route_to_the_kernel_and_one_row_does_not() {
+        // The head of Llama-3.2-1B (128256 columns) and a layer projection.
+        for n in [128_256, 2048] {
+            for m in [2, 8, 31, 32, 49, 256] {
+                assert!(shape_routes(DType::FP16, (m, 2048, n)), "{m} rows, n {n}");
+            }
+            assert!(!shape_routes(DType::FP16, (1, 2048, n)), "decode, n {n}");
+        }
+        assert!(!shape_routes(DType::FP32, (8, 2048, 2048)), "f32 weight");
+        assert!(!shape_routes(DType::FP16, (8, 8, 2048)), "k under 16");
+        assert!(!shape_routes(DType::FP16, (8, 2048, 8)), "n under 16");
+    }
+
+    /// Every kernel, ungrouped and grouped, of `ALL` and of the Metal-only
+    /// tiles. The pinned hashes cover [`keys_with`], which is `ALL` alone.
     fn keys() -> Vec<CoopKey> {
         let mut keys = keys_with(false);
         keys.extend(keys_with(true));
+        for grouped in [false, true] {
+            keys.extend(keys_of(&CoopTile::METAL_ONLY, grouped));
+        }
         keys
     }
 
     fn keys_with(grouped: bool) -> Vec<CoopKey> {
+        keys_of(&CoopTile::ALL, grouped)
+    }
+
+    fn keys_of(tiles: &[CoopTile], grouped: bool) -> Vec<CoopKey> {
         let mut keys = Vec::new();
-        for tile in CoopTile::ALL {
+        for &tile in tiles {
             for transposed_b in [false, true] {
                 for a_vec4 in [false, true] {
                     for b_vec8 in [false, true] {
@@ -748,6 +914,62 @@ mod tests {
             }
         }
         keys
+    }
+
+    /// The module of `src`, parsed and validated with cooperative matrices.
+    fn validated(key: CoopKey, src: &str) -> (naga::Module, naga::valid::ModuleInfo) {
+        let module = match naga::front::wgsl::parse_str(src) {
+            Ok(m) => m,
+            Err(e) => panic!("{key:?}: WGSL parse error:\n{}", e.emit_to_string(src)),
+        };
+        let mut validator = naga::valid::Validator::new(
+            naga::valid::ValidationFlags::all(),
+            naga::valid::Capabilities::COOPERATIVE_MATRIX
+                | naga::valid::Capabilities::SHADER_FLOAT16
+                | naga::valid::Capabilities::SHADER_FLOAT16_IN_FLOAT32,
+        );
+        match validator.validate(&module) {
+            Ok(info) => (module, info),
+            Err(e) => panic!("{key:?}: WGSL validation error:\n{}", e.emit_to_string(src)),
+        }
+    }
+
+    #[test]
+    fn every_kernel_validates_with_8x8_fragments_and_uses_no_16x16_one() {
+        for key in keys() {
+            let src = source_with(key, Frag::Eight);
+            validated(key, &src);
+            assert!(!src.contains("coop_mat16x16"), "{key:?}");
+            assert!(src.contains("coop_mat8x8<f16, A>"), "{key:?}");
+            assert!(src.contains("coop_mat8x8<f32, C>"), "{key:?}");
+        }
+    }
+
+    /// naga's Metal writer turns the 8x8 fragments into simdgroup matrices.
+    /// Only on macOS, where wgpu's Metal back end enables `naga/msl-out`.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn the_8x8_kernels_become_simdgroup_matrix_code_on_metal() {
+        let options = naga::back::msl::Options {
+            lang_version: (2, 3),
+            ..Default::default()
+        };
+        for key in keys() {
+            let src = source_with(key, Frag::Eight);
+            let (module, info) = validated(key, &src);
+            let (msl, _) = naga::back::msl::write_string(
+                &module,
+                &info,
+                &options,
+                &naga::back::msl::PipelineOptions::default(),
+            )
+            .unwrap_or_else(|e| panic!("{key:?}: MSL error: {e}"));
+            assert!(msl.contains("simdgroup_multiply_accumulate"), "{key:?}");
+            assert!(msl.contains("simdgroup_half8x8"), "{key:?}");
+            assert!(msl.contains("simdgroup_float8x8"), "{key:?}");
+            assert!(msl.contains("simdgroup_load"), "{key:?}");
+            assert!(msl.contains("simdgroup_store"), "{key:?}");
+        }
     }
 
     #[test]

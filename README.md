@@ -12,20 +12,57 @@
   <img src="https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue" alt="MIT OR Apache-2.0">
 </p>
 
-Ferrotensor is a Rust framework for training, fine-tuning and running
-language models on the GPU. Its own WGSL kernels run through wgpu on Vulkan, Metal and DX12, on NVIDIA GPUs and Apple silicon.
-`cargo install ferrotensor-cli` gives one command that plans a run to fit
-your GPU's memory, trains a LoRA adapter, chats with the result, and
-exports a GGUF file for llama.cpp and Ollama. `cargo build` is the whole toolchain, with no Python at
-runtime.
+Ferrotensor is one binary that takes a language model from a GPU check to a
+model that runs in Ollama. `cargo install ferrotensor-cli` gives you one
+command path: pretrain from random weights, fine-tune with LoRA on a plan that
+fits your GPU's memory, evaluate, chat, merge the adapter and export a GGUF
+file for llama.cpp and Ollama. The kernels are written in WGSL and run through
+wgpu on Vulkan, Metal and DX12, the graphics APIs of NVIDIA, AMD, Apple and
+Intel GPUs. It has run on an 8 GB MacBook Air and on a 24 GB A10G. There is no
+Python at runtime: `cargo build` is the whole toolchain.
 
 - Gradients match PyTorch autograd to within 1e-6, checked on every pull request.
-- SmolLM2-1.7B fine-tunes in 5,313 MiB of GPU memory on one A10G.
-- Every number in this README comes from a run on a named machine.
+- `ferrotensor plan` picks the batch size, sequence length and checkpointing
+  that fit the memory of the GPU in your machine.
+- Every number in this README comes from a run on a named machine. NVIDIA and
+  Apple GPUs have run it; [AMD and Intel are not yet tested on real hardware](#tested-on).
 
-- [The commands](#the-commands) · [Tested on](#tested-on) · [Install](#install) · [Quickstart](#quickstart) · [Python](#python) · [Features](#feature-matrix) · [Architecture](#architecture) · [How it compares with candle, burn and tch-rs](#how-it-compares-with-candle-burn-and-tch-rs) · [Roadmap](#roadmap)
+- [Results](#results-on-three-machines) · [The commands](#the-commands) · [Tested on](#tested-on) · [Install](#install) · [Quickstart](#quickstart) · [Python](#python) · [Features](#feature-matrix) · [Architecture](#architecture) · [How it compares with candle, burn and tch-rs](#how-it-compares-with-candle-burn-and-tch-rs) · [Roadmap](#roadmap)
 - Docs: [how-to guide](https://ferrotensor.dev/guide/) · [architecture](docs/architecture.md) · [writing a kernel](docs/writing-a-kernel.md) · [use cases](docs/use-cases.md) · [CLI reference](ferrotensor-cli/README.md) · [LoRA SFT walkthrough](docs/examples/lora-sft.md) · [adapters in PyTorch (PEFT)](docs/examples/peft-export.md) · [benchmarks](benchmarks/RESULTS.md) · [testing on your GPU](docs/testing-on-your-gpu.md) · [Mac benchmark harness](docs/benchmarks-mac.md) · [API docs](https://docs.rs/ferrotensor)
 
+
+## Results on three machines
+
+Each row is one machine and one run. The last column links to the recipe, the
+software versions and the commit.
+
+| Machine | Task | Ferrotensor | Compared with | Source |
+|---|---|---|---|---|
+| NVIDIA A10G 24 GB, Vulkan | LoRA fine-tune of SmolLM2-1.7B, seconds per step | 0.249 | PyTorch `torch.compile` 0.219; Unsloth 0.501 | [A10G run](benchmarks/RESULTS.md#a10g-fine-tune-against-pytorch-and-unsloth) |
+| NVIDIA A10G 24 GB, Vulkan | LoRA fine-tune of Llama-3.2-1B, seconds per step | 0.184 | PyTorch `torch.compile` 0.149; Unsloth 0.336 | [A10G run](benchmarks/RESULTS.md#a10g-fine-tune-against-pytorch-and-unsloth) |
+| Apple M2 MacBook Air 8 GB, Metal | LoRA fine-tune of SmolLM2-135M, batch 8, seconds per step | 0.336 | MLX-LM 0.356 | [M2 run](benchmarks/RESULTS.md#apple-m2-fine-tune-and-decode-against-mlx-lm-and-ollama) |
+| Apple M2 MacBook Air 8 GB, Metal | The same fine-tune, exact match on 100 test rows after 300 steps (Ferrotensor at `--lr 2e-3`, MLX-LM at its default 2e-4) | 0.85 | MLX-LM 0.80 | [M2 run](benchmarks/RESULTS.md#apple-m2-fine-tune-and-decode-against-mlx-lm-and-ollama) |
+| Apple M2 MacBook Air 8 GB, Metal | Decode of SmolLM2-135M-Instruct, tokens per second | 182 | MLX-LM 206; Ollama 129 | [M2 run](benchmarks/RESULTS.md#apple-m2-fine-tune-and-decode-against-mlx-lm-and-ollama) |
+| Apple M2 MacBook Air 8 GB, Metal | `pretrain` from random weights on Tiny Shakespeare (2,000 steps, 1.1M parameters) | 171 s, readable text | none | [M2 pretraining](benchmarks/RESULTS.md#apple-m2-pretraining-from-random-weights) |
+| NVIDIA Tesla T4 16 GB, Vulkan | LoRA fine-tune of SmolLM2-1.7B, 250 steps, held-out loss 2.6474 to 1.0598 | fits at 11,138 MiB peak | none | [T4 run](benchmarks/RESULTS.md#second-card-nvidia-tesla-t4-16-gb) |
+
+- On the A10G, compiled PyTorch is still faster than Ferrotensor on both
+  models (12% and 19% less time per step), and Ferrotensor uses more GPU
+  memory than PyTorch and Unsloth. It is about twice as fast as Unsloth.
+- On the M2, Ferrotensor is 5.6% faster per step than MLX-LM and uses more
+  memory (2.35 GB against 1.79 GB). The two learning rates differ in the
+  300-step row, and 100 test rows cannot tell 0.85 from 0.80 (standard error
+  about 4 points). At the same default rate Ferrotensor 0.7.3 reached 0.77.
+  MLX-LM decodes faster than Ferrotensor (206 against 182 tokens per second).
+- MLX-LM batches SFT examples by sorted length. The M2 speed numbers above
+  were measured before Ferrotensor did the same; `train` and `finetune` now
+  do ([results](benchmarks/RESULTS.md#batches-cut-by-length-on-the-m2)).
+- The M2 speed numbers come from builds whose changes are now in `develop`
+  (#311, #313, #316) but not in a release. The A10G numbers come from the
+  branch of #292, now in `develop`.
+- AMD and Intel GPUs: no real-hardware numbers exist. They run through
+  Vulkan and DX12, and CI covers those backends on software adapters only.
+  [Reports from your GPU are welcome](docs/testing-on-your-gpu.md).
 
 ## The commands
 
@@ -44,19 +81,39 @@ is in the [CLI README](ferrotensor-cli/README.md).
 | 6 | `ferrotensor export-gguf --model outputs/merged --out model.gguf` | Writes the model as one GGUF v3 file (f16, or `--f32`) for llama.cpp and Ollama; `--lora` adds an adapter while writing. Written to the GGUF v3 specification; llama.cpp loaded the SmolLM2-1.7B file on one A10G run and matched Ferrotensor's greedy completion of one prompt, two tokens ([results](benchmarks/RESULTS.md#real-hardware-run-16-november-2026)) |
 | 7 | `ferrotensor pretrain --data corpus.txt --out outputs/tiny` | Trains a small model from random weights with a byte-level tokenizer, or with `--tokenizer bpe` a BPE one learned from the corpus, for learning and experiments; `generate --raw` loads the result |
 
+To run the exported file in Ollama, write a `Modelfile` with the one line
+`FROM ./model.gguf`, then:
+
+```bash
+ollama create NAME -f Modelfile
+ollama run NAME
+```
+
+Ollama picks the chat template from the file (it logged `using autodetected
+template chatml` with Ollama 0.40.17).
+
 `eval`, `generate` and `train` (every setting chosen by hand) are in the same
 CLI. For scripts and coding agents, `--json` and shared exit codes are listed
 in [AGENTS.md](AGENTS.md).
 
 ## Tested on
 
-It has been tested on an NVIDIA A10G (24 GB) and an NVIDIA Tesla T4 (16 GB)
-through Vulkan, an Apple M2 (8 GB) through Metal, and software Vulkan (Mesa lavapipe) in CI. The GPU test
-suite also runs in CI through Metal on GitHub's Apple silicon runners (a
-virtualised GPU) and through DX12 on WARP, Microsoft's software adapter;
-neither is a real-hardware result. The same tensor API also runs on a CPU device, which the test suite uses as
-the reference for the GPU. Other GPUs are untested, and
-[reports are welcome](docs/testing-on-your-gpu.md).
+| GPU | API | What ran |
+|---|---|---|
+| NVIDIA A10G (24 GB) | Vulkan | The full command flow, the benchmarks and the GPU test suite |
+| NVIDIA Tesla T4 (16 GB) | Vulkan | Fine-tuning, `pretrain` and the GPU test suite |
+| Apple M2 (8 GB, MacBook Air) | Metal | Fine-tuning, decode, `pretrain` and the Ollama export |
+| Mesa lavapipe (software) | Vulkan | CI: the GPU test suite on every pull request |
+| Apple Paravirtual device (virtualised, GitHub's Apple silicon runners) | Metal | CI: the GPU test suite |
+| Microsoft WARP (software) | DX12 | CI: the backend kernel and parity tests on pull requests, the full suite weekly |
+
+The three CI rows check correctness on each backend; they are not
+real-hardware results and say nothing about speed. The same tensor API also
+runs on a CPU device, which the test suite uses as the reference for the GPU.
+
+AMD and Intel GPUs, and DX12 on a real GPU, have not been tested. They are
+reachable through the same Vulkan and DX12 backends, so Ferrotensor may run on
+them, but nobody has checked. [Reports are welcome](docs/testing-on-your-gpu.md).
 
 ## Highlights
 
@@ -86,6 +143,8 @@ sequences per optimizer step.
   batch 1 × 8, Ferrotensor runs at 0.26× of its speed. No matched memory
   comparison with PyTorch has been run since 0.6
   ([comparison](docs/examples/lora-sft.md#against-pytorch--peft-on-the-same-gpu)).
+  A newer comparison with compiled PyTorch and Unsloth is in the
+  [results table](#results-on-three-machines).
 - **Less GPU memory for LoRA.** Peak GPU memory (`nvidia-smi`, MiB) for 30
   optimizer steps with f16 base weights, batch 1 × 8-step accumulation
   unless noted, all measured in one session on one A10G: 0.6 is the
@@ -118,11 +177,13 @@ sequences per optimizer step.
 
 On an Apple M2 (8 GB) through Metal, a 0.4 build fine-tuned SmolLM2-135M with
 the same recipe to the same held-out loss as the A10G with that build (2.4250
-→ 1.6519). There are no current speed or memory numbers for the Mac.
+→ 1.6519). Current Mac speed numbers are in the
+[results table](#results-on-three-machines).
 
 ## Install
 
-You need Rust 1.88+ (`rustup` is enough). On macOS no other setup is needed.
+You need Rust 1.88+ (`rustup` is enough). On Linux, see [On Linux](#on-linux)
+below for the packages a fresh machine needs.
 
 ```bash
 cargo add ferrotensor           # the tensor API, in your project
@@ -130,9 +191,48 @@ cargo install ferrotensor-cli   # the `ferrotensor` command: plan, fine-tune, ch
 pip install ferrotensor         # Python bindings (macOS arm64 and Linux x86_64 wheels)
 ```
 
+On a Mac with Apple silicon you can skip Rust and take the prebuilt binary from
+the [latest release](https://github.com/puranikyashaswin/ferrotensor/releases/latest).
+Download it with `curl`, as below: macOS marks a file that a browser
+downloads, and Gatekeeper then stops the binary because it is not notarized.
+
+```bash
+V=0.7.4; T=ferrotensor-cli-v$V-aarch64-apple-darwin
+curl -LO https://github.com/puranikyashaswin/ferrotensor/releases/download/v$V/$T.tar.gz
+curl -LO https://github.com/puranikyashaswin/ferrotensor/releases/download/v$V/$T.tar.gz.sha256
+shasum -a 256 -c $T.tar.gz.sha256 && tar xzf $T.tar.gz
+./$T/ferrotensor info --check
+```
+
+If you downloaded the archive in a browser, clear the mark on the archive before
+you extract it: `xattr -d com.apple.quarantine $T.tar.gz`, then `tar xzf
+$T.tar.gz` into a new folder.
+
 To check your GPU in one command, `ferrotensor info --check` lists the adapters
 wgpu can see and runs the matmul, softmax and RMSNorm kernels against a CPU
 reference ([details](docs/testing-on-your-gpu.md)).
+
+### On Linux
+
+A fresh Ubuntu needs these packages before `cargo install` and before the first run:
+
+```bash
+sudo apt-get install -y build-essential pkg-config libvulkan1 mesa-vulkan-drivers
+```
+
+`build-essential` gives cargo a C linker; without it `cargo install` stops with
+``error: linker `cc` not found``. `libvulkan1` is the Vulkan loader and
+`mesa-vulkan-drivers` holds Mesa's Vulkan drivers, including lavapipe, the
+software one for a machine with no GPU. NVIDIA cards use NVIDIA's own driver.
+Take Rust 1.88+ from [rustup](https://rustup.rs): the `rustc` in Ubuntu's apt
+is older. To see which Vulkan devices exist, install `vulkan-tools` and run
+`vulkaninfo --summary`; `ferrotensor info --check` then runs the kernel check.
+
+Checked on a fresh Ubuntu 24.04 machine (AWS c7i.xlarge, software Vulkan) on
+30 November 2026 with release 0.7.3: these packages and a rustup toolchain were
+enough for `cargo install ferrotensor-cli --locked`, `info --check`, `finetune`,
+`eval`, `chat`, `merge` and `export-gguf`, and Ollama 0.40.17 ran the exported
+file. Other GPUs on Linux were not part of that check.
 
 ## Quickstart
 
@@ -283,7 +383,7 @@ tensor op reaches a WGSL kernel, are in [docs/architecture.md](docs/architecture
 | [`ferrotensor-graph`](ferrotensor-graph) | Transformer building blocks and the Llama/LFM2-style model builder |
 | [`ferrotensor-loader`](ferrotensor-loader) | Safetensors (single and sharded) and tokenizer loading |
 | [`ferrotensor-trainer`](ferrotensor-trainer) | Training loops, LoRA, checkpoints, PEFT export, adapter merging, GGUF export, from-scratch initialisation, an optional `GradScaler` |
-| [`ferrotensor-cli`](ferrotensor-cli) | The `ferrotensor` command: `info`, `plan`, `finetune`, `train`, `eval`, `generate` (alias `infer`), `chat`, `export-adapter`, `merge`, `export-gguf`, `q4-report`, `pretrain`, `classify-train`, `classify-predict`, `monitor`, `demo`, `benchmark` |
+| [`ferrotensor-cli`](ferrotensor-cli) | The `ferrotensor` command: `info`, `plan`, `finetune`, `train`, `eval`, `generate` (alias `infer`), `chat`, `export-adapter`, `merge`, `export-gguf`, `pack`, `q4-report`, `pretrain`, `classify-train`, `classify-predict`, `monitor`, `demo`, `benchmark` |
 | [`ferrotensor-monitor`](ferrotensor-monitor) | Terminal dashboard |
 | [`ferrotensor-hub`](ferrotensor-hub) | Finds a model in the local Hugging Face cache and reads its `config.json`; downloads nothing |
 | [`ferrotensor-py`](ferrotensor-py) | Python bindings for the `ferrotensor` crate (not published to crates.io) |
@@ -318,6 +418,14 @@ cargo run -p ferrotensor-cli --release -- finetune \
   --data ./data/train.jsonl
 ```
 
+On Ubuntu, get `hf` from pipx, and put `~/.local/bin` on your `PATH`:
+
+```bash
+sudo apt-get install -y pipx
+pipx install "huggingface_hub[cli]"
+pipx ensurepath
+```
+
 `chat` needs a tokenizer with the ChatML tokens for now (SmolLM2 has them,
 TinyLlama and Llama 3 do not); `generate --raw` works with any model.
 
@@ -327,7 +435,7 @@ then trains. `train` sets nothing for you; use it to choose every setting
 by hand.
 
 For scripts and coding agents, `plan`, `finetune`, `train`, `pretrain`, `merge`,
-`export-gguf`, `eval`, `generate`, `q4-report` and `info` take `--json` and print one JSON object (`chat` prints
+`export-gguf`, `pack`, `eval`, `generate`, `q4-report` and `info` take `--json` and print one JSON object (`chat` prints
 one per reply), and exit codes are the same across commands;
 [AGENTS.md](AGENTS.md) lists both.
 
@@ -361,7 +469,7 @@ Each fits a different need. How they compare as of this writing:
 |---|---|---|---|---|
 | What it is | Rust framework for training and fine-tuning on wgpu, with its own kernels | Minimalist Rust ML framework from Hugging Face | Full Rust deep-learning framework with swappable backends | Rust bindings to libtorch (PyTorch's C++ library) |
 | GPU story | wgpu: Metal, Vulkan, DX12 | NVIDIA and Apple GPUs, plus CPU | wgpu, NVIDIA, Metal, CPU and others through backends | Whatever libtorch supports, mainly NVIDIA |
-| Maturity | pre-1.0 (0.7.3) | Widely used, many reference model implementations | Widely used, training-focused, large API | Mature, full PyTorch op coverage |
+| Maturity | pre-1.0 (0.7.4) | Widely used, many reference model implementations | Widely used, training-focused, large API | Mature, full PyTorch op coverage |
 | Model zoo / ecosystem | Llama-style families: SmolLM2, TinyLlama, Qwen2 | Large | Growing | The whole PyTorch ecosystem via TorchScript/weights |
 
 Choose candle for inference of popular models, burn for a mature all-Rust

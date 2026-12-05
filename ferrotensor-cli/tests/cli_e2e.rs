@@ -1450,6 +1450,81 @@ fn export_gguf_refuses_a_word_level_tokenizer_and_an_existing_file_with_2() {
 }
 
 #[test]
+fn pack_refuses_a_word_level_tokenizer_and_an_existing_file_with_2() {
+    let model = model_dir("pack-refuse");
+    let config_path = model.path().join("config.json");
+    let mut config = read_json(&config_path);
+    config["max_position_embeddings"] = 64.into();
+    std::fs::write(&config_path, config.to_string()).expect("write config");
+    let out = model.path().join("model.ft.gguf");
+    let run = ferrotensor(&[
+        "pack",
+        "--model",
+        s(model.path()),
+        "--out",
+        s(&out),
+        "--json",
+    ]);
+    assert_eq!(run.status.code(), Some(2), "stderr: {}", text(&run.stderr));
+    let report: serde_json::Value = serde_json::from_slice(&run.stdout).expect("one JSON object");
+    assert_eq!(
+        report["error"],
+        "tokenizer.json has a \"WordLevel\" model; export-gguf writes only BPE tokenizers, \
+         byte-level or SentencePiece BPE with byte fallback such as TinyLlama's"
+    );
+    assert!(!out.exists());
+
+    std::fs::write(&out, b"keep").expect("write file");
+    let run = ferrotensor(&["pack", "--model", s(model.path()), "--out", s(&out)]);
+    assert_eq!(run.status.code(), Some(2));
+    let stderr = text(&run.stderr);
+    assert!(
+        stderr.contains("model.ft.gguf exists; pack writes a new file"),
+        "stderr: {stderr}"
+    );
+    assert_eq!(std::fs::read(&out).expect("read file"), b"keep");
+}
+
+#[test]
+fn pack_writes_a_file_with_a_ferropack_tail_and_reports_its_sizes() {
+    let model = model_dir("pack-ok");
+    let config_path = model.path().join("config.json");
+    let mut config = read_json(&config_path);
+    config["max_position_embeddings"] = 64.into();
+    std::fs::write(&config_path, config.to_string()).expect("write config");
+    let vocab: serde_json::Map<String, serde_json::Value> = (0..64)
+        .map(|id| (format!("t{id}"), serde_json::json!(id)))
+        .collect();
+    let tokenizer = serde_json::json!({
+        "added_tokens": [],
+        "pre_tokenizer": { "type": "ByteLevel", "add_prefix_space": false, "use_regex": true },
+        "model": { "type": "BPE", "vocab": vocab, "merges": [] }
+    });
+    std::fs::write(model.path().join("tokenizer.json"), tokenizer.to_string())
+        .expect("write tokenizer");
+    let out = model.path().join("model.ft.gguf");
+    let run = ferrotensor(&[
+        "pack",
+        "--model",
+        s(model.path()),
+        "--out",
+        s(&out),
+        "--json",
+    ]);
+    assert_success(&run);
+    let report: serde_json::Value = serde_json::from_slice(&run.stdout).expect("one JSON object");
+    let bytes = std::fs::read(&out).expect("read pack");
+    assert_eq!(report["out_file"], s(&out));
+    assert_eq!(report["file_bytes"], bytes.len());
+    assert_eq!(&bytes[..4], b"GGUF");
+    let tail_start = bytes.len() - report["tail_bytes"].as_u64().expect("tail_bytes") as usize;
+    assert_eq!(&bytes[tail_start..tail_start + 4], b"FTPK");
+    // 2 layers x 7 linears, and the tied head has no copy of its own.
+    assert_eq!(report["tail_tensors"], 14);
+    assert!(report["gguf_tensors"].as_u64().expect("gguf_tensors") > 14);
+}
+
+#[test]
 fn chat_on_a_missing_model_exits_with_2() {
     let tmp = common::TempDir::new("chat-missing");
     let missing = tmp.path().join("does-not-exist");
@@ -1533,6 +1608,7 @@ fn chat_answers_each_line_until_exit() {
                 "cached_tokens",
                 "draft_tokens_accepted",
                 "draft_tokens_proposed",
+                "f16_overflows",
                 "new_tokens",
                 "prefill_seconds",
                 "prompt_tokens",
@@ -1649,6 +1725,75 @@ fn speculation_decodes_like_plain_greedy_decoding() {
             as_count(&sp["draft_tokens_accepted"]) <= as_count(&sp["draft_tokens_proposed"]),
             "turn {turn}: {sp}"
         );
+    }
+}
+
+/// Greedy `generate` with `FERROTENSOR_FUSE_DECODE` set to `fuse` when given.
+fn greedy_generate_fused(
+    model: &Path,
+    prompt: &str,
+    extra: &[&str],
+    fuse: Option<&str>,
+) -> serde_json::Value {
+    let mut args = vec![
+        "generate",
+        "--model",
+        s(model),
+        "--prompt",
+        prompt,
+        "--max-new-tokens",
+        "12",
+        "--temperature",
+        "0",
+        "--json",
+        "--raw",
+        "--f32-kv-cache",
+    ];
+    args.extend_from_slice(extra);
+    let mut command = Command::new(env!("CARGO_BIN_EXE_ferrotensor"));
+    command.args(&args);
+    match fuse {
+        Some(value) => command.env("FERROTENSOR_FUSE_DECODE", value),
+        None => command.env_remove("FERROTENSOR_FUSE_DECODE"),
+    };
+    let run = command.output().expect("run the ferrotensor binary");
+    assert_success(&run);
+    serde_json::from_str(&text(&run.stdout)).expect("generate json")
+}
+
+/// The verify pass of `--speculate ngram` is a multi-row pass, which the fused
+/// decode group serves and whose keys and values the split kernel writes into
+/// the cache. With the fused projections on (the default) and off, on a prompt
+/// that repeats and on one that does not, the tokens equal plain greedy.
+#[test]
+#[ignore = "needs a GPU"]
+fn speculation_decodes_like_plain_greedy_with_fused_decode_on_and_off() {
+    let model = model_dir("generate-speculate-fused");
+    for fuse in [None, Some("off")] {
+        for (prompt, repeats) in [
+            ("w5 w6 w7 w5 w6 w7 w5 w6 w7 w5 w6", true),
+            ("w1 w9 w3 w12 w2", false),
+        ] {
+            let plain = greedy_generate_fused(model.path(), prompt, &[], fuse);
+            let spec = greedy_generate_fused(
+                model.path(),
+                prompt,
+                &["--speculate", "ngram", "--draft-tokens", "4"],
+                fuse,
+            );
+            let tag = format!("fuse {fuse:?}, prompt {prompt:?}");
+            assert_eq!(spec["text"], plain["text"], "{tag}: {spec}\n{plain}");
+            assert_eq!(
+                spec["new_tokens"], plain["new_tokens"],
+                "{tag}: {spec}\n{plain}"
+            );
+            if repeats {
+                assert!(
+                    as_count(&spec["draft_tokens_proposed"]) > 0,
+                    "{tag}: no guess was made, so no verify pass ran: {spec}"
+                );
+            }
+        }
     }
 }
 
@@ -2330,4 +2475,276 @@ fn dpo_trains_and_evaluates_with_reward_keys() {
     assert!(report["rewards_chosen"].as_f64().expect("number").abs() < 1e-3);
     let loss = report["loss"].as_f64().expect("loss");
     assert!((loss - std::f64::consts::LN_2).abs() < 1e-3, "{report}");
+}
+
+/// Replace the final norm weight of the tiny model in `dir` with NaN, so
+/// that the loss and every gradient are NaN from the first step.
+fn poison_final_norm(dir: &Path) {
+    let path = dir.join("model.safetensors");
+    let bytes = std::fs::read(&path).expect("read weights");
+    let tensors = safetensors::SafeTensors::deserialize(&bytes).expect("parse weights");
+    let mut views = std::collections::HashMap::new();
+    let nan = f32::NAN.to_le_bytes();
+    let poisoned: Vec<u8> = nan.repeat(common::HIDDEN);
+    for (name, view) in tensors.tensors() {
+        let data = if name == "model.norm.weight" {
+            poisoned.clone()
+        } else {
+            view.data().to_vec()
+        };
+        views.insert(name, (view.shape().to_vec(), data));
+    }
+    let views: std::collections::HashMap<String, safetensors::tensor::TensorView<'_>> = views
+        .iter()
+        .map(|(name, (shape, data))| {
+            (
+                name.clone(),
+                safetensors::tensor::TensorView::new(safetensors::Dtype::F32, shape.clone(), data)
+                    .expect("tensor view"),
+            )
+        })
+        .collect();
+    let out = safetensors::tensor::serialize(views, &None).expect("serialize");
+    std::fs::write(&path, out).expect("write weights");
+}
+
+#[test]
+#[ignore = "needs a GPU"]
+fn a_run_whose_steps_are_all_skipped_stops_with_exit_code_1_and_names_the_cause() {
+    let model = model_dir("stall-model");
+    poison_final_norm(model.path());
+    let out = common::TempDir::new("stall-out");
+    let data = out.path().join("tokens.bin");
+    common::write_token_bin(&data, 4000);
+
+    // 1000 steps would run for minutes if nothing stopped the run.
+    let run = ferrotensor(&[
+        "train",
+        "--model",
+        s(model.path()),
+        "--data",
+        s(&data),
+        "--task",
+        "pretrain",
+        "--seq-len",
+        "16",
+        "--out",
+        s(out.path()),
+        "--max-steps",
+        "1000",
+        "--grad-accum",
+        "1",
+        "--log-every",
+        "1",
+        "--lora-rank",
+        "4",
+        "--json",
+    ]);
+    let stdout = text(&run.stdout);
+    let stderr = text(&run.stderr);
+    assert_eq!(
+        run.status.code(),
+        Some(1),
+        "stdout: {stdout}\nstderr: {stderr}"
+    );
+    let report: serde_json::Value = serde_json::from_str(&stdout).expect("one JSON object");
+    let error = report["error"].as_str().expect("an error message");
+    assert!(
+        error.starts_with("training stopped: the loss was not finite"),
+        "{error}"
+    );
+    assert!(error.contains("32 optimizer steps in a row"), "{error}");
+    assert!(error.contains("Lower the learning rate"), "{error}");
+    // The guard stops at 32; a few more would mean the count is wrong.
+    let skipped = stderr.matches("skipping optimizer step").count();
+    assert_eq!(skipped, 32, "stderr: {stderr}");
+    assert!(
+        !out.path().join("lora_adapters.safetensors").exists(),
+        "a run that never trained must not leave an adapter"
+    );
+}
+
+/// A tiny model that `pack` and `export-gguf` accept: a byte-level BPE
+/// tokenizer of one token for each of 64 characters (a to z, A to Z, 0 to 9,
+/// the byte-level space and `!`), and a context length.
+fn packable_model(tag: &str) -> common::TempDir {
+    let model = common::TempDir::new(tag);
+    common::write_tiny_llama(model.path());
+    let config_path = model.path().join("config.json");
+    let mut config = read_json(&config_path);
+    config["max_position_embeddings"] = 64.into();
+    std::fs::write(&config_path, config.to_string()).expect("write config");
+    let letters = ('a'..='z').chain('A'..='Z').chain('0'..='9');
+    let vocab: serde_json::Map<String, serde_json::Value> = letters
+        .map(String::from)
+        .chain(["\u{120}".to_string(), "!".to_string()])
+        .enumerate()
+        .map(|(id, token)| (token, serde_json::json!(id)))
+        .collect();
+    assert_eq!(vocab.len(), 64);
+    let tokenizer = serde_json::json!({
+        "added_tokens": [],
+        "pre_tokenizer": { "type": "ByteLevel", "add_prefix_space": false, "trim_offsets": true, "use_regex": true },
+        "decoder": { "type": "ByteLevel", "add_prefix_space": false, "trim_offsets": true, "use_regex": true },
+        "model": { "type": "BPE", "vocab": vocab, "merges": [] }
+    });
+    std::fs::write(model.path().join("tokenizer.json"), tokenizer.to_string())
+        .expect("write tokenizer");
+    model
+}
+
+/// The pack of `model` and the byte where its tail starts.
+fn pack_of(model: &common::TempDir) -> (std::path::PathBuf, usize) {
+    let out = model.path().join("model.ft.gguf");
+    let run = ferrotensor(&[
+        "pack",
+        "--model",
+        s(model.path()),
+        "--out",
+        s(&out),
+        "--json",
+    ]);
+    assert_success(&run);
+    let report: serde_json::Value = serde_json::from_slice(&run.stdout).expect("one JSON object");
+    let size = std::fs::metadata(&out).expect("pack size").len();
+    let tail = size - report["tail_bytes"].as_u64().expect("tail_bytes");
+    (out, usize::try_from(tail).expect("tail offset"))
+}
+
+/// `bytes[from..]` with the first `old` replaced by `new`, which is as long.
+fn patch_after(bytes: &mut [u8], from: usize, old: &[u8], new: &[u8]) {
+    assert_eq!(old.len(), new.len());
+    let at = bytes[from..]
+        .windows(old.len())
+        .position(|w| w == old)
+        .expect("the bytes to patch are in the tail");
+    bytes[from + at..from + at + new.len()].copy_from_slice(new);
+}
+
+#[test]
+#[ignore = "needs a GPU"]
+fn generate_from_a_pack_prints_what_the_directory_prints() {
+    let model = packable_model("pack-generate");
+    let (file, _) = pack_of(&model);
+    let run = |path: &Path| {
+        let out = ferrotensor(&[
+            "generate",
+            "--model",
+            s(path),
+            "--raw",
+            "--prompt",
+            "abc DEF 123",
+            "--max-new-tokens",
+            "8",
+            "--seed",
+            "1",
+            "--json",
+        ]);
+        assert_success(&out);
+        let json: serde_json::Value = serde_json::from_slice(&out.stdout).expect("one object");
+        (
+            json["text"].clone(),
+            json["prompt_tokens"].clone(),
+            json["new_tokens"].clone(),
+        )
+    };
+    let from_dir = run(model.path());
+    let from_pack = run(&file);
+    assert_eq!(from_dir.1, 11);
+    assert_eq!(from_dir.2, 8);
+    assert_eq!(from_pack, from_dir);
+}
+
+#[test]
+fn hostile_packs_exit_with_2_and_never_panic() {
+    let model = packable_model("pack-hostile");
+    let (file, tail) = pack_of(&model);
+    let good = std::fs::read(&file).expect("read pack");
+
+    let mut cases: Vec<(&str, Vec<u8>, &str)> = Vec::new();
+    let mut hashed = good.clone();
+    hashed[tail + 12] = 1;
+    cases.push(("hash_alg", hashed, "hash_alg 1 is not known"));
+    let mut layout = good.clone();
+    patch_after(
+        &mut layout,
+        tail,
+        b"\"layout\":\"f16_nk\"",
+        b"\"layout\":\"f16_zz\"",
+    );
+    cases.push(("unknown required layout", layout, "does not know"));
+    let mut own = good.clone();
+    patch_after(
+        &mut own,
+        tail,
+        b"\"layout\":\"f16_kn\"",
+        b"\"layout\":\"f16_zz\"",
+    );
+    cases.push(("linear without an own copy", own, "has no f16_kn copy"));
+    // config.json is the blob in the tail: 65 rows of the MLP do not match
+    // the 64 the tensors have.
+    let mut config = good.clone();
+    patch_after(
+        &mut config,
+        tail,
+        b"\"intermediate_size\":64",
+        b"\"intermediate_size\":65",
+    );
+    cases.push(("config.json that disagrees", config, "config.json"));
+    cases.push((
+        "truncated",
+        good[..good.len() - 100].to_vec(),
+        "truncated or changed",
+    ));
+
+    let plain = model.path().join("plain.gguf");
+    let export = ferrotensor(&[
+        "export-gguf",
+        "--model",
+        s(model.path()),
+        "--out",
+        s(&plain),
+        "--json",
+    ]);
+    assert_success(&export);
+    cases.push((
+        "a GGUF file without a tail",
+        std::fs::read(&plain).expect("read gguf"),
+        "without ferrotensor.format",
+    ));
+
+    for (what, bytes, message) in cases {
+        let bad = model.path().join("hostile.ft.gguf");
+        std::fs::write(&bad, bytes).expect("write hostile pack");
+        let out = ferrotensor(&[
+            "generate",
+            "--model",
+            s(&bad),
+            "--raw",
+            "--prompt",
+            "abc",
+            "--json",
+        ]);
+        let stdout = text(&out.stdout);
+        let stderr = text(&out.stderr);
+        assert_eq!(out.status.code(), Some(2), "{what}: {stdout} {stderr}");
+        assert!(!stderr.contains("panicked"), "{what}: {stderr}");
+        let json: serde_json::Value = serde_json::from_str(&stdout).expect("error json");
+        let error = json["error"].as_str().expect("error string");
+        assert!(error.contains(message), "{what}: {error}");
+    }
+
+    // Commands that need a directory say so for a pack.
+    let out = ferrotensor(&[
+        "merge",
+        "--model",
+        s(&file),
+        "--lora",
+        s(&file),
+        "--out",
+        s(&model.path().join("merged")),
+        "--json",
+    ]);
+    assert_eq!(out.status.code(), Some(2));
+    assert!(text(&out.stdout).contains("is a GGUF file, and this command needs a model directory"));
 }

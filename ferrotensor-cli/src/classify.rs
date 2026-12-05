@@ -148,7 +148,7 @@ fn read_records(path: &Path, require_label: bool) -> Result<Vec<ClassifyRecord>>
     let content =
         fs::read_to_string(path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
     let records = parse_classify_jsonl(&content, require_label)
-        .map_err(|e| format!("{}: {e}", path.display()))?;
+        .map_err(|e| super::unmet(format!("{}: {e}", path.display())))?;
     if records.is_empty() {
         return Err(format!("{} has no rows", path.display()).into());
     }

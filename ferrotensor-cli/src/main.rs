@@ -15,6 +15,7 @@
 //! ferrotensor-cli pretrain --data corpus.txt --out runs/tiny
 //! ferrotensor-cli export-adapter --lora runs/sft/lora_adapters.safetensors --model DIR --output runs/sft/peft
 //! ferrotensor-cli export-gguf --model DIR --out model.gguf
+//! ferrotensor-cli pack --model DIR --out model.ft.gguf
 //! ```
 
 mod chat;
@@ -28,6 +29,7 @@ mod lora_variants;
 mod memory_report;
 mod merge;
 mod model_id;
+mod pack;
 mod plan;
 mod pretrain;
 mod profile_report;
@@ -46,7 +48,7 @@ use ferrotensor_graph::family::family_spec;
 use ferrotensor_graph::lfm::{legacy_llama_name, Lfm2Model};
 use ferrotensor_graph::model_builder::{module_matches, Lfm2ModelBuilder, LoRaConfig, Q4Selection};
 use ferrotensor_graph::{FuseChoice, FusedMode, KVCache, KVCacheLayer, KvCacheDtype};
-use ferrotensor_loader::{Lfm2Config, ModelLoader, Sampler, Tokenizer, WeightsContext};
+use ferrotensor_loader::{Lfm2Config, Sampler, Tokenizer, WeightsContext};
 use ferrotensor_trainer::checkpoint::{
     apply_checkpoint, load_lora_checkpoint, save_lora_checkpoint, upgrade_optimizer_names,
     LoraCheckpoint, LoraMetadata, Q4Record, TrainingCheckpoint, TrainingState,
@@ -57,7 +59,7 @@ use ferrotensor_trainer::{
     build_sft_example, chunked_head_loss, head_chunk_rows, masked_cross_entropy_from_logits,
     DataLoader, Dataset, FileGradSyncConfig, GradScaler, PreferencePair, TextDataset, Trainer,
 };
-use model_id::resolve_model;
+use model_id::{open_model, resolve_model};
 use speculate::{decode_speculative, Drafter, NgramDrafter, Plan, SpeculateArgs};
 use std::collections::HashMap;
 use std::fs;
@@ -80,6 +82,8 @@ enum Exit {
     RuntimeError = 1,
     /// The input is invalid, or this machine cannot meet the request.
     Unmet = 2,
+    /// A first Ctrl-C stopped `train` after it saved; the shell's 128 + SIGINT.
+    Interrupted = 130,
 }
 
 impl Exit {
@@ -91,7 +95,9 @@ impl Exit {
             error.downcast_ref::<ContextError>(),
             Some(ContextError::NoAdapter { .. })
         );
-        if no_adapter || error.is::<Unmet>() {
+        if error.is::<Interrupted>() {
+            Self::Interrupted
+        } else if no_adapter || error.is::<Unmet>() {
             Self::Unmet
         } else {
             Self::RuntimeError
@@ -114,6 +120,62 @@ impl std::error::Error for Unmet {}
 
 fn unmet(message: impl Into<String>) -> Box<dyn std::error::Error> {
     Box::new(Unmet(message.into()))
+}
+
+/// A training run that a first Ctrl-C stopped after the current optimizer
+/// step, once it had saved the adapter and its state; exits with
+/// [`Exit::Interrupted`].
+#[derive(Debug)]
+struct Interrupted {
+    /// Optimizer steps done, as saved in the state file.
+    step: usize,
+    /// The file that was saved, the one `--resume` takes.
+    saved: PathBuf,
+    /// The flag that continues this run; `pretrain` has its own.
+    resume: String,
+}
+
+impl Interrupted {
+    fn new(step: usize, saved: PathBuf) -> Self {
+        let resume = format!("--resume {}", saved.display());
+        Self {
+            step,
+            saved,
+            resume,
+        }
+    }
+
+    /// The one line `main` writes to stderr.
+    fn hint(&self) -> String {
+        format!(
+            "interrupted at step {}: saved {}; continue with {}",
+            self.step,
+            self.saved.display(),
+            self.resume
+        )
+    }
+}
+
+impl std::fmt::Display for Interrupted {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "interrupted at step {}", self.step)
+    }
+}
+
+impl std::error::Error for Interrupted {}
+
+/// Makes a first SIGINT set `flag` and a second end the process at once with
+/// the code of [`Exit::Interrupted`].
+fn catch_interrupt(flag: &std::sync::Arc<std::sync::atomic::AtomicBool>) -> std::io::Result<()> {
+    // The shutdown is registered first: it ends the process only when the
+    // flag is already set, so the first SIGINT passes it and sets the flag.
+    signal_hook::flag::register_conditional_shutdown(
+        signal_hook::consts::SIGINT,
+        Exit::Interrupted as i32,
+        std::sync::Arc::clone(flag),
+    )?;
+    signal_hook::flag::register(signal_hook::consts::SIGINT, std::sync::Arc::clone(flag))?;
+    Ok(())
 }
 
 /// Prints `value` as the one JSON object a `--json` run writes to stdout.
@@ -189,6 +251,9 @@ enum Command {
     Merge(merge::MergeArgs),
     /// Write a Llama-style model as one GGUF file for llama.cpp and Ollama.
     ExportGguf(export_gguf::ExportGgufArgs),
+    /// Write a Llama-style model as one FerroPack file: a GGUF file for
+    /// llama.cpp and Ollama with a Ferrotensor tail after its data.
+    Pack(pack::PackArgs),
     /// How much 4-bit storage (--q4-weights) changes each weight matrix of
     /// a checkpoint, measured on the host without a GPU.
     Q4Report(q4_report::Q4ReportArgs),
@@ -421,6 +486,12 @@ struct TrainArgs {
     /// one at a time.
     #[arg(long, default_value_t = 1)]
     batch_size: usize,
+    /// Batch SFT examples in the order of their length, as MLX-LM does: each
+    /// epoch sorts the shuffled examples by token count, cuts them into
+    /// batches of --batch-size and shuffles the order of the batches, so a
+    /// batch has little padding. This flag keeps the plain shuffle instead.
+    #[arg(long)]
+    no_length_buckets: bool,
     /// Batches per optimizer step.
     #[arg(long, default_value_t = 4)]
     grad_accum: usize,
@@ -670,7 +741,9 @@ impl SamplingArgs {
 const GPU_MEMORY_HINT: &str =
     "\nhint: the GPU device was lost, most often because it ran out of memory. \
 Try a smaller --batch-size (with a larger --grad-accum for the same sequences per step), \
-a shorter --seq-len, or --lite; keep the default f16 base weights (no --f32-weights).";
+a shorter --seq-len, or --lite; keep the default f16 base weights (no --f32-weights). \
+If memory is not the cause, FERROTENSOR_EXPERIMENTAL=0 turns off the f16 cooperative-matrix \
+kernels this run may have used.";
 
 /// Whether a panic message means the GPU device was lost or ran out of memory.
 fn looks_like_gpu_memory_loss(message: &str) -> bool {
@@ -678,16 +751,38 @@ fn looks_like_gpu_memory_loss(message: &str) -> bool {
     m.contains("device is lost") || m.contains("out of memory") || m.contains("outofmemory")
 }
 
+/// The error printed, with exit code 1, when a wait for the GPU ran past its
+/// limit and a readback inside the training or inference code panicked.
+const GPU_STALL_ERROR: &str = "the GPU did not finish its work within the wait limit; \
+the driver may be stuck. Check it (nvidia-smi, dmesg), or raise the limit with \
+FERROTENSOR_GPU_TIMEOUT_SECS (seconds; 0 waits without a limit)";
+
+/// The text of a panic payload, or "" when it is neither a `String` nor a `&str`.
+fn panic_message(payload: &(dyn std::any::Any + Send)) -> &str {
+    payload
+        .downcast_ref::<String>()
+        .map(String::as_str)
+        .or_else(|| payload.downcast_ref::<&str>().copied())
+        .unwrap_or("")
+}
+
+/// Turns a panic that follows a stalled GPU wait into an error, so the run
+/// exits with code 1 and a message instead of 101; any other panic goes on
+/// unwinding. The readbacks inside the model code `expect` the wait, so a
+/// stall reaches here as a panic, and `gpu_stalled` says it was one.
+fn gpu_stall_or_resume(payload: Box<dyn std::any::Any + Send>) -> Result<Exit> {
+    if ferrotensor_backend::gpu_stalled() {
+        Err(GPU_STALL_ERROR.into())
+    } else {
+        std::panic::resume_unwind(payload)
+    }
+}
+
 fn install_gpu_memory_hint() {
     let default_hook = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
         default_hook(info);
-        let payload = info.payload();
-        let message = payload
-            .downcast_ref::<String>()
-            .map(String::as_str)
-            .or_else(|| payload.downcast_ref::<&str>().copied())
-            .unwrap_or("");
+        let message = panic_message(info.payload());
         if looks_like_gpu_memory_loss(message) {
             eprintln!("{GPU_MEMORY_HINT}");
         }
@@ -711,23 +806,36 @@ fn main() {
         Command::Plan(args) => args.json,
         Command::Merge(args) => args.json,
         Command::ExportGguf(args) => args.json,
+        Command::Pack(args) => args.json,
         Command::Q4Report(args) => args.json,
         Command::Pretrain(args) => args.json,
         _ => false,
     };
     // `chat --json` writes one object per line, so its error is one line too.
     let one_line = matches!(cli.command, Command::Chat(_));
-    let code = match run(cli.command, &matches, json) {
+    let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        run(cli.command, &matches, json)
+    }));
+    let code = match outcome.unwrap_or_else(gpu_stall_or_resume) {
         Ok(code) => code,
         Err(e) => {
+            let interrupted = e.downcast_ref::<Interrupted>();
+            if let Some(i) = interrupted {
+                eprintln!("{}", i.hint());
+            }
             if json {
-                let error = serde_json::json!({ "error": e.to_string() });
+                let mut error = serde_json::json!({ "error": e.to_string() });
+                if let Some(i) = interrupted {
+                    error["step"] = serde_json::json!(i.step);
+                    error["saved"] = serde_json::json!(i.saved);
+                    error["resume"] = serde_json::json!(i.resume);
+                }
                 if one_line {
                     println!("{error}");
                 } else {
                     println!("{error:#}");
                 }
-            } else {
+            } else if interrupted.is_none() {
                 eprintln!("error: {e}");
             }
             Exit::for_error(e.as_ref())
@@ -762,6 +870,7 @@ fn run(command: Command, matches: &clap::ArgMatches, json: bool) -> Result<Exit>
         Command::ExportAdapter(args) => export_adapter(args)?,
         Command::Merge(args) => merge::run(args, json)?,
         Command::ExportGguf(args) => export_gguf::run(args, json)?,
+        Command::Pack(args) => pack::run(args, json)?,
         Command::Q4Report(args) => q4_report::run(args, json)?,
         Command::Pretrain(args) => pollster::block_on(pretrain::run(*args))?,
         Command::Monitor => ferrotensor_monitor::run().map_err(|e| format!("monitor: {e}"))?,
@@ -784,6 +893,9 @@ struct Loaded {
     config: Lfm2Config,
     /// The memory-mapped checkpoint, until `build_model` takes it.
     weights: std::cell::Cell<Option<WeightsContext>>,
+    /// The adapter in the tail of a FerroPack file, which `eval`, `generate`
+    /// and `chat` apply when no `--lora` is given.
+    packed_adapter: Option<LoraCheckpoint>,
     f16_weights: bool,
     /// The weights `--q4-weights` stores at 4 bits; `None` without it.
     q4: Option<Q4Selection>,
@@ -792,23 +904,20 @@ struct Loaded {
 }
 
 async fn load_base(args: &ModelArgs, timing: KernelTiming) -> Result<Loaded> {
-    let dir = &resolve_model(&args.model)?;
-    let config_path = dir.join("config.json");
-    let config = ModelLoader::load_config(&config_path)
-        .map_err(|e| unmet(format!("cannot read {}: {e}", config_path.display())))?;
-    family_spec(&config).map_err(|e| unmet(format!("{}: {e}", config_path.display())))?;
-    let tok_path = dir.join("tokenizer.json");
-    let tokenizer = Tokenizer::from_file(&tok_path)
-        .map_err(|e| format!("cannot load {}: {e}", tok_path.display()))?;
-    let mut weights = WeightsContext::new();
-    weights.load_model_dir(dir).map_err(|e| {
-        let unfinished = if dir.join(pretrain::INIT_DIR).is_dir() {
-            "; it is an unfinished `pretrain` run: `pretrain --resume` with the run's flags continues it and writes model.safetensors, and with --max-steps at or below the step it saved (training_state.json) it writes the saved weights without training further"
-        } else {
-            ""
-        };
-        format!("cannot load weights from {}: {e}{unfinished}", dir.display())
-    })?;
+    let source = open_model(&args.model)?;
+    let config = source.config()?;
+    family_spec(&config).map_err(|e| unmet(format!("{}: {e}", source.config_label().display())))?;
+    let tokenizer = source.tokenizer()?;
+    // The adapter in the tail of a pack, read before the pack moves into the
+    // weights.
+    let packed_adapter = match &source {
+        model_id::ModelSource::Pack(pack) => {
+            ferrotensor_trainer::checkpoint::lora_checkpoint_from_pack(pack).map_err(unmet)?
+        }
+        model_id::ModelSource::Dir(_) => None,
+    };
+    let dir = &source.path().to_path_buf();
+    let weights = source.into_weights()?;
 
     let (power, fallback) = match args.device {
         Device::Auto | Device::Gpu => (
@@ -851,6 +960,7 @@ async fn load_base(args: &ModelArgs, timing: KernelTiming) -> Result<Loaded> {
         tokenizer,
         config,
         weights: std::cell::Cell::new(Some(weights)),
+        packed_adapter,
         f16_weights: !args.f32_weights,
         q4,
         q8: args.q8_weights,
@@ -897,11 +1007,10 @@ fn with_weights<R>(base: &Loaded, f: impl FnOnce(&WeightsContext) -> R) -> Resul
 /// Refuses `--lora-init pissa` for a model family it does not handle, before
 /// any GPU is opened.
 fn refuse_pissa_family(args: &ModelArgs) -> Result<()> {
-    let dir = resolve_model(&args.model)?;
-    let config_path = dir.join("config.json");
-    let config = ModelLoader::load_config(&config_path)
-        .map_err(|e| unmet(format!("cannot read {}: {e}", config_path.display())))?;
-    pissa::check_family(&config).map_err(|e| unmet(format!("{}: {e}", config_path.display())))
+    let source = open_model(&args.model)?;
+    let config = source.config()?;
+    pissa::check_family(&config)
+        .map_err(|e| unmet(format!("{}: {e}", source.config_label().display())))
 }
 
 /// Copies the residual base weights of a resumed PiSSA adapter to the place
@@ -996,6 +1105,27 @@ fn build_model(
     builder.build().map_err(|e| unmet(e.to_string()))
 }
 
+/// Builds the model for `eval`, `generate` and `chat` with the adapter of
+/// `--lora`; without one, with the adapter in the tail of a FerroPack file,
+/// if it holds one.
+fn build_with_adapter(base: &Loaded, lora: Option<&Path>) -> Result<Lfm2Model> {
+    if let Some(path) = lora {
+        let meta = adapter_metadata(path)?;
+        let model = build_model(base, Some(&meta), false)?;
+        let n = restore_adapter(base, &model, path)?;
+        eprintln!("{}", loaded_line(path, n, Some(&meta)));
+        return Ok(model);
+    }
+    let Some(packed) = &base.packed_adapter else {
+        return build_model(base, None, false);
+    };
+    let model = build_model(base, packed.metadata.as_ref(), false)?;
+    let label = Path::new("the adapter in the FerroPack file");
+    let n = restore_checkpoint(base, &model, packed, label)?;
+    eprintln!("{}", loaded_line(label, n, packed.metadata.as_ref()));
+    Ok(model)
+}
+
 /// Read an adapter: a Ferrotensor safetensors file or a PEFT directory.
 fn read_adapter(path: &Path) -> Result<LoraCheckpoint> {
     if is_peft_adapter_dir(path) {
@@ -1064,7 +1194,7 @@ fn fuse_decode_enabled(value: Option<&str>) -> bool {
 }
 
 /// Stores the q, k and v and the gate and up weights of `model` as one matrix
-/// each, so decoding runs fewer kernels. Only `generate` and `chat` call it,
+/// each, so decoding runs fewer kernels. Only `generate`, `chat` and `serve` call it,
 /// after the adapter is loaded: `train`, `finetune`, `merge`, `export-gguf`,
 /// `export-adapter` and `eval` keep the separate weights.
 fn fuse_for_decode(base: &Loaded, model: &mut Lfm2Model) -> Result<()> {
@@ -1180,12 +1310,11 @@ fn adapter_metadata(path: &Path) -> Result<LoraMetadata> {
 
 /// Convert an adapter file without loading the model's weights or a GPU.
 fn export_adapter(args: ExportAdapterArgs) -> Result<()> {
-    let config_path = resolve_model(&args.model)?.join("config.json");
-    let config = ModelLoader::load_config(&config_path)
-        .map_err(|e| unmet(format!("cannot read {}: {e}", config_path.display())))?;
+    let source = open_model(&args.model)?;
+    let config = source.config()?;
     // The refusal is the builder's, so the exit code is 2 as for every other
     // command; `export_peft_adapter` repeats it for library callers.
-    family_spec(&config).map_err(|e| unmet(format!("{}: {e}", config_path.display())))?;
+    family_spec(&config).map_err(|e| unmet(format!("{}: {e}", source.config_label().display())))?;
     let ckpt = load_lora_checkpoint(&args.lora)?;
     if let Some(modules) = ckpt
         .metadata
@@ -1265,8 +1394,18 @@ fn load_dataset(
                 "SFT expects .json/.jsonl with {\"prompt\", \"response\"}; use --task pretrain for .txt/.bin",
             ))
         }
-        (Task::Sft, _) => TextDataset::from_jsonl_sft(path, tokenizer, chat, seq)
-            .map_err(|e| format!("{}: {e}", path.display()))?,
+        (Task::Sft, _) => {
+            TextDataset::from_jsonl_sft(path, tokenizer, chat, seq).map_err(|e| {
+                let message = format!("{}: {e}", path.display());
+                // The reader marks a line that does not parse as InvalidData;
+                // the caller fixes that file, so it is not a runtime failure.
+                if e.kind() == std::io::ErrorKind::InvalidData {
+                    unmet(message)
+                } else {
+                    message.into()
+                }
+            })?
+        }
         (Task::Dpo, _) => {
             return Err(unmet(
                 "--task dpo reads preference pairs, not text examples",
@@ -1336,10 +1475,10 @@ fn load_json_sft(
     }
     let content = fs::read_to_string(path)?;
     let samples: Vec<Sample> = serde_json::from_str(&content).map_err(|e| {
-        format!(
+        unmet(format!(
             "{}: expected a JSON array of {{\"prompt\", \"response\"}} objects: {e}",
             path.display()
-        )
+        ))
     })?;
     let mut ds = TextDataset::new();
     for s in samples {
@@ -1374,35 +1513,89 @@ async fn evaluate(
     ds: &TextDataset,
     limit: usize,
 ) -> Result<(f32, usize)> {
+    let (loss, tokens, _) = evaluate_counted(base, model, ds, limit).await?;
+    Ok((loss, tokens))
+}
+
+/// Fewest rows of a pass whose projections can run on the cooperative-matrix
+/// matmul (the backend's minimum). Only an f16 weight takes that kernel.
+const COOP_MIN_ROWS: usize = ferrotensor_backend::COOP_MIN_ROWS as usize;
+
+/// Fewest rows of a pass whose attention can run on the cooperative-matrix
+/// flash kernels, whatever the weight type (`FLASH_MIN_ROWS` in the backend).
+const FLASH_COOP_MIN_ROWS: usize = 32;
+
+/// Whether a pass of `rows` rows can reach a cooperative-matrix kernel, so its
+/// overflow counter is worth reading. A shorter pass with f32 weights runs on
+/// the f32 kernels and needs no check or counter readback.
+fn coop_may_run(base: &Loaded, rows: usize) -> bool {
+    rows >= FLASH_COOP_MIN_ROWS || (rows >= COOP_MIN_ROWS && base.f16_weights)
+}
+
+/// Whether a coop-fallback warning has been printed in this process.
+static COOP_FALLBACK_WARNED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// The f16 overflow count before a forward that may run on the cooperative-
+/// matrix kernels, or `None` when none of them is routed (nothing to guard).
+async fn coop_overflows_before(base: &Loaded) -> Result<Option<u64>> {
+    if base.engine.coop_matmul_active() || base.engine.flash_coop_active() {
+        Ok(Some(base.engine.coop_f16_overflows(&base.ctx).await?))
+    } else {
+        Ok(None)
+    }
+}
+
+/// Checks the overflow counter after a forward whose result the host has
+/// already read. When the count grew past `before`, the staged f16 values
+/// left the f16 range and the cooperative-matrix kernels gave NaN or clamped
+/// results for them: this turns those kernels off for the rest of the process,
+/// warns once on stderr and returns how many staging threads overflowed, so
+/// the caller runs the forward again on the f32 kernels. `None` when nothing
+/// overflowed or the kernels were not routed.
+async fn coop_overflow_fallback(base: &Loaded, before: Option<u64>) -> Result<Option<u64>> {
+    let Some(before) = before else {
+        return Ok(None);
+    };
+    if !(base.engine.coop_matmul_active() || base.engine.flash_coop_active()) {
+        return Ok(None);
+    }
+    let now = base.engine.coop_f16_overflows(&base.ctx).await?;
+    let grown = now.saturating_sub(before);
+    if grown == 0 {
+        return Ok(None);
+    }
+    base.engine.disable_coop();
+    if !COOP_FALLBACK_WARNED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+        eprintln!(
+            "warning: {grown} values went past the f16 range in the cooperative-matrix \
+             kernels; they are off for the rest of this run and the forward pass is \
+             run again on the f32 kernels (set FERROTENSOR_EXPERIMENTAL=0 to start \
+             without them)"
+        );
+    }
+    Ok(Some(grown))
+}
+
+/// The loss and token count of [`evaluate`], and how many f16 overflows made
+/// an example run again on the f32 kernels.
+async fn evaluate_counted(
+    base: &Loaded,
+    model: &Lfm2Model,
+    ds: &TextDataset,
+    limit: usize,
+) -> Result<(f32, usize, u64)> {
     let mut loss_sum = 0.0f64;
     let mut tokens = 0usize;
+    let mut overflows = 0u64;
     for ex in ds.examples().iter().take(limit) {
-        // As in training, a head whose logits and gradient would pass 1 GiB
-        // runs over row chunks, so a long example over a large vocabulary
-        // neither fills the GPU nor reads all its logits to the host.
-        let chunk_rows = head_chunk_rows(ex.input_ids.len(), base.config.vocab_size)
-            .filter(|_| model.supports_head_input());
-        let scored = if let Some(chunk_rows) = chunk_rows {
-            let hidden =
-                no_grad(|| model.forward_head_input(&base.engine, &ex.input_ids, None, None))
-                    .ok_or("the model gave no hidden states for the chunked evaluation")?;
-            chunked_head_loss(
-                &model.lm_head,
-                &hidden,
-                &ex.target_ids,
-                &ex.loss_mask,
-                chunk_rows,
-                &base.engine,
-            )?
-        } else {
-            let logits = no_grad(|| model.forward(&base.engine, &ex.input_ids, 0, None, None));
-            let host = logits.data.to_vec(&base.ctx).await?;
-            masked_cross_entropy_from_logits(
-                &host,
-                base.config.vocab_size,
-                &ex.target_ids,
-                &ex.loss_mask,
-            )
+        let before = coop_overflows_before(base).await?;
+        let scored = loop {
+            let scored = score_example(base, model, ex).await?;
+            match coop_overflow_fallback(base, before).await? {
+                Some(grown) => overflows += grown,
+                None => break scored,
+            }
         };
         if let Some((loss, n)) = scored {
             loss_sum += loss as f64 * n as f64;
@@ -1410,10 +1603,44 @@ async fn evaluate(
         }
     }
     if tokens == 0 {
-        Ok((f32::NAN, 0))
+        Ok((f32::NAN, 0, overflows))
     } else {
-        Ok(((loss_sum / tokens as f64) as f32, tokens))
+        Ok(((loss_sum / tokens as f64) as f32, tokens, overflows))
     }
+}
+
+/// The summed loss and the token count of one example.
+async fn score_example(
+    base: &Loaded,
+    model: &Lfm2Model,
+    ex: &ferrotensor_trainer::TrainingExample,
+) -> Result<Option<(f32, usize)>> {
+    // As in training, a head whose logits and gradient would pass 1 GiB
+    // runs over row chunks, so a long example over a large vocabulary
+    // neither fills the GPU nor reads all its logits to the host.
+    let chunk_rows = head_chunk_rows(ex.input_ids.len(), base.config.vocab_size)
+        .filter(|_| model.supports_head_input());
+    Ok(if let Some(chunk_rows) = chunk_rows {
+        let hidden = no_grad(|| model.forward_head_input(&base.engine, &ex.input_ids, None, None))
+            .ok_or("the model gave no hidden states for the chunked evaluation")?;
+        chunked_head_loss(
+            &model.lm_head,
+            &hidden,
+            &ex.target_ids,
+            &ex.loss_mask,
+            chunk_rows,
+            &base.engine,
+        )?
+    } else {
+        let logits = no_grad(|| model.forward(&base.engine, &ex.input_ids, 0, None, None));
+        let host = logits.data.to_vec(&base.ctx).await?;
+        masked_cross_entropy_from_logits(
+            &host,
+            base.config.vocab_size,
+            &ex.target_ids,
+            &ex.loss_mask,
+        )
+    })
 }
 
 /// Scores held-out preference pairs during `train --task dpo`, prints the
@@ -1461,20 +1688,16 @@ async fn eval(args: EvalArgs) -> Result<()> {
         return dpo::eval(&args, &base, records);
     }
     let ds = load_dataset(&args.data, &base.tokenizer, &base.config)?;
-    let meta = args.lora.as_deref().map(adapter_metadata).transpose()?;
-    let model = build_model(&base, meta.as_ref(), false)?;
-    if let Some(path) = &args.lora {
-        let n = restore_adapter(&base, &model, path)?;
-        eprintln!("{}", loaded_line(path, n, meta.as_ref()));
-    }
+    let model = build_with_adapter(&base, args.lora.as_deref())?;
     let t = Instant::now();
-    let (loss, tokens) = evaluate(&base, &model, &ds, usize::MAX).await?;
+    let (loss, tokens, f16_overflows) = evaluate_counted(&base, &model, &ds, usize::MAX).await?;
     let summary = EvalSummary {
         examples: ds.len(),
         tokens,
         loss,
         perplexity: Some(loss.exp()),
         seconds: t.elapsed().as_secs_f32(),
+        f16_overflows: Some(f16_overflows),
         dpo: None,
     };
     if args.json {
@@ -1500,6 +1723,11 @@ struct EvalSummary {
     #[serde(skip_serializing_if = "Option::is_none")]
     perplexity: Option<f32>,
     seconds: f32,
+    /// Staging threads that went past the f16 range in the cooperative-matrix
+    /// kernels, which made an example run again on the f32 kernels; 0 when
+    /// none did. Left out for `--task dpo`, which has no such guard.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    f16_overflows: Option<u64>,
     /// The reward means of `--task dpo`; left out for other tasks.
     #[serde(flatten)]
     dpo: Option<dpo::DpoRecord>,
@@ -1510,12 +1738,7 @@ struct EvalSummary {
 
 async fn generate(args: GenerateArgs) -> Result<()> {
     let base = load_base(&args.model, profile_report::kernel_timing(args.profile)).await?;
-    let meta = args.lora.as_deref().map(adapter_metadata).transpose()?;
-    let mut model = build_model(&base, meta.as_ref(), false)?;
-    if let Some(path) = &args.lora {
-        let n = restore_adapter(&base, &model, path)?;
-        eprintln!("{}", loaded_line(path, n, meta.as_ref()));
-    }
+    let mut model = build_with_adapter(&base, args.lora.as_deref())?;
     if !args.no_kv_cache {
         fuse_for_decode(&base, &mut model)?;
     }
@@ -1559,7 +1782,7 @@ async fn generate(args: GenerateArgs) -> Result<()> {
     let mut text = String::new();
     if args.profile {
         // Kernels from loading the model are timed by this wait, not the prefill.
-        base.ctx.synchronize();
+        base.ctx.try_synchronize()?;
     }
     let start = profile_report::GpuMark::now(&base.ctx);
     let decoded = generate_tokens(
@@ -1603,6 +1826,10 @@ struct GenerateSummary {
     tokens_per_second: f32,
     prefill_seconds: f32,
     kv_cache: bool,
+    /// Staging threads that went past the f16 range in the cooperative-matrix
+    /// kernels of the prompt's pass, which then ran again on the f32 kernels;
+    /// 0 when none did.
+    f16_overflows: u64,
     /// Guessed tokens that went into a pass of `--speculate`; 0 without it.
     draft_tokens_proposed: usize,
     /// Guessed tokens that were the model's own pick.
@@ -1626,6 +1853,7 @@ impl GenerateSummary {
             tokens_per_second,
             prefill_seconds: decoded.prefill.as_secs_f32(),
             kv_cache,
+            f16_overflows: decoded.f16_overflows,
             draft_tokens_proposed: decoded.draft_proposed,
             draft_tokens_accepted: decoded.draft_accepted,
             profile: None,
@@ -1817,6 +2045,9 @@ struct Decoded {
     draft_proposed: usize,
     /// Guessed tokens that were the model's own pick.
     draft_accepted: usize,
+    /// Staging threads of the prompt's pass that went past the f16 range, so
+    /// the pass ran again on the f32 kernels; 0 when none did.
+    f16_overflows: u64,
 }
 
 /// Sample up to `max_new` tokens after `prompt`, streaming decoded text to
@@ -1860,23 +2091,49 @@ async fn generate_tokens(
     let cached_tokens = cache.as_deref_mut().map_or(0, |c| {
         c.reuse(base, &prompt.ids, prompt.ids.len().saturating_add(max_new))
     });
-    let logits = no_grad(|| match cache.as_deref_mut() {
-        Some(c) => c.feed(base, model, &prompt.ids[cached_tokens..]),
-        None => last_row_logits(base, model, &tokens),
-    });
+    // A prompt pass of fewer rows than the coop kernels take runs on the f32
+    // kernels, so it needs no overflow check and no counter readbacks.
+    let prompt_rows = if cache.is_some() {
+        prompt.ids.len() - cached_tokens
+    } else {
+        tokens.len()
+    };
+    let coop_before = if coop_may_run(base, prompt_rows) {
+        coop_overflows_before(base).await?
+    } else {
+        None
+    };
     let speculate = draft_tokens > 0 && cache.is_some() && sampler.is_greedy();
     let ahead = !speculate
         && cache.is_some()
         && sampler.is_greedy()
         && model.supports_token_buffer(&base.engine);
-    let mut first_picks = None;
-    let mut next = if ahead {
-        let picks = argmax_buffer(base, &logits.data);
-        let ids = picks.to_vec(&base.ctx).await?;
-        first_picks = Some(picks);
-        ids.last().map_or(0, |id| id.to_bits())
-    } else {
-        sample_last_row(base, sampler, &logits.data).await?
+    let mut f16_overflows = 0u64;
+    // The prompt's pass is the one that can run on the cooperative-matrix
+    // kernels (one-token passes are too short for them). When their f16
+    // staging overflowed, the pass runs again on the f32 kernels.
+    let (mut next, first_picks) = loop {
+        let logits = no_grad(|| match cache.as_deref_mut() {
+            Some(c) => c.feed(base, model, &prompt.ids[cached_tokens..]),
+            None => last_row_logits(base, model, &tokens),
+        });
+        let (next, first_picks) = if ahead {
+            let picks = argmax_buffer(base, &logits.data);
+            let ids = picks.to_vec(&base.ctx).await?;
+            (ids.last().map_or(0, |id| id.to_bits()), Some(picks))
+        } else {
+            (sample_last_row(base, sampler, &logits.data).await?, None)
+        };
+        match coop_overflow_fallback(base, coop_before).await? {
+            Some(grown) => {
+                f16_overflows += grown;
+                if let Some(c) = cache.as_deref_mut() {
+                    // The keys and values of the rerun overwrite the same positions.
+                    c.ids.truncate(cached_tokens);
+                }
+            }
+            None => break (next, first_picks),
+        }
     };
     let prefill = start.elapsed();
     let after_prefill = profile_report::GpuMark::now(&base.ctx);
@@ -1909,6 +2166,7 @@ async fn generate_tokens(
             decode: decode_start.elapsed(),
             draft_proposed: run.proposed,
             draft_accepted: run.accepted,
+            f16_overflows: f16_overflows + run.f16_overflows,
         });
     }
     if let (Some(picks), Some(c)) = (first_picks, cache.as_deref_mut()) {
@@ -1923,6 +2181,7 @@ async fn generate_tokens(
             decode: decode_start.elapsed(),
             draft_proposed: 0,
             draft_accepted: 0,
+            f16_overflows,
         });
     }
     let mut decode_steps = 0;
@@ -1959,6 +2218,7 @@ async fn generate_tokens(
         decode: decode_start.elapsed(),
         draft_proposed: 0,
         draft_accepted: 0,
+        f16_overflows,
     })
 }
 
@@ -2211,6 +2471,9 @@ struct AutotuneRecord {
     shapes_cached: usize,
     /// Products whose trial had not settled by the end of the run.
     shapes_open: usize,
+    /// Products whose trial was still open at the end of the run and settled
+    /// then on the candidates timed so far.
+    shapes_settled_at_end: usize,
     /// Whether the time budget stopped a product from starting a trial.
     budget_exhausted: bool,
     /// The cache file; null when no location is known.
@@ -2225,6 +2488,7 @@ impl From<ferrotensor_backend::AutotuneReport> for AutotuneRecord {
             shapes_tuned: report.shapes_tuned,
             shapes_cached: report.shapes_cached,
             shapes_open: report.shapes_open,
+            shapes_settled_at_end: report.shapes_settled_at_end,
             budget_exhausted: report.budget_exhausted,
             cache_file: report.cache_file,
         }
@@ -2242,8 +2506,28 @@ struct LossScalerRecord {
     f16_overflows: u64,
 }
 
+/// Whether the batches of an SFT run are cut from examples sorted by length.
+/// Other tasks keep the plain shuffle: packed pretraining rows have one
+/// length, and a run of several processes does not shuffle.
+fn length_buckets_on(args: &TrainArgs, distributed: bool) -> bool {
+    !args.no_length_buckets && args.data.task == Task::Sft && !distributed
+}
+
 /// Runs `train` and returns its summary.
-async fn train(mut args: TrainArgs) -> Result<TrainSummary> {
+async fn train(args: TrainArgs) -> Result<TrainSummary> {
+    let interrupted = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    train_with_flag(args, &interrupted, true).await
+}
+
+/// [`train`] with the flag its loop reads after every optimizer step: when it
+/// is set, the loop saves as `--save-every` does and ends with
+/// [`Interrupted`]. `catch_sigint` makes a SIGINT set it, once the model is
+/// loaded and the loop is about to start.
+async fn train_with_flag(
+    mut args: TrainArgs,
+    interrupted: &Arc<std::sync::atomic::AtomicBool>,
+    catch_sigint: bool,
+) -> Result<TrainSummary> {
     if args.lite {
         // Explicit flags win; only defaults are replaced.
         if args.data.seq_len == 256 {
@@ -2604,7 +2888,7 @@ async fn train(mut args: TrainArgs) -> Result<TrainSummary> {
         // The matmuls round activations and gradients to f16, so small
         // gradients need the loss scaled up to stay representable.
         eprintln!(
-            "matmuls: f16 cooperative matrices ({}=1), dynamic loss scaling on",
+            "matmuls: f16 cooperative matrices ({}=0 turns them off), dynamic loss scaling on",
             ferrotensor_backend::adapters::EXPERIMENTAL_ENV
         );
     }
@@ -2823,6 +3107,11 @@ async fn train(mut args: TrainArgs) -> Result<TrainSummary> {
         Ok(())
     };
 
+    // A run of several processes cannot resume, so it keeps Ctrl-C as it was.
+    if catch_sigint && !distributed {
+        catch_interrupt(interrupted)?;
+    }
+
     eprintln!("  step |   loss | grad norm |       lr | tok/s | s/step");
     let mut loader = DataLoader::new_with_pad_token(
         dataset.clone(),
@@ -2831,6 +3120,9 @@ async fn train(mut args: TrainArgs) -> Result<TrainSummary> {
         base.tokenizer.pad_token_id,
     )
     .with_seed(args.seed);
+    if length_buckets_on(&args, distributed) {
+        loader = loader.with_length_buckets();
+    }
     let mut step = start_step;
     let skip_micro = start_step * micro_per_step;
     let mut micro_seen = 0usize;
@@ -2977,6 +3269,10 @@ async fn train(mut args: TrainArgs) -> Result<TrainSummary> {
                         )?;
                     }
                 }
+                if interrupted.load(std::sync::atomic::Ordering::SeqCst) {
+                    save(&trainer, step, best)?;
+                    return Err(Box::new(Interrupted::new(step, adapter_path.clone())));
+                }
                 if step >= total_steps {
                     break 'outer;
                 }
@@ -3005,6 +3301,9 @@ async fn train(mut args: TrainArgs) -> Result<TrainSummary> {
         elapsed.as_secs_f32(),
         first_loss.map_or("n/a".to_string(), |l| format!("{l:.4}")),
     );
+    if let Some(warning) = trainer.stall_guard.warning() {
+        eprintln!("{warning}");
+    }
     if is_root {
         eprintln!(
             "saved:  {} (+ {})",
@@ -3133,6 +3432,23 @@ mod tests {
             "Not enough memory left: OutOfMemory"
         ));
         assert!(!looks_like_gpu_memory_loss("expected train"));
+    }
+
+    #[test]
+    fn gpu_stall_panic_becomes_a_runtime_error_with_exit_code_1() {
+        // A stall sets the process-wide flag; the panic text does not matter.
+        ferrotensor_backend::record_gpu_stall();
+        assert!(ferrotensor_backend::gpu_stalled());
+        let message = "any text from a readback that panicked".to_string();
+        let payload: Box<dyn std::any::Any + Send> = Box::new(message);
+        let err = gpu_stall_or_resume(payload).expect_err("a stall is an error");
+        assert_eq!(Exit::for_error(err.as_ref()), Exit::RuntimeError);
+        let text = err.to_string();
+        assert!(text.contains("FERROTENSOR_GPU_TIMEOUT_SECS"), "{text}");
+        assert!(
+            text.contains("nvidia-smi") && text.contains("dmesg"),
+            "{text}"
+        );
     }
 
     #[test]
@@ -3739,6 +4055,146 @@ mod tests {
         assert_eq!(Exit::for_error(no_adapter.as_ref()), Exit::Unmet);
     }
 
+    /// What `load_dataset` needs to read an SFT file: the byte-level
+    /// tokenizer and a Llama-style config; no GPU.
+    fn dataset_fixture(tag: &str) -> (PathBuf, Tokenizer, Lfm2Config) {
+        let dir =
+            std::env::temp_dir().join(format!("ferrotensor-data-{tag}-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let tokenizer_path = dir.join("tokenizer.json");
+        let tokenizer_json = ferrotensor_loader::tokenizer::byte_level_tokenizer_json();
+        fs::write(&tokenizer_path, tokenizer_json.to_string()).unwrap();
+        let tokenizer = Tokenizer::from_file(&tokenizer_path).unwrap();
+        let config: Lfm2Config = serde_json::from_value(serde_json::json!({
+            "hidden_size": 8, "intermediate_size": 16, "num_attention_heads": 2,
+            "num_hidden_layers": 1, "vocab_size": 259,
+        }))
+        .unwrap();
+        (dir, tokenizer, config)
+    }
+
+    fn sft_args(data: PathBuf) -> DataArgs {
+        DataArgs {
+            data,
+            task: Task::Sft,
+            seq_len: 64,
+            max_samples: None,
+            no_chat_template: false,
+            dpo_beta: ferrotensor_trainer::dpo::DEFAULT_BETA,
+        }
+    }
+
+    #[test]
+    fn a_jsonl_line_that_does_not_parse_exits_with_2_and_names_the_line() {
+        let (dir, tokenizer, config) = dataset_fixture("jsonl");
+        let path = dir.join("bad.jsonl");
+        fs::write(
+            &path,
+            "{\"prompt\": \"a\", \"response\": \"b\"}\n{\"prompt\": \"x\", \"response\":\n",
+        )
+        .unwrap();
+        let error = load_dataset(&sft_args(path), &tokenizer, &config)
+            .err()
+            .expect("line 2 is broken JSON");
+        assert_eq!(Exit::for_error(error.as_ref()), Exit::Unmet);
+        let message = error.to_string();
+        assert!(message.contains("bad.jsonl: line 2: expected"), "{message}");
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_json_array_that_does_not_parse_exits_with_2() {
+        let (dir, tokenizer, config) = dataset_fixture("json");
+        let path = dir.join("bad.json");
+        fs::write(&path, "[{\"prompt\": \"x\", \"response\":").unwrap();
+        let error = load_dataset(&sft_args(path), &tokenizer, &config)
+            .err()
+            .expect("the array is cut off");
+        assert_eq!(Exit::for_error(error.as_ref()), Exit::Unmet);
+        let message = error.to_string();
+        assert!(
+            message.contains("bad.json: expected a JSON array of"),
+            "{message}"
+        );
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn an_interrupted_run_exits_with_130_and_names_the_step_and_the_resume_file() {
+        assert_eq!(Exit::Interrupted as i32, 130);
+        let saved = PathBuf::from("out/lora_adapters.safetensors");
+        let error: Box<dyn std::error::Error> = Box::new(Interrupted::new(7, saved));
+        assert_eq!(Exit::for_error(error.as_ref()), Exit::Interrupted);
+        assert_eq!(error.to_string(), "interrupted at step 7");
+        let interrupted = error.downcast_ref::<Interrupted>().unwrap();
+        assert_eq!(interrupted.resume, "--resume out/lora_adapters.safetensors");
+        assert_eq!(
+            interrupted.hint(),
+            "interrupted at step 7: saved out/lora_adapters.safetensors; \
+             continue with --resume out/lora_adapters.safetensors"
+        );
+    }
+
+    /// The flag is set before the loop's first check, so the first optimizer
+    /// step is the last: the adapter and its state are saved as `--save-every`
+    /// saves them, and the error reports step 1 and the file to resume.
+    #[test]
+    #[ignore = "needs a GPU"]
+    fn a_set_interrupt_flag_saves_after_the_current_step_and_reports_it() {
+        let dir = std::env::temp_dir().join(format!("ferrotensor-sigint-{}", std::process::id()));
+        drop(tiny_base(&dir));
+        let corpus = dir.join("corpus.txt");
+        fs::write(
+            &corpus,
+            "the quick brown fox jumps over the lazy dog\n".repeat(16),
+        )
+        .unwrap();
+        let out = dir.join("out");
+        let cli = parse(&[
+            "train",
+            "--model",
+            dir.to_str().unwrap(),
+            "--data",
+            corpus.to_str().unwrap(),
+            "--task",
+            "pretrain",
+            "--seq-len",
+            "16",
+            "--out",
+            out.to_str().unwrap(),
+            "--max-steps",
+            "3",
+            "--batch-size",
+            "1",
+            "--grad-accum",
+            "1",
+            "--warmup-steps",
+            "0",
+            "--f32-weights",
+        ])
+        .unwrap();
+        let Command::Train(args) = cli.command else {
+            panic!("not a train command");
+        };
+        let flag = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let error = pollster::block_on(train_with_flag(*args, &flag, false))
+            .expect_err("the flag is set, so the run stops");
+        let interrupted = error.downcast_ref::<Interrupted>().expect("Interrupted");
+        let adapter = out.join("lora_adapters.safetensors");
+        assert_eq!(interrupted.step, 1);
+        assert_eq!(interrupted.saved, adapter);
+        assert_eq!(
+            interrupted.resume,
+            format!("--resume {}", adapter.display())
+        );
+        assert_eq!(Exit::for_error(error.as_ref()), Exit::Interrupted);
+        assert!(adapter.is_file());
+        assert!(state_path_for(&adapter).is_file());
+        let state = TrainingState::load(out.join("training_state.json")).unwrap();
+        assert_eq!((state.step, state.total_steps), (1, 3));
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
     #[test]
     fn train_summary_json_has_every_field_and_nan_as_null() {
         let summary = TrainSummary {
@@ -3791,6 +4247,7 @@ mod tests {
                 shapes_tuned: 7,
                 shapes_cached: 2,
                 shapes_open: 1,
+                shapes_settled_at_end: 3,
                 budget_exhausted: false,
                 cache_file: Some(PathBuf::from("cache/autotune.txt")),
             }),
@@ -3800,7 +4257,8 @@ mod tests {
             serde_json::to_value(&tuned).unwrap()["autotune"],
             serde_json::json!({
                 "mode": "on", "seconds": 1.25, "shapes_tuned": 7, "shapes_cached": 2,
-                "shapes_open": 1, "budget_exhausted": false, "cache_file": "cache/autotune.txt",
+                "shapes_open": 1, "shapes_settled_at_end": 3, "budget_exhausted": false,
+                "cache_file": "cache/autotune.txt",
             })
         );
     }
@@ -3823,12 +4281,14 @@ mod tests {
             loss: 2.0,
             perplexity: Some(7.5),
             seconds: 0.25,
+            f16_overflows: Some(0),
             dpo: None,
         };
         assert_eq!(
             serde_json::to_value(&eval).unwrap(),
             serde_json::json!({
                 "examples": 3, "tokens": 40, "loss": 2.0, "perplexity": 7.5, "seconds": 0.25,
+                "f16_overflows": 0,
             })
         );
         let generate = GenerateSummary {
@@ -3838,6 +4298,7 @@ mod tests {
             tokens_per_second: 8.0,
             prefill_seconds: 0.5,
             kv_cache: true,
+            f16_overflows: 0,
             draft_tokens_proposed: 5,
             draft_tokens_accepted: 3,
             profile: None,
@@ -3847,7 +4308,7 @@ mod tests {
             serde_json::json!({
                 "text": "w5 w6", "prompt_tokens": 3, "new_tokens": 2,
                 "tokens_per_second": 8.0, "prefill_seconds": 0.5, "kv_cache": true,
-                "draft_tokens_proposed": 5, "draft_tokens_accepted": 3,
+                "f16_overflows": 0, "draft_tokens_proposed": 5, "draft_tokens_accepted": 3,
             })
         );
         assert!(generate
@@ -3896,6 +4357,7 @@ mod tests {
             decode: Duration::from_millis(decode_ms),
             draft_proposed: 0,
             draft_accepted: 0,
+            f16_overflows: 0,
         }
     }
 
@@ -4321,6 +4783,12 @@ mod tests {
     /// stop token in the middle, and at a stop token that is the first pick;
     /// a second turn then reuses the cache the first one left.
     fn check_ahead_parity(base: &Loaded) {
+        // The counts below are of ids read. A pass of 2 rows or more with f16
+        // weights also reads the overflow counter around it when the coop
+        // kernels are routed, so they are off here, as the kernels were for
+        // these short passes before.
+        base.engine.set_coop_routed(false);
+        base.engine.set_flash_coop(false);
         let model = build_model(base, None, false).unwrap();
         assert!(model.supports_token_buffer(&base.engine));
         let count = 24;
@@ -4843,6 +5311,7 @@ mod tests {
                 decode_steps: decoded.decode_steps,
                 proposed: decoded.draft_proposed,
                 accepted: decoded.draft_accepted,
+                f16_overflows: decoded.f16_overflows,
             },
             readbacks: counted.readbacks,
             readback_bytes: counted.readback_bytes,
@@ -5355,6 +5824,10 @@ mod tests {
             let dir = std::env::temp_dir()
                 .join(format!("ferrotensor-spec-{name}-{}", std::process::id()));
             let base = tiny_base_with(&dir, f32_weights);
+            // The readback counts are of ids; keep the overflow counter out of
+            // them (see `check_ahead_parity`).
+            base.engine.set_coop_routed(false);
+            base.engine.set_flash_coop(false);
             // The build takes the checkpoint, so one model serves both KV types.
             let model = build_model(&base, None, false).unwrap();
             for kv in [KvCacheDtype::F32, KvCacheDtype::F16] {

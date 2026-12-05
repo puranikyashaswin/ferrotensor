@@ -238,6 +238,7 @@ pub fn eval(args: &EvalArgs, base: &Loaded, records: &[PreferenceRecord]) -> Res
         loss: means.loss as f32,
         perplexity: None,
         seconds: t.elapsed().as_secs_f32(),
+        f16_overflows: None,
         dpo: Some(DpoRecord::new(&means, beta)),
     };
     if args.json {

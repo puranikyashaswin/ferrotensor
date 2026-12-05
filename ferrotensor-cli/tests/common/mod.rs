@@ -63,6 +63,13 @@ pub fn pseudo_random(n: usize, seed: u64, scale: f32) -> Vec<f32> {
 /// Write `config.json` and `model.safetensors` of a tiny Llama-style model
 /// (tied embeddings, grouped-query attention) into `dir`.
 pub fn write_tiny_llama(dir: &Path) {
+    write_tiny_llama_with_norm(dir, 1.0);
+}
+
+/// [`write_tiny_llama`] with every RMSNorm weight set to `norm`. A `norm` past
+/// 65,504 sends the activations that feed the projections out of the f16
+/// range, which the cooperative-matrix kernels cannot hold.
+pub fn write_tiny_llama_with_norm(dir: &Path, norm: f32) {
     let config = serde_json::json!({
         "model_type": "llama",
         "hidden_size": HIDDEN,
@@ -80,12 +87,12 @@ pub fn write_tiny_llama(dir: &Path) {
     let kv = HIDDEN / HEADS * KV_HEADS;
     let mut tensors: Vec<(String, Vec<usize>, Vec<f32>)> = Vec::new();
     let mut seed = 1;
-    // scale 0 means "all ones" (norm weights).
+    // scale 0 means a norm weight: all `norm`, which is 1 for a plain model.
     let mut add = |name: &str, shape: Vec<usize>, scale: f32| {
         let n = shape.iter().product();
         seed += 1;
         let values = if scale == 0.0 {
-            vec![1.0; n]
+            vec![norm; n]
         } else {
             pseudo_random(n, seed, scale)
         };

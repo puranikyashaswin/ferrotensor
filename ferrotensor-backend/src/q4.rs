@@ -238,6 +238,102 @@ pub fn quantize(data: &[f32], k: usize, n: usize, group: Q4Group) -> Result<Vec<
     Ok(words)
 }
 
+/// Source elements one piece of [`quantize_rows`] work covers: enough to
+/// hide the cost of handing it to a thread, small enough to stay in cache.
+const CHUNK_ELEMENTS: usize = 1 << 16;
+
+/// Quantise a PyTorch `[out, in]` weight, held row-major in `data` as `rows`
+/// (outputs) x `cols` (inputs), to the format in the [module docs](self) for
+/// the logical `[cols, rows]` weight. The result equals
+/// `quantize(&transpose(data), cols, rows, group)` word for word.
+///
+/// Storage order is the order of `data`, so the groups are consecutive runs
+/// of it, read once and in order, and runs of groups are split across the
+/// cores. [`quantize`] on the transpose reads every element of a group from a
+/// different page.
+///
+/// Fails like [`quantize`]. With several bad values the error names the first
+/// non-finite one in `data` order (not in logical row-major order), else the
+/// first group whose range does not fit in f16.
+pub fn quantize_rows(
+    data: &[f32],
+    rows: usize,
+    cols: usize,
+    group: Q4Group,
+) -> Result<Vec<u32>, Q4Error> {
+    let numel = numel(cols, rows);
+    assert_eq!(
+        data.len(),
+        numel,
+        "q4::quantize_rows: data is not {rows} x {cols}"
+    );
+    let mut words = vec![0u32; packed_words(cols, rows, group)];
+    if numel == 0 {
+        return Ok(words);
+    }
+    let nib = nib_words(cols, rows, group);
+    let (codes, scales) = words.split_at_mut(nib);
+    let groups_per_chunk = (CHUNK_ELEMENTS / group.0).max(1);
+    let items: Vec<_> = data
+        .chunks(groups_per_chunk * group.0)
+        .zip(codes.chunks_mut(groups_per_chunk * group.0 / 8))
+        .zip(scales.chunks_mut(groups_per_chunk))
+        .enumerate()
+        .map(|(i, ((src, codes), scales))| (i * groups_per_chunk, src, codes, scales))
+        .collect();
+    let results = crate::par::map(items, |(first_group, src, codes, scales)| {
+        quantize_chunk(src, cols, group, first_group, codes, scales)
+    });
+    let mut first_other = None;
+    for result in results {
+        match result {
+            Ok(()) => {}
+            Err(e @ Q4Error::NonFinite { .. }) => return Err(e),
+            Err(e) => first_other = first_other.or(Some(e)),
+        }
+    }
+    match first_other {
+        Some(e) => Err(e),
+        None => Ok(words),
+    }
+}
+
+/// The code words and scale words of the groups `first_group ..` over the
+/// source elements `src` (`cols` inputs per row of the weight) for
+/// [`quantize_rows`].
+fn quantize_chunk(
+    src: &[f32],
+    cols: usize,
+    group: Q4Group,
+    first_group: usize,
+    codes: &mut [u32],
+    scales: &mut [u32],
+) -> Result<(), Q4Error> {
+    if let Some(i) = src.iter().position(|v| !v.is_finite()) {
+        let s = first_group * group.0 + i;
+        return Err(Q4Error::NonFinite {
+            row: s % cols,
+            col: s / cols,
+            value: src[i],
+        });
+    }
+    for (g, ((values, group_codes), scale_word)) in src
+        .chunks(group.0)
+        .zip(codes.chunks_mut(group.0 / 8))
+        .zip(scales)
+        .enumerate()
+    {
+        let (mn, mx) = min_max(values.iter().copied());
+        let (s16, m16) = group_scale(first_group + g, mn, mx)?;
+        let (scale, min) = (s16.to_f32(), m16.to_f32());
+        for (j, &v) in values.iter().enumerate() {
+            group_codes[j / 8] |= code(v, scale, min) << (4 * (j % 8));
+        }
+        *scale_word = u32::from(s16.to_bits()) | (u32::from(m16.to_bits()) << 16);
+    }
+    Ok(())
+}
+
 /// Decode the output of [`quantize`] back to row-major `[k, n]` f32.
 pub fn dequantize(words: &[u32], k: usize, n: usize, group: Q4Group) -> Vec<f32> {
     let numel = numel(k, n);
@@ -738,5 +834,57 @@ mod tests {
         two_ends[3] = 2.0;
         two_ends[9] = 2.0;
         assert_eq!(count(&two_ends, 64), 0);
+    }
+
+    /// The `[cols, rows]` transpose of row-major `rows` x `cols` `data`: the
+    /// reference the weight loader used to build before [`quantize_rows`].
+    fn transpose(data: &[f32], rows: usize, cols: usize) -> Vec<f32> {
+        let mut out = vec![0.0; data.len()];
+        for r in 0..rows {
+            for c in 0..cols {
+                out[c * rows + r] = data[r * cols + c];
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn quantize_rows_matches_quantize_of_the_transpose() {
+        // 7 x 33 and 5 x 1 end in a short group; 64 x 4096 and 1000 x 96
+        // span several chunks; groups cross row ends when `cols` is not a
+        // multiple of the group size.
+        for (seed, &(rows, cols)) in [(7, 33), (64, 4096), (1000, 96), (5, 1), (1, 5000)]
+            .iter()
+            .enumerate()
+        {
+            for group in Q4Group::SIZES.map(|size| Q4Group::new(size).unwrap()) {
+                let seed = 950 + seed as u64;
+                let mut data = gaussian_vec(rows * cols, seed);
+                for i in (0..data.len()).step_by(97) {
+                    data[i] *= 40.0;
+                }
+                let want = quantize(&transpose(&data, rows, cols), cols, rows, group).unwrap();
+                let got = quantize_rows(&data, rows, cols, group).unwrap();
+                assert_eq!(got, want, "{rows} x {cols}, group {}", group.size());
+            }
+        }
+    }
+
+    #[test]
+    fn quantize_rows_refuses_what_quantize_refuses() {
+        // Row 1 (output) input 2 is NaN: the logical element is [2, 1].
+        let mut data = vec![0.5f32; 3 * 40];
+        data[40 + 2] = f32::NAN;
+        let err = quantize_rows(&data, 3, 40, D).unwrap_err();
+        assert!(
+            matches!(err, Q4Error::NonFinite { row: 2, col: 1, value } if value.is_nan()),
+            "{err:?}"
+        );
+        // A value beyond f16 range names the same group as `quantize`.
+        let mut data = vec![1.0f32; 3 * 40];
+        data[100] = 1e30;
+        let want = quantize(&transpose(&data, 3, 40), 40, 3, D).unwrap_err();
+        assert_eq!(quantize_rows(&data, 3, 40, D).unwrap_err(), want);
+        assert!(matches!(want, Q4Error::OutOfF16Range { group: 1, .. }));
     }
 }
