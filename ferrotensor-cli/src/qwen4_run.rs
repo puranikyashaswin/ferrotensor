@@ -199,19 +199,7 @@ pub(crate) fn load_tokenizer(input: &Qwen4Input) -> Result<Tokenizer> {
                 .map_err(|e| unmet(format!("cannot load the tokenizer: {e}")))
         }
         Qwen4Input::Pack(path) => {
-            let pack = Q4Pack::open(path).map_err(|e| unmet(e.to_string()))?;
-            let blob = |name: &str| -> Result<Option<String>> {
-                pack.blob(name)
-                    .map_err(|e| unmet(format!("{}: {e}", path.display())))?
-                    .map(|b| {
-                        String::from_utf8(b.to_vec())
-                            .map_err(|e| unmet(format!("{}: {name}: {e}", path.display())))
-                    })
-                    .transpose()
-            };
-            let json = blob("tokenizer.json")?
-                .ok_or_else(|| unmet(format!("{} holds no tokenizer.json", path.display())))?;
-            let config = blob("tokenizer_config.json")?;
+            let (json, config) = pack_tokenizer_texts(path)?;
             Tokenizer::from_json_text(path, &json, config.as_deref()).map_err(|e| {
                 unmet(format!(
                     "cannot load the tokenizer of {}: {e}",
@@ -220,6 +208,43 @@ pub(crate) fn load_tokenizer(input: &Qwen4Input) -> Result<Tokenizer> {
             })
         }
     }
+}
+
+/// The folder next to a pack that stands in for the tokenizer files the pack
+/// lacks: `<pack file name>.tokenizer/`, holding `tokenizer.json` and
+/// optionally `tokenizer_config.json`. A pack made before the writer read
+/// `tokenizer-compat/` has no `tokenizer.json` of its own.
+pub(crate) fn pack_tokenizer_dir(pack: &Path) -> PathBuf {
+    let mut name = pack.as_os_str().to_os_string();
+    name.push(".tokenizer");
+    PathBuf::from(name)
+}
+
+/// The text of `tokenizer.json` and of `tokenizer_config.json` for a pack:
+/// the files in its tail, else those of [`pack_tokenizer_dir`].
+fn pack_tokenizer_texts(path: &Path) -> Result<(String, Option<String>)> {
+    let pack = Q4Pack::open(path).map_err(|e| unmet(e.to_string()))?;
+    let dir = pack_tokenizer_dir(path);
+    let text = |name: &str| -> Result<Option<String>> {
+        if let Some(b) = pack
+            .blob(name)
+            .map_err(|e| unmet(format!("{}: {e}", path.display())))?
+        {
+            return String::from_utf8(b.to_vec())
+                .map(Some)
+                .map_err(|e| unmet(format!("{}: {name}: {e}", path.display())));
+        }
+        let file = dir.join(name);
+        file.is_file().then(|| read_text(&file)).transpose()
+    };
+    let json = text("tokenizer.json")?.ok_or_else(|| {
+        unmet(format!(
+            "{} holds no tokenizer.json and {} has none: copy tokenizer-compat/tokenizer.json of the model repository there",
+            path.display(),
+            dir.display()
+        ))
+    })?;
+    Ok((json, text("tokenizer_config.json")?))
 }
 
 pub(crate) fn load_config(input: &Qwen4Input) -> Result<Qwen4Config> {
@@ -420,14 +445,7 @@ fn trace_header(
                 dir.join("tokenizer.json")
             })?
         }
-        Qwen4Input::Pack(path) => {
-            let pack = Q4Pack::open(path).map_err(|e| unmet(e.to_string()))?;
-            let bytes = pack
-                .blob("tokenizer.json")
-                .map_err(|e| unmet(e.to_string()))?
-                .unwrap_or_default();
-            String::from_utf8_lossy(bytes).into_owned()
-        }
+        Qwen4Input::Pack(path) => pack_tokenizer_texts(path)?.0,
     };
     Ok(serde_json::to_string(&serde_json::json!({
         "format": "ferrotensor runtime trace, version 1",
@@ -816,6 +834,14 @@ mod tests {
     use ferrotensor_loader::admission::{plan_pool, MemoryProbe, Pressure};
 
     const GIB: u64 = 1 << 30;
+
+    #[test]
+    fn the_tokenizer_folder_of_a_pack_sits_next_to_it_under_its_full_name() {
+        assert_eq!(
+            pack_tokenizer_dir(Path::new("/m/qwen4-q4.ft.gguf")),
+            PathBuf::from("/m/qwen4-q4.ft.gguf.tokenizer")
+        );
+    }
 
     fn probe(swap_used: u64, pressure: Pressure) -> MemoryProbe {
         MemoryProbe {

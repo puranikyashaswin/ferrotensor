@@ -909,6 +909,13 @@ ferrotensor pack --model ./Qwen4-35B-A3B --out qwen4-q4.ft.gguf --hot-map hotmap
   `mtp.*` tensors are packed, the fused experts of the draft head as 4-bit
   matrices, and the runtime does not read them. A checkpoint with
   `model.layers.N` names packs the same way.
+- The tokenizer: the repository keeps its standard fast tokenizer in
+  `tokenizer-compat/`, and the writer stores `tokenizer-compat/tokenizer.json`
+  (and the config and chat template of that folder when the top level has
+  none) in the pack tail. A pack made before that holds no `tokenizer.json`;
+  `generate` then reads `tokenizer.json` (and `tokenizer_config.json`) from the
+  folder next to the pack named after it plus `.tokenizer`, for example
+  `qwen4-q4.ft.gguf.tokenizer/`, and says where to look when that is empty.
 - `--hot-map` is a JSON file `{"layers": [[expert ids, hottest first], ...]}`
   with one list per layer. The experts of a layer are written in that order,
   so the hot ones sit together. A short list is completed with the other ids

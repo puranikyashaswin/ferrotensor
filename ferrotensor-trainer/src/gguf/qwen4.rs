@@ -44,7 +44,7 @@ use serde::Deserialize;
 use serde_json::Value as Json;
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{Seek, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 /// Values decoded and quantized at a time: 64 MiB as f32.
 const CHUNK_ELEMENTS: usize = 1 << 24;
@@ -69,6 +69,21 @@ const BLOB_FILES: [&str; 6] = [
     "chat_template.jinja",
     "chat_template.json",
 ];
+
+/// Where `file` is read from: the Qwen4 repository keeps its standard fast
+/// tokenizer in `tokenizer-compat/`, so `tokenizer.json` comes from there when
+/// it exists (as the checkpoint-directory loader does); any other file is read
+/// from the top level first and from `tokenizer-compat/` only when missing.
+fn blob_source(model_dir: &Path, file: &str) -> PathBuf {
+    let top = model_dir.join(file);
+    let compat = model_dir.join("tokenizer-compat").join(file);
+    let compat_first = file == "tokenizer.json";
+    if (compat_first || !top.is_file()) && compat.is_file() {
+        compat
+    } else {
+        top
+    }
+}
 
 /// What [`pack_qwen4`] wrote.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -835,7 +850,7 @@ fn pack_with(
     };
     let mut blobs = vec![(INFO_BLOB.to_string(), serde_json::to_vec(&info)?)];
     for file in BLOB_FILES {
-        let path = model_dir.join(file);
+        let path = blob_source(model_dir, file);
         if path.is_file() {
             let bytes =
                 std::fs::read(&path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
@@ -1149,7 +1164,6 @@ mod tests {
     use ferrotensor_loader::q4pack::{parse_expert_name, Q4Pack};
     use safetensors::tensor::TensorView;
     use std::collections::HashMap;
-    use std::path::PathBuf;
     use std::sync::Arc;
 
     /// Values of a test tensor: a fixed pseudo-random sequence in [-1, 1),
@@ -1254,6 +1268,45 @@ mod tests {
             vec![s.experts, s.hidden, s.inter],
         );
         out
+    }
+
+    #[test]
+    fn tokenizer_comes_from_tokenizer_compat_when_the_repository_has_one() {
+        let dir = temp_dir("blob_source");
+        std::fs::create_dir_all(dir.join("tokenizer-compat")).unwrap();
+        std::fs::write(dir.join("tokenizer-compat").join("tokenizer.json"), "c").unwrap();
+        std::fs::write(
+            dir.join("tokenizer-compat").join("chat_template.jinja"),
+            "c",
+        )
+        .unwrap();
+        std::fs::write(dir.join("tokenizer_config.json"), "t").unwrap();
+        std::fs::write(
+            dir.join("tokenizer-compat").join("tokenizer_config.json"),
+            "c",
+        )
+        .unwrap();
+        // The compat tokenizer wins; a top-level config wins over the compat
+        // one; a file only the compat folder has is taken from there.
+        assert_eq!(
+            blob_source(&dir, "tokenizer.json"),
+            dir.join("tokenizer-compat").join("tokenizer.json")
+        );
+        assert_eq!(
+            blob_source(&dir, "tokenizer_config.json"),
+            dir.join("tokenizer_config.json")
+        );
+        assert_eq!(
+            blob_source(&dir, "chat_template.jinja"),
+            dir.join("tokenizer-compat").join("chat_template.jinja")
+        );
+        // Without a compat folder every file is the top-level one.
+        std::fs::write(dir.join("tokenizer.json"), "t").unwrap();
+        std::fs::remove_dir_all(dir.join("tokenizer-compat")).unwrap();
+        assert_eq!(
+            blob_source(&dir, "tokenizer.json"),
+            dir.join("tokenizer.json")
+        );
     }
 
     /// The model directory of a test checkpoint, with one safetensors file
