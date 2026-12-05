@@ -1,0 +1,211 @@
+//! The Gated DeltaNet layer of Qwen4, one token at a time.
+
+use super::{expect_len, vector, Proj, Qwen4Error};
+use ferrotensor_backend::{ComputeEngine, DeltaDims, GateAct, UnifiedTensor, WgpuContext};
+
+/// The sizes of a Gated DeltaNet layer.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct GatedDeltaNetConfig {
+    /// Width of the residual stream the layer reads and writes.
+    pub hidden: usize,
+    /// Heads of q and k.
+    pub key_heads: usize,
+    /// Heads of v; a multiple of `key_heads`.
+    pub value_heads: usize,
+    /// Width of one q or k head.
+    pub key_dim: usize,
+    /// Width of one v head.
+    pub value_dim: usize,
+    /// Taps of the causal convolution (`linear_conv_kernel_dim`).
+    pub conv_taps: usize,
+    /// Epsilon of the gated RMSNorm (`rms_norm_eps`).
+    pub eps: f32,
+}
+
+impl GatedDeltaNetConfig {
+    fn conv_channels(&self) -> usize {
+        2 * self.key_heads * self.key_dim + self.value_heads * self.value_dim
+    }
+}
+
+/// Host copies of a layer's weights in the checkpoint's layout, as f32.
+#[derive(Debug, Clone, Copy)]
+pub struct GatedDeltaNetWeights<'a> {
+    /// `in_proj_qkv.weight`, `[conv_channels, hidden]`.
+    pub in_proj_qkv: &'a [f32],
+    /// `in_proj_z.weight`, `[value_heads * value_dim, hidden]`.
+    pub in_proj_z: &'a [f32],
+    /// `in_proj_b.weight`, `[value_heads, hidden]`.
+    pub in_proj_b: &'a [f32],
+    /// `in_proj_a.weight`, `[value_heads, hidden]`.
+    pub in_proj_a: &'a [f32],
+    /// `conv1d.weight`, `[conv_channels, 1, conv_taps]`.
+    pub conv1d: &'a [f32],
+    /// `A_log`, `[value_heads]`.
+    pub a_log: &'a [f32],
+    /// `dt_bias`, `[value_heads]`.
+    pub dt_bias: &'a [f32],
+    /// `norm.weight`, `[value_dim]`, used as it is (no `1 +`).
+    pub norm: &'a [f32],
+    /// `out_proj.weight`, `[hidden, value_heads * value_dim]`.
+    pub out_proj: &'a [f32],
+}
+
+/// A Gated DeltaNet layer with its state: the last `conv_taps - 1` inputs of
+/// the convolution and, per value head, a `[key_dim, value_dim]` f32 matrix.
+pub struct GatedDeltaNet {
+    config: GatedDeltaNetConfig,
+    in_qkv: Proj,
+    in_z: Proj,
+    in_b: Proj,
+    in_a: Proj,
+    out_proj: Proj,
+    conv_weight: UnifiedTensor,
+    a_log: UnifiedTensor,
+    dt_bias: UnifiedTensor,
+    norm: UnifiedTensor,
+    conv_state: UnifiedTensor,
+    recurrent_state: UnifiedTensor,
+}
+
+impl GatedDeltaNet {
+    /// Uploads the weights and zeroes the state. Projections are stored as f16
+    /// when `f16` is set; the convolution, the decay constants and the norm
+    /// stay f32.
+    ///
+    /// # Errors
+    /// Returns a [`Qwen4Error`] when a weight has the wrong length or the
+    /// sizes do not fit together.
+    pub fn new(
+        ctx: &WgpuContext,
+        config: GatedDeltaNetConfig,
+        weights: GatedDeltaNetWeights<'_>,
+        f16: bool,
+    ) -> Result<Self, Qwen4Error> {
+        let GatedDeltaNetConfig {
+            hidden,
+            key_heads,
+            value_heads,
+            key_dim,
+            value_dim,
+            conv_taps,
+            ..
+        } = config;
+        if key_heads == 0 || value_heads % key_heads != 0 || conv_taps < 2 {
+            return Err(Qwen4Error(format!(
+                "gated delta net: {value_heads} value heads over {key_heads} key heads with \
+                 {conv_taps} taps does not work"
+            )));
+        }
+        let channels = config.conv_channels();
+        let value_total = value_heads * value_dim;
+        expect_len("conv1d", weights.conv1d, channels * conv_taps)?;
+        expect_len("A_log", weights.a_log, value_heads)?;
+        expect_len("dt_bias", weights.dt_bias, value_heads)?;
+        expect_len("norm", weights.norm, value_dim)?;
+        let proj = |what, data, dims| Proj::new(ctx, what, data, dims, 1.0, f16);
+        Ok(Self {
+            config,
+            in_qkv: proj("in_proj_qkv", weights.in_proj_qkv, (channels, hidden))?,
+            in_z: proj("in_proj_z", weights.in_proj_z, (value_total, hidden))?,
+            in_b: proj("in_proj_b", weights.in_proj_b, (value_heads, hidden))?,
+            in_a: proj("in_proj_a", weights.in_proj_a, (value_heads, hidden))?,
+            out_proj: proj("out_proj", weights.out_proj, (hidden, value_total))?,
+            conv_weight: UnifiedTensor::new(ctx, weights.conv1d, &[channels, conv_taps]),
+            a_log: vector(ctx, weights.a_log),
+            dt_bias: vector(ctx, weights.dt_bias),
+            norm: vector(ctx, weights.norm),
+            conv_state: UnifiedTensor::zeros(ctx, &[conv_taps - 1, channels]),
+            recurrent_state: UnifiedTensor::zeros(ctx, &[value_heads, key_dim, value_dim]),
+        })
+    }
+
+    /// Clears the state, as for the first token of a new sequence.
+    pub fn reset(&self, ctx: &WgpuContext) {
+        let zeros = |t: &UnifiedTensor| {
+            let bytes = vec![0u8; t.shape.iter().product::<usize>() * 4];
+            t.write_data(ctx, &bytes);
+        };
+        zeros(&self.conv_state);
+        zeros(&self.recurrent_state);
+    }
+
+    /// Runs one token: `x` is the `[1, hidden]` input of the layer (after the
+    /// hyper-connection mix) and the result is its `[1, hidden]` output.
+    ///
+    /// # Errors
+    /// Returns a [`Qwen4Error`] when a kernel refuses its sizes or the device
+    /// cannot build it.
+    pub fn step(
+        &self,
+        ctx: &WgpuContext,
+        engine: &ComputeEngine,
+        x: &UnifiedTensor,
+    ) -> Result<UnifiedTensor, Qwen4Error> {
+        let GatedDeltaNetConfig {
+            key_heads,
+            value_heads,
+            key_dim,
+            value_dim,
+            conv_taps,
+            eps,
+            ..
+        } = self.config;
+        let value_total = value_heads * value_dim;
+
+        let mixed = self.in_qkv.forward(ctx, engine, x);
+        let z = self.in_z.forward(ctx, engine, x);
+        let b = self.in_b.forward(ctx, engine, x);
+        let a = self.in_a.forward(ctx, engine, x);
+
+        // q and k land in one tensor of 2 * key_heads rows, so one
+        // normalisation covers both.
+        let qk = UnifiedTensor::empty(ctx, &[2 * key_heads, key_dim]);
+        let v = UnifiedTensor::empty(ctx, &[1, value_total]);
+        engine.conv_step_split(
+            ctx,
+            &mixed,
+            &self.conv_state,
+            &self.conv_weight,
+            (&qk, &v),
+            (conv_taps, 1),
+        )?;
+        let qk_unit = UnifiedTensor::empty(ctx, &[2 * key_heads, key_dim]);
+        engine.l2_norm(ctx, &qk, &qk_unit, 1e-6);
+
+        let beta = UnifiedTensor::empty(ctx, &[1, value_heads]);
+        engine.sigmoid(ctx, &b, &beta);
+        let decay = UnifiedTensor::empty(ctx, &[1, value_heads]);
+        engine
+            .exp_gate(ctx, &a, &self.a_log, &self.dt_bias, &decay)
+            .map_err(|e| Qwen4Error(e.to_string()))?;
+
+        let core = UnifiedTensor::empty(ctx, &[1, value_total]);
+        engine.delta_step(
+            ctx,
+            DeltaDims {
+                key_heads,
+                value_heads,
+                key_dim,
+                value_dim,
+            },
+            &qk_unit,
+            &v,
+            (&decay, &beta),
+            &self.recurrent_state,
+            &core,
+            1.0 / (key_dim as f32).sqrt(),
+        )?;
+
+        let gated = UnifiedTensor::empty(ctx, &[1, value_total]);
+        engine.gated_rms_norm(
+            ctx,
+            (&core, &z),
+            &self.norm,
+            &gated,
+            (value_dim, eps),
+            GateAct::Sigmoid,
+        )?;
+        Ok(self.out_proj.forward(ctx, engine, &gated))
+    }
+}
