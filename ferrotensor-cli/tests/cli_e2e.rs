@@ -1524,6 +1524,139 @@ fn pack_writes_a_file_with_a_ferropack_tail_and_reports_its_sizes() {
     assert!(report["gguf_tensors"].as_u64().expect("gguf_tensors") > 14);
 }
 
+/// A Qwen4 checkpoint of one layer with four split experts (hidden 64,
+/// intermediate 32), written as bf16 safetensors.
+fn qwen4_model(tag: &str) -> common::TempDir {
+    let dir = common::TempDir::new(tag);
+    std::fs::write(
+        dir.path().join("config.json"),
+        r#"{"architectures":["Qwen4MoeForCausalLM"],"model_type":"qwen4_moe_text"}"#,
+    )
+    .expect("write config");
+    let shapes: Vec<(String, Vec<usize>)> = [
+        ("model.embed_tokens.weight", vec![8, 64]),
+        ("lm_head.weight", vec![8, 64]),
+        ("model.layers.0.mlp.gate.weight", vec![4, 64]),
+        ("model.layers.0.input_layernorm.weight", vec![64]),
+    ]
+    .into_iter()
+    .map(|(n, d)| (n.to_string(), d))
+    .chain((0..4).flat_map(|e| {
+        [
+            (
+                format!("model.layers.0.mlp.experts.{e}.gate_proj.weight"),
+                vec![32, 64],
+            ),
+            (
+                format!("model.layers.0.mlp.experts.{e}.up_proj.weight"),
+                vec![32, 64],
+            ),
+            (
+                format!("model.layers.0.mlp.experts.{e}.down_proj.weight"),
+                vec![64, 32],
+            ),
+        ]
+    }))
+    .collect();
+    let bytes: Vec<Vec<u8>> = shapes
+        .iter()
+        .map(|(_, shape)| {
+            (0..shape.iter().product::<usize>())
+                .flat_map(|i| {
+                    (((i * 7919) % 200) as f32 / 100.0 - 1.0)
+                        .to_bits()
+                        .to_le_bytes()[2..]
+                        .to_vec()
+                })
+                .collect()
+        })
+        .collect();
+    let views: Vec<(String, safetensors::tensor::TensorView<'_>)> = shapes
+        .iter()
+        .zip(&bytes)
+        .map(|((name, shape), b)| {
+            (
+                name.clone(),
+                safetensors::tensor::TensorView::new(safetensors::Dtype::BF16, shape.clone(), b)
+                    .expect("view"),
+            )
+        })
+        .collect();
+    safetensors::serialize_to_file(views, &None, &dir.path().join("model.safetensors"))
+        .expect("write weights");
+    dir
+}
+
+#[test]
+fn pack_writes_a_qwen4_model_with_a_hot_map_and_refuses_what_it_cannot_do_with_2() {
+    let model = qwen4_model("pack-qwen4");
+    let map = model.path().join("hot.json");
+    std::fs::write(&map, r#"{"layers": [[3, 1]]}"#).expect("write map");
+    let out = model.path().join("qwen4.ft.gguf");
+    let run = ferrotensor(&[
+        "pack",
+        "--model",
+        s(model.path()),
+        "--out",
+        s(&out),
+        "--hot-map",
+        s(&map),
+        "--json",
+    ]);
+    assert_success(&run);
+    let report: serde_json::Value = serde_json::from_slice(&run.stdout).expect("one JSON object");
+    assert_eq!(report["out_file"], s(&out));
+    assert_eq!(report["layers"], 1);
+    assert_eq!(report["experts"], 4);
+    assert_eq!(report["expert_layout"], "q4_g32_expert");
+    assert_eq!(report["hot_ordered"], true);
+    assert_eq!(
+        report["file_bytes"],
+        std::fs::metadata(&out).expect("pack").len()
+    );
+    assert_eq!(&std::fs::read(&out).expect("read pack")[..4], b"GGUF");
+
+    // A bad hot map, a second run over the same output and `--lora` exit with 2.
+    std::fs::write(&map, r#"{"layers": [[9]]}"#).expect("write map");
+    let other = model.path().join("other.ft.gguf");
+    let run = ferrotensor(&[
+        "pack",
+        "--model",
+        s(model.path()),
+        "--out",
+        s(&other),
+        "--hot-map",
+        s(&map),
+    ]);
+    assert_eq!(run.status.code(), Some(2), "stderr: {}", text(&run.stderr));
+    assert!(!other.exists());
+    let run = ferrotensor(&["pack", "--model", s(model.path()), "--out", s(&out)]);
+    assert_eq!(run.status.code(), Some(2), "stderr: {}", text(&run.stderr));
+    let run = ferrotensor(&[
+        "pack",
+        "--model",
+        s(model.path()),
+        "--out",
+        s(&other),
+        "--lora",
+        s(&map),
+    ]);
+    assert_eq!(run.status.code(), Some(2), "stderr: {}", text(&run.stderr));
+    // A model with no experts has nothing for a hot map to order.
+    let llama = packable_model("pack-hot-map-llama");
+    let run = ferrotensor(&[
+        "pack",
+        "--model",
+        s(llama.path()),
+        "--out",
+        s(&llama.path().join("x.ft.gguf")),
+        "--hot-map",
+        s(&map),
+    ]);
+    assert_eq!(run.status.code(), Some(2), "stderr: {}", text(&run.stderr));
+    assert!(text(&run.stderr).contains("no experts to order"));
+}
+
 #[test]
 fn chat_on_a_missing_model_exits_with_2() {
     let tmp = common::TempDir::new("chat-missing");
