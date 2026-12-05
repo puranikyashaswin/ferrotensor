@@ -7,6 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- `ferrotensor-backend`: four forward kernels for the gates and norms of linear attention (Gated DeltaNet in Qwen3-Next and Qwen4), as `ComputeEngine` methods: `sigmoid`, `softplus`, `l2_norm` (`x / sqrt(sum(x^2) + eps)` over the last dimension) and `exp_gate` (the decay `exp(-exp(a_log[h]) * softplus(a + dt_bias[h]))`, with `h` the last index of `a`; it returns `ExpGateError` when `a_log` or `dt_bias` does not hold one value per head). They have no backward pass and no model uses them yet. WGSL has no `log1p` and the GPU `log` is inaccurate near 1, so `softplus` sums the series of `ln(1 + e^-|x|)` in `s = e / (2 + e)` and keeps full relative precision for a negative `x`. On an Apple GPU (Metal), against f64 references, the largest relative error is 8.6e-7 for `softplus` and 9.9e-7 for `sigmoid` on random inputs in [-20, 20] (1.2e-6 at x = -30), 1.4e-7 for `l2_norm` on rows of 97 to 2048 (measured against the largest element of the row), and 1.0e-6 for `exp_gate` with 32 to 48 heads and a step as in the reference's initialisation. The error of `exp` grows with its argument, about 6e-8 per unit, so `exp_gate` reaches 4.2e-6 where the decay is 1e-13; the tests allow 2e-7 + 3e-7 times `|ln result|`. The tests run only with `--ignored`; no other GPU has run them yet.
+
 ## [0.7.4] - 2026-12-05
 
 ### Added
