@@ -17,7 +17,10 @@ use std::path::{Component, Path};
 use std::sync::{Arc, Mutex, PoisonError};
 use thiserror::Error;
 
+pub mod admission;
+pub mod expert_store;
 pub mod pack;
+pub mod q4pack;
 mod release;
 pub mod tokenizer;
 pub use tokenizer::{argmax, Sampler, Tokenizer};

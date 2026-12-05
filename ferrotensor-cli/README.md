@@ -879,6 +879,48 @@ merged file. A PiSSA adapter, an existing `--out`, a tokenizer that
 code 2. `--json` prints
 `{"out_file", "gguf_tensors", "tail_tensors", "tail_bytes", "file_bytes"}`.
 
+### Qwen4 mixture-of-experts models
+
+For a `qwen4_moe` checkpoint `pack` writes a 4-bit pack for models that are
+larger than the memory of the machine. The file is a FerroPack file with no
+GGUF tensors, so only `ferrotensor_loader::q4pack::Q4Pack` opens it; the
+Llama-style reader says so. Run it with the model directory as for any
+model, and with `--hot-map FILE` to order the experts:
+
+```bash
+ferrotensor pack --model ./Qwen4-35B-A3B --out qwen4-q4.ft.gguf --hot-map hotmap.json
+```
+
+- Each (layer, expert) is one entry that holds the gate, up and down matrices
+  as 4-bit codes with an f16 scale and minimum per group of 64 values (32 or
+  16 when 64 does not divide the widths; f16 when none does). The matrices
+  start on multiples of 256 bytes and the entry starts on a 16 KiB boundary,
+  so one `pread` brings an expert in. The checkpoint can hold the experts as
+  one fused tensor per layer or as one tensor per expert; both give the same
+  entries.
+- `--hot-map` is a JSON file `{"layers": [[expert ids, hottest first], ...]}`
+  with one list per layer. The experts of a layer are written in that order,
+  so the hot ones sit together. A short list is completed with the other ids
+  in ascending order; a repeated or out-of-range id is refused.
+- The dense weights, the embedding, the language-model head and the n-gram
+  table are 4-bit too, in rows that are read one at a time. The router, the
+  shared-expert gate, the hyper-connection weights, `in_proj_a`, `in_proj_b`
+  and the indexer stay f16 because they are small and decide the routing.
+  Norms and other 1-D or 3-D tensors are f32; integer tensors are kept as
+  they are.
+- The writer reads the safetensors files by memory map and converts a matrix
+  in chunks of 16 million values, so its memory is that of the biggest layer
+  of fused experts plus 64 MiB, not that of the model.
+- `--lora` is refused. `--json` prints `{"out_file", "layers", "experts",
+  "expert_bytes", "expert_layout", "tensors", "hot_ordered", "file_bytes"}`.
+
+`ferrotensor_loader::expert_store::ExpertStore` serves the experts of a pack
+to the GPU from a fixed pool of slots per layer, with the first experts of
+each layer's order pinned, and `ferrotensor_loader::admission` sizes that
+pool from the free memory, the memory pressure and the swap, refuses a
+machine that cannot hold the smallest pool, and tells the run when to shrink
+it.
+
 ### Run a model from the file
 
 `--model` of `plan`, `finetune`, `train`, `eval`, `generate`, `chat`, `serve`,
