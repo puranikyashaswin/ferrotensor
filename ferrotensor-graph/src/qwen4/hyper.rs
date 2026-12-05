@@ -36,6 +36,10 @@ impl HyperConnection {
     ///
     /// # Errors
     /// Returns a [`Qwen4Error`] when a weight has the wrong length.
+    ///
+    /// `(f16, q4)`: `down` and `up` go to the GPU as 4-bit values (the
+    /// quantizer of a pack, group 64) when `q4` is set, else as f16 or f32;
+    /// `inject` and the norm stay as they are.
     #[expect(
         clippy::too_many_arguments,
         reason = "the four weight tensors and the three sizes are all independent inputs"
@@ -48,7 +52,7 @@ impl HyperConnection {
         down: &[f32],
         up: &[f32],
         inject: Option<&[f32]>,
-        f16: bool,
+        (f16, q4): (bool, bool),
     ) -> Result<Self, Qwen4Error> {
         let total = hidden * streams;
         expect_len("hc_norm", norm, total)?;
@@ -58,15 +62,23 @@ impl HyperConnection {
             streams,
             eps,
             norm: vector(ctx, norm),
-            down: Proj::new(
-                ctx,
-                "input_mix_weight_down",
-                down,
-                (lowrank, total),
-                inv,
-                f16,
-            )?,
-            up: Proj::new(ctx, "input_mix_weight_up", up, (total, lowrank), 1.0, f16)?,
+            down: if q4 {
+                Proj::new_q4(ctx, "input_mix_weight_down", down, (lowrank, total), inv)?
+            } else {
+                Proj::new(
+                    ctx,
+                    "input_mix_weight_down",
+                    down,
+                    (lowrank, total),
+                    inv,
+                    f16,
+                )?
+            },
+            up: if q4 {
+                Proj::new_q4(ctx, "input_mix_weight_up", up, (total, lowrank), 1.0)?
+            } else {
+                Proj::new(ctx, "input_mix_weight_up", up, (total, lowrank), 1.0, f16)?
+            },
             inject: inject
                 .map(|w| Proj::new(ctx, "block_inject_weight", w, (streams, total), inv, f16))
                 .transpose()?,

@@ -390,6 +390,49 @@ impl HcData {
 
 #[test]
 #[ignore = "needs a GPU"]
+fn hyper_connection_at_4_bits_matches_the_f64_reference_of_the_decoded_weights() {
+    use ferrotensor_backend::q4::{dequantize, quantize_rows, Q4Group};
+    let g = gpu();
+    let mut rng = Lcg(5);
+    // down is [16, 96] (group 32) and up is [96, 16] (group 16), as the
+    // runtime picks the largest group that divides a row.
+    let mut d = HcData::random(24, 4, 16, &mut rng);
+    let total = d.hidden * d.streams;
+    let (down_in, up_in) = (d.down.clone(), d.up.clone());
+    let layer = HyperConnection::new(
+        &g.ctx,
+        (d.hidden, d.streams, d.lowrank),
+        1e-6,
+        &d.norm,
+        &down_in,
+        &up_in,
+        Some(&d.inject),
+        (false, true),
+    )
+    .expect("hyper-connection");
+    // The host decode of the same 4-bit values: dequantize gives [in, out].
+    let decode = |w: &[f32], out: usize, inp: usize, group: usize| -> Vec<f32> {
+        let group = Q4Group::new(group).expect("group");
+        let words = quantize_rows(w, out, inp, group).expect("quantize");
+        let t = dequantize(&words, inp, out, group);
+        (0..out * inp)
+            .map(|i| t[(i % inp) * out + i / inp])
+            .collect()
+    };
+    d.down = decode(&down_in, d.lowrank, total, 32);
+    d.up = decode(&up_in, total, d.lowrank, 16);
+    let x = rng.vec(total, 2.0);
+    let mixed = layer.mix(&g.ctx, &g.engine, &row(&g, &x)).expect("mix");
+    let (want, _) = d.reference(&f64s(&x), true);
+    let (err, scale) = max_err(&read(&g, &mixed.block_input), &want);
+    assert!(
+        err <= 1e-4 * scale.max(1.0),
+        "4-bit mix error {err:e} of {scale:e}"
+    );
+}
+
+#[test]
+#[ignore = "needs a GPU"]
 fn hyper_connection_matches_the_f64_reference() {
     let g = gpu();
     let mut rng = Lcg(3);
@@ -402,7 +445,7 @@ fn hyper_connection_matches_the_f64_reference() {
         &d.down,
         &d.up,
         Some(&d.inject),
-        false,
+        (false, false),
     )
     .expect("hyper-connection");
     let x = rng.vec(d.hidden * d.streams, 2.0);
@@ -443,7 +486,7 @@ fn hyper_connection_matches_the_f64_reference() {
         &d.down,
         &d.up,
         None,
-        false,
+        (false, false),
     )
     .expect("mixer");
     let mixed = last.mix(&g.ctx, &g.engine, &row(&g, &x)).expect("mix");
@@ -931,7 +974,7 @@ fn tiny_qwen4_layers_match_transformers() {
                     &down,
                     &up,
                     Some(&inject),
-                    false,
+                    (false, false),
                 )
                 .expect("hc"),
             );

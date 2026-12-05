@@ -93,6 +93,39 @@ impl Proj {
         })
     }
 
+    /// Quantizes `data` (`out_dim * in_dim` values, row-major) times `scale`
+    /// to 4 bits and keeps it so on the GPU: the weights
+    /// the pack stores as f16, at a quarter of the bytes.
+    pub(crate) fn new_q4(
+        ctx: &WgpuContext,
+        what: &str,
+        data: &[f32],
+        (out_dim, in_dim): (usize, usize),
+        scale: f32,
+    ) -> Result<Self, Qwen4Error> {
+        if out_dim == 0 || in_dim == 0 || data.len() != out_dim * in_dim {
+            return Err(Qwen4Error(format!(
+                "{what}: expected {out_dim} x {in_dim} = {} weights, got {}",
+                out_dim * in_dim,
+                data.len()
+            )));
+        }
+        let scaled: Vec<f32> = data.iter().map(|v| v * scale).collect();
+        // The group of the pack writer: the largest of 64, 32, 16 that divides a row.
+        let group = [64, 32, 16]
+            .into_iter()
+            .find(|g| in_dim.is_multiple_of(*g))
+            .ok_or_else(|| Qwen4Error(format!("{what}: no q4 group divides {in_dim} columns")))?;
+        let group = Q4Group::new(group).map_err(|e| Qwen4Error(format!("{what}: {e}")))?;
+        let weight = UnifiedTensor::from_f32_transposed_as_q4(ctx, &scaled, out_dim, in_dim, group)
+            .map_err(|e| Qwen4Error(format!("{what}: {e}")))?;
+        Ok(Self {
+            weight,
+            out_dim,
+            in_dim,
+        })
+    }
+
     /// Rows `first..first + count` of the matrix `name` of `source`: kept at
     /// 4 bits on the GPU when the source stores them so (a quarter of the
     /// f16 bytes, and the matmul decodes in registers), else read as f32 and

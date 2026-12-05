@@ -683,6 +683,7 @@ pub async fn generate(args: GenerateArgs, input: Qwen4Input) -> Result<()> {
             crate::ReadAheadArg::Predict => ReadAheadMode::Predict,
         },
         read_threads: args.read_threads,
+        q4_hyper: args.hyper_q4,
     };
     let layout = Layout::new(config.layers, config.top_k, config.experts);
     let header = trace_header(

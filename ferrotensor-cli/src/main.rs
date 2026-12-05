@@ -717,6 +717,12 @@ struct GenerateArgs {
     /// SSD throughput on an M2 Air; 8 added latency).
     #[arg(long, default_value_t = 4, value_name = "N")]
     read_threads: usize,
+    /// Qwen4 mixture-of-experts models only: hold the low-rank matrices of
+    /// the hyper-connections (f16 in the pack, 655 MiB on the GPU) as 4 bits,
+    /// quantized at load. Saves about 490 MiB of GPU memory; the logits move
+    /// slightly.
+    #[arg(long)]
+    hyper_q4: bool,
     /// Print the GPU work of the prefill and of a mean decode step, with the
     /// GPU time of each kernel when the adapter has timestamp queries; with
     /// --json also under `profile`.

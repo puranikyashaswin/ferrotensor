@@ -63,6 +63,9 @@ pub struct Qwen4Options {
     /// Reader threads of the read-ahead modes. The SSD of an M2 Air gives
     /// about 3.2 GB/s with 4; 8 only add latency.
     pub read_threads: usize,
+    /// Hold the low-rank matrices of the hyper-connections (f16 in the pack,
+    /// 655 MiB of the GPU) as 4 bits, quantized at load. Off keeps them f16.
+    pub q4_hyper: bool,
 }
 
 impl Default for Qwen4Options {
@@ -74,6 +77,7 @@ impl Default for Qwen4Options {
             q4_experts: true,
             read_ahead: ReadAheadMode::Off,
             read_threads: 4,
+            q4_hyper: false,
         }
     }
 }
@@ -416,7 +420,7 @@ impl Qwen4Model {
                 &down,
                 &up,
                 inject.as_deref(),
-                f16,
+                (f16, options.q4_hyper),
             )
         };
         let mut layers = Vec::with_capacity(config.layers);

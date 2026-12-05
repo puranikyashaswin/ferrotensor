@@ -916,6 +916,11 @@ ferrotensor pack --model ./Qwen4-35B-A3B --out qwen4-q4.ft.gguf --hot-map hotmap
   `generate` then reads `tokenizer.json` (and `tokenizer_config.json`) from the
   folder next to the pack named after it plus `.tokenizer`, for example
   `qwen4-q4.ft.gguf.tokenizer/`, and says where to look when that is empty.
+- `generate --hyper-q4` quantizes the low-rank matrices of the hyper-connections
+  (f16 in the pack) to 4 bits when it loads them, which takes about 490 MiB
+  off the GPU memory of the 35B model (655 to 190 MiB on an M2 Air run). The
+  logits move: on one 16-token greedy prompt the text matched the f16 run for
+  3 tokens and then differed. Without the flag they stay f16.
 - `--hot-map` is a JSON file `{"layers": [[expert ids, hottest first], ...]}`
   with one list per layer. The experts of a layer are written in that order,
   so the hot ones sit together. A short list is completed with the other ids
