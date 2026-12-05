@@ -1,0 +1,633 @@
+//! The mixture-of-experts feed-forward block of Qwen4 for one token at a time
+//! (a decode step, or a short prefill that loops over its tokens): the router,
+//! the routed experts read from slots, and the shared expert behind its
+//! sigmoid gate. See moe_experts.wgsl for the kernels and the slot layout.
+//!
+//! The expert weights live in an [`ExpertSlots`] buffer. The block never asks
+//! for "expert e" but for "the slot that holds expert e": a callback maps the
+//! picked experts of a token to slots before the kernels run. With every
+//! expert resident that map is the identity; a streaming store copies the
+//! missing experts into slots in the callback. The module is its own and is
+//! built on first use.
+
+use super::{immediate_params, uniform, ComputeEngine, Kernel};
+use crate::{DType, UnifiedTensor, WgpuContext};
+use std::sync::OnceLock;
+
+/// The shader of this module.
+pub(super) fn source() -> String {
+    include_str!("../shaders/moe_experts.wgsl").replace("\r\n", "\n")
+}
+
+/// Rows of an output a workgroup covers, fixed by the shader.
+const ROWS: usize = 8;
+
+/// Threads of a workgroup of the expert kernels, fixed by the shader.
+const THREADS: u32 = 256;
+
+/// Bytes of workgroup memory the expert kernels declare.
+const WORKGROUP_BYTES: u32 = 2 * 4 * 256;
+
+/// The kernels of one engine.
+pub(super) struct MoeKernels {
+    gate_up: Kernel,
+    down: Kernel,
+    scalar_gate: Kernel,
+}
+
+impl MoeKernels {
+    /// Compiles every entry point, or returns why the device refused them.
+    fn compile(ctx: &WgpuContext, immediates: bool) -> Result<Self, String> {
+        let mut src = source();
+        if immediates {
+            src = immediate_params(&src);
+        }
+        let module =
+            ctx.catch_errors(|| ctx.shader_checks().module(&ctx.device, "moe_experts", src))?;
+        ctx.catch_errors(|| Self {
+            gate_up: Kernel::new(ctx, &module, "moe_gate_up"),
+            down: Kernel::new(ctx, &module, "moe_down"),
+            scalar_gate: Kernel::new(ctx, &module, "moe_scalar_gate"),
+        })
+    }
+}
+
+/// The engine's cell for the kernels.
+pub(super) type MoeCell = OnceLock<Option<MoeKernels>>;
+
+/// How the weights of one expert are stored in a slot. The expert kernels are
+/// chosen by this value, so a new encoding adds a variant, its slot size and
+/// its kernels, and nothing in [`ExpertSlots`]'s callers changes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[non_exhaustive]
+pub enum ExpertEncoding {
+    /// f16 values, two to a word.
+    #[default]
+    F16,
+}
+
+impl ExpertEncoding {
+    /// Bytes of one expert of `hidden` by `inter` in this encoding.
+    pub fn slot_bytes(self, hidden: usize, inter: usize) -> usize {
+        match self {
+            Self::F16 => 6 * inter * hidden,
+        }
+    }
+}
+
+/// A buffer of expert slots. In the [`ExpertEncoding::F16`] encoding a slot holds the weights of one expert as f16:
+/// the fused `gate_up` matrix `[2 * inter, hidden]` (gate rows first, then up
+/// rows, as `Qwen4MoeTextExperts` stores it) followed by `down`
+/// `[hidden, inter]`, `3 * inter * hidden` values in all.
+///
+/// The slots start with undefined contents. Fill one with
+/// [`write_expert_f32`](Self::write_expert_f32) or
+/// [`write_slot_bytes`](Self::write_slot_bytes); a write waits for the work
+/// already recorded, so it is safe to refill a slot that an earlier token
+/// used. One buffer is one storage binding, so its size is bounded by the
+/// device's limit; a larger pool is several `ExpertSlots`.
+pub struct ExpertSlots {
+    weights: UnifiedTensor,
+    slots: usize,
+    hidden: usize,
+    inter: usize,
+    encoding: ExpertEncoding,
+}
+
+impl ExpertSlots {
+    /// A buffer of `slots` f16 slots for experts of `hidden` by `inter`.
+    ///
+    /// # Errors
+    ///
+    /// As [`with_encoding`](Self::with_encoding).
+    pub fn new(
+        ctx: &WgpuContext,
+        slots: usize,
+        hidden: usize,
+        inter: usize,
+    ) -> Result<Self, String> {
+        Self::with_encoding(ctx, slots, hidden, inter, ExpertEncoding::F16)
+    }
+
+    /// A buffer of `slots` slots for experts of `hidden` by `inter`, stored as
+    /// `encoding`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when `slots`, `hidden` or `inter` is zero, when
+    /// `hidden` or `inter` is not a multiple of 4, and when the buffer would
+    /// be larger than one storage binding of this device.
+    pub fn with_encoding(
+        ctx: &WgpuContext,
+        slots: usize,
+        hidden: usize,
+        inter: usize,
+        encoding: ExpertEncoding,
+    ) -> Result<Self, String> {
+        if slots == 0 || hidden == 0 || inter == 0 {
+            return Err("an expert slot buffer needs slots, hidden and inter above 0".to_string());
+        }
+        if !hidden.is_multiple_of(4) || !inter.is_multiple_of(4) {
+            return Err(format!(
+                "hidden {hidden} and inter {inter} must be multiples of 4"
+            ));
+        }
+        let bytes = (slots * encoding.slot_bytes(hidden, inter)) as u64;
+        let limits = ctx.device.limits();
+        let limit = limits
+            .max_storage_buffer_binding_size
+            .min(limits.max_buffer_size)
+            .min(u64::from(u32::MAX));
+        if bytes > limit {
+            return Err(format!(
+                "{slots} slots of {hidden} x {inter} take {bytes} bytes, above the {limit} of one storage binding"
+            ));
+        }
+        let weights = match encoding {
+            ExpertEncoding::F16 => {
+                UnifiedTensor::empty_with_dtype(ctx, &[slots, 3 * inter * hidden], DType::FP16)
+            }
+        };
+        Ok(Self {
+            weights,
+            slots,
+            hidden,
+            inter,
+            encoding,
+        })
+    }
+
+    /// Number of slots.
+    pub fn slots(&self) -> usize {
+        self.slots
+    }
+
+    /// Values of the model's hidden size in one expert's input.
+    pub fn hidden(&self) -> usize {
+        self.hidden
+    }
+
+    /// Size of the expert's intermediate layer.
+    pub fn inter(&self) -> usize {
+        self.inter
+    }
+
+    /// How the weights in a slot are stored.
+    pub fn encoding(&self) -> ExpertEncoding {
+        self.encoding
+    }
+
+    /// Bytes of one slot.
+    pub fn slot_bytes(&self) -> usize {
+        self.encoding.slot_bytes(self.hidden, self.inter)
+    }
+
+    /// Writes the f16 little-endian bytes of one expert into `slot`, in the
+    /// slot layout: this is what a streaming store copies from a pack.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when `slot` is out of range or `bytes` is not exactly
+    /// [`slot_bytes`](Self::slot_bytes) long.
+    pub fn write_slot_bytes(
+        &self,
+        ctx: &WgpuContext,
+        slot: usize,
+        bytes: &[u8],
+    ) -> Result<(), String> {
+        if slot >= self.slots {
+            return Err(format!("slot {slot} of {}", self.slots));
+        }
+        if bytes.len() != self.slot_bytes() {
+            return Err(format!(
+                "a slot is {} bytes, not {}",
+                self.slot_bytes(),
+                bytes.len()
+            ));
+        }
+        // A queue write runs before commands not yet submitted, so submit them
+        // first: the tokens recorded earlier must see the old expert.
+        ctx.flush();
+        ctx.queue.write_buffer(
+            self.weights.buffer(),
+            (slot * self.slot_bytes()) as u64,
+            bytes,
+        );
+        ctx.note_upload(bytes.len() as u64);
+        Ok(())
+    }
+
+    /// Writes one expert into `slot` from f32 values rounded to f16:
+    /// `gate_up` is `[2 * inter, hidden]` with the gate rows first, `down` is
+    /// `[hidden, inter]`.
+    ///
+    /// # Errors
+    ///
+    /// As [`write_slot_bytes`](Self::write_slot_bytes), and when the slices
+    /// have the wrong lengths.
+    pub fn write_expert_f32(
+        &self,
+        ctx: &WgpuContext,
+        slot: usize,
+        gate_up: &[f32],
+        down: &[f32],
+    ) -> Result<(), String> {
+        let (h, i) = (self.hidden, self.inter);
+        if gate_up.len() != 2 * i * h || down.len() != h * i {
+            return Err(format!(
+                "an expert is gate_up {} and down {} values, not {} and {}",
+                2 * i * h,
+                h * i,
+                gate_up.len(),
+                down.len()
+            ));
+        }
+        let bytes: Vec<u8> = gate_up
+            .iter()
+            .chain(down)
+            .flat_map(|&v| half::f16::from_f32(v).to_le_bytes())
+            .collect();
+        self.write_slot_bytes(ctx, slot, &bytes)
+    }
+}
+
+/// The experts a token is sent to and the weight of each, in the order of
+/// decreasing router probability.
+#[derive(Debug, Clone, PartialEq)]
+pub struct MoeRouting {
+    /// Expert indexes.
+    pub experts: Vec<u32>,
+    /// The weight of each expert's output.
+    pub weights: Vec<f32>,
+}
+
+/// The routing of one token from its router logits, as
+/// `Qwen4MoeTextTopKRouter` does it: a softmax over all experts, the
+/// `top_k` largest probabilities (the lower index first on a tie), and with
+/// `norm_topk_prob` those probabilities divided by their sum.
+///
+/// # Errors
+///
+/// Returns an error when `top_k` is zero or above the number of logits, and
+/// when a logit is NaN.
+pub fn moe_route(logits: &[f32], top_k: usize, norm_topk_prob: bool) -> Result<MoeRouting, String> {
+    if top_k == 0 || top_k > logits.len() {
+        return Err(format!("top_k {top_k} of {} experts", logits.len()));
+    }
+    if logits.iter().any(|v| v.is_nan()) {
+        return Err("a router logit is NaN".to_string());
+    }
+    let max = logits.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+    let exps: Vec<f64> = logits.iter().map(|&v| f64::from(v - max).exp()).collect();
+    let total: f64 = exps.iter().sum();
+    let mut order: Vec<usize> = (0..logits.len()).collect();
+    order.sort_by(|&a, &b| exps[b].total_cmp(&exps[a]).then(a.cmp(&b)));
+    order.truncate(top_k);
+    let picked: f64 = order.iter().map(|&e| exps[e]).sum();
+    let norm = if norm_topk_prob { picked } else { total };
+    Ok(MoeRouting {
+        experts: order.iter().map(|&e| e as u32).collect(),
+        weights: order.iter().map(|&e| (exps[e] / norm) as f32).collect(),
+    })
+}
+
+/// The callback of [`ComputeEngine::moe_block_forward`]: the picked experts
+/// of a token in, the slot that holds each out.
+pub type ResolveSlots<'a> = dyn FnMut(&[u32]) -> Result<Vec<u32>, String> + 'a;
+
+/// The weights of one MoE block, which [`ComputeEngine::moe_block_forward`]
+/// reads.
+pub struct MoeBlock<'a> {
+    /// The router, `[experts, hidden]`, f32 or f16. Prefer f32: an f16 router
+    /// runs through the f16-weight matmul, whose logits are off by about 1e-4
+    /// at hidden 2048 (a few units of 1e-5 in the output weights), and a
+    /// 256-expert router in f32 is 2 MiB a layer.
+    pub router: &'a UnifiedTensor,
+    /// The routed experts' slots.
+    pub experts: &'a ExpertSlots,
+    /// The shared expert: one slot, with its own `inter`.
+    pub shared: &'a ExpertSlots,
+    /// The weight of `shared_expert_gate`, f32 `[hidden]`.
+    pub shared_gate: &'a UnifiedTensor,
+    /// Experts per token.
+    pub top_k: usize,
+    /// Divide the picked probabilities by their sum (`norm_topk_prob`).
+    pub norm_topk_prob: bool,
+}
+
+impl ComputeEngine {
+    /// The kernels, compiled on the first call, or `None` when this device
+    /// cannot build them.
+    fn moe_kernels(&self, ctx: &WgpuContext) -> Option<&MoeKernels> {
+        self.moe
+            .get_or_init(|| match MoeKernels::compile(ctx, self.immediates) {
+                Ok(kernels) => Some(kernels),
+                Err(e) => {
+                    log::warn!("the MoE kernels are off, this device refused them: {e}");
+                    None
+                }
+            })
+            .as_ref()
+    }
+
+    /// Adds up the weighted outputs of experts for one token: row `token` of
+    /// `x` (`[n, hidden]`, f32) goes through each expert held by the slots
+    /// `slot_ids` of `slots`, and `out[token] = sum_j weights[j] *
+    /// expert_{slot_ids[j]}(x[token])`, or with `accumulate` that sum is
+    /// added to what `out` holds. An expert is
+    /// `down(silu(gate x) * (up x))`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when `slot_ids` and `weights` differ in length or are
+    /// empty, when a slot is out of range, when `x` or `out` is not f32 with
+    /// `hidden` values per row, when `token` is not a row of both, and when
+    /// this device cannot build the kernels or lacks their workgroup memory.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the call carries the slot buffer, the token, its slots and weights, and the output"
+    )]
+    pub fn moe_experts(
+        &self,
+        ctx: &WgpuContext,
+        slots: &ExpertSlots,
+        x: &UnifiedTensor,
+        token: usize,
+        slot_ids: &[u32],
+        weights: &UnifiedTensor,
+        out: &UnifiedTensor,
+        accumulate: bool,
+    ) -> Result<(), String> {
+        let (h, i) = (slots.hidden, slots.inter);
+        let k = slot_ids.len();
+        if k == 0 {
+            return Err("an expert call needs at least one slot".to_string());
+        }
+        if let Some(&slot) = slot_ids.iter().find(|&&s| s as usize >= slots.slots) {
+            return Err(format!("slot {slot} of {}", slots.slots));
+        }
+        let rows = |t: &UnifiedTensor| t.shape.iter().product::<usize>() / h;
+        for (name, t) in [("x", x), ("out", out)] {
+            if t.dtype != DType::FP32 || t.shape.iter().product::<usize>() != rows(t) * h {
+                return Err(format!(
+                    "{name} must be f32 rows of {h} values, not {:?} {:?}",
+                    t.dtype, t.shape
+                ));
+            }
+            if token >= rows(t) {
+                return Err(format!("token {token} of {} rows of {name}", rows(t)));
+            }
+        }
+        if weights.dtype != DType::FP32 || weights.shape.iter().product::<usize>() < k {
+            return Err(format!(
+                "{k} f32 weights are needed, not {:?}",
+                weights.shape
+            ));
+        }
+        let kernels = self.moe_kernels_checked(ctx)?;
+        let to_u32 = |v: usize| u32::try_from(v).map_err(|_| format!("{v} does not fit in a u32"));
+        let ids = UnifiedTensor::from_bytes(ctx, bytemuck::cast_slice(slot_ids), &[k]);
+        let act = UnifiedTensor::empty(ctx, &[k * i]);
+        let params = uniform(
+            ctx,
+            bytemuck::cast_slice(&[
+                to_u32(h)?,
+                to_u32(i)?,
+                to_u32(k)?,
+                to_u32(token * h)?,
+                to_u32(token * h)?,
+                u32::from(accumulate),
+                0,
+                0,
+            ]),
+        );
+        match slots.encoding {
+            ExpertEncoding::F16 => {
+                self.run(
+                    ctx,
+                    &kernels.gate_up,
+                    &[
+                        (0, &params),
+                        (1, x.buffer()),
+                        (2, slots.weights.buffer()),
+                        (3, ids.buffer()),
+                        (4, act.buffer()),
+                    ],
+                    (to_u32(i.div_ceil(ROWS))?, to_u32(k)?, 1),
+                );
+                self.run(
+                    ctx,
+                    &kernels.down,
+                    &[
+                        (0, &params),
+                        (2, slots.weights.buffer()),
+                        (3, ids.buffer()),
+                        (5, act.buffer()),
+                        (6, weights.buffer()),
+                        (9, out.buffer()),
+                    ],
+                    (to_u32(h.div_ceil(ROWS))?, 1, 1),
+                );
+            }
+        }
+        Ok(())
+    }
+
+    /// The kernels, or why they cannot run here.
+    fn moe_kernels_checked(&self, ctx: &WgpuContext) -> Result<&MoeKernels, String> {
+        if THREADS > self.small_m_max_threads || WORKGROUP_BYTES > self.small_m_max_bytes {
+            return Err(
+                "this device lacks the threads or workgroup memory of the MoE kernels".to_string(),
+            );
+        }
+        self.moe_kernels(ctx)
+            .ok_or_else(|| "this device cannot build the MoE kernels".to_string())
+    }
+
+    /// Adds the shared expert's output for row `token` of `x` to `out`:
+    /// `out[token] += sigmoid(shared_gate . x[token]) * expert(x[token])`,
+    /// the expert being the one held by slot 0 of `shared`.
+    ///
+    /// # Errors
+    ///
+    /// As [`moe_experts`](Self::moe_experts), and when `shared_gate` is not f32
+    /// with `hidden` values.
+    pub fn moe_shared_expert(
+        &self,
+        ctx: &WgpuContext,
+        shared: &ExpertSlots,
+        shared_gate: &UnifiedTensor,
+        x: &UnifiedTensor,
+        token: usize,
+        out: &UnifiedTensor,
+    ) -> Result<(), String> {
+        let h = shared.hidden;
+        if shared_gate.dtype != DType::FP32 || shared_gate.shape.iter().product::<usize>() != h {
+            return Err(format!(
+                "the shared gate must be {h} f32 values, not {:?} {:?}",
+                shared_gate.dtype, shared_gate.shape
+            ));
+        }
+        let kernels = self.moe_kernels_checked(ctx)?;
+        let to_u32 = |v: usize| u32::try_from(v).map_err(|_| format!("{v} does not fit in a u32"));
+        let gate = UnifiedTensor::empty(ctx, &[1]);
+        let params = uniform(
+            ctx,
+            bytemuck::cast_slice(&[to_u32(h)?, 0, 1, to_u32(token * h)?, 0, 0, 0, 0]),
+        );
+        self.run(
+            ctx,
+            &kernels.scalar_gate,
+            &[
+                (0, &params),
+                (1, x.buffer()),
+                (7, gate.buffer()),
+                (8, shared_gate.buffer()),
+            ],
+            (1, 1, 1),
+        );
+        self.moe_experts(ctx, shared, x, token, &[0], &gate, out, true)
+    }
+
+    /// The whole block for `n` tokens: `x` and `out` are f32 `[n, hidden]`.
+    /// Each token is routed (router logits on the device, the softmax and
+    /// top-k on the host), its experts are mapped to slots by `resolve`, and
+    /// `out[t] = sum_j w_j expert_j(x[t]) + sigmoid(shared_gate . x[t]) *
+    /// shared(x[t])`. Returns each token's routing.
+    ///
+    /// `resolve` gets the picked expert indexes of a token and returns the
+    /// slot that holds each, in the same order; it is called once per token,
+    /// before that token's experts run. A store that keeps every expert
+    /// resident passes `|experts| Ok(experts.to_vec())`; a streaming store
+    /// copies the missing experts into slots there.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for tensors of the wrong type or size, for a router
+    /// that is not `[experts, hidden]`, for `top_k` of zero or above the number
+    /// of experts, for a `resolve` that fails or returns the wrong number of
+    /// slots, and for what [`moe_experts`](Self::moe_experts) refuses.
+    pub fn moe_block_forward(
+        &self,
+        ctx: &WgpuContext,
+        block: &MoeBlock<'_>,
+        x: &UnifiedTensor,
+        out: &UnifiedTensor,
+        resolve: &mut ResolveSlots<'_>,
+    ) -> Result<Vec<MoeRouting>, String> {
+        let h = block.experts.hidden;
+        if block.shared.hidden != h {
+            return Err(format!(
+                "the shared expert has hidden {}, the routed ones {h}",
+                block.shared.hidden
+            ));
+        }
+        let n = x.shape.iter().product::<usize>() / h;
+        let &[experts, router_h] = &block.router.shape[..] else {
+            return Err(format!(
+                "the router must be [experts, hidden], not {:?}",
+                block.router.shape
+            ));
+        };
+        if router_h != h || experts < block.top_k {
+            return Err(format!(
+                "a router [{experts}, {router_h}] does not fit hidden {h} and top_k {}",
+                block.top_k
+            ));
+        }
+        if x.dtype != DType::FP32 || x.shape.iter().product::<usize>() != n * h {
+            return Err(format!("x must be f32 [n, {h}], not {:?}", x.shape));
+        }
+        let x2 = x.reshaped(&[n, h]);
+        let logits = UnifiedTensor::empty(ctx, &[n, experts]);
+        match block.router.dtype {
+            DType::FP16 => self.matmul_bt_f16b(ctx, &x2, block.router, &logits),
+            DType::FP32 => self.matmul_bt(ctx, &x2, block.router, &logits),
+            other => return Err(format!("the router cannot be {other:?}")),
+        }
+        let logits = pollster::block_on(logits.to_vec(ctx)).map_err(|e| e.to_string())?;
+        let mut routings = Vec::with_capacity(n);
+        for t in 0..n {
+            let routing = moe_route(
+                &logits[t * experts..(t + 1) * experts],
+                block.top_k,
+                block.norm_topk_prob,
+            )?;
+            let slot_ids = resolve(&routing.experts)?;
+            if slot_ids.len() != routing.experts.len() {
+                return Err(format!(
+                    "resolve returned {} slots for {} experts",
+                    slot_ids.len(),
+                    routing.experts.len()
+                ));
+            }
+            let weights = UnifiedTensor::new(ctx, &routing.weights, &[routing.weights.len()]);
+            self.moe_experts(ctx, block.experts, &x2, t, &slot_ids, &weights, out, false)?;
+            self.moe_shared_expert(ctx, block.shared, block.shared_gate, &x2, t, out)?;
+            routings.push(routing);
+        }
+        Ok(routings)
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::panic)]
+mod tests {
+    use super::{moe_route, source};
+
+    fn validate(src: &str, capabilities: naga::valid::Capabilities) {
+        let module = match naga::front::wgsl::parse_str(src) {
+            Ok(m) => m,
+            Err(e) => panic!("moe experts: WGSL parse error:\n{}", e.emit_to_string(src)),
+        };
+        let mut validator =
+            naga::valid::Validator::new(naga::valid::ValidationFlags::all(), capabilities);
+        if let Err(e) = validator.validate(&module) {
+            panic!(
+                "moe experts: WGSL validation error:\n{}",
+                e.emit_to_string(src)
+            );
+        }
+    }
+
+    #[test]
+    fn the_expert_shader_validates() {
+        validate(
+            &source(),
+            naga::valid::Capabilities::SHADER_FLOAT16_IN_FLOAT32,
+        );
+    }
+
+    #[test]
+    fn the_expert_shader_validates_with_immediates() {
+        let src = super::immediate_params(&source());
+        assert!(!src.contains("var<uniform>"));
+        validate(
+            &src,
+            naga::valid::Capabilities::SHADER_FLOAT16_IN_FLOAT32
+                | naga::valid::Capabilities::IMMEDIATES,
+        );
+    }
+
+    #[test]
+    fn routing_takes_the_largest_probabilities_and_renormalises_them() {
+        // Probabilities of exp(0), exp(1), exp(2), exp(1): picks 2 then the
+        // lower index of the tie, 1.
+        let r = moe_route(&[0.0, 1.0, 2.0, 1.0], 2, true).unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(r.experts, vec![2, 1]);
+        let (a, b) = (2f64.exp(), 1f64.exp());
+        assert!((f64::from(r.weights[0]) - a / (a + b)).abs() < 1e-7);
+        assert!((f64::from(r.weights[1]) - b / (a + b)).abs() < 1e-7);
+        // Without the renormalisation the weights are softmax probabilities.
+        let r = moe_route(&[0.0, 1.0, 2.0, 1.0], 2, false).unwrap_or_else(|e| panic!("{e}"));
+        let total = 1.0 + 2.0 * b + a;
+        assert!((f64::from(r.weights[0]) - a / total).abs() < 1e-7);
+    }
+
+    #[test]
+    fn routing_refuses_a_bad_request() {
+        assert!(moe_route(&[0.0, 1.0], 0, true).is_err());
+        assert!(moe_route(&[0.0, 1.0], 3, true).is_err());
+        assert!(moe_route(&[0.0, f32::NAN], 1, true).is_err());
+    }
+}
