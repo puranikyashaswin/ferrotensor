@@ -109,9 +109,10 @@ pub struct Policy {
     pub margin_eighths: u64,
     /// The margin is at least this many bytes.
     pub margin_floor: u64,
-    /// More swap than this at the start means the machine is already
-    /// thrashing, and the run is refused.
-    pub max_swap_used: u64,
+    /// Swap that grows by more than this since the run began (or since the
+    /// last shrink) is taken as growth the run caused, and the pool shrinks.
+    /// Swap that other programs already held at the start is not counted.
+    pub swap_growth_limit: u64,
     /// Share of the slots of a layer that are pinned, in eighths of the slots
     /// that are left once `top_k` are kept free for misses.
     pub pin_eighths: usize,
@@ -123,7 +124,7 @@ impl Default for Policy {
             min_slots: 8,
             margin_eighths: 1,
             margin_floor: 768 * MIB,
-            max_swap_used: 4096 * MIB,
+            swap_growth_limit: 512 * MIB,
             pin_eighths: 4,
         }
     }
@@ -159,13 +160,6 @@ pub struct PoolPlan {
 pub enum AdmissionError {
     /// The machine reports critical memory pressure.
     CriticalPressure,
-    /// Swap is already heavily used.
-    SwapInUse {
-        /// Swap in use.
-        used: u64,
-        /// The limit.
-        limit: u64,
-    },
     /// The smallest pool does not fit in the memory that is free.
     TooLittleMemory {
         /// Bytes of the dense core, the overhead and the smallest pool.
@@ -186,12 +180,6 @@ impl fmt::Display for AdmissionError {
                 f,
                 "the machine reports critical memory pressure; close other programs and run again"
             ),
-            Self::SwapInUse { used, limit } => write!(
-                f,
-                "{} MiB of swap are in use (the limit is {} MiB); close other programs or restart, then run again",
-                used / MIB,
-                limit / MIB
-            ),
             Self::TooLittleMemory {
                 needed,
                 available,
@@ -211,16 +199,12 @@ impl std::error::Error for AdmissionError {}
 
 /// The bytes the run may use now: the smaller of what the GPU may hold and
 /// what the machine has free beyond its margin, less a quarter under a
-/// warning. `None` when the machine is refused.
+/// warning. Swap that other programs already hold does not count against the
+/// run; the [`Governor`] watches how much it grows afterwards. An error when
+/// the pressure is critical.
 fn budget(probe: &MemoryProbe, policy: &Policy) -> Result<u64, AdmissionError> {
     if probe.pressure == Pressure::Critical {
         return Err(AdmissionError::CriticalPressure);
-    }
-    if probe.swap_used > policy.max_swap_used {
-        return Err(AdmissionError::SwapInUse {
-            used: probe.swap_used,
-            limit: policy.max_swap_used,
-        });
     }
     let free = probe
         .available_ram
@@ -245,10 +229,10 @@ fn budget(probe: &MemoryProbe, policy: &Policy) -> Result<u64, AdmissionError> {
 ///
 /// # Errors
 ///
-/// [`AdmissionError::CriticalPressure`] and [`AdmissionError::SwapInUse`]
-/// when the machine is already short of memory, and
-/// [`AdmissionError::TooLittleMemory`] when fewer than
-/// `max(policy.min_slots, top_k)` slots per layer fit.
+/// [`AdmissionError::CriticalPressure`] when the machine reports critical
+/// pressure, and [`AdmissionError::TooLittleMemory`] when fewer than
+/// `max(policy.min_slots, top_k)` slots per layer fit in the memory that is
+/// free, inactive, purgeable or speculative.
 pub fn plan_pool(
     probe: &MemoryProbe,
     demand: &Demand,
@@ -294,17 +278,27 @@ pub struct Governor {
     slots: usize,
     min_slots: usize,
     margin: u64,
+    baseline_swap: u64,
+    swap_growth_limit: u64,
 }
 
 impl Governor {
     /// A governor for a pool of `plan.slots_per_layer` slots that never
-    /// advises fewer than `max(policy.min_slots, top_k)`.
-    pub fn new(plan: &PoolPlan, demand: &Demand, policy: &Policy, total_ram: u64) -> Self {
+    /// advises fewer than `max(policy.min_slots, top_k)`. The swap in `start`
+    /// is the level that other programs already hold.
+    pub fn new(plan: &PoolPlan, demand: &Demand, policy: &Policy, start: &MemoryProbe) -> Self {
         Self {
             slots: plan.slots_per_layer,
             min_slots: policy.min_slots.max(demand.top_k).min(demand.experts),
-            margin: policy.margin(total_ram),
+            margin: policy.margin(start.total_ram),
+            baseline_swap: start.swap_used,
+            swap_growth_limit: policy.swap_growth_limit,
         }
+    }
+
+    /// The swap level that growth is measured from.
+    pub fn baseline_swap(&self) -> u64 {
+        self.baseline_swap
     }
 
     /// Slots per layer the governor thinks are in use.
@@ -319,17 +313,25 @@ impl Governor {
 
     /// The pool size to move to given a new probe, or `None` to stay.
     ///
-    /// Critical pressure halves the pool. Free memory that has fallen below
-    /// half the margin, with the pressure at warning or worse, cuts a
-    /// quarter. A pool at its floor stays. The governor remembers the size it
-    /// advised; the caller applies it with
+    /// Critical pressure halves the pool. Swap that has grown by more than
+    /// the growth limit above the baseline cuts a quarter, and the baseline
+    /// moves up to the swap now, so that only further growth shrinks the pool
+    /// again. Free memory that has fallen below half the margin, with the
+    /// pressure at warning or worse, also cuts a quarter. A pool at its floor
+    /// stays. The governor remembers the size it advised; the caller applies
+    /// it, for example with
     /// [`ExpertStore::shrink_to`](crate::expert_store::ExpertStore::shrink_to).
     pub fn advise(&mut self, probe: &MemoryProbe) -> Option<usize> {
+        let grown = probe.swap_used > self.baseline_swap.saturating_add(self.swap_growth_limit);
         let target = match probe.pressure {
             Pressure::Critical => self.slots / 2,
+            _ if grown => self.slots * 3 / 4,
             Pressure::Warn if probe.available_ram < self.margin / 2 => self.slots * 3 / 4,
             _ => return None,
         };
+        if grown {
+            self.baseline_swap = probe.swap_used;
+        }
         let target = target.max(self.min_slots);
         if target >= self.slots {
             return None;
@@ -609,10 +611,6 @@ mod tests {
             plan_pool(&air(7 * GIB, Pressure::Critical, 0), &d, &p).unwrap_err(),
             AdmissionError::CriticalPressure
         );
-        assert!(matches!(
-            plan_pool(&air(7 * GIB, Pressure::Normal, 5 * GIB), &d, &p),
-            Err(AdmissionError::SwapInUse { .. })
-        ));
         // Only 1.5 GB free: the margin leaves under what the dense core needs.
         assert!(matches!(
             plan_pool(&air(GIB + 512 * MIB, Pressure::Normal, 0), &d, &p),
@@ -677,7 +675,7 @@ mod tests {
         let p = Policy::default();
         let start = air(7 * GIB, Pressure::Normal, 0);
         let plan = plan_pool(&start, &d, &p).unwrap();
-        let mut g = Governor::new(&plan, &d, &p, 8 * GIB);
+        let mut g = Governor::new(&plan, &d, &p, &start);
         assert_eq!((g.slots(), g.min_slots()), (plan.slots_per_layer, 8));
         // Calm and a warning with plenty free: stay.
         assert_eq!(g.advise(&start), None);
@@ -695,6 +693,66 @@ mod tests {
         assert_eq!(g.slots(), 8);
         assert_eq!(g.advise(&critical), None);
         assert!(seen.len() >= 2);
+    }
+
+    #[test]
+    fn swap_that_other_programs_hold_does_not_stop_the_run() {
+        let d = qwen4();
+        let p = Policy::default();
+        // 5.5 GB of swap from other programs at the start, calm pressure.
+        let calm = air(7 * GIB, Pressure::Normal, 5 * GIB + 512 * MIB);
+        let with_swap = plan_pool(&calm, &d, &p).unwrap();
+        let without = plan_pool(&air(7 * GIB, Pressure::Normal, 0), &d, &p).unwrap();
+        // The size comes from the memory that is free, so swap changes nothing.
+        assert_eq!(with_swap, without);
+        // 30 GB of swap still does not refuse: only the minimum matters.
+        assert!(plan_pool(&air(7 * GIB, Pressure::Normal, 30 * GIB), &d, &p).is_ok());
+    }
+
+    #[test]
+    fn the_governor_shrinks_when_swap_grows_past_the_margin() {
+        let d = qwen4();
+        let p = Policy::default();
+        let base = 5 * GIB + 512 * MIB;
+        let start = air(7 * GIB, Pressure::Normal, base);
+        let plan = plan_pool(&start, &d, &p).unwrap();
+        let mut g = Governor::new(&plan, &d, &p, &start);
+        assert_eq!(g.baseline_swap(), base);
+        // The level of the start, and growth up to the limit, stay.
+        assert_eq!(g.advise(&start), None);
+        let near = air(7 * GIB, Pressure::Normal, base + p.swap_growth_limit);
+        assert_eq!(g.advise(&near), None);
+        // One byte over the limit cuts a quarter and moves the baseline.
+        let grown = air(7 * GIB, Pressure::Normal, base + p.swap_growth_limit + 1);
+        assert_eq!(g.advise(&grown), Some(plan.slots_per_layer * 3 / 4));
+        assert_eq!(g.baseline_swap(), base + p.swap_growth_limit + 1);
+        // The same swap level again is no new growth.
+        assert_eq!(g.advise(&grown), None);
+        // A second jump of a GiB shrinks once more.
+        let more = air(7 * GIB, Pressure::Normal, base + GIB + p.swap_growth_limit);
+        let after_first = plan.slots_per_layer * 3 / 4;
+        assert_eq!(g.advise(&more), Some(after_first * 3 / 4));
+        // Swap that falls back is no reason to shrink.
+        assert_eq!(g.advise(&air(7 * GIB, Pressure::Normal, 0)), None);
+    }
+
+    #[test]
+    fn swap_growth_stops_at_the_floor() {
+        let d = qwen4();
+        let p = Policy::default();
+        let start = air(7 * GIB, Pressure::Normal, 0);
+        let plan = plan_pool(&start, &d, &p).unwrap();
+        let mut g = Governor::new(&plan, &d, &p, &start);
+        let mut swap = 0;
+        let mut last = g.slots();
+        for _ in 0..64 {
+            swap += GIB;
+            if let Some(next) = g.advise(&air(7 * GIB, Pressure::Normal, swap)) {
+                assert!(next < last && next >= 8);
+                last = next;
+            }
+        }
+        assert_eq!(g.slots(), 8);
     }
 
     const VM_STAT: &str = "Mach Virtual Memory Statistics: (page size of 16384 bytes)\n\

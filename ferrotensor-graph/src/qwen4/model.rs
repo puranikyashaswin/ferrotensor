@@ -455,6 +455,45 @@ impl Qwen4Model {
             })
     }
 
+    /// Expert slots per layer now.
+    #[must_use]
+    pub fn expert_slots(&self) -> usize {
+        self.layers
+            .first()
+            .map_or(0, |l| l.moe.table.expert_of.len())
+    }
+
+    /// Gives GPU memory back by keeping `slots` expert slots per layer. The
+    /// slots start empty and fill again on the next picks; the hit and miss
+    /// counts carry on, and the sequence state is not touched.
+    ///
+    /// # Errors
+    ///
+    /// Fewer slots than `top_k`, more than the experts of a layer, or a
+    /// buffer the GPU cannot create.
+    pub fn resize_expert_slots(
+        &mut self,
+        ctx: &WgpuContext,
+        slots: usize,
+    ) -> Result<(), Qwen4Error> {
+        if slots < self.config.top_k || slots > self.config.experts {
+            return Err(Qwen4Error(format!(
+                "{slots} expert slots are outside {}..={}",
+                self.config.top_k, self.config.experts
+            )));
+        }
+        for layer in &mut self.layers {
+            let moe = &mut layer.moe;
+            moe.experts = ExpertSlots::new(ctx, slots, self.config.hidden, self.config.moe_inter)
+                .map_err(Qwen4Error)?;
+            let mut table = SlotTable::new(slots);
+            table.hits = moe.table.hits;
+            table.misses = moe.table.misses;
+            moe.table = table;
+        }
+        Ok(())
+    }
+
     /// Starts a new sequence: clears the recurrent states, the n-gram history
     /// and the position. The KV caches need no clearing, since a position is
     /// read only after it is written.

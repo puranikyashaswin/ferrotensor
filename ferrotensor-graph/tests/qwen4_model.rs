@@ -240,6 +240,49 @@ fn three_expert_slots_give_the_same_logits() {
     check(&small);
 }
 
+/// Giving slots back in the middle of a sequence leaves the logits alone: the
+/// emptied slots fill from the source on the next picks.
+#[test]
+#[ignore = "needs a GPU and QWEN4_TINY_FIXTURE"]
+fn shrinking_the_pool_mid_sequence_keeps_the_logits() {
+    let Some(dir) = fixture("QWEN4_TINY_FIXTURE") else {
+        return;
+    };
+    let source: Arc<dyn Qwen4Source> = Arc::new(DirSource::open(&dir).expect("checkpoint"));
+    let ctx = pollster::block_on(WgpuContext::new());
+    let engine = ComputeEngine::new(&ctx);
+    let tokens = read_npy(&dir.join("tokens.npy"));
+    let seq = tokens.shape[1];
+    let mut steady = Qwen4Model::build(&ctx, config(&dir), source.clone(), exact()).expect("build");
+    let start = Qwen4Options {
+        expert_slots: 6,
+        ..exact()
+    };
+    let mut shrunk = Qwen4Model::build(&ctx, config(&dir), source, start).expect("build");
+    assert_eq!(shrunk.expert_slots(), 6);
+    let mut worst = 0.0f32;
+    for t in 0..seq {
+        let token = tokens.data[t] as u32;
+        if t == seq / 2 {
+            shrunk.resize_expert_slots(&ctx, 3).expect("resize");
+            assert_eq!(shrunk.expert_slots(), 3);
+        }
+        let want = steady.step(&ctx, &engine, token).expect("step");
+        let got = shrunk.step(&ctx, &engine, token).expect("step");
+        for (a, b) in want.iter().zip(&got) {
+            worst = worst.max((a - b).abs());
+        }
+    }
+    eprintln!(
+        "6 slots shrunk to 3 at token {}: max logit diff {worst:e}",
+        seq / 2
+    );
+    assert!(worst <= 1e-6, "{worst:e}");
+    assert!(shrunk.expert_stats().misses > 0);
+    assert!(shrunk.resize_expert_slots(&ctx, 1).is_err());
+    assert!(shrunk.resize_expert_slots(&ctx, 9).is_err());
+}
+
 /// Root mean square of `a - b` over the root mean square of `b`.
 fn relative_error(a: &[f32], b: &[f32]) -> f64 {
     assert_eq!(a.len(), b.len());
