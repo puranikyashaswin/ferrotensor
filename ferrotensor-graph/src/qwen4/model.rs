@@ -14,6 +14,7 @@ use ferrotensor_backend::{
     moe_route, qwen4_rope_table, ComputeEngine, ExpertEncoding, ExpertSlots, MoeBlock,
     Qwen4AttnArgs, Qwen4AttnShape, UnifiedTensor, WgpuContext,
 };
+use ferrotensor_loader::q4pack::Q4Rows;
 use ferrotensor_loader::qwen4_config::{Qwen4Config, Qwen4LayerKind};
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -473,16 +474,7 @@ impl Qwen4Model {
             let experts =
                 ExpertSlots::with_encoding(ctx, slots, hidden, config.moe_inter, expert_encoding)
                     .map_err(Qwen4Error)?;
-            let shared =
-                ExpertSlots::new(ctx, 1, hidden, config.shared_inter).map_err(Qwen4Error)?;
-            let (gate_up, down) = (
-                t(format!("{p}.mlp.shared_expert.gate_proj.weight"))?,
-                t(format!("{p}.mlp.shared_expert.up_proj.weight"))?,
-            );
-            let shared_down = t(format!("{p}.mlp.shared_expert.down_proj.weight"))?;
-            shared
-                .write_expert_f32(ctx, 0, &[gate_up, down].concat(), &shared_down)
-                .map_err(Qwen4Error)?;
+            let shared = Self::build_shared(ctx, &config, source.as_ref(), &p)?;
             let router = t(format!("{p}.mlp.gate.weight"))?;
             super::expect_len("router", &router, config.experts * hidden)?;
             let shared_gate = t(format!("{p}.mlp.shared_expert_gate.weight"))?;
@@ -503,7 +495,8 @@ impl Qwen4Model {
                 mlp_hc: hc(&format!("{p}.mlp_hyper_connection"), true)?,
                 mixer,
                 moe: MoeLayer {
-                    router: UnifiedTensor::new(ctx, &router, &[config.experts, hidden]),
+                    // The pack keeps the router as f16, so this loses nothing.
+                    router: UnifiedTensor::from_f32_as_f16(ctx, &router, &[config.experts, hidden]),
                     experts,
                     shared,
                     shared_gate: UnifiedTensor::new(ctx, &shared_gate, &[hidden]),
@@ -557,6 +550,46 @@ impl Qwen4Model {
             predict: options.read_ahead == ReadAheadMode::Predict,
             route,
         })
+    }
+
+    /// The shared expert of layer prefix `p` in one slot: the 4-bit matrices of
+    /// the pack as they are when it has them (a quarter of the f16 bytes),
+    /// else the values decoded as f16.
+    fn build_shared(
+        ctx: &WgpuContext,
+        config: &Qwen4Config,
+        source: &dyn Qwen4Source,
+        p: &str,
+    ) -> Result<ExpertSlots, Qwen4Error> {
+        let (hidden, inter) = (config.hidden, config.shared_inter);
+        let names = ["gate_proj", "up_proj", "down_proj"]
+            .map(|n| format!("{p}.mlp.shared_expert.{n}.weight"));
+        let mut mats = Vec::new();
+        for (i, name) in names.iter().enumerate() {
+            // gate and up are [inter, hidden], down is [hidden, inter].
+            let rows = if i == 2 { hidden } else { inter };
+            match source.q4_rows(name, 0, rows)? {
+                Some(m) => mats.push(m),
+                None => break,
+            }
+        }
+        if let Some(entry) = shared_q4_entry(&mats, hidden, inter, p)? {
+            let group = u32::try_from(mats[0].group)
+                .map_err(|_| Qwen4Error(format!("q4 group {} is too large", mats[0].group)))?;
+            let encoding = ExpertEncoding::Q4 { group };
+            let slots =
+                ExpertSlots::with_encoding(ctx, 1, hidden, inter, encoding).map_err(Qwen4Error)?;
+            slots.write_slot_bytes(ctx, 0, &entry).map_err(Qwen4Error)?;
+            return Ok(slots);
+        }
+        let slots = ExpertSlots::new(ctx, 1, hidden, inter).map_err(Qwen4Error)?;
+        let gate = source.tensor(&names[0])?;
+        let up = source.tensor(&names[1])?;
+        let down = source.tensor(&names[2])?;
+        slots
+            .write_expert_f32(ctx, 0, &[gate, up].concat(), &down)
+            .map_err(Qwen4Error)?;
+        Ok(slots)
     }
 
     fn build_ple(
@@ -951,10 +984,48 @@ impl Qwen4Model {
     }
 }
 
+/// The q4 entry of a shared expert, laid out as a routed expert of the pack
+/// (gate, up and down sections of 4-bit codes then scale words, each padded),
+/// from its three matrices. `None` when the pack does not hold all three at
+/// 4 bits, or when the group does not divide both sides, as in a small fixture:
+/// the caller then keeps the values as f16.
+///
+/// # Errors
+///
+/// Returns an error when the matrices do not share one group or do not fit
+/// their section, which would mean a pack this loader does not understand.
+fn shared_q4_entry(
+    mats: &[Q4Rows],
+    hidden: usize,
+    inter: usize,
+    layer: &str,
+) -> Result<Option<Vec<u8>>, Qwen4Error> {
+    let [gate, up, down] = mats else {
+        return Ok(None);
+    };
+    let group = gate.group;
+    if group == 0 || !hidden.is_multiple_of(group) || !inter.is_multiple_of(group) {
+        return Ok(None);
+    }
+    let section = ExpertEncoding::q4_section_bytes(hidden, inter, group);
+    let mut entry = Vec::with_capacity(3 * section);
+    for m in [gate, up, down] {
+        if m.group != group || m.words.len() * 4 > section {
+            return Err(Qwen4Error(format!(
+                "the shared expert of {layer} has matrices that do not share one q4 layout"
+            )));
+        }
+        let start = entry.len();
+        entry.extend(m.words.iter().flat_map(|w| w.to_le_bytes()));
+        entry.resize(start + section, 0);
+    }
+    Ok(Some(entry))
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod tests {
-    use super::SlotTable;
+    use super::{shared_q4_entry, ExpertEncoding, Q4Rows, SlotTable};
 
     #[test]
     fn slots_load_misses_and_keep_hits() {
@@ -986,5 +1057,35 @@ mod tests {
         let mut t = SlotTable::new(2);
         t.place(&[1, 2]).unwrap();
         assert!(t.place(&[3, 4, 5]).is_err());
+    }
+
+    #[test]
+    fn a_shared_expert_entry_has_padded_sections_and_falls_back_when_the_group_does_not_fit() {
+        // 64 x 64 weights at group 64: 512 code words and 64 scale words.
+        let mat = |fill: u32| Q4Rows {
+            words: vec![fill; 512 + 64],
+            rows: 64,
+            cols: 64,
+            group: 64,
+        };
+        let mats = [mat(1), mat(2), mat(3)];
+        let entry = shared_q4_entry(&mats, 64, 64, "l").unwrap().unwrap();
+        let section = ExpertEncoding::q4_section_bytes(64, 64, 64);
+        assert_eq!(section, 2304);
+        assert_eq!(entry.len(), 3 * section);
+        for (i, fill) in [1u32, 2, 3].into_iter().enumerate() {
+            let at = i * section;
+            assert_eq!(entry[at..at + 4], fill.to_le_bytes());
+            assert_eq!(entry[at + 576 * 4 - 4..at + 576 * 4], fill.to_le_bytes());
+            assert!(entry[at + 576 * 4..at + section].iter().all(|&b| b == 0));
+        }
+        // A group of 64 does not divide an inter of 16: no entry.
+        assert!(shared_q4_entry(&mats, 64, 16, "l").unwrap().is_none());
+        // Two matrices only (a pack that is not q4): no entry.
+        assert!(shared_q4_entry(&mats[..2], 64, 64, "l").unwrap().is_none());
+        // Matrices of two groups are refused.
+        let mut odd = mats.to_vec();
+        odd[2].group = 32;
+        assert!(shared_q4_entry(&odd, 64, 64, "l").is_err());
     }
 }
