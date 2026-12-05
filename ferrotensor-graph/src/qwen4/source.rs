@@ -1,0 +1,247 @@
+//! Where the weights of a Qwen4 model come from: a checkpoint directory of
+//! safetensors files, or a Qwen4 FerroPack. The model asks for tensors by
+//! their Hugging Face names and reads experts, embedding rows and n-gram rows
+//! one at a time, so neither source has to hold the model in memory.
+
+use super::ngram::NgramRows;
+use super::Qwen4Error;
+use ferrotensor_loader::q4pack::Q4Pack;
+use ferrotensor_loader::WeightsContext;
+use std::path::Path;
+use std::sync::Arc;
+
+/// Reads the weights of a Qwen4 model as f32.
+pub trait Qwen4Source: Send + Sync {
+    /// Dimensions of tensor `name`, or `None` when it is not there.
+    fn shape(&self, name: &str) -> Option<Vec<usize>>;
+
+    /// The whole tensor `name`.
+    ///
+    /// # Errors
+    /// Returns a [`Qwen4Error`] when the tensor is missing or unreadable.
+    fn tensor(&self, name: &str) -> Result<Vec<f32>, Qwen4Error>;
+
+    /// Rows `first..first + count` of the 2-D tensor `name`.
+    ///
+    /// # Errors
+    /// Returns a [`Qwen4Error`] when the tensor is missing, is not a matrix or
+    /// has fewer rows.
+    fn rows(&self, name: &str, first: usize, count: usize) -> Result<Vec<f32>, Qwen4Error>;
+
+    /// The routed expert `expert` of layer `layer`: the gate and up matrices
+    /// (`[inter, hidden]` each, gate rows first) as one `[2 * inter, hidden]`
+    /// block, and the down matrix `[hidden, inter]`.
+    ///
+    /// # Errors
+    /// Returns a [`Qwen4Error`] when the expert is missing or unreadable.
+    fn expert(&self, layer: usize, expert: usize) -> Result<(Vec<f32>, Vec<f32>), Qwen4Error>;
+}
+
+fn err(what: impl std::fmt::Display) -> Qwen4Error {
+    Qwen4Error(what.to_string())
+}
+
+/// A checkpoint directory (`model.safetensors` or an indexed set of shards).
+/// Experts are stored either one tensor per expert or fused per layer; both
+/// are read.
+pub struct DirSource {
+    weights: WeightsContext,
+}
+
+impl DirSource {
+    /// Opens the safetensors files of `dir`.
+    ///
+    /// # Errors
+    /// Returns a [`Qwen4Error`] when the directory holds no readable files.
+    pub fn open(dir: &Path) -> Result<Self, Qwen4Error> {
+        let mut weights = WeightsContext::new();
+        weights.load_model_dir(dir).map_err(err)?;
+        Ok(Self { weights })
+    }
+
+    /// Elements `first..first + count` of tensor `name`, as f32.
+    fn slice(&self, name: &str, first: usize, count: usize) -> Result<Vec<f32>, Qwen4Error> {
+        self.weights.read_f32_range(name, first, count).map_err(err)
+    }
+}
+
+impl Qwen4Source for DirSource {
+    fn shape(&self, name: &str) -> Option<Vec<usize>> {
+        self.weights
+            .get_tensor_info(name)
+            .ok()
+            .flatten()
+            .map(|m| m.shape)
+    }
+
+    fn tensor(&self, name: &str) -> Result<Vec<f32>, Qwen4Error> {
+        self.weights
+            .read_f32_tensor(name)
+            .map(|(data, _)| data)
+            .map_err(err)
+    }
+
+    fn rows(&self, name: &str, first: usize, count: usize) -> Result<Vec<f32>, Qwen4Error> {
+        let shape = self
+            .shape(name)
+            .ok_or_else(|| err(format!("{name}: no such tensor")))?;
+        let [rows, cols] = shape[..] else {
+            return Err(err(format!("{name}: {shape:?} is not a matrix")));
+        };
+        if first.checked_add(count).is_none_or(|end| end > rows) {
+            return Err(err(format!("{name}: rows past its {rows}")));
+        }
+        self.slice(name, first * cols, count * cols)
+    }
+
+    fn expert(&self, layer: usize, expert: usize) -> Result<(Vec<f32>, Vec<f32>), Qwen4Error> {
+        let p = format!("model.layers.{layer}.mlp.experts");
+        if let Some(shape) = self.shape(&format!("{p}.gate_up_proj")) {
+            let [experts, rows2, hidden] = shape[..] else {
+                return Err(err(format!("{p}.gate_up_proj: {shape:?} is not 3-D")));
+            };
+            if expert >= experts {
+                return Err(err(format!("layer {layer} has no expert {expert}")));
+            }
+            let gate_up = self.slice(
+                &format!("{p}.gate_up_proj"),
+                expert * rows2 * hidden,
+                rows2 * hidden,
+            )?;
+            let down_shape = self
+                .shape(&format!("{p}.down_proj"))
+                .ok_or_else(|| err(format!("{p}.down_proj is missing")))?;
+            let per = down_shape.iter().skip(1).product::<usize>();
+            let down = self.slice(&format!("{p}.down_proj"), expert * per, per)?;
+            return Ok((gate_up, down));
+        }
+        let mut gate_up = self.tensor(&format!("{p}.{expert}.gate_proj.weight"))?;
+        gate_up.extend(self.tensor(&format!("{p}.{expert}.up_proj.weight"))?);
+        let down = self.tensor(&format!("{p}.{expert}.down_proj.weight"))?;
+        Ok((gate_up, down))
+    }
+}
+
+/// A Qwen4 FerroPack: dense weights are dequantized on read, experts are read
+/// with one `pread` each.
+pub struct PackSource {
+    pack: Q4Pack,
+}
+
+impl PackSource {
+    /// Opens the pack at `path`.
+    ///
+    /// # Errors
+    /// Returns a [`Qwen4Error`] when the file is not a Qwen4 pack.
+    pub fn open(path: &Path) -> Result<Self, Qwen4Error> {
+        Ok(Self {
+            pack: Q4Pack::open(path).map_err(err)?,
+        })
+    }
+
+    /// The pack, for its blobs (`config.json`, `tokenizer.json`) and info.
+    #[must_use]
+    pub fn pack(&self) -> &Q4Pack {
+        &self.pack
+    }
+}
+
+impl Qwen4Source for PackSource {
+    fn shape(&self, name: &str) -> Option<Vec<usize>> {
+        self.pack.tensor(name).map(|t| t.shape.clone())
+    }
+
+    fn tensor(&self, name: &str) -> Result<Vec<f32>, Qwen4Error> {
+        self.pack
+            .read_tensor_f32(name)
+            .map(|(data, _)| data)
+            .map_err(err)
+    }
+
+    fn rows(&self, name: &str, first: usize, count: usize) -> Result<Vec<f32>, Qwen4Error> {
+        self.pack.read_rows_f32(name, first, count).map_err(err)
+    }
+
+    fn expert(&self, layer: usize, expert: usize) -> Result<(Vec<f32>, Vec<f32>), Qwen4Error> {
+        let geometry = *self.pack.geometry();
+        let mut entry = vec![0u8; geometry.entry_bytes];
+        self.pack
+            .read_expert(layer, expert, &mut entry)
+            .map_err(err)?;
+        let section = |which| {
+            geometry
+                .decode_section(&entry, which)
+                .ok_or_else(|| err(format!("expert {expert} of layer {layer}: bad entry")))
+        };
+        let mut gate_up = section(0)?;
+        gate_up.extend(section(1)?);
+        Ok((gate_up, section(2)?))
+    }
+}
+
+/// The n-gram table of a layer as shards of rows read from a source on
+/// demand: `shard_{s}.weight` holds rows `s * rows_per_shard ..`.
+pub struct SourceRows {
+    source: Arc<dyn Qwen4Source>,
+    shards: Vec<String>,
+    rows_per_shard: usize,
+    dim: usize,
+}
+
+impl SourceRows {
+    /// The table `prefix.shard_{0..shards}.weight`.
+    ///
+    /// # Errors
+    /// Returns a [`Qwen4Error`] when a shard is missing or the shards differ
+    /// in shape.
+    pub fn new(
+        source: Arc<dyn Qwen4Source>,
+        prefix: &str,
+        shards: usize,
+    ) -> Result<Self, Qwen4Error> {
+        let names: Vec<String> = (0..shards)
+            .map(|s| format!("{prefix}.shard_{s}.weight"))
+            .collect();
+        let first = source
+            .shape(names.first().ok_or_else(|| err("no n-gram shards"))?)
+            .ok_or_else(|| err(format!("{prefix}.shard_0.weight is missing")))?;
+        let [rows_per_shard, dim] = first[..] else {
+            return Err(err("an n-gram shard is not a matrix"));
+        };
+        for name in &names {
+            if source.shape(name).as_deref() != Some(&first[..]) {
+                return Err(err(format!("{name} is missing or differs from shard 0")));
+            }
+        }
+        Ok(Self {
+            source,
+            shards: names,
+            rows_per_shard,
+            dim,
+        })
+    }
+}
+
+impl NgramRows for SourceRows {
+    fn rows(&self) -> usize {
+        self.rows_per_shard * self.shards.len()
+    }
+
+    fn dim(&self) -> usize {
+        self.dim
+    }
+
+    fn read_row(&self, row: usize, out: &mut [f32]) -> Result<(), Qwen4Error> {
+        let (shard, within) = (row / self.rows_per_shard, row % self.rows_per_shard);
+        let name = self
+            .shards
+            .get(shard)
+            .ok_or_else(|| err(format!("n-gram row {row} is past the table")))?;
+        let data = self.source.rows(name, within, 1)?;
+        if data.len() != out.len() {
+            return Err(err("n-gram row has the wrong width"));
+        }
+        out.copy_from_slice(&data);
+        Ok(())
+    }
+}
