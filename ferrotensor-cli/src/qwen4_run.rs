@@ -176,14 +176,14 @@ impl TraceReport {
     }
 }
 
-fn read_text(path: &Path) -> Result<String> {
+pub(crate) fn read_text(path: &Path) -> Result<String> {
     std::fs::read_to_string(path).map_err(|e| unmet(format!("cannot read {}: {e}", path.display())))
 }
 
 /// The tokenizer: `tokenizer-compat/tokenizer.json` of a directory when it
 /// has one (the Qwen4 repository ships the BPE file there), else its
 /// `tokenizer.json`; a pack carries the file in its tail.
-fn load_tokenizer(input: &Qwen4Input) -> Result<Tokenizer> {
+pub(crate) fn load_tokenizer(input: &Qwen4Input) -> Result<Tokenizer> {
     match input {
         Qwen4Input::Dir(dir) => {
             let compat = dir.join("tokenizer-compat").join("tokenizer.json");
@@ -222,7 +222,7 @@ fn load_tokenizer(input: &Qwen4Input) -> Result<Tokenizer> {
     }
 }
 
-fn load_config(input: &Qwen4Input) -> Result<Qwen4Config> {
+pub(crate) fn load_config(input: &Qwen4Input) -> Result<Qwen4Config> {
     let (origin, text) = match input {
         Qwen4Input::Dir(dir) => {
             let path = dir.join("config.json");
@@ -244,7 +244,7 @@ fn load_config(input: &Qwen4Input) -> Result<Qwen4Config> {
 }
 
 /// The selected adapter's memory in bytes when it is a discrete NVIDIA card.
-fn discrete_gpu_budget() -> Option<u64> {
+pub(crate) fn discrete_gpu_budget() -> Option<u64> {
     let adapter = ferrotensor_backend::adapters::list_adapters()
         .into_iter()
         .find(|a| a.selected)?;
@@ -257,27 +257,27 @@ fn discrete_gpu_budget() -> Option<u64> {
 }
 
 /// Tokens between two looks at the swap and the memory pressure.
-const GOVERN_EVERY: usize = 8;
+pub(crate) const GOVERN_EVERY: usize = 8;
 
 /// The slots a run starts with, and the governor that watches the machine
 /// while it runs. There is no governor when `--expert-slots` fixed the pool.
-struct Sizing {
+pub(crate) struct Sizing {
     /// Slots per layer; 0 means every expert is resident.
-    slots: usize,
-    governor: Option<Governor>,
+    pub(crate) slots: usize,
+    pub(crate) governor: Option<Governor>,
 }
 
 /// Expert slots per layer: `--expert-slots` when given, else what the memory
 /// of the machine allows, from the memory that is free, inactive, purgeable
 /// or speculative. Swap that other programs hold does not refuse the run;
 /// the governor shrinks the pool when swap grows because of it.
-fn choose_slots(
-    args: &GenerateArgs,
+pub(crate) fn choose_slots(
+    expert_slots: Option<usize>,
     input: &Qwen4Input,
     config: &Qwen4Config,
     positions: usize,
 ) -> Result<Sizing> {
-    if let Some(slots) = args.expert_slots {
+    if let Some(slots) = expert_slots {
         if slots < config.top_k || slots > config.experts {
             return Err(unmet(format!(
                 "--expert-slots {slots} is outside {}..={}: a token needs {} experts in one layer and a layer has {}",
@@ -344,7 +344,7 @@ fn choose_slots(
 /// Gives the pool of `model` the size `governor` advises for the machine in
 /// `probe`, and says so on stderr. Returns the new slots per layer, or `None`
 /// when the pool stays.
-fn govern(
+pub(crate) fn govern(
     ctx: &WgpuContext,
     model: &mut Qwen4Model,
     governor: &mut Governor,
@@ -611,7 +611,7 @@ impl Taps {
 pub async fn generate(args: GenerateArgs, input: Qwen4Input) -> Result<()> {
     if !args.raw {
         return Err(unmet(
-            "qwen4_moe runs with --raw only: the chat template of Qwen4 is not built",
+            "generate runs qwen4_moe with --raw only: use `ferrotensor chat` for the chat template",
         ));
     }
     if args.lora.is_some() {
@@ -635,7 +635,7 @@ pub async fn generate(args: GenerateArgs, input: Qwen4Input) -> Result<()> {
     let Sizing {
         slots: expert_slots,
         mut governor,
-    } = choose_slots(&args, &input, &config, positions)?;
+    } = choose_slots(args.expert_slots, &input, &config, positions)?;
     let mut sampler = args.sampling.sampler()?;
 
     let ctx = Arc::new(

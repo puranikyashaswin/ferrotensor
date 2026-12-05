@@ -4,6 +4,7 @@
 
 use ferrotensor_backend::{ComputeEngine, LinearAttnError, UnifiedTensor, WgpuContext};
 
+mod chat;
 mod delta_net;
 mod hyper;
 mod model;
@@ -12,6 +13,9 @@ mod read_ahead;
 mod source;
 mod trace;
 
+pub use chat::{
+    check_plain_text, special_token_strings, ChatOptions, ChatTemplate, Effort, Json, TEMPLATE_FNV,
+};
 pub use delta_net::{GatedDeltaNet, GatedDeltaNetConfig, GatedDeltaNetWeights};
 pub use hyper::{HyperConnection, HyperMixed};
 pub use model::{ExpertStats, Qwen4Model, Qwen4Options, ReadAheadMode};
