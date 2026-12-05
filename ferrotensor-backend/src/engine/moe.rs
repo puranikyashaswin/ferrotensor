@@ -248,15 +248,13 @@ impl ExpertSlots {
                 bytes.len()
             ));
         }
-        // A queue write runs before commands not yet submitted, so submit them
-        // first: the tokens recorded earlier must see the old expert.
-        ctx.flush();
-        ctx.queue.write_buffer(
+        // The copy joins the recorded commands, so the tokens recorded before
+        // it still see the old expert and the ones after it see the new one.
+        ctx.upload_staged(
             self.weights.buffer(),
             (slot * self.slot_bytes()) as u64,
             bytes,
-        );
-        ctx.note_upload(bytes.len() as u64);
+        )?;
         Ok(())
     }
 

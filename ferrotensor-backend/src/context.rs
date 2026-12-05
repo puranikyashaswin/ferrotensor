@@ -180,6 +180,8 @@ pub struct WgpuContext {
     /// Pool that [`UnifiedTensor::empty`](crate::UnifiedTensor::empty) draws from.
     pub pool: Arc<BufferPool>,
     pending: Mutex<Pending>,
+    /// Staging buffers for [`upload_staged`](Self::upload_staged).
+    pub(crate) staging: Mutex<crate::staging::Staging>,
     /// Bytes uploaded since staging buffers were last released.
     staged: AtomicU64,
     pub(crate) counters: GpuCounters,
@@ -449,6 +451,7 @@ impl WgpuContext {
             shader_checks: ShaderChecks::from_env(),
             gpu_timeout: gpu_timeout_from_env_value(env(GPU_TIMEOUT_ENV).as_deref()),
             gpu_stalled: AtomicBool::new(false),
+            staging: Mutex::default(),
             immediates,
         })
     }
@@ -613,6 +616,14 @@ impl WgpuContext {
                 .fetch_add(1, Ordering::Relaxed);
             self.synchronize();
         }
+    }
+
+    /// Counts `bytes` as uploaded without holding any staging memory: for an
+    /// upload through a buffer that is kept and reused.
+    pub(crate) fn count_upload(&self, bytes: u64) {
+        self.counters
+            .upload_bytes
+            .fetch_add(bytes, Ordering::Relaxed);
     }
 
     /// Polls the device until `done` returns true.
