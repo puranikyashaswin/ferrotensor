@@ -1,13 +1,16 @@
 //! Where the weights of a Qwen4 model come from: a checkpoint directory of
 //! safetensors files, or a Qwen4 FerroPack. The model asks for tensors by
-//! their Hugging Face names and reads experts, embedding rows and n-gram rows
+//! their pack names (the Hugging Face names of the text model without any
+//! `language_model.` prefix) and reads experts, embedding rows and n-gram rows
 //! one at a time, so neither source has to hold the model in memory.
 
 use super::ngram::NgramRows;
 use super::Qwen4Error;
 use ferrotensor_loader::nocache::StagingBuf;
 use ferrotensor_loader::q4pack::{Encoding, Q4Pack};
+use ferrotensor_loader::qwen4_names::pack_names;
 use ferrotensor_loader::WeightsContext;
+use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::Arc;
 
@@ -86,9 +89,13 @@ fn err(what: impl std::fmt::Display) -> Qwen4Error {
 
 /// A checkpoint directory (`model.safetensors` or an indexed set of shards).
 /// Experts are stored either one tensor per expert or fused per layer; both
-/// are read.
+/// are read. Tensors are asked for by their pack name (`model.layers.N...`),
+/// which [`pack_names`] maps to the name the checkpoint uses, with or without
+/// the `model.language_model.` prefix of a multimodal checkpoint.
 pub struct DirSource {
     weights: WeightsContext,
+    /// Checkpoint name of every pack name.
+    names: BTreeMap<String, String>,
 }
 
 impl DirSource {
@@ -99,19 +106,31 @@ impl DirSource {
     pub fn open(dir: &Path) -> Result<Self, Qwen4Error> {
         let mut weights = WeightsContext::new();
         weights.load_model_dir(dir).map_err(err)?;
-        Ok(Self { weights })
+        let names = pack_names(weights.tensor_names()).map_err(err)?;
+        Ok(Self { weights, names })
+    }
+
+    /// The name the checkpoint uses for the pack name `name`.
+    fn real(&self, name: &str) -> Result<&str, Qwen4Error> {
+        self.names
+            .get(name)
+            .map(String::as_str)
+            .ok_or_else(|| err(format!("{name}: no such tensor")))
     }
 
     /// Elements `first..first + count` of tensor `name`, as f32.
     fn slice(&self, name: &str, first: usize, count: usize) -> Result<Vec<f32>, Qwen4Error> {
-        self.weights.read_f32_range(name, first, count).map_err(err)
+        self.weights
+            .read_f32_range(self.real(name)?, first, count)
+            .map_err(err)
     }
 }
 
 impl Qwen4Source for DirSource {
     fn shape(&self, name: &str) -> Option<Vec<usize>> {
+        let real = self.names.get(name)?;
         self.weights
-            .get_tensor_info(name)
+            .get_tensor_info(real)
             .ok()
             .flatten()
             .map(|m| m.shape)
@@ -119,7 +138,7 @@ impl Qwen4Source for DirSource {
 
     fn tensor(&self, name: &str) -> Result<Vec<f32>, Qwen4Error> {
         self.weights
-            .read_f32_tensor(name)
+            .read_f32_tensor(self.real(name)?)
             .map(|(data, _)| data)
             .map_err(err)
     }

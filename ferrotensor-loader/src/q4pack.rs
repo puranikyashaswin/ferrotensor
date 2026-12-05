@@ -19,7 +19,14 @@
 //! - the entries of a layer follow each other in rank order when the pack was
 //!   written with a hot map, so the experts that are used most sit together
 //!   ([`Q4Pack::expert_order`]);
-//! - 1-D tensors are `f32`, integer tensors are `raw` with the dtype `i64`.
+//! - a tensor of three or more dimensions is `f32` (a 1-D tensor too), except
+//!   the fused experts of the draft head (`mtp.layers.L.mlp.experts.*`),
+//!   which are `q4_g{G}` as a matrix of `[product of the leading
+//!   dimensions, last dimension]`; integer tensors are `raw` with the dtype
+//!   `i64`;
+//! - names are the text-only names of the model (`model.layers.L...`): the
+//!   `model.language_model.` prefix of a multimodal checkpoint is dropped by
+//!   [`crate::qwen4_names::pack_name`], and `model.visual.*` is not stored.
 //!
 //! The blob [`INFO_BLOB`] says which of these the file holds.
 
@@ -67,6 +74,25 @@ pub struct PackInfo {
     pub inter: usize,
     /// Whether the experts of a layer are in the order of a hot map.
     pub hot_ordered: bool,
+    /// Tensors of the checkpoint that the pack does not hold, with the
+    /// reason, in groups of one name prefix.
+    #[serde(default)]
+    pub skipped: Vec<SkippedTensors>,
+    /// Tensors of the draft head (`mtp.*`) that the pack holds and the
+    /// decode loop does not read.
+    #[serde(default)]
+    pub mtp_tensors: usize,
+}
+
+/// A group of checkpoint tensors left out of a pack.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SkippedTensors {
+    /// Name prefix shared by the tensors, such as `model.visual.`.
+    pub prefix: String,
+    /// How many tensors the group has.
+    pub count: usize,
+    /// Why they are not stored.
+    pub reason: String,
 }
 
 /// How the values of an entry are stored.
@@ -205,6 +231,18 @@ impl TensorEntry {
                 "{} has the shape {:?}, which is not a matrix",
                 self.name, self.shape
             ))),
+        }
+    }
+
+    /// Rows and columns of the stored matrix: a q4 tensor of three or more
+    /// dimensions is its leading dimensions folded into rows.
+    fn stored_matrix(&self) -> Result<(usize, usize), LoaderError> {
+        match (self.encoding, &self.shape[..]) {
+            (Encoding::Q4 { .. }, [lead @ .., cols]) if !lead.is_empty() => {
+                Ok((lead.iter().product(), *cols))
+            }
+            (_, [_, _]) => self.matrix(),
+            _ => Ok((1, self.shape.iter().product())),
         }
     }
 }
@@ -553,11 +591,7 @@ impl Q4Pack {
     /// a q4 tensor.
     pub fn read_tensor_f32(&self, name: &str) -> Result<(Vec<f32>, Vec<usize>), LoaderError> {
         self.read_raw(name, |bytes, entry| {
-            let (rows, cols) = if entry.shape.len() == 2 {
-                entry.matrix()?
-            } else {
-                (1, entry.shape.iter().product())
-            };
+            let (rows, cols) = entry.stored_matrix()?;
             Ok((
                 decode_matrix(entry.encoding, bytes, rows, cols),
                 entry.shape.clone(),
@@ -798,8 +832,11 @@ fn classify(entries: &[IndexEntry], mmap: &Mmap) -> Result<Classified, PackError
             ));
         };
         let expected = match (encoding, entry.shape.len()) {
-            (Encoding::Q4 { .. }, 2) => encoding.matrix_bytes(entry.shape[0], entry.shape[1]),
-            (Encoding::Q4 { .. }, _) => None,
+            (Encoding::Q4 { .. }, 0 | 1) => None,
+            (Encoding::Q4 { .. }, n) => {
+                let lead: usize = entry.shape[..n - 1].iter().product();
+                encoding.matrix_bytes(lead, entry.shape[n - 1])
+            }
             (_, _) => {
                 let numel = entry
                     .shape

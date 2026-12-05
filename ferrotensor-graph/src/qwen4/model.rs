@@ -597,11 +597,6 @@ impl Qwen4Model {
             w("norm_conv.weight")?,
             w("conv1d.weight")?,
         );
-        let ple_index = config
-            .ple_layer_ids
-            .iter()
-            .position(|&id| id == layer + 1)
-            .unwrap_or(0);
         let table = SourceRows::new(
             source.clone(),
             &format!("{p}.ple_embedding.ngram_embedding"),
@@ -609,21 +604,7 @@ impl Qwen4Model {
         )?;
         NgramPle::new(
             ctx,
-            NgramConfig {
-                vocab: config.vocab,
-                ngram_size: config.ngram_size,
-                heads_per_ngram: config.heads_per_ngram,
-                seed: config.seed,
-                eos: config.eos,
-                ple_index,
-                vocab_base: config.ngram_vocab_base,
-                vocab_divisor: config.ngram_vocab_divisor,
-                embed_dim: config.ple_embed_dim,
-                hidden: config.hidden,
-                streams: config.hc_streams,
-                conv_taps: config.ple_conv_taps,
-                eps: config.eps,
-            },
+            NgramConfig::from_model(config, layer),
             NgramPleWeights {
                 key_proj: &key_proj,
                 value_proj: &value_proj,

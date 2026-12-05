@@ -23,6 +23,7 @@ pub mod nocache;
 pub mod pack;
 pub mod q4pack;
 pub mod qwen4_config;
+pub mod qwen4_names;
 mod release;
 pub mod tokenizer;
 pub use tokenizer::{argmax, Sampler, Tokenizer};

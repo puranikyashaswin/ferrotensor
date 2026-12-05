@@ -85,6 +85,34 @@ pub struct NgramConfig {
 }
 
 impl NgramConfig {
+    /// The settings of the n-gram layer that runs before layer `layer`.
+    #[must_use]
+    pub fn from_model(
+        config: &ferrotensor_loader::qwen4_config::Qwen4Config,
+        layer: usize,
+    ) -> Self {
+        let ple_index = config
+            .ple_layer_ids
+            .iter()
+            .position(|&id| id == layer + 1)
+            .unwrap_or(0);
+        Self {
+            vocab: config.vocab,
+            ngram_size: config.ngram_size,
+            heads_per_ngram: config.heads_per_ngram,
+            seed: config.seed,
+            eos: config.eos,
+            ple_index,
+            vocab_base: config.ngram_vocab_base,
+            vocab_divisor: config.ngram_vocab_divisor,
+            embed_dim: config.ple_embed_dim,
+            hidden: config.hidden,
+            streams: config.hc_streams,
+            conv_taps: config.ple_conv_taps,
+            eps: config.eps,
+        }
+    }
+
     /// Hash heads: `heads_per_ngram` for each n-gram size from 2 to `ngram_size`.
     pub fn heads(&self) -> usize {
         self.ngram_size.saturating_sub(1) * self.heads_per_ngram

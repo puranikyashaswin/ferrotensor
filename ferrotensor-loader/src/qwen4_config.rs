@@ -89,6 +89,9 @@ pub struct Qwen4Config {
     pub max_positions: usize,
     /// Whether the head shares the embedding table.
     pub tie_word_embeddings: bool,
+    /// Layers of the draft head for multi-token prediction (`mtp.*`). The
+    /// pack stores its tensors; the decode loop does not run it.
+    pub mtp_layers: usize,
 }
 
 impl Qwen4Config {
@@ -102,7 +105,7 @@ impl Qwen4Config {
     /// # Errors
     ///
     /// Returns a message naming the field when a value is missing, wrong, or
-    /// asks for what the decode loop does not run: a draft head (MTP), an
+    /// asks for what the decode loop does not run: an
     /// activation other than SiLU, a gate other than sigmoid, an indexer
     /// budget other than 2,048 tokens.
     pub fn from_json(text: &str) -> Result<Self, String> {
@@ -141,12 +144,6 @@ impl Qwen4Config {
                     "output_gate_type {gate:?} is not run (only sigmoid)"
                 ));
             }
-        }
-        if uint_or("mtp_num_hidden_layers", 0)? > 0 {
-            return Err(
-                "mtp_num_hidden_layers above 0: the multi-token-prediction head is not built"
-                    .to_string(),
-            );
         }
         let budget = uint_or("indexer_budget", Self::QSA_BUDGET_TOKENS)?;
         let layers = uint("num_hidden_layers")?;
@@ -254,6 +251,7 @@ impl Qwen4Config {
                 .get("tie_word_embeddings")
                 .and_then(Value::as_bool)
                 .unwrap_or(false),
+            mtp_layers: uint_or("mtp_num_hidden_layers", 0)?,
         };
         config.check()?;
         Ok(config)
@@ -340,10 +338,27 @@ mod tests {
     }
 
     #[test]
+    fn reads_the_real_config() {
+        let c =
+            Qwen4Config::from_json(include_str!("../tests/data/qwen4_real_config.json")).unwrap();
+        assert_eq!(
+            (c.hidden, c.layers, c.vocab, c.experts),
+            (2048, 40, 248_320, 256)
+        );
+        assert_eq!((c.top_k, c.moe_inter, c.rot_dim), (8, 512, 64));
+        assert_eq!(c.layer_kinds[3], Qwen4LayerKind::Attention);
+        assert_eq!(c.layer_kinds[2], Qwen4LayerKind::Linear);
+        assert_eq!(c.mtp_layers, 1);
+        assert!(c.has_ple(1) && !c.has_ple(2));
+        assert_eq!(
+            (c.eos, c.ngram_shards, c.ple_embed_dim),
+            (248_044, 128, 2048)
+        );
+    }
+
+    #[test]
     fn refuses_what_is_not_built() {
         let with = |from: &str, to: &str| Qwen4Config::from_json(&TINY.replace(from, to));
-        let mtp = with("\"mtp_num_hidden_layers\":0", "\"mtp_num_hidden_layers\":1");
-        assert!(mtp.unwrap_err().contains("multi-token-prediction"));
         let budget = with("\"indexer_budget\":2048", "\"indexer_budget\":1024");
         assert!(budget.unwrap_err().contains("indexer_budget"));
         let act = with("\"silu\"", "\"gelu\"");

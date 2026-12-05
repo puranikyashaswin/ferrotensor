@@ -10,6 +10,7 @@ mod hyper;
 mod model;
 mod ngram;
 mod read_ahead;
+mod required;
 mod source;
 mod trace;
 
@@ -23,6 +24,7 @@ pub use ngram::{
     ByteSlice, NgramConfig, NgramHasher, NgramPle, NgramPleWeights, NgramRows, ShardedBf16Rows,
     VecRows,
 };
+pub use required::{required_tensors, TensorSpec};
 pub use source::{DirSource, PackSource, Qwen4Source, RawExperts, SourceRows};
 pub use trace::{
     fnv1a, read_trace, system_sampler, tensor_stats, LayerEvent, Layout, Record, SampleStats,

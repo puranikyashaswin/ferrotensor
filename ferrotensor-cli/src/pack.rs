@@ -104,18 +104,21 @@ fn run_qwen4(args: &PackArgs, model_dir: &std::path::Path, json: bool) -> Result
             "expert_bytes": report.expert_bytes,
             "expert_layout": report.expert_layout,
             "tensors": report.tensors,
+            "skipped": report.skipped,
+            "mtp_tensors": report.mtp_tensors,
             "hot_ordered": report.hot_ordered,
             "file_bytes": report.file_bytes,
         }))
     } else {
         println!(
-            "wrote {} ({} layers of {} experts of {} bytes as {}, {} other tensors, {} bytes)",
+            "wrote {} ({} layers of {} experts of {} bytes as {}, {} other tensors, {} left out, {} bytes)",
             args.out.display(),
             report.layers,
             report.experts,
             report.expert_bytes,
             report.expert_layout,
             report.tensors,
+            report.skipped,
             report.file_bytes
         );
         Ok(())

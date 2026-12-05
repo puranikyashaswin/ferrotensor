@@ -1533,30 +1533,30 @@ fn qwen4_model(tag: &str) -> common::TempDir {
         r#"{"architectures":["Qwen4MoeForCausalLM"],"model_type":"qwen4_moe_text"}"#,
     )
     .expect("write config");
+    // The names are those of the real checkpoint: the text model under
+    // `model.language_model.` with fused experts, a vision stub that the pack
+    // leaves out, and a tensor of the draft head that it keeps.
     let shapes: Vec<(String, Vec<usize>)> = [
-        ("model.embed_tokens.weight", vec![8, 64]),
+        ("model.language_model.embed_tokens.weight", vec![8, 64]),
         ("lm_head.weight", vec![8, 64]),
-        ("model.layers.0.mlp.gate.weight", vec![4, 64]),
-        ("model.layers.0.input_layernorm.weight", vec![64]),
+        ("model.language_model.layers.0.mlp.gate.weight", vec![4, 64]),
+        (
+            "model.language_model.layers.0.input_layernorm.weight",
+            vec![64],
+        ),
+        (
+            "model.language_model.layers.0.mlp.experts.gate_up_proj",
+            vec![4, 64, 64],
+        ),
+        (
+            "model.language_model.layers.0.mlp.experts.down_proj",
+            vec![4, 64, 32],
+        ),
+        ("model.visual.patch_embed.proj.weight", vec![6, 3, 2]),
+        ("mtp.fc_hidden.weight", vec![64, 64]),
     ]
     .into_iter()
     .map(|(n, d)| (n.to_string(), d))
-    .chain((0..4).flat_map(|e| {
-        [
-            (
-                format!("model.layers.0.mlp.experts.{e}.gate_proj.weight"),
-                vec![32, 64],
-            ),
-            (
-                format!("model.layers.0.mlp.experts.{e}.up_proj.weight"),
-                vec![32, 64],
-            ),
-            (
-                format!("model.layers.0.mlp.experts.{e}.down_proj.weight"),
-                vec![64, 32],
-            ),
-        ]
-    }))
     .collect();
     let bytes: Vec<Vec<u8>> = shapes
         .iter()
@@ -1610,6 +1610,8 @@ fn pack_writes_a_qwen4_model_with_a_hot_map_and_refuses_what_it_cannot_do_with_2
     assert_eq!(report["experts"], 4);
     assert_eq!(report["expert_layout"], "q4_g32_expert");
     assert_eq!(report["hot_ordered"], true);
+    assert_eq!(report["skipped"], 1);
+    assert_eq!(report["mtp_tensors"], 1);
     assert_eq!(
         report["file_bytes"],
         std::fs::metadata(&out).expect("pack").len()

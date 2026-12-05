@@ -898,6 +898,17 @@ ferrotensor pack --model ./Qwen4-35B-A3B --out qwen4-q4.ft.gguf --hot-map hotmap
   so one `pread` brings an expert in. The checkpoint can hold the experts as
   one fused tensor per layer or as one tensor per expert; both give the same
   entries.
+- The names follow the real `Qwen/Qwen4-35B-A3B` checkpoint (revision
+  849378c8): the text model is stored under `model.language_model.`, the
+  language-model head is at the top and the draft head for multi-token
+  prediction is `mtp.*`. The pack keeps the text-only names
+  (`model.language_model.X` becomes `model.X`; `lm_head.weight` and `mtp.*`
+  keep their names) and each entry records the checkpoint name. The
+  vision tower (`model.visual.*`) is left out, because the runtime is text
+  only; the pack JSON lists what was left out and why under `skipped`. The
+  `mtp.*` tensors are packed, the fused experts of the draft head as 4-bit
+  matrices, and the runtime does not read them. A checkpoint with
+  `model.layers.N` names packs the same way.
 - `--hot-map` is a JSON file `{"layers": [[expert ids, hottest first], ...]}`
   with one list per layer. The experts of a layer are written in that order,
   so the hot ones sit together. A short list is completed with the other ids
@@ -912,7 +923,8 @@ ferrotensor pack --model ./Qwen4-35B-A3B --out qwen4-q4.ft.gguf --hot-map hotmap
   in chunks of 16 million values, so its memory is that of the biggest layer
   of fused experts plus 64 MiB, not that of the model.
 - `--lora` is refused. `--json` prints `{"out_file", "layers", "experts",
-  "expert_bytes", "expert_layout", "tensors", "hot_ordered", "file_bytes"}`.
+  "expert_bytes", "expert_layout", "tensors", "skipped" (tensors left out),
+  "mtp_tensors", "hot_ordered", "file_bytes"}`.
 
 `ferrotensor_loader::expert_store::ExpertStore` serves the experts of a pack
 to the GPU from a fixed pool of slots per layer, with the first experts of

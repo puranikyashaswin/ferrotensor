@@ -712,6 +712,15 @@ struct Checkpoint {
     bytes: Arc<Vec<u8>>,
 }
 
+/// The name in the checkpoint of the tensor the runtime calls `name`: the
+/// real checkpoint keeps the text model under `model.language_model.`.
+fn checkpoint_name(name: &str) -> String {
+    match name.strip_prefix("model.") {
+        Some(rest) => format!("model.language_model.{rest}"),
+        None => name.to_string(),
+    }
+}
+
 impl Checkpoint {
     fn tensors(&self) -> safetensors::SafeTensors<'_> {
         safetensors::SafeTensors::deserialize(&self.bytes).expect("safetensors")
@@ -719,9 +728,10 @@ impl Checkpoint {
 
     /// A tensor as f32 (the checkpoint stores bf16).
     fn f32(&self, name: &str) -> Vec<f32> {
+        let name = checkpoint_name(name);
         let tensors = self.tensors();
         let view = tensors
-            .tensor(name)
+            .tensor(&name)
             .unwrap_or_else(|_| panic!("tensor {name}"));
         assert_eq!(view.dtype(), safetensors::Dtype::BF16, "{name}");
         view.data()
@@ -751,19 +761,33 @@ fn host_moe(ckpt: &Checkpoint, layer: usize, x: &[f64], cfg: &serde_json::Value)
     order.sort_by(|a, b| probs[*b].partial_cmp(&probs[*a]).unwrap());
     let chosen = &order[..top_k];
     let norm: f64 = chosen.iter().map(|&e| probs[e]).sum();
-    let mlp = |prefix: &str, inter: usize| -> Vec<f64> {
-        let gate = matvec(&ckpt.f32(&format!("{prefix}.gate_proj.weight")), x, inter);
-        let up = matvec(&ckpt.f32(&format!("{prefix}.up_proj.weight")), x, inter);
+    let swiglu = |gate: &[f32], up: &[f32], down: &[f32], inter: usize| -> Vec<f64> {
+        let gate = matvec(gate, x, inter);
+        let up = matvec(up, x, inter);
         let act: Vec<f64> = gate.iter().zip(&up).map(|(g, u)| silu(*g) * u).collect();
-        matvec(
+        matvec(down, &act, hidden)
+    };
+    let mlp = |prefix: &str, inter: usize| -> Vec<f64> {
+        swiglu(
+            &ckpt.f32(&format!("{prefix}.gate_proj.weight")),
+            &ckpt.f32(&format!("{prefix}.up_proj.weight")),
             &ckpt.f32(&format!("{prefix}.down_proj.weight")),
-            &act,
-            hidden,
+            inter,
         )
     };
+    // The experts are two fused tensors per layer: `gate_up_proj` holds the
+    // gate rows, then the up rows, of every expert; `down_proj` the rest.
+    let gate_up = ckpt.f32(&format!("{p}.experts.gate_up_proj"));
+    let down = ckpt.f32(&format!("{p}.experts.down_proj"));
     let mut out = vec![0.0; hidden];
     for &e in chosen {
-        let y = mlp(&format!("{p}.experts.{e}"), inter);
+        let fused = &gate_up[e * 2 * inter * hidden..][..2 * inter * hidden];
+        let y = swiglu(
+            &fused[..inter * hidden],
+            &fused[inter * hidden..],
+            &down[e * hidden * inter..][..hidden * inter],
+            inter,
+        );
         for (o, v) in out.iter_mut().zip(&y) {
             *o += probs[e] / norm * v;
         }
@@ -788,6 +812,8 @@ fn tiny_qwen4_layers_match_transformers() {
     let cfg: serde_json::Value =
         serde_json::from_slice(&std::fs::read(dir.join("config.json")).expect("config"))
             .expect("config json");
+    // The real config nests the text model under `text_config`.
+    let cfg = cfg["text_config"].clone();
     let num = |k: &str| cfg[k].as_u64().unwrap() as usize;
     let (hidden, streams, lowrank) = (num("hidden_size"), num("hc_count"), num("hc_lowrank"));
     let eps = cfg["rms_norm_eps"].as_f64().unwrap() as f32;
@@ -819,8 +845,9 @@ fn tiny_qwen4_layers_match_transformers() {
         let tensors = ckpt.tensors();
         (0..shard_count)
             .map(|s| {
-                let name =
-                    format!("model.layers.1.ple.ple_embedding.ngram_embedding.shard_{s}.weight");
+                let name = checkpoint_name(&format!(
+                    "model.layers.1.ple.ple_embedding.ngram_embedding.shard_{s}.weight"
+                ));
                 let data = tensors.tensor(&name).expect("shard").data();
                 let start = data.as_ptr() as usize - base;
                 ByteSlice::new(ckpt.bytes.clone(), start..start + data.len()).expect("slice")
@@ -829,7 +856,9 @@ fn tiny_qwen4_layers_match_transformers() {
     };
     let rows_per_shard = ckpt
         .tensors()
-        .tensor("model.layers.1.ple.ple_embedding.ngram_embedding.shard_0.weight")
+        .tensor(&checkpoint_name(
+            "model.layers.1.ple.ple_embedding.ngram_embedding.shard_0.weight",
+        ))
         .expect("shard")
         .shape()[0];
     let table = ShardedBf16Rows::new(shards, rows_per_shard, row_dim).expect("table");

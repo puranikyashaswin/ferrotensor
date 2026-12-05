@@ -19,7 +19,12 @@
 //!   the attention-gating projections and the indexer stay f16: they are
 //!   small, and a 4-bit error there changes which experts or tokens the
 //!   model picks;
-//! - every other tensor is f32, and integer tensors are kept as `i64`.
+//! - every other tensor is f32, and integer tensors are kept as `i64`;
+//! - names are the text-only names (`model.layers.N...`): the
+//!   `model.language_model.` prefix of the real multimodal checkpoint is
+//!   dropped, `model.visual.*` is left out (the runtime is text only, and the
+//!   pack JSON says so), and the draft head `mtp.*` is stored under its own
+//!   names for later, its fused experts as 4-bit matrices.
 
 use super::{gguf_header, write_zeros, GgufTensor, MetaValue, Result};
 use crate::merge::{write_through_temp_file, Float};
@@ -29,9 +34,10 @@ use ferrotensor_loader::pack::{
     TAIL_HEADER_LEN, TAIL_MAGIC, TAIL_VERSION, VERSION,
 };
 use ferrotensor_loader::q4pack::{
-    expert_name, is_streamed, Encoding, ExpertGeometry, PackInfo, GROUPS, INFO_BLOB, INFO_FORMAT,
-    INFO_VERSION, SECTION_ALIGN,
+    expert_name, is_streamed, Encoding, ExpertGeometry, PackInfo, SkippedTensors, GROUPS,
+    INFO_BLOB, INFO_FORMAT, INFO_VERSION, SECTION_ALIGN,
 };
+use ferrotensor_loader::qwen4_names::{pack_name, pack_names, PackName, MTP_PREFIX};
 use ferrotensor_loader::WeightsContext;
 use safetensors::Dtype;
 use serde::Deserialize;
@@ -77,6 +83,10 @@ pub struct Qwen4PackReport {
     pub expert_layout: String,
     /// Tensors that are not experts.
     pub tensors: usize,
+    /// Tensors of the checkpoint that were left out (the vision tower).
+    pub skipped: usize,
+    /// Tensors of the draft head (`mtp.*`), which the pack holds.
+    pub mtp_tensors: usize,
     /// Whether the experts of a layer follow the order of a hot map.
     pub hot_ordered: bool,
     /// Bytes of the whole file.
@@ -216,21 +226,26 @@ struct ExpertPlan {
 
 /// Sorts the expert tensors of the checkpoint by layer and checks that they
 /// are complete and have the same shapes in every layer.
-fn plan_experts(weights: &WeightsContext, names: &[String]) -> Result<ExpertPlan> {
+fn plan_experts(table: &CheckpointTable, names: &BTreeMap<String, String>) -> Result<ExpertPlan> {
     type Found = BTreeMap<usize, BTreeMap<(Option<usize>, u8), String>>;
     let mut found: Found = BTreeMap::new();
     let mut used = BTreeSet::new();
-    for name in names {
-        if let Some((layer, expert, proj)) = expert_tensor(name) {
+    for (pack, checkpoint) in names {
+        if let Some((layer, expert, proj)) = expert_tensor(pack) {
             found
                 .entry(layer)
                 .or_default()
-                .insert((expert, proj as u8), name.clone());
-            used.insert(name.clone());
+                .insert((expert, proj as u8), checkpoint.clone());
+            used.insert(checkpoint.clone());
         }
     }
     if found.is_empty() {
-        return Err("the checkpoint has no tensor named model.layers.N.mlp.experts...".into());
+        return Err(
+            "the checkpoint has no expert tensors: expected names ending in \
+             layers.N.mlp.experts.gate_up_proj (fused) or layers.N.mlp.experts.E.gate_proj \
+             (one per expert), under model.language_model. or model."
+                .into(),
+        );
     }
     let layers = found.len();
     if found.keys().copied().ne(0..layers) {
@@ -242,11 +257,13 @@ fn plan_experts(weights: &WeightsContext, names: &[String]) -> Result<ExpertPlan
         .into());
     }
     let shape_of = |name: &str| -> Result<Vec<usize>> {
-        let info = weights.get_tensor_metadata(name)?;
+        let info = table
+            .get(name)
+            .ok_or_else(|| format!("internal error: {name} is not in the checkpoint table"))?;
         if Float::of(info.dtype).is_none() {
             return Err(format!("{name} has the dtype {:?}, not a float", info.dtype).into());
         }
-        Ok(info.shape)
+        Ok(info.shape.clone())
     };
     let mut sources = Vec::with_capacity(layers);
     let mut geometry: Option<(usize, usize, usize)> = None;
@@ -338,6 +355,134 @@ fn plan_experts(weights: &WeightsContext, names: &[String]) -> Result<ExpertPlan
         hidden,
         inter,
         used,
+    })
+}
+
+/// Name, shape and dtype of one tensor of a checkpoint.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TensorMeta {
+    /// Dimensions as the checkpoint stores them.
+    pub shape: Vec<usize>,
+    /// Element type.
+    pub dtype: Dtype,
+}
+
+/// The tensors of a checkpoint by name, read from the safetensors headers
+/// alone.
+pub type CheckpointTable = BTreeMap<String, TensorMeta>;
+
+/// A tensor that is not an expert, as the pack will hold it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PlannedTensor {
+    /// Name in the pack (the name the runtime reads).
+    pub name: String,
+    /// Name in the checkpoint.
+    pub hf_name: String,
+    /// Dimensions as the checkpoint stores them.
+    pub shape: Vec<usize>,
+    /// How the values are stored.
+    pub encoding: Encoding,
+    /// Whether the tensor is read by rows from the file (not kept on the GPU).
+    pub streamed: bool,
+}
+
+/// What a checkpoint turns into, decided from its header alone.
+pub struct PackPlan {
+    experts: ExpertPlan,
+    /// Layers that have experts.
+    pub layers: usize,
+    /// Experts per layer.
+    pub experts_per_layer: usize,
+    /// Width of the residual stream an expert reads.
+    pub hidden: usize,
+    /// Width of an expert.
+    pub inter: usize,
+    /// The tensors that are not experts, in pack-name order.
+    pub tensors: Vec<PlannedTensor>,
+    /// Checkpoint tensors left out, in groups of one name prefix.
+    pub skipped: Vec<SkippedTensors>,
+    /// Tensors of the draft head among `tensors`.
+    pub mtp_tensors: usize,
+}
+
+impl PackPlan {
+    /// The encoding, layout name and byte length of an expert entry.
+    fn expert_storage(&self) -> Result<(Encoding, String, usize)> {
+        let (hidden, inter) = (self.hidden, self.inter);
+        let encoding = GROUPS
+            .iter()
+            .find(|g| hidden.is_multiple_of(**g) && inter.is_multiple_of(**g))
+            .map_or(Encoding::F16, |&group| Encoding::Q4 { group });
+        let layout = encoding
+            .expert_layout()
+            .ok_or("internal error: no expert layout")?;
+        // The entry is as long as its three sections, each padded.
+        let mut offset = 0usize;
+        for (rows, cols) in [(inter, hidden), (inter, hidden), (hidden, inter)] {
+            let bytes = encoding
+                .matrix_bytes(rows, cols)
+                .ok_or("an expert matrix is empty")?;
+            offset = (offset + bytes).next_multiple_of(SECTION_ALIGN);
+        }
+        Ok((encoding, layout, offset))
+    }
+}
+
+/// Decides, from the headers of a checkpoint, what goes into its pack: the
+/// experts of every layer, every other tensor with its pack name and
+/// encoding, and what is left out and why. Every tensor of the checkpoint is
+/// in exactly one of the three.
+///
+/// # Errors
+///
+/// For two checkpoint tensors with one pack name, a layout of experts that is
+/// incomplete or differs between layers, and a tensor of a type that is
+/// neither a float nor `i64`.
+pub fn plan_pack(table: &CheckpointTable) -> Result<PackPlan> {
+    let names = pack_names(table.keys().map(String::as_str))?;
+    let experts = plan_experts(table, &names)?;
+    let mut tensors = Vec::new();
+    for (pack, hf) in &names {
+        if experts.used.contains(hf) {
+            continue;
+        }
+        let meta = &table[hf];
+        let encoding = dense_encoding(pack, &meta.shape, meta.dtype)?;
+        tensors.push(PlannedTensor {
+            name: pack.clone(),
+            hf_name: hf.clone(),
+            shape: meta.shape.clone(),
+            encoding,
+            streamed: is_streamed(pack),
+        });
+    }
+    let mut skipped: Vec<SkippedTensors> = Vec::new();
+    for name in table.keys() {
+        if let PackName::Skip(reason) = pack_name(name) {
+            let prefix = ferrotensor_loader::qwen4_names::VISUAL_PREFIX;
+            match skipped.iter_mut().find(|g| g.prefix == prefix) {
+                Some(group) => group.count += 1,
+                None => skipped.push(SkippedTensors {
+                    prefix: prefix.to_string(),
+                    count: 1,
+                    reason: reason.to_string(),
+                }),
+            }
+        }
+    }
+    let mtp_tensors = tensors
+        .iter()
+        .filter(|t| t.name.starts_with(MTP_PREFIX))
+        .count();
+    Ok(PackPlan {
+        layers: experts.sources.len(),
+        experts_per_layer: experts.experts,
+        hidden: experts.hidden,
+        inter: experts.inter,
+        experts,
+        tensors,
+        skipped,
+        mtp_tensors,
     })
 }
 
@@ -462,6 +607,14 @@ fn dense_encoding(name: &str, shape: &[usize], dtype: Dtype) -> Result<Encoding>
             format!("{name} has the dtype {dtype:?}, which pack-qwen4 cannot store").into(),
         );
     }
+    if shape.len() >= 3 && is_mtp_expert(name) {
+        // The fused experts of the draft head are far too big for f32.
+        let cols = shape[shape.len() - 1];
+        return Ok(GROUPS
+            .iter()
+            .find(|g| cols.is_multiple_of(**g))
+            .map_or(Encoding::F16, |&group| Encoding::Q4 { group }));
+    }
     let &[_, cols] = shape else {
         return Ok(Encoding::F32);
     };
@@ -474,14 +627,29 @@ fn dense_encoding(name: &str, shape: &[usize], dtype: Dtype) -> Result<Encoding>
         .map_or(Encoding::F16, |&group| Encoding::Q4 { group }))
 }
 
+/// Whether `name` is a fused expert tensor of the draft head.
+fn is_mtp_expert(name: &str) -> bool {
+    name.starts_with(MTP_PREFIX) && name.contains(".mlp.experts.")
+}
+
+/// Rows and columns of the matrix a tensor is stored as: a 4-bit tensor
+/// folds its leading dimensions into rows, any other tensor of more or fewer
+/// than two dimensions is one row.
+fn matrix_dims(encoding: Encoding, shape: &[usize]) -> (usize, usize) {
+    match (encoding, shape) {
+        (Encoding::Q4 { .. }, [lead @ .., cols]) if !lead.is_empty() => {
+            (lead.iter().product(), *cols)
+        }
+        (_, &[rows, cols]) => (rows, cols),
+        _ => (1, shape.iter().product()),
+    }
+}
+
 /// Bytes of a tensor of `shape` in `encoding`.
 fn dense_bytes(name: &str, shape: &[usize], encoding: Encoding) -> Result<u64> {
-    let numel: usize = shape.iter().product();
-    let bytes = match shape {
-        [rows, cols] => encoding.matrix_bytes(*rows, *cols),
-        _ => encoding.matrix_bytes(1, numel),
-    };
-    bytes
+    let (rows, cols) = matrix_dims(encoding, shape);
+    encoding
+        .matrix_bytes(rows, cols)
         .map(|b| b as u64)
         .ok_or_else(|| format!("{name} has the shape {shape:?}, which cannot be stored").into())
 }
@@ -574,62 +742,51 @@ fn pack_with(
     }
     let mut weights = WeightsContext::new();
     weights.load_model_dir(model_dir)?;
-    let mut names: Vec<String> = weights.tensor_names().map(str::to_string).collect();
-    names.sort_unstable();
+    let mut table = CheckpointTable::new();
+    for name in weights.tensor_names() {
+        let info = weights.get_tensor_metadata(name)?;
+        table.insert(
+            name.to_string(),
+            TensorMeta {
+                shape: info.shape,
+                dtype: info.dtype,
+            },
+        );
+    }
 
-    let plan = plan_experts(&weights, &names)?;
-    let layers = plan.sources.len();
+    let plan = plan_pack(&table)?;
+    let layers = plan.layers;
     let hot = hot_map
-        .map(|path| read_hot_map(path, layers, plan.experts))
+        .map(|path| read_hot_map(path, layers, plan.experts_per_layer))
         .transpose()?;
-    let encoding = GROUPS
-        .iter()
-        .find(|g| plan.hidden.is_multiple_of(**g) && plan.inter.is_multiple_of(**g))
-        .map_or(Encoding::F16, |&group| Encoding::Q4 { group });
-    let expert_layout = encoding
-        .expert_layout()
-        .ok_or("internal error: no expert layout")?;
-    let sections_probe = ExpertGeometry {
+    let (encoding, expert_layout, entry_bytes) = plan.expert_storage()?;
+    let geometry = ExpertGeometry {
         layers,
-        experts: plan.experts,
+        experts: plan.experts_per_layer,
         hidden: plan.hidden,
         inter: plan.inter,
         encoding,
-        entry_bytes: 0,
-    };
-    // The entry is as long as its three sections, each padded.
-    let entry_bytes = {
-        let mut offset = 0usize;
-        for (rows, cols) in [
-            (plan.inter, plan.hidden),
-            (plan.inter, plan.hidden),
-            (plan.hidden, plan.inter),
-        ] {
-            let bytes = encoding
-                .matrix_bytes(rows, cols)
-                .ok_or("an expert matrix is empty")?;
-            offset = (offset + bytes).next_multiple_of(SECTION_ALIGN);
-        }
-        offset
-    };
-    let geometry = ExpertGeometry {
         entry_bytes,
-        ..sections_probe
     };
+    let experts = &plan.experts;
 
     let mut resident = Vec::new();
     let mut streamed = Vec::new();
-    for name in names.iter().filter(|n| !plan.used.contains(*n)) {
-        let info = weights.get_tensor_metadata(name)?;
-        let enc = dense_encoding(name, &info.shape, info.dtype)?;
-        let mut entry = tail_entry(name, "base", enc.layout(), enc.dtype(), info.shape.clone());
-        entry.bytes = dense_bytes(name, &info.shape, enc)?;
-        entry.hf_name = Some(name.clone());
+    for t in &plan.tensors {
+        let mut entry = tail_entry(
+            &t.name,
+            "base",
+            t.encoding.layout(),
+            t.encoding.dtype(),
+            t.shape.clone(),
+        );
+        entry.bytes = dense_bytes(&t.name, &t.shape, t.encoding)?;
+        entry.hf_name = Some(t.hf_name.clone());
         let item = Item {
             entry,
             source: Source::Tensor,
         };
-        if is_streamed(name) {
+        if t.streamed {
             streamed.push(item);
         } else {
             resident.push(item);
@@ -638,9 +795,10 @@ fn pack_with(
     let tensors = resident.len() + streamed.len();
     let mut items = resident;
     for layer in 0..layers {
-        let order: Vec<u32> = hot
-            .as_ref()
-            .map_or_else(|| (0..plan.experts as u32).collect(), |h| h[layer].clone());
+        let order: Vec<u32> = hot.as_ref().map_or_else(
+            || (0..experts.experts as u32).collect(),
+            |h| h[layer].clone(),
+        );
         for expert in order {
             let expert = expert as usize;
             let mut entry = tail_entry(
@@ -648,7 +806,7 @@ fn pack_with(
                 "base",
                 expert_layout.clone(),
                 encoding.dtype(),
-                vec![plan.inter, plan.hidden],
+                vec![experts.inter, experts.hidden],
             );
             entry.bytes = entry_bytes as u64;
             items.push(Item {
@@ -668,10 +826,12 @@ fn pack_with(
         }
         .into(),
         layers,
-        experts: plan.experts,
-        hidden: plan.hidden,
-        inter: plan.inter,
+        experts: experts.experts,
+        hidden: experts.hidden,
+        inter: experts.inter,
         hot_ordered: hot.is_some(),
+        skipped: plan.skipped.clone(),
+        mtp_tensors: plan.mtp_tensors,
     };
     let mut blobs = vec![(INFO_BLOB.to_string(), serde_json::to_vec(&info)?)];
     for file in BLOB_FILES {
@@ -764,7 +924,7 @@ fn pack_with(
         let result = write_items(
             file,
             &weights,
-            &plan,
+            experts,
             &geometry,
             &items,
             tail_offset + (TAIL_HEADER_LEN + index.len()) as u64,
@@ -794,10 +954,12 @@ fn pack_with(
     written?;
     Ok(Qwen4PackReport {
         layers,
-        experts: plan.experts,
+        experts: experts.experts,
         expert_bytes: entry_bytes,
         expert_layout,
         tensors,
+        skipped: plan.skipped.iter().map(|g| g.count).sum(),
+        mtp_tensors: plan.mtp_tensors,
         hot_ordered: hot.is_some(),
         file_bytes: file_end,
     })
@@ -889,10 +1051,7 @@ fn write_dense<W: Write>(
         }
         let stored = Float::of(info.dtype)
             .ok_or_else(|| format!("{name} has the dtype {:?}", info.dtype))?;
-        let dims = match info.shape[..] {
-            [rows, cols] => (rows, cols),
-            _ => (1, info.shape.iter().product()),
-        };
+        let dims = matrix_dims(encoding, &info.shape);
         encode_matrix(file, stored, bytes, dims, encoding, name, chunk_elements)
     })
 }
@@ -1022,9 +1181,17 @@ mod tests {
     fn tensors(s: &Shape) -> Tensors {
         let mut out: Tensors = Vec::new();
         let mut seed = 0;
+        // The names are the real checkpoint's: the text model under
+        // `model.language_model.`, `lm_head` and `mtp.*` at the top.
         let mut add = |name: String, shape: Vec<usize>| {
             seed += 1;
             let v = values(seed, shape.iter().product());
+            let name = match name.strip_prefix("model.") {
+                Some(rest) if !rest.starts_with("visual.") => {
+                    format!("model.language_model.{rest}")
+                }
+                _ => name,
+            };
             out.push((name, shape, v));
         };
         add("model.embed_tokens.weight".into(), vec![40, s.hidden]);
@@ -1072,6 +1239,20 @@ mod tests {
             "model.layers.1.ple.ple_embedding.ngram_embedding.shard_1.weight".into(),
             vec![21, 2],
         );
+        // The vision tower is left out; the draft head is packed, its fused
+        // experts as 4-bit matrices.
+        add("model.visual.patch_embed.proj.weight".into(), vec![6, 3, 2]);
+        add("model.visual.blocks.0.attn.qkv.bias".into(), vec![9]);
+        add("mtp.fc_hidden.weight".into(), vec![s.hidden, s.hidden]);
+        add("mtp.pre_fc_norm_hidden.weight".into(), vec![s.hidden]);
+        add(
+            "mtp.layers.0.mlp.experts.gate_up_proj".into(),
+            vec![s.experts, 2 * s.inter, s.hidden],
+        );
+        add(
+            "mtp.layers.0.mlp.experts.down_proj".into(),
+            vec![s.experts, s.hidden, s.inter],
+        );
         out
     }
 
@@ -1107,7 +1288,7 @@ mod tests {
             })
             .collect();
         views.push((
-            "model.layers.1.ple.ple_embedding.ngram_heads_offsets".into(),
+            "model.language_model.layers.1.ple.ple_embedding.ngram_heads_offsets".into(),
             TensorView::new(Dtype::I64, vec![3], &offsets).unwrap(),
         ));
         safetensors::serialize_to_file(views, &None, &dir.join("model.safetensors")).unwrap();
@@ -1130,8 +1311,19 @@ mod tests {
         v.iter().map(|x| half::f16::from_f32(*x).to_f32()).collect()
     }
 
+    /// The pack name of a checkpoint name.
+    fn pack_name_of(name: &str) -> String {
+        match pack_name(name) {
+            PackName::Keep(n) => n,
+            PackName::Skip(_) => name.to_string(),
+        }
+    }
+
+    /// The tensor whose pack name is `name` (its checkpoint name differs by
+    /// the `language_model.` prefix).
     fn lookup<'a>(all: &'a Tensors, name: &str) -> &'a (String, Vec<usize>, Vec<f32>) {
-        all.iter().find(|(n, _, _)| n == name).unwrap()
+        let want = PackName::Keep(name.to_string());
+        all.iter().find(|(n, _, _)| pack_name(n) == want).unwrap()
     }
 
     const BIG: Shape = Shape {
@@ -1263,6 +1455,40 @@ mod tests {
         );
         assert_eq!(pack.blob("tokenizer.json").unwrap().unwrap(), b"{}");
         assert!(pack.blob("tokenizer_config.json").unwrap().is_none());
+        // The vision tower is left out and the pack JSON says so; the draft
+        // head is stored, its fused experts as 4-bit matrices of
+        // [experts * rows, cols].
+        assert!(
+            pack.tensor_names().all(|n| !n.contains("visual")),
+            "{:?}",
+            pack.tensor_names()
+                .filter(|n| n.contains("visual"))
+                .collect::<Vec<_>>()
+        );
+        assert!(pack.tensor_names().all(|n| !n.contains("language_model")));
+        assert_eq!(
+            pack.info().skipped,
+            [SkippedTensors {
+                prefix: "model.visual.".into(),
+                count: 2,
+                reason: "vision tower: the runtime is text only".into(),
+            }]
+        );
+        assert_eq!((pack.info().mtp_tensors, report.skipped), (4, 2));
+        let mtp = "mtp.layers.0.mlp.experts.gate_up_proj";
+        assert_eq!(
+            pack.tensor(mtp).unwrap().encoding,
+            Encoding::Q4 { group: 64 }
+        );
+        let (got, shape) = pack.read_tensor_f32(mtp).unwrap();
+        assert_eq!(shape, [5, 128, 128]);
+        assert_eq!(got, reference(&lookup(&all, mtp).2, 5 * 128, 128, 64));
+        assert_eq!(
+            pack.read_tensor_f32("mtp.pre_fc_norm_hidden.weight")
+                .unwrap()
+                .0,
+            lookup(&all, "mtp.pre_fc_norm_hidden.weight").2
+        );
         // What stays on the GPU leaves out the experts and the two tables.
         let resident: u64 = pack
             .tensor_names()
@@ -1286,7 +1512,7 @@ mod tests {
             // The split checkpoint holds the numbers of the fused one.
             let fused = tensors(&BIG);
             for (name, _, v) in all.iter_mut() {
-                if let Some((l, Some(e), _)) = expert_tensor(name) {
+                if let Some((l, Some(e), _)) = expert_tensor(&pack_name_of(name)) {
                     let which = if name.contains("gate_proj") {
                         0
                     } else if name.contains("up_proj") {
@@ -1495,7 +1721,9 @@ mod tests {
             ..BIG
         };
         let (dir, _) = write_model("qwen4_missing", &split, |all| {
-            all.retain(|(n, _, _)| n != "model.layers.1.mlp.experts.2.down_proj.weight");
+            all.retain(|(n, _, _)| {
+                n != "model.language_model.layers.1.mlp.experts.2.down_proj.weight"
+            });
         });
         let out = dir.join("m.ft.gguf");
         let err = pack_qwen4(&dir, &out, None).unwrap_err().to_string();
@@ -1508,7 +1736,7 @@ mod tests {
         let (dir, _) = write_model("qwen4_wide", &BIG, |all| {
             let t = all
                 .iter_mut()
-                .find(|(n, _, _)| n == "model.layers.1.mlp.experts.down_proj")
+                .find(|(n, _, _)| n == "model.language_model.layers.1.mlp.experts.down_proj")
                 .unwrap();
             t.1 = vec![5, 128, 32];
             t.2.truncate(5 * 128 * 32);
@@ -1534,15 +1762,149 @@ mod tests {
         let (dir, _) = write_model("qwen4_nan", &BIG, |all| {
             let t = all
                 .iter_mut()
-                .find(|(n, _, _)| n == "model.embed_tokens.weight")
+                .find(|(n, _, _)| n == "model.language_model.embed_tokens.weight")
                 .unwrap();
             t.2[100] = f32::NAN;
         });
         let out = dir.join("m.ft.gguf");
         let err = pack_qwen4(&dir, &out, None).unwrap_err().to_string();
-        assert!(err.contains("model.embed_tokens.weight"), "{err}");
+        assert!(err.contains("embed_tokens.weight"), "{err}");
         assert!(!out.exists());
         assert!(!dir.join("m.ft.gguf.tmp").exists());
+    }
+
+    /// Reads the table of a checkpoint from `name dtype dims` lines.
+    fn read_table(text: &str) -> CheckpointTable {
+        text.lines()
+            .map(|line| {
+                let mut parts = line.split(' ');
+                let (name, dtype, dims) = (
+                    parts.next().unwrap(),
+                    parts.next().unwrap(),
+                    parts.next().unwrap(),
+                );
+                let dtype = match dtype {
+                    "BF16" => Dtype::BF16,
+                    "F16" => Dtype::F16,
+                    "F32" => Dtype::F32,
+                    "I64" => Dtype::I64,
+                    other => panic!("dtype {other}"),
+                };
+                let shape = dims.split(',').map(|d| d.parse().unwrap()).collect();
+                (name.to_string(), TensorMeta { shape, dtype })
+            })
+            .collect()
+    }
+
+    /// The pack plan for the real `Qwen/Qwen4-35B-A3B` checkpoint (revision
+    /// 849378c8), made from its 1,466 safetensors headers and its
+    /// `config.json` with no weights: the tensors the runtime reads are all
+    /// there with their shapes, and every tensor of the checkpoint is packed
+    /// or listed as skipped with a reason.
+    #[test]
+    fn the_real_checkpoint_plans_for_the_runtime() {
+        use ferrotensor_graph::qwen4::required_tensors;
+        use ferrotensor_loader::qwen4_config::Qwen4Config;
+        let config =
+            Qwen4Config::from_json(include_str!("../../tests/data/qwen4_real_config.json"))
+                .unwrap();
+        let table = read_table(include_str!("../../tests/data/qwen4_real_tensors.txt"));
+        assert_eq!(table.len(), 1466);
+        let plan = plan_pack(&table).unwrap();
+        assert_eq!(
+            (plan.layers, plan.experts_per_layer, plan.hidden, plan.inter),
+            (
+                config.layers,
+                config.experts,
+                config.hidden,
+                config.moe_inter
+            )
+        );
+        let by_name: BTreeMap<&str, &PlannedTensor> =
+            plan.tensors.iter().map(|t| (t.name.as_str(), t)).collect();
+        assert_eq!(by_name.len(), plan.tensors.len(), "a pack name twice");
+
+        // Every tensor the runtime reads is found, with its shape, as a float.
+        let required = required_tensors(&config).unwrap();
+        assert_eq!(required.len(), 989);
+        for spec in &required {
+            let t = by_name
+                .get(spec.name.as_str())
+                .unwrap_or_else(|| panic!("the plan has no {}", spec.name));
+            assert!(
+                spec.accepts(&t.shape),
+                "{}: the checkpoint has {:?}, the runtime needs {:?}",
+                spec.name,
+                t.shape,
+                spec.shape
+            );
+            let dtype = table[&t.hf_name].dtype;
+            assert!(Float::of(dtype).is_some(), "{} is {dtype:?}", spec.name);
+        }
+        // The embedding and the n-gram shards are read by rows.
+        assert!(by_name["model.embed_tokens.weight"].streamed);
+        assert!(!by_name["lm_head.weight"].streamed);
+        assert_eq!(plan.tensors.iter().filter(|t| t.streamed).count(), 1 + 128);
+
+        // Every checkpoint tensor is in exactly one of: an expert entry, a
+        // dense entry, the skipped list.
+        let mut seen = BTreeSet::new();
+        for hf in plan
+            .experts
+            .used
+            .iter()
+            .chain(plan.tensors.iter().map(|t| &t.hf_name))
+        {
+            assert!(seen.insert(hf.clone()), "{hf} is packed twice");
+        }
+        let mut skipped = 0;
+        for name in table.keys() {
+            match pack_name(name) {
+                PackName::Skip(reason) => {
+                    assert!(!reason.is_empty());
+                    assert!(!seen.contains(name), "{name} is skipped and packed");
+                    skipped += 1;
+                }
+                PackName::Keep(_) => assert!(seen.contains(name), "{name} is dropped"),
+            }
+        }
+        assert_eq!(seen.len() + skipped, table.len());
+        assert_eq!(plan.skipped.iter().map(|g| g.count).sum::<usize>(), skipped);
+        assert_eq!(plan.skipped.len(), 1);
+        assert_eq!(plan.skipped[0].prefix, "model.visual.");
+        assert!(table
+            .keys()
+            .filter(|n| n.starts_with("model.visual."))
+            .all(|n| !seen.contains(n)));
+        // 40 layers of fused experts, 2 tensors each.
+        assert_eq!(plan.experts.used.len(), 2 * config.layers);
+
+        // The draft head is packed: every `mtp.*` tensor, and its fused
+        // experts as 4-bit, not f32.
+        let mtp_in_table = table.keys().filter(|n| n.starts_with("mtp.")).count();
+        assert_eq!((plan.mtp_tensors, mtp_in_table), (31, 31));
+        for name in [
+            "mtp.layers.0.mlp.experts.gate_up_proj",
+            "mtp.layers.0.mlp.experts.down_proj",
+        ] {
+            assert_eq!(by_name[name].encoding, Encoding::Q4 { group: 64 }, "{name}");
+        }
+        // The names of the pack are the runtime's: nothing keeps the prefix.
+        assert!(by_name.keys().all(|n| !n.contains("language_model")));
+        // The three integer tensors of the n-gram layer are kept as i64.
+        let ids = [
+            "model.layers.1.ple.ple_embedding.layer_multipliers",
+            "model.layers.1.ple.ple_embedding.ngram_heads_offsets",
+            "model.layers.1.ple.ple_embedding.ngram_heads_vocab_sizes",
+        ];
+        assert!(ids.iter().all(|n| by_name[n].encoding == Encoding::I64));
+        // The expert entry is q4 with the largest group.
+        let (encoding, layout, bytes) = plan.expert_storage().unwrap();
+        assert_eq!(encoding, Encoding::Q4 { group: 64 });
+        assert_eq!(layout, "q4_g64_expert");
+        // 3 matrices of 512 x 2048 (or 2048 x 512) at 4 bits plus scales,
+        // each padded to 256 bytes.
+        assert_eq!(bytes, 3 * 589_824);
     }
 
     #[test]
@@ -1587,8 +1949,9 @@ mod tests {
         assert!(!is_qwen4_model(&dir.join("none")));
     }
 
-    /// The tiny Qwen4 fixture (`FERROTENSOR_QWEN4_TINY`, a model directory
-    /// with split experts and a 128-shard n-gram table): packed with a hot
+    /// The tiny Qwen4 fixture (`FERROTENSOR_QWEN4_TINY`, a model directory in
+    /// the layout of the real checkpoint: `model.language_model.` names, fused
+    /// experts, a vision stub and a 128-shard n-gram table): packed with a hot
     /// map, every expert and the embedding read back as the host
     /// dequantization of the source. Skipped when the variable is unset.
     #[test]
@@ -1613,31 +1976,37 @@ mod tests {
         weights.load_model_dir(&fixture).unwrap();
         let read = |name: &str| weights.read_f32_tensor(name).unwrap().0;
         let mut buf = vec![0u8; g.entry_bytes];
+        let (inter, hidden) = (16, 128);
         let group = match g.encoding {
             Encoding::Q4 { group } => group,
             other => panic!("{other:?}"),
         };
         for (l, order) in ranked.iter().enumerate() {
             assert_eq!(pack.expert_order(l).unwrap(), &order[..]);
+            let prefix = format!("model.language_model.layers.{l}.mlp.experts");
+            let gate_up = read(&format!("{prefix}.gate_up_proj"));
+            let down = read(&format!("{prefix}.down_proj"));
             for e in 0..8 {
                 pack.read_expert(l, e, &mut buf).unwrap();
-                for (which, (proj, rows, cols)) in [
-                    ("gate_proj", 16, 128),
-                    ("up_proj", 16, 128),
-                    ("down_proj", 128, 16),
+                let gate_up = &gate_up[e * 2 * inter * hidden..][..2 * inter * hidden];
+                let down = &down[e * hidden * inter..][..hidden * inter];
+                // Gate rows come first in the fused tensor, then the up rows.
+                for (which, (src, rows, cols)) in [
+                    (&gate_up[..inter * hidden], inter, hidden),
+                    (&gate_up[inter * hidden..], inter, hidden),
+                    (down, hidden, inter),
                 ]
                 .into_iter()
                 .enumerate()
                 {
-                    let src = read(&format!("model.layers.{l}.mlp.experts.{e}.{proj}.weight"));
                     assert_eq!(
                         g.decode_section(&buf, which).unwrap(),
-                        reference(&src, rows, cols, group)
+                        reference(src, rows, cols, group)
                     );
                 }
             }
         }
-        let emb = read("model.embed_tokens.weight");
+        let emb = read("model.language_model.embed_tokens.weight");
         assert_eq!(
             pack.read_rows_f32("model.embed_tokens.weight", 0, 256)
                 .unwrap(),
