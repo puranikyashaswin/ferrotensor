@@ -451,10 +451,13 @@ measured on one GPU. `FERROTENSOR_AUTOTUNE=1` times candidates instead, inside
 the training step: each product (layout, kernel variant, rows rounded up to a
 bucket, N and K) runs three timed trials per candidate as real work, read back
 from GPU timestamp queries, and then keeps the fastest unless the static pick
-is within 3%. The choices are saved to `autotune.txt` in the platform's cache
-directory (`FERROTENSOR_AUTOTUNE_CACHE` sets the path), keyed by adapter,
-driver and Ferrotensor version, and a later run starts from them; a file for
-another adapter or a corrupt file is ignored with a warning on stderr.
+is within 3%. Above 256 rows a product runs one timed trial at a time, a
+candidate's time is its fastest trial (up to 256 rows, the median), and the
+candidates are the largest tiles first, with K whole or split into 2 or 4
+slices or to fill the GPU. The choices are saved to `autotune.txt` in the
+platform's cache directory (`FERROTENSOR_AUTOTUNE_CACHE` sets the path), keyed
+by adapter, driver and Ferrotensor version, and a later run starts from them; a
+file for another adapter or a corrupt file is ignored with a warning on stderr.
 `FERROTENSOR_AUTOTUNE=retune` ignores the file, and
 `FERROTENSOR_AUTOTUNE_BUDGET` (seconds, default 30) stops new products from
 starting trials once that much time went into them. A trial's K split sums its
