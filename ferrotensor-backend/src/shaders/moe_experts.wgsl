@@ -24,7 +24,17 @@
 //
 // moe_scalar_gate: w[0] = sigmoid(wg . x), the weight of the shared expert.
 //
-// hidden and inter are multiples of 4. All arithmetic is f32.
+// moe_gate_up_q4 and moe_down_q4 do the same for slots that hold an expert
+// as the 4-bit entry of a FerroPack, copied byte for byte. An entry is three
+// sections, gate [inter, hidden], up [inter, hidden] and down [hidden,
+// inter], each padded to the same stride. A section is its codes (eight
+// 4-bit codes to a word, element s in nibble s % 8 of word s / 8, row-major),
+// then one word per `group` elements: the f16 scale in the low half, the f16
+// minimum in the high half. A weight is code * scale + minimum, decoded in
+// registers; a group never crosses a row, so a word of codes shares one scale.
+//
+// hidden and inter are multiples of 4 (of 8 and of the group for q4 slots).
+// All arithmetic is f32.
 
 const MO_ROWS: u32 = 8u;
 const MO_LANES: u32 = 32u;
@@ -40,6 +50,12 @@ struct MoParams {
     out_off: u32,
     // 1: add to mo_out instead of replacing it.
     accumulate: u32,
+    // Q4 slots only: the group size, the words of a slot, and the word where
+    // the up and the down section start inside a slot.
+    group: u32,
+    slot_words: u32,
+    up_words: u32,
+    down_words: u32,
     _pad0: u32,
     _pad1: u32,
 };
@@ -54,6 +70,7 @@ struct MoParams {
 @group(0) @binding(7) var<storage, read_write> mo_gate_out: array<f32>;
 @group(0) @binding(8) var<storage, read> mo_sg: array<vec4<f32>>;
 @group(0) @binding(9) var<storage, read_write> mo_out: array<f32>;
+@group(0) @binding(10) var<storage, read> mo_qw: array<u32>;
 
 var<workgroup> mo_gred: array<f32, 256>;
 var<workgroup> mo_ured: array<f32, 256>;
@@ -62,6 +79,17 @@ var<workgroup> mo_ured: array<f32, 256>;
 fn mo_load(i: u32) -> vec4<f32> {
     let w = mo_w[i];
     return vec4<f32>(unpack2x16float(w.x), unpack2x16float(w.y));
+}
+
+// The dot product of x (eight values, two vec4) with the eight codes of word
+// `w`, decoded with the scale and minimum word `sm`.
+fn mo_q4_dot(w: u32, sm: u32, x0: vec4<f32>, x1: vec4<f32>) -> f32 {
+    let sc = unpack2x16float(sm);
+    let q0 = vec4<f32>(
+        f32(w & 15u), f32((w >> 4u) & 15u), f32((w >> 8u) & 15u), f32((w >> 12u) & 15u));
+    let q1 = vec4<f32>(
+        f32((w >> 16u) & 15u), f32((w >> 20u) & 15u), f32((w >> 24u) & 15u), f32(w >> 28u));
+    return dot(x0, q0 * sc.x + vec4<f32>(sc.y)) + dot(x1, q1 * sc.x + vec4<f32>(sc.y));
 }
 
 // silu(g) = g / (1 + exp(-g)), with the exponent held to +-40.
@@ -125,6 +153,86 @@ fn moe_down(
             var part = 0.0;
             for (var c = lane; c < i4; c += MO_LANES) {
                 part += dot(mo_act_r[j * i4 + c], mo_load(row + c));
+            }
+            sum += mo_wt[j] * part;
+        }
+    }
+    mo_gred[lid] = sum;
+    workgroupBarrier();
+    for (var s = MO_LANES / 2u; s > 0u; s >>= 1u) {
+        if (lane < s) { mo_gred[lid] += mo_gred[lid + s]; }
+        workgroupBarrier();
+    }
+    if (lane == 0u && r < p.hidden) {
+        var total = mo_gred[lid];
+        if (p.accumulate == 1u) { total += mo_out[p.out_off + r]; }
+        mo_out[p.out_off + r] = total;
+    }
+}
+
+@compute @workgroup_size(256, 1, 1)
+fn moe_gate_up_q4(
+    @builtin(local_invocation_index) lid: u32,
+    @builtin(workgroup_id) wg: vec3<u32>,
+) {
+    let p = mo_params;
+    let lane = lid % MO_LANES;
+    let i = wg.x * MO_ROWS + lid / MO_LANES;
+    let j = wg.y;
+    let base = mo_ids[j] * p.slot_words;
+    // Code words of a row, and of a whole section (where its scales start).
+    let row_words = p.hidden / 8u;
+    let codes = p.inter * row_words;
+    var g_sum = 0.0;
+    var u_sum = 0.0;
+    if (i < p.inter) {
+        for (var c = lane; c < row_words; c += MO_LANES) {
+            let word = i * row_words + c;
+            let group = word * 8u / p.group;
+            let x0 = mo_x[p.x_off / 4u + 2u * c];
+            let x1 = mo_x[p.x_off / 4u + 2u * c + 1u];
+            g_sum += mo_q4_dot(mo_qw[base + word], mo_qw[base + codes + group], x0, x1);
+            let up = base + p.up_words;
+            u_sum += mo_q4_dot(mo_qw[up + word], mo_qw[up + codes + group], x0, x1);
+        }
+    }
+    mo_gred[lid] = g_sum;
+    mo_ured[lid] = u_sum;
+    workgroupBarrier();
+    for (var s = MO_LANES / 2u; s > 0u; s >>= 1u) {
+        if (lane < s) {
+            mo_gred[lid] += mo_gred[lid + s];
+            mo_ured[lid] += mo_ured[lid + s];
+        }
+        workgroupBarrier();
+    }
+    if (lane == 0u && i < p.inter) {
+        mo_act_w[j * p.inter + i] = mo_silu(mo_gred[lid]) * mo_ured[lid];
+    }
+}
+
+@compute @workgroup_size(256, 1, 1)
+fn moe_down_q4(
+    @builtin(local_invocation_index) lid: u32,
+    @builtin(workgroup_id) wg: vec3<u32>,
+) {
+    let p = mo_params;
+    let i4 = p.inter / 4u;
+    let lane = lid % MO_LANES;
+    let r = wg.x * MO_ROWS + lid / MO_LANES;
+    let row_words = p.inter / 8u;
+    let codes = p.hidden * row_words;
+    var sum = 0.0;
+    if (r < p.hidden) {
+        for (var j = 0u; j < p.experts; j++) {
+            let base = mo_ids[j] * p.slot_words + p.down_words;
+            var part = 0.0;
+            for (var c = lane; c < row_words; c += MO_LANES) {
+                let word = r * row_words + c;
+                let x0 = mo_act_r[j * i4 + 2u * c];
+                let x1 = mo_act_r[j * i4 + 2u * c + 1u];
+                part += mo_q4_dot(
+                    mo_qw[base + word], mo_qw[base + codes + word * 8u / p.group], x0, x1);
             }
             sum += mo_wt[j] * part;
         }

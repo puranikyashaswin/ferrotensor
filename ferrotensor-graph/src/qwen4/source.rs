@@ -5,10 +5,20 @@
 
 use super::ngram::NgramRows;
 use super::Qwen4Error;
-use ferrotensor_loader::q4pack::Q4Pack;
+use ferrotensor_loader::q4pack::{Encoding, Q4Pack};
 use ferrotensor_loader::WeightsContext;
 use std::path::Path;
 use std::sync::Arc;
+
+/// How a source stores its routed experts when it can hand them out as the
+/// 4-bit entries of a pack, without decoding them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RawExperts {
+    /// Weights per scale and minimum.
+    pub group: usize,
+    /// Bytes of one entry, which is also the size of a q4 expert slot.
+    pub entry_bytes: usize,
+}
 
 /// Reads the weights of a Qwen4 model as f32.
 pub trait Qwen4Source: Send + Sync {
@@ -35,6 +45,23 @@ pub trait Qwen4Source: Send + Sync {
     /// # Errors
     /// Returns a [`Qwen4Error`] when the expert is missing or unreadable.
     fn expert(&self, layer: usize, expert: usize) -> Result<(Vec<f32>, Vec<f32>), Qwen4Error>;
+
+    /// The layout of [`expert_raw`](Self::expert_raw), or `None` when the
+    /// source cannot give its experts undecoded (the default).
+    fn raw_experts(&self) -> Option<RawExperts> {
+        None
+    }
+
+    /// Reads the entry of the routed expert `expert` of layer `layer`, 4-bit
+    /// as stored, into `buf`, which is `entry_bytes` long.
+    ///
+    /// # Errors
+    /// Returns a [`Qwen4Error`] when the source has no raw experts, the
+    /// expert is missing, or `buf` has the wrong length.
+    fn expert_raw(&self, layer: usize, expert: usize, buf: &mut [u8]) -> Result<(), Qwen4Error> {
+        let _ = (layer, expert, buf);
+        Err(err("this source has no raw 4-bit experts"))
+    }
 }
 
 fn err(what: impl std::fmt::Display) -> Qwen4Error {
@@ -176,6 +203,21 @@ impl Qwen4Source for PackSource {
         let mut gate_up = section(0)?;
         gate_up.extend(section(1)?);
         Ok((gate_up, section(2)?))
+    }
+
+    fn raw_experts(&self) -> Option<RawExperts> {
+        let geometry = self.pack.geometry();
+        match geometry.encoding {
+            Encoding::Q4 { group } => Some(RawExperts {
+                group,
+                entry_bytes: geometry.entry_bytes,
+            }),
+            _ => None,
+        }
+    }
+
+    fn expert_raw(&self, layer: usize, expert: usize, buf: &mut [u8]) -> Result<(), Qwen4Error> {
+        self.pack.read_expert(layer, expert, buf).map_err(err)
     }
 }
 

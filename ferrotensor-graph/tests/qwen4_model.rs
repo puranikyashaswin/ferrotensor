@@ -11,7 +11,7 @@
 
 #![allow(clippy::expect_used, clippy::panic, clippy::unwrap_used)]
 
-use ferrotensor_backend::{ComputeEngine, WgpuContext};
+use ferrotensor_backend::{ComputeEngine, ExpertEncoding, WgpuContext};
 use ferrotensor_graph::qwen4::{DirSource, PackSource, Qwen4Model, Qwen4Options, Qwen4Source};
 use ferrotensor_loader::qwen4_config::Qwen4Config;
 use std::path::{Path, PathBuf};
@@ -199,6 +199,7 @@ fn exact() -> Qwen4Options {
         f16_weights: false,
         positions: 64,
         expert_slots: 0,
+        q4_experts: false,
     }
 }
 
@@ -352,4 +353,81 @@ fn the_packed_tiny_model_stays_close_to_the_checkpoint() {
         .fold(0.0f32, f32::max);
     eprintln!("pack against the checkpoint: max logit diff {diff:e} (largest logit {largest})");
     assert!(diff < 0.5 * largest, "{diff:e}");
+}
+
+/// Experts that stay 4-bit in the slots give the logits of the pack decoded on
+/// the host. The host path rounds every decoded weight to f16 before it is
+/// multiplied, the GPU path decodes in f32 registers, so the two differ by
+/// that rounding and nothing else.
+#[test]
+#[ignore = "needs a GPU, QWEN4_TINY_FIXTURE and QWEN4_TINY_PACK"]
+fn q4_slots_give_the_logits_of_the_host_decoded_pack() {
+    let (Some(dir), Some(pack)) = (fixture("QWEN4_TINY_FIXTURE"), fixture("QWEN4_TINY_PACK"))
+    else {
+        return;
+    };
+    let packed: Arc<dyn Qwen4Source> = Arc::new(PackSource::open(&pack).expect("pack"));
+    let raw = packed.raw_experts().expect("a q4 pack has raw experts");
+    {
+        let ctx = pollster::block_on(WgpuContext::new());
+        let q4 = Qwen4Options {
+            q4_experts: true,
+            ..exact()
+        };
+        let model = Qwen4Model::build(&ctx, config(&dir), packed.clone(), q4).expect("build");
+        let cfg = model.config();
+        let f16_bytes = ExpertEncoding::F16.slot_bytes(cfg.hidden, cfg.moe_inter);
+        eprintln!(
+            "slot of {}: {} bytes as q4 (group {}), {} as f16",
+            cfg.layers, raw.entry_bytes, raw.group, f16_bytes
+        );
+        assert_eq!(
+            model.expert_encoding(),
+            ExpertEncoding::Q4 {
+                group: raw.group as u32
+            }
+        );
+        assert_eq!(
+            model
+                .expert_encoding()
+                .slot_bytes(cfg.hidden, cfg.moe_inter),
+            raw.entry_bytes
+        );
+        assert!(raw.entry_bytes < f16_bytes / 2);
+    }
+    let (host, _) = run_model(&dir, packed.clone(), exact());
+    let q4_resident = Qwen4Options {
+        q4_experts: true,
+        ..exact()
+    };
+    let (gpu, _) = run_model(&dir, packed.clone(), q4_resident);
+    let q4_slots = Qwen4Options {
+        q4_experts: true,
+        expert_slots: 3,
+        ..exact()
+    };
+    let (small, stats) = run_model(&dir, packed, q4_slots);
+    report("tiny pack, q4 slots, 3 of 8", &small, &stats);
+    let diff = |a: &Measured, b: &Measured| {
+        a.logits
+            .iter()
+            .zip(&b.logits)
+            .flat_map(|(x, y)| x.iter().zip(y).map(|(p, q)| (p - q).abs()))
+            .fold(0.0f32, f32::max)
+    };
+    let largest = host
+        .logits
+        .iter()
+        .flatten()
+        .fold(0.0f32, |acc, x| acc.max(x.abs()));
+    let against_host = diff(&gpu, &host);
+    let slots_vs_resident = diff(&small, &gpu);
+    eprintln!(
+        "q4 slots against the host-decoded pack: max logit diff {against_host:e} (largest logit {largest}); 3 slots against all resident: {slots_vs_resident:e}"
+    );
+    assert!(slots_vs_resident <= 1e-6, "{slots_vs_resident:e}");
+    assert!(stats.contains("misses"), "{stats}");
+    // f16 rounding of the weights moves a logit by about 1e-4 of its size.
+    assert!(against_host <= 2e-4 * largest, "{against_host:e}");
+    assert_eq!(gpu.top1_agree, host.top1_agree);
 }

@@ -9,8 +9,8 @@ use super::{
     NgramPle, NgramPleWeights, Proj, Qwen4Error,
 };
 use ferrotensor_backend::{
-    qwen4_rope_table, ComputeEngine, ExpertSlots, MoeBlock, Qwen4AttnArgs, Qwen4AttnShape,
-    UnifiedTensor, WgpuContext,
+    qwen4_rope_table, ComputeEngine, ExpertEncoding, ExpertSlots, MoeBlock, Qwen4AttnArgs,
+    Qwen4AttnShape, UnifiedTensor, WgpuContext,
 };
 use ferrotensor_loader::qwen4_config::{Qwen4Config, Qwen4LayerKind};
 use std::collections::HashMap;
@@ -31,6 +31,11 @@ pub struct Qwen4Options {
     pub positions: usize,
     /// Expert slots per layer on the GPU; 0 keeps every expert resident.
     pub expert_slots: usize,
+    /// Keep the experts of a 4-bit pack as 4 bits in the slots: a miss copies
+    /// the entry of the pack and the GPU decodes it while it multiplies. With
+    /// false, or a source without raw experts, a miss is decoded on the host
+    /// and the slot holds f16.
+    pub q4_experts: bool,
 }
 
 impl Default for Qwen4Options {
@@ -39,6 +44,34 @@ impl Default for Qwen4Options {
             f16_weights: true,
             positions: Qwen4Config::QSA_BUDGET_TOKENS,
             expert_slots: 0,
+            q4_experts: true,
+        }
+    }
+}
+
+/// Writes expert `expert` of layer `layer` into `slot`: the entry of the pack
+/// as it is for q4 slots, else the values decoded on the host as f16.
+fn load_expert(
+    ctx: &WgpuContext,
+    source: &dyn Qwen4Source,
+    slots: &ExpertSlots,
+    layer: usize,
+    slot: usize,
+    expert: usize,
+) -> Result<(), Qwen4Error> {
+    match slots.encoding() {
+        ExpertEncoding::Q4 { .. } => {
+            let mut entry = vec![0u8; slots.slot_bytes()];
+            source.expert_raw(layer, expert, &mut entry)?;
+            slots
+                .write_slot_bytes(ctx, slot, &entry)
+                .map_err(Qwen4Error)
+        }
+        _ => {
+            let (gu, d) = source.expert(layer, expert)?;
+            slots
+                .write_expert_f32(ctx, slot, &gu, &d)
+                .map_err(Qwen4Error)
         }
     }
 }
@@ -150,6 +183,7 @@ pub struct Qwen4Model {
     mixer_hc: HyperConnection,
     head: Vec<(Proj, usize)>,
     head_name: &'static str,
+    expert_encoding: ExpertEncoding,
     positions: usize,
     pos: usize,
 }
@@ -203,6 +237,22 @@ impl Qwen4Model {
                 config.top_k
             )));
         }
+        let expert_encoding = match (options.q4_experts, source.raw_experts()) {
+            (true, Some(raw)) => {
+                let group = u32::try_from(raw.group)
+                    .map_err(|_| Qwen4Error(format!("q4 group {} is too large", raw.group)))?;
+                let encoding = ExpertEncoding::Q4 { group };
+                let want = encoding.slot_bytes(hidden, config.moe_inter);
+                if want != raw.entry_bytes {
+                    return Err(Qwen4Error(format!(
+                        "an expert entry of the pack is {} bytes, a q4 slot of {hidden} x {} is {want}",
+                        raw.entry_bytes, config.moe_inter
+                    )));
+                }
+                encoding
+            }
+            _ => ExpertEncoding::F16,
+        };
         let t = |name: String| source.tensor(&name);
         let hc = |name: &str, inject: bool| -> Result<HyperConnection, Qwen4Error> {
             let norm = t(format!("{name}.hc_norm.weight"))?;
@@ -295,7 +345,8 @@ impl Qwen4Model {
                 None
             };
             let experts =
-                ExpertSlots::new(ctx, slots, hidden, config.moe_inter).map_err(Qwen4Error)?;
+                ExpertSlots::with_encoding(ctx, slots, hidden, config.moe_inter, expert_encoding)
+                    .map_err(Qwen4Error)?;
             let shared =
                 ExpertSlots::new(ctx, 1, hidden, config.shared_inter).map_err(Qwen4Error)?;
             let (gate_up, down) = (
@@ -315,10 +366,7 @@ impl Qwen4Model {
                 // Everything fits: load it now, in expert order, so that
                 // expert e sits in slot e.
                 for e in 0..config.experts {
-                    let (gu, d) = source.expert(l, e)?;
-                    experts
-                        .write_expert_f32(ctx, e, &gu, &d)
-                        .map_err(Qwen4Error)?;
+                    load_expert(ctx, source.as_ref(), &experts, l, e, e)?;
                     table.expert_of[e] = Some(e as u32);
                     table.slot_of.insert(e as u32, e);
                 }
@@ -364,6 +412,7 @@ impl Qwen4Model {
             mixer_hc,
             head,
             head_name,
+            expert_encoding,
             positions: options.positions,
             pos: 0,
         })
@@ -455,6 +504,12 @@ impl Qwen4Model {
             })
     }
 
+    /// How the experts sit in the slots.
+    #[must_use]
+    pub fn expert_encoding(&self) -> ExpertEncoding {
+        self.expert_encoding
+    }
+
     /// Expert slots per layer now.
     #[must_use]
     pub fn expert_slots(&self) -> usize {
@@ -484,8 +539,14 @@ impl Qwen4Model {
         }
         for layer in &mut self.layers {
             let moe = &mut layer.moe;
-            moe.experts = ExpertSlots::new(ctx, slots, self.config.hidden, self.config.moe_inter)
-                .map_err(Qwen4Error)?;
+            moe.experts = ExpertSlots::with_encoding(
+                ctx,
+                slots,
+                self.config.hidden,
+                self.config.moe_inter,
+                self.expert_encoding,
+            )
+            .map_err(Qwen4Error)?;
             let mut table = SlotTable::new(slots);
             table.hits = moe.table.hits;
             table.misses = moe.table.misses;
@@ -630,8 +691,8 @@ impl Qwen4Model {
                     .moe_block_forward(ctx, &block, &mixed.block_input, &moe_out, &mut |picks| {
                         let (placed, loads) = table.place(picks).map_err(|e| e.0)?;
                         for (slot, expert) in loads {
-                            let (gu, d) = source.expert(l, expert as usize).map_err(|e| e.0)?;
-                            slots.write_expert_f32(ctx, slot, &gu, &d)?;
+                            load_expert(ctx, source.as_ref(), slots, l, slot, expert as usize)
+                                .map_err(|e| e.0)?;
                         }
                         Ok(placed)
                     })

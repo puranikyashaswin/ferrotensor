@@ -17,7 +17,7 @@ pub use ngram::{
     ByteSlice, NgramConfig, NgramHasher, NgramPle, NgramPleWeights, NgramRows, ShardedBf16Rows,
     VecRows,
 };
-pub use source::{DirSource, PackSource, Qwen4Source, SourceRows};
+pub use source::{DirSource, PackSource, Qwen4Source, RawExperts, SourceRows};
 
 /// Why a Qwen4 layer could not be built or run.
 #[derive(Debug, Clone, PartialEq, Eq)]

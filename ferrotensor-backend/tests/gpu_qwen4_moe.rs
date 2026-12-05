@@ -675,3 +675,158 @@ fn the_tiny_fixture_blocks_match_the_reference() {
         );
     }
 }
+
+/// The values `words` (codes, then scale and minimum words) decode to, as the
+/// pack's host reference does: `code * scale + min` in f32.
+fn decode_q4(words: &[u32], numel: usize, group: usize) -> Vec<f32> {
+    let codes = numel / 8;
+    (0..numel)
+        .map(|s| {
+            let q = (words[s / 8] >> (4 * (s % 8))) & 15;
+            let sm = words[codes + s / group];
+            let scale = half::f16::from_bits(sm as u16).to_f32();
+            let min = half::f16::from_bits((sm >> 16) as u16).to_f32();
+            q as f32 * scale + min
+        })
+        .collect()
+}
+
+/// One expert as a 4-bit pack entry (three sections padded to the stride of
+/// `ExpertEncoding::Q4`) and as the f32 values the entry decodes to.
+fn q4_entry(e: &Expert, hidden: usize, inter: usize, group: usize) -> (Vec<u8>, Expert) {
+    use ferrotensor_backend::q4::{quantize_rows, Q4Group};
+    let g = Q4Group::new(group).unwrap();
+    let stride = ExpertEncoding::q4_section_bytes(hidden, inter, group);
+    let numel = hidden * inter;
+    let mut entry = vec![0u8; 3 * stride];
+    let mut decoded = Vec::new();
+    let sections = [
+        (&e.gate_up[..numel], inter, hidden),
+        (&e.gate_up[numel..], inter, hidden),
+        (&e.down[..], hidden, inter),
+    ];
+    for (n, (values, rows, cols)) in sections.into_iter().enumerate() {
+        let words = quantize_rows(values, rows, cols, g).unwrap();
+        assert_eq!(words.len() * 4, numel / 8 * 4 + numel / group * 4);
+        decoded.push(decode_q4(&words, numel, group));
+        entry[n * stride..n * stride + words.len() * 4].copy_from_slice(&le_bytes(&words));
+    }
+    let down = decoded.pop().unwrap();
+    let gate_up = decoded.concat();
+    (entry, Expert { gate_up, down })
+}
+
+fn le_bytes(words: &[u32]) -> Vec<u8> {
+    words.iter().flat_map(|w| w.to_le_bytes()).collect()
+}
+
+/// `down (silu(gate x) * up x)` in f64 on the decoded weights, not rounded.
+fn expert_ref_exact(e: &Expert, x: &[f32], hidden: usize, inter: usize) -> Vec<f64> {
+    let dot = |row: usize| -> f64 {
+        (0..hidden)
+            .map(|c| f64::from(e.gate_up[row * hidden + c]) * f64::from(x[c]))
+            .sum()
+    };
+    let act: Vec<f64> = (0..inter)
+        .map(|i| {
+            let g = dot(i);
+            g / (1.0 + (-g).exp()) * dot(inter + i)
+        })
+        .collect();
+    (0..hidden)
+        .map(|r| {
+            (0..inter)
+                .map(|i| f64::from(e.down[r * inter + i]) * act[i])
+                .sum()
+        })
+        .collect()
+}
+
+#[test]
+#[ignore = "needs a GPU"]
+fn q4_slots_match_the_decoded_reference() {
+    let (_lock, g) = gpu();
+    // (hidden, inter, group, experts, k): the tiny pack's shape with group
+    // 16, groups 32 and 128, and the 35B model's shape with group 64.
+    for (hidden, inter, group, experts, k) in [
+        (128, 16, 16, 8, 2),
+        (512, 256, 32, 16, 4),
+        (512, 256, 128, 16, 4),
+        (2048, 512, 64, 16, 8),
+    ] {
+        let mut rng = Rng(300 + hidden as u64 + group as u64);
+        let encoding = ExpertEncoding::Q4 {
+            group: group as u32,
+        };
+        let slots = ExpertSlots::with_encoding(&g.ctx, experts, hidden, inter, encoding).unwrap();
+        assert_eq!(slots.encoding(), encoding);
+        let stride = ExpertEncoding::q4_section_bytes(hidden, inter, group);
+        assert_eq!(slots.slot_bytes(), 3 * stride);
+        let mut pool = Vec::new();
+        for s in 0..experts {
+            let raw = random_expert(&mut rng, hidden, inter);
+            let (entry, decoded) = q4_entry(&raw, hidden, inter, group);
+            slots.write_slot_bytes(&g.ctx, s, &entry).unwrap();
+            pool.push(decoded);
+        }
+        let n = 3;
+        let x = rng.vec(n * hidden, 1.0);
+        let xt = UnifiedTensor::new(&g.ctx, &x, &[n, hidden]);
+        let out = UnifiedTensor::zeros(&g.ctx, &[n, hidden]);
+        let mut worst = 0.0f64;
+        let mut scale = 0.0f64;
+        for t in 0..n {
+            let ids: Vec<u32> = (0..k).map(|j| ((t * 5 + j * 3) % experts) as u32).collect();
+            let w: Vec<f32> = rng.vec(k, 0.5).into_iter().map(f32::abs).collect();
+            let wt = UnifiedTensor::new(&g.ctx, &w, &[k]);
+            g.engine
+                .moe_experts(&g.ctx, &slots, &xt, t, &ids, &wt, &out, false)
+                .unwrap();
+            let mut want = vec![0.0f64; hidden];
+            for (j, &s) in ids.iter().enumerate() {
+                let y = expert_ref_exact(
+                    &pool[s as usize],
+                    &x[t * hidden..(t + 1) * hidden],
+                    hidden,
+                    inter,
+                );
+                for r in 0..hidden {
+                    want[r] += f64::from(w[j]) * y[r];
+                }
+            }
+            let got = read(g, &out);
+            worst = worst.max(max_err(&got[t * hidden..(t + 1) * hidden], &want));
+            scale = want.iter().fold(scale, |m, v| m.max(v.abs()));
+        }
+        eprintln!(
+            "q4 experts H={hidden} I={inter} g={group} k={k}: max error {worst:.3e} on outputs up to {scale:.3e}"
+        );
+        // Weights are decoded exactly as on the host, so only the f32 sums differ.
+        assert!(
+            worst < 1e-5 * scale.max(1.0),
+            "H={hidden} g={group}: {worst}"
+        );
+    }
+}
+
+#[test]
+#[ignore = "needs a GPU"]
+fn q4_slots_refuse_what_they_cannot_hold() {
+    let (_lock, g) = gpu();
+    // A group that does not divide the widths, and one that is not a size.
+    let bad = |hidden, inter, group| {
+        ExpertSlots::with_encoding(&g.ctx, 2, hidden, inter, ExpertEncoding::Q4 { group })
+    };
+    assert!(bad(128, 16, 32).is_err());
+    assert!(bad(128, 16, 24).is_err());
+    assert!(bad(128, 16, 16).is_ok());
+    let slots = bad(128, 16, 16).unwrap();
+    // Only the bytes of an entry go in, not f32 values or a short slice.
+    assert!(slots.write_slot_bytes(&g.ctx, 0, &[0; 4]).is_err());
+    assert!(slots
+        .write_expert_f32(&g.ctx, 0, &vec![0.0; 2 * 16 * 128], &vec![0.0; 128 * 16])
+        .is_err());
+    assert!(slots
+        .write_slot_bytes(&g.ctx, 2, &vec![0; slots.slot_bytes()])
+        .is_err());
+}

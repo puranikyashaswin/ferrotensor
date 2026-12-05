@@ -11,6 +11,7 @@
 //! built on first use.
 
 use super::{immediate_params, uniform, ComputeEngine, Kernel};
+use crate::q4::Q4Group;
 use crate::{DType, UnifiedTensor, WgpuContext};
 use std::sync::OnceLock;
 
@@ -32,6 +33,8 @@ const WORKGROUP_BYTES: u32 = 2 * 4 * 256;
 pub(super) struct MoeKernels {
     gate_up: Kernel,
     down: Kernel,
+    gate_up_q4: Kernel,
+    down_q4: Kernel,
     scalar_gate: Kernel,
 }
 
@@ -47,6 +50,8 @@ impl MoeKernels {
         ctx.catch_errors(|| Self {
             gate_up: Kernel::new(ctx, &module, "moe_gate_up"),
             down: Kernel::new(ctx, &module, "moe_down"),
+            gate_up_q4: Kernel::new(ctx, &module, "moe_gate_up_q4"),
+            down_q4: Kernel::new(ctx, &module, "moe_down_q4"),
             scalar_gate: Kernel::new(ctx, &module, "moe_scalar_gate"),
         })
     }
@@ -64,14 +69,36 @@ pub enum ExpertEncoding {
     /// f16 values, two to a word.
     #[default]
     F16,
+    /// The 4-bit entry of a FerroPack, byte for byte: the gate, up and down
+    /// matrices as sections of 4-bit codes and per-group f16 scale and
+    /// minimum words, each section padded to 256 bytes. The
+    /// kernels decode the codes in registers, so a slot is a quarter of the
+    /// f16 size and a miss copies the bytes a `pread` returned.
+    Q4 {
+        /// Weights per scale and minimum; one of `Q4Group::SIZES`.
+        group: u32,
+    },
 }
+
+/// The alignment of each section of a [`ExpertEncoding::Q4`] entry, the same
+/// as `SECTION_ALIGN` of the FerroPack format.
+const Q4_SECTION_ALIGN: usize = 256;
 
 impl ExpertEncoding {
     /// Bytes of one expert of `hidden` by `inter` in this encoding.
     pub fn slot_bytes(self, hidden: usize, inter: usize) -> usize {
         match self {
             Self::F16 => 6 * inter * hidden,
+            Self::Q4 { group } => 3 * Self::q4_section_bytes(hidden, inter, group as usize),
         }
+    }
+
+    /// Bytes from the start of one section of a q4 entry to the start of the
+    /// next: the codes (4 bits each) and the scale word of every group, padded.
+    /// The three sections hold `inter * hidden` weights each.
+    pub fn q4_section_bytes(hidden: usize, inter: usize, group: usize) -> usize {
+        let numel = hidden * inter;
+        (numel / 8 * 4 + numel / group.max(1) * 4).next_multiple_of(Q4_SECTION_ALIGN)
     }
 }
 
@@ -132,6 +159,16 @@ impl ExpertSlots {
                 "hidden {hidden} and inter {inter} must be multiples of 4"
             ));
         }
+        if let ExpertEncoding::Q4 { group } = encoding {
+            let g = group as usize;
+            if !Q4Group::SIZES.contains(&g) || !hidden.is_multiple_of(g) || !inter.is_multiple_of(g)
+            {
+                return Err(format!(
+                    "a q4 group of {group} must be one of {:?} and divide hidden {hidden} and inter {inter}",
+                    Q4Group::SIZES
+                ));
+            }
+        }
         let bytes = (slots * encoding.slot_bytes(hidden, inter)) as u64;
         let limits = ctx.device.limits();
         let limit = limits
@@ -147,6 +184,11 @@ impl ExpertSlots {
             ExpertEncoding::F16 => {
                 UnifiedTensor::empty_with_dtype(ctx, &[slots, 3 * inter * hidden], DType::FP16)
             }
+            ExpertEncoding::Q4 { .. } => UnifiedTensor::empty_with_dtype(
+                ctx,
+                &[slots, encoding.slot_bytes(hidden, inter) / 4],
+                DType::FP32,
+            ),
         };
         Ok(Self {
             weights,
@@ -182,8 +224,9 @@ impl ExpertSlots {
         self.encoding.slot_bytes(self.hidden, self.inter)
     }
 
-    /// Writes the f16 little-endian bytes of one expert into `slot`, in the
-    /// slot layout: this is what a streaming store copies from a pack.
+    /// Writes the bytes of one expert into `slot`, in the slot layout: the f16
+    /// little-endian values, or for [`ExpertEncoding::Q4`] the entry of the
+    /// pack. This is what a streaming store copies from a pack.
     ///
     /// # Errors
     ///
@@ -223,8 +266,8 @@ impl ExpertSlots {
     ///
     /// # Errors
     ///
-    /// As [`write_slot_bytes`](Self::write_slot_bytes), and when the slices
-    /// have the wrong lengths.
+    /// As [`write_slot_bytes`](Self::write_slot_bytes), when the slices have the
+    /// wrong lengths, and for a slot buffer that is not f16.
     pub fn write_expert_f32(
         &self,
         ctx: &WgpuContext,
@@ -232,6 +275,12 @@ impl ExpertSlots {
         gate_up: &[f32],
         down: &[f32],
     ) -> Result<(), String> {
+        if self.encoding != ExpertEncoding::F16 {
+            return Err(format!(
+                "f32 values go into f16 slots, not {:?}; write the bytes of the entry",
+                self.encoding
+            ));
+        }
         let (h, i) = (self.hidden, self.inter);
         if gate_up.len() != 2 * i * h || down.len() != h * i {
             return Err(format!(
@@ -386,6 +435,13 @@ impl ComputeEngine {
         }
         let kernels = self.moe_kernels_checked(ctx)?;
         let to_u32 = |v: usize| u32::try_from(v).map_err(|_| format!("{v} does not fit in a u32"));
+        let (group, section_words) = match slots.encoding {
+            ExpertEncoding::F16 => (0, 0),
+            ExpertEncoding::Q4 { group } => (
+                group,
+                ExpertEncoding::q4_section_bytes(h, i, group as usize) / 4,
+            ),
+        };
         let ids = UnifiedTensor::from_bytes(ctx, bytemuck::cast_slice(slot_ids), &[k]);
         let act = UnifiedTensor::empty(ctx, &[k * i]);
         let params = uniform(
@@ -397,6 +453,10 @@ impl ComputeEngine {
                 to_u32(token * h)?,
                 to_u32(token * h)?,
                 u32::from(accumulate),
+                group,
+                to_u32(slots.slot_bytes() / 4)?,
+                to_u32(section_words)?,
+                to_u32(2 * section_words)?,
                 0,
                 0,
             ]),
@@ -425,6 +485,33 @@ impl ComputeEngine {
                         (5, act.buffer()),
                         (6, weights.buffer()),
                         (9, out.buffer()),
+                    ],
+                    (to_u32(h.div_ceil(ROWS))?, 1, 1),
+                );
+            }
+            ExpertEncoding::Q4 { .. } => {
+                self.run(
+                    ctx,
+                    &kernels.gate_up_q4,
+                    &[
+                        (0, &params),
+                        (1, x.buffer()),
+                        (3, ids.buffer()),
+                        (4, act.buffer()),
+                        (10, slots.weights.buffer()),
+                    ],
+                    (to_u32(i.div_ceil(ROWS))?, to_u32(k)?, 1),
+                );
+                self.run(
+                    ctx,
+                    &kernels.down_q4,
+                    &[
+                        (0, &params),
+                        (3, ids.buffer()),
+                        (5, act.buffer()),
+                        (6, weights.buffer()),
+                        (9, out.buffer()),
+                        (10, slots.weights.buffer()),
                     ],
                     (to_u32(h.div_ceil(ROWS))?, 1, 1),
                 );
@@ -473,7 +560,7 @@ impl ComputeEngine {
         let gate = UnifiedTensor::empty(ctx, &[1]);
         let params = uniform(
             ctx,
-            bytemuck::cast_slice(&[to_u32(h)?, 0, 1, to_u32(token * h)?, 0, 0, 0, 0]),
+            bytemuck::cast_slice(&[to_u32(h)?, 0, 1, to_u32(token * h)?, 0, 0, 0, 0, 0, 0, 0, 0]),
         );
         self.run(
             ctx,
