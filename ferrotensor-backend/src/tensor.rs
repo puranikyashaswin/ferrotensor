@@ -434,6 +434,35 @@ impl UnifiedTensor {
         })
     }
 
+    /// Uploads `words` that already hold a `[k, n]` weight in the 4-bit
+    /// format of [`crate::q4`] (as [`crate::q4::quantize`] returns them) as
+    /// a [`DType::Q4`] tensor of logical shape `[k, n]`.
+    ///
+    /// # Errors
+    ///
+    /// [`Q4Error::WrongWords`] when `words` is not [`crate::q4::packed_words`]
+    /// long; nothing is uploaded then.
+    pub fn from_q4_words(
+        context: &WgpuContext,
+        words: &[u32],
+        shape: [usize; 2],
+        group: Q4Group,
+    ) -> Result<Self, Q4Error> {
+        let want = crate::q4::packed_words(shape[0], shape[1], group);
+        if words.len() != want {
+            return Err(Q4Error::WrongWords {
+                got: words.len(),
+                want,
+            });
+        }
+        let tensor =
+            Self::from_bytes_with_dtype(context, bytemuck::cast_slice(words), &shape, DType::Q4);
+        Ok(Self {
+            q4_group: Some(group),
+            ..tensor
+        })
+    }
+
     /// Weights per scale of a [`DType::Q4`] tensor; `None` for other types.
     pub fn q4_group(&self) -> Option<Q4Group> {
         self.q4_group

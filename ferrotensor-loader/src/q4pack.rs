@@ -247,6 +247,19 @@ impl TensorEntry {
     }
 }
 
+/// Rows of a 4-bit matrix in the words of `ferrotensor_backend::q4`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Q4Rows {
+    /// The code words, then the scale words.
+    pub words: Vec<u32>,
+    /// Output rows.
+    pub rows: usize,
+    /// Input columns.
+    pub cols: usize,
+    /// Weights per scale and minimum.
+    pub group: usize,
+}
+
 /// One of the three matrices of an expert entry.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ExpertSection {
@@ -596,6 +609,54 @@ impl Q4Pack {
                 decode_matrix(entry.encoding, bytes, rows, cols),
                 entry.shape.clone(),
             ))
+        })?
+    }
+
+    /// Rows `first..first + count` of the 4-bit matrix `name` as the words
+    /// the GPU kernels read for a `[cols, count]` weight (see
+    /// `ferrotensor_backend::q4`): the code words of those rows, then their
+    /// scale words. `None` when the tensor is not a 4-bit matrix. The pages
+    /// of the tensor are released afterwards, as for [`read_raw`](Self::read_raw).
+    ///
+    /// # Errors
+    ///
+    /// As [`read_raw`](Self::read_raw), or [`LoaderError::Pack`] for rows
+    /// past the end.
+    pub fn read_q4_rows(
+        &self,
+        name: &str,
+        first: usize,
+        count: usize,
+    ) -> Result<Option<Q4Rows>, LoaderError> {
+        self.read_raw(name, |bytes, entry| {
+            let Encoding::Q4 { group } = entry.encoding else {
+                return Ok(None);
+            };
+            let (rows, cols) = entry.matrix()?;
+            if first.checked_add(count).is_none_or(|end| end > rows) {
+                return Err(bad(format!(
+                    "rows {first}..{} of {name} are past its {rows} rows",
+                    first.saturating_add(count)
+                )));
+            }
+            // `matrix_bytes` was checked at open: the group divides `cols`.
+            let nib_bytes = rows * cols / 8 * 4;
+            let codes = &bytes[first * cols / 8 * 4..(first + count) * cols / 8 * 4];
+            let scales = &bytes[nib_bytes + first * cols / group * 4
+                ..nib_bytes + (first + count) * cols / group * 4];
+            let words = codes
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .chain(scales.as_chunks::<4>().0)
+                .map(|w| u32::from_le_bytes(*w))
+                .collect();
+            Ok(Some(Q4Rows {
+                words,
+                rows: count,
+                cols,
+                group,
+            }))
         })?
     }
 

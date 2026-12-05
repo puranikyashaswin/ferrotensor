@@ -1470,6 +1470,35 @@ mod tests {
         assert!(pack
             .read_rows_f32("model.embed_tokens.weight", 39, 2)
             .is_err());
+        // The words the GPU kernels read for rows `first..first + count`
+        // decode, as the backend decodes them (logical `[cols, count]`), to
+        // the same values `read_rows_f32` gives; a tensor that is not 4-bit
+        // has none, and rows past the end are refused.
+        for (first, count) in [(0, 40), (0, 1), (7, 9), (39, 1)] {
+            let q = pack
+                .read_q4_rows("model.embed_tokens.weight", first, count)
+                .unwrap()
+                .unwrap();
+            assert_eq!((q.rows, q.cols, q.group), (count, 128, 64));
+            let group = ferrotensor_backend::q4::Q4Group::new(q.group).unwrap();
+            let decoded = dequantize(&q.words, q.cols, q.rows, group);
+            for r in 0..count {
+                for c in 0..128 {
+                    assert_eq!(
+                        decoded[c * count + r],
+                        want[(first + r) * 128 + c],
+                        "rows {first}+{count} at ({r}, {c})"
+                    );
+                }
+            }
+        }
+        assert!(pack
+            .read_q4_rows("model.embed_tokens.weight", 39, 2)
+            .is_err());
+        assert!(pack
+            .read_q4_rows("model.layers.1.mlp.gate.weight", 0, 1)
+            .unwrap()
+            .is_none());
         let shard = "model.layers.1.ple.ple_embedding.ngram_embedding.shard_0.weight";
         let (_, _, table) = lookup(&all, shard);
         assert_eq!(

@@ -7,7 +7,7 @@
 use super::ngram::NgramRows;
 use super::Qwen4Error;
 use ferrotensor_loader::nocache::StagingBuf;
-use ferrotensor_loader::q4pack::{Encoding, Q4Pack};
+use ferrotensor_loader::q4pack::{Encoding, Q4Pack, Q4Rows};
 use ferrotensor_loader::qwen4_names::pack_names;
 use ferrotensor_loader::WeightsContext;
 use std::collections::BTreeMap;
@@ -41,6 +41,23 @@ pub trait Qwen4Source: Send + Sync {
     /// Returns a [`Qwen4Error`] when the tensor is missing, is not a matrix or
     /// has fewer rows.
     fn rows(&self, name: &str, first: usize, count: usize) -> Result<Vec<f32>, Qwen4Error>;
+
+    /// Rows `first..first + count` of the 2-D tensor `name` as 4-bit words,
+    /// when the source stores it at 4 bits and can hand it out undecoded, so
+    /// that the GPU can keep it at 4 bits. `None` otherwise (the default):
+    /// the caller then reads [`rows`](Self::rows).
+    ///
+    /// # Errors
+    /// Returns a [`Qwen4Error`] when the tensor is missing or has fewer rows.
+    fn q4_rows(
+        &self,
+        name: &str,
+        first: usize,
+        count: usize,
+    ) -> Result<Option<Q4Rows>, Qwen4Error> {
+        let _ = (name, first, count);
+        Ok(None)
+    }
 
     /// The routed expert `expert` of layer `layer`: the gate and up matrices
     /// (`[inter, hidden]` each, gate rows first) as one `[2 * inter, hidden]`
@@ -238,6 +255,15 @@ impl Qwen4Source for PackSource {
         let mut gate_up = section(0)?;
         gate_up.extend(section(1)?);
         Ok((gate_up, section(2)?))
+    }
+
+    fn q4_rows(
+        &self,
+        name: &str,
+        first: usize,
+        count: usize,
+    ) -> Result<Option<Q4Rows>, Qwen4Error> {
+        self.pack.read_q4_rows(name, first, count).map_err(err)
     }
 
     fn raw_experts(&self) -> Option<RawExperts> {

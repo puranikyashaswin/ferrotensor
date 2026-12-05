@@ -7,8 +7,8 @@ use super::read_ahead::{Key, ReadAhead};
 use super::source::{Qwen4Source, SourceRows};
 use super::trace::{TokenEvent, Trace};
 use super::{
-    vector, GatedDeltaNet, GatedDeltaNetConfig, GatedDeltaNetWeights, HyperConnection, NgramConfig,
-    NgramPle, NgramPleWeights, Proj, Qwen4Error,
+    vector, GatedDeltaNet, GatedDeltaNetConfig, HyperConnection, NgramConfig, NgramPle,
+    NgramPleWeights, Proj, Qwen4Error,
 };
 use ferrotensor_backend::{
     moe_route, qwen4_rope_table, ComputeEngine, ExpertEncoding, ExpertSlots, MoeBlock,
@@ -422,51 +422,31 @@ impl Qwen4Model {
         for l in 0..config.layers {
             let p = format!("model.layers.{l}");
             let mixer = match config.layer_kinds[l] {
-                Qwen4LayerKind::Linear => {
-                    let w = |n: &str| t(format!("{p}.linear_attn.{n}"));
-                    let (qkv, z, b, a) = (
-                        w("in_proj_qkv.weight")?,
-                        w("in_proj_z.weight")?,
-                        w("in_proj_b.weight")?,
-                        w("in_proj_a.weight")?,
-                    );
-                    let (conv, a_log, dt_bias, norm, out) = (
-                        w("conv1d.weight")?,
-                        w("A_log")?,
-                        w("dt_bias")?,
-                        w("norm.weight")?,
-                        w("out_proj.weight")?,
-                    );
-                    Mixer::Linear(Box::new(GatedDeltaNet::new(
-                        ctx,
-                        GatedDeltaNetConfig {
-                            hidden,
-                            key_heads: config.linear_key_heads,
-                            value_heads: config.linear_value_heads,
-                            key_dim: config.linear_key_dim,
-                            value_dim: config.linear_value_dim,
-                            conv_taps: config.linear_conv_taps,
-                            eps,
-                        },
-                        GatedDeltaNetWeights {
-                            in_proj_qkv: &qkv,
-                            in_proj_z: &z,
-                            in_proj_b: &b,
-                            in_proj_a: &a,
-                            conv1d: &conv,
-                            a_log: &a_log,
-                            dt_bias: &dt_bias,
-                            norm: &norm,
-                            out_proj: &out,
-                        },
-                        f16,
-                    )?))
-                }
+                Qwen4LayerKind::Linear => Mixer::Linear(Box::new(GatedDeltaNet::from_source(
+                    ctx,
+                    GatedDeltaNetConfig {
+                        hidden,
+                        key_heads: config.linear_key_heads,
+                        value_heads: config.linear_value_heads,
+                        key_dim: config.linear_key_dim,
+                        value_dim: config.linear_value_dim,
+                        conv_taps: config.linear_conv_taps,
+                        eps,
+                    },
+                    source.as_ref(),
+                    &format!("{p}.linear_attn"),
+                    f16,
+                )?)),
                 Qwen4LayerKind::Attention => {
                     let (heads, kv, dim) = (config.heads, config.kv_heads, config.head_dim);
                     let proj = |n: &str, dims: (usize, usize)| -> Result<Proj, Qwen4Error> {
-                        let w = t(format!("{p}.self_attn.{n}.weight"))?;
-                        Proj::new(ctx, n, &w, dims, 1.0, f16)
+                        Proj::load(
+                            ctx,
+                            source.as_ref(),
+                            &format!("{p}.self_attn.{n}.weight"),
+                            dims,
+                            f16,
+                        )
                     };
                     let norm = |n: &str| -> Result<UnifiedTensor, Qwen4Error> {
                         let w = t(format!("{p}.self_attn.{n}.weight"))?;
@@ -544,9 +524,8 @@ impl Qwen4Model {
         let mut first = 0;
         while first < config.vocab {
             let count = chunk.min(config.vocab - first);
-            let rows = source.rows(head_name, first, count)?;
             head.push((
-                Proj::new(ctx, "lm_head", &rows, (count, hidden), 1.0, f16)?,
+                Proj::load_rows(ctx, source.as_ref(), head_name, (first, count), hidden, f16)?,
                 count,
             ));
             first += count;

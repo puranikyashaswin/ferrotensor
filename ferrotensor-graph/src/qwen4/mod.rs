@@ -2,6 +2,7 @@
 //! DeltaNet linear-attention layer, hyper-connections and the n-gram
 //! embedding layer. Each layer takes one token and keeps its state on the GPU.
 
+use ferrotensor_backend::q4::Q4Group;
 use ferrotensor_backend::{ComputeEngine, LinearAttnError, UnifiedTensor, WgpuContext};
 
 mod chat;
@@ -53,6 +54,7 @@ impl From<LinearAttnError> for Qwen4Error {
 /// A bias-free linear layer with an `[out, in]` weight, as the checkpoints
 /// store it, run on one row.
 pub(crate) struct Proj {
+    /// f32 or f16 `[out, in]`, or a 4-bit tensor of logical shape `[in, out]`.
     weight: UnifiedTensor,
     out_dim: usize,
     in_dim: usize,
@@ -91,6 +93,50 @@ impl Proj {
         })
     }
 
+    /// Rows `first..first + count` of the matrix `name` of `source`: kept at
+    /// 4 bits on the GPU when the source stores them so (a quarter of the
+    /// f16 bytes, and the matmul decodes in registers), else read as f32 and
+    /// uploaded as [`new`](Self::new) does.
+    pub(crate) fn load_rows(
+        ctx: &WgpuContext,
+        source: &dyn Qwen4Source,
+        name: &str,
+        (first, count): (usize, usize),
+        in_dim: usize,
+        f16: bool,
+    ) -> Result<Self, Qwen4Error> {
+        if let Some(q) = source.q4_rows(name, first, count)? {
+            if q.rows != count || q.cols != in_dim {
+                return Err(Qwen4Error(format!(
+                    "{name}: expected {count} x {in_dim}, the pack holds {} x {}",
+                    q.rows, q.cols
+                )));
+            }
+            let group = Q4Group::new(q.group).map_err(|e| Qwen4Error(format!("{name}: {e}")))?;
+            let weight = UnifiedTensor::from_q4_words(ctx, &q.words, [in_dim, count], group)
+                .map_err(|e| Qwen4Error(format!("{name}: {e}")))?;
+            return Ok(Self {
+                weight,
+                out_dim: count,
+                in_dim,
+            });
+        }
+        let data = source.rows(name, first, count)?;
+        Self::new(ctx, name, &data, (count, in_dim), 1.0, f16)
+    }
+
+    /// The whole matrix `name` of `source` (`out_dim` rows), as
+    /// [`load_rows`](Self::load_rows).
+    pub(crate) fn load(
+        ctx: &WgpuContext,
+        source: &dyn Qwen4Source,
+        name: &str,
+        (out_dim, in_dim): (usize, usize),
+        f16: bool,
+    ) -> Result<Self, Qwen4Error> {
+        Self::load_rows(ctx, source, name, (0, out_dim), in_dim, f16)
+    }
+
     /// `x[1, in] @ W^T` as a new `[1, out]` tensor.
     pub(crate) fn forward(
         &self,
@@ -100,7 +146,9 @@ impl Proj {
     ) -> UnifiedTensor {
         let out = UnifiedTensor::empty(ctx, &[1, self.out_dim]);
         debug_assert_eq!(x.shape.iter().product::<usize>(), self.in_dim);
-        if self.weight.dtype == ferrotensor_backend::DType::FP16 {
+        if self.weight.dtype == ferrotensor_backend::DType::Q4 {
+            engine.matmul_q4b(ctx, x, &self.weight, &out);
+        } else if self.weight.dtype == ferrotensor_backend::DType::FP16 {
             engine.matmul_bt_f16b(ctx, x, &self.weight, &out);
         } else {
             engine.matmul_bt(ctx, x, &self.weight, &out);

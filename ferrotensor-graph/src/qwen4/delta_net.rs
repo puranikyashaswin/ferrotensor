@@ -1,6 +1,6 @@
 //! The Gated DeltaNet layer of Qwen4, one token at a time.
 
-use super::{expect_len, vector, Proj, Qwen4Error};
+use super::{expect_len, vector, Proj, Qwen4Error, Qwen4Source};
 use ferrotensor_backend::{ComputeEngine, DeltaDims, GateAct, UnifiedTensor, WgpuContext};
 
 /// The sizes of a Gated DeltaNet layer.
@@ -51,6 +51,15 @@ pub struct GatedDeltaNetWeights<'a> {
     pub out_proj: &'a [f32],
 }
 
+/// The five projections of a layer, on the GPU.
+struct DeltaProjs {
+    qkv: Proj,
+    z: Proj,
+    b: Proj,
+    a: Proj,
+    out: Proj,
+}
+
 /// A Gated DeltaNet layer with its state: the last `conv_taps - 1` inputs of
 /// the convolution and, per value head, a `[key_dim, value_dim]` f32 matrix.
 pub struct GatedDeltaNet {
@@ -82,8 +91,75 @@ impl GatedDeltaNet {
         weights: GatedDeltaNetWeights<'_>,
         f16: bool,
     ) -> Result<Self, Qwen4Error> {
+        let GatedDeltaNetConfig { hidden, .. } = config;
+        let channels = config.conv_channels();
+        let value_total = config.value_heads * config.value_dim;
+        let proj = |what, data, dims| Proj::new(ctx, what, data, dims, 1.0, f16);
+        let projs = DeltaProjs {
+            qkv: proj("in_proj_qkv", weights.in_proj_qkv, (channels, hidden))?,
+            z: proj("in_proj_z", weights.in_proj_z, (value_total, hidden))?,
+            b: proj("in_proj_b", weights.in_proj_b, (config.value_heads, hidden))?,
+            a: proj("in_proj_a", weights.in_proj_a, (config.value_heads, hidden))?,
+            out: proj("out_proj", weights.out_proj, (hidden, value_total))?,
+        };
+        Self::assemble(ctx, config, weights, projs)
+    }
+
+    /// As [`new`](Self::new) for the layer whose tensors are
+    /// `{prefix}.in_proj_qkv.weight` and so on in `source`: a projection that
+    /// the source stores at 4 bits stays at 4 bits on the GPU.
+    ///
+    /// # Errors
+    /// As [`new`](Self::new), or when the source cannot read a tensor.
+    pub(crate) fn from_source(
+        ctx: &WgpuContext,
+        config: GatedDeltaNetConfig,
+        source: &dyn Qwen4Source,
+        prefix: &str,
+        f16: bool,
+    ) -> Result<Self, Qwen4Error> {
+        let GatedDeltaNetConfig { hidden, .. } = config;
+        let channels = config.conv_channels();
+        let value_total = config.value_heads * config.value_dim;
+        let name = |n: &str| format!("{prefix}.{n}");
+        let load = |n: &str, dims| Proj::load(ctx, source, &name(n), dims, f16);
+        let projs = DeltaProjs {
+            qkv: load("in_proj_qkv.weight", (channels, hidden))?,
+            z: load("in_proj_z.weight", (value_total, hidden))?,
+            b: load("in_proj_b.weight", (config.value_heads, hidden))?,
+            a: load("in_proj_a.weight", (config.value_heads, hidden))?,
+            out: load("out_proj.weight", (hidden, value_total))?,
+        };
+        let (conv1d, a_log, dt_bias, norm) = (
+            source.tensor(&name("conv1d.weight"))?,
+            source.tensor(&name("A_log"))?,
+            source.tensor(&name("dt_bias"))?,
+            source.tensor(&name("norm.weight"))?,
+        );
+        let weights = GatedDeltaNetWeights {
+            in_proj_qkv: &[],
+            in_proj_z: &[],
+            in_proj_b: &[],
+            in_proj_a: &[],
+            conv1d: &conv1d,
+            a_log: &a_log,
+            dt_bias: &dt_bias,
+            norm: &norm,
+            out_proj: &[],
+        };
+        Self::assemble(ctx, config, weights, projs)
+    }
+
+    /// Checks the sizes and the small weights, and builds the layer around
+    /// projections that are already on the GPU. The projection fields of
+    /// `weights` are not read.
+    fn assemble(
+        ctx: &WgpuContext,
+        config: GatedDeltaNetConfig,
+        weights: GatedDeltaNetWeights<'_>,
+        projs: DeltaProjs,
+    ) -> Result<Self, Qwen4Error> {
         let GatedDeltaNetConfig {
-            hidden,
             key_heads,
             value_heads,
             key_dim,
@@ -98,19 +174,17 @@ impl GatedDeltaNet {
             )));
         }
         let channels = config.conv_channels();
-        let value_total = value_heads * value_dim;
         expect_len("conv1d", weights.conv1d, channels * conv_taps)?;
         expect_len("A_log", weights.a_log, value_heads)?;
         expect_len("dt_bias", weights.dt_bias, value_heads)?;
         expect_len("norm", weights.norm, value_dim)?;
-        let proj = |what, data, dims| Proj::new(ctx, what, data, dims, 1.0, f16);
         Ok(Self {
             config,
-            in_qkv: proj("in_proj_qkv", weights.in_proj_qkv, (channels, hidden))?,
-            in_z: proj("in_proj_z", weights.in_proj_z, (value_total, hidden))?,
-            in_b: proj("in_proj_b", weights.in_proj_b, (value_heads, hidden))?,
-            in_a: proj("in_proj_a", weights.in_proj_a, (value_heads, hidden))?,
-            out_proj: proj("out_proj", weights.out_proj, (hidden, value_total))?,
+            in_qkv: projs.qkv,
+            in_z: projs.z,
+            in_b: projs.b,
+            in_a: projs.a,
+            out_proj: projs.out,
             conv_weight: UnifiedTensor::new(ctx, weights.conv1d, &[channels, conv_taps]),
             a_log: vector(ctx, weights.a_log),
             dt_bias: vector(ctx, weights.dt_bias),
