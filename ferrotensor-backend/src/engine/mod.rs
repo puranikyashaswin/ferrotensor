@@ -25,6 +25,7 @@ mod linear_attn;
 mod lora_group;
 mod matmul;
 mod matmul_fused;
+mod matvec_q4_fast;
 mod misc;
 mod moe;
 mod multirow;
@@ -46,6 +47,8 @@ pub use linear_attn::{DeltaDims, GateAct, LinearAttnError};
 pub use lora_group::{LoraGrad, LoraMirror, LoraProj, LORA_GROUP_MAX, LORA_GROUP_MAX_RANK};
 pub use matmul::{Epilogue, MatmulPath};
 pub use matmul_fused::{FusedA, FusedOut, FusedSpec};
+#[doc(hidden)]
+pub use matvec_q4_fast::Q4FastConfig;
 pub use moe::{moe_route, ExpertEncoding, ExpertSlots, MoeBlock, MoeRouting, ResolveSlots};
 pub use norm::LayerNormError;
 pub use qwen4_attention::{
@@ -472,6 +475,8 @@ pub struct ComputeEngine {
     small_m_skips: bool,
     /// The decode matvec kernels, compiled the first time a variant runs.
     decode_matvec: decode_matvec::DecodeMatvec,
+    /// The 4-bit matvec kernels for groups of 64, compiled the first time a variant runs.
+    q4_fast: matvec_q4_fast::Q4Fast,
     /// The wide decode matvec kernels, compiled the first time a variant runs;
     /// `None` inside is a variant this device refused.
     decode_wide: decode_matvec_wide::DecodeWide,
@@ -655,6 +660,7 @@ impl ComputeEngine {
             // 6 ms a call (3 December 2026).
             small_m_skips: ctx.adapter.get_info().backend == wgpu::Backend::Metal,
             decode_matvec: decode_matvec::DecodeMatvec::new(ctx),
+            q4_fast: matvec_q4_fast::Q4Fast::new(),
             decode_wide: decode_matvec_wide::DecodeWide::default(),
             decode_mode: decode_matvec_wide::DecodeMode::from_env(),
             decode_metal: ctx.adapter.get_info().backend == wgpu::Backend::Metal,

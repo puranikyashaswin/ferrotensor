@@ -58,7 +58,8 @@ pub use engine::{
 };
 #[doc(hidden)]
 pub use engine::{
-    CoopConfig, CoopTile, MatmulPath, SkinnyTile, SmallMLaunch, SmallMTile, FLASH_COOP_ENV,
+    CoopConfig, CoopTile, MatmulPath, Q4FastConfig, SkinnyTile, SmallMLaunch, SmallMTile,
+    FLASH_COOP_ENV,
 };
 pub use kernel_timing::{KernelTime, KernelTimes, KernelTiming, KernelTimingMode};
 pub use memory::{MemoryCategory, MemorySnapshot, MemoryTracker};

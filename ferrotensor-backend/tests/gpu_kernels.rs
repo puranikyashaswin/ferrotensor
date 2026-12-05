@@ -414,6 +414,86 @@ fn q4_weights_take_four_and_a_half_bits_each() {
 
 #[test]
 #[ignore = "needs a GPU; run with --ignored --test-threads=1"]
+fn fast_q4_matvec_matches_the_f64_reference_of_the_decoded_weights() {
+    // Every variant of the fast 4-bit matvec against an f64 product with the
+    // host-decoded weights. The shapes cover one group per column (64, 3), a K
+    // that is not a whole step of the widest variant (1088, 2112), an N that
+    // is not a multiple of the columns of a workgroup, and the model's
+    // projections.
+    let (_lock, g) = gpu();
+    let subgroup_options: &[bool] = if g.engine.q4_fast_subgroups(&g.ctx) {
+        &[false, true]
+    } else {
+        &[false]
+    };
+    let mut worst = 0f64;
+    for (seed, &(k, n)) in [
+        (64, 3),
+        (128, 33),
+        (1088, 37),
+        (2112, 130),
+        (2048, 512),
+        (512, 2048),
+        (8192, 100),
+        (2048, 8192),
+    ]
+    .iter()
+    .enumerate()
+    {
+        let x = rand_vec(k, 800 + seed as u64);
+        let w: Vec<f32> = rand_vec(k * n, 900 + seed as u64)
+            .iter()
+            .map(|v| v * 0.1 + 0.03)
+            .collect();
+        let words = q4::quantize(&w, k, n, Q4Group::DEFAULT).unwrap();
+        let w_dq = q4::dequantize(&words, k, n, Q4Group::DEFAULT);
+        let w_q = UnifiedTensor::from_q4_words(&g.ctx, &words, [k, n], Q4Group::DEFAULT).unwrap();
+        let xt = upload(&x, &[1, k]);
+        let want: Vec<f64> = (0..n)
+            .map(|c| {
+                (0..k)
+                    .map(|i| f64::from(x[i]) * f64::from(w_dq[i * n + c]))
+                    .sum()
+            })
+            .collect();
+        for &subgroup in subgroup_options {
+            for (rows, simdgroups, blocks) in [
+                (4, 2, 1),
+                (4, 2, 2),
+                (8, 2, 1),
+                (2, 4, 1),
+                (1, 1, 1),
+                (4, 4, 4),
+            ] {
+                let config = ferrotensor_backend::Q4FastConfig {
+                    rows,
+                    simdgroups,
+                    blocks,
+                    subgroup,
+                };
+                let y = zeros(&[1, n]);
+                g.engine
+                    .matvec_q4_fast_with(&g.ctx, config, (k as u32, n as u32), [&xt, &w_q, &y]);
+                let got = read(&y);
+                for (c, (&gv, &wv)) in got.iter().zip(&want).enumerate() {
+                    let err = (f64::from(gv) - wv).abs();
+                    worst = worst.max(err);
+                    assert!(
+                        err <= 1e-4 + 1e-4 * wv.abs(),
+                        "{config:?} {k}x{n} column {c}: got {gv}, want {wv}"
+                    );
+                }
+            }
+        }
+    }
+    let _ = writeln!(
+        std::io::stderr(),
+        "fast q4 matvec vs f64 reference of the decoded weights: max |diff| {worst:.3e} (tolerance 1e-4 + 1e-4 |want|)"
+    );
+}
+
+#[test]
+#[ignore = "needs a GPU; run with --ignored --test-threads=1"]
 fn q4_upload_rejects_non_finite_weights() {
     let (_lock, g) = gpu();
     let live = g.ctx.memory().live_bytes();

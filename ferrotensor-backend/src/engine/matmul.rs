@@ -833,6 +833,11 @@ impl ComputeEngine {
         [a, b, out]: [&UnifiedTensor; 3],
         ep: Epilogue,
     ) {
+        if self.q4_fast_routes(ctx, b, k) && ep == Epilogue::STORE {
+            let config = self.q4_fast_config(ctx, n);
+            self.matvec_q4_fast_with(ctx, config, (k, n), [a, b, out]);
+            return;
+        }
         let (kernel, columns_per_group, log2_group) = match b.dtype {
             DType::FP32 => (&self.matvec, 32, 0),
             DType::FP16 => (&self.matvec_h, 32, 0),
