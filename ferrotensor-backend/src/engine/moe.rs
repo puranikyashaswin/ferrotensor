@@ -576,6 +576,42 @@ impl ComputeEngine {
         self.moe_experts(ctx, shared, x, token, &[0], &gate, out, true)
     }
 
+    /// Queues the router matmul of `x` (f32 `[n, hidden]`) and returns the
+    /// logits `[n, experts]` as a tensor, without waiting for the GPU: read
+    /// them with `to_vec` when they are needed. [`moe_route`] turns one row
+    /// into picks, as [`moe_block_forward`](Self::moe_block_forward) does, so
+    /// the router of another layer can be applied to a stream early.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for a router that is not f16 or f32 `[experts,
+    /// hidden]`, or an `x` that is not f32 with a multiple of `hidden` values.
+    pub fn moe_router_logits(
+        &self,
+        ctx: &WgpuContext,
+        router: &UnifiedTensor,
+        x: &UnifiedTensor,
+    ) -> Result<UnifiedTensor, String> {
+        let &[experts, h] = &router.shape[..] else {
+            return Err(format!(
+                "the router must be [experts, hidden], not {:?}",
+                router.shape
+            ));
+        };
+        let total = x.shape.iter().product::<usize>();
+        if x.dtype != DType::FP32 || h == 0 || total % h != 0 {
+            return Err(format!("x must be f32 [n, {h}], not {:?}", x.shape));
+        }
+        let x2 = x.reshaped(&[total / h, h]);
+        let logits = UnifiedTensor::empty(ctx, &[total / h, experts]);
+        match router.dtype {
+            DType::FP16 => self.matmul_bt_f16b(ctx, &x2, router, &logits),
+            DType::FP32 => self.matmul_bt(ctx, &x2, router, &logits),
+            other => return Err(format!("the router cannot be {other:?}")),
+        }
+        Ok(logits)
+    }
+
     /// The whole block for `n` tokens: `x` and `out` are f32 `[n, hidden]`.
     /// Each token is routed (router logits on the device, the softmax and
     /// top-k on the host), its experts are mapped to slots by `resolve`, and
@@ -626,13 +662,9 @@ impl ComputeEngine {
             return Err(format!("x must be f32 [n, {h}], not {:?}", x.shape));
         }
         let x2 = x.reshaped(&[n, h]);
-        let logits = UnifiedTensor::empty(ctx, &[n, experts]);
-        match block.router.dtype {
-            DType::FP16 => self.matmul_bt_f16b(ctx, &x2, block.router, &logits),
-            DType::FP32 => self.matmul_bt(ctx, &x2, block.router, &logits),
-            other => return Err(format!("the router cannot be {other:?}")),
-        }
-        let logits = pollster::block_on(logits.to_vec(ctx)).map_err(|e| e.to_string())?;
+        let logits =
+            pollster::block_on(self.moe_router_logits(ctx, block.router, &x2)?.to_vec(ctx))
+                .map_err(|e| e.to_string())?;
         let mut routings = Vec::with_capacity(n);
         for t in 0..n {
             let routing = moe_route(

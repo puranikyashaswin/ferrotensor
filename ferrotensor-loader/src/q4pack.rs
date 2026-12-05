@@ -23,6 +23,7 @@
 //!
 //! The blob [`INFO_BLOB`] says which of these the file holds.
 
+use crate::nocache::StagingBuf;
 use crate::pack::{read_pack_index, IndexEntry, PackError, PACK_ALIGNMENT};
 use crate::{LoaderError, ModelLoader};
 use ferrotensor_backend::q4::{packed_words, Q4Group};
@@ -302,6 +303,10 @@ struct ExpertTable {
 pub struct Q4Pack {
     path: PathBuf,
     file: File,
+    /// A second handle for staged expert reads, with the page cache off on
+    /// systems that can do that.
+    expert_file: File,
+    uncached: bool,
     mmap: Mmap,
     tensors: HashMap<String, TensorEntry>,
     blobs: HashMap<String, (usize, usize)>,
@@ -334,6 +339,27 @@ fn read_exact_at(file: &File, buf: &mut [u8], offset: u64) -> std::io::Result<()
             done += n;
         }
         Ok(())
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = (file, buf, offset);
+        Err(std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            "positional reads are not implemented on this platform",
+        ))
+    }
+}
+
+/// One positional read into `buf`, without moving a file cursor; returns the
+/// bytes read.
+fn read_at(file: &File, buf: &mut [u8], offset: u64) -> std::io::Result<usize> {
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::FileExt::read_at(file, buf, offset)
+    }
+    #[cfg(windows)]
+    {
+        std::os::windows::fs::FileExt::seek_read(file, buf, offset)
     }
     #[cfg(not(any(unix, windows)))]
     {
@@ -412,11 +438,15 @@ impl Q4Pack {
         let mmap = ModelLoader::load_safetensors(path)?;
         let index = read_pack_index(&mmap).map_err(|e| bad(format!("{}: {e}", path.display())))?;
         let file = crate::open_regular_file(path, None)?;
+        let expert_file = crate::open_regular_file(path, None)?;
+        let uncached = crate::nocache::disable_cache(&expert_file).map_err(LoaderError::Io)?;
         let (tensors, blobs, experts, info) =
             classify(&index.entries, &mmap).map_err(|e| bad(format!("{}: {e}", path.display())))?;
         Ok(Self {
             path: path.to_path_buf(),
             file,
+            expert_file,
+            uncached,
             mmap,
             tensors,
             blobs,
@@ -617,6 +647,66 @@ impl Q4Pack {
     /// Offset in the file of an expert entry.
     pub fn expert_offset(&self, layer: usize, expert: usize) -> Option<u64> {
         self.experts.offsets.get(layer)?.get(expert).copied()
+    }
+
+    /// Whether [`read_expert_staged`](Self::read_expert_staged) bypasses the
+    /// page cache (macOS only).
+    pub fn staged_reads_are_uncached(&self) -> bool {
+        self.uncached
+    }
+
+    /// A buffer for [`read_expert_staged`](Self::read_expert_staged).
+    pub fn staging_buffer(&self) -> StagingBuf {
+        StagingBuf::new(self.experts.geometry.entry_bytes)
+    }
+
+    /// Reads the entry of an expert into `staging` with one `pread` of a
+    /// length rounded up to 16 KiB into the aligned buffer, on a handle that
+    /// skips the page cache where the system allows it. Safe to call from
+    /// several threads.
+    ///
+    /// # Errors
+    ///
+    /// [`LoaderError::Pack`] for an expert the pack does not have or a buffer
+    /// made for another entry size, or an I/O error.
+    pub fn read_expert_staged(
+        &self,
+        layer: usize,
+        expert: usize,
+        staging: &mut StagingBuf,
+    ) -> Result<(), LoaderError> {
+        let offset = self
+            .expert_offset(layer, expert)
+            .ok_or_else(|| bad(format!("the pack has no expert {expert} in layer {layer}")))?;
+        let entry = self.experts.geometry.entry_bytes;
+        if staging.entry_bytes() != entry {
+            return Err(bad(format!(
+                "an expert entry is {entry} bytes, the staging buffer holds {}",
+                staging.entry_bytes()
+            )));
+        }
+        let io = |e: std::io::Error| {
+            LoaderError::Io(std::io::Error::new(
+                e.kind(),
+                format!(
+                    "{}: expert {expert} of layer {layer}: {e}",
+                    self.path.display()
+                ),
+            ))
+        };
+        // The rounded length can pass the end of the file for the last
+        // entry: read what is there and ask for the entry's own bytes only.
+        let region = staging.region_mut();
+        let mut done = 0usize;
+        while done < entry {
+            let n = read_at(&self.expert_file, &mut region[done..], offset + done as u64)
+                .map_err(io)?;
+            if n == 0 {
+                return Err(io(std::io::ErrorKind::UnexpectedEof.into()));
+            }
+            done += n;
+        }
+        Ok(())
     }
 
     /// Reads the entry of an expert into `buf` with one `pread`.

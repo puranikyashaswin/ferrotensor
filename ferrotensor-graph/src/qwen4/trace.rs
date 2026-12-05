@@ -98,7 +98,8 @@ pub struct TokenEvent<'a> {
     pub ssd_max_ns: u32,
     /// Wall time of the whole step, in nanoseconds.
     pub wall_ns: u64,
-    /// Time inside the reads, in nanoseconds.
+    /// Time the step waited for the reads, in nanoseconds (the time inside
+    /// each read when they run one at a time).
     pub ssd_ns: u64,
     /// Time the host waited for the GPU, in nanoseconds.
     pub gpu_wait_ns: u64,
@@ -337,11 +338,18 @@ pub struct Totals {
     pub hits: u64,
     /// Expert picks that loaded their expert.
     pub misses: u64,
+    /// Tokens that recorded prefetch counts.
+    pub prefetch_tokens: u64,
+    /// Experts read ahead of the layer that needed them.
+    pub prefetch_issued: u64,
+    /// Those the layer then took.
+    pub prefetch_used: u64,
     /// Reads from the source.
     pub ssd_reads: u64,
     /// Bytes read.
     pub ssd_bytes: u64,
-    /// Time inside the reads, in nanoseconds.
+    /// Time the step waited for the reads, in nanoseconds (the time inside
+    /// each read when they run one at a time).
     pub ssd_ns: u64,
     /// Longest single read, in nanoseconds.
     pub ssd_max_ns: u32,
@@ -620,6 +628,11 @@ impl Trace {
             t.tokens += 1;
             t.hits += u64::from(event.hits);
             t.misses += u64::from(event.misses);
+            if let Some((issued, used)) = event.prefetch {
+                t.prefetch_tokens += 1;
+                t.prefetch_issued += u64::from(issued);
+                t.prefetch_used += u64::from(used);
+            }
             t.ssd_reads += u64::from(event.ssd_reads);
             t.ssd_bytes += event.ssd_bytes;
             t.ssd_ns += event.ssd_ns;

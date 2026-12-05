@@ -5,6 +5,7 @@
 
 use super::ngram::NgramRows;
 use super::Qwen4Error;
+use ferrotensor_loader::nocache::StagingBuf;
 use ferrotensor_loader::q4pack::{Encoding, Q4Pack};
 use ferrotensor_loader::WeightsContext;
 use std::path::Path;
@@ -61,6 +62,21 @@ pub trait Qwen4Source: Send + Sync {
     fn expert_raw(&self, layer: usize, expert: usize, buf: &mut [u8]) -> Result<(), Qwen4Error> {
         let _ = (layer, expert, buf);
         Err(err("this source has no raw 4-bit experts"))
+    }
+
+    /// [`expert_raw`](Self::expert_raw) into a staging buffer made for
+    /// `entry_bytes`, which several threads may fill at once. A source can
+    /// read around the page cache here; the default reads as `expert_raw`.
+    ///
+    /// # Errors
+    /// As [`expert_raw`](Self::expert_raw).
+    fn expert_raw_staged(
+        &self,
+        layer: usize,
+        expert: usize,
+        staging: &mut StagingBuf,
+    ) -> Result<(), Qwen4Error> {
+        self.expert_raw(layer, expert, staging.entry_mut())
     }
 }
 
@@ -218,6 +234,17 @@ impl Qwen4Source for PackSource {
 
     fn expert_raw(&self, layer: usize, expert: usize, buf: &mut [u8]) -> Result<(), Qwen4Error> {
         self.pack.read_expert(layer, expert, buf).map_err(err)
+    }
+
+    fn expert_raw_staged(
+        &self,
+        layer: usize,
+        expert: usize,
+        staging: &mut StagingBuf,
+    ) -> Result<(), Qwen4Error> {
+        self.pack
+            .read_expert_staged(layer, expert, staging)
+            .map_err(err)
     }
 }
 

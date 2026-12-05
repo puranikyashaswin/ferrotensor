@@ -8,8 +8,8 @@
 
 use ferrotensor_backend::{ComputeEngine, WgpuContext};
 use ferrotensor_graph::qwen4::{
-    read_trace, DirSource, Layout, PackSource, Qwen4Model, Qwen4Options, Qwen4Source, Record,
-    SystemSample, TokenEvent, Trace, TraceConfig,
+    read_trace, DirSource, Layout, PackSource, Qwen4Model, Qwen4Options, Qwen4Source,
+    ReadAheadMode, Record, SystemSample, TokenEvent, Trace, TraceConfig,
 };
 use ferrotensor_loader::qwen4_config::Qwen4Config;
 use std::io::Write;
@@ -152,6 +152,7 @@ fn check_counters(dir: &Path, source: Arc<dyn Qwen4Source>, options: Qwen4Option
         .map(|_| Replay::new(options.expert_slots))
         .collect();
     let (mut hits, mut misses) = (0u64, 0u64);
+    let mut prefetch = (0u64, 0u64);
     for (i, (event, ids)) in tokens.iter().enumerate() {
         assert_eq!(event.pos as usize, i);
         let (mut h, mut m) = (0, 0);
@@ -178,6 +179,16 @@ fn check_counters(dir: &Path, source: Arc<dyn Qwen4Source>, options: Qwen4Option
         assert!(event.ssd_ns <= event.wall_ns);
         assert_eq!(event.ssd_max_ns == 0, m == 0);
         assert_eq!(event.token, fed[i]);
+        match (options.read_ahead, event.prefetch) {
+            (ReadAheadMode::Predict, Some((issued, used))) => {
+                assert!(used <= issued, "token {i}: used {used} of {issued}");
+                assert!(used <= m, "token {i}: used {used} of {m} misses");
+                prefetch.0 += u64::from(issued);
+                prefetch.1 += u64::from(used);
+            }
+            (ReadAheadMode::Predict, None) => panic!("token {i} has no prefetch counters"),
+            (_, p) => assert!(p.is_none(), "token {i}: prefetch without predict"),
+        }
         hits += u64::from(h);
         misses += u64::from(m);
     }
@@ -185,6 +196,14 @@ fn check_counters(dir: &Path, source: Arc<dyn Qwen4Source>, options: Qwen4Option
     assert_eq!((stats.hits, stats.misses), (hits, misses));
     assert_eq!(summary.totals.ssd_bytes, misses * entry);
     assert_eq!(summary.totals.dropped, 0);
+    if options.read_ahead == ReadAheadMode::Predict {
+        assert_eq!(summary.totals.prefetch_tokens, steps as u64);
+        assert_eq!(
+            (summary.totals.prefetch_issued, summary.totals.prefetch_used),
+            prefetch
+        );
+        eprintln!("prefetch: issued {}, used {}", prefetch.0, prefetch.1);
+    }
     eprintln!(
         "trace: {steps} tokens, {hits} hits, {misses} misses, hit rate {:.3}, {:.4} MB read per token, split {:?}",
         summary.hit_rate().unwrap(),
@@ -200,6 +219,7 @@ fn slots3(q4: bool) -> Qwen4Options {
         positions: 64,
         expert_slots: 3,
         q4_experts: q4,
+        ..Qwen4Options::default()
     }
 }
 
@@ -225,6 +245,70 @@ fn trace_counters_of_q4_slots_match_the_replay() {
     let source: Arc<dyn Qwen4Source> = Arc::new(PackSource::open(&pack).expect("pack"));
     let entry = source.raw_experts().expect("raw").entry_bytes as u64;
     check_counters(&dir, source, slots3(true), entry);
+}
+
+fn q4_with(read_ahead: ReadAheadMode, threads: usize) -> Qwen4Options {
+    Qwen4Options {
+        read_ahead,
+        read_threads: threads,
+        ..slots3(true)
+    }
+}
+
+#[test]
+#[ignore = "needs a GPU, QWEN4_TINY_FIXTURE and QWEN4_TINY_PACK"]
+fn trace_counters_with_read_ahead_match_the_replay() {
+    let (Some(dir), Some(pack)) = (fixture("QWEN4_TINY_FIXTURE"), fixture("QWEN4_TINY_PACK"))
+    else {
+        return;
+    };
+    for (mode, threads) in [
+        (ReadAheadMode::Layer, 1),
+        (ReadAheadMode::Layer, 4),
+        (ReadAheadMode::Predict, 4),
+    ] {
+        let source: Arc<dyn Qwen4Source> = Arc::new(PackSource::open(&pack).expect("pack"));
+        let entry = source.raw_experts().expect("raw").entry_bytes as u64;
+        check_counters(&dir, source, q4_with(mode, threads), entry);
+    }
+}
+
+/// Read-ahead moves bytes earlier and never changes which experts run, so
+/// the logits of every step are bit for bit those of the serial reads.
+#[test]
+#[ignore = "needs a GPU, QWEN4_TINY_FIXTURE and QWEN4_TINY_PACK"]
+fn logits_with_read_ahead_equal_the_serial_reads() {
+    let (Some(dir), Some(pack)) = (fixture("QWEN4_TINY_FIXTURE"), fixture("QWEN4_TINY_PACK"))
+    else {
+        return;
+    };
+    let cfg = config(&dir);
+    let ctx = pollster::block_on(WgpuContext::new());
+    let engine = ComputeEngine::new(&ctx);
+    let run = |options: Qwen4Options| -> Vec<Vec<f32>> {
+        let source: Arc<dyn Qwen4Source> = Arc::new(PackSource::open(&pack).expect("pack"));
+        let mut model = Qwen4Model::build(&ctx, cfg.clone(), source, options).expect("build");
+        let mut token = 1u32;
+        let mut all = Vec::new();
+        for _ in 0..24 {
+            let logits = model.step(&ctx, &engine, token).expect("step");
+            token = argmax(&logits);
+            all.push(logits);
+        }
+        all
+    };
+    let serial = run(q4_with(ReadAheadMode::Off, 4));
+    for (mode, threads) in [
+        (ReadAheadMode::Layer, 1),
+        (ReadAheadMode::Layer, 4),
+        (ReadAheadMode::Predict, 4),
+    ] {
+        let got = run(q4_with(mode, threads));
+        for (i, (a, b)) in serial.iter().zip(&got).enumerate() {
+            let same = a.iter().zip(b).all(|(x, y)| x.to_bits() == y.to_bits());
+            assert!(same, "{mode:?} x{threads}: logits of step {i} differ");
+        }
+    }
 }
 
 /// The cost of the always-on trace: 20 tokens with the trace off and on,

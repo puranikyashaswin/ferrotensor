@@ -266,6 +266,14 @@ enum Command {
     Benchmark,
 }
 
+/// The values of `generate --read-ahead`.
+#[derive(Copy, Clone, Debug, PartialEq, Eq, ValueEnum)]
+enum ReadAheadArg {
+    Off,
+    Layer,
+    Predict,
+}
+
 #[derive(Copy, Clone, Debug, PartialEq, Eq, ValueEnum)]
 enum Task {
     /// Instruction tuning: JSON/JSONL `{prompt, response[, system]}`; loss
@@ -697,6 +705,18 @@ struct GenerateArgs {
     /// machine that is short of it refuses the run (exit code 2).
     #[arg(long, value_name = "N")]
     expert_slots: Option<usize>,
+    /// Qwen4 mixture-of-experts models from a 4-bit pack only: how the
+    /// experts that miss a slot are read. `off` reads them one at a time;
+    /// `layer` reads all misses of a layer at once on reader threads, around
+    /// the page cache on macOS; `predict` also guesses the next layer's
+    /// experts from this layer's input and reads them while this layer
+    /// computes. Routing stays exact in all three.
+    #[arg(long, value_enum, default_value = "off", value_name = "MODE")]
+    read_ahead: ReadAheadArg,
+    /// Reader threads of --read-ahead layer and predict (4 gave the most
+    /// SSD throughput on an M2 Air; 8 added latency).
+    #[arg(long, default_value_t = 4, value_name = "N")]
+    read_threads: usize,
     /// Print the GPU work of the prefill and of a mean decode step, with the
     /// GPU time of each kernel when the adapter has timestamp queries; with
     /// --json also under `profile`.
@@ -1759,6 +1779,9 @@ struct EvalSummary {
 async fn generate(args: GenerateArgs) -> Result<()> {
     if let Some(input) = qwen4_run::detect(&args.model.model) {
         return qwen4_run::generate(args, input).await;
+    }
+    if args.read_ahead != ReadAheadArg::Off {
+        return Err(unmet("--read-ahead is for qwen4_moe models only"));
     }
     if args.trace.is_some() || args.dump_layers.is_some() {
         return Err(unmet(

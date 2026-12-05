@@ -189,3 +189,50 @@ fn dump_layers_writes_one_file_per_layer_of_the_right_size() {
     assert!(!logits.is_empty() && logits.len().is_multiple_of(4));
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+fn pack() -> Option<String> {
+    std::env::var("QWEN4_TINY_PACK").ok()
+}
+
+#[test]
+#[ignore = "needs a GPU and QWEN4_TINY_PACK"]
+fn read_ahead_gives_the_same_tokens_and_reports_the_prefetch() {
+    let Some(pack) = pack() else { return };
+    let base = ["--raw", "--expert-slots", "3"];
+    let off = stdout_json(&generate(&pack, "8", &base));
+    let want = off["token_ids"].clone();
+    assert!(off["trace"]["prefetch"].is_null());
+    for mode in ["layer", "predict"] {
+        let json = stdout_json(&generate(
+            &pack,
+            "8",
+            &[
+                base.as_slice(),
+                &["--read-ahead", mode, "--read-threads", "4"],
+            ]
+            .concat(),
+        ));
+        assert_eq!(json["token_ids"], want, "{mode}");
+        assert_eq!(json["expert_misses"], off["expert_misses"], "{mode}");
+        let prefetch = &json["trace"]["prefetch"];
+        if mode == "predict" {
+            let issued = prefetch["issued"].as_u64().expect("issued");
+            let used = prefetch["used"].as_u64().expect("used");
+            assert!(used <= issued && issued > 0, "{issued} {used}");
+        } else {
+            assert!(prefetch.is_null());
+        }
+    }
+}
+
+#[test]
+#[ignore = "needs QWEN4_TINY_MODEL"]
+fn read_ahead_without_a_pack_exits_with_2() {
+    let Some(model) = model() else { return };
+    let out = generate(
+        &model,
+        "3",
+        &["--raw", "--expert-slots", "3", "--read-ahead", "layer"],
+    );
+    assert_eq!(out.status.code(), Some(2));
+}

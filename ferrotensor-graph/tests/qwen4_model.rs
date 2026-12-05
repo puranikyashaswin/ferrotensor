@@ -200,6 +200,7 @@ fn exact() -> Qwen4Options {
         positions: 64,
         expert_slots: 0,
         q4_experts: false,
+        ..Qwen4Options::default()
     }
 }
 

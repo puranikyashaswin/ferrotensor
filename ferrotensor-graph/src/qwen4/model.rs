@@ -3,6 +3,7 @@
 //! attention, n-gram layer, MoE block), the final mixer and the head. One
 //! token goes through [`Qwen4Model::step`]; a prompt is a loop of steps.
 
+use super::read_ahead::{Key, ReadAhead};
 use super::source::{Qwen4Source, SourceRows};
 use super::trace::{TokenEvent, Trace};
 use super::{
@@ -10,8 +11,8 @@ use super::{
     NgramPle, NgramPleWeights, Proj, Qwen4Error,
 };
 use ferrotensor_backend::{
-    qwen4_rope_table, ComputeEngine, ExpertEncoding, ExpertSlots, MoeBlock, Qwen4AttnArgs,
-    Qwen4AttnShape, UnifiedTensor, WgpuContext,
+    moe_route, qwen4_rope_table, ComputeEngine, ExpertEncoding, ExpertSlots, MoeBlock,
+    Qwen4AttnArgs, Qwen4AttnShape, UnifiedTensor, WgpuContext,
 };
 use ferrotensor_loader::qwen4_config::{Qwen4Config, Qwen4LayerKind};
 use std::collections::HashMap;
@@ -21,6 +22,23 @@ use std::time::Instant;
 /// Rows of the head that one matrix covers at most, in bytes of f16 weights,
 /// so that no matrix passes one storage binding.
 const HEAD_CHUNK_BYTES: usize = 256 << 20;
+
+/// How the reads of missed experts run.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ReadAheadMode {
+    /// One read at a time on the step's thread, through the page cache.
+    #[default]
+    Off,
+    /// When a layer's picks are known, all of its misses are read at once by
+    /// a pool of reader threads (around the page cache where the system
+    /// allows it) and written to the slots as they land.
+    Layer,
+    /// As `Layer`, and the router of the next layer is also applied to the
+    /// input of this layer's expert block: the experts it picks that are not
+    /// in a slot are read while this layer computes. The router of the next
+    /// layer still decides what runs; a wrong guess costs only the bytes.
+    Predict,
+}
 
 /// How the model is placed on the GPU.
 #[derive(Clone, Copy, Debug)]
@@ -38,6 +56,12 @@ pub struct Qwen4Options {
     /// false, or a source without raw experts, a miss is decoded on the host
     /// and the slot holds f16.
     pub q4_experts: bool,
+    /// How misses are read. Anything but `Off` needs a 4-bit pack with
+    /// `q4_experts` and a pool of `expert_slots`.
+    pub read_ahead: ReadAheadMode,
+    /// Reader threads of the read-ahead modes. The SSD of an M2 Air gives
+    /// about 3.2 GB/s with 4; 8 only add latency.
+    pub read_threads: usize,
 }
 
 impl Default for Qwen4Options {
@@ -47,6 +71,8 @@ impl Default for Qwen4Options {
             positions: Qwen4Config::QSA_BUDGET_TOKENS,
             expert_slots: 0,
             q4_experts: true,
+            read_ahead: ReadAheadMode::Off,
+            read_threads: 4,
         }
     }
 }
@@ -114,6 +140,79 @@ struct StepTally {
     bytes: u64,
     read_ns: u64,
     read_max_ns: u32,
+    /// Experts read ahead of the layer that needs them, and the ones that
+    /// layer then used.
+    prefetch_issued: u32,
+    prefetch_used: u32,
+}
+
+/// The router of the next layer and its slot table, for the guess of the
+/// experts that layer will need.
+struct Guess<'a> {
+    /// Router logits of the next layer on this layer's expert-block input.
+    logits: &'a UnifiedTensor,
+    table: &'a SlotTable,
+    layer: usize,
+    top_k: usize,
+    norm_topk_prob: bool,
+}
+
+/// Reads the experts of `loads` (slot, expert) of `layer` with the reader
+/// pool, all at once, and writes each to its slot as it lands. With a
+/// `guess`, the next layer's likely misses are queued behind them.
+fn fetch_experts(
+    ctx: &WgpuContext,
+    pool: &ReadAhead,
+    slots: &ExpertSlots,
+    layer: usize,
+    loads: &[(usize, u32)],
+    guess: Option<Guess<'_>>,
+    tally: &mut StepTally,
+) -> Result<(), Qwen4Error> {
+    let mut remaining: Vec<Key> = Vec::with_capacity(loads.len());
+    let mut slot_of: HashMap<Key, usize> = HashMap::with_capacity(loads.len());
+    for &(slot, expert) in loads {
+        let key = (layer, expert);
+        // A read that is there already was queued by the guess of the layer
+        // before.
+        if !pool.issue(key) {
+            tally.prefetch_used += 1;
+        }
+        remaining.push(key);
+        slot_of.insert(key, slot);
+    }
+    if let Some(guess) = guess {
+        let logits =
+            pollster::block_on(guess.logits.to_vec(ctx)).map_err(|e| Qwen4Error(e.to_string()))?;
+        let routing = moe_route(&logits, guess.top_k, guess.norm_topk_prob).map_err(Qwen4Error)?;
+        for expert in routing.experts {
+            if !guess.table.slot_of.contains_key(&expert) && pool.issue((guess.layer, expert)) {
+                tally.prefetch_issued += 1;
+            }
+        }
+    }
+    while !remaining.is_empty() {
+        let waited = Instant::now();
+        let landed = pool.wait_any(&remaining)?;
+        tally.read_ns += elapsed_ns(waited);
+        remaining.retain(|k| *k != landed.key);
+        let entry = landed.result.map_err(Qwen4Error)?;
+        let slot = slot_of.get(&landed.key).copied().ok_or_else(|| {
+            Qwen4Error("an expert landed that no slot was waiting for".to_string())
+        })?;
+        slots
+            .write_slot_bytes(ctx, slot, entry.entry())
+            .map_err(Qwen4Error)?;
+        tally.reads += 1;
+        tally.bytes += entry.entry_bytes() as u64;
+        tally.read_max_ns = tally
+            .read_max_ns
+            .max(u32::try_from(landed.read_ns).unwrap_or(u32::MAX));
+        pool.recycle(entry);
+    }
+    // What the guess read for this layer and the layer did not take.
+    pool.discard_layer(layer);
+    Ok(())
 }
 
 /// The slot of each expert asked for, and the (slot, expert) pairs to load.
@@ -227,6 +326,9 @@ pub struct Qwen4Model {
     positions: usize,
     pos: usize,
     trace: Option<Arc<Trace>>,
+    read_ahead: Option<ReadAhead>,
+    /// Whether the guess of the next layer's experts runs.
+    predict: bool,
     /// Experts picked in each layer by the token that ran last, `top_k` per
     /// layer, for the trace.
     route: Vec<u16>,
@@ -449,6 +551,17 @@ impl Qwen4Model {
             ));
             first += count;
         }
+        let read_ahead = match (options.read_ahead, source.raw_experts(), expert_encoding) {
+            (ReadAheadMode::Off, ..) => None,
+            (_, Some(raw), ExpertEncoding::Q4 { .. }) if options.expert_slots > 0 => Some(
+                ReadAhead::start(source.clone(), raw.entry_bytes, options.read_threads)?,
+            ),
+            _ => {
+                return Err(Qwen4Error(
+                    "read-ahead needs a 4-bit pack with q4 experts and --expert-slots".to_string(),
+                ))
+            }
+        };
         let route = vec![0u16; config.layers * config.top_k];
         Ok(Self {
             config,
@@ -461,6 +574,8 @@ impl Qwen4Model {
             positions: options.positions,
             pos: 0,
             trace: None,
+            read_ahead,
+            predict: options.read_ahead == ReadAheadMode::Predict,
             route,
         })
     }
@@ -693,7 +808,10 @@ impl Qwen4Model {
             head_dim: self.config.head_dim,
             rot_dim: self.config.rot_dim,
         };
-        for (l, layer) in self.layers.iter_mut().enumerate() {
+        for l in 0..self.layers.len() {
+            let (done, ahead) = self.layers.split_at_mut(l + 1);
+            let layer = &mut done[l];
+            let next = ahead.first();
             if let Some(ple) = &mut layer.ple {
                 x = ple.apply(ctx, engine, &x, token)?;
             }
@@ -737,6 +855,17 @@ impl Qwen4Model {
 
             let mixed = layer.mlp_hc.mix(ctx, engine, &x)?;
             let moe_out = UnifiedTensor::empty(ctx, &[1, hidden]);
+            // The router of the next layer on this layer's expert-block
+            // input: queued now, read after the router of this layer has
+            // run, when the GPU has finished it too.
+            let guess_logits = match (&self.read_ahead, next) {
+                (Some(_), Some(next)) if self.predict => Some(
+                    engine
+                        .moe_router_logits(ctx, &next.moe.router, &mixed.block_input)
+                        .map_err(Qwen4Error)?,
+                ),
+                _ => None,
+            };
             {
                 let moe = &mut layer.moe;
                 let block = MoeBlock {
@@ -750,6 +879,8 @@ impl Qwen4Model {
                 let table = &mut moe.table;
                 let slots = &moe.experts;
                 let source = &self.source;
+                let pool = self.read_ahead.as_ref();
+                let norm_topk_prob = self.config.norm_topk_prob;
                 let mut route = trace.map(|_| &mut self.route[l * top_k..(l + 1) * top_k]);
                 let tally = &mut tally;
                 engine
@@ -758,16 +889,37 @@ impl Qwen4Model {
                         let (placed, loads) = table.place(picks).map_err(|e| e.0)?;
                         tally.hits += u32::try_from(table.hits - hits).unwrap_or(u32::MAX);
                         tally.misses += u32::try_from(table.misses - misses).unwrap_or(u32::MAX);
-                        for (slot, expert) in loads {
-                            let cost =
-                                load_expert(ctx, source.as_ref(), slots, l, slot, expert as usize)
-                                    .map_err(|e| e.0)?;
-                            tally.reads += 1;
-                            tally.bytes += cost.bytes;
-                            tally.read_ns += cost.ns;
-                            tally.read_max_ns = tally
-                                .read_max_ns
-                                .max(u32::try_from(cost.ns).unwrap_or(u32::MAX));
+                        if let Some(pool) = pool {
+                            let guess = match (&guess_logits, next) {
+                                (Some(logits), Some(next)) => Some(Guess {
+                                    logits,
+                                    table: &next.moe.table,
+                                    layer: l + 1,
+                                    top_k,
+                                    norm_topk_prob,
+                                }),
+                                _ => None,
+                            };
+                            fetch_experts(ctx, pool, slots, l, &loads, guess, tally)
+                                .map_err(|e| e.0)?;
+                        } else {
+                            for (slot, expert) in loads {
+                                let cost = load_expert(
+                                    ctx,
+                                    source.as_ref(),
+                                    slots,
+                                    l,
+                                    slot,
+                                    expert as usize,
+                                )
+                                .map_err(|e| e.0)?;
+                                tally.reads += 1;
+                                tally.bytes += cost.bytes;
+                                tally.read_ns += cost.ns;
+                                tally.read_max_ns = tally
+                                    .read_max_ns
+                                    .max(u32::try_from(cost.ns).unwrap_or(u32::MAX));
+                            }
                         }
                         if let Some(route) = route.as_deref_mut() {
                             for (id, &pick) in route.iter_mut().zip(picks) {
@@ -795,7 +947,9 @@ impl Qwen4Model {
                 token,
                 hits: tally.hits,
                 misses: tally.misses,
-                prefetch: None,
+                prefetch: self
+                    .predict
+                    .then_some((tally.prefetch_issued, tally.prefetch_used)),
                 draft: None,
                 ssd_reads: tally.reads,
                 ssd_bytes: tally.bytes,

@@ -8,12 +8,13 @@ mod delta_net;
 mod hyper;
 mod model;
 mod ngram;
+mod read_ahead;
 mod source;
 mod trace;
 
 pub use delta_net::{GatedDeltaNet, GatedDeltaNetConfig, GatedDeltaNetWeights};
 pub use hyper::{HyperConnection, HyperMixed};
-pub use model::{ExpertStats, Qwen4Model, Qwen4Options};
+pub use model::{ExpertStats, Qwen4Model, Qwen4Options, ReadAheadMode};
 pub use ngram::{
     ByteSlice, NgramConfig, NgramHasher, NgramPle, NgramPleWeights, NgramRows, ShardedBf16Rows,
     VecRows,

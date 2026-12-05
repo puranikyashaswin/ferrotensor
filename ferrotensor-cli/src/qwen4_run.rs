@@ -6,7 +6,7 @@ use crate::{unmet, GenerateArgs, Result};
 use ferrotensor_backend::{ComputeEngine, WgpuContext};
 use ferrotensor_graph::qwen4::{
     system_sampler, tensor_stats, DirSource, LayerEvent, Layout, PackSource, Qwen4Model,
-    Qwen4Options, Qwen4Source, Trace, TraceConfig, TraceSummary,
+    Qwen4Options, Qwen4Source, ReadAheadMode, Trace, TraceConfig, TraceSummary,
 };
 use ferrotensor_loader::admission::{self, Demand, Governor, Policy};
 use ferrotensor_loader::q4pack::{Encoding, Q4Pack};
@@ -98,8 +98,11 @@ struct TraceReport {
     pressure: Option<&'static str>,
     /// System samples taken.
     samples: u64,
-    /// Prefetches issued and used: null, the run has no prefetch.
-    prefetch: Option<()>,
+    /// Experts read ahead of the layer that needed them, how many of those
+    /// the layer took, and the bytes of the ones it did not (read for
+    /// nothing, and not in `mb_read_per_token`); null without
+    /// `--read-ahead predict`.
+    prefetch: Option<PrefetchReport>,
     /// Draft tokens proposed and accepted: null, the run has no draft model.
     draft: Option<()>,
     /// Records the ring took, and the ones it dropped for lack of room.
@@ -107,6 +110,17 @@ struct TraceReport {
     dropped_records: u64,
     /// The `--trace` file, when given; the per-layer taps ran then.
     file: Option<String>,
+}
+
+/// What the read-ahead guess did over a run.
+#[derive(serde::Serialize, Debug)]
+struct PrefetchReport {
+    issued: u64,
+    used: u64,
+    /// Used over issued.
+    precision: Option<f64>,
+    /// Megabytes read for guesses that no layer took.
+    wasted_mb: f64,
 }
 
 /// Mean milliseconds of one token.
@@ -119,7 +133,7 @@ struct MsSplit {
 }
 
 impl TraceReport {
-    fn new(summary: &TraceSummary, file: Option<&Path>) -> Self {
+    fn new(summary: &TraceSummary, file: Option<&Path>, entry_bytes: u64) -> Self {
         let t = &summary.totals;
         let mb = |bytes: u64| bytes as f64 / 1e6;
         let samples = &summary.samples;
@@ -147,7 +161,13 @@ impl TraceReport {
                 _ => "unknown",
             }),
             samples: samples.count,
-            prefetch: None,
+            prefetch: (t.prefetch_tokens > 0).then(|| PrefetchReport {
+                issued: t.prefetch_issued,
+                used: t.prefetch_used,
+                precision: (t.prefetch_issued > 0)
+                    .then(|| t.prefetch_used as f64 / t.prefetch_issued as f64),
+                wasted_mb: mb(t.prefetch_issued.saturating_sub(t.prefetch_used) * entry_bytes),
+            }),
             draft: None,
             records: t.records,
             dropped_records: t.dropped,
@@ -436,6 +456,8 @@ fn trace_header(
             "positions": options.positions,
             "expert_slots": options.expert_slots,
             "q4_experts": options.q4_experts,
+            "read_ahead": format!("{:?}", options.read_ahead).to_lowercase(),
+            "read_threads": options.read_threads,
             "layer_taps": taps,
         },
         "records": {
@@ -444,7 +466,7 @@ fn trace_header(
             "token_kind": 1,
             "layer_kind": 2,
             "sample_kind": 3,
-            "prefetch": "none",
+            "prefetch": if options.read_ahead == ReadAheadMode::Predict { "next-layer router on this layer's input" } else { "none" },
             "draft": "none",
         },
     }))?)
@@ -637,6 +659,12 @@ pub async fn generate(args: GenerateArgs, input: Qwen4Input) -> Result<()> {
         positions,
         expert_slots,
         q4_experts: true,
+        read_ahead: match args.read_ahead {
+            crate::ReadAheadArg::Off => ReadAheadMode::Off,
+            crate::ReadAheadArg::Layer => ReadAheadMode::Layer,
+            crate::ReadAheadArg::Predict => ReadAheadMode::Predict,
+        },
+        read_threads: args.read_threads,
     };
     let layout = Layout::new(config.layers, config.top_k, config.experts);
     let header = trace_header(
@@ -671,6 +699,15 @@ pub async fn generate(args: GenerateArgs, input: Qwen4Input) -> Result<()> {
         .map(|dir| LayerDump::create(dir, config.layers))
         .transpose()?;
     let (layers, streams, hidden) = (config.layers, config.hc_streams, config.hidden);
+    let entry_bytes = source.raw_experts().map_or(0, |raw| raw.entry_bytes as u64);
+    if options.read_ahead != ReadAheadMode::Off && entry_bytes == 0 {
+        return Err(unmet(
+            "--read-ahead needs a 4-bit pack: this model holds its experts in safetensors",
+        ));
+    }
+    if options.read_threads == 0 {
+        return Err(unmet("--read-threads must be at least 1"));
+    }
     let mut model = Qwen4Model::build(&ctx, config, source, options)?;
     model.set_trace(Some(trace.clone()));
     let mut taps = Taps {
@@ -752,7 +789,7 @@ pub async fn generate(args: GenerateArgs, input: Qwen4Input) -> Result<()> {
         experts,
         expert_hits: stats.hits,
         expert_misses: stats.misses,
-        trace: TraceReport::new(&trace_summary, args.trace.as_deref()),
+        trace: TraceReport::new(&trace_summary, args.trace.as_deref(), entry_bytes),
     };
     eprintln!(
         "{} prompt tokens in {:.2}s, {} new tokens at {:.2} tokens/s, experts: {} slots of {}, {} hits, {} misses",
@@ -808,7 +845,7 @@ mod tests {
             f16_weights: false,
             positions: 64,
             expert_slots: 0,
-            q4_experts: true,
+            ..Qwen4Options::default()
         };
         let mut model =
             Qwen4Model::build(&ctx, config.clone(), source.clone(), options).expect("build");

@@ -521,7 +521,9 @@ warning.
   `FERROTENSOR_SHADER_CHECKS` leaves out (`default` keeps all of wgpu's). With
   that variable unset, the cooperative-matrix kernel of products of 256 rows or
   more is also built without bounds checks: each of its accesses has its own
-  guard (see `Coop::kernel`).
+  guard (see `Coop::kernel`), and the `fcntl(F_NOCACHE)` call in
+  `ferrotensor-loader/src/nocache.rs`, which makes the reads of expert entries
+  skip the page cache on macOS.
 - A comment says why the code does something. A doc comment is one summary sentence, plus
   `# Errors`, `# Panics` or `# Safety` when they apply.
 - No new dependency without the maintainer's approval. One concern per PR.
