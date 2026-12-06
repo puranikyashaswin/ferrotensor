@@ -494,6 +494,67 @@ fn fast_q4_matvec_matches_the_f64_reference_of_the_decoded_weights() {
 
 #[test]
 #[ignore = "needs a GPU; run with --ignored --test-threads=1"]
+fn few_row_q4_products_match_the_f64_reference_and_the_one_row_kernel() {
+    // `matmul_q4b` of 2 to 20 rows against the f64 product with the
+    // host-decoded weights, and on an Apple GPU row by row against the
+    // one-row kernel, which adds the same sums in the same order: the two
+    // differ by the rounding of the compiler's fused multiply-adds only.
+    let (_lock, g) = gpu();
+    let apple = g.ctx.adapter.get_info().name.starts_with("Apple");
+    let mut worst = 0f64;
+    for (seed, &(k, n)) in [(64, 3), (1088, 37), (2048, 512), (512, 2048), (2048, 8192)]
+        .iter()
+        .enumerate()
+    {
+        let w: Vec<f32> = rand_vec(k * n, 1900 + seed as u64)
+            .iter()
+            .map(|v| v * 0.1 + 0.03)
+            .collect();
+        let words = q4::quantize(&w, k, n, Q4Group::DEFAULT).unwrap();
+        let w_dq = q4::dequantize(&words, k, n, Q4Group::DEFAULT);
+        let w_q = UnifiedTensor::from_q4_words(&g.ctx, &words, [k, n], Q4Group::DEFAULT).unwrap();
+        for m in [2usize, 3, 4, 5, 8, 9, 16, 17, 20] {
+            let x = rand_vec(m * k, 2000 + (seed * 31 + m) as u64);
+            let xt = upload(&x, &[m, k]);
+            let y = zeros(&[m, n]);
+            g.engine.matmul_q4b(&g.ctx, &xt, &w_q, &y);
+            let got = read(&y);
+            for r in 0..m {
+                let xr = upload(&x[r * k..(r + 1) * k], &[1, k]);
+                let yr = zeros(&[1, n]);
+                g.engine.matmul_q4b(&g.ctx, &xr, &w_q, &yr);
+                let one = read(&yr);
+                for c in 0..n {
+                    let want: f64 = (0..k)
+                        .map(|i| f64::from(x[r * k + i]) * f64::from(w_dq[i * n + c]))
+                        .sum();
+                    let gv = got[r * n + c];
+                    let err = (f64::from(gv) - want).abs();
+                    worst = worst.max(err);
+                    assert!(
+                        err <= 1e-4 + 1e-4 * want.abs(),
+                        "{m}x{k}x{n} row {r} column {c}: got {gv}, want {want}"
+                    );
+                    if apple && k % 64 == 0 {
+                        let diff = (gv - one[c]).abs();
+                        assert!(
+                            diff <= 1e-5 + 1e-5 * one[c].abs(),
+                            "{m}x{k}x{n} row {r} column {c}: {gv} against the one-row kernel's {}",
+                            one[c]
+                        );
+                    }
+                }
+            }
+        }
+    }
+    let _ = writeln!(
+        std::io::stderr(),
+        "few-row q4 products vs f64 reference: max |diff| {worst:.3e}"
+    );
+}
+
+#[test]
+#[ignore = "needs a GPU; run with --ignored --test-threads=1"]
 fn q4_upload_rejects_non_finite_weights() {
     let (_lock, g) = gpu();
     let live = g.ctx.memory().live_bytes();

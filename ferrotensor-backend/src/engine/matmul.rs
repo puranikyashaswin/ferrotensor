@@ -672,6 +672,13 @@ impl ComputeEngine {
             return None;
         }
         if matches!(layout, Layout::Plain)
+            && ep == Epilogue::STORE
+            && self.q4_rows_routes(ctx, b, (m, k), 16)
+        {
+            self.matvec_q4_rows(ctx, (m, k, n), [a, b, out]);
+            return None;
+        }
+        if matches!(layout, Layout::Plain)
             && self.matvec_multirow_routed(ctx, (m, k, n), [a, b, out], ep)
         {
             return None;
