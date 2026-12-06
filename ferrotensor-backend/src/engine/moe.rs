@@ -318,8 +318,51 @@ pub struct MoeRouting {
 /// Returns an error when `top_k` is zero or above the number of logits, and
 /// when a logit is NaN.
 pub fn moe_route(logits: &[f32], top_k: usize, norm_topk_prob: bool) -> Result<MoeRouting, String> {
+    moe_route_skipping(logits, top_k, norm_topk_prob, 0.0)
+}
+
+/// Drops from `order` and `weights` (parallel, largest weight first) every
+/// expert whose weight is below `beta` times the largest, then scales the
+/// kept weights so that they add up to what all of them did.
+///
+/// The largest weight is never below `beta` times itself for `beta < 1`, so
+/// one expert always stays. A `beta` of 0 changes nothing.
+fn skip_small_weights(order: &mut Vec<usize>, weights: &mut Vec<f64>, beta: f64) {
+    let Some(largest) = weights.iter().copied().max_by(f64::total_cmp) else {
+        return;
+    };
+    let cutoff = beta * largest;
+    let before: f64 = weights.iter().sum();
+    let mut keep = weights.iter().map(|&w| w >= cutoff);
+    order.retain(|_| keep.next().unwrap_or(true));
+    weights.retain(|&w| w >= cutoff);
+    let after: f64 = weights.iter().sum();
+    for w in weights.iter_mut() {
+        *w *= before / after;
+    }
+}
+
+/// [`moe_route`] with dynamic expert skipping: after the top-k and the
+/// renormalisation, every expert whose weight is below `skip_beta` times the
+/// largest weight of the token is dropped, and the kept weights are scaled to
+/// the sum they had before (1 with `norm_topk_prob`). The experts and weights
+/// that remain keep the order of decreasing probability. With a `skip_beta`
+/// of 0 the result is that of [`moe_route`].
+///
+/// # Errors
+///
+/// As [`moe_route`], and when `skip_beta` is not in `0..1`.
+pub fn moe_route_skipping(
+    logits: &[f32],
+    top_k: usize,
+    norm_topk_prob: bool,
+    skip_beta: f32,
+) -> Result<MoeRouting, String> {
     if top_k == 0 || top_k > logits.len() {
         return Err(format!("top_k {top_k} of {} experts", logits.len()));
+    }
+    if !(0.0..1.0).contains(&skip_beta) {
+        return Err(format!("the skip threshold {skip_beta} is not in 0..1"));
     }
     if logits.iter().any(|v| v.is_nan()) {
         return Err("a router logit is NaN".to_string());
@@ -332,9 +375,17 @@ pub fn moe_route(logits: &[f32], top_k: usize, norm_topk_prob: bool) -> Result<M
     order.truncate(top_k);
     let picked: f64 = order.iter().map(|&e| exps[e]).sum();
     let norm = if norm_topk_prob { picked } else { total };
+    if skip_beta == 0.0 {
+        return Ok(MoeRouting {
+            experts: order.iter().map(|&e| e as u32).collect(),
+            weights: order.iter().map(|&e| (exps[e] / norm) as f32).collect(),
+        });
+    }
+    let mut weights: Vec<f64> = order.iter().map(|&e| exps[e] / norm).collect();
+    skip_small_weights(&mut order, &mut weights, f64::from(skip_beta));
     Ok(MoeRouting {
         experts: order.iter().map(|&e| e as u32).collect(),
-        weights: order.iter().map(|&e| (exps[e] / norm) as f32).collect(),
+        weights: weights.iter().map(|&w| w as f32).collect(),
     })
 }
 
@@ -487,6 +538,9 @@ pub struct MoeBlock<'a> {
     pub top_k: usize,
     /// Divide the picked probabilities by their sum (`norm_topk_prob`).
     pub norm_topk_prob: bool,
+    /// Skip the experts whose weight is below this fraction of the largest
+    /// weight of the token (see [`moe_route_skipping`]); 0 skips none.
+    pub skip_beta: f32,
 }
 
 impl ComputeEngine {
@@ -852,10 +906,13 @@ impl ComputeEngine {
                 .map_err(|e| e.to_string())?;
         let mut routings = Vec::with_capacity(n);
         for t in 0..n {
-            let routing = moe_route(
+            // A skipped expert is gone before `place`, so it gets no slot, no
+            // read and no kernel call.
+            let routing = moe_route_skipping(
                 &logits[t * experts..(t + 1) * experts],
                 block.top_k,
                 block.norm_topk_prob,
+                block.skip_beta,
             )?;
             let k = routing.experts.len();
             let placed = store.place(&routing.experts)?;
@@ -900,7 +957,7 @@ impl ComputeEngine {
 #[cfg(test)]
 #[allow(clippy::panic)]
 mod tests {
-    use super::{moe_route, source};
+    use super::{moe_route, moe_route_skipping, skip_small_weights, source};
 
     fn validate(src: &str, capabilities: naga::valid::Capabilities) {
         let module = match naga::front::wgsl::parse_str(src) {
@@ -956,5 +1013,79 @@ mod tests {
         assert!(moe_route(&[0.0, 1.0], 0, true).is_err());
         assert!(moe_route(&[0.0, 1.0], 3, true).is_err());
         assert!(moe_route(&[0.0, f32::NAN], 1, true).is_err());
+    }
+
+    fn skipped(weights: &[f64], beta: f64) -> (Vec<usize>, Vec<f64>) {
+        let mut order: Vec<usize> = (0..weights.len()).collect();
+        let mut kept = weights.to_vec();
+        skip_small_weights(&mut order, &mut kept, beta);
+        (order, kept)
+    }
+
+    #[test]
+    fn skipping_drops_the_weights_below_beta_times_the_largest_and_rescales() {
+        // Binary fractions, so every product below is exact: 0.5 + 0.25 +
+        // 0.125 + 0.0625 + 0.0625 = 1.
+        let w = [0.5, 0.25, 0.125, 0.0625, 0.0625];
+        // Cutoff 0.3 * 0.5 = 0.15: only 0.5 and 0.25 stay, 0.75 in all, so
+        // they become 2/3 and 1/3.
+        let (order, kept) = skipped(&w, 0.3);
+        assert_eq!(order, vec![0, 1]);
+        assert!((kept[0] - 2.0 / 3.0).abs() < 1e-15);
+        assert!((kept[1] - 1.0 / 3.0).abs() < 1e-15);
+        // Cutoff 0.25 * 0.5 = 0.125: a weight equal to the cutoff stays; the
+        // kept sum is 0.875, so 4/7, 2/7 and 1/7.
+        let (order, kept) = skipped(&w, 0.25);
+        assert_eq!(order, vec![0, 1, 2]);
+        for (got, want) in kept.iter().zip([4.0 / 7.0, 2.0 / 7.0, 1.0 / 7.0]) {
+            assert!((got - want).abs() < 1e-15);
+        }
+        // Cutoff 0.99 * 0.5: the largest stays alone with the whole sum.
+        let (order, kept) = skipped(&w, 0.99);
+        assert_eq!((order, kept), (vec![0], vec![1.0]));
+        // Beta 0 keeps everything unchanged.
+        let (order, kept) = skipped(&w, 0.0);
+        assert_eq!(order.len(), 5);
+        assert_eq!(kept, w.to_vec());
+    }
+
+    #[test]
+    fn skipping_keeps_the_sum_the_weights_had() {
+        // Without the renormalisation of the top-k the weights add up to
+        // less than 1: 0.4 + 0.2 + 0.1 = 0.7. At beta 0.4 the cutoff is 0.16,
+        // so 0.4 and 0.2 stay and are scaled to 0.7: 0.4 * 0.7 / 0.6 and
+        // 0.2 * 0.7 / 0.6.
+        let (order, kept) = skipped(&[0.4, 0.2, 0.1], 0.4);
+        assert_eq!(order, vec![0, 1]);
+        assert!((kept[0] - 0.4 * 0.7 / 0.6).abs() < 1e-15);
+        assert!((kept[1] - 0.2 * 0.7 / 0.6).abs() < 1e-15);
+    }
+
+    #[test]
+    fn a_skipping_route_follows_the_logits_and_beta_zero_is_the_plain_route() {
+        // Probabilities 8, 4, 2, 1 and 1 over 16.
+        let logits = [8f32.ln(), 4f32.ln(), 2f32.ln(), 1f32.ln(), 1f32.ln()];
+        // Top 4 renormalised: 8/15, 4/15, 2/15, 1/15. Beta 0.3 has the cutoff
+        // 2.4/15, so 8 and 4 stay as 2/3 and 1/3.
+        let r = moe_route_skipping(&logits, 4, true, 0.3).unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(r.experts, vec![0, 1]);
+        assert!((f64::from(r.weights[0]) - 2.0 / 3.0).abs() < 1e-6);
+        assert!((f64::from(r.weights[1]) - 1.0 / 3.0).abs() < 1e-6);
+        // Beta 0.2 has the cutoff 1.6/15: 8, 4 and 2 stay as 8/14, 4/14, 2/14.
+        let r = moe_route_skipping(&logits, 4, true, 0.2).unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(r.experts, vec![0, 1, 2]);
+        assert!((f64::from(r.weights[2]) - 2.0 / 14.0).abs() < 1e-6);
+        // Beta 0 gives the plain route, bit for bit.
+        let plain = moe_route(&logits, 4, true).unwrap_or_else(|e| panic!("{e}"));
+        let zero = moe_route_skipping(&logits, 4, true, 0.0).unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(plain, zero);
+        assert_eq!(plain.experts.len(), 4);
+    }
+
+    #[test]
+    fn skipping_refuses_a_beta_outside_zero_to_one() {
+        for beta in [-0.1, 1.0, 2.0, f32::NAN] {
+            assert!(moe_route_skipping(&[0.0, 1.0], 1, true, beta).is_err());
+        }
     }
 }

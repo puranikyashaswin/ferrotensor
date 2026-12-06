@@ -13,8 +13,8 @@ use super::{
     NgramPleWeights, Proj, Qwen4Error,
 };
 use ferrotensor_backend::{
-    moe_route, qwen4_rope_table, ComputeEngine, ExpertEncoding, ExpertSlots, ExpertStore, MoeBlock,
-    PlacedExperts, Qwen4AttnArgs, Qwen4AttnShape, UnifiedTensor, WgpuContext,
+    moe_route_skipping, qwen4_rope_table, ComputeEngine, ExpertEncoding, ExpertSlots, ExpertStore,
+    MoeBlock, PlacedExperts, Qwen4AttnArgs, Qwen4AttnShape, UnifiedTensor, WgpuContext,
 };
 use ferrotensor_loader::q4pack::Q4Rows;
 use ferrotensor_loader::qwen4_config::{Qwen4Config, Qwen4LayerKind};
@@ -68,6 +68,11 @@ pub struct Qwen4Options {
     /// Hold the low-rank matrices of the hyper-connections (f16 in the pack,
     /// 655 MiB of the GPU) as 4 bits, quantized at load. Off keeps them f16.
     pub q4_hyper: bool,
+    /// Dynamic expert skipping: a token drops every routed expert whose
+    /// weight is below this fraction of its largest weight, and the kept
+    /// weights are rescaled to the same sum. A dropped expert is not read and
+    /// not run. In `0..1`; 0 keeps all of them.
+    pub skip_experts: f32,
 }
 
 impl Default for Qwen4Options {
@@ -80,6 +85,7 @@ impl Default for Qwen4Options {
             read_ahead: ReadAheadMode::Off,
             read_threads: 4,
             q4_hyper: false,
+            skip_experts: 0.0,
         }
     }
 }
@@ -163,6 +169,9 @@ struct Guess<'a> {
     layer: usize,
     top_k: usize,
     norm_topk_prob: bool,
+    /// The skip threshold of the run: the guess drops the experts the layer
+    /// would drop, so none of them is read ahead.
+    skip_beta: f32,
 }
 
 /// Takes the experts of `loads` (slot, expert) of `layer` from the reader
@@ -190,7 +199,9 @@ fn fetch_experts(
         // that are in a slot, so the GPU runs them while the reads land.
         let logits =
             pollster::block_on(guess.logits.to_vec(ctx)).map_err(|e| Qwen4Error(e.to_string()))?;
-        let routing = moe_route(&logits, guess.top_k, guess.norm_topk_prob).map_err(Qwen4Error)?;
+        let routing =
+            moe_route_skipping(&logits, guess.top_k, guess.norm_topk_prob, guess.skip_beta)
+                .map_err(Qwen4Error)?;
         for expert in routing.experts {
             if !guess.table.slot_of.contains_key(&expert) && pool.issue((guess.layer, expert)) {
                 tally.prefetch_issued += 1;
@@ -256,8 +267,15 @@ impl ExpertStore for LayerStore<'_> {
             }
         }
         if let Some(route) = self.route.as_deref_mut() {
-            for (id, &pick) in route.iter_mut().zip(picks) {
-                *id = u16::try_from(pick).unwrap_or(u16::MAX);
+            // A layer that skipped experts has fewer picks than entries: the
+            // unused ones repeat the last pick, so none keeps the id of an
+            // earlier token.
+            let mut last = 0;
+            for (i, id) in route.iter_mut().enumerate() {
+                if let Some(&pick) = picks.get(i) {
+                    last = u16::try_from(pick).unwrap_or(u16::MAX);
+                }
+                *id = last;
             }
         }
         let loading = slots
@@ -526,6 +544,10 @@ pub struct Qwen4Model {
     read_ahead: Option<ReadAhead>,
     /// Whether the guess of the next layer's experts runs.
     predict: bool,
+    /// The skip threshold of [`Qwen4Options::skip_experts`].
+    skip_experts: f32,
+    /// Decode steps run, for the experts per token of [`ExpertStats`].
+    steps: u64,
     /// Experts picked in each layer by the token that ran last, `top_k` per
     /// layer, for the trace.
     route: Vec<u16>,
@@ -542,6 +564,28 @@ pub struct ExpertStats {
     pub hits: u64,
     /// Picks that loaded their expert.
     pub misses: u64,
+    /// Decode steps run times the layers: how many times a token went
+    /// through an expert block.
+    pub layer_tokens: u64,
+}
+
+impl ExpertStats {
+    /// The counts since `before`, an earlier reading of the same model.
+    #[must_use]
+    pub fn since(self, before: Self) -> Self {
+        Self {
+            hits: self.hits.saturating_sub(before.hits),
+            misses: self.misses.saturating_sub(before.misses),
+            layer_tokens: self.layer_tokens.saturating_sub(before.layer_tokens),
+        }
+    }
+
+    /// Routed experts one token used in one layer on average (8 for Qwen4
+    /// without skipping); `None` before any token ran.
+    #[must_use]
+    pub fn experts_per_token(&self) -> Option<f64> {
+        (self.layer_tokens > 0).then(|| (self.hits + self.misses) as f64 / self.layer_tokens as f64)
+    }
 }
 
 impl Qwen4Model {
@@ -565,6 +609,12 @@ impl Qwen4Model {
                 "{} positions: the sparse indexer is not built, so a sequence may hold up to {} tokens",
                 options.positions,
                 Qwen4Config::QSA_BUDGET_TOKENS
+            )));
+        }
+        if !(0.0..1.0).contains(&options.skip_experts) {
+            return Err(Qwen4Error(format!(
+                "the expert skip threshold {} is not in 0..1",
+                options.skip_experts
             )));
         }
         let slots = if options.expert_slots == 0 {
@@ -716,6 +766,8 @@ impl Qwen4Model {
             trace: None,
             read_ahead,
             predict: options.read_ahead == ReadAheadMode::Predict,
+            skip_experts: options.skip_experts,
+            steps: 0,
             route,
             mtp: None,
             last_streams: None,
@@ -821,12 +873,17 @@ impl Qwen4Model {
     /// Hits and loads of the expert slots, summed over the layers.
     #[must_use]
     pub fn expert_stats(&self) -> ExpertStats {
-        self.layers
-            .iter()
-            .fold(ExpertStats::default(), |acc, l| ExpertStats {
+        self.layers.iter().fold(
+            ExpertStats {
+                layer_tokens: self.steps * self.layers.len() as u64,
+                ..ExpertStats::default()
+            },
+            |acc, l| ExpertStats {
                 hits: acc.hits + l.moe.table.hits,
                 misses: acc.misses + l.moe.table.misses,
-            })
+                layer_tokens: acc.layer_tokens,
+            },
+        )
     }
 
     /// How the experts sit in the slots.
@@ -1017,6 +1074,7 @@ impl Qwen4Model {
                     shared_gate: &moe.shared_gate,
                     top_k: self.config.top_k,
                     norm_topk_prob: self.config.norm_topk_prob,
+                    skip_beta: self.skip_experts,
                 };
                 let guess = match (&guess_logits, next) {
                     (Some(logits), Some(next)) => Some(Guess {
@@ -1025,6 +1083,7 @@ impl Qwen4Model {
                         layer: l + 1,
                         top_k,
                         norm_topk_prob: self.config.norm_topk_prob,
+                        skip_beta: self.skip_experts,
                     }),
                     _ => None,
                 };
@@ -1084,6 +1143,7 @@ impl Qwen4Model {
             });
         }
         self.pos += 1;
+        self.steps += 1;
         Ok(logits)
     }
 

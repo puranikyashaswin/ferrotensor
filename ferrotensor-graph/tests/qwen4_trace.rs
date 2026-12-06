@@ -311,6 +311,73 @@ fn logits_with_read_ahead_equal_the_serial_reads() {
     }
 }
 
+/// Skipping drops experts before anything is read: every mode reads exactly
+/// the experts that missed, runs the same kept experts (so the logits are
+/// bit for bit those of the serial reads), and the experts per token fall
+/// below `top_k`. With a threshold of 0 every token uses `top_k` experts.
+#[test]
+#[ignore = "needs a GPU, QWEN4_TINY_FIXTURE and QWEN4_TINY_PACK"]
+fn skipped_experts_are_not_read_and_every_mode_runs_the_same_ones() {
+    let (Some(dir), Some(pack)) = (fixture("QWEN4_TINY_FIXTURE"), fixture("QWEN4_TINY_PACK"))
+    else {
+        return;
+    };
+    let cfg = config(&dir);
+    let ctx = pollster::block_on(WgpuContext::new());
+    let engine = ComputeEngine::new(&ctx);
+    let steps = 24usize;
+    let run = |options: Qwen4Options| -> (Vec<Vec<f32>>, f64, u64, u64) {
+        let source: Arc<dyn Qwen4Source> = Arc::new(PackSource::open(&pack).expect("pack"));
+        let entry = source.raw_experts().expect("raw").entry_bytes as u64;
+        let mem = Mem::default();
+        let trace = start_trace(&cfg, Box::new(mem.clone()), false);
+        let mut model = Qwen4Model::build(&ctx, cfg.clone(), source, options).expect("build");
+        model.set_trace(Some(trace.clone()));
+        let mut token = 1u32;
+        let mut all = Vec::new();
+        for _ in 0..steps {
+            let logits = model.step(&ctx, &engine, token).expect("step");
+            token = argmax(&logits);
+            all.push(logits);
+        }
+        let stats = model.expert_stats();
+        let summary = trace.finish().expect("finish");
+        assert_eq!(summary.totals.ssd_bytes, stats.misses * entry);
+        assert_eq!(summary.totals.ssd_reads, stats.misses);
+        (
+            all,
+            stats.experts_per_token().expect("tokens ran"),
+            stats.hits + stats.misses,
+            stats.misses,
+        )
+    };
+    let with = |skip: f32, mode, threads| Qwen4Options {
+        skip_experts: skip,
+        ..q4_with(mode, threads)
+    };
+    let (_, full, picks_full, misses_full) = run(with(0.0, ReadAheadMode::Layer, 4));
+    assert!((full - cfg.top_k as f64).abs() < 1e-12, "{full}");
+    assert_eq!(picks_full, (steps * cfg.layers * cfg.top_k) as u64);
+    let (serial, per_token, picks, misses) = run(with(0.9, ReadAheadMode::Off, 4));
+    eprintln!(
+        "beta 0.9: {per_token:.3} experts per token of {}, {picks} picks of {picks_full}, {misses} misses of {misses_full}",
+        cfg.top_k
+    );
+    assert!(per_token < cfg.top_k as f64 && per_token >= 1.0);
+    assert!(misses < misses_full);
+    for (mode, threads) in [(ReadAheadMode::Layer, 4), (ReadAheadMode::Predict, 4)] {
+        let (got, same_per_token, same_picks, _) = run(with(0.9, mode, threads));
+        assert_eq!(
+            (same_per_token.to_bits(), same_picks),
+            (per_token.to_bits(), picks)
+        );
+        for (i, (a, b)) in serial.iter().zip(&got).enumerate() {
+            let same = a.iter().zip(b).all(|(x, y)| x.to_bits() == y.to_bits());
+            assert!(same, "{mode:?} x{threads}: logits of step {i} differ");
+        }
+    }
+}
+
 /// The cost of the always-on trace: 20 tokens with the trace off and on,
 /// alternating, 30 rounds; the median of the paired differences, and the
 /// cost of the pushes alone.

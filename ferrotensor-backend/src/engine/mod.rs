@@ -50,8 +50,8 @@ pub use matmul_fused::{FusedA, FusedOut, FusedSpec};
 #[doc(hidden)]
 pub use matvec_q4_fast::Q4FastConfig;
 pub use moe::{
-    moe_route, ExpertEncoding, ExpertSlots, ExpertStore, MoeBlock, MoeRouting, PlacedExperts,
-    ResolveSlots,
+    moe_route, moe_route_skipping, ExpertEncoding, ExpertSlots, ExpertStore, MoeBlock, MoeRouting,
+    PlacedExperts, ResolveSlots,
 };
 pub use norm::LayerNormError;
 pub use qwen4_attention::{

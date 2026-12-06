@@ -201,6 +201,7 @@ impl MtpHead {
                 shared_gate: &moe.shared_gate,
                 top_k: config.top_k,
                 norm_topk_prob: config.norm_topk_prob,
+                skip_beta: 0.0,
             };
             let table = &mut moe.table;
             let slots = &moe.experts;

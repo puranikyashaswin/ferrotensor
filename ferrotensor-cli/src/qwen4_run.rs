@@ -63,6 +63,9 @@ struct Qwen4Summary {
     expert_hits: u64,
     /// Expert uses that loaded the expert into a slot first.
     expert_misses: u64,
+    /// Routed experts one token used in one layer on average, the prompt
+    /// tokens included: 8 without `--skip-experts`.
+    experts_per_token: Option<f64>,
     /// The always-on runtime trace of the run.
     trace: TraceReport,
     /// How often the draft head guessed the next token; with
@@ -494,6 +497,7 @@ fn trace_header(
             "q4_experts": options.q4_experts,
             "read_ahead": format!("{:?}", options.read_ahead).to_lowercase(),
             "read_threads": options.read_threads,
+            "skip_experts": options.skip_experts,
             "layer_taps": taps,
         },
         "records": {
@@ -669,6 +673,13 @@ pub(crate) struct Qwen4RunArgs {
     /// slightly.
     #[arg(long)]
     pub(crate) hyper_q4: bool,
+    /// Qwen4 mixture-of-experts models only: dynamic expert skipping. After
+    /// the router's top-8, a token drops every routed expert whose weight is
+    /// below BETA times its largest weight and rescales the others to the
+    /// same sum. A dropped expert is not read from the SSD and not run, so a
+    /// token moves fewer bytes; the output changes. 0 keeps all experts.
+    #[arg(long, default_value_t = 0.0, value_name = "BETA")]
+    pub(crate) skip_experts: f32,
 }
 
 /// What `build_run` hands back: the device, the built model and the pieces
@@ -725,6 +736,7 @@ async fn build_run(
         },
         read_threads: flags.read_threads,
         q4_hyper: flags.hyper_q4,
+        skip_experts: flags.skip_experts,
     };
     let layout = Layout::new(config.layers, config.top_k, config.experts);
     let header = trace_header(
@@ -761,6 +773,12 @@ async fn build_run(
     }
     if options.read_threads == 0 {
         return Err(unmet("--read-threads must be at least 1"));
+    }
+    if !(0.0..1.0).contains(&flags.skip_experts) {
+        return Err(unmet(format!(
+            "--skip-experts {} is outside 0 <= BETA < 1",
+            flags.skip_experts
+        )));
     }
     let mut model = Qwen4Model::build(&ctx, config.clone(), source, options)?;
     model.set_trace(Some(trace.clone()));
@@ -931,11 +949,12 @@ pub async fn generate(args: GenerateArgs, input: Qwen4Input) -> Result<()> {
         experts,
         expert_hits: stats.hits,
         expert_misses: stats.misses,
+        experts_per_token: stats.experts_per_token(),
         trace: TraceReport::new(&trace_summary, args.trace.as_deref(), entry_bytes),
         mtp: mtp.then_some(report),
     };
     eprintln!(
-        "{} prompt tokens in {:.2}s, {} new tokens at {:.2} tokens/s, experts: {} slots of {}, {} hits, {} misses",
+        "{} prompt tokens in {:.2}s, {} new tokens at {:.2} tokens/s, experts: {} slots of {}, {} hits, {} misses, {} experts per token per layer",
         summary.prompt_tokens,
         summary.prefill_seconds,
         summary.new_tokens,
@@ -943,7 +962,10 @@ pub async fn generate(args: GenerateArgs, input: Qwen4Input) -> Result<()> {
         summary.expert_slots,
         summary.experts,
         summary.expert_hits,
-        summary.expert_misses
+        summary.expert_misses,
+        summary
+            .experts_per_token
+            .map_or_else(|| "n/a".to_owned(), |e| format!("{e:.3}"))
     );
     if args.json {
         crate::print_json(&summary)?;
@@ -1087,6 +1109,7 @@ pub async fn chat(args: crate::chat::ChatArgs, input: Qwen4Input) -> Result<()> 
             )));
         }
         fresh = false;
+        let stats_before = model.expert_stats();
         let prefill_start = Instant::now();
         let mut logits = Vec::new();
         for &token in &turn {
@@ -1136,11 +1159,13 @@ pub async fn chat(args: crate::chat::ChatArgs, input: Qwen4Input) -> Result<()> 
             eprintln!("the reply was cut at the {positions} tokens a qwen4_moe sequence may hold");
         }
         let tokens_per_second = (steps > 0).then(|| steps as f32 / decode.as_secs_f32().max(1e-6));
+        let experts_per_token = model.expert_stats().since(stats_before).experts_per_token();
         eprintln!(
-            "{} tokens, {} tok/s, prefill {:.2} s",
+            "{} tokens, {} tok/s, prefill {:.2} s, {} experts per token per layer",
             reply_ids.len(),
             tokens_per_second.map_or_else(|| "n/a".to_owned(), |t| format!("{t:.2}")),
-            prefill.as_secs_f32()
+            prefill.as_secs_f32(),
+            experts_per_token.map_or_else(|| "n/a".to_owned(), |e| format!("{e:.3}"))
         );
         if args.json {
             let line = serde_json::json!({
@@ -1150,6 +1175,7 @@ pub async fn chat(args: crate::chat::ChatArgs, input: Qwen4Input) -> Result<()> 
                 "new_tokens": reply_ids.len(),
                 "tokens_per_second": tokens_per_second,
                 "prefill_seconds": prefill.as_secs_f32(),
+                "experts_per_token": experts_per_token,
             });
             println!("{line}");
         }

@@ -18,8 +18,8 @@ mod gpu_lock;
 mod st;
 
 use ferrotensor_backend::{
-    moe_route, ComputeEngine, ExpertEncoding, ExpertSlots, ExpertStore, MoeBlock, PlacedExperts,
-    UnifiedTensor, WgpuContext,
+    moe_route_skipping, ComputeEngine, ExpertEncoding, ExpertSlots, ExpertStore, MoeBlock,
+    PlacedExperts, UnifiedTensor, WgpuContext,
 };
 use gpu_lock::GpuLock;
 use std::sync::OnceLock;
@@ -321,6 +321,7 @@ struct BlockRef {
     inter: usize,
     shared_inter: usize,
     top_k: usize,
+    skip_beta: f32,
 }
 
 impl BlockRef {
@@ -347,7 +348,7 @@ impl BlockRef {
     fn forward(&self, x: &[f32], router_f16: bool) -> (Vec<f64>, Vec<u32>, f64) {
         let logits = self.logits(x, router_f16);
         let lf: Vec<f32> = logits.iter().map(|&v| v as f32).collect();
-        let routing = moe_route(&lf, self.top_k, true).unwrap();
+        let routing = moe_route_skipping(&lf, self.top_k, true, self.skip_beta).unwrap();
         // The gap between the k-th and the (k+1)-th logit.
         let mut sorted = logits.clone();
         sorted.sort_by(|a, b| b.total_cmp(a));
@@ -375,7 +376,14 @@ impl BlockRef {
 /// Runs the block on the device for `n` tokens and checks output rows and
 /// picks against [`BlockRef`]. A token whose k-th and (k+1)-th logits are
 /// closer than 1e-4 may pick either; its output is not compared.
-fn check_block(g: &Gpu, b: &BlockRef, n: usize, router_f16: bool, seed: u64, label: &str) {
+fn check_block(
+    g: &Gpu,
+    b: &BlockRef,
+    n: usize,
+    router_f16: bool,
+    seed: u64,
+    label: &str,
+) -> Vec<usize> {
     let (h, e) = (b.hidden, b.experts.len());
     let routed = ExpertSlots::new(&g.ctx, e, h, b.inter).unwrap();
     for (s, ex) in b.experts.iter().enumerate() {
@@ -396,19 +404,20 @@ fn check_block(g: &Gpu, b: &BlockRef, n: usize, router_f16: bool, seed: u64, lab
         shared_gate: &shared_gate,
         top_k: b.top_k,
         norm_topk_prob: true,
+        skip_beta: b.skip_beta,
     };
     let x = Rng(seed).vec(n * h, 1.0);
     let xt = UnifiedTensor::new(&g.ctx, &x, &[n, h]);
     let out = UnifiedTensor::zeros(&g.ctx, &[n, h]);
-    let mut calls = 0;
+    let mut resolved = Vec::new();
     let picks = g
         .engine
         .moe_block_forward(&g.ctx, &block, &xt, &out, &mut |ex| {
-            calls += 1;
+            resolved.push(ex.len());
             resident(ex)
         })
         .unwrap();
-    assert_eq!(calls, n, "resolve runs once per token");
+    assert_eq!(resolved.len(), n, "resolve runs once per token");
     let got = read(g, &out);
     let (mut worst, mut compared, mut ties) = (0.0f64, 0, 0);
     for t in 0..n {
@@ -430,6 +439,7 @@ fn check_block(g: &Gpu, b: &BlockRef, n: usize, router_f16: bool, seed: u64, lab
     );
     assert!(worst < 3e-4, "{label}: {worst}");
     assert!(compared > 0);
+    resolved
 }
 
 fn random_block(
@@ -452,7 +462,25 @@ fn random_block(
         inter,
         shared_inter,
         top_k: k,
+        skip_beta: 0.0,
     }
+}
+
+#[test]
+#[ignore = "needs a GPU"]
+fn skipped_experts_are_not_resolved_and_the_output_matches_the_skipping_reference() {
+    let (_lock, g) = gpu();
+    let mut block = random_block(23, 128, 16, 16, 16, 8);
+    // The router is small, so the weights of one token are close to each
+    // other: a threshold near 1 drops some experts of most tokens.
+    let exact = check_block(g, &block, 24, false, 61, "no skip");
+    assert!(exact.iter().all(|&k| k == 8), "{exact:?}");
+    block.skip_beta = 0.92;
+    let kept = check_block(g, &block, 24, false, 61, "skip 0.92");
+    eprintln!("experts resolved per token with beta 0.92: {kept:?}");
+    assert!(kept.iter().all(|&k| (1..=8).contains(&k)));
+    assert!(kept.iter().any(|&k| k < 8), "nothing was skipped: {kept:?}");
+    assert!(kept.iter().sum::<usize>() < exact.iter().sum::<usize>());
 }
 
 #[test]
@@ -500,6 +528,7 @@ fn resolve_can_map_experts_to_other_slots() {
         shared_gate: &shared_gate,
         top_k: k,
         norm_topk_prob: true,
+        skip_beta: 0.0,
     };
     let n = 12;
     let x = Rng(54).vec(n * hidden, 1.0);
@@ -691,6 +720,7 @@ fn experts_that_load_late_give_the_bits_of_the_calls_in_the_old_order() {
             shared_gate: &shared_gate,
             top_k: k,
             norm_topk_prob: true,
+            skip_beta: 0.0,
         };
         let picks = g
             .engine
@@ -809,6 +839,7 @@ fn the_calls_refuse_what_they_cannot_run() {
         shared_gate: &gate,
         top_k: 2,
         norm_topk_prob: true,
+        skip_beta: 0.0,
     };
     assert!(g
         .engine
@@ -852,6 +883,7 @@ fn fixture_block(st: &st::Safetensors, layer: usize) -> BlockRef {
         inter,
         shared_inter: st.shape(&name("shared_expert.gate_proj.weight"))[0],
         top_k: 2,
+        skip_beta: 0.0,
     }
 }
 

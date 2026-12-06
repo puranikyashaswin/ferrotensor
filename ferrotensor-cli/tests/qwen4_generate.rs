@@ -109,6 +109,38 @@ fn the_trace_object_agrees_with_the_expert_counters() {
 
 #[test]
 #[ignore = "needs a GPU and QWEN4_TINY_MODEL"]
+fn skipping_reports_the_experts_per_token_and_refuses_a_bad_threshold() {
+    let Some(model) = model() else { return };
+    let run = |beta: &str| {
+        stdout_json(&generate(
+            &model,
+            "8",
+            &["--raw", "--expert-slots", "3", "--skip-experts", beta],
+        ))
+    };
+    // The tiny model routes 2 experts per token; no flag and 0 are the same run.
+    let plain = stdout_json(&generate(&model, "8", &["--raw", "--expert-slots", "3"]));
+    let zero = run("0");
+    assert_eq!(plain["experts_per_token"].as_f64(), Some(2.0));
+    assert_eq!(plain["token_ids"], zero["token_ids"]);
+    assert_eq!(plain["text"], zero["text"]);
+    let skipped = run("0.9");
+    let per_token = skipped["experts_per_token"].as_f64().expect("experts");
+    assert!((1.0..2.0).contains(&per_token), "{per_token}");
+    let reads = |j: &serde_json::Value| j["trace"]["ssd_reads"].as_u64().expect("reads");
+    assert!(reads(&skipped) < reads(&zero));
+    for bad in ["1", "-0.1", "2"] {
+        let out = generate(
+            &model,
+            "2",
+            &["--raw", "--expert-slots", "3", "--skip-experts", bad],
+        );
+        assert_eq!(out.status.code(), Some(2), "beta {bad}");
+    }
+}
+
+#[test]
+#[ignore = "needs a GPU and QWEN4_TINY_MODEL"]
 fn a_trace_file_has_a_header_and_per_layer_records() {
     let Some(model) = model() else { return };
     let dir = scratch("trace");
