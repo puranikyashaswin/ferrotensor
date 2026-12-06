@@ -1083,6 +1083,36 @@ mod tests {
     }
 
     #[test]
+    fn keeping_k_experts_renormalises_the_top_k_and_skipping_works_on_those() {
+        // Probabilities 8, 4, 2, 1 and 1 over 16; K is the `top_k` argument.
+        let logits = [8f32.ln(), 4f32.ln(), 2f32.ln(), 1f32.ln(), 1f32.ln()];
+        let near = |got: &[f32], want: &[f64]| {
+            assert_eq!(got.len(), want.len());
+            for (g, w) in got.iter().zip(want) {
+                assert!((f64::from(*g) - w).abs() < 1e-6, "{g} against {w}");
+            }
+        };
+        // K 3 keeps 8, 4 and 2 of 14; K 2 keeps 8 and 4 of 12; K 1 keeps one
+        // expert with the whole weight.
+        let k3 = moe_route_skipping(&logits, 3, true, 0.0).unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(k3.experts, vec![0, 1, 2]);
+        near(&k3.weights, &[8.0 / 14.0, 4.0 / 14.0, 2.0 / 14.0]);
+        let k2 = moe_route(&logits, 2, true).unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(k2.experts, vec![0, 1]);
+        near(&k2.weights, &[2.0 / 3.0, 1.0 / 3.0]);
+        let k1 = moe_route(&logits, 1, true).unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!((k1.experts, k1.weights), (vec![0], vec![1.0]));
+        // Skipping runs on the K picks: K 3 then beta 0.3 has the cutoff
+        // 2.4/14, so 2 of 14 goes and 8 and 4 are left as 2/3 and 1/3.
+        let both = moe_route_skipping(&logits, 3, true, 0.3).unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(both.experts, vec![0, 1]);
+        near(&both.weights, &[2.0 / 3.0, 1.0 / 3.0]);
+        // K equal to the number of picks the model makes is the plain route.
+        let all = moe_route(&logits, 5, true).unwrap_or_else(|e| panic!("{e}"));
+        near(&all.weights, &[0.5, 0.25, 0.125, 0.0625, 0.0625]);
+    }
+
+    #[test]
     fn skipping_refuses_a_beta_outside_zero_to_one() {
         for beta in [-0.1, 1.0, 2.0, f32::NAN] {
             assert!(moe_route_skipping(&[0.0, 1.0], 1, true, beta).is_err());

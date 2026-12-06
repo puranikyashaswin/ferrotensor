@@ -141,6 +141,38 @@ fn skipping_reports_the_experts_per_token_and_refuses_a_bad_threshold() {
 
 #[test]
 #[ignore = "needs a GPU and QWEN4_TINY_MODEL"]
+fn fewer_experts_per_token_are_reported_and_a_bad_count_is_refused() {
+    let Some(model) = model() else { return };
+    let run = |k: &str| {
+        stdout_json(&generate(
+            &model,
+            "8",
+            &["--raw", "--expert-slots", "3", "--experts-per-token", k],
+        ))
+    };
+    // The tiny model routes 2 experts per token: K 2 is the plain run.
+    let plain = stdout_json(&generate(&model, "8", &["--raw", "--expert-slots", "3"]));
+    let full = run("2");
+    assert_eq!(plain["token_ids"], full["token_ids"]);
+    assert_eq!(plain["text"], full["text"]);
+    assert_eq!(plain["expert_hits"], full["expert_hits"]);
+    assert_eq!(plain["expert_misses"], full["expert_misses"]);
+    let one = run("1");
+    assert_eq!(one["experts_per_token"].as_f64(), Some(1.0));
+    let reads = |j: &serde_json::Value| j["trace"]["ssd_reads"].as_u64().expect("reads");
+    assert!(reads(&one) < reads(&full));
+    for bad in ["0", "3"] {
+        let out = generate(
+            &model,
+            "2",
+            &["--raw", "--expert-slots", "3", "--experts-per-token", bad],
+        );
+        assert_eq!(out.status.code(), Some(2), "K {bad}");
+    }
+}
+
+#[test]
+#[ignore = "needs a GPU and QWEN4_TINY_MODEL"]
 fn a_trace_file_has_a_header_and_per_layer_records() {
     let Some(model) = model() else { return };
     let dir = scratch("trace");

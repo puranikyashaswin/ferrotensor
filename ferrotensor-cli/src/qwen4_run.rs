@@ -498,6 +498,7 @@ fn trace_header(
             "read_ahead": format!("{:?}", options.read_ahead).to_lowercase(),
             "read_threads": options.read_threads,
             "skip_experts": options.skip_experts,
+            "experts_per_token": options.experts_per_token.unwrap_or(config.top_k),
             "layer_taps": taps,
         },
         "records": {
@@ -680,6 +681,13 @@ pub(crate) struct Qwen4RunArgs {
     /// token moves fewer bytes; the output changes. 0 keeps all experts.
     #[arg(long, default_value_t = 0.0, value_name = "BETA")]
     pub(crate) skip_experts: f32,
+    /// Qwen4 mixture-of-experts models only: routed experts per token and
+    /// layer, 1 to the model's top-k (8). The router keeps its K largest
+    /// weights and rescales them to sum to 1; the other experts are not read
+    /// and not run, so a token moves fewer bytes and the output changes.
+    /// Default: all 8. With `--skip-experts` the skipping applies to these K.
+    #[arg(long, value_name = "K")]
+    pub(crate) experts_per_token: Option<usize>,
 }
 
 /// What `build_run` hands back: the device, the built model and the pieces
@@ -737,6 +745,7 @@ async fn build_run(
         read_threads: flags.read_threads,
         q4_hyper: flags.hyper_q4,
         skip_experts: flags.skip_experts,
+        experts_per_token: flags.experts_per_token,
     };
     let layout = Layout::new(config.layers, config.top_k, config.experts);
     let header = trace_header(
@@ -773,6 +782,14 @@ async fn build_run(
     }
     if options.read_threads == 0 {
         return Err(unmet("--read-threads must be at least 1"));
+    }
+    if let Some(k) = flags.experts_per_token {
+        if k == 0 || k > config.top_k {
+            return Err(unmet(format!(
+                "--experts-per-token {k} is outside 1..={}",
+                config.top_k
+            )));
+        }
     }
     if !(0.0..1.0).contains(&flags.skip_experts) {
         return Err(unmet(format!(

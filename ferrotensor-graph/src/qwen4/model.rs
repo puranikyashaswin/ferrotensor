@@ -73,6 +73,10 @@ pub struct Qwen4Options {
     /// weights are rescaled to the same sum. A dropped expert is not read and
     /// not run. In `0..1`; 0 keeps all of them.
     pub skip_experts: f32,
+    /// Routed experts one token uses per layer: the router keeps its top
+    /// this-many and renormalises their weights. `None` keeps the model's
+    /// `top_k`; otherwise a value in `1..=top_k`. Skipping applies to these.
+    pub experts_per_token: Option<usize>,
 }
 
 impl Default for Qwen4Options {
@@ -86,6 +90,7 @@ impl Default for Qwen4Options {
             read_threads: 4,
             q4_hyper: false,
             skip_experts: 0.0,
+            experts_per_token: None,
         }
     }
 }
@@ -546,6 +551,9 @@ pub struct Qwen4Model {
     predict: bool,
     /// The skip threshold of [`Qwen4Options::skip_experts`].
     skip_experts: f32,
+    /// Routed experts kept per token and layer, from
+    /// [`Qwen4Options::experts_per_token`] (the model's `top_k` when unset).
+    route_k: usize,
     /// Decode steps run, for the experts per token of [`ExpertStats`].
     steps: u64,
     /// Experts picked in each layer by the token that ran last, `top_k` per
@@ -615,6 +623,13 @@ impl Qwen4Model {
             return Err(Qwen4Error(format!(
                 "the expert skip threshold {} is not in 0..1",
                 options.skip_experts
+            )));
+        }
+        let route_k = options.experts_per_token.unwrap_or(config.top_k);
+        if route_k == 0 || route_k > config.top_k {
+            return Err(Qwen4Error(format!(
+                "{route_k} experts per token: the model routes 1 to {}",
+                config.top_k
             )));
         }
         let slots = if options.expert_slots == 0 {
@@ -767,6 +782,7 @@ impl Qwen4Model {
             read_ahead,
             predict: options.read_ahead == ReadAheadMode::Predict,
             skip_experts: options.skip_experts,
+            route_k,
             steps: 0,
             route,
             mtp: None,
@@ -1072,7 +1088,7 @@ impl Qwen4Model {
                     experts: &moe.experts,
                     shared: &moe.shared,
                     shared_gate: &moe.shared_gate,
-                    top_k: self.config.top_k,
+                    top_k: self.route_k,
                     norm_topk_prob: self.config.norm_topk_prob,
                     skip_beta: self.skip_experts,
                 };
@@ -1081,7 +1097,7 @@ impl Qwen4Model {
                         logits,
                         table: &next.moe.table,
                         layer: l + 1,
-                        top_k,
+                        top_k: self.route_k,
                         norm_topk_prob: self.config.norm_topk_prob,
                         skip_beta: self.skip_experts,
                     }),
