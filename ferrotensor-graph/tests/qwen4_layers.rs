@@ -671,7 +671,7 @@ fn ngram_layer_matches_the_f64_reference() {
     for (t, token) in tokens.iter().enumerate() {
         let hidden = rng.vec(cfg.hidden * cfg.streams, 1.0);
         let got = layer
-            .apply(&g.ctx, &g.engine, &row(&g, &hidden), *token)
+            .apply(&g.ctx, &g.engine, &row(&g, &hidden), &[*token])
             .expect("apply");
         let embedding: Vec<f64> = ref_hasher
             .next_ids(*token)
@@ -1094,7 +1094,7 @@ fn run_layer(
     let mut x = row(g, input);
     if let Some(ple) = ple {
         x = ple
-            .apply(&g.ctx, &g.engine, &x, token)
+            .apply(&g.ctx, &g.engine, &x, &[token])
             .expect("n-gram layer");
     }
     let mixed = layer.attn_hc.mix(&g.ctx, &g.engine, &x).expect("attn mix");

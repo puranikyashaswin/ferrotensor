@@ -247,6 +247,79 @@ fn trace_counters_of_q4_slots_match_the_replay() {
     check_counters(&dir, source, slots3(true), entry);
 }
 
+/// The token records of a traced run of `tokens`, in chunks of `chunk`
+/// (1 is the loop of steps), with the expert counters of the model.
+fn traced_prompt(
+    dir: &Path,
+    source: Arc<dyn Qwen4Source>,
+    options: Qwen4Options,
+    tokens: &[u32],
+    chunk: usize,
+) -> (Vec<(TokenEvent<'static>, Vec<u16>)>, u64, u64) {
+    let cfg = config(dir);
+    let ctx = pollster::block_on(WgpuContext::new());
+    let engine = ComputeEngine::new(&ctx);
+    let mem = Mem::default();
+    let trace = start_trace(&cfg, Box::new(mem.clone()), false);
+    let mut model = Qwen4Model::build(&ctx, cfg.clone(), source, options).expect("build");
+    model.set_trace(Some(trace.clone()));
+    model
+        .prefill_chunked(&ctx, &engine, tokens, chunk)
+        .expect("prefill");
+    let stats = model.expert_stats();
+    trace.finish().expect("finish");
+    let layout = Layout::new(cfg.layers, cfg.top_k, cfg.experts);
+    let (_, records) = read_trace(&mem.0.lock().unwrap(), &layout).expect("read");
+    let records = records
+        .into_iter()
+        .filter_map(|r| match r {
+            Record::Token(e, ids) => Some((e, ids)),
+            _ => None,
+        })
+        .collect();
+    (records, stats.hits, stats.misses)
+}
+
+/// A traced chunked prompt writes one record per token, with the picks that
+/// the loop of steps records for it in every layer, and counters that add up
+/// to the loads of the chunks: each load is one read of one pack entry.
+#[test]
+#[ignore = "needs a GPU, QWEN4_TINY_FIXTURE and QWEN4_TINY_PACK"]
+fn a_traced_chunked_prompt_records_the_picks_of_the_steps_and_its_own_reads() {
+    let (Some(dir), Some(pack)) = (fixture("QWEN4_TINY_FIXTURE"), fixture("QWEN4_TINY_PACK"))
+    else {
+        return;
+    };
+    let cfg = config(&dir);
+    let source: Arc<dyn Qwen4Source> = Arc::new(PackSource::open(&pack).expect("pack"));
+    let entry = source.raw_experts().expect("raw").entry_bytes as u64;
+    let tokens: Vec<u32> = (0..12).map(|i| (i * 37 + 5) % cfg.vocab as u32).collect();
+    let options = q4_with(ReadAheadMode::Predict, 2);
+    let (steps, _, step_misses) = traced_prompt(&dir, source.clone(), options, &tokens, 1);
+    let (chunks, hits, misses) = traced_prompt(&dir, source, options, &tokens, 5);
+    assert_eq!(steps.len(), 12);
+    assert_eq!(chunks.len(), 12);
+    let (mut sum_hits, mut sum_misses, mut reads, mut bytes) = (0u64, 0u64, 0u64, 0u64);
+    for (i, ((step, step_ids), (event, ids))) in steps.iter().zip(&chunks).enumerate() {
+        assert_eq!(event.pos as usize, i);
+        assert_eq!(event.token, tokens[i]);
+        assert_eq!(event.token, step.token);
+        assert_eq!(ids, step_ids, "token {i}");
+        assert!(event.wall_ns > 0);
+        assert!(event.prefetch.is_none());
+        sum_hits += u64::from(event.hits);
+        sum_misses += u64::from(event.misses);
+        reads += u64::from(event.ssd_reads);
+        bytes += event.ssd_bytes;
+    }
+    assert_eq!((sum_hits, sum_misses), (hits, misses));
+    assert_eq!(sum_hits + sum_misses, (12 * cfg.layers * cfg.top_k) as u64);
+    assert_eq!(reads, misses);
+    assert_eq!(bytes, misses * entry);
+    eprintln!("12 tokens: {misses} loads in chunks of 5, {step_misses} in steps");
+    assert!(misses < step_misses);
+}
+
 fn q4_with(read_ahead: ReadAheadMode, threads: usize) -> Qwen4Options {
     Qwen4Options {
         read_ahead,

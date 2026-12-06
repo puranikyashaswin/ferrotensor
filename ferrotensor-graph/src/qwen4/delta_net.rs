@@ -210,8 +210,9 @@ impl GatedDeltaNet {
         zeros(&self.recurrent_state);
     }
 
-    /// Runs one token: `x` is the `[1, hidden]` input of the layer (after the
-    /// hyper-connection mix) and the result is its `[1, hidden]` output.
+    /// Runs the tokens of `x` in order: `x` is the `[rows, hidden]` input of
+    /// the layer (after the hyper-connection mix), one row per token, and the
+    /// result is its `[rows, hidden]` output.
     ///
     /// # Errors
     /// Returns a [`Qwen4Error`] when a kernel refuses its sizes or the device
@@ -232,16 +233,17 @@ impl GatedDeltaNet {
             ..
         } = self.config;
         let value_total = value_heads * value_dim;
+        let rows = x.shape.iter().product::<usize>() / self.config.hidden;
 
-        let mixed = self.in_qkv.forward(ctx, engine, x);
-        let z = self.in_z.forward(ctx, engine, x);
-        let b = self.in_b.forward(ctx, engine, x);
-        let a = self.in_a.forward(ctx, engine, x);
+        let mixed = self.in_qkv.forward_rows(ctx, engine, x, rows);
+        let z = self.in_z.forward_rows(ctx, engine, x, rows);
+        let b = self.in_b.forward_rows(ctx, engine, x, rows);
+        let a = self.in_a.forward_rows(ctx, engine, x, rows);
 
-        // q and k land in one tensor of 2 * key_heads rows, so one
+        // q and k land in one tensor of 2 * key_heads rows a token, so one
         // normalisation covers both.
-        let qk = UnifiedTensor::empty(ctx, &[2 * key_heads, key_dim]);
-        let v = UnifiedTensor::empty(ctx, &[1, value_total]);
+        let qk = UnifiedTensor::empty(ctx, &[rows * 2 * key_heads, key_dim]);
+        let v = UnifiedTensor::empty(ctx, &[rows, value_total]);
         engine.conv_step_split(
             ctx,
             &mixed,
@@ -250,17 +252,17 @@ impl GatedDeltaNet {
             (&qk, &v),
             (conv_taps, 1),
         )?;
-        let qk_unit = UnifiedTensor::empty(ctx, &[2 * key_heads, key_dim]);
+        let qk_unit = UnifiedTensor::empty(ctx, &[rows * 2 * key_heads, key_dim]);
         engine.l2_norm(ctx, &qk, &qk_unit, 1e-6);
 
-        let beta = UnifiedTensor::empty(ctx, &[1, value_heads]);
+        let beta = UnifiedTensor::empty(ctx, &[rows, value_heads]);
         engine.sigmoid(ctx, &b, &beta);
-        let decay = UnifiedTensor::empty(ctx, &[1, value_heads]);
+        let decay = UnifiedTensor::empty(ctx, &[rows, value_heads]);
         engine
             .exp_gate(ctx, &a, &self.a_log, &self.dt_bias, &decay)
             .map_err(|e| Qwen4Error(e.to_string()))?;
 
-        let core = UnifiedTensor::empty(ctx, &[1, value_total]);
+        let core = UnifiedTensor::empty(ctx, &[rows, value_total]);
         engine.delta_step(
             ctx,
             DeltaDims {
@@ -277,7 +279,7 @@ impl GatedDeltaNet {
             1.0 / (key_dim as f32).sqrt(),
         )?;
 
-        let gated = UnifiedTensor::empty(ctx, &[1, value_total]);
+        let gated = UnifiedTensor::empty(ctx, &[rows, value_total]);
         engine.gated_rms_norm(
             ctx,
             (&core, &z),
@@ -286,6 +288,6 @@ impl GatedDeltaNet {
             (value_dim, eps),
             GateAct::Sigmoid,
         )?;
-        Ok(self.out_proj.forward(ctx, engine, &gated))
+        Ok(self.out_proj.forward_rows(ctx, engine, &gated, rows))
     }
 }

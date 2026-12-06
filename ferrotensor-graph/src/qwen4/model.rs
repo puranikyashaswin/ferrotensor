@@ -3,6 +3,7 @@
 //! attention, n-gram layer, MoE block), the final mixer and the head. One
 //! token goes through [`Qwen4Model::step`]; a prompt is a loop of steps.
 
+mod chunk;
 mod mtp;
 mod snapshot;
 
@@ -508,6 +509,12 @@ impl IndexLayer {
         })
     }
 
+    /// Whether the token at `pos` attends to a selection of the keys, not to
+    /// all of them: the same test as the indexer kernels make.
+    fn selects(&self, pos: usize) -> bool {
+        (pos + 1) / self.shape.group > self.shape.budget_groups
+    }
+
     /// Takes the token at `pos` into the indexer. Returns how many positions
     /// of `selected` the token attends to, or `None` when it attends to all.
     fn step(
@@ -589,9 +596,26 @@ impl AttnLayer {
     }
 }
 
-/// The attention of one token at position `pos` up to the output projection:
-/// writes the key and value into the cache of `a` and returns the attended
-/// values `[1, heads * head_dim]`.
+/// Row `r` of `x`, which holds rows of `width` values, as a tensor of its own.
+fn row_of(
+    ctx: &WgpuContext,
+    engine: &ComputeEngine,
+    x: &UnifiedTensor,
+    r: usize,
+    width: usize,
+) -> UnifiedTensor {
+    if x.shape.iter().product::<usize>() <= width {
+        return x.reshaped(&[1, width]);
+    }
+    let row = UnifiedTensor::empty(ctx, &[1, width]);
+    engine.copy_from_flat(ctx, x, r * width, &row);
+    row
+}
+
+/// The attention of the tokens of `block_input` (`[rows, hidden]`), the first
+/// at position `pos`, up to the output projection: writes their keys and
+/// values into the cache of `a` and returns the attended values `[rows, heads
+/// * head_dim]`. A token attends to the cache up to its own position.
 fn attention_block(
     ctx: &WgpuContext,
     engine: &ComputeEngine,
@@ -601,41 +625,76 @@ fn attention_block(
     block_input: &UnifiedTensor,
     pos: usize,
 ) -> Result<UnifiedTensor, Qwen4Error> {
-    let qg = a.q.forward(ctx, engine, block_input);
-    let k = a.k.forward(ctx, engine, block_input);
-    let v = a.v.forward(ctx, engine, block_input);
+    let rows = block_input.shape.iter().product::<usize>() / config.hidden;
+    let qg = a.q.forward_rows(ctx, engine, block_input, rows);
+    let k = a.k.forward_rows(ctx, engine, block_input, rows);
+    let v = a.v.forward_rows(ctx, engine, block_input, rows);
     let rope = UnifiedTensor::new(
         ctx,
-        &qwen4_rope_table(config.rope_theta, config.rot_dim, pos, 1),
-        &[1, config.rot_dim],
+        &qwen4_rope_table(config.rope_theta, config.rot_dim, pos, rows),
+        &[rows, config.rot_dim],
     );
-    let out = UnifiedTensor::empty(ctx, &[1, config.heads * config.head_dim]);
-    // The indexer sees every token, also while the attention is still dense,
-    // because the keys of the groups are built from the first token on.
-    let kept = match &a.indexer {
-        Some(indexer) => indexer.step(ctx, engine, config, block_input, pos)?,
-        None => None,
-    };
-    let args = Qwen4AttnArgs {
-        qg: &qg,
-        k: &k,
-        v: &v,
+    let out = UnifiedTensor::empty(ctx, &[rows, config.heads * config.head_dim]);
+    let args = |qg, k, v, rope, pos0, out| Qwen4AttnArgs {
+        qg,
+        k,
+        v,
         q_norm: &a.q_norm,
         k_norm: &a.k_norm,
-        rope: &rope,
+        rope,
         k_cache: &a.k_cache,
         v_cache: &a.v_cache,
-        pos0: pos,
-        out: &out,
+        pos0,
+        out,
         eps: config.eps,
     };
-    let run = match (&a.indexer, kept) {
-        (Some(indexer), Some(count)) => {
-            engine.qwen4_attention_selected(ctx, shape, &args, &indexer.selected, count)
-        }
-        _ => engine.qwen4_attention(ctx, shape, &args),
+    let Some(indexer) = &a.indexer else {
+        engine
+            .qwen4_attention(ctx, shape, &args(&qg, &k, &v, &rope, pos, &out))
+            .map_err(Qwen4Error)?;
+        return Ok(out);
     };
-    run.map_err(Qwen4Error)?;
+    // The indexer sees every token, also while the attention is still dense,
+    // because the keys of the groups are built from the first token on.
+    if rows == 1 || !indexer.selects(pos + rows - 1) {
+        // No token of the chunk selects, so each takes its keys into the
+        // indexer in order and the attention is dense over all of them.
+        for r in 0..rows {
+            let row = row_of(ctx, engine, block_input, r, config.hidden);
+            indexer.step(ctx, engine, config, &row, pos + r)?;
+        }
+        engine
+            .qwen4_attention(ctx, shape, &args(&qg, &k, &v, &rope, pos, &out))
+            .map_err(Qwen4Error)?;
+        return Ok(out);
+    }
+    // A token past the dense limit attends to its own selection, and the
+    // list of the indexer holds one token's: the chunk runs token by token
+    // (one index step, then one attention) from its first row on.
+    let width = config.heads * config.head_dim;
+    for r in 0..rows {
+        let at = pos + r;
+        let row = row_of(ctx, engine, block_input, r, config.hidden);
+        let kept = indexer.step(ctx, engine, config, &row, at)?;
+        let qg_r = row_of(ctx, engine, &qg, r, config.heads * 2 * config.head_dim);
+        let k_r = row_of(ctx, engine, &k, r, config.kv_heads * config.head_dim);
+        let v_r = row_of(ctx, engine, &v, r, config.kv_heads * config.head_dim);
+        let rope_r = UnifiedTensor::new(
+            ctx,
+            &qwen4_rope_table(config.rope_theta, config.rot_dim, at, 1),
+            &[1, config.rot_dim],
+        );
+        let out_r = UnifiedTensor::empty(ctx, &[1, width]);
+        let call = args(&qg_r, &k_r, &v_r, &rope_r, at, &out_r);
+        match kept {
+            Some(count) => {
+                engine.qwen4_attention_selected(ctx, shape, &call, &indexer.selected, count)
+            }
+            None => engine.qwen4_attention(ctx, shape, &call),
+        }
+        .map_err(Qwen4Error)?;
+        engine.copy_into_flat(ctx, &out_r, &out, r * width);
+    }
     Ok(out)
 }
 
@@ -1237,7 +1296,7 @@ impl Qwen4Model {
             let layer = &mut done[l];
             let next = ahead.first();
             if let Some(ple) = &mut layer.ple {
-                x = ple.apply(ctx, engine, &x, token)?;
+                x = ple.apply(ctx, engine, &x, &[token])?;
             }
             let mixed = layer.attn_hc.mix(ctx, engine, &x)?;
             let block = match &layer.mixer {

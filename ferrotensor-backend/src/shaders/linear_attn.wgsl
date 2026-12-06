@@ -1,9 +1,12 @@
 // ============================================================================
 // DECODE-STEP KERNELS OF QWEN4: GATED DELTANET, HYPER-CONNECTIONS, N-GRAM PLE
 // ============================================================================
-// Every kernel runs one token. Tensors are f32. A kernel takes its sizes from
-// its parameters and never calls arrayLength, so a pooled buffer that is
-// larger than its tensor can be bound whole.
+// Every kernel runs one token, or the tokens of a prompt chunk as rows: a row
+// goes through the arithmetic of the one-token call, and the two kernels
+// with a carried state walk the rows in order inside one dispatch. Tensors
+// are f32. A kernel takes its sizes from its parameters and never calls
+// arrayLength, so a pooled buffer that is larger than its tensor can be
+// bound whole.
 
 const LA_WG: u32 = 64u;
 
@@ -36,38 +39,43 @@ fn la_row_sum(lid: u32, v: f32) -> f32 {
 // kernel multiplies the input at step t - (K - 1 - k) * dilation, which is the
 // torch conv1d of a left-padded sequence. The output is silu(sum). The state
 // shifts by one row in the same dispatch; each thread owns one channel, so no
-// thread reads another's column.
+// thread reads another's column. With `rows` tokens (x and the outputs laid
+// out [rows, C]) the thread of a channel runs them one after the other.
 @group(0) @binding(0) var<storage, read> cs_x: array<f32>;
 @group(0) @binding(1) var<storage, read_write> cs_state: array<f32>;
 @group(0) @binding(2) var<storage, read> cs_w: array<f32>; // [C, K]
 @group(0) @binding(3) var<storage, read_write> cs_out: array<f32>;
 @group(0) @binding(4) var<storage, read_write> cs_out_hi: array<f32>;
-@group(0) @binding(5) var<uniform> cs_params: vec4<u32>; // C, K, dilation, split
+@group(0) @binding(5) var<uniform> cs_params: array<vec4<u32>, 2>; // [C, K, dilation, split], [rows, 0, 0, 0]
 
-fn conv_step_value(c: u32) -> f32 {
-    let channels = cs_params.x;
-    let taps = cs_params.y;
-    let dilation = cs_params.z;
+fn conv_step_value(c: u32, t: u32) -> f32 {
+    let channels = cs_params[0].x;
+    let taps = cs_params[0].y;
+    let dilation = cs_params[0].z;
     let span = (taps - 1u) * dilation;
+    let x = cs_x[t * channels + c];
     var acc = 0.0;
     for (var k = 0u; k < taps; k++) {
         let lag = (taps - 1u - k) * dilation;
-        var v = cs_x[c];
+        var v = x;
         if (lag > 0u) { v = cs_state[(span - lag) * channels + c]; }
         acc += cs_w[c * taps + k] * v;
     }
     for (var r = 0u; r + 1u < span; r++) {
         cs_state[r * channels + c] = cs_state[(r + 1u) * channels + c];
     }
-    if (span > 0u) { cs_state[(span - 1u) * channels + c] = cs_x[c]; }
+    if (span > 0u) { cs_state[(span - 1u) * channels + c] = x; }
     return la_silu(acc);
 }
 
 @compute @workgroup_size(64)
 fn conv_step(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>) {
     let c = gid.x + gid.y * nwg.x * LA_WG;
-    if (c >= cs_params.x) { return; }
-    cs_out[c] = conv_step_value(c);
+    let channels = cs_params[0].x;
+    if (c >= channels) { return; }
+    for (var t = 0u; t < cs_params[1].x; t++) {
+        cs_out[t * channels + c] = conv_step_value(c, t);
+    }
 }
 
 // The same, writing channels below `split` to cs_out and the rest to
@@ -75,12 +83,16 @@ fn conv_step(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_workgro
 @compute @workgroup_size(64)
 fn conv_step_split(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>) {
     let c = gid.x + gid.y * nwg.x * LA_WG;
-    if (c >= cs_params.x) { return; }
-    let value = conv_step_value(c);
-    if (c < cs_params.w) {
-        cs_out[c] = value;
-    } else {
-        cs_out_hi[c - cs_params.w] = value;
+    let channels = cs_params[0].x;
+    let split = cs_params[0].w;
+    if (c >= channels) { return; }
+    for (var t = 0u; t < cs_params[1].x; t++) {
+        let value = conv_step_value(c, t);
+        if (c < split) {
+            cs_out[t * split + c] = value;
+        } else {
+            cs_out_hi[t * (channels - split) + c - split] = value;
+        }
     }
 }
 
@@ -92,14 +104,17 @@ fn conv_step_split(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_w
 //   S[i, j] += k[i] * delta[j]
 //   out[j] = scale * sum_i S[i, j] q[i]
 // the torch recurrent rule in f32. One workgroup per head; each thread walks
-// the columns j = lid, lid + 64, ... and keeps nothing across columns.
+// the columns j = lid, lid + 64, ... and keeps nothing across columns. With
+// `rows` tokens every input and the output hold one token after the other,
+// and a thread takes its columns through the tokens in order: column j of
+// the state depends only on column j of the token before.
 @group(0) @binding(0) var<storage, read> ds_qk: array<f32>; // q [Hk * dk], then k [Hk * dk]
 @group(0) @binding(1) var<storage, read> ds_v: array<f32>;
 @group(0) @binding(2) var<storage, read> ds_decay: array<f32>;
 @group(0) @binding(3) var<storage, read> ds_beta: array<f32>;
 @group(0) @binding(4) var<storage, read_write> ds_state: array<f32>;
 @group(0) @binding(5) var<storage, read_write> ds_out: array<f32>;
-@group(0) @binding(6) var<uniform> ds_params: array<vec4<u32>, 2>; // [Hv, dk, dv, ratio], [scale bits, 0, 0, 0]
+@group(0) @binding(6) var<uniform> ds_params: array<vec4<u32>, 2>; // [Hv, dk, dv, ratio], [scale bits, rows, 0, 0]
 
 @compute @workgroup_size(64)
 fn delta_step(@builtin(local_invocation_index) lid: u32, @builtin(workgroup_id) wg: vec3<u32>) {
@@ -113,24 +128,28 @@ fn delta_step(@builtin(local_invocation_index) lid: u32, @builtin(workgroup_id) 
     let q_base = key_head * dk;
     let k_base = key_dim + key_head * dk;
     let scale = bitcast<f32>(ds_params[1].x);
-    let decay = ds_decay[h];
-    let beta = ds_beta[h];
     let s_base = h * dk * dv;
-    for (var j = lid; j < dv; j += LA_WG) {
-        var kv = 0.0;
-        for (var i = 0u; i < dk; i++) {
-            let s = ds_state[s_base + i * dv + j] * decay;
-            ds_state[s_base + i * dv + j] = s;
-            kv += s * ds_qk[k_base + i];
+    for (var t = 0u; t < ds_params[1].y; t++) {
+        let qk = t * 2u * key_dim;
+        let vo = t * heads * dv + h * dv;
+        let decay = ds_decay[t * heads + h];
+        let beta = ds_beta[t * heads + h];
+        for (var j = lid; j < dv; j += LA_WG) {
+            var kv = 0.0;
+            for (var i = 0u; i < dk; i++) {
+                let s = ds_state[s_base + i * dv + j] * decay;
+                ds_state[s_base + i * dv + j] = s;
+                kv += s * ds_qk[qk + k_base + i];
+            }
+            let delta = (ds_v[vo + j] - kv) * beta;
+            var o = 0.0;
+            for (var i = 0u; i < dk; i++) {
+                let s = ds_state[s_base + i * dv + j] + ds_qk[qk + k_base + i] * delta;
+                ds_state[s_base + i * dv + j] = s;
+                o += s * ds_qk[qk + q_base + i];
+            }
+            ds_out[vo + j] = o * scale;
         }
-        let delta = (ds_v[h * dv + j] - kv) * beta;
-        var o = 0.0;
-        for (var i = 0u; i < dk; i++) {
-            let s = ds_state[s_base + i * dv + j] + ds_qk[k_base + i] * delta;
-            ds_state[s_base + i * dv + j] = s;
-            o += s * ds_qk[q_base + i];
-        }
-        ds_out[h * dv + j] = o * scale;
     }
 }
 
@@ -192,61 +211,67 @@ fn group_rms_norm(@builtin(local_invocation_index) lid: u32, @builtin(workgroup_
 }
 
 // --- 5. Hyper-connection mix ---
-// out[i] = mean over the G streams of up[g, i] * normed[g, i], with both
-// inputs laid out [G, H].
+// out[t, i] = mean over the G streams of up[t, g, i] * normed[t, g, i], with
+// both inputs laid out [rows, G, H].
 @group(0) @binding(0) var<storage, read> hm_up: array<f32>;
 @group(0) @binding(1) var<storage, read> hm_normed: array<f32>;
 @group(0) @binding(2) var<storage, read_write> hm_out: array<f32>;
-@group(0) @binding(3) var<uniform> hm_params: vec4<u32>; // H, G, 0, 0
+@group(0) @binding(3) var<uniform> hm_params: vec4<u32>; // H, G, rows, 0
 
 @compute @workgroup_size(64)
 fn hc_mix(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>) {
-    let i = gid.x + gid.y * nwg.x * LA_WG;
+    let n = gid.x + gid.y * nwg.x * LA_WG;
     let hidden = hm_params.x;
-    if (i >= hidden) { return; }
+    if (n >= hidden * hm_params.z) { return; }
+    let at = (n / hidden) * hm_params.y * hidden + n % hidden;
     var sum = 0.0;
     for (var g = 0u; g < hm_params.y; g++) {
-        sum += hm_up[g * hidden + i] * hm_normed[g * hidden + i];
+        sum += hm_up[at + g * hidden] * hm_normed[at + g * hidden];
     }
-    hm_out[i] = sum / f32(hm_params.y);
+    hm_out[n] = sum / f32(hm_params.y);
 }
 
 // --- 6. Hyper-connection combine, and the broadcast scale of the n-gram gate ---
-// hc_combine: out[g, i] = res[g, i] + scale * coef[g] * block[i], where the
-// coefficient is the sigmoid of the injection projection and the scale is 2.
-// group_scale: out[g, i] = scale * coef[g] * block[i].
+// hc_combine: out[t, g, i] = res[t, g, i] + scale * coef[t, g] * block[t, i],
+// where the coefficient is the sigmoid of the injection projection and the
+// scale is 2.
+// group_scale: out[t, g, i] = scale * coef[t, g] * block[t, i].
 @group(0) @binding(0) var<storage, read> hb_res: array<f32>;
 @group(0) @binding(1) var<storage, read> hb_block: array<f32>;
 @group(0) @binding(2) var<storage, read> hb_coef: array<f32>;
 @group(0) @binding(3) var<storage, read_write> hb_out: array<f32>;
-@group(0) @binding(4) var<uniform> hb_params: vec4<u32>; // H, G, scale bits, 0
+@group(0) @binding(4) var<uniform> hb_params: vec4<u32>; // H, G, scale bits, rows
 
 @compute @workgroup_size(64)
 fn hc_combine(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>) {
     let n = gid.x + gid.y * nwg.x * LA_WG;
     let hidden = hb_params.x;
-    if (n >= hidden * hb_params.y) { return; }
-    let g = n / hidden;
-    hb_out[n] = hb_res[n] + (bitcast<f32>(hb_params.z) * hb_coef[g]) * hb_block[n % hidden];
+    let row = hidden * hb_params.y;
+    if (n >= row * hb_params.w) { return; }
+    let t = n / row;
+    hb_out[n] = hb_res[n]
+        + (bitcast<f32>(hb_params.z) * hb_coef[n / hidden]) * hb_block[t * hidden + n % hidden];
 }
 
 @group(0) @binding(0) var<storage, read> gs_block: array<f32>;
 @group(0) @binding(1) var<storage, read> gs_coef: array<f32>;
 @group(0) @binding(2) var<storage, read_write> gs_out: array<f32>;
-@group(0) @binding(3) var<uniform> gs_params: vec4<u32>; // H, G, scale bits, 0
+@group(0) @binding(3) var<uniform> gs_params: vec4<u32>; // H, G, scale bits, rows
 
 @compute @workgroup_size(64)
 fn group_scale(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>) {
     let n = gid.x + gid.y * nwg.x * LA_WG;
     let hidden = gs_params.x;
-    if (n >= hidden * gs_params.y) { return; }
-    gs_out[n] = (bitcast<f32>(gs_params.z) * gs_coef[n / hidden]) * gs_block[n % hidden];
+    let row = hidden * gs_params.y;
+    if (n >= row * gs_params.w) { return; }
+    gs_out[n] = (bitcast<f32>(gs_params.z) * gs_coef[n / hidden])
+        * gs_block[(n / row) * hidden + n % hidden];
 }
 
 // --- 7. The n-gram gate ---
 // gate[g] = s(sum_i key[g, i] * query[g, i] / divisor), where s(x) =
 // sqrt(max(|x|, 1e-6)) * sign(x) and the divisor is sqrt(H). One workgroup
-// per stream g.
+// per stream g; the streams of several tokens are more values of g.
 @group(0) @binding(0) var<storage, read> pg_key: array<f32>;
 @group(0) @binding(1) var<storage, read> pg_query: array<f32>;
 @group(0) @binding(2) var<storage, read_write> pg_out: array<f32>;

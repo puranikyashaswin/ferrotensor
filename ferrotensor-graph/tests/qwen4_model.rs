@@ -314,6 +314,219 @@ fn a_prompt_without_the_head_gives_the_logits_of_a_loop_of_steps() {
     assert!(model.prefill(&ctx, &engine, &[]).is_err());
 }
 
+fn argmax(logits: &[f32]) -> u32 {
+    let best = logits
+        .iter()
+        .enumerate()
+        .max_by(|a, b| a.1.partial_cmp(b.1).unwrap())
+        .unwrap();
+    best.0 as u32
+}
+
+fn max_abs_diff(a: &[f32], b: &[f32]) -> f32 {
+    assert_eq!(a.len(), b.len());
+    a.iter()
+        .zip(b)
+        .map(|(x, y)| (x - y).abs())
+        .fold(0.0, f32::max)
+}
+
+/// The largest difference a chunked prompt may have from the loop of steps
+/// on the tiny fixture, whose largest logit is 0.408: a chunk sums the
+/// experts of a token wave by wave and runs the dense layers as matmuls of
+/// several rows, so the last bits differ. The largest differences measured
+/// on an Apple M2 are 9.9e-7 with f32 slots and 4.9e-6 with q4 slots.
+const CHUNK_TOLERANCE: f32 = 2e-5;
+
+/// The first 12 tokens of a fixture sequence as a chunked prompt, then
+/// `more` greedy tokens: returns the logits after the prompt and the tokens.
+fn chunked_then_greedy(
+    ctx: &WgpuContext,
+    engine: &ComputeEngine,
+    model: &mut Qwen4Model,
+    prompt: &[u32],
+    chunk: usize,
+    more: usize,
+) -> (Vec<f32>, Vec<u32>) {
+    model.reset(ctx);
+    let after = model
+        .prefill_chunked(ctx, engine, prompt, chunk)
+        .expect("prefill");
+    let mut logits = after.clone();
+    let mut tokens = Vec::new();
+    for _ in 0..more {
+        let next = argmax(&logits);
+        tokens.push(next);
+        logits = model.step(ctx, engine, next).expect("step");
+    }
+    (after, tokens)
+}
+
+/// Checks that a chunk of one token gives the logits of a step bit for bit,
+/// with `source` and `options`: it takes every branch of the chunk code with
+/// the arithmetic of a step.
+fn check_one_token_chunks(dir: &Path, source: Arc<dyn Qwen4Source>, options: Qwen4Options) {
+    let ctx = pollster::block_on(WgpuContext::new());
+    let engine = ComputeEngine::new(&ctx);
+    let mut model = Qwen4Model::build(&ctx, config(dir), source, options).expect("build");
+    let tokens = first_sequence(dir);
+    let before = model.expert_stats();
+    let want = step_logits(&ctx, &engine, &mut model, &tokens);
+    let steps = model.expert_stats().since(before);
+
+    model.reset(&ctx);
+    let before = model.expert_stats();
+    for (t, &token) in tokens.iter().enumerate() {
+        // A chunk size of 2 with one token: the chunk code, one row.
+        let got = model
+            .prefill_chunked(&ctx, &engine, &[token], 2)
+            .expect("chunk");
+        assert_eq!(differing(&want[t], &got), 0, "token {t}");
+    }
+    assert_eq!(model.position(), 16);
+    // The same picks in the same layers. The loads differ, since the second
+    // run starts with the experts the first one left in the slots.
+    let chunks = model.expert_stats().since(before);
+    assert_eq!(chunks.layer_tokens, steps.layer_tokens);
+    assert_eq!(chunks.hits + chunks.misses, steps.hits + steps.misses);
+}
+
+/// One-token chunks in a pool of 3 f32 slots that loads experts on the way.
+#[test]
+#[ignore = "needs a GPU and QWEN4_TINY_FIXTURE"]
+fn a_chunk_of_one_token_gives_the_logits_of_a_step() {
+    let Some(dir) = fixture("QWEN4_TINY_FIXTURE") else {
+        return;
+    };
+    let source: Arc<dyn Qwen4Source> = Arc::new(DirSource::open(&dir).expect("checkpoint"));
+    let options = Qwen4Options {
+        expert_slots: 3,
+        ..exact()
+    };
+    check_one_token_chunks(&dir, source, options);
+}
+
+/// Checks a prompt run in chunks of 2, 5 (a part chunk at the end), 12 and
+/// 16 against the loop of steps of the same model: the logits after the
+/// prompt within `tolerance`, the same 8 greedy tokens after it, fewer loads,
+/// and, with `reference`, the transformers logits of the last position of
+/// the whole 16-token sequence within the 1e-3 of the step tests.
+fn check_chunks(
+    dir: &Path,
+    source: Arc<dyn Qwen4Source>,
+    options: Qwen4Options,
+    tolerance: f32,
+    reference: bool,
+) {
+    let ctx = pollster::block_on(WgpuContext::new());
+    let engine = ComputeEngine::new(&ctx);
+    let cfg = config(dir);
+    let vocab = cfg.vocab;
+    let mut model = Qwen4Model::build(&ctx, cfg, source, options).expect("build");
+    let tokens = first_sequence(dir);
+    let transformers = read_npy(&dir.join("logits_0.npy"));
+    let transformers: Vec<f32> = transformers.data[15 * vocab..16 * vocab]
+        .iter()
+        .map(|&v| v as f32)
+        .collect();
+
+    let before = model.expert_stats();
+    let (want, want_tokens) = chunked_then_greedy(&ctx, &engine, &mut model, &tokens[..12], 1, 8);
+    let loop_stats = model.expert_stats().since(before);
+    for chunk in [2, 5, 12, 16] {
+        let before = model.expert_stats();
+        let (got, got_tokens) =
+            chunked_then_greedy(&ctx, &engine, &mut model, &tokens[..12], chunk, 8);
+        let stats = model.expert_stats().since(before);
+        let diff = max_abs_diff(&want, &got);
+        eprintln!(
+            "chunk {chunk}: max logit diff {diff:e} after the prompt, misses {} against {} of the loop, greedy {got_tokens:?}",
+            stats.misses, loop_stats.misses
+        );
+        assert!(diff <= tolerance, "chunk {chunk}: {diff:e}");
+        assert_eq!(got_tokens, want_tokens, "chunk {chunk}");
+        // An expert that several tokens of a chunk pick is loaded once.
+        assert!(stats.misses < loop_stats.misses, "chunk {chunk}");
+
+        model.reset(&ctx);
+        let last = model
+            .prefill_chunked(&ctx, &engine, &tokens, chunk)
+            .expect("prefill");
+        if reference {
+            let diff = max_abs_diff(&transformers, &last);
+            eprintln!("chunk {chunk}: max logit diff {diff:e} from transformers at position 15");
+            assert!(diff <= 1e-3, "chunk {chunk}: {diff:e}");
+            assert_eq!(argmax(&last), argmax(&transformers), "chunk {chunk}");
+        }
+    }
+
+    // 12 tokens in chunks of 5, 5 and 2 over 4 layers: every token runs the
+    // expert blocks of 3 layers, and the last one that of the last layer.
+    model.reset(&ctx);
+    let before = model.expert_stats();
+    model
+        .prefill_chunked(&ctx, &engine, &tokens[..12], 5)
+        .expect("prefill");
+    assert_eq!(model.position(), 12);
+    assert_eq!(model.expert_stats().since(before).layer_tokens, 12 * 3 + 1);
+
+    // Without logits: 11 tokens in chunks, then the step of the twelfth.
+    model.reset(&ctx);
+    model
+        .advance_chunked(&ctx, &engine, &tokens[..11], 4)
+        .expect("advance");
+    let got = model.step(&ctx, &engine, tokens[11]).expect("step");
+    assert!(max_abs_diff(&want, &got) <= tolerance);
+    assert!(model.prefill_chunked(&ctx, &engine, &[], 4).is_err());
+    model
+        .advance_chunked(&ctx, &engine, &[], 4)
+        .expect("no tokens");
+}
+
+/// Chunked prompts in a pool of 3 f32 slots, also against transformers.
+#[test]
+#[ignore = "needs a GPU and QWEN4_TINY_FIXTURE"]
+fn a_chunked_prompt_gives_the_logits_and_the_greedy_tokens_of_a_loop_of_steps() {
+    let Some(dir) = fixture("QWEN4_TINY_FIXTURE") else {
+        return;
+    };
+    let source: Arc<dyn Qwen4Source> = Arc::new(DirSource::open(&dir).expect("checkpoint"));
+    let options = Qwen4Options {
+        expert_slots: 3,
+        ..exact()
+    };
+    check_chunks(&dir, source, options, CHUNK_TOLERANCE, true);
+}
+
+/// Chunked prompts on the packed model with 3 q4 slots and each way of
+/// reading: on the step's thread, by the reader pool per wave, and with the
+/// guesses of the steps before and after a chunk.
+#[test]
+#[ignore = "needs a GPU, QWEN4_TINY_FIXTURE and QWEN4_TINY_PACK"]
+fn a_chunked_prompt_on_a_q4_pack_gives_the_greedy_tokens_of_a_loop_of_steps() {
+    let (Some(dir), Some(pack)) = (fixture("QWEN4_TINY_FIXTURE"), fixture("QWEN4_TINY_PACK"))
+    else {
+        return;
+    };
+    for read_ahead in [
+        ReadAheadMode::Off,
+        ReadAheadMode::Layer,
+        ReadAheadMode::Predict,
+    ] {
+        eprintln!("read-ahead {read_ahead:?}");
+        let options = Qwen4Options {
+            q4_experts: true,
+            expert_slots: 3,
+            read_ahead,
+            read_threads: 2,
+            ..exact()
+        };
+        let source: Arc<dyn Qwen4Source> = Arc::new(PackSource::open(&pack).expect("pack"));
+        check_one_token_chunks(&dir, source.clone(), options);
+        check_chunks(&dir, source, options, CHUNK_TOLERANCE, false);
+    }
+}
+
 /// Runs the first sequence of the fixture in `dir` through a pool of 4 slots
 /// and through one that goes to 8, 3 and 6 slots on the way, and checks that
 /// the logits agree bit for bit and that a resize keeps the experts in the

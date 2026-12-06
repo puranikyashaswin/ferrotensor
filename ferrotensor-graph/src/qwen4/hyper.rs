@@ -86,7 +86,8 @@ impl HyperConnection {
     }
 
     /// The block input `mean over g of sigmoid(up(silu(down(n)))) * n`, where
-    /// `n` is the grouped RMSNorm of `streams_in` (`[1, streams * hidden]`).
+    /// `n` is the grouped RMSNorm of `streams_in` (`[rows, streams * hidden]`,
+    /// one row per token).
     ///
     /// # Errors
     /// Returns a [`Qwen4Error`] when a kernel refuses its sizes.
@@ -97,7 +98,8 @@ impl HyperConnection {
         streams_in: &UnifiedTensor,
     ) -> Result<HyperMixed, Qwen4Error> {
         let total = self.hidden * self.streams;
-        let normed = UnifiedTensor::empty(ctx, &[1, total]);
+        let rows = streams_in.shape.iter().product::<usize>() / total;
+        let normed = UnifiedTensor::empty(ctx, &[rows, total]);
         engine.group_rms_norm(
             ctx,
             streams_in,
@@ -106,13 +108,13 @@ impl HyperConnection {
             (self.hidden, self.streams),
             self.eps,
         )?;
-        let low = self.down.forward(ctx, engine, &normed);
+        let low = self.down.forward_rows(ctx, engine, &normed, rows);
         let low_act = UnifiedTensor::empty(ctx, &low.shape);
         engine.silu(ctx, &low, &low_act);
-        let up = self.up.forward(ctx, engine, &low_act);
-        let weights = UnifiedTensor::empty(ctx, &[1, total]);
+        let up = self.up.forward_rows(ctx, engine, &low_act, rows);
+        let weights = UnifiedTensor::empty(ctx, &[rows, total]);
         engine.sigmoid(ctx, &up, &weights);
-        let block_input = UnifiedTensor::empty(ctx, &[1, self.hidden]);
+        let block_input = UnifiedTensor::empty(ctx, &[rows, self.hidden]);
         engine.hc_mix(
             ctx,
             &weights,
@@ -122,8 +124,8 @@ impl HyperConnection {
         )?;
         let coef = match &self.inject {
             Some(inject) => {
-                let raw = inject.forward(ctx, engine, &normed);
-                let gate = UnifiedTensor::empty(ctx, &[1, self.streams]);
+                let raw = inject.forward_rows(ctx, engine, &normed, rows);
+                let gate = UnifiedTensor::empty(ctx, &[rows, self.streams]);
                 engine.sigmoid(ctx, &raw, &gate);
                 Some(gate)
             }
@@ -133,7 +135,7 @@ impl HyperConnection {
     }
 
     /// The new streams `streams_in[g] + 2 * sigmoid(inject(n))[g] * block_out`
-    /// for the block output `block_out` (`[1, hidden]`).
+    /// for the block output `block_out` (`[rows, hidden]`).
     ///
     /// # Errors
     /// Returns a [`Qwen4Error`] when this connection has no combine (it is the
@@ -149,7 +151,7 @@ impl HyperConnection {
         let coef = mixed.coef.as_ref().ok_or_else(|| {
             Qwen4Error("combine: this hyper-connection has no block_inject_weight".to_string())
         })?;
-        let out = UnifiedTensor::empty(ctx, &[1, self.hidden * self.streams]);
+        let out = UnifiedTensor::empty(ctx, &streams_in.shape);
         engine.hc_combine(
             ctx,
             (streams_in, block_out, coef),

@@ -1,5 +1,6 @@
 //! Decode-step kernels of Qwen4's Gated DeltaNet layer, hyper-connections and
-//! n-gram embedding layer (see linear_attn.wgsl). Each method runs one token.
+//! n-gram embedding layer (see linear_attn.wgsl). Each method runs one token,
+//! or the tokens of a prompt chunk when its tensors hold several rows.
 
 use super::{groups64, immediate_params, uniform, ComputeEngine, Kernel};
 use crate::{UnifiedTensor, WgpuContext};
@@ -97,6 +98,18 @@ fn need(name: &str, t: &UnifiedTensor, expected: usize) -> Result<(), LinearAttn
     }
 }
 
+/// The rows `t` holds when one row is `row` values: the tokens of a call.
+fn rows_of(name: &str, t: &UnifiedTensor, row: usize) -> Result<usize, LinearAttnError> {
+    if row > 0 && len(t) >= row && len(t).is_multiple_of(row) {
+        Ok(len(t) / row)
+    } else {
+        Err(LinearAttnError(format!(
+            "{name} has {} elements, the kernel needs rows of {row}",
+            len(t)
+        )))
+    }
+}
+
 fn to_u32(what: &str, n: usize) -> Result<u32, LinearAttnError> {
     u32::try_from(n).map_err(|_| LinearAttnError(format!("{what} {n} does not fit in a u32")))
 }
@@ -125,7 +138,9 @@ impl ComputeEngine {
     /// `x` and `out` hold `channels` values, `weight` is `[channels, taps]` and
     /// `state` is `[(taps - 1) * dilation, channels]`, the earlier inputs with
     /// the oldest first (zeros before the first token). The call shifts the
-    /// state by one row and appends `x`.
+    /// state by one row and appends `x`. With `rows * channels` values in `x`
+    /// and `out` the call runs that many tokens in order, with the result of
+    /// as many calls.
     ///
     /// # Errors
     /// Returns a [`LinearAttnError`] when a tensor has the wrong size or the
@@ -139,9 +154,10 @@ impl ComputeEngine {
         out: &UnifiedTensor,
         (taps, dilation): (usize, usize),
     ) -> Result<(), LinearAttnError> {
-        let channels = len(x);
+        let channels = len(weight) / taps.max(1);
         self.conv_check(channels, state, weight, taps, dilation)?;
-        need("out", out, channels)?;
+        let rows = rows_of("x", x, channels)?;
+        need("out", out, rows * channels)?;
         let kernels = self.linear_attn_kernels(ctx)?;
         let params = uniform(
             ctx,
@@ -149,6 +165,10 @@ impl ComputeEngine {
                 to_u32("channels", channels)?,
                 to_u32("taps", taps)?,
                 to_u32("dilation", dilation)?,
+                0,
+                to_u32("rows", rows)?,
+                0,
+                0,
                 0,
             ]),
         );
@@ -173,7 +193,7 @@ impl ComputeEngine {
     ///
     /// # Errors
     /// As [`conv_step`](Self::conv_step); `lo` and `hi` must hold `split` and
-    /// `channels - split` elements.
+    /// `channels - split` elements for each row of `x`.
     pub fn conv_step_split(
         &self,
         ctx: &WgpuContext,
@@ -183,15 +203,17 @@ impl ComputeEngine {
         (lo, hi): (&UnifiedTensor, &UnifiedTensor),
         (taps, dilation): (usize, usize),
     ) -> Result<(), LinearAttnError> {
-        let channels = len(x);
+        let channels = len(weight) / taps.max(1);
         self.conv_check(channels, state, weight, taps, dilation)?;
-        let split = len(lo);
-        need("hi", hi, channels.saturating_sub(split))?;
-        if split > channels {
+        let rows = rows_of("x", x, channels)?;
+        if !len(lo).is_multiple_of(rows) || len(lo) / rows > channels {
             return Err(LinearAttnError(format!(
-                "lo has {split} elements, more than the {channels} channels"
+                "lo has {} elements for {rows} rows of at most {channels} channels",
+                len(lo)
             )));
         }
+        let split = len(lo) / rows;
+        need("hi", hi, rows * (channels - split))?;
         let kernels = self.linear_attn_kernels(ctx)?;
         let params = uniform(
             ctx,
@@ -200,6 +222,10 @@ impl ComputeEngine {
                 to_u32("taps", taps)?,
                 to_u32("dilation", dilation)?,
                 to_u32("split", split)?,
+                to_u32("rows", rows)?,
+                0,
+                0,
+                0,
             ]),
         );
         self.run(
@@ -240,7 +266,9 @@ impl ComputeEngine {
     /// `v`, the per-head `decay` (already `exp(g)`) and `beta`. `state` is
     /// `[value_heads, key_dim, value_dim]`, updated in place; `out` is
     /// `[value_heads * value_dim]`. `q_scale` multiplies every output; the
-    /// model passes `1 / sqrt(key_dim)`.
+    /// model passes `1 / sqrt(key_dim)`. When `v` holds several tokens, so do
+    /// `qk`, `decay`, `beta` and `out`, one token after the other, and the
+    /// call runs them in order with the result of as many calls.
     ///
     /// # Errors
     /// Returns a [`LinearAttnError`] when a tensor has the wrong size, when
@@ -280,12 +308,12 @@ impl ComputeEngine {
         if value_heads > MAX_ROWS {
             return Err(LinearAttnError(format!("{value_heads} heads are too many")));
         }
-        need("qk", qk, 2 * key_heads * key_dim)?;
-        need("v", v, value_heads * value_dim)?;
-        need("decay", decay, value_heads)?;
-        need("beta", beta, value_heads)?;
+        let rows = rows_of("v", v, value_heads * value_dim)?;
+        need("qk", qk, rows * 2 * key_heads * key_dim)?;
+        need("decay", decay, rows * value_heads)?;
+        need("beta", beta, rows * value_heads)?;
         need("state", state, value_heads * key_dim * value_dim)?;
-        need("out", out, value_heads * value_dim)?;
+        need("out", out, rows * value_heads * value_dim)?;
         let kernels = self.linear_attn_kernels(ctx)?;
         let params = uniform(
             ctx,
@@ -295,7 +323,7 @@ impl ComputeEngine {
                 to_u32("value dim", value_dim)?,
                 to_u32("head ratio", value_heads / key_heads)?,
                 q_scale.to_bits(),
-                0,
+                to_u32("rows", rows)?,
                 0,
                 0,
             ]),
@@ -431,7 +459,8 @@ impl ComputeEngine {
 
     /// The hyper-connection mix:
     /// `out[i] = mean over g of up[g, i] * normed[g, i]`, for `up` and
-    /// `normed` of `streams * hidden` values and `out` of `hidden`.
+    /// `normed` of `streams * hidden` values and `out` of `hidden`, or of
+    /// that many for each row of `out`.
     ///
     /// # Errors
     /// Returns a [`LinearAttnError`] when a tensor has the wrong size or the
@@ -449,13 +478,18 @@ impl ComputeEngine {
                 "hc_mix needs a hidden size and streams".to_string(),
             ));
         }
-        need("up", up, hidden * streams)?;
-        need("normed", normed, hidden * streams)?;
-        need("out", out, hidden)?;
+        let rows = rows_of("out", out, hidden)?;
+        need("up", up, rows * hidden * streams)?;
+        need("normed", normed, rows * hidden * streams)?;
         let kernels = self.linear_attn_kernels(ctx)?;
         let params = uniform(
             ctx,
-            bytemuck::cast_slice(&[to_u32("hidden", hidden)?, to_u32("streams", streams)?, 0, 0]),
+            bytemuck::cast_slice(&[
+                to_u32("hidden", hidden)?,
+                to_u32("streams", streams)?,
+                to_u32("rows", rows)?,
+                0,
+            ]),
         );
         self.run(
             ctx,
@@ -466,7 +500,7 @@ impl ComputeEngine {
                 (2, out.buffer()),
                 (3, &params),
             ],
-            groups64(hidden),
+            groups64(rows * hidden),
         );
         Ok(())
     }
@@ -474,8 +508,8 @@ impl ComputeEngine {
     /// The hyper-connection combine:
     /// `out[g, i] = res[g, i] + scale * coef[g] * block[i]`, for `res` and
     /// `out` of `streams * hidden` values, `block` of `hidden` and `coef` of
-    /// `streams`. The model passes `scale = 2` and the sigmoid of the
-    /// injection projection as `coef`.
+    /// `streams`, or of that many for each row of `block`. The model passes
+    /// `scale = 2` and the sigmoid of the injection projection as `coef`.
     ///
     /// # Errors
     /// Returns a [`LinearAttnError`] when a tensor has the wrong size or the
@@ -493,10 +527,10 @@ impl ComputeEngine {
                 "hc_combine needs a hidden size and streams".to_string(),
             ));
         }
-        need("res", res, hidden * streams)?;
-        need("block", block, hidden)?;
-        need("coef", coef, streams)?;
-        need("out", out, hidden * streams)?;
+        let rows = rows_of("block", block, hidden)?;
+        need("res", res, rows * hidden * streams)?;
+        need("coef", coef, rows * streams)?;
+        need("out", out, rows * hidden * streams)?;
         let kernels = self.linear_attn_kernels(ctx)?;
         let params = uniform(
             ctx,
@@ -504,7 +538,7 @@ impl ComputeEngine {
                 to_u32("hidden", hidden)?,
                 to_u32("streams", streams)?,
                 scale.to_bits(),
-                0,
+                to_u32("rows", rows)?,
             ]),
         );
         self.run(
@@ -517,13 +551,14 @@ impl ComputeEngine {
                 (3, out.buffer()),
                 (4, &params),
             ],
-            groups64(hidden * streams),
+            groups64(rows * hidden * streams),
         );
         Ok(())
     }
 
     /// `out[g, i] = scale * coef[g] * block[i]`: one vector scaled by a
     /// coefficient per stream, which is how the n-gram layer gates its value.
+    /// `block` may hold several rows, each with its own `streams` coefficients.
     ///
     /// # Errors
     /// Returns a [`LinearAttnError`] when a tensor has the wrong size or the
@@ -541,9 +576,9 @@ impl ComputeEngine {
                 "group_scale needs a hidden size and streams".to_string(),
             ));
         }
-        need("block", block, hidden)?;
-        need("coef", coef, streams)?;
-        need("out", out, hidden * streams)?;
+        let rows = rows_of("block", block, hidden)?;
+        need("coef", coef, rows * streams)?;
+        need("out", out, rows * hidden * streams)?;
         let kernels = self.linear_attn_kernels(ctx)?;
         let params = uniform(
             ctx,
@@ -551,7 +586,7 @@ impl ComputeEngine {
                 to_u32("hidden", hidden)?,
                 to_u32("streams", streams)?,
                 scale.to_bits(),
-                0,
+                to_u32("rows", rows)?,
             ]),
         );
         self.run(
@@ -563,7 +598,7 @@ impl ComputeEngine {
                 (2, out.buffer()),
                 (3, &params),
             ],
-            groups64(hidden * streams),
+            groups64(rows * hidden * streams),
         );
         Ok(())
     }
@@ -571,7 +606,7 @@ impl ComputeEngine {
     /// The n-gram gate before its sigmoid:
     /// `s(sum_i key[g, i] * query[g, i] / divisor)` per stream `g`, where
     /// `s(x) = sqrt(max(|x|, 1e-6)) * sign(x)`. The model's divisor is
-    /// `sqrt(hidden)`.
+    /// `sqrt(hidden)`. `out` may hold the `streams` gates of several tokens.
     ///
     /// # Errors
     /// Returns a [`LinearAttnError`] when a tensor has the wrong size, the
@@ -584,14 +619,18 @@ impl ComputeEngine {
         (hidden, streams): (usize, usize),
         divisor: f32,
     ) -> Result<(), LinearAttnError> {
-        if hidden == 0 || streams == 0 || streams > MAX_ROWS {
-            return Err(LinearAttnError(format!(
-                "ple_gate needs a hidden size and 1 to {MAX_ROWS} streams, got {hidden} and {streams}"
-            )));
+        if hidden == 0 || streams == 0 {
+            return Err(LinearAttnError(
+                "ple_gate needs a hidden size and streams".to_string(),
+            ));
+        }
+        // The streams of every token: the kernel takes each as one more stream.
+        let streams = rows_of("out", out, streams)? * streams;
+        if streams > MAX_ROWS {
+            return Err(LinearAttnError(format!("{streams} streams are too many")));
         }
         need("key", key, hidden * streams)?;
         need("query", query, hidden * streams)?;
-        need("out", out, streams)?;
         let kernels = self.linear_attn_kernels(ctx)?;
         let params = uniform(
             ctx,

@@ -540,8 +540,9 @@ impl NgramPle {
         Ok((ids, embedding))
     }
 
-    /// Runs one token: `hidden_streams` is the `[1, streams * hidden]` input of
-    /// the decoder layer and the result is that input plus the layer's output.
+    /// Runs `tokens` in order: `hidden_streams` is the `[tokens, streams *
+    /// hidden]` input of the decoder layer, one row per token, and the result
+    /// is that input plus the layer's output.
     ///
     /// # Errors
     /// Returns a [`Qwen4Error`] when the table lacks a row or a kernel refuses
@@ -551,7 +552,7 @@ impl NgramPle {
         ctx: &WgpuContext,
         engine: &ComputeEngine,
         hidden_streams: &UnifiedTensor,
-        token: u32,
+        tokens: &[u32],
     ) -> Result<UnifiedTensor, Qwen4Error> {
         let NgramConfig {
             hidden,
@@ -562,11 +563,15 @@ impl NgramPle {
             ..
         } = self.config;
         let total = hidden * streams;
-        let (_, embedding) = self.embed_rows(token)?;
+        let rows = tokens.len();
+        let mut embedding = Vec::new();
+        for &token in tokens {
+            embedding.extend(self.embed_rows(token)?.1);
+        }
         let embedding = vector(ctx, &embedding);
 
-        let key = self.key_proj.forward(ctx, engine, &embedding);
-        let key_normed = UnifiedTensor::empty(ctx, &[1, total]);
+        let key = self.key_proj.forward_rows(ctx, engine, &embedding, rows);
+        let key_normed = UnifiedTensor::empty(ctx, &[rows, total]);
         engine.group_rms_norm(
             ctx,
             &key,
@@ -575,8 +580,8 @@ impl NgramPle {
             (hidden, streams),
             eps,
         )?;
-        let value = self.value_proj.forward(ctx, engine, &embedding);
-        let query_normed = UnifiedTensor::empty(ctx, &[1, total]);
+        let value = self.value_proj.forward_rows(ctx, engine, &embedding, rows);
+        let query_normed = UnifiedTensor::empty(ctx, &[rows, total]);
         engine.group_rms_norm(
             ctx,
             hidden_streams,
@@ -586,7 +591,7 @@ impl NgramPle {
             eps,
         )?;
 
-        let gate = UnifiedTensor::empty(ctx, &[1, streams]);
+        let gate = UnifiedTensor::empty(ctx, &[rows, streams]);
         engine.ple_gate(
             ctx,
             (&key_normed, &query_normed),
@@ -594,12 +599,12 @@ impl NgramPle {
             (hidden, streams),
             (hidden as f32).sqrt(),
         )?;
-        let gate_sigmoid = UnifiedTensor::empty(ctx, &[1, streams]);
+        let gate_sigmoid = UnifiedTensor::empty(ctx, &[rows, streams]);
         engine.sigmoid(ctx, &gate, &gate_sigmoid);
-        let gated = UnifiedTensor::empty(ctx, &[1, total]);
+        let gated = UnifiedTensor::empty(ctx, &[rows, total]);
         engine.group_scale(ctx, (&value, &gate_sigmoid), &gated, (hidden, streams), 1.0)?;
 
-        let gated_normed = UnifiedTensor::empty(ctx, &[1, total]);
+        let gated_normed = UnifiedTensor::empty(ctx, &[rows, total]);
         engine.group_rms_norm(
             ctx,
             &gated,
@@ -608,7 +613,7 @@ impl NgramPle {
             (hidden, streams),
             eps,
         )?;
-        let conv = UnifiedTensor::empty(ctx, &[1, total]);
+        let conv = UnifiedTensor::empty(ctx, &[rows, total]);
         engine.conv_step(
             ctx,
             &gated_normed,
@@ -617,9 +622,9 @@ impl NgramPle {
             &conv,
             (conv_taps, ngram_size),
         )?;
-        let layer_out = UnifiedTensor::empty(ctx, &[1, total]);
+        let layer_out = UnifiedTensor::empty(ctx, &[rows, total]);
         engine.add(ctx, &gated, &conv, &layer_out);
-        let out = UnifiedTensor::empty(ctx, &[1, total]);
+        let out = UnifiedTensor::empty(ctx, &[rows, total]);
         engine.add(ctx, hidden_streams, &layer_out, &out);
         Ok(out)
     }
