@@ -33,9 +33,10 @@ use template::{Json, Piece, ReplyParser, ToolCall, CALL_CLOSE, CALL_OPEN};
 pub(super) use template::Schemas;
 
 /// Prompt tokens run between two looks at the machine, at the connection and
-/// at the clock. The same count as `GOVERN_EVERY`, so that the pool of
-/// experts is looked at as often as in `chat`.
-const PREFILL_CHUNK: usize = 8;
+/// at the clock when `--prefill-chunk` is 1. The same count as
+/// `GOVERN_EVERY`, so that the pool of experts is looked at as often as in
+/// `chat`. Above 1 the slice is one chunk.
+const PREFILL_SLICE: usize = 8;
 
 /// How long a streamed reply may stay silent while the prompt runs before
 /// the server sends an SSE comment, which clients ignore and proxies and
@@ -238,6 +239,7 @@ pub(super) async fn run(args: ServeArgs, input: Qwen4Input, listener: TcpListene
         tags,
         eos: config.eos,
         positions,
+        prefill_chunk: args.qwen4.prefill_chunk,
         history: Vec::new(),
         owes_closing: false,
         cache,
@@ -269,6 +271,8 @@ struct Backend {
     tags: CallTags,
     eos: u32,
     positions: usize,
+    /// Prompt tokens that go through a layer together (`--prefill-chunk`).
+    prefill_chunk: usize,
     /// The ids the model has run since its last reset, so that its position
     /// is the length of this list.
     history: Vec<u32>,
@@ -667,12 +671,29 @@ impl Backend {
                 Some(end) if at < end => end,
                 _ => ids.len(),
             };
-            let chunk = &ids[at..(at + PREFILL_CHUNK).min(stop)];
-            logits = self.model.prefill(&self.ctx, &self.engine, chunk)?;
+            let width = if self.prefill_chunk > 1 {
+                self.prefill_chunk
+            } else {
+                PREFILL_SLICE
+            };
+            let chunk = &ids[at..(at + width).min(stop)];
+            // Only the end of the prompt needs logits; the chunks before it
+            // run for their state.
+            if at + chunk.len() == ids.len() || self.prefill_chunk <= 1 {
+                logits = self.model.prefill_chunked(
+                    &self.ctx,
+                    &self.engine,
+                    chunk,
+                    self.prefill_chunk,
+                )?;
+            } else {
+                self.model
+                    .advance_chunked(&self.ctx, &self.engine, chunk, self.prefill_chunk)?;
+            }
             self.history.extend_from_slice(chunk);
             at += chunk.len();
             self.watcher
-                .after_token(&self.ctx, &mut self.model, false)?;
+                .after_tokens(&self.ctx, &mut self.model, chunk.len(), false)?;
             if Some(at) == save_at {
                 let started = Instant::now();
                 self.save_prefix(&ids[..at]);

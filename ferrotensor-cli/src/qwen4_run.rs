@@ -309,10 +309,12 @@ pub(crate) fn discrete_gpu_budget() -> Option<u64> {
         .map(|mib| mib * MIB)
 }
 
-/// Prompt tokens per chunk without `--prefill-chunk`: token by token. On an
-/// Apple M2 Air (8 GB) a chunk of 32 read fewer bytes for a 274-token prompt
-/// of Qwen4-35B-A3B and still took longer (68.8 s against 50.3 s).
-const DEFAULT_PREFILL_CHUNK: usize = 1;
+/// Prompt tokens per chunk without `--prefill-chunk`. On an Apple M2 Air
+/// (8 GB) a chunk of 16 ran a 274-token prompt of Qwen4-35B-A3B in 31.1 s
+/// against 54.8 s token by token, and a 1,008-token prompt in 181.8 s against
+/// 214.4 s. A chunk of 32 read fewer bytes than that and still took longer
+/// before the few-row 4-bit kernel (68.8 s against 50.3 s).
+const DEFAULT_PREFILL_CHUNK: usize = 16;
 
 /// Tokens between two looks at the swap and the memory pressure.
 pub(crate) const GOVERN_EVERY: usize = 8;
@@ -616,7 +618,7 @@ impl Watcher {
 
     /// As [`after_token`](Self::after_token) for the `count` tokens of a
     /// prompt chunk that has ended.
-    fn after_tokens(
+    pub(crate) fn after_tokens(
         &mut self,
         ctx: &WgpuContext,
         model: &mut Qwen4Model,
@@ -974,7 +976,8 @@ pub(crate) struct Qwen4RunArgs {
     /// layer together. Above 1, the experts of a layer are read once for all
     /// tokens of the chunk that pick them, so a prompt moves fewer bytes; the
     /// sums are taken in another order, so the logits move in their last
-    /// bits. 1, the default, runs the prompt token by token, as do
+    /// bits, and a router choice that was a near-tie can go the other way.
+    /// The default is 16; 1 runs the prompt token by token, as do
     /// `--speculate mtp`, `--trace` and `--dump-layers`.
     #[arg(long, default_value_t = DEFAULT_PREFILL_CHUNK, value_name = "N")]
     pub(crate) prefill_chunk: usize,
