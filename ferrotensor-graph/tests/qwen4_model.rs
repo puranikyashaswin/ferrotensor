@@ -244,6 +244,76 @@ fn three_expert_slots_give_the_same_logits() {
     check(&small);
 }
 
+/// The logits of every position of the first fixture sequence, from a loop
+/// of steps that all run the head.
+fn step_logits(
+    ctx: &WgpuContext,
+    engine: &ComputeEngine,
+    model: &mut Qwen4Model,
+    tokens: &[u32],
+) -> Vec<Vec<f32>> {
+    model.reset(ctx);
+    tokens
+        .iter()
+        .map(|&t| model.step(ctx, engine, t).expect("step"))
+        .collect()
+}
+
+/// Positions of `got` whose bits differ from `want`.
+fn differing(want: &[f32], got: &[f32]) -> usize {
+    assert_eq!(want.len(), got.len());
+    want.iter()
+        .zip(got)
+        .filter(|(a, b)| a.to_bits() != b.to_bits())
+        .count()
+}
+
+fn first_sequence(dir: &Path) -> Vec<u32> {
+    let tokens = read_npy(&dir.join("tokens.npy"));
+    tokens.data[..tokens.shape[1]]
+        .iter()
+        .map(|&t| t as u32)
+        .collect()
+}
+
+/// A prompt whose tokens before the last skip the head and the last expert
+/// block leaves the same state: the logits after it, and after every token
+/// that follows, equal those of a loop of full steps bit for bit.
+#[test]
+#[ignore = "needs a GPU and QWEN4_TINY_FIXTURE"]
+fn a_prompt_without_the_head_gives_the_logits_of_a_loop_of_steps() {
+    let Some(dir) = fixture("QWEN4_TINY_FIXTURE") else {
+        return;
+    };
+    let ctx = pollster::block_on(WgpuContext::new());
+    let engine = ComputeEngine::new(&ctx);
+    let source: Arc<dyn Qwen4Source> = Arc::new(DirSource::open(&dir).expect("checkpoint"));
+    let options = Qwen4Options {
+        expert_slots: 3,
+        ..exact()
+    };
+    let mut model = Qwen4Model::build(&ctx, config(&dir), source, options).expect("build");
+    let tokens = first_sequence(&dir);
+    let want = step_logits(&ctx, &engine, &mut model, &tokens);
+    let full_blocks = model.expert_stats().layer_tokens;
+    assert_eq!(full_blocks, 16 * 4);
+
+    model.reset(&ctx);
+    let before = model.expert_stats();
+    let got = model
+        .prefill(&ctx, &engine, &tokens[..12])
+        .expect("prefill");
+    assert_eq!(differing(&want[11], &got), 0);
+    // 11 tokens left out the expert block of the last of the 4 layers.
+    let ran = model.expert_stats().since(before).layer_tokens;
+    assert_eq!(ran, 12 * 4 - 11);
+    for (t, &token) in tokens.iter().enumerate().skip(12) {
+        let got = model.step(&ctx, &engine, token).expect("step");
+        assert_eq!(differing(&want[t], &got), 0, "token {t}");
+    }
+    assert!(model.prefill(&ctx, &engine, &[]).is_err());
+}
+
 /// Runs the first sequence of the fixture in `dir` through a pool of 4 slots
 /// and through one that goes to 8, 3 and 6 slots on the way, and checks that
 /// the logits agree bit for bit and that a resize keeps the experts in the

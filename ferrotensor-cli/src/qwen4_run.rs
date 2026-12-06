@@ -785,7 +785,7 @@ struct Taps {
 
 impl Taps {
     /// Runs one token; `prefill` is whether it is a prompt token (the dump
-    /// takes those only).
+    /// takes those only). Without `head` a plain step returns no logits.
     fn step(
         &mut self,
         ctx: &WgpuContext,
@@ -793,11 +793,16 @@ impl Taps {
         model: &mut Qwen4Model,
         token: u32,
         prefill: bool,
+        head: bool,
     ) -> Result<Vec<f32>> {
         let tapping = self.trace.is_some();
         let dumping = prefill && self.dump.is_some();
         if !tapping && !dumping {
-            return Ok(model.step(ctx, engine, token)?);
+            if head {
+                return Ok(model.step(ctx, engine, token)?);
+            }
+            model.advance(ctx, engine, token)?;
+            return Ok(Vec::new());
         }
         if tapping {
             ctx.synchronize();
@@ -1183,7 +1188,9 @@ pub async fn generate(args: GenerateArgs, input: Qwen4Input) -> Result<()> {
     let start = Instant::now();
     let mut logits = Vec::new();
     for (i, &token) in prompt.iter().enumerate() {
-        logits = taps.step(&ctx, &engine, &mut model, token, true)?;
+        // Only the last prompt token needs logits.
+        let head = i + 1 == prompt.len();
+        logits = taps.step(&ctx, &engine, &mut model, token, true, head)?;
         // The head keeps a key and a value for every position, which the
         // token after it gives.
         if let (true, Some(&after)) = (mtp, prompt.get(i + 1)) {
@@ -1234,7 +1241,7 @@ pub async fn generate(args: GenerateArgs, input: Qwen4Input) -> Result<()> {
         if ids.len() == max_new {
             break;
         }
-        logits = taps.step(&ctx, &engine, &mut model, next, false)?;
+        logits = taps.step(&ctx, &engine, &mut model, next, false, true)?;
         decode_steps += 1;
         watcher.after_token(&ctx, &mut model, true)?;
     }
@@ -1438,8 +1445,13 @@ pub async fn chat(args: crate::chat::ChatArgs, input: Qwen4Input) -> Result<()> 
         watcher.look(&ctx, &mut model, false)?;
         let prefill_start = Instant::now();
         let mut logits = Vec::new();
-        for &token in &turn {
-            logits = model.step(&ctx, &engine, token)?;
+        for (i, &token) in turn.iter().enumerate() {
+            // Only the last token of the turn needs logits.
+            if i + 1 == turn.len() {
+                logits = model.step(&ctx, &engine, token)?;
+            } else {
+                model.advance(&ctx, &engine, token)?;
+            }
             watcher.after_token(&ctx, &mut model, false)?;
         }
         let prefill = prefill_start.elapsed();
@@ -1473,7 +1485,7 @@ pub async fn chat(args: crate::chat::ChatArgs, input: Qwen4Input) -> Result<()> 
         // The template ends a reply with `<|im_end|>` and a newline whether
         // the model stopped by itself or ran out of tokens.
         for token in [ids.im_end, ids.newline] {
-            model.step(&ctx, &engine, token)?;
+            model.advance(&ctx, &engine, token)?;
         }
         if reply_ids.len() == limit && limit < max_new {
             eprintln!("the reply was cut at the {positions} tokens a qwen4_moe sequence may hold");

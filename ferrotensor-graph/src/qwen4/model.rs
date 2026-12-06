@@ -710,8 +710,9 @@ pub struct Qwen4Model {
     /// Routed experts kept per token and layer, from
     /// [`Qwen4Options::experts_per_token`] (the model's `top_k` when unset).
     route_k: usize,
-    /// Decode steps run, for the experts per token of [`ExpertStats`].
-    steps: u64,
+    /// Times a token went through an expert block, for the experts per
+    /// token of [`ExpertStats`].
+    layer_tokens: u64,
     /// Experts picked in each layer by the token that ran last, `top_k` per
     /// layer, for the trace.
     route: Vec<u16>,
@@ -728,8 +729,7 @@ pub struct ExpertStats {
     pub hits: u64,
     /// Picks that loaded their expert.
     pub misses: u64,
-    /// Decode steps run times the layers: how many times a token went
-    /// through an expert block.
+    /// How many times a token went through an expert block.
     pub layer_tokens: u64,
 }
 
@@ -937,7 +937,7 @@ impl Qwen4Model {
             predict: options.read_ahead == ReadAheadMode::Predict,
             skip_experts: options.skip_experts,
             route_k,
-            steps: 0,
+            layer_tokens: 0,
             route,
             mtp: None,
             last_streams: None,
@@ -1045,7 +1045,7 @@ impl Qwen4Model {
     pub fn expert_stats(&self) -> ExpertStats {
         self.layers.iter().fold(
             ExpertStats {
-                layer_tokens: self.steps * self.layers.len() as u64,
+                layer_tokens: self.layer_tokens,
                 ..ExpertStats::default()
             },
             |acc, l| ExpertStats {
@@ -1148,7 +1148,24 @@ impl Qwen4Model {
         engine: &ComputeEngine,
         token: u32,
     ) -> Result<Vec<f32>, Qwen4Error> {
-        self.step_probe(ctx, engine, token, &mut |_, _| {})
+        self.step_inner(ctx, engine, token, true, &mut |_, _| {})
+    }
+
+    /// Runs one token for its state only: a prompt token before the last
+    /// needs no logits, so the head (13 ms of 150 on an M2 Air) and the
+    /// expert block of the last layer, which only the head reads, are left
+    /// out.
+    ///
+    /// # Errors
+    /// As [`step`](Self::step).
+    pub fn advance(
+        &mut self,
+        ctx: &WgpuContext,
+        engine: &ComputeEngine,
+        token: u32,
+    ) -> Result<(), Qwen4Error> {
+        self.step_inner(ctx, engine, token, false, &mut |_, _| {})
+            .map(|_| ())
     }
 
     /// [`step`](Self::step) that also hands the hyper-connection streams
@@ -1162,6 +1179,18 @@ impl Qwen4Model {
         ctx: &WgpuContext,
         engine: &ComputeEngine,
         token: u32,
+        probe: &mut dyn FnMut(usize, &UnifiedTensor),
+    ) -> Result<Vec<f32>, Qwen4Error> {
+        self.step_inner(ctx, engine, token, true, probe)
+    }
+
+    /// One token through the layers; without `head` the logits are empty.
+    fn step_inner(
+        &mut self,
+        ctx: &WgpuContext,
+        engine: &ComputeEngine,
+        token: u32,
+        head: bool,
         probe: &mut dyn FnMut(usize, &UnifiedTensor),
     ) -> Result<Vec<f32>, Qwen4Error> {
         let Qwen4Config {
@@ -1199,6 +1228,10 @@ impl Qwen4Model {
             head_dim: self.config.head_dim,
             rot_dim: self.config.rot_dim,
         };
+        // The expert block of the last layer feeds only the head, the draft
+        // head and the trace: the sequence state is complete after its mixer.
+        let tail = head || self.mtp.is_some() || trace.is_some();
+        let last_layer = self.layers.len().saturating_sub(1);
         for l in 0..self.layers.len() {
             let (done, ahead) = self.layers.split_at_mut(l + 1);
             let layer = &mut done[l];
@@ -1222,6 +1255,9 @@ impl Qwen4Model {
                     a.o.forward(ctx, engine, &out)
                 }
             };
+            if !tail && l == last_layer {
+                break;
+            }
             x = layer.attn_hc.combine(ctx, engine, &x, &block, &mixed)?;
 
             let mixed = layer.mlp_hc.mix(ctx, engine, &x)?;
@@ -1280,19 +1316,27 @@ impl Qwen4Model {
                     )
                     .map_err(Qwen4Error)?;
             }
+            self.layer_tokens += 1;
             x = layer.mlp_hc.combine(ctx, engine, &x, &moe_out, &mixed)?;
             probe(l, &x);
         }
         if self.mtp.is_some() {
             self.last_streams = Some(x.clone());
         }
-        let last = self.mixer_hc.mix(ctx, engine, &x)?;
-        let mut logits = Vec::with_capacity(vocab);
-        for (proj, _) in &self.head {
-            let part = proj.forward(ctx, engine, &last.block_input);
-            logits.extend(
-                pollster::block_on(part.to_vec(ctx)).map_err(|e| Qwen4Error(e.to_string()))?,
-            );
+        let mut logits = Vec::new();
+        if head {
+            let last = self.mixer_hc.mix(ctx, engine, &x)?;
+            logits.reserve(vocab);
+            for (proj, _) in &self.head {
+                let part = proj.forward(ctx, engine, &last.block_input);
+                logits.extend(
+                    pollster::block_on(part.to_vec(ctx)).map_err(|e| Qwen4Error(e.to_string()))?,
+                );
+            }
+        } else {
+            // No readback ends this token, so its kernels are handed to the
+            // GPU here and run while the host prepares the next one.
+            ctx.flush();
         }
         if let (Some(trace), Some((started, gpu_wait))) = (trace, step_start) {
             trace.token(&TokenEvent {
@@ -1315,12 +1359,11 @@ impl Qwen4Model {
             });
         }
         self.pos += 1;
-        self.steps += 1;
         Ok(logits)
     }
 
     /// Runs `tokens` in order and returns the logits after the last: a
-    /// prompt is a loop of decode steps.
+    /// prompt is a loop of decode steps, and only the last runs the head.
     ///
     /// # Errors
     /// As [`step`](Self::step), and when `tokens` is empty.
@@ -1330,11 +1373,13 @@ impl Qwen4Model {
         engine: &ComputeEngine,
         tokens: &[u32],
     ) -> Result<Vec<f32>, Qwen4Error> {
-        let mut logits = None;
-        for &t in tokens {
-            logits = Some(self.step(ctx, engine, t)?);
+        let (&last, before) = tokens
+            .split_last()
+            .ok_or_else(|| Qwen4Error("no tokens to run".to_string()))?;
+        for &t in before {
+            self.advance(ctx, engine, t)?;
         }
-        logits.ok_or_else(|| Qwen4Error("no tokens to run".to_string()))
+        self.step(ctx, engine, last)
     }
 
     /// Name of the tensor the head reads (`lm_head.weight`, or the embedding
