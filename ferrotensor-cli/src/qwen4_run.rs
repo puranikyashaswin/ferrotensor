@@ -55,8 +55,12 @@ struct Qwen4Summary {
     /// Decode speed after the prompt; NaN (null) when no decode step ran.
     tokens_per_second: f32,
     prefill_seconds: f32,
-    /// Expert slots per layer on the GPU.
+    /// Expert slots per layer on the GPU when the run ended.
     expert_slots: usize,
+    /// How often the pool changed its size while the model ran.
+    slot_resizes: usize,
+    /// The slots per layer of the pool in order, the size of the start first.
+    slot_sizes: Vec<usize>,
     /// Experts per layer in the model.
     experts: usize,
     /// Expert uses served from a slot.
@@ -302,8 +306,34 @@ pub(crate) fn discrete_gpu_budget() -> Option<u64> {
 /// Tokens between two looks at the swap and the memory pressure.
 pub(crate) const GOVERN_EVERY: usize = 8;
 
+/// The longest the run goes without a look while tokens come slower than
+/// that: a shrink should not wait for eight slow tokens.
+const GOVERN_SECONDS: Duration = Duration::from_secs(1);
+
 /// Expert slots of the draft head of `--speculate mtp`: the experts of one token.
 const MTP_SLOTS: usize = 8;
+
+/// The value of `--expert-slots`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SlotsArg {
+    /// The memory of the machine sizes the pool, while the model runs too.
+    Auto,
+    /// This many slots per layer from start to end.
+    Fixed(usize),
+}
+
+impl std::str::FromStr for SlotsArg {
+    type Err = String;
+
+    fn from_str(text: &str) -> std::result::Result<Self, String> {
+        if text == "auto" {
+            return Ok(Self::Auto);
+        }
+        text.parse()
+            .map(Self::Fixed)
+            .map_err(|_| format!("`{text}` is neither `auto` nor a number of slots"))
+    }
+}
 
 /// The slots a run starts with, and the governor that watches the machine
 /// while it runs. There is no governor when `--expert-slots` fixed the pool.
@@ -311,19 +341,39 @@ pub(crate) struct Sizing {
     /// Slots per layer; 0 means every expert is resident.
     pub(crate) slots: usize,
     pub(crate) governor: Option<Governor>,
+    /// Bytes a discrete NVIDIA card has, read once for the later probes.
+    pub(crate) gpu_budget: Option<u64>,
 }
 
-/// Expert slots per layer: `--expert-slots` when given, else what the memory
-/// of the machine allows, from the memory that is free, inactive, purgeable
-/// or speculative. Swap that other programs hold does not refuse the run;
-/// the governor shrinks the pool when swap grows because of it.
+/// Bytes `--hyper-q4` takes off the dense core of `pack`: the low-rank
+/// matrices of the hyper-connections go from 16 bits a value to 4.5 (a
+/// 4-bit code, and an f16 scale and minimum per 64 values).
+fn hyper_q4_saving(pack: &Q4Pack) -> u64 {
+    pack.tensor_names()
+        .filter(|name| {
+            name.ends_with("input_mix_weight_down.weight")
+                || name.ends_with("input_mix_weight_up.weight")
+        })
+        .filter_map(|name| pack.tensor(name))
+        .filter(|tensor| tensor.encoding == Encoding::F16)
+        .map(|tensor| tensor.bytes / 32 * 23)
+        .sum()
+}
+
+/// Expert slots per layer: the number of `--expert-slots`, or for `auto`
+/// what the memory of the machine allows now, from the memory that is free,
+/// inactive, purgeable or speculative, with a governor that grows and
+/// shrinks the pool while the model runs. Swap that other programs hold
+/// does not refuse the run, and free memory that is short of the smallest
+/// pool does not either, as long as the machine itself can hold it.
 pub(crate) fn choose_slots(
-    expert_slots: Option<usize>,
+    expert_slots: SlotsArg,
     input: &Qwen4Input,
     config: &Qwen4Config,
     positions: usize,
+    hyper_q4: bool,
 ) -> Result<Sizing> {
-    if let Some(slots) = expert_slots {
+    if let SlotsArg::Fixed(slots) = expert_slots {
         if slots < config.top_k || slots > config.experts {
             return Err(unmet(format!(
                 "--expert-slots {slots} is outside {}..={}: a token needs {} experts in one layer and a layer has {}",
@@ -333,12 +383,15 @@ pub(crate) fn choose_slots(
         return Ok(Sizing {
             slots,
             governor: None,
+            gpu_budget: None,
         });
     }
-    let Some(probe) = admission::probe(discrete_gpu_budget()) else {
+    let gpu_budget = discrete_gpu_budget();
+    let Some(probe) = admission::probe(gpu_budget) else {
         return Ok(Sizing {
             slots: 0,
             governor: None,
+            gpu_budget,
         });
     };
     let kv_bytes = (config.layers * positions * config.kv_heads * config.head_dim * 2 * 2) as u64;
@@ -351,7 +404,8 @@ pub(crate) fn choose_slots(
                 Encoding::Q4 { .. } => pack.geometry().entry_bytes,
                 _ => 3 * config.moe_inter * config.hidden * 2,
             };
-            (pack.resident_bytes(), entry as u64)
+            let saved = if hyper_q4 { hyper_q4_saving(&pack) } else { 0 };
+            (pack.resident_bytes().saturating_sub(saved), entry as u64)
         }
         Qwen4Input::Dir(_) => (0, (3 * config.moe_inter * config.hidden * 2) as u64),
     };
@@ -364,48 +418,137 @@ pub(crate) fn choose_slots(
         overhead_bytes: RUN_OVERHEAD_BYTES + kv_bytes,
     };
     let policy = Policy::default();
-    let plan = admission::plan_pool(&probe, &demand, &policy).map_err(|e| unmet(e.to_string()))?;
+    let plan =
+        admission::plan_elastic(&probe, &demand, &policy).map_err(|e| unmet(e.to_string()))?;
+    let start = plan.start.slots_per_layer;
+    if plan.squeezed {
+        eprintln!(
+            "memory: {} MiB are free and the smallest pool of {start} experts per layer needs {} MiB: starting with it, other programs give memory up",
+            plan.start.budget_bytes / MIB,
+            plan.start.total_bytes.div_ceil(MIB),
+        );
+    } else {
+        eprintln!(
+            "memory: starting with {start} of {} experts per layer, {} MiB planned of {} MiB free",
+            config.experts,
+            plan.start.total_bytes / MIB,
+            plan.start.budget_bytes / MIB,
+        );
+    }
     eprintln!(
-        "memory: {} of {} experts per layer fit, {} MiB planned of {} MiB free",
-        plan.slots_per_layer,
-        config.experts,
-        plan.total_bytes / MIB,
-        plan.budget_bytes / MIB,
-    );
-    eprintln!(
-        "memory: swap in use at the start is {} MiB; the pool shrinks if it grows by {} MiB or the pressure turns critical",
+        "memory: swap in use at the start is {} MiB; the pool grows to at most {} experts per layer while the pressure is normal and shrinks when it is not",
         probe.swap_used / MIB,
-        policy.swap_growth_limit / MIB,
+        plan.ceiling,
     );
     Ok(Sizing {
-        slots: if plan.slots_per_layer >= config.experts {
-            0
-        } else {
-            plan.slots_per_layer
-        },
-        governor: Some(Governor::new(&plan, &demand, &policy, &probe)),
+        slots: start,
+        governor: Some(Governor::elastic(&plan, &demand, &policy, &probe)),
+        gpu_budget,
     })
 }
 
 /// Gives the pool of `model` the size `governor` advises for the machine in
-/// `probe`, and says so on stderr. Returns the new slots per layer, or `None`
-/// when the pool stays.
+/// `probe`, read `at` this long after the run began. Returns the new slots
+/// per layer, or `None` when the pool stays.
 pub(crate) fn govern(
     ctx: &WgpuContext,
     model: &mut Qwen4Model,
     governor: &mut Governor,
     probe: &admission::MemoryProbe,
+    at: Duration,
 ) -> Result<Option<usize>> {
-    let Some(slots) = governor.advise(probe) else {
+    let Some(slots) = governor.advise(probe, at) else {
         return Ok(None);
     };
-    eprintln!(
-        "memory: swap {} MiB, pressure {:?}: shrinking the pool to {slots} experts per layer",
-        probe.swap_used / MIB,
-        probe.pressure,
-    );
     model.resize_expert_slots(ctx, slots)?;
     Ok(Some(slots))
+}
+
+/// Looks at the machine between tokens and gives the pool of the model the
+/// size its governor advises.
+struct Watcher {
+    /// Absent when `--expert-slots N` fixed the pool.
+    governor: Option<Governor>,
+    gpu_budget: Option<u64>,
+    started: Instant,
+    looked: Duration,
+    /// Tokens since the last look.
+    tokens: usize,
+    /// The slots per layer of the pool in order, the size of the start first.
+    sizes: Vec<usize>,
+}
+
+impl Watcher {
+    fn new(governor: Option<Governor>, gpu_budget: Option<u64>, slots: usize) -> Self {
+        Self {
+            governor,
+            gpu_budget,
+            started: Instant::now(),
+            looked: Duration::ZERO,
+            tokens: 0,
+            sizes: vec![slots],
+        }
+    }
+
+    /// How often the pool changed its size.
+    fn resizes(&self) -> usize {
+        self.sizes.len() - 1
+    }
+
+    /// Looks at the machine now, resizes the pool when the governor says so
+    /// and names the resize on stderr, on a line of its own when the reply
+    /// is `mid_text`.
+    fn look(&mut self, ctx: &WgpuContext, model: &mut Qwen4Model, mid_text: bool) -> Result<()> {
+        let Some(governor) = self.governor.as_mut() else {
+            return Ok(());
+        };
+        let at = self.started.elapsed();
+        self.looked = at;
+        self.tokens = 0;
+        let Some(probe) = admission::probe(self.gpu_budget) else {
+            return Ok(());
+        };
+        let before = model.expert_slots();
+        let began = Instant::now();
+        let Some(slots) = govern(ctx, model, governor, &probe, at)? else {
+            return Ok(());
+        };
+        self.sizes.push(slots);
+        let pressure = match probe.pressure {
+            admission::Pressure::Normal => "normal",
+            admission::Pressure::Warn => "warn",
+            admission::Pressure::Critical => "critical",
+        };
+        eprintln!(
+            "{}memory: pressure {pressure}, swap {} MiB, {} MiB free: {before} -> {slots} experts per layer in {:.2} s",
+            if mid_text { "\n" } else { "" },
+            probe.swap_used / MIB,
+            probe.available_ram / MIB,
+            began.elapsed().as_secs_f64(),
+        );
+        Ok(())
+    }
+
+    /// Counts one token and looks when `GOVERN_EVERY` tokens or
+    /// `GOVERN_SECONDS` have passed since the last look. No token is running,
+    /// so no expert is being read or used while the pool changes.
+    fn after_token(
+        &mut self,
+        ctx: &WgpuContext,
+        model: &mut Qwen4Model,
+        mid_text: bool,
+    ) -> Result<()> {
+        if self.governor.is_none() {
+            return Ok(());
+        }
+        self.tokens += 1;
+        if self.tokens >= GOVERN_EVERY
+            || self.started.elapsed().saturating_sub(self.looked) >= GOVERN_SECONDS
+        {
+            self.look(ctx, model, mid_text)?;
+        }
+        Ok(())
+    }
 }
 
 /// FNV-1a 64 of the size, the first MiB and the last MiB of the pack at
@@ -652,10 +795,13 @@ impl Taps {
 #[derive(clap::Args, Debug, Clone)]
 pub(crate) struct Qwen4RunArgs {
     /// Qwen4 mixture-of-experts models only: routed experts kept on the GPU
-    /// per layer. Without it the memory the machine has free decides, and a
-    /// machine that is short of it refuses the run (exit code 2).
-    #[arg(long, value_name = "N")]
-    pub(crate) expert_slots: Option<usize>,
+    /// per layer. `auto` starts with what the memory of the machine has
+    /// free, adds slots while the memory pressure is normal and memory is
+    /// left over, and gives them back when the pressure rises; a machine
+    /// that cannot hold the smallest pool refuses the run (exit code 2). A
+    /// number keeps that many slots from start to end.
+    #[arg(long, value_name = "auto|N", default_value = "auto")]
+    pub(crate) expert_slots: SlotsArg,
     /// Qwen4 mixture-of-experts models from a 4-bit pack only: how the
     /// experts that miss a slot are read. `off` reads them one at a time;
     /// `layer` reads all misses of a layer at once on reader threads, around
@@ -696,8 +842,9 @@ struct Run {
     ctx: Arc<WgpuContext>,
     engine: ComputeEngine,
     model: Qwen4Model,
-    /// Present when the memory of the machine, not `--expert-slots`, sized the pool.
-    governor: Option<Governor>,
+    /// Resizes the pool between tokens when the memory of the machine, not
+    /// a number of `--expert-slots`, sizes it.
+    watcher: Watcher,
     trace: Arc<Trace>,
     /// Bytes of one expert in a 4-bit pack; 0 for a checkpoint directory.
     entry_bytes: u64,
@@ -717,7 +864,8 @@ async fn build_run(
     let Sizing {
         slots: expert_slots,
         governor,
-    } = choose_slots(flags.expert_slots, input, config, positions)?;
+        gpu_budget,
+    } = choose_slots(flags.expert_slots, input, config, positions, flags.hyper_q4)?;
     let ctx = Arc::new(
         WgpuContext::try_new_with_timing(
             ferrotensor_backend::wgpu::PowerPreference::HighPerformance,
@@ -799,11 +947,12 @@ async fn build_run(
     }
     let mut model = Qwen4Model::build(&ctx, config.clone(), source, options)?;
     model.set_trace(Some(trace.clone()));
+    let watcher = Watcher::new(governor, gpu_budget, model.expert_slots());
     Ok(Run {
         ctx,
         engine,
         model,
-        governor,
+        watcher,
         trace,
         entry_bytes,
     })
@@ -846,7 +995,7 @@ pub async fn generate(args: GenerateArgs, input: Qwen4Input) -> Result<()> {
         ctx,
         engine,
         mut model,
-        mut governor,
+        mut watcher,
         trace,
         entry_bytes,
     } = build_run(
@@ -879,6 +1028,7 @@ pub async fn generate(args: GenerateArgs, input: Qwen4Input) -> Result<()> {
         if let (true, Some(&after)) = (mtp, prompt.get(i + 1)) {
             model.mtp_next(&ctx, &engine, after, false)?;
         }
+        watcher.after_token(&ctx, &mut model, false)?;
     }
     let prefill = start.elapsed();
     if let (Some(dump), Some(dir)) = (taps.dump.take(), dump_layers.as_deref()) {
@@ -925,13 +1075,7 @@ pub async fn generate(args: GenerateArgs, input: Qwen4Input) -> Result<()> {
         }
         logits = taps.step(&ctx, &engine, &mut model, next, false)?;
         decode_steps += 1;
-        if decode_steps.is_multiple_of(GOVERN_EVERY) {
-            if let Some(governor) = governor.as_mut() {
-                if let Some(probe) = admission::probe(discrete_gpu_budget()) {
-                    govern(&ctx, &mut model, governor, &probe)?;
-                }
-            }
-        }
+        watcher.after_token(&ctx, &mut model, true)?;
     }
     crate::stream_text("\n", args.json);
     let stats = model.expert_stats();
@@ -963,6 +1107,8 @@ pub async fn generate(args: GenerateArgs, input: Qwen4Input) -> Result<()> {
         tokens_per_second,
         prefill_seconds: prefill.as_secs_f32(),
         expert_slots: model.expert_slots(),
+        slot_resizes: watcher.resizes(),
+        slot_sizes: watcher.sizes,
         experts,
         expert_hits: stats.hits,
         expert_misses: stats.misses,
@@ -971,13 +1117,14 @@ pub async fn generate(args: GenerateArgs, input: Qwen4Input) -> Result<()> {
         mtp: mtp.then_some(report),
     };
     eprintln!(
-        "{} prompt tokens in {:.2}s, {} new tokens at {:.2} tokens/s, experts: {} slots of {}, {} hits, {} misses, {} experts per token per layer",
+        "{} prompt tokens in {:.2}s, {} new tokens at {:.2} tokens/s, experts: {} slots of {} after {} resizes, {} hits, {} misses, {} experts per token per layer",
         summary.prompt_tokens,
         summary.prefill_seconds,
         summary.new_tokens,
         summary.tokens_per_second,
         summary.expert_slots,
         summary.experts,
+        summary.slot_resizes,
         summary.expert_hits,
         summary.expert_misses,
         summary
@@ -1074,7 +1221,7 @@ pub async fn chat(args: crate::chat::ChatArgs, input: Qwen4Input) -> Result<()> 
         ctx,
         engine,
         mut model,
-        mut governor,
+        mut watcher,
         trace,
         ..
     } = build_run(
@@ -1090,7 +1237,6 @@ pub async fn chat(args: crate::chat::ChatArgs, input: Qwen4Input) -> Result<()> 
         eprintln!("/reset clears the conversation, /exit ends it");
     }
     let mut fresh = true;
-    let mut decode_steps = 0usize;
     let mut lines = std::io::stdin().lock().lines();
     loop {
         if !args.json {
@@ -1127,10 +1273,14 @@ pub async fn chat(args: crate::chat::ChatArgs, input: Qwen4Input) -> Result<()> 
         }
         fresh = false;
         let stats_before = model.expert_stats();
+        let resizes_before = watcher.resizes();
+        // The machine may have changed while the user wrote.
+        watcher.look(&ctx, &mut model, false)?;
         let prefill_start = Instant::now();
         let mut logits = Vec::new();
         for &token in &turn {
             logits = model.step(&ctx, &engine, token)?;
+            watcher.after_token(&ctx, &mut model, false)?;
         }
         let prefill = prefill_start.elapsed();
         let prompt_tokens = model.position();
@@ -1156,14 +1306,7 @@ pub async fn chat(args: crate::chat::ChatArgs, input: Qwen4Input) -> Result<()> 
             // holds the whole reply when the turn ends.
             logits = model.step(&ctx, &engine, next)?;
             steps += 1;
-            decode_steps += 1;
-            if decode_steps.is_multiple_of(GOVERN_EVERY) {
-                if let Some(governor) = governor.as_mut() {
-                    if let Some(probe) = admission::probe(discrete_gpu_budget()) {
-                        govern(&ctx, &mut model, governor, &probe)?;
-                    }
-                }
-            }
+            watcher.after_token(&ctx, &mut model, true)?;
         }
         let decode = decode_start.elapsed();
         crate::stream_text("\n", args.json);
@@ -1193,6 +1336,8 @@ pub async fn chat(args: crate::chat::ChatArgs, input: Qwen4Input) -> Result<()> 
                 "tokens_per_second": tokens_per_second,
                 "prefill_seconds": prefill.as_secs_f32(),
                 "experts_per_token": experts_per_token,
+                "expert_slots": model.expert_slots(),
+                "slot_resizes": watcher.resizes() - resizes_before,
             });
             println!("{line}");
         }
@@ -1209,7 +1354,7 @@ mod tests {
     #![allow(clippy::expect_used, clippy::unwrap_used)]
 
     use super::*;
-    use ferrotensor_loader::admission::{plan_pool, MemoryProbe, Pressure};
+    use ferrotensor_loader::admission::{plan_elastic, MemoryProbe, Pressure};
 
     const GIB: u64 = 1 << 30;
 
@@ -1219,6 +1364,19 @@ mod tests {
             pack_tokenizer_dir(Path::new("/m/qwen4-q4.ft.gguf")),
             PathBuf::from("/m/qwen4-q4.ft.gguf.tokenizer")
         );
+    }
+
+    #[test]
+    fn expert_slots_takes_auto_or_a_number() {
+        assert_eq!("auto".parse(), Ok(SlotsArg::Auto));
+        assert_eq!("32".parse(), Ok(SlotsArg::Fixed(32)));
+        for bad in ["", "Auto", "-1", "8.5", "many"] {
+            let err = bad.parse::<SlotsArg>().unwrap_err();
+            assert_eq!(
+                err,
+                format!("`{bad}` is neither `auto` nor a number of slots")
+            );
+        }
     }
 
     fn probe(swap_used: u64, pressure: Pressure) -> MemoryProbe {
@@ -1232,12 +1390,13 @@ mod tests {
         }
     }
 
-    /// The governor of a run takes the pool of a tiny model from 8 slots to 6
-    /// when swap grows past its margin, and to 3 under critical pressure; the
-    /// tokens it then gives are those of a run with every expert resident.
+    /// The governor of a run grows the pool of a tiny model from 4 slots to
+    /// 6 and 8 while the machine is calm, takes it to 6 when swap grows past
+    /// its margin and to 3 under critical pressure; the logits it then gives
+    /// are those of a run with every expert resident, bit for bit.
     #[test]
     #[ignore = "needs a GPU and QWEN4_TINY_MODEL"]
-    fn swap_growth_and_pressure_shrink_the_pool_of_a_running_model() {
+    fn a_calm_machine_grows_and_swap_and_pressure_shrink_the_pool_of_a_running_model() {
         let Some(dir) = std::env::var_os("QWEN4_TINY_MODEL").map(PathBuf::from) else {
             return;
         };
@@ -1251,12 +1410,21 @@ mod tests {
             expert_slots: 0,
             ..Qwen4Options::default()
         };
-        let mut model =
-            Qwen4Model::build(&ctx, config.clone(), source.clone(), options).expect("build");
+        let mut model = Qwen4Model::build(
+            &ctx,
+            config.clone(),
+            source.clone(),
+            Qwen4Options {
+                expert_slots: 4,
+                ..options
+            },
+        )
+        .expect("build");
         let mut reference =
             Qwen4Model::build(&ctx, config.clone(), source, options).expect("build");
         let policy = Policy {
             min_slots: 3,
+            grow_step: 2,
             ..Policy::default()
         };
         let demand = Demand {
@@ -1268,22 +1436,34 @@ mod tests {
             overhead_bytes: 0,
         };
         // 5.5 GB of swap held by other programs at the start is admitted.
-        let start = probe(5 * GIB + GIB / 2, Pressure::Normal);
-        let plan = plan_pool(&start, &demand, &policy).expect("plan");
-        assert_eq!(plan.slots_per_layer, config.experts);
-        let mut governor = Governor::new(&plan, &demand, &policy, &start);
-        assert_eq!(model.expert_slots(), config.experts);
+        // Past the 1 GiB margin the free memory holds 4 slots per layer.
+        let slot_bytes = 4096 * config.layers as u64;
+        let start = MemoryProbe {
+            available_ram: GIB + 4 * slot_bytes,
+            ..probe(5 * GIB + GIB / 2, Pressure::Normal)
+        };
+        let plan = plan_elastic(&start, &demand, &policy).expect("plan");
+        assert_eq!(
+            (plan.start.slots_per_layer, plan.ceiling),
+            (4, config.experts)
+        );
+        assert_eq!(config.experts, 8);
+        let mut governor = Governor::elastic(&plan, &demand, &policy, &start);
+        assert_eq!(model.expert_slots(), 4);
 
-        let mut worst = 0.0f32;
         let mut seen = Vec::new();
         let mut token = 1u32;
         for step in 0..24 {
             let want = reference.step(&ctx, &engine, token).expect("step");
             let got = model.step(&ctx, &engine, token).expect("step");
-            worst = got
+            let same = got
                 .iter()
                 .zip(&want)
-                .fold(worst, |m, (a, b)| m.max((a - b).abs()));
+                .all(|(a, b)| a.to_bits() == b.to_bits());
+            assert!(
+                same && got.len() == want.len(),
+                "step {step}: the logits differ"
+            );
             token = (want
                 .iter()
                 .enumerate()
@@ -1293,23 +1473,25 @@ mod tests {
                 )
                 .0) as u32;
             let now = match step {
-                // The swap of the start: nothing to do.
-                0..=7 => probe(5 * GIB + GIB / 2, Pressure::Normal),
-                // 1 GiB more than at the start: past the margin.
-                8..=15 => probe(6 * GIB + GIB / 2, Pressure::Normal),
+                // The swap of the start and 6 GiB free: room to grow.
+                0..=11 => probe(5 * GIB + GIB / 2, Pressure::Normal),
+                // 1 GiB more swap than at the start: past the margin.
+                12..=15 => probe(6 * GIB + GIB / 2, Pressure::Normal),
                 _ => probe(6 * GIB + GIB / 2, Pressure::Critical),
             };
+            // One look every four tokens, a token a second.
             if step % 4 == 3 {
-                if let Some(slots) = govern(&ctx, &mut model, &mut governor, &now).expect("govern")
+                let at = Duration::from_secs(step);
+                if let Some(slots) =
+                    govern(&ctx, &mut model, &mut governor, &now, at).expect("govern")
                 {
                     seen.push((step, slots));
                 }
             }
         }
-        eprintln!("pool sizes by step: {seen:?}; max logit diff {worst:e}");
-        assert_eq!(seen, vec![(11, 6), (19, 3)]);
+        // The first look starts the 2 s of calm; the next two grow.
+        assert_eq!(seen, vec![(7, 6), (11, 8), (15, 6), (19, 3)]);
         assert_eq!(model.expert_slots(), 3);
-        assert!(worst <= 1e-6, "{worst:e}");
     }
 
     /// A byte-level BPE `tokenizer.json` that holds the newline and the

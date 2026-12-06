@@ -74,6 +74,29 @@ fn stdout_json(out: &Output) -> serde_json::Value {
     serde_json::from_slice(&out.stdout).expect("one JSON object")
 }
 
+/// Without `--expert-slots`, and with `auto`, the memory of the machine
+/// sizes the pool: the 8 experts of the tiny model all fit, the floor of 8
+/// slots is the ceiling too, and the tokens are those of a fixed pool.
+#[test]
+#[ignore = "needs a GPU and QWEN4_TINY_MODEL"]
+fn expert_slots_auto_is_the_default_and_a_number_fixes_the_pool() {
+    let Some(model) = model() else { return };
+    let fixed = stdout_json(&generate(&model, "6", &["--raw", "--expert-slots", "3"]));
+    assert_eq!(fixed["expert_slots"], 3);
+    assert_eq!(fixed["slot_resizes"], 0);
+    assert_eq!(fixed["slot_sizes"], serde_json::json!([3]));
+    for flags in [&["--raw"][..], &["--raw", "--expert-slots", "auto"]] {
+        let auto = stdout_json(&generate(&model, "6", flags));
+        assert_eq!(auto["expert_slots"], 8);
+        assert_eq!(auto["slot_resizes"], 0);
+        assert_eq!(auto["slot_sizes"], serde_json::json!([8]));
+        assert_eq!(auto["token_ids"], fixed["token_ids"]);
+    }
+    let bad = generate(&model, "6", &["--raw", "--expert-slots", "many"]);
+    assert_eq!(bad.status.code(), Some(2));
+    assert!(bad.stdout.is_empty());
+}
+
 fn scratch(name: &str) -> std::path::PathBuf {
     let dir = std::env::temp_dir().join(format!("ft-qwen4-{name}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);

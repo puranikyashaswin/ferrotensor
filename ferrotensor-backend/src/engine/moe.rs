@@ -180,11 +180,13 @@ impl ExpertSlots {
                 "{slots} slots of {hidden} x {inter} take {bytes} bytes, above the {limit} of one storage binding"
             ));
         }
+        // A buffer of its own, not one of the pool: the pool keeps dropped
+        // buffers for reuse, and a pool that shrinks must give its memory back.
         let weights = match encoding {
             ExpertEncoding::F16 => {
-                UnifiedTensor::empty_with_dtype(ctx, &[slots, 3 * inter * hidden], DType::FP16)
+                UnifiedTensor::empty_unpooled(ctx, &[slots, 3 * inter * hidden], DType::FP16)
             }
-            ExpertEncoding::Q4 { .. } => UnifiedTensor::empty_with_dtype(
+            ExpertEncoding::Q4 { .. } => UnifiedTensor::empty_unpooled(
                 ctx,
                 &[slots, encoding.slot_bytes(hidden, inter) / 4],
                 DType::FP32,
@@ -197,6 +199,54 @@ impl ExpertSlots {
             inter,
             encoding,
         })
+    }
+
+    /// A buffer of `slots` slots whose slot `i` holds what slot `keep[i]` of
+    /// this one holds; the slots after `keep.len()` start undefined. The
+    /// copies join the recorded commands, so they run after every write and
+    /// kernel recorded on this buffer before the call.
+    ///
+    /// # Errors
+    ///
+    /// As [`with_encoding`](Self::with_encoding), and when `keep` is longer
+    /// than `slots` or names a slot this buffer does not have.
+    pub fn resized(&self, ctx: &WgpuContext, slots: usize, keep: &[usize]) -> Result<Self, String> {
+        if keep.len() > slots {
+            return Err(format!(
+                "{} slots cannot keep {} experts",
+                slots,
+                keep.len()
+            ));
+        }
+        if let Some(bad) = keep.iter().find(|s| **s >= self.slots) {
+            return Err(format!("slot {bad} of {}", self.slots));
+        }
+        let new = Self::with_encoding(ctx, slots, self.hidden, self.inter, self.encoding)?;
+        let bytes = self.slot_bytes() as u64;
+        // Slots that stay next to each other move in one copy.
+        let mut to = 0;
+        while to < keep.len() {
+            let mut run = 1;
+            while to + run < keep.len() && keep[to + run] == keep[to] + run {
+                run += 1;
+            }
+            let (from, at, len) = (
+                keep[to] as u64 * bytes,
+                to as u64 * bytes,
+                run as u64 * bytes,
+            );
+            ctx.record(|encoder| {
+                encoder.copy_buffer_to_buffer(
+                    self.weights.buffer(),
+                    from,
+                    new.weights.buffer(),
+                    at,
+                    len,
+                );
+            });
+            to += run;
+        }
+        Ok(new)
     }
 
     /// Number of slots.

@@ -389,6 +389,38 @@ impl SlotTable {
         }
         Ok((slots, loads))
     }
+
+    /// The table of a pool of `slots` slots that keeps the experts of this
+    /// one, and for each new slot that holds an expert the old slot its
+    /// bytes come from. A larger pool keeps every expert in its slot; a
+    /// smaller one keeps the most recently used, in the order of their old
+    /// slots. The hit and miss counts and the clock carry on.
+    fn resized(&self, slots: usize) -> (Self, Vec<usize>) {
+        let mut kept: Vec<usize> = (0..self.expert_of.len())
+            .filter(|s| self.expert_of[*s].is_some())
+            .collect();
+        if slots >= self.expert_of.len() {
+            // Every slot stays where it is, the empty ones too, so that the
+            // bytes move in one copy.
+            kept = (0..self.expert_of.len()).collect();
+        } else if kept.len() > slots {
+            kept.sort_by_key(|s| (std::cmp::Reverse(self.used[*s]), *s));
+            kept.truncate(slots);
+            kept.sort_unstable();
+        }
+        let mut table = Self::new(slots);
+        table.tick = self.tick;
+        table.hits = self.hits;
+        table.misses = self.misses;
+        for (new, &old) in kept.iter().enumerate() {
+            table.used[new] = self.used[old];
+            if let Some(expert) = self.expert_of[old] {
+                table.expert_of[new] = Some(expert);
+                table.slot_of.insert(expert, new);
+            }
+        }
+        (table, kept)
+    }
 }
 
 struct AttnLayer {
@@ -928,14 +960,17 @@ impl Qwen4Model {
         self.trace.as_ref()
     }
 
-    /// Gives GPU memory back by keeping `slots` expert slots per layer. The
-    /// slots start empty and fill again on the next picks; the hit and miss
-    /// counts carry on, and the sequence state is not touched.
+    /// Changes the pool to `slots` expert slots per layer between two tokens.
+    /// A larger pool keeps every expert and adds empty slots; a smaller one
+    /// keeps the most recently used experts and gives the memory of the
+    /// others back. The router does not see the pool, so the logits, the hit
+    /// and miss counts of later tokens aside, are those of a pool that never
+    /// changed.
     ///
     /// # Errors
     ///
-    /// Fewer slots than `top_k`, more than the experts of a layer, or a
-    /// buffer the GPU cannot create.
+    /// Fewer slots than `top_k`, more than the experts of a layer, a buffer
+    /// the GPU cannot create, or a GPU that does not finish the copies.
     pub fn resize_expert_slots(
         &mut self,
         ctx: &WgpuContext,
@@ -947,20 +982,19 @@ impl Qwen4Model {
                 self.config.top_k, self.config.experts
             )));
         }
+        if slots == self.expert_slots() {
+            return Ok(());
+        }
         for layer in &mut self.layers {
             let moe = &mut layer.moe;
-            moe.experts = ExpertSlots::with_encoding(
-                ctx,
-                slots,
-                self.config.hidden,
-                self.config.moe_inter,
-                self.expert_encoding,
-            )
-            .map_err(Qwen4Error)?;
-            let mut table = SlotTable::new(slots);
-            table.hits = moe.table.hits;
-            table.misses = moe.table.misses;
+            let (table, keep) = moe.table.resized(slots);
+            moe.experts = moe.experts.resized(ctx, slots, &keep).map_err(Qwen4Error)?;
             moe.table = table;
+            // The old buffer of the layer is freed once the GPU has run the
+            // copies out of it. Waiting here keeps the extra memory of a
+            // resize at one layer's buffer, not at the whole old pool.
+            ctx.try_synchronize()
+                .map_err(|e| Qwen4Error(format!("resizing the expert slots: {e}")))?;
         }
         Ok(())
     }
@@ -1262,6 +1296,54 @@ mod tests {
         let mut t = SlotTable::new(2);
         t.place(&[1, 2]).unwrap();
         assert!(t.place(&[3, 4, 5]).is_err());
+    }
+
+    #[test]
+    fn a_resized_slot_table_keeps_the_experts_used_last_and_counts_on() {
+        let mut t = SlotTable::new(4);
+        t.place(&[10, 11]).unwrap();
+        t.place(&[12, 13]).unwrap();
+        // 10 is a hit; 14 takes the slot of 11, the expert used longest ago.
+        assert_eq!(t.place(&[10, 14]).unwrap(), (vec![0, 1], vec![(1, 14)]));
+        assert_eq!(t.expert_of, vec![Some(10), Some(14), Some(12), Some(13)]);
+        assert_eq!((t.hits, t.misses), (1, 5));
+
+        // One slot fewer: 12 and 13 are as old as each other, the lower slot stays.
+        let (three, keep) = t.resized(3);
+        assert_eq!(keep, vec![0, 1, 2]);
+        assert_eq!(three.expert_of, vec![Some(10), Some(14), Some(12)]);
+        assert!(!three.slot_of.contains_key(&13));
+        assert_eq!((three.hits, three.misses, three.tick), (1, 5, 3));
+
+        // Half the slots, after 13 and 12 were used again: they move down to
+        // slots 0 and 1 in the order of their old slots.
+        t.place(&[13, 12]).unwrap();
+        let (mut two, keep) = t.resized(2);
+        assert_eq!(keep, vec![2, 3]);
+        assert_eq!(two.expert_of, vec![Some(12), Some(13)]);
+        assert_eq!((two.slot_of[&12], two.slot_of[&13]), (0, 1));
+        assert_eq!((two.hits, two.misses), (3, 5));
+        // The small table goes on: 13 is a hit, 10 has to be loaded again.
+        assert_eq!(two.place(&[13, 10]).unwrap(), (vec![1, 0], vec![(0, 10)]));
+        assert_eq!((two.hits, two.misses), (4, 6));
+
+        // Two slots more: every expert keeps its slot, and the next miss
+        // takes an empty slot, so nothing is thrown out.
+        let (mut six, keep) = t.resized(6);
+        assert_eq!(keep, vec![0, 1, 2, 3]);
+        assert_eq!(
+            six.expert_of,
+            vec![Some(10), Some(14), Some(12), Some(13), None, None]
+        );
+        assert_eq!(six.place(&[20, 10]).unwrap(), (vec![4, 0], vec![(4, 20)]));
+        assert_eq!((six.hits, six.misses), (4, 6));
+
+        // A table with empty slots keeps its experts when the empty ones go.
+        let mut sparse = SlotTable::new(4);
+        sparse.place(&[7, 8]).unwrap();
+        let (small, keep) = sparse.resized(3);
+        assert_eq!(keep, vec![0, 1]);
+        assert_eq!(small.expert_of, vec![Some(7), Some(8), None]);
     }
 
     #[test]

@@ -279,6 +279,38 @@ impl UnifiedTensor {
         }
     }
 
+    /// An uninitialised tensor of `dtype` in a buffer of its own, outside the
+    /// buffer pool: dropping the tensor frees the memory once the GPU has run
+    /// the work recorded before the drop.
+    pub fn empty_unpooled(context: &WgpuContext, shape: &[usize], dtype: DType) -> Self {
+        assert!(
+            dtype != DType::Q4 && dtype != DType::Q8,
+            "empty_unpooled: Q4 and Q8 tensors are built with from_f32_as_q4 and from_f32_as_q8"
+        );
+        let size_in_bytes = (shape.iter().product::<usize>() * dtype.size_bytes()) as u64;
+        let buffer = context.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("Unpooled Tensor"),
+            size: crate::memory::wgpu_buffer_size(size_in_bytes),
+            usage: wgpu::BufferUsages::STORAGE
+                | wgpu::BufferUsages::COPY_DST
+                | wgpu::BufferUsages::COPY_SRC,
+            mapped_at_creation: false,
+        });
+        Self {
+            data: Arc::new(TensorData::new(
+                context,
+                Arc::new(buffer),
+                size_in_bytes,
+                None,
+                shape,
+                dtype,
+            )),
+            shape: shape.to_vec(),
+            dtype,
+            q4_group: None,
+        }
+    }
+
     /// A zero-filled `f32` tensor.
     pub fn zeros(context: &WgpuContext, shape: &[usize]) -> Self {
         let size = shape.iter().product::<usize>();

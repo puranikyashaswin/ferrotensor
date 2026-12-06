@@ -12,7 +12,9 @@
 #![allow(clippy::expect_used, clippy::panic, clippy::unwrap_used)]
 
 use ferrotensor_backend::{ComputeEngine, ExpertEncoding, WgpuContext};
-use ferrotensor_graph::qwen4::{DirSource, PackSource, Qwen4Model, Qwen4Options, Qwen4Source};
+use ferrotensor_graph::qwen4::{
+    DirSource, PackSource, Qwen4Model, Qwen4Options, Qwen4Source, ReadAheadMode,
+};
 use ferrotensor_loader::qwen4_config::Qwen4Config;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -242,47 +244,100 @@ fn three_expert_slots_give_the_same_logits() {
     check(&small);
 }
 
-/// Giving slots back in the middle of a sequence leaves the logits alone: the
-/// emptied slots fill from the source on the next picks.
-#[test]
-#[ignore = "needs a GPU and QWEN4_TINY_FIXTURE"]
-fn shrinking_the_pool_mid_sequence_keeps_the_logits() {
-    let Some(dir) = fixture("QWEN4_TINY_FIXTURE") else {
-        return;
-    };
-    let source: Arc<dyn Qwen4Source> = Arc::new(DirSource::open(&dir).expect("checkpoint"));
+/// Runs the first sequence of the fixture in `dir` through a pool of 4 slots
+/// and through one that goes to 8, 3 and 6 slots on the way, and checks that
+/// the logits agree bit for bit and that a resize keeps the experts in the
+/// slots: the token after it hits what it would have hit.
+fn check_resizes(dir: &Path, source: Arc<dyn Qwen4Source>, options: Qwen4Options) {
     let ctx = pollster::block_on(WgpuContext::new());
     let engine = ComputeEngine::new(&ctx);
     let tokens = read_npy(&dir.join("tokens.npy"));
     let seq = tokens.shape[1];
-    let mut steady = Qwen4Model::build(&ctx, config(&dir), source.clone(), exact()).expect("build");
-    let start = Qwen4Options {
-        expert_slots: 6,
-        ..exact()
+    assert_eq!(seq, 16);
+    let four = Qwen4Options {
+        expert_slots: 4,
+        ..options
     };
-    let mut shrunk = Qwen4Model::build(&ctx, config(&dir), source, start).expect("build");
-    assert_eq!(shrunk.expert_slots(), 6);
-    let mut worst = 0.0f32;
+    let mut fixed = Qwen4Model::build(&ctx, config(dir), source.clone(), four).expect("build");
+    let mut elastic = Qwen4Model::build(&ctx, config(dir), source, four).expect("build");
+    let mut sizes = Vec::new();
     for t in 0..seq {
         let token = tokens.data[t] as u32;
-        if t == seq / 2 {
-            shrunk.resize_expert_slots(&ctx, 3).expect("resize");
-            assert_eq!(shrunk.expert_slots(), 3);
+        // Up to every expert, down to under the start, and up again.
+        let resize = match t {
+            4 => Some(8),
+            8 => Some(3),
+            12 => Some(6),
+            _ => None,
+        };
+        if let Some(slots) = resize {
+            elastic.resize_expert_slots(&ctx, slots).expect("resize");
+            assert_eq!(elastic.expert_slots(), slots);
         }
-        let want = steady.step(&ctx, &engine, token).expect("step");
-        let got = shrunk.step(&ctx, &engine, token).expect("step");
-        for (a, b) in want.iter().zip(&got) {
-            worst = worst.max((a - b).abs());
+        let before = (fixed.expert_stats(), elastic.expert_stats());
+        let want = fixed.step(&ctx, &engine, token).expect("step");
+        let got = elastic.step(&ctx, &engine, token).expect("step");
+        assert_eq!(want.len(), got.len());
+        let differ = want
+            .iter()
+            .zip(&got)
+            .filter(|(a, b)| a.to_bits() != b.to_bits())
+            .count();
+        assert_eq!(differ, 0, "token {t}: {differ} logits differ");
+        let (was, now) = (
+            fixed.expert_stats().since(before.0),
+            elastic.expert_stats().since(before.1),
+        );
+        sizes.push((t, elastic.expert_slots(), now.hits, now.misses));
+        match t {
+            // Both pools held the same experts before this token, and the
+            // larger one kept them all: it hits exactly what the other hits.
+            4 => {
+                assert!(was.hits > 0, "the token after the grow hits nothing");
+                assert_eq!((now.hits, now.misses), (was.hits, was.misses));
+            }
+            // The experts that moved to lower slots are found there.
+            8 => assert!(now.hits > 0, "the token after the shrink hits nothing"),
+            _ => {}
         }
     }
-    eprintln!(
-        "6 slots shrunk to 3 at token {}: max logit diff {worst:e}",
-        seq / 2
-    );
-    assert!(worst <= 1e-6, "{worst:e}");
-    assert!(shrunk.expert_stats().misses > 0);
-    assert!(shrunk.resize_expert_slots(&ctx, 1).is_err());
-    assert!(shrunk.resize_expert_slots(&ctx, 9).is_err());
+    eprintln!("(token, slots, hits, misses) of the resized pool: {sizes:?}");
+    // With every expert in a slot from token 4 to 7 the resized pool misses less.
+    assert!(elastic.expert_stats().misses < fixed.expert_stats().misses);
+    assert!(elastic.resize_expert_slots(&ctx, 1).is_err());
+    assert!(elastic.resize_expert_slots(&ctx, 9).is_err());
+    // The same size again changes nothing.
+    elastic.resize_expert_slots(&ctx, 6).expect("resize");
+    assert_eq!(elastic.expert_slots(), 6);
+}
+
+#[test]
+#[ignore = "needs a GPU and QWEN4_TINY_FIXTURE"]
+fn resizing_the_pool_mid_sequence_keeps_the_logits_and_the_cache() {
+    let Some(dir) = fixture("QWEN4_TINY_FIXTURE") else {
+        return;
+    };
+    let source: Arc<dyn Qwen4Source> = Arc::new(DirSource::open(&dir).expect("checkpoint"));
+    check_resizes(&dir, source, exact());
+}
+
+/// The same with the 4-bit slots of a pack, filled by the reader threads
+/// that guess the experts of the next layer.
+#[test]
+#[ignore = "needs a GPU, QWEN4_TINY_FIXTURE and QWEN4_TINY_PACK"]
+fn resizing_a_q4_pool_with_read_ahead_keeps_the_logits_and_the_cache() {
+    let (Some(dir), Some(pack)) = (fixture("QWEN4_TINY_FIXTURE"), fixture("QWEN4_TINY_PACK"))
+    else {
+        return;
+    };
+    let source: Arc<dyn Qwen4Source> = Arc::new(PackSource::open(&pack).expect("pack"));
+    let options = Qwen4Options {
+        q4_experts: true,
+        read_ahead: ReadAheadMode::Predict,
+        read_threads: 2,
+        ..exact()
+    };
+    check_resizes(&dir, source, options);
 }
 
 /// Root mean square of `a - b` over the root mean square of `b`.

@@ -11,11 +11,19 @@
 //! the pressure while the model runs and says when to shrink the pool, so a
 //! run gives memory back before the machine starts to swap hard.
 //!
-//! The sizing is pure: [`plan_pool`] and [`Governor::advise`] take a
-//! [`MemoryProbe`] as a value, so they are tested with made-up machines.
+//! An elastic pool ([`plan_elastic`], [`Governor::elastic`]) also grows: it
+//! starts at what is free, gains slots in steps while the pressure is normal
+//! and memory is left over, and is halved when a warning lasts. A size that
+//! brought a warning is not tried again for a while, so the pool does not
+//! swing.
+//!
+//! The sizing is pure: [`plan_pool`], [`plan_elastic`] and
+//! [`Governor::advise`] take a [`MemoryProbe`] and the time as values, so
+//! they are tested with made-up machines and clocks.
 
 use crate::q4pack::Q4Pack;
 use std::fmt;
+use std::time::Duration;
 
 const MIB: u64 = 1 << 20;
 
@@ -116,6 +124,31 @@ pub struct Policy {
     /// Share of the slots of a layer that are pinned, in eighths of the slots
     /// that are left once `top_k` are kept free for misses.
     pub pin_eighths: usize,
+    /// Slots per layer an elastic pool gains in one step.
+    pub grow_step: usize,
+    /// Most slots per layer an elastic pool grows to on a machine whose GPU
+    /// shares the memory, unless the memory free at the start already fits
+    /// more. On an 8 GB M2 Air 32 slots gave the most tokens per second; 40
+    /// were slower and brought critical pressure.
+    pub grow_ceiling: usize,
+    /// Memory that must stay free after a grow step, on top of the new slots.
+    /// macOS keeps about 1 GiB free by itself and moves other programs to
+    /// swap for it, so a margin near 1 GiB is met only for a moment after
+    /// the load: on an 8 GB M2 Air it held the pool at 16 slots, and 384 MiB
+    /// let it reach the 24 slots that ran with normal pressure.
+    pub grow_margin: u64,
+    /// A warning that lasts this long halves the pool.
+    pub warn_hold: Duration,
+    /// The pool grows only when the pressure has been normal this long, and
+    /// the last grow is this long ago.
+    pub grow_settle: Duration,
+    /// The pool does not grow this long after a shrink.
+    pub shrink_cooldown: Duration,
+    /// How long the size a shrink came from stays out of reach. The time
+    /// doubles with each shrink, up to `retry_max`.
+    pub retry_after: Duration,
+    /// The longest a size stays out of reach.
+    pub retry_max: Duration,
 }
 
 impl Default for Policy {
@@ -126,6 +159,14 @@ impl Default for Policy {
             margin_floor: 768 * MIB,
             swap_growth_limit: 512 * MIB,
             pin_eighths: 4,
+            grow_step: 8,
+            grow_ceiling: 32,
+            grow_margin: 384 * MIB,
+            warn_hold: Duration::from_secs(4),
+            grow_settle: Duration::from_secs(2),
+            shrink_cooldown: Duration::from_secs(20),
+            retry_after: Duration::from_secs(60),
+            retry_max: Duration::from_secs(480),
         }
     }
 }
@@ -272,27 +313,155 @@ pub fn plan_pool(
     })
 }
 
-/// Watches the machine while the model runs and says when to shrink the pool.
+/// How an elastic pool starts and how far it may grow.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ElasticPlan {
+    /// The pool the run starts with.
+    pub start: PoolPlan,
+    /// Most slots per layer the pool may grow to.
+    pub ceiling: usize,
+    /// Whether the memory that is free did not fit the smallest pool, and
+    /// the run starts with it all the same because the machine itself does.
+    pub squeezed: bool,
+}
+
+/// The bytes the run could have on this machine with nothing else on it: the
+/// memory less the margin, and on a machine whose GPU shares the memory no
+/// more than the GPU may hold. `None` for a card with its own memory, whose
+/// budget does not depend on what is free.
+fn machine_budget(probe: &MemoryProbe, policy: &Policy) -> Option<u64> {
+    let ram = probe
+        .total_ram
+        .saturating_sub(policy.margin(probe.total_ram));
+    match (probe.unified, probe.gpu_budget) {
+        (true, Some(gpu)) => Some(gpu.min(ram)),
+        (false, Some(_)) => None,
+        (_, None) => Some(ram),
+    }
+}
+
+/// Sizes an elastic pool for the machine in `probe`: the pool of
+/// [`plan_pool`] to start with, and the slots per layer it may grow to.
+///
+/// When the memory that is free does not fit the smallest pool, the run
+/// starts with the smallest pool all the same, as long as the machine itself
+/// could hold it: other programs then give memory up, and the [`Governor`]
+/// has nothing to give back. The ceiling is `policy.grow_ceiling` or what
+/// the machine itself can hold, whichever is less, and never under the start.
+/// A card with its own memory does not grow past its start.
+///
+/// # Errors
+///
+/// [`AdmissionError::CriticalPressure`] when the machine reports critical
+/// pressure, and [`AdmissionError::TooLittleMemory`] when the machine cannot
+/// hold `max(policy.min_slots, top_k)` slots per layer even with nothing
+/// else on it.
+pub fn plan_elastic(
+    probe: &MemoryProbe,
+    demand: &Demand,
+    policy: &Policy,
+) -> Result<ElasticPlan, AdmissionError> {
+    let machine = machine_budget(probe, policy);
+    let (start, squeezed) = match plan_pool(probe, demand, policy) {
+        Ok(plan) => (plan, false),
+        Err(AdmissionError::TooLittleMemory {
+            needed,
+            available,
+            min_slots,
+        }) if machine.is_some_and(|m| m >= needed) => {
+            let pool_bytes = demand.entry_bytes * demand.layers as u64 * min_slots as u64;
+            let plan = PoolPlan {
+                slots_per_layer: min_slots,
+                pinned_per_layer: 0,
+                pool_bytes,
+                total_bytes: needed,
+                budget_bytes: available,
+                minimum_bytes: needed,
+            };
+            (plan, true)
+        }
+        Err(e) => return Err(e),
+    };
+    let per_slot = demand.entry_bytes * demand.layers as u64;
+    let fixed = demand.dense_bytes + demand.overhead_bytes;
+    let ceiling = match machine {
+        Some(machine) if probe.unified => {
+            let fits = (machine.saturating_sub(fixed) / per_slot) as usize;
+            policy.grow_ceiling.min(fits).min(demand.experts)
+        }
+        _ => 0,
+    };
+    Ok(ElasticPlan {
+        start,
+        ceiling: ceiling.max(start.slots_per_layer),
+        squeezed,
+    })
+}
+
+/// Watches the machine while the model runs and says when to shrink the
+/// pool and, for an elastic pool, when to grow it.
 #[derive(Clone, Copy, Debug)]
 pub struct Governor {
     slots: usize,
     min_slots: usize,
+    ceiling: usize,
+    /// Whether the pool may grow back after a shrink, up to the ceiling.
+    grows: bool,
+    /// Bytes of one slot in every layer.
+    slot_bytes: u64,
     margin: u64,
     baseline_swap: u64,
-    swap_growth_limit: u64,
+    policy: Policy,
+    /// When the pressure left normal, and when it came back.
+    warn_since: Option<Duration>,
+    normal_since: Option<Duration>,
+    last_grow: Option<Duration>,
+    last_shrink: Option<Duration>,
+    /// Swap in use at the last look.
+    last_swap: u64,
+    /// The size the last shrink came from, and until when it is out of reach.
+    too_big: Option<(usize, Duration)>,
+    /// How long the next shrink keeps its size out of reach.
+    retry_after: Duration,
 }
 
 impl Governor {
     /// A governor for a pool of `plan.slots_per_layer` slots that never
-    /// advises fewer than `max(policy.min_slots, top_k)`. The swap in `start`
-    /// is the level that other programs already hold.
+    /// advises fewer than `max(policy.min_slots, top_k)` and only ever
+    /// shrinks it. The swap in `start` is the level that other programs
+    /// already hold.
     pub fn new(plan: &PoolPlan, demand: &Demand, policy: &Policy, start: &MemoryProbe) -> Self {
         Self {
             slots: plan.slots_per_layer,
             min_slots: policy.min_slots.max(demand.top_k).min(demand.experts),
+            ceiling: plan.slots_per_layer,
+            grows: false,
+            slot_bytes: demand.entry_bytes * demand.layers as u64,
             margin: policy.margin(start.total_ram),
             baseline_swap: start.swap_used,
-            swap_growth_limit: policy.swap_growth_limit,
+            policy: *policy,
+            warn_since: None,
+            normal_since: None,
+            last_grow: None,
+            last_shrink: None,
+            last_swap: start.swap_used,
+            too_big: None,
+            retry_after: policy.retry_after,
+        }
+    }
+
+    /// A governor for the pool of `plan` that also grows it, up to
+    /// `plan.ceiling` slots per layer.
+    pub fn elastic(
+        plan: &ElasticPlan,
+        demand: &Demand,
+        policy: &Policy,
+        start: &MemoryProbe,
+    ) -> Self {
+        Self {
+            ceiling: plan.ceiling,
+            grows: true,
+            ..Self::new(&plan.start, demand, policy, start)
         }
     }
 
@@ -311,31 +480,123 @@ impl Governor {
         self.min_slots
     }
 
-    /// The pool size to move to given a new probe, or `None` to stay.
+    /// The most slots per layer the governor advises.
+    pub fn ceiling(&self) -> usize {
+        self.ceiling
+    }
+
+    /// The pool size to move to given a new probe taken `at` this long after
+    /// the run began, or `None` to stay.
     ///
-    /// Critical pressure halves the pool. Swap that has grown by more than
-    /// the growth limit above the baseline cuts a quarter, and the baseline
-    /// moves up to the swap now, so that only further growth shrinks the pool
-    /// again. Free memory that has fallen below half the margin, with the
-    /// pressure at warning or worse, also cuts a quarter. A pool at its floor
-    /// stays. The governor remembers the size it advised; the caller applies
-    /// it, for example with
-    /// [`ExpertStore::shrink_to`](crate::expert_store::ExpertStore::shrink_to).
-    pub fn advise(&mut self, probe: &MemoryProbe) -> Option<usize> {
-        let grown = probe.swap_used > self.baseline_swap.saturating_add(self.swap_growth_limit);
+    /// Critical pressure halves the pool at every look. A warning that has
+    /// lasted `warn_hold` halves it too, and again each time it lasts that
+    /// long after a shrink. Swap that has grown by more than the growth limit
+    /// above the baseline cuts a quarter, and the baseline moves up to the
+    /// swap now, so that only further growth shrinks the pool again. Free
+    /// memory that has fallen below half the margin under a warning also
+    /// cuts a quarter. A pool at its floor stays.
+    ///
+    /// An elastic pool under its ceiling gains `grow_step` slots when none of
+    /// that holds and the machine is calm: the pressure has been normal for
+    /// `grow_settle`, swap did not rise since the last look, the last grow is
+    /// `grow_settle` ago and the last shrink `shrink_cooldown`, and the free
+    /// memory holds the new slots and `grow_margin`. The size a shrink came
+    /// from stays out of reach for `retry_after`, twice as long after each
+    /// further shrink up to `retry_max`; until then the pool grows to one
+    /// step under it.
+    ///
+    /// The governor remembers the size it advised; the caller applies it.
+    pub fn advise(&mut self, probe: &MemoryProbe, at: Duration) -> Option<usize> {
+        if probe.pressure == Pressure::Normal {
+            self.warn_since = None;
+            self.normal_since.get_or_insert(at);
+        } else {
+            self.normal_since = None;
+            self.warn_since.get_or_insert(at);
+        }
+        let rising = probe.swap_used > self.last_swap;
+        self.last_swap = probe.swap_used;
+        let held = self
+            .warn_since
+            .is_some_and(|since| at.saturating_sub(since) >= self.policy.warn_hold);
+        let grown = probe.swap_used
+            > self
+                .baseline_swap
+                .saturating_add(self.policy.swap_growth_limit);
         let target = match probe.pressure {
-            Pressure::Critical => self.slots / 2,
-            _ if grown => self.slots * 3 / 4,
-            Pressure::Warn if probe.available_ram < self.margin / 2 => self.slots * 3 / 4,
-            _ => return None,
+            Pressure::Critical => Some(self.slots / 2),
+            Pressure::Warn if held => Some(self.slots / 2),
+            _ if grown => Some(self.slots * 3 / 4),
+            Pressure::Warn if probe.available_ram < self.margin / 2 => Some(self.slots * 3 / 4),
+            _ => None,
         };
         if grown {
             self.baseline_swap = probe.swap_used;
         }
-        let target = target.max(self.min_slots);
+        match target {
+            Some(target) => self.shrink(target.max(self.min_slots), at),
+            None if rising => None,
+            None => self.grow(probe, at),
+        }
+    }
+
+    /// Moves down to `target` slots, and keeps the size it leaves out of
+    /// reach for a while.
+    fn shrink(&mut self, target: usize, at: Duration) -> Option<usize> {
         if target >= self.slots {
             return None;
         }
+        // The memory comes back over the next seconds: a warning counts
+        // anew from here before it shrinks the pool again.
+        if self.warn_since.is_some() {
+            self.warn_since = Some(at);
+        }
+        // A long calm stretch earns the short wait back.
+        let calm = self
+            .last_shrink
+            .is_none_or(|last| at.saturating_sub(last) >= self.policy.retry_max);
+        if calm {
+            self.retry_after = self.policy.retry_after;
+        }
+        self.too_big = Some((self.slots, at.saturating_add(self.retry_after)));
+        self.retry_after = self
+            .retry_after
+            .saturating_mul(2)
+            .min(self.policy.retry_max);
+        self.last_shrink = Some(at);
+        self.slots = target;
+        Some(target)
+    }
+
+    /// Moves up one step when the machine is calm and has the memory.
+    fn grow(&mut self, probe: &MemoryProbe, at: Duration) -> Option<usize> {
+        let ago = |then: Option<Duration>| then.map(|then| at.saturating_sub(then));
+        let settle = self.policy.grow_settle;
+        if !self.grows
+            || probe.pressure != Pressure::Normal
+            || ago(self.normal_since).is_none_or(|calm| calm < settle)
+            || ago(self.last_grow).is_some_and(|last| last < settle)
+            || ago(self.last_shrink).is_some_and(|last| last < self.policy.shrink_cooldown)
+        {
+            return None;
+        }
+        let mut limit = self.ceiling;
+        if let Some((size, until)) = self.too_big {
+            if at >= until {
+                self.too_big = None;
+            } else {
+                limit = limit.min(size.saturating_sub(self.policy.grow_step));
+            }
+        }
+        let target = (self.slots + self.policy.grow_step).min(limit);
+        if target <= self.slots {
+            return None;
+        }
+        let need = self.slot_bytes * (target - self.slots) as u64 + self.policy.grow_margin;
+        if probe.available_ram < need {
+            return None;
+        }
+        self.last_grow = Some(at);
         self.slots = target;
         Some(target)
     }
@@ -501,6 +762,10 @@ mod tests {
     use super::*;
 
     const GIB: u64 = 1 << 30;
+
+    fn secs(s: u64) -> Duration {
+        Duration::from_secs(s)
+    }
 
     /// An 8 GB unified machine with `free` bytes available.
     fn air(free: u64, pressure: Pressure, swap: u64) -> MemoryProbe {
@@ -678,21 +943,22 @@ mod tests {
         let mut g = Governor::new(&plan, &d, &p, &start);
         assert_eq!((g.slots(), g.min_slots()), (plan.slots_per_layer, 8));
         // Calm and a warning with plenty free: stay.
-        assert_eq!(g.advise(&start), None);
-        assert_eq!(g.advise(&air(7 * GIB, Pressure::Warn, 0)), None);
-        // A warning with little free: a quarter off.
+        assert_eq!(plan.slots_per_layer, 38);
+        assert_eq!(g.advise(&start, secs(0)), None);
+        assert_eq!(g.advise(&air(7 * GIB, Pressure::Warn, 0), secs(1)), None);
+        // A warning with little free: a quarter off, before it has lasted.
         let low = air(256 * MIB, Pressure::Warn, 0);
-        assert_eq!(g.advise(&low), Some(plan.slots_per_layer * 3 / 4));
-        // Critical: halve, again and again, down to the floor.
+        assert_eq!(g.advise(&low, secs(2)), Some(28));
+        // Critical: halve at every look, down to the floor.
         let critical = air(256 * MIB, Pressure::Critical, 0);
-        let mut seen = vec![g.slots()];
-        while let Some(next) = g.advise(&critical) {
-            assert!(next < *seen.last().unwrap() && next >= 8);
-            seen.push(next);
-        }
+        assert_eq!(g.advise(&critical, secs(3)), Some(14));
+        assert_eq!(g.advise(&critical, secs(3)), Some(8));
+        assert_eq!(g.advise(&critical, secs(3)), None);
         assert_eq!(g.slots(), 8);
-        assert_eq!(g.advise(&critical), None);
-        assert!(seen.len() >= 2);
+        // This governor only shrinks: a calm machine does not grow the pool.
+        assert_eq!(g.ceiling(), 38);
+        assert_eq!(g.advise(&start, secs(600)), None);
+        assert_eq!(g.advise(&start, secs(1200)), None);
     }
 
     #[test]
@@ -719,21 +985,20 @@ mod tests {
         let mut g = Governor::new(&plan, &d, &p, &start);
         assert_eq!(g.baseline_swap(), base);
         // The level of the start, and growth up to the limit, stay.
-        assert_eq!(g.advise(&start), None);
+        assert_eq!(g.advise(&start, secs(0)), None);
         let near = air(7 * GIB, Pressure::Normal, base + p.swap_growth_limit);
-        assert_eq!(g.advise(&near), None);
+        assert_eq!(g.advise(&near, secs(1)), None);
         // One byte over the limit cuts a quarter and moves the baseline.
         let grown = air(7 * GIB, Pressure::Normal, base + p.swap_growth_limit + 1);
-        assert_eq!(g.advise(&grown), Some(plan.slots_per_layer * 3 / 4));
+        assert_eq!(g.advise(&grown, secs(2)), Some(28));
         assert_eq!(g.baseline_swap(), base + p.swap_growth_limit + 1);
         // The same swap level again is no new growth.
-        assert_eq!(g.advise(&grown), None);
+        assert_eq!(g.advise(&grown, secs(3)), None);
         // A second jump of a GiB shrinks once more.
         let more = air(7 * GIB, Pressure::Normal, base + GIB + p.swap_growth_limit);
-        let after_first = plan.slots_per_layer * 3 / 4;
-        assert_eq!(g.advise(&more), Some(after_first * 3 / 4));
+        assert_eq!(g.advise(&more, secs(4)), Some(21));
         // Swap that falls back is no reason to shrink.
-        assert_eq!(g.advise(&air(7 * GIB, Pressure::Normal, 0)), None);
+        assert_eq!(g.advise(&air(7 * GIB, Pressure::Normal, 0), secs(5)), None);
     }
 
     #[test]
@@ -745,14 +1010,243 @@ mod tests {
         let mut g = Governor::new(&plan, &d, &p, &start);
         let mut swap = 0;
         let mut last = g.slots();
-        for _ in 0..64 {
+        for look in 0..64 {
             swap += GIB;
-            if let Some(next) = g.advise(&air(7 * GIB, Pressure::Normal, swap)) {
+            if let Some(next) = g.advise(&air(7 * GIB, Pressure::Normal, swap), secs(look)) {
                 assert!(next < last && next >= 8);
                 last = next;
             }
         }
         assert_eq!(g.slots(), 8);
+    }
+
+    /// An elastic governor on the 8 GB machine that starts with `free` bytes
+    /// available and calm pressure.
+    fn elastic(free: u64) -> (ElasticPlan, Governor) {
+        let (d, p) = (qwen4(), Policy::default());
+        let start = air(free, Pressure::Normal, 0);
+        let plan = plan_elastic(&start, &d, &p).unwrap();
+        (plan, Governor::elastic(&plan, &d, &p, &start))
+    }
+
+    /// Free memory that starts the 8 GB machine with 32 slots per layer:
+    /// less the 1 GiB margin it holds the 2,304 MiB of the dense core and
+    /// the overhead and 32 slots of 67.5 MiB.
+    const FREE_FOR_32: u64 = 5500 * MIB;
+
+    #[test]
+    fn an_elastic_pool_starts_at_what_is_free_and_may_grow_to_the_ceiling() {
+        let (plan, g) = elastic(4 * GIB);
+        assert_eq!((plan.start.slots_per_layer, plan.ceiling), (11, 32));
+        assert!(!plan.squeezed);
+        assert_eq!((g.slots(), g.min_slots(), g.ceiling()), (11, 8, 32));
+        // Free memory that already fits more than the ceiling starts there.
+        let (roomy, _) = elastic(7 * GIB);
+        assert_eq!((roomy.start.slots_per_layer, roomy.ceiling), (38, 38));
+        let (exact, _) = elastic(FREE_FOR_32);
+        assert_eq!((exact.start.slots_per_layer, exact.ceiling), (32, 32));
+    }
+
+    #[test]
+    fn an_elastic_pool_starts_at_the_floor_when_little_is_free() {
+        let (d, p) = (qwen4(), Policy::default());
+        // 1.5 GB free: a fixed plan is refused, the elastic one starts with
+        // 8 slots because the machine itself holds them.
+        let short = air(GIB + 512 * MIB, Pressure::Normal, 4 * GIB);
+        assert!(plan_pool(&short, &d, &p).is_err());
+        let plan = plan_elastic(&short, &d, &p).unwrap();
+        assert!(plan.squeezed);
+        assert_eq!((plan.start.slots_per_layer, plan.ceiling), (8, 32));
+        assert_eq!(plan.start.pinned_per_layer, 0);
+        assert_eq!(plan.start.pool_bytes, 8 * 40 * d.entry_bytes);
+        assert_eq!(
+            plan.start.total_bytes,
+            2 * GIB + 256 * MIB + 8 * 40 * d.entry_bytes
+        );
+        // Critical pressure is refused as before.
+        assert_eq!(
+            plan_elastic(&air(7 * GIB, Pressure::Critical, 0), &d, &p).unwrap_err(),
+            AdmissionError::CriticalPressure
+        );
+        // A 4 GB machine cannot hold the floor even when empty: its GPU
+        // share is 2,457 MiB and the floor needs 2,844 MiB.
+        let small = MemoryProbe {
+            total_ram: 4 * GIB,
+            gpu_budget: Some(4 * GIB / 10 * 6),
+            ..air(GIB, Pressure::Normal, 0)
+        };
+        assert!(matches!(
+            plan_elastic(&small, &d, &p),
+            Err(AdmissionError::TooLittleMemory { min_slots: 8, .. })
+        ));
+    }
+
+    #[test]
+    fn a_card_with_its_own_memory_does_not_grow() {
+        let (d, p) = (qwen4(), Policy::default());
+        // 4 GiB less an eighth is 3,584 MiB: 18 slots, and that is the ceiling.
+        let card = MemoryProbe {
+            unified: false,
+            gpu_budget: Some(4 * GIB),
+            ..air(7 * GIB, Pressure::Normal, 0)
+        };
+        let plan = plan_elastic(&card, &d, &p).unwrap();
+        assert_eq!((plan.start.slots_per_layer, plan.ceiling), (18, 18));
+        let mut g = Governor::elastic(&plan, &d, &p, &card);
+        for look in 0..30 {
+            assert_eq!(g.advise(&card, secs(look)), None);
+        }
+        // A card too small for the floor is refused whatever the host has.
+        let tiny = MemoryProbe {
+            gpu_budget: Some(2 * GIB),
+            ..card
+        };
+        assert!(matches!(
+            plan_elastic(&tiny, &d, &p),
+            Err(AdmissionError::TooLittleMemory { .. })
+        ));
+    }
+
+    #[test]
+    fn a_calm_machine_grows_the_pool_in_steps_of_eight() {
+        let (_, mut g) = elastic(4 * GIB);
+        let calm = air(4 * GIB, Pressure::Normal, 0);
+        let seen: Vec<(u64, usize)> = (0..12)
+            .filter_map(|look| g.advise(&calm, secs(look)).map(|slots| (look, slots)))
+            .collect();
+        // The pressure has to be normal for 2 s, and a step waits 2 s for
+        // the one before it. The last step stops at the ceiling.
+        assert_eq!(seen, vec![(2, 19), (4, 27), (6, 32)]);
+        assert_eq!(g.slots(), 32);
+    }
+
+    #[test]
+    fn the_pool_grows_only_into_memory_that_is_free_and_stays_free() {
+        let (_, mut g) = elastic(4 * GIB);
+        // Eight slots in 40 layers and the 384 MiB that must stay free.
+        let need = 8 * 40 * 1_769_472 + 384 * MIB;
+        assert_eq!(need, 968_884_224);
+        let short = air(need - 1, Pressure::Normal, 0);
+        for look in 0..10 {
+            assert_eq!(g.advise(&short, secs(look)), None);
+        }
+        // Swap that rose since the last look stops the step, the same swap
+        // at the next look does not.
+        let rising = air(need, Pressure::Normal, 64 * MIB);
+        assert_eq!(g.advise(&rising, secs(10)), None);
+        assert_eq!(g.advise(&rising, secs(11)), Some(19));
+        // A warning stops growth, and so do the first 2 s of calm after it.
+        let enough = air(4 * GIB, Pressure::Normal, 64 * MIB);
+        assert_eq!(
+            g.advise(&air(4 * GIB, Pressure::Warn, 64 * MIB), secs(14)),
+            None
+        );
+        assert_eq!(g.advise(&enough, secs(15)), None);
+        assert_eq!(g.advise(&enough, secs(16)), None);
+        assert_eq!(g.advise(&enough, secs(17)), Some(27));
+    }
+
+    #[test]
+    fn a_warning_that_lasts_halves_the_pool() {
+        let (_, mut g) = elastic(FREE_FOR_32);
+        let warn = air(FREE_FOR_32, Pressure::Warn, 0);
+        let seen: Vec<(u64, usize)> = (0..16)
+            .filter_map(|look| g.advise(&warn, secs(look)).map(|slots| (look, slots)))
+            .collect();
+        // 4 s of warning halve the pool, 4 s more halve it again, and the
+        // floor of 8 stays.
+        assert_eq!(seen, vec![(4, 16), (8, 8)]);
+
+        // A warning that calm interrupts counts from its new start.
+        let (_, mut g) = elastic(FREE_FOR_32);
+        let calm = air(FREE_FOR_32, Pressure::Normal, 0);
+        assert_eq!(g.advise(&warn, secs(0)), None);
+        assert_eq!(g.advise(&calm, secs(3)), None);
+        assert_eq!(g.advise(&warn, secs(4)), None);
+        assert_eq!(g.advise(&warn, secs(7)), None);
+        assert_eq!(g.advise(&warn, secs(8)), Some(16));
+    }
+
+    #[test]
+    fn critical_pressure_halves_the_pool_at_every_look() {
+        let (_, mut g) = elastic(FREE_FOR_32);
+        let critical = air(FREE_FOR_32, Pressure::Critical, 0);
+        assert_eq!(g.advise(&critical, secs(0)), Some(16));
+        assert_eq!(g.advise(&critical, secs(1)), Some(8));
+        assert_eq!(g.advise(&critical, secs(2)), None);
+        // The warning that follows starts its 4 s at the last shrink.
+        let warn = air(FREE_FOR_32, Pressure::Warn, 0);
+        let (_, mut g) = elastic(FREE_FOR_32);
+        assert_eq!(g.advise(&warn, secs(0)), None);
+        assert_eq!(g.advise(&critical, secs(3)), Some(16));
+        assert_eq!(g.advise(&warn, secs(4)), None);
+        assert_eq!(g.advise(&warn, secs(6)), None);
+        assert_eq!(g.advise(&warn, secs(7)), Some(8));
+    }
+
+    #[test]
+    fn a_size_that_brought_a_warning_is_tried_again_later_and_less_often() {
+        let (_, mut g) = elastic(FREE_FOR_32);
+        let warn = air(FREE_FOR_32, Pressure::Warn, 0);
+        let calm = air(FREE_FOR_32, Pressure::Normal, 0);
+        assert_eq!(g.advise(&warn, secs(0)), None);
+        assert_eq!(g.advise(&warn, secs(4)), Some(16));
+        // No growth in the 20 s after the shrink.
+        assert_eq!(g.advise(&calm, secs(5)), None);
+        assert_eq!(g.advise(&calm, secs(23)), None);
+        // Then one step, to 8 under the size that brought the warning.
+        assert_eq!(g.advise(&calm, secs(24)), Some(24));
+        assert_eq!(g.advise(&calm, secs(30)), None);
+        assert_eq!(g.advise(&calm, secs(63)), None);
+        // 60 s after the shrink 32 slots are tried again.
+        assert_eq!(g.advise(&calm, secs(64)), Some(32));
+        // They bring the warning back: the next try waits 120 s.
+        assert_eq!(g.advise(&warn, secs(65)), None);
+        assert_eq!(g.advise(&warn, secs(69)), Some(16));
+        assert_eq!(g.advise(&calm, secs(70)), None);
+        assert_eq!(g.advise(&calm, secs(89)), Some(24));
+        assert_eq!(g.advise(&calm, secs(188)), None);
+        assert_eq!(g.advise(&calm, secs(189)), Some(32));
+        // And after a third warning 240 s.
+        assert_eq!(g.advise(&warn, secs(190)), None);
+        assert_eq!(g.advise(&warn, secs(194)), Some(16));
+        assert_eq!(g.advise(&calm, secs(195)), None);
+        assert_eq!(g.advise(&calm, secs(214)), Some(24));
+        assert_eq!(g.advise(&calm, secs(433)), None);
+        assert_eq!(g.advise(&calm, secs(434)), Some(32));
+    }
+
+    #[test]
+    fn a_shrink_after_a_long_calm_waits_the_short_time_again() {
+        let (_, mut g) = elastic(FREE_FOR_32);
+        let warn = air(FREE_FOR_32, Pressure::Warn, 0);
+        let calm = air(FREE_FOR_32, Pressure::Normal, 0);
+        assert_eq!(g.advise(&warn, secs(0)), None);
+        assert_eq!(g.advise(&warn, secs(4)), Some(16));
+        assert_eq!(g.advise(&calm, secs(5)), None);
+        assert_eq!(g.advise(&calm, secs(24)), Some(24));
+        assert_eq!(g.advise(&calm, secs(64)), Some(32));
+        // 480 s without a shrink, then a warning: 60 s again, not 120 s.
+        assert_eq!(g.advise(&warn, secs(600)), None);
+        assert_eq!(g.advise(&warn, secs(604)), Some(16));
+        assert_eq!(g.advise(&calm, secs(605)), None);
+        assert_eq!(g.advise(&calm, secs(624)), Some(24));
+        assert_eq!(g.advise(&calm, secs(663)), None);
+        assert_eq!(g.advise(&calm, secs(664)), Some(32));
+    }
+
+    #[test]
+    fn swap_that_grows_takes_a_quarter_off_an_elastic_pool_and_stops_its_growth() {
+        let (_, mut g) = elastic(FREE_FOR_32);
+        let limit = Policy::default().swap_growth_limit;
+        let grown = air(FREE_FOR_32, Pressure::Normal, limit + 1);
+        assert_eq!(g.advise(&grown, secs(0)), Some(24));
+        assert_eq!(g.baseline_swap(), limit + 1);
+        // The swap stays: after the 20 s the pool has no step to take, since
+        // 32 slots are out of reach for 60 s.
+        assert_eq!(g.advise(&grown, secs(30)), None);
+        assert_eq!(g.advise(&grown, secs(59)), None);
+        assert_eq!(g.advise(&grown, secs(60)), Some(32));
     }
 
     const VM_STAT: &str = "Mach Virtual Memory Statistics: (page size of 16384 bytes)\n\
