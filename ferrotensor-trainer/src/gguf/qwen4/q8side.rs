@@ -224,11 +224,20 @@ fn write_q8<W: Write>(
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
+    use super::super::pack_qwen4;
     use super::super::tests::{lookup, values, write_model, BIG};
     use super::*;
+    use crate::gguf::tests::temp_dir;
     use ferrotensor_backend::q4::Q4Group;
-    use ferrotensor_backend::{q4, q8};
+    use ferrotensor_backend::{q4, q8, ComputeEngine, WgpuContext};
+    use ferrotensor_graph::qwen4::{
+        DirSource, PackSource, Qwen4Error, Qwen4Model, Qwen4Options, Qwen4Source, SidecarSource,
+    };
+    use ferrotensor_loader::q4pack::Q4Rows;
     use ferrotensor_loader::q8side::Q8Sidecar;
+    use ferrotensor_loader::qwen4_config::Qwen4Config;
+    use std::path::PathBuf;
+    use std::sync::Arc;
 
     /// What 8-bit storage does to the `[rows, cols]` matrix `v`, by the
     /// backend's functions for the logical `[cols, rows]` weight (a path
@@ -367,5 +376,139 @@ mod tests {
         let none = dir.join("none.q8");
         assert!(sidecar_with(&dir, &none, &|_| false).is_err());
         assert!(!none.exists());
+    }
+
+    /// A source that hands out the values of `0` but none of its 8-bit
+    /// words, so that every projection is built from f32 values on the host.
+    struct HostDecoded(Arc<dyn Qwen4Source>);
+
+    impl Qwen4Source for HostDecoded {
+        fn shape(&self, name: &str) -> Option<Vec<usize>> {
+            self.0.shape(name)
+        }
+        fn tensor(&self, name: &str) -> std::result::Result<Vec<f32>, Qwen4Error> {
+            self.0.tensor(name)
+        }
+        fn rows(
+            &self,
+            name: &str,
+            first: usize,
+            count: usize,
+        ) -> std::result::Result<Vec<f32>, Qwen4Error> {
+            self.0.rows(name, first, count)
+        }
+        fn q4_rows(
+            &self,
+            name: &str,
+            first: usize,
+            count: usize,
+        ) -> std::result::Result<Option<Q4Rows>, Qwen4Error> {
+            self.0.q4_rows(name, first, count)
+        }
+        fn expert(
+            &self,
+            layer: usize,
+            expert: usize,
+        ) -> std::result::Result<(Vec<f32>, Vec<f32>), Qwen4Error> {
+            self.0.expert(layer, expert)
+        }
+    }
+
+    /// The logits of 12 tokens of the model of `fixture` built from `source`,
+    /// every expert resident.
+    fn logits(fixture: &Path, source: Arc<dyn Qwen4Source>) -> Vec<f32> {
+        let ctx = pollster::block_on(WgpuContext::new());
+        let engine = ComputeEngine::new(&ctx);
+        let config =
+            Qwen4Config::from_json(&std::fs::read_to_string(fixture.join("config.json")).unwrap())
+                .unwrap();
+        let vocab = config.vocab as u32;
+        let options = Qwen4Options {
+            f16_weights: false,
+            positions: 64,
+            expert_slots: 0,
+            q4_experts: false,
+            ..Qwen4Options::default()
+        };
+        let mut model = Qwen4Model::build(&ctx, config, source, options).unwrap();
+        let mut out = Vec::new();
+        for t in 0..12u32 {
+            out.extend(model.step(&ctx, &engine, (t * 37 + 11) % vocab).unwrap());
+        }
+        out
+    }
+
+    fn largest_diff(a: &[f32], b: &[f32]) -> f32 {
+        assert_eq!(a.len(), b.len());
+        a.iter()
+            .zip(b)
+            .map(|(x, y)| (x - y).abs())
+            .fold(0.0, f32::max)
+    }
+
+    /// The tiny Qwen4 fixture (`FERROTENSOR_QWEN4_TINY`) with a sidecar of
+    /// its attention, Gated DeltaNet and shared expert matrices. The GPU's
+    /// 8-bit projections give the logits of the same values decoded on the
+    /// host; the sidecar alone moves the logits of the checkpoint far less
+    /// than 4 bits do; and a pack with its sidecar is closer to the
+    /// checkpoint than the pack. Needs a GPU: runs only with
+    /// `FERROTENSOR_RUN_GPU_TESTS=1`.
+    #[test]
+    fn a_sidecar_brings_the_tiny_model_closer_to_the_checkpoint() {
+        if std::env::var("FERROTENSOR_RUN_GPU_TESTS").as_deref() != Ok("1") {
+            eprintln!("skipping the GPU sidecar test; set FERROTENSOR_RUN_GPU_TESTS=1");
+            return;
+        }
+        let Some(fixture) = std::env::var_os("FERROTENSOR_QWEN4_TINY").map(PathBuf::from) else {
+            eprintln!("FERROTENSOR_QWEN4_TINY is not set; skipping");
+            return;
+        };
+        let dir = temp_dir("q8_sidecar_tiny");
+        let pack = dir.join("tiny.ft.gguf");
+        pack_qwen4(&fixture, &pack, None).unwrap();
+        let side = dir.join("tiny.ft.gguf.q8");
+        // The fixture has 4 layers, so the rule for layers 20 to 38 finds no
+        // Gated DeltaNet projection: take those of every layer.
+        let report = sidecar_with(&fixture, &side, &|name| {
+            selected(name)
+                || name.starts_with("model.layers.")
+                    && ["in_proj_qkv", "in_proj_z", "out_proj"]
+                        .iter()
+                        .any(|p| name.ends_with(&format!(".linear_attn.{p}.weight")))
+        })
+        .unwrap();
+        let sidecar = Q8Sidecar::open(&side).unwrap();
+        let has = |part: &str| sidecar.tensor_names().any(|n| n.contains(part));
+        assert!(has(".self_attn.q_proj.") && has(".linear_attn.in_proj_qkv."));
+        assert!(has(".shared_expert.down_proj."));
+        assert_eq!(sidecar.tensor_names().count(), report.tensors);
+
+        let checkpoint: Arc<dyn Qwen4Source> = Arc::new(DirSource::open(&fixture).unwrap());
+        let packed: Arc<dyn Qwen4Source> = Arc::new(PackSource::open(&pack).unwrap());
+        let with: Arc<dyn Qwen4Source> =
+            Arc::new(SidecarSource::open(packed.clone(), &side).unwrap());
+        let dense_only: Arc<dyn Qwen4Source> =
+            Arc::new(SidecarSource::open(checkpoint.clone(), &side).unwrap());
+
+        let full = logits(&fixture, checkpoint);
+        let q4 = logits(&fixture, packed);
+        let q8 = logits(&fixture, with.clone());
+        let host = logits(&fixture, Arc::new(HostDecoded(with)));
+        let dense = logits(&fixture, dense_only);
+        let scale = full.iter().fold(0.0f32, |acc, x| acc.max(x.abs()));
+        let (kernel, e_dense, e_q8, e_q4) = (
+            largest_diff(&q8, &host),
+            relative(&full, &dense),
+            relative(&full, &q8),
+            relative(&full, &q4),
+        );
+        eprintln!(
+            "largest logit {scale}; 8-bit kernels against host values: max diff {kernel:e}; \
+             relative logit error: sidecar on the checkpoint {e_dense:.5}, pack with sidecar \
+             {e_q8:.5}, pack {e_q4:.5}"
+        );
+        assert!(kernel <= 1e-4 * scale, "{kernel:e} of {scale}");
+        assert!(e_dense < e_q4 / 8.0, "{e_dense} against {e_q4}");
+        assert!(e_q8 < e_q4, "{e_q8} against {e_q4}");
     }
 }
