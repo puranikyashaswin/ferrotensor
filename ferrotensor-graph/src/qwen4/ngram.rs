@@ -591,3 +591,25 @@ impl NgramPle {
         Ok(out)
     }
 }
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+    use ferrotensor_loader::qwen4_config::Qwen4Config;
+
+    #[test]
+    fn real_config_gives_the_checkpoint_multipliers() {
+        let config = Qwen4Config::from_json(include_str!(
+            "../../../ferrotensor-loader/tests/data/qwen4_real_config.json"
+        ))
+        .unwrap();
+        let hasher = NgramHasher::new(&NgramConfig::from_model(&config, 1)).unwrap();
+        // `model.language_model.layers.1.ple.ple_embedding.layer_multipliers`
+        // as stored in the Qwen/Qwen4-35B-A3B checkpoint.
+        assert_eq!(
+            hasher.multipliers(),
+            [23_703_573_157_769, 20_109_073_645_365, 8_052_911_324_071]
+        );
+    }
+}

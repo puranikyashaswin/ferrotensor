@@ -18,6 +18,9 @@ pub enum Qwen4LayerKind {
     Attention,
 }
 
+/// Seed of the n-gram hash when `config.json` names none, as in `Qwen4MoeConfig`.
+const DEFAULT_SEED: u64 = 1234;
+
 /// The settings of a `qwen4_moe` model.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Qwen4Config {
@@ -241,7 +244,13 @@ impl Qwen4Config {
             ple_conv_taps: uint_or("ple_conv_kernel_size", 0)?,
             ngram_size: uint_or("ngram_size", 0)?,
             heads_per_ngram: uint_or("heads_per_ngram", 0)?,
-            seed: c.get("seed").and_then(Value::as_u64).unwrap_or(0),
+            // Qwen4MoeConfig defaults the seed to 1234, and the released
+            // config.json leaves it out; the n-gram layer multipliers in the
+            // checkpoint are built from that default.
+            seed: c
+                .get("seed")
+                .and_then(Value::as_u64)
+                .unwrap_or(DEFAULT_SEED),
             eos,
             ngram_vocab_base: uint_or("ngram_vocab_size_base", 0)?,
             ngram_vocab_divisor: uint_or("make_ngram_vocab_size_divisible_by", 1)?,
@@ -354,6 +363,8 @@ mod tests {
             (c.eos, c.ngram_shards, c.ple_embed_dim),
             (248_044, 128, 2048)
         );
+        // The released config.json has no seed key; the default applies.
+        assert_eq!(c.seed, 1234);
     }
 
     #[test]
