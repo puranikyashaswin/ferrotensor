@@ -30,6 +30,7 @@ pub use wgpu; // Re-export wgpu for downstream crates
 
 pub mod adapters;
 mod bind_cache;
+mod clock_hold;
 mod context;
 mod engine;
 mod kernel_timing;
