@@ -12,10 +12,12 @@
 //! run gives memory back before the machine starts to swap hard.
 //!
 //! An elastic pool ([`plan_elastic`], [`Governor::elastic`]) also grows: it
-//! starts at what is free, gains slots in steps while the pressure is normal
-//! and memory is left over, and is halved when a warning lasts. A size that
-//! brought a warning is not tried again for a while, so the pool does not
-//! swing.
+//! starts at what is free, gains slots in steps while the machine is calm
+//! (normal pressure with memory left over, or a warning with flat swap: a
+//! loaded model sits at a warning on macOS), and is halved by critical
+//! pressure or by swap that keeps rising under a warning. A size that
+//! brought such a shrink is not tried again for a while, so the pool does
+//! not swing.
 //!
 //! The sizing is pure: [`plan_pool`], [`plan_elastic`] and
 //! [`Governor::advise`] take a [`MemoryProbe`] and the time as values, so
@@ -135,12 +137,16 @@ pub struct Policy {
     /// macOS keeps about 1 GiB free by itself and moves other programs to
     /// swap for it, so a margin near 1 GiB is met only for a moment after
     /// the load: on an 8 GB M2 Air it held the pool at 16 slots, and 384 MiB
-    /// let it reach the 24 slots that ran with normal pressure.
+    /// let it reach the 24 slots that ran with normal pressure. Under a
+    /// warning the check is left out: macOS keeps free memory low on purpose,
+    /// and swap growth is the signal that the pool is too big.
     pub grow_margin: u64,
-    /// A warning that lasts this long halves the pool.
+    /// Swap that keeps rising under a warning for this long halves the pool.
+    /// A warning with flat swap is the normal working state of a full but
+    /// not overfull 8 GB machine and does not shrink it.
     pub warn_hold: Duration,
-    /// The pool grows only when the pressure has been normal this long, and
-    /// the last grow is this long ago.
+    /// The pool grows only when this long has passed since the last grow,
+    /// since the last rise of swap and since the last critical reading.
     pub grow_settle: Duration,
     /// The pool does not grow this long after a shrink.
     pub shrink_cooldown: Duration,
@@ -409,12 +415,15 @@ pub struct Governor {
     grows: bool,
     /// Bytes of one slot in every layer.
     slot_bytes: u64,
-    margin: u64,
     baseline_swap: u64,
     policy: Policy,
-    /// When the pressure left normal, and when it came back.
-    warn_since: Option<Duration>,
-    normal_since: Option<Duration>,
+    /// When the current run of rising swap under a warning began, and when
+    /// the swap rose last.
+    rise_since: Option<Duration>,
+    last_rise: Option<Duration>,
+    /// When the machine last gave a sign of overload: the first look, a rise
+    /// of swap, or a critical reading.
+    calm_since: Option<Duration>,
     last_grow: Option<Duration>,
     last_shrink: Option<Duration>,
     /// Swap in use at the last look.
@@ -437,11 +446,11 @@ impl Governor {
             ceiling: plan.slots_per_layer,
             grows: false,
             slot_bytes: demand.entry_bytes * demand.layers as u64,
-            margin: policy.margin(start.total_ram),
             baseline_swap: start.swap_used,
             policy: *policy,
-            warn_since: None,
-            normal_since: None,
+            rise_since: None,
+            last_rise: None,
+            calm_since: None,
             last_grow: None,
             last_shrink: None,
             last_swap: start.swap_used,
@@ -488,36 +497,47 @@ impl Governor {
     /// The pool size to move to given a new probe taken `at` this long after
     /// the run began, or `None` to stay.
     ///
-    /// Critical pressure halves the pool at every look. A warning that has
-    /// lasted `warn_hold` halves it too, and again each time it lasts that
-    /// long after a shrink. Swap that has grown by more than the growth limit
+    /// Critical pressure halves the pool at every look. Swap that rises under
+    /// a warning and keeps rising for `warn_hold` halves it too, and again
+    /// each time it lasts that long after a shrink; a warning with flat swap
+    /// does not shrink the pool, because on macOS a loaded model sits at
+    /// warning pressure. Swap that has grown by more than the growth limit
     /// above the baseline cuts a quarter, and the baseline moves up to the
-    /// swap now, so that only further growth shrinks the pool again. Free
-    /// memory that has fallen below half the margin under a warning also
-    /// cuts a quarter. A pool at its floor stays.
+    /// swap now, so that only further growth shrinks the pool again. A pool
+    /// at its floor stays.
     ///
     /// An elastic pool under its ceiling gains `grow_step` slots when none of
-    /// that holds and the machine is calm: the pressure has been normal for
-    /// `grow_settle`, swap did not rise since the last look, the last grow is
-    /// `grow_settle` ago and the last shrink `shrink_cooldown`, and the free
-    /// memory holds the new slots and `grow_margin`. The size a shrink came
-    /// from stays out of reach for `retry_after`, twice as long after each
-    /// further shrink up to `retry_max`; until then the pool grows to one
-    /// step under it.
+    /// that holds and the machine is calm: the pressure is normal or a
+    /// warning, swap did not rise at this look and not within `grow_settle`,
+    /// no critical reading came within `grow_settle`, the last grow is
+    /// `grow_settle` ago and the last shrink `shrink_cooldown`. Under normal
+    /// pressure the free memory must also hold the new slots and
+    /// `grow_margin`; under a warning it is not checked. The size a shrink
+    /// came from stays out of reach for `retry_after`, twice as long after
+    /// each further shrink up to `retry_max`; until then the pool grows to
+    /// one step under it.
     ///
     /// The governor remembers the size it advised; the caller applies it.
     pub fn advise(&mut self, probe: &MemoryProbe, at: Duration) -> Option<usize> {
-        if probe.pressure == Pressure::Normal {
-            self.warn_since = None;
-            self.normal_since.get_or_insert(at);
-        } else {
-            self.normal_since = None;
-            self.warn_since.get_or_insert(at);
-        }
         let rising = probe.swap_used > self.last_swap;
         self.last_swap = probe.swap_used;
+        if rising || probe.pressure == Pressure::Critical {
+            self.calm_since = Some(at);
+        } else {
+            self.calm_since.get_or_insert(at);
+        }
+        if probe.pressure == Pressure::Warn && rising {
+            self.rise_since.get_or_insert(at);
+            self.last_rise = Some(at);
+        } else if probe.pressure != Pressure::Warn
+            || self
+                .last_rise
+                .is_none_or(|last| at.saturating_sub(last) >= self.policy.warn_hold)
+        {
+            self.rise_since = None;
+        }
         let held = self
-            .warn_since
+            .rise_since
             .is_some_and(|since| at.saturating_sub(since) >= self.policy.warn_hold);
         let grown = probe.swap_used
             > self
@@ -527,7 +547,6 @@ impl Governor {
             Pressure::Critical => Some(self.slots / 2),
             Pressure::Warn if held => Some(self.slots / 2),
             _ if grown => Some(self.slots * 3 / 4),
-            Pressure::Warn if probe.available_ram < self.margin / 2 => Some(self.slots * 3 / 4),
             _ => None,
         };
         if grown {
@@ -546,10 +565,10 @@ impl Governor {
         if target >= self.slots {
             return None;
         }
-        // The memory comes back over the next seconds: a warning counts
+        // The memory comes back over the next seconds: rising swap counts
         // anew from here before it shrinks the pool again.
-        if self.warn_since.is_some() {
-            self.warn_since = Some(at);
+        if self.rise_since.is_some() {
+            self.rise_since = Some(at);
         }
         // A long calm stretch earns the short wait back.
         let calm = self
@@ -573,8 +592,8 @@ impl Governor {
         let ago = |then: Option<Duration>| then.map(|then| at.saturating_sub(then));
         let settle = self.policy.grow_settle;
         if !self.grows
-            || probe.pressure != Pressure::Normal
-            || ago(self.normal_since).is_none_or(|calm| calm < settle)
+            || probe.pressure == Pressure::Critical
+            || ago(self.calm_since).is_none_or(|calm| calm < settle)
             || ago(self.last_grow).is_some_and(|last| last < settle)
             || ago(self.last_shrink).is_some_and(|last| last < self.policy.shrink_cooldown)
         {
@@ -593,7 +612,9 @@ impl Governor {
             return None;
         }
         let need = self.slot_bytes * (target - self.slots) as u64 + self.policy.grow_margin;
-        if probe.available_ram < need {
+        // macOS keeps free memory low on purpose, so only a calm reading
+        // under normal pressure is held to the free-memory check.
+        if probe.pressure == Pressure::Normal && probe.available_ram < need {
             return None;
         }
         self.last_grow = Some(at);
@@ -946,12 +967,14 @@ mod tests {
         assert_eq!(plan.slots_per_layer, 38);
         assert_eq!(g.advise(&start, secs(0)), None);
         assert_eq!(g.advise(&air(7 * GIB, Pressure::Warn, 0), secs(1)), None);
-        // A warning with little free: a quarter off, before it has lasted.
+        // A warning with little free memory and flat swap: stay, the
+        // machine is at its normal working state.
         let low = air(256 * MIB, Pressure::Warn, 0);
-        assert_eq!(g.advise(&low, secs(2)), Some(28));
+        assert_eq!(g.advise(&low, secs(2)), None);
         // Critical: halve at every look, down to the floor.
         let critical = air(256 * MIB, Pressure::Critical, 0);
-        assert_eq!(g.advise(&critical, secs(3)), Some(14));
+        assert_eq!(g.advise(&critical, secs(3)), Some(19));
+        assert_eq!(g.advise(&critical, secs(3)), Some(9));
         assert_eq!(g.advise(&critical, secs(3)), Some(8));
         assert_eq!(g.advise(&critical, secs(3)), None);
         assert_eq!(g.slots(), 8);
@@ -1121,7 +1144,7 @@ mod tests {
     }
 
     #[test]
-    fn the_pool_grows_only_into_memory_that_is_free_and_stays_free() {
+    fn the_pool_grows_under_normal_pressure_only_into_memory_that_is_free() {
         let (_, mut g) = elastic(4 * GIB);
         // Eight slots in 40 layers and the 384 MiB that must stay free.
         let need = 8 * 40 * 1_769_472 + 384 * MIB;
@@ -1130,41 +1153,81 @@ mod tests {
         for look in 0..10 {
             assert_eq!(g.advise(&short, secs(look)), None);
         }
-        // Swap that rose since the last look stops the step, the same swap
-        // at the next look does not.
+        // Swap that rose stops the step at that look and for 2 s after it.
         let rising = air(need, Pressure::Normal, 64 * MIB);
         assert_eq!(g.advise(&rising, secs(10)), None);
-        assert_eq!(g.advise(&rising, secs(11)), Some(19));
-        // A warning stops growth, and so do the first 2 s of calm after it.
+        assert_eq!(g.advise(&rising, secs(11)), None);
+        assert_eq!(g.advise(&rising, secs(12)), Some(19));
+        // A critical reading stops growth too, and so do the 2 s after it.
         let enough = air(4 * GIB, Pressure::Normal, 64 * MIB);
         assert_eq!(
-            g.advise(&air(4 * GIB, Pressure::Warn, 64 * MIB), secs(14)),
-            None
+            g.advise(&air(4 * GIB, Pressure::Critical, 64 * MIB), secs(14)),
+            Some(9)
         );
         assert_eq!(g.advise(&enough, secs(15)), None);
         assert_eq!(g.advise(&enough, secs(16)), None);
-        assert_eq!(g.advise(&enough, secs(17)), Some(27));
+        // The shrink holds the pool for 20 s, and the 19 slots it came from
+        // stay out of reach: the step stops one step under them.
+        assert_eq!(g.advise(&enough, secs(33)), None);
+        assert_eq!(g.advise(&enough, secs(34)), Some(11));
     }
 
     #[test]
-    fn a_warning_that_lasts_halves_the_pool() {
-        let (_, mut g) = elastic(FREE_FOR_32);
-        let warn = air(FREE_FOR_32, Pressure::Warn, 0);
-        let seen: Vec<(u64, usize)> = (0..16)
+    fn a_warning_with_flat_swap_grows_the_pool_to_the_ceiling_in_steps() {
+        let (_, mut g) = elastic(4 * GIB);
+        // Almost no free memory, as on a machine that holds the model: the
+        // free-memory check does not apply under a warning.
+        let warn = air(100 * MIB, Pressure::Warn, 0);
+        let seen: Vec<(u64, usize)> = (0..40)
             .filter_map(|look| g.advise(&warn, secs(look)).map(|slots| (look, slots)))
             .collect();
-        // 4 s of warning halve the pool, 4 s more halve it again, and the
+        // Calm for 2 s, then a step every 2 s up to the ceiling, and the
+        // warning that goes on for 40 s does not shrink the pool.
+        assert_eq!(seen, vec![(2, 19), (4, 27), (6, 32)]);
+        assert_eq!(g.slots(), 32);
+
+        // Under normal pressure the same free memory stops the growth.
+        let (_, mut g) = elastic(4 * GIB);
+        let normal = air(100 * MIB, Pressure::Normal, 0);
+        for look in 0..40 {
+            assert_eq!(g.advise(&normal, secs(look)), None);
+        }
+    }
+
+    #[test]
+    fn a_warning_with_rising_swap_halves_the_pool() {
+        let (_, mut g) = elastic(FREE_FOR_32);
+        let mut swap = 0;
+        let seen: Vec<(u64, usize)> = (0..16)
+            .filter_map(|look| {
+                swap += MIB;
+                g.advise(&air(FREE_FOR_32, Pressure::Warn, swap), secs(look))
+                    .map(|slots| (look, slots))
+            })
+            .collect();
+        // 4 s of rising swap halve the pool, 4 s more halve it again, and the
         // floor of 8 stays.
         assert_eq!(seen, vec![(4, 16), (8, 8)]);
 
-        // A warning that calm interrupts counts from its new start.
+        // Rising swap that calm interrupts counts from its new start.
         let (_, mut g) = elastic(FREE_FOR_32);
-        let calm = air(FREE_FOR_32, Pressure::Normal, 0);
-        assert_eq!(g.advise(&warn, secs(0)), None);
-        assert_eq!(g.advise(&calm, secs(3)), None);
-        assert_eq!(g.advise(&warn, secs(4)), None);
-        assert_eq!(g.advise(&warn, secs(7)), None);
-        assert_eq!(g.advise(&warn, secs(8)), Some(16));
+        let warn = |swap| air(FREE_FOR_32, Pressure::Warn, swap * MIB);
+        assert_eq!(g.advise(&warn(1), secs(0)), None);
+        assert_eq!(
+            g.advise(&air(FREE_FOR_32, Pressure::Normal, MIB), secs(3)),
+            None
+        );
+        assert_eq!(g.advise(&warn(2), secs(4)), None);
+        assert_eq!(g.advise(&warn(3), secs(7)), None);
+        assert_eq!(g.advise(&warn(4), secs(8)), Some(16));
+
+        // Swap that rose once and then stays flat is not a persistent rise.
+        let (_, mut g) = elastic(FREE_FOR_32);
+        assert_eq!(g.advise(&warn(1), secs(0)), None);
+        for look in 1..30 {
+            assert_ne!(g.advise(&warn(1), secs(look)), Some(16));
+        }
+        assert_eq!(g.slots(), 32);
     }
 
     #[test]
@@ -1174,65 +1237,64 @@ mod tests {
         assert_eq!(g.advise(&critical, secs(0)), Some(16));
         assert_eq!(g.advise(&critical, secs(1)), Some(8));
         assert_eq!(g.advise(&critical, secs(2)), None);
-        // The warning that follows starts its 4 s at the last shrink.
-        let warn = air(FREE_FOR_32, Pressure::Warn, 0);
+        // Rising swap under a warning after it counts its 4 s anew.
+        let warn = |swap| air(FREE_FOR_32, Pressure::Warn, swap * MIB);
         let (_, mut g) = elastic(FREE_FOR_32);
-        assert_eq!(g.advise(&warn, secs(0)), None);
         assert_eq!(g.advise(&critical, secs(3)), Some(16));
-        assert_eq!(g.advise(&warn, secs(4)), None);
-        assert_eq!(g.advise(&warn, secs(6)), None);
-        assert_eq!(g.advise(&warn, secs(7)), Some(8));
+        assert_eq!(g.advise(&warn(1), secs(4)), None);
+        assert_eq!(g.advise(&warn(2), secs(6)), None);
+        assert_eq!(g.advise(&warn(3), secs(8)), Some(8));
     }
 
     #[test]
-    fn a_size_that_brought_a_warning_is_tried_again_later_and_less_often() {
+    fn a_size_that_brought_rising_swap_is_tried_again_later_and_less_often() {
         let (_, mut g) = elastic(FREE_FOR_32);
-        let warn = air(FREE_FOR_32, Pressure::Warn, 0);
-        let calm = air(FREE_FOR_32, Pressure::Normal, 0);
-        assert_eq!(g.advise(&warn, secs(0)), None);
-        assert_eq!(g.advise(&warn, secs(4)), Some(16));
+        let warn = |swap| air(FREE_FOR_32, Pressure::Warn, swap * MIB);
+        let calm = |swap| air(FREE_FOR_32, Pressure::Normal, swap * MIB);
+        assert_eq!(g.advise(&warn(1), secs(0)), None);
+        assert_eq!(g.advise(&warn(2), secs(4)), Some(16));
         // No growth in the 20 s after the shrink.
-        assert_eq!(g.advise(&calm, secs(5)), None);
-        assert_eq!(g.advise(&calm, secs(23)), None);
-        // Then one step, to 8 under the size that brought the warning.
-        assert_eq!(g.advise(&calm, secs(24)), Some(24));
-        assert_eq!(g.advise(&calm, secs(30)), None);
-        assert_eq!(g.advise(&calm, secs(63)), None);
+        assert_eq!(g.advise(&calm(2), secs(5)), None);
+        assert_eq!(g.advise(&calm(2), secs(23)), None);
+        // Then one step, to 8 under the size that brought the rise.
+        assert_eq!(g.advise(&calm(2), secs(24)), Some(24));
+        assert_eq!(g.advise(&calm(2), secs(30)), None);
+        assert_eq!(g.advise(&calm(2), secs(63)), None);
         // 60 s after the shrink 32 slots are tried again.
-        assert_eq!(g.advise(&calm, secs(64)), Some(32));
-        // They bring the warning back: the next try waits 120 s.
-        assert_eq!(g.advise(&warn, secs(65)), None);
-        assert_eq!(g.advise(&warn, secs(69)), Some(16));
-        assert_eq!(g.advise(&calm, secs(70)), None);
-        assert_eq!(g.advise(&calm, secs(89)), Some(24));
-        assert_eq!(g.advise(&calm, secs(188)), None);
-        assert_eq!(g.advise(&calm, secs(189)), Some(32));
-        // And after a third warning 240 s.
-        assert_eq!(g.advise(&warn, secs(190)), None);
-        assert_eq!(g.advise(&warn, secs(194)), Some(16));
-        assert_eq!(g.advise(&calm, secs(195)), None);
-        assert_eq!(g.advise(&calm, secs(214)), Some(24));
-        assert_eq!(g.advise(&calm, secs(433)), None);
-        assert_eq!(g.advise(&calm, secs(434)), Some(32));
+        assert_eq!(g.advise(&calm(2), secs(64)), Some(32));
+        // They bring the rise back: the next try waits 120 s.
+        assert_eq!(g.advise(&warn(3), secs(65)), None);
+        assert_eq!(g.advise(&warn(4), secs(69)), Some(16));
+        assert_eq!(g.advise(&calm(4), secs(70)), None);
+        assert_eq!(g.advise(&calm(4), secs(89)), Some(24));
+        assert_eq!(g.advise(&calm(4), secs(188)), None);
+        assert_eq!(g.advise(&calm(4), secs(189)), Some(32));
+        // And after a third rise 240 s.
+        assert_eq!(g.advise(&warn(5), secs(190)), None);
+        assert_eq!(g.advise(&warn(6), secs(194)), Some(16));
+        assert_eq!(g.advise(&calm(6), secs(195)), None);
+        assert_eq!(g.advise(&calm(6), secs(214)), Some(24));
+        assert_eq!(g.advise(&calm(6), secs(433)), None);
+        assert_eq!(g.advise(&calm(6), secs(434)), Some(32));
     }
 
     #[test]
     fn a_shrink_after_a_long_calm_waits_the_short_time_again() {
         let (_, mut g) = elastic(FREE_FOR_32);
-        let warn = air(FREE_FOR_32, Pressure::Warn, 0);
-        let calm = air(FREE_FOR_32, Pressure::Normal, 0);
-        assert_eq!(g.advise(&warn, secs(0)), None);
-        assert_eq!(g.advise(&warn, secs(4)), Some(16));
-        assert_eq!(g.advise(&calm, secs(5)), None);
-        assert_eq!(g.advise(&calm, secs(24)), Some(24));
-        assert_eq!(g.advise(&calm, secs(64)), Some(32));
-        // 480 s without a shrink, then a warning: 60 s again, not 120 s.
-        assert_eq!(g.advise(&warn, secs(600)), None);
-        assert_eq!(g.advise(&warn, secs(604)), Some(16));
-        assert_eq!(g.advise(&calm, secs(605)), None);
-        assert_eq!(g.advise(&calm, secs(624)), Some(24));
-        assert_eq!(g.advise(&calm, secs(663)), None);
-        assert_eq!(g.advise(&calm, secs(664)), Some(32));
+        let warn = |swap| air(FREE_FOR_32, Pressure::Warn, swap * MIB);
+        let calm = |swap| air(FREE_FOR_32, Pressure::Normal, swap * MIB);
+        assert_eq!(g.advise(&warn(1), secs(0)), None);
+        assert_eq!(g.advise(&warn(2), secs(4)), Some(16));
+        assert_eq!(g.advise(&calm(2), secs(5)), None);
+        assert_eq!(g.advise(&calm(2), secs(24)), Some(24));
+        assert_eq!(g.advise(&calm(2), secs(64)), Some(32));
+        // 480 s without a shrink, then rising swap: 60 s again, not 120 s.
+        assert_eq!(g.advise(&warn(3), secs(600)), None);
+        assert_eq!(g.advise(&warn(4), secs(604)), Some(16));
+        assert_eq!(g.advise(&calm(4), secs(605)), None);
+        assert_eq!(g.advise(&calm(4), secs(624)), Some(24));
+        assert_eq!(g.advise(&calm(4), secs(663)), None);
+        assert_eq!(g.advise(&calm(4), secs(664)), Some(32));
     }
 
     #[test]

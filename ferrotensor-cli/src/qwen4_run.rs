@@ -447,7 +447,7 @@ pub(crate) fn choose_slots(
         );
     }
     eprintln!(
-        "memory: swap in use at the start is {} MiB; the pool grows to at most {} experts per layer while the pressure is normal and shrinks when it is not",
+        "memory: swap in use at the start is {} MiB; the pool grows to at most {} experts per layer while the machine is calm (normal pressure, or a warning with flat swap) and shrinks when swap rises or the pressure is critical",
         probe.swap_used / MIB,
         plan.ceiling,
     );
@@ -807,8 +807,9 @@ impl Taps {
 pub(crate) struct Qwen4RunArgs {
     /// Qwen4 mixture-of-experts models only: routed experts kept on the GPU
     /// per layer. `auto` starts with what the memory of the machine has
-    /// free, adds slots while the memory pressure is normal and memory is
-    /// left over, and gives them back when the pressure rises; a machine
+    /// free, adds slots while the machine is calm (normal pressure with memory
+    /// left over, or a warning with flat swap), and gives them back when swap
+    /// rises or the pressure is critical; a machine
     /// that cannot hold the smallest pool refuses the run (exit code 2). A
     /// number keeps that many slots from start to end.
     #[arg(long, value_name = "auto|N", default_value = "auto")]
