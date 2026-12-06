@@ -56,6 +56,8 @@ struct Qwen4Summary {
     /// Decode speed after the prompt; NaN (null) when no decode step ran.
     tokens_per_second: f32,
     prefill_seconds: f32,
+    /// Prompt tokens that went through a layer together; 1 is token by token.
+    prefill_chunk: usize,
     /// Expert slots per layer on the GPU when the run ended.
     expert_slots: usize,
     /// How often the pool changed its size while the model ran.
@@ -303,6 +305,11 @@ pub(crate) fn discrete_gpu_budget() -> Option<u64> {
         .ok()
         .map(|mib| mib * MIB)
 }
+
+/// Prompt tokens per chunk without `--prefill-chunk`: token by token. On an
+/// Apple M2 Air (8 GB) a chunk of 32 read fewer bytes for a 274-token prompt
+/// of Qwen4-35B-A3B and still took longer (68.8 s against 50.3 s).
+const DEFAULT_PREFILL_CHUNK: usize = 1;
 
 /// Tokens between two looks at the swap and the memory pressure.
 pub(crate) const GOVERN_EVERY: usize = 8;
@@ -601,10 +608,22 @@ impl Watcher {
         model: &mut Qwen4Model,
         mid_text: bool,
     ) -> Result<()> {
+        self.after_tokens(ctx, model, 1, mid_text)
+    }
+
+    /// As [`after_token`](Self::after_token) for the `count` tokens of a
+    /// prompt chunk that has ended.
+    fn after_tokens(
+        &mut self,
+        ctx: &WgpuContext,
+        model: &mut Qwen4Model,
+        count: usize,
+        mid_text: bool,
+    ) -> Result<()> {
         if self.governor.is_none() {
             return Ok(());
         }
-        self.tokens += 1;
+        self.tokens += count;
         if self.tokens >= GOVERN_EVERY
             || self.started.elapsed().saturating_sub(self.looked) >= GOVERN_SECONDS
         {
@@ -612,6 +631,32 @@ impl Watcher {
         }
         Ok(())
     }
+}
+
+/// Runs the prompt tokens `tokens` in chunks of `chunk` and returns the
+/// logits after the last one. The watcher looks at the machine between
+/// chunks, when no expert is being read or used.
+fn chunked_prompt(
+    ctx: &WgpuContext,
+    engine: &ComputeEngine,
+    model: &mut Qwen4Model,
+    watcher: &mut Watcher,
+    tokens: &[u32],
+    chunk: usize,
+) -> Result<Vec<f32>> {
+    let mut logits = Vec::new();
+    let mut rest = tokens;
+    while !rest.is_empty() {
+        let (part, after) = rest.split_at(chunk.min(rest.len()));
+        if after.is_empty() {
+            logits = model.prefill_chunked(ctx, engine, part, chunk)?;
+        } else {
+            model.advance_chunked(ctx, engine, part, chunk)?;
+        }
+        watcher.after_tokens(ctx, model, part.len(), false)?;
+        rest = after;
+    }
+    Ok(logits)
 }
 
 /// FNV-1a 64 of the size, the first MiB and the last MiB of the pack at
@@ -922,6 +967,14 @@ pub(crate) struct Qwen4RunArgs {
     /// Run the pack as it is, also when its `PACK.q8` file exists.
     #[arg(long)]
     pub(crate) no_q8_sidecar: bool,
+    /// Qwen4 models only (experimental): prompt tokens that go through a
+    /// layer together. Above 1, the experts of a layer are read once for all
+    /// tokens of the chunk that pick them, so a prompt moves fewer bytes; the
+    /// sums are taken in another order, so the logits move in their last
+    /// bits. 1, the default, runs the prompt token by token, as do
+    /// `--speculate mtp`, `--trace` and `--dump-layers`.
+    #[arg(long, default_value_t = DEFAULT_PREFILL_CHUNK, value_name = "N")]
+    pub(crate) prefill_chunk: usize,
 }
 
 /// The 8-bit sidecar a run uses: the file of `--q8-sidecar`, or for a pack
@@ -1111,6 +1164,9 @@ pub(crate) async fn build_run(
             flags.skip_experts
         )));
     }
+    if flags.prefill_chunk == 0 {
+        return Err(unmet("--prefill-chunk must be at least 1"));
+    }
     let mut model = Qwen4Model::build(&ctx, config.clone(), source, options)?;
     model.set_trace(Some(trace.clone()));
     let watcher = Watcher::new(governor, gpu_budget, model.expert_slots());
@@ -1186,17 +1242,35 @@ pub async fn generate(args: GenerateArgs, input: Qwen4Input) -> Result<()> {
     }
     let mut report = MtpReport::default();
     let start = Instant::now();
+    // The draft head and the per-layer taps and dumps need every token by
+    // itself.
+    let prefill_chunk = if mtp || taps.trace.is_some() || taps.dump.is_some() {
+        1
+    } else {
+        args.qwen4.prefill_chunk
+    };
     let mut logits = Vec::new();
-    for (i, &token) in prompt.iter().enumerate() {
-        // Only the last prompt token needs logits.
-        let head = i + 1 == prompt.len();
-        logits = taps.step(&ctx, &engine, &mut model, token, true, head)?;
-        // The head keeps a key and a value for every position, which the
-        // token after it gives.
-        if let (true, Some(&after)) = (mtp, prompt.get(i + 1)) {
-            model.mtp_next(&ctx, &engine, after, false)?;
+    if prefill_chunk > 1 {
+        logits = chunked_prompt(
+            &ctx,
+            &engine,
+            &mut model,
+            &mut watcher,
+            &prompt,
+            prefill_chunk,
+        )?;
+    } else {
+        for (i, &token) in prompt.iter().enumerate() {
+            // Only the last prompt token needs logits.
+            let head = i + 1 == prompt.len();
+            logits = taps.step(&ctx, &engine, &mut model, token, true, head)?;
+            // The head keeps a key and a value for every position, which the
+            // token after it gives.
+            if let (true, Some(&after)) = (mtp, prompt.get(i + 1)) {
+                model.mtp_next(&ctx, &engine, after, false)?;
+            }
+            watcher.after_token(&ctx, &mut model, false)?;
         }
-        watcher.after_token(&ctx, &mut model, false)?;
     }
     let prefill = start.elapsed();
     if let (Some(dump), Some(dir)) = (taps.dump.take(), dump_layers.as_deref()) {
@@ -1274,6 +1348,7 @@ pub async fn generate(args: GenerateArgs, input: Qwen4Input) -> Result<()> {
         token_ids: ids,
         tokens_per_second,
         prefill_seconds: prefill.as_secs_f32(),
+        prefill_chunk,
         expert_slots: model.expert_slots(),
         slot_resizes: watcher.resizes(),
         slot_sizes: watcher.sizes,
@@ -1445,14 +1520,25 @@ pub async fn chat(args: crate::chat::ChatArgs, input: Qwen4Input) -> Result<()> 
         watcher.look(&ctx, &mut model, false)?;
         let prefill_start = Instant::now();
         let mut logits = Vec::new();
-        for (i, &token) in turn.iter().enumerate() {
-            // Only the last token of the turn needs logits.
-            if i + 1 == turn.len() {
-                logits = model.step(&ctx, &engine, token)?;
-            } else {
-                model.advance(&ctx, &engine, token)?;
+        if args.qwen4.prefill_chunk > 1 {
+            logits = chunked_prompt(
+                &ctx,
+                &engine,
+                &mut model,
+                &mut watcher,
+                &turn,
+                args.qwen4.prefill_chunk,
+            )?;
+        } else {
+            for (i, &token) in turn.iter().enumerate() {
+                // Only the last token of the turn needs logits.
+                if i + 1 == turn.len() {
+                    logits = model.step(&ctx, &engine, token)?;
+                } else {
+                    model.advance(&ctx, &engine, token)?;
+                }
+                watcher.after_token(&ctx, &mut model, false)?;
             }
-            watcher.after_token(&ctx, &mut model, false)?;
         }
         let prefill = prefill_start.elapsed();
         let prompt_tokens = model.position();
@@ -1507,6 +1593,7 @@ pub async fn chat(args: crate::chat::ChatArgs, input: Qwen4Input) -> Result<()> 
                 "new_tokens": reply_ids.len(),
                 "tokens_per_second": tokens_per_second,
                 "prefill_seconds": prefill.as_secs_f32(),
+                "prefill_chunk": args.qwen4.prefill_chunk,
                 "experts_per_token": experts_per_token,
                 "expert_slots": model.expert_slots(),
                 "slot_resizes": watcher.resizes() - resizes_before,

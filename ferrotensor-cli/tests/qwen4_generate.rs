@@ -312,6 +312,34 @@ fn read_ahead_gives_the_same_tokens_and_reports_the_prefetch() {
     }
 }
 
+/// `--prefill-chunk N` runs the prompt in chunks; without it, and with 1,
+/// it runs token by token. Both give the same greedy tokens on the tiny
+/// pack, a chunk loads fewer experts, and a chunk of 0 tokens is refused.
+#[test]
+#[ignore = "needs a GPU and QWEN4_TINY_PACK"]
+fn a_chunked_prompt_gives_the_tokens_of_the_token_loop() {
+    let Some(pack) = pack() else { return };
+    let base = ["--raw", "--expert-slots", "3", "--read-ahead", "predict"];
+    let with = |extra: &[&str]| stdout_json(&generate(&pack, "8", &[&base, extra].concat()));
+    let steps = with(&["--prefill-chunk", "1"]);
+    assert_eq!(steps["prefill_chunk"], 1);
+    assert_eq!(steps["token_ids"].as_array().expect("token_ids").len(), 8);
+    let default = with(&[]);
+    assert_eq!(default["prefill_chunk"], 1);
+    assert_eq!(default["expert_misses"], steps["expert_misses"]);
+    for size in ["32", "4"] {
+        let chunked = with(&["--prefill-chunk", size]);
+        assert_eq!(chunked["prefill_chunk"].to_string(), size);
+        assert_eq!(chunked["prompt_tokens"], steps["prompt_tokens"], "{size}");
+        assert_eq!(chunked["token_ids"], steps["token_ids"], "{size}");
+        assert_eq!(chunked["text"], steps["text"], "{size}");
+        let misses = |json: &serde_json::Value| json["expert_misses"].as_u64().expect("misses");
+        assert!(misses(&chunked) < misses(&steps), "{size}");
+    }
+    let none = generate(&pack, "8", &[&base[..], &["--prefill-chunk", "0"]].concat());
+    assert_eq!(none.status.code(), Some(2));
+}
+
 #[test]
 #[ignore = "needs QWEN4_TINY_MODEL"]
 fn read_ahead_without_a_pack_exits_with_2() {
