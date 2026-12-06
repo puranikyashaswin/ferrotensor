@@ -527,6 +527,87 @@ fn a_chunked_prompt_on_a_q4_pack_gives_the_greedy_tokens_of_a_loop_of_steps() {
     }
 }
 
+/// A prompt of `n` token ids below `vocab` from a linear congruential
+/// generator, for the runs that need more tokens than a fixture holds.
+fn long_prompt(vocab: usize, n: usize) -> Vec<u32> {
+    let mut state = 12_345u64;
+    (0..n)
+        .map(|_| {
+            state = state
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            u32::try_from((state >> 33) % vocab as u64).expect("a token id")
+        })
+        .collect()
+}
+
+/// A prompt of 2,090 tokens, past the 2,051 where the sparse indexer starts to
+/// select, in chunks of 8 (one chunk holds the first selecting token after
+/// three dense ones) and in chunks of 64: the logits after it are those of the
+/// loop of steps within `tolerance`, the 8 greedy tokens after it are the
+/// same, and the state saved after a chunked prompt of 2,070 tokens gives the
+/// logits of the model it came from, bit for bit, in a fresh model.
+fn check_chunks_past_the_dense_limit(dir: &Path, tolerance: f32) {
+    let ctx = pollster::block_on(WgpuContext::new());
+    let engine = ComputeEngine::new(&ctx);
+    let tokens = long_prompt(config(dir).vocab, 2090);
+    let source: Arc<dyn Qwen4Source> = Arc::new(DirSource::open(dir).expect("checkpoint"));
+    let options = Qwen4Options {
+        positions: 2200,
+        expert_slots: 3,
+        ..exact()
+    };
+    let mut model = Qwen4Model::build(&ctx, config(dir), source.clone(), options).expect("build");
+    // The reference is the loop of steps, which also selects past the limit.
+    let mut steps = Vec::new();
+    for &t in &tokens {
+        steps = model.step(&ctx, &engine, t).expect("step");
+    }
+    let want = steps;
+    let mut want_tokens = Vec::new();
+    let mut logits = want.clone();
+    for _ in 0..8 {
+        let next = argmax(&logits);
+        want_tokens.push(next);
+        logits = model.step(&ctx, &engine, next).expect("step");
+    }
+    for chunk in [8, 64] {
+        let (got, got_tokens) = chunked_then_greedy(&ctx, &engine, &mut model, &tokens, chunk, 8);
+        let diff = max_abs_diff(&want, &got);
+        eprintln!(
+            "chunk {chunk}: max logit diff {diff:e} after 2,090 tokens, greedy {got_tokens:?}"
+        );
+        assert!(diff <= tolerance, "chunk {chunk}: {diff:e}");
+        assert_eq!(got_tokens, want_tokens, "chunk {chunk}");
+    }
+
+    model.reset(&ctx);
+    model
+        .advance_chunked(&ctx, &engine, &tokens[..2070], 8)
+        .expect("advance");
+    let mut saved = Vec::new();
+    model.save_state(&ctx, &mut saved).expect("save");
+    let mut loaded = Qwen4Model::build(&ctx, config(dir), source, options).expect("build");
+    let pos = loaded
+        .load_state(&ctx, &mut saved.as_slice())
+        .expect("load");
+    assert_eq!(pos, 2070);
+    for (i, &t) in tokens[2070..2078].iter().enumerate() {
+        let want = model.step(&ctx, &engine, t).expect("step");
+        let got = loaded.step(&ctx, &engine, t).expect("step");
+        assert_eq!(differing(&want, &got), 0, "token {}", 2070 + i);
+    }
+}
+
+#[test]
+#[ignore = "needs a GPU and QWEN4_TINY_FIXTURE"]
+fn chunked_prompts_past_the_dense_limit_give_the_logits_of_a_loop_of_steps() {
+    let Some(dir) = fixture("QWEN4_TINY_FIXTURE") else {
+        return;
+    };
+    check_chunks_past_the_dense_limit(&dir, CHUNK_TOLERANCE);
+}
+
 /// Runs the first sequence of the fixture in `dir` through a pool of 4 slots
 /// and through one that goes to 8, 3 and 6 slots on the way, and checks that
 /// the logits agree bit for bit and that a resize keeps the experts in the

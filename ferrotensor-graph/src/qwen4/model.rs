@@ -554,6 +554,31 @@ impl IndexLayer {
 }
 
 impl AttnLayer {
+    /// The arguments of an attention call for tokens whose projections are
+    /// `[qg, k, v]`, the first at position `pos0`.
+    fn args<'a>(
+        &'a self,
+        config: &Qwen4Config,
+        [qg, k, v]: [&'a UnifiedTensor; 3],
+        rope: &'a UnifiedTensor,
+        pos0: usize,
+        out: &'a UnifiedTensor,
+    ) -> Qwen4AttnArgs<'a> {
+        Qwen4AttnArgs {
+            qg,
+            k,
+            v,
+            q_norm: &self.q_norm,
+            k_norm: &self.k_norm,
+            rope,
+            k_cache: &self.k_cache,
+            v_cache: &self.v_cache,
+            pos0,
+            out,
+            eps: config.eps,
+        }
+    }
+
     /// Loads the projections and norms under the prefix `p` (`model.layers.N`
     /// or `mtp.layers.0`) and a KV cache of `positions`.
     fn load(
@@ -635,28 +660,15 @@ fn attention_block(
         &[rows, config.rot_dim],
     );
     let out = UnifiedTensor::empty(ctx, &[rows, config.heads * config.head_dim]);
-    let args = |qg, k, v, rope, pos0, out| Qwen4AttnArgs {
-        qg,
-        k,
-        v,
-        q_norm: &a.q_norm,
-        k_norm: &a.k_norm,
-        rope,
-        k_cache: &a.k_cache,
-        v_cache: &a.v_cache,
-        pos0,
-        out,
-        eps: config.eps,
-    };
     let Some(indexer) = &a.indexer else {
         engine
-            .qwen4_attention(ctx, shape, &args(&qg, &k, &v, &rope, pos, &out))
+            .qwen4_attention(ctx, shape, &a.args(config, [&qg, &k, &v], &rope, pos, &out))
             .map_err(Qwen4Error)?;
         return Ok(out);
     };
     // The indexer sees every token, also while the attention is still dense,
     // because the keys of the groups are built from the first token on.
-    if rows == 1 || !indexer.selects(pos + rows - 1) {
+    if !indexer.selects(pos + rows - 1) {
         // No token of the chunk selects, so each takes its keys into the
         // indexer in order and the attention is dense over all of them.
         for r in 0..rows {
@@ -664,7 +676,7 @@ fn attention_block(
             indexer.step(ctx, engine, config, &row, pos + r)?;
         }
         engine
-            .qwen4_attention(ctx, shape, &args(&qg, &k, &v, &rope, pos, &out))
+            .qwen4_attention(ctx, shape, &a.args(config, [&qg, &k, &v], &rope, pos, &out))
             .map_err(Qwen4Error)?;
         return Ok(out);
     }
@@ -672,6 +684,18 @@ fn attention_block(
     // list of the indexer holds one token's: the chunk runs token by token
     // (one index step, then one attention) from its first row on.
     let width = config.heads * config.head_dim;
+    if rows == 1 {
+        let kept = indexer.step(ctx, engine, config, block_input, pos)?;
+        let call = a.args(config, [&qg, &k, &v], &rope, pos, &out);
+        match kept {
+            Some(count) => {
+                engine.qwen4_attention_selected(ctx, shape, &call, &indexer.selected, count)
+            }
+            None => engine.qwen4_attention(ctx, shape, &call),
+        }
+        .map_err(Qwen4Error)?;
+        return Ok(out);
+    }
     for r in 0..rows {
         let at = pos + r;
         let row = row_of(ctx, engine, block_input, r, config.hidden);
@@ -685,7 +709,7 @@ fn attention_block(
             &[1, config.rot_dim],
         );
         let out_r = UnifiedTensor::empty(ctx, &[1, width]);
-        let call = args(&qg_r, &k_r, &v_r, &rope_r, at, &out_r);
+        let call = a.args(config, [&qg_r, &k_r, &v_r], &rope_r, at, &out_r);
         match kept {
             Some(count) => {
                 engine.qwen4_attention_selected(ctx, shape, &call, &indexer.selected, count)

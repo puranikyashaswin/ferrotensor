@@ -79,6 +79,9 @@ struct Qwen4Summary {
     /// `--speculate mtp` only.
     #[serde(skip_serializing_if = "Option::is_none")]
     mtp: Option<MtpReport>,
+    /// With `--profile`: the GPU work of the prompt and of a decode step.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    profile: Option<serde_json::Value>,
 }
 
 /// The guesses of the draft head against the tokens the model then chose.
@@ -1038,6 +1041,7 @@ pub(crate) async fn build_run(
     flags: &Qwen4RunArgs,
     f16_weights: bool,
     trace_file: Option<&Path>,
+    profile: bool,
 ) -> Result<Run> {
     let sidecar = sidecar_path(input, flags);
     if sidecar.is_some() && matches!(input, Qwen4Input::Dir(_)) {
@@ -1061,7 +1065,7 @@ pub(crate) async fn build_run(
         WgpuContext::try_new_with_timing(
             ferrotensor_backend::wgpu::PowerPreference::HighPerformance,
             false,
-            crate::profile_report::kernel_timing(trace_file.is_some()),
+            crate::profile_report::kernel_timing(trace_file.is_some() || profile),
         )
         .await?,
     );
@@ -1227,6 +1231,7 @@ pub async fn generate(args: GenerateArgs, input: Qwen4Input) -> Result<()> {
         &args.qwen4,
         !args.model.f32_weights,
         args.trace.as_deref(),
+        args.profile,
     )
     .await?;
     let mut taps = Taps {
@@ -1242,6 +1247,7 @@ pub async fn generate(args: GenerateArgs, input: Qwen4Input) -> Result<()> {
     }
     let mut report = MtpReport::default();
     let start = Instant::now();
+    let gpu_start = crate::profile_report::GpuMark::now(&ctx);
     // The draft head and the per-layer taps and dumps need every token by
     // itself.
     let prefill_chunk = if mtp || taps.trace.is_some() || taps.dump.is_some() {
@@ -1272,7 +1278,13 @@ pub async fn generate(args: GenerateArgs, input: Qwen4Input) -> Result<()> {
             watcher.after_token(&ctx, &mut model, false)?;
         }
     }
+    if args.profile {
+        // The kernels of the last prompt token must have finished before
+        // their times are read.
+        ctx.synchronize();
+    }
     let prefill = start.elapsed();
+    let gpu_prefill = crate::profile_report::GpuMark::now(&ctx);
     if let (Some(dump), Some(dir)) = (taps.dump.take(), dump_layers.as_deref()) {
         let manifest = serde_json::json!({
             "tokens": prompt,
@@ -1341,6 +1353,9 @@ pub async fn generate(args: GenerateArgs, input: Qwen4Input) -> Result<()> {
             report.accepted, report.drafts, report.acceptance
         );
     }
+    let profile = args.profile.then(|| {
+        crate::profile_report::generate_report(&ctx, &gpu_start, &gpu_prefill, decode_steps)
+    });
     let summary = Qwen4Summary {
         text,
         prompt_tokens: prompt.len(),
@@ -1358,6 +1373,7 @@ pub async fn generate(args: GenerateArgs, input: Qwen4Input) -> Result<()> {
         experts_per_token: stats.experts_per_token(),
         trace: TraceReport::new(&trace_summary, args.trace.as_deref(), entry_bytes),
         mtp: mtp.then_some(report),
+        profile,
     };
     eprintln!(
         "{} prompt tokens in {:.2}s, {} new tokens at {:.2} tokens/s, experts: {} slots of {} after {} resizes, {} hits, {} misses, {} experts per token per layer",
@@ -1473,6 +1489,7 @@ pub async fn chat(args: crate::chat::ChatArgs, input: Qwen4Input) -> Result<()> 
         &args.qwen4,
         !args.model.f32_weights,
         None,
+        false,
     )
     .await?;
     if std::io::stdin().is_terminal() {

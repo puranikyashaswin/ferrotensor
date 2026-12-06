@@ -206,6 +206,7 @@ pub(super) async fn run(args: ServeArgs, input: Qwen4Input, listener: TcpListene
         &args.qwen4,
         !args.model.f32_weights,
         None,
+        false,
     )
     .await?;
     let cache = match &args.prompt_cache {
