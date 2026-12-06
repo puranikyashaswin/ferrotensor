@@ -13,8 +13,9 @@ use super::{
     NgramPleWeights, Proj, Qwen4Error,
 };
 use ferrotensor_backend::{
-    moe_route_skipping, qwen4_rope_table, ComputeEngine, ExpertEncoding, ExpertSlots, ExpertStore,
-    MoeBlock, PlacedExperts, Qwen4AttnArgs, Qwen4AttnShape, UnifiedTensor, WgpuContext,
+    moe_route_skipping, qwen4_index_rope, qwen4_rope_table, ComputeEngine, ExpertEncoding,
+    ExpertSlots, ExpertStore, MoeBlock, PlacedExperts, Qwen4AttnArgs, Qwen4AttnShape,
+    Qwen4IndexArgs, Qwen4IndexShape, UnifiedTensor, WgpuContext,
 };
 use ferrotensor_loader::q4pack::Q4Rows;
 use ferrotensor_loader::qwen4_config::{Qwen4Config, Qwen4LayerKind};
@@ -48,9 +49,11 @@ pub enum ReadAheadMode {
 pub struct Qwen4Options {
     /// Dense projections as f16 (false keeps f32, for exact parity runs).
     pub f16_weights: bool,
-    /// Positions of the KV cache. The sparse indexer of the model keeps every
-    /// key up to 2,048 tokens, so dense attention is exact up to there and
-    /// the model refuses a longer sequence.
+    /// Positions of the KV cache: the longest sequence the model takes. Up to
+    /// 2,051 tokens every key is kept, the attention is dense and the sparse
+    /// indexer is not loaded. A longer cache loads the indexer of every
+    /// full-attention layer (its weights and a key cache of 128 bytes per
+    /// token), which selects the keys of each token.
     pub positions: usize,
     /// Expert slots per layer on the GPU; 0 keeps every expert resident.
     pub expert_slots: usize,
@@ -432,6 +435,114 @@ struct AttnLayer {
     k_norm: UnifiedTensor,
     k_cache: UnifiedTensor,
     v_cache: UnifiedTensor,
+    /// The sparse indexer; `None` when the cache is no longer than the dense
+    /// limit, where it would keep every key.
+    indexer: Option<IndexLayer>,
+}
+
+/// The sparse indexer of one full-attention layer: its weights and the state
+/// it keeps between tokens.
+struct IndexLayer {
+    /// `index_qk_proj`, `[(heads + 1) * head_dim, hidden]`: the query heads,
+    /// then the one key head.
+    proj: Proj,
+    q_norm: UnifiedTensor,
+    k_norm: UnifiedTensor,
+    shape: Qwen4IndexShape,
+    /// The normed and rotated query heads of the token.
+    q: UnifiedTensor,
+    /// The raw keys of the tokens of the unfinished group.
+    krows: UnifiedTensor,
+    /// The keys of the complete groups.
+    keys: UnifiedTensor,
+    /// The score of every group, for the token.
+    scores: UnifiedTensor,
+    /// The positions the token keeps.
+    selected: UnifiedTensor,
+}
+
+impl IndexLayer {
+    /// Loads the indexer under the prefix `p` and its state for `positions`
+    /// tokens.
+    fn load(
+        ctx: &WgpuContext,
+        source: &dyn Qwen4Source,
+        config: &Qwen4Config,
+        p: &str,
+        positions: usize,
+        f16: bool,
+    ) -> Result<Self, Qwen4Error> {
+        let ix = config.indexer;
+        let name = |n: &str| format!("{p}.self_attn.indexer.{n}.weight");
+        let proj = Proj::load(
+            ctx,
+            source,
+            &name("index_qk_proj"),
+            ((ix.heads + 1) * ix.head_dim, config.hidden),
+            f16,
+        )?;
+        let norm = |n: &str| -> Result<UnifiedTensor, Qwen4Error> {
+            let w = source.tensor(&name(n))?;
+            super::expect_len(n, &w, ix.head_dim)?;
+            Ok(UnifiedTensor::new(ctx, &w, &[ix.head_dim]))
+        };
+        let shape = Qwen4IndexShape {
+            heads: ix.heads,
+            head_dim: ix.head_dim,
+            rot_dim: config.rot_dim,
+            group: ix.group,
+            budget_groups: ix.budget / ix.group,
+        };
+        let groups = positions.div_ceil(ix.group);
+        Ok(Self {
+            proj,
+            q_norm: norm("q_layernorm")?,
+            k_norm: norm("k_layernorm")?,
+            shape,
+            q: UnifiedTensor::zeros(ctx, &[ix.heads * ix.head_dim]),
+            krows: UnifiedTensor::zeros(ctx, &[ix.group, ix.head_dim]),
+            keys: UnifiedTensor::zeros(ctx, &[groups, ix.head_dim]),
+            scores: UnifiedTensor::zeros(ctx, &[groups]),
+            selected: UnifiedTensor::zeros(ctx, &[shape.selected_tokens()]),
+        })
+    }
+
+    /// Takes the token at `pos` into the indexer. Returns how many positions
+    /// of `selected` the token attends to, or `None` when it attends to all.
+    fn step(
+        &self,
+        ctx: &WgpuContext,
+        engine: &ComputeEngine,
+        config: &Qwen4Config,
+        block_input: &UnifiedTensor,
+        pos: usize,
+    ) -> Result<Option<usize>, Qwen4Error> {
+        let qk = self.proj.forward(ctx, engine, block_input);
+        let rope = UnifiedTensor::new(
+            ctx,
+            &qwen4_index_rope(config.rope_theta, config.rot_dim, pos, self.shape.group),
+            &[2, config.rot_dim],
+        );
+        engine
+            .qwen4_index(
+                ctx,
+                self.shape,
+                &Qwen4IndexArgs {
+                    qk: &qk,
+                    q_norm: &self.q_norm,
+                    k_norm: &self.k_norm,
+                    rope: &rope,
+                    q: &self.q,
+                    krows: &self.krows,
+                    keys: &self.keys,
+                    scores: &self.scores,
+                    selected: &self.selected,
+                    pos,
+                    eps: config.eps,
+                },
+            )
+            .map_err(Qwen4Error)
+    }
 }
 
 impl AttnLayer {
@@ -468,6 +579,11 @@ impl AttnLayer {
             k_norm: norm("k_norm")?,
             k_cache: UnifiedTensor::zeros_f16(ctx, &[positions, kv, dim]),
             v_cache: UnifiedTensor::zeros_f16(ctx, &[positions, kv, dim]),
+            indexer: if positions > config.dense_tokens() {
+                Some(IndexLayer::load(ctx, source, config, p, positions, f16)?)
+            } else {
+                None
+            },
         })
     }
 }
@@ -493,25 +609,32 @@ fn attention_block(
         &[1, config.rot_dim],
     );
     let out = UnifiedTensor::empty(ctx, &[1, config.heads * config.head_dim]);
-    engine
-        .qwen4_attention(
-            ctx,
-            shape,
-            &Qwen4AttnArgs {
-                qg: &qg,
-                k: &k,
-                v: &v,
-                q_norm: &a.q_norm,
-                k_norm: &a.k_norm,
-                rope: &rope,
-                k_cache: &a.k_cache,
-                v_cache: &a.v_cache,
-                pos0: pos,
-                out: &out,
-                eps: config.eps,
-            },
-        )
-        .map_err(Qwen4Error)?;
+    // The indexer sees every token, also while the attention is still dense,
+    // because the keys of the groups are built from the first token on.
+    let kept = match &a.indexer {
+        Some(indexer) => indexer.step(ctx, engine, config, block_input, pos)?,
+        None => None,
+    };
+    let args = Qwen4AttnArgs {
+        qg: &qg,
+        k: &k,
+        v: &v,
+        q_norm: &a.q_norm,
+        k_norm: &a.k_norm,
+        rope: &rope,
+        k_cache: &a.k_cache,
+        v_cache: &a.v_cache,
+        pos0: pos,
+        out: &out,
+        eps: config.eps,
+    };
+    let run = match (&a.indexer, kept) {
+        (Some(indexer), Some(count)) => {
+            engine.qwen4_attention_selected(ctx, shape, &args, &indexer.selected, count)
+        }
+        _ => engine.qwen4_attention(ctx, shape, &args),
+    };
+    run.map_err(Qwen4Error)?;
     Ok(out)
 }
 
@@ -644,12 +767,10 @@ impl Qwen4Model {
     ) -> Result<Self, Qwen4Error> {
         let hidden = config.hidden;
         let f16 = options.f16_weights;
-        if options.positions == 0 || options.positions > Qwen4Config::QSA_BUDGET_TOKENS {
-            return Err(Qwen4Error(format!(
-                "{} positions: the sparse indexer is not built, so a sequence may hold up to {} tokens",
-                options.positions,
-                Qwen4Config::QSA_BUDGET_TOKENS
-            )));
+        if options.positions == 0 {
+            return Err(Qwen4Error(
+                "the model needs at least one position".to_string(),
+            ));
         }
         if !(0.0..1.0).contains(&options.skip_experts) {
             return Err(Qwen4Error(format!(
@@ -1055,7 +1176,7 @@ impl Qwen4Model {
         }
         if self.pos >= self.positions {
             return Err(Qwen4Error(format!(
-                "the sequence is {} tokens: the sparse indexer for more is not built",
+                "the sequence is full at {} tokens: build the model with more positions (--context)",
                 self.positions
             )));
         }

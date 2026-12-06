@@ -33,6 +33,7 @@ mod norm;
 mod q8;
 mod quant;
 mod qwen4_attention;
+mod qwen4_index;
 mod skinny;
 mod small_m;
 mod training;
@@ -57,6 +58,7 @@ pub use norm::LayerNormError;
 pub use qwen4_attention::{
     qwen4_rope_table, Qwen4AttnArgs, Qwen4AttnPath, Qwen4AttnShape, QWEN4_MAX_HEAD_DIM,
 };
+pub use qwen4_index::{qwen4_index_rope, Qwen4IndexArgs, Qwen4IndexShape};
 pub use skinny::SkinnyTile;
 pub use small_m::{SmallMLaunch, SmallMTile};
 pub use training::{AdamParams, FlatLayout, FLAT_MAX_ELEMS, MASKED_CE_SKIP, SUM_SQUARES_CHUNK};
@@ -521,6 +523,9 @@ pub struct ComputeEngine {
     /// The Qwen4 full-attention kernels, compiled the first time a layer runs;
     /// `None` inside when the device refused them.
     qwen4_attn: qwen4_attention::Qwen4AttnCell,
+    /// The Qwen4 indexer kernels, compiled the first time a layer selects;
+    /// `None` inside when the device refused them.
+    qwen4_idx: qwen4_index::Qwen4IndexCell,
     /// The MoE expert kernels, compiled the first time a block runs; `None`
     /// inside when the device refused them.
     moe: moe::MoeCell,
@@ -678,6 +683,7 @@ impl ComputeEngine {
             q8: q8::Q8Kernels::new(),
             fused_decode: std::sync::OnceLock::new(),
             qwen4_attn: std::sync::OnceLock::new(),
+            qwen4_idx: std::sync::OnceLock::new(),
             moe: std::sync::OnceLock::new(),
             coop: coop::Coop::new(
                 ctx,

@@ -202,6 +202,60 @@ impl ComputeEngine {
         args: &Qwen4AttnArgs<'_>,
         path: Qwen4AttnPath,
     ) -> Result<(), String> {
+        self.qwen4_attention_run(ctx, shape, args, path, None)
+    }
+
+    /// [`qwen4_attention`](Self::qwen4_attention) for one token that attends
+    /// only to the cache positions in `selected`: the first `count` values of
+    /// a u32 list, in ascending order, from
+    /// [`qwen4_index`](Self::qwen4_index). The new token is stored at `pos0`
+    /// as usual; it is attended to only when the list holds `pos0`.
+    ///
+    /// # Errors
+    ///
+    /// As [`qwen4_attention_with`](Self::qwen4_attention_with), and when
+    /// `args` holds more than one token, when `count` is zero or above
+    /// `pos0 + 1`, or when `selected` holds fewer than `count` values.
+    pub fn qwen4_attention_selected(
+        &self,
+        ctx: &WgpuContext,
+        shape: Qwen4AttnShape,
+        args: &Qwen4AttnArgs<'_>,
+        selected: &UnifiedTensor,
+        count: usize,
+    ) -> Result<(), String> {
+        let held = selected.shape.iter().product::<usize>();
+        if selected.dtype != DType::FP32 || held < count {
+            return Err(format!(
+                "selected must be a 4-byte list of at least {count} positions, not {:?} {:?}",
+                selected.dtype, selected.shape
+            ));
+        }
+        if count == 0 || count > args.pos0 + 1 {
+            return Err(format!(
+                "{count} selected keys with {} cached tokens and the new one",
+                args.pos0
+            ));
+        }
+        self.qwen4_attention_run(
+            ctx,
+            shape,
+            args,
+            Qwen4AttnPath::Split,
+            Some((selected, count)),
+        )
+    }
+
+    /// The body of the attention calls; `selected` is the list of the keys a
+    /// single token attends to, with its length.
+    fn qwen4_attention_run(
+        &self,
+        ctx: &WgpuContext,
+        shape: Qwen4AttnShape,
+        args: &Qwen4AttnArgs<'_>,
+        path: Qwen4AttnPath,
+        selected: Option<(&UnifiedTensor, usize)>,
+    ) -> Result<(), String> {
         let n = check_args(shape, args)?;
         if n == 0 {
             return Ok(());
@@ -225,7 +279,9 @@ impl ComputeEngine {
             .ok_or_else(|| "this device cannot build the Qwen4 attention kernels".to_string())?;
         let to_u32 = |v: usize| u32::try_from(v).map_err(|_| format!("{v} does not fit in a u32"));
         let (heads, kv_heads, d) = (shape.heads, shape.kv_heads, shape.head_dim);
-        let keys = args.pos0 + n;
+        // Keys the decode kernel reads: the whole cache, or the selected ones.
+        let keys = selected.map_or(args.pos0 + n, |(_, count)| count);
+        let use_idx = u32::from(selected.is_some());
         let scale = (d as f32).sqrt().recip();
         // The parameter block of every kernel; callers set the fields they use.
         let params = |q_first: usize, q_rows: usize, chunks: u32| -> Result<_, String> {
@@ -244,7 +300,7 @@ impl ComputeEngine {
                     chunks,
                     args.eps.to_bits(),
                     scale.to_bits(),
-                    0,
+                    use_idx,
                     0,
                     0,
                     0,
@@ -290,6 +346,12 @@ impl ComputeEngine {
             let chunks = to_u32(keys)?.div_ceil(CHUNK);
             let p = params(0, 1, chunks)?;
             let kv_groups = (chunks, to_u32(kv_heads)?, 1);
+            // The list of keys; a kernel that reads none still needs a buffer.
+            let no_list = dummy_storage(ctx);
+            let list: &dyn super::Arg = match selected {
+                Some((tensor, _)) => tensor.buffer(),
+                None => &no_list,
+            };
             if chunks == 1 {
                 // The kernel writes the output itself; the partial buffers are unused.
                 let (opart, ml) = (dummy_storage(ctx), dummy_storage(ctx));
@@ -305,6 +367,7 @@ impl ComputeEngine {
                         (10, args.out.buffer()),
                         (11, &opart),
                         (12, &ml),
+                        (14, list),
                     ],
                     kv_groups,
                 );
@@ -326,6 +389,7 @@ impl ComputeEngine {
                     (10, args.out.buffer()),
                     (11, opart.buffer()),
                     (12, ml.buffer()),
+                    (14, list),
                 ],
                 kv_groups,
             );

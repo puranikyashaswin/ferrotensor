@@ -11,7 +11,7 @@ use ferrotensor_graph::qwen4::{
 use ferrotensor_loader::admission::{self, Demand, Governor, Policy};
 use ferrotensor_loader::q4pack::{Encoding, Q4Pack};
 use ferrotensor_loader::q8side::Q8Sidecar;
-use ferrotensor_loader::qwen4_config::Qwen4Config;
+use ferrotensor_loader::qwen4_config::{Qwen4Config, Qwen4LayerKind};
 use ferrotensor_loader::Tokenizer;
 use ferrotensor_trainer::gguf::is_qwen4_model;
 use std::fs::File;
@@ -361,6 +361,53 @@ fn hyper_q4_saving(pack: &Q4Pack) -> u64 {
         .sum()
 }
 
+/// What the KV cache of a run of `positions` tokens costs on the GPU.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct KvCost {
+    /// Full-attention layers, the only ones that keep a cache.
+    pub(crate) layers: usize,
+    /// Keys and values of those layers, f16.
+    pub(crate) kv_bytes: u64,
+    /// The key cache and the scratch of the sparse indexer, which exists only
+    /// when `positions` pass the dense limit.
+    pub(crate) indexer_bytes: u64,
+}
+
+impl KvCost {
+    /// Both parts together.
+    pub(crate) fn total(&self) -> u64 {
+        self.kv_bytes + self.indexer_bytes
+    }
+}
+
+/// The GPU memory of the KV cache of `positions` tokens: per full-attention
+/// layer `kv_heads * head_dim` f16 values for the key and for the value of
+/// each position, plus the indexer's tensors when it is loaded (f32 group
+/// keys and scores, the raw keys of one group, the queries and the list of
+/// kept positions).
+pub(crate) fn kv_cost(config: &Qwen4Config, positions: usize) -> KvCost {
+    let layers = config
+        .layer_kinds
+        .iter()
+        .filter(|kind| **kind == Qwen4LayerKind::Attention)
+        .count();
+    let per_layer = (positions * config.kv_heads * config.head_dim * 2 * 2) as u64;
+    let ix = config.indexer;
+    let indexer_layer = if positions > config.dense_tokens() {
+        let groups = positions.div_ceil(ix.group);
+        let kept = (ix.budget / ix.group + 1) * ix.group - 1;
+        ((groups * (ix.head_dim + 1) + ix.group * ix.head_dim + ix.heads * ix.head_dim + kept) * 4)
+            as u64
+    } else {
+        0
+    };
+    KvCost {
+        layers,
+        kv_bytes: layers as u64 * per_layer,
+        indexer_bytes: layers as u64 * indexer_layer,
+    }
+}
+
 /// Expert slots per layer: the number of `--expert-slots`, or for `auto`
 /// what the memory of the machine allows now, from the memory that is free,
 /// inactive, purgeable or speculative, with a governor that grows and
@@ -396,7 +443,7 @@ pub(crate) fn choose_slots(
             gpu_budget,
         });
     };
-    let kv_bytes = (config.layers * positions * config.kv_heads * config.head_dim * 2 * 2) as u64;
+    let kv_bytes = kv_cost(config, positions).total();
     // A slot holds the 4-bit entry of a pack as it is; a checkpoint
     // directory's experts are f16 in the slots.
     let (dense_bytes, entry_bytes) = match input {
@@ -819,6 +866,15 @@ pub(crate) struct Qwen4RunArgs {
     /// number keeps that many slots from start to end.
     #[arg(long, value_name = "auto|N", default_value = "auto")]
     pub(crate) expert_slots: SlotsArg,
+    /// Qwen4 mixture-of-experts models only: the longest sequence of the run,
+    /// in tokens (the prompt and the reply, or the whole conversation of
+    /// `chat` and `serve`). The KV cache is sized from it and its cost is
+    /// printed at the start: 20 KiB per token for the 10 full-attention
+    /// layers of Qwen4-35B-A3B, 1.3 KiB more per token past 2,051 tokens for
+    /// the keys of the sparse indexer, which scores the groups of 4 tokens
+    /// and keeps the best 512 for each new token.
+    #[arg(long, value_name = "TOKENS", default_value_t = 8192)]
+    pub(crate) context: usize,
     /// Qwen4 mixture-of-experts models from a 4-bit pack only: how the
     /// experts that miss a slot are read. `off` reads them one at a time;
     /// `layer` reads all misses of a layer at once on reader threads, around
@@ -953,6 +1009,21 @@ pub(crate) async fn build_run(
     );
     let engine = ComputeEngine::new(&ctx);
     eprintln!("device: {}", ctx.adapter_info());
+    let kv = kv_cost(config, positions);
+    let mib = |bytes: u64| bytes as f64 / MIB as f64;
+    eprintln!(
+        "context: {positions} tokens, KV cache {:.1} MiB on the GPU ({} full-attention layers{})",
+        mib(kv.total()),
+        kv.layers,
+        if kv.indexer_bytes > 0 {
+            format!(
+                ", {:.1} MiB of it for the sparse indexer",
+                mib(kv.indexer_bytes)
+            )
+        } else {
+            ", dense attention: no indexer".to_string()
+        }
+    );
     let source: Arc<dyn Qwen4Source> = match input {
         Qwen4Input::Dir(dir) => Arc::new(DirSource::open(dir)?),
         Qwen4Input::Pack(path) => Arc::new(PackSource::open(path)?),
@@ -1064,11 +1135,11 @@ pub async fn generate(args: GenerateArgs, input: Qwen4Input) -> Result<()> {
     if prompt.is_empty() {
         return Err(unmet("the prompt encodes to no tokens"));
     }
-    let limit = Qwen4Config::QSA_BUDGET_TOKENS;
+    let limit = args.qwen4.context;
     let max_new = args.sampling.max_new_tokens;
     if prompt.len() + max_new > limit {
         return Err(unmet(format!(
-            "{} prompt tokens and up to {max_new} new ones pass {limit} tokens: the sparse indexer of qwen4_moe is not built, so a sequence may hold {limit} tokens at most",
+            "{} prompt tokens and up to {max_new} new ones pass --context {limit}: raise --context or lower --max-new-tokens",
             prompt.len()
         )));
     }
@@ -1300,11 +1371,10 @@ pub async fn chat(args: crate::chat::ChatArgs, input: Qwen4Input) -> Result<()> 
     let tokenizer = load_tokenizer(&input)?;
     let ids = chat_ids(&tokenizer)?;
     let eos = config.eos;
-    // The whole conversation shares one sequence of at most this many
-    // tokens, the most the model holds without its sparse indexer. Its KV
-    // cache is small: only the full-attention layers keep one (2 KV heads of
-    // 256 values per position, 40 MiB at this length), so the cap costs little.
-    let positions = Qwen4Config::QSA_BUDGET_TOKENS;
+    // The whole conversation shares one sequence of at most `--context`
+    // tokens. Its KV cache is small: only the full-attention layers keep one
+    // (2 KV heads of 256 values per position), and `build_run` prints it.
+    let positions = args.qwen4.context;
     let max_new = args.sampling.max_new_tokens;
     let mut sampler = args.sampling.sampler()?;
     let Run {

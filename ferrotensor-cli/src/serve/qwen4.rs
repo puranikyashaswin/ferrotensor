@@ -18,7 +18,6 @@ use crate::qwen4_run::{self, build_run, ChatIds, Qwen4Input, Run, Watcher, CLOSI
 use crate::{http, unmet, Result, Unmet};
 use ferrotensor_backend::{ComputeEngine, WgpuContext};
 use ferrotensor_graph::qwen4::{Qwen4Model, Trace};
-use ferrotensor_loader::qwen4_config::Qwen4Config;
 use ferrotensor_loader::{Sampler, Tokenizer};
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -153,9 +152,9 @@ pub(super) async fn run(args: ServeArgs, input: Qwen4Input, listener: TcpListene
         open: qwen4_run::single_token(&tokenizer, CALL_OPEN)?,
         close: qwen4_run::single_token(&tokenizer, CALL_CLOSE)?,
     };
-    // The whole conversation shares one sequence of at most this many
-    // tokens, the most the model holds without its sparse indexer.
-    let positions = Qwen4Config::QSA_BUDGET_TOKENS;
+    // The whole conversation shares one sequence of at most `--context`
+    // tokens.
+    let positions = args.qwen4.context;
     let Run {
         ctx,
         engine,

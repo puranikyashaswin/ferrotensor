@@ -27,6 +27,10 @@
 // key of the chunk in the score phase and one pair of output dimensions in
 // the value phase. With one chunk the result is final; with more,
 // qwen4_decode_reduce combines the partials. Both apply the sigmoid gate.
+// With `use_idx` set, the keys of the decode are not the cache rows 0..n but
+// the n positions listed in qa_idx (the sparse indexer of qwen4_index.wgsl,
+// ascending); key j of the chunk is cache row qa_idx[j], and the rest is the
+// same arithmetic.
 //
 // The cache is f16: two values per u32 word, the first in the low half, laid
 // out [seq, kv_heads, head_dim]. All arithmetic is f32.
@@ -56,7 +60,9 @@ struct QaParams {
     chunks: u32,
     eps: f32,
     scale: f32,
-    _pad0: u32,
+    // Nonzero when qa_idx lists the cache positions of the keys (the decode
+    // kernel only); zero when the keys are positions 0 .. keys - 1.
+    use_idx: u32,
     _pad1: u32,
     _pad2: u32,
     _pad3: u32,
@@ -81,10 +87,20 @@ struct QaParams {
 @group(0) @binding(11) var<storage, read_write> qa_opart: array<f32>;
 @group(0) @binding(12) var<storage, read_write> qa_ml: array<f32>;
 @group(0) @binding(13) var<storage, read_write> qa_scores: array<f32>;
+// The cache position of key j of the decode kernel, when use_idx is set.
+@group(0) @binding(14) var<storage, read> qa_idx: array<u32>;
 
 // 1 / (1 + exp(-x)) with x held to +-40 so that no exp overflows.
 fn qa_sigmoid(x: f32) -> f32 {
     return 1.0 / (1.0 + exp(-clamp(x, -40.0, 40.0)));
+}
+
+// The cache position of key j of the decode kernel.
+fn qa_key(j: u32) -> u32 {
+    if (qa_params.use_idx != 0u) {
+        return qa_idx[j];
+    }
+    return j;
 }
 
 var<workgroup> qa_row: array<f32, 256>;
@@ -280,7 +296,7 @@ fn qwen4_decode(
     // Scores: thread lid owns key lid of the chunk.
     if (lid < chunk_len) {
         var dots: array<f32, 8>;
-        let row = ((chunk_start + lid) * p.kv_heads + kv) * d4;
+        let row = (qa_key(chunk_start + lid) * p.kv_heads + kv) * d4;
         for (var c = 0u; c < d4; c++) {
             let w = qa_k[row + c];
             let kk = vec4<f32>(unpack2x16float(w.x), unpack2x16float(w.y));
@@ -322,7 +338,7 @@ fn qwen4_decode(
     if (d0 < d_len) {
         var acc: array<vec2<f32>, 8>;
         for (var j = 0u; j < chunk_len; j++) {
-            let v = unpack2x16float(qa_v[(((chunk_start + j) * p.kv_heads + kv) * d_len + d0) >> 1u]);
+            let v = unpack2x16float(qa_v[((qa_key(chunk_start + j) * p.kv_heads + kv) * d_len + d0) >> 1u]);
             for (var g = 0u; g < g_n; g++) {
                 acc[g] += qa_sc[g * QA_CHUNK + j] * v;
             }
