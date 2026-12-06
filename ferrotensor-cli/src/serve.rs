@@ -89,6 +89,25 @@ pub struct ServeArgs {
     sampling: SamplingArgs,
     #[command(flatten)]
     qwen4: qwen4_run::Qwen4RunArgs,
+    /// Qwen4 models only: a folder for saved prompt states. The first time
+    /// a request has a system message (its system prompt and tool list), the
+    /// server saves the model state after it; a later request with the same
+    /// system message, in this run or another, loads that state and runs only
+    /// the rest. A file is about 80 MiB for a 664-token block.
+    #[arg(long, value_name = "DIR")]
+    prompt_cache: Option<PathBuf>,
+    /// With --prompt-cache: the most files the folder keeps (the least
+    /// recently used go first).
+    #[arg(long, default_value_t = 8, value_name = "N")]
+    prompt_cache_files: usize,
+    /// With --prompt-cache: the most gigabytes the folder keeps (the least
+    /// recently used files go first; the file just saved always stays).
+    #[arg(long, default_value_t = 2.0, value_name = "GB")]
+    prompt_cache_gb: f64,
+    /// With --prompt-cache: the shortest system message, in tokens, that
+    /// gets a file.
+    #[arg(long, default_value_t = 16, value_name = "TOKENS")]
+    prompt_cache_min_tokens: usize,
 }
 
 /// How the messages of a request become a prompt.
@@ -159,6 +178,9 @@ pub async fn run(args: ServeArgs) -> Result<()> {
     }
     if args.qwen4.read_ahead != crate::ReadAheadArg::Off {
         return Err(unmet("--read-ahead is for qwen4_moe models only"));
+    }
+    if args.prompt_cache.is_some() {
+        return Err(unmet("--prompt-cache is for qwen4_moe models only"));
     }
     let base = load_base(&args.model, KernelTiming::Off).await?;
     if !["<|im_start|>", "<|im_end|>"]

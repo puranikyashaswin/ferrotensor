@@ -311,6 +311,87 @@ fn check_resizes(dir: &Path, source: Arc<dyn Qwen4Source>, options: Qwen4Options
     assert_eq!(elastic.expert_slots(), 6);
 }
 
+/// Runs the first 10 tokens of the first fixture sequence through one model,
+/// saves its state, loads that into a second model that has run other tokens,
+/// and checks that both give the same logits, bit for bit, for the next six.
+/// Returns the saved bytes.
+fn check_state_roundtrip(dir: &Path, positions: usize) -> Vec<u8> {
+    let ctx = pollster::block_on(WgpuContext::new());
+    let engine = ComputeEngine::new(&ctx);
+    let tokens = read_npy(&dir.join("tokens.npy"));
+    let seq = tokens.shape[1];
+    let run0: Vec<u32> = (0..seq).map(|t| tokens.data[t] as u32).collect();
+    let run1: Vec<u32> = (0..seq).map(|t| tokens.data[seq + t] as u32).collect();
+    let options = Qwen4Options {
+        positions,
+        ..exact()
+    };
+    let source: Arc<dyn Qwen4Source> = Arc::new(DirSource::open(dir).expect("checkpoint"));
+    let build = || Qwen4Model::build(&ctx, config(dir), source.clone(), options).expect("build");
+    let mut straight = build();
+    for &t in &run0[..10] {
+        straight.step(&ctx, &engine, t).expect("step");
+    }
+    let mut saved = Vec::new();
+    straight.save_state(&ctx, &mut saved).expect("save");
+
+    // A model with a sequence of its own in it: loading must replace all of it.
+    let mut loaded = build();
+    for &t in &run1 {
+        loaded.step(&ctx, &engine, t).expect("step");
+    }
+    let pos = loaded
+        .load_state(&ctx, &mut saved.as_slice())
+        .expect("load");
+    assert_eq!((pos, loaded.position()), (10, 10));
+    for (i, &t) in run0[10..].iter().enumerate() {
+        let want = straight.step(&ctx, &engine, t).expect("step");
+        let got = loaded.step(&ctx, &engine, t).expect("step");
+        let differ = want
+            .iter()
+            .zip(&got)
+            .filter(|(a, b)| a.to_bits() != b.to_bits())
+            .count();
+        assert_eq!(differ, 0, "token {}: {differ} logits differ", 10 + i);
+    }
+
+    // After the same six tokens both models save the same bytes, and a cut
+    // file is refused.
+    let (mut a, mut b) = (Vec::new(), Vec::new());
+    straight.save_state(&ctx, &mut a).expect("save");
+    loaded.save_state(&ctx, &mut b).expect("save");
+    assert!(a == b, "the two models save different states");
+    let cut = &saved[..saved.len() - 9];
+    assert!(build().load_state(&ctx, &mut &cut[..]).is_err());
+    saved
+}
+
+#[test]
+#[ignore = "needs a GPU and QWEN4_TINY_FIXTURE"]
+fn a_saved_state_gives_the_logits_of_the_run_it_came_from() {
+    let Some(dir) = fixture("QWEN4_TINY_FIXTURE") else {
+        return;
+    };
+    // 64 positions keep the attention dense; 2,100 are past the 2,051 where
+    // the sparse indexer starts, so its keys are part of the state.
+    let dense = check_state_roundtrip(&dir, 64);
+    let sparse = check_state_roundtrip(&dir, 2100);
+    eprintln!(
+        "state bytes: dense {}, with the indexer {}",
+        dense.len(),
+        sparse.len()
+    );
+    // A state of a model without the indexer does not fit one with it.
+    let ctx = pollster::block_on(WgpuContext::new());
+    let source: Arc<dyn Qwen4Source> = Arc::new(DirSource::open(&dir).expect("checkpoint"));
+    let options = Qwen4Options {
+        positions: 2100,
+        ..exact()
+    };
+    let mut model = Qwen4Model::build(&ctx, config(&dir), source, options).expect("build");
+    assert!(model.load_state(&ctx, &mut dense.as_slice()).is_err());
+}
+
 #[test]
 #[ignore = "needs a GPU and QWEN4_TINY_FIXTURE"]
 fn resizing_the_pool_mid_sequence_keeps_the_logits_and_the_cache() {

@@ -196,6 +196,29 @@ impl NgramHasher {
         self.history = vec![self.eos; self.ngram_size - 1];
     }
 
+    /// The last `ngram_size - 1` tokens the hasher has seen (EOS before the
+    /// first token).
+    pub fn history(&self) -> &[u32] {
+        &self.history
+    }
+
+    /// Puts back a history that [`history`](Self::history) returned.
+    ///
+    /// # Errors
+    /// Returns a [`Qwen4Error`] when `history` does not have `ngram_size - 1`
+    /// tokens.
+    pub fn set_history(&mut self, history: &[u32]) -> Result<(), Qwen4Error> {
+        if history.len() != self.ngram_size - 1 {
+            return Err(Qwen4Error(format!(
+                "the n-gram history has {} tokens, the layer keeps {}",
+                history.len(),
+                self.ngram_size - 1
+            )));
+        }
+        self.history = history.to_vec();
+        Ok(())
+    }
+
     /// The hash multiplier of each n-gram position.
     pub fn multipliers(&self) -> &[i64] {
         &self.multipliers
@@ -491,6 +514,16 @@ impl NgramPle {
     /// The hasher, for checking row ids.
     pub fn hasher(&self) -> &NgramHasher {
         &self.hasher
+    }
+
+    /// The hasher, to put back its history.
+    pub(crate) fn hasher_mut(&mut self) -> &mut NgramHasher {
+        &mut self.hasher
+    }
+
+    /// The inputs of the dilated convolution that the layer keeps between tokens.
+    pub(crate) fn conv_state(&self) -> &UnifiedTensor {
+        &self.conv_state
     }
 
     /// Reads the table rows of `token` and advances the hash history.

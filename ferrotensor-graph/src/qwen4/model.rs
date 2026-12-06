@@ -4,6 +4,7 @@
 //! token goes through [`Qwen4Model::step`]; a prompt is a loop of steps.
 
 mod mtp;
+mod snapshot;
 
 use super::read_ahead::{Key, ReadAhead};
 use super::source::{Qwen4Source, SourceRows};

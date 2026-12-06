@@ -1,0 +1,203 @@
+//! Saving the state of a sequence and putting it back, so that a prompt prefix
+//! that was run once can be loaded instead of run again.
+//!
+//! A step reads these pieces of state, and only these: the position, the
+//! convolution inputs and recurrent matrices of the Gated DeltaNet layers, the
+//! n-gram hash history and convolution inputs of the n-gram layers, and for
+//! each full-attention layer the keys and values of the cache and the keys of
+//! the sparse indexer. The hyper-connection streams are rebuilt from the token
+//! in every step, and the expert slots, the read-ahead and the tallies change
+//! the speed but not the logits.
+
+use super::{Mixer, Qwen4Model};
+use crate::qwen4::Qwen4Error;
+use ferrotensor_backend::{UnifiedTensor, WgpuContext};
+use std::io::{Read, Write};
+
+const MAGIC: &[u8; 8] = b"FQ4STATE";
+const VERSION: u32 = 1;
+const TRAILER: &[u8; 4] = b"END!";
+
+fn fail(what: &str, e: impl std::fmt::Display) -> Qwen4Error {
+    Qwen4Error(format!("{what}: {e}"))
+}
+
+fn put(out: &mut dyn Write, bytes: &[u8]) -> Result<(), Qwen4Error> {
+    out.write_all(&(bytes.len() as u64).to_le_bytes())
+        .and_then(|()| out.write_all(bytes))
+        .map_err(|e| fail("saving the state", e))
+}
+
+fn get_u64(input: &mut dyn Read) -> Result<u64, Qwen4Error> {
+    let mut word = [0u8; 8];
+    input
+        .read_exact(&mut word)
+        .map_err(|e| fail("reading the state", e))?;
+    Ok(u64::from_le_bytes(word))
+}
+
+/// One section of the file: its length, which must be `expect`, and its bytes.
+fn get(input: &mut dyn Read, expect: usize) -> Result<Vec<u8>, Qwen4Error> {
+    let len = get_u64(input)?;
+    if len != expect as u64 {
+        return Err(Qwen4Error(format!(
+            "the saved state has a section of {len} bytes where this model needs {expect}"
+        )));
+    }
+    let mut bytes = vec![0u8; expect];
+    input
+        .read_exact(&mut bytes)
+        .map_err(|e| fail("reading the state", e))?;
+    Ok(bytes)
+}
+
+/// The first `bytes` bytes of `tensor` as they sit in the buffer.
+fn read_prefix(
+    ctx: &WgpuContext,
+    tensor: &UnifiedTensor,
+    bytes: usize,
+) -> Result<Vec<u8>, Qwen4Error> {
+    let words = pollster::block_on(tensor.to_vec(ctx)).map_err(|e| fail("reading a tensor", e))?;
+    let all: &[u8] = bytemuck::cast_slice(&words);
+    Ok(all[..bytes.min(all.len())].to_vec())
+}
+
+/// Adds `tensor` to `parts` with its first `bytes` bytes, up to a whole word
+/// and no more than the buffer holds.
+fn add<'a>(parts: &mut Vec<(&'a UnifiedTensor, usize)>, tensor: &'a UnifiedTensor, bytes: usize) {
+    let size = usize::try_from(tensor.size_in_bytes()).unwrap_or(usize::MAX);
+    parts.push((tensor, bytes.saturating_add(3).min(size) / 4 * 4));
+}
+
+impl Qwen4Model {
+    /// The tensors that hold the state of `pos` tokens, each with the bytes
+    /// from the start of its buffer that the state needs: the whole of a
+    /// recurrent state, the first `pos` rows of a cache.
+    fn state_parts(&self, pos: usize) -> Vec<(&UnifiedTensor, usize)> {
+        let config = &self.config;
+        let cache_row = config.kv_heads * config.head_dim * 2;
+        let mut parts = Vec::new();
+        for layer in &self.layers {
+            if let Some(ple) = &layer.ple {
+                add(&mut parts, ple.conv_state(), usize::MAX);
+            }
+            match &layer.mixer {
+                Mixer::Linear(gdn) => {
+                    for tensor in gdn.state_tensors() {
+                        add(&mut parts, tensor, usize::MAX);
+                    }
+                }
+                Mixer::Attention(a) => {
+                    add(&mut parts, &a.k_cache, pos * cache_row);
+                    add(&mut parts, &a.v_cache, pos * cache_row);
+                    if let Some(ix) = &a.indexer {
+                        add(&mut parts, &ix.krows, usize::MAX);
+                        let rows = pos.div_ceil(ix.shape.group);
+                        add(&mut parts, &ix.keys, rows * ix.shape.head_dim * 4);
+                    }
+                }
+            }
+        }
+        parts
+    }
+
+    /// Writes the state after the tokens run so far to `out`.
+    ///
+    /// # Errors
+    /// A [`Qwen4Error`] when a tensor cannot be read back, when the write
+    /// fails, or when the draft head is loaded (its state is not saved).
+    pub fn save_state(&self, ctx: &WgpuContext, out: &mut dyn Write) -> Result<(), Qwen4Error> {
+        if self.mtp.is_some() {
+            return Err(Qwen4Error(
+                "the state of a model with the draft head is not saved".to_owned(),
+            ));
+        }
+        out.write_all(MAGIC)
+            .and_then(|()| out.write_all(&VERSION.to_le_bytes()))
+            .map_err(|e| fail("saving the state", e))?;
+        put(out, &(self.pos as u64).to_le_bytes())?;
+        for layer in &self.layers {
+            if let Some(ple) = &layer.ple {
+                let history: Vec<u8> = ple
+                    .hasher()
+                    .history()
+                    .iter()
+                    .flat_map(|t| t.to_le_bytes())
+                    .collect();
+                put(out, &history)?;
+            }
+        }
+        for (tensor, bytes) in self.state_parts(self.pos) {
+            put(out, &read_prefix(ctx, tensor, bytes)?)?;
+        }
+        out.write_all(TRAILER)
+            .map_err(|e| fail("saving the state", e))
+    }
+
+    /// Replaces the state with one that [`save_state`](Self::save_state)
+    /// wrote, and returns its position. The file must come from a model of the
+    /// same shape; the weights are not checked here.
+    ///
+    /// # Errors
+    /// A [`Qwen4Error`] when the file is cut, has another shape, or holds more
+    /// tokens than the model has positions. The state is then partly
+    /// replaced: call [`reset`](Self::reset).
+    pub fn load_state(
+        &mut self,
+        ctx: &WgpuContext,
+        input: &mut dyn Read,
+    ) -> Result<usize, Qwen4Error> {
+        if self.mtp.is_some() {
+            return Err(Qwen4Error(
+                "the state of a model with the draft head is not loaded".to_owned(),
+            ));
+        }
+        let mut head = [0u8; 12];
+        input
+            .read_exact(&mut head)
+            .map_err(|e| fail("reading the state", e))?;
+        if &head[..8] != MAGIC || head[8..] != VERSION.to_le_bytes() {
+            return Err(Qwen4Error("not a saved Qwen4 state of this version".into()));
+        }
+        let pos = u64::from_le_bytes(
+            get(input, 8)?
+                .try_into()
+                .map_err(|_| Qwen4Error("the position is not 8 bytes".to_owned()))?,
+        );
+        let pos = usize::try_from(pos)
+            .ok()
+            .filter(|&p| p <= self.positions)
+            .ok_or_else(|| {
+                Qwen4Error(format!(
+                    "the saved state holds {pos} tokens; the model has {} positions",
+                    self.positions
+                ))
+            })?;
+        for layer in &mut self.layers {
+            if let Some(ple) = &mut layer.ple {
+                let size = ple.hasher().history().len() * 4;
+                let history: Vec<u32> = get(input, size)?
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .map(|b| u32::from_le_bytes(*b))
+                    .collect();
+                ple.hasher_mut().set_history(&history)?;
+            }
+        }
+        for (tensor, bytes) in self.state_parts(pos) {
+            tensor.write_data(ctx, &get(input, bytes)?);
+        }
+        let mut trailer = [0u8; 4];
+        input
+            .read_exact(&mut trailer)
+            .map_err(|e| fail("reading the state", e))?;
+        if &trailer != TRAILER {
+            return Err(Qwen4Error(
+                "the saved state does not end where it should".into(),
+            ));
+        }
+        self.pos = pos;
+        Ok(pos)
+    }
+}

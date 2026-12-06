@@ -194,6 +194,12 @@ impl GatedDeltaNet {
         })
     }
 
+    /// The two tensors that carry the sequence from one token to the next: the
+    /// convolution inputs and the recurrent matrices.
+    pub(crate) fn state_tensors(&self) -> [&UnifiedTensor; 2] {
+        [&self.conv_state, &self.recurrent_state]
+    }
+
     /// Clears the state, as for the first token of a new sequence.
     pub fn reset(&self, ctx: &WgpuContext) {
         let zeros = |t: &UnifiedTensor| {

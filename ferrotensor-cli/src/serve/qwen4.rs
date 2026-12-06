@@ -7,6 +7,7 @@
 //! run (`history`). A request whose prompt starts with all of them runs only
 //! the new tokens; any other request starts again from the empty state.
 
+mod prompt_cache;
 mod template;
 
 use super::{
@@ -19,6 +20,7 @@ use crate::{http, unmet, Result, Unmet};
 use ferrotensor_backend::{ComputeEngine, WgpuContext};
 use ferrotensor_graph::qwen4::{Qwen4Model, Trace};
 use ferrotensor_loader::{Sampler, Tokenizer};
+use prompt_cache::{mib, system_block_end, PromptCache};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::io::{self, Write};
@@ -63,6 +65,41 @@ pub(super) fn prompt(body: &[u8]) -> ApiResult<(String, Schemas)> {
     };
     let text = template::render(&parsed.messages, &tools).map_err(ApiError::invalid)?;
     Ok((text, Schemas::from_tools(&tools)))
+}
+
+/// What a file of the prompt cache belongs to: the model files and the flags
+/// that change the logits. A state saved under another tag is never loaded.
+fn cache_tag(
+    input: &Qwen4Input,
+    args: &ServeArgs,
+    config: &ferrotensor_loader::qwen4_config::Qwen4Config,
+) -> Result<String> {
+    let (Qwen4Input::Pack(path) | Qwen4Input::Dir(path)) = input;
+    let sidecar = match qwen4_run::sidecar_path(input, &args.qwen4) {
+        Some(file) => file_stamp(&file)?,
+        None => "none".to_owned(),
+    };
+    Ok(format!(
+        "ferrotensor {} model {} sidecar {sidecar} hyper_q4 {} f32 {} skip {} experts {:?} indexer {}",
+        env!("CARGO_PKG_VERSION"),
+        file_stamp(path)?,
+        args.qwen4.hyper_q4,
+        args.model.f32_weights,
+        args.qwen4.skip_experts,
+        args.qwen4.experts_per_token,
+        args.qwen4.context > config.dense_tokens(),
+    ))
+}
+
+/// The path, size and modification time of a file, which change when the
+/// file does.
+fn file_stamp(path: &Path) -> Result<String> {
+    let meta = std::fs::metadata(path)?;
+    let seconds = meta
+        .modified()?
+        .duration_since(std::time::UNIX_EPOCH)?
+        .as_secs();
+    Ok(format!("{}:{}:{seconds}", path.display(), meta.len()))
 }
 
 /// What to do with the model state for a new prompt.
@@ -171,6 +208,15 @@ pub(super) async fn run(args: ServeArgs, input: Qwen4Input, listener: TcpListene
         None,
     )
     .await?;
+    let cache = match &args.prompt_cache {
+        Some(dir) => Some(PromptCache::new(
+            dir.clone(),
+            cache_tag(&input, &args, &config)?,
+            args.prompt_cache_files,
+            args.prompt_cache_gb,
+        )),
+        None => None,
+    };
     let name = match &input {
         Qwen4Input::Pack(path) => pack_name(path),
         Qwen4Input::Dir(_) => model_name(&args.model.model),
@@ -193,6 +239,8 @@ pub(super) async fn run(args: ServeArgs, input: Qwen4Input, listener: TcpListene
         positions,
         history: Vec::new(),
         owes_closing: false,
+        cache,
+        cache_min: args.prompt_cache_min_tokens,
         name: shared.name.clone(),
         started: super::unix_now(),
         counter: 0,
@@ -225,6 +273,10 @@ struct Backend {
     history: Vec<u32>,
     /// The last reply ended cleanly and its closing tokens are not run yet.
     owes_closing: bool,
+    /// Saved states of the system message of a request, when asked for.
+    cache: Option<PromptCache>,
+    /// The shortest system message (in tokens) worth a file.
+    cache_min: usize,
     name: String,
     started: u64,
     counter: u64,
@@ -495,6 +547,69 @@ impl Backend {
         Ok(text)
     }
 
+    /// The end of the system message of the request in `ids`, when the cache
+    /// is on and the message is long enough to be worth a file.
+    fn cache_boundary(&self, request: &ChatRequest, ids: &[u32]) -> Option<usize> {
+        self.cache.as_ref()?;
+        system_block_end(&request.prompt, ids, self.chat.im_end, self.chat.newline)
+            .filter(|&end| end >= self.cache_min)
+    }
+
+    /// Loads the saved state of `prefix` into the empty model and returns the
+    /// tokens it covers: all of `prefix`, or 0 when nothing was loaded.
+    fn load_prefix(&mut self, prefix: &[u32]) -> usize {
+        let loaded = match &self.cache {
+            Some(cache) => cache.load(&self.ctx, &mut self.model, prefix),
+            None => return 0,
+        };
+        match loaded {
+            Ok(Some(loaded)) => {
+                self.history.extend_from_slice(prefix);
+                eprintln!(
+                    "prompt cache: loaded {} tokens ({:.1} MiB) in {:.2} s",
+                    prefix.len(),
+                    mib(loaded.bytes),
+                    loaded.seconds
+                );
+                prefix.len()
+            }
+            Ok(None) => 0,
+            Err(e) => {
+                eprintln!("prompt cache: cannot load a state: {e}; running the prompt");
+                if let Some(Err(e)) = self.cache.as_ref().map(|c| c.discard(prefix)) {
+                    eprintln!("prompt cache: cannot remove the file: {e}");
+                }
+                self.reset_state();
+                0
+            }
+        }
+    }
+
+    /// Saves the state after `prefix`, which the model has just run. A failure
+    /// is reported and the request goes on.
+    fn save_prefix(&self, prefix: &[u32]) {
+        let Some(cache) = &self.cache else {
+            return;
+        };
+        match cache.save(&self.ctx, &self.model, prefix) {
+            Ok(saved) => eprintln!(
+                "prompt cache: saved {} tokens ({:.1} MiB) in {:.2} s; {} files, {:.1} MiB in {}{}",
+                prefix.len(),
+                mib(saved.bytes),
+                saved.seconds,
+                saved.files,
+                mib(saved.total_bytes),
+                cache.dir().display(),
+                if saved.removed > 0 {
+                    format!(" ({} old files removed)", saved.removed)
+                } else {
+                    String::new()
+                },
+            ),
+            Err(e) => eprintln!("prompt cache: cannot save the state: {e}"),
+        }
+    }
+
     /// Runs the prompt, then samples the reply and feeds its text to `out`.
     ///
     /// # Errors
@@ -522,25 +637,47 @@ impl Backend {
             timed_out: false,
             client_gone: false,
         };
-        let from = match plan_reuse(&self.history, ids) {
+        let mut from = match plan_reuse(&self.history, ids) {
             Reuse::Extend(done) => done,
             Reuse::Reset => {
                 self.reset_state();
                 0
             }
         };
+        let boundary = self.cache_boundary(out.request, ids);
+        if let (0, Some(end)) = (from, boundary) {
+            from = self.load_prefix(&ids[..end]);
+        }
+        // Save the state when the prompt passes the end of the system
+        // message, unless a file for it is already there.
+        let save_at = boundary
+            .filter(|&end| from < end)
+            .filter(|&end| self.cache.as_ref().is_some_and(|c| !c.has(&ids[..end])));
         run.reused = from;
         // The machine may have changed since the last request.
         self.watcher.look(&self.ctx, &mut self.model, false)?;
         let prefill_start = Instant::now();
+        let mut saving = Duration::ZERO;
         let mut last_sent = Instant::now();
         let mut logits = Vec::new();
-        for chunk in ids[from..].chunks(PREFILL_CHUNK) {
+        let mut at = from;
+        while at < ids.len() {
+            let stop = match save_at {
+                Some(end) if at < end => end,
+                _ => ids.len(),
+            };
+            let chunk = &ids[at..(at + PREFILL_CHUNK).min(stop)];
             logits = self.model.prefill(&self.ctx, &self.engine, chunk)?;
             self.history.extend_from_slice(chunk);
+            at += chunk.len();
             self.watcher
                 .after_token(&self.ctx, &mut self.model, false)?;
-            if deadline.is_some_and(|at| Instant::now() >= at) {
+            if Some(at) == save_at {
+                let started = Instant::now();
+                self.save_prefix(&ids[..at]);
+                saving += started.elapsed();
+            }
+            if deadline.is_some_and(|limit| Instant::now() >= limit) {
                 run.timed_out = true;
                 break;
             }
@@ -553,7 +690,7 @@ impl Backend {
                 break;
             }
         }
-        run.prefill = prefill_start.elapsed();
+        run.prefill = prefill_start.elapsed().saturating_sub(saving);
         if run.timed_out || run.client_gone {
             return Ok(run);
         }
