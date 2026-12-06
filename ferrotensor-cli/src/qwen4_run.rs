@@ -477,7 +477,7 @@ pub(crate) fn govern(
 
 /// Looks at the machine between tokens and gives the pool of the model the
 /// size its governor advises.
-struct Watcher {
+pub(crate) struct Watcher {
     /// Absent when `--expert-slots N` fixed the pool.
     governor: Option<Governor>,
     gpu_budget: Option<u64>,
@@ -509,7 +509,12 @@ impl Watcher {
     /// Looks at the machine now, resizes the pool when the governor says so
     /// and names the resize on stderr, on a line of its own when the reply
     /// is `mid_text`.
-    fn look(&mut self, ctx: &WgpuContext, model: &mut Qwen4Model, mid_text: bool) -> Result<()> {
+    pub(crate) fn look(
+        &mut self,
+        ctx: &WgpuContext,
+        model: &mut Qwen4Model,
+        mid_text: bool,
+    ) -> Result<()> {
         let Some(governor) = self.governor.as_mut() else {
             return Ok(());
         };
@@ -543,7 +548,7 @@ impl Watcher {
     /// Counts one token and looks when `GOVERN_EVERY` tokens or
     /// `GOVERN_SECONDS` have passed since the last look. No token is running,
     /// so no expert is being read or used while the pool changes.
-    fn after_token(
+    pub(crate) fn after_token(
         &mut self,
         ctx: &WgpuContext,
         model: &mut Qwen4Model,
@@ -897,22 +902,22 @@ fn sidecar_extra_bytes(sidecar: &Q8Sidecar) -> u64 {
 
 /// What `build_run` hands back: the device, the built model and the pieces
 /// that watch it.
-struct Run {
-    ctx: Arc<WgpuContext>,
-    engine: ComputeEngine,
-    model: Qwen4Model,
+pub(crate) struct Run {
+    pub(crate) ctx: Arc<WgpuContext>,
+    pub(crate) engine: ComputeEngine,
+    pub(crate) model: Qwen4Model,
     /// Resizes the pool between tokens when the memory of the machine, not
     /// a number of `--expert-slots`, sizes it.
-    watcher: Watcher,
-    trace: Arc<Trace>,
+    pub(crate) watcher: Watcher,
+    pub(crate) trace: Arc<Trace>,
     /// Bytes of one expert in a 4-bit pack; 0 for a checkpoint directory.
-    entry_bytes: u64,
+    pub(crate) entry_bytes: u64,
 }
 
 /// Sizes the expert pool, opens the device and the trace, and builds the
 /// model for a sequence of up to `positions` tokens; `generate` and `chat`
 /// both start here.
-async fn build_run(
+pub(crate) async fn build_run(
     input: &Qwen4Input,
     config: &Qwen4Config,
     positions: usize,
@@ -1224,17 +1229,17 @@ pub async fn generate(args: GenerateArgs, input: Qwen4Input) -> Result<()> {
 
 /// Tokens the end of a reply adds to the state: `<|im_end|>` and the newline
 /// after it.
-const CLOSING_TOKENS: usize = 2;
+pub(crate) const CLOSING_TOKENS: usize = 2;
 
 /// The ids a ChatML turn needs that are not part of the text of a message.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct ChatIds {
-    im_end: u32,
-    newline: u32,
+pub(crate) struct ChatIds {
+    pub(crate) im_end: u32,
+    pub(crate) newline: u32,
 }
 
 /// The id of `text` when the tokenizer encodes it to one token.
-fn single_token(tokenizer: &Tokenizer, text: &str) -> Result<u32> {
+pub(crate) fn single_token(tokenizer: &Tokenizer, text: &str) -> Result<u32> {
     let ids = tokenizer.encode_continuation(text)?;
     match ids[..] {
         [id] => Ok(id),
@@ -1247,7 +1252,7 @@ fn single_token(tokenizer: &Tokenizer, text: &str) -> Result<u32> {
 
 /// Checks that the four marker tokens of a chat turn each encode to one id,
 /// and returns the two ids the loop steps by hand.
-fn chat_ids(tokenizer: &Tokenizer) -> Result<ChatIds> {
+pub(crate) fn chat_ids(tokenizer: &Tokenizer) -> Result<ChatIds> {
     for marker in ["<|im_start|>", "<|im_end|>", "<think>", "</think>"] {
         single_token(tokenizer, marker)?;
     }
