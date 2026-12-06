@@ -49,7 +49,10 @@ pub use matmul::{Epilogue, MatmulPath};
 pub use matmul_fused::{FusedA, FusedOut, FusedSpec};
 #[doc(hidden)]
 pub use matvec_q4_fast::Q4FastConfig;
-pub use moe::{moe_route, ExpertEncoding, ExpertSlots, MoeBlock, MoeRouting, ResolveSlots};
+pub use moe::{
+    moe_route, ExpertEncoding, ExpertSlots, ExpertStore, MoeBlock, MoeRouting, PlacedExperts,
+    ResolveSlots,
+};
 pub use norm::LayerNormError;
 pub use qwen4_attention::{
     qwen4_rope_table, Qwen4AttnArgs, Qwen4AttnPath, Qwen4AttnShape, QWEN4_MAX_HEAD_DIM,

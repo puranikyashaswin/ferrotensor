@@ -15,12 +15,15 @@
 // moe_gate_up: act[j][i] = silu(gate_i . x) * (up_i . x) for each of the k
 // experts j of the token. One workgroup is (8 rows i, expert j); 32 lanes
 // share a row, read contiguous words and add their partial sums through
-// workgroup memory.
+// workgroup memory. A call may cover only some experts of the token (the
+// ones whose weights are in a slot already, then the ones that were still
+// being read): mo_ids then holds the slot of each expert of the call and,
+// after those, the row of act each one writes.
 //
 // moe_down: out[r] (+)= sum_j w_j * (down_{slot j}[r] . act[j]). One
 // workgroup is 8 output rows; each lane keeps one sum for all k experts, so
 // the weighted sum needs no atomics. With `accumulate` the sum is added to
-// what out already holds (the shared expert on top of the routed ones).
+// what out already holds (the routed experts on top of the shared one).
 //
 // moe_scalar_gate: w[0] = sigmoid(wg . x), the weight of the shared expert.
 //
@@ -131,7 +134,7 @@ fn moe_gate_up(
         workgroupBarrier();
     }
     if (lane == 0u && i < p.inter) {
-        mo_act_w[j * p.inter + i] = mo_silu(mo_gred[lid]) * mo_ured[lid];
+        mo_act_w[mo_ids[p.experts + j] * p.inter + i] = mo_silu(mo_gred[lid]) * mo_ured[lid];
     }
 }
 
@@ -207,7 +210,7 @@ fn moe_gate_up_q4(
         workgroupBarrier();
     }
     if (lane == 0u && i < p.inter) {
-        mo_act_w[j * p.inter + i] = mo_silu(mo_gred[lid]) * mo_ured[lid];
+        mo_act_w[mo_ids[p.experts + j] * p.inter + i] = mo_silu(mo_gred[lid]) * mo_ured[lid];
     }
 }
 

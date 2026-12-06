@@ -50,11 +50,12 @@ pub use context::{
 };
 pub use engine::{
     moe_route, qwen4_rope_table, AdamParams, AttentionOptions, AutotuneReport, ComputeEngine,
-    DeltaDims, Epilogue, ExpGateError, ExpertEncoding, ExpertSlots, FlatLayout, FusedA, FusedOut,
-    FusedSpec, GateAct, LayerNormError, LinearAttnError, LoraGrad, LoraMirror, LoraProj, MoeBlock,
-    MoeRouting, QkvSplit, Qwen4AttnArgs, Qwen4AttnPath, Qwen4AttnShape, ResolveSlots, RopeFreqs,
-    RopeTableError, AUTOTUNE_ENV, COOP_MIN_ROWS, FLAT_MAX_ELEMS, LORA_GROUP_MAX,
-    LORA_GROUP_MAX_RANK, MASKED_CE_SKIP, QWEN4_MAX_HEAD_DIM, SUM_SQUARES_CHUNK,
+    DeltaDims, Epilogue, ExpGateError, ExpertEncoding, ExpertSlots, ExpertStore, FlatLayout,
+    FusedA, FusedOut, FusedSpec, GateAct, LayerNormError, LinearAttnError, LoraGrad, LoraMirror,
+    LoraProj, MoeBlock, MoeRouting, PlacedExperts, QkvSplit, Qwen4AttnArgs, Qwen4AttnPath,
+    Qwen4AttnShape, ResolveSlots, RopeFreqs, RopeTableError, AUTOTUNE_ENV, COOP_MIN_ROWS,
+    FLAT_MAX_ELEMS, LORA_GROUP_MAX, LORA_GROUP_MAX_RANK, MASKED_CE_SKIP, QWEN4_MAX_HEAD_DIM,
+    SUM_SQUARES_CHUNK,
 };
 #[doc(hidden)]
 pub use engine::{

@@ -10,7 +10,7 @@
 //! missing experts into slots in the callback. The module is its own and is
 //! built on first use.
 
-use super::{immediate_params, uniform, ComputeEngine, Kernel};
+use super::{immediate_params, uniform, ComputeEngine, Kernel, Params};
 use crate::q4::Q4Group;
 use crate::{DType, UnifiedTensor, WgpuContext};
 use std::sync::OnceLock;
@@ -342,6 +342,133 @@ pub fn moe_route(logits: &[f32], top_k: usize, norm_topk_prob: bool) -> Result<M
 /// of a token in, the slot that holds each out.
 pub type ResolveSlots<'a> = dyn FnMut(&[u32]) -> Result<Vec<u32>, String> + 'a;
 
+/// Where the picked experts of one token sit, from [`ExpertStore::place`].
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PlacedExperts {
+    /// The slot of each picked expert, in the order of the picks.
+    pub slots: Vec<u32>,
+    /// For each pick, whether its slot gets the expert only in
+    /// [`ExpertStore::load`]; `false` for an expert the slot holds already.
+    pub loading: Vec<bool>,
+}
+
+/// A store that brings experts into slots while a block runs, for
+/// [`ComputeEngine::moe_block_forward_streamed`]. Both methods are called
+/// once per token, `place` first.
+pub trait ExpertStore {
+    /// Maps the picked experts of a token to slots and starts to fetch the
+    /// ones that no slot holds, without waiting for them.
+    ///
+    /// # Errors
+    ///
+    /// Why the picks have no slots.
+    fn place(&mut self, experts: &[u32]) -> Result<PlacedExperts, String>;
+
+    /// Writes every expert that `place` reported as loading into its slot.
+    /// The shared expert and the experts that were in a slot are recorded
+    /// by now: a store that waits here submits them first (a readback does,
+    /// or [`WgpuContext::flush`]), so the GPU runs them during the wait.
+    ///
+    /// # Errors
+    ///
+    /// Why an expert could not be loaded.
+    fn load(&mut self, ctx: &WgpuContext) -> Result<(), String>;
+}
+
+/// A [`ResolveSlots`] callback as a store: every expert is in its slot when
+/// `place` returns.
+struct Resolved<'a, 'b>(&'a mut ResolveSlots<'b>);
+
+impl ExpertStore for Resolved<'_, '_> {
+    fn place(&mut self, experts: &[u32]) -> Result<PlacedExperts, String> {
+        let slots = (self.0)(experts)?;
+        Ok(PlacedExperts {
+            loading: vec![false; slots.len()],
+            slots,
+        })
+    }
+
+    fn load(&mut self, _ctx: &WgpuContext) -> Result<(), String> {
+        Ok(())
+    }
+}
+
+/// Refuses an expert call the kernels cannot run: see the errors of
+/// [`ComputeEngine::moe_experts`].
+fn check_experts(
+    slots: &ExpertSlots,
+    x: &UnifiedTensor,
+    token: usize,
+    slot_ids: &[u32],
+    weights: &UnifiedTensor,
+    out: &UnifiedTensor,
+) -> Result<(), String> {
+    let h = slots.hidden;
+    let k = slot_ids.len();
+    if k == 0 {
+        return Err("an expert call needs at least one slot".to_string());
+    }
+    if let Some(&slot) = slot_ids.iter().find(|&&s| s as usize >= slots.slots) {
+        return Err(format!("slot {slot} of {}", slots.slots));
+    }
+    let rows = |t: &UnifiedTensor| t.shape.iter().product::<usize>() / h;
+    for (name, t) in [("x", x), ("out", out)] {
+        if t.dtype != DType::FP32 || t.shape.iter().product::<usize>() != rows(t) * h {
+            return Err(format!(
+                "{name} must be f32 rows of {h} values, not {:?} {:?}",
+                t.dtype, t.shape
+            ));
+        }
+        if token >= rows(t) {
+            return Err(format!("token {token} of {} rows of {name}", rows(t)));
+        }
+    }
+    if weights.dtype != DType::FP32 || weights.shape.iter().product::<usize>() < k {
+        return Err(format!(
+            "{k} f32 weights are needed, not {:?}",
+            weights.shape
+        ));
+    }
+    Ok(())
+}
+
+/// The parameters of an expert kernel over `experts` experts of `slots`, for
+/// row `token` of the input and the output.
+fn expert_params(
+    ctx: &WgpuContext,
+    slots: &ExpertSlots,
+    experts: usize,
+    token: usize,
+    accumulate: bool,
+) -> Result<Params, String> {
+    let (h, i) = (slots.hidden, slots.inter);
+    let to_u32 = |v: usize| u32::try_from(v).map_err(|_| format!("{v} does not fit in a u32"));
+    let (group, section_words) = match slots.encoding {
+        ExpertEncoding::F16 => (0, 0),
+        ExpertEncoding::Q4 { group } => (
+            group,
+            ExpertEncoding::q4_section_bytes(h, i, group as usize) / 4,
+        ),
+    };
+    Ok(uniform(
+        ctx,
+        bytemuck::cast_slice(&[
+            to_u32(h)?,
+            to_u32(i)?,
+            to_u32(experts)?,
+            to_u32(token * h)?,
+            to_u32(token * h)?,
+            u32::from(accumulate),
+            group,
+            to_u32(slots.slot_bytes() / 4)?,
+            to_u32(section_words)?,
+            to_u32(2 * section_words)?,
+            0,
+            0,
+        ]),
+    ))
+}
+
 /// The weights of one MoE block, which [`ComputeEngine::moe_block_forward`]
 /// reads.
 pub struct MoeBlock<'a> {
@@ -405,115 +532,129 @@ impl ComputeEngine {
         out: &UnifiedTensor,
         accumulate: bool,
     ) -> Result<(), String> {
-        let (h, i) = (slots.hidden, slots.inter);
+        check_experts(slots, x, token, slot_ids, weights, out)?;
         let k = slot_ids.len();
-        if k == 0 {
-            return Err("an expert call needs at least one slot".to_string());
-        }
-        if let Some(&slot) = slot_ids.iter().find(|&&s| s as usize >= slots.slots) {
-            return Err(format!("slot {slot} of {}", slots.slots));
-        }
-        let rows = |t: &UnifiedTensor| t.shape.iter().product::<usize>() / h;
-        for (name, t) in [("x", x), ("out", out)] {
-            if t.dtype != DType::FP32 || t.shape.iter().product::<usize>() != rows(t) * h {
-                return Err(format!(
-                    "{name} must be f32 rows of {h} values, not {:?} {:?}",
-                    t.dtype, t.shape
-                ));
-            }
-            if token >= rows(t) {
-                return Err(format!("token {token} of {} rows of {name}", rows(t)));
-            }
-        }
-        if weights.dtype != DType::FP32 || weights.shape.iter().product::<usize>() < k {
-            return Err(format!(
-                "{k} f32 weights are needed, not {:?}",
-                weights.shape
-            ));
+        let act = UnifiedTensor::empty(ctx, &[k * slots.inter]);
+        let rows: Vec<u32> = (0u32..).take(k).collect();
+        self.gate_up(ctx, slots, x, token, slot_ids, &rows, &act)?;
+        self.down(ctx, slots, token, slot_ids, &act, weights, out, accumulate)
+    }
+
+    /// Records the gate and up products of some experts of one token: for
+    /// each `j` of `picks`, row `j` of `act` becomes `silu(gate x) * (up x)`
+    /// of the expert in slot `slot_ids[j]`. The rows of the other experts are
+    /// left as they are, so a later call can fill them.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the call carries the slot buffer, the token, its slots, the experts to run and their activations"
+    )]
+    fn gate_up(
+        &self,
+        ctx: &WgpuContext,
+        slots: &ExpertSlots,
+        x: &UnifiedTensor,
+        token: usize,
+        slot_ids: &[u32],
+        picks: &[u32],
+        act: &UnifiedTensor,
+    ) -> Result<(), String> {
+        if picks.is_empty() {
+            return Ok(());
         }
         let kernels = self.moe_kernels_checked(ctx)?;
         let to_u32 = |v: usize| u32::try_from(v).map_err(|_| format!("{v} does not fit in a u32"));
-        let (group, section_words) = match slots.encoding {
-            ExpertEncoding::F16 => (0, 0),
-            ExpertEncoding::Q4 { group } => (
-                group,
-                ExpertEncoding::q4_section_bytes(h, i, group as usize) / 4,
-            ),
-        };
-        let ids = UnifiedTensor::from_bytes(ctx, bytemuck::cast_slice(slot_ids), &[k]);
-        let act = UnifiedTensor::empty(ctx, &[k * i]);
-        let params = uniform(
-            ctx,
-            bytemuck::cast_slice(&[
-                to_u32(h)?,
-                to_u32(i)?,
-                to_u32(k)?,
-                to_u32(token * h)?,
-                to_u32(token * h)?,
-                u32::from(accumulate),
-                group,
-                to_u32(slots.slot_bytes() / 4)?,
-                to_u32(section_words)?,
-                to_u32(2 * section_words)?,
-                0,
-                0,
-            ]),
-        );
+        // The slot of each expert of this call, then the row of `act` it writes.
+        let mut call_ids = Vec::with_capacity(2 * picks.len());
+        for &j in picks {
+            let slot = slot_ids
+                .get(j as usize)
+                .ok_or_else(|| format!("expert {j} of {} picks", slot_ids.len()))?;
+            call_ids.push(*slot);
+        }
+        call_ids.extend_from_slice(picks);
+        let ids =
+            UnifiedTensor::from_bytes(ctx, bytemuck::cast_slice(&call_ids), &[call_ids.len()]);
+        let params = expert_params(ctx, slots, picks.len(), token, false)?;
+        let groups = (to_u32(slots.inter.div_ceil(ROWS))?, to_u32(picks.len())?, 1);
         match slots.encoding {
-            ExpertEncoding::F16 => {
-                self.run(
-                    ctx,
-                    &kernels.gate_up,
-                    &[
-                        (0, &params),
-                        (1, x.buffer()),
-                        (2, slots.weights.buffer()),
-                        (3, ids.buffer()),
-                        (4, act.buffer()),
-                    ],
-                    (to_u32(i.div_ceil(ROWS))?, to_u32(k)?, 1),
-                );
-                self.run(
-                    ctx,
-                    &kernels.down,
-                    &[
-                        (0, &params),
-                        (2, slots.weights.buffer()),
-                        (3, ids.buffer()),
-                        (5, act.buffer()),
-                        (6, weights.buffer()),
-                        (9, out.buffer()),
-                    ],
-                    (to_u32(h.div_ceil(ROWS))?, 1, 1),
-                );
-            }
-            ExpertEncoding::Q4 { .. } => {
-                self.run(
-                    ctx,
-                    &kernels.gate_up_q4,
-                    &[
-                        (0, &params),
-                        (1, x.buffer()),
-                        (3, ids.buffer()),
-                        (4, act.buffer()),
-                        (10, slots.weights.buffer()),
-                    ],
-                    (to_u32(i.div_ceil(ROWS))?, to_u32(k)?, 1),
-                );
-                self.run(
-                    ctx,
-                    &kernels.down_q4,
-                    &[
-                        (0, &params),
-                        (3, ids.buffer()),
-                        (5, act.buffer()),
-                        (6, weights.buffer()),
-                        (9, out.buffer()),
-                        (10, slots.weights.buffer()),
-                    ],
-                    (to_u32(h.div_ceil(ROWS))?, 1, 1),
-                );
-            }
+            ExpertEncoding::F16 => self.run(
+                ctx,
+                &kernels.gate_up,
+                &[
+                    (0, &params),
+                    (1, x.buffer()),
+                    (2, slots.weights.buffer()),
+                    (3, ids.buffer()),
+                    (4, act.buffer()),
+                ],
+                groups,
+            ),
+            ExpertEncoding::Q4 { .. } => self.run(
+                ctx,
+                &kernels.gate_up_q4,
+                &[
+                    (0, &params),
+                    (1, x.buffer()),
+                    (3, ids.buffer()),
+                    (4, act.buffer()),
+                    (10, slots.weights.buffer()),
+                ],
+                groups,
+            ),
+        }
+        Ok(())
+    }
+
+    /// Records the down products of every expert of one token, in the order
+    /// of `slot_ids`: `out[token] = sum_j weights[j] * (down_j . act[j])`, or
+    /// with `accumulate` that sum added to what `out` holds.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the call carries the slot buffer, the token, its slots, activations and weights, and the output"
+    )]
+    fn down(
+        &self,
+        ctx: &WgpuContext,
+        slots: &ExpertSlots,
+        token: usize,
+        slot_ids: &[u32],
+        act: &UnifiedTensor,
+        weights: &UnifiedTensor,
+        out: &UnifiedTensor,
+        accumulate: bool,
+    ) -> Result<(), String> {
+        let kernels = self.moe_kernels_checked(ctx)?;
+        let ids = UnifiedTensor::from_bytes(ctx, bytemuck::cast_slice(slot_ids), &[slot_ids.len()]);
+        let params = expert_params(ctx, slots, slot_ids.len(), token, accumulate)?;
+        let rows = u32::try_from(slots.hidden.div_ceil(ROWS))
+            .map_err(|_| format!("hidden {} does not fit in a u32", slots.hidden))?;
+        match slots.encoding {
+            ExpertEncoding::F16 => self.run(
+                ctx,
+                &kernels.down,
+                &[
+                    (0, &params),
+                    (2, slots.weights.buffer()),
+                    (3, ids.buffer()),
+                    (5, act.buffer()),
+                    (6, weights.buffer()),
+                    (9, out.buffer()),
+                ],
+                (rows, 1, 1),
+            ),
+            ExpertEncoding::Q4 { .. } => self.run(
+                ctx,
+                &kernels.down_q4,
+                &[
+                    (0, &params),
+                    (3, ids.buffer()),
+                    (5, act.buffer()),
+                    (6, weights.buffer()),
+                    (9, out.buffer()),
+                    (10, slots.weights.buffer()),
+                ],
+                (rows, 1, 1),
+            ),
         }
         Ok(())
     }
@@ -546,6 +687,25 @@ impl ComputeEngine {
         token: usize,
         out: &UnifiedTensor,
     ) -> Result<(), String> {
+        self.shared_expert(ctx, shared, shared_gate, x, token, out, true)
+    }
+
+    /// [`moe_shared_expert`](Self::moe_shared_expert), or without
+    /// `accumulate` the shared expert's output replaces row `token` of `out`.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the call carries the shared slot and its gate, the token, the output and how it is written"
+    )]
+    fn shared_expert(
+        &self,
+        ctx: &WgpuContext,
+        shared: &ExpertSlots,
+        shared_gate: &UnifiedTensor,
+        x: &UnifiedTensor,
+        token: usize,
+        out: &UnifiedTensor,
+        accumulate: bool,
+    ) -> Result<(), String> {
         let h = shared.hidden;
         if shared_gate.dtype != DType::FP32 || shared_gate.shape.iter().product::<usize>() != h {
             return Err(format!(
@@ -571,7 +731,7 @@ impl ComputeEngine {
             ],
             (1, 1, 1),
         );
-        self.moe_experts(ctx, shared, x, token, &[0], &gate, out, true)
+        self.moe_experts(ctx, shared, x, token, &[0], &gate, out, accumulate)
     }
 
     /// Queues the router matmul of `x` (f32 `[n, hidden]`) and returns the
@@ -619,8 +779,10 @@ impl ComputeEngine {
     /// `resolve` gets the picked expert indexes of a token and returns the
     /// slot that holds each, in the same order; it is called once per token,
     /// before that token's experts run. A store that keeps every expert
-    /// resident passes `|experts| Ok(experts.to_vec())`; a streaming store
-    /// copies the missing experts into slots there.
+    /// resident passes `|experts| Ok(experts.to_vec())`; one that copies the
+    /// missing experts into slots can do it there, or load them while the
+    /// GPU works through
+    /// [`moe_block_forward_streamed`](Self::moe_block_forward_streamed).
     ///
     /// # Errors
     ///
@@ -635,6 +797,31 @@ impl ComputeEngine {
         x: &UnifiedTensor,
         out: &UnifiedTensor,
         resolve: &mut ResolveSlots<'_>,
+    ) -> Result<Vec<MoeRouting>, String> {
+        self.moe_block_forward_streamed(ctx, block, x, out, &mut Resolved(resolve))
+    }
+
+    /// [`moe_block_forward`](Self::moe_block_forward) with a store that may
+    /// still be reading some of a token's experts when the token starts. Per
+    /// token: `store.place`, then the shared expert and the gate and up
+    /// products of the experts that are in a slot are recorded, then
+    /// `store.load` brings in the rest, and their gate and up products and
+    /// the down products of all the experts follow. The result has the same
+    /// bits as with every expert resident: an expert's gate and up products
+    /// do not depend on the other experts, and the down kernel still adds
+    /// all of them in the order of the picks in one call.
+    ///
+    /// # Errors
+    ///
+    /// As [`moe_block_forward`](Self::moe_block_forward), with the store's
+    /// errors in place of `resolve`'s.
+    pub fn moe_block_forward_streamed(
+        &self,
+        ctx: &WgpuContext,
+        block: &MoeBlock<'_>,
+        x: &UnifiedTensor,
+        out: &UnifiedTensor,
+        store: &mut dyn ExpertStore,
     ) -> Result<Vec<MoeRouting>, String> {
         let h = block.experts.hidden;
         if block.shared.hidden != h {
@@ -670,17 +857,40 @@ impl ComputeEngine {
                 block.top_k,
                 block.norm_topk_prob,
             )?;
-            let slot_ids = resolve(&routing.experts)?;
-            if slot_ids.len() != routing.experts.len() {
+            let k = routing.experts.len();
+            let placed = store.place(&routing.experts)?;
+            if placed.slots.len() != k || placed.loading.len() != k {
                 return Err(format!(
-                    "resolve returned {} slots for {} experts",
-                    slot_ids.len(),
-                    routing.experts.len()
+                    "the store placed {} slots ({} loading flags) for {k} experts",
+                    placed.slots.len(),
+                    placed.loading.len()
                 ));
             }
-            let weights = UnifiedTensor::new(ctx, &routing.weights, &[routing.weights.len()]);
-            self.moe_experts(ctx, block.experts, &x2, t, &slot_ids, &weights, out, false)?;
-            self.moe_shared_expert(ctx, block.shared, block.shared_gate, &x2, t, out)?;
+            let weights = UnifiedTensor::new(ctx, &routing.weights, &[k]);
+            check_experts(block.experts, &x2, t, &placed.slots, &weights, out)?;
+            // The shared expert and the experts in a slot need nothing from
+            // the store, so they go first and the GPU has them to run while
+            // the store reads the others. `shared + routed` has the same
+            // bits as `routed + shared`.
+            self.shared_expert(ctx, block.shared, block.shared_gate, &x2, t, out, false)?;
+            let act = UnifiedTensor::empty(ctx, &[k * block.experts.inter]);
+            let (late, ready): (Vec<u32>, Vec<u32>) =
+                (0u32..).take(k).partition(|&j| placed.loading[j as usize]);
+            self.gate_up(ctx, block.experts, &x2, t, &placed.slots, &ready, &act)?;
+            store.load(ctx)?;
+            self.gate_up(ctx, block.experts, &x2, t, &placed.slots, &late, &act)?;
+            // One call over all the experts in the order of the picks: two
+            // partial sums would round differently from the one sum.
+            self.down(
+                ctx,
+                block.experts,
+                t,
+                &placed.slots,
+                &act,
+                &weights,
+                out,
+                true,
+            )?;
             routings.push(routing);
         }
         Ok(routings)

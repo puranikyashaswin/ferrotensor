@@ -13,8 +13,8 @@ use super::{
     NgramPleWeights, Proj, Qwen4Error,
 };
 use ferrotensor_backend::{
-    moe_route, qwen4_rope_table, ComputeEngine, ExpertEncoding, ExpertSlots, MoeBlock,
-    Qwen4AttnArgs, Qwen4AttnShape, UnifiedTensor, WgpuContext,
+    moe_route, qwen4_rope_table, ComputeEngine, ExpertEncoding, ExpertSlots, ExpertStore, MoeBlock,
+    PlacedExperts, Qwen4AttnArgs, Qwen4AttnShape, UnifiedTensor, WgpuContext,
 };
 use ferrotensor_loader::q4pack::Q4Rows;
 use ferrotensor_loader::qwen4_config::{Qwen4Config, Qwen4LayerKind};
@@ -155,6 +155,7 @@ struct StepTally {
 
 /// The router of the next layer and its slot table, for the guess of the
 /// experts that layer will need.
+#[derive(Clone, Copy)]
 struct Guess<'a> {
     /// Router logits of the next layer on this layer's expert-block input.
     logits: &'a UnifiedTensor,
@@ -164,9 +165,10 @@ struct Guess<'a> {
     norm_topk_prob: bool,
 }
 
-/// Reads the experts of `loads` (slot, expert) of `layer` with the reader
-/// pool, all at once, and writes each to its slot as it lands. With a
-/// `guess`, the next layer's likely misses are queued behind them.
+/// Takes the experts of `loads` (slot, expert) of `layer` from the reader
+/// pool, where [`LayerStore::place`] has queued them, and writes each to its
+/// slot as it lands. With a `guess`, the next layer's likely misses are
+/// queued behind them first.
 fn fetch_experts(
     ctx: &WgpuContext,
     pool: &ReadAhead,
@@ -180,15 +182,12 @@ fn fetch_experts(
     let mut slot_of: HashMap<Key, usize> = HashMap::with_capacity(loads.len());
     for &(slot, expert) in loads {
         let key = (layer, expert);
-        // A read that is there already was queued by the guess of the layer
-        // before.
-        if !pool.issue(key) {
-            tally.prefetch_used += 1;
-        }
         remaining.push(key);
         slot_of.insert(key, slot);
     }
     if let Some(guess) = guess {
+        // The readback submits what the block has recorded for the experts
+        // that are in a slot, so the GPU runs them while the reads land.
         let logits =
             pollster::block_on(guess.logits.to_vec(ctx)).map_err(|e| Qwen4Error(e.to_string()))?;
         let routing = moe_route(&logits, guess.top_k, guess.norm_topk_prob).map_err(Qwen4Error)?;
@@ -197,6 +196,8 @@ fn fetch_experts(
                 tally.prefetch_issued += 1;
             }
         }
+    } else if !remaining.is_empty() {
+        ctx.flush();
     }
     while !remaining.is_empty() {
         let waited = Instant::now();
@@ -220,6 +221,85 @@ fn fetch_experts(
     // What the guess read for this layer and the layer did not take.
     pool.discard_layer(layer);
     Ok(())
+}
+
+/// The expert slots of one layer as the store of its MoE block: `place`
+/// starts the reads of the misses and `load` waits for them, so the block
+/// can put the shared expert and the experts in a slot on the GPU in between.
+struct LayerStore<'a> {
+    table: &'a mut SlotTable,
+    slots: &'a ExpertSlots,
+    source: &'a dyn Qwen4Source,
+    pool: Option<&'a ReadAhead>,
+    guess: Option<Guess<'a>>,
+    layer: usize,
+    tally: &'a mut StepTally,
+    /// Where the trace wants the picks of the token.
+    route: Option<&'a mut [u16]>,
+    /// The (slot, expert) pairs the last `place` found missing.
+    loads: Vec<(usize, u32)>,
+}
+
+impl ExpertStore for LayerStore<'_> {
+    fn place(&mut self, picks: &[u32]) -> Result<PlacedExperts, String> {
+        let (hits, misses) = (self.table.hits, self.table.misses);
+        let (slots, loads) = self.table.place(picks).map_err(|e| e.0)?;
+        self.tally.hits += u32::try_from(self.table.hits - hits).unwrap_or(u32::MAX);
+        self.tally.misses += u32::try_from(self.table.misses - misses).unwrap_or(u32::MAX);
+        if let Some(pool) = self.pool {
+            for &(_, expert) in &loads {
+                // A read that is there already was queued by the guess of
+                // the layer before.
+                if !pool.issue((self.layer, expert)) {
+                    self.tally.prefetch_used += 1;
+                }
+            }
+        }
+        if let Some(route) = self.route.as_deref_mut() {
+            for (id, &pick) in route.iter_mut().zip(picks) {
+                *id = u16::try_from(pick).unwrap_or(u16::MAX);
+            }
+        }
+        let loading = slots
+            .iter()
+            .map(|&slot| loads.iter().any(|&(load, _)| load == slot as usize))
+            .collect();
+        self.loads = loads;
+        Ok(PlacedExperts { slots, loading })
+    }
+
+    fn load(&mut self, ctx: &WgpuContext) -> Result<(), String> {
+        let loads = std::mem::take(&mut self.loads);
+        if let Some(pool) = self.pool {
+            return fetch_experts(
+                ctx, pool, self.slots, self.layer, &loads, self.guess, self.tally,
+            )
+            .map_err(|e| e.0);
+        }
+        if !loads.is_empty() {
+            // The GPU runs what the block has recorded during the reads.
+            ctx.flush();
+        }
+        for (slot, expert) in loads {
+            let cost = load_expert(
+                ctx,
+                self.source,
+                self.slots,
+                self.layer,
+                slot,
+                expert as usize,
+            )
+            .map_err(|e| e.0)?;
+            self.tally.reads += 1;
+            self.tally.bytes += cost.bytes;
+            self.tally.read_ns += cost.ns;
+            self.tally.read_max_ns = self
+                .tally
+                .read_max_ns
+                .max(u32::try_from(cost.ns).unwrap_or(u32::MAX));
+        }
+        Ok(())
+    }
 }
 
 /// The slot of each expert asked for, and the (slot, expert) pairs to load.
@@ -938,58 +1018,35 @@ impl Qwen4Model {
                     top_k: self.config.top_k,
                     norm_topk_prob: self.config.norm_topk_prob,
                 };
-                let table = &mut moe.table;
-                let slots = &moe.experts;
-                let source = &self.source;
-                let pool = self.read_ahead.as_ref();
-                let norm_topk_prob = self.config.norm_topk_prob;
-                let mut route = trace.map(|_| &mut self.route[l * top_k..(l + 1) * top_k]);
-                let tally = &mut tally;
+                let guess = match (&guess_logits, next) {
+                    (Some(logits), Some(next)) => Some(Guess {
+                        logits,
+                        table: &next.moe.table,
+                        layer: l + 1,
+                        top_k,
+                        norm_topk_prob: self.config.norm_topk_prob,
+                    }),
+                    _ => None,
+                };
+                let mut store = LayerStore {
+                    table: &mut moe.table,
+                    slots: &moe.experts,
+                    source: self.source.as_ref(),
+                    pool: self.read_ahead.as_ref(),
+                    guess,
+                    layer: l,
+                    tally: &mut tally,
+                    route: trace.map(|_| &mut self.route[l * top_k..(l + 1) * top_k]),
+                    loads: Vec::new(),
+                };
                 engine
-                    .moe_block_forward(ctx, &block, &mixed.block_input, &moe_out, &mut |picks| {
-                        let (hits, misses) = (table.hits, table.misses);
-                        let (placed, loads) = table.place(picks).map_err(|e| e.0)?;
-                        tally.hits += u32::try_from(table.hits - hits).unwrap_or(u32::MAX);
-                        tally.misses += u32::try_from(table.misses - misses).unwrap_or(u32::MAX);
-                        if let Some(pool) = pool {
-                            let guess = match (&guess_logits, next) {
-                                (Some(logits), Some(next)) => Some(Guess {
-                                    logits,
-                                    table: &next.moe.table,
-                                    layer: l + 1,
-                                    top_k,
-                                    norm_topk_prob,
-                                }),
-                                _ => None,
-                            };
-                            fetch_experts(ctx, pool, slots, l, &loads, guess, tally)
-                                .map_err(|e| e.0)?;
-                        } else {
-                            for (slot, expert) in loads {
-                                let cost = load_expert(
-                                    ctx,
-                                    source.as_ref(),
-                                    slots,
-                                    l,
-                                    slot,
-                                    expert as usize,
-                                )
-                                .map_err(|e| e.0)?;
-                                tally.reads += 1;
-                                tally.bytes += cost.bytes;
-                                tally.read_ns += cost.ns;
-                                tally.read_max_ns = tally
-                                    .read_max_ns
-                                    .max(u32::try_from(cost.ns).unwrap_or(u32::MAX));
-                            }
-                        }
-                        if let Some(route) = route.as_deref_mut() {
-                            for (id, &pick) in route.iter_mut().zip(picks) {
-                                *id = u16::try_from(pick).unwrap_or(u16::MAX);
-                            }
-                        }
-                        Ok(placed)
-                    })
+                    .moe_block_forward_streamed(
+                        ctx,
+                        &block,
+                        &mixed.block_input,
+                        &moe_out,
+                        &mut store,
+                    )
                     .map_err(Qwen4Error)?;
             }
             x = layer.mlp_hc.combine(ctx, engine, &x, &moe_out, &mixed)?;

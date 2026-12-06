@@ -18,7 +18,8 @@ mod gpu_lock;
 mod st;
 
 use ferrotensor_backend::{
-    moe_route, ComputeEngine, ExpertEncoding, ExpertSlots, MoeBlock, UnifiedTensor, WgpuContext,
+    moe_route, ComputeEngine, ExpertEncoding, ExpertSlots, ExpertStore, MoeBlock, PlacedExperts,
+    UnifiedTensor, WgpuContext,
 };
 use gpu_lock::GpuLock;
 use std::sync::OnceLock;
@@ -546,6 +547,215 @@ fn resolve_can_map_experts_to_other_slots() {
     }
     eprintln!("4 slots for 8 experts: {loads} loads, {compared} of {n} tokens compared, max error {worst:.3e}");
     assert!(worst < 3e-4 && compared > 0);
+}
+
+/// A store with fewer slots than experts: a miss takes the slots in turn and
+/// is written in `load`, after the block has recorded the shared expert and
+/// the experts that are in a slot.
+struct LateStore<'a> {
+    write: &'a dyn Fn(usize, u32),
+    held: Vec<u32>,
+    next: usize,
+    pending: Vec<(usize, u32)>,
+    /// Tokens with a late expert, and of those the ones that also had an
+    /// expert in a slot.
+    late_tokens: usize,
+    mixed_tokens: usize,
+}
+
+impl ExpertStore for LateStore<'_> {
+    fn place(&mut self, experts: &[u32]) -> Result<PlacedExperts, String> {
+        let n = self.held.len();
+        let mut placed = PlacedExperts::default();
+        for &ex in experts {
+            let hit = self.held.iter().position(|&h| h == ex);
+            let slot = hit.unwrap_or_else(|| {
+                // Never evict a slot the same token already uses.
+                while placed.slots.contains(&(self.next as u32)) {
+                    self.next = (self.next + 1) % n;
+                }
+                let s = self.next;
+                self.next = (self.next + 1) % n;
+                self.held[s] = ex;
+                self.pending.push((s, ex));
+                s
+            });
+            placed.slots.push(slot as u32);
+            placed.loading.push(hit.is_none());
+        }
+        // A hit on an expert that an earlier pick of this token evicted
+        // cannot happen: the picks of a token are distinct, and a miss never
+        // takes a slot the token uses.
+        if !self.pending.is_empty() {
+            self.late_tokens += 1;
+            if placed.loading.contains(&false) {
+                self.mixed_tokens += 1;
+            }
+        }
+        Ok(placed)
+    }
+
+    fn load(&mut self, ctx: &WgpuContext) -> Result<(), String> {
+        if !self.pending.is_empty() {
+            // As the model's store does: the GPU gets the recorded work
+            // before the wait for the reads.
+            ctx.flush();
+        }
+        for (slot, ex) in self.pending.drain(..) {
+            (self.write)(slot, ex);
+        }
+        Ok(())
+    }
+}
+
+#[test]
+#[ignore = "needs a GPU"]
+fn experts_that_load_late_give_the_bits_of_the_calls_in_the_old_order() {
+    let (_lock, g) = gpu();
+    // (hidden, inter, shared inter, experts, k, slots, Q4 group or 0 for
+    // f16): the tiny pack's shape in both encodings, and the 35B model's
+    // shape with its group.
+    for (hidden, inter, shared_inter, e, k, held, group) in [
+        (128, 16, 16, 8, 2, 4, 0),
+        (128, 16, 16, 8, 2, 4, 16),
+        (2048, 512, 512, 16, 8, 10, 64),
+    ] {
+        let raw = random_block(
+            61 + hidden as u64 + group as u64,
+            hidden,
+            inter,
+            shared_inter,
+            e,
+            k,
+        );
+        let encoding = if group == 0 {
+            ExpertEncoding::F16
+        } else {
+            ExpertEncoding::Q4 {
+                group: group as u32,
+            }
+        };
+        let make = |slots: usize, inter: usize| {
+            ExpertSlots::with_encoding(&g.ctx, slots, hidden, inter, encoding).unwrap()
+        };
+        // What each encoding stores of an expert, and for 4 bits the values
+        // the stored bytes decode to.
+        let entries: Vec<(Vec<u8>, Expert)> = if group == 0 {
+            Vec::new()
+        } else {
+            raw.experts
+                .iter()
+                .map(|x| q4_entry(x, hidden, inter, group))
+                .collect()
+        };
+        let write = |slots: &ExpertSlots, at: usize, ex: u32| {
+            if group == 0 {
+                load(g, slots, at, &raw.experts[ex as usize]);
+            } else {
+                slots
+                    .write_slot_bytes(&g.ctx, at, &entries[ex as usize].0)
+                    .unwrap();
+            }
+        };
+        let shared = make(1, shared_inter);
+        let shared_decoded = if group == 0 {
+            load(g, &shared, 0, &raw.shared);
+            None
+        } else {
+            let (bytes, decoded) = q4_entry(&raw.shared, hidden, shared_inter, group);
+            shared.write_slot_bytes(&g.ctx, 0, &bytes).unwrap();
+            Some(decoded)
+        };
+        let router = UnifiedTensor::new(&g.ctx, &raw.router, &[e, hidden]);
+        let shared_gate = UnifiedTensor::new(&g.ctx, &raw.shared_gate, &[hidden]);
+        let n = 12;
+        let x = Rng(77 + group as u64).vec(n * hidden, 1.0);
+        let xt = UnifiedTensor::new(&g.ctx, &x, &[n, hidden]);
+
+        // The block with `held` slots for `e` experts, misses written late.
+        let few = make(held, inter);
+        let out = UnifiedTensor::zeros(&g.ctx, &[n, hidden]);
+        let write_few = |at: usize, ex: u32| write(&few, at, ex);
+        let mut store = LateStore {
+            write: &write_few,
+            held: vec![u32::MAX; held],
+            next: 0,
+            pending: Vec::new(),
+            late_tokens: 0,
+            mixed_tokens: 0,
+        };
+        let block = MoeBlock {
+            router: &router,
+            experts: &few,
+            shared: &shared,
+            shared_gate: &shared_gate,
+            top_k: k,
+            norm_topk_prob: true,
+        };
+        let picks = g
+            .engine
+            .moe_block_forward_streamed(&g.ctx, &block, &xt, &out, &mut store)
+            .unwrap();
+        let got = read(g, &out);
+
+        // The same picks through the two public calls in the order the block
+        // had before the split, every expert in its own slot from the start.
+        let all = make(e, inter);
+        for ex in 0..e {
+            write(&all, ex, ex as u32);
+        }
+        let old = UnifiedTensor::zeros(&g.ctx, &[n, hidden]);
+        for (t, routing) in picks.iter().enumerate() {
+            let wt = UnifiedTensor::new(&g.ctx, &routing.weights, &[k]);
+            g.engine
+                .moe_experts(&g.ctx, &all, &xt, t, &routing.experts, &wt, &old, false)
+                .unwrap();
+            g.engine
+                .moe_shared_expert(&g.ctx, &shared, &shared_gate, &xt, t, &old)
+                .unwrap();
+        }
+        let want = read(g, &old);
+        let differ = got
+            .iter()
+            .zip(&want)
+            .filter(|(a, b)| a.to_bits() != b.to_bits())
+            .count();
+        eprintln!(
+            "late experts H={hidden} I={inter} g={group}: {} of {n} tokens waited for an expert, {} of them with one in a slot, {differ} of {} values differ",
+            store.late_tokens,
+            store.mixed_tokens,
+            got.len()
+        );
+        assert_eq!(differ, 0, "H={hidden} g={group}");
+        assert!(store.late_tokens > 1 && store.mixed_tokens > 0);
+
+        // And against the host: the f16 block as the other block tests, the
+        // 4-bit block on the values its bytes decode to.
+        let reference = match shared_decoded {
+            None => raw,
+            Some(shared) => BlockRef {
+                experts: entries.into_iter().map(|(_, decoded)| decoded).collect(),
+                shared,
+                ..raw
+            },
+        };
+        let (mut worst, mut compared) = (0.0f64, 0);
+        for t in 0..n {
+            let (y, want_picks, gap) = reference.forward(&x[t * hidden..(t + 1) * hidden], false);
+            if picks[t].experts != want_picks {
+                assert!(gap < 1e-4);
+                continue;
+            }
+            compared += 1;
+            worst = worst.max(max_err(&got[t * hidden..(t + 1) * hidden], &y));
+        }
+        eprintln!("  {compared} of {n} tokens against the host, max error {worst:.3e}");
+        assert!(compared > 0);
+        assert!(
+            worst < 3e-4 * (hidden as f64 / 128.0),
+            "H={hidden} g={group}: {worst}"
+        );
+    }
 }
 
 #[test]
