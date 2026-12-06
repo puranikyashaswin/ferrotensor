@@ -14,7 +14,7 @@ use ferrotensor_loader::qwen4_config::Qwen4Config;
 use ferrotensor_loader::Tokenizer;
 use ferrotensor_trainer::gguf::is_qwen4_model;
 use std::fs::File;
-use std::io::{BufWriter, Read, Seek, SeekFrom, Write};
+use std::io::{BufRead as _, BufWriter, IsTerminal as _, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -643,6 +643,137 @@ impl Taps {
     }
 }
 
+/// The flags of `generate` and `chat` that size and feed a Qwen4 run.
+#[derive(clap::Args, Debug, Clone)]
+pub(crate) struct Qwen4RunArgs {
+    /// Qwen4 mixture-of-experts models only: routed experts kept on the GPU
+    /// per layer. Without it the memory the machine has free decides, and a
+    /// machine that is short of it refuses the run (exit code 2).
+    #[arg(long, value_name = "N")]
+    pub(crate) expert_slots: Option<usize>,
+    /// Qwen4 mixture-of-experts models from a 4-bit pack only: how the
+    /// experts that miss a slot are read. `off` reads them one at a time;
+    /// `layer` reads all misses of a layer at once on reader threads, around
+    /// the page cache on macOS; `predict` also guesses the next layer's
+    /// experts from this layer's input and reads them while this layer
+    /// computes. Routing stays exact in all three.
+    #[arg(long, value_enum, default_value = "off", value_name = "MODE")]
+    pub(crate) read_ahead: crate::ReadAheadArg,
+    /// Reader threads of --read-ahead layer and predict (4 gave the most
+    /// SSD throughput on an M2 Air; 8 added latency).
+    #[arg(long, default_value_t = 4, value_name = "N")]
+    pub(crate) read_threads: usize,
+    /// Qwen4 mixture-of-experts models only: hold the low-rank matrices of
+    /// the hyper-connections (f16 in the pack, 655 MiB on the GPU) as 4 bits,
+    /// quantized at load. Saves about 490 MiB of GPU memory; the logits move
+    /// slightly.
+    #[arg(long)]
+    pub(crate) hyper_q4: bool,
+}
+
+/// What `build_run` hands back: the device, the built model and the pieces
+/// that watch it.
+struct Run {
+    ctx: Arc<WgpuContext>,
+    engine: ComputeEngine,
+    model: Qwen4Model,
+    /// Present when the memory of the machine, not `--expert-slots`, sized the pool.
+    governor: Option<Governor>,
+    trace: Arc<Trace>,
+    /// Bytes of one expert in a 4-bit pack; 0 for a checkpoint directory.
+    entry_bytes: u64,
+}
+
+/// Sizes the expert pool, opens the device and the trace, and builds the
+/// model for a sequence of up to `positions` tokens; `generate` and `chat`
+/// both start here.
+async fn build_run(
+    input: &Qwen4Input,
+    config: &Qwen4Config,
+    positions: usize,
+    flags: &Qwen4RunArgs,
+    f16_weights: bool,
+    trace_file: Option<&Path>,
+) -> Result<Run> {
+    let Sizing {
+        slots: expert_slots,
+        governor,
+    } = choose_slots(flags.expert_slots, input, config, positions)?;
+    let ctx = Arc::new(
+        WgpuContext::try_new_with_timing(
+            ferrotensor_backend::wgpu::PowerPreference::HighPerformance,
+            false,
+            crate::profile_report::kernel_timing(trace_file.is_some()),
+        )
+        .await?,
+    );
+    let engine = ComputeEngine::new(&ctx);
+    eprintln!("device: {}", ctx.adapter_info());
+    let source: Arc<dyn Qwen4Source> = match input {
+        Qwen4Input::Dir(dir) => Arc::new(DirSource::open(dir)?),
+        Qwen4Input::Pack(path) => Arc::new(PackSource::open(path)?),
+    };
+    let options = Qwen4Options {
+        f16_weights,
+        positions,
+        expert_slots,
+        q4_experts: true,
+        read_ahead: match flags.read_ahead {
+            crate::ReadAheadArg::Off => ReadAheadMode::Off,
+            crate::ReadAheadArg::Layer => ReadAheadMode::Layer,
+            crate::ReadAheadArg::Predict => ReadAheadMode::Predict,
+        },
+        read_threads: flags.read_threads,
+        q4_hyper: flags.hyper_q4,
+    };
+    let layout = Layout::new(config.layers, config.top_k, config.experts);
+    let header = trace_header(
+        input,
+        config,
+        &options,
+        &layout,
+        &ctx.adapter_info(),
+        trace_file.is_some(),
+    )?;
+    let sink: Box<dyn Write + Send> = match trace_file {
+        Some(path) => {
+            Box::new(BufWriter::new(File::create(path).map_err(|e| {
+                unmet(format!("cannot create {}: {e}", path.display()))
+            })?))
+        }
+        None => Box::new(std::io::sink()),
+    };
+    let trace = Arc::new(Trace::start(
+        TraceConfig {
+            header_json: header,
+            layout,
+            ring_records: 4096,
+            sample_every: Duration::from_secs(1),
+        },
+        sink,
+        system_sampler(),
+    )?);
+    let entry_bytes = source.raw_experts().map_or(0, |raw| raw.entry_bytes as u64);
+    if options.read_ahead != ReadAheadMode::Off && entry_bytes == 0 {
+        return Err(unmet(
+            "--read-ahead needs a 4-bit pack: this model holds its experts in safetensors",
+        ));
+    }
+    if options.read_threads == 0 {
+        return Err(unmet("--read-threads must be at least 1"));
+    }
+    let mut model = Qwen4Model::build(&ctx, config.clone(), source, options)?;
+    model.set_trace(Some(trace.clone()));
+    Ok(Run {
+        ctx,
+        engine,
+        model,
+        governor,
+        trace,
+        entry_bytes,
+    })
+}
+
 /// Runs `generate` for a Qwen4 model.
 pub async fn generate(args: GenerateArgs, input: Qwen4Input) -> Result<()> {
     if !args.raw {
@@ -668,85 +799,30 @@ pub async fn generate(args: GenerateArgs, input: Qwen4Input) -> Result<()> {
         )));
     }
     let positions = prompt.len() + max_new;
-    let Sizing {
-        slots: expert_slots,
-        mut governor,
-    } = choose_slots(args.expert_slots, &input, &config, positions)?;
     let mut sampler = args.sampling.sampler()?;
-
-    let ctx = Arc::new(
-        WgpuContext::try_new_with_timing(
-            ferrotensor_backend::wgpu::PowerPreference::HighPerformance,
-            false,
-            crate::profile_report::kernel_timing(args.trace.is_some()),
-        )
-        .await?,
-    );
-    let engine = ComputeEngine::new(&ctx);
-    eprintln!("device: {}", ctx.adapter_info());
-    let source: Arc<dyn Qwen4Source> = match &input {
-        Qwen4Input::Dir(dir) => Arc::new(DirSource::open(dir)?),
-        Qwen4Input::Pack(path) => Arc::new(PackSource::open(path)?),
-    };
-    let experts = config.experts;
-    let eos = config.eos;
-    let options = Qwen4Options {
-        f16_weights: !args.model.f32_weights,
-        positions,
-        expert_slots,
-        q4_experts: true,
-        read_ahead: match args.read_ahead {
-            crate::ReadAheadArg::Off => ReadAheadMode::Off,
-            crate::ReadAheadArg::Layer => ReadAheadMode::Layer,
-            crate::ReadAheadArg::Predict => ReadAheadMode::Predict,
-        },
-        read_threads: args.read_threads,
-        q4_hyper: args.hyper_q4,
-    };
-    let layout = Layout::new(config.layers, config.top_k, config.experts);
-    let header = trace_header(
-        &input,
-        &config,
-        &options,
-        &layout,
-        &ctx.adapter_info(),
-        args.trace.is_some(),
-    )?;
-    let sink: Box<dyn Write + Send> = match &args.trace {
-        Some(path) => {
-            Box::new(BufWriter::new(File::create(path).map_err(|e| {
-                unmet(format!("cannot create {}: {e}", path.display()))
-            })?))
-        }
-        None => Box::new(std::io::sink()),
-    };
-    let trace = Arc::new(Trace::start(
-        TraceConfig {
-            header_json: header,
-            layout,
-            ring_records: 4096,
-            sample_every: Duration::from_secs(1),
-        },
-        sink,
-        system_sampler(),
-    )?);
     let dump_layers = args.dump_layers.clone();
     let dump_config = dump_layers
         .as_deref()
         .map(|dir| LayerDump::create(dir, config.layers))
         .transpose()?;
     let (layers, streams, hidden) = (config.layers, config.hc_streams, config.hidden);
-    let entry_bytes = source.raw_experts().map_or(0, |raw| raw.entry_bytes as u64);
-    if options.read_ahead != ReadAheadMode::Off && entry_bytes == 0 {
-        return Err(unmet(
-            "--read-ahead needs a 4-bit pack: this model holds its experts in safetensors",
-        ));
-    }
-    if options.read_threads == 0 {
-        return Err(unmet("--read-threads must be at least 1"));
-    }
-    let mut model = Qwen4Model::build(&ctx, config, source, options)?;
-    model.set_trace(Some(trace.clone()));
+    let (experts, eos) = (config.experts, config.eos);
+    let Run {
+        ctx,
+        engine,
+        mut model,
+        mut governor,
+        trace,
+        entry_bytes,
+    } = build_run(
+        &input,
+        &config,
+        positions,
+        &args.qwen4,
+        !args.model.f32_weights,
+        args.trace.as_deref(),
+    )
+    .await?;
     let mut taps = Taps {
         trace: args.trace.is_some().then(|| trace.clone()),
         dump: dump_config,
@@ -756,7 +832,7 @@ pub async fn generate(args: GenerateArgs, input: Qwen4Input) -> Result<()> {
 
     let mtp = args.speculate.mtp();
     if mtp {
-        model.enable_mtp(&ctx, MTP_SLOTS, args.hyper_q4)?;
+        model.enable_mtp(&ctx, MTP_SLOTS, args.qwen4.hyper_q4)?;
     }
     let mut report = MtpReport::default();
     let start = Instant::now();
@@ -875,6 +951,216 @@ pub async fn generate(args: GenerateArgs, input: Qwen4Input) -> Result<()> {
     Ok(())
 }
 
+/// Tokens the end of a reply adds to the state: `<|im_end|>` and the newline
+/// after it.
+const CLOSING_TOKENS: usize = 2;
+
+/// The ids a ChatML turn needs that are not part of the text of a message.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ChatIds {
+    im_end: u32,
+    newline: u32,
+}
+
+/// The id of `text` when the tokenizer encodes it to one token.
+fn single_token(tokenizer: &Tokenizer, text: &str) -> Result<u32> {
+    let ids = tokenizer.encode_continuation(text)?;
+    match ids[..] {
+        [id] => Ok(id),
+        _ => Err(unmet(format!(
+            "the tokenizer encodes {text:?} to {} tokens, not one: chat cannot step the turns of a conversation without it",
+            ids.len()
+        ))),
+    }
+}
+
+/// Checks that the four marker tokens of a chat turn each encode to one id,
+/// and returns the two ids the loop steps by hand.
+fn chat_ids(tokenizer: &Tokenizer) -> Result<ChatIds> {
+    for marker in ["<|im_start|>", "<|im_end|>", "<think>", "</think>"] {
+        single_token(tokenizer, marker)?;
+    }
+    Ok(ChatIds {
+        im_end: single_token(tokenizer, "<|im_end|>")?,
+        newline: single_token(tokenizer, "\n")?,
+    })
+}
+
+/// The system block that opens a conversation: the template of the model
+/// with `reasoning_effort="off"`, plus `system` when it is given.
+fn system_block(system: Option<&str>) -> String {
+    let mut text = String::from("<|im_start|>system\nReasoning effort is set to off.");
+    if let Some(system) = system.map(str::trim).filter(|s| !s.is_empty()) {
+        text.push_str("\n\n");
+        text.push_str(system);
+    }
+    text.push_str("<|im_end|>\n");
+    text
+}
+
+/// One user message and the start of the reply, with the empty think block
+/// the template adds when reasoning is off.
+fn user_turn(message: &str) -> String {
+    format!("<|im_start|>user\n{message}<|im_end|>\n<|im_start|>assistant\n<think></think>")
+}
+
+/// Runs `chat` for a Qwen4 model: the conversation stays in the model (the
+/// DeltaNet states and the KV cache), so each turn runs only its new tokens.
+pub async fn chat(args: crate::chat::ChatArgs, input: Qwen4Input) -> Result<()> {
+    if args.lora.is_some() {
+        return Err(unmet("--lora is not supported for qwen4_moe models"));
+    }
+    if args.speculate.is_set() {
+        return Err(unmet(
+            "--speculate is not supported by chat for qwen4_moe models",
+        ));
+    }
+    if args.rerun_conversation {
+        return Err(unmet(
+            "--rerun-conversation is not supported for qwen4_moe models",
+        ));
+    }
+    let config = load_config(&input)?;
+    let tokenizer = load_tokenizer(&input)?;
+    let ids = chat_ids(&tokenizer)?;
+    let eos = config.eos;
+    // The whole conversation shares one sequence of at most this many
+    // tokens, the most the model holds without its sparse indexer. Its KV
+    // cache is small: only the full-attention layers keep one (2 KV heads of
+    // 256 values per position, 40 MiB at this length), so the cap costs little.
+    let positions = Qwen4Config::QSA_BUDGET_TOKENS;
+    let max_new = args.sampling.max_new_tokens;
+    let mut sampler = args.sampling.sampler()?;
+    let Run {
+        ctx,
+        engine,
+        mut model,
+        mut governor,
+        trace,
+        ..
+    } = build_run(
+        &input,
+        &config,
+        positions,
+        &args.qwen4,
+        !args.model.f32_weights,
+        None,
+    )
+    .await?;
+    if std::io::stdin().is_terminal() {
+        eprintln!("/reset clears the conversation, /exit ends it");
+    }
+    let mut fresh = true;
+    let mut decode_steps = 0usize;
+    let mut lines = std::io::stdin().lock().lines();
+    loop {
+        if !args.json {
+            eprint!("> ");
+        }
+        let Some(line) = lines.next().transpose()? else {
+            break;
+        };
+        let message = line.trim();
+        match message {
+            "" => continue,
+            "/exit" | "/quit" => break,
+            "/reset" => {
+                model.reset(&ctx);
+                fresh = true;
+                continue;
+            }
+            _ => {}
+        }
+        let mut text = if fresh {
+            system_block(args.system.as_deref())
+        } else {
+            String::new()
+        };
+        text.push_str(&user_turn(message));
+        let turn = tokenizer.encode_continuation(&text)?;
+        let cached = model.position();
+        // The reply needs room for one token, and the end of the turn for two.
+        if cached + turn.len() + 1 + CLOSING_TOKENS > positions {
+            return Err(unmet(format!(
+                "the conversation is {cached} tokens and this message adds {}: it would pass the {positions} tokens a qwen4_moe sequence may hold; start again or send /reset",
+                turn.len()
+            )));
+        }
+        fresh = false;
+        let prefill_start = Instant::now();
+        let mut logits = Vec::new();
+        for &token in &turn {
+            logits = model.step(&ctx, &engine, token)?;
+        }
+        let prefill = prefill_start.elapsed();
+        let prompt_tokens = model.position();
+        // Room left for the reply once the end of the turn is reserved.
+        let room = positions - prompt_tokens - CLOSING_TOKENS;
+        let limit = max_new.min(room);
+        let decode_start = Instant::now();
+        let mut reply_ids = Vec::new();
+        let mut reply = String::new();
+        let mut steps = 0usize;
+        while reply_ids.len() < limit {
+            let next = sampler.sample(&logits);
+            if next == ids.im_end || next == eos {
+                break;
+            }
+            reply_ids.push(next);
+            let piece = tokenizer.decode(&reply_ids)?;
+            if let Some(delta) = piece.strip_prefix(reply.as_str()) {
+                crate::stream_text(delta, args.json);
+            }
+            reply = piece;
+            // Every token is stepped, the last one too, so that the state
+            // holds the whole reply when the turn ends.
+            logits = model.step(&ctx, &engine, next)?;
+            steps += 1;
+            decode_steps += 1;
+            if decode_steps.is_multiple_of(GOVERN_EVERY) {
+                if let Some(governor) = governor.as_mut() {
+                    if let Some(probe) = admission::probe(discrete_gpu_budget()) {
+                        govern(&ctx, &mut model, governor, &probe)?;
+                    }
+                }
+            }
+        }
+        let decode = decode_start.elapsed();
+        crate::stream_text("\n", args.json);
+        // The template ends a reply with `<|im_end|>` and a newline whether
+        // the model stopped by itself or ran out of tokens.
+        for token in [ids.im_end, ids.newline] {
+            model.step(&ctx, &engine, token)?;
+        }
+        if reply_ids.len() == limit && limit < max_new {
+            eprintln!("the reply was cut at the {positions} tokens a qwen4_moe sequence may hold");
+        }
+        let tokens_per_second = (steps > 0).then(|| steps as f32 / decode.as_secs_f32().max(1e-6));
+        eprintln!(
+            "{} tokens, {} tok/s, prefill {:.2} s",
+            reply_ids.len(),
+            tokens_per_second.map_or_else(|| "n/a".to_owned(), |t| format!("{t:.2}")),
+            prefill.as_secs_f32()
+        );
+        if args.json {
+            let line = serde_json::json!({
+                "reply": reply,
+                "prompt_tokens": prompt_tokens,
+                "cached_tokens": cached,
+                "new_tokens": reply_ids.len(),
+                "tokens_per_second": tokens_per_second,
+                "prefill_seconds": prefill.as_secs_f32(),
+            });
+            println!("{line}");
+        }
+    }
+    model.set_trace(None);
+    trace
+        .finish()
+        .map_err(|e| unmet(format!("cannot finish the trace: {e}")))?;
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     #![allow(clippy::expect_used, clippy::unwrap_used)]
@@ -981,5 +1267,115 @@ mod tests {
         assert_eq!(seen, vec![(11, 6), (19, 3)]);
         assert_eq!(model.expert_slots(), 3);
         assert!(worst <= 1e-6, "{worst:e}");
+    }
+
+    /// A byte-level BPE `tokenizer.json` that holds the newline and the
+    /// special tokens of a Qwen4 chat at their ids in the real vocabulary.
+    fn chat_tokenizer_json() -> String {
+        let special = |id: u32, content: &str| {
+            serde_json::json!({
+                "id": id, "content": content, "single_word": false, "lstrip": false,
+                "rstrip": false, "normalized": false, "special": true
+            })
+        };
+        let byte_level = serde_json::json!({
+            "type": "ByteLevel", "add_prefix_space": false, "trim_offsets": false,
+            "use_regex": false
+        });
+        serde_json::json!({
+            "version": "1.0",
+            "truncation": null,
+            "padding": null,
+            "added_tokens": [
+                special(248044, "<|endoftext|>"),
+                special(248045, "<|im_start|>"),
+                special(248046, "<|im_end|>"),
+                special(248068, "<think>"),
+                special(248069, "</think>")
+            ],
+            "normalizer": null,
+            "pre_tokenizer": byte_level,
+            "post_processor": byte_level,
+            "decoder": byte_level,
+            "model": {
+                "type": "BPE", "dropout": null, "unk_token": null,
+                "continuing_subword_prefix": "", "end_of_word_suffix": "",
+                "fuse_unk": false, "byte_fallback": false, "ignore_merges": false,
+                "vocab": { "\u{010A}": 198, "a": 64 }, "merges": []
+            }
+        })
+        .to_string()
+    }
+
+    #[test]
+    fn the_marker_tokens_of_a_chat_turn_encode_to_one_id_each() {
+        let json = chat_tokenizer_json();
+        let tokenizer =
+            Tokenizer::from_json_text(Path::new("chat.json"), &json, None).expect("tokenizer");
+        let ids = chat_ids(&tokenizer).expect("ids");
+        // The Hugging Face reader numbers added tokens after the vocabulary
+        // here; the real ids are checked against the real file below.
+        let one = |text: &str| single_token(&tokenizer, text).expect("one id");
+        assert_eq!(ids.im_end, one("<|im_end|>"));
+        assert_eq!(ids.newline, 198);
+        let (start, end) = (one("<|im_start|>"), ids.im_end);
+        let (open, close) = (one("<think>"), one("</think>"));
+        // A first turn is the system block, the user turn and the empty think
+        // block, with the markers as single ids.
+        let text = format!("{}{}", system_block(None), user_turn("a"));
+        let encoded = tokenizer.encode_continuation(&text).expect("encode");
+        let markers: Vec<u32> = encoded
+            .iter()
+            .copied()
+            .filter(|i| [start, end, open, close].contains(i))
+            .collect();
+        assert_eq!(markers, [start, end, start, end, start, open, close]);
+        assert_eq!(encoded.last(), Some(&close));
+    }
+
+    #[test]
+    fn a_tokenizer_that_splits_a_marker_is_refused() {
+        let json = chat_tokenizer_json().replace("<think>", "<thinks>");
+        let tokenizer =
+            Tokenizer::from_json_text(Path::new("chat.json"), &json, None).expect("tokenizer");
+        let err = chat_ids(&tokenizer).expect_err("a split marker");
+        assert!(err.to_string().contains("<think>"), "{err}");
+    }
+
+    /// The real tokenizer of a pack, when `QWEN4_TOKENIZER_JSON` names it.
+    #[test]
+    fn the_real_tokenizer_gives_the_ids_of_the_chat_template() {
+        let Some(path) = std::env::var_os("QWEN4_TOKENIZER_JSON").map(PathBuf::from) else {
+            return;
+        };
+        let json = read_text(&path).expect("read");
+        let tokenizer = Tokenizer::from_json_text(&path, &json, None).expect("tokenizer");
+        let ids = chat_ids(&tokenizer).expect("ids");
+        assert_eq!(ids.im_end, 248046);
+        for (marker, id) in [
+            ("<|im_start|>", 248045),
+            ("<think>", 248068),
+            ("</think>", 248069),
+        ] {
+            assert_eq!(single_token(&tokenizer, marker).expect("one id"), id);
+        }
+        eprintln!("newline id {}", ids.newline);
+    }
+
+    #[test]
+    fn the_system_block_follows_the_template_with_reasoning_off() {
+        assert_eq!(
+            system_block(None),
+            "<|im_start|>system\nReasoning effort is set to off.<|im_end|>\n"
+        );
+        assert_eq!(
+            system_block(Some(" Be brief. ")),
+            "<|im_start|>system\nReasoning effort is set to off.\n\nBe brief.<|im_end|>\n"
+        );
+        assert_eq!(system_block(Some("  ")), system_block(None));
+        assert_eq!(
+            user_turn("hi"),
+            "<|im_start|>user\nhi<|im_end|>\n<|im_start|>assistant\n<think></think>"
+        );
     }
 }

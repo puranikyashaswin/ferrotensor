@@ -50,6 +50,11 @@ impl SpeculateArgs {
         }
     }
 
+    /// Whether any `--speculate` drafter is set.
+    pub(crate) fn is_set(&self) -> bool {
+        self.speculate.is_some()
+    }
+
     /// Whether `--speculate mtp` is set.
     pub(crate) fn mtp(&self) -> bool {
         self.speculate == Some(Speculate::Mtp)
