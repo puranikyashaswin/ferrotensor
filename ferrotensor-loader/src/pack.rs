@@ -33,7 +33,8 @@ pub const MAX_INDEX_BYTES: u64 = 16 * 1024 * 1024;
 /// A reader refuses an index with more entries than this.
 pub const MAX_ENTRIES: usize = 100_000;
 /// Layout codes of the entries a reader of version 1 understands (the q4 and
-/// expert layouts of a Qwen4 pack are in [`crate::q4pack`]).
+/// expert layouts of a Qwen4 pack are in [`crate::q4pack`], the 8-bit layout
+/// of its sidecar in [`crate::q8side`]).
 pub const KNOWN_LAYOUTS: [&str; 5] = ["f32", "f16_nk", "f16_nk+rows_llama_pairs", "f16_kn", "raw"];
 
 /// One tensor or blob of a FerroPack file, as the index lists it.
@@ -368,7 +369,8 @@ pub fn read_pack_index(bytes: &[u8]) -> std::result::Result<PackIndex, PackError
     let mut skipped = 0;
     for entry in parsed.entries {
         let known = (KNOWN_LAYOUTS.contains(&entry.layout.as_str())
-            || crate::q4pack::is_q4_pack_layout(&entry.layout))
+            || crate::q4pack::is_q4_pack_layout(&entry.layout)
+            || entry.layout == crate::q8side::LAYOUT)
             && matches!(entry.store.as_str(), "gguf" | "tail");
         if !known {
             if entry.required {

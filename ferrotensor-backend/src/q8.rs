@@ -74,6 +74,13 @@ pub enum Q8Error {
         /// Number of dimensions of the shape.
         rank: usize,
     },
+    /// Packed words handed in for a shape they do not fit.
+    WrongWords {
+        /// Number of words given.
+        got: usize,
+        /// Number of words the shape takes ([`packed_words`]).
+        want: usize,
+    },
 }
 
 impl fmt::Display for Q8Error {
@@ -91,6 +98,10 @@ impl fmt::Display for Q8Error {
             Self::NotMatrix { rank } => write!(
                 f,
                 "cannot quantise to 8 bits: expected a 2-D shape, got {rank} dimensions"
+            ),
+            Self::WrongWords { got, want } => write!(
+                f,
+                "8-bit weight has {got} packed words, its shape takes {want}"
             ),
         }
     }

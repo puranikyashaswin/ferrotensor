@@ -46,6 +46,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::io::{Seek, Write};
 use std::path::{Path, PathBuf};
 
+mod q8side;
+pub use q8side::{pack_qwen4_q8_sidecar, Q8SidecarReport};
+
 /// Values decoded and quantized at a time: 64 MiB as f32.
 const CHUNK_ELEMENTS: usize = 1 << 24;
 
@@ -719,6 +722,95 @@ fn build_index(items: &mut [Item], first: u64) -> Result<Vec<u8>> {
     Ok(serde_json::to_vec(&IndexFile { entries })?)
 }
 
+/// The bytes around the items of a pack file, with every offset settled.
+struct Frame {
+    /// The GGUF header, which holds no tensor.
+    header: Vec<u8>,
+    /// The header of the tail, which the index follows.
+    tail_header: Vec<u8>,
+    /// The index as JSON.
+    index: Vec<u8>,
+    /// Where the tail starts.
+    tail_offset: u64,
+    /// Where the last item ends, which is the length of the file.
+    file_end: u64,
+}
+
+/// Sets the offsets of `items` and builds the GGUF header, the tail header
+/// and the index that go in front of them.
+fn frame(items: &mut [Item]) -> Result<Frame> {
+    let metadata_len = |tail_offset: u64, tail_size: u64| -> Vec<(String, MetaValue)> {
+        vec![
+            (
+                "general.architecture".into(),
+                MetaValue::Str("qwen4_moe".into()),
+            ),
+            (
+                "general.alignment".into(),
+                MetaValue::U32(PACK_ALIGNMENT as u32),
+            ),
+            ("ferrotensor.format".into(), MetaValue::Str(FORMAT.into())),
+            ("ferrotensor.version".into(), MetaValue::U32(VERSION)),
+            ("ferrotensor.min_reader".into(), MetaValue::U32(VERSION)),
+            (
+                "ferrotensor.tail.offset".into(),
+                MetaValue::U64(tail_offset),
+            ),
+            ("ferrotensor.tail.size".into(), MetaValue::U64(tail_size)),
+        ]
+    };
+    let no_tensors: [GgufTensor<'_>; 0] = [];
+    let header_len = gguf_header(&metadata_len(0, 0), &no_tensors, PACK_ALIGNMENT).len();
+    // No tensor in the GGUF part: the tail starts where its data would.
+    let tail_offset = header_len as u64;
+
+    // The index holds the offsets of the entries and the entries start after
+    // the index, so the two settle together: the start only moves up, and
+    // stops when the index fits before it.
+    let align = PACK_ALIGNMENT as u64;
+    let mut first = tail_offset + align;
+    let index = loop {
+        let index = build_index(items, first)?;
+        let after =
+            (tail_offset + TAIL_HEADER_LEN as u64 + index.len() as u64).next_multiple_of(align);
+        if after == first {
+            break index;
+        }
+        first = after;
+    };
+    if index.len() as u64 > MAX_INDEX_BYTES || items.len() > MAX_ENTRIES {
+        return Err("the index is too big for a FerroPack file".into());
+    }
+    let file_end = items
+        .last()
+        .map_or(first, |item| item.entry.offset + item.entry.bytes);
+    let header = gguf_header(
+        &metadata_len(tail_offset, file_end - tail_offset),
+        &no_tensors,
+        PACK_ALIGNMENT,
+    );
+    if header.len() != header_len {
+        return Err("internal error: the header length changed when the offsets were set".into());
+    }
+    let mut tail_header = Vec::with_capacity(TAIL_HEADER_LEN);
+    tail_header.extend(TAIL_MAGIC);
+    tail_header.extend(TAIL_VERSION.to_le_bytes());
+    tail_header.extend(0u32.to_le_bytes());
+    tail_header.extend(HASH_ALG_NONE.to_le_bytes());
+    tail_header.extend((TAIL_HEADER_LEN as u64).to_le_bytes());
+    tail_header.extend((index.len() as u64).to_le_bytes());
+    tail_header.extend(tail_offset.to_le_bytes());
+    tail_header.extend(0u64.to_le_bytes());
+    tail_header.resize(TAIL_HEADER_LEN, 0);
+    Ok(Frame {
+        header,
+        tail_header,
+        index,
+        tail_offset,
+        file_end,
+    })
+}
+
 /// Writes the Qwen4 model in `model_dir` to the new FerroPack file `out` as
 /// 4-bit weights.
 ///
@@ -867,69 +959,13 @@ fn pack_with(
         });
     }
 
-    let metadata_len = |tail_offset: u64, tail_size: u64| -> Vec<(String, MetaValue)> {
-        vec![
-            (
-                "general.architecture".into(),
-                MetaValue::Str("qwen4_moe".into()),
-            ),
-            (
-                "general.alignment".into(),
-                MetaValue::U32(PACK_ALIGNMENT as u32),
-            ),
-            ("ferrotensor.format".into(), MetaValue::Str(FORMAT.into())),
-            ("ferrotensor.version".into(), MetaValue::U32(VERSION)),
-            ("ferrotensor.min_reader".into(), MetaValue::U32(VERSION)),
-            (
-                "ferrotensor.tail.offset".into(),
-                MetaValue::U64(tail_offset),
-            ),
-            ("ferrotensor.tail.size".into(), MetaValue::U64(tail_size)),
-        ]
-    };
-    let no_tensors: [GgufTensor<'_>; 0] = [];
-    let header_len = gguf_header(&metadata_len(0, 0), &no_tensors, PACK_ALIGNMENT).len();
-    // No tensor in the GGUF part: the tail starts where its data would.
-    let tail_offset = header_len as u64;
-
-    // The index holds the offsets of the entries and the entries start after
-    // the index, so the two settle together: the start only moves up, and
-    // stops when the index fits before it.
-    let align = PACK_ALIGNMENT as u64;
-    let mut first = tail_offset + align;
-    let index = loop {
-        let index = build_index(&mut items, first)?;
-        let after =
-            (tail_offset + TAIL_HEADER_LEN as u64 + index.len() as u64).next_multiple_of(align);
-        if after == first {
-            break index;
-        }
-        first = after;
-    };
-    if index.len() as u64 > MAX_INDEX_BYTES || items.len() > MAX_ENTRIES {
-        return Err("the index is too big for a FerroPack file".into());
-    }
-    let file_end = items
-        .last()
-        .map_or(first, |item| item.entry.offset + item.entry.bytes);
-    let header = gguf_header(
-        &metadata_len(tail_offset, file_end - tail_offset),
-        &no_tensors,
-        PACK_ALIGNMENT,
-    );
-    if header.len() != header_len {
-        return Err("internal error: the header length changed when the offsets were set".into());
-    }
-    let mut tail_header = Vec::with_capacity(TAIL_HEADER_LEN);
-    tail_header.extend(TAIL_MAGIC);
-    tail_header.extend(TAIL_VERSION.to_le_bytes());
-    tail_header.extend(0u32.to_le_bytes());
-    tail_header.extend(HASH_ALG_NONE.to_le_bytes());
-    tail_header.extend((TAIL_HEADER_LEN as u64).to_le_bytes());
-    tail_header.extend((index.len() as u64).to_le_bytes());
-    tail_header.extend(tail_offset.to_le_bytes());
-    tail_header.extend(0u64.to_le_bytes());
-    tail_header.resize(TAIL_HEADER_LEN, 0);
+    let Frame {
+        header,
+        tail_header,
+        index,
+        tail_offset,
+        file_end,
+    } = frame(&mut items)?;
 
     let mut failure: Option<Box<dyn std::error::Error>> = None;
     let written = write_through_temp_file(out, |file| {
@@ -1168,7 +1204,7 @@ mod tests {
 
     /// Values of a test tensor: a fixed pseudo-random sequence in [-1, 1),
     /// rounded to bf16 so that the file holds exactly these numbers.
-    fn values(seed: u64, count: usize) -> Vec<f32> {
+    pub(super) fn values(seed: u64, count: usize) -> Vec<f32> {
         let mut state = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
         (0..count)
             .map(|_| {
@@ -1182,9 +1218,9 @@ mod tests {
     }
 
     /// The tensors of a test checkpoint: name to shape and values.
-    type Tensors = Vec<(String, Vec<usize>, Vec<f32>)>;
+    pub(super) type Tensors = Vec<(String, Vec<usize>, Vec<f32>)>;
 
-    struct Shape {
+    pub(super) struct Shape {
         layers: usize,
         experts: usize,
         hidden: usize,
@@ -1311,7 +1347,11 @@ mod tests {
 
     /// The model directory of a test checkpoint, with one safetensors file
     /// that also holds an `i64` tensor.
-    fn write_model(tag: &str, s: &Shape, edit: impl FnOnce(&mut Tensors)) -> (PathBuf, Tensors) {
+    pub(super) fn write_model(
+        tag: &str,
+        s: &Shape,
+        edit: impl FnOnce(&mut Tensors),
+    ) -> (PathBuf, Tensors) {
         let dir = temp_dir(tag);
         std::fs::write(
             dir.join("config.json"),
@@ -1374,12 +1414,12 @@ mod tests {
 
     /// The tensor whose pack name is `name` (its checkpoint name differs by
     /// the `language_model.` prefix).
-    fn lookup<'a>(all: &'a Tensors, name: &str) -> &'a (String, Vec<usize>, Vec<f32>) {
+    pub(super) fn lookup<'a>(all: &'a Tensors, name: &str) -> &'a (String, Vec<usize>, Vec<f32>) {
         let want = PackName::Keep(name.to_string());
         all.iter().find(|(n, _, _)| pack_name(n) == want).unwrap()
     }
 
-    const BIG: Shape = Shape {
+    pub(super) const BIG: Shape = Shape {
         layers: 2,
         experts: 5,
         hidden: 128,

@@ -6,10 +6,11 @@ use crate::{unmet, GenerateArgs, Result};
 use ferrotensor_backend::{ComputeEngine, WgpuContext};
 use ferrotensor_graph::qwen4::{
     system_sampler, tensor_stats, DirSource, LayerEvent, Layout, PackSource, Qwen4Model,
-    Qwen4Options, Qwen4Source, ReadAheadMode, Trace, TraceConfig, TraceSummary,
+    Qwen4Options, Qwen4Source, ReadAheadMode, SidecarSource, Trace, TraceConfig, TraceSummary,
 };
 use ferrotensor_loader::admission::{self, Demand, Governor, Policy};
 use ferrotensor_loader::q4pack::{Encoding, Q4Pack};
+use ferrotensor_loader::q8side::Q8Sidecar;
 use ferrotensor_loader::qwen4_config::Qwen4Config;
 use ferrotensor_loader::Tokenizer;
 use ferrotensor_trainer::gguf::is_qwen4_model;
@@ -372,6 +373,7 @@ pub(crate) fn choose_slots(
     config: &Qwen4Config,
     positions: usize,
     hyper_q4: bool,
+    sidecar: Option<&Path>,
 ) -> Result<Sizing> {
     if let SlotsArg::Fixed(slots) = expert_slots {
         if slots < config.top_k || slots > config.experts {
@@ -405,7 +407,16 @@ pub(crate) fn choose_slots(
                 _ => 3 * config.moe_inter * config.hidden * 2,
             };
             let saved = if hyper_q4 { hyper_q4_saving(&pack) } else { 0 };
-            (pack.resident_bytes().saturating_sub(saved), entry as u64)
+            let added = match sidecar {
+                Some(path) => {
+                    sidecar_extra_bytes(&Q8Sidecar::open(path).map_err(|e| unmet(e.to_string()))?)
+                }
+                None => 0,
+            };
+            (
+                (pack.resident_bytes() + added).saturating_sub(saved),
+                entry as u64,
+            )
         }
         Qwen4Input::Dir(_) => (0, (3 * config.moe_inter * config.hidden * 2) as u64),
     };
@@ -834,6 +845,53 @@ pub(crate) struct Qwen4RunArgs {
     /// Default: all 8. With `--skip-experts` the skipping applies to these K.
     #[arg(long, value_name = "K")]
     pub(crate) experts_per_token: Option<usize>,
+    /// Qwen4 models from a 4-bit pack only: the 8-bit sidecar of the pack,
+    /// written by `ferrotensor pack --q8-sidecar`. Its matrices (the Gated
+    /// DeltaNet projections of layers 20 to 38, the attention projections
+    /// and the shared experts) replace the 4-bit ones of the pack. Default:
+    /// the file `PACK.q8` when it exists.
+    #[arg(long, value_name = "FILE", conflicts_with = "no_q8_sidecar")]
+    pub(crate) q8_sidecar: Option<PathBuf>,
+    /// Run the pack as it is, also when its `PACK.q8` file exists.
+    #[arg(long)]
+    pub(crate) no_q8_sidecar: bool,
+}
+
+/// The 8-bit sidecar a run uses: the file of `--q8-sidecar`, or for a pack
+/// the file next to it with the suffix `.q8` when there is one.
+pub(crate) fn sidecar_path(input: &Qwen4Input, flags: &Qwen4RunArgs) -> Option<PathBuf> {
+    if flags.no_q8_sidecar {
+        return None;
+    }
+    if let Some(path) = &flags.q8_sidecar {
+        return Some(path.clone());
+    }
+    let Qwen4Input::Pack(pack) = input else {
+        return None;
+    };
+    let mut name = pack.as_os_str().to_owned();
+    name.push(ferrotensor_loader::q8side::SUFFIX);
+    let path = PathBuf::from(name);
+    path.is_file().then_some(path)
+}
+
+/// Bytes the dense core grows by with `sidecar`: its matrices at 8.5 bits a
+/// weight in place of 4.5. A shared expert is held as f16, because the
+/// expert kernel reads 4-bit and f16 slots only.
+fn sidecar_extra_bytes(sidecar: &Q8Sidecar) -> u64 {
+    sidecar
+        .tensor_names()
+        .filter_map(|name| {
+            let (rows, cols) = sidecar.shape(name)?;
+            let weights = (rows * cols) as u64;
+            let held = if name.contains(".shared_expert.") {
+                weights * 2
+            } else {
+                ferrotensor_loader::q8side::matrix_bytes(rows, cols)? as u64
+            };
+            Some(held.saturating_sub(weights * 9 / 16))
+        })
+        .sum()
 }
 
 /// What `build_run` hands back: the device, the built model and the pieces
@@ -861,11 +919,24 @@ async fn build_run(
     f16_weights: bool,
     trace_file: Option<&Path>,
 ) -> Result<Run> {
+    let sidecar = sidecar_path(input, flags);
+    if sidecar.is_some() && matches!(input, Qwen4Input::Dir(_)) {
+        return Err(unmet(
+            "--q8-sidecar goes with a 4-bit pack; a checkpoint directory has its weights in full",
+        ));
+    }
     let Sizing {
         slots: expert_slots,
         governor,
         gpu_budget,
-    } = choose_slots(flags.expert_slots, input, config, positions, flags.hyper_q4)?;
+    } = choose_slots(
+        flags.expert_slots,
+        input,
+        config,
+        positions,
+        flags.hyper_q4,
+        sidecar.as_deref(),
+    )?;
     let ctx = Arc::new(
         WgpuContext::try_new_with_timing(
             ferrotensor_backend::wgpu::PowerPreference::HighPerformance,
@@ -879,6 +950,19 @@ async fn build_run(
     let source: Arc<dyn Qwen4Source> = match input {
         Qwen4Input::Dir(dir) => Arc::new(DirSource::open(dir)?),
         Qwen4Input::Pack(path) => Arc::new(PackSource::open(path)?),
+    };
+    let source: Arc<dyn Qwen4Source> = match &sidecar {
+        Some(path) => {
+            let with = SidecarSource::open(source, path).map_err(|e| unmet(e.to_string()))?;
+            eprintln!(
+                "q8 sidecar: {} ({} matrices at 8 bits, {} MiB)",
+                path.display(),
+                with.tensors(),
+                with.bytes() >> 20
+            );
+            Arc::new(with)
+        }
+        None => source,
     };
     let options = Qwen4Options {
         f16_weights,

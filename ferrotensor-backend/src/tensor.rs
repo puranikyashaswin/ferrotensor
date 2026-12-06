@@ -556,6 +556,34 @@ impl UnifiedTensor {
         })
     }
 
+    /// Uploads `words`, the packed words of a weight in the 8-bit format of
+    /// [`crate::q8`] (as [`crate::q8::quantize`] returns them), as a
+    /// [`DType::Q8`] tensor of logical shape `[k, n]`.
+    ///
+    /// # Errors
+    ///
+    /// [`Q8Error::WrongWords`] when `words` is not [`crate::q8::packed_words`]
+    /// long; nothing is uploaded then.
+    pub fn from_q8_words(
+        context: &WgpuContext,
+        words: &[u32],
+        shape: [usize; 2],
+    ) -> Result<Self, Q8Error> {
+        let want = crate::q8::packed_words(shape[0], shape[1]);
+        if words.len() != want {
+            return Err(Q8Error::WrongWords {
+                got: words.len(),
+                want,
+            });
+        }
+        Ok(Self::from_bytes_with_dtype(
+            context,
+            bytemuck::cast_slice(words),
+            &shape,
+            DType::Q8,
+        ))
+    }
+
     /// Quantises the PyTorch `[out, in]` weight `data`, row-major as `rows`
     /// x `cols`, to the 8-bit format of [`crate::q8`] as a [`DType::Q8`]
     /// tensor of logical shape `[cols, rows]`: the tensor

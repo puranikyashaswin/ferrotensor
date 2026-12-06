@@ -8,6 +8,7 @@ use super::ngram::NgramRows;
 use super::Qwen4Error;
 use ferrotensor_loader::nocache::StagingBuf;
 use ferrotensor_loader::q4pack::{Encoding, Q4Pack, Q4Rows};
+use ferrotensor_loader::q8side::{Q8Rows, Q8Sidecar};
 use ferrotensor_loader::qwen4_names::pack_names;
 use ferrotensor_loader::WeightsContext;
 use std::collections::BTreeMap;
@@ -55,6 +56,23 @@ pub trait Qwen4Source: Send + Sync {
         first: usize,
         count: usize,
     ) -> Result<Option<Q4Rows>, Qwen4Error> {
+        let _ = (name, first, count);
+        Ok(None)
+    }
+
+    /// Rows `first..first + count` of the 2-D tensor `name` as 8-bit words,
+    /// when the source holds it at 8 bits, so that the GPU can keep it so.
+    /// `None` otherwise (the default). A caller asks this before
+    /// [`q4_rows`](Self::q4_rows).
+    ///
+    /// # Errors
+    /// Returns a [`Qwen4Error`] when the tensor has fewer rows.
+    fn q8_rows(
+        &self,
+        name: &str,
+        first: usize,
+        count: usize,
+    ) -> Result<Option<Q8Rows>, Qwen4Error> {
         let _ = (name, first, count);
         Ok(None)
     }
@@ -290,6 +308,119 @@ impl Qwen4Source for PackSource {
         self.pack
             .read_expert_staged(layer, expert, staging)
             .map_err(err)
+    }
+}
+
+/// A source with a Q8 sidecar over it: the matrices the sidecar holds are
+/// read from it, at 8 bits, and every other tensor from the source below.
+pub struct SidecarSource {
+    base: Arc<dyn Qwen4Source>,
+    sidecar: Q8Sidecar,
+}
+
+impl SidecarSource {
+    /// Puts the sidecar at `path` over `base`.
+    ///
+    /// # Errors
+    /// Returns a [`Qwen4Error`] when the file is not a Q8 sidecar, or when it
+    /// holds a matrix that `base` lacks or has in another shape, which means
+    /// the sidecar was written for another model.
+    pub fn open(base: Arc<dyn Qwen4Source>, path: &Path) -> Result<Self, Qwen4Error> {
+        let sidecar = Q8Sidecar::open(path).map_err(err)?;
+        for name in sidecar.tensor_names() {
+            let ours = sidecar.shape(name).map(|(rows, cols)| vec![rows, cols]);
+            let theirs = base.shape(name);
+            if ours != theirs {
+                return Err(err(format!(
+                    "{}: {name} is {ours:?} in the sidecar and {theirs:?} in the model; \
+                     the sidecar belongs to another model",
+                    path.display()
+                )));
+            }
+        }
+        Ok(Self { base, sidecar })
+    }
+
+    /// How many matrices the sidecar replaces.
+    #[must_use]
+    pub fn tensors(&self) -> usize {
+        self.sidecar.tensor_names().count()
+    }
+
+    /// Bytes of the 8-bit matrices.
+    #[must_use]
+    pub fn bytes(&self) -> u64 {
+        self.sidecar.bytes()
+    }
+}
+
+impl Qwen4Source for SidecarSource {
+    fn shape(&self, name: &str) -> Option<Vec<usize>> {
+        self.base.shape(name)
+    }
+
+    fn tensor(&self, name: &str) -> Result<Vec<f32>, Qwen4Error> {
+        match self.sidecar.shape(name) {
+            Some((rows, _)) => self.sidecar.read_rows_f32(name, 0, rows).map_err(err),
+            None => self.base.tensor(name),
+        }
+    }
+
+    fn rows(&self, name: &str, first: usize, count: usize) -> Result<Vec<f32>, Qwen4Error> {
+        if self.sidecar.shape(name).is_some() {
+            return self.sidecar.read_rows_f32(name, first, count).map_err(err);
+        }
+        self.base.rows(name, first, count)
+    }
+
+    fn q4_rows(
+        &self,
+        name: &str,
+        first: usize,
+        count: usize,
+    ) -> Result<Option<Q4Rows>, Qwen4Error> {
+        // A matrix of the sidecar is never handed out at 4 bits: a caller
+        // that cannot keep 8-bit words then reads the 8-bit values as f32.
+        if self.sidecar.shape(name).is_some() {
+            return Ok(None);
+        }
+        self.base.q4_rows(name, first, count)
+    }
+
+    fn q8_rows(
+        &self,
+        name: &str,
+        first: usize,
+        count: usize,
+    ) -> Result<Option<Q8Rows>, Qwen4Error> {
+        if self.sidecar.shape(name).is_none() {
+            return self.base.q8_rows(name, first, count);
+        }
+        self.sidecar
+            .read_q8_rows(name, first, count)
+            .map(Some)
+            .map_err(err)
+    }
+
+    fn expert(&self, layer: usize, expert: usize) -> Result<(Vec<f32>, Vec<f32>), Qwen4Error> {
+        self.base.expert(layer, expert)
+    }
+
+    fn raw_experts(&self) -> Option<RawExperts> {
+        self.base.raw_experts()
+    }
+
+    fn expert_raw(&self, layer: usize, expert: usize, buf: &mut [u8]) -> Result<(), Qwen4Error> {
+        self.base.expert_raw(layer, expert, buf)
+    }
+
+    fn expert_raw_staged(
+        &self,
+        layer: usize,
+        expert: usize,
+        staging: &mut StagingBuf,
+    ) -> Result<(), Qwen4Error> {
+        self.base.expert_raw_staged(layer, expert, staging)
     }
 }
 

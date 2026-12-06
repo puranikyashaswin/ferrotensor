@@ -26,7 +26,7 @@ pub use ngram::{
     VecRows,
 };
 pub use required::{required_tensors, TensorSpec};
-pub use source::{DirSource, PackSource, Qwen4Source, RawExperts, SourceRows};
+pub use source::{DirSource, PackSource, Qwen4Source, RawExperts, SidecarSource, SourceRows};
 pub use trace::{
     fnv1a, read_trace, system_sampler, tensor_stats, LayerEvent, Layout, Record, SampleStats,
     Sampler, SystemSample, TokenEvent, TokenSplit, Totals, Trace, TraceConfig, TraceSummary,
@@ -54,7 +54,8 @@ impl From<LinearAttnError> for Qwen4Error {
 /// A bias-free linear layer with an `[out, in]` weight, as the checkpoints
 /// store it, run on one row.
 pub(crate) struct Proj {
-    /// f32 or f16 `[out, in]`, or a 4-bit tensor of logical shape `[in, out]`.
+    /// f32 or f16 `[out, in]`, or a 4-bit or 8-bit tensor of logical shape
+    /// `[in, out]`.
     weight: UnifiedTensor,
     out_dim: usize,
     in_dim: usize,
@@ -127,9 +128,9 @@ impl Proj {
     }
 
     /// Rows `first..first + count` of the matrix `name` of `source`: kept at
-    /// 4 bits on the GPU when the source stores them so (a quarter of the
-    /// f16 bytes, and the matmul decodes in registers), else read as f32 and
-    /// uploaded as [`new`](Self::new) does.
+    /// 8 or 4 bits on the GPU when the source stores them so (half or a
+    /// quarter of the f16 bytes, and the matmul decodes in registers), else
+    /// read as f32 and uploaded as [`new`](Self::new) does.
     pub(crate) fn load_rows(
         ctx: &WgpuContext,
         source: &dyn Qwen4Source,
@@ -138,6 +139,21 @@ impl Proj {
         in_dim: usize,
         f16: bool,
     ) -> Result<Self, Qwen4Error> {
+        if let Some(q) = source.q8_rows(name, first, count)? {
+            if q.rows != count || q.cols != in_dim {
+                return Err(Qwen4Error(format!(
+                    "{name}: expected {count} x {in_dim}, the sidecar holds {} x {}",
+                    q.rows, q.cols
+                )));
+            }
+            let weight = UnifiedTensor::from_q8_words(ctx, &q.words, [in_dim, count])
+                .map_err(|e| Qwen4Error(format!("{name}: {e}")))?;
+            return Ok(Self {
+                weight,
+                out_dim: count,
+                in_dim,
+            });
+        }
         if let Some(q) = source.q4_rows(name, first, count)? {
             if q.rows != count || q.cols != in_dim {
                 return Err(Qwen4Error(format!(
@@ -207,6 +223,8 @@ impl Proj {
     ) {
         if self.weight.dtype == ferrotensor_backend::DType::Q4 {
             engine.matmul_q4b(ctx, x, &self.weight, out);
+        } else if self.weight.dtype == ferrotensor_backend::DType::Q8 {
+            engine.matmul_q8b(ctx, x, &self.weight, out);
         } else if self.weight.dtype == ferrotensor_backend::DType::FP16 {
             engine.matmul_bt_f16b(ctx, x, &self.weight, out);
         } else {

@@ -3,7 +3,7 @@
 
 use crate::{print_json, resolve_model, unmet, Result};
 use clap::Args;
-use ferrotensor_trainer::gguf::{is_qwen4_model, pack, pack_qwen4};
+use ferrotensor_trainer::gguf::{is_qwen4_model, pack, pack_qwen4, pack_qwen4_q8_sidecar};
 use std::path::PathBuf;
 
 /// Options for `ferrotensor pack`. A Qwen4 model gets the 4-bit expert layout
@@ -26,6 +26,13 @@ pub struct PackArgs {
     /// layer. The experts of a layer are written in that order.
     #[arg(long, value_name = "FILE")]
     hot_map: Option<PathBuf>,
+    /// Qwen4 models only: write the 8-bit sidecar of a pack to `--out`
+    /// instead of the pack. It holds the Gated DeltaNet projections of
+    /// layers 20 to 38, the attention projections and the shared experts,
+    /// read from the checkpoint. Name it `PACK.q8` and `generate` and `chat`
+    /// use it with that pack.
+    #[arg(long, conflicts_with_all = ["lora", "hot_map"])]
+    q8_sidecar: bool,
     /// Print one JSON object with the output file and the tensor counts.
     #[arg(long)]
     pub json: bool,
@@ -34,6 +41,9 @@ pub struct PackArgs {
 /// Runs the pack on the host; no GPU is opened.
 pub fn run(args: PackArgs, json: bool) -> Result<()> {
     let model_dir = resolve_model(&args.model)?;
+    if args.q8_sidecar {
+        return run_q8_sidecar(&args, &model_dir, json);
+    }
     if is_qwen4_model(&model_dir) {
         return run_qwen4(&args, &model_dir, json);
     }
@@ -119,6 +129,38 @@ fn run_qwen4(args: &PackArgs, model_dir: &std::path::Path, json: bool) -> Result
             report.expert_layout,
             report.tensors,
             report.skipped,
+            report.file_bytes
+        );
+        Ok(())
+    }
+}
+
+/// Writes the 8-bit sidecar of a Qwen4 pack from the checkpoint.
+fn run_q8_sidecar(args: &PackArgs, model_dir: &std::path::Path, json: bool) -> Result<()> {
+    // I/O failures while writing stay runtime errors; everything else
+    // the writer reports is about its input.
+    let report = pack_qwen4_q8_sidecar(model_dir, &args.out).map_err(|e| {
+        if e.is::<std::io::Error>() {
+            e
+        } else {
+            unmet(e.to_string())
+        }
+    })?;
+    if json {
+        print_json(&serde_json::json!({
+            "out_file": args.out,
+            "tensors": report.tensors,
+            "weights": report.weights,
+            "relative_error": report.relative_error,
+            "file_bytes": report.file_bytes,
+        }))
+    } else {
+        println!(
+            "wrote {} ({} matrices of {} weights at 8 bits, relative error {:.5}, {} bytes)",
+            args.out.display(),
+            report.tensors,
+            report.weights,
+            report.relative_error,
             report.file_bytes
         );
         Ok(())

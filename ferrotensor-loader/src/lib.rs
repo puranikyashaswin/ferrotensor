@@ -22,6 +22,7 @@ pub mod expert_store;
 pub mod nocache;
 pub mod pack;
 pub mod q4pack;
+pub mod q8side;
 pub mod qwen4_config;
 pub mod qwen4_names;
 mod release;
