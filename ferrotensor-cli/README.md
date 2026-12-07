@@ -891,6 +891,9 @@ model, and with `--hot-map FILE` to order the experts:
 ferrotensor pack --model ./Qwen4-35B-A3B --out qwen4-q4.ft.gguf --hot-map hotmap.json
 ```
 
+A step-by-step guide for Linux, Windows and macOS, with settings for small
+GPUs and the tested machines, is in [docs/qwen4.md](../docs/qwen4.md).
+
 - Each (layer, expert) is one entry that holds the gate, up and down matrices
   as 4-bit codes with an f16 scale and minimum per group of 64 values (32 or
   16 when 64 does not divide the widths; f16 when none does). The matrices
