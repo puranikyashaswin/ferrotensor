@@ -627,8 +627,8 @@ fn check_resizes(dir: &Path, source: Arc<dyn Qwen4Source>, options: Qwen4Options
     let mut fixed = Qwen4Model::build(&ctx, config(dir), source.clone(), four).expect("build");
     let mut elastic = Qwen4Model::build(&ctx, config(dir), source, four).expect("build");
     let mut sizes = Vec::new();
-    for t in 0..seq {
-        let token = tokens.data[t] as u32;
+    for (t, &value) in tokens.data.iter().enumerate().take(seq) {
+        let token = value as u32;
         // Up to every expert, down to under the start, and up again.
         let resize = match t {
             4 => Some(8),
