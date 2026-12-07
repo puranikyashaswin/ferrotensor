@@ -492,7 +492,7 @@ fn the_block_matches_the_reference_with_an_f32_and_an_f16_router() {
     let tiny = random_block(21, 128, 16, 16, 8, 2);
     check_block(g, &tiny, 16, false, 51, "tiny block, f32 router");
     check_block(g, &tiny, 16, true, 52, "tiny block, f16 router");
-    // 16 slots of 2048 x 512 take 100 MiB: 32 would be 192 MiB, above the
+    // 16 slots of 2048 x 512 take 96 MiB: 32 would be 192 MiB, above the
     // 128 MiB storage binding of software Vulkan, and `ExpertSlots` refuses it.
     let wide = random_block(22, 2048, 512, 512, 16, 8);
     check_block(
