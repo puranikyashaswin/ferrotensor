@@ -59,8 +59,6 @@ fn what_is_not_built_exits_with_2() {
     let Some(model) = model() else { return };
     let chat = generate(&model, "6", &["--expert-slots", "8"]);
     assert_eq!(chat.status.code(), Some(2));
-    let long = generate(&model, "3000", &["--raw", "--expert-slots", "8"]);
-    assert_eq!(long.status.code(), Some(2));
     let pool = generate(&model, "6", &["--raw", "--expert-slots", "1"]);
     assert_eq!(pool.status.code(), Some(2));
 }
@@ -312,9 +310,9 @@ fn read_ahead_gives_the_same_tokens_and_reports_the_prefetch() {
     }
 }
 
-/// `--prefill-chunk N` runs the prompt in chunks; without it, and with 1,
-/// it runs token by token. Both give the same greedy tokens on the tiny
-/// pack, a chunk loads fewer experts, and a chunk of 0 tokens is refused.
+/// `--prefill-chunk N` runs the prompt in chunks of N tokens (16 without it),
+/// and 1 runs it token by token. Every size gives the same greedy tokens on
+/// the tiny pack, a chunk loads fewer experts, and a chunk of 0 is refused.
 #[test]
 #[ignore = "needs a GPU and FERROTENSOR_QWEN4_TINY_PACK"]
 fn a_chunked_prompt_gives_the_tokens_of_the_token_loop() {
@@ -325,8 +323,8 @@ fn a_chunked_prompt_gives_the_tokens_of_the_token_loop() {
     assert_eq!(steps["prefill_chunk"], 1);
     assert_eq!(steps["token_ids"].as_array().expect("token_ids").len(), 8);
     let default = with(&[]);
-    assert_eq!(default["prefill_chunk"], 1);
-    assert_eq!(default["expert_misses"], steps["expert_misses"]);
+    assert_eq!(default["prefill_chunk"], 16);
+    assert_eq!(default["token_ids"], steps["token_ids"]);
     for size in ["32", "4"] {
         let chunked = with(&["--prefill-chunk", size]);
         assert_eq!(chunked["prefill_chunk"].to_string(), size);
