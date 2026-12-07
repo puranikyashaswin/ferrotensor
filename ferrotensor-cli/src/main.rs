@@ -3880,11 +3880,18 @@ mod tests {
         else {
             panic!("expected info");
         };
-        assert!(i.check && i.json);
+        assert!(i.check && i.json && !i.allow_software);
         let Command::Info(i) = parse(&["info"]).expect("parse").command else {
             panic!("expected info");
         };
         assert!(!i.check && !i.json);
+        let Command::Info(i) = parse(&["info", "--check", "--allow-software"])
+            .expect("parse")
+            .command
+        else {
+            panic!("expected info");
+        };
+        assert!(i.check && i.allow_software);
     }
 
     #[test]
