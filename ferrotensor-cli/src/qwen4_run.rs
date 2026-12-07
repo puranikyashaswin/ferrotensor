@@ -434,6 +434,39 @@ pub(crate) fn choose_slots(
     hyper_q4: bool,
     sidecar: Option<&Path>,
 ) -> Result<Sizing> {
+    let (gpu_budget, probe) = match expert_slots {
+        SlotsArg::Auto => {
+            let gpu_budget = discrete_gpu_budget();
+            (gpu_budget, admission::probe(gpu_budget))
+        }
+        SlotsArg::Fixed(_) => (None, None),
+    };
+    let sizing = size_pool(
+        expert_slots,
+        input,
+        config,
+        positions,
+        hyper_q4,
+        sidecar,
+        probe,
+    )?;
+    Ok(Sizing {
+        gpu_budget,
+        ..sizing
+    })
+}
+
+/// [`choose_slots`] for a machine that `probe` already read; `gpu_budget`
+/// of the result is left unset.
+fn size_pool(
+    expert_slots: SlotsArg,
+    input: &Qwen4Input,
+    config: &Qwen4Config,
+    positions: usize,
+    hyper_q4: bool,
+    sidecar: Option<&Path>,
+    probe: Option<admission::MemoryProbe>,
+) -> Result<Sizing> {
     if let SlotsArg::Fixed(slots) = expert_slots {
         if slots < config.top_k || slots > config.experts {
             return Err(unmet(format!(
@@ -447,13 +480,13 @@ pub(crate) fn choose_slots(
             gpu_budget: None,
         });
     }
-    let gpu_budget = discrete_gpu_budget();
-    let Some(probe) = admission::probe(gpu_budget) else {
-        return Ok(Sizing {
-            slots: 0,
-            governor: None,
-            gpu_budget,
-        });
+    // Slots 0 would keep every expert resident, which runs a large model
+    // out of memory: without a reading of the machine the pool is the
+    // caller's to size.
+    let Some(probe) = probe else {
+        return Err(unmet(
+            "cannot read the memory of this machine, so `--expert-slots auto` cannot size the pool: pass `--expert-slots N`",
+        ));
     };
     let kv_bytes = kv_cost(config, positions).total();
     // A slot holds the 4-bit entry of a pack as it is; a checkpoint
@@ -513,7 +546,7 @@ pub(crate) fn choose_slots(
     Ok(Sizing {
         slots: start,
         governor: Some(Governor::elastic(&plan, &demand, &policy, &probe)),
-        gpu_budget,
+        gpu_budget: None,
     })
 }
 
@@ -916,9 +949,10 @@ pub(crate) struct Qwen4RunArgs {
     /// per layer. `auto` starts with what the memory of the machine has
     /// free, adds slots while the machine is calm (normal pressure with memory
     /// left over, or a warning with flat swap), and gives them back when swap
-    /// rises or the pressure is critical; a machine
-    /// that cannot hold the smallest pool refuses the run (exit code 2). A
-    /// number keeps that many slots from start to end.
+    /// rises or the pressure is critical. A machine that cannot hold the
+    /// smallest pool, or whose memory the program cannot read (Windows),
+    /// refuses the run (exit code 2). A number keeps that many slots from
+    /// start to end.
     #[arg(long, value_name = "auto|N", default_value = "auto")]
     pub(crate) expert_slots: SlotsArg,
     /// Qwen4 mixture-of-experts models only: the longest sequence of the run,
@@ -1633,6 +1667,7 @@ mod tests {
     #![allow(clippy::expect_used, clippy::unwrap_used)]
 
     use super::*;
+    use crate::Unmet;
     use ferrotensor_loader::admission::{plan_elastic, MemoryProbe, Pressure};
 
     const GIB: u64 = 1 << 30;
@@ -1656,6 +1691,42 @@ mod tests {
                 format!("`{bad}` is neither `auto` nor a number of slots")
             );
         }
+    }
+
+    fn real_config() -> Qwen4Config {
+        Qwen4Config::from_json(include_str!(
+            "../../ferrotensor-loader/tests/data/qwen4_real_config.json"
+        ))
+        .expect("config")
+    }
+
+    #[test]
+    fn a_machine_that_cannot_be_read_refuses_auto_and_names_expert_slots() {
+        let config = real_config();
+        let input = Qwen4Input::Dir(PathBuf::from("unused"));
+        let err = size_pool(SlotsArg::Auto, &input, &config, 8192, false, None, None)
+            .err()
+            .expect("a pool of 0 slots would keep every expert resident");
+        assert!(err.downcast_ref::<Unmet>().is_some(), "exit code 2");
+        assert!(err.to_string().contains("--expert-slots N"), "{err}");
+    }
+
+    #[test]
+    fn a_fixed_pool_needs_no_reading_of_the_machine() {
+        let config = real_config();
+        let input = Qwen4Input::Dir(PathBuf::from("unused"));
+        let sizing = size_pool(
+            SlotsArg::Fixed(16),
+            &input,
+            &config,
+            8192,
+            false,
+            None,
+            None,
+        )
+        .expect("fixed");
+        assert_eq!(sizing.slots, 16);
+        assert!(sizing.governor.is_none());
     }
 
     fn probe(swap_used: u64, pressure: Pressure) -> MemoryProbe {
