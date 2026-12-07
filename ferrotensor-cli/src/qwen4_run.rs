@@ -2,7 +2,9 @@
 //! Qwen4 FerroPack, run one token at a time with the experts in a pool of
 //! slots sized to the memory the machine has free.
 
+use crate::plan::{BudgetArgs, BudgetSource};
 use crate::{unmet, GenerateArgs, Result};
+use ferrotensor_backend::adapters::AdapterReport;
 use ferrotensor_backend::{ComputeEngine, WgpuContext};
 use ferrotensor_graph::qwen4::{
     system_sampler, tensor_stats, DirSource, LayerEvent, Layout, PackSource, Qwen4Model,
@@ -296,17 +298,67 @@ pub(crate) fn load_config(input: &Qwen4Input) -> Result<Qwen4Config> {
     Qwen4Config::from_json(&text).map_err(|e| unmet(format!("{}: {e}", origin.display())))
 }
 
-/// The selected adapter's memory in bytes when it is a discrete NVIDIA card.
-pub(crate) fn discrete_gpu_budget() -> Option<u64> {
+/// What the selected GPU may hold, and whether it shares the memory of the
+/// CPU. The pool of a run is sized from it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct GpuMemory {
+    /// Bytes the GPU may hold.
+    pub(crate) bytes: u64,
+    /// The GPU uses the memory of the CPU: Apple silicon, or an integrated
+    /// GPU such as the ones of Intel and AMD processors.
+    pub(crate) shared: bool,
+    /// Whether the size is a guess, because wgpu cannot read the memory of
+    /// this card and neither `--vram-mib` nor `nvidia-smi` gave it.
+    pub(crate) assumed: bool,
+}
+
+/// The GPU memory the way `ferrotensor plan` reads it: `--vram-mib`, the
+/// system RAM of a GPU that shares it, `nvidia-smi` for an NVIDIA card,
+/// or else an assumed default.
+fn gpu_memory(
+    vram_mib: Option<u64>,
+    adapter: Option<&AdapterReport>,
+    total_ram_mib: std::result::Result<u64, String>,
+    nvidia_smi_mib: impl FnOnce() -> std::result::Result<u64, String>,
+) -> GpuMemory {
+    let budget = crate::plan::budget(
+        &BudgetArgs {
+            memory_mib: None,
+            vram_mib,
+        },
+        adapter,
+        total_ram_mib,
+        nvidia_smi_mib,
+    );
+    GpuMemory {
+        bytes: budget.mib * MIB,
+        shared: adapter.is_some_and(crate::plan::shares_system_memory),
+        assumed: budget.source == BudgetSource::Assumed,
+    }
+}
+
+/// The memory of the selected adapter.
+fn selected_gpu_memory(flags: &Qwen4RunArgs) -> GpuMemory {
     let adapter = ferrotensor_backend::adapters::list_adapters()
         .into_iter()
-        .find(|a| a.selected)?;
-    if adapter.vendor != "NVIDIA" {
-        return None;
-    }
-    crate::plan::nvidia_smi_total_mib()
-        .ok()
-        .map(|mib| mib * MIB)
+        .find(|a| a.selected);
+    gpu_memory(
+        flags.vram_mib,
+        adapter.as_ref(),
+        crate::plan::total_ram_mib(),
+        crate::plan::nvidia_smi_total_mib,
+    )
+}
+
+/// Reads the machine now and sets what the GPU may hold, and whether it
+/// shares the memory, from `gpu`.
+fn read_probe(gpu: GpuMemory) -> Option<admission::MemoryProbe> {
+    let probe = admission::probe(Some(gpu.bytes))?;
+    Some(admission::MemoryProbe {
+        unified: gpu.shared,
+        gpu_budget: Some(gpu.bytes),
+        ..probe
+    })
 }
 
 /// Prompt tokens per chunk without `--prefill-chunk`. On an Apple M2 Air
@@ -354,8 +406,9 @@ pub(crate) struct Sizing {
     /// Slots per layer; 0 means every expert is resident.
     pub(crate) slots: usize,
     pub(crate) governor: Option<Governor>,
-    /// Bytes a discrete NVIDIA card has, read once for the later probes.
-    pub(crate) gpu_budget: Option<u64>,
+    /// What the GPU may hold, read once for the later probes; `None` when
+    /// `--expert-slots N` fixed the pool.
+    pub(crate) gpu: Option<GpuMemory>,
 }
 
 /// Bytes `--hyper-q4` takes off the dense core of `pack`: the low-rank
@@ -427,37 +480,32 @@ pub(crate) fn kv_cost(config: &Qwen4Config, positions: usize) -> KvCost {
 /// does not refuse the run, and free memory that is short of the smallest
 /// pool does not either, as long as the machine itself can hold it.
 pub(crate) fn choose_slots(
-    expert_slots: SlotsArg,
+    flags: &Qwen4RunArgs,
     input: &Qwen4Input,
     config: &Qwen4Config,
     positions: usize,
-    hyper_q4: bool,
     sidecar: Option<&Path>,
 ) -> Result<Sizing> {
-    let (gpu_budget, probe) = match expert_slots {
+    let machine = match flags.expert_slots {
         SlotsArg::Auto => {
-            let gpu_budget = discrete_gpu_budget();
-            (gpu_budget, admission::probe(gpu_budget))
+            let gpu = selected_gpu_memory(flags);
+            read_probe(gpu).map(|probe| (probe, gpu))
         }
-        SlotsArg::Fixed(_) => (None, None),
+        SlotsArg::Fixed(_) => None,
     };
-    let sizing = size_pool(
-        expert_slots,
+    size_pool(
+        flags.expert_slots,
         input,
         config,
         positions,
-        hyper_q4,
+        flags.hyper_q4,
         sidecar,
-        probe,
-    )?;
-    Ok(Sizing {
-        gpu_budget,
-        ..sizing
-    })
+        machine,
+    )
 }
 
-/// [`choose_slots`] for a machine that `probe` already read; `gpu_budget`
-/// of the result is left unset.
+/// [`choose_slots`] for a machine that was read already: its state, and
+/// what its GPU may hold. `None` when the machine could not be read.
 fn size_pool(
     expert_slots: SlotsArg,
     input: &Qwen4Input,
@@ -465,7 +513,7 @@ fn size_pool(
     positions: usize,
     hyper_q4: bool,
     sidecar: Option<&Path>,
-    probe: Option<admission::MemoryProbe>,
+    machine: Option<(admission::MemoryProbe, GpuMemory)>,
 ) -> Result<Sizing> {
     if let SlotsArg::Fixed(slots) = expert_slots {
         if slots < config.top_k || slots > config.experts {
@@ -477,13 +525,13 @@ fn size_pool(
         return Ok(Sizing {
             slots,
             governor: None,
-            gpu_budget: None,
+            gpu: None,
         });
     }
     // Slots 0 would keep every expert resident, which runs a large model
     // out of memory: without a reading of the machine the pool is the
     // caller's to size.
-    let Some(probe) = probe else {
+    let Some((probe, gpu)) = machine else {
         return Err(unmet(
             "cannot read the memory of this machine, so `--expert-slots auto` cannot size the pool: pass `--expert-slots N`",
         ));
@@ -521,8 +569,16 @@ fn size_pool(
         overhead_bytes: RUN_OVERHEAD_BYTES + kv_bytes,
     };
     let policy = Policy::default();
-    let plan =
-        admission::plan_elastic(&probe, &demand, &policy).map_err(|e| unmet(e.to_string()))?;
+    let plan = admission::plan_elastic(&probe, &demand, &policy).map_err(|e| {
+        unmet(if gpu.assumed {
+            format!(
+                "{e}; the GPU memory is assumed to be {} MiB, not measured: pass --vram-mib",
+                gpu.bytes / MIB
+            )
+        } else {
+            e.to_string()
+        })
+    })?;
     let start = plan.start.slots_per_layer;
     if plan.squeezed {
         eprintln!(
@@ -546,7 +602,7 @@ fn size_pool(
     Ok(Sizing {
         slots: start,
         governor: Some(Governor::elastic(&plan, &demand, &policy, &probe)),
-        gpu_budget: None,
+        gpu: Some(gpu),
     })
 }
 
@@ -572,7 +628,7 @@ pub(crate) fn govern(
 pub(crate) struct Watcher {
     /// Absent when `--expert-slots N` fixed the pool.
     governor: Option<Governor>,
-    gpu_budget: Option<u64>,
+    gpu: Option<GpuMemory>,
     started: Instant,
     looked: Duration,
     /// Tokens since the last look.
@@ -582,10 +638,10 @@ pub(crate) struct Watcher {
 }
 
 impl Watcher {
-    fn new(governor: Option<Governor>, gpu_budget: Option<u64>, slots: usize) -> Self {
+    fn new(governor: Option<Governor>, gpu: Option<GpuMemory>, slots: usize) -> Self {
         Self {
             governor,
-            gpu_budget,
+            gpu,
             started: Instant::now(),
             looked: Duration::ZERO,
             tokens: 0,
@@ -613,7 +669,10 @@ impl Watcher {
         let at = self.started.elapsed();
         self.looked = at;
         self.tokens = 0;
-        let Some(probe) = admission::probe(self.gpu_budget) else {
+        let Some(gpu) = self.gpu else {
+            return Ok(());
+        };
+        let Some(probe) = read_probe(gpu) else {
             return Ok(());
         };
         let before = model.expert_slots();
@@ -955,6 +1014,13 @@ pub(crate) struct Qwen4RunArgs {
     /// start to end.
     #[arg(long, value_name = "auto|N", default_value = "auto")]
     pub(crate) expert_slots: SlotsArg,
+    /// Qwen4 mixture-of-experts models only: the memory of the GPU in MiB,
+    /// for `--expert-slots auto` on a card with its own memory that
+    /// `nvidia-smi` cannot read (wgpu does not report it). The pool takes at
+    /// most seven eighths of it. As for `ferrotensor plan`, an integrated GPU
+    /// uses 60% of the system RAM and an NVIDIA card its `nvidia-smi` total.
+    #[arg(long, value_name = "MIB")]
+    pub(crate) vram_mib: Option<u64>,
     /// Qwen4 mixture-of-experts models only: the longest sequence of the run,
     /// in tokens (the prompt and the reply, or the whole conversation of
     /// `chat` and `serve`). The KV cache is sized from it and its cost is
@@ -1089,15 +1155,8 @@ pub(crate) async fn build_run(
     let Sizing {
         slots: expert_slots,
         governor,
-        gpu_budget,
-    } = choose_slots(
-        flags.expert_slots,
-        input,
-        config,
-        positions,
-        flags.hyper_q4,
-        sidecar.as_deref(),
-    )?;
+        gpu,
+    } = choose_slots(flags, input, config, positions, sidecar.as_deref())?;
     let ctx = Arc::new(
         WgpuContext::try_new_with_timing(
             ferrotensor_backend::wgpu::PowerPreference::HighPerformance,
@@ -1210,7 +1269,7 @@ pub(crate) async fn build_run(
     }
     let mut model = Qwen4Model::build(&ctx, config.clone(), source, options)?;
     model.set_trace(Some(trace.clone()));
-    let watcher = Watcher::new(governor, gpu_budget, model.expert_slots());
+    let watcher = Watcher::new(governor, gpu, model.expert_slots());
     Ok(Run {
         ctx,
         engine,
@@ -1709,6 +1768,185 @@ mod tests {
             .expect("a pool of 0 slots would keep every expert resident");
         assert!(err.downcast_ref::<Unmet>().is_some(), "exit code 2");
         assert!(err.to_string().contains("--expert-slots N"), "{err}");
+    }
+
+    fn adapter(vendor: &str, device_type: &str) -> AdapterReport {
+        AdapterReport {
+            name: "test".into(),
+            vendor: vendor.into(),
+            device_type: device_type.into(),
+            backend: "Vulkan".into(),
+            driver: String::new(),
+            max_buffer_size: 1 << 30,
+            max_storage_buffer_binding_size: 1 << 27,
+            max_compute_invocations_per_workgroup: 256,
+            max_compute_workgroup_storage_size: 16384,
+            shader_f16: false,
+            kernel_timing: None,
+            cooperative_matrix: Vec::new(),
+            selected: true,
+        }
+    }
+
+    fn no_nvidia_smi() -> std::result::Result<u64, String> {
+        Err("cannot run nvidia-smi: not found".into())
+    }
+
+    #[test]
+    fn the_gpu_memory_follows_the_adapter_as_plan_does() {
+        let integrated = gpu_memory(
+            None,
+            Some(&adapter("Intel", "IntegratedGpu")),
+            Ok(16384),
+            no_nvidia_smi,
+        );
+        assert_eq!(
+            integrated,
+            GpuMemory {
+                bytes: 9830 * MIB,
+                shared: true,
+                assumed: false
+            }
+        );
+        let nvidia = gpu_memory(
+            None,
+            Some(&adapter("NVIDIA", "DiscreteGpu")),
+            Ok(65536),
+            || Ok(23028),
+        );
+        assert_eq!(
+            nvidia,
+            GpuMemory {
+                bytes: 23028 * MIB,
+                shared: false,
+                assumed: false
+            }
+        );
+        let amd = adapter("AMD", "DiscreteGpu");
+        let flagged = gpu_memory(Some(16384), Some(&amd), Ok(65536), no_nvidia_smi);
+        assert_eq!(
+            flagged,
+            GpuMemory {
+                bytes: 16384 * MIB,
+                shared: false,
+                assumed: false
+            }
+        );
+        let guessed = gpu_memory(None, Some(&amd), Ok(65536), no_nvidia_smi);
+        assert_eq!(
+            guessed,
+            GpuMemory {
+                bytes: 4096 * MIB,
+                shared: false,
+                assumed: true
+            }
+        );
+    }
+
+    /// A Linux host with `ram` bytes free and the GPU `gpu`.
+    fn linux_host(ram: u64, gpu: GpuMemory) -> MemoryProbe {
+        MemoryProbe {
+            total_ram: ram,
+            available_ram: ram,
+            swap_used: 0,
+            pressure: Pressure::Normal,
+            unified: gpu.shared,
+            gpu_budget: Some(gpu.bytes),
+        }
+    }
+
+    #[test]
+    fn a_card_with_its_own_memory_is_sized_from_that_memory_not_from_host_ram() {
+        let config = real_config();
+        let input = Qwen4Input::Dir(PathBuf::from("unused"));
+        let vram = GpuMemory {
+            bytes: 16 * GIB,
+            shared: false,
+            assumed: false,
+        };
+        let sizing = size_pool(
+            SlotsArg::Auto,
+            &input,
+            &config,
+            8192,
+            false,
+            None,
+            Some((linux_host(128 * GIB, vram), vram)),
+        )
+        .expect("a 16 GiB card holds a pool");
+        let per_slot = (3 * config.moe_inter * config.hidden * 2 * config.layers) as u64;
+        let pool = per_slot * sizing.slots as u64;
+        assert!(sizing.slots >= config.top_k);
+        assert!(pool <= vram.bytes - vram.bytes / 8, "{pool} bytes of slots");
+        // Sized from the 128 GiB of host RAM, as before, the pool would be
+        // every expert and far past the card.
+        let old = MemoryProbe {
+            unified: false,
+            gpu_budget: None,
+            ..linux_host(128 * GIB, vram)
+        };
+        let old = size_pool(
+            SlotsArg::Auto,
+            &input,
+            &config,
+            8192,
+            false,
+            None,
+            Some((old, vram)),
+        )
+        .expect("host RAM holds a pool");
+        assert!(per_slot * old.slots as u64 > vram.bytes);
+    }
+
+    #[test]
+    fn an_integrated_gpu_takes_at_most_its_share_of_free_memory() {
+        let config = real_config();
+        let input = Qwen4Input::Dir(PathBuf::from("unused"));
+        let shared = GpuMemory {
+            bytes: 60 * GIB / 100 * 32,
+            shared: true,
+            assumed: false,
+        };
+        let host = MemoryProbe {
+            available_ram: 6 * GIB,
+            ..linux_host(32 * GIB, shared)
+        };
+        let sizing = size_pool(
+            SlotsArg::Auto,
+            &input,
+            &config,
+            8192,
+            false,
+            None,
+            Some((host, shared)),
+        )
+        .expect("6 GiB free hold the smallest pool");
+        let per_slot = (3 * config.moe_inter * config.hidden * 2 * config.layers) as u64;
+        assert!(per_slot * sizing.slots as u64 <= 6 * GIB);
+    }
+
+    #[test]
+    fn a_guessed_gpu_memory_that_is_too_small_names_vram_mib() {
+        let config = real_config();
+        let input = Qwen4Input::Dir(PathBuf::from("unused"));
+        let guess = GpuMemory {
+            bytes: GIB,
+            shared: false,
+            assumed: true,
+        };
+        let err = size_pool(
+            SlotsArg::Auto,
+            &input,
+            &config,
+            8192,
+            false,
+            None,
+            Some((linux_host(64 * GIB, guess), guess)),
+        )
+        .err()
+        .expect("1 GiB holds no pool");
+        assert!(err.downcast_ref::<Unmet>().is_some());
+        assert!(err.to_string().contains("--vram-mib"), "{err}");
     }
 
     #[test]

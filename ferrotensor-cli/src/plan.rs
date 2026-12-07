@@ -550,6 +550,12 @@ pub struct Budget {
     pub reason: String,
 }
 
+/// Whether the GPU of `adapter` uses the memory of the CPU. Apple silicon
+/// GPUs share system RAM whatever device type Metal reports.
+pub(crate) fn shares_system_memory(adapter: &AdapterReport) -> bool {
+    adapter.device_type == "IntegratedGpu" || adapter.vendor == "Apple"
+}
+
 /// The budget from `--memory-mib`, `--vram-mib`, the system RAM of a GPU
 /// that shares it, `nvidia_smi_mib` for an NVIDIA GPU, or else an assumed
 /// default, in that order.
@@ -576,8 +582,7 @@ pub fn budget(
         reason: format!("assumed, not measured: {why}; pass --vram-mib or --memory-mib"),
     };
     match adapter {
-        // Apple silicon GPUs share system RAM whatever device type Metal reports.
-        Some(a) if a.device_type == "IntegratedGpu" || a.vendor == "Apple" => match total_ram_mib {
+        Some(a) if shares_system_memory(a) => match total_ram_mib {
             Ok(ram) => Budget {
                 mib: ram * UNIFIED_RAM_PERCENT / 100,
                 source: BudgetSource::Measured,
@@ -649,7 +654,7 @@ pub fn parse_meminfo_total_mib(meminfo: &str) -> Result<u64, String> {
     Ok(kib / 1024)
 }
 
-fn total_ram_mib() -> Result<u64, String> {
+pub(crate) fn total_ram_mib() -> Result<u64, String> {
     if cfg!(target_os = "linux") {
         let meminfo =
             std::fs::read_to_string("/proc/meminfo").map_err(|e| format!("/proc/meminfo: {e}"))?;
