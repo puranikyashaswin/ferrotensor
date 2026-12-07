@@ -5,7 +5,7 @@
 //! The reference is `tests/data/qwen4_chat_reference.json`, made by
 //! `scripts/gen_qwen4_chat_reference.py` with transformers 5.26.0 on a CPU.
 //! The ids need the real `tokenizer-compat` directory:
-//! set `QWEN4_COMPAT_DIR` to it (`tokenizer.json`, `tokenizer_config.json`
+//! set `FERROTENSOR_QWEN4_COMPAT_DIR` to it (`tokenizer.json`, `tokenizer_config.json`
 //! and, to check the template hash, `chat_template.jinja`).
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
@@ -93,8 +93,8 @@ fn rendered_text_equals_apply_chat_template() {
 
 #[test]
 fn rendered_token_ids_equal_apply_chat_template_with_the_real_tokenizer() {
-    let Ok(dir) = std::env::var("QWEN4_COMPAT_DIR") else {
-        eprintln!("skipping: set QWEN4_COMPAT_DIR");
+    let Ok(dir) = std::env::var("FERROTENSOR_QWEN4_COMPAT_DIR") else {
+        eprintln!("skipping: set FERROTENSOR_QWEN4_COMPAT_DIR");
         return;
     };
     let dir = PathBuf::from(dir);

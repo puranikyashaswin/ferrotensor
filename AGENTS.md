@@ -505,6 +505,15 @@ warning.
   set per row of `scripts/gen_family_fixtures.py`) also read
   `FERROTENSOR_FAMILY_FIXTURES` (CI sets it) and skip with a message when it
   is unset.
+  The Qwen4 tests read one family of variables and skip with a message when
+  the one they need is unset: `FERROTENSOR_QWEN4_TINY_FIXTURE` (the tiny
+  random checkpoint with its transformers reference: `config.json`,
+  `model.safetensors` and one `.npy` file per array),
+  `FERROTENSOR_QWEN4_TINY_PACK` (that checkpoint packed with
+  `ferrotensor pack`), `FERROTENSOR_QWEN4_TINY_MODEL` (a tiny checkpoint
+  directory with a `tokenizer.json`, for the CLI tests),
+  `FERROTENSOR_QWEN4_COMPAT_DIR` (the real `tokenizer-compat` directory) and
+  `FERROTENSOR_QWEN4_TOKENIZER_JSON` (the real `tokenizer.json`).
 - No `unwrap`, `expect` or `panic!` outside tests; propagate errors with `?`.
   No `let _ =`, `.ok()` or `unwrap_or_default()` to silence a `Result`.
 - In library code a lint is suppressed with `#[expect(lint, reason = "...")]`.

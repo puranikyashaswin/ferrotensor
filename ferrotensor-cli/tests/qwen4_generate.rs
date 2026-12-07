@@ -1,6 +1,6 @@
 //! `ferrotensor generate` on a tiny random `qwen4_moe` model.
 //!
-//! The tests are `#[ignore]`d and need `QWEN4_TINY_MODEL` to name a
+//! The tests are `#[ignore]`d and need `FERROTENSOR_QWEN4_TINY_MODEL` to name a
 //! checkpoint directory (`config.json`, `model.safetensors`, a byte-level
 //! `tokenizer.json`). Run them with `FERROTENSOR_RUN_GPU_TESTS=1 cargo test
 //! -p ferrotensor-cli --test qwen4_generate -- --ignored`.
@@ -10,7 +10,7 @@
 use std::process::{Command, Output};
 
 fn model() -> Option<String> {
-    std::env::var("QWEN4_TINY_MODEL").ok()
+    std::env::var("FERROTENSOR_QWEN4_TINY_MODEL").ok()
 }
 
 fn generate(model: &str, new_tokens: &str, extra: &[&str]) -> Output {
@@ -44,7 +44,7 @@ fn token_ids(out: &Output) -> Vec<u64> {
 }
 
 #[test]
-#[ignore = "needs a GPU and QWEN4_TINY_MODEL"]
+#[ignore = "needs a GPU and FERROTENSOR_QWEN4_TINY_MODEL"]
 fn a_pool_smaller_than_the_experts_gives_the_same_tokens() {
     let Some(model) = model() else { return };
     let all = token_ids(&generate(&model, "6", &["--raw", "--expert-slots", "8"]));
@@ -54,7 +54,7 @@ fn a_pool_smaller_than_the_experts_gives_the_same_tokens() {
 }
 
 #[test]
-#[ignore = "needs QWEN4_TINY_MODEL"]
+#[ignore = "needs FERROTENSOR_QWEN4_TINY_MODEL"]
 fn what_is_not_built_exits_with_2() {
     let Some(model) = model() else { return };
     let chat = generate(&model, "6", &["--expert-slots", "8"]);
@@ -78,7 +78,7 @@ fn stdout_json(out: &Output) -> serde_json::Value {
 /// sizes the pool: the 8 experts of the tiny model all fit, the floor of 8
 /// slots is the ceiling too, and the tokens are those of a fixed pool.
 #[test]
-#[ignore = "needs a GPU and QWEN4_TINY_MODEL"]
+#[ignore = "needs a GPU and FERROTENSOR_QWEN4_TINY_MODEL"]
 fn expert_slots_auto_is_the_default_and_a_number_fixes_the_pool() {
     let Some(model) = model() else { return };
     let fixed = stdout_json(&generate(&model, "6", &["--raw", "--expert-slots", "3"]));
@@ -105,7 +105,7 @@ fn scratch(name: &str) -> std::path::PathBuf {
 }
 
 #[test]
-#[ignore = "needs a GPU and QWEN4_TINY_MODEL"]
+#[ignore = "needs a GPU and FERROTENSOR_QWEN4_TINY_MODEL"]
 fn the_trace_object_agrees_with_the_expert_counters() {
     let Some(model) = model() else { return };
     let json = stdout_json(&generate(&model, "6", &["--raw", "--expert-slots", "3"]));
@@ -131,7 +131,7 @@ fn the_trace_object_agrees_with_the_expert_counters() {
 }
 
 #[test]
-#[ignore = "needs a GPU and QWEN4_TINY_MODEL"]
+#[ignore = "needs a GPU and FERROTENSOR_QWEN4_TINY_MODEL"]
 fn skipping_reports_the_experts_per_token_and_refuses_a_bad_threshold() {
     let Some(model) = model() else { return };
     let run = |beta: &str| {
@@ -163,7 +163,7 @@ fn skipping_reports_the_experts_per_token_and_refuses_a_bad_threshold() {
 }
 
 #[test]
-#[ignore = "needs a GPU and QWEN4_TINY_MODEL"]
+#[ignore = "needs a GPU and FERROTENSOR_QWEN4_TINY_MODEL"]
 fn fewer_experts_per_token_are_reported_and_a_bad_count_is_refused() {
     let Some(model) = model() else { return };
     let run = |k: &str| {
@@ -195,7 +195,7 @@ fn fewer_experts_per_token_are_reported_and_a_bad_count_is_refused() {
 }
 
 #[test]
-#[ignore = "needs a GPU and QWEN4_TINY_MODEL"]
+#[ignore = "needs a GPU and FERROTENSOR_QWEN4_TINY_MODEL"]
 fn a_trace_file_has_a_header_and_per_layer_records() {
     let Some(model) = model() else { return };
     let dir = scratch("trace");
@@ -242,7 +242,7 @@ fn a_trace_file_has_a_header_and_per_layer_records() {
 }
 
 #[test]
-#[ignore = "needs a GPU and QWEN4_TINY_MODEL"]
+#[ignore = "needs a GPU and FERROTENSOR_QWEN4_TINY_MODEL"]
 fn dump_layers_writes_one_file_per_layer_of_the_right_size() {
     let Some(model) = model() else { return };
     let dir = scratch("dump");
@@ -278,11 +278,11 @@ fn dump_layers_writes_one_file_per_layer_of_the_right_size() {
 }
 
 fn pack() -> Option<String> {
-    std::env::var("QWEN4_TINY_PACK").ok()
+    std::env::var("FERROTENSOR_QWEN4_TINY_PACK").ok()
 }
 
 #[test]
-#[ignore = "needs a GPU and QWEN4_TINY_PACK"]
+#[ignore = "needs a GPU and FERROTENSOR_QWEN4_TINY_PACK"]
 fn read_ahead_gives_the_same_tokens_and_reports_the_prefetch() {
     let Some(pack) = pack() else { return };
     let base = ["--raw", "--expert-slots", "3"];
@@ -316,7 +316,7 @@ fn read_ahead_gives_the_same_tokens_and_reports_the_prefetch() {
 /// it runs token by token. Both give the same greedy tokens on the tiny
 /// pack, a chunk loads fewer experts, and a chunk of 0 tokens is refused.
 #[test]
-#[ignore = "needs a GPU and QWEN4_TINY_PACK"]
+#[ignore = "needs a GPU and FERROTENSOR_QWEN4_TINY_PACK"]
 fn a_chunked_prompt_gives_the_tokens_of_the_token_loop() {
     let Some(pack) = pack() else { return };
     let base = ["--raw", "--expert-slots", "3", "--read-ahead", "predict"];
@@ -341,7 +341,7 @@ fn a_chunked_prompt_gives_the_tokens_of_the_token_loop() {
 }
 
 #[test]
-#[ignore = "needs QWEN4_TINY_MODEL"]
+#[ignore = "needs FERROTENSOR_QWEN4_TINY_MODEL"]
 fn read_ahead_without_a_pack_exits_with_2() {
     let Some(model) = model() else { return };
     let out = generate(

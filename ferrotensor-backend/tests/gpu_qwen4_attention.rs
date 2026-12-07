@@ -6,7 +6,7 @@
 //! FERROTENSOR_RUN_GPU_TESTS=1 cargo test -p ferrotensor-backend --test gpu_qwen4_attention -- --ignored --test-threads=1
 //! ```
 //!
-//! `FERROTENSOR_QWEN4_FIXTURE` may name the directory of the tiny Qwen4
+//! `FERROTENSOR_QWEN4_TINY_FIXTURE` may name the directory of the tiny Qwen4
 //! checkpoint (the one with `model.safetensors`); the fixture test then runs
 //! the attention weights of its layer 3, and is skipped without it.
 
@@ -467,8 +467,8 @@ fn the_call_refuses_what_it_cannot_run() {
 #[test]
 #[ignore = "needs a GPU"]
 fn the_tiny_fixture_layer_matches_the_reference() {
-    let Some(dir) = std::env::var_os("FERROTENSOR_QWEN4_FIXTURE") else {
-        eprintln!("skipped: FERROTENSOR_QWEN4_FIXTURE is not set");
+    let Some(dir) = std::env::var_os("FERROTENSOR_QWEN4_TINY_FIXTURE") else {
+        eprintln!("skipped: FERROTENSOR_QWEN4_TINY_FIXTURE is not set");
         return;
     };
     let st = st::Safetensors::open(&std::path::Path::new(&dir).join("model.safetensors"));

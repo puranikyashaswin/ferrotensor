@@ -118,6 +118,11 @@ fn refuse<T>(message: String) -> Result<T, PackError> {
     Err(PackError(message))
 }
 
+/// Reads the [`INFO_BLOB`].
+fn parse_info(json: &[u8]) -> Result<SidecarInfo, PackError> {
+    serde_json::from_slice(json).map_err(|e| PackError(format!("{INFO_BLOB} is not valid: {e}")))
+}
+
 /// Sorts the index entries into matrices and the info blob and checks each.
 fn classify(entries: &[IndexEntry], mmap: &Mmap) -> Result<HashMap<String, Entry>, PackError> {
     let mut tensors = HashMap::new();
@@ -139,7 +144,7 @@ fn classify(entries: &[IndexEntry], mmap: &Mmap) -> Result<HashMap<String, Entry
         };
         if entry.role == "blob" {
             if entry.name == INFO_BLOB {
-                info = serde_json::from_slice(&mmap[offset..offset + bytes]).ok();
+                info = Some(parse_info(&mmap[offset..offset + bytes])?);
             }
             continue;
         }
@@ -184,7 +189,7 @@ fn classify(entries: &[IndexEntry], mmap: &Mmap) -> Result<HashMap<String, Entry
             tensors.len()
         )),
         None => refuse(format!(
-            "the file has no valid {INFO_BLOB} blob: it is not a Q8 sidecar"
+            "the file has no {INFO_BLOB} blob: it is not a Q8 sidecar"
         )),
     }
 }
@@ -331,6 +336,7 @@ impl Q8Sidecar {
 }
 
 #[cfg(test)]
+#[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
 
@@ -361,6 +367,17 @@ mod tests {
         ] {
             assert!(!selected(name), "{name}");
         }
+    }
+
+    #[test]
+    fn an_info_blob_that_is_not_json_names_the_parse_error() {
+        let err = parse_info(b"{\"format\": ").unwrap_err().to_string();
+        assert!(
+            err.starts_with(&format!("{INFO_BLOB} is not valid: EOF while parsing")),
+            "{err}"
+        );
+        let ok = format!("{{\"format\":\"{INFO_FORMAT}\",\"version\":1,\"tensors\":3}}");
+        assert_eq!(parse_info(ok.as_bytes()).unwrap().tensors, 3);
     }
 
     #[test]

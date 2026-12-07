@@ -6,7 +6,7 @@
 //! FERROTENSOR_RUN_GPU_TESTS=1 cargo test -p ferrotensor-backend --test gpu_qwen4_moe -- --ignored --test-threads=1
 //! ```
 //!
-//! `FERROTENSOR_QWEN4_FIXTURE` may name the directory of the tiny Qwen4
+//! `FERROTENSOR_QWEN4_TINY_FIXTURE` may name the directory of the tiny Qwen4
 //! checkpoint (the one with `model.safetensors`); the fixture tests then run
 //! the MoE weights of its layers 0 and 3, and are skipped without it.
 
@@ -890,8 +890,8 @@ fn fixture_block(st: &st::Safetensors, layer: usize) -> BlockRef {
 #[test]
 #[ignore = "needs a GPU"]
 fn the_tiny_fixture_blocks_match_the_reference() {
-    let Some(dir) = std::env::var_os("FERROTENSOR_QWEN4_FIXTURE") else {
-        eprintln!("skipped: FERROTENSOR_QWEN4_FIXTURE is not set");
+    let Some(dir) = std::env::var_os("FERROTENSOR_QWEN4_TINY_FIXTURE") else {
+        eprintln!("skipped: FERROTENSOR_QWEN4_TINY_FIXTURE is not set");
         return;
     };
     let st = st::Safetensors::open(&std::path::Path::new(&dir).join("model.safetensors"));

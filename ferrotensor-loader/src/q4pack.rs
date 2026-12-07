@@ -928,10 +928,10 @@ fn classify(entries: &[IndexEntry], mmap: &Mmap) -> Result<Classified, PackError
             "the file has no {INFO_BLOB} blob: it is not a Qwen4 pack"
         ));
     };
-    let info: PackInfo = mmap
+    let json = mmap
         .get(start..start + len)
-        .and_then(|json| serde_json::from_slice(json).ok())
-        .ok_or_else(|| PackError(format!("{INFO_BLOB} is not valid")))?;
+        .ok_or_else(|| PackError(format!("{INFO_BLOB} lies outside the file")))?;
+    let info = parse_info(json)?;
     if info.format != INFO_FORMAT || info.version > INFO_VERSION {
         return refuse(format!(
             "{INFO_BLOB} says {} version {}; this reader reads {INFO_FORMAT} version {INFO_VERSION}",
@@ -940,6 +940,11 @@ fn classify(entries: &[IndexEntry], mmap: &Mmap) -> Result<Classified, PackError
     }
     let table = expert_table(&experts, &info)?;
     Ok((tensors, blobs, table, info))
+}
+
+/// Reads the [`INFO_BLOB`].
+fn parse_info(json: &[u8]) -> Result<PackInfo, PackError> {
+    serde_json::from_slice(json).map_err(|e| PackError(format!("{INFO_BLOB} is not valid: {e}")))
 }
 
 /// Checks that the expert entries are the same everywhere and number
@@ -1019,6 +1024,15 @@ fn expert_table(
 mod tests {
     use super::*;
     use ferrotensor_backend::q4::{dequantize, quantize_rows};
+
+    #[test]
+    fn an_info_blob_that_is_not_json_names_the_parse_error() {
+        let err = parse_info(b"{\"format\": ").unwrap_err().to_string();
+        assert!(
+            err.starts_with(&format!("{INFO_BLOB} is not valid: EOF while parsing")),
+            "{err}"
+        );
+    }
 
     #[test]
     fn layouts_name_their_encoding_and_back() {

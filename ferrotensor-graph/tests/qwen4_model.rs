@@ -2,10 +2,10 @@
 //! transformers 5.26.0: logits for every position of two 16-token prompts and
 //! the hyper-connection streams after layers 0 to 2.
 //!
-//! The GPU tests are `#[ignore]`d and need `QWEN4_TINY_FIXTURE` to name a
+//! The GPU tests are `#[ignore]`d and need `FERROTENSOR_QWEN4_TINY_FIXTURE` to name a
 //! directory with `config.json`, `model.safetensors` and one `.npy` file per
 //! array of the reference (`tokens`, `logits_<run>`, `hidden_<run>_<n>`). The
-//! pack test also needs `QWEN4_TINY_PACK` to name the fixture packed with
+//! pack test also needs `FERROTENSOR_QWEN4_TINY_PACK` to name the fixture packed with
 //! `ferrotensor pack`. Run them with
 //! `cargo test -p ferrotensor-graph --test qwen4_model -- --ignored --nocapture`.
 
@@ -207,9 +207,9 @@ fn exact() -> Qwen4Options {
 }
 
 #[test]
-#[ignore = "needs a GPU and QWEN4_TINY_FIXTURE"]
+#[ignore = "needs a GPU and FERROTENSOR_QWEN4_TINY_FIXTURE"]
 fn tiny_model_matches_transformers() {
-    let Some(dir) = fixture("QWEN4_TINY_FIXTURE") else {
+    let Some(dir) = fixture("FERROTENSOR_QWEN4_TINY_FIXTURE") else {
         return;
     };
     let source: Arc<dyn Qwen4Source> = Arc::new(DirSource::open(&dir).expect("checkpoint"));
@@ -219,9 +219,9 @@ fn tiny_model_matches_transformers() {
 }
 
 #[test]
-#[ignore = "needs a GPU and QWEN4_TINY_FIXTURE"]
+#[ignore = "needs a GPU and FERROTENSOR_QWEN4_TINY_FIXTURE"]
 fn three_expert_slots_give_the_same_logits() {
-    let Some(dir) = fixture("QWEN4_TINY_FIXTURE") else {
+    let Some(dir) = fixture("FERROTENSOR_QWEN4_TINY_FIXTURE") else {
         return;
     };
     let source: Arc<dyn Qwen4Source> = Arc::new(DirSource::open(&dir).expect("checkpoint"));
@@ -280,9 +280,9 @@ fn first_sequence(dir: &Path) -> Vec<u32> {
 /// block leaves the same state: the logits after it, and after every token
 /// that follows, equal those of a loop of full steps bit for bit.
 #[test]
-#[ignore = "needs a GPU and QWEN4_TINY_FIXTURE"]
+#[ignore = "needs a GPU and FERROTENSOR_QWEN4_TINY_FIXTURE"]
 fn a_prompt_without_the_head_gives_the_logits_of_a_loop_of_steps() {
-    let Some(dir) = fixture("QWEN4_TINY_FIXTURE") else {
+    let Some(dir) = fixture("FERROTENSOR_QWEN4_TINY_FIXTURE") else {
         return;
     };
     let ctx = pollster::block_on(WgpuContext::new());
@@ -393,9 +393,9 @@ fn check_one_token_chunks(dir: &Path, source: Arc<dyn Qwen4Source>, options: Qwe
 
 /// One-token chunks in a pool of 3 f32 slots that loads experts on the way.
 #[test]
-#[ignore = "needs a GPU and QWEN4_TINY_FIXTURE"]
+#[ignore = "needs a GPU and FERROTENSOR_QWEN4_TINY_FIXTURE"]
 fn a_chunk_of_one_token_gives_the_logits_of_a_step() {
-    let Some(dir) = fixture("QWEN4_TINY_FIXTURE") else {
+    let Some(dir) = fixture("FERROTENSOR_QWEN4_TINY_FIXTURE") else {
         return;
     };
     let source: Arc<dyn Qwen4Source> = Arc::new(DirSource::open(&dir).expect("checkpoint"));
@@ -485,9 +485,9 @@ fn check_chunks(
 
 /// Chunked prompts in a pool of 3 f32 slots, also against transformers.
 #[test]
-#[ignore = "needs a GPU and QWEN4_TINY_FIXTURE"]
+#[ignore = "needs a GPU and FERROTENSOR_QWEN4_TINY_FIXTURE"]
 fn a_chunked_prompt_gives_the_logits_and_the_greedy_tokens_of_a_loop_of_steps() {
-    let Some(dir) = fixture("QWEN4_TINY_FIXTURE") else {
+    let Some(dir) = fixture("FERROTENSOR_QWEN4_TINY_FIXTURE") else {
         return;
     };
     let source: Arc<dyn Qwen4Source> = Arc::new(DirSource::open(&dir).expect("checkpoint"));
@@ -502,10 +502,12 @@ fn a_chunked_prompt_gives_the_logits_and_the_greedy_tokens_of_a_loop_of_steps() 
 /// reading: on the step's thread, by the reader pool per wave, and with the
 /// guesses of the steps before and after a chunk.
 #[test]
-#[ignore = "needs a GPU, QWEN4_TINY_FIXTURE and QWEN4_TINY_PACK"]
+#[ignore = "needs a GPU, FERROTENSOR_QWEN4_TINY_FIXTURE and FERROTENSOR_QWEN4_TINY_PACK"]
 fn a_chunked_prompt_on_a_q4_pack_gives_the_greedy_tokens_of_a_loop_of_steps() {
-    let (Some(dir), Some(pack)) = (fixture("QWEN4_TINY_FIXTURE"), fixture("QWEN4_TINY_PACK"))
-    else {
+    let (Some(dir), Some(pack)) = (
+        fixture("FERROTENSOR_QWEN4_TINY_FIXTURE"),
+        fixture("FERROTENSOR_QWEN4_TINY_PACK"),
+    ) else {
         return;
     };
     for read_ahead in [
@@ -600,9 +602,9 @@ fn check_chunks_past_the_dense_limit(dir: &Path, tolerance: f32) {
 }
 
 #[test]
-#[ignore = "needs a GPU and QWEN4_TINY_FIXTURE"]
+#[ignore = "needs a GPU and FERROTENSOR_QWEN4_TINY_FIXTURE"]
 fn chunked_prompts_past_the_dense_limit_give_the_logits_of_a_loop_of_steps() {
-    let Some(dir) = fixture("QWEN4_TINY_FIXTURE") else {
+    let Some(dir) = fixture("FERROTENSOR_QWEN4_TINY_FIXTURE") else {
         return;
     };
     check_chunks_past_the_dense_limit(&dir, CHUNK_TOLERANCE);
@@ -731,9 +733,9 @@ fn check_state_roundtrip(dir: &Path, positions: usize) -> Vec<u8> {
 }
 
 #[test]
-#[ignore = "needs a GPU and QWEN4_TINY_FIXTURE"]
+#[ignore = "needs a GPU and FERROTENSOR_QWEN4_TINY_FIXTURE"]
 fn a_saved_state_gives_the_logits_of_the_run_it_came_from() {
-    let Some(dir) = fixture("QWEN4_TINY_FIXTURE") else {
+    let Some(dir) = fixture("FERROTENSOR_QWEN4_TINY_FIXTURE") else {
         return;
     };
     // 64 positions keep the attention dense; 2,100 are past the 2,051 where
@@ -757,9 +759,9 @@ fn a_saved_state_gives_the_logits_of_the_run_it_came_from() {
 }
 
 #[test]
-#[ignore = "needs a GPU and QWEN4_TINY_FIXTURE"]
+#[ignore = "needs a GPU and FERROTENSOR_QWEN4_TINY_FIXTURE"]
 fn resizing_the_pool_mid_sequence_keeps_the_logits_and_the_cache() {
-    let Some(dir) = fixture("QWEN4_TINY_FIXTURE") else {
+    let Some(dir) = fixture("FERROTENSOR_QWEN4_TINY_FIXTURE") else {
         return;
     };
     let source: Arc<dyn Qwen4Source> = Arc::new(DirSource::open(&dir).expect("checkpoint"));
@@ -769,10 +771,12 @@ fn resizing_the_pool_mid_sequence_keeps_the_logits_and_the_cache() {
 /// The same with the 4-bit slots of a pack, filled by the reader threads
 /// that guess the experts of the next layer.
 #[test]
-#[ignore = "needs a GPU, QWEN4_TINY_FIXTURE and QWEN4_TINY_PACK"]
+#[ignore = "needs a GPU, FERROTENSOR_QWEN4_TINY_FIXTURE and FERROTENSOR_QWEN4_TINY_PACK"]
 fn resizing_a_q4_pool_with_read_ahead_keeps_the_logits_and_the_cache() {
-    let (Some(dir), Some(pack)) = (fixture("QWEN4_TINY_FIXTURE"), fixture("QWEN4_TINY_PACK"))
-    else {
+    let (Some(dir), Some(pack)) = (
+        fixture("FERROTENSOR_QWEN4_TINY_FIXTURE"),
+        fixture("FERROTENSOR_QWEN4_TINY_PACK"),
+    ) else {
         return;
     };
     let source: Arc<dyn Qwen4Source> = Arc::new(PackSource::open(&pack).expect("pack"));
@@ -799,10 +803,12 @@ fn relative_error(a: &[f32], b: &[f32]) -> f64 {
 /// pack), measures the 4-bit error of every expert, and bounds how far the
 /// logits move.
 #[test]
-#[ignore = "needs a GPU, QWEN4_TINY_FIXTURE and QWEN4_TINY_PACK"]
+#[ignore = "needs a GPU, FERROTENSOR_QWEN4_TINY_FIXTURE and FERROTENSOR_QWEN4_TINY_PACK"]
 fn the_packed_tiny_model_stays_close_to_the_checkpoint() {
-    let (Some(dir), Some(pack)) = (fixture("QWEN4_TINY_FIXTURE"), fixture("QWEN4_TINY_PACK"))
-    else {
+    let (Some(dir), Some(pack)) = (
+        fixture("FERROTENSOR_QWEN4_TINY_FIXTURE"),
+        fixture("FERROTENSOR_QWEN4_TINY_PACK"),
+    ) else {
         return;
     };
     let dir_source: Arc<dyn Qwen4Source> = Arc::new(DirSource::open(&dir).expect("checkpoint"));
@@ -861,10 +867,12 @@ fn the_packed_tiny_model_stays_close_to_the_checkpoint() {
 /// multiplied, the GPU path decodes in f32 registers, so the two differ by
 /// that rounding and nothing else.
 #[test]
-#[ignore = "needs a GPU, QWEN4_TINY_FIXTURE and QWEN4_TINY_PACK"]
+#[ignore = "needs a GPU, FERROTENSOR_QWEN4_TINY_FIXTURE and FERROTENSOR_QWEN4_TINY_PACK"]
 fn q4_slots_give_the_logits_of_the_host_decoded_pack() {
-    let (Some(dir), Some(pack)) = (fixture("QWEN4_TINY_FIXTURE"), fixture("QWEN4_TINY_PACK"))
-    else {
+    let (Some(dir), Some(pack)) = (
+        fixture("FERROTENSOR_QWEN4_TINY_FIXTURE"),
+        fixture("FERROTENSOR_QWEN4_TINY_PACK"),
+    ) else {
         return;
     };
     let packed: Arc<dyn Qwen4Source> = Arc::new(PackSource::open(&pack).expect("pack"));

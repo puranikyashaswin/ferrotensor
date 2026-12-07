@@ -130,16 +130,17 @@ pub struct Policy {
     pub grow_step: usize,
     /// Most slots per layer an elastic pool grows to on a machine whose GPU
     /// shares the memory, unless the memory free at the start already fits
-    /// more. On an 8 GB M2 Air 32 slots gave the most tokens per second; 40
-    /// were slower and brought critical pressure.
+    /// more.
+    // On an 8 GB M2 Air 32 slots gave the most tokens per second; 40 were
+    // slower and brought critical pressure.
     pub grow_ceiling: usize,
     /// Memory that must stay free after a grow step, on top of the new slots.
-    /// macOS keeps about 1 GiB free by itself and moves other programs to
-    /// swap for it, so a margin near 1 GiB is met only for a moment after
-    /// the load: on an 8 GB M2 Air it held the pool at 16 slots, and 384 MiB
-    /// let it reach the 24 slots that ran with normal pressure. Under a
-    /// warning the check is left out: macOS keeps free memory low on purpose,
-    /// and swap growth is the signal that the pool is too big.
+    // macOS keeps about 1 GiB free by itself and moves other programs to
+    // swap for it, so a margin near 1 GiB is met only for a moment after the
+    // load: on an 8 GB M2 Air it held the pool at 16 slots, and 384 MiB let
+    // it reach the 24 slots that ran with normal pressure. Under a warning
+    // the check is left out: macOS keeps free memory low on purpose, and
+    // swap growth is the signal that the pool is too big.
     pub grow_margin: u64,
     /// Swap that keeps rising under a warning for this long halves the pool.
     /// A warning with flat swap is the normal working state of a full but

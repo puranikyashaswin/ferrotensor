@@ -12,7 +12,6 @@
 //! argument lists in that order with `tojson`.
 
 use super::Qwen4Error;
-use std::fmt::Write as _;
 
 /// FNV-1a 64 (see [`fnv1a`](super::fnv1a)) of the `chat_template.jinja` text
 /// this module was written against.
@@ -182,7 +181,7 @@ fn write_string(out: &mut String, text: &str) {
             '\u{8}' => out.push_str("\\b"),
             '\u{c}' => out.push_str("\\f"),
             c if (c as u32) < 0x20 => {
-                let _ = write!(out, "\\u{:04x}", c as u32);
+                out.push_str(&format!("\\u{:04x}", c as u32));
             }
             c => out.push(c),
         }

@@ -4,7 +4,7 @@
 //!
 //! The GPU tests are `#[ignore]`d; run them with
 //! `cargo test -p ferrotensor-graph --test qwen4_layers -- --ignored --nocapture`.
-//! The tiny-checkpoint test also needs `QWEN4_TINY_FIXTURE` to name a directory
+//! The tiny-checkpoint test also needs `FERROTENSOR_QWEN4_TINY_FIXTURE` to name a directory
 //! with `config.json`, `model.safetensors` and one `.npy` file per array of the
 //! reference (`tokens`, `hidden_<run>_<n>`, `ngram_rows_<run>_layer1`).
 
@@ -844,10 +844,10 @@ fn host_moe(ckpt: &Checkpoint, layer: usize, x: &[f64], cfg: &serde_json::Value)
 }
 
 #[test]
-#[ignore = "needs a GPU and QWEN4_TINY_FIXTURE"]
+#[ignore = "needs a GPU and FERROTENSOR_QWEN4_TINY_FIXTURE"]
 fn tiny_qwen4_layers_match_transformers() {
-    let Ok(dir) = std::env::var("QWEN4_TINY_FIXTURE") else {
-        eprintln!("skipping: set QWEN4_TINY_FIXTURE to the tiny fixture directory");
+    let Ok(dir) = std::env::var("FERROTENSOR_QWEN4_TINY_FIXTURE") else {
+        eprintln!("skipping: set FERROTENSOR_QWEN4_TINY_FIXTURE to the tiny fixture directory");
         return;
     };
     let dir = std::path::PathBuf::from(dir);

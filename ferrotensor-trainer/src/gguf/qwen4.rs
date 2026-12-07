@@ -2072,15 +2072,16 @@ mod tests {
         assert!(!is_qwen4_model(&dir.join("none")));
     }
 
-    /// The tiny Qwen4 fixture (`FERROTENSOR_QWEN4_TINY`, a model directory in
+    /// The tiny Qwen4 fixture (`FERROTENSOR_QWEN4_TINY_FIXTURE`, a model directory in
     /// the layout of the real checkpoint: `model.language_model.` names, fused
     /// experts, a vision stub and a 128-shard n-gram table): packed with a hot
     /// map, every expert and the embedding read back as the host
     /// dequantization of the source. Skipped when the variable is unset.
     #[test]
     fn the_tiny_fixture_packs_and_reads_back() {
-        let Some(fixture) = std::env::var_os("FERROTENSOR_QWEN4_TINY").map(PathBuf::from) else {
-            eprintln!("FERROTENSOR_QWEN4_TINY is not set; skipping");
+        let Some(fixture) = std::env::var_os("FERROTENSOR_QWEN4_TINY_FIXTURE").map(PathBuf::from)
+        else {
+            eprintln!("FERROTENSOR_QWEN4_TINY_FIXTURE is not set; skipping");
             return;
         };
         let dir = temp_dir("qwen4_tiny");

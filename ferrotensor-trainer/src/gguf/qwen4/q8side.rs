@@ -446,7 +446,7 @@ mod tests {
             .fold(0.0, f32::max)
     }
 
-    /// The tiny Qwen4 fixture (`FERROTENSOR_QWEN4_TINY`) with a sidecar of
+    /// The tiny Qwen4 fixture (`FERROTENSOR_QWEN4_TINY_FIXTURE`) with a sidecar of
     /// its attention, Gated DeltaNet and shared expert matrices. The GPU's
     /// 8-bit projections give the logits of the same values decoded on the
     /// host; the sidecar alone moves the logits of the checkpoint far less
@@ -459,8 +459,9 @@ mod tests {
             eprintln!("skipping the GPU sidecar test; set FERROTENSOR_RUN_GPU_TESTS=1");
             return;
         }
-        let Some(fixture) = std::env::var_os("FERROTENSOR_QWEN4_TINY").map(PathBuf::from) else {
-            eprintln!("FERROTENSOR_QWEN4_TINY is not set; skipping");
+        let Some(fixture) = std::env::var_os("FERROTENSOR_QWEN4_TINY_FIXTURE").map(PathBuf::from)
+        else {
+            eprintln!("FERROTENSOR_QWEN4_TINY_FIXTURE is not set; skipping");
             return;
         };
         let dir = temp_dir("q8_sidecar_tiny");

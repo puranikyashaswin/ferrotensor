@@ -361,11 +361,12 @@ fn read_probe(gpu: GpuMemory) -> Option<admission::MemoryProbe> {
     })
 }
 
-/// Prompt tokens per chunk without `--prefill-chunk`. On an Apple M2 Air
-/// (8 GB) a chunk of 16 ran a 274-token prompt of Qwen4-35B-A3B in 31.1 s
-/// against 54.8 s token by token, and a 1,008-token prompt in 181.8 s against
-/// 214.4 s. A chunk of 32 read fewer bytes than that and still took longer
-/// before the few-row 4-bit kernel (68.8 s against 50.3 s).
+/// Prompt tokens per chunk without `--prefill-chunk`.
+// On an Apple M2 Air (8 GB) a chunk of 16 ran a 274-token prompt of
+// Qwen4-35B-A3B in 31.1 s against 54.8 s token by token, and a 1,008-token
+// prompt in 181.8 s against 214.4 s. A chunk of 32 read fewer bytes than that
+// and still took longer before the few-row 4-bit kernel (68.8 s against
+// 50.3 s).
 const DEFAULT_PREFILL_CHUNK: usize = 16;
 
 /// Tokens between two looks at the swap and the memory pressure.
@@ -1983,9 +1984,9 @@ mod tests {
     /// its margin and to 3 under critical pressure; the logits it then gives
     /// are those of a run with every expert resident, bit for bit.
     #[test]
-    #[ignore = "needs a GPU and QWEN4_TINY_MODEL"]
+    #[ignore = "needs a GPU and FERROTENSOR_QWEN4_TINY_MODEL"]
     fn a_calm_machine_grows_and_swap_and_pressure_shrink_the_pool_of_a_running_model() {
-        let Some(dir) = std::env::var_os("QWEN4_TINY_MODEL").map(PathBuf::from) else {
+        let Some(dir) = std::env::var_os("FERROTENSOR_QWEN4_TINY_MODEL").map(PathBuf::from) else {
             return;
         };
         let config = load_config(&Qwen4Input::Dir(dir.clone())).expect("config");
@@ -2155,10 +2156,11 @@ mod tests {
         assert!(err.to_string().contains("<think>"), "{err}");
     }
 
-    /// The real tokenizer of a pack, when `QWEN4_TOKENIZER_JSON` names it.
+    /// The real tokenizer of a pack, when `FERROTENSOR_QWEN4_TOKENIZER_JSON` names it.
     #[test]
     fn the_real_tokenizer_gives_the_ids_of_the_chat_template() {
-        let Some(path) = std::env::var_os("QWEN4_TOKENIZER_JSON").map(PathBuf::from) else {
+        let Some(path) = std::env::var_os("FERROTENSOR_QWEN4_TOKENIZER_JSON").map(PathBuf::from)
+        else {
             return;
         };
         let json = read_text(&path).expect("read");

@@ -1,8 +1,8 @@
 //! The runtime trace of a Qwen4 run against counters worked out by an
 //! independent replay, and its cost on the tiny fixture.
 //!
-//! Needs a GPU and `QWEN4_TINY_FIXTURE` (the checkpoint directory); the
-//! 4-bit tests also need `QWEN4_TINY_PACK`. Run with `--ignored`.
+//! Needs a GPU and `FERROTENSOR_QWEN4_TINY_FIXTURE` (the checkpoint directory); the
+//! 4-bit tests also need `FERROTENSOR_QWEN4_TINY_PACK`. Run with `--ignored`.
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
@@ -224,9 +224,9 @@ fn slots3(q4: bool) -> Qwen4Options {
 }
 
 #[test]
-#[ignore = "needs a GPU and QWEN4_TINY_FIXTURE"]
+#[ignore = "needs a GPU and FERROTENSOR_QWEN4_TINY_FIXTURE"]
 fn trace_counters_of_f16_slots_match_the_replay() {
-    let Some(dir) = fixture("QWEN4_TINY_FIXTURE") else {
+    let Some(dir) = fixture("FERROTENSOR_QWEN4_TINY_FIXTURE") else {
         return;
     };
     let cfg = config(&dir);
@@ -236,10 +236,12 @@ fn trace_counters_of_f16_slots_match_the_replay() {
 }
 
 #[test]
-#[ignore = "needs a GPU, QWEN4_TINY_FIXTURE and QWEN4_TINY_PACK"]
+#[ignore = "needs a GPU, FERROTENSOR_QWEN4_TINY_FIXTURE and FERROTENSOR_QWEN4_TINY_PACK"]
 fn trace_counters_of_q4_slots_match_the_replay() {
-    let (Some(dir), Some(pack)) = (fixture("QWEN4_TINY_FIXTURE"), fixture("QWEN4_TINY_PACK"))
-    else {
+    let (Some(dir), Some(pack)) = (
+        fixture("FERROTENSOR_QWEN4_TINY_FIXTURE"),
+        fixture("FERROTENSOR_QWEN4_TINY_PACK"),
+    ) else {
         return;
     };
     let source: Arc<dyn Qwen4Source> = Arc::new(PackSource::open(&pack).expect("pack"));
@@ -284,10 +286,12 @@ fn traced_prompt(
 /// the loop of steps records for it in every layer, and counters that add up
 /// to the loads of the chunks: each load is one read of one pack entry.
 #[test]
-#[ignore = "needs a GPU, QWEN4_TINY_FIXTURE and QWEN4_TINY_PACK"]
+#[ignore = "needs a GPU, FERROTENSOR_QWEN4_TINY_FIXTURE and FERROTENSOR_QWEN4_TINY_PACK"]
 fn a_traced_chunked_prompt_records_the_picks_of_the_steps_and_its_own_reads() {
-    let (Some(dir), Some(pack)) = (fixture("QWEN4_TINY_FIXTURE"), fixture("QWEN4_TINY_PACK"))
-    else {
+    let (Some(dir), Some(pack)) = (
+        fixture("FERROTENSOR_QWEN4_TINY_FIXTURE"),
+        fixture("FERROTENSOR_QWEN4_TINY_PACK"),
+    ) else {
         return;
     };
     let cfg = config(&dir);
@@ -329,10 +333,12 @@ fn q4_with(read_ahead: ReadAheadMode, threads: usize) -> Qwen4Options {
 }
 
 #[test]
-#[ignore = "needs a GPU, QWEN4_TINY_FIXTURE and QWEN4_TINY_PACK"]
+#[ignore = "needs a GPU, FERROTENSOR_QWEN4_TINY_FIXTURE and FERROTENSOR_QWEN4_TINY_PACK"]
 fn trace_counters_with_read_ahead_match_the_replay() {
-    let (Some(dir), Some(pack)) = (fixture("QWEN4_TINY_FIXTURE"), fixture("QWEN4_TINY_PACK"))
-    else {
+    let (Some(dir), Some(pack)) = (
+        fixture("FERROTENSOR_QWEN4_TINY_FIXTURE"),
+        fixture("FERROTENSOR_QWEN4_TINY_PACK"),
+    ) else {
         return;
     };
     for (mode, threads) in [
@@ -349,10 +355,12 @@ fn trace_counters_with_read_ahead_match_the_replay() {
 /// Read-ahead moves bytes earlier and never changes which experts run, so
 /// the logits of every step are bit for bit those of the serial reads.
 #[test]
-#[ignore = "needs a GPU, QWEN4_TINY_FIXTURE and QWEN4_TINY_PACK"]
+#[ignore = "needs a GPU, FERROTENSOR_QWEN4_TINY_FIXTURE and FERROTENSOR_QWEN4_TINY_PACK"]
 fn logits_with_read_ahead_equal_the_serial_reads() {
-    let (Some(dir), Some(pack)) = (fixture("QWEN4_TINY_FIXTURE"), fixture("QWEN4_TINY_PACK"))
-    else {
+    let (Some(dir), Some(pack)) = (
+        fixture("FERROTENSOR_QWEN4_TINY_FIXTURE"),
+        fixture("FERROTENSOR_QWEN4_TINY_PACK"),
+    ) else {
         return;
     };
     let cfg = config(&dir);
@@ -389,10 +397,12 @@ fn logits_with_read_ahead_equal_the_serial_reads() {
 /// bit for bit those of the serial reads), and the experts per token fall
 /// below `top_k`. With a threshold of 0 every token uses `top_k` experts.
 #[test]
-#[ignore = "needs a GPU, QWEN4_TINY_FIXTURE and QWEN4_TINY_PACK"]
+#[ignore = "needs a GPU, FERROTENSOR_QWEN4_TINY_FIXTURE and FERROTENSOR_QWEN4_TINY_PACK"]
 fn skipped_experts_are_not_read_and_every_mode_runs_the_same_ones() {
-    let (Some(dir), Some(pack)) = (fixture("QWEN4_TINY_FIXTURE"), fixture("QWEN4_TINY_PACK"))
-    else {
+    let (Some(dir), Some(pack)) = (
+        fixture("FERROTENSOR_QWEN4_TINY_FIXTURE"),
+        fixture("FERROTENSOR_QWEN4_TINY_PACK"),
+    ) else {
         return;
     };
     let cfg = config(&dir);
@@ -455,10 +465,12 @@ fn skipped_experts_are_not_read_and_every_mode_runs_the_same_ones() {
 /// alternating, 30 rounds; the median of the paired differences, and the
 /// cost of the pushes alone.
 #[test]
-#[ignore = "needs a GPU, QWEN4_TINY_FIXTURE and QWEN4_TINY_PACK"]
+#[ignore = "needs a GPU, FERROTENSOR_QWEN4_TINY_FIXTURE and FERROTENSOR_QWEN4_TINY_PACK"]
 fn always_on_trace_costs_under_one_percent_of_the_token_time() {
-    let (Some(dir), Some(pack)) = (fixture("QWEN4_TINY_FIXTURE"), fixture("QWEN4_TINY_PACK"))
-    else {
+    let (Some(dir), Some(pack)) = (
+        fixture("FERROTENSOR_QWEN4_TINY_FIXTURE"),
+        fixture("FERROTENSOR_QWEN4_TINY_PACK"),
+    ) else {
         return;
     };
     let cfg = config(&dir);
