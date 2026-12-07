@@ -3,8 +3,9 @@
 //! [`read_pack_index`] checks the bytes of a file and returns its index.
 //! [`PackFile`] maps a file, checks that its entries agree with each other
 //! and gives out the tensors and blobs of the tail. The writer is
-//! `ferrotensor_trainer::gguf::pack`; the layout is described in
-//! `notes/format-2026-12-04` of the repository.
+//! `ferrotensor_trainer::gguf::pack`. The tail starts with a 64-byte header
+//! (magic `FTPK`) that the JSON index follows, and every blob of the tail
+//! starts on a 16 KiB boundary.
 
 use crate::{Lfm2Config, LoaderError, ModelLoader};
 use memmap2::Mmap;

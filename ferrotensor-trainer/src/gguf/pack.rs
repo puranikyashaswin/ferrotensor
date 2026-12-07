@@ -9,7 +9,7 @@
 //! layout the kernels read today, which is the transpose of the `[out, in]`
 //! rows the GGUF part shares with llama.cpp), the optional LoRA adapter, and
 //! the tokenizer and config files. [`read_pack_index`] checks a file and
-//! returns its index. The layout is described in `notes/format-2026-12-04`.
+//! returns its index.
 
 use super::{
     gguf_header, prepare_export, write_tensor, write_zeros, GgufPrecision, GgufTensor, MetaValue,
