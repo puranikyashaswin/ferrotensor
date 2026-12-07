@@ -716,7 +716,7 @@ struct GenerateArgs {
     trace: Option<PathBuf>,
     /// Qwen4 mixture-of-experts models only: write the hidden states (the
     /// four streams) after every layer for every prompt token to DIR, as
-    /// `layer_NN.f32` files of little-endian f32 laid out [token][stream][hidden],
+    /// `layer_NN.f32` files of little-endian f32 laid out `[token][stream][hidden]`,
     /// with `manifest.json` and `logits_last.f32`, to compare with
     /// transformers. Use --f32-weights for a close comparison.
     #[arg(long, value_name = "DIR")]
