@@ -24,8 +24,8 @@ the [Tested](#tested) table, with the machine named.
   about 140 GB, and delete the original afterwards if you like. The pack
   needs only its own 30.1 GiB to run.
 - A fast internal SSD. On every token the runtime reads the experts that are
-  not in the pool. In the Linux run below, about 1.0 s of the 1.16 s of a
-  token was waiting for these reads.
+  not in the pool. In the first Linux run below, about 1.0 s of the 1.16 s
+  of a token was waiting for these reads.
 - Rust 1.88 or newer, and a C toolchain for your system.
 
 ## Get the weights
@@ -47,8 +47,9 @@ The pack stores its own `tokenizer.json`.
 
 `pack` also takes `--hot-map FILE`, a JSON file of the form
 `{"layers": [[expert ids, hottest first], ...]}` that orders the experts of
-each layer in the file. It is optional. The Linux run in the table below used
-one. This page does not claim an effect of it on speed.
+each layer in the file. It is optional. The first Linux run in the table below
+used one; the second did not and gave the same text. This page does not claim
+an effect of it on speed.
 
 ## Build and check
 
@@ -206,6 +207,7 @@ awake between submissions; the Mac rows below say where it was on.
 | Other build errors | Run `rustup update stable` and build again. |
 | Slow replies | The first reply is the slowest. If every reply is slow, check that no other program uses the GPU (`nvidia-smi`) and that the pack is on the internal SSD. |
 | `hf download` warns about a missing token | Harmless for this public repository. |
+| `generate` or `chat` prints warnings that a token "was expected to have ID" a number "but was given ID 'None'" | Printed while the tokenizer stored in the pack loads. In the second Linux run below the text was the same as in the first, which used a separate tokenizer file. |
 | A warning that `huggingface_hub` has no `cli` extra | Harmless. The `hf` command still works. |
 | `generate` says it cannot find `tokenizer.json` | A pack made by an older version keeps it in a folder named like the pack plus `.tokenizer`, for example `qwen4-35b-a3b-q4.ft.gguf.tokenizer/`. Pack again with this version. |
 
@@ -214,12 +216,17 @@ awake between submissions; the Mac rows below say where it was on.
 | Machine | OS | GPU | What was run | Result |
 |---|---|---|---|---|
 | AWS g6.xlarge: 4 vCPU, 16 GB RAM, checkpoint and pack on local NVMe | Ubuntu 24.04, NVIDIA driver 595.112.07, Rust 1.100.1 | NVIDIA L4 (24 GB), Vulkan | The steps of this page, commit 8668a6b, no token. Pack made with a hot map. | Build 117 s, passed. `info --check`: 8 of 8 passed. `hf download` of 106 GB in 567 s. `pack` in 310 s, 32,305,540,729 bytes. `generate`, 32 tokens, 8 slots, answered "Paris": 0.85 tok/s on the first run (prefill 5.09 s) and 0.95 tok/s with `--vram-mib 6000` (prefill 2.87 s). Chat, 2 turns: 1.25 and 1.19 tok/s. Peak GPU memory 2.5 to 2.7 GB (`nvidia-smi`). About 1.0 s of 1.16 s per token was disk wait. |
+| AWS g6.xlarge: 4 vCPU, 16 GB RAM, checkpoint and pack on local NVMe (a second box) | Same as above | NVIDIA L4 (24 GB), Vulkan | The commands of this page exactly as written, commit 8668a6b, no token. Pack made without a hot map. No tokenizer file next to the pack. | Build 117 s, passed. `info --check`: 8 of 8 passed. `hf download` in 568 s. `pack` in 296 s, 32,305,540,729 bytes. First test answered "Paris" with the same 32 tokens as the run above: 4.17 tok/s, prefill 5.12 s. Chat, 2 turns, both correct: 9.40 and 7.84 tok/s. Peak GPU memory 2,532 MiB (`nvidia-smi`). |
 | Apple M2 Air, 8 GB | macOS, Metal | Apple M2 (8 GB shared) | `generate --raw`, the flags of this page, 8 slots, 32 tokens, earlier commits of this work (d76fa53 to 4b885ae), other programs open, `FERROTENSOR_GPU_CLOCK_HOLD=1` | Decode 4.7 to 6.1 tok/s over runs (one run each, noise about 20%). Peak footprint 2.2 to 2.4 GB. |
 | Apple M2 Air, 8 GB | macOS, Metal | Apple M2 (8 GB shared) | `generate --raw --hyper-q4 --no-q8-sidecar --expert-slots 32 --read-ahead predict`, 96 tokens, earlier commit, other programs open | Median 7.0 tok/s without the clock hold and 7.8 tok/s with it (17 pairs of runs). Footprint about 4.1 GB. 40 slots ended in a stop for critical memory pressure. |
 | Laptop, 22.6 GiB RAM | Linux (CachyOS), NVIDIA driver 620.85.02, Mesa 26.3.1 | NVIDIA RTX 4050 Laptop (6 GB), Vulkan | `info --check` on 0.7.4 | Passed: 8 of 8 checks. Qwen4 was not run. |
 | Same laptop | Same | AMD Radeon 880M (integrated), Vulkan RADV | `info --check` on 0.7.4, with `VK_DRIVER_FILES` set | Passed: 3 of 3 basic checks. Qwen4 was not run. |
 | Laptop with an NVIDIA RTX 3050 Laptop GPU | Windows 11 with WSL2 (Arch), driver 621.14 | RTX 3050 Laptop, not reached | `info --check` on 0.7.4 | WSL2 gave wgpu no GPU: the only adapter was the llvmpipe CPU renderer. Qwen4 was not run. |
 | Windows machine | Windows 11, native | Any | The steps of this page | Not yet tested. |
+
+The two L4 runs gave the same text, but the second decoded about 5 times
+faster. The pack order, the box and the file cache differ between them, and
+the cause is not isolated.
 
 The Mac rows come from runs of the earlier local branches this work grew
 from, not from the commit of the Linux row.
