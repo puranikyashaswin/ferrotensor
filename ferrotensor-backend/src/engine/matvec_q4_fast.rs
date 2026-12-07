@@ -43,9 +43,6 @@ pub(super) struct Q4Fast {
     kernels: Mutex<HashMap<Q4FastConfig, Arc<Kernel>>>,
     /// The few-row variants, by config and number of rows.
     row_kernels: Mutex<HashMap<(Q4FastConfig, u32), Arc<Kernel>>>,
-    /// False when `FERROTENSOR_Q4_MATVEC=old` keeps the router on the
-    /// one-word-per-thread kernel, read once when the engine is built.
-    enabled: bool,
 }
 
 impl Q4Fast {
@@ -53,7 +50,6 @@ impl Q4Fast {
         Self {
             kernels: Mutex::new(HashMap::new()),
             row_kernels: Mutex::new(HashMap::new()),
-            enabled: std::env::var("FERROTENSOR_Q4_MATVEC").map_or(true, |v| v != "old"),
         }
     }
 }
@@ -175,10 +171,10 @@ impl ComputeEngine {
     }
 
     /// The variant the router picks for `n` columns on this device.
-    // Measured on an Apple M2 (5 December 2026, examples/q4_matvec_bench): 4
-    // columns per simdgroup with subgroupAdd reach 77 to 87 GB/s of GPU time
-    // on the dense projections and the LM-head chunks; without subgroup
-    // operations 8 columns hide the slower reduction on wide products.
+    // Measured on an Apple M2 (5 December 2026): 4 columns per simdgroup
+    // with subgroupAdd reach 77 to 87 GB/s of GPU time on the dense
+    // projections and the LM-head chunks; without subgroup operations 8
+    // columns hide the slower reduction on wide products.
     #[doc(hidden)]
     pub fn q4_fast_config(&self, ctx: &WgpuContext, n: u32) -> Q4FastConfig {
         let subgroup = self.q4_fast_subgroups(ctx);
@@ -193,8 +189,7 @@ impl ComputeEngine {
     /// Whether the router sends a one-row product with this 4-bit `b` to the fast kernel.
     // Metal on an Apple GPU only: the kernel is measured nowhere else.
     pub(super) fn q4_fast_routes(&self, ctx: &WgpuContext, b: &UnifiedTensor, k: u32) -> bool {
-        self.q4_fast.enabled
-            && routes(b.dtype, b.q4_group().map(|g| g.size()), k)
+        routes(b.dtype, b.q4_group().map(|g| g.size()), k)
             && ctx.adapter.get_info().backend == wgpu::Backend::Metal
             && ctx.adapter.get_info().name.starts_with("Apple")
     }

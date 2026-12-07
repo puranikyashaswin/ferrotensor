@@ -4,7 +4,7 @@
 //! so a cached copy only takes memory the model needs. macOS offers
 //! `fcntl(F_NOCACHE)` for this; the read must also go to a page-aligned
 //! buffer with a length that is a multiple of 16 KiB, or the kernel serves
-//! it through the cache anyway (measured in notes/project-ferro/IO-REPLAY.md).
+//! it through the cache anyway.
 
 use std::fs::File;
 

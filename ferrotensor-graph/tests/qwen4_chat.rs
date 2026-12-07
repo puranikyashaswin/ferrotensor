@@ -3,8 +3,8 @@
 //! model): the rendered text and the token ids of 8 conversations.
 //!
 //! The reference is `tests/data/qwen4_chat_reference.json`, made by
-//! `notes/format-2026-12-04/qwen4-ferro/chat/make_chat_reference.py` on the
-//! RACC2 CPU venv. The ids need the real `tokenizer-compat` directory:
+//! `scripts/gen_qwen4_chat_reference.py` with transformers 5.26.0 on a CPU.
+//! The ids need the real `tokenizer-compat` directory:
 //! set `QWEN4_COMPAT_DIR` to it (`tokenizer.json`, `tokenizer_config.json`
 //! and, to check the template hash, `chat_template.jinja`).
 

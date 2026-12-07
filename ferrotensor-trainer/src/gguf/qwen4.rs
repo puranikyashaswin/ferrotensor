@@ -1927,9 +1927,10 @@ mod tests {
     fn the_real_checkpoint_plans_for_the_runtime() {
         use ferrotensor_graph::qwen4::required_tensors;
         use ferrotensor_loader::qwen4_config::Qwen4Config;
-        let config =
-            Qwen4Config::from_json(include_str!("../../tests/data/qwen4_real_config.json"))
-                .unwrap();
+        let config = Qwen4Config::from_json(include_str!(
+            "../../../ferrotensor-loader/tests/data/qwen4_real_config.json"
+        ))
+        .unwrap();
         let table = read_table(include_str!("../../tests/data/qwen4_real_tensors.txt"));
         assert_eq!(table.len(), 1466);
         let plan = plan_pack(&table).unwrap();
