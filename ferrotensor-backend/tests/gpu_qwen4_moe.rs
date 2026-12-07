@@ -7,7 +7,9 @@
 //! ```
 //!
 //! `FERROTENSOR_QWEN4_TINY_FIXTURE` may name the directory of the tiny Qwen4
-//! checkpoint (the one with `model.safetensors`); the fixture tests then run
+//! checkpoint in the layout of the real one (`model.safetensors` with the text
+//! tensors under `model.language_model.` and the fused `experts.gate_up_proj`
+//! and `experts.down_proj`); the fixture tests then run
 //! the MoE weights of its layers 0 and 3, and are skipped without it.
 
 #![allow(clippy::unwrap_used, clippy::panic, clippy::too_many_arguments)]
@@ -859,25 +861,29 @@ fn the_calls_refuse_what_they_cannot_run() {
 
 /// The MoE weights of one layer of the tiny fixture.
 fn fixture_block(st: &st::Safetensors, layer: usize) -> BlockRef {
-    let name = |s: &str| format!("model.layers.{layer}.mlp.{s}");
+    let name = |s: &str| format!("model.language_model.layers.{layer}.mlp.{s}");
     let f32s = |s: &str| -> Vec<f32> { st.f64s(&name(s)).into_iter().map(|v| v as f32).collect() };
     let router = f32s("gate.weight");
     let hidden = st.shape(&name("gate.weight"))[1];
     let e = st.shape(&name("gate.weight"))[0];
-    let inter = st.shape(&name("experts.0.gate_proj.weight"))[0];
-    let expert = |prefix: &str| Expert {
-        // Gate rows first, then up rows: the fused layout.
-        gate_up: [
-            f32s(&format!("{prefix}.gate_proj.weight")),
-            f32s(&format!("{prefix}.up_proj.weight")),
-        ]
-        .concat(),
-        down: f32s(&format!("{prefix}.down_proj.weight")),
-    };
+    // experts.gate_up_proj is [E, 2 * inter, hidden] with the gate rows first,
+    // the fused layout of the block; experts.down_proj is [E, hidden, inter].
+    let inter = st.shape(&name("experts.down_proj"))[2];
+    let gate_up = f32s("experts.gate_up_proj");
+    let down = f32s("experts.down_proj");
+    let shared = |s: &str| f32s(&format!("shared_expert.{s}.weight"));
     BlockRef {
         router,
-        experts: (0..e).map(|i| expert(&format!("experts.{i}"))).collect(),
-        shared: expert("shared_expert"),
+        experts: (0..e)
+            .map(|i| Expert {
+                gate_up: gate_up[i * 2 * inter * hidden..(i + 1) * 2 * inter * hidden].to_vec(),
+                down: down[i * hidden * inter..(i + 1) * hidden * inter].to_vec(),
+            })
+            .collect(),
+        shared: Expert {
+            gate_up: [shared("gate_proj"), shared("up_proj")].concat(),
+            down: shared("down_proj"),
+        },
         shared_gate: f32s("shared_expert_gate.weight"),
         hidden,
         inter,

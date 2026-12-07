@@ -7,7 +7,8 @@
 //! ```
 //!
 //! `FERROTENSOR_QWEN4_TINY_FIXTURE` may name the directory of the tiny Qwen4
-//! checkpoint (the one with `model.safetensors`); the fixture test then runs
+//! checkpoint in the layout of the real one (`model.safetensors` with the text
+//! tensors under `model.language_model.`); the fixture test then runs
 //! the attention weights of its layer 3, and is skipped without it.
 
 #![allow(clippy::unwrap_used, clippy::panic, clippy::too_many_arguments)]
@@ -478,9 +479,11 @@ fn the_tiny_fixture_layer_matches_the_reference() {
         head_dim: 256,
         rot_dim: 64,
     };
-    let hidden = st.shape("model.layers.3.self_attn.q_proj.weight")[1];
+    let hidden = st.shape("model.language_model.layers.3.self_attn.q_proj.weight")[1];
     let proj = |name: &str, x: &[f32]| -> Vec<f32> {
-        let w = st.f64s(&format!("model.layers.3.self_attn.{name}.weight"));
+        let w = st.f64s(&format!(
+            "model.language_model.layers.3.self_attn.{name}.weight"
+        ));
         let rows = w.len() / hidden;
         (0..rows)
             .map(|r| {
@@ -500,10 +503,12 @@ fn the_tiny_fixture_layer_matches_the_reference() {
         v.extend(proj("v_proj", row));
     }
     let to_f32 = |name: &str| -> Vec<f32> {
-        st.f64s(&format!("model.layers.3.self_attn.{name}.weight"))
-            .into_iter()
-            .map(|v| v as f32)
-            .collect()
+        st.f64s(&format!(
+            "model.language_model.layers.3.self_attn.{name}.weight"
+        ))
+        .into_iter()
+        .map(|v| v as f32)
+        .collect()
     };
     let inp = Inputs {
         qg,
