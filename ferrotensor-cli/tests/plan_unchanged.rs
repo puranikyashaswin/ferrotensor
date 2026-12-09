@@ -1,7 +1,6 @@
-//! `ferrotensor plan` for fine-tuning gives the output it gave before
-//! `--task pretrain` existed. The golden file holds the output of ten calls
-//! taken from the build before that flag, without the lines that name the
-//! GPU, which differ from machine to machine.
+//! `ferrotensor plan` for fine-tuning prints what the build before
+//! `--task pretrain` printed, apart from the lines that name the GPU, which
+//! differ from machine to machine.
 
 #![allow(clippy::expect_used, clippy::panic)]
 
