@@ -207,7 +207,7 @@ a record that lacks `prompt`, `chosen` or `rejected`, or with no usable pair;
 a `--q4-modules` / `--q4-skip` selection that matches no
 weight; `--q8-weights` with a file of trained base weights or with `--task dpo`;
 a dataset with no usable examples or with a line that does not parse (`error` names the line); no GPU adapter;
-`plan` or `finetune` finding no configuration that fits; `train` or
+`plan` finding no configuration that fits, or `finetune` finding none that fits a known budget (with an assumed budget `finetune` prints a note and goes on); `train` or
 `finetune` with a `--lora-plus-ratio` that is not finite and above 0, with
 `--rslora` or `--lora-plus-ratio` and a `--train-modules` other than `lora`,
 with `--lora-plus-ratio` when no `lora_B` matrix trains, or with `--resume`
@@ -238,8 +238,9 @@ of an `lm_head` tied to them, and alpha 0, which llama.cpp reads as scale
 `--layers`, `--hidden`, `--heads` or `--mlp-hidden`, or one that no shape reaches
 within 5 percent at the `--vocab-size` (the embedding and the head alone can be
 above it; `error` names the nearest and the smallest count), a model whose weights,
-gradients and optimizer state alone are larger than the memory budget (`--memory-mib`,
-`--vram-mib`; `--force` trains anyway), a model size the kernels
+gradients and optimizer state alone are larger than a known memory budget (a flag,
+the NVIDIA query or the system RAM share of a GPU that shares it; an assumed budget
+prints a note and goes on; `--force` trains anyway), a model size the kernels
 cannot run (`--hidden` not a multiple of `--heads`, an odd head size or one
 above 128), a `--seq-len` above `--context`, an `--out` that already holds
 `model.safetensors` or `init/` without `--resume`, `--resume` without
