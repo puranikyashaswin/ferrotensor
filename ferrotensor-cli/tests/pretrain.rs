@@ -61,6 +61,42 @@ fn pretrain(corpus: &Path, out: &Path, extra: &[&str]) -> Output {
     ferrotensor(&args)
 }
 
+/// `--params` conflicts with the four size flags and refuses sizes outside
+/// 1 million to 2 billion, all with exit code 2 before anything is written.
+#[test]
+fn params_conflicts_with_the_size_flags_and_refuses_bad_sizes() {
+    let dir = common::TempDir::new("pretrain-params");
+    let corpus = dir.path().join("corpus.txt");
+    std::fs::write(&corpus, SENTENCE.repeat(4)).expect("write corpus");
+    let out = dir.path().join("model");
+    for (extra, message) in [
+        (&["--params", "10m", "--hidden", "64"][..], "--hidden"),
+        (&["--params", "10m", "--layers", "2"][..], "--layers"),
+        (&["--params", "10m", "--heads", "4"][..], "--heads"),
+        (
+            &["--params", "10m", "--mlp-hidden", "256"][..],
+            "--mlp-hidden",
+        ),
+        (&["--params", "3b"][..], "between 1m and 2b"),
+        (&["--params", "0"][..], "between 1m and 2b"),
+        (&["--params", "abc"][..], "not a size"),
+    ] {
+        let mut args = vec!["pretrain", "--data", s(&corpus), "--out", s(&out)];
+        args.extend_from_slice(extra);
+        let run = ferrotensor(&args);
+        assert_eq!(
+            run.status.code(),
+            Some(2),
+            "{extra:?}: {}",
+            text(&run.stderr)
+        );
+        assert!(text(&run.stdout).is_empty(), "{extra:?}");
+        let stderr = text(&run.stderr);
+        assert!(stderr.contains(message), "{extra:?}: {stderr}");
+    }
+    assert!(!out.exists(), "nothing is written for invalid input");
+}
+
 #[test]
 fn invalid_sizes_and_a_missing_corpus_exit_with_2() {
     let dir = common::TempDir::new("pretrain-flags");
@@ -263,6 +299,12 @@ fn pretrain_learns_a_repeated_sentence_and_the_directory_reloads() {
     assert_eq!(summary["vocab_size"], 259);
     assert_eq!(summary["tokenizer"], "byte");
     assert_eq!(summary["optimizer"], "adamw");
+    assert_eq!(
+        summary["shape"],
+        serde_json::json!({
+            "layers": 2, "hidden": 64, "heads": 4, "mlp_hidden": 256, "context": 64
+        })
+    );
     assert_eq!(summary["steps"], 150);
     let first = summary["first_loss"].as_f64().expect("first loss");
     let last = summary["final_loss"].as_f64().expect("final loss");

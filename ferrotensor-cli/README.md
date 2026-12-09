@@ -1003,6 +1003,10 @@ cargo run -p ferrotensor-cli --release -- generate \
 # The same with a 4096-token BPE tokenizer learned from corpus.txt
 cargo run -p ferrotensor-cli --release -- pretrain \
   --data corpus.txt --out ./data/models/tiny-bpe --tokenizer bpe --vocab-size 4096
+# A model of about 100 million parameters, sizes picked for you
+cargo run -p ferrotensor-cli --release -- pretrain \
+  --data corpus.txt --out ./data/models/m100 --params 100m \
+  --tokenizer bpe --vocab-size 8192
 ```
 
 In order, it
@@ -1026,7 +1030,18 @@ In order, it
    drawn from a normal distribution with standard deviation 0.02 by a
    generator seeded with `--seed`, so a seed always gives the same model.
    The head size `--hidden / --heads` must be even and at most 128. The
-   defaults give 1,116,032 parameters;
+   defaults give 1,116,032 parameters. `--params SIZE` replaces those four
+   flags: it takes `100m`, `1b`, `350M`, `1.5b` or a whole number (`k`, `m`
+   and `b` in either case), from 1 million to 2 billion, and conflicts with
+   `--layers`, `--hidden`, `--heads` and `--mlp-hidden`; another value, or
+   a conflict, exits with 2. The width is the multiple of 64 nearest to
+   the cube root of SIZE / 0.1875 (128 to 2048), the head size is 64, the MLP
+   is 8/3 of the width rounded to a multiple of 64, and the layer count (at
+   least 2) is the one that brings the parameter count of the model,
+   counted as for `init/` (untied embedding and head), closest to SIZE;
+   the shape depends on the vocabulary. Before training it prints one line,
+   for example `97,248,320 parameters: 10 layers, hidden 832, 13 heads, MLP 2240`
+   for `--params 100m --vocab-size 8192`;
 3. writes `--data` as token ids in `tokens.bin` (little-endian u32,
    newlines kept, the file read once; the BPE tokenizer encodes it line by
    line, as it learned);
@@ -1052,8 +1067,10 @@ refused. A run that stops early (Ctrl-C, a crash) leaves no
 `training_state.json` trains nothing and exports the weights saved at that
 step.
 `--json` prints every `train` key plus `parameters`, `vocab_size`,
-`tokenizer` (`"byte"` or `"bpe"`), `optimizer` (`"adamw"` or `"muon"`) and
-`precision` (see [Mixed precision](#mixed-precision---precision-f16-mixed)).
+`tokenizer` (`"byte"` or `"bpe"`), `optimizer` (`"adamw"` or `"muon"`),
+`precision` (see [Mixed precision](#mixed-precision---precision-f16-mixed))
+and `shape` (`layers`, `hidden`, `heads`, `mlp_hidden` and `context` of the
+model that was built, also when the four size flags chose it).
 `--device`, `--checkpoint-blocks`, `--grad-clip`, `--weight-decay`,
 `--adam-beta2` and `--log-every` work as in `train`, and `--seed` also seeds
 the initial weights; `pretrain --help` lists every flag and default.
