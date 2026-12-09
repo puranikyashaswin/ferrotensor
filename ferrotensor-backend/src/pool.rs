@@ -8,6 +8,13 @@ use wgpu::{Buffer, BufferDescriptor, BufferUsages, Device};
 /// Default cap on the bytes a pool keeps for reuse (512 MiB).
 pub const DEFAULT_MAX_POOLED_BYTES: u64 = 512 * 1024 * 1024;
 
+/// The cap, in bytes, a pool keeps after a reserve of `gradient_bytes`: the
+/// current cap, or the gradient bytes plus [`DEFAULT_MAX_POOLED_BYTES`] when
+/// that is larger. A reserve never lowers a cap.
+pub fn reserved_cap(current: u64, gradient_bytes: u64) -> u64 {
+    current.max(gradient_bytes.saturating_add(DEFAULT_MAX_POOLED_BYTES))
+}
+
 /// Environment variable read when a [`WgpuContext`](crate::WgpuContext) is
 /// created: `0`, `false`, `off` or `no` turn pool overflow off (see
 /// [`BufferPool::set_overflow`]); unset or any other value leaves it on.
@@ -273,6 +280,18 @@ impl BufferPool {
         if state.lists.pooled_bytes > max {
             self.release_all(&mut state);
         }
+    }
+
+    /// Raises the cap so the pool can hold `gradient_bytes` of buffers that
+    /// a training step frees and asks for again, plus the default cap for
+    /// everything else (see [`reserved_cap`]). Never lowers the cap.
+    #[expect(
+        clippy::unwrap_used,
+        reason = "lock poisoning means another thread panicked while holding the lock"
+    )]
+    pub fn reserve_bytes(&self, gradient_bytes: u64) {
+        let mut state = self.buffers.lock().unwrap();
+        state.max_pooled_bytes = reserved_cap(state.max_pooled_bytes, gradient_bytes);
     }
 
     /// The most bytes of freed buffers the pool keeps
@@ -614,6 +633,49 @@ mod tests {
             l.take_up_to(request, max_reuse_size(request)),
             Some((request * 2, "twice"))
         );
+    }
+
+    const MIB: u64 = 1 << 20;
+
+    #[test]
+    fn a_reserve_raises_the_cap_to_the_gradient_bytes_plus_the_default() {
+        assert_eq!(reserved_cap(512 * MIB, 1024 * MIB), 1536 * MIB);
+        assert_eq!(reserved_cap(512 * MIB, 3_940 * MIB), 4_452 * MIB);
+        assert_eq!(reserved_cap(512 * MIB, 0), 512 * MIB);
+        assert_eq!(
+            reserved_cap(u64::MAX - 1, u64::MAX),
+            u64::MAX,
+            "no overflow"
+        );
+    }
+
+    #[test]
+    fn a_reserve_never_lowers_the_cap() {
+        assert_eq!(reserved_cap(4096 * MIB, 1024 * MIB), 4096 * MIB);
+        assert_eq!(
+            reserved_cap(0, 0),
+            DEFAULT_MAX_POOLED_BYTES,
+            "a cap of 0 is raised"
+        );
+    }
+
+    #[test]
+    fn a_reserved_pool_keeps_the_gradient_buffers_a_default_pool_trims() {
+        // 30 gradient buffers of 40 MiB come back after a step, and the GPU
+        // has finished with all of them.
+        let returned = |cap: u64| {
+            let mut l = FreeLists::default();
+            for i in 0..30u32 {
+                l.put(40 * MIB, 1, i);
+            }
+            let dropped = l.trim(cap, 1);
+            (30 - dropped.len(), l.pooled_bytes)
+        };
+        let (kept, bytes) = returned(DEFAULT_MAX_POOLED_BYTES);
+        assert_eq!((kept, bytes), (12, 480 * MIB), "512 / 40 rounded down");
+        let cap = reserved_cap(DEFAULT_MAX_POOLED_BYTES, 1024 * MIB);
+        let (kept, bytes) = returned(cap);
+        assert_eq!((kept, bytes), (30, 1200 * MIB), "all of them stay idle");
     }
 
     #[test]
