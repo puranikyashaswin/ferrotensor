@@ -22,7 +22,10 @@ uploaded or run. With `--taps 12` on a 30-block model only blocks 1 to 12
 exist on the GPU, and the adapter file holds only their LoRA tensors.
 
 Training updates the LoRA tensors with AdamW at `--lr` and the head with a
-second AdamW at `--head-lr` (weight decay 0.01 for both). Every
+second AdamW at `--head-lr` (weight decay 0.01 for both, applied to tensors
+of two or more dimensions: the LoRA matrices and the head's weights; the
+head's RMSNorm scales have one dimension and are no longer decayed, so
+results differ from earlier versions). Every
 `--grad-accum` batches the gradients are averaged, the global norm over all
 trainable tensors is clipped to `--clip-grad-norm`, and both optimizers step.
 Batches left at the end of the run that do not fill a window are averaged

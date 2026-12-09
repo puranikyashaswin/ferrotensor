@@ -134,7 +134,7 @@ struct Defaults {
 impl Defaults {
     fn from_args(args: &SamplingArgs, max_tokens_cap: usize) -> Self {
         Self {
-            max_tokens: args.max_new_tokens,
+            max_tokens: args.max_new(),
             max_tokens_cap,
             temperature: args.temperature,
             top_k: args.top_k,
@@ -152,7 +152,7 @@ impl Defaults {
 /// model; the usual loading errors otherwise.
 pub async fn run(args: ServeArgs) -> Result<()> {
     args.sampling.sampler()?;
-    if args.sampling.max_new_tokens == 0 {
+    if args.sampling.max_new() == 0 {
         return Err(unmet("--max-new-tokens must be at least 1"));
     }
     for (name, value) in [

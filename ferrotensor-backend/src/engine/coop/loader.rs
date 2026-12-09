@@ -23,6 +23,12 @@ pub(in crate::engine) enum LoaderKind {
     /// staged for column `k` is `silu(a[r, k]) * a[r, K + k]`: the down
     /// projection reads the gate/up output with no product buffer between.
     SwiGlu,
+    /// `a` is stored `[K, M]` as f32 and read as its transpose `[M, K]`: the
+    /// weight gradient `x^T @ dy` reads `x` as it is stored, with no
+    /// transposed copy. Converted to f16 with the overflow check, as for
+    /// [`LoaderKind::Plain`]; always read one value at a time, because the
+    /// neighbours along K are `M` values apart.
+    TransposedA,
 }
 
 /// Most matrices a [`LoaderKind::Sources`] loader reads.
@@ -35,7 +41,7 @@ pub(in crate::engine) const SOURCE_BINDING: u32 = 5;
 pub(in crate::engine) fn params_vec4s(kind: LoaderKind) -> u32 {
     match kind {
         LoaderKind::Sources { .. } => 3,
-        LoaderKind::Plain | LoaderKind::SwiGlu => 2,
+        LoaderKind::Plain | LoaderKind::SwiGlu | LoaderKind::TransposedA => 2,
     }
 }
 
@@ -97,6 +103,9 @@ pub(in crate::engine) fn element_fn(kind: LoaderKind, a_vec4: bool) -> String {
                 }
             }
         }
+        LoaderKind::TransposedA => {
+            body.push_str("  return a[gk * params[0].x + gr];\n");
+        }
         LoaderKind::SwiGlu => {
             let one = if a_vec4 { "vec4<f32>(1.0)" } else { "1.0" };
             body.push_str(&format!(
@@ -149,11 +158,21 @@ fn load_a(key: CoopKey, sa: &str) -> String {
         )
     } else {
         let count = key.tile.bm * bk / nt;
+        // Neighbouring threads walk the axis that is contiguous in global
+        // memory: K for a row-major `a`, M for one stored `[K, M]`.
+        let (r, q) = if key.loader == LoaderKind::TransposedA {
+            (
+                format!("idx % {}u", key.tile.bm),
+                format!("idx / {}u", key.tile.bm),
+            )
+        } else {
+            ("idx / BK".to_string(), "idx % BK".to_string())
+        };
         format!(
             "    for (var i = 0u; i < {count}u; i++) {{
       let idx = li + i * {nt}u;
-      let r = idx / BK;
-      let q = idx % BK;
+      let r = {r};
+      let q = {q};
       let gr = m0 + r;
       let gk = k0 + q;
       var v = 0.0;
@@ -234,9 +253,10 @@ pub(super) fn load_step(key: CoopKey, k0: &str, bufs: (&str, &str)) -> String {
     match key.loader {
         // The loaders differ in how `a` is read (`read_a`), not in the shape
         // of a step.
-        LoaderKind::Plain | LoaderKind::Sources { .. } | LoaderKind::SwiGlu => {
-            plain_step(key, k0, bufs)
-        }
+        LoaderKind::Plain
+        | LoaderKind::Sources { .. }
+        | LoaderKind::SwiGlu
+        | LoaderKind::TransposedA => plain_step(key, k0, bufs),
     }
 }
 

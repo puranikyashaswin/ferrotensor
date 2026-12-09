@@ -700,14 +700,17 @@ struct AdamParams {
     eps: f32,
     weight_decay: f32,
     t: f32,
+    // The elements the dispatch updates: start <= i < end.
+    start: u32,
+    end: u32,
 };
 @group(0) @binding(5) var<uniform> adam_params: AdamParams;
 
 @compute @workgroup_size(64)
 fn adamw_update(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>) {
     let global_id = vec3<u32>(gid.x + gid.y * nwg.x * 64u, 0u, 0u);
-    let i = global_id.x;
-    if (i >= arrayLength(&opt_weight)) { return; }
+    let i = adam_params.start + global_id.x;
+    if (i >= adam_params.end || i >= arrayLength(&opt_weight)) { return; }
     
     let g = opt_grad[i];
     let m = adam_m[i] * adam_params.beta1 + (1.0 - adam_params.beta1) * g;

@@ -1298,7 +1298,7 @@ pub async fn generate(args: GenerateArgs, input: Qwen4Input) -> Result<()> {
         return Err(unmet("the prompt encodes to no tokens"));
     }
     let limit = args.qwen4.context;
-    let max_new = args.sampling.max_new_tokens;
+    let max_new = args.sampling.max_new();
     if prompt.len() + max_new > limit {
         return Err(unmet(format!(
             "{} prompt tokens and up to {max_new} new ones pass --context {limit}: raise --context or lower --max-new-tokens",
@@ -1570,7 +1570,7 @@ pub async fn chat(args: crate::chat::ChatArgs, input: Qwen4Input) -> Result<()> 
     // tokens. Its KV cache is small: only the full-attention layers keep one
     // (2 KV heads of 256 values per position), and `build_run` prints it.
     let positions = args.qwen4.context;
-    let max_new = args.sampling.max_new_tokens;
+    let max_new = chat_reply_limit(&args.sampling, positions);
     let mut sampler = args.sampling.sampler()?;
     let Run {
         ctx,
@@ -1722,6 +1722,11 @@ pub async fn chat(args: crate::chat::ChatArgs, input: Qwen4Input) -> Result<()> 
     Ok(())
 }
 
+/// The reply length of a qwen4_moe chat: the rule of every other chat path.
+fn chat_reply_limit(sampling: &crate::SamplingArgs, positions: usize) -> usize {
+    sampling.chat_max_new(Some(positions))
+}
+
 #[cfg(test)]
 mod tests {
     #![allow(clippy::expect_used, clippy::unwrap_used)]
@@ -1731,6 +1736,29 @@ mod tests {
     use ferrotensor_loader::admission::{plan_elastic, MemoryProbe, Pressure};
 
     const GIB: u64 = 1 << 30;
+
+    fn reply_limit(flags: &[&str], positions: usize) -> usize {
+        use clap::Parser as _;
+        let args = ["ferrotensor", "chat", "--model", "m"].into_iter();
+        let cli =
+            crate::Cli::try_parse_from(args.chain(flags.iter().copied())).expect("the flags parse");
+        let limit = match cli.command {
+            crate::Command::Chat(c) => Some(chat_reply_limit(&c.sampling, positions)),
+            _ => None,
+        };
+        limit.expect("chat parses as the chat command")
+    }
+
+    #[test]
+    fn a_qwen4_chat_takes_the_default_reply_length_of_every_chat() {
+        assert_eq!(reply_limit(&[], 200), 100, "half of a 200-token context");
+        assert_eq!(reply_limit(&[], 256), 128);
+        assert_eq!(reply_limit(&[], 8192), 128);
+        assert_eq!(reply_limit(&[], 1), 1);
+        // A given length stays as it is, whatever the context.
+        assert_eq!(reply_limit(&["--max-new-tokens", "150"], 200), 150);
+        assert_eq!(reply_limit(&["--max-new-tokens", "9"], 200), 9);
+    }
 
     #[test]
     fn the_tokenizer_folder_of_a_pack_sits_next_to_it_under_its_full_name() {

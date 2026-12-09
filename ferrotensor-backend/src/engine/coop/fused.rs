@@ -314,6 +314,7 @@ mod tests {
             LoaderKind::Sources { count: 3 },
             LoaderKind::Sources { count: 4 },
             LoaderKind::SwiGlu,
+            LoaderKind::TransposedA,
         ];
         let mut epilogues = vec![
             EpilogueKind::AlphaBeta,

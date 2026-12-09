@@ -266,6 +266,7 @@ fn trained_weights_resume_continues_identically() {
         training_state: state,
         optimizer_state: a.optimizer.save_state(&gpu.ctx, &named),
         grad_scaler_state: None,
+        keep_best: None,
     }
     .save(&state_path)
     .expect("save state");

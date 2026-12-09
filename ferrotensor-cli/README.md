@@ -123,7 +123,10 @@ On Ubuntu, get `hf` with `sudo apt-get install -y pipx`, then
 - SFT data: `.jsonl` (one object per line) or a `.json` array of
   `{"prompt": ..., "response": ...}` objects, optional `"system"`.
 - Pretraining data (`--task pretrain`): `.txt` lines, a `.json` array of
-  strings or token ids, or packed little-endian `u32` tokens in `.bin`.
+  strings or token ids, or packed little-endian `u32` tokens in `.bin`
+  (with `--loss-mask FILE`, one byte per token, 1 where the token is a loss
+  target). `pretrain --data` also takes chat rows: see
+  [Chat rows](#a-chat-model-from-scratch-chat-rows).
 - Preference data (`--task dpo`): `.jsonl` or a `.json` array of
   `{"prompt": ..., "chosen": ..., "rejected": ...}` objects, optional
   `"system"`. See [Preference tuning](#preference-tuning---task-dpo).
@@ -147,7 +150,11 @@ On Ubuntu, get `hf` with `sudo apt-get install -y pipx`, then
 - `classify-train` fine-tunes the model with LoRA as a text classifier from
   JSONL `{"text", "label"}` lines and `classify-predict` writes per-line
   class probabilities; see
-  [docs/examples/classify.md](../docs/examples/classify.md).
+  [docs/examples/classify.md](../docs/examples/classify.md). Its weight
+  decay is fixed at 0.01 and no longer applies to the head's norm scales
+  (one-dimensional tensors, see
+  [Pretraining](#train-from-scratch-pretrain)), so its
+  results differ from earlier versions.
 - `ferrotensor demo` (or `--demo`) plays a simulated training UI; it does not
   train anything. `ferrotensor monitor` (or `--monitor`) is the terminal
   dashboard, and `ferrotensor benchmark` prints how to run the kernel
@@ -406,6 +413,71 @@ a budget of 3,000 MiB on SmolLM2-1.7B was refused with exit code 2. A 250-step
 run of the one-command path on SmolLM2-1.7B (`--lr 5e-4 --warmup-steps 20`)
 took the held-out loss from 2.6474 to 1.0612. The full table is in
 [benchmarks/RESULTS.md](../benchmarks/RESULTS.md#real-hardware-run-16-november-2026).
+
+## Keep the best adapter: `--keep-best` and `--patience`
+
+On a small data set the held-out loss reaches its lowest value long before
+the last step and then rises as the adapter memorizes the training rows.
+`--keep-best` saves the adapter of the step with the lowest held-out loss
+instead of the adapter of the last step; `--patience K` also stops the run
+when K evaluations in a row gave no new lowest loss. Both `train` and
+`finetune` take them.
+
+```bash
+ferrotensor finetune --model ./data/models/SmolLM2-135M-Instruct \
+  --data me.jsonl --eval-data me_test.jsonl --lr 2e-3 --max-steps 150 \
+  --eval-every 5 --keep-best --patience 4 --json
+```
+
+- `--keep-best` needs `--eval-data` and `--eval-every N` with N above 0;
+  `--patience` needs `--keep-best` and K of at least 1. A request that breaks
+  one of these exits with code 2 and trains nothing. `--world-size` above 1 is
+  refused with `--keep-best`.
+- After every evaluation the loss is compared with the lowest so far; only a
+  strictly lower, finite loss counts. The evaluation before the first step
+  does not count, so the kept adapter is always a trained step. The adapter
+  is written at the moment of the new lowest loss, to the default path or to
+  `--save-lora`, with its state files.
+- The JSON gets `best_step`, `best_eval_loss` and `stopped_early`, and only
+  with `--keep-best`. `steps` is the number of steps that ran and
+  `eval_loss_after` the loss after the last of them, so after an early stop
+  they describe the step where the run ended, not the kept adapter. stderr
+  has one line `kept:   step N (eval loss X) as PATH`. If no step beat the
+  loss before training, a warning says so.
+- Without the flags nothing changes: same files, same JSON.
+
+`--resume` after a `--keep-best` run continues from the file you give it.
+The adapter file and its `.state.json` and `.state.safetensors` are one
+checkpoint of the kept step, so resuming from the adapter file continues from
+that step and drops the later ones. `--save-every` and the Ctrl-C save of a
+`--keep-best` run go to a second checkpoint, the adapter path with `.last`
+before the extension (`lora_adapters.last.safetensors`), because the adapter
+path holds the best step. To continue an interrupted run from the step where
+it stopped, use `--resume` with the `.last` file.
+
+The adapter file of the best step also carries that step and its held-out
+loss in its own metadata (`keep_best_step` and `keep_best_eval_loss`), and every
+state file records the best step, its loss and the number of evaluations since
+then. A resume with `--keep-best` takes the best from the adapter file at the
+adapter path, so the run keeps the best of all its parts: an evaluation after
+the resume replaces the kept adapter only when its loss is lower than the best
+loss of the whole run, and `best_step` and `best_eval_loss` in the JSON name
+that best, even when it came before the resume. When the state file names an
+older step or has no record (a crash between the two writes, or an older build),
+the adapter file wins and stderr says so. Resume with the same `--eval-data`
+and the same output folder, because the stored loss was measured on that data
+and the kept adapter lives in that folder. An adapter without the two values
+(no `--keep-best` run wrote it, or an older build) starts the best empty, stderr
+says so in one line, and the first evaluation of the new run counts as the best.
+
+On one NVIDIA A10G (9 December 2026), SmolLM2-135M-Instruct, 90 training rows
+and 10 held-out rows, `--lr 2e-3 --max-steps 150 --eval-every 5 --keep-best
+--patience 4`: the held-out loss was 3.4264 before training and fell to
+2.2795 at step 25, then rose (2.3099, 2.3233, 2.4078, 2.5679 at steps 30 to
+45). The run stopped at step 45 (`stopped_early` true) and kept step 25. The
+kept adapter, scored again with `eval`, gave 2.2792 (the two values differ by
+0.0003, from the f16 evaluation path). The adapter of the last step that ran (step 45)
+scored 2.5679.
 
 ## What fits this machine: `plan`
 
@@ -1076,9 +1148,96 @@ step.
 `precision` (see [Mixed precision](#mixed-precision---precision-f16-mixed))
 and `shape` (`layers`, `hidden`, `heads`, `mlp_hidden` and `context` of the
 model that was built, also when the four size flags chose it).
-`--device`, `--checkpoint-blocks`, `--grad-clip`, `--weight-decay` and
-`--log-every` work as in `train`, and `--seed` also seeds the initial weights;
-`pretrain --help` lists every flag and default.
+`--device`, `--checkpoint-blocks`, `--grad-clip`, `--weight-decay`,
+`--adam-beta2` and `--log-every` work as in `train`, and `--seed` also seeds
+the initial weights; `pretrain --help` lists every flag and default.
+
+Weight decay applies only to tensors of two or more dimensions: weight
+matrices, the embedding table and LoRA matrices. A tensor of one dimension
+(an RMSNorm scale, a bias) is no longer decayed, as in nanoGPT and llm.c.
+This is a change from earlier versions, which decayed every tensor: it
+affects `train`, `finetune` and `pretrain` when `--weight-decay` is above 0
+and the run trains norm scales (`--train-modules all`, `norm` or `full`, so
+every `pretrain` run), `classify-train` (see below) and library code that
+calls `AdamW::new`, whose default weight decay is 0.01. With
+`--weight-decay 0` nothing changes, and a LoRA run (`--train-modules lora`)
+has no one-dimensional tensor. `--adam-beta2 F` sets AdamW's decay of the
+second moment (default 0.999; above 0 and below 1, else exit code 2). Recipes
+for language models often use 0.95. With `--optimizer muon` it applies to the
+AdamW that updates the tensors Muon leaves out. `--resume` takes beta2 and the
+weight decay saved with the optimizer state, so the flags do not change them.
+
+### A chat model from scratch: chat rows
+
+`pretrain --data FILE.jsonl` (or a `.json` array) takes the rows that
+`finetune` takes, `{"prompt": ..., "response": ...}` with an optional
+`"system"`, and also conversations,
+`{"messages": [{"role": "user" | "assistant" | "system", "content": ...}, ...]}`
+(an optional system message first, then user and assistant turns in turn,
+the last one from the assistant). The result is a normal model directory
+that `chat`, `finetune` and `eval` read:
+
+```bash
+cargo run -p ferrotensor-cli --release -- pretrain \
+  --data rows.jsonl --out ./data/models/tiny-chat --tokenizer bpe \
+  --vocab-size 2048 --context 128 --seq-len 128 --layers 4 --hidden 256 --heads 4 \
+  --batch-size 32 --max-steps 488 --lr 1e-3 --warmup-steps 50
+cargo run -p ferrotensor-cli --release -- chat \
+  --model ./data/models/tiny-chat --max-new-tokens 40
+```
+
+- The tokenizer holds `<|im_start|>` and `<|im_end|>` as single ids, the last
+  two of the vocabulary (259 and 260 for the byte-level tokenizer, 2046 and
+  2047 at `--vocab-size 2048`; the count includes them). With `--tokenizer
+  bpe` the merges are learned from the text of the rows, role words and line
+  breaks included, with the two markers left out.
+- Every row is rendered as `finetune` renders it (one source of code), and a
+  conversation as `chat` renders a running conversation: `<|im_start|>role`,
+  a line break, the text, `<|im_end|>`, a line break, for each message. The
+  rendered rows are packed one after the other into windows of `--seq-len`
+  tokens. At `--vocab-size 2048` the frame of one prompt and one response is
+  9 tokens, and each further message adds 5.
+- The loss mask is written as `loss_mask.bin` (one byte per token) next to
+  `tokens.bin`. `--loss-on response` (the default) puts the loss on the
+  response tokens and the closing `<|im_end|>`, on every assistant turn of a
+  conversation; `--loss-on all` puts it on every token. `--loss-on` with a
+  text file exits with 2, and `--json` adds `loss_on`.
+- A `.jsonl` file is read line by line in two passes: the first checks every
+  row and counts the words for BPE, the second renders and writes the token
+  files, so the size of the file does not set the memory use. A `.json` array
+  is read whole, on both passes. `finetune` still reads only prompt and
+  response rows: a `messages` row exits with 2.
+- Rows are recognised by the first record: an object with `prompt` or
+  `messages`. Every other file, whatever its extension, is read as text, as
+  before: a `.json` file with `["hello"]` trains on those nine bytes. When the
+  first record is an object with neither key, one note on stderr says that
+  the file is read as plain text. A first record that starts with `{` goes to
+  the row reader, so a broken first line exits with 2 and names the line. A
+  `.json` file that does not parse (a trailing comma, say) exits with 2 and
+  the parser's message, and a `.json` or `.jsonl` file with no record (blank
+  lines, `[]`) exits with 2 with "holds no usable examples".
+- One UTF-8 byte order mark at the start of the file, which editors on Windows
+  write, is skipped, for rows and for text alike.
+- `--resume` reuses the saved `tokenizer.json` and encodes the rows again
+  into `tokens.bin` and `loss_mask.bin`.
+
+Measured on one NVIDIA A10G (shared AWS g5.4xlarge, Vulkan), data of 47,993
+rows (1,284,502 tokens), BPE vocabulary 2048, context 128, batch 32:
+
+| Model | Steps | Loss on | Train seconds | Loss first to final |
+|---|---:|---|---:|---|
+| 4 x 256, 4 heads (5,245,184 parameters) | 488 | response | 15.0 | 4.9394 to 0.2007 |
+| 4 x 256, 4 heads | 488 | all | 15.5 | 4.8232 to 0.6020 |
+| 6 x 320, 5 heads (11,145,280 parameters) | 977 | response | 55.4 | 4.7215 to 0.1636 |
+| 6 x 320, 5 heads | 977 | all | 55.3 | 4.5808 to 0.5060 |
+
+The final loss with `--loss-on all` is higher because the prompts are in it.
+Scale check on the same machine: 811,618 conversations of 4 to 10 messages
+(500,000,712 bytes of `.jsonl`), `--tokenizer bpe --vocab-size 8192
+--context 512 --layers 2 --hidden 64 --heads 2 --batch-size 4`, 2 steps:
+reading and counting 105.2 s, learning the merges 3.1 s, encoding 177.8 s,
+105,534,774 tokens (`tokens.bin` 422,139,096 bytes, `loss_mask.bin`
+105,534,774 bytes), peak resident memory 2.35 GB.
 
 ### Which `--params` presets have run
 
@@ -1129,8 +1288,15 @@ is no budget to compare with, and the check is skipped.
 the master weights and the optimizer state stay f32, and every linear weight
 of the decoder blocks and the output head (seven matrices per block, plus the
 head) also gets an f16 copy. The matmuls of the forward pass and of the input
-gradient read the copy; the weight gradient is an f32 product of the f32
-input and the output gradient, so it lands on the f32 master. After every
+gradient read the copy. The weight gradient is the product of the f32 input
+and the output gradient dY, and it lands on the f32 master. On a Vulkan NVIDIA
+GPU with 16x16 f16 cooperative matrices it runs on the cooperative-matrix
+kernel: the input is read as stored and rounded to f16, dY is rounded to f16
+once into a temporary copy, and the sum is f32. By default only that kind of
+device runs it (the allowlist leaves out DX12), so Metal, DX12 and Vulkan
+without those matrices use an f32 product. With `FERROTENSOR_EXPERIMENTAL=1`
+any adapter that offers 16x16 f16 matrices with 32-wide subgroups, DX12
+included, runs it as well; Metal uses 8x8 matrices, so it stays f32. After every
 optimizer step the copies are written again from the masters on the GPU, and
 a resume or a weight load does the same. Products and sums in every matmul,
 attention and norm are f32. The embedding, the norm scales and the
@@ -1140,11 +1306,28 @@ The loss scaler (`GradScaler`) runs with the loss scaled by 65536: the loss
 gradient is scaled, the gradients are unscaled in the same read that
 computes the clip, and a step whose gradient norm is not finite is skipped,
 halves the scale and leaves the weights and the optimizer state unchanged.
-The scale doubles after 2,000 clean steps. Because the activations and
-gradients are f32, nothing underflows, so here the scaler is a guard against
-overflow. A finite weight above 65504 is stored as 65504 in the copy (the
-store saturates), so a weight cannot become an infinity there. AdamW and Muon
-both see the unscaled f32 gradients.
+The scale doubles after 2,000 clean steps, up to 2^24, and does not go below 1.
+The activations and the gradients are stored as f32, but a matmul on the
+cooperative kernel rounds its operands to f16, and dY is one of them in the
+weight gradient (the input gradient rounds it too). So the scaler does two
+jobs here: it keeps dY below 65504, and it lifts small gradients into the range
+that f16 keeps. After scaling, the smallest nonzero magnitude that survives
+is 2^-24 (5.96e-8, the smallest f16 subnormal): a dY entry of at most 2^-25
+(2.98e-8) becomes 0 and does not reach the weight gradient, and an entry
+below 6.1e-5 (2^-14) keeps fewer than 11 significant bits. Seen from the
+gradient the optimizer step uses, an entry is lost when its magnitude is at
+most 2^-25 divided by the scale: 4.5e-13 at 65536 and 1.8e-15 at 2^24. A dY
+above 65504, an infinity or a NaN is not clamped: the f16 copy holds an
+infinity, the weight gradient is not finite, the overflow is counted in
+`loss_scaler.f16_overflows`, and the step is skipped like any other overflow.
+The cast of dY makes an f16 copy of the size of dY (K by N, 2 bytes an
+entry): 128 MiB (134 MB) for the output head at 8,192 tokens and a vocabulary
+of 8,192, 32 MiB for a 2,048-wide projection. The copy is live only during
+the product and then stays in the buffer pool, so the memory a run holds
+rises once by the largest copy.
+A finite weight above 65504 is stored as 65504 in the weight copy (that store
+saturates), so a weight cannot become an infinity there. AdamW and Muon both
+see the unscaled f32 gradients.
 
 `--resume` needs the precision of the first run (the other one exits with 2).
 `--json` adds `precision` and, for `f16-mixed`, `f16_tensors` (15 for the two
@@ -1160,7 +1343,7 @@ memory or the loss curve against `f32` on a real GPU.
 `--optimizer muon` updates the 2-D projection weights of the decoder blocks
 (`q_proj`, `k_proj`, `v_proj`, `o_proj`, `gate_proj`, `up_proj` and
 `down_proj`) with Muon, and the embedding, the output head and the norm
-scales with AdamW. The rule is the one in Keller Jordan's post
+scales with AdamW (which does not decay the norm scales). The rule is the one in Keller Jordan's post
 ["Muon: An optimizer for hidden layers in neural networks"](https://kellerjordan.github.io/posts/muon/)
 (2024), with the step size of Moonshot AI's
 ["Muon is Scalable for LLM Training"](https://arxiv.org/abs/2502.16982):
@@ -1187,8 +1370,11 @@ moments, plus scratch buffers for the iteration. Muon has no flat step, so
 the gradient is clipped one tensor at a time. `--resume` needs the optimizer
 of the first run: the state of the other one exits with 2.
 
-Host memory while training is about 20 bytes per token of the corpus (the
-token windows, held twice). GPU memory is the f32 weights, their gradients
+The samples hold 4.0 bytes of host memory per token of the corpus: the token
+ids once, shared by every copy of the data set, plus one byte per token of
+the loss mask with chat rows (counted from the sizes of the
+structures by a unit test on an NVIDIA A10G machine, not timed; the model, the
+tokenizer and the batches come on top). GPU memory is the f32 weights, their gradients
 and the optimizer state plus activations: with AdamW two moments (16 bytes
 per parameter in all); with `--optimizer muon` the hidden matrices keep one
 momentum buffer and Newton-Schulz scratch instead. `plan` does
@@ -1254,8 +1440,10 @@ sampling reads the logits back and samples on the host as before.
 ## Talk to a model: `chat`
 
 `chat` holds a multi-turn conversation with a base model or, with `--lora`,
-a fine-tuned one. It reads one user message per line of stdin and streams
-each reply as it is generated:
+a fine-tuned one. In a terminal (stdin and stdout are both terminals, and
+neither `--json` nor `--plain` is given) it opens a full-screen chat, described
+next. Otherwise it reads one user message per line of stdin and streams each
+reply as it is generated, as the rest of this section describes:
 
 ```bash
 cargo run -p ferrotensor-cli --release -- chat \
@@ -1267,7 +1455,12 @@ cargo run -p ferrotensor-cli --release -- chat \
 `/reset` clears the conversation, and `/exit`, `/quit` or the end of input
 ends it. After each reply stderr gets the same line `generate` prints (prompt
 tokens, new tokens, prefill time, decode speed). `--temperature`, `--top-k`,
-`--top-p`, `--seed` and `--max-new-tokens` work as in `generate`.
+`--top-p`, `--seed` and `--max-new-tokens` work as in `generate`. Without
+`--max-new-tokens` a reply gets at most 128 new tokens, or half of the model's
+positions when that is fewer, in every mode (a model trained from scratch can
+have 128 positions, and 128 new tokens would leave no room for a question). A
+value you give is used as it is: when the conversation does not fit next to
+it, `chat` exits with code 2. A model with 256 positions or more keeps 128.
 
 Each turn encodes the whole conversation in ChatML: the system message,
 then the user and assistant turns, then the assistant header. The KV cache
@@ -1305,6 +1498,54 @@ Input can be piped, which is how scripts and the tests drive it. With
 prefill runs only the rest; the draft counts are those of `--speculate ngram`,
 which `chat` takes as `generate` does), and the
 streamed text goes to stderr.
+
+### The full-screen chat
+
+The start screen shows the name over an input box. A message goes with
+Enter; the reply streams in below it, with one grey line under it that names
+the model, the seconds and the tokens per second. The line under the input
+shows the model, the adapter, the context use (`ctx 65/8192`, red above 90
+percent) and the last speed. The footer has `ctrl+p commands` and, while a
+reply runs, a spinner with `esc interrupt`.
+
+| Key | What it does |
+|---|---|
+| Enter | send the message |
+| Shift+Enter, Alt+Enter, Ctrl-J | add a new line (Shift+Enter needs a terminal that reports it) |
+| Esc, then Esc again | stop a streaming reply; the first press asks for the second |
+| Ctrl-C | clear the input; stop a streaming reply; quit when pressed twice on an empty input |
+| Ctrl-D | quit |
+| Up, Down | walk the input history |
+| PageUp, PageDown, mouse wheel | scroll the conversation |
+| `/` or Ctrl-P | list the commands |
+
+The commands are `/help`, `/clear`, `/system TEXT`, `/compare` (only with
+`--lora`), `/stats`, `/save FILE` (the conversation as Markdown) and `/quit`.
+`/compare` answers each message twice in a new conversation: first with the
+base model (blue bar), then with the adapter (orange bar). It loads the base
+model next to the adapter the first time, which takes extra GPU memory. The
+screen counts the weights of two copies (f16, as `plan` does) against the same
+GPU memory budget as `plan` less its 15% margin. When they do not fit it
+shows one red line, loads nothing and the session goes on without
+`/compare`. When the size of the GPU memory is only a guess (a discrete GPU
+that `nvidia-smi` cannot read) the check is skipped and the load is tried; if
+the driver then runs out of memory, wgpu panics, the screen restores the
+terminal and `chat` ends with code 101 as in the exit-code table of
+`AGENTS.md`.
+
+Known limit: on a console without bracketed paste (the legacy Windows
+console), the screen still opens, but a pasted line break arrives as Enter and
+sends the message.
+
+The screen draws in 24-bit colour, 256 colours or 16 colours by `COLORTERM`,
+`WT_SESSION` (Windows Terminal) and `TERM`, and without colour when `NO_COLOR`
+is set. It works from 80 by 24 columns and follows a resize. The terminal is restored on exit, on an error
+and on a panic. An error is one red line in the conversation. Text from the
+model, from the keyboard or a paste, and names, paths and error messages are
+cleaned before they are drawn: a control character (an escape sequence, DEL, a
+C1 character) or a bidirectional override becomes a visible mark (U+FFFD, the replacement character) and a
+tab becomes four spaces, so that no reply can drive the terminal. Piped input,
+`--json` and `--plain` keep the line protocol described above, byte for byte.
 
 ## Serve a model over HTTP: `serve`
 

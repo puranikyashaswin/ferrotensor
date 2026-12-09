@@ -178,7 +178,7 @@ pub struct ModelShape {
 }
 
 impl ModelShape {
-    fn from_config(name: String, config: &Lfm2Config) -> Self {
+    pub(crate) fn from_config(name: String, config: &Lfm2Config) -> Self {
         Self {
             name,
             hidden: config.hidden_size,
@@ -225,6 +225,13 @@ impl ModelShape {
         let h = self.hidden as u64;
         let per_layer = 2 * h * q_width + 2 * h * kv_width + 3 * h * self.ffn as u64;
         self.n_layers as u64 * per_layer
+    }
+
+    /// MiB the weights take on the GPU at f16, with the embedding table and
+    /// its own copy for lm_head, as [`estimate_peak_mib`] counts them.
+    pub(crate) fn f16_weights_mib(&self) -> u64 {
+        let embedding = self.vocab as f64 * self.hidden as f64;
+        ceil_mib(self.decoder_weights() as f64 * 2.0 + embedding * 4.0)
     }
 
     /// Parameter count, including norms, counting lm_head once when tied.
@@ -428,6 +435,11 @@ pub struct Plan {
     /// The estimate for a batch whose sequences are all as long as the longest
     /// one of the data (the same as `estimate` without data).
     pub longest_peak_mib: u64,
+}
+
+/// MiB of `budget_mib` that a plan may fill: the budget less the safety margin.
+pub(crate) fn usable_mib(budget_mib: u64) -> u64 {
+    (budget_mib as f64 * (1.0 - SAFETY_MARGIN)) as u64
 }
 
 /// The first configuration that fits `budget_mib` with the safety margin:

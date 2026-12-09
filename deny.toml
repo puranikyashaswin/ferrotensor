@@ -5,10 +5,12 @@ all-features = true
 version = 2
 yanked = "warn"
 ignore = [
-    # Both come in only through `tokenizers` (indicatif and
-    # macro_rules_attribute); there is no maintained replacement upstream yet.
+    # number_prefix comes in only through `tokenizers` (indicatif). paste comes
+    # in through `tokenizers` (macro_rules_attribute) and through `ratatui`
+    # (the chat screen and the monitor); there is no maintained replacement
+    # upstream yet.
     { id = "RUSTSEC-2025-0119", reason = "number_prefix via tokenizers -> indicatif, no safe upgrade" },
-    { id = "RUSTSEC-2024-0436", reason = "paste (proc-macro) via tokenizers -> macro_rules_attribute, no safe upgrade" },
+    { id = "RUSTSEC-2024-0436", reason = "paste (proc-macro) via tokenizers -> macro_rules_attribute and via ratatui, no safe upgrade" },
 ]
 
 [licenses]

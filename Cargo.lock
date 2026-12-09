@@ -587,6 +587,7 @@ name = "ferrotensor-cli"
 version = "0.7.4"
 dependencies = [
  "clap",
+ "crossterm",
  "env_logger",
  "ferrotensor-autograd",
  "ferrotensor-backend",
@@ -597,6 +598,7 @@ dependencies = [
  "ferrotensor-trainer",
  "log",
  "pollster",
+ "ratatui",
  "safetensors",
  "serde",
  "serde_json",
