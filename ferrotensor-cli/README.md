@@ -1068,8 +1068,11 @@ gradient read the copy. The weight gradient is the product of the f32 input
 and the output gradient dY, and it lands on the f32 master. On a Vulkan NVIDIA
 GPU with 16x16 f16 cooperative matrices it runs on the cooperative-matrix
 kernel: the input is read as stored and rounded to f16, dY is rounded to f16
-once into a temporary copy, and the sum is f32. On any other device (Metal,
-DX12, Vulkan without those matrices) it is an f32 product. After every
+once into a temporary copy, and the sum is f32. By default only that kind of
+device runs it (the allowlist leaves out DX12), so Metal, DX12 and Vulkan
+without those matrices use an f32 product. With `FERROTENSOR_EXPERIMENTAL=1`
+any adapter that offers 16x16 f16 matrices with 32-wide subgroups, DX12
+included, runs it as well; Metal uses 8x8 matrices, so it stays f32. After every
 optimizer step the copies are written again from the masters on the GPU, and
 a resume or a weight load does the same. Products and sums in every matmul,
 attention and norm are f32. The embedding, the norm scales and the
