@@ -285,7 +285,7 @@ above it; `error` names the nearest and the smallest count), a model whose weigh
 gradients and optimizer state alone are larger than a known memory budget, or for
 which no micro-batch, accumulation and checkpointing fit it (a flag, the NVIDIA query
 or the system RAM share of a GPU that shares it; `error` names what would fit: a
-smaller `--params` or `--seq-len`; an assumed budget prints a note and goes on;
+smaller `--params` or `--seq-len`; an assumed budget keeps the asked settings and prints a note;
 `--force` trains anyway), a model size the kernels
 cannot run (`--hidden` not a multiple of `--heads`, an odd head size or one
 above 128), a `--seq-len` above `--context`, an `--out` that already holds

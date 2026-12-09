@@ -136,12 +136,6 @@ pub(crate) struct PretrainRun<'a> {
     /// Sequences per optimizer step: micro-batch times accumulation.
     pub(crate) sequences_per_step: usize,
     pub(crate) budget_mib: u64,
-    /// Where the budget came from (`Budget::source` of `plan.rs`): only a
-    /// budget that is known refuses a run.
-    pub(crate) budget_source: BudgetSource,
-    /// `Budget::reason`: how the budget was worked out, and for an assumed
-    /// one the flags that set it.
-    pub(crate) budget_reason: &'a str,
     /// [`MARGIN`], or [`UNMEASURED_MARGIN`].
     pub(crate) margin: f64,
     pub(crate) pinned: Pinned,
@@ -296,48 +290,24 @@ pub(crate) enum Decision {
         plan: PretrainPlan,
         note: Option<String>,
     },
+    /// The budget is a guess, so the settings are the ones asked for and
+    /// `plan` only reports whether they fit; `note` says so.
+    Assumed { plan: PretrainPlan, note: String },
     /// Exit with code 2 and this message.
     Refuse { message: String },
 }
 
-/// Decides between running and refusing.
-///
-/// Only a known budget refuses: a flag, the NVIDIA query, or the share of
-/// system RAM of a GPU that shares it. An assumed budget (the 4,096 MiB of a
-/// card whose memory nothing reported) is a guess, so a run that does not fit
-/// it trains with the smallest configuration, and the note says the budget is
-/// assumed, which flags set it and what the configuration needs.
+/// Decides between running and refusing on a known budget: a flag, the
+/// NVIDIA query, or the share of system RAM of a GPU that shares it.
+/// [`Setup::decide`] handles an assumed budget.
 pub(crate) fn decide_pretrain(run: &PretrainRun<'_>) -> Decision {
     let plan = plan_pretrain(run);
-    if run.budget_source != BudgetSource::Assumed {
-        return if plan.fits {
-            Decision::Run { plan, note: None }
-        } else {
-            Decision::Refuse {
-                message: refusal_message(run, &plan),
-            }
-        };
-    }
-    let mut note = format!(
-        "budget {} MiB is {}",
-        with_commas(run.budget_mib as usize),
-        run.budget_reason
-    );
-    if !plan.fits {
-        let checkpointing = if plan.checkpoint_blocks {
-            " with --checkpoint-blocks"
-        } else {
-            ""
-        };
-        note.push_str(&format!(
-            "; the smallest configuration (--batch-size {}{checkpointing}) needs {} MiB",
-            plan.batch_size,
-            with_commas(plan.needed_budget_mib as usize)
-        ));
-    }
-    Decision::Run {
-        plan,
-        note: Some(note),
+    if plan.fits {
+        Decision::Run { plan, note: None }
+    } else {
+        Decision::Refuse {
+            message: refusal_message(run, &plan),
+        }
     }
 }
 
@@ -388,8 +358,6 @@ impl<'a> Setup<'a> {
             optimizer: self.optimizer,
             sequences_per_step: request.batch_size.max(1) * request.grad_accum.max(1),
             budget_mib: self.budget.mib,
-            budget_source: self.budget.source,
-            budget_reason: &self.budget.reason,
             margin: self.margin,
             pinned: Pinned {
                 batch_size: given.then_some(request.batch_size.max(1)),
@@ -398,9 +366,48 @@ impl<'a> Setup<'a> {
         }
     }
 
-    /// Runs the request as it is when it fits, else the plan.
+    /// Runs the request as it is when it fits, else the plan. An assumed
+    /// budget is a guess: the request is kept, whether it fits or not.
     pub(crate) fn decide(&self, request: &Request) -> Decision {
+        if self.budget.source == BudgetSource::Assumed {
+            let plan = self.asked_plan(request);
+            let note = format!(
+                "budget {} MiB is {}; the settings are kept as asked, since a guess never changes a \
+                 run: micro-batch {} x accumulation {}, checkpoint-blocks {}, needs {} MiB, so it {} \
+                 this budget",
+                with_commas(self.budget.mib as usize),
+                self.budget.reason,
+                plan.batch_size,
+                plan.grad_accum,
+                if plan.checkpoint_blocks { "on" } else { "off" },
+                with_commas(plan.needed_budget_mib as usize),
+                if plan.fits { "fits" } else { "does not fit" },
+            );
+            return Decision::Assumed { plan, note };
+        }
         decide_pretrain(&self.run(request))
+    }
+
+    /// The request as it is, with the estimate and the budget it needs.
+    fn asked_plan(&self, request: &Request) -> PretrainPlan {
+        let batch = request.batch_size.max(1);
+        let estimate = estimate_pretrain(
+            self.size,
+            batch,
+            self.seq_len,
+            self.precision,
+            self.optimizer,
+            request.checkpoint_blocks,
+        );
+        let needed = needed_budget_mib(estimate, self.size, self.margin);
+        PretrainPlan {
+            batch_size: batch,
+            grad_accum: request.grad_accum.max(1),
+            checkpoint_blocks: request.checkpoint_blocks,
+            estimate_mib: estimate,
+            needed_budget_mib: needed,
+            fits: needed <= self.budget.mib,
+        }
     }
 
     /// The plan for the request, whether it fits or not.
@@ -675,8 +682,6 @@ mod tests {
             optimizer: Adamw,
             sequences_per_step: 8,
             budget_mib,
-            budget_source: BudgetSource::Measured,
-            budget_reason: "",
             margin: MARGIN,
             pinned: Pinned::default(),
         }
@@ -878,17 +883,21 @@ mod tests {
     const ASSUMED: &str =
         "assumed, not measured: wgpu does not report the memory of a discrete GPU; pass --vram-mib or --memory-mib";
 
-    #[test]
-    fn an_assumed_budget_never_refuses_and_runs_the_smallest_configuration() {
-        // Shape D needs 22,957 MiB; the assumed 4,096 MiB of a card whose
-        // memory nothing reported does not hold it.
-        let size = d();
-        let mut r = run(&size, F32, 4_096);
-        r.budget_source = BudgetSource::Assumed;
-        r.budget_reason = ASSUMED;
-        let Decision::Run { plan, note } = decide_pretrain(&r) else {
-            panic!("an assumed budget must not refuse");
+    fn assumed_note_and_plan(size: &LlamaSize, request: &Request) -> (PretrainPlan, String) {
+        let mut budget = budget(4_096, BudgetSource::Assumed);
+        budget.reason = ASSUMED.to_string();
+        let Decision::Assumed { plan, note } = setup(size, 512, &budget).decide(request) else {
+            panic!("an assumed budget must keep the asked settings");
         };
+        (plan, note)
+    }
+
+    #[test]
+    fn an_assumed_budget_keeps_the_asked_settings_even_when_they_do_not_fit() {
+        // Shape D at batch 8 needs far more than the assumed 4,096 MiB, but
+        // the budget is a guess, so nothing changes.
+        let size = d();
+        let (plan, note) = assumed_note_and_plan(&size, &DEFAULTS);
         assert_eq!(
             (
                 plan.batch_size,
@@ -896,44 +905,57 @@ mod tests {
                 plan.checkpoint_blocks,
                 plan.fits
             ),
-            (1, 8, true, false)
+            (8, 1, false, false)
         );
+        for part in [
+            "4,096 MiB",
+            "assumed",
+            "--vram-mib",
+            "--memory-mib",
+            "kept as asked",
+        ] {
+            assert!(note.contains(part), "{part:?} missing from: {note}");
+        }
+    }
+
+    #[test]
+    fn an_assumed_budget_keeps_a_given_split_and_checkpointing() {
+        let size = d();
+        let request = Request {
+            batch_size: 2,
+            grad_accum: 4,
+            checkpoint_blocks: true,
+            batch_given: true,
+            accum_given: true,
+        };
+        let (plan, _) = assumed_note_and_plan(&size, &request);
         assert_eq!(
-            note.as_deref(),
-            Some(
-                "budget 4,096 MiB is assumed, not measured: wgpu does not report the memory of a \
-                 discrete GPU; pass --vram-mib or --memory-mib; the smallest configuration \
-                 (--batch-size 1 with --checkpoint-blocks) needs 21,421 MiB"
-            )
+            (plan.batch_size, plan.grad_accum, plan.checkpoint_blocks),
+            (2, 4, true)
         );
     }
 
     #[test]
-    fn an_assumed_budget_that_fits_runs_the_chosen_plan_with_the_note() {
-        let size = e();
-        let mut r = run(&size, F32, 4_096);
-        r.budget_source = BudgetSource::Assumed;
-        r.budget_reason = ASSUMED;
-        let Decision::Run { plan, note } = decide_pretrain(&r) else {
-            panic!("it fits");
+    fn an_assumed_budget_reports_fits_as_computed() {
+        let size = LlamaSize {
+            layers: 2,
+            hidden: 64,
+            heads: 1,
+            mlp_hidden: 256,
+            context: 128,
+            vocab: 512,
         };
+        let (plan, note) = assumed_note_and_plan(&size, &DEFAULTS);
         assert!(plan.fits);
-        assert_eq!(
-            note.as_deref(),
-            Some(
-                "budget 4,096 MiB is assumed, not measured: wgpu does not report the memory of a \
-                 discrete GPU; pass --vram-mib or --memory-mib"
-            )
-        );
+        assert!(note.contains("fits"), "{note}");
     }
 
     #[test]
     fn a_known_budget_that_does_not_fit_refuses_for_every_source() {
         let size = d();
         for source in [BudgetSource::Measured, BudgetSource::User] {
-            let mut r = run(&size, F32, 4_096);
-            r.budget_source = source;
-            let Decision::Refuse { message } = decide_pretrain(&r) else {
+            let budget = budget(4_096, source);
+            let Decision::Refuse { message } = setup(&size, 512, &budget).decide(&DEFAULTS) else {
                 panic!("{source:?} must refuse");
             };
             assert!(message.starts_with("no configuration fits the 4,096 MiB budget"));
@@ -989,7 +1011,7 @@ mod tests {
 
     fn planned(decision: Decision) -> PretrainPlan {
         match decision {
-            Decision::Run { plan, .. } => plan,
+            Decision::Run { plan, .. } | Decision::Assumed { plan, .. } => plan,
             Decision::Refuse { message } => panic!("refused: {message}"),
         }
     }

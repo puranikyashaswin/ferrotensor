@@ -1003,6 +1003,10 @@ fn run_pretrain(
             notes.extend(note);
             plan
         }
+        Decision::Assumed { plan, note } => {
+            notes.push(note);
+            plan
+        }
         Decision::Refuse { message } => {
             notes.push(message);
             setup.plan(&request)
@@ -1031,7 +1035,8 @@ fn run_pretrain(
     notes.push("replace corpus.txt in the train command with your data".into());
     let command = pretrain_command(args, &plan, seq_len);
     let summary = PlanSummary::new(&setup, &plan);
-    let exit = if plan.fits {
+    // A guess about the memory is no ground for exit 2.
+    let exit = if plan.fits || budget.source == BudgetSource::Assumed {
         Exit::Success
     } else {
         Exit::Unmet
@@ -2052,5 +2057,41 @@ mod tests {
         c.precision = Precision::F16;
         assert!(q8 < estimate_peak_mib(&shape, &c).weights_mib);
         assert_eq!(Precision::Q8.as_str(), "q8");
+    }
+
+    fn plan_args(flags: &[&str]) -> PlanArgs {
+        use clap::Parser;
+        let args = ["ferrotensor", "plan"].into_iter();
+        let cli = crate::Cli::try_parse_from(args.chain(flags.iter().copied())).expect("parse");
+        match cli.command {
+            crate::Command::Plan(args) => args,
+            _ => panic!("plan parsed as another command"),
+        }
+    }
+
+    fn assumed_budget() -> Budget {
+        Budget {
+            mib: 4096,
+            source: BudgetSource::Assumed,
+            reason: "assumed, not measured: wgpu does not report the memory of a discrete GPU; \
+                     pass --vram-mib or --memory-mib"
+                .to_string(),
+        }
+    }
+
+    #[test]
+    fn plan_task_pretrain_on_an_assumed_budget_exits_0_even_when_the_shape_does_not_fit() {
+        let args = plan_args(&["--task", "pretrain", "--params", "1b", "--json"]);
+        let exit = run_pretrain(&args, None, assumed_budget()).expect("plan runs");
+        assert_eq!(exit as i32, 0);
+    }
+
+    #[test]
+    fn plan_task_pretrain_on_a_known_budget_that_does_not_fit_still_exits_2() {
+        let args = plan_args(&["--task", "pretrain", "--params", "1b", "--json"]);
+        let mut budget = assumed_budget();
+        budget.source = BudgetSource::User;
+        let exit = run_pretrain(&args, None, budget).expect("plan runs");
+        assert_eq!(exit as i32, 2);
     }
 }

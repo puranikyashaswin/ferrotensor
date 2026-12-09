@@ -804,7 +804,7 @@ pub(crate) fn training_floor_bytes(
 /// # Errors
 /// An exit-code-2 error that names the needed MiB, the budget and where it
 /// came from.
-// An assumed budget prints a note and goes on.
+// An assumed budget is no ground to refuse; the planner prints its note.
 fn check_training_floor(
     parameters: usize,
     floor_bytes: u64,
@@ -814,12 +814,9 @@ fn check_training_floor(
     if floor_bytes <= budget.mib.saturating_mul(MIB) {
         return Ok(());
     }
-    // A guess about the GPU is no ground to refuse a run.
+    // A guess about the GPU is no ground to refuse a run; the note of the
+    // planner says that the budget is assumed.
     if budget.source == BudgetSource::Assumed {
-        eprintln!(
-            "pretrain: {}",
-            assumed_budget_note(parameters, floor_bytes, budget)
-        );
         return Ok(());
     }
     let shortfall = format!(
@@ -838,18 +835,6 @@ fn check_training_floor(
     }
     eprintln!("pretrain: {shortfall}; training anyway (--force)");
     Ok(())
-}
-
-/// The note `pretrain` prints on stderr when the memory budget is assumed.
-fn assumed_budget_note(parameters: usize, floor_bytes: u64, budget: &Budget) -> String {
-    format!(
-        "a model of {} parameters needs at least {} MiB on the GPU for its weights, gradients \
-         and optimizer state alone, and the memory budget of {} MiB is assumed, not measured; \
-         training goes on, and --memory-mib or --vram-mib sets the real budget",
-        with_commas(parameters),
-        with_commas(floor_bytes.div_ceil(MIB) as usize),
-        with_commas(budget.mib as usize),
-    )
 }
 
 /// Whether `hidden` split into `heads` heads gives a head size that RoPE
@@ -996,6 +981,10 @@ fn plan_settings(
                 eprintln!("note: {note}");
             }
             plan
+        }
+        Decision::Assumed { note, .. } => {
+            eprintln!("pretrain: {note}");
+            return Ok(Settings::asked(args));
         }
         Decision::Refuse { message } if args.force => {
             eprintln!("pretrain: {message}; training anyway (--force)");
@@ -2157,20 +2146,68 @@ mod tests {
     /// bytes, 5,471.5 MiB, over the assumed 4,096 MiB of a discrete GPU whose
     /// memory wgpu does not report.
     #[test]
-    fn an_assumed_budget_never_refuses_and_names_the_flags_that_set_it() {
+    fn an_assumed_budget_never_refuses_the_floor() {
         let floor = 358_582_592u64 * 16;
         let budget = budget_of(4096, crate::plan::BudgetSource::Assumed);
         assert!(check_training_floor(358_582_592, floor, &budget, false).is_ok());
-        let note = assumed_budget_note(358_582_592, floor, &budget);
-        for part in [
-            "358,582,592 parameters",
-            "5,472 MiB",
-            "4,096 MiB",
-            "assumed",
-            "--memory-mib",
-            "--vram-mib",
+    }
+
+    /// A guess about the memory never changes a run: the settings stay as
+    /// asked and the JSON gets no plan keys.
+    #[test]
+    fn an_assumed_budget_keeps_the_asked_settings_and_leaves_the_plan_keys_out() {
+        let budget = budget_of(4096, crate::plan::BudgetSource::Assumed);
+        for flags in [
+            vec![
+                "--data",
+                "x",
+                "--out",
+                "o",
+                "--params",
+                "1b",
+                "--context",
+                "512",
+            ],
+            vec![
+                "--data",
+                "x",
+                "--out",
+                "o",
+                "--params",
+                "1b",
+                "--context",
+                "512",
+                "--batch-size",
+                "4",
+                "--grad-accum",
+                "2",
+            ],
+            vec![
+                "--data",
+                "x",
+                "--out",
+                "o",
+                "--params",
+                "1b",
+                "--context",
+                "512",
+                "--checkpoint-blocks",
+            ],
         ] {
-            assert!(note.contains(part), "{part:?} missing from: {note}");
+            let args = parse(&flags);
+            let size = model_size(&args, DataMode::Text).expect("shape");
+            let settings = plan_settings(&args, &size, 512, None, &budget).expect("no refusal");
+            let asked = Settings::asked(&args);
+            assert_eq!(
+                (
+                    settings.batch_size,
+                    settings.grad_accum,
+                    settings.checkpoint_blocks
+                ),
+                (asked.batch_size, asked.grad_accum, asked.checkpoint_blocks),
+                "{flags:?}"
+            );
+            assert!(settings.summary.is_none(), "{flags:?}");
         }
     }
 

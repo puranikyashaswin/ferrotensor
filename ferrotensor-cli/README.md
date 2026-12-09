@@ -558,7 +558,7 @@ ferrotensor plan --task pretrain --params 1b --tokenizer bpe --vocab-size 8192 -
 `estimated_peak_mib`, `needed_budget_mib` (the estimate plus the margin that
 the untracked memory needs), `margin`, `fits`, `train_command` (the `pretrain`
 command that runs the plan, with every setting spelled out) and `notes`. A
-plan that does not fit exits with 2 and `notes` holds the refusal text.
+plan that does not fit a known budget exits with 2 and `notes` holds the refusal text. On an assumed budget the exit is 0 and `notes` holds the note.
 
 ## Batches by length: `--no-length-buckets`
 
@@ -1297,8 +1297,11 @@ memory. When the count is larger than a known memory budget (a flag, the
 where the budget came from. The budget is read as in `plan` and `finetune`:
 `--memory-mib`, else `--vram-mib`, else 60% of the system RAM on a GPU that
 shares it, else the `nvidia-smi` total on an NVIDIA GPU, else an assumed
-4,096 MiB. An assumed budget never refuses: `pretrain` prints one note on
-stderr and goes on. `--force` trains anyway. With no GPU adapter and no
+4,096 MiB. An assumed budget never refuses and never changes a run: `pretrain` keeps
+the settings that the flags and defaults ask for, prints one note on stderr
+that names `--vram-mib` and `--memory-mib`, and leaves the plan keys out of
+its `--json` object. `plan --task pretrain` on an assumed budget exits 0 and
+reports the same settings, with `fits` as computed. `--force` trains anyway. With no GPU adapter and no
 budget flag there is no budget to compare with, and the check is skipped.
 
 ### The memory plan
