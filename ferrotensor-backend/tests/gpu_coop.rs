@@ -1682,34 +1682,62 @@ fn weight_gradient_on_coop_accumulates_into_out() {
         eprintln!("weight_gradient_on_coop_accumulates_into_out: skipped, the kernel is off here");
         return;
     }
+    // The inputs are not rounded to f16 on purpose. The cooperative kernel
+    // rounds them itself, so its result matches the f64 product of the rounded
+    // inputs and stays about 1e-3 away from the product of the f32 inputs. The
+    // f32 kernel, which would run if the route were lost, is within 1e-4 of the
+    // second and not of the first. The test therefore fails on the fallback.
     let (m, k, n) = (96, 1000, 72);
-    let x = f16_round(&rand_vec(k * m, 21));
-    let dy = f16_round(&rand_vec(k * n, 22));
+    let x = rand_vec(k * m, 21);
+    let dy = rand_vec(k * n, 22);
     let old = rand_vec(m * n, 23);
     let (rows, cols) = (sample_axis(m, 30), sample_axis(n, 30));
-    let product = cpu_dw_sampled((&x, &dy), (m, k, n), (&rows, &cols));
+    let product16 = cpu_dw_sampled((&f16_round(&x), &f16_round(&dy)), (m, k, n), (&rows, &cols));
+    let product32 = cpu_dw_sampled((&x, &dy), (m, k, n), (&rows, &cols));
     let old_picked = pick(&old, n, (&rows, &cols));
-    for (alpha, beta) in [(1.0f32, 1.0f32), (0.5, 0.25), (1.0, 0.0)] {
-        let want: Vec<f64> = product
+    let combine = |product: &[f64], alpha: f32, beta: f32| -> Vec<f64> {
+        product
             .iter()
             .zip(&old_picked)
             .map(|(&p, &o)| f64::from(alpha) * p + f64::from(beta) * f64::from(o))
-            .collect();
-        let (x_t, dy_t) = (
-            UnifiedTensor::new(&g.ctx, &x, &[k, m]),
-            UnifiedTensor::new(&g.ctx, &dy, &[k, n]),
-        );
+            .collect()
+    };
+    let (x_t, dy_t) = (
+        UnifiedTensor::new(&g.ctx, &x, &[k, m]),
+        UnifiedTensor::new(&g.ctx, &dy, &[k, n]),
+    );
+    let run = |alpha: f32, beta: f32| {
         let out = UnifiedTensor::new(&g.ctx, &old, &[m, n]);
         g.engine
             .matmul_at_mixed_into(&g.ctx, &x_t, &dy_t, &out, Epilogue { alpha, beta });
-        let got = pick(
+        pick(
             &pollster::block_on(out.to_vec(&g.ctx)).unwrap(),
             n,
             (&rows, &cols),
+        )
+    };
+    for (alpha, beta) in [(1.0f32, 1.0f32), (0.5, 0.25), (1.0, 0.0)] {
+        let got = run(alpha, beta);
+        let e16 = max_rel_error(&got, &combine(&product16, alpha, beta));
+        let e32 = max_rel_error(&got, &combine(&product32, alpha, beta));
+        assert!(
+            e16 < 2e-5,
+            "alpha {alpha} beta {beta}: {e16:e} from the f16 reference"
         );
-        let e = max_rel_error(&got, &want);
-        assert!(e < 2e-5, "alpha {alpha} beta {beta}: {e:e}");
+        assert!(
+            e32 > 1e-4,
+            "alpha {alpha} beta {beta}: {e32:e} from the f32 reference, so the f32 kernel ran"
+        );
     }
+    // The same call with the route off is the f32 kernel: close to the f32
+    // reference, far from the f16 one. This is what the check above rules out.
+    g.engine.set_coop_routed(false);
+    let got = run(0.5, 0.25);
+    g.engine.set_coop_routed(true);
+    let e16 = max_rel_error(&got, &combine(&product16, 0.5, 0.25));
+    let e32 = max_rel_error(&got, &combine(&product32, 0.5, 0.25));
+    assert!(e32 < 1e-4, "route off: {e32:e} from the f32 reference");
+    assert!(e16 > 2e-5, "route off: {e16:e} from the f16 reference");
 }
 
 /// The weight gradient takes the cooperative kernel while it is routed and the
