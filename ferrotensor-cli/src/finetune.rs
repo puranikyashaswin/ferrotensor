@@ -141,6 +141,13 @@ pub fn run(args: FinetuneArgs, user_set: UserSet) -> Result<()> {
         budget,
         force,
     } = args;
+    crate::keep_best::validate(
+        train_args.keep_best,
+        train_args.patience,
+        train_args.eval_data.is_some(),
+        train_args.eval_every,
+        train_args.world_size,
+    )?;
     if train_args.data.task == crate::Task::Dpo {
         return Err(unmet(
             "finetune does not plan --task dpo yet: its memory estimate is fitted to SFT \
@@ -439,6 +446,7 @@ mod tests {
                 loss_scaler: None,
                 autotune: None,
                 dpo: None,
+                keep_best: None,
             },
         };
         assert_eq!(

@@ -291,6 +291,7 @@ fn checkpoint_resume_round_trip_continues_identically() {
         training_state: state,
         optimizer_state: a.optimizer.save_state(&gpu.ctx, &named),
         grad_scaler_state: None,
+        keep_best: None,
     };
     let state_path = dir.path().join("adapter.safetensors.state.json");
     ckpt.save(&state_path).expect("save state");

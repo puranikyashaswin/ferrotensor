@@ -128,6 +128,7 @@ fn main() {
         training_state,
         optimizer_state: first.optimizer.save_state(&gpu.ctx, &named),
         grad_scaler_state: None,
+        keep_best: None,
     }
     .save(&state_path)
     .expect("save training state");

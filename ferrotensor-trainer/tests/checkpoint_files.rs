@@ -104,6 +104,7 @@ fn training_checkpoint_round_trips_and_old_files_still_load() {
         training_state: state,
         optimizer_state: None,
         grad_scaler_state: None,
+        keep_best: None,
     }
     .save(&path)
     .expect("save");

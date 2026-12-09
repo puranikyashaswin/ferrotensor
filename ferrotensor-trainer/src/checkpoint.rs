@@ -212,6 +212,32 @@ pub async fn save_lora_checkpoint<P: AsRef<Path>>(
     tensors: &HashMap<String, Tensor>,
     metadata: Option<&LoraMetadata>,
 ) -> Result<(), Box<dyn std::error::Error>> {
+    save_lora_checkpoint_kept(ctx, path, tensors, metadata, None).await
+}
+
+/// The step and the held-out loss of the best evaluation of a `--keep-best`
+/// run, stored in the metadata of the adapter file of that step.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct KeptBest {
+    /// The step whose adapter the file holds.
+    pub step: usize,
+    /// The held-out loss measured after that step.
+    pub eval_loss: f32,
+}
+
+const KEPT_STEP_KEY: &str = "keep_best_step";
+const KEPT_LOSS_KEY: &str = "keep_best_eval_loss";
+
+/// [`save_lora_checkpoint`] that also writes `kept` into the metadata of the
+/// file, so that the adapter says by itself which step it is. The loaders of
+/// adapters ignore these two keys.
+pub async fn save_lora_checkpoint_kept<P: AsRef<Path>>(
+    ctx: &Arc<WgpuContext>,
+    path: P,
+    tensors: &HashMap<String, Tensor>,
+    metadata: Option<&LoraMetadata>,
+    kept: Option<KeptBest>,
+) -> Result<(), Box<dyn std::error::Error>> {
     let mut data_to_save = Vec::with_capacity(tensors.len());
     for (name, tensor) in tensors {
         if tensor.data.dtype != DType::FP32 {
@@ -234,12 +260,45 @@ pub async fn save_lora_checkpoint<P: AsRef<Path>>(
         );
     }
 
-    let data = safetensors::tensor::serialize(tensor_map, &metadata.map(LoraMetadata::to_map))?;
+    let mut map = metadata.map(LoraMetadata::to_map);
+    if let Some(kept) = kept {
+        let map = map.get_or_insert_with(HashMap::new);
+        map.insert(KEPT_STEP_KEY.to_string(), kept.step.to_string());
+        map.insert(KEPT_LOSS_KEY.to_string(), kept.eval_loss.to_string());
+    }
+    let data = safetensors::tensor::serialize(tensor_map, &map)?;
     let path = path.as_ref();
     let tmp = path.with_extension("safetensors.tmp");
     std::fs::write(&tmp, data)?;
     std::fs::rename(&tmp, path)?;
     Ok(())
+}
+
+/// The step and held-out loss that the adapter file at `path` carries from a
+/// `--keep-best` run. `None` when the file does not exist or carries no valid
+/// pair, as an adapter of a run without `--keep-best` or of an older build.
+///
+/// # Errors
+/// A message when the file exists but cannot be read or is not safetensors.
+pub fn read_kept_best<P: AsRef<Path>>(path: P) -> Result<Option<KeptBest>, String> {
+    let path = path.as_ref();
+    let data = match std::fs::read(path) {
+        Ok(data) => data,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(format!("cannot read adapter file {}: {e}", path.display())),
+    };
+    let (_, header) = safetensors::tensor::SafeTensors::read_metadata(&data)
+        .map_err(|e| format!("{} is not a safetensors file: {e}", path.display()))?;
+    Ok(header.metadata().as_ref().and_then(kept_from_map))
+}
+
+fn kept_from_map(map: &HashMap<String, String>) -> Option<KeptBest> {
+    let eval_loss: f32 = map.get(KEPT_LOSS_KEY)?.parse().ok()?;
+    Some(KeptBest {
+        step: map.get(KEPT_STEP_KEY)?.parse().ok()?,
+        eval_loss,
+    })
+    .filter(|k| k.eval_loss.is_finite())
 }
 
 /// Load LoRA adapter weights from a safetensors file (F32, F16 or BF16
@@ -559,6 +618,24 @@ pub struct TrainingCheckpoint {
     pub optimizer_state: Option<OptimizerCheckpoint>,
     /// Loss-scaler state, if a scaler was used.
     pub grad_scaler_state: Option<GradScalerCheckpoint>,
+    /// The best held-out loss of a `--keep-best` run so far; absent in a
+    /// checkpoint of a run without `--keep-best` and in one written by an
+    /// older build.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub keep_best: Option<KeepBestState>,
+}
+
+/// What a `--keep-best` run has to know after a resume to keep comparing new
+/// held-out losses with the best one of the whole run.
+#[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct KeepBestState {
+    /// The step with the lowest held-out loss; `None` before any evaluation
+    /// gave a finite loss.
+    pub best_step: Option<usize>,
+    /// The held-out loss of that step.
+    pub best_eval_loss: Option<f32>,
+    /// Evaluations in a row since the best one, for `--patience`.
+    pub evals_since_best: usize,
 }
 
 impl TrainingCheckpoint {
@@ -575,6 +652,7 @@ impl TrainingCheckpoint {
             training_state: self.training_state.clone(),
             optimizer_state: None,
             grad_scaler_state: self.grad_scaler_state.clone(),
+            keep_best: self.keep_best,
         };
         if let Some(state) = &self.optimizer_state {
             if tensor_count(state) > 0 {
@@ -795,8 +873,8 @@ fn read_moments(
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
     use super::{
-        load_lora_checkpoint, moments_path, LoraMetadata, Q4Record, TrainingCheckpoint,
-        TrainingState,
+        load_lora_checkpoint, moments_path, read_kept_best, KeepBestState, KeptBest, LoraMetadata,
+        Q4Record, TrainingCheckpoint, TrainingState, KEPT_LOSS_KEY, KEPT_STEP_KEY,
     };
     use crate::scaler::GradScalerCheckpoint;
     use ferrotensor_autograd::{
@@ -910,6 +988,47 @@ mod tests {
     }
 
     #[test]
+    fn the_kept_step_and_loss_are_read_back_and_do_not_disturb_the_loader() {
+        let dir =
+            std::env::temp_dir().join(format!("ferrotensor-kept-meta-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let meta = LoraMetadata {
+            rank: 2,
+            alpha: 4.0,
+            target_modules: vec!["q_proj".into()],
+            trained_modules: None,
+            pissa_base: None,
+        };
+        let adapter = dir.join("a.safetensors");
+        assert_eq!(read_kept_best(&adapter), Ok(None), "no file, no values");
+
+        let mut map = meta.to_map();
+        write_adapter_file(&adapter, map.clone());
+        assert_eq!(read_kept_best(&adapter), Ok(None), "an older adapter");
+
+        map.insert(KEPT_STEP_KEY.to_string(), "30".to_string());
+        map.insert(KEPT_LOSS_KEY.to_string(), 2.3456f32.to_string());
+        write_adapter_file(&adapter, map.clone());
+        assert_eq!(
+            read_kept_best(&adapter),
+            Ok(Some(KeptBest {
+                step: 30,
+                eval_loss: 2.3456
+            }))
+        );
+        assert_eq!(load_lora_checkpoint(&adapter).unwrap().metadata, Some(meta));
+
+        // A half pair or a loss that is not a number is no pair.
+        map.insert(KEPT_LOSS_KEY.to_string(), "nan".to_string());
+        write_adapter_file(&adapter, map.clone());
+        assert_eq!(read_kept_best(&adapter), Ok(None));
+        map.remove(KEPT_LOSS_KEY);
+        write_adapter_file(&adapter, map);
+        assert_eq!(read_kept_best(&adapter), Ok(None));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
     fn the_pissa_base_is_saved_as_a_file_name_and_read_back_next_to_the_adapter() {
         let dir =
             std::env::temp_dir().join(format!("ferrotensor-pissa-meta-{}", std::process::id()));
@@ -992,6 +1111,11 @@ mod tests {
                 enabled: true,
                 skipped_steps: 2,
             }),
+            keep_best: Some(KeepBestState {
+                best_step: Some(20),
+                best_eval_loss: Some(2.0),
+                evals_since_best: 2,
+            }),
         };
         checkpoint.save(&path).expect("save checkpoint");
         let loaded = TrainingCheckpoint::load(&path).expect("load checkpoint");
@@ -1008,6 +1132,35 @@ mod tests {
             OptimizerCheckpoint::Muon(_) => panic!("an AdamW state came back as Muon's"),
         }
         assert_eq!(loaded.grad_scaler_state.as_ref().unwrap().scale, 1024.0);
+        assert_eq!(
+            loaded.keep_best,
+            Some(KeepBestState {
+                best_step: Some(20),
+                best_eval_loss: Some(2.0),
+                evals_since_best: 2
+            })
+        );
+    }
+
+    /// A state file without the key (an older build, or a run without
+    /// --keep-best) loads with no record, and a file without a record does
+    /// not write the key.
+    #[test]
+    fn a_checkpoint_without_a_keep_best_record_loads_and_writes_no_key() {
+        let path = temp_path("keep_best_none");
+        TrainingCheckpoint {
+            training_state: TrainingState::new(100),
+            optimizer_state: None,
+            grad_scaler_state: None,
+            keep_best: None,
+        }
+        .save(&path)
+        .expect("save");
+        let text = std::fs::read_to_string(&path).expect("read");
+        assert!(!text.contains("keep_best"), "{text}");
+        let loaded = TrainingCheckpoint::load(&path).expect("load");
+        let _ = std::fs::remove_file(&path);
+        assert_eq!(loaded.keep_best, None);
     }
 
     fn checkpoint_at(step: usize, values: usize) -> TrainingCheckpoint {
@@ -1036,6 +1189,7 @@ mod tests {
                 ]),
             })),
             grad_scaler_state: None,
+            keep_best: None,
         }
     }
 
