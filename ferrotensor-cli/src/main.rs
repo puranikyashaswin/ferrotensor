@@ -449,10 +449,9 @@ struct DataArgs {
     /// Do not wrap SFT prompts in the ChatML template.
     #[arg(long)]
     no_chat_template: bool,
-    /// For a packed `.bin` with --task pretrain: a file of one byte per
-    /// token, 1 where the loss predicts that token and 0 elsewhere (`pretrain`
-    /// writes one for chat rows). Windows with no 1 are skipped.
-    #[arg(long, hide = true, value_name = "FILE")]
+    /// For a packed `.bin` with --task pretrain: a file of one byte per token, nonzero where the
+    /// loss predicts that token.
+    #[arg(long, value_name = "FILE")]
     loss_mask: Option<PathBuf>,
     /// Temperature of the DPO loss (--task dpo): how strongly the policy is
     /// held to the reference.

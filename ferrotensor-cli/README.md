@@ -1443,7 +1443,9 @@ sampling reads the logits back and samples on the host as before.
 a fine-tuned one. In a terminal (stdin and stdout are both terminals, and
 neither `--json` nor `--plain` is given) it opens a full-screen chat, described
 next. Otherwise it reads one user message per line of stdin and streams each
-reply as it is generated, as the rest of this section describes:
+reply as it is generated, as the rest of this section describes. A `qwen4_moe`
+model always uses this line chat, in a terminal too, and `--plain` is accepted
+there and changes nothing:
 
 ```bash
 cargo run -p ferrotensor-cli --release -- chat \
