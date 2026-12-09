@@ -1,0 +1,369 @@
+{
+ "documented_f32_rank16_seq128_json": {
+  "args": [
+   "plan",
+   "--memory-mib",
+   "23028",
+   "--weights",
+   "f32",
+   "--lora-rank",
+   "16",
+   "--seq-len",
+   "128",
+   "--json"
+  ],
+  "exit": 0,
+  "stdout": {
+   "budget_mib": 23028,
+   "budget_source": "user",
+   "models": [
+    {
+     "chosen": {
+      "batch_size": 8,
+      "checkpoint_blocks": false,
+      "precision": "f32",
+      "rank": 16,
+      "seq_len": 128
+     },
+     "estimated_peak_mib": 4518,
+     "fits": true,
+     "margin": 0.15,
+     "model": "SmolLM2-135M",
+     "parameters": 134515008,
+     "train_command": "ferrotensor train --model path/to/SmolLM2-135M --data train.jsonl --batch-size 8 --grad-accum 1 --seq-len 128 --lora-rank 16 --f32-weights"
+    },
+    {
+     "chosen": {
+      "batch_size": 8,
+      "checkpoint_blocks": false,
+      "precision": "f32",
+      "rank": 16,
+      "seq_len": 128
+     },
+     "estimated_peak_mib": 6943,
+     "fits": true,
+     "margin": 0.15,
+     "model": "SmolLM2-360M",
+     "parameters": 361821120,
+     "train_command": "ferrotensor train --model path/to/SmolLM2-360M --data train.jsonl --batch-size 8 --grad-accum 1 --seq-len 128 --lora-rank 16 --f32-weights"
+    },
+    {
+     "chosen": {
+      "batch_size": 8,
+      "checkpoint_blocks": false,
+      "precision": "f32",
+      "rank": 16,
+      "seq_len": 128
+     },
+     "estimated_peak_mib": 17648,
+     "fits": true,
+     "margin": 0.15,
+     "model": "SmolLM2-1.7B",
+     "parameters": 1711376384,
+     "train_command": "ferrotensor train --model path/to/SmolLM2-1.7B --data train.jsonl --batch-size 8 --grad-accum 1 --seq-len 128 --lora-rank 16 --f32-weights"
+    }
+   ],
+   "notes": [
+    "SmolLM2-135M: seq 128 cuts every example longer than 128 tokens; pass --seq-len N to plan and train to keep a length",
+    "SmolLM2-360M: seq 128 cuts every example longer than 128 tokens; pass --seq-len N to plan and train to keep a length",
+    "SmolLM2-1.7B: seq 128 cuts every example longer than 128 tokens; pass --seq-len N to plan and train to keep a length",
+    "the estimate is fitted to 24 measured peaks (SmolLM2 135M, 360M and 1.7B, Qwen2.5-0.5B, f16 weights, 8 sequences per step, an A10G and a T4); it is at most 4.6% below them, at most 12% above the 250-step and single-pass peaks, and up to 35% above the shorter runs that accumulate passes, which have not reached their peak; a head with more than 1 GiB of logits and gradient runs in chunks of 512 rows, and the logits are counted at the most rows it can form whole, which no run has measured",
+    "replace train.jsonl in the train command with your dataset"
+   ]
+  }
+ },
+ "documented_json_8000": {
+  "args": [
+   "plan",
+   "--memory-mib",
+   "8000",
+   "--json"
+  ],
+  "exit": 0,
+  "stdout": {
+   "budget_mib": 8000,
+   "budget_source": "user",
+   "models": [
+    {
+     "chosen": {
+      "batch_size": 8,
+      "checkpoint_blocks": false,
+      "precision": "f16",
+      "rank": 8,
+      "seq_len": 256
+     },
+     "estimated_peak_mib": 6462,
+     "fits": true,
+     "margin": 0.15,
+     "model": "SmolLM2-135M",
+     "parameters": 134515008,
+     "train_command": "ferrotensor train --model path/to/SmolLM2-135M --data train.jsonl --batch-size 8 --grad-accum 1 --seq-len 256 --lora-rank 8"
+    },
+    {
+     "chosen": {
+      "batch_size": 2,
+      "checkpoint_blocks": false,
+      "precision": "f16",
+      "rank": 8,
+      "seq_len": 256
+     },
+     "estimated_peak_mib": 4607,
+     "fits": true,
+     "margin": 0.15,
+     "model": "SmolLM2-360M",
+     "parameters": 361821120,
+     "train_command": "ferrotensor train --model path/to/SmolLM2-360M --data train.jsonl --batch-size 2 --grad-accum 4 --seq-len 256 --lora-rank 8"
+    },
+    {
+     "chosen": {
+      "batch_size": 4,
+      "checkpoint_blocks": true,
+      "precision": "f16",
+      "rank": 8,
+      "seq_len": 256
+     },
+     "estimated_peak_mib": 6133,
+     "fits": true,
+     "margin": 0.15,
+     "model": "SmolLM2-1.7B",
+     "parameters": 1711376384,
+     "train_command": "ferrotensor train --model path/to/SmolLM2-1.7B --data train.jsonl --batch-size 4 --grad-accum 2 --seq-len 256 --lora-rank 8 --checkpoint-blocks"
+    }
+   ],
+   "notes": [
+    "the estimate is fitted to 24 measured peaks (SmolLM2 135M, 360M and 1.7B, Qwen2.5-0.5B, f16 weights, 8 sequences per step, an A10G and a T4); it is at most 4.6% below them, at most 12% above the 250-step and single-pass peaks, and up to 35% above the shorter runs that accumulate passes, which have not reached their peak; a head with more than 1 GiB of logits and gradient runs in chunks of 512 rows, and the logits are counted at the most rows it can form whole, which no run has measured",
+    "replace train.jsonl in the train command with your dataset"
+   ]
+  }
+ },
+ "documented_nothing_fits_json": {
+  "args": [
+   "plan",
+   "--memory-mib",
+   "1",
+   "--json"
+  ],
+  "exit": 2,
+  "stdout": {
+   "budget_mib": 1,
+   "budget_source": "user",
+   "models": [
+    {
+     "chosen": {
+      "batch_size": 1,
+      "checkpoint_blocks": true,
+      "precision": "f16",
+      "rank": 8,
+      "seq_len": 128
+     },
+     "estimated_peak_mib": 1993,
+     "fits": false,
+     "margin": 0.15,
+     "model": "SmolLM2-135M",
+     "parameters": 134515008,
+     "train_command": "ferrotensor train --model path/to/SmolLM2-135M --data train.jsonl --batch-size 1 --grad-accum 8 --seq-len 128 --lora-rank 8 --checkpoint-blocks"
+    },
+    {
+     "chosen": {
+      "batch_size": 1,
+      "checkpoint_blocks": true,
+      "precision": "f16",
+      "rank": 8,
+      "seq_len": 128
+     },
+     "estimated_peak_mib": 2486,
+     "fits": false,
+     "margin": 0.15,
+     "model": "SmolLM2-360M",
+     "parameters": 361821120,
+     "train_command": "ferrotensor train --model path/to/SmolLM2-360M --data train.jsonl --batch-size 1 --grad-accum 8 --seq-len 128 --lora-rank 8 --checkpoint-blocks"
+    },
+    {
+     "chosen": {
+      "batch_size": 1,
+      "checkpoint_blocks": true,
+      "precision": "f16",
+      "rank": 8,
+      "seq_len": 128
+     },
+     "estimated_peak_mib": 5233,
+     "fits": false,
+     "margin": 0.15,
+     "model": "SmolLM2-1.7B",
+     "parameters": 1711376384,
+     "train_command": "ferrotensor train --model path/to/SmolLM2-1.7B --data train.jsonl --batch-size 1 --grad-accum 8 --seq-len 128 --lora-rank 8 --checkpoint-blocks"
+    }
+   ],
+   "notes": [
+    "SmolLM2-135M: seq 128 cuts every example longer than 128 tokens; pass --seq-len N to plan and train to keep a length",
+    "SmolLM2-360M: seq 128 cuts every example longer than 128 tokens; pass --seq-len N to plan and train to keep a length",
+    "SmolLM2-1.7B: seq 128 cuts every example longer than 128 tokens; pass --seq-len N to plan and train to keep a length",
+    "the estimate is fitted to 24 measured peaks (SmolLM2 135M, 360M and 1.7B, Qwen2.5-0.5B, f16 weights, 8 sequences per step, an A10G and a T4); it is at most 4.6% below them, at most 12% above the 250-step and single-pass peaks, and up to 35% above the shorter runs that accumulate passes, which have not reached their peak; a head with more than 1 GiB of logits and gradient runs in chunks of 512 rows, and the logits are counted at the most rows it can form whole, which no run has measured",
+    "replace train.jsonl in the train command with your dataset"
+   ]
+  }
+ },
+ "documented_text_23028": {
+  "args": [
+   "plan",
+   "--memory-mib",
+   "23028"
+  ],
+  "exit": 0,
+  "stdout": "budget    23028 MiB (user: set with --memory-mib)\n\nmodel          parameters  plan                                                         estimate  fits\nSmolLM2-135M       134.5M  batch 8, seq 256, rank 8, f16 weights, no checkpointing      6462 MiB  yes\nSmolLM2-360M       361.8M  batch 8, seq 256, rank 8, f16 weights, no checkpointing      9871 MiB  yes\nSmolLM2-1.7B      1711.4M  batch 4, seq 256, rank 8, f16 weights, no checkpointing     15875 MiB  yes\nnote: the estimate is fitted to 24 measured peaks (SmolLM2 135M, 360M and 1.7B, Qwen2.5-0.5B, f16 weights, 8 sequences per step, an A10G and a T4); it is at most 4.6% below them, at most 12% above the 250-step and single-pass peaks, and up to 35% above the shorter runs that accumulate passes, which have not reached their peak; a head with more than 1 GiB of logits and gradient runs in chunks of 512 rows, and the logits are counted at the most rows it can form whole, which no run has measured\nnote: replace train.jsonl in the train command with your dataset\n"
+ },
+ "model_json_8192": {
+  "args": [
+   "plan",
+   "--model",
+   "MODEL",
+   "--memory-mib",
+   "8192",
+   "--json"
+  ],
+  "exit": 0,
+  "stdout": {
+   "budget_mib": 8192,
+   "budget_source": "user",
+   "chosen": {
+    "batch_size": 8,
+    "checkpoint_blocks": false,
+    "precision": "f16",
+    "rank": 8,
+    "seq_len": 256
+   },
+   "estimated_peak_mib": 6462,
+   "fits": true,
+   "margin": 0.15,
+   "model": "MODEL",
+   "notes": [
+    "the estimate is fitted to 24 measured peaks (SmolLM2 135M, 360M and 1.7B, Qwen2.5-0.5B, f16 weights, 8 sequences per step, an A10G and a T4); it is at most 4.6% below them, at most 12% above the 250-step and single-pass peaks, and up to 35% above the shorter runs that accumulate passes, which have not reached their peak; a head with more than 1 GiB of logits and gradient runs in chunks of 512 rows, and the logits are counted at the most rows it can form whole, which no run has measured",
+    "replace train.jsonl in the train command with your dataset"
+   ],
+   "parameters": 134515008,
+   "train_command": "ferrotensor train --model MODEL --data train.jsonl --batch-size 8 --grad-accum 1 --seq-len 256 --lora-rank 8"
+  }
+ },
+ "model_nothing_fits_text": {
+  "args": [
+   "plan",
+   "--model",
+   "MODEL",
+   "--memory-mib",
+   "100"
+  ],
+  "exit": 2,
+  "stdout": "budget    100 MiB (user: set with --memory-mib)\nmodel     MODEL (134.5M parameters)\nplan      batch 1, seq 128, rank 8, f16 weights, --checkpoint-blocks (does not fit)\nestimate  1993 MiB peak: weights 311, adapters 15, activations 19, logits 48, overhead 1600; a plan keeps 15% of the budget free\ncommand   ferrotensor train --model MODEL --data train.jsonl --batch-size 1 --grad-accum 8 --seq-len 128 --lora-rank 8 --checkpoint-blocks\nnote: MODEL: seq 128 cuts every example longer than 128 tokens; pass --seq-len N to plan and train to keep a length\nnote: --checkpoint-blocks took 19% to 39% more time per step in the measured runs\nnote: the estimate is fitted to 24 measured peaks (SmolLM2 135M, 360M and 1.7B, Qwen2.5-0.5B, f16 weights, 8 sequences per step, an A10G and a T4); it is at most 4.6% below them, at most 12% above the 250-step and single-pass peaks, and up to 35% above the shorter runs that accumulate passes, which have not reached their peak; a head with more than 1 GiB of logits and gradient runs in chunks of 512 rows, and the logits are counted at the most rows it can form whole, which no run has measured\nnote: replace train.jsonl in the train command with your dataset\n"
+ },
+ "model_q4_seq256_json": {
+  "args": [
+   "plan",
+   "--model",
+   "MODEL",
+   "--memory-mib",
+   "4000",
+   "--weights",
+   "q4",
+   "--seq-len",
+   "256",
+   "--json"
+  ],
+  "exit": 0,
+  "stdout": {
+   "budget_mib": 4000,
+   "budget_source": "user",
+   "chosen": {
+    "batch_size": 2,
+    "checkpoint_blocks": false,
+    "precision": "q4",
+    "rank": 8,
+    "seq_len": 256
+   },
+   "estimated_peak_mib": 3103,
+   "fits": true,
+   "margin": 0.15,
+   "model": "MODEL",
+   "notes": [
+    "the estimate is fitted to 24 measured peaks (SmolLM2 135M, 360M and 1.7B, Qwen2.5-0.5B, f16 weights, 8 sequences per step, an A10G and a T4); it is at most 4.6% below them, at most 12% above the 250-step and single-pass peaks, and up to 35% above the shorter runs that accumulate passes, which have not reached their peak; a head with more than 1 GiB of logits and gradient runs in chunks of 512 rows, and the logits are counted at the most rows it can form whole, which no run has measured",
+    "replace train.jsonl in the train command with your dataset"
+   ],
+   "parameters": 134515008,
+   "train_command": "ferrotensor train --model MODEL --data train.jsonl --batch-size 2 --grad-accum 4 --seq-len 256 --lora-rank 8 --q4-weights"
+  }
+ },
+ "model_text_8192": {
+  "args": [
+   "plan",
+   "--model",
+   "MODEL",
+   "--memory-mib",
+   "8192"
+  ],
+  "exit": 0,
+  "stdout": "budget    8192 MiB (user: set with --memory-mib)\nmodel     MODEL (134.5M parameters)\nplan      batch 8, seq 256, rank 8, f16 weights, no checkpointing (fits)\nestimate  6462 MiB peak: weights 311, adapters 15, activations 3768, logits 768, overhead 1600; a plan keeps 15% of the budget free\ncommand   ferrotensor train --model MODEL --data train.jsonl --batch-size 8 --grad-accum 1 --seq-len 256 --lora-rank 8\nnote: the estimate is fitted to 24 measured peaks (SmolLM2 135M, 360M and 1.7B, Qwen2.5-0.5B, f16 weights, 8 sequences per step, an A10G and a T4); it is at most 4.6% below them, at most 12% above the 250-step and single-pass peaks, and up to 35% above the shorter runs that accumulate passes, which have not reached their peak; a head with more than 1 GiB of logits and gradient runs in chunks of 512 rows, and the logits are counted at the most rows it can form whole, which no run has measured\nnote: replace train.jsonl in the train command with your dataset\n"
+ },
+ "vram_flag_json": {
+  "args": [
+   "plan",
+   "--vram-mib",
+   "16000",
+   "--json"
+  ],
+  "exit": 0,
+  "stdout": {
+   "budget_mib": 16000,
+   "budget_source": "user",
+   "models": [
+    {
+     "chosen": {
+      "batch_size": 8,
+      "checkpoint_blocks": false,
+      "precision": "f16",
+      "rank": 8,
+      "seq_len": 256
+     },
+     "estimated_peak_mib": 6462,
+     "fits": true,
+     "margin": 0.15,
+     "model": "SmolLM2-135M",
+     "parameters": 134515008,
+     "train_command": "ferrotensor train --model path/to/SmolLM2-135M --data train.jsonl --batch-size 8 --grad-accum 1 --seq-len 256 --lora-rank 8"
+    },
+    {
+     "chosen": {
+      "batch_size": 8,
+      "checkpoint_blocks": false,
+      "precision": "f16",
+      "rank": 8,
+      "seq_len": 256
+     },
+     "estimated_peak_mib": 9871,
+     "fits": true,
+     "margin": 0.15,
+     "model": "SmolLM2-360M",
+     "parameters": 361821120,
+     "train_command": "ferrotensor train --model path/to/SmolLM2-360M --data train.jsonl --batch-size 8 --grad-accum 1 --seq-len 256 --lora-rank 8"
+    },
+    {
+     "chosen": {
+      "batch_size": 2,
+      "checkpoint_blocks": false,
+      "precision": "f16",
+      "rank": 8,
+      "seq_len": 256
+     },
+     "estimated_peak_mib": 10490,
+     "fits": true,
+     "margin": 0.15,
+     "model": "SmolLM2-1.7B",
+     "parameters": 1711376384,
+     "train_command": "ferrotensor train --model path/to/SmolLM2-1.7B --data train.jsonl --batch-size 2 --grad-accum 4 --seq-len 256 --lora-rank 8"
+    }
+   ],
+   "notes": [
+    "the estimate is fitted to 24 measured peaks (SmolLM2 135M, 360M and 1.7B, Qwen2.5-0.5B, f16 weights, 8 sequences per step, an A10G and a T4); it is at most 4.6% below them, at most 12% above the 250-step and single-pass peaks, and up to 35% above the shorter runs that accumulate passes, which have not reached their peak; a head with more than 1 GiB of logits and gradient runs in chunks of 512 rows, and the logits are counted at the most rows it can form whole, which no run has measured",
+    "replace train.jsonl in the train command with your dataset"
+   ]
+  }
+ }
+}

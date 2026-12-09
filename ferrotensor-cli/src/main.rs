@@ -952,7 +952,10 @@ fn run(command: Command, matches: &clap::ArgMatches, json: bool) -> Result<Exit>
         Command::ClassifyPredict(args) => pollster::block_on(classify::classify_predict(args))?,
         Command::Demo => ferrotensor_trainer::run_demo(ferrotensor_trainer::DemoConfig::default()),
         Command::Info(args) => return info::run(args),
-        Command::Plan(args) => return plan::run(args),
+        Command::Plan(args) => {
+            let given = plan::given_flags(matches.subcommand_matches("plan"));
+            return plan::run(args, &given);
+        }
         Command::ExportAdapter(args) => export_adapter(args)?,
         Command::Merge(args) => merge::run(args, json)?,
         Command::ExportGguf(args) => export_gguf::run(args, json)?,

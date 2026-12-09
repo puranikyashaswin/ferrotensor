@@ -597,6 +597,57 @@ fn pretrain_and_plan_print_the_same_refusal_for_the_same_flags() {
     }
 }
 
+/// `plan` refuses a flag of the other task with exit code 2 and names the
+/// flag and the task, and a zero batch size or accumulation like `pretrain`.
+#[test]
+fn plan_refuses_the_flags_of_the_other_task_and_a_zero_batch() {
+    let call = |args: &[&str]| {
+        let mut full = vec!["plan", "--memory-mib", "8000", "--json"];
+        full.extend(args);
+        ferrotensor(&full)
+    };
+    for (args, flag, task) in [
+        (vec!["--params", "1b"], "--params", "--task pretrain"),
+        (vec!["--batch-size", "4"], "--batch-size", "--task pretrain"),
+        (
+            vec!["--precision", "f16-mixed"],
+            "--precision",
+            "--task pretrain",
+        ),
+        (
+            vec!["--task", "pretrain", "--model", "m"],
+            "--model",
+            "--task sft",
+        ),
+        (
+            vec!["--task", "pretrain", "--weights", "f32"],
+            "--weights",
+            "--task sft",
+        ),
+        (
+            vec!["--task", "pretrain", "--lora-rank", "4"],
+            "--lora-rank",
+            "--task sft",
+        ),
+    ] {
+        let out = call(&args);
+        assert_eq!(
+            out.status.code(),
+            Some(2),
+            "{args:?}: {}",
+            text(&out.stderr)
+        );
+        let error = json_error(&out);
+        assert!(error.contains(flag), "{args:?}: {error}");
+        assert!(error.contains(task), "{args:?}: {error}");
+    }
+    for zero in ["--batch-size", "--grad-accum"] {
+        let out = call(&["--task", "pretrain", zero, "0"]);
+        assert_eq!(out.status.code(), Some(2), "{zero}: {}", text(&out.stderr));
+        assert!(json_error(&out).contains(zero), "{zero}");
+    }
+}
+
 /// A given `--batch-size` is kept: the refusal names the smallest
 /// configuration of that batch, not batch 1.
 #[test]

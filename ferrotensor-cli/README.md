@@ -547,7 +547,10 @@ budget, with no GPU run and no `--data`. It takes the shape flags of
 `--mlp-hidden`; `--context`, `--seq-len`, `--tokenizer`, `--vocab-size`),
 `--batch-size`, `--grad-accum`, `--checkpoint-blocks`, `--precision`,
 `--optimizer` and the budget flags of `plan`. Without `--task pretrain`,
-`plan` is unchanged.
+`plan` is unchanged. A flag of the other task (`--model`, `--weights` and
+`--lora-rank` for pretraining; the pretraining flags above for `--task sft`)
+exits with code 2 and names the flag and the task, and a `--batch-size` or
+`--grad-accum` of 0 exits with code 2 as in `pretrain`.
 
 ```bash
 ferrotensor plan --task pretrain --params 1b --tokenizer bpe --vocab-size 8192 --context 512 --json
@@ -1322,9 +1325,11 @@ over 512 MiB.
   `--checkpoint-blocks` is given, the plan lowers the micro-batch and raises
   the accumulation so that the sequences per optimizer step stay the same,
   and turns on block checkpointing only when micro-batch 1 still does not fit.
-- A given `--batch-size`, `--grad-accum` or `--checkpoint-blocks` is kept. A
-  given batch size and accumulation fix the micro-batch, and the plan only
-  adds checkpointing.
+- A given `--batch-size`, `--grad-accum` or `--checkpoint-blocks` is kept, and
+  the plan fills in the rest. A given batch size or accumulation fixes the
+  micro-batch, and the plan only adds checkpointing. A given
+  `--checkpoint-blocks` keeps checkpointing on and leaves the micro-batch free,
+  so the plan may still lower it.
 - When nothing fits a known budget, `pretrain` exits with 2 before it reads
   `--data`. The message names the budget the smallest configuration needs,
   the largest `--params` preset that fits, and a shorter `--seq-len` when one

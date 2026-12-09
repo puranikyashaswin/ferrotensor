@@ -3,7 +3,8 @@
 //! estimate calibrated on measured peaks.
 
 use crate::Exit;
-use clap::{Args, ValueEnum};
+use clap::parser::ValueSource;
+use clap::{ArgMatches, Args, ValueEnum};
 use ferrotensor_backend::adapters::{self, AdapterReport};
 use ferrotensor_loader::Lfm2Config;
 use serde_json::{json, Map, Value};
@@ -65,7 +66,8 @@ pub struct PlanArgs {
     /// LoRA rank.
     #[arg(long, default_value_t = 8)]
     pub lora_rank: usize,
-    /// Plan for this sequence length only [default: try 256, then 128].
+    /// Plan for this sequence length only; without it `--task sft` tries 256, then 128, and
+    /// `--task pretrain` uses `--context`.
     #[arg(long)]
     pub seq_len: Option<NonZeroUsize>,
     /// Print one JSON object.
@@ -842,7 +844,64 @@ struct Report {
 ///
 /// When no GPU adapter is found and no budget is given, or `--model` has
 /// no readable config.json.
-pub fn run(args: PlanArgs) -> Result<Exit, Box<dyn std::error::Error>> {
+/// Flags that only `--task sft` reads: the argument id and the flag.
+const SFT_FLAGS: [(&str, &str); 3] = [
+    ("model", "--model"),
+    ("weights", "--weights"),
+    ("lora_rank", "--lora-rank"),
+];
+
+/// Flags that only `--task pretrain` reads: the argument id and the flag.
+const PRETRAIN_FLAGS: [(&str, &str); 13] = [
+    ("params", "--params"),
+    ("layers", "--layers"),
+    ("hidden", "--hidden"),
+    ("heads", "--heads"),
+    ("mlp_hidden", "--mlp-hidden"),
+    ("context", "--context"),
+    ("tokenizer", "--tokenizer"),
+    ("vocab_size", "--vocab-size"),
+    ("batch_size", "--batch-size"),
+    ("grad_accum", "--grad-accum"),
+    ("checkpoint_blocks", "--checkpoint-blocks"),
+    ("precision", "--precision"),
+    ("optimizer", "--optimizer"),
+];
+
+/// The ids of the flags of `plan` that the command line gave, as opposed to
+/// their defaults.
+pub fn given_flags(matches: Option<&ArgMatches>) -> Vec<String> {
+    let Some(matches) = matches else {
+        return Vec::new();
+    };
+    SFT_FLAGS
+        .iter()
+        .chain(PRETRAIN_FLAGS.iter())
+        .filter(|(id, _)| matches.value_source(id) == Some(ValueSource::CommandLine))
+        .map(|(id, _)| (*id).to_string())
+        .collect()
+}
+
+/// Refuses a flag of the other task.
+///
+/// # Errors
+/// An exit-code-2 error that names the flag and the task it belongs to.
+fn check_task_flags(task: Task, given: &[String]) -> Result<(), Box<dyn std::error::Error>> {
+    let (foreign, owner, this) = match task {
+        Task::Sft => (PRETRAIN_FLAGS.as_slice(), "pretrain", "sft"),
+        Task::Pretrain => (SFT_FLAGS.as_slice(), "sft", "pretrain"),
+    };
+    match foreign.iter().find(|(id, _)| given.iter().any(|g| g == id)) {
+        Some((_, flag)) => Err(crate::unmet(format!(
+            "{flag} is a flag of --task {owner}, and this plan is --task {this}; \
+             add --task {owner} or drop {flag}"
+        ))),
+        None => Ok(()),
+    }
+}
+
+pub fn run(args: PlanArgs, given: &[String]) -> Result<Exit, Box<dyn std::error::Error>> {
+    check_task_flags(args.task, given)?;
     let (adapter, budget) = machine_budget(&args.budget)?;
     if args.task == Task::Pretrain {
         return run_pretrain(&args, adapter, budget);
@@ -980,6 +1039,14 @@ fn run_pretrain(
             "--seq-len must be between 2 and --context {}",
             args.context
         )));
+    }
+    for (flag, value) in [
+        ("--batch-size", args.batch_size),
+        ("--grad-accum", args.grad_accum),
+    ] {
+        if value == Some(0) {
+            return Err(crate::unmet(format!("{flag} must be positive")));
+        }
     }
     let margin = margin_for(adapter.as_ref());
     let setup = Setup {
@@ -1306,7 +1373,7 @@ fn plan_documented(args: &PlanArgs, budget_mib: u64, pinned: Pinned) -> Report {
 }
 
 #[cfg(test)]
-#[allow(clippy::expect_used)]
+#[allow(clippy::expect_used, clippy::panic)]
 mod tests {
     use self::Peak::{AtLeast, Steady};
     use super::Checkpointing::{Blocks, Off};
@@ -2093,5 +2160,57 @@ mod tests {
         budget.source = BudgetSource::User;
         let exit = run_pretrain(&args, None, budget).expect("plan runs");
         assert_eq!(exit as i32, 2);
+    }
+
+    #[test]
+    fn only_the_flags_on_the_command_line_count_as_given() {
+        use clap::CommandFactory;
+        let matches = crate::Cli::command()
+            .try_get_matches_from([
+                "ferrotensor",
+                "plan",
+                "--task",
+                "pretrain",
+                "--params",
+                "1b",
+            ])
+            .expect("parse");
+        assert_eq!(given_flags(matches.subcommand_matches("plan")), ["params"]);
+        let matches = crate::Cli::command()
+            .try_get_matches_from(["ferrotensor", "plan", "--memory-mib", "8000"])
+            .expect("parse");
+        assert!(given_flags(matches.subcommand_matches("plan")).is_empty());
+    }
+
+    #[test]
+    fn a_flag_of_the_other_task_is_refused_with_its_name_and_the_task() {
+        let given = |ids: &[&str]| ids.iter().map(|s| (*s).to_string()).collect::<Vec<_>>();
+        let error = check_task_flags(Task::Sft, &given(&["lora_rank", "mlp_hidden"]))
+            .expect_err("--mlp-hidden is for pretrain")
+            .to_string();
+        assert!(
+            error.starts_with("--mlp-hidden is a flag of --task pretrain"),
+            "{error}"
+        );
+        let error = check_task_flags(Task::Pretrain, &given(&["weights"]))
+            .expect_err("--weights is for sft")
+            .to_string();
+        assert!(
+            error.starts_with("--weights is a flag of --task sft"),
+            "{error}"
+        );
+        assert!(check_task_flags(Task::Sft, &given(&["model", "weights"])).is_ok());
+        assert!(check_task_flags(Task::Pretrain, &given(&["params", "optimizer"])).is_ok());
+    }
+
+    #[test]
+    fn a_zero_batch_size_or_accumulation_of_plan_pretrain_is_refused() {
+        for flag in ["--batch-size", "--grad-accum"] {
+            let args = plan_args(&["--task", "pretrain", flag, "0"]);
+            let error = run_pretrain(&args, None, assumed_budget())
+                .expect_err("zero is refused")
+                .to_string();
+            assert_eq!(error, format!("{flag} must be positive"));
+        }
     }
 }

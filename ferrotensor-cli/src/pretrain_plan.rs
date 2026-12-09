@@ -1462,4 +1462,41 @@ mod tests {
         let under = budget(mib - 1, BudgetSource::User);
         assert!(setup(&size, 512, &under).floor_refusal(&DEFAULTS).is_some());
     }
+
+    /// A given `--checkpoint-blocks` keeps checkpointing on, and the planner
+    /// still lowers the micro-batch: 1b at micro-batch 8 with checkpointing
+    /// needs 22,170 MiB, which 21,000 MiB do not hold.
+    #[test]
+    fn a_given_checkpointing_alone_keeps_it_on_and_still_lowers_the_micro_batch() {
+        let size = one_billion();
+        let budget = budget(21_000, BudgetSource::User);
+        let request = Request {
+            checkpoint_blocks: true,
+            ..DEFAULTS
+        };
+        let plan = planned(setup(&size, 512, &budget).decide(&request));
+        assert!(plan.fits);
+        assert!(plan.checkpoint_blocks);
+        assert!(plan.batch_size < 8, "{plan:?}");
+        assert_eq!(plan.batch_size * plan.grad_accum, 8);
+    }
+
+    /// `--force` takes the smallest configuration when nothing fits.
+    #[test]
+    fn force_takes_the_smallest_configuration_when_nothing_fits() {
+        let size = one_billion();
+        let budget = budget(20_000, BudgetSource::User);
+        let setup = setup(&size, 512, &budget);
+        assert!(matches!(setup.decide(&DEFAULTS), Decision::Refuse { .. }));
+        let plan = setup.plan(&DEFAULTS);
+        assert_eq!(
+            (
+                plan.batch_size,
+                plan.grad_accum,
+                plan.checkpoint_blocks,
+                plan.fits
+            ),
+            (1, 8, true, false)
+        );
+    }
 }
