@@ -407,6 +407,57 @@ run of the one-command path on SmolLM2-1.7B (`--lr 5e-4 --warmup-steps 20`)
 took the held-out loss from 2.6474 to 1.0612. The full table is in
 [benchmarks/RESULTS.md](../benchmarks/RESULTS.md#real-hardware-run-16-november-2026).
 
+## Keep the best adapter: `--keep-best` and `--patience`
+
+On a small data set the held-out loss reaches its lowest value long before
+the last step and then rises as the adapter memorizes the training rows.
+`--keep-best` saves the adapter of the step with the lowest held-out loss
+instead of the adapter of the last step; `--patience K` also stops the run
+when K evaluations in a row gave no new lowest loss. Both `train` and
+`finetune` take them.
+
+```bash
+ferrotensor finetune --model ./data/models/SmolLM2-135M-Instruct \
+  --data me.jsonl --eval-data me_test.jsonl --lr 2e-3 --max-steps 150 \
+  --eval-every 5 --keep-best --patience 4 --json
+```
+
+- `--keep-best` needs `--eval-data` and `--eval-every N` with N above 0;
+  `--patience` needs `--keep-best` and K of at least 1. A request that breaks
+  one of these exits with code 2 and trains nothing. `--world-size` above 1 is
+  refused with `--keep-best`.
+- After every evaluation the loss is compared with the lowest so far; only a
+  strictly lower, finite loss counts. The evaluation before the first step
+  does not count, so the kept adapter is always a trained step. The adapter
+  is written at the moment of the new lowest loss, to the default path or to
+  `--save-lora`, with its state files.
+- The JSON gets `best_step`, `best_eval_loss` and `stopped_early`, and only
+  with `--keep-best`. `steps` is the number of steps that ran and
+  `eval_loss_after` the loss after the last of them, so after an early stop
+  they describe the step where the run ended, not the kept adapter. stderr
+  has one line `kept:   step N (eval loss X) as PATH`. If no step beat the
+  loss before training, a warning says so.
+- Without the flags nothing changes: same files, same JSON.
+
+`--resume` after a `--keep-best` run continues from the kept step: the
+adapter file and its `.state.json` and `.state.safetensors` are one checkpoint
+of that step, so the weights and the optimizer moments match, and the later
+steps are dropped. The best tracker starts again, so the kept step of the
+new run is among the steps of the new run. `--save-every` and the Ctrl-C save
+of a `--keep-best` run go to a second checkpoint, the adapter path with
+`.last` before the extension (`lora_adapters.last.safetensors`), because the
+adapter path holds the best step. To continue an interrupted run from the
+step where it stopped, use `--resume` with the `.last` file.
+
+On one NVIDIA A10G (9 December 2026), SmolLM2-135M-Instruct, 90 training rows
+and 10 held-out rows, `--lr 2e-3 --max-steps 150 --eval-every 5 --keep-best
+--patience 4`: the held-out loss was 3.4264 before training and fell to
+2.2795 at step 25, then rose (2.3099, 2.3233, 2.4078, 2.5679 at steps 30 to
+45). The run stopped at step 45 (`stopped_early` true) and kept step 25. The
+kept adapter, scored again with `eval`, gave 2.2792 (the two values differ by
+0.0003, from the f16 evaluation path). The adapter of the last step that ran (step 45)
+scored 2.5679.
+
 ## What fits this machine: `plan`
 
 `plan` estimates the peak GPU memory of LoRA training and prints the
