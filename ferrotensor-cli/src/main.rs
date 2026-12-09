@@ -1598,11 +1598,10 @@ async fn evaluate_counted(
     let mut loss_sum = 0.0f64;
     let mut tokens = 0usize;
     let mut overflows = 0u64;
-    for idx in 0..ds.len().min(limit) {
-        let ex = &ds.example(idx);
+    for ex in ds.iter_examples().take(limit) {
         let before = coop_overflows_before(base).await?;
         let scored = loop {
-            let scored = score_example(base, model, ex).await?;
+            let scored = score_example(base, model, &ex).await?;
             match coop_overflow_fallback(base, before).await? {
                 Some(grown) => overflows += grown,
                 None => break scored,
