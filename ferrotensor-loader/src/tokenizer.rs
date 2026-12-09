@@ -344,7 +344,9 @@ pub const CHATML_END_TOKEN: &str = "<|im_end|>";
 /// `tokenizer` with [`CHATML_START_TOKEN`] and [`CHATML_END_TOKEN`] added as
 /// special tokens at the next two ids after the ones it has, so that
 /// `ferrotensor chat` accepts it. Each is one id, and text that holds the
-/// marker encodes to that id.
+/// marker encodes to that id. The tokens are also entered in `model.vocab`,
+/// as GPT-2 does for its end-of-text token, so that the Hugging Face loader
+/// finds each at the id the file gives it and prints no warning.
 ///
 /// # Errors
 ///
@@ -376,6 +378,10 @@ pub fn with_chatml_tokens(mut tokenizer: serde_json::Value) -> Result<serde_json
         special(next, CHATML_START_TOKEN),
         special(next + 1, CHATML_END_TOKEN),
     ];
+    if let Some(vocab) = tokenizer["model"]["vocab"].as_object_mut() {
+        vocab.insert(CHATML_START_TOKEN.to_string(), next.into());
+        vocab.insert(CHATML_END_TOKEN.to_string(), (next + 1).into());
+    }
     match tokenizer["added_tokens"].as_array_mut() {
         Some(list) => list.extend(tokens),
         None => tokenizer["added_tokens"] = serde_json::Value::Array(tokens.into()),
@@ -1332,6 +1338,10 @@ mod tests {
         assert_eq!(tok.vocab.len(), BYTE_LEVEL_VOCAB_SIZE + 2);
         assert_eq!(tok.vocab[CHATML_START_TOKEN], 259);
         assert_eq!(tok.vocab[CHATML_END_TOKEN], 260);
+        // Also in model.vocab, where the Hugging Face loader looks for the
+        // id the file gives an added token (it warns when it finds none).
+        assert_eq!(json["model"]["vocab"][CHATML_START_TOKEN], 259);
+        assert_eq!(json["model"]["vocab"][CHATML_END_TOKEN], 260);
         assert_eq!(tok.eos_token_id, 260, "the closing token ends a reply");
         // By hand: 'a' 97 and 'b' 98 plus 3, '\n' 10 plus 3.
         assert_eq!(
