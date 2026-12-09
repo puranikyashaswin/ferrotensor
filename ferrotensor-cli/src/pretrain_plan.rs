@@ -1,0 +1,645 @@
+//! The memory plan of `ferrotensor pretrain`: an estimate of the GPU memory a
+//! training run holds at its peak, and the choice of micro-batch,
+//! accumulation and block checkpointing that fits a budget.
+//!
+//! The estimate counts the buffers Ferrotensor tracks (live tensors plus the
+//! idle buffers of the pool, as `--memory-report` shows them) and is fitted
+//! to the measured peaks of nine runs of five shapes on one NVIDIA A10G
+//! (`notes/scale-2026-12-09/DESIGN-PRETRAIN-PLAN.md`, section 3). The driver
+//! and the allocator hold more than the tracked bytes; [`needed_budget_mib`]
+//! adds a margin for that.
+
+use crate::pretrain::{
+    shape_for_params, training_floor_bytes, with_commas, OptimizerKind, Precision,
+};
+use ferrotensor_trainer::pretrain::LlamaSize;
+use ferrotensor_trainer::{max_whole_head_rows, HEAD_LOGIT_BYTES_PER_VALUE};
+
+const MIB: f64 = 1024.0 * 1024.0;
+
+/// Measured activation bytes over the bytes counted from the block code
+/// (`28 h + 12 f` per token and block). Fitted by least squares to nine runs
+/// without checkpointing; also used with checkpointing.
+const KEPT_SCALE: f64 = 1.05;
+/// Bytes per parameter of scratch beyond the counted terms: one matrix's
+/// gradient before it is added, and the rounding of buffers to size classes.
+/// Fitted with [`KEPT_SCALE`]; its source in the code is not proven.
+const PER_PARAM_BYTES: f64 = 1.0;
+/// Idle bytes the buffer pool keeps: its default cap
+/// (`ferrotensor_backend::pool::DEFAULT_MAX_POOLED_BYTES`).
+const POOL_MIB: f64 = 512.0;
+/// Memory the driver and the allocator hold that Ferrotensor does not
+/// count, at the least. The measured gap of every flat run up to 370M
+/// parameters was 260 to 409 MiB.
+pub(crate) const UNTRACKED_MIB: u64 = 400;
+/// Share of the estimate added for the untracked memory that grows with the
+/// model: above the largest measured gap, 3% over a 15% margin at 1B.
+pub(crate) const MARGIN: f64 = 0.15;
+/// The margin on a backend or a GPU the estimate was not measured on:
+/// Metal and DX12, or a GPU that shares system memory.
+pub(crate) const UNMEASURED_MARGIN: f64 = 0.25;
+/// Share of the gradient bytes added to the allowance once they are larger
+/// than the pool cap. Before the pool keeps the gradients, the peak of a 1B
+/// run grew over 50 steps by 1,527 MiB of untracked memory; this stays until
+/// a run on the final build shows the peak flat for a second shape.
+pub(crate) const GRADIENT_ALLOWANCE: f64 = 0.25;
+/// The pool cap in bytes; gradients above it add [`GRADIENT_ALLOWANCE`].
+const POOL_CAP_BYTES: u64 = 512 * 1024 * 1024;
+/// Tokens per sequence the estimate is calibrated for; no other length was
+/// measured.
+pub(crate) const MEASURED_SEQ_LEN: usize = 512;
+
+/// The `--params` presets, largest first.
+const PRESETS: [(&str, usize); 5] = [
+    ("2b", 2_000_000_000),
+    ("1b", 1_000_000_000),
+    ("350m", 350_000_000),
+    ("100m", 100_000_000),
+    ("10m", 10_000_000),
+];
+
+/// Estimated tracked GPU memory in MiB of training `size` at micro-batch
+/// `batch` and sequence length `seq`, with every weight trained.
+///
+/// Weights, gradients and optimizer state are [`training_floor_bytes`].
+/// Activations kept for backward are `layers x tokens x (28 h + 12 f)` bytes
+/// (`tokens = batch x seq`), or with `checkpoint` the input of every block
+/// plus one block: `tokens x (4 layers h + 28 h + 12 f)`. The logits and
+/// their gradient are 8 bytes per value over at most the rows the head forms
+/// whole. The pool adds its idle cap and each parameter [`PER_PARAM_BYTES`].
+pub(crate) fn estimate_pretrain(
+    size: &LlamaSize,
+    batch: usize,
+    seq: usize,
+    precision: Precision,
+    optimizer: OptimizerKind,
+    checkpoint: bool,
+) -> u64 {
+    let (layers, h, f) = (
+        size.layers as f64,
+        size.hidden as f64,
+        size.mlp_hidden as f64,
+    );
+    let tokens = (batch * seq) as f64;
+    let per_block = 28.0 * h + 12.0 * f;
+    let kept = if checkpoint {
+        tokens * (4.0 * layers * h + per_block)
+    } else {
+        layers * tokens * per_block
+    };
+    let rows = (batch * seq).min(max_whole_head_rows(size.vocab)) as f64;
+    let logits = HEAD_LOGIT_BYTES_PER_VALUE as f64 * size.vocab as f64 * rows;
+    let fixed = training_floor_bytes(size, optimizer, precision) as f64;
+    let scratch = PER_PARAM_BYTES * size.parameters() as f64;
+    let bytes = fixed + KEPT_SCALE * kept + logits + scratch;
+    (bytes / MIB + POOL_MIB).round() as u64
+}
+
+/// Bytes of f32 gradients of `size`.
+fn gradient_bytes(size: &LlamaSize) -> u64 {
+    4 * size.parameters() as u64
+}
+
+/// The smallest budget in MiB on which an estimate of `estimate_mib` fits:
+/// the estimate times `1 + margin`, [`UNTRACKED_MIB`], and a quarter of the
+/// gradient bytes when they are larger than the pool cap.
+pub(crate) fn needed_budget_mib(estimate_mib: u64, size: &LlamaSize, margin: f64) -> u64 {
+    let gradients = gradient_bytes(size);
+    let allowance = if gradients > POOL_CAP_BYTES {
+        GRADIENT_ALLOWANCE * gradients as f64 / MIB
+    } else {
+        0.0
+    };
+    (estimate_mib as f64 * (1.0 + margin) + UNTRACKED_MIB as f64 + allowance).ceil() as u64
+}
+
+/// What the user fixed on the command line; the plan keeps it.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Pinned {
+    /// `--batch-size` given: the micro-batch is not changed.
+    pub(crate) batch_size: Option<usize>,
+    /// `--checkpoint-blocks` given: checkpointing stays on.
+    pub(crate) checkpoint_blocks: bool,
+}
+
+/// The inputs of [`plan_pretrain`] that do not change while it searches.
+#[derive(Copy, Clone, Debug)]
+pub(crate) struct PretrainRun<'a> {
+    pub(crate) size: &'a LlamaSize,
+    pub(crate) seq_len: usize,
+    pub(crate) precision: Precision,
+    pub(crate) optimizer: OptimizerKind,
+    /// Sequences per optimizer step: micro-batch times accumulation.
+    pub(crate) sequences_per_step: usize,
+    pub(crate) budget_mib: u64,
+    /// [`MARGIN`], or [`UNMEASURED_MARGIN`].
+    pub(crate) margin: f64,
+    pub(crate) pinned: Pinned,
+}
+
+/// A chosen configuration.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub(crate) struct PretrainPlan {
+    pub(crate) batch_size: usize,
+    pub(crate) grad_accum: usize,
+    pub(crate) checkpoint_blocks: bool,
+    /// [`estimate_pretrain`] of it.
+    pub(crate) estimate_mib: u64,
+    /// [`needed_budget_mib`] of it.
+    pub(crate) needed_budget_mib: u64,
+    /// Whether `needed_budget_mib` is within the budget. When it is not,
+    /// the plan is the smallest configuration: the smallest micro-batch with
+    /// checkpointing.
+    pub(crate) fits: bool,
+}
+
+/// The micro-batches that divide `sequences`, largest first.
+fn divisors_descending(sequences: usize) -> Vec<usize> {
+    (1..=sequences.max(1))
+        .rev()
+        .filter(|b| sequences.max(1).is_multiple_of(*b))
+        .collect()
+}
+
+/// Picks the micro-batch, accumulation and checkpointing for `run`.
+///
+/// Without checkpointing first: the largest micro-batch that divides the
+/// sequences per step and fits wins. Checkpointing recomputes the forward
+/// pass of every block in backward, which cost 29% of the step time at the
+/// 1B shape (0.589 against 0.458 s at batch 1), more than the 10% that
+/// batch 2 gains there. Only when no micro-batch fits without it does
+/// checkpointing turn on, again with the largest micro-batch that fits. A
+/// pinned micro-batch is the only one tried, and a pinned checkpointing
+/// keeps it on. When nothing fits the plan is the smallest configuration,
+/// with `fits` false and the budget that would hold it.
+pub(crate) fn plan_pretrain(run: &PretrainRun<'_>) -> PretrainPlan {
+    let sequences = run.sequences_per_step.max(1);
+    let batches = match run.pinned.batch_size {
+        Some(b) => vec![b.max(1)],
+        None => divisors_descending(sequences),
+    };
+    let checkpointings: &[bool] = if run.pinned.checkpoint_blocks {
+        &[true]
+    } else {
+        &[false, true]
+    };
+    let plan_of = |batch: usize, checkpoint: bool| {
+        let estimate = estimate_pretrain(
+            run.size,
+            batch,
+            run.seq_len,
+            run.precision,
+            run.optimizer,
+            checkpoint,
+        );
+        let needed = needed_budget_mib(estimate, run.size, run.margin);
+        PretrainPlan {
+            batch_size: batch,
+            grad_accum: (sequences / batch).max(1),
+            checkpoint_blocks: checkpoint,
+            estimate_mib: estimate,
+            needed_budget_mib: needed,
+            fits: needed <= run.budget_mib,
+        }
+    };
+    for &checkpoint in checkpointings {
+        for &batch in &batches {
+            let plan = plan_of(batch, checkpoint);
+            if plan.fits {
+                return plan;
+            }
+        }
+    }
+    plan_of(batches.last().copied().unwrap_or(1), true)
+}
+
+/// The biggest `--params` preset that fits `run`'s budget at micro-batch 1
+/// with checkpointing, with its parameter count, or `None` when no preset
+/// does. The vocabulary, sequence length, precision and optimizer are
+/// `run`'s.
+pub(crate) fn largest_fitting_preset(run: &PretrainRun<'_>) -> Option<(&'static str, usize)> {
+    PRESETS.iter().find_map(|&(name, target)| {
+        let shape = shape_for_params(target, run.size.vocab).ok()?;
+        let size = shape.size(run.size.context, run.size.vocab);
+        let estimate = estimate_pretrain(&size, 1, run.seq_len, run.precision, run.optimizer, true);
+        (needed_budget_mib(estimate, &size, run.margin) <= run.budget_mib)
+            .then(|| (name, size.parameters()))
+    })
+}
+
+/// The message of the exit-code-2 refusal when `plan` does not fit.
+pub(crate) fn refusal_message(run: &PretrainRun<'_>, plan: &PretrainPlan) -> String {
+    let shape = match largest_fitting_preset(run) {
+        Some((name, parameters)) => format!(
+            "; the largest shape that fits is --params {name} ({} parameters)",
+            with_commas(parameters)
+        ),
+        None => String::new(),
+    };
+    let checkpointing = if plan.checkpoint_blocks {
+        " with --checkpoint-blocks"
+    } else {
+        ""
+    };
+    format!(
+        "no configuration fits the {} MiB budget; the smallest (--batch-size {}{checkpointing}) \
+         needs {} MiB, which fits a budget of {} MiB or more{shape}; pass --force to train anyway",
+        with_commas(run.budget_mib as usize),
+        plan.batch_size,
+        with_commas(plan.estimate_mib as usize),
+        with_commas(plan.needed_budget_mib as usize),
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A shape of the measured runs: 8,192 tokens, 512 positions, kv heads as
+    /// many as query heads (the only model `pretrain` builds).
+    fn shape(layers: usize, hidden: usize, mlp_hidden: usize) -> LlamaSize {
+        LlamaSize {
+            layers,
+            hidden,
+            heads: hidden / 64,
+            mlp_hidden,
+            context: 512,
+            vocab: 8192,
+        }
+    }
+
+    fn a() -> LlamaSize {
+        shape(13, 768, 2048)
+    }
+    fn b() -> LlamaSize {
+        shape(30, 576, 1536)
+    }
+    fn c() -> LlamaSize {
+        shape(32, 960, 2560)
+    }
+    fn d() -> LlamaSize {
+        shape(28, 1728, 4608)
+    }
+    fn e() -> LlamaSize {
+        shape(10, 832, 2240)
+    }
+    /// The `--params 1b` shape at vocabulary 8192 (995,865,408 parameters).
+    fn one_billion() -> LlamaSize {
+        shape(27, 1728, 4608)
+    }
+    /// The `--params 2b` shape at vocabulary 8192 (2,041,743,360 parameters).
+    fn two_billion() -> LlamaSize {
+        shape(40, 2048, 5440)
+    }
+
+    use OptimizerKind::Adamw;
+    use Precision::{F16Mixed, F32};
+
+    /// One measured run: the tracked peak of `--memory-report` on the A10G
+    /// (BASELINE.md, INT.md, LANE-C1.md, PROFILE.md, and the box runs of the
+    /// design) and the estimate the design table gives for it.
+    struct Measured {
+        name: &'static str,
+        size: LlamaSize,
+        batch: usize,
+        precision: Precision,
+        checkpoint: bool,
+        peak: u64,
+        table: u64,
+    }
+
+    fn measured() -> Vec<Measured> {
+        let run = |name, size, batch, precision, checkpoint, peak, table| Measured {
+            name,
+            size,
+            batch,
+            precision,
+            checkpoint,
+            peak,
+            table,
+        };
+        vec![
+            run("A-b8", a(), 8, F32, false, 4660, 4921),
+            run("A-b16", a(), 16, F32, false, 7447, 7634),
+            run("A-b32", a(), 32, F32, false, 13321, 13060),
+            run("A-b8-ckpt", a(), 8, F32, true, 2599, 2817),
+            run("A-b8-f16", a(), 8, F16Mixed, false, 4847, 5109),
+            run("A-b16-f16", a(), 16, F16Mixed, false, 7790, 7822),
+            run("B-b8", b(), 8, F32, false, 6709, 7110),
+            run("C-b4", c(), 4, F32, false, 10652, 10414),
+            run("D-b1", d(), 1, F32, false, 18749, 18759),
+            run("D-b1-ckpt", d(), 1, F32, true, 17389, 17423),
+            run("D-b2-ckpt", d(), 2, F32, true, 17946, 17607),
+            run("E-b8", e(), 8, F32, false, 4158, 4403),
+            run("E-b16-f16", e(), 16, F16Mixed, false, 6934, 6889),
+        ]
+    }
+
+    #[test]
+    fn the_parameter_counts_are_those_of_the_measured_runs() {
+        assert_eq!(a().parameters(), 104_616_192);
+        assert_eq!(b().parameters(), 128_911_680);
+        assert_eq!(c().parameters(), 369_685_440);
+        assert_eq!(d().parameters(), 1_031_700_672);
+        assert_eq!(e().parameters(), 97_248_320);
+        assert_eq!(one_billion().parameters(), 995_865_408);
+        assert_eq!(two_billion().parameters(), 2_041_743_360);
+    }
+
+    #[test]
+    fn every_measured_peak_is_within_ten_percent_over_and_five_under() {
+        for m in measured() {
+            let estimate =
+                estimate_pretrain(&m.size, m.batch, 512, m.precision, Adamw, m.checkpoint);
+            let error = estimate as f64 / m.peak as f64 - 1.0;
+            assert!(
+                (-0.05..=0.10).contains(&error),
+                "{}: estimate {estimate} against measured {} is {:+.1}%",
+                m.name,
+                m.peak,
+                error * 100.0
+            );
+        }
+    }
+
+    #[test]
+    fn the_estimate_equals_the_design_table_to_one_mib() {
+        for m in measured() {
+            let estimate =
+                estimate_pretrain(&m.size, m.batch, 512, m.precision, Adamw, m.checkpoint);
+            assert!(
+                estimate.abs_diff(m.table) <= 1,
+                "{}: estimate {estimate}, table {}",
+                m.name,
+                m.table
+            );
+        }
+        // The five values the design names.
+        let value = |size: &LlamaSize, batch, precision, checkpoint| {
+            estimate_pretrain(size, batch, 512, precision, Adamw, checkpoint)
+        };
+        assert_eq!(value(&a(), 8, F32, false), 4921);
+        assert_eq!(value(&c(), 4, F32, false), 10414);
+        assert_eq!(value(&d(), 1, F32, false), 18759);
+        assert_eq!(value(&d(), 1, F32, true), 17423);
+        assert_eq!(value(&e(), 16, F16Mixed, false), 6889);
+    }
+
+    /// The design table lists 18,996 for D at batch 2 without checkpointing,
+    /// which no term of its own formula gives: the activations of the second
+    /// sequence alone are 1,488 MiB (tracked 18,749 at batch 1). The model
+    /// gives 20,279, and that run ran out of memory (smi 22,577 at step 24).
+    #[test]
+    fn d_at_batch_two_without_checkpointing_is_over_one_gigabyte_above_batch_one() {
+        let b1 = estimate_pretrain(&d(), 1, 512, F32, Adamw, false);
+        let b2 = estimate_pretrain(&d(), 2, 512, F32, Adamw, false);
+        assert_eq!(b2, 20279);
+        // L x 512 tokens x (28 x 1728 + 12 x 4608) bytes x 1.05, plus the
+        // logits of 512 more rows (8 x 8192 x 512 bytes = 32 MiB).
+        let kept = 28.0 * 512.0 * (28.0 * 1728.0 + 12.0 * 4608.0) * 1.05 / MIB;
+        assert!(
+            (b2 - b1).abs_diff((kept + 32.0).round() as u64) <= 1,
+            "{b1} {b2}"
+        );
+    }
+
+    #[test]
+    fn muon_takes_four_bytes_less_per_block_projection_value() {
+        // 1B shape: floor of 11,506 MiB against 15,196 MiB with AdamW
+        // (FIX-C.md); the other terms are the same.
+        let adamw = estimate_pretrain(&one_billion(), 1, 512, F32, Adamw, false);
+        let muon = estimate_pretrain(&one_billion(), 1, 512, F32, OptimizerKind::Muon, false);
+        assert!(
+            (adamw - muon).abs_diff(15_196 - 11_506) <= 1,
+            "{adamw} {muon}"
+        );
+    }
+
+    #[test]
+    fn the_logits_stop_growing_at_the_rows_the_head_forms_whole() {
+        // 8 x 8192 x 16,384 rows = 1 GiB: past 32 sequences of 512 tokens
+        // the head works in chunks and the logits no longer grow.
+        let at = |batch| estimate_pretrain(&e(), batch, 512, F32, Adamw, true);
+        let step_32_to_64 = at(64) - at(32);
+        let kept_per_sequence = 512.0 * (4.0 * 10.0 * 832.0 + 28.0 * 832.0 + 12.0 * 2240.0) * 1.05;
+        let expected = (32.0 * kept_per_sequence / MIB).round() as u64;
+        assert!(
+            step_32_to_64.abs_diff(expected) <= 1,
+            "{step_32_to_64} {expected}"
+        );
+    }
+
+    fn run<'a>(size: &'a LlamaSize, precision: Precision, budget_mib: u64) -> PretrainRun<'a> {
+        PretrainRun {
+            size,
+            seq_len: 512,
+            precision,
+            optimizer: Adamw,
+            sequences_per_step: 8,
+            budget_mib,
+            margin: MARGIN,
+            pinned: Pinned::default(),
+        }
+    }
+
+    #[test]
+    fn the_budget_needed_is_the_estimate_plus_fifteen_percent_plus_the_allowance() {
+        // D at batch 1: 18,759 x 1.15 + 400 = 21,972.85, and a quarter of the
+        // 3,935.5 MiB of gradients: 983.9.
+        assert_eq!(needed_budget_mib(18_759, &d(), MARGIN), 22_957);
+        // 100M: gradients (371 MiB) are under the pool cap, no allowance.
+        assert_eq!(needed_budget_mib(4403, &e(), MARGIN), 5_464);
+        // The wider margin of an unmeasured backend.
+        assert_eq!(needed_budget_mib(4403, &e(), UNMEASURED_MARGIN), 5_904);
+    }
+
+    #[test]
+    fn the_1b_shape_on_a_23028_mib_budget_runs_batch_one_without_checkpointing() {
+        let size = one_billion();
+        let plan = plan_pretrain(&run(&size, F32, 23_028));
+        assert_eq!(
+            plan,
+            PretrainPlan {
+                batch_size: 1,
+                grad_accum: 8,
+                checkpoint_blocks: false,
+                estimate_mib: 18_125,
+                needed_budget_mib: 22_194,
+                fits: true,
+            }
+        );
+    }
+
+    #[test]
+    fn shape_d_on_a_23028_mib_budget_is_the_design_case() {
+        let size = d();
+        let plan = plan_pretrain(&run(&size, F32, 23_028));
+        assert_eq!(
+            (plan.batch_size, plan.grad_accum, plan.checkpoint_blocks),
+            (1, 8, false)
+        );
+        assert_eq!(
+            (plan.estimate_mib, plan.needed_budget_mib),
+            (18_759, 22_957)
+        );
+        assert!(plan.fits);
+    }
+
+    #[test]
+    fn a_pinned_batch_of_two_on_shape_d_gets_checkpointing_because_it_ran_out_of_memory() {
+        let size = d();
+        let mut r = run(&size, F32, 23_028);
+        r.pinned.batch_size = Some(2);
+        let plan = plan_pretrain(&r);
+        // Without checkpointing it needs 20,279 x 1.15 + 400 + 984 = 24,705.
+        assert_eq!(estimate_pretrain(&size, 2, 512, F32, Adamw, false), 20_279);
+        assert_eq!(needed_budget_mib(20_279, &size, MARGIN), 24_705);
+        assert_eq!(
+            plan,
+            PretrainPlan {
+                batch_size: 2,
+                grad_accum: 4,
+                checkpoint_blocks: true,
+                estimate_mib: 17_607,
+                needed_budget_mib: 21_632,
+                fits: true,
+            }
+        );
+    }
+
+    #[test]
+    fn the_1b_shape_in_f16_mixed_needs_checkpointing() {
+        let size = one_billion();
+        let plan = plan_pretrain(&run(&size, F16Mixed, 23_028));
+        assert_eq!(
+            plan,
+            PretrainPlan {
+                batch_size: 1,
+                grad_accum: 8,
+                checkpoint_blocks: true,
+                estimate_mib: 18_711,
+                needed_budget_mib: 22_868,
+                fits: true,
+            }
+        );
+        // Without checkpointing it is 19,997 MiB, needing 24,347.
+        assert_eq!(
+            needed_budget_mib(
+                estimate_pretrain(&size, 1, 512, F16Mixed, Adamw, false),
+                &size,
+                MARGIN
+            ),
+            24_347
+        );
+    }
+
+    #[test]
+    fn the_100m_shape_takes_the_whole_step_as_one_micro_batch() {
+        let size = e();
+        let mut r = run(&size, F32, 23_028);
+        r.sequences_per_step = 16;
+        let plan = plan_pretrain(&r);
+        assert_eq!(
+            plan,
+            PretrainPlan {
+                batch_size: 16,
+                grad_accum: 1,
+                checkpoint_blocks: false,
+                estimate_mib: 6_717,
+                needed_budget_mib: 8_125,
+                fits: true,
+            }
+        );
+        // On 3,000 MiB it halves the micro-batch and turns checkpointing on
+        // once even batch 1 without it does not fit.
+        r.budget_mib = 3_000;
+        let plan = plan_pretrain(&r);
+        assert_eq!(
+            (plan.batch_size, plan.grad_accum, plan.checkpoint_blocks),
+            (2, 8, true)
+        );
+        assert!(plan.fits);
+        assert!(plan.needed_budget_mib <= 3_000);
+    }
+
+    #[test]
+    fn a_pinned_checkpointing_stays_on() {
+        let size = e();
+        let mut r = run(&size, F32, 23_028);
+        r.pinned.checkpoint_blocks = true;
+        let plan = plan_pretrain(&r);
+        assert_eq!(
+            (plan.batch_size, plan.grad_accum, plan.checkpoint_blocks),
+            (8, 1, true)
+        );
+        assert_eq!(plan.estimate_mib, 2_687);
+    }
+
+    #[test]
+    fn the_2b_shape_is_refused_and_the_message_names_the_largest_preset_that_fits() {
+        let size = two_billion();
+        let r = run(&size, F32, 23_028);
+        let plan = plan_pretrain(&r);
+        assert!(!plan.fits);
+        // The smallest configuration: micro-batch 1 with checkpointing.
+        assert_eq!(
+            (plan.batch_size, plan.grad_accum, plan.checkpoint_blocks),
+            (1, 8, true)
+        );
+        assert_eq!(
+            (plan.estimate_mib, plan.needed_budget_mib),
+            (33_877, 41_306)
+        );
+        assert_eq!(
+            refusal_message(&r, &plan),
+            "no configuration fits the 23,028 MiB budget; the smallest (--batch-size 1 with \
+             --checkpoint-blocks) needs 33,877 MiB, which fits a budget of 41,306 MiB or more; \
+             the largest shape that fits is --params 1b (995,865,408 parameters); pass --force \
+             to train anyway"
+        );
+    }
+
+    #[test]
+    fn a_budget_so_small_that_nothing_fits_names_no_shape() {
+        let size = e();
+        let mut r = run(&size, F32, 1_000);
+        r.sequences_per_step = 16;
+        let plan = plan_pretrain(&r);
+        assert!(!plan.fits);
+        assert_eq!(
+            (plan.batch_size, plan.grad_accum, plan.checkpoint_blocks),
+            (1, 16, true)
+        );
+        assert_eq!((plan.estimate_mib, plan.needed_budget_mib), (2_163, 2_888));
+        assert_eq!(largest_fitting_preset(&r), None);
+        assert_eq!(
+            refusal_message(&r, &plan),
+            "no configuration fits the 1,000 MiB budget; the smallest (--batch-size 1 with \
+             --checkpoint-blocks) needs 2,163 MiB, which fits a budget of 2,888 MiB or more; \
+             pass --force to train anyway"
+        );
+    }
+
+    #[test]
+    fn shape_d_on_3000_mib_does_not_fit_and_names_the_smallest_need() {
+        let size = d();
+        let r = run(&size, F32, 3_000);
+        let plan = plan_pretrain(&r);
+        assert!(!plan.fits);
+        assert_eq!(
+            (plan.estimate_mib, plan.needed_budget_mib),
+            (17_423, 21_421)
+        );
+        // 100M at batch 1 with checkpointing needs 2,974 MiB: it fits.
+        assert_eq!(largest_fitting_preset(&r), Some(("100m", 97_248_320)));
+        assert!(refusal_message(&r, &plan).contains("which fits a budget of 21,421 MiB or more"));
+    }
+
+    #[test]
+    fn micro_batches_are_the_divisors_of_the_sequences_per_step() {
+        assert_eq!(divisors_descending(8), vec![8, 4, 2, 1]);
+        assert_eq!(divisors_descending(12), vec![12, 6, 4, 3, 2, 1]);
+        assert_eq!(divisors_descending(7), vec![7, 1]);
+        assert_eq!(divisors_descending(0), vec![1]);
+    }
+}

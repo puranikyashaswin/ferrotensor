@@ -32,6 +32,11 @@ mod model_id;
 mod pack;
 mod plan;
 mod pretrain;
+#[expect(
+    dead_code,
+    reason = "the pretrain command calls the planner in the next step"
+)]
+mod pretrain_plan;
 mod profile_report;
 mod q4_report;
 mod qwen4_run;

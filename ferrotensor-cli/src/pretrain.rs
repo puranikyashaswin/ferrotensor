@@ -330,16 +330,16 @@ const MIN_LAYERS: usize = 2;
 
 /// The four sizes `--params` chooses.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct Shape {
-    layers: usize,
-    hidden: usize,
-    heads: usize,
-    mlp_hidden: usize,
+pub(crate) struct Shape {
+    pub(crate) layers: usize,
+    pub(crate) hidden: usize,
+    pub(crate) heads: usize,
+    pub(crate) mlp_hidden: usize,
 }
 
 impl Shape {
     /// The model of this shape for a context and a vocabulary.
-    fn size(self, context: usize, vocab: usize) -> LlamaSize {
+    pub(crate) fn size(self, context: usize, vocab: usize) -> LlamaSize {
         LlamaSize {
             layers: self.layers,
             hidden: self.hidden,
@@ -367,7 +367,7 @@ impl Shape {
 /// `vocab` tokens alone are above the target, and also when the target sits
 /// between two layer counts of the narrowest widths. The message names the
 /// nearest count and the smallest count that can be built.
-fn shape_for_params(target: usize, vocab: usize) -> std::result::Result<Shape, String> {
+pub(crate) fn shape_for_params(target: usize, vocab: usize) -> std::result::Result<Shape, String> {
     let unit = PARAMS_HEAD_SIZE as f64;
     let ideal = (target as f64 / PARAMS_WIDTH_DIVISOR).cbrt();
     let shape_at = |hidden: usize, layers: usize| Shape {
@@ -463,7 +463,7 @@ fn parse_params(text: &str) -> std::result::Result<usize, String> {
 }
 
 /// `n` with a comma between each group of three digits.
-fn with_commas(n: usize) -> String {
+pub(crate) fn with_commas(n: usize) -> String {
     let digits = n.to_string();
     let mut out = String::with_capacity(digits.len() + digits.len() / 3);
     for (i, digit) in digits.chars().enumerate() {
@@ -499,7 +499,11 @@ const MIB: u64 = 1024 * 1024;
 /// bytes) for each block projection, as [`is_muon_param`] selects them.
 /// `--precision f16-mixed` adds an f16 copy (2 bytes) of each block
 /// projection and of the output head.
-fn training_floor_bytes(size: &LlamaSize, optimizer: OptimizerKind, precision: Precision) -> u64 {
+pub(crate) fn training_floor_bytes(
+    size: &LlamaSize,
+    optimizer: OptimizerKind,
+    precision: Precision,
+) -> u64 {
     size.tensor_shapes()
         .iter()
         .map(|(name, shape)| {
