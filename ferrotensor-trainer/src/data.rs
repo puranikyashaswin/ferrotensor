@@ -517,7 +517,8 @@ fn check_conversation(messages: &[ChatMessage]) -> Result<(), String> {
 /// # Errors
 ///
 /// If the file cannot be read or holds a bad row, or `visit` fails. The
-/// message names the line (JSONL) or the position (array) of the row.
+/// message names the line (JSONL, also when the line is not UTF-8) or the
+/// position (array) of the row; the caller adds the file name.
 pub fn for_each_chat_row(
     path: &Path,
     json_array: bool,
@@ -542,7 +543,7 @@ pub fn for_each_chat_row(
         line.clear();
         let read = reader
             .read_line(&mut line)
-            .map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+            .map_err(|e| format!("line {}: cannot read it: {e}", line_no + 1))?;
         if read == 0 {
             return Ok(count);
         }
@@ -1716,6 +1717,25 @@ mod tests {
         })
         .expect("two rows");
         assert_eq!(from_array, vec![rows[0].clone(), rows[2].clone()]);
+    }
+
+    #[test]
+    fn a_line_that_is_not_utf8_is_refused_with_its_number() {
+        let mut bytes = b"{\"prompt\": \"p1\", \"response\": \"r1\"}\n".to_vec();
+        bytes.extend_from_slice(b"{\"prompt\": \"p\xff\xfe\", \"response\": \"r\"}\n");
+        let path = temp_file("utf8", "");
+        fs::write(&path, bytes).expect("write");
+        let mut seen = 0;
+        let error = for_each_chat_row(&path, false, |_| {
+            seen += 1;
+            Ok(())
+        })
+        .expect_err("line 2 is not UTF-8");
+        assert_eq!(seen, 1, "line 1 is read before the error");
+        assert_eq!(
+            error,
+            "line 2: cannot read it: stream did not contain valid UTF-8"
+        );
     }
 
     #[test]
