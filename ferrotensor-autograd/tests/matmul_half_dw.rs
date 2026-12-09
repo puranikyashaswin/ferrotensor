@@ -7,7 +7,12 @@
 //! cargo test -p ferrotensor-autograd --test matmul_half_dw -- --ignored --test-threads=1
 //! ```
 
-#![allow(clippy::expect_used, clippy::panic, clippy::arc_with_non_send_sync)]
+#![allow(
+    clippy::expect_used,
+    clippy::panic,
+    clippy::arc_with_non_send_sync,
+    clippy::let_and_return
+)]
 
 use std::sync::{Arc, OnceLock};
 
@@ -102,7 +107,6 @@ fn half_matmul_overflow_in_dy_is_flagged_when_the_input_needs_no_gradient() {
     let (m, k, n) = (64, 64, 128);
     let overflows = || pollster::block_on(engine.coop_f16_overflows(ctx)).expect("counter");
     let mut seed = exact_values(m * n, 3);
-    #[allow(clippy::let_and_return)]
     let weight_gradient = |seed: &[f32]| {
         let x = Tensor::frozen(
             ctx.clone(),
