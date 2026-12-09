@@ -9,6 +9,7 @@
 //! and the allocator hold more than the tracked bytes; [`needed_budget_mib`]
 //! adds a margin for that.
 
+use crate::plan::BudgetSource;
 use crate::pretrain::{
     shape_for_params, training_floor_bytes, with_commas, OptimizerKind, Precision,
 };
@@ -132,6 +133,12 @@ pub(crate) struct PretrainRun<'a> {
     /// Sequences per optimizer step: micro-batch times accumulation.
     pub(crate) sequences_per_step: usize,
     pub(crate) budget_mib: u64,
+    /// Where the budget came from (`Budget::source` of `plan.rs`): only a
+    /// budget that is known refuses a run.
+    pub(crate) budget_source: BudgetSource,
+    /// `Budget::reason`: how the budget was worked out, and for an assumed
+    /// one the flags that set it.
+    pub(crate) budget_reason: &'a str,
     /// [`MARGIN`], or [`UNMEASURED_MARGIN`].
     pub(crate) margin: f64,
     pub(crate) pinned: Pinned,
@@ -251,7 +258,61 @@ pub(crate) fn refusal_message(run: &PretrainRun<'_>, plan: &PretrainPlan) -> Str
     )
 }
 
+/// What `pretrain` does with a plan.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum Decision {
+    /// Train with `plan`; `note` is a line for stderr, when there is one.
+    Run {
+        plan: PretrainPlan,
+        note: Option<String>,
+    },
+    /// Exit with code 2 and this message.
+    Refuse { message: String },
+}
+
+/// Decides between running and refusing.
+///
+/// Only a known budget refuses: a flag, the NVIDIA query, or the share of
+/// system RAM of a GPU that shares it. An assumed budget (the 4,096 MiB of a
+/// card whose memory nothing reported) is a guess, so a run that does not fit
+/// it trains with the smallest configuration, and the note says the budget is
+/// assumed, which flags set it and what the configuration needs.
+pub(crate) fn decide_pretrain(run: &PretrainRun<'_>) -> Decision {
+    let plan = plan_pretrain(run);
+    if run.budget_source != BudgetSource::Assumed {
+        return if plan.fits {
+            Decision::Run { plan, note: None }
+        } else {
+            Decision::Refuse {
+                message: refusal_message(run, &plan),
+            }
+        };
+    }
+    let mut note = format!(
+        "budget {} MiB is {}",
+        with_commas(run.budget_mib as usize),
+        run.budget_reason
+    );
+    if !plan.fits {
+        let checkpointing = if plan.checkpoint_blocks {
+            " with --checkpoint-blocks"
+        } else {
+            ""
+        };
+        note.push_str(&format!(
+            "; the smallest configuration (--batch-size {}{checkpointing}) needs {} MiB",
+            plan.batch_size,
+            with_commas(plan.needed_budget_mib as usize)
+        ));
+    }
+    Decision::Run {
+        plan,
+        note: Some(note),
+    }
+}
+
 #[cfg(test)]
+#[allow(clippy::panic)]
 mod tests {
     use super::*;
 
@@ -437,6 +498,8 @@ mod tests {
             optimizer: Adamw,
             sequences_per_step: 8,
             budget_mib,
+            budget_source: BudgetSource::Measured,
+            budget_reason: "",
             margin: MARGIN,
             pinned: Pinned::default(),
         }
@@ -633,6 +696,82 @@ mod tests {
         // 100M at batch 1 with checkpointing needs 2,974 MiB: it fits.
         assert_eq!(largest_fitting_preset(&r), Some(("100m", 97_248_320)));
         assert!(refusal_message(&r, &plan).contains("which fits a budget of 21,421 MiB or more"));
+    }
+
+    const ASSUMED: &str =
+        "assumed, not measured: wgpu does not report the memory of a discrete GPU; pass --vram-mib or --memory-mib";
+
+    #[test]
+    fn an_assumed_budget_never_refuses_and_runs_the_smallest_configuration() {
+        // Shape D needs 22,957 MiB; the assumed 4,096 MiB of a card whose
+        // memory nothing reported does not hold it.
+        let size = d();
+        let mut r = run(&size, F32, 4_096);
+        r.budget_source = BudgetSource::Assumed;
+        r.budget_reason = ASSUMED;
+        let Decision::Run { plan, note } = decide_pretrain(&r) else {
+            panic!("an assumed budget must not refuse");
+        };
+        assert_eq!(
+            (
+                plan.batch_size,
+                plan.grad_accum,
+                plan.checkpoint_blocks,
+                plan.fits
+            ),
+            (1, 8, true, false)
+        );
+        assert_eq!(
+            note.as_deref(),
+            Some(
+                "budget 4,096 MiB is assumed, not measured: wgpu does not report the memory of a \
+                 discrete GPU; pass --vram-mib or --memory-mib; the smallest configuration \
+                 (--batch-size 1 with --checkpoint-blocks) needs 21,421 MiB"
+            )
+        );
+    }
+
+    #[test]
+    fn an_assumed_budget_that_fits_runs_the_chosen_plan_with_the_note() {
+        let size = e();
+        let mut r = run(&size, F32, 4_096);
+        r.budget_source = BudgetSource::Assumed;
+        r.budget_reason = ASSUMED;
+        let Decision::Run { plan, note } = decide_pretrain(&r) else {
+            panic!("it fits");
+        };
+        assert!(plan.fits);
+        assert_eq!(
+            note.as_deref(),
+            Some(
+                "budget 4,096 MiB is assumed, not measured: wgpu does not report the memory of a \
+                 discrete GPU; pass --vram-mib or --memory-mib"
+            )
+        );
+    }
+
+    #[test]
+    fn a_known_budget_that_does_not_fit_refuses_for_every_source() {
+        let size = d();
+        for source in [BudgetSource::Measured, BudgetSource::User] {
+            let mut r = run(&size, F32, 4_096);
+            r.budget_source = source;
+            let Decision::Refuse { message } = decide_pretrain(&r) else {
+                panic!("{source:?} must refuse");
+            };
+            assert!(message.starts_with("no configuration fits the 4,096 MiB budget"));
+        }
+    }
+
+    #[test]
+    fn a_known_budget_that_fits_runs_without_a_note() {
+        let size = one_billion();
+        let r = run(&size, F32, 23_028);
+        let Decision::Run { plan, note } = decide_pretrain(&r) else {
+            panic!("it fits");
+        };
+        assert_eq!((plan.batch_size, plan.checkpoint_blocks), (1, false));
+        assert_eq!(note, None);
     }
 
     #[test]
