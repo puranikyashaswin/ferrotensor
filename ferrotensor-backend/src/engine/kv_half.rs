@@ -20,6 +20,9 @@ pub(super) fn source() -> String {
 pub(super) struct KvHalfKernels {
     store: Kernel,
     widen: Kernel,
+    /// The checked store, a module of its own compiled on first use, so that
+    /// the cache kernels above are built from the same text as without it.
+    store_checked: std::sync::OnceLock<Result<Kernel, String>>,
 }
 
 impl KvHalfKernels {
@@ -37,7 +40,29 @@ impl KvHalfKernels {
         ctx.catch_errors(|| Self {
             store: Kernel::new(ctx, &module, "kv_store_f16"),
             widen: Kernel::new(ctx, &module, "kv_widen_f16"),
+            store_checked: std::sync::OnceLock::new(),
         })
+    }
+
+    /// The checked store kernel (see kv_store_f16_checked.wgsl), compiled on
+    /// the first call.
+    fn checked(&self, ctx: &WgpuContext, immediates: bool) -> Result<&Kernel, String> {
+        self.store_checked
+            .get_or_init(|| {
+                let mut src = source();
+                src.push('\n');
+                src.push_str(include_str!("../shaders/kv_store_f16_checked.wgsl"));
+                if immediates {
+                    src = immediate_params(&src);
+                }
+                let module = ctx.catch_errors(|| {
+                    ctx.shader_checks()
+                        .module(&ctx.device, "kv_store_f16_checked", src)
+                })?;
+                ctx.catch_errors(|| Kernel::new(ctx, &module, "kv_store_f16_checked"))
+            })
+            .as_ref()
+            .map_err(Clone::clone)
     }
 }
 
@@ -107,6 +132,40 @@ impl ComputeEngine {
         dst: &UnifiedTensor,
         dst_offset: usize,
     ) -> Result<(), String> {
+        self.store_f16(ctx, src, dst, dst_offset, false)
+    }
+
+    /// [`kv_store_f16`](Self::kv_store_f16) for an operand of a product,
+    /// starting at the first value of `dst`, with one difference: a value
+    /// that f16 cannot hold (beyond +-65504, an infinity or a NaN) is not
+    /// clamped. A finite one is stored as an infinity, so that the product is
+    /// not finite, and the overflow is counted in
+    /// [`coop_f16_overflows`](Self::coop_f16_overflows), as one in the `a`
+    /// operand of the cooperative-matrix matmul is.
+    ///
+    /// # Errors
+    ///
+    /// The errors of [`kv_store_f16`](Self::kv_store_f16), and an error when
+    /// this device has no cooperative-matrix matmul (it has no counter).
+    pub(super) fn store_f16_operand(
+        &self,
+        ctx: &WgpuContext,
+        src: &UnifiedTensor,
+        dst: &UnifiedTensor,
+    ) -> Result<(), String> {
+        self.store_f16(ctx, src, dst, 0, true)
+    }
+
+    /// The store of both public forms; `checked` picks the kernel that does
+    /// not clamp and counts.
+    fn store_f16(
+        &self,
+        ctx: &WgpuContext,
+        src: &UnifiedTensor,
+        dst: &UnifiedTensor,
+        dst_offset: usize,
+        checked: bool,
+    ) -> Result<(), String> {
         if src.dtype != DType::FP32 || dst.dtype != DType::FP16 {
             return Err(format!(
                 "kv_store_f16 copies f32 into f16, not {:?} into {:?}",
@@ -134,12 +193,31 @@ impl ComputeEngine {
             ctx,
             bytemuck::cast_slice(&[pairs, 0, 0, 0, to_u32(dst_offset / 2)?, 0, 0, 0]),
         );
-        self.run(
-            ctx,
-            &kernels.store,
-            &[(0, src.buffer()), (1, dst.buffer()), (4, &params)],
-            groups_for(pairs),
-        );
+        if checked {
+            let coop = self
+                .coop
+                .as_ref()
+                .ok_or_else(|| "no cooperative-matrix counter on this device".to_string())?;
+            let checked = kernels.checked(ctx, self.immediates)?;
+            self.run(
+                ctx,
+                checked,
+                &[
+                    (0, src.buffer()),
+                    (1, dst.buffer()),
+                    (4, &params),
+                    (5, coop.overflows.buffer()),
+                ],
+                groups_for(pairs),
+            );
+        } else {
+            self.run(
+                ctx,
+                &kernels.store,
+                &[(0, src.buffer()), (1, dst.buffer()), (4, &params)],
+                groups_for(pairs),
+            );
+        }
         Ok(())
     }
 

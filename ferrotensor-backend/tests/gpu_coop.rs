@@ -1799,3 +1799,49 @@ fn weight_gradient_on_coop_flags_an_f16_overflow_in_x() {
         "the output was not poisoned"
     );
 }
+
+/// A `dy` value above 65504 sets the overflow flag in the cast of `dy` itself,
+/// so a layer whose input needs no gradient (and so runs no input-gradient
+/// product that would flag it) still counts the overflow. The f16 copy keeps
+/// the overflow as an infinity, so every weight gradient entry of that column
+/// of `dy` is not finite, which is what makes a loss scaler skip the step.
+#[test]
+#[ignore = "needs a GPU; run with --ignored --test-threads=1"]
+fn weight_gradient_on_coop_flags_an_f16_overflow_in_dy() {
+    let Some((_lock, g)) = coop_gpu("weight_gradient_on_coop_flags_an_f16_overflow_in_dy") else {
+        return;
+    };
+    if !g.engine.coop_matmul_active() {
+        eprintln!(
+            "weight_gradient_on_coop_flags_an_f16_overflow_in_dy: skipped, the kernel is off here"
+        );
+        return;
+    }
+    let (m, k, n) = (64, 256, 128);
+    let x = rand_vec(k * m, 71);
+    let mut dy = rand_vec(k * n, 72);
+    let x_t = UnifiedTensor::new(&g.ctx, &x, &[k, m]);
+    let run = |dy: &[f32]| {
+        let dy_t = UnifiedTensor::new(&g.ctx, dy, &[k, n]);
+        let out = UnifiedTensor::zeros(&g.ctx, &[m, n]);
+        let before = pollster::block_on(g.engine.coop_f16_overflows(&g.ctx)).unwrap();
+        g.engine
+            .matmul_at_mixed_into(&g.ctx, &x_t, &dy_t, &out, Epilogue::STORE);
+        let got = pollster::block_on(out.to_vec(&g.ctx)).unwrap();
+        let after = pollster::block_on(g.engine.coop_f16_overflows(&g.ctx)).unwrap();
+        (after - before, got)
+    };
+    let (counted, got) = run(&dy);
+    assert_eq!(counted, 0, "in-range dy counted an f16 overflow");
+    assert!(got.iter().all(|v| v.is_finite()), "in-range dy gave NaN");
+    dy[5 * n + 3] = 70_000.0;
+    let (counted, got) = run(&dy);
+    assert!(counted > 0, "no overflow counted for dy = 70000");
+    for i in 0..m {
+        assert!(
+            !got[i * n + 3].is_finite(),
+            "dW[{i}, 3] is {}: the overflow was clamped",
+            got[i * n + 3]
+        );
+    }
+}

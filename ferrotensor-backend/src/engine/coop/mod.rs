@@ -656,10 +656,11 @@ impl ComputeEngine {
     /// route there (no 16x16 f16 cooperative matrices, routing turned off,
     /// no tile fits), this is [`matmul_at_into`](Self::matmul_at_into).
     ///
-    /// The cast of `dy` clamps a finite value above 65504 without a flag, so
-    /// the caller must also run the input-gradient product of the same layer
-    /// on the cooperative kernel, whose overflow guard poisons it; see
-    /// `MatMulHalfNode` in ferrotensor-autograd.
+    /// A value above 65504 in `dy` (or a NaN or infinity) is not clamped: the
+    /// f16 copy holds an infinity, so every entry of `out` that reads it is not
+    /// finite, and the overflow is counted in
+    /// [`coop_f16_overflows`](Self::coop_f16_overflows), which holds whether or
+    /// not the layer's input needs a gradient.
     pub fn matmul_at_mixed_into(
         &self,
         ctx: &WgpuContext,
@@ -706,7 +707,7 @@ impl ComputeEngine {
         }
         coop.planned_dw(dims, |t| coop.fits(t, false))?;
         let dy16 = UnifiedTensor::empty_fp16(ctx, &[*k, *n]);
-        if let Err(error) = self.kv_store_f16(ctx, dy, &dy16, 0) {
+        if let Err(error) = self.store_f16_operand(ctx, dy, &dy16) {
             log::warn!("the weight gradient stays on the f32 kernel: {error}");
             return None;
         }
