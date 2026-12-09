@@ -263,6 +263,16 @@ mod tests {
     }
 
     #[test]
+    fn a_128_position_budget_drops_old_exchanges_and_keeps_the_last() {
+        // 128 positions, 64 reserved for the reply: 64 tokens of conversation.
+        let budget = 128 - 64;
+        assert_eq!(exchanges_to_drop(6, &[20, 20, 20], budget), Some(1));
+        assert_eq!(exchanges_to_drop(6, &[20, 20, 20, 20], budget), Some(2));
+        // A question of 70 tokens does not fit next to a 64-token reply.
+        assert_eq!(exchanges_to_drop(6, &[20, 70], budget), None);
+    }
+
+    #[test]
     fn generate_and_chat_share_the_sampling_flags() -> Result<()> {
         let set = [
             "--max-new-tokens",

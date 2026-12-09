@@ -85,7 +85,10 @@ impl Lane {
         mut notice: impl FnMut(String),
         mut emit: impl FnMut(&str),
     ) -> Result<ReplyStats> {
-        let max_new = args.sampling.max_new_tokens;
+        let max_new = reply_budget(
+            self.base.config.max_position_embeddings,
+            args.sampling.max_new_tokens,
+        );
         let (ids, dropped) = fit_conversation(&self.base, system, &mut self.turns, max_new)?;
         if dropped && !self.said_dropped {
             self.said_dropped = true;
@@ -139,6 +142,17 @@ impl Lane {
             self.turns.push(summary.text);
         }
         Ok(stats)
+    }
+}
+
+/// The most new tokens one reply may have. A model with a small context (a
+/// model trained from scratch can have 128 positions) could not hold even a
+/// short question next to the default reply length, so a reply gets at most
+/// half of the positions. A model without a known limit keeps the request.
+fn reply_budget(limit: Option<usize>, requested: usize) -> usize {
+    match limit {
+        Some(limit) => requested.min((limit / 2).max(1)),
+        None => requested,
     }
 }
 
@@ -274,5 +288,23 @@ pub(super) async fn serve(
                 send(&events, &cancel, Event::Compare(on));
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::reply_budget;
+
+    #[test]
+    fn a_small_context_caps_the_reply_at_half_of_the_positions() {
+        assert_eq!(reply_budget(Some(128), 256), 64);
+        assert_eq!(reply_budget(Some(128), 32), 32);
+        assert_eq!(reply_budget(Some(1), 256), 1);
+    }
+
+    #[test]
+    fn a_large_or_unknown_context_keeps_the_requested_length() {
+        assert_eq!(reply_budget(Some(8192), 256), 256);
+        assert_eq!(reply_budget(None, 256), 256);
     }
 }

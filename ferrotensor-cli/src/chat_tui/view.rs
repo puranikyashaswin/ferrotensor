@@ -732,7 +732,7 @@ fn draw_popup(frame: &mut Frame<'_>, screen: Rect, prompt: Rect, app: &App, them
     if height == 0 {
         return;
     }
-    let width = prompt.width.min(72);
+    let width = prompt.width;
     let rect = Rect {
         x: prompt.x,
         y: prompt.y - height,
@@ -1520,6 +1520,38 @@ mod tests {
         assert_eq!(truncate("abcdef", 4), "abc\u{2026}");
         assert_eq!(truncate("abcdef", 6), "abcdef");
         assert_eq!(truncate("abc", 0), "");
+    }
+
+    #[test]
+    fn a_128_position_context_shows_the_meter_and_turns_red_near_the_limit() {
+        let mut app = App::new(
+            Header {
+                context_limit: Some(128),
+                ..header()
+            },
+            false,
+            None,
+        );
+        send(&mut app, "hi");
+        app.on_event(Event::Begin(Who::Model));
+        app.on_event(Event::Delta(Who::Model, "A short reply".to_string()));
+        app.on_event(Event::Done(Who::Model, stats(64, 100)));
+        app.on_event(Event::TurnEnd);
+        let terminal = screen(&mut app, ColorMode::True, 100, 30);
+        let rows = lines_of(&terminal);
+        let meta = row_with(&rows, "ctx 100/128");
+        let x = column(&rows, meta, "ctx 100");
+        assert_eq!(fg_at(&terminal, x, meta), Color::Rgb(0x80, 0x80, 0x80));
+        send(&mut app, "again");
+        app.on_event(Event::Begin(Who::Model));
+        app.on_event(Event::Delta(Who::Model, "cut".to_string()));
+        app.on_event(Event::Done(Who::Model, stats(28, 120)));
+        app.on_event(Event::TurnEnd);
+        let terminal = screen(&mut app, ColorMode::True, 100, 30);
+        let rows = lines_of(&terminal);
+        let meta = row_with(&rows, "ctx 120/128");
+        let x = column(&rows, meta, "ctx 120");
+        assert_eq!(fg_at(&terminal, x, meta), Color::Rgb(0xef, 0x6c, 0x6c));
     }
 
     #[test]
