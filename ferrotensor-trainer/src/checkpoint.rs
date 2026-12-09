@@ -559,6 +559,24 @@ pub struct TrainingCheckpoint {
     pub optimizer_state: Option<OptimizerCheckpoint>,
     /// Loss-scaler state, if a scaler was used.
     pub grad_scaler_state: Option<GradScalerCheckpoint>,
+    /// The best held-out loss of a `--keep-best` run so far; absent in a
+    /// checkpoint of a run without `--keep-best` and in one written by an
+    /// older build.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub keep_best: Option<KeepBestState>,
+}
+
+/// What a `--keep-best` run has to know after a resume to keep comparing new
+/// held-out losses with the best one of the whole run.
+#[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct KeepBestState {
+    /// The step with the lowest held-out loss; `None` before any evaluation
+    /// gave a finite loss.
+    pub best_step: Option<usize>,
+    /// The held-out loss of that step.
+    pub best_eval_loss: Option<f32>,
+    /// Evaluations in a row since the best one, for `--patience`.
+    pub evals_since_best: usize,
 }
 
 impl TrainingCheckpoint {
@@ -575,6 +593,7 @@ impl TrainingCheckpoint {
             training_state: self.training_state.clone(),
             optimizer_state: None,
             grad_scaler_state: self.grad_scaler_state.clone(),
+            keep_best: self.keep_best,
         };
         if let Some(state) = &self.optimizer_state {
             if tensor_count(state) > 0 {
@@ -795,8 +814,8 @@ fn read_moments(
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
     use super::{
-        load_lora_checkpoint, moments_path, LoraMetadata, Q4Record, TrainingCheckpoint,
-        TrainingState,
+        load_lora_checkpoint, moments_path, KeepBestState, LoraMetadata, Q4Record,
+        TrainingCheckpoint, TrainingState,
     };
     use crate::scaler::GradScalerCheckpoint;
     use ferrotensor_autograd::{
@@ -992,6 +1011,11 @@ mod tests {
                 enabled: true,
                 skipped_steps: 2,
             }),
+            keep_best: Some(KeepBestState {
+                best_step: Some(20),
+                best_eval_loss: Some(2.0),
+                evals_since_best: 2,
+            }),
         };
         checkpoint.save(&path).expect("save checkpoint");
         let loaded = TrainingCheckpoint::load(&path).expect("load checkpoint");
@@ -1008,6 +1032,35 @@ mod tests {
             OptimizerCheckpoint::Muon(_) => panic!("an AdamW state came back as Muon's"),
         }
         assert_eq!(loaded.grad_scaler_state.as_ref().unwrap().scale, 1024.0);
+        assert_eq!(
+            loaded.keep_best,
+            Some(KeepBestState {
+                best_step: Some(20),
+                best_eval_loss: Some(2.0),
+                evals_since_best: 2
+            })
+        );
+    }
+
+    /// A state file without the key (an older build, or a run without
+    /// --keep-best) loads with no record, and a file without a record does
+    /// not write the key.
+    #[test]
+    fn a_checkpoint_without_a_keep_best_record_loads_and_writes_no_key() {
+        let path = temp_path("keep_best_none");
+        TrainingCheckpoint {
+            training_state: TrainingState::new(100),
+            optimizer_state: None,
+            grad_scaler_state: None,
+            keep_best: None,
+        }
+        .save(&path)
+        .expect("save");
+        let text = std::fs::read_to_string(&path).expect("read");
+        assert!(!text.contains("keep_best"), "{text}");
+        let loaded = TrainingCheckpoint::load(&path).expect("load");
+        let _ = std::fs::remove_file(&path);
+        assert_eq!(loaded.keep_best, None);
     }
 
     fn checkpoint_at(step: usize, values: usize) -> TrainingCheckpoint {
@@ -1036,6 +1089,7 @@ mod tests {
                 ]),
             })),
             grad_scaler_state: None,
+            keep_best: None,
         }
     }
 

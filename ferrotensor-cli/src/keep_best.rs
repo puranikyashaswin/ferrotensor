@@ -8,6 +8,7 @@
 //! evaluation and saves a checkpoint when it returns true.
 
 use crate::{unmet, Result};
+use ferrotensor_trainer::checkpoint::KeepBestState;
 use std::path::{Path, PathBuf};
 
 /// Follows the held-out losses of one run.
@@ -26,6 +27,29 @@ impl Tracker {
             patience,
             best: None,
             since_best: 0,
+        }
+    }
+
+    /// A tracker that goes on from the record a checkpoint holds: the best
+    /// step and loss of the run so far and the evaluations since then.
+    pub(crate) fn restore(patience: Option<usize>, saved: &KeepBestState) -> Self {
+        let best = saved
+            .best_step
+            .zip(saved.best_eval_loss)
+            .filter(|(_, loss)| loss.is_finite());
+        Self {
+            patience,
+            best,
+            since_best: saved.evals_since_best,
+        }
+    }
+
+    /// The record a checkpoint written now holds.
+    pub(crate) fn state(&self) -> KeepBestState {
+        KeepBestState {
+            best_step: self.best.map(|(step, _)| step),
+            best_eval_loss: self.best.map(|(_, loss)| loss),
+            evals_since_best: self.since_best,
         }
     }
 
@@ -60,6 +84,83 @@ impl Tracker {
             best_eval_loss: self.best.map(|(_, loss)| loss),
             stopped_early,
         }
+    }
+}
+
+/// The tracker for a run that resumes from the checkpoint whose state file is
+/// `resume_state`, and the one stderr line that says what it starts from.
+///
+/// `saved` is the record in that state file. The best loss is trusted only
+/// when the file at the adapter path, whose state file text is
+/// `adapter_state_text`, holds the adapter of that best step: a run that
+/// resumes into another folder has no adapter of the best step to keep.
+pub(crate) fn tracker_after_resume(
+    patience: Option<usize>,
+    resume_state: &Path,
+    saved: Option<&KeepBestState>,
+    adapter_state: &Path,
+    adapter_state_text: Option<&str>,
+) -> (Tracker, String) {
+    let Some(saved) = saved else {
+        return (
+            Tracker::new(patience),
+            format!(
+                "note: {} has no --keep-best record (an older build wrote it, or the run had no --keep-best), so the best loss starts empty and the first evaluation of this run counts as the best",
+                resume_state.display()
+            ),
+        );
+    };
+    let Some(best_step) = saved.best_step else {
+        return (
+            Tracker::restore(patience, saved),
+            format!(
+                "resume: {} has no best step yet, so the first evaluation of this run counts as the best",
+                resume_state.display()
+            ),
+        );
+    };
+    let in_place = resume_state == adapter_state;
+    let holds = in_place || adapter_state_text.is_some_and(|text| adapter_holds(text, best_step));
+    if !holds {
+        return (
+            Tracker::new(patience),
+            format!(
+                "note: {} does not hold the adapter of step {best_step}, the best step in {}, so the best loss starts empty and the first evaluation of this run counts as the best",
+                adapter_state.display(),
+                resume_state.display()
+            ),
+        );
+    }
+    let tracker = Tracker::restore(patience, saved);
+    let loss = saved.best_eval_loss.unwrap_or(f32::NAN);
+    (
+        tracker,
+        format!(
+            "resume: best so far: step {best_step}, eval loss {loss:.4} (from {})",
+            resume_state.display()
+        ),
+    )
+}
+
+/// Whether the state file text `text` of the adapter path says that the
+/// adapter is the one of `best_step`: it was saved at that step as a new best.
+fn adapter_holds(text: &str, best_step: usize) -> bool {
+    let Ok(state) = serde_json::from_str::<serde_json::Value>(text) else {
+        return false;
+    };
+    let step = serde_json::json!(best_step);
+    state["keep_best"]["best_step"] == step && state["training_state"]["step"] == step
+}
+
+/// The text of the state file at `path`, or `None` when there is none.
+///
+/// # Errors
+/// Any read error other than a missing file.
+pub(crate) fn read_state_text(path: &Path) -> Result<Option<String>> {
+    match std::fs::read_to_string(path) {
+        Ok(text) => Ok(Some(text)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(format!("cannot read {}: {e}", path.display()).into()),
     }
 }
 
@@ -230,6 +331,100 @@ mod tests {
         assert!(validate(false, None, false, 0, 1).is_ok());
         assert!(validate(true, None, true, 5, 1).is_ok());
         assert!(validate(true, Some(4), true, 5, 1).is_ok());
+    }
+
+    fn record(step: usize, loss: f32, since: usize) -> KeepBestState {
+        KeepBestState {
+            best_step: Some(step),
+            best_eval_loss: Some(loss),
+            evals_since_best: since,
+        }
+    }
+
+    /// The audit's example: the best is step 20 with loss 2.0, the run is
+    /// stopped at step 40 after two evaluations without a gain, and step 50
+    /// scores 2.5 after the resume.
+    #[test]
+    fn after_a_resume_a_worse_step_does_not_replace_the_best_of_the_run() {
+        let saved = record(20, 2.0, 2);
+        // The record goes through the state file as JSON.
+        let saved: KeepBestState =
+            serde_json::from_str(&serde_json::to_string(&saved).unwrap()).unwrap();
+        let mut t = Tracker::restore(Some(3), &saved);
+        assert_eq!(t.best(), Some((20, 2.0)));
+        assert!(!t.observe(50, 2.5), "2.5 is worse than 2.0 of step 20");
+        assert_eq!(t.best(), Some((20, 2.0)));
+        assert_eq!(t.record(false).best_step, Some(20));
+        assert_eq!(t.record(false).best_eval_loss, Some(2.0));
+        assert!(
+            t.should_stop(),
+            "the two evaluations before count: 2 + 1 = 3"
+        );
+        // A step that beats the stored best still replaces it.
+        let mut t = Tracker::restore(None, &saved);
+        assert!(t.observe(50, 1.9));
+        assert_eq!(t.best(), Some((50, 1.9)));
+        assert_eq!(t.state(), record(50, 1.9, 0));
+    }
+
+    #[test]
+    fn the_state_of_a_tracker_restores_the_same_tracker() {
+        let mut t = Tracker::new(Some(4));
+        t.observe(5, 3.0);
+        t.observe(10, 2.5);
+        t.observe(15, 2.6);
+        assert_eq!(t.state(), record(10, 2.5, 1));
+        assert_eq!(Tracker::restore(Some(4), &t.state()), t);
+        let empty = Tracker::new(None).state();
+        assert_eq!(empty.best_step, None);
+        assert_eq!(Tracker::restore(None, &empty), Tracker::new(None));
+    }
+
+    #[test]
+    fn a_resume_trusts_the_record_only_when_the_adapter_path_holds_the_best_step() {
+        let last = Path::new("out/lora_adapters.last.safetensors.state.json");
+        let adapter = Path::new("out/lora_adapters.safetensors.state.json");
+        let saved = record(20, 2.0, 2);
+        let holds = r#"{"training_state": {"step": 20}, "keep_best": {"best_step": 20, "best_eval_loss": 2.0, "evals_since_best": 0}}"#;
+
+        let (t, line) = tracker_after_resume(Some(3), last, Some(&saved), adapter, Some(holds));
+        assert_eq!(t.best(), Some((20, 2.0)));
+        assert_eq!(t.state().evals_since_best, 2);
+        assert!(
+            line.contains("best so far: step 20, eval loss 2.0000"),
+            "{line}"
+        );
+
+        // Resuming from the adapter file itself needs no second look.
+        let (t, _) = tracker_after_resume(None, adapter, Some(&saved), adapter, None);
+        assert_eq!(t.best(), Some((20, 2.0)));
+
+        // No record in the state file: empty, and the line says so.
+        let (t, line) = tracker_after_resume(None, last, None, adapter, Some(holds));
+        assert_eq!(t.best(), None);
+        assert!(line.contains("has no --keep-best record"), "{line}");
+
+        // Another folder: no adapter file, or the adapter of another step.
+        let other = r#"{"training_state": {"step": 32}, "keep_best": {"best_step": 32, "best_eval_loss": 1.9, "evals_since_best": 0}}"#;
+        for text in [None, Some(other), Some("not json"), Some("{}")] {
+            let (t, line) = tracker_after_resume(None, last, Some(&saved), adapter, text);
+            assert_eq!(t.best(), None, "{text:?}");
+            assert!(
+                line.contains("does not hold the adapter of step 20"),
+                "{line}"
+            );
+        }
+
+        // A record with no best yet is restored as it is.
+        let none = KeepBestState {
+            best_step: None,
+            best_eval_loss: None,
+            evals_since_best: 1,
+        };
+        let (t, line) = tracker_after_resume(Some(2), last, Some(&none), adapter, None);
+        assert_eq!(t.best(), None);
+        assert_eq!(t.state().evals_since_best, 1);
+        assert!(line.contains("has no best step yet"), "{line}");
     }
 
     #[test]

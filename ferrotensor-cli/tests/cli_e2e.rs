@@ -3105,6 +3105,129 @@ fn a_resume_after_keep_best_continues_from_the_kept_step() {
     assert!(resumed.get("best_step").is_none(), "{resumed}");
 }
 
+/// The evaluations a resumed run added to metrics.jsonl: the rows after its
+/// own row for the step it resumed at.
+fn rows_after_the_resume(out: &Path, resumed_at: u64) -> Vec<(u64, f64)> {
+    let rows = eval_rows(out);
+    let at = rows
+        .iter()
+        .rposition(|&(step, _)| step == resumed_at)
+        .expect("the row before the resumed training");
+    rows[at + 1..].to_vec()
+}
+
+/// Trains 40 steps with a second checkpoint at step 30 and returns the run,
+/// the adapter bytes of the first run and the `.last` file.
+fn keep_best_run_with_a_last_checkpoint(tag: &str) -> (KeepBestRun, Vec<u8>, std::path::PathBuf) {
+    let run = KeepBestRun::new(tag);
+    let first = summary_of(&run.train(
+        40,
+        &["--keep-best", "--eval-every", "2", "--save-every", "30"],
+    ));
+    let state = read_json(
+        &run.out
+            .path()
+            .join("lora_adapters.last.safetensors.state.json"),
+    );
+    assert_eq!(
+        first["best_step"], state["keep_best"]["best_step"],
+        "the best step must come before step 30 for this test: {first} {state}"
+    );
+    let dir = run.out.path();
+    let kept = std::fs::read(dir.join("lora_adapters.safetensors")).expect("adapter");
+    let last = dir.join("lora_adapters.last.safetensors");
+    assert_eq!(
+        read_json(&dir.join("lora_adapters.last.safetensors.state.json"))["training_state"]["step"],
+        30
+    );
+    (run, kept, last)
+}
+
+/// A run stopped after its best step and resumed from the `.last` file keeps
+/// the best of the whole run: the evaluations after the resume are worse, so
+/// the adapter file does not change and `best_step` and `best_eval_loss`
+/// still name the step of the first part.
+#[test]
+#[ignore = "needs a GPU"]
+fn a_resume_from_the_last_checkpoint_keeps_the_best_of_the_whole_run() {
+    let (run, kept, last) = keep_best_run_with_a_last_checkpoint("keep-best-whole");
+    let dir = run.out.path();
+    let state = read_json(&dir.join("lora_adapters.last.safetensors.state.json"));
+    let stored = state["keep_best"].clone();
+    let stored_step = stored["best_step"].as_u64().expect("stored best_step");
+    let stored_loss = stored["best_eval_loss"].as_f64().expect("stored loss");
+    assert!(stored_step < 30, "{stored}");
+
+    let second = run.train(
+        46,
+        &["--keep-best", "--eval-every", "2", "--resume", s(&last)],
+    );
+    let resumed = summary_of(&second);
+    let after = rows_after_the_resume(dir, 30);
+    assert!(
+        after.iter().all(|&(_, loss)| loss > stored_loss),
+        "the evaluations after the resume must all be worse than the stored best {stored_loss} for this test: {after:?}"
+    );
+    assert_eq!(resumed["best_step"], stored_step, "{resumed}");
+    assert!(
+        (resumed["best_eval_loss"].as_f64().expect("best") - stored_loss).abs() < 1e-6,
+        "{resumed} {stored}"
+    );
+    assert_eq!(
+        std::fs::read(dir.join("lora_adapters.safetensors")).expect("adapter"),
+        kept,
+        "the adapter of the best step was overwritten by a worse step"
+    );
+    assert!(
+        text(&second.stderr).contains(&format!("best so far: step {stored_step}")),
+        "stderr: {}",
+        text(&second.stderr)
+    );
+}
+
+/// A state file without the record (written by an older build) starts the
+/// tracker empty and says so; then the first evaluation counts as the best.
+#[test]
+#[ignore = "needs a GPU"]
+fn a_resume_from_a_state_file_without_a_record_starts_the_best_empty() {
+    let (run, _, last) = keep_best_run_with_a_last_checkpoint("keep-best-old-state");
+    let state_path = run
+        .out
+        .path()
+        .join("lora_adapters.last.safetensors.state.json");
+    let mut state = read_json(&state_path);
+    state
+        .as_object_mut()
+        .expect("object")
+        .remove("keep_best")
+        .expect("the record");
+    std::fs::write(&state_path, state.to_string()).expect("write state");
+
+    let second = run.train(
+        34,
+        &["--keep-best", "--eval-every", "2", "--resume", s(&last)],
+    );
+    let resumed = summary_of(&second);
+    assert!(
+        text(&second.stderr).contains("has no --keep-best record"),
+        "stderr: {}",
+        text(&second.stderr)
+    );
+    let after = rows_after_the_resume(run.out.path(), 30);
+    // The first of equal losses wins, as in the tracker.
+    let best_step = after
+        .iter()
+        .fold((0, f64::INFINITY), |best, &(step, loss)| {
+            if loss < best.1 {
+                (step, loss)
+            } else {
+                best
+            }
+        })
+        .0;
+    assert_eq!(resumed["best_step"], best_step, "{resumed} {after:?}");
+}
+
 /// Without the flags the JSON, the files and the metrics are what they were.
 #[test]
 #[ignore = "needs a GPU"]
