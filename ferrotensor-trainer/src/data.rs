@@ -387,7 +387,10 @@ impl TextDataset {
         let mut starts = Vec::new();
         let mut start = 0usize;
         while start + sequence_length <= tokens.len() {
-            if mask[start + 1..start + sequence_length].iter().any(|&m| m != 0) {
+            if mask[start + 1..start + sequence_length]
+                .iter()
+                .any(|&m| m != 0)
+            {
                 starts.push(start);
             }
             start += stride;
@@ -2087,13 +2090,13 @@ mod tests {
         let tokens: Vec<u32> = (0..count as u32).collect();
         // The loss is on the odd tokens only, so every window keeps a target.
         let mask: Vec<u8> = (0..count).map(|i| (i % 2) as u8).collect();
-        let dataset =
-            TextDataset::from_packed_tokens_masked(tokens, mask, 256).expect("windows");
+        let dataset = TextDataset::from_packed_tokens_masked(tokens, mask, 256).expect("windows");
         assert_eq!(dataset.len(), 399);
-        let Samples::Packed(packed) = &dataset.samples else {
-            panic!("masked windows must be one packed stream");
-        };
-        let starts = packed.starts.as_ref().expect("window starts");
+        let starts = match &dataset.samples {
+            Samples::Packed(packed) => packed.starts.clone(),
+            Samples::Owned(_) => None,
+        }
+        .expect("masked windows must be one packed stream with window starts");
         assert_eq!(starts.len(), 399);
         assert_eq!(starts[1], 255);
         let held = dataset.held_bytes();
@@ -2108,14 +2111,14 @@ mod tests {
         // 200 even-numbered windows hold 128 odd targets, 199 odd ones hold 127.
         assert_eq!(dataset.supervised_tokens(), 200 * 128 + 199 * 127);
         let copy = dataset.clone();
-        let (Samples::Packed(a), Samples::Packed(b)) = (&dataset.samples, &copy.samples) else {
-            panic!("clone must stay packed");
+        let shared = match (&dataset.samples, &copy.samples) {
+            (Samples::Packed(a), Samples::Packed(b)) => match (&a.mask, &b.mask) {
+                (Some(ma), Some(mb)) => Arc::ptr_eq(&a.tokens, &b.tokens) && Arc::ptr_eq(ma, mb),
+                _ => false,
+            },
+            _ => false,
         };
-        assert!(Arc::ptr_eq(&a.tokens, &b.tokens));
-        assert!(Arc::ptr_eq(
-            a.mask.as_ref().expect("mask"),
-            b.mask.as_ref().expect("mask")
-        ));
+        assert!(shared, "a clone must share the token vector and the mask");
     }
 
     #[test]
