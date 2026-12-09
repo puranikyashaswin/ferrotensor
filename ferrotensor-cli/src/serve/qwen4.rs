@@ -1,0 +1,919 @@
+//! The Qwen4 side of `ferrotensor serve`: the chat template with tools, the
+//! model kept loaded between requests, and the reuse of the conversation
+//! state when a request continues the one before it.
+//!
+//! A Qwen4 model reads one token at a time into recurrent states and a small
+//! KV cache, and neither can step back. So the server keeps the ids it has
+//! run (`history`). A request whose prompt starts with all of them runs only
+//! the new tokens; any other request starts again from the empty state.
+
+mod prompt_cache;
+mod template;
+
+use super::{
+    chunk_json, client_left, error_json, finish_reason, finish_stream, model_name, send_api_error,
+    send_json, start_listener, usage_json, write_done, write_event, ApiError, ApiResult,
+    ChatRequest, Defaults, Job, ReplyIds, ServeArgs, StopFilter, Template, REPLY_WRITE_TIMEOUT,
+};
+use crate::qwen4_run::{self, build_run, ChatIds, Qwen4Input, Run, Watcher, CLOSING_TOKENS};
+use crate::{http, unmet, Result, Unmet};
+use ferrotensor_backend::{ComputeEngine, WgpuContext};
+use ferrotensor_graph::qwen4::{Qwen4Model, Trace};
+use ferrotensor_loader::{Sampler, Tokenizer};
+use prompt_cache::{mib, system_block_end, PromptCache};
+use serde::Deserialize;
+use serde_json::{json, Value};
+use std::io::{self, Write};
+use std::net::{Shutdown, TcpListener, TcpStream};
+use std::path::Path;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+use template::{Json, Piece, ReplyParser, ToolCall, CALL_CLOSE, CALL_OPEN};
+
+pub(super) use template::Schemas;
+
+/// Prompt tokens run between two looks at the machine, at the connection and
+/// at the clock when `--prefill-chunk` is 1. The same count as
+/// `GOVERN_EVERY`, so that the pool of experts is looked at as often as in
+/// `chat`. Above 1 the slice is one chunk.
+const PREFILL_SLICE: usize = 8;
+
+/// How long a streamed reply may stay silent while the prompt runs before
+/// the server sends an SSE comment, which clients ignore and proxies and
+/// timeouts see as life.
+const KEEP_ALIVE: Duration = Duration::from_secs(5);
+
+/// The fields of a request body whose order matters to the template.
+#[derive(Deserialize)]
+struct Body {
+    messages: Vec<Json>,
+    #[serde(default)]
+    tools: Option<Vec<Json>>,
+    #[serde(default)]
+    tool_choice: Option<Json>,
+}
+
+/// The prompt of a request in the Qwen4 template, and the types its tools
+/// declare for their parameters.
+pub(super) fn prompt(body: &[u8]) -> ApiResult<(String, Schemas)> {
+    let parsed: Body = serde_json::from_slice(body)
+        .map_err(|e| ApiError::invalid(format!("the messages or tools are not valid: {e}")))?;
+    let none = matches!(&parsed.tool_choice, Some(Json::String(choice)) if choice == "none");
+    let tools = if none {
+        Vec::new()
+    } else {
+        parsed.tools.unwrap_or_default()
+    };
+    let text = template::render(&parsed.messages, &tools).map_err(ApiError::invalid)?;
+    Ok((text, Schemas::from_tools(&tools)))
+}
+
+/// What a file of the prompt cache belongs to: the model files and the flags
+/// that change the logits. A state saved under another tag is never loaded.
+fn cache_tag(
+    input: &Qwen4Input,
+    args: &ServeArgs,
+    config: &ferrotensor_loader::qwen4_config::Qwen4Config,
+) -> Result<String> {
+    let (Qwen4Input::Pack(path) | Qwen4Input::Dir(path)) = input;
+    let sidecar = match qwen4_run::sidecar_path(input, &args.qwen4) {
+        Some(file) => file_stamp(&file)?,
+        None => "none".to_owned(),
+    };
+    Ok(format!(
+        "ferrotensor {} model {} sidecar {sidecar} hyper_q4 {} f32 {} skip {} experts {:?} indexer {}",
+        env!("CARGO_PKG_VERSION"),
+        file_stamp(path)?,
+        args.qwen4.hyper_q4,
+        args.model.f32_weights,
+        args.qwen4.skip_experts,
+        args.qwen4.experts_per_token,
+        args.qwen4.context > config.dense_tokens(),
+    ))
+}
+
+/// The path, size and modification time of a file, which change when the
+/// file does.
+fn file_stamp(path: &Path) -> Result<String> {
+    let meta = std::fs::metadata(path)?;
+    let seconds = meta
+        .modified()?
+        .duration_since(std::time::UNIX_EPOCH)?
+        .as_secs();
+    Ok(format!("{}:{}:{seconds}", path.display(), meta.len()))
+}
+
+/// What to do with the model state for a new prompt.
+#[derive(Debug, PartialEq, Eq)]
+enum Reuse {
+    /// Run the tokens from this index on.
+    Extend(usize),
+    /// Clear the state and run the whole prompt.
+    Reset,
+}
+
+/// Whether `ids` continues `history`: the state is kept only when the prompt
+/// starts with every token the model has run and adds at least one more (the
+/// reply is sampled from the logits of the last prompt token).
+fn plan_reuse(history: &[u32], ids: &[u32]) -> Reuse {
+    if ids.len() > history.len() && ids.starts_with(history) {
+        Reuse::Extend(history.len())
+    } else {
+        Reuse::Reset
+    }
+}
+
+/// The part of `text` after the first `emitted` bytes that is safe to send.
+///
+/// A character cut in the middle decodes to U+FFFD until its last byte
+/// arrives, so a replacement character at the end is held back.
+fn stable_tail(text: &str, emitted: usize) -> Option<&str> {
+    let stable = text.trim_end_matches('\u{FFFD}');
+    if stable.len() > emitted && stable.is_char_boundary(emitted) {
+        Some(&stable[emitted..])
+    } else {
+        None
+    }
+}
+
+/// Checks that a prompt of `prompt_len` tokens leaves room in a sequence of
+/// `positions` for one reply token and the end of its turn.
+///
+/// # Errors
+/// A 400 with the code `context_length_exceeded` and the token count.
+fn fit_prompt(positions: usize, prompt_len: usize) -> ApiResult<()> {
+    let spare = 1 + CLOSING_TOKENS;
+    if prompt_len + spare > positions {
+        return Err(ApiError::invalid(format!(
+            "This model's maximum context length is {positions} tokens. However, your messages resulted in {prompt_len} tokens (a reply needs room for {spare} more). Please reduce the length of the messages."
+        ))
+        .with_code("context_length_exceeded"));
+    }
+    Ok(())
+}
+
+/// The name `/v1/models` lists for a pack: the file name without `.ft.gguf`
+/// and without the `-q4` of the bit width.
+fn pack_name(pack: &Path) -> String {
+    let name = pack.file_name().map_or_else(
+        || pack.display().to_string(),
+        |name| name.to_string_lossy().into_owned(),
+    );
+    let name = name
+        .strip_suffix(".ft.gguf")
+        .or_else(|| name.strip_suffix(".gguf"))
+        .unwrap_or(&name);
+    name.strip_suffix("-q4").unwrap_or(name).to_owned()
+}
+
+/// The ids of the two tags that open and close a tool call; the tokenizer
+/// drops them when it decodes, and the parser needs them.
+#[derive(Debug, Clone, Copy)]
+struct CallTags {
+    open: u32,
+    close: u32,
+}
+
+/// Runs the server for a Qwen4 model until the process ends.
+///
+/// # Errors
+/// [`Unmet`] for a flag the model does not support; the usual loading errors
+/// otherwise.
+pub(super) async fn run(args: ServeArgs, input: Qwen4Input, listener: TcpListener) -> Result<()> {
+    if args.lora.is_some() {
+        return Err(unmet("--lora is not supported for qwen4_moe models"));
+    }
+    let config = qwen4_run::load_config(&input)?;
+    let tokenizer = qwen4_run::load_tokenizer(&input)?;
+    let chat = qwen4_run::chat_ids(&tokenizer)?;
+    let tags = CallTags {
+        open: qwen4_run::single_token(&tokenizer, CALL_OPEN)?,
+        close: qwen4_run::single_token(&tokenizer, CALL_CLOSE)?,
+    };
+    // The whole conversation shares one sequence of at most `--context`
+    // tokens.
+    let positions = args.qwen4.context;
+    let Run {
+        ctx,
+        engine,
+        model,
+        watcher,
+        trace,
+        ..
+    } = build_run(
+        &input,
+        &config,
+        positions,
+        &args.qwen4,
+        !args.model.f32_weights,
+        None,
+        false,
+    )
+    .await?;
+    let cache = match &args.prompt_cache {
+        Some(dir) => Some(PromptCache::new(
+            dir.clone(),
+            cache_tag(&input, &args, &config)?,
+            args.prompt_cache_files,
+            args.prompt_cache_gb,
+        )),
+        None => None,
+    };
+    let name = match &input {
+        Qwen4Input::Pack(path) => pack_name(path),
+        Qwen4Input::Dir(_) => model_name(&args.model.model),
+    };
+    let mut defaults = Defaults::from_args(&args.sampling, args.max_tokens_cap);
+    defaults.template = Template::Qwen4;
+    let addr = listener.local_addr()?;
+    let (shared, jobs, acceptor) = start_listener(listener, name, defaults)?;
+    eprintln!("listening on http://{addr}");
+    let mut backend = Backend {
+        ctx,
+        engine,
+        model,
+        watcher,
+        _trace: trace,
+        tokenizer,
+        chat,
+        tags,
+        eos: config.eos,
+        positions,
+        prefill_chunk: args.qwen4.prefill_chunk,
+        history: Vec::new(),
+        owes_closing: false,
+        cache,
+        cache_min: args.prompt_cache_min_tokens,
+        name: shared.name.clone(),
+        started: super::unix_now(),
+        counter: 0,
+        timeout: Duration::from_secs(args.request_timeout),
+    };
+    while let Ok(job) = jobs.recv() {
+        backend.answer(job);
+    }
+    acceptor
+        .join()
+        .map_err(|_| "the listener thread panicked")?;
+    Ok(())
+}
+
+/// The loaded model and the tokens it has run.
+struct Backend {
+    ctx: Arc<WgpuContext>,
+    engine: ComputeEngine,
+    model: Qwen4Model,
+    watcher: Watcher,
+    /// Kept so that the trace thread lives as long as the model.
+    _trace: Arc<Trace>,
+    tokenizer: Tokenizer,
+    chat: ChatIds,
+    tags: CallTags,
+    eos: u32,
+    positions: usize,
+    /// Prompt tokens that go through a layer together (`--prefill-chunk`).
+    prefill_chunk: usize,
+    /// The ids the model has run since its last reset, so that its position
+    /// is the length of this list.
+    history: Vec<u32>,
+    /// The last reply ended cleanly and its closing tokens are not run yet.
+    owes_closing: bool,
+    /// Saved states of the system message of a request, when asked for.
+    cache: Option<PromptCache>,
+    /// The shortest system message (in tokens) worth a file.
+    cache_min: usize,
+    name: String,
+    started: u64,
+    counter: u64,
+    timeout: Duration,
+}
+
+/// What a reply did, for the log line and the usage numbers.
+struct Generated {
+    prompt_tokens: usize,
+    reused: usize,
+    reply_tokens: usize,
+    prefill: Duration,
+    decode: Duration,
+    timed_out: bool,
+    client_gone: bool,
+}
+
+/// Everything a reply writes to its connection.
+struct Output<'a> {
+    stream: &'a mut TcpStream,
+    request: &'a ChatRequest,
+    ids: &'a ReplyIds,
+    parser: ReplyParser,
+    filter: StopFilter,
+    /// The content of a reply that is not streamed.
+    text: String,
+    calls: Vec<(String, ToolCall)>,
+    write_error: Option<io::Error>,
+}
+
+impl<'a> Output<'a> {
+    fn new(stream: &'a mut TcpStream, request: &'a ChatRequest, ids: &'a ReplyIds) -> Self {
+        Self {
+            stream,
+            request,
+            ids,
+            parser: ReplyParser::new(request.schemas.clone().unwrap_or_default()),
+            filter: StopFilter::new(&request.stop),
+            text: String::new(),
+            calls: Vec::new(),
+            write_error: None,
+        }
+    }
+
+    /// Takes the next text of the reply.
+    fn feed(&mut self, delta: &str) {
+        let pieces = self.parser.push(delta);
+        self.deliver(pieces);
+    }
+
+    fn deliver(&mut self, pieces: Vec<Piece>) {
+        for piece in pieces {
+            match piece {
+                Piece::Text(text) => {
+                    let sendable = self.filter.push(&text);
+                    self.content(&sendable);
+                }
+                // Nothing after a stop string reaches the client.
+                Piece::Call(_) if self.filter.stopped => {}
+                Piece::Call(call) => self.call(call),
+            }
+        }
+    }
+
+    fn send(&mut self, event: &Value) {
+        if self.write_error.is_none() {
+            if let Err(e) = write_event(self.stream, event) {
+                self.write_error = Some(e);
+            }
+        }
+    }
+
+    fn content(&mut self, text: &str) {
+        if text.is_empty() {
+            return;
+        }
+        if self.request.stream {
+            self.send(&chunk_json(self.ids, &json!({"content": text}), None));
+        } else {
+            self.text.push_str(text);
+        }
+    }
+
+    fn call(&mut self, call: ToolCall) {
+        let index = self.calls.len();
+        let id = format!("{}_{index}", self.ids.id.replacen("chatcmpl-", "call_", 1));
+        if self.request.stream {
+            // One delta holds the name and all arguments, which clients
+            // accept: the arguments are known whole when the call closes.
+            let delta = json!({"tool_calls": [{
+                "index": index,
+                "id": id,
+                "type": "function",
+                "function": {"name": call.name, "arguments": call.arguments},
+            }]});
+            self.send(&chunk_json(self.ids, &delta, None));
+        }
+        self.calls.push((id, call));
+    }
+
+    /// Whether a stop string ended the reply.
+    fn stopped(&self) -> bool {
+        self.filter.stopped
+    }
+
+    /// Whether the client has gone: a write failed, or for a reply that is
+    /// not streamed the connection closed.
+    fn gone(&mut self) -> bool {
+        if self.write_error.is_some() {
+            return true;
+        }
+        !self.request.stream && client_left(self.stream)
+    }
+
+    /// Writes an SSE comment while the prompt runs; for a reply that is not
+    /// streamed there is nothing to send.
+    fn keep_alive(&mut self) {
+        if self.request.stream && self.write_error.is_none() {
+            let sent = self
+                .stream
+                .write_all(b": running the prompt\n\n")
+                .and_then(|()| self.stream.flush());
+            if let Err(e) = sent {
+                self.write_error = Some(e);
+            }
+        }
+    }
+
+    /// Ends the reply: what the parser held back, the finish reason, usage.
+    fn finish(mut self, run: &Generated, max_new: usize) -> io::Result<()> {
+        let pieces = self.parser.finish();
+        self.deliver(pieces);
+        let tail = self.filter.finish();
+        if let Some(e) = self.write_error.take() {
+            return Err(e);
+        }
+        let reason = if self.calls.is_empty() {
+            finish_reason(
+                self.filter.stopped,
+                run.timed_out,
+                run.reply_tokens,
+                max_new,
+            )
+        } else {
+            "tool_calls"
+        };
+        if self.request.stream {
+            let usage = self
+                .request
+                .include_usage
+                .then_some((run.prompt_tokens, run.reply_tokens));
+            return finish_stream(self.stream, self.ids, &tail, reason, usage);
+        }
+        self.text.push_str(&tail);
+        let mut message = json!({"role": "assistant", "content": self.text});
+        if !self.calls.is_empty() {
+            if self.text.is_empty() {
+                message["content"] = Value::Null;
+            }
+            message["tool_calls"] = self
+                .calls
+                .iter()
+                .map(|(id, call)| {
+                    json!({
+                        "id": id,
+                        "type": "function",
+                        "function": {"name": call.name, "arguments": call.arguments},
+                    })
+                })
+                .collect();
+        }
+        let body = json!({
+            "id": self.ids.id,
+            "object": "chat.completion",
+            "created": self.ids.created,
+            "model": self.ids.model,
+            "choices": [{"index": 0, "message": message, "finish_reason": reason}],
+            "usage": usage_json(run.prompt_tokens, run.reply_tokens),
+        });
+        send_json(self.stream, 200, &[], &body)
+    }
+}
+
+impl Backend {
+    /// Answers one request on its connection, closes the connection, then
+    /// runs the closing tokens of the reply into the model state.
+    fn answer(&mut self, job: Job) {
+        let Job {
+            request,
+            mut stream,
+        } = job;
+        if client_left(&stream) {
+            log::debug!("the client left before its request started");
+        } else if let Err(e) = stream.set_write_timeout(Some(REPLY_WRITE_TIMEOUT)) {
+            log::debug!("cannot set the write timeout: {e}");
+        } else if let Err(e) = self.reply(&request, &mut stream) {
+            log::debug!("the client did not take the reply: {e}");
+        }
+        if let Err(e) = stream.shutdown(Shutdown::Both) {
+            log::debug!("cannot close the connection: {e}");
+        }
+        self.close_turn();
+    }
+
+    fn next_ids(&mut self) -> ReplyIds {
+        let n = self.counter;
+        self.counter += 1;
+        ReplyIds {
+            id: format!("chatcmpl-{:x}-{n}", self.started),
+            created: super::unix_now(),
+            model: self.name.clone(),
+        }
+    }
+
+    /// The model state after an error: empty.
+    fn reset_state(&mut self) {
+        self.model.reset(&self.ctx);
+        self.history.clear();
+        self.owes_closing = false;
+    }
+
+    /// Runs the end of the turn the last reply left open: `<|im_end|>` and
+    /// the newline the template writes after it.
+    fn close_turn(&mut self) {
+        if !std::mem::take(&mut self.owes_closing) {
+            return;
+        }
+        for token in [self.chat.im_end, self.chat.newline] {
+            match self.model.step(&self.ctx, &self.engine, token) {
+                Ok(_) => self.history.push(token),
+                Err(e) => {
+                    eprintln!("cannot close the turn: {e}; starting from an empty state");
+                    self.reset_state();
+                    return;
+                }
+            }
+        }
+    }
+
+    /// The prompt as ids, within what the model holds.
+    fn encode(&self, request: &ChatRequest) -> ApiResult<Vec<u32>> {
+        let ids = self
+            .tokenizer
+            .encode_continuation(&request.prompt)
+            .map_err(|e| ApiError::new(500, e))?;
+        fit_prompt(self.positions, ids.len())?;
+        Ok(ids)
+    }
+
+    /// The text of the reply so far. The tokenizer drops the tool tags when
+    /// it decodes, so they are put back where their ids stand.
+    fn decode_reply(&self, reply: &[u32]) -> Result<String> {
+        let mut text = String::new();
+        let mut start = 0;
+        for (i, &id) in reply.iter().enumerate() {
+            let tag = if id == self.tags.open {
+                CALL_OPEN
+            } else if id == self.tags.close {
+                CALL_CLOSE
+            } else {
+                continue;
+            };
+            text.push_str(&self.tokenizer.decode(&reply[start..i])?);
+            text.push_str(tag);
+            start = i + 1;
+        }
+        text.push_str(&self.tokenizer.decode(&reply[start..])?);
+        Ok(text)
+    }
+
+    /// The end of the system message of the request in `ids`, when the cache
+    /// is on and the message is long enough to be worth a file.
+    fn cache_boundary(&self, request: &ChatRequest, ids: &[u32]) -> Option<usize> {
+        self.cache.as_ref()?;
+        system_block_end(&request.prompt, ids, self.chat.im_end, self.chat.newline)
+            .filter(|&end| end >= self.cache_min)
+    }
+
+    /// Loads the saved state of `prefix` into the empty model and returns the
+    /// tokens it covers: all of `prefix`, or 0 when nothing was loaded.
+    fn load_prefix(&mut self, prefix: &[u32]) -> usize {
+        let loaded = match &self.cache {
+            Some(cache) => cache.load(&self.ctx, &mut self.model, prefix),
+            None => return 0,
+        };
+        match loaded {
+            Ok(Some(loaded)) => {
+                self.history.extend_from_slice(prefix);
+                eprintln!(
+                    "prompt cache: loaded {} tokens ({:.1} MiB) in {:.2} s",
+                    prefix.len(),
+                    mib(loaded.bytes),
+                    loaded.seconds
+                );
+                prefix.len()
+            }
+            Ok(None) => 0,
+            Err(e) => {
+                eprintln!("prompt cache: cannot load a state: {e}; running the prompt");
+                if let Some(Err(e)) = self.cache.as_ref().map(|c| c.discard(prefix)) {
+                    eprintln!("prompt cache: cannot remove the file: {e}");
+                }
+                self.reset_state();
+                0
+            }
+        }
+    }
+
+    /// Saves the state after `prefix`, which the model has just run. A failure
+    /// is reported and the request goes on.
+    fn save_prefix(&self, prefix: &[u32]) {
+        let Some(cache) = &self.cache else {
+            return;
+        };
+        match cache.save(&self.ctx, &self.model, prefix) {
+            Ok(saved) => eprintln!(
+                "prompt cache: saved {} tokens ({:.1} MiB) in {:.2} s; {} files, {:.1} MiB in {}{}",
+                prefix.len(),
+                mib(saved.bytes),
+                saved.seconds,
+                saved.files,
+                mib(saved.total_bytes),
+                cache.dir().display(),
+                if saved.removed > 0 {
+                    format!(" ({} old files removed)", saved.removed)
+                } else {
+                    String::new()
+                },
+            ),
+            Err(e) => eprintln!("prompt cache: cannot save the state: {e}"),
+        }
+    }
+
+    /// Runs the prompt, then samples the reply and feeds its text to `out`.
+    ///
+    /// # Errors
+    /// A model or tokenizer error; the state is then not usable.
+    fn generate(
+        &mut self,
+        ids: &[u32],
+        max_new: usize,
+        deadline: Option<Instant>,
+        out: &mut Output<'_>,
+    ) -> Result<Generated> {
+        let request = out.request;
+        let mut sampler = Sampler::new(
+            request.temperature,
+            request.top_k,
+            request.top_p,
+            request.seed,
+        );
+        let mut run = Generated {
+            prompt_tokens: ids.len(),
+            reused: 0,
+            reply_tokens: 0,
+            prefill: Duration::ZERO,
+            decode: Duration::ZERO,
+            timed_out: false,
+            client_gone: false,
+        };
+        let mut from = match plan_reuse(&self.history, ids) {
+            Reuse::Extend(done) => done,
+            Reuse::Reset => {
+                self.reset_state();
+                0
+            }
+        };
+        let boundary = self.cache_boundary(out.request, ids);
+        if let (0, Some(end)) = (from, boundary) {
+            from = self.load_prefix(&ids[..end]);
+        }
+        // Save the state when the prompt passes the end of the system
+        // message, unless a file for it is already there.
+        let save_at = boundary
+            .filter(|&end| from < end)
+            .filter(|&end| self.cache.as_ref().is_some_and(|c| !c.has(&ids[..end])));
+        run.reused = from;
+        // The machine may have changed since the last request.
+        self.watcher.look(&self.ctx, &mut self.model, false)?;
+        let prefill_start = Instant::now();
+        let mut saving = Duration::ZERO;
+        let mut last_sent = Instant::now();
+        let mut logits = Vec::new();
+        let mut at = from;
+        while at < ids.len() {
+            let stop = match save_at {
+                Some(end) if at < end => end,
+                _ => ids.len(),
+            };
+            let width = if self.prefill_chunk > 1 {
+                self.prefill_chunk
+            } else {
+                PREFILL_SLICE
+            };
+            let chunk = &ids[at..(at + width).min(stop)];
+            // Only the end of the prompt needs logits; the chunks before it
+            // run for their state.
+            if at + chunk.len() == ids.len() || self.prefill_chunk <= 1 {
+                logits = self.model.prefill_chunked(
+                    &self.ctx,
+                    &self.engine,
+                    chunk,
+                    self.prefill_chunk,
+                )?;
+            } else {
+                self.model
+                    .advance_chunked(&self.ctx, &self.engine, chunk, self.prefill_chunk)?;
+            }
+            self.history.extend_from_slice(chunk);
+            at += chunk.len();
+            self.watcher
+                .after_tokens(&self.ctx, &mut self.model, chunk.len(), false)?;
+            if Some(at) == save_at {
+                let started = Instant::now();
+                self.save_prefix(&ids[..at]);
+                saving += started.elapsed();
+            }
+            if deadline.is_some_and(|limit| Instant::now() >= limit) {
+                run.timed_out = true;
+                break;
+            }
+            if last_sent.elapsed() >= KEEP_ALIVE {
+                out.keep_alive();
+                last_sent = Instant::now();
+            }
+            if out.gone() {
+                run.client_gone = true;
+                break;
+            }
+        }
+        run.prefill = prefill_start.elapsed().saturating_sub(saving);
+        if run.timed_out || run.client_gone {
+            return Ok(run);
+        }
+        let decode_start = Instant::now();
+        let mut reply: Vec<u32> = Vec::new();
+        let mut emitted = 0;
+        let mut ended = false;
+        let mut cancelled = false;
+        while reply.len() < max_new {
+            let next = sampler.sample(&logits);
+            if next == self.chat.im_end || next == self.eos {
+                ended = true;
+                break;
+            }
+            reply.push(next);
+            let text = self.decode_reply(&reply)?;
+            if let Some(fresh) = stable_tail(&text, emitted) {
+                out.feed(fresh);
+                emitted += fresh.len();
+            }
+            if out.stopped() {
+                cancelled = true;
+            } else if deadline.is_some_and(|at| Instant::now() >= at) {
+                run.timed_out = true;
+            } else if out.write_error.is_some()
+                || (reply.len().is_multiple_of(CLIENT_CHECK_TOKENS) && out.gone())
+            {
+                run.client_gone = true;
+            }
+            if cancelled || run.timed_out || run.client_gone {
+                break;
+            }
+            // Every token is stepped, the last one too, so that the state
+            // holds the whole reply when the turn ends.
+            logits = self.model.step(&self.ctx, &self.engine, next)?;
+            self.history.push(next);
+            self.watcher.after_token(&self.ctx, &mut self.model, true)?;
+        }
+        let text = self.decode_reply(&reply)?;
+        if let Some(rest) = text.get(emitted..).filter(|rest| !rest.is_empty()) {
+            out.feed(rest);
+        }
+        run.reply_tokens = reply.len();
+        run.decode = decode_start.elapsed();
+        self.owes_closing =
+            !(cancelled || run.timed_out || run.client_gone) && (ended || reply.len() >= max_new);
+        Ok(run)
+    }
+
+    fn reply(&mut self, request: &ChatRequest, stream: &mut TcpStream) -> io::Result<()> {
+        let ids = match self.encode(request) {
+            Ok(ids) => ids,
+            Err(error) => return send_api_error(stream, &error),
+        };
+        // At least one token: `encode` kept room for it.
+        let room = self.positions - ids.len() - CLOSING_TOKENS;
+        let max_new = request.max_tokens.min(room);
+        let reply_ids = self.next_ids();
+        if request.stream {
+            http::write_event_stream_head(stream)?;
+            let role = json!({"role": "assistant", "content": ""});
+            write_event(stream, &chunk_json(&reply_ids, &role, None))?;
+        }
+        let deadline = Instant::now().checked_add(self.timeout);
+        let mut out = Output::new(stream, request, &reply_ids);
+        let run = match self.generate(&ids, max_new, deadline, &mut out) {
+            Ok(run) => run,
+            Err(e) => {
+                self.reset_state();
+                if let Some(io_error) = out.write_error.take() {
+                    return Err(io_error);
+                }
+                let status = if e.is::<Unmet>() { 400 } else { 500 };
+                let error = ApiError::new(status, e.to_string());
+                eprintln!("request failed: {error:?}");
+                if request.stream {
+                    write_event(out.stream, &error_json(&error))?;
+                    return write_done(out.stream);
+                }
+                return send_api_error(out.stream, &error);
+            }
+        };
+        let tokens_per_second = (run.reply_tokens > 0)
+            .then(|| run.reply_tokens as f32 / run.decode.as_secs_f32().max(1e-6));
+        eprintln!(
+            "request: {} prompt tokens ({} reused, {} run in {:.1} s), {} reply tokens, {} tok/s{}{}",
+            run.prompt_tokens,
+            run.reused,
+            run.prompt_tokens - run.reused,
+            run.prefill.as_secs_f32(),
+            run.reply_tokens,
+            tokens_per_second.map_or_else(|| "n/a".to_owned(), |t| format!("{t:.2}")),
+            if run.timed_out { ", timed out" } else { "" },
+            if run.client_gone { ", client left" } else { "" },
+        );
+        if run.client_gone {
+            return Ok(());
+        }
+        out.finish(&run, max_new)
+    }
+}
+
+/// Reply tokens between two looks at the connection of a reply that is not
+/// streamed.
+const CLIENT_CHECK_TOKENS: usize = 16;
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+mod tests {
+    use super::*;
+
+    fn defaults() -> Defaults {
+        Defaults {
+            max_tokens: 64,
+            max_tokens_cap: 512,
+            temperature: 0.7,
+            top_k: 20,
+            top_p: 0.8,
+            seed: None,
+            template: Template::Qwen4,
+        }
+    }
+
+    #[test]
+    fn a_character_cut_in_the_middle_is_held_back() {
+        // "ab" and the first byte of an emoji decode to "ab" and U+FFFD.
+        assert_eq!(stable_tail("ab\u{FFFD}", 0), Some("ab"));
+        assert_eq!(stable_tail("ab\u{FFFD}", 2), None);
+        // The finished emoji follows once its last byte has arrived.
+        assert_eq!(stable_tail("ab\u{1F44B}", 2), Some("\u{1F44B}"));
+        assert_eq!(stable_tail("ab", 2), None);
+    }
+
+    #[test]
+    fn a_prompt_that_starts_with_the_history_runs_only_the_new_tokens() {
+        assert_eq!(plan_reuse(&[1, 2, 3], &[1, 2, 3, 4, 5]), Reuse::Extend(3));
+        // The first request, with nothing run yet.
+        assert_eq!(plan_reuse(&[], &[1, 2]), Reuse::Extend(0));
+    }
+
+    #[test]
+    fn any_other_prompt_starts_again() {
+        // The same prompt again: no new token gives no logits to sample from.
+        assert_eq!(plan_reuse(&[1, 2, 3], &[1, 2, 3]), Reuse::Reset);
+        // A shorter prompt, or one that differs inside the history.
+        assert_eq!(plan_reuse(&[1, 2, 3], &[1, 2]), Reuse::Reset);
+        assert_eq!(plan_reuse(&[1, 2, 3], &[1, 9, 3, 4]), Reuse::Reset);
+        assert_eq!(plan_reuse(&[1, 2, 3], &[9, 2, 3, 4]), Reuse::Reset);
+    }
+
+    #[test]
+    fn a_prompt_over_the_budget_is_refused_with_its_token_count() {
+        assert!(fit_prompt(2048, 2045).is_ok());
+        let error = fit_prompt(2048, 2046).unwrap_err();
+        assert_eq!(error.status, 400);
+        assert_eq!(error.code, Some("context_length_exceeded"));
+        assert!(error.message.contains("2046 tokens"), "{}", error.message);
+        assert!(error.message.contains("2048"), "{}", error.message);
+    }
+
+    #[test]
+    fn the_model_name_drops_the_file_suffix_and_the_bit_width() {
+        let name = |path: &str| pack_name(Path::new(path));
+        assert_eq!(name("/m/qwen4-35b-a3b-q4.ft.gguf"), "qwen4-35b-a3b");
+        assert_eq!(name("qwen4-35b-a3b.gguf"), "qwen4-35b-a3b");
+        assert_eq!(name("other.pack"), "other.pack");
+    }
+
+    #[test]
+    fn a_request_is_rendered_with_the_qwen4_template() {
+        let body = br#"{"model":"x","messages":[{"role":"user","content":"Hi"}]}"#;
+        let request = ChatRequest::parse(body, &defaults()).unwrap();
+        assert_eq!(
+            request.prompt,
+            "<|im_start|>system\nReasoning effort is set to off.<|im_end|>\n<|im_start|>user\nHi<|im_end|>\n<|im_start|>assistant\n<think></think>"
+        );
+        assert_eq!(request.schemas, Some(Schemas::default()));
+    }
+
+    #[test]
+    fn tools_are_rendered_and_their_types_kept_unless_the_choice_is_none() {
+        let tool = r#"{"type":"function","function":{"name":"f","parameters":{"type":"object","properties":{"n":{"type":"integer"}}}}}"#;
+        let with = |choice: &str| {
+            format!(r#"{{"messages":[{{"role":"user","content":"x"}}],"tools":[{tool}]{choice}}}"#)
+        };
+        let request = ChatRequest::parse(with("").as_bytes(), &defaults()).unwrap();
+        assert!(request
+            .prompt
+            .contains("<tools>\n{\"type\": \"function\", \"function\": {\"name\": \"f\""));
+        assert_ne!(request.schemas, Some(Schemas::default()));
+        let none =
+            ChatRequest::parse(with(r#","tool_choice":"none""#).as_bytes(), &defaults()).unwrap();
+        assert!(!none.prompt.contains("# Tools"));
+        assert_eq!(none.schemas, Some(Schemas::default()));
+    }
+
+    #[test]
+    fn a_request_the_template_refuses_is_a_400() {
+        let body = br#"{"messages":[{"role":"user","content":"x"},{"role":"bot","content":"y"}]}"#;
+        let error = ChatRequest::parse(body, &defaults()).unwrap_err();
+        assert_eq!(error.status, 400);
+        assert!(error.message.contains("Unexpected message role bot"));
+    }
+}

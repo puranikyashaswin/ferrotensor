@@ -109,6 +109,13 @@ pub enum Q4Error {
         /// The requested size.
         size: usize,
     },
+    /// Words that already hold a weight do not have the length of its shape.
+    WrongWords {
+        /// Words given.
+        got: usize,
+        /// Words a weight of that shape and group needs.
+        want: usize,
+    },
 }
 
 impl fmt::Display for Q4Error {
@@ -132,6 +139,12 @@ impl fmt::Display for Q4Error {
                 "4-bit group size {size} is not supported; use one of {:?}",
                 Q4Group::SIZES
             ),
+            Self::WrongWords { got, want } => {
+                write!(
+                    f,
+                    "4-bit weight has {got} words where its shape needs {want}"
+                )
+            }
         }
     }
 }

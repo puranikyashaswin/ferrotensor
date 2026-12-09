@@ -414,6 +414,147 @@ fn q4_weights_take_four_and_a_half_bits_each() {
 
 #[test]
 #[ignore = "needs a GPU; run with --ignored --test-threads=1"]
+fn fast_q4_matvec_matches_the_f64_reference_of_the_decoded_weights() {
+    // Every variant of the fast 4-bit matvec against an f64 product with the
+    // host-decoded weights. The shapes cover one group per column (64, 3), a K
+    // that is not a whole step of the widest variant (1088, 2112), an N that
+    // is not a multiple of the columns of a workgroup, and the model's
+    // projections.
+    let (_lock, g) = gpu();
+    let subgroup_options: &[bool] = if g.engine.q4_fast_subgroups(&g.ctx) {
+        &[false, true]
+    } else {
+        &[false]
+    };
+    let mut worst = 0f64;
+    for (seed, &(k, n)) in [
+        (64, 3),
+        (128, 33),
+        (1088, 37),
+        (2112, 130),
+        (2048, 512),
+        (512, 2048),
+        (8192, 100),
+        (2048, 8192),
+    ]
+    .iter()
+    .enumerate()
+    {
+        let x = rand_vec(k, 800 + seed as u64);
+        let w: Vec<f32> = rand_vec(k * n, 900 + seed as u64)
+            .iter()
+            .map(|v| v * 0.1 + 0.03)
+            .collect();
+        let words = q4::quantize(&w, k, n, Q4Group::DEFAULT).unwrap();
+        let w_dq = q4::dequantize(&words, k, n, Q4Group::DEFAULT);
+        let w_q = UnifiedTensor::from_q4_words(&g.ctx, &words, [k, n], Q4Group::DEFAULT).unwrap();
+        let xt = upload(&x, &[1, k]);
+        let want: Vec<f64> = (0..n)
+            .map(|c| {
+                (0..k)
+                    .map(|i| f64::from(x[i]) * f64::from(w_dq[i * n + c]))
+                    .sum()
+            })
+            .collect();
+        for &subgroup in subgroup_options {
+            for (rows, simdgroups, blocks) in [
+                (4, 2, 1),
+                (4, 2, 2),
+                (8, 2, 1),
+                (2, 4, 1),
+                (1, 1, 1),
+                (4, 4, 4),
+            ] {
+                let config = ferrotensor_backend::Q4FastConfig {
+                    rows,
+                    simdgroups,
+                    blocks,
+                    subgroup,
+                };
+                let y = zeros(&[1, n]);
+                g.engine
+                    .matvec_q4_fast_with(&g.ctx, config, (k as u32, n as u32), [&xt, &w_q, &y]);
+                let got = read(&y);
+                for (c, (&gv, &wv)) in got.iter().zip(&want).enumerate() {
+                    let err = (f64::from(gv) - wv).abs();
+                    worst = worst.max(err);
+                    assert!(
+                        err <= 1e-4 + 1e-4 * wv.abs(),
+                        "{config:?} {k}x{n} column {c}: got {gv}, want {wv}"
+                    );
+                }
+            }
+        }
+    }
+    let _ = writeln!(
+        std::io::stderr(),
+        "fast q4 matvec vs f64 reference of the decoded weights: max |diff| {worst:.3e} (tolerance 1e-4 + 1e-4 |want|)"
+    );
+}
+
+#[test]
+#[ignore = "needs a GPU; run with --ignored --test-threads=1"]
+fn few_row_q4_products_match_the_f64_reference_and_the_one_row_kernel() {
+    // `matmul_q4b` of 2 to 20 rows against the f64 product with the
+    // host-decoded weights, and on an Apple GPU row by row against the
+    // one-row kernel, which adds the same sums in the same order: the two
+    // differ by the rounding of the compiler's fused multiply-adds only.
+    let (_lock, g) = gpu();
+    let apple = g.ctx.adapter.get_info().name.starts_with("Apple");
+    let mut worst = 0f64;
+    for (seed, &(k, n)) in [(64, 3), (1088, 37), (2048, 512), (512, 2048), (2048, 8192)]
+        .iter()
+        .enumerate()
+    {
+        let w: Vec<f32> = rand_vec(k * n, 1900 + seed as u64)
+            .iter()
+            .map(|v| v * 0.1 + 0.03)
+            .collect();
+        let words = q4::quantize(&w, k, n, Q4Group::DEFAULT).unwrap();
+        let w_dq = q4::dequantize(&words, k, n, Q4Group::DEFAULT);
+        let w_q = UnifiedTensor::from_q4_words(&g.ctx, &words, [k, n], Q4Group::DEFAULT).unwrap();
+        for m in [2usize, 3, 4, 5, 8, 9, 16, 17, 20] {
+            let x = rand_vec(m * k, 2000 + (seed * 31 + m) as u64);
+            let xt = upload(&x, &[m, k]);
+            let y = zeros(&[m, n]);
+            g.engine.matmul_q4b(&g.ctx, &xt, &w_q, &y);
+            let got = read(&y);
+            for r in 0..m {
+                let xr = upload(&x[r * k..(r + 1) * k], &[1, k]);
+                let yr = zeros(&[1, n]);
+                g.engine.matmul_q4b(&g.ctx, &xr, &w_q, &yr);
+                let one = read(&yr);
+                for c in 0..n {
+                    let want: f64 = (0..k)
+                        .map(|i| f64::from(x[r * k + i]) * f64::from(w_dq[i * n + c]))
+                        .sum();
+                    let gv = got[r * n + c];
+                    let err = (f64::from(gv) - want).abs();
+                    worst = worst.max(err);
+                    assert!(
+                        err <= 1e-4 + 1e-4 * want.abs(),
+                        "{m}x{k}x{n} row {r} column {c}: got {gv}, want {want}"
+                    );
+                    if apple && k % 64 == 0 {
+                        let diff = (gv - one[c]).abs();
+                        assert!(
+                            diff <= 1e-5 + 1e-5 * one[c].abs(),
+                            "{m}x{k}x{n} row {r} column {c}: {gv} against the one-row kernel's {}",
+                            one[c]
+                        );
+                    }
+                }
+            }
+        }
+    }
+    let _ = writeln!(
+        std::io::stderr(),
+        "few-row q4 products vs f64 reference: max |diff| {worst:.3e}"
+    );
+}
+
+#[test]
+#[ignore = "needs a GPU; run with --ignored --test-threads=1"]
 fn q4_upload_rejects_non_finite_weights() {
     let (_lock, g) = gpu();
     let live = g.ctx.memory().live_bytes();
@@ -3780,9 +3921,18 @@ fn one_row_bt_products_match_f64_through_the_router() {
     // multiple of 8, which the router leaves to the general kernels. The
     // reference is f64 on the f16-rounded table.
     let (_lock, g) = gpu();
-    for (seed, &(k, n)) in [(576usize, 49_152usize), (960, 4_096), (130, 1_000)]
-        .iter()
-        .enumerate()
+    // (8192, 4) and (2048, 32) are the stream gates of a Qwen4
+    // hyper-connection and a narrow projection of a DeltaNet layer, which the
+    // router sends to the `[N, K]` kernel for f16 weights.
+    for (seed, &(k, n)) in [
+        (576usize, 49_152usize),
+        (960, 4_096),
+        (130, 1_000),
+        (8_192, 4),
+        (2_048, 32),
+    ]
+    .iter()
+    .enumerate()
     {
         let seed = seed as u64;
         let table: Vec<f32> = rand_vec(n * k, 13_000 + seed)

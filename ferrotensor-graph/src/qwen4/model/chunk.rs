@@ -1,0 +1,647 @@
+//! Chunked prefill: several prompt tokens go through a layer together. The
+//! dense weights are read once per chunk, and the experts of a layer are run
+//! expert by expert, so that each expert the chunk picks is read once however
+//! many of its tokens pick it.
+
+use super::{
+    attention_block, elapsed_ns, load_expert, row_of, vector, ExpertSlots, Key, Mixer, MoeLayer,
+    Qwen4AttnShape, Qwen4Config, Qwen4Error, Qwen4Model, Qwen4Source, ReadAhead, SlotTable,
+    StepTally, TokenEvent,
+};
+use ferrotensor_backend::{moe_route_skipping, ComputeEngine, UnifiedTensor, WgpuContext};
+use std::collections::HashMap;
+use std::time::Instant;
+
+/// The experts of one token that a wave runs.
+#[derive(Debug, PartialEq, Eq)]
+pub(super) struct WaveCall {
+    /// Row of the token in the chunk.
+    pub(super) token: usize,
+    /// Which of the token's picks these are, in the order of the picks.
+    pub(super) picks: Vec<usize>,
+    /// The slot of each of them.
+    pub(super) slots: Vec<u32>,
+}
+
+/// One pass over the expert slots of a layer: the experts to load into
+/// slots, and the picks that the slots can then serve.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub(super) struct Wave {
+    /// (slot, expert) pairs to read and write before the wave runs.
+    pub(super) loads: Vec<(usize, u32)>,
+    /// The picks of each token that the wave runs, in the order of the tokens.
+    pub(super) calls: Vec<WaveCall>,
+}
+
+impl SlotTable {
+    /// Plans the experts of a chunk in one layer, where `picks[t]` are the
+    /// experts of token `t`. Every expert is in one wave, so it is loaded at
+    /// most once; the first wave runs the picks whose experts are in a slot
+    /// already. An expert that a later token of the chunk picks stays in its
+    /// slot longer, so the pool ends with the experts of the last tokens. The
+    /// table is left as the slots are after the last wave; a pick counts as a
+    /// miss when it is the first of the chunk to need a load, else as a hit.
+    pub(super) fn plan_chunk(&mut self, picks: &[Vec<u32>]) -> Result<Vec<Wave>, Qwen4Error> {
+        let slots = self.expert_of.len();
+        if slots == 0 {
+            return Err(Qwen4Error("a layer has no expert slots".to_string()));
+        }
+        // Each expert of the chunk with its (token, pick) users, in the order
+        // of the first use.
+        let mut order: Vec<u32> = Vec::new();
+        let mut users: HashMap<u32, Vec<(usize, usize)>> = HashMap::new();
+        for (t, token_picks) in picks.iter().enumerate() {
+            for (j, &expert) in token_picks.iter().enumerate() {
+                let list = users.entry(expert).or_default();
+                if list.is_empty() {
+                    order.push(expert);
+                }
+                list.push((t, j));
+            }
+        }
+        let last_use = |expert: u32| users.get(&expert).and_then(|u| u.last()).map(|u| u.0);
+        let mut missing: Vec<u32> = order
+            .iter()
+            .copied()
+            .filter(|e| !self.slot_of.contains_key(e))
+            .collect();
+        // The experts of the last tokens go in last, so they are the ones
+        // the pool still holds for the tokens after the chunk.
+        missing.sort_by_key(|&e| (last_use(e), e));
+        let base = self.tick;
+        // What a slot is worth keeping: an expert of this chunk by its last
+        // use, any other by its age, and an empty slot nothing.
+        let worth = |table: &Self, slot: usize| -> (u8, u64) {
+            match table.expert_of[slot] {
+                None => (0, 0),
+                Some(e) => match last_use(e) {
+                    Some(t) => (2, t as u64),
+                    None => (1, table.used[slot]),
+                },
+            }
+        };
+        let mut waves = Vec::new();
+        let mut next = 0;
+        let mut first = true;
+        while first || next < missing.len() {
+            let mut wave = Wave::default();
+            // In the first wave the experts of the chunk that are in a slot
+            // have not run yet, so their slots stay.
+            let mut victims: Vec<usize> = (0..slots)
+                .filter(|&s| !first || self.expert_of[s].is_none_or(|e| !users.contains_key(&e)))
+                .collect();
+            victims.sort_by_key(|&s| (worth(self, s), s));
+            let mut running: Vec<u32> = if first {
+                order
+                    .iter()
+                    .copied()
+                    .filter(|e| self.slot_of.contains_key(e))
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            for slot in victims {
+                let Some(&expert) = missing.get(next) else {
+                    break;
+                };
+                next += 1;
+                if let Some(old) = self.expert_of[slot] {
+                    self.slot_of.remove(&old);
+                }
+                self.expert_of[slot] = Some(expert);
+                self.slot_of.insert(expert, slot);
+                wave.loads.push((slot, expert));
+                running.push(expert);
+            }
+            let mut calls: HashMap<usize, WaveCall> = HashMap::new();
+            for expert in running {
+                let Some(&slot) = self.slot_of.get(&expert) else {
+                    continue;
+                };
+                for &(t, j) in users.get(&expert).map_or(&[][..], Vec::as_slice) {
+                    let call = calls.entry(t).or_insert_with(|| WaveCall {
+                        token: t,
+                        picks: Vec::new(),
+                        slots: Vec::new(),
+                    });
+                    call.picks.push(j);
+                    call.slots.push(slot as u32);
+                }
+                self.used[slot] = base + 1 + last_use(expert).map_or(0, |t| t as u64);
+            }
+            wave.calls = calls.into_values().collect();
+            wave.calls.sort_by_key(|c| c.token);
+            for call in &mut wave.calls {
+                // The picks of a token in their own order, as one call of
+                // the one-token path has them.
+                let mut pairs: Vec<(usize, u32)> = call
+                    .picks
+                    .iter()
+                    .copied()
+                    .zip(call.slots.iter().copied())
+                    .collect();
+                pairs.sort_unstable();
+                call.picks = pairs.iter().map(|p| p.0).collect();
+                call.slots = pairs.iter().map(|p| p.1).collect();
+            }
+            self.misses += wave.loads.len() as u64;
+            if !wave.loads.is_empty() || !wave.calls.is_empty() {
+                waves.push(wave);
+            }
+            first = false;
+        }
+        let total: usize = picks.iter().map(Vec::len).sum();
+        let loads: usize = waves.iter().map(|w| w.loads.len()).sum();
+        self.hits += (total - loads) as u64;
+        self.tick = base + picks.len() as u64;
+        Ok(waves)
+    }
+}
+
+/// What the chunk code needs of the model to run the experts of one layer.
+struct ChunkMoe<'a> {
+    config: &'a Qwen4Config,
+    source: &'a dyn Qwen4Source,
+    pool: Option<&'a ReadAhead>,
+    layer: usize,
+    route_k: usize,
+    skip_beta: f32,
+}
+
+impl ChunkMoe<'_> {
+    /// Queues the reads of `wave` in the reader pool, when there is one.
+    fn issue(&self, wave: Option<&Wave>) {
+        if let (Some(pool), Some(wave)) = (self.pool, wave) {
+            for &(_, expert) in &wave.loads {
+                pool.issue((self.layer, expert));
+            }
+        }
+    }
+
+    /// Writes the experts of `loads` into their slots, from the reader pool
+    /// or with one read after the other.
+    fn load(
+        &self,
+        ctx: &WgpuContext,
+        slots: &ExpertSlots,
+        loads: &[(usize, u32)],
+        tally: &mut StepTally,
+    ) -> Result<(), Qwen4Error> {
+        if loads.is_empty() {
+            return Ok(());
+        }
+        // The kernels recorded so far read the slots as they are now: they
+        // go to the GPU before a slot gets new bytes.
+        ctx.flush();
+        let Some(pool) = self.pool else {
+            for &(slot, expert) in loads {
+                let cost = load_expert(ctx, self.source, slots, self.layer, slot, expert as usize)?;
+                tally.reads += 1;
+                tally.bytes += cost.bytes;
+                tally.read_ns += cost.ns;
+                tally.read_max_ns = tally
+                    .read_max_ns
+                    .max(u32::try_from(cost.ns).unwrap_or(u32::MAX));
+            }
+            return Ok(());
+        };
+        let mut remaining: Vec<Key> = loads.iter().map(|l| (self.layer, l.1)).collect();
+        while !remaining.is_empty() {
+            let waited = Instant::now();
+            let landed = pool.wait_any(&remaining)?;
+            tally.read_ns += elapsed_ns(waited);
+            remaining.retain(|k| *k != landed.key);
+            let entry = landed.result.map_err(Qwen4Error)?;
+            let slot = loads
+                .iter()
+                .find(|l| l.1 == landed.key.1)
+                .map(|l| l.0)
+                .ok_or_else(|| {
+                    Qwen4Error("an expert landed that no slot was waiting for".to_string())
+                })?;
+            slots
+                .write_slot_bytes(ctx, slot, entry.entry())
+                .map_err(Qwen4Error)?;
+            tally.reads += 1;
+            tally.bytes += entry.entry_bytes() as u64;
+            tally.read_max_ns = tally
+                .read_max_ns
+                .max(u32::try_from(landed.read_ns).unwrap_or(u32::MAX));
+            pool.recycle(entry);
+        }
+        Ok(())
+    }
+
+    /// The expert block of one layer for the rows of `x` (`[rows, hidden]`):
+    /// returns the block output `[rows, hidden]` and the picks of each row.
+    fn forward(
+        &self,
+        ctx: &WgpuContext,
+        engine: &ComputeEngine,
+        moe: &mut MoeLayer,
+        x: &UnifiedTensor,
+        tally: &mut StepTally,
+    ) -> Result<(UnifiedTensor, Vec<Vec<u32>>), Qwen4Error> {
+        let hidden = self.config.hidden;
+        let experts = self.config.experts;
+        let rows = x.shape.iter().product::<usize>() / hidden;
+        let x = x.reshaped(&[rows, hidden]);
+        let logits = engine
+            .moe_router_logits(ctx, &moe.router, &x)
+            .map_err(Qwen4Error)?;
+        let logits =
+            pollster::block_on(logits.to_vec(ctx)).map_err(|e| Qwen4Error(e.to_string()))?;
+        let mut picks = Vec::with_capacity(rows);
+        let mut weights = Vec::with_capacity(rows);
+        for row in logits.chunks_exact(experts).take(rows) {
+            let routing = moe_route_skipping(
+                row,
+                self.route_k,
+                self.config.norm_topk_prob,
+                self.skip_beta,
+            )
+            .map_err(Qwen4Error)?;
+            picks.push(routing.experts);
+            weights.push(routing.weights);
+        }
+        let (hits, misses) = (moe.table.hits, moe.table.misses);
+        let waves = moe.table.plan_chunk(&picks)?;
+        tally.hits += u32::try_from(moe.table.hits - hits).unwrap_or(u32::MAX);
+        tally.misses += u32::try_from(moe.table.misses - misses).unwrap_or(u32::MAX);
+        // The reads of the first wave start before the shared expert is
+        // recorded, so the reader threads work from the first moment.
+        self.issue(waves.first());
+        // The shared expert is added to zeros: `0 + shared` has the bits of
+        // `shared`, which the one-token path writes first.
+        let out = UnifiedTensor::zeros(ctx, &[rows, hidden]);
+        for t in 0..rows {
+            engine
+                .moe_shared_expert(ctx, &moe.shared, &moe.shared_gate, &x, t, &out)
+                .map_err(Qwen4Error)?;
+        }
+        for (w, wave) in waves.iter().enumerate() {
+            // The reads of the next wave land while this one runs. No more
+            // than two waves are read at a time, so the entries that wait
+            // on the host stay within two pools.
+            self.issue(waves.get(w + 1));
+            self.load(ctx, &moe.experts, &wave.loads, tally)?;
+            for call in &wave.calls {
+                let part: Vec<f32> = call.picks.iter().map(|&j| weights[call.token][j]).collect();
+                let part = UnifiedTensor::new(ctx, &part, &[part.len()]);
+                engine
+                    .moe_experts(
+                        ctx,
+                        &moe.experts,
+                        &x,
+                        call.token,
+                        &call.slots,
+                        &part,
+                        &out,
+                        true,
+                    )
+                    .map_err(Qwen4Error)?;
+            }
+        }
+        if let Some(pool) = self.pool {
+            // What a guess of an earlier token read for this layer and the
+            // chunk did not take.
+            pool.discard_layer(self.layer);
+        }
+        Ok((out, picks))
+    }
+}
+
+impl Qwen4Model {
+    /// Runs `tokens` in order, `chunk` of them at a time, and returns the
+    /// logits after the last. The result is that of
+    /// [`prefill`](Self::prefill) up to rounding: the sums of a chunk are
+    /// taken in another order. A `chunk` of 0 or 1 is the loop of steps.
+    ///
+    /// # Errors
+    /// As [`step`](Self::step), when `tokens` is empty, and when the draft
+    /// head is on with a `chunk` above 1: it needs the streams of every
+    /// position.
+    pub fn prefill_chunked(
+        &mut self,
+        ctx: &WgpuContext,
+        engine: &ComputeEngine,
+        tokens: &[u32],
+        chunk: usize,
+    ) -> Result<Vec<f32>, Qwen4Error> {
+        if chunk <= 1 {
+            return self.prefill(ctx, engine, tokens);
+        }
+        if tokens.is_empty() {
+            return Err(Qwen4Error("no tokens to run".to_string()));
+        }
+        let mut logits = Vec::new();
+        let last = tokens.len().div_ceil(chunk) - 1;
+        for (i, part) in tokens.chunks(chunk).enumerate() {
+            logits = self.run_chunk(ctx, engine, part, i == last)?;
+        }
+        Ok(logits)
+    }
+
+    /// Runs `tokens` in order, `chunk` of them at a time, for the state only,
+    /// as a loop of [`advance`](Self::advance) does up to rounding.
+    ///
+    /// # Errors
+    /// As [`prefill_chunked`](Self::prefill_chunked); no tokens are no error.
+    pub fn advance_chunked(
+        &mut self,
+        ctx: &WgpuContext,
+        engine: &ComputeEngine,
+        tokens: &[u32],
+        chunk: usize,
+    ) -> Result<(), Qwen4Error> {
+        if chunk <= 1 {
+            for &token in tokens {
+                self.advance(ctx, engine, token)?;
+            }
+            return Ok(());
+        }
+        for part in tokens.chunks(chunk) {
+            self.run_chunk(ctx, engine, part, false)?;
+        }
+        Ok(())
+    }
+
+    /// One chunk through the layers; without `head` the logits are empty.
+    fn run_chunk(
+        &mut self,
+        ctx: &WgpuContext,
+        engine: &ComputeEngine,
+        tokens: &[u32],
+        head: bool,
+    ) -> Result<Vec<f32>, Qwen4Error> {
+        let Qwen4Config {
+            hidden,
+            hc_streams: streams,
+            vocab,
+            top_k,
+            ..
+        } = self.config;
+        let rows = tokens.len();
+        if self.mtp.is_some() {
+            return Err(Qwen4Error(
+                "the draft head needs the streams of every position: run the prompt token by token"
+                    .to_string(),
+            ));
+        }
+        if let Some(&token) = tokens.iter().find(|&&t| t as usize >= vocab) {
+            return Err(Qwen4Error(format!(
+                "token {token} is outside the vocabulary of {vocab}"
+            )));
+        }
+        if self.pos + rows > self.positions {
+            return Err(Qwen4Error(format!(
+                "the sequence is full at {} tokens: build the model with more positions (--context)",
+                self.positions
+            )));
+        }
+        let total = streams * hidden;
+        let mut embedded = Vec::with_capacity(rows * total);
+        for &token in tokens {
+            let embedding = self
+                .source
+                .rows("model.embed_tokens.weight", token as usize, 1)?;
+            for _ in 0..streams {
+                embedded.extend_from_slice(&embedding);
+            }
+        }
+        let mut x = vector(ctx, &embedded).reshaped(&[rows, total]);
+        let pos = self.pos;
+        let trace = self.trace.clone();
+        let started = trace
+            .as_ref()
+            .map(|_| (Instant::now(), ctx.gpu_wait_time()));
+        let layers = self.layers.len();
+        // The picks of every token, layer by layer, for the trace.
+        let mut routes = vec![
+            0u16;
+            if trace.is_some() {
+                rows * layers * top_k
+            } else {
+                0
+            }
+        ];
+        let mut tally = StepTally::default();
+        let attn_shape = Qwen4AttnShape {
+            heads: self.config.heads,
+            kv_heads: self.config.kv_heads,
+            head_dim: self.config.head_dim,
+            rot_dim: self.config.rot_dim,
+        };
+        for l in 0..layers {
+            let layer = &mut self.layers[l];
+            if let Some(ple) = &mut layer.ple {
+                x = ple.apply(ctx, engine, &x, tokens)?;
+            }
+            let mixed = layer.attn_hc.mix(ctx, engine, &x)?;
+            let block = match &layer.mixer {
+                Mixer::Linear(gdn) => gdn.step(ctx, engine, &mixed.block_input)?,
+                Mixer::Attention(a) => {
+                    let out = attention_block(
+                        ctx,
+                        engine,
+                        a,
+                        &self.config,
+                        attn_shape,
+                        &mixed.block_input,
+                        pos,
+                    )?;
+                    a.o.forward_rows(ctx, engine, &out, rows)
+                }
+            };
+            // The expert block of the last layer feeds only the head, and
+            // the head reads only the last token (a trace wants the picks
+            // of every token).
+            let tail = l + 1 == layers && trace.is_none();
+            if tail && !head {
+                break;
+            }
+            x = layer.attn_hc.combine(ctx, engine, &x, &block, &mixed)?;
+            if tail {
+                x = row_of(ctx, engine, &x, rows - 1, total);
+            }
+            let mixed = layer.mlp_hc.mix(ctx, engine, &x)?;
+            let chunk = ChunkMoe {
+                config: &self.config,
+                source: self.source.as_ref(),
+                pool: self.read_ahead.as_ref(),
+                layer: l,
+                route_k: self.route_k,
+                skip_beta: self.skip_experts,
+            };
+            let (moe_out, picks) =
+                chunk.forward(ctx, engine, &mut layer.moe, &mixed.block_input, &mut tally)?;
+            self.layer_tokens += picks.len() as u64;
+            if trace.is_some() {
+                for (t, token_picks) in picks.iter().enumerate() {
+                    // As in a step: the unused entries of a token that
+                    // skipped experts repeat its last pick.
+                    let mut last = 0;
+                    let at = (t * layers + l) * top_k;
+                    for (i, id) in routes[at..at + top_k].iter_mut().enumerate() {
+                        if let Some(&pick) = token_picks.get(i) {
+                            last = u16::try_from(pick).unwrap_or(u16::MAX);
+                        }
+                        *id = last;
+                    }
+                }
+            }
+            x = layer.mlp_hc.combine(ctx, engine, &x, &moe_out, &mixed)?;
+        }
+        let mut logits = Vec::new();
+        if head {
+            let x = row_of(ctx, engine, &x, rows - 1, total);
+            let last = self.mixer_hc.mix(ctx, engine, &x)?;
+            logits.reserve(vocab);
+            for (proj, _) in &self.head {
+                let part = proj.forward(ctx, engine, &last.block_input);
+                logits.extend(
+                    pollster::block_on(part.to_vec(ctx)).map_err(|e| Qwen4Error(e.to_string()))?,
+                );
+            }
+        } else {
+            // No readback ends this chunk, so its kernels are handed to the
+            // GPU here and run while the host prepares the next one.
+            ctx.flush();
+        }
+        if let (Some(trace), Some((started, gpu_wait))) = (trace, started) {
+            // The clocks and the reads belong to the chunk as a whole: each
+            // token gets an equal share, and the last one the remainder.
+            let n = rows as u64;
+            let wall = elapsed_ns(started);
+            let gpu = u64::try_from(ctx.gpu_wait_time().saturating_sub(gpu_wait).as_nanos())
+                .unwrap_or(u64::MAX);
+            let share = |sum: u64, t: usize| sum / n + if t + 1 == rows { sum % n } else { 0 };
+            let share32 = |sum: u32, t: usize| u32::try_from(share(u64::from(sum), t)).unwrap_or(0);
+            for (t, &token) in tokens.iter().enumerate() {
+                trace.token(&TokenEvent {
+                    pos: u32::try_from(pos + t).unwrap_or(u32::MAX),
+                    token,
+                    hits: share32(tally.hits, t),
+                    misses: share32(tally.misses, t),
+                    prefetch: None,
+                    draft: None,
+                    ssd_reads: share32(tally.reads, t),
+                    ssd_bytes: share(tally.bytes, t),
+                    ssd_max_ns: tally.read_max_ns,
+                    wall_ns: share(wall, t),
+                    ssd_ns: share(tally.read_ns, t),
+                    gpu_wait_ns: share(gpu, t),
+                    experts: &routes[t * layers * top_k..(t + 1) * layers * top_k],
+                });
+            }
+        }
+        self.pos += rows;
+        Ok(logits)
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+
+    /// Runs `waves` on a model of the slots, the way the GPU would: returns
+    /// the (token, pick) pairs served, and checks that a call reads a slot
+    /// that holds the expert of its pick.
+    fn replay(
+        before: &[Option<u32>],
+        waves: &[Wave],
+        picks: &[Vec<u32>],
+    ) -> (Vec<(usize, usize)>, Vec<Option<u32>>) {
+        let mut slots = before.to_vec();
+        let mut served = Vec::new();
+        for wave in waves {
+            for &(slot, expert) in &wave.loads {
+                slots[slot] = Some(expert);
+            }
+            for call in &wave.calls {
+                assert_eq!(call.picks.len(), call.slots.len());
+                assert!(call.picks.windows(2).all(|w| w[0] < w[1]));
+                for (&j, &slot) in call.picks.iter().zip(&call.slots) {
+                    assert_eq!(slots[slot as usize], Some(picks[call.token][j]));
+                    served.push((call.token, j));
+                }
+            }
+        }
+        served.sort_unstable();
+        (served, slots)
+    }
+
+    #[test]
+    fn a_chunk_loads_each_expert_once_and_serves_every_pick() {
+        let mut table = SlotTable::new(3);
+        // Experts 7 and 9 are in slots 0 and 1 from an earlier token.
+        table.place(&[7, 9]).unwrap();
+        let before = table.expert_of.clone();
+        let (hits, misses) = (table.hits, table.misses);
+        let picks = vec![vec![1, 7], vec![2, 1], vec![3, 4], vec![7, 5], vec![5, 2]];
+        let waves = table.plan_chunk(&picks).unwrap();
+
+        // The union is 1, 2, 3, 4, 5, 7: 7 is in a slot, the other five load once each.
+        let mut loaded: Vec<u32> = waves
+            .iter()
+            .flat_map(|w| w.loads.iter().map(|l| l.1))
+            .collect();
+        // By the last token that uses them: 1 (token 1), 3 and 4 (token 2), 2 and 5 (token 4).
+        assert_eq!(loaded, vec![1, 3, 4, 2, 5]);
+        loaded.sort_unstable();
+        assert_eq!(loaded, vec![1, 2, 3, 4, 5]);
+        // The first wave keeps expert 7 and fills the two other slots; then
+        // three slots a wave: 2 loads, then 3, of 5 in all.
+        assert_eq!(
+            waves.iter().map(|w| w.loads.len()).collect::<Vec<_>>(),
+            vec![2, 3]
+        );
+        assert_eq!(waves[0].loads, vec![(2, 1), (1, 3)]);
+
+        let (served, after) = replay(&before, &waves, &picks);
+        let all: Vec<(usize, usize)> = (0..5).flat_map(|t| [(t, 0), (t, 1)]).collect();
+        assert_eq!(served, all);
+        // 10 picks, 5 loads.
+        assert_eq!(table.misses - misses, 5);
+        assert_eq!(table.hits - hits, 5);
+        assert_eq!(table.expert_of, after);
+        for (slot, expert) in after.iter().enumerate() {
+            assert_eq!(table.slot_of.get(&expert.unwrap()), Some(&slot));
+        }
+        assert_eq!(table.slot_of.len(), 3);
+        // The pool ends with the experts of the last tokens: 2 and 5 (token
+        // 4) and one of token 2.
+        let mut end: Vec<u32> = after.iter().map(|e| e.unwrap()).collect();
+        end.sort_unstable();
+        assert_eq!(end, vec![2, 4, 5]);
+    }
+
+    #[test]
+    fn one_token_is_one_call_with_its_picks_in_order() {
+        let mut table = SlotTable::new(4);
+        table.place(&[6]).unwrap();
+        let waves = table.plan_chunk(&[vec![3, 6, 1]]).unwrap();
+        assert_eq!(waves.len(), 1);
+        assert_eq!(waves[0].calls.len(), 1);
+        assert_eq!(waves[0].calls[0].picks, vec![0, 1, 2]);
+        // Expert 6 stays in slot 0; 1 and 3 take the empty slots 1 and 2.
+        assert_eq!(waves[0].loads, vec![(1, 1), (2, 3)]);
+        assert_eq!(waves[0].calls[0].slots, vec![2, 0, 1]);
+    }
+
+    #[test]
+    fn a_chunk_whose_experts_are_all_in_slots_loads_nothing() {
+        let mut table = SlotTable::new(4);
+        table.place(&[1, 2, 3]).unwrap();
+        let (hits, misses) = (table.hits, table.misses);
+        let waves = table.plan_chunk(&[vec![3, 1], vec![2, 3]]).unwrap();
+        assert_eq!(waves.len(), 1);
+        assert!(waves[0].loads.is_empty());
+        assert_eq!((table.hits - hits, table.misses - misses), (4, 0));
+        // Expert 3 was used by the later token, so it is the newest.
+        let slot = |e: u32| table.slot_of[&e];
+        assert!(table.used[slot(3)] > table.used[slot(1)]);
+        assert_eq!(table.used[slot(3)], table.used[slot(2)]);
+    }
+}

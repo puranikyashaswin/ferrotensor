@@ -879,6 +879,75 @@ merged file. A PiSSA adapter, an existing `--out`, a tokenizer that
 code 2. `--json` prints
 `{"out_file", "gguf_tensors", "tail_tensors", "tail_bytes", "file_bytes"}`.
 
+### Qwen4 mixture-of-experts models
+
+For a `qwen4_moe` checkpoint `pack` writes a 4-bit pack for models that are
+larger than the memory of the machine. The file is a FerroPack file with no
+GGUF tensors, so only `ferrotensor_loader::q4pack::Q4Pack` opens it; the
+Llama-style reader says so. Run it with the model directory as for any
+model, and with `--hot-map FILE` to order the experts:
+
+```bash
+ferrotensor pack --model ./Qwen4-35B-A3B --out qwen4-q4.ft.gguf --hot-map hotmap.json
+```
+
+A step-by-step guide for Linux, Windows and macOS, with settings for small
+GPUs and the tested machines, is in [docs/qwen4.md](../docs/qwen4.md).
+
+- Each (layer, expert) is one entry that holds the gate, up and down matrices
+  as 4-bit codes with an f16 scale and minimum per group of 64 values (32 or
+  16 when 64 does not divide the widths; f16 when none does). The matrices
+  start on multiples of 256 bytes and the entry starts on a 16 KiB boundary,
+  so one `pread` brings an expert in. The checkpoint can hold the experts as
+  one fused tensor per layer or as one tensor per expert; both give the same
+  entries.
+- The names follow the real `Qwen/Qwen4-35B-A3B` checkpoint (revision
+  849378c8): the text model is stored under `model.language_model.`, the
+  language-model head is at the top and the draft head for multi-token
+  prediction is `mtp.*`. The pack keeps the text-only names
+  (`model.language_model.X` becomes `model.X`; `lm_head.weight` and `mtp.*`
+  keep their names) and each entry records the checkpoint name. The
+  vision tower (`model.visual.*`) is left out, because the runtime is text
+  only; the pack JSON lists what was left out and why under `skipped`. The
+  `mtp.*` tensors are packed, the fused experts of the draft head as 4-bit
+  matrices, and the runtime does not read them. A checkpoint with
+  `model.layers.N` names packs the same way.
+- The tokenizer: the repository keeps its standard fast tokenizer in
+  `tokenizer-compat/`, and the writer stores `tokenizer-compat/tokenizer.json`
+  (and the config and chat template of that folder when the top level has
+  none) in the pack tail. A pack made before that holds no `tokenizer.json`;
+  `generate` then reads `tokenizer.json` (and `tokenizer_config.json`) from the
+  folder next to the pack named after it plus `.tokenizer`, for example
+  `qwen4-q4.ft.gguf.tokenizer/`, and says where to look when that is empty.
+- `generate --hyper-q4` quantizes the low-rank matrices of the hyper-connections
+  (f16 in the pack) to 4 bits when it loads them, which takes about 490 MiB
+  off the GPU memory of the 35B model (655 to 190 MiB on an M2 Air run). The
+  logits move: on one 16-token greedy prompt the text matched the f16 run for
+  3 tokens and then differed. Without the flag they stay f16.
+- `--hot-map` is a JSON file `{"layers": [[expert ids, hottest first], ...]}`
+  with one list per layer. The experts of a layer are written in that order,
+  so the hot ones sit together. A short list is completed with the other ids
+  in ascending order; a repeated or out-of-range id is refused.
+- The dense weights, the embedding, the language-model head and the n-gram
+  table are 4-bit too, in rows that are read one at a time. The router, the
+  shared-expert gate, the hyper-connection weights, `in_proj_a`, `in_proj_b`
+  and the indexer stay f16 because they are small and decide the routing.
+  Norms and other 1-D or 3-D tensors are f32; integer tensors are kept as
+  they are.
+- The writer reads the safetensors files by memory map and converts a matrix
+  in chunks of 16 million values, so its memory is that of the biggest layer
+  of fused experts plus 64 MiB, not that of the model.
+- `--lora` is refused. `--json` prints `{"out_file", "layers", "experts",
+  "expert_bytes", "expert_layout", "tensors", "skipped" (tensors left out),
+  "mtp_tensors", "hot_ordered", "file_bytes"}`.
+
+`ferrotensor_loader::expert_store::ExpertStore` serves the experts of a pack
+to the GPU from a fixed pool of slots per layer, with the first experts of
+each layer's order pinned, and `ferrotensor_loader::admission` sizes that
+pool from the free memory, the memory pressure and the swap, refuses a
+machine that cannot hold the smallest pool, and tells the run when to shrink
+it.
+
 ### Run a model from the file
 
 `--model` of `plan`, `finetune`, `train`, `eval`, `generate`, `chat`, `serve`,

@@ -25,8 +25,12 @@ use std::io::Write;
 use std::path::Path;
 
 mod pack;
+mod qwen4;
 pub use pack::{
     pack, read_pack_index, IndexEntry, PackError, PackIndex, PackReport, PACK_ALIGNMENT,
+};
+pub use qwen4::{
+    is_qwen4_model, pack_qwen4, pack_qwen4_q8_sidecar, Q8SidecarReport, Qwen4PackReport,
 };
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;

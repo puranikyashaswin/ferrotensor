@@ -21,14 +21,19 @@ mod embedding_half;
 mod flash_coop;
 mod fused_decode;
 mod kv_half;
+mod linear_attn;
 mod lora_group;
 mod matmul;
 mod matmul_fused;
+mod matvec_q4_fast;
 mod misc;
+mod moe;
 mod multirow;
 mod norm;
 mod q8;
 mod quant;
+mod qwen4_attention;
+mod qwen4_index;
 mod skinny;
 mod small_m;
 mod training;
@@ -39,10 +44,21 @@ pub use coop::{AutotuneReport, CoopConfig, CoopTile, AUTOTUNE_ENV, MIN_ROWS as C
 pub use elementwise::ExpGateError;
 pub use flash_coop::FLASH_COOP_ENV;
 pub use fused_decode::QkvSplit;
+pub use linear_attn::{DeltaDims, GateAct, LinearAttnError};
 pub use lora_group::{LoraGrad, LoraMirror, LoraProj, LORA_GROUP_MAX, LORA_GROUP_MAX_RANK};
 pub use matmul::{Epilogue, MatmulPath};
 pub use matmul_fused::{FusedA, FusedOut, FusedSpec};
+#[doc(hidden)]
+pub use matvec_q4_fast::Q4FastConfig;
+pub use moe::{
+    moe_route, moe_route_skipping, ExpertEncoding, ExpertSlots, ExpertStore, MoeBlock, MoeRouting,
+    PlacedExperts, ResolveSlots,
+};
 pub use norm::LayerNormError;
+pub use qwen4_attention::{
+    qwen4_rope_table, Qwen4AttnArgs, Qwen4AttnPath, Qwen4AttnShape, QWEN4_MAX_HEAD_DIM,
+};
+pub use qwen4_index::{qwen4_index_rope, Qwen4IndexArgs, Qwen4IndexShape};
 pub use skinny::SkinnyTile;
 pub use small_m::{SmallMLaunch, SmallMTile};
 pub use training::{AdamParams, FlatLayout, FLAT_MAX_ELEMS, MASKED_CE_SKIP, SUM_SQUARES_CHUNK};
@@ -464,6 +480,8 @@ pub struct ComputeEngine {
     small_m_skips: bool,
     /// The decode matvec kernels, compiled the first time a variant runs.
     decode_matvec: decode_matvec::DecodeMatvec,
+    /// The 4-bit matvec kernels for groups of 64, compiled the first time a variant runs.
+    q4_fast: matvec_q4_fast::Q4Fast,
     /// The wide decode matvec kernels, compiled the first time a variant runs;
     /// `None` inside is a variant this device refused.
     decode_wide: decode_matvec_wide::DecodeWide,
@@ -493,12 +511,24 @@ pub struct ComputeEngine {
     /// The lookup kernel for an f16 embedding table, compiled the first time
     /// one is needed; `None` inside when the device refused it.
     embedding_half: std::sync::OnceLock<Option<embedding_half::EmbeddingHalfKernel>>,
+    /// The Gated DeltaNet, hyper-connection and n-gram kernels, compiled the
+    /// first time one is needed; the error is why the device refused them.
+    linear_attn: std::sync::OnceLock<Result<linear_attn::LinearAttnKernels, String>>,
     /// The 8-bit weight kernels, compiled the first time a product runs.
     q8: q8::Q8Kernels,
     /// The kernels that split the output of the fused decode projections,
     /// compiled the first time one is needed; `None` inside when the device
     /// refused them.
     fused_decode: std::sync::OnceLock<Option<fused_decode::FusedDecodeKernels>>,
+    /// The Qwen4 full-attention kernels, compiled the first time a layer runs;
+    /// `None` inside when the device refused them.
+    qwen4_attn: qwen4_attention::Qwen4AttnCell,
+    /// The Qwen4 indexer kernels, compiled the first time a layer selects;
+    /// `None` inside when the device refused them.
+    qwen4_idx: qwen4_index::Qwen4IndexCell,
+    /// The MoE expert kernels, compiled the first time a block runs; `None`
+    /// inside when the device refused them.
+    moe: moe::MoeCell,
     /// Cooperative-matrix matmul kernels, when the device has them.
     coop: Option<coop::Coop>,
     /// Skinny matmul kernels, compiled the first time a tile and layout run.
@@ -638,6 +668,7 @@ impl ComputeEngine {
             // 6 ms a call (3 December 2026).
             small_m_skips: ctx.adapter.get_info().backend == wgpu::Backend::Metal,
             decode_matvec: decode_matvec::DecodeMatvec::new(ctx),
+            q4_fast: matvec_q4_fast::Q4Fast::new(),
             decode_wide: decode_matvec_wide::DecodeWide::default(),
             decode_mode: decode_matvec_wide::DecodeMode::from_env(),
             decode_metal: ctx.adapter.get_info().backend == wgpu::Backend::Metal,
@@ -648,8 +679,12 @@ impl ComputeEngine {
             decode_split_half: std::sync::OnceLock::new(),
             kv_half: std::sync::OnceLock::new(),
             embedding_half: std::sync::OnceLock::new(),
+            linear_attn: std::sync::OnceLock::new(),
             q8: q8::Q8Kernels::new(),
             fused_decode: std::sync::OnceLock::new(),
+            qwen4_attn: std::sync::OnceLock::new(),
+            qwen4_idx: std::sync::OnceLock::new(),
+            moe: std::sync::OnceLock::new(),
             coop: coop::Coop::new(
                 ctx,
                 small_m::split_target(ctx.adapter.get_info().device_type),

@@ -22,6 +22,9 @@ pub(crate) enum Speculate {
     /// Prompt lookup: find the last 3, 2 or 1 tokens earlier in the prompt
     /// and the reply so far, and propose the tokens that followed them.
     Ngram,
+    /// The multi-token-prediction head of a qwen4_moe pack guesses the token
+    /// after the next one.
+    Mtp,
 }
 
 /// Speculative decoding flags shared by `generate` and `chat`.
@@ -43,8 +46,18 @@ impl SpeculateArgs {
     pub(crate) fn max_draft(&self) -> usize {
         match self.speculate {
             Some(Speculate::Ngram) => self.draft_tokens,
-            None => 0,
+            Some(Speculate::Mtp) | None => 0,
         }
+    }
+
+    /// Whether any `--speculate` drafter is set.
+    pub(crate) fn is_set(&self) -> bool {
+        self.speculate.is_some()
+    }
+
+    /// Whether `--speculate mtp` is set.
+    pub(crate) fn mtp(&self) -> bool {
+        self.speculate == Some(Speculate::Mtp)
     }
 
     /// Says on stderr when `--speculate` is set and the run cannot use it.
@@ -52,7 +65,11 @@ impl SpeculateArgs {
         if self.speculate.is_none() {
             return;
         }
-        if !greedy {
+        if self.mtp() {
+            eprintln!(
+                "--speculate mtp needs a qwen4_moe pack with `generate --raw`; decoding without it"
+            );
+        } else if !greedy {
             eprintln!("--speculate needs greedy decoding (--temperature 0); decoding without it");
         } else if !cache {
             eprintln!("--speculate needs the KV cache; decoding without it");

@@ -17,7 +17,14 @@ use std::path::{Component, Path};
 use std::sync::{Arc, Mutex, PoisonError};
 use thiserror::Error;
 
+pub mod admission;
+pub mod expert_store;
+pub mod nocache;
 pub mod pack;
+pub mod q4pack;
+pub mod q8side;
+pub mod qwen4_config;
+pub mod qwen4_names;
 mod release;
 pub mod tokenizer;
 pub use tokenizer::{argmax, Sampler, Tokenizer};
@@ -734,6 +741,75 @@ impl WeightsContext {
         } else {
             Err(LoaderError::MissingWeight(name.to_string()))
         }
+    }
+
+    /// Reads `count` elements of an F32, F16 or BF16 tensor, starting at the
+    /// element `first` of its row-major order, as `f32`. A large tensor, such
+    /// as the fused experts of a layer, is read in part and not whole.
+    ///
+    /// # Errors
+    ///
+    /// If the tensor is missing, has another dtype, or has fewer elements.
+    pub fn read_f32_range(
+        &self,
+        name: &str,
+        first: usize,
+        count: usize,
+    ) -> Result<Vec<f32>, LoaderError> {
+        let meta = self.get_tensor_metadata(name)?;
+        let width = match meta.dtype {
+            safetensors::Dtype::F32 => 4,
+            safetensors::Dtype::F16 | safetensors::Dtype::BF16 => 2,
+            other => {
+                return Err(LoaderError::UnsupportedDtype {
+                    name: name.to_string(),
+                    dtype: format!("{other:?}"),
+                })
+            }
+        };
+        let total: usize = meta.shape.iter().product();
+        let end = first.checked_add(count).filter(|end| *end <= total);
+        let Some(end) = end else {
+            return Err(LoaderError::InvalidTensorLength {
+                name: name.to_string(),
+                expected: first.saturating_add(count).saturating_mul(width),
+                actual: total * width,
+            });
+        };
+        let mut out = Vec::new();
+        self.read_bytes(name, |bytes, _| {
+            let Some(part) = bytes.get(first * width..end * width) else {
+                return;
+            };
+            out = match meta.dtype {
+                safetensors::Dtype::F32 => part
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .map(|b| f32::from_le_bytes(*b))
+                    .collect(),
+                safetensors::Dtype::F16 => part
+                    .as_chunks::<2>()
+                    .0
+                    .iter()
+                    .map(|b| half::f16::from_bits(u16::from_le_bytes(*b)).to_f32())
+                    .collect(),
+                _ => part
+                    .as_chunks::<2>()
+                    .0
+                    .iter()
+                    .map(|b| f32::from_bits(u32::from(u16::from_le_bytes(*b)) << 16))
+                    .collect(),
+            };
+        })?;
+        if out.len() != count {
+            return Err(LoaderError::InvalidTensorLength {
+                name: name.to_string(),
+                expected: count * width,
+                actual: out.len() * width,
+            });
+        }
+        Ok(out)
     }
 
     /// Reads an F32, F16 or BF16 tensor as `f32` values plus its shape.

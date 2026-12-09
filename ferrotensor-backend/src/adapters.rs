@@ -227,7 +227,11 @@ pub fn optional_features(adapter: &wgpu::Adapter) -> wgpu::Features {
     // pipeline, and the decode matvec sizes its workgroup memory by the
     // subgroup size, so they are asked for only when there is one size.
     let info = adapter.get_info();
-    if info.subgroup_min_size == info.subgroup_max_size {
+    // wgpu-hal reports Metal subgroups of 4 to 64, but an Apple GPU's
+    // simdgroups are 32 wide; the 4-bit matvec reduces with them there.
+    if info.subgroup_min_size == info.subgroup_max_size
+        || (info.backend == wgpu::Backend::Metal && info.name.starts_with("Apple"))
+    {
         wanted |= wgpu::Features::SUBGROUP;
     }
     if coop_requested(adapter) {

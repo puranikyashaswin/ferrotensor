@@ -2,9 +2,9 @@
 //! user message per line of stdin.
 
 use crate::{
-    build_with_adapter, fuse_for_decode, generate_tokens, load_base, stream_text, unmet,
-    DecodeCache, GenerateSummary, KvCacheArgs, ModelArgs, Prompt, Result, SamplingArgs,
-    SpeculateArgs,
+    build_with_adapter, fuse_for_decode, generate_tokens, load_base, qwen4_run, stream_text, unmet,
+    DecodeCache, GenerateSummary, KvCacheArgs, ModelArgs, Prompt, ReadAheadArg, Result,
+    SamplingArgs, SpeculateArgs,
 };
 use clap::Args;
 use ferrotensor_backend::KernelTiming;
@@ -16,19 +16,21 @@ use std::path::PathBuf;
 #[derive(Args, Debug)]
 pub struct ChatArgs {
     #[command(flatten)]
-    model: ModelArgs,
+    pub(crate) model: ModelArgs,
     #[command(flatten)]
     kv_cache: KvCacheArgs,
     /// LoRA adapter to apply: a Ferrotensor file or a PEFT adapter directory.
     #[arg(long, value_name = "FILE")]
-    lora: Option<PathBuf>,
+    pub(crate) lora: Option<PathBuf>,
     /// Optional system message; it is kept when old turns are dropped.
     #[arg(long)]
-    system: Option<String>,
+    pub(crate) system: Option<String>,
     #[command(flatten)]
-    sampling: SamplingArgs,
+    pub(crate) sampling: SamplingArgs,
     #[command(flatten)]
-    speculate: SpeculateArgs,
+    pub(crate) speculate: SpeculateArgs,
+    #[command(flatten)]
+    pub(crate) qwen4: qwen4_run::Qwen4RunArgs,
     /// Stream each reply to stderr and print one JSON object per reply to
     /// stdout.
     #[arg(long)]
@@ -36,11 +38,17 @@ pub struct ChatArgs {
     /// Run the whole conversation through the model every turn, with a new
     /// KV cache; tests compare it with the kept cache.
     #[arg(long, hide = true)]
-    rerun_conversation: bool,
+    pub(crate) rerun_conversation: bool,
 }
 
 /// Runs the conversation until end of input, `/exit` or `/quit`.
 pub async fn run(args: ChatArgs) -> Result<()> {
+    if let Some(input) = qwen4_run::detect(&args.model.model) {
+        return qwen4_run::chat(args, input).await;
+    }
+    if args.qwen4.read_ahead != ReadAheadArg::Off {
+        return Err(unmet("--read-ahead is for qwen4_moe models only"));
+    }
     let base = load_base(&args.model, KernelTiming::Off).await?;
     let tokenizer = &base.tokenizer;
     if !["<|im_start|>", "<|im_end|>"]

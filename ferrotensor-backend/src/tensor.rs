@@ -279,6 +279,38 @@ impl UnifiedTensor {
         }
     }
 
+    /// An uninitialised tensor of `dtype` in a buffer of its own, outside the
+    /// buffer pool: dropping the tensor frees the memory once the GPU has run
+    /// the work recorded before the drop.
+    pub fn empty_unpooled(context: &WgpuContext, shape: &[usize], dtype: DType) -> Self {
+        assert!(
+            dtype != DType::Q4 && dtype != DType::Q8,
+            "empty_unpooled: Q4 and Q8 tensors are built with from_f32_as_q4 and from_f32_as_q8"
+        );
+        let size_in_bytes = (shape.iter().product::<usize>() * dtype.size_bytes()) as u64;
+        let buffer = context.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("Unpooled Tensor"),
+            size: crate::memory::wgpu_buffer_size(size_in_bytes),
+            usage: wgpu::BufferUsages::STORAGE
+                | wgpu::BufferUsages::COPY_DST
+                | wgpu::BufferUsages::COPY_SRC,
+            mapped_at_creation: false,
+        });
+        Self {
+            data: Arc::new(TensorData::new(
+                context,
+                Arc::new(buffer),
+                size_in_bytes,
+                None,
+                shape,
+                dtype,
+            )),
+            shape: shape.to_vec(),
+            dtype,
+            q4_group: None,
+        }
+    }
+
     /// A zero-filled `f32` tensor.
     pub fn zeros(context: &WgpuContext, shape: &[usize]) -> Self {
         let size = shape.iter().product::<usize>();
@@ -434,6 +466,35 @@ impl UnifiedTensor {
         })
     }
 
+    /// Uploads `words` that already hold a `[k, n]` weight in the 4-bit
+    /// format of [`crate::q4`] (as [`crate::q4::quantize`] returns them) as
+    /// a [`DType::Q4`] tensor of logical shape `[k, n]`.
+    ///
+    /// # Errors
+    ///
+    /// [`Q4Error::WrongWords`] when `words` is not [`crate::q4::packed_words`]
+    /// long; nothing is uploaded then.
+    pub fn from_q4_words(
+        context: &WgpuContext,
+        words: &[u32],
+        shape: [usize; 2],
+        group: Q4Group,
+    ) -> Result<Self, Q4Error> {
+        let want = crate::q4::packed_words(shape[0], shape[1], group);
+        if words.len() != want {
+            return Err(Q4Error::WrongWords {
+                got: words.len(),
+                want,
+            });
+        }
+        let tensor =
+            Self::from_bytes_with_dtype(context, bytemuck::cast_slice(words), &shape, DType::Q4);
+        Ok(Self {
+            q4_group: Some(group),
+            ..tensor
+        })
+    }
+
     /// Weights per scale of a [`DType::Q4`] tensor; `None` for other types.
     pub fn q4_group(&self) -> Option<Q4Group> {
         self.q4_group
@@ -493,6 +554,34 @@ impl UnifiedTensor {
             q4_group: Some(group),
             ..tensor
         })
+    }
+
+    /// Uploads `words`, the packed words of a weight in the 8-bit format of
+    /// [`crate::q8`] (as [`crate::q8::quantize`] returns them), as a
+    /// [`DType::Q8`] tensor of logical shape `[k, n]`.
+    ///
+    /// # Errors
+    ///
+    /// [`Q8Error::WrongWords`] when `words` is not [`crate::q8::packed_words`]
+    /// long; nothing is uploaded then.
+    pub fn from_q8_words(
+        context: &WgpuContext,
+        words: &[u32],
+        shape: [usize; 2],
+    ) -> Result<Self, Q8Error> {
+        let want = crate::q8::packed_words(shape[0], shape[1]);
+        if words.len() != want {
+            return Err(Q8Error::WrongWords {
+                got: words.len(),
+                want,
+            });
+        }
+        Ok(Self::from_bytes_with_dtype(
+            context,
+            bytemuck::cast_slice(words),
+            &shape,
+            DType::Q8,
+        ))
     }
 
     /// Quantises the PyTorch `[out, in]` weight `data`, row-major as `rows`

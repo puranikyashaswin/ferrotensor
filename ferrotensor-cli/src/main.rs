@@ -34,6 +34,7 @@ mod plan;
 mod pretrain;
 mod profile_report;
 mod q4_report;
+mod qwen4_run;
 mod serve;
 mod speculate;
 
@@ -263,6 +264,14 @@ enum Command {
     /// Print how to run the kernel benchmarks.
     #[command(long_flag = "benchmark")]
     Benchmark,
+}
+
+/// The values of `generate --read-ahead`.
+#[derive(Copy, Clone, Debug, PartialEq, Eq, ValueEnum)]
+enum ReadAheadArg {
+    Off,
+    Layer,
+    Predict,
 }
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq, ValueEnum)]
@@ -691,11 +700,27 @@ struct GenerateArgs {
     /// Recompute the whole sequence every token instead of using the KV cache.
     #[arg(long)]
     no_kv_cache: bool,
+    #[command(flatten)]
+    qwen4: qwen4_run::Qwen4RunArgs,
     /// Print the GPU work of the prefill and of a mean decode step, with the
     /// GPU time of each kernel when the adapter has timestamp queries; with
     /// --json also under `profile`.
     #[arg(long)]
     profile: bool,
+    /// Qwen4 mixture-of-experts models only: write the runtime trace to FILE
+    /// (binary records, see ferrotensor-graph's qwen4 trace module) and add
+    /// the per-layer taps: GPU time of each layer from timestamp queries
+    /// and a checksum of its hidden state. The taps wait for the GPU after
+    /// every layer, so a run with --trace gives no speed numbers.
+    #[arg(long, value_name = "FILE")]
+    trace: Option<PathBuf>,
+    /// Qwen4 mixture-of-experts models only: write the hidden states (the
+    /// four streams) after every layer for every prompt token to DIR, as
+    /// `layer_NN.f32` files of little-endian f32 laid out `[token][stream][hidden]`,
+    /// with `manifest.json` and `logits_last.f32`, to compare with
+    /// transformers. Use --f32-weights for a close comparison.
+    #[arg(long, value_name = "DIR")]
+    dump_layers: Option<PathBuf>,
     /// Stream the text to stderr and print one JSON object with it to stdout.
     #[arg(long)]
     json: bool,
@@ -1737,6 +1762,17 @@ struct EvalSummary {
 // generate
 
 async fn generate(args: GenerateArgs) -> Result<()> {
+    if let Some(input) = qwen4_run::detect(&args.model.model) {
+        return qwen4_run::generate(args, input).await;
+    }
+    if args.qwen4.read_ahead != ReadAheadArg::Off {
+        return Err(unmet("--read-ahead is for qwen4_moe models only"));
+    }
+    if args.trace.is_some() || args.dump_layers.is_some() {
+        return Err(unmet(
+            "--trace and --dump-layers are for qwen4_moe models only",
+        ));
+    }
     let base = load_base(&args.model, profile_report::kernel_timing(args.profile)).await?;
     let mut model = build_with_adapter(&base, args.lora.as_deref())?;
     if !args.no_kv_cache {

@@ -3,8 +3,9 @@
 //! [`read_pack_index`] checks the bytes of a file and returns its index.
 //! [`PackFile`] maps a file, checks that its entries agree with each other
 //! and gives out the tensors and blobs of the tail. The writer is
-//! `ferrotensor_trainer::gguf::pack`; the layout is described in
-//! `notes/format-2026-12-04` of the repository.
+//! `ferrotensor_trainer::gguf::pack`. The tail starts with a 64-byte header
+//! (magic `FTPK`) that the JSON index follows, and every blob of the tail
+//! starts on a 16 KiB boundary.
 
 use crate::{Lfm2Config, LoaderError, ModelLoader};
 use memmap2::Mmap;
@@ -32,7 +33,9 @@ pub const HASH_ALG_NONE: u32 = 0;
 pub const MAX_INDEX_BYTES: u64 = 16 * 1024 * 1024;
 /// A reader refuses an index with more entries than this.
 pub const MAX_ENTRIES: usize = 100_000;
-/// Layout codes of the entries a reader of version 1 understands.
+/// Layout codes of the entries a reader of version 1 understands (the q4 and
+/// expert layouts of a Qwen4 pack are in [`crate::q4pack`], the 8-bit layout
+/// of its sidecar in [`crate::q8side`]).
 pub const KNOWN_LAYOUTS: [&str; 5] = ["f32", "f16_nk", "f16_nk+rows_llama_pairs", "f16_kn", "raw"];
 
 /// One tensor or blob of a FerroPack file, as the index lists it.
@@ -78,7 +81,7 @@ pub struct IndexFile {
 
 /// A file [`read_pack_index`] refused.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct PackError(String);
+pub struct PackError(pub(crate) String);
 
 impl std::fmt::Display for PackError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -366,7 +369,9 @@ pub fn read_pack_index(bytes: &[u8]) -> std::result::Result<PackIndex, PackError
     let mut entries = Vec::with_capacity(parsed.entries.len());
     let mut skipped = 0;
     for entry in parsed.entries {
-        let known = KNOWN_LAYOUTS.contains(&entry.layout.as_str())
+        let known = (KNOWN_LAYOUTS.contains(&entry.layout.as_str())
+            || crate::q4pack::is_q4_pack_layout(&entry.layout)
+            || entry.layout == crate::q8side::LAYOUT)
             && matches!(entry.store.as_str(), "gguf" | "tail");
         if !known {
             if entry.required {
@@ -827,6 +832,12 @@ fn classify(entries: &[IndexEntry]) -> Result<Classified, PackError> {
                 if blobs.insert(entry.name.clone(), span).is_some() {
                     return refuse(format!("the index holds the blob {} twice", entry.name));
                 }
+            }
+            _ if crate::q4pack::is_q4_pack_layout(&entry.layout) => {
+                return refuse(format!(
+                    "index entry {} has the layout {}: this is a Qwen4 pack, which q4pack::Q4Pack opens",
+                    entry.name, entry.layout
+                ));
             }
             _ if !entry.required => {}
             (role, store) => {
