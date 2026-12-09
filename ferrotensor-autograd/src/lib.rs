@@ -498,7 +498,7 @@ impl AutogradNode for MatMulHalfNode {
         };
         let grad_w = if self.w.requires_grad {
             let g = UnifiedTensor::empty(&self.w.ctx, &self.w.data.shape);
-            engine.matmul_at(&self.x.ctx, &self.x.data, grad, &g);
+            engine.matmul_at_mixed_into(&self.x.ctx, &self.x.data, grad, &g, Epilogue::STORE);
             g
         } else {
             UnifiedTensor::empty(&self.w.ctx, &[1])
@@ -516,7 +516,7 @@ impl AutogradNode for MatMulHalfNode {
         }
         if self.w.requires_grad {
             self.w.accumulate_grad_with(engine, |out, ep| {
-                engine.matmul_at_into(ctx, &self.x.data, grad, out, ep);
+                engine.matmul_at_mixed_into(ctx, &self.x.data, grad, out, ep);
             });
         }
         true

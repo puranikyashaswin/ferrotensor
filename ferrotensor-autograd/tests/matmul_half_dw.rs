@@ -1,0 +1,126 @@
+//! The weight gradient of `Tensor::matmul_half` (f16-mixed training) on the
+//! cooperative kernel, and the f32 layer that keeps the f32 kernel.
+//!
+//! These need a real GPU, so they are `#[ignore]`d by default. Run them with:
+//!
+//! ```text
+//! cargo test -p ferrotensor-autograd --test matmul_half_dw -- --ignored --test-threads=1
+//! ```
+
+#![allow(clippy::expect_used, clippy::panic, clippy::arc_with_non_send_sync)]
+
+use std::sync::{Arc, OnceLock};
+
+use ferrotensor_autograd::Tensor;
+use ferrotensor_backend::{ComputeEngine, UnifiedTensor, WgpuContext};
+
+/// One device for every run: creating several is unreliable on some drivers.
+fn gpu() -> &'static (Arc<WgpuContext>, ComputeEngine) {
+    static GPU: OnceLock<(Arc<WgpuContext>, ComputeEngine)> = OnceLock::new();
+    GPU.get_or_init(|| {
+        let ctx = Arc::new(pollster::block_on(WgpuContext::new()));
+        let engine = ComputeEngine::new(&ctx);
+        (ctx, engine)
+    })
+}
+
+/// `n` values `k / 8` with `k` in `-16..16`: exact in f16.
+fn exact_values(n: usize, seed: usize) -> Vec<f32> {
+    (0..n)
+        .map(|i| ((i * 7 + seed * 5) % 32) as f32 / 8.0 - 2.0)
+        .collect()
+}
+
+fn to_host(t: &UnifiedTensor) -> Vec<f32> {
+    let (ctx, _) = gpu();
+    pollster::block_on(t.to_vec(ctx)).expect("GPU readback")
+}
+
+/// Runs `y = x @ w` (f16 copy of `w` when `half`) and backward from `seed`;
+/// returns `(dx, dw)` on the host.
+fn run((m, k, n): (usize, usize, usize), half: bool, seed: &[f32]) -> (Vec<f32>, Vec<f32>) {
+    let (ctx, engine) = gpu();
+    let x = Tensor::new(
+        ctx.clone(),
+        UnifiedTensor::new(ctx, &exact_values(m * k, 1), &[m, k]),
+    );
+    let w_host = exact_values(k * n, 2);
+    let w = Tensor::new(ctx.clone(), UnifiedTensor::new(ctx, &w_host, &[k, n]));
+    let y = if half {
+        let copy = UnifiedTensor::from_f32_as_f16(ctx, &w_host, &[k, n]);
+        Tensor::matmul_half(&x, &w, &copy, engine)
+    } else {
+        Tensor::matmul(&x, &w, engine)
+    };
+    y.accumulate_grad(engine, &UnifiedTensor::new(ctx, seed, &[m, n]));
+    y.backward(engine);
+    let dx = to_host(x.grad.borrow().as_ref().expect("input gradient"));
+    let dw = to_host(w.grad.borrow().as_ref().expect("weight gradient"));
+    (dx, dw)
+}
+
+/// With a dY above 65504 the f16 copy of dY clamps, so the weight gradient
+/// stays finite, and the input gradient (which reads dY through the
+/// overflow-checked loader) is NaN. That non-finite gradient is what makes
+/// the loss scaler skip the step.
+#[test]
+#[ignore = "needs a GPU; run with --ignored --test-threads=1"]
+fn half_matmul_overflow_in_dy_gives_a_non_finite_input_gradient() {
+    let (_, engine) = gpu();
+    if !engine.coop_matmul_active() {
+        eprintln!("skipped: the cooperative kernel is off here");
+        return;
+    }
+    let (m, k, n) = (64, 64, 128);
+    let mut seed = exact_values(m * n, 3);
+    let (dx, _) = run((m, k, n), true, &seed);
+    assert!(dx.iter().all(|v| v.is_finite()), "in-range dY gave NaN");
+    seed[9 * n + 4] = 70_000.0;
+    let (dx, _) = run((m, k, n), true, &seed);
+    assert!(
+        dx.iter().any(|v| !v.is_finite()),
+        "an f16 overflow in dY left the input gradient finite"
+    );
+}
+
+/// On values exact in f16 the f16-mixed weight gradient is the f64 product.
+#[test]
+#[ignore = "needs a GPU; run with --ignored --test-threads=1"]
+fn half_matmul_weight_gradient_matches_f64() {
+    let (m, k, n) = (96, 64, 128);
+    let seed = exact_values(m * n, 3);
+    let (_, dw) = run((m, k, n), true, &seed);
+    let x = exact_values(m * k, 1);
+    for p in 0..k {
+        for j in 0..n {
+            let want: f64 = (0..m)
+                .map(|i| f64::from(x[i * k + p]) * f64::from(seed[i * n + j]))
+                .sum();
+            let got = f64::from(dw[p * n + j]);
+            assert!(
+                (got - want).abs() <= 1e-6 * want.abs().max(1.0),
+                "dW[{p}, {j}]: {got} vs {want}"
+            );
+        }
+    }
+}
+
+/// An f32 layer calls `matmul_at`: its weight gradient is the bits of that
+/// kernel, whatever the cooperative kernel does for the f16-mixed layer.
+#[test]
+#[ignore = "needs a GPU; run with --ignored --test-threads=1"]
+fn f32_matmul_weight_gradient_is_the_bits_of_matmul_at() {
+    let (ctx, engine) = gpu();
+    let (m, k, n) = (96, 64, 128);
+    let seed = exact_values(m * n, 3);
+    let (_, dw) = run((m, k, n), false, &seed);
+    let x = UnifiedTensor::new(ctx, &exact_values(m * k, 1), &[m, k]);
+    let dy = UnifiedTensor::new(ctx, &seed, &[m, n]);
+    let want = UnifiedTensor::zeros(ctx, &[k, n]);
+    engine.matmul_at(ctx, &x, &dy, &want);
+    let want = to_host(&want);
+    assert_eq!(dw.len(), want.len());
+    for (i, (g, w)) in dw.iter().zip(&want).enumerate() {
+        assert_eq!(g.to_bits(), w.to_bits(), "dW[{i}]: {g} vs {w}");
+    }
+}

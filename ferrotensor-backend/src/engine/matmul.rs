@@ -1,5 +1,6 @@
 //! Matrix multiplication kernels.
 
+use super::coop::LoaderKind;
 use super::skinny::SkinnyTile;
 use super::small_m::{self, SmallMLaunch, SmallMTile};
 use super::{decode_matvec, decode_matvec_nk, decode_matvec_wide};
@@ -639,7 +640,13 @@ impl ComputeEngine {
             Layout::TransposedA => None,
         };
         if let Some(transposed_b) = coop_layout.filter(|_| self.coop_routes(b.dtype, (m, k, n))) {
-            if self.matmul_coop(ctx, transposed_b, (m, k, n), [a, b, out], ep) {
+            if self.matmul_coop(
+                ctx,
+                (transposed_b, LoaderKind::Plain),
+                (m, k, n),
+                [a, b, out],
+                ep,
+            ) {
                 return None;
             }
         }

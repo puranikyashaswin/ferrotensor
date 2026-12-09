@@ -1575,3 +1575,227 @@ fn coop_grouped_raster_is_bit_identical_to_the_column_fastest_order() {
     assert_eq!(differing, 0, "{differing} bytes differ from group size 1");
     eprintln!("{name}: {} bytes identical", bytes.len());
 }
+
+/// `count` indices spread over `0..len`, with the first and the last.
+fn sample_axis(len: usize, count: usize) -> Vec<usize> {
+    let step = (len / count).max(1) + 1;
+    let mut picked: Vec<usize> = (0..len).step_by(step).collect();
+    if picked.last() != Some(&(len - 1)) {
+        picked.push(len - 1);
+    }
+    picked
+}
+
+/// `x[K, M]^T @ dy[K, N]` in f64 at the entries of `rows` by `cols` only, so
+/// that a test at the shapes of full training does not run the whole product
+/// on the host.
+fn cpu_dw_sampled(
+    (x, dy): (&[f32], &[f32]),
+    (m, k, n): (usize, usize, usize),
+    (rows, cols): (&[usize], &[usize]),
+) -> Vec<f64> {
+    let mut out = Vec::with_capacity(rows.len() * cols.len());
+    for &i in rows {
+        for &j in cols {
+            let mut sum = 0.0f64;
+            for p in 0..k {
+                sum += f64::from(x[p * m + i]) * f64::from(dy[p * n + j]);
+            }
+            out.push(sum);
+        }
+    }
+    out
+}
+
+fn pick(got: &[f32], n: usize, (rows, cols): (&[usize], &[usize])) -> Vec<f32> {
+    rows.iter()
+        .flat_map(|&i| cols.iter().map(move |&j| got[i * n + j]))
+        .collect()
+}
+
+/// The weight gradient of an f16-mixed layer, `x[K, M]^T @ dy[K, N]`, on the
+/// cooperative kernel at the shapes of full pretraining (M is the input
+/// width, K the tokens, N the output width): the 100M attention projection
+/// at micro-batch 8, the gate and up and the down projection at micro-batch
+/// 16, and a shape with M and K off every tile and K not a multiple of 4.
+/// The gradient values are those of a loss-scaled backward.
+const DW_SHAPES: &[(usize, usize, usize)] = &[
+    (768, 4096, 768),
+    (768, 8192, 2048),
+    (2048, 8192, 768),
+    (771, 4097, 1730),
+];
+
+#[test]
+#[ignore = "needs a GPU; run with --ignored --test-threads=1"]
+fn weight_gradient_on_coop_matches_f64() {
+    let Some((_lock, g)) = coop_gpu("weight_gradient_on_coop_matches_f64") else {
+        return;
+    };
+    if !g.engine.coop_matmul_active() {
+        eprintln!("weight_gradient_on_coop_matches_f64: skipped, the kernel is off here");
+        return;
+    }
+    for (seed, &(m, k, n)) in DW_SHAPES.iter().enumerate() {
+        let x = rand_vec(k * m, 200 + seed as u64);
+        // About 1e-6 times a loss scale of 65536.
+        let dy: Vec<f32> = rand_vec(k * n, 300 + seed as u64)
+            .iter()
+            .map(|v| v * 0.0625)
+            .collect();
+        let (rows, cols) = (sample_axis(m, 40), sample_axis(n, 40));
+        let want16 = cpu_dw_sampled((&f16_round(&x), &f16_round(&dy)), (m, k, n), (&rows, &cols));
+        let want32 = cpu_dw_sampled((&x, &dy), (m, k, n), (&rows, &cols));
+        let (x_t, dy_t) = (
+            UnifiedTensor::new(&g.ctx, &x, &[k, m]),
+            UnifiedTensor::new(&g.ctx, &dy, &[k, n]),
+        );
+        let out = UnifiedTensor::zeros(&g.ctx, &[m, n]);
+        let before = pollster::block_on(g.engine.coop_f16_overflows(&g.ctx)).unwrap();
+        g.engine
+            .matmul_at_mixed_into(&g.ctx, &x_t, &dy_t, &out, Epilogue::STORE);
+        let got = pick(
+            &pollster::block_on(out.to_vec(&g.ctx)).unwrap(),
+            n,
+            (&rows, &cols),
+        );
+        let e16 = max_rel_error(&got, &want16);
+        let e32 = max_rel_error(&got, &want32);
+        eprintln!("dW {m}x{k}x{n}: max rel err {e16:.2e} against f16-rounded inputs, {e32:.2e} against f32 inputs");
+        assert!(e16 < 2e-5, "{m}x{k}x{n}: {e16:e}");
+        assert!(e32 < 3e-3, "{m}x{k}x{n}: {e32:e}");
+        assert_eq!(
+            pollster::block_on(g.engine.coop_f16_overflows(&g.ctx)).unwrap(),
+            before,
+            "in-range inputs counted an f16 overflow"
+        );
+    }
+}
+
+#[test]
+#[ignore = "needs a GPU; run with --ignored --test-threads=1"]
+fn weight_gradient_on_coop_accumulates_into_out() {
+    let Some((_lock, g)) = coop_gpu("weight_gradient_on_coop_accumulates_into_out") else {
+        return;
+    };
+    if !g.engine.coop_matmul_active() {
+        eprintln!("weight_gradient_on_coop_accumulates_into_out: skipped, the kernel is off here");
+        return;
+    }
+    let (m, k, n) = (96, 1000, 72);
+    let x = f16_round(&rand_vec(k * m, 21));
+    let dy = f16_round(&rand_vec(k * n, 22));
+    let old = rand_vec(m * n, 23);
+    let (rows, cols) = (sample_axis(m, 30), sample_axis(n, 30));
+    let product = cpu_dw_sampled((&x, &dy), (m, k, n), (&rows, &cols));
+    let old_picked = pick(&old, n, (&rows, &cols));
+    for (alpha, beta) in [(1.0f32, 1.0f32), (0.5, 0.25), (1.0, 0.0)] {
+        let want: Vec<f64> = product
+            .iter()
+            .zip(&old_picked)
+            .map(|(&p, &o)| f64::from(alpha) * p + f64::from(beta) * f64::from(o))
+            .collect();
+        let (x_t, dy_t) = (
+            UnifiedTensor::new(&g.ctx, &x, &[k, m]),
+            UnifiedTensor::new(&g.ctx, &dy, &[k, n]),
+        );
+        let out = UnifiedTensor::new(&g.ctx, &old, &[m, n]);
+        g.engine
+            .matmul_at_mixed_into(&g.ctx, &x_t, &dy_t, &out, Epilogue { alpha, beta });
+        let got = pick(
+            &pollster::block_on(out.to_vec(&g.ctx)).unwrap(),
+            n,
+            (&rows, &cols),
+        );
+        let e = max_rel_error(&got, &want);
+        assert!(e < 2e-5, "alpha {alpha} beta {beta}: {e:e}");
+    }
+}
+
+/// The weight gradient takes the cooperative kernel while it is routed and the
+/// f32 kernel after `set_coop_routed(false)`: the first rounds `x` to f16, so
+/// its error against f64 is about 1e-3, the second's is f32 rounding. A plain
+/// `matmul_at` (what an f32 layer calls) stays on the f32 kernel either way.
+#[test]
+#[ignore = "needs a GPU; run with --ignored --test-threads=1"]
+fn weight_gradient_route_follows_the_coop_switch() {
+    let Some((_lock, g)) = coop_gpu("weight_gradient_route_follows_the_coop_switch") else {
+        return;
+    };
+    if !g.engine.coop_matmul_active() {
+        eprintln!("weight_gradient_route_follows_the_coop_switch: skipped, the kernel is off here");
+        return;
+    }
+    let (m, k, n) = (64, 256, 128);
+    let x = rand_vec(k * m, 51);
+    let dy = rand_vec(k * n, 52);
+    let (rows, cols): (Vec<usize>, Vec<usize>) = ((0..m).collect(), (0..n).collect());
+    let want = cpu_dw_sampled((&x, &dy), (m, k, n), (&rows, &cols));
+    let (x_t, dy_t) = (
+        UnifiedTensor::new(&g.ctx, &x, &[k, m]),
+        UnifiedTensor::new(&g.ctx, &dy, &[k, n]),
+    );
+    let error = |mixed: bool| {
+        let out = UnifiedTensor::zeros(&g.ctx, &[m, n]);
+        if mixed {
+            g.engine
+                .matmul_at_mixed_into(&g.ctx, &x_t, &dy_t, &out, Epilogue::STORE);
+        } else {
+            g.engine.matmul_at(&g.ctx, &x_t, &dy_t, &out);
+        }
+        pollster::block_on(out.to_vec(&g.ctx))
+            .unwrap()
+            .iter()
+            .zip(&want)
+            .map(|(&v, &w)| (f64::from(v) - w).abs())
+            .fold(0.0f64, f64::max)
+    };
+    let routed = error(true);
+    let f32_layer = error(false);
+    g.engine.set_coop_routed(false);
+    let switched_off = error(true);
+    g.engine.set_coop_routed(true);
+    let routed_again = error(true);
+    assert!(routed > 1e-4, "the coop call rounds to f16: error {routed}");
+    assert!(f32_layer < 1e-4, "matmul_at stays f32: error {f32_layer}");
+    assert!(
+        switched_off < 1e-4,
+        "with coop off the f32 kernel runs: error {switched_off}"
+    );
+    assert!(routed_again > 1e-4, "routing back on: error {routed_again}");
+}
+
+/// An `x` value above 65504 sets the overflow flag of the loader and poisons
+/// the output with NaN, as for the other loaders.
+#[test]
+#[ignore = "needs a GPU; run with --ignored --test-threads=1"]
+fn weight_gradient_on_coop_flags_an_f16_overflow_in_x() {
+    let Some((_lock, g)) = coop_gpu("weight_gradient_on_coop_flags_an_f16_overflow_in_x") else {
+        return;
+    };
+    if !g.engine.coop_matmul_active() {
+        eprintln!(
+            "weight_gradient_on_coop_flags_an_f16_overflow_in_x: skipped, the kernel is off here"
+        );
+        return;
+    }
+    let (m, k, n) = (64, 256, 128);
+    let mut x = rand_vec(k * m, 61);
+    x[5 * m + 3] = 70_000.0;
+    let dy = rand_vec(k * n, 62);
+    let (x_t, dy_t) = (
+        UnifiedTensor::new(&g.ctx, &x, &[k, m]),
+        UnifiedTensor::new(&g.ctx, &dy, &[k, n]),
+    );
+    let out = UnifiedTensor::zeros(&g.ctx, &[m, n]);
+    let before = pollster::block_on(g.engine.coop_f16_overflows(&g.ctx)).unwrap();
+    g.engine
+        .matmul_at_mixed_into(&g.ctx, &x_t, &dy_t, &out, Epilogue::STORE);
+    let got = pollster::block_on(out.to_vec(&g.ctx)).unwrap();
+    let after = pollster::block_on(g.engine.coop_f16_overflows(&g.ctx)).unwrap();
+    assert!(after > before, "no overflow counted");
+    assert!(
+        got.iter().any(|v| !v.is_finite()),
+        "the output was not poisoned"
+    );
+}
