@@ -1325,6 +1325,10 @@ over 512 MiB.
   `--checkpoint-blocks` is given, the plan lowers the micro-batch and raises
   the accumulation so that the sequences per optimizer step stay the same,
   and turns on block checkpointing only when micro-batch 1 still does not fit.
+  An optimizer step covers the same number of sequences under every split,
+  also across the end of a pass over the data, and each sequence counts with
+  its own mean over its supervised tokens. The sums run in another order, so
+  the losses can differ in the last digits.
 - A given `--batch-size`, `--grad-accum` or `--checkpoint-blocks` is kept, and
   the plan fills in the rest. A given batch size or accumulation fixes the
   micro-batch, and the plan only adds checkpointing. A given
@@ -1341,8 +1345,10 @@ over 512 MiB.
   the estimated and the measured peak. With `--json` the object gains
   `chosen`, `grad_accum`, `budget_mib`, `estimated_peak_mib` and `fits`.
 
-The estimate is fitted to nine runs of five shapes at 512 tokens on one
-NVIDIA A10G. Other sequence lengths, other GPUs and Muon are not measured.
+The estimate is fitted to 13 runs of five shapes at 512 tokens on one NVIDIA
+A10G, ten without checkpointing for the fit and three with it as a check. On
+those runs it is at most 5% below and at most 10% above the measured peak.
+Other sequence lengths, other GPUs and Muon are not measured.
 
 Measured on one NVIDIA A10G (23,028 MiB, Vulkan), 10 December 2026, corpus of
 2.1 MB, byte-level BPE of 8,192 tokens, `--context 512 --seq-len 512`:

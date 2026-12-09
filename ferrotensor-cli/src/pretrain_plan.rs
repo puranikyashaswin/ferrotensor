@@ -4,7 +4,8 @@
 //!
 //! The estimate counts the buffers Ferrotensor tracks (live tensors plus the
 //! idle buffers of the pool, as `--memory-report` shows them) and is fitted
-//! to the measured peaks of nine runs of five shapes on one NVIDIA A10G
+//! to the measured peaks of 13 runs of five shapes on one NVIDIA A10G, ten of
+//! them without checkpointing
 //! (`notes/scale-2026-12-09/DESIGN-PRETRAIN-PLAN.md`, section 3). The driver
 //! and the allocator hold more than the tracked bytes; [`needed_budget_mib`]
 //! adds a margin for that.
@@ -20,31 +21,30 @@ use ferrotensor_trainer::{max_whole_head_rows, HEAD_LOGIT_BYTES_PER_VALUE};
 const MIB: f64 = 1024.0 * 1024.0;
 const MIB_BYTES: u64 = 1024 * 1024;
 
-/// Measured activation bytes over the bytes counted from the block code
-/// (`28 h + 12 f` per token and block). Fitted by least squares to nine runs
-/// without checkpointing; also used with checkpointing.
+/// Measured activation bytes over the counted ones (`28 h + 12 f` per token and block).
+// Fitted by least squares to the ten runs without checkpointing; the three runs with
+// checkpointing check it.
 const KEPT_SCALE: f64 = 1.05;
-/// Bytes per parameter of scratch beyond the counted terms: one matrix's
-/// gradient before it is added, and the rounding of buffers to size classes.
-/// Fitted with [`KEPT_SCALE`]; its source in the code is not proven.
+/// Bytes per parameter of scratch beyond the counted terms.
+// Fitted with `KEPT_SCALE`. The likely sources are one matrix's gradient before it is added
+// and the rounding of buffers to size classes; neither is proven.
 const PER_PARAM_BYTES: f64 = 1.0;
-/// Idle bytes the buffer pool keeps: its default cap
-/// (`ferrotensor_backend::pool::DEFAULT_MAX_POOLED_BYTES`).
+/// Idle bytes the buffer pool keeps, its default cap.
+// `ferrotensor_backend::pool::DEFAULT_MAX_POOLED_BYTES` holds the same number.
 const POOL_MIB: f64 = 512.0;
-/// Memory the driver and the allocator hold that Ferrotensor does not
-/// count, at the least. The measured gap of every flat run up to 370M
-/// parameters was 260 to 409 MiB.
+/// MiB of driver and allocator memory that Ferrotensor does not count, at the least.
+// The measured gap of every flat run up to 370M parameters was 260 to 409 MiB.
 pub(crate) const UNTRACKED_MIB: u64 = 400;
-/// Share of the estimate added for the untracked memory that grows with the
-/// model: above the largest measured gap, 3% over a 15% margin at 1B.
+/// Share of the estimate added for the untracked memory that grows with the model.
+// It is above the largest measured gap: 3% over a 15% margin at 1B.
 pub(crate) const MARGIN: f64 = 0.15;
 /// The margin on a backend or a GPU the estimate was not measured on:
 /// Metal and DX12, or a GPU that shares system memory.
 pub(crate) const UNMEASURED_MARGIN: f64 = 0.25;
-/// Share of the gradient bytes added to the allowance once they are larger
-/// than the pool cap. Before the pool keeps the gradients, the peak of a 1B
-/// run grew over 50 steps by 1,527 MiB of untracked memory; this stays until
-/// a run on the final build shows the peak flat for a second shape.
+/// Share of the gradient bytes added to the allowance once they are larger than the pool cap.
+// Before the pool kept the gradients, the peak of a 1B run grew over 50 steps by 1,527 MiB of
+// untracked memory. This stays until a run on the final build shows the peak flat for a
+// second shape.
 pub(crate) const GRADIENT_ALLOWANCE: f64 = 0.25;
 /// The pool cap in bytes; gradients above it add [`GRADIENT_ALLOWANCE`].
 const POOL_CAP_BYTES: u64 = 512 * 1024 * 1024;
@@ -63,15 +63,13 @@ const PRESETS: [(&str, usize); 5] = [
     ("10m", 10_000_000),
 ];
 
-/// Estimated tracked GPU memory in MiB of training `size` at micro-batch
-/// `batch` and sequence length `seq`, with every weight trained.
-///
-/// Weights, gradients and optimizer state are [`training_floor_bytes`].
-/// Activations kept for backward are `layers x tokens x (28 h + 12 f)` bytes
-/// (`tokens = batch x seq`), or with `checkpoint` the input of every block
-/// plus one block: `tokens x (4 layers h + 28 h + 12 f)`. The logits and
-/// their gradient are 8 bytes per value over at most the rows the head forms
-/// whole. The pool adds its idle cap and each parameter [`PER_PARAM_BYTES`].
+/// Estimated tracked GPU memory in MiB of training `size` at micro-batch `batch` and sequence
+/// length `seq`, with every weight trained.
+// Weights, gradients and optimizer state are [`training_floor_bytes`]. Activations kept for
+// backward are `layers x tokens x (28 h + 12 f)` bytes (`tokens = batch x seq`), or with
+// `checkpoint` the input of every block plus one block: `tokens x (4 layers h + 28 h + 12 f)`.
+// The logits and their gradient are 8 bytes per value over at most the rows the head forms
+// whole. The pool adds its idle cap and each parameter [`PER_PARAM_BYTES`].
 pub(crate) fn estimate_pretrain(
     size: &LlamaSize,
     batch: usize,
@@ -105,9 +103,9 @@ fn gradient_bytes(size: &LlamaSize) -> u64 {
     4 * size.parameters() as u64
 }
 
-/// The smallest budget in MiB on which an estimate of `estimate_mib` fits:
-/// the estimate times `1 + margin`, [`UNTRACKED_MIB`], and a quarter of the
-/// gradient bytes when they are larger than the pool cap.
+/// The smallest budget in MiB on which an estimate of `estimate_mib` fits.
+// It is the estimate times `1 + margin`, plus [`UNTRACKED_MIB`], plus a quarter of the gradient
+// bytes when they are larger than the pool cap.
 pub(crate) fn needed_budget_mib(estimate_mib: u64, size: &LlamaSize, margin: f64) -> u64 {
     let gradients = gradient_bytes(size);
     let allowance = if gradients > POOL_CAP_BYTES {
@@ -171,16 +169,13 @@ fn divisors_descending(sequences: usize) -> Vec<usize> {
 }
 
 /// Picks the micro-batch, accumulation and checkpointing for `run`.
-///
-/// Without checkpointing first: the largest micro-batch that divides the
-/// sequences per step and fits wins. Checkpointing recomputes the forward
-/// pass of every block in backward, which cost 29% of the step time at the
-/// 1B shape (0.589 against 0.458 s at batch 1), more than the 10% that
-/// batch 2 gains there. Only when no micro-batch fits without it does
-/// checkpointing turn on, again with the largest micro-batch that fits. A
-/// pinned micro-batch is the only one tried, and a pinned checkpointing
-/// keeps it on. When nothing fits the plan is the smallest configuration,
-/// with `fits` false and the budget that would hold it.
+// The largest micro-batch that divides the sequences per step and fits wins, without
+// checkpointing first. Checkpointing recomputes the forward pass of every block in backward,
+// which cost 29% of the step time at the 1B shape (0.589 against 0.458 s at batch 1), more
+// than the 10% that batch 2 gains there. So it turns on only when no micro-batch fits without
+// it, again with the largest micro-batch that fits. A pinned micro-batch is the only one
+// tried, and a pinned checkpointing keeps it on. When nothing fits the plan is the smallest
+// configuration, with `fits` false and the budget that would hold it.
 pub(crate) fn plan_pretrain(run: &PretrainRun<'_>) -> PretrainPlan {
     let sequences = run.sequences_per_step.max(1);
     let batches = match run.pinned.batch_size {
@@ -222,13 +217,14 @@ pub(crate) fn plan_pretrain(run: &PretrainRun<'_>) -> PretrainPlan {
     plan_of(batches.last().copied().unwrap_or(1), true)
 }
 
-/// The biggest `--params` preset that fits `run`'s budget at micro-batch 1
-/// with checkpointing, with its parameter count, or `None` when no preset
-/// does. The vocabulary, sequence length, precision and optimizer are
-/// `run`'s.
+/// The biggest `--params` preset that fits `run`'s budget at micro-batch 1 with checkpointing.
+// The vocabulary, sequence length, precision and optimizer are `run`'s. A preset that cannot
+// be built at this vocabulary is not offered.
 pub(crate) fn largest_fitting_preset(run: &PretrainRun<'_>) -> Option<(&'static str, usize)> {
     PRESETS.iter().find_map(|&(name, target)| {
-        let shape = shape_for_params(target, run.size.vocab).ok()?;
+        let Ok(shape) = shape_for_params(target, run.size.vocab) else {
+            return None;
+        };
         let size = shape.size(run.size.context, run.size.vocab);
         let estimate = estimate_pretrain(&size, 1, run.seq_len, run.precision, run.optimizer, true);
         (needed_budget_mib(estimate, &size, run.margin) <= run.budget_mib)
@@ -286,9 +282,9 @@ fn released_plan(run: &PretrainRun<'_>) -> Option<PretrainPlan> {
     released.fits.then_some(released)
 }
 
-/// The text of the exit-code-2 refusal of `pretrain` and of `plan`: the cause,
-/// the flag that is the reason when one is, the largest `--params` that fits,
-/// and a shorter `--seq-len` when one fits.
+/// The text of the exit-code-2 refusal of `pretrain` and of `plan`.
+// It gives the cause, the flag that is the reason when one is, the largest `--params` that fits,
+// and a shorter `--seq-len` when one fits.
 pub(crate) fn refusal_message(run: &PretrainRun<'_>, cause: &Cause<'_>) -> String {
     let shape = match largest_fitting_preset(run) {
         Some((name, parameters)) => format!(
@@ -381,10 +377,10 @@ pub(crate) enum Decision {
     Refuse { message: String },
 }
 
-/// The margin to use on `adapter`: [`MARGIN`] on Vulkan with memory of its
-/// own, the one the estimate was measured on, and [`UNMEASURED_MARGIN`] on
-/// every other backend, on a GPU that shares system memory, and when no
-/// adapter is known.
+/// The margin to use on `adapter`.
+// [`MARGIN`] is for Vulkan with memory of its own, the one the estimate was measured on.
+// Every other backend, a GPU that shares system memory and an unknown adapter get
+// [`UNMEASURED_MARGIN`].
 pub(crate) fn margin_for(adapter: Option<&AdapterReport>) -> f64 {
     match adapter {
         Some(a) if a.backend == "Vulkan" && !shares_system_memory(a) => MARGIN,
@@ -639,8 +635,11 @@ mod tests {
         shape(27, 1728, 4608)
     }
     /// The `--params 2b` shape at vocabulary 8192 (2,041,743,360 parameters).
+    /// The `--params 2b` shape at vocabulary 8192, as the flag builds it.
     fn two_billion() -> LlamaSize {
-        shape(40, 2048, 5440)
+        shape_for_params(2_000_000_000, 8192)
+            .expect("2b has a shape")
+            .size(512, 8192)
     }
 
     use OptimizerKind::Adamw;
@@ -694,7 +693,7 @@ mod tests {
         assert_eq!(d().parameters(), 1_031_700_672);
         assert_eq!(e().parameters(), 97_248_320);
         assert_eq!(one_billion().parameters(), 995_865_408);
-        assert_eq!(two_billion().parameters(), 2_041_743_360);
+        assert_eq!(two_billion().parameters(), 1_991_538_688);
     }
 
     #[test]
@@ -939,12 +938,12 @@ mod tests {
         );
         assert_eq!(
             (plan.estimate_mib, plan.needed_budget_mib),
-            (33_877, 41_306)
+            (33_058, 40_316)
         );
         assert_eq!(
             refusal_message(&r, &Cause::Plan(&plan)),
             "no configuration fits the 23,028 MiB budget; the smallest (--batch-size 1 with \
-             --checkpoint-blocks) needs 33,877 MiB, which fits a budget of 41,306 MiB or more; \
+             --checkpoint-blocks) needs 33,058 MiB, which fits a budget of 40,316 MiB or more; \
              the largest shape that fits is --params 1b (995,865,408 parameters); pass --force \
              to train anyway"
         );
@@ -1316,8 +1315,7 @@ mod tests {
             line,
             "micro-batch 1 x accumulation 8, checkpoint-blocks off, estimated peak 18,125 MiB of \
              budget 23,028 MiB (planned: micro-batch 8 x accumulation 1 without the change needs \
-             {} MiB)"
-                .replace("{}", &with_commas(setup.needed_for(&DEFAULTS) as usize))
+             34,004 MiB)"
         );
         let size = e();
         let setup = self::setup(&size, 512, &budget);

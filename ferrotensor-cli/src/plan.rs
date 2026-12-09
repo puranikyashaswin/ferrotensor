@@ -1017,7 +1017,6 @@ fn push_common_notes(notes: &mut Vec<String>, budget: &Budget) {
     }
 }
 
-/// Name, backend and device type of the adapter, or "none".
 /// Runs `ferrotensor plan --task pretrain`: the settings `pretrain` would
 /// choose for the shape and the budget, with no GPU run.
 fn run_pretrain(
@@ -1080,7 +1079,7 @@ fn run_pretrain(
         }
     };
     notes.push(
-        "the estimate is fitted to nine measured peaks of five shapes at 512 tokens, f32 and \
+        "the estimate is fitted to 13 measured peaks of five shapes at 512 tokens, f32 and \
          f16-mixed, AdamW, on one NVIDIA A10G; other lengths, GPUs, Muon and the other \
          backends are not measured"
             .into(),
@@ -1213,6 +1212,7 @@ fn pretrain_command(args: &PlanArgs, plan: &PretrainPlan, seq_len: usize) -> Str
     command
 }
 
+/// Name, backend and device type of the adapter, or "none".
 fn adapter_fields(adapter: Option<&AdapterReport>) -> (&str, &str, &str) {
     adapter.map_or(("none", "none", "none"), |a| {
         (a.name.as_str(), a.backend.as_str(), a.device_type.as_str())

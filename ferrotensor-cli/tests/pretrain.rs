@@ -706,13 +706,88 @@ fn a_run_that_fits_keeps_its_flags_and_the_summary_holds_the_plan() {
     assert_eq!(summary["grad_accum"], 1);
     assert_eq!(summary["budget_mib"], 6000);
     assert_eq!(summary["fits"], true);
-    assert!(summary["estimated_peak_mib"].as_u64().expect("number") > 500);
+    let estimate = summary["estimated_peak_mib"].as_u64().expect("number");
+    let measured = summary["measured_peak_mib"].as_u64().expect("number");
+    // The pool adds 512 MiB that a model this small never fills, so only the
+    // upper side of the documented band holds here: the estimate is not below
+    // the measured peak. The band itself is held by the next test.
+    assert!(
+        estimate > 500 && estimate >= measured,
+        "{estimate} {measured}"
+    );
     let stderr = text(&run.stderr);
     assert!(
         stderr.contains("pretrain: micro-batch 8 x accumulation 1, checkpoint-blocks off"),
         "{stderr}"
     );
     assert!(stderr.contains("(as asked)"), "{stderr}");
+}
+
+/// The README says the estimate is at most 5% below and at most 10% above the
+/// measured peak at 512 tokens. This holds it on the 100M preset with a BPE
+/// vocabulary of 8,192, the shape that the fit used. It trains a 100M model, so
+/// it runs only on a GPU with 8 GB or more and `FERROTENSOR_RUN_PLAN_BAND=1`.
+#[test]
+#[ignore = "needs a GPU with 8 GB"]
+fn the_measured_peak_of_a_100m_run_is_within_the_documented_band_of_the_estimate() {
+    if std::env::var("FERROTENSOR_RUN_PLAN_BAND").as_deref() != Ok("1") {
+        eprintln!("skipped: set FERROTENSOR_RUN_PLAN_BAND=1 on a GPU with 8 GB or more");
+        return;
+    }
+    let dir = common::TempDir::new("pretrain-plan-band");
+    let corpus = dir.path().join("corpus.txt");
+    // Words made of syllables in a fixed pseudo-random order, so that the BPE
+    // has enough pairs to reach 8,192 tokens.
+    let syllables = [
+        "ba", "ke", "di", "mo", "tu", "ra", "sel", "vin", "go", "pha", "lu", "ne", "or", "zi",
+        "qua", "ten", "ho", "wa", "yu", "fre",
+    ];
+    let mut state = 12345_u64;
+    let mut next = |n: usize| {
+        state = state
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        ((state >> 33) as usize) % n
+    };
+    let mut corpus_text = String::new();
+    for _ in 0..60_000 {
+        for _ in 0..=next(3) {
+            corpus_text.push_str(syllables[next(syllables.len())]);
+        }
+        corpus_text.push(if next(12) == 0 { '\n' } else { ' ' });
+    }
+    std::fs::write(&corpus, corpus_text).expect("write corpus");
+    let model = dir.path().join("model");
+    let out = ferrotensor(&[
+        "pretrain",
+        "--data",
+        s(&corpus),
+        "--out",
+        s(&model),
+        "--params",
+        "100m",
+        "--tokenizer",
+        "bpe",
+        "--vocab-size",
+        "8192",
+        "--context",
+        "512",
+        "--seq-len",
+        "512",
+        "--max-steps",
+        "8",
+        "--json",
+    ]);
+    let summary = json_of(&out);
+    assert_eq!(summary["chosen"]["batch_size"], 8);
+    assert_eq!(summary["chosen"]["checkpoint_blocks"], false);
+    let estimate = summary["estimated_peak_mib"].as_f64().expect("number");
+    let measured = summary["measured_peak_mib"].as_f64().expect("number");
+    let error = (estimate - measured) / measured;
+    assert!(
+        (-0.05..=0.10).contains(&error),
+        "estimate {estimate} MiB, measured {measured} MiB, error {error:+.3}"
+    );
 }
 
 #[test]
