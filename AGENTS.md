@@ -77,6 +77,8 @@ Llama 3 lack the tokens; train a Llama 3 model with `--no-chat-template`);
 In a terminal (stdin and stdout both terminals, no `--json`, no `--plain`) `chat`
 opens a full-screen chat (Enter sends, Esc twice stops a reply, `/` or Ctrl-P lists
 the commands); piped input, `--json` and `--plain` keep the line protocol below.
+A `qwen4_moe` model always uses the line chat, in a terminal too, and `--plain` is
+accepted there and changes nothing.
 Without `--max-new-tokens`, `chat` replies with at most 128 new tokens or half of the
 model's positions, whichever is fewer, in every mode; a value you give stays strict
 and exits with 2 when the message cannot fit next to it.

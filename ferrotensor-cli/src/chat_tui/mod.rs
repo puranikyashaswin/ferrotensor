@@ -51,9 +51,8 @@ static SCREEN_OPEN: AtomicBool = AtomicBool::new(false);
 /// Whether `Screen::open` pushed the keyboard flags that `restore` must pop.
 static KEYS_ENHANCED: AtomicBool = AtomicBool::new(false);
 
-/// Whether `Screen::open` turned bracketed paste on, which `restore` must
-/// then turn off. A terminal that refuses it (the legacy Windows console)
-/// leaves it false.
+/// Whether `Screen::open` turned bracketed paste on, which `restore` must then turn off.
+// A terminal that refuses it (the legacy Windows console) leaves it false.
 static PASTE_ON: AtomicBool = AtomicBool::new(false);
 
 /// Opens the screen and runs the chat until the user leaves it.
@@ -114,7 +113,8 @@ fn path_tail(path: &Path, parts: usize) -> String {
 
 type Term = Terminal<CrosstermBackend<io::Stdout>>;
 
-/// The terminal in the screen's mode. Dropping it restores the terminal.
+/// The terminal in the screen's mode.
+// Dropping it restores the terminal.
 struct Screen {
     terminal: Term,
 }
@@ -164,8 +164,9 @@ impl Drop for Screen {
     }
 }
 
-/// Puts the terminal back: raw mode off, alternate screen left, mouse and
-/// paste modes off, cursor shown. It does nothing when that is already done.
+/// Puts the terminal back: raw mode off, alternate screen left, mouse and paste modes off, cursor
+/// shown.
+// It does nothing when that is already done.
 fn restore() -> io::Result<()> {
     if !SCREEN_OPEN.swap(false, Ordering::SeqCst) {
         return Ok(());
@@ -193,13 +194,13 @@ enum Step {
     ShowCursor,
 }
 
-/// Runs the steps of `restore` through `run`: the keyboard flags only when
-/// `keys` is set and the paste mode only when `paste` is set. Every step runs
-/// even when an earlier one failed, so a terminal that refuses one step is
-/// still left out of raw mode and the alternate screen.
+/// Runs the steps of `restore` through `run`: the keyboard flags only when `keys` is set and the
+/// paste mode only when `paste` is set.
 ///
 /// # Errors
 /// The error of the first step that failed.
+// Every step runs even when an earlier one failed, so a terminal that refuses one step is still
+// left out of raw mode and the alternate screen.
 fn restore_steps(
     keys: bool,
     paste: bool,
@@ -232,13 +233,13 @@ enum Mode {
     Paste,
 }
 
-/// Turns the modes of the screen on through `turn_on`. The alternate screen
-/// and the mouse are needed, so their failure is an error. Bracketed paste is
-/// not: a legacy Windows console refuses it, and the screen then opens with
-/// paste unbracketed. Returns whether paste was turned on.
+/// Turns the modes of the screen on through `turn_on`.
 ///
 /// # Errors
 /// The error of the alternate screen or the mouse mode.
+// The alternate screen and the mouse are needed, so their failure is an error. Bracketed paste is
+// not: a legacy Windows console refuses it, and the screen then opens with paste unbracketed.
+// Returns whether paste was turned on.
 fn enter_modes(mut turn_on: impl FnMut(Mode) -> io::Result<()>) -> io::Result<bool> {
     turn_on(Mode::AlternateScreen)?;
     turn_on(Mode::Mouse)?;
@@ -340,7 +341,8 @@ fn event_loop(
     }
 }
 
-/// Carries out one effect. Returns whether the screen ends.
+/// Carries out one effect.
+// Returns whether the screen ends.
 fn apply(
     effect: Effect,
     app: &mut App,

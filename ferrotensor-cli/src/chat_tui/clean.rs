@@ -19,9 +19,8 @@ fn is_unsafe(c: char) -> bool {
         || ('\u{2066}'..='\u{2069}').contains(&c)
 }
 
-/// `text` with each unsafe character replaced by [`MARK`] and each tab by
-/// four spaces. Newlines, ordinary text in any script, emoji and wide
-/// characters stay as they are.
+/// `text` with each unsafe character replaced by [`MARK`] and each tab by four spaces.
+// Newlines, ordinary text in any script, emoji and wide characters stay as they are.
 pub fn clean(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     for c in text.chars() {

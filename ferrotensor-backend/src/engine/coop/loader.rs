@@ -23,11 +23,10 @@ pub(in crate::engine) enum LoaderKind {
     /// staged for column `k` is `silu(a[r, k]) * a[r, K + k]`: the down
     /// projection reads the gate/up output with no product buffer between.
     SwiGlu,
-    /// `a` is stored `[K, M]` as f32 and read as its transpose `[M, K]`: the
-    /// weight gradient `x^T @ dy` reads `x` as it is stored, with no
-    /// transposed copy. Converted to f16 with the overflow check, as for
-    /// [`LoaderKind::Plain`]; always read one value at a time, because the
-    /// neighbours along K are `M` values apart.
+    /// `a` is stored `[K, M]` as f32 and read as its transpose `[M, K]`: the weight gradient `x^T @
+    /// dy` reads `x` as it is stored, with no transposed copy.
+    // Converted to f16 with the overflow check, as for [`LoaderKind::Plain`]; always read one value
+    // at a time, because the neighbours along K are `M` values apart.
     TransposedA,
 }
 

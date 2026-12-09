@@ -133,6 +133,94 @@ fn a_model_whose_optimizer_state_exceeds_the_memory_budget_exits_with_2() {
     assert!(!out.exists(), "nothing is written for a refused run");
 }
 
+/// The memory decision needs only the shape and the budget, so it comes
+/// before `--data` is opened: a refused run reports the memory, whatever the
+/// file is (missing, a directory, a `.json` that does not parse, or rows).
+#[test]
+fn the_memory_refusal_comes_before_the_data_file_is_touched() {
+    let dir = common::TempDir::new("pretrain-budget-order");
+    let not_json = dir.path().join("not_json.json");
+    std::fs::write(&not_json, "hello there").expect("write file");
+    let folder = dir.path().join("folder.json");
+    std::fs::create_dir(&folder).expect("create folder");
+    let out = dir.path().join("model");
+    for data in [
+        dir.path().join("absent.jsonl"),
+        dir.path().join("absent.txt"),
+        folder,
+        not_json,
+    ] {
+        let run = ferrotensor(&[
+            "pretrain",
+            "--data",
+            s(&data),
+            "--out",
+            s(&out),
+            "--params",
+            "2b",
+            "--memory-mib",
+            "24000",
+            "--json",
+        ]);
+        assert_eq!(
+            run.status.code(),
+            Some(2),
+            "{data:?}: {}",
+            text(&run.stderr)
+        );
+        let error = json_error(&run);
+        assert!(error.contains("24,000 MiB"), "{data:?}: {error}");
+        assert!(!out.exists(), "nothing is written for a refused run");
+    }
+}
+
+/// A directory in place of `--data` is invalid input, and so is a missing
+/// `.json` file; both name the path and exit with 2.
+#[test]
+fn a_directory_or_a_missing_json_file_as_data_exits_with_2() {
+    let dir = common::TempDir::new("pretrain-data-kinds");
+    let folder = dir.path().join("folder.txt");
+    std::fs::create_dir(&folder).expect("create folder");
+    let out = dir.path().join("model");
+    let run = pretrain(&folder, &out, &[]);
+    assert_eq!(run.status.code(), Some(2), "{}", text(&run.stderr));
+    let error = json_error(&run);
+    assert!(error.contains("folder.txt is not a file"), "{error}");
+    let run = pretrain(&dir.path().join("absent.json"), &out, &[]);
+    assert_eq!(run.status.code(), Some(2), "{}", text(&run.stderr));
+    let error = json_error(&run);
+    assert!(error.contains("absent.json does not exist"), "{error}");
+    assert!(!out.exists(), "nothing is written for invalid input");
+}
+
+/// A `--data` file that cannot be read for another reason than being absent
+/// is a runtime failure, exit code 1: here a folder that denies access.
+#[cfg(unix)]
+#[test]
+fn a_data_file_behind_a_closed_folder_exits_with_1() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let dir = common::TempDir::new("pretrain-denied");
+    let closed = dir.path().join("closed");
+    std::fs::create_dir(&closed).expect("create folder");
+    let corpus = closed.join("corpus.txt");
+    std::fs::write(&corpus, SENTENCE.repeat(4)).expect("write corpus");
+    std::fs::set_permissions(&closed, std::fs::Permissions::from_mode(0o000))
+        .expect("close the folder");
+    // A superuser opens it anyway; the test says nothing there.
+    let readable = std::fs::metadata(&corpus).is_ok();
+    let out = dir.path().join("model");
+    let run = pretrain(&corpus, &out, &[]);
+    std::fs::set_permissions(&closed, std::fs::Permissions::from_mode(0o755))
+        .expect("open the folder");
+    if readable {
+        return;
+    }
+    assert_eq!(run.status.code(), Some(1), "{}", text(&run.stderr));
+    let error = json_error(&run);
+    assert!(error.contains("corpus.txt"), "{error}");
+    assert!(!out.exists(), "nothing is written for a failed read");
+}
+
 #[test]
 fn invalid_sizes_and_a_missing_corpus_exit_with_2() {
     let dir = common::TempDir::new("pretrain-flags");
@@ -1330,9 +1418,9 @@ fn loss_on_all_puts_the_loss_on_every_token_and_text_writes_no_mask() {
     assert!(!text_run.join("loss_mask.bin").exists());
 }
 
-/// A `.json` or `.jsonl` file that is no rows file trains as text, as on
-/// develop: every byte of the file is a token. An object with other keys
-/// also prints one note; a file of strings and a rows file print none.
+/// A `.json` or `.jsonl` file that is no rows file trains as text, as on develop: every byte of the
+/// file is a token.
+// An object with other keys also prints one note; a file of strings and a rows file print none.
 #[test]
 #[ignore = "needs a GPU"]
 fn json_files_that_are_not_rows_train_as_text() {

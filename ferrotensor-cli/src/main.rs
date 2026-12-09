@@ -450,10 +450,9 @@ struct DataArgs {
     /// Do not wrap SFT prompts in the ChatML template.
     #[arg(long)]
     no_chat_template: bool,
-    /// For a packed `.bin` with --task pretrain: a file of one byte per
-    /// token, 1 where the loss predicts that token and 0 elsewhere (`pretrain`
-    /// writes one for chat rows). Windows with no 1 are skipped.
-    #[arg(long, hide = true, value_name = "FILE")]
+    /// For a packed `.bin` with --task pretrain: a file of one byte per token, nonzero where the
+    /// loss predicts that token.
+    #[arg(long, value_name = "FILE")]
     loss_mask: Option<PathBuf>,
     /// Temperature of the DPO loss (--task dpo): how strongly the policy is
     /// held to the reference.
@@ -802,9 +801,8 @@ impl SamplingArgs {
         self.max_new_tokens.unwrap_or(DEFAULT_MAX_NEW_TOKENS)
     }
 
-    /// The reply length of `chat` for a model with `limit` positions. A value
-    /// the user gave is used as it is, and the caller refuses it when it does
-    /// not fit.
+    /// The reply length of `chat` for a model with `limit` positions.
+    // A value the user gave is used as it is, and the caller refuses it when it does not fit.
     fn chat_max_new(&self, limit: Option<usize>) -> usize {
         self.max_new_tokens
             .unwrap_or_else(|| default_chat_max_new(limit))

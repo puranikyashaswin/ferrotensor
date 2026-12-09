@@ -158,8 +158,8 @@ pub enum Event {
 }
 
 /// Whether a character that arrives with Control and Alt together is text.
-/// AltGr arrives that way on Windows and types the character; on other
-/// platforms the chord is a shortcut such as Ctrl+Alt+C.
+// AltGr arrives that way on Windows and types the character; on other platforms the chord is a
+// shortcut such as Ctrl+Alt+C.
 fn control_alt_is_text(windows: bool) -> bool {
     windows
 }
@@ -697,8 +697,8 @@ impl App {
         self.history_at = None;
     }
 
-    /// Writes the highlighted command into the input box. Returns whether it
-    /// did.
+    /// Writes the highlighted command into the input box.
+    // Returns whether it did.
     fn complete_popup(&mut self) -> bool {
         let rows = self.popup();
         let Some(command) = rows.get(self.popup_row.min(rows.len().saturating_sub(1))) else {

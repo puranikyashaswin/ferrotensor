@@ -1613,12 +1613,11 @@ fn pick(got: &[f32], n: usize, (rows, cols): (&[usize], &[usize])) -> Vec<f32> {
         .collect()
 }
 
-/// The weight gradient of an f16-mixed layer, `x[K, M]^T @ dy[K, N]`, on the
-/// cooperative kernel at the shapes of full pretraining (M is the input
-/// width, K the tokens, N the output width): the 100M attention projection
-/// at micro-batch 8, the gate and up and the down projection at micro-batch
-/// 16, and a shape with M and K off every tile and K not a multiple of 4.
-/// The gradient values are those of a loss-scaled backward.
+/// The weight gradient of an f16-mixed layer, `x[K, M]^T @ dy[K, N]`, on the cooperative kernel at
+/// the shapes of full pretraining (M is the input width, K the tokens, N the output width): the
+/// 100M attention projection at micro-batch 8, the gate and up and the down projection at
+/// micro-batch 16, and a shape with M and K off every tile and K not a multiple of 4.
+// The gradient values are those of a loss-scaled backward.
 const DW_SHAPES: &[(usize, usize, usize)] = &[
     (768, 4096, 768),
     (768, 8192, 2048),
@@ -1744,10 +1743,10 @@ fn weight_gradient_on_coop_accumulates_into_out() {
     assert!(e16 > 2e-5, "route off: {e16:e} from the f16 reference");
 }
 
-/// The weight gradient takes the cooperative kernel while it is routed and the
-/// f32 kernel after `set_coop_routed(false)`: the first rounds `x` to f16, so
-/// its error against f64 is about 1e-3, the second's is f32 rounding. A plain
-/// `matmul_at` (what an f32 layer calls) stays on the f32 kernel either way.
+/// The weight gradient takes the cooperative kernel while it is routed and the f32 kernel after
+/// `set_coop_routed(false)`: the first rounds `x` to f16, so its error against f64 is about 1e-3,
+/// the second's is f32 rounding.
+// A plain `matmul_at` (what an f32 layer calls) stays on the f32 kernel either way.
 #[test]
 #[ignore = "needs a GPU; run with --ignored --test-threads=1"]
 fn weight_gradient_route_follows_the_coop_switch() {
@@ -1832,11 +1831,11 @@ fn weight_gradient_on_coop_flags_an_f16_overflow_in_x() {
     );
 }
 
-/// A `dy` value above 65504 sets the overflow flag in the cast of `dy` itself,
-/// so a layer whose input needs no gradient (and so runs no input-gradient
-/// product that would flag it) still counts the overflow. The f16 copy keeps
-/// the overflow as an infinity, so every weight gradient entry of that column
-/// of `dy` is not finite, which is what makes a loss scaler skip the step.
+/// A `dy` value above 65504 sets the overflow flag in the cast of `dy` itself, so a layer whose
+/// input needs no gradient (and so runs no input-gradient product that would flag it) still counts
+/// the overflow.
+// The f16 copy keeps the overflow as an infinity, so every weight gradient entry of that column of
+// `dy` is not finite, which is what makes a loss scaler skip the step.
 #[test]
 #[ignore = "needs a GPU; run with --ignored --test-threads=1"]
 fn weight_gradient_on_coop_flags_an_f16_overflow_in_dy() {
@@ -1878,11 +1877,11 @@ fn weight_gradient_on_coop_flags_an_f16_overflow_in_dy() {
     }
 }
 
-/// What the f16 rounding of `dy` does to small values, as the README and the
-/// doc comment of `matmul_at_mixed_into` state it: the smallest value kept is
-/// 2^-24 (5.96e-8, the smallest f16 subnormal), a value of at most 2^-25
-/// (2.98e-8) becomes 0, and a value just above 2^-25 becomes 2^-24. With
-/// x = 1 every entry of dW is the sum over K of the rounded `dy` of its column.
+/// What the f16 rounding of `dy` does to small values, as the README and the doc comment of
+/// `matmul_at_mixed_into` state it: the smallest value kept is 2^-24 (5.96e-8, the smallest f16
+/// subnormal), a value of at most 2^-25 (2.98e-8) becomes 0, and a value just above 2^-25 becomes
+/// 2^-24.
+// With x = 1 every entry of dW is the sum over K of the rounded `dy` of its column.
 #[test]
 #[ignore = "needs a GPU; run with --ignored --test-threads=1"]
 fn weight_gradient_on_coop_rounds_dy_to_f16_and_loses_tiny_values() {

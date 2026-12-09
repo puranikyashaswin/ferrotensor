@@ -498,17 +498,17 @@ fn flat_and_per_tensor_steps_agree_bit_for_bit_with_mixed_ranks() {
     }
 }
 
-/// Two AdamW steps at lr 0.1, beta1 0.9, no weight decay, on one weight of
-/// 1.0, with the gradient 1.0 and then 0.0. By hand, with eps 1e-8 left out:
-///
-/// step 1: m = 0.1, v = 1 - beta2, m_hat = 1, v_hat = 1, w = 1 - 0.1 = 0.9.
-/// step 2: m = 0.09, v = beta2 (1 - beta2), m_hat = 0.09 / 0.19 = 0.473684,
-/// v_hat = v / (1 - beta2^2) = beta2 / (1 + beta2).
-///
-/// beta2 0.5: v = 0.25, v_hat = 1/3, update 0.473684 / 0.577350 = 0.820445,
-/// w = 0.9 - 0.0820445 = 0.817955.
-/// beta2 0.999: v = 0.000999, v_hat = 0.999 / 1.999 = 0.499750, update
-/// 0.473684 / 0.706930 = 0.670058, w = 0.9 - 0.0670058 = 0.832994.
+/// Two AdamW steps at lr 0.1, beta1 0.9, no weight decay, on one weight of 1.0, with the gradient
+/// 1.0 and then 0.0.
+// By hand, with eps 1e-8 left out:
+//
+// step 1: m = 0.1, v = 1 - beta2, m_hat = 1, v_hat = 1, w = 1 - 0.1 = 0.9. step 2: m = 0.09, v =
+// beta2 (1 - beta2), m_hat = 0.09 / 0.19 = 0.473684, v_hat = v / (1 - beta2^2) = beta2 / (1 +
+// beta2).
+//
+// beta2 0.5: v = 0.25, v_hat = 1/3, update 0.473684 / 0.577350 = 0.820445, w = 0.9 - 0.0820445 =
+// 0.817955. beta2 0.999: v = 0.000999, v_hat = 0.999 / 1.999 = 0.499750, update 0.473684 / 0.706930
+// = 0.670058, w = 0.9 - 0.0670058 = 0.832994.
 #[test]
 #[ignore = "needs a GPU"]
 fn beta2_reaches_the_update_kernel() {
@@ -545,11 +545,10 @@ fn beta2_reaches_the_update_kernel() {
     }
 }
 
-/// The default weight decay of `AdamW::new` (0.01) reaches a tensor of two
-/// dimensions and spares one of one dimension. With lr 0.1 and a zero
-/// gradient, one step leaves a 1-D parameter of 1.0 at 1.0 and takes a 2-D
-/// parameter of 1.0 to 1 - 0.1 * 0.01 = 0.999. Before the change both became
-/// 0.999.
+/// The default weight decay of `AdamW::new` (0.01) reaches a tensor of two dimensions and spares
+/// one of one dimension.
+// With lr 0.1 and a zero gradient, one step leaves a 1-D parameter of 1.0 at 1.0 and takes a 2-D
+// parameter of 1.0 to 1 - 0.1 * 0.01 = 0.999. Before the change both became 0.999.
 #[test]
 #[ignore = "needs a GPU"]
 fn default_weight_decay_spares_one_dimensional_tensors() {

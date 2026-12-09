@@ -2931,11 +2931,10 @@ fn hostile_packs_exit_with_2_and_never_panic() {
     assert!(text(&out.stdout).contains("is a GGUF file, and this command needs a model directory"));
 }
 
-/// Token files for a held-out loss that falls and then rises: the training
-/// text walks a cycle of 12 tokens one step at a time, the held-out text walks
-/// the same 12 tokens five steps at a time. A model first learns that the 12
-/// tokens are the likely ones, then that each is followed by the next one of
-/// the training cycle, which the held-out text contradicts.
+/// Token files for a held-out loss that falls and then rises: the training text walks a cycle of 12
+/// tokens one step at a time, the held-out text walks the same 12 tokens five steps at a time.
+// A model first learns that the 12 tokens are the likely ones, then that each is followed by the
+// next one of the training cycle, which the held-out text contradicts.
 fn write_cycle_tokens(path: &Path, count: usize, stride: usize) {
     let bytes: Vec<u8> = (0..count)
         .flat_map(|i| ((4 + i * stride % 12) as u32).to_le_bytes())
@@ -3016,8 +3015,8 @@ fn summary_of(run: &Output) -> serde_json::Value {
     serde_json::from_str(&text(&run.stdout)).expect("train json")
 }
 
-/// The step with the lowest held-out loss among the evaluations after a step
-/// ran, and that loss. The first of equal losses wins.
+/// The step with the lowest held-out loss among the evaluations after a step ran, and that loss.
+// The first of equal losses wins.
 fn lowest_after_a_step(rows: &[(u64, f64)]) -> (u64, f64) {
     let mut best = (0, f64::INFINITY);
     for &(step, loss) in rows.iter().skip(1) {
@@ -3248,8 +3247,9 @@ fn kept_values(path: &Path) -> Option<(u64, f64)> {
     ))
 }
 
-/// Rewrites the adapter file at `path` without the kept step and loss, as a
-/// build without `--keep-best` wrote it. The tensors stay as they are.
+/// Rewrites the adapter file at `path` without the kept step and loss, as a build without
+/// `--keep-best` wrote it.
+// The tensors stay as they are.
 fn strip_kept_values(path: &Path) {
     let bytes = std::fs::read(path).expect("adapter");
     let n = u64::from_le_bytes(bytes[..8].try_into().expect("length")) as usize;

@@ -135,18 +135,17 @@ impl ComputeEngine {
         self.store_f16(ctx, src, dst, dst_offset, false)
     }
 
-    /// [`kv_store_f16`](Self::kv_store_f16) for an operand of a product,
-    /// starting at the first value of `dst`, with one difference: a value
-    /// that f16 cannot hold (beyond +-65504, an infinity or a NaN) is not
-    /// clamped. A finite one is stored as an infinity, so that the product is
-    /// not finite, and the overflow is counted in
-    /// [`coop_f16_overflows`](Self::coop_f16_overflows), as one in the `a`
-    /// operand of the cooperative-matrix matmul is.
+    /// [`kv_store_f16`](Self::kv_store_f16) for an operand of a product, starting at the first
+    /// value of `dst`, with one difference: a value that f16 cannot hold (beyond +-65504, an
+    /// infinity or a NaN) is not clamped.
     ///
     /// # Errors
     ///
     /// The errors of [`kv_store_f16`](Self::kv_store_f16), and an error when
     /// this device has no cooperative-matrix matmul (it has no counter).
+    // A finite one is stored as an infinity, so that the product is not finite, and the overflow is
+    // counted in [`coop_f16_overflows`](Self::coop_f16_overflows), as one in the `a` operand of the
+    // cooperative-matrix matmul is.
     pub(super) fn store_f16_operand(
         &self,
         ctx: &WgpuContext,

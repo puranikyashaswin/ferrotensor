@@ -21,7 +21,8 @@ use ferrotensor_loader::tokenizer::{
 };
 use ferrotensor_trainer::checkpoint::load_lora_checkpoint;
 use ferrotensor_trainer::data::{
-    append_chat_row, for_each_chat_row, skip_byte_order_mark, ChatLoss, ChatRow, BYTE_ORDER_MARK,
+    append_chat_row, for_each_chat_row, skip_byte_order_mark, ChatLoss, ChatRow, DataFileError,
+    BYTE_ORDER_MARK,
 };
 use ferrotensor_trainer::merge::MERGED_WEIGHTS_FILE;
 use ferrotensor_trainer::pretrain::{write_hf_weights, write_random_llama, LlamaSize};
@@ -415,10 +416,10 @@ const PARAMS_HEAD_SIZE: usize = 64;
 const PARAMS_RANGE: std::ops::RangeInclusive<usize> = 1_000_000..=2_000_000_000;
 /// The widths `--params` picks from, in multiples of [`PARAMS_HEAD_SIZE`].
 const PARAMS_HIDDEN_RANGE: std::ops::RangeInclusive<usize> = 128..=2048;
-/// The width is cbrt(target / this). A block holds about 12 x hidden^2
-/// weights, so with this constant the blocks take the target at a depth of
-/// about hidden / 64 layers; the embedding and the head then pull the real
-/// depth a little lower.
+/// The width is cbrt(target / this).
+// A block holds about 12 x hidden^2 weights, so with this constant the blocks take the target at a
+// depth of about hidden / 64 layers; the embedding and the head then pull the real depth a little
+// lower.
 const PARAMS_WIDTH_DIVISOR: f64 = 0.1875;
 /// How far the count of the shape may be from the target, in percent.
 const PARAMS_TOLERANCE_PERCENT: usize = 5;
@@ -448,22 +449,20 @@ impl Shape {
     }
 }
 
-/// The shape of about `target` weights for `vocab` tokens, within
-/// [`PARAMS_TOLERANCE_PERCENT`] percent of it.
-///
-/// The count is [`LlamaSize::parameters`], which holds the embedding and the
-/// output head (2 x vocab x hidden) before any layer. The widths are the
-/// multiples of 64 from 128 to 2048, tried from the one nearest to
-/// cbrt(target / 0.1875) outwards (the smaller on a tie). At each width the
-/// MLP is 8/3 of it, rounded to a multiple of 64, and the layer count (at
-/// least 2) is the one whose count is nearest to `target`, the smaller on a
-/// tie. The first width whose count is within the tolerance wins.
+/// The shape of about `target` weights for `vocab` tokens, within [`PARAMS_TOLERANCE_PERCENT`]
+/// percent of it.
 ///
 /// # Errors
 /// When no width lands within the tolerance. That happens when the tables of
 /// `vocab` tokens alone are above the target, and also when the target sits
 /// between two layer counts of the narrowest widths. The message names the
 /// nearest count and the smallest count that can be built.
+// The count is [`LlamaSize::parameters`], which holds the embedding and the output head (2 x vocab
+// x hidden) before any layer. The widths are the multiples of 64 from 128 to 2048, tried from the
+// one nearest to cbrt(target / 0.1875) outwards (the smaller on a tie). At each width the MLP is
+// 8/3 of it, rounded to a multiple of 64, and the layer count (at least 2) is the one whose count
+// is nearest to `target`, the smaller on a tie. The first width whose count is within the tolerance
+// wins.
 pub(crate) fn shape_for_params(target: usize, vocab: usize) -> std::result::Result<Shape, String> {
     let unit = PARAMS_HEAD_SIZE as f64;
     let ideal = (target as f64 / PARAMS_WIDTH_DIVISOR).cbrt();
@@ -618,33 +617,34 @@ fn classify(record: &serde_json::Value) -> DataMode {
     }
 }
 
-/// Decides how `path` is read. Only a `.json` or `.jsonl` file whose first
-/// record is an object with `prompt` or `messages` holds chat rows. A first
-/// record that starts with `{` but is no JSON also goes to the row reader,
-/// which names the line. A `.json` file that does not parse, and a `.json`
-/// or `.jsonl` file with no record, are errors. Every other file is text, as
-/// it is on develop, and so is a file that cannot be opened (the run names
-/// it later).
-fn data_mode(path: &Path) -> std::result::Result<DataMode, String> {
+/// Decides how `path` is read: as chat rows or as text.
+///
+/// # Errors
+///
+/// A [`DataFileError::Read`] if the file cannot be opened or read, else a
+/// [`DataFileError::Invalid`] for a `.json` file that does not parse and for a
+/// `.json` or `.jsonl` file with no record.
+fn data_mode(path: &Path) -> std::result::Result<DataMode, DataFileError> {
+    // Only a `.json` or `.jsonl` file whose first record is an object with
+    // `prompt` or `messages` holds chat rows. A first record that starts with
+    // `{` but is no JSON also goes to the row reader, which names the line.
+    // Every other file is text, as it is on develop.
     let json = match path.extension().and_then(|e| e.to_str()) {
         Some(e) if e.eq_ignore_ascii_case("json") => true,
         Some(e) if e.eq_ignore_ascii_case("jsonl") => false,
         _ => return Ok(DataMode::Text),
     };
-    let name = path.display();
-    let Ok(file) = File::open(path) else {
-        return Ok(DataMode::Text);
-    };
+    let file = File::open(path).map_err(|e| DataFileError::from_io(&e))?;
     let mut reader = BufReader::new(file);
-    skip_byte_order_mark(&mut reader).map_err(|e| format!("{name}: {e}"))?;
-    let no_rows = || format!("{name}: holds no usable examples");
+    skip_byte_order_mark(&mut reader).map_err(|e| DataFileError::from_io(&e))?;
+    let no_rows = || DataFileError::Invalid("holds no usable examples".to_string());
     if !json {
         let mut line = Vec::new();
         loop {
             line.clear();
             if reader
                 .read_until(b'\n', &mut line)
-                .map_err(|e| format!("{name}: {e}"))?
+                .map_err(|e| DataFileError::from_io(&e))?
                 == 0
             {
                 return Err(no_rows());
@@ -662,19 +662,20 @@ fn data_mode(path: &Path) -> std::result::Result<DataMode, String> {
         }
     }
     let first_byte = loop {
-        let buffer = reader.fill_buf().map_err(|e| format!("{name}: {e}"))?;
+        let buffer = reader.fill_buf().map_err(|e| DataFileError::from_io(&e))?;
         match buffer.first() {
             Some(byte) if byte.is_ascii_whitespace() => reader.consume(1),
             other => break other.copied(),
         }
     };
+    let json_failure = |e: serde_json::Error| DataFileError::from_json(&e, e.to_string());
     let mut parser = serde_json::Deserializer::from_reader(reader);
     let mode = match first_byte {
         Some(b'[') => {
             use serde::Deserializer as _;
             match (&mut parser)
                 .deserialize_seq(FirstElement)
-                .map_err(|e| format!("{name}: {e}"))?
+                .map_err(json_failure)?
             {
                 Some(first) => classify(&first),
                 None => return Err(no_rows()),
@@ -682,18 +683,30 @@ fn data_mode(path: &Path) -> std::result::Result<DataMode, String> {
         }
         Some(b'{') => {
             use serde::Deserialize as _;
-            classify(
-                &serde_json::Value::deserialize(&mut parser).map_err(|e| format!("{name}: {e}"))?,
-            )
+            classify(&serde_json::Value::deserialize(&mut parser).map_err(json_failure)?)
         }
         _ => {
             use serde::Deserialize as _;
-            serde::de::IgnoredAny::deserialize(&mut parser).map_err(|e| format!("{name}: {e}"))?;
+            serde::de::IgnoredAny::deserialize(&mut parser).map_err(json_failure)?;
             DataMode::Text
         }
     };
-    parser.end().map_err(|e| format!("{name}: {e}"))?;
+    parser.end().map_err(json_failure)?;
     Ok(mode)
+}
+
+/// The error `pretrain` exits with when `--data` at `path` failed with `error`.
+// A missing file and bad content are invalid input (exit code 2); any other read failure is a
+// runtime failure (exit code 1).
+fn data_failure(path: &Path, error: DataFileError) -> Box<dyn std::error::Error> {
+    match error {
+        DataFileError::Read {
+            kind: std::io::ErrorKind::NotFound,
+            ..
+        } => unmet(format!("dataset file {} does not exist", path.display())),
+        DataFileError::Read { message, .. } => format!("{}: {message}", path.display()).into(),
+        DataFileError::Invalid(message) => unmet(format!("{}: {message}", path.display())),
+    }
 }
 
 /// The note for a `.json` or `.jsonl` file that starts with an object that
@@ -712,17 +725,14 @@ fn plain_text_note(path: &Path, mode: DataMode) -> Option<String> {
 fn mode_of(args: &PretrainArgs) -> Result<DataMode> {
     match args.mode {
         Some(mode) => Ok(mode),
-        None => data_mode(&args.data).map_err(unmet),
+        None => data_mode(&args.data).map_err(|e| data_failure(&args.data, e)),
     }
 }
 
-/// The vocabulary size `args` asks for, or the flag that is out of range.
-fn vocab_size(args: &PretrainArgs) -> Result<usize> {
-    vocab_for(
-        args.tokenizer,
-        args.vocab_size,
-        mode_of(args)? == DataMode::Rows,
-    )
+/// The vocabulary size `args` asks for with `--data` read in `mode`, or the
+/// flag that is out of range.
+fn vocab_size(args: &PretrainArgs, mode: DataMode) -> Result<usize> {
+    vocab_for(args.tokenizer, args.vocab_size, mode == DataMode::Rows)
 }
 
 /// The vocabulary size of `tokenizer` and `size`, for chat `rows` or text.
@@ -755,13 +765,12 @@ pub(crate) fn vocab_for(
 /// Bytes per MiB.
 const MIB: u64 = 1024 * 1024;
 
-/// The GPU memory that the weights, the gradients and the optimizer moments
-/// of `size` take, and no activation, batch or temporary buffer: a run needs
-/// at least this much. Every value has an f32 weight and an f32 gradient (8
-/// bytes) and AdamW's two f32 moments (8 bytes); Muon keeps one moment (4
-/// bytes) for each block projection, as [`is_muon_param`] selects them.
-/// `--precision f16-mixed` adds an f16 copy (2 bytes) of each block
-/// projection and of the output head.
+/// The GPU memory that the weights, the gradients and the optimizer moments of `size` take, and no
+/// activation, batch or temporary buffer: a run needs at least this much.
+// Every value has an f32 weight and an f32 gradient (8 bytes) and AdamW's two f32 moments (8
+// bytes); Muon keeps one moment (4 bytes) for each block projection, as [`is_muon_param`] selects
+// them. `--precision f16-mixed` adds an f16 copy (2 bytes) of each block projection and of the
+// output head.
 pub(crate) fn training_floor_bytes(
     size: &LlamaSize,
     optimizer: OptimizerKind,
@@ -788,14 +797,14 @@ pub(crate) fn training_floor_bytes(
         .sum()
 }
 
-/// Refuses a run whose `floor_bytes` (see [`training_floor_bytes`]) are more
-/// than a known memory budget (a flag, the NVIDIA query or the share of system
-/// RAM of a GPU that shares it), unless `force` is set, which prints the
-/// shortfall and goes on. An assumed budget prints a note and goes on.
+/// Refuses a run whose `floor_bytes` (see [`training_floor_bytes`]) are more than a known memory
+/// budget (a flag, the NVIDIA query or the share of system RAM of a GPU that shares it), unless
+/// `force` is set, which prints the shortfall and goes on.
 ///
 /// # Errors
 /// An exit-code-2 error that names the needed MiB, the budget and where it
 /// came from.
+// An assumed budget prints a note and goes on.
 fn check_training_floor(
     parameters: usize,
     floor_bytes: u64,
@@ -860,9 +869,10 @@ fn check_head_size(hidden: usize, heads: usize) -> Result<()> {
     Ok(())
 }
 
-/// The model `args` asks for, or the flag that is out of range.
-fn model_size(args: &PretrainArgs) -> Result<LlamaSize> {
-    let vocab = vocab_size(args)?;
+/// The model `args` asks for with `--data` read in `mode`, or the flag that is
+/// out of range.
+fn model_size(args: &PretrainArgs, mode: DataMode) -> Result<LlamaSize> {
+    let vocab = vocab_size(args, mode)?;
     shape_of(
         args.params,
         [args.layers, args.hidden, args.heads],
@@ -1074,56 +1084,42 @@ fn train_args(args: &PretrainArgs, seq_len: usize, settings: &Settings) -> Train
     }
 }
 
+/// The settings for the run, from the memory budget when one is known.
+///
+/// # Errors
+/// An exit-code-2 error when the weights, gradients and optimizer state of
+/// `size` do not fit the budget, or when no configuration fits it.
+fn check_memory(args: &PretrainArgs, size: &LlamaSize, seq_len: usize) -> Result<Settings> {
+    // The decision needs only the shape and the budget, so it runs before
+    // `--data` is opened. `size` is the one of a text run: chat rows add the
+    // two ChatML tokens, so for them the floor is a little low.
+    let mut settings = Settings::asked(args);
+    // The budget is only known with an adapter or a budget flag; without
+    // either, `train` reports the missing GPU.
+    if let Some((adapter, budget)) = crate::plan::known_budget(&args.budget) {
+        let floor = training_floor_bytes(size, args.optimizer, args.precision);
+        check_training_floor(size.parameters(), floor, &budget, args.force)?;
+        // A zero batch or accumulation is for `train` to refuse, as before.
+        if args.batch_size != Some(0) && args.grad_accum != Some(0) {
+            settings = plan_settings(args, size, seq_len, adapter.as_ref(), &budget)?;
+        }
+    }
+    Ok(settings)
+}
+
 /// Runs `ferrotensor pretrain`: writes the tokenizer, `config.json` and a
 /// random model in [`INIT_DIR`] (unless resuming), encodes the corpus,
 /// trains, and exports the trained weights as `model.safetensors`.
 pub async fn run(mut args: PretrainArgs) -> Result<()> {
     check_adam_beta2(args.adam_beta2)?;
-    let mode = mode_of(&args)?;
-    args.mode = Some(mode);
-    let size = model_size(&args)?;
-    if args.params.is_some() {
-        eprintln!(
-            "{} parameters: {} layers, hidden {}, {} heads, MLP {}",
-            with_commas(size.parameters()),
-            size.layers,
-            size.hidden,
-            size.heads,
-            size.mlp_hidden
-        );
-    }
-    if args.loss_on.is_some() && mode != DataMode::Rows {
-        return Err(unmet(
-            "--loss-on needs rows in --data: a .jsonl file or a .json array whose first record is an object with \"prompt\" or \"messages\"",
-        ));
-    }
+    // Everything up to the memory decision comes from the flags alone.
+    let flag_size = model_size(&args, DataMode::Text)?;
     let seq_len = args.seq_len.unwrap_or(args.context);
     if !(2..=args.context).contains(&seq_len) {
         return Err(unmet(format!(
             "--seq-len must be between 2 and --context {}",
             args.context
         )));
-    }
-    // The memory decision needs only the shape and the budget, so it comes
-    // before the data is opened. The budget is only known with an adapter or a budget flag; without
-    // either, `train` reports the missing GPU.
-    let mut settings = Settings::asked(&args);
-    if let Some((adapter, budget)) = crate::plan::known_budget(&args.budget) {
-        let floor = training_floor_bytes(&size, args.optimizer, args.precision);
-        check_training_floor(size.parameters(), floor, &budget, args.force)?;
-        // A zero batch or accumulation is for `train` to refuse, as before.
-        if args.batch_size != Some(0) && args.grad_accum != Some(0) {
-            settings = plan_settings(&args, &size, seq_len, adapter.as_ref(), &budget)?;
-        }
-    }
-    if !args.data.is_file() {
-        return Err(unmet(format!(
-            "dataset file {} does not exist",
-            args.data.display()
-        )));
-    }
-    if let Some(note) = plain_text_note(&args.data, mode) {
-        eprintln!("{note}");
     }
     let weights_path = args.out.join(MERGED_WEIGHTS_FILE);
     let trained_path = args.out.join("trained_weights.safetensors");
@@ -1139,6 +1135,36 @@ pub async fn run(mut args: PretrainArgs) -> Result<()> {
             "{} already holds a model; pass --resume to continue it, or choose a new --out",
             args.out.display()
         )));
+    }
+    let settings = check_memory(&args, &flag_size, seq_len)?;
+    // Only now is `--data` opened.
+    match fs::metadata(&args.data) {
+        Ok(meta) if meta.is_file() => {}
+        Ok(_) => {
+            return Err(unmet(format!("{} is not a file", args.data.display())));
+        }
+        Err(e) => return Err(data_failure(&args.data, DataFileError::from_io(&e))),
+    }
+    let mode = mode_of(&args)?;
+    args.mode = Some(mode);
+    let size = model_size(&args, mode)?;
+    if args.params.is_some() {
+        eprintln!(
+            "{} parameters: {} layers, hidden {}, {} heads, MLP {}",
+            with_commas(size.parameters()),
+            size.layers,
+            size.hidden,
+            size.heads,
+            size.mlp_hidden
+        );
+    }
+    if args.loss_on.is_some() && mode != DataMode::Rows {
+        return Err(unmet(
+            "--loss-on needs rows in --data: a .jsonl file or a .json array whose first record is an object with \"prompt\" or \"messages\"",
+        ));
+    }
+    if let Some(note) = plain_text_note(&args.data, mode) {
+        eprintln!("{note}");
     }
     tokenize_corpus(&args, &size)?;
 
@@ -1201,7 +1227,7 @@ fn tokenize_corpus(args: &PretrainArgs, size: &LlamaSize) -> Result<()> {
         return tokenize_rows(args, size);
     }
     let corpus =
-        fs::read(&args.data).map_err(|e| format!("cannot read {}: {e}", args.data.display()))?;
+        fs::read(&args.data).map_err(|e| data_failure(&args.data, DataFileError::from_io(&e)))?;
     // An editor on Windows may write a byte order mark: it is no text.
     let corpus = corpus.strip_prefix(&BYTE_ORDER_MARK).unwrap_or(&corpus);
     let bpe_text = match args.tokenizer {
@@ -1266,11 +1292,11 @@ fn tokenize_corpus(args: &PretrainArgs, size: &LlamaSize) -> Result<()> {
     Ok(())
 }
 
-/// Adds the words of `row` to `corpus`, as the encoder meets them: each turn
-/// is the segment `role\ntext` between ChatML tokens, and the line break after
-/// each closing token is a segment of its own. The ChatML tokens are left
-/// out, but the role words and the line breaks are counted, so that the
-/// merges make them cheap.
+/// Adds the words of `row` to `corpus`, as the encoder meets them: each turn is the segment
+/// `role\ntext` between ChatML tokens, and the line break after each closing token is a segment of
+/// its own.
+// The ChatML tokens are left out, but the role words and the line breaks are counted, so that the
+// merges make them cheap.
 fn count_row_words(corpus: &mut BpeCorpus, row: &ChatRow) -> std::result::Result<(), String> {
     let turns = row.turns();
     for (role, text) in &turns {
@@ -1279,20 +1305,19 @@ fn count_row_words(corpus: &mut BpeCorpus, row: &ChatRow) -> std::result::Result
     corpus.add_segment("\n", turns.len() as u64)
 }
 
-/// The chat-rows half of [`tokenize_corpus`]: reads the rows, writes the
-/// tokenizer with the ChatML tokens and the initial model unless resuming,
-/// and writes the rendered, packed rows to `tokens.bin` and their loss mask
-/// to `loss_mask.bin`. The file is read a line at a time, twice at most (once
-/// to check the rows and learn the BPE merges, once to render them), so
-/// a `.jsonl` file is never held in memory. A `.json` array is different: it
-/// is read whole, on both passes.
+/// The chat-rows half of [`tokenize_corpus`]: reads the rows, writes the tokenizer with the ChatML
+/// tokens and the initial model unless resuming, and writes the rendered, packed rows to
+/// `tokens.bin` and their loss mask to `loss_mask.bin`.
+// The file is read a line at a time, twice at most (once to check the rows and learn the BPE
+// merges, once to render them), so a `.jsonl` file is never held in memory. A `.json` array is
+// different: it is read whole, on both passes.
 fn tokenize_rows(args: &PretrainArgs, size: &LlamaSize) -> Result<()> {
     let json_array = args
         .data
         .extension()
         .and_then(|e| e.to_str())
         .is_some_and(|e| e.eq_ignore_ascii_case("json"));
-    let read_error = |e: String| unmet(format!("{}: {e}", args.data.display()));
+    let read_error = |e: DataFileError| data_failure(&args.data, e);
     if !args.resume {
         let learn = args.tokenizer == TokenizerKind::Bpe;
         let mut corpus = BpeCorpus::default();
@@ -1373,8 +1398,8 @@ fn tokenize_rows(args: &PretrainArgs, size: &LlamaSize) -> Result<()> {
         Ok(())
     })
     .map_err(read_error)?;
-    token_file.flush()?;
-    mask_file.flush()?;
+    sync_writer(token_file)?;
+    sync_writer(mask_file)?;
     if rows == 0 {
         return Err(unmet(format!("{} holds no rows", args.data.display())));
     }
@@ -1430,11 +1455,13 @@ fn write_tokens(
         tokens.write_all(&id?.to_le_bytes())?;
         count += 1;
     }
-    tokens
-        .into_inner()
-        .map_err(|e| e.into_error())?
-        .sync_all()?;
+    sync_writer(tokens)?;
     Ok(count)
+}
+
+/// Flushes `writer` and syncs its file to disk.
+fn sync_writer(writer: BufWriter<File>) -> std::io::Result<()> {
+    writer.into_inner().map_err(|e| e.into_error())?.sync_all()
 }
 
 #[cfg(test)]
@@ -1492,11 +1519,10 @@ mod tests {
         assert_eq!(DEFAULT_ADAM_BETA2, 0.999);
     }
 
-    /// `shape_for_params` at vocabulary 8192, with the shape and the count worked
-    /// out by hand. The count is 2 x 8192 x h (embedding and head) + h (final
-    /// norm) + layers x (4 h^2 + 3 h m + 2 h): an untied head, as `LlamaSize`
-    /// counts it. The hidden size is the multiple of 64 nearest to
-    /// cbrt(target / 0.1875) and m is 8/3 of it rounded to a multiple of 64.
+    /// `shape_for_params` at vocabulary 8192, with the shape and the count worked out by hand.
+    // The count is 2 x 8192 x h (embedding and head) + h (final norm) + layers x (4 h^2 + 3 h m + 2
+    // h): an untied head, as `LlamaSize` counts it. The hidden size is the multiple of 64 nearest
+    // to cbrt(target / 0.1875) and m is 8/3 of it rounded to a multiple of 64.
     #[test]
     fn the_shape_for_each_target_is_the_hand_computed_one() {
         // (target, layers, hidden, heads, mlp_hidden, real count)
@@ -1530,12 +1556,12 @@ mod tests {
         }
     }
 
-    /// The parameter count of a model, written out from the architecture and
-    /// not taken from `LlamaSize`: the embedding table (vocab x hidden), per
-    /// layer the four attention projections (4 h^2), the three MLP projections
-    /// (3 h m) and the two norm scales (2 h), the final norm (h), and the output
-    /// head (vocab x hidden). The head is its own matrix: the model builder
-    /// writes `lm_head.weight` and `tie_word_embeddings` is false.
+    /// The parameter count of a model, written out from the architecture and not taken from
+    /// `LlamaSize`: the embedding table (vocab x hidden), per layer the four attention projections
+    /// (4 h^2), the three MLP projections (3 h m) and the two norm scales (2 h), the final norm
+    /// (h), and the output head (vocab x hidden).
+    // The head is its own matrix: the model builder writes `lm_head.weight` and
+    // `tie_word_embeddings` is false.
     fn architecture_count(shape: Shape, vocab: usize) -> usize {
         let (h, m, layers) = (shape.hidden, shape.mlp_hidden, shape.layers);
         let embedding = vocab * h;
@@ -1654,10 +1680,10 @@ mod tests {
         }
     }
 
-    /// The reviewer's first case. At vocabulary 32,000 the embedding and the
-    /// head alone are 8,192,000 weights at the narrowest width, so one million
-    /// cannot be reached: the smallest model has 8,569,472 (2 layers, hidden
-    /// 128, MLP 320: 2 x 32,000 x 128 + 128 + 2 x 188,672).
+    /// The reviewer's first case.
+    // At vocabulary 32,000 the embedding and the head alone are 8,192,000 weights at the narrowest
+    // width, so one million cannot be reached: the smallest model has 8,569,472 (2 layers, hidden
+    // 128, MLP 320: 2 x 32,000 x 128 + 128 + 2 x 188,672).
     #[test]
     fn a_target_below_the_embedding_is_refused_with_the_smallest_count() {
         let message =
@@ -1794,7 +1820,7 @@ mod tests {
             .chain(extra.iter().copied())
             .collect();
         let args = parse(&all);
-        let size = model_size(&args).expect("size");
+        let size = model_size(&args, mode_of(&args).expect("mode")).expect("size");
         tokenize_corpus(&args, &size).expect("tokenize");
         (args, size)
     }
@@ -2046,9 +2072,9 @@ mod tests {
         bytes.div_ceil(1024 * 1024)
     }
 
-    /// Four f32 copies of every weight: the weight, its gradient and the two
-    /// AdamW moments, 16 bytes each. 995,865,408 x 16 = 15,933,846,528 bytes,
-    /// which is 15,195.7 MiB and rounds up to 15,196 MiB.
+    /// Four f32 copies of every weight: the weight, its gradient and the two AdamW moments, 16
+    /// bytes each.
+    // 995,865,408 x 16 = 15,933,846,528 bytes, which is 15,195.7 MiB and rounds up to 15,196 MiB.
     #[test]
     fn the_floor_of_the_1b_shape_is_four_f32_copies() {
         let bytes = training_floor_bytes(&one_billion(), OptimizerKind::Adamw, Precision::F32);
@@ -2253,7 +2279,8 @@ mod tests {
             match expected {
                 Mode(mode) => assert_eq!(got, Ok(mode), "{name}: {content:?}"),
                 Error(words) => {
-                    let error = got.expect_err(&format!("{name}: {content:?}"));
+                    let failure = got.expect_err(&format!("{name}: {content:?}"));
+                    let error = data_failure(Path::new(&flags[1]), failure).to_string();
                     assert!(
                         error.contains(words) && error.contains(name),
                         "{name}: {content:?}: {error}"
@@ -2262,6 +2289,47 @@ mod tests {
             }
             fs::remove_dir_all(&dir).expect("clean up");
         }
+    }
+
+    /// The path, the I/O error and the exit code `pretrain` gives it.
+    fn exit_of(kind: std::io::ErrorKind) -> (String, crate::Exit) {
+        let error = data_failure(
+            Path::new("/data/corpus.txt"),
+            DataFileError::from_io(&std::io::Error::from(kind)),
+        );
+        (error.to_string(), crate::Exit::for_error(&*error))
+    }
+
+    #[test]
+    fn a_missing_data_file_exits_with_2_and_any_other_read_failure_with_1() {
+        let (message, exit) = exit_of(std::io::ErrorKind::NotFound);
+        assert_eq!(message, "dataset file /data/corpus.txt does not exist");
+        assert_eq!(exit, crate::Exit::Unmet);
+        let (message, exit) = exit_of(std::io::ErrorKind::PermissionDenied);
+        assert_eq!(message, "/data/corpus.txt: permission denied");
+        assert_eq!(exit, crate::Exit::RuntimeError);
+        let (_, exit) = exit_of(std::io::ErrorKind::UnexpectedEof);
+        assert_eq!(exit, crate::Exit::RuntimeError);
+        // Content that is not UTF-8 or not JSON is the caller's to fix.
+        let invalid = DataFileError::Invalid("line 2: cannot read it".to_string());
+        let error = data_failure(Path::new("/data/corpus.jsonl"), invalid);
+        assert_eq!(
+            error.to_string(),
+            "/data/corpus.jsonl: line 2: cannot read it"
+        );
+        assert_eq!(crate::Exit::for_error(&*error), crate::Exit::Unmet);
+    }
+
+    #[test]
+    fn a_data_file_that_cannot_be_opened_is_not_read_as_text() {
+        let (dir, flags) = workdir("no-open", "rows.jsonl", TWO_ROWS);
+        fs::remove_file(&flags[1]).expect("remove");
+        let error = data_mode(Path::new(&flags[1])).expect_err("no file");
+        assert!(
+            matches!(&error, DataFileError::Read { kind, .. } if *kind == std::io::ErrorKind::NotFound),
+            "{error:?}"
+        );
+        fs::remove_dir_all(&dir).expect("clean up");
     }
 
     #[test]
@@ -2273,7 +2341,7 @@ mod tests {
         assert_eq!(data_mode(Path::new(&flags[1])), Ok(DataMode::Rows));
         let all: Vec<&str> = flags.iter().map(String::as_str).collect();
         let args = parse(&all);
-        let size = model_size(&args).expect("size");
+        let size = model_size(&args, DataMode::Rows).expect("size");
         let error = tokenize_corpus(&args, &size)
             .expect_err("a line that is not UTF-8 trained")
             .to_string();

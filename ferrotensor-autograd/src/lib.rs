@@ -2483,9 +2483,8 @@ fn decays(shape: &[usize]) -> bool {
 }
 
 /// AdamW optimizer running its update as one GPU kernel per parameter.
-///
-/// [`weight_decay`](Self::weight_decay) applies to the parameters of two or
-/// more dimensions only; the others (norm gains, biases) are not decayed.
+// [`weight_decay`](Self::weight_decay) applies to the parameters of two or more dimensions only;
+// the others (norm gains, biases) are not decayed.
 pub struct AdamW {
     /// Engine that runs the update kernel.
     pub engine: Arc<ComputeEngine>,

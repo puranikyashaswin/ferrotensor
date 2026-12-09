@@ -341,16 +341,15 @@ pub const CHATML_START_TOKEN: &str = "<|im_start|>";
 /// end-of-sequence id.
 pub const CHATML_END_TOKEN: &str = "<|im_end|>";
 
-/// `tokenizer` with [`CHATML_START_TOKEN`] and [`CHATML_END_TOKEN`] added as
-/// special tokens at the next two ids after the ones it has, so that
-/// `ferrotensor chat` accepts it. Each is one id, and text that holds the
-/// marker encodes to that id. The tokens are also entered in `model.vocab`,
-/// as GPT-2 does for its end-of-text token, so that the Hugging Face loader
-/// finds each at the id the file gives it and prints no warning.
+/// `tokenizer` with [`CHATML_START_TOKEN`] and [`CHATML_END_TOKEN`] added as special tokens at the
+/// next two ids after the ones it has, so that `ferrotensor chat` accepts it.
 ///
 /// # Errors
 ///
 /// If `tokenizer` has no `model.vocab` map, or already has either token.
+// Each is one id, and text that holds the marker encodes to that id. The tokens are also entered in
+// `model.vocab`, as GPT-2 does for its end-of-text token, so that the Hugging Face loader finds
+// each at the id the file gives it and prints no warning.
 pub fn with_chatml_tokens(mut tokenizer: serde_json::Value) -> Result<serde_json::Value, String> {
     let vocab = tokenizer["model"]["vocab"]
         .as_object()

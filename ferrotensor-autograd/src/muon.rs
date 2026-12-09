@@ -124,9 +124,9 @@ impl Muon {
         self.matrices.len()
     }
 
-    /// Sets the decoupled weight decay of both optimizers. The matrices that
-    /// Muon updates decay; AdamW decays only the other parameters of two or
-    /// more dimensions (the embedding, the output head), not norm gains.
+    /// Sets the decoupled weight decay of both optimizers.
+    // The matrices that Muon updates decay; AdamW decays only the other parameters of two or more
+    // dimensions (the embedding, the output head), not norm gains.
     pub fn set_weight_decay(&mut self, weight_decay: f32) {
         self.adamw.weight_decay = weight_decay;
     }

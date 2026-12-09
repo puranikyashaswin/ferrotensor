@@ -6,6 +6,7 @@
 //! and reversed text.
 
 use ratatui::style::{Color, Modifier, Style};
+use std::ffi::OsString;
 
 /// How many colours the terminal takes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -22,15 +23,23 @@ pub enum ColorMode {
 
 impl ColorMode {
     /// The mode for these environment variables, read through `get`.
-    pub fn from_env(get: impl Fn(&str) -> Option<String>) -> Self {
+    pub fn from_env(get: impl Fn(&str) -> Option<OsString>) -> Self {
+        // A value that is not Unicode still counts as set: the names are
+        // looked up with `var_os`, and the text is compared as lossy UTF-8.
         if get("NO_COLOR").is_some_and(|v| !v.is_empty()) {
             return Self::Mono;
         }
-        let term = get("TERM").unwrap_or_default();
+        let term = get("TERM")
+            .unwrap_or_default()
+            .to_string_lossy()
+            .into_owned();
         if term == "dumb" {
             return Self::Mono;
         }
-        let colorterm = get("COLORTERM").unwrap_or_default().to_lowercase();
+        let colorterm = get("COLORTERM")
+            .unwrap_or_default()
+            .to_string_lossy()
+            .to_lowercase();
         // Windows Terminal sets no COLORTERM, but it sets WT_SESSION and draws
         // 24-bit colour.
         let windows_terminal = get("WT_SESSION").is_some_and(|v| !v.is_empty());
@@ -65,7 +74,7 @@ pub struct Theme {
 impl Theme {
     /// The theme for the terminal this process runs in.
     pub fn detect() -> Self {
-        Self::new(ColorMode::from_env(|name| std::env::var(name).ok()))
+        Self::new(ColorMode::from_env(|name| std::env::var_os(name)))
     }
 
     /// The theme for `mode`.
@@ -274,11 +283,27 @@ mod tests {
     use std::collections::HashMap;
 
     fn mode(vars: &[(&str, &str)]) -> ColorMode {
-        let vars: HashMap<String, String> = vars
+        let vars: HashMap<String, OsString> = vars
             .iter()
-            .map(|(k, v)| ((*k).to_string(), (*v).to_string()))
+            .map(|(k, v)| ((*k).to_string(), OsString::from(v)))
             .collect();
         ColorMode::from_env(|name| vars.get(name).cloned())
+    }
+
+    /// A value that is not Unicode is still a value: `NO_COLOR` set to one
+    /// turns the colours off, and an unreadable `TERM` is no 256-colour one.
+    #[cfg(unix)]
+    #[test]
+    fn a_value_that_is_not_unicode_still_counts() {
+        use std::os::unix::ffi::OsStringExt as _;
+        let not_unicode = OsString::from_vec(vec![0x66, 0xff, 0x6f]);
+        let with = |name: &'static str| {
+            let value = not_unicode.clone();
+            ColorMode::from_env(move |asked| (asked == name).then(|| value.clone()))
+        };
+        assert_eq!(with("NO_COLOR"), ColorMode::Mono);
+        assert_eq!(with("TERM"), ColorMode::Ansi16);
+        assert_eq!(with("COLORTERM"), ColorMode::Ansi16);
     }
 
     #[test]

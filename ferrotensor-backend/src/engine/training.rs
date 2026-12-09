@@ -83,8 +83,8 @@ pub struct AdamParams {
     pub weight_decay: f32,
     /// 1-based step number, used for bias correction.
     pub t: f32,
-    /// Padding to a 16-byte multiple; set to zero. The engine writes the
-    /// element range of the dispatch over these eight bytes.
+    /// Padding to a 16-byte multiple; set to zero.
+    // The engine writes the element range of the dispatch over these eight bytes.
     pub _pad: [f32; 2],
 }
 
@@ -151,14 +151,13 @@ impl ComputeEngine {
         );
     }
 
-    /// [`adamw_update`](Self::adamw_update) on the elements `range` of the
-    /// buffers alone; the others are not read or written. A flat buffer of
-    /// several tensors takes one dispatch per run of tensors that share
-    /// `params`.
+    /// [`adamw_update`](Self::adamw_update) on the elements `range` of the buffers alone; the
+    /// others are not read or written.
     ///
     /// # Errors
     /// When the start or the end of `range` does not fit the 32-bit element
     /// index of the kernel. Nothing is dispatched then.
+    // A flat buffer of several tensors takes one dispatch per run of tensors that share `params`.
     #[expect(
         clippy::too_many_arguments,
         reason = "the five buffers and the settings of one kernel, plus the range"
