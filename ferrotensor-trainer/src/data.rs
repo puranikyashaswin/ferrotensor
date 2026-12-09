@@ -747,6 +747,53 @@ pub fn skip_byte_order_mark(reader: &mut impl BufRead) -> std::io::Result<()> {
     Ok(())
 }
 
+/// Why a data file could not be read.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DataFileError {
+    /// The file could not be opened or read.
+    Read {
+        /// The kind of the I/O error: a missing file or any other failure.
+        kind: std::io::ErrorKind,
+        /// What failed, without the file name.
+        message: String,
+    },
+    /// The content is not usable: not UTF-8, not valid JSON, or a bad row.
+    Invalid(String),
+}
+
+impl DataFileError {
+    /// The read failure that `error` reports.
+    pub fn from_io(error: &std::io::Error) -> Self {
+        Self::Read {
+            kind: error.kind(),
+            message: error.to_string(),
+        }
+    }
+
+    /// The failure of a JSON parser with `message`: a read failure if the
+    /// parser lost its reader, else invalid content.
+    pub fn from_json(error: &serde_json::Error, message: String) -> Self {
+        if error.classify() == serde_json::error::Category::Io {
+            Self::Read {
+                kind: error.io_error_kind().unwrap_or(std::io::ErrorKind::Other),
+                message,
+            }
+        } else {
+            Self::Invalid(message)
+        }
+    }
+}
+
+impl std::fmt::Display for DataFileError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Read { message, .. } | Self::Invalid(message) => f.write_str(message),
+        }
+    }
+}
+
+impl std::error::Error for DataFileError {}
+
 /// Calls `visit` with each row of the chat dataset at `path`, in order, and
 /// returns how many there were. With `json_array` the file is one JSON array
 /// of rows; otherwise it has one row per line (blank lines are skipped) and is
@@ -754,25 +801,30 @@ pub fn skip_byte_order_mark(reader: &mut impl BufRead) -> std::io::Result<()> {
 ///
 /// # Errors
 ///
-/// If the file cannot be read or holds a bad row, or `visit` fails. The
-/// message names the line (JSONL, also when the line is not UTF-8) or the
+/// [`DataFileError::Read`] if the file cannot be opened or read, else
+/// [`DataFileError::Invalid`] if it holds a bad row (a line that is not UTF-8
+/// included) or `visit` fails. The message names the line (JSONL) or the
 /// position (array) of the row; the caller adds the file name.
 pub fn for_each_chat_row(
     path: &Path,
     json_array: bool,
     mut visit: impl FnMut(ChatRow) -> Result<(), String>,
-) -> Result<usize, String> {
-    let file = fs::File::open(path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+) -> Result<usize, DataFileError> {
+    let file = fs::File::open(path).map_err(|e| DataFileError::from_io(&e))?;
     let mut reader = BufReader::new(file);
-    skip_byte_order_mark(&mut reader)
-        .map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+    skip_byte_order_mark(&mut reader).map_err(|e| DataFileError::from_io(&e))?;
     let mut count = 0;
     if json_array {
-        let rows = serde_json::from_reader::<_, Vec<RawChatRow>>(reader)
-            .map_err(|e| format!("expected a JSON array of {CHAT_ROW_SHAPE} objects: {e}"))?;
+        let rows = serde_json::from_reader::<_, Vec<RawChatRow>>(reader).map_err(|e| {
+            DataFileError::from_json(
+                &e,
+                format!("expected a JSON array of {CHAT_ROW_SHAPE} objects: {e}"),
+            )
+        })?;
         for (index, raw) in rows.into_iter().enumerate() {
-            let row = ChatRow::from_raw(raw).map_err(|e| format!("row {}: {e}", index + 1))?;
-            visit(row).map_err(|e| format!("row {}: {e}", index + 1))?;
+            let row = ChatRow::from_raw(raw)
+                .map_err(|e| DataFileError::Invalid(format!("row {}: {e}", index + 1)))?;
+            visit(row).map_err(|e| DataFileError::Invalid(format!("row {}: {e}", index + 1)))?;
             count += 1;
         }
         return Ok(count);
@@ -781,9 +833,18 @@ pub fn for_each_chat_row(
     let mut line_no = 0;
     loop {
         line.clear();
-        let read = reader
-            .read_line(&mut line)
-            .map_err(|e| format!("line {}: cannot read it: {e}", line_no + 1))?;
+        let read = reader.read_line(&mut line).map_err(|e| {
+            let message = format!("line {}: cannot read it: {e}", line_no + 1);
+            // `read_line` reports a line that is not UTF-8 as invalid data.
+            if e.kind() == std::io::ErrorKind::InvalidData {
+                DataFileError::Invalid(message)
+            } else {
+                DataFileError::Read {
+                    kind: e.kind(),
+                    message,
+                }
+            }
+        })?;
         if read == 0 {
             return Ok(count);
         }
@@ -791,8 +852,9 @@ pub fn for_each_chat_row(
         if line.trim().is_empty() {
             continue;
         }
-        let row = ChatRow::parse(&line).map_err(|e| format!("line {line_no}: {e}"))?;
-        visit(row).map_err(|e| format!("line {line_no}: {e}"))?;
+        let row = ChatRow::parse(&line)
+            .map_err(|e| DataFileError::Invalid(format!("line {line_no}: {e}")))?;
+        visit(row).map_err(|e| DataFileError::Invalid(format!("line {line_no}: {e}")))?;
         count += 1;
     }
 }
@@ -2290,8 +2352,60 @@ mod tests {
         assert_eq!(seen, 1, "line 1 is read before the error");
         assert_eq!(
             error,
-            "line 2: cannot read it: stream did not contain valid UTF-8"
+            DataFileError::Invalid(
+                "line 2: cannot read it: stream did not contain valid UTF-8".to_string()
+            )
         );
+    }
+
+    #[test]
+    fn a_missing_file_is_a_read_failure_and_bad_content_is_invalid() {
+        let path = temp_file("kinds", "");
+        let missing = path.with_file_name("absent.data");
+        for json in [false, true] {
+            let error = for_each_chat_row(&missing, json, |_| Ok(())).expect_err("no such file");
+            assert!(
+                matches!(&error, DataFileError::Read { kind, .. } if *kind == std::io::ErrorKind::NotFound),
+                "{error:?}"
+            );
+        }
+        let denied = std::io::Error::from(std::io::ErrorKind::PermissionDenied);
+        assert_eq!(
+            DataFileError::from_io(&denied),
+            DataFileError::Read {
+                kind: std::io::ErrorKind::PermissionDenied,
+                message: denied.to_string()
+            }
+        );
+        // A syntax error is the content's fault; an I/O error of the parser's
+        // reader is a read failure.
+        let syntax = serde_json::from_str::<Vec<u8>>("[1,").expect_err("cut off");
+        assert_eq!(
+            DataFileError::from_json(&syntax, "bad".to_string()),
+            DataFileError::Invalid("bad".to_string())
+        );
+        let io_error = std::io::Error::from(std::io::ErrorKind::TimedOut);
+        let failing = serde_json::from_reader::<_, Vec<u8>>(FailingReader(Some(io_error)))
+            .expect_err("the reader fails");
+        assert_eq!(
+            DataFileError::from_json(&failing, "gone".to_string()),
+            DataFileError::Read {
+                kind: std::io::ErrorKind::TimedOut,
+                message: "gone".to_string()
+            }
+        );
+    }
+
+    /// A reader that fails with its error on the first read.
+    struct FailingReader(Option<std::io::Error>);
+
+    impl Read for FailingReader {
+        fn read(&mut self, _: &mut [u8]) -> std::io::Result<usize> {
+            Err(self
+                .0
+                .take()
+                .unwrap_or_else(|| std::io::Error::from(std::io::ErrorKind::Other)))
+        }
     }
 
     #[test]
@@ -2316,15 +2430,18 @@ mod tests {
     fn bad_rows_are_refused_with_the_line_and_the_reason() {
         let missing = "{\"prompt\": \"p1\", \"response\": \"r1\"}\n{\"prompt\": \"p2\"}\n";
         let path = temp_file("missing", missing);
-        let error =
-            for_each_chat_row(&path, false, |_| Ok(())).expect_err("line 2 has no response");
+        let error = for_each_chat_row(&path, false, |_| Ok(()))
+            .expect_err("line 2 has no response")
+            .to_string();
         assert!(
             error.starts_with("line 2: expected {\"prompt\": ..., \"response\": ...}"),
             "{error}"
         );
         assert!(error.contains("missing field `response`"), "{error}");
         let path = temp_file("notarray", "{\"prompt\": 1}");
-        let error = for_each_chat_row(&path, true, |_| Ok(())).expect_err("not an array");
+        let error = for_each_chat_row(&path, true, |_| Ok(()))
+            .expect_err("not an array")
+            .to_string();
         assert!(error.starts_with("expected a JSON array of"), "{error}");
         let both = ChatRow::parse("{\"prompt\": \"p\", \"messages\": []}").expect_err("both");
         assert!(both.contains("takes no \"prompt\""), "{both}");
