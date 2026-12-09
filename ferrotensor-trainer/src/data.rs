@@ -5,11 +5,10 @@
 
 use ferrotensor_loader::Tokenizer;
 use serde::Deserialize;
-use std::borrow::Cow;
 use std::fs;
 use std::io::{BufRead, BufReader, Read};
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 /// Trait for datasets that provide training samples
 pub trait Dataset: Send + Sync {
@@ -111,6 +110,9 @@ impl TrainingExample {
 /// are kept); its inputs are the first `window - 1` tokens and its targets
 /// the last `window - 1`, so a window costs no memory of its own and a clone
 /// shares the stream and the mask.
+///
+/// `built` holds the full example list that [`TextDataset::examples`] returns.
+/// It stays empty until that method is called, and a clone shares it.
 #[derive(Clone)]
 struct PackedWindows {
     tokens: Arc<Vec<u32>>,
@@ -123,6 +125,7 @@ struct PackedWindows {
     window: usize,
     stride: usize,
     count: usize,
+    built: Arc<OnceLock<Vec<TrainingExample>>>,
 }
 
 impl PackedWindows {
@@ -353,6 +356,7 @@ impl TextDataset {
                 window: sequence_length,
                 stride,
                 count,
+                built: Arc::new(OnceLock::new()),
             }),
         }
     }
@@ -403,6 +407,7 @@ impl TextDataset {
                 starts: Some(Arc::new(starts)),
                 window: sequence_length,
                 stride,
+                built: Arc::new(OnceLock::new()),
             }),
         })
     }
@@ -415,38 +420,62 @@ impl TextDataset {
 
     /// Host bytes the samples occupy: their token ids and masks and the
     /// structs that hold them. A packed token stream counts once, however
-    /// many clones share it.
+    /// many clones share it, and so does the example list that
+    /// [`examples`](Self::examples) built on it, when it has been built.
     pub fn held_bytes(&self) -> usize {
+        fn listed(examples: &[TrainingExample]) -> usize {
+            examples
+                .iter()
+                .map(|e| {
+                    std::mem::size_of::<TrainingExample>()
+                        + (e.input_ids.capacity() + e.target_ids.capacity()) * 4
+                        + e.loss_mask.capacity()
+                })
+                .sum()
+        }
         let own = std::mem::size_of::<Self>();
         match &self.samples {
-            Samples::Owned(examples) => {
-                own + examples
-                    .iter()
-                    .map(|e| {
-                        std::mem::size_of::<TrainingExample>()
-                            + (e.input_ids.capacity() + e.target_ids.capacity()) * 4
-                            + e.loss_mask.capacity()
-                    })
-                    .sum::<usize>()
-            }
+            Samples::Owned(examples) => own + listed(examples),
             Samples::Packed(packed) => {
                 own + packed.tokens.capacity() * 4
                     + packed.mask.as_ref().map_or(0, |mask| mask.capacity())
                     + packed.starts.as_ref().map_or(0, |s| s.capacity() * 8)
+                    + packed.built.get().map_or(0, |b| listed(b))
             }
         }
     }
 
     /// All examples, in insertion order. A packed dataset builds them all
-    /// (the three vectors of every window), so prefer [`len`](Dataset::len),
+    /// (the three vectors of every window) on the first call and keeps the
+    /// list, so the call costs the memory of every window for as long as the
+    /// data set or a clone of it lives. On large data use
+    /// [`iter_examples`](Self::iter_examples), [`example`](Self::example),
     /// [`Dataset::get`], [`input_lengths`](Self::input_lengths) and
-    /// [`supervised_tokens`](Self::supervised_tokens) on large data.
-    pub fn examples(&self) -> Cow<'_, [TrainingExample]> {
+    /// [`supervised_tokens`](Self::supervised_tokens), which build nothing
+    /// that stays.
+    pub fn examples(&self) -> &[TrainingExample] {
         match &self.samples {
-            Samples::Owned(examples) => Cow::Borrowed(examples),
-            Samples::Packed(packed) => {
-                Cow::Owned((0..packed.count).map(|i| packed.example(i)).collect())
-            }
+            Samples::Owned(examples) => examples,
+            Samples::Packed(packed) => packed
+                .built
+                .get_or_init(|| (0..packed.count).map(|i| packed.example(i)).collect()),
+        }
+    }
+
+    /// Every example in order, each built when the iterator reaches it and
+    /// dropped by the caller after use. It serves a packed dataset without
+    /// building the list that [`examples`](Self::examples) keeps.
+    pub fn iter_examples(&self) -> impl ExactSizeIterator<Item = TrainingExample> + '_ {
+        (0..self.len()).map(|idx| self.example(idx))
+    }
+
+    /// Whether the full example list of a packed dataset has been built,
+    /// here or on a clone that shares it.
+    #[cfg(test)]
+    fn examples_built(&self) -> bool {
+        match &self.samples {
+            Samples::Owned(_) => true,
+            Samples::Packed(packed) => packed.built.get().is_some(),
         }
     }
 
@@ -481,7 +510,13 @@ impl TextDataset {
     pub fn truncated(mut self, n: usize) -> Self {
         match &mut self.samples {
             Samples::Owned(examples) => examples.truncate(n),
-            Samples::Packed(packed) => packed.count = packed.count.min(n),
+            Samples::Packed(packed) => {
+                if n < packed.count {
+                    packed.count = n;
+                    // The list that a clone built has more windows than this.
+                    packed.built = Arc::new(OnceLock::new());
+                }
+            }
         }
         self
     }
@@ -2258,5 +2293,140 @@ mod tests {
         let tool = "{\"messages\": [{\"role\": \"tool\", \"content\": \"x\"}]}";
         let error = ChatRow::parse(tool).expect_err("unknown role");
         assert!(error.contains("unknown variant `tool`"), "{error}");
+    }
+
+    /// The fields of every example as plain tuples, to compare by value.
+    fn fields(examples: &[TrainingExample]) -> Vec<(Vec<u32>, Vec<u32>, Vec<u8>)> {
+        examples
+            .iter()
+            .map(|e| {
+                (
+                    e.input_ids.clone(),
+                    e.target_ids.clone(),
+                    e.loss_mask.clone(),
+                )
+            })
+            .collect()
+    }
+
+    /// `examples()` keeps the signature of the released crate, a slice, and
+    /// returns the windows that the data set built before it held its tokens
+    /// once: seven tokens cut at length 4 give the windows 10..14 and 13..17.
+    #[test]
+    fn examples_of_packed_data_are_the_windows_of_the_released_crate() {
+        let dataset = TextDataset::from_packed_tokens((10..17).collect(), 4);
+        let examples: &[TrainingExample] = dataset.examples();
+        assert_eq!(
+            fields(examples),
+            vec![
+                (vec![10, 11, 12], vec![11, 12, 13], vec![1, 1, 1]),
+                (vec![13, 14, 15], vec![14, 15, 16], vec![1, 1, 1]),
+            ]
+        );
+    }
+
+    /// The same for data that was never packed: one example per sequence,
+    /// the first with its loss mask on the response only.
+    #[test]
+    fn examples_of_unpacked_data_are_the_sequences_in_order() {
+        let mut dataset = TextDataset::from_sequences(vec![vec![1, 2, 3], vec![4, 5]]);
+        dataset.add_example(TrainingExample::from_sft_prompt_response(
+            vec![6, 7],
+            vec![8, 9],
+        ));
+        let examples: &[TrainingExample] = dataset.examples();
+        assert_eq!(
+            fields(examples),
+            vec![
+                (vec![1, 2], vec![2, 3], vec![1, 1]),
+                (vec![4], vec![5], vec![1]),
+                (vec![6, 7, 8], vec![7, 8, 9], vec![0, 1, 1]),
+            ]
+        );
+    }
+
+    /// The first call of `examples()` on packed data builds the windows and
+    /// every later call, on the data set or on a clone, returns that list.
+    #[test]
+    fn examples_of_packed_data_are_built_once_and_shared_by_clones() {
+        let dataset = TextDataset::from_packed_tokens((100..130).collect(), 4);
+        assert!(!dataset.examples_built());
+        let first = dataset.examples();
+        assert!(dataset.examples_built());
+        let copy = dataset.clone();
+        assert!(copy.examples_built(), "a clone shares the built list");
+        assert!(std::ptr::eq(first, dataset.examples()));
+        assert!(std::ptr::eq(first, copy.examples()));
+        assert_eq!(first.len(), 9);
+        assert_eq!(first[8].input_ids, vec![124, 125, 126]);
+        assert_eq!(first[8].target_ids, vec![125, 126, 127]);
+    }
+
+    /// A training batch comes from `Dataset::get`, which cuts one window from
+    /// the shared tokens. The test watches `examples_built`, which turns true
+    /// the moment `examples()` builds the full list on this data set or on a
+    /// clone: the loader, a batch, the lengths, the counts and the shard
+    /// selection leave it false.
+    #[test]
+    fn a_training_batch_from_packed_data_builds_no_example_list() {
+        let dataset = TextDataset::from_packed_tokens((100..130).collect(), 4);
+        let mut loader = DataLoader::new_with_pad_token(dataset.clone(), 4, false, 0);
+        let batch = loader.next().unwrap();
+        assert_eq!(batch.batch_size, 4);
+        assert_eq!(batch.input_ids[3], vec![109, 110, 111]);
+        assert_eq!(batch.target_ids[3], vec![110, 111, 112]);
+        assert_eq!(dataset.input_lengths(), vec![3; 9]);
+        assert_eq!(dataset.supervised_tokens(), 27);
+        assert_eq!(dataset.select(&[2, 4]).len(), 2);
+        assert_eq!(dataset.iter_examples().count(), 9);
+        assert!(!dataset.examples_built(), "a batch built the full list");
+        assert_eq!(dataset.examples().len(), 9);
+        assert!(dataset.examples_built());
+    }
+
+    /// `iter_examples` yields the windows one at a time, equal to the list
+    /// that `examples()` builds, and in the order of the data set.
+    #[test]
+    fn iter_examples_matches_examples_without_building_them() {
+        let dataset = TextDataset::from_packed_tokens((10..17).collect(), 4);
+        let mut iter = dataset.iter_examples();
+        assert_eq!(iter.len(), 2);
+        let first = iter.next().unwrap();
+        assert_eq!(first.input_ids, vec![10, 11, 12]);
+        assert_eq!(first.target_ids, vec![11, 12, 13]);
+        let rest: Vec<TrainingExample> = iter.collect();
+        assert_eq!(rest.len(), 1);
+        assert_eq!(rest[0].input_ids, vec![13, 14, 15]);
+        assert!(!dataset.examples_built());
+        let owned = TextDataset::from_sequences(vec![vec![1, 2, 3], vec![4, 5]]);
+        assert_eq!(
+            fields(&owned.iter_examples().collect::<Vec<_>>()),
+            fields(owned.examples())
+        );
+    }
+
+    /// Truncating after the list was built gives a list of the new length,
+    /// and the data set it came from keeps its own.
+    #[test]
+    fn truncating_a_packed_dataset_does_not_reuse_a_longer_list() {
+        let dataset = TextDataset::from_packed_tokens((100..130).collect(), 4);
+        assert_eq!(dataset.examples().len(), 9);
+        let short = dataset.clone().truncated(4);
+        assert!(!short.examples_built());
+        assert_eq!(short.examples().len(), 4);
+        assert_eq!(short.examples()[3].input_ids, vec![109, 110, 111]);
+        assert_eq!(dataset.examples().len(), 9);
+        let same = dataset.clone().truncated(50);
+        assert_eq!(same.examples().len(), 9);
+    }
+
+    /// The built list counts in `held_bytes`.
+    #[test]
+    fn held_bytes_counts_the_built_example_list() {
+        let dataset = TextDataset::from_packed_tokens((0..2_000u32).collect(), 256);
+        let before = dataset.held_bytes();
+        assert_eq!(dataset.examples().len(), 7);
+        // Seven windows of 255 inputs, 255 targets and 255 mask bytes.
+        assert!(dataset.held_bytes() >= before + 7 * 255 * 9);
     }
 }

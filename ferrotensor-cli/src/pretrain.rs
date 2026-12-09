@@ -201,7 +201,9 @@ pub(crate) fn build_optimizer(
 #[derive(Args, Debug)]
 pub struct PretrainArgs {
     /// Text file to train on; newlines and other whitespace are kept.
-    /// Training holds about 20 bytes of host memory per token. A `.jsonl`
+    /// The samples hold 4 bytes of host memory per token (5 with chat rows,
+    /// which add the loss mask): the token ids once, shared by every copy of
+    /// the data set. A `.jsonl`
     /// file (one {"prompt": ..., "response": ...} object per line, with an
     /// optional "system", or {"messages": [{"role": ..., "content": ...}]}
     /// for a conversation of several turns) or a `.json` array of such
