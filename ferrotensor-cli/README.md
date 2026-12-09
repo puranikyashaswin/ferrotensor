@@ -1111,11 +1111,15 @@ each decoder projection, which is 12 bytes for those weights.
 `--precision f16-mixed` adds an f16 copy, 2 bytes, of each decoder
 projection and of the output head. Activations, the batch and temporary
 buffers come on top, so a run that passes the check can still run out of
-memory. When the count is larger than the memory budget, `pretrain` exits with
-2 and the message names the needed MiB, the budget and where the budget
-came from. The budget is read as in `plan` and `finetune`: `--memory-mib`,
+memory. When the count is larger than a known memory budget (a flag, the
+`nvidia-smi` total or the share of system RAM of a GPU that shares it),
+`pretrain` exits with 2 and the message names the needed MiB, the budget and
+where the budget came from. An assumed budget never refuses: `pretrain` prints
+one note on stderr and goes on. `plan` and `finetune` are unchanged: they
+still plan against the assumed 4,096 MiB and refuse when nothing fits it. The budget is read as in `plan` and `finetune`: `--memory-mib`,
 else `--vram-mib`, else 60% of the system RAM on a GPU that shares it, else
-the `nvidia-smi` total on an NVIDIA GPU, else an assumed 4,096 MiB. `--force`
+the `nvidia-smi` total on an NVIDIA GPU, else an assumed 4,096 MiB (the
+note case). `--force`
 trains anyway, as in `finetune`. With no GPU adapter and no budget flag there
 is no budget to compare with, and the check is skipped.
 
