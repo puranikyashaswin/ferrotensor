@@ -157,6 +157,13 @@ pub enum Event {
     Compare(bool),
 }
 
+/// Whether a character that arrives with Control and Alt together is text.
+/// AltGr arrives that way on Windows and types the character; on other
+/// platforms the chord is a shortcut such as Ctrl+Alt+C.
+fn control_alt_is_text(windows: bool) -> bool {
+    windows
+}
+
 /// Something the screen asks the world to do.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Effect {
@@ -388,6 +395,12 @@ impl App {
 
     /// Takes a key press.
     pub fn on_key(&mut self, key: KeyEvent) -> Vec<Effect> {
+        self.on_key_on(key, cfg!(windows))
+    }
+
+    /// Takes a key press on a platform: `windows` is whether Control with Alt
+    /// can be AltGr there.
+    fn on_key_on(&mut self, key: KeyEvent, windows: bool) -> Vec<Effect> {
         if key.kind == KeyEventKind::Release {
             return Vec::new();
         }
@@ -402,9 +415,7 @@ impl App {
         let alt = key.modifiers.contains(KeyModifiers::ALT);
         let shift = key.modifiers.contains(KeyModifiers::SHIFT);
         match key.code {
-            // AltGr arrives on Windows as Control and Alt together: it types
-            // the character. Control alone stays a shortcut.
-            KeyCode::Char(c) if ctrl && alt => {
+            KeyCode::Char(c) if ctrl && alt && control_alt_is_text(windows) => {
                 self.insert(c);
                 Vec::new()
             }
@@ -1254,9 +1265,34 @@ mod tests {
         let mut app = app();
         let altgr = KeyModifiers::CONTROL | KeyModifiers::ALT;
         for c in ['@', '{', '\u{20ac}'] {
-            app.on_key(KeyEvent::new(KeyCode::Char(c), altgr));
+            app.on_key_on(KeyEvent::new(KeyCode::Char(c), altgr), true);
         }
         assert_eq!(app.input(), "@{\u{20ac}");
+    }
+
+    #[test]
+    fn control_with_alt_is_text_on_windows_only() {
+        let both = KeyModifiers::CONTROL | KeyModifiers::ALT;
+        let mut win = app();
+        win.on_key_on(KeyEvent::new(KeyCode::Char('@'), both), true);
+        assert_eq!(win.input(), "@", "AltGr types its character on Windows");
+        let mut other = app();
+        other.on_key_on(KeyEvent::new(KeyCode::Char('@'), both), false);
+        assert_eq!(other.input(), "", "elsewhere Control with Alt is no text");
+        // Ctrl+Alt+C acts as Ctrl+C did at c21a9a0.
+        let mut typed = app();
+        type_text(&mut typed, "hi");
+        typed.on_key_on(KeyEvent::new(KeyCode::Char('c'), both), false);
+        assert!(!typed.input().contains('c'), "Ctrl+Alt+C types no c");
+        let mut plain = app();
+        type_text(&mut plain, "hi");
+        let ctrl = KeyModifiers::CONTROL;
+        let expected = plain.on_key_on(KeyEvent::new(KeyCode::Char('c'), ctrl), false);
+        let mut chord = app();
+        type_text(&mut chord, "hi");
+        let got = chord.on_key_on(KeyEvent::new(KeyCode::Char('c'), both), false);
+        assert_eq!(got, expected, "the effects of Ctrl+C");
+        assert_eq!(chord.input(), plain.input());
     }
 
     #[test]

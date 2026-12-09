@@ -170,20 +170,58 @@ fn restore() -> io::Result<()> {
     if !SCREEN_OPEN.swap(false, Ordering::SeqCst) {
         return Ok(());
     }
-    if KEYS_ENHANCED.swap(false, Ordering::SeqCst) {
-        execute!(io::stdout(), PopKeyboardEnhancementFlags)?;
+    let keys = KEYS_ENHANCED.swap(false, Ordering::SeqCst);
+    let paste = PASTE_ON.swap(false, Ordering::SeqCst);
+    restore_steps(keys, paste, |step| match step {
+        Step::PopKeys => execute!(io::stdout(), PopKeyboardEnhancementFlags),
+        Step::RawOff => disable_raw_mode(),
+        Step::PasteOff => execute!(io::stdout(), DisableBracketedPaste),
+        Step::MouseOff => execute!(io::stdout(), DisableMouseCapture),
+        Step::LeaveScreen => execute!(io::stdout(), LeaveAlternateScreen),
+        Step::ShowCursor => execute!(io::stdout(), cursor::Show),
+    })
+}
+
+/// One step of putting the terminal back.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Step {
+    PopKeys,
+    RawOff,
+    PasteOff,
+    MouseOff,
+    LeaveScreen,
+    ShowCursor,
+}
+
+/// Runs the steps of `restore` through `run`: the keyboard flags only when
+/// `keys` is set and the paste mode only when `paste` is set. Every step runs
+/// even when an earlier one failed, so a terminal that refuses one step is
+/// still left out of raw mode and the alternate screen.
+///
+/// # Errors
+/// The error of the first step that failed.
+fn restore_steps(
+    keys: bool,
+    paste: bool,
+    mut run: impl FnMut(Step) -> io::Result<()>,
+) -> io::Result<()> {
+    let mut first = Ok(());
+    let mut note = |result: io::Result<()>| {
+        if first.is_ok() {
+            first = result;
+        }
+    };
+    if keys {
+        note(run(Step::PopKeys));
     }
-    let raw = disable_raw_mode();
-    if PASTE_ON.swap(false, Ordering::SeqCst) {
-        execute!(io::stdout(), DisableBracketedPaste)?;
+    note(run(Step::RawOff));
+    if paste {
+        note(run(Step::PasteOff));
     }
-    execute!(
-        io::stdout(),
-        DisableMouseCapture,
-        LeaveAlternateScreen,
-        cursor::Show
-    )?;
-    raw
+    note(run(Step::MouseOff));
+    note(run(Step::LeaveScreen));
+    note(run(Step::ShowCursor));
+    first
 }
 
 /// A terminal mode the screen turns on.
@@ -356,6 +394,65 @@ mod tests {
         });
         assert_eq!(paste.ok(), Some(false));
         assert_eq!(tried, [Mode::AlternateScreen, Mode::Mouse, Mode::Paste]);
+    }
+
+    #[test]
+    fn every_restore_step_runs_when_one_fails_and_the_first_error_is_returned() {
+        let all = [
+            Step::PopKeys,
+            Step::RawOff,
+            Step::PasteOff,
+            Step::MouseOff,
+            Step::LeaveScreen,
+            Step::ShowCursor,
+        ];
+        for failing in all {
+            let mut ran = Vec::new();
+            let result = restore_steps(true, true, |step| {
+                ran.push(step);
+                if step == failing {
+                    Err(io::Error::other(format!("{step:?} failed")))
+                } else {
+                    Ok(())
+                }
+            });
+            assert_eq!(ran, all, "every step runs when {failing:?} fails");
+            let message = result.err().map(|e| e.to_string());
+            assert_eq!(message, Some(format!("{failing:?} failed")));
+        }
+    }
+
+    #[test]
+    fn the_first_error_wins_when_several_steps_fail() {
+        let mut ran = 0;
+        let result = restore_steps(true, true, |step| {
+            ran += 1;
+            Err(io::Error::other(format!("{step:?}")))
+        });
+        assert_eq!(ran, 6);
+        assert_eq!(
+            result.err().map(|e| e.to_string()).as_deref(),
+            Some("PopKeys")
+        );
+    }
+
+    #[test]
+    fn the_keyboard_and_paste_steps_run_only_when_they_were_turned_on() {
+        let mut ran = Vec::new();
+        let result = restore_steps(false, false, |step| {
+            ran.push(step);
+            Ok(())
+        });
+        assert!(result.is_ok());
+        assert_eq!(
+            ran,
+            [
+                Step::RawOff,
+                Step::MouseOff,
+                Step::LeaveScreen,
+                Step::ShowCursor
+            ]
+        );
     }
 
     #[test]
