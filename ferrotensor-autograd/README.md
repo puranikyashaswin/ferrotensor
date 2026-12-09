@@ -4,7 +4,10 @@ Reverse-mode automatic differentiation over [`ferrotensor-backend`](../ferrotens
 GPU tensors, used by `ferrotensor-graph` and `ferrotensor-trainer`. A `Tensor` wraps a
 `UnifiedTensor` with a gradient slot and the node that produced it; ops such as
 `Tensor::matmul` run a GPU kernel and record a node, and `Tensor::backward`
-walks the graph in reverse. The crate also has `AdamW`, learning-rate
+walks the graph in reverse. The crate also has `AdamW` (its weight decay
+applies only to tensors of two or more dimensions; one-dimensional tensors such
+as norm scales and biases are no longer decayed, which changes the result of
+callers of `AdamW::new`, whose default weight decay is 0.01), learning-rate
 schedulers, gradient `checkpoint`ing, `no_grad` and a token embedding whose
 table can train (`Tensor::embedding`).
 

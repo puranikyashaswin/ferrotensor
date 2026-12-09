@@ -26,6 +26,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `ferrotensor serve --prompt-cache DIR` (Qwen4 models only) saves the model state after the system message of a request, keyed by the setup and the token ids, and loads it in a later request or run with the same system message, so only the rest of the prompt runs. `--prompt-cache-files N` (default 8), `--prompt-cache-gb GB` (default 2) and `--prompt-cache-min-tokens TOKENS` (default 16) limit the folder and the shortest system message that gets a file.
 - `--vram-mib MIB` on `generate`, `chat` and `serve` for `qwen4_moe` models gives the memory of a GPU with its own memory that `nvidia-smi` cannot read (wgpu does not report it), for `--expert-slots auto`. The pool is sized from the memory of the GPU as `plan` reads it: an integrated GPU uses 60% of the system RAM, an NVIDIA card its `nvidia-smi` total, and any other card `--vram-mib` or a guess of 4,096 MiB; a guess that is too small exits with code 2 and names `--vram-mib`.
 
+### Changed
+- Weight decay of `AdamW` applies only to tensors of two or more dimensions (weight matrices, the embedding table, LoRA matrices). Tensors of one dimension, the RMSNorm scales and biases, are no longer decayed, as in nanoGPT and llm.c; before, every tensor was. This changes the results of `classify-train` (its head's norm scales were decayed at the fixed 0.01), of any library code that calls `AdamW::new` (default weight decay 0.01) or `Muon::set_weight_decay` and trains a one-dimensional tensor, and of `train`, `finetune` and `pretrain` when `--weight-decay` is above 0 and norm scales train (`--train-modules all`, `norm` or `full`; every `pretrain` run). With `--weight-decay 0`, and with LoRA-only training, nothing changes.
+
 ## [0.7.4] - 2026-12-05
 
 ### Added

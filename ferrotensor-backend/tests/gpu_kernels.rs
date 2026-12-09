@@ -2909,6 +2909,52 @@ fn optimizers_match_cpu() {
     assert_close("adamw w", &read(&tw), &ww, 1e-5, 1e-4);
 }
 
+/// A range whose end does not fit the kernel's 32-bit index is an error, and
+/// nothing is dispatched: the weights, the moments and the gradient stay as
+/// they were.
+#[test]
+#[ignore = "needs a GPU; run with --ignored --test-threads=1"]
+#[cfg(target_pointer_width = "64")]
+fn adamw_update_range_refuses_an_end_past_u32() {
+    let (_lock, g) = gpu();
+    let n = 8;
+    let w = rand_vec(n, 44);
+    let (tw, tm, tv) = (
+        upload(&w, &[n]),
+        upload(&vec![0.0; n], &[n]),
+        upload(&vec![0.0; n], &[n]),
+    );
+    let p = AdamParams {
+        lr: 1e-2,
+        beta1: 0.9,
+        beta2: 0.999,
+        eps: 1e-8,
+        weight_decay: 0.01,
+        t: 1.0,
+        _pad: [0.0; 2],
+    };
+    let grad = upload(&rand_vec(n, 45), &[n]);
+    let end = u32::MAX as usize + 1;
+    let err = g
+        .engine
+        .adamw_update_range(&g.ctx, &tw, &grad, &tm, &tv, &p, 0..end)
+        .unwrap_err();
+    assert_eq!(
+        err,
+        "the end of the element range, 4294967296, does not fit the 32-bit index of the AdamW kernel"
+    );
+    assert_eq!(read(&tw), w, "the weights changed");
+    assert_eq!(read(&tm), vec![0.0; n], "the first moment changed");
+    // A range inside the buffer still updates only its own elements.
+    g.engine
+        .adamw_update_range(&g.ctx, &tw, &grad, &tm, &tv, &p, 2..5)
+        .unwrap();
+    let after = read(&tw);
+    assert_eq!(&after[..2], &w[..2]);
+    assert_eq!(&after[5..], &w[5..]);
+    assert_ne!(&after[2..5], &w[2..5]);
+}
+
 #[test]
 #[ignore = "needs a GPU; run with --ignored --test-threads=1"]
 fn gradient_utilities_match_cpu() {

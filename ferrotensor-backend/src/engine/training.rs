@@ -88,6 +88,14 @@ pub struct AdamParams {
     pub _pad: [f32; 2],
 }
 
+/// `x` as the 32-bit element index of the AdamW kernel; `what` names the
+/// bound in the error.
+fn kernel_word(what: &str, x: usize) -> Result<u32, String> {
+    u32::try_from(x).map_err(|_| {
+        format!("the {what} of the element range, {x}, does not fit the 32-bit index of the AdamW kernel")
+    })
+}
+
 /// The WGSL uniform of the AdamW kernel: [`AdamParams`] with its padding
 /// replaced by the element range.
 #[repr(C)]
@@ -132,14 +140,25 @@ impl ComputeEngine {
         v: &UnifiedTensor,
         params: &AdamParams,
     ) {
-        let elements = weight.shape.iter().product();
-        self.adamw_update_range(ctx, weight, grad, m, v, params, 0..elements);
+        // The kernel stops at the end of the weight buffer, so the whole
+        // tensor needs no element count in its 32-bit range.
+        self.adamw_dispatch(
+            ctx,
+            [weight, grad, m, v],
+            params,
+            (0, u32::MAX),
+            weight.shape.iter().product(),
+        );
     }
 
     /// [`adamw_update`](Self::adamw_update) on the elements `range` of the
     /// buffers alone; the others are not read or written. A flat buffer of
     /// several tensors takes one dispatch per run of tensors that share
     /// `params`.
+    ///
+    /// # Errors
+    /// When the start or the end of `range` does not fit the 32-bit element
+    /// index of the kernel. Nothing is dispatched then.
     #[expect(
         clippy::too_many_arguments,
         reason = "the five buffers and the settings of one kernel, plus the range"
@@ -153,8 +172,26 @@ impl ComputeEngine {
         v: &UnifiedTensor,
         params: &AdamParams,
         range: std::ops::Range<usize>,
+    ) -> Result<(), String> {
+        let bounds = (
+            kernel_word("start", range.start)?,
+            kernel_word("end", range.end)?,
+        );
+        self.adamw_dispatch(ctx, [weight, grad, m, v], params, bounds, range.len());
+        Ok(())
+    }
+
+    /// Runs the AdamW kernel on the elements from `bounds.0` up to `bounds.1`
+    /// (the kernel also stops at the end of the weight buffer) with a grid
+    /// for `elements` threads.
+    fn adamw_dispatch(
+        &self,
+        ctx: &WgpuContext,
+        [weight, grad, m, v]: [&UnifiedTensor; 4],
+        params: &AdamParams,
+        bounds: (u32, u32),
+        elements: usize,
     ) {
-        let word = |x: usize| u32::try_from(x).unwrap_or(u32::MAX);
         let kernel_params = AdamKernelParams {
             lr: params.lr,
             beta1: params.beta1,
@@ -162,8 +199,8 @@ impl ComputeEngine {
             eps: params.eps,
             weight_decay: params.weight_decay,
             t: params.t,
-            start: word(range.start),
-            end: word(range.end),
+            start: bounds.0,
+            end: bounds.1,
         };
         let params_buf = uniform(ctx, bytemuck::bytes_of(&kernel_params));
         self.run(
@@ -176,7 +213,7 @@ impl ComputeEngine {
                 (4, v.buffer()),
                 (5, &params_buf),
             ],
-            groups64(range.len()),
+            groups64(elements),
         );
     }
 
@@ -422,7 +459,18 @@ impl ComputeEngine {
 #[cfg(test)]
 #[allow(clippy::expect_used)]
 mod tests {
-    use super::{FlatLayout, FLAT_MAX_ELEMS, SUM_SQUARES_CHUNK};
+    use super::{kernel_word, FlatLayout, FLAT_MAX_ELEMS, SUM_SQUARES_CHUNK};
+
+    #[test]
+    fn kernel_word_refuses_an_index_that_does_not_fit_a_u32() {
+        assert_eq!(kernel_word("start", 0), Ok(0));
+        assert_eq!(kernel_word("end", u32::MAX as usize), Ok(u32::MAX));
+        #[cfg(target_pointer_width = "64")]
+        assert_eq!(
+            kernel_word("end", u32::MAX as usize + 1),
+            Err("the end of the element range, 4294967296, does not fit the 32-bit index of the AdamW kernel".to_string())
+        );
+    }
 
     #[test]
     fn flat_layout_starts_every_tensor_on_a_chunk_boundary() {

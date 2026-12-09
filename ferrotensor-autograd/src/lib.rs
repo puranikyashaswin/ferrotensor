@@ -2759,7 +2759,7 @@ impl AdamW {
                 &flat.v,
                 &run,
                 grads.layout.offset(first)..end,
-            );
+            )?;
             first = next;
         }
         for (i, param) in ts.iter().enumerate() {

@@ -289,8 +289,8 @@ pub struct PretrainArgs {
     #[arg(long, default_value_t = 1.0)]
     grad_clip: f32,
     /// Weight decay, decoupled from the gradient step; applied to the tensors
-    /// of two or more dimensions (weight matrices and the embedding), not to
-    /// the norm scales.
+    /// of two or more dimensions (weight matrices and the embedding). The
+    /// norm scales, which have one dimension, are no longer decayed.
     #[arg(long, default_value_t = 0.0)]
     weight_decay: f32,
     /// AdamW's decay of the second moment, above 0 and below 1. Recipes for
