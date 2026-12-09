@@ -170,6 +170,18 @@ pub struct PretrainArgs {
     /// exports the saved weights without training.
     #[arg(long)]
     resume: bool,
+    /// Train a model of about this many parameters: 100m, 1b, 350M, 1.5b or a
+    /// plain integer (k, m and b suffixes, any case), from 1m to 2b. Picks
+    /// --layers, --hidden, --heads and --mlp-hidden for the vocabulary (head
+    /// size 64, MLP 8/3 of the width, the layer count that lands closest) and
+    /// prints the result; conflicts with those four flags.
+    #[arg(
+        long,
+        value_name = "SIZE",
+        value_parser = parse_params,
+        conflicts_with_all = ["layers", "hidden", "heads", "mlp_hidden"]
+    )]
+    params: Option<usize>,
     /// Decoder blocks.
     #[arg(long, default_value_t = 4)]
     layers: usize,
@@ -260,6 +272,150 @@ struct PretrainSummary {
     tokenizer: TokenizerKind,
     optimizer: OptimizerKind,
     precision: Precision,
+    shape: ShapeSummary,
+}
+
+/// The `shape` key of the `--json` summary: the model that was built, however
+/// its sizes were chosen.
+#[derive(serde::Serialize, Debug, PartialEq, Eq)]
+struct ShapeSummary {
+    layers: usize,
+    hidden: usize,
+    heads: usize,
+    mlp_hidden: usize,
+    context: usize,
+}
+
+impl From<&LlamaSize> for ShapeSummary {
+    fn from(size: &LlamaSize) -> Self {
+        Self {
+            layers: size.layers,
+            hidden: size.hidden,
+            heads: size.heads,
+            mlp_hidden: size.mlp_hidden,
+            context: size.context,
+        }
+    }
+}
+
+/// Head size of the model `--params` builds; the attention kernel allows up to
+/// 128 and RoPE needs an even one.
+const PARAMS_HEAD_SIZE: usize = 64;
+/// The smallest and the largest `--params`.
+const PARAMS_RANGE: std::ops::RangeInclusive<usize> = 1_000_000..=2_000_000_000;
+/// The widths `--params` picks from, in multiples of [`PARAMS_HEAD_SIZE`].
+const PARAMS_HIDDEN_RANGE: std::ops::RangeInclusive<usize> = 128..=2048;
+/// The width is cbrt(target / this). A block holds about 12 x hidden^2
+/// weights, so with this constant the blocks take the target at a depth of
+/// about hidden / 64 layers; the embedding and the head then pull the real
+/// depth a little lower.
+const PARAMS_WIDTH_DIVISOR: f64 = 0.1875;
+
+/// The four sizes `--params` chooses.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Shape {
+    layers: usize,
+    hidden: usize,
+    heads: usize,
+    mlp_hidden: usize,
+}
+
+impl Shape {
+    /// The model of this shape for a context and a vocabulary.
+    fn size(self, context: usize, vocab: usize) -> LlamaSize {
+        LlamaSize {
+            layers: self.layers,
+            hidden: self.hidden,
+            heads: self.heads,
+            mlp_hidden: self.mlp_hidden,
+            context,
+            vocab,
+        }
+    }
+}
+
+/// The shape of about `target` weights for `vocab` tokens. The width is the
+/// multiple of 64 nearest to cbrt(target / 0.1875), kept within 128 to 2048;
+/// the MLP is 8/3 of it, rounded to a multiple of 64; the layer count (at
+/// least 2) is the one whose count, from [`LlamaSize::parameters`], is nearest
+/// to `target`, the smaller on a tie.
+fn shape_for_params(target: usize, vocab: usize) -> Shape {
+    let unit = PARAMS_HEAD_SIZE as f64;
+    let width = (target as f64 / PARAMS_WIDTH_DIVISOR).cbrt();
+    let hidden = (((width / unit).round() as usize) * PARAMS_HEAD_SIZE)
+        .clamp(*PARAMS_HIDDEN_RANGE.start(), *PARAMS_HIDDEN_RANGE.end());
+    let mlp_hidden = ((hidden as f64 * 8.0 / 3.0 / unit).round() as usize) * PARAMS_HEAD_SIZE;
+    let shape = |layers| Shape {
+        layers,
+        hidden,
+        heads: hidden / PARAMS_HEAD_SIZE,
+        mlp_hidden,
+    };
+    let mut best = shape(2);
+    let mut best_gap = usize::MAX;
+    for layers in 2.. {
+        let count = shape(layers).size(1, vocab).parameters();
+        let gap = count.abs_diff(target);
+        if gap < best_gap {
+            best = shape(layers);
+            best_gap = gap;
+        }
+        if count >= target {
+            break;
+        }
+    }
+    best
+}
+
+/// Reads a `--params` value: an integer, or a number with a `k`, `m` or `b`
+/// suffix in either case (`1.5b`), between 1 million and 2 billion.
+fn parse_params(text: &str) -> std::result::Result<usize, String> {
+    let not_a_size = || format!("{text:?} is not a size; write 100m, 1.5b or a whole number");
+    let (number, scale): (&str, u128) = match text.chars().last() {
+        Some('k' | 'K') => (&text[..text.len() - 1], 1_000),
+        Some('m' | 'M') => (&text[..text.len() - 1], 1_000_000),
+        Some('b' | 'B') => (&text[..text.len() - 1], 1_000_000_000),
+        _ => (text, 1),
+    };
+    let (whole, fraction) = match number.split_once('.') {
+        Some(_) if scale == 1 => return Err(not_a_size()),
+        Some((whole, fraction)) => (whole, fraction),
+        None => (number, ""),
+    };
+    let digits = |part: &str| part.bytes().all(|b| b.is_ascii_digit());
+    if whole.is_empty() || whole.len() > 12 || fraction.len() > 9 {
+        return Err(not_a_size());
+    }
+    if !digits(whole) || !digits(fraction) {
+        return Err(not_a_size());
+    }
+    let whole: u128 = whole.parse().map_err(|_| not_a_size())?;
+    let fraction_value: u128 = if fraction.is_empty() {
+        0
+    } else {
+        fraction.parse().map_err(|_| not_a_size())?
+    };
+    let fraction_scale = 10u128.pow(fraction.len() as u32);
+    let value = whole * scale + fraction_value * scale / fraction_scale;
+    match usize::try_from(value) {
+        Ok(value) if PARAMS_RANGE.contains(&value) => Ok(value),
+        _ => Err(format!(
+            "--params {text} is outside the range this command builds, between 1m and 2b"
+        )),
+    }
+}
+
+/// `n` with a comma between each group of three digits.
+fn with_commas(n: usize) -> String {
+    let digits = n.to_string();
+    let mut out = String::with_capacity(digits.len() + digits.len() / 3);
+    for (i, digit) in digits.chars().enumerate() {
+        if i > 0 && (digits.len() - i).is_multiple_of(3) {
+            out.push(',');
+        }
+        out.push(digit);
+    }
+    out
 }
 
 /// The vocabulary size `args` asks for, or the flag that is out of range.
@@ -276,8 +432,34 @@ fn vocab_size(args: &PretrainArgs) -> Result<usize> {
     }
 }
 
+/// Whether `hidden` split into `heads` heads gives a head size that RoPE
+/// (even) and the attention kernel (at most 128) accept.
+fn check_head_size(hidden: usize, heads: usize) -> Result<()> {
+    if !hidden.is_multiple_of(heads) {
+        return Err(unmet(format!(
+            "--hidden {hidden} is not a multiple of --heads {heads}"
+        )));
+    }
+    let head_size = hidden / heads;
+    if !head_size.is_multiple_of(2) || head_size > 128 {
+        return Err(unmet(format!(
+            "the head size --hidden / --heads is {head_size}; RoPE needs it even and the attention kernel at most 128"
+        )));
+    }
+    Ok(())
+}
+
 /// The model `args` asks for, or the flag that is out of range.
 fn model_size(args: &PretrainArgs) -> Result<LlamaSize> {
+    if let Some(target) = args.params {
+        if args.context == 0 {
+            return Err(unmet("--context must be positive"));
+        }
+        let vocab = vocab_size(args)?;
+        let shape = shape_for_params(target, vocab);
+        check_head_size(shape.hidden, shape.heads)?;
+        return Ok(shape.size(args.context, vocab));
+    }
     let mlp_hidden = args.mlp_hidden.unwrap_or(4 * args.hidden);
     if [
         args.layers,
@@ -292,18 +474,7 @@ fn model_size(args: &PretrainArgs) -> Result<LlamaSize> {
             "--layers, --hidden, --heads, --mlp-hidden and --context must be positive",
         ));
     }
-    if !args.hidden.is_multiple_of(args.heads) {
-        return Err(unmet(format!(
-            "--hidden {} is not a multiple of --heads {}",
-            args.hidden, args.heads
-        )));
-    }
-    let head_size = args.hidden / args.heads;
-    if !head_size.is_multiple_of(2) || head_size > 128 {
-        return Err(unmet(format!(
-            "the head size --hidden / --heads is {head_size}; RoPE needs it even and the attention kernel at most 128"
-        )));
-    }
+    check_head_size(args.hidden, args.heads)?;
     Ok(LlamaSize {
         layers: args.layers,
         hidden: args.hidden,
@@ -384,6 +555,16 @@ fn train_args(args: &PretrainArgs, seq_len: usize) -> TrainArgs {
 /// trains, and exports the trained weights as `model.safetensors`.
 pub async fn run(args: PretrainArgs) -> Result<()> {
     let size = model_size(&args)?;
+    if args.params.is_some() {
+        eprintln!(
+            "{} parameters: {} layers, hidden {}, {} heads, MLP {}",
+            with_commas(size.parameters()),
+            size.layers,
+            size.hidden,
+            size.heads,
+            size.mlp_hidden
+        );
+    }
     let seq_len = args.seq_len.unwrap_or(args.context);
     if !(2..=args.context).contains(&seq_len) {
         return Err(unmet(format!(
@@ -446,6 +627,7 @@ pub async fn run(args: PretrainArgs) -> Result<()> {
             tokenizer: args.tokenizer,
             optimizer: args.optimizer,
             precision: args.precision,
+            shape: ShapeSummary::from(&size),
         });
     }
     eprintln!("next:");
@@ -596,5 +778,108 @@ mod tests {
             Err(message) if message.contains("--precision f32")
         ));
         assert!(check_resume_precision("f16-mixed", Precision::F32).is_err());
+    }
+
+    /// `shape_for_params` at vocabulary 8192, with the shape and the count worked
+    /// out by hand. The count is 2 x 8192 x h (embedding and head) + h (final
+    /// norm) + layers x (4 h^2 + 3 h m + 2 h): an untied head, as `LlamaSize`
+    /// counts it. The hidden size is the multiple of 64 nearest to
+    /// cbrt(target / 0.1875) and m is 8/3 of it rounded to a multiple of 64.
+    #[test]
+    fn the_shape_for_each_target_is_the_hand_computed_one() {
+        // (target, layers, hidden, heads, mlp_hidden, real count)
+        let cases = [
+            // cbrt(53.3e6) = 376.5 -> 384; m = 1024; one layer is 1,770,240
+            // weights and the two tables with the norm are 6,291,840.
+            (10_000_000, 2, 384, 6, 1024, 9_832_320),
+            // cbrt(533.3e6) = 811.0 -> 832; m = 2218.7 -> 2240; a layer is
+            // 8,361,600 and the tables 13,632,320, so 10 layers.
+            (100_000_000, 10, 832, 13, 2240, 97_248_320),
+            // cbrt(1.867e9) = 1231.6 -> 1216; m = 3242.7 -> 3264.
+            (350_000_000, 19, 1216, 19, 3264, 358_582_592),
+            // cbrt(5.333e9) = 1747.0 -> 1728; m = 4608.
+            (1_000_000_000, 27, 1728, 27, 4608, 995_865_408),
+        ];
+        for (target, layers, hidden, heads, mlp_hidden, count) in cases {
+            let shape = shape_for_params(target, 8192);
+            assert_eq!(
+                shape,
+                Shape {
+                    layers,
+                    hidden,
+                    heads,
+                    mlp_hidden
+                },
+                "target {target}"
+            );
+            let real = shape.size(256, 8192).parameters();
+            assert_eq!(real, count, "target {target}");
+            assert!(real.abs_diff(target) * 20 <= target, "target {target}");
+        }
+    }
+
+    #[test]
+    fn the_largest_target_keeps_the_hidden_size_at_2048() {
+        // cbrt(2e9 / 0.1875) = 2200 clamps to 2048; m = 5440; 39 layers.
+        let shape = shape_for_params(2_000_000_000, 8192);
+        assert_eq!(
+            shape,
+            Shape {
+                layers: 39,
+                hidden: 2048,
+                heads: 32,
+                mlp_hidden: 5440
+            }
+        );
+        assert_eq!(shape.size(512, 8192).parameters(), 1_991_538_688);
+    }
+
+    #[test]
+    fn every_picked_shape_passes_the_size_rules_of_pretrain() {
+        for target in [1_000_000, 3_000_000, 25_000_000, 135_000_000, 700_000_000] {
+            for vocab in [259, 4096, 32_000] {
+                let shape = shape_for_params(target, vocab);
+                assert!(shape.layers >= 2, "{target} {vocab}");
+                assert!((128..=2048).contains(&shape.hidden), "{target} {vocab}");
+                assert_eq!(shape.hidden % 64, 0);
+                assert_eq!(shape.heads * 64, shape.hidden);
+                assert_eq!(shape.mlp_hidden % 64, 0);
+                assert!(check_head_size(shape.hidden, shape.heads).is_ok());
+            }
+        }
+    }
+
+    #[test]
+    fn the_size_parser_takes_suffixes_in_any_case_and_plain_integers() {
+        assert_eq!(parse_params("100m"), Ok(100_000_000));
+        assert_eq!(parse_params("100M"), Ok(100_000_000));
+        assert_eq!(parse_params("1B"), Ok(1_000_000_000));
+        assert_eq!(parse_params("350M"), Ok(350_000_000));
+        assert_eq!(parse_params("1.5b"), Ok(1_500_000_000));
+        assert_eq!(parse_params("2500k"), Ok(2_500_000));
+        assert_eq!(parse_params("250000000"), Ok(250_000_000));
+        assert_eq!(parse_params("2b"), Ok(2_000_000_000));
+        assert_eq!(parse_params("1m"), Ok(1_000_000));
+    }
+
+    #[test]
+    fn the_size_parser_refuses_text_zero_and_sizes_out_of_range() {
+        for bad in [
+            "abc", "", "m", "0", "0m", "3b", "999k", "2.1b", "-5m", "1.5", "1e9", "1..5m", "100mb",
+        ] {
+            assert!(parse_params(bad).is_err(), "{bad:?} must be refused");
+        }
+        assert!(matches!(
+            parse_params("3b"),
+            Err(message) if message.contains("between 1m and 2b")
+        ));
+    }
+
+    #[test]
+    fn the_count_with_commas_groups_digits_in_threes() {
+        assert_eq!(with_commas(0), "0");
+        assert_eq!(with_commas(999), "999");
+        assert_eq!(with_commas(1_000), "1,000");
+        assert_eq!(with_commas(97_248_320), "97,248,320");
     }
 }
