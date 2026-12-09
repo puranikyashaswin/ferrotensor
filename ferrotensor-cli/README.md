@@ -448,18 +448,20 @@ before the extension (`lora_adapters.last.safetensors`), because the adapter
 path holds the best step. To continue an interrupted run from the step where
 it stopped, use `--resume` with the `.last` file.
 
-Every state file of a `--keep-best` run also records the best step, its
-held-out loss and the number of evaluations since then. A resume with
-`--keep-best` restores them, so the run keeps the best of all its parts: an
-evaluation after the resume replaces the kept adapter only when its loss is
-lower than the best loss of the whole run, and `best_step` and
-`best_eval_loss` in the JSON name that best, even when it came before the
-resume. Resume with the same `--eval-data` and the same output folder, because
-the stored loss was measured on that data and the kept adapter lives in that
-folder. When the adapter path does not hold the adapter of the stored best
-step, or the state file has no record (an older build wrote it, or the run had
-no `--keep-best`), the record starts empty, stderr says so in one line, and the
-first evaluation of the new run counts as the best.
+The adapter file of the best step also carries that step and its held-out
+loss in its own metadata (`keep_best_step` and `keep_best_eval_loss`), and every
+state file records the best step, its loss and the number of evaluations since
+then. A resume with `--keep-best` takes the best from the adapter file at the
+adapter path, so the run keeps the best of all its parts: an evaluation after
+the resume replaces the kept adapter only when its loss is lower than the best
+loss of the whole run, and `best_step` and `best_eval_loss` in the JSON name
+that best, even when it came before the resume. When the state file names an
+older step or has no record (a crash between the two writes, or an older build),
+the adapter file wins and stderr says so. Resume with the same `--eval-data`
+and the same output folder, because the stored loss was measured on that data
+and the kept adapter lives in that folder. An adapter without the two values
+(no `--keep-best` run wrote it, or an older build) starts the best empty, stderr
+says so in one line, and the first evaluation of the new run counts as the best.
 
 On one NVIDIA A10G (9 December 2026), SmolLM2-135M-Instruct, 90 training rows
 and 10 held-out rows, `--lr 2e-3 --max-steps 150 --eval-every 5 --keep-best
