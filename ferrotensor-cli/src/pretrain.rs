@@ -17,7 +17,9 @@ use ferrotensor_loader::tokenizer::{
     BYTE_LEVEL_FIRST_BYTE_ID, BYTE_LEVEL_VOCAB_SIZE,
 };
 use ferrotensor_trainer::checkpoint::load_lora_checkpoint;
-use ferrotensor_trainer::data::{append_chat_row, for_each_chat_row, ChatLoss, ChatRow};
+use ferrotensor_trainer::data::{
+    append_chat_row, for_each_chat_row, skip_byte_order_mark, ChatLoss, ChatRow, BYTE_ORDER_MARK,
+};
 use ferrotensor_trainer::merge::MERGED_WEIGHTS_FILE;
 use ferrotensor_trainer::pretrain::{write_hf_weights, write_random_llama, LlamaSize};
 use std::collections::HashMap;
@@ -332,6 +334,7 @@ enum DataMode {
 /// there is none or it is not JSON.
 fn first_record(path: &Path, json: bool) -> Option<serde_json::Value> {
     let mut reader = BufReader::new(File::open(path).ok()?);
+    skip_byte_order_mark(&mut reader).ok()?;
     if !json {
         let mut line = String::new();
         loop {
@@ -623,9 +626,11 @@ fn tokenize_corpus(args: &PretrainArgs, size: &LlamaSize) -> Result<()> {
     }
     let corpus =
         fs::read(&args.data).map_err(|e| format!("cannot read {}: {e}", args.data.display()))?;
+    // An editor on Windows may write a byte order mark: it is no text.
+    let corpus = corpus.strip_prefix(&BYTE_ORDER_MARK).unwrap_or(&corpus);
     let bpe_text = match args.tokenizer {
         TokenizerKind::Byte => None,
-        TokenizerKind::Bpe => Some(std::str::from_utf8(&corpus).map_err(|e| {
+        TokenizerKind::Bpe => Some(std::str::from_utf8(corpus).map_err(|e| {
             unmet(format!(
                 "{} is not UTF-8 text (byte {}); --tokenizer bpe needs UTF-8",
                 args.data.display(),
@@ -1247,6 +1252,58 @@ mod tests {
         assert_eq!(size.vocab, 261);
         assert_eq!(read_ids(&args.out.join("tokens.bin")).len(), 46);
         assert!(args.out.join(LOSS_MASK_FILE).is_file());
+        fs::remove_dir_all(&dir).expect("clean up");
+    }
+
+    #[test]
+    fn a_byte_order_mark_changes_no_token() {
+        const MARK: &str = "\u{feff}";
+        // Rows, as .jsonl and as .json: the same tokens and mask as without.
+        let array = "[{\"prompt\": \"hi\", \"response\": \"yo\"}, {\"prompt\": \"a\", \"response\": \"b\"}]";
+        for (name, plain) in [("rows.jsonl", TWO_ROWS), ("rows.json", array)] {
+            let (dir, flags) = workdir("bom-rows-plain", name, plain);
+            let (args, _) = run_tokenize(&flags, &[]);
+            let tokens = read_ids(&args.out.join("tokens.bin"));
+            let mask = fs::read(args.out.join(LOSS_MASK_FILE)).expect("mask");
+            fs::remove_dir_all(&dir).expect("clean up");
+            let (dir, flags) = workdir("bom-rows", name, &format!("{MARK}{plain}"));
+            assert_eq!(data_mode(Path::new(&flags[1])), DataMode::Rows, "{name}");
+            let (args, size) = run_tokenize(&flags, &[]);
+            assert_eq!(size.vocab, 261);
+            assert_eq!(tokens.len(), 46);
+            assert_eq!(read_ids(&args.out.join("tokens.bin")), tokens, "{name}");
+            assert_eq!(
+                fs::read(args.out.join(LOSS_MASK_FILE)).expect("mask"),
+                mask,
+                "{name}"
+            );
+            fs::remove_dir_all(&dir).expect("clean up");
+        }
+        // Text: the mark is not part of the corpus, for bytes and for BPE.
+        for extra in [&[][..], &["--tokenizer", "bpe", "--vocab-size", "261"][..]] {
+            let corpus = "abab abab\nabab\n";
+            let (dir, flags) = workdir("bom-text-plain", "corpus.txt", corpus);
+            let (args, _) = run_tokenize(&flags, extra);
+            let tokens = read_ids(&args.out.join("tokens.bin"));
+            let tokenizer = fs::read(args.out.join("tokenizer.json")).expect("tokenizer");
+            fs::remove_dir_all(&dir).expect("clean up");
+            let (dir, flags) = workdir("bom-text", "corpus.txt", &format!("{MARK}{corpus}"));
+            let (args, _) = run_tokenize(&flags, extra);
+            assert_eq!(read_ids(&args.out.join("tokens.bin")), tokens, "{extra:?}");
+            assert_eq!(
+                fs::read(args.out.join("tokenizer.json")).expect("tokenizer"),
+                tokenizer,
+                "{extra:?}"
+            );
+            fs::remove_dir_all(&dir).expect("clean up");
+        }
+        // The mark in front of `["hello"]` is also dropped.
+        let (dir, flags) = workdir("bom-json-text", "a.json", &format!("{MARK}[\"hello\"]"));
+        let (args, _) = run_tokenize(&flags, &[]);
+        assert_eq!(
+            read_ids(&args.out.join("tokens.bin")),
+            [94, 37, 107, 104, 111, 111, 114, 37, 96]
+        );
         fs::remove_dir_all(&dir).expect("clean up");
     }
 }

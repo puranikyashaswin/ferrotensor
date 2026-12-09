@@ -509,6 +509,22 @@ fn check_conversation(messages: &[ChatMessage]) -> Result<(), String> {
     Ok(())
 }
 
+/// The UTF-8 byte order mark that editors on Windows write at the start of a
+/// file.
+pub const BYTE_ORDER_MARK: [u8; 3] = [0xEF, 0xBB, 0xBF];
+
+/// Skips one byte order mark at the start of `reader`, if there is one.
+///
+/// # Errors
+///
+/// If the reader fails.
+pub fn skip_byte_order_mark(reader: &mut impl BufRead) -> std::io::Result<()> {
+    if reader.fill_buf()?.starts_with(&BYTE_ORDER_MARK) {
+        reader.consume(BYTE_ORDER_MARK.len());
+    }
+    Ok(())
+}
+
 /// Calls `visit` with each row of the chat dataset at `path`, in order, and
 /// returns how many there were. With `json_array` the file is one JSON array
 /// of rows; otherwise it has one row per line (blank lines are skipped) and is
@@ -526,6 +542,8 @@ pub fn for_each_chat_row(
 ) -> Result<usize, String> {
     let file = fs::File::open(path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
     let mut reader = BufReader::new(file);
+    skip_byte_order_mark(&mut reader)
+        .map_err(|e| format!("cannot read {}: {e}", path.display()))?;
     let mut count = 0;
     if json_array {
         let rows = serde_json::from_reader::<_, Vec<RawChatRow>>(reader)
@@ -1736,6 +1754,24 @@ mod tests {
             error,
             "line 2: cannot read it: stream did not contain valid UTF-8"
         );
+    }
+
+    #[test]
+    fn a_leading_byte_order_mark_is_skipped_in_both_row_formats() {
+        let row = "{\"prompt\": \"p\", \"response\": \"r\"}";
+        for (json, content) in [(false, format!("{row}\n")), (true, format!("[{row}]"))] {
+            let path = temp_file("bom", &format!("\u{feff}{content}"));
+            let mut rows = Vec::new();
+            let count = for_each_chat_row(&path, json, |r| {
+                rows.push(r);
+                Ok(())
+            })
+            .expect("a row after the mark");
+            assert_eq!(
+                (count, rows),
+                (1, vec![ChatRow::Exchange(record("p", "r", None))])
+            );
+        }
     }
 
     #[test]

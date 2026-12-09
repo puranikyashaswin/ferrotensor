@@ -127,7 +127,8 @@ its `.state.json` and `.state.safetensors` for `--resume`, `metrics.jsonl` and
   `messages`. Rows are recognised by the first record, an object with `prompt`
   or `messages`; any other file is read as text. A `.jsonl` file is read line by
   line, in two passes (check and count, then encode), so its size does not set
-  the memory use; a `.json` array is read whole, on both passes.
+  the memory use; a `.json` array is read whole, on both passes. One UTF-8 byte order mark at the
+  start of the file is skipped.
 - Preferences (`--task dpo`, with `train` and `eval`): `.jsonl`, one
   `{"prompt": ..., "chosen": ..., "rejected": ...}` object per line with an
   optional `"system"`, or a `.json` array of them. Wrapped in ChatML as for

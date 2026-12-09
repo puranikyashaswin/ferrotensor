@@ -1106,6 +1106,8 @@ cargo run -p ferrotensor-cli --release -- chat \
   before: a `.json` file with `["hello"]` trains on those nine bytes. When the
   first record is an object with neither key, one note on stderr says that
   the file is read as plain text.
+- One UTF-8 byte order mark at the start of the file, which editors on Windows
+  write, is skipped, for rows and for text alike.
 - `--resume` reuses the saved `tokenizer.json` and encodes the rows again
   into `tokens.bin` and `loss_mask.bin`.
 
