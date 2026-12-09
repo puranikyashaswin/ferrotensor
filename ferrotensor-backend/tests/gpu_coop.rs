@@ -1720,6 +1720,7 @@ fn weight_gradient_on_coop_accumulates_into_out() {
         let got = run(alpha, beta);
         let e16 = max_rel_error(&got, &combine(&product16, alpha, beta));
         let e32 = max_rel_error(&got, &combine(&product32, alpha, beta));
+        eprintln!("accumulate alpha {alpha} beta {beta}: {e16:.2e} from the f16 reference, {e32:.2e} from the f32 reference");
         assert!(
             e16 < 2e-5,
             "alpha {alpha} beta {beta}: {e16:e} from the f16 reference"
@@ -1736,6 +1737,9 @@ fn weight_gradient_on_coop_accumulates_into_out() {
     g.engine.set_coop_routed(true);
     let e16 = max_rel_error(&got, &combine(&product16, 0.5, 0.25));
     let e32 = max_rel_error(&got, &combine(&product32, 0.5, 0.25));
+    eprintln!(
+        "accumulate route off: {e16:.2e} from the f16 reference, {e32:.2e} from the f32 reference"
+    );
     assert!(e32 < 1e-4, "route off: {e32:e} from the f32 reference");
     assert!(e16 > 2e-5, "route off: {e16:e} from the f16 reference");
 }
