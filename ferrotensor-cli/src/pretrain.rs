@@ -6,12 +6,14 @@
 //! renders them, and the directory works with `chat`, `finetune` and `eval`.
 
 use crate::plan::{Budget, BudgetArgs, BudgetSource};
+use crate::pretrain_plan::{margin_for, settings_line, Decision, PlanSummary, Request, Setup};
 use crate::{
     print_json, train, unmet, DataArgs, Device, Interrupted, KvCacheArgs, ModelArgs, Q4Args,
     Result, Task, TrainArgs, TrainSummary,
 };
 use clap::{Args, ValueEnum};
 use ferrotensor_autograd::{is_muon_param, AdamW, Muon, Optimizer, Tensor};
+use ferrotensor_backend::adapters::AdapterReport;
 use ferrotensor_backend::ComputeEngine;
 use ferrotensor_loader::tokenizer::{
     byte_level_tokenizer_json, train_byte_level_bpe, with_chatml_tokens, BpeCorpus, Tokenizer,
@@ -38,7 +40,7 @@ pub(crate) const INIT_DIR: &str = "init";
 /// How `pretrain` turns the corpus into tokens.
 #[derive(Copy, Clone, Debug, PartialEq, Eq, ValueEnum, serde::Serialize)]
 #[serde(rename_all = "lowercase")]
-enum TokenizerKind {
+pub(crate) enum TokenizerKind {
     /// One token per byte, 259 tokens in all.
     Byte,
     /// Byte-level BPE learned from --data, of --vocab-size tokens.
@@ -290,12 +292,14 @@ pub struct PretrainArgs {
     /// Optimizer steps of the whole run.
     #[arg(long, default_value_t = 2000)]
     max_steps: usize,
-    /// Windows per batch.
-    #[arg(long, default_value_t = 8)]
-    batch_size: usize,
-    /// Batches per optimizer step.
-    #[arg(long, default_value_t = 1)]
-    grad_accum: usize,
+    /// Windows per batch [default: 8]. Without this flag and --grad-accum,
+    /// a run that does not fit the memory budget gets a smaller batch and a
+    /// larger accumulation, with the same windows per optimizer step.
+    #[arg(long)]
+    batch_size: Option<usize>,
+    /// Batches per optimizer step [default: 1].
+    #[arg(long)]
+    grad_accum: Option<usize>,
     /// Clip the global gradient norm.
     #[arg(long, default_value_t = 1.0)]
     grad_clip: f32,
@@ -338,7 +342,8 @@ pub struct PretrainArgs {
     #[arg(long, value_enum, default_value_t = Device::Auto)]
     device: Device,
     /// Recompute each decoder block during backward instead of keeping its
-    /// activations.
+    /// activations. Without it, a run that does not fit the memory budget
+    /// turns it on.
     #[arg(long)]
     checkpoint_blocks: bool,
     #[command(flatten)]
@@ -372,6 +377,9 @@ struct PretrainSummary {
     optimizer: OptimizerKind,
     precision: Precision,
     shape: ShapeSummary,
+    /// What the memory plan chose; left out when no budget is known.
+    #[serde(flatten)]
+    plan: Option<PlanSummary>,
     /// Present for chat rows only.
     #[serde(skip_serializing_if = "Option::is_none")]
     loss_on: Option<LossOn>,
@@ -515,7 +523,7 @@ pub(crate) fn shape_for_params(target: usize, vocab: usize) -> std::result::Resu
 
 /// Reads a `--params` value: an integer, or a number with a `k`, `m` or `b`
 /// suffix in either case (`1.5b`), between 1 million and 2 billion.
-fn parse_params(text: &str) -> std::result::Result<usize, String> {
+pub(crate) fn parse_params(text: &str) -> std::result::Result<usize, String> {
     let not_a_size = || format!("{text:?} is not a size; write 100m, 1.5b or a whole number");
     let (number, scale): (&str, u128) = match text.chars().last() {
         Some('k' | 'K') => (&text[..text.len() - 1], 1_000),
@@ -710,8 +718,21 @@ fn mode_of(args: &PretrainArgs) -> Result<DataMode> {
 
 /// The vocabulary size `args` asks for, or the flag that is out of range.
 fn vocab_size(args: &PretrainArgs) -> Result<usize> {
+    vocab_for(
+        args.tokenizer,
+        args.vocab_size,
+        mode_of(args)? == DataMode::Rows,
+    )
+}
+
+/// The vocabulary size of `tokenizer` and `size`, for chat `rows` or text.
+pub(crate) fn vocab_for(
+    tokenizer: TokenizerKind,
+    size: Option<usize>,
+    rows: bool,
+) -> Result<usize> {
     // Chat rows add the two ChatML tokens to the byte-level ones.
-    let (floor, what) = if mode_of(args)? == DataMode::Rows {
+    let (floor, what) = if rows {
         (
             BYTE_LEVEL_VOCAB_SIZE + CHATML_TOKEN_COUNT,
             "byte-level and ChatML",
@@ -719,7 +740,7 @@ fn vocab_size(args: &PretrainArgs) -> Result<usize> {
     } else {
         (BYTE_LEVEL_VOCAB_SIZE, "byte-level")
     };
-    match (args.tokenizer, args.vocab_size) {
+    match (tokenizer, size) {
         (TokenizerKind::Byte, None) => Ok(floor),
         (TokenizerKind::Byte, Some(_)) => Err(unmet("--vocab-size needs --tokenizer bpe")),
         (TokenizerKind::Bpe, size) => match size.unwrap_or(4096) {
@@ -841,44 +862,153 @@ fn check_head_size(hidden: usize, heads: usize) -> Result<()> {
 
 /// The model `args` asks for, or the flag that is out of range.
 fn model_size(args: &PretrainArgs) -> Result<LlamaSize> {
-    if let Some(target) = args.params {
-        if args.context == 0 {
+    let vocab = vocab_size(args)?;
+    shape_of(
+        args.params,
+        [args.layers, args.hidden, args.heads],
+        args.mlp_hidden,
+        args.context,
+        vocab,
+    )
+}
+
+/// The model that `--params`, or `--layers`, `--hidden`, `--heads` and
+/// `--mlp-hidden`, ask for at `vocab` tokens.
+pub(crate) fn shape_of(
+    params: Option<usize>,
+    [layers, hidden, heads]: [usize; 3],
+    mlp_hidden: Option<usize>,
+    context: usize,
+    vocab: usize,
+) -> Result<LlamaSize> {
+    if let Some(target) = params {
+        if context == 0 {
             return Err(unmet("--context must be positive"));
         }
-        let vocab = vocab_size(args)?;
         let shape = shape_for_params(target, vocab).map_err(unmet)?;
         check_head_size(shape.hidden, shape.heads)?;
-        return Ok(shape.size(args.context, vocab));
+        return Ok(shape.size(context, vocab));
     }
-    let mlp_hidden = args.mlp_hidden.unwrap_or(4 * args.hidden);
-    if [
-        args.layers,
-        args.hidden,
-        args.heads,
-        mlp_hidden,
-        args.context,
-    ]
-    .contains(&0)
-    {
+    let mlp_hidden = mlp_hidden.unwrap_or(4 * hidden);
+    if [layers, hidden, heads, mlp_hidden, context].contains(&0) {
         return Err(unmet(
             "--layers, --hidden, --heads, --mlp-hidden and --context must be positive",
         ));
     }
-    check_head_size(args.hidden, args.heads)?;
+    check_head_size(hidden, heads)?;
     Ok(LlamaSize {
-        layers: args.layers,
-        hidden: args.hidden,
-        heads: args.heads,
+        layers,
+        hidden,
+        heads,
         mlp_hidden,
-        context: args.context,
-        vocab: vocab_size(args)?,
+        context,
+        vocab,
+    })
+}
+
+/// Micro-batch, accumulation and checkpointing that the run uses.
+#[derive(Debug)]
+struct Settings {
+    batch_size: usize,
+    grad_accum: usize,
+    checkpoint_blocks: bool,
+    /// The plan behind them; `None` when no memory budget is known.
+    summary: Option<PlanSummary>,
+}
+
+/// Micro-batch of a run that gives no `--batch-size`.
+const DEFAULT_BATCH_SIZE: usize = 8;
+/// Accumulation of a run that gives no `--grad-accum`.
+const DEFAULT_GRAD_ACCUM: usize = 1;
+
+impl Settings {
+    /// The settings the flags and defaults give.
+    fn asked(args: &PretrainArgs) -> Self {
+        Self {
+            batch_size: args.batch_size.unwrap_or(DEFAULT_BATCH_SIZE),
+            grad_accum: args.grad_accum.unwrap_or(DEFAULT_GRAD_ACCUM),
+            checkpoint_blocks: args.checkpoint_blocks,
+            summary: None,
+        }
+    }
+}
+
+/// What the flags and defaults ask for.
+fn request_of(args: &PretrainArgs) -> Request {
+    let asked = Settings::asked(args);
+    Request {
+        batch_size: asked.batch_size,
+        grad_accum: asked.grad_accum,
+        checkpoint_blocks: asked.checkpoint_blocks,
+        batch_given: args.batch_size.is_some(),
+        accum_given: args.grad_accum.is_some(),
+    }
+}
+
+/// The estimated and the measured peak, for the line after a run.
+fn memory_line(estimated_mib: u64, measured_mib: u64) -> String {
+    let difference = if estimated_mib == 0 {
+        String::new()
+    } else {
+        format!(
+            " ({:+.1}%)",
+            (measured_mib as f64 / estimated_mib as f64 - 1.0) * 100.0
+        )
+    };
+    format!(
+        "estimated peak {} MiB, measured {} MiB{difference}; measured counts the GPU buffers Ferrotensor tracks, not the driver context",
+        with_commas(estimated_mib as usize),
+        with_commas(measured_mib as usize),
+    )
+}
+
+/// The settings for a known budget: the flags and defaults when they fit,
+/// else a plan, or the refusal with exit code 2.
+fn plan_settings(
+    args: &PretrainArgs,
+    size: &LlamaSize,
+    seq_len: usize,
+    adapter: Option<&AdapterReport>,
+    budget: &Budget,
+) -> Result<Settings> {
+    let setup = Setup {
+        size,
+        seq_len,
+        precision: args.precision,
+        optimizer: args.optimizer,
+        budget,
+        margin: margin_for(adapter),
+    };
+    let request = request_of(args);
+    let plan = match setup.decide(&request) {
+        Decision::Run { plan, note } => {
+            if let Some(note) = note {
+                eprintln!("note: {note}");
+            }
+            plan
+        }
+        Decision::Refuse { message } if args.force => {
+            eprintln!("pretrain: {message}; training anyway (--force)");
+            setup.plan(&request)
+        }
+        Decision::Refuse { message } => return Err(unmet(message)),
+    };
+    eprintln!(
+        "pretrain: {}",
+        settings_line(&setup, &request, &plan, setup.needed_for(&request))
+    );
+    Ok(Settings {
+        batch_size: plan.batch_size,
+        grad_accum: plan.grad_accum,
+        checkpoint_blocks: plan.checkpoint_blocks,
+        summary: Some(PlanSummary::new(&setup, &plan)),
     })
 }
 
 /// The `train` run on `--out` from the model in [`INIT_DIR`]: every base
 /// weight and the embedding train in f32 on the packed tokens. Every field
 /// is named, so a new `train` flag must be decided here.
-fn train_args(args: &PretrainArgs, seq_len: usize) -> TrainArgs {
+fn train_args(args: &PretrainArgs, seq_len: usize, settings: &Settings) -> TrainArgs {
     TrainArgs {
         kv_cache: KvCacheArgs::default(),
         model: ModelArgs {
@@ -908,9 +1038,9 @@ fn train_args(args: &PretrainArgs, seq_len: usize) -> TrainArgs {
         warmup_steps: args.warmup_steps,
         epochs: 1,
         max_steps: Some(args.max_steps),
-        batch_size: args.batch_size,
+        batch_size: settings.batch_size,
         no_length_buckets: true,
-        grad_accum: args.grad_accum,
+        grad_accum: settings.grad_accum,
         grad_clip: args.grad_clip,
         weight_decay: args.weight_decay,
         adam_beta2: args.adam_beta2,
@@ -933,7 +1063,7 @@ fn train_args(args: &PretrainArgs, seq_len: usize) -> TrainArgs {
         seed: args.seed,
         sample_prompt: None,
         lite: false,
-        checkpoint_blocks: args.checkpoint_blocks,
+        checkpoint_blocks: settings.checkpoint_blocks,
         length_bucket: None,
         world_size: 1,
         rank: 0,
@@ -974,6 +1104,18 @@ pub async fn run(mut args: PretrainArgs) -> Result<()> {
             args.context
         )));
     }
+    // The memory decision needs only the shape and the budget, so it comes
+    // before the data is opened. The budget is only known with an adapter or a budget flag; without
+    // either, `train` reports the missing GPU.
+    let mut settings = Settings::asked(&args);
+    if let Some((adapter, budget)) = crate::plan::known_budget(&args.budget) {
+        let floor = training_floor_bytes(&size, args.optimizer, args.precision);
+        check_training_floor(size.parameters(), floor, &budget, args.force)?;
+        // A zero batch or accumulation is for `train` to refuse, as before.
+        if args.batch_size != Some(0) && args.grad_accum != Some(0) {
+            settings = plan_settings(&args, &size, seq_len, adapter.as_ref(), &budget)?;
+        }
+    }
     if !args.data.is_file() {
         return Err(unmet(format!(
             "dataset file {} does not exist",
@@ -998,27 +1140,26 @@ pub async fn run(mut args: PretrainArgs) -> Result<()> {
             args.out.display()
         )));
     }
-    // The budget is only known with an adapter or a budget flag; without
-    // either, `train` reports the missing GPU.
-    if let Some((_, budget)) = crate::plan::known_budget(&args.budget) {
-        let floor = training_floor_bytes(&size, args.optimizer, args.precision);
-        check_training_floor(size.parameters(), floor, &budget, args.force)?;
-    }
     tokenize_corpus(&args, &size)?;
 
-    let summary =
-        train(train_args(&args, seq_len))
-            .await
-            .map_err(|e| -> Box<dyn std::error::Error> {
-                match e.downcast::<Interrupted>() {
-                    // `pretrain` resumes by its own flag, not by the file.
-                    Ok(mut interrupted) => {
-                        interrupted.resume = "pretrain --resume with the same flags".to_string();
-                        interrupted as Box<dyn std::error::Error>
-                    }
-                    Err(other) => other,
+    let summary = train(train_args(&args, seq_len, &settings)).await.map_err(
+        |e| -> Box<dyn std::error::Error> {
+            match e.downcast::<Interrupted>() {
+                // `pretrain` resumes by its own flag, not by the file.
+                Ok(mut interrupted) => {
+                    interrupted.resume = "pretrain --resume with the same flags".to_string();
+                    interrupted as Box<dyn std::error::Error>
                 }
-            })?;
+                Err(other) => other,
+            }
+        },
+    )?;
+    if let Some(plan) = &settings.summary {
+        eprintln!(
+            "memory: {}",
+            memory_line(plan.estimated_peak_mib, summary.measured_peak_mib)
+        );
+    }
     let trained = load_lora_checkpoint(&trained_path)?;
     let parameters = trained
         .tensors
@@ -1039,6 +1180,7 @@ pub async fn run(mut args: PretrainArgs) -> Result<()> {
             optimizer: args.optimizer,
             precision: args.precision,
             shape: ShapeSummary::from(&size),
+            plan: settings.summary,
             loss_on: (mode == DataMode::Rows).then(|| args.loss_on.unwrap_or(LossOn::Response)),
         });
     }

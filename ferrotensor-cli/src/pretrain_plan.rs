@@ -9,10 +9,11 @@
 //! and the allocator hold more than the tracked bytes; [`needed_budget_mib`]
 //! adds a margin for that.
 
-use crate::plan::BudgetSource;
+use crate::plan::{shares_system_memory, Budget, BudgetSource};
 use crate::pretrain::{
     shape_for_params, training_floor_bytes, with_commas, OptimizerKind, Precision,
 };
+use ferrotensor_backend::adapters::AdapterReport;
 use ferrotensor_trainer::pretrain::LlamaSize;
 use ferrotensor_trainer::{max_whole_head_rows, HEAD_LOGIT_BYTES_PER_VALUE};
 
@@ -49,6 +50,8 @@ const POOL_CAP_BYTES: u64 = 512 * 1024 * 1024;
 /// Tokens per sequence the estimate is calibrated for; no other length was
 /// measured.
 pub(crate) const MEASURED_SEQ_LEN: usize = 512;
+/// The shortest `--seq-len` the refusal message suggests.
+const MIN_SEQ_LEN: usize = 16;
 
 /// The `--params` presets, largest first.
 const PRESETS: [(&str, usize); 5] = [
@@ -234,13 +237,40 @@ pub(crate) fn largest_fitting_preset(run: &PretrainRun<'_>) -> Option<(&'static 
     })
 }
 
-/// The message of the exit-code-2 refusal when `plan` does not fit.
+/// The largest sequence length below `run`'s at which `plan`'s micro-batch
+/// and checkpointing fit, found by halving, or `None`.
+pub(crate) fn largest_fitting_seq_len(run: &PretrainRun<'_>, plan: &PretrainPlan) -> Option<usize> {
+    let mut seq = run.seq_len / 2;
+    while seq >= MIN_SEQ_LEN {
+        let estimate = estimate_pretrain(
+            run.size,
+            plan.batch_size,
+            seq,
+            run.precision,
+            run.optimizer,
+            plan.checkpoint_blocks,
+        );
+        if needed_budget_mib(estimate, run.size, run.margin) <= run.budget_mib {
+            return Some(seq);
+        }
+        seq /= 2;
+    }
+    None
+}
+
+/// The message of the exit-code-2 refusal when `plan` does not fit: what the
+/// smallest configuration needs, and the smaller `--params` or `--seq-len`
+/// that would fit.
 pub(crate) fn refusal_message(run: &PretrainRun<'_>, plan: &PretrainPlan) -> String {
     let shape = match largest_fitting_preset(run) {
         Some((name, parameters)) => format!(
             "; the largest shape that fits is --params {name} ({} parameters)",
             with_commas(parameters)
         ),
+        None => String::new(),
+    };
+    let seq = match largest_fitting_seq_len(run, plan) {
+        Some(seq) => format!("; --seq-len {seq} would fit this shape"),
         None => String::new(),
     };
     let checkpointing = if plan.checkpoint_blocks {
@@ -250,7 +280,7 @@ pub(crate) fn refusal_message(run: &PretrainRun<'_>, plan: &PretrainPlan) -> Str
     };
     format!(
         "no configuration fits the {} MiB budget; the smallest (--batch-size {}{checkpointing}) \
-         needs {} MiB, which fits a budget of {} MiB or more{shape}; pass --force to train anyway",
+         needs {} MiB, which fits a budget of {} MiB or more{shape}{seq}; pass --force to train anyway",
         with_commas(run.budget_mib as usize),
         plan.batch_size,
         with_commas(plan.estimate_mib as usize),
@@ -311,8 +341,155 @@ pub(crate) fn decide_pretrain(run: &PretrainRun<'_>) -> Decision {
     }
 }
 
+/// The margin to use on `adapter`: [`MARGIN`] on Vulkan with memory of its
+/// own, the one the estimate was measured on, and [`UNMEASURED_MARGIN`] on
+/// every other backend, on a GPU that shares system memory, and when no
+/// adapter is known.
+pub(crate) fn margin_for(adapter: Option<&AdapterReport>) -> f64 {
+    match adapter {
+        Some(a) if a.backend == "Vulkan" && !shares_system_memory(a) => MARGIN,
+        _ => UNMEASURED_MARGIN,
+    }
+}
+
+/// What the command line asks for.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Request {
+    pub(crate) batch_size: usize,
+    pub(crate) grad_accum: usize,
+    pub(crate) checkpoint_blocks: bool,
+    /// `--batch-size` was given.
+    pub(crate) batch_given: bool,
+    /// `--grad-accum` was given.
+    pub(crate) accum_given: bool,
+}
+
+/// The model, the budget and the fixed flags of a run.
+#[derive(Copy, Clone, Debug)]
+pub(crate) struct Setup<'a> {
+    pub(crate) size: &'a LlamaSize,
+    pub(crate) seq_len: usize,
+    pub(crate) precision: Precision,
+    pub(crate) optimizer: OptimizerKind,
+    pub(crate) budget: &'a Budget,
+    pub(crate) margin: f64,
+}
+
+impl<'a> Setup<'a> {
+    fn run(&self, request: &Request) -> PretrainRun<'a> {
+        // A flag the user gave is kept: the micro-batch and the accumulation
+        // stay as given, and only checkpointing may be added. With neither
+        // flag, the sequences per step stay and the split changes.
+        let given = request.batch_given || request.accum_given;
+        PretrainRun {
+            size: self.size,
+            seq_len: self.seq_len,
+            precision: self.precision,
+            optimizer: self.optimizer,
+            sequences_per_step: request.batch_size.max(1) * request.grad_accum.max(1),
+            budget_mib: self.budget.mib,
+            budget_source: self.budget.source,
+            budget_reason: &self.budget.reason,
+            margin: self.margin,
+            pinned: Pinned {
+                batch_size: given.then_some(request.batch_size.max(1)),
+                checkpoint_blocks: request.checkpoint_blocks,
+            },
+        }
+    }
+
+    /// Runs the request as it is when it fits, else the plan.
+    pub(crate) fn decide(&self, request: &Request) -> Decision {
+        decide_pretrain(&self.run(request))
+    }
+
+    /// The plan for the request, whether it fits or not.
+    pub(crate) fn plan(&self, request: &Request) -> PretrainPlan {
+        plan_pretrain(&self.run(request))
+    }
+
+    /// The budget in MiB that the request as given needs.
+    pub(crate) fn needed_for(&self, request: &Request) -> u64 {
+        let estimate = estimate_pretrain(
+            self.size,
+            request.batch_size.max(1),
+            self.seq_len,
+            self.precision,
+            self.optimizer,
+            request.checkpoint_blocks,
+        );
+        needed_budget_mib(estimate, self.size, self.margin)
+    }
+}
+
+/// The `chosen` key of the JSON of `pretrain` and of `plan --task pretrain`.
+#[derive(serde::Serialize, Debug, PartialEq, Eq)]
+pub(crate) struct Chosen {
+    pub(crate) batch_size: usize,
+    pub(crate) seq_len: usize,
+    pub(crate) precision: &'static str,
+    pub(crate) checkpoint_blocks: bool,
+}
+
+/// The keys the plan adds to the JSON summary of `pretrain`.
+#[derive(serde::Serialize, Debug, PartialEq, Eq)]
+pub(crate) struct PlanSummary {
+    pub(crate) chosen: Chosen,
+    pub(crate) grad_accum: usize,
+    pub(crate) budget_mib: u64,
+    pub(crate) estimated_peak_mib: u64,
+    pub(crate) fits: bool,
+}
+
+impl PlanSummary {
+    pub(crate) fn new(setup: &Setup<'_>, plan: &PretrainPlan) -> Self {
+        Self {
+            chosen: Chosen {
+                batch_size: plan.batch_size,
+                seq_len: setup.seq_len,
+                precision: setup.precision.as_str(),
+                checkpoint_blocks: plan.checkpoint_blocks,
+            },
+            grad_accum: plan.grad_accum,
+            budget_mib: setup.budget.mib,
+            estimated_peak_mib: plan.estimate_mib,
+            fits: plan.fits,
+        }
+    }
+}
+
+/// The one stderr line that says what was chosen and why.
+pub(crate) fn settings_line(
+    setup: &Setup<'_>,
+    request: &Request,
+    plan: &PretrainPlan,
+    requested_needed_mib: u64,
+) -> String {
+    let asked = plan.batch_size == request.batch_size.max(1)
+        && plan.grad_accum == request.grad_accum.max(1)
+        && plan.checkpoint_blocks == request.checkpoint_blocks;
+    let why = if asked {
+        "as asked".to_string()
+    } else {
+        format!(
+            "planned: micro-batch {} x accumulation {} without the change needs {} MiB",
+            request.batch_size,
+            request.grad_accum,
+            with_commas(requested_needed_mib as usize)
+        )
+    };
+    format!(
+        "micro-batch {} x accumulation {}, checkpoint-blocks {}, estimated peak {} MiB of budget {} MiB ({why})",
+        plan.batch_size,
+        plan.grad_accum,
+        if plan.checkpoint_blocks { "on" } else { "off" },
+        with_commas(plan.estimate_mib as usize),
+        with_commas(setup.budget.mib as usize),
+    )
+}
+
 #[cfg(test)]
-#[allow(clippy::panic)]
+#[allow(clippy::panic, clippy::expect_used)]
 mod tests {
     use super::*;
 
@@ -780,5 +957,261 @@ mod tests {
         assert_eq!(divisors_descending(12), vec![12, 6, 4, 3, 2, 1]);
         assert_eq!(divisors_descending(7), vec![7, 1]);
         assert_eq!(divisors_descending(0), vec![1]);
+    }
+
+    fn budget(mib: u64, source: BudgetSource) -> Budget {
+        Budget {
+            mib,
+            source,
+            reason: "assumed, not measured".to_string(),
+        }
+    }
+
+    fn setup<'a>(size: &'a LlamaSize, seq_len: usize, budget: &'a Budget) -> Setup<'a> {
+        Setup {
+            size,
+            seq_len,
+            precision: F32,
+            optimizer: Adamw,
+            budget,
+            margin: MARGIN,
+        }
+    }
+
+    /// The defaults: batch 8, accumulation 1, nothing given.
+    const DEFAULTS: Request = Request {
+        batch_size: 8,
+        grad_accum: 1,
+        checkpoint_blocks: false,
+        batch_given: false,
+        accum_given: false,
+    };
+
+    fn planned(decision: Decision) -> PretrainPlan {
+        match decision {
+            Decision::Run { plan, .. } => plan,
+            Decision::Refuse { message } => panic!("refused: {message}"),
+        }
+    }
+
+    /// The kit run: 4 layers of 256, vocabulary 2048, 128 tokens, batch 32.
+    #[test]
+    fn the_kit_command_that_fits_runs_as_asked() {
+        let size = LlamaSize {
+            layers: 4,
+            hidden: 256,
+            heads: 4,
+            mlp_hidden: 1024,
+            context: 128,
+            vocab: 2048,
+        };
+        let budget = budget(23_028, BudgetSource::Measured);
+        let setup = setup(&size, 128, &budget);
+        for given in [true, false] {
+            let request = Request {
+                batch_size: 32,
+                batch_given: given,
+                ..DEFAULTS
+            };
+            let plan = planned(setup.decide(&request));
+            assert_eq!(
+                (
+                    plan.batch_size,
+                    plan.grad_accum,
+                    plan.checkpoint_blocks,
+                    plan.fits
+                ),
+                (32, 1, false, true)
+            );
+        }
+    }
+
+    /// The default run of `--params 100m` (batch 8, accumulation 1, no
+    /// checkpointing): the plan leaves it as it is, with and without flags.
+    #[test]
+    fn the_100m_preset_with_the_defaults_runs_as_asked() {
+        let size = shape_for_params(100_000_000, 8192)
+            .expect("100m is reachable")
+            .size(512, 8192);
+        let budget = budget(23_028, BudgetSource::Measured);
+        let setup = setup(&size, 512, &budget);
+        let plan = planned(setup.decide(&DEFAULTS));
+        assert_eq!(
+            (plan.batch_size, plan.grad_accum, plan.checkpoint_blocks),
+            (8, 1, false)
+        );
+        let given = Request {
+            batch_given: true,
+            accum_given: true,
+            ..DEFAULTS
+        };
+        assert_eq!(planned(setup.decide(&given)), plan);
+    }
+
+    /// With no batch flag the 1b preset takes batch 1 x accumulation 8, so the
+    /// optimizer step still has 8 sequences.
+    #[test]
+    fn the_1b_preset_with_no_batch_flag_splits_the_step_and_keeps_the_sequences() {
+        let size = one_billion();
+        let budget = budget(23_028, BudgetSource::Measured);
+        let plan = planned(setup(&size, 512, &budget).decide(&DEFAULTS));
+        assert_eq!(
+            plan,
+            PretrainPlan {
+                batch_size: 1,
+                grad_accum: 8,
+                checkpoint_blocks: false,
+                estimate_mib: 18_125,
+                needed_budget_mib: 22_194,
+                fits: true,
+            }
+        );
+    }
+
+    /// A given `--batch-size` is kept, and only checkpointing is added.
+    #[test]
+    fn a_given_batch_size_and_accumulation_are_kept() {
+        let size = one_billion();
+        let budget = budget(23_028, BudgetSource::Measured);
+        let setup = setup(&size, 512, &budget);
+        let request = Request {
+            batch_size: 4,
+            grad_accum: 2,
+            batch_given: true,
+            accum_given: true,
+            ..DEFAULTS
+        };
+        let plan = planned(setup.decide(&request));
+        assert_eq!(
+            plan,
+            PretrainPlan {
+                batch_size: 4,
+                grad_accum: 2,
+                checkpoint_blocks: true,
+                estimate_mib: 17_381,
+                needed_budget_mib: 21_338,
+                fits: true,
+            }
+        );
+        // The asked batch of 8 needs 34,004 MiB as asked (estimate 28,395),
+        // so checkpointing is added: 22,170 MiB.
+        let eight = Request {
+            batch_given: true,
+            ..DEFAULTS
+        };
+        let plan = planned(setup.decide(&eight));
+        assert_eq!(
+            (plan.batch_size, plan.grad_accum, plan.checkpoint_blocks),
+            (8, 1, true)
+        );
+        assert_eq!(setup.needed_for(&eight), 34_004);
+        assert_eq!(plan.needed_budget_mib, 22_170);
+    }
+
+    #[test]
+    fn a_known_budget_that_nothing_fits_refuses_and_names_a_smaller_params() {
+        let size = two_billion();
+        let budget = budget(23_028, BudgetSource::User);
+        let Decision::Refuse { message } = setup(&size, 512, &budget).decide(&DEFAULTS) else {
+            panic!("2b must be refused on 23,028 MiB");
+        };
+        assert!(message.contains("--params 1b"), "{message}");
+        assert!(message.contains("--force"), "{message}");
+    }
+
+    /// A pinned micro-batch of 64 on shape E needs 7,129 MiB at 512 tokens
+    /// with checkpointing, 5,555 MiB at 256 and 3,491 MiB at 64.
+    #[test]
+    fn the_refusal_names_a_shorter_seq_len_when_one_fits() {
+        let size = e();
+        let mut r = run(&size, F32, 6_000);
+        r.sequences_per_step = 64;
+        r.pinned.batch_size = Some(64);
+        let plan = plan_pretrain(&r);
+        assert!(!plan.fits);
+        assert_eq!(plan.needed_budget_mib, 7_129);
+        assert_eq!(largest_fitting_seq_len(&r, &plan), Some(256));
+        let message = refusal_message(&r, &plan);
+        assert!(message.contains("--seq-len 256 would fit"), "{message}");
+        r.budget_mib = 1_000;
+        assert_eq!(largest_fitting_seq_len(&r, &plan), None);
+    }
+
+    #[test]
+    fn the_margin_is_fifteen_percent_on_a_discrete_vulkan_gpu_and_twenty_five_elsewhere() {
+        let adapter = |backend: &str, vendor: &str, device_type: &str| AdapterReport {
+            name: "t".into(),
+            vendor: vendor.into(),
+            device_type: device_type.into(),
+            backend: backend.into(),
+            driver: String::new(),
+            max_buffer_size: 1 << 30,
+            max_storage_buffer_binding_size: 1 << 27,
+            max_compute_invocations_per_workgroup: 256,
+            max_compute_workgroup_storage_size: 16384,
+            shader_f16: false,
+            kernel_timing: None,
+            cooperative_matrix: Vec::new(),
+            selected: true,
+        };
+        assert_eq!(
+            margin_for(Some(&adapter("Vulkan", "NVIDIA", "DiscreteGpu"))),
+            0.15
+        );
+        assert_eq!(
+            margin_for(Some(&adapter("Metal", "Apple", "IntegratedGpu"))),
+            0.25
+        );
+        assert_eq!(
+            margin_for(Some(&adapter("Vulkan", "AMD", "IntegratedGpu"))),
+            0.25
+        );
+        assert_eq!(
+            margin_for(Some(&adapter("Dx12", "NVIDIA", "DiscreteGpu"))),
+            0.25
+        );
+        assert_eq!(margin_for(None), 0.25);
+    }
+
+    #[test]
+    fn the_settings_line_says_what_was_chosen_and_why() {
+        let size = one_billion();
+        let budget = budget(23_028, BudgetSource::Measured);
+        let setup = setup(&size, 512, &budget);
+        let plan = planned(setup.decide(&DEFAULTS));
+        let line = settings_line(&setup, &DEFAULTS, &plan, setup.needed_for(&DEFAULTS));
+        assert_eq!(
+            line,
+            "micro-batch 1 x accumulation 8, checkpoint-blocks off, estimated peak 18,125 MiB of \
+             budget 23,028 MiB (planned: micro-batch 8 x accumulation 1 without the change needs \
+             {} MiB)"
+                .replace("{}", &with_commas(setup.needed_for(&DEFAULTS) as usize))
+        );
+        let size = e();
+        let setup = self::setup(&size, 512, &budget);
+        let plan = planned(setup.decide(&DEFAULTS));
+        assert!(settings_line(&setup, &DEFAULTS, &plan, 0).ends_with("(as asked)"));
+    }
+
+    #[test]
+    fn the_json_keys_hold_the_chosen_settings() {
+        let size = one_billion();
+        let budget = budget(23_028, BudgetSource::Measured);
+        let setup = setup(&size, 512, &budget);
+        let plan = planned(setup.decide(&DEFAULTS));
+        let json = serde_json::to_value(PlanSummary::new(&setup, &plan)).expect("serialize");
+        assert_eq!(
+            json,
+            serde_json::json!({
+                "chosen": {
+                    "batch_size": 1, "seq_len": 512, "precision": "f32",
+                    "checkpoint_blocks": false,
+                },
+                "grad_accum": 8,
+                "budget_mib": 23_028,
+                "estimated_peak_mib": 18_125,
+                "fits": true,
+            })
+        );
     }
 }

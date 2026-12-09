@@ -539,6 +539,27 @@ classes, at least 512); the two Qwen2.5-0.5B peaks above were measured
 before that and are not a check on it. Other GPUs, f32 and 4-bit weights and
 LFM2 models are not calibrated.
 
+### Planning a pretraining run: `plan --task pretrain`
+
+`plan --task pretrain` prints what `pretrain` would choose for a shape and a
+budget, with no GPU run and no `--data`. It takes the shape flags of
+`pretrain` (`--params`, or `--layers`, `--hidden`, `--heads` and
+`--mlp-hidden`; `--context`, `--seq-len`, `--tokenizer`, `--vocab-size`),
+`--batch-size`, `--grad-accum`, `--checkpoint-blocks`, `--precision`,
+`--optimizer` and the budget flags of `plan`. Without `--task pretrain`,
+`plan` is unchanged.
+
+```bash
+ferrotensor plan --task pretrain --params 1b --tokenizer bpe --vocab-size 8192 --context 512 --json
+```
+
+`--json` prints `task`, `parameters`, `shape`, `chosen` (`batch_size`,
+`seq_len`, `precision`, `checkpoint_blocks`), `grad_accum`, `budget_mib`,
+`estimated_peak_mib`, `needed_budget_mib` (the estimate plus the margin that
+the untracked memory needs), `margin`, `fits`, `train_command` (the `pretrain`
+command that runs the plan, with every setting spelled out) and `notes`. A
+plan that does not fit exits with 2 and `notes` holds the refusal text.
+
 ## Batches by length: `--no-length-buckets`
 
 SFT batches are cut by length. Each epoch of `train` and `finetune` with
@@ -1273,14 +1294,44 @@ buffers come on top, so a run that passes the check can still run out of
 memory. When the count is larger than a known memory budget (a flag, the
 `nvidia-smi` total or the share of system RAM of a GPU that shares it),
 `pretrain` exits with 2 and the message names the needed MiB, the budget and
-where the budget came from. An assumed budget never refuses: `pretrain` prints
-one note on stderr and goes on. `plan` and `finetune` are unchanged: they
-still plan against the assumed 4,096 MiB and refuse when nothing fits it. The budget is read as in `plan` and `finetune`: `--memory-mib`,
-else `--vram-mib`, else 60% of the system RAM on a GPU that shares it, else
-the `nvidia-smi` total on an NVIDIA GPU, else an assumed 4,096 MiB (the
-note case). `--force`
-trains anyway, as in `finetune`. With no GPU adapter and no budget flag there
-is no budget to compare with, and the check is skipped.
+where the budget came from. The budget is read as in `plan` and `finetune`:
+`--memory-mib`, else `--vram-mib`, else 60% of the system RAM on a GPU that
+shares it, else the `nvidia-smi` total on an NVIDIA GPU, else an assumed
+4,096 MiB. An assumed budget never refuses: `pretrain` prints one note on
+stderr and goes on. `--force` trains anyway. With no GPU adapter and no
+budget flag there is no budget to compare with, and the check is skipped.
+
+### The memory plan
+
+With a known budget, `pretrain` also estimates the peak GPU memory of the
+run it was asked for (the weights, gradients and optimizer state, the
+activations kept for the backward pass, the logits, and the buffer pool; the
+`estimate_pretrain` function of the CLI crate holds the formula) and adds a
+margin for the memory that Ferrotensor does not track: 15% on a Vulkan GPU
+with memory of its own, 25% on every other backend and on a GPU that shares
+system RAM, plus 400 MiB, plus a quarter of the gradient bytes when they are
+over 512 MiB.
+
+- When the settings that the flags and defaults give (`--batch-size` 8,
+  `--grad-accum` 1, no checkpointing unless `--checkpoint-blocks`) fit, nothing
+  changes.
+- When they do not fit and none of `--batch-size`, `--grad-accum` and
+  `--checkpoint-blocks` is given, the plan lowers the micro-batch and raises
+  the accumulation so that the sequences per optimizer step stay the same,
+  and turns on block checkpointing only when micro-batch 1 still does not fit.
+- A given `--batch-size`, `--grad-accum` or `--checkpoint-blocks` is kept. A
+  given batch size and accumulation fix the micro-batch, and the plan only
+  adds checkpointing.
+- When nothing fits a known budget, `pretrain` exits with 2 before it reads
+  `--data`. The message names the budget the smallest configuration needs,
+  the largest `--params` preset that fits, and a shorter `--seq-len` when one
+  fits. `--force` trains the smallest configuration anyway.
+- One stderr line says what was chosen, and after the run another line gives
+  the estimated and the measured peak. With `--json` the object gains
+  `chosen`, `grad_accum`, `budget_mib`, `estimated_peak_mib` and `fits`.
+
+The estimate is fitted to nine runs of five shapes at 512 tokens on one
+NVIDIA A10G. Other sequence lengths, other GPUs and Muon are not measured.
 
 ### Mixed precision: `--precision f16-mixed`
 

@@ -10,6 +10,9 @@ use serde_json::{json, Map, Value};
 use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
 
+use crate::pretrain::{OptimizerKind, Precision as PretrainPrecision, TokenizerKind};
+use crate::pretrain_plan::{margin_for, Decision, PlanSummary, PretrainPlan, Request, Setup};
+
 const MIB: f64 = 1024.0 * 1024.0;
 
 /// Fixed GPU memory every run holds: the driver context, the buffer pool's
@@ -68,6 +71,67 @@ pub struct PlanArgs {
     /// Print one JSON object.
     #[arg(long)]
     pub json: bool,
+    /// What to plan: `sft` (fine-tuning a model, the default) or `pretrain`
+    /// (what `ferrotensor pretrain` would choose for a shape and a budget,
+    /// without a GPU run). The flags below are for `--task pretrain`.
+    #[arg(long, value_enum, default_value_t = Task::Sft)]
+    pub task: Task,
+    /// `--task pretrain`: the model size, as for `pretrain`: 100m, 1b, 1.5b
+    /// or a whole number; conflicts with --layers, --hidden, --heads and
+    /// --mlp-hidden.
+    #[arg(
+        long,
+        value_name = "SIZE",
+        value_parser = crate::pretrain::parse_params,
+        conflicts_with_all = ["layers", "hidden", "heads", "mlp_hidden"]
+    )]
+    pub params: Option<usize>,
+    /// `--task pretrain`: decoder blocks.
+    #[arg(long, default_value_t = 4)]
+    pub layers: usize,
+    /// `--task pretrain`: width of the residual stream.
+    #[arg(long, default_value_t = 128)]
+    pub hidden: usize,
+    /// `--task pretrain`: attention heads.
+    #[arg(long, default_value_t = 4)]
+    pub heads: usize,
+    /// `--task pretrain`: width of the MLP hidden layer [default: 4 x --hidden].
+    #[arg(long)]
+    pub mlp_hidden: Option<usize>,
+    /// `--task pretrain`: longest sequence in tokens.
+    #[arg(long, default_value_t = 256)]
+    pub context: usize,
+    /// `--task pretrain`: how the corpus is tokenized.
+    #[arg(long, value_enum, default_value_t = TokenizerKind::Byte)]
+    pub tokenizer: TokenizerKind,
+    /// `--task pretrain`: vocabulary size of `--tokenizer bpe` [default: 4096].
+    #[arg(long)]
+    pub vocab_size: Option<usize>,
+    /// `--task pretrain`: windows per batch [default: 8]. Given, it is kept.
+    #[arg(long)]
+    pub batch_size: Option<usize>,
+    /// `--task pretrain`: batches per optimizer step [default: 1]. Given, it
+    /// is kept.
+    #[arg(long)]
+    pub grad_accum: Option<usize>,
+    /// `--task pretrain`: keep block checkpointing on.
+    #[arg(long)]
+    pub checkpoint_blocks: bool,
+    /// `--task pretrain`: the number format of the matmuls.
+    #[arg(long, value_enum, default_value_t = PretrainPrecision::F32)]
+    pub precision: PretrainPrecision,
+    /// `--task pretrain`: the optimizer.
+    #[arg(long, value_enum, default_value_t = OptimizerKind::Adamw)]
+    pub optimizer: OptimizerKind,
+}
+
+/// What `ferrotensor plan` plans.
+#[derive(Copy, Clone, Debug, PartialEq, Eq, ValueEnum)]
+pub enum Task {
+    /// Fine-tuning a model with LoRA.
+    Sft,
+    /// Training a model from random weights with `ferrotensor pretrain`.
+    Pretrain,
 }
 
 /// Flags that set the GPU memory budget.
@@ -780,6 +844,9 @@ struct Report {
 /// no readable config.json.
 pub fn run(args: PlanArgs) -> Result<Exit, Box<dyn std::error::Error>> {
     let (adapter, budget) = machine_budget(&args.budget)?;
+    if args.task == Task::Pretrain {
+        return run_pretrain(&args, adapter, budget);
+    }
     let pinned = Pinned {
         seq_len: args.seq_len,
         ..Pinned::default()
@@ -892,6 +959,188 @@ fn push_common_notes(notes: &mut Vec<String>, budget: &Budget) {
 }
 
 /// Name, backend and device type of the adapter, or "none".
+/// Runs `ferrotensor plan --task pretrain`: the settings `pretrain` would
+/// choose for the shape and the budget, with no GPU run.
+fn run_pretrain(
+    args: &PlanArgs,
+    adapter: Option<AdapterReport>,
+    budget: Budget,
+) -> Result<Exit, Box<dyn std::error::Error>> {
+    let vocab = crate::pretrain::vocab_for(args.tokenizer, args.vocab_size, false)?;
+    let size = crate::pretrain::shape_of(
+        args.params,
+        [args.layers, args.hidden, args.heads],
+        args.mlp_hidden,
+        args.context,
+        vocab,
+    )?;
+    let seq_len = args.seq_len.map_or(args.context, NonZeroUsize::get);
+    if !(2..=args.context).contains(&seq_len) {
+        return Err(crate::unmet(format!(
+            "--seq-len must be between 2 and --context {}",
+            args.context
+        )));
+    }
+    let margin = margin_for(adapter.as_ref());
+    let setup = Setup {
+        size: &size,
+        seq_len,
+        precision: args.precision,
+        optimizer: args.optimizer,
+        budget: &budget,
+        margin,
+    };
+    let request = Request {
+        batch_size: args.batch_size.unwrap_or(8),
+        grad_accum: args.grad_accum.unwrap_or(1),
+        checkpoint_blocks: args.checkpoint_blocks,
+        batch_given: args.batch_size.is_some(),
+        accum_given: args.grad_accum.is_some(),
+    };
+    let mut notes = Vec::new();
+    let plan = match setup.decide(&request) {
+        Decision::Run { plan, note } => {
+            notes.extend(note);
+            plan
+        }
+        Decision::Refuse { message } => {
+            notes.push(message);
+            setup.plan(&request)
+        }
+    };
+    notes.push(
+        "the estimate is fitted to nine measured peaks of five shapes at 512 tokens, f32 and \
+         f16-mixed, AdamW, on one NVIDIA A10G; other lengths, GPUs, Muon and the other \
+         backends are not measured"
+            .into(),
+    );
+    if seq_len != crate::pretrain_plan::MEASURED_SEQ_LEN {
+        notes.push(format!(
+            "--seq-len {seq_len} is not {}, the only length the estimate was measured at",
+            crate::pretrain_plan::MEASURED_SEQ_LEN
+        ));
+    }
+    if margin > crate::pretrain_plan::MARGIN {
+        notes.push(format!(
+            "the margin is {:.0}% instead of {:.0}%: this backend, or a GPU that shares system \
+             memory, has not been measured",
+            margin * 100.0,
+            crate::pretrain_plan::MARGIN * 100.0
+        ));
+    }
+    notes.push("replace corpus.txt in the train command with your data".into());
+    let command = pretrain_command(args, &plan, seq_len);
+    let summary = PlanSummary::new(&setup, &plan);
+    let exit = if plan.fits {
+        Exit::Success
+    } else {
+        Exit::Unmet
+    };
+
+    if args.json {
+        let (adapter_name, backend, device_type) = adapter_fields(adapter.as_ref());
+        let mut out = Map::new();
+        out.insert("adapter".into(), json!(adapter_name));
+        out.insert("backend".into(), json!(backend));
+        out.insert("device_type".into(), json!(device_type));
+        out.insert("budget_source".into(), json!(budget.source.as_str()));
+        out.insert("task".into(), json!("pretrain"));
+        out.insert("parameters".into(), json!(size.parameters()));
+        out.insert(
+            "shape".into(),
+            json!({
+                "layers": size.layers,
+                "hidden": size.hidden,
+                "heads": size.heads,
+                "mlp_hidden": size.mlp_hidden,
+                "context": size.context,
+                "vocab_size": size.vocab,
+            }),
+        );
+        if let Value::Object(fields) = serde_json::to_value(&summary)? {
+            out.extend(fields);
+        }
+        out.insert("needed_budget_mib".into(), json!(plan.needed_budget_mib));
+        out.insert("margin".into(), json!(margin));
+        out.insert("train_command".into(), json!(command));
+        out.insert("notes".into(), json!(notes));
+        crate::print_json(&out)?;
+    } else {
+        let (adapter_name, backend, device_type) = adapter_fields(adapter.as_ref());
+        println!("adapter   {adapter_name} ({device_type}, {backend})");
+        println!(
+            "budget    {} MiB ({}: {})",
+            budget.mib,
+            budget.source.as_str(),
+            budget.reason
+        );
+        println!(
+            "model     {} parameters: {} layers, hidden {}, {} heads, MLP {}, vocabulary {}",
+            crate::pretrain::with_commas(size.parameters()),
+            size.layers,
+            size.hidden,
+            size.heads,
+            size.mlp_hidden,
+            size.vocab
+        );
+        println!(
+            "chosen    micro-batch {} x accumulation {}, seq-len {seq_len}, checkpoint-blocks {}",
+            plan.batch_size,
+            plan.grad_accum,
+            if plan.checkpoint_blocks { "on" } else { "off" }
+        );
+        println!(
+            "estimate  {} MiB peak; the budget must be {} MiB or more (margin {:.0}%); fits: {}",
+            plan.estimate_mib,
+            plan.needed_budget_mib,
+            margin * 100.0,
+            if plan.fits { "yes" } else { "no" }
+        );
+        println!("command   {command}");
+        for note in &notes {
+            println!("note: {note}");
+        }
+    }
+    Ok(exit)
+}
+
+/// The `ferrotensor pretrain` command that runs the plan.
+fn pretrain_command(args: &PlanArgs, plan: &PretrainPlan, seq_len: usize) -> String {
+    let mut command = String::from("ferrotensor pretrain --data corpus.txt --out outputs/run");
+    if let Some(params) = args.params {
+        command.push_str(&format!(" --params {params}"));
+    } else {
+        command.push_str(&format!(
+            " --layers {} --hidden {} --heads {}",
+            args.layers, args.hidden, args.heads
+        ));
+        if let Some(mlp) = args.mlp_hidden {
+            command.push_str(&format!(" --mlp-hidden {mlp}"));
+        }
+    }
+    if args.tokenizer == TokenizerKind::Bpe {
+        command.push_str(" --tokenizer bpe");
+        if let Some(size) = args.vocab_size {
+            command.push_str(&format!(" --vocab-size {size}"));
+        }
+    }
+    command.push_str(&format!(
+        " --context {} --seq-len {seq_len} --batch-size {} --grad-accum {}",
+        args.context, plan.batch_size, plan.grad_accum
+    ));
+    if plan.checkpoint_blocks {
+        command.push_str(" --checkpoint-blocks");
+    }
+    if args.precision != PretrainPrecision::F32 {
+        command.push_str(&format!(" --precision {}", args.precision.as_str()));
+    }
+    if args.optimizer != OptimizerKind::Adamw {
+        command.push_str(&format!(" --optimizer {}", args.optimizer.state_kind()));
+    }
+    command.push_str(" --json");
+    command
+}
+
 fn adapter_fields(adapter: Option<&AdapterReport>) -> (&str, &str, &str) {
     adapter.map_or(("none", "none", "none"), |a| {
         (a.name.as_str(), a.backend.as_str(), a.device_type.as_str())

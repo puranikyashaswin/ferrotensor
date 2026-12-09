@@ -305,6 +305,216 @@ fn an_unknown_optimizer_exits_with_2() {
     );
 }
 
+/// The 350m shape has 5,472 MiB of weights and optimizer state, so a budget of
+/// 6,000 MiB passes the floor check, and no micro-batch fits it: the plan
+/// refuses with exit code 2 and says what would fit.
+#[test]
+fn a_budget_that_no_configuration_fits_exits_with_2_and_says_what_would_fit() {
+    let dir = common::TempDir::new("pretrain-plan-refusal");
+    let corpus = dir.path().join("corpus.txt");
+    std::fs::write(&corpus, SENTENCE.repeat(4)).expect("write corpus");
+    let out = dir.path().join("model");
+    let run = ferrotensor(&[
+        "pretrain",
+        "--data",
+        s(&corpus),
+        "--out",
+        s(&out),
+        "--params",
+        "350m",
+        "--context",
+        "512",
+        "--seq-len",
+        "512",
+        "--memory-mib",
+        "6000",
+        "--json",
+    ]);
+    assert_eq!(run.status.code(), Some(2), "{}", text(&run.stderr));
+    let error = json_error(&run);
+    for part in [
+        "no configuration fits the 6,000 MiB budget",
+        "the smallest (--batch-size 1 with --checkpoint-blocks) needs",
+        "or more; the largest shape that fits is --params 100m",
+        "pass --force to train anyway",
+    ] {
+        assert!(error.contains(part), "{part:?} missing from: {error}");
+    }
+    assert!(!out.exists(), "nothing is written for a refused run");
+}
+
+/// The memory decision needs only the shape and the budget, so it comes
+/// before the data file is looked at; a missing file is still exit code 2.
+#[test]
+fn the_memory_refusal_comes_before_the_data_file_is_opened() {
+    let dir = common::TempDir::new("pretrain-plan-order");
+    let missing = dir.path().join("missing.txt");
+    let out = dir.path().join("model");
+    let base = |memory: &'static str| {
+        ferrotensor(&[
+            "pretrain",
+            "--data",
+            s(&missing),
+            "--out",
+            s(&out),
+            "--params",
+            "350m",
+            "--context",
+            "512",
+            "--seq-len",
+            "512",
+            "--memory-mib",
+            memory,
+            "--json",
+        ])
+    };
+    let refused = base("6000");
+    assert_eq!(refused.status.code(), Some(2), "{}", text(&refused.stderr));
+    assert!(json_error(&refused).contains("no configuration fits"));
+    let absent = base("24000");
+    assert_eq!(absent.status.code(), Some(2), "{}", text(&absent.stderr));
+    assert!(json_error(&absent).contains("does not exist"));
+}
+
+fn plan_pretrain(params: &str, memory_mib: &str) -> Output {
+    ferrotensor(&[
+        "plan",
+        "--task",
+        "pretrain",
+        "--params",
+        params,
+        "--tokenizer",
+        "bpe",
+        "--vocab-size",
+        "8192",
+        "--context",
+        "512",
+        "--memory-mib",
+        memory_mib,
+        "--json",
+    ])
+}
+
+/// `plan --task pretrain` reports what `pretrain` would choose, without a GPU
+/// run. The 100m preset is the measured shape E: 10 layers of 832, whose
+/// estimate at batch 8 is 4,403 MiB.
+#[test]
+fn plan_task_pretrain_reports_the_100m_preset_at_two_budgets() {
+    for budget in ["23028", "8192"] {
+        let out = plan_pretrain("100m", budget);
+        let plan = json_of(&out);
+        assert_eq!(plan["task"], "pretrain");
+        assert_eq!(plan["parameters"], 97_248_320);
+        assert_eq!(plan["shape"]["layers"], 10);
+        assert_eq!(plan["shape"]["hidden"], 832);
+        assert_eq!(plan["shape"]["mlp_hidden"], 2240);
+        assert_eq!(plan["chosen"]["batch_size"], 8);
+        assert_eq!(plan["chosen"]["seq_len"], 512);
+        assert_eq!(plan["chosen"]["checkpoint_blocks"], false);
+        assert_eq!(plan["grad_accum"], 1);
+        assert_eq!(plan["estimated_peak_mib"], 4403);
+        assert_eq!(plan["fits"], true);
+        assert_eq!(plan["budget_mib"].to_string(), budget);
+        assert_eq!(
+            plan["train_command"],
+            "ferrotensor pretrain --data corpus.txt --out outputs/run --params 100000000 \
+             --tokenizer bpe --vocab-size 8192 --context 512 --seq-len 512 --batch-size 8 \
+             --grad-accum 1 --json"
+        );
+    }
+}
+
+/// The 1b preset takes batch 1 x accumulation 8 on 23,028 MiB when the margin
+/// is the measured 15 percent (a Vulkan GPU with memory of its own), and is
+/// refused with exit code 2 on 8,192 MiB.
+#[test]
+fn plan_task_pretrain_splits_the_1b_step_and_refuses_a_small_budget() {
+    let plan = json_of(&plan_pretrain("1b", "23028"));
+    if plan["margin"] == 0.15 {
+        assert_eq!(plan["chosen"]["batch_size"], 1);
+        assert_eq!(plan["grad_accum"], 8);
+        assert_eq!(plan["chosen"]["checkpoint_blocks"], false);
+        assert_eq!(plan["estimated_peak_mib"], 18_125);
+        assert_eq!(plan["needed_budget_mib"], 22_194);
+        assert_eq!(plan["fits"], true);
+    }
+    let out = plan_pretrain("1b", "8192");
+    assert_eq!(out.status.code(), Some(2), "{}", text(&out.stderr));
+    let refused: Value = serde_json::from_slice(&out.stdout).expect("one JSON object");
+    assert_eq!(refused["fits"], false);
+    assert!(refused["notes"][0]
+        .as_str()
+        .expect("text")
+        .contains("pass --force"));
+}
+
+/// A given `--batch-size` is kept: the refusal names the smallest
+/// configuration of that batch, not batch 1.
+#[test]
+fn a_given_batch_size_is_kept_in_the_refusal() {
+    let dir = common::TempDir::new("pretrain-plan-pinned");
+    let corpus = dir.path().join("corpus.txt");
+    std::fs::write(&corpus, SENTENCE.repeat(4)).expect("write corpus");
+    let out = dir.path().join("model");
+    let run = ferrotensor(&[
+        "pretrain",
+        "--data",
+        s(&corpus),
+        "--out",
+        s(&out),
+        "--params",
+        "350m",
+        "--context",
+        "512",
+        "--seq-len",
+        "512",
+        "--batch-size",
+        "4",
+        "--grad-accum",
+        "2",
+        "--memory-mib",
+        "6000",
+        "--json",
+    ]);
+    assert_eq!(run.status.code(), Some(2), "{}", text(&run.stderr));
+    let error = json_error(&run);
+    assert!(
+        error.contains("the smallest (--batch-size 4 with --checkpoint-blocks) needs"),
+        "{error}"
+    );
+}
+
+/// The default run of a model that fits the budget is the run that the flags
+/// and defaults ask for, and the summary says so.
+#[test]
+#[ignore = "needs a GPU"]
+fn a_run_that_fits_keeps_its_flags_and_the_summary_holds_the_plan() {
+    let dir = common::TempDir::new("pretrain-plan-fits");
+    let corpus = dir.path().join("corpus.txt");
+    std::fs::write(&corpus, SENTENCE.repeat(100)).expect("write corpus");
+    let model = dir.path().join("model");
+    let run = pretrain(
+        &corpus,
+        &model,
+        &["--max-steps", "3", "--memory-mib", "6000"],
+    );
+    let summary = json_of(&run);
+    assert_eq!(summary["chosen"]["batch_size"], 8);
+    assert_eq!(summary["chosen"]["seq_len"], 64);
+    assert_eq!(summary["chosen"]["precision"], "f32");
+    assert_eq!(summary["chosen"]["checkpoint_blocks"], false);
+    assert_eq!(summary["grad_accum"], 1);
+    assert_eq!(summary["budget_mib"], 6000);
+    assert_eq!(summary["fits"], true);
+    assert!(summary["estimated_peak_mib"].as_u64().expect("number") > 500);
+    let stderr = text(&run.stderr);
+    assert!(
+        stderr.contains("pretrain: micro-batch 8 x accumulation 1, checkpoint-blocks off"),
+        "{stderr}"
+    );
+    assert!(stderr.contains("(as asked)"), "{stderr}");
+}
+
 #[test]
 #[ignore = "needs a GPU"]
 fn pretrain_learns_a_repeated_sentence_and_the_directory_reloads() {
