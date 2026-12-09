@@ -402,6 +402,12 @@ impl App {
         let alt = key.modifiers.contains(KeyModifiers::ALT);
         let shift = key.modifiers.contains(KeyModifiers::SHIFT);
         match key.code {
+            // AltGr arrives on Windows as Control and Alt together: it types
+            // the character. Control alone stays a shortcut.
+            KeyCode::Char(c) if ctrl && alt => {
+                self.insert(c);
+                Vec::new()
+            }
             KeyCode::Char(c) if ctrl => self.on_control(c, was_armed),
             KeyCode::Char(c) if !alt => {
                 self.insert(c);
@@ -1241,6 +1247,45 @@ mod tests {
         type_text(&mut app, "/clear");
         press(&mut app, KeyCode::Enter);
         assert!(app.metas.is_empty());
+    }
+
+    #[test]
+    fn a_character_typed_with_altgr_lands_in_the_input() {
+        let mut app = app();
+        let altgr = KeyModifiers::CONTROL | KeyModifiers::ALT;
+        for c in ['@', '{', '\u{20ac}'] {
+            app.on_key(KeyEvent::new(KeyCode::Char(c), altgr));
+        }
+        assert_eq!(app.input(), "@{\u{20ac}");
+    }
+
+    #[test]
+    fn control_alone_keeps_its_shortcuts() {
+        let mut app = app();
+        app.on_key(KeyEvent::new(KeyCode::Char('p'), KeyModifiers::CONTROL));
+        assert!(app.palette.is_some(), "Ctrl-P opens the command list");
+        app.on_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        assert!(app.palette.is_none());
+        app.on_key(KeyEvent::new(KeyCode::Char('x'), KeyModifiers::NONE));
+        app.on_key(KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL));
+        assert_eq!(app.input(), "", "Ctrl-U still clears to the start");
+    }
+
+    #[test]
+    fn a_key_release_changes_nothing() {
+        let mut app = app();
+        let mut release = KeyEvent::new(KeyCode::Char('a'), KeyModifiers::NONE);
+        release.kind = KeyEventKind::Release;
+        assert!(app.on_key(release).is_empty());
+        assert_eq!(app.input(), "");
+        let mut enter = KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE);
+        app.on_key(KeyEvent::new(KeyCode::Char('h'), KeyModifiers::NONE));
+        enter.kind = KeyEventKind::Release;
+        assert!(
+            app.on_key(enter).is_empty(),
+            "a released Enter sends nothing"
+        );
+        assert_eq!(app.input(), "h");
     }
 
     #[test]

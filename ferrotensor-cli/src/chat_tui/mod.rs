@@ -51,6 +51,11 @@ static SCREEN_OPEN: AtomicBool = AtomicBool::new(false);
 /// Whether `Screen::open` pushed the keyboard flags that `restore` must pop.
 static KEYS_ENHANCED: AtomicBool = AtomicBool::new(false);
 
+/// Whether `Screen::open` turned bracketed paste on, which `restore` must
+/// then turn off. A terminal that refuses it (the legacy Windows console)
+/// leaves it false.
+static PASTE_ON: AtomicBool = AtomicBool::new(false);
+
 /// Opens the screen and runs the chat until the user leaves it.
 ///
 /// # Errors
@@ -120,14 +125,17 @@ impl Screen {
         enable_raw_mode()?;
         let mut out = io::stdout();
         SCREEN_OPEN.store(true, Ordering::SeqCst);
-        if let Err(e) = execute!(
-            out,
-            EnterAlternateScreen,
-            EnableMouseCapture,
-            EnableBracketedPaste
-        ) {
-            restore()?;
-            return Err(e);
+        let entered = enter_modes(|mode| match mode {
+            Mode::AlternateScreen => execute!(out, EnterAlternateScreen),
+            Mode::Mouse => execute!(out, EnableMouseCapture),
+            Mode::Paste => execute!(out, EnableBracketedPaste),
+        });
+        match entered {
+            Ok(paste) => PASTE_ON.store(paste, Ordering::SeqCst),
+            Err(e) => {
+                restore()?;
+                return Err(e);
+            }
         }
         // Terminals that report keys in full tell Shift+Enter from Enter. The
         // others still have Ctrl-J and Alt+Enter, so a failure here is no error.
@@ -166,14 +174,37 @@ fn restore() -> io::Result<()> {
         execute!(io::stdout(), PopKeyboardEnhancementFlags)?;
     }
     let raw = disable_raw_mode();
+    if PASTE_ON.swap(false, Ordering::SeqCst) {
+        execute!(io::stdout(), DisableBracketedPaste)?;
+    }
     execute!(
         io::stdout(),
-        DisableBracketedPaste,
         DisableMouseCapture,
         LeaveAlternateScreen,
         cursor::Show
     )?;
     raw
+}
+
+/// A terminal mode the screen turns on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Mode {
+    AlternateScreen,
+    Mouse,
+    Paste,
+}
+
+/// Turns the modes of the screen on through `turn_on`. The alternate screen
+/// and the mouse are needed, so their failure is an error. Bracketed paste is
+/// not: a legacy Windows console refuses it, and the screen then opens with
+/// paste unbracketed. Returns whether paste was turned on.
+///
+/// # Errors
+/// The error of the alternate screen or the mouse mode.
+fn enter_modes(mut turn_on: impl FnMut(Mode) -> io::Result<()>) -> io::Result<bool> {
+    turn_on(Mode::AlternateScreen)?;
+    turn_on(Mode::Mouse)?;
+    Ok(turn_on(Mode::Paste).is_ok())
 }
 
 /// Makes a panic on any thread restore the terminal before its message is
@@ -308,6 +339,43 @@ fn apply(
 mod tests {
     use super::*;
     use std::path::PathBuf;
+
+    #[test]
+    fn the_screen_opens_when_the_terminal_refuses_bracketed_paste() {
+        let mut tried = Vec::new();
+        let paste = enter_modes(|mode| {
+            tried.push(mode);
+            if mode == Mode::Paste {
+                Err(io::Error::new(
+                    io::ErrorKind::Unsupported,
+                    "Bracketed paste not implemented in the legacy Windows API.",
+                ))
+            } else {
+                Ok(())
+            }
+        });
+        assert_eq!(paste.ok(), Some(false));
+        assert_eq!(tried, [Mode::AlternateScreen, Mode::Mouse, Mode::Paste]);
+    }
+
+    #[test]
+    fn paste_is_reported_on_when_the_terminal_takes_it() {
+        assert_eq!(enter_modes(|_| Ok(())).ok(), Some(true));
+    }
+
+    #[test]
+    fn a_refused_alternate_screen_or_mouse_still_fails_the_open() {
+        for needed in [Mode::AlternateScreen, Mode::Mouse] {
+            let result = enter_modes(|mode| {
+                if mode == needed {
+                    Err(io::Error::other("refused"))
+                } else {
+                    Ok(())
+                }
+            });
+            assert!(result.is_err(), "{needed:?}");
+        }
+    }
 
     #[test]
     fn the_header_names_use_the_last_parts_of_a_path() {

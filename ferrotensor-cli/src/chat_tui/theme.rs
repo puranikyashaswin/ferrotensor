@@ -31,7 +31,10 @@ impl ColorMode {
             return Self::Mono;
         }
         let colorterm = get("COLORTERM").unwrap_or_default().to_lowercase();
-        if colorterm.contains("truecolor") || colorterm.contains("24bit") {
+        // Windows Terminal sets no COLORTERM, but it sets WT_SESSION and draws
+        // 24-bit colour.
+        let windows_terminal = get("WT_SESSION").is_some_and(|v| !v.is_empty());
+        if colorterm.contains("truecolor") || colorterm.contains("24bit") || windows_terminal {
             Self::True
         } else if term.contains("256color") {
             Self::Ansi256
@@ -285,6 +288,20 @@ mod tests {
             ColorMode::True
         );
         assert_eq!(mode(&[("COLORTERM", "24bit")]), ColorMode::True);
+        assert_eq!(
+            mode(&[("WT_SESSION", "0c5ba2f1-3d0e-4a9b-8c1f-5e6d7a8b9c0d")]),
+            ColorMode::True
+        );
+        assert_eq!(mode(&[("WT_SESSION", "")]), ColorMode::Ansi16);
+        // NO_COLOR and a dumb terminal still win.
+        assert_eq!(
+            mode(&[("WT_SESSION", "x"), ("NO_COLOR", "1")]),
+            ColorMode::Mono
+        );
+        assert_eq!(
+            mode(&[("WT_SESSION", "x"), ("TERM", "dumb")]),
+            ColorMode::Mono
+        );
         assert_eq!(mode(&[("TERM", "xterm-256color")]), ColorMode::Ansi256);
         assert_eq!(mode(&[("TERM", "xterm")]), ColorMode::Ansi16);
         assert_eq!(mode(&[("TERM", "linux")]), ColorMode::Ansi16);

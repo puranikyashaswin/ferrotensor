@@ -1282,9 +1282,13 @@ the driver then runs out of memory, wgpu panics, the screen restores the
 terminal and `chat` ends with code 101 as in the exit-code table of
 `AGENTS.md`.
 
-The screen draws in 24-bit colour, 256 colours or 16 colours by `COLORTERM`
-and `TERM`, and without colour when `NO_COLOR` is set. It works from 80 by 24
-columns and follows a resize. The terminal is restored on exit, on an error
+Known limit: on a console without bracketed paste (the legacy Windows
+console), the screen still opens, but a pasted line break arrives as Enter and
+sends the message.
+
+The screen draws in 24-bit colour, 256 colours or 16 colours by `COLORTERM`,
+`WT_SESSION` (Windows Terminal) and `TERM`, and without colour when `NO_COLOR`
+is set. It works from 80 by 24 columns and follows a resize. The terminal is restored on exit, on an error
 and on a panic. An error is one red line in the conversation. Text from the
 model, from the keyboard or a paste, and names, paths and error messages are
 cleaned before they are drawn: a control character (an escape sequence, DEL, a
