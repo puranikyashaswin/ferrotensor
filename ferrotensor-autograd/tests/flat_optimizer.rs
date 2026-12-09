@@ -544,3 +544,29 @@ fn beta2_reaches_the_update_kernel() {
         }
     }
 }
+
+/// The default weight decay of `AdamW::new` (0.01) reaches a tensor of two
+/// dimensions and spares one of one dimension. With lr 0.1 and a zero
+/// gradient, one step leaves a 1-D parameter of 1.0 at 1.0 and takes a 2-D
+/// parameter of 1.0 to 1 - 0.1 * 0.01 = 0.999. Before the change both became
+/// 0.999.
+#[test]
+#[ignore = "needs a GPU"]
+fn default_weight_decay_spares_one_dimensional_tensors() {
+    let rig = rig();
+    for flat in [false, true] {
+        let tensors = vec![(vec![1], vec![1.0f32]), (vec![1, 1], vec![1.0f32])];
+        let p = shaped_params(&rig, &tensors);
+        let mut opt = AdamW::new(Arc::clone(&rig.engine), 0.1);
+        assert_eq!(opt.weight_decay, 0.01, "the default decay");
+        let zeros = vec![vec![0.0f32], vec![0.0f32]];
+        if flat {
+            step_flat(&rig, &mut opt, &p, &zeros, 1.0);
+        } else {
+            step_per_tensor(&rig, &mut opt, &p, &zeros, 1.0);
+        }
+        let w = weights_of(&rig, &p);
+        assert_eq!(w[0], vec![1.0f32], "1-D parameter (flat step: {flat})");
+        assert_close(&w[1], &[0.999], (1e-6, 1e-6), "2-D parameter");
+    }
+}

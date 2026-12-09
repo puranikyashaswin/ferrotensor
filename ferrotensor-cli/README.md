@@ -147,7 +147,11 @@ On Ubuntu, get `hf` with `sudo apt-get install -y pipx`, then
 - `classify-train` fine-tunes the model with LoRA as a text classifier from
   JSONL `{"text", "label"}` lines and `classify-predict` writes per-line
   class probabilities; see
-  [docs/examples/classify.md](../docs/examples/classify.md).
+  [docs/examples/classify.md](../docs/examples/classify.md). Its weight
+  decay is fixed at 0.01 and no longer applies to the head's norm scales
+  (one-dimensional tensors, see
+  [Pretraining](#train-from-scratch-pretrain)), so its
+  results differ from earlier versions.
 - `ferrotensor demo` (or `--demo`) plays a simulated training UI; it does not
   train anything. `ferrotensor monitor` (or `--monitor`) is the terminal
   dashboard, and `ferrotensor benchmark` prints how to run the kernel
@@ -1060,8 +1064,14 @@ the initial weights; `pretrain --help` lists every flag and default.
 
 Weight decay applies only to tensors of two or more dimensions: weight
 matrices, the embedding table and LoRA matrices. A tensor of one dimension
-(an RMSNorm scale, a bias) is not decayed, as in nanoGPT and llm.c; with
-`--weight-decay 0` nothing changes. `--adam-beta2 F` sets AdamW's decay of the
+(an RMSNorm scale, a bias) is no longer decayed, as in nanoGPT and llm.c.
+This is a change from earlier versions, which decayed every tensor: it
+affects `train`, `finetune` and `pretrain` when `--weight-decay` is above 0
+and the run trains norm scales (`--train-modules all`, `norm` or `full`, so
+every `pretrain` run), `classify-train` (see below) and library code that
+calls `AdamW::new`, whose default weight decay is 0.01. With
+`--weight-decay 0` nothing changes, and a LoRA run (`--train-modules lora`)
+has no one-dimensional tensor. `--adam-beta2 F` sets AdamW's decay of the
 second moment (default 0.999; above 0 and below 1, else exit code 2). Recipes
 for language models often use 0.95. With `--optimizer muon` it applies to the
 AdamW that updates the tensors Muon leaves out. `--resume` takes beta2 and the
@@ -1104,7 +1114,7 @@ memory or the loss curve against `f32` on a real GPU.
 `--optimizer muon` updates the 2-D projection weights of the decoder blocks
 (`q_proj`, `k_proj`, `v_proj`, `o_proj`, `gate_proj`, `up_proj` and
 `down_proj`) with Muon, and the embedding, the output head and the norm
-scales with AdamW. The rule is the one in Keller Jordan's post
+scales with AdamW (which does not decay the norm scales). The rule is the one in Keller Jordan's post
 ["Muon: An optimizer for hidden layers in neural networks"](https://kellerjordan.github.io/posts/muon/)
 (2024), with the step size of Moonshot AI's
 ["Muon is Scalable for LLM Training"](https://arxiv.org/abs/2502.16982):

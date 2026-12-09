@@ -508,7 +508,8 @@ struct TrainArgs {
     #[arg(long, default_value_t = 1.0)]
     grad_clip: f32,
     /// AdamW weight decay, applied to the tensors of two or more dimensions
-    /// (LoRA matrices, weight matrices) and not to biases or norm scales.
+    /// (LoRA matrices, weight matrices, the embedding). One-dimensional
+    /// tensors (norm scales, biases) are no longer decayed.
     #[arg(long, default_value_t = 0.0)]
     weight_decay: f32,
     /// AdamW's decay of the second moment, above 0 and below 1. --resume
