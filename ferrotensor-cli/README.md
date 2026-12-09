@@ -439,15 +439,27 @@ ferrotensor finetune --model ./data/models/SmolLM2-135M-Instruct \
   loss before training, a warning says so.
 - Without the flags nothing changes: same files, same JSON.
 
-`--resume` after a `--keep-best` run continues from the kept step: the
-adapter file and its `.state.json` and `.state.safetensors` are one checkpoint
-of that step, so the weights and the optimizer moments match, and the later
-steps are dropped. The best tracker starts again, so the kept step of the
-new run is among the steps of the new run. `--save-every` and the Ctrl-C save
-of a `--keep-best` run go to a second checkpoint, the adapter path with
-`.last` before the extension (`lora_adapters.last.safetensors`), because the
-adapter path holds the best step. To continue an interrupted run from the
-step where it stopped, use `--resume` with the `.last` file.
+`--resume` after a `--keep-best` run continues from the file you give it.
+The adapter file and its `.state.json` and `.state.safetensors` are one
+checkpoint of the kept step, so resuming from the adapter file continues from
+that step and drops the later ones. `--save-every` and the Ctrl-C save of a
+`--keep-best` run go to a second checkpoint, the adapter path with `.last`
+before the extension (`lora_adapters.last.safetensors`), because the adapter
+path holds the best step. To continue an interrupted run from the step where
+it stopped, use `--resume` with the `.last` file.
+
+Every state file of a `--keep-best` run also records the best step, its
+held-out loss and the number of evaluations since then. A resume with
+`--keep-best` restores them, so the run keeps the best of all its parts: an
+evaluation after the resume replaces the kept adapter only when its loss is
+lower than the best loss of the whole run, and `best_step` and
+`best_eval_loss` in the JSON name that best, even when it came before the
+resume. Resume with the same `--eval-data` and the same output folder, because
+the stored loss was measured on that data and the kept adapter lives in that
+folder. When the adapter path does not hold the adapter of the stored best
+step, or the state file has no record (an older build wrote it, or the run had
+no `--keep-best`), the record starts empty, stderr says so in one line, and the
+first evaluation of the new run counts as the best.
 
 On one NVIDIA A10G (9 December 2026), SmolLM2-135M-Instruct, 90 training rows
 and 10 held-out rows, `--lr 2e-3 --max-steps 150 --eval-every 5 --keep-best

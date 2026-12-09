@@ -106,7 +106,11 @@ its `.state.json` and `.state.safetensors` for `--resume`, `metrics.jsonl` and
 `--eval-every N`, `--keep-best` saves the adapter of the step with the lowest
 held-out loss instead, and `--patience K` stops the run after K evaluations in a
 row without a new lowest loss. Use them on small data sets, where the loss is
-lowest long before the last step; see
+lowest long before the last step. Every state file records the best step, its
+loss and the count for `--patience`; `--resume` with `--keep-best` restores them,
+so the run keeps the best of all its parts. `--save-every` and Ctrl-C write
+`lora_adapters.last.safetensors` beside the adapter, which holds the best step.
+See
 [ferrotensor-cli/README.md](ferrotensor-cli/README.md#keep-the-best-adapter---keep-best-and---patience).
 
 ## Data format
