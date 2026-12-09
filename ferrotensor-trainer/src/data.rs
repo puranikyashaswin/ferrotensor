@@ -6,6 +6,7 @@
 use ferrotensor_loader::Tokenizer;
 use serde::Deserialize;
 use std::fs;
+use std::io::{BufRead, BufReader};
 use std::path::Path;
 use std::sync::Arc;
 
@@ -373,71 +374,258 @@ pub struct SftRecord {
     pub system: Option<String>,
 }
 
-/// The records of an SFT dataset in `content`: a JSON array of objects when
-/// `json_array` is set, else one object per line (blank lines are skipped).
-/// Each object needs `"prompt"` and `"response"` and may hold `"system"`.
+/// Who says a message of a conversation row.
+#[derive(Copy, Clone, Debug, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum ChatRole {
+    /// The instructions that open a conversation.
+    System,
+    /// The person talking to the model.
+    User,
+    /// The model; the loss falls on these turns.
+    Assistant,
+}
+
+impl ChatRole {
+    /// The word that follows `<|im_start|>`.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::System => "system",
+            Self::User => "user",
+            Self::Assistant => "assistant",
+        }
+    }
+}
+
+/// One message of a conversation row, as in the Hugging Face chat format.
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
+pub struct ChatMessage {
+    /// Who says it.
+    pub role: ChatRole,
+    /// What is said.
+    pub content: String,
+}
+
+/// One row of a chat dataset: a single exchange as `finetune` reads it, or a
+/// conversation of several turns.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ChatRow {
+    /// `{"prompt": ..., "response": ..., "system": ...}`.
+    Exchange(SftRecord),
+    /// `{"messages": [{"role": ..., "content": ...}, ...]}`: an optional
+    /// system message, then user and assistant messages in turn, the last
+    /// from the assistant.
+    Conversation(Vec<ChatMessage>),
+}
+
+/// The shape of a row, in the messages of a refused one.
+const CHAT_ROW_SHAPE: &str =
+    "{\"prompt\": ..., \"response\": ...} or {\"messages\": [{\"role\": ..., \"content\": ...}]}";
+
+#[derive(Deserialize)]
+struct RawChatRow {
+    prompt: Option<String>,
+    response: Option<String>,
+    system: Option<String>,
+    messages: Option<Vec<ChatMessage>>,
+}
+
+impl ChatRow {
+    /// The row in one line of JSON.
+    ///
+    /// # Errors
+    ///
+    /// If the line is not a row: the message names the shape expected and,
+    /// for a missing key, the key.
+    pub fn parse(line: &str) -> Result<Self, String> {
+        let raw = serde_json::from_str::<RawChatRow>(line)
+            .map_err(|e| format!("expected {CHAT_ROW_SHAPE}: {e}"))?;
+        Self::from_raw(raw)
+    }
+
+    fn from_raw(raw: RawChatRow) -> Result<Self, String> {
+        if let Some(messages) = raw.messages {
+            if raw.prompt.is_some() || raw.response.is_some() || raw.system.is_some() {
+                return Err(format!(
+                    "expected {CHAT_ROW_SHAPE}, not both: a row with \"messages\" takes no \"prompt\", \"response\" or \"system\""
+                ));
+            }
+            check_conversation(&messages)?;
+            return Ok(Self::Conversation(messages));
+        }
+        let missing = |key: &str| format!("expected {CHAT_ROW_SHAPE}: missing field `{key}`");
+        Ok(Self::Exchange(SftRecord {
+            prompt: raw.prompt.ok_or_else(|| missing("prompt"))?,
+            response: raw.response.ok_or_else(|| missing("response"))?,
+            system: raw.system,
+        }))
+    }
+
+    /// The role word and the text of each turn in order, the system turn first.
+    pub fn turns(&self) -> Vec<(&'static str, &str)> {
+        match self {
+            Self::Exchange(record) => {
+                let system = record
+                    .system
+                    .as_deref()
+                    .map(|s| (ChatRole::System.name(), s));
+                let turns = [
+                    (ChatRole::User.name(), record.prompt.as_str()),
+                    (ChatRole::Assistant.name(), record.response.as_str()),
+                ];
+                system.into_iter().chain(turns).collect()
+            }
+            Self::Conversation(messages) => messages
+                .iter()
+                .map(|m| (m.role.name(), m.content.as_str()))
+                .collect(),
+        }
+    }
+}
+
+/// Checks that `messages` are an optional system message, then user and
+/// assistant messages in turn, ending with an assistant message.
+fn check_conversation(messages: &[ChatMessage]) -> Result<(), String> {
+    let first_turn = usize::from(messages.first().is_some_and(|m| m.role == ChatRole::System));
+    let mut expected = ChatRole::User;
+    for (index, message) in messages.iter().enumerate().skip(first_turn) {
+        if message.role != expected {
+            return Err(format!(
+                "\"messages\" must be an optional system message, then user and assistant in turn; message {} is {}, not {}",
+                index + 1,
+                message.role.name(),
+                expected.name()
+            ));
+        }
+        expected = if expected == ChatRole::User {
+            ChatRole::Assistant
+        } else {
+            ChatRole::User
+        };
+    }
+    if messages.len() <= first_turn || expected != ChatRole::User {
+        return Err("\"messages\" must end with an assistant message".to_string());
+    }
+    Ok(())
+}
+
+/// Calls `visit` with each row of the chat dataset at `path`, in order, and
+/// returns how many there were. With `json_array` the file is one JSON array
+/// of rows; otherwise it has one row per line (blank lines are skipped) and is
+/// read a line at a time, so a large file is never held whole.
 ///
 /// # Errors
 ///
-/// If the content is not that shape. The message names the line of a JSONL
-/// record, and the field serde found missing.
-pub fn parse_sft_records(content: &str, json_array: bool) -> Result<Vec<SftRecord>, String> {
-    const SHAPE: &str = "{\"prompt\": ..., \"response\": ...}";
+/// If the file cannot be read or holds a bad row, or `visit` fails. The
+/// message names the line (JSONL) or the position (array) of the row.
+pub fn for_each_chat_row(
+    path: &Path,
+    json_array: bool,
+    mut visit: impl FnMut(ChatRow) -> Result<(), String>,
+) -> Result<usize, String> {
+    let file = fs::File::open(path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+    let mut reader = BufReader::new(file);
+    let mut count = 0;
     if json_array {
-        return serde_json::from_str(content)
-            .map_err(|e| format!("expected a JSON array of {SHAPE} objects: {e}"));
+        let rows = serde_json::from_reader::<_, Vec<RawChatRow>>(reader)
+            .map_err(|e| format!("expected a JSON array of {CHAT_ROW_SHAPE} objects: {e}"))?;
+        for (index, raw) in rows.into_iter().enumerate() {
+            let row = ChatRow::from_raw(raw).map_err(|e| format!("row {}: {e}", index + 1))?;
+            visit(row).map_err(|e| format!("row {}: {e}", index + 1))?;
+            count += 1;
+        }
+        return Ok(count);
     }
-    let mut records = Vec::new();
-    for (line_no, line) in content.lines().enumerate() {
+    let mut line = String::new();
+    let mut line_no = 0;
+    loop {
+        line.clear();
+        let read = reader
+            .read_line(&mut line)
+            .map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+        if read == 0 {
+            return Ok(count);
+        }
+        line_no += 1;
         if line.trim().is_empty() {
             continue;
         }
-        let record = serde_json::from_str::<SftRecord>(line)
-            .map_err(|e| format!("line {}: expected {SHAPE}: {e}", line_no + 1))?;
-        records.push(record);
+        let row = ChatRow::parse(&line).map_err(|e| format!("line {line_no}: {e}"))?;
+        visit(row).map_err(|e| format!("line {line_no}: {e}"))?;
+        count += 1;
     }
-    Ok(records)
 }
 
 /// Where the loss falls on a packed chat stream.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum ChatLoss {
-    /// The response tokens and the closing token of each row, as `finetune`.
+    /// The assistant text and the closing token of each assistant turn, as
+    /// `finetune` does for a response.
     Response,
     /// Every token of every row.
     All,
 }
 
-/// The rows of `records` rendered with [`render_sft_row`] and packed one
-/// after the other into one token stream, with one mask byte per token: 1 on
-/// a token the loss predicts, else 0. [`TextDataset::from_packed_tokens_masked`]
-/// cuts the stream into windows.
+/// Appends the tokens of `row` to `tokens` and one mask byte per token to
+/// `mask`: 1 on a token the loss predicts, else 0.
+/// [`TextDataset::from_packed_tokens_masked`] cuts such a stream into windows.
+///
+/// An exchange is rendered with [`render_sft_row`]. A conversation is
+/// rendered turn by turn as `ferrotensor chat` renders a running
+/// conversation: `<|im_start|>role\ntext<|im_end|>\n` for each message.
 ///
 /// # Errors
 ///
-/// If the tokenizer fails on a row; the message names its position.
-pub fn pack_sft_stream(
+/// If the tokenizer fails on the row, or does not turn `<|im_end|>` into its
+/// end-of-turn id.
+pub fn append_chat_row(
     tokenizer: &Tokenizer,
-    records: &[SftRecord],
+    row: &ChatRow,
     loss: ChatLoss,
-) -> Result<(Vec<u32>, Vec<u8>), String> {
-    let mut tokens = Vec::new();
-    let mut mask = Vec::new();
-    for (i, record) in records.iter().enumerate() {
-        let (prompt, response) = render_sft_row(
-            tokenizer,
-            &record.prompt,
-            &record.response,
-            record.system.as_deref(),
-        )
-        .map_err(|e| format!("row {}: {e}", i + 1))?;
-        let prompt_mask = u8::from(loss == ChatLoss::All);
-        mask.resize(mask.len() + prompt.len(), prompt_mask);
-        mask.resize(mask.len() + response.len(), 1);
-        tokens.extend(prompt);
-        tokens.extend(response);
+    tokens: &mut Vec<u32>,
+    mask: &mut Vec<u8>,
+) -> Result<(), String> {
+    let on_all = u8::from(loss == ChatLoss::All);
+    match row {
+        ChatRow::Exchange(record) => {
+            let (prompt, response) = render_sft_row(
+                tokenizer,
+                &record.prompt,
+                &record.response,
+                record.system.as_deref(),
+            )?;
+            mask.resize(mask.len() + prompt.len(), on_all);
+            mask.resize(mask.len() + response.len(), 1);
+            tokens.extend(prompt);
+            tokens.extend(response);
+        }
+        ChatRow::Conversation(messages) => {
+            for message in messages {
+                let supervised = on_all == 1 || message.role == ChatRole::Assistant;
+                let role = message.role.name();
+                let header = tokenizer.encode_continuation(&format!("<|im_start|>{role}\n"))?;
+                let turn = tokenizer
+                    .encode_continuation(&format!("<|im_start|>{role}\n{}", message.content))?;
+                // The header is encoded alone to find where the text starts;
+                // the turn is encoded whole, as `chat` encodes it.
+                let header_len = header.iter().zip(&turn).take_while(|(a, b)| a == b).count();
+                let close = tokenizer.encode_continuation("<|im_end|>\n")?;
+                if close.first() != Some(&tokenizer.eos_token_id) || close.len() != 2 {
+                    return Err(
+                        "the tokenizer does not turn <|im_end|> and a line break into two ids"
+                            .to_string(),
+                    );
+                }
+                mask.resize(mask.len() + header_len, on_all);
+                mask.resize(mask.len() + turn.len() - header_len, u8::from(supervised));
+                mask.push(u8::from(supervised));
+                mask.push(on_all);
+                tokens.extend(turn);
+                tokens.extend(close);
+            }
+        }
     }
-    Ok((tokens, mask))
+    Ok(())
 }
 
 /// The tokenized half of [`build_sft_example`]: `prompt_tokens` followed by
@@ -1308,6 +1496,39 @@ mod tests {
         }
     }
 
+    fn exchange(prompt: &str, response: &str) -> ChatRow {
+        ChatRow::Exchange(record(prompt, response, None))
+    }
+
+    fn conversation(messages: &[(ChatRole, &str)]) -> ChatRow {
+        ChatRow::Conversation(
+            messages
+                .iter()
+                .map(|&(role, content)| ChatMessage {
+                    role,
+                    content: content.to_string(),
+                })
+                .collect(),
+        )
+    }
+
+    fn pack(tok: &Tokenizer, rows: &[ChatRow], loss: ChatLoss) -> (Vec<u32>, Vec<u8>) {
+        let (mut tokens, mut mask) = (Vec::new(), Vec::new());
+        for row in rows {
+            append_chat_row(tok, row, loss, &mut tokens, &mut mask).expect("render");
+        }
+        (tokens, mask)
+    }
+
+    fn temp_file(tag: &str, content: &str) -> std::path::PathBuf {
+        let dir =
+            std::env::temp_dir().join(format!("ferrotensor-rows-{tag}-{}", std::process::id()));
+        fs::create_dir_all(&dir).expect("dir");
+        let path = dir.join("rows.data");
+        fs::write(&path, content).expect("write");
+        path
+    }
+
     #[test]
     fn a_rendered_row_is_the_sequence_finetune_trains_on() {
         let tok = chatml_byte_tokenizer();
@@ -1350,8 +1571,8 @@ mod tests {
     #[test]
     fn the_chat_stream_masks_the_response_and_the_closing_token() {
         let tok = chatml_byte_tokenizer();
-        let rows = [record("hi", "yo", None), record("a", "b", None)];
-        let (tokens, mask) = pack_sft_stream(&tok, &rows, ChatLoss::Response).expect("stream");
+        let rows = [exchange("hi", "yo"), exchange("a", "b")];
+        let (tokens, mask) = pack(&tok, &rows, ChatLoss::Response);
         // Row 1: 1 + 7 + 1 + 1 + 1 + 10 = 21 prompt tokens, then "yo" and
         // the closing token. Row 2: 1 + 6 + 1 + 1 + 1 + 10 = 20, then "b"
         // and the closing token. The second row follows at once.
@@ -1360,7 +1581,7 @@ mod tests {
         assert_eq!(&tokens[44..], &[101, 260]);
         let expected: Vec<u8> = [vec![0; 21], vec![1; 3], vec![0; 20], vec![1; 2]].concat();
         assert_eq!(mask, expected);
-        let (same_tokens, all) = pack_sft_stream(&tok, &rows, ChatLoss::All).expect("stream");
+        let (same_tokens, all) = pack(&tok, &rows, ChatLoss::All);
         assert_eq!(same_tokens, tokens);
         assert_eq!(all, vec![1u8; 46]);
     }
@@ -1398,27 +1619,141 @@ mod tests {
     }
 
     #[test]
-    fn sft_records_parse_from_jsonl_and_from_an_array() {
+    fn a_conversation_is_rendered_as_chat_renders_it_and_masks_the_assistant_turns() {
+        let tok = chatml_byte_tokenizer();
+        let row = conversation(&[
+            (ChatRole::User, "hi"),
+            (ChatRole::Assistant, "yo"),
+            (ChatRole::User, "a"),
+            (ChatRole::Assistant, "b"),
+        ]);
+        let (tokens, mask) = pack(&tok, std::slice::from_ref(&row), ChatLoss::Response);
+        // By hand, in tokens (a marker is 1, a byte is 1, "user\n" is 5,
+        // "assistant\n" is 10, each closing marker and line break is 1 + 1):
+        //   user "hi":      1 + 5 + 2 + 2 = 10, none supervised
+        //   assistant "yo": 1 + 10 + 2 + 2 = 15, "yo" and the closing marker supervised
+        //   user "a":       1 + 5 + 1 + 2 = 9
+        //   assistant "b":  1 + 10 + 1 + 2 = 14, "b" and the closing marker supervised
+        assert_eq!(tokens.len(), 10 + 15 + 9 + 14);
+        let expected: Vec<u8> = [
+            vec![0; 10],
+            vec![0; 11],
+            vec![1; 3],
+            vec![0; 1],
+            vec![0; 9],
+            vec![0; 11],
+            vec![1; 2],
+            vec![0; 1],
+        ]
+        .concat();
+        assert_eq!(mask, expected);
+        // The assistant turn "yo" and its closing marker are ids 124, 114, 260.
+        assert_eq!(&tokens[21..25], &[124, 114, 260, byte_ids("\n")[0]]);
+        // Chat prompts the fourth message with the first three and the header
+        // of an assistant turn: those are the tokens before "b" and its closing token.
+        let prompt = tok
+            .encode_conversation(None, &["hi", "yo", "a"])
+            .expect("chat prompt");
+        assert_eq!(prompt.len(), 45);
+        assert_eq!(&tokens[..45], &prompt[..]);
+        assert_eq!(&tokens[45..], &[byte_ids("b")[0], 260, byte_ids("\n")[0]]);
+        // With the loss on all tokens the stream is the same and every mask byte is 1.
+        let (same, all) = pack(&tok, &[row], ChatLoss::All);
+        assert_eq!(same, tokens);
+        assert_eq!(all, vec![1u8; 48]);
+    }
+
+    #[test]
+    fn a_system_message_opens_a_conversation_and_is_not_supervised() {
+        let tok = chatml_byte_tokenizer();
+        let row = conversation(&[
+            (ChatRole::System, "s"),
+            (ChatRole::User, "u"),
+            (ChatRole::Assistant, "a"),
+        ]);
+        let (tokens, mask) = pack(&tok, &[row], ChatLoss::Response);
+        // system "s": 1 + 7 + 1 + 1 + 1 = 11; user "u": 1 + 5 + 1 + 2 = 9;
+        // assistant "a": 1 + 10 + 1 + 2 = 14. The assistant turn of an
+        // exchange with the same system text renders to the same tokens.
+        assert_eq!(tokens.len(), 11 + 9 + 14);
+        let (prompt, response) =
+            render_sft_row(&tok, "u", "a", Some("s")).expect("render the exchange");
+        assert_eq!(
+            &tokens[..tokens.len() - 1],
+            &[prompt, response].concat()[..]
+        );
+        let expected: Vec<u8> = [vec![0; 11 + 9 + 11], vec![1; 2], vec![0; 1]].concat();
+        assert_eq!(mask, expected);
+    }
+
+    #[test]
+    fn rows_parse_from_jsonl_and_from_an_array() {
         let jsonl = "{\"prompt\": \"p1\", \"response\": \"r1\"}\n\n\
-                     {\"prompt\": \"p2\", \"response\": \"r2\", \"system\": \"s\"}\n";
-        let records = parse_sft_records(jsonl, false).expect("two records");
+                     {\"prompt\": \"p2\", \"response\": \"r2\", \"system\": \"s\"}\n\
+                     {\"messages\": [{\"role\": \"user\", \"content\": \"u\"}, {\"role\": \"assistant\", \"content\": \"a\"}]}\n";
+        let mut rows = Vec::new();
+        let path = temp_file("jsonl", jsonl);
+        let count = for_each_chat_row(&path, false, |row| {
+            rows.push(row);
+            Ok(())
+        })
+        .expect("three rows");
+        assert_eq!(count, 3);
         assert_eq!(
-            records,
-            vec![record("p1", "r1", None), record("p2", "r2", Some("s"))]
+            rows,
+            vec![
+                ChatRow::Exchange(record("p1", "r1", None)),
+                ChatRow::Exchange(record("p2", "r2", Some("s"))),
+                conversation(&[(ChatRole::User, "u"), (ChatRole::Assistant, "a")]),
+            ]
         );
-        let array = "[{\"prompt\": \"p1\", \"response\": \"r1\"}]";
-        assert_eq!(
-            parse_sft_records(array, true).expect("one record"),
-            vec![record("p1", "r1", None)]
-        );
+        let array = "[{\"prompt\": \"p1\", \"response\": \"r1\"}, {\"messages\": [{\"role\": \"user\", \"content\": \"u\"}, {\"role\": \"assistant\", \"content\": \"a\"}]}]";
+        let mut from_array = Vec::new();
+        let path = temp_file("array", array);
+        for_each_chat_row(&path, true, |row| {
+            from_array.push(row);
+            Ok(())
+        })
+        .expect("two rows");
+        assert_eq!(from_array, vec![rows[0].clone(), rows[2].clone()]);
+    }
+
+    #[test]
+    fn bad_rows_are_refused_with_the_line_and_the_reason() {
         let missing = "{\"prompt\": \"p1\", \"response\": \"r1\"}\n{\"prompt\": \"p2\"}\n";
-        let error = parse_sft_records(missing, false).expect_err("line 2 has no response");
+        let path = temp_file("missing", missing);
+        let error =
+            for_each_chat_row(&path, false, |_| Ok(())).expect_err("line 2 has no response");
         assert!(
             error.starts_with("line 2: expected {\"prompt\": ..., \"response\": ...}"),
             "{error}"
         );
         assert!(error.contains("missing field `response`"), "{error}");
-        let error = parse_sft_records("{\"prompt\": 1}", true).expect_err("not an array");
+        let path = temp_file("notarray", "{\"prompt\": 1}");
+        let error = for_each_chat_row(&path, true, |_| Ok(())).expect_err("not an array");
         assert!(error.starts_with("expected a JSON array of"), "{error}");
+        let both = ChatRow::parse("{\"prompt\": \"p\", \"messages\": []}").expect_err("both");
+        assert!(both.contains("takes no \"prompt\""), "{both}");
+        let user = "{\"role\": \"user\", \"content\": \"u\"}";
+        let twice = format!("{{\"messages\": [{user}, {user}]}}");
+        let error = ChatRow::parse(&twice).expect_err("two user messages");
+        assert!(
+            error.contains("message 2 is user, not assistant"),
+            "{error}"
+        );
+        let open = format!("{{\"messages\": [{user}]}}");
+        let error = ChatRow::parse(&open).expect_err("no reply");
+        assert!(
+            error.contains("must end with an assistant message"),
+            "{error}"
+        );
+        let error = ChatRow::parse("{\"messages\": []}").expect_err("empty");
+        assert!(
+            error.contains("must end with an assistant message"),
+            "{error}"
+        );
+        let tool = "{\"messages\": [{\"role\": \"tool\", \"content\": \"x\"}]}";
+        let error = ChatRow::parse(tool).expect_err("unknown role");
+        assert!(error.contains("unknown variant `tool`"), "{error}");
     }
 }

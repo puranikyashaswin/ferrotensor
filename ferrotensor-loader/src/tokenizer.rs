@@ -396,7 +396,86 @@ pub fn with_chatml_tokens(mut tokenizer: serde_json::Value) -> Result<serde_json
 ///
 /// If the corpus runs out of pairs to merge before `vocab_size` tokens.
 pub fn train_byte_level_bpe(corpus: &str, vocab_size: usize) -> Result<serde_json::Value, String> {
-    let (mut words, counts) = byte_level_words(corpus)?;
+    let mut counts = BpeCorpus::default();
+    counts.add_text(corpus)?;
+    counts.train(vocab_size)
+}
+
+/// The words of a corpus given piece by piece, for [`BpeCorpus::train`]: a
+/// large corpus is counted as it is read and never held whole.
+#[derive(Debug, Default)]
+pub struct BpeCorpus {
+    word_counts: BTreeMap<Vec<u8>, u64>,
+}
+
+impl BpeCorpus {
+    /// Counts the words of `text`, which is cut into lines first, as it is
+    /// at encoding; adding a text in several pieces cut at line ends counts
+    /// the same words as adding it whole.
+    ///
+    /// # Errors
+    ///
+    /// If the pre-tokenizer fails on the text.
+    pub fn add_text(&mut self, text: &str) -> Result<(), String> {
+        for line in text.split_inclusive('\n') {
+            self.add_segment(line, 1)?;
+        }
+        Ok(())
+    }
+
+    /// Counts the words of `segment` as one piece of text, as the encoder
+    /// meets it between two special tokens, `times` over.
+    ///
+    /// # Errors
+    ///
+    /// If the pre-tokenizer fails on the text.
+    pub fn add_segment(&mut self, segment: &str, times: u64) -> Result<(), String> {
+        let mut pieces = PreTokenizedString::from(segment);
+        ByteLevel::new(false, true, true)
+            .pre_tokenize(&mut pieces)
+            .map_err(|e| format!("cannot pre-tokenize the corpus: {e}"))?;
+        for (_, (start, end), _) in pieces.get_splits(OffsetReferential::Original, OffsetType::Byte)
+        {
+            let word = &segment.as_bytes()[start..end];
+            match self.word_counts.get_mut(word) {
+                Some(count) => *count += times,
+                None => {
+                    self.word_counts.insert(word.to_vec(), times);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// The `tokenizer.json` of `vocab_size` tokens learned from the words
+    /// added so far, as [`train_byte_level_bpe`] describes.
+    ///
+    /// # Errors
+    ///
+    /// If the words run out of pairs to merge before `vocab_size` tokens.
+    pub fn train(self, vocab_size: usize) -> Result<serde_json::Value, String> {
+        train_from_words(self.byte_level_words(), vocab_size)
+    }
+
+    /// The distinct words as byte token ids, in byte order, and how often
+    /// each occurs.
+    fn byte_level_words(self) -> (Vec<Vec<u32>>, Vec<u64>) {
+        self.word_counts
+            .into_iter()
+            .map(|(word, count)| {
+                let ids = word
+                    .iter()
+                    .map(|&b| u32::from(b) + BYTE_LEVEL_FIRST_BYTE_ID);
+                (ids.collect(), count)
+            })
+            .unzip()
+    }
+}
+
+fn train_from_words(
+    (mut words, counts): (Vec<Vec<u32>>, Vec<u64>),
+    vocab_size: usize,
+) -> Result<serde_json::Value, String> {
     let mut pair_counts: HashMap<(u32, u32), u64> = HashMap::new();
     let mut pair_words: HashMap<(u32, u32), BTreeSet<usize>> = HashMap::new();
     for (index, (word, &count)) in words.iter().zip(&counts).enumerate() {
@@ -467,32 +546,6 @@ pub fn train_byte_level_bpe(corpus: &str, vocab_size: usize) -> Result<serde_jso
         );
     }
     Ok(byte_level_bpe_json(tokens, merges))
-}
-
-/// The distinct words of `corpus` as byte token ids, in byte order, and how
-/// often each occurs.
-fn byte_level_words(corpus: &str) -> Result<(Vec<Vec<u32>>, Vec<u64>), String> {
-    let pre_tokenizer = ByteLevel::new(false, true, true);
-    let mut word_counts: BTreeMap<&[u8], u64> = BTreeMap::new();
-    for line in corpus.split_inclusive('\n') {
-        let mut pieces = PreTokenizedString::from(line);
-        pre_tokenizer
-            .pre_tokenize(&mut pieces)
-            .map_err(|e| format!("cannot pre-tokenize the corpus: {e}"))?;
-        for (_, (start, end), _) in pieces.get_splits(OffsetReferential::Original, OffsetType::Byte)
-        {
-            *word_counts.entry(&line.as_bytes()[start..end]).or_default() += 1;
-        }
-    }
-    Ok(word_counts
-        .into_iter()
-        .map(|(word, count)| {
-            let ids = word
-                .iter()
-                .map(|&b| u32::from(b) + BYTE_LEVEL_FIRST_BYTE_ID);
-            (ids.collect(), count)
-        })
-        .unzip())
 }
 
 /// `word` with each occurrence of `pair`, from the left, replaced by `merged`.

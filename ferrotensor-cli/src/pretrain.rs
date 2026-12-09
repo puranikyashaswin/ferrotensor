@@ -13,11 +13,11 @@ use clap::{Args, ValueEnum};
 use ferrotensor_autograd::{AdamW, Muon, Optimizer, Tensor};
 use ferrotensor_backend::ComputeEngine;
 use ferrotensor_loader::tokenizer::{
-    byte_level_tokenizer_json, train_byte_level_bpe, with_chatml_tokens, Tokenizer,
+    byte_level_tokenizer_json, train_byte_level_bpe, with_chatml_tokens, BpeCorpus, Tokenizer,
     BYTE_LEVEL_FIRST_BYTE_ID, BYTE_LEVEL_VOCAB_SIZE,
 };
 use ferrotensor_trainer::checkpoint::load_lora_checkpoint;
-use ferrotensor_trainer::data::{pack_sft_stream, parse_sft_records, ChatLoss, SftRecord};
+use ferrotensor_trainer::data::{append_chat_row, for_each_chat_row, ChatLoss, ChatRow};
 use ferrotensor_trainer::merge::MERGED_WEIGHTS_FILE;
 use ferrotensor_trainer::pretrain::{write_hf_weights, write_random_llama, LlamaSize};
 use std::collections::HashMap;
@@ -597,73 +597,62 @@ fn tokenize_corpus(args: &PretrainArgs, size: &LlamaSize) -> Result<()> {
     Ok(())
 }
 
-/// The text `--tokenizer bpe` learns its merges from: each row as the lines
-/// `system`, `user` and `assistant` (the roles `chat` writes), each followed
-/// by the text of that turn. The ChatML tokens are not in it.
-fn chat_corpus(records: &[SftRecord]) -> String {
-    let mut text = String::new();
-    for record in records {
-        let turns = [
-            record.system.as_deref().map(|system| ("system", system)),
-            Some(("user", record.prompt.as_str())),
-            Some(("assistant", record.response.as_str())),
-        ];
-        for (role, turn) in turns.into_iter().flatten() {
-            text.push_str(role);
-            text.push('\n');
-            text.push_str(turn);
-            text.push('\n');
-        }
+/// Adds the words of `row` to `corpus`, as the encoder meets them: each turn
+/// is the segment `role\ntext` between ChatML tokens, and the line break after
+/// each closing token is a segment of its own. The ChatML tokens are left
+/// out, but the role words and the line breaks are counted, so that the
+/// merges make them cheap.
+fn count_row_words(corpus: &mut BpeCorpus, row: &ChatRow) -> std::result::Result<(), String> {
+    let turns = row.turns();
+    for (role, text) in &turns {
+        corpus.add_segment(&format!("{role}\n{text}"), 1)?;
     }
-    text
+    corpus.add_segment("\n", turns.len() as u64)
 }
 
 /// The chat-rows half of [`tokenize_corpus`]: reads the rows, writes the
 /// tokenizer with the ChatML tokens and the initial model unless resuming,
 /// and writes the rendered, packed rows to `tokens.bin` and their loss mask
-/// to `loss_mask.bin`.
+/// to `loss_mask.bin`. The file is read a line at a time, twice at most (once
+/// to check the rows and learn the BPE merges, once to render them), so
+/// a large file is never held in memory.
 fn tokenize_rows(args: &PretrainArgs, size: &LlamaSize) -> Result<()> {
-    let bytes =
-        fs::read(&args.data).map_err(|e| format!("cannot read {}: {e}", args.data.display()))?;
-    let content = std::str::from_utf8(&bytes).map_err(|e| {
-        unmet(format!(
-            "{} is not UTF-8 text (byte {})",
-            args.data.display(),
-            e.valid_up_to()
-        ))
-    })?;
     let json_array = args
         .data
         .extension()
         .and_then(|e| e.to_str())
         .is_some_and(|e| e.eq_ignore_ascii_case("json"));
-    let records = parse_sft_records(content, json_array)
-        .map_err(|e| unmet(format!("{}: {e}", args.data.display())))?;
-    if records.is_empty() {
-        return Err(unmet(format!(
-            "{} holds no rows; give one {{\"prompt\": ..., \"response\": ...}} object per line (.jsonl) or in an array (.json)",
-            args.data.display()
-        )));
-    }
+    let read_error = |e: String| unmet(format!("{}: {e}", args.data.display()));
     if !args.resume {
-        let base = match args.tokenizer {
-            TokenizerKind::Byte => byte_level_tokenizer_json(),
-            TokenizerKind::Bpe => {
-                let learned =
-                    train_byte_level_bpe(&chat_corpus(&records), size.vocab - CHATML_TOKEN_COUNT)
-                        .map_err(|e| {
-                            unmet(format!(
-                                "--vocab-size {}, of which the last {CHATML_TOKEN_COUNT} are the ChatML tokens: {e}",
-                                size.vocab
-                            ))
-                        })?;
-                eprintln!(
-                    "bpe:    {} tokens learned from the text of {} rows, plus the 2 ChatML tokens",
-                    size.vocab - CHATML_TOKEN_COUNT,
-                    records.len()
-                );
-                learned
+        let learn = args.tokenizer == TokenizerKind::Bpe;
+        let mut corpus = BpeCorpus::default();
+        let rows = for_each_chat_row(&args.data, json_array, |row| {
+            if learn {
+                count_row_words(&mut corpus, &row)?;
             }
+            Ok(())
+        })
+        .map_err(read_error)?;
+        if rows == 0 {
+            return Err(unmet(format!(
+                "{} holds no rows; give one {{\"prompt\": ..., \"response\": ...}} or {{\"messages\": [...]}} object per line (.jsonl) or in an array (.json)",
+                args.data.display()
+            )));
+        }
+        let base = if learn {
+            let merged = size.vocab - CHATML_TOKEN_COUNT;
+            let learned = corpus.train(merged).map_err(|e| {
+                unmet(format!(
+                    "--vocab-size {}, of which the last {CHATML_TOKEN_COUNT} are the ChatML tokens: {e}",
+                    size.vocab
+                ))
+            })?;
+            eprintln!(
+                "bpe:    {merged} tokens learned from the text of {rows} rows, plus the 2 ChatML tokens"
+            );
+            learned
+        } else {
+            byte_level_tokenizer_json()
         };
         let tokenizer = with_chatml_tokens(base).map_err(unmet)?;
         write_initial_model(args, size, &tokenizer.to_string())?;
@@ -679,23 +668,41 @@ fn tokenize_rows(args: &PretrainArgs, size: &LlamaSize) -> Result<()> {
         )));
     }
     let loss = args.loss_on.unwrap_or(LossOn::Response);
-    let (ids, mask) = pack_sft_stream(&tokenizer, &records, loss.into())
-        .map_err(|e| unmet(format!("{}: {e}", args.data.display())))?;
     let tokens_path = args.out.join("tokens.bin");
-    write_tokens(ids.iter().map(|&id| Ok(id)), &tokens_path)?;
     let mask_path = args.out.join(LOSS_MASK_FILE);
-    fs::write(&mask_path, &mask)?;
+    let mut token_file = BufWriter::new(File::create(&tokens_path)?);
+    let mut mask_file = BufWriter::new(File::create(&mask_path)?);
+    let (mut tokens, mut mask) = (Vec::new(), Vec::new());
+    let (mut total, mut supervised) = (0usize, 0usize);
+    let write_error = |e: std::io::Error| e.to_string();
+    let rows = for_each_chat_row(&args.data, json_array, |row| {
+        tokens.clear();
+        mask.clear();
+        append_chat_row(&tokenizer, &row, loss.into(), &mut tokens, &mut mask)?;
+        for id in &tokens {
+            token_file
+                .write_all(&id.to_le_bytes())
+                .map_err(write_error)?;
+        }
+        mask_file.write_all(&mask).map_err(write_error)?;
+        total += tokens.len();
+        supervised += mask.iter().filter(|&&m| m == 1).count();
+        Ok(())
+    })
+    .map_err(read_error)?;
+    token_file.flush()?;
+    mask_file.flush()?;
+    if rows == 0 {
+        return Err(unmet(format!("{} holds no rows", args.data.display())));
+    }
     let loss_name = match loss {
-        LossOn::Response => "responses",
+        LossOn::Response => "assistant turns",
         LossOn::All => "all",
     };
     eprintln!(
-        "tokens: {} from {} rows of {} -> {}; loss on {} tokens ({loss_name}), mask {}",
-        ids.len(),
-        records.len(),
+        "tokens: {total} from {rows} rows of {} -> {}; loss on {supervised} tokens ({loss_name}), mask {}",
         args.data.display(),
         tokens_path.display(),
-        mask.iter().filter(|&&m| m == 1).count(),
         mask_path.display(),
     );
     Ok(())
@@ -938,24 +945,88 @@ mod tests {
         fs::remove_dir_all(&dir).expect("clean up");
     }
 
-    #[test]
-    fn the_bpe_text_of_a_row_holds_the_roles_and_no_markers() {
-        let rows = [
-            SftRecord {
-                prompt: "hi".to_string(),
-                response: "yo".to_string(),
-                system: None,
-            },
-            SftRecord {
-                prompt: "a".to_string(),
-                response: "b".to_string(),
-                system: Some("Be brief.".to_string()),
-            },
+    fn sentence_rows(repeat: usize) -> (Vec<&'static str>, String) {
+        let sentences = vec![
+            "good morning to you all",
+            "the weather is nice today",
+            "i like green tea",
+            "what time is it now",
+            "see you tomorrow morning",
+            "this is a small test",
+            "tell me about the sea",
+            "where is the nearest shop",
+            "thank you very much",
+            "have a nice weekend",
+            "the dog is on the mat",
+            "i am learning to cook",
         ];
-        assert_eq!(
-            chat_corpus(&rows),
-            "user\nhi\nassistant\nyo\nsystem\nBe brief.\nuser\na\nassistant\nb\n"
-        );
+        let rows = (0..repeat)
+            .flat_map(|_| sentences.iter())
+            .map(|t| format!("{{\"prompt\": \"{t}\", \"response\": \"ok, {t}\"}}\n"))
+            .collect();
+        (sentences, rows)
+    }
+
+    #[test]
+    fn the_bpe_merges_come_from_the_rendered_text_with_the_roles_and_no_markers() {
+        let (sentences, rows) = sentence_rows(1);
+        let (dir, flags) = workdir("bpe-text", "rows.jsonl", &rows);
+        let (args, _) = run_tokenize(&flags, &["--tokenizer", "bpe", "--vocab-size", "300"]);
+        let learned: serde_json::Value =
+            serde_json::from_slice(&fs::read(args.out.join("tokenizer.json")).expect("file"))
+                .expect("json");
+        // The rendered text of the rows with both markers cut out: the role
+        // word and the line break after it stay.
+        let text: String = sentences
+            .iter()
+            .map(|t| format!("user\n{t}\nassistant\nok, {t}\n"))
+            .collect();
+        let by_hand =
+            with_chatml_tokens(train_byte_level_bpe(&text, 298).expect("train")).expect("markers");
+        assert_eq!(learned, by_hand);
+        fs::remove_dir_all(&dir).expect("clean up");
+    }
+
+    #[test]
+    fn the_role_words_are_single_tokens_once_the_rows_repeat_them() {
+        let (_, rows) = sentence_rows(200);
+        let (dir, flags) = workdir("bpe-roles", "rows.jsonl", &rows);
+        let (args, _) = run_tokenize(&flags, &["--tokenizer", "bpe", "--vocab-size", "385"]);
+        let tokenizer = Tokenizer::from_file(args.out.join("tokenizer.json")).expect("load");
+        for word in ["user", "assistant", "\n"] {
+            let ids = tokenizer.encode_continuation(word).expect("encode");
+            assert_eq!(ids.len(), 1, "{word:?} is {ids:?}");
+        }
+        fs::remove_dir_all(&dir).expect("clean up");
+    }
+
+    #[test]
+    fn conversation_rows_stream_with_the_loss_on_the_assistant_turns() {
+        let rows = "{\"messages\": [{\"role\": \"user\", \"content\": \"hi\"}, \
+                    {\"role\": \"assistant\", \"content\": \"yo\"}, \
+                    {\"role\": \"user\", \"content\": \"a\"}, \
+                    {\"role\": \"assistant\", \"content\": \"b\"}]}\n";
+        let (dir, flags) = workdir("messages", "train.messages.jsonl", rows);
+        let (args, _) = run_tokenize(&flags, &[]);
+        // Hand-worked in
+        // `a_conversation_is_rendered_as_chat_renders_it_and_masks_the_assistant_turns`.
+        let tokens = read_ids(&args.out.join("tokens.bin"));
+        assert_eq!(tokens.len(), 48);
+        assert_eq!(&tokens[21..25], &[124, 114, 260, 13]);
+        let mask = fs::read(args.out.join("loss_mask.bin")).expect("mask");
+        let expected: Vec<u8> = [
+            vec![0; 10],
+            vec![0; 11],
+            vec![1; 3],
+            vec![0; 1],
+            vec![0; 9],
+            vec![0; 11],
+            vec![1; 2],
+            vec![0; 1],
+        ]
+        .concat();
+        assert_eq!(mask, expected);
+        fs::remove_dir_all(&dir).expect("clean up");
     }
 
     #[test]

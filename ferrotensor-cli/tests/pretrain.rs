@@ -747,6 +747,12 @@ fn unusable_chat_rows_and_loss_on_with_text_exit_with_2() {
     .expect("write rows");
     let not_array = dir.path().join("bad.json");
     std::fs::write(&not_array, "{\"prompt\": \"a\", \"response\": \"b\"}").expect("write rows");
+    let two_users = dir.path().join("two_users.jsonl");
+    std::fs::write(
+        &two_users,
+        "{\"messages\": [{\"role\": \"user\", \"content\": \"a\"}, {\"role\": \"user\", \"content\": \"b\"}]}\n",
+    )
+    .expect("write rows");
     let rows = dir.path().join("rows.jsonl");
     std::fs::write(&rows, chat_rows(2)).expect("write rows");
     let text_corpus = dir.path().join("corpus.txt");
@@ -760,6 +766,11 @@ fn unusable_chat_rows_and_loss_on_with_text_exit_with_2() {
             "bad.jsonl: line 2: expected {\"prompt\": ..., \"response\": ...}",
         ),
         (&not_array, &[][..], "bad.json: expected a JSON array of"),
+        (
+            &two_users,
+            &[][..],
+            "two_users.jsonl: line 1: \"messages\" must be an optional system message, then user and assistant in turn; message 2 is user, not assistant",
+        ),
         (
             &rows,
             &["--tokenizer", "bpe", "--vocab-size", "261"][..],
@@ -962,4 +973,38 @@ fn loss_on_all_puts_the_loss_on_every_token_and_text_writes_no_mask() {
     let summary = json_of(&pretrain(&corpus, &text_run, &["--max-steps", "2"]));
     assert!(summary.get("loss_on").is_none(), "{summary}");
     assert!(!text_run.join("loss_mask.bin").exists());
+}
+
+/// Conversation rows (`messages`) in, a chat model out: the second reply of
+/// one `chat` session is the second assistant turn the model trained on, so
+/// the loss reached every assistant turn and the rendering matches what
+/// `chat` sends for a running conversation.
+#[test]
+#[ignore = "needs a GPU"]
+fn pretrain_on_conversation_rows_trains_every_assistant_turn() {
+    let dir = common::TempDir::new("pretrain-messages");
+    let row = "{\"messages\": [{\"role\": \"user\", \"content\": \"hi\"}, \
+               {\"role\": \"assistant\", \"content\": \"hello there\"}, \
+               {\"role\": \"user\", \"content\": \"who are you?\"}, \
+               {\"role\": \"assistant\", \"content\": \"i am ferro\"}]}\n";
+    let rows = dir.path().join("train.messages.jsonl");
+    std::fs::write(&rows, row.repeat(100)).expect("write rows");
+    let model = dir.path().join("model");
+    let flags = [
+        "--max-steps",
+        "200",
+        "--warmup-steps",
+        "20",
+        "--lr",
+        "3e-3",
+        "--log-every",
+        "50",
+    ];
+    let summary = json_of(&pretrain(&rows, &model, &flags));
+    let last = summary["final_loss"].as_f64().expect("final loss");
+    eprintln!("conversation pretrain: final loss {last:.4}");
+    assert!(last < 0.3, "final loss {last}");
+    let replies = chat_replies(&model, "hi\nwho are you?\n");
+    eprintln!("conversation replies: {replies:?}");
+    assert_eq!(replies, ["hello there", "i am ferro"]);
 }
