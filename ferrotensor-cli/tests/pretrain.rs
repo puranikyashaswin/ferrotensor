@@ -536,6 +536,67 @@ fn plan_task_pretrain_splits_the_1b_step_and_refuses_a_small_budget() {
         .contains("pass --force"));
 }
 
+/// `pretrain` and `plan --task pretrain` print the same refusal for the same
+/// flags, whether the weights alone are too large (the floor) or no
+/// configuration fits, and both name the largest `--params` that fits.
+#[test]
+fn pretrain_and_plan_print_the_same_refusal_for_the_same_flags() {
+    let dir = common::TempDir::new("pretrain-plan-same-text");
+    let corpus = dir.path().join("corpus.txt");
+    std::fs::write(&corpus, SENTENCE.repeat(4)).expect("write corpus");
+    let shape = [
+        "--tokenizer",
+        "bpe",
+        "--vocab-size",
+        "8192",
+        "--context",
+        "512",
+        "--json",
+    ];
+    for (params, memory, extra) in [
+        ("1b", "12000", vec![]),
+        ("350m", "6000", vec![]),
+        ("1b", "21000", vec!["--batch-size", "8"]),
+    ] {
+        let out = dir.path().join(format!("model-{params}-{memory}"));
+        let mut train = vec![
+            "pretrain",
+            "--data",
+            s(&corpus),
+            "--out",
+            s(&out),
+            "--params",
+            params,
+            "--memory-mib",
+            memory,
+        ];
+        train.extend(&extra);
+        train.extend(shape);
+        let mut plan = vec![
+            "plan",
+            "--task",
+            "pretrain",
+            "--params",
+            params,
+            "--memory-mib",
+            memory,
+        ];
+        plan.extend(&extra);
+        plan.extend(shape);
+        let trained = ferrotensor(&train);
+        let planned = ferrotensor(&plan);
+        assert_eq!(trained.status.code(), Some(2), "{}", text(&trained.stderr));
+        assert_eq!(planned.status.code(), Some(2), "{}", text(&planned.stderr));
+        let refusal = json_error(&trained);
+        let reported: Value = serde_json::from_slice(&planned.stdout).expect("one JSON object");
+        assert_eq!(reported["notes"][0].as_str(), Some(refusal.as_str()));
+        assert!(
+            refusal.contains("the largest shape that fits is --params"),
+            "{params} at {memory}: {refusal}"
+        );
+    }
+}
+
 /// A given `--batch-size` is kept: the refusal names the smallest
 /// configuration of that batch, not batch 1.
 #[test]

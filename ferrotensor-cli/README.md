@@ -1293,8 +1293,8 @@ projection and of the output head. Activations, the batch and temporary
 buffers come on top, so a run that passes the check can still run out of
 memory. When the count is larger than a known memory budget (a flag, the
 `nvidia-smi` total or the share of system RAM of a GPU that shares it),
-`pretrain` exits with 2 and the message names the needed MiB, the budget and
-where the budget came from. The budget is read as in `plan` and `finetune`:
+`pretrain` exits with 2 and the message names the needed MiB, the budget,
+where the budget came from and the largest `--params` preset that fits. The budget is read as in `plan` and `finetune`:
 `--memory-mib`, else `--vram-mib`, else 60% of the system RAM on a GPU that
 shares it, else the `nvidia-smi` total on an NVIDIA GPU, else an assumed
 4,096 MiB. An assumed budget never refuses and never changes a run: `pretrain` keeps
@@ -1328,7 +1328,10 @@ over 512 MiB.
 - When nothing fits a known budget, `pretrain` exits with 2 before it reads
   `--data`. The message names the budget the smallest configuration needs,
   the largest `--params` preset that fits, and a shorter `--seq-len` when one
-  fits. `--force` trains the smallest configuration anyway.
+  fits. When a given `--batch-size` or `--grad-accum` is the reason, because
+  the run fits without it, the message names the flag and the settings that
+  fit. `plan --task pretrain` prints the same text. `--force` trains the
+  smallest configuration anyway.
 - One stderr line says what was chosen, and after the run another line gives
   the estimated and the measured peak. With `--json` the object gains
   `chosen`, `grad_accum`, `budget_mib`, `estimated_peak_mib` and `fits`.

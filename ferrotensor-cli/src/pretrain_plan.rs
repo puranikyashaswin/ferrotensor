@@ -18,6 +18,7 @@ use ferrotensor_trainer::pretrain::LlamaSize;
 use ferrotensor_trainer::{max_whole_head_rows, HEAD_LOGIT_BYTES_PER_VALUE};
 
 const MIB: f64 = 1024.0 * 1024.0;
+const MIB_BYTES: u64 = 1024 * 1024;
 
 /// Measured activation bytes over the bytes counted from the block code
 /// (`28 h + 12 f` per token and block). Fitted by least squares to nine runs
@@ -120,8 +121,12 @@ pub(crate) fn needed_budget_mib(estimate_mib: u64, size: &LlamaSize, margin: f64
 /// What the user fixed on the command line; the plan keeps it.
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct Pinned {
-    /// `--batch-size` given: the micro-batch is not changed.
+    /// `--batch-size` or `--grad-accum` given: the micro-batch is not changed.
     pub(crate) batch_size: Option<usize>,
+    /// `--batch-size` was given.
+    pub(crate) batch_flag: bool,
+    /// `--grad-accum` was given.
+    pub(crate) accum_flag: bool,
     /// `--checkpoint-blocks` given: checkpointing stays on.
     pub(crate) checkpoint_blocks: bool,
 }
@@ -252,10 +257,39 @@ pub(crate) fn largest_fitting_seq_len(run: &PretrainRun<'_>, plan: &PretrainPlan
     None
 }
 
-/// The message of the exit-code-2 refusal when `plan` does not fit: what the
-/// smallest configuration needs, and the smaller `--params` or `--seq-len`
-/// that would fit.
-pub(crate) fn refusal_message(run: &PretrainRun<'_>, plan: &PretrainPlan) -> String {
+/// Why a run is refused.
+pub(crate) enum Cause<'a> {
+    /// The weights, gradients and optimizer state alone do not fit.
+    Floor {
+        parameters: usize,
+        floor_mib: u64,
+        /// The budget and where it came from, as text.
+        budget: String,
+    },
+    /// No micro-batch, accumulation and checkpointing fit; this is the smallest.
+    Plan(&'a PretrainPlan),
+}
+
+/// The settings that fit when the flags that pin the micro-batch are
+/// released, when those flags are the reason that `plan` does not fit.
+fn released_plan(run: &PretrainRun<'_>) -> Option<PretrainPlan> {
+    run.pinned.batch_size?;
+    let released = plan_pretrain(&PretrainRun {
+        pinned: Pinned {
+            batch_size: None,
+            batch_flag: false,
+            accum_flag: false,
+            ..run.pinned
+        },
+        ..*run
+    });
+    released.fits.then_some(released)
+}
+
+/// The text of the exit-code-2 refusal of `pretrain` and of `plan`: the cause,
+/// the flag that is the reason when one is, the largest `--params` that fits,
+/// and a shorter `--seq-len` when one fits.
+pub(crate) fn refusal_message(run: &PretrainRun<'_>, cause: &Cause<'_>) -> String {
     let shape = match largest_fitting_preset(run) {
         Some((name, parameters)) => format!(
             "; the largest shape that fits is --params {name} ({} parameters)",
@@ -263,23 +297,73 @@ pub(crate) fn refusal_message(run: &PretrainRun<'_>, plan: &PretrainPlan) -> Str
         ),
         None => String::new(),
     };
-    let seq = match largest_fitting_seq_len(run, plan) {
-        Some(seq) => format!("; --seq-len {seq} would fit this shape"),
-        None => String::new(),
-    };
-    let checkpointing = if plan.checkpoint_blocks {
-        " with --checkpoint-blocks"
-    } else {
-        ""
-    };
-    format!(
-        "no configuration fits the {} MiB budget; the smallest (--batch-size {}{checkpointing}) \
-         needs {} MiB, which fits a budget of {} MiB or more{shape}{seq}; pass --force to train anyway",
-        with_commas(run.budget_mib as usize),
-        plan.batch_size,
-        with_commas(plan.estimate_mib as usize),
-        with_commas(plan.needed_budget_mib as usize),
-    )
+    match cause {
+        Cause::Floor {
+            parameters,
+            floor_mib,
+            budget,
+        } => format!(
+            "a model of {} parameters needs at least {} MiB on the GPU for its weights, \
+             gradients and optimizer state alone, and the memory budget is {budget}{shape}; \
+             pass --force to train anyway, or --memory-mib to set the budget",
+            with_commas(*parameters),
+            with_commas(*floor_mib as usize),
+        ),
+        Cause::Plan(plan) => {
+            let seq = match largest_fitting_seq_len(run, plan) {
+                Some(seq) => format!("; --seq-len {seq} would fit this shape"),
+                None => String::new(),
+            };
+            let checkpointing = if plan.checkpoint_blocks {
+                " with --checkpoint-blocks"
+            } else {
+                ""
+            };
+            let released = match (released_plan(run), run.pinned.batch_size) {
+                (Some(released), Some(batch)) => {
+                    let (flags, verb, pronoun) =
+                        match (run.pinned.batch_flag, run.pinned.accum_flag) {
+                            (true, true) => (
+                                format!(
+                                    "--batch-size {batch} and --grad-accum {}",
+                                    run.sequences_per_step / batch.max(1)
+                                ),
+                                "are",
+                                "them",
+                            ),
+                            (false, true) => (
+                                format!("--grad-accum {}", run.sequences_per_step / batch.max(1)),
+                                "is",
+                                "it",
+                            ),
+                            _ => (format!("--batch-size {batch}"), "is", "it"),
+                        };
+                    format!(
+                        "; {flags} {verb} the reason: without {pronoun}, micro-batch {} x \
+                         accumulation {}{} fits and needs a budget of {} MiB",
+                        released.batch_size,
+                        released.grad_accum,
+                        if released.checkpoint_blocks {
+                            " with --checkpoint-blocks"
+                        } else {
+                            ""
+                        },
+                        with_commas(released.needed_budget_mib as usize),
+                    )
+                }
+                _ => String::new(),
+            };
+            format!(
+                "no configuration fits the {} MiB budget; the smallest (--batch-size {}{checkpointing}) \
+                 needs {} MiB, which fits a budget of {} MiB or more{released}{shape}{seq}; \
+                 pass --force to train anyway",
+                with_commas(run.budget_mib as usize),
+                plan.batch_size,
+                with_commas(plan.estimate_mib as usize),
+                with_commas(plan.needed_budget_mib as usize),
+            )
+        }
+    }
 }
 
 /// What `pretrain` does with a plan.
@@ -295,20 +379,6 @@ pub(crate) enum Decision {
     Assumed { plan: PretrainPlan, note: String },
     /// Exit with code 2 and this message.
     Refuse { message: String },
-}
-
-/// Decides between running and refusing on a known budget: a flag, the
-/// NVIDIA query, or the share of system RAM of a GPU that shares it.
-/// [`Setup::decide`] handles an assumed budget.
-pub(crate) fn decide_pretrain(run: &PretrainRun<'_>) -> Decision {
-    let plan = plan_pretrain(run);
-    if plan.fits {
-        Decision::Run { plan, note: None }
-    } else {
-        Decision::Refuse {
-            message: refusal_message(run, &plan),
-        }
-    }
 }
 
 /// The margin to use on `adapter`: [`MARGIN`] on Vulkan with memory of its
@@ -361,6 +431,8 @@ impl<'a> Setup<'a> {
             margin: self.margin,
             pinned: Pinned {
                 batch_size: given.then_some(request.batch_size.max(1)),
+                batch_flag: request.batch_given,
+                accum_flag: request.accum_given,
                 checkpoint_blocks: request.checkpoint_blocks,
             },
         }
@@ -385,7 +457,41 @@ impl<'a> Setup<'a> {
             );
             return Decision::Assumed { plan, note };
         }
-        decide_pretrain(&self.run(request))
+        if let Some(message) = self.floor_refusal(request) {
+            return Decision::Refuse { message };
+        }
+        let run = self.run(request);
+        let plan = plan_pretrain(&run);
+        if plan.fits {
+            Decision::Run { plan, note: None }
+        } else {
+            Decision::Refuse {
+                message: refusal_message(&run, &Cause::Plan(&plan)),
+            }
+        }
+    }
+
+    /// The refusal when the weights, gradients and optimizer state alone are
+    /// more than a known budget, whatever the settings.
+    pub(crate) fn floor_refusal(&self, request: &Request) -> Option<String> {
+        if self.budget.source == BudgetSource::Assumed {
+            return None;
+        }
+        let floor = training_floor_bytes(self.size, self.optimizer, self.precision);
+        if floor <= self.budget.mib.saturating_mul(MIB_BYTES) {
+            return None;
+        }
+        let cause = Cause::Floor {
+            parameters: self.size.parameters(),
+            floor_mib: floor.div_ceil(MIB_BYTES),
+            budget: format!(
+                "{} MiB ({}: {})",
+                with_commas(self.budget.mib as usize),
+                self.budget.source.as_str(),
+                self.budget.reason
+            ),
+        };
+        Some(refusal_message(&self.run(request), &cause))
     }
 
     /// The request as it is, with the estimate and the budget it needs.
@@ -836,7 +942,7 @@ mod tests {
             (33_877, 41_306)
         );
         assert_eq!(
-            refusal_message(&r, &plan),
+            refusal_message(&r, &Cause::Plan(&plan)),
             "no configuration fits the 23,028 MiB budget; the smallest (--batch-size 1 with \
              --checkpoint-blocks) needs 33,877 MiB, which fits a budget of 41,306 MiB or more; \
              the largest shape that fits is --params 1b (995,865,408 parameters); pass --force \
@@ -858,7 +964,7 @@ mod tests {
         assert_eq!((plan.estimate_mib, plan.needed_budget_mib), (2_163, 2_888));
         assert_eq!(largest_fitting_preset(&r), None);
         assert_eq!(
-            refusal_message(&r, &plan),
+            refusal_message(&r, &Cause::Plan(&plan)),
             "no configuration fits the 1,000 MiB budget; the smallest (--batch-size 1 with \
              --checkpoint-blocks) needs 2,163 MiB, which fits a budget of 2,888 MiB or more; \
              pass --force to train anyway"
@@ -877,7 +983,8 @@ mod tests {
         );
         // 100M at batch 1 with checkpointing needs 2,974 MiB: it fits.
         assert_eq!(largest_fitting_preset(&r), Some(("100m", 97_248_320)));
-        assert!(refusal_message(&r, &plan).contains("which fits a budget of 21,421 MiB or more"));
+        assert!(refusal_message(&r, &Cause::Plan(&plan))
+            .contains("which fits a budget of 21,421 MiB or more"));
     }
 
     const ASSUMED: &str =
@@ -958,15 +1065,18 @@ mod tests {
             let Decision::Refuse { message } = setup(&size, 512, &budget).decide(&DEFAULTS) else {
                 panic!("{source:?} must refuse");
             };
-            assert!(message.starts_with("no configuration fits the 4,096 MiB budget"));
+            assert!(
+                message.contains("the memory budget is 4,096 MiB"),
+                "{message}"
+            );
         }
     }
 
     #[test]
     fn a_known_budget_that_fits_runs_without_a_note() {
         let size = one_billion();
-        let r = run(&size, F32, 23_028);
-        let Decision::Run { plan, note } = decide_pretrain(&r) else {
+        let budget = budget(23_028, BudgetSource::Measured);
+        let Decision::Run { plan, note } = setup(&size, 512, &budget).decide(&DEFAULTS) else {
             panic!("it fits");
         };
         assert_eq!((plan.batch_size, plan.checkpoint_blocks), (1, false));
@@ -1153,7 +1263,7 @@ mod tests {
         assert!(!plan.fits);
         assert_eq!(plan.needed_budget_mib, 7_129);
         assert_eq!(largest_fitting_seq_len(&r, &plan), Some(256));
-        let message = refusal_message(&r, &plan);
+        let message = refusal_message(&r, &Cause::Plan(&plan));
         assert!(message.contains("--seq-len 256 would fit"), "{message}");
         r.budget_mib = 1_000;
         assert_eq!(largest_fitting_seq_len(&r, &plan), None);
@@ -1235,5 +1345,121 @@ mod tests {
                 "fits": true,
             })
         );
+    }
+
+    fn refusal_at(size: &LlamaSize, budget_mib: u64, request: &Request) -> String {
+        let budget = budget(budget_mib, BudgetSource::User);
+        match setup(size, 512, &budget).decide(request) {
+            Decision::Refuse { message } => message,
+            other => panic!("not refused: {other:?}"),
+        }
+    }
+
+    /// The 1b preset at vocabulary 8192 needs 22,170 MiB at micro-batch 8 with
+    /// checkpointing, 20,922 MiB at micro-batch 2 and 20,713 MiB at 1. On
+    /// 21,000 MiB micro-batch 2 x accumulation 4 fits, so a given
+    /// `--batch-size 8` is the reason for the refusal.
+    #[test]
+    fn a_given_batch_size_is_named_with_the_settings_that_fit_without_it() {
+        let size = one_billion();
+        let request = Request {
+            batch_given: true,
+            ..DEFAULTS
+        };
+        let message = refusal_at(&size, 21_000, &request);
+        assert_eq!(
+            message,
+            "no configuration fits the 21,000 MiB budget; the smallest (--batch-size 8 with \
+             --checkpoint-blocks) needs 18,104 MiB, which fits a budget of 22,170 MiB or more; \
+             --batch-size 8 is the reason: without it, micro-batch 2 x accumulation 4 with \
+             --checkpoint-blocks fits and needs a budget of 20,922 MiB; the largest shape that \
+             fits is --params 1b (995,865,408 parameters); --seq-len 128 would fit this shape; \
+             pass --force to train anyway"
+        );
+    }
+
+    #[test]
+    fn a_given_accumulation_or_both_flags_are_named() {
+        let size = one_billion();
+        let accum = Request {
+            grad_accum: 2,
+            accum_given: true,
+            ..DEFAULTS
+        };
+        let message = refusal_at(&size, 21_000, &accum);
+        assert!(
+            message.contains("--grad-accum 2 is the reason: without it, micro-batch 2 x accumulation 8 with --checkpoint-blocks fits"),
+            "{message}"
+        );
+        let both = Request {
+            batch_given: true,
+            accum_given: true,
+            ..DEFAULTS
+        };
+        let message = refusal_at(&size, 21_000, &both);
+        assert!(
+            message.contains("--batch-size 8 and --grad-accum 1 are the reason: without them, micro-batch 2 x accumulation 4 with --checkpoint-blocks fits"),
+            "{message}"
+        );
+    }
+
+    #[test]
+    fn no_flag_is_named_when_the_flags_are_not_the_reason() {
+        let size = one_billion();
+        // Without a given flag, or when nothing fits even with the flags
+        // released, no flag is the reason.
+        let message = refusal_at(&size, 20_000, &DEFAULTS);
+        assert!(!message.contains("is the reason"), "{message}");
+        let given = Request {
+            batch_given: true,
+            ..DEFAULTS
+        };
+        let message = refusal_at(&size, 20_000, &given);
+        assert!(!message.contains("is the reason"), "{message}");
+        // Nor at a micro-batch of 1, which no flag held back.
+        let one = Request {
+            batch_size: 1,
+            grad_accum: 8,
+            batch_given: true,
+            accum_given: true,
+            checkpoint_blocks: true,
+        };
+        let message = refusal_at(&size, 20_000, &one);
+        assert!(!message.contains("is the reason"), "{message}");
+    }
+
+    /// The floor refusal and the planner refusal both name the largest
+    /// `--params` that fits.
+    #[test]
+    fn both_refusals_name_the_largest_shape_that_fits() {
+        let size = one_billion();
+        // 12,000 MiB is under the 15,196 MiB floor of the 1b shape.
+        let floor = refusal_at(&size, 12_000, &DEFAULTS);
+        assert!(
+            floor.starts_with("a model of 995,865,408 parameters needs at least 15,196 MiB"),
+            "{floor}"
+        );
+        assert!(
+            floor.contains("the largest shape that fits is --params "),
+            "{floor}"
+        );
+        assert!(floor.ends_with("pass --force to train anyway, or --memory-mib to set the budget"));
+        // 100m is the largest preset at 12,000 MiB or more: check the name.
+        let plan = refusal_at(&size, 20_000, &DEFAULTS);
+        assert!(
+            plan.contains("the largest shape that fits is --params "),
+            "{plan}"
+        );
+    }
+
+    #[test]
+    fn the_floor_refusal_is_exact_at_the_budget_in_bytes() {
+        let size = e();
+        let floor = training_floor_bytes(&size, Adamw, F32);
+        let mib = floor.div_ceil(MIB_BYTES);
+        let fits = budget(mib, BudgetSource::User);
+        assert_eq!(setup(&size, 512, &fits).floor_refusal(&DEFAULTS), None);
+        let under = budget(mib - 1, BudgetSource::User);
+        assert!(setup(&size, 512, &under).floor_refusal(&DEFAULTS).is_some());
     }
 }

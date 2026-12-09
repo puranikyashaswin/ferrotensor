@@ -5,7 +5,7 @@
 //! tokenizer also holds the ChatML tokens, the rows are rendered as `finetune`
 //! renders them, and the directory works with `chat`, `finetune` and `eval`.
 
-use crate::plan::{Budget, BudgetArgs, BudgetSource};
+use crate::plan::{Budget, BudgetArgs};
 use crate::pretrain_plan::{margin_for, settings_line, Decision, PlanSummary, Request, Setup};
 use crate::{
     print_json, train, unmet, DataArgs, Device, Interrupted, KvCacheArgs, ModelArgs, Q4Args,
@@ -762,9 +762,6 @@ pub(crate) fn vocab_for(
     }
 }
 
-/// Bytes per MiB.
-const MIB: u64 = 1024 * 1024;
-
 /// The GPU memory that the weights, the gradients and the optimizer moments of `size` take, and no
 /// activation, batch or temporary buffer: a run needs at least this much.
 // Every value has an f32 weight and an f32 gradient (8 bytes) and AdamW's two f32 moments (8
@@ -795,46 +792,6 @@ pub(crate) fn training_floor_bytes(
             values * (8 + moments + half_copy)
         })
         .sum()
-}
-
-/// Refuses a run whose `floor_bytes` (see [`training_floor_bytes`]) are more than a known memory
-/// budget (a flag, the NVIDIA query or the share of system RAM of a GPU that shares it), unless
-/// `force` is set, which prints the shortfall and goes on.
-///
-/// # Errors
-/// An exit-code-2 error that names the needed MiB, the budget and where it
-/// came from.
-// An assumed budget is no ground to refuse; the planner prints its note.
-fn check_training_floor(
-    parameters: usize,
-    floor_bytes: u64,
-    budget: &Budget,
-    force: bool,
-) -> Result<()> {
-    if floor_bytes <= budget.mib.saturating_mul(MIB) {
-        return Ok(());
-    }
-    // A guess about the GPU is no ground to refuse a run; the note of the
-    // planner says that the budget is assumed.
-    if budget.source == BudgetSource::Assumed {
-        return Ok(());
-    }
-    let shortfall = format!(
-        "a model of {} parameters needs at least {} MiB on the GPU for its weights, gradients \
-         and optimizer state alone, and the memory budget is {} MiB ({}: {})",
-        with_commas(parameters),
-        with_commas(floor_bytes.div_ceil(MIB) as usize),
-        with_commas(budget.mib as usize),
-        budget.source.as_str(),
-        budget.reason
-    );
-    if !force {
-        return Err(unmet(format!(
-            "{shortfall}; pass --force to train anyway, or --memory-mib to set the budget"
-        )));
-    }
-    eprintln!("pretrain: {shortfall}; training anyway (--force)");
-    Ok(())
 }
 
 /// Whether `hidden` split into `heads` heads gives a head size that RoPE
@@ -975,6 +932,18 @@ fn plan_settings(
         margin: margin_for(adapter),
     };
     let request = request_of(args);
+    // A zero batch or accumulation is for `train` to refuse, as before; only
+    // the floor of the memory is checked here.
+    if args.batch_size == Some(0) || args.grad_accum == Some(0) {
+        match setup.floor_refusal(&request) {
+            Some(message) if args.force => {
+                eprintln!("pretrain: {message}; training anyway (--force)")
+            }
+            Some(message) => return Err(unmet(message)),
+            None => {}
+        }
+        return Ok(Settings::asked(args));
+    }
     let plan = match setup.decide(&request) {
         Decision::Run { plan, note } => {
             if let Some(note) = note {
@@ -1082,18 +1051,12 @@ fn check_memory(args: &PretrainArgs, size: &LlamaSize, seq_len: usize) -> Result
     // The decision needs only the shape and the budget, so it runs before
     // `--data` is opened. `size` is the one of a text run: chat rows add the
     // two ChatML tokens, so for them the floor is a little low.
-    let mut settings = Settings::asked(args);
     // The budget is only known with an adapter or a budget flag; without
     // either, `train` reports the missing GPU.
-    if let Some((adapter, budget)) = crate::plan::known_budget(&args.budget) {
-        let floor = training_floor_bytes(size, args.optimizer, args.precision);
-        check_training_floor(size.parameters(), floor, &budget, args.force)?;
-        // A zero batch or accumulation is for `train` to refuse, as before.
-        if args.batch_size != Some(0) && args.grad_accum != Some(0) {
-            settings = plan_settings(args, size, seq_len, adapter.as_ref(), &budget)?;
-        }
+    match crate::plan::known_budget(&args.budget) {
+        Some((adapter, budget)) => plan_settings(args, size, seq_len, adapter.as_ref(), &budget),
+        None => Ok(Settings::asked(args)),
     }
-    Ok(settings)
 }
 
 /// Runs `ferrotensor pretrain`: writes the tokenizer, `config.json` and a
@@ -2103,12 +2066,37 @@ mod tests {
         }
     }
 
+    /// Flags for a `--params` model with a BPE vocabulary of 8,192 tokens.
+    fn params_flags<'a>(params: &'a str, extra: &[&'a str]) -> Vec<&'a str> {
+        let mut flags = vec![
+            "--data",
+            "x",
+            "--out",
+            "o",
+            "--params",
+            params,
+            "--tokenizer",
+            "bpe",
+            "--vocab-size",
+            "8192",
+            "--context",
+            "512",
+        ];
+        flags.extend_from_slice(extra);
+        flags
+    }
+
+    fn settings_for(flags: &[&str], budget: &crate::plan::Budget) -> Result<Settings> {
+        let args = parse(flags);
+        let size = model_size(&args, DataMode::Text).expect("shape");
+        plan_settings(&args, &size, 512, None, budget)
+    }
+
     /// The 2b shape at vocabulary 8192 has 1,991,538,688 parameters: 31,864,619,008
     /// bytes, 30,388.5 MiB, against a budget of 24,000.
     #[test]
-    fn a_floor_over_the_budget_is_refused_with_the_need_the_budget_and_its_source() {
-        let floor = 1_991_538_688u64 * 16;
-        let error = check_training_floor(1_991_538_688, floor, &user_budget(24_000), false)
+    fn a_floor_over_the_budget_is_refused_with_the_need_the_budget_its_source_and_a_shape() {
+        let error = settings_for(&params_flags("2b", &[]), &user_budget(24_000))
             .expect_err("30,389 MiB does not fit 24,000 MiB")
             .to_string();
         for part in [
@@ -2116,6 +2104,7 @@ mod tests {
             "30,389 MiB",
             "24,000 MiB",
             "set with --memory-mib",
+            "the largest shape that fits is --params 1b",
             "--force",
         ] {
             assert!(error.contains(part), "{part:?} missing from: {error}");
@@ -2123,13 +2112,35 @@ mod tests {
     }
 
     #[test]
-    fn a_floor_at_or_under_the_budget_passes_and_force_passes_a_refusal() {
-        let floor = 995_865_408u64 * 16;
-        assert!(check_training_floor(995_865_408, floor, &user_budget(24_000), false).is_ok());
-        // Exactly the budget in bytes still fits; one byte more does not.
-        assert!(check_training_floor(1, 1024 * 1024 * 100, &user_budget(100), false).is_ok());
-        assert!(check_training_floor(1, 1024 * 1024 * 100 + 1, &user_budget(100), false).is_err());
-        assert!(check_training_floor(1, 1024 * 1024 * 100 + 1, &user_budget(100), true).is_ok());
+    fn a_floor_over_the_budget_and_a_zero_batch_still_refuse_the_floor_first() {
+        let error = settings_for(
+            &params_flags("2b", &["--batch-size", "0"]),
+            &user_budget(24_000),
+        )
+        .expect_err("the floor does not fit")
+        .to_string();
+        assert!(error.contains("30,389 MiB"), "{error}");
+    }
+
+    #[test]
+    fn a_floor_under_the_budget_passes_and_force_passes_a_refusal() {
+        let fits = settings_for(&params_flags("1b", &[]), &user_budget(24_000)).expect("fits");
+        // No adapter here, so the wider margin of an unmeasured backend: the
+        // run fits with checkpointing and the whole batch.
+        assert_eq!(
+            (fits.batch_size, fits.grad_accum, fits.checkpoint_blocks),
+            (8, 1, true)
+        );
+        let forced = settings_for(&params_flags("2b", &["--force"]), &user_budget(24_000))
+            .expect("--force goes on");
+        assert_eq!(
+            (
+                forced.batch_size,
+                forced.grad_accum,
+                forced.checkpoint_blocks
+            ),
+            (1, 8, true)
+        );
     }
 
     fn budget_of(mib: u64, source: crate::plan::BudgetSource) -> crate::plan::Budget {
@@ -2145,11 +2156,13 @@ mod tests {
     /// The 350m shape at vocabulary 8192 has 358,582,592 parameters: 5,737,321,472
     /// bytes, 5,471.5 MiB, over the assumed 4,096 MiB of a discrete GPU whose
     /// memory wgpu does not report.
+    /// The 350m shape at vocabulary 8192 has 358,582,592 parameters: 5,737,321,472
+    /// bytes, 5,471.5 MiB, over the assumed 4,096 MiB of a discrete GPU whose
+    /// memory wgpu does not report.
     #[test]
     fn an_assumed_budget_never_refuses_the_floor() {
-        let floor = 358_582_592u64 * 16;
         let budget = budget_of(4096, crate::plan::BudgetSource::Assumed);
-        assert!(check_training_floor(358_582_592, floor, &budget, false).is_ok());
+        assert!(settings_for(&params_flags("350m", &[]), &budget).is_ok());
     }
 
     /// A guess about the memory never changes a run: the settings stay as
@@ -2213,12 +2226,11 @@ mod tests {
 
     #[test]
     fn the_same_model_over_a_known_budget_is_still_refused() {
-        let floor = 358_582_592u64 * 16;
         for source in [
             crate::plan::BudgetSource::Measured,
             crate::plan::BudgetSource::User,
         ] {
-            let error = check_training_floor(358_582_592, floor, &budget_of(4096, source), false)
+            let error = settings_for(&params_flags("350m", &[]), &budget_of(4096, source))
                 .expect_err("5,472 MiB does not fit a known 4,096 MiB")
                 .to_string();
             assert!(error.contains("5,472 MiB"), "{error}");
