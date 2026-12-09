@@ -25,6 +25,7 @@ use std::fs::{self, File};
 use std::io::{BufWriter, Write as _};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::Instant;
 
 /// Subdirectory of `--out` that holds the random initial model training
 /// starts from, so `--out` holds `model.safetensors` only once trained
@@ -626,6 +627,7 @@ fn tokenize_rows(args: &PretrainArgs, size: &LlamaSize) -> Result<()> {
     if !args.resume {
         let learn = args.tokenizer == TokenizerKind::Bpe;
         let mut corpus = BpeCorpus::default();
+        let started = Instant::now();
         let rows = for_each_chat_row(&args.data, json_array, |row| {
             if learn {
                 count_row_words(&mut corpus, &row)?;
@@ -639,8 +641,18 @@ fn tokenize_rows(args: &PretrainArgs, size: &LlamaSize) -> Result<()> {
                 args.data.display()
             )));
         }
+        eprintln!(
+            "read:   {rows} rows checked{} in {:.1}s",
+            if learn {
+                " and their words counted"
+            } else {
+                ""
+            },
+            started.elapsed().as_secs_f64()
+        );
         let base = if learn {
             let merged = size.vocab - CHATML_TOKEN_COUNT;
+            let started = Instant::now();
             let learned = corpus.train(merged).map_err(|e| {
                 unmet(format!(
                     "--vocab-size {}, of which the last {CHATML_TOKEN_COUNT} are the ChatML tokens: {e}",
@@ -648,7 +660,8 @@ fn tokenize_rows(args: &PretrainArgs, size: &LlamaSize) -> Result<()> {
                 ))
             })?;
             eprintln!(
-                "bpe:    {merged} tokens learned from the text of {rows} rows, plus the 2 ChatML tokens"
+                "bpe:    {merged} tokens learned from the text of {rows} rows, plus the 2 ChatML tokens, in {:.1}s",
+                started.elapsed().as_secs_f64()
             );
             learned
         } else {
@@ -674,6 +687,7 @@ fn tokenize_rows(args: &PretrainArgs, size: &LlamaSize) -> Result<()> {
     let mut mask_file = BufWriter::new(File::create(&mask_path)?);
     let (mut tokens, mut mask) = (Vec::new(), Vec::new());
     let (mut total, mut supervised) = (0usize, 0usize);
+    let started = Instant::now();
     let write_error = |e: std::io::Error| e.to_string();
     let rows = for_each_chat_row(&args.data, json_array, |row| {
         tokens.clear();
@@ -700,10 +714,11 @@ fn tokenize_rows(args: &PretrainArgs, size: &LlamaSize) -> Result<()> {
         LossOn::All => "all",
     };
     eprintln!(
-        "tokens: {total} from {rows} rows of {} -> {}; loss on {supervised} tokens ({loss_name}), mask {}",
+        "tokens: {total} from {rows} rows of {} -> {}; loss on {supervised} tokens ({loss_name}), mask {}, in {:.1}s",
         args.data.display(),
         tokens_path.display(),
         mask_path.display(),
+        started.elapsed().as_secs_f64(),
     );
     Ok(())
 }
