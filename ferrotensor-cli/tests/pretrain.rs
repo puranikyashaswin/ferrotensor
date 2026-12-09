@@ -755,6 +755,29 @@ fn unusable_chat_rows_and_loss_on_with_text_exit_with_2() {
     let mut bytes = b"{\"prompt\": \"a\", \"response\": \"b\"}\n".to_vec();
     bytes.extend_from_slice(b"{\"prompt\": \"caf\xe9\", \"response\": \"b\"}\n");
     std::fs::write(&not_utf8, bytes).expect("write rows");
+    // A broken first record never turns the file into text.
+    let broken_first = dir.path().join("broken.jsonl");
+    std::fs::write(
+        &broken_first,
+        "{\"prompt\": \"a\", \"respo\n{\"prompt\": \"a\", \"response\": \"b\"}\n",
+    )
+    .expect("write rows");
+    let latin_first = dir.path().join("latin_first.jsonl");
+    let mut bytes = b"{\"prompt\": \"caf\xe9\", \"response\": \"b\"}\n".to_vec();
+    bytes.extend_from_slice(b"{\"prompt\": \"a\", \"response\": \"b\"}\n");
+    std::fs::write(&latin_first, bytes).expect("write rows");
+    let trailing_comma = dir.path().join("trailing.json");
+    std::fs::write(
+        &trailing_comma,
+        "[{\"prompt\": \"a\", \"response\": \"b\"},]",
+    )
+    .expect("write rows");
+    let blank_lines = dir.path().join("blank.jsonl");
+    std::fs::write(&blank_lines, "\n \n\n").expect("write rows");
+    let empty_array = dir.path().join("empty.json");
+    std::fs::write(&empty_array, "[]").expect("write rows");
+    let not_json = dir.path().join("not_json.json");
+    std::fs::write(&not_json, "hello there").expect("write rows");
     let rows = dir.path().join("rows.jsonl");
     std::fs::write(&rows, chat_rows(2)).expect("write rows");
     let text_corpus = dir.path().join("corpus.txt");
@@ -771,6 +794,20 @@ fn unusable_chat_rows_and_loss_on_with_text_exit_with_2() {
             &[][..],
             "bad.jsonl: line 2: expected {\"prompt\": ..., \"response\": ...}",
         ),
+        (
+            &broken_first,
+            &[][..],
+            "broken.jsonl: line 1: expected {\"prompt\": ..., \"response\": ...}",
+        ),
+        (
+            &latin_first,
+            &[][..],
+            "latin_first.jsonl: line 1: cannot read it: stream did not contain valid UTF-8",
+        ),
+        (&trailing_comma, &[][..], "trailing.json: trailing comma"),
+        (&blank_lines, &[][..], "blank.jsonl: holds no usable examples"),
+        (&empty_array, &[][..], "empty.json: holds no usable examples"),
+        (&not_json, &[][..], "not_json.json: expected value"),
         (&not_array, &[][..], "bad.json: expected a JSON array of"),
         (
             &two_users,
@@ -987,10 +1024,12 @@ fn loss_on_all_puts_the_loss_on_every_token_and_text_writes_no_mask() {
 #[test]
 #[ignore = "needs a GPU"]
 fn json_files_that_are_not_rows_train_as_text() {
+    // Nine tokens are a short corpus: windows of 4 tokens, one at a time.
+    const SHORT: [&str; 6] = ["--max-steps", "2", "--seq-len", "4", "--batch-size", "1"];
     let dir = common::TempDir::new("pretrain-json-text");
     let strings = dir.path().join("strings.json");
     std::fs::write(&strings, "[\"hello\"]").expect("write");
-    let run = pretrain(&strings, &dir.path().join("a"), &["--max-steps", "2"]);
+    let run = pretrain(&strings, &dir.path().join("a"), &SHORT);
     assert!(run.status.success(), "{}", text(&run.stderr));
     let tokens = std::fs::read(dir.path().join("a").join("tokens.bin")).expect("tokens");
     let ids: Vec<u32> = tokens
@@ -1009,7 +1048,7 @@ fn json_files_that_are_not_rows_train_as_text() {
 
     let other = dir.path().join("notes.jsonl");
     std::fs::write(&other, "{\"text\": \"hi\"}\n").expect("write");
-    let run = pretrain(&other, &dir.path().join("b"), &["--max-steps", "2"]);
+    let run = pretrain(&other, &dir.path().join("b"), &SHORT);
     assert!(run.status.success(), "{}", text(&run.stderr));
     let stderr = text(&run.stderr);
     assert_eq!(

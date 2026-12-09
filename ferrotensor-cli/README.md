@@ -1105,7 +1105,11 @@ cargo run -p ferrotensor-cli --release -- chat \
   `messages`. Every other file, whatever its extension, is read as text, as
   before: a `.json` file with `["hello"]` trains on those nine bytes. When the
   first record is an object with neither key, one note on stderr says that
-  the file is read as plain text.
+  the file is read as plain text. A first record that starts with `{` goes to
+  the row reader, so a broken first line exits with 2 and names the line. A
+  `.json` file that does not parse (a trailing comma, say) exits with 2 and
+  the parser's message, and a `.json` or `.jsonl` file with no record (blank
+  lines, `[]`) exits with 2 with "holds no usable examples".
 - One UTF-8 byte order mark at the start of the file, which editors on Windows
   write, is skipped, for rows and for text alike.
 - `--resume` reuses the saved `tokenizer.json` and encodes the rows again
