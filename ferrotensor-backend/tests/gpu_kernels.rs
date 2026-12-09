@@ -2938,7 +2938,7 @@ fn adamw_update_range_refuses_an_end_past_u32() {
     let err = g
         .engine
         .adamw_update_range(&g.ctx, &tw, &grad, &tm, &tv, &p, 0..end)
-        .expect_err("the end does not fit a u32");
+        .unwrap_err();
     assert_eq!(
         err,
         "the end of the element range, 4294967296, does not fit the 32-bit index of the AdamW kernel"
@@ -2948,7 +2948,7 @@ fn adamw_update_range_refuses_an_end_past_u32() {
     // A range inside the buffer still updates only its own elements.
     g.engine
         .adamw_update_range(&g.ctx, &tw, &grad, &tm, &tv, &p, 2..5)
-        .expect("a range that fits");
+        .unwrap();
     let after = read(&tw);
     assert_eq!(&after[..2], &w[..2]);
     assert_eq!(&after[5..], &w[5..]);
