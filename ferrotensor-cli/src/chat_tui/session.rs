@@ -4,6 +4,7 @@
 
 use super::state::{Event, ReplyStats, Who};
 use crate::chat::{fit_conversation, ChatArgs};
+use crate::plan::{self, Budget, BudgetArgs, BudgetSource, ModelShape};
 use crate::{
     build_model, fuse_for_decode, generate_tokens, load_base_with, DecodeCache, GenerateSummary,
     Loaded, Prompt, Result,
@@ -85,10 +86,9 @@ impl Lane {
         mut notice: impl FnMut(String),
         mut emit: impl FnMut(&str),
     ) -> Result<ReplyStats> {
-        let max_new = reply_budget(
-            self.base.config.max_position_embeddings,
-            args.sampling.max_new_tokens,
-        );
+        let max_new = args
+            .sampling
+            .chat_max_new(self.base.config.max_position_embeddings);
         let (ids, dropped) = fit_conversation(&self.base, system, &mut self.turns, max_new)?;
         if dropped && !self.said_dropped {
             self.said_dropped = true;
@@ -145,15 +145,38 @@ impl Lane {
     }
 }
 
-/// The most new tokens one reply may have. A model with a small context (a
-/// model trained from scratch can have 128 positions) could not hold even a
-/// short question next to the default reply length, so a reply gets at most
-/// half of the positions. A model without a known limit keeps the request.
-fn reply_budget(limit: Option<usize>, requested: usize) -> usize {
-    match limit {
-        Some(limit) => requested.min((limit / 2).max(1)),
-        None => requested,
+/// Why a second copy of the model cannot be loaded for `/compare`, or `None`
+/// when it fits `budget` or the budget is only a guess. The planner's estimate
+/// of the weights (f16) is counted twice and the safety margin of `plan` is
+/// kept; the KV caches are small next to the weights and are left out.
+fn compare_refusal(shape: &ModelShape, budget: &Budget) -> Option<String> {
+    if budget.source == BudgetSource::Assumed {
+        return None;
     }
+    let need = 2 * shape.f16_weights_mib();
+    let usable = plan::usable_mib(budget.mib);
+    (need > usable).then(|| {
+        format!(
+            "/compare needs a second copy of the model: about {need} MiB of weights for two copies, and {usable} MiB of the {} MiB of GPU memory are usable",
+            budget.mib
+        )
+    })
+}
+
+/// The GPU memory budget the way `ferrotensor plan` reads it.
+fn gpu_budget() -> Budget {
+    let adapter = ferrotensor_backend::adapters::list_adapters()
+        .into_iter()
+        .find(|a| a.selected);
+    plan::budget(
+        &BudgetArgs {
+            memory_mib: None,
+            vram_mib: None,
+        },
+        adapter.as_ref(),
+        plan::total_ram_mib(),
+        plan::nvidia_smi_total_mib,
+    )
 }
 
 /// Loads the base model of `args` once more, without its adapter, for
@@ -268,6 +291,12 @@ pub(super) async fn serve(
             }
             Job::Compare(on) => {
                 if on && base_lane.is_none() {
+                    let shape = ModelShape::from_config(String::new(), &primary.base.config);
+                    if let Some(line) = compare_refusal(&shape, &gpu_budget()) {
+                        send(&events, &cancel, Event::Error(line));
+                        send(&events, &cancel, Event::TurnEnd);
+                        continue;
+                    }
                     let note = "loading the base model next to the adapter".to_string();
                     send(&events, &cancel, Event::Notice(note));
                     match load_plain_lane(args).await {
@@ -292,19 +321,52 @@ pub(super) async fn serve(
 }
 
 #[cfg(test)]
+#[allow(clippy::expect_used)]
 mod tests {
-    use super::reply_budget;
+    use super::*;
 
-    #[test]
-    fn a_small_context_caps_the_reply_at_half_of_the_positions() {
-        assert_eq!(reply_budget(Some(128), 256), 64);
-        assert_eq!(reply_budget(Some(128), 32), 32);
-        assert_eq!(reply_budget(Some(1), 256), 1);
+    fn shape() -> ModelShape {
+        // SmolLM2-135M: 30 layers, hidden 576, 134.5 million parameters.
+        let [small, _, _] = ModelShape::documented();
+        small
+    }
+
+    fn budget(mib: u64, source: BudgetSource) -> Budget {
+        Budget {
+            mib,
+            source,
+            reason: String::new(),
+        }
     }
 
     #[test]
-    fn a_large_or_unknown_context_keeps_the_requested_length() {
-        assert_eq!(reply_budget(Some(8192), 256), 256);
-        assert_eq!(reply_budget(None, 256), 256);
+    fn a_small_budget_refuses_the_second_copy_in_one_line() {
+        let shape = shape();
+        let need = 2 * shape.f16_weights_mib();
+        let line = compare_refusal(&shape, &budget(need / 2, BudgetSource::User))
+            .expect("two copies cannot fit half of their size");
+        assert!(line.starts_with("/compare needs a second copy"), "{line}");
+        assert!(!line.contains('\n'), "{line}");
+        assert!(line.contains(&format!("{need} MiB")), "{line}");
+    }
+
+    #[test]
+    fn a_budget_that_holds_two_copies_and_the_margin_allows_it() {
+        let shape = shape();
+        let need = 2 * shape.f16_weights_mib();
+        let enough = (need as f64 / 0.85).ceil() as u64 + 1;
+        assert_eq!(
+            compare_refusal(&shape, &budget(enough, BudgetSource::Measured)),
+            None
+        );
+        assert!(compare_refusal(&shape, &budget(need, BudgetSource::Measured)).is_some());
+    }
+
+    #[test]
+    fn a_guessed_budget_never_refuses() {
+        assert_eq!(
+            compare_refusal(&shape(), &budget(1, BudgetSource::Assumed)),
+            None
+        );
     }
 }

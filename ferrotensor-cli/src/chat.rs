@@ -81,7 +81,9 @@ pub async fn run(args: ChatArgs) -> Result<()> {
     ) {
         return chat_tui::run(&args, base, model).await;
     }
-    let max_new = args.sampling.max_new_tokens;
+    let max_new = args
+        .sampling
+        .chat_max_new(base.config.max_position_embeddings);
     let system = args.system.as_deref();
     let interactive = std::io::stdin().is_terminal();
     if interactive {
@@ -243,6 +245,41 @@ mod tests {
     use clap::Parser;
 
     #[test]
+    fn the_default_reply_length_is_128_or_half_of_the_positions() {
+        use crate::default_chat_max_new;
+        assert_eq!(default_chat_max_new(Some(128)), 64);
+        assert_eq!(default_chat_max_new(Some(200)), 100);
+        assert_eq!(default_chat_max_new(Some(256)), 128);
+        assert_eq!(default_chat_max_new(Some(8192)), 128);
+        assert_eq!(default_chat_max_new(Some(1)), 1);
+        assert_eq!(default_chat_max_new(None), 128);
+    }
+
+    #[test]
+    fn a_given_reply_length_is_used_as_it_is_and_the_default_is_not() -> Result<()> {
+        let chat = |flags: &[&str]| -> Result<usize> {
+            let args = ["ferrotensor", "chat", "--model", "m"].into_iter();
+            let cli = Cli::try_parse_from(args.chain(flags.iter().copied()))?;
+            match cli.command {
+                Command::Chat(c) => Ok(c.sampling.chat_max_new(Some(128))),
+                _ => Err("chat parsed as another command".into()),
+            }
+        };
+        assert_eq!(chat(&[])?, 64);
+        assert_eq!(chat(&["--max-new-tokens", "128"])?, 128);
+        assert_eq!(chat(&["--max-new-tokens", "9"])?, 9);
+        // A 128-position model: the default leaves room for 20 tokens of
+        // conversation and more, a given 128 leaves none.
+        let budget = |max_new: usize| 128_usize.saturating_sub(max_new);
+        assert_eq!(exchanges_to_drop(10, &[20], budget(chat(&[])?)), Some(0));
+        assert_eq!(
+            exchanges_to_drop(10, &[20], budget(chat(&["--max-new-tokens", "128"])?)),
+            None
+        );
+        Ok(())
+    }
+
+    #[test]
     fn keeps_every_exchange_that_fits() {
         assert_eq!(exchanges_to_drop(10, &[30, 30, 20], 100), Some(0));
         assert_eq!(exchanges_to_drop(10, &[30, 30, 20], 90), Some(0));
@@ -286,9 +323,12 @@ mod tests {
             "--seed",
             "3",
         ];
-        let defaults = (128, 0.7, 50, 0.9, None);
+        let defaults = (None, 0.7, 50, 0.9, None);
         for command in ["generate", "chat"] {
-            for (flags, want) in [(&set[..], (9, 0.5, 7, 0.8, Some(3))), (&[][..], defaults)] {
+            for (flags, want) in [
+                (&set[..], (Some(9), 0.5, 7, 0.8, Some(3))),
+                (&[][..], defaults),
+            ] {
                 let args = ["ferrotensor", command, "--model", "m"].into_iter();
                 let cli = Cli::try_parse_from(args.chain(flags.iter().copied()))?;
                 let s = match cli.command {

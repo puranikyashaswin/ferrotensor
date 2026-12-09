@@ -1298,7 +1298,7 @@ pub async fn generate(args: GenerateArgs, input: Qwen4Input) -> Result<()> {
         return Err(unmet("the prompt encodes to no tokens"));
     }
     let limit = args.qwen4.context;
-    let max_new = args.sampling.max_new_tokens;
+    let max_new = args.sampling.max_new();
     if prompt.len() + max_new > limit {
         return Err(unmet(format!(
             "{} prompt tokens and up to {max_new} new ones pass --context {limit}: raise --context or lower --max-new-tokens",
@@ -1570,7 +1570,7 @@ pub async fn chat(args: crate::chat::ChatArgs, input: Qwen4Input) -> Result<()> 
     // tokens. Its KV cache is small: only the full-attention layers keep one
     // (2 KV heads of 256 values per position), and `build_run` prints it.
     let positions = args.qwen4.context;
-    let max_new = args.sampling.max_new_tokens;
+    let max_new = args.sampling.max_new();
     let mut sampler = args.sampling.sampler()?;
     let Run {
         ctx,
