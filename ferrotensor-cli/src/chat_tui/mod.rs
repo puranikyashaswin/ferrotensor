@@ -7,6 +7,7 @@
 //! mouse, keeps the [`state::App`] and draws it with ratatui. A reply is
 //! stopped between two tokens through a flag that both share.
 
+mod clean;
 mod session;
 mod state;
 mod theme;
