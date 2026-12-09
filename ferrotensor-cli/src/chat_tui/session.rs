@@ -58,8 +58,8 @@ impl Lane {
         self.said_dropped = false;
     }
 
-    /// Runs one reply to `text`, streaming the text to `emit`. A failed reply
-    /// leaves the conversation as it was before the message.
+    /// Runs one reply to `text`, streaming the text to `emit`.
+    // A failed reply leaves the conversation as it was before the message.
     async fn answer(
         &mut self,
         args: &ChatArgs,
@@ -145,10 +145,10 @@ impl Lane {
     }
 }
 
-/// Why a second copy of the model cannot be loaded for `/compare`, or `None`
-/// when it fits `budget` or the budget is only a guess. The planner's estimate
-/// of the weights (f16) is counted twice and the safety margin of `plan` is
-/// kept; the KV caches are small next to the weights and are left out.
+/// Why a second copy of the model cannot be loaded for `/compare`, or `None` when it fits `budget`
+/// or the budget is only a guess.
+// The planner's estimate of the weights (f16) is counted twice and the safety margin of `plan` is
+// kept; the KV caches are small next to the weights and are left out.
 fn compare_refusal(shape: &ModelShape, budget: &Budget) -> Option<String> {
     if budget.source == BudgetSource::Assumed {
         return None;
@@ -179,8 +179,8 @@ fn gpu_budget() -> Budget {
     )
 }
 
-/// Loads the base model of `args` once more, without its adapter, for
-/// `/compare`. It prints nothing: the screen owns the terminal.
+/// Loads the base model of `args` once more, without its adapter, for `/compare`.
+// It prints nothing: the screen owns the terminal.
 async fn load_plain_lane(args: &ChatArgs) -> Result<Lane> {
     let base = load_base_with(&args.model, KernelTiming::Off, true).await?;
     let mut model = build_model(&base, None, false)?;
@@ -188,15 +188,16 @@ async fn load_plain_lane(args: &ChatArgs) -> Result<Lane> {
     Ok(Lane::new(base, model, args.sampling.sampler()?))
 }
 
-/// Sends `event` to the screen. When the screen has gone, the reply that
-/// runs is stopped.
+/// Sends `event` to the screen.
+// When the screen has gone, the reply that runs is stopped.
 fn send(events: &Sender<Event>, cancel: &AtomicBool, event: Event) {
     if events.send(event).is_err() {
         cancel.store(true, Ordering::Relaxed);
     }
 }
 
-/// One reply of `lane`, shown as `who`. Returns whether it went well.
+/// One reply of `lane`, shown as `who`.
+// Returns whether it went well.
 async fn reply(
     lane: &mut Lane,
     who: Who,

@@ -164,13 +164,13 @@ pub async fn run(args: ChatArgs) -> Result<()> {
     Ok(())
 }
 
-/// The token ids of `turns`, which ends with the new user message. When they
-/// and `max_new` reply tokens do not fit the model's context, the oldest
-/// exchanges are dropped from `turns` first; the flag tells whether any were.
+/// The token ids of `turns`, which ends with the new user message.
 ///
 /// # Errors
 /// `Unmet` when the new message does not fit alone, and the
 /// tokenizer's errors.
+// When they and `max_new` reply tokens do not fit the model's context, the oldest exchanges are
+// dropped from `turns` first; the flag tells whether any were.
 pub(crate) fn fit_conversation(
     base: &Loaded,
     system: Option<&str>,

@@ -351,11 +351,10 @@ impl Coop {
     }
 
     /// As [`planned`](Self::planned) for a weight gradient (`LoaderKind::TransposedA`).
-    /// The measured rows and the step rule are keyed on the `k` and `n` of a
-    /// weight, and here `k` is the token count and the weight is `m x n`, so
-    /// the same key stands for another product (the 8192 x 2048 rows of the
-    /// 1.7B down projection matched a 768 x 8192 x 2048 gradient and ran it
-    /// at a third of the speed). The rule for any product plans it instead.
+    // The measured rows and the step rule are keyed on the `k` and `n` of a weight, and here `k` is
+    // the token count and the weight is `m x n`, so the same key stands for another product (the
+    // 8192 x 2048 rows of the 1.7B down projection matched a 768 x 8192 x 2048 gradient and ran it
+    // at a third of the speed). The rule for any product plans it instead.
     fn planned_dw(
         &self,
         dims: (u32, u32, u32),
@@ -648,41 +647,34 @@ impl ComputeEngine {
         .is_some()
     }
 
-    /// Records `out = alpha * x^T @ dy + beta * out` for the weight gradient
-    /// of an f16-mixed linear layer (`x` is `[K, M]`, `dy` is `[K, N]`, both
-    /// f32): `dy` is rounded to f16 once and the product runs on the
-    /// cooperative-matrix kernel, which reads `x` as it is stored, rounds it
-    /// to f16 and flags an overflow. When the device or the shape does not
-    /// route there (no 16x16 f16 cooperative matrices, routing turned off,
-    /// no tile fits), this is [`matmul_at_into`](Self::matmul_at_into) and
-    /// nothing is rounded.
-    ///
-    /// On the cooperative route the f16 rounding of `dy` limits what the
-    /// product keeps. The rounding is to nearest even and keeps subnormals,
-    /// so the smallest magnitude kept is 2^-24 (5.96e-8); a value of at most
-    /// 2^-25 (2.98e-8) in magnitude becomes 0 and does not reach the
-    /// gradient, and a value below 2^-14 (6.1e-5) is kept with fewer than 11
-    /// significant bits (an absolute error of at most 2^-25). With the loss
-    /// scale of an f16-mixed run the `dy` of a layer is the true gradient
-    /// times that scale, so a true gradient entry is lost when its magnitude
-    /// is at most 2^-25 divided by the scale.
-    ///
-    /// A value above 65504 in `dy` (or a NaN or infinity) is not clamped: the
-    /// f16 copy holds an infinity, so every entry of `out` that reads it is not
-    /// finite, and the overflow is counted in
-    /// [`coop_f16_overflows`](Self::coop_f16_overflows), which holds whether or
-    /// not the layer's input needs a gradient.
-    ///
-    /// The f16 copy of `dy` is a temporary of `K * N * 2` bytes. It is live
-    /// only during this call and goes back to the buffer pool when the call
-    /// returns, but the pool keeps it, so the memory held by the run grows by
-    /// the size of the largest copy once (a probe with the tracker showed a
-    /// peak of exactly that size, 0 live after the call, and no further
-    /// growth over four calls). The largest copy is that of the output head,
-    /// tokens times vocabulary times 2 bytes (134 MB, 128 MiB, at 8,192
-    /// tokens and a vocabulary of 8,192); that of a block is tokens times the
-    /// wider of its projections times 2 bytes (32 MiB for a 2,048-wide
-    /// projection at 8,192 tokens).
+    /// Records `out = alpha * x^T @ dy + beta * out` for the weight gradient of an f16-mixed linear
+    /// layer (`x` is `[K, M]`, `dy` is `[K, N]`, both f32): `dy` is rounded to f16 once and the
+    /// product runs on the cooperative-matrix kernel, which reads `x` as it is stored, rounds it to
+    /// f16 and flags an overflow.
+    // When the device or the shape does not route there (no 16x16 f16 cooperative matrices, routing
+    // turned off, no tile fits), this is [`matmul_at_into`](Self::matmul_at_into) and nothing is
+    // rounded.
+    //
+    // On the cooperative route the f16 rounding of `dy` limits what the product keeps. The rounding
+    // is to nearest even and keeps subnormals, so the smallest magnitude kept is 2^-24 (5.96e-8); a
+    // value of at most 2^-25 (2.98e-8) in magnitude becomes 0 and does not reach the gradient, and
+    // a value below 2^-14 (6.1e-5) is kept with fewer than 11 significant bits (an absolute error
+    // of at most 2^-25). With the loss scale of an f16-mixed run the `dy` of a layer is the true
+    // gradient times that scale, so a true gradient entry is lost when its magnitude is at most
+    // 2^-25 divided by the scale.
+    //
+    // A value above 65504 in `dy` (or a NaN or infinity) is not clamped: the f16 copy holds an
+    // infinity, so every entry of `out` that reads it is not finite, and the overflow is counted in
+    // [`coop_f16_overflows`](Self::coop_f16_overflows), which holds whether or not the layer's
+    // input needs a gradient.
+    //
+    // The f16 copy of `dy` is a temporary of `K * N * 2` bytes. It is live only during this call
+    // and goes back to the buffer pool when the call returns, but the pool keeps it, so the memory
+    // held by the run grows by the size of the largest copy once (a probe with the tracker showed a
+    // peak of exactly that size, 0 live after the call, and no further growth over four calls). The
+    // largest copy is that of the output head, tokens times vocabulary times 2 bytes (134 MB, 128
+    // MiB, at 8,192 tokens and a vocabulary of 8,192); that of a block is tokens times the wider of
+    // its projections times 2 bytes (32 MiB for a 2,048-wide projection at 8,192 tokens).
     pub fn matmul_at_mixed_into(
         &self,
         ctx: &WgpuContext,
@@ -718,11 +710,13 @@ impl ComputeEngine {
         if k != dk || out.shape.iter().product::<usize>() != m * n {
             return None;
         }
-        let dims = (
-            u32::try_from(*m).ok()?,
-            u32::try_from(*k).ok()?,
-            u32::try_from(*n).ok()?,
-        );
+        // The kernel indexes with 32 bits: a larger dimension is not routed
+        // here, and the f32 path takes the product.
+        let (Ok(m32), Ok(k32), Ok(n32)) = (u32::try_from(*m), u32::try_from(*k), u32::try_from(*n))
+        else {
+            return None;
+        };
+        let dims = (m32, k32, n32);
         // `kv_store_f16` packs pairs of values.
         if !self.coop_routes(DType::FP16, dims) || !(k * n).is_multiple_of(2) {
             return None;

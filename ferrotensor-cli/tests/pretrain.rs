@@ -1208,9 +1208,9 @@ fn loss_on_all_puts_the_loss_on_every_token_and_text_writes_no_mask() {
     assert!(!text_run.join("loss_mask.bin").exists());
 }
 
-/// A `.json` or `.jsonl` file that is no rows file trains as text, as on
-/// develop: every byte of the file is a token. An object with other keys
-/// also prints one note; a file of strings and a rows file print none.
+/// A `.json` or `.jsonl` file that is no rows file trains as text, as on develop: every byte of the
+/// file is a token.
+// An object with other keys also prints one note; a file of strings and a rows file print none.
 #[test]
 #[ignore = "needs a GPU"]
 fn json_files_that_are_not_rows_train_as_text() {

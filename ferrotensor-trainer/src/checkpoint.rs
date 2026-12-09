@@ -228,9 +228,9 @@ pub struct KeptBest {
 const KEPT_STEP_KEY: &str = "keep_best_step";
 const KEPT_LOSS_KEY: &str = "keep_best_eval_loss";
 
-/// [`save_lora_checkpoint`] that also writes `kept` into the metadata of the
-/// file, so that the adapter says by itself which step it is. The loaders of
-/// adapters ignore these two keys.
+/// [`save_lora_checkpoint`] that also writes `kept` into the metadata of the file, so that the
+/// adapter says by itself which step it is.
+// The loaders of adapters ignore these two keys.
 pub async fn save_lora_checkpoint_kept<P: AsRef<Path>>(
     ctx: &Arc<WgpuContext>,
     path: P,
@@ -275,11 +275,11 @@ pub async fn save_lora_checkpoint_kept<P: AsRef<Path>>(
 }
 
 /// The step and held-out loss that the adapter file at `path` carries from a
-/// `--keep-best` run. `None` when the file does not exist or carries no valid
-/// pair, as an adapter of a run without `--keep-best` or of an older build.
+/// `--keep-best` run, or `None` when it does not exist or has neither key.
 ///
 /// # Errors
-/// A message when the file exists but cannot be read or is not safetensors.
+/// A message when the file cannot be read, is not safetensors, or holds a
+/// `keep_best_step` or `keep_best_eval_loss` that is not a valid number.
 pub fn read_kept_best<P: AsRef<Path>>(path: P) -> Result<Option<KeptBest>, String> {
     let path = path.as_ref();
     let data = match std::fs::read(path) {
@@ -289,16 +289,46 @@ pub fn read_kept_best<P: AsRef<Path>>(path: P) -> Result<Option<KeptBest>, Strin
     };
     let (_, header) = safetensors::tensor::SafeTensors::read_metadata(&data)
         .map_err(|e| format!("{} is not a safetensors file: {e}", path.display()))?;
-    Ok(header.metadata().as_ref().and_then(kept_from_map))
+    match header.metadata() {
+        Some(map) => kept_from_map(map).map_err(|e| format!("{}: {e}", path.display())),
+        None => Ok(None),
+    }
 }
 
-fn kept_from_map(map: &HashMap<String, String>) -> Option<KeptBest> {
-    let eval_loss: f32 = map.get(KEPT_LOSS_KEY)?.parse().ok()?;
-    Some(KeptBest {
-        step: map.get(KEPT_STEP_KEY)?.parse().ok()?,
-        eval_loss,
+// A run without `--keep-best` and an older build leave both keys out, which is
+// no pair. A key that is there with a value that does not parse is damage to
+// the file, and reading it as absent would let a resume start from a wrong
+// best step, so it is an error that names the key and the value.
+fn kept_from_map(map: &HashMap<String, String>) -> Result<Option<KeptBest>, String> {
+    let (Some(step), Some(eval_loss)) = (map.get(KEPT_STEP_KEY), map.get(KEPT_LOSS_KEY)) else {
+        // A half pair: the key that is there must still be well formed.
+        if let Some(step) = map.get(KEPT_STEP_KEY) {
+            parse_kept_step(step)?;
+        }
+        if let Some(loss) = map.get(KEPT_LOSS_KEY) {
+            parse_kept_loss(loss)?;
+        }
+        return Ok(None);
+    };
+    Ok(Some(KeptBest {
+        step: parse_kept_step(step)?,
+        eval_loss: parse_kept_loss(eval_loss)?,
+    }))
+}
+
+fn parse_kept_step(value: &str) -> Result<usize, String> {
+    value.parse().map_err(|_| {
+        format!("{KEPT_STEP_KEY} is {value:?}, which is not a step number (a whole number of 0 or more)")
     })
-    .filter(|k| k.eval_loss.is_finite())
+}
+
+fn parse_kept_loss(value: &str) -> Result<f32, String> {
+    match value.parse::<f32>() {
+        Ok(loss) if loss.is_finite() => Ok(loss),
+        _ => Err(format!(
+            "{KEPT_LOSS_KEY} is {value:?}, which is not a finite number"
+        )),
+    }
 }
 
 /// Load LoRA adapter weights from a safetensors file (F32, F16 or BF16
@@ -1018,13 +1048,49 @@ mod tests {
         );
         assert_eq!(load_lora_checkpoint(&adapter).unwrap().metadata, Some(meta));
 
-        // A half pair or a loss that is not a number is no pair.
-        map.insert(KEPT_LOSS_KEY.to_string(), "nan".to_string());
-        write_adapter_file(&adapter, map.clone());
-        assert_eq!(read_kept_best(&adapter), Ok(None));
+        // A half pair of well formed values is no pair.
         map.remove(KEPT_LOSS_KEY);
         write_adapter_file(&adapter, map);
         assert_eq!(read_kept_best(&adapter), Ok(None));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_malformed_kept_step_or_loss_is_an_error_that_names_the_key_and_the_value() {
+        let dir = std::env::temp_dir().join(format!("ferrotensor-kept-bad-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let adapter = dir.join("a.safetensors");
+        let pair = |step: &str, loss: &str| {
+            HashMap::from([
+                (KEPT_STEP_KEY.to_string(), step.to_string()),
+                (KEPT_LOSS_KEY.to_string(), loss.to_string()),
+            ])
+        };
+        let error_for = |map: HashMap<String, String>| {
+            write_adapter_file(&adapter, map);
+            read_kept_best(&adapter).unwrap_err()
+        };
+        let shown = adapter.display().to_string();
+
+        let error = error_for(pair("thirty", "2.5"));
+        assert!(error.starts_with(&shown), "{error}");
+        assert!(error.contains("keep_best_step is \"thirty\""), "{error}");
+        let error = error_for(pair("-3", "2.5"));
+        assert!(error.contains("keep_best_step is \"-3\""), "{error}");
+        let error = error_for(pair("30", "abc"));
+        assert!(error.contains("keep_best_eval_loss is \"abc\""), "{error}");
+        let error = error_for(pair("30", "NaN"));
+        assert!(error.contains("keep_best_eval_loss is \"NaN\""), "{error}");
+        let error = error_for(pair("30", "inf"));
+        assert!(error.contains("keep_best_eval_loss is \"inf\""), "{error}");
+        // A malformed key is an error also when the other key is missing.
+        let error = error_for(HashMap::from([(
+            KEPT_STEP_KEY.to_string(),
+            "x".to_string(),
+        )]));
+        assert!(error.contains("keep_best_step is \"x\""), "{error}");
+        let error = error_for(HashMap::from([(KEPT_LOSS_KEY.to_string(), "".to_string())]));
+        assert!(error.contains("keep_best_eval_loss is \"\""), "{error}");
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

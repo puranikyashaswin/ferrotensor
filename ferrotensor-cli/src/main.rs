@@ -801,9 +801,8 @@ impl SamplingArgs {
         self.max_new_tokens.unwrap_or(DEFAULT_MAX_NEW_TOKENS)
     }
 
-    /// The reply length of `chat` for a model with `limit` positions. A value
-    /// the user gave is used as it is, and the caller refuses it when it does
-    /// not fit.
+    /// The reply length of `chat` for a model with `limit` positions.
+    // A value the user gave is used as it is, and the caller refuses it when it does not fit.
     fn chat_max_new(&self, limit: Option<usize>) -> usize {
         self.max_new_tokens
             .unwrap_or_else(|| default_chat_max_new(limit))

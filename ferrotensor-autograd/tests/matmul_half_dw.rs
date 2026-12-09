@@ -64,10 +64,9 @@ fn run((m, k, n): (usize, usize, usize), half: bool, seed: &[f32]) -> (Vec<f32>,
     (dx, dw)
 }
 
-/// With a dY above 65504 the input gradient (which reads dY through the
-/// overflow-checked loader) is NaN, and so is the weight gradient (the cast
-/// of dY keeps the overflow as an infinity). Either non-finite gradient is
-/// what makes the loss scaler skip the step.
+/// With a dY above 65504 the input gradient (which reads dY through the overflow-checked loader) is
+/// NaN, and so is the weight gradient (the cast of dY keeps the overflow as an infinity).
+// Either non-finite gradient is what makes the loss scaler skip the step.
 #[test]
 #[ignore = "needs a GPU; run with --ignored --test-threads=1"]
 fn half_matmul_overflow_in_dy_gives_a_non_finite_input_gradient() {
@@ -92,10 +91,10 @@ fn half_matmul_overflow_in_dy_gives_a_non_finite_input_gradient() {
     );
 }
 
-/// The case the input gradient cannot flag: the layer's input needs no
-/// gradient, so no input-gradient product reads dY. One dY entry of 70000
-/// must still raise the overflow count and make the weight gradient not
-/// finite; before, the cast clamped it to 65504 and nothing was flagged.
+/// The case the input gradient cannot flag: the layer's input needs no gradient, so no
+/// input-gradient product reads dY.
+// One dY entry of 70000 must still raise the overflow count and make the weight gradient not
+// finite; before, the cast clamped it to 65504 and nothing was flagged.
 #[test]
 #[ignore = "needs a GPU; run with --ignored --test-threads=1"]
 fn half_matmul_overflow_in_dy_is_flagged_when_the_input_needs_no_gradient() {

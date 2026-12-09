@@ -408,10 +408,10 @@ const PARAMS_HEAD_SIZE: usize = 64;
 const PARAMS_RANGE: std::ops::RangeInclusive<usize> = 1_000_000..=2_000_000_000;
 /// The widths `--params` picks from, in multiples of [`PARAMS_HEAD_SIZE`].
 const PARAMS_HIDDEN_RANGE: std::ops::RangeInclusive<usize> = 128..=2048;
-/// The width is cbrt(target / this). A block holds about 12 x hidden^2
-/// weights, so with this constant the blocks take the target at a depth of
-/// about hidden / 64 layers; the embedding and the head then pull the real
-/// depth a little lower.
+/// The width is cbrt(target / this).
+// A block holds about 12 x hidden^2 weights, so with this constant the blocks take the target at a
+// depth of about hidden / 64 layers; the embedding and the head then pull the real depth a little
+// lower.
 const PARAMS_WIDTH_DIVISOR: f64 = 0.1875;
 /// How far the count of the shape may be from the target, in percent.
 const PARAMS_TOLERANCE_PERCENT: usize = 5;
@@ -441,22 +441,20 @@ impl Shape {
     }
 }
 
-/// The shape of about `target` weights for `vocab` tokens, within
-/// [`PARAMS_TOLERANCE_PERCENT`] percent of it.
-///
-/// The count is [`LlamaSize::parameters`], which holds the embedding and the
-/// output head (2 x vocab x hidden) before any layer. The widths are the
-/// multiples of 64 from 128 to 2048, tried from the one nearest to
-/// cbrt(target / 0.1875) outwards (the smaller on a tie). At each width the
-/// MLP is 8/3 of it, rounded to a multiple of 64, and the layer count (at
-/// least 2) is the one whose count is nearest to `target`, the smaller on a
-/// tie. The first width whose count is within the tolerance wins.
+/// The shape of about `target` weights for `vocab` tokens, within [`PARAMS_TOLERANCE_PERCENT`]
+/// percent of it.
 ///
 /// # Errors
 /// When no width lands within the tolerance. That happens when the tables of
 /// `vocab` tokens alone are above the target, and also when the target sits
 /// between two layer counts of the narrowest widths. The message names the
 /// nearest count and the smallest count that can be built.
+// The count is [`LlamaSize::parameters`], which holds the embedding and the output head (2 x vocab
+// x hidden) before any layer. The widths are the multiples of 64 from 128 to 2048, tried from the
+// one nearest to cbrt(target / 0.1875) outwards (the smaller on a tie). At each width the MLP is
+// 8/3 of it, rounded to a multiple of 64, and the layer count (at least 2) is the one whose count
+// is nearest to `target`, the smaller on a tie. The first width whose count is within the tolerance
+// wins.
 fn shape_for_params(target: usize, vocab: usize) -> std::result::Result<Shape, String> {
     let unit = PARAMS_HEAD_SIZE as f64;
     let ideal = (target as f64 / PARAMS_WIDTH_DIVISOR).cbrt();
@@ -690,9 +688,8 @@ fn data_mode(path: &Path) -> std::result::Result<DataMode, DataFileError> {
 }
 
 /// The error `pretrain` exits with when `--data` at `path` failed with `error`.
-///
-/// A missing file and bad content are invalid input (exit code 2); any other
-/// read failure is a runtime failure (exit code 1).
+// A missing file and bad content are invalid input (exit code 2); any other read failure is a
+// runtime failure (exit code 1).
 fn data_failure(path: &Path, error: DataFileError) -> Box<dyn std::error::Error> {
     match error {
         DataFileError::Read {
@@ -751,13 +748,12 @@ fn vocab_size(args: &PretrainArgs, mode: DataMode) -> Result<usize> {
 /// Bytes per MiB.
 const MIB: u64 = 1024 * 1024;
 
-/// The GPU memory that the weights, the gradients and the optimizer moments
-/// of `size` take, and no activation, batch or temporary buffer: a run needs
-/// at least this much. Every value has an f32 weight and an f32 gradient (8
-/// bytes) and AdamW's two f32 moments (8 bytes); Muon keeps one moment (4
-/// bytes) for each block projection, as [`is_muon_param`] selects them.
-/// `--precision f16-mixed` adds an f16 copy (2 bytes) of each block
-/// projection and of the output head.
+/// The GPU memory that the weights, the gradients and the optimizer moments of `size` take, and no
+/// activation, batch or temporary buffer: a run needs at least this much.
+// Every value has an f32 weight and an f32 gradient (8 bytes) and AdamW's two f32 moments (8
+// bytes); Muon keeps one moment (4 bytes) for each block projection, as [`is_muon_param`] selects
+// them. `--precision f16-mixed` adds an f16 copy (2 bytes) of each block projection and of the
+// output head.
 fn training_floor_bytes(size: &LlamaSize, optimizer: OptimizerKind, precision: Precision) -> u64 {
     size.tensor_shapes()
         .iter()
@@ -780,14 +776,14 @@ fn training_floor_bytes(size: &LlamaSize, optimizer: OptimizerKind, precision: P
         .sum()
 }
 
-/// Refuses a run whose `floor_bytes` (see [`training_floor_bytes`]) are more
-/// than a known memory budget (a flag, the NVIDIA query or the share of system
-/// RAM of a GPU that shares it), unless `force` is set, which prints the
-/// shortfall and goes on. An assumed budget prints a note and goes on.
+/// Refuses a run whose `floor_bytes` (see [`training_floor_bytes`]) are more than a known memory
+/// budget (a flag, the NVIDIA query or the share of system RAM of a GPU that shares it), unless
+/// `force` is set, which prints the shortfall and goes on.
 ///
 /// # Errors
 /// An exit-code-2 error that names the needed MiB, the budget and where it
 /// came from.
+// An assumed budget prints a note and goes on.
 fn check_training_floor(
     parameters: usize,
     floor_bytes: u64,
@@ -1155,11 +1151,11 @@ fn tokenize_corpus(args: &PretrainArgs, size: &LlamaSize) -> Result<()> {
     Ok(())
 }
 
-/// Adds the words of `row` to `corpus`, as the encoder meets them: each turn
-/// is the segment `role\ntext` between ChatML tokens, and the line break after
-/// each closing token is a segment of its own. The ChatML tokens are left
-/// out, but the role words and the line breaks are counted, so that the
-/// merges make them cheap.
+/// Adds the words of `row` to `corpus`, as the encoder meets them: each turn is the segment
+/// `role\ntext` between ChatML tokens, and the line break after each closing token is a segment of
+/// its own.
+// The ChatML tokens are left out, but the role words and the line breaks are counted, so that the
+// merges make them cheap.
 fn count_row_words(corpus: &mut BpeCorpus, row: &ChatRow) -> std::result::Result<(), String> {
     let turns = row.turns();
     for (role, text) in &turns {
@@ -1168,13 +1164,12 @@ fn count_row_words(corpus: &mut BpeCorpus, row: &ChatRow) -> std::result::Result
     corpus.add_segment("\n", turns.len() as u64)
 }
 
-/// The chat-rows half of [`tokenize_corpus`]: reads the rows, writes the
-/// tokenizer with the ChatML tokens and the initial model unless resuming,
-/// and writes the rendered, packed rows to `tokens.bin` and their loss mask
-/// to `loss_mask.bin`. The file is read a line at a time, twice at most (once
-/// to check the rows and learn the BPE merges, once to render them), so
-/// a `.jsonl` file is never held in memory. A `.json` array is different: it
-/// is read whole, on both passes.
+/// The chat-rows half of [`tokenize_corpus`]: reads the rows, writes the tokenizer with the ChatML
+/// tokens and the initial model unless resuming, and writes the rendered, packed rows to
+/// `tokens.bin` and their loss mask to `loss_mask.bin`.
+// The file is read a line at a time, twice at most (once to check the rows and learn the BPE
+// merges, once to render them), so a `.jsonl` file is never held in memory. A `.json` array is
+// different: it is read whole, on both passes.
 fn tokenize_rows(args: &PretrainArgs, size: &LlamaSize) -> Result<()> {
     let json_array = args
         .data
@@ -1383,11 +1378,10 @@ mod tests {
         assert_eq!(DEFAULT_ADAM_BETA2, 0.999);
     }
 
-    /// `shape_for_params` at vocabulary 8192, with the shape and the count worked
-    /// out by hand. The count is 2 x 8192 x h (embedding and head) + h (final
-    /// norm) + layers x (4 h^2 + 3 h m + 2 h): an untied head, as `LlamaSize`
-    /// counts it. The hidden size is the multiple of 64 nearest to
-    /// cbrt(target / 0.1875) and m is 8/3 of it rounded to a multiple of 64.
+    /// `shape_for_params` at vocabulary 8192, with the shape and the count worked out by hand.
+    // The count is 2 x 8192 x h (embedding and head) + h (final norm) + layers x (4 h^2 + 3 h m + 2
+    // h): an untied head, as `LlamaSize` counts it. The hidden size is the multiple of 64 nearest
+    // to cbrt(target / 0.1875) and m is 8/3 of it rounded to a multiple of 64.
     #[test]
     fn the_shape_for_each_target_is_the_hand_computed_one() {
         // (target, layers, hidden, heads, mlp_hidden, real count)
@@ -1421,12 +1415,12 @@ mod tests {
         }
     }
 
-    /// The parameter count of a model, written out from the architecture and
-    /// not taken from `LlamaSize`: the embedding table (vocab x hidden), per
-    /// layer the four attention projections (4 h^2), the three MLP projections
-    /// (3 h m) and the two norm scales (2 h), the final norm (h), and the output
-    /// head (vocab x hidden). The head is its own matrix: the model builder
-    /// writes `lm_head.weight` and `tie_word_embeddings` is false.
+    /// The parameter count of a model, written out from the architecture and not taken from
+    /// `LlamaSize`: the embedding table (vocab x hidden), per layer the four attention projections
+    /// (4 h^2), the three MLP projections (3 h m) and the two norm scales (2 h), the final norm
+    /// (h), and the output head (vocab x hidden).
+    // The head is its own matrix: the model builder writes `lm_head.weight` and
+    // `tie_word_embeddings` is false.
     fn architecture_count(shape: Shape, vocab: usize) -> usize {
         let (h, m, layers) = (shape.hidden, shape.mlp_hidden, shape.layers);
         let embedding = vocab * h;
@@ -1545,10 +1539,10 @@ mod tests {
         }
     }
 
-    /// The reviewer's first case. At vocabulary 32,000 the embedding and the
-    /// head alone are 8,192,000 weights at the narrowest width, so one million
-    /// cannot be reached: the smallest model has 8,569,472 (2 layers, hidden
-    /// 128, MLP 320: 2 x 32,000 x 128 + 128 + 2 x 188,672).
+    /// The reviewer's first case.
+    // At vocabulary 32,000 the embedding and the head alone are 8,192,000 weights at the narrowest
+    // width, so one million cannot be reached: the smallest model has 8,569,472 (2 layers, hidden
+    // 128, MLP 320: 2 x 32,000 x 128 + 128 + 2 x 188,672).
     #[test]
     fn a_target_below_the_embedding_is_refused_with_the_smallest_count() {
         let message =
@@ -1937,9 +1931,9 @@ mod tests {
         bytes.div_ceil(1024 * 1024)
     }
 
-    /// Four f32 copies of every weight: the weight, its gradient and the two
-    /// AdamW moments, 16 bytes each. 995,865,408 x 16 = 15,933,846,528 bytes,
-    /// which is 15,195.7 MiB and rounds up to 15,196 MiB.
+    /// Four f32 copies of every weight: the weight, its gradient and the two AdamW moments, 16
+    /// bytes each.
+    // 995,865,408 x 16 = 15,933,846,528 bytes, which is 15,195.7 MiB and rounds up to 15,196 MiB.
     #[test]
     fn the_floor_of_the_1b_shape_is_four_f32_copies() {
         let bytes = training_floor_bytes(&one_billion(), OptimizerKind::Adamw, Precision::F32);

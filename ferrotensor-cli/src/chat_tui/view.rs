@@ -77,6 +77,14 @@ fn cell_width(c: char) -> usize {
     }
 }
 
+/// A count of cells or rows as a terminal coordinate.
+fn to_u16(count: usize) -> u16 {
+    // A count past `u16::MAX` cannot be a coordinate on any terminal. It
+    // saturates, and every caller then clamps it to the area it draws in, so
+    // an oversized value ends at the edge and never wraps to a small one.
+    u16::try_from(count).unwrap_or(u16::MAX)
+}
+
 /// Width of a string in terminal cells.
 fn text_width(text: &str) -> usize {
     text.chars().map(cell_width).sum()
@@ -124,7 +132,7 @@ fn hard_wrap(text: &str, width: usize) -> Vec<String> {
 }
 
 /// Splits one line of text at spaces into pieces of at most `width` cells.
-/// A word longer than a line is cut. Leading spaces stay.
+// A word longer than a line is cut. Leading spaces stay.
 fn word_wrap(text: &str, width: usize) -> Vec<String> {
     let width = width.max(1);
     let mut lines = Vec::new();
@@ -270,10 +278,11 @@ fn draw_header(frame: &mut Frame<'_>, area: Rect, header: &Header, theme: &Theme
 /// The input box height for this many rows of text.
 fn prompt_height(text_rows: usize, screen_height: u16) -> u16 {
     let most = (usize::from(screen_height) / 3).max(6);
-    u16::try_from((text_rows + 3).clamp(4, most.max(4))).unwrap_or(4)
+    to_u16((text_rows + 3).clamp(4, most.max(4)))
 }
 
-/// The start screen. Returns the input box, for the command list.
+/// The start screen.
+// Returns the input box, for the command list.
 fn draw_start(frame: &mut Frame<'_>, area: Rect, app: &mut App, theme: &Theme) -> Rect {
     app.page = 1;
     let width = area.width.min(START_WIDTH);
@@ -355,7 +364,8 @@ fn mark(theme: &Theme, small: bool) -> Vec<Line<'static>> {
         .collect()
 }
 
-/// The running chat. Returns the input box, for the command list.
+/// The running chat.
+// Returns the input box, for the command list.
 fn draw_session(frame: &mut Frame<'_>, area: Rect, app: &mut App, theme: &Theme) -> Rect {
     let text_width = usize::from(area.width).saturating_sub(INDENT + 2);
     let (rows, cursor) = input_layout(&app.input(), app.cursor(), text_width);
@@ -640,17 +650,15 @@ fn draw_prompt(
     meta.extend(prompt_meta(app, theme, width.saturating_sub(INDENT + 2)));
     lines.push(padded(meta, width, theme.prompt()));
     frame.render_widget(Paragraph::new(lines).style(theme.prompt()), area);
-    let x = u16::try_from(INDENT + cursor.1)
-        .unwrap_or(0)
-        .min(area.width.saturating_sub(1));
-    let y = u16::try_from(1 + cursor.0.saturating_sub(first)).unwrap_or(1);
+    let x = to_u16(INDENT + cursor.1).min(area.width.saturating_sub(1));
+    let y = to_u16(1 + cursor.0.saturating_sub(first));
     if y < area.height {
         frame.set_cursor_position((area.x + x, area.y + y));
     }
 }
 
-/// The numbers under the input: model, adapter, context use, speed. When the
-/// row is too narrow the adapter goes first, then the model, then the speed.
+/// The numbers under the input: model, adapter, context use, speed.
+// When the row is too narrow the adapter goes first, then the model, then the speed.
 fn prompt_meta(app: &App, theme: &Theme, width: usize) -> Vec<Span<'static>> {
     let mut parts: Vec<(String, Style)> = Vec::new();
     let muted = theme.muted_prompt();
@@ -739,10 +747,7 @@ fn draw_popup(frame: &mut Frame<'_>, screen: Rect, prompt: Rect, app: &App, them
         return;
     }
     let room = prompt.y.saturating_sub(screen.y);
-    let height = u16::try_from(commands.len())
-        .unwrap_or(u16::MAX)
-        .min(room)
-        .min(8);
+    let height = to_u16(commands.len()).min(room).min(8);
     if height == 0 {
         return;
     }
@@ -854,7 +859,7 @@ fn draw_palette(frame: &mut Frame<'_>, screen: Rect, app: &App, theme: &Theme) {
     }
     frame.render_widget(Clear, rect);
     frame.render_widget(Paragraph::new(lines).style(theme.panel()), rect);
-    let typed = u16::try_from(text_width(&palette.query)).unwrap_or(0);
+    let typed = to_u16(text_width(&palette.query));
     frame.set_cursor_position((rect.x + 2 + typed.min(width.saturating_sub(3)), rect.y + 2));
 }
 

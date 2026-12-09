@@ -53,9 +53,9 @@ impl Tracker {
         }
     }
 
-    /// Records the held-out `loss` measured after `step` and returns whether
-    /// it is a new best: strictly lower than every earlier one. A loss that
-    /// is not finite is never the best.
+    /// Records the held-out `loss` measured after `step` and returns whether it is a new best:
+    /// strictly lower than every earlier one.
+    // A loss that is not finite is never the best.
     pub(crate) fn observe(&mut self, step: usize, loss: f32) -> bool {
         let improved = loss.is_finite() && self.best.is_none_or(|(_, best)| loss < best);
         if improved {
@@ -87,18 +87,15 @@ impl Tracker {
     }
 }
 
-/// The tracker for a run that resumes from the checkpoint whose state file is
-/// `resume_state`, and the one stderr line that says what it starts from.
-///
-/// `saved` is the record in that state file. `kept` is the step and held-out
-/// loss that the adapter file at `adapter` carries in its own metadata. The
-/// adapter file is the truth: the adapter and the state files are written one
-/// after the other, so a crash can leave a record that is older than the
-/// adapter, or none. When `kept` and the record name the same best step, the
-/// record also gives the evaluations since then; when they differ, the
-/// adapter wins and that count starts at zero. An adapter that carries no
-/// values (a run without `--keep-best`, or an older build) starts the best
-/// empty.
+/// The tracker for a run that resumes from the checkpoint whose state file is `resume_state`, and
+/// the one stderr line that says what it starts from.
+// `saved` is the record in that state file. `kept` is the step and held-out loss that the adapter
+// file at `adapter` carries in its own metadata. The adapter file is the truth: the adapter and the
+// state files are written one after the other, so a crash can leave a record that is older than the
+// adapter, or none. When `kept` and the record name the same best step, the record also gives the
+// evaluations since then; when they differ, the adapter wins and that count starts at zero. An
+// adapter that carries no values (a run without `--keep-best`, or an older build) starts the best
+// empty.
 pub(crate) fn tracker_after_resume(
     patience: Option<usize>,
     resume_state: &Path,
@@ -215,9 +212,9 @@ pub(crate) fn validate(
     Ok(())
 }
 
-/// The second checkpoint of a `--keep-best` run, for `--save-every` and
-/// Ctrl-C: `lora_adapters.safetensors` becomes `lora_adapters.last.safetensors`.
-/// The adapter path itself always holds the best step.
+/// The second checkpoint of a `--keep-best` run, for `--save-every` and Ctrl-C:
+/// `lora_adapters.safetensors` becomes `lora_adapters.last.safetensors`.
+// The adapter path itself always holds the best step.
 pub(crate) fn last_path_for(adapter: &Path) -> PathBuf {
     let stem = adapter
         .file_stem()

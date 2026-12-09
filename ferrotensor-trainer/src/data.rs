@@ -105,22 +105,21 @@ impl TrainingExample {
     }
 }
 
-/// Fixed-length next-token windows over one shared token stream. Window `i`
-/// starts at token `i * stride` (or at `starts[i]` when only some windows
-/// are kept); its inputs are the first `window - 1` tokens and its targets
-/// the last `window - 1`, so a window costs no memory of its own and a clone
-/// shares the stream and the mask.
-///
-/// `built` holds the full example list that [`TextDataset::examples`] returns.
-/// It stays empty until that method is called, and a clone shares it.
+/// Fixed-length next-token windows over one shared token stream.
+// Window `i` starts at token `i * stride` (or at `starts[i]` when only some windows are kept); its
+// inputs are the first `window - 1` tokens and its targets the last `window - 1`, so a window costs
+// no memory of its own and a clone shares the stream and the mask.
+//
+// `built` holds the full example list that [`TextDataset::examples`] returns. It stays empty until
+// that method is called, and a clone shares it.
 #[derive(Clone)]
 struct PackedWindows {
     tokens: Arc<Vec<u32>>,
-    /// One byte per token of `tokens`: nonzero puts the loss on the
-    /// prediction of that token. `None`: the loss is on every target.
+    /// One byte per token of `tokens`: nonzero puts the loss on the prediction of that token.
+    // `None`: the loss is on every target.
     mask: Option<Arc<Vec<u8>>>,
-    /// The first token of each window, when the windows kept are not all of
-    /// them. `None`: window `i` starts at `i * stride`.
+    /// The first token of each window, when the windows kept are not all of them.
+    // `None`: window `i` starts at `i * stride`.
     starts: Option<Arc<Vec<usize>>>,
     window: usize,
     stride: usize,
@@ -315,9 +314,9 @@ impl TextDataset {
         Ok(Self::from_sequences(sequences))
     }
 
-    /// Create from a flat binary file of little-endian u32 token ids. The
-    /// file is read straight into the token buffer, so the peak is four
-    /// bytes per token; trailing bytes short of a whole token are ignored.
+    /// Create from a flat binary file of little-endian u32 token ids.
+    // The file is read straight into the token buffer, so the peak is four bytes per token;
+    // trailing bytes short of a whole token are ignored.
     pub fn from_token_bin<P: AsRef<Path>>(
         path: P,
         sequence_length: usize,
@@ -328,9 +327,8 @@ impl TextDataset {
         ))
     }
 
-    /// The token ids of a flat binary file of little-endian u32. The file is
-    /// read straight into the token buffer, so the peak is four bytes per
-    /// token.
+    /// The token ids of a flat binary file of little-endian u32.
+    // The file is read straight into the token buffer, so the peak is four bytes per token.
     pub fn read_token_bin<P: AsRef<Path>>(path: P) -> Result<Vec<u32>, std::io::Error> {
         let file = fs::File::open(path)?;
         let size = usize::try_from(file.metadata()?.len())
@@ -339,9 +337,8 @@ impl TextDataset {
     }
 
     /// Create fixed-length training windows from a packed token stream.
-    /// Consecutive windows share one token (the target of the last position
-    /// is the first input of the next window). The data set keeps `tokens`
-    /// once and cuts the windows from it on demand.
+    // Consecutive windows share one token (the target of the last position is the first input of
+    // the next window). The data set keeps `tokens` once and cuts the windows from it on demand.
     pub fn from_packed_tokens(tokens: Vec<u32>, sequence_length: usize) -> Self {
         if sequence_length < 2 || tokens.len() < sequence_length {
             return Self::new();
@@ -361,15 +358,14 @@ impl TextDataset {
         }
     }
 
-    /// Fixed-length training windows from a packed token stream and a loss
-    /// mask with one byte per token: a nonzero byte at `i` puts the loss on
-    /// the prediction of token `i`. The windows are those of
-    /// [`from_packed_tokens`](Self::from_packed_tokens); a window with no
-    /// supervised target is left out.
+    /// Fixed-length training windows from a packed token stream and a loss mask with one byte per
+    /// token: a nonzero byte at `i` puts the loss on the prediction of token `i`.
     ///
     /// # Errors
     ///
     /// If `mask` and `tokens` differ in length.
+    // The windows are those of [`from_packed_tokens`](Self::from_packed_tokens); a window with no
+    // supervised target is left out.
     pub fn from_packed_tokens_masked(
         tokens: Vec<u32>,
         mask: Vec<u8>,
@@ -418,10 +414,9 @@ impl TextDataset {
         Self::from_sequences(pack_windows(sequences, max_len))
     }
 
-    /// Host bytes the samples occupy: their token ids and masks and the
-    /// structs that hold them. A packed token stream counts once, however
-    /// many clones share it, and so does the example list that
-    /// [`examples`](Self::examples) built on it, when it has been built.
+    /// Host bytes the samples occupy: their token ids and masks and the structs that hold them.
+    // A packed token stream counts once, however many clones share it, and so does the example list
+    // that [`examples`](Self::examples) built on it, when it has been built.
     pub fn held_bytes(&self) -> usize {
         fn listed(examples: &[TrainingExample]) -> usize {
             examples
@@ -445,14 +440,12 @@ impl TextDataset {
         }
     }
 
-    /// All examples, in insertion order. A packed dataset builds them all
-    /// (the three vectors of every window) on the first call and keeps the
-    /// list, so the call costs the memory of every window for as long as the
-    /// data set or a clone of it lives. On large data use
-    /// [`iter_examples`](Self::iter_examples), [`example`](Self::example),
-    /// [`Dataset::get`], [`input_lengths`](Self::input_lengths) and
-    /// [`supervised_tokens`](Self::supervised_tokens), which build nothing
-    /// that stays.
+    /// All examples, in insertion order.
+    // A packed dataset builds them all (the three vectors of every window) on the first call and
+    // keeps the list, so the call costs the memory of every window for as long as the data set or a
+    // clone of it lives. On large data use [`iter_examples`](Self::iter_examples),
+    // [`example`](Self::example), [`Dataset::get`], [`input_lengths`](Self::input_lengths) and
+    // [`supervised_tokens`](Self::supervised_tokens), which build nothing that stays.
     pub fn examples(&self) -> &[TrainingExample] {
         match &self.samples {
             Samples::Owned(examples) => examples,
@@ -462,9 +455,9 @@ impl TextDataset {
         }
     }
 
-    /// Every example in order, each built when the iterator reaches it and
-    /// dropped by the caller after use. It serves a packed dataset without
-    /// building the list that [`examples`](Self::examples) keeps.
+    /// Every example in order, each built when the iterator reaches it and dropped by the caller
+    /// after use.
+    // It serves a packed dataset without building the list that [`examples`](Self::examples) keeps.
     pub fn iter_examples(&self) -> impl ExactSizeIterator<Item = TrainingExample> + '_ {
         (0..self.len()).map(|idx| self.example(idx))
     }
@@ -521,8 +514,8 @@ impl TextDataset {
         self
     }
 
-    /// A dataset of the examples at `indices`, in that order. It copies
-    /// them, also from a packed dataset.
+    /// A dataset of the examples at `indices`, in that order.
+    // It copies them, also from a packed dataset.
     pub fn select(&self, indices: &[usize]) -> Self {
         Self::owned(indices.iter().map(|&i| self.example(i)).collect())
     }
@@ -565,14 +558,14 @@ pub fn build_sft_example(
     ))
 }
 
-/// The tokens of one SFT row in the ChatML template: the prompt turns up to
-/// the assistant header, and the response followed by the end-of-turn token.
-/// [`build_sft_example`] and [`append_chat_row`] both render a row with this,
-/// so `finetune` and `pretrain` train on the same tokens.
+/// The tokens of one SFT row in the ChatML template: the prompt turns up to the assistant header,
+/// and the response followed by the end-of-turn token.
 ///
 /// # Errors
 ///
 /// If the tokenizer fails to encode the prompt or the response.
+// [`build_sft_example`] and [`append_chat_row`] both render a row with this, so `finetune` and
+// `pretrain` train on the same tokens.
 pub fn render_sft_row(
     tokenizer: &Tokenizer,
     prompt: &str,
@@ -794,10 +787,8 @@ impl std::fmt::Display for DataFileError {
 
 impl std::error::Error for DataFileError {}
 
-/// Calls `visit` with each row of the chat dataset at `path`, in order, and
-/// returns how many there were. With `json_array` the file is one JSON array
-/// of rows; otherwise it has one row per line (blank lines are skipped) and is
-/// read a line at a time, so a large file is never held whole.
+/// Calls `visit` with each row of the chat dataset at `path`, in order, and returns how many there
+/// were.
 ///
 /// # Errors
 ///
@@ -805,6 +796,8 @@ impl std::error::Error for DataFileError {}
 /// [`DataFileError::Invalid`] if it holds a bad row (a line that is not UTF-8
 /// included) or `visit` fails. The message names the line (JSONL) or the
 /// position (array) of the row; the caller adds the file name.
+// With `json_array` the file is one JSON array of rows; otherwise it has one row per line (blank
+// lines are skipped) and is read a line at a time, so a large file is never held whole.
 pub fn for_each_chat_row(
     path: &Path,
     json_array: bool,
@@ -869,18 +862,18 @@ pub enum ChatLoss {
     All,
 }
 
-/// Appends the tokens of `row` to `tokens` and one mask byte per token to
-/// `mask`: 1 on a token the loss predicts, else 0.
-/// [`TextDataset::from_packed_tokens_masked`] cuts such a stream into windows.
-///
-/// An exchange is rendered with [`render_sft_row`]. A conversation is
-/// rendered turn by turn as `ferrotensor chat` renders a running
-/// conversation: `<|im_start|>role\ntext<|im_end|>\n` for each message.
+/// Appends the tokens of `row` to `tokens` and one mask byte per token to `mask`: 1 on a token the
+/// loss predicts, else 0.
 ///
 /// # Errors
 ///
 /// If the tokenizer fails on the row, or does not turn `<|im_end|>` into its
 /// end-of-turn id.
+// [`TextDataset::from_packed_tokens_masked`] cuts such a stream into windows.
+//
+// An exchange is rendered with [`render_sft_row`]. A conversation is rendered turn by turn as
+// `ferrotensor chat` renders a running conversation: `<|im_start|>role\ntext<|im_end|>\n` for each
+// message.
 pub fn append_chat_row(
     tokenizer: &Tokenizer,
     row: &ChatRow,
@@ -1412,11 +1405,10 @@ impl SimpleRng {
     }
 }
 
-/// Reads little-endian `u32` tokens from `reader` until it ends into a
-/// buffer of `capacity` tokens (the expected count: it only sizes the
-/// allocation). Bytes after the last whole token are ignored. A read that
-/// stops inside a token is continued, so the result does not depend on how
-/// the reader splits its output.
+/// Reads little-endian `u32` tokens from `reader` until it ends into a buffer of `capacity` tokens
+/// (the expected count: it only sizes the allocation).
+// Bytes after the last whole token are ignored. A read that stops inside a token is continued, so
+// the result does not depend on how the reader splits its output.
 fn read_tokens(mut reader: impl Read, capacity: usize) -> Result<Vec<u32>, std::io::Error> {
     let mut tokens: Vec<u32> = Vec::with_capacity(capacity);
     // A multiple of four, so a full chunk never splits a token.
@@ -1844,10 +1836,9 @@ mod tests {
         )
     }
 
-    /// 30 tokens (100..130) and two stray bytes, windows of 4 tokens: nine
-    /// windows that overlap by one token, the last three tokens and the
-    /// stray bytes unused. Pinned from the code before the data set held its
-    /// tokens once.
+    /// 30 tokens (100..130) and two stray bytes, windows of 4 tokens: nine windows that overlap by
+    /// one token, the last three tokens and the stray bytes unused.
+    // Pinned from the code before the data set held its tokens once.
     #[test]
     fn token_bin_windows_are_pinned() {
         let tokens: Vec<u32> = (100..130).collect();
@@ -1902,11 +1893,10 @@ mod tests {
         assert!(TextDataset::from_token_bin(&path, 2).unwrap().is_empty());
     }
 
-    /// The shuffle of the seeded loader over those nine windows, computed
-    /// with a separate implementation of the generator and the Fisher-Yates
-    /// swap: epoch 0 and epoch 1 of seed 7. A resumed run starts its loader
-    /// at the saved epoch and skips whole micro-batches, so it sees these
-    /// orders.
+    /// The shuffle of the seeded loader over those nine windows, computed with a separate
+    /// implementation of the generator and the Fisher-Yates swap: epoch 0 and epoch 1 of seed 7.
+    // A resumed run starts its loader at the saved epoch and skips whole micro-batches, so it sees
+    // these orders.
     #[test]
     fn seeded_loader_order_over_the_windows_is_pinned() {
         let tokens: Vec<u32> = (100..130).collect();
@@ -1965,8 +1955,8 @@ mod tests {
         assert!(loader.next().is_none());
     }
 
-    /// The memory held for a token stream is the stream itself: about four
-    /// bytes per token. Counted from the sizes of the structures, not timed.
+    /// The memory held for a token stream is the stream itself: about four bytes per token.
+    // Counted from the sizes of the structures, not timed.
     #[test]
     fn packed_windows_hold_about_four_bytes_per_token() {
         let count = 102_000usize;
@@ -2535,11 +2525,10 @@ mod tests {
         assert_eq!(first[8].target_ids, vec![125, 126, 127]);
     }
 
-    /// A training batch comes from `Dataset::get`, which cuts one window from
-    /// the shared tokens. The test watches `examples_built`, which turns true
-    /// the moment `examples()` builds the full list on this data set or on a
-    /// clone: the loader, a batch, the lengths, the counts and the shard
-    /// selection leave it false.
+    /// A training batch comes from `Dataset::get`, which cuts one window from the shared tokens.
+    // The test watches `examples_built`, which turns true the moment `examples()` builds the full
+    // list on this data set or on a clone: the loader, a batch, the lengths, the counts and the
+    // shard selection leave it false.
     #[test]
     fn a_training_batch_from_packed_data_builds_no_example_list() {
         let dataset = TextDataset::from_packed_tokens((100..130).collect(), 4);
