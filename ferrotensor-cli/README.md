@@ -1054,9 +1054,18 @@ step.
 `--json` prints every `train` key plus `parameters`, `vocab_size`,
 `tokenizer` (`"byte"` or `"bpe"`), `optimizer` (`"adamw"` or `"muon"`) and
 `precision` (see [Mixed precision](#mixed-precision---precision-f16-mixed)).
-`--device`, `--checkpoint-blocks`, `--grad-clip`, `--weight-decay` and
-`--log-every` work as in `train`, and `--seed` also seeds the initial weights;
-`pretrain --help` lists every flag and default.
+`--device`, `--checkpoint-blocks`, `--grad-clip`, `--weight-decay`,
+`--adam-beta2` and `--log-every` work as in `train`, and `--seed` also seeds
+the initial weights; `pretrain --help` lists every flag and default.
+
+Weight decay applies only to tensors of two or more dimensions: weight
+matrices, the embedding table and LoRA matrices. A tensor of one dimension
+(an RMSNorm scale, a bias) is not decayed, as in nanoGPT and llm.c; with
+`--weight-decay 0` nothing changes. `--adam-beta2 F` sets AdamW's decay of the
+second moment (default 0.999; above 0 and below 1, else exit code 2). Recipes
+for language models often use 0.95. With `--optimizer muon` it applies to the
+AdamW that updates the tensors Muon leaves out. `--resume` takes beta2 and the
+weight decay saved with the optimizer state, so the flags do not change them.
 
 ### Mixed precision: `--precision f16-mixed`
 

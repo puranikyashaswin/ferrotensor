@@ -507,9 +507,14 @@ struct TrainArgs {
     /// Clip the global gradient norm.
     #[arg(long, default_value_t = 1.0)]
     grad_clip: f32,
-    /// AdamW weight decay.
+    /// AdamW weight decay, applied to the tensors of two or more dimensions
+    /// (LoRA matrices, weight matrices) and not to biases or norm scales.
     #[arg(long, default_value_t = 0.0)]
     weight_decay: f32,
+    /// AdamW's decay of the second moment, above 0 and below 1. --resume
+    /// takes the value saved with the optimizer state.
+    #[arg(long, default_value_t = pretrain::DEFAULT_ADAM_BETA2, allow_negative_numbers = true)]
+    adam_beta2: f32,
     /// The optimizer; `pretrain` sets it, every other command uses AdamW.
     #[arg(skip)]
     optimizer: pretrain::OptimizerKind,
@@ -2568,6 +2573,7 @@ async fn train_with_flag(
             "--batch-size, --grad-accum and --lora-rank must be positive",
         ));
     }
+    pretrain::check_adam_beta2(args.adam_beta2)?;
     lora_variants::validate(
         args.rslora,
         args.lora_plus_ratio,
@@ -2871,6 +2877,7 @@ async fn train_with_flag(
             }
             let mut adamw = ferrotensor_autograd::AdamW::new(base.engine.clone(), args.lr);
             adamw.weight_decay = args.weight_decay;
+            adamw.beta2 = args.adam_beta2;
             adamw.set_lr_scale(&b_params, ratio).map_err(unmet)?;
             eprintln!(
                 "lora+:  {} B matrices train at {ratio} x the learning rate",
@@ -2883,6 +2890,7 @@ async fn train_with_flag(
                 base.engine.clone(),
                 args.lr,
                 args.weight_decay,
+                args.adam_beta2,
                 &named_params,
             )?
         };

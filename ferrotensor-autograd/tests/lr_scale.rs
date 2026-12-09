@@ -49,8 +49,10 @@ fn rand_vec(n: usize, seed: u64, scale: f32) -> Vec<f32> {
         .collect()
 }
 
+/// One row each: AdamW decays tensors of two or more dimensions, and the
+/// host reference below decays every tensor.
 fn param(rig: &Rig, values: &[f32]) -> Tensor {
-    let data = UnifiedTensor::new(&rig.ctx, values, &[values.len()]);
+    let data = UnifiedTensor::new(&rig.ctx, values, &[1, values.len()]);
     Tensor::new(Arc::clone(&rig.ctx), data)
 }
 
@@ -59,7 +61,7 @@ fn values(rig: &Rig, p: &Tensor) -> Vec<f32> {
 }
 
 fn give_grad(rig: &Rig, p: &Tensor, grad: &[f32]) {
-    *p.grad.borrow_mut() = Some(UnifiedTensor::new(&rig.ctx, grad, &[grad.len()]));
+    *p.grad.borrow_mut() = Some(UnifiedTensor::new(&rig.ctx, grad, &p.data.shape));
 }
 
 /// One AdamW step in f64 (the optimizer's defaults), updating `w`, `m`, `v`.

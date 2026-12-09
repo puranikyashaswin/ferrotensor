@@ -83,8 +83,24 @@ pub struct AdamParams {
     pub weight_decay: f32,
     /// 1-based step number, used for bias correction.
     pub t: f32,
-    /// Padding to a 16-byte multiple; set to zero.
+    /// Padding to a 16-byte multiple; set to zero. The engine writes the
+    /// element range of the dispatch over these eight bytes.
     pub _pad: [f32; 2],
+}
+
+/// The WGSL uniform of the AdamW kernel: [`AdamParams`] with its padding
+/// replaced by the element range.
+#[repr(C)]
+#[derive(Copy, Clone, bytemuck::Pod, bytemuck::Zeroable)]
+struct AdamKernelParams {
+    lr: f32,
+    beta1: f32,
+    beta2: f32,
+    eps: f32,
+    weight_decay: f32,
+    t: f32,
+    start: u32,
+    end: u32,
 }
 
 impl ComputeEngine {
@@ -116,7 +132,40 @@ impl ComputeEngine {
         v: &UnifiedTensor,
         params: &AdamParams,
     ) {
-        let params_buf = uniform(ctx, bytemuck::bytes_of(params));
+        let elements = weight.shape.iter().product();
+        self.adamw_update_range(ctx, weight, grad, m, v, params, 0..elements);
+    }
+
+    /// [`adamw_update`](Self::adamw_update) on the elements `range` of the
+    /// buffers alone; the others are not read or written. A flat buffer of
+    /// several tensors takes one dispatch per run of tensors that share
+    /// `params`.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the five buffers and the settings of one kernel, plus the range"
+    )]
+    pub fn adamw_update_range(
+        &self,
+        ctx: &WgpuContext,
+        weight: &UnifiedTensor,
+        grad: &UnifiedTensor,
+        m: &UnifiedTensor,
+        v: &UnifiedTensor,
+        params: &AdamParams,
+        range: std::ops::Range<usize>,
+    ) {
+        let word = |x: usize| u32::try_from(x).unwrap_or(u32::MAX);
+        let kernel_params = AdamKernelParams {
+            lr: params.lr,
+            beta1: params.beta1,
+            beta2: params.beta2,
+            eps: params.eps,
+            weight_decay: params.weight_decay,
+            t: params.t,
+            start: word(range.start),
+            end: word(range.end),
+        };
+        let params_buf = uniform(ctx, bytemuck::bytes_of(&kernel_params));
         self.run(
             ctx,
             &self.adamw,
@@ -127,7 +176,7 @@ impl ComputeEngine {
                 (4, v.buffer()),
                 (5, &params_buf),
             ],
-            groups64(weight.shape.iter().product()),
+            groups64(range.len()),
         );
     }
 

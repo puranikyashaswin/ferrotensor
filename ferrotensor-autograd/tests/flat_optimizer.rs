@@ -54,11 +54,24 @@ fn bits(x: &[f32]) -> Vec<u32> {
     x.iter().map(|v| v.to_bits()).collect()
 }
 
+/// One row each: AdamW decays tensors of two or more dimensions, and these
+/// tests of the update expect the decay on every tensor.
 fn params(rig: &Rig, weights: &[Vec<f32>]) -> Vec<Tensor> {
     weights
         .iter()
         .map(|w| {
-            let data = UnifiedTensor::new(&rig.ctx, w, &[w.len()]);
+            let data = UnifiedTensor::new(&rig.ctx, w, &[1, w.len()]);
+            Tensor::new(Arc::clone(&rig.ctx), data)
+        })
+        .collect()
+}
+
+/// Tensors of the given shapes, filled with the given values.
+fn shaped_params(rig: &Rig, tensors: &[(Vec<usize>, Vec<f32>)]) -> Vec<Tensor> {
+    tensors
+        .iter()
+        .map(|(shape, w)| {
+            let data = UnifiedTensor::new(&rig.ctx, w, shape);
             Tensor::new(Arc::clone(&rig.ctx), data)
         })
         .collect()
@@ -75,7 +88,7 @@ fn weights_of(rig: &Rig, params: &[Tensor]) -> Vec<Vec<f32>> {
 /// as the trainer collects them.
 fn set_grads(rig: &Rig, params: &[Tensor], grads: &[Vec<f32>]) -> Vec<UnifiedTensor> {
     for (p, g) in params.iter().zip(grads) {
-        *p.grad.borrow_mut() = Some(UnifiedTensor::new(&rig.ctx, g, &[g.len()]));
+        *p.grad.borrow_mut() = Some(UnifiedTensor::new(&rig.ctx, g, &p.data.shape));
     }
     params
         .iter()
@@ -401,4 +414,133 @@ fn flat_step_uploads_nothing_from_the_host() {
     let all = pollster::block_on(again.data.to_vec(ctx)).expect("GPU readback");
     assert_eq!(all.len(), again.layout.total());
     assert!(all.iter().all(|&x| x.to_bits() == 0), "not zeroed");
+}
+
+/// Two 1-D tensors (a norm gain and a bias) between three matrices, so the
+/// flat buffer holds runs of both kinds.
+fn mixed_tensors() -> Vec<(Vec<usize>, Vec<f32>)> {
+    vec![
+        (vec![2, 3], rand_vec(6, 71, 1.0)),
+        (vec![5], rand_vec(5, 72, 1.0)),
+        (vec![4, 2], rand_vec(8, 73, 1.0)),
+        (vec![3, 2, 2], rand_vec(12, 74, 1.0)),
+        (vec![7], rand_vec(7, 75, 1.0)),
+        (vec![1, 4], rand_vec(4, 76, 1.0)),
+    ]
+}
+
+/// Checks one AdamW step with a zero gradient at lr 0.01 and weight decay
+/// 0.1: a tensor of one dimension is the same bits, and a tensor of two or
+/// more is multiplied by 1 - 0.01 * 0.1 = 0.999.
+fn assert_decay_only_on_matrices(rig: &Rig, before: &[(Vec<usize>, Vec<f32>)], p: &[Tensor]) {
+    let after = weights_of(rig, p);
+    for (i, ((shape, w0), w1)) in before.iter().zip(&after).enumerate() {
+        if shape.len() < 2 {
+            assert_eq!(bits(w1), bits(w0), "tensor {i} of shape {shape:?} changed");
+        } else {
+            let want: Vec<f64> = w0.iter().map(|&x| f64::from(x) * 0.999).collect();
+            assert_close(w1, &want, (1e-6, 1e-6), "decayed matrix");
+        }
+    }
+}
+
+#[test]
+#[ignore = "needs a GPU"]
+fn weight_decay_skips_one_dimensional_tensors_in_the_per_tensor_step() {
+    let rig = rig();
+    let tensors = mixed_tensors();
+    let p = shaped_params(&rig, &tensors);
+    let mut opt = AdamW::new(Arc::clone(&rig.engine), 0.01);
+    opt.weight_decay = 0.1;
+    let zeros: Vec<Vec<f32>> = tensors.iter().map(|(_, w)| vec![0.0; w.len()]).collect();
+    step_per_tensor(&rig, &mut opt, &p, &zeros, 1.0);
+    assert_decay_only_on_matrices(&rig, &tensors, &p);
+}
+
+#[test]
+#[ignore = "needs a GPU"]
+fn weight_decay_skips_one_dimensional_tensors_in_the_flat_step() {
+    let rig = rig();
+    let tensors = mixed_tensors();
+    let p = shaped_params(&rig, &tensors);
+    let mut opt = AdamW::new(Arc::clone(&rig.engine), 0.01);
+    opt.weight_decay = 0.1;
+    let zeros: Vec<Vec<f32>> = tensors.iter().map(|(_, w)| vec![0.0; w.len()]).collect();
+    step_flat(&rig, &mut opt, &p, &zeros, 1.0);
+    assert_decay_only_on_matrices(&rig, &tensors, &p);
+}
+
+#[test]
+#[ignore = "needs a GPU"]
+fn flat_and_per_tensor_steps_agree_bit_for_bit_with_mixed_ranks() {
+    let rig = rig();
+    let tensors = mixed_tensors();
+    for wd in [0.0f32, 0.1] {
+        let per = shaped_params(&rig, &tensors);
+        let flat = shaped_params(&rig, &tensors);
+        let mut opt_per = AdamW::new(Arc::clone(&rig.engine), 0.01);
+        let mut opt_flat = AdamW::new(Arc::clone(&rig.engine), 0.01);
+        opt_per.weight_decay = wd;
+        opt_flat.weight_decay = wd;
+        for step in 0..3u64 {
+            let grads: Vec<Vec<f32>> = tensors
+                .iter()
+                .enumerate()
+                .map(|(i, (_, w))| rand_vec(w.len(), 80 + 10 * step + i as u64, 0.5))
+                .collect();
+            step_per_tensor(&rig, &mut opt_per, &per, &grads, 100.0);
+            step_flat(&rig, &mut opt_flat, &flat, &grads, 100.0);
+        }
+        let (a, b) = (weights_of(&rig, &per), weights_of(&rig, &flat));
+        for (i, (x, y)) in a.iter().zip(&b).enumerate() {
+            assert_eq!(bits(x), bits(y), "weight decay {wd}, tensor {i}");
+        }
+    }
+}
+
+/// Two AdamW steps at lr 0.1, beta1 0.9, no weight decay, on one weight of
+/// 1.0, with the gradient 1.0 and then 0.0. By hand, with eps 1e-8 left out:
+///
+/// step 1: m = 0.1, v = 1 - beta2, m_hat = 1, v_hat = 1, w = 1 - 0.1 = 0.9.
+/// step 2: m = 0.09, v = beta2 (1 - beta2), m_hat = 0.09 / 0.19 = 0.473684,
+/// v_hat = v / (1 - beta2^2) = beta2 / (1 + beta2).
+///
+/// beta2 0.5: v = 0.25, v_hat = 1/3, update 0.473684 / 0.577350 = 0.820445,
+/// w = 0.9 - 0.0820445 = 0.817955.
+/// beta2 0.999: v = 0.000999, v_hat = 0.999 / 1.999 = 0.499750, update
+/// 0.473684 / 0.706930 = 0.670058, w = 0.9 - 0.0670058 = 0.832994.
+#[test]
+#[ignore = "needs a GPU"]
+fn beta2_reaches_the_update_kernel() {
+    let rig = rig();
+    for (beta2, want_w, want_v) in [(0.5f32, 0.817_955, 0.25), (0.999, 0.832_994, 0.000_999)] {
+        for flat in [false, true] {
+            let p = shaped_params(&rig, &[(vec![1, 1], vec![1.0])]);
+            let mut opt = AdamW::new(Arc::clone(&rig.engine), 0.1);
+            opt.weight_decay = 0.0;
+            opt.beta2 = beta2;
+            for g in [1.0f32, 0.0] {
+                let grads = vec![vec![g]];
+                if flat {
+                    step_flat(&rig, &mut opt, &p, &grads, 100.0);
+                } else {
+                    step_per_tensor(&rig, &mut opt, &p, &grads, 100.0);
+                }
+            }
+            let w = weights_of(&rig, &p);
+            assert_close(&w[0], &[want_w], (1e-4, 1.0), "weight after two steps");
+            let named = HashMap::from([("w".to_string(), p[0].clone())]);
+            let OptimizerCheckpoint::AdamW(state) =
+                opt.save_state(&rig.ctx, &named).expect("state")
+            else {
+                panic!("AdamW saved a Muon state");
+            };
+            assert_close(
+                &state.v_states["w"].data,
+                &[want_v],
+                (1e-4, 1e-6),
+                "second moment",
+            );
+        }
+    }
 }

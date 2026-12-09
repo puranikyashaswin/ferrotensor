@@ -190,6 +190,30 @@ fn json_error(out: &Output) -> String {
     value["error"].as_str().expect("error string").to_string()
 }
 
+/// `--adam-beta2` must lie above 0 and below 1; anything else exits with 2
+/// before anything is written.
+#[test]
+fn an_adam_beta2_outside_zero_to_one_exits_with_2() {
+    let dir = common::TempDir::new("pretrain-beta2");
+    let corpus = dir.path().join("corpus.txt");
+    std::fs::write(&corpus, SENTENCE.repeat(4)).expect("write corpus");
+    let out = dir.path().join("model");
+    for value in ["0", "1", "1.0", "-0.5", "1.5", "NaN", "inf"] {
+        let run = pretrain(&corpus, &out, &["--adam-beta2", value]);
+        assert_eq!(run.status.code(), Some(2), "{value}: {}", text(&run.stderr));
+        let error = json_error(&run);
+        assert!(
+            error.contains("--adam-beta2 must be above 0 and below 1"),
+            "{value}: {error}"
+        );
+    }
+    assert!(!out.exists(), "nothing is written for invalid input");
+    // A value that is not a number is clap's own usage error, also code 2.
+    let word = pretrain(&corpus, &out, &["--adam-beta2", "high"]);
+    assert_eq!(word.status.code(), Some(2));
+    assert!(text(&word.stderr).contains("--adam-beta2"));
+}
+
 #[test]
 fn an_unknown_optimizer_exits_with_2() {
     let run = ferrotensor(&[
