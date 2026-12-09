@@ -364,6 +364,8 @@ fn train_args(args: &PretrainArgs, seq_len: usize) -> TrainArgs {
         save_every: args.save_every,
         eval_data: None,
         eval_every: 0,
+        keep_best: false,
+        patience: None,
         eval_samples: 64,
         seed: args.seed,
         sample_prompt: None,

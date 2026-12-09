@@ -2883,3 +2883,402 @@ fn hostile_packs_exit_with_2_and_never_panic() {
     assert_eq!(out.status.code(), Some(2));
     assert!(text(&out.stdout).contains("is a GGUF file, and this command needs a model directory"));
 }
+
+/// Token files for a held-out loss that falls and then rises: the training
+/// text walks a cycle of 12 tokens one step at a time, the held-out text walks
+/// the same 12 tokens five steps at a time. A model first learns that the 12
+/// tokens are the likely ones, then that each is followed by the next one of
+/// the training cycle, which the held-out text contradicts.
+fn write_cycle_tokens(path: &Path, count: usize, stride: usize) {
+    let bytes: Vec<u8> = (0..count)
+        .flat_map(|i| ((4 + i * stride % 12) as u32).to_le_bytes())
+        .collect();
+    std::fs::write(path, bytes).expect("write tokens");
+}
+
+/// The held-out losses a run wrote to metrics.jsonl: `(step, loss)`, the
+/// first row being the one before training.
+fn eval_rows(out: &Path) -> Vec<(u64, f64)> {
+    let metrics = std::fs::read_to_string(out.join("metrics.jsonl")).expect("metrics");
+    metrics
+        .lines()
+        .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+        .filter_map(|row| Some((row["step"].as_u64()?, row["eval_loss"].as_f64()?)))
+        .collect()
+}
+
+/// Flags for a run whose held-out loss rises after a few steps.
+const OVERFIT: [&str; 6] = ["--lr", "2e-2", "--warmup-steps", "0", "--batch-size", "4"];
+
+struct KeepBestRun {
+    model: common::TempDir,
+    out: common::TempDir,
+    eval: std::path::PathBuf,
+}
+
+impl KeepBestRun {
+    fn new(tag: &str) -> Self {
+        let model = model_dir(&format!("{tag}-model"));
+        let out = common::TempDir::new(&format!("{tag}-out"));
+        write_cycle_tokens(&out.path().join("train.bin"), 512, 1);
+        let eval = out.path().join("eval.bin");
+        write_cycle_tokens(&eval, 320, 5);
+        Self { model, out, eval }
+    }
+
+    fn train(&self, steps: usize, extra: &[&str]) -> Output {
+        let mut args = OVERFIT.to_vec();
+        args.extend_from_slice(&["--eval-data", s(&self.eval), "--json"]);
+        args.extend_from_slice(extra);
+        train(
+            self.model.path(),
+            &self.out.path().join("train.bin"),
+            self.out.path(),
+            steps,
+            &args,
+        )
+    }
+
+    /// The held-out loss `eval --lora` gives for an adapter file.
+    fn eval_loss(&self, adapter: &Path) -> f64 {
+        let run = ferrotensor(&[
+            "eval",
+            "--model",
+            s(self.model.path()),
+            "--data",
+            s(&self.eval),
+            "--task",
+            "pretrain",
+            "--seq-len",
+            "16",
+            "--lora",
+            s(adapter),
+            "--json",
+        ]);
+        assert_success(&run);
+        let json: serde_json::Value = serde_json::from_str(&text(&run.stdout)).expect("eval json");
+        json["loss"].as_f64().expect("loss")
+    }
+}
+
+fn summary_of(run: &Output) -> serde_json::Value {
+    assert_success(run);
+    serde_json::from_str(&text(&run.stdout)).expect("train json")
+}
+
+/// The step with the lowest held-out loss among the evaluations after a step
+/// ran, and that loss. The first of equal losses wins.
+fn lowest_after_a_step(rows: &[(u64, f64)]) -> (u64, f64) {
+    let mut best = (0, f64::INFINITY);
+    for &(step, loss) in rows.iter().skip(1) {
+        if loss < best.1 {
+            best = (step, loss);
+        }
+    }
+    best
+}
+
+/// `--keep-best` makes the saved adapter the one with the lowest held-out
+/// loss: `eval --lora` on the file gives the lowest logged loss, which is
+/// below the loss after the last step, and `best_step` names that step.
+#[test]
+#[ignore = "needs a GPU"]
+fn keep_best_saves_the_adapter_of_the_lowest_held_out_loss() {
+    let run = KeepBestRun::new("keep-best");
+    let summary = summary_of(&run.train(24, &["--keep-best", "--eval-every", "2"]));
+    let rows = eval_rows(run.out.path());
+    let (best_step, best_loss) = lowest_after_a_step(&rows);
+    let last_loss = rows.last().expect("eval rows").1;
+
+    assert_eq!(summary["best_step"], best_step, "{summary} {rows:?}");
+    assert!(
+        (summary["best_eval_loss"].as_f64().expect("best loss") - best_loss).abs() < 1e-5,
+        "{summary} {rows:?}"
+    );
+    assert_eq!(summary["stopped_early"], false, "{summary}");
+    assert_eq!(summary["steps"], 24, "{summary}");
+    assert!(
+        best_step < 24 && best_loss < last_loss - 0.01,
+        "the held-out loss must have its minimum before the end for this test: {rows:?}"
+    );
+    // `eval_loss_after` keeps its meaning: the loss after the last step.
+    assert!(
+        (summary["eval_loss_after"].as_f64().expect("after") - last_loss).abs() < 1e-5,
+        "{summary} {rows:?}"
+    );
+
+    let adapter = run.out.path().join("lora_adapters.safetensors");
+    let saved = run.eval_loss(&adapter);
+    assert!(
+        (saved - best_loss).abs() < 1e-3,
+        "eval of the saved adapter {saved} vs the lowest logged loss {best_loss}: {rows:?}"
+    );
+    assert!(saved < last_loss - 0.01, "{saved} vs the last {last_loss}");
+    // The adapter and its state files are one checkpoint of the best step.
+    let state = read_json(&run.out.path().join("lora_adapters.safetensors.state.json"));
+    assert_eq!(state["training_state"]["step"], best_step, "{state}");
+    // `training_state.json` follows the run to its last step.
+    let progress = read_json(&run.out.path().join("training_state.json"));
+    assert_eq!(progress["step"], 24, "{progress}");
+    assert!(!run
+        .out
+        .path()
+        .join("lora_adapters.last.safetensors")
+        .exists());
+}
+
+/// `--patience K` ends the run after K evaluations in a row without a new
+/// best: at `best_step + K * eval_every`, with the adapter of `best_step`.
+#[test]
+#[ignore = "needs a GPU"]
+fn patience_stops_after_that_many_evaluations_without_a_new_best() {
+    let run = KeepBestRun::new("patience");
+    let summary =
+        summary_of(&run.train(40, &["--keep-best", "--eval-every", "2", "--patience", "2"]));
+    let rows = eval_rows(run.out.path());
+    let (best_step, best_loss) = lowest_after_a_step(&rows);
+    let best_step_in_json = summary["best_step"].as_u64().expect("best_step");
+
+    assert_eq!(summary["stopped_early"], true, "{summary} {rows:?}");
+    assert_eq!(
+        summary["steps"],
+        best_step_in_json + 4,
+        "{summary} {rows:?}"
+    );
+    assert_eq!(
+        rows.last().expect("rows").0,
+        best_step_in_json + 4,
+        "{rows:?}"
+    );
+    // The best so far when the run stopped is the lowest of the rows written.
+    assert_eq!(best_step_in_json, best_step, "{summary} {rows:?}");
+    assert!(
+        (summary["eval_loss_after"].as_f64().expect("after") - rows.last().expect("rows").1).abs()
+            < 1e-5,
+        "{summary} {rows:?}"
+    );
+    let adapter = run.out.path().join("lora_adapters.safetensors");
+    assert!((run.eval_loss(&adapter) - best_loss).abs() < 1e-3);
+    assert_eq!(
+        read_json(&run.out.path().join("training_state.json"))["step"],
+        summary["steps"]
+    );
+}
+
+/// A resume continues from the adapter that was kept, with its optimizer
+/// state; `--save-every` writes the last-step checkpoint next to it.
+#[test]
+#[ignore = "needs a GPU"]
+fn a_resume_after_keep_best_continues_from_the_kept_step() {
+    let run = KeepBestRun::new("keep-best-resume");
+    let first = summary_of(&run.train(
+        24,
+        &["--keep-best", "--eval-every", "2", "--save-every", "6"],
+    ));
+    let best_step = first["best_step"].as_u64().expect("best_step");
+    let dir = run.out.path();
+    for name in [
+        "lora_adapters.last.safetensors",
+        "lora_adapters.last.safetensors.state.json",
+    ] {
+        assert!(dir.join(name).is_file(), "{name} is missing");
+    }
+    let last = read_json(&dir.join("lora_adapters.last.safetensors.state.json"));
+    assert_eq!(last["training_state"]["step"], 18, "{last}");
+
+    let adapter = dir.join("lora_adapters.safetensors");
+    let second = run.train(30, &["--resume", s(&adapter)]);
+    let resumed = summary_of(&second);
+    assert!(
+        text(&second.stderr).contains(&format!("continuing at step {best_step}")),
+        "stderr: {}",
+        text(&second.stderr)
+    );
+    assert!(
+        (resumed["eval_loss_before"].as_f64().expect("before")
+            - first["best_eval_loss"].as_f64().expect("best"))
+        .abs()
+            < 1e-3,
+        "{resumed} {first}"
+    );
+    assert_eq!(resumed["steps"], 30);
+    assert!(resumed.get("best_step").is_none(), "{resumed}");
+}
+
+/// Without the flags the JSON, the files and the metrics are what they were.
+#[test]
+#[ignore = "needs a GPU"]
+fn without_keep_best_the_json_and_the_files_do_not_change() {
+    let run = KeepBestRun::new("no-keep-best");
+    let summary = summary_of(&run.train(6, &["--eval-every", "2"]));
+    let mut keys: Vec<&str> = summary
+        .as_object()
+        .expect("object")
+        .keys()
+        .map(String::as_str)
+        // Present on a GPU with cooperative matrices, whatever the flags.
+        .filter(|key| *key != "loss_scaler")
+        .collect();
+    keys.sort_unstable();
+    assert_eq!(
+        keys,
+        [
+            "adapter",
+            "eval_loss_after",
+            "eval_loss_before",
+            "final_loss",
+            "first_loss",
+            "measured_peak_mib",
+            "out_dir",
+            "seconds",
+            "steps"
+        ]
+    );
+    assert_eq!(summary["steps"], 6);
+    for name in RUN_FILES {
+        assert!(run.out.path().join(name).is_file(), "{name} is missing");
+    }
+    assert!(!run
+        .out
+        .path()
+        .join("lora_adapters.last.safetensors")
+        .exists());
+    // The adapter is the one of the last step: its loss is the last row's.
+    let rows = eval_rows(run.out.path());
+    let adapter = run.out.path().join("lora_adapters.safetensors");
+    assert!((run.eval_loss(&adapter) - rows.last().expect("rows").1).abs() < 1e-3);
+    // Held-out rows: before, steps 2 and 4, and after step 6.
+    assert_eq!(
+        rows.iter().map(|r| r.0).collect::<Vec<_>>(),
+        [0, 2, 4, 6],
+        "{rows:?}"
+    );
+}
+
+/// `finetune` takes the same flags and prints the same three keys.
+#[test]
+#[ignore = "needs a GPU"]
+fn finetune_keeps_the_best_adapter_and_reports_it() {
+    let run = KeepBestRun::new("finetune-keep-best");
+    let train_file = run.out.path().join("train.bin");
+    let mut args = vec![
+        "finetune",
+        "--model",
+        s(run.model.path()),
+        "--data",
+        s(&train_file),
+        "--task",
+        "pretrain",
+        "--seq-len",
+        "16",
+        "--out",
+        s(run.out.path()),
+        "--log-every",
+        "1",
+        "--lora-rank",
+        "4",
+        "--memory-mib",
+        "100000",
+        "--eval-data",
+        s(&run.eval),
+        "--eval-every",
+        "2",
+        "--keep-best",
+        "--patience",
+        "3",
+        "--max-steps",
+        "30",
+        "--json",
+    ];
+    args.extend_from_slice(&OVERFIT);
+    let out = ferrotensor(&args);
+    let summary = summary_of(&out);
+    let rows = eval_rows(run.out.path());
+    let (best_step, best_loss) = lowest_after_a_step(&rows);
+    assert_eq!(summary["best_step"], best_step, "{summary} {rows:?}");
+    assert_eq!(summary["stopped_early"], true, "{summary} {rows:?}");
+    assert_eq!(summary["steps"], best_step + 6, "{summary} {rows:?}");
+    assert!(summary["chosen"].is_object(), "{summary}");
+    let adapter = run.out.path().join("lora_adapters.safetensors");
+    assert!((run.eval_loss(&adapter) - best_loss).abs() < 1e-3);
+    assert!(
+        text(&out.stderr).contains(&format!("kept:   step {best_step}")),
+        "stderr: {}",
+        text(&out.stderr)
+    );
+}
+
+/// Wrong flag combinations exit with 2 before the model loads, for `train`
+/// and for `finetune`, and say which flag is missing.
+#[test]
+fn keep_best_and_patience_flag_errors_exit_with_2() {
+    let model = model_dir("keep-best-flags-model");
+    let out = common::TempDir::new("keep-best-flags-out");
+    let data = out.path().join("tokens.bin");
+    common::write_token_bin(&data, 400);
+    let eval = s(&data);
+    let cases: [(&[&str], &str); 5] = [
+        (&["--keep-best"], "--keep-best needs --eval-data"),
+        (
+            &["--keep-best", "--eval-data", eval],
+            "--keep-best needs --eval-every N",
+        ),
+        (
+            &["--patience", "2"],
+            "--patience works only with --keep-best",
+        ),
+        (
+            &[
+                "--keep-best",
+                "--eval-data",
+                eval,
+                "--eval-every",
+                "2",
+                "--patience",
+                "0",
+            ],
+            "--patience must be at least 1",
+        ),
+        (
+            &["--keep-best", "--eval-data", eval, "--eval-every", "0"],
+            "--keep-best needs --eval-every N",
+        ),
+    ];
+    for command in ["train", "finetune"] {
+        for (extra, message) in cases {
+            let mut args = vec![
+                command,
+                "--model",
+                s(model.path()),
+                "--data",
+                s(&data),
+                "--task",
+                "pretrain",
+                "--seq-len",
+                "16",
+                "--out",
+                s(out.path()),
+                "--json",
+            ];
+            if command == "finetune" {
+                args.extend_from_slice(&["--memory-mib", "100000"]);
+            }
+            args.extend_from_slice(extra);
+            let run = ferrotensor(&args);
+            let stdout = text(&run.stdout);
+            assert_eq!(
+                run.status.code(),
+                Some(2),
+                "{command} {extra:?}: {stdout} {}",
+                text(&run.stderr)
+            );
+            let json: serde_json::Value = serde_json::from_str(&stdout).expect("error json");
+            let error = json["error"].as_str().expect("error string");
+            assert!(error.contains(message), "{command} {extra:?}: {error}");
+        }
+    }
+    assert!(
+        !out.path().join("metrics.jsonl").exists(),
+        "nothing trained or was created"
+    );
+}
