@@ -1465,7 +1465,7 @@ fn load_dataset(
         }
     };
     let ds = match args.max_samples {
-        Some(n) => take_first(ds, n),
+        Some(n) => ds.truncated(n),
         None => ds,
     };
     if ds.is_empty() {
@@ -1475,14 +1475,6 @@ fn load_dataset(
         )));
     }
     Ok(ds)
-}
-
-fn take_first(ds: TextDataset, n: usize) -> TextDataset {
-    let mut out = TextDataset::new();
-    for ex in ds.examples().iter().take(n) {
-        out.add_example(ex.clone());
-    }
-    out
 }
 
 fn load_json_sft(
@@ -1519,13 +1511,6 @@ fn load_json_sft(
         }
     }
     Ok(ds)
-}
-
-fn supervised_tokens(ds: &TextDataset) -> usize {
-    ds.examples()
-        .iter()
-        .map(|e| e.loss_mask.iter().filter(|&&m| m != 0).count())
-        .sum()
 }
 
 // ---------------------------------------------------------------------------
@@ -1613,7 +1598,8 @@ async fn evaluate_counted(
     let mut loss_sum = 0.0f64;
     let mut tokens = 0usize;
     let mut overflows = 0u64;
-    for ex in ds.examples().iter().take(limit) {
+    for idx in 0..ds.len().min(limit) {
+        let ex = &ds.example(idx);
         let before = coop_overflows_before(base).await?;
         let scored = loop {
             let scored = score_example(base, model, ex).await?;
@@ -2816,11 +2802,7 @@ async fn train_with_flag(
             args.rank,
             args.world_size,
         );
-        let mut shard = TextDataset::new();
-        for i in idx {
-            shard.add_example(dataset.examples()[i].clone());
-        }
-        dataset = shard;
+        dataset = dataset.select(&idx);
     }
 
     let micro_per_step = args.batch_size * args.grad_accum;
@@ -3042,7 +3024,7 @@ async fn train_with_flag(
             .map(PreferencePair::supervised_tokens)
             .sum::<usize>()
     } else {
-        supervised_tokens(&dataset)
+        dataset.supervised_tokens()
     };
     if dpo_task {
         eprintln!("dpo:    beta {dpo_beta}, the reference is the base model with the adapter off");

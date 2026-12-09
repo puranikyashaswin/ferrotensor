@@ -113,13 +113,7 @@ fn measure_lengths(args: &TrainArgs) -> Result<Option<LengthProfile>> {
     let tokenizer = source.tokenizer()?;
     let config = source.config()?;
     let dataset = crate::load_dataset(&args.data, &tokenizer, &config)?;
-    Ok(LengthProfile::new(
-        dataset
-            .examples()
-            .iter()
-            .map(|example| example.input_ids.len())
-            .collect(),
-    ))
+    Ok(LengthProfile::new(dataset.input_lengths()))
 }
 
 /// What `finetune --json` prints: the plan, then the `train` summary.

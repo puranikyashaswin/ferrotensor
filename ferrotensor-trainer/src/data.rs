@@ -5,7 +5,9 @@
 
 use ferrotensor_loader::Tokenizer;
 use serde::Deserialize;
+use std::borrow::Cow;
 use std::fs;
+use std::io::Read;
 use std::path::Path;
 use std::sync::Arc;
 
@@ -104,24 +106,76 @@ impl TrainingExample {
     }
 }
 
+/// Fixed-length next-token windows over one shared token stream. Window `i`
+/// starts at token `i * stride`; its inputs are the first `window - 1`
+/// tokens and its targets the last `window - 1`, so a window costs no
+/// memory of its own and a clone shares the stream.
+#[derive(Clone)]
+struct PackedWindows {
+    tokens: Arc<Vec<u32>>,
+    window: usize,
+    stride: usize,
+    count: usize,
+}
+
+impl PackedWindows {
+    /// The `window` tokens of window `idx`.
+    fn tokens_of(&self, idx: usize) -> &[u32] {
+        let start = idx * self.stride;
+        &self.tokens[start..start + self.window]
+    }
+
+    fn example(&self, idx: usize) -> TrainingExample {
+        TrainingExample::from_next_token(self.tokens_of(idx).to_vec())
+    }
+}
+
+#[derive(Clone)]
+enum Samples {
+    /// One example per sample, each holding its own ids and mask.
+    Owned(Vec<TrainingExample>),
+    /// Windows over a single packed token stream.
+    Packed(PackedWindows),
+}
+
 /// Simple in-memory text dataset for LLM training
 #[derive(Clone)]
 pub struct TextDataset {
-    samples: Vec<TrainingExample>,
+    samples: Samples,
 }
 
 impl TextDataset {
     /// An empty dataset.
     pub fn new() -> Self {
         Self {
-            samples: Vec::new(),
+            samples: Samples::Owned(Vec::new()),
+        }
+    }
+
+    fn owned(samples: Vec<TrainingExample>) -> Self {
+        Self {
+            samples: Samples::Owned(samples),
+        }
+    }
+
+    /// Appends `example`; a packed dataset becomes one example per window
+    /// first.
+    fn push(&mut self, example: TrainingExample) {
+        match &mut self.samples {
+            Samples::Owned(examples) => examples.push(example),
+            Samples::Packed(packed) => {
+                let mut examples: Vec<TrainingExample> =
+                    (0..packed.count).map(|i| packed.example(i)).collect();
+                examples.push(example);
+                self.samples = Samples::Owned(examples);
+            }
         }
     }
 
     /// Add a sample to the dataset
     pub fn add_sample(&mut self, input_ids: Vec<u32>, target_ids: Vec<u32>) {
         let loss_mask = vec![1u8; target_ids.len()];
-        self.samples.push(TrainingExample {
+        self.push(TrainingExample {
             input_ids,
             target_ids,
             loss_mask,
@@ -130,16 +184,17 @@ impl TextDataset {
 
     /// Add a prepared example (with its loss mask).
     pub fn add_example(&mut self, example: TrainingExample) {
-        self.samples.push(example);
+        self.push(example);
     }
 
     /// Create from list of token sequences (next-token prediction)
     pub fn from_sequences(sequences: Vec<Vec<u32>>) -> Self {
-        let samples = sequences
-            .into_iter()
-            .map(TrainingExample::from_next_token)
-            .collect();
-        Self { samples }
+        Self::owned(
+            sequences
+                .into_iter()
+                .map(TrainingExample::from_next_token)
+                .collect(),
+        )
     }
 
     /// Create from a JSONL instruction dataset with `{prompt,response}` objects.
@@ -186,7 +241,7 @@ impl TextDataset {
                 samples.push(example);
             }
         }
-        Ok(Self { samples })
+        Ok(Self::owned(samples))
     }
 
     /// Create from a JSONL instruction dataset with `{prompt,response}` objects.
@@ -212,35 +267,38 @@ impl TextDataset {
         Ok(Self::from_sequences(sequences))
     }
 
-    /// Create from a flat binary file of little-endian u32 token ids.
+    /// Create from a flat binary file of little-endian u32 token ids. The
+    /// file is read straight into the token buffer, so the peak is four
+    /// bytes per token; trailing bytes short of a whole token are ignored.
     pub fn from_token_bin<P: AsRef<Path>>(
         path: P,
         sequence_length: usize,
     ) -> Result<Self, std::io::Error> {
-        let bytes = fs::read(path)?;
-        let mut tokens = Vec::with_capacity(bytes.len() / 4);
-        for chunk in bytes.as_chunks::<4>().0 {
-            tokens.push(u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]));
-        }
+        let file = fs::File::open(path)?;
+        let size = usize::try_from(file.metadata()?.len())
+            .map_err(|_| std::io::Error::other("token file larger than the address space"))?;
+        let tokens = read_tokens(file, size / 4)?;
         Ok(Self::from_packed_tokens(tokens, sequence_length))
     }
 
     /// Create fixed-length training windows from a packed token stream.
+    /// Consecutive windows share one token (the target of the last position
+    /// is the first input of the next window). The data set keeps `tokens`
+    /// once and cuts the windows from it on demand.
     pub fn from_packed_tokens(tokens: Vec<u32>, sequence_length: usize) -> Self {
         if sequence_length < 2 || tokens.len() < sequence_length {
             return Self::new();
         }
-
-        let mut samples = Vec::new();
-        let stride = sequence_length.saturating_sub(1).max(1);
-        let mut start = 0usize;
-        while start + sequence_length <= tokens.len() {
-            let seq = tokens[start..start + sequence_length].to_vec();
-            samples.push(TrainingExample::from_next_token(seq));
-            start += stride;
+        let stride = sequence_length - 1;
+        let count = (tokens.len() - sequence_length) / stride + 1;
+        Self {
+            samples: Samples::Packed(PackedWindows {
+                tokens: Arc::new(tokens),
+                window: sequence_length,
+                stride,
+                count,
+            }),
         }
-
-        Self { samples }
     }
 
     /// Greedily pack sequences into windows of at most `max_len` tokens.
@@ -249,9 +307,79 @@ impl TextDataset {
         Self::from_sequences(pack_windows(sequences, max_len))
     }
 
-    /// All examples, in insertion order.
-    pub fn examples(&self) -> &[TrainingExample] {
-        &self.samples
+    /// Host bytes the samples occupy: their token ids and masks and the
+    /// structs that hold them. A packed token stream counts once, however
+    /// many clones share it.
+    pub fn held_bytes(&self) -> usize {
+        let own = std::mem::size_of::<Self>();
+        match &self.samples {
+            Samples::Owned(examples) => {
+                own + examples
+                    .iter()
+                    .map(|e| {
+                        std::mem::size_of::<TrainingExample>()
+                            + (e.input_ids.capacity() + e.target_ids.capacity()) * 4
+                            + e.loss_mask.capacity()
+                    })
+                    .sum::<usize>()
+            }
+            Samples::Packed(packed) => own + packed.tokens.capacity() * 4,
+        }
+    }
+
+    /// All examples, in insertion order. A packed dataset builds them all
+    /// (the three vectors of every window), so prefer [`len`](Dataset::len),
+    /// [`Dataset::get`], [`input_lengths`](Self::input_lengths) and
+    /// [`supervised_tokens`](Self::supervised_tokens) on large data.
+    pub fn examples(&self) -> Cow<'_, [TrainingExample]> {
+        match &self.samples {
+            Samples::Owned(examples) => Cow::Borrowed(examples),
+            Samples::Packed(packed) => {
+                Cow::Owned((0..packed.count).map(|i| packed.example(i)).collect())
+            }
+        }
+    }
+
+    /// The example at `idx`, built on demand.
+    pub fn example(&self, idx: usize) -> TrainingExample {
+        match &self.samples {
+            Samples::Owned(examples) => examples[idx].clone(),
+            Samples::Packed(packed) => packed.example(idx),
+        }
+    }
+
+    /// The input length of every example, in order.
+    pub fn input_lengths(&self) -> Vec<usize> {
+        match &self.samples {
+            Samples::Owned(examples) => examples.iter().map(|e| e.input_ids.len()).collect(),
+            Samples::Packed(packed) => vec![packed.window - 1; packed.count],
+        }
+    }
+
+    /// Positions whose loss counts: the ones of every loss mask.
+    pub fn supervised_tokens(&self) -> usize {
+        match &self.samples {
+            Samples::Owned(examples) => examples
+                .iter()
+                .map(|e| e.loss_mask.iter().filter(|&&m| m != 0).count())
+                .sum(),
+            Samples::Packed(packed) => packed.count * (packed.window - 1),
+        }
+    }
+
+    /// The first `n` examples (all of them when there are fewer).
+    pub fn truncated(mut self, n: usize) -> Self {
+        match &mut self.samples {
+            Samples::Owned(examples) => examples.truncate(n),
+            Samples::Packed(packed) => packed.count = packed.count.min(n),
+        }
+        self
+    }
+
+    /// A dataset of the examples at `indices`, in that order. It copies
+    /// them, also from a packed dataset.
+    pub fn select(&self, indices: &[usize]) -> Self {
+        Self::owned(indices.iter().map(|&i| self.example(i)).collect())
     }
 }
 
@@ -493,21 +621,40 @@ impl Default for TextDataset {
 
 impl Dataset for TextDataset {
     fn len(&self) -> usize {
-        self.samples.len()
+        match &self.samples {
+            Samples::Owned(examples) => examples.len(),
+            Samples::Packed(packed) => packed.count,
+        }
     }
 
     fn get(&self, idx: usize) -> (Vec<u32>, Vec<u32>) {
-        let sample = &self.samples[idx];
-        (sample.input_ids.clone(), sample.target_ids.clone())
+        match &self.samples {
+            Samples::Owned(examples) => {
+                let sample = &examples[idx];
+                (sample.input_ids.clone(), sample.target_ids.clone())
+            }
+            Samples::Packed(packed) => {
+                let window = packed.tokens_of(idx);
+                (window[..packed.window - 1].to_vec(), window[1..].to_vec())
+            }
+        }
     }
 
     fn get_loss_mask(&self, idx: usize) -> Option<Vec<u8>> {
-        Some(self.samples[idx].loss_mask.clone())
+        match &self.samples {
+            Samples::Owned(examples) => Some(examples[idx].loss_mask.clone()),
+            Samples::Packed(packed) => Some(vec![1u8; packed.window - 1]),
+        }
     }
 
     fn sequence_len(&self, idx: usize) -> usize {
-        let sample = &self.samples[idx];
-        sample.input_ids.len().max(sample.target_ids.len())
+        match &self.samples {
+            Samples::Owned(examples) => {
+                let sample = &examples[idx];
+                sample.input_ids.len().max(sample.target_ids.len())
+            }
+            Samples::Packed(packed) => packed.window - 1,
+        }
     }
 }
 
@@ -753,6 +900,31 @@ impl SimpleRng {
         // LCG constants from Numerical Recipes
         self.state = self.state.wrapping_mul(6364136223846793005).wrapping_add(1);
         self.state
+    }
+}
+
+/// Reads little-endian `u32` tokens from `reader` until it ends into a
+/// buffer of `capacity` tokens (the expected count: it only sizes the
+/// allocation). Bytes after the last whole token are ignored. A read that
+/// stops inside a token is continued, so the result does not depend on how
+/// the reader splits its output.
+fn read_tokens(mut reader: impl Read, capacity: usize) -> Result<Vec<u32>, std::io::Error> {
+    let mut tokens: Vec<u32> = Vec::with_capacity(capacity);
+    // A multiple of four, so a full chunk never splits a token.
+    let mut chunk = vec![0u8; 1 << 20];
+    let mut carry = 0usize;
+    loop {
+        let read = reader.read(&mut chunk[carry..])?;
+        if read == 0 {
+            return Ok(tokens);
+        }
+        let filled = carry + read;
+        let whole = filled - filled % 4;
+        for bytes in chunk[..whole].as_chunks::<4>().0 {
+            tokens.push(u32::from_le_bytes(*bytes));
+        }
+        chunk.copy_within(whole..filled, 0);
+        carry = filled - whole;
     }
 }
 
@@ -1138,5 +1310,238 @@ mod tests {
             pack_windows(vec![tokens], 4).len()
         );
         assert_eq!(dataset.examples().len(), 3);
+    }
+
+    /// A packed token file in a fresh temp directory, with `extra` bytes
+    /// after the tokens.
+    fn write_token_bin(tag: &str, tokens: &[u32], extra: &[u8]) -> std::path::PathBuf {
+        let dir =
+            std::env::temp_dir().join(format!("ferrotensor_data_{}_{tag}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("tokens.bin");
+        let mut bytes: Vec<u8> = tokens.iter().flat_map(|t| t.to_le_bytes()).collect();
+        bytes.extend_from_slice(extra);
+        fs::write(&path, bytes).unwrap();
+        path
+    }
+
+    /// Window `w` of tokens 100..130 cut at length 4 (stride 3): the inputs
+    /// and targets worked out by hand from the token values.
+    fn pinned_window(w: u32) -> (Vec<u32>, Vec<u32>) {
+        let first = 100 + 3 * w;
+        (
+            vec![first, first + 1, first + 2],
+            vec![first + 1, first + 2, first + 3],
+        )
+    }
+
+    /// 30 tokens (100..130) and two stray bytes, windows of 4 tokens: nine
+    /// windows that overlap by one token, the last three tokens and the
+    /// stray bytes unused. Pinned from the code before the data set held its
+    /// tokens once.
+    #[test]
+    fn token_bin_windows_are_pinned() {
+        let tokens: Vec<u32> = (100..130).collect();
+        let path = write_token_bin("pinned", &tokens, &[0xAA, 0xBB]);
+        let dataset = TextDataset::from_token_bin(&path, 4).unwrap();
+        assert_eq!(dataset.len(), 9);
+        let expected_inputs = [
+            [100, 101, 102],
+            [103, 104, 105],
+            [106, 107, 108],
+            [109, 110, 111],
+            [112, 113, 114],
+            [115, 116, 117],
+            [118, 119, 120],
+            [121, 122, 123],
+            [124, 125, 126],
+        ];
+        for (w, inputs) in expected_inputs.iter().enumerate() {
+            let (inp, tgt) = dataset.get(w);
+            assert_eq!(inp, inputs.to_vec(), "inputs of window {w}");
+            assert_eq!(
+                tgt,
+                inputs.iter().map(|t| t + 1).collect::<Vec<_>>(),
+                "targets of window {w}"
+            );
+            assert_eq!(dataset.get_loss_mask(w).unwrap(), vec![1, 1, 1]);
+            assert_eq!(dataset.sequence_len(w), 3);
+        }
+    }
+
+    #[test]
+    fn packed_windows_at_the_edges_are_pinned() {
+        // Exactly one window.
+        let one = TextDataset::from_packed_tokens(vec![5, 6, 7, 8], 4);
+        assert_eq!(one.len(), 1);
+        assert_eq!(one.get(0), (vec![5, 6, 7], vec![6, 7, 8]));
+        // Seven tokens: windows at 0 and 3, which share token 8.
+        let two = TextDataset::from_packed_tokens(vec![1, 2, 3, 4, 5, 6, 7], 4);
+        assert_eq!(two.len(), 2);
+        assert_eq!(two.get(1), (vec![4, 5, 6], vec![5, 6, 7]));
+        // Two tokens at length 2: stride 1, one input and one target each.
+        let pairs = TextDataset::from_packed_tokens(vec![9, 8, 7], 2);
+        assert_eq!(pairs.len(), 2);
+        assert_eq!(pairs.get(0), (vec![9], vec![8]));
+        assert_eq!(pairs.get(1), (vec![8], vec![7]));
+        // Too short, or a window under two tokens: nothing.
+        assert!(TextDataset::from_packed_tokens(vec![1, 2, 3], 4).is_empty());
+        assert!(TextDataset::from_packed_tokens(vec![1, 2, 3], 1).is_empty());
+        assert!(TextDataset::from_packed_tokens(Vec::new(), 4).is_empty());
+        // A token file with fewer than four bytes holds no token.
+        let path = write_token_bin("short", &[], &[1, 2, 3]);
+        assert!(TextDataset::from_token_bin(&path, 2).unwrap().is_empty());
+    }
+
+    /// The shuffle of the seeded loader over those nine windows, computed
+    /// with a separate implementation of the generator and the Fisher-Yates
+    /// swap: epoch 0 and epoch 1 of seed 7. A resumed run starts its loader
+    /// at the saved epoch and skips whole micro-batches, so it sees these
+    /// orders.
+    #[test]
+    fn seeded_loader_order_over_the_windows_is_pinned() {
+        let tokens: Vec<u32> = (100..130).collect();
+        let path = write_token_bin("order", &tokens, &[]);
+        for (epoch, order) in [
+            (0u64, [4u32, 8, 3, 7, 0, 1, 2, 6, 5]),
+            (1, [3, 4, 1, 5, 0, 7, 6, 8, 2]),
+        ] {
+            let dataset = TextDataset::from_token_bin(&path, 4).unwrap();
+            let mut loader = DataLoader::new_with_pad_token(dataset, 2, true, 0).with_seed(7);
+            loader.set_epoch(epoch);
+            loader.reset();
+            let batches: Vec<Batch> = loader.by_ref().collect();
+            let sizes: Vec<usize> = batches.iter().map(|b| b.batch_size).collect();
+            assert_eq!(sizes, vec![2, 2, 2, 2, 1], "epoch {epoch}");
+            let seen_inputs: Vec<Vec<u32>> = batches
+                .iter()
+                .flat_map(|b| b.input_ids.iter().cloned())
+                .collect();
+            let seen_targets: Vec<Vec<u32>> = batches
+                .iter()
+                .flat_map(|b| b.target_ids.iter().cloned())
+                .collect();
+            let want: Vec<(Vec<u32>, Vec<u32>)> = order.iter().map(|&w| pinned_window(w)).collect();
+            assert_eq!(
+                seen_inputs,
+                want.iter().map(|w| w.0.clone()).collect::<Vec<_>>(),
+                "inputs of epoch {epoch}"
+            );
+            assert_eq!(
+                seen_targets,
+                want.iter().map(|w| w.1.clone()).collect::<Vec<_>>(),
+                "targets of epoch {epoch}"
+            );
+            for batch in &batches {
+                assert!(batch.loss_masks.iter().all(|m| m == &vec![1, 1, 1]));
+                assert!(batch.attention_mask.iter().all(|m| m == &vec![1, 1, 1]));
+            }
+        }
+    }
+
+    /// Without shuffling the loader walks the windows in file order.
+    #[test]
+    fn unshuffled_loader_walks_the_windows_in_file_order() {
+        let tokens: Vec<u32> = (100..130).collect();
+        let dataset = TextDataset::from_packed_tokens(tokens, 4);
+        let mut loader = DataLoader::new_with_pad_token(dataset, 4, false, 0);
+        let first = loader.next().unwrap();
+        assert_eq!(first.input_ids[3], vec![109, 110, 111]);
+        let second = loader.next().unwrap();
+        assert_eq!(second.batch_size, 4);
+        assert_eq!(second.target_ids[3], vec![122, 123, 124]);
+        let third = loader.next().unwrap();
+        assert_eq!(third.batch_size, 1);
+        assert_eq!(third.input_ids[0], vec![124, 125, 126]);
+        assert!(loader.next().is_none());
+    }
+
+    /// The memory held for a token stream is the stream itself: about four
+    /// bytes per token. Counted from the sizes of the structures, not timed.
+    #[test]
+    fn packed_windows_hold_about_four_bytes_per_token() {
+        let count = 102_000usize;
+        let tokens: Vec<u32> = (0..count as u32).collect();
+        let dataset = TextDataset::from_packed_tokens(tokens, 256);
+        assert_eq!(dataset.len(), 399);
+        let held = dataset.held_bytes();
+        assert!(
+            held <= count * 4 + 256,
+            "{held} bytes for {count} tokens is {:.2} per token",
+            held as f64 / count as f64
+        );
+        assert!(held >= count * 4, "{held} bytes cannot hold the tokens");
+    }
+
+    /// A reader that returns at most three bytes per call.
+    struct Trickle<'a>(&'a [u8]);
+
+    impl Read for Trickle<'_> {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            let n = self.0.len().min(3).min(buf.len());
+            buf[..n].copy_from_slice(&self.0[..n]);
+            self.0 = &self.0[n..];
+            Ok(n)
+        }
+    }
+
+    #[test]
+    fn tokens_read_the_same_however_the_reader_splits_them() {
+        let tokens: Vec<u32> = vec![0, 1, 0x0102_0304, u32::MAX, 7, 0xDEAD_BEEF];
+        let mut bytes: Vec<u8> = tokens.iter().flat_map(|t| t.to_le_bytes()).collect();
+        assert_eq!(read_tokens(&bytes[..], 0).unwrap(), tokens);
+        assert_eq!(read_tokens(Trickle(&bytes), 6).unwrap(), tokens);
+        bytes.extend_from_slice(&[9, 9]);
+        assert_eq!(read_tokens(Trickle(&bytes), 6).unwrap(), tokens);
+        // More than one chunk of the reader's buffer.
+        let many: Vec<u32> = (0..300_000u32)
+            .map(|i| i.wrapping_mul(2_654_435_761))
+            .collect();
+        let bytes: Vec<u8> = many.iter().flat_map(|t| t.to_le_bytes()).collect();
+        assert_eq!(read_tokens(Trickle(&bytes), many.len()).unwrap(), many);
+        assert_eq!(read_tokens(&bytes[..], many.len()).unwrap(), many);
+    }
+
+    #[test]
+    fn a_clone_shares_the_tokens_and_a_selection_copies_only_what_it_keeps() {
+        let dataset = TextDataset::from_packed_tokens((100..130).collect(), 4);
+        let copy = dataset.clone();
+        let shared = matches!(
+            (&dataset.samples, &copy.samples),
+            (Samples::Packed(a), Samples::Packed(b)) if Arc::ptr_eq(&a.tokens, &b.tokens)
+        );
+        assert!(shared, "a clone must share the token stream");
+        assert_eq!(copy.get(8), pinned_window(8));
+        // Every other window, as a data-parallel shard takes them.
+        let shard = dataset.select(&[1, 3, 5]);
+        assert_eq!(shard.len(), 3);
+        assert_eq!(shard.get(0), pinned_window(1));
+        assert_eq!(shard.get(2), pinned_window(5));
+        assert_eq!(shard.get_loss_mask(1).unwrap(), vec![1, 1, 1]);
+    }
+
+    #[test]
+    fn truncating_and_counting_a_packed_dataset_match_the_examples() {
+        let dataset = TextDataset::from_packed_tokens((100..130).collect(), 4);
+        assert_eq!(dataset.supervised_tokens(), 27);
+        assert_eq!(dataset.input_lengths(), vec![3; 9]);
+        let first_four = dataset.clone().truncated(4);
+        assert_eq!(first_four.len(), 4);
+        assert_eq!(first_four.supervised_tokens(), 12);
+        assert_eq!(first_four.examples().len(), 4);
+        assert_eq!(first_four.example(3).input_ids, vec![109, 110, 111]);
+        assert_eq!(first_four.example(3).target_ids, vec![110, 111, 112]);
+        assert_eq!(dataset.truncated(50).len(), 9);
+    }
+
+    #[test]
+    fn adding_an_example_to_a_packed_dataset_keeps_its_windows() {
+        let mut dataset = TextDataset::from_packed_tokens(vec![1, 2, 3, 4, 5, 6, 7], 4);
+        dataset.add_sample(vec![8, 9], vec![9, 10]);
+        assert_eq!(dataset.len(), 3);
+        assert_eq!(dataset.get(0), (vec![1, 2, 3], vec![2, 3, 4]));
+        assert_eq!(dataset.get(1), (vec![4, 5, 6], vec![5, 6, 7]));
+        assert_eq!(dataset.get(2), (vec![8, 9], vec![9, 10]));
+        assert_eq!(dataset.get_loss_mask(0).unwrap(), vec![1, 1, 1]);
     }
 }
