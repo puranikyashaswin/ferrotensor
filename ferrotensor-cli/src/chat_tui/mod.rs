@@ -17,10 +17,12 @@ use crate::plan::ModelShape;
 use crate::{Loaded, Result};
 use crossterm::event::{
     self, DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture,
-    Event as TermEvent,
+    Event as TermEvent, KeyboardEnhancementFlags, PopKeyboardEnhancementFlags,
+    PushKeyboardEnhancementFlags,
 };
 use crossterm::terminal::{
-    disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen,
+    disable_raw_mode, enable_raw_mode, supports_keyboard_enhancement, EnterAlternateScreen,
+    LeaveAlternateScreen,
 };
 use crossterm::{cursor, execute};
 use ferrotensor_graph::lfm::Lfm2Model;
@@ -44,6 +46,9 @@ const SPINNER_STEP: Duration = Duration::from_millis(100);
 
 /// Whether the terminal is in the screen's mode (raw, alternate screen).
 static SCREEN_OPEN: AtomicBool = AtomicBool::new(false);
+
+/// Whether `Screen::open` pushed the keyboard flags that `restore` must pop.
+static KEYS_ENHANCED: AtomicBool = AtomicBool::new(false);
 
 /// Opens the screen and runs the chat until the user leaves it.
 ///
@@ -123,6 +128,15 @@ impl Screen {
             restore()?;
             return Err(e);
         }
+        // Terminals that report keys in full tell Shift+Enter from Enter. The
+        // others still have Ctrl-J and Alt+Enter, so a failure here is no error.
+        if matches!(supports_keyboard_enhancement(), Ok(true)) {
+            let pushed = execute!(
+                out,
+                PushKeyboardEnhancementFlags(KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES)
+            );
+            KEYS_ENHANCED.store(matches!(pushed, Ok(())), Ordering::SeqCst);
+        }
         match Terminal::new(CrosstermBackend::new(out)) {
             Ok(terminal) => Ok(Self { terminal }),
             Err(e) => {
@@ -146,6 +160,9 @@ impl Drop for Screen {
 fn restore() -> io::Result<()> {
     if !SCREEN_OPEN.swap(false, Ordering::SeqCst) {
         return Ok(());
+    }
+    if KEYS_ENHANCED.swap(false, Ordering::SeqCst) {
+        execute!(io::stdout(), PopKeyboardEnhancementFlags)?;
     }
     let raw = disable_raw_mode();
     execute!(

@@ -105,6 +105,7 @@ impl Lane {
                 args.kv_cache.dtype(),
             );
         }
+        let started = std::time::Instant::now();
         let mut reply = String::new();
         let decoded = generate_tokens(
             &self.base,
@@ -127,6 +128,7 @@ impl Lane {
                 .then_some(summary.tokens_per_second),
             decode_steps: decoded.decode_steps,
             decode_seconds: decoded.decode.as_secs_f32(),
+            seconds: started.elapsed().as_secs_f32(),
             context_tokens: summary.prompt_tokens + summary.new_tokens,
             stopped: cancel.load(Ordering::Relaxed),
         };

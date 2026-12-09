@@ -129,6 +129,8 @@ pub struct ReplyStats {
     pub decode_steps: usize,
     /// Seconds those steps took.
     pub decode_seconds: f32,
+    /// Seconds the whole reply took, from the prompt to the last token.
+    pub seconds: f32,
     /// Prompt and new tokens now in the context.
     pub context_tokens: usize,
     /// Whether the reader ended the reply before the model did.
@@ -174,6 +176,32 @@ pub enum Effect {
     /// Leave the chat.
     Quit,
 }
+
+/// One row of the command palette (Ctrl-P).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PaletteRow {
+    /// The name: a slash command, or the name of a key action.
+    pub name: &'static str,
+    /// What it does, or the key that does it.
+    pub help: &'static str,
+    /// Whether choosing the row runs a slash command.
+    pub is_command: bool,
+    /// Whether text may follow the command.
+    pub takes_argument: bool,
+}
+
+/// The palette that Ctrl-P opens: the same commands as the slash list, in a
+/// box with a search line.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Palette {
+    /// What was typed into the search line.
+    pub query: String,
+    /// The highlighted row.
+    pub row: usize,
+}
+
+/// Ticks (100 ms each) during which a first Esc waits for the second.
+const ESC_WINDOW: usize = 50;
 
 /// The whole state of the screen.
 #[derive(Debug, Clone)]
@@ -224,6 +252,13 @@ pub struct App {
     quit_armed: bool,
     /// A short line for the status bar, until the next key.
     pub hint: Option<String>,
+    /// The command palette, while it is open.
+    pub palette: Option<Palette>,
+    /// What each finished reply measured, by index into `entries`.
+    pub metas: std::collections::HashMap<usize, ReplyStats>,
+    /// The tick of a first Esc on a running reply; a second one within
+    /// [`ESC_WINDOW`] ticks stops it.
+    esc_armed_at: Option<usize>,
     /// Frames drawn, for the spinner.
     pub ticks: usize,
 }
@@ -255,6 +290,9 @@ impl App {
             popup_closed: false,
             quit_armed: false,
             hint: None,
+            palette: None,
+            metas: std::collections::HashMap::new(),
+            esc_armed_at: None,
             ticks: 0,
         }
     }
@@ -298,6 +336,42 @@ impl App {
         self.quit_armed
     }
 
+    /// Whether a second Esc now stops the running reply.
+    pub fn esc_armed(&self) -> bool {
+        self.busy
+            && self
+                .esc_armed_at
+                .is_some_and(|at| self.ticks.saturating_sub(at) <= ESC_WINDOW)
+    }
+
+    /// The rows of the palette that match what was typed.
+    pub fn palette_rows(&self) -> Vec<PaletteRow> {
+        let Some(palette) = &self.palette else {
+            return Vec::new();
+        };
+        let query = palette.query.trim().to_lowercase();
+        let mut rows: Vec<PaletteRow> = COMMANDS
+            .iter()
+            .filter(|c| self.can_compare || c.name != "/compare")
+            .map(|c| PaletteRow {
+                name: c.name,
+                help: c.help,
+                is_command: true,
+                takes_argument: c.takes_argument,
+            })
+            .collect();
+        rows.push(PaletteRow {
+            name: "Newline",
+            help: "shift+enter, alt+enter or ctrl+j",
+            is_command: false,
+            takes_argument: false,
+        });
+        rows.retain(|r| {
+            r.name.to_lowercase().contains(&query) || r.help.to_lowercase().contains(&query)
+        });
+        rows
+    }
+
     /// Average tokens per second over all replies.
     pub fn average_tokens_per_second(&self) -> Option<f32> {
         (self.decode_steps > 0 && self.decode_seconds > 0.0)
@@ -310,7 +384,12 @@ impl App {
             return Vec::new();
         }
         let was_armed = std::mem::take(&mut self.quit_armed);
+        let esc_was_armed = self.esc_armed();
+        self.esc_armed_at = None;
         self.hint = None;
+        if self.palette.is_some() {
+            return self.on_palette_key(key);
+        }
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
         let alt = key.modifiers.contains(KeyModifiers::ALT);
         let shift = key.modifiers.contains(KeyModifiers::SHIFT);
@@ -325,7 +404,7 @@ impl App {
                 Vec::new()
             }
             KeyCode::Enter => self.on_enter(),
-            KeyCode::Esc => self.on_escape(),
+            KeyCode::Esc => self.on_escape(esc_was_armed),
             KeyCode::Tab => {
                 self.complete_popup();
                 Vec::new()
@@ -470,18 +549,68 @@ impl App {
                 Vec::new()
             }
             'l' => vec![Effect::Redraw],
+            'd' => vec![Effect::Quit],
+            'p' => {
+                self.palette = Some(Palette::default());
+                Vec::new()
+            }
             _ => Vec::new(),
         }
     }
 
-    fn on_escape(&mut self) -> Vec<Effect> {
+    fn on_escape(&mut self, was_armed: bool) -> Vec<Effect> {
         if self.busy {
-            return vec![Effect::Stop];
+            if was_armed {
+                return vec![Effect::Stop];
+            }
+            self.esc_armed_at = Some(self.ticks);
+            return Vec::new();
         }
         if !self.popup().is_empty() {
             self.popup_closed = true;
         } else if self.scroll > 0 {
             self.scroll = 0;
+        }
+        Vec::new()
+    }
+
+    fn on_palette_key(&mut self, key: KeyEvent) -> Vec<Effect> {
+        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        let rows = self.palette_rows();
+        let Some(palette) = self.palette.as_mut() else {
+            return Vec::new();
+        };
+        let count = rows.len().max(1);
+        match key.code {
+            KeyCode::Esc => self.palette = None,
+            KeyCode::Char('d') if ctrl => return vec![Effect::Quit],
+            KeyCode::Char('c' | 'p') if ctrl => self.palette = None,
+            KeyCode::Up => palette.row = (palette.row + count - 1) % count,
+            KeyCode::Down => palette.row = (palette.row + 1) % count,
+            KeyCode::Char('n') if ctrl => palette.row = (palette.row + 1) % count,
+            KeyCode::Backspace => {
+                palette.query.pop();
+                palette.row = 0;
+            }
+            KeyCode::Char(c) if !ctrl => {
+                palette.query.push(c);
+                palette.row = 0;
+            }
+            KeyCode::Enter => {
+                let row = rows
+                    .get(palette.row.min(rows.len().saturating_sub(1)))
+                    .cloned();
+                self.palette = None;
+                if let Some(row) = row.filter(|r| r.is_command) {
+                    if row.takes_argument {
+                        self.set_input(&format!("{} ", row.name));
+                    } else {
+                        self.set_input(row.name);
+                        return self.on_enter();
+                    }
+                }
+            }
+            _ => {}
         }
         Vec::new()
     }
@@ -576,7 +705,7 @@ impl App {
             return self.run_command(&text, command);
         }
         if self.busy {
-            self.hint = Some("wait for the reply, or press Esc to stop it".to_string());
+            self.hint = Some("wait for the reply, or press Esc twice to stop it".to_string());
             return Vec::new();
         }
         self.remember(&text);
@@ -611,7 +740,7 @@ impl App {
         };
         let changes_conversation = matches!(name.as_str(), "/clear" | "/system" | "/compare");
         if self.busy && changes_conversation {
-            self.hint = Some("wait for the reply, or press Esc to stop it".to_string());
+            self.hint = Some("wait for the reply, or press Esc twice to stop it".to_string());
             return Vec::new();
         }
         if !COMMANDS.iter().any(|c| c.name == name) {
@@ -683,6 +812,7 @@ impl App {
 
     fn new_conversation(&mut self) {
         self.entries.clear();
+        self.metas.clear();
         self.context_tokens = 0;
         self.last_tokens_per_second = None;
     }
@@ -734,7 +864,9 @@ impl App {
                 } else {
                     ReplyState::Done
                 };
-                self.finish(who, state);
+                if let Some(at) = self.finish(who, state) {
+                    self.metas.insert(at, stats);
+                }
                 self.replies += 1;
                 self.tokens_generated += stats.new_tokens;
                 self.decode_steps += stats.decode_steps;
@@ -774,12 +906,14 @@ impl App {
     }
 
     /// Marks the reply of `who` that is streaming as ended.
-    fn finish(&mut self, who: Who, state: ReplyState) {
-        if let Some(Entry::Reply { state: s, .. }) = self.entries.iter_mut().rev().find(
+    fn finish(&mut self, who: Who, state: ReplyState) -> Option<usize> {
+        let at = self.entries.iter().rposition(
             |e| matches!(e, Entry::Reply { who: w, state: ReplyState::Streaming, .. } if *w == who),
-        ) {
+        )?;
+        if let Some(Entry::Reply { state: s, .. }) = self.entries.get_mut(at) {
             *s = state;
         }
+        Some(at)
     }
 
     fn streaming_text(&mut self, who: Who) -> Option<&mut String> {
@@ -818,8 +952,9 @@ pub fn help_text(can_compare: bool) -> String {
     lines.extend(
         [
             "keys",
-            "  enter       send            alt-enter   new line in the message",
-            "  esc         stop a reply    ctrl-c      stop, clear, then quit",
+            "  enter       send            shift-enter new line (also alt-enter, ctrl-j)",
+            "  esc esc     stop a reply    ctrl-c      stop, clear, then quit",
+            "  ctrl-p      command list    ctrl-d      quit",
             "  up, down    earlier messages",
             "  pgup, pgdn  scroll (or the mouse wheel)",
         ]
@@ -895,6 +1030,7 @@ mod tests {
             tokens_per_second: Some(40.0),
             decode_steps: tokens - 1,
             decode_seconds: (tokens - 1) as f32 / 40.0,
+            seconds: tokens as f32 / 40.0,
             context_tokens: 100 + tokens,
             stopped: false,
         }
@@ -961,7 +1097,7 @@ mod tests {
         assert_eq!(app.entries.len(), 1);
         assert_eq!(
             app.hint.as_deref(),
-            Some("wait for the reply, or press Esc to stop it")
+            Some("wait for the reply, or press Esc twice to stop it")
         );
     }
 
@@ -986,19 +1122,111 @@ mod tests {
     }
 
     #[test]
-    fn esc_and_ctrl_c_stop_a_streaming_reply() {
-        for with_esc in [true, false] {
-            let mut app = app();
-            type_text(&mut app, "hi");
-            press(&mut app, KeyCode::Enter);
-            let effects = if with_esc {
-                press(&mut app, KeyCode::Esc)
-            } else {
-                ctrl(&mut app, 'c')
-            };
-            assert_eq!(effects, vec![Effect::Stop]);
-            assert!(!app.quit_armed());
-        }
+    fn ctrl_c_stops_a_streaming_reply_at_once() {
+        let mut app = app();
+        type_text(&mut app, "hi");
+        press(&mut app, KeyCode::Enter);
+        assert_eq!(ctrl(&mut app, 'c'), vec![Effect::Stop]);
+        assert!(!app.quit_armed());
+    }
+
+    #[test]
+    fn a_first_esc_arms_and_a_second_esc_stops_the_reply() {
+        let mut app = app();
+        type_text(&mut app, "hi");
+        press(&mut app, KeyCode::Enter);
+        assert!(!app.esc_armed());
+        assert_eq!(press(&mut app, KeyCode::Esc), Vec::new());
+        assert!(app.esc_armed());
+        assert_eq!(press(&mut app, KeyCode::Esc), vec![Effect::Stop]);
+    }
+
+    #[test]
+    fn another_key_or_five_seconds_disarm_the_first_esc() {
+        let mut app = app();
+        type_text(&mut app, "hi");
+        press(&mut app, KeyCode::Enter);
+        press(&mut app, KeyCode::Esc);
+        press(&mut app, KeyCode::Char('x'));
+        assert!(!app.esc_armed());
+        assert_eq!(press(&mut app, KeyCode::Esc), Vec::new());
+        app.ticks += 51;
+        assert!(!app.esc_armed());
+        assert_eq!(press(&mut app, KeyCode::Esc), Vec::new());
+        assert!(app.esc_armed());
+    }
+
+    #[test]
+    fn ctrl_d_quits() {
+        let mut app = app();
+        assert_eq!(ctrl(&mut app, 'd'), vec![Effect::Quit]);
+    }
+
+    #[test]
+    fn ctrl_p_opens_the_palette_and_typing_filters_it() {
+        let mut app = app();
+        assert_eq!(ctrl(&mut app, 'p'), Vec::new());
+        assert!(app.palette.is_some());
+        let names: Vec<&str> = app.palette_rows().iter().map(|r| r.name).collect();
+        assert_eq!(
+            names,
+            vec!["/help", "/clear", "/system", "/stats", "/save", "/quit", "Newline"]
+        );
+        type_text(&mut app, "sav");
+        let names: Vec<&str> = app.palette_rows().iter().map(|r| r.name).collect();
+        assert_eq!(names, vec!["/save"]);
+        // Keys go to the palette, not to the input box.
+        assert_eq!(app.input(), "");
+        press(&mut app, KeyCode::Esc);
+        assert!(app.palette.is_none());
+    }
+
+    #[test]
+    fn the_palette_runs_a_command_or_fills_in_one_that_needs_text() {
+        let mut app = app();
+        ctrl(&mut app, 'p');
+        type_text(&mut app, "stats");
+        press(&mut app, KeyCode::Enter);
+        assert!(app.palette.is_none());
+        assert!(matches!(app.entries.last(), Some(Entry::Notice(t)) if t.starts_with("messages")));
+        ctrl(&mut app, 'p');
+        type_text(&mut app, "system");
+        assert_eq!(press(&mut app, KeyCode::Enter), Vec::new());
+        assert_eq!(app.input(), "/system ");
+        ctrl(&mut app, 'p');
+        type_text(&mut app, "quit");
+        app.on_key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL));
+        assert!(app.palette.is_none());
+        ctrl(&mut app, 'p');
+        type_text(&mut app, "quit");
+        assert_eq!(press(&mut app, KeyCode::Enter), vec![Effect::Quit]);
+    }
+
+    #[test]
+    fn the_palette_keeps_compare_for_an_adapter_and_moves_with_the_arrows() {
+        let mut app = App::new(Header::default(), true, None);
+        ctrl(&mut app, 'p');
+        assert!(app.palette_rows().iter().any(|r| r.name == "/compare"));
+        press(&mut app, KeyCode::Up);
+        let last = app.palette_rows().len() - 1;
+        assert_eq!(app.palette.as_ref().map(|p| p.row), Some(last));
+        press(&mut app, KeyCode::Down);
+        assert_eq!(app.palette.as_ref().map(|p| p.row), Some(0));
+    }
+
+    #[test]
+    fn a_finished_reply_keeps_its_stats_for_the_meta_line() {
+        let mut app = app();
+        type_text(&mut app, "hi");
+        press(&mut app, KeyCode::Enter);
+        app.on_event(Event::Begin(Who::Model));
+        app.on_event(Event::Delta(Who::Model, "Hello".into()));
+        app.on_event(Event::Done(Who::Model, stats(5)));
+        assert_eq!(app.metas.get(&1).map(|m| m.new_tokens), Some(5));
+        app.on_event(Event::TurnEnd);
+        type_text(&mut app, "/clear");
+        press(&mut app, KeyCode::Enter);
+        assert!(app.metas.is_empty());
     }
 
     #[test]

@@ -1,6 +1,6 @@
-//! Colours of the chat screen: the values of opencode's classic dark theme
-//! (MIT licence, github.com/anomalyco/opencode, theme/assets/opencode.json):
-//! near-black background, #141414 panels, a peach accent. One dark theme; on a
+//! Colours of the chat screen: the values of a well known dark terminal theme
+//! (MIT licence): near-black background, #141414 panels, a blue accent for the
+//! user and a warm one for the tuned model. One dark theme; on a
 //! terminal with 256 or only 16 colours the nearest named colours stand in,
 //! and with `NO_COLOR` set the screen uses no colour at all, only bold, dim
 //! and reversed text.
@@ -48,11 +48,14 @@ pub struct Theme {
     pub mode: ColorMode,
     background: Color,
     panel: Color,
+    prompt: Color,
     selected: Color,
     text: Color,
     muted: Color,
     accent: Color,
+    tuned: Color,
     error: Color,
+    warning: Color,
     code: Color,
 }
 
@@ -67,25 +70,31 @@ impl Theme {
         match mode {
             ColorMode::True => Self {
                 mode,
-                background: Color::Rgb(0x0a, 0x0a, 0x0a),
+                background: Color::Rgb(0x08, 0x08, 0x08),
                 panel: Color::Rgb(0x14, 0x14, 0x14),
-                selected: Color::Rgb(0x1e, 0x1e, 0x1e),
-                text: Color::Rgb(0xee, 0xee, 0xee),
+                prompt: Color::Rgb(0x0f, 0x0f, 0x0f),
+                selected: Color::Rgb(0x20, 0x20, 0x20),
+                text: Color::Rgb(0xff, 0xff, 0xff),
                 muted: Color::Rgb(0x80, 0x80, 0x80),
-                accent: Color::Rgb(0xfa, 0xb2, 0x83),
-                error: Color::Rgb(0xe0, 0x6c, 0x75),
-                code: Color::Rgb(0x7f, 0xd8, 0x8f),
+                accent: Color::Rgb(0x76, 0x99, 0xfe),
+                tuned: Color::Rgb(0xec, 0xb0, 0x81),
+                error: Color::Rgb(0xef, 0x6c, 0x6c),
+                warning: Color::Rgb(0xf5, 0xa7, 0x42),
+                code: Color::Rgb(0x9e, 0xe7, 0x7a),
             },
             ColorMode::Ansi256 => Self {
                 mode,
                 background: Color::Indexed(232),
                 panel: Color::Indexed(234),
+                prompt: Color::Indexed(233),
                 selected: Color::Indexed(236),
                 text: Color::Indexed(255),
                 muted: Color::Indexed(244),
-                accent: Color::Indexed(216),
-                error: Color::Indexed(168),
-                code: Color::Indexed(114),
+                accent: Color::Indexed(111),
+                tuned: Color::Indexed(216),
+                error: Color::Indexed(203),
+                warning: Color::Indexed(214),
+                code: Color::Indexed(150),
             },
             // The terminal's own colours: no background is painted, so a
             // light terminal stays readable.
@@ -93,22 +102,28 @@ impl Theme {
                 mode,
                 background: Color::Reset,
                 panel: Color::Reset,
+                prompt: Color::Reset,
                 selected: Color::Reset,
                 text: Color::Reset,
                 muted: Color::DarkGray,
-                accent: Color::Yellow,
+                accent: Color::Blue,
+                tuned: Color::Yellow,
                 error: Color::Red,
-                code: Color::Cyan,
+                warning: Color::Yellow,
+                code: Color::Green,
             },
             ColorMode::Mono => Self {
                 mode,
                 background: Color::Reset,
                 panel: Color::Reset,
+                prompt: Color::Reset,
                 selected: Color::Reset,
                 text: Color::Reset,
                 muted: Color::Reset,
                 accent: Color::Reset,
+                tuned: Color::Reset,
                 error: Color::Reset,
+                warning: Color::Reset,
                 code: Color::Reset,
             },
         }
@@ -123,37 +138,45 @@ impl Theme {
         matches!(self.mode, ColorMode::True | ColorMode::Ansi256)
     }
 
+    fn dim(&self, style: Style) -> Style {
+        if self.mono() {
+            style.add_modifier(Modifier::DIM)
+        } else {
+            style
+        }
+    }
+
     /// Plain text on the screen background.
     pub fn base(&self) -> Style {
         Style::new().fg(self.text).bg(self.background)
     }
 
-    /// Plain text on a raised panel (the user's messages, the input box).
+    /// Plain text on a raised panel (the user's messages, the lists).
     pub fn panel(&self) -> Style {
         Style::new().fg(self.text).bg(self.panel)
     }
 
+    /// Plain text in the input box, a little darker than a panel.
+    pub fn prompt(&self) -> Style {
+        Style::new().fg(self.text).bg(self.prompt)
+    }
+
     /// Less important text.
     pub fn muted(&self) -> Style {
-        let style = Style::new().fg(self.muted).bg(self.background);
-        if self.mono() {
-            style.add_modifier(Modifier::DIM)
-        } else {
-            style
-        }
+        self.dim(Style::new().fg(self.muted).bg(self.background))
     }
 
     /// Less important text on a panel.
     pub fn muted_panel(&self) -> Style {
-        let style = Style::new().fg(self.muted).bg(self.panel);
-        if self.mono() {
-            style.add_modifier(Modifier::DIM)
-        } else {
-            style
-        }
+        self.dim(Style::new().fg(self.muted).bg(self.panel))
     }
 
-    /// The warm accent: bars, the name, the cursor.
+    /// Less important text in the input box.
+    pub fn muted_prompt(&self) -> Style {
+        self.dim(Style::new().fg(self.muted).bg(self.prompt))
+    }
+
+    /// The bar of the user's messages and the streaming cursor.
     pub fn accent(&self) -> Style {
         Style::new()
             .fg(self.accent)
@@ -169,11 +192,43 @@ impl Theme {
             .add_modifier(Modifier::BOLD)
     }
 
+    /// The accent in the input box.
+    pub fn accent_prompt(&self) -> Style {
+        Style::new()
+            .fg(self.accent)
+            .bg(self.prompt)
+            .add_modifier(Modifier::BOLD)
+    }
+
+    /// The warm colour of the model with the adapter in `/compare`.
+    pub fn tuned(&self) -> Style {
+        Style::new()
+            .fg(self.tuned)
+            .bg(self.background)
+            .add_modifier(Modifier::BOLD)
+    }
+
     /// A failed turn.
     pub fn error(&self) -> Style {
         Style::new()
             .fg(self.error)
             .bg(self.background)
+            .add_modifier(Modifier::BOLD)
+    }
+
+    /// A warning: a first Esc waiting for the second, a full context.
+    pub fn warning(&self) -> Style {
+        Style::new()
+            .fg(self.warning)
+            .bg(self.background)
+            .add_modifier(Modifier::BOLD)
+    }
+
+    /// A failed turn, in the input box.
+    pub fn error_prompt(&self) -> Style {
+        Style::new()
+            .fg(self.error)
+            .bg(self.prompt)
             .add_modifier(Modifier::BOLD)
     }
 
@@ -187,7 +242,7 @@ impl Theme {
         Style::new().fg(self.code).bg(self.background)
     }
 
-    /// The highlighted row of the command popup.
+    /// The highlighted row of a list.
     pub fn selected(&self) -> Style {
         let style = Style::new()
             .fg(self.accent)
@@ -204,7 +259,7 @@ impl Theme {
         }
     }
 
-    /// A row of the command popup that is not highlighted.
+    /// A row of a list that is not highlighted.
     pub fn popup(&self) -> Style {
         Style::new().fg(self.text).bg(self.panel)
     }
@@ -262,6 +317,12 @@ mod tests {
             theme.muted_panel(),
             theme.accent(),
             theme.accent_panel(),
+            theme.accent_prompt(),
+            theme.prompt(),
+            theme.muted_prompt(),
+            theme.tuned(),
+            theme.warning(),
+            theme.error_prompt(),
             theme.error(),
             theme.bold(),
             theme.code(),
@@ -276,11 +337,25 @@ mod tests {
     #[test]
     fn the_16_color_theme_uses_only_named_colors() {
         let theme = Theme::new(ColorMode::Ansi16);
-        for style in [theme.muted(), theme.accent(), theme.error(), theme.code()] {
+        for style in [
+            theme.muted(),
+            theme.accent(),
+            theme.tuned(),
+            theme.warning(),
+            theme.error(),
+            theme.code(),
+        ] {
             let named = |c: Option<Color>| {
                 matches!(
                     c,
-                    Some(Color::Reset | Color::DarkGray | Color::Yellow | Color::Red | Color::Cyan)
+                    Some(
+                        Color::Reset
+                            | Color::DarkGray
+                            | Color::Yellow
+                            | Color::Red
+                            | Color::Blue
+                            | Color::Green
+                    )
                 )
             };
             assert!(named(style.fg) && named(style.bg), "{style:?}");
