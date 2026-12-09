@@ -446,6 +446,11 @@ struct DataArgs {
     /// Do not wrap SFT prompts in the ChatML template.
     #[arg(long)]
     no_chat_template: bool,
+    /// For a packed `.bin` with --task pretrain: a file of one byte per
+    /// token, 1 where the loss predicts that token and 0 elsewhere (`pretrain`
+    /// writes one for chat rows). Windows with no 1 are skipped.
+    #[arg(long, hide = true, value_name = "FILE")]
+    loss_mask: Option<PathBuf>,
     /// Temperature of the DPO loss (--task dpo): how strongly the policy is
     /// held to the reference.
     #[arg(long, default_value_t = ferrotensor_trainer::dpo::DEFAULT_BETA, value_name = "BETA")]
@@ -1415,6 +1420,11 @@ fn load_dataset(
         .and_then(|e| e.to_str())
         .unwrap_or_default()
         .to_ascii_lowercase();
+    if args.loss_mask.is_some() && (args.task != Task::Pretrain || ext != "bin") {
+        return Err(unmet(
+            "--loss-mask goes with --task pretrain and a packed .bin --data",
+        ));
+    }
     let chat = !args.no_chat_template;
     let seq = args.seq_len;
     let ds = match (args.task, ext.as_str()) {
@@ -1441,7 +1451,16 @@ fn load_dataset(
                 "--task dpo reads preference pairs, not text examples",
             ))
         }
-        (Task::Pretrain, "bin") => TextDataset::from_token_bin(path, seq)?,
+        (Task::Pretrain, "bin") => match &args.loss_mask {
+            Some(mask_path) => {
+                let tokens = TextDataset::read_token_bin(path)?;
+                let mask = fs::read(mask_path)
+                    .map_err(|e| format!("cannot read {}: {e}", mask_path.display()))?;
+                TextDataset::from_packed_tokens_masked(tokens, mask, seq)
+                    .map_err(|e| unmet(format!("{}: {e}", mask_path.display())))?
+            }
+            None => TextDataset::from_token_bin(path, seq)?,
+        },
         (Task::Pretrain, "json") => {
             let content = fs::read_to_string(path)?;
             if let Ok(tokens) = serde_json::from_str::<Vec<u32>>(&content) {
@@ -4106,6 +4125,7 @@ mod tests {
             seq_len: 64,
             max_samples: None,
             no_chat_template: false,
+            loss_mask: None,
             dpo_beta: ferrotensor_trainer::dpo::DEFAULT_BETA,
         }
     }

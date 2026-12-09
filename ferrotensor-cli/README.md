@@ -123,7 +123,10 @@ On Ubuntu, get `hf` with `sudo apt-get install -y pipx`, then
 - SFT data: `.jsonl` (one object per line) or a `.json` array of
   `{"prompt": ..., "response": ...}` objects, optional `"system"`.
 - Pretraining data (`--task pretrain`): `.txt` lines, a `.json` array of
-  strings or token ids, or packed little-endian `u32` tokens in `.bin`.
+  strings or token ids, or packed little-endian `u32` tokens in `.bin`
+  (with `--loss-mask FILE`, one byte per token, 1 where the token is a loss
+  target). `pretrain --data` also takes chat rows: see
+  [Chat rows](#a-chat-model-from-scratch-chat-rows).
 - Preference data (`--task dpo`): `.jsonl` or a `.json` array of
   `{"prompt": ..., "chosen": ..., "rejected": ...}` objects, optional
   `"system"`. See [Preference tuning](#preference-tuning---task-dpo).
@@ -1083,6 +1086,66 @@ second moment (default 0.999; above 0 and below 1, else exit code 2). Recipes
 for language models often use 0.95. With `--optimizer muon` it applies to the
 AdamW that updates the tensors Muon leaves out. `--resume` takes beta2 and the
 weight decay saved with the optimizer state, so the flags do not change them.
+
+### A chat model from scratch: chat rows
+
+`pretrain --data FILE.jsonl` (or a `.json` array) takes the rows that
+`finetune` takes, `{"prompt": ..., "response": ...}` with an optional
+`"system"`, and also conversations,
+`{"messages": [{"role": "user" | "assistant" | "system", "content": ...}, ...]}`
+(an optional system message first, then user and assistant turns in turn,
+the last one from the assistant). The result is a normal model directory
+that `chat`, `finetune` and `eval` read:
+
+```bash
+cargo run -p ferrotensor-cli --release -- pretrain \
+  --data rows.jsonl --out ./data/models/tiny-chat --tokenizer bpe \
+  --vocab-size 2048 --context 128 --seq-len 128 --layers 4 --hidden 256 --heads 4 \
+  --batch-size 32 --max-steps 488 --lr 1e-3 --warmup-steps 50
+cargo run -p ferrotensor-cli --release -- chat \
+  --model ./data/models/tiny-chat --max-new-tokens 40
+```
+
+- The tokenizer holds `<|im_start|>` and `<|im_end|>` as single ids, the last
+  two of the vocabulary (259 and 260 for the byte-level tokenizer, 2046 and
+  2047 at `--vocab-size 2048`; the count includes them). With `--tokenizer
+  bpe` the merges are learned from the text of the rows, role words and line
+  breaks included, with the two markers left out.
+- Every row is rendered as `finetune` renders it (one source of code), and a
+  conversation as `chat` renders a running conversation: `<|im_start|>role`,
+  a line break, the text, `<|im_end|>`, a line break, for each message. The
+  rendered rows are packed one after the other into windows of `--seq-len`
+  tokens. At `--vocab-size 2048` the frame of one prompt and one response is
+  9 tokens, and each further message adds 5.
+- The loss mask is written as `loss_mask.bin` (one byte per token) next to
+  `tokens.bin`. `--loss-on response` (the default) puts the loss on the
+  response tokens and the closing `<|im_end|>`, on every assistant turn of a
+  conversation; `--loss-on all` puts it on every token. `--loss-on` with a
+  text file exits with 2, and `--json` adds `loss_on`.
+- A `.jsonl` file is read line by line in two passes: the first checks every
+  row and counts the words for BPE, the second renders and writes the token
+  files. The file is never held in memory. `finetune` still reads only prompt
+  and response rows: a `messages` row exits with 2.
+- `--resume` reuses the saved `tokenizer.json` and encodes the rows again
+  into `tokens.bin` and `loss_mask.bin`.
+
+Measured on one NVIDIA A10G (shared AWS g5.4xlarge, Vulkan), data of 47,993
+rows (1,284,502 tokens), BPE vocabulary 2048, context 128, batch 32:
+
+| Model | Steps | Loss on | Train seconds | Loss first to final |
+|---|---:|---|---:|---|
+| 4 x 256, 4 heads (5,245,184 parameters) | 488 | response | 15.0 | 4.9394 to 0.2007 |
+| 4 x 256, 4 heads | 488 | all | 15.5 | 4.8232 to 0.6020 |
+| 6 x 320, 5 heads (11,145,280 parameters) | 977 | response | 55.4 | 4.7215 to 0.1636 |
+| 6 x 320, 5 heads | 977 | all | 55.3 | 4.5808 to 0.5060 |
+
+The final loss with `--loss-on all` is higher because the prompts are in it.
+Scale check on the same machine: 811,618 conversations of 4 to 10 messages
+(500,000,712 bytes of `.jsonl`), `--tokenizer bpe --vocab-size 8192
+--context 512 --layers 2 --hidden 64 --heads 2 --batch-size 4`, 2 steps:
+reading and counting 105.2 s, learning the merges 3.1 s, encoding 177.8 s,
+105,534,774 tokens (`tokens.bin` 422,139,096 bytes, `loss_mask.bin`
+105,534,774 bytes), peak resident memory 2.35 GB.
 
 ### Mixed precision: `--precision f16-mixed`
 

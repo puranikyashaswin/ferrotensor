@@ -53,6 +53,7 @@ ferrotensor generate --model model.ft.gguf --raw --prompt Hello --json  # --mode
 ferrotensor pretrain --data corpus.txt --out outputs/tiny --json  # from random weights; generate --raw loads it
 ferrotensor pretrain --data corpus.txt --out outputs/tiny-bpe --tokenizer bpe --vocab-size 4096 --json  # BPE learned from the corpus
 ferrotensor pretrain --data corpus.txt --out outputs/m100 --params 100m --tokenizer bpe --vocab-size 8192 --json  # sizes picked for about 100M parameters
+ferrotensor pretrain --data rows.jsonl --out outputs/tiny-chat --tokenizer bpe --vocab-size 2048 --context 128 --json  # a chat model from scratch, on the rows `finetune` takes; then `chat --model outputs/tiny-chat`
 ferrotensor pretrain --data corpus.txt --out outputs/tiny-muon --optimizer muon --json  # Muon on the projection matrices, AdamW on the rest
 ferrotensor pretrain --data corpus.txt --out outputs/tiny-mixed --precision f16-mixed --json  # f32 weights, f16 copies for the matmuls, dynamic loss scale
 ```
@@ -110,7 +111,22 @@ its `.state.json` and `.state.safetensors` for `--resume`, `metrics.jsonl` and
   Loss is on response tokens only; prompts are wrapped in ChatML unless
   `--no-chat-template`.
 - Pretraining (`--task pretrain`): `.txt` lines, a `.json` array of strings or
-  token ids, or packed little-endian `u32` tokens in `.bin`.
+  token ids, or packed little-endian `u32` tokens in `.bin`. A `.bin` may come
+  with a loss mask, one byte per token, through `--loss-mask FILE`: only the
+  tokens whose byte is 1 are loss targets.
+- Chat rows for `pretrain --data` (`.jsonl`, or a `.json` array): the rows of
+  the SFT format above, or `{"messages": [{"role": "system" | "user" |
+  "assistant", "content": ...}, ...]}` with an optional system message first,
+  then user and assistant turns in turn, ending with an assistant turn. Each row
+  is rendered as `finetune` and `chat` render it, ChatML around every message,
+  and the rows are packed one after the other. The tokenizer holds
+  `<|im_start|>` and `<|im_end|>` as its last two ids. `pretrain` writes the
+  loss mask as `loss_mask.bin` next to `tokens.bin`: the default
+  `--loss-on response` puts the loss on the response and its closing
+  `<|im_end|>` (every assistant turn of a `messages` row); `--loss-on all`
+  puts it on every token. `finetune` reads only prompt and response rows, not
+  `messages`. A `.jsonl` file is read line by line, in two passes (check and
+  count, then encode), so its size does not set the memory use.
 - Preferences (`--task dpo`, with `train` and `eval`): `.jsonl`, one
   `{"prompt": ..., "chosen": ..., "rejected": ...}` object per line with an
   optional `"system"`, or a `.json` array of them. Wrapped in ChatML as for
@@ -139,7 +155,7 @@ is `null`. On an error stdout carries `{"error": "<message>"}` instead.
 | `merge` | `out_dir`, `merged` (tensors with the adapter added), `copied` (tensors copied byte for byte) |
 | `export-gguf` | `out_file`, `tensors` (tensors in the GGUF file), `merged` (tensors with the `--lora` adapter added; 0 without it); with `--adapter-only`, `adapted` (the weights the adapter changes, each written as a `lora_a` and a `lora_b` tensor) in place of `merged` |
 | `pack` | `out_file`, `gguf_tensors` (tensors in the GGUF part), `tail_tensors` (own copies and adapter tensors in the tail), `tail_bytes`, `file_bytes` |
-| `pretrain` | every `train` key, then `parameters`, `vocab_size` (259 for the byte-level tokenizer, `--vocab-size` for BPE), `tokenizer` (`"byte"` or `"bpe"`) and `optimizer` (`"adamw"` or `"muon"`), `precision` (`"f32"` or `"f16-mixed"`), `shape` (`layers`, `hidden`, `heads`, `mlp_hidden`, `context` of the model built; `--params SIZE` picks the first four, otherwise `--layers`, `--hidden`, `--heads` and `--mlp-hidden` set them) and, with `--precision f16-mixed` only, `f16_tensors` (the weights that have an f16 copy); `loss_scaler` (`scale`, `skipped_steps`, `f16_overflows`) is present when a loss scaler ran |
+| `pretrain` | every `train` key, then `parameters`, `vocab_size` (259 for the byte-level tokenizer, `--vocab-size` for BPE), `tokenizer` (`"byte"` or `"bpe"`), `loss_on` (`"response"` or `"all"` for chat rows; absent for text) and `optimizer` (`"adamw"` or `"muon"`), `precision` (`"f32"` or `"f16-mixed"`), `shape` (`layers`, `hidden`, `heads`, `mlp_hidden`, `context` of the model built; `--params SIZE` picks the first four, otherwise `--layers`, `--hidden`, `--heads` and `--mlp-hidden` set them) and, with `--precision f16-mixed` only, `f16_tensors` (the weights that have an f16 copy); `loss_scaler` (`scale`, `skipped_steps`, `f16_overflows`) is present when a loss scaler ran |
 | `info` | `ferrotensor`, `os`, `arch`, `adapters` (one object per GPU, `selected` marks the one used, `kernel_timing` the mode `--profile` would time kernels in, or null, `cooperative_matrix` the cooperative-matrix shapes it offers: `m`, `n`, `k`, `ab_type`, `cr_type`, `saturating_accumulation`; the device asks for them by default only on a Vulkan NVIDIA GPU, and on any GPU with `FERROTENSOR_EXPERIMENTAL=1`), `coop_default` (`"on"`, `"off"`, `"forced"` or `"refused by self-check"`: whether the cooperative-matrix kernels run on the selected GPU), `checks` (null without `--check`; with it, one entry per kernel check, the cooperative-matrix ones included), and `error` only on failure |
 | `q4-report` | `model`, `group`, `tensors` (one object per 2-D weight, by name: `name`, `shape` as stored, `relative_error`, `max_abs_error`, `groups`, `outlier_groups`, `outlier_fraction`) |
 
