@@ -174,7 +174,10 @@ pub struct PretrainArgs {
     /// plain integer (k, m and b suffixes, any case), from 1m to 2b. Picks
     /// --layers, --hidden, --heads and --mlp-hidden for the vocabulary (head
     /// size 64, MLP 8/3 of the width, the layer count that lands closest) and
-    /// prints the result; conflicts with those four flags.
+    /// prints the result; conflicts with those four flags. The count includes
+    /// the embedding and the head and is kept within 5 percent of SIZE; when
+    /// the vocabulary makes that impossible the run exits with 2 and the
+    /// message names the smallest count, which a smaller --vocab-size lowers.
     #[arg(
         long,
         value_name = "SIZE",
@@ -310,6 +313,10 @@ const PARAMS_HIDDEN_RANGE: std::ops::RangeInclusive<usize> = 128..=2048;
 /// about hidden / 64 layers; the embedding and the head then pull the real
 /// depth a little lower.
 const PARAMS_WIDTH_DIVISOR: f64 = 0.1875;
+/// How far the count of the shape may be from the target, in percent.
+const PARAMS_TOLERANCE_PERCENT: usize = 5;
+/// The fewest decoder blocks `--params` builds.
+const MIN_LAYERS: usize = 2;
 
 /// The four sizes `--params` chooses.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -334,37 +341,77 @@ impl Shape {
     }
 }
 
-/// The shape of about `target` weights for `vocab` tokens. The width is the
-/// multiple of 64 nearest to cbrt(target / 0.1875), kept within 128 to 2048;
-/// the MLP is 8/3 of it, rounded to a multiple of 64; the layer count (at
-/// least 2) is the one whose count, from [`LlamaSize::parameters`], is nearest
-/// to `target`, the smaller on a tie.
-fn shape_for_params(target: usize, vocab: usize) -> Shape {
+/// The shape of about `target` weights for `vocab` tokens, within
+/// [`PARAMS_TOLERANCE_PERCENT`] percent of it.
+///
+/// The count is [`LlamaSize::parameters`], which holds the embedding and the
+/// output head (2 x vocab x hidden) before any layer. The widths are the
+/// multiples of 64 from 128 to 2048, tried from the one nearest to
+/// cbrt(target / 0.1875) outwards (the smaller on a tie). At each width the
+/// MLP is 8/3 of it, rounded to a multiple of 64, and the layer count (at
+/// least 2) is the one whose count is nearest to `target`, the smaller on a
+/// tie. The first width whose count is within the tolerance wins.
+///
+/// # Errors
+/// When no width lands within the tolerance. That happens when the tables of
+/// `vocab` tokens alone are above the target, and also when the target sits
+/// between two layer counts of the narrowest widths. The message names the
+/// nearest count and the smallest count that can be built.
+fn shape_for_params(target: usize, vocab: usize) -> std::result::Result<Shape, String> {
     let unit = PARAMS_HEAD_SIZE as f64;
-    let width = (target as f64 / PARAMS_WIDTH_DIVISOR).cbrt();
-    let hidden = (((width / unit).round() as usize) * PARAMS_HEAD_SIZE)
-        .clamp(*PARAMS_HIDDEN_RANGE.start(), *PARAMS_HIDDEN_RANGE.end());
-    let mlp_hidden = ((hidden as f64 * 8.0 / 3.0 / unit).round() as usize) * PARAMS_HEAD_SIZE;
-    let shape = |layers| Shape {
+    let ideal = (target as f64 / PARAMS_WIDTH_DIVISOR).cbrt();
+    let shape_at = |hidden: usize, layers: usize| Shape {
         layers,
         hidden,
         heads: hidden / PARAMS_HEAD_SIZE,
-        mlp_hidden,
+        mlp_hidden: ((hidden as f64 * 8.0 / 3.0 / unit).round() as usize) * PARAMS_HEAD_SIZE,
     };
-    let mut best = shape(2);
-    let mut best_gap = usize::MAX;
-    for layers in 2.. {
-        let count = shape(layers).size(1, vocab).parameters();
-        let gap = count.abs_diff(target);
-        if gap < best_gap {
-            best = shape(layers);
-            best_gap = gap;
+    let count = |shape: Shape| shape.size(1, vocab).parameters();
+    let mut widths: Vec<usize> = PARAMS_HIDDEN_RANGE.step_by(PARAMS_HEAD_SIZE).collect();
+    widths.sort_by(|a, b| {
+        let distance = |w: &usize| (*w as f64 - ideal).abs();
+        distance(a).total_cmp(&distance(b)).then_with(|| a.cmp(b))
+    });
+    let mut nearest: Option<(usize, Shape)> = None;
+    for hidden in widths {
+        // The count is the tables and the norm (no layers) plus `layers`
+        // times the weights of one layer, so the nearest layer count follows
+        // from two counts.
+        let fixed = count(shape_at(hidden, 0));
+        let per_layer = count(shape_at(hidden, 1)) - fixed;
+        let below = (target.saturating_sub(fixed) / per_layer).max(MIN_LAYERS);
+        let layers = if count(shape_at(hidden, below + 1)).abs_diff(target)
+            < count(shape_at(hidden, below)).abs_diff(target)
+        {
+            below + 1
+        } else {
+            below
+        };
+        let shape = shape_at(hidden, layers);
+        let gap = count(shape).abs_diff(target);
+        if gap * 100 <= target * PARAMS_TOLERANCE_PERCENT {
+            return Ok(shape);
         }
-        if count >= target {
-            break;
+        if nearest.is_none_or(|(best, _)| gap < best) {
+            nearest = Some((gap, shape));
         }
     }
-    best
+    let smallest = shape_at(*PARAMS_HIDDEN_RANGE.start(), MIN_LAYERS);
+    let nearest = nearest.map_or(smallest, |(_, shape)| shape);
+    Err(format!(
+        "--params {} cannot be reached with a vocabulary of {} tokens: no shape lands within \
+         {PARAMS_TOLERANCE_PERCENT} percent of it. The nearest model has {} parameters ({} layers, \
+         hidden {}) and the smallest that can be built has {} ({} layers, hidden {}); a smaller \
+         --vocab-size lowers every count",
+        with_commas(target),
+        with_commas(vocab),
+        with_commas(count(nearest)),
+        nearest.layers,
+        nearest.hidden,
+        with_commas(count(smallest)),
+        smallest.layers,
+        smallest.hidden,
+    ))
 }
 
 /// Reads a `--params` value: an integer, or a number with a `k`, `m` or `b`
@@ -456,7 +503,7 @@ fn model_size(args: &PretrainArgs) -> Result<LlamaSize> {
             return Err(unmet("--context must be positive"));
         }
         let vocab = vocab_size(args)?;
-        let shape = shape_for_params(target, vocab);
+        let shape = shape_for_params(target, vocab).map_err(unmet)?;
         check_head_size(shape.hidden, shape.heads)?;
         return Ok(shape.size(args.context, vocab));
     }
@@ -752,6 +799,7 @@ fn write_tokens(
 }
 
 #[cfg(test)]
+#[allow(clippy::expect_used)]
 mod tests {
     use super::*;
 
@@ -801,7 +849,7 @@ mod tests {
             (1_000_000_000, 27, 1728, 27, 4608, 995_865_408),
         ];
         for (target, layers, hidden, heads, mlp_hidden, count) in cases {
-            let shape = shape_for_params(target, 8192);
+            let shape = shape_for_params(target, 8192).expect("a preset is reachable");
             assert_eq!(
                 shape,
                 Shape {
@@ -818,10 +866,165 @@ mod tests {
         }
     }
 
+    /// The parameter count of a model, written out from the architecture and
+    /// not taken from `LlamaSize`: the embedding table (vocab x hidden), per
+    /// layer the four attention projections (4 h^2), the three MLP projections
+    /// (3 h m) and the two norm scales (2 h), the final norm (h), and the output
+    /// head (vocab x hidden). The head is its own matrix: the model builder
+    /// writes `lm_head.weight` and `tie_word_embeddings` is false.
+    fn architecture_count(shape: Shape, vocab: usize) -> usize {
+        let (h, m, layers) = (shape.hidden, shape.mlp_hidden, shape.layers);
+        let embedding = vocab * h;
+        let per_layer = 4 * h * h + 3 * h * m + 2 * h;
+        let head = vocab * h;
+        embedding + layers * per_layer + h + head
+    }
+
+    /// The fewest weights any shape of `--params` can have at `vocab`: two
+    /// layers at the narrowest width, 128, with an MLP of 320.
+    fn smallest_count(vocab: usize) -> usize {
+        architecture_count(
+            Shape {
+                layers: 2,
+                hidden: 128,
+                heads: 2,
+                mlp_hidden: 320,
+            },
+            vocab,
+        )
+    }
+
+    fn within_five_percent(count: usize, target: usize) -> bool {
+        count.abs_diff(target) * 20 <= target
+    }
+
+    /// Whether any width from 128 to 2048 (multiples of 64, MLP 8/3 of the
+    /// width rounded to 64) and any layer count from 2 up has a count within
+    /// 5 percent of `target`: a search over every shape, with no rule.
+    fn some_shape_is_within_five_percent(target: usize, vocab: usize) -> bool {
+        (128..=2048).step_by(64).any(|hidden| {
+            let mlp_hidden = ((hidden as f64 * 8.0 / 3.0 / 64.0).round() as usize) * 64;
+            (2..)
+                .map(|layers| {
+                    architecture_count(
+                        Shape {
+                            layers,
+                            hidden,
+                            heads: hidden / 64,
+                            mlp_hidden,
+                        },
+                        vocab,
+                    )
+                })
+                .take_while(|&count| count <= target * 2)
+                .any(|count| within_five_percent(count, target))
+        })
+    }
+
+    #[test]
+    fn the_architecture_count_agrees_with_the_model_builder() {
+        let shape = Shape {
+            layers: 10,
+            hidden: 832,
+            heads: 13,
+            mlp_hidden: 2240,
+        };
+        assert_eq!(architecture_count(shape, 8192), 97_248_320);
+        assert_eq!(shape.size(256, 8192).parameters(), 97_248_320);
+        assert_eq!(smallest_count(32_000), 8_569_472);
+    }
+
+    /// Every preset at every vocabulary the docs and the tests use: the solved
+    /// shape has the target's count within 5 percent, or the solver refuses
+    /// because a search over every width and depth finds none.
+    #[test]
+    fn every_preset_at_every_vocabulary_is_within_five_percent_or_refused() {
+        for preset in ["10m", "100m", "350m", "1b", "2b"] {
+            let target = parse_params(preset).expect("a preset parses");
+            for vocab in [259, 2048, 8192, 32_000] {
+                match shape_for_params(target, vocab) {
+                    Ok(shape) => {
+                        let count = architecture_count(shape, vocab);
+                        assert!(
+                            within_five_percent(count, target),
+                            "{preset} at vocabulary {vocab}: {shape:?} has {count} parameters"
+                        );
+                    }
+                    Err(_) => assert!(
+                        !some_shape_is_within_five_percent(target, vocab),
+                        "{preset} at vocabulary {vocab} was refused, but a shape fits"
+                    ),
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn small_and_odd_targets_are_within_five_percent_or_refused_at_every_vocabulary() {
+        for target in [
+            1_000_000,
+            1_500_000,
+            3_000_000,
+            6_000_000,
+            25_000_000,
+            50_000_000,
+            135_000_000,
+            700_000_000,
+            1_500_000_000,
+        ] {
+            for vocab in [259, 2048, 8192, 32_000] {
+                match shape_for_params(target, vocab) {
+                    Ok(shape) => {
+                        let count = architecture_count(shape, vocab);
+                        assert!(
+                            within_five_percent(count, target),
+                            "{target} at vocabulary {vocab}: {shape:?} has {count} parameters"
+                        );
+                    }
+                    Err(_) => assert!(
+                        !some_shape_is_within_five_percent(target, vocab),
+                        "{target} at vocabulary {vocab} was refused, but a shape fits"
+                    ),
+                }
+            }
+        }
+    }
+
+    /// The reviewer's first case. At vocabulary 32,000 the embedding and the
+    /// head alone are 8,192,000 weights at the narrowest width, so one million
+    /// cannot be reached: the smallest model has 8,569,472 (2 layers, hidden
+    /// 128, MLP 320: 2 x 32,000 x 128 + 128 + 2 x 188,672).
+    #[test]
+    fn a_target_below_the_embedding_is_refused_with_the_smallest_count() {
+        let message =
+            shape_for_params(1_000_000, 32_000).expect_err("1m cannot hold a 32,000 vocabulary");
+        assert!(message.contains("8,569,472"), "{message}");
+        assert!(message.contains("--vocab-size"), "{message}");
+    }
+
+    /// The reviewer's second case, `--params 10m` at vocabulary 32,000: the
+    /// tables are 8,192,128 weights, a layer at hidden 128 (MLP 320) is
+    /// 4 x 16,384 + 3 x 128 x 320 + 256 = 188,672, and 10 layers give
+    /// 10,078,848 (0.8 percent over; 9 layers would be 1.1 percent under).
+    #[test]
+    fn ten_million_at_a_32000_vocabulary_is_the_narrow_deep_model() {
+        let shape = shape_for_params(10_000_000, 32_000).expect("10m is reachable at 32,000");
+        assert_eq!(
+            shape,
+            Shape {
+                layers: 10,
+                hidden: 128,
+                heads: 2,
+                mlp_hidden: 320
+            }
+        );
+        assert_eq!(architecture_count(shape, 32_000), 10_078_848);
+    }
+
     #[test]
     fn the_largest_target_keeps_the_hidden_size_at_2048() {
         // cbrt(2e9 / 0.1875) = 2200 clamps to 2048; m = 5440; 39 layers.
-        let shape = shape_for_params(2_000_000_000, 8192);
+        let shape = shape_for_params(2_000_000_000, 8192).expect("2b is reachable");
         assert_eq!(
             shape,
             Shape {
@@ -838,7 +1041,14 @@ mod tests {
     fn every_picked_shape_passes_the_size_rules_of_pretrain() {
         for target in [1_000_000, 3_000_000, 25_000_000, 135_000_000, 700_000_000] {
             for vocab in [259, 4096, 32_000] {
-                let shape = shape_for_params(target, vocab);
+                // A target below the tables of a large vocabulary is refused.
+                let Ok(shape) = shape_for_params(target, vocab) else {
+                    assert!(
+                        !some_shape_is_within_five_percent(target, vocab),
+                        "{target} {vocab}"
+                    );
+                    continue;
+                };
                 assert!(shape.layers >= 2, "{target} {vocab}");
                 assert!((128..=2048).contains(&shape.hidden), "{target} {vocab}");
                 assert_eq!(shape.hidden % 64, 0);
