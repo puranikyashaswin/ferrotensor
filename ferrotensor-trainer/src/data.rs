@@ -345,7 +345,7 @@ pub fn build_sft_example(
 
 /// The tokens of one SFT row in the ChatML template: the prompt turns up to
 /// the assistant header, and the response followed by the end-of-turn token.
-/// [`build_sft_example`] and [`pack_sft_stream`] both render a row with this,
+/// [`build_sft_example`] and [`append_chat_row`] both render a row with this,
 /// so `finetune` and `pretrain` train on the same tokens.
 ///
 /// # Errors
