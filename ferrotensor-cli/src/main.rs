@@ -19,6 +19,7 @@
 //! ```
 
 mod chat;
+mod chat_tui;
 mod classify;
 mod dpo;
 mod export_gguf;
@@ -939,6 +940,12 @@ struct Loaded {
 }
 
 async fn load_base(args: &ModelArgs, timing: KernelTiming) -> Result<Loaded> {
+    load_base_with(args, timing, false).await
+}
+
+/// [`load_base`]; with `quiet` it prints nothing to stderr, for a load while a
+/// full-screen chat owns the terminal.
+async fn load_base_with(args: &ModelArgs, timing: KernelTiming, quiet: bool) -> Result<Loaded> {
     let source = open_model(&args.model)?;
     let config = source.config()?;
     family_spec(&config).map_err(|e| unmet(format!("{}: {e}", source.config_label().display())))?;
@@ -963,16 +970,18 @@ async fn load_base(args: &ModelArgs, timing: KernelTiming) -> Result<Loaded> {
     };
     let ctx = Arc::new(WgpuContext::try_new_with_timing(power, fallback, timing).await?);
     let engine = Arc::new(ComputeEngine::new(&ctx));
-    eprintln!("device: {}", ctx.adapter_info());
-    eprintln!(
-        "model:  {} ({} layers, hidden {}, vocab {})",
-        dir.display(),
-        config.num_hidden_layers,
-        config.hidden_size,
-        config.vocab_size
-    );
+    if !quiet {
+        eprintln!("device: {}", ctx.adapter_info());
+        eprintln!(
+            "model:  {} ({} layers, hidden {}, vocab {})",
+            dir.display(),
+            config.num_hidden_layers,
+            config.hidden_size,
+            config.vocab_size
+        );
+    }
     let q4 = args.q4_selection();
-    if let Some(q4) = &q4 {
+    if let Some(q4) = q4.as_ref().filter(|_| !quiet) {
         eprintln!(
             "weights: 4-bit {} (skip {}) in groups of {}, other linear weights f16",
             q4.modules.join(","),
@@ -984,7 +993,7 @@ async fn load_base(args: &ModelArgs, timing: KernelTiming) -> Result<Loaded> {
             q4.group.size()
         );
     }
-    if args.q8_weights {
+    if args.q8_weights && !quiet {
         eprintln!(
             "weights: 8-bit (groups of 32) for every linear weight, lm_head included; embedding table f16"
         );

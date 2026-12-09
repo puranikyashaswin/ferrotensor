@@ -178,7 +178,7 @@ pub struct ModelShape {
 }
 
 impl ModelShape {
-    fn from_config(name: String, config: &Lfm2Config) -> Self {
+    pub(crate) fn from_config(name: String, config: &Lfm2Config) -> Self {
         Self {
             name,
             hidden: config.hidden_size,
