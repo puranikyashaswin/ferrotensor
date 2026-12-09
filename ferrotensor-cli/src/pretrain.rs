@@ -106,8 +106,27 @@ pub(crate) fn check_resume_precision(
     }
 }
 
-/// The optimizer `kind` for the trainable `params`, at learning rate `lr`
-/// and decoupled weight decay `weight_decay`.
+/// The default second-moment decay of AdamW.
+pub(crate) const DEFAULT_ADAM_BETA2: f32 = 0.999;
+
+/// Refuses an `--adam-beta2` outside the open interval from 0 to 1.
+///
+/// # Errors
+///
+/// When `beta2` is 0 or less, 1 or more, or not a number.
+pub(crate) fn check_adam_beta2(beta2: f32) -> Result<()> {
+    if beta2 > 0.0 && (0.0..1.0).contains(&beta2) {
+        Ok(())
+    } else {
+        Err(unmet(format!(
+            "--adam-beta2 must be above 0 and below 1, got {beta2}"
+        )))
+    }
+}
+
+/// The optimizer `kind` for the trainable `params`, at learning rate `lr`,
+/// decoupled weight decay `weight_decay` (AdamW applies it to the tensors of
+/// two or more dimensions only) and AdamW's second-moment decay `adam_beta2`.
 ///
 /// # Errors
 ///
@@ -117,12 +136,14 @@ pub(crate) fn build_optimizer(
     engine: Arc<ComputeEngine>,
     lr: f32,
     weight_decay: f32,
+    adam_beta2: f32,
     params: &HashMap<String, Tensor>,
 ) -> Result<Box<dyn Optimizer>> {
     match kind {
         OptimizerKind::Adamw => {
             let mut optimizer = AdamW::new(engine, lr);
             optimizer.weight_decay = weight_decay;
+            optimizer.beta2 = adam_beta2;
             Ok(Box::new(optimizer))
         }
         OptimizerKind::Muon => {
@@ -133,6 +154,7 @@ pub(crate) fn build_optimizer(
                 ));
             }
             optimizer.set_weight_decay(weight_decay);
+            optimizer.set_adam_beta2(adam_beta2);
             let matrices = optimizer.matrix_count();
             eprintln!(
                 "optimizer: muon on {matrices} projection matrices, adamw on {} other tensors",
@@ -207,10 +229,16 @@ pub struct PretrainArgs {
     /// Clip the global gradient norm.
     #[arg(long, default_value_t = 1.0)]
     grad_clip: f32,
-    /// Weight decay, decoupled from the gradient step; AdamW applies it to
-    /// every weight, also the norm scales and the embedding.
+    /// Weight decay, decoupled from the gradient step; applied to the tensors
+    /// of two or more dimensions (weight matrices and the embedding), not to
+    /// the norm scales.
     #[arg(long, default_value_t = 0.0)]
     weight_decay: f32,
+    /// AdamW's decay of the second moment, above 0 and below 1. Recipes for
+    /// language models often use 0.95. --resume takes the value saved with
+    /// the optimizer state.
+    #[arg(long, default_value_t = DEFAULT_ADAM_BETA2, allow_negative_numbers = true)]
+    adam_beta2: f32,
     /// Optimizer. `muon` updates the 2-D projection weights of the decoder
     /// blocks with orthogonalised momentum (Newton-Schulz, 5 steps, scaled
     /// to the update size of AdamW, so --lr and --weight-decay mean the same
@@ -351,6 +379,7 @@ fn train_args(args: &PretrainArgs, seq_len: usize) -> TrainArgs {
         grad_accum: args.grad_accum,
         grad_clip: args.grad_clip,
         weight_decay: args.weight_decay,
+        adam_beta2: args.adam_beta2,
         optimizer: args.optimizer,
         precision: args.precision,
         lora_rank: 8,
@@ -383,6 +412,7 @@ fn train_args(args: &PretrainArgs, seq_len: usize) -> TrainArgs {
 /// random model in [`INIT_DIR`] (unless resuming), encodes the corpus,
 /// trains, and exports the trained weights as `model.safetensors`.
 pub async fn run(args: PretrainArgs) -> Result<()> {
+    check_adam_beta2(args.adam_beta2)?;
     let size = model_size(&args)?;
     let seq_len = args.seq_len.unwrap_or(args.context);
     if !(2..=args.context).contains(&seq_len) {
@@ -596,5 +626,30 @@ mod tests {
             Err(message) if message.contains("--precision f32")
         ));
         assert!(check_resume_precision("f16-mixed", Precision::F32).is_err());
+    }
+
+    #[test]
+    fn adam_beta2_must_lie_above_zero_and_below_one() {
+        for ok in [0.5, 0.9, 0.95, 0.999, 0.999_999] {
+            assert!(check_adam_beta2(ok).is_ok(), "{ok}");
+        }
+        for bad in [
+            0.0,
+            1.0,
+            -0.1,
+            1.5,
+            f32::NAN,
+            f32::INFINITY,
+            f32::NEG_INFINITY,
+        ] {
+            assert!(
+                matches!(
+                    check_adam_beta2(bad),
+                    Err(message) if message.to_string().contains("--adam-beta2 must be above 0 and below 1")
+                ),
+                "{bad}"
+            );
+        }
+        assert_eq!(DEFAULT_ADAM_BETA2, 0.999);
     }
 }

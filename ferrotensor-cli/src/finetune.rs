@@ -159,6 +159,7 @@ pub fn run(args: FinetuneArgs, user_set: UserSet) -> Result<()> {
             "finetune picks the memory settings itself; drop --lite or use train --lite",
         ));
     }
+    crate::pretrain::check_adam_beta2(train_args.adam_beta2)?;
     crate::lora_variants::validate(
         train_args.rslora,
         train_args.lora_plus_ratio,
@@ -289,6 +290,14 @@ mod tests {
             precision: Precision::F16,
             checkpointing,
         }
+    }
+
+    #[test]
+    fn adam_beta2_defaults_to_0_999_and_takes_a_value() {
+        let (args, _) = parse(&[]);
+        assert_eq!(args.adam_beta2, 0.999);
+        let (args, _) = parse(&["--adam-beta2", "0.95"]);
+        assert_eq!(args.adam_beta2, 0.95);
     }
 
     #[test]
