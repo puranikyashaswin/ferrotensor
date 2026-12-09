@@ -530,7 +530,7 @@ pub enum BudgetSource {
 }
 
 impl BudgetSource {
-    fn as_str(self) -> &'static str {
+    pub(crate) fn as_str(self) -> &'static str {
         match self {
             Self::Measured => "measured",
             Self::Assumed => "assumed",
@@ -837,15 +837,12 @@ pub fn plan_training(
     })
 }
 
-/// The selected GPU adapter and the memory budget for it.
-fn machine_budget(
-    flags: &BudgetArgs,
-) -> Result<(Option<AdapterReport>, Budget), Box<dyn std::error::Error>> {
+/// The selected GPU adapter and the memory budget for it, or `None` when
+/// there is no adapter and no budget flag to take a budget from.
+pub(crate) fn known_budget(flags: &BudgetArgs) -> Option<(Option<AdapterReport>, Budget)> {
     let adapter = adapters::list_adapters().into_iter().find(|a| a.selected);
     if adapter.is_none() && flags.memory_mib.is_none() && flags.vram_mib.is_none() {
-        return Err(crate::unmet(
-            "no GPU adapter found; pass --memory-mib to plan for another machine",
-        ));
+        return None;
     }
     let budget = budget(
         flags,
@@ -853,7 +850,16 @@ fn machine_budget(
         total_ram_mib(),
         nvidia_smi_total_mib,
     );
-    Ok((adapter, budget))
+    Some((adapter, budget))
+}
+
+/// The selected GPU adapter and the memory budget for it.
+fn machine_budget(
+    flags: &BudgetArgs,
+) -> Result<(Option<AdapterReport>, Budget), Box<dyn std::error::Error>> {
+    known_budget(flags).ok_or_else(|| {
+        crate::unmet("no GPU adapter found; pass --memory-mib to plan for another machine")
+    })
 }
 
 fn push_common_notes(notes: &mut Vec<String>, budget: &Budget) {

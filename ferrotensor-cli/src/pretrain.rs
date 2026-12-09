@@ -3,12 +3,13 @@
 //! learned from the same file, leaving a model directory that `generate`
 //! loads.
 
+use crate::plan::{Budget, BudgetArgs};
 use crate::{
     print_json, train, unmet, DataArgs, Device, Interrupted, KvCacheArgs, ModelArgs, Q4Args,
     Result, Task, TrainArgs, TrainSummary,
 };
 use clap::{Args, ValueEnum};
-use ferrotensor_autograd::{AdamW, Muon, Optimizer, Tensor};
+use ferrotensor_autograd::{is_muon_param, AdamW, Muon, Optimizer, Tensor};
 use ferrotensor_backend::ComputeEngine;
 use ferrotensor_loader::tokenizer::{
     byte_level_tokenizer_json, train_byte_level_bpe, Tokenizer, BYTE_LEVEL_FIRST_BYTE_ID,
@@ -258,6 +259,15 @@ pub struct PretrainArgs {
     /// activations.
     #[arg(long)]
     checkpoint_blocks: bool,
+    #[command(flatten)]
+    budget: BudgetArgs,
+    /// Train although the weights, gradients and optimizer state of the model
+    /// alone (16 bytes per weight with AdamW) are larger than the memory
+    /// budget, which --memory-mib and --vram-mib set; without --force that
+    /// run exits with 2 before it reads --data. The run is expected to fail
+    /// when the GPU runs out of memory.
+    #[arg(long)]
+    force: bool,
     /// Print one JSON summary to stdout when the run ends; everything else
     /// goes to stderr.
     #[arg(long)]
@@ -479,6 +489,72 @@ fn vocab_size(args: &PretrainArgs) -> Result<usize> {
     }
 }
 
+/// Bytes per MiB.
+const MIB: u64 = 1024 * 1024;
+
+/// The GPU memory that the weights, the gradients and the optimizer moments
+/// of `size` take, and no activation, batch or temporary buffer: a run needs
+/// at least this much. Every value has an f32 weight and an f32 gradient (8
+/// bytes) and AdamW's two f32 moments (8 bytes); Muon keeps one moment (4
+/// bytes) for each block projection, as [`is_muon_param`] selects them.
+/// `--precision f16-mixed` adds an f16 copy (2 bytes) of each block
+/// projection and of the output head.
+fn training_floor_bytes(size: &LlamaSize, optimizer: OptimizerKind, precision: Precision) -> u64 {
+    size.tensor_shapes()
+        .iter()
+        .map(|(name, shape)| {
+            let values = shape.iter().product::<usize>() as u64;
+            let projection = is_muon_param(name, shape);
+            let moments = if projection && optimizer == OptimizerKind::Muon {
+                4
+            } else {
+                8
+            };
+            let half_copy =
+                if precision == Precision::F16Mixed && (projection || name == "lm_head.weight") {
+                    2
+                } else {
+                    0
+                };
+            values * (8 + moments + half_copy)
+        })
+        .sum()
+}
+
+/// Refuses a run whose `floor_bytes` (see [`training_floor_bytes`]) are more
+/// than the memory budget, unless `force` is set, which prints the
+/// shortfall and goes on.
+///
+/// # Errors
+/// An exit-code-2 error that names the needed MiB, the budget and where it
+/// came from.
+fn check_training_floor(
+    parameters: usize,
+    floor_bytes: u64,
+    budget: &Budget,
+    force: bool,
+) -> Result<()> {
+    if floor_bytes <= budget.mib.saturating_mul(MIB) {
+        return Ok(());
+    }
+    let shortfall = format!(
+        "a model of {} parameters needs at least {} MiB on the GPU for its weights, gradients \
+         and optimizer state alone, and the memory budget is {} MiB ({}: {})",
+        with_commas(parameters),
+        with_commas(floor_bytes.div_ceil(MIB) as usize),
+        with_commas(budget.mib as usize),
+        budget.source.as_str(),
+        budget.reason
+    );
+    if !force {
+        return Err(unmet(format!(
+            "{shortfall}; pass --force to train anyway, or --memory-mib to set the budget"
+        )));
+    }
+    eprintln!("pretrain: {shortfall}; training anyway (--force)");
+    Ok(())
+}
+
 /// Whether `hidden` split into `heads` heads gives a head size that RoPE
 /// (even) and the attention kernel (at most 128) accept.
 fn check_head_size(hidden: usize, heads: usize) -> Result<()> {
@@ -639,6 +715,12 @@ pub async fn run(args: PretrainArgs) -> Result<()> {
             "{} already holds a model; pass --resume to continue it, or choose a new --out",
             args.out.display()
         )));
+    }
+    // The budget is only known with an adapter or a budget flag; without
+    // either, `train` reports the missing GPU.
+    if let Some((_, budget)) = crate::plan::known_budget(&args.budget) {
+        let floor = training_floor_bytes(&size, args.optimizer, args.precision);
+        check_training_floor(size.parameters(), floor, &budget, args.force)?;
     }
     tokenize_corpus(&args, &size)?;
 
@@ -1091,5 +1173,92 @@ mod tests {
         assert_eq!(with_commas(999), "999");
         assert_eq!(with_commas(1_000), "1,000");
         assert_eq!(with_commas(97_248_320), "97,248,320");
+    }
+
+    /// The 1b preset shape at vocabulary 8192: 27 layers, hidden 1728, MLP
+    /// 4608, 995,865,408 parameters (counted by hand in the shape test above).
+    fn one_billion() -> LlamaSize {
+        Shape {
+            layers: 27,
+            hidden: 1728,
+            heads: 27,
+            mlp_hidden: 4608,
+        }
+        .size(512, 8192)
+    }
+
+    fn in_mib(bytes: u64) -> u64 {
+        bytes.div_ceil(1024 * 1024)
+    }
+
+    /// Four f32 copies of every weight: the weight, its gradient and the two
+    /// AdamW moments, 16 bytes each. 995,865,408 x 16 = 15,933,846,528 bytes,
+    /// which is 15,195.7 MiB and rounds up to 15,196 MiB.
+    #[test]
+    fn the_floor_of_the_1b_shape_is_four_f32_copies() {
+        let bytes = training_floor_bytes(&one_billion(), OptimizerKind::Adamw, Precision::F32);
+        assert_eq!(bytes, 15_933_846_528);
+        assert_eq!(in_mib(bytes), 15_196);
+    }
+
+    /// `--precision f16-mixed` keeps an f16 copy (2 bytes) of every block
+    /// projection and of the output head, and none of the embedding or the
+    /// norms: 27 x (4 x 1728^2 + 3 x 1728 x 4608) = 967,458,816 block weights
+    /// plus 8192 x 1728 = 14,155,776 head weights, 981,614,592 in all, so
+    /// 1,963,229,184 bytes on top of the f32 floor: 17,897,075,712 bytes,
+    /// 17,068.0 MiB, rounded up to 17,068.
+    #[test]
+    fn f16_mixed_adds_two_bytes_for_every_projection_and_the_head() {
+        let bytes = training_floor_bytes(&one_billion(), OptimizerKind::Adamw, Precision::F16Mixed);
+        assert_eq!(bytes, 15_933_846_528 + 1_963_229_184);
+        assert_eq!(in_mib(bytes), 17_068);
+    }
+
+    /// Muon keeps one momentum buffer for each of the 967,458,816 block
+    /// projection weights (12 bytes each with the weight and the gradient)
+    /// and AdamW's two for the other 28,406,592 (16 bytes each):
+    /// 11,609,505,792 + 454,505,472 = 12,064,011,264 bytes, 11,505.1 MiB.
+    #[test]
+    fn muon_needs_one_moment_less_on_the_projections() {
+        let bytes = training_floor_bytes(&one_billion(), OptimizerKind::Muon, Precision::F32);
+        assert_eq!(bytes, 12_064_011_264);
+        assert_eq!(in_mib(bytes), 11_506);
+    }
+
+    fn user_budget(mib: u64) -> crate::plan::Budget {
+        crate::plan::Budget {
+            mib,
+            source: crate::plan::BudgetSource::User,
+            reason: "set with --memory-mib".to_string(),
+        }
+    }
+
+    /// The 2b shape at vocabulary 8192 has 1,991,538,688 parameters: 31,864,619,008
+    /// bytes, 30,388.5 MiB, against a budget of 24,000.
+    #[test]
+    fn a_floor_over_the_budget_is_refused_with_the_need_the_budget_and_its_source() {
+        let floor = 1_991_538_688u64 * 16;
+        let error = check_training_floor(1_991_538_688, floor, &user_budget(24_000), false)
+            .expect_err("30,389 MiB does not fit 24,000 MiB")
+            .to_string();
+        for part in [
+            "1,991,538,688 parameters",
+            "30,389 MiB",
+            "24,000 MiB",
+            "set with --memory-mib",
+            "--force",
+        ] {
+            assert!(error.contains(part), "{part:?} missing from: {error}");
+        }
+    }
+
+    #[test]
+    fn a_floor_at_or_under_the_budget_passes_and_force_passes_a_refusal() {
+        let floor = 995_865_408u64 * 16;
+        assert!(check_training_floor(995_865_408, floor, &user_budget(24_000), false).is_ok());
+        // Exactly the budget in bytes still fits; one byte more does not.
+        assert!(check_training_floor(1, 1024 * 1024 * 100, &user_budget(100), false).is_ok());
+        assert!(check_training_floor(1, 1024 * 1024 * 100 + 1, &user_budget(100), false).is_err());
+        assert!(check_training_floor(1, 1024 * 1024 * 100 + 1, &user_budget(100), true).is_ok());
     }
 }
