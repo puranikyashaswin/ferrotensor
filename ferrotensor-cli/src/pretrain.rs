@@ -18,12 +18,14 @@ use ferrotensor_loader::tokenizer::{
     BYTE_LEVEL_FIRST_BYTE_ID, BYTE_LEVEL_VOCAB_SIZE,
 };
 use ferrotensor_trainer::checkpoint::load_lora_checkpoint;
-use ferrotensor_trainer::data::{append_chat_row, for_each_chat_row, ChatLoss, ChatRow};
+use ferrotensor_trainer::data::{
+    append_chat_row, for_each_chat_row, skip_byte_order_mark, ChatLoss, ChatRow, BYTE_ORDER_MARK,
+};
 use ferrotensor_trainer::merge::MERGED_WEIGHTS_FILE;
 use ferrotensor_trainer::pretrain::{write_hf_weights, write_random_llama, LlamaSize};
 use std::collections::HashMap;
 use std::fs::{self, File};
-use std::io::{BufWriter, Write as _};
+use std::io::{BufRead as _, BufReader, BufWriter, Write as _};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Instant;
@@ -208,8 +210,11 @@ pub struct PretrainArgs {
     /// file (one {"prompt": ..., "response": ...} object per line, with an
     /// optional "system", or {"messages": [{"role": ..., "content": ...}]}
     /// for a conversation of several turns) or a `.json` array of such
-    /// objects trains a chat model instead: see --loss-on. A `.jsonl` file
-    /// is read line by line, in two passes.
+    /// objects trains a chat model instead: see --loss-on. Rows are
+    /// recognised by the first record, an object with "prompt" or
+    /// "messages"; any other file is read as text, whatever its extension.
+    /// A `.jsonl` file is read line by line, in two passes; a `.json` array
+    /// is read whole, on both passes.
     #[arg(long, value_name = "FILE")]
     data: PathBuf,
     /// Tokenizer written to --out. `bpe` needs UTF-8 text and is learned
@@ -350,6 +355,9 @@ pub struct PretrainArgs {
     /// goes to stderr.
     #[arg(long)]
     pub json: bool,
+    /// How `--data` is read, decided once by [`run`].
+    #[arg(skip)]
+    mode: Option<DataMode>,
 }
 
 /// What `pretrain --json` prints: every `train` key, plus the model's
@@ -556,17 +564,154 @@ fn with_commas(n: usize) -> String {
     out
 }
 
-/// Whether `--data` holds SFT rows: a `.jsonl` or `.json` file.
-fn is_chat_rows(path: &Path) -> bool {
-    path.extension()
-        .and_then(|e| e.to_str())
-        .is_some_and(|e| e.eq_ignore_ascii_case("jsonl") || e.eq_ignore_ascii_case("json"))
+/// How `--data` is read.
+#[derive(Debug, PartialEq, Eq, Clone, Copy)]
+enum DataMode {
+    /// Chat rows: the first record has `prompt` or `messages`.
+    Rows,
+    /// Plain text, as on develop: every byte of the file is corpus.
+    Text,
+    /// Plain text too, but the first record is an object that has neither
+    /// key, so the user may have meant something else.
+    OtherObject,
+}
+
+/// Reads the first element of a JSON array and skips the rest.
+struct FirstElement;
+
+impl<'de> serde::de::Visitor<'de> for FirstElement {
+    type Value = Option<serde_json::Value>;
+
+    fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("a JSON array")
+    }
+
+    fn visit_seq<A: serde::de::SeqAccess<'de>>(
+        self,
+        mut seq: A,
+    ) -> std::result::Result<Self::Value, A::Error> {
+        let first = seq.next_element::<serde_json::Value>()?;
+        while seq.next_element::<serde::de::IgnoredAny>()?.is_some() {}
+        Ok(first)
+    }
+}
+
+/// Rows when `record` is an object with `prompt` or `messages`, else the
+/// text mode that fits it.
+fn classify(record: &serde_json::Value) -> DataMode {
+    match record {
+        serde_json::Value::Object(keys)
+            if keys.contains_key("prompt") || keys.contains_key("messages") =>
+        {
+            DataMode::Rows
+        }
+        serde_json::Value::Object(_) => DataMode::OtherObject,
+        _ => DataMode::Text,
+    }
+}
+
+/// Decides how `path` is read. Only a `.json` or `.jsonl` file whose first
+/// record is an object with `prompt` or `messages` holds chat rows. A first
+/// record that starts with `{` but is no JSON also goes to the row reader,
+/// which names the line. A `.json` file that does not parse, and a `.json`
+/// or `.jsonl` file with no record, are errors. Every other file is text, as
+/// it is on develop, and so is a file that cannot be opened (the run names
+/// it later).
+fn data_mode(path: &Path) -> std::result::Result<DataMode, String> {
+    let json = match path.extension().and_then(|e| e.to_str()) {
+        Some(e) if e.eq_ignore_ascii_case("json") => true,
+        Some(e) if e.eq_ignore_ascii_case("jsonl") => false,
+        _ => return Ok(DataMode::Text),
+    };
+    let name = path.display();
+    let Ok(file) = File::open(path) else {
+        return Ok(DataMode::Text);
+    };
+    let mut reader = BufReader::new(file);
+    skip_byte_order_mark(&mut reader).map_err(|e| format!("{name}: {e}"))?;
+    let no_rows = || format!("{name}: holds no usable examples");
+    if !json {
+        let mut line = Vec::new();
+        loop {
+            line.clear();
+            if reader
+                .read_until(b'\n', &mut line)
+                .map_err(|e| format!("{name}: {e}"))?
+                == 0
+            {
+                return Err(no_rows());
+            }
+            let record = line.trim_ascii();
+            let Some(first) = record.first() else {
+                continue;
+            };
+            if *first != b'{' {
+                return Ok(DataMode::Text);
+            }
+            return Ok(
+                serde_json::from_slice(record).map_or(DataMode::Rows, |value| classify(&value))
+            );
+        }
+    }
+    let first_byte = loop {
+        let buffer = reader.fill_buf().map_err(|e| format!("{name}: {e}"))?;
+        match buffer.first() {
+            Some(byte) if byte.is_ascii_whitespace() => reader.consume(1),
+            other => break other.copied(),
+        }
+    };
+    let mut parser = serde_json::Deserializer::from_reader(reader);
+    let mode = match first_byte {
+        Some(b'[') => {
+            use serde::Deserializer as _;
+            match (&mut parser)
+                .deserialize_seq(FirstElement)
+                .map_err(|e| format!("{name}: {e}"))?
+            {
+                Some(first) => classify(&first),
+                None => return Err(no_rows()),
+            }
+        }
+        Some(b'{') => {
+            use serde::Deserialize as _;
+            classify(
+                &serde_json::Value::deserialize(&mut parser).map_err(|e| format!("{name}: {e}"))?,
+            )
+        }
+        _ => {
+            use serde::Deserialize as _;
+            serde::de::IgnoredAny::deserialize(&mut parser).map_err(|e| format!("{name}: {e}"))?;
+            DataMode::Text
+        }
+    };
+    parser.end().map_err(|e| format!("{name}: {e}"))?;
+    Ok(mode)
+}
+
+/// The note for a `.json` or `.jsonl` file that starts with an object that
+/// is no chat row: it is read as plain text.
+fn plain_text_note(path: &Path, mode: DataMode) -> Option<String> {
+    (mode == DataMode::OtherObject).then(|| {
+        format!(
+            "note:   {} starts with an object that has no \"prompt\" or \"messages\"; it is read as plain text",
+            path.display()
+        )
+    })
+}
+
+/// How `args.data` is read: the mode that [`run`] decided, else the one the
+/// file gives.
+fn mode_of(args: &PretrainArgs) -> Result<DataMode> {
+    match args.mode {
+        Some(mode) => Ok(mode),
+        None => data_mode(&args.data).map_err(unmet),
+    }
 }
 
 /// The vocabulary size `args` asks for, or the flag that is out of range.
 fn vocab_size(args: &PretrainArgs) -> Result<usize> {
     // Chat rows add the two ChatML tokens to the byte-level ones.
-    let (floor, what) = if is_chat_rows(&args.data) {
+    let (floor, what) = if mode_of(args)? == DataMode::Rows {
         (
             BYTE_LEVEL_VOCAB_SIZE + CHATML_TOKEN_COUNT,
             "byte-level and ChatML",
@@ -747,7 +892,7 @@ fn train_args(args: &PretrainArgs, seq_len: usize) -> TrainArgs {
             seq_len,
             max_samples: None,
             no_chat_template: true,
-            loss_mask: is_chat_rows(&args.data).then(|| args.out.join(LOSS_MASK_FILE)),
+            loss_mask: (args.mode == Some(DataMode::Rows)).then(|| args.out.join(LOSS_MASK_FILE)),
             dpo_beta: ferrotensor_trainer::dpo::DEFAULT_BETA,
         },
         out: args.out.clone(),
@@ -796,8 +941,10 @@ fn train_args(args: &PretrainArgs, seq_len: usize) -> TrainArgs {
 /// Runs `ferrotensor pretrain`: writes the tokenizer, `config.json` and a
 /// random model in [`INIT_DIR`] (unless resuming), encodes the corpus,
 /// trains, and exports the trained weights as `model.safetensors`.
-pub async fn run(args: PretrainArgs) -> Result<()> {
+pub async fn run(mut args: PretrainArgs) -> Result<()> {
     check_adam_beta2(args.adam_beta2)?;
+    let mode = mode_of(&args)?;
+    args.mode = Some(mode);
     let size = model_size(&args)?;
     if args.params.is_some() {
         eprintln!(
@@ -809,9 +956,9 @@ pub async fn run(args: PretrainArgs) -> Result<()> {
             size.mlp_hidden
         );
     }
-    if args.loss_on.is_some() && !is_chat_rows(&args.data) {
+    if args.loss_on.is_some() && mode != DataMode::Rows {
         return Err(unmet(
-            "--loss-on needs rows in --data: a .jsonl file or a .json array of {\"prompt\": ..., \"response\": ...}",
+            "--loss-on needs rows in --data: a .jsonl file or a .json array whose first record is an object with \"prompt\" or \"messages\"",
         ));
     }
     let seq_len = args.seq_len.unwrap_or(args.context);
@@ -826,6 +973,9 @@ pub async fn run(args: PretrainArgs) -> Result<()> {
             "dataset file {} does not exist",
             args.data.display()
         )));
+    }
+    if let Some(note) = plain_text_note(&args.data, mode) {
+        eprintln!("{note}");
     }
     let weights_path = args.out.join(MERGED_WEIGHTS_FILE);
     let trained_path = args.out.join("trained_weights.safetensors");
@@ -883,7 +1033,7 @@ pub async fn run(args: PretrainArgs) -> Result<()> {
             optimizer: args.optimizer,
             precision: args.precision,
             shape: ShapeSummary::from(&size),
-            loss_on: is_chat_rows(&args.data).then(|| args.loss_on.unwrap_or(LossOn::Response)),
+            loss_on: (mode == DataMode::Rows).then(|| args.loss_on.unwrap_or(LossOn::Response)),
         });
     }
     eprintln!("next:");
@@ -899,14 +1049,16 @@ pub async fn run(args: PretrainArgs) -> Result<()> {
 /// and encodes the corpus into `tokens.bin`; chat rows also write
 /// `loss_mask.bin`.
 fn tokenize_corpus(args: &PretrainArgs, size: &LlamaSize) -> Result<()> {
-    if is_chat_rows(&args.data) {
+    if mode_of(args)? == DataMode::Rows {
         return tokenize_rows(args, size);
     }
     let corpus =
         fs::read(&args.data).map_err(|e| format!("cannot read {}: {e}", args.data.display()))?;
+    // An editor on Windows may write a byte order mark: it is no text.
+    let corpus = corpus.strip_prefix(&BYTE_ORDER_MARK).unwrap_or(&corpus);
     let bpe_text = match args.tokenizer {
         TokenizerKind::Byte => None,
-        TokenizerKind::Bpe => Some(std::str::from_utf8(&corpus).map_err(|e| {
+        TokenizerKind::Bpe => Some(std::str::from_utf8(corpus).map_err(|e| {
             unmet(format!(
                 "{} is not UTF-8 text (byte {}); --tokenizer bpe needs UTF-8",
                 args.data.display(),
@@ -984,7 +1136,8 @@ fn count_row_words(corpus: &mut BpeCorpus, row: &ChatRow) -> std::result::Result
 /// and writes the rendered, packed rows to `tokens.bin` and their loss mask
 /// to `loss_mask.bin`. The file is read a line at a time, twice at most (once
 /// to check the rows and learn the BPE merges, once to render them), so
-/// a large file is never held in memory.
+/// a `.jsonl` file is never held in memory. A `.json` array is different: it
+/// is read whole, on both passes.
 fn tokenize_rows(args: &PretrainArgs, size: &LlamaSize) -> Result<()> {
     let json_array = args
         .data
@@ -1860,5 +2013,198 @@ mod tests {
             assert!(error.contains("5,472 MiB"), "{error}");
             assert!(error.contains("4,096 MiB"), "{error}");
         }
+    }
+
+    /// The byte-level ids of `text`, as `pretrain` writes a text corpus.
+    fn byte_ids(text: &str) -> Vec<u32> {
+        text.bytes().map(|b| u32::from(b) + 3).collect()
+    }
+
+    #[test]
+    fn a_json_array_of_strings_is_read_as_text_as_on_develop() {
+        let (dir, flags) = workdir("json-strings", "a.json", "[\"hello\"]");
+        let (args, size) = run_tokenize(&flags, &[]);
+        assert_eq!(size.vocab, 259, "no ChatML tokens for text");
+        // Develop reads every file as bytes: `[`, `"`, hello, `"`, `]`.
+        assert_eq!(
+            read_ids(&args.out.join("tokens.bin")),
+            [94, 37, 107, 104, 111, 111, 114, 37, 96]
+        );
+        assert!(!args.out.join(LOSS_MASK_FILE).exists());
+        let tokenizer = Tokenizer::from_file(args.out.join("tokenizer.json")).expect("load");
+        assert_eq!(tokenizer.vocab.len(), 259);
+        fs::remove_dir_all(&dir).expect("clean up");
+    }
+
+    #[test]
+    fn an_object_with_other_keys_is_text_and_gets_one_note() {
+        let (dir, flags) = workdir("other-keys", "notes.jsonl", "{\"text\": \"hi\"}\n");
+        let (args, size) = run_tokenize(&flags, &[]);
+        assert_eq!(size.vocab, 259);
+        assert_eq!(
+            read_ids(&args.out.join("tokens.bin")),
+            byte_ids("{\"text\": \"hi\"}\n")
+        );
+        assert!(!args.out.join(LOSS_MASK_FILE).exists());
+        let mode = data_mode(&args.data).expect("a mode");
+        let note = plain_text_note(&args.data, mode).expect("a note");
+        assert!(
+            note.contains("notes.jsonl")
+                && note.contains("\"prompt\" or \"messages\"")
+                && note.contains("plain text"),
+            "{note}"
+        );
+        assert_eq!(plain_text_note(&args.data, DataMode::Rows), None);
+        assert_eq!(plain_text_note(&args.data, DataMode::Text), None);
+        fs::remove_dir_all(&dir).expect("clean up");
+    }
+
+    /// What `data_mode` makes of a file: a mode, or the words of an error.
+    enum Expect {
+        Mode(DataMode),
+        Error(&'static str),
+    }
+
+    #[test]
+    fn only_a_first_record_with_prompt_or_messages_makes_rows() {
+        use DataMode::{OtherObject, Rows, Text};
+        use Expect::{Error, Mode};
+        let row = "{\"prompt\": \"a\", \"response\": \"b\"}";
+        let conversation = "{\"messages\": []}";
+        let cases: Vec<(&str, String, Expect)> = vec![
+            ("a.json", "[\"hello\"]".into(), Mode(Text)),
+            ("a.json", "[1, 2, 3]".into(), Mode(Text)),
+            ("a.json", "\"hello\"".into(), Mode(Text)),
+            ("a.json", format!("[{row}]"), Mode(Rows)),
+            ("a.json", format!("  \n[ {conversation}, 5]"), Mode(Rows)),
+            ("a.json", row.into(), Mode(Rows)),
+            ("a.json", "[{\"a\": 1}]".into(), Mode(OtherObject)),
+            // A file that does not parse is an error, never text.
+            ("a.json", format!("[{row},]"), Error("trailing comma")),
+            ("a.json", "[\"hello\",]".into(), Error("trailing comma")),
+            ("a.json", "hello".into(), Error("expected value")),
+            ("a.json", String::new(), Error("EOF while parsing")),
+            ("a.json", "[]".into(), Error("holds no usable examples")),
+            ("a.json", " [ ] ".into(), Error("holds no usable examples")),
+            ("a.jsonl", format!("{row}\n"), Mode(Rows)),
+            ("a.jsonl", format!("\n \n{conversation}\n"), Mode(Rows)),
+            ("a.jsonl", "{\"a\": 1}\n".into(), Mode(OtherObject)),
+            ("a.jsonl", "hello\n".into(), Mode(Text)),
+            ("a.jsonl", "[1, 2]\n".into(), Mode(Text)),
+            // A first line that starts with `{` but is no JSON goes to the
+            // row reader, which names the line.
+            ("a.jsonl", "{\"prompt\": \"a\", \"resp\n".into(), Mode(Rows)),
+            ("a.jsonl", "{\"a\": 1,\n".into(), Mode(Rows)),
+            ("a.jsonl", "\n\n".into(), Error("holds no usable examples")),
+            ("a.jsonl", String::new(), Error("holds no usable examples")),
+            ("a.txt", format!("{row}\n"), Mode(Text)),
+        ];
+        for (index, (name, content, expected)) in cases.into_iter().enumerate() {
+            let (dir, flags) = workdir(&format!("mode{index}"), name, &content);
+            let got = data_mode(Path::new(&flags[1]));
+            match expected {
+                Mode(mode) => assert_eq!(got, Ok(mode), "{name}: {content:?}"),
+                Error(words) => {
+                    let error = got.expect_err(&format!("{name}: {content:?}"));
+                    assert!(
+                        error.contains(words) && error.contains(name),
+                        "{name}: {content:?}: {error}"
+                    );
+                }
+            }
+            fs::remove_dir_all(&dir).expect("clean up");
+        }
+    }
+
+    #[test]
+    fn a_first_line_that_is_not_utf8_goes_to_the_row_reader() {
+        let (dir, flags) = workdir("latin-first", "rows.jsonl", "");
+        let mut bytes = b"{\"prompt\": \"caf\xe9\", \"response\": \"b\"}\n".to_vec();
+        bytes.extend_from_slice(TWO_ROWS.as_bytes());
+        fs::write(&flags[1], bytes).expect("write");
+        assert_eq!(data_mode(Path::new(&flags[1])), Ok(DataMode::Rows));
+        let all: Vec<&str> = flags.iter().map(String::as_str).collect();
+        let args = parse(&all);
+        let size = model_size(&args).expect("size");
+        let error = tokenize_corpus(&args, &size)
+            .expect_err("a line that is not UTF-8 trained")
+            .to_string();
+        assert!(
+            error.ends_with(
+                "rows.jsonl: line 1: cannot read it: stream did not contain valid UTF-8"
+            ),
+            "{error}"
+        );
+        fs::remove_dir_all(&dir).expect("clean up");
+    }
+
+    #[test]
+    fn a_json_array_of_rows_still_trains_as_rows() {
+        let (dir, flags) = workdir(
+            "json-rows",
+            "rows.json",
+            "[{\"prompt\": \"hi\", \"response\": \"yo\"}, {\"prompt\": \"a\", \"response\": \"b\"}]",
+        );
+        let (args, size) = run_tokenize(&flags, &[]);
+        assert_eq!(size.vocab, 261);
+        assert_eq!(read_ids(&args.out.join("tokens.bin")).len(), 46);
+        assert!(args.out.join(LOSS_MASK_FILE).is_file());
+        fs::remove_dir_all(&dir).expect("clean up");
+    }
+
+    #[test]
+    fn a_byte_order_mark_changes_no_token() {
+        const MARK: &str = "\u{feff}";
+        // Rows, as .jsonl and as .json: the same tokens and mask as without.
+        let array = "[{\"prompt\": \"hi\", \"response\": \"yo\"}, {\"prompt\": \"a\", \"response\": \"b\"}]";
+        for (name, plain) in [("rows.jsonl", TWO_ROWS), ("rows.json", array)] {
+            let (dir, flags) = workdir("bom-rows-plain", name, plain);
+            let (args, _) = run_tokenize(&flags, &[]);
+            let tokens = read_ids(&args.out.join("tokens.bin"));
+            let mask = fs::read(args.out.join(LOSS_MASK_FILE)).expect("mask");
+            fs::remove_dir_all(&dir).expect("clean up");
+            let (dir, flags) = workdir("bom-rows", name, &format!("{MARK}{plain}"));
+            assert_eq!(
+                data_mode(Path::new(&flags[1])),
+                Ok(DataMode::Rows),
+                "{name}"
+            );
+            let (args, size) = run_tokenize(&flags, &[]);
+            assert_eq!(size.vocab, 261);
+            assert_eq!(tokens.len(), 46);
+            assert_eq!(read_ids(&args.out.join("tokens.bin")), tokens, "{name}");
+            assert_eq!(
+                fs::read(args.out.join(LOSS_MASK_FILE)).expect("mask"),
+                mask,
+                "{name}"
+            );
+            fs::remove_dir_all(&dir).expect("clean up");
+        }
+        // Text: the mark is not part of the corpus, for bytes and for BPE.
+        for extra in [&[][..], &["--tokenizer", "bpe", "--vocab-size", "261"][..]] {
+            let corpus = "abab abab\nabab\n";
+            let (dir, flags) = workdir("bom-text-plain", "corpus.txt", corpus);
+            let (args, _) = run_tokenize(&flags, extra);
+            let tokens = read_ids(&args.out.join("tokens.bin"));
+            let tokenizer = fs::read(args.out.join("tokenizer.json")).expect("tokenizer");
+            fs::remove_dir_all(&dir).expect("clean up");
+            let (dir, flags) = workdir("bom-text", "corpus.txt", &format!("{MARK}{corpus}"));
+            let (args, _) = run_tokenize(&flags, extra);
+            assert_eq!(read_ids(&args.out.join("tokens.bin")), tokens, "{extra:?}");
+            assert_eq!(
+                fs::read(args.out.join("tokenizer.json")).expect("tokenizer"),
+                tokenizer,
+                "{extra:?}"
+            );
+            fs::remove_dir_all(&dir).expect("clean up");
+        }
+        // The mark in front of `["hello"]` is also dropped.
+        let (dir, flags) = workdir("bom-json-text", "a.json", &format!("{MARK}[\"hello\"]"));
+        let (args, _) = run_tokenize(&flags, &[]);
+        assert_eq!(
+            read_ids(&args.out.join("tokens.bin")),
+            [94, 37, 107, 104, 111, 111, 114, 37, 96]
+        );
+        fs::remove_dir_all(&dir).expect("clean up");
     }
 }

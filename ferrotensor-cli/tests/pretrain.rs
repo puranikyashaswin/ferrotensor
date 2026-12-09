@@ -839,8 +839,6 @@ fn chat_rows(repeat: usize) -> String {
 #[test]
 fn unusable_chat_rows_and_loss_on_with_text_exit_with_2() {
     let dir = common::TempDir::new("pretrain-chat-flags");
-    let empty = dir.path().join("empty.jsonl");
-    std::fs::write(&empty, "\n\n").expect("write empty rows");
     let missing_key = dir.path().join("bad.jsonl");
     std::fs::write(
         &missing_key,
@@ -855,18 +853,63 @@ fn unusable_chat_rows_and_loss_on_with_text_exit_with_2() {
         "{\"messages\": [{\"role\": \"user\", \"content\": \"a\"}, {\"role\": \"user\", \"content\": \"b\"}]}\n",
     )
     .expect("write rows");
+    let not_utf8 = dir.path().join("latin.jsonl");
+    let mut bytes = b"{\"prompt\": \"a\", \"response\": \"b\"}\n".to_vec();
+    bytes.extend_from_slice(b"{\"prompt\": \"caf\xe9\", \"response\": \"b\"}\n");
+    std::fs::write(&not_utf8, bytes).expect("write rows");
+    // A broken first record never turns the file into text.
+    let broken_first = dir.path().join("broken.jsonl");
+    std::fs::write(
+        &broken_first,
+        "{\"prompt\": \"a\", \"respo\n{\"prompt\": \"a\", \"response\": \"b\"}\n",
+    )
+    .expect("write rows");
+    let latin_first = dir.path().join("latin_first.jsonl");
+    let mut bytes = b"{\"prompt\": \"caf\xe9\", \"response\": \"b\"}\n".to_vec();
+    bytes.extend_from_slice(b"{\"prompt\": \"a\", \"response\": \"b\"}\n");
+    std::fs::write(&latin_first, bytes).expect("write rows");
+    let trailing_comma = dir.path().join("trailing.json");
+    std::fs::write(
+        &trailing_comma,
+        "[{\"prompt\": \"a\", \"response\": \"b\"},]",
+    )
+    .expect("write rows");
+    let blank_lines = dir.path().join("blank.jsonl");
+    std::fs::write(&blank_lines, "\n \n\n").expect("write rows");
+    let empty_array = dir.path().join("empty.json");
+    std::fs::write(&empty_array, "[]").expect("write rows");
+    let not_json = dir.path().join("not_json.json");
+    std::fs::write(&not_json, "hello there").expect("write rows");
     let rows = dir.path().join("rows.jsonl");
     std::fs::write(&rows, chat_rows(2)).expect("write rows");
     let text_corpus = dir.path().join("corpus.txt");
     std::fs::write(&text_corpus, SENTENCE.repeat(4)).expect("write corpus");
     let out = dir.path().join("model");
     for (data, extra, message) in [
-        (&empty, &[][..], "empty.jsonl holds no rows"),
+        (
+            &not_utf8,
+            &[][..],
+            "latin.jsonl: line 2: cannot read it: stream did not contain valid UTF-8",
+        ),
         (
             &missing_key,
             &[][..],
             "bad.jsonl: line 2: expected {\"prompt\": ..., \"response\": ...}",
         ),
+        (
+            &broken_first,
+            &[][..],
+            "broken.jsonl: line 1: expected {\"prompt\": ..., \"response\": ...}",
+        ),
+        (
+            &latin_first,
+            &[][..],
+            "latin_first.jsonl: line 1: cannot read it: stream did not contain valid UTF-8",
+        ),
+        (&trailing_comma, &[][..], "trailing.json: trailing comma"),
+        (&blank_lines, &[][..], "blank.jsonl: holds no usable examples"),
+        (&empty_array, &[][..], "empty.json: holds no usable examples"),
+        (&not_json, &[][..], "not_json.json: expected value"),
         (&not_array, &[][..], "bad.json: expected a JSON array of"),
         (
             &two_users,
@@ -1075,6 +1118,53 @@ fn loss_on_all_puts_the_loss_on_every_token_and_text_writes_no_mask() {
     let summary = json_of(&pretrain(&corpus, &text_run, &["--max-steps", "2"]));
     assert!(summary.get("loss_on").is_none(), "{summary}");
     assert!(!text_run.join("loss_mask.bin").exists());
+}
+
+/// A `.json` or `.jsonl` file that is no rows file trains as text, as on
+/// develop: every byte of the file is a token. An object with other keys
+/// also prints one note; a file of strings and a rows file print none.
+#[test]
+#[ignore = "needs a GPU"]
+fn json_files_that_are_not_rows_train_as_text() {
+    // Nine tokens are a short corpus: windows of 4 tokens, one at a time.
+    const SHORT: [&str; 6] = ["--max-steps", "2", "--seq-len", "4", "--batch-size", "1"];
+    let dir = common::TempDir::new("pretrain-json-text");
+    let strings = dir.path().join("strings.json");
+    std::fs::write(&strings, "[\"hello\"]").expect("write");
+    let run = pretrain(&strings, &dir.path().join("a"), &SHORT);
+    assert!(run.status.success(), "{}", text(&run.stderr));
+    let tokens = std::fs::read(dir.path().join("a").join("tokens.bin")).expect("tokens");
+    let ids: Vec<u32> = tokens
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|b| u32::from_le_bytes(*b))
+        .collect();
+    assert_eq!(ids, [94, 37, 107, 104, 111, 111, 114, 37, 96]);
+    assert!(!dir.path().join("a").join("loss_mask.bin").exists());
+    assert!(
+        !text(&run.stderr).contains("plain text"),
+        "{}",
+        text(&run.stderr)
+    );
+
+    let other = dir.path().join("notes.jsonl");
+    std::fs::write(&other, "{\"text\": \"hi\"}\n").expect("write");
+    let run = pretrain(&other, &dir.path().join("b"), &SHORT);
+    assert!(run.status.success(), "{}", text(&run.stderr));
+    let stderr = text(&run.stderr);
+    assert_eq!(
+        stderr.matches("it is read as plain text").count(),
+        1,
+        "{stderr}"
+    );
+    assert!(
+        stderr.contains("notes.jsonl starts with an object"),
+        "{stderr}"
+    );
+    let size = std::fs::metadata(dir.path().join("b").join("tokens.bin")).expect("tokens");
+    assert_eq!(size.len(), 4 * "{\"text\": \"hi\"}\n".len() as u64);
+    assert!(!dir.path().join("b").join("loss_mask.bin").exists());
 }
 
 /// Conversation rows (`messages`) in, a chat model out: the second reply of

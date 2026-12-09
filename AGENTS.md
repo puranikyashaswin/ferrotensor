@@ -129,8 +129,14 @@ its `.state.json` and `.state.safetensors` for `--resume`, `metrics.jsonl` and
   `--loss-on response` puts the loss on the response and its closing
   `<|im_end|>` (every assistant turn of a `messages` row); `--loss-on all`
   puts it on every token. `finetune` reads only prompt and response rows, not
-  `messages`. A `.jsonl` file is read line by line, in two passes (check and
-  count, then encode), so its size does not set the memory use.
+  `messages`. Rows are recognised by the first record, an object with `prompt`
+  or `messages`; any other file is read as text. A first record that starts
+  with `{` but is not valid goes to the row reader (exit 2, with the line); a
+  `.json` file that does not parse, or a file with no record, exits with 2.
+  A `.jsonl` file is read line by
+  line, in two passes (check and count, then encode), so its size does not set
+  the memory use; a `.json` array is read whole, on both passes. One UTF-8 byte order mark at the
+  start of the file is skipped.
 - Preferences (`--task dpo`, with `train` and `eval`): `.jsonl`, one
   `{"prompt": ..., "chosen": ..., "rejected": ...}` object per line with an
   optional `"system"`, or a `.json` array of them. Wrapped in ChatML as for
