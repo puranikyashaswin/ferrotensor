@@ -1845,3 +1845,57 @@ fn weight_gradient_on_coop_flags_an_f16_overflow_in_dy() {
         );
     }
 }
+
+/// What the f16 rounding of `dy` does to small values, as the README and the
+/// doc comment of `matmul_at_mixed_into` state it: the smallest value kept is
+/// 2^-24 (5.96e-8, the smallest f16 subnormal), a value of at most 2^-25
+/// (2.98e-8) becomes 0, and a value just above 2^-25 becomes 2^-24. With
+/// x = 1 every entry of dW is the sum over K of the rounded `dy` of its column.
+#[test]
+#[ignore = "needs a GPU; run with --ignored --test-threads=1"]
+fn weight_gradient_on_coop_rounds_dy_to_f16_and_loses_tiny_values() {
+    let Some((_lock, g)) =
+        coop_gpu("weight_gradient_on_coop_rounds_dy_to_f16_and_loses_tiny_values")
+    else {
+        return;
+    };
+    if !g.engine.coop_matmul_active() {
+        eprintln!(
+            "weight_gradient_on_coop_rounds_dy_to_f16_and_loses_tiny_values: skipped, the kernel is off here"
+        );
+        return;
+    }
+    let (m, k, n) = (64, 4096, 64);
+    let x = vec![1.0f32; k * m];
+    // Every entry is 2e-8, below 2^-25, except column 5 (4e-8, which rounds
+    // to 2^-24) and the one entry [0, 3] (3e-8, just above 2^-25).
+    let mut dy = vec![2e-8f32; k * n];
+    for p in 0..k {
+        dy[p * n + 5] = 4e-8;
+    }
+    dy[3] = 3e-8;
+    let (x_t, dy_t) = (
+        UnifiedTensor::new(&g.ctx, &x, &[k, m]),
+        UnifiedTensor::new(&g.ctx, &dy, &[k, n]),
+    );
+    let out = UnifiedTensor::zeros(&g.ctx, &[m, n]);
+    g.engine
+        .matmul_at_mixed_into(&g.ctx, &x_t, &dy_t, &out, Epilogue::STORE);
+    let got = pollster::block_on(out.to_vec(&g.ctx)).unwrap();
+    let smallest = 2.0f32.powi(-24);
+    for i in 0..m {
+        for j in 0..n {
+            let want = match j {
+                3 => smallest,
+                5 => k as f32 * smallest,
+                _ => 0.0,
+            };
+            assert_eq!(
+                got[i * n + j],
+                want,
+                "dW[{i}, {j}] (an f32 product would give {:e} for 2e-8)",
+                k as f32 * 2e-8
+            );
+        }
+    }
+}

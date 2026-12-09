@@ -654,7 +654,18 @@ impl ComputeEngine {
     /// cooperative-matrix kernel, which reads `x` as it is stored, rounds it
     /// to f16 and flags an overflow. When the device or the shape does not
     /// route there (no 16x16 f16 cooperative matrices, routing turned off,
-    /// no tile fits), this is [`matmul_at_into`](Self::matmul_at_into).
+    /// no tile fits), this is [`matmul_at_into`](Self::matmul_at_into) and
+    /// nothing is rounded.
+    ///
+    /// On the cooperative route the f16 rounding of `dy` limits what the
+    /// product keeps. The rounding is to nearest even and keeps subnormals,
+    /// so the smallest magnitude kept is 2^-24 (5.96e-8); a value of at most
+    /// 2^-25 (2.98e-8) in magnitude becomes 0 and does not reach the
+    /// gradient, and a value below 2^-14 (6.1e-5) is kept with fewer than 11
+    /// significant bits (an absolute error of at most 2^-25). With the loss
+    /// scale of an f16-mixed run the `dy` of a layer is the true gradient
+    /// times that scale, so a true gradient entry is lost when its magnitude
+    /// is at most 2^-25 divided by the scale.
     ///
     /// A value above 65504 in `dy` (or a NaN or infinity) is not clamped: the
     /// f16 copy holds an infinity, so every entry of `out` that reads it is not
