@@ -1093,6 +1093,11 @@ most 2^-25 divided by the scale: 4.5e-13 at 65536 and 1.8e-15 at 2^24. A dY
 above 65504, an infinity or a NaN is not clamped: the f16 copy holds an
 infinity, the weight gradient is not finite, the overflow is counted in
 `loss_scaler.f16_overflows`, and the step is skipped like any other overflow.
+The cast of dY makes an f16 copy of the size of dY (K by N, 2 bytes an
+entry): 128 MiB (134 MB) for the output head at 8,192 tokens and a vocabulary
+of 8,192, 32 MiB for a 2,048-wide projection. The copy is live only during
+the product and then stays in the buffer pool, so the memory a run holds
+rises once by the largest copy.
 A finite weight above 65504 is stored as 65504 in the weight copy (that store
 saturates), so a weight cannot become an infinity there. AdamW and Muon both
 see the unscaled f32 gradients.

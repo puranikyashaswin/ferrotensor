@@ -672,6 +672,17 @@ impl ComputeEngine {
     /// finite, and the overflow is counted in
     /// [`coop_f16_overflows`](Self::coop_f16_overflows), which holds whether or
     /// not the layer's input needs a gradient.
+    ///
+    /// The f16 copy of `dy` is a temporary of `K * N * 2` bytes. It is live
+    /// only during this call and goes back to the buffer pool when the call
+    /// returns, but the pool keeps it, so the memory held by the run grows by
+    /// the size of the largest copy once (a probe with the tracker showed a
+    /// peak of exactly that size, 0 live after the call, and no further
+    /// growth over four calls). The largest copy is that of the output head,
+    /// tokens times vocabulary times 2 bytes (134 MB, 128 MiB, at 8,192
+    /// tokens and a vocabulary of 8,192); that of a block is tokens times the
+    /// wider of its projections times 2 bytes (32 MiB for a 2,048-wide
+    /// projection at 8,192 tokens).
     pub fn matmul_at_mixed_into(
         &self,
         ctx: &WgpuContext,
