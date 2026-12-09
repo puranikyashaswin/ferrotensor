@@ -72,6 +72,10 @@ and exit with code 2 for a GGUF file; a pack that is hostile or does not match i
 Llama 3 lack the tokens; train a Llama 3 model with `--no-chat-template`);
 `generate --raw` works with any model.
 
+In a terminal (stdin and stdout both terminals, no `--json`, no `--plain`) `chat`
+opens a full-screen chat (Enter sends, Esc twice stops a reply, `/` or Ctrl-P lists
+the commands); piped input, `--json` and `--plain` keep the line protocol below.
+
 `serve` loads one ChatML model once and answers the OpenAI chat completions
 API with the standard library only: `POST /v1/chat/completions` (`messages`,
 `max_tokens`, `temperature`, `top_p`, `top_k`, `stop`, `seed`, `stream`; a

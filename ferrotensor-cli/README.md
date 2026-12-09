@@ -1189,8 +1189,10 @@ sampling reads the logits back and samples on the host as before.
 ## Talk to a model: `chat`
 
 `chat` holds a multi-turn conversation with a base model or, with `--lora`,
-a fine-tuned one. It reads one user message per line of stdin and streams
-each reply as it is generated:
+a fine-tuned one. In a terminal (stdin and stdout are both terminals, and
+neither `--json` nor `--plain` is given) it opens a full-screen chat, described
+next. Otherwise it reads one user message per line of stdin and streams each
+reply as it is generated, as the rest of this section describes:
 
 ```bash
 cargo run -p ferrotensor-cli --release -- chat \
@@ -1240,6 +1242,40 @@ Input can be piped, which is how scripts and the tests drive it. With
 prefill runs only the rest; the draft counts are those of `--speculate ngram`,
 which `chat` takes as `generate` does), and the
 streamed text goes to stderr.
+
+### The full-screen chat
+
+The start screen shows the name over an input box. A message goes with
+Enter; the reply streams in below it, with one grey line under it that names
+the model, the seconds and the tokens per second. The line under the input
+shows the model, the adapter, the context use (`ctx 65/8192`, red above 90
+percent) and the last speed. The footer has `ctrl+p commands` and, while a
+reply runs, a spinner with `esc interrupt`.
+
+| Key | What it does |
+|---|---|
+| Enter | send the message |
+| Shift+Enter, Alt+Enter, Ctrl-J | add a new line (Shift+Enter needs a terminal that reports it) |
+| Esc, then Esc again | stop a streaming reply; the first press asks for the second |
+| Ctrl-C | clear the input; stop a streaming reply; quit when pressed twice on an empty input |
+| Ctrl-D | quit |
+| Up, Down | walk the input history |
+| PageUp, PageDown, mouse wheel | scroll the conversation |
+| `/` or Ctrl-P | list the commands |
+
+The commands are `/help`, `/clear`, `/system TEXT`, `/compare` (only with
+`--lora`), `/stats`, `/save FILE` (the conversation as Markdown) and `/quit`.
+`/compare` answers each message twice in a new conversation: first with the
+base model (blue bar), then with the adapter (orange bar). It loads the base
+model next to the adapter the first time, which takes extra GPU memory.
+
+The screen draws in 24-bit colour, 256 colours or 16 colours by `COLORTERM`
+and `TERM`, and without colour when `NO_COLOR` is set. It works from 80 by 24
+columns and follows a resize. The terminal is restored on exit, on an error
+and on a panic. An error is one red line in the conversation. A model with a
+small context (128 positions, say) gives a reply at most half of its positions
+here. Piped input, `--json` and `--plain` keep the line protocol described
+above, byte for byte.
 
 ## Serve a model over HTTP: `serve`
 
