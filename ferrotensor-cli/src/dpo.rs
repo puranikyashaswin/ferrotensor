@@ -288,6 +288,7 @@ mod tests {
             seq_len: 64,
             max_samples: None,
             no_chat_template: false,
+            loss_mask: None,
             dpo_beta: beta,
         }
     }

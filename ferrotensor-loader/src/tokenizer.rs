@@ -334,6 +334,55 @@ pub fn byte_level_tokenizer_json() -> serde_json::Value {
     byte_level_bpe_json(byte_level_tokens(), Vec::new())
 }
 
+/// The ChatML token that opens a turn.
+pub const CHATML_START_TOKEN: &str = "<|im_start|>";
+
+/// The ChatML token that closes a turn; [`Tokenizer`] takes it as the
+/// end-of-sequence id.
+pub const CHATML_END_TOKEN: &str = "<|im_end|>";
+
+/// `tokenizer` with [`CHATML_START_TOKEN`] and [`CHATML_END_TOKEN`] added as
+/// special tokens at the next two ids after the ones it has, so that
+/// `ferrotensor chat` accepts it. Each is one id, and text that holds the
+/// marker encodes to that id.
+///
+/// # Errors
+///
+/// If `tokenizer` has no `model.vocab` map, or already has either token.
+pub fn with_chatml_tokens(mut tokenizer: serde_json::Value) -> Result<serde_json::Value, String> {
+    let vocab = tokenizer["model"]["vocab"]
+        .as_object()
+        .ok_or("the tokenizer has no model.vocab map")?;
+    let added = tokenizer["added_tokens"]
+        .as_array()
+        .map_or(&[][..], Vec::as_slice);
+    for token in [CHATML_START_TOKEN, CHATML_END_TOKEN] {
+        if vocab.contains_key(token) || added.iter().any(|t| t["content"] == token) {
+            return Err(format!("the tokenizer already has the token {token}"));
+        }
+    }
+    let ids = vocab
+        .values()
+        .chain(added.iter().map(|t| &t["id"]))
+        .filter_map(serde_json::Value::as_u64);
+    let next = ids.max().map_or(0, |highest| highest + 1);
+    let special = |id: u64, content: &str| {
+        serde_json::json!({
+            "id": id, "content": content, "single_word": false, "lstrip": false,
+            "rstrip": false, "normalized": false, "special": true
+        })
+    };
+    let tokens = [
+        special(next, CHATML_START_TOKEN),
+        special(next + 1, CHATML_END_TOKEN),
+    ];
+    match tokenizer["added_tokens"].as_array_mut() {
+        Some(list) => list.extend(tokens),
+        None => tokenizer["added_tokens"] = serde_json::Value::Array(tokens.into()),
+    }
+    Ok(tokenizer)
+}
+
 /// A byte-level BPE `tokenizer.json` of `vocab_size` tokens learned from
 /// `corpus`; the same corpus and size always give the same file.
 ///
@@ -1220,6 +1269,63 @@ mod tests {
             tok.encode_conversation(Some("Be brief."), &turns)?,
             [&system[..], &without_system].concat()
         );
+        Ok(())
+    }
+
+    #[test]
+    fn chatml_tokens_follow_the_byte_ids_as_single_special_ids() -> TestResult {
+        let json = with_chatml_tokens(byte_level_tokenizer_json())?;
+        let tok = load_with_config("byte-chatml", &json, None)?;
+        assert_eq!(tok.vocab.len(), BYTE_LEVEL_VOCAB_SIZE + 2);
+        assert_eq!(tok.vocab[CHATML_START_TOKEN], 259);
+        assert_eq!(tok.vocab[CHATML_END_TOKEN], 260);
+        assert_eq!(tok.eos_token_id, 260, "the closing token ends a reply");
+        // By hand: 'a' 97 and 'b' 98 plus 3, '\n' 10 plus 3.
+        assert_eq!(
+            tok.encode("a<|im_end|>\n<|im_start|>b")?,
+            [100, 260, 13, 259, 101]
+        );
+        assert_eq!(tok.decode(&[100, 260, 259, 101])?, "ab");
+        // The same ids as `chat` builds a prompt with.
+        assert_eq!(
+            tok.encode_chat(None, "a")?,
+            [
+                &[259u32][..],
+                &"user\n"
+                    .bytes()
+                    .map(|b| u32::from(b) + 3)
+                    .collect::<Vec<_>>(),
+                &[100, 260, 13, 259],
+                &"assistant\n"
+                    .bytes()
+                    .map(|b| u32::from(b) + 3)
+                    .collect::<Vec<_>>(),
+            ]
+            .concat()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn chatml_tokens_take_the_last_two_ids_of_a_bpe_vocabulary() -> TestResult {
+        let json = with_chatml_tokens(train_byte_level_bpe("ab ab ab", 261)?)?;
+        let tok = load_with_config("bpe-chatml", &json, None)?;
+        assert_eq!(tok.vocab.len(), 263);
+        assert_eq!(tok.vocab[CHATML_START_TOKEN], 261);
+        assert_eq!(tok.vocab[CHATML_END_TOKEN], 262);
+        // "ab" 259, " ab" 260 as in `bpe_learns_the_most_frequent_pairs_first`.
+        assert_eq!(tok.encode("ab ab<|im_start|>")?, [259, 260, 261]);
+        assert_eq!(tok.decode(&tok.encode("ab ab<|im_end|>ab")?)?, "ab abab");
+        Ok(())
+    }
+
+    #[test]
+    fn chatml_tokens_are_not_added_twice() -> TestResult {
+        let once = with_chatml_tokens(byte_level_tokenizer_json())?;
+        let error = with_chatml_tokens(once)
+            .err()
+            .ok_or("a second call fails")?;
+        assert!(error.contains("already has"), "{error}");
         Ok(())
     }
 }

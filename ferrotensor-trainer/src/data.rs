@@ -217,12 +217,20 @@ impl TextDataset {
         path: P,
         sequence_length: usize,
     ) -> Result<Self, std::io::Error> {
+        Ok(Self::from_packed_tokens(
+            Self::read_token_bin(path)?,
+            sequence_length,
+        ))
+    }
+
+    /// The token ids of a flat binary file of little-endian u32.
+    pub fn read_token_bin<P: AsRef<Path>>(path: P) -> Result<Vec<u32>, std::io::Error> {
         let bytes = fs::read(path)?;
         let mut tokens = Vec::with_capacity(bytes.len() / 4);
         for chunk in bytes.as_chunks::<4>().0 {
             tokens.push(u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]));
         }
-        Ok(Self::from_packed_tokens(tokens, sequence_length))
+        Ok(tokens)
     }
 
     /// Create fixed-length training windows from a packed token stream.
@@ -241,6 +249,48 @@ impl TextDataset {
         }
 
         Self { samples }
+    }
+
+    /// Fixed-length training windows from a packed token stream and a loss
+    /// mask with one byte per token: a nonzero byte at `i` puts the loss on
+    /// the prediction of token `i`. The windows are those of
+    /// [`from_packed_tokens`](Self::from_packed_tokens); a window with no
+    /// supervised target is left out.
+    ///
+    /// # Errors
+    ///
+    /// If `mask` and `tokens` differ in length.
+    pub fn from_packed_tokens_masked(
+        tokens: Vec<u32>,
+        mask: Vec<u8>,
+        sequence_length: usize,
+    ) -> Result<Self, String> {
+        if mask.len() != tokens.len() {
+            return Err(format!(
+                "{} tokens but {} mask bytes; they must match one to one",
+                tokens.len(),
+                mask.len()
+            ));
+        }
+        let mut samples = Vec::new();
+        if sequence_length < 2 {
+            return Ok(Self { samples });
+        }
+        let stride = sequence_length - 1;
+        let mut start = 0usize;
+        while start + sequence_length <= tokens.len() {
+            let end = start + sequence_length;
+            let mut example = TrainingExample::from_next_token(tokens[start..end].to_vec());
+            example.loss_mask = mask[start + 1..end]
+                .iter()
+                .map(|&m| u8::from(m != 0))
+                .collect();
+            if example.loss_mask.contains(&1) {
+                samples.push(example);
+            }
+            start += stride;
+        }
+        Ok(Self { samples })
     }
 
     /// Greedily pack sequences into windows of at most `max_len` tokens.
@@ -277,9 +327,7 @@ pub fn build_sft_example(
     max_len: usize,
 ) -> Result<Option<TrainingExample>, String> {
     let (prompt_tokens, response_tokens) = if use_chat_template {
-        let mut response_part = tokenizer.encode_continuation(response)?;
-        response_part.push(tokenizer.eos_token_id);
-        (tokenizer.encode_chat(system, prompt)?, response_part)
+        render_sft_row(tokenizer, prompt, response, system)?
     } else {
         (
             tokenizer.encode(prompt)?,
@@ -292,6 +340,104 @@ pub fn build_sft_example(
         response_tokens,
         max_len,
     ))
+}
+
+/// The tokens of one SFT row in the ChatML template: the prompt turns up to
+/// the assistant header, and the response followed by the end-of-turn token.
+/// [`build_sft_example`] and [`pack_sft_stream`] both render a row with this,
+/// so `finetune` and `pretrain` train on the same tokens.
+///
+/// # Errors
+///
+/// If the tokenizer fails to encode the prompt or the response.
+pub fn render_sft_row(
+    tokenizer: &Tokenizer,
+    prompt: &str,
+    response: &str,
+    system: Option<&str>,
+) -> Result<(Vec<u32>, Vec<u32>), String> {
+    let mut response_tokens = tokenizer.encode_continuation(response)?;
+    response_tokens.push(tokenizer.eos_token_id);
+    Ok((tokenizer.encode_chat(system, prompt)?, response_tokens))
+}
+
+/// One raw line or array entry of an SFT dataset, before tokenizing.
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
+pub struct SftRecord {
+    /// The user prompt.
+    pub prompt: String,
+    /// The response the model learns.
+    pub response: String,
+    /// An optional system message.
+    #[serde(default)]
+    pub system: Option<String>,
+}
+
+/// The records of an SFT dataset in `content`: a JSON array of objects when
+/// `json_array` is set, else one object per line (blank lines are skipped).
+/// Each object needs `"prompt"` and `"response"` and may hold `"system"`.
+///
+/// # Errors
+///
+/// If the content is not that shape. The message names the line of a JSONL
+/// record, and the field serde found missing.
+pub fn parse_sft_records(content: &str, json_array: bool) -> Result<Vec<SftRecord>, String> {
+    const SHAPE: &str = "{\"prompt\": ..., \"response\": ...}";
+    if json_array {
+        return serde_json::from_str(content)
+            .map_err(|e| format!("expected a JSON array of {SHAPE} objects: {e}"));
+    }
+    let mut records = Vec::new();
+    for (line_no, line) in content.lines().enumerate() {
+        if line.trim().is_empty() {
+            continue;
+        }
+        let record = serde_json::from_str::<SftRecord>(line)
+            .map_err(|e| format!("line {}: expected {SHAPE}: {e}", line_no + 1))?;
+        records.push(record);
+    }
+    Ok(records)
+}
+
+/// Where the loss falls on a packed chat stream.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum ChatLoss {
+    /// The response tokens and the closing token of each row, as `finetune`.
+    Response,
+    /// Every token of every row.
+    All,
+}
+
+/// The rows of `records` rendered with [`render_sft_row`] and packed one
+/// after the other into one token stream, with one mask byte per token: 1 on
+/// a token the loss predicts, else 0. [`TextDataset::from_packed_tokens_masked`]
+/// cuts the stream into windows.
+///
+/// # Errors
+///
+/// If the tokenizer fails on a row; the message names its position.
+pub fn pack_sft_stream(
+    tokenizer: &Tokenizer,
+    records: &[SftRecord],
+    loss: ChatLoss,
+) -> Result<(Vec<u32>, Vec<u8>), String> {
+    let mut tokens = Vec::new();
+    let mut mask = Vec::new();
+    for (i, record) in records.iter().enumerate() {
+        let (prompt, response) = render_sft_row(
+            tokenizer,
+            &record.prompt,
+            &record.response,
+            record.system.as_deref(),
+        )
+        .map_err(|e| format!("row {}: {e}", i + 1))?;
+        let prompt_mask = u8::from(loss == ChatLoss::All);
+        mask.resize(mask.len() + prompt.len(), prompt_mask);
+        mask.resize(mask.len() + response.len(), 1);
+        tokens.extend(prompt);
+        tokens.extend(response);
+    }
+    Ok((tokens, mask))
 }
 
 /// The tokenized half of [`build_sft_example`]: `prompt_tokens` followed by
@@ -1138,5 +1284,141 @@ mod tests {
             pack_windows(vec![tokens], 4).len()
         );
         assert_eq!(dataset.examples().len(), 3);
+    }
+
+    /// A byte-level tokenizer with the ChatML tokens: byte `b` is id `b + 3`,
+    /// `<|im_start|>` is 259 and `<|im_end|>` is 260.
+    fn chatml_byte_tokenizer() -> Tokenizer {
+        let json = ferrotensor_loader::tokenizer::with_chatml_tokens(
+            ferrotensor_loader::tokenizer::byte_level_tokenizer_json(),
+        )
+        .expect("add the ChatML tokens");
+        Tokenizer::from_json_text(Path::new("test"), &json.to_string(), None).expect("load")
+    }
+
+    fn byte_ids(text: &str) -> Vec<u32> {
+        text.bytes().map(|b| u32::from(b) + 3).collect()
+    }
+
+    fn record(prompt: &str, response: &str, system: Option<&str>) -> SftRecord {
+        SftRecord {
+            prompt: prompt.to_string(),
+            response: response.to_string(),
+            system: system.map(str::to_string),
+        }
+    }
+
+    #[test]
+    fn a_rendered_row_is_the_sequence_finetune_trains_on() {
+        let tok = chatml_byte_tokenizer();
+        for (system, header) in [
+            (None, vec![]),
+            (
+                Some("Be brief."),
+                [
+                    &[259][..],
+                    &byte_ids("system\nBe brief."),
+                    &[260],
+                    &byte_ids("\n"),
+                ]
+                .concat(),
+            ),
+        ] {
+            let (prompt, response) = render_sft_row(&tok, "hi", "yo", system).expect("render");
+            // By hand: <|im_start|> user\nhi <|im_end|> \n <|im_start|> assistant\n
+            let expected_prompt = [
+                &header[..],
+                &[259],
+                &byte_ids("user\nhi"),
+                &[260],
+                &byte_ids("\n"),
+                &[259],
+                &byte_ids("assistant\n"),
+            ]
+            .concat();
+            assert_eq!(prompt, expected_prompt, "system {system:?}");
+            assert_eq!(response, [&byte_ids("yo")[..], &[260]].concat());
+            let example = build_sft_example(&tok, "hi", "yo", system, true, usize::MAX)
+                .expect("build")
+                .expect("an example");
+            let full = [prompt, response].concat();
+            assert_eq!(example.input_ids, full[..full.len() - 1]);
+            assert_eq!(example.target_ids, full[1..]);
+        }
+    }
+
+    #[test]
+    fn the_chat_stream_masks_the_response_and_the_closing_token() {
+        let tok = chatml_byte_tokenizer();
+        let rows = [record("hi", "yo", None), record("a", "b", None)];
+        let (tokens, mask) = pack_sft_stream(&tok, &rows, ChatLoss::Response).expect("stream");
+        // Row 1: 1 + 7 + 1 + 1 + 1 + 10 = 21 prompt tokens, then "yo" and
+        // the closing token. Row 2: 1 + 6 + 1 + 1 + 1 + 10 = 20, then "b"
+        // and the closing token. The second row follows at once.
+        assert_eq!(tokens.len(), 24 + 22);
+        assert_eq!(&tokens[21..25], &[124, 114, 260, 259]);
+        assert_eq!(&tokens[44..], &[101, 260]);
+        let expected: Vec<u8> = [vec![0; 21], vec![1; 3], vec![0; 20], vec![1; 2]].concat();
+        assert_eq!(mask, expected);
+        let (same_tokens, all) = pack_sft_stream(&tok, &rows, ChatLoss::All).expect("stream");
+        assert_eq!(same_tokens, tokens);
+        assert_eq!(all, vec![1u8; 46]);
+    }
+
+    #[test]
+    fn masked_windows_carry_the_mask_of_their_targets() {
+        // Nine tokens, windows of 4 start at 0 and 3 (the next would end at 10).
+        // The mask marks tokens 3, 4 and 5 as targets: window 0 predicts tokens
+        // 1..=3 (mask 0, 0, 1), window 1 predicts tokens 4..=6 (mask 1, 1, 0).
+        let tokens: Vec<u32> = (10..19).collect();
+        let mask = vec![0, 0, 0, 1, 1, 1, 0, 0, 0];
+        let ds = TextDataset::from_packed_tokens_masked(tokens, mask, 4).expect("windows");
+        assert_eq!(ds.len(), 2);
+        assert_eq!(ds.get(0), (vec![10, 11, 12], vec![11, 12, 13]));
+        assert_eq!(ds.get_loss_mask(0), Some(vec![0, 0, 1]));
+        assert_eq!(ds.get(1), (vec![13, 14, 15], vec![14, 15, 16]));
+        assert_eq!(ds.get_loss_mask(1), Some(vec![1, 1, 0]));
+        // A window with no supervised target is left out.
+        let silent = TextDataset::from_packed_tokens_masked((10..19).collect(), vec![0; 9], 4)
+            .expect("windows");
+        assert!(silent.is_empty());
+        // An all-ones mask gives the windows of `from_packed_tokens`.
+        let plain = TextDataset::from_packed_tokens((10..19).collect(), 4);
+        let ones = TextDataset::from_packed_tokens_masked((10..19).collect(), vec![1; 9], 4)
+            .expect("windows");
+        assert_eq!(ones.len(), plain.len());
+        for i in 0..plain.len() {
+            assert_eq!(ones.get(i), plain.get(i));
+            assert_eq!(ones.get_loss_mask(i), plain.get_loss_mask(i));
+        }
+        let error = TextDataset::from_packed_tokens_masked(vec![1, 2, 3], vec![1, 1], 2)
+            .map(|_| ())
+            .expect_err("lengths differ");
+        assert!(error.contains("3 tokens but 2 mask bytes"), "{error}");
+    }
+
+    #[test]
+    fn sft_records_parse_from_jsonl_and_from_an_array() {
+        let jsonl = "{\"prompt\": \"p1\", \"response\": \"r1\"}\n\n\
+                     {\"prompt\": \"p2\", \"response\": \"r2\", \"system\": \"s\"}\n";
+        let records = parse_sft_records(jsonl, false).expect("two records");
+        assert_eq!(
+            records,
+            vec![record("p1", "r1", None), record("p2", "r2", Some("s"))]
+        );
+        let array = "[{\"prompt\": \"p1\", \"response\": \"r1\"}]";
+        assert_eq!(
+            parse_sft_records(array, true).expect("one record"),
+            vec![record("p1", "r1", None)]
+        );
+        let missing = "{\"prompt\": \"p1\", \"response\": \"r1\"}\n{\"prompt\": \"p2\"}\n";
+        let error = parse_sft_records(missing, false).expect_err("line 2 has no response");
+        assert!(
+            error.starts_with("line 2: expected {\"prompt\": ..., \"response\": ...}"),
+            "{error}"
+        );
+        assert!(error.contains("missing field `response`"), "{error}");
+        let error = parse_sft_records("{\"prompt\": 1}", true).expect_err("not an array");
+        assert!(error.starts_with("expected a JSON array of"), "{error}");
     }
 }
