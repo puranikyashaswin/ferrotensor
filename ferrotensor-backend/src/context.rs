@@ -778,14 +778,6 @@ impl WgpuContext {
         }
     }
 
-    /// Lets the pool keep `gradient_bytes` of idle buffers beyond its default
-    /// cap, so the gradient buffers a training step frees at its end are
-    /// still there for the next step instead of being trimmed and created
-    /// again (see [`BufferPool::reserve_bytes`]). Never lowers the cap.
-    pub fn reserve_pool_bytes(&self, gradient_bytes: u64) {
-        self.pool.reserve_bytes(gradient_bytes);
-    }
-
     /// Polls the device without blocking. Each poll runs wgpu's device
     /// maintenance, whose cost grows with the number of live buffers.
     ///

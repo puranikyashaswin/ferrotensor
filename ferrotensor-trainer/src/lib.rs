@@ -16,7 +16,6 @@
 //! classifier ([`ClassifierTrainer`]).
 
 use ferrotensor_autograd::{AutogradNode, FlatGrads, LRScheduler, Optimizer, Tensor};
-use ferrotensor_backend::pool::DEFAULT_MAX_POOLED_BYTES;
 use ferrotensor_backend::{
     ComputeEngine, DType, MemoryCategory, UnifiedTensor, WgpuContext, MASKED_CE_SKIP,
     SUM_SQUARES_CHUNK,
@@ -178,14 +177,6 @@ pub const COOP_FALLBACK_SKIPS: u32 = 3;
 /// The most sequences in a micro-batch that is padded to a multiple of
 /// [`SMALL_BATCH_BUCKET`] when [`Trainer::length_bucket`] is 0.
 pub const SMALL_BATCH_SEQUENCES: usize = 2;
-
-/// The bytes of the f32 gradients of parameters of these shapes.
-fn gradient_bytes<'a>(shapes: impl IntoIterator<Item = &'a [usize]>) -> u64 {
-    shapes
-        .into_iter()
-        .map(|shape| shape.iter().map(|&d| d as u64).product::<u64>() * 4)
-        .sum()
-}
 
 /// The bucket a micro-batch of up to [`SMALL_BATCH_SEQUENCES`] sequences is
 /// padded to when [`Trainer::length_bucket`] is 0.
@@ -632,19 +623,6 @@ impl Trainer {
                 self.ctx
                     .try_wait_for_submission(mark)
                     .map_err(|e| TrainError(e.to_string()))?;
-            }
-            // The gradients of a large model are freed at the end of every
-            // window and made again in the next. A pool that holds them
-            // keeps their buffers in place; with the default cap it trims
-            // them, and the allocator then adds a block now and then.
-            let grad_bytes = gradient_bytes(
-                train_params
-                    .iter()
-                    .filter(|p| p.requires_grad)
-                    .map(|p| p.data.shape.as_slice()),
-            );
-            if grad_bytes > DEFAULT_MAX_POOLED_BYTES {
-                self.ctx.reserve_pool_bytes(grad_bytes);
             }
             let _tag = self.ctx.memory().scope(MemoryCategory::BackwardScratch);
             loss.backward(&self.engine);
@@ -1570,22 +1548,8 @@ pub fn masked_cross_entropy_from_logits(
 #[cfg(test)]
 #[allow(clippy::expect_used)]
 mod tests {
-    use super::{
-        gradient_bytes, head_spec, masked_cross_entropy_from_logits, padded_length, HeadRows,
-        Labels,
-    };
+    use super::{head_spec, masked_cross_entropy_from_logits, padded_length, HeadRows, Labels};
     use crate::data::TrainingExample;
-
-    #[test]
-    fn gradient_bytes_are_four_per_value_of_every_shape() {
-        assert_eq!(gradient_bytes([]), 0);
-        // One 1B-shape block projection and a norm weight.
-        let shapes: [&[usize]; 2] = [&[4608, 1728], &[1728]];
-        assert_eq!(gradient_bytes(shapes), (4608 * 1728 + 1728) * 4);
-        // The embedding of the 1B shape: 8192 x 1728 x 4 bytes = 54 MiB.
-        let embedding: [&[usize]; 1] = [&[8192, 1728]];
-        assert_eq!(gradient_bytes(embedding), 54 * (1 << 20));
-    }
 
     #[test]
     fn default_bucket_pads_up_to_two_sequences_to_32_and_more_to_the_longest() {

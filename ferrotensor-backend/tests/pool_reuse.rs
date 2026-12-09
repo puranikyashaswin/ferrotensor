@@ -308,20 +308,3 @@ fn the_extra_bytes_of_a_reused_larger_buffer_are_pool_slack() {
         "the 8,192 bytes are idle again"
     );
 }
-
-#[test]
-#[ignore = "needs a GPU"]
-fn a_reserve_raises_the_cap_and_never_lowers_it() {
-    let ctx = pollster::block_on(WgpuContext::new());
-    let gib = 1u64 << 30;
-    let default = ctx.pool.max_pooled_bytes();
-    assert_eq!(default, 512 << 20);
-    ctx.reserve_pool_bytes(gib);
-    assert_eq!(ctx.pool.max_pooled_bytes(), gib + (512 << 20));
-    ctx.reserve_pool_bytes(gib / 2);
-    assert_eq!(
-        ctx.pool.max_pooled_bytes(),
-        gib + (512 << 20),
-        "not lowered"
-    );
-}
