@@ -1,0 +1,302 @@
+//! The full-screen chat of `ferrotensor chat`, opened when stdin and stdout
+//! are terminals.
+//!
+//! Two threads share the work. The thread that owns the model (the one that
+//! runs `chat`) waits for jobs and streams replies as events: see
+//! [`session`]. A second thread owns the terminal: it reads keys and the
+//! mouse, keeps the [`state::App`] and draws it with ratatui. A reply is
+//! stopped between two tokens through a flag that both share.
+
+mod session;
+mod state;
+mod theme;
+mod view;
+
+use crate::chat::ChatArgs;
+use crate::plan::ModelShape;
+use crate::{Loaded, Result};
+use crossterm::event::{
+    self, DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture,
+    Event as TermEvent,
+};
+use crossterm::terminal::{
+    disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen,
+};
+use crossterm::{cursor, execute};
+use ferrotensor_graph::lfm::Lfm2Model;
+use ratatui::backend::CrosstermBackend;
+use ratatui::Terminal;
+use session::{Job, Lane};
+use state::{markdown, App, Effect, Entry, Event, Header};
+use std::io;
+use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
+use std::sync::{Arc, Once};
+use std::time::{Duration, Instant};
+use theme::Theme;
+
+/// The longest the screen waits for a key before it looks for model events.
+const FRAME: Duration = Duration::from_millis(33);
+
+/// Time between two steps of the spinner.
+const SPINNER_STEP: Duration = Duration::from_millis(100);
+
+/// Whether the terminal is in the screen's mode (raw, alternate screen).
+static SCREEN_OPEN: AtomicBool = AtomicBool::new(false);
+
+/// Opens the screen and runs the chat until the user leaves it.
+///
+/// # Errors
+/// When the terminal cannot be set up or drawn to, or the screen thread
+/// stops.
+pub(crate) async fn run(args: &ChatArgs, base: Loaded, model: Lfm2Model) -> Result<()> {
+    let header = header_of(args, &base);
+    let app = App::new(header, args.lora.is_some(), args.system.clone());
+    let primary = Lane::new(base, model, args.sampling.sampler()?);
+    let (job_tx, job_rx) = mpsc::channel();
+    let (event_tx, event_rx) = mpsc::channel();
+    let cancel = Arc::new(AtomicBool::new(false));
+    let screen = {
+        let cancel = Arc::clone(&cancel);
+        let theme = Theme::detect();
+        std::thread::Builder::new()
+            .name("chat-screen".to_string())
+            .spawn(move || run_screen(app, &theme, &job_tx, &event_rx, &cancel))?
+    };
+    session::serve(job_rx, event_tx, cancel, args, primary).await;
+    match screen.join() {
+        Ok(result) => Ok(result?),
+        Err(_) => Err("the chat screen stopped unexpectedly".into()),
+    }
+}
+
+/// What the header shows for this model.
+fn header_of(args: &ChatArgs, base: &Loaded) -> Header {
+    let shape = ModelShape::from_config(String::new(), &base.config);
+    Header {
+        model: path_tail(&args.model.model, 1),
+        parameters: Some(shape.parameters()),
+        adapter: args.lora.as_deref().map(|p| path_tail(p, 2)),
+        device: base.ctx.adapter_info(),
+        context_limit: base.config.max_position_embeddings,
+    }
+}
+
+/// The last `parts` components of `path`, joined with a slash.
+fn path_tail(path: &Path, parts: usize) -> String {
+    let names: Vec<String> = path
+        .components()
+        .filter_map(|c| match c {
+            std::path::Component::Normal(name) => Some(name.to_string_lossy().into_owned()),
+            _ => None,
+        })
+        .collect();
+    let from = names.len().saturating_sub(parts);
+    let tail = names[from..].join("/");
+    if tail.is_empty() {
+        path.display().to_string()
+    } else {
+        tail
+    }
+}
+
+type Term = Terminal<CrosstermBackend<io::Stdout>>;
+
+/// The terminal in the screen's mode. Dropping it restores the terminal.
+struct Screen {
+    terminal: Term,
+}
+
+impl Screen {
+    fn open() -> io::Result<Self> {
+        install_panic_hook();
+        enable_raw_mode()?;
+        let mut out = io::stdout();
+        SCREEN_OPEN.store(true, Ordering::SeqCst);
+        if let Err(e) = execute!(
+            out,
+            EnterAlternateScreen,
+            EnableMouseCapture,
+            EnableBracketedPaste
+        ) {
+            restore()?;
+            return Err(e);
+        }
+        match Terminal::new(CrosstermBackend::new(out)) {
+            Ok(terminal) => Ok(Self { terminal }),
+            Err(e) => {
+                restore()?;
+                Err(e)
+            }
+        }
+    }
+}
+
+impl Drop for Screen {
+    fn drop(&mut self) {
+        if let Err(e) = restore() {
+            log::warn!("cannot restore the terminal: {e}");
+        }
+    }
+}
+
+/// Puts the terminal back: raw mode off, alternate screen left, mouse and
+/// paste modes off, cursor shown. It does nothing when that is already done.
+fn restore() -> io::Result<()> {
+    if !SCREEN_OPEN.swap(false, Ordering::SeqCst) {
+        return Ok(());
+    }
+    let raw = disable_raw_mode();
+    execute!(
+        io::stdout(),
+        DisableBracketedPaste,
+        DisableMouseCapture,
+        LeaveAlternateScreen,
+        cursor::Show
+    )?;
+    raw
+}
+
+/// Makes a panic on any thread restore the terminal before its message is
+/// printed, so the message is not lost with the alternate screen.
+fn install_panic_hook() {
+    static HOOK: Once = Once::new();
+    HOOK.call_once(|| {
+        let previous = std::panic::take_hook();
+        std::panic::set_hook(Box::new(move |info| {
+            if let Err(e) = restore() {
+                log::warn!("cannot restore the terminal: {e}");
+            }
+            previous(info);
+        }));
+    });
+}
+
+/// The screen thread: set the terminal up, run the loop, restore.
+fn run_screen(
+    mut app: App,
+    theme: &Theme,
+    jobs: &Sender<Job>,
+    events: &Receiver<Event>,
+    cancel: &AtomicBool,
+) -> io::Result<()> {
+    let mut screen = Screen::open()?;
+    let result = event_loop(&mut screen.terminal, &mut app, theme, jobs, events, cancel);
+    // A reply that still runs ends at its next token.
+    cancel.store(true, Ordering::Relaxed);
+    drop(screen);
+    result
+}
+
+fn event_loop(
+    terminal: &mut Term,
+    app: &mut App,
+    theme: &Theme,
+    jobs: &Sender<Job>,
+    events: &Receiver<Event>,
+    cancel: &AtomicBool,
+) -> io::Result<()> {
+    let mut dirty = true;
+    let mut last_step = Instant::now();
+    loop {
+        if !SCREEN_OPEN.load(Ordering::SeqCst) {
+            // A panic elsewhere has restored the terminal already.
+            return Ok(());
+        }
+        if dirty {
+            terminal.draw(|frame| view::draw(frame, app, theme))?;
+            dirty = false;
+        }
+        if event::poll(FRAME)? {
+            loop {
+                let effects = match event::read()? {
+                    TermEvent::Key(key) => app.on_key(key),
+                    TermEvent::Mouse(mouse) => {
+                        app.on_mouse(mouse);
+                        Vec::new()
+                    }
+                    TermEvent::Paste(text) => {
+                        app.on_paste(&text);
+                        Vec::new()
+                    }
+                    _ => Vec::new(),
+                };
+                dirty = true;
+                for effect in effects {
+                    if apply(effect, app, jobs, cancel, terminal)? {
+                        return Ok(());
+                    }
+                }
+                if !event::poll(Duration::ZERO)? {
+                    break;
+                }
+            }
+        }
+        loop {
+            match events.try_recv() {
+                Ok(event) => {
+                    app.on_event(event);
+                    dirty = true;
+                }
+                Err(TryRecvError::Empty) => break,
+                Err(TryRecvError::Disconnected) => {
+                    return Err(io::Error::other("the model thread stopped"));
+                }
+            }
+        }
+        if app.busy && last_step.elapsed() >= SPINNER_STEP {
+            app.ticks = app.ticks.wrapping_add(1);
+            last_step = Instant::now();
+            dirty = true;
+        }
+    }
+}
+
+/// Carries out one effect. Returns whether the screen ends.
+fn apply(
+    effect: Effect,
+    app: &mut App,
+    jobs: &Sender<Job>,
+    cancel: &AtomicBool,
+    terminal: &mut Term,
+) -> io::Result<bool> {
+    let gone = |_| io::Error::other("the model thread stopped");
+    match effect {
+        Effect::Ask(text) => jobs.send(Job::Ask(text)).map_err(gone)?,
+        Effect::Stop => cancel.store(true, Ordering::Relaxed),
+        Effect::Clear => jobs.send(Job::Clear).map_err(gone)?,
+        Effect::System(text) => jobs.send(Job::System(text)).map_err(gone)?,
+        Effect::Compare(on) => jobs.send(Job::Compare(on)).map_err(gone)?,
+        Effect::Save(path) => {
+            let messages = app
+                .entries
+                .iter()
+                .filter(|e| matches!(e, Entry::User(_) | Entry::Reply { .. }))
+                .count();
+            let text = markdown(&app.header, &app.entries);
+            let saved = std::fs::write(&path, text)
+                .map(|()| (path.clone(), messages))
+                .map_err(|e| format!("{}: {e}", path.display()));
+            app.on_saved(saved);
+        }
+        Effect::Redraw => terminal.clear()?,
+        Effect::Quit => return Ok(true),
+    }
+    Ok(false)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::PathBuf;
+
+    #[test]
+    fn the_header_names_use_the_last_parts_of_a_path() {
+        let model = PathBuf::from("/home/ubuntu/models/SmolLM2-135M-Instruct");
+        assert_eq!(path_tail(&model, 1), "SmolLM2-135M-Instruct");
+        let adapter = PathBuf::from("/home/ubuntu/lanes/ui/out/run/lora_adapters.safetensors");
+        assert_eq!(path_tail(&adapter, 2), "run/lora_adapters.safetensors");
+        assert_eq!(path_tail(&PathBuf::from("/"), 1), "/");
+    }
+}

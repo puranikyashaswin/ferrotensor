@@ -2,9 +2,9 @@
 //! user message per line of stdin.
 
 use crate::{
-    build_with_adapter, fuse_for_decode, generate_tokens, load_base, qwen4_run, stream_text, unmet,
-    DecodeCache, GenerateSummary, KvCacheArgs, ModelArgs, Prompt, ReadAheadArg, Result,
-    SamplingArgs, SpeculateArgs,
+    build_with_adapter, chat_tui, fuse_for_decode, generate_tokens, load_base, qwen4_run,
+    stream_text, unmet, DecodeCache, GenerateSummary, KvCacheArgs, Loaded, ModelArgs, Prompt,
+    ReadAheadArg, Result, SamplingArgs, SpeculateArgs,
 };
 use clap::Args;
 use ferrotensor_backend::KernelTiming;
@@ -18,7 +18,7 @@ pub struct ChatArgs {
     #[command(flatten)]
     pub(crate) model: ModelArgs,
     #[command(flatten)]
-    kv_cache: KvCacheArgs,
+    pub(crate) kv_cache: KvCacheArgs,
     /// LoRA adapter to apply: a Ferrotensor file or a PEFT adapter directory.
     #[arg(long, value_name = "FILE")]
     pub(crate) lora: Option<PathBuf>,
@@ -35,13 +35,24 @@ pub struct ChatArgs {
     /// stdout.
     #[arg(long)]
     pub json: bool,
+    /// Keep the line-by-line chat in a terminal: no full-screen window.
+    /// Piped input, piped output and `--json` always do.
+    #[arg(long)]
+    pub plain: bool,
     /// Run the whole conversation through the model every turn, with a new
     /// KV cache; tests compare it with the kept cache.
     #[arg(long, hide = true)]
     pub(crate) rerun_conversation: bool,
 }
 
-/// Runs the conversation until end of input, `/exit` or `/quit`.
+/// Whether `chat` opens the full-screen window: stdin and stdout are both
+/// terminals and neither `--json` nor `--plain` was given.
+fn opens_screen(args: &ChatArgs, stdin_is_terminal: bool, stdout_is_terminal: bool) -> bool {
+    !args.json && !args.plain && stdin_is_terminal && stdout_is_terminal
+}
+
+/// Runs the conversation until end of input, `/exit` or `/quit`; in a
+/// terminal, until the window is closed.
 pub async fn run(args: ChatArgs) -> Result<()> {
     if let Some(input) = qwen4_run::detect(&args.model.model) {
         return qwen4_run::chat(args, input).await;
@@ -63,6 +74,13 @@ pub async fn run(args: ChatArgs) -> Result<()> {
     fuse_for_decode(&base, &mut model)?;
     let mut sampler = args.sampling.sampler()?;
     args.speculate.explain_unused(sampler.is_greedy(), true);
+    if opens_screen(
+        &args,
+        std::io::stdin().is_terminal(),
+        std::io::stdout().is_terminal(),
+    ) {
+        return chat_tui::run(&args, base, model).await;
+    }
     let max_new = args.sampling.max_new_tokens;
     let system = args.system.as_deref();
     let interactive = std::io::stdin().is_terminal();
@@ -90,21 +108,12 @@ pub async fn run(args: ChatArgs) -> Result<()> {
             _ => {}
         }
         turns.push(line);
-        let mut prompt_ids = tokenizer.encode_conversation(system, &turns)?;
-        if let Some(limit) = base.config.max_position_embeddings {
-            let budget = limit.saturating_sub(max_new);
-            if prompt_ids.len() > budget {
-                drop_oldest_exchanges(tokenizer, system, &mut turns, budget)?.ok_or_else(|| {
-                    unmet(format!(
-                        "the message does not fit the model's {limit} positions with --max-new-tokens {max_new}"
-                    ))
-                })?;
-                prompt_ids = tokenizer.encode_conversation(system, &turns)?;
-                if !said_dropped {
-                    eprintln!("dropped the oldest turns to fit the model's {limit} positions");
-                    said_dropped = true;
-                }
+        let (prompt_ids, dropped) = fit_conversation(&base, system, &mut turns, max_new)?;
+        if dropped && !said_dropped {
+            if let Some(limit) = base.config.max_position_embeddings {
+                eprintln!("dropped the oldest turns to fit the model's {limit} positions");
             }
+            said_dropped = true;
         }
         let prompt = Prompt::chatml(&base.tokenizer, &base.config, prompt_ids);
         if args.rerun_conversation || cache.is_none() {
@@ -151,6 +160,37 @@ pub async fn run(args: ChatArgs) -> Result<()> {
         turns.push(summary.text);
     }
     Ok(())
+}
+
+/// The token ids of `turns`, which ends with the new user message. When they
+/// and `max_new` reply tokens do not fit the model's context, the oldest
+/// exchanges are dropped from `turns` first; the flag tells whether any were.
+///
+/// # Errors
+/// `Unmet` when the new message does not fit alone, and the
+/// tokenizer's errors.
+pub(crate) fn fit_conversation(
+    base: &Loaded,
+    system: Option<&str>,
+    turns: &mut Vec<String>,
+    max_new: usize,
+) -> Result<(Vec<u32>, bool)> {
+    let tokenizer = &base.tokenizer;
+    let mut prompt_ids = tokenizer.encode_conversation(system, turns)?;
+    let mut dropped = false;
+    if let Some(limit) = base.config.max_position_embeddings {
+        let budget = limit.saturating_sub(max_new);
+        if prompt_ids.len() > budget {
+            drop_oldest_exchanges(tokenizer, system, turns, budget)?.ok_or_else(|| {
+                unmet(format!(
+                    "the message does not fit the model's {limit} positions with --max-new-tokens {max_new}"
+                ))
+            })?;
+            prompt_ids = tokenizer.encode_conversation(system, turns)?;
+            dropped = true;
+        }
+    }
+    Ok((prompt_ids, dropped))
 }
 
 /// Drops the oldest exchanges (a user turn and its reply) from `turns`, which
