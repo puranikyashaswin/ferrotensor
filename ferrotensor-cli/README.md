@@ -1333,6 +1333,16 @@ over 512 MiB.
 The estimate is fitted to nine runs of five shapes at 512 tokens on one
 NVIDIA A10G. Other sequence lengths, other GPUs and Muon are not measured.
 
+Measured on one NVIDIA A10G (23,028 MiB, Vulkan), 10 December 2026, corpus of
+2.1 MB, byte-level BPE of 8,192 tokens, `--context 512 --seq-len 512`:
+
+| Command | Result |
+|---|---|
+| `pretrain --params 1b --max-steps 40`, no batch flags | micro-batch 1 x accumulation 8, no checkpointing; estimated peak 18,125 MiB, measured 18,039 MiB (-0.5%); 1,361 tokens per second |
+| the same with `--memory-mib 12000` | exit 2: the weights, gradients and optimizer state alone need 15,196 MiB |
+| `pretrain --params 2b` | exit 2: they need 30,389 MiB against 23,028 MiB |
+| `pretrain --params 100m --max-steps 60` | batch 8 as asked; 17.78 s and the same loss (5.8705) before and after the planner, three runs each |
+
 ### Mixed precision: `--precision f16-mixed`
 
 `--precision f32` (the default) changes nothing. With `--precision f16-mixed`
