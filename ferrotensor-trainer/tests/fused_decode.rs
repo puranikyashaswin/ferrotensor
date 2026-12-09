@@ -38,6 +38,23 @@ const TOL: f32 = 1e-4;
 /// rounding step moves by 2^-11 of its size.
 const TOL_F16_KV: f32 = 5e-3;
 
+/// The tolerance on the logits of two correct routes through f16 weights on a
+/// device with cooperative matrices, whose matmul stages its f32 activations as
+/// f16. The routes sum the same products in another order, which moves an
+/// activation by about 1e-6 (as it does with f32 weights, where nothing
+/// amplifies it). When the activation lies near an f16 rounding step it lands
+/// on the other side and the staged value moves by one step, which is at most
+/// 2^-10 of its size. That moves a logit by about one step at the scale of
+/// the logits, so the bound is 2^-10 of the largest reference logit. On the
+/// A10G, scaling every adapter `B` of the unfused model by 1 + 1e-6 moves the
+/// logits of this model (largest 6.6) by 1.6e-3, and by at most 2.7e-3 for
+/// larger changes; with the cooperative kernels off they move by 9e-6. The
+/// bound is 6.4e-3 here, far below the effect of a wrong weight.
+fn tolerance_f16_route(reference: &[f32]) -> f32 {
+    let largest = reference.iter().fold(0.0_f32, |m, v| m.max(v.abs()));
+    largest / 1024.0
+}
+
 #[derive(Clone, Copy, PartialEq)]
 enum Kind {
     Llama,
@@ -523,37 +540,95 @@ fn fusion_is_opt_in_and_a_second_call_changes_nothing() {
     assert_eq!(second, first);
 }
 
+/// The logits of a pass with a KV cache that records its gradient (no
+/// `no_grad`), and the compute dispatches it took. The pass runs once before
+/// it counts, because the first call of a process compiles kernels and may
+/// run a check of its own.
+fn cached_pass(gpu: &Gpu, model: &Lfm2Model, seq: &[u32]) -> (Vec<f32>, u64) {
+    let run = || {
+        let mut cache = model.new_kv_cache(seq.len());
+        host(
+            gpu,
+            &model.forward(&gpu.engine, seq, 0, cache.as_mut(), None),
+        )
+    };
+    run();
+    let before = gpu.ctx.gpu_counters();
+    let logits = run();
+    (logits, gpu.ctx.gpu_counters().since(&before).dispatches)
+}
+
 #[test]
 #[ignore = "needs a GPU"]
 fn a_pass_that_carries_a_gradient_uses_the_separate_weights() {
     let dir = TempDir::new("fused_decode_gradient");
     write_tiny_llama(dir.path());
     let gpu = gpu();
-    let setup = Setup {
-        kind: Kind::Llama,
-        f16_weights: true,
-        lora: ATTENTION_LORA,
-        kv_f16: false,
-    };
-    let mut model = build(&gpu, dir.path(), &setup);
     let seq = pattern_sequence();
-    // A full-sequence pass has no KV cache, so it cannot use the group and
-    // takes the weights back out of it. The cached pass, outside `no_grad`,
-    // uses the group where the input carries no gradient and the separate
-    // weights where it does.
-    let separate = host(&gpu, &model.forward(&gpu.engine, &seq, 0, None, None));
-    model.enable_fused_decode(&gpu.engine).expect("fuse");
-    let fused = host(&gpu, &model.forward(&gpu.engine, &seq, 0, None, None));
-    let diff = max_abs_diff(&separate, &fused);
-    assert!(diff <= TOL, "logits differ by {diff}");
+    for f16_weights in [true, false] {
+        let setup = Setup {
+            kind: Kind::Llama,
+            f16_weights,
+            lora: ATTENTION_LORA,
+            kv_f16: false,
+        };
+        let tag = if f16_weights { "f16" } else { "f32" };
+        let mut model = build(&gpu, dir.path(), &setup);
+        // The same model cut to its first layer, to measure what one layer's
+        // group saves.
+        let mut first_layer = build(&gpu, dir.path(), &setup);
+        first_layer.layers.truncate(1);
 
-    let mut cache = model.new_kv_cache(seq.len());
-    let cached = host(
-        &gpu,
-        &model.forward(&gpu.engine, &seq, 0, cache.as_mut(), None),
-    );
-    let diff = max_abs_diff(&separate, &cached);
-    assert!(diff <= TOL, "cached logits differ by {diff}");
+        // A full-sequence pass has no KV cache, so it cannot use the group and
+        // takes the weights back out of it. The cached pass, outside `no_grad`,
+        // uses the group where the input carries no gradient (the first layer:
+        // its input is the embedding) and the separate weights where it does
+        // (the later layers, and every feed-forward, whose input holds the
+        // output of an adapter).
+        let separate = host(&gpu, &model.forward(&gpu.engine, &seq, 0, None, None));
+        let tol = if f16_weights {
+            tolerance_f16_route(&separate)
+        } else {
+            TOL
+        };
+        let (_, unfused) = cached_pass(&gpu, &model, &seq);
+        let (_, unfused_first) = cached_pass(&gpu, &first_layer, &seq);
+
+        model.enable_fused_decode(&gpu.engine).expect("fuse");
+        first_layer.enable_fused_decode(&gpu.engine).expect("fuse");
+        let fused = host(&gpu, &model.forward(&gpu.engine, &seq, 0, None, None));
+        let diff = max_abs_diff(&separate, &fused);
+        assert!(
+            diff <= tol,
+            "{tag}: fused full-pass logits differ by {diff}"
+        );
+
+        let (cached, grouped) = cached_pass(&gpu, &model, &seq);
+        let diff = max_abs_diff(&separate, &cached);
+        assert!(
+            diff <= tol,
+            "{tag}: cached logits differ by {diff} (tolerance {tol})"
+        );
+
+        // Which weights each layer took, from the dispatches: a group runs one
+        // product and one split where the separate weights run three products
+        // and two rotations, so a layer that takes the group saves dispatches.
+        // The two-layer model must save what the first layer alone saves: no
+        // more (a later layer or a feed-forward took the group with an input
+        // that carries a gradient) and not nothing (the first layer ran the
+        // separate weights).
+        let (_, grouped_first) = cached_pass(&gpu, &first_layer, &seq);
+        let saved_first = unfused_first.saturating_sub(grouped_first);
+        let saved = unfused.saturating_sub(grouped);
+        assert!(
+            saved_first > 0,
+            "{tag}: the first layer does not use its group"
+        );
+        assert_eq!(
+            saved, saved_first,
+            "{tag}: only the first layer, whose input carries no gradient, may use its group"
+        );
+    }
 }
 
 #[test]
