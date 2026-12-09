@@ -52,8 +52,9 @@ use ferrotensor_graph::model_builder::{module_matches, Lfm2ModelBuilder, LoRaCon
 use ferrotensor_graph::{FuseChoice, FusedMode, KVCache, KVCacheLayer, KvCacheDtype};
 use ferrotensor_loader::{Lfm2Config, Sampler, Tokenizer, WeightsContext};
 use ferrotensor_trainer::checkpoint::{
-    apply_checkpoint, load_lora_checkpoint, save_lora_checkpoint, upgrade_optimizer_names,
-    KeepBestState, LoraCheckpoint, LoraMetadata, Q4Record, TrainingCheckpoint, TrainingState,
+    apply_checkpoint, load_lora_checkpoint, read_kept_best, save_lora_checkpoint,
+    save_lora_checkpoint_kept, upgrade_optimizer_names, KeepBestState, KeptBest, LoraCheckpoint,
+    LoraMetadata, Q4Record, TrainingCheckpoint, TrainingState,
 };
 use ferrotensor_trainer::peft::{export_peft_adapter, is_peft_adapter_dir, load_peft_adapter};
 use ferrotensor_trainer::pissa;
@@ -480,11 +481,11 @@ struct TrainArgs {
     /// --keep-best run the adapter and its state files are one checkpoint of
     /// the best step, so the run continues from the best step; to continue an
     /// interrupted run from its last step, resume from the .last file of its
-    /// --save-every or Ctrl-C save. With --keep-best again, the state file
-    /// also brings back the best step, its held-out loss and the count for
-    /// --patience, so the run keeps the best of all its parts (use the same
-    /// --eval-data and the same output folder); a state file without them
-    /// starts that record empty and says so.
+    /// --save-every or Ctrl-C save. With --keep-best again, the adapter file
+    /// brings back the best step and its held-out loss (it carries them in its
+    /// metadata; the state file adds the count for --patience), so the run keeps
+    /// the best of all its parts (use the same --eval-data and the same output
+    /// folder); an adapter without them starts that record empty and says so.
     #[arg(long, value_name = "FILE")]
     resume: Option<PathBuf>,
     /// Peak learning rate.
@@ -3160,7 +3161,8 @@ async fn train_with_flag(
                 step: usize,
                 best: Option<f32>,
                 adapter: &Path,
-                keep: Option<KeepBestState>|
+                keep: Option<KeepBestState>,
+                kept: Option<KeptBest>|
      -> Result<()> {
         if !is_root {
             return Ok(());
@@ -3172,11 +3174,12 @@ async fn train_with_flag(
         } else {
             named_params.clone()
         };
-        pollster::block_on(save_lora_checkpoint(
+        pollster::block_on(save_lora_checkpoint_kept(
             &base.ctx,
             adapter,
             &saved_params,
             Some(&saved_meta),
+            kept,
         ))?;
         let state = training_state(step, best);
         state.save(args.out.join("training_state.json"))?;
@@ -3220,14 +3223,12 @@ async fn train_with_flag(
             // The best loss and step of the run so far come back with the
             // resume, so a later step has to beat the best of the whole run.
             Some(resume) => {
-                let adapter_state = state_path_for(&adapter_path);
-                let adapter_text = keep_best::read_state_text(&adapter_state)?;
                 let (tracker, line) = keep_best::tracker_after_resume(
                     args.patience,
                     &state_path_for(resume),
                     resumed_keep.as_ref(),
-                    &adapter_state,
-                    adapter_text.as_deref(),
+                    &adapter_path,
+                    read_kept_best(&adapter_path)?,
                 );
                 eprintln!("{line}");
                 tracker
@@ -3348,16 +3349,6 @@ async fn train_with_flag(
                     (win_loss, win_tok, win_seq) = (0.0, 0, 0);
                     win_start = Instant::now();
                 }
-                if args.save_every > 0 && step.is_multiple_of(args.save_every) && step < total_steps
-                {
-                    save(
-                        &trainer,
-                        step,
-                        best,
-                        periodic_path,
-                        keep.as_ref().map(keep_best::Tracker::state),
-                    )?;
-                }
                 let mut eval_now = None;
                 if let Some(ds) = &eval_ds {
                     if args.eval_every > 0
@@ -3395,9 +3386,32 @@ async fn train_with_flag(
                 if let (Some(tracker), Some(loss)) = (keep.as_mut(), eval_now) {
                     last_eval = Some((step, loss));
                     if tracker.observe(step, loss) {
-                        save(&trainer, step, best, &adapter_path, Some(tracker.state()))?;
+                        save(
+                            &trainer,
+                            step,
+                            best,
+                            &adapter_path,
+                            Some(tracker.state()),
+                            Some(KeptBest {
+                                step,
+                                eval_loss: loss,
+                            }),
+                        )?;
                         eprintln!("best:   step {step}, eval loss {loss:.4}, saved");
                     }
+                }
+                // After the evaluation, so that the state file of this step
+                // carries the record of this step.
+                if args.save_every > 0 && step.is_multiple_of(args.save_every) && step < total_steps
+                {
+                    save(
+                        &trainer,
+                        step,
+                        best,
+                        periodic_path,
+                        keep.as_ref().map(keep_best::Tracker::state),
+                        None,
+                    )?;
                 }
                 if interrupted.load(std::sync::atomic::Ordering::SeqCst) {
                     save(
@@ -3406,6 +3420,7 @@ async fn train_with_flag(
                         best,
                         periodic_path,
                         keep.as_ref().map(keep_best::Tracker::state),
+                        None,
                     )?;
                     return Err(Box::new(Interrupted::new(step, periodic_path.clone())));
                 }
@@ -3460,14 +3475,31 @@ async fn train_with_flag(
                 .await?;
                 if let Some(loss) = loss {
                     if tracker.observe(step, loss) {
-                        save(&trainer, step, best, &adapter_path, Some(tracker.state()))?;
+                        save(
+                            &trainer,
+                            step,
+                            best,
+                            &adapter_path,
+                            Some(tracker.state()),
+                            Some(KeptBest {
+                                step,
+                                eval_loss: loss,
+                            }),
+                        )?;
                     }
                 }
                 loss
             }
         };
         if tracker.best().is_none() {
-            save(&trainer, step, best, &adapter_path, Some(tracker.state()))?;
+            save(
+                &trainer,
+                step,
+                best,
+                &adapter_path,
+                Some(tracker.state()),
+                None,
+            )?;
             eprintln!("warning: no evaluation gave a finite held-out loss, so the adapter of the last step is saved");
         }
         // The progress record follows the run to its last step.
@@ -3476,7 +3508,7 @@ async fn train_with_flag(
         }
         kept_eval_after = Some(loss);
     } else {
-        save(&trainer, step, best, &adapter_path, None)?;
+        save(&trainer, step, best, &adapter_path, None, None)?;
     }
     eprintln!(
         "done:   {step} steps in {:.1}s; train loss {} -> {last_loss:.4}",

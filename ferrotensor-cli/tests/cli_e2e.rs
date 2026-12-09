@@ -2918,7 +2918,10 @@ struct KeepBestRun {
 
 impl KeepBestRun {
     fn new(tag: &str) -> Self {
-        let model = model_dir(&format!("{tag}-model"));
+        Self::with_model(tag, model_dir(&format!("{tag}-model")))
+    }
+
+    fn with_model(tag: &str, model: common::TempDir) -> Self {
         let out = common::TempDir::new(&format!("{tag}-out"));
         write_cycle_tokens(&out.path().join("train.bin"), 512, 1);
         let eval = out.path().join("eval.bin");
@@ -3185,16 +3188,162 @@ fn a_resume_from_the_last_checkpoint_keeps_the_best_of_the_whole_run() {
     );
 }
 
-/// A state file without the record (written by an older build) starts the
-/// tracker empty and says so; then the first evaluation counts as the best.
+/// The `(step, eval loss)` that the adapter file at `path` carries in its
+/// safetensors metadata, when it carries them.
+fn kept_values(path: &Path) -> Option<(u64, f64)> {
+    let bytes = std::fs::read(path).expect("adapter");
+    let n = u64::from_le_bytes(bytes[..8].try_into().expect("length")) as usize;
+    let header: serde_json::Value = serde_json::from_slice(&bytes[8..8 + n]).expect("header");
+    let meta = &header["__metadata__"];
+    Some((
+        meta["keep_best_step"].as_str()?.parse().ok()?,
+        meta["keep_best_eval_loss"].as_str()?.parse().ok()?,
+    ))
+}
+
+/// Rewrites the adapter file at `path` without the kept step and loss, as a
+/// build without `--keep-best` wrote it. The tensors stay as they are.
+fn strip_kept_values(path: &Path) {
+    let bytes = std::fs::read(path).expect("adapter");
+    let n = u64::from_le_bytes(bytes[..8].try_into().expect("length")) as usize;
+    let mut header: serde_json::Value = serde_json::from_slice(&bytes[8..8 + n]).expect("header");
+    let meta = header["__metadata__"].as_object_mut().expect("metadata");
+    assert!(meta.remove("keep_best_step").is_some(), "no kept step");
+    assert!(meta.remove("keep_best_eval_loss").is_some(), "no kept loss");
+    let mut text = header.to_string();
+    while !text.len().is_multiple_of(8) {
+        text.push(' ');
+    }
+    let mut out = (text.len() as u64).to_le_bytes().to_vec();
+    out.extend_from_slice(text.as_bytes());
+    out.extend_from_slice(&bytes[8 + n..]);
+    std::fs::write(path, out).expect("write adapter");
+}
+
+/// The adapter of the best step carries that step and its held-out loss in
+/// its own file, next to the settings it always had.
 #[test]
 #[ignore = "needs a GPU"]
-fn a_resume_from_a_state_file_without_a_record_starts_the_best_empty() {
-    let (run, _, last) = keep_best_run_with_a_last_checkpoint("keep-best-old-state");
-    let state_path = run
-        .out
-        .path()
-        .join("lora_adapters.last.safetensors.state.json");
+fn the_kept_adapter_carries_its_step_and_loss_in_its_file() {
+    let (run, _, _) = keep_best_run_with_a_last_checkpoint("keep-best-meta");
+    let dir = run.out.path();
+    let state = read_json(&dir.join("lora_adapters.safetensors.state.json"));
+    let (step, loss) = kept_values(&dir.join("lora_adapters.safetensors"))
+        .expect("the adapter carries keep_best_step and keep_best_eval_loss");
+    assert_eq!(state["keep_best"]["best_step"], step, "{state}");
+    let stored = state["keep_best"]["best_eval_loss"].as_f64().expect("loss");
+    assert!((loss - stored).abs() < 1e-6, "{loss} vs {stored}");
+    // The last checkpoint is not the best step and carries no such values.
+    assert_eq!(
+        kept_values(&dir.join("lora_adapters.last.safetensors")),
+        None
+    );
+}
+
+/// The best step falls on a `--save-every` step: the state file of that save
+/// carries the record of its own step, and a resume from it keeps the adapter
+/// when every later evaluation is worse.
+#[test]
+#[ignore = "needs a GPU"]
+fn a_best_on_a_save_step_is_in_the_last_checkpoint_and_survives_a_resume() {
+    let probe = KeepBestRun::new("keep-best-save-probe");
+    let first = summary_of(&probe.train(24, &["--keep-best", "--eval-every", "2"]));
+    let best_step = first["best_step"].as_u64().expect("best_step");
+    assert!(
+        (4..24).contains(&best_step),
+        "the best step must be a step to save at: {first}"
+    );
+
+    // Same run, saving at the best step; patience 1 ends it two steps after
+    // the best, so the only save is the one at the best step.
+    let run = KeepBestRun::new("keep-best-save-step");
+    let save_every = best_step.to_string();
+    let second = summary_of(&run.train(
+        24,
+        &[
+            "--keep-best",
+            "--eval-every",
+            "2",
+            "--save-every",
+            &save_every,
+            "--patience",
+            "1",
+        ],
+    ));
+    assert_eq!(second["best_step"], best_step, "{second} {first}");
+    let dir = run.out.path();
+    let last = dir.join("lora_adapters.last.safetensors");
+    let state = read_json(&dir.join("lora_adapters.last.safetensors.state.json"));
+    assert_eq!(state["training_state"]["step"], best_step, "{state}");
+    assert_eq!(
+        state["keep_best"]["best_step"], best_step,
+        "the state file of step {best_step} must carry the best of step {best_step}: {state}"
+    );
+    let kept = std::fs::read(dir.join("lora_adapters.safetensors")).expect("adapter");
+
+    let third = run.train(
+        30,
+        &["--keep-best", "--eval-every", "2", "--resume", s(&last)],
+    );
+    let resumed = summary_of(&third);
+    let stored_loss = second["best_eval_loss"].as_f64().expect("loss");
+    let after = rows_after_the_resume(dir, best_step);
+    assert!(
+        after.iter().all(|&(_, loss)| loss > stored_loss),
+        "every evaluation after the resume must be worse than {stored_loss}: {after:?}"
+    );
+    assert_eq!(resumed["best_step"], best_step, "{resumed}");
+    assert_eq!(
+        std::fs::read(dir.join("lora_adapters.safetensors")).expect("adapter"),
+        kept,
+        "a worse step replaced the kept adapter"
+    );
+}
+
+/// The state record names an older best than the adapter holds, as after a
+/// crash between the adapter write and the state write: the adapter file is
+/// the truth, so a worse step does not replace it.
+#[test]
+#[ignore = "needs a GPU"]
+fn a_resume_takes_the_best_from_the_adapter_when_the_state_record_is_older() {
+    let (run, kept, last) = keep_best_run_with_a_last_checkpoint("keep-best-older-record");
+    let dir = run.out.path();
+    let (step, loss) = kept_values(&dir.join("lora_adapters.safetensors")).expect("kept values");
+    let state_path = dir.join("lora_adapters.last.safetensors.state.json");
+    let mut state = read_json(&state_path);
+    state["keep_best"] = serde_json::json!({
+        "best_step": 2, "best_eval_loss": 9.0, "evals_since_best": 0
+    });
+    std::fs::write(&state_path, state.to_string()).expect("write state");
+
+    let second = run.train(
+        34,
+        &["--keep-best", "--eval-every", "2", "--resume", s(&last)],
+    );
+    let resumed = summary_of(&second);
+    let stderr = text(&second.stderr);
+    assert!(
+        stderr.contains(&format!("holds the best step {step}")),
+        "stderr: {stderr}"
+    );
+    assert_eq!(resumed["best_step"], step, "{resumed}");
+    assert!((resumed["best_eval_loss"].as_f64().expect("loss") - loss).abs() < 1e-6);
+    assert_eq!(
+        std::fs::read(dir.join("lora_adapters.safetensors")).expect("adapter"),
+        kept,
+        "the adapter was overwritten by a step that is worse than the one it holds"
+    );
+}
+
+/// A state file without the record (a crash before the first state write, or
+/// an older build) takes the best from the adapter file.
+#[test]
+#[ignore = "needs a GPU"]
+fn a_resume_from_a_state_file_without_a_record_takes_the_best_from_the_adapter() {
+    let (run, kept, last) = keep_best_run_with_a_last_checkpoint("keep-best-old-state");
+    let dir = run.out.path();
+    let (step, _) = kept_values(&dir.join("lora_adapters.safetensors")).expect("kept values");
+    let state_path = dir.join("lora_adapters.last.safetensors.state.json");
     let mut state = read_json(&state_path);
     state
         .as_object_mut()
@@ -3208,12 +3357,36 @@ fn a_resume_from_a_state_file_without_a_record_starts_the_best_empty() {
         &["--keep-best", "--eval-every", "2", "--resume", s(&last)],
     );
     let resumed = summary_of(&second);
+    let stderr = text(&second.stderr);
     assert!(
-        text(&second.stderr).contains("has no --keep-best record"),
-        "stderr: {}",
-        text(&second.stderr)
+        stderr.contains(&format!("holds the best step {step}")),
+        "stderr: {stderr}"
     );
-    let after = rows_after_the_resume(run.out.path(), 30);
+    assert_eq!(resumed["best_step"], step, "{resumed}");
+    assert_eq!(
+        std::fs::read(dir.join("lora_adapters.safetensors")).expect("adapter"),
+        kept
+    );
+}
+
+/// An adapter without the kept values (written without `--keep-best`, or by
+/// an older build) starts the tracker empty and says so; then the first
+/// evaluation counts as the best.
+#[test]
+#[ignore = "needs a GPU"]
+fn a_resume_with_an_adapter_without_the_kept_values_starts_the_best_empty() {
+    let (run, _, last) = keep_best_run_with_a_last_checkpoint("keep-best-no-values");
+    let dir = run.out.path();
+    strip_kept_values(&dir.join("lora_adapters.safetensors"));
+
+    let second = run.train(
+        34,
+        &["--keep-best", "--eval-every", "2", "--resume", s(&last)],
+    );
+    let resumed = summary_of(&second);
+    let stderr = text(&second.stderr);
+    assert!(stderr.contains("holds no kept step"), "stderr: {stderr}");
+    let after = rows_after_the_resume(dir, 30);
     // The first of equal losses wins, as in the tracker.
     let best_step = after
         .iter()
@@ -3226,6 +3399,62 @@ fn a_resume_from_a_state_file_without_a_record_starts_the_best_empty() {
         })
         .0;
     assert_eq!(resumed["best_step"], best_step, "{resumed} {after:?}");
+}
+
+/// Runs `eval`, `generate`, `chat` and `merge` with `adapter` on the model
+/// of `run`, and checks that every one succeeds.
+fn adapter_loads_everywhere(run: &KeepBestRun, adapter: &Path) {
+    run.eval_loss(adapter);
+    let model = s(run.model.path());
+    let generate = ferrotensor(&[
+        "generate",
+        "--model",
+        model,
+        "--lora",
+        s(adapter),
+        "--prompt",
+        "w5 w6 w7",
+        "--raw",
+        "--max-new-tokens",
+        "4",
+        "--seed",
+        "1",
+    ]);
+    assert_success(&generate);
+    let reply = chat(run.model.path(), &["--lora", s(adapter)], "w5 w6\n/exit\n");
+    assert_success(&reply);
+    let merged = run.out.path().join(format!(
+        "merged-{}",
+        adapter.file_stem().and_then(|n| n.to_str()).unwrap_or("a")
+    ));
+    let merge = ferrotensor(&[
+        "merge",
+        "--model",
+        model,
+        "--lora",
+        s(adapter),
+        "--out",
+        s(&merged),
+    ]);
+    assert_success(&merge);
+}
+
+/// An adapter with the kept values loads in every command, and so does one
+/// without them, which is what a build without `--keep-best` writes.
+#[test]
+#[ignore = "needs a GPU"]
+fn adapters_with_and_without_the_kept_values_load_in_every_command() {
+    let run = KeepBestRun::with_model("keep-best-loads", chatml_model_dir("keep-best-loads-m"));
+    summary_of(&run.train(12, &["--keep-best", "--eval-every", "2"]));
+    let adapter = run.out.path().join("lora_adapters.safetensors");
+    assert!(kept_values(&adapter).is_some(), "the new metadata is there");
+    adapter_loads_everywhere(&run, &adapter);
+
+    let old = run.out.path().join("old.safetensors");
+    std::fs::copy(&adapter, &old).expect("copy");
+    strip_kept_values(&old);
+    assert_eq!(kept_values(&old), None);
+    adapter_loads_everywhere(&run, &old);
 }
 
 /// Without the flags the JSON, the files and the metrics are what they were.
