@@ -97,6 +97,42 @@ fn params_conflicts_with_the_size_flags_and_refuses_bad_sizes() {
     assert!(!out.exists(), "nothing is written for invalid input");
 }
 
+/// The weights, gradients and AdamW moments of the 2b preset take over 30,000
+/// MiB (1,991,538,688 x 16 bytes at vocabulary 8192, and the byte tokenizer's
+/// 259 tokens change the shape little), so a 24,000 MiB budget is refused with
+/// exit code 2 and a JSON `error`, before the corpus is read.
+#[test]
+fn a_model_whose_optimizer_state_exceeds_the_memory_budget_exits_with_2() {
+    let dir = common::TempDir::new("pretrain-budget");
+    let corpus = dir.path().join("corpus.txt");
+    std::fs::write(&corpus, SENTENCE.repeat(4)).expect("write corpus");
+    let out = dir.path().join("model");
+    let run = ferrotensor(&[
+        "pretrain",
+        "--data",
+        s(&corpus),
+        "--out",
+        s(&out),
+        "--params",
+        "2b",
+        "--memory-mib",
+        "24000",
+        "--json",
+    ]);
+    assert_eq!(run.status.code(), Some(2), "{}", text(&run.stderr));
+    let error = json_error(&run);
+    for part in [
+        "at least",
+        "MiB",
+        "24,000 MiB",
+        "set with --memory-mib",
+        "--force",
+    ] {
+        assert!(error.contains(part), "{part:?} missing from: {error}");
+    }
+    assert!(!out.exists(), "nothing is written for a refused run");
+}
+
 #[test]
 fn invalid_sizes_and_a_missing_corpus_exit_with_2() {
     let dir = common::TempDir::new("pretrain-flags");

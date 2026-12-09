@@ -255,7 +255,12 @@ alone, a scaled RoPE, a sliding window, a bias and the tokenizer do not stop
 the export, and it refuses a PiSSA adapter, an adapter of the embeddings or
 of an `lm_head` tied to them, and alpha 0, which llama.cpp reads as scale
 1); and `pretrain` refusing a `--params` outside 1m to 2b or given with
-`--layers`, `--hidden`, `--heads` or `--mlp-hidden`, a model size the kernels
+`--layers`, `--hidden`, `--heads` or `--mlp-hidden`, or one that no shape reaches
+within 5 percent at the `--vocab-size` (the embedding and the head alone can be
+above it; `error` names the nearest and the smallest count), a model whose weights,
+gradients and optimizer state alone are larger than a known memory budget (a flag,
+the NVIDIA query or the system RAM share of a GPU that shares it; an assumed budget
+prints a note and goes on; `--force` trains anyway), a model size the kernels
 cannot run (`--hidden` not a multiple of `--heads`, an odd head size or one
 above 128), a `--seq-len` above `--context`, an `--out` that already holds
 `model.safetensors` or `init/` without `--resume`, `--resume` without

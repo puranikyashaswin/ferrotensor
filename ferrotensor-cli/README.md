@@ -1041,12 +1041,17 @@ In order, it
    flags: it takes `100m`, `1b`, `350M`, `1.5b` or a whole number (`k`, `m`
    and `b` in either case), from 1 million to 2 billion, and conflicts with
    `--layers`, `--hidden`, `--heads` and `--mlp-hidden`; another value, or
-   a conflict, exits with 2. The width is the multiple of 64 nearest to
-   the cube root of SIZE / 0.1875 (128 to 2048), the head size is 64, the MLP
-   is 8/3 of the width rounded to a multiple of 64, and the layer count (at
-   least 2) is the one that brings the parameter count of the model,
-   counted as for `init/` (untied embedding and head), closest to SIZE;
-   the shape depends on the vocabulary. Before training it prints one line,
+   a conflict, exits with 2. The count includes the embedding and the output
+   head, 2 x vocabulary x width weights (untied, as for `init/`), so the
+   vocabulary changes the shape. The widths are the multiples of 64 from 128
+   to 2048, tried from the one nearest to the cube root of SIZE / 0.1875
+   outwards. At each width the head size is 64, the MLP is 8/3 of the width
+   rounded to a multiple of 64, and the layer count (at least 2) is the one
+   that brings the parameter count closest to SIZE. The first width whose
+   count is within 5 percent of SIZE is used. When none is, `pretrain` exits
+   with 2 and the message names the nearest count and the smallest count
+   that can be built at that vocabulary; a smaller `--vocab-size` lowers it.
+   Before training it prints one line,
    for example `97,248,320 parameters: 10 layers, hidden 832, 13 heads, MLP 2240`
    for `--params 100m --vocab-size 8192`;
 3. writes `--data` as token ids in `tokens.bin` (little-endian u32,
@@ -1156,6 +1161,49 @@ Scale check on the same machine: 811,618 conversations of 4 to 10 messages
 reading and counting 105.2 s, learning the merges 3.1 s, encoding 177.8 s,
 105,534,774 tokens (`tokens.bin` 422,139,096 bytes, `loss_mask.bin`
 105,534,774 bytes), peak resident memory 2.35 GB.
+
+### Which `--params` presets have run
+
+Only the 100m preset has run. The shapes are the ones `--params` picks at
+vocabulary 8192, with the parameter counts the model builder gives.
+
+| `--params` | Shape | Parameters | Run |
+|---|---|---:|---|
+| 10m | 2 layers, hidden 384, 6 heads, MLP 1024 | 9,832,320 | not yet run |
+| 100m | 10 layers, hidden 832, 13 heads, MLP 2240 | 97,248,320 | 20 steps on one NVIDIA A10G (23,028 MiB, Vulkan): f32, batch size 8, sequence length 512, a 22 MB text file with `--tokenizer bpe --vocab-size 8192`; measured peak 4,158 MiB, loss 8.23 to 5.86 |
+| 350m | 19 layers, hidden 1216, 19 heads, MLP 3264 | 358,582,592 | not yet run |
+| 1b | 27 layers, hidden 1728, 27 heads, MLP 4608 | 995,865,408 | not yet run |
+| 2b | 39 layers, hidden 2048, 32 heads, MLP 5440 | 1,991,538,688 | not yet run; refused on a 24 GB card (see below) |
+
+Two shapes near the 350m and 1b sizes ran on one A10G of an AWS g5.4xlarge, in
+f32 at sequence length 512 for 50 steps on the same kind of text file. They are
+not the presets. A shape of 369,685,440 parameters (32 layers, hidden 960,
+batch size 4) had a measured peak of 10,652 MiB. A shape of 1,031,700,672
+parameters (28 layers, hidden 1728) had a measured peak of 18,749 MiB at batch
+size 1. At batch size 2 it stopped after 24 steps with a wgpu Out of Memory
+panic and exit code 101; with `--checkpoint-blocks` batch size 2 ran, with a
+measured peak of 17,946 MiB.
+
+### The memory check
+
+Before it reads `--data`, `pretrain` counts the least GPU memory the model
+needs: four f32 copies of every weight (the weight, its gradient and the two
+AdamW moments, 16 bytes per weight). `--optimizer muon` keeps one moment for
+each decoder projection, which is 12 bytes for those weights.
+`--precision f16-mixed` adds an f16 copy, 2 bytes, of each decoder
+projection and of the output head. Activations, the batch and temporary
+buffers come on top, so a run that passes the check can still run out of
+memory. When the count is larger than a known memory budget (a flag, the
+`nvidia-smi` total or the share of system RAM of a GPU that shares it),
+`pretrain` exits with 2 and the message names the needed MiB, the budget and
+where the budget came from. An assumed budget never refuses: `pretrain` prints
+one note on stderr and goes on. `plan` and `finetune` are unchanged: they
+still plan against the assumed 4,096 MiB and refuse when nothing fits it. The budget is read as in `plan` and `finetune`: `--memory-mib`,
+else `--vram-mib`, else 60% of the system RAM on a GPU that shares it, else
+the `nvidia-smi` total on an NVIDIA GPU, else an assumed 4,096 MiB (the
+note case). `--force`
+trains anyway, as in `finetune`. With no GPU adapter and no budget flag there
+is no budget to compare with, and the check is skipped.
 
 ### Mixed precision: `--precision f16-mixed`
 
