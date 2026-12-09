@@ -1115,7 +1115,8 @@ memory. When the count is larger than a known memory budget (a flag, the
 `nvidia-smi` total or the share of system RAM of a GPU that shares it),
 `pretrain` exits with 2 and the message names the needed MiB, the budget and
 where the budget came from. An assumed budget never refuses: `pretrain` prints
-one note on stderr and goes on. The budget is read as in `plan` and `finetune`: `--memory-mib`,
+one note on stderr and goes on. `plan` and `finetune` are unchanged: they
+still plan against the assumed 4,096 MiB and refuse when nothing fits it. The budget is read as in `plan` and `finetune`: `--memory-mib`,
 else `--vram-mib`, else 60% of the system RAM on a GPU that shares it, else
 the `nvidia-smi` total on an NVIDIA GPU, else an assumed 4,096 MiB (the
 note case). `--force`

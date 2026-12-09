@@ -207,7 +207,7 @@ a record that lacks `prompt`, `chosen` or `rejected`, or with no usable pair;
 a `--q4-modules` / `--q4-skip` selection that matches no
 weight; `--q8-weights` with a file of trained base weights or with `--task dpo`;
 a dataset with no usable examples or with a line that does not parse (`error` names the line); no GPU adapter;
-`plan` finding no configuration that fits, or `finetune` finding none that fits a known budget (with an assumed budget `finetune` prints a note and goes on); `train` or
+`plan` or `finetune` finding no configuration that fits; `train` or
 `finetune` with a `--lora-plus-ratio` that is not finite and above 0, with
 `--rslora` or `--lora-plus-ratio` and a `--train-modules` other than `lora`,
 with `--lora-plus-ratio` when no `lora_B` matrix trains, or with `--resume`
