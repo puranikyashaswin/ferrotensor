@@ -3,7 +3,7 @@
 //! learned from the same file, leaving a model directory that `generate`
 //! loads.
 
-use crate::plan::{Budget, BudgetArgs};
+use crate::plan::{Budget, BudgetArgs, BudgetSource};
 use crate::{
     print_json, train, unmet, DataArgs, Device, Interrupted, KvCacheArgs, ModelArgs, Q4Args,
     Result, Task, TrainArgs, TrainSummary,
@@ -264,7 +264,8 @@ pub struct PretrainArgs {
     /// Train although the weights, gradients and optimizer state of the model
     /// alone (16 bytes per weight with AdamW) are larger than the memory
     /// budget, which --memory-mib and --vram-mib set; without --force that
-    /// run exits with 2 before it reads --data. The run is expected to fail
+    /// run exits with 2 before it reads --data. A budget that is only assumed
+    /// (no flag, no measurement) prints a note and never refuses. The run is expected to fail
     /// when the GPU runs out of memory.
     #[arg(long)]
     force: bool,
@@ -522,8 +523,9 @@ fn training_floor_bytes(size: &LlamaSize, optimizer: OptimizerKind, precision: P
 }
 
 /// Refuses a run whose `floor_bytes` (see [`training_floor_bytes`]) are more
-/// than the memory budget, unless `force` is set, which prints the
-/// shortfall and goes on.
+/// than a known memory budget (a flag, the NVIDIA query or the share of system
+/// RAM of a GPU that shares it), unless `force` is set, which prints the
+/// shortfall and goes on. An assumed budget prints a note and goes on.
 ///
 /// # Errors
 /// An exit-code-2 error that names the needed MiB, the budget and where it
@@ -535,6 +537,14 @@ fn check_training_floor(
     force: bool,
 ) -> Result<()> {
     if floor_bytes <= budget.mib.saturating_mul(MIB) {
+        return Ok(());
+    }
+    // A guess about the GPU is no ground to refuse a run.
+    if budget.source == BudgetSource::Assumed {
+        eprintln!(
+            "pretrain: {}",
+            assumed_budget_note(parameters, floor_bytes, budget)
+        );
         return Ok(());
     }
     let shortfall = format!(
@@ -553,6 +563,18 @@ fn check_training_floor(
     }
     eprintln!("pretrain: {shortfall}; training anyway (--force)");
     Ok(())
+}
+
+/// The note `pretrain` prints on stderr when the memory budget is assumed.
+fn assumed_budget_note(parameters: usize, floor_bytes: u64, budget: &Budget) -> String {
+    format!(
+        "a model of {} parameters needs at least {} MiB on the GPU for its weights, gradients \
+         and optimizer state alone, and the memory budget of {} MiB is assumed, not measured; \
+         training goes on, and --memory-mib or --vram-mib sets the real budget",
+        with_commas(parameters),
+        with_commas(floor_bytes.div_ceil(MIB) as usize),
+        with_commas(budget.mib as usize),
+    )
 }
 
 /// Whether `hidden` split into `heads` heads gives a head size that RoPE
@@ -1260,5 +1282,51 @@ mod tests {
         assert!(check_training_floor(1, 1024 * 1024 * 100, &user_budget(100), false).is_ok());
         assert!(check_training_floor(1, 1024 * 1024 * 100 + 1, &user_budget(100), false).is_err());
         assert!(check_training_floor(1, 1024 * 1024 * 100 + 1, &user_budget(100), true).is_ok());
+    }
+
+    fn budget_of(mib: u64, source: crate::plan::BudgetSource) -> crate::plan::Budget {
+        crate::plan::Budget {
+            mib,
+            source,
+            reason: "assumed, not measured: wgpu does not report the memory of a discrete GPU; \
+                     pass --vram-mib or --memory-mib"
+                .to_string(),
+        }
+    }
+
+    /// The 350m shape at vocabulary 8192 has 358,582,592 parameters: 5,737,321,472
+    /// bytes, 5,471.5 MiB, over the assumed 4,096 MiB of a discrete GPU whose
+    /// memory wgpu does not report.
+    #[test]
+    fn an_assumed_budget_never_refuses_and_names_the_flags_that_set_it() {
+        let floor = 358_582_592u64 * 16;
+        let budget = budget_of(4096, crate::plan::BudgetSource::Assumed);
+        assert!(check_training_floor(358_582_592, floor, &budget, false).is_ok());
+        let note = assumed_budget_note(358_582_592, floor, &budget);
+        for part in [
+            "358,582,592 parameters",
+            "5,472 MiB",
+            "4,096 MiB",
+            "assumed",
+            "--memory-mib",
+            "--vram-mib",
+        ] {
+            assert!(note.contains(part), "{part:?} missing from: {note}");
+        }
+    }
+
+    #[test]
+    fn the_same_model_over_a_known_budget_is_still_refused() {
+        let floor = 358_582_592u64 * 16;
+        for source in [
+            crate::plan::BudgetSource::Measured,
+            crate::plan::BudgetSource::User,
+        ] {
+            let error = check_training_floor(358_582_592, floor, &budget_of(4096, source), false)
+                .expect_err("5,472 MiB does not fit a known 4,096 MiB")
+                .to_string();
+            assert!(error.contains("5,472 MiB"), "{error}");
+            assert!(error.contains("4,096 MiB"), "{error}");
+        }
     }
 }

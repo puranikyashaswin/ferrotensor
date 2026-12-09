@@ -803,6 +803,8 @@ pub struct TrainingPlan {
     pub plan: Plan,
     /// The budget it was chosen for, in MiB.
     pub budget_mib: u64,
+    /// Whether that budget is a guess (no flag and nothing measured).
+    pub budget_assumed: bool,
     /// The smallest budget the configuration fits with the safety margin.
     pub needed_budget_mib: u64,
     /// What `plan --model` prints for it, line by line.
@@ -831,6 +833,7 @@ pub fn plan_training(
     Ok(TrainingPlan {
         plan,
         budget_mib: budget.mib,
+        budget_assumed: budget.source == BudgetSource::Assumed,
         needed_budget_mib: ((plan.estimate.peak_mib as f64 / (1.0 - SAFETY_MARGIN)).ceil() as u64)
             .max(plan.longest_peak_mib),
         lines: human_lines(adapter.as_ref(), &budget, &report),

@@ -135,6 +135,21 @@ struct FinetuneSummary {
     train: TrainSummary,
 }
 
+/// What to do when no configuration fits the memory budget: the line to print
+/// on stderr when the run goes on, or the refusal.
+fn unfit_verdict(shortfall: &str, assumed: bool, force: bool) -> Result<String> {
+    if assumed {
+        return Ok(format!(
+            "finetune: {shortfall}; the budget is assumed, not measured, so training goes on: \
+             --memory-mib or --vram-mib sets the real budget"
+        ));
+    }
+    if force {
+        return Ok(format!("finetune: {shortfall}; training anyway (--force)"));
+    }
+    Err(unmet(format!("{shortfall}; pass --force to train anyway")))
+}
+
 /// Runs `ferrotensor finetune`: prints the plan to stderr, then trains.
 ///
 /// # Errors
@@ -219,10 +234,10 @@ pub fn run(args: FinetuneArgs, user_set: UserSet) -> Result<()> {
              which fits a budget of {} MiB or more",
             planned.budget_mib, planned.needed_budget_mib
         );
-        if !force {
-            return Err(unmet(format!("{shortfall}; pass --force to train anyway")));
-        }
-        eprintln!("finetune: {shortfall}; training anyway (--force)");
+        eprintln!(
+            "{}",
+            unfit_verdict(&shortfall, planned.budget_assumed, force)?
+        );
     }
 
     let json = train_args.json;
@@ -463,5 +478,21 @@ mod tests {
                 "adapter": "runs/a/lora_adapters.safetensors",
             })
         );
+    }
+
+    #[test]
+    fn an_assumed_budget_never_refuses_and_a_known_one_does() {
+        let shortfall = "no configuration fits the 4096 MiB budget; the smallest needs 5200 MiB, \
+                         which fits a budget of 6500 MiB or more";
+        let line = unfit_verdict(shortfall, true, false).expect("an assumed budget goes on");
+        assert!(line.starts_with("finetune: no configuration fits the 4096 MiB budget"));
+        assert!(line.contains("assumed"), "{line}");
+        assert!(line.contains("--memory-mib"), "{line}");
+        let error = unfit_verdict(shortfall, false, false)
+            .expect_err("a known budget refuses")
+            .to_string();
+        assert_eq!(error, format!("{shortfall}; pass --force to train anyway"));
+        let line = unfit_verdict(shortfall, false, true).expect("--force goes on");
+        assert!(line.ends_with("training anyway (--force)"), "{line}");
     }
 }
