@@ -8,6 +8,7 @@
 //! commands open in a list above the input box; Ctrl-P opens the same list as
 //! a centred palette.
 
+use super::clean::clean;
 use super::state::{App, Entry, Header, PaletteRow, ReplyState, ReplyStats, Who};
 use super::theme::Theme;
 use ratatui::layout::{Constraint, Layout, Rect};
@@ -52,6 +53,19 @@ pub fn draw(frame: &mut Frame<'_>, app: &mut App, theme: &Theme) {
     };
     draw_popup(frame, area, prompt, app, theme);
     draw_palette(frame, area, app, theme);
+    scrub(frame);
+}
+
+/// The last guard: a cell that still holds a control character after all the
+/// text went through `clean` at its entry is cleaned here, so that no escape
+/// sequence reaches the terminal by a path that was missed.
+fn scrub(frame: &mut Frame<'_>) {
+    for cell in &mut frame.buffer_mut().content {
+        let clean_symbol = clean(cell.symbol());
+        if clean_symbol != cell.symbol() {
+            cell.set_symbol(&clean_symbol);
+        }
+    }
 }
 
 /// Width of one char in terminal cells.
@@ -1552,6 +1566,173 @@ mod tests {
         let meta = row_with(&rows, "ctx 120/128");
         let x = column(&rows, meta, "ctx 120");
         assert_eq!(fg_at(&terminal, x, meta), Color::Rgb(0xef, 0x6c, 0x6c));
+    }
+
+    /// No cell may hold a control character or a bidirectional override.
+    fn assert_no_controls(terminal: &Terminal<TestBackend>) {
+        for cell in terminal.backend().buffer().content() {
+            for c in cell.symbol().chars() {
+                assert!(
+                    !c.is_control()
+                        && !('\u{202a}'..='\u{202e}').contains(&c)
+                        && !('\u{2066}'..='\u{2069}').contains(&c),
+                    "cell holds {:?}",
+                    cell.symbol()
+                );
+            }
+        }
+    }
+
+    const HOSTILE: [&str; 7] = [
+        "a\x1b[2Jb",
+        "a\x1b]52;c;QUJD\x07b",
+        "a\u{9b}2Jb",
+        "a\x7fb",
+        "a\u{202e}b\u{2066}c",
+        "a\x00\x08\x0cb",
+        "a\x1b]0;title\x1b\\b",
+    ];
+
+    #[test]
+    fn control_characters_in_a_model_reply_never_reach_a_cell() {
+        for text in HOSTILE {
+            let mut app = app(true);
+            send(&mut app, "hi");
+            app.on_event(Event::Begin(Who::Model));
+            app.on_event(Event::Delta(Who::Model, text.to_string()));
+            let terminal = screen(&mut app, ColorMode::True, 100, 30);
+            assert_no_controls(&terminal);
+            let rows = lines_of(&terminal);
+            assert!(
+                rows.iter().any(|r| r.contains('a') && r.contains('b')),
+                "{text:?}\n{}",
+                rows.join("\n")
+            );
+        }
+    }
+
+    #[test]
+    fn control_characters_in_compare_replies_never_reach_a_cell() {
+        let mut app = app(true);
+        app.on_event(Event::Compare(true));
+        send(&mut app, "hi");
+        app.on_event(Event::Begin(Who::Base));
+        app.on_event(Event::Delta(Who::Base, "x\x1b[2Jy".to_string()));
+        app.on_event(Event::Delta(
+            Who::Adapter,
+            "x\x1b]52;c;QUJD\x07y".to_string(),
+        ));
+        assert_no_controls(&screen(&mut app, ColorMode::True, 100, 30));
+    }
+
+    #[test]
+    fn control_characters_in_pasted_text_never_reach_a_cell() {
+        for text in HOSTILE {
+            let mut app = app(true);
+            app.on_paste(text);
+            assert_no_controls(&screen(&mut app, ColorMode::True, 100, 30));
+            // Sent, the message shows in the conversation and goes to the model clean.
+            key(&mut app, KeyCode::Enter);
+            let terminal = screen(&mut app, ColorMode::True, 100, 30);
+            assert_no_controls(&terminal);
+            assert!(!app
+                .entries
+                .iter()
+                .any(|e| matches!(e, Entry::User(t) if t.chars().any(char::is_control))));
+        }
+    }
+
+    #[test]
+    fn control_characters_typed_into_the_input_never_reach_a_cell() {
+        let mut app = app(true);
+        for c in ['a', '\x1b', '\u{9b}', '\x7f', '\u{202e}', 'b'] {
+            app.on_key(KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE));
+        }
+        assert_no_controls(&screen(&mut app, ColorMode::True, 100, 30));
+        type_text(&mut app, "\n");
+    }
+
+    #[test]
+    fn control_characters_in_notices_errors_and_names_never_reach_a_cell() {
+        let evil = "a\x1b[2Jb\x1b]52;c;QUJD\x07c";
+        let mut app = App::new(
+            Header {
+                model: evil.to_string(),
+                parameters: Some(1),
+                adapter: Some(evil.to_string()),
+                device: evil.to_string(),
+                context_limit: Some(8192),
+            },
+            true,
+            Some(evil.to_string()),
+        );
+        app.on_event(Event::Notice(evil.to_string()));
+        app.on_event(Event::Error(evil.to_string()));
+        app.on_saved(Ok((std::path::PathBuf::from(evil), 2)));
+        app.on_saved(Err(evil.to_string()));
+        for width in [60, 100, 140] {
+            assert_no_controls(&screen(&mut app, ColorMode::True, width, 30));
+        }
+        send(&mut app, "/system");
+        app.on_event(Event::TurnEnd);
+        assert_no_controls(&screen(&mut app, ColorMode::True, 100, 30));
+        app.on_event(Event::Compare(true));
+        send(&mut app, "hi");
+        app.on_event(Event::Begin(Who::Base));
+        app.on_event(Event::Done(Who::Base, stats(2, 10)));
+        assert_no_controls(&screen(&mut app, ColorMode::True, 100, 30));
+        app.on_key(KeyEvent::new(KeyCode::Char('p'), KeyModifiers::CONTROL));
+        type_text(&mut app, "x\x1b");
+        assert_no_controls(&screen(&mut app, ColorMode::True, 100, 30));
+    }
+
+    #[test]
+    fn the_start_screen_and_a_tiny_one_hold_no_controls_either() {
+        let mut app = App::new(
+            Header {
+                model: "m\x1b[2J".to_string(),
+                parameters: None,
+                adapter: None,
+                device: "d\u{9b}".to_string(),
+                context_limit: None,
+            },
+            false,
+            None,
+        );
+        for (w, h) in [(130, 30), (40, 24), (10, 3)] {
+            assert_no_controls(&screen(&mut app, ColorMode::True, w, h));
+        }
+    }
+
+    #[test]
+    fn ordinary_text_in_any_script_and_emoji_stay_as_they_are() {
+        let text = "Привет, 你好, مرحبا, नमस्ते 😀 ñ é";
+        let mut app = app(false);
+        send(&mut app, "hi");
+        app.on_event(Event::Begin(Who::Model));
+        app.on_event(Event::Delta(Who::Model, text.to_string()));
+        let terminal = screen(&mut app, ColorMode::True, 100, 30);
+        let rows = lines_of(&terminal);
+        // The test backend leaves a blank cell after a wide character.
+        let flat: String = rows.join("").split_whitespace().collect();
+        assert!(
+            flat.contains("Привет,你好,مرحبا,नमस्ते😀ñé"),
+            "{}",
+            rows.join("\n")
+        );
+    }
+
+    #[test]
+    fn a_tab_in_a_reply_becomes_spaces_and_a_control_becomes_a_visible_mark() {
+        let mut app = app(false);
+        app.on_event(Event::Begin(Who::Model));
+        app.on_event(Event::Delta(Who::Model, "a\tb\x1bc".to_string()));
+        let rows = lines_of(&screen(&mut app, ColorMode::True, 100, 30));
+        assert!(
+            rows.iter().any(|r| r == "     a    b\u{fffd}c\u{258c}"),
+            "{}",
+            rows.join("\n")
+        );
     }
 
     #[test]

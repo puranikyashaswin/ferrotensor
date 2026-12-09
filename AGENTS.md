@@ -77,6 +77,9 @@ Llama 3 lack the tokens; train a Llama 3 model with `--no-chat-template`);
 In a terminal (stdin and stdout both terminals, no `--json`, no `--plain`) `chat`
 opens a full-screen chat (Enter sends, Esc twice stops a reply, `/` or Ctrl-P lists
 the commands); piped input, `--json` and `--plain` keep the line protocol below.
+Without `--max-new-tokens`, `chat` replies with at most 128 new tokens or half of the
+model's positions, whichever is fewer, in every mode; a value you give stays strict
+and exits with 2 when the message cannot fit next to it.
 
 `serve` loads one ChatML model once and answers the OpenAI chat completions
 API with the standard library only: `POST /v1/chat/completions` (`messages`,

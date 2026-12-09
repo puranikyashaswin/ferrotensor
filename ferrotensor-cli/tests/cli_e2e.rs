@@ -2007,6 +2007,53 @@ fn chat_drops_the_oldest_turns_and_refuses_a_message_that_cannot_fit() {
     );
 }
 
+/// Run `chat` with the default reply length (no `--max-new-tokens`).
+fn chat_default_length(model: &Path, extra: &[&str], input: &str) -> Output {
+    let mut args = vec!["chat", "--model", s(model), "--seed", "1"];
+    args.extend_from_slice(extra);
+    ferrotensor_with_input(&args, input)
+}
+
+/// A tiny ChatML model whose context is `positions` long.
+fn chatml_model_with_positions(tag: &str, positions: usize) -> common::TempDir {
+    let model = chatml_model_dir(tag);
+    let config_path = model.path().join("config.json");
+    let mut config = read_json(&config_path);
+    config["max_position_embeddings"] = serde_json::json!(positions);
+    std::fs::write(&config_path, config.to_string()).expect("write config");
+    model
+}
+
+#[test]
+#[ignore = "needs a GPU"]
+fn chat_without_max_new_tokens_fits_a_128_position_model_in_every_mode() {
+    let model = chatml_model_with_positions("chat-default-128", 128);
+    // The default reply length is half of the positions here, so a short
+    // question fits next to it, in line mode and with --json.
+    let run = chat_default_length(model.path(), &[], "w5 w6\n");
+    assert_success(&run);
+    let stderr = text(&run.stderr);
+    assert!(stderr.contains("[7 prompt + "), "stderr: {stderr}");
+    let run = chat_default_length(model.path(), &["--json"], "w5 w6\n");
+    assert_success(&run);
+    let replies = chat_replies(&run);
+    assert_eq!(replies.len(), 1, "stdout: {}", text(&run.stdout));
+    assert!(as_count(&replies[0]["new_tokens"]) <= 64, "{replies:?}");
+}
+
+#[test]
+#[ignore = "needs a GPU"]
+fn chat_with_max_new_tokens_that_cannot_fit_a_128_position_model_exits_with_2() {
+    let model = chatml_model_with_positions("chat-given-128", 128);
+    let run = chat_default_length(model.path(), &["--max-new-tokens", "128"], "w5 w6\n");
+    let stderr = text(&run.stderr);
+    assert_eq!(run.status.code(), Some(2), "stderr: {stderr}");
+    assert!(
+        stderr.contains("does not fit the model's 128 positions with --max-new-tokens 128"),
+        "stderr: {stderr}"
+    );
+}
+
 #[test]
 #[ignore = "needs a GPU"]
 fn chat_refuses_a_tokenizer_without_chatml_tokens() {

@@ -741,9 +741,10 @@ struct GenerateArgs {
 /// Sampling flags shared by `generate` and `chat`.
 #[derive(Args, Debug)]
 struct SamplingArgs {
-    /// Maximum tokens to generate.
-    #[arg(long, default_value_t = 128)]
-    max_new_tokens: usize,
+    /// Maximum tokens to generate (default 128; `chat` takes half of the
+    /// model's positions when that is fewer).
+    #[arg(long)]
+    max_new_tokens: Option<usize>,
     /// Sampling temperature (0 = greedy).
     #[arg(long, default_value_t = 0.7)]
     temperature: f32,
@@ -758,7 +759,33 @@ struct SamplingArgs {
     seed: Option<u64>,
 }
 
+/// Reply length when `--max-new-tokens` is not given.
+const DEFAULT_MAX_NEW_TOKENS: usize = 128;
+
+/// The reply length `chat` uses when the user gave none: 128, or half of the
+/// model's positions when that is fewer, so that a model trained from scratch
+/// with a short context still has room for a question next to its reply.
+fn default_chat_max_new(limit: Option<usize>) -> usize {
+    match limit {
+        Some(limit) => DEFAULT_MAX_NEW_TOKENS.min((limit / 2).max(1)),
+        None => DEFAULT_MAX_NEW_TOKENS,
+    }
+}
+
 impl SamplingArgs {
+    /// `--max-new-tokens`, or 128 when it was not given.
+    fn max_new(&self) -> usize {
+        self.max_new_tokens.unwrap_or(DEFAULT_MAX_NEW_TOKENS)
+    }
+
+    /// The reply length of `chat` for a model with `limit` positions. A value
+    /// the user gave is used as it is, and the caller refuses it when it does
+    /// not fit.
+    fn chat_max_new(&self, limit: Option<usize>) -> usize {
+        self.max_new_tokens
+            .unwrap_or_else(|| default_chat_max_new(limit))
+    }
+
     fn sampler(&self) -> Result<Sampler> {
         if !(0.0..=1.0).contains(&self.top_p) || self.temperature < 0.0 {
             return Err(unmet("--top-p must be in [0, 1] and --temperature >= 0"));
@@ -1807,7 +1834,7 @@ async fn generate(args: GenerateArgs) -> Result<()> {
             .encode_chat(args.system.as_deref(), &args.prompt)?;
         Prompt::chatml(&base.tokenizer, &base.config, ids)
     };
-    let mut max_new = args.sampling.max_new_tokens;
+    let mut max_new = args.sampling.max_new();
     if let Some(limit) = base.config.max_position_embeddings {
         let fits = new_tokens_within(limit, prompt.ids.len(), max_new).ok_or_else(|| {
             unmet(format!(

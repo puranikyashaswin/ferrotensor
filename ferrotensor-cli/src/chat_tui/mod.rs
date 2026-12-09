@@ -7,6 +7,7 @@
 //! mouse, keeps the [`state::App`] and draws it with ratatui. A reply is
 //! stopped between two tokens through a flag that both share.
 
+mod clean;
 mod session;
 mod state;
 mod theme;
@@ -49,6 +50,11 @@ static SCREEN_OPEN: AtomicBool = AtomicBool::new(false);
 
 /// Whether `Screen::open` pushed the keyboard flags that `restore` must pop.
 static KEYS_ENHANCED: AtomicBool = AtomicBool::new(false);
+
+/// Whether `Screen::open` turned bracketed paste on, which `restore` must
+/// then turn off. A terminal that refuses it (the legacy Windows console)
+/// leaves it false.
+static PASTE_ON: AtomicBool = AtomicBool::new(false);
 
 /// Opens the screen and runs the chat until the user leaves it.
 ///
@@ -119,14 +125,17 @@ impl Screen {
         enable_raw_mode()?;
         let mut out = io::stdout();
         SCREEN_OPEN.store(true, Ordering::SeqCst);
-        if let Err(e) = execute!(
-            out,
-            EnterAlternateScreen,
-            EnableMouseCapture,
-            EnableBracketedPaste
-        ) {
-            restore()?;
-            return Err(e);
+        let entered = enter_modes(|mode| match mode {
+            Mode::AlternateScreen => execute!(out, EnterAlternateScreen),
+            Mode::Mouse => execute!(out, EnableMouseCapture),
+            Mode::Paste => execute!(out, EnableBracketedPaste),
+        });
+        match entered {
+            Ok(paste) => PASTE_ON.store(paste, Ordering::SeqCst),
+            Err(e) => {
+                restore()?;
+                return Err(e);
+            }
         }
         // Terminals that report keys in full tell Shift+Enter from Enter. The
         // others still have Ctrl-J and Alt+Enter, so a failure here is no error.
@@ -161,18 +170,79 @@ fn restore() -> io::Result<()> {
     if !SCREEN_OPEN.swap(false, Ordering::SeqCst) {
         return Ok(());
     }
-    if KEYS_ENHANCED.swap(false, Ordering::SeqCst) {
-        execute!(io::stdout(), PopKeyboardEnhancementFlags)?;
+    let keys = KEYS_ENHANCED.swap(false, Ordering::SeqCst);
+    let paste = PASTE_ON.swap(false, Ordering::SeqCst);
+    restore_steps(keys, paste, |step| match step {
+        Step::PopKeys => execute!(io::stdout(), PopKeyboardEnhancementFlags),
+        Step::RawOff => disable_raw_mode(),
+        Step::PasteOff => execute!(io::stdout(), DisableBracketedPaste),
+        Step::MouseOff => execute!(io::stdout(), DisableMouseCapture),
+        Step::LeaveScreen => execute!(io::stdout(), LeaveAlternateScreen),
+        Step::ShowCursor => execute!(io::stdout(), cursor::Show),
+    })
+}
+
+/// One step of putting the terminal back.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Step {
+    PopKeys,
+    RawOff,
+    PasteOff,
+    MouseOff,
+    LeaveScreen,
+    ShowCursor,
+}
+
+/// Runs the steps of `restore` through `run`: the keyboard flags only when
+/// `keys` is set and the paste mode only when `paste` is set. Every step runs
+/// even when an earlier one failed, so a terminal that refuses one step is
+/// still left out of raw mode and the alternate screen.
+///
+/// # Errors
+/// The error of the first step that failed.
+fn restore_steps(
+    keys: bool,
+    paste: bool,
+    mut run: impl FnMut(Step) -> io::Result<()>,
+) -> io::Result<()> {
+    let mut first = Ok(());
+    let mut note = |result: io::Result<()>| {
+        if first.is_ok() {
+            first = result;
+        }
+    };
+    if keys {
+        note(run(Step::PopKeys));
     }
-    let raw = disable_raw_mode();
-    execute!(
-        io::stdout(),
-        DisableBracketedPaste,
-        DisableMouseCapture,
-        LeaveAlternateScreen,
-        cursor::Show
-    )?;
-    raw
+    note(run(Step::RawOff));
+    if paste {
+        note(run(Step::PasteOff));
+    }
+    note(run(Step::MouseOff));
+    note(run(Step::LeaveScreen));
+    note(run(Step::ShowCursor));
+    first
+}
+
+/// A terminal mode the screen turns on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Mode {
+    AlternateScreen,
+    Mouse,
+    Paste,
+}
+
+/// Turns the modes of the screen on through `turn_on`. The alternate screen
+/// and the mouse are needed, so their failure is an error. Bracketed paste is
+/// not: a legacy Windows console refuses it, and the screen then opens with
+/// paste unbracketed. Returns whether paste was turned on.
+///
+/// # Errors
+/// The error of the alternate screen or the mouse mode.
+fn enter_modes(mut turn_on: impl FnMut(Mode) -> io::Result<()>) -> io::Result<bool> {
+    turn_on(Mode::AlternateScreen)?;
+    turn_on(Mode::Mouse)?;
+    Ok(turn_on(Mode::Paste).is_ok())
 }
 
 /// Makes a panic on any thread restore the terminal before its message is
@@ -307,6 +377,102 @@ fn apply(
 mod tests {
     use super::*;
     use std::path::PathBuf;
+
+    #[test]
+    fn the_screen_opens_when_the_terminal_refuses_bracketed_paste() {
+        let mut tried = Vec::new();
+        let paste = enter_modes(|mode| {
+            tried.push(mode);
+            if mode == Mode::Paste {
+                Err(io::Error::new(
+                    io::ErrorKind::Unsupported,
+                    "Bracketed paste not implemented in the legacy Windows API.",
+                ))
+            } else {
+                Ok(())
+            }
+        });
+        assert_eq!(paste.ok(), Some(false));
+        assert_eq!(tried, [Mode::AlternateScreen, Mode::Mouse, Mode::Paste]);
+    }
+
+    #[test]
+    fn every_restore_step_runs_when_one_fails_and_the_first_error_is_returned() {
+        let all = [
+            Step::PopKeys,
+            Step::RawOff,
+            Step::PasteOff,
+            Step::MouseOff,
+            Step::LeaveScreen,
+            Step::ShowCursor,
+        ];
+        for failing in all {
+            let mut ran = Vec::new();
+            let result = restore_steps(true, true, |step| {
+                ran.push(step);
+                if step == failing {
+                    Err(io::Error::other(format!("{step:?} failed")))
+                } else {
+                    Ok(())
+                }
+            });
+            assert_eq!(ran, all, "every step runs when {failing:?} fails");
+            let message = result.err().map(|e| e.to_string());
+            assert_eq!(message, Some(format!("{failing:?} failed")));
+        }
+    }
+
+    #[test]
+    fn the_first_error_wins_when_several_steps_fail() {
+        let mut ran = 0;
+        let result = restore_steps(true, true, |step| {
+            ran += 1;
+            Err(io::Error::other(format!("{step:?}")))
+        });
+        assert_eq!(ran, 6);
+        assert_eq!(
+            result.err().map(|e| e.to_string()).as_deref(),
+            Some("PopKeys")
+        );
+    }
+
+    #[test]
+    fn the_keyboard_and_paste_steps_run_only_when_they_were_turned_on() {
+        let mut ran = Vec::new();
+        let result = restore_steps(false, false, |step| {
+            ran.push(step);
+            Ok(())
+        });
+        assert!(result.is_ok());
+        assert_eq!(
+            ran,
+            [
+                Step::RawOff,
+                Step::MouseOff,
+                Step::LeaveScreen,
+                Step::ShowCursor
+            ]
+        );
+    }
+
+    #[test]
+    fn paste_is_reported_on_when_the_terminal_takes_it() {
+        assert_eq!(enter_modes(|_| Ok(())).ok(), Some(true));
+    }
+
+    #[test]
+    fn a_refused_alternate_screen_or_mouse_still_fails_the_open() {
+        for needed in [Mode::AlternateScreen, Mode::Mouse] {
+            let result = enter_modes(|mode| {
+                if mode == needed {
+                    Err(io::Error::other("refused"))
+                } else {
+                    Ok(())
+                }
+            });
+            assert!(result.is_err(), "{needed:?}");
+        }
+    }
 
     #[test]
     fn the_header_names_use_the_last_parts_of_a_path() {

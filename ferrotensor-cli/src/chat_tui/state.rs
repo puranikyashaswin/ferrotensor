@@ -2,6 +2,7 @@
 //! model thread go in; the state changes and a list of effects comes out. No
 //! drawing and no terminal here, so every rule is a plain unit test.
 
+use super::clean::clean;
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseEvent, MouseEventKind};
 use std::path::PathBuf;
 
@@ -156,6 +157,13 @@ pub enum Event {
     Compare(bool),
 }
 
+/// Whether a character that arrives with Control and Alt together is text.
+/// AltGr arrives that way on Windows and types the character; on other
+/// platforms the chord is a shortcut such as Ctrl+Alt+C.
+fn control_alt_is_text(windows: bool) -> bool {
+    windows
+}
+
 /// Something the screen asks the world to do.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Effect {
@@ -266,6 +274,13 @@ pub struct App {
 impl App {
     /// An empty conversation.
     pub fn new(header: Header, can_compare: bool, system: Option<String>) -> Self {
+        let header = Header {
+            model: clean(&header.model),
+            adapter: header.adapter.as_deref().map(clean),
+            device: clean(&header.device),
+            ..header
+        };
+        let system = system.as_deref().map(clean);
         Self {
             header,
             entries: Vec::new(),
@@ -309,7 +324,7 @@ impl App {
 
     /// Replaces the input box, with the cursor at its end.
     pub fn set_input(&mut self, text: &str) {
-        self.buffer = text.chars().collect();
+        self.buffer = clean(text).chars().collect();
         self.cursor = self.buffer.len();
         self.popup_row = 0;
         self.popup_closed = false;
@@ -380,6 +395,12 @@ impl App {
 
     /// Takes a key press.
     pub fn on_key(&mut self, key: KeyEvent) -> Vec<Effect> {
+        self.on_key_on(key, cfg!(windows))
+    }
+
+    /// Takes a key press on a platform: `windows` is whether Control with Alt
+    /// can be AltGr there.
+    fn on_key_on(&mut self, key: KeyEvent, windows: bool) -> Vec<Effect> {
         if key.kind == KeyEventKind::Release {
             return Vec::new();
         }
@@ -394,6 +415,10 @@ impl App {
         let alt = key.modifiers.contains(KeyModifiers::ALT);
         let shift = key.modifiers.contains(KeyModifiers::SHIFT);
         match key.code {
+            KeyCode::Char(c) if ctrl && alt && control_alt_is_text(windows) => {
+                self.insert(c);
+                Vec::new()
+            }
             KeyCode::Char(c) if ctrl => self.on_control(c, was_armed),
             KeyCode::Char(c) if !alt => {
                 self.insert(c);
@@ -464,7 +489,8 @@ impl App {
     /// is, with its line breaks.
     pub fn on_paste(&mut self, text: &str) {
         self.quit_armed = false;
-        for c in text.chars().filter(|c| *c != '\r') {
+        let text = clean(&text.replace('\r', ""));
+        for c in text.chars() {
             self.buffer.insert(self.cursor, c);
             self.cursor += 1;
         }
@@ -657,8 +683,10 @@ impl App {
     }
 
     fn insert(&mut self, c: char) {
-        self.buffer.insert(self.cursor, c);
-        self.cursor += 1;
+        for c in clean(c.encode_utf8(&mut [0; 4])).chars() {
+            self.buffer.insert(self.cursor, c);
+            self.cursor += 1;
+        }
         self.edited();
     }
 
@@ -848,6 +876,7 @@ impl App {
                 state: ReplyState::Streaming,
             }),
             Event::Delta(who, delta) => {
+                let delta = clean(&delta);
                 if let Some(text) = self.streaming_text(who) {
                     text.push_str(&delta);
                 } else {
@@ -874,7 +903,7 @@ impl App {
                 self.last_tokens_per_second = stats.tokens_per_second;
                 self.context_tokens = stats.context_tokens;
             }
-            Event::Notice(text) => self.entries.push(Entry::Notice(text)),
+            Event::Notice(text) => self.entries.push(Entry::Notice(clean(&text))),
             Event::Error(text) => {
                 // A reply that failed before its first token leaves no empty block.
                 if matches!(
@@ -883,7 +912,7 @@ impl App {
                 ) {
                     self.entries.pop();
                 }
-                self.entries.push(Entry::Error(text));
+                self.entries.push(Entry::Error(clean(&text)));
             }
             Event::TurnEnd => {
                 self.busy = false;
@@ -930,11 +959,13 @@ impl App {
     /// Tells the screen how `/save` went.
     pub fn on_saved(&mut self, result: Result<(PathBuf, usize), String>) {
         match result {
-            Ok((path, messages)) => self.entries.push(Entry::Notice(format!(
+            Ok((path, messages)) => self.entries.push(Entry::Notice(clean(&format!(
                 "saved {messages} messages to {}",
                 path.display()
-            ))),
-            Err(e) => self.entries.push(Entry::Error(format!("cannot save: {e}"))),
+            )))),
+            Err(e) => self
+                .entries
+                .push(Entry::Error(clean(&format!("cannot save: {e}")))),
         }
         self.scroll = 0;
     }
@@ -1227,6 +1258,92 @@ mod tests {
         type_text(&mut app, "/clear");
         press(&mut app, KeyCode::Enter);
         assert!(app.metas.is_empty());
+    }
+
+    #[test]
+    fn a_character_typed_with_altgr_lands_in_the_input() {
+        let mut app = app();
+        let altgr = KeyModifiers::CONTROL | KeyModifiers::ALT;
+        for c in ['@', '{', '\u{20ac}'] {
+            app.on_key_on(KeyEvent::new(KeyCode::Char(c), altgr), true);
+        }
+        assert_eq!(app.input(), "@{\u{20ac}");
+    }
+
+    #[test]
+    fn control_with_alt_is_text_on_windows_only() {
+        let both = KeyModifiers::CONTROL | KeyModifiers::ALT;
+        let mut win = app();
+        win.on_key_on(KeyEvent::new(KeyCode::Char('@'), both), true);
+        assert_eq!(win.input(), "@", "AltGr types its character on Windows");
+        let mut other = app();
+        other.on_key_on(KeyEvent::new(KeyCode::Char('@'), both), false);
+        assert_eq!(other.input(), "", "elsewhere Control with Alt is no text");
+        // Ctrl+Alt+C acts as Ctrl+C did at c21a9a0.
+        let mut typed = app();
+        type_text(&mut typed, "hi");
+        typed.on_key_on(KeyEvent::new(KeyCode::Char('c'), both), false);
+        assert!(!typed.input().contains('c'), "Ctrl+Alt+C types no c");
+        let mut plain = app();
+        type_text(&mut plain, "hi");
+        let ctrl = KeyModifiers::CONTROL;
+        let expected = plain.on_key_on(KeyEvent::new(KeyCode::Char('c'), ctrl), false);
+        let mut chord = app();
+        type_text(&mut chord, "hi");
+        let got = chord.on_key_on(KeyEvent::new(KeyCode::Char('c'), both), false);
+        assert_eq!(got, expected, "the effects of Ctrl+C");
+        assert_eq!(chord.input(), plain.input());
+    }
+
+    #[test]
+    fn control_alone_keeps_its_shortcuts() {
+        let mut app = app();
+        app.on_key(KeyEvent::new(KeyCode::Char('p'), KeyModifiers::CONTROL));
+        assert!(app.palette.is_some(), "Ctrl-P opens the command list");
+        app.on_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        assert!(app.palette.is_none());
+        app.on_key(KeyEvent::new(KeyCode::Char('x'), KeyModifiers::NONE));
+        app.on_key(KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL));
+        assert_eq!(app.input(), "", "Ctrl-U still clears to the start");
+    }
+
+    #[test]
+    fn a_key_release_changes_nothing() {
+        let mut app = app();
+        let mut release = KeyEvent::new(KeyCode::Char('a'), KeyModifiers::NONE);
+        release.kind = KeyEventKind::Release;
+        assert!(app.on_key(release).is_empty());
+        assert_eq!(app.input(), "");
+        let mut enter = KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE);
+        app.on_key(KeyEvent::new(KeyCode::Char('h'), KeyModifiers::NONE));
+        enter.kind = KeyEventKind::Release;
+        assert!(
+            app.on_key(enter).is_empty(),
+            "a released Enter sends nothing"
+        );
+        assert_eq!(app.input(), "h");
+    }
+
+    #[test]
+    fn clean_replaces_controls_and_bidi_overrides_and_spreads_tabs() {
+        assert_eq!(clean("a\x1b[2Jb"), "a\u{fffd}[2Jb");
+        assert_eq!(clean("\x1b]52;c;QUJD\x07"), "\u{fffd}]52;c;QUJD\u{fffd}");
+        assert_eq!(clean("a\u{9b}b\x7fc\u{85}"), "a\u{fffd}b\u{fffd}c\u{fffd}");
+        assert_eq!(
+            clean("a\u{202a}b\u{202e}c\u{2066}d\u{2069}e"),
+            "a\u{fffd}b\u{fffd}c\u{fffd}d\u{fffd}e"
+        );
+        assert_eq!(clean("a\tb\nc"), "a    b\nc");
+        assert_eq!(clean("a\rb"), "a\u{fffd}b");
+        let plain = "Привет 你好 مرحبا नमस्ते 😀 ñ \u{200d}\u{200b}\u{2028}";
+        assert_eq!(clean(plain), plain);
+    }
+
+    #[test]
+    fn a_paste_with_controls_enters_the_input_clean_and_still_drops_carriage_returns() {
+        let mut app = app();
+        app.on_paste("a\x1b[2Jb\r\nc\u{9b}");
+        assert_eq!(app.input(), "a\u{fffd}[2Jb\nc\u{fffd}");
     }
 
     #[test]
