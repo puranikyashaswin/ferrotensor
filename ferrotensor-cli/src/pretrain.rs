@@ -181,8 +181,10 @@ pub struct PretrainArgs {
     /// Text file to train on; newlines and other whitespace are kept.
     /// Training holds about 20 bytes of host memory per token. A `.jsonl`
     /// file (one {"prompt": ..., "response": ...} object per line, with an
-    /// optional "system") or a `.json` array of such objects trains a chat
-    /// model instead: see --loss-on.
+    /// optional "system", or {"messages": [{"role": ..., "content": ...}]}
+    /// for a conversation of several turns) or a `.json` array of such
+    /// objects trains a chat model instead: see --loss-on. A `.jsonl` file
+    /// is read line by line, in two passes.
     #[arg(long, value_name = "FILE")]
     data: PathBuf,
     /// Tokenizer written to --out. `bpe` needs UTF-8 text and is learned
@@ -198,7 +200,8 @@ pub struct PretrainArgs {
     vocab_size: Option<usize>,
     /// Chat rows only: where the loss falls. `response` (the default) is
     /// the response tokens and the closing `<|im_end|>` of each row, as
-    /// `finetune` does; `all` is every token. Each row is rendered as
+    /// `finetune` does (every assistant turn of a `messages` row); `all` is
+    /// every token. Each row is rendered as
     /// `finetune` renders it, and the rows are packed one after the other
     /// into the training windows.
     #[arg(long, value_enum)]
