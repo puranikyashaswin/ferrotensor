@@ -1098,8 +1098,14 @@ cargo run -p ferrotensor-cli --release -- chat \
   text file exits with 2, and `--json` adds `loss_on`.
 - A `.jsonl` file is read line by line in two passes: the first checks every
   row and counts the words for BPE, the second renders and writes the token
-  files. The file is never held in memory. `finetune` still reads only prompt
-  and response rows: a `messages` row exits with 2.
+  files, so the size of the file does not set the memory use. A `.json` array
+  is read whole, on both passes. `finetune` still reads only prompt and
+  response rows: a `messages` row exits with 2.
+- Rows are recognised by the first record: an object with `prompt` or
+  `messages`. Every other file, whatever its extension, is read as text, as
+  before: a `.json` file with `["hello"]` trains on those nine bytes. When the
+  first record is an object with neither key, one note on stderr says that
+  the file is read as plain text.
 - `--resume` reuses the saved `tokenizer.json` and encodes the rows again
   into `tokens.bin` and `loss_mask.bin`.
 
