@@ -1682,34 +1682,66 @@ fn weight_gradient_on_coop_accumulates_into_out() {
         eprintln!("weight_gradient_on_coop_accumulates_into_out: skipped, the kernel is off here");
         return;
     }
+    // The inputs are not rounded to f16 on purpose. The cooperative kernel
+    // rounds them itself, so its result matches the f64 product of the rounded
+    // inputs and stays about 1e-3 away from the product of the f32 inputs. The
+    // f32 kernel, which would run if the route were lost, is within 1e-4 of the
+    // second and not of the first. The test therefore fails on the fallback.
     let (m, k, n) = (96, 1000, 72);
-    let x = f16_round(&rand_vec(k * m, 21));
-    let dy = f16_round(&rand_vec(k * n, 22));
+    let x = rand_vec(k * m, 21);
+    let dy = rand_vec(k * n, 22);
     let old = rand_vec(m * n, 23);
     let (rows, cols) = (sample_axis(m, 30), sample_axis(n, 30));
-    let product = cpu_dw_sampled((&x, &dy), (m, k, n), (&rows, &cols));
+    let product16 = cpu_dw_sampled((&f16_round(&x), &f16_round(&dy)), (m, k, n), (&rows, &cols));
+    let product32 = cpu_dw_sampled((&x, &dy), (m, k, n), (&rows, &cols));
     let old_picked = pick(&old, n, (&rows, &cols));
-    for (alpha, beta) in [(1.0f32, 1.0f32), (0.5, 0.25), (1.0, 0.0)] {
-        let want: Vec<f64> = product
+    let combine = |product: &[f64], alpha: f32, beta: f32| -> Vec<f64> {
+        product
             .iter()
             .zip(&old_picked)
             .map(|(&p, &o)| f64::from(alpha) * p + f64::from(beta) * f64::from(o))
-            .collect();
-        let (x_t, dy_t) = (
-            UnifiedTensor::new(&g.ctx, &x, &[k, m]),
-            UnifiedTensor::new(&g.ctx, &dy, &[k, n]),
-        );
+            .collect()
+    };
+    let (x_t, dy_t) = (
+        UnifiedTensor::new(&g.ctx, &x, &[k, m]),
+        UnifiedTensor::new(&g.ctx, &dy, &[k, n]),
+    );
+    let run = |alpha: f32, beta: f32| {
         let out = UnifiedTensor::new(&g.ctx, &old, &[m, n]);
         g.engine
             .matmul_at_mixed_into(&g.ctx, &x_t, &dy_t, &out, Epilogue { alpha, beta });
-        let got = pick(
+        pick(
             &pollster::block_on(out.to_vec(&g.ctx)).unwrap(),
             n,
             (&rows, &cols),
+        )
+    };
+    for (alpha, beta) in [(1.0f32, 1.0f32), (0.5, 0.25), (1.0, 0.0)] {
+        let got = run(alpha, beta);
+        let e16 = max_rel_error(&got, &combine(&product16, alpha, beta));
+        let e32 = max_rel_error(&got, &combine(&product32, alpha, beta));
+        eprintln!("accumulate alpha {alpha} beta {beta}: {e16:.2e} from the f16 reference, {e32:.2e} from the f32 reference");
+        assert!(
+            e16 < 2e-5,
+            "alpha {alpha} beta {beta}: {e16:e} from the f16 reference"
         );
-        let e = max_rel_error(&got, &want);
-        assert!(e < 2e-5, "alpha {alpha} beta {beta}: {e:e}");
+        assert!(
+            e32 > 1e-4,
+            "alpha {alpha} beta {beta}: {e32:e} from the f32 reference, so the f32 kernel ran"
+        );
     }
+    // The same call with the route off is the f32 kernel: close to the f32
+    // reference, far from the f16 one. This is what the check above rules out.
+    g.engine.set_coop_routed(false);
+    let got = run(0.5, 0.25);
+    g.engine.set_coop_routed(true);
+    let e16 = max_rel_error(&got, &combine(&product16, 0.5, 0.25));
+    let e32 = max_rel_error(&got, &combine(&product32, 0.5, 0.25));
+    eprintln!(
+        "accumulate route off: {e16:.2e} from the f16 reference, {e32:.2e} from the f32 reference"
+    );
+    assert!(e32 < 1e-4, "route off: {e32:e} from the f32 reference");
+    assert!(e16 > 2e-5, "route off: {e16:e} from the f16 reference");
 }
 
 /// The weight gradient takes the cooperative kernel while it is routed and the
@@ -1798,4 +1830,104 @@ fn weight_gradient_on_coop_flags_an_f16_overflow_in_x() {
         got.iter().any(|v| !v.is_finite()),
         "the output was not poisoned"
     );
+}
+
+/// A `dy` value above 65504 sets the overflow flag in the cast of `dy` itself,
+/// so a layer whose input needs no gradient (and so runs no input-gradient
+/// product that would flag it) still counts the overflow. The f16 copy keeps
+/// the overflow as an infinity, so every weight gradient entry of that column
+/// of `dy` is not finite, which is what makes a loss scaler skip the step.
+#[test]
+#[ignore = "needs a GPU; run with --ignored --test-threads=1"]
+fn weight_gradient_on_coop_flags_an_f16_overflow_in_dy() {
+    let Some((_lock, g)) = coop_gpu("weight_gradient_on_coop_flags_an_f16_overflow_in_dy") else {
+        return;
+    };
+    if !g.engine.coop_matmul_active() {
+        eprintln!(
+            "weight_gradient_on_coop_flags_an_f16_overflow_in_dy: skipped, the kernel is off here"
+        );
+        return;
+    }
+    let (m, k, n) = (64, 256, 128);
+    let x = rand_vec(k * m, 71);
+    let mut dy = rand_vec(k * n, 72);
+    let x_t = UnifiedTensor::new(&g.ctx, &x, &[k, m]);
+    let run = |dy: &[f32]| {
+        let dy_t = UnifiedTensor::new(&g.ctx, dy, &[k, n]);
+        let out = UnifiedTensor::zeros(&g.ctx, &[m, n]);
+        let before = pollster::block_on(g.engine.coop_f16_overflows(&g.ctx)).unwrap();
+        g.engine
+            .matmul_at_mixed_into(&g.ctx, &x_t, &dy_t, &out, Epilogue::STORE);
+        let got = pollster::block_on(out.to_vec(&g.ctx)).unwrap();
+        let after = pollster::block_on(g.engine.coop_f16_overflows(&g.ctx)).unwrap();
+        (after - before, got)
+    };
+    let (counted, got) = run(&dy);
+    assert_eq!(counted, 0, "in-range dy counted an f16 overflow");
+    assert!(got.iter().all(|v| v.is_finite()), "in-range dy gave NaN");
+    dy[5 * n + 3] = 70_000.0;
+    let (counted, got) = run(&dy);
+    assert!(counted > 0, "no overflow counted for dy = 70000");
+    for i in 0..m {
+        assert!(
+            !got[i * n + 3].is_finite(),
+            "dW[{i}, 3] is {}: the overflow was clamped",
+            got[i * n + 3]
+        );
+    }
+}
+
+/// What the f16 rounding of `dy` does to small values, as the README and the
+/// doc comment of `matmul_at_mixed_into` state it: the smallest value kept is
+/// 2^-24 (5.96e-8, the smallest f16 subnormal), a value of at most 2^-25
+/// (2.98e-8) becomes 0, and a value just above 2^-25 becomes 2^-24. With
+/// x = 1 every entry of dW is the sum over K of the rounded `dy` of its column.
+#[test]
+#[ignore = "needs a GPU; run with --ignored --test-threads=1"]
+fn weight_gradient_on_coop_rounds_dy_to_f16_and_loses_tiny_values() {
+    let Some((_lock, g)) =
+        coop_gpu("weight_gradient_on_coop_rounds_dy_to_f16_and_loses_tiny_values")
+    else {
+        return;
+    };
+    if !g.engine.coop_matmul_active() {
+        eprintln!(
+            "weight_gradient_on_coop_rounds_dy_to_f16_and_loses_tiny_values: skipped, the kernel is off here"
+        );
+        return;
+    }
+    let (m, k, n) = (64, 4096, 64);
+    let x = vec![1.0f32; k * m];
+    // Every entry is 2e-8, below 2^-25, except column 5 (4e-8, which rounds
+    // to 2^-24) and the one entry [0, 3] (3e-8, just above 2^-25).
+    let mut dy = vec![2e-8f32; k * n];
+    for p in 0..k {
+        dy[p * n + 5] = 4e-8;
+    }
+    dy[3] = 3e-8;
+    let (x_t, dy_t) = (
+        UnifiedTensor::new(&g.ctx, &x, &[k, m]),
+        UnifiedTensor::new(&g.ctx, &dy, &[k, n]),
+    );
+    let out = UnifiedTensor::zeros(&g.ctx, &[m, n]);
+    g.engine
+        .matmul_at_mixed_into(&g.ctx, &x_t, &dy_t, &out, Epilogue::STORE);
+    let got = pollster::block_on(out.to_vec(&g.ctx)).unwrap();
+    let smallest = 2.0f32.powi(-24);
+    for i in 0..m {
+        for j in 0..n {
+            let want = match j {
+                3 => smallest,
+                5 => k as f32 * smallest,
+                _ => 0.0,
+            };
+            assert_eq!(
+                got[i * n + j],
+                want,
+                "dW[{i}, {j}] (an f32 product would give {:e} for 2e-8)",
+                k as f32 * 2e-8
+            );
+        }
+    }
 }

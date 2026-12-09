@@ -654,12 +654,35 @@ impl ComputeEngine {
     /// cooperative-matrix kernel, which reads `x` as it is stored, rounds it
     /// to f16 and flags an overflow. When the device or the shape does not
     /// route there (no 16x16 f16 cooperative matrices, routing turned off,
-    /// no tile fits), this is [`matmul_at_into`](Self::matmul_at_into).
+    /// no tile fits), this is [`matmul_at_into`](Self::matmul_at_into) and
+    /// nothing is rounded.
     ///
-    /// The cast of `dy` clamps a finite value above 65504 without a flag, so
-    /// the caller must also run the input-gradient product of the same layer
-    /// on the cooperative kernel, whose overflow guard poisons it; see
-    /// `MatMulHalfNode` in ferrotensor-autograd.
+    /// On the cooperative route the f16 rounding of `dy` limits what the
+    /// product keeps. The rounding is to nearest even and keeps subnormals,
+    /// so the smallest magnitude kept is 2^-24 (5.96e-8); a value of at most
+    /// 2^-25 (2.98e-8) in magnitude becomes 0 and does not reach the
+    /// gradient, and a value below 2^-14 (6.1e-5) is kept with fewer than 11
+    /// significant bits (an absolute error of at most 2^-25). With the loss
+    /// scale of an f16-mixed run the `dy` of a layer is the true gradient
+    /// times that scale, so a true gradient entry is lost when its magnitude
+    /// is at most 2^-25 divided by the scale.
+    ///
+    /// A value above 65504 in `dy` (or a NaN or infinity) is not clamped: the
+    /// f16 copy holds an infinity, so every entry of `out` that reads it is not
+    /// finite, and the overflow is counted in
+    /// [`coop_f16_overflows`](Self::coop_f16_overflows), which holds whether or
+    /// not the layer's input needs a gradient.
+    ///
+    /// The f16 copy of `dy` is a temporary of `K * N * 2` bytes. It is live
+    /// only during this call and goes back to the buffer pool when the call
+    /// returns, but the pool keeps it, so the memory held by the run grows by
+    /// the size of the largest copy once (a probe with the tracker showed a
+    /// peak of exactly that size, 0 live after the call, and no further
+    /// growth over four calls). The largest copy is that of the output head,
+    /// tokens times vocabulary times 2 bytes (134 MB, 128 MiB, at 8,192
+    /// tokens and a vocabulary of 8,192); that of a block is tokens times the
+    /// wider of its projections times 2 bytes (32 MiB for a 2,048-wide
+    /// projection at 8,192 tokens).
     pub fn matmul_at_mixed_into(
         &self,
         ctx: &WgpuContext,
@@ -706,7 +729,7 @@ impl ComputeEngine {
         }
         coop.planned_dw(dims, |t| coop.fits(t, false))?;
         let dy16 = UnifiedTensor::empty_fp16(ctx, &[*k, *n]);
-        if let Err(error) = self.kv_store_f16(ctx, dy, &dy16, 0) {
+        if let Err(error) = self.store_f16_operand(ctx, dy, &dy16) {
             log::warn!("the weight gradient stays on the f32 kernel: {error}");
             return None;
         }

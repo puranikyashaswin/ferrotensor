@@ -1153,8 +1153,15 @@ reading and counting 105.2 s, learning the merges 3.1 s, encoding 177.8 s,
 the master weights and the optimizer state stay f32, and every linear weight
 of the decoder blocks and the output head (seven matrices per block, plus the
 head) also gets an f16 copy. The matmuls of the forward pass and of the input
-gradient read the copy; the weight gradient is an f32 product of the f32
-input and the output gradient, so it lands on the f32 master. After every
+gradient read the copy. The weight gradient is the product of the f32 input
+and the output gradient dY, and it lands on the f32 master. On a Vulkan NVIDIA
+GPU with 16x16 f16 cooperative matrices it runs on the cooperative-matrix
+kernel: the input is read as stored and rounded to f16, dY is rounded to f16
+once into a temporary copy, and the sum is f32. By default only that kind of
+device runs it (the allowlist leaves out DX12), so Metal, DX12 and Vulkan
+without those matrices use an f32 product. With `FERROTENSOR_EXPERIMENTAL=1`
+any adapter that offers 16x16 f16 matrices with 32-wide subgroups, DX12
+included, runs it as well; Metal uses 8x8 matrices, so it stays f32. After every
 optimizer step the copies are written again from the masters on the GPU, and
 a resume or a weight load does the same. Products and sums in every matmul,
 attention and norm are f32. The embedding, the norm scales and the
@@ -1164,11 +1171,28 @@ The loss scaler (`GradScaler`) runs with the loss scaled by 65536: the loss
 gradient is scaled, the gradients are unscaled in the same read that
 computes the clip, and a step whose gradient norm is not finite is skipped,
 halves the scale and leaves the weights and the optimizer state unchanged.
-The scale doubles after 2,000 clean steps. Because the activations and
-gradients are f32, nothing underflows, so here the scaler is a guard against
-overflow. A finite weight above 65504 is stored as 65504 in the copy (the
-store saturates), so a weight cannot become an infinity there. AdamW and Muon
-both see the unscaled f32 gradients.
+The scale doubles after 2,000 clean steps, up to 2^24, and does not go below 1.
+The activations and the gradients are stored as f32, but a matmul on the
+cooperative kernel rounds its operands to f16, and dY is one of them in the
+weight gradient (the input gradient rounds it too). So the scaler does two
+jobs here: it keeps dY below 65504, and it lifts small gradients into the range
+that f16 keeps. After scaling, the smallest nonzero magnitude that survives
+is 2^-24 (5.96e-8, the smallest f16 subnormal): a dY entry of at most 2^-25
+(2.98e-8) becomes 0 and does not reach the weight gradient, and an entry
+below 6.1e-5 (2^-14) keeps fewer than 11 significant bits. Seen from the
+gradient the optimizer step uses, an entry is lost when its magnitude is at
+most 2^-25 divided by the scale: 4.5e-13 at 65536 and 1.8e-15 at 2^24. A dY
+above 65504, an infinity or a NaN is not clamped: the f16 copy holds an
+infinity, the weight gradient is not finite, the overflow is counted in
+`loss_scaler.f16_overflows`, and the step is skipped like any other overflow.
+The cast of dY makes an f16 copy of the size of dY (K by N, 2 bytes an
+entry): 128 MiB (134 MB) for the output head at 8,192 tokens and a vocabulary
+of 8,192, 32 MiB for a 2,048-wide projection. The copy is live only during
+the product and then stays in the buffer pool, so the memory a run holds
+rises once by the largest copy.
+A finite weight above 65504 is stored as 65504 in the weight copy (that store
+saturates), so a weight cannot become an infinity there. AdamW and Muon both
+see the unscaled f32 gradients.
 
 `--resume` needs the precision of the first run (the other one exits with 2).
 `--json` adds `precision` and, for `f16-mixed`, `f16_tensors` (15 for the two

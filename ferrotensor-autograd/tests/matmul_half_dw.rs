@@ -7,7 +7,12 @@
 //! cargo test -p ferrotensor-autograd --test matmul_half_dw -- --ignored --test-threads=1
 //! ```
 
-#![allow(clippy::expect_used, clippy::panic, clippy::arc_with_non_send_sync)]
+#![allow(
+    clippy::expect_used,
+    clippy::panic,
+    clippy::arc_with_non_send_sync,
+    clippy::let_and_return
+)]
 
 use std::sync::{Arc, OnceLock};
 
@@ -59,10 +64,10 @@ fn run((m, k, n): (usize, usize, usize), half: bool, seed: &[f32]) -> (Vec<f32>,
     (dx, dw)
 }
 
-/// With a dY above 65504 the f16 copy of dY clamps, so the weight gradient
-/// stays finite, and the input gradient (which reads dY through the
-/// overflow-checked loader) is NaN. That non-finite gradient is what makes
-/// the loss scaler skip the step.
+/// With a dY above 65504 the input gradient (which reads dY through the
+/// overflow-checked loader) is NaN, and so is the weight gradient (the cast
+/// of dY keeps the overflow as an infinity). Either non-finite gradient is
+/// what makes the loss scaler skip the step.
 #[test]
 #[ignore = "needs a GPU; run with --ignored --test-threads=1"]
 fn half_matmul_overflow_in_dy_gives_a_non_finite_input_gradient() {
@@ -76,10 +81,58 @@ fn half_matmul_overflow_in_dy_gives_a_non_finite_input_gradient() {
     let (dx, _) = run((m, k, n), true, &seed);
     assert!(dx.iter().all(|v| v.is_finite()), "in-range dY gave NaN");
     seed[9 * n + 4] = 70_000.0;
-    let (dx, _) = run((m, k, n), true, &seed);
+    let (dx, dw) = run((m, k, n), true, &seed);
     assert!(
         dx.iter().any(|v| !v.is_finite()),
         "an f16 overflow in dY left the input gradient finite"
+    );
+    assert!(
+        dw.iter().any(|v| !v.is_finite()),
+        "an f16 overflow in dY left the weight gradient finite"
+    );
+}
+
+/// The case the input gradient cannot flag: the layer's input needs no
+/// gradient, so no input-gradient product reads dY. One dY entry of 70000
+/// must still raise the overflow count and make the weight gradient not
+/// finite; before, the cast clamped it to 65504 and nothing was flagged.
+#[test]
+#[ignore = "needs a GPU; run with --ignored --test-threads=1"]
+fn half_matmul_overflow_in_dy_is_flagged_when_the_input_needs_no_gradient() {
+    let (ctx, engine) = gpu();
+    if !engine.coop_matmul_active() {
+        eprintln!("skipped: the cooperative kernel is off here");
+        return;
+    }
+    let (m, k, n) = (64, 64, 128);
+    let overflows = || pollster::block_on(engine.coop_f16_overflows(ctx)).expect("counter");
+    let mut seed = exact_values(m * n, 3);
+    let weight_gradient = |seed: &[f32]| {
+        let x = Tensor::frozen(
+            ctx.clone(),
+            UnifiedTensor::new(ctx, &exact_values(m * k, 1), &[m, k]),
+        );
+        let w_host = exact_values(k * n, 2);
+        let w = Tensor::new(ctx.clone(), UnifiedTensor::new(ctx, &w_host, &[k, n]));
+        let copy = UnifiedTensor::from_f32_as_f16(ctx, &w_host, &[k, n]);
+        let y = Tensor::matmul_half(&x, &w, &copy, engine);
+        y.accumulate_grad(engine, &UnifiedTensor::new(ctx, seed, &[m, n]));
+        y.backward(engine);
+        assert!(x.grad.borrow().is_none(), "a frozen input got a gradient");
+        let dw = to_host(w.grad.borrow().as_ref().expect("weight gradient"));
+        dw
+    };
+    let before = overflows();
+    let dw = weight_gradient(&seed);
+    assert_eq!(overflows(), before, "in-range dY counted an overflow");
+    assert!(dw.iter().all(|v| v.is_finite()), "in-range dY gave NaN");
+    seed[9 * n + 4] = 70_000.0;
+    let dw = weight_gradient(&seed);
+    assert!(overflows() > before, "no overflow counted for dY = 70000");
+    assert!(
+        dw.iter().any(|v| !v.is_finite()),
+        "dW is {:?} for column 4: the overflow was clamped",
+        dw.get(4)
     );
 }
 
