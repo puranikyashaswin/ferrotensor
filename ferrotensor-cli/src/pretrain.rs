@@ -148,7 +148,8 @@ pub(crate) fn build_optimizer(
 #[derive(Args, Debug)]
 pub struct PretrainArgs {
     /// Text file to train on; newlines and other whitespace are kept.
-    /// Training holds about 20 bytes of host memory per token.
+    /// The samples hold 4.0 bytes of host memory per token: the token ids
+    /// once, shared by every copy of the data set.
     #[arg(long, value_name = "FILE")]
     data: PathBuf,
     /// Tokenizer written to --out. `bpe` needs UTF-8 text and is learned

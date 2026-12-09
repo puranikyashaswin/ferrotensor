@@ -1122,8 +1122,10 @@ moments, plus scratch buffers for the iteration. Muon has no flat step, so
 the gradient is clipped one tensor at a time. `--resume` needs the optimizer
 of the first run: the state of the other one exits with 2.
 
-Host memory while training is about 20 bytes per token of the corpus (the
-token windows, held twice). GPU memory is the f32 weights, their gradients
+The samples hold 4.0 bytes of host memory per token of the corpus: the token
+ids once, shared by every copy of the data set (counted from the sizes of the
+structures by a unit test on an NVIDIA A10G machine, not timed; the model, the
+tokenizer and the batches come on top). GPU memory is the f32 weights, their gradients
 and the optimizer state plus activations: with AdamW two moments (16 bytes
 per parameter in all); with `--optimizer muon` the hidden matrices keep one
 momentum buffer and Newton-Schulz scratch instead. `plan` does
