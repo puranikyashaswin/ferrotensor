@@ -478,9 +478,9 @@ mod tests {
 
     #[test]
     fn the_header_names_use_the_last_parts_of_a_path() {
-        let model = PathBuf::from("/home/ubuntu/models/SmolLM2-135M-Instruct");
+        let model = PathBuf::from("/models/SmolLM2-135M-Instruct");
         assert_eq!(path_tail(&model, 1), "SmolLM2-135M-Instruct");
-        let adapter = PathBuf::from("/home/ubuntu/lanes/ui/out/run/lora_adapters.safetensors");
+        let adapter = PathBuf::from("/work/outputs/run/lora_adapters.safetensors");
         assert_eq!(path_tail(&adapter, 2), "run/lora_adapters.safetensors");
         assert_eq!(path_tail(&PathBuf::from("/"), 1), "/");
     }
