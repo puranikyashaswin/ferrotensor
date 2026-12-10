@@ -15,9 +15,11 @@ cargo build --workspace
 cargo test --workspace
 ```
 
-Then try an example to check your GPU works:
+Then check that Ferrotensor sees your GPU and that its kernels agree with a
+CPU reference, and try an example:
 
 ```bash
+cargo run --release -p ferrotensor-cli -- info --check
 cargo run --release -p ferrotensor --example quickstart
 ```
 
@@ -55,8 +57,12 @@ CPU), so every PR is checked on the Vulkan path; behaviour on a real GPU still
 needs a local run:
 
 ```bash
-FERROTENSOR_RUN_GPU_TESTS=1 cargo test -p ferrotensor --lib
+FERROTENSOR_RUN_GPU_TESTS=1 cargo test -p ferrotensor --lib -- --test-threads=1
 ```
+
+Give every GPU test command `-- --test-threads=1`, as CI does. On an NVIDIA
+A10G, GPU tests that ran in parallel in one process stalled with the GPU at 0
+percent.
 
 With the variable set, the op test suite also runs every case on the GPU and
 requires its forward values and gradients to match the CPU result, and a
@@ -74,7 +80,9 @@ Test types you will meet:
 
 ## Style and checks
 
-Run these before pushing; they are what CI runs:
+Run these before pushing; they are what CI runs. `scripts/verify.sh` runs the
+formatting check, clippy, the workspace tests and the examples that need no
+GPU, in one command and without a GPU; it does not build the docs.
 
 ```bash
 cargo fmt --all -- --check
@@ -88,8 +96,9 @@ Every crate sets `[lints] workspace = true`, so the workspace lints apply
 everywhere, and CI runs clippy with `-D warnings`:
 
 - Document every public item (`missing_docs` is a warning).
-- `unsafe` code is denied, except the loader's two memory-map sites, each
-  marked with `#[allow(unsafe_code)]`.
+- `unsafe` code is denied, except a few documented sites: the loader's two
+  memory-map sites, each marked with `#[expect(unsafe_code, reason = "...")]`
+  and a `SAFETY` comment. [AGENTS.md](AGENTS.md) lists all of them.
 - No `unwrap()`, `expect()` or `panic!` in library code except for
   documented precondition panics; `unwrap_used`, `expect_used` and `panic`
   are warnings, so `-D warnings` fails on them.
@@ -108,8 +117,15 @@ everywhere, and CI runs clippy with `-D warnings`:
    prefixes (`fix:`, `feat:`, `docs:`) are fine but not required.
 5. Open the PR with what changed, how you tested it (including whether you ran
    the GPU tests, and on what hardware), and anything you are unsure about.
+   End the body with a `Changelog:` line that summarizes the change in one
+   sentence, and add the change to `CHANGELOG.md` where it applies.
 6. Expect review comments; push fixes as new commits and they will be squashed
    or rebased on merge.
+
+[AGENTS.md](AGENTS.md) holds the rules for code in full: no `unwrap`, `expect`
+or `panic!` outside tests, how a lint is suppressed, no new dependency without
+the maintainer's approval, one concern per pull request, and tests that assert
+exact values against an independent reference.
 
 Work collects on `develop`, and `main` holds the releases. Every change goes
 from a topic branch into `develop` by a pull request, and the branch is deleted
@@ -138,8 +154,9 @@ If you want to take one, comment on the issue so work is not duplicated.
 
 ## Reporting issues
 
-- **Bugs:** include `rustc --version`, OS, GPU (`Device::best().name()`), and
-  the smallest program that reproduces it. Say whether it also fails on
+- **Bugs:** include `rustc --version`, OS, GPU (the output of
+  `ferrotensor info --check --json`, or `Device::best().name()` from the
+  library), and the smallest program that reproduces it. Say whether it also fails on
   `Device::cpu()`, which shows whether the bug is in a kernel or in the op logic.
 - **Features:** describe the use case first, then the proposed API.
 - **Security issues:** see [SECURITY.md](SECURITY.md); do not open a public issue.

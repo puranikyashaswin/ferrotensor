@@ -13,9 +13,11 @@ tests are skipped because they take too long there, and the rest of the suite
 the backend kernel tests and the Tensor API parity tests (forward values and
 gradients against the CPU) there. These runs check
 correctness on the two backends; they are not real-hardware results and say
-nothing about speed. Other GPUs are untested. Results from AMD and Intel
-GPUs, and from DX12 on a real GPU, are the most useful thing you can
-contribute.
+nothing about speed. Other GPUs are untested, with one exception: `info
+--check` passed 3 of 3 checks on an AMD Radeon 880M (integrated, Vulkan RADV)
+on 0.7.4 ([record](qwen4.md#tested)), and no AMD training or speed number
+exists. Results from more AMD and Intel GPUs, and from DX12 on a real GPU, are
+the most useful thing you can contribute.
 
 The full DX12 run is not a merge gate and does not fail the workflow, because
 it is not reliably green. Its workspace GPU suite passed once (16 November
