@@ -25,7 +25,7 @@ Python at runtime: `cargo build` is the whole toolchain.
 - `ferrotensor plan` picks the batch size, sequence length and checkpointing
   that fit the memory of the GPU in your machine.
 - Every number in this README comes from a run on a named machine. NVIDIA and
-  Apple GPUs have run it; [AMD and Intel are not yet tested on real hardware](#tested-on).
+  Apple GPUs have run it; [one AMD GPU passed `info --check`, and Intel is not yet tested on real hardware](#tested-on).
 
 - [Results](#results-on-three-machines) · [The commands](#the-commands) · [Tested on](#tested-on) · [Install](#install) · [Quickstart](#quickstart) · [Python](#python) · [Features](#feature-matrix) · [Architecture](#architecture) · [How it compares with candle, burn and tch-rs](#how-it-compares-with-candle-burn-and-tch-rs) · [Roadmap](#roadmap)
 - Docs: [how-to guide](https://ferrotensor.dev/guide/) · [architecture](docs/architecture.md) · [writing a kernel](docs/writing-a-kernel.md) · [use cases](docs/use-cases.md) · [CLI reference](ferrotensor-cli/README.md) · [LoRA SFT walkthrough](docs/examples/lora-sft.md) · [adapters in PyTorch (PEFT)](docs/examples/peft-export.md) · [benchmarks](benchmarks/RESULTS.md) · [testing on your GPU](docs/testing-on-your-gpu.md) · [Mac benchmark harness](docs/benchmarks-mac.md) · [API docs](https://docs.rs/ferrotensor)
@@ -57,11 +57,13 @@ software versions and the commit.
 - MLX-LM batches SFT examples by sorted length. The M2 speed numbers above
   were measured before Ferrotensor did the same; `train` and `finetune` now
   do ([results](benchmarks/RESULTS.md#batches-cut-by-length-on-the-m2)).
-- The M2 speed numbers come from builds whose changes are now in `develop`
-  (#311, #313, #316) but not in a release. The A10G numbers come from the
-  branch of #292, now in `develop`.
-- AMD and Intel GPUs: no real-hardware numbers exist. They run through
-  Vulkan and DX12, and CI covers those backends on software adapters only.
+- The M2 speed numbers come from builds whose changes (#311, #313, #316) are
+  now in release 0.7.4. The A10G numbers come from the branch of #292, also
+  in 0.7.4.
+- AMD and Intel GPUs: `info --check` passed on one AMD integrated GPU (a
+  Radeon 880M through Vulkan RADV, 3 of 3 checks, on 0.7.4); no training or
+  speed numbers exist for AMD or Intel. They run through Vulkan and DX12, and
+  CI covers those backends on software adapters only.
   [Reports from your GPU are welcome](docs/testing-on-your-gpu.md).
 
 ## The commands
@@ -80,6 +82,7 @@ is in the [CLI README](ferrotensor-cli/README.md).
 | 5 | `ferrotensor merge --model DIR --lora outputs/run/lora_adapters.safetensors --out outputs/merged` | Folds the adapter into the base weights and writes a standalone model directory; `export-adapter` writes a PEFT adapter for PyTorch instead |
 | 6 | `ferrotensor export-gguf --model outputs/merged --out model.gguf` | Writes the model as one GGUF v3 file (f16, or `--f32`) for llama.cpp and Ollama; `--lora` adds an adapter while writing. Written to the GGUF v3 specification; llama.cpp loaded the SmolLM2-1.7B file on one A10G run and matched Ferrotensor's greedy completion of one prompt, two tokens ([results](benchmarks/RESULTS.md#real-hardware-run-16-november-2026)) |
 | 7 | `ferrotensor pretrain --data corpus.txt --out outputs/tiny` | Trains a small model from random weights with a byte-level tokenizer, or with `--tokenizer bpe` a BPE one learned from the corpus, for learning and experiments; `generate --raw` loads the result |
+| 8 | `ferrotensor serve --model DIR --lora outputs/run/lora_adapters.safetensors` | Serves the model over the OpenAI chat completions API on `127.0.0.1:8080` (`--host` and `--port` change it), so an editor, an agent or `curl` can use it; the server has no authentication ([details](ferrotensor-cli/README.md#serve-a-model-over-http-serve)) |
 
 To run the exported file in Ollama, write a `Modelfile` with the one line
 `FROM ./model.gguf`, then:
@@ -106,14 +109,16 @@ in [AGENTS.md](AGENTS.md).
 | Mesa lavapipe (software) | Vulkan | CI: the GPU test suite on every pull request |
 | Apple Paravirtual device (virtualised, GitHub's Apple silicon runners) | Metal | CI: the GPU test suite |
 | Microsoft WARP (software) | DX12 | CI: the backend kernel and parity tests on pull requests, the full suite weekly |
+| AMD Radeon 880M (integrated) | Vulkan (RADV) | `info --check` on 0.7.4: 3 of 3 checks ([record](docs/qwen4.md#tested)) |
 
 The three CI rows check correctness on each backend; they are not
 real-hardware results and say nothing about speed. The same tensor API also
 runs on a CPU device, which the test suite uses as the reference for the GPU.
 
-AMD and Intel GPUs, and DX12 on a real GPU, have not been tested. They are
-reachable through the same Vulkan and DX12 backends, so Ferrotensor may run on
-them, but nobody has checked. [Reports are welcome](docs/testing-on-your-gpu.md).
+The AMD row ran `info --check` only, with no training and no speed numbers.
+Other AMD GPUs, Intel GPUs and DX12 on a real GPU have not been tested. They
+are reachable through the same Vulkan and DX12 backends, so Ferrotensor may run
+on them, but nobody has checked. [Reports are welcome](docs/testing-on-your-gpu.md).
 
 ## Highlights
 
@@ -497,13 +502,17 @@ has not been benchmarked against them. Kernel-level numbers for Ferrotensor alon
 - Batched LoRA training and f16 base weights ([measured](docs/examples/lora-sft.md#batching-f16-base-weights-and-lower-host-memory-06))
 - Gradient parity with PyTorch autograd in CI, PEFT adapter export
 - Lower GPU memory for LoRA: gradients released early, freed buffers reused, `--checkpoint-blocks`
+- More model families: GPT-2 (LayerNorm, learned positions) and Llama 3 RoPE scaling load, with parity tests against tiny checkpoints from Hugging Face `transformers` (`ferrotensor-trainer/tests/family_parity.rs`), and Qwen3 attention (a norm on each query and key head) is in the model builder, checked on a synthetic model against a CPU reference (real checkpoints are not measured)
+- Qwen4-35B-A3B on a machine with less memory than the model: `ferrotensor pack` writes a 4-bit FerroPack file, and `generate --raw`, `chat` and `serve` run it from a small pool of experts on the GPU ([guide](docs/qwen4.md))
+- `ferrotensor serve`, a local OpenAI-style chat completions server, and `ferrotensor pack`, a model (with an adapter, if given) as one FerroPack file that `plan`, `finetune`, `train`, `eval`, `generate`, `chat` and `serve` take as `--model` ([CLI README](ferrotensor-cli/README.md))
+- 8-bit frozen base weights (`--q8-weights`, measured in [benchmarks/RESULTS.md](benchmarks/RESULTS.md)) and an experimental 4-bit option (`--q4-weights`, which still fails its quality gate)
+- Parallel-reduction row kernels: softmax, RMSNorm and LayerNorm reduce each row in one 256-thread workgroup ([timings](benchmarks/RESULTS.md))
 
 ### Next
 
-- More model families
+- More model families: Llama, Mistral, Qwen2, Qwen3, GPT-2, LFM2 and Qwen4 load today; OPT, GPT-NeoX and BLOOM have the LayerNorm kernels they need and no loader
 - Op fusion on by default (needs a measurement on more GPUs)
-- Results from AMD and Intel GPUs, and from DX12 on a real GPU
-- Parallel-reduction softmax and layer norm kernels
+- Training and speed results from AMD and Intel GPUs, and from DX12 on a real GPU
 - `f16`/`bf16` tensors in the `ferrotensor` API, convolutions, sort/top-k
 - Unify the `ferrotensor` tensor API with the LLM stack
 
