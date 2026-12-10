@@ -3,6 +3,11 @@ name: Release
 on:
   push:
     tags: ["v*"]
+  # A pull request that changes this file runs the build job alone, so a change to
+  # the release build is tested before a tag depends on it. Nothing is published:
+  # the two jobs after the build run only for a tag.
+  pull_request:
+    paths: [".github/workflows/release.yml"]
 
 permissions:
   contents: read
@@ -66,7 +71,8 @@ jobs:
           fi
       - name: Package
         run: |
-          name="ferrotensor-cli-${GITHUB_REF_NAME}-${{ matrix.target }}"
+          # The ref name of a pull request is "<number>/merge", and a file name cannot hold the slash.
+          name="ferrotensor-cli-${GITHUB_REF_NAME//\//-}-${{ matrix.target }}"
           mkdir "$name"
           cp "target/${{ matrix.target }}/release/ferrotensor" LICENSE-MIT LICENSE-APACHE README.md "$name/"
           tar czf "$name.tar.gz" "$name"
@@ -79,6 +85,7 @@ jobs:
   release:
     name: Publish release
     needs: build
+    if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -102,6 +109,7 @@ jobs:
   publish-crates:
     name: Publish to crates.io
     needs: [build, release]
+    if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
     environment:
       name: crates-io
