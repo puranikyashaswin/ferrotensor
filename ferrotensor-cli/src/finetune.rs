@@ -113,13 +113,7 @@ fn measure_lengths(args: &TrainArgs) -> Result<Option<LengthProfile>> {
     let tokenizer = source.tokenizer()?;
     let config = source.config()?;
     let dataset = crate::load_dataset(&args.data, &tokenizer, &config)?;
-    Ok(LengthProfile::new(
-        dataset
-            .examples()
-            .iter()
-            .map(|example| example.input_ids.len())
-            .collect(),
-    ))
+    Ok(LengthProfile::new(dataset.input_lengths()))
 }
 
 /// What `finetune --json` prints: the plan, then the `train` summary.
@@ -147,6 +141,13 @@ pub fn run(args: FinetuneArgs, user_set: UserSet) -> Result<()> {
         budget,
         force,
     } = args;
+    crate::keep_best::validate(
+        train_args.keep_best,
+        train_args.patience,
+        train_args.eval_data.is_some(),
+        train_args.eval_every,
+        train_args.world_size,
+    )?;
     if train_args.data.task == crate::Task::Dpo {
         return Err(unmet(
             "finetune does not plan --task dpo yet: its memory estimate is fitted to SFT \
@@ -159,6 +160,7 @@ pub fn run(args: FinetuneArgs, user_set: UserSet) -> Result<()> {
             "finetune picks the memory settings itself; drop --lite or use train --lite",
         ));
     }
+    crate::pretrain::check_adam_beta2(train_args.adam_beta2)?;
     crate::lora_variants::validate(
         train_args.rslora,
         train_args.lora_plus_ratio,
@@ -289,6 +291,14 @@ mod tests {
             precision: Precision::F16,
             checkpointing,
         }
+    }
+
+    #[test]
+    fn adam_beta2_defaults_to_0_999_and_takes_a_value() {
+        let (args, _) = parse(&[]);
+        assert_eq!(args.adam_beta2, 0.999);
+        let (args, _) = parse(&["--adam-beta2", "0.95"]);
+        assert_eq!(args.adam_beta2, 0.95);
     }
 
     #[test]
@@ -436,6 +446,7 @@ mod tests {
                 loss_scaler: None,
                 autotune: None,
                 dpo: None,
+                keep_best: None,
             },
         };
         assert_eq!(

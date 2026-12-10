@@ -19,12 +19,14 @@
 //! ```
 
 mod chat;
+mod chat_tui;
 mod classify;
 mod dpo;
 mod export_gguf;
 mod finetune;
 mod http;
 mod info;
+mod keep_best;
 mod lora_variants;
 mod memory_report;
 mod merge;
@@ -32,6 +34,7 @@ mod model_id;
 mod pack;
 mod plan;
 mod pretrain;
+mod pretrain_plan;
 mod profile_report;
 mod q4_report;
 mod qwen4_run;
@@ -51,8 +54,9 @@ use ferrotensor_graph::model_builder::{module_matches, Lfm2ModelBuilder, LoRaCon
 use ferrotensor_graph::{FuseChoice, FusedMode, KVCache, KVCacheLayer, KvCacheDtype};
 use ferrotensor_loader::{Lfm2Config, Sampler, Tokenizer, WeightsContext};
 use ferrotensor_trainer::checkpoint::{
-    apply_checkpoint, load_lora_checkpoint, save_lora_checkpoint, upgrade_optimizer_names,
-    LoraCheckpoint, LoraMetadata, Q4Record, TrainingCheckpoint, TrainingState,
+    apply_checkpoint, load_lora_checkpoint, read_kept_best, save_lora_checkpoint,
+    save_lora_checkpoint_kept, upgrade_optimizer_names, KeepBestState, KeptBest, LoraCheckpoint,
+    LoraMetadata, Q4Record, TrainingCheckpoint, TrainingState,
 };
 use ferrotensor_trainer::peft::{export_peft_adapter, is_peft_adapter_dir, load_peft_adapter};
 use ferrotensor_trainer::pissa;
@@ -446,6 +450,10 @@ struct DataArgs {
     /// Do not wrap SFT prompts in the ChatML template.
     #[arg(long)]
     no_chat_template: bool,
+    /// For a packed `.bin` with --task pretrain: a file of one byte per token, nonzero where the
+    /// loss predicts that token.
+    #[arg(long, value_name = "FILE")]
+    loss_mask: Option<PathBuf>,
     /// Temperature of the DPO loss (--task dpo): how strongly the policy is
     /// held to the reference.
     #[arg(long, default_value_t = ferrotensor_trainer::dpo::DEFAULT_BETA, value_name = "BETA")]
@@ -475,7 +483,15 @@ struct TrainArgs {
     save_lora: Option<PathBuf>,
     /// Resume from the adapter (or trained weights) written by a previous run
     /// with the same --train-modules (its .state.json and .state.safetensors
-    /// next to it restore the step counter and optimizer state).
+    /// next to it restore the step counter and optimizer state). After a
+    /// --keep-best run the adapter and its state files are one checkpoint of
+    /// the best step, so the run continues from the best step; to continue an
+    /// interrupted run from its last step, resume from the .last file of its
+    /// --save-every or Ctrl-C save. With --keep-best again, the adapter file
+    /// brings back the best step and its held-out loss (it carries them in its
+    /// metadata; the state file adds the count for --patience), so the run keeps
+    /// the best of all its parts (use the same --eval-data and the same output
+    /// folder); an adapter without them starts that record empty and says so.
     #[arg(long, value_name = "FILE")]
     resume: Option<PathBuf>,
     /// Peak learning rate.
@@ -507,9 +523,15 @@ struct TrainArgs {
     /// Clip the global gradient norm.
     #[arg(long, default_value_t = 1.0)]
     grad_clip: f32,
-    /// AdamW weight decay.
+    /// AdamW weight decay, applied to the tensors of two or more dimensions
+    /// (LoRA matrices, weight matrices, the embedding). One-dimensional
+    /// tensors (norm scales, biases) are no longer decayed.
     #[arg(long, default_value_t = 0.0)]
     weight_decay: f32,
+    /// AdamW's decay of the second moment, above 0 and below 1. --resume
+    /// takes the value saved with the optimizer state.
+    #[arg(long, default_value_t = pretrain::DEFAULT_ADAM_BETA2, allow_negative_numbers = true)]
+    adam_beta2: f32,
     /// The optimizer; `pretrain` sets it, every other command uses AdamW.
     #[arg(skip)]
     optimizer: pretrain::OptimizerKind,
@@ -565,7 +587,10 @@ struct TrainArgs {
     /// Log every N optimizer steps.
     #[arg(long, default_value_t = 10)]
     log_every: usize,
-    /// Save adapter and checkpoint every N optimizer steps (0 = only at the end).
+    /// Save adapter and checkpoint every N optimizer steps (0 = only at the
+    /// end). With --keep-best these saves go to a second checkpoint, the
+    /// adapter path with .last before the extension, because the adapter path
+    /// holds the best step.
     #[arg(long, default_value_t = 0)]
     save_every: usize,
     /// Held-out dataset evaluated before and after training (and every
@@ -575,6 +600,16 @@ struct TrainArgs {
     /// Evaluate on --eval-data every N optimizer steps (0 = start and end only).
     #[arg(long, default_value_t = 0)]
     eval_every: usize,
+    /// Keep the adapter of the step with the lowest held-out loss, and save
+    /// that one at the end instead of the last. Needs --eval-data and
+    /// --eval-every above 0. The adapter file and its .state.json and
+    /// .state.safetensors are then one checkpoint of the best step.
+    #[arg(long)]
+    keep_best: bool,
+    /// With --keep-best, stop when this many evaluations in a row did not
+    /// give a new lowest held-out loss.
+    #[arg(long, value_name = "K")]
+    patience: Option<usize>,
     /// Cap on evaluation examples.
     #[arg(long, default_value_t = 64)]
     eval_samples: usize,
@@ -729,9 +764,10 @@ struct GenerateArgs {
 /// Sampling flags shared by `generate` and `chat`.
 #[derive(Args, Debug)]
 struct SamplingArgs {
-    /// Maximum tokens to generate.
-    #[arg(long, default_value_t = 128)]
-    max_new_tokens: usize,
+    /// Maximum tokens to generate (default 128; `chat` takes half of the
+    /// model's positions when that is fewer).
+    #[arg(long)]
+    max_new_tokens: Option<usize>,
     /// Sampling temperature (0 = greedy).
     #[arg(long, default_value_t = 0.7)]
     temperature: f32,
@@ -746,7 +782,32 @@ struct SamplingArgs {
     seed: Option<u64>,
 }
 
+/// Reply length when `--max-new-tokens` is not given.
+const DEFAULT_MAX_NEW_TOKENS: usize = 128;
+
+/// The reply length `chat` uses when the user gave none: 128, or half of the
+/// model's positions when that is fewer, so that a model trained from scratch
+/// with a short context still has room for a question next to its reply.
+fn default_chat_max_new(limit: Option<usize>) -> usize {
+    match limit {
+        Some(limit) => DEFAULT_MAX_NEW_TOKENS.min((limit / 2).max(1)),
+        None => DEFAULT_MAX_NEW_TOKENS,
+    }
+}
+
 impl SamplingArgs {
+    /// `--max-new-tokens`, or 128 when it was not given.
+    fn max_new(&self) -> usize {
+        self.max_new_tokens.unwrap_or(DEFAULT_MAX_NEW_TOKENS)
+    }
+
+    /// The reply length of `chat` for a model with `limit` positions.
+    // A value the user gave is used as it is, and the caller refuses it when it does not fit.
+    fn chat_max_new(&self, limit: Option<usize>) -> usize {
+        self.max_new_tokens
+            .unwrap_or_else(|| default_chat_max_new(limit))
+    }
+
     fn sampler(&self) -> Result<Sampler> {
         if !(0.0..=1.0).contains(&self.top_p) || self.temperature < 0.0 {
             return Err(unmet("--top-p must be in [0, 1] and --temperature >= 0"));
@@ -891,7 +952,10 @@ fn run(command: Command, matches: &clap::ArgMatches, json: bool) -> Result<Exit>
         Command::ClassifyPredict(args) => pollster::block_on(classify::classify_predict(args))?,
         Command::Demo => ferrotensor_trainer::run_demo(ferrotensor_trainer::DemoConfig::default()),
         Command::Info(args) => return info::run(args),
-        Command::Plan(args) => return plan::run(args),
+        Command::Plan(args) => {
+            let given = plan::given_flags(matches.subcommand_matches("plan"));
+            return plan::run(args, &given);
+        }
         Command::ExportAdapter(args) => export_adapter(args)?,
         Command::Merge(args) => merge::run(args, json)?,
         Command::ExportGguf(args) => export_gguf::run(args, json)?,
@@ -929,6 +993,12 @@ struct Loaded {
 }
 
 async fn load_base(args: &ModelArgs, timing: KernelTiming) -> Result<Loaded> {
+    load_base_with(args, timing, false).await
+}
+
+/// [`load_base`]; with `quiet` it prints nothing to stderr, for a load while a
+/// full-screen chat owns the terminal.
+async fn load_base_with(args: &ModelArgs, timing: KernelTiming, quiet: bool) -> Result<Loaded> {
     let source = open_model(&args.model)?;
     let config = source.config()?;
     family_spec(&config).map_err(|e| unmet(format!("{}: {e}", source.config_label().display())))?;
@@ -953,16 +1023,18 @@ async fn load_base(args: &ModelArgs, timing: KernelTiming) -> Result<Loaded> {
     };
     let ctx = Arc::new(WgpuContext::try_new_with_timing(power, fallback, timing).await?);
     let engine = Arc::new(ComputeEngine::new(&ctx));
-    eprintln!("device: {}", ctx.adapter_info());
-    eprintln!(
-        "model:  {} ({} layers, hidden {}, vocab {})",
-        dir.display(),
-        config.num_hidden_layers,
-        config.hidden_size,
-        config.vocab_size
-    );
+    if !quiet {
+        eprintln!("device: {}", ctx.adapter_info());
+        eprintln!(
+            "model:  {} ({} layers, hidden {}, vocab {})",
+            dir.display(),
+            config.num_hidden_layers,
+            config.hidden_size,
+            config.vocab_size
+        );
+    }
     let q4 = args.q4_selection();
-    if let Some(q4) = &q4 {
+    if let Some(q4) = q4.as_ref().filter(|_| !quiet) {
         eprintln!(
             "weights: 4-bit {} (skip {}) in groups of {}, other linear weights f16",
             q4.modules.join(","),
@@ -974,7 +1046,7 @@ async fn load_base(args: &ModelArgs, timing: KernelTiming) -> Result<Loaded> {
             q4.group.size()
         );
     }
-    if args.q8_weights {
+    if args.q8_weights && !quiet {
         eprintln!(
             "weights: 8-bit (groups of 32) for every linear weight, lm_head included; embedding table f16"
         );
@@ -1410,6 +1482,11 @@ fn load_dataset(
         .and_then(|e| e.to_str())
         .unwrap_or_default()
         .to_ascii_lowercase();
+    if args.loss_mask.is_some() && (args.task != Task::Pretrain || ext != "bin") {
+        return Err(unmet(
+            "--loss-mask goes with --task pretrain and a packed .bin --data",
+        ));
+    }
     let chat = !args.no_chat_template;
     let seq = args.seq_len;
     let ds = match (args.task, ext.as_str()) {
@@ -1436,7 +1513,16 @@ fn load_dataset(
                 "--task dpo reads preference pairs, not text examples",
             ))
         }
-        (Task::Pretrain, "bin") => TextDataset::from_token_bin(path, seq)?,
+        (Task::Pretrain, "bin") => match &args.loss_mask {
+            Some(mask_path) => {
+                let tokens = TextDataset::read_token_bin(path)?;
+                let mask = fs::read(mask_path)
+                    .map_err(|e| format!("cannot read {}: {e}", mask_path.display()))?;
+                TextDataset::from_packed_tokens_masked(tokens, mask, seq)
+                    .map_err(|e| unmet(format!("{}: {e}", mask_path.display())))?
+            }
+            None => TextDataset::from_token_bin(path, seq)?,
+        },
         (Task::Pretrain, "json") => {
             let content = fs::read_to_string(path)?;
             if let Ok(tokens) = serde_json::from_str::<Vec<u32>>(&content) {
@@ -1465,7 +1551,7 @@ fn load_dataset(
         }
     };
     let ds = match args.max_samples {
-        Some(n) => take_first(ds, n),
+        Some(n) => ds.truncated(n),
         None => ds,
     };
     if ds.is_empty() {
@@ -1475,14 +1561,6 @@ fn load_dataset(
         )));
     }
     Ok(ds)
-}
-
-fn take_first(ds: TextDataset, n: usize) -> TextDataset {
-    let mut out = TextDataset::new();
-    for ex in ds.examples().iter().take(n) {
-        out.add_example(ex.clone());
-    }
-    out
 }
 
 fn load_json_sft(
@@ -1519,13 +1597,6 @@ fn load_json_sft(
         }
     }
     Ok(ds)
-}
-
-fn supervised_tokens(ds: &TextDataset) -> usize {
-    ds.examples()
-        .iter()
-        .map(|e| e.loss_mask.iter().filter(|&&m| m != 0).count())
-        .sum()
 }
 
 // ---------------------------------------------------------------------------
@@ -1613,10 +1684,10 @@ async fn evaluate_counted(
     let mut loss_sum = 0.0f64;
     let mut tokens = 0usize;
     let mut overflows = 0u64;
-    for ex in ds.examples().iter().take(limit) {
+    for ex in ds.iter_examples().take(limit) {
         let before = coop_overflows_before(base).await?;
         let scored = loop {
-            let scored = score_example(base, model, ex).await?;
+            let scored = score_example(base, model, &ex).await?;
             match coop_overflow_fallback(base, before).await? {
                 Some(grown) => overflows += grown,
                 None => break scored,
@@ -1788,7 +1859,7 @@ async fn generate(args: GenerateArgs) -> Result<()> {
             .encode_chat(args.system.as_deref(), &args.prompt)?;
         Prompt::chatml(&base.tokenizer, &base.config, ids)
     };
-    let mut max_new = args.sampling.max_new_tokens;
+    let mut max_new = args.sampling.max_new();
     if let Some(limit) = base.config.max_position_embeddings {
         let fits = new_tokens_within(limit, prompt.ids.len(), max_new).ok_or_else(|| {
             unmet(format!(
@@ -2491,6 +2562,10 @@ struct TrainSummary {
     /// for other tasks.
     #[serde(flatten)]
     dpo: Option<dpo::DpoRecord>,
+    /// The step that was kept and whether `--patience` ended the run; left
+    /// out without `--keep-best`.
+    #[serde(flatten)]
+    keep_best: Option<keep_best::Record>,
 }
 
 /// What the cooperative-matrix autotuner did during a run.
@@ -2577,11 +2652,19 @@ async fn train_with_flag(
             args.grad_accum = 8;
         }
     }
+    keep_best::validate(
+        args.keep_best,
+        args.patience,
+        args.eval_data.is_some(),
+        args.eval_every,
+        args.world_size,
+    )?;
     if args.batch_size == 0 || args.grad_accum == 0 || args.lora_rank == 0 {
         return Err(unmet(
             "--batch-size, --grad-accum and --lora-rank must be positive",
         ));
     }
+    pretrain::check_adam_beta2(args.adam_beta2)?;
     lora_variants::validate(
         args.rslora,
         args.lora_plus_ratio,
@@ -2816,11 +2899,7 @@ async fn train_with_flag(
             args.rank,
             args.world_size,
         );
-        let mut shard = TextDataset::new();
-        for i in idx {
-            shard.add_example(dataset.examples()[i].clone());
-        }
-        dataset = shard;
+        dataset = dataset.select(&idx);
     }
 
     let micro_per_step = args.batch_size * args.grad_accum;
@@ -2889,6 +2968,7 @@ async fn train_with_flag(
             }
             let mut adamw = ferrotensor_autograd::AdamW::new(base.engine.clone(), args.lr);
             adamw.weight_decay = args.weight_decay;
+            adamw.beta2 = args.adam_beta2;
             adamw.set_lr_scale(&b_params, ratio).map_err(unmet)?;
             eprintln!(
                 "lora+:  {} B matrices train at {ratio} x the learning rate",
@@ -2901,6 +2981,7 @@ async fn train_with_flag(
                 base.engine.clone(),
                 args.lr,
                 args.weight_decay,
+                args.adam_beta2,
                 &named_params,
             )?
         };
@@ -2943,6 +3024,8 @@ async fn train_with_flag(
 
     // Resume: adapter or trained base weights, optimizer moments, step counter.
     let mut start_step = 0usize;
+    // What --keep-best had found when the resumed checkpoint was written.
+    let mut resumed_keep: Option<KeepBestState> = None;
     if let (Some(resume), Some(file)) = (&args.resume, &resume_file) {
         ensure_not_empty(file, resume)?;
         check_resume_file(file.metadata.as_ref(), &args.train_modules)
@@ -3014,6 +3097,7 @@ async fn train_with_flag(
             {
                 scaler.load_checkpoint(saved);
             }
+            resumed_keep = ckpt.keep_best;
             start_step = ckpt.training_state.step;
             args.seed = ckpt.training_state.seed;
             trainer.set_optimizer_steps(start_step);
@@ -3042,7 +3126,7 @@ async fn train_with_flag(
             .map(PreferencePair::supervised_tokens)
             .sum::<usize>()
     } else {
-        supervised_tokens(&dataset)
+        dataset.supervised_tokens()
     };
     if dpo_task {
         eprintln!("dpo:    beta {dpo_beta}, the reference is the base model with the adapter off");
@@ -3097,7 +3181,36 @@ async fn train_with_flag(
         (None, None) => None,
     };
 
-    let save = |trainer: &Trainer, step: usize, best: Option<f32>| -> Result<()> {
+    // The progress record `monitor` follows, and the first part of a checkpoint.
+    let training_state = |step: usize, best: Option<f32>| TrainingState {
+        step,
+        total_steps,
+        best_loss: best,
+        lr: args.lr,
+        epoch: step / steps_per_epoch,
+        batch_size: args.batch_size,
+        grad_accum_steps: args.grad_accum,
+        sequence_length: args.data.seq_len,
+        fp16: false,
+        train_modules: args.train_modules.clone(),
+        task: args.data.task.as_str().to_string(),
+        model_path: args.model.model.display().to_string(),
+        dataset_path: args.data.data.display().to_string(),
+        seed: args.seed,
+        q4_weights: q4_weights.clone(),
+        lora_plus_ratio: args.lora_plus_ratio.unwrap_or(1.0),
+        precision: args.precision.as_str().to_string(),
+    };
+    // Writes the adapter (or trained weights) to `adapter` with its state
+    // files, and the progress record. `adapter` is the adapter path, or with
+    // --keep-best the `.last` path when the adapter path holds the best step.
+    let save = |trainer: &Trainer,
+                step: usize,
+                best: Option<f32>,
+                adapter: &Path,
+                keep: Option<KeepBestState>,
+                kept: Option<KeptBest>|
+     -> Result<()> {
         if !is_root {
             return Ok(());
         }
@@ -3108,38 +3221,22 @@ async fn train_with_flag(
         } else {
             named_params.clone()
         };
-        pollster::block_on(save_lora_checkpoint(
+        pollster::block_on(save_lora_checkpoint_kept(
             &base.ctx,
-            &adapter_path,
+            adapter,
             &saved_params,
             Some(&saved_meta),
+            kept,
         ))?;
-        let state = TrainingState {
-            step,
-            total_steps,
-            best_loss: best,
-            lr: args.lr,
-            epoch: step / steps_per_epoch,
-            batch_size: args.batch_size,
-            grad_accum_steps: args.grad_accum,
-            sequence_length: args.data.seq_len,
-            fp16: false,
-            train_modules: args.train_modules.clone(),
-            task: args.data.task.as_str().to_string(),
-            model_path: args.model.model.display().to_string(),
-            dataset_path: args.data.data.display().to_string(),
-            seed: args.seed,
-            q4_weights: q4_weights.clone(),
-            lora_plus_ratio: args.lora_plus_ratio.unwrap_or(1.0),
-            precision: args.precision.as_str().to_string(),
-        };
+        let state = training_state(step, best);
         state.save(args.out.join("training_state.json"))?;
         TrainingCheckpoint {
             training_state: state,
             optimizer_state: trainer.optimizer.save_state(&base.ctx, &named_params),
             grad_scaler_state: trainer.scaler.as_ref().map(GradScaler::checkpoint),
+            keep_best: keep,
         }
-        .save(&state_path)?;
+        .save(state_path_for(adapter))?;
         Ok(())
     };
 
@@ -3166,6 +3263,36 @@ async fn train_with_flag(
     let mut win_start = Instant::now();
     let run_start = Instant::now();
     let mut best: Option<f32> = None;
+    // --keep-best: the tracker of held-out losses; the adapter path holds the
+    // best step, so --save-every and Ctrl-C write the last step beside it.
+    let mut keep = if args.keep_best {
+        Some(match &args.resume {
+            // The best loss and step of the run so far come back with the
+            // resume, so a later step has to beat the best of the whole run.
+            Some(resume) => {
+                let (tracker, line) = keep_best::tracker_after_resume(
+                    args.patience,
+                    &state_path_for(resume),
+                    resumed_keep.as_ref(),
+                    &adapter_path,
+                    read_kept_best(&adapter_path)?,
+                );
+                eprintln!("{line}");
+                tracker
+            }
+            None => keep_best::Tracker::new(args.patience),
+        })
+    } else {
+        None
+    };
+    let last_path = keep_best::last_path_for(&adapter_path);
+    let periodic_path = if keep.is_some() {
+        &last_path
+    } else {
+        &adapter_path
+    };
+    let mut last_eval: Option<(usize, f32)> = None;
+    let mut stopped_early = false;
     let mut first_loss: Option<f32> = None;
     let mut last_loss = f32::NAN;
     let mut dpo_window = dpo::Window::default();
@@ -3269,10 +3396,7 @@ async fn train_with_flag(
                     (win_loss, win_tok, win_seq) = (0.0, 0, 0);
                     win_start = Instant::now();
                 }
-                if args.save_every > 0 && step.is_multiple_of(args.save_every) && step < total_steps
-                {
-                    save(&trainer, step, best)?;
-                }
+                let mut eval_now = None;
                 if let Some(ds) = &eval_ds {
                     if args.eval_every > 0
                         && step.is_multiple_of(args.eval_every)
@@ -3286,6 +3410,7 @@ async fn train_with_flag(
                             "{}",
                             serde_json::json!({"step": step, "eval_loss": loss})
                         )?;
+                        eval_now = Some(loss);
                     }
                 }
                 if let Some(held_out) = &eval_pairs {
@@ -3293,7 +3418,7 @@ async fn train_with_flag(
                         && step.is_multiple_of(args.eval_every)
                         && step < total_steps
                     {
-                        dpo_eval_line(
+                        eval_now = Some(dpo_eval_line(
                             &base,
                             &trainer.model,
                             held_out,
@@ -3302,12 +3427,58 @@ async fn train_with_flag(
                             step,
                             &format!("@ {step}"),
                             &mut metrics,
-                        )?;
+                        )?);
                     }
                 }
+                if let (Some(tracker), Some(loss)) = (keep.as_mut(), eval_now) {
+                    last_eval = Some((step, loss));
+                    if tracker.observe(step, loss) {
+                        save(
+                            &trainer,
+                            step,
+                            best,
+                            &adapter_path,
+                            Some(tracker.state()),
+                            Some(KeptBest {
+                                step,
+                                eval_loss: loss,
+                            }),
+                        )?;
+                        eprintln!("best:   step {step}, eval loss {loss:.4}, saved");
+                    }
+                }
+                // After the evaluation, so that the state file of this step
+                // carries the record of this step.
+                if args.save_every > 0 && step.is_multiple_of(args.save_every) && step < total_steps
+                {
+                    save(
+                        &trainer,
+                        step,
+                        best,
+                        periodic_path,
+                        keep.as_ref().map(keep_best::Tracker::state),
+                        None,
+                    )?;
+                }
                 if interrupted.load(std::sync::atomic::Ordering::SeqCst) {
-                    save(&trainer, step, best)?;
-                    return Err(Box::new(Interrupted::new(step, adapter_path.clone())));
+                    save(
+                        &trainer,
+                        step,
+                        best,
+                        periodic_path,
+                        keep.as_ref().map(keep_best::Tracker::state),
+                        None,
+                    )?;
+                    return Err(Box::new(Interrupted::new(step, periodic_path.clone())));
+                }
+                if let Some(tracker) = keep.as_ref().filter(|t| t.should_stop()) {
+                    stopped_early = true;
+                    eprintln!(
+                        "stop:   {} evaluations in a row without a new best (step {}); ended at step {step}",
+                        args.patience.unwrap_or(0),
+                        tracker.best().map_or(0, |(s, _)| s)
+                    );
+                    break 'outer;
                 }
                 if step >= total_steps {
                     break 'outer;
@@ -3331,7 +3502,61 @@ async fn train_with_flag(
         let json = is_root.then(|| args.out.join(profile_report::FILE_NAME));
         p.finish(json.as_deref())?;
     }
-    save(&trainer, step, best)?;
+    // --keep-best: the last step is the last candidate. The adapter path keeps
+    // the best step; the last step is saved there only when it is the best, or
+    // when no evaluation gave a finite loss.
+    let mut kept_eval_after = None;
+    if let Some(tracker) = keep.as_mut() {
+        let loss = match last_eval {
+            Some((at, loss)) if at == step => Some(loss),
+            _ => {
+                let loss = eval_after(
+                    &base,
+                    &trainer.model,
+                    (&eval_ds, &eval_pairs),
+                    dpo_beta,
+                    args.eval_samples,
+                    step,
+                    &mut metrics,
+                )
+                .await?;
+                if let Some(loss) = loss {
+                    if tracker.observe(step, loss) {
+                        save(
+                            &trainer,
+                            step,
+                            best,
+                            &adapter_path,
+                            Some(tracker.state()),
+                            Some(KeptBest {
+                                step,
+                                eval_loss: loss,
+                            }),
+                        )?;
+                    }
+                }
+                loss
+            }
+        };
+        if tracker.best().is_none() {
+            save(
+                &trainer,
+                step,
+                best,
+                &adapter_path,
+                Some(tracker.state()),
+                None,
+            )?;
+            eprintln!("warning: no evaluation gave a finite held-out loss, so the adapter of the last step is saved");
+        }
+        // The progress record follows the run to its last step.
+        if is_root {
+            training_state(step, best).save(args.out.join("training_state.json"))?;
+        }
+        kept_eval_after = Some(loss);
+    } else {
+        save(&trainer, step, best, &adapter_path, None, None)?;
+    }
     eprintln!(
         "done:   {step} steps in {:.1}s; train loss {} -> {last_loss:.4}",
         elapsed.as_secs_f32(),
@@ -3349,32 +3574,37 @@ async fn train_with_flag(
         eprintln!("metrics: {}", metrics_path.display());
     }
 
-    let eval_loss_after = match (&eval_ds, &eval_pairs) {
-        (Some(ds), _) => {
-            let (loss, tokens) = evaluate(&base, &trainer.model, ds, args.eval_samples).await?;
-            eprintln!(
-                "eval after: loss {loss:.4} ppl {:.3} ({tokens} tokens)",
-                loss.exp()
-            );
-            writeln!(
-                metrics,
-                "{}",
-                serde_json::json!({"step": step, "eval_loss": loss})
-            )?;
-            Some(loss)
+    let eval_loss_after = match kept_eval_after {
+        Some(loss) => loss,
+        None => {
+            eval_after(
+                &base,
+                &trainer.model,
+                (&eval_ds, &eval_pairs),
+                dpo_beta,
+                args.eval_samples,
+                step,
+                &mut metrics,
+            )
+            .await?
         }
-        (None, Some(held_out)) => Some(dpo_eval_line(
-            &base,
-            &trainer.model,
-            held_out,
-            dpo_beta,
-            args.eval_samples,
-            step,
-            "after",
-            &mut metrics,
-        )?),
-        (None, None) => None,
     };
+    if let Some(tracker) = &keep {
+        match tracker.best() {
+            Some((best_step, best_loss)) => {
+                eprintln!(
+                    "kept:   step {best_step} (eval loss {best_loss:.4}) as {}",
+                    adapter_path.display()
+                );
+                if let Some(before) = eval_loss_before.filter(|before| best_loss >= *before) {
+                    eprintln!(
+                        "warning: no step gave a lower held-out loss than before training ({before:.4})"
+                    );
+                }
+            }
+            None => eprintln!("kept:   the last step (step {step}), no finite held-out loss"),
+        }
+    }
 
     if let Some(prompt) = &args.sample_prompt {
         let ids = base.tokenizer.encode_chat(None, prompt)?;
@@ -3445,7 +3675,40 @@ async fn train_with_flag(
         f16_tensors,
         autotune,
         dpo: last_dpo,
+        keep_best: keep.as_ref().map(|t| t.record(stopped_early)),
     })
+}
+
+/// The held-out loss after the last step, printed and logged to
+/// metrics.jsonl: `None` without `--eval-data`.
+async fn eval_after(
+    base: &Loaded,
+    model: &Lfm2Model,
+    held_out: (&Option<TextDataset>, &Option<Vec<PreferencePair>>),
+    dpo_beta: f32,
+    limit: usize,
+    step: usize,
+    metrics: &mut fs::File,
+) -> Result<Option<f32>> {
+    match held_out {
+        (Some(ds), _) => {
+            let (loss, tokens) = evaluate(base, model, ds, limit).await?;
+            eprintln!(
+                "eval after: loss {loss:.4} ppl {:.3} ({tokens} tokens)",
+                loss.exp()
+            );
+            writeln!(
+                metrics,
+                "{}",
+                serde_json::json!({"step": step, "eval_loss": loss})
+            )?;
+            Ok(Some(loss))
+        }
+        (None, Some(pairs)) => Ok(Some(dpo_eval_line(
+            base, model, pairs, dpo_beta, limit, step, "after", metrics,
+        )?)),
+        (None, None) => Ok(None),
+    }
 }
 
 #[cfg(test)]
@@ -4116,6 +4379,7 @@ mod tests {
             seq_len: 64,
             max_samples: None,
             no_chat_template: false,
+            loss_mask: None,
             dpo_beta: ferrotensor_trainer::dpo::DEFAULT_BETA,
         }
     }
@@ -4249,6 +4513,7 @@ mod tests {
             f16_tensors: None,
             autotune: None,
             dpo: None,
+            keep_best: None,
         };
         assert_eq!(
             serde_json::to_value(&summary).unwrap(),
@@ -4297,6 +4562,28 @@ mod tests {
                 "cache_file": "cache/autotune.txt",
             })
         );
+        let kept = TrainSummary {
+            keep_best: Some(keep_best::Record {
+                best_step: Some(40),
+                best_eval_loss: Some(2.25),
+                stopped_early: true,
+            }),
+            ..tuned
+        };
+        let json = serde_json::to_value(&kept).unwrap();
+        assert_eq!(
+            (
+                &json["best_step"],
+                &json["best_eval_loss"],
+                &json["stopped_early"]
+            ),
+            (
+                &serde_json::json!(40),
+                &serde_json::json!(2.25),
+                &serde_json::json!(true)
+            )
+        );
+        assert_eq!(json["steps"], 2, "the other keys keep their place: {json}");
     }
 
     #[test]

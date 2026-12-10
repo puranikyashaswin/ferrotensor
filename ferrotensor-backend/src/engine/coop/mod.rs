@@ -196,18 +196,24 @@ pub(crate) fn coop_check_failed(ctx: &WgpuContext) -> bool {
     .is_some_and(|verdict| matches!(verdict, selfcheck::Verdict::Fail(_)))
 }
 
-/// The kernel `tile` runs a product with `b` stored as `transposed_b` says
-/// and a K and N of `(k, n)`.
-fn coop_key(tile: CoopTile, transposed_b: bool, (k, n): (u32, u32)) -> CoopKey {
+/// The kernel `tile` runs a product with `b` stored as `transposed_b` says,
+/// `a` read by `loader` (`Plain` or `TransposedA`) and a K and N of `(k, n)`.
+fn coop_key(
+    tile: CoopTile,
+    (transposed_b, loader): (bool, LoaderKind),
+    (k, n): (u32, u32),
+) -> CoopKey {
     let b_row = if transposed_b { k } else { n };
     CoopKey {
         tile,
         transposed_b,
-        a_vec4: k.is_multiple_of(4),
+        // A vec4 of `a` runs along K, which a `[K, M]` matrix does not store
+        // side by side.
+        a_vec4: k.is_multiple_of(4) && loader != LoaderKind::TransposedA,
         b_vec8: b_row.is_multiple_of(8),
-        loader: LoaderKind::Plain,
+        loader,
         epilogue: EpilogueKind::AlphaBeta,
-        grouped: grouped_raster(LoaderKind::Plain, transposed_b, tile, n),
+        grouped: grouped_raster(loader, transposed_b, tile, n),
     }
 }
 
@@ -344,6 +350,22 @@ impl Coop {
         }
     }
 
+    /// As [`planned`](Self::planned) for a weight gradient (`LoaderKind::TransposedA`).
+    // The measured rows and the step rule are keyed on the `k` and `n` of a weight, and here `k` is
+    // the token count and the weight is `m x n`, so the same key stands for another product (the
+    // 8192 x 2048 rows of the 1.7B down projection matched a 768 x 8192 x 2048 gradient and ran it
+    // at a third of the speed). The rule for any product plans it instead.
+    fn planned_dw(
+        &self,
+        dims: (u32, u32, u32),
+        fits: impl Fn(CoopTile) -> bool,
+    ) -> Option<CoopConfig> {
+        match self.frag {
+            Frag::Eight => plan_metal(dims, false, self.target, fits),
+            Frag::Sixteen => plan(dims, false, (self.target, false), fits),
+        }
+    }
+
     /// As [`planned`](Self::planned) for a fused product.
     fn planned_fused(
         &self,
@@ -431,6 +453,16 @@ impl ComputeEngine {
     #[must_use]
     pub fn coop_matmul_active(&self) -> bool {
         self.coop.as_ref().is_some_and(|c| c.routed.load(Relaxed))
+    }
+
+    /// Whether [`matmul_at_mixed_into`](Self::matmul_at_mixed_into) runs on the cooperative-matrix
+    /// kernel for a shape that tiles, which takes a device with 16x16 f16 matrices and routing on.
+    // This is narrower than `coop_matmul_active`: an Apple GPU runs other matmuls on 8x8 matrices
+    // and gives the weight gradient the f32 product, which rounds nothing to f16 and counts no f16
+    // overflow. `matmul_at_coop` reads this same answer.
+    #[must_use]
+    pub fn coop_weight_gradient_active(&self) -> bool {
+        self.coop_matmul_active() && self.coop.as_ref().is_some_and(|c| c.frag == Frag::Sixteen)
     }
 
     /// Turns the routing of matmuls to the cooperative-matrix kernels on or
@@ -572,16 +604,25 @@ impl ComputeEngine {
                 "matmul_coop_into: no tile fits {m} x {n} on this device"
             ));
         };
-        self.matmul_coop_run(ctx, transposed_b, dims, [a, b, out], (config, None), ep)
-            .ok_or_else(|| "matmul_coop_into: no cooperative-matrix kernel".into())
+        self.matmul_coop_run(
+            ctx,
+            (transposed_b, LoaderKind::Plain),
+            dims,
+            [a, b, out],
+            (config, None),
+            ep,
+        )
+        .ok_or_else(|| "matmul_coop_into: no cooperative-matrix kernel".into())
     }
 
-    /// Records the cooperative-matrix matmul; false (recording nothing) when
-    /// the device has no kernel or no tile fits.
+    /// Records the cooperative-matrix matmul, with `a` read by `loader`
+    /// ([`LoaderKind::Plain`], or [`LoaderKind::TransposedA`] for an `a` stored
+    /// `[K, M]`); false (recording nothing) when the device has no kernel or
+    /// no tile fits.
     pub(super) fn matmul_coop(
         &self,
         ctx: &WgpuContext,
-        transposed_b: bool,
+        (transposed_b, loader): (bool, LoaderKind),
         dims: (u32, u32, u32),
         tensors: [&UnifiedTensor; 3],
         ep: Epilogue,
@@ -589,18 +630,122 @@ impl ComputeEngine {
         let Some(coop) = self.coop.as_ref() else {
             return false;
         };
-        let Some(config) = coop.planned(dims, transposed_b, |t| coop.fits(t, transposed_b)) else {
+        let fits = |t: CoopTile| coop.fits(t, transposed_b);
+        let planned = if loader == LoaderKind::TransposedA {
+            coop.planned_dw(dims, fits)
+        } else {
+            coop.planned(dims, transposed_b, fits)
+        };
+        let Some(config) = planned else {
             return false;
         };
         let (config, tune) = coop.autotuned(
             ctx,
             transposed_b,
-            (LoaderKind::Plain, EpilogueKind::AlphaBeta),
+            (loader, EpilogueKind::AlphaBeta),
             dims,
             config,
         );
-        self.matmul_coop_run(ctx, transposed_b, dims, tensors, (config, tune), ep)
-            .is_some()
+        self.matmul_coop_run(
+            ctx,
+            (transposed_b, loader),
+            dims,
+            tensors,
+            (config, tune),
+            ep,
+        )
+        .is_some()
+    }
+
+    /// Records `out = alpha * x^T @ dy + beta * out` for the weight gradient of an f16-mixed linear
+    /// layer (`x` is `[K, M]`, `dy` is `[K, N]`, both f32): `dy` is rounded to f16 once and the
+    /// product runs on the cooperative-matrix kernel, which reads `x` as it is stored, rounds it to
+    /// f16 and flags an overflow.
+    // When the device or the shape does not route there (no 16x16 f16 cooperative matrices, routing
+    // turned off, no tile fits), this is [`matmul_at_into`](Self::matmul_at_into) and nothing is
+    // rounded.
+    //
+    // On the cooperative route the f16 rounding of `dy` limits what the product keeps. The rounding
+    // is to nearest even and keeps subnormals, so the smallest magnitude kept is 2^-24 (5.96e-8); a
+    // value of at most 2^-25 (2.98e-8) in magnitude becomes 0 and does not reach the gradient, and
+    // a value below 2^-14 (6.1e-5) is kept with fewer than 11 significant bits (an absolute error
+    // of at most 2^-25). With the loss scale of an f16-mixed run the `dy` of a layer is the true
+    // gradient times that scale, so a true gradient entry is lost when its magnitude is at most
+    // 2^-25 divided by the scale.
+    //
+    // A value above 65504 in `dy` (or a NaN or infinity) is not clamped: the f16 copy holds an
+    // infinity, so every entry of `out` that reads it is not finite, and the overflow is counted in
+    // [`coop_f16_overflows`](Self::coop_f16_overflows), which holds whether or not the layer's
+    // input needs a gradient.
+    //
+    // The f16 copy of `dy` is a temporary of `K * N * 2` bytes. It is live only during this call
+    // and goes back to the buffer pool when the call returns, but the pool keeps it, so the memory
+    // held by the run grows by the size of the largest copy once (a probe with the tracker showed a
+    // peak of exactly that size, 0 live after the call, and no further growth over four calls). The
+    // largest copy is that of the output head, tokens times vocabulary times 2 bytes (134 MB, 128
+    // MiB, at 8,192 tokens and a vocabulary of 8,192); that of a block is tokens times the wider of
+    // its projections times 2 bytes (32 MiB for a 2,048-wide projection at 8,192 tokens).
+    pub fn matmul_at_mixed_into(
+        &self,
+        ctx: &WgpuContext,
+        x: &UnifiedTensor,
+        dy: &UnifiedTensor,
+        out: &UnifiedTensor,
+        ep: Epilogue,
+    ) {
+        if self.matmul_at_coop(ctx, x, dy, out, ep).is_none() {
+            self.matmul_at_into(ctx, x, dy, out, ep);
+        }
+    }
+
+    /// The cooperative-matrix route of
+    /// [`matmul_at_mixed_into`](Self::matmul_at_mixed_into): `Some` when it
+    /// recorded the product, `None` (recording nothing) when it does not
+    /// route.
+    fn matmul_at_coop(
+        &self,
+        ctx: &WgpuContext,
+        x: &UnifiedTensor,
+        dy: &UnifiedTensor,
+        out: &UnifiedTensor,
+        ep: Epilogue,
+    ) -> Option<()> {
+        let coop = self.coop.as_ref()?;
+        if !self.coop_weight_gradient_active() || x.dtype != DType::FP32 || dy.dtype != DType::FP32
+        {
+            return None;
+        }
+        let ([k, m], [dk, n]) = (x.shape.as_slice(), dy.shape.as_slice()) else {
+            return None;
+        };
+        if k != dk || out.shape.iter().product::<usize>() != m * n {
+            return None;
+        }
+        // The kernel indexes with 32 bits: a larger dimension is not routed
+        // here, and the f32 path takes the product.
+        let (Ok(m32), Ok(k32), Ok(n32)) = (u32::try_from(*m), u32::try_from(*k), u32::try_from(*n))
+        else {
+            return None;
+        };
+        let dims = (m32, k32, n32);
+        // `kv_store_f16` packs pairs of values.
+        if !self.coop_routes(DType::FP16, dims) || !(k * n).is_multiple_of(2) {
+            return None;
+        }
+        coop.planned_dw(dims, |t| coop.fits(t, false))?;
+        let dy16 = UnifiedTensor::empty_fp16(ctx, &[*k, *n]);
+        if let Err(error) = self.store_f16_operand(ctx, dy, &dy16) {
+            log::warn!("the weight gradient stays on the f32 kernel: {error}");
+            return None;
+        }
+        self.matmul_coop(
+            ctx,
+            (false, LoaderKind::TransposedA),
+            dims,
+            [x, &dy16, out],
+            ep,
+        )
+        .then_some(())
     }
 
     /// Reads the autotuner's timings that have arrived, settles every product
@@ -626,7 +771,7 @@ impl ComputeEngine {
     fn matmul_coop_run(
         &self,
         ctx: &WgpuContext,
-        transposed_b: bool,
+        (transposed_b, loader): (bool, LoaderKind),
         (m, k, n): (u32, u32, u32),
         [a, b, out]: [&UnifiedTensor; 3],
         (config, tune): (CoopConfig, Option<u64>),
@@ -635,7 +780,7 @@ impl ComputeEngine {
         let coop = self.coop.as_ref()?;
         let tile = config.tile;
         let (split, kps) = split_k(k, tile.bk, config.split);
-        let key = coop_key(tile, transposed_b, (k, n));
+        let key = coop_key(tile, (transposed_b, loader), (k, n));
         let compiling = Instant::now();
         let kernel = coop.kernel(ctx, key, m);
         if tune.is_some() {
@@ -652,7 +797,11 @@ impl ComputeEngine {
         let params = uniform(ctx, bytemuck::cast_slice(&words));
         let label = KernelLabel {
             entry: "matmul_coop",
-            layout: if transposed_b { "a@bT" } else { "a@b" },
+            layout: match (loader, transposed_b) {
+                (LoaderKind::TransposedA, _) => "aT@b",
+                (_, true) => "a@bT",
+                (_, false) => "a@b",
+            },
             size_class: if m <= 256 { "m<=256" } else { "m>256" },
         };
         let (gx, gy) = tile.groups(m, n);

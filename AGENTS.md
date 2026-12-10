@@ -52,6 +52,8 @@ ferrotensor pack --model outputs/merged --out model.ft.gguf --json  # the same G
 ferrotensor generate --model model.ft.gguf --raw --prompt Hello --json  # --model takes the pack file too
 ferrotensor pretrain --data corpus.txt --out outputs/tiny --json  # from random weights; generate --raw loads it
 ferrotensor pretrain --data corpus.txt --out outputs/tiny-bpe --tokenizer bpe --vocab-size 4096 --json  # BPE learned from the corpus
+ferrotensor pretrain --data corpus.txt --out outputs/m100 --params 100m --tokenizer bpe --vocab-size 8192 --json  # sizes picked for about 100M parameters
+ferrotensor pretrain --data rows.jsonl --out outputs/tiny-chat --tokenizer bpe --vocab-size 2048 --context 128 --json  # a chat model from scratch, on the rows `finetune` takes; then `chat --model outputs/tiny-chat`
 ferrotensor pretrain --data corpus.txt --out outputs/tiny-muon --optimizer muon --json  # Muon on the projection matrices, AdamW on the rest
 ferrotensor pretrain --data corpus.txt --out outputs/tiny-mixed --precision f16-mixed --json  # f32 weights, f16 copies for the matmuls, dynamic loss scale
 ```
@@ -71,6 +73,15 @@ and exit with code 2 for a GGUF file; a pack that is hostile or does not match i
 `chat` needs a ChatML model such as SmolLM2 (the tokenizers of TinyLlama and
 Llama 3 lack the tokens; train a Llama 3 model with `--no-chat-template`);
 `generate --raw` works with any model.
+
+In a terminal (stdin and stdout both terminals, no `--json`, no `--plain`) `chat`
+opens a full-screen chat (Enter sends, Esc twice stops a reply, `/` or Ctrl-P lists
+the commands); piped input, `--json` and `--plain` keep the line protocol below.
+A `qwen4_moe` model always uses the line chat, in a terminal too, and `--plain` is
+accepted there and changes nothing.
+Without `--max-new-tokens`, `chat` replies with at most 128 new tokens or half of the
+model's positions, whichever is fewer, in every mode; a value you give stays strict
+and exits with 2 when the message cannot fit next to it.
 
 `serve` loads one ChatML model once and answers the OpenAI chat completions
 API with the standard library only: `POST /v1/chat/completions` (`messages`,
@@ -102,6 +113,19 @@ See [ferrotensor-cli/README.md](ferrotensor-cli/README.md#serve-a-model-over-htt
 its `.state.json` and `.state.safetensors` for `--resume`, `metrics.jsonl` and
 `training_state.json`.
 
+`finetune` and `train` save the adapter of the last step. With `--eval-data` and
+`--eval-every N`, `--keep-best` saves the adapter of the step with the lowest
+held-out loss instead, and `--patience K` stops the run after K evaluations in a
+row without a new lowest loss. Use them on small data sets, where the loss is
+lowest long before the last step. The kept adapter carries its step and loss in
+its metadata, and every state file records them with the count for `--patience`;
+`--resume` with `--keep-best` takes the best from the adapter file (the state
+record only adds the count when they agree), so the run keeps the best of all
+its parts. An adapter without these values starts the best empty. `--save-every` and Ctrl-C write
+`lora_adapters.last.safetensors` beside the adapter, which holds the best step.
+See
+[ferrotensor-cli/README.md](ferrotensor-cli/README.md#keep-the-best-adapter---keep-best-and---patience).
+
 ## Data format
 
 - SFT (default `--task sft`): `.jsonl`, one `{"prompt": ..., "response": ...}`
@@ -109,7 +133,28 @@ its `.state.json` and `.state.safetensors` for `--resume`, `metrics.jsonl` and
   Loss is on response tokens only; prompts are wrapped in ChatML unless
   `--no-chat-template`.
 - Pretraining (`--task pretrain`): `.txt` lines, a `.json` array of strings or
-  token ids, or packed little-endian `u32` tokens in `.bin`.
+  token ids, or packed little-endian `u32` tokens in `.bin`. A `.bin` may come
+  with a loss mask, one byte per token, through `--loss-mask FILE`: only the
+  tokens whose byte is 1 are loss targets.
+- Chat rows for `pretrain --data` (`.jsonl`, or a `.json` array): the rows of
+  the SFT format above, or `{"messages": [{"role": "system" | "user" |
+  "assistant", "content": ...}, ...]}` with an optional system message first,
+  then user and assistant turns in turn, ending with an assistant turn. Each row
+  is rendered as `finetune` and `chat` render it, ChatML around every message,
+  and the rows are packed one after the other. The tokenizer holds
+  `<|im_start|>` and `<|im_end|>` as its last two ids. `pretrain` writes the
+  loss mask as `loss_mask.bin` next to `tokens.bin`: the default
+  `--loss-on response` puts the loss on the response and its closing
+  `<|im_end|>` (every assistant turn of a `messages` row); `--loss-on all`
+  puts it on every token. `finetune` reads only prompt and response rows, not
+  `messages`. Rows are recognised by the first record, an object with `prompt`
+  or `messages`; any other file is read as text. A first record that starts
+  with `{` but is not valid goes to the row reader (exit 2, with the line); a
+  `.json` file that does not parse, or a file with no record, exits with 2.
+  A `.jsonl` file is read line by
+  line, in two passes (check and count, then encode), so its size does not set
+  the memory use; a `.json` array is read whole, on both passes. One UTF-8 byte order mark at the
+  start of the file is skipped.
 - Preferences (`--task dpo`, with `train` and `eval`): `.jsonl`, one
   `{"prompt": ..., "chosen": ..., "rejected": ...}` object per line with an
   optional `"system"`, or a `.json` array of them. Wrapped in ChatML as for
@@ -127,9 +172,9 @@ is `null`. On an error stdout carries `{"error": "<message>"}` instead.
 
 | Command | Keys |
 |---|---|
-| `plan` | `adapter`, `backend`, `device_type`, `budget_mib`, `budget_source`, `model`, `parameters`, `chosen`, `estimated_peak_mib`, `margin`, `fits`, `train_command`, `notes`; without `--model` the per-model keys are in a `models` array |
+| `plan` | `adapter`, `backend`, `device_type`, `budget_mib`, `budget_source`, `model`, `parameters`, `chosen`, `estimated_peak_mib`, `margin`, `fits`, `train_command`, `notes`; without `--model` the per-model keys are in a `models` array; with `--task pretrain` the plan for `pretrain`: `task`, `parameters`, `shape`, `chosen` (`batch_size`, `seq_len`, `precision`, `checkpoint_blocks`), `grad_accum`, `budget_mib`, `estimated_peak_mib`, `needed_budget_mib`, `margin`, `fits`, `train_command`, `notes`, and no `model` key |
 | `finetune` | `chosen` (`batch_size`, `seq_len`, `rank`, `precision`, `checkpoint_blocks`), `grad_accum`, `budget_mib`, `estimated_peak_mib`, `fits`, then every `train` key |
-| `train` | `steps`, `first_loss`, `final_loss`, `eval_loss_before`, `eval_loss_after` (null without `--eval-data`), `measured_peak_mib`, `seconds`, `out_dir`, `adapter` (null on ranks above 0, which save nothing), and with `--q4-weights` only, `q4_weights` (`modules`, `skip`, `group`, `tensors`: the 4-bit selection and how many tensors it stored at 4 bits), and with `--q8-weights` only, `q8_weights` (`tensors`: how many tensors it stored at 8 bits), and when the cooperative-matrix kernels run only, `loss_scaler` (`scale`, `skipped_steps`, `f16_overflows`: the dynamic loss scale at the end, the optimizer steps it skipped on overflow, and the matmul workgroups that clamped an input past the f16 range), and with `FERROTENSOR_AUTOTUNE` on in that setting only, `autotune` (`mode`, `seconds` spent on trials, `shapes_tuned`, `shapes_cached`, `shapes_open`, `shapes_settled_at_end`, `budget_exhausted`, `cache_file`), and with `--task dpo` only, `rewards_chosen` and `rewards_rejected` (`dpo_beta` times the log-ratio of the policy to the reference, the mean over the pairs of the last logged window), `reward_accuracy` (the share of those pairs whose chosen reward is above the rejected one) and `dpo_beta`; `first_loss`, `final_loss` and the eval losses are then DPO losses |
+| `train` | `steps`, `first_loss`, `final_loss`, `eval_loss_before`, `eval_loss_after` (null without `--eval-data`), `measured_peak_mib`, `seconds`, `out_dir`, `adapter` (null on ranks above 0, which save nothing), and with `--keep-best` only, `best_step` (the step whose adapter was saved), `best_eval_loss` (its held-out loss) and `stopped_early` (true when `--patience` ended the run before the last step; `steps` still counts the steps that ran and `eval_loss_after` is the loss after the last of them), and with `--q4-weights` only, `q4_weights` (`modules`, `skip`, `group`, `tensors`: the 4-bit selection and how many tensors it stored at 4 bits), and with `--q8-weights` only, `q8_weights` (`tensors`: how many tensors it stored at 8 bits), and when the cooperative-matrix kernels run only, `loss_scaler` (`scale`, `skipped_steps`, `f16_overflows`: the dynamic loss scale at the end, the optimizer steps it skipped on overflow, and the matmul workgroups that clamped an input past the f16 range), and with `FERROTENSOR_AUTOTUNE` on in that setting only, `autotune` (`mode`, `seconds` spent on trials, `shapes_tuned`, `shapes_cached`, `shapes_open`, `shapes_settled_at_end`, `budget_exhausted`, `cache_file`), and with `--task dpo` only, `rewards_chosen` and `rewards_rejected` (`dpo_beta` times the log-ratio of the policy to the reference, the mean over the pairs of the last logged window), `reward_accuracy` (the share of those pairs whose chosen reward is above the rejected one) and `dpo_beta`; `first_loss`, `final_loss` and the eval losses are then DPO losses |
 | `eval` | `examples`, `tokens`, `loss`, `perplexity`, `seconds`, `f16_overflows` (staging threads of the cooperative-matrix kernels that went past the f16 range, which made an example run again on the f32 kernels; 0 when none did; absent with `--task dpo`); with `--task dpo`, `examples` counts pairs, `loss` is the DPO loss, `perplexity` is absent, and `rewards_chosen`, `rewards_rejected`, `reward_accuracy` and `dpo_beta` are the means over the whole file |
 | `generate` | `text`, `prompt_tokens`, `new_tokens`, `tokens_per_second` (decode speed: tokens picked after the first per second of decode time, prompt time left out; null when none were), `prefill_seconds` (time to run the prompt), `kv_cache`, `f16_overflows` (as for `eval`, for the pass over the prompt), `draft_tokens_proposed` and `draft_tokens_accepted` (guessed tokens that went into a pass with `--speculate`, and the ones that were the model's own pick; both 0 without it), and with `--profile` only, `profile` (`kernel_timing`, `prefill` and `decode`: see [GPU time by kernel](#gpu-time-by-kernel---profile)) |
 | `generate` (a `qwen4_moe` model) | `text`, `prompt_tokens`, `new_tokens`, `token_ids`, `tokens_per_second`, `prefill_seconds`, `prefill_chunk` (prompt tokens that went through a layer together; 1 is token by token), `expert_slots` (per layer, on the GPU, when the run ended), `slot_resizes` (how often the pool changed its size; 0 with `--expert-slots N`), `slot_sizes` (the slots per layer in order, the start first), `experts` (per layer), `expert_hits`, `expert_misses` |
@@ -138,7 +183,7 @@ is `null`. On an error stdout carries `{"error": "<message>"}` instead.
 | `merge` | `out_dir`, `merged` (tensors with the adapter added), `copied` (tensors copied byte for byte) |
 | `export-gguf` | `out_file`, `tensors` (tensors in the GGUF file), `merged` (tensors with the `--lora` adapter added; 0 without it); with `--adapter-only`, `adapted` (the weights the adapter changes, each written as a `lora_a` and a `lora_b` tensor) in place of `merged` |
 | `pack` | `out_file`, `gguf_tensors` (tensors in the GGUF part), `tail_tensors` (own copies and adapter tensors in the tail), `tail_bytes`, `file_bytes` |
-| `pretrain` | every `train` key, then `parameters`, `vocab_size` (259 for the byte-level tokenizer, `--vocab-size` for BPE), `tokenizer` (`"byte"` or `"bpe"`) and `optimizer` (`"adamw"` or `"muon"`), `precision` (`"f32"` or `"f16-mixed"`) and, with `--precision f16-mixed` only, `f16_tensors` (the weights that have an f16 copy); `loss_scaler` (`scale`, `skipped_steps`, `f16_overflows`) is present when a loss scaler ran |
+| `pretrain` | every `train` key, then, when a memory budget is known, `chosen` (`batch_size`, `seq_len`, `precision`, `checkpoint_blocks`), `grad_accum`, `budget_mib`, `estimated_peak_mib` (the plan's estimate of the peak, to compare with `measured_peak_mib`) and `fits`; then `parameters`, `vocab_size` (259 for the byte-level tokenizer, `--vocab-size` for BPE), `tokenizer` (`"byte"` or `"bpe"`), `loss_on` (`"response"` or `"all"` for chat rows; absent for text) and `optimizer` (`"adamw"` or `"muon"`), `precision` (`"f32"` or `"f16-mixed"`), `shape` (`layers`, `hidden`, `heads`, `mlp_hidden`, `context` of the model built; `--params SIZE` picks the first four, otherwise `--layers`, `--hidden`, `--heads` and `--mlp-hidden` set them) and, with `--precision f16-mixed` only, `f16_tensors` (the weights that have an f16 copy); `loss_scaler` (`scale`, `skipped_steps`, `f16_overflows`) is present when a loss scaler ran |
 | `info` | `ferrotensor`, `os`, `arch`, `adapters` (one object per GPU, `selected` marks the one used, `kernel_timing` the mode `--profile` would time kernels in, or null, `cooperative_matrix` the cooperative-matrix shapes it offers: `m`, `n`, `k`, `ab_type`, `cr_type`, `saturating_accumulation`; the device asks for them by default only on a Vulkan NVIDIA GPU, and on any GPU with `FERROTENSOR_EXPERIMENTAL=1`), `coop_default` (`"on"`, `"off"`, `"forced"` or `"refused by self-check"`: whether the cooperative-matrix kernels run on the selected GPU), `checks` (null without `--check`; with it, one entry per kernel check, the cooperative-matrix ones included), and `error` only on failure |
 | `q4-report` | `model`, `group`, `tensors` (one object per 2-D weight, by name: `name`, `shape` as stored, `relative_error`, `max_abs_error`, `groups`, `outlier_groups`, `outlier_fraction`) |
 
@@ -233,7 +278,15 @@ does not match the base; with `--adapter-only`, which writes the adapter
 alone, a scaled RoPE, a sliding window, a bias and the tokenizer do not stop
 the export, and it refuses a PiSSA adapter, an adapter of the embeddings or
 of an `lm_head` tied to them, and alpha 0, which llama.cpp reads as scale
-1); and `pretrain` refusing a model size the kernels
+1); and `pretrain` refusing a `--params` outside 1m to 2b or given with
+`--layers`, `--hidden`, `--heads` or `--mlp-hidden`, or one that no shape reaches
+within 5 percent at the `--vocab-size` (the embedding and the head alone can be
+above it; `error` names the nearest and the smallest count), a model whose weights,
+gradients and optimizer state alone are larger than a known memory budget, or for
+which no micro-batch, accumulation and checkpointing fit it (a flag, the NVIDIA query
+or the system RAM share of a GPU that shares it; `error` names what would fit: a
+smaller `--params` or `--seq-len`; an assumed budget keeps the asked settings and prints a note;
+`--force` trains anyway), a model size the kernels
 cannot run (`--hidden` not a multiple of `--heads`, an odd head size or one
 above 128), a `--seq-len` above `--context`, an `--out` that already holds
 `model.safetensors` or `init/` without `--resume`, `--resume` without

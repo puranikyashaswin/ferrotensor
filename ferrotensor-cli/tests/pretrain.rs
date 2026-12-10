@@ -61,6 +61,166 @@ fn pretrain(corpus: &Path, out: &Path, extra: &[&str]) -> Output {
     ferrotensor(&args)
 }
 
+/// `--params` conflicts with the four size flags and refuses sizes outside
+/// 1 million to 2 billion, all with exit code 2 before anything is written.
+#[test]
+fn params_conflicts_with_the_size_flags_and_refuses_bad_sizes() {
+    let dir = common::TempDir::new("pretrain-params");
+    let corpus = dir.path().join("corpus.txt");
+    std::fs::write(&corpus, SENTENCE.repeat(4)).expect("write corpus");
+    let out = dir.path().join("model");
+    for (extra, message) in [
+        (&["--params", "10m", "--hidden", "64"][..], "--hidden"),
+        (&["--params", "10m", "--layers", "2"][..], "--layers"),
+        (&["--params", "10m", "--heads", "4"][..], "--heads"),
+        (
+            &["--params", "10m", "--mlp-hidden", "256"][..],
+            "--mlp-hidden",
+        ),
+        (&["--params", "3b"][..], "between 1m and 2b"),
+        (&["--params", "0"][..], "between 1m and 2b"),
+        (&["--params", "abc"][..], "not a size"),
+    ] {
+        let mut args = vec!["pretrain", "--data", s(&corpus), "--out", s(&out)];
+        args.extend_from_slice(extra);
+        let run = ferrotensor(&args);
+        assert_eq!(
+            run.status.code(),
+            Some(2),
+            "{extra:?}: {}",
+            text(&run.stderr)
+        );
+        assert!(text(&run.stdout).is_empty(), "{extra:?}");
+        let stderr = text(&run.stderr);
+        assert!(stderr.contains(message), "{extra:?}: {stderr}");
+    }
+    assert!(!out.exists(), "nothing is written for invalid input");
+}
+
+/// The weights, gradients and AdamW moments of the 2b preset take over 30,000
+/// MiB (1,991,538,688 x 16 bytes at vocabulary 8192, and the byte tokenizer's
+/// 259 tokens change the shape little), so a 24,000 MiB budget is refused with
+/// exit code 2 and a JSON `error`, before the corpus is read.
+#[test]
+fn a_model_whose_optimizer_state_exceeds_the_memory_budget_exits_with_2() {
+    let dir = common::TempDir::new("pretrain-budget");
+    let corpus = dir.path().join("corpus.txt");
+    std::fs::write(&corpus, SENTENCE.repeat(4)).expect("write corpus");
+    let out = dir.path().join("model");
+    let run = ferrotensor(&[
+        "pretrain",
+        "--data",
+        s(&corpus),
+        "--out",
+        s(&out),
+        "--params",
+        "2b",
+        "--memory-mib",
+        "24000",
+        "--json",
+    ]);
+    assert_eq!(run.status.code(), Some(2), "{}", text(&run.stderr));
+    let error = json_error(&run);
+    for part in [
+        "at least",
+        "MiB",
+        "24,000 MiB",
+        "set with --memory-mib",
+        "--force",
+    ] {
+        assert!(error.contains(part), "{part:?} missing from: {error}");
+    }
+    assert!(!out.exists(), "nothing is written for a refused run");
+}
+
+/// The memory decision needs only the shape and the budget, so it comes
+/// before `--data` is opened: a refused run reports the memory, whatever the
+/// file is (missing, a directory, a `.json` that does not parse, or rows).
+#[test]
+fn the_memory_refusal_comes_before_the_data_file_is_touched() {
+    let dir = common::TempDir::new("pretrain-budget-order");
+    let not_json = dir.path().join("not_json.json");
+    std::fs::write(&not_json, "hello there").expect("write file");
+    let folder = dir.path().join("folder.json");
+    std::fs::create_dir(&folder).expect("create folder");
+    let out = dir.path().join("model");
+    for data in [
+        dir.path().join("absent.jsonl"),
+        dir.path().join("absent.txt"),
+        folder,
+        not_json,
+    ] {
+        let run = ferrotensor(&[
+            "pretrain",
+            "--data",
+            s(&data),
+            "--out",
+            s(&out),
+            "--params",
+            "2b",
+            "--memory-mib",
+            "24000",
+            "--json",
+        ]);
+        assert_eq!(
+            run.status.code(),
+            Some(2),
+            "{data:?}: {}",
+            text(&run.stderr)
+        );
+        let error = json_error(&run);
+        assert!(error.contains("24,000 MiB"), "{data:?}: {error}");
+        assert!(!out.exists(), "nothing is written for a refused run");
+    }
+}
+
+/// A directory in place of `--data` is invalid input, and so is a missing
+/// `.json` file; both name the path and exit with 2.
+#[test]
+fn a_directory_or_a_missing_json_file_as_data_exits_with_2() {
+    let dir = common::TempDir::new("pretrain-data-kinds");
+    let folder = dir.path().join("folder.txt");
+    std::fs::create_dir(&folder).expect("create folder");
+    let out = dir.path().join("model");
+    let run = pretrain(&folder, &out, &[]);
+    assert_eq!(run.status.code(), Some(2), "{}", text(&run.stderr));
+    let error = json_error(&run);
+    assert!(error.contains("folder.txt is not a file"), "{error}");
+    let run = pretrain(&dir.path().join("absent.json"), &out, &[]);
+    assert_eq!(run.status.code(), Some(2), "{}", text(&run.stderr));
+    let error = json_error(&run);
+    assert!(error.contains("absent.json does not exist"), "{error}");
+    assert!(!out.exists(), "nothing is written for invalid input");
+}
+
+/// A `--data` file that cannot be read for another reason than being absent
+/// is a runtime failure, exit code 1: here a folder that denies access.
+#[cfg(unix)]
+#[test]
+fn a_data_file_behind_a_closed_folder_exits_with_1() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let dir = common::TempDir::new("pretrain-denied");
+    let closed = dir.path().join("closed");
+    std::fs::create_dir(&closed).expect("create folder");
+    let corpus = closed.join("corpus.txt");
+    std::fs::write(&corpus, SENTENCE.repeat(4)).expect("write corpus");
+    std::fs::set_permissions(&closed, std::fs::Permissions::from_mode(0o000))
+        .expect("close the folder");
+    // A superuser opens it anyway; the test says nothing there.
+    let readable = std::fs::metadata(&corpus).is_ok();
+    let out = dir.path().join("model");
+    let run = pretrain(&corpus, &out, &[]);
+    std::fs::set_permissions(&closed, std::fs::Permissions::from_mode(0o755))
+        .expect("open the folder");
+    if readable {
+        return;
+    }
+    assert_eq!(run.status.code(), Some(1), "{}", text(&run.stderr));
+    let error = json_error(&run);
+    assert!(error.contains("corpus.txt"), "{error}");
+    assert!(!out.exists(), "nothing is written for a failed read");
+}
+
 #[test]
 fn invalid_sizes_and_a_missing_corpus_exit_with_2() {
     let dir = common::TempDir::new("pretrain-flags");
@@ -190,6 +350,30 @@ fn json_error(out: &Output) -> String {
     value["error"].as_str().expect("error string").to_string()
 }
 
+/// `--adam-beta2` must lie above 0 and below 1; anything else exits with 2
+/// before anything is written.
+#[test]
+fn an_adam_beta2_outside_zero_to_one_exits_with_2() {
+    let dir = common::TempDir::new("pretrain-beta2");
+    let corpus = dir.path().join("corpus.txt");
+    std::fs::write(&corpus, SENTENCE.repeat(4)).expect("write corpus");
+    let out = dir.path().join("model");
+    for value in ["0", "1", "1.0", "-0.5", "1.5", "NaN", "inf"] {
+        let run = pretrain(&corpus, &out, &["--adam-beta2", value]);
+        assert_eq!(run.status.code(), Some(2), "{value}: {}", text(&run.stderr));
+        let error = json_error(&run);
+        assert!(
+            error.contains("--adam-beta2 must be above 0 and below 1"),
+            "{value}: {error}"
+        );
+    }
+    assert!(!out.exists(), "nothing is written for invalid input");
+    // A value that is not a number is clap's own usage error, also code 2.
+    let word = pretrain(&corpus, &out, &["--adam-beta2", "high"]);
+    assert_eq!(word.status.code(), Some(2));
+    assert!(text(&word.stderr).contains("--adam-beta2"));
+}
+
 #[test]
 fn an_unknown_optimizer_exits_with_2() {
     let run = ferrotensor(&[
@@ -206,6 +390,403 @@ fn an_unknown_optimizer_exits_with_2() {
     assert!(
         stderr.contains("adamw") && stderr.contains("muon"),
         "{stderr}"
+    );
+}
+
+/// The 350m shape has 5,472 MiB of weights and optimizer state, so a budget of
+/// 6,000 MiB passes the floor check, and no micro-batch fits it: the plan
+/// refuses with exit code 2 and says what would fit.
+#[test]
+fn a_budget_that_no_configuration_fits_exits_with_2_and_says_what_would_fit() {
+    let dir = common::TempDir::new("pretrain-plan-refusal");
+    let corpus = dir.path().join("corpus.txt");
+    std::fs::write(&corpus, SENTENCE.repeat(4)).expect("write corpus");
+    let out = dir.path().join("model");
+    let run = ferrotensor(&[
+        "pretrain",
+        "--data",
+        s(&corpus),
+        "--out",
+        s(&out),
+        "--params",
+        "350m",
+        "--context",
+        "512",
+        "--seq-len",
+        "512",
+        "--memory-mib",
+        "6000",
+        "--json",
+    ]);
+    assert_eq!(run.status.code(), Some(2), "{}", text(&run.stderr));
+    let error = json_error(&run);
+    for part in [
+        "no configuration fits the 6,000 MiB budget",
+        "the smallest (--batch-size 1 with --checkpoint-blocks) needs",
+        "or more; the largest shape that fits is --params 100m",
+        "pass --force to train anyway",
+    ] {
+        assert!(error.contains(part), "{part:?} missing from: {error}");
+    }
+    assert!(!out.exists(), "nothing is written for a refused run");
+}
+
+/// The memory decision needs only the shape and the budget, so it comes
+/// before the data file is looked at; a missing file is still exit code 2.
+#[test]
+fn the_memory_refusal_comes_before_the_data_file_is_opened() {
+    let dir = common::TempDir::new("pretrain-plan-order");
+    let missing = dir.path().join("missing.txt");
+    let out = dir.path().join("model");
+    let base = |memory: &'static str| {
+        ferrotensor(&[
+            "pretrain",
+            "--data",
+            s(&missing),
+            "--out",
+            s(&out),
+            "--params",
+            "350m",
+            "--context",
+            "512",
+            "--seq-len",
+            "512",
+            "--memory-mib",
+            memory,
+            "--json",
+        ])
+    };
+    let refused = base("6000");
+    assert_eq!(refused.status.code(), Some(2), "{}", text(&refused.stderr));
+    assert!(json_error(&refused).contains("no configuration fits"));
+    let absent = base("24000");
+    assert_eq!(absent.status.code(), Some(2), "{}", text(&absent.stderr));
+    assert!(json_error(&absent).contains("does not exist"));
+}
+
+fn plan_pretrain(params: &str, memory_mib: &str) -> Output {
+    ferrotensor(&[
+        "plan",
+        "--task",
+        "pretrain",
+        "--params",
+        params,
+        "--tokenizer",
+        "bpe",
+        "--vocab-size",
+        "8192",
+        "--context",
+        "512",
+        "--memory-mib",
+        memory_mib,
+        "--json",
+    ])
+}
+
+/// `plan --task pretrain` reports what `pretrain` would choose, without a GPU
+/// run. The 100m preset is the measured shape E: 10 layers of 832, whose
+/// estimate at batch 8 is 4,403 MiB.
+#[test]
+fn plan_task_pretrain_reports_the_100m_preset_at_two_budgets() {
+    for budget in ["23028", "8192"] {
+        let out = plan_pretrain("100m", budget);
+        let plan = json_of(&out);
+        assert_eq!(plan["task"], "pretrain");
+        assert_eq!(plan["parameters"], 97_248_320);
+        assert_eq!(plan["shape"]["layers"], 10);
+        assert_eq!(plan["shape"]["hidden"], 832);
+        assert_eq!(plan["shape"]["mlp_hidden"], 2240);
+        assert_eq!(plan["chosen"]["batch_size"], 8);
+        assert_eq!(plan["chosen"]["seq_len"], 512);
+        assert_eq!(plan["chosen"]["checkpoint_blocks"], false);
+        assert_eq!(plan["grad_accum"], 1);
+        assert_eq!(plan["estimated_peak_mib"], 4403);
+        assert_eq!(plan["fits"], true);
+        assert_eq!(plan["budget_mib"].to_string(), budget);
+        assert_eq!(
+            plan["train_command"],
+            "ferrotensor pretrain --data corpus.txt --out outputs/run --params 100000000 \
+             --tokenizer bpe --vocab-size 8192 --context 512 --seq-len 512 --batch-size 8 \
+             --grad-accum 1 --json"
+        );
+    }
+}
+
+/// The 1b preset takes batch 1 x accumulation 8 on 23,028 MiB when the margin
+/// is the measured 15 percent (a Vulkan GPU with memory of its own), and is
+/// refused with exit code 2 on 8,192 MiB.
+#[test]
+fn plan_task_pretrain_splits_the_1b_step_and_refuses_a_small_budget() {
+    let plan = json_of(&plan_pretrain("1b", "23028"));
+    if plan["margin"] == 0.15 {
+        assert_eq!(plan["chosen"]["batch_size"], 1);
+        assert_eq!(plan["grad_accum"], 8);
+        assert_eq!(plan["chosen"]["checkpoint_blocks"], false);
+        assert_eq!(plan["estimated_peak_mib"], 18_125);
+        assert_eq!(plan["needed_budget_mib"], 22_194);
+        assert_eq!(plan["fits"], true);
+    }
+    let out = plan_pretrain("1b", "8192");
+    assert_eq!(out.status.code(), Some(2), "{}", text(&out.stderr));
+    let refused: Value = serde_json::from_slice(&out.stdout).expect("one JSON object");
+    assert_eq!(refused["fits"], false);
+    assert!(refused["notes"][0]
+        .as_str()
+        .expect("text")
+        .contains("pass --force"));
+}
+
+/// `pretrain` and `plan --task pretrain` print the same refusal for the same
+/// flags, whether the weights alone are too large (the floor) or no
+/// configuration fits, and both name the largest `--params` that fits.
+#[test]
+fn pretrain_and_plan_print_the_same_refusal_for_the_same_flags() {
+    let dir = common::TempDir::new("pretrain-plan-same-text");
+    let corpus = dir.path().join("corpus.txt");
+    std::fs::write(&corpus, SENTENCE.repeat(4)).expect("write corpus");
+    let shape = [
+        "--tokenizer",
+        "bpe",
+        "--vocab-size",
+        "8192",
+        "--context",
+        "512",
+        "--json",
+    ];
+    for (params, memory, extra) in [
+        ("1b", "12000", vec![]),
+        ("350m", "6000", vec![]),
+        ("1b", "21000", vec!["--batch-size", "8"]),
+    ] {
+        let out = dir.path().join(format!("model-{params}-{memory}"));
+        let mut train = vec![
+            "pretrain",
+            "--data",
+            s(&corpus),
+            "--out",
+            s(&out),
+            "--params",
+            params,
+            "--memory-mib",
+            memory,
+        ];
+        train.extend(&extra);
+        train.extend(shape);
+        let mut plan = vec![
+            "plan",
+            "--task",
+            "pretrain",
+            "--params",
+            params,
+            "--memory-mib",
+            memory,
+        ];
+        plan.extend(&extra);
+        plan.extend(shape);
+        let trained = ferrotensor(&train);
+        let planned = ferrotensor(&plan);
+        assert_eq!(trained.status.code(), Some(2), "{}", text(&trained.stderr));
+        assert_eq!(planned.status.code(), Some(2), "{}", text(&planned.stderr));
+        let refusal = json_error(&trained);
+        let reported: Value = serde_json::from_slice(&planned.stdout).expect("one JSON object");
+        assert_eq!(reported["notes"][0].as_str(), Some(refusal.as_str()));
+        assert!(
+            refusal.contains("the largest shape that fits is --params"),
+            "{params} at {memory}: {refusal}"
+        );
+    }
+}
+
+/// `plan` refuses a flag of the other task with exit code 2 and names the
+/// flag and the task, and a zero batch size or accumulation like `pretrain`.
+#[test]
+fn plan_refuses_the_flags_of_the_other_task_and_a_zero_batch() {
+    let call = |args: &[&str]| {
+        let mut full = vec!["plan", "--memory-mib", "8000", "--json"];
+        full.extend(args);
+        ferrotensor(&full)
+    };
+    for (args, flag, task) in [
+        (vec!["--params", "1b"], "--params", "--task pretrain"),
+        (vec!["--batch-size", "4"], "--batch-size", "--task pretrain"),
+        (
+            vec!["--precision", "f16-mixed"],
+            "--precision",
+            "--task pretrain",
+        ),
+        (
+            vec!["--task", "pretrain", "--model", "m"],
+            "--model",
+            "--task sft",
+        ),
+        (
+            vec!["--task", "pretrain", "--weights", "f32"],
+            "--weights",
+            "--task sft",
+        ),
+        (
+            vec!["--task", "pretrain", "--lora-rank", "4"],
+            "--lora-rank",
+            "--task sft",
+        ),
+    ] {
+        let out = call(&args);
+        assert_eq!(
+            out.status.code(),
+            Some(2),
+            "{args:?}: {}",
+            text(&out.stderr)
+        );
+        let error = json_error(&out);
+        assert!(error.contains(flag), "{args:?}: {error}");
+        assert!(error.contains(task), "{args:?}: {error}");
+    }
+    for zero in ["--batch-size", "--grad-accum"] {
+        let out = call(&["--task", "pretrain", zero, "0"]);
+        assert_eq!(out.status.code(), Some(2), "{zero}: {}", text(&out.stderr));
+        assert!(json_error(&out).contains(zero), "{zero}");
+    }
+}
+
+/// A given `--batch-size` is kept: the refusal names the smallest
+/// configuration of that batch, not batch 1.
+#[test]
+fn a_given_batch_size_is_kept_in_the_refusal() {
+    let dir = common::TempDir::new("pretrain-plan-pinned");
+    let corpus = dir.path().join("corpus.txt");
+    std::fs::write(&corpus, SENTENCE.repeat(4)).expect("write corpus");
+    let out = dir.path().join("model");
+    let run = ferrotensor(&[
+        "pretrain",
+        "--data",
+        s(&corpus),
+        "--out",
+        s(&out),
+        "--params",
+        "350m",
+        "--context",
+        "512",
+        "--seq-len",
+        "512",
+        "--batch-size",
+        "4",
+        "--grad-accum",
+        "2",
+        "--memory-mib",
+        "6000",
+        "--json",
+    ]);
+    assert_eq!(run.status.code(), Some(2), "{}", text(&run.stderr));
+    let error = json_error(&run);
+    assert!(
+        error.contains("the smallest (--batch-size 4 with --checkpoint-blocks) needs"),
+        "{error}"
+    );
+}
+
+/// The default run of a model that fits the budget is the run that the flags
+/// and defaults ask for, and the summary says so.
+#[test]
+#[ignore = "needs a GPU"]
+fn a_run_that_fits_keeps_its_flags_and_the_summary_holds_the_plan() {
+    let dir = common::TempDir::new("pretrain-plan-fits");
+    let corpus = dir.path().join("corpus.txt");
+    std::fs::write(&corpus, SENTENCE.repeat(100)).expect("write corpus");
+    let model = dir.path().join("model");
+    let run = pretrain(
+        &corpus,
+        &model,
+        &["--max-steps", "3", "--memory-mib", "6000"],
+    );
+    let summary = json_of(&run);
+    assert_eq!(summary["chosen"]["batch_size"], 8);
+    assert_eq!(summary["chosen"]["seq_len"], 64);
+    assert_eq!(summary["chosen"]["precision"], "f32");
+    assert_eq!(summary["chosen"]["checkpoint_blocks"], false);
+    assert_eq!(summary["grad_accum"], 1);
+    assert_eq!(summary["budget_mib"], 6000);
+    assert_eq!(summary["fits"], true);
+    let estimate = summary["estimated_peak_mib"].as_u64().expect("number");
+    let measured = summary["measured_peak_mib"].as_u64().expect("number");
+    // The pool adds 512 MiB that a model this small never fills, so only the
+    // upper side of the documented band holds here: the estimate is not below
+    // the measured peak. The band itself is held by the next test.
+    assert!(
+        estimate > 500 && estimate >= measured,
+        "{estimate} {measured}"
+    );
+    let stderr = text(&run.stderr);
+    assert!(
+        stderr.contains("pretrain: micro-batch 8 x accumulation 1, checkpoint-blocks off"),
+        "{stderr}"
+    );
+    assert!(stderr.contains("(as asked)"), "{stderr}");
+}
+
+/// The README says the estimate is at most 5% below and at most 10% above the
+/// measured peak at 512 tokens. This holds it on the 100M preset with a BPE
+/// vocabulary of 8,192, the shape that the fit used. It trains a 100M model, so
+/// it runs only on a GPU with 8 GB or more and `FERROTENSOR_RUN_PLAN_BAND=1`.
+#[test]
+#[ignore = "needs a GPU with 8 GB"]
+fn the_measured_peak_of_a_100m_run_is_within_the_documented_band_of_the_estimate() {
+    if std::env::var("FERROTENSOR_RUN_PLAN_BAND").as_deref() != Ok("1") {
+        eprintln!("skipped: set FERROTENSOR_RUN_PLAN_BAND=1 on a GPU with 8 GB or more");
+        return;
+    }
+    let dir = common::TempDir::new("pretrain-plan-band");
+    let corpus = dir.path().join("corpus.txt");
+    // Words made of syllables in a fixed pseudo-random order, so that the BPE
+    // has enough pairs to reach 8,192 tokens.
+    let syllables = [
+        "ba", "ke", "di", "mo", "tu", "ra", "sel", "vin", "go", "pha", "lu", "ne", "or", "zi",
+        "qua", "ten", "ho", "wa", "yu", "fre",
+    ];
+    let mut state = 12345_u64;
+    let mut next = |n: usize| {
+        state = state
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        ((state >> 33) as usize) % n
+    };
+    let mut corpus_text = String::new();
+    for _ in 0..60_000 {
+        for _ in 0..=next(3) {
+            corpus_text.push_str(syllables[next(syllables.len())]);
+        }
+        corpus_text.push(if next(12) == 0 { '\n' } else { ' ' });
+    }
+    std::fs::write(&corpus, corpus_text).expect("write corpus");
+    let model = dir.path().join("model");
+    let out = ferrotensor(&[
+        "pretrain",
+        "--data",
+        s(&corpus),
+        "--out",
+        s(&model),
+        "--params",
+        "100m",
+        "--tokenizer",
+        "bpe",
+        "--vocab-size",
+        "8192",
+        "--context",
+        "512",
+        "--seq-len",
+        "512",
+        "--max-steps",
+        "8",
+        "--json",
+    ]);
+    let summary = json_of(&out);
+    assert_eq!(summary["chosen"]["batch_size"], 8);
+    assert_eq!(summary["chosen"]["checkpoint_blocks"], false);
+    let estimate = summary["estimated_peak_mib"].as_f64().expect("number");
+    let measured = summary["measured_peak_mib"].as_f64().expect("number");
+    let error = (estimate - measured) / measured;
+    assert!(
+        (-0.05..=0.10).contains(&error),
+        "estimate {estimate} MiB, measured {measured} MiB, error {error:+.3}"
     );
 }
 
@@ -239,6 +820,12 @@ fn pretrain_learns_a_repeated_sentence_and_the_directory_reloads() {
     assert_eq!(summary["vocab_size"], 259);
     assert_eq!(summary["tokenizer"], "byte");
     assert_eq!(summary["optimizer"], "adamw");
+    assert_eq!(
+        summary["shape"],
+        serde_json::json!({
+            "layers": 2, "hidden": 64, "heads": 4, "mlp_hidden": 256, "context": 64
+        })
+    );
     assert_eq!(summary["steps"], 150);
     let first = summary["first_loss"].as_f64().expect("first loss");
     let last = summary["final_loss"].as_f64().expect("final loss");
@@ -722,4 +1309,379 @@ fn resume_needs_the_same_precision() {
     assert_eq!(summary["steps"], 4);
     assert_eq!(summary["precision"], "f16-mixed");
     assert!(stderr.contains("continuing at step 2"), "{stderr}");
+}
+
+/// `rows` of `finetune`'s SFT format: "hi" and "who are you?" in turn,
+/// `repeat` times each.
+fn chat_rows(repeat: usize) -> String {
+    let pair = "{\"prompt\": \"hi\", \"response\": \"hello there\"}\n\
+                {\"prompt\": \"who are you?\", \"response\": \"i am ferro\"}\n";
+    pair.repeat(repeat)
+}
+
+/// Row files that cannot train a chat model exit with 2 before anything is
+/// written, and `--loss-on` belongs to row input only.
+#[test]
+fn unusable_chat_rows_and_loss_on_with_text_exit_with_2() {
+    let dir = common::TempDir::new("pretrain-chat-flags");
+    let missing_key = dir.path().join("bad.jsonl");
+    std::fs::write(
+        &missing_key,
+        "{\"prompt\": \"a\", \"response\": \"b\"}\n{\"prompt\": \"x\"}\n",
+    )
+    .expect("write rows");
+    let not_array = dir.path().join("bad.json");
+    std::fs::write(&not_array, "{\"prompt\": \"a\", \"response\": \"b\"}").expect("write rows");
+    let two_users = dir.path().join("two_users.jsonl");
+    std::fs::write(
+        &two_users,
+        "{\"messages\": [{\"role\": \"user\", \"content\": \"a\"}, {\"role\": \"user\", \"content\": \"b\"}]}\n",
+    )
+    .expect("write rows");
+    let not_utf8 = dir.path().join("latin.jsonl");
+    let mut bytes = b"{\"prompt\": \"a\", \"response\": \"b\"}\n".to_vec();
+    bytes.extend_from_slice(b"{\"prompt\": \"caf\xe9\", \"response\": \"b\"}\n");
+    std::fs::write(&not_utf8, bytes).expect("write rows");
+    // A broken first record never turns the file into text.
+    let broken_first = dir.path().join("broken.jsonl");
+    std::fs::write(
+        &broken_first,
+        "{\"prompt\": \"a\", \"respo\n{\"prompt\": \"a\", \"response\": \"b\"}\n",
+    )
+    .expect("write rows");
+    let latin_first = dir.path().join("latin_first.jsonl");
+    let mut bytes = b"{\"prompt\": \"caf\xe9\", \"response\": \"b\"}\n".to_vec();
+    bytes.extend_from_slice(b"{\"prompt\": \"a\", \"response\": \"b\"}\n");
+    std::fs::write(&latin_first, bytes).expect("write rows");
+    let trailing_comma = dir.path().join("trailing.json");
+    std::fs::write(
+        &trailing_comma,
+        "[{\"prompt\": \"a\", \"response\": \"b\"},]",
+    )
+    .expect("write rows");
+    let blank_lines = dir.path().join("blank.jsonl");
+    std::fs::write(&blank_lines, "\n \n\n").expect("write rows");
+    let empty_array = dir.path().join("empty.json");
+    std::fs::write(&empty_array, "[]").expect("write rows");
+    let not_json = dir.path().join("not_json.json");
+    std::fs::write(&not_json, "hello there").expect("write rows");
+    let rows = dir.path().join("rows.jsonl");
+    std::fs::write(&rows, chat_rows(2)).expect("write rows");
+    let text_corpus = dir.path().join("corpus.txt");
+    std::fs::write(&text_corpus, SENTENCE.repeat(4)).expect("write corpus");
+    let out = dir.path().join("model");
+    for (data, extra, message) in [
+        (
+            &not_utf8,
+            &[][..],
+            "latin.jsonl: line 2: cannot read it: stream did not contain valid UTF-8",
+        ),
+        (
+            &missing_key,
+            &[][..],
+            "bad.jsonl: line 2: expected {\"prompt\": ..., \"response\": ...}",
+        ),
+        (
+            &broken_first,
+            &[][..],
+            "broken.jsonl: line 1: expected {\"prompt\": ..., \"response\": ...}",
+        ),
+        (
+            &latin_first,
+            &[][..],
+            "latin_first.jsonl: line 1: cannot read it: stream did not contain valid UTF-8",
+        ),
+        (&trailing_comma, &[][..], "trailing.json: trailing comma"),
+        (&blank_lines, &[][..], "blank.jsonl: holds no usable examples"),
+        (&empty_array, &[][..], "empty.json: holds no usable examples"),
+        (&not_json, &[][..], "not_json.json: expected value"),
+        (&not_array, &[][..], "bad.json: expected a JSON array of"),
+        (
+            &two_users,
+            &[][..],
+            "two_users.jsonl: line 1: \"messages\" must be an optional system message, then user and assistant in turn; message 2 is user, not assistant",
+        ),
+        (
+            &rows,
+            &["--tokenizer", "bpe", "--vocab-size", "261"][..],
+            "--vocab-size 261 leaves no token to learn",
+        ),
+        (
+            &rows,
+            &["--loss-on", "everything"][..],
+            "invalid value 'everything'",
+        ),
+        (
+            &text_corpus,
+            &["--loss-on", "all"][..],
+            "--loss-on needs rows",
+        ),
+    ] {
+        let run = pretrain(data, &out, extra);
+        assert_eq!(
+            run.status.code(),
+            Some(2),
+            "{extra:?}: {}",
+            text(&run.stderr)
+        );
+        if message.starts_with("invalid value") {
+            // clap's usage error: text on stderr, nothing on stdout.
+            assert!(text(&run.stderr).contains(message), "{}", text(&run.stderr));
+        } else {
+            let error = json_error(&run);
+            assert!(error.contains(message), "{extra:?}: {error}");
+        }
+    }
+    assert!(!out.exists(), "nothing is written for invalid input");
+}
+
+/// Run `ferrotensor chat` on `input`, one line per message, and return the
+/// replies of its JSON lines.
+fn chat_replies(model: &Path, input: &str) -> Vec<String> {
+    use std::io::Write as _;
+    use std::process::Stdio;
+    let mut child = Command::new(env!("CARGO_BIN_EXE_ferrotensor"))
+        .args([
+            "chat",
+            "--model",
+            s(model),
+            "--temperature",
+            "0",
+            "--max-new-tokens",
+            "24",
+            "--f32-weights",
+            "--json",
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("run the ferrotensor binary");
+    child
+        .stdin
+        .take()
+        .expect("piped stdin")
+        .write_all(input.as_bytes())
+        .expect("write stdin");
+    let out = child.wait_with_output().expect("wait for chat");
+    assert!(out.status.success(), "stderr: {}", text(&out.stderr));
+    text(&out.stdout)
+        .lines()
+        .map(|line| {
+            let reply: Value = serde_json::from_str(line).expect("one JSON object per line");
+            reply["reply"].as_str().expect("reply").to_string()
+        })
+        .collect()
+}
+
+/// Rows in, a chat model out: `chat` answers with the trained replies, and
+/// `finetune`, `eval` and `--resume` work on the directory as they do on any
+/// model.
+#[test]
+#[ignore = "needs a GPU"]
+fn pretrain_on_chat_rows_gives_a_model_that_chat_finetune_and_eval_use() {
+    let dir = common::TempDir::new("pretrain-chat");
+    let rows = dir.path().join("rows.jsonl");
+    std::fs::write(&rows, chat_rows(100)).expect("write rows");
+    let model = dir.path().join("model");
+    let flags = [
+        "--max-steps",
+        "200",
+        "--warmup-steps",
+        "20",
+        "--lr",
+        "3e-3",
+        "--log-every",
+        "50",
+    ];
+    let summary = json_of(&pretrain(&rows, &model, &flags));
+    assert_eq!(summary["vocab_size"], 261);
+    assert_eq!(summary["loss_on"], "response");
+    let last = summary["final_loss"].as_f64().expect("final loss");
+    eprintln!("chat pretrain: final loss {last:.4}");
+    assert!(last < 0.3, "final loss {last}");
+    // One mask byte per token.
+    assert_eq!(
+        std::fs::metadata(model.join("loss_mask.bin"))
+            .expect("loss_mask.bin")
+            .len()
+            * 4,
+        std::fs::metadata(model.join("tokens.bin"))
+            .expect("tokens.bin")
+            .len()
+    );
+
+    // Both messages in one conversation: the model answers each.
+    let replies = chat_replies(&model, "hi\n/reset\nwho are you?\n");
+    eprintln!("chat replies: {replies:?}");
+    assert_eq!(replies, ["hello there", "i am ferro"]);
+
+    let eval = json_of(&ferrotensor(&[
+        "eval",
+        "--model",
+        s(&model),
+        "--data",
+        s(&rows),
+        "--seq-len",
+        "64",
+        "--f32-weights",
+        "--json",
+    ]));
+    assert_eq!(eval["examples"], 200);
+    let loss = eval["loss"].as_f64().expect("eval loss");
+    eprintln!("eval loss on the rows: {loss:.4}");
+    assert!(loss < 0.3, "eval loss {loss}");
+
+    let adapter_dir = dir.path().join("adapter");
+    let finetune = json_of(&ferrotensor(&[
+        "finetune",
+        "--model",
+        s(&model),
+        "--data",
+        s(&rows),
+        "--out",
+        s(&adapter_dir),
+        "--seq-len",
+        "64",
+        "--max-steps",
+        "5",
+        "--json",
+    ]));
+    assert_eq!(finetune["steps"], 5);
+    assert!(adapter_dir.join("lora_adapters.safetensors").is_file());
+
+    let resumed = json_of(&pretrain(
+        &rows,
+        &model,
+        &[
+            "--max-steps",
+            "210",
+            "--warmup-steps",
+            "20",
+            "--lr",
+            "3e-3",
+            "--resume",
+        ],
+    ));
+    assert_eq!(resumed["steps"], 210);
+}
+
+/// A byte-level run and a `--loss-on all` run write the same tokens and a
+/// mask of ones; a text corpus writes no mask.
+#[test]
+#[ignore = "needs a GPU"]
+fn loss_on_all_puts_the_loss_on_every_token_and_text_writes_no_mask() {
+    let dir = common::TempDir::new("pretrain-chat-all");
+    let rows = dir.path().join("rows.jsonl");
+    std::fs::write(&rows, chat_rows(4)).expect("write rows");
+    let flags = ["--max-steps", "2", "--warmup-steps", "1"];
+    let response = dir.path().join("response");
+    assert_eq!(
+        json_of(&pretrain(&rows, &response, &flags))["loss_on"],
+        "response"
+    );
+    let all = dir.path().join("all");
+    let mut all_flags = flags.to_vec();
+    all_flags.extend(["--loss-on", "all"]);
+    assert_eq!(
+        json_of(&pretrain(&rows, &all, &all_flags))["loss_on"],
+        "all"
+    );
+    assert_eq!(
+        std::fs::read(response.join("tokens.bin")).expect("tokens"),
+        std::fs::read(all.join("tokens.bin")).expect("tokens")
+    );
+    let mask = std::fs::read(all.join("loss_mask.bin")).expect("mask");
+    assert!(mask.iter().all(|&b| b == 1));
+    let narrow = std::fs::read(response.join("loss_mask.bin")).expect("mask");
+    assert_eq!(narrow.len(), mask.len());
+    assert!(narrow.contains(&0) && narrow.contains(&1));
+
+    let corpus = dir.path().join("corpus.txt");
+    std::fs::write(&corpus, SENTENCE.repeat(20)).expect("write corpus");
+    let text_run = dir.path().join("text");
+    let summary = json_of(&pretrain(&corpus, &text_run, &["--max-steps", "2"]));
+    assert!(summary.get("loss_on").is_none(), "{summary}");
+    assert!(!text_run.join("loss_mask.bin").exists());
+}
+
+/// A `.json` or `.jsonl` file that is no rows file trains as text, as on develop: every byte of the
+/// file is a token.
+// An object with other keys also prints one note; a file of strings and a rows file print none.
+#[test]
+#[ignore = "needs a GPU"]
+fn json_files_that_are_not_rows_train_as_text() {
+    // Nine tokens are a short corpus: windows of 4 tokens, one at a time.
+    const SHORT: [&str; 6] = ["--max-steps", "2", "--seq-len", "4", "--batch-size", "1"];
+    let dir = common::TempDir::new("pretrain-json-text");
+    let strings = dir.path().join("strings.json");
+    std::fs::write(&strings, "[\"hello\"]").expect("write");
+    let run = pretrain(&strings, &dir.path().join("a"), &SHORT);
+    assert!(run.status.success(), "{}", text(&run.stderr));
+    let tokens = std::fs::read(dir.path().join("a").join("tokens.bin")).expect("tokens");
+    let ids: Vec<u32> = tokens
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|b| u32::from_le_bytes(*b))
+        .collect();
+    assert_eq!(ids, [94, 37, 107, 104, 111, 111, 114, 37, 96]);
+    assert!(!dir.path().join("a").join("loss_mask.bin").exists());
+    assert!(
+        !text(&run.stderr).contains("plain text"),
+        "{}",
+        text(&run.stderr)
+    );
+
+    let other = dir.path().join("notes.jsonl");
+    std::fs::write(&other, "{\"text\": \"hi\"}\n").expect("write");
+    let run = pretrain(&other, &dir.path().join("b"), &SHORT);
+    assert!(run.status.success(), "{}", text(&run.stderr));
+    let stderr = text(&run.stderr);
+    assert_eq!(
+        stderr.matches("it is read as plain text").count(),
+        1,
+        "{stderr}"
+    );
+    assert!(
+        stderr.contains("notes.jsonl starts with an object"),
+        "{stderr}"
+    );
+    let size = std::fs::metadata(dir.path().join("b").join("tokens.bin")).expect("tokens");
+    assert_eq!(size.len(), 4 * "{\"text\": \"hi\"}\n".len() as u64);
+    assert!(!dir.path().join("b").join("loss_mask.bin").exists());
+}
+
+/// Conversation rows (`messages`) in, a chat model out: the second reply of
+/// one `chat` session is the second assistant turn the model trained on, so
+/// the loss reached every assistant turn and the rendering matches what
+/// `chat` sends for a running conversation.
+#[test]
+#[ignore = "needs a GPU"]
+fn pretrain_on_conversation_rows_trains_every_assistant_turn() {
+    let dir = common::TempDir::new("pretrain-messages");
+    let row = "{\"messages\": [{\"role\": \"user\", \"content\": \"hi\"}, \
+               {\"role\": \"assistant\", \"content\": \"hello there\"}, \
+               {\"role\": \"user\", \"content\": \"who are you?\"}, \
+               {\"role\": \"assistant\", \"content\": \"i am ferro\"}]}\n";
+    let rows = dir.path().join("train.messages.jsonl");
+    std::fs::write(&rows, row.repeat(100)).expect("write rows");
+    let model = dir.path().join("model");
+    let flags = [
+        "--max-steps",
+        "200",
+        "--warmup-steps",
+        "20",
+        "--lr",
+        "3e-3",
+        "--log-every",
+        "50",
+    ];
+    let summary = json_of(&pretrain(&rows, &model, &flags));
+    let last = summary["final_loss"].as_f64().expect("final loss");
+    eprintln!("conversation pretrain: final loss {last:.4}");
+    assert!(last < 0.3, "final loss {last}");
+    let replies = chat_replies(&model, "hi\nwho are you?\n");
+    eprintln!("conversation replies: {replies:?}");
+    assert_eq!(replies, ["hello there", "i am ferro"]);
 }

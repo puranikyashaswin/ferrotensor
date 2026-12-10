@@ -498,7 +498,7 @@ impl AutogradNode for MatMulHalfNode {
         };
         let grad_w = if self.w.requires_grad {
             let g = UnifiedTensor::empty(&self.w.ctx, &self.w.data.shape);
-            engine.matmul_at(&self.x.ctx, &self.x.data, grad, &g);
+            engine.matmul_at_mixed_into(&self.x.ctx, &self.x.data, grad, &g, Epilogue::STORE);
             g
         } else {
             UnifiedTensor::empty(&self.w.ctx, &[1])
@@ -516,7 +516,7 @@ impl AutogradNode for MatMulHalfNode {
         }
         if self.w.requires_grad {
             self.w.accumulate_grad_with(engine, |out, ep| {
-                engine.matmul_at_into(ctx, &self.x.data, grad, out, ep);
+                engine.matmul_at_mixed_into(ctx, &self.x.data, grad, out, ep);
             });
         }
         true
@@ -2474,7 +2474,17 @@ impl OptimizerCheckpoint {
     }
 }
 
+/// Whether [`AdamW`] applies weight decay to a tensor of `shape`: weight
+/// matrices, embedding tables and LoRA matrices have two or more dimensions
+/// and decay; norm gains and biases have one and do not, as in nanoGPT and
+/// llm.c.
+fn decays(shape: &[usize]) -> bool {
+    shape.len() >= 2
+}
+
 /// AdamW optimizer running its update as one GPU kernel per parameter.
+// [`weight_decay`](Self::weight_decay) applies to the parameters of two or more dimensions only;
+// the others (norm gains, biases) are not decayed.
 pub struct AdamW {
     /// Engine that runs the update kernel.
     pub engine: Arc<ComputeEngine>,
@@ -2486,7 +2496,7 @@ pub struct AdamW {
     pub beta2: f32,
     /// Denominator epsilon.
     pub eps: f32,
-    /// Decoupled weight decay.
+    /// Decoupled weight decay, for the parameters of two or more dimensions.
     pub weight_decay: f32,
     /// Steps taken.
     pub t: f32,
@@ -2609,18 +2619,15 @@ impl AdamW {
                     .entry(key)
                     .or_insert_with(|| UnifiedTensor::zeros(&param.ctx, &param.data.shape));
 
-                let scaled = self
-                    .lr_scales
-                    .get(&key)
-                    .map(|&s| AdamParams { lr: p.lr * s, ..p });
-                self.engine.adamw_update(
-                    &param.ctx,
-                    &param.data,
-                    grad,
-                    m,
-                    v,
-                    scaled.as_ref().unwrap_or(&p),
-                );
+                let mut own = p;
+                if !decays(&param.data.shape) {
+                    own.weight_decay = 0.0;
+                }
+                if let Some(&scale) = self.lr_scales.get(&key) {
+                    own.lr = p.lr * scale;
+                }
+                self.engine
+                    .adamw_update(&param.ctx, &param.data, grad, m, v, &own);
             }
         }
     }
@@ -2724,8 +2731,36 @@ impl AdamW {
             self.engine
                 .copy_into_flat(&ctx, &param.data, &weights, grads.layout.offset(i));
         }
-        self.engine
-            .adamw_update(&ctx, &weights, &grads.data, &flat.m, &flat.v, &p);
+        // One dispatch per run of tensors that share a decay; one in all when
+        // there is no decay or every tensor decays.
+        let class =
+            |i: usize| self.weight_decay == 0.0 || ts.get(i).is_none_or(|t| decays(&t.data.shape));
+        let mut first = 0;
+        while first < ts.len() {
+            let mut next = first + 1;
+            while next < ts.len() && class(next) == class(first) {
+                next += 1;
+            }
+            let end = if next < ts.len() {
+                grads.layout.offset(next)
+            } else {
+                grads.layout.total()
+            };
+            let run = AdamParams {
+                weight_decay: if class(first) { p.weight_decay } else { 0.0 },
+                ..p
+            };
+            self.engine.adamw_update_range(
+                &ctx,
+                &weights,
+                &grads.data,
+                &flat.m,
+                &flat.v,
+                &run,
+                grads.layout.offset(first)..end,
+            )?;
+            first = next;
+        }
         for (i, param) in ts.iter().enumerate() {
             self.engine
                 .copy_from_flat(&ctx, &weights, grads.layout.offset(i), &param.data);

@@ -2,9 +2,9 @@
 //! user message per line of stdin.
 
 use crate::{
-    build_with_adapter, fuse_for_decode, generate_tokens, load_base, qwen4_run, stream_text, unmet,
-    DecodeCache, GenerateSummary, KvCacheArgs, ModelArgs, Prompt, ReadAheadArg, Result,
-    SamplingArgs, SpeculateArgs,
+    build_with_adapter, chat_tui, fuse_for_decode, generate_tokens, load_base, qwen4_run,
+    stream_text, unmet, DecodeCache, GenerateSummary, KvCacheArgs, Loaded, ModelArgs, Prompt,
+    ReadAheadArg, Result, SamplingArgs, SpeculateArgs,
 };
 use clap::Args;
 use ferrotensor_backend::KernelTiming;
@@ -18,7 +18,7 @@ pub struct ChatArgs {
     #[command(flatten)]
     pub(crate) model: ModelArgs,
     #[command(flatten)]
-    kv_cache: KvCacheArgs,
+    pub(crate) kv_cache: KvCacheArgs,
     /// LoRA adapter to apply: a Ferrotensor file or a PEFT adapter directory.
     #[arg(long, value_name = "FILE")]
     pub(crate) lora: Option<PathBuf>,
@@ -35,13 +35,24 @@ pub struct ChatArgs {
     /// stdout.
     #[arg(long)]
     pub json: bool,
+    /// Keep the line-by-line chat in a terminal: no full-screen window.
+    /// Piped input, piped output and `--json` always do.
+    #[arg(long)]
+    pub plain: bool,
     /// Run the whole conversation through the model every turn, with a new
     /// KV cache; tests compare it with the kept cache.
     #[arg(long, hide = true)]
     pub(crate) rerun_conversation: bool,
 }
 
-/// Runs the conversation until end of input, `/exit` or `/quit`.
+/// Whether `chat` opens the full-screen window: stdin and stdout are both
+/// terminals and neither `--json` nor `--plain` was given.
+fn opens_screen(args: &ChatArgs, stdin_is_terminal: bool, stdout_is_terminal: bool) -> bool {
+    !args.json && !args.plain && stdin_is_terminal && stdout_is_terminal
+}
+
+/// Runs the conversation until end of input, `/exit` or `/quit`; in a
+/// terminal, until the window is closed.
 pub async fn run(args: ChatArgs) -> Result<()> {
     if let Some(input) = qwen4_run::detect(&args.model.model) {
         return qwen4_run::chat(args, input).await;
@@ -63,7 +74,16 @@ pub async fn run(args: ChatArgs) -> Result<()> {
     fuse_for_decode(&base, &mut model)?;
     let mut sampler = args.sampling.sampler()?;
     args.speculate.explain_unused(sampler.is_greedy(), true);
-    let max_new = args.sampling.max_new_tokens;
+    if opens_screen(
+        &args,
+        std::io::stdin().is_terminal(),
+        std::io::stdout().is_terminal(),
+    ) {
+        return chat_tui::run(&args, base, model).await;
+    }
+    let max_new = args
+        .sampling
+        .chat_max_new(base.config.max_position_embeddings);
     let system = args.system.as_deref();
     let interactive = std::io::stdin().is_terminal();
     if interactive {
@@ -90,21 +110,12 @@ pub async fn run(args: ChatArgs) -> Result<()> {
             _ => {}
         }
         turns.push(line);
-        let mut prompt_ids = tokenizer.encode_conversation(system, &turns)?;
-        if let Some(limit) = base.config.max_position_embeddings {
-            let budget = limit.saturating_sub(max_new);
-            if prompt_ids.len() > budget {
-                drop_oldest_exchanges(tokenizer, system, &mut turns, budget)?.ok_or_else(|| {
-                    unmet(format!(
-                        "the message does not fit the model's {limit} positions with --max-new-tokens {max_new}"
-                    ))
-                })?;
-                prompt_ids = tokenizer.encode_conversation(system, &turns)?;
-                if !said_dropped {
-                    eprintln!("dropped the oldest turns to fit the model's {limit} positions");
-                    said_dropped = true;
-                }
+        let (prompt_ids, dropped) = fit_conversation(&base, system, &mut turns, max_new)?;
+        if dropped && !said_dropped {
+            if let Some(limit) = base.config.max_position_embeddings {
+                eprintln!("dropped the oldest turns to fit the model's {limit} positions");
             }
+            said_dropped = true;
         }
         let prompt = Prompt::chatml(&base.tokenizer, &base.config, prompt_ids);
         if args.rerun_conversation || cache.is_none() {
@@ -151,6 +162,37 @@ pub async fn run(args: ChatArgs) -> Result<()> {
         turns.push(summary.text);
     }
     Ok(())
+}
+
+/// The token ids of `turns`, which ends with the new user message.
+///
+/// # Errors
+/// `Unmet` when the new message does not fit alone, and the
+/// tokenizer's errors.
+// When they and `max_new` reply tokens do not fit the model's context, the oldest exchanges are
+// dropped from `turns` first; the flag tells whether any were.
+pub(crate) fn fit_conversation(
+    base: &Loaded,
+    system: Option<&str>,
+    turns: &mut Vec<String>,
+    max_new: usize,
+) -> Result<(Vec<u32>, bool)> {
+    let tokenizer = &base.tokenizer;
+    let mut prompt_ids = tokenizer.encode_conversation(system, turns)?;
+    let mut dropped = false;
+    if let Some(limit) = base.config.max_position_embeddings {
+        let budget = limit.saturating_sub(max_new);
+        if prompt_ids.len() > budget {
+            drop_oldest_exchanges(tokenizer, system, turns, budget)?.ok_or_else(|| {
+                unmet(format!(
+                    "the message does not fit the model's {limit} positions with --max-new-tokens {max_new}"
+                ))
+            })?;
+            prompt_ids = tokenizer.encode_conversation(system, turns)?;
+            dropped = true;
+        }
+    }
+    Ok((prompt_ids, dropped))
 }
 
 /// Drops the oldest exchanges (a user turn and its reply) from `turns`, which
@@ -203,6 +245,41 @@ mod tests {
     use clap::Parser;
 
     #[test]
+    fn the_default_reply_length_is_128_or_half_of_the_positions() {
+        use crate::default_chat_max_new;
+        assert_eq!(default_chat_max_new(Some(128)), 64);
+        assert_eq!(default_chat_max_new(Some(200)), 100);
+        assert_eq!(default_chat_max_new(Some(256)), 128);
+        assert_eq!(default_chat_max_new(Some(8192)), 128);
+        assert_eq!(default_chat_max_new(Some(1)), 1);
+        assert_eq!(default_chat_max_new(None), 128);
+    }
+
+    #[test]
+    fn a_given_reply_length_is_used_as_it_is_and_the_default_is_not() -> Result<()> {
+        let chat = |flags: &[&str]| -> Result<usize> {
+            let args = ["ferrotensor", "chat", "--model", "m"].into_iter();
+            let cli = Cli::try_parse_from(args.chain(flags.iter().copied()))?;
+            match cli.command {
+                Command::Chat(c) => Ok(c.sampling.chat_max_new(Some(128))),
+                _ => Err("chat parsed as another command".into()),
+            }
+        };
+        assert_eq!(chat(&[])?, 64);
+        assert_eq!(chat(&["--max-new-tokens", "128"])?, 128);
+        assert_eq!(chat(&["--max-new-tokens", "9"])?, 9);
+        // A 128-position model: the default leaves room for 20 tokens of
+        // conversation and more, a given 128 leaves none.
+        let budget = |max_new: usize| 128_usize.saturating_sub(max_new);
+        assert_eq!(exchanges_to_drop(10, &[20], budget(chat(&[])?)), Some(0));
+        assert_eq!(
+            exchanges_to_drop(10, &[20], budget(chat(&["--max-new-tokens", "128"])?)),
+            None
+        );
+        Ok(())
+    }
+
+    #[test]
     fn keeps_every_exchange_that_fits() {
         assert_eq!(exchanges_to_drop(10, &[30, 30, 20], 100), Some(0));
         assert_eq!(exchanges_to_drop(10, &[30, 30, 20], 90), Some(0));
@@ -223,6 +300,16 @@ mod tests {
     }
 
     #[test]
+    fn a_128_position_budget_drops_old_exchanges_and_keeps_the_last() {
+        // 128 positions, 64 reserved for the reply: 64 tokens of conversation.
+        let budget = 128 - 64;
+        assert_eq!(exchanges_to_drop(6, &[20, 20, 20], budget), Some(1));
+        assert_eq!(exchanges_to_drop(6, &[20, 20, 20, 20], budget), Some(2));
+        // A question of 70 tokens does not fit next to a 64-token reply.
+        assert_eq!(exchanges_to_drop(6, &[20, 70], budget), None);
+    }
+
+    #[test]
     fn generate_and_chat_share_the_sampling_flags() -> Result<()> {
         let set = [
             "--max-new-tokens",
@@ -236,9 +323,12 @@ mod tests {
             "--seed",
             "3",
         ];
-        let defaults = (128, 0.7, 50, 0.9, None);
+        let defaults = (None, 0.7, 50, 0.9, None);
         for command in ["generate", "chat"] {
-            for (flags, want) in [(&set[..], (9, 0.5, 7, 0.8, Some(3))), (&[][..], defaults)] {
+            for (flags, want) in [
+                (&set[..], (Some(9), 0.5, 7, 0.8, Some(3))),
+                (&[][..], defaults),
+            ] {
                 let args = ["ferrotensor", command, "--model", "m"].into_iter();
                 let cli = Cli::try_parse_from(args.chain(flags.iter().copied()))?;
                 let s = match cli.command {

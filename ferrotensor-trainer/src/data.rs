@@ -6,8 +6,9 @@
 use ferrotensor_loader::Tokenizer;
 use serde::Deserialize;
 use std::fs;
+use std::io::{BufRead, BufReader, Read};
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 /// Trait for datasets that provide training samples
 pub trait Dataset: Send + Sync {
@@ -104,24 +105,124 @@ impl TrainingExample {
     }
 }
 
+/// Fixed-length next-token windows over one shared token stream.
+// Window `i` starts at token `i * stride` (or at `starts[i]` when only some windows are kept); its
+// inputs are the first `window - 1` tokens and its targets the last `window - 1`, so a window costs
+// no memory of its own and a clone shares the stream and the mask.
+//
+// `built` holds the full example list that [`TextDataset::examples`] returns. It stays empty until
+// that method is called, and a clone shares it.
+#[derive(Clone)]
+struct PackedWindows {
+    tokens: Arc<Vec<u32>>,
+    /// One byte per token of `tokens`: nonzero puts the loss on the prediction of that token.
+    // `None`: the loss is on every target.
+    mask: Option<Arc<Vec<u8>>>,
+    /// The first token of each window, when the windows kept are not all of them.
+    // `None`: window `i` starts at `i * stride`.
+    starts: Option<Arc<Vec<usize>>>,
+    window: usize,
+    stride: usize,
+    count: usize,
+    built: Arc<OnceLock<Vec<TrainingExample>>>,
+}
+
+impl PackedWindows {
+    /// The first token of window `idx`.
+    fn start_of(&self, idx: usize) -> usize {
+        match &self.starts {
+            Some(starts) => starts[idx],
+            None => idx * self.stride,
+        }
+    }
+
+    /// The `window` tokens of window `idx`.
+    fn tokens_of(&self, idx: usize) -> &[u32] {
+        let start = self.start_of(idx);
+        &self.tokens[start..start + self.window]
+    }
+
+    /// The mask bytes of the targets of window `idx` (the tokens after the
+    /// first), if the stream has a mask.
+    fn mask_of(&self, idx: usize) -> Option<&[u8]> {
+        let start = self.start_of(idx);
+        self.mask
+            .as_ref()
+            .map(|mask| &mask[start + 1..start + self.window])
+    }
+
+    fn example(&self, idx: usize) -> TrainingExample {
+        let mut example = TrainingExample::from_next_token(self.tokens_of(idx).to_vec());
+        if let Some(mask) = self.mask_of(idx) {
+            example.loss_mask = mask.iter().map(|&m| u8::from(m != 0)).collect();
+        }
+        example
+    }
+
+    fn loss_mask(&self, idx: usize) -> Vec<u8> {
+        match self.mask_of(idx) {
+            Some(mask) => mask.iter().map(|&m| u8::from(m != 0)).collect(),
+            None => vec![1u8; self.window - 1],
+        }
+    }
+
+    fn supervised_tokens(&self) -> usize {
+        match &self.mask {
+            None => self.count * (self.window - 1),
+            Some(_) => (0..self.count)
+                .filter_map(|i| self.mask_of(i))
+                .map(|mask| mask.iter().filter(|&&m| m != 0).count())
+                .sum(),
+        }
+    }
+}
+
+#[derive(Clone)]
+enum Samples {
+    /// One example per sample, each holding its own ids and mask.
+    Owned(Vec<TrainingExample>),
+    /// Windows over a single packed token stream.
+    Packed(PackedWindows),
+}
+
 /// Simple in-memory text dataset for LLM training
 #[derive(Clone)]
 pub struct TextDataset {
-    samples: Vec<TrainingExample>,
+    samples: Samples,
 }
 
 impl TextDataset {
     /// An empty dataset.
     pub fn new() -> Self {
         Self {
-            samples: Vec::new(),
+            samples: Samples::Owned(Vec::new()),
+        }
+    }
+
+    fn owned(samples: Vec<TrainingExample>) -> Self {
+        Self {
+            samples: Samples::Owned(samples),
+        }
+    }
+
+    /// Appends `example`; a packed dataset becomes one example per window
+    /// first.
+    fn push(&mut self, example: TrainingExample) {
+        match &mut self.samples {
+            Samples::Owned(examples) => examples.push(example),
+            Samples::Packed(packed) => {
+                let mut examples: Vec<TrainingExample> =
+                    (0..packed.count).map(|i| packed.example(i)).collect();
+                examples.push(example);
+                self.samples = Samples::Owned(examples);
+            }
         }
     }
 
     /// Add a sample to the dataset
     pub fn add_sample(&mut self, input_ids: Vec<u32>, target_ids: Vec<u32>) {
         let loss_mask = vec![1u8; target_ids.len()];
-        self.samples.push(TrainingExample {
+        self.push(TrainingExample {
             input_ids,
             target_ids,
             loss_mask,
@@ -130,16 +231,17 @@ impl TextDataset {
 
     /// Add a prepared example (with its loss mask).
     pub fn add_example(&mut self, example: TrainingExample) {
-        self.samples.push(example);
+        self.push(example);
     }
 
     /// Create from list of token sequences (next-token prediction)
     pub fn from_sequences(sequences: Vec<Vec<u32>>) -> Self {
-        let samples = sequences
-            .into_iter()
-            .map(TrainingExample::from_next_token)
-            .collect();
-        Self { samples }
+        Self::owned(
+            sequences
+                .into_iter()
+                .map(TrainingExample::from_next_token)
+                .collect(),
+        )
     }
 
     /// Create from a JSONL instruction dataset with `{prompt,response}` objects.
@@ -186,7 +288,7 @@ impl TextDataset {
                 samples.push(example);
             }
         }
-        Ok(Self { samples })
+        Ok(Self::owned(samples))
     }
 
     /// Create from a JSONL instruction dataset with `{prompt,response}` objects.
@@ -213,34 +315,97 @@ impl TextDataset {
     }
 
     /// Create from a flat binary file of little-endian u32 token ids.
+    // The file is read straight into the token buffer, so the peak is four bytes per token;
+    // trailing bytes short of a whole token are ignored.
     pub fn from_token_bin<P: AsRef<Path>>(
         path: P,
         sequence_length: usize,
     ) -> Result<Self, std::io::Error> {
-        let bytes = fs::read(path)?;
-        let mut tokens = Vec::with_capacity(bytes.len() / 4);
-        for chunk in bytes.as_chunks::<4>().0 {
-            tokens.push(u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]));
-        }
-        Ok(Self::from_packed_tokens(tokens, sequence_length))
+        Ok(Self::from_packed_tokens(
+            Self::read_token_bin(path)?,
+            sequence_length,
+        ))
+    }
+
+    /// The token ids of a flat binary file of little-endian u32.
+    // The file is read straight into the token buffer, so the peak is four bytes per token.
+    pub fn read_token_bin<P: AsRef<Path>>(path: P) -> Result<Vec<u32>, std::io::Error> {
+        let file = fs::File::open(path)?;
+        let size = usize::try_from(file.metadata()?.len())
+            .map_err(|_| std::io::Error::other("token file larger than the address space"))?;
+        read_tokens(file, size / 4)
     }
 
     /// Create fixed-length training windows from a packed token stream.
+    // Consecutive windows share one token (the target of the last position is the first input of
+    // the next window). The data set keeps `tokens` once and cuts the windows from it on demand.
     pub fn from_packed_tokens(tokens: Vec<u32>, sequence_length: usize) -> Self {
         if sequence_length < 2 || tokens.len() < sequence_length {
             return Self::new();
         }
+        let stride = sequence_length - 1;
+        let count = (tokens.len() - sequence_length) / stride + 1;
+        Self {
+            samples: Samples::Packed(PackedWindows {
+                tokens: Arc::new(tokens),
+                mask: None,
+                starts: None,
+                window: sequence_length,
+                stride,
+                count,
+                built: Arc::new(OnceLock::new()),
+            }),
+        }
+    }
 
-        let mut samples = Vec::new();
-        let stride = sequence_length.saturating_sub(1).max(1);
+    /// Fixed-length training windows from a packed token stream and a loss mask with one byte per
+    /// token: a nonzero byte at `i` puts the loss on the prediction of token `i`.
+    ///
+    /// # Errors
+    ///
+    /// If `mask` and `tokens` differ in length.
+    // The windows are those of [`from_packed_tokens`](Self::from_packed_tokens); a window with no
+    // supervised target is left out.
+    pub fn from_packed_tokens_masked(
+        tokens: Vec<u32>,
+        mask: Vec<u8>,
+        sequence_length: usize,
+    ) -> Result<Self, String> {
+        if mask.len() != tokens.len() {
+            return Err(format!(
+                "{} tokens but {} mask bytes; they must match one to one",
+                tokens.len(),
+                mask.len()
+            ));
+        }
+        if sequence_length < 2 {
+            return Ok(Self::new());
+        }
+        // Only the start of each kept window is stored (8 bytes per window);
+        // the tokens and the mask are held once, as in `from_packed_tokens`.
+        let stride = sequence_length - 1;
+        let mut starts = Vec::new();
         let mut start = 0usize;
         while start + sequence_length <= tokens.len() {
-            let seq = tokens[start..start + sequence_length].to_vec();
-            samples.push(TrainingExample::from_next_token(seq));
+            if mask[start + 1..start + sequence_length]
+                .iter()
+                .any(|&m| m != 0)
+            {
+                starts.push(start);
+            }
             start += stride;
         }
-
-        Self { samples }
+        Ok(Self {
+            samples: Samples::Packed(PackedWindows {
+                tokens: Arc::new(tokens),
+                mask: Some(Arc::new(mask)),
+                count: starts.len(),
+                starts: Some(Arc::new(starts)),
+                window: sequence_length,
+                stride,
+                built: Arc::new(OnceLock::new()),
+            }),
+        })
     }
 
     /// Greedily pack sequences into windows of at most `max_len` tokens.
@@ -249,9 +414,110 @@ impl TextDataset {
         Self::from_sequences(pack_windows(sequences, max_len))
     }
 
+    /// Host bytes the samples occupy: their token ids and masks and the structs that hold them.
+    // A packed token stream counts once, however many clones share it, and so does the example list
+    // that [`examples`](Self::examples) built on it, when it has been built.
+    pub fn held_bytes(&self) -> usize {
+        fn listed(examples: &[TrainingExample]) -> usize {
+            examples
+                .iter()
+                .map(|e| {
+                    std::mem::size_of::<TrainingExample>()
+                        + (e.input_ids.capacity() + e.target_ids.capacity()) * 4
+                        + e.loss_mask.capacity()
+                })
+                .sum()
+        }
+        let own = std::mem::size_of::<Self>();
+        match &self.samples {
+            Samples::Owned(examples) => own + listed(examples),
+            Samples::Packed(packed) => {
+                own + packed.tokens.capacity() * 4
+                    + packed.mask.as_ref().map_or(0, |mask| mask.capacity())
+                    + packed.starts.as_ref().map_or(0, |s| s.capacity() * 8)
+                    + packed.built.get().map_or(0, |b| listed(b))
+            }
+        }
+    }
+
     /// All examples, in insertion order.
+    // A packed dataset builds them all (the three vectors of every window) on the first call and
+    // keeps the list, so the call costs the memory of every window for as long as the data set or a
+    // clone of it lives. On large data use [`iter_examples`](Self::iter_examples),
+    // [`example`](Self::example), [`Dataset::get`], [`input_lengths`](Self::input_lengths) and
+    // [`supervised_tokens`](Self::supervised_tokens), which build nothing that stays.
     pub fn examples(&self) -> &[TrainingExample] {
-        &self.samples
+        match &self.samples {
+            Samples::Owned(examples) => examples,
+            Samples::Packed(packed) => packed
+                .built
+                .get_or_init(|| (0..packed.count).map(|i| packed.example(i)).collect()),
+        }
+    }
+
+    /// Every example in order, each built when the iterator reaches it and dropped by the caller
+    /// after use.
+    // It serves a packed dataset without building the list that [`examples`](Self::examples) keeps.
+    pub fn iter_examples(&self) -> impl ExactSizeIterator<Item = TrainingExample> + '_ {
+        (0..self.len()).map(|idx| self.example(idx))
+    }
+
+    /// Whether the full example list of a packed dataset has been built,
+    /// here or on a clone that shares it.
+    #[cfg(test)]
+    fn examples_built(&self) -> bool {
+        match &self.samples {
+            Samples::Owned(_) => true,
+            Samples::Packed(packed) => packed.built.get().is_some(),
+        }
+    }
+
+    /// The example at `idx`, built on demand.
+    pub fn example(&self, idx: usize) -> TrainingExample {
+        match &self.samples {
+            Samples::Owned(examples) => examples[idx].clone(),
+            Samples::Packed(packed) => packed.example(idx),
+        }
+    }
+
+    /// The input length of every example, in order.
+    pub fn input_lengths(&self) -> Vec<usize> {
+        match &self.samples {
+            Samples::Owned(examples) => examples.iter().map(|e| e.input_ids.len()).collect(),
+            Samples::Packed(packed) => vec![packed.window - 1; packed.count],
+        }
+    }
+
+    /// Positions whose loss counts: the ones of every loss mask.
+    pub fn supervised_tokens(&self) -> usize {
+        match &self.samples {
+            Samples::Owned(examples) => examples
+                .iter()
+                .map(|e| e.loss_mask.iter().filter(|&&m| m != 0).count())
+                .sum(),
+            Samples::Packed(packed) => packed.supervised_tokens(),
+        }
+    }
+
+    /// The first `n` examples (all of them when there are fewer).
+    pub fn truncated(mut self, n: usize) -> Self {
+        match &mut self.samples {
+            Samples::Owned(examples) => examples.truncate(n),
+            Samples::Packed(packed) => {
+                if n < packed.count {
+                    packed.count = n;
+                    // The list that a clone built has more windows than this.
+                    packed.built = Arc::new(OnceLock::new());
+                }
+            }
+        }
+        self
+    }
+
+    /// A dataset of the examples at `indices`, in that order.
+    // It copies them, also from a packed dataset.
+    pub fn select(&self, indices: &[usize]) -> Self {
+        Self::owned(indices.iter().map(|&i| self.example(i)).collect())
     }
 }
 
@@ -277,9 +543,7 @@ pub fn build_sft_example(
     max_len: usize,
 ) -> Result<Option<TrainingExample>, String> {
     let (prompt_tokens, response_tokens) = if use_chat_template {
-        let mut response_part = tokenizer.encode_continuation(response)?;
-        response_part.push(tokenizer.eos_token_id);
-        (tokenizer.encode_chat(system, prompt)?, response_part)
+        render_sft_row(tokenizer, prompt, response, system)?
     } else {
         (
             tokenizer.encode(prompt)?,
@@ -292,6 +556,372 @@ pub fn build_sft_example(
         response_tokens,
         max_len,
     ))
+}
+
+/// The tokens of one SFT row in the ChatML template: the prompt turns up to the assistant header,
+/// and the response followed by the end-of-turn token.
+///
+/// # Errors
+///
+/// If the tokenizer fails to encode the prompt or the response.
+// [`build_sft_example`] and [`append_chat_row`] both render a row with this, so `finetune` and
+// `pretrain` train on the same tokens.
+pub fn render_sft_row(
+    tokenizer: &Tokenizer,
+    prompt: &str,
+    response: &str,
+    system: Option<&str>,
+) -> Result<(Vec<u32>, Vec<u32>), String> {
+    let mut response_tokens = tokenizer.encode_continuation(response)?;
+    response_tokens.push(tokenizer.eos_token_id);
+    Ok((tokenizer.encode_chat(system, prompt)?, response_tokens))
+}
+
+/// One raw line or array entry of an SFT dataset, before tokenizing.
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
+pub struct SftRecord {
+    /// The user prompt.
+    pub prompt: String,
+    /// The response the model learns.
+    pub response: String,
+    /// An optional system message.
+    #[serde(default)]
+    pub system: Option<String>,
+}
+
+/// Who says a message of a conversation row.
+#[derive(Copy, Clone, Debug, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum ChatRole {
+    /// The instructions that open a conversation.
+    System,
+    /// The person talking to the model.
+    User,
+    /// The model; the loss falls on these turns.
+    Assistant,
+}
+
+impl ChatRole {
+    /// The word that follows `<|im_start|>`.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::System => "system",
+            Self::User => "user",
+            Self::Assistant => "assistant",
+        }
+    }
+}
+
+/// One message of a conversation row, as in the Hugging Face chat format.
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
+pub struct ChatMessage {
+    /// Who says it.
+    pub role: ChatRole,
+    /// What is said.
+    pub content: String,
+}
+
+/// One row of a chat dataset: a single exchange as `finetune` reads it, or a
+/// conversation of several turns.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ChatRow {
+    /// `{"prompt": ..., "response": ..., "system": ...}`.
+    Exchange(SftRecord),
+    /// `{"messages": [{"role": ..., "content": ...}, ...]}`: an optional
+    /// system message, then user and assistant messages in turn, the last
+    /// from the assistant.
+    Conversation(Vec<ChatMessage>),
+}
+
+/// The shape of a row, in the messages of a refused one.
+const CHAT_ROW_SHAPE: &str =
+    "{\"prompt\": ..., \"response\": ...} or {\"messages\": [{\"role\": ..., \"content\": ...}]}";
+
+#[derive(Deserialize)]
+struct RawChatRow {
+    prompt: Option<String>,
+    response: Option<String>,
+    system: Option<String>,
+    messages: Option<Vec<ChatMessage>>,
+}
+
+impl ChatRow {
+    /// The row in one line of JSON.
+    ///
+    /// # Errors
+    ///
+    /// If the line is not a row: the message names the shape expected and,
+    /// for a missing key, the key.
+    pub fn parse(line: &str) -> Result<Self, String> {
+        let raw = serde_json::from_str::<RawChatRow>(line)
+            .map_err(|e| format!("expected {CHAT_ROW_SHAPE}: {e}"))?;
+        Self::from_raw(raw)
+    }
+
+    fn from_raw(raw: RawChatRow) -> Result<Self, String> {
+        if let Some(messages) = raw.messages {
+            if raw.prompt.is_some() || raw.response.is_some() || raw.system.is_some() {
+                return Err(format!(
+                    "expected {CHAT_ROW_SHAPE}, not both: a row with \"messages\" takes no \"prompt\", \"response\" or \"system\""
+                ));
+            }
+            check_conversation(&messages)?;
+            return Ok(Self::Conversation(messages));
+        }
+        let missing = |key: &str| format!("expected {CHAT_ROW_SHAPE}: missing field `{key}`");
+        Ok(Self::Exchange(SftRecord {
+            prompt: raw.prompt.ok_or_else(|| missing("prompt"))?,
+            response: raw.response.ok_or_else(|| missing("response"))?,
+            system: raw.system,
+        }))
+    }
+
+    /// The role word and the text of each turn in order, the system turn first.
+    pub fn turns(&self) -> Vec<(&'static str, &str)> {
+        match self {
+            Self::Exchange(record) => {
+                let system = record
+                    .system
+                    .as_deref()
+                    .map(|s| (ChatRole::System.name(), s));
+                let turns = [
+                    (ChatRole::User.name(), record.prompt.as_str()),
+                    (ChatRole::Assistant.name(), record.response.as_str()),
+                ];
+                system.into_iter().chain(turns).collect()
+            }
+            Self::Conversation(messages) => messages
+                .iter()
+                .map(|m| (m.role.name(), m.content.as_str()))
+                .collect(),
+        }
+    }
+}
+
+/// Checks that `messages` are an optional system message, then user and
+/// assistant messages in turn, ending with an assistant message.
+fn check_conversation(messages: &[ChatMessage]) -> Result<(), String> {
+    let first_turn = usize::from(messages.first().is_some_and(|m| m.role == ChatRole::System));
+    let mut expected = ChatRole::User;
+    for (index, message) in messages.iter().enumerate().skip(first_turn) {
+        if message.role != expected {
+            return Err(format!(
+                "\"messages\" must be an optional system message, then user and assistant in turn; message {} is {}, not {}",
+                index + 1,
+                message.role.name(),
+                expected.name()
+            ));
+        }
+        expected = if expected == ChatRole::User {
+            ChatRole::Assistant
+        } else {
+            ChatRole::User
+        };
+    }
+    if messages.len() <= first_turn || expected != ChatRole::User {
+        return Err("\"messages\" must end with an assistant message".to_string());
+    }
+    Ok(())
+}
+
+/// The UTF-8 byte order mark that editors on Windows write at the start of a
+/// file.
+pub const BYTE_ORDER_MARK: [u8; 3] = [0xEF, 0xBB, 0xBF];
+
+/// Skips one byte order mark at the start of `reader`, if there is one.
+///
+/// # Errors
+///
+/// If the reader fails.
+pub fn skip_byte_order_mark(reader: &mut impl BufRead) -> std::io::Result<()> {
+    if reader.fill_buf()?.starts_with(&BYTE_ORDER_MARK) {
+        reader.consume(BYTE_ORDER_MARK.len());
+    }
+    Ok(())
+}
+
+/// Why a data file could not be read.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DataFileError {
+    /// The file could not be opened or read.
+    Read {
+        /// The kind of the I/O error: a missing file or any other failure.
+        kind: std::io::ErrorKind,
+        /// What failed, without the file name.
+        message: String,
+    },
+    /// The content is not usable: not UTF-8, not valid JSON, or a bad row.
+    Invalid(String),
+}
+
+impl DataFileError {
+    /// The read failure that `error` reports.
+    pub fn from_io(error: &std::io::Error) -> Self {
+        Self::Read {
+            kind: error.kind(),
+            message: error.to_string(),
+        }
+    }
+
+    /// The failure of a JSON parser with `message`: a read failure if the
+    /// parser lost its reader, else invalid content.
+    pub fn from_json(error: &serde_json::Error, message: String) -> Self {
+        if error.classify() == serde_json::error::Category::Io {
+            Self::Read {
+                kind: error.io_error_kind().unwrap_or(std::io::ErrorKind::Other),
+                message,
+            }
+        } else {
+            Self::Invalid(message)
+        }
+    }
+}
+
+impl std::fmt::Display for DataFileError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Read { message, .. } | Self::Invalid(message) => f.write_str(message),
+        }
+    }
+}
+
+impl std::error::Error for DataFileError {}
+
+/// Calls `visit` with each row of the chat dataset at `path`, in order, and returns how many there
+/// were.
+///
+/// # Errors
+///
+/// [`DataFileError::Read`] if the file cannot be opened or read, else
+/// [`DataFileError::Invalid`] if it holds a bad row (a line that is not UTF-8
+/// included) or `visit` fails. The message names the line (JSONL) or the
+/// position (array) of the row; the caller adds the file name.
+// With `json_array` the file is one JSON array of rows; otherwise it has one row per line (blank
+// lines are skipped) and is read a line at a time, so a large file is never held whole.
+pub fn for_each_chat_row(
+    path: &Path,
+    json_array: bool,
+    mut visit: impl FnMut(ChatRow) -> Result<(), String>,
+) -> Result<usize, DataFileError> {
+    let file = fs::File::open(path).map_err(|e| DataFileError::from_io(&e))?;
+    let mut reader = BufReader::new(file);
+    skip_byte_order_mark(&mut reader).map_err(|e| DataFileError::from_io(&e))?;
+    let mut count = 0;
+    if json_array {
+        let rows = serde_json::from_reader::<_, Vec<RawChatRow>>(reader).map_err(|e| {
+            DataFileError::from_json(
+                &e,
+                format!("expected a JSON array of {CHAT_ROW_SHAPE} objects: {e}"),
+            )
+        })?;
+        for (index, raw) in rows.into_iter().enumerate() {
+            let row = ChatRow::from_raw(raw)
+                .map_err(|e| DataFileError::Invalid(format!("row {}: {e}", index + 1)))?;
+            visit(row).map_err(|e| DataFileError::Invalid(format!("row {}: {e}", index + 1)))?;
+            count += 1;
+        }
+        return Ok(count);
+    }
+    let mut line = String::new();
+    let mut line_no = 0;
+    loop {
+        line.clear();
+        let read = reader.read_line(&mut line).map_err(|e| {
+            let message = format!("line {}: cannot read it: {e}", line_no + 1);
+            // `read_line` reports a line that is not UTF-8 as invalid data.
+            if e.kind() == std::io::ErrorKind::InvalidData {
+                DataFileError::Invalid(message)
+            } else {
+                DataFileError::Read {
+                    kind: e.kind(),
+                    message,
+                }
+            }
+        })?;
+        if read == 0 {
+            return Ok(count);
+        }
+        line_no += 1;
+        if line.trim().is_empty() {
+            continue;
+        }
+        let row = ChatRow::parse(&line)
+            .map_err(|e| DataFileError::Invalid(format!("line {line_no}: {e}")))?;
+        visit(row).map_err(|e| DataFileError::Invalid(format!("line {line_no}: {e}")))?;
+        count += 1;
+    }
+}
+
+/// Where the loss falls on a packed chat stream.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum ChatLoss {
+    /// The assistant text and the closing token of each assistant turn, as
+    /// `finetune` does for a response.
+    Response,
+    /// Every token of every row.
+    All,
+}
+
+/// Appends the tokens of `row` to `tokens` and one mask byte per token to `mask`: 1 on a token the
+/// loss predicts, else 0.
+///
+/// # Errors
+///
+/// If the tokenizer fails on the row, or does not turn `<|im_end|>` into its
+/// end-of-turn id.
+// [`TextDataset::from_packed_tokens_masked`] cuts such a stream into windows.
+//
+// An exchange is rendered with [`render_sft_row`]. A conversation is rendered turn by turn as
+// `ferrotensor chat` renders a running conversation: `<|im_start|>role\ntext<|im_end|>\n` for each
+// message.
+pub fn append_chat_row(
+    tokenizer: &Tokenizer,
+    row: &ChatRow,
+    loss: ChatLoss,
+    tokens: &mut Vec<u32>,
+    mask: &mut Vec<u8>,
+) -> Result<(), String> {
+    let on_all = u8::from(loss == ChatLoss::All);
+    match row {
+        ChatRow::Exchange(record) => {
+            let (prompt, response) = render_sft_row(
+                tokenizer,
+                &record.prompt,
+                &record.response,
+                record.system.as_deref(),
+            )?;
+            mask.resize(mask.len() + prompt.len(), on_all);
+            mask.resize(mask.len() + response.len(), 1);
+            tokens.extend(prompt);
+            tokens.extend(response);
+        }
+        ChatRow::Conversation(messages) => {
+            for message in messages {
+                let supervised = on_all == 1 || message.role == ChatRole::Assistant;
+                let role = message.role.name();
+                let header = tokenizer.encode_continuation(&format!("<|im_start|>{role}\n"))?;
+                let turn = tokenizer
+                    .encode_continuation(&format!("<|im_start|>{role}\n{}", message.content))?;
+                // The header is encoded alone to find where the text starts;
+                // the turn is encoded whole, as `chat` encodes it.
+                let header_len = header.iter().zip(&turn).take_while(|(a, b)| a == b).count();
+                let close = tokenizer.encode_continuation("<|im_end|>\n")?;
+                if close.first() != Some(&tokenizer.eos_token_id) || close.len() != 2 {
+                    return Err(
+                        "the tokenizer does not turn <|im_end|> and a line break into two ids"
+                            .to_string(),
+                    );
+                }
+                mask.resize(mask.len() + header_len, on_all);
+                mask.resize(mask.len() + turn.len() - header_len, u8::from(supervised));
+                mask.push(u8::from(supervised));
+                mask.push(on_all);
+                tokens.extend(turn);
+                tokens.extend(close);
+            }
+        }
+    }
+    Ok(())
 }
 
 /// The tokenized half of [`build_sft_example`]: `prompt_tokens` followed by
@@ -493,21 +1123,40 @@ impl Default for TextDataset {
 
 impl Dataset for TextDataset {
     fn len(&self) -> usize {
-        self.samples.len()
+        match &self.samples {
+            Samples::Owned(examples) => examples.len(),
+            Samples::Packed(packed) => packed.count,
+        }
     }
 
     fn get(&self, idx: usize) -> (Vec<u32>, Vec<u32>) {
-        let sample = &self.samples[idx];
-        (sample.input_ids.clone(), sample.target_ids.clone())
+        match &self.samples {
+            Samples::Owned(examples) => {
+                let sample = &examples[idx];
+                (sample.input_ids.clone(), sample.target_ids.clone())
+            }
+            Samples::Packed(packed) => {
+                let window = packed.tokens_of(idx);
+                (window[..packed.window - 1].to_vec(), window[1..].to_vec())
+            }
+        }
     }
 
     fn get_loss_mask(&self, idx: usize) -> Option<Vec<u8>> {
-        Some(self.samples[idx].loss_mask.clone())
+        match &self.samples {
+            Samples::Owned(examples) => Some(examples[idx].loss_mask.clone()),
+            Samples::Packed(packed) => Some(packed.loss_mask(idx)),
+        }
     }
 
     fn sequence_len(&self, idx: usize) -> usize {
-        let sample = &self.samples[idx];
-        sample.input_ids.len().max(sample.target_ids.len())
+        match &self.samples {
+            Samples::Owned(examples) => {
+                let sample = &examples[idx];
+                sample.input_ids.len().max(sample.target_ids.len())
+            }
+            Samples::Packed(packed) => packed.window - 1,
+        }
     }
 }
 
@@ -753,6 +1402,30 @@ impl SimpleRng {
         // LCG constants from Numerical Recipes
         self.state = self.state.wrapping_mul(6364136223846793005).wrapping_add(1);
         self.state
+    }
+}
+
+/// Reads little-endian `u32` tokens from `reader` until it ends into a buffer of `capacity` tokens
+/// (the expected count: it only sizes the allocation).
+// Bytes after the last whole token are ignored. A read that stops inside a token is continued, so
+// the result does not depend on how the reader splits its output.
+fn read_tokens(mut reader: impl Read, capacity: usize) -> Result<Vec<u32>, std::io::Error> {
+    let mut tokens: Vec<u32> = Vec::with_capacity(capacity);
+    // A multiple of four, so a full chunk never splits a token.
+    let mut chunk = vec![0u8; 1 << 20];
+    let mut carry = 0usize;
+    loop {
+        let read = reader.read(&mut chunk[carry..])?;
+        if read == 0 {
+            return Ok(tokens);
+        }
+        let filled = carry + read;
+        let whole = filled - filled % 4;
+        for bytes in chunk[..whole].as_chunks::<4>().0 {
+            tokens.push(u32::from_le_bytes(*bytes));
+        }
+        chunk.copy_within(whole..filled, 0);
+        carry = filled - whole;
     }
 }
 
@@ -1138,5 +1811,784 @@ mod tests {
             pack_windows(vec![tokens], 4).len()
         );
         assert_eq!(dataset.examples().len(), 3);
+    }
+
+    /// A packed token file in a fresh temp directory, with `extra` bytes
+    /// after the tokens.
+    fn write_token_bin(tag: &str, tokens: &[u32], extra: &[u8]) -> std::path::PathBuf {
+        let dir =
+            std::env::temp_dir().join(format!("ferrotensor_data_{}_{tag}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("tokens.bin");
+        let mut bytes: Vec<u8> = tokens.iter().flat_map(|t| t.to_le_bytes()).collect();
+        bytes.extend_from_slice(extra);
+        fs::write(&path, bytes).unwrap();
+        path
+    }
+
+    /// Window `w` of tokens 100..130 cut at length 4 (stride 3): the inputs
+    /// and targets worked out by hand from the token values.
+    fn pinned_window(w: u32) -> (Vec<u32>, Vec<u32>) {
+        let first = 100 + 3 * w;
+        (
+            vec![first, first + 1, first + 2],
+            vec![first + 1, first + 2, first + 3],
+        )
+    }
+
+    /// 30 tokens (100..130) and two stray bytes, windows of 4 tokens: nine windows that overlap by
+    /// one token, the last three tokens and the stray bytes unused.
+    // Pinned from the code before the data set held its tokens once.
+    #[test]
+    fn token_bin_windows_are_pinned() {
+        let tokens: Vec<u32> = (100..130).collect();
+        let path = write_token_bin("pinned", &tokens, &[0xAA, 0xBB]);
+        let dataset = TextDataset::from_token_bin(&path, 4).unwrap();
+        assert_eq!(dataset.len(), 9);
+        let expected_inputs = [
+            [100, 101, 102],
+            [103, 104, 105],
+            [106, 107, 108],
+            [109, 110, 111],
+            [112, 113, 114],
+            [115, 116, 117],
+            [118, 119, 120],
+            [121, 122, 123],
+            [124, 125, 126],
+        ];
+        for (w, inputs) in expected_inputs.iter().enumerate() {
+            let (inp, tgt) = dataset.get(w);
+            assert_eq!(inp, inputs.to_vec(), "inputs of window {w}");
+            assert_eq!(
+                tgt,
+                inputs.iter().map(|t| t + 1).collect::<Vec<_>>(),
+                "targets of window {w}"
+            );
+            assert_eq!(dataset.get_loss_mask(w).unwrap(), vec![1, 1, 1]);
+            assert_eq!(dataset.sequence_len(w), 3);
+        }
+    }
+
+    #[test]
+    fn packed_windows_at_the_edges_are_pinned() {
+        // Exactly one window.
+        let one = TextDataset::from_packed_tokens(vec![5, 6, 7, 8], 4);
+        assert_eq!(one.len(), 1);
+        assert_eq!(one.get(0), (vec![5, 6, 7], vec![6, 7, 8]));
+        // Seven tokens: windows at 0 and 3, which share token 8.
+        let two = TextDataset::from_packed_tokens(vec![1, 2, 3, 4, 5, 6, 7], 4);
+        assert_eq!(two.len(), 2);
+        assert_eq!(two.get(1), (vec![4, 5, 6], vec![5, 6, 7]));
+        // Two tokens at length 2: stride 1, one input and one target each.
+        let pairs = TextDataset::from_packed_tokens(vec![9, 8, 7], 2);
+        assert_eq!(pairs.len(), 2);
+        assert_eq!(pairs.get(0), (vec![9], vec![8]));
+        assert_eq!(pairs.get(1), (vec![8], vec![7]));
+        // Too short, or a window under two tokens: nothing.
+        assert!(TextDataset::from_packed_tokens(vec![1, 2, 3], 4).is_empty());
+        assert!(TextDataset::from_packed_tokens(vec![1, 2, 3], 1).is_empty());
+        assert!(TextDataset::from_packed_tokens(Vec::new(), 4).is_empty());
+        // A token file with fewer than four bytes holds no token.
+        let path = write_token_bin("short", &[], &[1, 2, 3]);
+        assert!(TextDataset::from_token_bin(&path, 2).unwrap().is_empty());
+    }
+
+    /// The shuffle of the seeded loader over those nine windows, computed with a separate
+    /// implementation of the generator and the Fisher-Yates swap: epoch 0 and epoch 1 of seed 7.
+    // A resumed run starts its loader at the saved epoch and skips whole micro-batches, so it sees
+    // these orders.
+    #[test]
+    fn seeded_loader_order_over_the_windows_is_pinned() {
+        let tokens: Vec<u32> = (100..130).collect();
+        let path = write_token_bin("order", &tokens, &[]);
+        for (epoch, order) in [
+            (0u64, [4u32, 8, 3, 7, 0, 1, 2, 6, 5]),
+            (1, [3, 4, 1, 5, 0, 7, 6, 8, 2]),
+        ] {
+            let dataset = TextDataset::from_token_bin(&path, 4).unwrap();
+            let mut loader = DataLoader::new_with_pad_token(dataset, 2, true, 0).with_seed(7);
+            loader.set_epoch(epoch);
+            loader.reset();
+            let batches: Vec<Batch> = loader.by_ref().collect();
+            let sizes: Vec<usize> = batches.iter().map(|b| b.batch_size).collect();
+            assert_eq!(sizes, vec![2, 2, 2, 2, 1], "epoch {epoch}");
+            let seen_inputs: Vec<Vec<u32>> = batches
+                .iter()
+                .flat_map(|b| b.input_ids.iter().cloned())
+                .collect();
+            let seen_targets: Vec<Vec<u32>> = batches
+                .iter()
+                .flat_map(|b| b.target_ids.iter().cloned())
+                .collect();
+            let want: Vec<(Vec<u32>, Vec<u32>)> = order.iter().map(|&w| pinned_window(w)).collect();
+            assert_eq!(
+                seen_inputs,
+                want.iter().map(|w| w.0.clone()).collect::<Vec<_>>(),
+                "inputs of epoch {epoch}"
+            );
+            assert_eq!(
+                seen_targets,
+                want.iter().map(|w| w.1.clone()).collect::<Vec<_>>(),
+                "targets of epoch {epoch}"
+            );
+            for batch in &batches {
+                assert!(batch.loss_masks.iter().all(|m| m == &vec![1, 1, 1]));
+                assert!(batch.attention_mask.iter().all(|m| m == &vec![1, 1, 1]));
+            }
+        }
+    }
+
+    /// Without shuffling the loader walks the windows in file order.
+    #[test]
+    fn unshuffled_loader_walks_the_windows_in_file_order() {
+        let tokens: Vec<u32> = (100..130).collect();
+        let dataset = TextDataset::from_packed_tokens(tokens, 4);
+        let mut loader = DataLoader::new_with_pad_token(dataset, 4, false, 0);
+        let first = loader.next().unwrap();
+        assert_eq!(first.input_ids[3], vec![109, 110, 111]);
+        let second = loader.next().unwrap();
+        assert_eq!(second.batch_size, 4);
+        assert_eq!(second.target_ids[3], vec![122, 123, 124]);
+        let third = loader.next().unwrap();
+        assert_eq!(third.batch_size, 1);
+        assert_eq!(third.input_ids[0], vec![124, 125, 126]);
+        assert!(loader.next().is_none());
+    }
+
+    /// The memory held for a token stream is the stream itself: about four bytes per token.
+    // Counted from the sizes of the structures, not timed.
+    #[test]
+    fn packed_windows_hold_about_four_bytes_per_token() {
+        let count = 102_000usize;
+        let tokens: Vec<u32> = (0..count as u32).collect();
+        let dataset = TextDataset::from_packed_tokens(tokens, 256);
+        assert_eq!(dataset.len(), 399);
+        let held = dataset.held_bytes();
+        assert!(
+            held <= count * 4 + 256,
+            "{held} bytes for {count} tokens is {:.2} per token",
+            held as f64 / count as f64
+        );
+        assert!(held >= count * 4, "{held} bytes cannot hold the tokens");
+    }
+
+    /// A reader that returns at most three bytes per call.
+    struct Trickle<'a>(&'a [u8]);
+
+    impl Read for Trickle<'_> {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            let n = self.0.len().min(3).min(buf.len());
+            buf[..n].copy_from_slice(&self.0[..n]);
+            self.0 = &self.0[n..];
+            Ok(n)
+        }
+    }
+
+    #[test]
+    fn tokens_read_the_same_however_the_reader_splits_them() {
+        let tokens: Vec<u32> = vec![0, 1, 0x0102_0304, u32::MAX, 7, 0xDEAD_BEEF];
+        let mut bytes: Vec<u8> = tokens.iter().flat_map(|t| t.to_le_bytes()).collect();
+        assert_eq!(read_tokens(&bytes[..], 0).unwrap(), tokens);
+        assert_eq!(read_tokens(Trickle(&bytes), 6).unwrap(), tokens);
+        bytes.extend_from_slice(&[9, 9]);
+        assert_eq!(read_tokens(Trickle(&bytes), 6).unwrap(), tokens);
+        // More than one chunk of the reader's buffer.
+        let many: Vec<u32> = (0..300_000u32)
+            .map(|i| i.wrapping_mul(2_654_435_761))
+            .collect();
+        let bytes: Vec<u8> = many.iter().flat_map(|t| t.to_le_bytes()).collect();
+        assert_eq!(read_tokens(Trickle(&bytes), many.len()).unwrap(), many);
+        assert_eq!(read_tokens(&bytes[..], many.len()).unwrap(), many);
+    }
+
+    #[test]
+    fn a_clone_shares_the_tokens_and_a_selection_copies_only_what_it_keeps() {
+        let dataset = TextDataset::from_packed_tokens((100..130).collect(), 4);
+        let copy = dataset.clone();
+        let shared = matches!(
+            (&dataset.samples, &copy.samples),
+            (Samples::Packed(a), Samples::Packed(b)) if Arc::ptr_eq(&a.tokens, &b.tokens)
+        );
+        assert!(shared, "a clone must share the token stream");
+        assert_eq!(copy.get(8), pinned_window(8));
+        // Every other window, as a data-parallel shard takes them.
+        let shard = dataset.select(&[1, 3, 5]);
+        assert_eq!(shard.len(), 3);
+        assert_eq!(shard.get(0), pinned_window(1));
+        assert_eq!(shard.get(2), pinned_window(5));
+        assert_eq!(shard.get_loss_mask(1).unwrap(), vec![1, 1, 1]);
+    }
+
+    #[test]
+    fn truncating_and_counting_a_packed_dataset_match_the_examples() {
+        let dataset = TextDataset::from_packed_tokens((100..130).collect(), 4);
+        assert_eq!(dataset.supervised_tokens(), 27);
+        assert_eq!(dataset.input_lengths(), vec![3; 9]);
+        let first_four = dataset.clone().truncated(4);
+        assert_eq!(first_four.len(), 4);
+        assert_eq!(first_four.supervised_tokens(), 12);
+        assert_eq!(first_four.examples().len(), 4);
+        assert_eq!(first_four.example(3).input_ids, vec![109, 110, 111]);
+        assert_eq!(first_four.example(3).target_ids, vec![110, 111, 112]);
+        assert_eq!(dataset.truncated(50).len(), 9);
+    }
+
+    #[test]
+    fn adding_an_example_to_a_packed_dataset_keeps_its_windows() {
+        let mut dataset = TextDataset::from_packed_tokens(vec![1, 2, 3, 4, 5, 6, 7], 4);
+        dataset.add_sample(vec![8, 9], vec![9, 10]);
+        assert_eq!(dataset.len(), 3);
+        assert_eq!(dataset.get(0), (vec![1, 2, 3], vec![2, 3, 4]));
+        assert_eq!(dataset.get(1), (vec![4, 5, 6], vec![5, 6, 7]));
+        assert_eq!(dataset.get(2), (vec![8, 9], vec![9, 10]));
+        assert_eq!(dataset.get_loss_mask(0).unwrap(), vec![1, 1, 1]);
+    }
+
+    /// A byte-level tokenizer with the ChatML tokens: byte `b` is id `b + 3`,
+    /// `<|im_start|>` is 259 and `<|im_end|>` is 260.
+    fn chatml_byte_tokenizer() -> Tokenizer {
+        let json = ferrotensor_loader::tokenizer::with_chatml_tokens(
+            ferrotensor_loader::tokenizer::byte_level_tokenizer_json(),
+        )
+        .expect("add the ChatML tokens");
+        Tokenizer::from_json_text(Path::new("test"), &json.to_string(), None).expect("load")
+    }
+
+    fn byte_ids(text: &str) -> Vec<u32> {
+        text.bytes().map(|b| u32::from(b) + 3).collect()
+    }
+
+    fn record(prompt: &str, response: &str, system: Option<&str>) -> SftRecord {
+        SftRecord {
+            prompt: prompt.to_string(),
+            response: response.to_string(),
+            system: system.map(str::to_string),
+        }
+    }
+
+    fn exchange(prompt: &str, response: &str) -> ChatRow {
+        ChatRow::Exchange(record(prompt, response, None))
+    }
+
+    fn conversation(messages: &[(ChatRole, &str)]) -> ChatRow {
+        ChatRow::Conversation(
+            messages
+                .iter()
+                .map(|&(role, content)| ChatMessage {
+                    role,
+                    content: content.to_string(),
+                })
+                .collect(),
+        )
+    }
+
+    fn pack(tok: &Tokenizer, rows: &[ChatRow], loss: ChatLoss) -> (Vec<u32>, Vec<u8>) {
+        let (mut tokens, mut mask) = (Vec::new(), Vec::new());
+        for row in rows {
+            append_chat_row(tok, row, loss, &mut tokens, &mut mask).expect("render");
+        }
+        (tokens, mask)
+    }
+
+    fn temp_file(tag: &str, content: &str) -> std::path::PathBuf {
+        let dir =
+            std::env::temp_dir().join(format!("ferrotensor-rows-{tag}-{}", std::process::id()));
+        fs::create_dir_all(&dir).expect("dir");
+        let path = dir.join("rows.data");
+        fs::write(&path, content).expect("write");
+        path
+    }
+
+    #[test]
+    fn a_rendered_row_is_the_sequence_finetune_trains_on() {
+        let tok = chatml_byte_tokenizer();
+        for (system, header) in [
+            (None, vec![]),
+            (
+                Some("Be brief."),
+                [
+                    &[259][..],
+                    &byte_ids("system\nBe brief."),
+                    &[260],
+                    &byte_ids("\n"),
+                ]
+                .concat(),
+            ),
+        ] {
+            let (prompt, response) = render_sft_row(&tok, "hi", "yo", system).expect("render");
+            // By hand: <|im_start|> user\nhi <|im_end|> \n <|im_start|> assistant\n
+            let expected_prompt = [
+                &header[..],
+                &[259],
+                &byte_ids("user\nhi"),
+                &[260],
+                &byte_ids("\n"),
+                &[259],
+                &byte_ids("assistant\n"),
+            ]
+            .concat();
+            assert_eq!(prompt, expected_prompt, "system {system:?}");
+            assert_eq!(response, [&byte_ids("yo")[..], &[260]].concat());
+            let example = build_sft_example(&tok, "hi", "yo", system, true, usize::MAX)
+                .expect("build")
+                .expect("an example");
+            let full = [prompt, response].concat();
+            assert_eq!(example.input_ids, full[..full.len() - 1]);
+            assert_eq!(example.target_ids, full[1..]);
+        }
+    }
+
+    #[test]
+    fn the_chat_stream_masks_the_response_and_the_closing_token() {
+        let tok = chatml_byte_tokenizer();
+        let rows = [exchange("hi", "yo"), exchange("a", "b")];
+        let (tokens, mask) = pack(&tok, &rows, ChatLoss::Response);
+        // Row 1: 1 + 7 + 1 + 1 + 1 + 10 = 21 prompt tokens, then "yo" and
+        // the closing token. Row 2: 1 + 6 + 1 + 1 + 1 + 10 = 20, then "b"
+        // and the closing token. The second row follows at once.
+        assert_eq!(tokens.len(), 24 + 22);
+        assert_eq!(&tokens[21..25], &[124, 114, 260, 259]);
+        assert_eq!(&tokens[44..], &[101, 260]);
+        let expected: Vec<u8> = [vec![0; 21], vec![1; 3], vec![0; 20], vec![1; 2]].concat();
+        assert_eq!(mask, expected);
+        let (same_tokens, all) = pack(&tok, &rows, ChatLoss::All);
+        assert_eq!(same_tokens, tokens);
+        assert_eq!(all, vec![1u8; 46]);
+    }
+
+    #[test]
+    fn masked_windows_carry_the_mask_of_their_targets() {
+        // Nine tokens, windows of 4 start at 0 and 3 (the next would end at 10).
+        // The mask marks tokens 3, 4 and 5 as targets: window 0 predicts tokens
+        // 1..=3 (mask 0, 0, 1), window 1 predicts tokens 4..=6 (mask 1, 1, 0).
+        let tokens: Vec<u32> = (10..19).collect();
+        let mask = vec![0, 0, 0, 1, 1, 1, 0, 0, 0];
+        let ds = TextDataset::from_packed_tokens_masked(tokens, mask, 4).expect("windows");
+        assert_eq!(ds.len(), 2);
+        assert_eq!(ds.get(0), (vec![10, 11, 12], vec![11, 12, 13]));
+        assert_eq!(ds.get_loss_mask(0), Some(vec![0, 0, 1]));
+        assert_eq!(ds.get(1), (vec![13, 14, 15], vec![14, 15, 16]));
+        assert_eq!(ds.get_loss_mask(1), Some(vec![1, 1, 0]));
+        // A window with no supervised target is left out.
+        let silent = TextDataset::from_packed_tokens_masked((10..19).collect(), vec![0; 9], 4)
+            .expect("windows");
+        assert!(silent.is_empty());
+        // An all-ones mask gives the windows of `from_packed_tokens`.
+        let plain = TextDataset::from_packed_tokens((10..19).collect(), 4);
+        let ones = TextDataset::from_packed_tokens_masked((10..19).collect(), vec![1; 9], 4)
+            .expect("windows");
+        assert_eq!(ones.len(), plain.len());
+        for i in 0..plain.len() {
+            assert_eq!(ones.get(i), plain.get(i));
+            assert_eq!(ones.get_loss_mask(i), plain.get_loss_mask(i));
+        }
+        let error = TextDataset::from_packed_tokens_masked(vec![1, 2, 3], vec![1, 1], 2)
+            .map(|_| ())
+            .expect_err("lengths differ");
+        assert!(error.contains("3 tokens but 2 mask bytes"), "{error}");
+    }
+
+    /// Masked windows keep the tokens (4 bytes each) and the mask (1 byte
+    /// each) once, plus 8 bytes per kept window, and a clone shares both.
+    #[test]
+    fn masked_windows_hold_five_bytes_per_token_and_share_the_stream() {
+        let count = 102_000usize;
+        let tokens: Vec<u32> = (0..count as u32).collect();
+        // The loss is on the odd tokens only, so every window keeps a target.
+        let mask: Vec<u8> = (0..count).map(|i| (i % 2) as u8).collect();
+        let dataset = TextDataset::from_packed_tokens_masked(tokens, mask, 256).expect("windows");
+        assert_eq!(dataset.len(), 399);
+        let starts = match &dataset.samples {
+            Samples::Packed(packed) => packed.starts.clone(),
+            Samples::Owned(_) => None,
+        }
+        .expect("masked windows must be one packed stream with window starts");
+        assert_eq!(starts.len(), 399);
+        assert_eq!(starts[1], 255);
+        let held = dataset.held_bytes();
+        assert_eq!(
+            held,
+            std::mem::size_of::<TextDataset>() + count * 4 + count + starts.capacity() * 8
+        );
+        // Window 1 starts at token 255: its first target is token 256 (mask 0).
+        let (input, target) = dataset.get(1);
+        assert_eq!((input[0], target[0]), (255, 256));
+        assert_eq!(dataset.get_loss_mask(1).expect("mask")[..3], [0, 1, 0]);
+        // 200 even-numbered windows hold 128 odd targets, 199 odd ones hold 127.
+        assert_eq!(dataset.supervised_tokens(), 200 * 128 + 199 * 127);
+        let copy = dataset.clone();
+        let shared = match (&dataset.samples, &copy.samples) {
+            (Samples::Packed(a), Samples::Packed(b)) => match (&a.mask, &b.mask) {
+                (Some(ma), Some(mb)) => Arc::ptr_eq(&a.tokens, &b.tokens) && Arc::ptr_eq(ma, mb),
+                _ => false,
+            },
+            _ => false,
+        };
+        assert!(shared, "a clone must share the token vector and the mask");
+    }
+
+    #[test]
+    fn a_conversation_is_rendered_as_chat_renders_it_and_masks_the_assistant_turns() {
+        let tok = chatml_byte_tokenizer();
+        let row = conversation(&[
+            (ChatRole::User, "hi"),
+            (ChatRole::Assistant, "yo"),
+            (ChatRole::User, "a"),
+            (ChatRole::Assistant, "b"),
+        ]);
+        let (tokens, mask) = pack(&tok, std::slice::from_ref(&row), ChatLoss::Response);
+        // By hand, in tokens (a marker is 1, a byte is 1, "user\n" is 5,
+        // "assistant\n" is 10, each closing marker and line break is 1 + 1):
+        //   user "hi":      1 + 5 + 2 + 2 = 10, none supervised
+        //   assistant "yo": 1 + 10 + 2 + 2 = 15, "yo" and the closing marker supervised
+        //   user "a":       1 + 5 + 1 + 2 = 9
+        //   assistant "b":  1 + 10 + 1 + 2 = 14, "b" and the closing marker supervised
+        assert_eq!(tokens.len(), 10 + 15 + 9 + 14);
+        let expected: Vec<u8> = [
+            vec![0; 10],
+            vec![0; 11],
+            vec![1; 3],
+            vec![0; 1],
+            vec![0; 9],
+            vec![0; 11],
+            vec![1; 2],
+            vec![0; 1],
+        ]
+        .concat();
+        assert_eq!(mask, expected);
+        // The assistant turn "yo" and its closing marker are ids 124, 114, 260.
+        assert_eq!(&tokens[21..25], &[124, 114, 260, byte_ids("\n")[0]]);
+        // Chat prompts the fourth message with the first three and the header
+        // of an assistant turn: those are the tokens before "b" and its closing token.
+        let prompt = tok
+            .encode_conversation(None, &["hi", "yo", "a"])
+            .expect("chat prompt");
+        assert_eq!(prompt.len(), 45);
+        assert_eq!(&tokens[..45], &prompt[..]);
+        assert_eq!(&tokens[45..], &[byte_ids("b")[0], 260, byte_ids("\n")[0]]);
+        // With the loss on all tokens the stream is the same and every mask byte is 1.
+        let (same, all) = pack(&tok, &[row], ChatLoss::All);
+        assert_eq!(same, tokens);
+        assert_eq!(all, vec![1u8; 48]);
+    }
+
+    #[test]
+    fn a_system_message_opens_a_conversation_and_is_not_supervised() {
+        let tok = chatml_byte_tokenizer();
+        let row = conversation(&[
+            (ChatRole::System, "s"),
+            (ChatRole::User, "u"),
+            (ChatRole::Assistant, "a"),
+        ]);
+        let (tokens, mask) = pack(&tok, &[row], ChatLoss::Response);
+        // system "s": 1 + 7 + 1 + 1 + 1 = 11; user "u": 1 + 5 + 1 + 2 = 9;
+        // assistant "a": 1 + 10 + 1 + 2 = 14. The assistant turn of an
+        // exchange with the same system text renders to the same tokens.
+        assert_eq!(tokens.len(), 11 + 9 + 14);
+        let (prompt, response) =
+            render_sft_row(&tok, "u", "a", Some("s")).expect("render the exchange");
+        assert_eq!(
+            &tokens[..tokens.len() - 1],
+            &[prompt, response].concat()[..]
+        );
+        let expected: Vec<u8> = [vec![0; 11 + 9 + 11], vec![1; 2], vec![0; 1]].concat();
+        assert_eq!(mask, expected);
+    }
+
+    #[test]
+    fn rows_parse_from_jsonl_and_from_an_array() {
+        let jsonl = "{\"prompt\": \"p1\", \"response\": \"r1\"}\n\n\
+                     {\"prompt\": \"p2\", \"response\": \"r2\", \"system\": \"s\"}\n\
+                     {\"messages\": [{\"role\": \"user\", \"content\": \"u\"}, {\"role\": \"assistant\", \"content\": \"a\"}]}\n";
+        let mut rows = Vec::new();
+        let path = temp_file("jsonl", jsonl);
+        let count = for_each_chat_row(&path, false, |row| {
+            rows.push(row);
+            Ok(())
+        })
+        .expect("three rows");
+        assert_eq!(count, 3);
+        assert_eq!(
+            rows,
+            vec![
+                ChatRow::Exchange(record("p1", "r1", None)),
+                ChatRow::Exchange(record("p2", "r2", Some("s"))),
+                conversation(&[(ChatRole::User, "u"), (ChatRole::Assistant, "a")]),
+            ]
+        );
+        let array = "[{\"prompt\": \"p1\", \"response\": \"r1\"}, {\"messages\": [{\"role\": \"user\", \"content\": \"u\"}, {\"role\": \"assistant\", \"content\": \"a\"}]}]";
+        let mut from_array = Vec::new();
+        let path = temp_file("array", array);
+        for_each_chat_row(&path, true, |row| {
+            from_array.push(row);
+            Ok(())
+        })
+        .expect("two rows");
+        assert_eq!(from_array, vec![rows[0].clone(), rows[2].clone()]);
+    }
+
+    #[test]
+    fn a_line_that_is_not_utf8_is_refused_with_its_number() {
+        let mut bytes = b"{\"prompt\": \"p1\", \"response\": \"r1\"}\n".to_vec();
+        bytes.extend_from_slice(b"{\"prompt\": \"p\xff\xfe\", \"response\": \"r\"}\n");
+        let path = temp_file("utf8", "");
+        fs::write(&path, bytes).expect("write");
+        let mut seen = 0;
+        let error = for_each_chat_row(&path, false, |_| {
+            seen += 1;
+            Ok(())
+        })
+        .expect_err("line 2 is not UTF-8");
+        assert_eq!(seen, 1, "line 1 is read before the error");
+        assert_eq!(
+            error,
+            DataFileError::Invalid(
+                "line 2: cannot read it: stream did not contain valid UTF-8".to_string()
+            )
+        );
+    }
+
+    #[test]
+    fn a_missing_file_is_a_read_failure_and_bad_content_is_invalid() {
+        let path = temp_file("kinds", "");
+        let missing = path.with_file_name("absent.data");
+        for json in [false, true] {
+            let error = for_each_chat_row(&missing, json, |_| Ok(())).expect_err("no such file");
+            assert!(
+                matches!(&error, DataFileError::Read { kind, .. } if *kind == std::io::ErrorKind::NotFound),
+                "{error:?}"
+            );
+        }
+        let denied = std::io::Error::from(std::io::ErrorKind::PermissionDenied);
+        assert_eq!(
+            DataFileError::from_io(&denied),
+            DataFileError::Read {
+                kind: std::io::ErrorKind::PermissionDenied,
+                message: denied.to_string()
+            }
+        );
+        // A syntax error is the content's fault; an I/O error of the parser's
+        // reader is a read failure.
+        let syntax = serde_json::from_str::<Vec<u8>>("[1,").expect_err("cut off");
+        assert_eq!(
+            DataFileError::from_json(&syntax, "bad".to_string()),
+            DataFileError::Invalid("bad".to_string())
+        );
+        let io_error = std::io::Error::from(std::io::ErrorKind::TimedOut);
+        let failing = serde_json::from_reader::<_, Vec<u8>>(FailingReader(Some(io_error)))
+            .expect_err("the reader fails");
+        assert_eq!(
+            DataFileError::from_json(&failing, "gone".to_string()),
+            DataFileError::Read {
+                kind: std::io::ErrorKind::TimedOut,
+                message: "gone".to_string()
+            }
+        );
+    }
+
+    /// A reader that fails with its error on the first read.
+    struct FailingReader(Option<std::io::Error>);
+
+    impl Read for FailingReader {
+        fn read(&mut self, _: &mut [u8]) -> std::io::Result<usize> {
+            Err(self
+                .0
+                .take()
+                .unwrap_or_else(|| std::io::Error::from(std::io::ErrorKind::Other)))
+        }
+    }
+
+    #[test]
+    fn a_leading_byte_order_mark_is_skipped_in_both_row_formats() {
+        let row = "{\"prompt\": \"p\", \"response\": \"r\"}";
+        for (json, content) in [(false, format!("{row}\n")), (true, format!("[{row}]"))] {
+            let path = temp_file("bom", &format!("\u{feff}{content}"));
+            let mut rows = Vec::new();
+            let count = for_each_chat_row(&path, json, |r| {
+                rows.push(r);
+                Ok(())
+            })
+            .expect("a row after the mark");
+            assert_eq!(
+                (count, rows),
+                (1, vec![ChatRow::Exchange(record("p", "r", None))])
+            );
+        }
+    }
+
+    #[test]
+    fn bad_rows_are_refused_with_the_line_and_the_reason() {
+        let missing = "{\"prompt\": \"p1\", \"response\": \"r1\"}\n{\"prompt\": \"p2\"}\n";
+        let path = temp_file("missing", missing);
+        let error = for_each_chat_row(&path, false, |_| Ok(()))
+            .expect_err("line 2 has no response")
+            .to_string();
+        assert!(
+            error.starts_with("line 2: expected {\"prompt\": ..., \"response\": ...}"),
+            "{error}"
+        );
+        assert!(error.contains("missing field `response`"), "{error}");
+        let path = temp_file("notarray", "{\"prompt\": 1}");
+        let error = for_each_chat_row(&path, true, |_| Ok(()))
+            .expect_err("not an array")
+            .to_string();
+        assert!(error.starts_with("expected a JSON array of"), "{error}");
+        let both = ChatRow::parse("{\"prompt\": \"p\", \"messages\": []}").expect_err("both");
+        assert!(both.contains("takes no \"prompt\""), "{both}");
+        let user = "{\"role\": \"user\", \"content\": \"u\"}";
+        let twice = format!("{{\"messages\": [{user}, {user}]}}");
+        let error = ChatRow::parse(&twice).expect_err("two user messages");
+        assert!(
+            error.contains("message 2 is user, not assistant"),
+            "{error}"
+        );
+        let open = format!("{{\"messages\": [{user}]}}");
+        let error = ChatRow::parse(&open).expect_err("no reply");
+        assert!(
+            error.contains("must end with an assistant message"),
+            "{error}"
+        );
+        let error = ChatRow::parse("{\"messages\": []}").expect_err("empty");
+        assert!(
+            error.contains("must end with an assistant message"),
+            "{error}"
+        );
+        let tool = "{\"messages\": [{\"role\": \"tool\", \"content\": \"x\"}]}";
+        let error = ChatRow::parse(tool).expect_err("unknown role");
+        assert!(error.contains("unknown variant `tool`"), "{error}");
+    }
+
+    /// The fields of every example as plain tuples, to compare by value.
+    fn fields(examples: &[TrainingExample]) -> Vec<(Vec<u32>, Vec<u32>, Vec<u8>)> {
+        examples
+            .iter()
+            .map(|e| {
+                (
+                    e.input_ids.clone(),
+                    e.target_ids.clone(),
+                    e.loss_mask.clone(),
+                )
+            })
+            .collect()
+    }
+
+    /// `examples()` keeps the signature of the released crate, a slice, and
+    /// returns the windows that the data set built before it held its tokens
+    /// once: seven tokens cut at length 4 give the windows 10..14 and 13..17.
+    #[test]
+    fn examples_of_packed_data_are_the_windows_of_the_released_crate() {
+        let dataset = TextDataset::from_packed_tokens((10..17).collect(), 4);
+        let examples: &[TrainingExample] = dataset.examples();
+        assert_eq!(
+            fields(examples),
+            vec![
+                (vec![10, 11, 12], vec![11, 12, 13], vec![1, 1, 1]),
+                (vec![13, 14, 15], vec![14, 15, 16], vec![1, 1, 1]),
+            ]
+        );
+    }
+
+    /// The same for data that was never packed: one example per sequence,
+    /// the first with its loss mask on the response only.
+    #[test]
+    fn examples_of_unpacked_data_are_the_sequences_in_order() {
+        let mut dataset = TextDataset::from_sequences(vec![vec![1, 2, 3], vec![4, 5]]);
+        dataset.add_example(TrainingExample::from_sft_prompt_response(
+            vec![6, 7],
+            vec![8, 9],
+        ));
+        let examples: &[TrainingExample] = dataset.examples();
+        assert_eq!(
+            fields(examples),
+            vec![
+                (vec![1, 2], vec![2, 3], vec![1, 1]),
+                (vec![4], vec![5], vec![1]),
+                (vec![6, 7, 8], vec![7, 8, 9], vec![0, 1, 1]),
+            ]
+        );
+    }
+
+    /// The first call of `examples()` on packed data builds the windows and
+    /// every later call, on the data set or on a clone, returns that list.
+    #[test]
+    fn examples_of_packed_data_are_built_once_and_shared_by_clones() {
+        let dataset = TextDataset::from_packed_tokens((100..130).collect(), 4);
+        assert!(!dataset.examples_built());
+        let first = dataset.examples();
+        assert!(dataset.examples_built());
+        let copy = dataset.clone();
+        assert!(copy.examples_built(), "a clone shares the built list");
+        assert!(std::ptr::eq(first, dataset.examples()));
+        assert!(std::ptr::eq(first, copy.examples()));
+        assert_eq!(first.len(), 9);
+        assert_eq!(first[8].input_ids, vec![124, 125, 126]);
+        assert_eq!(first[8].target_ids, vec![125, 126, 127]);
+    }
+
+    /// A training batch comes from `Dataset::get`, which cuts one window from the shared tokens.
+    // The test watches `examples_built`, which turns true the moment `examples()` builds the full
+    // list on this data set or on a clone: the loader, a batch, the lengths, the counts and the
+    // shard selection leave it false.
+    #[test]
+    fn a_training_batch_from_packed_data_builds_no_example_list() {
+        let dataset = TextDataset::from_packed_tokens((100..130).collect(), 4);
+        let mut loader = DataLoader::new_with_pad_token(dataset.clone(), 4, false, 0);
+        let batch = loader.next().unwrap();
+        assert_eq!(batch.batch_size, 4);
+        assert_eq!(batch.input_ids[3], vec![109, 110, 111]);
+        assert_eq!(batch.target_ids[3], vec![110, 111, 112]);
+        assert_eq!(dataset.input_lengths(), vec![3; 9]);
+        assert_eq!(dataset.supervised_tokens(), 27);
+        assert_eq!(dataset.select(&[2, 4]).len(), 2);
+        assert_eq!(dataset.iter_examples().count(), 9);
+        assert!(!dataset.examples_built(), "a batch built the full list");
+        assert_eq!(dataset.examples().len(), 9);
+        assert!(dataset.examples_built());
+    }
+
+    /// `iter_examples` yields the windows one at a time, equal to the list
+    /// that `examples()` builds, and in the order of the data set.
+    #[test]
+    fn iter_examples_matches_examples_without_building_them() {
+        let dataset = TextDataset::from_packed_tokens((10..17).collect(), 4);
+        let mut iter = dataset.iter_examples();
+        assert_eq!(iter.len(), 2);
+        let first = iter.next().unwrap();
+        assert_eq!(first.input_ids, vec![10, 11, 12]);
+        assert_eq!(first.target_ids, vec![11, 12, 13]);
+        let rest: Vec<TrainingExample> = iter.collect();
+        assert_eq!(rest.len(), 1);
+        assert_eq!(rest[0].input_ids, vec![13, 14, 15]);
+        assert!(!dataset.examples_built());
+        let owned = TextDataset::from_sequences(vec![vec![1, 2, 3], vec![4, 5]]);
+        assert_eq!(
+            fields(&owned.iter_examples().collect::<Vec<_>>()),
+            fields(owned.examples())
+        );
+    }
+
+    /// Truncating after the list was built gives a list of the new length,
+    /// and the data set it came from keeps its own.
+    #[test]
+    fn truncating_a_packed_dataset_does_not_reuse_a_longer_list() {
+        let dataset = TextDataset::from_packed_tokens((100..130).collect(), 4);
+        assert_eq!(dataset.examples().len(), 9);
+        let short = dataset.clone().truncated(4);
+        assert!(!short.examples_built());
+        assert_eq!(short.examples().len(), 4);
+        assert_eq!(short.examples()[3].input_ids, vec![109, 110, 111]);
+        assert_eq!(dataset.examples().len(), 9);
+        let same = dataset.clone().truncated(50);
+        assert_eq!(same.examples().len(), 9);
+    }
+
+    /// The built list counts in `held_bytes`.
+    #[test]
+    fn held_bytes_counts_the_built_example_list() {
+        let dataset = TextDataset::from_packed_tokens((0..2_000u32).collect(), 256);
+        let before = dataset.held_bytes();
+        assert_eq!(dataset.examples().len(), 7);
+        // Seven windows of 255 inputs, 255 targets and 255 mask bytes.
+        assert!(dataset.held_bytes() >= before + 7 * 255 * 9);
     }
 }
