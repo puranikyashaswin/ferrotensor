@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.7.5] - 2026-12-10
+
 ### Fixed
 - `qwen4_moe` packing and loading follow the names and the config of the real `Qwen/Qwen4-35B-A3B` checkpoint (revision 849378c8: 1,466 tensors in 33 shards), which the tiny test fixtures did not copy. The text model is stored under `model.language_model.` with two fused expert tensors per layer, the language-model head and the draft head `mtp.*` are at the top, the vision tower is `model.visual.*`, and the config nests the text settings under `text_config`. `ferrotensor_loader::qwen4_names::pack_name` is the one place that maps a checkpoint name to the pack and runtime name (`model.language_model.X` becomes `model.X`); `ferrotensor pack` uses it, keeps the checkpoint name of each tensor in the pack index, leaves out `model.visual.*` and lists it under `skipped` in the pack JSON, packs the `mtp.*` tensors (its fused experts as 4-bit matrices) and adds `skipped` and `mtp_tensors` to the `--json` report. `Qwen4Config` reads `mtp_num_hidden_layers` instead of refusing a draft head, and `DirSource` reads a checkpoint under either naming. Before this, `pack` stopped with `the checkpoint has no tensor named model.layers.N.mlp.experts...` on the real checkpoint. A test plans the pack from the 1,466 real safetensors headers and the real `config.json` with no weights: each of the 989 tensors the runtime reads is found with its shape and a float type, and every checkpoint tensor is packed or listed as skipped with a reason. The tiny fixtures and tests use the real layout.
 - `--expert-slots auto` on `qwen4_moe` models exits with code 2 and names `--expert-slots N` when the program cannot read the memory of the machine (Windows, or an unreadable `/proc`). It sized the pool at 0 slots there, which keeps every expert resident and runs a large model out of memory.
@@ -385,7 +387,8 @@ First public version.
 - Renamed the project from Rusty to Ferrotensor; crates are now `ferrotensor-*` and the CLI binary is `ferrotensor`.
 - Licensed under MIT OR Apache-2.0 (previously MIT only).
 
-[Unreleased]: https://github.com/puranikyashaswin/ferrotensor/compare/v0.7.4...HEAD
+[Unreleased]: https://github.com/puranikyashaswin/ferrotensor/compare/v0.7.5...HEAD
+[0.7.5]: https://github.com/puranikyashaswin/ferrotensor/compare/v0.7.4...v0.7.5
 [0.7.4]: https://github.com/puranikyashaswin/ferrotensor/compare/v0.7.3...v0.7.4
 [0.7.3]: https://github.com/puranikyashaswin/ferrotensor/compare/v0.7.2...v0.7.3
 [0.7.2]: https://github.com/puranikyashaswin/ferrotensor/compare/v0.7.1...v0.7.2
