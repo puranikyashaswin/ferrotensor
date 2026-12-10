@@ -455,6 +455,16 @@ impl ComputeEngine {
         self.coop.as_ref().is_some_and(|c| c.routed.load(Relaxed))
     }
 
+    /// Whether [`matmul_at_mixed_into`](Self::matmul_at_mixed_into) runs on the cooperative-matrix
+    /// kernel for a shape that tiles, which takes a device with 16x16 f16 matrices and routing on.
+    // This is narrower than `coop_matmul_active`: an Apple GPU runs other matmuls on 8x8 matrices
+    // and gives the weight gradient the f32 product, which rounds nothing to f16 and counts no f16
+    // overflow. `matmul_at_coop` reads this same answer.
+    #[must_use]
+    pub fn coop_weight_gradient_active(&self) -> bool {
+        self.coop_matmul_active() && self.coop.as_ref().is_some_and(|c| c.frag == Frag::Sixteen)
+    }
+
     /// Turns the routing of matmuls to the cooperative-matrix kernels on or
     /// off, overriding the policy; a no-op on a device without them.
     #[doc(hidden)]
@@ -701,7 +711,8 @@ impl ComputeEngine {
         ep: Epilogue,
     ) -> Option<()> {
         let coop = self.coop.as_ref()?;
-        if coop.frag != Frag::Sixteen || x.dtype != DType::FP32 || dy.dtype != DType::FP32 {
+        if !self.coop_weight_gradient_active() || x.dtype != DType::FP32 || dy.dtype != DType::FP32
+        {
             return None;
         }
         let ([k, m], [dk, n]) = (x.shape.as_slice(), dy.shape.as_slice()) else {

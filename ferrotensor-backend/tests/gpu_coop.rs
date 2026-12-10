@@ -5,7 +5,9 @@
 //! NVIDIA device and a Metal Apple device ask for them by default; any other
 //! device needs `FERROTENSOR_EXPERIMENTAL=1`, and `FERROTENSOR_EXPERIMENTAL=0`
 //! turns them off. The attention tests need the 16x16 kernels, so they skip on
-//! Metal. Otherwise each test prints why it skipped and passes. Run them with:
+//! Metal. Otherwise each test prints why it skipped and passes. The weight-gradient
+//! tests also run on a device whose weight gradient is the f32 product (Metal, or no
+//! cooperative matrices), and there they assert the f32 result. Run them with:
 //!
 //! ```text
 //! cargo test -p ferrotensor-backend --test gpu_coop -- --ignored --test-threads=1
@@ -1625,16 +1627,15 @@ const DW_SHAPES: &[(usize, usize, usize)] = &[
     (771, 4097, 1730),
 ];
 
+/// The largest error against the f64 product, over the largest entry, that the f32 product of
+/// these shapes may have: f32 sums over up to 8,192 terms.
+const F32_DW_BOUND: f64 = 1e-5;
+
 #[test]
 #[ignore = "needs a GPU; run with --ignored --test-threads=1"]
 fn weight_gradient_on_coop_matches_f64() {
-    let Some((_lock, g)) = coop_gpu("weight_gradient_on_coop_matches_f64") else {
-        return;
-    };
-    if !g.engine.coop_matmul_active() {
-        eprintln!("weight_gradient_on_coop_matches_f64: skipped, the kernel is off here");
-        return;
-    }
+    let (_lock, g) = gpu();
+    let on_coop = g.engine.coop_weight_gradient_active();
     for (seed, &(m, k, n)) in DW_SHAPES.iter().enumerate() {
         let x = rand_vec(k * m, 200 + seed as u64);
         // About 1e-6 times a loss scale of 65536.
@@ -1661,8 +1662,15 @@ fn weight_gradient_on_coop_matches_f64() {
         let e16 = max_rel_error(&got, &want16);
         let e32 = max_rel_error(&got, &want32);
         eprintln!("dW {m}x{k}x{n}: max rel err {e16:.2e} against f16-rounded inputs, {e32:.2e} against f32 inputs");
-        assert!(e16 < 2e-5, "{m}x{k}x{n}: {e16:e}");
-        assert!(e32 < 3e-3, "{m}x{k}x{n}: {e32:e}");
+        if on_coop {
+            assert!(e16 < 2e-5, "{m}x{k}x{n}: {e16:e}");
+            assert!(e32 < 3e-3, "{m}x{k}x{n}: {e32:e}");
+        } else {
+            assert!(
+                e32 < F32_DW_BOUND,
+                "{m}x{k}x{n}: {e32:e} from the f32 reference"
+            );
+        }
         assert_eq!(
             pollster::block_on(g.engine.coop_f16_overflows(&g.ctx)).unwrap(),
             before,
@@ -1674,18 +1682,14 @@ fn weight_gradient_on_coop_matches_f64() {
 #[test]
 #[ignore = "needs a GPU; run with --ignored --test-threads=1"]
 fn weight_gradient_on_coop_accumulates_into_out() {
-    let Some((_lock, g)) = coop_gpu("weight_gradient_on_coop_accumulates_into_out") else {
-        return;
-    };
-    if !g.engine.coop_matmul_active() {
-        eprintln!("weight_gradient_on_coop_accumulates_into_out: skipped, the kernel is off here");
-        return;
-    }
+    let (_lock, g) = gpu();
+    let on_coop = g.engine.coop_weight_gradient_active();
     // The inputs are not rounded to f16 on purpose. The cooperative kernel
     // rounds them itself, so its result matches the f64 product of the rounded
     // inputs and stays about 1e-3 away from the product of the f32 inputs. The
     // f32 kernel, which would run if the route were lost, is within 1e-4 of the
-    // second and not of the first. The test therefore fails on the fallback.
+    // second and not of the first. The test therefore fails on the fallback. A device that does not
+    // run the route has only the f32 kernel, and there the two bounds are the other way round.
     let (m, k, n) = (96, 1000, 72);
     let x = rand_vec(k * m, 21);
     let dy = rand_vec(k * n, 22);
@@ -1720,14 +1724,28 @@ fn weight_gradient_on_coop_accumulates_into_out() {
         let e16 = max_rel_error(&got, &combine(&product16, alpha, beta));
         let e32 = max_rel_error(&got, &combine(&product32, alpha, beta));
         eprintln!("accumulate alpha {alpha} beta {beta}: {e16:.2e} from the f16 reference, {e32:.2e} from the f32 reference");
-        assert!(
-            e16 < 2e-5,
-            "alpha {alpha} beta {beta}: {e16:e} from the f16 reference"
-        );
-        assert!(
-            e32 > 1e-4,
-            "alpha {alpha} beta {beta}: {e32:e} from the f32 reference, so the f32 kernel ran"
-        );
+        if on_coop {
+            assert!(
+                e16 < 2e-5,
+                "alpha {alpha} beta {beta}: {e16:e} from the f16 reference"
+            );
+            assert!(
+                e32 > 1e-4,
+                "alpha {alpha} beta {beta}: {e32:e} from the f32 reference, so the f32 kernel ran"
+            );
+        } else {
+            assert!(
+                e32 < 1e-4,
+                "alpha {alpha} beta {beta}: {e32:e} from the f32 reference"
+            );
+            assert!(
+                e16 > 2e-5,
+                "alpha {alpha} beta {beta}: {e16:e} from the f16 reference, so the inputs were rounded"
+            );
+        }
+    }
+    if !on_coop {
+        return;
     }
     // The same call with the route off is the f32 kernel: close to the f32
     // reference, far from the f16 one. This is what the check above rules out.
@@ -1743,20 +1761,15 @@ fn weight_gradient_on_coop_accumulates_into_out() {
     assert!(e16 > 2e-5, "route off: {e16:e} from the f16 reference");
 }
 
-/// The weight gradient takes the cooperative kernel while it is routed and the f32 kernel after
-/// `set_coop_routed(false)`: the first rounds `x` to f16, so its error against f64 is about 1e-3,
+/// On a device that runs the route, the weight gradient takes the cooperative kernel while it is
+/// routed and the f32 kernel after `set_coop_routed(false)`: the first rounds `x` to f16, so its error against f64 is about 1e-3,
 /// the second's is f32 rounding.
 // A plain `matmul_at` (what an f32 layer calls) stays on the f32 kernel either way.
 #[test]
 #[ignore = "needs a GPU; run with --ignored --test-threads=1"]
 fn weight_gradient_route_follows_the_coop_switch() {
-    let Some((_lock, g)) = coop_gpu("weight_gradient_route_follows_the_coop_switch") else {
-        return;
-    };
-    if !g.engine.coop_matmul_active() {
-        eprintln!("weight_gradient_route_follows_the_coop_switch: skipped, the kernel is off here");
-        return;
-    }
+    let (_lock, g) = gpu();
+    let on_coop = g.engine.coop_weight_gradient_active();
     let (m, k, n) = (64, 256, 128);
     let x = rand_vec(k * m, 51);
     let dy = rand_vec(k * n, 52);
@@ -1783,6 +1796,12 @@ fn weight_gradient_route_follows_the_coop_switch() {
     };
     let routed = error(true);
     let f32_layer = error(false);
+    if !on_coop {
+        // No switch to follow: the f16-mixed call is the f32 kernel all along.
+        assert!(routed < 1e-4, "no coop route, so f32: error {routed}");
+        assert!(f32_layer < 1e-4, "matmul_at stays f32: error {f32_layer}");
+        return;
+    }
     g.engine.set_coop_routed(false);
     let switched_off = error(true);
     g.engine.set_coop_routed(true);
@@ -1801,15 +1820,7 @@ fn weight_gradient_route_follows_the_coop_switch() {
 #[test]
 #[ignore = "needs a GPU; run with --ignored --test-threads=1"]
 fn weight_gradient_on_coop_flags_an_f16_overflow_in_x() {
-    let Some((_lock, g)) = coop_gpu("weight_gradient_on_coop_flags_an_f16_overflow_in_x") else {
-        return;
-    };
-    if !g.engine.coop_matmul_active() {
-        eprintln!(
-            "weight_gradient_on_coop_flags_an_f16_overflow_in_x: skipped, the kernel is off here"
-        );
-        return;
-    }
+    let (_lock, g) = gpu();
     let (m, k, n) = (64, 256, 128);
     let mut x = rand_vec(k * m, 61);
     x[5 * m + 3] = 70_000.0;
@@ -1824,10 +1835,26 @@ fn weight_gradient_on_coop_flags_an_f16_overflow_in_x() {
         .matmul_at_mixed_into(&g.ctx, &x_t, &dy_t, &out, Epilogue::STORE);
     let got = pollster::block_on(out.to_vec(&g.ctx)).unwrap();
     let after = pollster::block_on(g.engine.coop_f16_overflows(&g.ctx)).unwrap();
-    assert!(after > before, "no overflow counted");
+    if g.engine.coop_weight_gradient_active() {
+        assert!(after > before, "no overflow counted");
+        assert!(
+            got.iter().any(|v| !v.is_finite()),
+            "the output was not poisoned"
+        );
+        return;
+    }
+    // The f32 product holds 70000 as it is: nothing is counted and row 3 of dW is the f64 sum.
+    assert_eq!(after, before, "the f32 product counted an f16 overflow");
+    let (rows, cols) = ([3usize], sample_axis(n, 16));
+    let want = cpu_dw_sampled((&x, &dy), (m, k, n), (&rows, &cols));
+    let error = max_rel_error(&pick(&got, n, (&rows, &cols)), &want);
     assert!(
-        got.iter().any(|v| !v.is_finite()),
-        "the output was not poisoned"
+        error < 1e-5,
+        "row 3 of dW: {error:e} from the f32 reference"
+    );
+    assert!(
+        got.iter().all(|v| v.is_finite()),
+        "the f32 output was poisoned"
     );
 }
 
@@ -1839,15 +1866,7 @@ fn weight_gradient_on_coop_flags_an_f16_overflow_in_x() {
 #[test]
 #[ignore = "needs a GPU; run with --ignored --test-threads=1"]
 fn weight_gradient_on_coop_flags_an_f16_overflow_in_dy() {
-    let Some((_lock, g)) = coop_gpu("weight_gradient_on_coop_flags_an_f16_overflow_in_dy") else {
-        return;
-    };
-    if !g.engine.coop_matmul_active() {
-        eprintln!(
-            "weight_gradient_on_coop_flags_an_f16_overflow_in_dy: skipped, the kernel is off here"
-        );
-        return;
-    }
+    let (_lock, g) = gpu();
     let (m, k, n) = (64, 256, 128);
     let x = rand_vec(k * m, 71);
     let mut dy = rand_vec(k * n, 72);
@@ -1867,14 +1886,26 @@ fn weight_gradient_on_coop_flags_an_f16_overflow_in_dy() {
     assert!(got.iter().all(|v| v.is_finite()), "in-range dy gave NaN");
     dy[5 * n + 3] = 70_000.0;
     let (counted, got) = run(&dy);
-    assert!(counted > 0, "no overflow counted for dy = 70000");
-    for i in 0..m {
-        assert!(
-            !got[i * n + 3].is_finite(),
-            "dW[{i}, 3] is {}: the overflow was clamped",
-            got[i * n + 3]
-        );
+    if g.engine.coop_weight_gradient_active() {
+        assert!(counted > 0, "no overflow counted for dy = 70000");
+        for i in 0..m {
+            assert!(
+                !got[i * n + 3].is_finite(),
+                "dW[{i}, 3] is {}: the overflow was clamped",
+                got[i * n + 3]
+            );
+        }
+        return;
     }
+    // The f32 product holds 70000 as it is: nothing is counted and column 3 of dW is the f64 sum.
+    assert_eq!(counted, 0, "the f32 product counted an f16 overflow");
+    let (rows, cols) = ((0..m).collect::<Vec<_>>(), [3usize]);
+    let want = cpu_dw_sampled((&x, &dy), (m, k, n), (&rows, &cols));
+    let error = max_rel_error(&pick(&got, n, (&rows, &cols)), &want);
+    assert!(
+        error < 1e-5,
+        "column 3 of dW: {error:e} from the f32 reference"
+    );
 }
 
 /// What the f16 rounding of `dy` does to small values, as the README and the doc comment of
@@ -1885,17 +1916,8 @@ fn weight_gradient_on_coop_flags_an_f16_overflow_in_dy() {
 #[test]
 #[ignore = "needs a GPU; run with --ignored --test-threads=1"]
 fn weight_gradient_on_coop_rounds_dy_to_f16_and_loses_tiny_values() {
-    let Some((_lock, g)) =
-        coop_gpu("weight_gradient_on_coop_rounds_dy_to_f16_and_loses_tiny_values")
-    else {
-        return;
-    };
-    if !g.engine.coop_matmul_active() {
-        eprintln!(
-            "weight_gradient_on_coop_rounds_dy_to_f16_and_loses_tiny_values: skipped, the kernel is off here"
-        );
-        return;
-    }
+    let (_lock, g) = gpu();
+    let on_coop = g.engine.coop_weight_gradient_active();
     let (m, k, n) = (64, 4096, 64);
     let x = vec![1.0f32; k * m];
     // Every entry is 2e-8, below 2^-25, except column 5 (4e-8, which rounds
@@ -1913,6 +1935,22 @@ fn weight_gradient_on_coop_rounds_dy_to_f16_and_loses_tiny_values() {
     g.engine
         .matmul_at_mixed_into(&g.ctx, &x_t, &dy_t, &out, Epilogue::STORE);
     let got = pollster::block_on(out.to_vec(&g.ctx)).unwrap();
+    if !on_coop {
+        // The f32 product keeps every value: each entry is the sum of its column of `dy`, to f32
+        // rounding. The f16 route would give 0, 2^-24 and 4096 * 2^-24 in the three kinds of column.
+        for i in 0..m {
+            for j in 0..n {
+                let want: f64 = (0..k).map(|p| f64::from(dy[p * n + j])).sum();
+                let error = (f64::from(got[i * n + j]) - want).abs() / want;
+                assert!(
+                    error < 1e-4,
+                    "dW[{i}, {j}] is {:e}, the f64 sum is {want:e}",
+                    got[i * n + j]
+                );
+            }
+        }
+        return;
+    }
     let smallest = 2.0f32.powi(-24);
     for i in 0..m {
         for j in 0..n {

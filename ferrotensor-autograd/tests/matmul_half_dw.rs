@@ -1,6 +1,9 @@
 //! The weight gradient of `Tensor::matmul_half` (f16-mixed training) on the
 //! cooperative kernel, and the f32 layer that keeps the f32 kernel.
 //!
+//! The two overflow tests also run on a device whose weight gradient is the f32 product (Metal, or
+//! no cooperative matrices), and there they assert the f32 result.
+//!
 //! These need a real GPU, so they are `#[ignore]`d by default. Run them with:
 //!
 //! ```text
@@ -41,6 +44,33 @@ fn to_host(t: &UnifiedTensor) -> Vec<f32> {
     pollster::block_on(t.to_vec(ctx)).expect("GPU readback")
 }
 
+/// `x[M, K]^T @ dy[M, N]` in f64, as `[K, N]`.
+fn reference_dw((m, k, n): (usize, usize, usize), dy: &[f32]) -> Vec<f64> {
+    let x = exact_values(m * k, 1);
+    let mut out = vec![0.0f64; k * n];
+    for p in 0..k {
+        for j in 0..n {
+            out[p * n + j] = (0..m)
+                .map(|i| f64::from(x[i * k + p]) * f64::from(dy[i * n + j]))
+                .sum();
+        }
+    }
+    out
+}
+
+/// Asserts that `got` is the f64 weight gradient of `dy` to f32 rounding.
+fn assert_f32_dw((m, k, n): (usize, usize, usize), dy: &[f32], got: &[f32]) {
+    let want = reference_dw((m, k, n), dy);
+    for (i, (&g, &w)) in got.iter().zip(&want).enumerate() {
+        assert!(
+            (f64::from(g) - w).abs() <= 1e-6 * w.abs().max(1.0),
+            "dW[{}, {}]: {g} vs {w}",
+            i / n,
+            i % n
+        );
+    }
+}
+
 /// Runs `y = x @ w` (f16 copy of `w` when `half`) and backward from `seed`;
 /// returns `(dx, dw)` on the host.
 fn run((m, k, n): (usize, usize, usize), half: bool, seed: &[f32]) -> (Vec<f32>, Vec<f32>) {
@@ -71,24 +101,31 @@ fn run((m, k, n): (usize, usize, usize), half: bool, seed: &[f32]) -> (Vec<f32>,
 #[ignore = "needs a GPU; run with --ignored --test-threads=1"]
 fn half_matmul_overflow_in_dy_gives_a_non_finite_input_gradient() {
     let (_, engine) = gpu();
-    if !engine.coop_matmul_active() {
-        eprintln!("skipped: the cooperative kernel is off here");
-        return;
-    }
     let (m, k, n) = (64, 64, 128);
     let mut seed = exact_values(m * n, 3);
     let (dx, _) = run((m, k, n), true, &seed);
     assert!(dx.iter().all(|v| v.is_finite()), "in-range dY gave NaN");
     seed[9 * n + 4] = 70_000.0;
     let (dx, dw) = run((m, k, n), true, &seed);
-    assert!(
-        dx.iter().any(|v| !v.is_finite()),
-        "an f16 overflow in dY left the input gradient finite"
-    );
-    assert!(
-        dw.iter().any(|v| !v.is_finite()),
-        "an f16 overflow in dY left the weight gradient finite"
-    );
+    // The input gradient reads dY through the overflow-checked loader whenever matmuls run on
+    // cooperative matrices of any size; the weight gradient only on the 16x16 route.
+    if engine.coop_matmul_active() {
+        assert!(
+            dx.iter().any(|v| !v.is_finite()),
+            "an f16 overflow in dY left the input gradient finite"
+        );
+    } else {
+        assert!(dx.iter().all(|v| v.is_finite()), "the f32 product gave NaN");
+    }
+    if engine.coop_weight_gradient_active() {
+        assert!(
+            dw.iter().any(|v| !v.is_finite()),
+            "an f16 overflow in dY left the weight gradient finite"
+        );
+    } else {
+        // The f32 product holds 70000 as it is.
+        assert_f32_dw((m, k, n), &seed, &dw);
+    }
 }
 
 /// The case the input gradient cannot flag: the layer's input needs no gradient, so no
@@ -99,10 +136,7 @@ fn half_matmul_overflow_in_dy_gives_a_non_finite_input_gradient() {
 #[ignore = "needs a GPU; run with --ignored --test-threads=1"]
 fn half_matmul_overflow_in_dy_is_flagged_when_the_input_needs_no_gradient() {
     let (ctx, engine) = gpu();
-    if !engine.coop_matmul_active() {
-        eprintln!("skipped: the cooperative kernel is off here");
-        return;
-    }
+    let on_coop = engine.coop_weight_gradient_active();
     let (m, k, n) = (64, 64, 128);
     let overflows = || pollster::block_on(engine.coop_f16_overflows(ctx)).expect("counter");
     let mut seed = exact_values(m * n, 3);
@@ -127,12 +161,18 @@ fn half_matmul_overflow_in_dy_is_flagged_when_the_input_needs_no_gradient() {
     assert!(dw.iter().all(|v| v.is_finite()), "in-range dY gave NaN");
     seed[9 * n + 4] = 70_000.0;
     let dw = weight_gradient(&seed);
-    assert!(overflows() > before, "no overflow counted for dY = 70000");
-    assert!(
-        dw.iter().any(|v| !v.is_finite()),
-        "dW is {:?} for column 4: the overflow was clamped",
-        dw.get(4)
-    );
+    if on_coop {
+        assert!(overflows() > before, "no overflow counted for dY = 70000");
+        assert!(
+            dw.iter().any(|v| !v.is_finite()),
+            "dW is {:?} for column 4: the overflow was clamped",
+            dw.get(4)
+        );
+    } else {
+        // The f32 product holds 70000 as it is, and no other product reads dY here.
+        assert_eq!(overflows(), before, "the f32 product counted an overflow");
+        assert_f32_dw((m, k, n), &seed, &dw);
+    }
 }
 
 /// On values exact in f16 the f16-mixed weight gradient is the f64 product.
