@@ -7,6 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+- `ferrotensor-backend`: combine the two row reductions in `rms_norm_backward` and `layer_norm_backward` into one `vec2<f32>` pass (-50% barriers), parallelize `rms_norm_backward_weight` and `layer_norm_backward_affine` 4-way over rows (`@workgroup_size(64, 4, 1)`), and skip reading `x`/`stats` in `layer_norm_backward_affine` when only bias needs a gradient.
+
 ## [0.7.5] - 2026-12-11
 
 ### Fixed
