@@ -155,6 +155,7 @@ fn split_columns<T: Copy + Default>(rows: usize, widths: &[usize], data: &[T]) -
 
 /// Half `i` of an f16 tensor read back as 32-bit words: `to_vec` hands the
 /// words back as f32 bit patterns, two halves each, low half first.
+#[cfg(not(target_endian = "little"))]
 fn half_at(words: &[f32], i: usize) -> u16 {
     let word = words[i / 2].to_bits();
     (if i.is_multiple_of(2) {
@@ -164,11 +165,16 @@ fn half_at(words: &[f32], i: usize) -> u16 {
     }) as u16
 }
 
-/// The bytes of `halves` as an f16 tensor buffer, padded to whole words.
-fn half_bytes(halves: &[u16]) -> Vec<u8> {
-    let mut bytes: Vec<u8> = halves.iter().flat_map(|h| h.to_le_bytes()).collect();
-    bytes.resize(bytes.len().next_multiple_of(4).max(4), 0);
-    bytes
+/// Raw f16 halves from `to_vec` words (two halves per 32-bit word, low half first).
+fn words_as_halves(words: &[f32], count: usize) -> std::borrow::Cow<'_, [u16]> {
+    #[cfg(target_endian = "little")]
+    {
+        std::borrow::Cow::Borrowed(&bytemuck::cast_slice::<f32, u16>(words)[..count])
+    }
+    #[cfg(not(target_endian = "little"))]
+    {
+        std::borrow::Cow::Owned((0..count).map(|i| half_at(words, i)).collect())
+    }
 }
 
 /// `t` read back as 32-bit words.
@@ -203,24 +209,24 @@ fn concat_matrices(
             ))
         }
         DType::FP16 => {
-            let halves: Vec<Vec<u16>> = parts
+            let words: Vec<Vec<f32>> = parts
+                .iter()
+                .map(|p| read_words(ctx, &p.data))
+                .collect::<Result<_, _>>()?;
+            let halves: Vec<std::borrow::Cow<'_, [u16]>> = words
                 .iter()
                 .zip(widths)
-                .map(|(p, &width)| {
-                    let words = read_words(ctx, &p.data)?;
-                    Ok((0..rows * width).map(|i| half_at(&words, i)).collect())
-                })
-                .collect::<Result<_, String>>()?;
+                .map(|(w, &width)| words_as_halves(w, rows * width))
+                .collect();
             let slices: Vec<(&[u16], usize)> = halves
                 .iter()
-                .map(Vec::as_slice)
+                .map(|h| h.as_ref())
                 .zip(widths.iter().copied())
                 .collect();
-            Ok(UnifiedTensor::from_bytes_with_dtype(
+            Ok(UnifiedTensor::from_f16_bits(
                 ctx,
-                &half_bytes(&join_columns(rows, &slices)),
+                &join_columns(rows, &slices),
                 &[rows, total],
-                DType::FP16,
             ))
         }
         DType::Q4 => Err("a 4-bit weight cannot join a fused decode group".to_string()),
@@ -381,17 +387,12 @@ impl DecodeGroup {
         let make = |data: UnifiedTensor| Tensor::frozen(ctx.clone(), data);
         match self.weight.data.dtype {
             DType::FP16 => {
-                let halves: Vec<u16> = (0..rows * total).map(|i| half_at(&words, i)).collect();
+                let halves = words_as_halves(&words, rows * total);
                 Ok(split_columns(rows, &self.widths, &halves)
                     .iter()
                     .zip(&self.widths)
                     .map(|(part, &width)| {
-                        make(UnifiedTensor::from_bytes_with_dtype(
-                            ctx,
-                            &half_bytes(part),
-                            &[rows, width],
-                            DType::FP16,
-                        ))
+                        make(UnifiedTensor::from_f16_bits(ctx, part, &[rows, width]))
                     })
                     .collect())
             }
@@ -721,13 +722,8 @@ mod tests {
             f32::from_bits(0x4444_3333),
             f32::from_bits(0x0000_5555),
         ];
-        let halves: Vec<u16> = (0..5).map(|i| half_at(&words, i)).collect();
-        assert_eq!(halves, [0x1111, 0x2222, 0x3333, 0x4444, 0x5555]);
-        // Five halves fill three words, the last one padded with zeros.
-        let bytes = half_bytes(&halves);
-        assert_eq!(bytes.len(), 12);
-        assert_eq!(&bytes[..4], &[0x11, 0x11, 0x22, 0x22]);
-        assert_eq!(&bytes[8..], &[0x55, 0x55, 0, 0]);
+        let halves = words_as_halves(&words, 5);
+        assert_eq!(&*halves, &[0x1111, 0x2222, 0x3333, 0x4444, 0x5555]);
     }
 
     #[test]

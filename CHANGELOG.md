@@ -7,6 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+- `ferrotensor-backend`, `ferrotensor-autograd`, `ferrotensor-graph`: add `UnifiedTensor::from_u32` and `UnifiedTensor::from_f16_bits` for zero-copy little-endian uploads, preallocate `from_f32_as_f16`, and replace per-element f16/u32 byte-packing loops in fused projection packing and embedding gather/scatter.
+
 ## [0.7.5] - 2026-12-11
 
 ### Fixed
