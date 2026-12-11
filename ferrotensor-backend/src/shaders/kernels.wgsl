@@ -161,6 +161,20 @@ fn rms_norm(@builtin(local_invocation_index) lid: u32, @builtin(workgroup_id) wg
 @group(0) @binding(4) var<storage, read_write> rmsb_inv: array<f32>;
 @group(0) @binding(5) var<uniform> rmsb_params: vec4<u32>; // size, rows, eps bits, beta bits
 
+var<workgroup> norm_red2: array<vec2<f32>, 256>;
+
+fn norm_sum2(lid: u32, v: vec2<f32>) -> vec2<f32> {
+    norm_red2[lid] = v;
+    workgroupBarrier();
+    for (var s = ROW_WG / 2u; s > 0u; s = s >> 1u) {
+        if (lid < s) { norm_red2[lid] += norm_red2[lid + s]; }
+        workgroupBarrier();
+    }
+    let r = norm_red2[0];
+    workgroupBarrier();
+    return r;
+}
+
 @compute @workgroup_size(256)
 fn rms_norm_backward(@builtin(local_invocation_index) lid: u32, @builtin(workgroup_id) wg: vec3<u32>,
                      @builtin(num_workgroups) nwg: vec3<u32>) {
@@ -175,10 +189,9 @@ fn rms_norm_backward(@builtin(local_invocation_index) lid: u32, @builtin(workgro
         ss += xv * xv;
         gwx += rmsb_g[off + i] * rmsb_w[i] * xv;
     }
-    ss = row_sum(lid, ss);
-    gwx = row_sum(lid, gwx);
-    let inv = 1.0 / sqrt(ss / f32(size) + bitcast<f32>(rmsb_params.z));
-    let coef = gwx * inv * inv * inv / f32(size);
+    let sums = norm_sum2(lid, vec2<f32>(ss, gwx));
+    let inv = 1.0 / sqrt(sums.x / f32(size) + bitcast<f32>(rmsb_params.z));
+    let coef = sums.y * inv * inv * inv / f32(size);
     let beta = bitcast<f32>(rmsb_params.w);
     for (var i = lid; i < size; i += ROW_WG) {
         let gv = rmsb_g[off + i] * rmsb_w[i] * inv - rmsb_x[off + i] * coef;
@@ -191,23 +204,35 @@ fn rms_norm_backward(@builtin(local_invocation_index) lid: u32, @builtin(workgro
     if (lid == 0u) { rmsb_inv[row] = inv; }
 }
 
-// grad_w[i] = sum over rows of g * x * inv, one thread per feature.
+// grad_w[i] = sum over rows of g * x * inv, 64 features x 4 row stripes per workgroup.
 @group(0) @binding(0) var<storage, read> rmsw_x: array<f32>;
 @group(0) @binding(1) var<storage, read> rmsw_g: array<f32>;
 @group(0) @binding(2) var<storage, read> rmsw_inv: array<f32>;
 @group(0) @binding(3) var<storage, read_write> rmsw_gw: array<f32>;
 @group(0) @binding(4) var<uniform> rmsw_params: vec4<u32>; // size, rows, 0, 0
 
-@compute @workgroup_size(64)
-fn rms_norm_backward_weight(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>) {
-    let i = gid.x + gid.y * nwg.x * 64u;
+@compute @workgroup_size(64, 4, 1)
+fn rms_norm_backward_weight(
+    @builtin(local_invocation_id) lid: vec3<u32>,
+    @builtin(workgroup_id) wg: vec3<u32>,
+    @builtin(num_workgroups) nwg: vec3<u32>,
+) {
+    let i = wg.x * 64u + lid.x + wg.y * nwg.x * 64u;
     let size = rmsw_params.x;
-    if (i >= size) { return; }
     var acc = 0.0;
-    for (var r = 0u; r < rmsw_params.y; r += 1u) {
-        acc += rmsw_g[r * size + i] * rmsw_x[r * size + i] * rmsw_inv[r];
+    if (i < size) {
+        for (var r = lid.y; r < rmsw_params.y; r += 4u) {
+            acc += rmsw_g[r * size + i] * rmsw_x[r * size + i] * rmsw_inv[r];
+        }
     }
-    rmsw_gw[i] = acc;
+    norm_red2[lid.y * 64u + lid.x] = vec2<f32>(acc, 0.0);
+    workgroupBarrier();
+    if (lid.y == 0u && i < size) {
+        rmsw_gw[i] = norm_red2[lid.x].x
+            + norm_red2[64u + lid.x].x
+            + norm_red2[128u + lid.x].x
+            + norm_red2[192u + lid.x].x;
+    }
 }
 // --- 3b. LayerNorm ---
 // y = (x - mean) * rstd * w + b over each row, one workgroup per row. The
@@ -275,18 +300,17 @@ fn layer_norm_backward(@builtin(local_invocation_index) lid: u32, @builtin(workg
         s1 += gw;
         s2 += gw * (lnb_x[off + i] - mean) * rstd;
     }
-    s1 = row_sum(lid, s1) / f32(size);
-    s2 = row_sum(lid, s2) / f32(size);
+    let sums = norm_sum2(lid, vec2<f32>(s1, s2)) / f32(size);
     for (var i = lid; i < size; i += ROW_WG) {
         let gw = lnb_g[off + i] * lnb_w[i];
         let xhat = (lnb_x[off + i] - mean) * rstd;
-        lnb_gx[off + i] = rstd * (gw - s1 - xhat * s2);
+        lnb_gx[off + i] = rstd * (gw - sums.x - xhat * sums.y);
     }
 }
 
 // grad_w[i] = sum over rows of g * xhat and grad_b[i] = sum over rows of g,
-// one thread per feature. Bit 0 of params.z asks for grad_w and bit 1 for
-// grad_b; a frozen one is not written.
+// 64 features x 4 row stripes per workgroup. Bit 0 of params.z asks for grad_w
+// and bit 1 for grad_b; a frozen one is not read or written.
 @group(0) @binding(0) var<storage, read> lnw_x: array<f32>;
 @group(0) @binding(1) var<storage, read> lnw_g: array<f32>;
 @group(0) @binding(2) var<storage, read> lnw_stats: array<f32>;
@@ -294,20 +318,39 @@ fn layer_norm_backward(@builtin(local_invocation_index) lid: u32, @builtin(workg
 @group(0) @binding(4) var<storage, read_write> lnw_gb: array<f32>;
 @group(0) @binding(5) var<uniform> lnw_params: vec4<u32>; // size, rows, flags, 0
 
-@compute @workgroup_size(64)
-fn layer_norm_backward_affine(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>) {
-    let i = gid.x + gid.y * nwg.x * 64u;
+@compute @workgroup_size(64, 4, 1)
+fn layer_norm_backward_affine(
+    @builtin(local_invocation_id) lid: vec3<u32>,
+    @builtin(workgroup_id) wg: vec3<u32>,
+    @builtin(num_workgroups) nwg: vec3<u32>,
+) {
+    let i = wg.x * 64u + lid.x + wg.y * nwg.x * 64u;
     let size = lnw_params.x;
-    if (i >= size) { return; }
+    let want_w = (lnw_params.z & 1u) != 0u;
+    let want_b = (lnw_params.z & 2u) != 0u;
     var acc_w = 0.0;
     var acc_b = 0.0;
-    for (var r = 0u; r < lnw_params.y; r += 1u) {
-        let g = lnw_g[r * size + i];
-        acc_w += g * (lnw_x[r * size + i] - lnw_stats[2u * r]) * lnw_stats[2u * r + 1u];
-        acc_b += g;
+    if (i < size) {
+        for (var r = lid.y; r < lnw_params.y; r += 4u) {
+            let g = lnw_g[r * size + i];
+            if (want_w) {
+                acc_w += g * (lnw_x[r * size + i] - lnw_stats[2u * r]) * lnw_stats[2u * r + 1u];
+            }
+            if (want_b) {
+                acc_b += g;
+            }
+        }
     }
-    if ((lnw_params.z & 1u) != 0u) { lnw_gw[i] = acc_w; }
-    if ((lnw_params.z & 2u) != 0u) { lnw_gb[i] = acc_b; }
+    norm_red2[lid.y * 64u + lid.x] = vec2<f32>(acc_w, acc_b);
+    workgroupBarrier();
+    if (lid.y == 0u && i < size) {
+        let total = norm_red2[lid.x]
+            + norm_red2[64u + lid.x]
+            + norm_red2[128u + lid.x]
+            + norm_red2[192u + lid.x];
+        if (want_w) { lnw_gw[i] = total.x; }
+        if (want_b) { lnw_gb[i] = total.y; }
+    }
 }
 
 // --- 4. SiLU ---
