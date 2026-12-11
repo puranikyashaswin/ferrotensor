@@ -7,6 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+- `ferrotensor-trainer`: tile the transpose and batch SIMD `f32 -> f16` conversion in FerroPack `write_own`, short-circuit normal values in `check_f16_range`, and stream Q4/F32/F16 bytes directly in Qwen4 pack `encode_matrix`.
+
 ## [0.7.5] - 2026-12-11
 
 ### Fixed
