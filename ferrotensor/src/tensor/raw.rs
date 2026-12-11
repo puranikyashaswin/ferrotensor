@@ -13,7 +13,7 @@ use super::core::{alloc, Storage};
 use super::cpu;
 use super::shape::{broadcast_shapes, broadcast_strides, contiguous_strides, split_at_dim};
 use super::Tensor;
-use crate::backend::{reduce_op, ComputeEngine};
+use crate::backend::{reduce_op, ComputeEngine, KernelId};
 use crate::device::{Arg, ElementwiseStep, GpuBuffer, GpuContext};
 
 /// A read-only `u32` storage buffer (at least one element).
@@ -51,7 +51,7 @@ fn reduce_all(ctx: &GpuContext, input: &Buffer, out: &Buffer, op: u32, n: usize)
     let groups = n.div_ceil(GROUP).min(FIRST_PASS_GROUPS);
     if groups == 1 {
         ctx.dispatch(
-            "reduce_all",
+            KernelId::ReduceAll,
             &[Arg::Buffer(input), Arg::Buffer(out), params(n)],
             (1, 1, 1),
         );
@@ -59,12 +59,12 @@ fn reduce_all(ctx: &GpuContext, input: &Buffer, out: &Buffer, op: u32, n: usize)
     }
     let partials = alloc(ctx, groups);
     ctx.dispatch(
-        "reduce_all",
+        KernelId::ReduceAll,
         &[Arg::Buffer(input), Arg::Buffer(&partials), params(n)],
         (groups as u32, 1, 1),
     );
     ctx.dispatch(
-        "reduce_all",
+        KernelId::ReduceAll,
         &[Arg::Buffer(&partials), Arg::Buffer(out), params(groups)],
         (1, 1, 1),
     );
@@ -93,7 +93,7 @@ fn arg_reduce(
         |input: &Buffer, out: &Buffer, flags: u32, dim: usize, inner: usize, splits: usize| {
             let meta = as_u32(&[flags as usize, outputs, dim, inner, splits]);
             ctx.dispatch(
-                "arg_reduce",
+                KernelId::ArgReduce,
                 &[Arg::Buffer(input), Arg::Buffer(out), Arg::Meta(&meta)],
                 ComputeEngine::workgroup_grid(outputs * splits),
             );
@@ -124,7 +124,7 @@ fn scatter_rows(
     let len = outer * rows * row;
     let out = alloc(ctx, len);
     ctx.dispatch(
-        "scatter_rows",
+        KernelId::ScatterRows,
         &[
             Arg::Buffer(grad),
             Arg::Buffer(keys),
@@ -148,7 +148,7 @@ fn sort_ids(ctx: &GpuContext, ids: &Buffer, n: usize, rows: usize) -> (GpuBuffer
     // `threads` covers the pairs (ops 0, 1, 3) or the rows (op 2).
     let run = |op: u32, n: usize, a: usize, b: usize, threads: usize| {
         ctx.dispatch(
-            "sort_ids",
+            KernelId::SortIds,
             &[
                 Arg::Buffer(ids),
                 Arg::Buffer(&keys),
@@ -233,7 +233,7 @@ impl Tensor {
                 }
                 let params = Arg::Params([op, n as u32, a.to_bits(), b.to_bits()]);
                 ctx.dispatch(
-                    "unary",
+                    KernelId::Unary,
                     &[Arg::Buffer(input), Arg::Buffer(&out), params],
                     ComputeEngine::workgroups_1d(n),
                 );
@@ -282,7 +282,7 @@ impl Tensor {
                 let params = Arg::Params([op, n as u32, out_shape.len() as u32, 0]);
                 let meta = as_u32(&[&out_shape[..], &sa, &sb].concat());
                 ctx.dispatch(
-                    "binary",
+                    KernelId::Binary,
                     &[
                         Arg::Buffer(a),
                         Arg::Buffer(b),
@@ -330,7 +330,7 @@ impl Tensor {
                 let params = Arg::Params([n as u32, out_shape.len() as u32, 0, 0]);
                 let meta = as_u32(&[&out_shape[..], &sc, &sa, &sb].concat());
                 ctx.dispatch(
-                    "where_select",
+                    KernelId::WhereSelect,
                     &[
                         Arg::Buffer(c),
                         Arg::Buffer(x),
@@ -379,7 +379,7 @@ impl Tensor {
                 let out = alloc(ctx, n);
                 let params = Arg::Params([op, outer as u32, size as u32, inner as u32]);
                 ctx.dispatch(
-                    "reduce",
+                    KernelId::Reduce,
                     &[Arg::Buffer(input), Arg::Buffer(&out), params],
                     ComputeEngine::workgroups_1d(n),
                 );
@@ -433,7 +433,7 @@ impl Tensor {
                 let out = alloc(ctx, self.numel());
                 let params = Arg::Params([log as u32, outer as u32, size as u32, inner as u32]);
                 ctx.dispatch(
-                    "softmax",
+                    KernelId::Softmax,
                     &[Arg::Buffer(input), Arg::Buffer(&out), params],
                     ComputeEngine::workgroups_1d(n),
                 );
@@ -501,7 +501,7 @@ impl Tensor {
                 let flags = a_flag as u32 | ((b_flag as u32) << 1);
                 let params = Arg::Params([rows as u32, k as u32, n as u32, flags]);
                 ctx.dispatch(
-                    "matmul",
+                    KernelId::Matmul,
                     &[Arg::Buffer(a), Arg::Buffer(b), Arg::Buffer(&out), params],
                     ComputeEngine::workgroups_matmul(rows, n, batches),
                 );
@@ -538,7 +538,7 @@ impl Tensor {
                 let params = Arg::Params([n as u32, out_shape.len() as u32, offset as u32, 0]);
                 let meta = as_u32(&[out_shape, src_strides].concat());
                 ctx.dispatch(
-                    "permute",
+                    KernelId::Permute,
                     &[
                         Arg::Buffer(input),
                         Arg::Buffer(&out),
@@ -592,7 +592,7 @@ impl Tensor {
                 let indices = u32_buffer(ctx, &idx32);
                 let params = Arg::Params([idx.len() as u32, row as u32, rows as u32, 0]);
                 ctx.dispatch(
-                    "gather_rows",
+                    KernelId::GatherRows,
                     &[
                         Arg::Buffer(table),
                         Arg::Buffer(&indices),
@@ -626,7 +626,7 @@ impl Tensor {
                 let out = alloc(ctx, n);
                 let params = Arg::Params([ids.numel() as u32, row as u32, rows as u32, 1]);
                 ctx.dispatch(
-                    "gather_rows",
+                    KernelId::GatherRows,
                     &[
                         Arg::Buffer(table),
                         Arg::Buffer(idx),
@@ -658,7 +658,7 @@ impl Tensor {
             (Some((ctx, logits)), Some((_, t))) if rows > 0 && classes > 0 => {
                 let [loss, lse, valid] = [0; 3].map(|_| alloc(ctx, rows));
                 ctx.dispatch(
-                    "cross_entropy_rows",
+                    KernelId::CrossEntropyRows,
                     &[
                         Arg::Buffer(logits),
                         Arg::Buffer(t),
@@ -696,7 +696,7 @@ impl Tensor {
             {
                 let out = alloc(ctx, rows * classes);
                 ctx.dispatch(
-                    "cross_entropy_grad",
+                    KernelId::CrossEntropyGrad,
                     &[
                         Arg::Buffer(logits),
                         Arg::Buffer(t),
@@ -734,7 +734,7 @@ impl Tensor {
             (Some((ctx, log_probs)), Some((_, t))) if rows > 0 && classes > 0 => {
                 let [loss, valid] = [0; 2].map(|_| alloc(ctx, rows));
                 ctx.dispatch(
-                    "nll_rows",
+                    KernelId::NllRows,
                     &[
                         Arg::Buffer(log_probs),
                         Arg::Buffer(t),
@@ -764,7 +764,7 @@ impl Tensor {
             (Some((ctx, grad)), Some((_, t))) if rows * classes > 0 => {
                 let out = alloc(ctx, rows * classes);
                 ctx.dispatch(
-                    "nll_grad",
+                    KernelId::NllGrad,
                     &[
                         Arg::Buffer(t),
                         Arg::Buffer(grad),
@@ -804,7 +804,7 @@ impl Tensor {
                             offset as u32,
                         ];
                         ctx.dispatch(
-                            "copy_block",
+                            KernelId::CopyBlock,
                             &[Arg::Buffer(input), Arg::Buffer(&out), Arg::Params(params)],
                             ComputeEngine::workgroups_1d(outer * block),
                         );
