@@ -7,6 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+- `ferrotensor-trainer`: return precomputed logits gradients directly without allocating and copying a full-logits buffer in `MaskedCrossEntropyNode::backward` and `DpoNode::backward` when the upstream gradient seed is 1 and the logits tensor is non-leaf.
+
 ## [0.7.5] - 2026-12-11
 
 ### Fixed
