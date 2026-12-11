@@ -7,6 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+- `ferrotensor-backend`: fuse the max and sum-exp scans of `masked_cross_entropy` and `softmax` into a single online-softmax pass, cutting global logits/input reads from three passes to two.
+
 ## [0.7.5] - 2026-12-11
 
 ### Fixed
