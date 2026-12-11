@@ -589,26 +589,26 @@ pub fn parse_classify_jsonl(
         if line.trim().is_empty() {
             return Err(format!("line {n}: empty line"));
         }
-        let value: serde_json::Value =
+        let mut value: serde_json::Value =
             serde_json::from_str(line).map_err(|e| format!("line {n}: {e}"))?;
-        let Some(object) = value.as_object() else {
+        let Some(object) = value.as_object_mut() else {
             return Err(format!("line {n}: expected a JSON object"));
         };
-        let text = match object.get("text") {
-            Some(serde_json::Value::String(text)) => text.clone(),
+        let text = match object.remove("text") {
+            Some(serde_json::Value::String(text)) => text,
             Some(_) => return Err(format!("line {n}: \"text\" must be a string")),
             None => return Err(format!("line {n}: missing \"text\"")),
         };
-        let label = match object.get("label") {
-            Some(serde_json::Value::String(label)) => Some(label.clone()),
+        let label = match object.remove("label") {
+            Some(serde_json::Value::String(label)) => Some(label),
             None | Some(serde_json::Value::Null) => None,
             Some(_) => return Err(format!("line {n}: \"label\" must be a string")),
         };
         if require_label && label.is_none() {
             return Err(format!("line {n}: missing \"label\""));
         }
-        let id = match object.get("id") {
-            Some(id @ (serde_json::Value::String(_) | serde_json::Value::Number(_))) => id.clone(),
+        let id = match object.remove("id") {
+            Some(id @ (serde_json::Value::String(_) | serde_json::Value::Number(_))) => id,
             None | Some(serde_json::Value::Null) => serde_json::Value::from(i),
             Some(_) => return Err(format!("line {n}: \"id\" must be a string or a number")),
         };
@@ -620,15 +620,20 @@ pub fn parse_classify_jsonl(
 /// The distinct labels of `records`, sorted in byte order: index `i` of the
 /// result is class `i`.
 pub fn label_names(records: &[ClassifyRecord]) -> Vec<String> {
-    let mut names: Vec<String> = records.iter().filter_map(|r| r.label.clone()).collect();
-    names.sort();
-    names.dedup();
-    names
+    let unique: std::collections::BTreeSet<&str> =
+        records.iter().filter_map(|r| r.label.as_deref()).collect();
+    unique.into_iter().map(str::to_owned).collect()
 }
 
 /// The class index of every record's label in `labels`. Fails, naming the
 /// row, when a record has no label or one that is not in `labels`.
 pub fn label_ids(records: &[ClassifyRecord], labels: &[String]) -> Result<Vec<u32>, String> {
+    let index: std::collections::HashMap<&str, u32> = labels
+        .iter()
+        .enumerate()
+        .rev()
+        .map(|(i, l)| (l.as_str(), i as u32))
+        .collect();
     records
         .iter()
         .enumerate()
@@ -637,10 +642,9 @@ pub fn label_ids(records: &[ClassifyRecord], labels: &[String]) -> Result<Vec<u3
                 .label
                 .as_deref()
                 .ok_or_else(|| format!("row {row} has no label"))?;
-            labels
-                .iter()
-                .position(|l| l == label)
-                .map(|i| i as u32)
+            index
+                .get(label)
+                .copied()
                 .ok_or_else(|| format!("row {row}: unknown label {label:?}"))
         })
         .collect()
