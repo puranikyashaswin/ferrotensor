@@ -7,6 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+- `ferrotensor-backend`: replace double SipHash lookups in `BindGroupCache` with a single-pass non-cryptographic 64-bit hasher plus identity-keyed maps, and skip the `BufferPool::bound` mutex when no oversized pooled buffer is live.
+
 ## [0.7.5] - 2026-12-11
 
 ### Fixed
