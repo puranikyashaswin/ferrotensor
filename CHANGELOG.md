@@ -7,6 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+- `ferrotensor-trainer`: parallelize PiSSA `randomized_svd` matrix-sketch products (`times` by rows, `times_transposed` by columns) with `std::thread::scope`, use a 4-way accumulated `dot` for SIMD vectorization, and exploit symmetry when building the Gram matrix.
+
 ## [0.7.5] - 2026-12-11
 
 ### Fixed
