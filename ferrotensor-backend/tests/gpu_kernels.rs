@@ -2108,6 +2108,47 @@ fn masked_cross_entropy_weighted_scales_each_row() {
 
 #[test]
 #[ignore = "needs a GPU; run with --ignored --test-threads=1"]
+fn online_softmax_and_masked_ce_propagate_nan() {
+    let (_lock, g) = gpu();
+    // Width > 256 so thread 0 visits both a NaN at index 0 and a finite value at index 256.
+    let (rows, vocab) = (2, 300);
+    let mut logits = vec![0.5f32; rows * vocab];
+    logits[0] = f32::NAN;
+    for v in &mut logits[vocab..2 * vocab] {
+        *v = f32::NAN;
+    }
+    let logits_gpu = upload(&logits, &[rows, vocab]);
+
+    let sm_out = zeros(&[rows, vocab]);
+    g.engine.softmax(&g.ctx, &logits_gpu, &sm_out);
+    let sm = read(&sm_out);
+    assert!(
+        sm.iter().all(|v| v.is_nan()),
+        "a NaN logit must poison every softmax output in its row"
+    );
+
+    let targets: Vec<u32> = vec![1, 1];
+    let weights: Vec<f32> = vec![1.0, 1.0];
+    let target_buf = UnifiedTensor::from_bytes(&g.ctx, bytemuck::cast_slice(&targets), &[rows]);
+    let grad = zeros(&[rows, vocab]);
+    let loss = zeros(&[rows]);
+    g.engine.masked_cross_entropy_weighted(
+        &g.ctx,
+        &logits_gpu,
+        &target_buf,
+        &upload(&weights, &[rows]),
+        &grad,
+        &loss,
+    );
+    let losses = read(&loss);
+    assert!(
+        losses.iter().all(|v| !v.is_finite()),
+        "a NaN logit must yield a non-finite cross-entropy loss even when the target logit is finite: {losses:?}"
+    );
+}
+
+#[test]
+#[ignore = "needs a GPU; run with --ignored --test-threads=1"]
 fn sum_squares_partial_adds_up_to_the_squared_norm() {
     let (_lock, g) = gpu();
     let sizes = [

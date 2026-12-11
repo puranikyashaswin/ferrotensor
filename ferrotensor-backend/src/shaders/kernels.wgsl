@@ -339,14 +339,14 @@ fn softmax(@builtin(local_invocation_index) lid: u32, @builtin(workgroup_id) wg:
     for (var i = lid; i < len; i += ROW_WG) {
         let x = sm_input[off + i];
         if (x > mx) {
-            sum = select(0.0, sum * exp(mx - x), sum > 0.0) + 1.0;
+            sum = sum * exp(mx - x) + 1.0;
             mx = x;
         } else {
             sum += exp(x - mx);
         }
     }
     let m_global = row_max(lid, mx);
-    let scaled_sum = select(0.0, sum * exp(mx - m_global), sum > 0.0);
+    let scaled_sum = sum * exp(mx - m_global);
     let inv = 1.0 / row_sum(lid, scaled_sum);
     for (var i = lid; i < len; i += ROW_WG) { sm_out[off + i] = exp(sm_input[off + i] - m_global) * inv; }
 }
@@ -1049,14 +1049,14 @@ fn masked_cross_entropy(@builtin(local_invocation_index) lid: u32, @builtin(work
     for (var i = lid; i < vocab; i += ROW_WG) {
         let x = mce_logits[off + i];
         if (x > m) {
-            se = select(0.0, se * exp(m - x), se > 0.0) + 1.0;
+            se = se * exp(m - x) + 1.0;
             m = x;
         } else {
             se += exp(x - m);
         }
     }
     let m_global = row_max(lid, m);
-    let scaled_se = select(0.0, se * exp(m - m_global), se > 0.0);
+    let scaled_se = se * exp(m - m_global);
     let se_global = row_sum(lid, scaled_se);
     let log_z = m_global + log(se_global);
     let inv = mce_weights[row];
