@@ -1,7 +1,7 @@
 //! The K loop: the 16x16 fragment multiplies of each staged step, and the
 //! order of loads, multiplies and barriers around them.
 
-use super::loader::{load_step, LoaderKind};
+use super::loader::{load_step, LoaderKind, WeightKind};
 use super::{CoopKey, Frag};
 
 /// The 16x16 fragments of one K substep `kk` from the staged tiles `sa` and
@@ -122,7 +122,10 @@ fn compute_step(key: CoopKey, frag: Frag, bufs: (&str, &str)) -> String {
 /// with `prefetch` (and the plain loader, the only one that has a register
 /// form) runs [`pipelined_loop`] instead.
 pub(super) fn main_loop(key: CoopKey, frag: Frag) -> String {
-    if key.tile.prefetch && key.loader == LoaderKind::Plain {
+    if key.tile.prefetch
+        && key.loader == LoaderKind::Plain
+        && (key.weight == WeightKind::F16 || key.b_vec8)
+    {
         return pipelined_loop(key, frag);
     }
     let p0 = ("sa0", "sb0");
@@ -184,6 +187,22 @@ fn prefetch_counts(key: CoopKey) -> (u32, u32) {
 fn prefetch_decls(key: CoopKey) -> String {
     let (na, nb) = prefetch_counts(key);
     let mut s = String::new();
+    match key.weight {
+        WeightKind::F16 => {}
+        WeightKind::Q4 => {
+            s.push_str("  let q4_lg = params[1].z;\n  let q4_groups = (k * n + (1u << q4_lg) - 1u) >> q4_lg;\n  let q4_scales = q4_groups << (q4_lg - 3u);\n");
+        }
+        WeightKind::Q8 => {
+            let (row_dim, other_dim) = if key.transposed_b {
+                ("k", "n")
+            } else {
+                ("n", "k")
+            };
+            s.push_str(&format!(
+                "  let q8_kp = ({row_dim} + 31u) & ~31u;\n  let q8_scales = ({other_dim} * q8_kp) >> 2u;\n"
+            ));
+        }
+    }
     for i in 0..na {
         s.push_str(&if key.a_vec4 {
             format!("  var pa{i} = vec4<f32>(0.0);\n")
@@ -192,11 +211,23 @@ fn prefetch_decls(key: CoopKey) -> String {
         });
     }
     for i in 0..nb {
-        s.push_str(&if key.b_vec8 {
-            format!("  var pb{i} = vec4<u32>(0u);\n")
-        } else {
-            format!("  var pb{i} = 0u;\n")
-        });
+        match key.weight {
+            WeightKind::F16 => {
+                s.push_str(&if key.b_vec8 {
+                    format!("  var pb{i} = vec4<u32>(0u);\n")
+                } else {
+                    format!("  var pb{i} = 0u;\n")
+                });
+            }
+            WeightKind::Q4 => {
+                s.push_str(&format!("  var pb{i} = 0u;\n  var ps{i} = 0u;\n"));
+            }
+            WeightKind::Q8 => {
+                s.push_str(&format!(
+                    "  var pb{i} = vec2<u32>(0u);\n  var ps{i} = 0u;\n"
+                ));
+            }
+        }
     }
     s
 }
@@ -239,11 +270,12 @@ fn prefetch_load(key: CoopKey, k0: &str) -> String {
     }
     for i in 0..nb {
         let off = i * nt;
-        s.push_str(&match (key.b_vec8, key.transposed_b) {
-            (true, true) => {
-                let chunks = bk / 8;
-                format!(
-                    "    {{
+        match key.weight {
+            WeightKind::F16 => s.push_str(&match (key.b_vec8, key.transposed_b) {
+                (true, true) => {
+                    let chunks = bk / 8;
+                    format!(
+                        "    {{
       let idx = li + {off}u;
       let gn = n0 + idx / {chunks}u;
       let gk = k0 + (idx % {chunks}u) * 8u;
@@ -251,12 +283,12 @@ fn prefetch_load(key: CoopKey, k0: &str) -> String {
       if (gn < n && gk < k) {{ pb{i} = b[(gn * k + gk) / 8u]; }}
     }}
 "
-                )
-            }
-            (true, false) => {
-                let chunks = bn / 8;
-                format!(
-                    "    {{
+                    )
+                }
+                (true, false) => {
+                    let chunks = bn / 8;
+                    format!(
+                        "    {{
       let idx = li + {off}u;
       let gk = k0 + idx / {chunks}u;
       let gn = n0 + (idx % {chunks}u) * 8u;
@@ -264,10 +296,10 @@ fn prefetch_load(key: CoopKey, k0: &str) -> String {
       if (gk < k && gn < n) {{ pb{i} = b[(gk * n + gn) / 8u]; }}
     }}
 "
-                )
-            }
-            (false, true) => format!(
-                "    {{
+                    )
+                }
+                (false, true) => format!(
+                    "    {{
       let idx = li + {off}u;
       let gn = n0 + idx / BK;
       let gk = k0 + idx % BK;
@@ -275,9 +307,9 @@ fn prefetch_load(key: CoopKey, k0: &str) -> String {
       if (gn < n && gk < k) {{ pb{i} = b[(gn * k + gk) >> 1u]; }}
     }}
 "
-            ),
-            (false, false) => format!(
-                "    {{
+                ),
+                (false, false) => format!(
+                    "    {{
       let idx = li + {off}u;
       let gk = k0 + idx / BN;
       let gn = n0 + idx % BN;
@@ -285,8 +317,62 @@ fn prefetch_load(key: CoopKey, k0: &str) -> String {
       if (gk < k && gn < n) {{ pb{i} = b[(gk * n + gn) >> 1u]; }}
     }}
 "
-            ),
-        });
+                ),
+            }),
+            WeightKind::Q4 => {
+                let (chunks, coords) = if key.transposed_b {
+                    (
+                        bk / 8,
+                        "      let gn = n0 + idx / {chunks}u;\n      let gk = k0 + (idx % {chunks}u) * 8u;\n      let s = gn * k + gk;\n",
+                    )
+                } else {
+                    (
+                        bn / 8,
+                        "      let gk = k0 + idx / {chunks}u;\n      let gn = n0 + (idx % {chunks}u) * 8u;\n      let s = gk * n + gn;\n",
+                    )
+                };
+                let coords = coords.replace("{chunks}", &chunks.to_string());
+                s.push_str(&format!(
+                    "    {{
+      let idx = li + {off}u;
+{coords}      pb{i} = 0u;
+      ps{i} = 0u;
+      if (gn < n && gk < k) {{
+        pb{i} = b[s >> 3u];
+        ps{i} = b[q4_scales + (s >> q4_lg)];
+      }}
+    }}
+"
+                ));
+            }
+            WeightKind::Q8 => {
+                let (chunks, coords) = if key.transposed_b {
+                    (
+                        bk / 8,
+                        "      let gn = n0 + idx / {chunks}u;\n      let gk = k0 + (idx % {chunks}u) * 8u;\n      let s = gn * q8_kp + gk;\n",
+                    )
+                } else {
+                    (
+                        bn / 8,
+                        "      let gk = k0 + idx / {chunks}u;\n      let gn = n0 + (idx % {chunks}u) * 8u;\n      let s = gk * q8_kp + gn;\n",
+                    )
+                };
+                let coords = coords.replace("{chunks}", &chunks.to_string());
+                s.push_str(&format!(
+                    "    {{
+      let idx = li + {off}u;
+{coords}      pb{i} = vec2<u32>(0u);
+      ps{i} = 0u;
+      if (gn < n && gk < k) {{
+        let wi = s >> 2u;
+        pb{i} = vec2<u32>(b[wi], b[wi + 1u]);
+        ps{i} = b[q8_scales + (s >> 6u)];
+      }}
+    }}
+"
+                ));
+            }
+        }
     }
     s.push_str("    }\n");
     s
@@ -332,15 +418,15 @@ fn prefetch_store(key: CoopKey, k0: &str, (sa, sb): (&str, &str)) -> String {
     }
     for i in 0..nb {
         let off = i * nt;
-        s.push_str(&if key.b_vec8 {
-            // Chunks per row and row stride of the staged tile, as in the loader.
-            let (chunks, stride) = if key.transposed_b {
-                (bk / 8, "AP")
-            } else {
-                (bn / 8, "BP")
-            };
-            format!(
-                "    {{
+        let (chunks, stride) = if key.transposed_b {
+            (bk / 8, "AP")
+        } else {
+            (bn / 8, "BP")
+        };
+        match key.weight {
+            WeightKind::F16 => s.push_str(&if key.b_vec8 {
+                format!(
+                    "    {{
       let w = pb{i};
       let idx = li + {off}u;
       let o = (idx / {chunks}u) * {stride} + (idx % {chunks}u) * 8u;
@@ -358,30 +444,100 @@ fn prefetch_store(key: CoopKey, k0: &str, (sa, sb): (&str, &str)) -> String {
       {sb}[o + 7u] = h3.y;
     }}
 "
-            )
-        } else {
-            // The word came from `e >> 1`: the element is its half `e & 1`,
-            // and a zero word (out of range) gives zero for either half.
-            let (elem, at) = if key.transposed_b {
-                (
-                    "(n0 + idx / BK) * k + k0 + idx % BK",
-                    "(idx / BK) * AP + idx % BK",
                 )
             } else {
-                (
-                    "(k0 + idx / BN) * n + n0 + idx % BN",
-                    "(idx / BN) * BP + idx % BN",
-                )
-            };
-            format!(
-                "    {{
+                // The word came from `e >> 1`: the element is its half `e & 1`,
+                // and a zero word (out of range) gives zero for either half.
+                let (elem, at) = if key.transposed_b {
+                    (
+                        "(n0 + idx / BK) * k + k0 + idx % BK",
+                        "(idx / BK) * AP + idx % BK",
+                    )
+                } else {
+                    (
+                        "(k0 + idx / BN) * n + n0 + idx % BN",
+                        "(idx / BN) * BP + idx % BN",
+                    )
+                };
+                format!(
+                    "    {{
       let idx = li + {off}u;
       let e = {elem};
       {sb}[{at}] = f16(unpack2x16float(pb{i})[e & 1u]);
     }}
 "
-            )
-        });
+                )
+            }),
+            WeightKind::Q4 => s.push_str(&format!(
+                "    {{
+      let p = pb{i};
+      let sm = vec2<f16>(unpack2x16float(ps{i}));
+      let sc = vec4<f16>(sm.x);
+      let mn = vec4<f16>(sm.y);
+      let idx = li + {off}u;
+      let o = (idx / {chunks}u) * {stride} + (idx % {chunks}u) * 8u;
+      let h0 = vec4<f16>(
+        f16(p & 15u),
+        f16((p >> 4u) & 15u),
+        f16((p >> 8u) & 15u),
+        f16((p >> 12u) & 15u)
+      ) * sc + mn;
+      let h1 = vec4<f16>(
+        f16((p >> 16u) & 15u),
+        f16((p >> 20u) & 15u),
+        f16((p >> 24u) & 15u),
+        f16((p >> 28u) & 15u)
+      ) * sc + mn;
+      {sb}[o] = h0.x;
+      {sb}[o + 1u] = h0.y;
+      {sb}[o + 2u] = h0.z;
+      {sb}[o + 3u] = h0.w;
+      {sb}[o + 4u] = h1.x;
+      {sb}[o + 5u] = h1.y;
+      {sb}[o + 6u] = h1.z;
+      {sb}[o + 7u] = h1.w;
+    }}
+"
+            )),
+            WeightKind::Q8 => {
+                let blk_expr = if key.transposed_b {
+                    format!("((n0 + idx / {chunks}u) * q8_kp + k0 + (idx % {chunks}u) * 8u) >> 5u")
+                } else {
+                    format!("((k0 + idx / {chunks}u) * q8_kp + n0 + (idx % {chunks}u) * 8u) >> 5u")
+                };
+                s.push_str(&format!(
+                    "    {{
+      let w0 = bitcast<i32>(pb{i}.x);
+      let w1 = bitcast<i32>(pb{i}.y);
+      let idx = li + {off}u;
+      let blk = {blk_expr};
+      let sc = vec4<f16>(vec2<f16>(unpack2x16float(ps{i}))[blk & 1u]);
+      let o = (idx / {chunks}u) * {stride} + (idx % {chunks}u) * 8u;
+      let h0 = vec4<f16>(
+        f16(extractBits(w0, 0u, 8u)),
+        f16(extractBits(w0, 8u, 8u)),
+        f16(extractBits(w0, 16u, 8u)),
+        f16(extractBits(w0, 24u, 8u))
+      ) * sc;
+      let h1 = vec4<f16>(
+        f16(extractBits(w1, 0u, 8u)),
+        f16(extractBits(w1, 8u, 8u)),
+        f16(extractBits(w1, 16u, 8u)),
+        f16(extractBits(w1, 24u, 8u))
+      ) * sc;
+      {sb}[o] = h0.x;
+      {sb}[o + 1u] = h0.y;
+      {sb}[o + 2u] = h0.z;
+      {sb}[o + 3u] = h0.w;
+      {sb}[o + 4u] = h1.x;
+      {sb}[o + 5u] = h1.y;
+      {sb}[o + 6u] = h1.z;
+      {sb}[o + 7u] = h1.w;
+    }}
+"
+                ));
+            }
+        }
     }
     s.push_str("    }\n");
     s
@@ -453,7 +609,10 @@ fn pipelined_loop(key: CoopKey, frag: Frag) -> String {
 #[allow(clippy::expect_used, clippy::panic)]
 mod tests {
     use super::super::{
-        epilogue::EpilogueKind, immediate_source, loader::LoaderKind, source, CoopKey, CoopTile,
+        epilogue::EpilogueKind,
+        immediate_source,
+        loader::{LoaderKind, WeightKind},
+        source, CoopKey, CoopTile,
     };
 
     /// Every pipelined tile in every layout and staging-load variant.
@@ -469,6 +628,7 @@ mod tests {
                                 transposed_b,
                                 a_vec4,
                                 b_vec8,
+                                weight: WeightKind::F16,
                                 loader: LoaderKind::Plain,
                                 epilogue: EpilogueKind::AlphaBeta,
                                 grouped,
@@ -558,6 +718,7 @@ mod tests {
             transposed_b: false,
             a_vec4: true,
             b_vec8: true,
+            weight: WeightKind::F16,
             loader: LoaderKind::Plain,
             epilogue: EpilogueKind::AlphaBeta,
             grouped: false,

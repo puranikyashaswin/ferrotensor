@@ -626,6 +626,32 @@ impl ComputeEngine {
         [a, b, out]: [&UnifiedTensor; 3],
         ep: Epilogue,
     ) -> Option<SmallMLaunch> {
+        let coop_layout = match layout {
+            Layout::Plain => Some(false),
+            Layout::TransposedB => Some(true),
+            Layout::TransposedA => None,
+        };
+        // Keep the specialized few-row Q4 matvec for small plain Q4 products
+        // (such as chunked prefill up to 16 rows); larger Q4 products and all
+        // Q4 backward passes (TransposedB) use cooperative matrices when active.
+        let keep_q4_rows = b.dtype == DType::Q4
+            && matches!(layout, Layout::Plain)
+            && ep == Epilogue::STORE
+            && self.q4_rows_routes(ctx, b, (m, k), 16);
+        if !keep_q4_rows {
+            if let Some(transposed_b) = coop_layout.filter(|_| self.coop_routes(b.dtype, (m, k, n)))
+            {
+                if self.matmul_coop(
+                    ctx,
+                    (transposed_b, LoaderKind::Plain),
+                    (m, k, n),
+                    [a, b, out],
+                    ep,
+                ) {
+                    return None;
+                }
+            }
+        }
         if b.dtype == DType::Q8 {
             assert!(
                 !matches!(layout, Layout::TransposedA),
@@ -633,22 +659,6 @@ impl ComputeEngine {
             );
             let transposed_b = matches!(layout, Layout::TransposedB);
             return self.matmul_q8(ctx, transposed_b, (m, k, n), [a, b, out], ep);
-        }
-        let coop_layout = match layout {
-            Layout::Plain => Some(false),
-            Layout::TransposedB => Some(true),
-            Layout::TransposedA => None,
-        };
-        if let Some(transposed_b) = coop_layout.filter(|_| self.coop_routes(b.dtype, (m, k, n))) {
-            if self.matmul_coop(
-                ctx,
-                (transposed_b, LoaderKind::Plain),
-                (m, k, n),
-                [a, b, out],
-                ep,
-            ) {
-                return None;
-            }
         }
         if let Some((transposed_b, tile)) = self.skinny_route(layout, b.dtype, (m, n)) {
             self.matmul_skinny(ctx, transposed_b, (m, k, n), [a, b, out], tile, ep);
