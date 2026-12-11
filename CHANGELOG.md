@@ -7,6 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+- `ferrotensor`: parallelize CPU `matmul` across cores with a cache-blocked 4-row microkernel (preserving exact `k`-summation order), add a contiguous fast path for CPU `binary` ops, and halve `exp()` evaluations in CPU `softmax`.
+
 ## [0.7.5] - 2026-12-11
 
 ### Fixed
