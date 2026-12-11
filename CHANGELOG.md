@@ -7,6 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+- `ferrotensor-trainer`: batch pass-1 log-probability readbacks across all passes of `dpo_loss` into one `UnifiedTensor::read_many` sync and skip the discarded pass-2 `row_loss` GPU-to-CPU readback (2K syncs -> 1 sync).
+
 ## [0.7.5] - 2026-12-11
 
 ### Fixed
