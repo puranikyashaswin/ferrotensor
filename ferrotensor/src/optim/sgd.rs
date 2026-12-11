@@ -3,8 +3,10 @@
 //! Stochastic Gradient Descent with optional momentum, Nesterov momentum and
 //! weight decay. Updates run as tensor ops on the parameters' device.
 
+use std::sync::Arc;
+
 use super::Optimizer;
-use crate::tensor::{no_grad, Tensor};
+use crate::tensor::{no_grad, Storage, Tensor};
 
 /// Stochastic Gradient Descent optimizer.
 ///
@@ -73,10 +75,62 @@ impl SGD {
 }
 
 impl Optimizer for SGD {
+    #[expect(
+        clippy::expect_used,
+        reason = "lock poisoning means another thread panicked while holding the lock"
+    )]
     fn step(&mut self) {
         no_grad(|| {
             for (param, velocity) in self.params.iter().zip(&mut self.velocities) {
                 let Some(mut g) = param.grad() else { continue };
+                if let (Storage::Cpu(p_lock), Storage::Cpu(g_lock)) = (&*param.storage, &*g.storage)
+                {
+                    if !Arc::ptr_eq(&param.storage, &g.storage) {
+                        let mut p_vals = p_lock.write().expect("tensor lock poisoned");
+                        let g_vals = g_lock.read().expect("tensor lock poisoned");
+                        if self.momentum != 0.0 {
+                            let is_new = velocity.is_none();
+                            let v_tensor = velocity.take().unwrap_or_else(|| param.zeros_like());
+                            if let Storage::Cpu(v_lock) = &*v_tensor.storage {
+                                let mut v_vals = v_lock.write().expect("tensor lock poisoned");
+                                for ((pv, &gv), vv) in
+                                    p_vals.iter_mut().zip(g_vals.iter()).zip(v_vals.iter_mut())
+                                {
+                                    let grad = if self.weight_decay != 0.0 {
+                                        gv + self.weight_decay * *pv
+                                    } else {
+                                        gv
+                                    };
+                                    *vv = if is_new {
+                                        grad
+                                    } else {
+                                        *vv * self.momentum + grad
+                                    };
+                                    let step = if self.nesterov {
+                                        grad + self.momentum * *vv
+                                    } else {
+                                        *vv
+                                    };
+                                    *pv -= self.lr * step;
+                                }
+                                drop(v_vals);
+                                *velocity = Some(v_tensor);
+                                continue;
+                            }
+                            *velocity = Some(v_tensor);
+                        } else {
+                            for (pv, &gv) in p_vals.iter_mut().zip(g_vals.iter()) {
+                                let grad = if self.weight_decay != 0.0 {
+                                    gv + self.weight_decay * *pv
+                                } else {
+                                    gv
+                                };
+                                *pv -= self.lr * grad;
+                            }
+                            continue;
+                        }
+                    }
+                }
                 if self.weight_decay != 0.0 {
                     g = g.add(&param.mul_scalar(self.weight_decay));
                 }

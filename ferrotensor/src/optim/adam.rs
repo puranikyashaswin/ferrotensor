@@ -3,8 +3,10 @@
 //! Adam with decoupled weight decay. Updates run as tensor ops on the
 //! parameters' device.
 
+use std::sync::Arc;
+
 use super::{clip_grad_norm, Optimizer};
-use crate::tensor::{no_grad, Tensor};
+use crate::tensor::{no_grad, Storage, Tensor};
 
 /// AdamW optimizer - Adam with decoupled weight decay.
 ///
@@ -110,6 +112,10 @@ impl AdamW {
 }
 
 impl Optimizer for AdamW {
+    #[expect(
+        clippy::expect_used,
+        reason = "lock poisoning means another thread panicked while holding the lock"
+    )]
     fn step(&mut self) {
         if let Some(max_norm) = self.max_grad_norm {
             clip_grad_norm(&self.params, max_norm);
@@ -118,22 +124,61 @@ impl Optimizer for AdamW {
         let t = self.t as i32;
         let bias1 = 1.0 - self.beta1.powi(t);
         let bias2 = 1.0 - self.beta2.powi(t);
+        let step_size = self.lr / bias1;
+        let inv_bias2 = 1.0 / bias2;
+        let one_minus_b1 = 1.0 - self.beta1;
+        let one_minus_b2 = 1.0 - self.beta2;
+        let decay = 1.0 - self.lr * self.weight_decay;
         no_grad(|| {
             for (param, moments) in self.params.iter().zip(&mut self.moments) {
                 let Some(g) = param.grad() else { continue };
                 let (m, v) = moments
                     .take()
                     .unwrap_or_else(|| (param.zeros_like(), param.zeros_like()));
-                let m = m
-                    .mul_scalar(self.beta1)
-                    .add(&g.mul_scalar(1.0 - self.beta1));
+                if let (
+                    Storage::Cpu(p_lock),
+                    Storage::Cpu(g_lock),
+                    Storage::Cpu(m_lock),
+                    Storage::Cpu(v_lock),
+                ) = (&*param.storage, &*g.storage, &*m.storage, &*v.storage)
+                {
+                    if !Arc::ptr_eq(&param.storage, &g.storage) {
+                        let mut p_vals = p_lock.write().expect("tensor lock poisoned");
+                        let g_vals = g_lock.read().expect("tensor lock poisoned");
+                        let mut m_vals = m_lock.write().expect("tensor lock poisoned");
+                        let mut v_vals = v_lock.write().expect("tensor lock poisoned");
+                        for (((pv, &gv), mv), vv) in p_vals
+                            .iter_mut()
+                            .zip(g_vals.iter())
+                            .zip(m_vals.iter_mut())
+                            .zip(v_vals.iter_mut())
+                        {
+                            *mv = *mv * self.beta1 + gv * one_minus_b1;
+                            *vv = *vv * self.beta2 + (gv * gv) * one_minus_b2;
+                            let denom = (*vv * inv_bias2).sqrt() + self.eps;
+                            let update = (*mv * step_size) / denom;
+                            *pv = if self.weight_decay != 0.0 {
+                                *pv * decay - update
+                            } else {
+                                *pv - update
+                            };
+                        }
+                        drop((p_vals, g_vals, m_vals, v_vals));
+                        *moments = Some((m, v));
+                        continue;
+                    }
+                }
+                let m = m.mul_scalar(self.beta1).add(&g.mul_scalar(one_minus_b1));
                 let v = v
                     .mul_scalar(self.beta2)
-                    .add(&g.square().mul_scalar(1.0 - self.beta2));
-                let denom = v.div_scalar(bias2).sqrt().add_scalar(self.eps);
-                let update = m.div_scalar(bias1).div(&denom).mul_scalar(self.lr);
-                let decayed = param.mul_scalar(1.0 - self.lr * self.weight_decay);
-                param.assign(&decayed.sub(&update));
+                    .add(&g.square().mul_scalar(one_minus_b2));
+                let denom = v.mul_scalar(inv_bias2).sqrt().add_scalar(self.eps);
+                let update = m.mul_scalar(step_size).div(&denom);
+                if self.weight_decay != 0.0 {
+                    param.assign(&param.mul_scalar(decay).sub(&update));
+                } else {
+                    param.assign(&param.sub(&update));
+                }
                 *moments = Some((m, v));
             }
         });

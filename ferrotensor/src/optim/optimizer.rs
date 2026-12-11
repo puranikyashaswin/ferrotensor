@@ -1,6 +1,6 @@
 //! Optimizer Trait and gradient clipping.
 
-use crate::tensor::{no_grad, Tensor};
+use crate::tensor::{no_grad, Storage, Tensor};
 
 /// Base trait for all optimizers.
 pub trait Optimizer {
@@ -33,9 +33,38 @@ pub trait Optimizer {
 /// let g = w.grad().unwrap().to_vec();
 /// assert!((g[0] - 0.6).abs() < 1e-5 && (g[1] - 0.8).abs() < 1e-5);
 /// ```
+#[expect(
+    clippy::expect_used,
+    reason = "lock poisoning means another thread panicked while holding the lock"
+)]
 pub fn clip_grad_norm(params: &[Tensor], max_norm: f32) -> f32 {
     no_grad(|| {
         let grads: Vec<Tensor> = params.iter().filter_map(Tensor::grad).collect();
+        if grads.is_empty() {
+            return 0.0;
+        }
+        let all_cpu = grads.iter().all(|g| matches!(&*g.storage, Storage::Cpu(_)));
+        if all_cpu {
+            let mut sum_sq = 0.0f32;
+            for g in &grads {
+                if let Storage::Cpu(lock) = &*g.storage {
+                    let vals = lock.read().expect("tensor lock poisoned");
+                    sum_sq += vals.iter().map(|&x| x * x).sum::<f32>();
+                }
+            }
+            let total = sum_sq.sqrt();
+            if total > max_norm {
+                let scale = max_norm / (total + 1e-6);
+                for g in &grads {
+                    if let Storage::Cpu(lock) = &*g.storage {
+                        for x in lock.write().expect("tensor lock poisoned").iter_mut() {
+                            *x *= scale;
+                        }
+                    }
+                }
+            }
+            return total;
+        }
         // Add the per-parameter squared norms on the device and read the total
         // back once, so a GPU run syncs once instead of once per parameter.
         let total = grads
@@ -54,10 +83,20 @@ pub fn clip_grad_norm(params: &[Tensor], max_norm: f32) -> f32 {
 }
 
 /// Clamp every gradient element to `[-clip, clip]`.
+#[expect(
+    clippy::expect_used,
+    reason = "lock poisoning means another thread panicked while holding the lock"
+)]
 pub fn clip_grad_value(params: &[Tensor], clip: f32) {
     no_grad(|| {
         for g in params.iter().filter_map(Tensor::grad) {
-            g.assign(&g.clamp(-clip, clip));
+            if let Storage::Cpu(lock) = &*g.storage {
+                for x in lock.write().expect("tensor lock poisoned").iter_mut() {
+                    *x = x.clamp(-clip, clip);
+                }
+            } else {
+                g.assign(&g.clamp(-clip, clip));
+            }
         }
     })
 }

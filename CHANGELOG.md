@@ -7,6 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+- `ferrotensor`: fuse CPU `AdamW`, `SGD`, `clip_grad_norm`, `clip_grad_value`, and `Tensor::assign` in place to eliminate per-parameter intermediate buffer allocations, and fold `lr / bias1` and zero-weight-decay fast paths into `AdamW::step`.
+
 ## [0.7.5] - 2026-12-11
 
 ### Fixed
