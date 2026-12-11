@@ -283,11 +283,13 @@ fn matmul_with_q4_b_matches_cpu() {
         let w_dq = q4_round(&w, k, n, Q4Group::DEFAULT);
         quant_err = quant_err.max(max_abs_diff(&w_dq, &w));
 
+        let coop_q4 = g.engine.coop_matmul_active() && m >= 2 && k >= 16 && n >= 16;
+        let (atol, rtol) = if coop_q4 { (2e-3, 2e-3) } else { (1e-4, 1e-4) };
         let y = zeros(&[m, n]);
         g.engine.matmul_q4b(&g.ctx, &upload(&x, &[m, k]), &w_q, &y);
         let want = cpu_matmul(&x, &w_dq, m, k, n);
         let got = read(&y);
-        assert_close(&format!("matmul_q4b {m}x{k}x{n}"), &got, &want, 1e-4, 1e-4);
+        assert_close(&format!("matmul_q4b {m}x{k}x{n}"), &got, &want, atol, rtol);
         fwd_diff = fwd_diff.max(max_abs_diff(&got, &want));
         quant_effect = quant_effect.max(max_abs_diff(&got, &cpu_matmul(&x, &w, m, k, n)));
 
@@ -301,8 +303,8 @@ fn matmul_with_q4_b_matches_cpu() {
             &format!("matmul_bt_q4b {m}x{n}x{k}"),
             &got,
             &want,
-            1e-4,
-            1e-4,
+            atol,
+            rtol,
         );
         bwd_diff = bwd_diff.max(max_abs_diff(&got, &want));
     }
@@ -348,14 +350,16 @@ fn matmul_with_q4_b_matches_cpu_for_every_group_size() {
             );
             let w_dq = q4_round(&w, k, n, group);
 
+            let coop_q4 = g.engine.coop_matmul_active() && m >= 2 && k >= 16 && n >= 16;
+            let (atol, rtol) = if coop_q4 { (2e-3, 2e-3) } else { (1e-4, 1e-4) };
             let y = zeros(&[m, n]);
             g.engine.matmul_q4b(&g.ctx, &upload(&x, &[m, k]), &w_q, &y);
             assert_close(
                 &format!("matmul_q4b G={size} {m}x{k}x{n}"),
                 &read(&y),
                 &cpu_matmul(&x, &w_dq, m, k, n),
-                1e-4,
-                1e-4,
+                atol,
+                rtol,
             );
 
             let dy = rand_vec(m * n, 1700 + seed as u64);
@@ -366,8 +370,8 @@ fn matmul_with_q4_b_matches_cpu_for_every_group_size() {
                 &format!("matmul_bt_q4b G={size} {m}x{n}x{k}"),
                 &read(&dx),
                 &cpu_matmul(&dy, &transpose(&w_dq, k, n), m, n, k),
-                1e-4,
-                1e-4,
+                atol,
+                rtol,
             );
         }
     }
@@ -514,6 +518,8 @@ fn few_row_q4_products_match_the_f64_reference_and_the_one_row_kernel() {
         let w_dq = q4::dequantize(&words, k, n, Q4Group::DEFAULT);
         let w_q = UnifiedTensor::from_q4_words(&g.ctx, &words, [k, n], Q4Group::DEFAULT).unwrap();
         for m in [2usize, 3, 4, 5, 8, 9, 16, 17, 20] {
+            let coop_q4 = g.engine.coop_matmul_active() && m > 16 && k >= 16 && n >= 16;
+            let tol = if coop_q4 { 2e-3 } else { 1e-4 };
             let x = rand_vec(m * k, 2000 + (seed * 31 + m) as u64);
             let xt = upload(&x, &[m, k]);
             let y = zeros(&[m, n]);
@@ -532,10 +538,10 @@ fn few_row_q4_products_match_the_f64_reference_and_the_one_row_kernel() {
                     let err = (f64::from(gv) - want).abs();
                     worst = worst.max(err);
                     assert!(
-                        err <= 1e-4 + 1e-4 * want.abs(),
+                        err <= tol + tol * want.abs(),
                         "{m}x{k}x{n} row {r} column {c}: got {gv}, want {want}"
                     );
-                    if apple && k % 64 == 0 {
+                    if apple && k % 64 == 0 && !coop_q4 {
                         let diff = (gv - one[c]).abs();
                         assert!(
                             diff <= 1e-5 + 1e-5 * one[c].abs(),
@@ -791,7 +797,18 @@ fn matmul_with_b_along_k_matches_cpu_at_odd_shapes() {
         let w_q = UnifiedTensor::from_f32_as_q4(&g.ctx, &b, &[k, n], Q4Group::DEFAULT).unwrap();
         let out = zeros(&[m, n]);
         g.engine.matmul_q4b(&g.ctx, &a_up, &w_q, &out);
-        check("matmul_q4b", &out, &q4_round(&b, k, n, Q4Group::DEFAULT));
+        let q4_dq = q4_round(&b, k, n, Q4Group::DEFAULT);
+        if g.engine.coop_matmul_active() && m >= 2 && k >= 16 && n >= 16 {
+            assert_close(
+                &format!("matmul_q4b {m}x{k}x{n}"),
+                &read(&out),
+                &cpu_matmul(&a, &q4_dq, m, k, n),
+                2e-3,
+                2e-3,
+            );
+        } else {
+            check("matmul_q4b", &out, &q4_dq);
+        }
     }
 }
 
@@ -5786,28 +5803,35 @@ fn q8_tile_kernel_matches_f64_for_many_rows() {
             let a = rand_vec(m * k, 12_100 + 200 * seed + m as u64);
             let a_up = upload(&a, &[m, k]);
             let want = f64_matmul(&a, &seen, (m, k, n), false);
+            let coop_q8 = g.engine.coop_matmul_active() && k >= 16 && n >= 16;
             for path in [MatmulPath::Auto, MatmulPath::Previous] {
                 let out = zeros(&[m, n]);
                 g.engine
                     .matmul_with_path(&g.ctx, false, &a_up, &b, &out, path)
                     .unwrap();
+                let (atol, rtol) = if coop_q8 && matches!(path, MatmulPath::Auto) {
+                    (3e-3, 3e-3)
+                } else {
+                    (2e-4, 1e-4)
+                };
                 assert_close(
                     &format!("q8 {m}x{k}x{n} {path:?}"),
                     &read(&out),
                     &want,
-                    2e-4,
-                    1e-4,
+                    atol,
+                    rtol,
                 );
             }
             // The public wrapper takes the same route as Auto.
             let out = zeros(&[m, n]);
             g.engine.matmul_q8b(&g.ctx, &a_up, &b, &out);
+            let (atol, rtol) = if coop_q8 { (3e-3, 3e-3) } else { (2e-4, 1e-4) };
             assert_close(
                 &format!("matmul_q8b {m}x{k}x{n}"),
                 &read(&out),
                 &want,
-                2e-4,
-                1e-4,
+                atol,
+                rtol,
             );
         }
     }
@@ -5853,6 +5877,9 @@ fn q8_input_gradient_matches_f64_of_the_decoded_weights() {
             let dy_up = upload(&dy, &[m, n]);
             // a is [M, N], the reduction runs over N, out is [M, K].
             let product = f64_matmul(&dy, &seen, (m, n, k), true);
+            let coop_q8 = g.engine.coop_matmul_active() && m >= 2 && k >= 16 && n >= 16;
+            // Cooperative Q8 stages f16 operands; rounding over N terms scales with sqrt(N).
+            let coop_tol = (1e-4 * (n as f32).sqrt()).max(5e-3);
             for path in [MatmulPath::Auto, MatmulPath::Previous] {
                 let out = upload(&vec![f32::NAN; m * k], &[m, k]);
                 let launch = g
@@ -5862,23 +5889,33 @@ fn q8_input_gradient_matches_f64_of_the_decoded_weights() {
                 if path == MatmulPath::Previous {
                     assert_eq!(launch, None, "{name}: the tile kernel is no small-M launch");
                 }
+                let (atol, rtol) = if coop_q8 && matches!(path, MatmulPath::Auto) {
+                    (coop_tol, 5e-3)
+                } else {
+                    (2e-4, 1e-4)
+                };
                 assert_close(
                     &format!("q8 dX {name} {m}x{n}x{k} {path:?}"),
                     &read(&out),
                     &product,
-                    2e-4,
-                    1e-4,
+                    atol,
+                    rtol,
                 );
             }
             // The public wrapper takes the same route as Auto.
             let out = upload(&vec![f32::NAN; m * k], &[m, k]);
             g.engine.matmul_bt_q8b(&g.ctx, &dy_up, &b, &out);
+            let (atol, rtol) = if coop_q8 {
+                (coop_tol, 5e-3)
+            } else {
+                (2e-4, 1e-4)
+            };
             assert_close(
                 &format!("matmul_bt_q8b {name} {m}x{n}x{k}"),
                 &read(&out),
                 &product,
-                2e-4,
-                1e-4,
+                atol,
+                rtol,
             );
             // The accumulate and blend epilogues: the autograd graph
             // accumulates the gradients of a tensor used twice this way.
@@ -5895,8 +5932,8 @@ fn q8_input_gradient_matches_f64_of_the_decoded_weights() {
                     &format!("matmul_bt_into {label} {name} {m}x{n}x{k}"),
                     &read(&out),
                     &want,
-                    2e-4,
-                    1e-4,
+                    atol,
+                    rtol,
                 );
             }
         }

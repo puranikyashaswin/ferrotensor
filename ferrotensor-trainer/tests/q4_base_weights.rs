@@ -258,17 +258,23 @@ fn max_abs_diff(x: &[f32], y: &[f32]) -> f32 {
 }
 
 /// Asserts the 4-bit pass equals the dequantised-f32 pass to f32
-/// tolerance and prints the largest differences.
-fn assert_matches(label: &str, q: &Pass, r: &Pass) {
-    let (d, at) = worst(&q.logits, &r.logits, 1e-3);
+/// tolerance (or f16 cooperative-matrix tolerance when `coop` is active)
+/// and prints the largest differences.
+fn assert_matches(label: &str, q: &Pass, r: &Pass, coop: bool) {
+    let (logit_rel, logit_abs, loss_rel, grad_rel, grad_abs) = if coop {
+        (1e-2, 1e-2, 2e-3, 2e-2, 5e-3)
+    } else {
+        (1e-3, 1e-4, 1e-4, 1e-3, 1e-5)
+    };
+    let (d, at) = worst(&q.logits, &r.logits, logit_rel);
     assert!(
-        d <= 1e-4,
+        d <= logit_abs,
         "{label}: logit {at}: 4-bit {} vs dequantised f32 {}",
         q.logits[at],
         r.logits[at]
     );
     assert!(
-        (q.loss - r.loss).abs() <= 1e-4 * r.loss.abs(),
+        (q.loss - r.loss).abs() <= loss_rel * r.loss.abs(),
         "{label}: loss 4-bit {} vs dequantised f32 {}",
         q.loss,
         r.loss
@@ -286,9 +292,9 @@ fn assert_matches(label: &str, q: &Pass, r: &Pass) {
             );
         };
         assert!(y.iter().any(|v| *v != 0.0), "{label}: {name} is all zero");
-        let (d, at) = worst(x, y, 1e-3);
+        let (d, at) = worst(x, y, grad_rel);
         assert!(
-            d <= 1e-5,
+            d <= grad_abs,
             "{label}: {name}[{at}]: 4-bit {} vs dequantised f32 {}",
             x[at],
             y[at]
@@ -337,7 +343,7 @@ fn compare_with_dequantised(tag: &str, rows: &[Vec<u32>], targets: &[Vec<u32>]) 
     }
     let q = pass(&gpu, &m_q4, rows, targets);
     let r = pass(&gpu, &m_ref, rows, targets);
-    assert_matches(tag, &q, &r);
+    assert_matches(tag, &q, &r, gpu.engine.coop_matmul_active());
     let o = pass(&gpu, &m_orig, rows, targets);
     report(&format!(
         "{tag}: quantisation effect (not a check): loss 4-bit {} vs original f32 weights {} (diff {:+.3e}, {:+.3}%), max |logit diff| {:.3e}",
@@ -495,7 +501,12 @@ fn q4_selection_matches_dequantising_exactly_those_weights() {
     let (rows, targets) = three_rows();
     let q = pass(&gpu, &m_q4, &rows, &targets);
     let r = pass(&gpu, &m_ref, &rows, &targets);
-    assert_matches("attn and head at 4 bits, groups of 16", &q, &r);
+    assert_matches(
+        "attn and head at 4 bits, groups of 16",
+        &q,
+        &r,
+        gpu.engine.coop_matmul_active(),
+    );
 }
 
 #[test]
@@ -664,9 +675,14 @@ fn q4_kv_cache_generation_matches_dequantised_f32() {
     let prompt = &pattern_sequence()[..5];
     let (tq, lq) = generate(&gpu, &m_q4, prompt, 10);
     let (tr, lr) = generate(&gpu, &m_ref, prompt, 10);
-    let (d, at) = worst(&lq, &lr, 1e-3);
+    let (rel, abs) = if gpu.engine.coop_matmul_active() {
+        (1e-2, 1e-2)
+    } else {
+        (1e-3, 1e-4)
+    };
+    let (d, at) = worst(&lq, &lr, rel);
     assert!(
-        d <= 1e-4,
+        d <= abs,
         "logit {at}: 4-bit {} vs dequantised f32 {}",
         lq[at],
         lr[at]
@@ -677,9 +693,9 @@ fn q4_kv_cache_generation_matches_dequantised_f32() {
     all.extend_from_slice(&tq[..tq.len() - 1]);
     let full = host(&gpu, &m_q4.forward(&gpu.engine, &all, 0, None, None));
     let full_rows = &full[(prompt.len() - 1) * VOCAB..];
-    let (d, at) = worst(&lq, full_rows, 1e-3);
+    let (d, at) = worst(&lq, full_rows, rel);
     assert!(
-        d <= 1e-4,
+        d <= abs,
         "logit {at}: cached {} vs full {}",
         lq[at],
         full_rows[at]
