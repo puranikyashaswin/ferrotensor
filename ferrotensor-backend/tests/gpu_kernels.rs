@@ -2907,6 +2907,23 @@ fn optimizers_match_cpu() {
     assert_close("adamw m", &read(&tm), &wm, 1e-6, 1e-5);
     assert_close("adamw v", &read(&tv), &wv, 1e-6, 1e-5);
     assert_close("adamw w", &read(&tw), &ww, 1e-5, 1e-4);
+
+    // Large step count t where bias correction approaches 1.0 in f64.
+    let p_late = AdamParams { t: 10_000.0, ..p };
+    let (tw2, tm2, tv2) = (upload(&w, &[n]), upload(&m0, &[n]), upload(&v0, &[n]));
+    g.engine
+        .adamw_update(&g.ctx, &tw2, &upload(&grad, &[n]), &tm2, &tv2, &p_late);
+    let ib1 = (1.0 / (1.0 - f64::from(p_late.beta1).powf(f64::from(p_late.t)))) as f32;
+    let ib2 = (1.0 / (1.0 - f64::from(p_late.beta2).powf(f64::from(p_late.t)))) as f32;
+    let mut ww2 = vec![0.0; n];
+    for i in 0..n {
+        let m = p_late.beta1 * m0[i] + (1.0 - p_late.beta1) * grad[i];
+        let v = p_late.beta2 * v0[i] + (1.0 - p_late.beta2) * grad[i] * grad[i];
+        let mh = m * ib1;
+        let vh = v * ib2;
+        ww2[i] = w[i] - p_late.lr * (mh / (vh.sqrt() + p_late.eps) + p_late.weight_decay * w[i]);
+    }
+    assert_close("adamw late w", &read(&tw2), &ww2, 1e-5, 1e-4);
 }
 
 /// A range whose end does not fit the kernel's 32-bit index is an error, and
