@@ -1334,5 +1334,8 @@ mod tests {
         assert_eq!(out[1], &a_bytes[..6]);
         assert_eq!(out[2], &b_bytes[..8]);
         assert_eq!(out[3], b_bytes);
+        let empty =
+            pollster::block_on(super::UnifiedTensor::read_many_prefixes(&ctx, &[])).unwrap();
+        assert!(empty.is_empty());
     }
 }
