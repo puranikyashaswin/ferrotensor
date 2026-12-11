@@ -7,6 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+- `ferrotensor-backend`: cache the query row in workgroup memory in `qwen4_scores`, use 2-pass online softmax in `qwen4_softmax`, tile attention weights in workgroup memory in `qwen4_pv`, and precompute `1.0 / l_sum` in `qwen4_decode_reduce`.
+
 ## [0.7.5] - 2026-12-11
 
 ### Fixed
