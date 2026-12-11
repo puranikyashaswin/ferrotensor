@@ -7,6 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+- `ferrotensor`: compile tensor API WGSL pipelines lazily on first use (`OnceLock` indexed by `KernelId`), defer fused placeholder buffer allocation until fusion runs, and build bind-group entries on the stack without per-dispatch `Vec` allocations or `HashMap` lookups.
+
 ## [0.7.5] - 2026-12-11
 
 ### Fixed

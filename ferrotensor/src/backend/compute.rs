@@ -1,12 +1,71 @@
 //! Compute Engine - GPU Kernel Dispatch
 //!
-//! Compiles the WGSL kernels once per device and dispatches them.
+//! Compiles each WGSL kernel lazily on first use and dispatches them.
 
 use std::borrow::Cow;
-use std::collections::HashMap;
-use wgpu::{BindGroup, BindGroupLayout, BindingResource, CommandEncoder, ComputePipeline, Device};
+use std::sync::OnceLock;
+use wgpu::{
+    BindGroup, BindGroupEntry, BindGroupLayout, CommandEncoder, ComputePipeline, Device,
+    ShaderModule,
+};
 
 use super::KERNELS_WGSL;
+
+/// Entry points compiled from [`KERNELS_WGSL`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(usize)]
+pub(crate) enum KernelId {
+    Unary = 0,
+    Binary = 1,
+    WhereSelect = 2,
+    Reduce = 3,
+    ReduceAll = 4,
+    ArgReduce = 5,
+    Softmax = 6,
+    Matmul = 7,
+    Permute = 8,
+    GatherRows = 9,
+    SortIds = 10,
+    ScatterRows = 11,
+    CopyBlock = 12,
+    CrossEntropyRows = 13,
+    CrossEntropyGrad = 14,
+    NllRows = 15,
+    NllGrad = 16,
+    Fused = 17,
+}
+
+impl KernelId {
+    /// Entry point name in [`KERNELS_WGSL`].
+    pub(crate) const fn name(self) -> &'static str {
+        KERNEL_NAMES[self as usize]
+    }
+
+    /// Look up a kernel id by its WGSL entry point name.
+    pub(crate) fn from_name(name: &str) -> Option<Self> {
+        match name {
+            "unary" => Some(Self::Unary),
+            "binary" => Some(Self::Binary),
+            "where_select" => Some(Self::WhereSelect),
+            "reduce" => Some(Self::Reduce),
+            "reduce_all" => Some(Self::ReduceAll),
+            "arg_reduce" => Some(Self::ArgReduce),
+            "softmax" => Some(Self::Softmax),
+            "matmul" => Some(Self::Matmul),
+            "permute" => Some(Self::Permute),
+            "gather_rows" => Some(Self::GatherRows),
+            "sort_ids" => Some(Self::SortIds),
+            "scatter_rows" => Some(Self::ScatterRows),
+            "copy_block" => Some(Self::CopyBlock),
+            "cross_entropy_rows" => Some(Self::CrossEntropyRows),
+            "cross_entropy_grad" => Some(Self::CrossEntropyGrad),
+            "nll_rows" => Some(Self::NllRows),
+            "nll_grad" => Some(Self::NllGrad),
+            "fused" => Some(Self::Fused),
+            _ => None,
+        }
+    }
+}
 
 /// Entry points compiled from [`KERNELS_WGSL`].
 pub(crate) const KERNEL_NAMES: [&str; 18] = [
@@ -42,79 +101,72 @@ const MAX_GROUPS_PER_DIM: u32 = 65_535;
 
 /// A kernel dispatch waiting to be encoded.
 pub(crate) struct Dispatch {
-    kernel: &'static str,
+    kernel: KernelId,
     bind_group: BindGroup,
     workgroups: (u32, u32, u32),
 }
 
-/// GPU compute engine: one compiled pipeline per kernel entry point, with its
-/// bind group layout.
+/// GPU compute engine: one lazily compiled pipeline per kernel entry point,
+/// with its bind group layout.
 pub struct ComputeEngine {
-    pipelines: HashMap<&'static str, (ComputePipeline, BindGroupLayout)>,
+    device: Device,
+    module: ShaderModule,
+    fused_fits: bool,
+    pipelines: [OnceLock<(ComputePipeline, BindGroupLayout)>; KERNEL_NAMES.len()],
 }
 
 impl ComputeEngine {
-    /// Compile all kernels for `device`.
+    /// Prepare the shader module for `device`; pipelines compile on first use.
     pub fn new(device: &Device) -> Self {
         let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("Ferrotensor Kernels"),
             source: wgpu::ShaderSource::Wgsl(Cow::Borrowed(KERNELS_WGSL)),
         });
-
         let fused_fits =
             device.limits().max_storage_buffers_per_shader_stage >= FUSED_STORAGE_BINDINGS;
-        let pipelines = KERNEL_NAMES
-            .iter()
-            .filter(|&&name| name != "fused" || fused_fits)
-            .map(|&name| {
-                let pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-                    label: Some(name),
-                    layout: None,
-                    module: &module,
-                    entry_point: Some(name),
-                    compilation_options: wgpu::PipelineCompilationOptions::default(),
-                    cache: None,
-                });
-                let layout = pipeline.get_bind_group_layout(0);
-                (name, (pipeline, layout))
-            })
-            .collect();
 
-        Self { pipelines }
+        Self {
+            device: device.clone(),
+            module,
+            fused_fits,
+            pipelines: [const { OnceLock::new() }; KERNEL_NAMES.len()],
+        }
     }
 
-    /// Whether `name` was compiled for this device.
+    /// Whether `name` is available for this device.
     pub(crate) fn has(&self, name: &str) -> bool {
-        self.pipelines.contains_key(name)
+        KernelId::from_name(name).is_some_and(|id| id != KernelId::Fused || self.fused_fits)
     }
 
-    /// Get a compiled pipeline by entry point name.
+    /// Number of pipelines compiled so far.
+    #[cfg(test)]
+    pub(crate) fn compiled_count(&self) -> usize {
+        self.pipelines.iter().filter(|p| p.get().is_some()).count()
+    }
+
+    /// Get a compiled pipeline by entry point name, compiling it on first use.
     pub fn get_pipeline(&self, name: &str) -> Option<&ComputePipeline> {
-        self.pipelines.get(name).map(|(pipeline, _)| pipeline)
+        let id = KernelId::from_name(name)?;
+        if id == KernelId::Fused && !self.fused_fits {
+            return None;
+        }
+        Some(&self.kernel(id).0)
     }
 
-    /// A dispatch of `kernel` over `workgroups`, with `resources[i]` bound
-    /// to `@binding(i)` of group 0.
+    /// A dispatch of `kernel` over `workgroups`, with `entries` bound in
+    /// group 0.
     pub(crate) fn dispatch(
         &self,
         device: &Device,
-        kernel: &'static str,
-        resources: Vec<BindingResource<'_>>,
+        kernel: KernelId,
+        entries: &[BindGroupEntry<'_>],
         workgroups: (u32, u32, u32),
     ) -> Dispatch {
         let (_, layout) = self.kernel(kernel);
-        let entries: Vec<wgpu::BindGroupEntry<'_>> = resources
-            .into_iter()
-            .enumerate()
-            .map(|(i, resource)| wgpu::BindGroupEntry {
-                binding: i as u32,
-                resource,
-            })
-            .collect();
         let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some(kernel),
+            label: Some(kernel.name()),
             layout,
-            entries: &entries,
+            entries,
         });
         Dispatch {
             kernel,
@@ -144,14 +196,26 @@ impl ComputeEngine {
         }
     }
 
-    #[expect(
-        clippy::panic,
-        reason = "kernel names are compiled in by new, so a missing one is a bug in this crate"
-    )]
-    fn kernel(&self, name: &str) -> &(ComputePipeline, BindGroupLayout) {
-        self.pipelines
-            .get(name)
-            .unwrap_or_else(|| panic!("kernel '{name}' is not compiled"))
+    fn kernel(&self, id: KernelId) -> &(ComputePipeline, BindGroupLayout) {
+        assert!(
+            id != KernelId::Fused || self.fused_fits,
+            "kernel 'fused' is not supported on this device"
+        );
+        self.pipelines[id as usize].get_or_init(|| {
+            let name = id.name();
+            let pipeline = self
+                .device
+                .create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+                    label: Some(name),
+                    layout: None,
+                    module: &self.module,
+                    entry_point: Some(name),
+                    compilation_options: wgpu::PipelineCompilationOptions::default(),
+                    cache: None,
+                });
+            let layout = pipeline.get_bind_group_layout(0);
+            (pipeline, layout)
+        })
     }
 
     /// Workgroup grid for a 1-D kernel over `n` elements.
@@ -191,8 +255,11 @@ impl ComputeEngine {
 
 impl std::fmt::Debug for ComputeEngine {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let available = KERNEL_NAMES.len() - usize::from(!self.fused_fits);
+        let compiled = self.pipelines.iter().filter(|p| p.get().is_some()).count();
         f.debug_struct("ComputeEngine")
-            .field("num_pipelines", &self.pipelines.len())
+            .field("num_pipelines", &available)
+            .field("compiled_pipelines", &compiled)
             .finish()
     }
 }
@@ -215,12 +282,17 @@ mod tests {
         .validate(&module)
         .unwrap_or_else(|e| panic!("{:?}", e));
 
-        for name in KERNEL_NAMES {
+        for (idx, &name) in KERNEL_NAMES.iter().enumerate() {
             assert!(
                 module.entry_points.iter().any(|ep| ep.name == name),
                 "missing entry point {name}"
             );
+            let id = KernelId::from_name(name)
+                .unwrap_or_else(|| panic!("KernelId::from_name missing {name}"));
+            assert_eq!(id as usize, idx);
+            assert_eq!(id.name(), name);
         }
+        assert_eq!(KernelId::from_name("does_not_exist"), None);
     }
 
     #[test]
@@ -231,5 +303,27 @@ mod tests {
         let (x, y, _) = ComputeEngine::workgroups_1d(256 * 70_000);
         assert_eq!(x, 65_535);
         assert!(x as usize * y as usize * 256 >= 256 * 70_000);
+    }
+
+    #[test]
+    fn pipelines_compile_lazily_on_first_use() {
+        if std::env::var("FERROTENSOR_RUN_GPU_TESTS").as_deref() != Ok("1") {
+            return;
+        }
+        let device = crate::Device::gpu().unwrap_or_else(|| panic!("no GPU"));
+        let ctx = device
+            .gpu_ctx()
+            .unwrap_or_else(|| panic!("expected GPU context"));
+        let engine = ComputeEngine::new(&ctx.device);
+        assert_eq!(engine.compiled_count(), 0);
+        assert!(engine.has("unary"));
+        assert!(!engine.has("missing"));
+        assert_eq!(engine.compiled_count(), 0);
+        assert!(engine.get_pipeline("missing").is_none());
+        assert_eq!(engine.compiled_count(), 0);
+        assert!(engine.get_pipeline("unary").is_some());
+        assert_eq!(engine.compiled_count(), 1);
+        assert!(engine.get_pipeline("matmul").is_some());
+        assert_eq!(engine.compiled_count(), 2);
     }
 }

@@ -9,14 +9,14 @@ use std::collections::HashMap;
 use std::num::NonZeroU64;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, TryRecvError};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
 use wgpu::{
-    Adapter, BindingResource, Buffer, BufferBinding, BufferUsages, CommandEncoder,
+    Adapter, BindGroupEntry, BindingResource, Buffer, BufferBinding, BufferUsages, CommandEncoder,
     Device as WgpuDevice, Queue,
 };
 
-use crate::backend::{ComputeEngine, Dispatch, FUSED_STORAGE_BINDINGS};
+use crate::backend::{ComputeEngine, Dispatch, KernelId, FUSED_STORAGE_BINDINGS};
 use crate::tensor::Storage;
 
 /// Ops recorded before the pending commands are submitted anyway, so the GPU
@@ -420,9 +420,10 @@ pub(crate) struct GpuContext {
     pool: Arc<Mutex<BufferPool>>,
     /// Whether element-wise ops are fused (`FERROTENSOR_FUSION=1`).
     fusion: AtomicBool,
-    /// Placeholders for the unused slots of a `fused` dispatch: one each, so
-    /// no buffer is bound twice as read-write.
-    fused_dummies: Vec<Buffer>,
+    /// Placeholders for the unused slots of a `fused` dispatch: allocated on
+    /// first fused dispatch, one per slot so no buffer is bound twice as
+    /// read-write.
+    fused_dummies: OnceLock<[Buffer; FUSED_SLOTS]>,
     /// The last `fused` dispatch recorded.
     #[cfg(test)]
     last_fused: Mutex<Option<GroupSummary>>,
@@ -455,16 +456,6 @@ impl GpuContext {
             usage: BufferUsages::UNIFORM | BufferUsages::STORAGE | BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
-        let fused_dummies = (0..FUSED_SLOTS)
-            .map(|_| {
-                device.create_buffer(&wgpu::BufferDescriptor {
-                    label: Some("Fused slot placeholder"),
-                    size: 4,
-                    usage: BufferUsages::STORAGE,
-                    mapped_at_creation: false,
-                })
-            })
-            .collect();
         let fusion =
             engine.has("fused") && std::env::var("FERROTENSOR_FUSION").as_deref() == Ok("1");
         Self {
@@ -477,7 +468,7 @@ impl GpuContext {
             pending: Mutex::default(),
             pool: Arc::default(),
             fusion: AtomicBool::new(fusion),
-            fused_dummies,
+            fused_dummies: OnceLock::new(),
             #[cfg(test)]
             last_fused: Mutex::default(),
         }
@@ -523,19 +514,35 @@ impl GpuContext {
         if let Ok(mut last) = self.last_fused.lock() {
             *last = Some(GroupSummary::of(&program));
         }
-        let buffers: Vec<&Buffer> = slots
-            .iter()
-            .map(|s| match &**s {
-                Storage::Gpu(buffer) => &**buffer,
-                Storage::Cpu(_) => unreachable!("fused step on a CPU tensor"),
+        let dummies = self.fused_dummies.get_or_init(|| {
+            std::array::from_fn(|_| {
+                self.device.create_buffer(&wgpu::BufferDescriptor {
+                    label: Some("Fused slot placeholder"),
+                    size: 4,
+                    usage: BufferUsages::STORAGE,
+                    mapped_at_creation: false,
+                })
             })
-            .collect();
-        let mut args: Vec<Arg<'_>> = (0..FUSED_SLOTS)
-            .map(|i| Arg::Buffer(buffers.get(i).copied().unwrap_or(&self.fused_dummies[i])))
-            .collect();
-        args.push(Arg::Meta(&program));
-        args.push(Arg::Params([n as u32, (program.len() / 8) as u32, 0, 0]));
-        self.stage(pending, "fused", &args, ComputeEngine::workgroups_1d(n));
+        });
+        let args: [Arg<'_>; FUSED_SLOTS + 2] = std::array::from_fn(|i| {
+            if i < FUSED_SLOTS {
+                let buffer = slots.get(i).map_or(&dummies[i], |s| match &**s {
+                    Storage::Gpu(buffer) => &**buffer,
+                    Storage::Cpu(_) => unreachable!("fused step on a CPU tensor"),
+                });
+                Arg::Buffer(buffer)
+            } else if i == FUSED_SLOTS {
+                Arg::Meta(&program)
+            } else {
+                Arg::Params([n as u32, (program.len() / 8) as u32, 0, 0])
+            }
+        });
+        self.stage(
+            pending,
+            KernelId::Fused,
+            &args,
+            ComputeEngine::workgroups_1d(n),
+        );
     }
 
     /// The last `fused` dispatch recorded since the previous call.
@@ -595,12 +602,7 @@ impl GpuContext {
     }
 
     /// Record a dispatch of `kernel` with `args[i]` bound to `@binding(i)`.
-    pub(crate) fn dispatch(
-        &self,
-        kernel: &'static str,
-        args: &[Arg<'_>],
-        workgroups: (u32, u32, u32),
-    ) {
+    pub(crate) fn dispatch(&self, kernel: KernelId, args: &[Arg<'_>], workgroups: (u32, u32, u32)) {
         let mut pending = self.lock();
         self.close_group(&mut pending);
         self.stage(&mut pending, kernel, args, workgroups);
@@ -611,11 +613,12 @@ impl GpuContext {
     fn stage(
         &self,
         pending: &mut Pending,
-        kernel: &'static str,
+        kernel: KernelId,
         args: &[Arg<'_>],
         workgroups: (u32, u32, u32),
     ) {
-        let padded = |bytes: usize| bytes.div_ceil(self.align) * self.align;
+        let align = self.align;
+        let padded = |bytes: usize| bytes.div_ceil(align) * align;
         let needed: usize = args
             .iter()
             .map(|arg| match arg {
@@ -633,28 +636,64 @@ impl GpuContext {
             self.submit(pending);
         }
         let staged = &mut pending.args;
-        let resources = args
-            .iter()
-            .map(|arg| {
-                let bytes: &[u8] = match arg {
-                    Arg::Buffer(buffer) => return buffer.as_entire_binding(),
-                    Arg::Params(words) => bytemuck::cast_slice(words),
-                    Arg::Meta([]) => &[0; 4],
-                    Arg::Meta(words) => bytemuck::cast_slice(words),
-                };
-                let offset = staged.len();
-                staged.extend_from_slice(bytes);
-                staged.resize(padded(staged.len()), 0);
-                BindingResource::Buffer(BufferBinding {
-                    buffer: &self.args,
-                    offset: offset as u64,
-                    size: NonZeroU64::new(bytes.len() as u64),
-                })
-            })
-            .collect();
-        let dispatch = self
-            .engine
-            .dispatch(&self.device, kernel, resources, workgroups);
+        let args_buf = &self.args;
+        let mut entry = |i: usize| -> BindGroupEntry<'_> {
+            let resource = match &args[i] {
+                Arg::Buffer(buffer) => buffer.as_entire_binding(),
+                other => {
+                    let bytes: &[u8] = match other {
+                        Arg::Params(words) => bytemuck::cast_slice(words),
+                        Arg::Meta([]) => &[0; 4],
+                        Arg::Meta(words) => bytemuck::cast_slice(words),
+                        Arg::Buffer(_) => unreachable!(),
+                    };
+                    let offset = staged.len();
+                    staged.extend_from_slice(bytes);
+                    staged.resize(padded(staged.len()), 0);
+                    BindingResource::Buffer(BufferBinding {
+                        buffer: args_buf,
+                        offset: offset as u64,
+                        size: NonZeroU64::new(bytes.len() as u64),
+                    })
+                }
+            };
+            BindGroupEntry {
+                binding: i as u32,
+                resource,
+            }
+        };
+        let dispatch = match args.len() {
+            3 => {
+                let entries: [BindGroupEntry<'_>; 3] = std::array::from_fn(&mut entry);
+                self.engine
+                    .dispatch(&self.device, kernel, &entries, workgroups)
+            }
+            4 => {
+                let entries: [BindGroupEntry<'_>; 4] = std::array::from_fn(&mut entry);
+                self.engine
+                    .dispatch(&self.device, kernel, &entries, workgroups)
+            }
+            5 => {
+                let entries: [BindGroupEntry<'_>; 5] = std::array::from_fn(&mut entry);
+                self.engine
+                    .dispatch(&self.device, kernel, &entries, workgroups)
+            }
+            6 => {
+                let entries: [BindGroupEntry<'_>; 6] = std::array::from_fn(&mut entry);
+                self.engine
+                    .dispatch(&self.device, kernel, &entries, workgroups)
+            }
+            9 => {
+                let entries: [BindGroupEntry<'_>; 9] = std::array::from_fn(&mut entry);
+                self.engine
+                    .dispatch(&self.device, kernel, &entries, workgroups)
+            }
+            n => {
+                let entries: Vec<BindGroupEntry<'_>> = (0..n).map(&mut entry).collect();
+                self.engine
+                    .dispatch(&self.device, kernel, &entries, workgroups)
+            }
+        };
         pending.dispatches.push(dispatch);
     }
 
