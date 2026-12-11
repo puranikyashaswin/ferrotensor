@@ -7,6 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+- `ferrotensor-autograd`: implement `AutogradNode::backward_accumulate` on `MatMulBtNode`, fusing gradient accumulation into the matmul epilogue (`beta = 1`) for tied `lm_head` and transposed-B linear layers without allocating temporary `[vocab, hidden]` gradient buffers or launching a separate `add` kernel.
+
 ## [0.7.5] - 2026-12-11
 
 ### Fixed
