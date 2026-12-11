@@ -7,6 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+- `ferrotensor-backend`: batch SIMD `f32 -> f16` conversion in `ExpertPool::write_expert_f32` and use O(E + k log k) partial selection in `moe_route_skipping`.
+
 ## [0.7.5] - 2026-12-11
 
 ### Fixed
