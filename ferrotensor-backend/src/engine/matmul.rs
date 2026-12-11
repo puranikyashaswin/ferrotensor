@@ -4,7 +4,7 @@ use super::coop::LoaderKind;
 use super::skinny::SkinnyTile;
 use super::small_m::{self, SmallMLaunch, SmallMTile};
 use super::{decode_matvec, decode_matvec_nk, decode_matvec_wide};
-use super::{grid, uniform, ComputeEngine, Kernel};
+use super::{grid, uniform, ComputeEngine, LazyKernel};
 use crate::kernel_timing::KernelLabel;
 use crate::{DType, UnifiedTensor, WgpuContext};
 
@@ -888,7 +888,7 @@ impl ComputeEngine {
 /// The kernel timing label of a matmul: its layout and a size class, since
 /// decode rows (`m <= 4`), LoRA-rank shapes and large products run
 /// differently.
-fn matmul_label(kernel: &Kernel, layout: Layout, m: u32, k: u32, n: u32) -> KernelLabel {
+fn matmul_label(kernel: &LazyKernel, layout: Layout, m: u32, k: u32, n: u32) -> KernelLabel {
     let size_class = if m <= 4 {
         "m<=4"
     } else if m.min(k).min(n) <= 64 {

@@ -7,6 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+- `ferrotensor-backend`: compile the 65 core `ComputeEngine` compute pipelines lazily on first dispatch from the shared shader module, precompute `exact_sizes` once per kernel, keep dispatch immediate bytes (up to 80 bytes) and up to 16 bind-group entries on the stack with no heap allocation per dispatch, and replace per-call `dummy_storage` buffers in attention and decode kernels with three reusable 4-byte storage stubs (`stub_read`, `stub_rw_a`, `stub_rw_b`) so repeated unmasked attention and single-split decode dispatches hit the bind-group cache. On Mesa lavapipe, `ferrotensor info --check` drops from 969 ms to 246 ms cold and from 274-300 ms to 86 ms warm.
+
 ## [0.7.5] - 2026-12-11
 
 ### Fixed

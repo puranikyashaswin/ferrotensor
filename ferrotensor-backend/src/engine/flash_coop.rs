@@ -265,6 +265,7 @@ impl FlashCoop {
             pipeline,
             layout,
             entry_point,
+            exact_sizes: false,
         }
     }
 

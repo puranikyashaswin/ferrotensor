@@ -1,13 +1,13 @@
 //! The compute engine: compiles the WGSL kernels and dispatches them.
 
-use crate::context::Dispatch;
+use crate::context::{Dispatch, ImmediateData};
 use crate::kernel_timing::KernelLabel;
 use crate::profile::GpuCounters;
 use crate::{UnifiedTensor, WgpuContext};
 use std::cell::OnceCell;
 use std::collections::HashMap;
 use std::sync::atomic::Ordering::Relaxed;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use wgpu::{util::DeviceExt, Buffer};
 
 mod attention;
@@ -270,6 +270,7 @@ struct Kernel {
     pipeline: Arc<wgpu::ComputePipeline>,
     layout: wgpu::BindGroupLayout,
     entry_point: &'static str,
+    exact_sizes: bool,
 }
 
 impl Kernel {
@@ -291,7 +292,70 @@ impl Kernel {
             pipeline,
             layout,
             entry_point,
+            exact_sizes: needs_exact_size(entry_point),
         }
+    }
+}
+
+/// One entry point of the core shader module, compiled on its first dispatch.
+struct LazyKernel {
+    entry_point: &'static str,
+    cell: OnceLock<Kernel>,
+}
+
+impl LazyKernel {
+    const fn new(entry_point: &'static str) -> Self {
+        Self {
+            entry_point,
+            cell: OnceLock::new(),
+        }
+    }
+
+    fn get(&self, ctx: &WgpuContext, module: &wgpu::ShaderModule) -> &Kernel {
+        self.cell
+            .get_or_init(|| Kernel::new(ctx, module, self.entry_point))
+    }
+}
+
+/// Either an already-compiled [`Kernel`] or a [`LazyKernel`] compiled from the
+/// engine's core shader module on first use.
+trait KernelSource {
+    fn resolve<'a>(&'a self, ctx: &WgpuContext, module: &wgpu::ShaderModule) -> &'a Kernel;
+}
+
+impl KernelSource for Kernel {
+    fn resolve<'a>(&'a self, _ctx: &WgpuContext, _module: &wgpu::ShaderModule) -> &'a Kernel {
+        self
+    }
+}
+
+impl KernelSource for LazyKernel {
+    fn resolve<'a>(&'a self, ctx: &WgpuContext, module: &wgpu::ShaderModule) -> &'a Kernel {
+        self.get(ctx, module)
+    }
+}
+
+impl KernelSource for Arc<Kernel> {
+    fn resolve<'a>(&'a self, _ctx: &WgpuContext, _module: &wgpu::ShaderModule) -> &'a Kernel {
+        self.as_ref()
+    }
+}
+
+/// Builds one `wgpu::BindGroupEntry` from a binding index, buffer and bound
+/// byte length (0 binds the whole buffer).
+fn bind_group_entry<'a>(
+    (binding, buffer, size): (u32, &'a Buffer, u64),
+) -> wgpu::BindGroupEntry<'a> {
+    wgpu::BindGroupEntry {
+        binding,
+        resource: match wgpu::BufferSize::new(size) {
+            Some(size) => wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                buffer,
+                offset: 0,
+                size: Some(size),
+            }),
+            None => buffer.as_entire_binding(),
+        },
     }
 }
 
@@ -315,14 +379,14 @@ fn groups64(n: usize) -> (u32, u32, u32) {
 /// when the context uses immediates), and the uniform buffer holding them
 /// when it does not.
 struct Params {
-    bytes: Vec<u8>,
+    data: ImmediateData,
     buffer: OnceCell<Buffer>,
 }
 
 impl Params {
     /// The uniform buffer holding the parameters, made on first use.
     fn buffer(&self, ctx: &WgpuContext) -> &Buffer {
-        let bytes = &self.bytes;
+        let bytes = self.data.as_slice();
         self.buffer.get_or_init(|| uniform_buffer(ctx, bytes))
     }
 }
@@ -331,7 +395,7 @@ impl Params {
 /// immediates they are put in a uniform buffer at once.
 fn uniform(ctx: &WgpuContext, bytes: &[u8]) -> Params {
     let params = Params {
-        bytes: bytes.to_vec(),
+        data: ImmediateData::from_slice(bytes),
         buffer: OnceCell::new(),
     };
     if !ctx.uses_immediates() {
@@ -400,71 +464,73 @@ fn uniform_buffer(ctx: &WgpuContext, bytes: &[u8]) -> Buffer {
 /// and waits for the GPU.
 /// Tensors are dense, row-major `f32` unless stated otherwise.
 pub struct ComputeEngine {
-    matmul: Kernel,
-    matmul_h: Kernel,
-    matmul_q4: Kernel,
-    matmul_thin: Kernel,
-    matmul_thin_h: Kernel,
-    matvec: Kernel,
-    matvec_h: Kernel,
-    matvec_q4: Kernel,
-    rope: Kernel,
-    rope_out: Kernel,
-    emb_gather: Kernel,
-    emb_scatter: Kernel,
-    rms_norm: Kernel,
-    rms_norm_bw: Kernel,
-    rms_norm_bw_weight: Kernel,
-    layer_norm: Kernel,
-    layer_norm_bw: Kernel,
-    layer_norm_bw_affine: Kernel,
-    gelu_tanh: Kernel,
-    gelu_tanh_bw: Kernel,
-    gelu_erf: Kernel,
-    gelu_erf_bw: Kernel,
-    sigmoid: Kernel,
-    softplus: Kernel,
-    l2_norm: Kernel,
-    exp_gate: Kernel,
-    silu: Kernel,
-    softmax: Kernel,
-    add: Kernel,
-    mul: Kernel,
-    sub: Kernel,
-    add_bw: Kernel,
-    sub_bw: Kernel,
-    mul_bw: Kernel,
-    silu_bw: Kernel,
-    sgd: Kernel,
-    adamw: Kernel,
-    mse_loss: Kernel,
-    mse_loss_bw: Kernel,
-    relu: Kernel,
-    relu_bw: Kernel,
-    softmax_bw: Kernel,
-    dequant: Kernel,
-    top_k: Kernel,
-    argmax_rows: Kernel,
-    affine_dequant: Kernel,
-    conv1d: Kernel,
-    conv1d_bw: Kernel,
-    ce_loss: Kernel,
-    ce_loss_bw: Kernel,
-    grad_norm: Kernel,
-    grad_clip: Kernel,
-    silu_gate: Kernel,
-    silu_gate_bw: Kernel,
-    rms_residual: Kernel,
-    grad_accum: Kernel,
-    grad_scale: Kernel,
-    masked_ce: Kernel,
-    sum_squares: Kernel,
-    flash_attn_v2: Kernel,
-    flash_attn_decode: Kernel,
-    flash_attn_v2_bw_dq: Kernel,
-    flash_attn_v2_bw_dkdv: Kernel,
-    flash_group_sum: Kernel,
-    split_reduce: Kernel,
+    /// The parsed core WGSL module from which lazy core pipelines compile on first use.
+    module: wgpu::ShaderModule,
+    matmul: LazyKernel,
+    matmul_h: LazyKernel,
+    matmul_q4: LazyKernel,
+    matmul_thin: LazyKernel,
+    matmul_thin_h: LazyKernel,
+    matvec: LazyKernel,
+    matvec_h: LazyKernel,
+    matvec_q4: LazyKernel,
+    rope: LazyKernel,
+    rope_out: LazyKernel,
+    emb_gather: LazyKernel,
+    emb_scatter: LazyKernel,
+    rms_norm: LazyKernel,
+    rms_norm_bw: LazyKernel,
+    rms_norm_bw_weight: LazyKernel,
+    layer_norm: LazyKernel,
+    layer_norm_bw: LazyKernel,
+    layer_norm_bw_affine: LazyKernel,
+    gelu_tanh: LazyKernel,
+    gelu_tanh_bw: LazyKernel,
+    gelu_erf: LazyKernel,
+    gelu_erf_bw: LazyKernel,
+    sigmoid: LazyKernel,
+    softplus: LazyKernel,
+    l2_norm: LazyKernel,
+    exp_gate: LazyKernel,
+    silu: LazyKernel,
+    softmax: LazyKernel,
+    add: LazyKernel,
+    mul: LazyKernel,
+    sub: LazyKernel,
+    add_bw: LazyKernel,
+    sub_bw: LazyKernel,
+    mul_bw: LazyKernel,
+    silu_bw: LazyKernel,
+    sgd: LazyKernel,
+    adamw: LazyKernel,
+    mse_loss: LazyKernel,
+    mse_loss_bw: LazyKernel,
+    relu: LazyKernel,
+    relu_bw: LazyKernel,
+    softmax_bw: LazyKernel,
+    dequant: LazyKernel,
+    top_k: LazyKernel,
+    argmax_rows: LazyKernel,
+    affine_dequant: LazyKernel,
+    conv1d: LazyKernel,
+    conv1d_bw: LazyKernel,
+    ce_loss: LazyKernel,
+    ce_loss_bw: LazyKernel,
+    grad_norm: LazyKernel,
+    grad_clip: LazyKernel,
+    silu_gate: LazyKernel,
+    silu_gate_bw: LazyKernel,
+    rms_residual: LazyKernel,
+    grad_accum: LazyKernel,
+    grad_scale: LazyKernel,
+    masked_ce: LazyKernel,
+    sum_squares: LazyKernel,
+    flash_attn_v2: LazyKernel,
+    flash_attn_decode: LazyKernel,
+    flash_attn_v2_bw_dq: LazyKernel,
+    flash_attn_v2_bw_dkdv: LazyKernel,
+    flash_group_sum: LazyKernel,
+    split_reduce: LazyKernel,
     /// Small-M matmul kernels, compiled the first time a tile and layout run.
     small_m: Mutex<HashMap<small_m::SmallMKey, Arc<Kernel>>>,
     /// The device's workgroup memory in bytes, which bounds the small-M tiles.
@@ -540,38 +606,65 @@ pub struct ComputeEngine {
     lora_group: Mutex<HashMap<lora_group::Key, Arc<Kernel>>>,
     /// Whether the kernels read their parameters from immediates.
     immediates: bool,
-    /// The buffer bound to the RoPE table slot of a rotation without a table,
-    /// created the first time one runs.
-    rope_stub: std::sync::OnceLock<Buffer>,
+    /// Reusable 4-byte storage stubs bound where a kernel declares an optional
+    /// buffer that is unused by the current dispatch. Distinct read-write stubs
+    /// keep dispatches free of writable aliasing and preserve bind-group cacheability.
+    stub_read: OnceLock<Buffer>,
+    stub_rw_a: OnceLock<Buffer>,
+    stub_rw_b: OnceLock<Buffer>,
 }
 
 impl ComputeEngine {
-    /// The 4-byte buffer for the table binding of an unscaled rotation. It
-    /// is one buffer for the engine's life, so those dispatches stay
-    /// cacheable.
-    fn rope_stub(&self, ctx: &WgpuContext) -> &Buffer {
-        self.rope_stub.get_or_init(|| {
+    fn stub_buffer<'a>(
+        slot: &'a OnceLock<Buffer>,
+        ctx: &WgpuContext,
+        label: &'static str,
+    ) -> &'a Buffer {
+        slot.get_or_init(|| {
             ctx.device
                 .create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                    label: Some("RoPE Table Stub"),
+                    label: Some(label),
                     contents: &[0u8; 4],
                     usage: wgpu::BufferUsages::STORAGE,
                 })
         })
     }
 
-    /// Compiles every kernel for `ctx`'s device, reading its parameters from
-    /// immediates when [`WgpuContext::uses_immediates`] says so. On a device
-    /// that runs the cooperative-matrix kernels by default, the first engine
-    /// for an adapter and driver also checks them against the scalar kernels
-    /// (see [`coop_check`](Self::coop_check)).
+    /// Reusable 4-byte read-only storage stub for optional inputs (RoPE table,
+    /// attention mask, sparse index list).
+    fn stub_read(&self, ctx: &WgpuContext) -> &Buffer {
+        Self::stub_buffer(&self.stub_read, ctx, "Stub Read Storage")
+    }
+
+    /// Reusable 4-byte storage stub for the first unused read-write output.
+    fn stub_rw_a(&self, ctx: &WgpuContext) -> &Buffer {
+        Self::stub_buffer(&self.stub_rw_a, ctx, "Stub RW Storage A")
+    }
+
+    /// Reusable 4-byte storage stub for a second unused read-write output in
+    /// the same dispatch as [`stub_rw_a`](Self::stub_rw_a).
+    fn stub_rw_b(&self, ctx: &WgpuContext) -> &Buffer {
+        Self::stub_buffer(&self.stub_rw_b, ctx, "Stub RW Storage B")
+    }
+
+    /// The 4-byte buffer for the table binding of an unscaled rotation.
+    fn rope_stub(&self, ctx: &WgpuContext) -> &Buffer {
+        self.stub_read(ctx)
+    }
+
+    /// Creates a compute engine for `ctx`'s device, reading its parameters from
+    /// immediates when [`WgpuContext::uses_immediates`] says so. Core kernels
+    /// compile lazily on first dispatch from one shared shader module. On a
+    /// device that runs the cooperative-matrix kernels by default, the first
+    /// engine for an adapter and driver also checks them against the scalar
+    /// kernels (see [`coop_check`](Self::coop_check)).
     pub fn new(ctx: &WgpuContext) -> Self {
         let engine = Self::build(ctx);
         engine.coop_first_use_check(ctx);
         engine
     }
 
-    /// The engine with every kernel compiled and no check run.
+    /// The engine with its shader module validated and pipelines deferred until first use.
     fn build(ctx: &WgpuContext) -> Self {
         let immediates = ctx.uses_immediates();
         let combined_src = if immediates {
@@ -582,75 +675,75 @@ impl ComputeEngine {
         let module = ctx
             .shader_checks()
             .module(&ctx.device, "Kernels", combined_src);
-        let k = |entry: &'static str| Kernel::new(ctx, &module, entry);
         let limits = ctx.device.limits();
 
         Self {
-            matmul: k("matmul_blocked"),
-            matmul_h: k("matmul_blocked_h"),
-            matmul_q4: k("matmul_blocked_q4"),
-            matmul_thin: k("matmul_thin"),
-            matmul_thin_h: k("matmul_thin_h"),
-            matvec: k("matvec"),
-            matvec_h: k("matvec_h"),
-            matvec_q4: k("matvec_q4"),
-            rope: k("rope"),
-            rope_out: k("rope_out"),
-            emb_gather: k("embedding_gather"),
-            emb_scatter: k("embedding_scatter"),
-            rms_norm: k("rms_norm"),
-            rms_norm_bw: k("rms_norm_backward"),
-            rms_norm_bw_weight: k("rms_norm_backward_weight"),
-            layer_norm: k("layer_norm"),
-            layer_norm_bw: k("layer_norm_backward"),
-            layer_norm_bw_affine: k("layer_norm_backward_affine"),
-            gelu_tanh: k("gelu_tanh"),
-            gelu_tanh_bw: k("gelu_tanh_backward"),
-            gelu_erf: k("gelu_erf"),
-            gelu_erf_bw: k("gelu_erf_backward"),
-            sigmoid: k("sigmoid"),
-            softplus: k("softplus"),
-            l2_norm: k("l2_norm"),
-            exp_gate: k("exp_gate"),
-            silu: k("silu"),
-            softmax: k("softmax"),
-            add: k("add"),
-            mul: k("mul"),
-            sub: k("sub"),
-            add_bw: k("add_backward"),
-            sub_bw: k("sub_backward"),
-            mul_bw: k("mul_backward"),
-            silu_bw: k("silu_backward_real"),
-            sgd: k("sgd_update"),
-            adamw: k("adamw_update"),
-            mse_loss: k("mse_loss"),
-            mse_loss_bw: k("mse_loss_backward"),
-            relu: k("relu"),
-            relu_bw: k("relu_backward"),
-            softmax_bw: k("softmax_backward"),
-            dequant: k("dequantize"),
-            top_k: k("top_k"),
-            argmax_rows: k("argmax_rows"),
-            affine_dequant: k("affine_dequantize"),
-            conv1d: k("conv1d"),
-            conv1d_bw: k("conv1d_backward"),
-            ce_loss: k("cross_entropy_loss"),
-            ce_loss_bw: k("cross_entropy_backward"),
-            grad_norm: k("gradient_norm_squared"),
-            grad_clip: k("clip_grad_by_norm"),
-            silu_gate: k("silu_gate_fused"),
-            silu_gate_bw: k("silu_gate_backward"),
-            rms_residual: k("rms_norm_residual"),
-            grad_accum: k("gradient_accumulate"),
-            grad_scale: k("gradient_scale"),
-            masked_ce: k("masked_cross_entropy"),
-            sum_squares: k("sum_squares_partial"),
-            flash_attn_v2: k("flash_attention_v2_metal"),
-            flash_attn_decode: k("flash_attention_decode"),
-            flash_attn_v2_bw_dq: k("flash_bwd_dq"),
-            flash_attn_v2_bw_dkdv: k("flash_bwd_dk_dv"),
-            flash_group_sum: k("flash_group_sum"),
-            split_reduce: k("matmul_split_reduce"),
+            module,
+            matmul: LazyKernel::new("matmul_blocked"),
+            matmul_h: LazyKernel::new("matmul_blocked_h"),
+            matmul_q4: LazyKernel::new("matmul_blocked_q4"),
+            matmul_thin: LazyKernel::new("matmul_thin"),
+            matmul_thin_h: LazyKernel::new("matmul_thin_h"),
+            matvec: LazyKernel::new("matvec"),
+            matvec_h: LazyKernel::new("matvec_h"),
+            matvec_q4: LazyKernel::new("matvec_q4"),
+            rope: LazyKernel::new("rope"),
+            rope_out: LazyKernel::new("rope_out"),
+            emb_gather: LazyKernel::new("embedding_gather"),
+            emb_scatter: LazyKernel::new("embedding_scatter"),
+            rms_norm: LazyKernel::new("rms_norm"),
+            rms_norm_bw: LazyKernel::new("rms_norm_backward"),
+            rms_norm_bw_weight: LazyKernel::new("rms_norm_backward_weight"),
+            layer_norm: LazyKernel::new("layer_norm"),
+            layer_norm_bw: LazyKernel::new("layer_norm_backward"),
+            layer_norm_bw_affine: LazyKernel::new("layer_norm_backward_affine"),
+            gelu_tanh: LazyKernel::new("gelu_tanh"),
+            gelu_tanh_bw: LazyKernel::new("gelu_tanh_backward"),
+            gelu_erf: LazyKernel::new("gelu_erf"),
+            gelu_erf_bw: LazyKernel::new("gelu_erf_backward"),
+            sigmoid: LazyKernel::new("sigmoid"),
+            softplus: LazyKernel::new("softplus"),
+            l2_norm: LazyKernel::new("l2_norm"),
+            exp_gate: LazyKernel::new("exp_gate"),
+            silu: LazyKernel::new("silu"),
+            softmax: LazyKernel::new("softmax"),
+            add: LazyKernel::new("add"),
+            mul: LazyKernel::new("mul"),
+            sub: LazyKernel::new("sub"),
+            add_bw: LazyKernel::new("add_backward"),
+            sub_bw: LazyKernel::new("sub_backward"),
+            mul_bw: LazyKernel::new("mul_backward"),
+            silu_bw: LazyKernel::new("silu_backward_real"),
+            sgd: LazyKernel::new("sgd_update"),
+            adamw: LazyKernel::new("adamw_update"),
+            mse_loss: LazyKernel::new("mse_loss"),
+            mse_loss_bw: LazyKernel::new("mse_loss_backward"),
+            relu: LazyKernel::new("relu"),
+            relu_bw: LazyKernel::new("relu_backward"),
+            softmax_bw: LazyKernel::new("softmax_backward"),
+            dequant: LazyKernel::new("dequantize"),
+            top_k: LazyKernel::new("top_k"),
+            argmax_rows: LazyKernel::new("argmax_rows"),
+            affine_dequant: LazyKernel::new("affine_dequantize"),
+            conv1d: LazyKernel::new("conv1d"),
+            conv1d_bw: LazyKernel::new("conv1d_backward"),
+            ce_loss: LazyKernel::new("cross_entropy_loss"),
+            ce_loss_bw: LazyKernel::new("cross_entropy_backward"),
+            grad_norm: LazyKernel::new("gradient_norm_squared"),
+            grad_clip: LazyKernel::new("clip_grad_by_norm"),
+            silu_gate: LazyKernel::new("silu_gate_fused"),
+            silu_gate_bw: LazyKernel::new("silu_gate_backward"),
+            rms_residual: LazyKernel::new("rms_norm_residual"),
+            grad_accum: LazyKernel::new("gradient_accumulate"),
+            grad_scale: LazyKernel::new("gradient_scale"),
+            masked_ce: LazyKernel::new("masked_cross_entropy"),
+            sum_squares: LazyKernel::new("sum_squares_partial"),
+            flash_attn_v2: LazyKernel::new("flash_attention_v2_metal"),
+            flash_attn_decode: LazyKernel::new("flash_attention_decode"),
+            flash_attn_v2_bw_dq: LazyKernel::new("flash_bwd_dq"),
+            flash_attn_v2_bw_dkdv: LazyKernel::new("flash_bwd_dk_dv"),
+            flash_group_sum: LazyKernel::new("flash_group_sum"),
+            split_reduce: LazyKernel::new("matmul_split_reduce"),
             small_m: Mutex::new(HashMap::new()),
             small_m_max_bytes: limits.max_compute_workgroup_storage_size,
             small_m_max_threads: limits
@@ -693,7 +786,9 @@ impl ComputeEngine {
             fused_ref: Mutex::new(HashMap::new()),
             lora_group: Mutex::new(HashMap::new()),
             immediates,
-            rope_stub: std::sync::OnceLock::new(),
+            stub_read: OnceLock::new(),
+            stub_rw_a: OnceLock::new(),
+            stub_rw_b: OnceLock::new(),
         }
     }
 
@@ -708,16 +803,17 @@ impl ComputeEngine {
     fn run(
         &self,
         ctx: &WgpuContext,
-        kernel: &Kernel,
+        kernel: &dyn KernelSource,
         entries: &[(u32, &dyn Arg)],
         groups: (u32, u32, u32),
     ) {
+        let kernel = kernel.resolve(ctx, &self.module);
         let label = KernelLabel {
             entry: kernel.entry_point,
             layout: "",
             size_class: "",
         };
-        self.run_labeled(ctx, kernel, label, entries, groups);
+        self.run_resolved(ctx, kernel, label, entries, groups, None);
     }
 
     /// [`run`](Self::run), with the `label` kernel timing reports the
@@ -725,7 +821,7 @@ impl ComputeEngine {
     fn run_labeled(
         &self,
         ctx: &WgpuContext,
-        kernel: &Kernel,
+        kernel: &dyn KernelSource,
         label: KernelLabel,
         entries: &[(u32, &dyn Arg)],
         groups: (u32, u32, u32),
@@ -738,19 +834,44 @@ impl ComputeEngine {
     fn run_tagged(
         &self,
         ctx: &WgpuContext,
+        kernel: &dyn KernelSource,
+        label: KernelLabel,
+        entries: &[(u32, &dyn Arg)],
+        groups: (u32, u32, u32),
+        tune: Option<u64>,
+    ) {
+        let kernel = kernel.resolve(ctx, &self.module);
+        self.run_resolved(ctx, kernel, label, entries, groups, tune);
+    }
+
+    fn run_resolved(
+        &self,
+        ctx: &WgpuContext,
         kernel: &Kernel,
         label: KernelLabel,
         entries: &[(u32, &dyn Arg)],
         groups: (u32, u32, u32),
         tune: Option<u64>,
     ) {
+        const MAX_STACK_BINDINGS: usize = 16;
         let started = ctx.counters.clock();
         let mut immediates = None;
         // A group that binds a buffer made for this dispatch alone is not
         // worth caching.
         let mut cacheable = true;
-        let exact_sizes = needs_exact_size(kernel.entry_point);
-        let mut bound = Vec::with_capacity(entries.len());
+        let exact_sizes = kernel.exact_sizes;
+        let first_buf = entries.iter().find_map(|&(_, arg)| match arg.arg() {
+            ArgRef::Buffer(buffer) | ArgRef::Scratch(buffer) => Some(buffer),
+            ArgRef::Params(params) if !self.immediates => Some(params.buffer(ctx)),
+            ArgRef::Params(_) => None,
+        });
+        let mut stack_bound = first_buf.map(|seed| [(0u32, seed, 0u64); MAX_STACK_BINDINGS]);
+        let mut stack_len = 0usize;
+        let mut heap_bound = Vec::new();
+        let use_stack = entries.len() <= MAX_STACK_BINDINGS && stack_bound.is_some();
+        if !use_stack {
+            heap_bound.reserve(entries.len());
+        }
         for &(binding, arg) in entries {
             // A kernel that bounds its loops by `arrayLength` sees a pooled
             // buffer larger than its tensor as the tensor's bytes only; any
@@ -763,7 +884,7 @@ impl ComputeEngine {
                 }
                 ArgRef::Buffer(buffer) => (buffer, 0),
                 ArgRef::Params(params) if self.immediates => {
-                    immediates = Some(params.bytes.clone());
+                    immediates = Some(params.data.clone());
                     continue;
                 }
                 ArgRef::Params(params) => {
@@ -775,24 +896,32 @@ impl ComputeEngine {
                     (buffer, 0)
                 }
             };
-            bound.push((binding, buffer, size));
+            if let Some(buf) = stack_bound.as_mut().filter(|_| use_stack) {
+                buf[stack_len] = (binding, buffer, size);
+                stack_len += 1;
+            } else {
+                heap_bound.push((binding, buffer, size));
+            }
         }
+        let bound: &[(u32, &Buffer, u64)] = match stack_bound.as_ref().filter(|_| use_stack) {
+            Some(buf) => &buf[..stack_len],
+            None => &heap_bound,
+        };
         let create = || {
-            let entries: Vec<wgpu::BindGroupEntry<'_>> = bound
-                .iter()
-                .map(|&(binding, buffer, size)| wgpu::BindGroupEntry {
-                    binding,
-                    resource: match wgpu::BufferSize::new(size) {
-                        Some(size) => wgpu::BindingResource::Buffer(wgpu::BufferBinding {
-                            buffer,
-                            offset: 0,
-                            size: Some(size),
-                        }),
-                        None => buffer.as_entire_binding(),
-                    },
-                })
-                .collect();
             ctx.counters.bind_groups.fetch_add(1, Relaxed);
+            if let Some(first) = bound.first() {
+                if bound.len() <= MAX_STACK_BINDINGS {
+                    let entries: [wgpu::BindGroupEntry<'_>; MAX_STACK_BINDINGS] =
+                        std::array::from_fn(|i| bind_group_entry(*bound.get(i).unwrap_or(first)));
+                    return ctx.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                        label: None,
+                        layout: &kernel.layout,
+                        entries: &entries[..bound.len()],
+                    });
+                }
+            }
+            let entries: Vec<wgpu::BindGroupEntry<'_>> =
+                bound.iter().copied().map(bind_group_entry).collect();
             ctx.device.create_bind_group(&wgpu::BindGroupDescriptor {
                 label: None,
                 layout: &kernel.layout,
@@ -803,7 +932,7 @@ impl ComputeEngine {
             let (group, hit) =
                 ctx.pool
                     .bind_groups()
-                    .get_or_create(&kernel.pipeline, &bound, create);
+                    .get_or_create(&kernel.pipeline, bound, create);
             let counter = if hit {
                 &ctx.counters.bind_group_hits
             } else {
@@ -844,20 +973,6 @@ impl ComputeEngine {
             );
         });
     }
-}
-
-/// A 4-byte storage buffer bound where a kernel needs a buffer that is unused.
-/// Counted like [`uniform_buffer`].
-fn dummy_storage(ctx: &WgpuContext) -> Scratch {
-    ctx.memory().count_dispatch_buffer(4);
-    let buffer = ctx
-        .device
-        .create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: Some("Dummy Storage"),
-            contents: &[0u8; 4],
-            usage: wgpu::BufferUsages::STORAGE,
-        });
-    Scratch(buffer)
 }
 
 #[cfg(test)]
@@ -980,5 +1095,22 @@ mod shader_tests {
             "var<immediate> ft_immediate_size: array<vec4<u32>, 5>;\n\
              var<immediate> mv_params: vec4<u32>; // K, N\nfn f() {}\n"
         );
+    }
+
+    /// `ImmediateData` keeps payloads up to `IMMEDIATE_BYTES` inline and falls
+    /// back to a heap buffer above that without losing bytes.
+    #[test]
+    fn immediate_data_round_trips_inline_and_heap() {
+        let small: Vec<u8> = (0..super::IMMEDIATE_BYTES as u8).collect();
+        let inline = super::ImmediateData::from_slice(&small);
+        assert!(matches!(inline, super::ImmediateData::Inline { .. }));
+        assert_eq!(inline.as_slice(), small.as_slice());
+
+        let big: Vec<u8> = (0..(super::IMMEDIATE_BYTES as usize + 16))
+            .map(|i| (i & 0xff) as u8)
+            .collect();
+        let heap = super::ImmediateData::from_slice(&big);
+        assert!(matches!(heap, super::ImmediateData::Heap(_)));
+        assert_eq!(heap.as_slice(), big.as_slice());
     }
 }

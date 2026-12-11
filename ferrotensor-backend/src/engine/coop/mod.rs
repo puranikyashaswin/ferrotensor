@@ -434,6 +434,7 @@ impl Coop {
                 pipeline,
                 layout,
                 entry_point: "matmul_coop",
+                exact_sizes: false,
             })
         }))
     }

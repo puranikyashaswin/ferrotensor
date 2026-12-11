@@ -224,6 +224,41 @@ impl std::fmt::Debug for Pending {
     }
 }
 
+/// Kernel parameter bytes carried by a dispatch when immediates are active.
+///
+/// Every kernel's parameters fit within `IMMEDIATE_BYTES` (80 bytes), so the
+/// common path copies on the stack with no heap allocation.
+#[derive(Clone)]
+pub(crate) enum ImmediateData {
+    Inline {
+        bytes: [u8; crate::engine::IMMEDIATE_BYTES as usize],
+        len: u8,
+    },
+    Heap(Vec<u8>),
+}
+
+impl ImmediateData {
+    pub(crate) fn from_slice(src: &[u8]) -> Self {
+        if src.len() <= crate::engine::IMMEDIATE_BYTES as usize {
+            let mut bytes = [0u8; crate::engine::IMMEDIATE_BYTES as usize];
+            bytes[..src.len()].copy_from_slice(src);
+            Self::Inline {
+                bytes,
+                len: src.len() as u8,
+            }
+        } else {
+            Self::Heap(src.to_vec())
+        }
+    }
+
+    pub(crate) fn as_slice(&self) -> &[u8] {
+        match self {
+            Self::Inline { bytes, len } => &bytes[..usize::from(*len)],
+            Self::Heap(v) => v.as_slice(),
+        }
+    }
+}
+
 /// One kernel dispatch waiting to be encoded.
 pub(crate) struct Dispatch {
     pub(crate) pipeline: Arc<ComputePipeline>,
@@ -234,7 +269,7 @@ pub(crate) struct Dispatch {
     /// read back for the tuner (see `engine::coop::autotune`).
     pub(crate) tune: Option<u64>,
     /// The kernel's parameters, when they go through immediates.
-    pub(crate) immediates: Option<Vec<u8>>,
+    pub(crate) immediates: Option<ImmediateData>,
 }
 
 impl Dispatch {
@@ -243,7 +278,7 @@ impl Dispatch {
     pub(crate) fn encode(&self, pass: &mut wgpu::ComputePass<'_>) {
         pass.set_bind_group(0, &self.bind_group, &[]);
         if let Some(bytes) = &self.immediates {
-            pass.set_immediates(0, bytes);
+            pass.set_immediates(0, bytes.as_slice());
         }
         let (x, y, z) = self.groups;
         pass.dispatch_workgroups(x, y, z);
