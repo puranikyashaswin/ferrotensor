@@ -7,6 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+- `ferrotensor-backend`: parallelize `conv1d_backward` with one 256-thread workgroup per channel (`ROW_WG`), giving coalesced memory accesses along `seq_len` and parallel workgroup reduction for weight and bias gradients.
+
 ## [0.7.5] - 2026-12-11
 
 ### Fixed

@@ -876,7 +876,8 @@ fn conv1d(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_workgroups
     conv_out[idx] = res;
 }
 
-// Conv1D backward, one thread per channel (not tuned). With
+// Conv1D backward, one 256-thread workgroup per channel so loads/stores along
+// seq_len are coalesced and parallelized. With
 // out[d, s] = b[d] + sum_k w[d, k] * x[d, s + k - 1]:
 // gx[d, s] = sum_k g[d, s + 1 - k] * w[d, k],
 // gw[d, k] = sum_s g[d, s] * x[d, s + k - 1], gb[d] = sum_s g[d, s].
@@ -888,34 +889,46 @@ fn conv1d(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_workgroups
 @group(0) @binding(5) var<storage, read_write> convb_gb: array<f32>;
 @group(0) @binding(6) var<uniform> convb_p: ConvParams;
 
-@compute @workgroup_size(64)
-fn conv1d_backward(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>) {
-    let d = gid.x + gid.y * nwg.x * 64u;
-    if (d >= convb_p.dim) { return; }
+@compute @workgroup_size(256)
+fn conv1d_backward(@builtin(local_invocation_index) lid: u32, @builtin(workgroup_id) wg: vec3<u32>,
+                   @builtin(num_workgroups) nwg: vec3<u32>) {
+    let d = row_index(wg, nwg);
+    if (d >= convb_p.dim) { return; } // uniform: whole workgroup exits
     let len = convb_p.seq_len;
     let off = d * len;
-    var gw = array<f32, 3>(0.0, 0.0, 0.0);
+    let w_off = d * 3u;
+    let w0 = convb_w[w_off];
+    let w1 = convb_w[w_off + 1u];
+    let w2 = convb_w[w_off + 2u];
+    var gw0 = 0.0;
+    var gw1 = 0.0;
+    var gw2 = 0.0;
     var gb = 0.0;
-    for (var s = 0u; s < len; s = s + 1u) {
+    for (var s = lid; s < len; s += ROW_WG) {
         let g = convb_g[off + s];
-        gb = gb + g;
-        var gx = 0.0;
-        for (var k = 0u; k < 3u; k = k + 1u) {
-            let i = s + k;
-            if (i >= 1u && i - 1u < len) {
-                gw[k] = gw[k] + g * convb_x[off + i - 1u];
-            }
-            let j = s + 1u;
-            if (j >= k && j - k < len) {
-                gx = gx + convb_g[off + j - k] * convb_w[d * 3u + k];
-            }
+        gb += g;
+        var gx = g * w1;
+        gw1 += g * convb_x[off + s];
+        if (s > 0u) {
+            gw0 += g * convb_x[off + s - 1u];
+            gx += convb_g[off + s - 1u] * w2;
+        }
+        if (s + 1u < len) {
+            gw2 += g * convb_x[off + s + 1u];
+            gx += convb_g[off + s + 1u] * w0;
         }
         convb_gx[off + s] = gx;
     }
-    for (var k = 0u; k < 3u; k = k + 1u) {
-        convb_gw[d * 3u + k] = gw[k];
+    let total_gw0 = row_sum(lid, gw0);
+    let total_gw1 = row_sum(lid, gw1);
+    let total_gw2 = row_sum(lid, gw2);
+    let total_gb = row_sum(lid, gb);
+    if (lid == 0u) {
+        convb_gw[w_off] = total_gw0;
+        convb_gw[w_off + 1u] = total_gw1;
+        convb_gw[w_off + 2u] = total_gw2;
+        convb_gb[d] = total_gb;
     }
-    convb_gb[d] = gb;
 }
 
 // --- 15. Cross-Entropy Loss (for LLM Training) ---
