@@ -7,6 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+- `ferrotensor-backend`: skip key-group averaging, RMSNorm, and RoPE on non-terminal tokens in `qwen4_index_keys`, reuse each key vector across all heads in `qwen4_index_select`, and use tree sum reduction (`qi_sum`) in place of full prefix scan (`qi_scan`) during the threshold search (256 fewer workgroup barriers per dispatch).
+
 ## [0.7.5] - 2026-12-11
 
 ### Fixed

@@ -150,31 +150,35 @@ fn qwen4_index_q(
     }
 }
 
-// One workgroup. The group key is computed on every token and stored only
-// when the token ends its group, so that no barrier sits in a branch.
+// One workgroup. Every token writes its raw key to its row of the open group;
+// only the final token of the group averages, norms, rotates and stores the
+// group key (the early exit depends only on uniform parameters).
 @compute @workgroup_size(128, 1, 1)
 fn qwen4_index_keys(@builtin(local_invocation_index) lid: u32) {
     let p = qi_params;
     let d_len = p.head_dim;
     let koff = p.heads * d_len;
-    // Thread lid owns the values i = lid, lid + 128, ... of every row, so it
-    // reads back only what it wrote. The mean runs over the tokens of the group
-    // so far; it is the group's key only for the last token, and the kernel
-    // stores it only then.
     for (var i = lid; i < d_len; i += QI_THREADS) {
-        let raw = qi_qk[koff + i];
-        qi_krows[p.phase * d_len + i] = raw;
+        qi_krows[p.phase * d_len + i] = qi_qk[koff + i];
+    }
+    if (p.phase + 1u != p.group) {
+        return;
+    }
+    let inv_group = 1.0 / f32(p.group);
+    // Thread lid owns the values i = lid, lid + 128, ... of every row, so it
+    // reads back only what it wrote.
+    for (var i = lid; i < d_len; i += QI_THREADS) {
         var s = 0.0;
-        for (var j = 0u; j < p.phase; j++) {
+        for (var j = 0u; j < p.group; j++) {
             s += qi_krows[j * d_len + i];
         }
-        qi_row[i] = (s + raw) / f32(p.phase + 1u);
+        qi_row[i] = s * inv_group;
         qi_wrow[i] = qi_kw[i];
     }
     workgroupBarrier();
     qi_norm_rotate(lid, 1u);
     let d4 = d_len / 4u;
-    if (p.phase + 1u == p.group && lid < d4) {
+    if (lid < d4) {
         qi_kc[p.group_at * d4 + lid] = vec4<f32>(
             qi_out[lid * 4u],
             qi_out[lid * 4u + 1u],
@@ -186,6 +190,19 @@ fn qwen4_index_keys(@builtin(local_invocation_index) lid: u32) {
 
 var<workgroup> qi_qs: array<vec4<f32>, 256>;
 var<workgroup> qi_sc: array<u32, 256>;
+
+// Sum of `v` over the workgroup (10 barriers vs 18 for a full prefix scan).
+fn qi_sum(lid: u32, v: u32) -> u32 {
+    qi_sc[lid] = v;
+    workgroupBarrier();
+    for (var s = QI_SEL_THREADS / 2u; s > 0u; s >>= 1u) {
+        if (lid < s) { qi_sc[lid] += qi_sc[lid + s]; }
+        workgroupBarrier();
+    }
+    let total = qi_sc[0];
+    workgroupBarrier();
+    return total;
+}
 
 // The exclusive prefix sum of `v` over the threads of the workgroup, and the
 // total. Every thread calls it.
@@ -218,18 +235,40 @@ fn qwen4_index_select(@builtin(local_invocation_index) lid: u32) {
     let lo = min(lid * block, p.groups);
     let hi = min(lo + block, p.groups);
 
-    for (var g = lo; g < hi; g++) {
-        var total = 0.0;
-        for (var h = 0u; h < p.heads; h++) {
-            var dots = 0.0;
-            for (var c = 0u; c < d4; c++) {
-                dots += dot(qi_qs[h * d4 + c], qi_kc[g * d4 + c]);
+    if (p.heads <= 32u) {
+        for (var g = lo; g < hi; g++) {
+            var dots: array<f32, 32>;
+            for (var h = 0u; h < p.heads; h++) {
+                dots[h] = 0.0;
             }
-            total += max(dots, 0.0);
+            for (var c = 0u; c < d4; c++) {
+                let kc = qi_kc[g * d4 + c];
+                for (var h = 0u; h < p.heads; h++) {
+                    dots[h] += dot(qi_qs[h * d4 + c], kc);
+                }
+            }
+            var total = 0.0;
+            for (var h = 0u; h < p.heads; h++) {
+                total += max(dots[h], 0.0);
+            }
+            let s = total * p.scale;
+            // A NaN or a negative zero would break the order of the bits.
+            qi_scores[g] = select(0.0, s, s > 0.0);
         }
-        let s = total * p.scale;
-        // A NaN or a negative zero would break the order of the bits.
-        qi_scores[g] = select(0.0, s, s > 0.0);
+    } else {
+        for (var g = lo; g < hi; g++) {
+            var total = 0.0;
+            for (var h = 0u; h < p.heads; h++) {
+                var dots = 0.0;
+                for (var c = 0u; c < d4; c++) {
+                    dots += dot(qi_qs[h * d4 + c], qi_kc[g * d4 + c]);
+                }
+                total += max(dots, 0.0);
+            }
+            let s = total * p.scale;
+            // A NaN or a negative zero would break the order of the bits.
+            qi_scores[g] = select(0.0, s, s > 0.0);
+        }
     }
 
     // The largest bit pattern with at least `take` scores at or above it.
@@ -240,7 +279,7 @@ fn qwen4_index_select(@builtin(local_invocation_index) lid: u32) {
         for (var g = lo; g < hi; g++) {
             if (bitcast<u32>(qi_scores[g]) >= trial) { n++; }
         }
-        if (qi_scan(lid, n).y >= p.take) { cand = trial; }
+        if (qi_sum(lid, n) >= p.take) { cand = trial; }
     }
 
     var n_gt = 0u;
@@ -250,7 +289,7 @@ fn qwen4_index_select(@builtin(local_invocation_index) lid: u32) {
         if (b > cand) { n_gt++; } else if (b == cand) { n_eq++; }
     }
     // Fewer than `take` scores lie above the threshold; the ties fill the rest.
-    let above = qi_scan(lid, n_gt).y;
+    let above = qi_sum(lid, n_gt);
     let quota = p.take - above;
     let eq_before = qi_scan(lid, n_eq).x;
     let eq_take = min(n_eq, quota - min(quota, eq_before));
