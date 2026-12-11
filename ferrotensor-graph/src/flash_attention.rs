@@ -29,12 +29,6 @@ pub struct FlashAttention {
     num_heads: usize,
     head_dim: usize,
     causal: bool,
-    #[allow(dead_code)]
-    scale: f32,
-
-    // Optional: Use optimized multi-head kernel
-    #[allow(dead_code)]
-    use_multi_head_kernel: bool,
 }
 
 /// KV-Cache for efficient autoregressive generation
@@ -58,14 +52,11 @@ impl FlashAttention {
     /// * `causal` - Whether to apply causal masking (for autoregressive models)
     pub fn new(dim: usize, num_heads: usize, causal: bool) -> Self {
         let head_dim = dim / num_heads;
-        let scale = 1.0 / (head_dim as f32).sqrt();
         Self {
             dim,
             num_heads,
             head_dim,
             causal,
-            scale,
-            use_multi_head_kernel: num_heads > 1,
         }
     }
 
@@ -304,9 +295,6 @@ pub struct GroupedQueryAttention {
     pub num_groups: usize,
     /// Whether to use causal masking
     pub causal: bool,
-    /// Scaling factor for attention scores
-    #[allow(dead_code)]
-    scale: f32,
     /// Dropout probability (0.0 = no dropout)
     pub dropout_prob: f32,
     /// Dropout seed (default 0). The mask is a pure function of the seed,
@@ -345,7 +333,6 @@ impl GroupedQueryAttention {
 
         let head_dim = dim / num_heads;
         let num_groups = num_heads / num_kv_heads;
-        let scale = 1.0 / (head_dim as f32).sqrt();
 
         Self {
             dim,
@@ -354,7 +341,6 @@ impl GroupedQueryAttention {
             head_dim,
             num_groups,
             causal,
-            scale,
             dropout_prob,
             seed: 0,
             window: 0,
@@ -615,8 +601,6 @@ pub struct SlidingWindowAttention {
     pub window_size: usize,
     /// Whether to use causal masking
     pub causal: bool,
-    #[allow(dead_code)]
-    scale: f32,
 }
 
 impl SlidingWindowAttention {
@@ -629,7 +613,6 @@ impl SlidingWindowAttention {
     /// * `causal` - Whether to apply causal masking
     pub fn new(dim: usize, num_heads: usize, window_size: usize, causal: bool) -> Self {
         let head_dim = dim / num_heads;
-        let scale = 1.0 / (head_dim as f32).sqrt();
 
         Self {
             dim,
@@ -637,7 +620,6 @@ impl SlidingWindowAttention {
             head_dim,
             window_size,
             causal,
-            scale,
         }
     }
 
