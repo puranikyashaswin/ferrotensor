@@ -999,18 +999,6 @@ fn gradient_norm_squared(@builtin(global_invocation_id) gid: vec3<u32>, @builtin
     gnorm_out[idx] = val * val;
 }
 
-// --- 17. Gradient Clipping (scale if norm > max_norm) ---
-@group(0) @binding(0) var<storage, read_write> gclip_grad: array<f32>;
-@group(0) @binding(1) var<uniform> gclip_scale: f32; // min(1.0, max_norm / actual_norm)
-
-@compute @workgroup_size(64)
-fn clip_grad_by_norm(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>) {
-    let global_id = vec3<u32>(gid.x + gid.y * nwg.x * 64u, 0u, 0u);
-    let idx = global_id.x;
-    if (idx >= arrayLength(&gclip_grad)) { return; }
-    gclip_grad[idx] = gclip_grad[idx] * gclip_scale;
-}
-
 // Masked cross-entropy over [rows, vocab] logits, one workgroup per row.
 // mce_targets[row] is the target id, or MCE_SKIP for a row outside the loss.
 // Writes the row's loss (log-sum-exp minus the target logit; 0 when skipped)

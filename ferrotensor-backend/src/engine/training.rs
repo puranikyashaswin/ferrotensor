@@ -331,13 +331,7 @@ impl ComputeEngine {
 
     /// Clip gradients by scaling: grad *= min(1.0, max_norm / actual_norm)
     pub fn clip_grad_by_norm(&self, ctx: &WgpuContext, grad: &UnifiedTensor, scale: f32) {
-        let params = uniform(ctx, bytemuck::cast_slice(&[scale]));
-        self.run(
-            ctx,
-            &self.grad_clip,
-            &[(0, grad.buffer()), (1, &params)],
-            groups64(grad.shape.iter().product()),
-        );
+        self.gradient_scale(ctx, grad, scale);
     }
 
     /// Gradient accumulation: accum_grad += new_grad
