@@ -2869,6 +2869,59 @@ fn conv1d_matches_cpu() {
 
 #[test]
 #[ignore = "needs a GPU; run with --ignored --test-threads=1"]
+fn conv1d_backward_matches_cpu() {
+    let (_lock, g) = gpu();
+    for (dim, seq, seed) in [(4usize, 1usize, 901u64), (6, 21, 902), (8, 531, 903)] {
+        let x = rand_vec(dim * seq, seed);
+        let w = rand_vec(dim * 3, seed + 10);
+        let go = rand_vec(dim * seq, seed + 20);
+        let gx = zeros(&[dim, seq]);
+        let gw = zeros(&[dim, 3]);
+        let gb = zeros(&[dim]);
+        g.engine.conv1d_backward(
+            &g.ctx,
+            &upload(&x, &[dim, seq]),
+            &upload(&w, &[dim, 3]),
+            &upload(&go, &[dim, seq]),
+            &gx,
+            &gw,
+            &gb,
+        );
+        let mut want_gx = vec![0.0f32; dim * seq];
+        let mut want_gw = vec![0.0f32; dim * 3];
+        let mut want_gb = vec![0.0f32; dim];
+        for d in 0..dim {
+            let mut b_acc = 0.0f64;
+            let mut w_acc = [0.0f64; 3];
+            for s in 0..seq {
+                let gv = go[d * seq + s] as f64;
+                b_acc += gv;
+                let mut x_acc = 0.0f64;
+                for kk in 0..3 {
+                    let i = s as isize + kk as isize - 1;
+                    if i >= 0 && (i as usize) < seq {
+                        w_acc[kk] += gv * x[d * seq + i as usize] as f64;
+                    }
+                    let j = s as isize + 1 - kk as isize;
+                    if j >= 0 && (j as usize) < seq {
+                        x_acc += go[d * seq + j as usize] as f64 * w[d * 3 + kk] as f64;
+                    }
+                }
+                want_gx[d * seq + s] = x_acc as f32;
+            }
+            for kk in 0..3 {
+                want_gw[d * 3 + kk] = w_acc[kk] as f32;
+            }
+            want_gb[d] = b_acc as f32;
+        }
+        assert_close("conv1d_bw gx", &read(&gx), &want_gx, 1e-4, 1e-4);
+        assert_close("conv1d_bw gw", &read(&gw), &want_gw, 1e-4, 1e-4);
+        assert_close("conv1d_bw gb", &read(&gb), &want_gb, 1e-4, 1e-4);
+    }
+}
+
+#[test]
+#[ignore = "needs a GPU; run with --ignored --test-threads=1"]
 fn optimizers_match_cpu() {
     let (_lock, g) = gpu();
     let n = ELEMWISE_LEN;
