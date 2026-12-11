@@ -7,6 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+- `ferrotensor-py`: ingest `numpy.ndarray`, `memoryview`, and `array.array` via bulk C-order `tobytes()` decoding, avoiding per-element Python list allocation via `.tolist()`.
+
 ## [0.7.5] - 2026-12-11
 
 ### Fixed
