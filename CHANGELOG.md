@@ -7,6 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+- `ferrotensor-loader`: replace the full-vocabulary O(V log V) sort in `Sampler::sample` with O(V) min-heap/`select_nth_unstable_by` top-k selection, an exact probability-floor prefilter for nucleus (top-p) sampling, and sort-free O(V) temperature sampling, while sorting NaNs strictly last.
+
 ## [0.7.5] - 2026-12-11
 
 ### Fixed
