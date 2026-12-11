@@ -310,7 +310,7 @@ impl ComputeEngine {
             ctx,
             &self.ce_loss_bw,
             &[(0, logits.buffer()), (1, grad_out.buffer()), (2, &params)],
-            groups64(vocab_size as usize),
+            (1, 1, 1),
         );
     }
 

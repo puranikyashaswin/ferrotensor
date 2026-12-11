@@ -384,12 +384,15 @@ fn dequantize(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_workgr
 @group(0) @binding(1) var<storage, read_write> tk_out_idx: array<u32>;
 @group(0) @binding(2) var<uniform> tk_params: u32;
 
-@compute @workgroup_size(1)
-fn top_k(@builtin(global_invocation_id) global_id: vec3<u32>) {
-    // The previous pick is kept in registers, not read back from tk_out_idx:
-    // reading back the indices this invocation had just written gave the top
-    // index twice on Metal (Apple's paravirtual GPU in CI). Order: larger
-    // value first, then lower index.
+var<workgroup> tk_found: array<u32, 256>;
+var<workgroup> tk_val: array<f32, 256>;
+var<workgroup> tk_idx: array<u32, 256>;
+
+@compute @workgroup_size(256)
+fn top_k(@builtin(local_invocation_index) lid: u32) {
+    // Each iteration scans tk_input across 256 threads and reduces in workgroup
+    // memory, keeping the previous pick in registers/workgroup memory without
+    // reading back from tk_out_idx. Order: larger value first, then lower index.
     let k = tk_params;
     let len = arrayLength(&tk_input);
     var prev_v = 0.0;
@@ -398,14 +401,37 @@ fn top_k(@builtin(global_invocation_id) global_id: vec3<u32>) {
         var found = false;
         var max_v = 0.0;
         var max_idx = 0u;
-        for (var j = 0u; j < len; j = j + 1u) {
+        for (var j = lid; j < len; j += ROW_WG) {
             let v = tk_input[j];
             let after_prev = i == 0u || v < prev_v || (v == prev_v && j > prev_idx);
-            if (after_prev && (!found || v > max_v)) { found = true; max_v = v; max_idx = j; }
+            if (after_prev && (!found || v > max_v || (v == max_v && j < max_idx))) {
+                found = true;
+                max_v = v;
+                max_idx = j;
+            }
         }
-        tk_out_idx[i] = max_idx;
-        prev_v = max_v;
-        prev_idx = max_idx;
+        tk_found[lid] = select(0u, 1u, found);
+        tk_val[lid] = max_v;
+        tk_idx[lid] = max_idx;
+        workgroupBarrier();
+        for (var s = 128u; s > 0u; s >>= 1u) {
+            if (lid < s && tk_found[lid + s] != 0u) {
+                let rv = tk_val[lid + s];
+                let ri = tk_idx[lid + s];
+                if (tk_found[lid] == 0u || rv > tk_val[lid] || (rv == tk_val[lid] && ri < tk_idx[lid])) {
+                    tk_found[lid] = 1u;
+                    tk_val[lid] = rv;
+                    tk_idx[lid] = ri;
+                }
+            }
+            workgroupBarrier();
+        }
+        if (lid == 0u) {
+            tk_out_idx[i] = tk_idx[0];
+        }
+        prev_v = tk_val[0];
+        prev_idx = tk_idx[0];
+        workgroupBarrier();
     }
 }
 
@@ -926,62 +952,57 @@ fn conv1d_backward(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_w
 @group(0) @binding(1) var<storage, read_write> ce_loss_out: array<f32>; // single element
 @group(0) @binding(2) var<uniform> ce_params: vec4<u32>; // [target_idx, vocab_size, 0, 0]
 
-@compute @workgroup_size(1)
-fn cross_entropy_loss(@builtin(global_invocation_id) global_id: vec3<u32>) {
+@compute @workgroup_size(256)
+fn cross_entropy_loss(@builtin(local_invocation_index) lid: u32) {
     let target_idx = ce_params.x;
     let vocab_size = ce_params.y;
-    
-    // Stable softmax: subtract max
-    var max_val = -1e9;
-    for (var i = 0u; i < vocab_size; i = i + 1u) {
+
+    var max_val = -3.4e38;
+    for (var i = lid; i < vocab_size; i += ROW_WG) {
         max_val = max(max_val, ce_logits[i]);
     }
-    
+    max_val = row_max(lid, max_val);
+
     var sum_exp = 0.0;
-    for (var i = 0u; i < vocab_size; i = i + 1u) {
-        sum_exp = sum_exp + exp(ce_logits[i] - max_val);
+    for (var i = lid; i < vocab_size; i += ROW_WG) {
+        sum_exp += exp(ce_logits[i] - max_val);
     }
-    
-    // log_softmax[target_idx] = logits[target_idx] - max - log(sum_exp)
-    let log_softmax_target = ce_logits[target_idx] - max_val - log(sum_exp);
-    
-    // Loss = -log_softmax[target_idx]
-    ce_loss_out[0] = -log_softmax_target;
+    sum_exp = row_sum(lid, sum_exp);
+
+    if (lid == 0u) {
+        let log_softmax_target = ce_logits[target_idx] - max_val - log(sum_exp);
+        ce_loss_out[0] = -log_softmax_target;
+    }
 }
 
 // Backward: gradient = softmax(logits) - one_hot(target)
-// This is the elegant combined gradient for softmax + cross-entropy
+// Single 256-thread workgroup reduction: O(vocab_size / 256) per thread.
 @group(0) @binding(0) var<storage, read> ce_bw_logits: array<f32>;
 @group(0) @binding(1) var<storage, read_write> ce_bw_grad: array<f32>;
 @group(0) @binding(2) var<uniform> ce_bw_params: vec4<u32>; // [target_idx, vocab_size, 0, 0]
 
-@compute @workgroup_size(64)
-fn cross_entropy_backward(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>) {
-    let global_id = vec3<u32>(gid.x + gid.y * nwg.x * 64u, 0u, 0u);
-    let idx = global_id.x;
+@compute @workgroup_size(256)
+fn cross_entropy_backward(@builtin(local_invocation_index) lid: u32) {
     let target_idx = ce_bw_params.x;
     let vocab_size = ce_bw_params.y;
-    
-    if (idx >= vocab_size) { return; }
-    
-    // First compute softmax (need max for stability)
-    var max_val = -1e9;
-    for (var i = 0u; i < vocab_size; i = i + 1u) {
+
+    var max_val = -3.4e38;
+    for (var i = lid; i < vocab_size; i += ROW_WG) {
         max_val = max(max_val, ce_bw_logits[i]);
     }
-    
+    max_val = row_max(lid, max_val);
+
     var sum_exp = 0.0;
-    for (var i = 0u; i < vocab_size; i = i + 1u) {
-        sum_exp = sum_exp + exp(ce_bw_logits[i] - max_val);
+    for (var i = lid; i < vocab_size; i += ROW_WG) {
+        sum_exp += exp(ce_bw_logits[i] - max_val);
     }
-    
-    let softmax_val = exp(ce_bw_logits[idx] - max_val) / sum_exp;
-    
-    // gradient = softmax - one_hot(target_idx)
-    if (idx == target_idx) {
-        ce_bw_grad[idx] = softmax_val - 1.0;
-    } else {
-        ce_bw_grad[idx] = softmax_val;
+    sum_exp = row_sum(lid, sum_exp);
+    let log_z = max_val + log(sum_exp);
+
+    for (var i = lid; i < vocab_size; i += ROW_WG) {
+        var gv = exp(ce_bw_logits[i] - log_z);
+        if (i == target_idx) { gv -= 1.0; }
+        ce_bw_grad[i] = gv;
     }
 }
 
@@ -1130,23 +1151,21 @@ fn silu_gate_backward(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(nu
 @group(0) @binding(3) var<storage, read_write> fused_rms_out: array<f32>;
 @group(0) @binding(4) var<uniform> fused_rms_size: u32;
 
-@compute @workgroup_size(1)
-fn rms_norm_residual(@builtin(global_invocation_id) global_id: vec3<u32>) {
+@compute @workgroup_size(256)
+fn rms_norm_residual(@builtin(local_invocation_index) lid: u32) {
     let size = fused_rms_size;
-    
-    // First add residual and compute RMS
+
     var ss = 0.0;
-    for (var i = 0u; i < size; i = i + 1u) {
+    for (var i = lid; i < size; i += ROW_WG) {
         let val = fused_rms_x[i] + fused_rms_residual[i];
-        fused_rms_out[i] = val; // temp store sum
-        ss = ss + val * val;
+        ss += val * val;
     }
-    
-    ss = ss / f32(size);
-    let inv_rms = 1.0 / sqrt(ss + 1e-5);
-    
-    for (var i = 0u; i < size; i = i + 1u) {
-        fused_rms_out[i] = fused_rms_out[i] * inv_rms * fused_rms_weight[i];
+    ss = row_sum(lid, ss);
+    let inv_rms = 1.0 / sqrt(ss / f32(size) + 1e-5);
+
+    for (var i = lid; i < size; i += ROW_WG) {
+        let val = fused_rms_x[i] + fused_rms_residual[i];
+        fused_rms_out[i] = val * inv_rms * fused_rms_weight[i];
     }
 }
 
@@ -1175,89 +1194,6 @@ fn gradient_scale(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_wo
     if (i >= arrayLength(&scale_grad)) { return; }
     scale_grad[i] = scale_grad[i] * scale_factor;
 }
-// ============================================================================
-// F32 <-> F16 CAST KERNELS (NOT USED)
-//
-// Nothing calls fp32_to_fp16 or fp16_to_fp32: the engine builds no pipeline
-// for either. f16 weights are rounded and packed on the CPU by
-// UnifiedTensor::from_f32_as_f16 and read by matmul_blocked_h. These kernels
-// are not part of any mixed-precision training path; there is none.
-// ============================================================================
-
-// --- 22. FP32 to FP16 Cast ---
-@group(0) @binding(0) var<storage, read> cast_fp32_in: array<f32>;
-@group(0) @binding(1) var<storage, read_write> cast_fp16_out: array<u32>;
-
-fn f32_to_f16_bits(val: f32) -> u32 {
-    let bits = bitcast<u32>(val);
-    let sign = (bits >> 16u) & 0x8000u;
-    let exp = (bits >> 23u) & 0xFFu;
-    let mant = bits & 0x7FFFFFu;
-    
-    if (exp == 0u) { return sign; }
-    if (exp == 255u) {
-        if (mant != 0u) { return sign | 0x7E00u; }
-        return sign | 0x7C00u;
-    }
-    
-    let new_exp = i32(exp) - 127 + 15;
-    if (new_exp >= 31) { return sign | 0x7C00u; }
-    if (new_exp <= 0) { return sign; }
-    
-    return sign | (u32(new_exp) << 10u) | (mant >> 13u);
-}
-
-@compute @workgroup_size(64)
-fn fp32_to_fp16(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>) {
-    let global_id = vec3<u32>(gid.x + gid.y * nwg.x * 64u, 0u, 0u);
-    let i = global_id.x;
-    if (i >= arrayLength(&cast_fp16_out)) { return; }
-    
-    let pair_idx = i * 2u;
-    let in_len = arrayLength(&cast_fp32_in);
-    var lo: u32 = 0u;
-    var hi: u32 = 0u;
-    
-    if (pair_idx < in_len) { lo = f32_to_f16_bits(cast_fp32_in[pair_idx]); }
-    if (pair_idx + 1u < in_len) { hi = f32_to_f16_bits(cast_fp32_in[pair_idx + 1u]); }
-    
-    cast_fp16_out[i] = lo | (hi << 16u);
-}
-
-// --- 23. FP16 to FP32 Cast ---
-@group(0) @binding(0) var<storage, read> cast_fp16_in: array<u32>;
-@group(0) @binding(1) var<storage, read_write> cast_fp32_out: array<f32>;
-
-fn f16_bits_to_f32(bits: u32) -> f32 {
-    let sign = (bits & 0x8000u) << 16u;
-    let exp = (bits >> 10u) & 0x1Fu;
-    let mant = bits & 0x3FFu;
-    
-    if (exp == 0u) { return bitcast<f32>(sign); }
-    if (exp == 31u) {
-        if (mant != 0u) { return bitcast<f32>(sign | 0x7FC00000u); }
-        return bitcast<f32>(sign | 0x7F800000u);
-    }
-    
-    return bitcast<f32>(sign | ((exp + 127u - 15u) << 23u) | (mant << 13u));
-}
-
-@compute @workgroup_size(64)
-fn fp16_to_fp32(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>) {
-    let global_id = vec3<u32>(gid.x + gid.y * nwg.x * 64u, 0u, 0u);
-    let i = global_id.x;
-    if (i >= arrayLength(&cast_fp32_out)) { return; }
-    
-    let pair_idx = i / 2u;
-    let is_hi = (i % 2u) == 1u;
-    let packed = cast_fp16_in[pair_idx];
-    var bits: u32;
-    if (is_hi) { bits = (packed >> 16u) & 0xFFFFu; }
-    else { bits = packed & 0xFFFFu; }
-    
-    cast_fp32_out[i] = f16_bits_to_f32(bits);
-}
-
 // Embedding lookup, the forward of Tensor::embedding_gpu:
 // emb_out[p * hidden + c] = emb_table[emb_ids[p] * hidden + c], and zero for
 // an id outside the table, as the host lookup does.

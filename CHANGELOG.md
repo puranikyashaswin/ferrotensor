@@ -7,6 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+- `ferrotensor-backend`: parallelize `cross_entropy_loss`, `cross_entropy_backward`, `rms_norm_residual` and `top_k` to 256-thread workgroup reductions (removing the O(V^2) scan in `cross_entropy_backward` and single-thread loops in the other three, and fixing `-1e9` max initialization in cross-entropy), and remove the unused `fp32_to_fp16` / `fp16_to_fp32` dead kernels from `kernels.wgsl` (-82 lines of WGSL).
+
 ## [0.7.5] - 2026-12-11
 
 ### Fixed

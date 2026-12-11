@@ -214,7 +214,7 @@ fn q4_b_matmul(src: &str) -> String {
 /// Entry points of kernels.wgsl that call `arrayLength`, so they must be
 /// bound to exactly their tensors' bytes (see [`needs_exact_size`]). A test
 /// checks this list against the shader source.
-const EXACT_SIZE_ENTRIES: [&str; 36] = [
+const EXACT_SIZE_ENTRIES: [&str; 34] = [
     "rope",
     "rope_out",
     "silu",
@@ -247,8 +247,6 @@ const EXACT_SIZE_ENTRIES: [&str; 36] = [
     "silu_gate_backward",
     "gradient_accumulate",
     "gradient_scale",
-    "fp32_to_fp16",
-    "fp16_to_fp32",
     "embedding_gather",
     "embedding_scatter",
 ];
