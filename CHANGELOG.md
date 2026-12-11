@@ -7,6 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+- `ferrotensor-backend`: halve global state writes and cache query/key vectors in workgroup memory in Qwen4 `delta_step`, and factor per-group scale/minimum out of inner vector math in `mo_q4_dot`.
+
 ## [0.7.5] - 2026-12-11
 
 ### Fixed

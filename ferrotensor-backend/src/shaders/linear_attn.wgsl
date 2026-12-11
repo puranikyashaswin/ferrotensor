@@ -116,11 +116,14 @@ fn conv_step_split(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_w
 @group(0) @binding(5) var<storage, read_write> ds_out: array<f32>;
 @group(0) @binding(6) var<uniform> ds_params: array<vec4<u32>, 2>; // [Hv, dk, dv, ratio], [scale bits, rows, 0, 0]
 
+var<workgroup> ds_k_cache: array<f32, 256>;
+var<workgroup> ds_q_cache: array<f32, 256>;
+
 @compute @workgroup_size(64)
 fn delta_step(@builtin(local_invocation_index) lid: u32, @builtin(workgroup_id) wg: vec3<u32>) {
     let h = wg.x;
     let heads = ds_params[0].x;
-    if (h >= heads) { return; }
+    if (h >= heads) { return; } // uniform: whole workgroup exits
     let dk = ds_params[0].y;
     let dv = ds_params[0].z;
     let key_head = h / ds_params[0].w;
@@ -129,26 +132,51 @@ fn delta_step(@builtin(local_invocation_index) lid: u32, @builtin(workgroup_id) 
     let k_base = key_dim + key_head * dk;
     let scale = bitcast<f32>(ds_params[1].x);
     let s_base = h * dk * dv;
+    let use_cache = dk <= 256u;
     for (var t = 0u; t < ds_params[1].y; t++) {
         let qk = t * 2u * key_dim;
         let vo = t * heads * dv + h * dv;
         let decay = ds_decay[t * heads + h];
         let beta = ds_beta[t * heads + h];
+        if (use_cache) {
+            for (var i = lid; i < dk; i += LA_WG) {
+                ds_k_cache[i] = ds_qk[qk + k_base + i];
+                ds_q_cache[i] = ds_qk[qk + q_base + i];
+            }
+            workgroupBarrier();
+        }
         for (var j = lid; j < dv; j += LA_WG) {
             var kv = 0.0;
             for (var i = 0u; i < dk; i++) {
-                let s = ds_state[s_base + i * dv + j] * decay;
-                ds_state[s_base + i * dv + j] = s;
-                kv += s * ds_qk[qk + k_base + i];
+                var k_val: f32;
+                if (use_cache) {
+                    k_val = ds_k_cache[i];
+                } else {
+                    k_val = ds_qk[qk + k_base + i];
+                }
+                kv += (ds_state[s_base + i * dv + j] * decay) * k_val;
             }
             let delta = (ds_v[vo + j] - kv) * beta;
             var o = 0.0;
             for (var i = 0u; i < dk; i++) {
-                let s = ds_state[s_base + i * dv + j] + ds_qk[qk + k_base + i] * delta;
-                ds_state[s_base + i * dv + j] = s;
-                o += s * ds_qk[qk + q_base + i];
+                var k_val: f32;
+                var q_val: f32;
+                if (use_cache) {
+                    k_val = ds_k_cache[i];
+                    q_val = ds_q_cache[i];
+                } else {
+                    k_val = ds_qk[qk + k_base + i];
+                    q_val = ds_qk[qk + q_base + i];
+                }
+                let idx = s_base + i * dv + j;
+                let s = ds_state[idx] * decay + k_val * delta;
+                ds_state[idx] = s;
+                o += s * q_val;
             }
             ds_out[vo + j] = o * scale;
+        }
+        if (use_cache) {
+            workgroupBarrier();
         }
     }
 }
