@@ -39,10 +39,19 @@ const CLASS_STEPS_LOG2: u32 = 3;
 /// because the idle pool then grew.
 const MAX_REUSE_RATIO: u64 = 2;
 
+/// Buffers at or above this size class (4 MiB) cap reuse slack at +25%
+/// (two size classes above `class`) so a long batch's activation or logit
+/// buffer is not pinned to a much smaller tensor under length grouping.
+const TIGHT_REUSE_BYTES: u64 = 4 * 1024 * 1024;
+
 /// The largest idle buffer, in bytes, that may serve a request of size class
 /// `class` when none of the class itself is idle.
 fn max_reuse_size(class: u64) -> u64 {
-    class.saturating_mul(MAX_REUSE_RATIO)
+    if class >= TIGHT_REUSE_BYTES {
+        class.saturating_add(class / 4)
+    } else {
+        class.saturating_mul(MAX_REUSE_RATIO)
+    }
 }
 
 /// The size in bytes of the buffer a request of `requested` bytes is served
@@ -603,9 +612,10 @@ mod tests {
     fn a_request_is_served_by_at_most_twice_its_class() {
         assert_eq!(max_reuse_size(4096), 8192);
         assert_eq!(max_reuse_size(u64::MAX), u64::MAX, "no overflow");
-        // The activation of a longer micro-batch finds the idle buffer of a
-        // shorter one in range, a buffer three times the class does not.
+        // Small activations (< 4 MiB) reuse up to twice their class; a buffer
+        // three times the class does not fit.
         let request = size_class(1000 * 576 * 4);
+        assert!(request < TIGHT_REUSE_BYTES);
         let mut l = FreeLists::default();
         l.put(request * 3, 1, "three times");
         assert_eq!(l.take_up_to(request, max_reuse_size(request)), None);
@@ -613,6 +623,16 @@ mod tests {
         assert_eq!(
             l.take_up_to(request, max_reuse_size(request)),
             Some((request * 2, "twice"))
+        );
+        // Large activations (>= 4 MiB) cap slack at +25%.
+        let big = size_class(16 * 1024 * 1024);
+        assert_eq!(max_reuse_size(big), big + big / 4);
+        l.put(big * 2, 1, "double big");
+        assert_eq!(l.take_up_to(big, max_reuse_size(big)), None);
+        l.put(big + big / 4, 1, "quarter big");
+        assert_eq!(
+            l.take_up_to(big, max_reuse_size(big)),
+            Some((big + big / 4, "quarter big"))
         );
     }
 

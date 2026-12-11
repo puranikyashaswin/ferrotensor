@@ -12,7 +12,7 @@ use super::super::matmul_fused::Resolved;
 use super::super::{grid, immediate_params, uniform, ComputeEngine, Kernel};
 use super::{
     epilogue, grid_fits, grouped_raster, loader, split_k, Coop, CoopConfig, CoopKey, EpilogueKind,
-    LoaderKind,
+    LoaderKind, WeightKind,
 };
 use crate::kernel_timing::KernelLabel;
 use crate::{UnifiedTensor, WgpuContext};
@@ -213,6 +213,7 @@ impl ComputeEngine {
             transposed_b,
             a_vec4: r.a_vec4,
             b_vec8: b_row.is_multiple_of(8),
+            weight: WeightKind::F16,
             loader: r.loader,
             epilogue,
             grouped: grouped_raster(r.loader, transposed_b, tile, n),
@@ -302,7 +303,9 @@ impl ComputeEngine {
 #[cfg(test)]
 #[allow(clippy::expect_used, clippy::panic)]
 mod tests {
-    use super::super::{immediate_source, source, CoopKey, CoopTile, EpilogueKind, LoaderKind};
+    use super::super::{
+        immediate_source, source, CoopKey, CoopTile, EpilogueKind, LoaderKind, WeightKind,
+    };
     use super::{reduce_source, reference_source};
 
     /// Every loader and epilogue, including each count of sources and
@@ -351,6 +354,7 @@ mod tests {
                             transposed_b,
                             a_vec4,
                             b_vec8: true,
+                            weight: WeightKind::F16,
                             loader,
                             epilogue,
                             grouped: false,
@@ -461,6 +465,7 @@ mod tests {
             transposed_b: false,
             a_vec4: false,
             b_vec8: true,
+            weight: WeightKind::F16,
             loader,
             epilogue,
             grouped: false,

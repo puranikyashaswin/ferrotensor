@@ -265,9 +265,14 @@ fn compare_with_dequantised(tag: &str, rows: &[Vec<u32>], lora: bool) {
     }
     let q = logits(&gpu, &m_q8, rows);
     let r = logits(&gpu, &m_ref, rows);
-    let (d, at) = worst(&q, &r, 1e-3);
+    let (rel, abs) = if gpu.engine.coop_matmul_active() {
+        (1e-2, 1e-2)
+    } else {
+        (1e-3, 1e-4)
+    };
+    let (d, at) = worst(&q, &r, rel);
     assert!(
-        d <= 1e-4,
+        d <= abs,
         "{tag}: logit {at}: 8-bit {} vs dequantised f32 {}",
         q[at],
         r[at]
@@ -423,9 +428,14 @@ fn q8_kv_cache_generation_matches_dequantised_f32() {
     let prompt = &pattern_sequence()[..5];
     let (tq, lq) = generate(&gpu, &m_q8, prompt, 10);
     let (tr, lr) = generate(&gpu, &m_ref, prompt, 10);
-    let (d, at) = worst(&lq, &lr, 1e-3);
+    let (rel, abs) = if gpu.engine.coop_matmul_active() {
+        (1e-2, 1e-2)
+    } else {
+        (1e-3, 1e-4)
+    };
+    let (d, at) = worst(&lq, &lr, rel);
     assert!(
-        d <= 1e-4,
+        d <= abs,
         "logit {at}: 8-bit {} vs dequantised f32 {}",
         lq[at],
         lr[at]
@@ -436,9 +446,9 @@ fn q8_kv_cache_generation_matches_dequantised_f32() {
     all.extend_from_slice(&tq[..tq.len() - 1]);
     let full = host(&gpu, &m_q8.forward(&gpu.engine, &all, 0, None, None));
     let full_rows = &full[(prompt.len() - 1) * VOCAB..];
-    let (d, at) = worst(&lq, full_rows, 1e-3);
+    let (d, at) = worst(&lq, full_rows, rel);
     assert!(
-        d <= 1e-4,
+        d <= abs,
         "logit {at}: cached {} vs full {}",
         lq[at],
         full_rows[at]
@@ -590,15 +600,20 @@ fn compare_training_pass(tag: &str, rows: &[Vec<u32>], targets: &[Vec<u32>]) {
     }
     let q = pass(&gpu, &m_q8, rows, targets);
     let r = pass(&gpu, &m_ref, rows, targets);
-    let (d, at) = worst(&q.logits, &r.logits, 1e-3);
+    let (logit_rel, logit_abs, loss_rel, grad_rel, grad_abs) = if gpu.engine.coop_matmul_active() {
+        (1e-2, 1e-2, 2e-3, 2e-2, 5e-3)
+    } else {
+        (1e-3, 1e-4, 1e-4, 1e-3, 1e-5)
+    };
+    let (d, at) = worst(&q.logits, &r.logits, logit_rel);
     assert!(
-        d <= 1e-4,
+        d <= logit_abs,
         "{tag}: logit {at}: 8-bit {} vs dequantised f32 {}",
         q.logits[at],
         r.logits[at]
     );
     assert!(
-        (q.loss - r.loss).abs() <= 1e-4 * r.loss.abs(),
+        (q.loss - r.loss).abs() <= loss_rel * r.loss.abs(),
         "{tag}: loss 8-bit {} vs dequantised f32 {}",
         q.loss,
         r.loss
@@ -616,9 +631,9 @@ fn compare_training_pass(tag: &str, rows: &[Vec<u32>], targets: &[Vec<u32>]) {
             );
         };
         assert!(y.iter().any(|v| *v != 0.0), "{tag}: {name} is all zero");
-        let (d, at) = worst(x, y, 1e-3);
+        let (d, at) = worst(x, y, grad_rel);
         assert!(
-            d <= 1e-5,
+            d <= grad_abs,
             "{tag}: {name}[{at}]: 8-bit {} vs dequantised f32 {}",
             x[at],
             y[at]

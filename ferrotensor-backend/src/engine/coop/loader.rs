@@ -2,10 +2,25 @@
 
 use super::CoopKey;
 
-/// How a kernel reads its operands from global memory into the staging tiles.
+/// How the weight matrix `b` is stored in global memory before staging into
+/// workgroup `f16` tiles (`sb`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(in crate::engine) enum WeightKind {
+    /// Packed f16 pairs in `u32` (or `vec4<u32>` when `b_vec8`).
+    F16,
+    /// 4-bit affine weights ([`crate::q4`]): 8 nibbles per `u32` followed by
+    /// per-group `(scale, min)` packed as f16 pairs; `params[1].z` carries
+    /// `log2(group_size)`. Logical `[K, N]` is stored in `[N, K]` order.
+    Q4,
+    /// 8-bit symmetric weights ([`crate::q8`]): 4 signed `i8` codes per `u32`
+    /// in blocks of 32 followed by packed f16 scales. Logical `[K, N]` is
+    /// stored in `[N, kp]` order where `kp = (K + 31) & !31`.
+    Q8,
+}
+
+/// How a kernel reads its `a` operand from global memory into the staging tiles.
 ///
-/// Only `a` has more than one way: `b` is always one f16 buffer, so a LoRA
-/// `A` matrix folded into the weight is just more columns of `b`.
+/// A LoRA `A` matrix folded into an f16 weight is just more columns of `b`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(in crate::engine) enum LoaderKind {
     /// `a` as f32, converted to f16 with the overflow check, and `b` as f16,
@@ -185,9 +200,18 @@ fn load_a(key: CoopKey, sa: &str) -> String {
     }
 }
 
-/// Staging the f16 `b` tile into `sb`: `[k][n]` rows of BP for `b[K, N]`,
-/// `[n][k]` rows of AP for `b[N, K]`.
+/// Staging `b` into `sb`: `[k][n]` rows of BP when `!key.transposed_b`,
+/// `[n][k]` rows of AP when `key.transposed_b`.
 fn load_b(key: CoopKey, sb: &str) -> String {
+    match key.weight {
+        WeightKind::F16 => load_b_f16(key, sb),
+        WeightKind::Q4 => load_b_q4(key, sb),
+        WeightKind::Q8 => load_b_q8(key, sb),
+    }
+}
+
+/// Staging an f16 `b` tile into `sb`.
+fn load_b_f16(key: CoopKey, sb: &str) -> String {
     let nt = key.tile.threads();
     let (bn, bk) = (key.tile.bn, key.tile.bk);
     if key.b_vec8 {
@@ -240,6 +264,182 @@ fn load_b(key: CoopKey, sb: &str) -> String {
 {body}      var v = 0.0;
       if (gk < k && gn < n) {{ v = unpack2x16float(b[e >> 1u])[e & 1u]; }}
       {sb}[o] = f16(v);
+    }}
+"
+        )
+    }
+}
+
+/// Staging a 4-bit affine `b` tile into `sb` as f16.
+///
+/// With `b_vec8` the contiguous storage dimension (`k` when `transposed_b`,
+/// `n` otherwise) is a multiple of 8, so each aligned 8-nibble word belongs
+/// to one group (`group_size >= 16`) and shares one `(scale, min)` load.
+fn load_b_q4(key: CoopKey, sb: &str) -> String {
+    let nt = key.tile.threads();
+    let (bn, bk) = (key.tile.bn, key.tile.bk);
+    let preamble = "    let q4_lg = params[1].z;\n    let q4_groups = (k * n + (1u << q4_lg) - 1u) >> q4_lg;\n    let q4_scales = q4_groups << (q4_lg - 3u);\n";
+    if key.b_vec8 {
+        let ((rows, chunks), coords) = if key.transposed_b {
+            (
+                (bn, bk / 8),
+                "      let gn = n0 + r;\n      let gk = k0 + q * 8u;\n      let s = gn * k + gk;\n      let o = r * AP + q * 8u;\n",
+            )
+        } else {
+            (
+                (bk, bn / 8),
+                "      let gk = k0 + r;\n      let gn = n0 + q * 8u;\n      let s = gk * n + gn;\n      let o = r * BP + q * 8u;\n",
+            )
+        };
+        let count = rows * chunks / nt;
+        format!(
+            "{preamble}    for (var i = 0u; i < {count}u; i++) {{
+      let idx = li + i * {nt}u;
+      let r = idx / {chunks}u;
+      let q = idx % {chunks}u;
+{coords}      var p = 0u;
+      var sm_u = 0u;
+      if (gn < n && gk < k) {{
+        p = b[s >> 3u];
+        sm_u = b[q4_scales + (s >> q4_lg)];
+      }}
+      let sm = vec2<f16>(unpack2x16float(sm_u));
+      let sc = vec4<f16>(sm.x);
+      let mn = vec4<f16>(sm.y);
+      let h0 = vec4<f16>(
+        f16(p & 15u),
+        f16((p >> 4u) & 15u),
+        f16((p >> 8u) & 15u),
+        f16((p >> 12u) & 15u)
+      ) * sc + mn;
+      let h1 = vec4<f16>(
+        f16((p >> 16u) & 15u),
+        f16((p >> 20u) & 15u),
+        f16((p >> 24u) & 15u),
+        f16((p >> 28u) & 15u)
+      ) * sc + mn;
+      {sb}[o] = h0.x;
+      {sb}[o + 1u] = h0.y;
+      {sb}[o + 2u] = h0.z;
+      {sb}[o + 3u] = h0.w;
+      {sb}[o + 4u] = h1.x;
+      {sb}[o + 5u] = h1.y;
+      {sb}[o + 6u] = h1.z;
+      {sb}[o + 7u] = h1.w;
+    }}
+"
+        )
+    } else {
+        let count = bk * bn / nt;
+        let coords = if key.transposed_b {
+            "      let r = idx / BK;\n      let q = idx % BK;\n      let gn = n0 + r;\n      let gk = k0 + q;\n      let s = gn * k + gk;\n      let o = r * AP + q;\n"
+        } else {
+            "      let r = idx / BN;\n      let q = idx % BN;\n      let gk = k0 + r;\n      let gn = n0 + q;\n      let s = gk * n + gn;\n      let o = r * BP + q;\n"
+        };
+        format!(
+            "{preamble}    for (var i = 0u; i < {count}u; i++) {{
+      let idx = li + i * {nt}u;
+{coords}      var v = 0.0;
+      if (gn < n && gk < k) {{
+        let code = (b[s >> 3u] >> ((s & 7u) * 4u)) & 15u;
+        let sm = unpack2x16float(b[q4_scales + (s >> q4_lg)]);
+        v = f32(code) * sm.x + sm.y;
+      }}
+      if (!(abs(v) <= F16_MAX)) {{ overflow = true; }}
+      {sb}[o] = f16(clamp(v, -F16_MAX, F16_MAX));
+    }}
+"
+        )
+    }
+}
+
+/// Staging an 8-bit symmetric `b` tile into `sb` as f16.
+///
+/// Each block holds 32 signed `i8` codes with one f16 scale, and rows are
+/// padded to a multiple of 32. With `b_vec8` all 8 consecutive codes sit in
+/// one block and share one scale load.
+fn load_b_q8(key: CoopKey, sb: &str) -> String {
+    let nt = key.tile.threads();
+    let (bn, bk) = (key.tile.bn, key.tile.bk);
+    let (row_dim, other_dim) = if key.transposed_b {
+        ("k", "n")
+    } else {
+        ("n", "k")
+    };
+    let preamble = format!(
+        "    let q8_kp = ({row_dim} + 31u) & ~31u;\n    let q8_scales = ({other_dim} * q8_kp) >> 2u;\n"
+    );
+    if key.b_vec8 {
+        let ((rows, chunks), coords) = if key.transposed_b {
+            (
+                (bn, bk / 8),
+                "      let gn = n0 + r;\n      let gk = k0 + q * 8u;\n      let s = gn * q8_kp + gk;\n      let o = r * AP + q * 8u;\n",
+            )
+        } else {
+            (
+                (bk, bn / 8),
+                "      let gk = k0 + r;\n      let gn = n0 + q * 8u;\n      let s = gk * q8_kp + gn;\n      let o = r * BP + q * 8u;\n",
+            )
+        };
+        let count = rows * chunks / nt;
+        format!(
+            "{preamble}    for (var i = 0u; i < {count}u; i++) {{
+      let idx = li + i * {nt}u;
+      let r = idx / {chunks}u;
+      let q = idx % {chunks}u;
+{coords}      var w0 = 0i;
+      var w1 = 0i;
+      var sc_h = f16(0.0);
+      if (gn < n && gk < k) {{
+        let wi = s >> 2u;
+        w0 = bitcast<i32>(b[wi]);
+        w1 = bitcast<i32>(b[wi + 1u]);
+        let blk = s >> 5u;
+        sc_h = vec2<f16>(unpack2x16float(b[q8_scales + (blk >> 1u)]))[blk & 1u];
+      }}
+      let sc = vec4<f16>(sc_h);
+      let h0 = vec4<f16>(
+        f16(extractBits(w0, 0u, 8u)),
+        f16(extractBits(w0, 8u, 8u)),
+        f16(extractBits(w0, 16u, 8u)),
+        f16(extractBits(w0, 24u, 8u))
+      ) * sc;
+      let h1 = vec4<f16>(
+        f16(extractBits(w1, 0u, 8u)),
+        f16(extractBits(w1, 8u, 8u)),
+        f16(extractBits(w1, 16u, 8u)),
+        f16(extractBits(w1, 24u, 8u))
+      ) * sc;
+      {sb}[o] = h0.x;
+      {sb}[o + 1u] = h0.y;
+      {sb}[o + 2u] = h0.z;
+      {sb}[o + 3u] = h0.w;
+      {sb}[o + 4u] = h1.x;
+      {sb}[o + 5u] = h1.y;
+      {sb}[o + 6u] = h1.z;
+      {sb}[o + 7u] = h1.w;
+    }}
+"
+        )
+    } else {
+        let count = bk * bn / nt;
+        let coords = if key.transposed_b {
+            "      let r = idx / BK;\n      let q = idx % BK;\n      let gn = n0 + r;\n      let gk = k0 + q;\n      let s = gn * q8_kp + gk;\n      let o = r * AP + q;\n"
+        } else {
+            "      let r = idx / BN;\n      let q = idx % BN;\n      let gk = k0 + r;\n      let gn = n0 + q;\n      let s = gk * q8_kp + gn;\n      let o = r * BP + q;\n"
+        };
+        format!(
+            "{preamble}    for (var i = 0u; i < {count}u; i++) {{
+      let idx = li + i * {nt}u;
+{coords}      var v = 0.0;
+      if (gn < n && gk < k) {{
+        let code = extractBits(bitcast<i32>(b[s >> 2u]), (s & 3u) * 8u, 8u);
+        let blk = s >> 5u;
+        let sc = unpack2x16float(b[q8_scales + (blk >> 1u)])[blk & 1u];
+        v = f32(code) * sc;
+      }}
+      if (!(abs(v) <= F16_MAX)) {{ overflow = true; }}
+      {sb}[o] = f16(clamp(v, -F16_MAX, F16_MAX));
     }}
 "
         )

@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- `ferrotensor-backend`: cooperative-matrix matmuls now run on 4-bit affine (`DType::Q4`) and 8-bit symmetric (`DType::Q8`) weights in addition to f16, on both Vulkan 16x16 and Apple Metal 8x8 fragments. Both weight formats dequantize straight into the f16 staging tile with pipelined register prefetch, and 4-bit forward products above 256 rows use the `128x128/w64x32/k64/pf` tile so each row read spans a full 32-byte sector. On one NVIDIA H100 NVL (Vulkan, SmolLM2-1.7B, LoRA rank 8, batch 8, sequence length 256, 60 steps of cleaned Alpaca SFT), `--q4-weights` drops from 17.06 s (230 ms median step, 7,425 MiB tracked peak, held-out loss 1.2863) to 5.31 s (70 ms median step, 6,125 MiB tracked peak, held-out loss 1.2790), and `--q8-weights` drops from 18.26 s (250 ms median step, 7,920 MiB tracked peak, held-out loss 1.1896) to 6.10 s (100 ms median step, 7,470 MiB tracked peak, held-out loss 1.1901). Host naga tests validate 16x16, 8x8 and immediate-constant WGSL variants, and ignored GPU tests compare Q4 (groups 16, 32, 64 and 128) and Q8 against the scalar kernels across layouts and shapes.
+- `ferrotensor-loader`, `ferrotensor-trainer` and `ferrotensor-cli`: `ChatTemplate` (`ChatMl`, `Llama3`, `Zephyr`, `Mistral`) and `Tokenizer::chat_template` auto-detect the tokenizer's chat template from its special tokens and format prompts, multi-turn conversations and stop tokens in `train`, `finetune`, `eval`, `generate`, `chat` and `serve`. Models with ChatML tokens keep the same formatting and stop tokens as before.
+
+### Fixed
+- `ferrotensor-backend`: buffer pool reuse caps slack at +25% for buffers of 4 MiB or larger while keeping the 2x cap below 4 MiB, preventing large activation and logit buffers from pinning oversized pooled allocations under length-grouped SFT. On one NVIDIA H100 NVL (SmolLM2-1.7B, f16 weights, 250 steps), tracked peak VRAM falls from 11,010 MiB to 10,270 MiB (nvidia-smi peak 13,630 MiB to 12,350 MiB) with the same losses (final 0.8295, held-out 1.0543) and flat step time (70 ms median, 20.18 s vs 20.28 s).
+
 ## [0.7.5] - 2026-12-11
 
 ### Fixed
