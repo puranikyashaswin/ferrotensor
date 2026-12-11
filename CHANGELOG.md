@@ -7,6 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+- `ferrotensor`: upgrade the tensor API `matmul` kernel to a 64x64 4x4 register-tiled WGSL kernel (4x arithmetic intensity, bank-conflict-padded shared tiles) and add a 256-thread workgroup-per-row `softmax_row` kernel for `softmax` / `log_softmax` axes of length >= 64.
+
 ## [0.7.5] - 2026-12-11
 
 ### Fixed
