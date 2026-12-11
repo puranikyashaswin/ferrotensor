@@ -334,13 +334,21 @@ fn softmax(@builtin(local_invocation_index) lid: u32, @builtin(workgroup_id) wg:
     let len = sm_params.x;
     if (row >= sm_params.y) { return; } // uniform: whole workgroup exits
     let off = row * len;
-    var mx = -3.0e38;
-    for (var i = lid; i < len; i += ROW_WG) { mx = max(mx, sm_input[off + i]); }
-    mx = row_max(lid, mx);
+    var mx = -3.4e38;
     var sum = 0.0;
-    for (var i = lid; i < len; i += ROW_WG) { sum += exp(sm_input[off + i] - mx); }
-    let inv = 1.0 / row_sum(lid, sum);
-    for (var i = lid; i < len; i += ROW_WG) { sm_out[off + i] = exp(sm_input[off + i] - mx) * inv; }
+    for (var i = lid; i < len; i += ROW_WG) {
+        let x = sm_input[off + i];
+        if (x > mx) {
+            sum = sum * exp(mx - x) + 1.0;
+            mx = x;
+        } else {
+            sum += exp(x - mx);
+        }
+    }
+    let m_global = row_max(lid, mx);
+    let scaled_sum = sum * exp(mx - m_global);
+    let inv = 1.0 / row_sum(lid, scaled_sum);
+    for (var i = lid; i < len; i += ROW_WG) { sm_out[off + i] = exp(sm_input[off + i] - m_global) * inv; }
 }
 // --- 6. Add & Mul ---
 @group(0) @binding(0) var<storage, read> bin_a: array<f32>;
@@ -1037,12 +1045,20 @@ fn masked_cross_entropy(@builtin(local_invocation_index) lid: u32, @builtin(work
         return;
     }
     var m = -3.4e38;
-    for (var i = lid; i < vocab; i += ROW_WG) { m = max(m, mce_logits[off + i]); }
-    m = row_max(lid, m);
     var se = 0.0;
-    for (var i = lid; i < vocab; i += ROW_WG) { se += exp(mce_logits[off + i] - m); }
-    se = row_sum(lid, se);
-    let log_z = m + log(se);
+    for (var i = lid; i < vocab; i += ROW_WG) {
+        let x = mce_logits[off + i];
+        if (x > m) {
+            se = se * exp(m - x) + 1.0;
+            m = x;
+        } else {
+            se += exp(x - m);
+        }
+    }
+    let m_global = row_max(lid, m);
+    let scaled_se = se * exp(m - m_global);
+    let se_global = row_sum(lid, scaled_se);
+    let log_z = m_global + log(se_global);
     let inv = mce_weights[row];
     for (var i = lid; i < vocab; i += ROW_WG) {
         var gv = exp(mce_logits[off + i] - log_z) * inv;
