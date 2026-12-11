@@ -1,7 +1,7 @@
 use crate::bind_cache::BindGroupCache;
 use crate::memory::{wgpu_buffer_size, MemoryTracker};
 use std::collections::{BTreeMap, HashMap, VecDeque};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::Relaxed};
 use std::sync::{Arc, Mutex};
 use wgpu::{Buffer, BufferDescriptor, BufferUsages, Device};
 
@@ -108,6 +108,9 @@ pub struct BufferPool {
     /// Buffers in use that are larger than the tensor they hold, with the
     /// tensor's bytes after wgpu's rounding.
     bound: Mutex<HashMap<Buffer, u64>>,
+    /// Number of entries in `bound`; lets `bound_size` and `forget_bound`
+    /// avoid locking when no oversized buffer is live.
+    bound_count: AtomicUsize,
 }
 
 struct PoolState {
@@ -238,6 +241,7 @@ impl BufferPool {
             time_creates: AtomicBool::new(false),
             create_nanos: AtomicU64::new(0),
             bound: Mutex::new(HashMap::new()),
+            bound_count: AtomicUsize::new(0),
         }
     }
 
@@ -403,7 +407,10 @@ impl BufferPool {
     )]
     fn note_bound(&self, buffer: &Buffer, size: u64) {
         if buffer.size() != size {
-            self.bound.lock().unwrap().insert(buffer.clone(), size);
+            let mut bound = self.bound.lock().unwrap();
+            if bound.insert(buffer.clone(), size).is_none() {
+                self.bound_count.fetch_add(1, Relaxed);
+            }
         }
     }
 
@@ -414,6 +421,9 @@ impl BufferPool {
         reason = "lock poisoning means another thread panicked while holding the lock"
     )]
     pub(crate) fn bound_size(&self, buffer: &Buffer) -> Option<u64> {
+        if self.bound_count.load(Relaxed) == 0 {
+            return None;
+        }
         self.bound.lock().unwrap().get(buffer).copied()
     }
 
@@ -423,7 +433,13 @@ impl BufferPool {
         reason = "lock poisoning means another thread panicked while holding the lock"
     )]
     fn forget_bound(&self, buffer: &Buffer) {
-        self.bound.lock().unwrap().remove(buffer);
+        if self.bound_count.load(Relaxed) == 0 {
+            return;
+        }
+        let mut bound = self.bound.lock().unwrap();
+        if bound.remove(buffer).is_some() {
+            self.bound_count.fetch_sub(1, Relaxed);
+        }
     }
 
     /// Returns `buffer` (of `size` bytes, its own size) to the pool for reuse.
