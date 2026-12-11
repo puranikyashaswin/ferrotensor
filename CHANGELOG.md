@@ -7,6 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- `ferrotensor-trainer`: `export-gguf` (full model, merged LoRA and `--adapter-only`) and `pack` now support `model_type: "qwen3"` checkpoints, writing `general.architecture = "qwen3"`, `qwen3.*` metadata keys (including decoupled `head_dim`), f32 `blk.N.attn_q_norm.weight` / `blk.N.attn_k_norm.weight` tensors and unpermuted NEOX RoPE rows matching llama.cpp.
+
 ## [0.7.5] - 2026-12-11
 
 ### Fixed

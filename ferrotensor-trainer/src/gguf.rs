@@ -1,15 +1,16 @@
-//! Writing a Llama or Qwen2 model as a GGUF file for llama.cpp and Ollama.
+//! Writing a Llama, Qwen2 or Qwen3 model as a GGUF file for llama.cpp and Ollama.
 //!
 //! [`export_gguf`] writes GGUF version 3 (ggml `docs/gguf.md`) with the
 //! metadata keys, tensor names and conventions of llama.cpp's
 //! `convert_hf_to_gguf.py`: dimensions are listed innermost first, and for
 //! the `llama` architecture the rows of the query and key projections are
 //! reordered from the Hugging Face rotary layout (the two halves of each
-//! head) to llama.cpp's (adjacent pairs). llama.cpp rotates `qwen2` in the
-//! Hugging Face layout, so those rows stay as they are, and the query, key
-//! and value biases are written next to the weights. Like
-//! [`merge`](crate::merge) the export streams: one row of one tensor is in
-//! memory at a time, plus the adapter and the tokenizer.
+//! head) to llama.cpp's (adjacent pairs). llama.cpp rotates `qwen2` and
+//! `qwen3` in the Hugging Face layout, so those rows stay as they are;
+//! `qwen2` writes query, key and value biases next to the weights, and
+//! `qwen3` writes per-head query and key norms. Like [`merge`](crate::merge)
+//! the export streams: one row of one tensor is in memory at a time, plus the
+//! adapter and the tokenizer.
 //!
 //! [`export_gguf_adapter`] writes a LoRA adapter alone, as llama.cpp's
 //! `convert_lora_to_gguf.py` does, for `llama.cpp --lora` over the model's GGUF.
@@ -63,6 +64,8 @@ enum Arch {
     Llama,
     /// `model_type` `qwen2`: query, key and value biases, rows as stored.
     Qwen2,
+    /// `model_type` `qwen3`: per-head query and key norms, no biases, rows as stored.
+    Qwen3,
 }
 
 impl Arch {
@@ -70,6 +73,7 @@ impl Arch {
         match model_type {
             Some("llama") => Some(Self::Llama),
             Some("qwen2") => Some(Self::Qwen2),
+            Some("qwen3") => Some(Self::Qwen3),
             _ => None,
         }
     }
@@ -79,6 +83,7 @@ impl Arch {
         match self {
             Self::Llama => "llama",
             Self::Qwen2 => "qwen2",
+            Self::Qwen3 => "qwen3",
         }
     }
 }
@@ -188,7 +193,8 @@ impl GgufTensor<'_> {
 }
 
 /// llama.cpp's name for the Hugging Face tensor `hf_name` of an `arch`
-/// model. The query, key and value biases have one for `qwen2` only.
+/// model. Query, key and value biases belong to `qwen2` only, and per-head
+/// query/key norms belong to `qwen3` only.
 fn gguf_tensor_name(hf_name: &str, arch: Arch) -> Option<String> {
     let fixed = match hf_name {
         "model.embed_tokens.weight" => Some("token_embd.weight"),
@@ -216,6 +222,8 @@ fn gguf_tensor_name(hf_name: &str, arch: Arch) -> Option<String> {
         "self_attn.q_proj.bias" if arch == Arch::Qwen2 => "attn_q.bias",
         "self_attn.k_proj.bias" if arch == Arch::Qwen2 => "attn_k.bias",
         "self_attn.v_proj.bias" if arch == Arch::Qwen2 => "attn_v.bias",
+        "self_attn.q_norm.weight" if arch == Arch::Qwen3 => "attn_q_norm.weight",
+        "self_attn.k_norm.weight" if arch == Arch::Qwen3 => "attn_k_norm.weight",
         _ => return None,
     };
     Some(format!("blk.{block}.{short}"))
@@ -240,8 +248,8 @@ fn describe_tensor<'a>(
             )
         } else {
             format!(
-                "tensor {hf_name} has no llama.cpp name; export-gguf writes Llama and Qwen2 \
-                 weights only"
+                "tensor {hf_name} has no llama.cpp name; export-gguf writes Llama, Qwen2 and \
+                 Qwen3 weights only"
             )
         }
     })?;
@@ -262,7 +270,7 @@ fn describe_tensor<'a>(
         Float::F16
     };
     // llama.cpp rotates adjacent pairs for `llama` and the two halves of a
-    // head, as Hugging Face stores them, for `qwen2`.
+    // head, as Hugging Face stores them, for `qwen2` and `qwen3`.
     let heads = config.num_attention_heads;
     let rope_heads = if arch != Arch::Llama {
         None
@@ -701,8 +709,8 @@ fn write_tensor(
     write_zeros(out, len.next_multiple_of(alignment) - len)
 }
 
-/// The tensors and metadata of a Llama or Qwen2 export, before any byte is
-/// written.
+/// The tensors and metadata of a Llama, Qwen2 or Qwen3 export, before any byte
+/// is written.
 struct PreparedExport<'a> {
     weights: WeightsContext,
     tensors: Vec<GgufTensor<'a>>,
@@ -724,7 +732,7 @@ fn prepare_export<'a>(
     let config = ModelLoader::load_config(&config_path)?;
     let arch = Arch::of(config.model_type.as_deref()).ok_or_else(|| {
         format!(
-            "{} has model_type {}; export-gguf writes llama and qwen2 models only",
+            "{} has model_type {}; export-gguf writes llama, qwen2 and qwen3 models only",
             config_path.display(),
             config.model_type.as_deref().unwrap_or("(none)")
         )
@@ -868,13 +876,13 @@ fn prepare_export<'a>(
     })
 }
 
-/// Write the Llama or Qwen2 model in `model_dir`, with `adapter` added to
-/// its weights when given, to the new GGUF file `out`, named `name`.
+/// Write the Llama, Qwen2 or Qwen3 model in `model_dir`, with `adapter` added
+/// to its weights when given, to the new GGUF file `out`, named `name`.
 ///
 /// # Errors
 ///
 /// Fails, before writing, when `out` exists, when `config.json` is not
-/// `model_type` `llama` or `qwen2` or has no `max_position_embeddings`, when
+/// `model_type` `llama`, `qwen2` or `qwen3` or has no `max_position_embeddings`, when
 /// the base is quantized (`quantization` in `config.json`, `.scales` tensors
 /// or a tensor that is not F32, F16 or BF16), when a tensor is not one the
 /// export writes for that architecture (a projection bias in a `llama`
@@ -918,15 +926,15 @@ pub fn export_gguf(
     })
 }
 
-/// Write the LoRA `adapter` of the Llama or Qwen2 model in `model_dir` on its
-/// own to the new GGUF file `out` named `name`, in the layout of llama.cpp's
-/// `convert_lora_to_gguf.py`, so that `llama.cpp --lora` adds to the model's
-/// GGUF what [`export_gguf`] with the adapter adds.
+/// Write the LoRA `adapter` of the Llama, Qwen2 or Qwen3 model in `model_dir`
+/// on its own to the new GGUF file `out` named `name`, in the layout of
+/// llama.cpp's `convert_lora_to_gguf.py`, so that `llama.cpp --lora` adds to
+/// the model's GGUF what [`export_gguf`] with the adapter adds.
 ///
 /// # Errors
 ///
 /// Fails, before writing, when `out` exists, when `config.json` is not
-/// `model_type` `llama` or `qwen2`, when the adapter has no LoRA metadata,
+/// `model_type` `llama`, `qwen2` or `qwen3`, when the adapter has no LoRA metadata,
 /// holds trained base weights, does not match the base, has alpha 0 or is a
 /// PiSSA adapter, and when it adapts the embeddings or an `lm_head` tied to
 /// them. I/O errors while writing are returned as they occur, as
@@ -944,7 +952,7 @@ pub fn export_gguf_adapter(
     let config = ModelLoader::load_config(&config_path)?;
     let arch = Arch::of(config.model_type.as_deref()).ok_or_else(|| {
         format!(
-            "{} has model_type {}; export-gguf writes llama and qwen2 models only",
+            "{} has model_type {}; export-gguf writes llama, qwen2 and qwen3 models only",
             config_path.display(),
             config.model_type.as_deref().unwrap_or("(none)")
         )
@@ -1935,7 +1943,9 @@ mod tests {
             write_json(&dir.join("config.json"), &config);
         });
         assert!(
-            err.ends_with("has model_type lfm2; export-gguf writes llama and qwen2 models only"),
+            err.ends_with(
+                "has model_type lfm2; export-gguf writes llama, qwen2 and qwen3 models only"
+            ),
             "{err}"
         );
 
@@ -2218,6 +2228,236 @@ mod tests {
              writes are the query, key and value biases of model_type qwen2"
         );
         assert!(!out.exists());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// Tiny Qwen3 checkpoint: per-head q_norm and k_norm, decoupled head_dim (6 != 8 / 2),
+    /// no QKV biases, and output tied to embeddings.
+    fn qwen3_tensors() -> Vec<(&'static str, Vec<usize>)> {
+        vec![
+            ("model.embed_tokens.weight", vec![8, 8]),
+            ("model.layers.0.input_layernorm.weight", vec![8]),
+            ("model.layers.0.mlp.down_proj.weight", vec![8, 4]),
+            ("model.layers.0.mlp.gate_proj.weight", vec![4, 8]),
+            ("model.layers.0.mlp.up_proj.weight", vec![4, 8]),
+            ("model.layers.0.post_attention_layernorm.weight", vec![8]),
+            ("model.layers.0.self_attn.k_norm.weight", vec![6]),
+            ("model.layers.0.self_attn.k_proj.weight", vec![6, 8]),
+            ("model.layers.0.self_attn.o_proj.weight", vec![8, 12]),
+            ("model.layers.0.self_attn.q_norm.weight", vec![6]),
+            ("model.layers.0.self_attn.q_proj.weight", vec![12, 8]),
+            ("model.layers.0.self_attn.v_proj.weight", vec![6, 8]),
+            ("model.norm.weight", vec![8]),
+        ]
+    }
+
+    fn qwen3_config() -> Json {
+        let mut config = tiny_config();
+        config["model_type"] = "qwen3".into();
+        config["head_dim"] = 6.into();
+        config["tie_word_embeddings"] = true.into();
+        config["rope_theta"] = 1_000_000.0.into();
+        config
+    }
+
+    fn expected_qwen3_metadata() -> Vec<(String, MetaValue)> {
+        let u32_of = |key: &str, v: u32| (key.to_string(), MetaValue::U32(v));
+        let mut metadata = vec![
+            (
+                "general.architecture".to_string(),
+                MetaValue::Str("qwen3".into()),
+            ),
+            ("general.name".to_string(), MetaValue::Str("tiny".into())),
+            u32_of("general.alignment", 32),
+            u32_of("general.file_type", 1),
+            u32_of("qwen3.context_length", 64),
+            u32_of("qwen3.embedding_length", 8),
+            u32_of("qwen3.block_count", 1),
+            u32_of("qwen3.feed_forward_length", 4),
+            u32_of("qwen3.attention.head_count", 2),
+            u32_of("qwen3.attention.head_count_kv", 1),
+            u32_of("qwen3.attention.key_length", 6),
+            u32_of("qwen3.attention.value_length", 6),
+            (
+                "qwen3.attention.layer_norm_rms_epsilon".to_string(),
+                MetaValue::F32(1e-5),
+            ),
+            (
+                "qwen3.rope.freq_base".to_string(),
+                MetaValue::F32(1_000_000.0),
+            ),
+            u32_of("qwen3.rope.dimension_count", 6),
+            u32_of("qwen3.vocab_size", 8),
+        ];
+        for (key, value) in tiny_tokenizer_metadata() {
+            let nfc_next = key == "tokenizer.ggml.add_bos_token";
+            if key == "tokenizer.ggml.pre" {
+                metadata.push((key, MetaValue::Str("qwen2".into())));
+            } else {
+                metadata.push((key, value));
+            }
+            if nfc_next {
+                metadata.push((
+                    "tokenizer.ggml.normalizer.nfc".into(),
+                    MetaValue::Bool(true),
+                ));
+            }
+        }
+        metadata
+    }
+
+    #[test]
+    fn qwen3_export_writes_keys_head_norms_adapters_and_pack() {
+        let gguf_names = [
+            "token_embd.weight",
+            "blk.0.attn_norm.weight",
+            "blk.0.ffn_down.weight",
+            "blk.0.ffn_gate.weight",
+            "blk.0.ffn_up.weight",
+            "blk.0.ffn_norm.weight",
+            "blk.0.attn_k_norm.weight",
+            "blk.0.attn_k.weight",
+            "blk.0.attn_output.weight",
+            "blk.0.attn_q_norm.weight",
+            "blk.0.attn_q.weight",
+            "blk.0.attn_v.weight",
+            "output_norm.weight",
+        ];
+        let dir = write_model(
+            "qwen3",
+            &qwen3_config(),
+            qwen3_tensors(),
+            write_qwen2_tokenizer,
+        );
+        let out = dir.join("tiny.gguf");
+        let report = export_gguf(&dir, "tiny", None, &out, GgufPrecision::F16).unwrap();
+        assert_eq!(
+            report,
+            GgufReport {
+                tensors: 13,
+                merged: 0
+            }
+        );
+        let metadata = check_tensors(&out, true, qwen3_tensors(), &gguf_names, |_| None, 0.0);
+        assert_eq!(metadata, expected_qwen3_metadata());
+
+        // Per-head q_norm and k_norm stay f32 and preserve the checkpoint bytes verbatim.
+        let checkpoint = std::fs::read(dir.join("model.safetensors")).unwrap();
+        let checkpoint = safetensors::SafeTensors::deserialize(&checkpoint).unwrap();
+        let bytes = std::fs::read(&out).unwrap();
+        let parsed = parse(&bytes);
+        for norm in ["q_norm", "k_norm"] {
+            let hf_name = format!("model.layers.0.self_attn.{norm}.weight");
+            let gguf_name = format!("blk.0.attn_{norm}.weight");
+            let stored = checkpoint.tensor(&hf_name).unwrap();
+            assert_eq!(stored.shape(), [6], "{hf_name}");
+            let (_, dims, ggml_type, offset) = parsed
+                .tensors
+                .iter()
+                .find(|(name, ..)| *name == gguf_name)
+                .unwrap();
+            assert_eq!(dims, &[6], "{gguf_name}");
+            assert_eq!(*ggml_type, 0, "{gguf_name} must stay F32");
+            let start = parsed.data_start + *offset as usize;
+            assert_eq!(&bytes[start..start + 4 * 6], stored.data(), "{gguf_name}");
+        }
+
+        // Merged and standalone LoRA adapters keep q_proj rows unmoved (NEOX RoPE).
+        let mut b = vec![0.0; 12];
+        b[0] = 1.0;
+        let adapter = LoraCheckpoint {
+            tensors: HashMap::from([
+                (
+                    "model.layers.0.self_attn.q_proj.lora_A.weight".to_string(),
+                    (vec![8, 1], vec![0.25; 8]),
+                ),
+                (
+                    "model.layers.0.self_attn.q_proj.lora_B.weight".to_string(),
+                    (vec![1, 12], b),
+                ),
+            ]),
+            metadata: Some(LoraMetadata {
+                rank: 1,
+                alpha: 3.0,
+                target_modules: vec!["q_proj".to_string()],
+                trained_modules: None,
+                pissa_base: None,
+            }),
+        };
+        let merged = dir.join("merged.gguf");
+        let report =
+            export_gguf(&dir, "tiny", Some(&adapter), &merged, GgufPrecision::F16).unwrap();
+        assert_eq!(report.merged, 1);
+        check_tensors(&merged, true, qwen3_tensors(), &gguf_names, |_| None, 0.75);
+
+        let adapter_out = dir.join("adapter.gguf");
+        let adapter_report = export_gguf_adapter(&dir, "tiny", &adapter, &adapter_out).unwrap();
+        assert_eq!(
+            adapter_report,
+            GgufReport {
+                tensors: 2,
+                merged: 1
+            }
+        );
+        let adapter_bytes = std::fs::read(&adapter_out).unwrap();
+        let adapter_parsed = parse(&adapter_bytes);
+        assert_eq!(adapter_parsed.metadata, adapter_metadata("qwen3"));
+
+        // FerroPack writes q_norm and k_norm as f32 base tensors with no own copy.
+        let pack_out = dir.join("tiny.ft.gguf");
+        let pack_report = pack::pack(&dir, "tiny", None, &pack_out).unwrap();
+        assert_eq!(pack_report.gguf_tensors, 13);
+        let pack_bytes = std::fs::read(&pack_out).unwrap();
+        let index = pack::read_pack_index(&pack_bytes).unwrap();
+        for gguf_name in ["blk.0.attn_q_norm.weight", "blk.0.attn_k_norm.weight"] {
+            let entry = index
+                .entries
+                .iter()
+                .find(|e| e.name == gguf_name && e.store == "gguf")
+                .unwrap();
+            assert_eq!(entry.dtype, "f32");
+            assert_eq!(entry.shape, vec![6]);
+            assert!(!index
+                .entries
+                .iter()
+                .any(|e| e.name == gguf_name && e.store == "tail"));
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+
+        // Qwen3 refuses QKV biases.
+        let mut with_bias = qwen3_tensors();
+        with_bias.push(("model.layers.0.self_attn.q_proj.bias", vec![12]));
+        let dir = write_model(
+            "qwen3-q-bias",
+            &qwen3_config(),
+            with_bias,
+            write_qwen2_tokenizer,
+        );
+        let out = dir.join("tiny.gguf");
+        let err = export_gguf(&dir, "tiny", None, &out, GgufPrecision::F16).unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "tensor model.layers.0.self_attn.q_proj.bias is a bias; the only biases export-gguf \
+             writes are the query, key and value biases of model_type qwen2"
+        );
+        std::fs::remove_dir_all(dir).unwrap();
+
+        // Llama refuses Qwen3 head norms.
+        let mut llama_with_norm = tiny_tensors();
+        llama_with_norm.push(("model.layers.0.self_attn.q_norm.weight", vec![4]));
+        let dir = write_model(
+            "llama-q-norm",
+            &tiny_config(),
+            llama_with_norm,
+            write_tiny_tokenizer,
+        );
+        let out = dir.join("tiny.gguf");
+        let err = export_gguf(&dir, "tiny", None, &out, GgufPrecision::F16).unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "tensor model.layers.0.self_attn.q_norm.weight has no llama.cpp name; export-gguf \
+             writes Llama, Qwen2 and Qwen3 weights only"
+        );
         std::fs::remove_dir_all(dir).unwrap();
     }
 
