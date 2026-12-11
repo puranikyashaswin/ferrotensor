@@ -7,6 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+- `ferrotensor-trainer`: batch GPU-to-CPU gradient readbacks in `average_grads_file_sync` via `UnifiedTensor::read_many`, eliminate redundant byte-vector copies, and reuse rank-0 local and averaged buffers in memory without re-reading them from disk.
+
 ## [0.7.5] - 2026-12-11
 
 ### Fixed
