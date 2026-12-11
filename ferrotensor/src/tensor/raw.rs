@@ -5,7 +5,8 @@
 //! reference kernel in [`super::cpu`]. The public ops in `ops.rs` build on
 //! these and attach backward nodes.
 
-use std::sync::Arc;
+use std::ops::Deref;
+use std::sync::{Arc, RwLockReadGuard};
 use wgpu::util::DeviceExt;
 use wgpu::{Buffer, BufferUsages};
 
@@ -15,6 +16,72 @@ use super::shape::{broadcast_shapes, broadcast_strides, contiguous_strides, spli
 use super::Tensor;
 use crate::backend::{reduce_op, ComputeEngine};
 use crate::device::{Arg, ElementwiseStep, GpuBuffer, GpuContext};
+
+/// Borrows a CPU tensor's backing slice under its read lock, falling back to
+/// `to_vec()` only for GPU tensors (reached only for empty GPU tensors).
+enum HostSlice<'a> {
+    Guard(RwLockReadGuard<'a, Vec<f32>>),
+    Owned(Vec<f32>),
+}
+
+impl Deref for HostSlice<'_> {
+    type Target = [f32];
+
+    fn deref(&self) -> &[f32] {
+        match self {
+            Self::Guard(g) => g,
+            Self::Owned(v) => v,
+        }
+    }
+}
+
+fn borrow_host(t: &Tensor) -> HostSlice<'_> {
+    match &*t.storage {
+        Storage::Cpu(lock) => HostSlice::Guard(lock.read().unwrap_or_else(|e| e.into_inner())),
+        Storage::Gpu(_) => HostSlice::Owned(t.to_vec()),
+    }
+}
+
+/// Borrows two tensors on the host without copying CPU data and without
+/// locking the same `Storage` twice when `a` and `b` alias.
+fn with_host2<R>(a: &Tensor, b: &Tensor, f: impl FnOnce(&[f32], &[f32]) -> R) -> R {
+    if Arc::ptr_eq(&a.storage, &b.storage) {
+        let sa = borrow_host(a);
+        f(&sa, &sa)
+    } else {
+        let sa = borrow_host(a);
+        let sb = borrow_host(b);
+        f(&sa, &sb)
+    }
+}
+
+/// Borrows an arbitrary set of tensors on the host, deduplicating locks by
+/// `Storage` pointer so aliased inputs never re-lock the same `RwLock`.
+struct HostBorrow<'a> {
+    entries: Vec<(*const Storage, HostSlice<'a>)>,
+}
+
+impl<'a> HostBorrow<'a> {
+    fn with_capacity(cap: usize) -> Self {
+        Self {
+            entries: Vec::with_capacity(cap),
+        }
+    }
+
+    fn insert(&mut self, t: &'a Tensor) -> usize {
+        let key = Arc::as_ptr(&t.storage);
+        if let Some(pos) = self.entries.iter().position(|(p, _)| *p == key) {
+            return pos;
+        }
+        let idx = self.entries.len();
+        self.entries.push((key, borrow_host(t)));
+        idx
+    }
+
+    fn slice(&self, idx: usize) -> &[f32] {
+        &self.entries[idx].1
+    }
+}
 
 /// A read-only `u32` storage buffer (at least one element).
 fn u32_buffer(ctx: &GpuContext, data: &[u32]) -> Buffer {
@@ -239,7 +306,7 @@ impl Tensor {
                 );
                 self.gpu_output(out, self.shape.clone())
             }
-            _ => self.host_output(cpu::unary(op, &self.to_vec(), a, b), &self.shape),
+            _ => self.host_output(cpu::unary(op, &borrow_host(self), a, b), &self.shape),
         }
     }
 
@@ -295,7 +362,9 @@ impl Tensor {
                 self.gpu_output(out, out_shape)
             }
             _ => {
-                let data = cpu::binary(op, &self.to_vec(), &sa, &other.to_vec(), &sb, &out_shape);
+                let data = with_host2(self, other, |a, b| {
+                    cpu::binary(op, a, &sa, b, &sb, &out_shape)
+                });
                 self.host_output(data, &out_shape)
             }
         }
@@ -344,12 +413,16 @@ impl Tensor {
                 cond.gpu_output(out, out_shape)
             }
             _ => {
+                let mut borrow = HostBorrow::with_capacity(3);
+                let ic = borrow.insert(cond);
+                let ia = borrow.insert(a);
+                let ib = borrow.insert(b);
                 let data = cpu::where_select(
-                    &cond.to_vec(),
+                    borrow.slice(ic),
                     &sc,
-                    &a.to_vec(),
+                    borrow.slice(ia),
                     &sa,
-                    &b.to_vec(),
+                    borrow.slice(ib),
                     &sb,
                     &out_shape,
                 );
@@ -386,7 +459,7 @@ impl Tensor {
                 self.gpu_output(out, out_shape)
             }
             _ => {
-                let data = cpu::reduce(op, &self.to_vec(), outer, size, inner);
+                let data = cpu::reduce(op, &borrow_host(self), outer, size, inner);
                 self.host_output(data, &out_shape)
             }
         }
@@ -404,7 +477,7 @@ impl Tensor {
                 self.gpu_output(out, out_shape)
             }
             _ => {
-                let data = cpu::arg_reduce(smallest, &self.to_vec(), outer, size, inner);
+                let data = cpu::arg_reduce(smallest, &borrow_host(self), outer, size, inner);
                 self.host_output(data, &out_shape)
             }
         }
@@ -420,7 +493,7 @@ impl Tensor {
                 let pair = self.gpu_output(out, vec![2]).to_vec();
                 pair[1].to_bits() as usize
             }
-            _ => cpu::arg_extreme(smallest, &self.to_vec()),
+            _ => cpu::arg_extreme(smallest, &borrow_host(self)),
         }
     }
 
@@ -440,7 +513,7 @@ impl Tensor {
                 self.gpu_output(out, self.shape.clone())
             }
             _ => {
-                let data = cpu::softmax(&self.to_vec(), outer, size, inner, log);
+                let data = cpu::softmax(&borrow_host(self), outer, size, inner, log);
                 self.host_output(data, &self.shape)
             }
         }
@@ -508,16 +581,9 @@ impl Tensor {
                 self.gpu_output(out, out_shape)
             }
             _ => {
-                let data = cpu::matmul(
-                    &self.to_vec(),
-                    &other.to_vec(),
-                    rows,
-                    k,
-                    n,
-                    batches,
-                    a_flag,
-                    b_flag,
-                );
+                let data = with_host2(self, other, |a, b| {
+                    cpu::matmul(a, b, rows, k, n, batches, a_flag, b_flag)
+                });
                 self.host_output(data, &out_shape)
             }
         }
@@ -550,7 +616,7 @@ impl Tensor {
                 self.gpu_output(out, out_shape.to_vec())
             }
             _ => {
-                let data = cpu::permute(&self.to_vec(), out_shape, src_strides, offset);
+                let data = cpu::permute(&borrow_host(self), out_shape, src_strides, offset);
                 self.host_output(data, out_shape)
             }
         }
@@ -604,7 +670,7 @@ impl Tensor {
                 self.gpu_output(out, out_shape)
             }
             _ => {
-                let data = cpu::gather_rows(&self.to_vec(), &idx32, row);
+                let data = cpu::gather_rows(&borrow_host(self), &idx32, row);
                 self.host_output(data, &out_shape)
             }
         }
@@ -638,11 +704,13 @@ impl Tensor {
                 self.gpu_output(out, out_shape)
             }
             _ => {
-                let table = self.to_vec();
-                let mut out = vec![0.0; n];
-                for (r, id) in valid_ids(&ids.to_vec(), rows) {
-                    out[r * row..][..row].copy_from_slice(&table[id * row..][..row]);
-                }
+                let out = with_host2(self, &ids, |table, id_vals| {
+                    let mut out = vec![0.0; n];
+                    for (r, id) in valid_ids(id_vals, rows) {
+                        out[r * row..][..row].copy_from_slice(&table[id * row..][..row]);
+                    }
+                    out
+                });
                 self.host_output(out, &out_shape)
             }
         }
@@ -672,8 +740,9 @@ impl Tensor {
                 [loss, lse, valid].map(|b| self.gpu_output(b, vec![rows]))
             }
             _ => {
-                let (loss, lse, valid) =
-                    cpu::cross_entropy_rows(&self.to_vec(), &targets.to_vec(), classes);
+                let (loss, lse, valid) = with_host2(self, &targets, |logits, t| {
+                    cpu::cross_entropy_rows(logits, t, classes)
+                });
                 [loss, lse, valid].map(|v| self.host_output(v, &[rows]))
             }
         }
@@ -710,11 +779,16 @@ impl Tensor {
                 self.gpu_output(out, self.shape.clone())
             }
             _ => {
+                let mut borrow = HostBorrow::with_capacity(4);
+                let i_self = borrow.insert(self);
+                let i_t = borrow.insert(&targets);
+                let i_lse = borrow.insert(lse);
+                let i_g = borrow.insert(grad);
                 let data = cpu::cross_entropy_grad(
-                    &self.to_vec(),
-                    &targets.to_vec(),
-                    &lse.to_vec(),
-                    &grad.to_vec(),
+                    borrow.slice(i_self),
+                    borrow.slice(i_t),
+                    borrow.slice(i_lse),
+                    borrow.slice(i_g),
                     classes,
                 );
                 self.host_output(data, &self.shape)
@@ -747,7 +821,9 @@ impl Tensor {
                 [loss, valid].map(|b| self.gpu_output(b, vec![rows]))
             }
             _ => {
-                let (loss, valid) = cpu::nll_rows(&self.to_vec(), &targets.to_vec(), classes);
+                let (loss, valid) = with_host2(self, &targets, |log_probs, t| {
+                    cpu::nll_rows(log_probs, t, classes)
+                });
                 [loss, valid].map(|v| self.host_output(v, &[rows]))
             }
         }
@@ -776,7 +852,7 @@ impl Tensor {
                 self.gpu_output(out, shape.to_vec())
             }
             _ => {
-                let data = cpu::nll_grad(&targets.to_vec(), &self.to_vec(), classes);
+                let data = with_host2(&targets, self, |t, g| cpu::nll_grad(t, g, classes));
                 self.host_output(data, shape)
             }
         }
@@ -814,11 +890,12 @@ impl Tensor {
                 first.gpu_output(out, out_shape)
             }
             _ => {
-                let datas: Vec<Vec<f32>> = tensors.iter().map(Tensor::to_vec).collect();
+                let mut borrow = HostBorrow::with_capacity(tensors.len());
+                let indices: Vec<usize> = tensors.iter().map(|t| borrow.insert(t)).collect();
                 let parts: Vec<(&[f32], usize)> = tensors
                     .iter()
-                    .zip(&datas)
-                    .map(|(t, d)| (&d[..], t.shape[dim] * inner))
+                    .zip(indices)
+                    .map(|(t, idx)| (borrow.slice(idx), t.shape[dim] * inner))
                     .collect();
                 first.host_output(cpu::cat(&parts, outer), &out_shape)
             }
@@ -859,7 +936,7 @@ impl Tensor {
                 self.gpu_output(out, out_shape)
             }
             _ => {
-                let data = cpu::scatter_rows(&self.to_vec(), &pairs, outer, rows, row);
+                let data = cpu::scatter_rows(&borrow_host(self), &pairs, outer, rows, row);
                 self.host_output(data, &out_shape)
             }
         }
@@ -882,8 +959,10 @@ impl Tensor {
                 self.gpu_output(out, out_shape)
             }
             _ => {
-                let pairs: Vec<_> = valid_ids(&ids.to_vec(), rows).collect();
-                let data = cpu::scatter_rows(&self.to_vec(), &pairs, 1, rows, row);
+                let data = with_host2(self, &ids, |grad, id_vals| {
+                    let pairs: Vec<_> = valid_ids(id_vals, rows).collect();
+                    cpu::scatter_rows(grad, &pairs, 1, rows, row)
+                });
                 self.host_output(data, &out_shape)
             }
         }
