@@ -1313,4 +1313,26 @@ mod tests {
             .collect();
         assert_eq!(values, vec![1.0, 4.0, 2.0, 5.0, 3.0, 6.0]);
     }
+
+    #[test]
+    #[ignore = "needs a GPU"]
+    #[allow(clippy::unwrap_used)]
+    fn read_many_prefixes_clamps_and_aligns_each_tensor() {
+        let ctx = pollster::block_on(crate::WgpuContext::new());
+        let a_vals = [1.0f32, -2.5, 3.25, 4.0];
+        let b_vals = [10.0f32, 20.0, 30.0];
+        let a = super::UnifiedTensor::new(&ctx, &a_vals, &[4]);
+        let b = super::UnifiedTensor::new(&ctx, &b_vals, &[3]);
+        let out = pollster::block_on(super::UnifiedTensor::read_many_prefixes(
+            &ctx,
+            &[(&a, 0), (&a, 6), (&b, 8), (&b, usize::MAX)],
+        ))
+        .unwrap();
+        let a_bytes: &[u8] = bytemuck::cast_slice(&a_vals);
+        let b_bytes: &[u8] = bytemuck::cast_slice(&b_vals);
+        assert!(out[0].is_empty());
+        assert_eq!(out[1], &a_bytes[..6]);
+        assert_eq!(out[2], &b_bytes[..8]);
+        assert_eq!(out[3], b_bytes);
+    }
 }
