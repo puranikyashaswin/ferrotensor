@@ -244,32 +244,33 @@ impl NgramHasher {
     /// A position back in the history counts only when no EOS lies between it
     /// and `token`; otherwise it reads as EOS.
     pub fn next_ids(&mut self, token: u32) -> Vec<usize> {
+        let mut ids = Vec::with_capacity((self.ngram_size - 1) * self.heads_per_ngram);
+        self.next_ids_into(token, &mut ids);
+        ids
+    }
+
+    /// Writes the row ids of `token` into `out` (cleared first) and advances
+    /// the history without heap allocation.
+    pub fn next_ids_into(&mut self, token: u32, out: &mut Vec<usize>) {
+        out.clear();
         let context = self.ngram_size - 1;
-        let mut shifted = vec![i64::from(token)];
+        let mut mixed = i64::from(token).wrapping_mul(self.multipliers[0]);
+        let mut seen_eos = false;
         for back in 1..self.ngram_size {
-            let tail = &self.history[context - back..];
-            let value = if tail.contains(&self.eos) {
-                self.eos
-            } else {
-                self.history[context - back]
-            };
-            shifted.push(i64::from(value));
-        }
-        let mut ids = Vec::with_capacity(context * self.heads_per_ngram);
-        for ngram in 2..=self.ngram_size {
-            let mut mixed = shifted[0].wrapping_mul(self.multipliers[0]);
-            for (value, multiplier) in shifted.iter().zip(&self.multipliers).take(ngram).skip(1) {
-                mixed ^= value.wrapping_mul(*multiplier);
+            let prev = self.history[context - back];
+            if prev == self.eos {
+                seen_eos = true;
             }
-            let first = (ngram - 2) * self.heads_per_ngram;
+            let value = if seen_eos { self.eos } else { prev };
+            mixed ^= i64::from(value).wrapping_mul(self.multipliers[back]);
+            let first = (back - 1) * self.heads_per_ngram;
             for head in first..first + self.heads_per_ngram {
                 let id = mixed.rem_euclid(self.head_vocab[head]) + self.head_offsets[head];
-                ids.push(id as usize);
+                out.push(id as usize);
             }
         }
-        self.history.remove(0);
-        self.history.push(token);
-        ids
+        self.history.copy_within(1.., 0);
+        self.history[context - 1] = token;
     }
 }
 
@@ -564,9 +565,16 @@ impl NgramPle {
         } = self.config;
         let total = hidden * streams;
         let rows = tokens.len();
-        let mut embedding = Vec::new();
-        for &token in tokens {
-            embedding.extend(self.embed_rows(token)?.1);
+        let dim = self.config.row_dim();
+        let embed_dim = self.config.embed_dim;
+        let mut embedding = vec![0.0f32; rows * embed_dim];
+        let mut ids = Vec::with_capacity(self.config.heads());
+        for (row, &token) in tokens.iter().enumerate() {
+            self.hasher.next_ids_into(token, &mut ids);
+            let row_out = &mut embedding[row * embed_dim..(row + 1) * embed_dim];
+            for (&id, out) in ids.iter().zip(row_out.chunks_exact_mut(dim)) {
+                self.rows.read_row(id, out)?;
+            }
         }
         let embedding = vector(ctx, &embedding);
 
@@ -649,5 +657,51 @@ mod tests {
             hasher.multipliers(),
             [23_703_573_157_769, 20_109_073_645_365, 8_052_911_324_071]
         );
+    }
+
+    #[test]
+    fn next_ids_into_matches_reference_across_eos_boundaries() {
+        let config = Qwen4Config::from_json(include_str!(
+            "../../../ferrotensor-loader/tests/data/qwen4_real_config.json"
+        ))
+        .unwrap();
+        let ngram = NgramConfig::from_model(&config, 1);
+        let mut hasher = NgramHasher::new(&ngram).unwrap();
+        let eos = ngram.eos;
+        let context = ngram.ngram_size - 1;
+        let mut ref_history = vec![eos; context];
+        let mult = hasher.multipliers().to_vec();
+        let head_vocab = hasher.head_vocab_sizes().to_vec();
+        let head_offsets = hasher.head_offsets().to_vec();
+        let stream = [42u32, 7, eos, 9, 11, 13, eos, eos, 99, 100, 101];
+        let mut scratch = Vec::new();
+        for &tok in &stream {
+            hasher.next_ids_into(tok, &mut scratch);
+            let mut shifted = vec![i64::from(tok)];
+            for back in 1..ngram.ngram_size {
+                let tail = &ref_history[context - back..];
+                let v = if tail.contains(&eos) {
+                    eos
+                } else {
+                    ref_history[context - back]
+                };
+                shifted.push(i64::from(v));
+            }
+            let mut expected = Vec::new();
+            for n in 2..=ngram.ngram_size {
+                let mut mixed = shifted[0].wrapping_mul(mult[0]);
+                for (v, m) in shifted.iter().zip(&mult).take(n).skip(1) {
+                    mixed ^= v.wrapping_mul(*m);
+                }
+                let first = (n - 2) * ngram.heads_per_ngram;
+                for h in first..first + ngram.heads_per_ngram {
+                    expected.push((mixed.rem_euclid(head_vocab[h]) + head_offsets[h]) as usize);
+                }
+            }
+            ref_history.remove(0);
+            ref_history.push(tok);
+            assert_eq!(scratch, expected);
+            assert_eq!(hasher.history(), ref_history.as_slice());
+        }
     }
 }
