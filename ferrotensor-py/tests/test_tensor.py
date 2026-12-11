@@ -29,7 +29,29 @@ def test_from_buffer_like_objects():
     assert t.tolist() == [1.0, 2.0, 3.0]
     t = ft.tensor(memoryview(array.array("d", [4.0, 5.0])))
     assert t.tolist() == [4.0, 5.0]
+    t = ft.tensor(array.array("i", [-3, 0, 7]))
+    assert t.tolist() == [-3.0, 0.0, 7.0]
+    t = ft.tensor(
+        memoryview(array.array("f", [1.0, 2.0, 3.0, 4.0])).cast("B").cast("f", [2, 2])
+    )
+    assert t.shape == (2, 2) and t.tolist() == [[1.0, 2.0], [3.0, 4.0]]
     assert ft.tensor(ft.ones(2)).tolist() == [1.0, 1.0]
+    try:
+        import numpy as np
+    except ImportError:
+        return
+    a = np.arange(6, dtype=np.float32).reshape(2, 3)
+    assert ft.tensor(a).shape == (2, 3)
+    assert ft.tensor(a).tolist() == [[0.0, 1.0, 2.0], [3.0, 4.0, 5.0]]
+    # Non-contiguous (Fortran-order and transposed) views must match row-major values.
+    assert ft.tensor(a.T).shape == (3, 2)
+    assert ft.tensor(a.T).tolist() == [[0.0, 3.0], [1.0, 4.0], [2.0, 5.0]]
+    assert ft.tensor(np.asfortranarray(a)).tolist() == [[0.0, 1.0, 2.0], [3.0, 4.0, 5.0]]
+    # Other numeric dtypes and 0-D arrays.
+    assert ft.tensor(np.array([1.5, -2.5], dtype=np.float64)).tolist() == [1.5, -2.5]
+    assert ft.tensor(np.array([-5, 10], dtype=np.int64)).tolist() == [-5.0, 10.0]
+    assert ft.tensor(np.array(3.25, dtype=np.float32)).shape == ()
+    assert ft.tensor(np.array(3.25, dtype=np.float32)).item() == 3.25
 
 
 def test_creation_functions():

@@ -6,7 +6,7 @@ use ferrotensor::tensor::{is_grad_enabled, NoGradGuard};
 use ferrotensor::{Device, Tensor};
 use pyo3::exceptions::PyTypeError;
 use pyo3::prelude::*;
-use pyo3::types::{PyFloat, PyList, PySlice, PyString, PyTuple};
+use pyo3::types::{PyBytes, PyFloat, PyList, PySlice, PyString, PyTuple};
 
 use crate::device::{resolve_device, PyDevice};
 use crate::error::{guard, index_error, runtime_error, value_error};
@@ -178,6 +178,250 @@ fn parse_dims(dim: Option<&Bound<'_, PyAny>>, ndim: usize) -> PyResult<Option<Ve
 // PYTHON DATA <-> TENSORS
 // ============================================================================
 
+/// Bulk-decode C-order bytes of a numeric array (`numpy.ndarray`, `memoryview`,
+/// or `array.array`) into row-major `f32` values without materializing Python
+/// lists or boxed scalar objects. Returns `Ok(None)` to fall back to `.tolist()`.
+fn try_parse_buffer_bytes(obj: &Bound<'_, PyAny>) -> PyResult<Option<(Vec<f32>, Vec<usize>)>> {
+    if !obj.hasattr("tobytes")? {
+        return Ok(None);
+    }
+
+    // 1. NumPy-like arrays: `.dtype.str`, `.shape`, `.tobytes("C")`.
+    if obj.hasattr("dtype")? && obj.hasattr("shape")? {
+        let Ok(shape) = obj.getattr("shape")?.extract::<Vec<usize>>() else {
+            return Ok(None);
+        };
+        let Ok(dtype) = obj.getattr("dtype") else {
+            return Ok(None);
+        };
+        let Ok(dtype_str) = dtype.getattr("str").and_then(|s| s.extract::<String>()) else {
+            return Ok(None);
+        };
+        let Some(fmt) = parse_numpy_dtype(&dtype_str) else {
+            return Ok(None);
+        };
+        let Ok(bytes_obj) = obj.call_method1("tobytes", ("C",)) else {
+            return Ok(None);
+        };
+        let Ok(py_bytes) = bytes_obj.cast::<PyBytes>() else {
+            return Ok(None);
+        };
+        if let Some(values) = decode_bulk_bytes(py_bytes.as_bytes(), &shape, fmt) {
+            return Ok(Some((values, shape)));
+        }
+        return Ok(None);
+    }
+
+    // 2. `memoryview`: `.format`, `.shape`, `.tobytes("C")`.
+    if obj.hasattr("format")? && obj.hasattr("shape")? {
+        let Ok(shape) = obj.getattr("shape")?.extract::<Vec<usize>>() else {
+            return Ok(None);
+        };
+        let Ok(fmt_str) = obj.getattr("format")?.extract::<String>() else {
+            return Ok(None);
+        };
+        let Some(fmt) = parse_struct_format(&fmt_str) else {
+            return Ok(None);
+        };
+        let Ok(bytes_obj) = obj.call_method1("tobytes", ("C",)) else {
+            return Ok(None);
+        };
+        let Ok(py_bytes) = bytes_obj.cast::<PyBytes>() else {
+            return Ok(None);
+        };
+        if let Some(values) = decode_bulk_bytes(py_bytes.as_bytes(), &shape, fmt) {
+            return Ok(Some((values, shape)));
+        }
+        return Ok(None);
+    }
+
+    // 3. `array.array`: `.typecode`, `.tobytes()`.
+    if obj.hasattr("typecode")? {
+        let Ok(code) = obj.getattr("typecode")?.extract::<String>() else {
+            return Ok(None);
+        };
+        let Some(fmt) = parse_struct_format(&code) else {
+            return Ok(None);
+        };
+        let Ok(len) = obj.len() else {
+            return Ok(None);
+        };
+        let Ok(bytes_obj) = obj.call_method0("tobytes") else {
+            return Ok(None);
+        };
+        let Ok(py_bytes) = bytes_obj.cast::<PyBytes>() else {
+            return Ok(None);
+        };
+        let shape = vec![len];
+        if let Some(values) = decode_bulk_bytes(py_bytes.as_bytes(), &shape, fmt) {
+            return Ok(Some((values, shape)));
+        }
+    }
+
+    Ok(None)
+}
+
+#[derive(Clone, Copy)]
+enum BulkFmt {
+    F32Le,
+    F32Be,
+    F64Le,
+    F64Be,
+    I32Le,
+    I32Be,
+    I64Le,
+    I64Be,
+    U32Le,
+    U32Be,
+    U64Le,
+    U64Be,
+    I8,
+    U8,
+}
+
+impl BulkFmt {
+    fn elem_size(self) -> usize {
+        match self {
+            Self::I8 | Self::U8 => 1,
+            Self::F32Le | Self::F32Be | Self::I32Le | Self::I32Be | Self::U32Le | Self::U32Be => 4,
+            Self::F64Le | Self::F64Be | Self::I64Le | Self::I64Be | Self::U64Le | Self::U64Be => 8,
+        }
+    }
+}
+
+fn native_le() -> bool {
+    cfg!(target_endian = "little")
+}
+
+fn parse_numpy_dtype(s: &str) -> Option<BulkFmt> {
+    let bytes = s.as_bytes();
+    if bytes.len() < 2 {
+        return None;
+    }
+    let le = match bytes[0] {
+        b'<' => true,
+        b'>' => false,
+        b'=' | b'|' => native_le(),
+        _ => return None,
+    };
+    match &s[1..] {
+        "f4" => Some(if le { BulkFmt::F32Le } else { BulkFmt::F32Be }),
+        "f8" => Some(if le { BulkFmt::F64Le } else { BulkFmt::F64Be }),
+        "i4" => Some(if le { BulkFmt::I32Le } else { BulkFmt::I32Be }),
+        "i8" => Some(if le { BulkFmt::I64Le } else { BulkFmt::I64Be }),
+        "u4" => Some(if le { BulkFmt::U32Le } else { BulkFmt::U32Be }),
+        "u8" => Some(if le { BulkFmt::U64Le } else { BulkFmt::U64Be }),
+        "i1" => Some(BulkFmt::I8),
+        "u1" => Some(BulkFmt::U8),
+        _ => None,
+    }
+}
+
+fn parse_struct_format(s: &str) -> Option<BulkFmt> {
+    let (le, code) = match s.as_bytes() {
+        [b'<', rest @ ..] => (true, std::str::from_utf8(rest).ok()?),
+        [b'>' | b'!', rest @ ..] => (false, std::str::from_utf8(rest).ok()?),
+        [b'=' | b'@', rest @ ..] => (native_le(), std::str::from_utf8(rest).ok()?),
+        _ => (native_le(), s),
+    };
+    match code {
+        "f" => Some(if le { BulkFmt::F32Le } else { BulkFmt::F32Be }),
+        "d" => Some(if le { BulkFmt::F64Le } else { BulkFmt::F64Be }),
+        "i" => Some(if le { BulkFmt::I32Le } else { BulkFmt::I32Be }),
+        "I" => Some(if le { BulkFmt::U32Le } else { BulkFmt::U32Be }),
+        "q" => Some(if le { BulkFmt::I64Le } else { BulkFmt::I64Be }),
+        "Q" => Some(if le { BulkFmt::U64Le } else { BulkFmt::U64Be }),
+        "b" => Some(BulkFmt::I8),
+        "B" => Some(BulkFmt::U8),
+        _ => None,
+    }
+}
+
+fn decode_bulk_bytes(bytes: &[u8], shape: &[usize], fmt: BulkFmt) -> Option<Vec<f32>> {
+    let numel = shape
+        .iter()
+        .try_fold(1usize, |acc, &d| acc.checked_mul(d))?;
+    if numel.checked_mul(fmt.elem_size())? != bytes.len() {
+        return None;
+    }
+    Some(match fmt {
+        BulkFmt::F32Le => bytes
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|c| f32::from_le_bytes(*c))
+            .collect(),
+        BulkFmt::F32Be => bytes
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|c| f32::from_be_bytes(*c))
+            .collect(),
+        BulkFmt::F64Le => bytes
+            .as_chunks::<8>()
+            .0
+            .iter()
+            .map(|c| f64::from_le_bytes(*c) as f32)
+            .collect(),
+        BulkFmt::F64Be => bytes
+            .as_chunks::<8>()
+            .0
+            .iter()
+            .map(|c| f64::from_be_bytes(*c) as f32)
+            .collect(),
+        BulkFmt::I32Le => bytes
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|c| i32::from_le_bytes(*c) as f32)
+            .collect(),
+        BulkFmt::I32Be => bytes
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|c| i32::from_be_bytes(*c) as f32)
+            .collect(),
+        BulkFmt::I64Le => bytes
+            .as_chunks::<8>()
+            .0
+            .iter()
+            .map(|c| i64::from_le_bytes(*c) as f32)
+            .collect(),
+        BulkFmt::I64Be => bytes
+            .as_chunks::<8>()
+            .0
+            .iter()
+            .map(|c| i64::from_be_bytes(*c) as f32)
+            .collect(),
+        BulkFmt::U32Le => bytes
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|c| u32::from_le_bytes(*c) as f32)
+            .collect(),
+        BulkFmt::U32Be => bytes
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|c| u32::from_be_bytes(*c) as f32)
+            .collect(),
+        BulkFmt::U64Le => bytes
+            .as_chunks::<8>()
+            .0
+            .iter()
+            .map(|c| u64::from_le_bytes(*c) as f32)
+            .collect(),
+        BulkFmt::U64Be => bytes
+            .as_chunks::<8>()
+            .0
+            .iter()
+            .map(|c| u64::from_be_bytes(*c) as f32)
+            .collect(),
+        BulkFmt::I8 => bytes.iter().map(|&b| (b as i8) as f32).collect(),
+        BulkFmt::U8 => bytes.iter().map(|&b| f32::from(b)).collect(),
+    })
+}
+
 /// Flatten a number or nested list/tuple (or anything with `.tolist()`,
 /// such as `array.array` or a NumPy array) into row-major values and a shape.
 pub(crate) fn parse_data(obj: &Bound<'_, PyAny>) -> PyResult<(Vec<f32>, Vec<usize>)> {
@@ -186,6 +430,11 @@ pub(crate) fn parse_data(obj: &Bound<'_, PyAny>) -> PyResult<(Vec<f32>, Vec<usiz
         return Ok((guard(|| t.to_vec())?, t.shape.clone()));
     }
     let is_seq = obj.is_instance_of::<PyList>() || obj.is_instance_of::<PyTuple>();
+    if !is_seq {
+        if let Some(parsed) = try_parse_buffer_bytes(obj)? {
+            return Ok(parsed);
+        }
+    }
     let obj = if !is_seq && obj.hasattr("tolist")? {
         obj.call_method0("tolist")?
     } else {
