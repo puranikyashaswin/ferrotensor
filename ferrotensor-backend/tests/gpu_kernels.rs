@@ -2981,6 +2981,22 @@ fn gradient_utilities_match_cpu() {
     let mut want = vec![0.0; n];
     want.extend_from_slice(&a);
     assert_close("copy_tensor", &read(&dst), &want, 0.0, 0.0);
+
+    let slice_dst = zeros(&[n]);
+    let src_t = upload(&a, &[n]);
+    g.engine
+        .copy_tensor_slice(&g.ctx, &src_t, 5 * 4, &slice_dst, 2 * 4, 12 * 4);
+    g.engine
+        .copy_tensor_slice(&g.ctx, &src_t, 0, &slice_dst, 0, 0);
+    let mut want_slice = vec![0.0; n];
+    want_slice[2..14].copy_from_slice(&a[5..17]);
+    assert_close(
+        "copy_tensor_slice",
+        &read(&slice_dst),
+        &want_slice,
+        0.0,
+        0.0,
+    );
 }
 
 /// CPU copy of the WGSL `hash3` used for attention dropout.

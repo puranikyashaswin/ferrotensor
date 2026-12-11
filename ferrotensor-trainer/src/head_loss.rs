@@ -197,10 +197,16 @@ fn run_chunk(
     let ctx = &head.weight.ctx;
     let width = table.shape.last().copied().unwrap_or(1);
     let n = rows.len();
-    let ids: Vec<u32> = (rows.start as u32..rows.end as u32).collect();
-    let id_buf = UnifiedTensor::from_bytes(ctx, bytemuck::cast_slice(&ids), &[n]);
+    let f32_bytes = std::mem::size_of::<f32>();
     let part = UnifiedTensor::empty(ctx, &[n, width]);
-    engine.embedding_gather(ctx, table, &id_buf, &part);
+    engine.copy_tensor_slice(
+        ctx,
+        table,
+        rows.start * width * f32_bytes,
+        &part,
+        0,
+        n * width * f32_bytes,
+    );
     // A leaf of its own: backward through the head stops here, and the rest
     // of the model's graph waits for the loss node of the whole head.
     let input = if needs_grad {
@@ -313,10 +319,16 @@ pub fn chunked_head_loss(
             .iter()
             .any(|&t| t != MASKED_CE_SKIP)
         {
-            let ids: Vec<u32> = (start as u32..end as u32).collect();
-            let id_buf = UnifiedTensor::from_bytes(ctx, bytemuck::cast_slice(&ids), &[ids.len()]);
-            let part = UnifiedTensor::empty(ctx, &[ids.len(), width]);
-            engine.embedding_gather(ctx, &table, &id_buf, &part);
+            let n = end - start;
+            let part = UnifiedTensor::empty(ctx, &[n, width]);
+            engine.copy_tensor_slice(
+                ctx,
+                &table,
+                start * width * f32_bytes,
+                &part,
+                0,
+                n * width * f32_bytes,
+            );
             let chunk_loss = no_grad(|| {
                 let logits = head.forward(engine, &Tensor::frozen(ctx.clone(), part));
                 let (_grad, loss) = ce_kernel(
