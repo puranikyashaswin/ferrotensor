@@ -7,6 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+- `ferrotensor-backend`: tile and parallelize `q4::quantize`, `q4::dequantize`, `q8::quantize`, and `q8::dequantize` across cores, hoist f16 scale decoding once per group/block, and pack Q4 code words in registers.
+
 ## [0.7.5] - 2026-12-11
 
 ### Fixed
