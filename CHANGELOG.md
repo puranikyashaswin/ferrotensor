@@ -7,6 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+- `ferrotensor`: avoid an extra full-model byte-buffer copy in `serialize::save_tensors` and use a direct slice copy for aligned little-endian F32 tensors in `serialize::load_tensors`.
+
 ## [0.7.5] - 2026-12-11
 
 ### Fixed
