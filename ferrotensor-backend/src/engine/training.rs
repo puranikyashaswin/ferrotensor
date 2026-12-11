@@ -96,8 +96,8 @@ fn kernel_word(what: &str, x: usize) -> Result<u32, String> {
     })
 }
 
-/// The WGSL uniform of the AdamW kernel: [`AdamParams`] with its padding
-/// replaced by the element range.
+/// The WGSL uniform of the AdamW kernel: hyper-parameters with host-precomputed
+/// bias-correction reciprocals and the element range.
 #[repr(C)]
 #[derive(Copy, Clone, bytemuck::Pod, bytemuck::Zeroable)]
 struct AdamKernelParams {
@@ -106,9 +106,19 @@ struct AdamKernelParams {
     beta2: f32,
     eps: f32,
     weight_decay: f32,
-    t: f32,
+    inv_bc1: f32,
+    inv_bc2: f32,
     start: u32,
     end: u32,
+    _pad: [u32; 3],
+}
+
+/// Host-precomputed AdamW bias-correction reciprocals `1 / (1 - beta^t)` in f64.
+fn bias_correction_reciprocals(beta1: f32, beta2: f32, t: f32) -> (f32, f32) {
+    let step = f64::from(t);
+    let inv_bc1 = (1.0 / (1.0 - f64::from(beta1).powf(step))) as f32;
+    let inv_bc2 = (1.0 / (1.0 - f64::from(beta2).powf(step))) as f32;
+    (inv_bc1, inv_bc2)
 }
 
 impl ComputeEngine {
@@ -191,15 +201,18 @@ impl ComputeEngine {
         bounds: (u32, u32),
         elements: usize,
     ) {
+        let (inv_bc1, inv_bc2) = bias_correction_reciprocals(params.beta1, params.beta2, params.t);
         let kernel_params = AdamKernelParams {
             lr: params.lr,
             beta1: params.beta1,
             beta2: params.beta2,
             eps: params.eps,
             weight_decay: params.weight_decay,
-            t: params.t,
+            inv_bc1,
+            inv_bc2,
             start: bounds.0,
             end: bounds.1,
+            _pad: [0; 3],
         };
         let params_buf = uniform(ctx, bytemuck::bytes_of(&kernel_params));
         self.run(
@@ -458,7 +471,25 @@ impl ComputeEngine {
 #[cfg(test)]
 #[allow(clippy::expect_used)]
 mod tests {
-    use super::{kernel_word, FlatLayout, FLAT_MAX_ELEMS, SUM_SQUARES_CHUNK};
+    use super::{
+        bias_correction_reciprocals, kernel_word, FlatLayout, FLAT_MAX_ELEMS, SUM_SQUARES_CHUNK,
+    };
+
+    #[test]
+    fn bias_correction_reciprocals_match_f64_formula() {
+        for &(b1, b2, t) in &[
+            (0.9f32, 0.999f32, 1.0f32),
+            (0.9, 0.999, 10.0),
+            (0.9, 0.999, 1000.0),
+            (0.9, 0.999, 100_000.0),
+        ] {
+            let (ib1, ib2) = bias_correction_reciprocals(b1, b2, t);
+            let want1 = (1.0 / (1.0 - f64::from(b1).powf(f64::from(t)))) as f32;
+            let want2 = (1.0 / (1.0 - f64::from(b2).powf(f64::from(t)))) as f32;
+            assert_eq!(ib1, want1);
+            assert_eq!(ib2, want2);
+        }
+    }
 
     #[test]
     fn kernel_word_refuses_an_index_that_does_not_fit_a_u32() {

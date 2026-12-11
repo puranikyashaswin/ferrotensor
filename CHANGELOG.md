@@ -7,6 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+- `ferrotensor-backend`: precompute AdamW bias-correction reciprocals `1 / (1 - beta^t)` in f64 on the host once per dispatch, removing two `pow()` calls and two divisions per parameter thread from `adamw_update`.
+
 ## [0.7.5] - 2026-12-11
 
 ### Fixed

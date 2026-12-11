@@ -699,10 +699,14 @@ struct AdamParams {
     beta2: f32,
     eps: f32,
     weight_decay: f32,
-    t: f32,
+    inv_bc1: f32,
+    inv_bc2: f32,
     // The elements the dispatch updates: start <= i < end.
     start: u32,
     end: u32,
+    _pad0: u32,
+    _pad1: u32,
+    _pad2: u32,
 };
 @group(0) @binding(5) var<uniform> adam_params: AdamParams;
 
@@ -711,17 +715,17 @@ fn adamw_update(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_work
     let global_id = vec3<u32>(gid.x + gid.y * nwg.x * 64u, 0u, 0u);
     let i = adam_params.start + global_id.x;
     if (i >= adam_params.end || i >= arrayLength(&opt_weight)) { return; }
-    
+
     let g = opt_grad[i];
     let m = adam_m[i] * adam_params.beta1 + (1.0 - adam_params.beta1) * g;
     let v = adam_v[i] * adam_params.beta2 + (1.0 - adam_params.beta2) * g * g;
-    
+
     adam_m[i] = m;
     adam_v[i] = v;
-    
-    let m_hat = m / (1.0 - pow(adam_params.beta1, adam_params.t));
-    let v_hat = v / (1.0 - pow(adam_params.beta2, adam_params.t));
-    
+
+    let m_hat = m * adam_params.inv_bc1;
+    let v_hat = v * adam_params.inv_bc2;
+
     // AdamW: weight decay applied directly to weight
     var w = opt_weight[i];
     w = w - adam_params.lr * (m_hat / (sqrt(v_hat) + adam_params.eps) + adam_params.weight_decay * w);
