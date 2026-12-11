@@ -287,6 +287,16 @@ impl Q8Sidecar {
         self.with_rows(name, first, count, |entry, codes, scales| {
             let per_row = padded_k(entry.cols) / BLOCK;
             let mut words = vec![0u32; packed_words(entry.cols, count)];
+            let code_count = codes.len() / 4;
+            #[cfg(target_endian = "little")]
+            if let Ok(src) = bytemuck::try_cast_slice::<u8, u32>(codes) {
+                words[..code_count].copy_from_slice(src);
+            } else {
+                for (word, quad) in words.iter_mut().zip(codes.as_chunks::<4>().0) {
+                    *word = u32::from_le_bytes(*quad);
+                }
+            }
+            #[cfg(not(target_endian = "little"))]
             for (word, quad) in words.iter_mut().zip(codes.as_chunks::<4>().0) {
                 *word = u32::from_le_bytes(*quad);
             }

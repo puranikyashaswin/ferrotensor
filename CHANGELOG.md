@@ -7,6 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+- `ferrotensor-loader`: decode each Q4 group's f16 scale/min once per group (unrolling 8-nibble words) in `q4pack::dequantize_run`, batch SIMD `f16` decoding in `q4pack::decode_matrix`, and use direct aligned `bytemuck::try_cast_slice` copies in `q4pack` and `q8side`.
+
 ## [0.7.5] - 2026-12-11
 
 ### Fixed
