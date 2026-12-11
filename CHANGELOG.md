@@ -7,6 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+- `ferrotensor-backend`: remove the duplicate `clip_grad_by_norm` WGSL kernel and pipeline and route `ComputeEngine::clip_grad_by_norm` through `gradient_scale`.
+
 ## [0.7.5] - 2026-12-11
 
 ### Fixed
