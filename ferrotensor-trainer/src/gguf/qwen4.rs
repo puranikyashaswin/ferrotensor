@@ -511,6 +511,27 @@ fn decode(stored: Float, bytes: &[u8], values: &mut Vec<f32>, count: usize) {
     stored.decode(bytes, values);
 }
 
+fn write_u32_le_slice(
+    out: &mut impl Write,
+    words: &[u32],
+    staged: &mut Vec<u8>,
+) -> std::io::Result<()> {
+    #[cfg(target_endian = "little")]
+    {
+        let _ = staged;
+        out.write_all(bytemuck::cast_slice(words))
+    }
+    #[cfg(not(target_endian = "little"))]
+    {
+        staged.clear();
+        staged.reserve(words.len() * 4);
+        for &w in words {
+            staged.extend_from_slice(&w.to_le_bytes());
+        }
+        out.write_all(staged)
+    }
+}
+
 /// Writes the `[rows, cols]` matrix in `bytes` (row-major, of type `stored`)
 /// in `encoding`: for 4 bits, the code words of every chunk of rows as they
 /// come, then the scale words of all chunks, which is the order of
@@ -525,6 +546,8 @@ fn encode_matrix(
     name: &str,
     chunk_elements: usize,
 ) -> Result<()> {
+    use half::slice::HalfFloatSliceExt;
+    const STRIP: usize = 1024;
     let width = stored.width();
     if rows.checked_mul(cols).and_then(|n| n.checked_mul(width)) != Some(bytes.len()) {
         return Err(format!(
@@ -537,44 +560,69 @@ fn encode_matrix(
     let mut values = Vec::new();
     let mut scales: Vec<u32> = Vec::new();
     let mut staged: Vec<u8> = Vec::new();
+    let mut halves = [half::f16::ZERO; STRIP];
     let mut row = 0;
     while row < rows {
         let n = per_chunk.min(rows - row);
         let chunk = &bytes[row * cols * width..(row + n) * cols * width];
         decode(stored, chunk, &mut values, n * cols);
-        staged.clear();
         match encoding {
             Encoding::Q4 { group } => {
                 let words = quantize_rows(&values, n, cols, Q4Group::new(group)?)
                     .map_err(|e| format!("{name}: {e}"))?;
                 let (codes, chunk_scales) = words.split_at(n * cols / 8);
-                staged.extend(codes.iter().flat_map(|w| w.to_le_bytes()));
+                write_u32_le_slice(out, codes, &mut staged)?;
                 scales.extend_from_slice(chunk_scales);
             }
             Encoding::F16 => {
-                for v in &values {
-                    let h = half::f16::from_f32(*v);
-                    if !h.is_finite() {
+                staged.clear();
+                staged.reserve(values.len() * 2);
+                for src in values.chunks(STRIP) {
+                    let h = &mut halves[..src.len()];
+                    h.convert_from_f32_slice(src);
+                    if let Some((idx, _)) = h.iter().enumerate().find(|(_, v)| !v.is_finite()) {
+                        let v = src[idx];
                         return Err(format!(
                             "{name} has the value {v}, which f16 cannot hold; this tensor is stored as f16"
                         )
                         .into());
                     }
-                    staged.extend(h.to_le_bytes());
+                    let start = staged.len();
+                    staged.resize(start + src.len() * 2, 0);
+                    for (dst, &val) in staged[start..]
+                        .as_chunks_mut::<2>()
+                        .0
+                        .iter_mut()
+                        .zip(h.iter())
+                    {
+                        *dst = val.to_le_bytes();
+                    }
+                }
+                out.write_all(&staged)?;
+            }
+            Encoding::F32 => {
+                #[cfg(target_endian = "little")]
+                {
+                    out.write_all(bytemuck::cast_slice(&values))?;
+                }
+                #[cfg(not(target_endian = "little"))]
+                {
+                    staged.clear();
+                    staged.reserve(values.len() * 4);
+                    for &v in &values {
+                        staged.extend_from_slice(&v.to_le_bytes());
+                    }
+                    out.write_all(&staged)?;
                 }
             }
-            Encoding::F32 => staged.extend(values.iter().flat_map(|v| v.to_le_bytes())),
             Encoding::I64 => {
                 return Err(format!("{name}: an i64 tensor is copied, not encoded").into())
             }
         }
-        out.write_all(&staged)?;
         row += n;
     }
     if !scales.is_empty() {
-        staged.clear();
-        staged.extend(scales.iter().flat_map(|w| w.to_le_bytes()));
-        out.write_all(&staged)?;
+        write_u32_le_slice(out, &scales, &mut staged)?;
     }
     Ok(())
 }
