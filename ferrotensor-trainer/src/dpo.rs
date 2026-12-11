@@ -382,29 +382,38 @@ pub fn dpo_loss(
         .ctx
         .clone();
     let mut passes = Vec::with_capacity(policy.len());
-    let mut log_probs: Vec<f64> = Vec::new();
+    let mut row_losses = Vec::with_capacity(policy.len());
     let mut tokens: Vec<usize> = Vec::new();
     for p in policy {
         let rows = scored_rows(&p.logits.data.shape, p.target_ids, p.loss_mask, p.sequences)?;
-        let target_buf = UnifiedTensor::from_bytes(
-            &ctx,
-            bytemuck::cast_slice(&rows.targets),
-            &[rows.targets.len()],
-        );
+        let n = rows.targets.len();
+        let target_buf = UnifiedTensor::from_bytes(&ctx, bytemuck::cast_slice(&rows.targets), &[n]);
         let grad = UnifiedTensor::empty(&ctx, &p.logits.data.shape);
         grad.set_memory_category(MemoryCategory::Loss);
-        let zero = vec![0.0f32; rows.targets.len()];
-        log_probs.extend(log_probs_and_grad(
+        let weight_buf = UnifiedTensor::zeros(&ctx, &[n]);
+        let row_loss = UnifiedTensor::empty(&ctx, &[n]);
+        engine.masked_cross_entropy_weighted(
             &ctx,
             &p.logits.data,
-            &rows,
             &target_buf,
-            &zero,
+            &weight_buf,
             &grad,
-            engine,
-        )?);
+            &row_loss,
+        );
         tokens.extend(&rows.tokens);
         passes.push((rows, target_buf, grad));
+        row_losses.push(row_loss);
+    }
+    let loss_refs: Vec<&UnifiedTensor> = row_losses.iter().collect();
+    let all_losses = pollster::block_on(UnifiedTensor::read_many(&ctx, &loss_refs))
+        .map_err(|e| TrainError(format!("reading the log-probabilities failed: {e:?}")))?;
+    let mut log_probs: Vec<f64> = Vec::new();
+    for ((rows, _, _), losses) in passes.iter().zip(all_losses) {
+        log_probs.extend(
+            losses
+                .chunks(rows.seq_len.max(1))
+                .map(|seq| -seq.iter().map(|&l| l as f64).sum::<f64>()),
+        );
     }
     let sequences = log_probs.len();
     if sequences == 0 || !sequences.is_multiple_of(2) {
@@ -448,17 +457,19 @@ pub fn dpo_loss(
 
     let mut first_seq = 0;
     let mut grads = Vec::with_capacity(passes.len());
-    for (p, (rows, target_buf, grad)) in policy.iter().zip(passes) {
+    for ((p, (rows, target_buf, grad)), row_loss) in policy.iter().zip(passes).zip(row_losses) {
         let weights = row_weights(&rows, &d_log_prob, first_seq);
-        log_probs_and_grad(
+        let weight_buf = UnifiedTensor::new(&ctx, &weights, &[weights.len()]);
+        // Pass 2 only writes `d loss / d logits`; log-probs were read in pass 1,
+        // so skip the redundant GPU-to-CPU readback of `row_loss`.
+        engine.masked_cross_entropy_weighted(
             &ctx,
             &p.logits.data,
-            &rows,
             &target_buf,
-            &weights,
+            &weight_buf,
             &grad,
-            engine,
-        )?;
+            &row_loss,
+        );
         first_seq += rows.tokens.len();
         grads.push(grad);
     }
