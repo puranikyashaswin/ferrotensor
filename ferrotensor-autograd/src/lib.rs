@@ -1219,8 +1219,7 @@ impl AutogradNode for GpuEmbeddingNode {
         // feed which row is built here and the gradient never comes back.
         let (index, slots) =
             ComputeEngine::embedding_scatter_index(&self.ids, self.table.data.shape[0]);
-        let index_bytes: Vec<u8> = index.iter().flat_map(|i| i.to_le_bytes()).collect();
-        let index_buf = UnifiedTensor::from_bytes(ctx, &index_bytes, &[index.len()]);
+        let index_buf = UnifiedTensor::from_u32(ctx, &index, &[index.len()]);
         let table_grad = UnifiedTensor::empty(ctx, &self.table.data.shape);
         engine.embedding_scatter(ctx, grad, &index_buf, slots, &table_grad);
         vec![table_grad]
@@ -1241,8 +1240,7 @@ impl AutogradNode for ScatterRowsNode {
     /// Gradients for each of [`inputs`](AutogradNode::inputs), in order.
     fn backward(&self, grad: &UnifiedTensor, engine: &ComputeEngine) -> Vec<UnifiedTensor> {
         let ctx = &self.input.ctx;
-        let id_bytes: Vec<u8> = self.rows.iter().flat_map(|id| id.to_le_bytes()).collect();
-        let id_buf = UnifiedTensor::from_bytes(ctx, &id_bytes, &[self.rows.len()]);
+        let id_buf = UnifiedTensor::from_u32(ctx, &self.rows, &[self.rows.len()]);
         let input_grad = UnifiedTensor::empty(ctx, &self.input.data.shape);
         engine.embedding_gather(ctx, grad, &id_buf, &input_grad);
         vec![input_grad]
@@ -1996,8 +1994,7 @@ impl Tensor {
             return Self::embedding(table, &host, rows);
         }
         let ctx = &table.ctx;
-        let id_bytes: Vec<u8> = ids.iter().flat_map(|id| id.to_le_bytes()).collect();
-        let id_buf = UnifiedTensor::from_bytes(ctx, &id_bytes, &[ids.len()]);
+        let id_buf = UnifiedTensor::from_u32(ctx, &ids, &[ids.len()]);
         let out_data = UnifiedTensor::empty(ctx, &[rows.len(), seq_len, hidden]);
         engine.embedding_gather(ctx, &table.data, &id_buf, &out_data);
         if !table.requires_grad {
@@ -2025,8 +2022,7 @@ impl Tensor {
         }
         let table = Tensor::reshape(input, &[flat, hidden]);
         let ctx = &table.ctx;
-        let id_bytes: Vec<u8> = rows.iter().flat_map(|id| id.to_le_bytes()).collect();
-        let id_buf = UnifiedTensor::from_bytes(ctx, &id_bytes, &[rows.len()]);
+        let id_buf = UnifiedTensor::from_u32(ctx, rows, &[rows.len()]);
         let out_data = UnifiedTensor::empty(ctx, &[rows.len(), hidden]);
         engine.embedding_gather(ctx, &table.data, &id_buf, &out_data);
         let node = Arc::new(GpuEmbeddingNode {
@@ -2057,8 +2053,7 @@ impl Tensor {
         }
         let ctx = &input.ctx;
         let (index, slots) = ComputeEngine::embedding_scatter_index(rows, total);
-        let index_bytes: Vec<u8> = index.iter().flat_map(|i| i.to_le_bytes()).collect();
-        let index_buf = UnifiedTensor::from_bytes(ctx, &index_bytes, &[index.len()]);
+        let index_buf = UnifiedTensor::from_u32(ctx, &index, &[index.len()]);
         let out_data = UnifiedTensor::empty(ctx, &[total, hidden]);
         engine.embedding_scatter(ctx, &input.data, &index_buf, slots, &out_data);
         let node = Arc::new(ScatterRowsNode {
