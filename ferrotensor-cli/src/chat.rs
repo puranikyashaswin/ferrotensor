@@ -62,14 +62,11 @@ pub async fn run(args: ChatArgs) -> Result<()> {
     }
     let base = load_base(&args.model, KernelTiming::Off).await?;
     let tokenizer = &base.tokenizer;
-    if !["<|im_start|>", "<|im_end|>"]
-        .iter()
-        .all(|token| tokenizer.vocab.contains_key(*token))
-    {
+    let Some(template) = tokenizer.chat_template() else {
         return Err(unmet(
-            "chat supports ChatML models only for now: the tokenizer has no <|im_start|> and <|im_end|> tokens; use generate --raw",
+            "chat found no supported chat template (ChatML, Llama 3, Zephyr or Mistral) in the tokenizer; use generate --raw",
         ));
-    }
+    };
     let mut model = build_with_adapter(&base, args.lora.as_deref())?;
     fuse_for_decode(&base, &mut model)?;
     let mut sampler = args.sampling.sampler()?;
@@ -117,7 +114,7 @@ pub async fn run(args: ChatArgs) -> Result<()> {
             }
             said_dropped = true;
         }
-        let prompt = Prompt::chatml(&base.tokenizer, &base.config, prompt_ids);
+        let prompt = Prompt::for_template(&base.tokenizer, &base.config, template, prompt_ids);
         if args.rerun_conversation || cache.is_none() {
             cache = DecodeCache::new(
                 &base,
@@ -206,7 +203,7 @@ fn drop_oldest_exchanges(
     budget: usize,
 ) -> Result<Option<()>> {
     // Encodings of growing prefixes give the token count of the system turn
-    // and of each exchange; special tokens split ChatML turns, so the counts
+    // and of each exchange; special tokens split turns, so the counts
     // add up.
     let ends = (0..turns.len()).step_by(2).chain([turns.len()]);
     let lens: Vec<usize> = ends

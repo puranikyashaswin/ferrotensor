@@ -2061,7 +2061,10 @@ fn chat_refuses_a_tokenizer_without_chatml_tokens() {
     let run = ferrotensor_with_input(&["chat", "--model", s(model.path())], "");
     let stderr = text(&run.stderr);
     assert_eq!(run.status.code(), Some(2), "stderr: {stderr}");
-    assert!(stderr.contains("ChatML models only"), "stderr: {stderr}");
+    assert!(
+        stderr.contains("no supported chat template"),
+        "stderr: {stderr}"
+    );
     assert!(stderr.contains("generate --raw"), "stderr: {stderr}");
 }
 
@@ -2423,7 +2426,10 @@ fn serve_refuses_a_tokenizer_without_chatml_tokens() {
     let run = ferrotensor(&["serve", "--model", s(model.path()), "--port", "0"]);
     let stderr = text(&run.stderr);
     assert_eq!(run.status.code(), Some(2), "stderr: {stderr}");
-    assert!(stderr.contains("ChatML models only"), "stderr: {stderr}");
+    assert!(
+        stderr.contains("no supported chat template"),
+        "stderr: {stderr}"
+    );
 }
 
 #[test]

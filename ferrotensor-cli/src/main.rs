@@ -1614,7 +1614,7 @@ async fn evaluate(
 }
 
 /// Fewest rows of a pass whose projections can run on the cooperative-matrix
-/// matmul (the backend's minimum). Only an f16 weight takes that kernel.
+/// matmul (the backend's minimum). f16, 4-bit and 8-bit weights take that kernel.
 const COOP_MIN_ROWS: usize = ferrotensor_backend::COOP_MIN_ROWS as usize;
 
 /// Fewest rows of a pass whose attention can run on the cooperative-matrix
@@ -1854,10 +1854,16 @@ async fn generate(args: GenerateArgs) -> Result<()> {
         let ids = base.tokenizer.encode(&args.prompt)?;
         Prompt::raw(&base.tokenizer, &base.config, ids)
     } else {
-        let ids = base
+        let template = base
             .tokenizer
-            .encode_chat(args.system.as_deref(), &args.prompt)?;
-        Prompt::chatml(&base.tokenizer, &base.config, ids)
+            .chat_template()
+            .unwrap_or(ferrotensor_loader::ChatTemplate::ChatMl);
+        let ids = base.tokenizer.encode_conversation_with(
+            template,
+            args.system.as_deref(),
+            &[&args.prompt],
+        )?;
+        Prompt::for_template(&base.tokenizer, &base.config, template, ids)
     };
     let mut max_new = args.sampling.max_new();
     if let Some(limit) = base.config.max_position_embeddings {
@@ -2107,9 +2113,26 @@ impl Prompt {
     /// A prompt in the ChatML template: the reply also ends at `<|im_end|>`,
     /// which closes the assistant turn even when the config names another
     /// EOS.
+    #[cfg(test)]
     fn chatml(tokenizer: &Tokenizer, config: &Lfm2Config, ids: Vec<u32>) -> Self {
+        Self::for_template(
+            tokenizer,
+            config,
+            ferrotensor_loader::ChatTemplate::ChatMl,
+            ids,
+        )
+    }
+
+    fn for_template(
+        tokenizer: &Tokenizer,
+        config: &Lfm2Config,
+        template: ferrotensor_loader::ChatTemplate,
+        ids: Vec<u32>,
+    ) -> Self {
         let mut prompt = Self::raw(tokenizer, config, ids);
-        prompt.stop.extend(tokenizer.vocab.get("<|im_end|>"));
+        prompt
+            .stop
+            .extend(tokenizer.vocab.get(template.stop_token()));
         prompt
     }
 
@@ -3607,8 +3630,14 @@ async fn train_with_flag(
     }
 
     if let Some(prompt) = &args.sample_prompt {
-        let ids = base.tokenizer.encode_chat(None, prompt)?;
-        let sample_prompt = Prompt::chatml(&base.tokenizer, &base.config, ids);
+        let template = base
+            .tokenizer
+            .chat_template()
+            .unwrap_or(ferrotensor_loader::ChatTemplate::ChatMl);
+        let ids = base
+            .tokenizer
+            .encode_conversation_with(template, None, &[prompt])?;
+        let sample_prompt = Prompt::for_template(&base.tokenizer, &base.config, template, ids);
         let mut sampler = Sampler::new(0.0, 0, 1.0, None);
         eprintln!("sample ({prompt:?}):");
         let mut cache = DecodeCache::new(
