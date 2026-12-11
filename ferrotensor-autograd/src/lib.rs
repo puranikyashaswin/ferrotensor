@@ -1909,6 +1909,60 @@ impl Tensor {
         Tensor::with_creator(input.ctx.clone(), out_data, node)
     }
 
+    /// A residual add followed by an RMS normalization, in one kernel:
+    /// returns `(h, normed)` with `h = a + b` and
+    /// `normed = rms_norm(h, weight, eps)`.
+    ///
+    /// The graph is the one [`Tensor::add`] and [`Tensor::rms_norm`] build
+    /// (`h` has an [`AddNode`], `normed` an [`RMSNormNode`] on `h`), and both
+    /// values have the bits those two ops give, so backward is unchanged.
+    /// Only the dispatch count differs: one for the two ops.
+    ///
+    /// `a` and `b` must have one shape and be f32, and `weight` the length of
+    /// the last dimension; when they do not, the two ops run one after the
+    /// other.
+    pub fn add_rms_norm(
+        a: &Tensor,
+        b: &Tensor,
+        weight: &Tensor,
+        eps: f32,
+        engine: &ComputeEngine,
+    ) -> (Tensor, Tensor) {
+        let size = a.data.shape.last().copied().unwrap_or(0);
+        let fits = a.data.shape == b.data.shape
+            && size > 0
+            && weight.data.shape.iter().product::<usize>() == size
+            && [&a.data, &b.data, &weight.data]
+                .iter()
+                .all(|t| t.dtype == DType::FP32);
+        if !fits {
+            let h = Tensor::add(a, b, engine);
+            let normed = Tensor::rms_norm(&h, weight, eps, engine);
+            return (h, normed);
+        }
+        let sum = UnifiedTensor::empty(&a.ctx, &a.data.shape);
+        let out = UnifiedTensor::empty(&a.ctx, &a.data.shape);
+        engine.add_rms_norm(&a.ctx, &a.data, &b.data, &weight.data, &sum, &out, eps);
+        let h = Tensor::with_creator(
+            a.ctx.clone(),
+            sum,
+            Arc::new(AddNode {
+                a: a.without_values(),
+                b: b.without_values(),
+            }),
+        );
+        let normed = Tensor::with_creator(
+            a.ctx.clone(),
+            out,
+            Arc::new(RMSNormNode {
+                input: h.clone(),
+                weight: weight.clone(),
+                eps,
+            }),
+        );
+        (h, normed)
+    }
+
     /// Layer normalization over the last dimension:
     /// `(x - mean) / sqrt(var + eps) * weight + bias`.
     ///

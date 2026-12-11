@@ -1487,6 +1487,86 @@ fn rms_norm_matches_cpu() {
     assert_close("rms_norm_eps", &read(&out), &want, 1e-5, 1e-4);
 }
 
+/// `add_rms_norm` against an f64 reference and against `add` followed by
+/// `rms_norm_eps`: odd and wide row lengths, one row, seven rows, 256 rows,
+/// two values of eps. The sum is the f32 sum, and both outputs have the same
+/// bits as the two separate kernels.
+#[test]
+#[ignore = "needs a GPU; run with --ignored --test-threads=1"]
+fn add_rms_norm_matches_f64_and_the_two_kernels() {
+    let (_lock, g) = gpu();
+    let cases = [
+        (1, 1, 1e-5),
+        (1, 37, 1e-5),
+        (7, 63, 1e-5),
+        (7, 255, 1e-2),
+        (256, 257, 1e-5),
+        (256, 576, 1e-5),
+        (3, 1000, 1e-5),
+        (2, 4100, 1e-2),
+    ];
+    for (n, &(rows, len, eps)) in cases.iter().enumerate() {
+        let a = rand_vec(rows * len, 100 + n as u64);
+        let b = rand_vec(rows * len, 200 + n as u64);
+        let w = rand_vec(len, 300 + n as u64);
+        let (au, bu, wu) = (
+            upload(&a, &[rows, len]),
+            upload(&b, &[rows, len]),
+            upload(&w, &[len]),
+        );
+        let sum = zeros(&[rows, len]);
+        let out = zeros(&[rows, len]);
+        g.engine
+            .add_rms_norm(&g.ctx, &au, &bu, &wu, &sum, &out, eps);
+        let (got_sum, got_out) = (read(&sum), read(&out));
+
+        let want_sum: Vec<f32> = a.iter().zip(&b).map(|(x, y)| x + y).collect();
+        assert_eq!(got_sum, want_sum, "sum {rows}x{len}");
+        let mut want = Vec::new();
+        for row in want_sum.chunks(len) {
+            let ss: f64 = row.iter().map(|v| f64::from(*v) * f64::from(*v)).sum();
+            let inv = 1.0 / (ss / len as f64 + f64::from(eps)).sqrt();
+            want.extend(
+                row.iter()
+                    .zip(&w)
+                    .map(|(v, wi)| (f64::from(*v) * inv * f64::from(*wi)) as f32),
+            );
+        }
+        assert_close(
+            &format!("add_rms_norm {rows}x{len}"),
+            &got_out,
+            &want,
+            1e-5,
+            1e-4,
+        );
+
+        let h = zeros(&[rows, len]);
+        let normed = zeros(&[rows, len]);
+        g.engine.add(&g.ctx, &au, &bu, &h);
+        g.engine.rms_norm_eps(&g.ctx, &h, &wu, &normed, eps);
+        assert_eq!(got_sum, read(&h), "bits of the sum {rows}x{len}");
+        assert_eq!(got_out, read(&normed), "bits of the norm {rows}x{len}");
+    }
+    // Worked by hand: a = [1, 2], b = [2, 2], sum [3, 4], eps 0, weight [1, 2].
+    // inv = 1 / sqrt(12.5), so the output is [3, 8] * 0.2828427.
+    let (au, bu, wu) = (
+        upload(&[1.0, 2.0], &[1, 2]),
+        upload(&[2.0, 2.0], &[1, 2]),
+        upload(&[1.0, 2.0], &[2]),
+    );
+    let (sum, out) = (zeros(&[1, 2]), zeros(&[1, 2]));
+    g.engine
+        .add_rms_norm(&g.ctx, &au, &bu, &wu, &sum, &out, 0.0);
+    assert_eq!(read(&sum), vec![3.0, 4.0]);
+    assert_close(
+        "worked row",
+        &read(&out),
+        &[0.848_528, 2.262_742],
+        1e-5,
+        1e-5,
+    );
+}
+
 /// Gradients of RMSNorm over rows of `len`: `(grad_x, grad_w)`.
 fn cpu_rms_norm_backward(
     x: &[f32],
