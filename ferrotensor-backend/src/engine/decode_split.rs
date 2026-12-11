@@ -3,9 +3,7 @@
 //! workgroups, then combined by a second pass (see
 //! flash_attention_decode_split.wgsl).
 
-use super::{
-    dummy_storage, immediate_params, uniform, Arg, AttentionOptions, ComputeEngine, Kernel,
-};
+use super::{immediate_params, uniform, Arg, AttentionOptions, ComputeEngine, Kernel};
 use crate::{DType, UnifiedTensor, WgpuContext};
 
 /// Most keys one workgroup takes, fixed by the shader's score storage.
@@ -275,7 +273,7 @@ impl ComputeEngine {
         let groups = (plan.chunks, shape.kv_heads, shape.batch);
         if plan.chunks == 1 {
             // The kernel writes the output itself; the partial buffers are unused.
-            let (opart, ml) = (dummy_storage(ctx), dummy_storage(ctx));
+            let (opart, ml) = (self.stub_rw_a(ctx), self.stub_rw_b(ctx));
             self.run(
                 ctx,
                 &kernels.split,
@@ -285,8 +283,8 @@ impl ComputeEngine {
                     (2, v.buffer()),
                     (3, out.buffer()),
                     (4, &params),
-                    (5, &opart),
-                    (6, &ml),
+                    (5, opart),
+                    (6, ml),
                 ],
                 groups,
             );
