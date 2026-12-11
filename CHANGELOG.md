@@ -7,6 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+- `ferrotensor-cli`: parallelize `pretrain` plain-text and chat-row tokenization across CPU cores with `std::thread::scope` and pack `tokens.bin` writes in 4 KB chunks.
+
 ## [0.7.5] - 2026-12-11
 
 ### Fixed
