@@ -121,22 +121,35 @@ var<workgroup> fa_v_tile: array<vec4<f32>, 256>;
 // Each thread's partial query . key products: [FA_TILE_K][FA_THREADS].
 var<workgroup> fa_part: array<f32, 1024>;
 
-// Element `c` of a head_dim-long row starting at `base`, or 0 past the end.
-fn fa_ld(buf_sel: u32, base: u32, c: u32, d_len: u32) -> f32 {
-    if (c >= d_len) { return 0.0; }
-    if (buf_sel == 0u) { return flash_v2_q[base + c]; }
-    if (buf_sel == 1u) { return flash_v2_k[base + c]; }
-    return flash_v2_v[base + c];
-}
-
+// vec4 c4 of a head_dim-long row starting at `base` (zero past the end),
+// fast-pathed when all four lanes lie inside head_dim.
 fn fa_ld4(buf_sel: u32, base: u32, c4: u32, d_len: u32) -> vec4<f32> {
     let c = c4 * 4u;
-    return vec4<f32>(
-        fa_ld(buf_sel, base, c, d_len),
-        fa_ld(buf_sel, base, c + 1u, d_len),
-        fa_ld(buf_sel, base, c + 2u, d_len),
-        fa_ld(buf_sel, base, c + 3u, d_len),
-    );
+    let at = base + c;
+    if (c + 3u < d_len) {
+        if (buf_sel == 0u) {
+            return vec4<f32>(flash_v2_q[at], flash_v2_q[at + 1u], flash_v2_q[at + 2u], flash_v2_q[at + 3u]);
+        }
+        if (buf_sel == 1u) {
+            return vec4<f32>(flash_v2_k[at], flash_v2_k[at + 1u], flash_v2_k[at + 2u], flash_v2_k[at + 3u]);
+        }
+        return vec4<f32>(flash_v2_v[at], flash_v2_v[at + 1u], flash_v2_v[at + 2u], flash_v2_v[at + 3u]);
+    }
+    var r = vec4<f32>(0.0);
+    if (buf_sel == 0u) {
+        if (c < d_len) { r.x = flash_v2_q[at]; }
+        if (c + 1u < d_len) { r.y = flash_v2_q[at + 1u]; }
+        if (c + 2u < d_len) { r.z = flash_v2_q[at + 2u]; }
+    } else if (buf_sel == 1u) {
+        if (c < d_len) { r.x = flash_v2_k[at]; }
+        if (c + 1u < d_len) { r.y = flash_v2_k[at + 1u]; }
+        if (c + 2u < d_len) { r.z = flash_v2_k[at + 2u]; }
+    } else {
+        if (c < d_len) { r.x = flash_v2_v[at]; }
+        if (c + 1u < d_len) { r.y = flash_v2_v[at + 1u]; }
+        if (c + 2u < d_len) { r.z = flash_v2_v[at + 2u]; }
+    }
+    return r;
 }
 
 @compute @workgroup_size(128, 1, 1)
@@ -208,9 +221,10 @@ fn flash_attention_v2_metal(
         workgroupBarrier();
 
         // Only the threads of the same row read a thread's partials, so a
-        // row past seq_q skips them.
+        // row past seq_q or a masked key skips them.
         if (valid) {
             for (var j = 0u; j < FA_TILE_K; j++) {
+                if (!fa_visible(p, q_idx, k_start + j)) { continue; }
                 var dot4 = vec4<f32>(0.0);
                 for (var i = 0u; i < n_sl; i++) {
                     dot4 = fma(q_reg[i], fa_k_tile[j * (FA_MAX_D / 4u) + lane + i * FA_TPR], dot4);

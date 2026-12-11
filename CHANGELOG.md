@@ -7,6 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+- `ferrotensor-backend`: avoid loading `V` during the LSE sweep of `flash_bwd_dq`, skip masked `(q, k)` dot products in FlashAttention v2 forward and backward tiles, and fast-path full-`vec4` loads in `flash_attention_v2.wgsl` and `flash_attention_v2_backward.wgsl`.
+
 ## [0.7.5] - 2026-12-11
 
 ### Fixed
