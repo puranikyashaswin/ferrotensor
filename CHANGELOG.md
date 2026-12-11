@@ -7,6 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+- `WeightsContext::read_f32_tensor` widens an F16 or BF16 (or reads an F32) tensor of more than 262,144 values on every core, in one run of values per core, where it widened one value at a time on one core. The values are the same. On a 16-core x86 machine the bf16 linear weights of SmolLM2-1.7B take about 0.5 s to widen where they took about 2.5 s.
+
 ## [0.7.5] - 2026-12-11
 
 ### Fixed
