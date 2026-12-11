@@ -1143,22 +1143,12 @@ impl AutogradNode for SelectTokenNode {
         vec![self.input.clone()]
     }
     /// Gradients for each of [`inputs`](AutogradNode::inputs), in order.
-    #[expect(
-        clippy::expect_used,
-        reason = "a readback fails only on device loss, and the caller has no error path"
-    )]
-    fn backward(&self, grad: &UnifiedTensor, _engine: &ComputeEngine) -> Vec<UnifiedTensor> {
-        let mut full_grad = vec![0.0f32; self.input.data.shape.iter().product()];
-        let token_grad = pollster::block_on(grad.to_vec(&self.input.ctx))
-            .expect("GPU device lost during readback");
-        let start = self.token_index * self.vocab_size;
-        let end = start + self.vocab_size;
-        full_grad[start..end].copy_from_slice(&token_grad);
-        vec![UnifiedTensor::new(
-            &self.input.ctx,
-            &full_grad,
-            &self.input.data.shape,
-        )]
+    fn backward(&self, grad: &UnifiedTensor, engine: &ComputeEngine) -> Vec<UnifiedTensor> {
+        let ctx = &self.input.ctx;
+        let full_grad = UnifiedTensor::zeros_on_gpu(ctx, &self.input.data.shape);
+        let byte_offset = self.token_index * self.vocab_size * std::mem::size_of::<f32>();
+        engine.copy_tensor(ctx, grad, &full_grad, byte_offset);
+        vec![full_grad]
     }
 }
 
@@ -2068,10 +2058,10 @@ impl Tensor {
         Some(Tensor::with_creator(ctx.clone(), out_data, node))
     }
 
-    /// Row `token_index` of `[seq, vocab]` logits.
+    /// Row `token_index` of `[seq, vocab]` logits, copied directly on the GPU.
     #[expect(
         clippy::expect_used,
-        reason = "shape precondition: input has at least one dimension; the readback fails only on device loss, and this API has no error path"
+        reason = "shape precondition: input has at least one dimension"
     )]
     pub fn select_token(input: &Tensor, token_index: usize) -> Tensor {
         let vocab_size = *input
@@ -2079,17 +2069,29 @@ impl Tensor {
             .shape
             .last()
             .expect("select_token requires a non-empty tensor");
-        let full = pollster::block_on(input.data.to_vec(&input.ctx))
-            .expect("GPU device lost during readback");
+        let total: usize = input.data.shape.iter().product();
         let start = token_index * vocab_size;
-        let end = start + vocab_size;
-        let out_data = UnifiedTensor::new(&input.ctx, &full[start..end], &[vocab_size]);
+        assert!(
+            start + vocab_size <= total,
+            "select_token: token_index {token_index} out of range for shape {:?}",
+            input.data.shape
+        );
+        let ctx = &input.ctx;
+        let out_data = UnifiedTensor::empty(ctx, &[vocab_size]);
+        let f32_bytes = std::mem::size_of::<f32>() as u64;
+        ctx.copy_buffer_range(
+            input.data.buffer(),
+            start as u64 * f32_bytes,
+            out_data.buffer(),
+            0,
+            vocab_size as u64 * f32_bytes,
+        );
         let node = Arc::new(SelectTokenNode {
             input: input.clone(),
             token_index,
             vocab_size,
         });
-        Tensor::with_creator(input.ctx.clone(), out_data, node)
+        Tensor::with_creator(ctx.clone(), out_data, node)
     }
 
     /// Cross-entropy loss for language model training
@@ -2815,57 +2817,72 @@ impl Optimizer for AdamW {
             .map(|(name, tensor)| (Arc::as_ptr(&tensor.data) as usize, name.clone()))
             .collect();
 
-        let mut m_host: Vec<(usize, Vec<usize>, Vec<f32>)> = self
-            .m_states
-            .iter()
-            .map(|(ptr, s)| {
-                (
-                    *ptr,
-                    s.shape.clone(),
-                    pollster::block_on(s.to_vec(ctx)).expect("GPU device lost during readback"),
-                )
-            })
-            .collect();
-        let mut v_host: Vec<(usize, Vec<usize>, Vec<f32>)> = self
-            .v_states
-            .iter()
-            .map(|(ptr, s)| {
-                (
-                    *ptr,
-                    s.shape.clone(),
-                    pollster::block_on(s.to_vec(ctx)).expect("GPU device lost during readback"),
-                )
-            })
-            .collect();
-        if let Some(flat) = &self.flat {
-            let m_all =
-                pollster::block_on(flat.m.to_vec(ctx)).expect("GPU device lost during readback");
-            let v_all =
-                pollster::block_on(flat.v.to_vec(ctx)).expect("GPU device lost during readback");
-            for (i, ptr) in flat.ptrs.iter().enumerate() {
-                let start = flat.layout.offset(i);
-                let end = start + flat.layout.sizes().get(i).copied().unwrap_or(0);
-                if let (Some(shape), Some(m), Some(v)) = (
-                    flat.shapes.get(i),
-                    m_all.get(start..end),
-                    v_all.get(start..end),
-                ) {
-                    m_host.push((*ptr, shape.clone(), m.to_vec()));
-                    v_host.push((*ptr, shape.clone(), v.to_vec()));
-                }
+        // Batch every named moment buffer (and the flat buffers, if any) into
+        // one GPU-to-CPU sync.
+        let mut m_meta: Vec<(&str, Vec<usize>)> = Vec::new();
+        let mut v_meta: Vec<(&str, Vec<usize>)> = Vec::new();
+        let mut to_read: Vec<&UnifiedTensor> = Vec::new();
+        for (ptr, s) in &self.m_states {
+            if let Some(name) = names_by_ptr.get(ptr) {
+                m_meta.push((name.as_str(), s.shape.clone()));
+                to_read.push(s);
             }
         }
+        for (ptr, s) in &self.v_states {
+            if let Some(name) = names_by_ptr.get(ptr) {
+                v_meta.push((name.as_str(), s.shape.clone()));
+                to_read.push(s);
+            }
+        }
+        if let Some(flat) = &self.flat {
+            to_read.push(&flat.m);
+            to_read.push(&flat.v);
+        }
+        let mut read = pollster::block_on(UnifiedTensor::read_many(ctx, &to_read))
+            .expect("GPU device lost during readback")
+            .into_iter();
 
         let mut m_states = HashMap::new();
         let mut v_states = HashMap::new();
-        for (ptr, shape, data) in m_host {
-            if let Some(name) = names_by_ptr.get(&ptr) {
-                m_states.insert(name.clone(), OptimizerTensorState { shape, data });
+        for (name, shape) in m_meta {
+            if let Some(data) = read.next() {
+                m_states.insert(name.to_owned(), OptimizerTensorState { shape, data });
             }
         }
-        for (ptr, shape, data) in v_host {
-            if let Some(name) = names_by_ptr.get(&ptr) {
-                v_states.insert(name.clone(), OptimizerTensorState { shape, data });
+        for (name, shape) in v_meta {
+            if let Some(data) = read.next() {
+                v_states.insert(name.to_owned(), OptimizerTensorState { shape, data });
+            }
+        }
+        if let Some(flat) = &self.flat {
+            if let (Some(m_all), Some(v_all)) = (read.next(), read.next()) {
+                for (i, ptr) in flat.ptrs.iter().enumerate() {
+                    let Some(name) = names_by_ptr.get(ptr) else {
+                        continue;
+                    };
+                    let start = flat.layout.offset(i);
+                    let end = start + flat.layout.sizes().get(i).copied().unwrap_or(0);
+                    if let (Some(shape), Some(m), Some(v)) = (
+                        flat.shapes.get(i),
+                        m_all.get(start..end),
+                        v_all.get(start..end),
+                    ) {
+                        m_states.insert(
+                            name.clone(),
+                            OptimizerTensorState {
+                                shape: shape.clone(),
+                                data: m.to_vec(),
+                            },
+                        );
+                        v_states.insert(
+                            name.clone(),
+                            OptimizerTensorState {
+                                shape: shape.clone(),
+                                data: v.to_vec(),
+                            },
+                        );
+                    }
+                }
             }
         }
 

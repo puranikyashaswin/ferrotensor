@@ -502,6 +502,24 @@ impl WgpuContext {
         self.count_op(&mut pending);
     }
 
+    /// Enqueues a GPU-side copy of `size` bytes from `src` at `src_offset`
+    /// into `dst` at `dst_offset` (all 4-byte aligned), without a host sync.
+    pub fn copy_buffer_range(
+        &self,
+        src: &wgpu::Buffer,
+        src_offset: u64,
+        dst: &wgpu::Buffer,
+        dst_offset: u64,
+        size: u64,
+    ) {
+        if size == 0 {
+            return;
+        }
+        self.record(|encoder| {
+            encoder.copy_buffer_to_buffer(src, src_offset, dst, dst_offset, size);
+        });
+    }
+
     /// Records a kernel dispatch into the open compute pass; it runs after
     /// everything recorded before it. Submits once enough ops are pending.
     #[expect(

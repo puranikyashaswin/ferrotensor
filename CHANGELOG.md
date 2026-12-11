@@ -7,6 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+- `ferrotensor-backend` / `ferrotensor-autograd`: copy `Tensor::select_token` and `SelectTokenNode::backward` directly on the GPU without host roundtrips (via `WgpuContext::copy_buffer_range`), and batch all `AdamW::save_state` and `Muon::save_state` GPU readbacks into a single `UnifiedTensor::read_many` sync.
+
 ## [0.7.5] - 2026-12-11
 
 ### Fixed
