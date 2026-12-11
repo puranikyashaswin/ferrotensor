@@ -1269,4 +1269,35 @@ mod tests {
         }
         assert_eq!(got_z, want_z);
     }
+
+    #[test]
+    fn parallel_times_handles_non_multiple_of_four_dimensions() {
+        // Odd dimensions exercise the 4-way dot tail loop and uneven row/col splits.
+        let (rows, cols, k) = (131, 99, 13);
+        let mut rng = Rng(77);
+        let m: Vec<f64> = (0..rows * cols).map(|_| rng.normal()).collect();
+        let x: Vec<f64> = (0..k * cols).map(|_| rng.normal()).collect();
+        let q: Vec<f64> = (0..k * rows).map(|_| rng.normal()).collect();
+
+        let got_y = super::times(&m, rows, cols, &x);
+        let mut want_y = vec![0.0; k * rows];
+        for (i, row) in m.chunks_exact(cols).enumerate() {
+            for (j, xj) in x.chunks_exact(cols).enumerate() {
+                want_y[j * rows + i] = super::dot(row, xj);
+            }
+        }
+        assert_eq!(got_y, want_y);
+
+        let got_z = super::times_transposed(&m, rows, cols, &q);
+        let mut want_z = vec![0.0; k * cols];
+        for (i, row) in m.chunks_exact(cols).enumerate() {
+            for (j, zj) in want_z.chunks_exact_mut(cols).enumerate() {
+                let c = q[j * rows + i];
+                for (zv, mv) in zj.iter_mut().zip(row) {
+                    *zv += c * mv;
+                }
+            }
+        }
+        assert_eq!(got_z, want_z);
+    }
 }
