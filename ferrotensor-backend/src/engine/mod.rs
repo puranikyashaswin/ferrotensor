@@ -834,13 +834,30 @@ impl ComputeEngine {
         dst: &UnifiedTensor,
         dst_offset: usize,
     ) {
+        self.copy_tensor_slice(ctx, src, 0, dst, dst_offset, src.size_in_bytes() as usize);
+    }
+
+    /// Copies `bytes` from `src` starting at byte offset `src_offset` into
+    /// `dst` starting at byte offset `dst_offset`.
+    pub fn copy_tensor_slice(
+        &self,
+        ctx: &WgpuContext,
+        src: &UnifiedTensor,
+        src_offset: usize,
+        dst: &UnifiedTensor,
+        dst_offset: usize,
+        bytes: usize,
+    ) {
+        if bytes == 0 {
+            return;
+        }
         ctx.record(|encoder| {
             encoder.copy_buffer_to_buffer(
                 src.buffer(),
-                0,
+                src_offset as u64,
                 dst.buffer(),
                 dst_offset as u64,
-                src.size_in_bytes(),
+                bytes as u64,
             );
         });
     }

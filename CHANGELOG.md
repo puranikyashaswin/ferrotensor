@@ -7,6 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+- `ferrotensor-trainer`, `ferrotensor-backend`: slice contiguous chunks in `chunked_head_cross_entropy` and `chunked_head_loss` with `ComputeEngine::copy_tensor_slice` (`copy_buffer_to_buffer`) without allocating or uploading index buffers or launching `embedding_gather`.
+
 ## [0.7.5] - 2026-12-11
 
 ### Fixed
