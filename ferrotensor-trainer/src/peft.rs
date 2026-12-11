@@ -269,18 +269,26 @@ fn write_peft(
     for (slot, (shape, values)) in &slots {
         let (rows, cols) = (shape[0], shape[1]);
         let t = transpose(values, rows, cols);
-        let bytes: Vec<u8> = t.iter().flat_map(|v| v.to_le_bytes()).collect();
-        data.push((slot.peft_name(), vec![cols, rows], bytes));
+        data.push((slot.peft_name(), vec![cols, rows], t));
     }
-    let mut views = HashMap::new();
-    for (name, shape, bytes) in &data {
+    let raw_bytes: Vec<_> = data
+        .iter()
+        .map(|(name, shape, values)| {
+            (
+                name.as_str(),
+                shape.as_slice(),
+                crate::checkpoint::f32_as_le_bytes(values),
+            )
+        })
+        .collect();
+    let mut views = HashMap::with_capacity(raw_bytes.len());
+    for (name, shape, bytes) in &raw_bytes {
         views.insert(
-            name.clone(),
-            safetensors::tensor::TensorView::new(safetensors::Dtype::F32, shape.clone(), bytes)?,
+            *name,
+            safetensors::tensor::TensorView::new(safetensors::Dtype::F32, shape.to_vec(), bytes)?,
         );
     }
     let metadata = HashMap::from([("format".to_string(), "pt".to_string())]);
-    let weights = safetensors::tensor::serialize(views, &Some(metadata))?;
 
     let targets: BTreeSet<&str> = slots
         .keys()
@@ -310,18 +318,15 @@ fn write_peft(
     });
 
     std::fs::create_dir_all(dir).map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
-    for (file, bytes) in [
-        (PEFT_WEIGHTS_FILE, weights),
-        (
-            PEFT_CONFIG_FILE,
-            serde_json::to_string_pretty(&config)?.into_bytes(),
-        ),
-    ] {
-        let path = dir.join(file);
-        let tmp = path.with_extension("tmp");
-        std::fs::write(&tmp, bytes)?;
-        std::fs::rename(&tmp, &path)?;
-    }
+    let weights_path = dir.join(PEFT_WEIGHTS_FILE);
+    let weights_tmp = weights_path.with_extension("tmp");
+    safetensors::tensor::serialize_to_file(views, &Some(metadata), &weights_tmp)?;
+    std::fs::rename(&weights_tmp, &weights_path)?;
+
+    let config_path = dir.join(PEFT_CONFIG_FILE);
+    let config_tmp = config_path.with_extension("tmp");
+    std::fs::write(&config_tmp, serde_json::to_string_pretty(&config)?)?;
+    std::fs::rename(&config_tmp, &config_path)?;
     Ok(PeftExport {
         rank,
         alpha,
