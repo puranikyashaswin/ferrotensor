@@ -163,23 +163,57 @@ fn tokenize(
     max_len: usize,
     path: &Path,
 ) -> Result<(Vec<Vec<u32>>, usize)> {
+    type TokenChunk = (Vec<Vec<u32>>, usize);
+    let tokenizer = &base.tokenizer;
+    let encode_chunk =
+        |offset: usize, chunk: &[ClassifyRecord]| -> std::result::Result<TokenChunk, String> {
+            let mut rows = Vec::with_capacity(chunk.len());
+            let mut cut = 0;
+            for (i, record) in chunk.iter().enumerate() {
+                let row = offset + i;
+                let mut ids = tokenizer.encode_continuation(&record.text)?;
+                if ids.is_empty() {
+                    return Err(format!(
+                        "{}: row {row} (id {}) has no tokens",
+                        path.display(),
+                        record.id
+                    ));
+                }
+                if ids.len() > max_len {
+                    ids.truncate(max_len);
+                    cut += 1;
+                }
+                rows.push(ids);
+            }
+            Ok((rows, cut))
+        };
+    let workers = std::thread::available_parallelism()
+        .map_or(1, usize::from)
+        .min(records.len() / 64);
+    if workers <= 1 {
+        return Ok(encode_chunk(0, records)?);
+    }
+    let chunk_size = records.len().div_ceil(workers);
+    let results: Vec<std::result::Result<TokenChunk, String>> = std::thread::scope(|scope| {
+        let mut handles = Vec::with_capacity(workers);
+        for (idx, chunk) in records.chunks(chunk_size).enumerate() {
+            let offset = idx * chunk_size;
+            handles.push(scope.spawn(move || encode_chunk(offset, chunk)));
+        }
+        handles
+            .into_iter()
+            .map(|h| match h.join() {
+                Ok(res) => res,
+                Err(panic) => std::panic::resume_unwind(panic),
+            })
+            .collect()
+    });
     let mut rows = Vec::with_capacity(records.len());
     let mut cut = 0;
-    for (row, record) in records.iter().enumerate() {
-        let mut ids = base.tokenizer.encode_continuation(&record.text)?;
-        if ids.is_empty() {
-            return Err(format!(
-                "{}: row {row} (id {}) has no tokens",
-                path.display(),
-                record.id
-            )
-            .into());
-        }
-        if ids.len() > max_len {
-            ids.truncate(max_len);
-            cut += 1;
-        }
-        rows.push(ids);
+    for res in results {
+        let (part_rows, part_cut) = res?;
+        rows.extend(part_rows);
+        cut += part_cut;
     }
     Ok((rows, cut))
 }

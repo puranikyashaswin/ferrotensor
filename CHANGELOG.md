@@ -7,6 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+- `ferrotensor-cli` / `ferrotensor-trainer`: parallelize classification tokenization across CPU cores, move strings out of parsed JSONL objects without cloning in `parse_classify_jsonl`, deduplicate unique labels without cloning every row in `label_names`, and use a hash map lookup in `label_ids`.
+
 ## [0.7.5] - 2026-12-11
 
 ### Fixed
