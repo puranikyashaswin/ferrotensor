@@ -15,11 +15,44 @@ use ferrotensor_autograd::{
 use ferrotensor_backend::{DType, WgpuContext};
 use ferrotensor_graph::lfm::legacy_llama_name;
 use ferrotensor_loader::{LoaderError, WeightsContext};
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use crate::scaler::GradScalerCheckpoint;
+
+/// Little-endian byte view of `values`, borrowing without copying on
+/// little-endian hosts.
+pub(crate) fn f32_as_le_bytes(values: &[f32]) -> Cow<'_, [u8]> {
+    #[cfg(target_endian = "little")]
+    {
+        Cow::Borrowed(bytemuck::cast_slice(values))
+    }
+    #[cfg(not(target_endian = "little"))]
+    {
+        let mut bytes = Vec::with_capacity(values.len() * 4);
+        for &v in values {
+            bytes.extend_from_slice(&v.to_le_bytes());
+        }
+        Cow::Owned(bytes)
+    }
+}
+
+/// Decodes little-endian F32 bytes into `Vec<f32>`, using a direct slice copy
+/// on aligned little-endian inputs.
+fn le_bytes_to_f32(bytes: &[u8]) -> Vec<f32> {
+    #[cfg(target_endian = "little")]
+    if let Ok(slice) = bytemuck::try_cast_slice::<u8, f32>(bytes) {
+        return slice.to_vec();
+    }
+    bytes
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|c| f32::from_le_bytes(*c))
+        .collect()
+}
 
 /// Overwrite each tensor in `tensors` with the weight of the same name in
 /// `weights_ctx`; names that are missing are logged and skipped.
@@ -248,15 +281,18 @@ pub async fn save_lora_checkpoint_kept<P: AsRef<Path>>(
             .into());
         }
         let values = tensor.data.to_vec(ctx).await?;
-        let bytes: Vec<u8> = values.iter().flat_map(|v| v.to_le_bytes()).collect();
-        data_to_save.push((name.clone(), tensor.data.shape.clone(), bytes));
+        data_to_save.push((name.clone(), tensor.data.shape.clone(), values));
     }
 
-    let mut tensor_map = HashMap::new();
-    for (name, shape, bytes) in &data_to_save {
+    let raw_bytes: Vec<_> = data_to_save
+        .iter()
+        .map(|(name, shape, values)| (name.as_str(), shape.as_slice(), f32_as_le_bytes(values)))
+        .collect();
+    let mut tensor_map = HashMap::with_capacity(raw_bytes.len());
+    for (name, shape, bytes) in &raw_bytes {
         tensor_map.insert(
-            name.clone(),
-            safetensors::tensor::TensorView::new(safetensors::Dtype::F32, shape.clone(), bytes)?,
+            (*name).to_string(),
+            safetensors::tensor::TensorView::new(safetensors::Dtype::F32, shape.to_vec(), bytes)?,
         );
     }
 
@@ -266,10 +302,9 @@ pub async fn save_lora_checkpoint_kept<P: AsRef<Path>>(
         map.insert(KEPT_STEP_KEY.to_string(), kept.step.to_string());
         map.insert(KEPT_LOSS_KEY.to_string(), kept.eval_loss.to_string());
     }
-    let data = safetensors::tensor::serialize(tensor_map, &map)?;
     let path = path.as_ref();
     let tmp = path.with_extension("safetensors.tmp");
-    std::fs::write(&tmp, data)?;
+    safetensors::tensor::serialize_to_file(tensor_map, &map, &tmp)?;
     std::fs::rename(&tmp, path)?;
     Ok(())
 }
@@ -365,24 +400,17 @@ pub fn load_lora_checkpoint<P: AsRef<Path>>(
     for (name, view) in tensors.tensors() {
         let bytes = view.data();
         let values: Vec<f32> = match view.dtype() {
-            safetensors::Dtype::F32 => bytes
-                .as_chunks::<4>()
-                .0
-                .iter()
-                .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
-                .collect(),
-            safetensors::Dtype::F16 => bytes
-                .as_chunks::<2>()
-                .0
-                .iter()
-                .map(|c| half::f16::from_le_bytes([c[0], c[1]]).to_f32())
-                .collect(),
-            safetensors::Dtype::BF16 => bytes
-                .as_chunks::<2>()
-                .0
-                .iter()
-                .map(|c| half::bf16::from_le_bytes([c[0], c[1]]).to_f32())
-                .collect(),
+            safetensors::Dtype::F32 => le_bytes_to_f32(bytes),
+            safetensors::Dtype::F16 => {
+                let mut out = vec![0.0f32; bytes.len() / 2];
+                crate::merge::Float::F16.decode(bytes, &mut out);
+                out
+            }
+            safetensors::Dtype::BF16 => {
+                let mut out = vec![0.0f32; bytes.len() / 2];
+                crate::merge::Float::Bf16.decode(bytes, &mut out);
+                out
+            }
             other => return Err(format!("tensor {name} has unsupported dtype {other:?}").into()),
         };
         result.insert(name.to_string(), (view.shape().to_vec(), values));
@@ -458,7 +486,7 @@ pub fn apply_checkpoint(
     }
     for (name, key) in &sources {
         let (_, values) = &checkpoint.tensors[key];
-        let bytes: Vec<u8> = values.iter().flat_map(|v| v.to_le_bytes()).collect();
+        let bytes = f32_as_le_bytes(values);
         tensors[*name].data.write_data(ctx, &bytes);
     }
     Ok(tensors.len())
@@ -821,15 +849,18 @@ fn write_moments(
     let mut entries = Vec::with_capacity(tensor_count(state));
     for (prefix, states) in groups(state) {
         for (name, t) in states {
-            let bytes: Vec<u8> = t.data.iter().flat_map(|v| v.to_le_bytes()).collect();
-            entries.push((format!("{prefix}{name}"), t.shape.clone(), bytes));
+            entries.push((
+                format!("{prefix}{name}"),
+                t.shape.as_slice(),
+                f32_as_le_bytes(&t.data),
+            ));
         }
     }
-    let mut views = HashMap::new();
+    let mut views = HashMap::with_capacity(entries.len());
     for (name, shape, bytes) in &entries {
         views.insert(
-            name.clone(),
-            safetensors::tensor::TensorView::new(safetensors::Dtype::F32, shape.clone(), bytes)?,
+            name.as_str(),
+            safetensors::tensor::TensorView::new(safetensors::Dtype::F32, shape.to_vec(), bytes)?,
         );
     }
     let metadata = HashMap::from([
@@ -837,9 +868,8 @@ fn write_moments(
         ("step".to_string(), step.to_string()),
         ("t".to_string(), adam_steps(state).to_string()),
     ]);
-    let data = safetensors::tensor::serialize(views, &Some(metadata))?;
     let tmp = path.with_extension("safetensors.tmp");
-    std::fs::write(&tmp, data)?;
+    safetensors::tensor::serialize_to_file(views, &Some(metadata), &tmp)?;
     std::fs::rename(&tmp, path)?;
     Ok(())
 }
@@ -887,13 +917,7 @@ fn read_moments(
                 )
                 .into());
             }
-            t.data = view
-                .data()
-                .as_chunks::<4>()
-                .0
-                .iter()
-                .map(|b| f32::from_le_bytes(*b))
-                .collect();
+            t.data = le_bytes_to_f32(view.data());
         }
     }
     Ok(())
