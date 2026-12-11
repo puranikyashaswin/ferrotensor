@@ -19,6 +19,8 @@ pub mod fused_decode;
 /// LFM2 (Liquid foundation model) blocks.
 pub mod lfm;
 pub mod model_builder;
+/// Qwen4 layers: Gated DeltaNet, hyper-connections and the n-gram embedding.
+pub mod qwen4;
 /// Host-side RoPE frequency tables.
 pub mod rope;
 

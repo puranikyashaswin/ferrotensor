@@ -175,6 +175,64 @@ jobs:
           name: hardware-report-lavapipe
           path: reports/
 
+  gpu-qwen4:
+    name: Qwen4 parity tests (software Vulkan)
+    # The Qwen4 tests that compare against transformers need a tiny random
+    # checkpoint and its pack, which are made here (scripts/gen_qwen4_fixture.py
+    # and `ferrotensor pack`) and named by the FERROTENSOR_QWEN4_TINY_*
+    # variables; without them those tests skip. The two tests that run 2,090 to
+    # 2,100 tokens through the whole model are left out: they take minutes on a
+    # GPU and far longer on lavapipe.
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    env:
+      WGPU_BACKEND: vulkan
+      FERROTENSOR_RUN_GPU_TESTS: "1"
+      FERROTENSOR_QWEN4_TINY_FIXTURE: ${{ github.workspace }}/qwen4-tiny
+      FERROTENSOR_QWEN4_TINY_MODEL: ${{ github.workspace }}/qwen4-tiny
+      FERROTENSOR_QWEN4_TINY_PACK: ${{ github.workspace }}/qwen4-tiny.ft.gguf
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+      - name: Runner image id
+        id: image
+        run: echo "id=${ImageOS}-${ImageVersion}" >> "$GITHUB_OUTPUT"
+      - name: Cache lavapipe packages
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: ~/.cache/lavapipe-debs
+          key: lavapipe-debs-v1-${{ steps.image.outputs.id }}
+      - name: Install Mesa lavapipe
+        run: scripts/ci/install-lavapipe.sh "$HOME/.cache/lavapipe-debs"
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # stable
+        with:
+          toolchain: stable
+      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+      - name: Tiny Qwen4 checkpoint and its pack
+        run: |
+          venv="$RUNNER_TEMP/qwen4-venv"
+          python3 -m venv "$venv"
+          "$venv/bin/pip" install -q --index-url https://download.pytorch.org/whl/cpu torch==2.14.1
+          "$venv/bin/pip" install -q transformers==5.26.0
+          "$venv/bin/python" -I scripts/gen_qwen4_fixture.py "$FERROTENSOR_QWEN4_TINY_FIXTURE"
+          cargo run --release -p ferrotensor-cli -- pack \
+            --model "$FERROTENSOR_QWEN4_TINY_FIXTURE" --out "$FERROTENSOR_QWEN4_TINY_PACK"
+      - name: Qwen4 kernels
+        run: >
+          cargo test --release -p ferrotensor-backend
+          --test gpu_qwen4_attention --test gpu_qwen4_index --test gpu_qwen4_moe
+          -- --ignored --test-threads=1
+      - name: Qwen4 model and trace
+        run: >
+          cargo test --release -p ferrotensor-graph
+          --test qwen4_layers --test qwen4_model --test qwen4_trace
+          -- --ignored --test-threads=1
+          --skip chunked_prompts_past_the_dense_limit
+          --skip a_saved_state_gives_the_logits_of_the_run_it_came_from
+      - name: Qwen4 generate
+        run: cargo test --release -p ferrotensor-cli --test qwen4_generate -- --ignored --test-threads=1
+      - name: Qwen4 pack and sidecar
+        run: cargo test --release -p ferrotensor-trainer --lib gguf::qwen4 -- --test-threads=1
+
   gpu-other-backends:
     name: GPU tests (${{ matrix.name }})
     # The same GPU suites through the other two wgpu backends. macOS arm64

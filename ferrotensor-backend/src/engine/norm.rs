@@ -29,6 +29,28 @@ impl std::fmt::Display for LayerNormError {
 impl std::error::Error for LayerNormError {}
 
 impl ComputeEngine {
+    /// L2 normalisation over the last dimension:
+    /// `out = x / sqrt(sum(x^2) + eps)` for each row, as the `l2norm` of the
+    /// Gated DeltaNet reference computes it (`eps` is 1e-6 there). A row of
+    /// zeros gives zeros, because `eps` keeps the divisor above 0.
+    pub fn l2_norm(&self, ctx: &WgpuContext, input: &UnifiedTensor, out: &UnifiedTensor, eps: f32) {
+        let size = *input.shape.last().unwrap_or(&1);
+        let rows = input.shape.iter().product::<usize>() / size.max(1);
+        if rows == 0 || size == 0 {
+            return;
+        }
+        let params = uniform(
+            ctx,
+            bytemuck::cast_slice(&[size as u32, rows as u32, eps.to_bits(), 0]),
+        );
+        self.run(
+            ctx,
+            &self.l2_norm,
+            &[(0, input.buffer()), (1, out.buffer()), (2, &params)],
+            grid(rows as u32),
+        );
+    }
+
     /// RMSNorm over the last dimension with eps = 1e-5:
     /// `out = x / sqrt(mean(x^2) + eps) * weight`.
     pub fn rms_norm(

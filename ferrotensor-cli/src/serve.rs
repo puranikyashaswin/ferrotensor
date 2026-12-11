@@ -8,6 +8,7 @@
 //! they respond while the model generates.
 
 use crate::http::{self, Deadline, HttpError, Request, LIMITS};
+use crate::qwen4_run;
 use crate::{
     adapter_metadata, build_model, fuse_for_decode, generate_tokens, load_base, loaded_line,
     new_tokens_within, restore_adapter, unmet, DecodeCache, KvCacheArgs, Loaded, ModelArgs, Prompt,
@@ -23,9 +24,9 @@ use std::io::{self, BufReader, Read, Write};
 use std::net::{IpAddr, Shutdown, SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::mpsc::{sync_channel, SyncSender, TrySendError};
+use std::sync::mpsc::{sync_channel, Receiver, SyncSender, TrySendError};
 use std::sync::Arc;
-use std::thread;
+use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 /// Chat requests that may wait for the model; one more gets a 503.
@@ -53,6 +54,8 @@ const ACCEPT_BACKOFF: Duration = Duration::from_millis(50);
 const MIN_CACHE_POSITIONS: usize = 512;
 /// The most stop strings one request may carry, as in the OpenAI API.
 const MAX_STOPS: usize = 4;
+
+mod qwen4;
 
 /// Options for `ferrotensor serve`.
 #[derive(Args, Debug)]
@@ -84,6 +87,36 @@ pub struct ServeArgs {
     request_timeout: u64,
     #[command(flatten)]
     sampling: SamplingArgs,
+    #[command(flatten)]
+    qwen4: qwen4_run::Qwen4RunArgs,
+    /// Qwen4 models only: a folder for saved prompt states. The first time
+    /// a request has a system message (its system prompt and tool list), the
+    /// server saves the model state after it; a later request with the same
+    /// system message, in this run or another, loads that state and runs only
+    /// the rest. A file is about 80 MiB for a 664-token block.
+    #[arg(long, value_name = "DIR")]
+    prompt_cache: Option<PathBuf>,
+    /// With --prompt-cache: the most files the folder keeps (the least
+    /// recently used go first).
+    #[arg(long, default_value_t = 8, value_name = "N")]
+    prompt_cache_files: usize,
+    /// With --prompt-cache: the most gigabytes the folder keeps (the least
+    /// recently used files go first; the file just saved always stays).
+    #[arg(long, default_value_t = 2.0, value_name = "GB")]
+    prompt_cache_gb: f64,
+    /// With --prompt-cache: the shortest system message, in tokens, that
+    /// gets a file.
+    #[arg(long, default_value_t = 16, value_name = "TOKENS")]
+    prompt_cache_min_tokens: usize,
+}
+
+/// How the messages of a request become a prompt.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Template {
+    /// ChatML, for the Llama-style models.
+    ChatMl,
+    /// The chat template of Qwen4, with tools.
+    Qwen4,
 }
 
 /// The sampling settings a request gets when it sets none.
@@ -95,17 +128,19 @@ struct Defaults {
     top_k: usize,
     top_p: f32,
     seed: Option<u64>,
+    template: Template,
 }
 
 impl Defaults {
     fn from_args(args: &SamplingArgs, max_tokens_cap: usize) -> Self {
         Self {
-            max_tokens: args.max_new_tokens,
+            max_tokens: args.max_new(),
             max_tokens_cap,
             temperature: args.temperature,
             top_k: args.top_k,
             top_p: args.top_p,
             seed: args.seed,
+            template: Template::ChatMl,
         }
     }
 }
@@ -117,7 +152,7 @@ impl Defaults {
 /// model; the usual loading errors otherwise.
 pub async fn run(args: ServeArgs) -> Result<()> {
     args.sampling.sampler()?;
-    if args.sampling.max_new_tokens == 0 {
+    if args.sampling.max_new() == 0 {
         return Err(unmet("--max-new-tokens must be at least 1"));
     }
     for (name, value) in [
@@ -138,6 +173,15 @@ pub async fn run(args: ServeArgs) -> Result<()> {
             "warning: listening on {addr}, which is not a loopback address. The server has no authentication: everyone who can reach it can use the model."
         );
     }
+    if let Some(input) = qwen4_run::detect(&args.model.model) {
+        return qwen4::run(args, input, listener).await;
+    }
+    if args.qwen4.read_ahead != crate::ReadAheadArg::Off {
+        return Err(unmet("--read-ahead is for qwen4_moe models only"));
+    }
+    if args.prompt_cache.is_some() {
+        return Err(unmet("--prompt-cache is for qwen4_moe models only"));
+    }
     let base = load_base(&args.model, KernelTiming::Off).await?;
     if !["<|im_start|>", "<|im_end|>"]
         .iter()
@@ -156,22 +200,9 @@ pub async fn run(args: ServeArgs) -> Result<()> {
     // After the adapter is loaded, as in `chat`; `FERROTENSOR_FUSE_DECODE=off`
     // keeps the separate weights.
     fuse_for_decode(&base, &mut model)?;
-    let (queue, jobs) = sync_channel(QUEUE_DEPTH);
-    let shared = Arc::new(Shared {
-        name: model_name(&args.model.model),
-        created: unix_now(),
-        queue,
-        active: AtomicUsize::new(0),
-        guard: Guard::new(addr),
-    });
-    let defaults = Arc::new(Defaults::from_args(&args.sampling, args.max_tokens_cap));
-    let acceptor = {
-        let (shared, defaults) = (Arc::clone(&shared), defaults);
-        thread::Builder::new()
-            .name("serve-accept".into())
-            .spawn(move || accept_loop(listener, shared, defaults))
-            .map_err(|e| format!("cannot start the listener thread: {e}"))?
-    };
+    let defaults = Defaults::from_args(&args.sampling, args.max_tokens_cap);
+    let (shared, jobs, acceptor) =
+        start_listener(listener, model_name(&args.model.model), defaults)?;
     eprintln!("listening on http://{addr}");
     let mut engine = Engine {
         base: &base,
@@ -193,6 +224,33 @@ pub async fn run(args: ServeArgs) -> Result<()> {
         .join()
         .map_err(|_| "the listener thread panicked")?;
     Ok(())
+}
+
+/// Starts the thread that accepts connections; the jobs of the chat requests
+/// come out of the returned queue.
+fn start_listener(
+    listener: TcpListener,
+    name: String,
+    defaults: Defaults,
+) -> Result<(Arc<Shared>, Receiver<Job>, JoinHandle<()>)> {
+    let addr = listener.local_addr()?;
+    let (queue, jobs) = sync_channel(QUEUE_DEPTH);
+    let shared = Arc::new(Shared {
+        name,
+        created: unix_now(),
+        queue,
+        active: AtomicUsize::new(0),
+        guard: Guard::new(addr),
+    });
+    let defaults = Arc::new(defaults);
+    let acceptor = {
+        let shared = Arc::clone(&shared);
+        thread::Builder::new()
+            .name("serve-accept".into())
+            .spawn(move || accept_loop(listener, shared, defaults))
+            .map_err(|e| format!("cannot start the listener thread: {e}"))?
+    };
+    Ok((shared, jobs, acceptor))
 }
 
 /// The name `/v1/models` lists: the directory name of a local model, or the
@@ -417,6 +475,8 @@ struct ChatRequest {
     stop: Vec<String>,
     stream: bool,
     include_usage: bool,
+    /// The types the tools of the request declare, for a Qwen4 reply.
+    schemas: Option<qwen4::Schemas>,
 }
 
 /// A field of `obj` that is present and not `null`.
@@ -557,7 +617,13 @@ impl ChatRequest {
             .and_then(Value::as_array)
             .filter(|messages| !messages.is_empty())
             .ok_or_else(|| ApiError::invalid("messages must be a non-empty array"))?;
-        let prompt = chatml_prompt(messages)?;
+        let (prompt, schemas) = match defaults.template {
+            Template::ChatMl => (chatml_prompt(messages)?, None),
+            Template::Qwen4 => {
+                let (prompt, schemas) = qwen4::prompt(body)?;
+                (prompt, Some(schemas))
+            }
+        };
         let max_tokens = match (
             uint(obj, "max_completion_tokens", 1)?,
             uint(obj, "max_tokens", 1)?,
@@ -597,6 +663,7 @@ impl ChatRequest {
             stop: stop_strings(field(obj, "stop"))?,
             stream,
             include_usage,
+            schemas,
         })
     }
 }
@@ -1214,6 +1281,7 @@ mod tests {
             top_k: 50,
             top_p: 0.9,
             seed: None,
+            template: Template::ChatMl,
         }
     }
 
@@ -1326,6 +1394,7 @@ mod tests {
                 stop: Vec::new(),
                 stream: false,
                 include_usage: false,
+                schemas: None,
             }
         );
     }

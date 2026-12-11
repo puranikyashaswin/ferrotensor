@@ -3,6 +3,11 @@ name: Release
 on:
   push:
     tags: ["v*"]
+  # A pull request that changes this file runs the build job alone, so a change to
+  # the release build is tested before a tag depends on it. Nothing is published:
+  # the two jobs after the build run only for a tag.
+  pull_request:
+    paths: [".github/workflows/release.yml"]
 
 permissions:
   contents: read
@@ -29,10 +34,45 @@ jobs:
           toolchain: stable
           targets: ${{ matrix.target }}
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
-      - run: cargo build --release --locked -p ferrotensor-cli --target ${{ matrix.target }}
+      - name: Build
+        if: runner.os != 'Linux'
+        run: cargo build --release --locked -p ferrotensor-cli --target ${{ matrix.target }}
+      # The Linux binary links the glibc of the machine that builds it, and it needs
+      # a glibc at least that new to start. The Linux asset of release 0.7.4, built on
+      # ubuntu-latest, needs GLIBC_2.43 (measured with objdump -T). So the C library
+      # and the linker come from an AlmaLinux 8 container (glibc 2.28: Ubuntu 20.04 and
+      # newer, Debian 10 and newer, Fedora, RHEL 8 and newer). The Rust toolchain is
+      # the one installed above, mounted in; its own binaries run on glibc 2.17 and up.
+      # The image is the manylinux_2_28 image of the Python packaging authority, tag
+      # 2026.12.09-1, pinned by digest like the actions.
+      - name: Build (Linux, glibc 2.28 container)
+        if: runner.os == 'Linux'
+        run: |
+          docker run --rm --user "$(id -u):$(id -g)" \
+            -v "$PWD:/work" -v "$HOME/.cargo:/cargo" -v "$HOME/.rustup:/rustup" \
+            -e CARGO_HOME=/cargo -e RUSTUP_HOME=/rustup -e CARGO_TERM_COLOR \
+            -w /work \
+            quay.io/pypa/manylinux_2_28_x86_64@sha256:0f9ea13290d1f6b5c77cffbade29e127b0b1905a240afa4d79a18f5276c1a08d \
+            /cargo/bin/cargo build --release --locked -p ferrotensor-cli --target ${{ matrix.target }}
+      # Fails the release when the binary needs a glibc newer than the floor above.
+      - name: Check the glibc version the Linux binary needs
+        if: runner.os == 'Linux'
+        env:
+          GLIBC_FLOOR: "2.28"
+        run: |
+          binary="target/${{ matrix.target }}/release/ferrotensor"
+          highest="$(objdump -T "$binary" | grep -o 'GLIBC_[0-9.]*' | sed 's/^GLIBC_//' | sort -V | uniq | tail -n 1)"
+          echo "highest glibc version needed: ${highest:-none} (floor $GLIBC_FLOOR)"
+          test -n "$highest"
+          newest="$(printf '%s\n%s\n' "$GLIBC_FLOOR" "$highest" | sort -V | tail -n 1)"
+          if [ "$newest" != "$GLIBC_FLOOR" ]; then
+            echo "::error::the binary needs glibc $highest, newer than the floor $GLIBC_FLOOR"
+            exit 1
+          fi
       - name: Package
         run: |
-          name="ferrotensor-cli-${GITHUB_REF_NAME}-${{ matrix.target }}"
+          # The ref name of a pull request is "<number>/merge", and a file name cannot hold the slash.
+          name="ferrotensor-cli-${GITHUB_REF_NAME//\//-}-${{ matrix.target }}"
           mkdir "$name"
           cp "target/${{ matrix.target }}/release/ferrotensor" LICENSE-MIT LICENSE-APACHE README.md "$name/"
           tar czf "$name.tar.gz" "$name"
@@ -45,6 +85,7 @@ jobs:
   release:
     name: Publish release
     needs: build
+    if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -58,14 +99,17 @@ jobs:
           files: dist/*
           generate_release_notes: true
 
-  # Publishes the nine library and CLI crates. It runs next to the jobs above and
-  # neither needs them nor is needed by them. Authentication is crates.io trusted
+  # Publishes the nine library and CLI crates, only after `build` and `release`
+  # have succeeded: a crate version cannot be taken back from crates.io, so a tag
+  # whose binaries failed to build publishes nothing. Authentication is crates.io trusted
   # publishing: GitHub signs a token for this job, the action trades it for a
   # short-lived crates.io token, and the action's post step revokes that token.
   # No crates.io secret is stored. The trusted-publisher rule of each crate on
   # crates.io names this workflow file and the crates-io environment.
   publish-crates:
     name: Publish to crates.io
+    needs: [build, release]
+    if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
     environment:
       name: crates-io

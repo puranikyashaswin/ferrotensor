@@ -361,7 +361,8 @@ fn ref_params(weights: &[Vec<f32>]) -> Vec<RefParam> {
 }
 
 /// One step on the host: Muon on the hidden matrices as Jordan and Moonshot
-/// write it, AdamW (the optimizer's defaults) on the others.
+/// write it, AdamW (the optimizer's defaults, decay on 2-D tensors only) on
+/// the others.
 fn ref_step(params: &mut [RefParam], grads: &[Vec<f32>], t: i32) {
     let (lr, wd) = (f64::from(LR), f64::from(WD));
     let mu = f64::from(MUON_MOMENTUM);
@@ -381,6 +382,9 @@ fn ref_step(params: &mut [RefParam], grads: &[Vec<f32>], t: i32) {
             }
         } else {
             let (b1, b2, eps) = (0.9f64, 0.999f64, 1e-8f64);
+            // AdamW decays tensors of two or more dimensions: the embedding,
+            // not the norm scale.
+            let wd = if p.shape.len() >= 2 { wd } else { 0.0 };
             for i in 0..g.len() {
                 p.m[i] = p.m[i] * b1 + (1.0 - b1) * g[i];
                 p.v[i] = p.v[i] * b2 + (1.0 - b2) * g[i] * g[i];

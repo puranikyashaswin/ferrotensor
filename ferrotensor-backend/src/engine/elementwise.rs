@@ -1,7 +1,32 @@
 //! Element-wise kernels: arithmetic, activations and their backward passes.
 
-use super::{groups64, ComputeEngine, Kernel};
+use super::{groups64, uniform, ComputeEngine, Kernel};
 use crate::{UnifiedTensor, WgpuContext};
+
+/// An exp gate whose `a_log` or `dt_bias` does not have one element per
+/// head, the last dimension of `a`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExpGateError {
+    /// The last dimension of `a`: the length both parameters need.
+    pub heads: usize,
+    /// Elements in `a_log`.
+    pub a_log_len: usize,
+    /// Elements in `dt_bias`.
+    pub dt_bias_len: usize,
+}
+
+impl std::fmt::Display for ExpGateError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "exp_gate needs an a_log and a dt_bias of {} elements, the last dimension of a; \
+             a_log has {} and dt_bias has {}",
+            self.heads, self.a_log_len, self.dt_bias_len
+        )
+    }
+}
+
+impl std::error::Error for ExpGateError {}
 
 impl ComputeEngine {
     /// `out = a + b`, element-wise; `a`, `b` and `out` have the same length.
@@ -213,6 +238,73 @@ impl ComputeEngine {
             ],
             groups64(grad_out.shape.iter().product()),
         );
+    }
+
+    /// `out = 1 / (1 + e^-x)`, element-wise.
+    pub fn sigmoid(&self, ctx: &WgpuContext, input: &UnifiedTensor, out: &UnifiedTensor) {
+        self.run(
+            ctx,
+            &self.sigmoid,
+            &[(0, input.buffer()), (1, out.buffer())],
+            groups64(input.shape.iter().product()),
+        );
+    }
+
+    /// `out = ln(1 + e^x)`, element-wise, with no overflow for large `x` and
+    /// full relative precision for a large negative `x`, where the result is
+    /// close to `e^x`.
+    pub fn softplus(&self, ctx: &WgpuContext, input: &UnifiedTensor, out: &UnifiedTensor) {
+        self.run(
+            ctx,
+            &self.softplus,
+            &[(0, input.buffer()), (1, out.buffer())],
+            groups64(input.shape.iter().product()),
+        );
+    }
+
+    /// The decay of Gated DeltaNet:
+    /// `out = exp(-exp(a_log[h]) * softplus(a + dt_bias[h]))`, where `h` is
+    /// the last index of `a` (`[.., heads]`, with `out` of the same shape) and
+    /// `a_log` and `dt_bias` hold `heads` elements. The result lies in
+    /// `[0, 1]`, and a large step makes it 0.
+    ///
+    /// # Errors
+    /// Returns an [`ExpGateError`] when `a_log` or `dt_bias` does not hold
+    /// `heads` elements; nothing is dispatched then.
+    pub fn exp_gate(
+        &self,
+        ctx: &WgpuContext,
+        a: &UnifiedTensor,
+        a_log: &UnifiedTensor,
+        dt_bias: &UnifiedTensor,
+        out: &UnifiedTensor,
+    ) -> Result<(), ExpGateError> {
+        let heads = a.shape.last().copied().unwrap_or(1);
+        let (a_log_len, dt_bias_len) = (
+            a_log.shape.iter().product::<usize>(),
+            dt_bias.shape.iter().product::<usize>(),
+        );
+        if heads == 0 || a_log_len != heads || dt_bias_len != heads {
+            return Err(ExpGateError {
+                heads,
+                a_log_len,
+                dt_bias_len,
+            });
+        }
+        let params = uniform(ctx, bytemuck::cast_slice(&[heads as u32, 0, 0, 0]));
+        self.run(
+            ctx,
+            &self.exp_gate,
+            &[
+                (0, a.buffer()),
+                (1, a_log.buffer()),
+                (2, dt_bias.buffer()),
+                (3, out.buffer()),
+                (4, &params),
+            ],
+            groups64(a.shape.iter().product()),
+        );
+        Ok(())
     }
 
     /// `out = max(x, 0)`, element-wise.

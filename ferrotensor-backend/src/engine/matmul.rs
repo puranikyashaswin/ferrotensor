@@ -1,5 +1,6 @@
 //! Matrix multiplication kernels.
 
+use super::coop::LoaderKind;
 use super::skinny::SkinnyTile;
 use super::small_m::{self, SmallMLaunch, SmallMTile};
 use super::{decode_matvec, decode_matvec_nk, decode_matvec_wide};
@@ -639,7 +640,13 @@ impl ComputeEngine {
             Layout::TransposedA => None,
         };
         if let Some(transposed_b) = coop_layout.filter(|_| self.coop_routes(b.dtype, (m, k, n))) {
-            if self.matmul_coop(ctx, transposed_b, (m, k, n), [a, b, out], ep) {
+            if self.matmul_coop(
+                ctx,
+                (transposed_b, LoaderKind::Plain),
+                (m, k, n),
+                [a, b, out],
+                ep,
+            ) {
                 return None;
             }
         }
@@ -669,6 +676,13 @@ impl ComputeEngine {
         {
             let subgroup = self.decode_matvec_subgroup_size();
             self.matvec_decode_routed(ctx, (k, n), [a, b, out], subgroup, ep);
+            return None;
+        }
+        if matches!(layout, Layout::Plain)
+            && ep == Epilogue::STORE
+            && self.q4_rows_routes(ctx, b, (m, k), 16)
+        {
+            self.matvec_q4_rows(ctx, (m, k, n), [a, b, out]);
             return None;
         }
         if matches!(layout, Layout::Plain)
@@ -833,6 +847,11 @@ impl ComputeEngine {
         [a, b, out]: [&UnifiedTensor; 3],
         ep: Epilogue,
     ) {
+        if self.q4_fast_routes(ctx, b, k) && ep == Epilogue::STORE {
+            let config = self.q4_fast_config(ctx, n);
+            self.matvec_q4_fast_with(ctx, config, (k, n), [a, b, out]);
+            return;
+        }
         let (kernel, columns_per_group, log2_group) = match b.dtype {
             DType::FP32 => (&self.matvec, 32, 0),
             DType::FP16 => (&self.matvec_h, 32, 0),

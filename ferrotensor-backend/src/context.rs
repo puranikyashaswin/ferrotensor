@@ -180,6 +180,8 @@ pub struct WgpuContext {
     /// Pool that [`UnifiedTensor::empty`](crate::UnifiedTensor::empty) draws from.
     pub pool: Arc<BufferPool>,
     pending: Mutex<Pending>,
+    /// Staging buffers for [`upload_staged`](Self::upload_staged).
+    pub(crate) staging: Mutex<crate::staging::Staging>,
     /// Bytes uploaded since staging buffers were last released.
     staged: AtomicU64,
     pub(crate) counters: GpuCounters,
@@ -198,6 +200,9 @@ pub struct WgpuContext {
     gpu_timeout: Option<Duration>,
     /// Set when a wait on this context ran past `gpu_timeout`; see [`wait_until`].
     gpu_stalled: AtomicBool,
+    /// The spin on a second device that keeps the GPU's clock up between
+    /// submissions, with [`CLOCK_HOLD_ENV`](crate::clock_hold::CLOCK_HOLD_ENV).
+    clock_hold: Option<crate::clock_hold::ClockHold>,
 }
 
 /// Recorded work not yet submitted: the encoder, and the dispatches not yet
@@ -434,6 +439,19 @@ impl WgpuContext {
         let immediates = device.features().contains(wgpu::Features::IMMEDIATES)
             && device.limits().max_immediate_size >= crate::engine::IMMEDIATE_BYTES
             && !env(UNIFORM_PARAMS_ENV).is_some_and(|v| v.trim() == "1");
+        let clock_hold = if crate::clock_hold::hold_from_env_value(
+            env(crate::clock_hold::CLOCK_HOLD_ENV).as_deref(),
+        ) {
+            match crate::clock_hold::ClockHold::start(&adapter).await {
+                Ok(hold) => Some(hold),
+                Err(e) => {
+                    log::warn!("the GPU clock hold is off: {e}");
+                    None
+                }
+            }
+        } else {
+            None
+        };
         Ok(Self {
             instance,
             adapter,
@@ -449,7 +467,9 @@ impl WgpuContext {
             shader_checks: ShaderChecks::from_env(),
             gpu_timeout: gpu_timeout_from_env_value(env(GPU_TIMEOUT_ENV).as_deref()),
             gpu_stalled: AtomicBool::new(false),
+            staging: Mutex::default(),
             immediates,
+            clock_hold,
         })
     }
 
@@ -615,6 +635,14 @@ impl WgpuContext {
         }
     }
 
+    /// Counts `bytes` as uploaded without holding any staging memory: for an
+    /// upload through a buffer that is kept and reused.
+    pub(crate) fn count_upload(&self, bytes: u64) {
+        self.counters
+            .upload_bytes
+            .fetch_add(bytes, Ordering::Relaxed);
+    }
+
     /// Polls the device until `done` returns true.
     ///
     /// Never blocks in a waiting poll: wgpu-core 0.19 gave up waiting
@@ -726,6 +754,9 @@ impl WgpuContext {
             let started = self.counters.clock();
             self.queue.submit(Some(encoder.finish()));
             GpuCounters::add_since(&self.counters.submit_nanos, started);
+            if let Some(hold) = &self.clock_hold {
+                hold.touch();
+            }
             if let Some(timer) = &self.timer {
                 timer.submitted(&mut pending.times);
             }
@@ -780,6 +811,13 @@ impl WgpuContext {
             (snapshot.gpu_span_time, snapshot.gpu_gap_time) = timer.span_and_gap();
         }
         snapshot
+    }
+
+    /// Wall time the host has spent waiting for the GPU on this context, the
+    /// `gpu_wait` of [`gpu_counters`](Self::gpu_counters) alone: one relaxed
+    /// load, for a counter that a hot path reads twice per step.
+    pub fn gpu_wait_time(&self) -> Duration {
+        Duration::from_nanos(self.counters.gpu_wait_nanos.load(Ordering::Relaxed))
     }
 
     /// Starts timing the host side of the GPU work: recording dispatches,

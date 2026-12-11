@@ -30,6 +30,7 @@ pub use wgpu; // Re-export wgpu for downstream crates
 
 pub mod adapters;
 mod bind_cache;
+mod clock_hold;
 mod context;
 mod engine;
 mod kernel_timing;
@@ -41,6 +42,7 @@ mod profile;
 pub mod q4;
 pub mod q8;
 mod shader_checks;
+mod staging;
 mod tensor;
 
 pub use context::{
@@ -48,14 +50,19 @@ pub use context::{
     PENDING_OPS_ENV, UNIFORM_PARAMS_ENV, UPLOAD_RELEASE_BYTES,
 };
 pub use engine::{
-    AdamParams, AttentionOptions, AutotuneReport, ComputeEngine, Epilogue, FlatLayout, FusedA,
-    FusedOut, FusedSpec, LayerNormError, LoraGrad, LoraMirror, LoraProj, QkvSplit, RopeFreqs,
-    RopeTableError, AUTOTUNE_ENV, COOP_MIN_ROWS, FLAT_MAX_ELEMS, LORA_GROUP_MAX,
-    LORA_GROUP_MAX_RANK, MASKED_CE_SKIP, SUM_SQUARES_CHUNK,
+    moe_route, moe_route_skipping, qwen4_index_rope, qwen4_rope_table, AdamParams,
+    AttentionOptions, AutotuneReport, ComputeEngine, DeltaDims, Epilogue, ExpGateError,
+    ExpertEncoding, ExpertSlots, ExpertStore, FlatLayout, FusedA, FusedOut, FusedSpec, GateAct,
+    LayerNormError, LinearAttnError, LoraGrad, LoraMirror, LoraProj, MoeBlock, MoeRouting,
+    PlacedExperts, QkvSplit, Qwen4AttnArgs, Qwen4AttnPath, Qwen4AttnShape, Qwen4IndexArgs,
+    Qwen4IndexShape, ResolveSlots, RopeFreqs, RopeTableError, AUTOTUNE_ENV, COOP_MIN_ROWS,
+    FLAT_MAX_ELEMS, LORA_GROUP_MAX, LORA_GROUP_MAX_RANK, MASKED_CE_SKIP, QWEN4_MAX_HEAD_DIM,
+    SUM_SQUARES_CHUNK,
 };
 #[doc(hidden)]
 pub use engine::{
-    CoopConfig, CoopTile, MatmulPath, SkinnyTile, SmallMLaunch, SmallMTile, FLASH_COOP_ENV,
+    CoopConfig, CoopTile, MatmulPath, Q4FastConfig, SkinnyTile, SmallMLaunch, SmallMTile,
+    FLASH_COOP_ENV,
 };
 pub use kernel_timing::{KernelTime, KernelTimes, KernelTiming, KernelTimingMode};
 pub use memory::{MemoryCategory, MemorySnapshot, MemoryTracker};

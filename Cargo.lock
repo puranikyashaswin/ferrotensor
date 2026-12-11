@@ -538,7 +538,7 @@ dependencies = [
 
 [[package]]
 name = "ferrotensor"
-version = "0.7.4"
+version = "0.7.5"
 dependencies = [
  "bytemuck",
  "naga",
@@ -551,7 +551,7 @@ dependencies = [
 
 [[package]]
 name = "ferrotensor-autograd"
-version = "0.7.4"
+version = "0.7.5"
 dependencies = [
  "ferrotensor-backend",
  "pollster",
@@ -560,7 +560,7 @@ dependencies = [
 
 [[package]]
 name = "ferrotensor-backend"
-version = "0.7.4"
+version = "0.7.5"
 dependencies = [
  "bytemuck",
  "env_logger",
@@ -573,7 +573,7 @@ dependencies = [
 
 [[package]]
 name = "ferrotensor-benchmarks"
-version = "0.7.4"
+version = "0.7.5"
 dependencies = [
  "ferrotensor",
  "ferrotensor-backend",
@@ -584,9 +584,10 @@ dependencies = [
 
 [[package]]
 name = "ferrotensor-cli"
-version = "0.7.4"
+version = "0.7.5"
 dependencies = [
  "clap",
+ "crossterm",
  "env_logger",
  "ferrotensor-autograd",
  "ferrotensor-backend",
@@ -597,6 +598,7 @@ dependencies = [
  "ferrotensor-trainer",
  "log",
  "pollster",
+ "ratatui",
  "safetensors",
  "serde",
  "serde_json",
@@ -605,7 +607,7 @@ dependencies = [
 
 [[package]]
 name = "ferrotensor-graph"
-version = "0.7.4"
+version = "0.7.5"
 dependencies = [
  "bytemuck",
  "env_logger",
@@ -622,7 +624,7 @@ dependencies = [
 
 [[package]]
 name = "ferrotensor-hub"
-version = "0.7.4"
+version = "0.7.5"
 dependencies = [
  "log",
  "serde",
@@ -631,7 +633,7 @@ dependencies = [
 
 [[package]]
 name = "ferrotensor-loader"
-version = "0.7.4"
+version = "0.7.5"
 dependencies = [
  "bytemuck",
  "env_logger",
@@ -649,7 +651,7 @@ dependencies = [
 
 [[package]]
 name = "ferrotensor-monitor"
-version = "0.7.4"
+version = "0.7.5"
 dependencies = [
  "anyhow",
  "crossterm",
@@ -661,7 +663,7 @@ dependencies = [
 
 [[package]]
 name = "ferrotensor-py"
-version = "0.7.4"
+version = "0.7.5"
 dependencies = [
  "ferrotensor",
  "pyo3",
@@ -670,7 +672,7 @@ dependencies = [
 
 [[package]]
 name = "ferrotensor-trainer"
-version = "0.7.4"
+version = "0.7.5"
 dependencies = [
  "bytemuck",
  "ferrotensor-autograd",
@@ -1767,9 +1769,9 @@ dependencies = [
 
 [[package]]
 name = "serde_json"
-version = "1.0.149"
+version = "1.0.157"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "83fc039473c5595ace860d8c4fafa220ff474b3fc6bfdb4293327f1a37e94d86"
+checksum = "debc07d7854b58dfc9e9b75c1ed833dbc8fa7e5a1458fc0c7e33d217567eb9cc"
 dependencies = [
  "itoa",
  "memchr",

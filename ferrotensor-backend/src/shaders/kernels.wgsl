@@ -589,6 +589,95 @@ fn gelu_erf_backward(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num
     gelu_erf_bk_grad_in[i] = gelu_erf_bk_grad_out[i] * (gelu_phi(x) + x * pdf);
 }
 
+// --- 9b. Gates and norms of linear attention (Qwen3-Next and Qwen4 style) ---
+// Forward passes only: the decode and prefill paths of a frozen model use them.
+// sigmoid(x) = 1 / (1 + e^-x). A large negative x makes exp overflow to inf and
+// the quotient 0, which is the right limit.
+fn sigmoid_value(x: f32) -> f32 {
+    return 1.0 / (1.0 + exp(-x));
+}
+
+// softplus(x) = ln(1 + e^x) = max(x, 0) + ln(1 + e), with e = e^-|x| in (0, 1].
+// WGSL has no log1p, and the GPU log is not accurate near 1 (a plain log of
+// 1 + e returns 0 below x = -16.6 and was 5e-5 off at x = -8), so ln(1 + e)
+// comes from the series 2 (s + s^3 / 3 + s^5 / 5 + ...) with s = e / (2 + e).
+// Since s <= 1/3 the first eight terms leave a truncation error near 1e-9
+// relative, and the form has no cancellation for any e.
+fn softplus_value(x: f32) -> f32 {
+    let e = exp(-abs(x));
+    let s = e / (2.0 + e);
+    let s2 = s * s;
+    var p = 1.0 / 15.0;
+    p = p * s2 + 1.0 / 13.0;
+    p = p * s2 + 1.0 / 11.0;
+    p = p * s2 + 1.0 / 9.0;
+    p = p * s2 + 1.0 / 7.0;
+    p = p * s2 + 1.0 / 5.0;
+    p = p * s2 + 1.0 / 3.0;
+    p = p * s2 + 1.0;
+    return max(x, 0.0) + 2.0 * s * p;
+}
+
+@group(0) @binding(0) var<storage, read> sigmoid_input: array<f32>;
+@group(0) @binding(1) var<storage, read_write> sigmoid_out: array<f32>;
+@compute @workgroup_size(64)
+fn sigmoid(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>) {
+    let i = gid.x + gid.y * nwg.x * 64u;
+    if (i >= arrayLength(&sigmoid_out)) { return; }
+    sigmoid_out[i] = sigmoid_value(sigmoid_input[i]);
+}
+
+@group(0) @binding(0) var<storage, read> softplus_input: array<f32>;
+@group(0) @binding(1) var<storage, read_write> softplus_out: array<f32>;
+@compute @workgroup_size(64)
+fn softplus(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>) {
+    let i = gid.x + gid.y * nwg.x * 64u;
+    if (i >= arrayLength(&softplus_out)) { return; }
+    softplus_out[i] = softplus_value(softplus_input[i]);
+}
+
+// L2 normalisation of each row: out = x / sqrt(sum(x^2) + eps), as the
+// l2norm of the Gated DeltaNet reference (x * rsqrt(sum(x^2) + eps)). One
+// workgroup per row.
+@group(0) @binding(0) var<storage, read> l2_input: array<f32>;
+@group(0) @binding(1) var<storage, read_write> l2_out: array<f32>;
+@group(0) @binding(2) var<uniform> l2_params: vec4<u32>; // size, rows, eps bits, 0
+
+@compute @workgroup_size(256)
+fn l2_norm(@builtin(local_invocation_index) lid: u32, @builtin(workgroup_id) wg: vec3<u32>,
+           @builtin(num_workgroups) nwg: vec3<u32>) {
+    let row = row_index(wg, nwg);
+    let size = l2_params.x;
+    if (row >= l2_params.y) { return; } // uniform: whole workgroup exits
+    let off = row * size;
+    var ss = 0.0;
+    for (var i = lid; i < size; i += ROW_WG) {
+        let v = l2_input[off + i];
+        ss += v * v;
+    }
+    let inv = 1.0 / sqrt(row_sum(lid, ss) + bitcast<f32>(l2_params.z));
+    for (var i = lid; i < size; i += ROW_WG) {
+        l2_out[off + i] = l2_input[off + i] * inv;
+    }
+}
+
+// Exp gate: the per-head decay of Gated DeltaNet,
+// out = exp(-exp(a_log[h]) * softplus(a + dt_bias[h])) with h = i % heads, the
+// last index of `a`. The value is in (0, 1]; a large step size gives 0.
+@group(0) @binding(0) var<storage, read> gate_a: array<f32>;
+@group(0) @binding(1) var<storage, read> gate_a_log: array<f32>;
+@group(0) @binding(2) var<storage, read> gate_dt_bias: array<f32>;
+@group(0) @binding(3) var<storage, read_write> gate_out: array<f32>;
+@group(0) @binding(4) var<uniform> gate_params: vec4<u32>; // heads, 0, 0, 0
+@compute @workgroup_size(64)
+fn exp_gate(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>) {
+    let i = gid.x + gid.y * nwg.x * 64u;
+    if (i >= arrayLength(&gate_out)) { return; }
+    let h = i % gate_params.x;
+    let step = softplus_value(gate_a[i] + gate_dt_bias[h]);
+    gate_out[i] = exp(-exp(gate_a_log[h]) * step);
+}
+
 // --- 10. Optimizer Kernels ---
 @group(0) @binding(0) var<storage, read_write> opt_weight: array<f32>;
 @group(0) @binding(1) var<storage, read> opt_grad: array<f32>;
@@ -611,14 +700,17 @@ struct AdamParams {
     eps: f32,
     weight_decay: f32,
     t: f32,
+    // The elements the dispatch updates: start <= i < end.
+    start: u32,
+    end: u32,
 };
 @group(0) @binding(5) var<uniform> adam_params: AdamParams;
 
 @compute @workgroup_size(64)
 fn adamw_update(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>) {
     let global_id = vec3<u32>(gid.x + gid.y * nwg.x * 64u, 0u, 0u);
-    let i = global_id.x;
-    if (i >= arrayLength(&opt_weight)) { return; }
+    let i = adam_params.start + global_id.x;
+    if (i >= adam_params.end || i >= arrayLength(&opt_weight)) { return; }
     
     let g = opt_grad[i];
     let m = adam_m[i] * adam_params.beta1 + (1.0 - adam_params.beta1) * g;
