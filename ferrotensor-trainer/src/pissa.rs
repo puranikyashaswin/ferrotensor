@@ -73,8 +73,38 @@ impl Rng {
     }
 }
 
+/// Four-way accumulated dot product so LLVM emits vectorized FMA lanes
+/// (`vfmadd231pd` / NEON) while remaining deterministic across runs.
 fn dot(a: &[f64], b: &[f64]) -> f64 {
-    a.iter().zip(b).map(|(x, y)| x * y).sum()
+    let (mut s0, mut s1, mut s2, mut s3) = (0.0, 0.0, 0.0, 0.0);
+    let (ac, ar) = a.as_chunks::<4>();
+    let (bc, br) = b.as_chunks::<4>();
+    for (x, y) in ac.iter().zip(bc) {
+        s0 += x[0] * y[0];
+        s1 += x[1] * y[1];
+        s2 += x[2] * y[2];
+        s3 += x[3] * y[3];
+    }
+    let mut s = (s0 + s1) + (s2 + s3);
+    for (&x, &y) in ar.iter().zip(br) {
+        s += x * y;
+    }
+    s
+}
+
+/// Number of worker threads for `times` / `times_transposed` over `k` sketch
+/// vectors of a `rows x cols` matrix, capped by the partitioned `axis`.
+fn svd_threads(rows: usize, cols: usize, k: usize, axis: usize) -> usize {
+    const PAR_WORK_THRESHOLD: usize = 1 << 17;
+    let work = rows.saturating_mul(cols).saturating_mul(k);
+    if work < PAR_WORK_THRESHOLD || axis < 2 {
+        return 1;
+    }
+    std::thread::available_parallelism()
+        .map(usize::from)
+        .unwrap_or(1)
+        .min(axis)
+        .max(1)
 }
 
 /// `y_j = M x_j` for each vector `x_j` (`cols` long) of `x`; the `y_j`
@@ -82,9 +112,38 @@ fn dot(a: &[f64], b: &[f64]) -> f64 {
 fn times(m: &[f64], rows: usize, cols: usize, x: &[f64]) -> Vec<f64> {
     let k = x.len() / cols;
     let mut y = vec![0.0; k * rows];
-    for (i, row) in m.chunks_exact(cols).enumerate() {
-        for (j, xj) in x.chunks_exact(cols).enumerate() {
-            y[j * rows + i] = dot(row, xj);
+    let threads = svd_threads(rows, cols, k, rows);
+    if threads <= 1 {
+        for (i, row) in m.chunks_exact(cols).enumerate() {
+            for (j, xj) in x.chunks_exact(cols).enumerate() {
+                y[j * rows + i] = dot(row, xj);
+            }
+        }
+        return y;
+    }
+    // Partition `rows` so each thread reads its own disjoint slice of `M` once
+    // without streaming the full matrix on every core.
+    let chunk_r = rows.div_ceil(threads);
+    let partials: Vec<(usize, usize, Vec<f64>)> = std::thread::scope(|scope| {
+        let mut handles = Vec::with_capacity(threads);
+        for (t, m_chunk) in m.chunks(chunk_r * cols).enumerate() {
+            let r0 = t * chunk_r;
+            let nr = m_chunk.len() / cols;
+            handles.push(scope.spawn(move || {
+                let mut local = vec![0.0; k * nr];
+                for (li, row) in m_chunk.chunks_exact(cols).enumerate() {
+                    for (j, xj) in x.chunks_exact(cols).enumerate() {
+                        local[j * nr + li] = dot(row, xj);
+                    }
+                }
+                (r0, nr, local)
+            }));
+        }
+        handles.into_iter().filter_map(|h| h.join().ok()).collect()
+    });
+    for (r0, nr, local) in partials {
+        for j in 0..k {
+            y[j * rows + r0..j * rows + r0 + nr].copy_from_slice(&local[j * nr..(j + 1) * nr]);
         }
     }
     y
@@ -95,12 +154,48 @@ fn times(m: &[f64], rows: usize, cols: usize, x: &[f64]) -> Vec<f64> {
 fn times_transposed(m: &[f64], rows: usize, cols: usize, q: &[f64]) -> Vec<f64> {
     let k = q.len() / rows;
     let mut z = vec![0.0; k * cols];
-    for (i, row) in m.chunks_exact(cols).enumerate() {
-        for (j, zj) in z.chunks_exact_mut(cols).enumerate() {
-            let c = q[j * rows + i];
-            for (zv, mv) in zj.iter_mut().zip(row) {
-                *zv += c * mv;
+    let threads = svd_threads(rows, cols, k, cols);
+    if threads <= 1 {
+        for (i, row) in m.chunks_exact(cols).enumerate() {
+            for (j, zj) in z.chunks_exact_mut(cols).enumerate() {
+                let c = q[j * rows + i];
+                for (zv, mv) in zj.iter_mut().zip(row) {
+                    *zv += c * mv;
+                }
             }
+        }
+        return z;
+    }
+    // Partition `cols` so each thread reads a disjoint column strip of `M` and
+    // accumulates into a compact cache-resident `[k, nc]` block in exact row order.
+    let chunk_c = cols.div_ceil(threads);
+    let partials: Vec<(usize, usize, Vec<f64>)> = std::thread::scope(|scope| {
+        let mut handles = Vec::with_capacity(threads);
+        for t in 0..threads {
+            let c0 = t * chunk_c;
+            if c0 >= cols {
+                break;
+            }
+            let nc = chunk_c.min(cols - c0);
+            handles.push(scope.spawn(move || {
+                let mut local = vec![0.0; k * nc];
+                for (i, row) in m.chunks_exact(cols).enumerate() {
+                    let m_slice = &row[c0..c0 + nc];
+                    for (j, zj) in local.chunks_exact_mut(nc).enumerate() {
+                        let c = q[j * rows + i];
+                        for (zv, mv) in zj.iter_mut().zip(m_slice) {
+                            *zv += c * mv;
+                        }
+                    }
+                }
+                (c0, nc, local)
+            }));
+        }
+        handles.into_iter().filter_map(|h| h.join().ok()).collect()
+    });
+    for (c0, nc, local) in partials {
+        for j in 0..k {
+            z[j * cols + c0..j * cols + c0 + nc].copy_from_slice(&local[j * nc..(j + 1) * nc]);
         }
     }
     z
@@ -244,9 +339,14 @@ pub fn randomized_svd(
     // B = Q^T M has `k` rows of `cols` values, and M is close to Q B.
     let b = times_transposed(m, rows, cols, &q);
     let mut gram = vec![0.0; k * k];
-    for (i, bi) in b.chunks_exact(cols).enumerate() {
-        for (j, bj) in b.chunks_exact(cols).enumerate() {
-            gram[i * k + j] = dot(bi, bj);
+    for i in 0..k {
+        let bi = &b[i * cols..(i + 1) * cols];
+        gram[i * k + i] = dot(bi, bi);
+        for j in i + 1..k {
+            let bj = &b[j * cols..(j + 1) * cols];
+            let v = dot(bi, bj);
+            gram[i * k + j] = v;
+            gram[j * k + i] = v;
         }
     }
     let (eigenvalues, vectors) = jacobi_eigen(&gram, k)?;
@@ -1137,5 +1237,67 @@ mod tests {
         }));
         let e = check_family(&gpt2).expect_err("gpt2");
         assert!(e.contains("GPT-2"), "{e}");
+    }
+
+    #[test]
+    fn parallel_times_and_times_transposed_match_sequential_bit_for_bit() {
+        // work = 128 * 96 * 16 = 196_608 >= PAR_WORK_THRESHOLD (131_072).
+        let (rows, cols, k) = (128, 96, 16);
+        let mut rng = Rng(42);
+        let m: Vec<f64> = (0..rows * cols).map(|_| rng.normal()).collect();
+        let x: Vec<f64> = (0..k * cols).map(|_| rng.normal()).collect();
+        let q: Vec<f64> = (0..k * rows).map(|_| rng.normal()).collect();
+
+        let got_y = super::times(&m, rows, cols, &x);
+        let mut want_y = vec![0.0; k * rows];
+        for (i, row) in m.chunks_exact(cols).enumerate() {
+            for (j, xj) in x.chunks_exact(cols).enumerate() {
+                want_y[j * rows + i] = super::dot(row, xj);
+            }
+        }
+        assert_eq!(got_y, want_y);
+
+        let got_z = super::times_transposed(&m, rows, cols, &q);
+        let mut want_z = vec![0.0; k * cols];
+        for (i, row) in m.chunks_exact(cols).enumerate() {
+            for (j, zj) in want_z.chunks_exact_mut(cols).enumerate() {
+                let c = q[j * rows + i];
+                for (zv, mv) in zj.iter_mut().zip(row) {
+                    *zv += c * mv;
+                }
+            }
+        }
+        assert_eq!(got_z, want_z);
+    }
+
+    #[test]
+    fn parallel_times_handles_non_multiple_of_four_dimensions() {
+        // Odd dimensions exercise the 4-way dot tail loop and uneven row/col splits.
+        let (rows, cols, k) = (131, 99, 13);
+        let mut rng = Rng(77);
+        let m: Vec<f64> = (0..rows * cols).map(|_| rng.normal()).collect();
+        let x: Vec<f64> = (0..k * cols).map(|_| rng.normal()).collect();
+        let q: Vec<f64> = (0..k * rows).map(|_| rng.normal()).collect();
+
+        let got_y = super::times(&m, rows, cols, &x);
+        let mut want_y = vec![0.0; k * rows];
+        for (i, row) in m.chunks_exact(cols).enumerate() {
+            for (j, xj) in x.chunks_exact(cols).enumerate() {
+                want_y[j * rows + i] = super::dot(row, xj);
+            }
+        }
+        assert_eq!(got_y, want_y);
+
+        let got_z = super::times_transposed(&m, rows, cols, &q);
+        let mut want_z = vec![0.0; k * cols];
+        for (i, row) in m.chunks_exact(cols).enumerate() {
+            for (j, zj) in want_z.chunks_exact_mut(cols).enumerate() {
+                let c = q[j * rows + i];
+                for (zv, mv) in zj.iter_mut().zip(row) {
+                    *zv += c * mv;
+                }
+            }
+        }
+        assert_eq!(got_z, want_z);
     }
 }
