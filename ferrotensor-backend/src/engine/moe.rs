@@ -339,11 +339,23 @@ impl ExpertSlots {
                 down.len()
             ));
         }
-        let bytes: Vec<u8> = gate_up
-            .iter()
-            .chain(down)
-            .flat_map(|&v| half::f16::from_f32(v).to_le_bytes())
-            .collect();
+        use half::slice::HalfFloatSliceExt;
+        const STRIP: usize = 1024;
+        let total = gate_up.len() + down.len();
+        let mut bytes = vec![0u8; total * 2];
+        let mut halves = [half::f16::ZERO; STRIP];
+        let mut out_offset = 0usize;
+        for slice in [gate_up, down] {
+            for src in slice.chunks(STRIP) {
+                let h = &mut halves[..src.len()];
+                h.convert_from_f32_slice(src);
+                let dst_slice = &mut bytes[out_offset..out_offset + src.len() * 2];
+                for (dst, &val) in dst_slice.as_chunks_mut::<2>().0.iter_mut().zip(h.iter()) {
+                    *dst = val.to_le_bytes();
+                }
+                out_offset += src.len() * 2;
+            }
+        }
         self.write_slot_bytes(ctx, slot, &bytes)
     }
 }
@@ -421,8 +433,12 @@ pub fn moe_route_skipping(
     let exps: Vec<f64> = logits.iter().map(|&v| f64::from(v - max).exp()).collect();
     let total: f64 = exps.iter().sum();
     let mut order: Vec<usize> = (0..logits.len()).collect();
-    order.sort_by(|&a, &b| exps[b].total_cmp(&exps[a]).then(a.cmp(&b)));
-    order.truncate(top_k);
+    let cmp = |&a: &usize, &b: &usize| exps[b].total_cmp(&exps[a]).then(a.cmp(&b));
+    if top_k < order.len() {
+        order.select_nth_unstable_by(top_k - 1, cmp);
+        order.truncate(top_k);
+    }
+    order.sort_unstable_by(cmp);
     let picked: f64 = order.iter().map(|&e| exps[e]).sum();
     let norm = if norm_topk_prob { picked } else { total };
     if skip_beta == 0.0 {
