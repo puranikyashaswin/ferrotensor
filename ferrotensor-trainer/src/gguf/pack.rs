@@ -1179,4 +1179,31 @@ mod tests {
         assert!(message.contains("without ferrotensor.format"), "{message}");
         std::fs::remove_dir_all(dir).unwrap();
     }
+
+    #[test]
+    fn write_own_handles_non_tile_aligned_shapes() {
+        let (n, k) = (35usize, 37usize);
+        let values: Vec<f32> = (0..n * k)
+            .map(|i| ((i * 53 % 199) as f32 - 99.0) * 0.02)
+            .collect();
+        let raw: Vec<u8> = values.iter().flat_map(|v| v.to_le_bytes()).collect();
+        let tensor = GgufTensor {
+            name: "blk.0.attn_q.weight".into(),
+            source: "model.layers.0.self_attn.q_proj.weight".into(),
+            shape: vec![n, k],
+            stored: crate::merge::Float::F32,
+            target: crate::merge::Float::F16,
+            rope_heads: None,
+            low_rank: None,
+        };
+        let mut got = Vec::new();
+        write_own(&tensor, &raw, &mut got).unwrap();
+        let mut want = Vec::with_capacity(n * k * 2);
+        for col in 0..k {
+            for r in 0..n {
+                want.extend_from_slice(&half::f16::from_f32(values[r * k + col]).to_le_bytes());
+            }
+        }
+        assert_eq!(got, want);
+    }
 }
