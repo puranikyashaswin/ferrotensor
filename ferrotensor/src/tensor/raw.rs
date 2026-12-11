@@ -432,10 +432,15 @@ impl Tensor {
             Some((ctx, input)) if n > 0 && size > 0 => {
                 let out = alloc(ctx, self.numel());
                 let params = Arg::Params([log as u32, outer as u32, size as u32, inner as u32]);
+                let (kernel, groups) = if size >= 64 {
+                    ("softmax_row", ComputeEngine::workgroup_grid(n))
+                } else {
+                    ("softmax", ComputeEngine::workgroups_1d(n))
+                };
                 ctx.dispatch(
-                    "softmax",
+                    kernel,
                     &[Arg::Buffer(input), Arg::Buffer(&out), params],
-                    ComputeEngine::workgroups_1d(n),
+                    groups,
                 );
                 self.gpu_output(out, self.shape.clone())
             }

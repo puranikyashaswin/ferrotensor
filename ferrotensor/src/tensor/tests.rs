@@ -1059,3 +1059,63 @@ fn fused_gradients_match_unfused_on_gpu() {
         out
     });
 }
+
+#[test]
+fn tiled_matmul_matches_cpu_across_tile_boundaries_on_gpu() {
+    let Some(gpu) = test_gpu() else { return };
+    let cpu = Device::cpu();
+    for (a_shape, b_shape) in [
+        (vec![1, 1], vec![1, 1]),
+        (vec![17, 31], vec![31, 53]),
+        (vec![64, 64], vec![64, 64]),
+        (vec![73, 19], vec![19, 131]),
+        (vec![3, 67, 29], vec![3, 29, 71]),
+        (vec![3, 67, 29], vec![29, 71]),
+    ] {
+        let a_cpu = seeded(&a_shape, 101, &cpu);
+        let b_cpu = seeded(&b_shape, 202, &cpu);
+        let want = a_cpu.matmul(&b_cpu).to_vec();
+        let got = a_cpu
+            .to_device(&gpu)
+            .matmul(&b_cpu.to_device(&gpu))
+            .to_vec();
+        assert_eq!(got.len(), want.len());
+        for (i, (&g, &w)) in got.iter().zip(&want).enumerate() {
+            let tol = 1e-4 + 1e-4 * w.abs();
+            assert!(
+                (g - w).abs() <= tol,
+                "matmul {a_shape:?}x{b_shape:?} idx {i}: gpu={g} cpu={w}"
+            );
+        }
+    }
+}
+
+#[test]
+fn softmax_row_matches_cpu_for_large_axes_on_gpu() {
+    let Some(gpu) = test_gpu() else { return };
+    let cpu = Device::cpu();
+    for (shape, dim) in [(vec![4, 300], 1), (vec![2, 513, 3], 1), (vec![1, 1024], 1)] {
+        let x_cpu = seeded(&shape, 303, &cpu);
+        let x_gpu = x_cpu.to_device(&gpu);
+        for log in [false, true] {
+            let want = if log {
+                x_cpu.log_softmax(dim).to_vec()
+            } else {
+                x_cpu.softmax(dim).to_vec()
+            };
+            let got = if log {
+                x_gpu.log_softmax(dim).to_vec()
+            } else {
+                x_gpu.softmax(dim).to_vec()
+            };
+            assert_eq!(got.len(), want.len());
+            for (i, (&g, &w)) in got.iter().zip(&want).enumerate() {
+                let tol = 1e-4 + 1e-4 * w.abs();
+                assert!(
+                    (g - w).abs() <= tol,
+                    "softmax(log={log}) {shape:?} dim={dim} idx {i}: gpu={g} cpu={w}"
+                );
+            }
+        }
+    }
+}

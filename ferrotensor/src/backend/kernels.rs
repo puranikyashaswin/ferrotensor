@@ -575,8 +575,60 @@ fn softmax(@builtin(global_invocation_id) gid: vec3<u32>,
     }
 }
 
-// --- Batched tiled matrix multiplication -----------------------------------
+var<workgroup> sm_part: array<f32, 256>;
+
+@compute @workgroup_size(256)
+fn softmax_row(@builtin(local_invocation_index) lid: u32,
+               @builtin(workgroup_id) wid: vec3<u32>,
+               @builtin(num_workgroups) nwg: vec3<u32>) {
+    let i = wid.x + wid.y * nwg.x;
+    if (i >= sm_p.outer * sm_p.inner) { return; }
+    let o = i / sm_p.inner;
+    let k = i % sm_p.inner;
+    let base = o * sm_p.dim * sm_p.inner + k;
+    let stride = sm_p.inner;
+    var m = bitcast<f32>(0xff800000u);
+    for (var j = lid; j < sm_p.dim; j = j + 256u) {
+        m = max(m, sm_in[base + j * stride]);
+    }
+    sm_part[lid] = m;
+    workgroupBarrier();
+    for (var half = 128u; half > 0u; half = half >> 1u) {
+        if (lid < half) {
+            sm_part[lid] = max(sm_part[lid], sm_part[lid + half]);
+        }
+        workgroupBarrier();
+    }
+    m = sm_part[0];
+    workgroupBarrier();
+    var s = 0.0;
+    for (var j = lid; j < sm_p.dim; j = j + 256u) {
+        s = s + exp(sm_in[base + j * stride] - m);
+    }
+    sm_part[lid] = s;
+    workgroupBarrier();
+    for (var half = 128u; half > 0u; half = half >> 1u) {
+        if (lid < half) {
+            sm_part[lid] = sm_part[lid] + sm_part[lid + half];
+        }
+        workgroupBarrier();
+    }
+    s = sm_part[0];
+    let log_s = log(s);
+    for (var j = lid; j < sm_p.dim; j = j + 256u) {
+        let idx = base + j * stride;
+        let z = sm_in[idx] - m;
+        if (sm_p.op == 1u) {
+            sm_out[idx] = z - log_s;
+        } else {
+            sm_out[idx] = exp(z) / s;
+        }
+    }
+}
+
+// --- Batched register-tiled 64x64 matrix multiplication ---------------------
 // out[b] = a[b] @ b[b]; flags bit 0: a is batched, bit 1: b is batched.
+// Each 16x16 workgroup computes a 64x64 output tile (4x4 per thread).
 
 struct MatmulParams {
     m: u32,
@@ -590,45 +642,86 @@ struct MatmulParams {
 @group(0) @binding(2) var<storage, read_write> mm_out: array<f32>;
 @group(0) @binding(3) var<uniform> mm_p: MatmulParams;
 
-var<workgroup> tile_a: array<array<f32, 16>, 16>;
-var<workgroup> tile_b: array<array<f32, 16>, 16>;
+var<workgroup> tile_a: array<f32, 1040>;
+var<workgroup> tile_b: array<f32, 1024>;
 
 @compute @workgroup_size(16, 16, 1)
-fn matmul(@builtin(global_invocation_id) gid: vec3<u32>,
+fn matmul(@builtin(workgroup_id) wg: vec3<u32>,
           @builtin(local_invocation_id) lid: vec3<u32>) {
-    let row = gid.y;
-    let col = gid.x;
-    let batch = gid.z;
     let m = mm_p.m;
     let k = mm_p.k;
     let n = mm_p.n;
+    let batch = wg.z;
     let a_off = select(0u, batch * m * k, (mm_p.flags & 1u) != 0u);
     let b_off = select(0u, batch * k * n, (mm_p.flags & 2u) != 0u);
     let o_off = batch * m * n;
 
-    var acc = 0.0;
+    let row_base = wg.y * 64u + lid.y;
+    let col_base = wg.x * 64u + lid.x;
+
+    var acc0 = vec4<f32>(0.0);
+    var acc1 = vec4<f32>(0.0);
+    var acc2 = vec4<f32>(0.0);
+    var acc3 = vec4<f32>(0.0);
+
     let num_tiles = (k + 15u) / 16u;
     for (var t = 0u; t < num_tiles; t = t + 1u) {
-        let ac = t * 16u + lid.x;
-        if (row < m && ac < k) {
-            tile_a[lid.y][lid.x] = mm_a[a_off + row * k + ac];
-        } else {
-            tile_a[lid.y][lid.x] = 0.0;
-        }
-        let br = t * 16u + lid.y;
-        if (br < k && col < n) {
-            tile_b[lid.y][lid.x] = mm_b[b_off + br * n + col];
-        } else {
-            tile_b[lid.y][lid.x] = 0.0;
+        let tk = t * 16u;
+        let ac = tk + lid.x;
+        let br = tk + lid.y;
+        for (var s = 0u; s < 4u; s = s + 1u) {
+            let ar = lid.y + s * 16u;
+            let gr = wg.y * 64u + ar;
+            var av = 0.0;
+            if (gr < m && ac < k) {
+                av = mm_a[a_off + gr * k + ac];
+            }
+            tile_a[lid.x * 65u + ar] = av;
+
+            let bc = lid.x + s * 16u;
+            let gc = wg.x * 64u + bc;
+            var bv = 0.0;
+            if (br < k && gc < n) {
+                bv = mm_b[b_off + br * n + gc];
+            }
+            tile_b[lid.y * 64u + bc] = bv;
         }
         workgroupBarrier();
-        for (var i = 0u; i < 16u; i = i + 1u) {
-            acc = acc + tile_a[lid.y][i] * tile_b[i][lid.x];
+
+        for (var kk = 0u; kk < 16u; kk = kk + 1u) {
+            let a_base = kk * 65u + lid.y;
+            let a0 = tile_a[a_base];
+            let a1 = tile_a[a_base + 16u];
+            let a2 = tile_a[a_base + 32u];
+            let a3 = tile_a[a_base + 48u];
+
+            let b_base = kk * 64u + lid.x;
+            let bv = vec4<f32>(
+                tile_b[b_base],
+                tile_b[b_base + 16u],
+                tile_b[b_base + 32u],
+                tile_b[b_base + 48u],
+            );
+
+            acc0 = acc0 + a0 * bv;
+            acc1 = acc1 + a1 * bv;
+            acc2 = acc2 + a2 * bv;
+            acc3 = acc3 + a3 * bv;
         }
         workgroupBarrier();
     }
-    if (row < m && col < n) {
-        mm_out[o_off + row * n + col] = acc;
+
+    let accs = array<vec4<f32>, 4>(acc0, acc1, acc2, acc3);
+    for (var ry = 0u; ry < 4u; ry = ry + 1u) {
+        let r = row_base + ry * 16u;
+        if (r < m) {
+            let row_out = o_off + r * n;
+            let v = accs[ry];
+            if (col_base < n) { mm_out[row_out + col_base] = v.x; }
+            if (col_base + 16u < n) { mm_out[row_out + col_base + 16u] = v.y; }
+            if (col_base + 32u < n) { mm_out[row_out + col_base + 32u] = v.z; }
+            if (col_base + 48u < n) { mm_out[row_out + col_base + 48u] = v.w; }
+        }
     }
 }
 

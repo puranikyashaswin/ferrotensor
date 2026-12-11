@@ -9,7 +9,7 @@ use wgpu::{BindGroup, BindGroupLayout, BindingResource, CommandEncoder, ComputeP
 use super::KERNELS_WGSL;
 
 /// Entry points compiled from [`KERNELS_WGSL`].
-pub(crate) const KERNEL_NAMES: [&str; 18] = [
+pub(crate) const KERNEL_NAMES: [&str; 19] = [
     "unary",
     "binary",
     "where_select",
@@ -17,6 +17,7 @@ pub(crate) const KERNEL_NAMES: [&str; 18] = [
     "reduce_all",
     "arg_reduce",
     "softmax",
+    "softmax_row",
     "matmul",
     "permute",
     "gather_rows",
@@ -179,11 +180,11 @@ impl ComputeEngine {
         }
     }
 
-    /// Workgroup grid for the 16x16 tiled matmul kernel.
+    /// Workgroup grid for the 64x64 register-tiled matmul kernel.
     pub fn workgroups_matmul(rows: usize, cols: usize, batch: usize) -> (u32, u32, u32) {
         (
-            (cols as u32).div_ceil(16),
-            (rows as u32).div_ceil(16),
+            (cols as u32).div_ceil(64),
+            (rows as u32).div_ceil(64),
             batch as u32,
         )
     }
