@@ -336,13 +336,18 @@ impl AutogradNode for DpoNode {
             .first()
             .copied()
             .unwrap_or(1.0);
-        self.grads
+        let unit = (upstream - 1.0).abs() <= f32::EPSILON;
+        self.logits
             .iter()
-            .map(|g| {
+            .zip(&self.grads)
+            .map(|(t, g)| {
+                if unit && (t.creator.is_some() || !t.requires_grad) {
+                    return g.clone();
+                }
                 let scaled = UnifiedTensor::empty(ctx, &g.shape);
                 scaled.set_memory_category(MemoryCategory::Loss);
                 engine.copy_tensor(ctx, g, &scaled, 0);
-                if (upstream - 1.0).abs() > f32::EPSILON {
+                if !unit {
                     engine.gradient_scale(ctx, &scaled, upstream);
                 }
                 scaled
