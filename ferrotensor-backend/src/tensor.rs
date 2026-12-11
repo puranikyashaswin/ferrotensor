@@ -784,6 +784,73 @@ impl UnifiedTensor {
         GpuCounters::add_elapsed(&context.counters.readback_nanos, start);
         Ok(res)
     }
+
+    /// Reads the leading `bytes` raw bytes of each `(tensor, bytes)` pair in
+    /// `parts` back to the host with one copy into one staging buffer, so the
+    /// queue drains once and unused buffer tails are not transferred.
+    ///
+    /// Each length is clamped to the tensor's byte size.
+    ///
+    /// # Errors
+    /// As [`to_vec`](Self::to_vec).
+    pub async fn read_many_prefixes(
+        context: &WgpuContext,
+        parts: &[(&UnifiedTensor, usize)],
+    ) -> Result<Vec<Vec<u8>>, ReadbackError> {
+        let start = Instant::now();
+        // WebGPU requires 4-byte copy sizes and offsets; copy the rounded prefix
+        // (buffers are always at least 4-byte aligned) and return the exact slice.
+        let plan: Vec<(usize, u64)> = parts
+            .iter()
+            .map(|(t, want)| {
+                let buf_size = t.size_in_bytes();
+                let clamped = (*want as u64).min(buf_size);
+                let copy_len = clamped.next_multiple_of(4).min(buf_size);
+                (clamped as usize, copy_len)
+            })
+            .collect();
+        let total: u64 = plan.iter().map(|&(_, copy_len)| copy_len).sum();
+        if total == 0 {
+            return Ok(parts.iter().map(|_| Vec::new()).collect());
+        }
+        context.counters.readbacks.fetch_add(1, Ordering::Relaxed);
+        context
+            .counters
+            .readback_bytes
+            .fetch_add(total, Ordering::Relaxed);
+        let staging = context.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("StagingPrefix"),
+            size: total,
+            usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let _counted = context
+            .memory()
+            .allocate_raw(MemoryCategory::Staging, total);
+        context.record(|encoder| {
+            let mut offset = 0u64;
+            for ((t, _), &(_, copy_len)) in parts.iter().zip(&plan) {
+                if copy_len > 0 {
+                    encoder.copy_buffer_to_buffer(&t.data.buffer, 0, &staging, offset, copy_len);
+                }
+                offset += copy_len;
+            }
+        });
+        context.flush();
+
+        let slice = staging.slice(..);
+        let data = map_for_read(context, &slice)?;
+        let mut res = Vec::with_capacity(parts.len());
+        let mut at = 0usize;
+        for &(clamped, copy_len) in &plan {
+            res.push(data[at..at + clamped].to_vec());
+            at += copy_len as usize;
+        }
+        drop(data);
+        staging.unmap();
+        GpuCounters::add_elapsed(&context.counters.readback_nanos, start);
+        Ok(res)
+    }
 }
 
 impl UnifiedTensor {
@@ -1245,5 +1312,30 @@ mod tests {
             .map(|c| f32::from_ne_bytes(*c))
             .collect();
         assert_eq!(values, vec![1.0, 4.0, 2.0, 5.0, 3.0, 6.0]);
+    }
+
+    #[test]
+    #[ignore = "needs a GPU"]
+    #[allow(clippy::unwrap_used)]
+    fn read_many_prefixes_clamps_and_aligns_each_tensor() {
+        let ctx = pollster::block_on(crate::WgpuContext::new());
+        let a_vals = [1.0f32, -2.5, 3.25, 4.0];
+        let b_vals = [10.0f32, 20.0, 30.0];
+        let a = super::UnifiedTensor::new(&ctx, &a_vals, &[4]);
+        let b = super::UnifiedTensor::new(&ctx, &b_vals, &[3]);
+        let out = pollster::block_on(super::UnifiedTensor::read_many_prefixes(
+            &ctx,
+            &[(&a, 0), (&a, 6), (&b, 8), (&b, usize::MAX)],
+        ))
+        .unwrap();
+        let a_bytes: &[u8] = bytemuck::cast_slice(&a_vals);
+        let b_bytes: &[u8] = bytemuck::cast_slice(&b_vals);
+        assert!(out[0].is_empty());
+        assert_eq!(out[1], &a_bytes[..6]);
+        assert_eq!(out[2], &b_bytes[..8]);
+        assert_eq!(out[3], b_bytes);
+        let empty =
+            pollster::block_on(super::UnifiedTensor::read_many_prefixes(&ctx, &[])).unwrap();
+        assert!(empty.is_empty());
     }
 }

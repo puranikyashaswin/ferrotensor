@@ -7,6 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+- `ferrotensor-backend` / `ferrotensor-graph`: add `UnifiedTensor::read_many_prefixes` and use it in `Qwen4Model::save_state` to copy only active KV/state prefixes in a single GPU-to-CPU sync, and reuse one read buffer across sections in `load_state`.
+
 ## [0.7.5] - 2026-12-11
 
 ### Fixed
