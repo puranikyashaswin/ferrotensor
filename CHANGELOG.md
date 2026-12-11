@@ -7,6 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+- `ferrotensor-trainer`: stream adapter and optimizer checkpoints directly to disk via `safetensors::tensor::serialize_to_file` with zero-copy little-endian byte views, removing two full in-memory copies of weights/moments during checkpoint save; batch `f16`/`bf16` conversion in `merge` and `load_lora_checkpoint` via `HalfFloatSliceExt` and write `pretrain` tensors in bulk.
+
 ## [0.7.5] - 2026-12-11
 
 ### Fixed
