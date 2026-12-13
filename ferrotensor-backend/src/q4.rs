@@ -236,19 +236,128 @@ pub fn quantize(data: &[f32], k: usize, n: usize, group: Q4Group) -> Result<Vec<
         return Ok(words);
     }
     let nib = nib_words(k, n, group);
+    // When `k` is a multiple of `group`, columns are independent: transpose
+    // column bands in cache-local 32x32 tiles across threads to avoid reading
+    // `data` twice at stride `n`.
+    if k.is_multiple_of(group.0) {
+        let (codes, scales) = words.split_at_mut(nib);
+        let groups_per_col = k / group.0;
+        let words_per_col = k / 8;
+        let cols_per_chunk = (CHUNK_ELEMENTS / k).max(1);
+        let items: Vec<_> = (0..n)
+            .step_by(cols_per_chunk)
+            .zip(codes.chunks_mut(cols_per_chunk * words_per_col))
+            .zip(scales.chunks_mut(cols_per_chunk * groups_per_col))
+            .map(|((col0, codes), scales)| (col0, (col0 + cols_per_chunk).min(n), codes, scales))
+            .collect();
+        let results = crate::par::map(items, |(col0, col1, codes, scales)| {
+            quantize_transposed_cols(data, k, n, group, col0, col1, codes, scales)
+        });
+        for result in results {
+            result?;
+        }
+        return Ok(words);
+    }
     // Storage index `s` holds logical element [s % k][s / k].
     let at = |s: usize| data[(s % k) * n + s / k];
+    let mut buf = [0.0f32; 128];
     for g in 0..groups(k, n, group) {
-        let range = g * group.0..((g + 1) * group.0).min(numel);
-        let (mn, mx) = min_max(range.clone().map(at));
+        let start = g * group.0;
+        let end = (start + group.0).min(numel);
+        let len = end - start;
+        for (dst, s) in buf[..len].iter_mut().zip(start..end) {
+            *dst = at(s);
+        }
+        let values = &buf[..len];
+        let (mn, mx) = min_max(values.iter().copied());
         let (s16, m16) = group_scale(g, mn, mx)?;
         let (scale, min) = (s16.to_f32(), m16.to_f32());
-        for s in range {
-            words[s / 8] |= code(at(s), scale, min) << (4 * (s % 8));
+        for (j, &v) in values.iter().enumerate() {
+            let s = start + j;
+            words[s / 8] |= code(v, scale, min) << (4 * (s % 8));
         }
         words[nib + g] = u32::from(s16.to_bits()) | (u32::from(m16.to_bits()) << 16);
     }
     Ok(words)
+}
+
+/// Transposes columns `col0..col1` of row-major `[k, n]` `data` in 32-column
+/// cache-local tiles and quantises their contiguous groups.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal worker sharing slice partitions from quantize"
+)]
+fn quantize_transposed_cols(
+    data: &[f32],
+    k: usize,
+    n: usize,
+    group: Q4Group,
+    col0: usize,
+    col1: usize,
+    codes: &mut [u32],
+    scales: &mut [u32],
+) -> Result<(), Q4Error> {
+    const TILE: usize = 32;
+    let groups_per_col = k / group.0;
+    let words_per_col = k / 8;
+    let mut band = vec![0.0f32; TILE.min(col1 - col0) * k];
+    let mut c = col0;
+    while c < col1 {
+        let cols = TILE.min(col1 - c);
+        let mut r0 = 0;
+        while r0 < k {
+            let rows = TILE.min(k - r0);
+            for r in 0..rows {
+                let src = &data[(r0 + r) * n + c..(r0 + r) * n + c + cols];
+                for (dc, &v) in src.iter().enumerate() {
+                    band[dc * k + r0 + r] = v;
+                }
+            }
+            r0 += rows;
+        }
+        let rel = c - col0;
+        let band_codes = &mut codes[rel * words_per_col..(rel + cols) * words_per_col];
+        let band_scales = &mut scales[rel * groups_per_col..(rel + cols) * groups_per_col];
+        quantize_storage_groups(
+            &band[..cols * k],
+            group,
+            c * groups_per_col,
+            band_codes,
+            band_scales,
+        )?;
+        c += cols;
+    }
+    Ok(())
+}
+
+/// Quantises contiguous storage-order `src` into `codes` and `scales`,
+/// starting at group index `first_group`. Assumes `src` is already finite.
+fn quantize_storage_groups(
+    src: &[f32],
+    group: Q4Group,
+    first_group: usize,
+    codes: &mut [u32],
+    scales: &mut [u32],
+) -> Result<(), Q4Error> {
+    for (g, ((values, group_codes), scale_word)) in src
+        .chunks(group.0)
+        .zip(codes.chunks_mut(group.0 / 8))
+        .zip(scales)
+        .enumerate()
+    {
+        let (mn, mx) = min_max(values.iter().copied());
+        let (s16, m16) = group_scale(first_group + g, mn, mx)?;
+        let (scale, min) = (s16.to_f32(), m16.to_f32());
+        for (word_slot, eight) in group_codes.iter_mut().zip(values.chunks(8)) {
+            let mut word = 0u32;
+            for (lane, &v) in eight.iter().enumerate() {
+                word |= code(v, scale, min) << (4 * lane);
+            }
+            *word_slot = word;
+        }
+        *scale_word = u32::from(s16.to_bits()) | (u32::from(m16.to_bits()) << 16);
+    }
+    Ok(())
 }
 
 /// Source elements one piece of [`quantize_rows`] work covers: enough to
@@ -330,21 +439,7 @@ fn quantize_chunk(
             value: src[i],
         });
     }
-    for (g, ((values, group_codes), scale_word)) in src
-        .chunks(group.0)
-        .zip(codes.chunks_mut(group.0 / 8))
-        .zip(scales)
-        .enumerate()
-    {
-        let (mn, mx) = min_max(values.iter().copied());
-        let (s16, m16) = group_scale(first_group + g, mn, mx)?;
-        let (scale, min) = (s16.to_f32(), m16.to_f32());
-        for (j, &v) in values.iter().enumerate() {
-            group_codes[j / 8] |= code(v, scale, min) << (4 * (j % 8));
-        }
-        *scale_word = u32::from(s16.to_bits()) | (u32::from(m16.to_bits()) << 16);
-    }
-    Ok(())
+    quantize_storage_groups(src, group, first_group, codes, scales)
 }
 
 /// Decode the output of [`quantize`] back to row-major `[k, n]` f32.
@@ -355,14 +450,87 @@ pub fn dequantize(words: &[u32], k: usize, n: usize, group: Q4Group) -> Vec<f32>
         packed_words(k, n, group),
         "q4::dequantize: wrong number of words for {k} x {n}"
     );
-    let nib = nib_words(k, n, group);
     let mut out = vec![0.0f32; numel];
-    for s in 0..numel {
-        let q = (words[s / 8] >> (4 * (s % 8))) & 15;
-        let sm = words[nib + s / group.0];
+    if numel == 0 {
+        return out;
+    }
+    let nib = nib_words(k, n, group);
+    let scales = &words[nib..];
+    // When `k` is a multiple of `group`, row bands aligned to `group` are
+    // independent: decode each group's scale/min once and write row-major
+    // output in cache-local 32-column tiles across threads.
+    if k.is_multiple_of(group.0) {
+        const TILE: usize = 32;
+        let groups_per_col = k / group.0;
+        let words_per_col = k / 8;
+        let rows_per_chunk = (CHUNK_ELEMENTS / n.max(1))
+            .max(group.0)
+            .next_multiple_of(group.0);
+        let items: Vec<_> = (0..k)
+            .step_by(rows_per_chunk)
+            .zip(out.chunks_mut(rows_per_chunk * n))
+            .collect();
+        crate::par::map(items, |(r0, out_chunk)| {
+            let rows = out_chunk.len() / n;
+            let mut tile = vec![0.0f32; TILE.min(n) * rows];
+            let mut col0 = 0;
+            while col0 < n {
+                let cols = TILE.min(n - col0);
+                for dc in 0..cols {
+                    let col = col0 + dc;
+                    let col_words = &words[col * words_per_col + r0 / 8..];
+                    let col_scales = &scales[col * groups_per_col + r0 / group.0..];
+                    let dst = &mut tile[dc * rows..(dc + 1) * rows];
+                    let g_count = rows / group.0;
+                    let words_per_group = group.0 / 8;
+                    for g in 0..g_count {
+                        let sm = col_scales[g];
+                        let scale = half::f16::from_bits(sm as u16).to_f32();
+                        let min = half::f16::from_bits((sm >> 16) as u16).to_f32();
+                        let g_words = &col_words[g * words_per_group..(g + 1) * words_per_group];
+                        let g_dst = &mut dst[g * group.0..(g + 1) * group.0];
+                        for (&word, eight) in g_words.iter().zip(g_dst.as_chunks_mut::<8>().0) {
+                            for (lane, slot) in eight.iter_mut().enumerate() {
+                                let q = (word >> (4 * lane)) & 15;
+                                *slot = (q as f32) * scale + min;
+                            }
+                        }
+                    }
+                }
+                for r in 0..rows {
+                    let dst_row = &mut out_chunk[r * n + col0..r * n + col0 + cols];
+                    for (dc, slot) in dst_row.iter_mut().enumerate() {
+                        *slot = tile[dc * rows + r];
+                    }
+                }
+                col0 += cols;
+            }
+        });
+        return out;
+    }
+    let mut s = 0usize;
+    for (g, &sm) in scales.iter().enumerate() {
         let scale = half::f16::from_bits(sm as u16).to_f32();
         let min = half::f16::from_bits((sm >> 16) as u16).to_f32();
-        out[(s % k) * n + s / k] = (q as f32) * scale + min;
+        let end = ((g + 1) * group.0).min(numel);
+        while s + 8 <= end {
+            let word = words[s / 8];
+            for lane in 0..8usize {
+                let idx = s + lane;
+                let q = (word >> (4 * lane)) & 15;
+                out[(idx % k) * n + idx / k] = (q as f32) * scale + min;
+            }
+            s += 8;
+        }
+        if s < end {
+            let word = words[s / 8];
+            for lane in 0..(end - s) {
+                let idx = s + lane;
+                let q = (word >> (4 * lane)) & 15;
+                out[(idx % k) * n + idx / k] = (q as f32) * scale + min;
+            }
+            s = end;
+        }
     }
     out
 }
