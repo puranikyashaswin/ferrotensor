@@ -7,6 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+- `ferrotensor-backend`: unify `flash_coop.wgsl` (16x16) and `flash_coop8.wgsl` (8x8) into a single tile-parameterized WGSL emitter (`engine/flash_coop_gen.rs`), cutting ~1,600 lines of duplicated shader code while keeping all 16x16 (`32`/`64` rows) and Apple Metal 8x8 (`32` rows) cooperative-matrix variants identical in geometry and memory footprint.
+
 ## [0.7.5] - 2026-12-11
 
 ### Fixed
