@@ -583,7 +583,7 @@ impl ComputeEngine {
             .shader_checks()
             .module(&ctx.device, "Kernels", combined_src);
         let k = |entry: &'static str| Kernel::new(ctx, &module, entry);
-        let limits = ctx.device.limits();
+        let profile = ctx.profile();
 
         Self {
             matmul: k("matmul_blocked"),
@@ -652,26 +652,24 @@ impl ComputeEngine {
             flash_group_sum: k("flash_group_sum"),
             split_reduce: k("matmul_split_reduce"),
             small_m: Mutex::new(HashMap::new()),
-            small_m_max_bytes: limits.max_compute_workgroup_storage_size,
-            small_m_max_threads: limits
-                .max_compute_invocations_per_workgroup
-                .min(limits.max_compute_workgroup_size_x),
-            split_target: small_m::split_target(ctx.adapter.get_info().device_type),
+            small_m_max_bytes: profile.max_workgroup_storage_bytes,
+            small_m_max_threads: profile.max_workgroup_threads,
+            split_target: profile.fill_target_workgroups(),
             // On an Apple M2 a LoRA step of SmolLM2-135M (rank 8, 8 sequences)
             // took 1.26 s with the thin kernel for the gradient products and
             // 1.03 s with the tile kernel (3 December 2026).
-            transposed_a_skips_thin: ctx.adapter.get_info().backend == wgpu::Backend::Metal,
+            transposed_a_skips_thin: profile.is_metal(),
             // On an Apple M2 the small-M kernel ran the LM-head product of a
             // SmolLM2-135M LoRA step (168 rows, K 576, N 49,152) at about 77
             // GFLOP/s, 123 ms, where the tile kernel runs the base projections
             // at about 650 GFLOP/s; at batch 2 every projection took it, about
             // 6 ms a call (3 December 2026).
-            small_m_skips: ctx.adapter.get_info().backend == wgpu::Backend::Metal,
+            small_m_skips: profile.is_metal(),
             decode_matvec: decode_matvec::DecodeMatvec::new(ctx),
             q4_fast: matvec_q4_fast::Q4Fast::new(),
             decode_wide: decode_matvec_wide::DecodeWide::default(),
             decode_mode: decode_matvec_wide::DecodeMode::from_env(),
-            decode_metal: ctx.adapter.get_info().backend == wgpu::Backend::Metal,
+            decode_metal: profile.is_metal(),
             multirow: multirow::MultiRow::default(),
             multirow_mode: multirow::MultirowMode::from_env(),
             decode_nk: decode_matvec_nk::DecodeNk::default(),
@@ -685,10 +683,7 @@ impl ComputeEngine {
             qwen4_attn: std::sync::OnceLock::new(),
             qwen4_idx: std::sync::OnceLock::new(),
             moe: std::sync::OnceLock::new(),
-            coop: coop::Coop::new(
-                ctx,
-                small_m::split_target(ctx.adapter.get_info().device_type),
-            ),
+            coop: coop::Coop::new(ctx, profile.fill_target_workgroups()),
             skinny: Mutex::new(HashMap::new()),
             fused_ref: Mutex::new(HashMap::new()),
             lora_group: Mutex::new(HashMap::new()),

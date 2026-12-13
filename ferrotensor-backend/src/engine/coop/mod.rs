@@ -56,8 +56,8 @@ pub(super) use fused::{params_vec4s as kind_params_vec4s, reference_source};
 pub(super) use loader::{LoaderKind, MAX_SOURCES, SOURCE_BINDING};
 use mainloop::main_loop;
 use plan::{grid_fits, plan, plan_fused, plan_metal, split_k};
+use tiles::PAD;
 pub use tiles::{CoopConfig, CoopTile};
-use tiles::{PAD, SUBGROUP};
 
 /// Fewest output rows routed to the kernel: a single row is a decode step and
 /// stays on the matvec (592 us against 600 us for the head on an A10G). From 2
@@ -243,22 +243,13 @@ pub(super) enum Frag {
 /// f32 (wgpu-hal reports its subgroup size as 4 to 64, and Apple GPUs run 32
 /// wide simdgroups, which the kernel's `warp = li / 32u` needs).
 fn device_supports(ctx: &WgpuContext) -> Option<Frag> {
-    let wanted = wgpu::Features::SHADER_F16 | wgpu::Features::EXPERIMENTAL_COOPERATIVE_MATRIX;
-    if !ctx.device.features().contains(wanted) {
+    if !ctx.profile().has_f16 {
         return None;
     }
-    let info = ctx.adapter.get_info();
-    let has = |size: u32| {
-        ctx.cooperative_matrix().iter().any(|c| {
-            (c.m, c.n, c.k) == (size, size, size) && c.ab_type == "f16" && c.cr_type == "f32"
-        })
-    };
-    if info.subgroup_min_size == SUBGROUP && info.subgroup_max_size == SUBGROUP && has(16) {
-        Some(Frag::Sixteen)
-    } else if info.backend == wgpu::Backend::Metal && info.name.starts_with("Apple") && has(8) {
-        Some(Frag::Eight)
-    } else {
-        None
+    match ctx.profile().coop_geometry {
+        crate::CoopGeometry::Tile16x16 => Some(Frag::Sixteen),
+        crate::CoopGeometry::Tile8x8 => Some(Frag::Eight),
+        crate::CoopGeometry::None => None,
     }
 }
 
@@ -270,7 +261,7 @@ impl Coop {
         if policy == crate::adapters::CoopPolicy::Off {
             return None;
         }
-        let limits = ctx.device.limits();
+        let profile = ctx.profile();
         let tuner = Tuner::from_env(
             &|name| std::env::var(name).ok(),
             (true, ctx.has_timestamps()),
@@ -286,11 +277,9 @@ impl Coop {
             forced: policy == crate::adapters::CoopPolicy::Forced,
             refused: AtomicBool::new(false),
             target,
-            tuned: ctx.adapter.get_info().device_type == wgpu::DeviceType::DiscreteGpu,
-            max_bytes: limits.max_compute_workgroup_storage_size,
-            max_threads: limits
-                .max_compute_invocations_per_workgroup
-                .min(limits.max_compute_workgroup_size_x),
+            tuned: profile.is_discrete(),
+            max_bytes: profile.max_workgroup_storage_bytes,
+            max_threads: profile.max_workgroup_threads,
             immediates: ctx.uses_immediates(),
             tuner: tuner.map(Mutex::new),
         })

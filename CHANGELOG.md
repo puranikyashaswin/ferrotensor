@@ -7,6 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- `ferrotensor-backend`: add `DeviceProfile` and `CoopGeometry` (exposed via `WgpuContext::profile()`) to capture adapter backend, device class, unified-memory status, fixed subgroup size, cooperative-matrix geometry, workgroup limits, and dispatch-policy defaults once at device creation, wiring `ComputeEngine`, `DecodeMatvec`, and `Coop` to read the shared profile.
+
 ## [0.7.5] - 2026-12-11
 
 ### Fixed
