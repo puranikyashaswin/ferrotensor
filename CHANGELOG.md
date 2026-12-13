@@ -7,6 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+- With `FERROTENSOR_AUTOTUNE=1`, products of more than 256 rows could settle on tiles slower than the static pick. Such a product comes once per layer, so it took all its timings in the first one or two steps of a run, while kernels were still being compiled and the GPU ran at a low clock, and its candidates, ordered by how full the last wave of workgroups is, were tiles 32 or 64 wide besides the static pick. Above 256 rows a product now takes one timing at a time, a candidate's time is the fastest of its timings, and the candidates are the largest tiles first, with K also split into 2 and 4 slices. Products of up to 256 rows are tuned as before. A cache file written before keeps its choices until the version in its first line changes, or with `FERROTENSOR_AUTOTUNE=retune`.
+
 ## [0.7.5] - 2026-12-11
 
 ### Fixed
