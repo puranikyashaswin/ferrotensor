@@ -138,6 +138,22 @@ impl PackedRows {
     }
 }
 
+/// `h = x + delta` and the norm of `h`: one kernel for an RMSNorm, two for a
+/// LayerNorm (its bias keeps it out of the fused kernel).
+fn add_then_norm(
+    engine: &ComputeEngine,
+    x: &Tensor,
+    delta: &Tensor,
+    norm: &RMSNorm,
+) -> (Tensor, Tensor) {
+    if norm.bias.is_none() {
+        return Tensor::add_rms_norm(x, delta, &norm.weight, norm.eps, engine);
+    }
+    let h = Tensor::add(x, delta, engine);
+    let normed = norm.forward(engine, &h);
+    (h, normed)
+}
+
 impl Lfm2Block {
     /// Runs the block; `pos`, `cache` and `mask` are used by attention layers.
     /// No attention dropout (evaluation).
@@ -213,6 +229,56 @@ impl Lfm2Block {
         self.mlp.forward_residual(engine, (&m, &h), in_place)
     }
 
+    /// The block of a pass without a cache, with its two residual adds
+    /// folded into the norms that follow them.
+    ///
+    /// `normed` is `operator_norm(x)` when the previous block already
+    /// computed it (`None` computes it here). With `next`, the operator norm
+    /// of the following block, the second residual add and that norm run in
+    /// one kernel and the second returned tensor is the norm's output, to be
+    /// passed as `normed` to the next block. Every value has the bits of
+    /// [`forward_with_dropout`](Self::forward_with_dropout) and the autograd
+    /// graph is the same; a norm with a bias (LayerNorm) is run apart.
+    fn forward_chained(
+        &self,
+        engine: &ComputeEngine,
+        x: &Tensor,
+        normed: Option<Tensor>,
+        (pos, mask): (usize, Option<&UnifiedTensor>),
+        dropout_seed: Option<u64>,
+        next: Option<&RMSNorm>,
+    ) -> (Tensor, Option<Tensor>) {
+        let n = normed.unwrap_or_else(|| self.operator_norm.forward(engine, x));
+        let delta = match &self.op {
+            Lfm2LayerOp::Conv(conv) => conv.forward(engine, &n),
+            Lfm2LayerOp::Attention(attn) => {
+                attn.forward_with_dropout(engine, &n, pos, None, mask, dropout_seed)
+            }
+        };
+        self.mlp_residual(engine, x, &delta, next)
+    }
+
+    /// `h = x + delta`, the MLP of `norm(h)` and `h + mlp`, with each add and
+    /// the norm after it in one kernel: see [`forward_chained`](Self::forward_chained).
+    fn mlp_residual(
+        &self,
+        engine: &ComputeEngine,
+        x: &Tensor,
+        delta: &Tensor,
+        next: Option<&RMSNorm>,
+    ) -> (Tensor, Option<Tensor>) {
+        let (h, m) = add_then_norm(engine, x, delta, &self.ffn_norm);
+        let mlp_out = self.mlp.forward(engine, &m);
+        match next {
+            Some(next) if next.bias.is_none() => {
+                let (out, normed) =
+                    Tensor::add_rms_norm(&h, &mlp_out, &next.weight, next.eps, engine);
+                (out, Some(normed))
+            }
+            _ => (Tensor::add(&h, &mlp_out, engine), None),
+        }
+    }
+
     /// The block on the real rows `x` (`[rows, hidden]`) of a batch padded
     /// on the right, laid out as `packed` says. Attention runs on the padded
     /// `[batch, seq, hidden]` layout with zeros at the pads (it is causal, so
@@ -226,20 +292,34 @@ impl Lfm2Block {
         packed: &PackedRows,
         dropout_seed: Option<u64>,
     ) -> Option<Tensor> {
+        Some(
+            self.forward_packed_chained(engine, x, (None, None), packed, dropout_seed)?
+                .0,
+        )
+    }
+
+    /// [`forward_packed`](Self::forward_packed) with the residual adds folded
+    /// into the norms that follow them, as in
+    /// [`forward_chained`](Self::forward_chained): `normed` and `next` are
+    /// the block's own operator norm already computed and the next block's
+    /// norm, in that order.
+    fn forward_packed_chained(
+        &self,
+        engine: &ComputeEngine,
+        x: &Tensor,
+        (normed, next): (Option<Tensor>, Option<&RMSNorm>),
+        packed: &PackedRows,
+        dropout_seed: Option<u64>,
+    ) -> Option<(Tensor, Option<Tensor>)> {
         let Lfm2LayerOp::Attention(attn) = &self.op else {
             return None;
         };
-        let n = self.operator_norm.forward(engine, x);
+        let n = normed.unwrap_or_else(|| self.operator_norm.forward(engine, x));
         let padded = Tensor::scatter_rows(&n, &packed.rows, packed.batch * packed.seq, engine)?;
         let padded = Tensor::unflatten_last(&padded, packed.batch, packed.seq);
         let attended = attn.forward_with_dropout(engine, &padded, 0, None, None, dropout_seed);
-        let h = Tensor::add(
-            x,
-            &Tensor::gather_rows(&attended, &packed.rows, engine)?,
-            engine,
-        );
-        let m = self.ffn_norm.forward(engine, &h);
-        Some(self.mlp.forward_residual(engine, (&m, &h), false))
+        let delta = Tensor::gather_rows(&attended, &packed.rows, engine)?;
+        Some(self.mlp_residual(engine, x, &delta, next))
     }
 
     /// Trainable tensors (weights, then any LoRA adapters).
@@ -942,6 +1022,7 @@ impl Lfm2Model {
         mask: Option<&UnifiedTensor>,
         dropout_seed: Option<u64>,
     ) -> Tensor {
+        let mut normed = None;
         for (i, layer) in self.layers.iter().enumerate() {
             let layer_cache = cache.as_ref().map(|c| &c.layers[i]);
             let seed = dropout_seed.map(|s| crate::dropout::layer_seed(s, i));
@@ -950,10 +1031,41 @@ impl Lfm2Model {
                 // may add into it. `run_block` does no more than the block
                 // for a pass with a cache.
                 Some(c) => layer.forward_owned(engine, x, (pos, Some(c), mask)),
-                None => self.run_block(layer, engine, &x, pos, None, mask, seed),
+                None => {
+                    let (out, next) =
+                        self.run_block_chained(i, engine, &x, normed.take(), (pos, mask), seed);
+                    normed = next;
+                    out
+                }
             };
         }
         x
+    }
+
+    /// [`run_block`](Self::run_block) for block `i` of a pass without a cache,
+    /// with the residual add that ends the block folded into the operator
+    /// norm of block `i + 1`: `normed` is that norm for this block's input,
+    /// when the block before it computed it, and the second value is the
+    /// norm for the next block's input. A checkpointed block keeps its own
+    /// boundary and computes both norms apart.
+    fn run_block_chained(
+        &self,
+        i: usize,
+        engine: &ComputeEngine,
+        x: &Tensor,
+        normed: Option<Tensor>,
+        (pos, mask): (usize, Option<&UnifiedTensor>),
+        dropout_seed: Option<u64>,
+    ) -> (Tensor, Option<Tensor>) {
+        let layer = &self.layers[i];
+        if self.checkpoint_blocks {
+            return (
+                self.run_block(layer, engine, x, pos, None, mask, dropout_seed),
+                None,
+            );
+        }
+        let next = self.layers.get(i + 1).map(|l| &l.operator_norm);
+        layer.forward_chained(engine, x, normed, (pos, mask), dropout_seed, next)
     }
 
     /// Whether [`forward_token_buffer`](Self::forward_token_buffer) can run
@@ -1191,14 +1303,23 @@ impl Lfm2Model {
         let ctx = self.embed_tokens.ctx.clone();
         let x = self.embed(engine, &ctx, rows, 0);
         let mut x = Tensor::gather_rows(&x, &packed.rows, engine)?;
+        let mut normed = None;
         for (i, layer) in self.layers.iter().enumerate() {
             let seed = dropout_seed.map(|s| crate::dropout::layer_seed(s, i));
-            x = self.run_block_packed(layer, engine, &x, &packed, seed)?;
+            let next = self.layers.get(i + 1).map(|l| &l.operator_norm);
+            let (out, next_normed) =
+                self.run_block_packed(layer, engine, (&x, normed.take()), (&packed, next), seed)?;
+            x = out;
+            normed = next_normed;
         }
         Some((x, head))
     }
 
-    /// [`run_block`](Self::run_block) for [`Lfm2Block::forward_packed`].
+    /// [`run_block`](Self::run_block) for [`Lfm2Block::forward_packed_chained`]:
+    /// `normed` is the block's operator norm when the block before it
+    /// computed it, and `next` the operator norm of the block after it, whose
+    /// output comes back as the second value. A checkpointed block keeps its
+    /// boundary and returns no norm.
     #[expect(
         clippy::expect_used,
         reason = "the replay runs the attention block of the first pass on the same f32 rows"
@@ -1207,17 +1328,18 @@ impl Lfm2Model {
         &self,
         layer: &Lfm2Block,
         engine: &ComputeEngine,
-        x: &Tensor,
-        packed: &PackedRows,
+        (x, normed): (&Tensor, Option<Tensor>),
+        (packed, next): (&PackedRows, Option<&RMSNorm>),
         dropout_seed: Option<u64>,
-    ) -> Option<Tensor> {
+    ) -> Option<(Tensor, Option<Tensor>)> {
         if !self.checkpoint_blocks || !matches!(layer.op, Lfm2LayerOp::Attention(_)) {
-            return layer.forward_packed(engine, x, packed, dropout_seed);
+            let next = if self.checkpoint_blocks { None } else { next };
+            return layer.forward_packed_chained(engine, x, (normed, next), packed, dropout_seed);
         }
         let block = layer.clone();
         let params = block.params();
         let packed = packed.clone();
-        ferrotensor_autograd::checkpoint_with_params(
+        let out = ferrotensor_autograd::checkpoint_with_params(
             vec![x.clone()],
             &params,
             move |inputs, eng| {
@@ -1227,7 +1349,8 @@ impl Lfm2Model {
             },
             engine,
         )
-        .pop()
+        .pop()?;
+        Some((out, None))
     }
 
     /// The embedding and every block for a batch: `[batch, seq, hidden]`.
@@ -1248,9 +1371,12 @@ impl Lfm2Model {
         );
         let ctx = self.embed_tokens.ctx.clone();
         let mut x = self.embed(engine, &ctx, rows, 0);
-        for (i, layer) in self.layers.iter().enumerate() {
+        let mut normed = None;
+        for i in 0..self.layers.len() {
             let seed = dropout_seed.map(|s| crate::dropout::layer_seed(s, i));
-            x = self.run_block(layer, engine, &x, 0, None, None, seed);
+            let (out, next) = self.run_block_chained(i, engine, &x, normed.take(), (0, None), seed);
+            x = out;
+            normed = next;
         }
         x
     }
