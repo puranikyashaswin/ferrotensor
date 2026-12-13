@@ -443,7 +443,7 @@ impl<'a> Lfm2ModelBuilder<'a> {
         let has_lora = self.lora_config.as_ref().is_some_and(|cfg| {
             cfg.target_modules
                 .iter()
-                .any(|m| "lm_head".contains(m.as_str()))
+                .any(|m| lora_target_matches(m, "lm_head"))
         });
         if self.trainable_base
             || self.linear_dtype() != DType::FP16
@@ -515,7 +515,7 @@ impl<'a> Lfm2ModelBuilder<'a> {
             if lora_cfg
                 .target_modules
                 .iter()
-                .any(|m| module_name.contains(m.as_str()))
+                .any(|m| lora_target_matches(m, module_name))
             {
                 let shape = &linear.weight.data.shape;
                 let lora = LoRAAdapter::new_seeded(
@@ -1251,6 +1251,23 @@ pub fn load_lfm2_model(
     builder.build().map_err(|e| e.to_string())
 }
 
+/// Whether the LoRA target `target` selects the module `module_name`.
+///
+/// A split module is named by its own projection (`q_proj`, `lm_head`), and a
+/// target selects it when it is a substring of that name, as it always has.
+/// A module cut out of a fused weight is named `fused.own` (`qkv_proj.k_proj`,
+/// `gate_up_proj.up_proj`). It is selected by the name of the fused weight,
+/// which must match whole, or by a substring of its own name. The fused name
+/// is never searched for a substring: `v_proj` is inside `qkv_proj` and
+/// `up_proj` is inside `gate_up_proj`, but neither may select the wrong
+/// parts.
+fn lora_target_matches(target: &str, module_name: &str) -> bool {
+    match module_name.rsplit_once('.') {
+        Some((fused, own)) => target == fused || own.contains(target),
+        None => module_name.contains(target),
+    }
+}
+
 /// The generator seed of the adapter on `module_name` in the layer with seed
 /// `layer_seed` (`layer_idx + 1`; `0` for `lm_head`).
 ///
@@ -1277,7 +1294,9 @@ fn lora_seed(layer_seed: u64, module_name: &str) -> u64 {
 #[cfg(test)]
 #[allow(clippy::expect_used)]
 mod tests {
-    use super::{lora_seed, module_matches, split_columns, Q4Group, Q4Selection};
+    use super::{
+        lora_seed, lora_target_matches, module_matches, split_columns, Q4Group, Q4Selection,
+    };
 
     #[test]
     fn lora_seed_is_pinned() {
@@ -1286,6 +1305,73 @@ mod tests {
         assert_eq!(lora_seed(1, "o_proj"), 0xfabf_d797_7f14_3d7c);
         assert_eq!(lora_seed(2, "q_proj"), 0x4bae_9242_648e_2fc1);
         assert_eq!(lora_seed(0, "lm_head"), 0x6d1a_1dff_acc3_0def);
+    }
+
+    /// The modules of `names` that `targets` select.
+    fn lora_selected<'a>(targets: &[&str], names: &[&'a str]) -> Vec<&'a str> {
+        names
+            .iter()
+            .copied()
+            .filter(|name| targets.iter().any(|t| lora_target_matches(t, name)))
+            .collect()
+    }
+
+    #[test]
+    fn lora_targets_pick_exactly_q_and_v_on_both_layouts() {
+        // The names the builder passes: a fused qkv_proj is cut into
+        // `qkv_proj.<own name>`, and a split checkpoint uses the own names.
+        let fused = [
+            "qkv_proj.q_proj",
+            "qkv_proj.k_proj",
+            "qkv_proj.v_proj",
+            "o_proj",
+            "gate_up_proj.gate_proj",
+            "gate_up_proj.up_proj",
+            "down_proj",
+            "lm_head",
+        ];
+        let split = [
+            "q_proj",
+            "k_proj",
+            "v_proj",
+            "o_proj",
+            "gate_proj",
+            "up_proj",
+            "down_proj",
+            "lm_head",
+        ];
+        assert_eq!(
+            lora_selected(&["q_proj", "v_proj"], &fused),
+            ["qkv_proj.q_proj", "qkv_proj.v_proj"]
+        );
+        assert_eq!(
+            lora_selected(&["q_proj", "v_proj"], &split),
+            ["q_proj", "v_proj"]
+        );
+        assert_eq!(
+            lora_selected(&["up_proj"], &fused),
+            ["gate_up_proj.up_proj"]
+        );
+        assert_eq!(lora_selected(&["up_proj"], &split), ["up_proj"]);
+    }
+
+    #[test]
+    fn lora_target_names_the_fused_weight_whole_or_a_part_of_it() {
+        let fused = [
+            "qkv_proj.q_proj",
+            "qkv_proj.k_proj",
+            "qkv_proj.v_proj",
+            "gate_up_proj.gate_proj",
+            "gate_up_proj.up_proj",
+        ];
+        assert_eq!(lora_selected(&["qkv_proj"], &fused), &fused[..3]);
+        assert_eq!(lora_selected(&["gate_up_proj"], &fused), &fused[3..]);
+        // A shorter piece of the fused name selects nothing in it.
+        assert!(lora_selected(&["kv_proj", "qkv"], &fused).is_empty());
+        // Substring targets of a split name keep working, as on develop.
+        assert!(lora_target_matches("proj", "q_proj"));
+        assert!(lora_target_matches("head", "lm_head"));
+        assert!(!lora_target_matches("q_proj", "k_proj"));
     }
 
     #[test]
