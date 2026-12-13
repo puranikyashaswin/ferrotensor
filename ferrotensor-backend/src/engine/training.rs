@@ -236,15 +236,7 @@ impl ComputeEngine {
         offset: usize,
         dst: &UnifiedTensor,
     ) {
-        ctx.record(|encoder| {
-            encoder.copy_buffer_to_buffer(
-                flat.buffer(),
-                (offset * 4) as u64,
-                dst.buffer(),
-                0,
-                dst.size_in_bytes(),
-            );
-        });
+        self.copy_tensor_slice(ctx, flat, offset * 4, dst, 0, dst.size_in_bytes() as usize);
     }
 
     /// Per-element squared error `out = 0.5 * (pred - target)^2` (not reduced).
