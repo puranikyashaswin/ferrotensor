@@ -16,7 +16,7 @@
 
 use crate::checkpoint::LoraCheckpoint;
 use crate::merge::{adapters_by_target, write_through_temp_file, Float, LowRank};
-use ferrotensor_graph::family::family_spec;
+use ferrotensor_graph::family::{family_spec, Act};
 use ferrotensor_graph::rope::rope_scaling;
 use ferrotensor_loader::{Lfm2Config, ModelLoader, WeightsContext};
 use serde_json::Value as Json;
@@ -730,6 +730,17 @@ fn prepare_export<'a>(
         )
     })?;
     let spec = family_spec(&config).map_err(|e| format!("{}: {e}", config_path.display()))?;
+    // `family_spec` accepts the GELU and ReLU gates that the forward pass
+    // runs, but llama.cpp always runs a Llama or Qwen2 MLP with SiLU, so such
+    // a file would load and give wrong logits.
+    if spec.act != Act::Silu {
+        return Err(format!(
+            "{}: hidden_act \"{}\" is not supported: the GGUF export writes SiLU MLPs only",
+            config_path.display(),
+            config.hidden_act.as_deref().unwrap_or("silu")
+        )
+        .into());
+    }
     // The file carries no attention window, so a llama.cpp run would attend
     // to the whole sequence and give wrong logits past the window.
     if spec.has_window() {
@@ -2004,6 +2015,34 @@ mod tests {
             "tensor model.layers.0.self_attn.q_proj.bias is a bias; the only biases export-gguf \
              writes are the query, key and value biases of model_type qwen2"
         );
+    }
+
+    #[test]
+    fn refuses_an_activation_other_than_silu() {
+        // The forward pass runs these gates, but llama.cpp would run SiLU.
+        for act in ["gelu_pytorch_tanh", "gelu", "relu"] {
+            let err = refusal("act", |dir| {
+                let mut config = tiny_config();
+                config["hidden_act"] = act.into();
+                write_json(&dir.join("config.json"), &config);
+            });
+            let expected = format!(
+                "config.json: hidden_act \"{act}\" is not supported: the GGUF export writes SiLU MLPs only"
+            );
+            assert!(err.ends_with(&expected), "{err}");
+        }
+    }
+
+    #[test]
+    fn exports_the_explicit_silu_activation() {
+        let dir = write_tiny_model("silu");
+        let mut config = tiny_config();
+        config["hidden_act"] = "silu".into();
+        write_json(&dir.join("config.json"), &config);
+        let out = dir.join("silu.gguf");
+        export_gguf(&dir, "tiny", None, &out, GgufPrecision::F16).unwrap();
+        assert!(out.exists());
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
