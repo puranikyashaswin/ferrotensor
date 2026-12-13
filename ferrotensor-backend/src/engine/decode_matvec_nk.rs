@@ -5,7 +5,7 @@
 //! [`routes`]), which is how the head of a tied model reads the embedding
 //! table; `MatmulPath::DecodeMatvecNk` forces it.
 
-use super::decode_matvec::{MIN_DIM, ROW_F16, ROW_F32};
+use super::decode_matvec::MIN_DIM;
 use super::{grid, immediate_params, uniform, ComputeEngine, Epilogue, Kernel};
 use crate::kernel_timing::KernelLabel;
 use crate::{DType, UnifiedTensor, WgpuContext};
@@ -34,8 +34,6 @@ pub(super) struct DecodeNk {
     lanes: OnceLock<Option<Arc<Kernel>>>,
 }
 
-const LANES_TEMPLATE: &str = include_str!("../shaders/matvec_decode_nk_lanes.wgsl");
-
 /// Threads that share one column in the few-lanes kernel.
 // On an Apple M2 (the tied head of SmolLM2-135M, K 576, N 49,152, weights
 // rotated through 256 MB) 2 and 4 lanes ran in 599 and 603 us where 8, 16 and
@@ -44,14 +42,8 @@ const LANES: u32 = 4;
 
 /// The WGSL of the few-lanes `[N, K]` decode matvec for f16 weights.
 pub(super) fn lanes_source(lanes: u32) -> String {
-    LANES_TEMPLATE
-        .replace("\r\n", "\n")
-        .replace("%W_VEC4%", "vec4<u32>")
-        .replace("%ROW%", ROW_F16)
-        .replace("%LANES%", &lanes.to_string())
+    super::decode_matvec_gen::nk_lanes(lanes)
 }
-
-const TEMPLATE: &str = include_str!("../shaders/matvec_decode_nk.wgsl");
 
 /// Whether the router sends `out[1, N] = a[1, K] @ b[N, K]^T` with a `dtype`
 /// weight to the `[N, K]` decode matvec.
@@ -72,13 +64,8 @@ pub(super) fn routes(dtype: DType, (k, n): (u32, u32)) -> bool {
 }
 
 /// The WGSL of the `[N, K]` decode matvec for f16 (`half_w`) or f32 weights.
-// The row loaders are those of the `[K, N]` kernel: `mvd_row(column, K / 8,
-// block)` reads block `block` of row `column`.
 pub(super) fn source(half_w: bool) -> String {
-    TEMPLATE
-        .replace("\r\n", "\n")
-        .replace("%W_VEC4%", if half_w { "vec4<u32>" } else { "vec4<f32>" })
-        .replace("%ROW%", if half_w { ROW_F16 } else { ROW_F32 })
+    super::decode_matvec_gen::nk(half_w)
 }
 
 /// Builds the kernel for f16 (`half_w`) or f32 weights, or returns why the device refused it.

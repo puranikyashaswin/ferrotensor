@@ -7,6 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- `ferrotensor-backend`: add `DeviceProfile` and `CoopGeometry` (exposed via `WgpuContext::profile()`) to capture adapter backend, device class, unified-memory status, fixed subgroup size, cooperative-matrix geometry, workgroup limits, and dispatch-policy defaults once at device creation, wiring `ComputeEngine`, `DecodeMatvec`, and `Coop` to read the shared profile.
+
 ### Changed
 - `ferrotensor-backend`: parallelize `cross_entropy_loss`, `cross_entropy_backward`, `rms_norm_residual` and `top_k` to 256-thread workgroup reductions (removing the O(V^2) scan in `cross_entropy_backward` and single-thread loops in the other three, and fixing `-1e9` max initialization in cross-entropy), and remove the unused `fp32_to_fp16` / `fp16_to_fp32` dead kernels from `kernels.wgsl` (-82 lines of WGSL).
 - `ferrotensor-trainer`, `ferrotensor-backend`: slice contiguous chunks in `chunked_head_cross_entropy` and `chunked_head_loss` with `ComputeEngine::copy_tensor_slice` (`copy_buffer_to_buffer`) without allocating or uploading index buffers or launching `embedding_gather`.
@@ -36,6 +39,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `ferrotensor-trainer`: tile the transpose and batch SIMD `f32 -> f16` conversion in FerroPack `write_own`, short-circuit normal values in `check_f16_range`, and stream Q4/F32/F16 bytes directly in Qwen4 pack `encode_matrix`.
 - `ferrotensor-loader`: decode each Q4 group's f16 scale/min once per group (unrolling 8-nibble words) in `q4pack::dequantize_run`, batch SIMD `f16` decoding in `q4pack::decode_matrix`, and use direct aligned `bytemuck::try_cast_slice` copies in `q4pack` and `q8side`.
 - `ferrotensor-backend`: tile and parallelize `q4::quantize`, `q4::dequantize`, `q8::quantize`, and `q8::dequantize` across cores, hoist f16 scale decoding once per group/block, and pack Q4 code words in registers.
+- `ferrotensor-backend`: unify the five decode matvec WGSL templates (`matvec_decode`, `matvec_decode_split`, `matvec_decode_wide`, `matvec_decode_nk`, `matvec_decode_nk_lanes`) into one parameterized Rust WGSL generator (`engine/decode_matvec_gen.rs`).
+- `ferrotensor-cli` (`serve`): unified OpenAI reply transport (`ReplyTransport`), reply ID generation (`IdGenerator`), and accepted-socket lifecycle (`JobSocket`) across the standard and Qwen4 serving engines.
+- `ferrotensor-backend`: unified `matvec_q4_fast.wgsl` and `matvec_q4_rows.wgsl` into a single parameterized WGSL generator in `engine/matvec_q4_fast.rs`.
 
 ### Fixed
 - With `FERROTENSOR_AUTOTUNE=1`, products of more than 256 rows could settle on tiles slower than the static pick. Such a product comes once per layer, so it took all its timings in the first one or two steps of a run, while kernels were still being compiled and the GPU ran at a low clock, and its candidates, ordered by how full the last wave of workgroups is, were tiles 32 or 64 wide besides the static pick. Above 256 rows a product now takes one timing at a time, a candidate's time is the fastest of its timings, and the candidates are the largest tiles first, with K also split into 2 and 4 slices. Products of up to 256 rows are tuned as before. A cache file written before keeps its choices until the version in its first line changes, or with `FERROTENSOR_AUTOTUNE=retune`.
