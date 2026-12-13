@@ -7,6 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+- `ferrotensor-backend`: unified `matvec_q4_fast.wgsl` and `matvec_q4_rows.wgsl` into a single parameterized WGSL generator in `engine/matvec_q4_fast.rs`.
+
 ## [0.7.5] - 2026-12-11
 
 ### Fixed
