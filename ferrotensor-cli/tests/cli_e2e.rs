@@ -152,7 +152,7 @@ fn export_adapter_refuses_an_unsupported_config_with_2() {
     let model = model_dir("unsupported-act-export");
     let config_path = model.path().join("config.json");
     let mut config = read_json(&config_path);
-    config["hidden_act"] = serde_json::json!("gelu");
+    config["hidden_act"] = serde_json::json!("quick_gelu");
     std::fs::write(&config_path, config.to_string()).expect("write config");
     let out = model.path().join("peft");
     let run = ferrotensor(&[
@@ -168,7 +168,7 @@ fn export_adapter_refuses_an_unsupported_config_with_2() {
     assert_eq!(run.status.code(), Some(2), "stderr: {stderr}");
     assert!(stderr.contains("config.json"), "{stderr}");
     assert!(
-        stderr.contains("hidden_act \"gelu\" is not supported"),
+        stderr.contains("hidden_act \"quick_gelu\" is not supported"),
         "{stderr}"
     );
     assert!(!out.exists(), "nothing is written");
@@ -181,7 +181,7 @@ fn unsupported_config_feature_exits_with_2() {
     let model = model_dir("unsupported-act");
     let config_path = model.path().join("config.json");
     let mut config = read_json(&config_path);
-    config["hidden_act"] = serde_json::json!("gelu");
+    config["hidden_act"] = serde_json::json!("quick_gelu");
     std::fs::write(&config_path, config.to_string()).expect("write config");
     let dir = s(model.path());
     for args in [
@@ -197,7 +197,7 @@ fn unsupported_config_feature_exits_with_2() {
         let json: serde_json::Value = serde_json::from_str(&stdout).expect("error json");
         let error = json["error"].as_str().expect("error string");
         assert!(
-            error.contains("hidden_act \"gelu\" is not supported"),
+            error.contains("hidden_act \"quick_gelu\" is not supported"),
             "{args:?}: {error}"
         );
     }
