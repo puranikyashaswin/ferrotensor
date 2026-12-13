@@ -1108,12 +1108,12 @@ impl JobSocket {
     fn accept(stream: TcpStream) -> Option<Self> {
         if client_left(&stream) {
             log::debug!("the client left before its request started");
-            let _ = stream.shutdown(Shutdown::Both);
+            drop(Self(stream));
             return None;
         }
         if let Err(e) = stream.set_write_timeout(Some(REPLY_WRITE_TIMEOUT)) {
             log::debug!("cannot set the write timeout: {e}");
-            let _ = stream.shutdown(Shutdown::Both);
+            drop(Self(stream));
             return None;
         }
         Some(Self(stream))

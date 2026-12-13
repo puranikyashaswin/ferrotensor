@@ -46,6 +46,7 @@ impl CoopGeometry {
 
 /// Immutable hardware capabilities and routing defaults of one GPU adapter.
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct DeviceProfile {
     /// Adapter name reported by the driver.
     pub name: String,
@@ -200,7 +201,7 @@ impl DeviceProfile {
     }
 
     /// Recommended KV-cache storage dtype for this device (`FP16` on hardware
-    /// GPUs to halve memory bandwidth; `FP32` on CPU software adapters).
+    /// GPUs, which halves the bytes of the cache; `FP32` on CPU software adapters).
     #[must_use]
     pub const fn recommended_kv_dtype(&self) -> DType {
         if self.is_software() {
