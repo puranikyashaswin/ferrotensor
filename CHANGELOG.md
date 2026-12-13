@@ -7,6 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+- `ferrotensor-cli` (`serve`): unified OpenAI reply transport (`ReplyTransport`), reply ID generation (`IdGenerator`), and accepted-socket lifecycle (`JobSocket`) across the standard and Qwen4 serving engines.
+
 ## [0.7.5] - 2026-12-11
 
 ### Fixed
