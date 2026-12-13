@@ -3,7 +3,6 @@
 //! a workgroup tile of 16, 32 or 64 columns and 1 to 8 rows loaded per thread
 //! and step (see matvec_decode_wide.wgsl).
 
-use super::decode_matvec::{ROW_F16, ROW_F32};
 use super::{grid, immediate_params, uniform, ComputeEngine, Epilogue, Kernel};
 use crate::kernel_timing::KernelLabel;
 use crate::{DType, UnifiedTensor, WgpuContext};
@@ -160,56 +159,22 @@ pub(super) struct DecodeWide {
     kernels: Mutex<HashMap<Key, Option<Arc<Kernel>>>>,
 }
 
-const TEMPLATE: &str = include_str!("../shaders/matvec_decode_wide.wgsl");
-
 /// The unrolled step of the shader: the loads of `rows` rows, then the products.
+#[cfg(test)]
 fn accumulate(rows: u32) -> String {
-    let at = |i: u32| {
-        if i == 0 {
-            "r".to_string()
-        } else {
-            format!("r + {i}u")
-        }
-    };
-    let last = rows.saturating_sub(1);
-    let mut lines = vec![
-        format!("// `acc` plus the products of rows r .. r + {last} of w with x[r ..]."),
-        "fn mvd_accumulate(r: u32, n8: u32, c: u32, acc: MvdRow) -> MvdRow {".to_string(),
-    ];
-    for i in 0..rows {
-        let row = at(i);
-        lines.push(format!("    let w{i} = mvd_row({row}, n8, c);"));
-    }
-    lines.push("    var a = acc.first;".to_string());
-    lines.push("    var b = acc.second;".to_string());
-    for i in 0..rows {
-        let row = at(i);
-        lines.push(format!(
-            "    a = fma(vec4<f32>(mvd_x[{row}]), w{i}.first, a);"
-        ));
-        lines.push(format!(
-            "    b = fma(vec4<f32>(mvd_x[{row}]), w{i}.second, b);"
-        ));
-    }
-    lines.push("    return MvdRow(a, b);".to_string());
-    lines.push("}".to_string());
-    lines.join("\n")
+    super::decode_matvec_gen::emit_accumulate("mvd_accumulate", rows)
 }
 
 /// The WGSL of the wide decode matvec for `tile` and f16 (`half_w`) or f32 weights.
-// The f16 weights are pairs in `u32` words, as in the previous decode matvec,
-// whose row loaders this module shares.
 pub(super) fn source(tile: Tile, half_w: bool) -> String {
-    TEMPLATE
-        .replace("\r\n", "\n")
-        .replace("%W_VEC4%", if half_w { "vec4<u32>" } else { "vec4<f32>" })
-        .replace("%ROW%", if half_w { ROW_F16 } else { ROW_F32 })
-        .replace("%ACCUMULATE%", &accumulate(tile.rows))
-        .replace("%COLS%", &tile.cols.to_string())
-        .replace("%LANES%", &tile.lanes().to_string())
-        .replace("%ROWS%", &tile.rows.to_string())
-        .replace("%STRIDE%", &tile.stride().to_string())
-        .replace("%PARTS%", &(THREADS / tile.cols).to_string())
+    super::decode_matvec_gen::wide(
+        tile.cols,
+        tile.lanes(),
+        tile.rows,
+        tile.stride(),
+        THREADS / tile.cols,
+        half_w,
+    )
 }
 
 /// Builds the wide kernel of `tile`, or returns why the device refused it.
