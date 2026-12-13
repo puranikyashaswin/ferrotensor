@@ -167,6 +167,8 @@ fn qwen4_prep_k(
 
 // ---- plain path ------------------------------------------------------------
 
+var<workgroup> qa_score_q: array<vec4<f32>, 64>;
+
 // One thread per (key, query row, head): the scaled dot product, or QA_NEG
 // past the query's own position. Scores are [head, q_row, key].
 @compute @workgroup_size(64, 1, 1)
@@ -175,11 +177,17 @@ fn qwen4_scores(
     @builtin(workgroup_id) wg: vec3<u32>,
 ) {
     let p = qa_params;
-    let j = wg.x * 64u + lid;
-    if (j >= p.keys) { return; }
     let d4 = p.head_dim / 4u;
     let i = p.q_first + wg.y;
     let h = wg.z;
+    let q_row = (i * p.heads + h) * d4;
+    let cache_q = d4 <= QA_MAX_D4;
+    if (cache_q && lid < d4) {
+        qa_score_q[lid] = qa_q[q_row + lid];
+    }
+    workgroupBarrier();
+    let j = wg.x * 64u + lid;
+    if (j >= p.keys) { return; }
     let at = (h * p.q_rows + wg.y) * p.keys + j;
     if (j > p.pos0 + i) {
         qa_scores[at] = QA_NEG;
@@ -187,19 +195,28 @@ fn qwen4_scores(
     }
     let kv = h / (p.heads / p.kv_heads);
     let k_row = (j * p.kv_heads + kv) * d4;
-    let q_row = (i * p.heads + h) * d4;
     var dot_sum = 0.0;
-    for (var c = 0u; c < d4; c++) {
-        let w = qa_k[k_row + c];
-        let kk = vec4<f32>(unpack2x16float(w.x), unpack2x16float(w.y));
-        dot_sum += dot(qa_q[q_row + c], kk);
+    if (cache_q) {
+        for (var c = 0u; c < d4; c++) {
+            let w = qa_k[k_row + c];
+            let kk = vec4<f32>(unpack2x16float(w.x), unpack2x16float(w.y));
+            dot_sum += dot(qa_score_q[c], kk);
+        }
+    } else {
+        for (var c = 0u; c < d4; c++) {
+            let w = qa_k[k_row + c];
+            let kk = vec4<f32>(unpack2x16float(w.x), unpack2x16float(w.y));
+            dot_sum += dot(qa_q[q_row + c], kk);
+        }
     }
     qa_scores[at] = dot_sum * p.scale;
 }
 
 var<workgroup> qa_sm: array<f32, 128>;
+var<workgroup> qa_sm_l: array<f32, 128>;
 
-// One workgroup per (head, query row) row of `keys` scores, softmaxed in place.
+// One workgroup per (head, query row) row of `keys` scores, softmaxed in place
+// using online softmax (two global reads and one global write per element).
 @compute @workgroup_size(128, 1, 1)
 fn qwen4_softmax(
     @builtin(local_invocation_index) lid: u32,
@@ -208,34 +225,38 @@ fn qwen4_softmax(
     let p = qa_params;
     let base = (wg.y * p.q_rows + wg.x) * p.keys;
     var m = QA_NEG;
+    var l = 0.0;
     for (var j = lid; j < p.keys; j += QA_THREADS) {
-        m = max(m, qa_scores[base + j]);
+        let x = qa_scores[base + j];
+        if (x > m) {
+            l = fma(l, exp(m - x), 1.0);
+            m = x;
+        } else {
+            l += exp(x - m);
+        }
     }
     qa_sm[lid] = m;
+    qa_sm_l[lid] = l;
     workgroupBarrier();
     for (var s = QA_THREADS / 2u; s > 0u; s >>= 1u) {
-        if (lid < s) { qa_sm[lid] = max(qa_sm[lid], qa_sm[lid + s]); }
+        if (lid < s) {
+            let m_a = qa_sm[lid];
+            let m_b = qa_sm[lid + s];
+            let m_new = max(m_a, m_b);
+            qa_sm_l[lid] = qa_sm_l[lid] * exp(m_a - m_new)
+                + qa_sm_l[lid + s] * exp(m_b - m_new);
+            qa_sm[lid] = m_new;
+        }
         workgroupBarrier();
     }
     let row_max = qa_sm[0];
-    workgroupBarrier();
-    var total = 0.0;
+    let inv = 1.0 / qa_sm_l[0];
     for (var j = lid; j < p.keys; j += QA_THREADS) {
-        let e = exp(qa_scores[base + j] - row_max);
-        qa_scores[base + j] = e;
-        total += e;
-    }
-    qa_sm[lid] = total;
-    workgroupBarrier();
-    for (var s = QA_THREADS / 2u; s > 0u; s >>= 1u) {
-        if (lid < s) { qa_sm[lid] += qa_sm[lid + s]; }
-        workgroupBarrier();
-    }
-    let inv = 1.0 / qa_sm[0];
-    for (var j = lid; j < p.keys; j += QA_THREADS) {
-        qa_scores[base + j] = qa_scores[base + j] * inv;
+        qa_scores[base + j] = exp(qa_scores[base + j] - row_max) * inv;
     }
 }
+
+var<workgroup> qa_pv_p: array<f32, 64>;
 
 // One thread per (dimension pair, query row, head): the weighted sum of the
 // values over the keys up to the query's position, times sigmoid(gate).
@@ -247,17 +268,29 @@ fn qwen4_pv(
 ) {
     let p = qa_params;
     let d0 = (wg.x * 64u + lid) * 2u;
-    if (d0 >= p.head_dim) { return; }
+    let in_dim = d0 < p.head_dim;
     let i = p.q_first + wg.y;
     let h = wg.z;
     let kv = h / (p.heads / p.kv_heads);
     let visible = min(p.pos0 + i + 1u, p.keys);
     let base = (h * p.q_rows + wg.y) * p.keys;
     var acc = vec2<f32>(0.0, 0.0);
-    for (var j = 0u; j < visible; j++) {
-        let v = unpack2x16float(qa_v[((j * p.kv_heads + kv) * p.head_dim + d0) >> 1u]);
-        acc += qa_scores[base + j] * v;
+    for (var j0 = 0u; j0 < visible; j0 += 64u) {
+        let tile_len = min(64u, visible - j0);
+        if (lid < tile_len) {
+            qa_pv_p[lid] = qa_scores[base + j0 + lid];
+        }
+        workgroupBarrier();
+        if (in_dim) {
+            for (var dj = 0u; dj < tile_len; dj++) {
+                let j = j0 + dj;
+                let v = unpack2x16float(qa_v[((j * p.kv_heads + kv) * p.head_dim + d0) >> 1u]);
+                acc += qa_pv_p[dj] * v;
+            }
+        }
+        workgroupBarrier();
     }
+    if (!in_dim) { return; }
     let o = (i * p.heads + h) * p.head_dim + d0;
     qa_o[o] = acc.x * qa_sigmoid(qa_gate_in[o]);
     qa_o[o + 1u] = acc.y * qa_sigmoid(qa_gate_in[o + 1u]);
@@ -388,7 +421,8 @@ fn qwen4_decode_reduce(
         let part = (bh * p.chunks + c) * p.head_dim + d0;
         o += vec2<f32>(qa_opart[part], qa_opart[part + 1u]) * w;
     }
+    let inv_l = 1.0 / l_sum;
     let at = bh * p.head_dim + d0;
-    qa_o[at] = o.x / l_sum * qa_sigmoid(qa_gate_in[at]);
-    qa_o[at + 1u] = o.y / l_sum * qa_sigmoid(qa_gate_in[at + 1u]);
+    qa_o[at] = o.x * inv_l * qa_sigmoid(qa_gate_in[at]);
+    qa_o[at + 1u] = o.y * inv_l * qa_sigmoid(qa_gate_in[at + 1u]);
 }
