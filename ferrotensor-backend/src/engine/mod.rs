@@ -214,7 +214,7 @@ fn q4_b_matmul(src: &str) -> String {
 /// Entry points of kernels.wgsl that call `arrayLength`, so they must be
 /// bound to exactly their tensors' bytes (see [`needs_exact_size`]). A test
 /// checks this list against the shader source.
-const EXACT_SIZE_ENTRIES: [&str; 36] = [
+const EXACT_SIZE_ENTRIES: [&str; 33] = [
     "rope",
     "rope_out",
     "silu",
@@ -242,13 +242,10 @@ const EXACT_SIZE_ENTRIES: [&str; 36] = [
     "relu_backward",
     "affine_dequantize",
     "gradient_norm_squared",
-    "clip_grad_by_norm",
     "silu_gate_fused",
     "silu_gate_backward",
     "gradient_accumulate",
     "gradient_scale",
-    "fp32_to_fp16",
-    "fp16_to_fp32",
     "embedding_gather",
     "embedding_scatter",
 ];
@@ -451,7 +448,6 @@ pub struct ComputeEngine {
     ce_loss: Kernel,
     ce_loss_bw: Kernel,
     grad_norm: Kernel,
-    grad_clip: Kernel,
     silu_gate: Kernel,
     silu_gate_bw: Kernel,
     rms_residual: Kernel,
@@ -637,7 +633,6 @@ impl ComputeEngine {
             ce_loss: k("cross_entropy_loss"),
             ce_loss_bw: k("cross_entropy_backward"),
             grad_norm: k("gradient_norm_squared"),
-            grad_clip: k("clip_grad_by_norm"),
             silu_gate: k("silu_gate_fused"),
             silu_gate_bw: k("silu_gate_backward"),
             rms_residual: k("rms_norm_residual"),
@@ -834,13 +829,30 @@ impl ComputeEngine {
         dst: &UnifiedTensor,
         dst_offset: usize,
     ) {
+        self.copy_tensor_slice(ctx, src, 0, dst, dst_offset, src.size_in_bytes() as usize);
+    }
+
+    /// Copies `bytes` from `src` starting at byte offset `src_offset` into
+    /// `dst` starting at byte offset `dst_offset`.
+    pub fn copy_tensor_slice(
+        &self,
+        ctx: &WgpuContext,
+        src: &UnifiedTensor,
+        src_offset: usize,
+        dst: &UnifiedTensor,
+        dst_offset: usize,
+        bytes: usize,
+    ) {
+        if bytes == 0 {
+            return;
+        }
         ctx.record(|encoder| {
             encoder.copy_buffer_to_buffer(
                 src.buffer(),
-                0,
+                src_offset as u64,
                 dst.buffer(),
                 dst_offset as u64,
-                src.size_in_bytes(),
+                bytes as u64,
             );
         });
     }

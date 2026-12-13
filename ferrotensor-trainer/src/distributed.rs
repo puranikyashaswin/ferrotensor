@@ -125,51 +125,57 @@ pub fn average_grads_file_sync(
         return Err(format!("timed out waiting for {ready:?}").into());
     }
 
-    let param_count = grads.len();
-    for (param_idx, grad) in grads.iter().enumerate() {
-        let values = pollster::block_on(grad.to_vec(ctx))?;
-        let bytes: Vec<u8> = bytemuck::cast_slice(&values).to_vec();
-        atomic_write_bytes(&rank_grad_path(&step_dir, cfg.rank, param_idx), &bytes)?;
+    let grad_refs: Vec<&UnifiedTensor> = grads.iter().collect();
+    let mut local_values = pollster::block_on(UnifiedTensor::read_many(ctx, &grad_refs))?;
+    for (param_idx, values) in local_values.iter().enumerate() {
+        atomic_write_bytes(
+            &rank_grad_path(&step_dir, cfg.rank, param_idx),
+            bytemuck::cast_slice(values),
+        )?;
     }
 
     if cfg.is_root() {
-        for param_idx in 0..param_count {
-            let mut sum: Option<Vec<f32>> = None;
+        let scale = 1.0 / cfg.world_size as f32;
+        for (param_idx, grad) in grads.iter().enumerate() {
+            let mut acc = std::mem::take(&mut local_values[param_idx]);
             for rank in 0..cfg.world_size {
+                if rank == cfg.rank {
+                    continue;
+                }
                 let path = rank_grad_path(&step_dir, rank, param_idx);
                 if !wait_for_path(&path, cfg.max_wait) {
                     return Err(format!("timed out waiting for {path:?}").into());
                 }
                 let bytes = fs::read(&path)?;
-                if bytes.len() % 4 != 0 {
+                if !bytes.len().is_multiple_of(4) {
                     return Err(format!("corrupt gradient file {path:?}").into());
                 }
-                let values: &[f32] = bytemuck::cast_slice(&bytes);
-                match sum.as_mut() {
-                    None => sum = Some(values.to_vec()),
-                    Some(acc) => {
-                        if acc.len() != values.len() {
-                            return Err(format!(
-                                "gradient length mismatch for param {param_idx}: expected {}, got {}",
-                                acc.len(),
-                                values.len()
-                            )
-                            .into());
-                        }
-                        for (dst, src) in acc.iter_mut().zip(values.iter()) {
-                            *dst += *src;
-                        }
+                let count = bytes.len() / 4;
+                if acc.len() != count {
+                    return Err(format!(
+                        "gradient length mismatch for param {param_idx}: expected {}, got {count}",
+                        acc.len(),
+                    )
+                    .into());
+                }
+                if let Ok(values) = bytemuck::try_cast_slice::<u8, f32>(&bytes) {
+                    for (dst, &src) in acc.iter_mut().zip(values.iter()) {
+                        *dst += src;
+                    }
+                } else {
+                    for (dst, chunk) in acc.iter_mut().zip(bytes.as_chunks::<4>().0) {
+                        *dst += f32::from_ne_bytes(*chunk);
                     }
                 }
             }
-            let mut avg = sum.ok_or("missing gradients for average")?;
-            let scale = 1.0 / cfg.world_size as f32;
-            for v in &mut avg {
+            for v in &mut acc {
                 *v *= scale;
             }
-            let avg_bytes: Vec<u8> = bytemuck::cast_slice(&avg).to_vec();
-            atomic_write_bytes(&avg_grad_path(&step_dir, param_idx), &avg_bytes)?;
+            let avg_bytes: &[u8] = bytemuck::cast_slice(&acc);
+            atomic_write_bytes(&avg_grad_path(&step_dir, param_idx), avg_bytes)?;
+            grad.write_data(ctx, avg_bytes);
         }
+        return Ok(());
     }
 
     for (param_idx, grad) in grads.iter().enumerate() {
@@ -280,6 +286,59 @@ mod tests {
         atomic_write_bytes(&marker, b"1").unwrap();
         assert!(wait_for_path(&marker, Duration::from_millis(100)));
         assert_eq!(fs::read(&marker).unwrap(), b"1");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    #[ignore = "needs a GPU"]
+    fn file_grad_sync_averages_two_ranks_on_gpu() {
+        let ctx = std::sync::Arc::new(pollster::block_on(WgpuContext::new()));
+        let dir = std::env::temp_dir().join(format!("ferrotensor_gpu_sync_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let cfg0 = FileGradSyncConfig::new(2, 0, &dir)
+            .unwrap()
+            .with_max_wait(Duration::from_secs(10));
+        let cfg1 = FileGradSyncConfig::new(2, 1, &dir)
+            .unwrap()
+            .with_max_wait(Duration::from_secs(10));
+        let mut g0 = vec![
+            UnifiedTensor::new(&ctx, &[1.0, 3.0, 5.0], &[3]),
+            UnifiedTensor::new(&ctx, &[10.0, 20.0], &[2]),
+        ];
+        let mut g1 = vec![
+            UnifiedTensor::new(&ctx, &[5.0, 7.0, 9.0], &[3]),
+            UnifiedTensor::new(&ctx, &[30.0, 40.0], &[2]),
+        ];
+        std::thread::scope(|s| {
+            let ctx0 = std::sync::Arc::clone(&ctx);
+            let ctx1 = std::sync::Arc::clone(&ctx);
+            let h0 = s.spawn(move || {
+                average_grads_file_sync(&mut g0, &ctx0, &cfg0, 0).unwrap();
+                g0
+            });
+            let h1 = s.spawn(move || {
+                average_grads_file_sync(&mut g1, &ctx1, &cfg1, 0).unwrap();
+                g1
+            });
+            let r0 = h0.join().unwrap();
+            let r1 = h1.join().unwrap();
+            assert_eq!(
+                pollster::block_on(r0[0].to_vec(&ctx)).unwrap(),
+                vec![3.0, 5.0, 7.0]
+            );
+            assert_eq!(
+                pollster::block_on(r0[1].to_vec(&ctx)).unwrap(),
+                vec![20.0, 30.0]
+            );
+            assert_eq!(
+                pollster::block_on(r1[0].to_vec(&ctx)).unwrap(),
+                vec![3.0, 5.0, 7.0]
+            );
+            assert_eq!(
+                pollster::block_on(r1[1].to_vec(&ctx)).unwrap(),
+                vec![20.0, 30.0]
+            );
+        });
         let _ = fs::remove_dir_all(&dir);
     }
 }

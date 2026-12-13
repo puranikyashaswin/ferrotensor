@@ -122,3 +122,49 @@ fn matmul_bt_f32_node_matches_f64() {
     check(3, 4, 5, false);
     check(7, 64, 200, false);
 }
+
+#[test]
+#[ignore = "needs a GPU; run with --ignored --test-threads=1"]
+fn matmul_bt_accumulates_into_existing_grad_slots() {
+    let (ctx, engine) = gpu();
+    let (m, k, n) = (5, 16, 24);
+    let a_host = exact_values(m * k, 11);
+    let b_host = exact_values(n * k, 12);
+    let g1_host = exact_values(m * n, 13);
+    let g2_host = exact_values(m * n, 14);
+
+    let a = Tensor::new(ctx.clone(), UnifiedTensor::new(ctx, &a_host, &[m, k]));
+    let b = Tensor::new(ctx.clone(), UnifiedTensor::new(ctx, &b_host, &[n, k]));
+
+    // Two consecutive backward passes accumulate directly into a.grad and b.grad.
+    for g_host in [&g1_host, &g2_host] {
+        let y = Tensor::matmul_bt(&a, &b, engine);
+        let seed = UnifiedTensor::new(ctx, g_host, &[m, n]);
+        y.accumulate_grad(engine, &seed);
+        y.backward(engine);
+    }
+
+    let mut want_da = vec![0.0f64; m * k];
+    let mut want_db = vec![0.0f64; n * k];
+    for g_host in [&g1_host, &g2_host] {
+        for i in 0..m {
+            for j in 0..n {
+                let g = f64::from(g_host[i * n + j]);
+                for p in 0..k {
+                    want_da[i * k + p] += g * f64::from(b_host[j * k + p]);
+                    want_db[j * k + p] += g * f64::from(a_host[i * k + p]);
+                }
+            }
+        }
+    }
+    close(
+        &to_host(a.grad.borrow().as_ref().expect("accumulated dA")),
+        &want_da,
+        "accumulated dA",
+    );
+    close(
+        &to_host(b.grad.borrow().as_ref().expect("accumulated dB")),
+        &want_db,
+        "accumulated dB",
+    );
+}

@@ -134,14 +134,45 @@ fn build_index(
 /// rows `bytes` as f16, in `[in, out]` order, with the rounding the loader
 /// applies when it uploads the weight (`half::f16::from_f32`).
 fn write_own(tensor: &GgufTensor<'_>, bytes: &[u8], out: &mut impl Write) -> std::io::Result<()> {
+    use half::slice::HalfFloatSliceExt;
+    const TILE: usize = 32;
     let (n, k) = (tensor.shape[0], tensor.shape[1]);
     let mut values = vec![0.0f32; n * k];
     tensor.stored.decode(bytes, &mut values);
-    let mut row = Vec::with_capacity(n * 2);
-    for col in 0..k {
-        row.clear();
-        row.extend((0..n).flat_map(|r| half::f16::from_f32(values[r * k + col]).to_le_bytes()));
-        out.write_all(&row)?;
+    // Process `TILE` output rows (`[col0..col1, n]`) at a time via a tiled
+    // transpose so reads of `values` stay cache-local and f32 -> f16 runs in
+    // SIMD batches, avoiding column-strided `k * 4`-byte misses.
+    let mut band_f32 = vec![0.0f32; TILE * n];
+    let mut band_f16 = vec![half::f16::ZERO; TILE * n];
+    let mut band_bytes = vec![0u8; TILE * n * 2];
+    let mut col0 = 0;
+    while col0 < k {
+        let cols = TILE.min(k - col0);
+        let mut r0 = 0;
+        while r0 < n {
+            let rows = TILE.min(n - r0);
+            for r in 0..rows {
+                let src = &values[(r0 + r) * k + col0..(r0 + r) * k + col0 + cols];
+                for (dc, &v) in src.iter().enumerate() {
+                    band_f32[dc * n + r0 + r] = v;
+                }
+            }
+            r0 += rows;
+        }
+        let count = cols * n;
+        let h_slice = &mut band_f16[..count];
+        h_slice.convert_from_f32_slice(&band_f32[..count]);
+        let b_slice = &mut band_bytes[..count * 2];
+        for (dst, &h) in b_slice
+            .as_chunks_mut::<2>()
+            .0
+            .iter_mut()
+            .zip(h_slice.iter())
+        {
+            *dst = h.to_le_bytes();
+        }
+        out.write_all(b_slice)?;
+        col0 += cols;
     }
     Ok(())
 }
@@ -161,7 +192,7 @@ fn check_f16_range(
         tensor.stored.decode(bytes, &mut values);
         overflow = values
             .iter()
-            .find(|v| v.is_finite() && !half::f16::from_f32(**v).is_finite())
+            .find(|&&v| v.is_finite() && v.abs() >= 65504.0 && !half::f16::from_f32(v).is_finite())
             .copied();
     })?;
     match overflow {
@@ -1147,5 +1178,32 @@ mod tests {
         let message = open_message(&file, &std::fs::read(&plain).unwrap());
         assert!(message.contains("without ferrotensor.format"), "{message}");
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn write_own_handles_non_tile_aligned_shapes() {
+        let (n, k) = (35usize, 37usize);
+        let values: Vec<f32> = (0..n * k)
+            .map(|i| ((i * 53 % 199) as f32 - 99.0) * 0.02)
+            .collect();
+        let raw: Vec<u8> = values.iter().flat_map(|v| v.to_le_bytes()).collect();
+        let tensor = GgufTensor {
+            name: "blk.0.attn_q.weight".into(),
+            source: "model.layers.0.self_attn.q_proj.weight".into(),
+            shape: vec![n, k],
+            stored: crate::merge::Float::F32,
+            target: crate::merge::Float::F16,
+            rope_heads: None,
+            low_rank: None,
+        };
+        let mut got = Vec::new();
+        write_own(&tensor, &raw, &mut got).unwrap();
+        let mut want = Vec::with_capacity(n * k * 2);
+        for col in 0..k {
+            for r in 0..n {
+                want.extend_from_slice(&half::f16::from_f32(values[r * k + col]).to_le_bytes());
+            }
+        }
+        assert_eq!(got, want);
     }
 }

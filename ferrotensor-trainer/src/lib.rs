@@ -1051,12 +1051,15 @@ impl AutogradNode for MaskedCrossEntropyNode {
             .first()
             .copied()
             .unwrap_or(1.0);
+        if (upstream - 1.0).abs() <= f32::EPSILON
+            && (self.input.creator.is_some() || !self.input.requires_grad)
+        {
+            return vec![self.grad_input.clone()];
+        }
         let scaled = UnifiedTensor::empty(ctx, &self.grad_input.shape);
         scaled.set_memory_category(MemoryCategory::Loss);
         engine.copy_tensor(ctx, &self.grad_input, &scaled, 0);
-        if (upstream - 1.0).abs() > f32::EPSILON {
-            engine.gradient_scale(ctx, &scaled, upstream);
-        }
+        engine.gradient_scale(ctx, &scaled, upstream);
         vec![scaled]
     }
 }

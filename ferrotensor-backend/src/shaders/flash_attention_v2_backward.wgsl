@@ -84,55 +84,70 @@ var<workgroup> fab2_part: array<vec2<f32>, 1024>;
 fn fab2_ld4_q(base: u32, c4: u32) -> vec4<f32> {
     let c = c4 * 4u;
     let d = fab2_params.head_dim;
+    let at = base + c;
+    if (c + 3u < d) {
+        return vec4<f32>(fab2_q[at], fab2_q[at + 1u], fab2_q[at + 2u], fab2_q[at + 3u]);
+    }
     var r = vec4<f32>(0.0);
-    if (c < d) { r.x = fab2_q[base + c]; }
-    if (c + 1u < d) { r.y = fab2_q[base + c + 1u]; }
-    if (c + 2u < d) { r.z = fab2_q[base + c + 2u]; }
-    if (c + 3u < d) { r.w = fab2_q[base + c + 3u]; }
+    if (c < d) { r.x = fab2_q[at]; }
+    if (c + 1u < d) { r.y = fab2_q[at + 1u]; }
+    if (c + 2u < d) { r.z = fab2_q[at + 2u]; }
     return r;
 }
 
 fn fab2_ld4_k(base: u32, c4: u32) -> vec4<f32> {
     let c = c4 * 4u;
     let d = fab2_params.head_dim;
+    let at = base + c;
+    if (c + 3u < d) {
+        return vec4<f32>(fab2_k[at], fab2_k[at + 1u], fab2_k[at + 2u], fab2_k[at + 3u]);
+    }
     var r = vec4<f32>(0.0);
-    if (c < d) { r.x = fab2_k[base + c]; }
-    if (c + 1u < d) { r.y = fab2_k[base + c + 1u]; }
-    if (c + 2u < d) { r.z = fab2_k[base + c + 2u]; }
-    if (c + 3u < d) { r.w = fab2_k[base + c + 3u]; }
+    if (c < d) { r.x = fab2_k[at]; }
+    if (c + 1u < d) { r.y = fab2_k[at + 1u]; }
+    if (c + 2u < d) { r.z = fab2_k[at + 2u]; }
     return r;
 }
 
 fn fab2_ld4_v(base: u32, c4: u32) -> vec4<f32> {
     let c = c4 * 4u;
     let d = fab2_params.head_dim;
+    let at = base + c;
+    if (c + 3u < d) {
+        return vec4<f32>(fab2_v[at], fab2_v[at + 1u], fab2_v[at + 2u], fab2_v[at + 3u]);
+    }
     var r = vec4<f32>(0.0);
-    if (c < d) { r.x = fab2_v[base + c]; }
-    if (c + 1u < d) { r.y = fab2_v[base + c + 1u]; }
-    if (c + 2u < d) { r.z = fab2_v[base + c + 2u]; }
-    if (c + 3u < d) { r.w = fab2_v[base + c + 3u]; }
+    if (c < d) { r.x = fab2_v[at]; }
+    if (c + 1u < d) { r.y = fab2_v[at + 1u]; }
+    if (c + 2u < d) { r.z = fab2_v[at + 2u]; }
     return r;
 }
 
 fn fab2_ld4_o(base: u32, c4: u32) -> vec4<f32> {
     let c = c4 * 4u;
     let d = fab2_params.head_dim;
+    let at = base + c;
+    if (c + 3u < d) {
+        return vec4<f32>(fab2_out[at], fab2_out[at + 1u], fab2_out[at + 2u], fab2_out[at + 3u]);
+    }
     var r = vec4<f32>(0.0);
-    if (c < d) { r.x = fab2_out[base + c]; }
-    if (c + 1u < d) { r.y = fab2_out[base + c + 1u]; }
-    if (c + 2u < d) { r.z = fab2_out[base + c + 2u]; }
-    if (c + 3u < d) { r.w = fab2_out[base + c + 3u]; }
+    if (c < d) { r.x = fab2_out[at]; }
+    if (c + 1u < d) { r.y = fab2_out[at + 1u]; }
+    if (c + 2u < d) { r.z = fab2_out[at + 2u]; }
     return r;
 }
 
 fn fab2_ld4_do(base: u32, c4: u32) -> vec4<f32> {
     let c = c4 * 4u;
     let d = fab2_params.head_dim;
+    let at = base + c;
+    if (c + 3u < d) {
+        return vec4<f32>(fab2_grad_out[at], fab2_grad_out[at + 1u], fab2_grad_out[at + 2u], fab2_grad_out[at + 3u]);
+    }
     var r = vec4<f32>(0.0);
-    if (c < d) { r.x = fab2_grad_out[base + c]; }
-    if (c + 1u < d) { r.y = fab2_grad_out[base + c + 1u]; }
-    if (c + 2u < d) { r.z = fab2_grad_out[base + c + 2u]; }
-    if (c + 3u < d) { r.w = fab2_grad_out[base + c + 3u]; }
+    if (c < d) { r.x = fab2_grad_out[at]; }
+    if (c + 1u < d) { r.y = fab2_grad_out[at + 1u]; }
+    if (c + 2u < d) { r.z = fab2_grad_out[at + 2u]; }
     return r;
 }
 
@@ -182,6 +197,21 @@ fn fab2_key_range(q0: u32, q1: u32) -> vec2<u32> {
         if (p.causal == 0u) { end = min(end, q1 + p.causal_offset + p.window); }
     }
     return vec2<u32>(begin, end);
+}
+
+// Loads keys [k0, k0 + FAB_TILE) of head kvh into fab2_t0 (used by the LSE
+// sweep which does not read values).
+fn fab2_load_k(lid: u32, nthreads: u32, b: u32, kvh: u32, k0: u32, d4: u32) {
+    for (var i = lid; i < FAB_TILE * d4; i += nthreads) {
+        let r = i / d4;
+        let c = i % d4;
+        var kv = vec4<f32>(0.0);
+        if (k0 + r < fab2_params.seq_k) {
+            let base = fab2_kv_off(b, k0 + r, kvh);
+            kv = fab2_ld4_k(base, c);
+        }
+        fab2_t0[r * FAB_D4 + c] = kv;
+    }
 }
 
 // Loads keys/values [k0, k0 + FAB_TILE) of head kvh into fab2_t0 / fab2_t1.
@@ -261,14 +291,15 @@ fn flash_bwd_dq(@builtin(local_invocation_index) lid: u32, @builtin(workgroup_id
     if (p.lse_saved == 1u) {
         if (valid) { lse = fab2_stats[fab2_row(b, h, qi)].y; }
     } else {
-        // Sweep 1: log-sum-exp of this row's scores.
+        // Sweep 1: log-sum-exp of this row's scores (only K is needed).
         var m = FAB_MASKED;
         var l = 0.0;
         for (var k0 = range.x; k0 < range.y; k0 += FAB_TILE) {
-            fab2_load_kv(lid, FAB_THREADS, b, kvh, k0, d4);
+            fab2_load_k(lid, FAB_THREADS, b, kvh, k0, d4);
             workgroupBarrier();
             if (valid) {
                 for (var j = 0u; j < FAB_TILE; j++) {
+                    if (!fab2_visible(qi, k0 + j)) { continue; }
                     var dot4 = vec4<f32>(0.0);
                     for (var i = 0u; i < n_sl; i++) {
                         dot4 = fma(q_reg[i], fab2_t0[j * FAB_D4 + lane + i * FAB_TPR], dot4);
@@ -300,6 +331,7 @@ fn flash_bwd_dq(@builtin(local_invocation_index) lid: u32, @builtin(workgroup_id
         workgroupBarrier();
         if (valid) {
             for (var j = 0u; j < FAB_TILE; j++) {
+                if (!fab2_visible(qi, k0 + j)) { continue; }
                 var dot4 = vec4<f32>(0.0);
                 var dov4 = vec4<f32>(0.0);
                 for (var i = 0u; i < n_sl; i++) {
@@ -417,6 +449,7 @@ fn flash_bwd_dk_dv(@builtin(local_invocation_index) lid: u32, @builtin(workgroup
         workgroupBarrier();
         if (valid) {
             for (var j = 0u; j < FAB_TILE; j++) {
+                if (!fab2_visible(qt + j, kj)) { continue; }
                 var dot4 = vec4<f32>(0.0);
                 var dov4 = vec4<f32>(0.0);
                 for (var i = 0u; i < n_sl; i++) {

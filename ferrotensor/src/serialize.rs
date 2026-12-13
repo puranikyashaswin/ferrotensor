@@ -86,14 +86,31 @@ pub fn save_tensors<P: AsRef<Path>>(
     tensors: &HashMap<String, Tensor>,
     path: P,
 ) -> Result<(), SerializeError> {
-    let bytes: BTreeMap<&str, (Vec<usize>, Vec<u8>)> = tensors
+    let values: BTreeMap<&str, (Vec<usize>, Vec<f32>)> = tensors
         .iter()
-        .map(|(name, t)| {
-            let data: Vec<u8> = t.to_vec().iter().flat_map(|v| v.to_le_bytes()).collect();
-            (name.as_str(), (t.shape.clone(), data))
+        .map(|(name, t)| (name.as_str(), (t.shape.clone(), t.to_vec())))
+        .collect();
+    #[cfg(target_endian = "little")]
+    let views = values
+        .iter()
+        .map(|(name, (shape, data))| {
+            let bytes = bytemuck::cast_slice(data);
+            Ok((*name, TensorView::new(Dtype::F32, shape.clone(), bytes)?))
+        })
+        .collect::<Result<Vec<_>, SerializeError>>()?;
+    #[cfg(not(target_endian = "little"))]
+    let raw: BTreeMap<&str, (Vec<usize>, Vec<u8>)> = values
+        .iter()
+        .map(|(&name, (shape, data))| {
+            let mut bytes = Vec::with_capacity(data.len() * 4);
+            for &v in data {
+                bytes.extend_from_slice(&v.to_le_bytes());
+            }
+            (name, (shape.clone(), bytes))
         })
         .collect();
-    let views = bytes
+    #[cfg(not(target_endian = "little"))]
+    let views = raw
         .iter()
         .map(|(name, (shape, data))| Ok((*name, TensorView::new(Dtype::F32, shape.clone(), data)?)))
         .collect::<Result<Vec<_>, SerializeError>>()?;
@@ -123,9 +140,15 @@ pub fn load_tensors<P: AsRef<Path>>(
 fn to_f32(name: &str, dtype: Dtype, bytes: &[u8]) -> Result<Vec<f32>, SerializeError> {
     let words = |n: usize| bytes.chunks_exact(n);
     Ok(match dtype {
-        Dtype::F32 => words(4)
-            .map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]]))
-            .collect(),
+        Dtype::F32 => {
+            #[cfg(target_endian = "little")]
+            if let Ok(slice) = bytemuck::try_cast_slice::<u8, f32>(bytes) {
+                return Ok(slice.to_vec());
+            }
+            words(4)
+                .map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+                .collect()
+        }
         Dtype::F64 => words(8)
             .map(|b| f64::from_le_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]]) as f32)
             .collect(),

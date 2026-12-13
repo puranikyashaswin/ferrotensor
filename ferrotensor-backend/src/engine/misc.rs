@@ -6,8 +6,8 @@ use crate::{UnifiedTensor, WgpuContext};
 
 impl ComputeEngine {
     /// Writes the indices of the `k` largest values of `input`, largest first,
-    /// as `u32`s into `out_idx`. Runs on a single GPU thread; meant for sampling
-    /// from one logits vector.
+    /// as `u32`s into `out_idx`. Runs as one workgroup of 256 threads; meant for
+    /// sampling from one logits vector.
     pub fn top_k(&self, ctx: &WgpuContext, input: &UnifiedTensor, out_idx: &UnifiedTensor, k: u32) {
         let params = uniform(ctx, bytemuck::cast_slice(&[k]));
         self.run(
@@ -92,7 +92,7 @@ impl ComputeEngine {
                 (5, grad_bias.buffer()),
                 (6, &params),
             ],
-            groups64(dim),
+            grid(dim as u32),
         );
     }
 

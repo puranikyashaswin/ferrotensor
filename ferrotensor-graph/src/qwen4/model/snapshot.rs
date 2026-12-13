@@ -36,30 +36,19 @@ fn get_u64(input: &mut dyn Read) -> Result<u64, Qwen4Error> {
     Ok(u64::from_le_bytes(word))
 }
 
-/// One section of the file: its length, which must be `expect`, and its bytes.
-fn get(input: &mut dyn Read, expect: usize) -> Result<Vec<u8>, Qwen4Error> {
+/// One section of the file: its length, which must be `expect`, and its bytes,
+/// read into `buf` so callers can reuse one allocation across sections.
+fn read_section(input: &mut dyn Read, expect: usize, buf: &mut Vec<u8>) -> Result<(), Qwen4Error> {
     let len = get_u64(input)?;
     if len != expect as u64 {
         return Err(Qwen4Error(format!(
             "the saved state has a section of {len} bytes where this model needs {expect}"
         )));
     }
-    let mut bytes = vec![0u8; expect];
+    buf.resize(expect, 0);
     input
-        .read_exact(&mut bytes)
-        .map_err(|e| fail("reading the state", e))?;
-    Ok(bytes)
-}
-
-/// The first `bytes` bytes of `tensor` as they sit in the buffer.
-fn read_prefix(
-    ctx: &WgpuContext,
-    tensor: &UnifiedTensor,
-    bytes: usize,
-) -> Result<Vec<u8>, Qwen4Error> {
-    let words = pollster::block_on(tensor.to_vec(ctx)).map_err(|e| fail("reading a tensor", e))?;
-    let all: &[u8] = bytemuck::cast_slice(&words);
-    Ok(all[..bytes.min(all.len())].to_vec())
+        .read_exact(buf)
+        .map_err(|e| fail("reading the state", e))
 }
 
 /// Adds `tensor` to `parts` with its first `bytes` bytes, up to a whole word
@@ -118,17 +107,25 @@ impl Qwen4Model {
         put(out, &(self.pos as u64).to_le_bytes())?;
         for layer in &self.layers {
             if let Some(ple) = &layer.ple {
-                let history: Vec<u8> = ple
-                    .hasher()
-                    .history()
-                    .iter()
-                    .flat_map(|t| t.to_le_bytes())
-                    .collect();
-                put(out, &history)?;
+                #[cfg(target_endian = "little")]
+                put(out, bytemuck::cast_slice(ple.hasher().history()))?;
+                #[cfg(not(target_endian = "little"))]
+                {
+                    let history: Vec<u8> = ple
+                        .hasher()
+                        .history()
+                        .iter()
+                        .flat_map(|t| t.to_le_bytes())
+                        .collect();
+                    put(out, &history)?;
+                }
             }
         }
-        for (tensor, bytes) in self.state_parts(self.pos) {
-            put(out, &read_prefix(ctx, tensor, bytes)?)?;
+        let parts = self.state_parts(self.pos);
+        let payloads = pollster::block_on(UnifiedTensor::read_many_prefixes(ctx, &parts))
+            .map_err(|e| fail("reading state tensors", e))?;
+        for bytes in &payloads {
+            put(out, bytes)?;
         }
         out.write_all(TRAILER)
             .map_err(|e| fail("saving the state", e))
@@ -159,8 +156,10 @@ impl Qwen4Model {
         if &head[..8] != MAGIC || head[8..] != VERSION.to_le_bytes() {
             return Err(Qwen4Error("not a saved Qwen4 state of this version".into()));
         }
+        let mut buf = Vec::new();
+        read_section(input, 8, &mut buf)?;
         let pos = u64::from_le_bytes(
-            get(input, 8)?
+            buf.as_slice()
                 .try_into()
                 .map_err(|_| Qwen4Error("the position is not 8 bytes".to_owned()))?,
         );
@@ -176,7 +175,8 @@ impl Qwen4Model {
         for layer in &mut self.layers {
             if let Some(ple) = &mut layer.ple {
                 let size = ple.hasher().history().len() * 4;
-                let history: Vec<u32> = get(input, size)?
+                read_section(input, size, &mut buf)?;
+                let history: Vec<u32> = buf
                     .as_chunks::<4>()
                     .0
                     .iter()
@@ -186,7 +186,8 @@ impl Qwen4Model {
             }
         }
         for (tensor, bytes) in self.state_parts(pos) {
-            tensor.write_data(ctx, &get(input, bytes)?);
+            read_section(input, bytes, &mut buf)?;
+            tensor.write_data(ctx, &buf);
         }
         let mut trailer = [0u8; 4];
         input

@@ -2108,6 +2108,47 @@ fn masked_cross_entropy_weighted_scales_each_row() {
 
 #[test]
 #[ignore = "needs a GPU; run with --ignored --test-threads=1"]
+fn online_softmax_and_masked_ce_propagate_nan() {
+    let (_lock, g) = gpu();
+    // Width > 256 so thread 0 visits both a NaN at index 0 and a finite value at index 256.
+    let (rows, vocab) = (2, 300);
+    let mut logits = vec![0.5f32; rows * vocab];
+    logits[0] = f32::NAN;
+    for v in &mut logits[vocab..2 * vocab] {
+        *v = f32::NAN;
+    }
+    let logits_gpu = upload(&logits, &[rows, vocab]);
+
+    let sm_out = zeros(&[rows, vocab]);
+    g.engine.softmax(&g.ctx, &logits_gpu, &sm_out);
+    let sm = read(&sm_out);
+    assert!(
+        sm.iter().all(|v| v.is_nan()),
+        "a NaN logit must poison every softmax output in its row"
+    );
+
+    let targets: Vec<u32> = vec![1, 1];
+    let weights: Vec<f32> = vec![1.0, 1.0];
+    let target_buf = UnifiedTensor::from_bytes(&g.ctx, bytemuck::cast_slice(&targets), &[rows]);
+    let grad = zeros(&[rows, vocab]);
+    let loss = zeros(&[rows]);
+    g.engine.masked_cross_entropy_weighted(
+        &g.ctx,
+        &logits_gpu,
+        &target_buf,
+        &upload(&weights, &[rows]),
+        &grad,
+        &loss,
+    );
+    let losses = read(&loss);
+    assert!(
+        losses.iter().all(|v| !v.is_finite()),
+        "a NaN logit must yield a non-finite cross-entropy loss even when the target logit is finite: {losses:?}"
+    );
+}
+
+#[test]
+#[ignore = "needs a GPU; run with --ignored --test-threads=1"]
 fn sum_squares_partial_adds_up_to_the_squared_norm() {
     let (_lock, g) = gpu();
     let sizes = [
@@ -2800,7 +2841,7 @@ fn affine_dequantize_large_uses_2d_dispatch() {
 #[ignore = "needs a GPU; run with --ignored --test-threads=1"]
 fn cross_entropy_matches_cpu() {
     let (_lock, g) = gpu();
-    for &(vocab, target) in &[(1usize, 0u32), (10, 3), (5000, 4321)] {
+    for &(vocab, target) in &[(1usize, 0u32), (10, 3), (5000, 4321), (32_768, 17_001)] {
         let logits: Vec<f32> = rand_vec(vocab, vocab as u64)
             .iter()
             .map(|v| v * 5.0)
@@ -2832,6 +2873,17 @@ fn top_k_matches_cpu() {
     let mut idx: Vec<u32> = (0..500).collect();
     idx.sort_by(|a, b| x[*b as usize].total_cmp(&x[*a as usize]));
     assert_eq!(got, idx[..k].to_vec());
+
+    // Tied maxima resolve to lower index first across workgroup threads.
+    let mut tied = vec![-1.0f32; 600];
+    for &pos in &[7usize, 263, 519, 42] {
+        tied[pos] = 5.0;
+    }
+    tied[300] = 9.0;
+    let out_tied = zeros(&[5]);
+    g.engine.top_k(&g.ctx, &upload(&tied, &[600]), &out_tied, 5);
+    let got_tied: Vec<u32> = read(&out_tied).iter().map(|v| v.to_bits()).collect();
+    assert_eq!(got_tied, vec![300, 7, 42, 263, 519]);
 }
 
 #[test]
@@ -2865,6 +2917,59 @@ fn conv1d_matches_cpu() {
         }
     }
     assert_close("conv1d", &read(&out), &want, 1e-5, 1e-5);
+}
+
+#[test]
+#[ignore = "needs a GPU; run with --ignored --test-threads=1"]
+fn conv1d_backward_matches_cpu() {
+    let (_lock, g) = gpu();
+    for (dim, seq, seed) in [(4usize, 1usize, 901u64), (6, 21, 902), (8, 531, 903)] {
+        let x = rand_vec(dim * seq, seed);
+        let w = rand_vec(dim * 3, seed + 10);
+        let go = rand_vec(dim * seq, seed + 20);
+        let gx = zeros(&[dim, seq]);
+        let gw = zeros(&[dim, 3]);
+        let gb = zeros(&[dim]);
+        g.engine.conv1d_backward(
+            &g.ctx,
+            &upload(&x, &[dim, seq]),
+            &upload(&w, &[dim, 3]),
+            &upload(&go, &[dim, seq]),
+            &gx,
+            &gw,
+            &gb,
+        );
+        let mut want_gx = vec![0.0f32; dim * seq];
+        let mut want_gw = vec![0.0f32; dim * 3];
+        let mut want_gb = vec![0.0f32; dim];
+        for d in 0..dim {
+            let mut b_acc = 0.0f64;
+            let mut w_acc = [0.0f64; 3];
+            for s in 0..seq {
+                let gv = go[d * seq + s] as f64;
+                b_acc += gv;
+                let mut x_acc = 0.0f64;
+                for kk in 0..3 {
+                    let i = s as isize + kk as isize - 1;
+                    if i >= 0 && (i as usize) < seq {
+                        w_acc[kk] += gv * x[d * seq + i as usize] as f64;
+                    }
+                    let j = s as isize + 1 - kk as isize;
+                    if j >= 0 && (j as usize) < seq {
+                        x_acc += go[d * seq + j as usize] as f64 * w[d * 3 + kk] as f64;
+                    }
+                }
+                want_gx[d * seq + s] = x_acc as f32;
+            }
+            for kk in 0..3 {
+                want_gw[d * 3 + kk] = w_acc[kk] as f32;
+            }
+            want_gb[d] = b_acc as f32;
+        }
+        assert_close("conv1d_bw gx", &read(&gx), &want_gx, 1e-4, 1e-4);
+        assert_close("conv1d_bw gw", &read(&gw), &want_gw, 1e-4, 1e-4);
+        assert_close("conv1d_bw gb", &read(&gb), &want_gb, 1e-4, 1e-4);
+    }
 }
 
 #[test]
@@ -2907,6 +3012,23 @@ fn optimizers_match_cpu() {
     assert_close("adamw m", &read(&tm), &wm, 1e-6, 1e-5);
     assert_close("adamw v", &read(&tv), &wv, 1e-6, 1e-5);
     assert_close("adamw w", &read(&tw), &ww, 1e-5, 1e-4);
+
+    // Large step count t where bias correction approaches 1.0 in f64.
+    let p_late = AdamParams { t: 10_000.0, ..p };
+    let (tw2, tm2, tv2) = (upload(&w, &[n]), upload(&m0, &[n]), upload(&v0, &[n]));
+    g.engine
+        .adamw_update(&g.ctx, &tw2, &upload(&grad, &[n]), &tm2, &tv2, &p_late);
+    let ib1 = (1.0 / (1.0 - f64::from(p_late.beta1).powf(f64::from(p_late.t)))) as f32;
+    let ib2 = (1.0 / (1.0 - f64::from(p_late.beta2).powf(f64::from(p_late.t)))) as f32;
+    let mut ww2 = vec![0.0; n];
+    for i in 0..n {
+        let m = p_late.beta1 * m0[i] + (1.0 - p_late.beta1) * grad[i];
+        let v = p_late.beta2 * v0[i] + (1.0 - p_late.beta2) * grad[i] * grad[i];
+        let mh = m * ib1;
+        let vh = v * ib2;
+        ww2[i] = w[i] - p_late.lr * (mh / (vh.sqrt() + p_late.eps) + p_late.weight_decay * w[i]);
+    }
+    assert_close("adamw late w", &read(&tw2), &ww2, 1e-5, 1e-4);
 }
 
 /// A range whose end does not fit the kernel's 32-bit index is an error, and
@@ -2981,6 +3103,22 @@ fn gradient_utilities_match_cpu() {
     let mut want = vec![0.0; n];
     want.extend_from_slice(&a);
     assert_close("copy_tensor", &read(&dst), &want, 0.0, 0.0);
+
+    let slice_dst = zeros(&[n]);
+    let src_t = upload(&a, &[n]);
+    g.engine
+        .copy_tensor_slice(&g.ctx, &src_t, 5 * 4, &slice_dst, 2 * 4, 12 * 4);
+    g.engine
+        .copy_tensor_slice(&g.ctx, &src_t, 0, &slice_dst, 0, 0);
+    let mut want_slice = vec![0.0; n];
+    want_slice[2..14].copy_from_slice(&a[5..17]);
+    assert_close(
+        "copy_tensor_slice",
+        &read(&slice_dst),
+        &want_slice,
+        0.0,
+        0.0,
+    );
 }
 
 /// CPU copy of the WGSL `hash3` used for attention dropout.
