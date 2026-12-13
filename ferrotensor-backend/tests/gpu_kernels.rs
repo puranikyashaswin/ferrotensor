@@ -2800,7 +2800,7 @@ fn affine_dequantize_large_uses_2d_dispatch() {
 #[ignore = "needs a GPU; run with --ignored --test-threads=1"]
 fn cross_entropy_matches_cpu() {
     let (_lock, g) = gpu();
-    for &(vocab, target) in &[(1usize, 0u32), (10, 3), (5000, 4321)] {
+    for &(vocab, target) in &[(1usize, 0u32), (10, 3), (5000, 4321), (32_768, 17_001)] {
         let logits: Vec<f32> = rand_vec(vocab, vocab as u64)
             .iter()
             .map(|v| v * 5.0)
@@ -2832,6 +2832,17 @@ fn top_k_matches_cpu() {
     let mut idx: Vec<u32> = (0..500).collect();
     idx.sort_by(|a, b| x[*b as usize].total_cmp(&x[*a as usize]));
     assert_eq!(got, idx[..k].to_vec());
+
+    // Tied maxima resolve to lower index first across workgroup threads.
+    let mut tied = vec![-1.0f32; 600];
+    for &pos in &[7usize, 263, 519, 42] {
+        tied[pos] = 5.0;
+    }
+    tied[300] = 9.0;
+    let out_tied = zeros(&[5]);
+    g.engine.top_k(&g.ctx, &upload(&tied, &[600]), &out_tied, 5);
+    let got_tied: Vec<u32> = read(&out_tied).iter().map(|v| v.to_bits()).collect();
+    assert_eq!(got_tied, vec![300, 7, 42, 263, 519]);
 }
 
 #[test]
