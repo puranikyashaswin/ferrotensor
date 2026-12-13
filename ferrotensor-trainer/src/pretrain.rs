@@ -170,8 +170,8 @@ fn write_f32_safetensors(
     write_through_temp_file(path, |out| {
         out.write_all(&(header.len() as u64).to_le_bytes())?;
         out.write_all(&header)?;
-        for value in tensors.iter().flat_map(|(_, _, values)| values) {
-            out.write_all(&value.to_le_bytes())?;
+        for (_, _, values) in &tensors {
+            out.write_all(&crate::checkpoint::f32_as_le_bytes(values))?;
         }
         Ok(())
     })?;
