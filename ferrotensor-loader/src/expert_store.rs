@@ -612,6 +612,16 @@ impl<S: PageSource> PageStore<S> {
         Ok(placements.iter().map(|p| p.slot).collect())
     }
 
+    /// The underlying page source.
+    pub fn source(&self) -> &Arc<S> {
+        &self.source
+    }
+
+    /// Geometry of the backing source (banks, pages per bank, page bytes).
+    pub fn geometry(&self) -> PageGeometry {
+        self.source.page_geometry()
+    }
+
     /// The buffer that holds the slots of `layer`.
     pub fn buffer(&self, layer: usize) -> Option<&Buffer> {
         self.buffers.get(layer)
@@ -1023,6 +1033,8 @@ mod tests {
         let ctx = Arc::new(pollster::block_on(WgpuContext::new()));
         let source = Arc::new(SyntheticSource::new(2, 8, 256));
         let mut store = PageStore::new(ctx.clone(), source.clone(), 3, 1).unwrap();
+        assert_eq!(store.geometry(), source.page_geometry());
+        assert!(Arc::ptr_eq(store.source(), &source));
         assert_eq!(store.slots_per_layer(), 3);
         assert_eq!(store.resident_bytes(), 2 * 3 * 256);
 
