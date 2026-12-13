@@ -468,8 +468,6 @@ impl ModelLoader {
 // Solution: "WeightsContext" that holds the Mmaps, and we pass `&WeightsContext`
 // to a function that extracts views on demand.
 
-/// Reinterprets little-endian bytes as `f32` values; the length must be a
-/// multiple of 4.
 /// Values per thread below which [`widen_to_f32`] stays on the calling
 /// thread: a norm weight or a bias is not worth a thread.
 const WIDEN_PER_THREAD: usize = 1 << 18;
@@ -541,6 +539,8 @@ fn widen_into(dst: &mut [f32], src: &[u8], dtype: safetensors::Dtype) {
     }
 }
 
+/// Reinterprets little-endian bytes as `f32` values; the length must be a
+/// multiple of 4.
 fn le_bytes_to_f32(name: &str, bytes: &[u8]) -> Result<Vec<f32>, LoaderError> {
     let (chunks, rest) = bytes.as_chunks::<4>();
     if !rest.is_empty() {
