@@ -282,6 +282,7 @@ mod tests {
 /// let gqa = GroupedQueryAttention::new(4096, 32, 8, true, 0.0);
 /// let output = gqa.forward(&q, &k, &v, None, &ctx, &engine);
 /// ```
+#[non_exhaustive]
 pub struct GroupedQueryAttention {
     /// Total hidden dimension
     pub dim: usize,
@@ -590,6 +591,7 @@ impl MultiQueryAttention {
 /// let swa = SlidingWindowAttention::new(768, 12, 4096, true);
 /// let output = swa.forward(&q, &k, &v, &ctx, &engine);
 /// ```
+#[non_exhaustive]
 pub struct SlidingWindowAttention {
     /// Total hidden dimension
     pub dim: usize,
