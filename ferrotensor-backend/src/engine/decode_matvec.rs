@@ -89,16 +89,8 @@ fn fill_split(k: u32, n: u32, target: u32) -> Option<Split> {
 }
 
 /// The fixed subgroup size of the device behind `ctx`, if it has subgroup operations.
-// Every subgroup must have that size, a power of two that divides the
-// workgroup, so the shader can size its workgroup memory by it.
 pub(super) fn fixed_subgroup_size(ctx: &WgpuContext) -> Option<u32> {
-    let info = ctx.adapter.get_info();
-    let size = info.subgroup_min_size;
-    (ctx.device.features().contains(wgpu::Features::SUBGROUP)
-        && size == info.subgroup_max_size
-        && size.is_power_of_two()
-        && (4..=THREADS).contains(&size))
-    .then_some(size)
+    ctx.profile().fixed_subgroup_size
 }
 
 /// The decode matvec kernels of one engine.

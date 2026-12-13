@@ -1,5 +1,6 @@
 //! GPU device setup.
 
+use crate::device_profile::DeviceProfile;
 use crate::kernel_timing::{
     KernelLabel, KernelTimer, KernelTimes, KernelTiming, KernelTimingMode, PendingTimes,
 };
@@ -187,6 +188,8 @@ pub struct WgpuContext {
     pub(crate) counters: GpuCounters,
     /// Whether kernel parameters go through immediates.
     immediates: bool,
+    /// Immutable hardware capabilities and routing policy of this adapter.
+    profile: DeviceProfile,
     /// Timestamp queries, with [`KernelTiming::On`] on an adapter that has them.
     timer: Option<KernelTimer>,
     /// Ops recorded before a submit, from [`PENDING_OPS_ENV`].
@@ -439,6 +442,7 @@ impl WgpuContext {
         let immediates = device.features().contains(wgpu::Features::IMMEDIATES)
             && device.limits().max_immediate_size >= crate::engine::IMMEDIATE_BYTES
             && !env(UNIFORM_PARAMS_ENV).is_some_and(|v| v.trim() == "1");
+        let profile = DeviceProfile::from_adapter_and_device(&adapter, &device, immediates);
         let clock_hold = if crate::clock_hold::hold_from_env_value(
             env(crate::clock_hold::CLOCK_HOLD_ENV).as_deref(),
         ) {
@@ -469,8 +473,14 @@ impl WgpuContext {
             gpu_stalled: AtomicBool::new(false),
             staging: Mutex::default(),
             immediates,
+            profile,
             clock_hold,
         })
+    }
+
+    /// Hardware capability and dispatch-policy profile of the active GPU.
+    pub fn profile(&self) -> &DeviceProfile {
+        &self.profile
     }
 
     /// Whether [`ComputeEngine`](crate::ComputeEngine) passes kernel
