@@ -7,6 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- `ferrotensor-loader` (`expert_store`): generalized `ExpertStore` into a model-agnostic `PageStore<S: PageSource>` (`ExpertStore = PageStore<Q4Pack>`) with 16 KiB-aligned `StagingBuf` staging and bidirectional elastic resizing (`SlotTable::grow`, `PageStore::grow_to`, and `PageStore::resize_to`).
+
 ## [0.7.5] - 2026-12-11
 
 ### Fixed
