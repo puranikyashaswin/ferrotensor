@@ -469,6 +469,22 @@ impl AutogradNode for MatMulBtNode {
         };
         vec![grad_a, grad_b]
     }
+    /// The same gradients as [`backward`](AutogradNode::backward), each
+    /// added into its input's slot by the matmul that computes it.
+    fn backward_accumulate(&self, grad: &UnifiedTensor, engine: &ComputeEngine) -> bool {
+        let ctx = &self.a.ctx;
+        if self.a.requires_grad {
+            self.a.accumulate_grad_with(engine, |out, ep| {
+                engine.matmul_into(ctx, grad, &self.b.data, out, ep);
+            });
+        }
+        if self.b.requires_grad {
+            self.b.accumulate_grad_with(engine, |out, ep| {
+                engine.matmul_at_into(ctx, grad, &self.a.data, out, ep);
+            });
+        }
+        true
+    }
 }
 
 /// Backward node of [`Tensor::matmul_half`]: `y = x @ half(w)` where `w` is an
