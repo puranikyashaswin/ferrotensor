@@ -474,7 +474,10 @@ impl MLP {
         if self.fused.get().is_some() {
             return Ok(true);
         }
-        // A plain MLP (GPT-2) has no gate to fuse with.
+        // A plain MLP (GPT-2) has no gate, and the fused training kernel computes SiLU only.
+        if self.act != crate::family::Act::Silu {
+            return Ok(false);
+        }
         let Some(gate_proj) = &self.gate_proj else {
             return Ok(false);
         };
@@ -528,6 +531,9 @@ impl MLP {
     /// The group, when the weights are still frozen, the adapters still
     /// train and `input` has the group's input size.
     pub(crate) fn fused_for(&self, input: &Tensor) -> Option<Arc<FusedProjections>> {
+        if self.act != crate::family::Act::Silu {
+            return None;
+        }
         let group = self.fused.get()?;
         let frozen =
             !self.gate_proj.as_ref()?.weight.requires_grad && !self.up_proj.weight.requires_grad;

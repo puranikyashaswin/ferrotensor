@@ -281,18 +281,17 @@ impl FamilySpec {
 }
 
 /// The window of each layer, as `transformers` 5.20.2 decides it, for the
-/// families that apply one: Mistral and Qwen2. Other families get an empty
-/// list, and `family_spec` refuses their `use_sliding_window: true`.
+/// families that apply one: Mistral, Phi-3 and Qwen2. Other families get an
+/// empty list, and `family_spec` refuses their `use_sliding_window: true`.
 ///
-/// Mistral windows every layer whenever `sliding_window` is set
-/// (`modeling_mistral.py`: the attention and the mask both read the config
-/// value); it has no `use_sliding_window` and ignores `layer_types`. Qwen2
-/// has the window only when `use_sliding_window` is true, and then on the
-/// layers its `layer_types` call `sliding_attention`; without `layer_types`
-/// these are the layers from `max_window_layers` on.
+/// Mistral and Phi-3 window every layer whenever `sliding_window` is set; they
+/// have no `use_sliding_window` and ignore `layer_types`. Qwen2 has the window
+/// only when `use_sliding_window` is true, and then on the layers its
+/// `layer_types` call `sliding_attention`; without `layer_types` these are the
+/// layers from `max_window_layers` on.
 fn layer_windows(config: &Lfm2Config) -> Result<Vec<Option<u32>>, BuildError> {
     let (window, sliding) = match config.model_type.as_deref() {
-        Some("mistral") => (config.sliding_window, vec![true; config.num_hidden_layers]),
+        Some("mistral" | "phi3") => (config.sliding_window, vec![true; config.num_hidden_layers]),
         Some("qwen2") => qwen2_sliding_layers(config)?,
         _ => return Ok(Vec::new()),
     };
@@ -358,9 +357,10 @@ fn qwen2_sliding_layers(config: &Lfm2Config) -> Result<(Option<usize>, Vec<bool>
 const QWEN2_MAX_WINDOW_LAYERS: usize = 28;
 
 /// Reads the family of `config` and refuses what the forward pass does not
-/// compute: a non-SiLU activation (GPT-2: one of `gelu_new`, `gelu`, `relu`
-/// and `silu`), a RoPE scheme other than `default` and `llama3`, a window for
-/// a family other than Mistral and Qwen2, and the GPT-2 options
+/// compute: an unknown MLP activation (any family supports `silu`/`swish`,
+/// `gelu_new`/`gelu_pytorch_tanh`/`gelu_fast`, `gelu` and `relu`), a RoPE
+/// scheme other than `default` and `llama3`, a window for a family other than
+/// Mistral, Phi-3 and Qwen2, and the GPT-2 options
 /// `scale_attn_by_inverse_layer_idx`, `reorder_and_upcast_attn` and
 /// `scale_attn_weights: false`.
 ///
@@ -389,16 +389,13 @@ pub fn family_spec(config: &Lfm2Config) -> Result<FamilySpec, BuildError> {
     };
 
     let act = if gpt2 {
-        gpt2_act(config.hidden_act.as_deref())?
+        parse_act(
+            config.hidden_act.as_deref(),
+            Act::GeluTanh,
+            "activation_function",
+        )?
     } else {
-        match config.hidden_act.as_deref() {
-            None | Some("silu" | "swish") => Act::Silu,
-            Some(act) => {
-                return Err(BuildError(format!(
-                    "hidden_act {act:?} is not supported: the MLP computes SiLU (silu) only"
-                )))
-            }
-        }
+        parse_act(config.hidden_act.as_deref(), Act::Silu, "hidden_act")?
     };
     if gpt2 {
         refuse_gpt2_attention_options(config)?;
@@ -410,19 +407,20 @@ pub fn family_spec(config: &Lfm2Config) -> Result<FamilySpec, BuildError> {
         .or_else(|| config.rope_parameters.as_ref()?.rope_theta)
         .unwrap_or(10000.0);
 
-    // Mistral and Qwen2 get their windows here. Another family that asks for
-    // one is refused, since it would otherwise attend to the whole sequence.
+    // Mistral, Phi-3 and Qwen2 get their windows here. Another family that
+    // asks for one is refused, since it would otherwise attend to the whole
+    // sequence.
     let windows = if lfm2 {
         Vec::new()
     } else {
         layer_windows(config)?
     };
-    let reads_window = matches!(model_type, Some("mistral" | "qwen2"));
+    let reads_window = matches!(model_type, Some("mistral" | "phi3" | "qwen2"));
     if config.use_sliding_window == Some(true) && !reads_window {
         let family = model_type.map_or_else(|| "(none)".to_owned(), |t| format!("{t:?}"));
         return Err(BuildError(format!(
             "use_sliding_window is not supported for model_type {family}: \
-             only mistral and qwen2 apply a window"
+             only mistral, phi3 and qwen2 apply a window"
         )));
     }
 
@@ -444,16 +442,17 @@ pub fn family_spec(config: &Lfm2Config) -> Result<FamilySpec, BuildError> {
     })
 }
 
-/// The activation of a GPT-2 `activation_function`; a config without the key
-/// has `gelu_new`, the default of `GPT2Config`.
-fn gpt2_act(name: Option<&str>) -> Result<Act, BuildError> {
+/// Parses an MLP activation name (`hidden_act` or `activation_function`) into
+/// [`Act`], falling back to `default` when absent.
+fn parse_act(name: Option<&str>, default: Act, field: &str) -> Result<Act, BuildError> {
     match name {
-        None | Some("gelu_new" | "gelu_pytorch_tanh" | "gelu_fast") => Ok(Act::GeluTanh),
+        None => Ok(default),
+        Some("gelu_new" | "gelu_pytorch_tanh" | "gelu_fast") => Ok(Act::GeluTanh),
         Some("gelu") => Ok(Act::GeluErf),
         Some("relu") => Ok(Act::Relu),
         Some("silu" | "swish") => Ok(Act::Silu),
         Some(other) => Err(BuildError(format!(
-            "activation_function {other:?} is not supported: the MLP computes gelu_new, \
+            "{field} {other:?} is not supported: the MLP computes gelu_new, \
              gelu_pytorch_tanh, gelu_fast, gelu, relu or silu"
         ))),
     }
@@ -985,10 +984,18 @@ mod tests {
         let plain = refused(serde_json::json!({"rope_scaling": {"rope_theta": 1000000.0}}))
             .expect("plain rope");
         assert_eq!(plain.rope, None);
-        // "swish" is another name of SiLU, and no activation means SiLU.
-        for act in [serde_json::json!("swish"), serde_json::Value::Null] {
-            let spec = refused(serde_json::json!({"hidden_act": act})).expect("silu");
-            assert_eq!(spec.act, Act::Silu);
+        // Gated MLPs support SiLU (SwiGLU), GELU tanh/erf (GeGLU) and ReLU (ReGLU).
+        for (act, expected) in [
+            (serde_json::json!("swish"), Act::Silu),
+            (serde_json::Value::Null, Act::Silu),
+            (serde_json::json!("gelu_pytorch_tanh"), Act::GeluTanh),
+            (serde_json::json!("gelu_new"), Act::GeluTanh),
+            (serde_json::json!("gelu_fast"), Act::GeluTanh),
+            (serde_json::json!("gelu"), Act::GeluErf),
+            (serde_json::json!("relu"), Act::Relu),
+        ] {
+            let spec = refused(serde_json::json!({"hidden_act": act})).expect("supported act");
+            assert_eq!(spec.act, expected);
         }
         // A Qwen2 window that is set and switched off is dropped.
         let off = refused(serde_json::json!({"use_sliding_window": null, "sliding_window": 4096}))
@@ -1000,8 +1007,9 @@ mod tests {
     fn unsupported_config_features_are_named() {
         let cases = [
             (
-                serde_json::json!({"hidden_act": "gelu_pytorch_tanh"}),
-                "hidden_act \"gelu_pytorch_tanh\" is not supported: the MLP computes SiLU (silu) only",
+                serde_json::json!({"hidden_act": "quick_gelu"}),
+                "hidden_act \"quick_gelu\" is not supported: the MLP computes gelu_new, \
+                 gelu_pytorch_tanh, gelu_fast, gelu, relu or silu",
             ),
             (
                 serde_json::json!({"rope_scaling": {"rope_type": "llama3", "factor": 8.0}}),
@@ -1076,7 +1084,7 @@ mod tests {
                 serde_json::json!({"use_sliding_window": true, "sliding_window": 128})
             )),
             "use_sliding_window is not supported for model_type \"llama\": \
-             only mistral and qwen2 apply a window"
+             only mistral, phi3 and qwen2 apply a window"
         );
         assert_eq!(
             message(with(
@@ -1084,7 +1092,7 @@ mod tests {
                 serde_json::json!({"use_sliding_window": true})
             )),
             "use_sliding_window is not supported for model_type \"qwen3\": \
-             only mistral and qwen2 apply a window"
+             only mistral, phi3 and qwen2 apply a window"
         );
         assert_eq!(
             message(with(
@@ -1092,8 +1100,20 @@ mod tests {
                 serde_json::json!({"model_type": null, "use_sliding_window": true})
             )),
             "use_sliding_window is not supported for model_type (none): \
-             only mistral and qwen2 apply a window"
+             only mistral, phi3 and qwen2 apply a window"
         );
+        // Phi-3 applies sliding_window across every layer when set, and none when null.
+        let phi3 = spec_of(with(
+            mistral_config(),
+            serde_json::json!({"model_type": "phi3", "sliding_window": 2048}),
+        ));
+        assert_eq!(phi3.window(0), Some(2048));
+        assert_eq!(phi3.window(31), Some(2048));
+        let phi3_null = spec_of(with(
+            mistral_config(),
+            serde_json::json!({"model_type": "phi3", "sliding_window": null}),
+        ));
+        assert!(!phi3_null.has_window());
         // Their `sliding_window` alone, as in Qwen3-0.6B, is no window.
         let qwen3 = spec_of(with(
             qwen3_config(),
@@ -1105,14 +1125,16 @@ mod tests {
     #[test]
     fn the_activation_is_refused_before_the_rope_and_the_window() {
         let both = refused(serde_json::json!({
-            "hidden_act": "gelu",
+            "hidden_act": "quick_gelu",
             "rope_scaling": {"type": "linear", "factor": 2.0},
             "use_sliding_window": true
         }));
         assert_eq!(
             both,
             Err(BuildError(
-                "hidden_act \"gelu\" is not supported: the MLP computes SiLU (silu) only".into()
+                "hidden_act \"quick_gelu\" is not supported: the MLP computes gelu_new, \
+                 gelu_pytorch_tanh, gelu_fast, gelu, relu or silu"
+                    .into()
             ))
         );
         let rope_and_window = refused(serde_json::json!({

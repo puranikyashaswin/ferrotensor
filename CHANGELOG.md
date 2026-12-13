@@ -7,6 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- `ferrotensor-graph`: generalized gated MLP forward and backward passes to support all `Act` variants (`Silu`, `GeluTanh`, `GeluErf`, `Relu` for SwiGLU, GeGLU, and ReGLU), added fused `qkv_proj` and `gate_up_proj` checkpoint loading (splitting row-major PyTorch weights and optional biases into separate projections with f32, f16, q4, q8, and LoRA support), and enabled `phi3` sliding-window attention in `family_spec`.
+
 ## [0.7.5] - 2026-12-11
 
 ### Fixed
