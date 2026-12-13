@@ -92,7 +92,7 @@ impl ComputeEngine {
                 (5, grad_bias.buffer()),
                 (6, &params),
             ],
-            groups64(dim),
+            grid(dim as u32),
         );
     }
 
