@@ -7,6 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+- `ferrotensor-backend`: unify the five decode matvec WGSL templates (`matvec_decode`, `matvec_decode_split`, `matvec_decode_wide`, `matvec_decode_nk`, `matvec_decode_nk_lanes`) into one parameterized Rust WGSL generator (`engine/decode_matvec_gen.rs`).
+
 ## [0.7.5] - 2026-12-11
 
 ### Fixed

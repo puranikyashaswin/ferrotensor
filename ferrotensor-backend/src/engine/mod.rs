@@ -13,6 +13,7 @@ use wgpu::{util::DeviceExt, Buffer};
 mod attention;
 mod coop;
 mod decode_matvec;
+mod decode_matvec_gen;
 mod decode_matvec_nk;
 mod decode_matvec_wide;
 mod decode_split;
