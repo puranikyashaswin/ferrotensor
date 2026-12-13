@@ -54,13 +54,6 @@ fn half_at(words: &[f32], i: usize) -> u16 {
     }) as u16
 }
 
-/// The bytes of `halves` as an f16 tensor buffer, padded to whole words.
-fn half_bytes(halves: &[u16]) -> Vec<u8> {
-    let mut bytes: Vec<u8> = halves.iter().flat_map(|h| h.to_le_bytes()).collect();
-    bytes.resize(bytes.len().next_multiple_of(4).max(4), 0);
-    bytes
-}
-
 /// The LoRA adapters of a group of fused projections.
 #[derive(Clone)]
 pub struct FusedLora {
@@ -163,12 +156,7 @@ impl FusedProjections {
             }
             col += width;
         }
-        let weight = UnifiedTensor::from_bytes_with_dtype(
-            ctx,
-            &half_bytes(&halves),
-            &[rows, total],
-            DType::FP16,
-        );
+        let weight = UnifiedTensor::from_f16_bits(ctx, &halves, &[rows, total]);
         let fused = Self {
             weight,
             widths,
@@ -280,12 +268,7 @@ impl FusedProjections {
             .flat_map(|r| (0..width).map(move |c| (r, c)))
             .map(|(r, c)| half_at(&words, r * total + col0 + c))
             .collect();
-        let data = UnifiedTensor::from_bytes_with_dtype(
-            ctx,
-            &half_bytes(&halves),
-            &[rows, width],
-            DType::FP16,
-        );
+        let data = UnifiedTensor::from_f16_bits(ctx, &halves, &[rows, width]);
         Ok(Tensor::frozen(ctx.clone(), data))
     }
 

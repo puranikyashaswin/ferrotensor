@@ -384,17 +384,50 @@ impl UnifiedTensor {
         }
     }
 
+    /// Uploads `u32` values as an `f32`-typed raw tensor (e.g. token ids or
+    /// scatter indices), avoiding a temporary byte copy on little-endian hosts.
+    pub fn from_u32(context: &WgpuContext, data: &[u32], shape: &[usize]) -> Self {
+        #[cfg(target_endian = "little")]
+        {
+            Self::from_bytes(context, bytemuck::cast_slice(data), shape)
+        }
+        #[cfg(not(target_endian = "little"))]
+        {
+            let mut bytes = Vec::with_capacity(data.len() * 4);
+            for &v in data {
+                bytes.extend_from_slice(&v.to_le_bytes());
+            }
+            Self::from_bytes(context, &bytes, shape)
+        }
+    }
+
+    /// Uploads raw IEEE 754 f16 bit patterns as an [`DType::FP16`] tensor,
+    /// padded to a whole 32-bit word (at least 4 bytes). Avoids an extra byte
+    /// copy on little-endian hosts when the count is non-zero and even.
+    pub fn from_f16_bits(context: &WgpuContext, halves: &[u16], shape: &[usize]) -> Self {
+        #[cfg(target_endian = "little")]
+        if !halves.is_empty() && halves.len().is_multiple_of(2) {
+            return Self::from_bytes_with_dtype(
+                context,
+                bytemuck::cast_slice(halves),
+                shape,
+                DType::FP16,
+            );
+        }
+        let mut bytes = Vec::with_capacity((halves.len() * 2).next_multiple_of(4).max(4));
+        for &h in halves {
+            bytes.extend_from_slice(&h.to_le_bytes());
+        }
+        bytes.resize(bytes.len().next_multiple_of(4).max(4), 0);
+        Self::from_bytes_with_dtype(context, &bytes, shape, DType::FP16)
+    }
+
     /// Uploads `data` rounded to f16, two values packed per 32-bit word
     /// (the first in the low half), as an [`DType::FP16`] tensor of `shape`.
     /// Half the memory of [`new`](Self::new); read it with the `*_f16b`
     /// matmuls, not [`to_vec`](Self::to_vec), which reads f32.
     pub fn from_f32_as_f16(context: &WgpuContext, data: &[f32], shape: &[usize]) -> Self {
-        let mut bytes: Vec<u8> = data
-            .iter()
-            .flat_map(|&v| half::f16::from_f32(v).to_le_bytes())
-            .collect();
-        // Storage bindings are whole 32-bit words.
-        bytes.resize(bytes.len().next_multiple_of(4).max(4), 0);
+        let bytes = f32_to_f16_bytes(data);
         Self::from_bytes_with_dtype(context, &bytes, shape, DType::FP16)
     }
 
@@ -939,21 +972,71 @@ fn write_transposed(src: &[f32], rows: usize, cols: usize, dtype: DType, out: &m
     });
 }
 
+/// Converts `data` to little-endian IEEE 754 f16 bytes padded to whole 32-bit
+/// words (at least 4 bytes), using batched SIMD conversion and multiple cores
+/// for large tensors.
+fn f32_to_f16_bytes(data: &[f32]) -> Vec<u8> {
+    use half::slice::HalfFloatSliceExt;
+    const CHUNK: usize = 1 << 16;
+    const STRIP: usize = 1024;
+    let total_bytes = (data.len() * 2).next_multiple_of(4).max(4);
+    let mut bytes = vec![0u8; total_bytes];
+    let payload = &mut bytes[..data.len() * 2];
+    let convert = |(src, dst): (&[f32], &mut [u8])| {
+        let mut halves = [half::f16::ZERO; STRIP];
+        for (s_chunk, d_chunk) in src.chunks(STRIP).zip(dst.chunks_mut(STRIP * 2)) {
+            let h = &mut halves[..s_chunk.len()];
+            h.convert_from_f32_slice(s_chunk);
+            for (pair, &val) in d_chunk.as_chunks_mut::<2>().0.iter_mut().zip(h.iter()) {
+                *pair = val.to_le_bytes();
+            }
+        }
+    };
+    if data.len() >= CHUNK * 2 {
+        let items: Vec<(&[f32], &mut [u8])> = data
+            .chunks(CHUNK)
+            .zip(payload.chunks_mut(CHUNK * 2))
+            .collect();
+        crate::par::map(items, convert);
+    } else {
+        convert((data, payload));
+    }
+    bytes
+}
+
 /// The first `len` half-precision values packed two to a word in `words`
 /// (the first in the low half), widened to f32. The words are the bits of a
 /// readback, so each one is taken by its bit pattern.
 fn widen_f16_words(words: &[f32], len: usize) -> Vec<f32> {
-    let bytes: Vec<u8> = words
-        .iter()
-        .flat_map(|word| word.to_bits().to_le_bytes())
-        .collect();
-    bytes
-        .as_chunks::<2>()
-        .0
-        .iter()
-        .take(len)
-        .map(|pair| half::f16::from_bits(u16::from_le_bytes(*pair)).to_f32())
-        .collect()
+    use half::slice::HalfFloatSliceExt;
+    const STRIP: usize = 1024;
+    let count = len.min(words.len().saturating_mul(2));
+    let mut out = vec![0.0f32; count];
+    #[cfg(target_endian = "little")]
+    {
+        let raw_u16 = &bytemuck::cast_slice::<f32, u16>(words)[..count];
+        let mut halves = [half::f16::ZERO; STRIP];
+        for (src, dst) in raw_u16.chunks(STRIP).zip(out.chunks_mut(STRIP)) {
+            let h = &mut halves[..src.len()];
+            for (slot, &bits) in h.iter_mut().zip(src.iter()) {
+                *slot = half::f16::from_bits(bits);
+            }
+            h.convert_to_f32_slice(dst);
+        }
+    }
+    #[cfg(not(target_endian = "little"))]
+    {
+        for (i, dst) in out.iter_mut().enumerate() {
+            let w = words[i / 2].to_bits();
+            let bits = if i % 2 == 0 {
+                (w & 0xffff) as u16
+            } else {
+                (w >> 16) as u16
+            };
+            *dst = half::f16::from_bits(bits).to_f32();
+        }
+    }
+    out
 }
 
 /// Maps `slice` of a `MAP_READ` staging buffer and returns its bytes,
@@ -1232,6 +1315,20 @@ mod tests {
         assert_same(&[], 0, 5);
         assert_same(&[1.5], 1, 1);
         assert_same(&[1.5, -2.0, 3.25], 1, 3);
+    }
+
+    #[test]
+    fn f32_to_f16_bytes_matches_sequential_for_small_odd_and_parallel_sizes() {
+        for len in [0usize, 1, 3, 64, 150_003] {
+            let src = pseudo_random_bits(len, len as u64 + 7);
+            let got = super::f32_to_f16_bytes(&src);
+            let mut want: Vec<u8> = src
+                .iter()
+                .flat_map(|&v| half::f16::from_f32(v).to_le_bytes())
+                .collect();
+            want.resize(want.len().next_multiple_of(4).max(4), 0);
+            assert_eq!(got, want, "len={len}");
+        }
     }
 
     #[test]
