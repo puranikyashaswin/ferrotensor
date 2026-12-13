@@ -209,9 +209,7 @@ pub async fn run(args: ServeArgs) -> Result<()> {
         model: &model,
         kv_dtype: args.kv_cache.dtype(),
         cache: None,
-        name: shared.name.clone(),
-        started: unix_now(),
-        counter: AtomicU64::new(0),
+        ids: IdGenerator::new(shared.name.clone()),
         context: args.max_context,
         timeout: Duration::from_secs(args.request_timeout),
     };
@@ -337,13 +335,63 @@ fn usage_json(prompt_tokens: usize, completion_tokens: usize) -> Value {
     })
 }
 
-fn completion_json(
+/// Generates unique OpenAI reply ids for one server instance.
+struct IdGenerator {
+    model: String,
+    started: u64,
+    counter: AtomicU64,
+}
+
+impl IdGenerator {
+    fn new(model: String) -> Self {
+        Self {
+            model,
+            started: unix_now(),
+            counter: AtomicU64::new(0),
+        }
+    }
+
+    fn next(&self) -> ReplyIds {
+        let n = self.counter.fetch_add(1, Ordering::Relaxed);
+        ReplyIds {
+            id: format!("chatcmpl-{:x}-{n}", self.started),
+            created: unix_now(),
+            model: self.model.clone(),
+        }
+    }
+}
+
+/// A tool call accumulated during a reply.
+struct ToolCallRecord {
+    id: String,
+    name: String,
+    arguments: String,
+}
+
+fn completion_json_with_tools(
     ids: &ReplyIds,
     text: &str,
+    calls: &[ToolCallRecord],
     finish_reason: &str,
     prompt_tokens: usize,
     completion_tokens: usize,
 ) -> Value {
+    let mut message = json!({"role": "assistant", "content": text});
+    if !calls.is_empty() {
+        if text.is_empty() {
+            message["content"] = Value::Null;
+        }
+        message["tool_calls"] = calls
+            .iter()
+            .map(|call| {
+                json!({
+                    "id": call.id,
+                    "type": "function",
+                    "function": {"name": call.name, "arguments": call.arguments},
+                })
+            })
+            .collect();
+    }
     json!({
         "id": ids.id,
         "object": "chat.completion",
@@ -351,11 +399,29 @@ fn completion_json(
         "model": ids.model,
         "choices": [{
             "index": 0,
-            "message": {"role": "assistant", "content": text},
+            "message": message,
             "finish_reason": finish_reason,
         }],
         "usage": usage_json(prompt_tokens, completion_tokens),
     })
+}
+
+#[cfg(test)]
+fn completion_json(
+    ids: &ReplyIds,
+    text: &str,
+    finish_reason: &str,
+    prompt_tokens: usize,
+    completion_tokens: usize,
+) -> Value {
+    completion_json_with_tools(
+        ids,
+        text,
+        &[],
+        finish_reason,
+        prompt_tokens,
+        completion_tokens,
+    )
 }
 
 fn chunk_json(ids: &ReplyIds, delta: &Value, finish_reason: Option<&str>) -> Value {
@@ -1034,15 +1100,219 @@ fn chat(
 // ---------------------------------------------------------------------------
 // The model side
 
+/// Guards one accepted job socket: skips dropped clients, sets the reply
+/// write timeout, and shuts the socket down on drop.
+struct JobSocket(TcpStream);
+
+impl JobSocket {
+    fn accept(stream: TcpStream) -> Option<Self> {
+        if client_left(&stream) {
+            log::debug!("the client left before its request started");
+            let _ = stream.shutdown(Shutdown::Both);
+            return None;
+        }
+        if let Err(e) = stream.set_write_timeout(Some(REPLY_WRITE_TIMEOUT)) {
+            log::debug!("cannot set the write timeout: {e}");
+            let _ = stream.shutdown(Shutdown::Both);
+            return None;
+        }
+        Some(Self(stream))
+    }
+
+    fn stream_mut(&mut self) -> &mut TcpStream {
+        &mut self.0
+    }
+}
+
+impl Drop for JobSocket {
+    fn drop(&mut self) {
+        if let Err(e) = self.0.shutdown(Shutdown::Both) {
+            log::debug!("cannot close the connection: {e}");
+        }
+    }
+}
+
+/// Shared OpenAI reply transport for streamed (SSE) and buffered (JSON)
+/// responses across model backends.
+struct ReplyTransport<'a> {
+    stream: &'a mut TcpStream,
+    request: &'a ChatRequest,
+    ids: ReplyIds,
+    filter: StopFilter,
+    text: String,
+    calls: Vec<ToolCallRecord>,
+    write_error: Option<io::Error>,
+}
+
+impl<'a> ReplyTransport<'a> {
+    /// Opens the transport, sending the SSE header and initial assistant role
+    /// chunk when `request.stream` is true.
+    fn open(
+        stream: &'a mut TcpStream,
+        request: &'a ChatRequest,
+        ids: ReplyIds,
+    ) -> io::Result<Self> {
+        if request.stream {
+            http::write_event_stream_head(stream)?;
+            let role = json!({"role": "assistant", "content": ""});
+            write_event(stream, &chunk_json(&ids, &role, None))?;
+        }
+        Ok(Self {
+            stream,
+            request,
+            ids,
+            filter: StopFilter::new(&request.stop),
+            text: String::new(),
+            calls: Vec::new(),
+            write_error: None,
+        })
+    }
+
+    fn send_event(&mut self, event: &Value) -> bool {
+        if self.write_error.is_none() {
+            if let Err(e) = write_event(self.stream, event) {
+                self.write_error = Some(e);
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Feeds text through the stop filter and emits or buffers the safe piece.
+    /// Returns `true` if a socket write failed on this call.
+    fn push_text(&mut self, delta: &str) -> bool {
+        let piece = self.filter.push(delta);
+        if piece.is_empty() {
+            return false;
+        }
+        if self.request.stream {
+            let event = chunk_json(&self.ids, &json!({"content": piece}), None);
+            self.send_event(&event)
+        } else {
+            self.text.push_str(&piece);
+            false
+        }
+    }
+
+    /// Records a parsed tool call and streams its delta when streaming.
+    fn push_tool_call(&mut self, name: String, arguments: String) {
+        if self.filter.stopped {
+            return;
+        }
+        let index = self.calls.len();
+        let id = format!("{}_{index}", self.ids.id.replacen("chatcmpl-", "call_", 1));
+        if self.request.stream {
+            let delta = json!({"tool_calls": [{
+                "index": index,
+                "id": id,
+                "type": "function",
+                "function": {"name": name, "arguments": arguments},
+            }]});
+            let event = chunk_json(&self.ids, &delta, None);
+            self.send_event(&event);
+        }
+        self.calls.push(ToolCallRecord {
+            id,
+            name,
+            arguments,
+        });
+    }
+
+    fn stopped(&self) -> bool {
+        self.filter.stopped
+    }
+
+    fn has_write_error(&self) -> bool {
+        self.write_error.is_some()
+    }
+
+    fn client_gone(&self) -> bool {
+        self.write_error.is_some() || (!self.request.stream && client_left(self.stream))
+    }
+
+    /// Writes an SSE comment while prefill runs; no-op for buffered replies.
+    fn keep_alive(&mut self) {
+        if self.request.stream && self.write_error.is_none() {
+            let sent = self
+                .stream
+                .write_all(b": running the prompt\n\n")
+                .and_then(|()| self.stream.flush());
+            if let Err(e) = sent {
+                self.write_error = Some(e);
+            }
+        }
+    }
+
+    /// Delivers a generation error on either a streamed or buffered reply.
+    fn fail(
+        mut self,
+        err: &(dyn std::error::Error + 'static),
+        client_gone: bool,
+        log_stderr: bool,
+    ) -> io::Result<()> {
+        if let Some(io_error) = self.write_error.take() {
+            return Err(io_error);
+        }
+        if client_gone {
+            return Ok(());
+        }
+        let status = if err.is::<Unmet>() { 400 } else { 500 };
+        let error = ApiError::new(status, err.to_string());
+        if log_stderr {
+            eprintln!("request failed: {error:?}");
+        }
+        if self.request.stream {
+            write_event(self.stream, &error_json(&error))?;
+            return write_done(self.stream);
+        }
+        send_api_error(self.stream, &error)
+    }
+
+    /// Flushes held text and sends the final SSE chunks or JSON completion.
+    fn finish(
+        mut self,
+        timed_out: bool,
+        prompt_tokens: usize,
+        completion_tokens: usize,
+        max_new: usize,
+    ) -> io::Result<()> {
+        let tail = self.filter.finish();
+        if let Some(io_error) = self.write_error.take() {
+            return Err(io_error);
+        }
+        let reason = if self.calls.is_empty() {
+            finish_reason(self.filter.stopped, timed_out, completion_tokens, max_new)
+        } else {
+            "tool_calls"
+        };
+        if self.request.stream {
+            let usage = self
+                .request
+                .include_usage
+                .then_some((prompt_tokens, completion_tokens));
+            finish_stream(self.stream, &self.ids, &tail, reason, usage)
+        } else {
+            self.text.push_str(&tail);
+            let body = completion_json_with_tools(
+                &self.ids,
+                &self.text,
+                &self.calls,
+                reason,
+                prompt_tokens,
+                completion_tokens,
+            );
+            send_json(self.stream, 200, &[], &body)
+        }
+    }
+}
+
 /// The loaded model and the KV cache that serves one request after another.
 struct Engine<'a> {
     base: &'a Loaded,
     model: &'a Lfm2Model,
     kv_dtype: KvCacheDtype,
     cache: Option<DecodeCache>,
-    name: String,
-    started: u64,
-    counter: AtomicU64,
+    ids: IdGenerator,
     /// The context length for a model whose config has none.
     context: usize,
     /// How long one reply may take to generate.
@@ -1092,28 +1362,11 @@ impl Engine<'_> {
     /// Answers one request on its connection and closes the connection. A
     /// client that left while it waited in the queue is skipped.
     async fn answer(&mut self, job: Job) {
-        let Job {
-            request,
-            mut stream,
-        } = job;
-        if client_left(&stream) {
-            log::debug!("the client left before its request started");
-        } else if let Err(e) = stream.set_write_timeout(Some(REPLY_WRITE_TIMEOUT)) {
-            log::debug!("cannot set the write timeout: {e}");
-        } else if let Err(e) = self.reply(&request, &mut stream).await {
+        let Some(mut socket) = JobSocket::accept(job.stream) else {
+            return;
+        };
+        if let Err(e) = self.reply(&job.request, socket.stream_mut()).await {
             log::debug!("the client did not take the reply: {e}");
-        }
-        if let Err(e) = stream.shutdown(Shutdown::Both) {
-            log::debug!("cannot close the connection: {e}");
-        }
-    }
-
-    fn next_ids(&self) -> ReplyIds {
-        let n = self.counter.fetch_add(1, Ordering::Relaxed);
-        ReplyIds {
-            id: format!("chatcmpl-{:x}-{n}", self.started),
-            created: unix_now(),
-            model: self.name.clone(),
         }
     }
 
@@ -1160,12 +1413,7 @@ impl Engine<'_> {
         prompt.stop_text.clone_from(&request.stop);
         let cancel = Arc::new(AtomicBool::new(false));
         prompt.cancel = Some(Arc::clone(&cancel));
-        let ids = self.next_ids();
-        if request.stream {
-            http::write_event_stream_head(stream)?;
-            let role = json!({"role": "assistant", "content": ""});
-            write_event(stream, &chunk_json(&ids, &role, None))?;
-        }
+        let mut transport = ReplyTransport::open(stream, request, self.ids.next())?;
         self.ensure_cache(prompt.ids.len().saturating_add(max_new));
         let mut sampler = Sampler::new(
             request.temperature,
@@ -1173,9 +1421,6 @@ impl Engine<'_> {
             request.top_p,
             request.seed,
         );
-        let mut filter = StopFilter::new(&request.stop);
-        let mut text = String::new();
-        let mut write_error: Option<io::Error> = None;
         // The deadline of this reply; no deadline when the sum overflows.
         let deadline = Instant::now().checked_add(self.timeout);
         let mut timed_out = false;
@@ -1197,7 +1442,7 @@ impl Engine<'_> {
                     if deadline.is_some_and(|at| Instant::now() >= at) {
                         timed_out = true;
                         cancel.store(true, Ordering::Relaxed);
-                    } else if !request.stream && until_check == 0 && client_left(stream) {
+                    } else if until_check == 0 && transport.client_gone() {
                         client_gone = true;
                         cancel.store(true, Ordering::Relaxed);
                     }
@@ -1205,19 +1450,8 @@ impl Engine<'_> {
                 if until_check == 0 {
                     until_check = CLIENT_CHECK_TOKENS;
                 }
-                let piece = filter.push(delta);
-                if piece.is_empty() {
-                    return;
-                }
-                if !request.stream {
-                    text.push_str(&piece);
-                } else if write_error.is_none() {
-                    let event = chunk_json(&ids, &json!({"content": piece}), None);
-                    if let Err(e) = write_event(stream, &event) {
-                        // The client is gone: end the decoding.
-                        cancel.store(true, Ordering::Relaxed);
-                        write_error = Some(e);
-                    }
+                if transport.push_text(delta) {
+                    cancel.store(true, Ordering::Relaxed);
                 }
             },
         )
@@ -1227,41 +1461,17 @@ impl Engine<'_> {
             Err(e) => {
                 // The cache may hold a half-run request: start a new one.
                 self.cache = None;
-                if let Some(io_error) = write_error {
-                    return Err(io_error);
-                }
-                if client_gone {
-                    return Ok(());
-                }
-                let status = if e.is::<Unmet>() { 400 } else { 500 };
-                let error = ApiError::new(status, e.to_string());
-                if request.stream {
-                    write_event(stream, &error_json(&error))?;
-                    return write_done(stream);
-                }
-                return send_api_error(stream, &error);
+                return transport.fail(e.as_ref(), client_gone, false);
             }
         };
-        if let Some(io_error) = write_error {
-            return Err(io_error);
-        }
         if client_gone {
+            if let Some(io_error) = transport.write_error.take() {
+                return Err(io_error);
+            }
             log::debug!("the client left during a reply");
             return Ok(());
         }
-        let tail = filter.finish();
-        let reason = finish_reason(filter.stopped, timed_out, decoded.new_tokens, max_new);
-        let (prompt_tokens, completion_tokens) = (prompt.ids.len(), decoded.new_tokens);
-        if request.stream {
-            let usage = request
-                .include_usage
-                .then_some((prompt_tokens, completion_tokens));
-            finish_stream(stream, &ids, &tail, reason, usage)
-        } else {
-            text.push_str(&tail);
-            let body = completion_json(&ids, &text, reason, prompt_tokens, completion_tokens);
-            send_json(stream, 200, &[], &body)
-        }
+        transport.finish(timed_out, prompt.ids.len(), decoded.new_tokens, max_new)
     }
 }
 
@@ -2298,5 +2508,35 @@ mod tests {
             model_name(Path::new("HuggingFaceTB/SmolLM2-135M-not-here")),
             "HuggingFaceTB/SmolLM2-135M-not-here"
         );
+    }
+
+    #[test]
+    fn id_generator_produces_distinct_monotonic_reply_ids() {
+        let gen = IdGenerator::new("demo-model".into());
+        let a = gen.next();
+        let b = gen.next();
+        assert_ne!(a.id, b.id);
+        assert!(a.id.starts_with("chatcmpl-") && a.id.ends_with("-0"));
+        assert!(b.id.starts_with("chatcmpl-") && b.id.ends_with("-1"));
+        assert_eq!(a.model, "demo-model");
+        assert_eq!(b.model, "demo-model");
+    }
+
+    #[test]
+    fn completion_json_with_tools_sets_null_content_when_text_is_empty() {
+        let calls = vec![ToolCallRecord {
+            id: "call_1_0".into(),
+            name: "lookup".into(),
+            arguments: r#"{"q":"x"}"#.into(),
+        }];
+        let empty_text = completion_json_with_tools(&ids(), "", &calls, "tool_calls", 10, 4);
+        let msg = &empty_text["choices"][0]["message"];
+        assert!(msg["content"].is_null());
+        assert_eq!(msg["tool_calls"][0]["id"], "call_1_0");
+        assert_eq!(msg["tool_calls"][0]["function"]["name"], "lookup");
+        assert_eq!(empty_text["choices"][0]["finish_reason"], "tool_calls");
+
+        let with_text = completion_json_with_tools(&ids(), "checking", &calls, "tool_calls", 10, 4);
+        assert_eq!(with_text["choices"][0]["message"]["content"], "checking");
     }
 }
