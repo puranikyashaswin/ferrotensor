@@ -38,7 +38,10 @@
 //! rejected.
 
 use crate::encoder::{EncoderBlock, EncoderModel, HostEmbeddings, PositionScheme};
-use crate::family::{family_spec, FamilySpec, LayerKind, NormKind, Positions};
+use crate::family::{
+    encoder_pad_token_id, encoder_type_vocab_size, family_spec, FamilySpec, LayerKind, NormKind,
+    Positions,
+};
 use crate::lfm::{Lfm2Block, Lfm2Conv, Lfm2LayerOp, Lfm2Model};
 use crate::{Attention, FusedSlot, Linear, LoRAAdapter, RMSNorm, MLP};
 use ferrotensor_autograd::Tensor;
@@ -1188,9 +1191,7 @@ impl<'a> Lfm2ModelBuilder<'a> {
                 "LoRA adapters are not supported for encoders".into(),
             ));
         }
-        let Some(pad_id) = self.config.pad_token_id else {
-            return Err(BuildError("pad_token_id is missing".into()));
-        };
+        let pad_id = encoder_pad_token_id(&self.config);
         let hidden = self.config.hidden_size;
         let vocab = self.config.vocab_size;
         let p = self.encoder_prefix()?;
@@ -1207,7 +1208,7 @@ impl<'a> Lfm2ModelBuilder<'a> {
         let position_table =
             self.read_host_table(&position_name, self.config.max_position_embeddings)?;
         let positions = position_table.len() / hidden;
-        let types = self.config.type_vocab_size.unwrap_or(0);
+        let types = encoder_type_vocab_size(&self.config);
         let mut type_table = self.read_host_table(
             &format!("{p}embeddings.token_type_embeddings.weight"),
             Some(types),

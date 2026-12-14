@@ -412,6 +412,24 @@ pub fn is_encoder_type(config: &Lfm2Config) -> bool {
     )
 }
 
+/// Rows in the token-type table of an encoder: `type_vocab_size`, or 2 when
+/// the config leaves it out, as `transformers` does.
+pub fn encoder_type_vocab_size(config: &Lfm2Config) -> usize {
+    config.type_vocab_size.unwrap_or(2)
+}
+
+/// The id that pads a batch of an encoder and sets its RoBERTa position ids:
+/// `pad_token_id`, or when the config leaves it out the default of
+/// `transformers`, 0 for `bert` and 1 for `roberta` and `xlm-roberta`.
+pub fn encoder_pad_token_id(config: &Lfm2Config) -> u32 {
+    let default = if config.model_type.as_deref() == Some("bert") {
+        0
+    } else {
+        1
+    };
+    config.pad_token_id.unwrap_or(default)
+}
+
 /// Reads the family of `config` and refuses what the forward pass does not
 /// compute: an unknown MLP activation (any family supports `silu`/`swish`,
 /// `gelu_new`/`gelu_pytorch_tanh`/`gelu_fast`, `gelu` and `relu`), a RoPE
@@ -566,8 +584,8 @@ fn refuse_gpt2_attention_options(config: &Lfm2Config) -> Result<(), BuildError> 
     Ok(())
 }
 
-/// Refuses the encoder options whose computation the kernels lack, and the
-/// config values an encoder cannot run without.
+/// Refuses the encoder options whose computation the kernels lack, and a
+/// config value an encoder cannot run with.
 fn refuse_encoder_options(config: &Lfm2Config) -> Result<(), BuildError> {
     if let Some(kind) = config
         .position_embedding_type
@@ -591,15 +609,10 @@ fn refuse_encoder_options(config: &Lfm2Config) -> Result<(), BuildError> {
             "add_cross_attention true is not supported: it needs a second input sequence".into(),
         ));
     }
-    if config.type_vocab_size.unwrap_or(0) == 0 {
+    if encoder_type_vocab_size(config) == 0 {
         return Err(BuildError(
             "type_vocab_size must be 1 or more: with no token-type row there is nothing to add"
                 .into(),
-        ));
-    }
-    if config.pad_token_id.is_none() {
-        return Err(BuildError(
-            "pad_token_id is missing: the position ids and the padding of a batch need it".into(),
         ));
     }
     let heads = config.num_attention_heads;
@@ -1593,11 +1606,6 @@ mod tests {
             ),
             (serde_json::json!({"type_vocab_size": 0}), "type_vocab_size"),
             (
-                serde_json::json!({"type_vocab_size": null}),
-                "type_vocab_size",
-            ),
-            (serde_json::json!({"pad_token_id": null}), "pad_token_id"),
-            (
                 serde_json::json!({"rope_scaling": {"rope_type": "llama3", "factor": 8.0,
                     "low_freq_factor": 1.0, "high_freq_factor": 4.0,
                     "original_max_position_embeddings": 8192}}),
@@ -1637,6 +1645,56 @@ mod tests {
             serde_json::json!({"hidden_size": 256, "num_attention_heads": 2})
         )))
         .is_ok());
+    }
+
+    /// `config` without the given keys.
+    fn without(mut json: serde_json::Value, keys: &[&str]) -> serde_json::Value {
+        if let Some(object) = json.as_object_mut() {
+            for key in keys {
+                object.remove(*key);
+            }
+        }
+        json
+    }
+
+    #[test]
+    fn a_missing_type_vocab_size_and_pad_token_id_take_the_transformers_defaults() {
+        for (json, pad) in [
+            (bert_base_config(), 0),
+            (xlmr_tiny_config(), 1),
+            (
+                with(
+                    xlmr_tiny_config(),
+                    serde_json::json!({"model_type": "roberta"}),
+                ),
+                1,
+            ),
+        ] {
+            let kind = config(json.clone()).model_type;
+            let bare = config(without(json.clone(), &["type_vocab_size", "pad_token_id"]));
+            // The spec is built, where it used to be refused.
+            assert!(family_spec(&bare).expect("spec").is_encoder(), "{kind:?}");
+            assert_eq!(encoder_type_vocab_size(&bare), 2, "{kind:?}");
+            assert_eq!(encoder_pad_token_id(&bare), pad, "{kind:?}");
+            // A value that is given wins over the default.
+            let given = config(with(
+                json,
+                serde_json::json!({"type_vocab_size": 5, "pad_token_id": 7}),
+            ));
+            assert_eq!(encoder_type_vocab_size(&given), 5, "{kind:?}");
+            assert_eq!(encoder_pad_token_id(&given), 7, "{kind:?}");
+        }
+    }
+
+    #[test]
+    fn a_type_vocab_size_of_zero_is_still_refused_with_the_other_key_missing() {
+        let e = family_spec(&config(with(
+            without(xlmr_tiny_config(), &["pad_token_id"]),
+            serde_json::json!({"type_vocab_size": 0}),
+        )))
+        .expect_err("refused")
+        .0;
+        assert!(e.contains("type_vocab_size"), "{e}");
     }
 
     #[test]
