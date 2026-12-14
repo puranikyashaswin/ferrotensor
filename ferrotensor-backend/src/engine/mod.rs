@@ -20,6 +20,7 @@ mod decode_split;
 mod elementwise;
 mod embedding_half;
 mod flash_coop;
+mod flash_coop_gen;
 mod fused_decode;
 mod kv_half;
 mod linear_attn;
