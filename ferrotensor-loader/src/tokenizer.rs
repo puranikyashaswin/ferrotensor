@@ -8,7 +8,10 @@ use std::collections::{BTreeMap, BTreeSet, BinaryHeap, HashMap, HashSet};
 use std::path::Path;
 use std::sync::Arc;
 use tokenizers::pre_tokenizers::byte_level::ByteLevel;
-use tokenizers::{OffsetReferential, OffsetType, PreTokenizedString, PreTokenizer as _};
+use tokenizers::{
+    OffsetReferential, OffsetType, PostProcessor as _, PreTokenizedString, PreTokenizer as _,
+    TruncationParams,
+};
 
 /// Wraps a Hugging Face `tokenizer.json` with special-token ids.
 #[derive(Debug, Clone)]
@@ -237,6 +240,60 @@ impl Tokenizer {
         }
 
         Ok(tokens)
+    }
+
+    /// Token ids of each text with the model's special tokens, cut to
+    /// `max_length` ids, no padding, and whether the text was cut.
+    ///
+    /// The special tokens come from the post-processor of `tokenizer.json`
+    /// and count towards `max_length`; a cut keeps the closing special token.
+    ///
+    /// # Errors
+    /// When the tokenizer has no Hugging Face file, when `max_length` leaves no
+    /// room for text after the special tokens, or when encoding fails.
+    pub fn encode_for_encoder(
+        &self,
+        texts: &[String],
+        max_length: usize,
+    ) -> Result<Vec<(Vec<u32>, bool)>, String> {
+        let Some(shared) = &self.hf_tokenizer else {
+            return Err(
+                "this tokenizer has no Hugging Face tokenizer.json, which an encoder needs"
+                    .to_string(),
+            );
+        };
+        // A copy, so that the padding and truncation of the file never decide
+        // the length and the shared tokenizer keeps the settings other commands use.
+        let mut tokenizer = (**shared).clone();
+        // `with_truncation` subtracts these from `max_length` and underflows
+        // when there are more of them than ids.
+        let specials = tokenizer
+            .get_post_processor()
+            .map_or(0, |processor| processor.added_tokens(false));
+        if max_length <= specials {
+            return Err(format!(
+                "max_length {max_length} leaves no room for text after {specials} special tokens"
+            ));
+        }
+        tokenizer.with_padding(None);
+        tokenizer
+            .with_truncation(Some(TruncationParams {
+                max_length,
+                ..TruncationParams::default()
+            }))
+            .map_err(|e| format!("tokenizer cannot truncate to {max_length} ids: {e}"))?;
+        let encodings = tokenizer
+            .encode_batch(texts.to_vec(), true)
+            .map_err(|e| format!("tokenizer cannot encode the texts: {e}"))?;
+        Ok(encodings
+            .iter()
+            .map(|encoding| {
+                (
+                    encoding.get_ids().to_vec(),
+                    !encoding.get_overflowing().is_empty(),
+                )
+            })
+            .collect())
     }
 
     /// Decode token IDs back to text.
@@ -1388,6 +1445,145 @@ mod tests {
             .err()
             .ok_or("a second call fails")?;
         assert!(error.contains("already has"), "{error}");
+        Ok(())
+    }
+
+    /// A word-level tokenizer with `<s> $A </s>`, and a padding and a
+    /// truncation setting in the file that `encode_for_encoder` must not obey.
+    fn word_level_encoder_json() -> serde_json::Value {
+        let special = |id: u32, content: &str| {
+            serde_json::json!({
+                "id": id, "content": content, "single_word": false, "lstrip": false,
+                "rstrip": false, "normalized": false, "special": true
+            })
+        };
+        serde_json::json!({
+            "version": "1.0",
+            "truncation": {
+                "direction": "Right", "max_length": 3, "strategy": "LongestFirst", "stride": 0
+            },
+            "padding": {
+                "strategy": "BatchLongest", "direction": "Right", "pad_to_multiple_of": null,
+                "pad_id": 1, "pad_type_id": 0, "pad_token": "<pad>"
+            },
+            "added_tokens": [
+                special(0, "<s>"), special(1, "<pad>"), special(2, "</s>"), special(3, "<unk>")
+            ],
+            "normalizer": null,
+            "pre_tokenizer": { "type": "Whitespace" },
+            "post_processor": {
+                "type": "TemplateProcessing",
+                "single": [
+                    { "SpecialToken": { "id": "<s>", "type_id": 0 } },
+                    { "Sequence": { "id": "A", "type_id": 0 } },
+                    { "SpecialToken": { "id": "</s>", "type_id": 0 } }
+                ],
+                "pair": [
+                    { "Sequence": { "id": "A", "type_id": 0 } },
+                    { "Sequence": { "id": "B", "type_id": 1 } }
+                ],
+                "special_tokens": {
+                    "<s>": { "id": "<s>", "ids": [0], "tokens": ["<s>"] },
+                    "</s>": { "id": "</s>", "ids": [2], "tokens": ["</s>"] }
+                }
+            },
+            "decoder": null,
+            "model": {
+                "type": "WordLevel",
+                "vocab": {
+                    "<s>": 0, "<pad>": 1, "</s>": 2, "<unk>": 3,
+                    "a": 4, "b": 5, "c": 6, "d": 7
+                },
+                "unk_token": "<unk>"
+            }
+        })
+    }
+
+    fn texts(items: &[&str]) -> Vec<String> {
+        items.iter().map(|t| (*t).to_string()).collect()
+    }
+
+    #[test]
+    fn encode_for_encoder_adds_the_special_tokens_and_counts_them_in_the_length() -> TestResult {
+        let tok = Tokenizer::from_json_text(
+            Path::new("word-level"),
+            &word_level_encoder_json().to_string(),
+            None,
+        )?;
+        // The file asks for padding and for truncation at 3; neither applies.
+        let out = tok.encode_for_encoder(&texts(&["a", "a b c d", "a b c", "a x"]), 5)?;
+        assert_eq!(
+            out,
+            [
+                (vec![0, 4, 2], false),
+                (vec![0, 4, 5, 6, 2], true),
+                (vec![0, 4, 5, 6, 2], false),
+                (vec![0, 4, 3, 2], false),
+            ]
+        );
+        // Another length, on the same tokenizer.
+        let out = tok.encode_for_encoder(&texts(&["a b c d"]), 3)?;
+        assert_eq!(out, [(vec![0, 4, 2], true)]);
+        // The shared tokenizer keeps the truncation of its file.
+        assert_eq!(tok.encode("a b c d")?, [0, 4, 2]);
+        Ok(())
+    }
+
+    #[test]
+    fn encode_for_encoder_refuses_a_length_with_no_room_and_a_tokenizer_without_a_file(
+    ) -> TestResult {
+        let tok = Tokenizer::from_json_text(
+            Path::new("word-level"),
+            &word_level_encoder_json().to_string(),
+            None,
+        )?;
+        for max_length in [0, 1, 2] {
+            let error = tok
+                .encode_for_encoder(&texts(&["a"]), max_length)
+                .err()
+                .ok_or("a length of two or less is refused")?;
+            assert!(error.contains("no room for text"), "{error}");
+        }
+        let plain = Tokenizer::from_json_text(
+            Path::new("plain"),
+            r#"{"model": {"vocab": {"a": 0, "<unk>": 1}}}"#,
+            None,
+        )?;
+        let error = plain
+            .encode_for_encoder(&texts(&["a"]), 8)
+            .err()
+            .ok_or("a plain vocabulary map is refused")?;
+        assert!(error.contains("no Hugging Face tokenizer.json"), "{error}");
+        Ok(())
+    }
+
+    /// The tokenizer of the small XLM-RoBERTa fixture (a Unigram model saved by
+    /// the Python `tokenizers` library) gives the ids and cut flags that
+    /// Python gave for the five texts of `tokenizer_cases.json`.
+    #[test]
+    #[ignore = "needs FERROTENSOR_XLMR_FIXTURE, the output of scripts/gen_xlmr_fixture.py"]
+    fn the_unigram_fixture_gives_the_ids_of_python() -> TestResult {
+        let Some(dir) = std::env::var_os("FERROTENSOR_XLMR_FIXTURE") else {
+            eprintln!("skipped: FERROTENSOR_XLMR_FIXTURE is not set");
+            return Ok(());
+        };
+        let dir = Path::new(&dir);
+        let tok = Tokenizer::from_file(dir.join("tokenizer.json"))?;
+        let cases: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(dir.join("tokenizer_cases.json"))?)?;
+        let max_length = usize::try_from(cases["max_length"].as_u64().ok_or("max_length")?)?;
+        let inputs: Vec<String> = serde_json::from_value(cases["texts"].clone())?;
+        let ids: Vec<Vec<u32>> = serde_json::from_value(cases["ids"].clone())?;
+        let truncated: Vec<bool> = serde_json::from_value(cases["truncated"].clone())?;
+        assert_eq!(inputs.len(), 5);
+        let got = tok.encode_for_encoder(&inputs, max_length)?;
+        let expected: Vec<(Vec<u32>, bool)> = ids.into_iter().zip(truncated).collect();
+        assert_eq!(got, expected);
+        // The cases hold what they were made to hold.
+        assert!(got[2].0.contains(&3), "row 2 has the unknown token");
+        assert!(got[4].1 && got[4].0.len() == max_length, "row 4 is cut");
+        assert!(got.iter().all(|(row, _)| row.first() == Some(&0)));
+        assert!(got.iter().all(|(row, _)| row.last() == Some(&2)));
         Ok(())
     }
 }
