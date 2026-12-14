@@ -8,6 +8,7 @@ use std::collections::{BTreeMap, BTreeSet, BinaryHeap, HashMap, HashSet};
 use std::path::Path;
 use std::sync::Arc;
 use tokenizers::pre_tokenizers::byte_level::ByteLevel;
+use tokenizers::pre_tokenizers::metaspace::PrependScheme;
 use tokenizers::pre_tokenizers::sequence::Sequence;
 use tokenizers::pre_tokenizers::whitespace::WhitespaceSplit;
 use tokenizers::pre_tokenizers::PreTokenizerWrapper;
@@ -329,11 +330,19 @@ impl Tokenizer {
         // not run the pre-tokenizer of `tokenizer.json`: it splits on whitespace
         // before Metaspace, so whitespace at either end of a text, and runs of
         // it, give no piece of their own. Metaspace alone would turn a trailing
-        // space into one extra token.
-        if let Some(metaspace @ PreTokenizerWrapper::Metaspace(_)) =
-            tokenizer.get_pre_tokenizer().cloned()
-        {
-            tokenizer.with_pre_tokenizer(Sequence::new(vec![WhitespaceSplit.into(), metaspace]));
+        // space into one extra token. That class builds its Metaspace with
+        // prepend scheme "always" and split on, and only that layout is wrapped:
+        // with "first" the split-off words after the first lose their `▁`, with
+        // "never" every word does, and with split off one text gives two pieces.
+        // Every other pre-tokenizer is used as the file gives it.
+        if let Some(PreTokenizerWrapper::Metaspace(metaspace)) = tokenizer.get_pre_tokenizer() {
+            if metaspace.get_prepend_scheme() == PrependScheme::Always && metaspace.get_split() {
+                let metaspace = metaspace.clone();
+                tokenizer.with_pre_tokenizer(Sequence::new(vec![
+                    WhitespaceSplit.into(),
+                    metaspace.into(),
+                ]));
+            }
         }
         tokenizer.with_padding(None);
         tokenizer
@@ -1670,6 +1679,84 @@ mod tests {
         Ok(())
     }
 
+    /// A WordLevel tokenizer with a ByteLevel pre-tokenizer, the layout of a
+    /// RoBERTa BPE file, with a vocabulary of `hello`, `Ġworld` and `world`.
+    /// Written by hand to the `tokenizers` file format.
+    const BYTE_LEVEL_JSON: &str = r#"{"version":"1.0","truncation":null,"padding":null,"added_tokens":[{"id":0,"content":"<s>","single_word":false,"lstrip":false,"rstrip":false,"normalized":false,"special":true},{"id":1,"content":"<pad>","single_word":false,"lstrip":false,"rstrip":false,"normalized":false,"special":true},{"id":2,"content":"</s>","single_word":false,"lstrip":false,"rstrip":false,"normalized":false,"special":true},{"id":3,"content":"<unk>","single_word":false,"lstrip":false,"rstrip":false,"normalized":false,"special":true}],"normalizer":null,"pre_tokenizer":{"type":"ByteLevel","add_prefix_space":false,"trim_offsets":true,"use_regex":true},"post_processor":{"type":"TemplateProcessing","single":[{"SpecialToken":{"id":"<s>","type_id":0}},{"Sequence":{"id":"A","type_id":0}},{"SpecialToken":{"id":"</s>","type_id":0}}],"pair":[{"Sequence":{"id":"A","type_id":0}},{"Sequence":{"id":"B","type_id":1}}],"special_tokens":{"</s>":{"id":"</s>","ids":[2],"tokens":["</s>"]},"<s>":{"id":"<s>","ids":[0],"tokens":["<s>"]}}},"decoder":null,"model":{"type":"WordLevel","vocab":{"<s>":0,"<pad>":1,"</s>":2,"<unk>":3,"hello":4,"Ġworld":5,"world":6},"unk_token":"<unk>"}}"#;
+
+    /// The ids that `encode_for_encoder` gives for `texts`, one row each.
+    fn encoder_ids(tok: &Tokenizer, inputs: &[&str]) -> Result<Vec<Vec<u32>>, String> {
+        Ok(tok
+            .encode_for_encoder(&texts(inputs), 16)?
+            .into_iter()
+            .map(|(row, _)| row)
+            .collect())
+    }
+
+    /// Only the layout of the XLM-RoBERTa class (Metaspace with prepend scheme
+    /// "always" and split on) gets a whitespace split in front. A Metaspace
+    /// with "first" or "never" or with split off is used as the file gives it.
+    /// The ids are those of the Python `tokenizers` library (0.23.3) on the
+    /// same file text with the changed key, which does not split on whitespace.
+    #[test]
+    fn encode_for_encoder_leaves_every_other_metaspace_as_the_file_gives_it() -> TestResult {
+        let inputs = ["hello world", "hello ", "  hello  world "];
+        let cases: [(&str, &str, [&[u32]; 3]); 3] = [
+            (
+                "first",
+                "\"prepend_scheme\":\"first\"",
+                [&[0, 17, 18, 2], &[0, 17, 4, 2], &[0, 17, 18, 4, 2]],
+            ),
+            (
+                "never",
+                "\"prepend_scheme\":\"never\"",
+                [
+                    &[0, 8, 9, 20, 18, 2],
+                    &[0, 8, 9, 20, 4, 2],
+                    &[0, 17, 18, 4, 2],
+                ],
+            ),
+            (
+                "split off",
+                "\"prepend_scheme\":\"always\",\"split\":false",
+                [&[0, 17, 18, 2], &[0, 17, 4, 2], &[0, 17, 18, 4, 2]],
+            ),
+        ];
+        for (name, replacement, expected) in cases {
+            let json = UNIGRAM_METASPACE_JSON
+                .replace("\"prepend_scheme\":\"always\",\"split\":true", replacement);
+            assert_ne!(
+                json, UNIGRAM_METASPACE_JSON,
+                "{name}: the key was not changed"
+            );
+            let tok = Tokenizer::from_json_text(Path::new(name), &json, None)?;
+            // The trailing space keeps its piece, as the file says: the wrapped
+            // tokenizer would drop it and give [0, 17, 2] for "hello ".
+            let expected: Vec<Vec<u32>> = expected.iter().map(|row| row.to_vec()).collect();
+            assert_eq!(encoder_ids(&tok, &inputs)?, expected, "{name}");
+        }
+        Ok(())
+    }
+
+    /// A ByteLevel pre-tokenizer is not a Metaspace: whitespace at the ends of a
+    /// text keeps the pieces the file gives it (`Ġ` is not in this vocabulary,
+    /// so each is the unknown token, id 3). The ids are those of the Python
+    /// `tokenizers` library (0.23.3) on the same file text.
+    #[test]
+    fn encode_for_encoder_leaves_a_byte_level_pre_tokenizer_as_the_file_gives_it() -> TestResult {
+        let tok = Tokenizer::from_json_text(Path::new("byte-level"), BYTE_LEVEL_JSON, None)?;
+        let got = encoder_ids(&tok, &["hello world", "hello ", "  hello  world "])?;
+        assert_eq!(
+            got,
+            [
+                vec![0, 4, 5, 2],
+                vec![0, 4, 3, 2],
+                vec![0, 3, 3, 3, 5, 3, 2]
+            ]
+        );
+        Ok(())
+    }
+
     /// The tokenizer of the small XLM-RoBERTa fixture (a Unigram model saved by
     /// the Python `tokenizers` library) gives the ids and cut flags that
     /// Python gave for the five texts of `tokenizer_cases.json`.
@@ -1697,6 +1784,34 @@ mod tests {
         assert!(got[4].1 && got[4].0.len() == max_length, "row 4 is cut");
         assert!(got.iter().all(|(row, _)| row.first() == Some(&0)));
         assert!(got.iter().all(|(row, _)| row.last() == Some(&2)));
+        Ok(())
+    }
+
+    /// The seven texts of `whitespace_cases.json` (spaces, a tab and an
+    /// ideographic space at the ends and in runs) give the ids that
+    /// `transformers.AutoTokenizer` gave on the fixture folder.
+    #[test]
+    #[ignore = "needs FERROTENSOR_XLMR_FIXTURE, the output of scripts/gen_xlmr_fixture.py"]
+    fn the_unigram_fixture_gives_the_whitespace_ids_of_the_xlm_roberta_class() -> TestResult {
+        let Some(dir) = std::env::var_os("FERROTENSOR_XLMR_FIXTURE") else {
+            eprintln!("skipped: FERROTENSOR_XLMR_FIXTURE is not set");
+            return Ok(());
+        };
+        let dir = Path::new(&dir);
+        let tok = Tokenizer::from_file(dir.join("tokenizer.json"))?;
+        let cases: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(dir.join("whitespace_cases.json"))?)?;
+        let max_length = usize::try_from(cases["max_length"].as_u64().ok_or("max_length")?)?;
+        let inputs: Vec<String> = serde_json::from_value(cases["texts"].clone())?;
+        let ids: Vec<Vec<u32>> = serde_json::from_value(cases["ids"].clone())?;
+        let truncated: Vec<bool> = serde_json::from_value(cases["truncated"].clone())?;
+        assert_eq!(inputs.len(), 7);
+        let got = tok.encode_for_encoder(&inputs, max_length)?;
+        let expected: Vec<(Vec<u32>, bool)> = ids.into_iter().zip(truncated).collect();
+        assert_eq!(got, expected);
+        // Two texts of only whitespace give the two special tokens and nothing else.
+        assert_eq!(got[1].0, [0, 2]);
+        assert_eq!(got[4].0, [0, 2]);
         Ok(())
     }
 }
