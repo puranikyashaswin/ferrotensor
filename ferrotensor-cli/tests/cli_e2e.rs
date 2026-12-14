@@ -3744,3 +3744,32 @@ fn keep_best_and_patience_flag_errors_exit_with_2() {
         "nothing trained or was created"
     );
 }
+
+/// An encoder checkpoint is turned away by `generate` with exit code 2 and the
+/// encoder message, before any weight is read.
+#[test]
+#[ignore = "needs a GPU and the small encoder fixture"]
+fn generate_refuses_an_encoder_checkpoint() {
+    let Some(fixture) = std::env::var_os("FERROTENSOR_XLMR_FIXTURE") else {
+        eprintln!("skipped: FERROTENSOR_XLMR_FIXTURE is not set");
+        return;
+    };
+    let fixture = Path::new(&fixture);
+    let run = ferrotensor(&[
+        "generate",
+        "--model",
+        s(fixture),
+        "--raw",
+        "--prompt",
+        "hello",
+        "--json",
+    ]);
+    let stdout = text(&run.stdout);
+    assert_eq!(run.status.code(), Some(2), "{stdout} {}", text(&run.stderr));
+    let json: serde_json::Value = serde_json::from_str(&stdout).expect("error json");
+    let error = json["error"].as_str().expect("error string");
+    assert!(
+        error.contains("model_type xlm-roberta is an encoder"),
+        "{error}"
+    );
+}

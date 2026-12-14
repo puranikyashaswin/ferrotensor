@@ -401,6 +401,17 @@ fn qwen2_sliding_layers(config: &Lfm2Config) -> Result<(Option<usize>, Vec<bool>
 /// `max_window_layers` of a Qwen2 config that does not set it.
 const QWEN2_MAX_WINDOW_LAYERS: usize = 28;
 
+/// Whether the `model_type` of `config` is `bert`, `roberta` or
+/// `xlm-roberta`, which [`family_spec`] reads as an encoder. A command that
+/// only has to turn an encoder away can ask this without [`family_spec`]
+/// refusing other config options of a decoder.
+pub fn is_encoder_type(config: &Lfm2Config) -> bool {
+    matches!(
+        config.model_type.as_deref(),
+        Some("bert" | "roberta" | "xlm-roberta")
+    )
+}
+
 /// Reads the family of `config` and refuses what the forward pass does not
 /// compute: an unknown MLP activation (any family supports `silu`/`swish`,
 /// `gelu_new`/`gelu_pytorch_tanh`/`gelu_fast`, `gelu` and `relu`), a RoPE
@@ -422,7 +433,7 @@ const QWEN2_MAX_WINDOW_LAYERS: usize = 28;
 /// A [`BuildError`] naming the config field and its value.
 pub fn family_spec(config: &Lfm2Config) -> Result<FamilySpec, BuildError> {
     let model_type = config.model_type.as_deref();
-    let bert = matches!(model_type, Some("bert" | "roberta" | "xlm-roberta"));
+    let bert = is_encoder_type(config);
     let gpt2 = !bert && model_type == Some("gpt2");
     let lfm2 = !bert
         && !gpt2

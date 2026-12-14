@@ -6,6 +6,7 @@ use crate::Exit;
 use clap::parser::ValueSource;
 use clap::{ArgMatches, Args, ValueEnum};
 use ferrotensor_backend::adapters::{self, AdapterReport};
+use ferrotensor_graph::family::{family_spec, is_encoder_type};
 use ferrotensor_loader::Lfm2Config;
 use serde_json::{json, Map, Value};
 use std::num::NonZeroUsize;
@@ -1244,7 +1245,15 @@ fn plan_model(
     pinned: Pinned,
     lengths: Option<&LengthProfile>,
 ) -> Result<(Plan, Report), Box<dyn std::error::Error>> {
-    let config = crate::model_id::open_model(dir)?.config()?;
+    let source = crate::model_id::open_model(dir)?;
+    let config = source.config()?;
+    // An encoder has no language-model head to train. Only its own
+    // `model_type` is looked at, so a decoder is planned as before.
+    if is_encoder_type(&config) {
+        family_spec(&config)
+            .and_then(|spec| spec.refuse_encoder(&config))
+            .map_err(|e| crate::unmet(format!("{}: {e}", source.config_label().display())))?;
+    }
     let model_arg = dir.display().to_string();
     let shape = ModelShape::from_config(model_arg.clone(), &config);
     let plan = choose_for(&shape, budget_mib, precision, lora_rank, pinned, lengths);
@@ -2212,5 +2221,59 @@ mod tests {
                 .to_string();
             assert_eq!(error, format!("{flag} must be positive"));
         }
+    }
+
+    /// The `config.json` of the small XLM-RoBERTa test model, with the given
+    /// `model_type`, in a new directory.
+    fn encoder_dir(tag: &str, model_type: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "ferrotensor-plan-{tag}-{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).expect("create the directory");
+        let config = serde_json::json!({
+            "architectures": ["XLMRobertaModel"],
+            "hidden_act": "gelu",
+            "hidden_size": 32,
+            "intermediate_size": 64,
+            "layer_norm_eps": 1e-5,
+            "max_position_embeddings": 66,
+            "model_type": model_type,
+            "num_attention_heads": 4,
+            "num_hidden_layers": 2,
+            "pad_token_id": 1,
+            "type_vocab_size": 1,
+            "vocab_size": 120
+        });
+        std::fs::write(dir.join("config.json"), config.to_string()).expect("write config.json");
+        dir
+    }
+
+    #[test]
+    fn plan_refuses_an_encoder_with_exit_2_and_the_encoder_message() {
+        for model_type in ["xlm-roberta", "roberta", "bert"] {
+            let dir = encoder_dir(model_type, model_type);
+            let Err(error) = plan_model(&dir, 4096, Precision::F16, 8, Pinned::default(), None)
+            else {
+                panic!("{model_type} has no training plan");
+            };
+            assert_eq!(Exit::for_error(error.as_ref()), Exit::Unmet, "{model_type}");
+            let message = error.to_string();
+            assert!(
+                message.contains(&format!("model_type {model_type} is an encoder")),
+                "{message}"
+            );
+            assert!(message.contains("config.json"), "{message}");
+            std::fs::remove_dir_all(&dir).expect("remove the directory");
+        }
+    }
+
+    #[test]
+    fn plan_still_plans_a_decoder_with_the_same_shape() {
+        let dir = encoder_dir("decoder", "llama");
+        let (plan, _) = plan_model(&dir, 4096, Precision::F16, 8, Pinned::default(), None)
+            .expect("a decoder is planned");
+        assert!(plan.fits);
+        std::fs::remove_dir_all(&dir).expect("remove the directory");
     }
 }
