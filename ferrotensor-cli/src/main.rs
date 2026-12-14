@@ -22,6 +22,7 @@ mod chat;
 mod chat_tui;
 mod classify;
 mod dpo;
+mod embed;
 mod export_gguf;
 mod finetune;
 mod http;
@@ -231,6 +232,9 @@ enum Command {
     /// A multi-turn conversation with a ChatML model, one user message per
     /// line of stdin.
     Chat(chat::ChatArgs),
+    /// One vector per text from a BERT-style encoder (BERT, RoBERTa,
+    /// XLM-RoBERTa such as bge-m3), from stdin lines or a .txt or .jsonl file.
+    Embed(embed::EmbedArgs),
     /// A local HTTP server with the OpenAI chat completions API, for editors,
     /// agents and curl.
     Serve(serve::ServeArgs),
@@ -888,6 +892,7 @@ fn main() {
         Command::Eval(args) => args.json,
         Command::Generate(args) => args.json,
         Command::Chat(args) => args.json,
+        Command::Embed(args) => args.json,
         Command::Info(args) => args.json,
         Command::Plan(args) => args.json,
         Command::Merge(args) => args.json,
@@ -947,6 +952,7 @@ fn run(command: Command, matches: &clap::ArgMatches, json: bool) -> Result<Exit>
         Command::Eval(args) => pollster::block_on(eval(args))?,
         Command::Generate(args) => pollster::block_on(generate(args))?,
         Command::Chat(args) => pollster::block_on(chat::run(args))?,
+        Command::Embed(args) => pollster::block_on(embed::run(args))?,
         Command::Serve(args) => pollster::block_on(serve::run(args))?,
         Command::ClassifyTrain(args) => pollster::block_on(classify::classify_train(*args))?,
         Command::ClassifyPredict(args) => pollster::block_on(classify::classify_predict(args))?,
@@ -999,11 +1005,34 @@ async fn load_base(args: &ModelArgs, timing: KernelTiming) -> Result<Loaded> {
 /// [`load_base`]; with `quiet` it prints nothing to stderr, for a load while a
 /// full-screen chat owns the terminal.
 async fn load_base_with(args: &ModelArgs, timing: KernelTiming, quiet: bool) -> Result<Loaded> {
+    load_checkpoint(args, timing, quiet, false).await
+}
+
+/// [`load_base_with`] for a decoder (`encoder` false, which turns an encoder
+/// away) or for an encoder (`encoder` true, which turns anything else away).
+/// Either refusal comes before a GPU is opened.
+async fn load_checkpoint(
+    args: &ModelArgs,
+    timing: KernelTiming,
+    quiet: bool,
+    encoder: bool,
+) -> Result<Loaded> {
     let source = open_model(&args.model)?;
     let config = source.config()?;
-    family_spec(&config)
-        .and_then(|spec| spec.refuse_encoder(&config))
-        .map_err(|e| unmet(format!("{}: {e}", source.config_label().display())))?;
+    let label = source.config_label();
+    let spec = family_spec(&config).map_err(|e| unmet(format!("{}: {e}", label.display())))?;
+    if encoder {
+        if !spec.is_encoder() {
+            return Err(unmet(format!(
+                "{}: model_type {} is not an encoder: embed takes bert, roberta and xlm-roberta",
+                label.display(),
+                config.model_type.as_deref().unwrap_or("(none)")
+            )));
+        }
+    } else {
+        spec.refuse_encoder(&config)
+            .map_err(|e| unmet(format!("{}: {e}", label.display())))?;
+    }
     let tokenizer = source.tokenizer()?;
     // The adapter in the tail of a pack, read before the pack moves into the
     // weights.

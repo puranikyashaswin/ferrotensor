@@ -67,6 +67,10 @@ cargo run -p ferrotensor-cli --release -- chat \
   --model ./data/models/SmolLM2-135M \
   --lora ./data/runs/sft/lora_adapters.safetensors
 
+# One vector per line of text from a BERT-style encoder (see below)
+cargo run -p ferrotensor-cli --release -- embed \
+  --model ./data/models/xlm-roberta --json < texts.txt
+
 # Held-out loss and perplexity
 cargo run -p ferrotensor-cli --release -- eval \
   --model ./data/models/SmolLM2-135M --data ./data/alpaca/val.jsonl \
@@ -227,7 +231,7 @@ lora`; `pretrain` has no such flag.
 
 ## Scripting: `--json` and exit codes
 
-`plan`, `finetune`, `train`, `eval`, `generate`, `chat`, `merge`,
+`plan`, `finetune`, `train`, `eval`, `generate`, `chat`, `embed`, `merge`,
 `export-gguf`, `pack`, `pretrain` and `info` take `--json`: stdout then carries one JSON object when the
 command ends, and progress and other text go to stderr (`generate` and `chat`
 stream their text there too). On an error stdout carries
@@ -1515,6 +1519,42 @@ whose threads split the cached keys, instead of the kernels training uses
 for many rows. Greedy decoding (`--temperature 0` or `--top-k 1`) picks the
 token on the GPU and reads back only its id, 4 bytes per step; other
 sampling reads the logits back and samples on the host as before.
+
+## Vectors from an encoder: `embed`
+
+`embed` runs a BERT-style encoder (`model_type` `bert`, `roberta` or
+`xlm-roberta`) and writes one vector per text: the state of the first token
+after the last layer, scaled to unit length. `--no-normalize` writes the raw
+state. It reads one text per line of stdin, or `--input FILE` with a `.txt`
+file (one text per line) or a `.jsonl` file (one object per line with a string
+`text`; other keys are ignored). An empty line is an error that names its line
+number.
+
+```bash
+cargo run -p ferrotensor-cli --release -- embed \
+  --model ./data/models/xlm-roberta --json < texts.txt
+```
+
+The tokenizer adds the special tokens of its own template. `--max-length N`
+cuts a text to N tokens, the special tokens included, and defaults to
+`max_seq_length` in the model's `sentence_bert_config.json` when that file
+exists, else to what the position table holds. Texts run in batches of at
+most `--batch-size` (default 32), sorted by length so that a batch holds texts
+of similar size, with the order of the input restored in the output. A batch
+also stays within a token budget derived from the GPU's buffer limits, and a
+text too long for it exits with code 2. `--batch-size` is capped at the
+smaller of 4096 divided by the number of attention heads and 1024. The
+weights are f16 by default, as for the other commands; `--f32-weights` keeps
+f32. `--q4-weights` and `--q8-weights` are refused for encoders.
+
+With `--json`, stdout carries one compact line: `model`, `dimensions`,
+`normalized`, `texts`, `tokens` (per text, special tokens included),
+`truncated` (how many texts were cut), `vectors`, `seconds` and
+`load_seconds`. Without it each vector is a line of floats on stdout and a
+summary goes to stderr. On the small test model, the vectors match the ones
+the Python reference gives within 1.2e-7 with f32 weights (software Vulkan on
+Linux arm64; `ferrotensor-cli/tests/cli_e2e.rs`, run with
+`FERROTENSOR_XLMR_FIXTURE` set).
 
 ## Talk to a model: `chat`
 

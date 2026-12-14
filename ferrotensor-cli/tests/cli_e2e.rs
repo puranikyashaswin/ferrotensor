@@ -3773,3 +3773,250 @@ fn generate_refuses_an_encoder_checkpoint() {
         "{error}"
     );
 }
+
+/// The five texts of the small encoder fixture with what Python gave for them:
+/// token counts, the number of texts that were cut, and the normalised vectors.
+struct EmbedCases {
+    texts: Vec<String>,
+    tokens: Vec<usize>,
+    cut: usize,
+    vectors: Vec<Vec<f32>>,
+}
+
+fn embed_cases(fixture: &Path) -> EmbedCases {
+    let cases: serde_json::Value = serde_json::from_str(
+        &std::fs::read_to_string(fixture.join("tokenizer_cases.json")).expect("tokenizer_cases"),
+    )
+    .expect("cases json");
+    let texts: Vec<String> = serde_json::from_value(cases["texts"].clone()).expect("texts");
+    let ids: Vec<Vec<u32>> = serde_json::from_value(cases["ids"].clone()).expect("ids");
+    let truncated: Vec<bool> = serde_json::from_value(cases["truncated"].clone()).expect("cut");
+    let bytes = std::fs::read(fixture.join("reference.safetensors")).expect("reference");
+    let file = safetensors::SafeTensors::deserialize(&bytes).expect("safetensors");
+    let view = file.tensor("text_cls_normalized").expect("text vectors");
+    let width = view.shape()[1];
+    let values: Vec<f32> = view
+        .data()
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|c| f32::from_le_bytes(*c))
+        .collect();
+    EmbedCases {
+        tokens: ids.iter().map(Vec::len).collect(),
+        cut: truncated.iter().filter(|&&c| c).count(),
+        vectors: values.chunks(width).map(<[f32]>::to_vec).collect(),
+        texts,
+    }
+}
+
+/// Runs `embed --json --f32-weights` with `max_length` 8 on the fixture and
+/// returns the object it printed.
+fn embed_json(fixture: &Path, extra: &[&str], input: &str) -> serde_json::Value {
+    let mut args = vec![
+        "embed",
+        "--model",
+        s(fixture),
+        "--max-length",
+        "8",
+        // The weights are f16 by default; the 1e-5 comparison is in f32.
+        "--f32-weights",
+        "--json",
+    ];
+    args.extend_from_slice(extra);
+    let run = ferrotensor_with_input(&args, input);
+    let stdout = text(&run.stdout);
+    assert_eq!(run.status.code(), Some(0), "{stdout} {}", text(&run.stderr));
+    serde_json::from_str(&stdout).expect("one json object on stdout")
+}
+
+fn json_vectors(json: &serde_json::Value) -> Vec<Vec<f32>> {
+    json["vectors"]
+        .as_array()
+        .expect("vectors")
+        .iter()
+        .map(|row| {
+            row.as_array()
+                .expect("a vector")
+                .iter()
+                .map(|v| v.as_f64().expect("a float") as f32)
+                .collect()
+        })
+        .collect()
+}
+
+fn max_abs_difference(a: &[Vec<f32>], b: &[Vec<f32>]) -> f32 {
+    assert_eq!(a.len(), b.len(), "the number of vectors");
+    a.iter()
+        .zip(b)
+        .flat_map(|(x, y)| {
+            assert_eq!(x.len(), y.len(), "the length of a vector");
+            x.iter().zip(y).map(|(p, q)| (p - q).abs())
+        })
+        .fold(0.0, f32::max)
+}
+
+/// `embed` on the small XLM-RoBERTa model gives the vectors Python gave
+/// for the same texts, with the token counts of the Python tokenizer, and a
+/// text gets the same vector whatever batch it runs in.
+#[test]
+#[ignore = "needs a GPU and the small encoder fixture"]
+fn embed_matches_the_python_vectors_in_any_batch() {
+    let Some(fixture) = std::env::var_os("FERROTENSOR_XLMR_FIXTURE") else {
+        eprintln!("skipped: FERROTENSOR_XLMR_FIXTURE is not set");
+        return;
+    };
+    let fixture = Path::new(&fixture);
+    let cases = embed_cases(fixture);
+    let input = format!("{}\n", cases.texts.join("\n"));
+    let default = embed_json(fixture, &[], &input);
+    assert_eq!(default["model"], s(fixture));
+    assert_eq!(default["dimensions"], 32);
+    assert_eq!(default["normalized"], true);
+    assert_eq!(default["texts"], cases.texts.len());
+    assert_eq!(default["truncated"], cases.cut);
+    let tokens: Vec<usize> = serde_json::from_value(default["tokens"].clone()).expect("tokens");
+    assert_eq!(tokens, cases.tokens);
+    assert!(default["seconds"].as_f64().is_some());
+    assert!(default["load_seconds"].as_f64().is_some());
+    let vectors = json_vectors(&default);
+    let against_python = max_abs_difference(&vectors, &cases.vectors);
+    eprintln!("embed against Python: max abs error {against_python:e}");
+    assert!(against_python <= 1e-5, "{against_python}");
+
+    // One text per batch, and a batch size of two, which puts texts of
+    // different lengths together (the lengths sort to 8 8 7 4 3).
+    for batch_size in ["1", "2"] {
+        let again = embed_json(fixture, &["--batch-size", batch_size], &input);
+        let drift = max_abs_difference(&json_vectors(&again), &vectors);
+        eprintln!("embed batch size {batch_size} against the default: max abs error {drift:e}");
+        assert!(drift <= 1e-6, "batch size {batch_size}: {drift}");
+        assert_eq!(again["tokens"], default["tokens"]);
+    }
+}
+
+/// A `.jsonl` file as `--input` and `--no-normalize`: the raw first-token
+/// states, scaled to unit length by hand, are the Python vectors.
+#[test]
+#[ignore = "needs a GPU and the small encoder fixture"]
+fn embed_reads_jsonl_and_writes_raw_vectors() {
+    let Some(fixture) = std::env::var_os("FERROTENSOR_XLMR_FIXTURE") else {
+        eprintln!("skipped: FERROTENSOR_XLMR_FIXTURE is not set");
+        return;
+    };
+    let fixture = Path::new(&fixture);
+    let cases = embed_cases(fixture);
+    let dir = common::TempDir::new("embed-jsonl");
+    let file = dir.path().join("texts.jsonl");
+    let lines: Vec<String> = cases
+        .texts
+        .iter()
+        .enumerate()
+        .map(|(i, t)| serde_json::json!({ "id": i, "text": t }).to_string())
+        .collect();
+    std::fs::write(&file, lines.join("\n")).expect("write the jsonl file");
+    let json = embed_json(
+        fixture,
+        &["--input", s(&file), "--no-normalize", "--batch-size", "3"],
+        "",
+    );
+    assert_eq!(json["normalized"], false);
+    let raw = json_vectors(&json);
+    let scaled: Vec<Vec<f32>> = raw
+        .iter()
+        .map(|v| {
+            let norm = v.iter().map(|x| x * x).sum::<f32>().sqrt();
+            assert!(norm > 1.0 + 1e-3 || norm < 1.0 - 1e-3, "the vector is raw");
+            v.iter().map(|x| x / norm).collect()
+        })
+        .collect();
+    let error = max_abs_difference(&scaled, &cases.vectors);
+    eprintln!("embed --no-normalize, scaled by hand, against Python: max abs error {error:e}");
+    assert!(error <= 1e-5, "{error}");
+}
+
+/// What the fixture model cannot run, `embed` turns away with exit code 2.
+#[test]
+#[ignore = "needs a GPU and the small encoder fixture"]
+fn embed_refuses_what_an_encoder_cannot_run() {
+    let Some(fixture) = std::env::var_os("FERROTENSOR_XLMR_FIXTURE") else {
+        eprintln!("skipped: FERROTENSOR_XLMR_FIXTURE is not set");
+        return;
+    };
+    let fixture = Path::new(&fixture);
+    // The fixture has 4 attention heads, so the largest batch is 1024.
+    for (extra, message) in [
+        (
+            &["--batch-size", "2000"][..],
+            "--batch-size 2000 is above 1024",
+        ),
+        (&["--max-length", "100"], "but the model takes at most"),
+        (&["--q4-weights"], "not supported for encoders"),
+        (&["--q8-weights"], "not supported for encoders"),
+    ] {
+        let mut args = vec!["embed", "--model", s(fixture), "--json"];
+        args.extend_from_slice(extra);
+        let run = ferrotensor_with_input(&args, "hello world\n");
+        let stdout = text(&run.stdout);
+        assert_eq!(
+            run.status.code(),
+            Some(2),
+            "{extra:?}: {stdout} {}",
+            text(&run.stderr)
+        );
+        let json: serde_json::Value = serde_json::from_str(&stdout).expect("error json");
+        let error = json["error"].as_str().expect("error string");
+        assert!(error.contains(message), "{extra:?}: {error}");
+    }
+}
+
+/// A bad flag or input line, and a model that is not an encoder, are turned
+/// away with exit code 2 before a GPU is opened.
+#[test]
+fn embed_turns_away_bad_requests_with_exit_2() {
+    let model = model_dir("embed-refuse");
+    let dir = common::TempDir::new("embed-refuse-files");
+    let bad_jsonl = dir.path().join("bad.jsonl");
+    std::fs::write(&bad_jsonl, "{\"text\": \"fine\"}\n{\"id\": 1}\n").expect("write");
+    let csv = dir.path().join("texts.csv");
+    std::fs::write(&csv, "a\n").expect("write");
+    let cases: Vec<(Vec<&str>, &str, &str)> = vec![
+        (
+            vec!["--batch-size", "0"],
+            "x\n",
+            "--batch-size must be at least 1",
+        ),
+        (
+            vec!["--max-length", "2"],
+            "x\n",
+            "--max-length 2 is below 3",
+        ),
+        (vec![], "a\n\nb\n", "stdin: line 2 holds an empty text"),
+        (
+            vec!["--input", s(&csv)],
+            "",
+            "must be a .txt or a .jsonl file",
+        ),
+        (
+            vec!["--input", s(&bad_jsonl)],
+            "",
+            "line 2 has no string \"text\"",
+        ),
+        (vec![], "a text\n", "is not an encoder"),
+    ];
+    for (extra, input, message) in cases {
+        let mut args = vec!["embed", "--model", s(model.path()), "--json"];
+        args.extend_from_slice(&extra);
+        let run = ferrotensor_with_input(&args, input);
+        let stdout = text(&run.stdout);
+        assert_eq!(
+            run.status.code(),
+            Some(2),
+            "{extra:?}: {stdout} {}",
+            text(&run.stderr)
+        );
+        let json: serde_json::Value = serde_json::from_str(&stdout).expect("error json");
+        let error = json["error"].as_str().expect("error string");
+        assert!(error.contains(message), "{extra:?}: {error}");
+    }
+}
