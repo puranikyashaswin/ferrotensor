@@ -8,6 +8,9 @@ use std::collections::{BTreeMap, BTreeSet, BinaryHeap, HashMap, HashSet};
 use std::path::Path;
 use std::sync::Arc;
 use tokenizers::pre_tokenizers::byte_level::ByteLevel;
+use tokenizers::pre_tokenizers::sequence::Sequence;
+use tokenizers::pre_tokenizers::whitespace::WhitespaceSplit;
+use tokenizers::pre_tokenizers::PreTokenizerWrapper;
 use tokenizers::{
     OffsetReferential, OffsetType, PostProcessor as _, PreTokenizedString, PreTokenizer as _,
     TruncationParams,
@@ -274,6 +277,16 @@ impl Tokenizer {
             return Err(format!(
                 "max_length {max_length} leaves no room for text after {specials} special tokens"
             ));
+        }
+        // The Hugging Face class of a SentencePiece checkpoint (XLM-RoBERTa) does
+        // not run the pre-tokenizer of `tokenizer.json`: it splits on whitespace
+        // before Metaspace, so whitespace at either end of a text, and runs of
+        // it, give no piece of their own. Metaspace alone would turn a trailing
+        // space into one extra token.
+        if let Some(metaspace @ PreTokenizerWrapper::Metaspace(_)) =
+            tokenizer.get_pre_tokenizer().cloned()
+        {
+            tokenizer.with_pre_tokenizer(Sequence::new(vec![WhitespaceSplit.into(), metaspace]));
         }
         tokenizer.with_padding(None);
         tokenizer
@@ -1554,6 +1567,42 @@ mod tests {
             .err()
             .ok_or("a plain vocabulary map is refused")?;
         assert!(error.contains("no Hugging Face tokenizer.json"), "{error}");
+        Ok(())
+    }
+
+    /// A 23-piece Unigram tokenizer with a Metaspace pre-tokenizer, as the file
+    /// of an XLM-RoBERTa checkpoint has it. Made and saved by the Python
+    /// `tokenizers` library (0.23.3).
+    const UNIGRAM_METASPACE_JSON: &str = r#"{"version":"1.0","truncation":null,"padding":null,"added_tokens":[{"id":0,"content":"<s>","single_word":false,"lstrip":false,"rstrip":false,"normalized":false,"special":true},{"id":1,"content":"<pad>","single_word":false,"lstrip":false,"rstrip":false,"normalized":false,"special":true},{"id":2,"content":"</s>","single_word":false,"lstrip":false,"rstrip":false,"normalized":false,"special":true},{"id":3,"content":"<unk>","single_word":false,"lstrip":false,"rstrip":false,"normalized":false,"special":true}],"normalizer":{"type":"Sequence","normalizers":[{"type":"NFKC"},{"type":"Replace","pattern":{"Regex":" {2,}"},"content":" "}]},"pre_tokenizer":{"type":"Metaspace","replacement":"▁","prepend_scheme":"always","split":true},"post_processor":{"type":"TemplateProcessing","single":[{"SpecialToken":{"id":"<s>","type_id":0}},{"Sequence":{"id":"A","type_id":0}},{"SpecialToken":{"id":"</s>","type_id":0}}],"pair":[{"Sequence":{"id":"A","type_id":0}},{"Sequence":{"id":"B","type_id":1}}],"special_tokens":{"</s>":{"id":"</s>","ids":[2],"tokens":["</s>"]},"<s>":{"id":"<s>","ids":[0],"tokens":["<s>"]}}},"decoder":null,"model":{"type":"Unigram","unk_id":3,"vocab":[["<s>",0.0],["<pad>",0.0],["</s>",0.0],["<unk>",0.0],["▁",-8.4],["a",-8.5],["b",-8.6],["c",-8.7],["h",-8.8],["e",-8.9],["l",-9.0],["o",-9.1],["w",-9.2],["r",-9.3],["d",-9.4],["▁a",-9.5],["▁b",-9.6],["▁hello",-3.7],["▁world",-3.8],["▁he",-3.9000000000000004],["llo",-4.0],["wor",-4.1],["ld",-4.2]],"byte_fallback":false}}"#;
+
+    /// Whitespace at either end of a text and runs of it give no piece, as in
+    /// the Hugging Face XLM-RoBERTa tokenizer, which splits on whitespace before
+    /// Metaspace. Without that, `"hello "` ends in an extra `▁` (id 4). The
+    /// ids are those of `AutoTokenizer.from_pretrained` (transformers 5.20.2,
+    /// class `XLMRobertaTokenizer`) on a folder that holds the same
+    /// `tokenizer.json`.
+    #[test]
+    fn encode_for_encoder_drops_whitespace_at_the_ends_like_the_xlm_roberta_class() -> TestResult {
+        let tok = Tokenizer::from_json_text(Path::new("unigram"), UNIGRAM_METASPACE_JSON, None)?;
+        let cases: [(&str, &[u32]); 10] = [
+            ("hello ", &[0, 17, 2]),
+            (" hello", &[0, 17, 2]),
+            ("  hello  world  ", &[0, 17, 18, 2]),
+            (" ", &[0, 2]),
+            ("", &[0, 2]),
+            ("\thello\n", &[0, 17, 2]),
+            ("a  b", &[0, 15, 16, 2]),
+            ("hello world", &[0, 17, 18, 2]),
+            ("a\u{a0}", &[0, 15, 2]),
+            ("\u{3000}b\u{3000}", &[0, 16, 2]),
+        ];
+        for (text, expected) in cases {
+            let got = tok.encode_for_encoder(&texts(&[text]), 16)?;
+            assert_eq!(got, [(expected.to_vec(), false)], "text {text:?}");
+        }
+        // A cut still keeps the closing special token.
+        let got = tok.encode_for_encoder(&texts(&["hello world "]), 3)?;
+        assert_eq!(got, [(vec![0, 17, 2], true)]);
         Ok(())
     }
 
