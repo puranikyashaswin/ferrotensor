@@ -326,11 +326,34 @@ pub fn backends() -> wgpu::Backends {
     wgpu::Backends::from_env().unwrap_or(wgpu::Backends::all())
 }
 
+/// The instance flags: wgpu's defaults for this build, then its `WGPU_*`
+/// flag variables, so `WGPU_ALLOW_UNDERLYING_NONCOMPLIANT_ADAPTER=1` lists a
+/// non-conformant Vulkan driver such as Mesa's Dozen under WSL2.
+pub fn instance_flags() -> wgpu::InstanceFlags {
+    wgpu::InstanceFlags::from_build_config().with_env()
+}
+
+/// Whether this process runs under WSL: `WSL_DISTRO_NAME` is set, as WSL
+/// does in every session, or the kernel release names Microsoft.
+pub fn under_wsl() -> bool {
+    std::env::var_os("WSL_DISTRO_NAME").is_some()
+        || std::fs::read_to_string("/proc/sys/kernel/osrelease")
+            .is_ok_and(|release| is_wsl_release(&release))
+}
+
+/// Whether a kernel release string is WSL's, such as
+/// `6.6.87.2-microsoft-standard-WSL2`.
+fn is_wsl_release(release: &str) -> bool {
+    let release = release.to_ascii_lowercase();
+    release.contains("microsoft") || release.contains("wsl")
+}
+
 /// A wgpu instance on `backends`, with the backend options (such as the DX12
 /// shader compiler, `WGPU_DX12_COMPILER`) read from the environment.
 pub fn instance(backends: wgpu::Backends) -> wgpu::Instance {
     let mut desc = wgpu::InstanceDescriptor::new_without_display_handle();
     desc.backends = backends;
+    desc.flags = instance_flags();
     desc.backend_options = wgpu::BackendOptions::from_env_or_default();
     wgpu::Instance::new(desc)
 }
@@ -382,7 +405,7 @@ pub fn hidden_adapters() -> Vec<HiddenAdapter> {
     let mut desc = wgpu::InstanceDescriptor::new_without_display_handle();
     desc.backends = backends;
     desc.backend_options = wgpu::BackendOptions::from_env_or_default();
-    desc.flags |= wgpu::InstanceFlags::ALLOW_UNDERLYING_NONCOMPLIANT_ADAPTER;
+    desc.flags = instance_flags() | wgpu::InstanceFlags::ALLOW_UNDERLYING_NONCOMPLIANT_ADAPTER;
     pollster::block_on(wgpu::Instance::new(desc).enumerate_adapters(backends))
         .iter()
         .map(wgpu::Adapter::get_info)
@@ -398,7 +421,8 @@ pub fn hidden_adapters() -> Vec<HiddenAdapter> {
             name: info.name,
             backend: format!("{:?}", info.backend),
             device_type: format!("{:?}", info.device_type),
-            reason: "not a conformant Vulkan driver, which wgpu does not list".to_string(),
+            reason: "not a conformant Vulkan driver, which wgpu lists only with WGPU_ALLOW_UNDERLYING_NONCOMPLIANT_ADAPTER=1"
+                .to_string(),
         })
         .collect()
 }
@@ -583,6 +607,14 @@ pub fn coop_default(ctx: &WgpuContext) -> CoopDefault {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_wsl_kernel_release_is_recognised() {
+        assert!(is_wsl_release("6.18.40.1-microsoft-standard-WSL2\n"));
+        assert!(is_wsl_release("4.4.0-19041-Microsoft"));
+        assert!(!is_wsl_release("6.8.0-1018-aws"));
+        assert!(!is_wsl_release("24.6.0"));
+    }
+
     #[test]
     fn a_driver_file_that_does_not_exist_gets_a_warning() {
         let sep = if cfg!(windows) { ";" } else { ":" };
