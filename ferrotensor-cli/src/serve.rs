@@ -232,14 +232,27 @@ fn start_listener(
     defaults: Defaults,
 ) -> Result<(Arc<Shared>, Receiver<Job>, JoinHandle<()>)> {
     let addr = listener.local_addr()?;
-    let (queue, jobs) = sync_channel(QUEUE_DEPTH);
-    let shared = Arc::new(Shared {
+    let (sender, jobs) = sync_channel(QUEUE_DEPTH);
+    let shared = Shared {
         name,
         created: unix_now(),
-        queue,
+        queue: Queue::Chat(sender),
+        limits: LIMITS,
         active: AtomicUsize::new(0),
         guard: Guard::new(addr),
-    });
+    };
+    let (shared, acceptor) = spawn_acceptor(listener, shared, defaults)?;
+    Ok((shared, jobs, acceptor))
+}
+
+/// Starts the accept thread for `shared`, which the connection threads then
+/// share.
+fn spawn_acceptor(
+    listener: TcpListener,
+    shared: Shared,
+    defaults: Defaults,
+) -> Result<(Arc<Shared>, JoinHandle<()>)> {
+    let shared = Arc::new(shared);
     let defaults = Arc::new(defaults);
     let acceptor = {
         let shared = Arc::clone(&shared);
@@ -248,7 +261,7 @@ fn start_listener(
             .spawn(move || accept_loop(listener, shared, defaults))
             .map_err(|e| format!("cannot start the listener thread: {e}"))?
     };
-    Ok((shared, jobs, acceptor))
+    Ok((shared, acceptor))
 }
 
 /// The name `/v1/models` lists: the directory name of a local model, or the
@@ -927,11 +940,18 @@ struct Job {
     stream: TcpStream,
 }
 
+/// Where the connection threads put the requests that wait for the model.
+enum Queue {
+    Chat(SyncSender<Job>),
+}
+
 /// What the connection threads share.
 struct Shared {
     name: String,
     created: u64,
-    queue: SyncSender<Job>,
+    queue: Queue,
+    /// The size limits of one request.
+    limits: http::Limits,
     active: AtomicUsize,
     guard: Guard,
 }
@@ -996,7 +1016,7 @@ fn serve_connection(mut stream: TcpStream, shared: &Shared, defaults: &Defaults)
     stream.set_write_timeout(Some(WRITE_TIMEOUT))?;
     let read_half = stream.try_clone()?;
     let mut reader = BufReader::new(Deadline::new(read_half, Instant::now() + REQUEST_DEADLINE));
-    match http::read_request(&mut reader, &mut stream, &LIMITS) {
+    match http::read_request(&mut reader, &mut stream, &shared.limits) {
         Ok(request) => route(request, stream, shared, defaults),
         Err(error) => reject_request(stream, &error),
     }
@@ -1084,7 +1104,8 @@ fn chat(
         Ok(request) => request,
         Err(error) => return send_api_error(&mut stream, &error),
     };
-    match shared.queue.try_send(Job { request, stream }) {
+    let Queue::Chat(sender) = &shared.queue;
+    match sender.try_send(Job { request, stream }) {
         Ok(()) => Ok(()),
         Err(TrySendError::Full(mut job)) => send_api_error(
             &mut job.stream,
@@ -2221,11 +2242,12 @@ mod tests {
     fn start(depth: usize) -> (SocketAddr, Receiver<Job>) {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
-        let (queue, jobs) = sync_channel(depth);
+        let (sender, jobs) = sync_channel(depth);
         let shared = Arc::new(Shared {
             name: "tiny".into(),
             created: 5,
-            queue,
+            queue: Queue::Chat(sender),
+            limits: LIMITS,
             active: AtomicUsize::new(0),
             guard: Guard::new(addr),
         });
