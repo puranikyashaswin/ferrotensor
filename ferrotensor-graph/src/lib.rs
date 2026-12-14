@@ -893,17 +893,18 @@ impl Attention {
 /// (GPT-2), `down(act(up(x)))`.
 #[derive(Clone)]
 pub struct MLP {
-    /// Gate projection (passed through SiLU); `None` for a plain MLP.
+    /// Gate projection; `None` for a plain MLP.
     pub gate_proj: Option<Linear>,
     /// Up projection.
     pub up_proj: Linear,
     /// Down projection back to the hidden size.
     pub down_proj: Linear,
-    /// The activation of a plain MLP; a gated MLP always gates with SiLU.
+    /// The activation of both plain and gated MLPs (SiLU for SwiGLU, GELU for
+    /// GeGLU, ReLU for ReGLU).
     pub act: Act,
     /// The fused gate and up group of a training run, empty unless
     /// [`Lfm2Model::enable_fused_projections`] gave the layer one. A plain
-    /// MLP never has one.
+    /// MLP or non-SiLU gated MLP never has one.
     pub fused: FusedSlot,
 }
 
@@ -915,12 +916,14 @@ impl MLP {
             let hidden = self.act.apply(engine, &hidden);
             return self.down_proj.forward(engine, &hidden);
         };
-        if let Some(group) = self.fused_for(input) {
-            let fused = Tensor::fused_gate_up_silu(input, &group, engine);
-            return self.down_proj.forward(engine, &fused);
-        }
-        if let Some(out) = self.forward_decode_fused(engine, input) {
-            return out;
+        if self.act == Act::Silu {
+            if let Some(group) = self.fused_for(input) {
+                let fused = Tensor::fused_gate_up_silu(input, &group, engine);
+                return self.down_proj.forward(engine, &fused);
+            }
+            if let Some(out) = self.forward_decode_fused(engine, input) {
+                return out;
+            }
         }
         let restored = self
             .unfused_gate_up(&input.ctx)
@@ -931,8 +934,14 @@ impl MLP {
         };
         let up = up_proj.forward(engine, input);
         let gate = gate_proj.forward(engine, input);
-        // silu_gate_fused(a, b) = silu(a) * b; SwiGLU applies SiLU to the gate.
-        let fused = Tensor::silu_gate_fused(&gate, &up, engine);
+        let fused = if self.act == Act::Silu {
+            // silu_gate_fused(a, b) = silu(a) * b; SwiGLU applies SiLU to the gate.
+            Tensor::silu_gate_fused(&gate, &up, engine)
+        } else {
+            // Generalized gated MLP (GeGLU / ReGLU): act(gate) * up.
+            let activated = self.act.apply(engine, &gate);
+            Tensor::mul(&activated, &up, engine)
+        };
         self.down_proj.forward(engine, &fused)
     }
 

@@ -601,11 +601,161 @@ impl<'a> Lfm2ModelBuilder<'a> {
         Ok(Some(norm))
     }
 
+    /// Builds a [`Linear`] from a row-major PyTorch `[rows, cols]` slice
+    /// (transposed on upload to `[cols, rows]`) and optional `[rows]` bias.
+    #[allow(clippy::too_many_arguments)]
+    fn build_linear_from_rows(
+        &self,
+        weight_name: &str,
+        data: &[f32],
+        rows: usize,
+        cols: usize,
+        bias: Option<&[f32]>,
+        module_name: &str,
+        seed: u64,
+    ) -> Result<Linear> {
+        let weight = self.wrap(self.upload_linear_transposed(weight_name, data, rows, cols)?);
+        let linear = self.maybe_add_lora(Linear::new(weight), module_name, seed);
+        let bias = bias.map(|b| self.wrap(UnifiedTensor::new(&self.ctx, b, &[rows])));
+        Ok(Linear { bias, ..linear })
+    }
+
+    /// Reads an optional 1-D `{prefix}.bias` tensor and validates its length.
+    fn read_optional_bias(&self, prefix: &str, expected: usize) -> Result<Option<Vec<f32>>> {
+        let bias_name = format!("{prefix}.bias");
+        if !self.has(&bias_name)? {
+            return Ok(None);
+        }
+        let (bias, shape) = self.read(&bias_name)?;
+        if shape != [expected] {
+            return Err(BuildError(format!(
+                "{bias_name} has shape {shape:?}, expected [{expected}]"
+            )));
+        }
+        Ok(Some(bias))
+    }
+
+    /// Loads a fused `gate_up_proj` (`[2 * inter, in]`, gate first then up, as
+    /// in Phi-3/Phi-4) and splits it into separate gate and up [`Linear`]s.
+    fn build_fused_gate_up(
+        &self,
+        prefix: &str,
+        [gate, up]: [&str; 2],
+        seed: u64,
+    ) -> Result<(Linear, Linear)> {
+        let fused_prefix = format!("{prefix}.gate_up_proj");
+        self.reject_pre_quantized(&fused_prefix)?;
+        let weight_name = format!("{fused_prefix}.weight");
+        let (data, shape) = self.read(&weight_name)?;
+        let [rows, cols] = shape[..] else {
+            return Err(BuildError(format!(
+                "{weight_name} must be 2-D, got {shape:?}"
+            )));
+        };
+        if rows == 0 || !rows.is_multiple_of(2) {
+            return Err(BuildError(format!(
+                "{weight_name} has {rows} rows, expected a positive even count (2 * intermediate_size)"
+            )));
+        }
+        let inter = rows / 2;
+        let bias = self.read_optional_bias(&fused_prefix, rows)?;
+        let half_elems = inter * cols;
+        let gate_proj = self.build_linear_from_rows(
+            &format!("{prefix}.{gate}.weight"),
+            &data[..half_elems],
+            inter,
+            cols,
+            bias.as_deref().map(|b| &b[..inter]),
+            &format!("gate_up_proj.{gate}"),
+            seed,
+        )?;
+        let up_proj = self.build_linear_from_rows(
+            &format!("{prefix}.{up}.weight"),
+            &data[half_elems..],
+            inter,
+            cols,
+            bias.as_deref().map(|b| &b[inter..]),
+            &format!("gate_up_proj.{up}"),
+            seed,
+        )?;
+        Ok((gate_proj, up_proj))
+    }
+
+    /// Loads a fused `qkv_proj` (`[q_out + 2 * kv_out, in]`, Q then K then V,
+    /// as in Phi-3/Phi-4) and splits it into separate Q, K and V [`Linear`]s.
+    fn build_fused_qkv(
+        &self,
+        prefix: &str,
+        [q_name, k_name, v_name]: [&str; 3],
+        q_out: usize,
+        kv_out: usize,
+        seed: u64,
+    ) -> Result<[Linear; 3]> {
+        let fused_prefix = format!("{prefix}.qkv_proj");
+        self.reject_pre_quantized(&fused_prefix)?;
+        let weight_name = format!("{fused_prefix}.weight");
+        let (data, shape) = self.read(&weight_name)?;
+        let total_out = q_out + 2 * kv_out;
+        let [rows, cols] = shape[..] else {
+            return Err(BuildError(format!(
+                "{weight_name} must be 2-D, got {shape:?}"
+            )));
+        };
+        if rows != total_out {
+            return Err(BuildError(format!(
+                "{weight_name} has {rows} rows, expected {total_out} (q={q_out} + k={kv_out} + v={kv_out})"
+            )));
+        }
+        let bias = self.read_optional_bias(&fused_prefix, total_out)?;
+        let q_end = q_out * cols;
+        let k_end = (q_out + kv_out) * cols;
+        let q_proj = self.build_linear_from_rows(
+            &format!("{prefix}.{q_name}.weight"),
+            &data[..q_end],
+            q_out,
+            cols,
+            bias.as_deref().map(|b| &b[..q_out]),
+            &format!("qkv_proj.{q_name}"),
+            seed,
+        )?;
+        let k_proj = self.build_linear_from_rows(
+            &format!("{prefix}.{k_name}.weight"),
+            &data[q_end..k_end],
+            kv_out,
+            cols,
+            bias.as_deref().map(|b| &b[q_out..q_out + kv_out]),
+            &format!("qkv_proj.{k_name}"),
+            seed,
+        )?;
+        let v_proj = self.build_linear_from_rows(
+            &format!("{prefix}.{v_name}.weight"),
+            &data[k_end..],
+            kv_out,
+            cols,
+            bias.as_deref().map(|b| &b[q_out + kv_out..]),
+            &format!("qkv_proj.{v_name}"),
+            seed,
+        )?;
+        Ok([q_proj, k_proj, v_proj])
+    }
+
     fn build_mlp(&self, spec: &FamilySpec, prefix: &str, seed: u64) -> Result<MLP> {
         let [gate, up, down] = spec.names.mlp_proj;
+        let (gate_proj, up_proj) = if self.has(&format!("{prefix}.{gate}.weight"))? {
+            (
+                self.build_linear(&format!("{prefix}.{gate}"), gate, seed)?,
+                self.build_linear(&format!("{prefix}.{up}"), up, seed)?,
+            )
+        } else if self.has(&format!("{prefix}.gate_up_proj.weight"))? {
+            self.build_fused_gate_up(prefix, [gate, up], seed)?
+        } else {
+            return Err(BuildError(format!(
+                "missing MLP projections: neither {prefix}.{gate}.weight nor {prefix}.gate_up_proj.weight found"
+            )));
+        };
         Ok(MLP {
-            gate_proj: Some(self.build_linear(&format!("{prefix}.{gate}"), gate, seed)?),
-            up_proj: self.build_linear(&format!("{prefix}.{up}"), up, seed)?,
+            gate_proj: Some(gate_proj),
+            up_proj,
             down_proj: self.build_linear(&format!("{prefix}.{down}"), down, seed)?,
             act: spec.act,
             fused: FusedSlot::default(),
@@ -653,10 +803,30 @@ impl<'a> Lfm2ModelBuilder<'a> {
             .transpose()
             .map_err(|e| BuildError(e.to_string()))?;
 
+        let [q_proj, k_proj, v_proj] = if self.has(&format!("{prefix}.{q_name}.weight"))? {
+            [
+                self.build_linear(&format!("{prefix}.{q_name}"), q_name, seed)?,
+                self.build_linear(&format!("{prefix}.{k_name}"), k_name, seed)?,
+                self.build_linear(&format!("{prefix}.{v_name}"), v_name, seed)?,
+            ]
+        } else if self.has(&format!("{prefix}.qkv_proj.weight"))? {
+            self.build_fused_qkv(
+                prefix,
+                [q_name, k_name, v_name],
+                n_heads * head_dim,
+                num_kv_heads * head_dim,
+                seed,
+            )?
+        } else {
+            return Err(BuildError(format!(
+                "missing attention projections: neither {prefix}.{q_name}.weight nor {prefix}.qkv_proj.weight found"
+            )));
+        };
+
         Ok(Attention {
-            q_proj: self.build_linear(&format!("{prefix}.{q_name}"), q_name, seed)?,
-            k_proj: self.build_linear(&format!("{prefix}.{k_name}"), k_name, seed)?,
-            v_proj: self.build_linear(&format!("{prefix}.{v_name}"), v_name, seed)?,
+            q_proj,
+            k_proj,
+            v_proj,
             o_proj: self.build_linear(&format!("{prefix}.{o_name}"), o_name, seed)?,
             n_heads,
             head_dim,
