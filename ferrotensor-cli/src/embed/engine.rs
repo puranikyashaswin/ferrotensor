@@ -5,6 +5,7 @@
 //! thread only, so it need not be `Sync`.
 
 use crate::{load_checkpoint, resolve_model, unmet, Loaded, ModelArgs, Result};
+use ferrotensor_backend::pool::size_class;
 use ferrotensor_backend::{KernelTiming, WgpuContext};
 use ferrotensor_graph::model_builder::Lfm2ModelBuilder;
 use ferrotensor_graph::{EncodeError, EncoderModel};
@@ -309,8 +310,8 @@ fn sentence_bert_max_length(dir: &Path) -> Result<Option<usize>> {
 }
 
 /// Most tokens one batch may hold: the largest tensor of the forward is the
-/// feed-forward intermediate `[tokens, intermediate]` in f32, and it has to fit
-/// one buffer binding.
+/// feed-forward intermediate `[tokens, intermediate]` in f32, and the buffer
+/// that holds it has to fit one buffer binding.
 fn token_budget(ctx: &WgpuContext, intermediate_size: usize) -> usize {
     let limits = ctx.device.limits();
     budget_from_limits(
@@ -321,12 +322,31 @@ fn token_budget(ctx: &WgpuContext, intermediate_size: usize) -> usize {
 }
 
 /// [`token_budget`] from the two device limits, in bytes.
+///
+/// The pool serves a tensor from a buffer of its [`size_class`], up to an
+/// eighth larger, and most kernels bind the whole buffer. So the largest
+/// batch is the one whose class, not its exact size, is within the smaller
+/// limit: 255 rows of 512 tokens at 4096 wide are 2,139,095,040 bytes, which
+/// is under a limit of 2,147,483,644, but their class is 2,147,483,648.
 fn budget_from_limits(binding_bytes: u64, buffer_bytes: u64, intermediate_size: usize) -> usize {
     let per_token = u64::try_from(intermediate_size)
         .unwrap_or(u64::MAX)
         .saturating_mul(4)
         .max(1);
-    usize::try_from(binding_bytes.min(buffer_bytes) / per_token).unwrap_or(usize::MAX)
+    let limit = binding_bytes.min(buffer_bytes);
+    // `size_class` never falls as the size grows, so the largest count of
+    // tokens that fits is found by bisection between none and the exact fit.
+    let fits = |tokens: u64| size_class(tokens.saturating_mul(per_token)) <= limit;
+    let (mut low, mut high) = (0u64, limit / per_token);
+    while low < high {
+        let middle = low + (high - low).div_ceil(2);
+        if fits(middle) {
+            low = middle;
+        } else {
+            high = middle - 1;
+        }
+    }
+    usize::try_from(low).unwrap_or(usize::MAX)
 }
 
 /// Cuts the texts into batches of indices: longest first, so that a failure
@@ -452,6 +472,75 @@ mod tests {
         assert_eq!(budget_from_limits(1 << 32, 64 << 20, 4096), 4096);
         // 64 intermediate units, as in the small test model.
         assert_eq!(budget_from_limits(1 << 20, 1 << 20, 64), 4096);
+    }
+
+    /// The adapter limit of an NVIDIA L4 under Vulkan, as wgpu reports it.
+    const L4_BINDING_LIMIT: u64 = 2_147_483_644;
+
+    #[test]
+    fn a_batch_of_256_texts_of_512_tokens_is_split_and_every_batch_fits_the_limit() {
+        let budget = budget_from_limits(L4_BINDING_LIMIT, 1 << 33, 4096);
+        // The widest tensor of 255 rows would be 2,139,095,040 bytes, but its
+        // buffer is of class 2^31, past the limit: the budget is lower still.
+        assert_eq!(budget, 122_880);
+        let lengths = vec![512usize; 256];
+        let batches = plan_batches(&lengths, 256, budget);
+        assert!(batches.len() > 1, "{} batch", batches.len());
+        let mut all = batches.concat();
+        all.sort_unstable();
+        assert_eq!(all, (0..256).collect::<Vec<_>>());
+        for batch in &batches {
+            let bytes = (batch.len() * 512 * 4096 * 4) as u64;
+            assert!(
+                size_class(bytes) <= L4_BINDING_LIMIT,
+                "{} rows",
+                batch.len()
+            );
+        }
+    }
+
+    #[test]
+    fn a_batch_of_exactly_the_limit_fits_and_one_more_unit_does_not() {
+        // 3 * 2^30 bytes is a size class itself. With one intermediate unit a
+        // token is 4 bytes, so the limit holds 3 * 2^28 tokens, and a token
+        // more has a class above the limit.
+        let limit = 3u64 << 30;
+        let budget = budget_from_limits(limit, limit, 1);
+        assert_eq!(budget as u64, 3 << 28);
+        assert_eq!(size_class(budget as u64 * 4), limit);
+        assert!(size_class((budget as u64 + 1) * 4) > limit);
+        // The smaller of the two limits counts, whichever it is.
+        assert_eq!(budget_from_limits(limit, u64::MAX, 1), budget);
+        assert_eq!(budget_from_limits(u64::MAX, limit, 1), budget);
+        // A limit below one token leaves no budget, so every text is refused.
+        assert_eq!(budget_from_limits(3, 3, 1), 0);
+    }
+
+    #[test]
+    fn a_text_over_the_budget_of_the_l4_is_refused_before_it_runs() {
+        // 131,072 tokens of one text make the 2^31-byte tensor of the crash.
+        let budget = budget_from_limits(L4_BINDING_LIMIT, L4_BINDING_LIMIT, 4096);
+        assert!(131_072 > budget);
+        assert_eq!(plan_batches(&[budget + 1], 256, budget), [vec![0]]);
+    }
+
+    #[test]
+    fn the_split_of_256_texts_keeps_the_vectors_in_the_order_of_the_texts(
+    ) -> std::result::Result<(), EncodeError> {
+        let ids: Vec<Vec<u32>> = (0..256u32).map(|i| vec![i; 512]).collect();
+        let lengths: Vec<usize> = ids.iter().map(Vec::len).collect();
+        let budget = budget_from_limits(L4_BINDING_LIMIT, L4_BINDING_LIMIT, 4096);
+        let batches = plan_batches(&lengths, 256, budget);
+        let mut calls = 0;
+        let out = embed_in_order(&ids, &batches, |rows| {
+            calls += 1;
+            assert!(rows.len() * 512 <= budget);
+            Ok(rows.iter().map(|r| vec![r[0] as f32]).collect())
+        })?;
+        assert!(calls > 1);
+        let expected: Vec<Vec<f32>> = (0..256).map(|i| vec![i as f32]).collect();
+        assert_eq!(out, expected);
+        Ok(())
     }
 
     #[test]
