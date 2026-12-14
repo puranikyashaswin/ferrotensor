@@ -24,6 +24,8 @@ const GRID_LIMIT: usize = 4096;
 const BATCH_LIMIT: usize = 1024;
 /// Texts per batch when `--batch-size` is not given.
 const DEFAULT_BATCH_SIZE: usize = 32;
+/// Most texts in one request of `embed --stdio` or `POST /v1/embeddings`.
+pub const MAX_INPUTS: usize = 2048;
 
 /// Flags that `embed` and `serve` share for an encoder.
 #[derive(clap::Args, Debug, Clone, Copy, Default)]
@@ -67,6 +69,8 @@ pub struct EmbedEngine {
     batch_size: usize,
     /// Most padded tokens in one batch, from the device limits.
     budget: usize,
+    /// The directory name of a local model, or the id as given.
+    name: String,
     load_seconds: f64,
 }
 
@@ -79,6 +83,17 @@ pub struct Embedded {
     pub tokens: Vec<usize>,
     /// Whether each text was cut to the maximum length.
     pub truncated: Vec<bool>,
+}
+
+impl Embedded {
+    /// The positions of the texts that were cut, in input order.
+    pub fn truncated_indices(&self) -> Vec<usize> {
+        self.truncated
+            .iter()
+            .enumerate()
+            .filter_map(|(index, &cut)| cut.then_some(index))
+            .collect()
+    }
 }
 
 /// Why a call failed: the input (exit 2, HTTP 400) or the device (exit 1, HTTP 500).
@@ -141,6 +156,7 @@ impl EmbedEngine {
             tokenizer,
             batch_size,
             budget,
+            name: crate::serve::model_name(&model.model),
             load_seconds,
         })
     }
@@ -193,6 +209,11 @@ impl EmbedEngine {
     /// Most ids one text keeps, the special tokens included.
     pub fn max_length(&self) -> usize {
         self.tokenizer.max_length()
+    }
+
+    /// The name of the model: its directory name, or the id as given.
+    pub fn name(&self) -> &str {
+        &self.name
     }
 
     /// Seconds the load took, the model build included.

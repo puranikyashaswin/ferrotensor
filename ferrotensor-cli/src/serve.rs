@@ -253,7 +253,7 @@ fn start_listener(
 
 /// The name `/v1/models` lists: the directory name of a local model, or the
 /// id as given.
-fn model_name(model: &Path) -> String {
+pub(crate) fn model_name(model: &Path) -> String {
     let dir_name = if model.is_dir() {
         model.file_name().map(|n| n.to_string_lossy().into_owned())
     } else {

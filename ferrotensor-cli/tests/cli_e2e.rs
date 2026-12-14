@@ -4020,3 +4020,90 @@ fn embed_turns_away_bad_requests_with_exit_2() {
         assert!(error.contains(message), "{extra:?}: {error}");
     }
 }
+
+/// `embed --stdio` loads the small XLM-RoBERTa model once and answers one
+/// request per line: the vectors are the Python vectors, the ids come back as
+/// sent, and a line that is not JSON gets an error line and no more.
+#[test]
+#[ignore = "needs a GPU and the small encoder fixture"]
+fn embed_stdio_matches_the_python_vectors_and_survives_a_bad_line() {
+    let Some(fixture) = std::env::var_os("FERROTENSOR_XLMR_FIXTURE") else {
+        eprintln!("skipped: FERROTENSOR_XLMR_FIXTURE is not set");
+        return;
+    };
+    let fixture = Path::new(&fixture);
+    let cases = embed_cases(fixture);
+    let first = serde_json::json!({"id": "a", "texts": cases.texts}).to_string();
+    let last = serde_json::json!({"id": 7, "texts": cases.texts}).to_string();
+    let input = format!("{first}\nnot json\n{last}\n");
+    let run = ferrotensor_with_input(
+        &[
+            "embed",
+            "--model",
+            s(fixture),
+            "--stdio",
+            "--max-length",
+            "8",
+            "--f32-weights",
+        ],
+        &input,
+    );
+    let stdout = text(&run.stdout);
+    let stderr = text(&run.stderr);
+    assert_eq!(run.status.code(), Some(0), "{stdout} {stderr}");
+    assert!(
+        stderr.contains("ready: 32 dimensions, max length 8, model "),
+        "{stderr}"
+    );
+    let lines: Vec<serde_json::Value> = stdout
+        .lines()
+        .map(|line| serde_json::from_str(line).expect("one json object per line"))
+        .collect();
+    assert_eq!(lines.len(), 3, "{stdout}");
+    assert_eq!(lines[0]["id"], "a");
+    assert_eq!(lines[2]["id"], 7);
+    assert_eq!(lines[1]["id"], serde_json::Value::Null);
+    assert!(lines[1]["error"].is_string(), "{}", lines[1]);
+    assert!(lines[1].get("vectors").is_none());
+    for line in [&lines[0], &lines[2]] {
+        let tokens: Vec<usize> = serde_json::from_value(line["tokens"].clone()).expect("tokens");
+        assert_eq!(tokens, cases.tokens);
+        let indices: Vec<usize> =
+            serde_json::from_value(line["truncated_indices"].clone()).expect("indices");
+        assert_eq!(indices.len(), cases.cut);
+        assert!(indices.iter().all(|&i| i < cases.texts.len()));
+        assert!(line["seconds"].as_f64().is_some());
+        let against_python = max_abs_difference(&json_vectors(line), &cases.vectors);
+        eprintln!("embed --stdio against Python: max abs error {against_python:e}");
+        assert!(against_python <= 1e-5, "{against_python}");
+    }
+}
+
+/// A model that is not there is an exit-2 error, written as one line on stdout
+/// like the error lines of the protocol.
+#[test]
+fn embed_stdio_on_a_missing_model_writes_one_error_line_and_exits_with_2() {
+    let tmp = common::TempDir::new("embed-stdio-missing");
+    let missing = tmp.path().join("does-not-exist");
+    let run = ferrotensor_with_input(&["embed", "--model", s(&missing), "--stdio"], "");
+    let stdout = text(&run.stdout);
+    assert_eq!(run.status.code(), Some(2), "{stdout} {}", text(&run.stderr));
+    assert_eq!(stdout.lines().count(), 1, "{stdout}");
+    let json: serde_json::Value = serde_json::from_str(&stdout).expect("error json");
+    let error = json["error"].as_str().expect("error string");
+    assert!(error.contains(s(&missing)), "{error}");
+
+    // `--input` and `--stdio` together are a usage error, also exit 2.
+    let run = ferrotensor_with_input(
+        &[
+            "embed",
+            "--model",
+            s(&missing),
+            "--stdio",
+            "--input",
+            "x.txt",
+        ],
+        "",
+    );
+    assert_eq!(run.status.code(), Some(2), "{}", text(&run.stderr));
+}

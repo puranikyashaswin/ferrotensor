@@ -47,6 +47,7 @@ ferrotensor eval --model DIR --data val.jsonl --lora outputs/run/lora_adapters.s
 ferrotensor chat --model DIR --lora outputs/run/lora_adapters.safetensors --json < questions.txt
 ferrotensor serve --model DIR --lora outputs/run/lora_adapters.safetensors --port 8080  # OpenAI chat API on localhost
 ferrotensor embed --model DIR --json < texts.txt             # one vector per line of text, for BERT-style encoders
+ferrotensor embed --model DIR --stdio                        # one JSON request per line, model loaded once
 ferrotensor merge --model DIR --lora outputs/run/lora_adapters.safetensors --out outputs/merged --json
 ferrotensor export-gguf --model outputs/merged --out model.gguf --json  # for llama.cpp and Ollama
 ferrotensor pack --model outputs/merged --out model.ft.gguf --json  # the same GGUF plus a Ferrotensor tail
@@ -181,7 +182,7 @@ is `null`. On an error stdout carries `{"error": "<message>"}` instead.
 | `generate` (a `qwen4_moe` model) | `text`, `prompt_tokens`, `new_tokens`, `token_ids`, `tokens_per_second`, `prefill_seconds`, `prefill_chunk` (prompt tokens that went through a layer together; 1 is token by token), `expert_slots` (per layer, on the GPU, when the run ended), `slot_resizes` (how often the pool changed its size; 0 with `--expert-slots N`), `slot_sizes` (the slots per layer in order, the start first), `experts` (per layer), `expert_hits`, `expert_misses` |
 | `chat` (a `qwen4_moe` model) | the `chat` keys, then `prefill_chunk`, `experts_per_token`, `expert_slots` (per layer, after the reply) and `slot_resizes` (during this turn) |
 | `chat` | one object per reply, each on its own line: `reply`, `prompt_tokens` (the whole conversation), `cached_tokens` (prompt tokens taken from the KV cache of earlier turns, not run again), `new_tokens`, `tokens_per_second`, `prefill_seconds`, `f16_overflows`, `draft_tokens_proposed` and `draft_tokens_accepted` (as for `generate`; with the kept cache the prefill runs only the uncached tokens) |
-| `embed` | one compact line, not indented: `model` (the resolved directory), `dimensions`, `normalized`, `texts`, `tokens` (the token count of each text, special tokens included), `truncated` (how many texts were cut to `--max-length`), `vectors` (one array of floats per text, in the order of the input), `seconds` (the embedding), `load_seconds` (the model load); without `--json` the vectors go to stdout, one line of floats per text |
+| `embed` | one compact line, not indented: `model` (the resolved directory), `dimensions`, `normalized`, `texts`, `tokens` (the token count of each text, special tokens included), `truncated` (how many texts were cut to `--max-length`), `vectors` (one array of floats per text, in the order of the input), `seconds` (the embedding), `load_seconds` (the model load); without `--json` the vectors go to stdout, one line of floats per text; with `--stdio`, one line per request: `id`, `vectors`, `tokens`, `truncated_indices`, `seconds`, or `id` and `error` |
 | `merge` | `out_dir`, `merged` (tensors with the adapter added), `copied` (tensors copied byte for byte) |
 | `export-gguf` | `out_file`, `tensors` (tensors in the GGUF file), `merged` (tensors with the `--lora` adapter added; 0 without it); with `--adapter-only`, `adapted` (the weights the adapter changes, each written as a `lora_a` and a `lora_b` tensor) in place of `merged` |
 | `pack` | `out_file`, `gguf_tensors` (tensors in the GGUF part), `tail_tensors` (own copies and adapter tensors in the tail), `tail_bytes`, `file_bytes` |
@@ -310,7 +311,7 @@ heads and 1024, a `--max-length` below 3 or above the model's position table, a
 number, or is out of that range, an input line that is empty or, in a `.jsonl` file, has no string `text`
 (`error` names the line), an `--input` that is neither `.txt` nor `.jsonl`, input that
 is not UTF-8, a text that encodes to more tokens than one GPU buffer holds, and
-`--q4-weights` or `--q8-weights`. Embedding no text at all is not an error. clap's usage errors
+`--q4-weights` or `--q8-weights`, and `--stdio` together with `--input`. Embedding no text at all is not an error. clap's usage errors
 also exit with 2, with the usage text on stderr and nothing on stdout.
 
 ## LoRA variants: rsLoRA and LoRA+

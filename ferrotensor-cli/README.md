@@ -1556,6 +1556,55 @@ the Python reference gives within 1.2e-7 with f32 weights (software Vulkan on
 Linux arm64; `ferrotensor-cli/tests/cli_e2e.rs`, run with
 `FERROTENSOR_XLMR_FIXTURE` set).
 
+### Keep the model loaded: `embed --stdio`
+
+`embed --stdio` loads the model once and stays open. It reads one JSON
+request per line of stdin and writes one JSON line per request to stdout, in
+the order of the requests, until stdin closes. `--input` cannot be combined
+with it; `--json` is accepted and changes nothing, because the output is always
+JSON lines. `--batch-size`, `--max-length`, `--no-normalize` and the model
+flags work as for the one-shot command.
+
+A request is `{"id": ..., "texts": ["...", ...]}`. `texts` is a non-empty array
+of non-empty strings, at most 2,048 of them. `id` is optional and comes back as
+sent (`null` when absent), so that a caller can match replies to requests. Other
+keys are ignored. An empty line is skipped and gets no reply. A line of more
+than 16 MiB gets an error line, and the rest of it is dropped.
+
+```bash
+printf '%s\n' '{"id": "a", "texts": ["hello world", "a longer sentence"]}' \
+  | ferrotensor embed --model ./data/models/xlm-roberta --stdio
+```
+
+```text
+{"id":"a","seconds":...,"tokens":[...],"truncated_indices":[],"vectors":[[...],[...]]}
+```
+
+The dots stand for numbers. A reply has `id`, `vectors` and `tokens`
+(per text, special tokens included) in the order of `texts`,
+`truncated_indices` (the positions of the texts that were cut to
+`--max-length`, `[]` when none) and `seconds`. The floats are written so that
+each reads back as the same `f32`. A request that fails gets `{"id": ...,
+"error": "..."}`, with the `id` of the request when it could be read and `null`
+otherwise, and the loop goes on. That covers a line that is not UTF-8 or not a
+JSON object, missing or bad `texts`, and a text that does not fit one GPU
+buffer. Every reply is flushed before the next line is read.
+
+When the model is loaded, `ready: D dimensions, max length N, model NAME` goes
+to stderr; a caller may write requests before it, and they wait in the pipe.
+Stdout carries reply lines only.
+
+Exit codes: 0 when stdin ended and every reply was written. 2 for a start
+failure the caller fixes: a bad flag, a missing model, a checkpoint that is not
+an encoder, `--stdio` together with `--input`; at the start the error is one
+`{"error": ...}` line on stdout. 1 for a failed readback from the GPU, which
+writes its error line first and then ends, because a lost device does not come
+back, for a failed write to stdout, and for a GPU wait past its limit. 101 is a
+wgpu panic after a lost device, with no JSON. On the small test model, the
+vectors of two requests match the Python reference within 1.2e-7 with f32
+weights (software Vulkan on Linux arm64; `ferrotensor-cli/tests/cli_e2e.rs`,
+run with `FERROTENSOR_XLMR_FIXTURE` set).
+
 ## Talk to a model: `chat`
 
 `chat` holds a multi-turn conversation with a base model or, with `--lora`,

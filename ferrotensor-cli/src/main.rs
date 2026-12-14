@@ -892,7 +892,7 @@ fn main() {
         Command::Eval(args) => args.json,
         Command::Generate(args) => args.json,
         Command::Chat(args) => args.json,
-        Command::Embed(args) => args.json,
+        Command::Embed(args) => args.json || args.stdio(),
         Command::Info(args) => args.json,
         Command::Plan(args) => args.json,
         Command::Merge(args) => args.json,
@@ -902,8 +902,10 @@ fn main() {
         Command::Pretrain(args) => args.json,
         _ => false,
     };
-    // `chat --json` writes one object per line, so its error is one line too.
-    let one_line = matches!(cli.command, Command::Chat(_));
+    // `chat --json` and `embed --stdio` write one object per line, so their
+    // errors are one line too.
+    let one_line = matches!(cli.command, Command::Chat(_))
+        || matches!(&cli.command, Command::Embed(args) if args.stdio());
     let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         run(cli.command, &matches, json)
     }));
@@ -4767,6 +4769,28 @@ mod tests {
         }
         let cli = parse(&["generate", "--model", "m", "--json"]).unwrap();
         assert!(matches!(cli.command, Command::Generate(args) if args.json));
+    }
+
+    #[test]
+    fn embed_stdio_conflicts_with_input_as_a_usage_error_with_exit_2() {
+        let error = parse(&["embed", "--model", "m", "--stdio", "--input", "x.txt"])
+            .err()
+            .map(|e| (e.kind(), e.exit_code()));
+        assert_eq!(error, Some((clap::error::ErrorKind::ArgumentConflict, 2)));
+        // On its own, and with the flags it shares with the one-shot command.
+        let cli = parse(&[
+            "embed",
+            "--model",
+            "m",
+            "--stdio",
+            "--batch-size",
+            "4",
+            "--max-length",
+            "8",
+            "--no-normalize",
+        ])
+        .unwrap();
+        assert!(matches!(cli.command, Command::Embed(args) if args.stdio()));
     }
 
     #[test]
