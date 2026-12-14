@@ -614,35 +614,67 @@ impl Attention {
             (q, k)
         };
 
-        // Reshape for GQA [batch, seq, n_heads, head_dim]
-        let batch = q.data.shape[0];
-        let seq_len = q.data.shape[1];
-
         let Some(c) = cache else {
             // Differentiable path (training and full-sequence evaluation).
-            let q_4d = Tensor::reshape(&q, &[batch, seq_len, self.n_heads, self.head_dim]);
-            let k_4d = Tensor::reshape(&k, &[batch, seq_len, self.num_kv_heads, self.head_dim]);
-            let v_4d = Tensor::reshape(&v, &[batch, seq_len, self.num_kv_heads, self.head_dim]);
-            let mask = mask.map(|m| Tensor::frozen(x.ctx.clone(), m.clone()));
-            let (dropout_prob, seed) = match dropout_seed {
-                Some(seed) => (self.dropout_prob, seed),
-                None => (0.0, 0),
-            };
-            let out = Tensor::flash_attention_windowed(
-                &q_4d,
-                &k_4d,
-                &v_4d,
-                mask.as_ref(),
-                (true, self.window.unwrap_or(0)),
-                dropout_prob,
-                seed,
-                engine,
-            );
-            let out = Tensor::reshape(&out, &[batch, seq_len, self.n_heads * self.head_dim]);
-            return self.o_proj.forward(engine, &out);
+            return self.attend_full(engine, x, [&q, &k, &v], mask, true, dropout_seed);
         };
 
         self.attend_cached(engine, x, [&*q.data, &*k.data, &*v.data], (pos, c, mask))
+    }
+
+    /// Attention over both directions with an optional additive key mask, for
+    /// encoders.
+    pub fn forward_bidirectional(
+        &self,
+        engine: &ComputeEngine,
+        x: &Tensor,
+        mask: Option<&UnifiedTensor>,
+    ) -> Tensor {
+        // An encoder has no per-head norms and no RoPE, and its weights are
+        // never fused, cached or decoded one token at a time.
+        let q = self.q_proj.forward(engine, x);
+        let k = self.k_proj.forward(engine, x);
+        let v = self.v_proj.forward(engine, x);
+        self.attend_full(engine, x, [&q, &k, &v], mask, false, None)
+    }
+
+    /// Flash attention over whole sequences, then the output projection: the
+    /// differentiable path of training and full-sequence evaluation. `causal`
+    /// false lets every position see every other one that `mask` allows, and
+    /// takes no window.
+    fn attend_full(
+        &self,
+        engine: &ComputeEngine,
+        x: &Tensor,
+        [q, k, v]: [&Tensor; 3],
+        mask: Option<&UnifiedTensor>,
+        causal: bool,
+        dropout_seed: Option<u64>,
+    ) -> Tensor {
+        // Reshape for GQA [batch, seq, n_heads, head_dim]
+        let batch = q.data.shape[0];
+        let seq_len = q.data.shape[1];
+        let q_4d = Tensor::reshape(q, &[batch, seq_len, self.n_heads, self.head_dim]);
+        let k_4d = Tensor::reshape(k, &[batch, seq_len, self.num_kv_heads, self.head_dim]);
+        let v_4d = Tensor::reshape(v, &[batch, seq_len, self.num_kv_heads, self.head_dim]);
+        let mask = mask.map(|m| Tensor::frozen(x.ctx.clone(), m.clone()));
+        let (dropout_prob, seed) = match dropout_seed {
+            Some(seed) => (self.dropout_prob, seed),
+            None => (0.0, 0),
+        };
+        let window = if causal { self.window.unwrap_or(0) } else { 0 };
+        let out = Tensor::flash_attention_windowed(
+            &q_4d,
+            &k_4d,
+            &v_4d,
+            mask.as_ref(),
+            (causal, window),
+            dropout_prob,
+            seed,
+            engine,
+        );
+        let out = Tensor::reshape(&out, &[batch, seq_len, self.n_heads * self.head_dim]);
+        self.o_proj.forward(engine, &out)
     }
 
     /// [`forward_with_dropout`](Self::forward_with_dropout) at position 0,
