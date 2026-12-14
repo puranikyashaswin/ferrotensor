@@ -214,11 +214,11 @@ impl Lfm2Block {
     }
 
     /// The block on the real rows `x` (`[rows, hidden]`) of a batch padded
-    /// on the right, laid out as `packed` says. Attention runs on the padded
-    /// `[batch, seq, hidden]` layout with zeros at the pads (it is causal, so
-    /// no real row attends to a pad) and its output is gathered back to the
-    /// real rows; the norms, the MLP and the residual adds run on the real
-    /// rows only. `None` for a conv block, or for rows that are not `f32`.
+    /// on the right, laid out as `packed` says. Every op runs on the real
+    /// rows but RoPE and flash attention, which run on the padded `[batch,
+    /// seq]` layout with zeros at the pads (attention is causal, so no real
+    /// row attends to a pad; see [`Attention::forward_rows`]). `None` for a
+    /// conv block, or for rows that are not `f32`.
     fn forward_packed(
         &self,
         engine: &ComputeEngine,
@@ -230,14 +230,9 @@ impl Lfm2Block {
             return None;
         };
         let n = self.operator_norm.forward(engine, x);
-        let padded = Tensor::scatter_rows(&n, &packed.rows, packed.batch * packed.seq, engine)?;
-        let padded = Tensor::unflatten_last(&padded, packed.batch, packed.seq);
-        let attended = attn.forward_with_dropout(engine, &padded, 0, None, None, dropout_seed);
-        let h = Tensor::add(
-            x,
-            &Tensor::gather_rows(&attended, &packed.rows, engine)?,
-            engine,
-        );
+        let layout = (packed.batch, packed.seq, &packed.rows[..]);
+        let attended = attn.forward_rows(engine, &n, layout, dropout_seed)?;
+        let h = Tensor::add(x, &attended, engine);
         let m = self.ffn_norm.forward(engine, &h);
         Some(self.mlp.forward_residual(engine, (&m, &h), false))
     }
@@ -1138,11 +1133,11 @@ impl Lfm2Model {
     /// blocks run on the real rows only: `lens` are the real lengths of
     /// `rows`, each padded on the right, and `head_rows` index the padded
     /// batch as there. Every op but attention works per row, so the result
-    /// is the padded pass's (up to rounding) with less work in the
-    /// projections after attention, the MLP and the norms; attention still
-    /// runs on the padded layout, with zeros at the pads. `None`, before any
-    /// GPU work, when the batch cannot be packed: a conv block, a length of
-    /// zero or past the rows, a head row on a pad, or no padding at all.
+    /// is the padded pass's (up to rounding) with less work in every
+    /// projection, the MLP and the norms; RoPE and flash attention still run
+    /// on the padded layout, with zeros at the pads. `None`, before any GPU
+    /// work, when the batch cannot be packed: a conv block, a length of zero
+    /// or past the rows, a head row on a pad, or no padding at all.
     pub fn forward_batch_head_input_packed(
         &self,
         engine: &ComputeEngine,

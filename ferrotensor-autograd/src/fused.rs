@@ -519,11 +519,90 @@ pub struct FusedAttentionNode {
     u: Option<UnifiedTensor>,
     out: UnifiedTensor,
     stats: UnifiedTensor,
+    /// For [`Tensor::fused_attention_rows`]: the padded rows of q, k, v and
+    /// `out` that hold the real rows of `x`.
+    rows: Option<RowMap>,
+}
+
+/// Index buffers that move rows between the real rows of a batch padded on
+/// the right (`[real, width]`) and its `[batch * seq, width]` padded rows,
+/// for [`Tensor::fused_attention_rows`].
+struct RowMap {
+    /// Rows of the padded layout.
+    padded: usize,
+    /// The padded row of each real row (`u32`).
+    ids: UnifiedTensor,
+    /// The layout [`ComputeEngine::embedding_scatter`] reads for `ids`.
+    index: UnifiedTensor,
+    /// Distinct ids in `index`.
+    slots: usize,
+}
+
+impl RowMap {
+    fn new(ctx: &WgpuContext, rows: &[u32], padded: usize) -> Self {
+        let (index, slots) = ComputeEngine::embedding_scatter_index(rows, padded);
+        let upload = |words: &[u32]| {
+            let bytes: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+            UnifiedTensor::from_bytes(ctx, &bytes, &[words.len()])
+        };
+        Self {
+            padded,
+            ids: upload(rows),
+            index: upload(&index),
+            slots,
+        }
+    }
+
+    /// The number of real rows.
+    fn real(&self) -> usize {
+        self.ids.shape[0]
+    }
+
+    /// `real` (`[real, width]`) at its padded rows, with zeros at the pads.
+    fn scatter(
+        &self,
+        engine: &ComputeEngine,
+        ctx: &WgpuContext,
+        real: &UnifiedTensor,
+    ) -> UnifiedTensor {
+        let out = UnifiedTensor::empty(ctx, &[self.padded, real.shape[1]]);
+        engine.embedding_scatter(ctx, real, &self.index, self.slots, &out);
+        out
+    }
+
+    /// The real rows of `padded` (`batch * seq` rows of its last dimension)
+    /// as `[real, width]`.
+    fn gather(
+        &self,
+        engine: &ComputeEngine,
+        ctx: &WgpuContext,
+        padded: &UnifiedTensor,
+    ) -> UnifiedTensor {
+        let width = padded.shape.last().copied().unwrap_or(0);
+        let table = padded.reshaped(&[self.padded, width]);
+        let out = UnifiedTensor::empty(ctx, &[self.real(), width]);
+        engine.embedding_gather(ctx, &table, &self.ids, &out);
+        out
+    }
 }
 
 impl FusedAttentionNode {
     fn view4(&self, t: &UnifiedTensor, heads: usize) -> UnifiedTensor {
         t.reshaped(&[self.shape[0], self.shape[1], heads, self.geom.head_dim])
+    }
+
+    /// The gradients of q, k and v before RoPE on the rows the projections
+    /// ran on: every padded row, or the real rows of
+    /// [`Tensor::fused_attention_rows`], whose output gradient `grad` goes
+    /// to the padded layout first with zeros at the pads.
+    fn qkv_grads(&self, grad: &UnifiedTensor, engine: &ComputeEngine) -> [UnifiedTensor; 3] {
+        let Some(map) = &self.rows else {
+            return self.flash_backward(grad, engine);
+        };
+        let ctx = &self.x.ctx;
+        let padded = map.scatter(engine, ctx, grad);
+        self.flash_backward(&padded, engine)
+            .map(|d| map.gather(engine, ctx, &d))
     }
 
     /// The gradients of q, k and v before RoPE, as `[m, width]` matrices.
@@ -565,7 +644,7 @@ impl AutogradNode for FusedAttentionNode {
 
     fn backward(&self, grad: &UnifiedTensor, engine: &ComputeEngine) -> Vec<UnifiedTensor> {
         let ctx = &self.x.ctx;
-        let [dq, dk, dv] = self.flash_backward(grad, engine);
+        let [dq, dk, dv] = self.qkv_grads(grad, engine);
         let (grad_x, adapter) =
             self.proj
                 .backward_fresh(engine, ctx, &self.x, self.u.as_ref(), &[&dq, &dk, &dv]);
@@ -576,7 +655,7 @@ impl AutogradNode for FusedAttentionNode {
 
     fn backward_accumulate(&self, grad: &UnifiedTensor, engine: &ComputeEngine) -> bool {
         let ctx = &self.x.ctx;
-        let [dq, dk, dv] = self.flash_backward(grad, engine);
+        let [dq, dk, dv] = self.qkv_grads(grad, engine);
         self.proj
             .backward_into_slots(engine, ctx, &self.x, self.u.as_ref(), &[&dq, &dk, &dv]);
         true
@@ -662,13 +741,73 @@ impl Tensor {
         geom: &AttentionGeometry,
         engine: &ComputeEngine,
     ) -> Tensor {
-        let ctx = &x.ctx;
         let [batch, seq, hidden] = x.data.shape[..] else {
             panic!(
                 "fused_attention expects [batch, seq, in], got {:?}",
                 x.data.shape
             );
         };
+        Self::fused_attention_on(x, proj, geom, [batch, seq, hidden], None, engine)
+    }
+
+    /// [`fused_attention`](Self::fused_attention) of a batch padded on the
+    /// right, from its real rows `x` (`[rows.len(), in]`) only: `rows` are
+    /// their places among the `batch * seq` padded rows, ascending. The q, k
+    /// and v projections and their adapters run on the real rows; RoPE and
+    /// flash attention run on the padded layout with zeros at the pads, which
+    /// no real row attends to (the masking is causal and the padding on the
+    /// right). Returns the real rows of the output, `[rows.len(), n_heads *
+    /// head_dim]`, whose values are those of the padded op's rows `rows` up
+    /// to rounding. `None` when `x` is not `[rows.len(), in]` or a row is not
+    /// above the one before it and below `batch * seq`.
+    ///
+    /// # Panics
+    ///
+    /// As [`fused_attention`](Self::fused_attention), when `proj` does not
+    /// fit `geom` or the input size.
+    pub fn fused_attention_rows(
+        x: &Tensor,
+        proj: &Arc<FusedProjections>,
+        geom: &AttentionGeometry,
+        (batch, seq, rows): (usize, usize, &[u32]),
+        engine: &ComputeEngine,
+    ) -> Option<Tensor> {
+        let [real, hidden] = x.data.shape[..] else {
+            return None;
+        };
+        let padded = batch * seq;
+        let ascending = rows.windows(2).all(|w| w[0] < w[1]);
+        let inside = rows.last().is_some_and(|&last| (last as usize) < padded);
+        if real != rows.len() || !ascending || !inside {
+            return None;
+        }
+        let map = RowMap::new(&x.ctx, rows, padded);
+        Some(Self::fused_attention_on(
+            x,
+            proj,
+            geom,
+            [batch, seq, hidden],
+            Some(map),
+            engine,
+        ))
+    }
+
+    /// The pass of [`fused_attention`](Self::fused_attention) over a
+    /// `[batch, seq]` layout, with the projections on the rows of `x`: every
+    /// padded row, or with `rows` the real rows only.
+    #[expect(
+        clippy::panic,
+        reason = "shape precondition of an op that returns Tensor"
+    )]
+    fn fused_attention_on(
+        x: &Tensor,
+        proj: &Arc<FusedProjections>,
+        geom: &AttentionGeometry,
+        [batch, seq, hidden]: [usize; 3],
+        rows: Option<RowMap>,
+        engine: &ComputeEngine,
+    ) -> Tensor {
+        let ctx = &x.ctx;
         let (qw, kw) = (
             geom.n_heads * geom.head_dim,
             geom.n_kv_heads * geom.head_dim,
@@ -680,7 +819,7 @@ impl Tensor {
                 proj.input_size()
             );
         }
-        let m = batch * seq;
+        let m = rows.as_ref().map_or(batch * seq, RowMap::real);
         let x2 = x.data.reshaped(&[m, hidden]);
         let q = UnifiedTensor::empty(ctx, &[m, qw]);
         let k = UnifiedTensor::empty(ctx, &[m, kw]);
@@ -690,6 +829,10 @@ impl Tensor {
             .as_ref()
             .map(|l| UnifiedTensor::empty(ctx, &[m, 3 * l.rank]));
         proj.forward(engine, ctx, &x2, &[&q, &k, &v], u.as_ref());
+        let [q, k, v] = match &rows {
+            Some(map) => [&q, &k, &v].map(|t| map.scatter(engine, ctx, t)),
+            None => [q, k, v],
+        };
 
         let out = UnifiedTensor::empty(ctx, &[batch, seq, qw]);
         let stats = UnifiedTensor::empty(ctx, &[batch, geom.n_heads, seq, 2]);
@@ -706,8 +849,12 @@ impl Tensor {
             &geom.options(),
             (geom.theta, geom.pos, geom.inv_freq.as_ref()),
         );
+        let result = match &rows {
+            Some(map) => map.gather(engine, ctx, &out),
+            None => out.clone(),
+        };
         if !record {
-            return Tensor::frozen(ctx.clone(), out);
+            return Tensor::frozen(ctx.clone(), result);
         }
         let node = Arc::new(FusedAttentionNode {
             x: x.clone(),
@@ -718,10 +865,11 @@ impl Tensor {
             k,
             v,
             u,
-            out: out.clone(),
+            out,
             stats,
+            rows,
         });
-        Tensor::with_creator(ctx.clone(), out, node)
+        Tensor::with_creator(ctx.clone(), result, node)
     }
 
     /// `silu(x Wg) * (x Wu)` for `x` of shape `[.., in]` and the two
