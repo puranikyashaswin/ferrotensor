@@ -1950,6 +1950,18 @@ mod tests {
             "{err}"
         );
 
+        let err = refusal("encoder", |dir| {
+            let mut config = tiny_config();
+            config["model_type"] = "xlm-roberta".into();
+            write_json(&dir.join("config.json"), &config);
+        });
+        assert!(
+            err.ends_with(
+                "has model_type xlm-roberta; export-gguf writes llama and qwen2 models only"
+            ),
+            "{err}"
+        );
+
         let err = refusal("wordlevel", |dir| {
             let path = dir.join("tokenizer.json");
             let mut tokenizer = read_json(&path).unwrap();

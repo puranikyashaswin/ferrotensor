@@ -34,6 +34,11 @@ pub enum Architecture {
     /// checkpoint stores q, k and v as one `c_attn` tensor; the model
     /// splits it into three projections.
     Gpt2,
+    /// BERT, RoBERTa and XLM-RoBERTa naming: an encoder with learned
+    /// positions, LayerNorm after each sub-layer and attention over both
+    /// directions. It has no language-model head, so the decoder builder
+    /// refuses it.
+    Bert,
 }
 
 impl Architecture {
@@ -44,6 +49,7 @@ impl Architecture {
             Self::Llama => &LLAMA_NAMES,
             Self::Lfm2 => &LFM2_NAMES,
             Self::Gpt2 => &GPT2_NAMES,
+            Self::Bert => &BERT_NAMES,
         }
     }
 }
@@ -176,6 +182,24 @@ pub(crate) const GPT2_NAMES: Names = Names {
     final_norms: &["ln_f"],
 };
 
+/// BERT, RoBERTa and XLM-RoBERTa names, relative to the optional `roberta.` or
+/// `bert.` prefix. The norm after the attention is `attention.output.LayerNorm`
+/// and the norm after the MLP is `output.LayerNorm`; both are post-norms. The
+/// empty `mlp` name says the MLP sits directly in the layer, and the empty
+/// gate name that it has no gate; the encoder has no head norms and no final
+/// norm.
+pub(crate) const BERT_NAMES: Names = Names {
+    layers: "encoder.layer",
+    operator_norm: "attention.output.LayerNorm",
+    ffn_norm: "output.LayerNorm",
+    attn: "attention",
+    attn_proj: ["self.query", "self.key", "self.value", "output.dense"],
+    head_norms: ["", ""],
+    mlp: "",
+    mlp_proj: ["", "intermediate.dense", "output.dense"],
+    final_norms: &[],
+};
+
 /// Everything the model builder takes from a `config.json` besides sizes.
 #[derive(Clone, Debug, PartialEq)]
 pub struct FamilySpec {
@@ -214,7 +238,7 @@ impl FamilySpec {
     pub fn layer(&self, index: usize) -> Result<LayerKind, BuildError> {
         let layer_type = self.layer_types.get(index).map(String::as_str);
         match self.architecture {
-            Architecture::Llama | Architecture::Gpt2 => {
+            Architecture::Llama | Architecture::Gpt2 | Architecture::Bert => {
                 match layer_type.filter(|t| *t != "full_attention") {
                     None => Ok(LayerKind::Attention),
                     // Only a family that reads the window gets here with a window
@@ -235,6 +259,27 @@ impl FamilySpec {
                 ))),
             },
         }
+    }
+
+    /// Whether this is an encoder (BERT, RoBERTa, XLM-RoBERTa).
+    pub fn is_encoder(&self) -> bool {
+        self.architecture == Architecture::Bert
+    }
+
+    /// Refuses an encoder for a command that needs a decoder: it has no
+    /// language-model head and its attention looks both ways.
+    ///
+    /// # Errors
+    /// A [`BuildError`] naming the `model_type` of `config` when this spec is
+    /// an encoder.
+    pub fn refuse_encoder(&self, config: &Lfm2Config) -> Result<(), BuildError> {
+        if !self.is_encoder() {
+            return Ok(());
+        }
+        Err(BuildError(format!(
+            "model_type {} is an encoder: use ferrotensor embed",
+            config.model_type.as_deref().unwrap_or("(none)")
+        )))
     }
 
     /// How many tokens the attention of layer `index` covers, itself
@@ -364,7 +409,9 @@ const QWEN2_MAX_WINDOW_LAYERS: usize = 28;
 /// `scale_attn_by_inverse_layer_idx`, `reorder_and_upcast_attn` and
 /// `scale_attn_weights: false`.
 ///
-/// `model_type: gpt2` means GPT-2. `model_type: lfm2`, a `conv` entry in
+/// `model_type: bert`, `roberta` or `xlm-roberta` means a BERT-style encoder
+/// (see [`refuse_encoder_options`] for what it refuses). `model_type: gpt2`
+/// means GPT-2. `model_type: lfm2`, a `conv` entry in
 /// `layer_types`, or `layer_types` without a `model_type` mean LFM2;
 /// everything else is Llama-style.
 /// `layer_types` alone does not mean LFM2: recent `transformers` versions
@@ -375,12 +422,16 @@ const QWEN2_MAX_WINDOW_LAYERS: usize = 28;
 /// A [`BuildError`] naming the config field and its value.
 pub fn family_spec(config: &Lfm2Config) -> Result<FamilySpec, BuildError> {
     let model_type = config.model_type.as_deref();
-    let gpt2 = model_type == Some("gpt2");
-    let lfm2 = !gpt2
+    let bert = matches!(model_type, Some("bert" | "roberta" | "xlm-roberta"));
+    let gpt2 = !bert && model_type == Some("gpt2");
+    let lfm2 = !bert
+        && !gpt2
         && (model_type.is_some_and(|t| t.eq_ignore_ascii_case("lfm2"))
             || config.layer_types.iter().any(|t| t == "conv")
             || (model_type.is_none() && !config.layer_types.is_empty()));
-    let (architecture, names) = if gpt2 {
+    let (architecture, names) = if bert {
+        (Architecture::Bert, BERT_NAMES)
+    } else if gpt2 {
         (Architecture::Gpt2, GPT2_NAMES)
     } else if lfm2 {
         (Architecture::Lfm2, LFM2_NAMES)
@@ -388,7 +439,9 @@ pub fn family_spec(config: &Lfm2Config) -> Result<FamilySpec, BuildError> {
         (Architecture::Llama, LLAMA_NAMES)
     };
 
-    let act = if gpt2 {
+    let act = if bert {
+        parse_act(config.hidden_act.as_deref(), Act::GeluErf, "hidden_act")?
+    } else if gpt2 {
         parse_act(
             config.hidden_act.as_deref(),
             Act::GeluTanh,
@@ -400,8 +453,17 @@ pub fn family_spec(config: &Lfm2Config) -> Result<FamilySpec, BuildError> {
     if gpt2 {
         refuse_gpt2_attention_options(config)?;
     }
+    if bert {
+        refuse_encoder_options(config)?;
+    }
 
     let rope = rope_scaling(config).map_err(BuildError)?;
+    // An encoder has no RoPE, so a scaling would be silently ignored.
+    if bert && rope.is_some() {
+        return Err(BuildError(
+            "rope_scaling is not supported for an encoder: it has no RoPE".into(),
+        ));
+    }
     let rope_theta = config
         .rope_theta
         .or_else(|| config.rope_parameters.as_ref()?.rope_theta)
@@ -410,7 +472,7 @@ pub fn family_spec(config: &Lfm2Config) -> Result<FamilySpec, BuildError> {
     // Mistral, Phi-3 and Qwen2 get their windows here. Another family that
     // asks for one is refused, since it would otherwise attend to the whole
     // sequence.
-    let windows = if lfm2 {
+    let windows = if lfm2 || bert {
         Vec::new()
     } else {
         layer_windows(config)?
@@ -428,16 +490,24 @@ pub fn family_spec(config: &Lfm2Config) -> Result<FamilySpec, BuildError> {
         architecture,
         names,
         act,
-        norm: if gpt2 { NormKind::Layer } else { NormKind::Rms },
-        positions: if gpt2 {
+        norm: if gpt2 || bert {
+            NormKind::Layer
+        } else {
+            NormKind::Rms
+        },
+        positions: if gpt2 || bert {
             Positions::Learned
         } else {
             Positions::Rope
         },
-        gated_mlp: !gpt2,
+        gated_mlp: !gpt2 && !bert,
         rope,
         rope_theta,
-        layer_types: config.layer_types.clone(),
+        layer_types: if bert {
+            Vec::new()
+        } else {
+            config.layer_types.clone()
+        },
         windows,
     })
 }
@@ -481,6 +551,59 @@ fn refuse_gpt2_attention_options(config: &Lfm2Config) -> Result<(), BuildError> 
              attention divides its scores by the square root of the head size"
                 .into(),
         ));
+    }
+    Ok(())
+}
+
+/// Refuses the encoder options whose computation the kernels lack, and the
+/// config values an encoder cannot run without.
+fn refuse_encoder_options(config: &Lfm2Config) -> Result<(), BuildError> {
+    if let Some(kind) = config
+        .position_embedding_type
+        .as_deref()
+        .filter(|kind| *kind != "absolute")
+    {
+        return Err(BuildError(format!(
+            "position_embedding_type {kind:?} is not supported: only absolute \
+             position embeddings are computed, not a learned distance term"
+        )));
+    }
+    if config.is_decoder == Some(true) {
+        return Err(BuildError(
+            "is_decoder true is not supported: a decoder BERT is causal and has a \
+             language-model head"
+                .into(),
+        ));
+    }
+    if config.add_cross_attention == Some(true) {
+        return Err(BuildError(
+            "add_cross_attention true is not supported: it needs a second input sequence".into(),
+        ));
+    }
+    if config.type_vocab_size.unwrap_or(0) == 0 {
+        return Err(BuildError(
+            "type_vocab_size must be 1 or more: with no token-type row there is nothing to add"
+                .into(),
+        ));
+    }
+    if config.pad_token_id.is_none() {
+        return Err(BuildError(
+            "pad_token_id is missing: the position ids and the padding of a batch need it".into(),
+        ));
+    }
+    let heads = config.num_attention_heads;
+    if config.hidden_size.checked_rem(heads) != Some(0) {
+        return Err(BuildError(format!(
+            "num_attention_heads {heads} does not divide hidden_size {}",
+            config.hidden_size
+        )));
+    }
+    let head_size = config.hidden_size.checked_div(heads).unwrap_or(0);
+    if head_size.checked_rem(2) != Some(0) || head_size > 128 {
+        return Err(BuildError(format!(
+            "num_attention_heads {heads} gives a head size of {head_size}: \
+             the attention kernel takes an even head size of at most 128"
+        )));
     }
     Ok(())
 }
@@ -1283,5 +1406,263 @@ mod tests {
         assert_eq!(spec.norm, NormKind::Rms);
         assert_eq!(spec.positions, Positions::Rope);
         assert!(spec.gated_mlp);
+    }
+
+    /// The `config.json` of the small XLM-RoBERTa test model.
+    fn xlmr_tiny_config() -> serde_json::Value {
+        serde_json::json!({
+            "add_cross_attention": false,
+            "architectures": ["XLMRobertaModel"],
+            "attention_probs_dropout_prob": 0.0,
+            "bos_token_id": 0,
+            "classifier_dropout": null,
+            "dtype": "float32",
+            "eos_token_id": 2,
+            "hidden_act": "gelu",
+            "hidden_dropout_prob": 0.0,
+            "hidden_size": 32,
+            "initializer_range": 0.02,
+            "intermediate_size": 64,
+            "is_decoder": false,
+            "layer_norm_eps": 1e-05,
+            "max_position_embeddings": 66,
+            "model_type": "xlm-roberta",
+            "num_attention_heads": 4,
+            "num_hidden_layers": 2,
+            "pad_token_id": 1,
+            "tie_word_embeddings": true,
+            "transformers_version": "5.20.2",
+            "type_vocab_size": 1,
+            "use_cache": true,
+            "vocab_size": 120
+        })
+    }
+
+    /// The `config.json` of BAAI/bge-m3.
+    fn bge_m3_config() -> serde_json::Value {
+        serde_json::json!({
+            "architectures": ["XLMRobertaModel"],
+            "attention_probs_dropout_prob": 0.1,
+            "bos_token_id": 0,
+            "classifier_dropout": null,
+            "eos_token_id": 2,
+            "hidden_act": "gelu",
+            "hidden_dropout_prob": 0.1,
+            "hidden_size": 1024,
+            "initializer_range": 0.02,
+            "intermediate_size": 4096,
+            "layer_norm_eps": 1e-05,
+            "max_position_embeddings": 8194,
+            "model_type": "xlm-roberta",
+            "num_attention_heads": 16,
+            "num_hidden_layers": 24,
+            "output_past": true,
+            "pad_token_id": 1,
+            "position_embedding_type": "absolute",
+            "torch_dtype": "float32",
+            "transformers_version": "4.33.0",
+            "type_vocab_size": 1,
+            "use_cache": true,
+            "vocab_size": 250002
+        })
+    }
+
+    /// The `config.json` of bert-base-uncased.
+    fn bert_base_config() -> serde_json::Value {
+        serde_json::json!({
+            "architectures": ["BertForMaskedLM"],
+            "attention_probs_dropout_prob": 0.1,
+            "classifier_dropout": null,
+            "gradient_checkpointing": false,
+            "hidden_act": "gelu",
+            "hidden_dropout_prob": 0.1,
+            "hidden_size": 768,
+            "initializer_range": 0.02,
+            "intermediate_size": 3072,
+            "layer_norm_eps": 1e-12,
+            "max_position_embeddings": 512,
+            "model_type": "bert",
+            "num_attention_heads": 12,
+            "num_hidden_layers": 12,
+            "pad_token_id": 0,
+            "position_embedding_type": "absolute",
+            "transformers_version": "4.6.0.dev0",
+            "type_vocab_size": 2,
+            "use_cache": true,
+            "vocab_size": 30522
+        })
+    }
+
+    fn encoder_refusal(changes: serde_json::Value) -> String {
+        family_spec(&config(with(xlmr_tiny_config(), changes)))
+            .expect_err("refused")
+            .0
+    }
+
+    #[test]
+    fn bert_roberta_and_xlm_roberta_are_one_encoder_family() {
+        for (json, model_type) in [
+            (bert_base_config(), "bert"),
+            (xlmr_tiny_config(), "xlm-roberta"),
+            (bge_m3_config(), "xlm-roberta"),
+            (
+                with(
+                    xlmr_tiny_config(),
+                    serde_json::json!({"model_type": "roberta"}),
+                ),
+                "roberta",
+            ),
+        ] {
+            let config = config(json);
+            assert_eq!(config.model_type.as_deref(), Some(model_type));
+            let spec = family_spec(&config).expect(model_type);
+            assert_eq!(spec.architecture, Architecture::Bert, "{model_type}");
+            assert_eq!(spec.names, BERT_NAMES, "{model_type}");
+            assert_eq!(spec.act, Act::GeluErf, "{model_type}");
+            assert_eq!(spec.norm, NormKind::Layer, "{model_type}");
+            assert_eq!(spec.positions, Positions::Learned, "{model_type}");
+            assert!(!spec.gated_mlp, "{model_type}");
+            assert_eq!(spec.rope, None, "{model_type}");
+            assert!(!spec.has_window(), "{model_type}");
+            assert!(spec.is_encoder(), "{model_type}");
+            assert_eq!(spec.layer(0), Ok(LayerKind::Attention), "{model_type}");
+            assert_eq!(
+                spec.position_limit(&config),
+                config.max_position_embeddings,
+                "{model_type}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_encoder_names_are_those_of_the_hugging_face_tensors() {
+        let names = Architecture::Bert.names();
+        assert_eq!(names.layers, "encoder.layer");
+        assert_eq!(names.operator_norm, "attention.output.LayerNorm");
+        assert_eq!(names.ffn_norm, "output.LayerNorm");
+        assert_eq!(names.attn, "attention");
+        assert_eq!(
+            names.attn_proj,
+            ["self.query", "self.key", "self.value", "output.dense"]
+        );
+        assert_eq!(names.mlp, "");
+        assert_eq!(names.mlp_proj, ["", "intermediate.dense", "output.dense"]);
+        assert!(names.final_norms.is_empty());
+    }
+
+    #[test]
+    fn the_encoder_keeps_the_default_gelu_and_takes_the_other_activations() {
+        let mut json = xlmr_tiny_config();
+        json.as_object_mut().expect("object").remove("hidden_act");
+        assert_eq!(spec_of(json).act, Act::GeluErf);
+        let spec = spec_of(with(
+            xlmr_tiny_config(),
+            serde_json::json!({"hidden_act": "gelu_new"}),
+        ));
+        assert_eq!(spec.act, Act::GeluTanh);
+        let e = encoder_refusal(serde_json::json!({"hidden_act": "mish"}));
+        assert!(e.contains("hidden_act") && e.contains("mish"), "{e}");
+    }
+
+    #[test]
+    fn each_refused_encoder_key_gives_a_build_error_that_names_it() {
+        for (changes, key) in [
+            (
+                serde_json::json!({"position_embedding_type": "relative_key"}),
+                "position_embedding_type",
+            ),
+            (
+                serde_json::json!({"position_embedding_type": "relative_key_query"}),
+                "position_embedding_type",
+            ),
+            (serde_json::json!({"is_decoder": true}), "is_decoder"),
+            (
+                serde_json::json!({"add_cross_attention": true}),
+                "add_cross_attention",
+            ),
+            (serde_json::json!({"type_vocab_size": 0}), "type_vocab_size"),
+            (
+                serde_json::json!({"type_vocab_size": null}),
+                "type_vocab_size",
+            ),
+            (serde_json::json!({"pad_token_id": null}), "pad_token_id"),
+            (
+                serde_json::json!({"rope_scaling": {"rope_type": "llama3", "factor": 8.0,
+                    "low_freq_factor": 1.0, "high_freq_factor": 4.0,
+                    "original_max_position_embeddings": 8192}}),
+                "rope_scaling",
+            ),
+            (
+                serde_json::json!({"use_sliding_window": true}),
+                "use_sliding_window",
+            ),
+            // 32 / 3 does not divide, 32 / 32 is a head size of 1 (odd), and
+            // a head size of 130 is past the kernel's 128.
+            (
+                serde_json::json!({"num_attention_heads": 3}),
+                "num_attention_heads",
+            ),
+            (
+                serde_json::json!({"num_attention_heads": 32}),
+                "num_attention_heads",
+            ),
+            (
+                serde_json::json!({"hidden_size": 260, "num_attention_heads": 2}),
+                "num_attention_heads",
+            ),
+        ] {
+            let e = encoder_refusal(changes.clone());
+            assert!(e.contains(key), "{changes}: {e}");
+        }
+        // An absolute position type, a head size of 128 and a missing
+        // is_decoder are fine.
+        assert!(family_spec(&config(with(
+            xlmr_tiny_config(),
+            serde_json::json!({"position_embedding_type": "absolute"})
+        )))
+        .is_ok());
+        assert!(family_spec(&config(with(
+            xlmr_tiny_config(),
+            serde_json::json!({"hidden_size": 256, "num_attention_heads": 2})
+        )))
+        .is_ok());
+    }
+
+    #[test]
+    fn a_decoder_command_refuses_an_encoder_and_takes_every_other_family() {
+        let encoder_config = config(xlmr_tiny_config());
+        let encoder = family_spec(&encoder_config).expect("spec");
+        assert_eq!(
+            encoder.refuse_encoder(&encoder_config),
+            Err(BuildError(
+                "model_type xlm-roberta is an encoder: use ferrotensor embed".into()
+            ))
+        );
+        for json in [
+            llama_config(),
+            qwen2_5_config(),
+            qwen3_config(),
+            mistral_config(),
+            lfm2_config(),
+            gpt2_config(),
+        ] {
+            let config = config(json);
+            let spec = family_spec(&config).expect("spec");
+            assert!(!spec.is_encoder());
+            assert_eq!(spec.refuse_encoder(&config), Ok(()));
+        }
+    }
+
+    #[test]
+    fn the_encoder_arm_does_not_change_the_other_families() {
+        // An encoder's keys on a Llama or GPT-2 config are ignored, and
+        // `gpt2` with BERT-style keys stays GPT-2.
+        let llama = spec_of(with(
+            llama_config(),
+            serde_json::json!({"is_decoder": true, "type_vocab_size": 0}),
+        ));
+        assert_eq!(llama.architecture, Architecture::Llama);
+        let gpt2 = spec_of(with(gpt2_config(), serde_json::json!({"pad_token_id": 1})));
+        assert_eq!(gpt2.architecture, Architecture::Gpt2);
     }
 }

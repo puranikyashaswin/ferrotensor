@@ -164,7 +164,10 @@ pub fn build_pairs(
     config: &Lfm2Config,
 ) -> Result<Vec<PreferencePair>> {
     family_spec(config)
-        .and_then(|spec| spec.check_positions(config, args.seq_len, "--seq-len"))
+        .and_then(|spec| {
+            spec.refuse_encoder(config)?;
+            spec.check_positions(config, args.seq_len, "--seq-len")
+        })
         .map_err(|e| unmet(e.to_string()))?;
     let pairs = build_preference_pairs(records, tokenizer, !args.no_chat_template, args.seq_len)
         .map_err(|e| unmet(format!("{}: {e}", args.data.display())))?;

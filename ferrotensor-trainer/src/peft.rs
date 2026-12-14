@@ -730,6 +730,8 @@ mod tests {
 
         let e = err(&checkpoint(false), Architecture::Lfm2);
         assert!(e.contains("Llama-style"), "{e}");
+        let e = err(&checkpoint(false), Architecture::Bert);
+        assert!(e.contains("Llama-style"), "{e}");
 
         let mut conv = checkpoint(false);
         conv.tensors.insert(

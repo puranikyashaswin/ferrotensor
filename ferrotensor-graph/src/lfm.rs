@@ -336,7 +336,9 @@ fn block_names(arch: Architecture) -> [&'static str; 3] {
 pub(crate) fn attn_names(arch: Architecture) -> [&'static str; 4] {
     match arch {
         Architecture::Gpt2 => ["q_proj", "k_proj", "v_proj", "c_proj"],
-        Architecture::Llama | Architecture::Lfm2 => ["q_proj", "k_proj", "v_proj", "o_proj"],
+        Architecture::Llama | Architecture::Lfm2 | Architecture::Bert => {
+            ["q_proj", "k_proj", "v_proj", "o_proj"]
+        }
     }
 }
 
@@ -346,7 +348,9 @@ pub(crate) fn attn_names(arch: Architecture) -> [&'static str; 4] {
 pub(crate) fn mlp_names(arch: Architecture) -> [&'static str; 3] {
     match arch {
         Architecture::Gpt2 => arch.names().mlp_proj,
-        Architecture::Llama | Architecture::Lfm2 => ["gate_proj", "up_proj", "down_proj"],
+        Architecture::Llama | Architecture::Lfm2 | Architecture::Bert => {
+            ["gate_proj", "up_proj", "down_proj"]
+        }
     }
 }
 

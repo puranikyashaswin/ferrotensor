@@ -313,11 +313,12 @@ pub fn seed_for(module: &str) -> u64 {
 /// Refuses a model whose layout PiSSA does not handle.
 ///
 /// # Errors
-/// When `config` is not a supported family, or is GPT-2: it stores a
-/// projection as `[in, out]` and splits `c_attn` into three modules, so the
-/// rows of a checkpoint weight are not the outputs of the module.
+/// When `config` is not a supported family, is an encoder, or is GPT-2 (which
+/// stores a projection as `[in, out]` and splits `c_attn` into three modules,
+/// so the rows of a checkpoint weight are not the outputs of the module).
 pub fn check_family(config: &Lfm2Config) -> Result<(), String> {
     let spec = family_spec(config).map_err(|e| e.to_string())?;
+    spec.refuse_encoder(config).map_err(|e| e.to_string())?;
     if spec.architecture == Architecture::Gpt2 {
         return Err(
             "--lora-init pissa does not support GPT-2 checkpoints: they store a projection as \
@@ -1177,5 +1178,27 @@ mod tests {
         }));
         let e = check_family(&gpt2).expect_err("gpt2");
         assert!(e.contains("GPT-2"), "{e}");
+    }
+
+    #[test]
+    fn an_encoder_is_refused() {
+        let encoder = config(serde_json::json!({
+            "hidden_act": "gelu",
+            "hidden_size": 32,
+            "intermediate_size": 64,
+            "layer_norm_eps": 1e-05,
+            "max_position_embeddings": 66,
+            "model_type": "xlm-roberta",
+            "num_attention_heads": 4,
+            "num_hidden_layers": 2,
+            "pad_token_id": 1,
+            "type_vocab_size": 1,
+            "vocab_size": 120
+        }));
+        let e = check_family(&encoder).expect_err("encoder");
+        assert_eq!(
+            e,
+            "model_type xlm-roberta is an encoder: use ferrotensor embed"
+        );
     }
 }

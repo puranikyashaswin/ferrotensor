@@ -1105,6 +1105,9 @@ impl<'a> Lfm2ModelBuilder<'a> {
             ));
         }
         let spec = family_spec(&self.config)?;
+        // An encoder has no final norm and no language-model head, which
+        // this builder requires.
+        spec.refuse_encoder(&self.config)?;
         let arch = spec.architecture;
         let n_layers = self.config.num_hidden_layers;
         log::info!("building {arch:?} model with {n_layers} layers");

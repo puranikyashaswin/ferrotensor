@@ -1001,7 +1001,9 @@ async fn load_base(args: &ModelArgs, timing: KernelTiming) -> Result<Loaded> {
 async fn load_base_with(args: &ModelArgs, timing: KernelTiming, quiet: bool) -> Result<Loaded> {
     let source = open_model(&args.model)?;
     let config = source.config()?;
-    family_spec(&config).map_err(|e| unmet(format!("{}: {e}", source.config_label().display())))?;
+    family_spec(&config)
+        .and_then(|spec| spec.refuse_encoder(&config))
+        .map_err(|e| unmet(format!("{}: {e}", source.config_label().display())))?;
     let tokenizer = source.tokenizer()?;
     // The adapter in the tail of a pack, read before the pack moves into the
     // weights.
@@ -1411,7 +1413,9 @@ fn export_adapter(args: ExportAdapterArgs) -> Result<()> {
     let config = source.config()?;
     // The refusal is the builder's, so the exit code is 2 as for every other
     // command; `export_peft_adapter` repeats it for library callers.
-    family_spec(&config).map_err(|e| unmet(format!("{}: {e}", source.config_label().display())))?;
+    family_spec(&config)
+        .and_then(|spec| spec.refuse_encoder(&config))
+        .map_err(|e| unmet(format!("{}: {e}", source.config_label().display())))?;
     let ckpt = load_lora_checkpoint(&args.lora)?;
     if let Some(modules) = ckpt
         .metadata
@@ -1475,7 +1479,10 @@ fn load_dataset(
     }
     // A model with learned positions (GPT-2) cannot run past its table.
     family_spec(config)
-        .and_then(|spec| spec.check_positions(config, args.seq_len, "--seq-len"))
+        .and_then(|spec| {
+            spec.refuse_encoder(config)?;
+            spec.check_positions(config, args.seq_len, "--seq-len")
+        })
         .map_err(|e| unmet(e.to_string()))?;
     let ext = path
         .extension()
