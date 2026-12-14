@@ -3782,7 +3782,7 @@ fn generate_refuses_an_encoder_checkpoint() {
     );
 }
 
-/// The five texts of the small encoder fixture with what Python gave for them:
+/// The texts of one cases file of the small encoder fixture with what Python gave for them:
 /// token counts, the number of texts that were cut, and the normalised vectors.
 struct EmbedCases {
     texts: Vec<String>,
@@ -3792,8 +3792,13 @@ struct EmbedCases {
 }
 
 fn embed_cases(fixture: &Path) -> EmbedCases {
+    embed_cases_from(fixture, "tokenizer_cases.json", "text_cls_normalized")
+}
+
+/// The cases of one file of the fixture and the tensor that holds their vectors.
+fn embed_cases_from(fixture: &Path, cases_file: &str, tensor: &str) -> EmbedCases {
     let cases: serde_json::Value = serde_json::from_str(
-        &std::fs::read_to_string(fixture.join("tokenizer_cases.json")).expect("tokenizer_cases"),
+        &std::fs::read_to_string(fixture.join(cases_file)).expect("cases file"),
     )
     .expect("cases json");
     let texts: Vec<String> = serde_json::from_value(cases["texts"].clone()).expect("texts");
@@ -3801,7 +3806,7 @@ fn embed_cases(fixture: &Path) -> EmbedCases {
     let truncated: Vec<bool> = serde_json::from_value(cases["truncated"].clone()).expect("cut");
     let bytes = std::fs::read(fixture.join("reference.safetensors")).expect("reference");
     let file = safetensors::SafeTensors::deserialize(&bytes).expect("safetensors");
-    let view = file.tensor("text_cls_normalized").expect("text vectors");
+    let view = file.tensor(tensor).expect("text vectors");
     let width = view.shape()[1];
     let values: Vec<f32> = view
         .data()
@@ -3901,6 +3906,50 @@ fn embed_matches_the_python_vectors_in_any_batch() {
         assert!(drift <= 1e-6, "batch size {batch_size}: {drift}");
         assert_eq!(again["tokens"], default["tokens"]);
     }
+}
+
+/// Texts of only whitespace and texts with whitespace at their ends, mixed
+/// with plain texts, give the token counts and vectors that
+/// `transformers.AutoTokenizer` and the model gave in Python. A text of only
+/// whitespace is two tokens, the start and the end token, and the model runs
+/// on that row.
+#[test]
+#[ignore = "needs a GPU and the small encoder fixture"]
+fn embed_matches_python_on_whitespace_texts() {
+    let Some(fixture) = std::env::var_os("FERROTENSOR_XLMR_FIXTURE") else {
+        eprintln!("skipped: FERROTENSOR_XLMR_FIXTURE is not set");
+        return;
+    };
+    let fixture = Path::new(&fixture);
+    let cases = embed_cases_from(
+        fixture,
+        "whitespace_cases.json",
+        "whitespace_cls_normalized",
+    );
+    assert_eq!(cases.texts.len(), 7);
+    // The cases hold what they were made to hold: " ", a tab and an ideographic
+    // space are two tokens, and the plain texts are not.
+    assert_eq!(cases.texts[1], " ");
+    assert_eq!(cases.tokens[1], 2);
+    assert_eq!(cases.tokens[4], 2);
+    assert_eq!(cases.tokens[5], 2);
+    assert!(cases.tokens[0] > 2 && cases.tokens[6] > 2);
+    // One text per line, as written: `embed` keeps a line whole, spaces included.
+    let input = format!("{}\n", cases.texts.join("\n"));
+    let default = embed_json(fixture, &[], &input);
+    assert_eq!(default["texts"], cases.texts.len());
+    assert_eq!(default["truncated"], cases.cut);
+    let tokens: Vec<usize> = serde_json::from_value(default["tokens"].clone()).expect("tokens");
+    assert_eq!(tokens, cases.tokens);
+    let vectors = json_vectors(&default);
+    let against_python = max_abs_difference(&vectors, &cases.vectors);
+    eprintln!("embed whitespace texts against Python: max abs error {against_python:e}");
+    assert!(against_python <= 1e-5, "{against_python}");
+    // The same rows in another batching give the same vectors.
+    let again = embed_json(fixture, &["--batch-size", "2"], &input);
+    let drift = max_abs_difference(&json_vectors(&again), &vectors);
+    assert!(drift <= 1e-6, "batch size 2: {drift}");
+    assert_eq!(again["tokens"], default["tokens"]);
 }
 
 /// A `.jsonl` file as `--input` and `--no-normalize`: the raw first-token

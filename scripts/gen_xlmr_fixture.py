@@ -26,6 +26,14 @@ Five fixed texts are encoded with truncation at `TEXT_MAX_LENGTH` and no
 padding, and the model runs on those ids as one padded batch. This part comes
 after every random draw, so the tensors above keep their bytes.
 
+Seven more texts hold whitespace: two that are only whitespace, and others
+with spaces, a tab or an ideographic space at the ends or in runs. Their ids
+and vectors come from `transformers.AutoTokenizer` on the saved folder, which
+loads the XLM-RoBERTa class and splits on whitespace before Metaspace, so a
+space at either end gives no piece. The `tokenizers` library alone, with the
+Metaspace of `tokenizer.json`, gives an extra `\u2581` there; the script asserts
+that the two routes differ, so that the cases prove something.
+
 Usage (torch, transformers and safetensors installed):
 
     python scripts/gen_xlmr_fixture.py OUT_DIR
@@ -38,11 +46,15 @@ Output:
                                    `hidden_state_1`, `hidden_state_2` (f32
                                    [4, 12, 32]), `cls`, `cls_normalized` (f32
                                    [4, 32]), `single_input_ids` (int64 [1, 12])
-                                   `single_cls_normalized` (f32 [1, 32]) and
-                                   `text_cls_normalized` (f32 [5, 32])
+                                   `single_cls_normalized` (f32 [1, 32]),
+                                   `text_cls_normalized` (f32 [5, 32]) and
+                                   `whitespace_cls_normalized` (f32 [7, 32])
     OUT_DIR/tokenizer.json         the Unigram tokenizer
     OUT_DIR/tokenizer_cases.json   `max_length`, `texts`, `ids` and `truncated`
                                    of the five texts, from `tokenizers`
+    OUT_DIR/whitespace_cases.json  `max_length`, `texts`, `ids` and `truncated`
+                                   of the seven whitespace texts, from
+                                   `transformers.AutoTokenizer`
 """
 
 import json
@@ -52,7 +64,7 @@ from pathlib import Path
 import torch
 from safetensors.torch import save_file
 from tokenizers import Regex, Tokenizer, models, normalizers, pre_tokenizers, processors
-from transformers import XLMRobertaConfig, XLMRobertaModel
+from transformers import AutoTokenizer, XLMRobertaConfig, XLMRobertaModel
 
 SEED = 0
 VOCAB = 120
@@ -77,6 +89,18 @@ TEXTS = [
     "the cat \u2603 sat",
     "a",
     "the dog runs fast and the cat sat on the mat in the day",
+]
+# Texts with whitespace. Two are only whitespace (a space, a tab) and a third is
+# one ideographic space, which NFKC turns into a space; "hello " and "  the   cat
+# sat " have spaces at the ends and in runs; the rest are plain.
+WHITESPACE_TEXTS = [
+    "hello world",
+    " ",
+    "hello ",
+    "  the   cat  sat ",
+    "\t",
+    "\u3000",
+    "the cat",
 ]
 
 
@@ -216,6 +240,46 @@ def text_cases(tokenizer: Tokenizer, model: XLMRobertaModel) -> tuple[dict, torc
     return cases, vectors
 
 
+def whitespace_cases(out: Path, tokenizer: Tokenizer, model: XLMRobertaModel) -> tuple[dict, torch.Tensor]:
+    """Ids and normalised vectors of WHITESPACE_TEXTS, from the XLM-RoBERTa tokenizer class.
+
+    `out` must hold config.json and tokenizer.json already.
+    """
+    hf = AutoTokenizer.from_pretrained(out)
+    assert type(hf).__name__ == "XLMRobertaTokenizer", type(hf)
+    encoded = hf(WHITESPACE_TEXTS, truncation=True, max_length=TEXT_MAX_LENGTH, padding=False)
+    ids = [list(row) for row in encoded["input_ids"]]
+    truncated = [False] * len(ids)
+    assert all(len(hf(t, add_special_tokens=False)["input_ids"]) + 2 <= TEXT_MAX_LENGTH for t in WHITESPACE_TEXTS)
+    # The two whitespace-only texts and the lone ideographic space give a bare
+    # start and end token, and the text with no whitespace at its ends is as it is.
+    assert ids[1] == ids[4] == ids[5] == [BOS, EOS], ids
+    assert ids[2] == [BOS, tokenizer.token_to_id("\u2581hello"), EOS], ids
+    assert all(row[0] == BOS and row[-1] == EOS for row in ids)
+    # The library alone, with the Metaspace of the file, keeps the space at the
+    # end as a piece of its own; the cases are only worth having if the routes differ.
+    tokenizer.no_padding()
+    tokenizer.no_truncation()
+    raw = [e.ids for e in tokenizer.encode_batch(WHITESPACE_TEXTS, add_special_tokens=True)]
+    assert raw[2] != ids[2] and raw[1] != ids[1], "the tokenizers library gives the same ids"
+
+    width = max(len(row) for row in ids)
+    input_ids = torch.tensor([row + [PAD] * (width - len(row)) for row in ids], dtype=torch.int64)
+    mask = torch.tensor([[1] * len(row) + [0] * (width - len(row)) for row in ids], dtype=torch.int64)
+    with torch.no_grad():
+        vectors = torch.nn.functional.normalize(
+            model(input_ids=input_ids, attention_mask=mask).last_hidden_state[:, 0], p=2, dim=-1
+        )
+        for i, row in enumerate(ids):
+            one = torch.tensor([row], dtype=torch.int64)
+            alone = model(input_ids=one, attention_mask=torch.ones_like(one)).last_hidden_state[:, 0]
+            alone = torch.nn.functional.normalize(alone, p=2, dim=-1)
+            drift = (alone[0] - vectors[i]).abs().max().item()
+            assert drift < 1e-6, f"whitespace text {i}: padding changed the vector by {drift}"
+    cases = {"max_length": TEXT_MAX_LENGTH, "texts": WHITESPACE_TEXTS, "ids": ids, "truncated": truncated}
+    return cases, vectors
+
+
 def main() -> None:
     if len(sys.argv) != 2:
         sys.exit("usage: gen_xlmr_fixture.py OUT_DIR")
@@ -264,6 +328,9 @@ def main() -> None:
     tokenizer.no_truncation()
     tokenizer.save(str(out / "tokenizer.json"))
     (out / "tokenizer_cases.json").write_text(json.dumps(cases, indent=2, ensure_ascii=True) + "\n")
+    # Needs config.json and tokenizer.json in `out`, so it follows both saves.
+    space_cases, space_vectors = whitespace_cases(out, tokenizer, model)
+    (out / "whitespace_cases.json").write_text(json.dumps(space_cases, indent=2, ensure_ascii=True) + "\n")
     reference = {
         "input_ids": input_ids,
         "attention_mask": attention_mask,
@@ -276,6 +343,7 @@ def main() -> None:
         "single_input_ids": single_ids,
         "single_cls_normalized": single_cls_normalized,
         "text_cls_normalized": text_vectors,
+        "whitespace_cls_normalized": space_vectors,
     }
     save_file({k: v.detach().contiguous() for k, v in reference.items()}, out / "reference.safetensors")
     print(f"wrote {out}: padding drift on row 0 {drift:.2e}, hidden |max| {hidden[2].abs().max().item():.3f}")
