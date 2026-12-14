@@ -2226,10 +2226,8 @@ mod tests {
     /// The `config.json` of the small XLM-RoBERTa test model, with the given
     /// `model_type`, in a new directory.
     fn encoder_dir(tag: &str, model_type: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!(
-            "ferrotensor-plan-{tag}-{}",
-            std::process::id()
-        ));
+        let dir =
+            std::env::temp_dir().join(format!("ferrotensor-plan-{tag}-{}", std::process::id()));
         std::fs::create_dir_all(&dir).expect("create the directory");
         let config = serde_json::json!({
             "architectures": ["XLMRobertaModel"],
