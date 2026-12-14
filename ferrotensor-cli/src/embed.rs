@@ -192,7 +192,13 @@ fn resolve_max_length(dir: &Path, given: Option<usize>, model_max: usize) -> Res
     Ok(value)
 }
 
-/// `max_seq_length` of the `sentence_bert_config.json` in `dir`, when there is one.
+/// `max_seq_length` of the `sentence_bert_config.json` in `dir`, when the file
+/// has the key.
+///
+/// # Errors
+///
+/// If the file is not JSON, or the key holds anything but a whole number
+/// that is 0 or more (`-1`, `1.5` and `"512"` are refused, not ignored).
 fn sentence_bert_max_length(dir: &Path) -> Result<Option<usize>> {
     let path = dir.join("sentence_bert_config.json");
     if !path.is_file() {
@@ -201,10 +207,19 @@ fn sentence_bert_max_length(dir: &Path) -> Result<Option<usize>> {
     let text = std::fs::read_to_string(&path)?;
     let json: serde_json::Value = serde_json::from_str(&text)
         .map_err(|e| unmet(format!("{} is not valid JSON: {e}", path.display())))?;
-    Ok(json
-        .get("max_seq_length")
-        .and_then(serde_json::Value::as_u64)
-        .and_then(|n| usize::try_from(n).ok()))
+    let Some(value) = json.get("max_seq_length") else {
+        return Ok(None);
+    };
+    value
+        .as_u64()
+        .and_then(|n| usize::try_from(n).ok())
+        .map(Some)
+        .ok_or_else(|| {
+            unmet(format!(
+                "{}: max_seq_length is {value}, not a whole number of tokens",
+                path.display()
+            ))
+        })
 }
 
 /// How the lines of the input are read.
@@ -581,6 +596,38 @@ mod tests {
             error.is_some_and(|e| e.contains("max_seq_length of sentence_bert_config.json is 16")),
             "the file value is named"
         );
+        std::fs::remove_dir_all(&dir)?;
+        Ok(())
+    }
+
+    #[test]
+    fn a_malformed_max_seq_length_is_refused_with_the_file_and_the_key_named() -> Result<()> {
+        let dir =
+            std::env::temp_dir().join(format!("ferrotensor-embed-bad-{}", std::process::id()));
+        std::fs::create_dir_all(&dir)?;
+        let file = dir.join("sentence_bert_config.json");
+        for (text, shown) in [
+            ("{\"max_seq_length\": -1}", "-1"),
+            ("{\"max_seq_length\": 1.5}", "1.5"),
+            ("{\"max_seq_length\": \"512\"}", "\"512\""),
+        ] {
+            std::fs::write(&file, text)?;
+            let error = resolve_max_length(&dir, None, 64)
+                .err()
+                .ok_or("a bad max_seq_length was accepted")?;
+            assert!(error.downcast_ref::<crate::Unmet>().is_some(), "{text}");
+            let message = error.to_string();
+            assert!(
+                message.contains("sentence_bert_config.json")
+                    && message.contains(&format!("max_seq_length is {shown}")),
+                "{text}: {message}"
+            );
+        }
+        // A whole number is taken, and a file without the key is not an error.
+        std::fs::write(&file, "{\"max_seq_length\": 512}")?;
+        assert_eq!(sentence_bert_max_length(&dir)?, Some(512));
+        std::fs::write(&file, "{\"do_lower_case\": true}")?;
+        assert_eq!(sentence_bert_max_length(&dir)?, None);
         std::fs::remove_dir_all(&dir)?;
         Ok(())
     }
