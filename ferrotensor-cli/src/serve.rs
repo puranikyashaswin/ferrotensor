@@ -7,6 +7,7 @@
 //! `/health` and `/v1/models` are answered by the connection threads, so
 //! they respond while the model generates.
 
+use crate::embed::engine::EncoderArgs;
 use crate::http::{self, Deadline, HttpError, Request, LIMITS};
 use crate::qwen4_run;
 use crate::{
@@ -55,6 +56,7 @@ const MIN_CACHE_POSITIONS: usize = 512;
 /// The most stop strings one request may carry, as in the OpenAI API.
 const MAX_STOPS: usize = 4;
 
+mod embeddings;
 mod qwen4;
 
 /// Options for `ferrotensor serve`.
@@ -89,6 +91,10 @@ pub struct ServeArgs {
     sampling: SamplingArgs,
     #[command(flatten)]
     qwen4: qwen4_run::Qwen4RunArgs,
+    /// Encoder models only (`serve` answers `/v1/embeddings` for them): the
+    /// batch size and the length of a text.
+    #[command(flatten)]
+    encoder: EncoderArgs,
     /// Qwen4 models only: a folder for saved prompt states. The first time
     /// a request has a system message (its system prompt and tool list), the
     /// server saves the model state after it; a later request with the same
@@ -176,6 +182,16 @@ pub async fn run(args: ServeArgs) -> Result<()> {
     if let Some(input) = qwen4_run::detect(&args.model.model) {
         return qwen4::run(args, input, listener).await;
     }
+    // The config alone tells the kind: no weights are read and no GPU is used.
+    let config = crate::model_id::open_model(&args.model.model)?.config()?;
+    if ferrotensor_graph::family::is_encoder_type(&config) {
+        return embeddings::run(args, listener).await;
+    }
+    if args.encoder.batch_size.is_some() || args.encoder.max_length.is_some() {
+        return Err(unmet(
+            "--batch-size and --max-length are for encoder models only",
+        ));
+    }
     if args.qwen4.read_ahead != crate::ReadAheadArg::Off {
         return Err(unmet("--read-ahead is for qwen4_moe models only"));
     }
@@ -262,6 +278,38 @@ fn spawn_acceptor(
             .map_err(|e| format!("cannot start the listener thread: {e}"))?
     };
     Ok((shared, acceptor))
+}
+
+/// Starts the accept thread of an embeddings server; the jobs of the
+/// `/v1/embeddings` requests come out of the returned queue.
+fn start_embed_listener(
+    listener: TcpListener,
+    name: String,
+    dimensions: usize,
+) -> Result<(Arc<Shared>, Receiver<embeddings::EmbedJob>, JoinHandle<()>)> {
+    let addr = listener.local_addr()?;
+    let (sender, jobs) = sync_channel(QUEUE_DEPTH);
+    let shared = Shared {
+        name,
+        created: unix_now(),
+        queue: Queue::Embed { sender, dimensions },
+        limits: embeddings::EMBED_LIMITS,
+        active: AtomicUsize::new(0),
+        guard: Guard::new(addr),
+    };
+    // The accept loop takes the chat defaults; an embeddings server never
+    // reads them, so these are placeholders.
+    let unused = Defaults {
+        max_tokens: 1,
+        max_tokens_cap: 1,
+        temperature: 0.0,
+        top_k: 0,
+        top_p: 1.0,
+        seed: None,
+        template: Template::ChatMl,
+    };
+    let (shared, acceptor) = spawn_acceptor(listener, shared, unused)?;
+    Ok((shared, jobs, acceptor))
 }
 
 /// The name `/v1/models` lists: the directory name of a local model, or the
@@ -943,6 +991,11 @@ struct Job {
 /// Where the connection threads put the requests that wait for the model.
 enum Queue {
     Chat(SyncSender<Job>),
+    Embed {
+        sender: SyncSender<embeddings::EmbedJob>,
+        /// The length of the vectors the model gives.
+        dimensions: usize,
+    },
 }
 
 /// What the connection threads share.
@@ -1069,9 +1122,32 @@ fn route(
                 &ApiError::new(415, "the Content-Type must be application/json"),
             )
         }
-        ("POST", "/v1/chat/completions") => chat(&request.body, stream, shared, defaults),
+        ("POST", "/v1/chat/completions") => match &shared.queue {
+            Queue::Chat(sender) => chat(&request.body, stream, sender, defaults),
+            Queue::Embed { .. } => wrong_kind(
+                &mut stream,
+                "this server runs an encoder: use POST /v1/embeddings",
+            ),
+        },
+        ("POST", "/v1/embeddings") if !is_json(request.content_type.as_deref()) => {
+            send_api_error(
+                &mut stream,
+                &ApiError::new(415, "the Content-Type must be application/json"),
+            )
+        }
+        ("POST", "/v1/embeddings") => match &shared.queue {
+            Queue::Embed { sender, dimensions } => {
+                embeddings::enqueue(&request.body, stream, sender, *dimensions)
+            }
+            Queue::Chat(_) => wrong_kind(
+                &mut stream,
+                "this server runs a decoder: /v1/embeddings needs an encoder model (bert, roberta, xlm-roberta); start ferrotensor serve with one",
+            ),
+        },
         (_, "/health" | "/v1/models") => method_not_allowed(&mut stream, &request, "GET"),
-        (_, "/v1/chat/completions") => method_not_allowed(&mut stream, &request, "POST"),
+        (_, "/v1/chat/completions" | "/v1/embeddings") => {
+            method_not_allowed(&mut stream, &request, "POST")
+        }
         _ => send_api_error(
             &mut stream,
             &ApiError::new(
@@ -1080,6 +1156,14 @@ fn route(
             ),
         ),
     }
+}
+
+/// Answers a request for the other kind of model than the server runs.
+fn wrong_kind(stream: &mut TcpStream, message: &str) -> io::Result<()> {
+    send_api_error(
+        stream,
+        &ApiError::invalid(message).with_code("wrong_model_kind"),
+    )
 }
 
 fn method_not_allowed(stream: &mut TcpStream, request: &Request, allow: &str) -> io::Result<()> {
@@ -1097,14 +1181,13 @@ fn method_not_allowed(stream: &mut TcpStream, request: &Request, allow: &str) ->
 fn chat(
     body: &[u8],
     mut stream: TcpStream,
-    shared: &Shared,
+    sender: &SyncSender<Job>,
     defaults: &Defaults,
 ) -> io::Result<()> {
     let request = match ChatRequest::parse(body, defaults) {
         Ok(request) => request,
         Err(error) => return send_api_error(&mut stream, &error),
     };
-    let Queue::Chat(sender) = &shared.queue;
     match sender.try_send(Job { request, stream }) {
         Ok(()) => Ok(()),
         Err(TrySendError::Full(mut job)) => send_api_error(
@@ -2255,6 +2338,26 @@ mod tests {
         (addr, jobs)
     }
 
+    /// A server for an encoder with vectors of 32 numbers.
+    fn start_embed(depth: usize) -> (SocketAddr, Receiver<embeddings::EmbedJob>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (sender, jobs) = sync_channel(depth);
+        let shared = Arc::new(Shared {
+            name: "tiny-encoder".into(),
+            created: 5,
+            queue: Queue::Embed {
+                sender,
+                dimensions: 32,
+            },
+            limits: embeddings::EMBED_LIMITS,
+            active: AtomicUsize::new(0),
+            guard: Guard::new(addr),
+        });
+        thread::spawn(move || accept_loop(listener, shared, Arc::new(defaults())));
+        (addr, jobs)
+    }
+
     fn connect(addr: SocketAddr) -> TcpStream {
         let stream = TcpStream::connect(addr).unwrap();
         stream
@@ -2560,5 +2663,152 @@ mod tests {
 
         let with_text = completion_json_with_tools(&ids(), "checking", &calls, "tool_calls", 10, 4);
         assert_eq!(with_text["choices"][0]["message"]["content"], "checking");
+    }
+
+    // --- the embeddings routes, without a model -------------------------------
+
+    fn post_embeddings(body: &str) -> String {
+        format!(
+            "POST /v1/embeddings HTTP/1.1\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+            body.len()
+        )
+    }
+
+    const EMBED_BODY: &str = r#"{"input": ["hello", "world"], "encoding_format": "base64"}"#;
+
+    #[test]
+    fn the_wrong_kind_of_request_is_400_with_its_code_and_never_queues() {
+        let (addr, jobs) = start(4);
+        let (status, _, body) = exchange(addr, &post_embeddings(EMBED_BODY));
+        assert_eq!(status, 400);
+        let body: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(body["error"]["code"], "wrong_model_kind");
+        assert_eq!(body["error"]["type"], "invalid_request_error");
+        assert!(body["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("needs an encoder model"));
+        assert!(jobs.recv_timeout(Duration::from_millis(200)).is_err());
+
+        let (addr, jobs) = start_embed(4);
+        let (status, _, body) = exchange(addr, &post(HELLO));
+        assert_eq!(status, 400);
+        let body: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(body["error"]["code"], "wrong_model_kind");
+        assert!(body["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("POST /v1/embeddings"));
+        assert!(jobs.recv_timeout(Duration::from_millis(200)).is_err());
+    }
+
+    #[test]
+    fn a_bad_embeddings_body_is_400_and_does_not_reach_the_queue() {
+        let (addr, jobs) = start_embed(4);
+        let (status, _, body) = exchange(addr, &post_embeddings(r#"{"input": []}"#));
+        assert_eq!(status, 400);
+        let body: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(body["error"]["type"], "invalid_request_error");
+        assert!(body["error"]["code"].is_null());
+        assert!(body["error"]["message"].as_str().unwrap().contains("input"));
+        assert!(jobs.recv_timeout(Duration::from_millis(200)).is_err());
+    }
+
+    #[test]
+    fn a_valid_embeddings_request_reaches_the_queue_with_its_connection() {
+        let (addr, jobs) = start_embed(4);
+        let mut client = connect(addr);
+        client
+            .write_all(with_host(addr, &post_embeddings(EMBED_BODY)).as_bytes())
+            .unwrap();
+        let mut job = jobs.recv_timeout(Duration::from_secs(10)).unwrap();
+        assert_eq!(job.request.input, ["hello", "world"]);
+        assert_eq!(job.request.format, embeddings::EncodingFormat::Base64);
+        send_json(&mut job.stream, 200, &[], &json!({"ok": true})).unwrap();
+        job.stream.shutdown(Shutdown::Both).unwrap();
+        let mut bytes = Vec::new();
+        if let Err(e) = client.read_to_end(&mut bytes) {
+            assert!(!bytes.is_empty(), "no response before the error: {e}");
+        }
+        let reply = String::from_utf8(bytes).unwrap();
+        assert!(reply.starts_with("HTTP/1.1 200 OK"), "{reply}");
+        assert!(reply.ends_with(r#"{"ok":true}"#), "{reply}");
+    }
+
+    #[test]
+    fn a_full_embeddings_queue_is_503() {
+        let (addr, _jobs) = start_embed(0);
+        let (status, _, body) = exchange(addr, &post_embeddings(EMBED_BODY));
+        assert_eq!(status, 503);
+        let body: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(body["error"]["type"], "server_error");
+    }
+
+    #[test]
+    fn embeddings_take_post_with_a_json_content_type_only() {
+        let (addr, jobs) = start_embed(4);
+        let (status, head, body) = exchange(addr, "GET /v1/embeddings HTTP/1.1\r\n\r\n");
+        assert_eq!(status, 405);
+        assert!(head.contains("Allow: POST"), "{head}");
+        let body: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(body["error"]["type"], "invalid_request_error");
+
+        let raw = post_embeddings(EMBED_BODY).replace("application/json", "text/plain");
+        let (status, _, body) = exchange(addr, &raw);
+        assert_eq!(status, 415);
+        let body: Value = serde_json::from_str(&body).unwrap();
+        assert!(body["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("application/json"));
+        assert!(jobs.recv_timeout(Duration::from_millis(200)).is_err());
+    }
+
+    #[test]
+    fn the_embeddings_body_limit_is_16_mib_and_chat_keeps_1_mib() {
+        let text = "a".repeat(2 * 1024 * 1024);
+        let body = format!(r#"{{"input": "{text}"}}"#);
+        let (addr, jobs) = start_embed(4);
+        let mut client = connect(addr);
+        client
+            .write_all(with_host(addr, &post_embeddings(&body)).as_bytes())
+            .unwrap();
+        let job = jobs.recv_timeout(Duration::from_secs(10)).unwrap();
+        assert_eq!(job.request.input[0].len(), text.len());
+
+        // The same size on a chat server is 413.
+        let (addr, _jobs) = start(4);
+        let raw = format!(
+            "POST /v1/chat/completions HTTP/1.1\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n",
+            body.len()
+        );
+        let (status, _, _) = exchange(addr, &raw);
+        assert_eq!(status, 413);
+
+        // Over 16 MiB is 413 before the body is sent.
+        let (addr, _jobs) = start_embed(4);
+        let big = embeddings::EMBED_LIMITS.body + 1;
+        let raw = format!(
+            "POST /v1/embeddings HTTP/1.1\r\nContent-Type: application/json\r\nContent-Length: {big}\r\n\r\n"
+        );
+        let (status, _, body) = exchange(addr, &raw);
+        assert_eq!(status, 413);
+        let body: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(body["error"]["type"], "invalid_request_error");
+    }
+
+    #[test]
+    fn health_and_models_answer_on_an_embeddings_server() {
+        let (addr, _jobs) = start_embed(0);
+        let (status, _, body) = exchange(addr, "GET /health HTTP/1.1\r\n\r\n");
+        assert_eq!(status, 200);
+        assert_eq!(
+            serde_json::from_str::<Value>(&body).unwrap(),
+            json!({"status": "ok"})
+        );
+        let (status, _, body) = exchange(addr, "GET /v1/models HTTP/1.1\r\n\r\n");
+        assert_eq!(status, 200);
+        let body: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(body["data"][0]["id"], "tiny-encoder");
     }
 }

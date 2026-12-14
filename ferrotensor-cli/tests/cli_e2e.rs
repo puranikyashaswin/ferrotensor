@@ -2144,15 +2144,23 @@ impl Server {
     /// Starts `serve` on the tiny model with greedy sampling and an f32 KV
     /// cache, as the `chat` runs it is compared with.
     fn start(model: &Path, extra: &[&str]) -> Self {
+        let mut flags = vec![
+            "--temperature",
+            "0",
+            "--f32-kv-cache",
+            "--max-new-tokens",
+            "4",
+        ];
+        flags.extend_from_slice(extra);
+        Self::start_with(model, &flags)
+    }
+
+    /// Starts `serve` on `model` with `extra` as its only flags besides the
+    /// port, which is the way to run an encoder (the chat flags above are for
+    /// decoders).
+    fn start_with(model: &Path, extra: &[&str]) -> Self {
         let mut child = Command::new(env!("CARGO_BIN_EXE_ferrotensor"))
             .args(["serve", "--model", s(model), "--port", "0"])
-            .args([
-                "--temperature",
-                "0",
-                "--f32-kv-cache",
-                "--max-new-tokens",
-                "4",
-            ])
             .args(extra)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
@@ -4106,4 +4114,286 @@ fn embed_stdio_on_a_missing_model_writes_one_error_line_and_exits_with_2() {
         "",
     );
     assert_eq!(run.status.code(), Some(2), "{}", text(&run.stderr));
+}
+
+// ---------------------------------------------------------------------------
+// serve: /v1/embeddings
+
+/// Decodes standard base64, written here so that the check does not use the
+/// encoder of the server. Panics on bad input, which fails the test.
+fn decode_base64(text: &str) -> Vec<u8> {
+    const ALPHABET: &str = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = Vec::new();
+    let mut bits = 0_u32;
+    let mut held = 0;
+    for c in text.trim_end_matches('=').chars() {
+        let value = ALPHABET.find(c).expect("a base64 character") as u32;
+        bits = (bits << 6) | value;
+        held += 6;
+        if held >= 8 {
+            held -= 8;
+            out.push((bits >> held) as u8);
+            bits &= (1 << held) - 1;
+        }
+    }
+    out
+}
+
+/// The vectors of an embeddings reply, from floats or from base64 text.
+fn embedding_rows(reply: &serde_json::Value) -> Vec<Vec<f32>> {
+    reply["data"]
+        .as_array()
+        .expect("data")
+        .iter()
+        .enumerate()
+        .map(|(i, item)| {
+            assert_eq!(item["index"], i);
+            assert_eq!(item["object"], "embedding");
+            match &item["embedding"] {
+                serde_json::Value::String(text) => decode_base64(text)
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .map(|c| f32::from_le_bytes(*c))
+                    .collect(),
+                serde_json::Value::Array(values) => values
+                    .iter()
+                    .map(|v| v.as_f64().expect("a float") as f32)
+                    .collect(),
+                other => panic!("an embedding is a string or an array: {other}"),
+            }
+        })
+        .collect()
+}
+
+fn post_embeddings(server: &Server, body: &serde_json::Value) -> (u16, serde_json::Value) {
+    let (status, text) = http_post(&server.addr, "/v1/embeddings", &body.to_string());
+    (status, serde_json::from_str(&text).expect("a JSON reply"))
+}
+
+/// `serve` on the small XLM-RoBERTa model answers `/v1/embeddings` with the
+/// Python vectors, as floats and as base64, and the base64 form is the float
+/// form bit for bit.
+#[test]
+#[ignore = "needs a GPU and the small encoder fixture"]
+fn serve_embeds_like_the_python_reference() {
+    let Some(fixture) = std::env::var_os("FERROTENSOR_XLMR_FIXTURE") else {
+        eprintln!("skipped: FERROTENSOR_XLMR_FIXTURE is not set");
+        return;
+    };
+    let fixture = Path::new(&fixture);
+    let cases = embed_cases(fixture);
+    let server = Server::start_with(fixture, &["--max-length", "8", "--f32-weights"]);
+    let cut: Vec<usize> = {
+        let all: serde_json::Value = serde_json::from_str(
+            &std::fs::read_to_string(fixture.join("tokenizer_cases.json")).expect("cases"),
+        )
+        .expect("cases json");
+        let flags: Vec<bool> = serde_json::from_value(all["truncated"].clone()).expect("cut");
+        flags
+            .iter()
+            .enumerate()
+            .filter_map(|(i, &c)| c.then_some(i))
+            .collect()
+    };
+
+    let mut as_float = Vec::new();
+    let mut as_base64 = Vec::new();
+    for format in [Some("float"), Some("base64"), None] {
+        let mut body = serde_json::json!({"model": "any", "input": cases.texts});
+        if let Some(format) = format {
+            body["encoding_format"] = format.into();
+        }
+        let (status, reply) = post_embeddings(&server, &body);
+        assert_eq!(status, 200, "{format:?}: {reply}");
+        assert_eq!(reply["object"], "list");
+        let tokens: usize = cases.tokens.iter().sum();
+        assert_eq!(reply["usage"]["prompt_tokens"], tokens);
+        assert_eq!(reply["usage"]["total_tokens"], tokens);
+        let indices: Vec<usize> =
+            serde_json::from_value(reply["truncated_indices"].clone()).expect("indices");
+        assert_eq!(indices, cut, "{format:?}");
+        let rows = embedding_rows(&reply);
+        let against_python = max_abs_difference(&rows, &cases.vectors);
+        eprintln!("serve {format:?} against Python: max abs error {against_python:e}");
+        assert!(against_python <= 1e-5, "{format:?}: {against_python}");
+        match format {
+            Some("base64") => as_base64 = rows,
+            _ => as_float = rows,
+        }
+    }
+    assert_eq!(as_float.len(), as_base64.len());
+    for (float, encoded) in as_float.iter().zip(&as_base64) {
+        let float: Vec<u32> = float.iter().map(|x| x.to_bits()).collect();
+        let encoded: Vec<u32> = encoded.iter().map(|x| x.to_bits()).collect();
+        assert_eq!(float, encoded, "base64 is not the float form bit for bit");
+    }
+}
+
+/// The request the `openai` Python client sends for
+/// `client.embeddings.create(model=..., input=[...])`: a JSON body with
+/// `encoding_format` base64 added by the client, and its usual headers.
+#[test]
+#[ignore = "needs a GPU and the small encoder fixture"]
+fn serve_answers_the_request_the_openai_client_sends() {
+    let Some(fixture) = std::env::var_os("FERROTENSOR_XLMR_FIXTURE") else {
+        eprintln!("skipped: FERROTENSOR_XLMR_FIXTURE is not set");
+        return;
+    };
+    let fixture = Path::new(&fixture);
+    let cases = embed_cases(fixture);
+    let server = Server::start_with(fixture, &["--max-length", "8", "--f32-weights"]);
+    let body = serde_json::json!({
+        "input": cases.texts,
+        "model": "BAAI/bge-m3",
+        "encoding_format": "base64",
+    })
+    .to_string();
+    let request = format!(
+        "POST /v1/embeddings HTTP/1.1\r\nHost: {}\r\nAccept-Encoding: gzip, deflate\r\nConnection: keep-alive\r\nAccept: application/json\r\nContent-Type: application/json\r\nUser-Agent: OpenAI/Python 1.0.0\r\nX-Stainless-Lang: python\r\nAuthorization: Bearer x\r\nContent-Length: {}\r\n\r\n{body}",
+        server.addr,
+        body.len()
+    );
+    let (status, text) = http(&server.addr, &request);
+    assert_eq!(status, 200, "{text}");
+    let reply: serde_json::Value = serde_json::from_str(&text).expect("a JSON reply");
+    // What the client does: base64 to bytes, bytes to little-endian f32.
+    let rows = embedding_rows(&reply);
+    assert_eq!(rows.len(), cases.vectors.len());
+    assert!(rows.iter().all(|row| row.len() == 32));
+    let against_python = max_abs_difference(&rows, &cases.vectors);
+    assert!(against_python <= 1e-5, "{against_python}");
+}
+
+#[test]
+#[ignore = "needs a GPU and the small encoder fixture"]
+fn serve_embeds_a_single_string_and_refuses_token_ids() {
+    let Some(fixture) = std::env::var_os("FERROTENSOR_XLMR_FIXTURE") else {
+        eprintln!("skipped: FERROTENSOR_XLMR_FIXTURE is not set");
+        return;
+    };
+    let fixture = Path::new(&fixture);
+    let cases = embed_cases(fixture);
+    let server = Server::start_with(fixture, &["--max-length", "8", "--f32-weights"]);
+    let (status, reply) = post_embeddings(&server, &serde_json::json!({"input": cases.texts[0]}));
+    assert_eq!(status, 200, "{reply}");
+    let rows = embedding_rows(&reply);
+    assert_eq!(rows.len(), 1);
+    let against_python = max_abs_difference(&rows, &cases.vectors[..1]);
+    assert!(against_python <= 1e-5, "{against_python}");
+
+    let (status, reply) = post_embeddings(&server, &serde_json::json!({"input": [[0, 5, 2]]}));
+    assert_eq!(status, 400, "{reply}");
+    assert_eq!(reply["error"]["type"], "invalid_request_error");
+    assert!(reply["error"]["message"]
+        .as_str()
+        .expect("a message")
+        .contains("token ids"));
+    // A request that fails leaves the server up.
+    let (status, _) = http_get(&server.addr, "/health");
+    assert_eq!(status, 200);
+}
+
+#[test]
+#[ignore = "needs a GPU and the small encoder fixture"]
+fn serve_turns_chat_away_on_an_encoder_and_refuses_decoder_flags() {
+    let Some(fixture) = std::env::var_os("FERROTENSOR_XLMR_FIXTURE") else {
+        eprintln!("skipped: FERROTENSOR_XLMR_FIXTURE is not set");
+        return;
+    };
+    let fixture = Path::new(&fixture);
+    let server = Server::start_with(fixture, &["--max-length", "8"]);
+    let (status, body) = http_post(
+        &server.addr,
+        "/v1/chat/completions",
+        &chat_body(&[("user", "hi")], serde_json::json!({})),
+    );
+    assert_eq!(status, 400, "{body}");
+    let reply: serde_json::Value = serde_json::from_str(&body).expect("a JSON reply");
+    assert_eq!(reply["error"]["code"], "wrong_model_kind");
+    let (status, body) = http_get(&server.addr, "/health");
+    assert_eq!(status, 200);
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&body).expect("health json"),
+        serde_json::json!({"status": "ok"})
+    );
+    let (status, body) = http_get(&server.addr, "/v1/models");
+    assert_eq!(status, 200);
+    let models: serde_json::Value = serde_json::from_str(&body).expect("models json");
+    let name = fixture
+        .file_name()
+        .and_then(|n| n.to_str())
+        .expect("a name");
+    assert_eq!(models["data"][0]["id"], name);
+
+    // The decoder-only flags end the start with exit 2, before it listens.
+    for extra in [
+        &["--lora", "adapter.safetensors"][..],
+        &["--prompt-cache", "cache"],
+    ] {
+        let mut args = vec!["serve", "--model", s(fixture), "--port", "0"];
+        args.extend_from_slice(extra);
+        let run = ferrotensor(&args);
+        let stderr = text(&run.stderr);
+        assert_eq!(run.status.code(), Some(2), "{extra:?}: {stderr}");
+        assert!(!stderr.contains("listening on"), "{extra:?}: {stderr}");
+        assert!(stderr.contains("only"), "{extra:?}: {stderr}");
+    }
+}
+
+/// The flags of the encoder path are refused on a decoder, before any GPU work.
+#[test]
+fn serve_refuses_the_encoder_flags_on_a_decoder() {
+    let model = model_dir("serve-encoder-flags");
+    for extra in [&["--batch-size", "4"][..], &["--max-length", "8"]] {
+        let mut args = vec!["serve", "--model", s(model.path()), "--port", "0"];
+        args.extend_from_slice(extra);
+        let run = ferrotensor(&args);
+        let stderr = text(&run.stderr);
+        assert_eq!(run.status.code(), Some(2), "{extra:?}: {stderr}");
+        assert!(
+            stderr.contains("are for encoder models only"),
+            "{extra:?}: {stderr}"
+        );
+    }
+}
+
+#[test]
+#[ignore = "needs a GPU and the small encoder fixture"]
+fn serve_answers_a_request_of_2048_texts_in_order() {
+    let Some(fixture) = std::env::var_os("FERROTENSOR_XLMR_FIXTURE") else {
+        eprintln!("skipped: FERROTENSOR_XLMR_FIXTURE is not set");
+        return;
+    };
+    let fixture = Path::new(&fixture);
+    let cases = embed_cases(fixture);
+    let server = Server::start_with(fixture, &["--max-length", "8", "--f32-weights"]);
+    let texts: Vec<&String> = cases.texts.iter().cycle().take(2048).collect();
+    let (status, reply) = post_embeddings(&server, &serde_json::json!({"input": texts}));
+    assert_eq!(status, 200, "{reply}");
+    let rows = embedding_rows(&reply);
+    assert_eq!(rows.len(), 2048);
+    for (i, row) in rows.iter().enumerate() {
+        let source = &cases.vectors[i % cases.texts.len()];
+        let worst = row
+            .iter()
+            .zip(source)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0_f32, f32::max);
+        assert!(worst <= 1e-5, "row {i}: {worst}");
+    }
+    // The same text gives the same vector in any batch.
+    let batch_drift = rows
+        .iter()
+        .enumerate()
+        .map(|(i, row)| {
+            row.iter()
+                .zip(&rows[i % cases.texts.len()])
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0_f32, f32::max)
+        })
+        .fold(0.0_f32, f32::max);
+    assert!(batch_drift <= 1e-6, "{batch_drift}");
+    let tokens: usize = cases.tokens.iter().cycle().take(2048).sum();
+    assert_eq!(reply["usage"]["total_tokens"], tokens);
 }

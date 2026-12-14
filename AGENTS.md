@@ -46,6 +46,7 @@ ferrotensor finetune --model DIR --data train.jsonl --json # train with that pla
 ferrotensor eval --model DIR --data val.jsonl --lora outputs/run/lora_adapters.safetensors --json
 ferrotensor chat --model DIR --lora outputs/run/lora_adapters.safetensors --json < questions.txt
 ferrotensor serve --model DIR --lora outputs/run/lora_adapters.safetensors --port 8080  # OpenAI chat API on localhost
+ferrotensor serve --model ENCODER_DIR --port 8081            # OpenAI embeddings API on localhost
 ferrotensor embed --model DIR --json < texts.txt             # one vector per line of text, for BERT-style encoders
 ferrotensor embed --model DIR --stdio                        # one JSON request per line, model loaded once
 ferrotensor merge --model DIR --lora outputs/run/lora_adapters.safetensors --out outputs/merged --json
@@ -109,6 +110,17 @@ leaves no room for one reply token gets 400. `--request-timeout SECS` (default
 that goes away is noticed before its request starts and while it generates, and
 the model stops. Sampling flags give the defaults of a request that sets none.
 `serve` has no `--json`.
+
+With an encoder model (`model_type` `bert`, `roberta` or `xlm-roberta`) `serve`
+answers `POST /v1/embeddings` instead of chat: `input` is a string or up to
+2,048 strings, `encoding_format` is `float` (the default) or `base64` (the
+little-endian `f32` bytes), and `dimensions` may only equal the size of the
+model's vectors. Vectors have unit length. The reply is the OpenAI list object
+with one more key, `truncated_indices`: the positions of the texts that were
+cut to `--max-length`. Token ids as `input` are refused. The body limit is
+16 MiB. `--batch-size` and `--max-length` work as for `embed`. A chat request on
+an encoder, and an embeddings request on a decoder, get 400 with the error code
+`wrong_model_kind`. A GPU error answers 500 and ends the server with exit 1.
 See [ferrotensor-cli/README.md](ferrotensor-cli/README.md#serve-a-model-over-http-serve).
 
 `finetune` writes into `--out` (default `outputs/run`): `lora_adapters.safetensors`,
@@ -311,7 +323,7 @@ heads and 1024, a `--max-length` below 3 or above the model's position table, a
 number, or is out of that range, an input line that is empty or, in a `.jsonl` file, has no string `text`
 (`error` names the line), an `--input` that is neither `.txt` nor `.jsonl`, input that
 is not UTF-8, a text that encodes to more tokens than one GPU buffer holds, and
-`--q4-weights` or `--q8-weights`, and `--stdio` together with `--input`. Embedding no text at all is not an error. clap's usage errors
+`--q4-weights` or `--q8-weights`, `--stdio` together with `--input`, and `serve` refusing `--lora`, `--prompt-cache` or `--read-ahead` on an encoder and `--batch-size` or `--max-length` on a decoder. Embedding no text at all is not an error. clap's usage errors
 also exit with 2, with the usage text on stderr and nothing on stdout.
 
 ## LoRA variants: rsLoRA and LoRA+

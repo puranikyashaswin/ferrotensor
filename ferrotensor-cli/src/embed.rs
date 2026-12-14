@@ -5,7 +5,7 @@
 //! by length into batches that fit the GPU, run, and written back in the order
 //! they came in. The loading and the batching are in the `engine` module.
 
-mod engine;
+pub(crate) mod engine;
 
 use crate::{resolve_model, unmet, ModelArgs, Result};
 use clap::Args;

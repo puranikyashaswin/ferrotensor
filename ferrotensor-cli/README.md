@@ -1799,6 +1799,80 @@ port. A port that is already in use exits with code 2 before the model loads,
 as does a model without the ChatML tokens `<|im_start|>` and `<|im_end|>`.
 `--f32-kv-cache` and the model flags work as in `chat`.
 
+### Embeddings from an encoder
+
+When `--model` is a BERT-style encoder (`model_type` `bert`, `roberta` or
+`xlm-roberta`), `serve` answers `POST /v1/embeddings` in the shape of the
+OpenAI API and no longer answers chat. It prints the same `listening on`
+line when the model is loaded.
+
+```bash
+cargo run -p ferrotensor-cli --release -- serve \
+  --model ./data/models/xlm-roberta --port 8081 --max-length 512
+
+curl http://127.0.0.1:8081/v1/embeddings \
+  -H 'Content-Type: application/json' \
+  -d '{"input": ["first text", "second text"]}'
+```
+
+```text
+{"object":"list","data":[{"object":"embedding","index":0,"embedding":[...]},
+ {"object":"embedding","index":1,"embedding":[...]}],"model":"xlm-roberta",
+ "usage":{"prompt_tokens":N,"total_tokens":N},"truncated_indices":[]}
+```
+
+An OpenAI client library works with a different base address; the key is not
+checked:
+
+```python
+from openai import OpenAI
+
+client = OpenAI(base_url="http://127.0.0.1:8081/v1", api_key="any")
+reply = client.embeddings.create(model="any", input=["first text", "second text"])
+```
+
+The fields of the request:
+
+| Field | Rule |
+|---|---|
+| `input` | A string, or a non-empty array of at most 2,048 non-empty strings. Token ids are refused, because ids from another tokenizer would give wrong vectors with no error; turn off client-side tokenizing. |
+| `model` | A string if present. Its value is not checked: the server has one model, and the reply names it. |
+| `encoding_format` | `float` (the default) or `base64`: the little-endian `f32` bytes of the vector, in standard base64. The two forms hold the same numbers bit for bit. |
+| `dimensions` | Absent, or the size of the model's vectors. It cannot shorten them. |
+| `user` and other keys | Ignored. |
+
+Vectors have unit length, and `data` is in the order of `input`. A text longer
+than `--max-length` is cut, as in `embed`; `truncated_indices` lists the
+positions of the cut texts, `[]` when none. `usage.prompt_tokens` and
+`usage.total_tokens` both count the tokens the model ran, the special tokens
+included. `--batch-size`, `--max-length` and the model flags work as in
+`embed`; the body limit is 16 MiB, which holds 2,048 texts of several KB each.
+The sampling, context, KV cache and timeout flags of chat are ignored for an
+encoder. `--lora`, `--prompt-cache` and `--read-ahead` are refused with exit
+code 2, and so are `--batch-size` and `--max-length` on a decoder.
+
+Errors have the OpenAI shape, `{"error": {"message", "type", "param",
+"code"}}`:
+
+| Case | Status | `code` |
+|---|---|---|
+| a field of the request is wrong, or a text does not fit one GPU buffer | 400 | null |
+| `/v1/embeddings` on a decoder, or `/v1/chat/completions` on an encoder | 400 | `wrong_model_kind` |
+| a foreign `Host` or `Origin` | 403 | null |
+| a method other than `POST` on `/v1/embeddings` | 405 | null |
+| a body over 16 MiB | 413 | null |
+| a `Content-Type` that is not JSON | 415 | null |
+| the GPU failed while it embedded; the server then ends with exit code 1 | 500 | null |
+| 16 requests are already waiting | 503 | null |
+
+Requests run one at a time, and requests are not merged into one batch; one
+request of up to 2,048 texts already fills batches of `--batch-size`.
+`/health` and `/v1/models` answer while a request runs. A client that reads
+its reply too slowly is dropped after 30 seconds. On the small test model, the
+vectors in both forms match the Python reference within 1.2e-7 with f32 weights
+(software Vulkan on Linux arm64; `ferrotensor-cli/tests/cli_e2e.rs`, run with
+`FERROTENSOR_XLMR_FIXTURE` set).
+
 ### Web pages cannot use the server
 
 A web page in the browser of the person who runs `serve` can send requests to
@@ -1834,3 +1908,8 @@ affected.
   must keep from posing as the system.
 - There is no authentication and no limit per client; one client can fill the
   queue.
+- An embeddings server ends on a GPU error that the device reports (the client
+  gets a 500 first), and on a lost device, as above: a lost device does not
+  come back, so a live process would only answer errors. A supervisor restarts
+  it, and a failed `/health` shows the restart. The caps are 2,048 texts and
+  16 MiB of body per request.
