@@ -37,6 +37,41 @@ pub struct Tokenizer {
     pub hf_tokenizer: Option<Arc<tokenizers::Tokenizer>>,
 }
 
+/// A copy of the Hugging Face tokenizer set up for an encoder: no padding,
+/// truncation to `max_length`.
+#[derive(Debug, Clone)]
+pub struct EncoderTokenizer {
+    inner: tokenizers::Tokenizer,
+    max_length: usize,
+}
+
+impl EncoderTokenizer {
+    /// Ids of each text with its special tokens, and whether it was cut.
+    ///
+    /// # Errors
+    /// When the tokenizer cannot encode a text.
+    pub fn encode(&self, texts: &[String]) -> Result<Vec<(Vec<u32>, bool)>, String> {
+        let encodings = self
+            .inner
+            .encode_batch(texts.to_vec(), true)
+            .map_err(|e| format!("tokenizer cannot encode the texts: {e}"))?;
+        Ok(encodings
+            .iter()
+            .map(|encoding| {
+                (
+                    encoding.get_ids().to_vec(),
+                    !encoding.get_overflowing().is_empty(),
+                )
+            })
+            .collect())
+    }
+
+    /// The most ids one text keeps, special tokens included.
+    pub fn max_length(&self) -> usize {
+        self.max_length
+    }
+}
+
 /// Largest `tokenizer.json` the loader will read (real ones are well under 100 MB).
 const MAX_TOKENIZER_FILE_BYTES: u64 = 256 * 1024 * 1024;
 
@@ -250,6 +285,8 @@ impl Tokenizer {
     ///
     /// The special tokens come from the post-processor of `tokenizer.json`
     /// and count towards `max_length`; a cut keeps the closing special token.
+    /// A process that encodes many times prepares the tokenizer once with
+    /// [`Tokenizer::encoder_tokenizer`].
     ///
     /// # Errors
     /// When the tokenizer has no Hugging Face file, when `max_length` leaves no
@@ -259,6 +296,16 @@ impl Tokenizer {
         texts: &[String],
         max_length: usize,
     ) -> Result<Vec<(Vec<u32>, bool)>, String> {
+        self.encoder_tokenizer(max_length)?.encode(texts)
+    }
+
+    /// A copy of the Hugging Face tokenizer set up for an encoder, with no
+    /// padding and truncation to `max_length` ids.
+    ///
+    /// # Errors
+    /// When there is no Hugging Face tokenizer file, or when `max_length`
+    /// leaves no room for text after the special tokens.
+    pub fn encoder_tokenizer(&self, max_length: usize) -> Result<EncoderTokenizer, String> {
         let Some(shared) = &self.hf_tokenizer else {
             return Err(
                 "this tokenizer has no Hugging Face tokenizer.json, which an encoder needs"
@@ -295,18 +342,10 @@ impl Tokenizer {
                 ..TruncationParams::default()
             }))
             .map_err(|e| format!("tokenizer cannot truncate to {max_length} ids: {e}"))?;
-        let encodings = tokenizer
-            .encode_batch(texts.to_vec(), true)
-            .map_err(|e| format!("tokenizer cannot encode the texts: {e}"))?;
-        Ok(encodings
-            .iter()
-            .map(|encoding| {
-                (
-                    encoding.get_ids().to_vec(),
-                    !encoding.get_overflowing().is_empty(),
-                )
-            })
-            .collect())
+        Ok(EncoderTokenizer {
+            inner: tokenizer,
+            max_length,
+        })
     }
 
     /// Decode token IDs back to text.
@@ -1567,6 +1606,31 @@ mod tests {
             .err()
             .ok_or("a plain vocabulary map is refused")?;
         assert!(error.contains("no Hugging Face tokenizer.json"), "{error}");
+        Ok(())
+    }
+
+    #[test]
+    fn encoder_tokenizer_gives_what_encode_for_encoder_gives() -> TestResult {
+        let tok = Tokenizer::from_json_text(
+            Path::new("word-level"),
+            &word_level_encoder_json().to_string(),
+            None,
+        )?;
+        let prepared = tok.encoder_tokenizer(5)?;
+        assert_eq!(prepared.max_length(), 5);
+        let inputs = texts(&["a", "a b c d", "a b c", "a x"]);
+        let expected = [
+            (vec![0, 4, 2], false),
+            (vec![0, 4, 5, 6, 2], true),
+            (vec![0, 4, 5, 6, 2], false),
+            (vec![0, 4, 3, 2], false),
+        ];
+        // Called twice, it gives the same answer both times.
+        assert_eq!(prepared.encode(&inputs)?, expected);
+        assert_eq!(prepared.encode(&inputs)?, expected);
+        assert_eq!(tok.encode_for_encoder(&inputs, 5)?, expected);
+        // The shared tokenizer keeps the truncation of its file.
+        assert_eq!(tok.encode("a b c d")?, [0, 4, 2]);
         Ok(())
     }
 
