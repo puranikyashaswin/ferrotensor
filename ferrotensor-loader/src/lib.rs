@@ -101,11 +101,13 @@ pub struct Lfm2Config {
     /// Number of tokens in the vocabulary.
     pub vocab_size: usize,
     /// Epsilon added inside RMSNorm, or inside LayerNorm for GPT-2
-    /// (`layer_norm_epsilon`); defaults to 1e-5.
+    /// (`layer_norm_epsilon`) and for BERT-style encoders (`layer_norm_eps`);
+    /// defaults to 1e-5.
     #[serde(
         default = "default_norm_eps",
         alias = "rms_norm_eps",
-        alias = "layer_norm_epsilon"
+        alias = "layer_norm_epsilon",
+        alias = "layer_norm_eps"
     )]
     pub norm_eps: f32,
     /// Hidden width used by LFM2 blocks, if set.
@@ -188,6 +190,23 @@ pub struct Lfm2Config {
     /// size; `transformers` defaults to `true`, and `false` is not computed.
     #[serde(default)]
     pub scale_attn_weights: Option<bool>,
+    /// Encoders: the id that pads a batch, and the base of the RoBERTa
+    /// position ids.
+    #[serde(default)]
+    pub pad_token_id: Option<u32>,
+    /// Encoders: rows in the token-type table; a config without the key has
+    /// none.
+    #[serde(default)]
+    pub type_vocab_size: Option<usize>,
+    /// Encoders: `"absolute"` or a relative scheme; absent means absolute.
+    #[serde(default)]
+    pub position_embedding_type: Option<String>,
+    /// Encoders: whether the model is a causal decoder with a language-model head.
+    #[serde(default)]
+    pub is_decoder: Option<bool>,
+    /// Encoders: whether each layer also attends to a second input sequence.
+    #[serde(default)]
+    pub add_cross_attention: Option<bool>,
 }
 
 /// `sliding_window` of a config that does not have the key (`transformers`
@@ -1159,6 +1178,125 @@ mod tests {
         assert_eq!(widen_to_f32(&[0u8; 6], Dtype::F16, 4), None);
         assert_eq!(widen_to_f32(&[0u8; 8], Dtype::F32, 1), None);
         assert_eq!(widen_to_f32(&[0u8; 4], Dtype::I32, 1), None);
+    }
+
+    /// The `config.json` of the small XLM-RoBERTa test model.
+    const XLMR_TINY_CONFIG: &str = r#"{
+        "add_cross_attention": false,
+        "architectures": ["XLMRobertaModel"],
+        "attention_probs_dropout_prob": 0.0,
+        "bos_token_id": 0,
+        "classifier_dropout": null,
+        "dtype": "float32",
+        "eos_token_id": 2,
+        "hidden_act": "gelu",
+        "hidden_dropout_prob": 0.0,
+        "hidden_size": 32,
+        "initializer_range": 0.02,
+        "intermediate_size": 64,
+        "is_decoder": false,
+        "layer_norm_eps": 1e-05,
+        "max_position_embeddings": 66,
+        "model_type": "xlm-roberta",
+        "num_attention_heads": 4,
+        "num_hidden_layers": 2,
+        "pad_token_id": 1,
+        "tie_word_embeddings": true,
+        "transformers_version": "5.20.2",
+        "type_vocab_size": 1,
+        "use_cache": true,
+        "vocab_size": 120
+    }"#;
+
+    /// The `config.json` of BAAI/bge-m3.
+    const BGE_M3_CONFIG: &str = r#"{
+        "architectures": ["XLMRobertaModel"],
+        "attention_probs_dropout_prob": 0.1,
+        "bos_token_id": 0,
+        "classifier_dropout": null,
+        "eos_token_id": 2,
+        "hidden_act": "gelu",
+        "hidden_dropout_prob": 0.1,
+        "hidden_size": 1024,
+        "initializer_range": 0.02,
+        "intermediate_size": 4096,
+        "layer_norm_eps": 1e-05,
+        "max_position_embeddings": 8194,
+        "model_type": "xlm-roberta",
+        "num_attention_heads": 16,
+        "num_hidden_layers": 24,
+        "output_past": true,
+        "pad_token_id": 1,
+        "position_embedding_type": "absolute",
+        "torch_dtype": "float32",
+        "transformers_version": "4.33.0",
+        "type_vocab_size": 1,
+        "use_cache": true,
+        "vocab_size": 250002
+    }"#;
+
+    #[test]
+    fn the_small_xlmr_config_gives_its_encoder_keys() {
+        let origin = Path::new("xlmr-tiny/config.json");
+        let c = ModelLoader::config_from_bytes(origin, XLMR_TINY_CONFIG.as_bytes()).unwrap();
+        assert_eq!(c.model_type.as_deref(), Some("xlm-roberta"));
+        assert_eq!(
+            (c.hidden_size, c.intermediate_size, c.num_attention_heads),
+            (32, 64, 4)
+        );
+        assert_eq!((c.num_hidden_layers, c.vocab_size), (2, 120));
+        assert_eq!(c.max_position_embeddings, Some(66));
+        assert_eq!(c.norm_eps, 1e-5);
+        assert_eq!(c.pad_token_id, Some(1));
+        assert_eq!(c.type_vocab_size, Some(1));
+        assert_eq!(c.position_embedding_type, None);
+        assert_eq!(c.is_decoder, Some(false));
+        assert_eq!(c.add_cross_attention, Some(false));
+        assert_eq!(c.hidden_act.as_deref(), Some("gelu"));
+        assert_eq!(c.num_key_value_heads, None);
+        assert_eq!(c.tie_word_embeddings, Some(true));
+    }
+
+    #[test]
+    fn the_bge_m3_config_gives_its_encoder_keys() {
+        let origin = Path::new("bge-m3/config.json");
+        let c = ModelLoader::config_from_bytes(origin, BGE_M3_CONFIG.as_bytes()).unwrap();
+        assert_eq!(c.model_type.as_deref(), Some("xlm-roberta"));
+        assert_eq!(
+            (c.hidden_size, c.intermediate_size, c.num_attention_heads),
+            (1024, 4096, 16)
+        );
+        assert_eq!((c.num_hidden_layers, c.vocab_size), (24, 250_002));
+        assert_eq!(c.max_position_embeddings, Some(8194));
+        assert_eq!(c.norm_eps, 1e-5);
+        assert_eq!(c.pad_token_id, Some(1));
+        assert_eq!(c.type_vocab_size, Some(1));
+        assert_eq!(c.position_embedding_type.as_deref(), Some("absolute"));
+        assert_eq!(c.is_decoder, None);
+        assert_eq!(c.add_cross_attention, None);
+    }
+
+    #[test]
+    fn bert_layer_norm_eps_lands_in_norm_eps() {
+        let sizes = r#""hidden_size": 8, "intermediate_size": 16, "num_attention_heads": 2,
+            "num_hidden_layers": 1, "vocab_size": 32"#;
+        let bert: Lfm2Config =
+            serde_json::from_str(&format!(r#"{{{sizes}, "layer_norm_eps": 1e-12}}"#)).unwrap();
+        assert_eq!(bert.norm_eps, 1e-12_f32);
+        // Without the key the default stays 1e-5, and the older names still work.
+        let none: Lfm2Config = serde_json::from_str(&format!("{{{sizes}}}")).unwrap();
+        assert_eq!(none.norm_eps, 1e-5);
+        let gpt2: Lfm2Config =
+            serde_json::from_str(&format!(r#"{{{sizes}, "layer_norm_epsilon": 1e-6}}"#)).unwrap();
+        assert_eq!(gpt2.norm_eps, 1e-6_f32);
+        let rms: Lfm2Config =
+            serde_json::from_str(&format!(r#"{{{sizes}, "rms_norm_eps": 2e-6}}"#)).unwrap();
+        assert_eq!(rms.norm_eps, 2e-6_f32);
+        // An absent encoder key stays None.
+        assert_eq!(
+            (none.pad_token_id, none.type_vocab_size, none.is_decoder),
+            (None, None, None)
+        );
     }
 
     #[test]
