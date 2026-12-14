@@ -412,7 +412,10 @@ const DRIVER_FILE_VARS: [&str; 3] = ["VK_DRIVER_FILES", "VK_ICD_FILENAMES", "VK_
 pub fn driver_file_warnings() -> Vec<String> {
     let values: Vec<(&str, Option<String>)> = DRIVER_FILE_VARS
         .iter()
-        .map(|&var| (var, std::env::var(var).ok()))
+        .map(|&var| {
+            let value = std::env::var_os(var).map(|v| v.to_string_lossy().into_owned());
+            (var, value)
+        })
         .collect();
     driver_file_warnings_in(&values, |path| std::path::Path::new(path).exists())
 }
