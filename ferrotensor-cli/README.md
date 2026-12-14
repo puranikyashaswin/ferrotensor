@@ -906,7 +906,7 @@ the weight's tensor in the model's GGUF; for `llama` the rows of `lora_b`
 of the query and key projections move as the weights' rows do. llama.cpp
 adds `alpha / rank * lora_b lora_a` to each weight, which is what the merged
 export adds. The adapter holds no positions, so a scaled RoPE or a sliding
-window in `config.json` does not stop it, and it holds no MLP, so an
+window in `config.json` does not stop it, and it carries no activation, so an
 activation other than SiLU does not either. A PiSSA adapter (trained on
 residual weights the model's GGUF does not hold), an adapter of the
 embeddings, one of an `lm_head` tied to them and one with alpha 0 (which
