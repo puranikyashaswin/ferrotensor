@@ -4765,6 +4765,75 @@ fn transposed_a_matmul_matches_f64_at_lora_gradient_shapes() {
 /// workgroups, and 70 does not divide 64.
 #[test]
 #[ignore = "needs a GPU; run with --ignored --test-threads=1"]
+fn pack_columns_puts_the_sources_side_by_side_bit_for_bit() {
+    let (_lock, g) = gpu();
+    // One to four sources, widths that are not multiples of 4, one row, and
+    // the widths of SmolLM2-1.7B's q, k and v with LoRA rank 8 on each.
+    let cases: [(usize, &[usize]); 5] = [
+        (1, &[3, 5]),
+        (7, &[4, 1, 9]),
+        (5, &[6]),
+        (33, &[64, 64, 64, 24]),
+        (3, &[2048, 2048, 2048, 24]),
+    ];
+    for (case, &(rows, widths)) in cases.iter().enumerate() {
+        let data: Vec<Vec<f32>> = (0..widths.len())
+            .map(|s| rand_vec(rows * widths[s], 60 + 4 * case as u64 + s as u64))
+            .collect();
+        let sources: Vec<UnifiedTensor> = data
+            .iter()
+            .zip(widths)
+            .map(|(d, &w)| upload(d, &[rows, w]))
+            .collect();
+        let refs: Vec<&UnifiedTensor> = sources.iter().collect();
+        let width = widths.iter().sum();
+        let out = UnifiedTensor::empty(&g.ctx, &[rows, width]);
+        g.engine.pack_columns(&g.ctx, &refs, &out).unwrap();
+        let mut want = Vec::with_capacity(rows * width);
+        for r in 0..rows {
+            for (d, &w) in data.iter().zip(widths) {
+                want.extend_from_slice(&d[r * w..(r + 1) * w]);
+            }
+        }
+        assert_eq!(
+            bits(&read(&out)),
+            bits(&want),
+            "rows {rows}, widths {widths:?}"
+        );
+    }
+    let a = upload(&rand_vec(8, 80), &[2, 4]);
+    let b = upload(&rand_vec(9, 81), &[3, 3]);
+    let out = UnifiedTensor::empty(&g.ctx, &[2, 8]);
+    let none: [&UnifiedTensor; 0] = [];
+    assert!(
+        g.engine.pack_columns(&g.ctx, &none, &out).is_err(),
+        "no source"
+    );
+    assert!(
+        g.engine.pack_columns(&g.ctx, &[&a; 5], &out).is_err(),
+        "five sources"
+    );
+    assert!(
+        g.engine.pack_columns(&g.ctx, &[&a], &out).is_err(),
+        "width not the sum"
+    );
+    let out7 = UnifiedTensor::empty(&g.ctx, &[2, 7]);
+    assert!(
+        g.engine.pack_columns(&g.ctx, &[&a, &b], &out7).is_err(),
+        "rows differ"
+    );
+    g.engine.pack_columns(&g.ctx, &[&a, &a], &out).unwrap();
+    let ra = read(&a);
+    let mut want = Vec::with_capacity(16);
+    for row in [&ra[..4], &ra[4..]] {
+        want.extend_from_slice(row);
+        want.extend_from_slice(row);
+    }
+    assert_eq!(bits(&read(&out)), bits(&want), "one source twice");
+}
+
+#[test]
+#[ignore = "needs a GPU; run with --ignored --test-threads=1"]
 fn embedding_gather_and_scatter_match_the_host_bit_for_bit() {
     let (_lock, g) = gpu();
     let (vocab, hidden) = (300usize, 70usize);
