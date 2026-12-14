@@ -129,7 +129,9 @@ scripts/hardware-report.sh           # add --quick for a short run
 This builds in release mode, runs `ferrotensor info --check`, the kernel
 benchmarks and the Tensor API benchmarks, and writes one JSON report (plus the
 raw tables) to `reports/`. Attach the JSON to your issue: it is the same
-measurement every other number in this repository comes from.
+measurement every other number in this repository comes from. On a software
+adapter (llvmpipe, lavapipe or WARP) the check fails, so the script writes the
+report and exits with code 2; `--allow-software` lets the check pass there.
 
 ## 5. Report what you found
 

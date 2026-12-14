@@ -109,7 +109,7 @@ jobs:
           toolchain: stable
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
       - name: Adapter and kernel self-check
-        run: cargo run --release -p ferrotensor-cli -- info --check
+        run: cargo run --release -p ferrotensor-cli -- info --check --allow-software
       - name: Trainer examples (tiny model, no download)
         run: |
           cargo run --release -p ferrotensor-trainer --example lora_finetune_tiny
@@ -169,7 +169,7 @@ jobs:
       - name: Examples (GPU)
         run: scripts/run-examples.sh --gpu
       - name: Hardware report (quick)
-        run: scripts/hardware-report.sh --quick
+        run: scripts/hardware-report.sh --quick --allow-software
       - uses: actions/upload-artifact@b4b15b8c7c6ac21ea08fcf65892d2ee8f75cf882 # v4.4.3
         with:
           name: hardware-report-lavapipe
@@ -299,7 +299,7 @@ jobs:
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
       # The JSON names the adapter, backend and device type that ran the tests.
       - name: Adapter and kernel self-check
-        run: cargo run --release -p ferrotensor-cli -- info --check --json
+        run: cargo run --release -p ferrotensor-cli -- info --check --json --allow-software
       # Runs even when the self-check fails, and --no-fail-fast goes on past
       # a failing test binary, so every failing test on a backend shows.
       # On WARP, with DXC, a test of a large kernel took far longer than on
