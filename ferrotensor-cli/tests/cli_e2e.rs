@@ -145,6 +145,69 @@ fn json_errors_are_one_object_on_stdout() {
     }
 }
 
+/// `info --check` exits with 2 and status `software_adapter` when the adapter
+/// it would use is a software rasteriser, and runs the check with
+/// `--allow-software`; on a hardware GPU it passes with status `ok`. Under
+/// lavapipe, as in CI, the first case holds.
+#[test]
+#[ignore = "needs a GPU"]
+fn info_check_refuses_a_software_adapter_unless_allowed() {
+    let out = ferrotensor(&["info", "--check", "--json"]);
+    let stdout = text(&out.stdout);
+    let info: serde_json::Value =
+        serde_json::from_str(&stdout).unwrap_or_else(|e| panic!("{e}\nstdout: {stdout}"));
+    let selected = info["adapters"]
+        .as_array()
+        .expect("adapters")
+        .iter()
+        .find(|a| a["selected"] == true)
+        .expect("a selected adapter");
+    assert!(info["hidden_adapters"].is_array(), "{info}");
+    assert!(info["warnings"].is_array(), "{info}");
+    if selected["device_type"] != "Cpu" {
+        assert_eq!(out.status.code(), Some(0), "{info}");
+        assert_eq!(info["status"], "ok", "{info}");
+        return;
+    }
+    assert_eq!(out.status.code(), Some(2), "{info}");
+    assert_eq!(info["status"], "software_adapter", "{info}");
+    let error = info["error"].as_str().expect("an error");
+    assert!(error.contains("--allow-software"), "{error}");
+    let allowed = ferrotensor(&["info", "--check", "--json", "--allow-software"]);
+    let again: serde_json::Value =
+        serde_json::from_str(&text(&allowed.stdout)).expect("the JSON report");
+    assert_eq!(allowed.status.code(), Some(0), "{again}");
+    assert_eq!(again["status"], "software_adapter", "{again}");
+    let checks = again["checks"].as_array().expect("checks");
+    assert!(
+        !checks.is_empty() && checks.iter().all(|c| c["passed"] == true),
+        "{again}"
+    );
+}
+
+/// A Vulkan driver file that does not exist is named in `info`'s warnings:
+/// the loader skips it without a word.
+#[test]
+fn info_warns_about_a_driver_file_that_does_not_exist() {
+    let tmp = common::TempDir::new("missing-icd");
+    let missing = tmp.path().join("radeon_icd.x86_64.json");
+    let out = Command::new(env!("CARGO_BIN_EXE_ferrotensor"))
+        .args(["info", "--json"])
+        .env("VK_DRIVER_FILES", &missing)
+        .output()
+        .expect("run the ferrotensor binary");
+    let stdout = text(&out.stdout);
+    let info: serde_json::Value =
+        serde_json::from_str(&stdout).unwrap_or_else(|e| panic!("{e}\nstdout: {stdout}"));
+    let warnings = info["warnings"].as_array().expect("warnings");
+    assert!(
+        warnings
+            .iter()
+            .any(|w| w.as_str().is_some_and(|w| w.contains(s(&missing)))),
+        "{info}"
+    );
+}
+
 /// `export-adapter` reads only `config.json`, and refuses a config the model
 /// builder refuses with exit code 2, naming the file and the field.
 #[test]

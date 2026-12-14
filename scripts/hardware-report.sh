@@ -4,15 +4,18 @@
 #
 #   scripts/hardware-report.sh            # full kernel and Tensor API benchmarks
 #   scripts/hardware-report.sh --quick    # smaller kernel sizes, one Tensor API case
+#   add --allow-software to let the check pass on a software adapter, as CI does
 #
 # Writes reports/<host>-<backend>-<commit>.json plus the raw logs next to it.
 # Respects WGPU_BACKEND (e.g. WGPU_BACKEND=vulkan) like the rest of Ferrotensor.
 set -euo pipefail
 
 quick=0
+check_args=()
 for arg in "$@"; do
   case "$arg" in
     --quick) quick=1 ;;
+    --allow-software) check_args+=(--allow-software) ;;
     -h|--help) sed -n '2,10p' "$0"; exit 0 ;;
     *) echo "unknown option: $arg" >&2; exit 2 ;;
   esac
@@ -31,7 +34,7 @@ cargo build --release -q -p ferrotensor-cli -p ferrotensor-benchmarks
 echo "== ferrotensor info --check"
 # A failed check still produces a report: that is what we want to see.
 set +e
-./target/release/ferrotensor info --check --json > "$work/info.json"
+./target/release/ferrotensor info --check --json ${check_args[@]+"${check_args[@]}"} > "$work/info.json"
 check_status=$?
 set -e
 
