@@ -127,9 +127,11 @@ jobs:
           "$venv/bin/pip" install -q --index-url https://download.pytorch.org/whl/cpu torch==2.14.1
           "$venv/bin/pip" install -q transformers==5.20.2 peft==0.21.2 safetensors==0.8.0
           "$venv/bin/python" scripts/gen_family_fixtures.py "$RUNNER_TEMP/family-fixtures"
+          "$venv/bin/python" scripts/gen_xlmr_fixture.py "$RUNNER_TEMP/family-fixtures/xlmr-tiny"
       - name: GPU suites (ignored tests)
         env:
           FERROTENSOR_FAMILY_FIXTURES: ${{ runner.temp }}/family-fixtures
+          FERROTENSOR_XLMR_FIXTURE: ${{ runner.temp }}/family-fixtures/xlmr-tiny
         run: cargo test --release --workspace -- --ignored --test-threads=1
       # A LoRA adapter trained here, exported with `export-adapter --format
       # peft`, must give the same logits in PyTorch + PEFT (CPU wheels), and

@@ -18,6 +18,14 @@ The batch has four rows of real length 12, 7, 3 and 1, padded on the right with
 the padding id. A second pass runs row 0 alone, with no padding, so that a test
 can show that padding does not change a row.
 
+The script also trains nothing and downloads nothing: it builds a Unigram
+tokenizer by hand with the `tokenizers` library, in the XLM-RoBERTa layout (ids
+0 to 3 are `<s>`, `<pad>`, `</s>`, `<unk>`; a Metaspace pre-tokenizer; the
+`<s> $A </s>` template) over exactly the 120 rows of the model's vocabulary.
+Five fixed texts are encoded with truncation at `TEXT_MAX_LENGTH` and no
+padding, and the model runs on those ids as one padded batch. This part comes
+after every random draw, so the tensors above keep their bytes.
+
 Usage (torch, transformers and safetensors installed):
 
     python scripts/gen_xlmr_fixture.py OUT_DIR
@@ -30,14 +38,20 @@ Output:
                                    `hidden_state_1`, `hidden_state_2` (f32
                                    [4, 12, 32]), `cls`, `cls_normalized` (f32
                                    [4, 32]), `single_input_ids` (int64 [1, 12])
-                                   and `single_cls_normalized` (f32 [1, 32])
+                                   `single_cls_normalized` (f32 [1, 32]) and
+                                   `text_cls_normalized` (f32 [5, 32])
+    OUT_DIR/tokenizer.json         the Unigram tokenizer
+    OUT_DIR/tokenizer_cases.json   `max_length`, `texts`, `ids` and `truncated`
+                                   of the five texts, from `tokenizers`
 """
 
+import json
 import sys
 from pathlib import Path
 
 import torch
 from safetensors.torch import save_file
+from tokenizers import Regex, Tokenizer, models, normalizers, pre_tokenizers, processors
 from transformers import XLMRobertaConfig, XLMRobertaModel
 
 SEED = 0
@@ -52,6 +66,18 @@ PAD, BOS, EOS = 1, 0, 2
 # Real token count of each row, counting the start and end tokens.
 LENGTHS = [12, 7, 3, 1]
 WIDTH = max(LENGTHS)
+
+UNK = 3
+TEXT_MAX_LENGTH = 8
+# Fixed texts, none empty. The third holds a character outside the vocabulary
+# and the fifth is longer than TEXT_MAX_LENGTH tokens.
+TEXTS = [
+    "hello world",
+    "the cat sat on the mat",
+    "the cat \u2603 sat",
+    "a",
+    "the dog runs fast and the cat sat on the mat in the day",
+]
 
 
 def uniform(shape: tuple[int, ...] | torch.Size, scale: float, generator: torch.Generator) -> torch.Tensor:
@@ -116,6 +142,80 @@ def make_inputs(generator: torch.Generator) -> tuple[torch.Tensor, torch.Tensor,
     return input_ids, attention_mask, position_ids
 
 
+def unigram_pieces() -> list[tuple[str, float]]:
+    """The 120 pieces of the tiny vocabulary, with fixed and distinct scores."""
+    letters = "abcdefghijklmnopqrstuvwxyz"
+    words = [
+        "the", "cat", "sat", "on", "mat", "hello", "world", "dog", "runs", "fast",
+        "and", "in", "day", "is", "to", "of", "it", "good", "he", "she", "we", "you",
+        "run", "sit", "big", "red", "sun", "man", "are", "was", "not", "for", "with",
+        "that", "this",
+    ]  # fmt: skip
+    suffixes = ["ing", "er", "ed", "th", "an", "en", "ou", "ll", "he", "re", "at", "es", "st", "ly"]
+    names = ["<s>", "<pad>", "</s>", "<unk>"]
+    names += list(letters) + ["\u2581"] + ["\u2581" + c for c in letters]
+    names += [str(d) for d in range(10)] + [".", ",", "?", "!"]
+    names += ["\u2581" + w for w in words] + suffixes
+    assert len(names) == VOCAB, f"{len(names)} pieces, the model has {VOCAB} rows"
+    assert len(set(names)) == VOCAB, "a piece is listed twice"
+    pieces = []
+    for i, name in enumerate(names):
+        if i < 4:
+            score = 0.0
+        elif len(name.lstrip("\u2581")) <= 1:
+            score = -10.0 - 0.01 * i
+        else:
+            score = -2.0 - 0.01 * i
+        pieces.append((name, score))
+    return pieces
+
+
+def build_tokenizer() -> Tokenizer:
+    tokenizer = Tokenizer(models.Unigram(unigram_pieces(), unk_id=UNK))
+    tokenizer.normalizer = normalizers.NFKC()
+    tokenizer.pre_tokenizer = pre_tokenizers.Metaspace(replacement="\u2581", prepend_scheme="always")
+    tokenizer.post_processor = processors.TemplateProcessing(
+        single="<s> $A </s>",
+        special_tokens=[("<s>", BOS), ("</s>", EOS)],
+    )
+    tokenizer.add_special_tokens(["<s>", "<pad>", "</s>", "<unk>"])
+    assert [tokenizer.token_to_id(t) for t in ("<s>", "<pad>", "</s>", "<unk>")] == [BOS, PAD, EOS, UNK]
+    assert tokenizer.get_vocab_size() == VOCAB
+    return tokenizer
+
+
+def text_cases(tokenizer: Tokenizer, model: XLMRobertaModel) -> tuple[dict, torch.Tensor]:
+    """Ids of the fixed texts with truncation and no padding, and their normalised vectors."""
+    tokenizer.no_padding()
+    tokenizer.enable_truncation(max_length=TEXT_MAX_LENGTH)
+    encodings = tokenizer.encode_batch(TEXTS, add_special_tokens=True)
+    ids = [e.ids for e in encodings]
+    truncated = [len(e.overflowing) > 0 for e in encodings]
+    unk_rows = [i for i, row in enumerate(ids) if UNK in row]
+    # The cases must cover what the Rust test is meant to prove.
+    assert unk_rows == [2], f"the unknown character shows in rows {unk_rows}"
+    assert truncated == [False, False, False, False, True], truncated
+    assert all(row[0] == BOS and row[-1] == EOS and len(row) <= TEXT_MAX_LENGTH for row in ids)
+    assert len({len(row) for row in ids}) >= 3, "the texts need different lengths"
+    assert max(max(row) for row in ids) < VOCAB
+
+    width = max(len(row) for row in ids)
+    input_ids = torch.tensor([row + [PAD] * (width - len(row)) for row in ids], dtype=torch.int64)
+    mask = torch.tensor([[1] * len(row) + [0] * (width - len(row)) for row in ids], dtype=torch.int64)
+    with torch.no_grad():
+        out = model(input_ids=input_ids, attention_mask=mask)
+        vectors = torch.nn.functional.normalize(out.last_hidden_state[:, 0], p=2, dim=-1)
+        # Each text alone must give the same vector as in the batch.
+        for i, row in enumerate(ids):
+            one = torch.tensor([row], dtype=torch.int64)
+            alone = model(input_ids=one, attention_mask=torch.ones_like(one))
+            alone = torch.nn.functional.normalize(alone.last_hidden_state[:, 0], p=2, dim=-1)
+            drift = (alone[0] - vectors[i]).abs().max().item()
+            assert drift < 1e-6, f"text {i}: padding changed the vector by {drift}"
+    cases = {"max_length": TEXT_MAX_LENGTH, "texts": TEXTS, "ids": ids, "truncated": truncated}
+    return cases, vectors
+
+
 def main() -> None:
     if len(sys.argv) != 2:
         sys.exit("usage: gen_xlmr_fixture.py OUT_DIR")
@@ -156,7 +256,14 @@ def main() -> None:
     # Two rows must not collapse to the same vector, or the fixture proves nothing.
     assert (cls_normalized[0] - cls_normalized[1]).abs().max() > 1e-3
 
+    # After every random draw above, so the tensors keep their bytes.
+    tokenizer = build_tokenizer()
+    cases, text_vectors = text_cases(tokenizer, model)
+
     model.save_pretrained(out, safe_serialization=True)
+    tokenizer.no_truncation()
+    tokenizer.save(str(out / "tokenizer.json"))
+    (out / "tokenizer_cases.json").write_text(json.dumps(cases, indent=2, ensure_ascii=True) + "\n")
     reference = {
         "input_ids": input_ids,
         "attention_mask": attention_mask,
@@ -168,6 +275,7 @@ def main() -> None:
         "cls_normalized": cls_normalized,
         "single_input_ids": single_ids,
         "single_cls_normalized": single_cls_normalized,
+        "text_cls_normalized": text_vectors,
     }
     save_file({k: v.detach().contiguous() for k, v in reference.items()}, out / "reference.safetensors")
     print(f"wrote {out}: padding drift on row 0 {drift:.2e}, hidden |max| {hidden[2].abs().max().item():.3f}")
