@@ -12,7 +12,7 @@ use serde::de::Error as _;
 use serde::Deserialize;
 use std::collections::{BTreeSet, HashMap};
 use std::fs::File;
-use std::io::BufReader;
+use std::io::{BufReader, Read};
 use std::path::{Component, Path};
 use std::sync::{Arc, Mutex, PoisonError};
 use thiserror::Error;
@@ -102,7 +102,10 @@ pub struct Lfm2Config {
     pub vocab_size: usize,
     /// Epsilon added inside RMSNorm, or inside LayerNorm for GPT-2
     /// (`layer_norm_epsilon`) and for BERT-style encoders (`layer_norm_eps`);
-    /// defaults to 1e-5.
+    /// defaults to 1e-5. [`ModelLoader::load_config`] and
+    /// [`ModelLoader::config_from_bytes`] give a `bert`, `roberta` or
+    /// `xlm-roberta` config without the key 1e-12, the default of
+    /// `transformers`.
     #[serde(
         default = "default_norm_eps",
         alias = "rms_norm_eps",
@@ -191,11 +194,12 @@ pub struct Lfm2Config {
     #[serde(default)]
     pub scale_attn_weights: Option<bool>,
     /// Encoders: the id that pads a batch, and the base of the RoBERTa
-    /// position ids.
+    /// position ids; a config without the key gets 0 for `bert` and 1 for
+    /// `roberta` and `xlm-roberta` when the model is built.
     #[serde(default)]
     pub pad_token_id: Option<u32>,
-    /// Encoders: rows in the token-type table; a config without the key has
-    /// none.
+    /// Encoders: rows in the token-type table; a config without the key
+    /// gets 2 when the model is built, as in `transformers`.
     #[serde(default)]
     pub type_vocab_size: Option<usize>,
     /// Encoders: `"absolute"` or a relative scheme; absent means absolute.
@@ -251,6 +255,25 @@ impl RopeConfig {
 
 fn default_norm_eps() -> f32 {
     1e-5
+}
+
+/// `layer_norm_eps` of a `transformers` encoder config that does not set it.
+const ENCODER_NORM_EPS: f32 = 1e-12;
+
+/// Gives an encoder config that has none of the keys behind `norm_eps` the
+/// epsilon `transformers` uses for it. The serde default cannot do this: it
+/// does not see the `model_type`.
+fn default_encoder_norm_eps(raw: &serde_json::Value, config: &mut LlamaConfig) {
+    let encoder = matches!(
+        config.model_type.as_deref(),
+        Some("bert" | "roberta" | "xlm-roberta")
+    );
+    let has_key = ["rms_norm_eps", "layer_norm_epsilon", "layer_norm_eps"]
+        .iter()
+        .any(|key| raw.get(key).is_some());
+    if encoder && !has_key {
+        config.norm_eps = ENCODER_NORM_EPS;
+    }
 }
 
 /// A `usize` that may be `null`, as 0: GPT-2 writes `"n_inner": null`.
@@ -444,8 +467,11 @@ impl ModelLoader {
     /// or inconsistent sizes. Error messages name the file and the field.
     pub fn load_config<P: AsRef<Path>>(path: P) -> Result<LlamaConfig, LoaderError> {
         let path = path.as_ref();
-        let config: LlamaConfig = read_json(path)?;
-        finish_config(path, config)
+        let mut bytes = Vec::new();
+        open_regular_file(path, Some(MAX_JSON_FILE_BYTES))?
+            .read_to_end(&mut bytes)
+            .map_err(|e| json_error(path, e))?;
+        Self::config_from_bytes(path, &bytes)
     }
 
     /// Parses and checks the bytes of a `config.json` that `origin` names,
@@ -456,8 +482,11 @@ impl ModelLoader {
     /// If the bytes are not a config or a size is zero, absurdly large or
     /// inconsistent; the message names `origin`.
     pub fn config_from_bytes(origin: &Path, bytes: &[u8]) -> Result<LlamaConfig, LoaderError> {
-        let config: LlamaConfig =
+        let mut config: LlamaConfig =
             serde_json::from_slice(bytes).map_err(|e| json_error(origin, e))?;
+        let raw: serde_json::Value =
+            serde_json::from_slice(bytes).map_err(|e| json_error(origin, e))?;
+        default_encoder_norm_eps(&raw, &mut config);
         finish_config(origin, config)
     }
 
@@ -1274,6 +1303,36 @@ mod tests {
         assert_eq!(c.position_embedding_type.as_deref(), Some("absolute"));
         assert_eq!(c.is_decoder, None);
         assert_eq!(c.add_cross_attention, None);
+    }
+
+    #[test]
+    fn an_encoder_config_without_layer_norm_eps_gets_1e_minus_12() {
+        let origin = Path::new("model/config.json");
+        let sizes = r#""hidden_size": 8, "intermediate_size": 16, "num_attention_heads": 2,
+            "num_hidden_layers": 1, "vocab_size": 32"#;
+        let read = |extra: &str| {
+            let text = format!("{{{sizes}, {extra}}}");
+            ModelLoader::config_from_bytes(origin, text.as_bytes())
+                .unwrap()
+                .norm_eps
+        };
+        for model_type in ["bert", "roberta", "xlm-roberta"] {
+            let kind = format!(r#""model_type": "{model_type}""#);
+            assert_eq!(read(&kind), 1e-12_f32, "{model_type}");
+            assert_eq!(
+                read(&format!(r#"{kind}, "layer_norm_eps": 3e-7"#)),
+                3e-7_f32,
+                "{model_type}"
+            );
+        }
+        // A decoder keeps the old default of 1e-5, with the key or without.
+        assert_eq!(read(r#""model_type": "llama""#), 1e-5_f32);
+        assert_eq!(read(r#""model_type": "gpt2""#), 1e-5_f32);
+        assert_eq!(read(r#""rope_theta": 10000.0"#), 1e-5_f32);
+        assert_eq!(
+            read(r#""model_type": "llama", "rms_norm_eps": 2e-6"#),
+            2e-6_f32
+        );
     }
 
     #[test]
