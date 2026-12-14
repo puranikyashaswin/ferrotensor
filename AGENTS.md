@@ -229,7 +229,8 @@ no `--json`.
 
 Code 2 covers: a missing model directory, `config.json` or data file; a
 checkpoint the model builder cannot load (a missing or misshapen weight, or a
-`config.json` feature the forward pass lacks: a `hidden_act` other than SiLU
+`config.json` feature the forward pass lacks: a `hidden_act` other than `silu`,
+`swish`, `gelu_new`, `gelu_pytorch_tanh`, `gelu_fast`, `gelu` or `relu`
 (for `gpt2`, an `activation_function` other than `gelu_new`, `gelu_pytorch_tanh`,
 `gelu_fast`, `gelu`, `relu` or `silu`, and `scale_attn_by_inverse_layer_idx`,
 `reorder_and_upcast_attn` or `scale_attn_weights: false`),
@@ -238,7 +239,7 @@ a `rope_scaling` or `rope_parameters` type other than `default` and `llama3`
 `factor`, `low_freq_factor` or `high_freq_factor`, or with no context length
 (`original_max_position_embeddings` in the object or the config, else
 `max_position_embeddings`), `use_sliding_window: true` for a `model_type` other than
-`mistral` and `qwen2`, a `sliding_attention` layer without a window, a head size above 128); a model
+`mistral`, `phi3` and `qwen2`, a `sliding_attention` layer without a window, a head size above 128); a model
 id that is not in the Hugging Face cache or whose snapshot has no `config.json` (`error` names the cache and
 `hf download <id>`); a flag
 value out of range; `serve` finding its address in use or not bindable (the
@@ -273,12 +274,14 @@ does not match the base); `export-gguf` refusing its input (an `--out` that
 exists, a `model_type` other than `llama` or `qwen2`, a config `family_spec`
 refuses such as scaled RoPE (Llama 3.1 and later: the
 model builder accepts it, the GGUF file cannot carry it), a sliding window (Qwen2
-with `use_sliding_window`: the builder runs it, the file has no window), a bias other than the query, key and value biases of a
+with `use_sliding_window`: the builder runs it, the file has no window), a `hidden_act`
+other than SiLU (`gelu`, `gelu_new`, `gelu_pytorch_tanh`, `gelu_fast` and `relu`
+run here, but llama.cpp runs SiLU; `pack` refuses it too), a bias other than the query, key and value biases of a
 `qwen2` model, a quantized base, a tokenizer that
 is neither byte-level BPE with the GPT-2, SmolLM or Qwen2 pre-tokenizer nor SentencePiece in
 TinyLlama's form, an adapter that
 does not match the base; with `--adapter-only`, which writes the adapter
-alone, a scaled RoPE, a sliding window, a bias and the tokenizer do not stop
+alone, a scaled RoPE, a sliding window, an activation, a bias and the tokenizer do not stop
 the export, and it refuses a PiSSA adapter, an adapter of the embeddings or
 of an `lm_head` tied to them, and alpha 0, which llama.cpp reads as scale
 1); and `pretrain` refusing a `--params` outside 1m to 2b or given with

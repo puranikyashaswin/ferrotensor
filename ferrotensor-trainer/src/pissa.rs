@@ -363,6 +363,18 @@ fn find_modules(
     targets: &[String],
     rank: usize,
 ) -> Result<Vec<Module>, String> {
+    // The model builder splits a fused weight into modules, so the rows of
+    // the checkpoint weight are not the outputs of one module, and a target
+    // such as `v_proj` would also select the whole `qkv_proj`.
+    if let Some(fused) = weights
+        .tensor_names()
+        .find(|n| n.ends_with(".qkv_proj.weight") || n.ends_with(".gate_up_proj.weight"))
+    {
+        return Err(format!(
+            "--lora-init pissa does not support fused qkv_proj or gate_up_proj checkpoints \
+             ({fused} found): the model builder splits them into separate modules"
+        ));
+    }
     let mut names: Vec<&str> = weights
         .tensor_names()
         .filter_map(|n| n.strip_suffix(".weight"))
@@ -1077,6 +1089,34 @@ mod tests {
             assert!(!refused.exists(), "{message}: a file was left behind");
             assert!(!scratch.0.join("refused.safetensors.tmp").exists());
         }
+    }
+
+    #[test]
+    fn a_fused_checkpoint_is_refused_before_any_weight_is_factored() {
+        let scratch = Scratch::new("fused");
+        let values = f32s(&with_spectrum(8, 5, &Q_SPECTRUM, 3));
+        let weights = checkpoint(
+            &scratch.0,
+            &[(
+                "model.layers.0.self_attn.qkv_proj.weight",
+                vec![8, 5],
+                values,
+            )],
+        );
+        let path = scratch.0.join("out.safetensors");
+        // `v_proj` is a substring of `qkv_proj`, so the default targets would
+        // have reached the fused weight.
+        let e =
+            prepare(&weights, &targets(&["q_proj", "v_proj"]), 2, 4.0, &path).expect_err("fused");
+        assert!(
+            e.contains("does not support fused qkv_proj or gate_up_proj checkpoints"),
+            "{e}"
+        );
+        assert!(
+            e.contains("model.layers.0.self_attn.qkv_proj.weight"),
+            "{e}"
+        );
+        assert!(!path.exists());
     }
 
     #[test]

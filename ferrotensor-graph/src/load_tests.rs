@@ -658,3 +658,409 @@ fn q4_load_keeps_the_tied_head_and_host_table_unquantised_without_the_file() {
     assert!(!values.is_empty() && values.len().is_multiple_of(VOCAB));
     assert!(values.iter().all(|v| v.is_finite()), "non-finite logits");
 }
+
+fn write_safetensors_f32(dir: &Path, tensors: &[(&str, Vec<usize>, Vec<f32>)]) {
+    let raw: Vec<(&str, Vec<usize>, Vec<u8>)> = tensors
+        .iter()
+        .map(|(name, shape, vals)| {
+            let bytes: Vec<u8> = vals.iter().flat_map(|v| v.to_le_bytes()).collect();
+            (*name, shape.clone(), bytes)
+        })
+        .collect();
+    let views: HashMap<String, safetensors::tensor::TensorView<'_>> = raw
+        .iter()
+        .map(|(name, shape, bytes)| {
+            (
+                (*name).to_string(),
+                safetensors::tensor::TensorView::new(Dtype::F32, shape.clone(), bytes)
+                    .expect("tensor view"),
+            )
+        })
+        .collect();
+    let encoded = safetensors::serialize(&views, &None).expect("serialize safetensors");
+    std::fs::write(dir.join("model.safetensors"), encoded).expect("write safetensors");
+}
+
+fn det_f32(n: usize, seed: u64) -> Vec<f32> {
+    random_bits(n, seed)
+        .into_iter()
+        .map(|b| (((b & 0xffff) as f32) / 65535.0 - 0.5) * 0.4)
+        .collect()
+}
+
+#[test]
+#[ignore = "needs a GPU"]
+fn fused_qkv_and_gate_up_checkpoint_matches_split_logits_bit_for_bit() {
+    let gpu = gpu();
+    let hidden = 8usize;
+    let n_heads = 4usize;
+    let kv_heads = 2usize;
+    let head_dim = hidden / n_heads;
+    let q_out = n_heads * head_dim;
+    let kv_out = kv_heads * head_dim;
+    let inter = 12usize;
+
+    let embed = det_f32(VOCAB * hidden, 10);
+    let q_w = det_f32(q_out * hidden, 11);
+    let k_w = det_f32(kv_out * hidden, 12);
+    let v_w = det_f32(kv_out * hidden, 13);
+    let q_b = det_f32(q_out, 14);
+    let k_b = det_f32(kv_out, 15);
+    let v_b = det_f32(kv_out, 16);
+    let o_w = det_f32(hidden * hidden, 17);
+    let gate_w = det_f32(inter * hidden, 18);
+    let up_w = det_f32(inter * hidden, 19);
+    let gate_b = det_f32(inter, 20);
+    let up_b = det_f32(inter, 21);
+    let down_w = det_f32(hidden * inter, 22);
+    let in_norm = vec![1.0f32; hidden];
+    let post_norm = vec![1.0f32; hidden];
+    let final_norm = vec![1.0f32; hidden];
+
+    let mut qkv_w = Vec::with_capacity((q_out + 2 * kv_out) * hidden);
+    qkv_w.extend_from_slice(&q_w);
+    qkv_w.extend_from_slice(&k_w);
+    qkv_w.extend_from_slice(&v_w);
+    let mut qkv_b = Vec::with_capacity(q_out + 2 * kv_out);
+    qkv_b.extend_from_slice(&q_b);
+    qkv_b.extend_from_slice(&k_b);
+    qkv_b.extend_from_slice(&v_b);
+
+    let mut gate_up_w = Vec::with_capacity(2 * inter * hidden);
+    gate_up_w.extend_from_slice(&gate_w);
+    gate_up_w.extend_from_slice(&up_w);
+    let mut gate_up_b = Vec::with_capacity(2 * inter);
+    gate_up_b.extend_from_slice(&gate_b);
+    gate_up_b.extend_from_slice(&up_b);
+
+    let split_dir = TempDir::new("split-qkv");
+    let fused_dir = TempDir::new("fused-qkv");
+    let base_cfg = |model_type: &str| {
+        serde_json::json!({
+            "model_type": model_type,
+            "hidden_size": hidden,
+            "intermediate_size": inter,
+            "num_attention_heads": n_heads,
+            "num_key_value_heads": kv_heads,
+            "num_hidden_layers": 1,
+            "vocab_size": VOCAB,
+            "rms_norm_eps": 1e-5,
+            "sliding_window": null,
+            "tie_word_embeddings": true,
+        })
+    };
+    std::fs::write(
+        split_dir.0.join("config.json"),
+        base_cfg("llama").to_string(),
+    )
+    .expect("write split config");
+    std::fs::write(
+        fused_dir.0.join("config.json"),
+        base_cfg("phi3").to_string(),
+    )
+    .expect("write fused config");
+
+    write_safetensors_f32(
+        &split_dir.0,
+        &[
+            (
+                "model.embed_tokens.weight",
+                vec![VOCAB, hidden],
+                embed.clone(),
+            ),
+            (
+                "model.layers.0.self_attn.q_proj.weight",
+                vec![q_out, hidden],
+                q_w,
+            ),
+            (
+                "model.layers.0.self_attn.k_proj.weight",
+                vec![kv_out, hidden],
+                k_w,
+            ),
+            (
+                "model.layers.0.self_attn.v_proj.weight",
+                vec![kv_out, hidden],
+                v_w,
+            ),
+            ("model.layers.0.self_attn.q_proj.bias", vec![q_out], q_b),
+            ("model.layers.0.self_attn.k_proj.bias", vec![kv_out], k_b),
+            ("model.layers.0.self_attn.v_proj.bias", vec![kv_out], v_b),
+            (
+                "model.layers.0.self_attn.o_proj.weight",
+                vec![hidden, hidden],
+                o_w.clone(),
+            ),
+            (
+                "model.layers.0.mlp.gate_proj.weight",
+                vec![inter, hidden],
+                gate_w,
+            ),
+            (
+                "model.layers.0.mlp.up_proj.weight",
+                vec![inter, hidden],
+                up_w,
+            ),
+            ("model.layers.0.mlp.gate_proj.bias", vec![inter], gate_b),
+            ("model.layers.0.mlp.up_proj.bias", vec![inter], up_b),
+            (
+                "model.layers.0.mlp.down_proj.weight",
+                vec![hidden, inter],
+                down_w.clone(),
+            ),
+            (
+                "model.layers.0.input_layernorm.weight",
+                vec![hidden],
+                in_norm.clone(),
+            ),
+            (
+                "model.layers.0.post_attention_layernorm.weight",
+                vec![hidden],
+                post_norm.clone(),
+            ),
+            ("model.norm.weight", vec![hidden], final_norm.clone()),
+        ],
+    );
+    write_safetensors_f32(
+        &fused_dir.0,
+        &[
+            ("model.embed_tokens.weight", vec![VOCAB, hidden], embed),
+            (
+                "model.layers.0.self_attn.qkv_proj.weight",
+                vec![q_out + 2 * kv_out, hidden],
+                qkv_w,
+            ),
+            (
+                "model.layers.0.self_attn.qkv_proj.bias",
+                vec![q_out + 2 * kv_out],
+                qkv_b,
+            ),
+            (
+                "model.layers.0.self_attn.o_proj.weight",
+                vec![hidden, hidden],
+                o_w,
+            ),
+            (
+                "model.layers.0.mlp.gate_up_proj.weight",
+                vec![2 * inter, hidden],
+                gate_up_w,
+            ),
+            (
+                "model.layers.0.mlp.gate_up_proj.bias",
+                vec![2 * inter],
+                gate_up_b,
+            ),
+            (
+                "model.layers.0.mlp.down_proj.weight",
+                vec![hidden, inter],
+                down_w,
+            ),
+            (
+                "model.layers.0.input_layernorm.weight",
+                vec![hidden],
+                in_norm,
+            ),
+            (
+                "model.layers.0.post_attention_layernorm.weight",
+                vec![hidden],
+                post_norm,
+            ),
+            ("model.norm.weight", vec![hidden], final_norm),
+        ],
+    );
+
+    for f16 in [false, true] {
+        let load = |dir: &Path| {
+            let cfg = ModelLoader::load_config(dir.join("config.json")).expect("cfg");
+            let mut w = WeightsContext::new();
+            w.load_model_dir(dir).expect("weights");
+            Lfm2ModelBuilder::new(gpu.ctx.clone(), gpu.engine.clone(), &w, cfg)
+                .with_f16_weights(f16)
+                .build()
+                .expect("build")
+        };
+        let split_model = load(&split_dir.0);
+        let fused_model = load(&fused_dir.0);
+        let a = split_model.forward(&gpu.engine, &[1, 2, 3], 0, None, None);
+        let b = fused_model.forward(&gpu.engine, &[1, 2, 3], 0, None, None);
+        let va = pollster::block_on(a.data.to_vec(&gpu.ctx)).expect("readback split");
+        let vb = pollster::block_on(b.data.to_vec(&gpu.ctx)).expect("readback fused");
+        assert_values_eq(&format!("fused vs split (f16={f16})"), &vb, &va);
+    }
+
+    // PEFT Phi-3 target names ("qkv_proj", "gate_up_proj") attach LoRA to all split projections.
+    let cfg = ModelLoader::load_config(fused_dir.0.join("config.json")).expect("cfg");
+    let mut w = WeightsContext::new();
+    w.load_model_dir(&fused_dir.0).expect("weights");
+    let lora_model = Lfm2ModelBuilder::new(gpu.ctx.clone(), gpu.engine.clone(), &w, cfg)
+        .with_lora(crate::model_builder::LoRaConfig {
+            rank: 2,
+            alpha: 4.0,
+            target_modules: vec!["qkv_proj".into(), "gate_up_proj".into()],
+        })
+        .build()
+        .expect("build with lora");
+    let Lfm2LayerOp::Attention(attn) = &lora_model.layers[0].op else {
+        panic!("expected attention");
+    };
+    assert!(attn.q_proj.lora.is_some());
+    assert!(attn.k_proj.lora.is_some());
+    assert!(attn.v_proj.lora.is_some());
+    assert!(lora_model.layers[0]
+        .mlp
+        .gate_proj
+        .as_ref()
+        .expect("gate")
+        .lora
+        .is_some());
+    assert!(lora_model.layers[0].mlp.up_proj.lora.is_some());
+}
+
+#[test]
+#[ignore = "needs a GPU"]
+fn geglu_gated_mlp_forward_and_backward_match_f64_reference() {
+    let gpu = gpu();
+    let dir = TempDir::new("geglu");
+    let config = serde_json::json!({
+        "model_type": "llama",
+        "hidden_act": "gelu_pytorch_tanh",
+        "hidden_size": HIDDEN,
+        "intermediate_size": FFN,
+        "num_attention_heads": HEADS,
+        "num_key_value_heads": HEADS,
+        "num_hidden_layers": 1,
+        "vocab_size": VOCAB,
+        "rms_norm_eps": 1e-5,
+        "tie_word_embeddings": true,
+    });
+    std::fs::write(dir.0.join("config.json"), config.to_string()).expect("config");
+
+    let gate_w = det_f32(FFN * HIDDEN, 31);
+    let up_w = det_f32(FFN * HIDDEN, 32);
+    let down_w = det_f32(HIDDEN * FFN, 33);
+    write_safetensors_f32(
+        &dir.0,
+        &[
+            (
+                "model.embed_tokens.weight",
+                vec![VOCAB, HIDDEN],
+                det_f32(VOCAB * HIDDEN, 30),
+            ),
+            (
+                "model.layers.0.self_attn.q_proj.weight",
+                vec![HIDDEN, HIDDEN],
+                det_f32(HIDDEN * HIDDEN, 34),
+            ),
+            (
+                "model.layers.0.self_attn.k_proj.weight",
+                vec![HIDDEN, HIDDEN],
+                det_f32(HIDDEN * HIDDEN, 35),
+            ),
+            (
+                "model.layers.0.self_attn.v_proj.weight",
+                vec![HIDDEN, HIDDEN],
+                det_f32(HIDDEN * HIDDEN, 36),
+            ),
+            (
+                "model.layers.0.self_attn.o_proj.weight",
+                vec![HIDDEN, HIDDEN],
+                det_f32(HIDDEN * HIDDEN, 37),
+            ),
+            (
+                "model.layers.0.mlp.gate_proj.weight",
+                vec![FFN, HIDDEN],
+                gate_w.clone(),
+            ),
+            (
+                "model.layers.0.mlp.up_proj.weight",
+                vec![FFN, HIDDEN],
+                up_w.clone(),
+            ),
+            (
+                "model.layers.0.mlp.down_proj.weight",
+                vec![HIDDEN, FFN],
+                down_w.clone(),
+            ),
+            (
+                "model.layers.0.input_layernorm.weight",
+                vec![HIDDEN],
+                vec![1.0f32; HIDDEN],
+            ),
+            (
+                "model.layers.0.post_attention_layernorm.weight",
+                vec![HIDDEN],
+                vec![1.0f32; HIDDEN],
+            ),
+            ("model.norm.weight", vec![HIDDEN], vec![1.0f32; HIDDEN]),
+        ],
+    );
+
+    let cfg = ModelLoader::load_config(dir.0.join("config.json")).expect("cfg");
+    let mut w = WeightsContext::new();
+    w.load_model_dir(&dir.0).expect("weights");
+    let mut model = Lfm2ModelBuilder::new(gpu.ctx.clone(), gpu.engine.clone(), &w, cfg)
+        .with_trainable_base(true)
+        .build()
+        .expect("build geglu");
+    assert_eq!(model.layers[0].mlp.act, crate::family::Act::GeluTanh);
+    // SiLU-specific fused decode must refuse non-SiLU MLPs cleanly.
+    assert!(!model.layers[0]
+        .mlp
+        .enable_fused_decode(&gpu.ctx, &gpu.engine)
+        .expect("fuse decode check"));
+
+    let x_vals = det_f32(2 * HIDDEN, 40);
+    let x = Tensor::new(
+        gpu.ctx.clone(),
+        UnifiedTensor::new(&gpu.ctx, &x_vals, &[2, HIDDEN]),
+    );
+    let y = model.layers[0].mlp.forward(&gpu.engine, &x);
+    let got = pollster::block_on(y.data.to_vec(&gpu.ctx)).expect("readback y");
+
+    // f64 reference: down(gelu_tanh(x @ gate^T) * (x @ up^T))
+    let c = (2.0f64 / std::f64::consts::PI).sqrt();
+    let mut want = vec![0.0f64; 2 * HIDDEN];
+    for r in 0..2 {
+        let mut h = [0.0f64; FFN];
+        for j in 0..FFN {
+            let mut g = 0.0f64;
+            let mut u = 0.0f64;
+            for k in 0..HIDDEN {
+                let xv = f64::from(x_vals[r * HIDDEN + k]);
+                g += xv * f64::from(gate_w[j * HIDDEN + k]);
+                u += xv * f64::from(up_w[j * HIDDEN + k]);
+            }
+            let gelu = 0.5 * g * (1.0 + (c * (g + 0.044715 * g * g * g)).tanh());
+            h[j] = gelu * u;
+        }
+        for o in 0..HIDDEN {
+            let mut s = 0.0f64;
+            for j in 0..FFN {
+                s += h[j] * f64::from(down_w[o * FFN + j]);
+            }
+            want[r * HIDDEN + o] = s;
+        }
+    }
+    for (i, (&g, &w)) in got.iter().zip(&want).enumerate() {
+        let err = (f64::from(g) - w).abs();
+        assert!(err < 1e-5, "geglu[{i}] got {g}, want {w}, err {err}");
+    }
+
+    // Backward produces finite non-zero gradients for gate, up and down weights.
+    y.backward(&gpu.engine);
+    let mlp = &model.layers[0].mlp;
+    for (label, param) in [
+        ("gate_proj", &mlp.gate_proj.as_ref().expect("gate").weight),
+        ("up_proj", &mlp.up_proj.weight),
+        ("down_proj", &mlp.down_proj.weight),
+    ] {
+        let grad_ref = param.grad.borrow();
+        let grad = grad_ref.as_ref().expect(label);
+        let vals = pollster::block_on(grad.to_vec(&gpu.ctx)).expect("readback grad");
+        assert!(
+            vals.iter().all(|v| v.is_finite()),
+            "{label} non-finite grad"
+        );
+        assert!(vals.iter().any(|v| v.abs() > 1e-7), "{label} all-zero grad");
+    }
+}

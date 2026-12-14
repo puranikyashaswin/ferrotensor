@@ -906,7 +906,8 @@ the weight's tensor in the model's GGUF; for `llama` the rows of `lora_b`
 of the query and key projections move as the weights' rows do. llama.cpp
 adds `alpha / rank * lora_b lora_a` to each weight, which is what the merged
 export adds. The adapter holds no positions, so a scaled RoPE or a sliding
-window in `config.json` does not stop it. A PiSSA adapter (trained on
+window in `config.json` does not stop it, and it carries no activation, so an
+activation other than SiLU does not either. A PiSSA adapter (trained on
 residual weights the model's GGUF does not hold), an adapter of the
 embeddings, one of an `lm_head` tied to them and one with alpha 0 (which
 llama.cpp reads as scale 1) are refused with exit code 2: export those
@@ -929,8 +930,8 @@ leaves out the leading `▁` where llama.cpp puts one, before text that starts
 with a space and, with `prepend_scheme` `first`, after a special token. An
 existing `--out`, any other
 `model_type`, a scaled `rope_scaling` or `rope_parameters` (Llama 3.1 and
-later: the training and `generate` paths run it, the GGUF file does not carry it), a sliding window (Qwen2 with `use_sliding_window`: the training and `generate` paths apply it, the GGUF file does not carry it), any other bias (every bias of a `llama`
-model), a quantized base and tensors without a llama.cpp name are refused too,
+later: the training and `generate` paths run it, the GGUF file does not carry it), a sliding window (Qwen2 with `use_sliding_window`: the training and `generate` paths apply it, the GGUF file does not carry it), a `hidden_act` other than SiLU (the forward pass also runs `gelu`, `gelu_new`, `gelu_pytorch_tanh`, `gelu_fast` and `relu`; llama.cpp runs a `llama` or `qwen2` MLP with SiLU), any other bias (every bias of a `llama`
+model), a quantized base and tensors without a llama.cpp name (a fused `qkv_proj` or `gate_up_proj`, which the forward pass loads) are refused too,
 with exit code 2. The file is written to the GGUF v3 specification.
 On the A10G run of 16 November 2026, llama.cpp (commit `9fba51d`, CPU build,
 `llama-simple`) loaded the SmolLM2-1.7B file of 218 tensors, and its greedy
@@ -971,8 +972,8 @@ untied `lm_head` is a linear and has a copy. The hash fields are placeholders
 that readers ignore. `--lora` keeps the adapter next to the base model, so
 llama.cpp and Ollama run the base model; use `export-gguf --lora` for a
 merged file. A PiSSA adapter, an existing `--out`, a tokenizer that
-`export-gguf` refuses and the other inputs `export-gguf` refuses exit with
-code 2. `--json` prints
+`export-gguf` refuses and the other inputs `export-gguf` refuses (such as a
+`hidden_act` other than SiLU) exit with code 2. `--json` prints
 `{"out_file", "gguf_tensors", "tail_tensors", "tail_bytes", "file_bytes"}`.
 
 ### Qwen4 mixture-of-experts models

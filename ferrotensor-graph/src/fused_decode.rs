@@ -584,6 +584,9 @@ impl MLP {
         if self.fused.decode.get().is_some() {
             return Ok(true);
         }
+        if self.act != crate::family::Act::Silu {
+            return Ok(false);
+        }
         let Some(gate_proj) = &self.gate_proj else {
             return Ok(false);
         };
@@ -637,6 +640,9 @@ impl MLP {
     /// the down projection, or `None` in the cases of
     /// [`forward_decode_fused`](Self::forward_decode_fused).
     fn decode_gated(&self, engine: &ComputeEngine, input: &Tensor) -> Option<Tensor> {
+        if self.act != crate::family::Act::Silu {
+            return None;
+        }
         let group = self.fused.decode.get()?;
         let gate = self.gate_proj.as_ref()?;
         let shape = input.data.shape.clone();

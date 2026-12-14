@@ -9,6 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 - `ferrotensor-backend`: add `DeviceProfile` and `CoopGeometry` (exposed via `WgpuContext::profile()`) to capture adapter backend, device class, unified-memory status, fixed subgroup size, cooperative-matrix geometry, workgroup limits, and dispatch-policy defaults once at device creation, wiring `ComputeEngine`, `DecodeMatvec`, and `Coop` to read the shared profile.
+- `ferrotensor-graph`: generalized gated MLP forward and backward passes to support all `Act` variants (`Silu`, `GeluTanh`, `GeluErf`, `Relu` for SwiGLU, GeGLU, and ReGLU), added fused `qkv_proj` and `gate_up_proj` checkpoint loading (splitting row-major PyTorch weights and optional biases into separate projections with f32, f16, q4, q8, and LoRA support), and enabled `phi3` sliding-window attention in `family_spec`.
 
 ### Changed
 - `ferrotensor-backend`: parallelize `cross_entropy_loss`, `cross_entropy_backward`, `rms_norm_residual` and `top_k` to 256-thread workgroup reductions (removing the O(V^2) scan in `cross_entropy_backward` and single-thread loops in the other three, and fixing `-1e9` max initialization in cross-entropy), and remove the unused `fp32_to_fp16` / `fp16_to_fp32` dead kernels from `kernels.wgsl` (-82 lines of WGSL).

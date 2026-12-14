@@ -785,7 +785,7 @@ mod tests {
     #[test]
     fn export_refuses_a_config_the_builder_refuses_before_writing() {
         let config: Lfm2Config = serde_json::from_value(serde_json::json!({
-            "hidden_act": "gelu",
+            "hidden_act": "quick_gelu",
             "hidden_size": 8,
             "intermediate_size": 16,
             "max_position_embeddings": 128,
@@ -803,7 +803,7 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(
-            error.contains("hidden_act \"gelu\" is not supported"),
+            error.contains("hidden_act \"quick_gelu\" is not supported"),
             "{error}"
         );
         assert!(!dir.exists(), "nothing is written");
