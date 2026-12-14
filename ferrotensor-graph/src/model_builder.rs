@@ -1253,18 +1253,16 @@ pub fn load_lfm2_model(
 
 /// Whether the LoRA target `target` selects the module `module_name`.
 ///
-/// A split module is named by its own projection (`q_proj`, `lm_head`), and a
-/// target selects it when it is a substring of that name, as it always has.
-/// A module cut out of a fused weight is named `fused.own` (`qkv_proj.k_proj`,
-/// `gate_up_proj.up_proj`). It is selected by the name of the fused weight,
-/// which must match whole, or by a substring of its own name. The fused name
-/// is never searched for a substring: `v_proj` is inside `qkv_proj` and
-/// `up_proj` is inside `gate_up_proj`, but neither may select the wrong
-/// parts.
+/// A target is a substring of the module name, except for a part cut out of a
+/// fused weight (`qkv_proj.k_proj`, `gate_up_proj.up_proj`), which a target
+/// selects only by the whole fused name or as a substring of its own name,
+/// because `v_proj` is inside `qkv_proj` and `up_proj` inside `gate_up_proj`.
 fn lora_target_matches(target: &str, module_name: &str) -> bool {
-    match module_name.rsplit_once('.') {
-        Some((fused, own)) => target == fused || own.contains(target),
-        None => module_name.contains(target),
+    match module_name.split_once('.') {
+        Some((fused @ ("qkv_proj" | "gate_up_proj"), own)) => {
+            target == fused || own.contains(target)
+        }
+        _ => module_name.contains(target),
     }
 }
 
@@ -1368,6 +1366,20 @@ mod tests {
         assert_eq!(lora_selected(&["gate_up_proj"], &fused), &fused[3..]);
         // A shorter piece of the fused name selects nothing in it.
         assert!(lora_selected(&["kv_proj", "qkv"], &fused).is_empty());
+        // GPT-2 names carry a dot too, and are matched by substring as before.
+        let gpt2 = [
+            "c_attn.q_proj",
+            "c_attn.k_proj",
+            "c_attn.v_proj",
+            "attn.c_proj",
+            "mlp.c_fc",
+            "mlp.c_proj",
+        ];
+        assert_eq!(lora_selected(&["attn.c_proj"], &gpt2), ["attn.c_proj"]);
+        assert_eq!(lora_selected(&["mlp.c_fc"], &gpt2), ["mlp.c_fc"]);
+        assert_eq!(lora_selected(&["mlp.c_proj"], &gpt2), ["mlp.c_proj"]);
+        assert_eq!(lora_selected(&["c_attn"], &gpt2), &gpt2[..3]);
+        assert_eq!(lora_selected(&["v_proj"], &gpt2), ["c_attn.v_proj"]);
         // Substring targets of a split name keep working, as on develop.
         assert!(lora_target_matches("proj", "q_proj"));
         assert!(lora_target_matches("head", "lm_head"));
