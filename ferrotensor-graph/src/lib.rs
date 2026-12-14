@@ -12,6 +12,7 @@ use std::sync::Arc;
 
 pub mod classifier;
 pub mod dropout;
+pub mod encoder;
 pub mod family;
 pub mod flash_attention;
 pub mod fused;
@@ -25,6 +26,7 @@ pub mod qwen4;
 pub mod rope;
 
 pub use classifier::{mean_pool_matrix, ClassifierHead};
+pub use encoder::{EncodeError, EncoderModel};
 pub use flash_attention::{
     AttentionMask, FlashAttention, FlashAttentionGrads, GroupedQueryAttention,
     KVCache as FlashKVCache, MultiQueryAttention, SlidingWindowAttention,

@@ -37,6 +37,7 @@
 //! ([`Lfm2ModelBuilder::with_q8_weights`]). Pre-quantized checkpoints (`<name>.scales` tensors) are
 //! rejected.
 
+use crate::encoder::{EncoderBlock, EncoderModel, HostEmbeddings, PositionScheme};
 use crate::family::{family_spec, FamilySpec, LayerKind, NormKind, Positions};
 use crate::lfm::{Lfm2Block, Lfm2Conv, Lfm2LayerOp, Lfm2Model};
 use crate::{Attention, FusedSlot, Linear, LoRAAdapter, RMSNorm, MLP};
@@ -1073,6 +1074,186 @@ impl<'a> Lfm2ModelBuilder<'a> {
         })
     }
 
+    /// The checkpoint's prefix for the encoder names: `roberta.` or `bert.`
+    /// for a file with a task head, empty for a base `XLMRobertaModel` or
+    /// `BertModel` file.
+    fn encoder_prefix(&self) -> Result<&'static str> {
+        encoder_prefix_of(|name| self.has(name))
+    }
+
+    /// `{prefix}.weight` and `{prefix}.bias` of a linear layer, which an
+    /// encoder always has: a bias that [`build_linear`](Self::build_linear)
+    /// would skip as absent is an error here, since dropping it changes every
+    /// output.
+    fn build_biased_linear(&self, prefix: &str, expected: [usize; 2]) -> Result<Linear> {
+        let linear = self.build_linear(prefix, prefix, 0)?;
+        if linear.bias.is_none() {
+            return Err(BuildError(format!("{prefix}.bias is missing")));
+        }
+        let shape = &linear.weight.data.shape;
+        if shape[..] != expected {
+            return Err(BuildError(format!(
+                "{prefix}.weight has shape {:?} after the transpose, expected {expected:?}",
+                shape
+            )));
+        }
+        Ok(linear)
+    }
+
+    /// A host table of `expected_rows` rows and `hidden` columns, rounded
+    /// through f16 when the weights are stored as f16.
+    fn read_host_table(&self, name: &str, expected_rows: Option<usize>) -> Result<Vec<f32>> {
+        let (mut data, shape) = self.read(name)?;
+        let hidden = self.config.hidden_size;
+        let [rows, width] = shape[..] else {
+            return Err(BuildError(format!("{name} must be 2-D, got {shape:?}")));
+        };
+        if width != hidden || rows == 0 || expected_rows.is_some_and(|n| n != rows) {
+            let want = expected_rows.map_or("rows".to_string(), |n| n.to_string());
+            return Err(BuildError(format!(
+                "{name} has shape {shape:?}, expected [{want}, {hidden}]"
+            )));
+        }
+        if self.linear_dtype() == DType::FP16 {
+            // The values the f16 weights of the layers are rounded to, as
+            // `load_embeddings` does for a decoder.
+            UnifiedTensor::round_through_f16(&mut data);
+        }
+        Ok(data)
+    }
+
+    /// One post-norm encoder layer. `ckpt` is `{prefix}encoder.layer.N`.
+    fn build_encoder_layer(&self, spec: &FamilySpec, ckpt: &str) -> Result<EncoderBlock> {
+        let names = &spec.names;
+        let hidden = self.config.hidden_size;
+        let inner = self.config.intermediate_size;
+        let n_heads = self.config.num_attention_heads;
+        let [q, k, v, o] = names.attn_proj;
+        let attn = format!("{ckpt}.{}", names.attn);
+        let [_, up, down] = names.mlp_proj;
+        let attention = Attention {
+            q_proj: self.build_biased_linear(&format!("{attn}.{q}"), [hidden, hidden])?,
+            k_proj: self.build_biased_linear(&format!("{attn}.{k}"), [hidden, hidden])?,
+            v_proj: self.build_biased_linear(&format!("{attn}.{v}"), [hidden, hidden])?,
+            o_proj: self.build_biased_linear(&format!("{attn}.{o}"), [hidden, hidden])?,
+            n_heads,
+            head_dim: hidden / n_heads,
+            num_kv_heads: n_heads,
+            dropout_prob: 0.0,
+            rope_theta: spec.rope_theta as f32,
+            rope_inv_freq: None,
+            q_norm: None,
+            k_norm: None,
+            window: None,
+            rope: false,
+            fused: FusedSlot::default(),
+        };
+        let mlp = MLP {
+            gate_proj: None,
+            up_proj: self.build_biased_linear(&format!("{ckpt}.{up}"), [hidden, inner])?,
+            down_proj: self.build_biased_linear(&format!("{ckpt}.{down}"), [inner, hidden])?,
+            act: spec.act,
+            fused: FusedSlot::default(),
+        };
+        Ok(EncoderBlock {
+            attn: attention,
+            attn_norm: self.build_layer_norm(&format!("{ckpt}.{}", names.operator_norm))?,
+            mlp,
+            mlp_norm: self.build_layer_norm(&format!("{ckpt}.{}", names.ffn_norm))?,
+        })
+    }
+
+    /// Build a BERT-style encoder (`bert`, `roberta`, `xlm-roberta`) for
+    /// inference, with f32 or f16 weights.
+    ///
+    /// # Errors
+    /// A [`BuildError`] for a decoder checkpoint, 4-bit or 8-bit weights, LoRA
+    /// adapters, a missing tensor (a linear layer without its bias included)
+    /// or a tensor of the wrong shape.
+    pub fn build_encoder(self) -> Result<EncoderModel> {
+        let spec = family_spec(&self.config)?;
+        if !spec.is_encoder() {
+            return Err(BuildError(format!(
+                "model_type {} is not an encoder: build_encoder takes bert, roberta and xlm-roberta",
+                self.config.model_type.as_deref().unwrap_or("(none)")
+            )));
+        }
+        if self.q4.is_some() || self.q8 {
+            return Err(BuildError(
+                "4-bit and 8-bit weights are not supported for encoders".into(),
+            ));
+        }
+        if self.lora_config.is_some() {
+            return Err(BuildError(
+                "LoRA adapters are not supported for encoders".into(),
+            ));
+        }
+        let Some(pad_id) = self.config.pad_token_id else {
+            return Err(BuildError("pad_token_id is missing".into()));
+        };
+        let hidden = self.config.hidden_size;
+        let vocab = self.config.vocab_size;
+        let p = self.encoder_prefix()?;
+        log::info!(
+            "building encoder with {} layers",
+            self.config.num_hidden_layers
+        );
+
+        let word_table = self.read_host_table(
+            &format!("{p}embeddings.word_embeddings.weight"),
+            Some(vocab),
+        )?;
+        let position_name = format!("{p}embeddings.position_embeddings.weight");
+        let position_table =
+            self.read_host_table(&position_name, self.config.max_position_embeddings)?;
+        let positions = position_table.len() / hidden;
+        let types = self.config.type_vocab_size.unwrap_or(0);
+        let mut type_table = self.read_host_table(
+            &format!("{p}embeddings.token_type_embeddings.weight"),
+            Some(types),
+        )?;
+        type_table.truncate(hidden);
+        // A padding row of the word table must exist, and the position of a
+        // pad must too.
+        let position_scheme = if self.config.model_type.as_deref() == Some("bert") {
+            PositionScheme::Bert
+        } else {
+            PositionScheme::Roberta {
+                padding_idx: pad_id,
+            }
+        };
+        if pad_id as usize >= vocab
+            || (matches!(position_scheme, PositionScheme::Roberta { .. })
+                && pad_id as usize >= positions)
+        {
+            return Err(BuildError(format!(
+                "pad_token_id {pad_id} is outside the word table ({vocab} rows) or the position table ({positions} rows)"
+            )));
+        }
+
+        let embedding_norm = self.build_layer_norm(&format!("{p}embeddings.LayerNorm"))?;
+        let mut layers = Vec::with_capacity(self.config.num_hidden_layers);
+        for i in 0..self.config.num_hidden_layers {
+            let ckpt = format!("{p}{}.{i}", spec.names.layers);
+            layers.push(self.build_encoder_layer(&spec, &ckpt)?);
+        }
+        Ok(EncoderModel {
+            host: HostEmbeddings {
+                word_table,
+                vocab,
+                hidden,
+                position_table,
+                positions,
+                type_row: type_table,
+                position_scheme,
+                pad_id,
+            },
+            embedding_norm,
+            layers,
+            ctx: self.ctx.clone(),
+        })
+    }
+
     /// Build the complete model, or explain which weight or setting is
     /// missing or unsupported.
     pub fn build(self) -> Result<Lfm2Model> {
@@ -1207,6 +1388,21 @@ impl<'a> Lfm2ModelBuilder<'a> {
     }
 }
 
+/// The prefix of an encoder checkpoint's names: the first of `roberta.`,
+/// `bert.` and the empty prefix whose word table `has` finds.
+fn encoder_prefix_of(has: impl Fn(&str) -> Result<bool>) -> Result<&'static str> {
+    for prefix in ["roberta.", "bert.", ""] {
+        if has(&format!("{prefix}embeddings.word_embeddings.weight"))? {
+            return Ok(prefix);
+        }
+    }
+    Err(BuildError(
+        "no encoder word embedding (roberta.embeddings.word_embeddings.weight, \
+         bert.embeddings.word_embeddings.weight or embeddings.word_embeddings.weight)"
+            .into(),
+    ))
+}
+
 /// Splits the row-major matrix `data` of `rows` rows and `3 * width` columns
 /// into three `[rows, width]` matrices by columns: the q, k and v of a GPT-2
 /// `c_attn`. A bias is one row.
@@ -1296,8 +1492,37 @@ fn lora_seed(layer_seed: u64, module_name: &str) -> u64 {
 #[allow(clippy::expect_used)]
 mod tests {
     use super::{
-        lora_seed, lora_target_matches, module_matches, split_columns, Q4Group, Q4Selection,
+        encoder_prefix_of, lora_seed, lora_target_matches, module_matches, split_columns,
+        BuildError, Q4Group, Q4Selection,
     };
+
+    /// The prefix `encoder_prefix_of` finds in a checkpoint that holds
+    /// `names`.
+    fn prefix_in(names: &[&str]) -> Result<&'static str, BuildError> {
+        encoder_prefix_of(|name| Ok(names.contains(&name)))
+    }
+
+    #[test]
+    fn the_encoder_prefix_is_the_first_word_table_found() {
+        let word = |prefix: &str| format!("{prefix}embeddings.word_embeddings.weight");
+        assert_eq!(prefix_in(&[&word("roberta.")]), Ok("roberta."));
+        assert_eq!(prefix_in(&[&word("bert.")]), Ok("bert."));
+        assert_eq!(prefix_in(&[&word("")]), Ok(""));
+        // The order is roberta, bert, none.
+        assert_eq!(prefix_in(&[&word(""), &word("bert.")]), Ok("bert."));
+        assert_eq!(
+            prefix_in(&[&word("bert."), &word("roberta.")]),
+            Ok("roberta.")
+        );
+        // A checkpoint with a task head but no word table has none of them.
+        let err = prefix_in(&["roberta.pooler.dense.weight", "lm_head.dense.weight"])
+            .expect_err("no word table");
+        assert!(err.0.contains("roberta.embeddings.word_embeddings.weight"));
+        assert!(err.0.contains("bert.embeddings.word_embeddings.weight"));
+        // A failed lookup is passed on.
+        let failed = encoder_prefix_of(|_| Err(BuildError("cannot read".into())));
+        assert_eq!(failed, Err(BuildError("cannot read".into())));
+    }
 
     #[test]
     fn lora_seed_is_pinned() {
