@@ -1598,10 +1598,14 @@ Stdout carries reply lines only.
 Exit codes: 0 when stdin ended and every reply was written. 2 for a start
 failure the caller fixes: a bad flag, a missing model, a checkpoint that is not
 an encoder, `--stdio` together with `--input`; at the start the error is one
-`{"error": ...}` line on stdout. 1 for a failed readback from the GPU, which
-writes its error line first and then ends, because a lost device does not come
-back, for a failed write to stdout, and for a GPU wait past its limit. 101 is a
-wgpu panic after a lost device, with no JSON. On the small test model, the
+`{"error": ...}` line on stdout. 1 for a failed readback from the GPU: the
+request gets its one error line, with its `id`, and the process ends, because a
+lost device does not come back; stdout gets no second line, and the message goes
+to stderr. 1 also for a failed write to stdout, such as a reader that closed the
+pipe: the process ends at once, writes nothing more to stdout and puts the
+message on stderr. A failed read of stdin ends it with 1 and one `{"error":
+...}` line, which has no `id` because no request failed. 1 for a GPU wait past
+its limit. 101 is a wgpu panic after a lost device, with no JSON. On the small test model, the
 vectors of two requests match the Python reference within 1.2e-7 with f32
 weights (software Vulkan on Linux arm64; `ferrotensor-cli/tests/cli_e2e.rs`,
 run with `FERROTENSOR_XLMR_FIXTURE` set).

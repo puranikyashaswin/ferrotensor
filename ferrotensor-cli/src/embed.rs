@@ -48,6 +48,21 @@ impl EmbedArgs {
     }
 }
 
+/// A failure that `embed --stdio` has already put on stdout as the error line
+/// of its request, or could not, because stdout itself failed. `main` prints
+/// it on stderr only, so that stdout never gets a second line without an `id`
+/// and a closed pipe is not written to again. It exits with code 1.
+#[derive(Debug)]
+pub(crate) struct Reported(String);
+
+impl std::fmt::Display for Reported {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for Reported {}
+
 /// Most bytes in one request line, the same as the body of an HTTP request to
 /// `serve`.
 const MAX_LINE_BYTES: usize = 16 * 1024 * 1024;
@@ -146,7 +161,9 @@ enum LineRead {
 /// fake `embed`. Every reply is flushed before the next line is read.
 ///
 /// # Errors
-/// A failed read or write, and a device error from `embed` after its error line.
+/// A failed read, a failed write to `output` (a [`Reported`] error, since
+/// there is no stdout to tell), and a device error from `embed` after its
+/// one error line (also a [`Reported`] error).
 fn serve_lines<R, W, F>(mut input: R, mut output: W, mut embed: F) -> Result<()>
 where
     R: BufRead,
@@ -188,21 +205,25 @@ where
                 write_json_line(&mut output, &error_line(&request.id, &error.to_string()))?;
             }
             Err(error) => {
-                // The device does not come back, so the loop ends here.
-                write_json_line(&mut output, &error_line(&request.id, &error.to_string()))?;
-                return Err(error.into());
+                // The device does not come back, so the loop ends here. The
+                // error line above is the only one this request gets.
+                let message = error.to_string();
+                write_json_line(&mut output, &error_line(&request.id, &message))?;
+                return Err(Box::new(Reported(message)));
             }
         }
     }
 }
 
 /// Writes `value` and a newline, and flushes, so that a caller that waits for
-/// its reply never waits on a buffer and a closed pipe fails at once.
+/// its reply never waits on a buffer and a closed pipe fails at once. A
+/// failure is a [`Reported`] error: there is no line to write about it.
 fn write_json_line(output: &mut impl Write, value: &Value) -> Result<()> {
-    serde_json::to_writer(&mut *output, value)?;
-    output.write_all(b"\n")?;
-    output.flush()?;
-    Ok(())
+    let written = serde_json::to_writer(&mut *output, value)
+        .map_err(io::Error::from)
+        .and_then(|()| output.write_all(b"\n"))
+        .and_then(|()| output.flush());
+    written.map_err(|e| Reported(format!("cannot write to stdout: {e}")).into())
 }
 
 /// Reads one line into `buf` without its `\n`. A line of more than `limit`
@@ -642,6 +663,67 @@ mod tests {
         assert!(
             error.as_ref().is_some_and(|e| !e.is::<crate::Unmet>()),
             "a device error is not an exit-2 error: {error:?}"
+        );
+        // The request has its one error line; `main` must not add a second.
+        assert!(
+            error.as_ref().is_some_and(|e| e.is::<Reported>()),
+            "the error is marked as reported: {error:?}"
+        );
+    }
+
+    /// A stdout that the reader has closed.
+    struct ClosedPipe;
+
+    impl Write for ClosedPipe {
+        fn write(&mut self, _: &[u8]) -> io::Result<usize> {
+            Err(io::Error::from(io::ErrorKind::BrokenPipe))
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Err(io::Error::from(io::ErrorKind::BrokenPipe))
+        }
+    }
+
+    #[test]
+    fn a_closed_stdout_ends_the_loop_with_a_reported_error_after_one_request() {
+        let input = "{\"id\": 1, \"texts\": [\"a\"]}\n{\"id\": 2, \"texts\": [\"b\"]}\n";
+        let mut calls = 0_usize;
+        let outcome = serve_lines(input.as_bytes(), ClosedPipe, |texts| {
+            calls += 1;
+            fake_embed(texts)
+        });
+        assert_eq!(calls, 1, "the second request is not run");
+        let error = outcome.err();
+        assert!(
+            error.as_ref().is_some_and(|e| e.is::<Reported>()),
+            "a failed write is a reported error: {error:?}"
+        );
+        assert!(
+            error
+                .as_ref()
+                .is_some_and(|e| e.to_string().contains("cannot write to stdout")),
+            "{error:?}"
+        );
+        // The same when the line that fails is the error line of a device error.
+        let outcome = serve_lines(input.as_bytes(), ClosedPipe, |_| {
+            Err(EmbedError::Device(
+                ferrotensor_graph::EncodeError::Internal("gpu gone".into()),
+            ))
+        });
+        let error = outcome.err();
+        assert!(
+            error
+                .as_ref()
+                .is_some_and(|e| e.is::<Reported>() && e.to_string().contains("stdout")),
+            "{error:?}"
+        );
+    }
+
+    #[test]
+    fn a_reported_error_exits_with_1_not_2() {
+        assert_eq!(
+            crate::Exit::for_error(&Reported("gpu gone".to_string())),
+            crate::Exit::RuntimeError
         );
     }
 

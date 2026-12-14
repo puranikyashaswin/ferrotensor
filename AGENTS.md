@@ -205,7 +205,11 @@ is `null`. On an error stdout carries `{"error": "<message>"}` instead.
 `chat` is the one command that prints more than one object: it reads one
 user message per line of stdin and writes one JSON line per reply, so read
 stdout line by line. An error ends the session with a one-line
-`{"error": ...}` object.
+`{"error": ...}` object. `embed --stdio` also writes one line per request. A
+request that fails gets one `{"id": ..., "error": ...}` line and the loop goes
+on; after a device error the loop ends with exit code 1 and no second line on
+stdout. A failed write to stdout (the reader closed the pipe) ends it with exit
+code 1, with the message on stderr only.
 
 ### GPU time by kernel (`--profile`)
 

@@ -879,6 +879,16 @@ fn install_gpu_memory_hint() {
     }));
 }
 
+/// Prints the error object of a failed command. `println!` panics when stdout
+/// is closed, and that would turn exit code 1 into 101; a failed write is told
+/// on stderr instead.
+fn print_error_line(text: &str) {
+    use std::io::Write as _;
+    if let Err(e) = writeln!(std::io::stdout(), "{text}") {
+        eprintln!("error: cannot write the error to stdout: {e}");
+    }
+}
+
 fn main() {
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("warn")).init();
     install_gpu_memory_hint();
@@ -916,7 +926,9 @@ fn main() {
             if let Some(i) = interrupted {
                 eprintln!("{}", i.hint());
             }
-            if json {
+            // A failure of `embed --stdio` that its error line already told,
+            // or that stdout itself caused, goes to stderr only.
+            if json && !e.is::<embed::Reported>() {
                 let mut error = serde_json::json!({ "error": e.to_string() });
                 if let Some(i) = interrupted {
                     error["step"] = serde_json::json!(i.step);
@@ -924,9 +936,9 @@ fn main() {
                     error["resume"] = serde_json::json!(i.resume);
                 }
                 if one_line {
-                    println!("{error}");
+                    print_error_line(&error.to_string());
                 } else {
-                    println!("{error:#}");
+                    print_error_line(&format!("{error:#}"));
                 }
             } else if interrupted.is_none() {
                 eprintln!("error: {e}");
