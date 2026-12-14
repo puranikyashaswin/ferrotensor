@@ -320,7 +320,7 @@ refusing a model whose `model_type` is not `bert`, `roberta` or `xlm-roberta`, a
 `--batch-size` of 0 or above the smaller of 4096 divided by the number of attention
 heads and 1024, a `--max-length` below 3 or above the model's position table, a
 `sentence_bert_config.json` that is not JSON, whose `max_seq_length` is not a whole
-number, or is out of that range, an input line that is empty or, in a `.jsonl` file, has no string `text`
+number (`null` counts as absent), or is out of that range, an input line that is empty or, in a `.jsonl` file, has no string `text`
 (`error` names the line), an `--input` that is neither `.txt` nor `.jsonl`, input that
 is not UTF-8, a text that encodes to more tokens than one GPU buffer holds, and
 `--q4-weights` or `--q8-weights`, `--stdio` together with `--input`, and `serve` refusing `--lora`, `--prompt-cache` or `--read-ahead` on an encoder and `--batch-size` or `--max-length` on a decoder. Embedding no text at all is not an error. clap's usage errors

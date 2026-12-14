@@ -1538,7 +1538,8 @@ cargo run -p ferrotensor-cli --release -- embed \
 The tokenizer adds the special tokens of its own template. `--max-length N`
 cuts a text to N tokens, the special tokens included, and defaults to
 `max_seq_length` in the model's `sentence_bert_config.json` when that file
-exists, else to what the position table holds. Texts run in batches of at
+has the key with a number (a `null` counts as absent), else to what the position
+table holds. Texts run in batches of at
 most `--batch-size` (default 32), sorted by length so that a batch holds texts
 of similar size, with the order of the input restored in the output. A batch
 also stays within a token budget derived from the GPU's buffer limits, and a

@@ -278,7 +278,8 @@ fn resolve_max_length(dir: &Path, given: Option<usize>, model_max: usize) -> Res
 }
 
 /// `max_seq_length` of the `sentence_bert_config.json` in `dir`, when the file
-/// has the key.
+/// has the key with a number. A `null` counts as absent: sentence-transformers
+/// writes it for a model with no maximum length.
 ///
 /// # Errors
 ///
@@ -292,7 +293,7 @@ fn sentence_bert_max_length(dir: &Path) -> Result<Option<usize>> {
     let text = std::fs::read_to_string(&path)?;
     let json: serde_json::Value = serde_json::from_str(&text)
         .map_err(|e| unmet(format!("{} is not valid JSON: {e}", path.display())))?;
-    let Some(value) = json.get("max_seq_length") else {
+    let Some(value) = json.get("max_seq_length").filter(|value| !value.is_null()) else {
         return Ok(None);
     };
     value
@@ -578,6 +579,40 @@ mod tests {
         assert_eq!(sentence_bert_max_length(&dir)?, Some(512));
         std::fs::write(&file, "{\"do_lower_case\": true}")?;
         assert_eq!(sentence_bert_max_length(&dir)?, None);
+        std::fs::remove_dir_all(&dir)?;
+        Ok(())
+    }
+
+    #[test]
+    fn a_null_max_seq_length_counts_as_absent_and_leaves_the_model_maximum() -> Result<()> {
+        let dir =
+            std::env::temp_dir().join(format!("ferrotensor-embed-null-{}", std::process::id()));
+        std::fs::create_dir_all(&dir)?;
+        let file = dir.join("sentence_bert_config.json");
+        // sentence-transformers writes null when the model has no maximum length.
+        std::fs::write(
+            &file,
+            "{\"max_seq_length\": null, \"do_lower_case\": false}",
+        )?;
+        assert_eq!(sentence_bert_max_length(&dir)?, None);
+        assert_eq!(resolve_max_length(&dir, None, 64)?, 64);
+        // Absent: the same. A number: it is the limit.
+        std::fs::write(&file, "{\"do_lower_case\": false}")?;
+        assert_eq!(resolve_max_length(&dir, None, 64)?, 64);
+        std::fs::write(&file, "{\"max_seq_length\": 32}")?;
+        assert_eq!(resolve_max_length(&dir, None, 64)?, 32);
+        // The three bad values stay refused, with exit code 2.
+        for text in [
+            "{\"max_seq_length\": -1}",
+            "{\"max_seq_length\": 1.5}",
+            "{\"max_seq_length\": \"512\"}",
+        ] {
+            std::fs::write(&file, text)?;
+            let error = resolve_max_length(&dir, None, 64)
+                .err()
+                .ok_or("a bad max_seq_length was accepted")?;
+            assert!(error.downcast_ref::<crate::Unmet>().is_some(), "{text}");
+        }
         std::fs::remove_dir_all(&dir)?;
         Ok(())
     }
