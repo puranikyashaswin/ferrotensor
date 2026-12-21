@@ -848,7 +848,8 @@ impl ComputeEngine {
         ep: Epilogue,
     ) {
         if self.q4_fast_routes(ctx, b, k) && ep == Epilogue::STORE {
-            let config = self.q4_fast_config(ctx, n);
+            let group = b.q4_group().map_or(64, |g| g.size() as u32);
+            let config = self.q4_fast_config(ctx, n, group);
             self.matvec_q4_fast_with(ctx, config, (k, n), [a, b, out]);
             return;
         }

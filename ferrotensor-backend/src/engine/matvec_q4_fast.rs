@@ -1,5 +1,6 @@
-//! The 4-bit matvec for groups of 64, one simdgroup per few columns: the
-//! product of every 4-bit linear layer when decoding one token or a few rows.
+//! The 4-bit matvec for groups of 32 to 256, one simdgroup per few columns:
+//! the product of every 4-bit linear layer when decoding one token or a few
+//! rows. The router sends it groups of 64 on Apple GPUs only.
 
 use super::{grid, immediate_params, uniform, ComputeEngine, Kernel};
 use crate::kernel_timing::KernelLabel;
@@ -27,6 +28,9 @@ pub struct Q4FastConfig {
     pub blocks: u32,
     /// Whether the 32 sums of a column are added by `subgroupAdd`.
     pub subgroup: bool,
+    /// Weights per scale of the tensor: 32, 64, 128 or 256. A thread reads 32
+    /// codes at a time under one scale, so a group of 16 does not fit.
+    pub group: u32,
 }
 
 impl Q4FastConfig {
@@ -66,6 +70,7 @@ fn emit_q4_wgsl(c: Q4FastConfig, rows_m: Option<u32>) -> String {
         "matvec_q4_fast"
     };
     let rows = c.rows;
+    let lg = c.group.trailing_zeros();
     let sg = c.simdgroups;
     let threads = sg * LANES;
     let mut w = String::with_capacity(2048);
@@ -74,6 +79,7 @@ fn emit_q4_wgsl(c: Q4FastConfig, rows_m: Option<u32>) -> String {
         "\
 const MQF_R: u32 = {rows}u;
 const MQF_SG: u32 = {sg}u;
+const MQF_LG: u32 = {lg}u;
 "
     );
     match rows_m {
@@ -152,7 +158,7 @@ fn {entry}(
                     let c = min(col0 + r, n - 1u);
                     let at = c * k + i;
                     let w = mqf_w[at >> 5u];
-                    let sm = unpack2x16float(mqf_s[scales + (at >> 6u)]);
+                    let sm = unpack2x16float(mqf_s[scales + (at >> MQF_LG)]);
                     acc[r] += sm.x * mqf_block(w, xs) + sm.y * xsum;
                 }
             }
@@ -206,7 +212,7 @@ fn {entry}(
                 let c = min(col0 + r, n - 1u);
                 let at = c * k + i;
                 wv[r] = mqf_w[at >> 5u];
-                sm[r] = unpack2x16float(mqf_s[scales + (at >> 6u)]);
+                sm[r] = unpack2x16float(mqf_s[scales + (at >> MQF_LG)]);
             }}
             for (var m = 0u; m < MQF_M; m++) {{
                 var xs: array<vec4<f32>, 8>;
@@ -282,19 +288,20 @@ impl ComputeEngine {
             && ctx.adapter.get_info().backend == wgpu::Backend::Metal
     }
 
-    /// The variant the router picks for `n` columns on this device.
+    /// The variant the router picks for `n` columns and groups of `group` on this device.
     // Measured on an Apple M2 (5 December 2026): 4 columns per simdgroup
     // with subgroupAdd reach 77 to 87 GB/s of GPU time on the dense
     // projections and the LM-head chunks; without subgroup operations 8
     // columns hide the slower reduction on wide products.
     #[doc(hidden)]
-    pub fn q4_fast_config(&self, ctx: &WgpuContext, n: u32) -> Q4FastConfig {
+    pub fn q4_fast_config(&self, ctx: &WgpuContext, n: u32, group: u32) -> Q4FastConfig {
         let subgroup = self.q4_fast_subgroups(ctx);
         Q4FastConfig {
             rows: if subgroup || n < 4096 { 4 } else { 8 },
             simdgroups: 2,
             blocks: 1,
             subgroup,
+            group,
         }
     }
 
@@ -324,9 +331,10 @@ impl ComputeEngine {
         }))
     }
 
-    /// Records `out[1, N] = a[1, K] @ b[K, N]` for a 4-bit `b` with groups of
-    /// 64 through variant `c`. The caller checks [`routes`] and that `c`
-    /// divides its work into whole simdgroups.
+    /// Records `out[1, N] = a[1, K] @ b[K, N]` for a 4-bit `b` through variant
+    /// `c`. The caller checks that `c.group` is the group size of `b`, 32 to
+    /// 256, that it divides K, and that `c` divides its work into whole
+    /// simdgroups.
     #[doc(hidden)]
     pub fn matvec_q4_fast_with(
         &self,
@@ -335,6 +343,7 @@ impl ComputeEngine {
         (k, n): (u32, u32),
         [a, b, out]: [&UnifiedTensor; 3],
     ) {
+        debug_assert_eq!(b.q4_group().map(|g| g.size()), Some(c.group as usize));
         let kernel = self.q4_fast_kernel(ctx, c);
         let params = uniform(ctx, bytemuck::cast_slice(&[k, n, 0, 0]));
         let label = KernelLabel {
@@ -398,7 +407,8 @@ impl ComputeEngine {
         (m, k, n): (u32, u32, u32),
         [a, b, out]: [&UnifiedTensor; 3],
     ) {
-        let config = self.q4_fast_config(ctx, n);
+        let group = b.q4_group().map_or(64, |g| g.size() as u32);
+        let config = self.q4_fast_config(ctx, n, group);
         let rows = MAX_ROWS;
         let mut row0 = 0;
         while row0 < m {
@@ -449,12 +459,13 @@ mod tests {
     #[test]
     fn single_and_few_row_variants_validate_in_uniform_and_immediates_forms() {
         for subgroup in [false, true] {
-            for rows in [4, 8] {
+            for (rows, group) in [(4, 64), (8, 64), (4, 32), (8, 256)] {
                 let c = Q4FastConfig {
                     rows,
                     simdgroups: 2,
                     blocks: 1,
                     subgroup,
+                    group,
                 };
                 let single = source(c);
                 validate(&single, subgroup);
