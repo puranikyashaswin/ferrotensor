@@ -85,20 +85,21 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let engine = Arc::new(ComputeEngine::new(&ctx));
     let started = Instant::now();
     let (config, muse) = load_muse_config(&dir.join("config.json"))?;
+    // Before the weights, so that a prompt it cannot encode fails at once.
+    let tokenizer = Tokenizer::from_file(dir.join("tokenizer.json"))?;
+    let ids = tokenizer.encode(prompt)?;
+    if ids.is_empty() {
+        return Err("the prompt has no tokens".into());
+    }
     let eos = config.eos_token_ids.clone();
     let vocab = config.vocab_size;
     let mut weights = WeightsContext::new();
     weights.load_model_dir(&dir)?;
     let model =
         Lfm2ModelBuilder::new(ctx.clone(), engine.clone(), &weights, config).build_muse(&muse)?;
-    let tokenizer = Tokenizer::from_file(dir.join("tokenizer.json"))?;
     let load_s = started.elapsed().as_secs_f64();
 
-    let ids = tokenizer.encode(prompt)?;
     let cache = model.new_kv_cache(&ctx, ids.len() + new_tokens + 1);
-    if ids.is_empty() {
-        return Err("the prompt has no tokens".into());
-    }
     let before_prompt = ctx.kernel_times();
     let t = Instant::now();
     let out = model.forward_last_row(&ctx, &engine, &ids, 0, Some(&cache));
