@@ -21,12 +21,26 @@ Meta's INT4 build stores them: 4-bit codes (U8 [n, k / 2], the even column in th
 F16 scale and an F16 fractional zero point per 256 inputs, w = (q + offset) * scale. The scales are
 powers of two and the zero points multiples of 1/8, so every w and every offset * scale is exact in
 f16 and the reference's weights are the stored ones exactly.
+
+With --checkpoint, OUT_DIR already holds a checkpoint in the released layout (config.json and one
+model.safetensors, in BF16 or INT4) and only expected.safetensors is written, for the comma-separated
+IDS. --cut RELEASED_DIR first makes that checkpoint from a downloaded one: its first 4 layers and final
+norm, and 4,096 rows of its embedding and head (row 0 is the start token's, row i that of id i - 1).
+An INT4 weight is decoded twice: by the released formula, which rounds (q + offset) * scale to bf16
+("released_logits"), and as Ferrotensor's 4-bit format holds it, offset * scale rounded to f16 once per
+group and nothing else rounded ("logits"). The embedding rows follow the released formula in both.
 Usage: python3 -I muse_reference.py OUT_DIR [--int4]
+       python3 -I muse_reference.py OUT_DIR [--cut RELEASED_DIR] --checkpoint IDS
 """
 import json, os, struct, sys
-import numpy as np
+from concurrent.futures import ThreadPoolExecutor
 
 INT4 = "--int4" in sys.argv[2:]
+CHECKPOINT = "--checkpoint" in sys.argv[2:]
+if CHECKPOINT:  # the rows are shared out over threads, so each product runs on one
+    os.environ.update(OPENBLAS_NUM_THREADS="1", OMP_NUM_THREADS="1", MKL_NUM_THREADS="1")
+import numpy as np
+
 V, H, NQ, NKV, D, I, L, T = (300, 256, 8, 2, 32, 512, 4, 20) if INT4 else (300, 64, 8, 2, 16, 128, 4, 20)
 WINDOW, THETA, QK_SCALE = 8, 500000.0, 3.87
 OUT_MULT, CAP, EPS, POST_EPS = 0.19611613513818404, 20.0, 1e-5, 1e-8
@@ -75,7 +89,6 @@ if INT4:
             STORED[name] = (w, "F32")
 else:
     STORED = {name: (w, "F32") for name, w in W.items()}
-g = {k: v.astype(np.float64) for k, v in W.items()}
 
 
 def rms(x, eps):
@@ -91,44 +104,112 @@ def rope(x, theta):
     return x * cos + np.concatenate([-x2, x1], -1) * sin
 
 
-x = rms(g["model.language_model.embed_tokens.weight"][ids], EPS)
-for l in range(L):
-    p = f"model.language_model.layers.{l}."
-    h = rms(x, EPS) * (1 + g[p + "input_layernorm.weight"])
-    q = (h @ g[p + "self_attn.q_proj.weight"].T).reshape(T, NQ, D)
-    k = (h @ g[p + "self_attn.k_proj.weight"].T).reshape(T, NKV, D)
-    v = (h @ g[p + "self_attn.v_proj.weight"].T).reshape(T, NKV, D)
-    q, k = rms(q, EPS) * QK_SCALE, rms(k, EPS)
-    if LAYER_THETA[l]:
-        q, k = rope(q, LAYER_THETA[l]), rope(k, LAYER_THETA[l])
-    out = np.zeros((T, NQ, D))
-    for hq in range(NQ):
-        kv = hq // (NQ // NKV)
-        s = q[:, hq, :] @ k[:, kv, :].T / np.sqrt(D)
-        i, j = np.arange(T)[:, None], np.arange(T)[None, :]
-        allowed = j <= i
-        if LAYER_TYPES[l] == "sliding_attention":
-            allowed &= (i - j) < WINDOW
-        s = np.where(allowed, s, -np.inf)
-        a = np.exp(s - s.max(-1, keepdims=True)); a /= a.sum(-1, keepdims=True)
-        out[:, hq, :] = a @ v[:, kv, :]
-    gate = 1 / (1 + np.exp(-(h @ g[p + "self_attn.gate_proj.weight"].T)))
-    attn = (out.reshape(T, NQ * D) * gate) @ g[p + "self_attn.o_proj.weight"].T
-    x = x + rms(attn, POST_EPS) * (1 + g[p + "post_attention_layernorm.weight"])
-    h = rms(x, EPS) * (1 + g[p + "pre_feedforward_layernorm.weight"])
-    gt, up = h @ g[p + "mlp.gate_proj.weight"].T, h @ g[p + "mlp.up_proj.weight"].T
-    mlp = (gt / (1 + np.exp(-gt)) * up) @ g[p + "mlp.down_proj.weight"].T
-    x = x + rms(mlp, POST_EPS) * (1 + g[p + "post_feedforward_layernorm.weight"])
-x = rms(x, EPS) * g["model.language_model.norm.weight"]
-logits = x @ g["lm_head.weight"].T * OUT_MULT
-logits = CAP * np.tanh(logits / CAP)
+def forward(ids, table, vector, linear):
+    """The logits of every position. table(ids): embedding rows; vector(name): a norm's weight;
+    linear(name, x): x times the transposed weight."""
+    T = len(ids)
+    x = rms(table(ids), EPS)
+    for l in range(L):
+        p = f"model.language_model.layers.{l}."
+        h = rms(x, EPS) * (1 + vector(p + "input_layernorm"))
+        q = linear(p + "self_attn.q_proj", h).reshape(T, NQ, D)
+        k = linear(p + "self_attn.k_proj", h).reshape(T, NKV, D)
+        v = linear(p + "self_attn.v_proj", h).reshape(T, NKV, D)
+        q, k = rms(q, EPS) * QK_SCALE, rms(k, EPS)
+        if LAYER_THETA[l]:
+            q, k = rope(q, LAYER_THETA[l]), rope(k, LAYER_THETA[l])
+        out = np.zeros((T, NQ, D))
+        for hq in range(NQ):
+            kv = hq // (NQ // NKV)
+            s = q[:, hq, :] @ k[:, kv, :].T / np.sqrt(D)
+            i, j = np.arange(T)[:, None], np.arange(T)[None, :]
+            allowed = j <= i
+            if LAYER_TYPES[l] == "sliding_attention":
+                allowed &= (i - j) < WINDOW
+            s = np.where(allowed, s, -np.inf)
+            a = np.exp(s - s.max(-1, keepdims=True)); a /= a.sum(-1, keepdims=True)
+            out[:, hq, :] = a @ v[:, kv, :]
+        gate = 1 / (1 + np.exp(-linear(p + "self_attn.gate_proj", h)))
+        attn = linear(p + "self_attn.o_proj", out.reshape(T, NQ * D) * gate)
+        x = x + rms(attn, POST_EPS) * (1 + vector(p + "post_attention_layernorm"))
+        h = rms(x, EPS) * (1 + vector(p + "pre_feedforward_layernorm"))
+        gt, up = linear(p + "mlp.gate_proj", h), linear(p + "mlp.up_proj", h)
+        mlp = linear(p + "mlp.down_proj", gt / (1 + np.exp(-gt)) * up)
+        x = x + rms(mlp, POST_EPS) * (1 + vector(p + "post_feedforward_layernorm"))
+    x = rms(x, EPS) * vector("model.language_model.norm")
+    logits = linear("lm_head", x) * OUT_MULT
+    return CAP * np.tanh(logits / CAP)
+
+
+class Checkpoint:
+    """The tensors of one safetensors file, decoded to float64 a block of rows at a time."""
+
+    def __init__(self, path):
+        self.data = np.memmap(path, np.uint8, "r")
+        n = int(self.data[:8].view("<u8")[0])
+        self.header, self.base = json.loads(bytes(self.data[8:8 + n])), 8 + n
+
+    def raw(self, name):
+        t = self.header[name]
+        a, b = t["data_offsets"]
+        kind = {"F32": "<f4", "F16": "<f2", "BF16": "<u2", "U8": "u1"}[t["dtype"]]
+        return self.data[self.base + a:self.base + b].view(kind).reshape(t["shape"]), t["dtype"]
+
+    def rows(self, name, pick, released):
+        """Rows `pick` of a weight: an INT4 one by the released formula or as Ferrotensor holds it."""
+        if name + ".weight" in self.header:
+            w, dtype = self.raw(name + ".weight")
+            w = w[pick]
+            return ((w.astype(np.uint32) << 16).view(np.float32) if dtype == "BF16" else w).astype(np.float64)
+        codes = self.raw(name + ".weight_packed")[0][pick]
+        q = np.empty((codes.shape[0], 2 * codes.shape[1]), np.float32)
+        q[:, 0::2], q[:, 1::2] = codes & 15, codes >> 4
+        scale, offset = (np.repeat(self.raw(name + part)[0][pick].astype(np.float32), 256, 1)
+                         for part in (".weight_scale", ".weight_offset"))
+        if released:
+            bits = ((q + offset) * scale).view(np.uint32)
+            return ((bits + 0x7FFF + ((bits >> 16) & 1)) & 0xFFFF0000).view(np.float32).astype(np.float64)
+        return q.astype(np.float64) * scale + (offset * scale).astype(np.float16)
+
+    def logits(self, ids, released):
+        def linear(name, x):
+            n = self.header.get(name + ".weight_packed", self.header.get(name + ".weight"))["shape"][0]
+            blocks = [slice(i, min(i + 256, n)) for i in range(0, n, 256)]
+            return np.concatenate(list(pool.map(lambda b: x @ self.rows(name, b, released).T, blocks)), -1)
+        with ThreadPoolExecutor() as pool:
+            return forward(ids, lambda i: self.rows("model.language_model.embed_tokens", i, True),
+                           lambda name: self.rows(name, slice(None), released), linear)
+
+
+def cut(released_dir, out_dir, layers=4, rows=4096):
+    """Writes the small checkpoint of --cut."""
+    c = json.load(open(os.path.join(released_dir, "config.json")))
+    t = c["text_config"]
+    rows = min(rows, t["vocab_size"])
+    pick = np.r_[t["bos_token_id"], 0:rows - 1]
+    index = os.path.join(released_dir, "model.safetensors.index.json")
+    files = set(json.load(open(index))["weight_map"].values()) if os.path.exists(index) else ["model.safetensors"]
+    kept = {}
+    for shard in (Checkpoint(os.path.join(released_dir, f)) for f in sorted(files)):
+        for name in shard.header:
+            part = name.removeprefix("model.language_model.").split(".")
+            if part[0] in ("embed_tokens", "lm_head"):
+                a, dtype = shard.raw(name)
+                kept[name] = (a[pick], dtype)
+            elif part[0] == "norm" or part[0] == "layers" and int(part[1]) < layers:
+                kept[name] = shard.raw(name)
+    t.update(num_hidden_layers=layers, vocab_size=rows, bos_token_id=0, eos_token_id=1, pad_token_id=2,
+             layer_types=t["layer_types"][:layers], layer_rope_theta=t["layer_rope_theta"][:layers])
+    os.makedirs(out_dir, exist_ok=True)
+    json.dump(c, open(os.path.join(out_dir, "config.json"), "w"), indent=1)
+    write_st(os.path.join(out_dir, "model.safetensors"), kept)
 
 
 def write_st(path, tensors):
-    """tensors: name -> (array, "F32" | "F16" | "U8")."""
+    """tensors: name -> (array, "F32" | "F16" | "BF16" (its bits) | "U8")."""
     header, blobs, off = {}, [], 0
     for name, (a, dtype) in tensors.items():
-        b = np.ascontiguousarray(a, {"F32": "<f4", "F16": "<f2", "U8": "u1"}[dtype]).tobytes()
+        b = np.ascontiguousarray(a, {"F32": "<f4", "F16": "<f2", "BF16": "<u2", "U8": "u1"}[dtype]).tobytes()
         header[name] = {"dtype": dtype, "shape": list(a.shape), "data_offsets": [off, off + len(b)]}
         blobs.append(b); off += len(b)
     h = json.dumps(header, separators=(",", ":")).encode(); h += b" " * (-len(h) % 8)
@@ -137,6 +218,25 @@ def write_st(path, tensors):
 
 
 out_dir = sys.argv[1]
+if CHECKPOINT:
+    if "--cut" in sys.argv:
+        cut(sys.argv[sys.argv.index("--cut") + 1], out_dir)
+    c = json.load(open(os.path.join(out_dir, "config.json")))["text_config"]
+    L, NQ, NKV, D = (c[k] for k in ("num_hidden_layers", "num_attention_heads", "num_key_value_heads", "head_dim"))
+    WINDOW, QK_SCALE, OUT_MULT, CAP = (c[k] for k in ("sliding_window", "qk_scale_factor", "output_multiplier", "final_logit_softcapping"))
+    EPS, POST_EPS, LAYER_TYPES, LAYER_THETA = (c[k] for k in ("rms_norm_eps", "post_norm_eps", "layer_types", "layer_rope_theta"))
+    ids = np.array([int(i) for i in sys.argv[sys.argv.index("--checkpoint") + 1].split(",")])
+    ckpt = Checkpoint(os.path.join(out_dir, "model.safetensors"))
+    logits, released = ckpt.logits(ids, False), ckpt.logits(ids, True)
+    write_st(os.path.join(out_dir, "expected.safetensors"),
+             {"input_ids": (f32(ids), "F32"), "logits": (f32(logits), "F32"), "released_logits": (f32(released), "F32")})
+    print(f"wrote expected.safetensors: {L} layers, {len(ids)} tokens; logits {logits.min():.3f} to {logits.max():.3f}; "
+          f"against the released formula: largest difference {abs(logits - released).max() / abs(released).max():.3e} of the largest logit, "
+          f"mean {abs(logits - released).mean():.3e}, same top token at {(logits.argmax(-1) == released.argmax(-1)).sum()} of {len(ids)} positions")
+    sys.exit()
+g = {k: v.astype(np.float64) for k, v in W.items()}
+logits = forward(ids, lambda i: g["model.language_model.embed_tokens.weight"][i],
+                 lambda name: g[name + ".weight"], lambda name, x: x @ g[name + ".weight"].T)
 os.makedirs(out_dir, exist_ok=True)
 config = {"architectures": ["MuseGlimmerForConditionalGeneration"], "model_type": "muse_glimmer", "dtype": "float32",
           "text_config": {"model_type": "muse_glimmer_text", "vocab_size": V, "hidden_size": H, "intermediate_size": I,

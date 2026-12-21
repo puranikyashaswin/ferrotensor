@@ -10,7 +10,8 @@
 //!
 //! where `DIR` holds what the script writes (`config.json`, `model.safetensors`
 //! and `expected.safetensors`), or several such directories separated by `:`
-//! (the script's float and `--int4` outputs); without it the tests are skipped.
+//! (the script's float and `--int4` outputs, or the first layers of a released
+//! checkpoint, `--cut`); without it the tests are skipped.
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
@@ -111,7 +112,7 @@ fn reduced_muse_decodes_token_by_token_with_its_cache() {
         let prefill = 12;
         // The whole prefill's logits, then only its last row's.
         for (what, first_row) in [("forward", 0), ("forward_last_row", prefill - 1)] {
-            let cache = model.new_kv_cache(&gpu.ctx, 32);
+            let cache = model.new_kv_cache(&gpu.ctx, ids.len().max(32));
             let run = |ids: &[u32], pos: usize| {
                 let (ctx, engine) = (&gpu.ctx, &gpu.engine);
                 let out = match first_row {
