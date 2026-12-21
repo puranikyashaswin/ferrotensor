@@ -11,6 +11,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 pub mod classifier;
+pub mod deepseek;
 pub mod dropout;
 pub mod family;
 pub mod flash_attention;

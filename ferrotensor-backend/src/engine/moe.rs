@@ -119,6 +119,7 @@ pub struct ExpertSlots {
     hidden: usize,
     inter: usize,
     encoding: ExpertEncoding,
+    swiglu_limit: f32,
 }
 
 impl ExpertSlots {
@@ -198,7 +199,31 @@ impl ExpertSlots {
             hidden,
             inter,
             encoding,
+            swiglu_limit: 0.0,
         })
+    }
+
+    /// The same buffer with its experts' SwiGLU clamped as DeepSeek-V4's
+    /// experts clamp it: with a positive `limit`, the up product is held to
+    /// `-limit ..= limit` and the gate product to at most `limit` before
+    /// `silu(gate) * up`. The default, 0, clamps nothing.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when `limit` is negative or not finite.
+    pub fn with_swiglu_limit(mut self, limit: f32) -> Result<Self, String> {
+        if !limit.is_finite() || limit < 0.0 {
+            return Err(format!(
+                "a SwiGLU limit of {limit} is not a finite value of 0 or more"
+            ));
+        }
+        self.swiglu_limit = limit;
+        Ok(self)
+    }
+
+    /// The SwiGLU clamp of these experts; 0 clamps nothing.
+    pub fn swiglu_limit(&self) -> f32 {
+        self.swiglu_limit
     }
 
     /// A buffer of `slots` slots whose slot `i` holds what slot `keep[i]` of
@@ -221,7 +246,8 @@ impl ExpertSlots {
         if let Some(bad) = keep.iter().find(|s| **s >= self.slots) {
             return Err(format!("slot {bad} of {}", self.slots));
         }
-        let new = Self::with_encoding(ctx, slots, self.hidden, self.inter, self.encoding)?;
+        let mut new = Self::with_encoding(ctx, slots, self.hidden, self.inter, self.encoding)?;
+        new.swiglu_limit = self.swiglu_limit;
         let bytes = self.slot_bytes() as u64;
         // Slots that stay next to each other move in one copy.
         let mut to = 0;
@@ -455,6 +481,65 @@ pub fn moe_route_skipping(
     })
 }
 
+/// The routing of one token as DeepSeek-V4's gate does it: each expert's
+/// score is `sqrt(softplus(logit))`; the `top_k` experts with the largest
+/// `score + bias` are picked (the lower index first on a tie), in that order;
+/// their weights are their raw scores divided by the sum of the picked
+/// scores plus 1e-20, times `route_scale`. The bias steers the choice only.
+/// `softplus` is PyTorch's: `ln(1 + e^x)`, and `x` itself above 20.
+///
+/// # Errors
+///
+/// Returns an error when `top_k` is zero or above the number of logits, when
+/// `bias` does not have one value per logit, and when a logit or a bias is
+/// NaN.
+pub fn moe_route_sqrt_softplus(
+    logits: &[f32],
+    bias: &[f32],
+    top_k: usize,
+    route_scale: f32,
+) -> Result<MoeRouting, String> {
+    if top_k == 0 || top_k > logits.len() {
+        return Err(format!("top_k {top_k} of {} experts", logits.len()));
+    }
+    if bias.len() != logits.len() {
+        return Err(format!(
+            "{} bias values for {} experts",
+            bias.len(),
+            logits.len()
+        ));
+    }
+    if logits.iter().chain(bias).any(|v| v.is_nan()) {
+        return Err("a router logit or bias is NaN".to_string());
+    }
+    let softplus = |x: f64| if x > 20.0 { x } else { x.exp().ln_1p() };
+    let scores: Vec<f64> = logits
+        .iter()
+        .map(|&v| softplus(f64::from(v)).sqrt())
+        .collect();
+    let keys: Vec<f64> = scores
+        .iter()
+        .zip(bias)
+        .map(|(&s, &b)| s + f64::from(b))
+        .collect();
+    let mut order: Vec<usize> = (0..logits.len()).collect();
+    let cmp = |&a: &usize, &b: &usize| keys[b].total_cmp(&keys[a]).then(a.cmp(&b));
+    if top_k < order.len() {
+        order.select_nth_unstable_by(top_k - 1, cmp);
+        order.truncate(top_k);
+    }
+    order.sort_unstable_by(cmp);
+    let picked: f64 = order.iter().map(|&e| scores[e]).sum();
+    let norm = picked + 1e-20;
+    Ok(MoeRouting {
+        experts: order.iter().map(|&e| e as u32).collect(),
+        weights: order
+            .iter()
+            .map(|&e| (scores[e] / norm * f64::from(route_scale)) as f32)
+            .collect(),
+    })
+}
+
 /// The callback of [`ComputeEngine::moe_block_forward`]: the picked experts
 /// of a token in, the slot that holds each out.
 pub type ResolveSlots<'a> = dyn FnMut(&[u32]) -> Result<Vec<u32>, String> + 'a;
@@ -580,7 +665,7 @@ fn expert_params(
             to_u32(slots.slot_bytes() / 4)?,
             to_u32(section_words)?,
             to_u32(2 * section_words)?,
-            0,
+            slots.swiglu_limit.to_bits(),
             0,
         ]),
     ))
@@ -1023,7 +1108,9 @@ impl ComputeEngine {
 #[cfg(test)]
 #[allow(clippy::panic)]
 mod tests {
-    use super::{moe_route, moe_route_skipping, skip_small_weights, source};
+    use super::{
+        moe_route, moe_route_skipping, moe_route_sqrt_softplus, skip_small_weights, source,
+    };
 
     fn validate(src: &str, capabilities: naga::valid::Capabilities) {
         let module = match naga::front::wgsl::parse_str(src) {
@@ -1183,5 +1270,65 @@ mod tests {
         for beta in [-0.1, 1.0, 2.0, f32::NAN] {
             assert!(moe_route_skipping(&[0.0, 1.0], 1, true, beta).is_err());
         }
+    }
+
+    fn sqrt_softplus(x: f64) -> f64 {
+        if x > 20.0 {
+            x.sqrt()
+        } else {
+            (1.0 + x.exp()).ln().sqrt()
+        }
+    }
+
+    #[test]
+    fn the_deepseek_bias_picks_experts_but_does_not_weigh_them() {
+        let r = moe_route_sqrt_softplus(&[0.0; 4], &[0.0, 1.0, 0.0, 2.0], 2, 1.5)
+            .unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(r.experts, vec![3, 1]);
+        for w in &r.weights {
+            assert!((f64::from(*w) - 0.75).abs() < 1e-7, "{w}");
+        }
+    }
+
+    #[test]
+    fn the_deepseek_weights_are_the_raw_scores_renormalised_and_scaled() {
+        let logits = [1.0f32, 2.0, 3.0, -1.0, 25.0];
+        let bias = [0.5f32, 0.0, 0.0, 9.0, -100.0];
+        let r = moe_route_sqrt_softplus(&logits, &bias, 3, 1.5).unwrap_or_else(|e| panic!("{e}"));
+        // keys 1.65, 1.46, 1.75, 9.56 and -95: experts 3, then 2, then 0.
+        let s: Vec<f64> = logits
+            .iter()
+            .map(|&v| sqrt_softplus(f64::from(v)))
+            .collect();
+        assert!(s[0] + 0.5 < s[2], "the test's order assumption");
+        assert_eq!(r.experts, vec![3, 2, 0]);
+        let sum = s[3] + s[2] + s[0];
+        for (e, w) in r.experts.iter().zip(&r.weights) {
+            let want = s[*e as usize] / (sum + 1e-20) * 1.5;
+            assert!(
+                (f64::from(*w) - want).abs() < 1e-6,
+                "expert {e}: {w} against {want}"
+            );
+        }
+        let total: f32 = r.weights.iter().sum();
+        assert!((total - 1.5).abs() < 1e-6);
+        // above 20 softplus is the identity, as in PyTorch
+        let big = moe_route_sqrt_softplus(&[30.0, 0.0], &[0.0, 0.0], 1, 1.0)
+            .unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(big.experts, vec![0]);
+        assert!((sqrt_softplus(30.0) - 30f64.sqrt()).abs() < 1e-15);
+    }
+
+    #[test]
+    fn the_deepseek_routing_refuses_a_bad_request() {
+        assert!(moe_route_sqrt_softplus(&[0.0, 1.0], &[0.0, 0.0], 0, 1.0).is_err());
+        assert!(moe_route_sqrt_softplus(&[0.0, 1.0], &[0.0, 0.0], 3, 1.0).is_err());
+        assert!(moe_route_sqrt_softplus(&[0.0, 1.0], &[0.0], 1, 1.0).is_err());
+        assert!(moe_route_sqrt_softplus(&[f32::NAN, 1.0], &[0.0, 0.0], 1, 1.0).is_err());
+        assert!(moe_route_sqrt_softplus(&[0.0, 1.0], &[0.0, f32::NAN], 1, 1.0).is_err());
+        // a tie goes to the lower index
+        let r = moe_route_sqrt_softplus(&[1.0, 1.0, 1.0], &[0.0; 3], 2, 1.0)
+            .unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(r.experts, vec![0, 1]);
     }
 }

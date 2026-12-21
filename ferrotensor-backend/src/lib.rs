@@ -36,6 +36,7 @@ pub mod device_profile;
 mod engine;
 mod kernel_timing;
 pub mod memory;
+pub mod mxfp;
 mod par;
 /// Size-keyed reuse of GPU buffers.
 pub mod pool;
@@ -52,8 +53,8 @@ pub use context::{
 };
 pub use device_profile::{CoopGeometry, DeviceProfile};
 pub use engine::{
-    moe_route, moe_route_skipping, qwen4_index_rope, qwen4_rope_table, AdamParams,
-    AttentionOptions, AutotuneReport, ComputeEngine, DeltaDims, Epilogue, ExpGateError,
+    moe_route, moe_route_skipping, moe_route_sqrt_softplus, qwen4_index_rope, qwen4_rope_table,
+    AdamParams, AttentionOptions, AutotuneReport, ComputeEngine, DeltaDims, Epilogue, ExpGateError,
     ExpertEncoding, ExpertSlots, ExpertStore, FlatLayout, FusedA, FusedOut, FusedSpec, GateAct,
     LayerNormError, LinearAttnError, LoraGrad, LoraMirror, LoraProj, MoeBlock, MoeRouting,
     PlacedExperts, QkvSplit, Qwen4AttnArgs, Qwen4AttnPath, Qwen4AttnShape, Qwen4IndexArgs,

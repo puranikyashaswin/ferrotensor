@@ -59,7 +59,10 @@ struct MoParams {
     slot_words: u32,
     up_words: u32,
     down_words: u32,
-    _pad0: u32,
+    // With a positive value, the up product is clamped to -swiglu_limit ..=
+    // swiglu_limit and the gate product to at most swiglu_limit before
+    // silu(gate) * up, as DeepSeek-V4's experts do; 0 clamps nothing.
+    swiglu_limit: f32,
     _pad1: u32,
 };
 @group(0) @binding(0) var<uniform> mo_params: MoParams;
@@ -100,6 +103,15 @@ fn mo_silu(g: f32) -> f32 {
     return g / (1.0 + exp(-clamp(g, -40.0, 40.0)));
 }
 
+// silu(gate) * up, with the clamp of swiglu_limit when it is positive.
+fn mo_swiglu(g: f32, u: f32) -> f32 {
+    let lim = mo_params.swiglu_limit;
+    if (lim > 0.0) {
+        return mo_silu(min(g, lim)) * clamp(u, -lim, lim);
+    }
+    return mo_silu(g) * u;
+}
+
 @compute @workgroup_size(256, 1, 1)
 fn moe_gate_up(
     @builtin(local_invocation_index) lid: u32,
@@ -134,7 +146,7 @@ fn moe_gate_up(
         workgroupBarrier();
     }
     if (lane == 0u && i < p.inter) {
-        mo_act_w[mo_ids[p.experts + j] * p.inter + i] = mo_silu(mo_gred[lid]) * mo_ured[lid];
+        mo_act_w[mo_ids[p.experts + j] * p.inter + i] = mo_swiglu(mo_gred[lid], mo_ured[lid]);
     }
 }
 
@@ -211,7 +223,7 @@ fn moe_gate_up_q4(
         workgroupBarrier();
     }
     if (lane == 0u && i < p.inter) {
-        mo_act_w[mo_ids[p.experts + j] * p.inter + i] = mo_silu(mo_gred[lid]) * mo_ured[lid];
+        mo_act_w[mo_ids[p.experts + j] * p.inter + i] = mo_swiglu(mo_gred[lid], mo_ured[lid]);
     }
 }
 
