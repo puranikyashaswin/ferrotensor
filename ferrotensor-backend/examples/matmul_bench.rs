@@ -27,6 +27,17 @@
 //! above, with `w` `"q8"`, `gbs` (the 8-bit weight bytes over `ms`) and
 //! `max_abs_diff` against `previous`.
 //!
+//! `--q4` times the one-row products of a decode step on 4-bit weights with
+//! groups of 256, at the shapes of Muse Glimmer 1.5's linear layers and output
+//! head: the kernel the router picks (`"router"`) against variants of the fast
+//! 4-bit matvec (`"fast"`: `rows` columns per simdgroup, `simdgroups` per
+//! workgroup, `blocks` of 32 codes per thread and step, `subgroup` when
+//! `subgroupAdd` reduces), with `--sweep` over a grid of them. A decode step
+//! reads every weight once, so each pass goes over `copies` of the weight,
+//! 512 MiB in all, which no GPU cache holds. `ms`, `gpu_ms` and `gbs` (weight
+//! bytes over `gpu_ms`, or over `ms` without timestamps) are per product, and
+//! `max_abs_diff` is against `router`.
+//!
 //! `--fused` times the base-weight products of a SmolLM2 training step
 //! instead (135M, 360M and 1.7B; `--model NAME` keeps one): the fused QKV
 //! (and, at 135M, gate and up) forward with a column-split epilogue, their
@@ -50,9 +61,10 @@
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
+use ferrotensor_backend::q4::{self, Q4Group};
 use ferrotensor_backend::{
     wgpu, ComputeEngine, CoopConfig, CoopTile, Epilogue, FusedA, FusedOut, FusedSpec, KernelTiming,
-    MatmulPath, SmallMLaunch, SmallMTile, UnifiedTensor, WgpuContext,
+    MatmulPath, Q4FastConfig, SmallMLaunch, SmallMTile, UnifiedTensor, WgpuContext,
 };
 use std::time::Instant;
 
@@ -61,6 +73,7 @@ struct Options {
     sweep: bool,
     fused: bool,
     q8: bool,
+    q4: bool,
     tiles: bool,
     model: Option<String>,
     rows: Vec<usize>,
@@ -74,6 +87,7 @@ fn options() -> Options {
         sweep: false,
         fused: false,
         q8: false,
+        q4: false,
         tiles: false,
         model: None,
         rows: vec![32, 48, 64, 80, 96, 128, 1024],
@@ -90,6 +104,7 @@ fn options() -> Options {
                 o.q8 = true;
                 o.rows = vec![16, 32, 49, 64, 128, 256];
             }
+            "--q4" => o.q4 = true,
             "--tiles" => o.tiles = true,
             "--model" => o.model = Some(args.next().expect("--model takes a size")),
             "--rows" => {
@@ -278,6 +293,10 @@ fn main() {
     }
     if o.q8 {
         q8_main(&o);
+        return;
+    }
+    if o.q4 {
+        q4_main(&o);
         return;
     }
     let ctx = pollster::block_on(WgpuContext::try_new_with_timing(
@@ -558,6 +577,159 @@ enum Op {
     /// The fused backward: the matrices of `widths` side by side make `a`
     /// (`k` is their sum), against `w[n, k]`, accumulated into `[m, n]`.
     Sources { widths: Vec<usize> },
+}
+
+/// Name, K and N of the linear layers of Muse Glimmer 1.5 and of its head.
+const Q4_WEIGHTS: [(&str, usize, usize); 6] = [
+    ("attn q, gate", 6656, 4096),
+    ("attn k, v", 6656, 256),
+    ("attn o", 4096, 6656),
+    ("mlp gate, up", 6656, 19968),
+    ("mlp down", 19968, 6656),
+    ("head", 6656, 202_048),
+];
+
+/// Weights per scale of Muse Glimmer 1.5's INT4 build.
+const Q4_GROUP: usize = 256;
+
+/// Bytes of weights one timed pass reads, beyond any GPU's last-level cache.
+const Q4_SPAN: usize = 512 << 20;
+
+/// The variants of the fast 4-bit matvec `--q4` times.
+fn q4_variants(sweep: bool, subgroups: bool) -> Vec<Q4FastConfig> {
+    let mut shapes = vec![(4, 2, 1), (8, 2, 1), (4, 4, 1), (4, 2, 2)];
+    if sweep {
+        shapes.clear();
+        for rows in [1, 2, 4, 8, 16] {
+            for simdgroups in [1, 2, 4] {
+                for blocks in [1, 2, 4] {
+                    shapes.push((rows, simdgroups, blocks));
+                }
+            }
+        }
+    }
+    let reductions: &[bool] = if subgroups { &[false, true] } else { &[false] };
+    let mut out = Vec::new();
+    for &subgroup in reductions {
+        for &(rows, simdgroups, blocks) in &shapes {
+            out.push(Q4FastConfig {
+                rows,
+                simdgroups,
+                blocks,
+                subgroup,
+                group: Q4_GROUP as u32,
+            });
+        }
+    }
+    out
+}
+
+/// Random 4-bit weights `[k, n]`, about `1 / sqrt(k)` in size.
+fn q4_words(k: usize, n: usize) -> Vec<u32> {
+    let mut s = 0x9E37_79B9_7F4A_7C15u64;
+    let codes: Vec<u8> = (0..k * n / 16)
+        .flat_map(|_| {
+            s ^= s << 13;
+            s ^= s >> 7;
+            s ^= s << 17;
+            s.to_le_bytes()
+        })
+        .collect();
+    let groups = k * n / Q4_GROUP;
+    let scales = vec![half::f16::from_f32(0.2 / (k as f32).sqrt()); groups];
+    let offsets = vec![half::f16::from_f32(-7.375); groups];
+    let group = Q4Group::new(Q4_GROUP).expect("a supported group size");
+    q4::pack_fractional(&codes, &scales, &offsets, k, n, group).expect("whole groups")
+}
+
+fn q4_main(o: &Options) {
+    let ctx = pollster::block_on(WgpuContext::try_new_with_timing(
+        wgpu::PowerPreference::HighPerformance,
+        false,
+        KernelTiming::On,
+    ))
+    .expect("no GPU adapter");
+    let engine = ComputeEngine::new(&ctx);
+    let subgroups = ctx.profile().fixed_subgroup_size == Some(32);
+    eprintln!(
+        "adapter: {}; kernel timing: {}; subgroups of 32: {subgroups}",
+        ctx.adapter_info(),
+        ctx.kernel_timing_mode().map_or("off", |m| m.name())
+    );
+    let group = Q4Group::new(Q4_GROUP).expect("a supported group size");
+    let quick = [("quick", 512, 320)];
+    let weights: &[(&str, usize, usize)] = if o.quick { &quick } else { &Q4_WEIGHTS };
+    for &(name, k, n) in weights {
+        let bytes = q4::packed_words(k, n, group) * 4;
+        if bytes as u64 > ctx.device.limits().max_storage_buffer_binding_size {
+            eprintln!("{name}: {bytes} bytes do not fit one binding here: skipped");
+            continue;
+        }
+        let words = q4_words(k, n);
+        let copies = if o.quick {
+            1
+        } else {
+            (Q4_SPAN / bytes).clamp(1, 256)
+        };
+        let copies: Vec<UnifiedTensor> = (0..copies)
+            .map(|_| UnifiedTensor::from_q4_words(&ctx, &words, [k, n], group).expect("packed"))
+            .collect();
+        let a = UnifiedTensor::new(&ctx, &values(k, 1), &[1, k]);
+        let out = UnifiedTensor::zeros(&ctx, &[1, n]);
+        let mut variants = vec![None];
+        variants.extend(q4_variants(o.sweep, subgroups).into_iter().map(Some));
+        let mut reference = Vec::new();
+        for variant in variants {
+            let run = |w: &UnifiedTensor| match variant {
+                None => engine.matmul_q4b(&ctx, &a, w, &out),
+                Some(c) => {
+                    engine.matvec_q4_fast_with(&ctx, c, (k as u32, n as u32), [&a, w, &out]);
+                }
+            };
+            run(&copies[0]);
+            let got = read(&ctx, &out);
+            if variant.is_none() {
+                reference.clone_from(&got);
+            }
+            let diff = got
+                .iter()
+                .zip(&reference)
+                .map(|(g, r)| (g - r).abs())
+                .fold(0.0f32, f32::max);
+            let products = (o.calls * copies.len()) as f64;
+            let (mut wall, mut gpu) = (Vec::new(), Vec::new());
+            for _ in 0..o.reps {
+                let before = ctx.kernel_times();
+                let start = Instant::now();
+                for _ in 0..o.calls {
+                    copies.iter().for_each(run);
+                }
+                ctx.synchronize();
+                wall.push(start.elapsed().as_secs_f64() * 1e3 / products);
+                let kernels = ctx.kernel_times().since(&before);
+                gpu.push(kernels.total().as_secs_f64() * 1e3 / products);
+            }
+            let ms = median(wall);
+            let gpu_ms = ctx.kernel_timing_mode().map(|_| median(gpu));
+            let shape = variant.map_or_else(
+                || "\"kernel\":\"router\"".to_string(),
+                |c| {
+                    format!(
+                        "\"kernel\":\"fast\",\"rows\":{},\"simdgroups\":{},\"blocks\":{},\"subgroup\":{}",
+                        c.rows, c.simdgroups, c.blocks, c.subgroup
+                    )
+                },
+            );
+            println!(
+                "{{{shape},\"w\":\"q4\",\"weight\":\"{name}\",\"k\":{k},\"n\":{n},\"copies\":{},\"ms\":{},\"gpu_ms\":{},\"gbs\":{},\"max_abs_diff\":{}}}",
+                copies.len(),
+                json_f64(Some(ms)),
+                json_f64(gpu_ms),
+                json_f64(Some(bytes as f64 / (gpu_ms.unwrap_or(ms) * 1e-3) / 1e9)),
+                json_f64(Some(f64::from(diff))),
+            );
+        }
+    }
 }
 
 /// One base-weight product of a training step, at `k` and `n`.
