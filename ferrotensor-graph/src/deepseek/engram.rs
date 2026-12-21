@@ -19,6 +19,28 @@
 //! its (n-gram size, head) range. The multipliers `m` are odd and small
 //! enough that no product overflows an `i64`.
 
+/// DeepSeek-V4.1-Flash's hash multipliers, one row per Engram layer (layers 1
+/// and 14), one value per look-back. The reference draws them with NumPy:
+/// `numpy.random.default_rng(10007 * layer_id).integers(0, bound, size=4,
+/// dtype=int64) * 2 + 1`, where `bound = (i64::MAX / 99_092) / 2` and 99,092 is
+/// the compressed vocabulary size ([`ferrotensor_loader::engram_vocab`]).
+/// Odd, and small enough that `id * multiplier` fits in an `i64` for every
+/// compressed id.
+pub const DEEPSEEK_V41_FLASH_MULTIPLIERS: [[i64; 4]; 2] = [
+    [
+        76_632_096_046_245,
+        4_839_876_093_313,
+        35_959_672_319_349,
+        73_987_337_458_391,
+    ],
+    [
+        67_716_810_739_261,
+        51_510_806_800_915,
+        30_921_347_202_721,
+        82_619_226_485_591,
+    ],
+];
+
 /// One layer of the Engram bucket layout.
 #[derive(Debug, Clone, PartialEq)]
 pub struct EngramLayer {
@@ -293,5 +315,18 @@ mod tests {
         assert_eq!(&got[16..20], &expect(2, 8, pad)[..]);
         // hashing from a later position gives the same rows for those positions
         assert_eq!(l.hash(&ids, 3, pad, &m), got[12..].to_vec());
+    }
+
+    #[test]
+    fn the_deepseek_multipliers_are_odd_and_cannot_overflow() {
+        let vocab: i64 = 99_092;
+        let bound = (i64::MAX / vocab) / 2;
+        for row in DEEPSEEK_V41_FLASH_MULTIPLIERS {
+            for m in row {
+                assert_eq!(m % 2, 1, "{m}");
+                assert!(m < 2 * bound + 1, "{m}");
+                assert!((vocab - 1).checked_mul(m).is_some(), "{m}");
+            }
+        }
     }
 }
