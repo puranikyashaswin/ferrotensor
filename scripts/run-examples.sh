@@ -68,6 +68,7 @@ EXAMPLES=(
 # Examples that are not run, with the reason. Format: "crate/example|reason".
 SKIPPED=(
   "ferrotensor-monitor/tui_demo|interactive terminal UI"
+  "ferrotensor-graph/muse_generate|needs a Muse Glimmer 1.5 checkpoint"
 )
 
 # Crates whose examples are not checked here. The trainer examples run in the
