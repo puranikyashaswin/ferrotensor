@@ -1,5 +1,5 @@
 //! 4-bit affine weight format: codes `0..=15` in groups of `G`
-//! ([`Q4Group`]: 16, 32, 64 or 128; 64 unless chosen) consecutive storage
+//! ([`Q4Group`]: 16, 32, 64, 128 or 256; 64 unless chosen) consecutive storage
 //! elements, each group with an f16 scale and minimum (`w = q * scale + min`).
 //!
 //! # Storage format
@@ -52,7 +52,7 @@ pub struct Q4Group(usize);
 impl Q4Group {
     /// The sizes the matmul kernel decodes: powers of two, so it divides by
     /// shifting, and multiples of 8, so a group fills whole code words.
-    pub const SIZES: [usize; 4] = [16, 32, 64, 128];
+    pub const SIZES: [usize; 5] = [16, 32, 64, 128, 256];
 
     /// 64 weights per group, the size used unless another is chosen.
     pub const DEFAULT: Self = Self(64);
@@ -116,6 +116,17 @@ pub enum Q4Error {
         /// Words a weight of that shape and group needs.
         want: usize,
     },
+    /// A published 4-bit weight given to [`pack_fractional`] does not have
+    /// the sizes its shape and group need.
+    WrongPacked {
+        /// Which part: the code bytes, the scales, the offsets, or the inputs
+        /// per row.
+        what: &'static str,
+        /// The size given.
+        got: usize,
+        /// The size needed.
+        want: usize,
+    },
 }
 
 impl fmt::Display for Q4Error {
@@ -145,6 +156,12 @@ impl fmt::Display for Q4Error {
                     "4-bit weight has {got} words where its shape needs {want}"
                 )
             }
+            Self::WrongPacked { what, got, want } => {
+                write!(
+                    f,
+                    "published 4-bit weight: {what} is {got}, the shape needs {want}"
+                )
+            }
         }
     }
 }
@@ -159,6 +176,72 @@ fn groups(k: usize, n: usize, group: Q4Group) -> usize {
 /// Number of code words of a `[k, n]` weight (the scale words follow them).
 fn nib_words(k: usize, n: usize, group: Q4Group) -> usize {
     groups(k, n, group) * group.0 / 8
+}
+
+/// Packs a weight published as 4-bit codes with a scale and a fractional
+/// zero point per group of `G` inputs (`w = (q + offset) * scale`) into this
+/// format, as Meta ships Muse Glimmer 1.5's INT4 build: `codes` is
+/// `[n, k / 2]` bytes (output rows, the even input in the low nibble) and
+/// `scales` and `offsets` are `[n, k / G]` f16. The codes are copied as they
+/// are; a group's minimum is `offset * scale` rounded once to f16, which moves
+/// each weight of the group by at most 2^-11 of `|offset * scale|`, less than
+/// rounding the weight to bf16 does. `k` must be a multiple of `G`.
+///
+/// # Errors
+///
+/// [`Q4Error::WrongPacked`] when `k` is not a multiple of the group size or
+/// a slice has the wrong length, [`Q4Error::NonFinite`] for a scale or offset
+/// that is not finite (at the group's first weight), and
+/// [`Q4Error::OutOfF16Range`] when `offset * scale` is beyond f16.
+pub fn pack_fractional(
+    codes: &[u8],
+    scales: &[half::f16],
+    offsets: &[half::f16],
+    k: usize,
+    n: usize,
+    group: Q4Group,
+) -> Result<Vec<u32>, Q4Error> {
+    let g = group.0;
+    let wrong = |what, got, want| Err(Q4Error::WrongPacked { what, got, want });
+    if !k.is_multiple_of(g) {
+        return wrong(
+            "inputs per row (a multiple of the group size)",
+            k,
+            k.next_multiple_of(g),
+        );
+    }
+    let groups = k * n / g;
+    if codes.len() != k * n / 2 {
+        return wrong("code bytes", codes.len(), k * n / 2);
+    }
+    if scales.len() != groups {
+        return wrong("scales", scales.len(), groups);
+    }
+    if offsets.len() != groups {
+        return wrong("offsets", offsets.len(), groups);
+    }
+    let mut words = Vec::with_capacity(k * n / 8 + groups);
+    let (quads, _) = codes.as_chunks::<4>();
+    words.extend(quads.iter().map(|b| u32::from_le_bytes(*b)));
+    for (i, (s, o)) in scales.iter().zip(offsets).enumerate() {
+        let (sf, of) = (s.to_f32(), o.to_f32());
+        let (row, col) = ((i * g) % k, (i * g) / k);
+        for value in [sf, of] {
+            if !value.is_finite() {
+                return Err(Q4Error::NonFinite { row, col, value });
+            }
+        }
+        let min = half::f16::from_f32(of * sf);
+        if !min.is_finite() {
+            return Err(Q4Error::OutOfF16Range {
+                group: i,
+                min: of * sf,
+                max: (of + 15.0) * sf,
+            });
+        }
+        words.push(u32::from(s.to_bits()) | (u32::from(min.to_bits()) << 16));
+    }
+    Ok(words)
 }
 
 /// Number of `u32` words [`quantize`] returns for a `[k, n]` weight (at least 1).
@@ -260,7 +343,7 @@ pub fn quantize(data: &[f32], k: usize, n: usize, group: Q4Group) -> Result<Vec<
     }
     // Storage index `s` holds logical element [s % k][s / k].
     let at = |s: usize| data[(s % k) * n + s / k];
-    let mut buf = [0.0f32; 128];
+    let mut buf = [0.0f32; 256]; // the largest group
     for g in 0..groups(k, n, group) {
         let start = g * group.0;
         let end = (start + group.0).min(numel);
@@ -880,12 +963,14 @@ mod tests {
         for size in Q4Group::SIZES {
             assert_eq!(Q4Group::new(size).unwrap().size(), size);
         }
-        for size in [0, 8, 48, 96, 256] {
+        for size in [0, 8, 48, 96, 512] {
             let err = Q4Group::new(size).unwrap_err();
             assert_eq!(err, Q4Error::UnsupportedGroup { size });
             assert_eq!(
                 err.to_string(),
-                format!("4-bit group size {size} is not supported; use one of [16, 32, 64, 128]")
+                format!(
+                    "4-bit group size {size} is not supported; use one of [16, 32, 64, 128, 256]"
+                )
             );
         }
     }
@@ -1067,5 +1152,97 @@ mod tests {
         let want = quantize(&transpose(&data, 3, 40), 40, 3, D).unwrap_err();
         assert_eq!(quantize_rows(&data, 3, 40, D).unwrap_err(), want);
         assert!(matches!(want, Q4Error::OutOfF16Range { group: 1, .. }));
+    }
+
+    #[test]
+    fn a_fractional_zero_point_weight_packs_and_decodes() {
+        use half::f16;
+        // [k, n] = [512, 3] in groups of 256: codes 0..=15 by a fixed pattern,
+        // scales and offsets as a trained INT4 build has them.
+        let (k, n) = (512, 3);
+        let group = Q4Group::new(256).unwrap();
+        let codes: Vec<u8> = (0..k * n / 2).map(|b| ((b * 7 + 3) % 256) as u8).collect();
+        let scales: Vec<f16> = (0..k * n / 256)
+            .map(|i| f16::from_f32(0.003 + 0.001 * i as f32))
+            .collect();
+        let offsets: Vec<f16> = (0..k * n / 256)
+            .map(|i| f16::from_f32(-7.25 - 0.5 * i as f32))
+            .collect();
+        let words = pack_fractional(&codes, &scales, &offsets, k, n, group).unwrap();
+        assert_eq!(words.len(), packed_words(k, n, group));
+        let got = dequantize(&words, k, n, group);
+        for j in 0..n {
+            for i in 0..k {
+                let s = j * k + i;
+                let q = if s.is_multiple_of(2) {
+                    codes[s / 2] & 15
+                } else {
+                    codes[s / 2] >> 4
+                };
+                let (sc, of) = (
+                    f64::from(scales[s / 256].to_f32()),
+                    f64::from(offsets[s / 256].to_f32()),
+                );
+                let want = (f64::from(q) + of) * sc;
+                let err = (f64::from(got[i * n + j]) - want).abs();
+                assert!(
+                    err <= (of * sc).abs() * 2f64.powi(-11) + 1e-7,
+                    "[{i}][{j}]: {} against {want}",
+                    got[i * n + j]
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_fractional_weight_with_wrong_sizes_or_values_is_refused() {
+        use half::f16;
+        let group = Q4Group::new(256).unwrap();
+        let (one, z) = (f16::from_f32(1.0), f16::from_f32(0.0));
+        let codes = vec![0u8; 256];
+        assert!(pack_fractional(&codes, &[one, one], &[z, z], 256, 2, group).is_ok());
+        let bad = |r: Result<Vec<u32>, Q4Error>| matches!(r, Err(Q4Error::WrongPacked { .. }));
+        assert!(bad(pack_fractional(
+            &codes,
+            &[one, one],
+            &[z, z],
+            128,
+            4,
+            group
+        )));
+        assert!(bad(pack_fractional(
+            &codes[..255],
+            &[one, one],
+            &[z, z],
+            256,
+            2,
+            group
+        )));
+        assert!(bad(pack_fractional(&codes, &[one], &[z, z], 256, 2, group)));
+        assert!(bad(pack_fractional(
+            &codes,
+            &[one, one],
+            &[z],
+            256,
+            2,
+            group
+        )));
+        let nan = f16::from_f32(f32::NAN);
+        assert!(matches!(
+            pack_fractional(&codes, &[one, nan], &[z, z], 256, 2, group),
+            Err(Q4Error::NonFinite { row: 0, col: 1, .. })
+        ));
+        let big = f16::from_f32(60000.0);
+        assert!(matches!(
+            pack_fractional(
+                &codes,
+                &[big, one],
+                &[f16::from_f32(-8.0), z],
+                256,
+                2,
+                group
+            ),
+            Err(Q4Error::OutOfF16Range { group: 0, .. })
+        ));
     }
 }

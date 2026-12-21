@@ -444,7 +444,7 @@ different text and build) gave 2.6474 with f16 and 3.7470 with 4-bit
 ([A10G run](benchmarks/RESULTS.md#4-bit-weights-the-gap-is-there-before-training)).
 Use 4-bit only when nothing else fits. `--q4-modules KEYS`, `--q4-skip KEYS`
 (keys as `--train-modules`, plus `layers.N` and `layers.A-B`) and
-`--q4-group 16|32|64|128` exist to study where that loss comes from, and
+`--q4-group 16|32|64|128|256` exist to study where that loss comes from, and
 `ferrotensor q4-report --model DIR --json` measures the 4-bit error of every
 weight matrix on the host, without a GPU. See
 [ferrotensor-cli/README.md](ferrotensor-cli/README.md#finding-where-the-4-bit-loss-comes-from).
