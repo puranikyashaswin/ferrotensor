@@ -16,12 +16,18 @@ The arithmetic follows the released model code (MuseGlimmerTextModel and its dec
 - MLP: down(silu(gate x) * up x);
 - head: an RMSNorm with weights (x / rms(x) * w), lm_head, logits * output_multiplier, then
   cap * tanh(logits / cap).
-Usage: python3 -I muse_reference.py OUT_DIR
+With --int4 the widths are multiples of 256 and every linear, the embedding and the head are stored as
+Meta's INT4 build stores them: 4-bit codes (U8 [n, k / 2], the even column in the low nibble) with an
+F16 scale and an F16 fractional zero point per 256 inputs, w = (q + offset) * scale. The scales are
+powers of two and the zero points multiples of 1/8, so every w and every offset * scale is exact in
+f16 and the reference's weights are the stored ones exactly.
+Usage: python3 -I muse_reference.py OUT_DIR [--int4]
 """
 import json, os, struct, sys
 import numpy as np
 
-V, H, NQ, NKV, D, I, L, T = 300, 64, 8, 2, 16, 128, 4, 20
+INT4 = "--int4" in sys.argv[2:]
+V, H, NQ, NKV, D, I, L, T = (300, 256, 8, 2, 32, 512, 4, 20) if INT4 else (300, 64, 8, 2, 16, 128, 4, 20)
 WINDOW, THETA, QK_SCALE = 8, 500000.0, 3.87
 OUT_MULT, CAP, EPS, POST_EPS = 0.19611613513818404, 20.0, 1e-5, 1e-8
 LAYER_TYPES = ["sliding_attention", "sliding_attention", "sliding_attention", "full_attention"]
@@ -45,6 +51,30 @@ for l in range(L):
     for n in ("input_layernorm", "post_attention_layernorm", "pre_feedforward_layernorm", "post_feedforward_layernorm"):
         W[p + n + ".weight"] = f32(rng.normal(0, 0.1, H))
 ids = rng.integers(0, V, T)
+STORED = {}   # name -> (array, dtype) as written to model.safetensors
+
+
+def int4(name, rows, cols, exp):
+    """Meta's INT4 parts of a [rows, cols] weight, and the weight they decode to."""
+    q = rng.integers(0, 16, (rows, cols)).astype(np.uint8)
+    scale = (2.0 ** -rng.integers(exp, exp + 2, (rows, cols // 256))).astype(np.float16)
+    offset = (rng.integers(-96, -32, (rows, cols // 256)) / 8.0).astype(np.float16)
+    w = (q.astype(np.float64) + np.repeat(offset.astype(np.float64), 256, 1)) * np.repeat(scale.astype(np.float64), 256, 1)
+    base = name[: -len(".weight")]
+    STORED[base + ".weight_packed"] = ((q[:, 1::2] << 4) | q[:, 0::2], "U8")
+    STORED[base + ".weight_scale"] = (scale, "F16")
+    STORED[base + ".weight_offset"] = (offset, "F16")
+    return w
+
+
+if INT4:
+    for name, w in list(W.items()):
+        if w.ndim == 2:
+            W[name] = int4(name, w.shape[0], w.shape[1], 3 if "embed" in name or "lm_head" in name else 6).astype(np.float32)
+        else:
+            STORED[name] = (w, "F32")
+else:
+    STORED = {name: (w, "F32") for name, w in W.items()}
 g = {k: v.astype(np.float64) for k, v in W.items()}
 
 
@@ -94,10 +124,11 @@ logits = x @ g["lm_head.weight"].T * OUT_MULT
 logits = CAP * np.tanh(logits / CAP)
 
 
-def write_st(path, tensors, dtype="F32"):
+def write_st(path, tensors):
+    """tensors: name -> (array, "F32" | "F16" | "U8")."""
     header, blobs, off = {}, [], 0
-    for name, a in tensors.items():
-        b = np.ascontiguousarray(a, "<f4").tobytes()
+    for name, (a, dtype) in tensors.items():
+        b = np.ascontiguousarray(a, {"F32": "<f4", "F16": "<f2", "U8": "u1"}[dtype]).tobytes()
         header[name] = {"dtype": dtype, "shape": list(a.shape), "data_offsets": [off, off + len(b)]}
         blobs.append(b); off += len(b)
     h = json.dumps(header, separators=(",", ":")).encode(); h += b" " * (-len(h) % 8)
@@ -117,7 +148,7 @@ config = {"architectures": ["MuseGlimmerForConditionalGeneration"], "model_type"
                           "attention_bias": False, "tie_word_embeddings": False, "bos_token_id": 1, "eos_token_id": 2,
                           "pad_token_id": 0}}
 json.dump(config, open(os.path.join(out_dir, "config.json"), "w"), indent=1)
-write_st(os.path.join(out_dir, "model.safetensors"), W)
-write_st(os.path.join(out_dir, "expected.safetensors"), {"input_ids": f32(ids), "logits": f32(logits)})
+write_st(os.path.join(out_dir, "model.safetensors"), STORED)
+write_st(os.path.join(out_dir, "expected.safetensors"), {"input_ids": (f32(ids), "F32"), "logits": (f32(logits), "F32")})
 print(f"wrote {out_dir}: {L} layers ({LAYER_TYPES}), {T} tokens, window {WINDOW}; "
       f"logits range {logits.min():.3f} to {logits.max():.3f}, capped at {CAP}")

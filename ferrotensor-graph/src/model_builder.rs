@@ -39,7 +39,7 @@
 
 use crate::family::{family_spec, FamilySpec, LayerKind, NormKind, Positions};
 use crate::lfm::{Lfm2Block, Lfm2Conv, Lfm2LayerOp, Lfm2Model};
-use crate::muse::{MuseBlock, MuseModel};
+use crate::muse::{MuseBlock, MuseEmbedding, MuseModel, INT4_GROUP};
 use crate::{Attention, Embedding, FusedSlot, Linear, LoRAAdapter, RMSNorm, MLP};
 use ferrotensor_autograd::Tensor;
 use ferrotensor_backend::q4::Q4Group;
@@ -1077,6 +1077,91 @@ impl<'a> Lfm2ModelBuilder<'a> {
         })
     }
 
+    /// The raw bytes and shape of `name`, which must be stored as `dtype`.
+    fn muse_bytes(&self, name: &str, dtype: safetensors::Dtype) -> Result<(Vec<u8>, Vec<usize>)> {
+        let info = self
+            .weights
+            .get_tensor_metadata(name)
+            .map_err(|e| BuildError(format!("{name}: {e}")))?;
+        if info.dtype != dtype {
+            return Err(BuildError(format!(
+                "{name} is {:?}, expected {dtype:?}",
+                info.dtype
+            )));
+        }
+        let mut out = (Vec::new(), Vec::new());
+        self.weights
+            .read_bytes(name, |b, shape| out = (b.to_vec(), shape.to_vec()))
+            .map_err(|e| BuildError(format!("{name}: {e}")))?;
+        Ok(out)
+    }
+
+    /// The INT4 parts of `prefix` in Meta's build, if it has them: codes
+    /// `[n, k / 2]` (U8), scales and zero points `[n, k / 256]` (F16), with
+    /// `k` and `n`.
+    #[allow(clippy::type_complexity)]
+    fn muse_int4(&self, prefix: &str) -> Result<Option<(Vec<u8>, Vec<u8>, Vec<u8>, usize, usize)>> {
+        let packed = format!("{prefix}.weight_packed");
+        if !self.has(&packed)? {
+            return Ok(None);
+        }
+        let (codes, shape) = self.muse_bytes(&packed, safetensors::Dtype::U8)?;
+        let f16 = safetensors::Dtype::F16;
+        let (scales, s_shape) = self.muse_bytes(&format!("{prefix}.weight_scale"), f16)?;
+        let (offsets, o_shape) = self.muse_bytes(&format!("{prefix}.weight_offset"), f16)?;
+        let [n, half_k] = shape[..] else {
+            return Err(BuildError(format!(
+                "{packed} has shape {shape:?}, expected [n, k / 2]"
+            )));
+        };
+        let k = half_k * 2;
+        if s_shape != [n, k / INT4_GROUP] || o_shape != s_shape || !k.is_multiple_of(INT4_GROUP) {
+            return Err(BuildError(format!(
+                "{prefix}: scales {s_shape:?} and zero points {o_shape:?} do not fit codes {shape:?} in groups of {INT4_GROUP}"
+            )));
+        }
+        Ok(Some((codes, scales, offsets, k, n)))
+    }
+
+    /// A Muse linear: Meta's INT4 codes kept as they are when `prefix` has
+    /// them (see [`ferrotensor_backend::q4::pack_fractional`]), else the usual
+    /// float weight.
+    fn muse_linear(&self, prefix: &str, module_name: &str, seed: u64) -> Result<Linear> {
+        let Some((codes, scales, offsets, k, n)) = self.muse_int4(prefix)? else {
+            return self.build_linear(prefix, module_name, seed);
+        };
+        let group = Q4Group::new(INT4_GROUP).map_err(|e| BuildError(e.to_string()))?;
+        let words =
+            ferrotensor_backend::q4::pack_fractional_bytes(&codes, &scales, &offsets, k, n, group)
+                .map_err(|e| BuildError(format!("{prefix}: {e}")))?;
+        let weight = UnifiedTensor::from_q4_words(&self.ctx, &words, [k, n], group)
+            .map_err(|e| BuildError(format!("{prefix}: {e}")))?;
+        Ok(Linear::new(self.wrap(weight)))
+    }
+
+    /// Muse's embedding table: Meta's INT4 table on the host when the
+    /// checkpoint has one, else the float table.
+    fn muse_embedding(&self, prefix: &str) -> Result<MuseEmbedding> {
+        let Some((codes, scales, offsets, hidden, _vocab)) = self.muse_int4(prefix)? else {
+            let (table, _) = self.load_embeddings(prefix)?;
+            return Ok(MuseEmbedding::Dense(Embedding::new(table)));
+        };
+        let f32s = |b: &[u8]| -> Vec<f32> {
+            let (pairs, _) = b.as_chunks::<2>();
+            pairs
+                .iter()
+                .map(|p| half::f16::from_le_bytes(*p).to_f32())
+                .collect()
+        };
+        Ok(MuseEmbedding::Int4 {
+            ctx: self.ctx.clone(),
+            codes,
+            scales: f32s(&scales),
+            offsets: f32s(&offsets),
+            hidden,
+        })
+    }
+
     /// Muse Glimmer 1.5's text model from a released checkpoint, tensors
     /// under `model.language_model.` and `lm_head`, for inference (see
     /// [`crate::muse`]). `muse` holds the fields only Muse has, from
@@ -1115,13 +1200,13 @@ impl<'a> Lfm2ModelBuilder<'a> {
                 eps,
             ))
         };
-        let (embed, _) = self.load_embeddings(&format!("{p}.embed_tokens"))?;
+        let embed = self.muse_embedding(&format!("{p}.embed_tokens"))?;
         let mut layers = Vec::with_capacity(c.num_hidden_layers);
         for l in 0..c.num_hidden_layers {
             let lp = format!("{p}.layers.{l}");
             let seed = l as u64 * 16;
             let linear =
-                |name: &str, k: u64| self.build_linear(&format!("{lp}.{name}"), name, seed + k);
+                |name: &str, k: u64| self.muse_linear(&format!("{lp}.{name}"), name, seed + k);
             let theta = muse.layer_rope_theta[l];
             let sliding = muse.layer_types[l] == "sliding_attention";
             let window = if sliding { muse.sliding_window } else { None };
@@ -1172,14 +1257,14 @@ impl<'a> Lfm2ModelBuilder<'a> {
             });
         }
         Ok(MuseModel {
-            embed_tokens: Embedding::new(embed),
+            embed_tokens: embed,
             embed_norm: RMSNorm::new(filled(1.0, hidden), muse.rms_norm_eps),
             layers,
             norm: RMSNorm::new(
                 self.load_raw_tensor(&format!("{p}.norm.weight"))?,
                 muse.rms_norm_eps,
             ),
-            lm_head: self.build_linear("lm_head", "lm_head", 1 << 20)?,
+            lm_head: self.muse_linear("lm_head", "lm_head", 1 << 20)?,
             output_multiplier: muse.output_multiplier,
             logit_cap: muse.final_logit_softcapping,
         })

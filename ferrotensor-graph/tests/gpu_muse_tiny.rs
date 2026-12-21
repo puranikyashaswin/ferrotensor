@@ -9,7 +9,8 @@
 //! ```
 //!
 //! where `DIR` holds what the script writes (`config.json`, `model.safetensors`
-//! and `expected.safetensors`); without it the tests are skipped.
+//! and `expected.safetensors`), or several such directories separated by `:`
+//! (the script's float and `--int4` outputs); without it the tests are skipped.
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
@@ -21,8 +22,15 @@ use ferrotensor_loader::muse_config::load_muse_config;
 use ferrotensor_loader::WeightsContext;
 use std::path::{Path, PathBuf};
 
-fn fixture() -> Option<PathBuf> {
-    std::env::var_os("FERROTENSOR_MUSE_TINY_FIXTURE").map(PathBuf::from)
+fn fixtures() -> Vec<PathBuf> {
+    std::env::var("FERROTENSOR_MUSE_TINY_FIXTURE")
+        .map(|v| {
+            v.split(':')
+                .filter(|s| !s.is_empty())
+                .map(PathBuf::from)
+                .collect()
+        })
+        .unwrap_or_default()
 }
 
 /// The input ids, the expected logits (capped) and the vocabulary size.
@@ -68,44 +76,52 @@ fn logits(gpu: &common::Gpu, model: &MuseModel, out: &ferrotensor_autograd::Tens
 #[test]
 #[ignore = "needs a GPU"]
 fn reduced_muse_matches_the_reference_in_one_pass() {
-    let Some(dir) = fixture() else {
+    let dirs = fixtures();
+    if dirs.is_empty() {
         eprintln!("FERROTENSOR_MUSE_TINY_FIXTURE is not set: skipped");
         return;
-    };
+    }
     let gpu = common::gpu();
-    let model = build(&gpu, &dir);
-    let (ids, want, _) = expected(&dir);
-    let out = model.forward(&gpu.ctx, &gpu.engine, &ids, 0, None);
-    let err = rel_err(&logits(&gpu, &model, &out), &want);
-    eprintln!(
-        "one pass of {} tokens: max error {err:.3e} of the largest logit",
-        ids.len()
-    );
-    assert!(err < 1e-4, "{err}");
+    for dir in dirs {
+        let model = build(&gpu, &dir);
+        let (ids, want, _) = expected(&dir);
+        let out = model.forward(&gpu.ctx, &gpu.engine, &ids, 0, None);
+        let err = rel_err(&logits(&gpu, &model, &out), &want);
+        eprintln!(
+            "{}: one pass of {} tokens, max error {err:.3e} of the largest logit",
+            dir.display(),
+            ids.len()
+        );
+        assert!(err < 1e-4, "{}: {err}", dir.display());
+    }
 }
 
 #[test]
 #[ignore = "needs a GPU"]
 fn reduced_muse_decodes_token_by_token_with_its_cache() {
-    let Some(dir) = fixture() else {
+    let dirs = fixtures();
+    if dirs.is_empty() {
         eprintln!("FERROTENSOR_MUSE_TINY_FIXTURE is not set: skipped");
         return;
-    };
-    let gpu = common::gpu();
-    let model = build(&gpu, &dir);
-    let (ids, want, vocab) = expected(&dir);
-    let cache = model.new_kv_cache(&gpu.ctx, 32);
-    let prefill = 12;
-    let out = model.forward(&gpu.ctx, &gpu.engine, &ids[..prefill], 0, Some(&cache));
-    let mut worst = rel_err(&logits(&gpu, &model, &out), &want[..prefill * vocab]);
-    for t in prefill..ids.len() {
-        let out = model.forward(&gpu.ctx, &gpu.engine, &ids[t..=t], t, Some(&cache));
-        let row = &want[t * vocab..(t + 1) * vocab];
-        worst = worst.max(rel_err(&logits(&gpu, &model, &out), row));
     }
-    eprintln!(
-        "prefill {prefill}, then {} decode steps: max error {worst:.3e}",
-        ids.len() - prefill
-    );
-    assert!(worst < 1e-4, "{worst}");
+    let gpu = common::gpu();
+    for dir in dirs {
+        let model = build(&gpu, &dir);
+        let (ids, want, vocab) = expected(&dir);
+        let cache = model.new_kv_cache(&gpu.ctx, 32);
+        let prefill = 12;
+        let out = model.forward(&gpu.ctx, &gpu.engine, &ids[..prefill], 0, Some(&cache));
+        let mut worst = rel_err(&logits(&gpu, &model, &out), &want[..prefill * vocab]);
+        for t in prefill..ids.len() {
+            let out = model.forward(&gpu.ctx, &gpu.engine, &ids[t..=t], t, Some(&cache));
+            let row = &want[t * vocab..(t + 1) * vocab];
+            worst = worst.max(rel_err(&logits(&gpu, &model, &out), row));
+        }
+        eprintln!(
+            "{}: prefill {prefill}, then {} decode steps, max error {worst:.3e}",
+            dir.display(),
+            ids.len() - prefill
+        );
+        assert!(worst < 1e-4, "{}: {worst}", dir.display());
+    }
 }

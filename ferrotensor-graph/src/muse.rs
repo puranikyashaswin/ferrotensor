@@ -20,6 +20,75 @@
 use crate::{Attention, Embedding, KVCache, KVCacheLayer, Linear, RMSNorm, MLP};
 use ferrotensor_autograd::Tensor;
 use ferrotensor_backend::{ComputeEngine, UnifiedTensor, WgpuContext};
+use std::sync::Arc;
+
+/// Weights per scale and zero point in Meta's INT4 build.
+pub const INT4_GROUP: usize = 256;
+
+/// The token embedding table.
+pub enum MuseEmbedding {
+    /// A float table on the GPU, read back on each lookup (small models).
+    Dense(Embedding),
+    /// Meta's INT4 table kept on the host: 4-bit codes `[vocab, hidden / 2]`
+    /// (the even column in the low nibble) with a scale and a fractional zero
+    /// point per group of [`INT4_GROUP`] (`w = (q + offset) * scale`). A lookup
+    /// decodes only its rows, rounded to bf16 as the released formula does,
+    /// which gives back the trained values exactly.
+    Int4 {
+        /// The device the looked-up rows go to.
+        ctx: Arc<WgpuContext>,
+        /// Codes, two to a byte.
+        codes: Vec<u8>,
+        /// One scale per group, `[vocab, hidden / 256]`.
+        scales: Vec<f32>,
+        /// One zero point per group, the same shape.
+        offsets: Vec<f32>,
+        /// The embedding width.
+        hidden: usize,
+    },
+}
+
+/// `x` rounded to the nearest bf16, ties to even (finite values).
+fn round_bf16(x: f32) -> f32 {
+    let b = x.to_bits();
+    f32::from_bits(b.wrapping_add(0x7FFF + ((b >> 16) & 1)) & 0xFFFF_0000)
+}
+
+impl MuseEmbedding {
+    /// The rows of `ids` as `[1, ids.len(), hidden]`.
+    pub fn forward(&self, ctx: &WgpuContext, engine: &ComputeEngine, ids: &[u32]) -> Tensor {
+        let (arc, codes, scales, offsets, hidden) = match self {
+            MuseEmbedding::Dense(e) => return e.forward(ctx, engine, ids),
+            MuseEmbedding::Int4 {
+                ctx,
+                codes,
+                scales,
+                offsets,
+                hidden,
+            } => (ctx, codes, scales, offsets, *hidden),
+        };
+        let groups = hidden / INT4_GROUP;
+        let mut out = Vec::with_capacity(ids.len() * hidden);
+        for &id in ids {
+            let row = id as usize;
+            let bytes = &codes[row * hidden / 2..(row + 1) * hidden / 2];
+            for i in 0..hidden {
+                let byte = bytes[i / 2];
+                let q = if i.is_multiple_of(2) {
+                    byte & 15
+                } else {
+                    byte >> 4
+                };
+                let g = row * groups + i / INT4_GROUP;
+                out.push(round_bf16((f32::from(q) + offsets[g]) * scales[g]));
+            }
+        }
+        Tensor::frozen(
+            arc.clone(),
+            UnifiedTensor::new(ctx, &out, &[1, ids.len(), hidden]),
+        )
+    }
+}
 
 /// One decoder layer of Muse Glimmer.
 pub struct MuseBlock {
@@ -57,10 +126,8 @@ impl MuseBlock {
 
 /// Muse Glimmer's text model.
 pub struct MuseModel {
-    /// Token embeddings `[vocab, hidden]`. The lookup reads the table back
-    /// from the GPU on each call, which suits small models and tests; the
-    /// full model's 202,048-row table wants a host copy.
-    pub embed_tokens: Embedding,
+    /// Token embeddings: a float table, or Meta's INT4 table on the host.
+    pub embed_tokens: MuseEmbedding,
     /// RMSNorm without weights after the embedding.
     pub embed_norm: RMSNorm,
     /// Decoder layers.

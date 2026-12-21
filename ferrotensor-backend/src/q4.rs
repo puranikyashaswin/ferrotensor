@@ -244,6 +244,42 @@ pub fn pack_fractional(
     Ok(words)
 }
 
+/// [`pack_fractional`] from the bytes a safetensors file stores: `scales` and
+/// `offsets` are little-endian f16, two bytes each.
+///
+/// # Errors
+///
+/// As [`pack_fractional`]; [`Q4Error::WrongPacked`] also when a byte slice
+/// has an odd length.
+pub fn pack_fractional_bytes(
+    codes: &[u8],
+    scales: &[u8],
+    offsets: &[u8],
+    k: usize,
+    n: usize,
+    group: Q4Group,
+) -> Result<Vec<u32>, Q4Error> {
+    let halves = |what, b: &[u8]| -> Result<Vec<half::f16>, Q4Error> {
+        let (pairs, rest) = b.as_chunks::<2>();
+        if !rest.is_empty() {
+            return Err(Q4Error::WrongPacked {
+                what,
+                got: b.len(),
+                want: b.len() + 1,
+            });
+        }
+        Ok(pairs.iter().map(|p| half::f16::from_le_bytes(*p)).collect())
+    };
+    pack_fractional(
+        codes,
+        &halves("scale bytes", scales)?,
+        &halves("offset bytes", offsets)?,
+        k,
+        n,
+        group,
+    )
+}
+
 /// Number of `u32` words [`quantize`] returns for a `[k, n]` weight (at least 1).
 pub fn packed_words(k: usize, n: usize, group: Q4Group) -> usize {
     (nib_words(k, n, group) + groups(k, n, group)).max(1)
