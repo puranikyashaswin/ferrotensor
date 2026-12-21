@@ -108,20 +108,32 @@ fn reduced_muse_decodes_token_by_token_with_its_cache() {
     for dir in dirs {
         let model = build(&gpu, &dir);
         let (ids, want, vocab) = expected(&dir);
-        let cache = model.new_kv_cache(&gpu.ctx, 32);
         let prefill = 12;
-        let out = model.forward(&gpu.ctx, &gpu.engine, &ids[..prefill], 0, Some(&cache));
-        let mut worst = rel_err(&logits(&gpu, &model, &out), &want[..prefill * vocab]);
-        for t in prefill..ids.len() {
-            let out = model.forward(&gpu.ctx, &gpu.engine, &ids[t..=t], t, Some(&cache));
-            let row = &want[t * vocab..(t + 1) * vocab];
-            worst = worst.max(rel_err(&logits(&gpu, &model, &out), row));
+        // The whole prefill's logits, then only its last row's.
+        for (what, first_row) in [("forward", 0), ("forward_last_row", prefill - 1)] {
+            let cache = model.new_kv_cache(&gpu.ctx, 32);
+            let run = |ids: &[u32], pos: usize| {
+                let (ctx, engine) = (&gpu.ctx, &gpu.engine);
+                let out = match first_row {
+                    0 => model.forward(ctx, engine, ids, pos, Some(&cache)),
+                    _ => model.forward_last_row(ctx, engine, ids, pos, Some(&cache)),
+                };
+                logits(&gpu, &model, &out)
+            };
+            let mut worst = rel_err(
+                &run(&ids[..prefill], 0),
+                &want[first_row * vocab..prefill * vocab],
+            );
+            for t in prefill..ids.len() {
+                let row = &want[t * vocab..(t + 1) * vocab];
+                worst = worst.max(rel_err(&run(&ids[t..=t], t), row));
+            }
+            eprintln!(
+                "{}: {what}, prefill {prefill}, then {} decode steps, max error {worst:.3e}",
+                dir.display(),
+                ids.len() - prefill
+            );
+            assert!(worst < 1e-4, "{}: {what}: {worst}", dir.display());
         }
-        eprintln!(
-            "{}: prefill {prefill}, then {} decode steps, max error {worst:.3e}",
-            dir.display(),
-            ids.len() - prefill
-        );
-        assert!(worst < 1e-4, "{}: {worst}", dir.display());
     }
 }

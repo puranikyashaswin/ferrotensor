@@ -60,7 +60,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let ids = tokenizer.encode(&prompt)?;
     let cache = model.new_kv_cache(&ctx, ids.len() + new_tokens + 1);
     let t = Instant::now();
-    let out = model.forward(&ctx, &engine, &ids, 0, Some(&cache));
+    let out = model.forward_last_row(&ctx, &engine, &ids, 0, Some(&cache));
     let logits = pollster::block_on(out.data.to_vec(&ctx))?;
     let mut next = argmax_last(&logits, vocab);
     let prompt_s = t.elapsed().as_secs_f64();
@@ -69,7 +69,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let t = Instant::now();
     while generated.len() < new_tokens && !eos.contains(&next) {
         let pos = ids.len() + generated.len() - 1;
-        let out = model.forward(&ctx, &engine, &[next], pos, Some(&cache));
+        let out = model.forward_last_row(&ctx, &engine, &[next], pos, Some(&cache));
         let logits = pollster::block_on(out.data.to_vec(&ctx))?;
         next = argmax_last(&logits, vocab);
         generated.push(next);

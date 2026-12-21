@@ -154,12 +154,55 @@ impl MuseModel {
         pos: usize,
         cache: Option<&KVCache>,
     ) -> Tensor {
+        self.head(engine, &self.blocks_output(ctx, engine, ids, pos, cache))
+    }
+
+    /// The logits of the last of `ids` (one row of `vocab` values), as
+    /// [`forward`](Self::forward) gives them, with the final norm and the head
+    /// run on that position alone: a prompt is spared the vocabulary-sized
+    /// product and the logits buffer of its other positions. The keys and
+    /// values of all of `ids` still join `cache`. `ids` must not be empty.
+    pub fn forward_last_row(
+        &self,
+        ctx: &WgpuContext,
+        engine: &ComputeEngine,
+        ids: &[u32],
+        pos: usize,
+        cache: Option<&KVCache>,
+    ) -> Tensor {
+        let x = self.blocks_output(ctx, engine, ids, pos, cache);
+        let last = [ids.len().saturating_sub(1) as u32];
+        // A single id has no other row to skip.
+        if ids.len() < 2 {
+            return self.head(engine, &x);
+        }
+        if let Some(row) = Tensor::gather_rows(&x, &last, engine) {
+            return self.head(engine, &row);
+        }
+        let logits = self.head(engine, &x);
+        Tensor::gather_rows(&logits, &last, engine).unwrap_or(logits)
+    }
+
+    /// The embedding and every layer: hidden states `[1, seq, hidden]`.
+    fn blocks_output(
+        &self,
+        ctx: &WgpuContext,
+        engine: &ComputeEngine,
+        ids: &[u32],
+        pos: usize,
+        cache: Option<&KVCache>,
+    ) -> Tensor {
         let x = self.embed_tokens.forward(ctx, engine, ids);
         let mut x = self.embed_norm.forward(engine, &x);
         for (i, layer) in self.layers.iter().enumerate() {
             x = layer.forward(engine, &x, pos, cache.map(|c| &c.layers[i]));
         }
-        let x = self.norm.forward(engine, &x);
+        x
+    }
+
+    /// The final norm, the projection to the vocabulary and its factor.
+    fn head(&self, engine: &ComputeEngine, x: &Tensor) -> Tensor {
+        let x = self.norm.forward(engine, x);
         Tensor::scale(
             &self.lm_head.forward(engine, &x),
             self.output_multiplier,
