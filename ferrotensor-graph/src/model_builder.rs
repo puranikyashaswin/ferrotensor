@@ -39,10 +39,12 @@
 
 use crate::family::{family_spec, FamilySpec, LayerKind, NormKind, Positions};
 use crate::lfm::{Lfm2Block, Lfm2Conv, Lfm2LayerOp, Lfm2Model};
-use crate::{Attention, FusedSlot, Linear, LoRAAdapter, RMSNorm, MLP};
+use crate::muse::{MuseBlock, MuseModel};
+use crate::{Attention, Embedding, FusedSlot, Linear, LoRAAdapter, RMSNorm, MLP};
 use ferrotensor_autograd::Tensor;
 use ferrotensor_backend::q4::Q4Group;
 use ferrotensor_backend::{ComputeEngine, DType, RopeFreqs, UnifiedTensor, WgpuContext};
+use ferrotensor_loader::muse_config::MuseTextConfig;
 use ferrotensor_loader::{Lfm2Config, WeightsContext};
 use std::ops::RangeInclusive;
 use std::sync::Arc;
@@ -839,6 +841,7 @@ impl<'a> Lfm2ModelBuilder<'a> {
             window: spec.window(layer_idx),
             rope: true,
             fused: FusedSlot::default(),
+            out_gate: None,
         })
     }
 
@@ -965,6 +968,7 @@ impl<'a> Lfm2ModelBuilder<'a> {
             window: None,
             rope: false,
             fused: FusedSlot::default(),
+            out_gate: None,
         };
 
         let [_, up, down] = names.mlp_proj;
@@ -1070,6 +1074,114 @@ impl<'a> Lfm2ModelBuilder<'a> {
             op,
             ffn_norm: self.build_rms_norm(&format!("{prefix}.{}", names.ffn_norm))?,
             mlp: self.build_mlp(spec, &format!("{prefix}.{}", names.mlp), seed)?,
+        })
+    }
+
+    /// Muse Glimmer 1.5's text model from a released checkpoint, tensors
+    /// under `model.language_model.` and `lm_head`, for inference (see
+    /// [`crate::muse`]). `muse` holds the fields only Muse has, from
+    /// [`load_muse_config`](ferrotensor_loader::muse_config::load_muse_config).
+    ///
+    /// # Errors
+    ///
+    /// When a tensor is missing or has the wrong shape, or a head is wider
+    /// than the attention kernel's 128.
+    pub fn build_muse(self, muse: &MuseTextConfig) -> Result<MuseModel> {
+        let c = &self.config;
+        let (hidden, n_heads) = (c.hidden_size, c.num_attention_heads);
+        let num_kv_heads = c.num_key_value_heads.unwrap_or(n_heads);
+        let head_dim = c.head_dim.unwrap_or(hidden / n_heads.max(1));
+        if head_dim > 128
+            || !head_dim.is_multiple_of(2)
+            || !n_heads.is_multiple_of(num_kv_heads.max(1))
+        {
+            return Err(BuildError(format!(
+                "Muse attention of {n_heads} heads, {num_kv_heads} key-value heads of {head_dim} is not supported"
+            )));
+        }
+        let p = "model.language_model";
+        let filled =
+            |value: f32, n: usize| self.wrap(UnifiedTensor::new(&self.ctx, &vec![value; n], &[n]));
+        let centered = |name: &str, eps: f32| -> Result<RMSNorm> {
+            let (w, shape) = self.read(name)?;
+            if shape != [hidden] {
+                return Err(BuildError(format!(
+                    "{name} has shape {shape:?}, expected [{hidden}]"
+                )));
+            }
+            let one_plus: Vec<f32> = w.iter().map(|v| 1.0 + v).collect();
+            Ok(RMSNorm::new(
+                self.wrap(UnifiedTensor::new(&self.ctx, &one_plus, &[hidden])),
+                eps,
+            ))
+        };
+        let (embed, _) = self.load_embeddings(&format!("{p}.embed_tokens"))?;
+        let mut layers = Vec::with_capacity(c.num_hidden_layers);
+        for l in 0..c.num_hidden_layers {
+            let lp = format!("{p}.layers.{l}");
+            let seed = l as u64 * 16;
+            let linear =
+                |name: &str, k: u64| self.build_linear(&format!("{lp}.{name}"), name, seed + k);
+            let theta = muse.layer_rope_theta[l];
+            let sliding = muse.layer_types[l] == "sliding_attention";
+            let window = if sliding { muse.sliding_window } else { None };
+            let attn = Attention {
+                q_proj: linear("self_attn.q_proj", 0)?,
+                k_proj: linear("self_attn.k_proj", 1)?,
+                v_proj: linear("self_attn.v_proj", 2)?,
+                o_proj: linear("self_attn.o_proj", 3)?,
+                n_heads,
+                head_dim,
+                num_kv_heads,
+                dropout_prob: 0.0,
+                rope_theta: if theta > 0.0 { theta as f32 } else { 10_000.0 },
+                rope_inv_freq: None,
+                q_norm: Some(RMSNorm::new(
+                    filled(muse.qk_scale_factor, head_dim),
+                    muse.rms_norm_eps,
+                )),
+                k_norm: Some(RMSNorm::new(filled(1.0, head_dim), muse.rms_norm_eps)),
+                window: window.map(|w| u32::try_from(w).unwrap_or(u32::MAX)),
+                rope: theta > 0.0,
+                fused: FusedSlot::default(),
+                out_gate: Some(linear("self_attn.gate_proj", 4)?),
+            };
+            let mlp = MLP {
+                gate_proj: Some(linear("mlp.gate_proj", 5)?),
+                up_proj: linear("mlp.up_proj", 6)?,
+                down_proj: linear("mlp.down_proj", 7)?,
+                act: crate::family::Act::Silu,
+                fused: FusedSlot::default(),
+            };
+            layers.push(MuseBlock {
+                input_norm: centered(&format!("{lp}.input_layernorm.weight"), muse.rms_norm_eps)?,
+                attn,
+                post_attn_norm: centered(
+                    &format!("{lp}.post_attention_layernorm.weight"),
+                    muse.post_norm_eps,
+                )?,
+                pre_ff_norm: centered(
+                    &format!("{lp}.pre_feedforward_layernorm.weight"),
+                    muse.rms_norm_eps,
+                )?,
+                mlp,
+                post_ff_norm: centered(
+                    &format!("{lp}.post_feedforward_layernorm.weight"),
+                    muse.post_norm_eps,
+                )?,
+            });
+        }
+        Ok(MuseModel {
+            embed_tokens: Embedding::new(embed),
+            embed_norm: RMSNorm::new(filled(1.0, hidden), muse.rms_norm_eps),
+            layers,
+            norm: RMSNorm::new(
+                self.load_raw_tensor(&format!("{p}.norm.weight"))?,
+                muse.rms_norm_eps,
+            ),
+            lm_head: self.build_linear("lm_head", "lm_head", 1 << 20)?,
+            output_multiplier: muse.output_multiplier,
+            logit_cap: muse.final_logit_softcapping,
         })
     }
 

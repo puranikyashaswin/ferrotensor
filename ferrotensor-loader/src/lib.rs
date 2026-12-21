@@ -20,6 +20,7 @@ use thiserror::Error;
 pub mod admission;
 pub mod engram_vocab;
 pub mod expert_store;
+pub mod muse_config;
 pub mod nocache;
 pub mod pack;
 pub mod q4pack;
