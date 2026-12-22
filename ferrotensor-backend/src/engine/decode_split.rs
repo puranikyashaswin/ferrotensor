@@ -27,7 +27,16 @@ const MAX_HEAD_DIM: u32 = 128;
 /// rows give a workgroup 16 rows and all the keys, so with fewer than two such
 /// tiles a head they leave most of the GPU idle, where the split kernels make
 /// a workgroup of every chunk of keys of every row.
-pub(super) const MAX_ROWS: u32 = 31;
+const MAX_ROWS: u32 = 31;
+
+/// Whether the router tries the split kernels for `rows` query rows: one row, or
+/// a few that follow others in a cache, such as a block of drafted tokens. A
+/// pass from position 0 sees no more keys than it has rows and stays on the
+/// kernel for many rows, which is also the one a pass that records a gradient
+/// takes: the two give the same bits.
+pub(super) fn routes(rows: u32, opts: &AttentionOptions) -> bool {
+    rows == 1 || (rows <= MAX_ROWS && opts.causal_offset > 0)
+}
 
 /// Threads of a workgroup, fixed by the shader.
 const THREADS: u32 = 128;
@@ -498,7 +507,8 @@ impl ComputeEngine {
 #[allow(clippy::panic)]
 mod tests {
     use super::{
-        head_parts, plan, source, visible_keys, AttentionOptions, DecodeShape, SplitPlan, Variant,
+        head_parts, plan, routes, source, visible_keys, AttentionOptions, DecodeShape, SplitPlan,
+        Variant,
     };
 
     fn shape(batch: u32, heads: u32, kv_heads: u32, head_dim: u32, seq_k: u32) -> DecodeShape {
@@ -534,6 +544,17 @@ mod tests {
         assert_eq!(visible_keys(300, &at(10, false, 60)), (0, 70));
         // Keys past the cache are cut off.
         assert_eq!(visible_keys(100, &at(90, false, 60)), (31, 100));
+    }
+
+    #[test]
+    fn the_router_sends_one_row_and_a_block_that_follows_others() {
+        assert!(routes(1, &at(0, true, 0)));
+        assert!(routes(1, &at(500, true, 0)));
+        assert!(routes(16, &at(500, true, 0)));
+        assert!(routes(31, &at(1, true, 0)));
+        // A short prompt, and more rows than a block has.
+        assert!(!routes(16, &at(0, true, 0)));
+        assert!(!routes(32, &at(500, true, 0)));
     }
 
     #[test]

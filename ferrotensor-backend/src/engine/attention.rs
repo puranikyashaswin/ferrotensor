@@ -438,7 +438,7 @@ impl ComputeEngine {
             v.shape
         );
         let dims = AttentionDims::new(q, k);
-        if dims.seq_q <= decode_split::MAX_ROWS
+        if decode_split::routes(dims.seq_q, opts)
             && stats.is_none()
             && mask.is_none()
             && rope.is_none()
@@ -529,10 +529,11 @@ impl ComputeEngine {
                 return;
             }
         }
-        // One query against a cache or a few, with no mask, dropout, stats or
-        // rotation, run split over the keys when the split kernels can take
-        // them; the kernels below stay for everything else.
-        if dims.seq_q <= decode_split::MAX_ROWS
+        // One query against a cache, or a few that follow others in it, with no
+        // mask, dropout, stats or rotation, run split over the keys when the
+        // split kernels can take them; the kernels below stay for everything
+        // else.
+        if decode_split::routes(dims.seq_q, opts)
             && stats.is_none()
             && mask.is_none()
             && rope.is_none()
