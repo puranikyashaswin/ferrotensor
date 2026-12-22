@@ -638,7 +638,16 @@ impl Messages {
             return Vec::new();
         }
         match &mut self.at {
-            At::Header(header) => header.push_str(text),
+            At::Header(header) => {
+                header.push_str(text);
+                let header = std::mem::take(header);
+                if let Some((to, text)) = begun(&header) {
+                    let mut pieces = self.open(to);
+                    pieces.extend(self.push(text));
+                    return pieces;
+                }
+                self.at = At::Header(header);
+            }
             At::Call(_, body) => body.push_str(text),
             At::Reasoning => return vec![Piece::Reasoning(text.to_owned())],
             At::Text => return vec![Piece::Text(text.to_owned())],
@@ -657,10 +666,16 @@ impl Messages {
         if id != self.control.message {
             return self.end(schemas);
         }
-        let At::Header(header) = &self.at else {
+        let At::Header(header) = &mut self.at else {
             return Vec::new();
         };
+        let header = std::mem::take(header);
         let to = header.split_once("to=").map_or("user", |(_, to)| to.trim());
+        self.open(to)
+    }
+
+    /// The start of a message to `to`.
+    fn open(&mut self, to: &str) -> Vec<Piece> {
         let mut pieces = Vec::new();
         self.at = match to {
             "self" => At::Reasoning,
@@ -686,6 +701,25 @@ impl Messages {
             _ => Vec::new(),
         }
     }
+}
+
+/// The recipient and the first text of a message whose `<|message|>` the model left out,
+/// as it does once in a hundred replies or so (` to=self; we need to ...`), when `header`
+/// has come to that text.
+fn begun(header: &str) -> Option<(&str, &str)> {
+    let header = header.trim_start();
+    let after = header.strip_prefix("assistant").unwrap_or(header);
+    let after = after.trim_start();
+    if "assistant".starts_with(header) || "to=".starts_with(after) {
+        return None;
+    }
+    let Some(to) = after.strip_prefix("to=") else {
+        return Some(("user", after));
+    };
+    let ends = |c: char| c.is_whitespace() || ";,:()[]{}<>\"'".contains(c);
+    let (to, text) = to.split_at(to.find(ends)?);
+    let text = text.trim_start_matches(|c: char| c.is_whitespace() || ";,:".contains(c));
+    (!text.is_empty()).then_some((to, text))
 }
 
 /// The call in a message of Muse Glimmer to `tool`: an `<atem:invoke name="NAME">` with
@@ -845,6 +879,32 @@ mod tests {
         // A call that cannot be read stays visible.
         let broken = " to=now<|message|>now please";
         assert_eq!(read(MUSE, "", broken), [text("now please")]);
+    }
+
+    #[test]
+    fn a_message_of_muse_without_its_mark_is_read_as_well() {
+        // The released model wrote the first two.
+        let went_on = " to=self; we need to be thorough.\nLook.<|eom|><|start|>assistant to=user<|message|>Fine.";
+        assert_eq!(
+            read(MUSE, "", went_on),
+            [reasoning("we need to be thorough.\nLook."), text("Fine.")]
+        );
+        let cut = " to=self[REDACTED]<|eom|><|start|>assistant to=user<|message|># Review";
+        assert_eq!(
+            read(MUSE, "", cut),
+            [reasoning("[REDACTED]"), text("# Review")]
+        );
+        assert_eq!(read(MUSE, "", " to=user Hi."), [text("Hi.")]);
+        // No recipient, at the start and in a later message.
+        assert_eq!(read(MUSE, "", "At once."), [text("At once.")]);
+        assert_eq!(
+            read(
+                MUSE,
+                "",
+                " to=self<|message|>Hm.<|eom|><|start|>assistant\n\nHi."
+            ),
+            [reasoning("Hm."), text("Hi.")]
+        );
     }
 
     #[test]
