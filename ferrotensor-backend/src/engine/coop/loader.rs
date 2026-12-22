@@ -16,6 +16,12 @@ pub(in crate::engine) enum WeightKind {
         /// one `(scale, min)`: see [`q4_load_words`].
         words: u8,
     },
+    /// A 4-bit weight whose codes are multiplied as they are and whose scales
+    /// go to the sums (see `codes.rs`), in groups of `1 << lg` codes.
+    Q4Codes {
+        /// log2 of the group size.
+        lg: u8,
+    },
     /// 8-bit symmetric weights ([`crate::q8`]): 4 signed `i8` codes per `u32`
     /// in blocks of 32 followed by packed f16 scales. Logical `[K, N]` is
     /// stored in `[N, kp]` order where `kp = (K + 31) & !31`.
@@ -338,6 +344,8 @@ fn load_b(key: CoopKey, sb: &str) -> String {
     match key.weight {
         WeightKind::F16 => load_b_f16(key, sb),
         WeightKind::Q4 { words } => load_b_q4(key, words, sb),
+        // `codes.rs` writes the whole kernel for such a key.
+        WeightKind::Q4Codes { .. } => String::new(),
         WeightKind::Q8 => load_b_q8(key, sb),
     }
 }

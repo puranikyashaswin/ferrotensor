@@ -2082,6 +2082,68 @@ fn coop_q4_is_the_product_of_the_f16_rounded_operands_on_every_tile() {
     assert!(ran > 100, "only {ran} configurations fit");
 }
 
+/// The contract of the tiles that multiply the codes of a 4-bit weight: `a`
+/// rounded once to f16 and the weight not at all, summed in f32.
+#[test]
+#[ignore = "needs a GPU; run with --ignored --test-threads=1"]
+fn coop_q4_codes_give_the_product_of_the_rounded_input_and_the_exact_weight() {
+    let Some((_lock, g)) =
+        coop_gpu("coop_q4_codes_give_the_product_of_the_rounded_input_and_the_exact_weight")
+    else {
+        return;
+    };
+    let mut worst = 0f64;
+    let mut ran = 0;
+    // A block of 16 tokens and rows off every tile; groups of 256, as in Muse
+    // Glimmer 1.5's INT4 build, of 128 and of one step.
+    for (seed, (size, k, m, n)) in [
+        (256usize, 2560usize, 16usize, 300usize),
+        (256, 1536, 37, 1000),
+        (128, 1024, 5, 64),
+        (64, 1536, 16, 130),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let group = Q4Group::new(size).unwrap();
+        let a = rand_vec(m * k, 1200 + seed as u64);
+        let w: Vec<f32> = rand_vec(k * n, 1210 + seed as u64)
+            .iter()
+            .map(|v| v * 0.1 + 0.02)
+            .collect();
+        let words = q4::quantize(&w, k, n, group).unwrap();
+        let exact = q4::dequantize(&words, k, n, group);
+        let want = cpu_matmul(&f16_round(&a), &exact, (m, k, n));
+        let a_t = UnifiedTensor::new(&g.ctx, &a, &[m, k]);
+        let w_t = UnifiedTensor::from_q4_words(&g.ctx, &words, [k, n], group).unwrap();
+        for tile in CoopTile::CODES {
+            for split in [1, 3, 8] {
+                let out = UnifiedTensor::zeros(&g.ctx, &[m, n]);
+                let config = Some(CoopConfig { tile, split });
+                let tensors = [&a_t, &w_t, &out];
+                // Groups that are not whole steps of the tile, or its memory.
+                if g.engine
+                    .matmul_coop_config_into(&g.ctx, false, tensors, config, Epilogue::STORE)
+                    .is_err()
+                {
+                    continue;
+                }
+                let got = pollster::block_on(out.to_vec(&g.ctx)).unwrap();
+                let err = max_rel_error(&got, &want);
+                let name = tile.name();
+                assert!(
+                    err < 1e-5,
+                    "{name} split {split} {m}x{k}x{n} G={size}: {err:e}"
+                );
+                worst = worst.max(err);
+                ran += 1;
+            }
+        }
+    }
+    eprintln!("{ran} configurations: within {worst:.2e} of the product");
+    assert!(ran > 80, "only {ran} configurations fit");
+}
+
 #[test]
 #[ignore = "needs a GPU; run with --ignored --test-threads=1"]
 fn coop_q8_matches_scalar_q8_across_layouts_and_shapes() {

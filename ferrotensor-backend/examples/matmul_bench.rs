@@ -610,7 +610,8 @@ enum BlockKernel {
 /// The kernels worth timing for an `m x k x n` product, with `coop` on a device
 /// that has cooperative matrices. A cooperative tile is at most twice as high as
 /// the block (or 32 rows) and, for a prompt, at least 64; its K is whole or
-/// split to give about 160, 320, 640 and 1280 workgroups of at least two steps.
+/// split to give about 160, 320, 640, 1280 and 2560 workgroups of at least two
+/// steps, or a group and a burst of codes on a tile that multiplies them.
 fn block_kernels((m, k, n): (usize, usize, usize), coop: bool) -> Vec<BlockKernel> {
     let mut out = vec![BlockKernel::Router];
     if m <= 32 {
@@ -622,7 +623,8 @@ fn block_kernels((m, k, n): (usize, usize, usize), coop: bool) -> Vec<BlockKerne
     let tiles = CoopTile::ALL
         .into_iter()
         .chain(CoopTile::PIPELINED)
-        .chain(CoopTile::FEW_ROWS);
+        .chain(CoopTile::FEW_ROWS)
+        .chain(CoopTile::CODES);
     for tile in tiles {
         let height = tile.bm as usize;
         if height > (2 * m).max(32) || height < m.min(64) {
@@ -630,11 +632,17 @@ fn block_kernels((m, k, n): (usize, usize, usize), coop: bool) -> Vec<BlockKerne
         }
         let groups = n.div_ceil(tile.bn as usize) * m.div_ceil(height);
         let bk = tile.bk as usize;
+        let (step, least) = if tile.codes > 0 {
+            let burst = Q4_GROUP.max(bk * tile.codes as usize);
+            (burst, burst)
+        } else {
+            (bk, 2 * bk)
+        };
         let mut splits = vec![1];
-        for target in [160, 320, 640, 1280] {
-            let most = (k / bk / 2).max(1);
+        for target in [160, 320, 640, 1280, 2560] {
+            let most = (k / least).max(1);
             let wanted = (target / groups).clamp(1, most) as u32;
-            let split = effective_split(k, bk, wanted);
+            let split = effective_split(k, step, wanted);
             if !splits.contains(&split) {
                 splits.push(split);
             }

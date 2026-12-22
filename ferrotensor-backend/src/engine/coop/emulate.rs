@@ -11,17 +11,32 @@ use super::{device_supports, Coop, Frag};
 use crate::WgpuContext;
 use std::collections::HashMap;
 
-/// A fragment `coopLoad` names: the workgroup array, the offset of its first
-/// element, the stride, and whether rows (`coopLoadT`) or columns follow each
-/// other in memory.
+/// A fragment `coopLoad` or `coopStore` names: the workgroup array, whether it
+/// holds vec4s, the offset of its first element, the stride, and whether rows
+/// (the names with a `T`) or columns follow each other in memory. Offset and
+/// stride count the elements of the array, as in SPIR-V.
 struct Fragment<'a> {
     array: &'a str,
+    vec4s: bool,
     first: &'a str,
     stride: &'a str,
     row_major: bool,
 }
 
-impl Fragment<'_> {
+impl<'a> Fragment<'a> {
+    /// The fragment at `array[first]` (`at`, without the closing bracket) in
+    /// kernel `src`.
+    fn at(src: &str, at: &'a str, stride: &'a str, row_major: bool) -> Self {
+        let (array, first) = at.split_once('[').unwrap_or_else(|| panic!("{at}"));
+        Self {
+            array,
+            vec4s: src.contains(&format!("var<workgroup> {array}: array<vec4<")),
+            first,
+            stride,
+            row_major,
+        }
+    }
+
     /// The element at `(row, column)`.
     fn element(&self, row: &str, column: &str) -> String {
         let (major, minor) = if self.row_major {
@@ -29,10 +44,12 @@ impl Fragment<'_> {
         } else {
             (column, row)
         };
-        format!(
-            "{}[{} + {major} * {} + {minor}]",
-            self.array, self.first, self.stride
-        )
+        let line = format!("{}[{} + {major} * {}", self.array, self.first, self.stride);
+        if self.vec4s {
+            format!("{line} + {minor} / 4u][{minor} % 4u]")
+        } else {
+            format!("{line} + {minor}]")
+        }
     }
 }
 
@@ -57,20 +74,20 @@ pub(super) fn emulated(src: &str) -> String {
         if trimmed == "enable wgpu_cooperative_matrix;" {
             continue;
         }
-        if trimmed.starts_with("var acc") {
+        if trimmed.starts_with("var acc") && trimmed.contains("coopLoadT<") {
             // The accumulators start as the zeros of `cs`.
             let name = between(trimmed, "var ", " = coopLoadT");
             out.push_str(&format!("  var {name} = array<f32, 256>();\n"));
+        } else if trimmed.starts_with("let zero = coopLoad<") {
+            out.push_str("  var zero = array<f32, 256>();\n");
         } else if trimmed.starts_with("let fa") || trimmed.starts_with("let fb") {
             let name = between(trimmed, "let ", " = coopLoad");
-            let at = between(trimmed, "(&", "], ");
-            let (array, first) = at.split_once('[').unwrap_or_else(|| panic!("{line}"));
-            let fragment = Fragment {
-                array,
-                first,
-                stride: between(trimmed, "], ", ");"),
-                row_major: trimmed.contains("coopLoadT<"),
-            };
+            let fragment = Fragment::at(
+                src,
+                between(trimmed, "(&", "], "),
+                between(trimmed, "], ", ");"),
+                trimmed.contains("coopLoadT<"),
+            );
             fragments.insert(name, fragment);
         } else if trimmed.contains("coopMultiplyAdd(") {
             let acc = trimmed.split(' ').next().unwrap_or_default();
@@ -89,6 +106,18 @@ pub(super) fn emulated(src: &str) -> String {
       }}\n",
                 a.element("er", "ek"),
                 b.element("ek", "ec"),
+            ));
+        } else if trimmed.starts_with("coopStore(") {
+            let acc = between(trimmed, "coopStore(", ", &");
+            let at = between(trimmed, "&", "], ");
+            let to = Fragment::at(src, at, between(trimmed, "], ", ");"), false);
+            out.push_str(&format!(
+                "    if (lane == 0u) {{
+      for (var er = 0u; er < 16u; er++) {{
+        for (var ec = 0u; ec < 16u; ec++) {{ {} = {acc}[er * 16u + ec]; }}
+      }}
+    }}\n",
+                to.element("er", "ec"),
             ));
         } else if trimmed.starts_with("coopStoreT(") {
             let (acc, to) = between(trimmed, "coopStoreT(", "], 16u);")
@@ -207,6 +236,20 @@ mod tests {
         (tensor, decoded)
     }
 
+    /// The product of `a[m, k]` rounded to f16 and `w[k, n]` as it is, in f64:
+    /// what the kernel that multiplies codes computes up to its f32 sums.
+    fn reference_of_codes(a: &[f32], w: &[f32], (m, k, n): (usize, usize, usize)) -> Vec<f64> {
+        let mut out = vec![0.0; m * n];
+        for (row, out) in a.chunks(k).zip(out.chunks_mut(n)) {
+            for (x, w) in row.iter().zip(w.chunks(n)) {
+                for (o, w) in out.iter_mut().zip(w) {
+                    *o += half(*x) * f64::from(*w);
+                }
+            }
+        }
+        out
+    }
+
     /// What the f32 sums may add to the f16-rounded product. A second rounding
     /// of a weight or of an input, or one towards zero, moves it by over 1e-4.
     const TOLERANCE: f64 = 1e-5;
@@ -288,6 +331,68 @@ mod tests {
 
     #[test]
     #[ignore = "needs a GPU"]
+    fn every_tile_that_multiplies_codes_rounds_the_input_and_not_the_weight() {
+        let (Some((ctx, engine)), Some((_, mut unpacking))) = (engine(), engine()) else {
+            return;
+        };
+        // The other way from the bits of a code to an f16.
+        if let Some(coop) = unpacking.coop.as_mut() {
+            coop.int16 = false;
+        }
+        let mut worst = 0f64;
+        let mut check = |engine: &ComputeEngine, tile: CoopTile, size: usize, splits: &[u32]| {
+            // Rows off a 16-row tile, columns on and off every tile, and a K that
+            // leaves the last of three slices short.
+            let step = size.max((tile.bk * tile.codes) as usize);
+            let (m, k, n) = (19, 5 * step, 70);
+            let a = values(m * k, 21);
+            let a_t = UnifiedTensor::new(&ctx, &a, &[m, k]);
+            let (w_t, w) = weight(&ctx, (k, n), size, 22);
+            let want = reference_of_codes(&a, &w, (m, k, n));
+            for &split in splits {
+                let out = UnifiedTensor::zeros(&ctx, &[m, n]);
+                let config = Some(CoopConfig { tile, split });
+                let tensors = [&a_t, &w_t, &out];
+                let ran =
+                    engine.matmul_coop_config_into(&ctx, false, tensors, config, Epilogue::STORE);
+                assert_eq!(ran.as_ref().map(|c| c.split), Ok(split), "{ran:?}");
+                let got = pollster::block_on(out.to_vec(&ctx)).expect("a readback");
+                let err = error(&got, &want);
+                let name = tile.name();
+                assert!(
+                    err < TOLERANCE,
+                    "{name} split {split}, groups of {size}: {err}"
+                );
+                worst = worst.max(err);
+            }
+        };
+        let tile = |name: &str| CoopTile::by_name(name).expect("a tile of the list");
+        // Bursts shorter than a group, as long and longer; steps of 32 and 64; one
+        // to four fragments a subgroup along N and two along M; one to four
+        // subgroups. The device compiles the loops that stand in for the matrices
+        // slowly, so every tile is tried only on request.
+        for (name, size, splits) in [
+            ("16x64/w16x16/k64/c1", 64, &[1, 3][..]),
+            ("16x64/w16x16/k64/c1", 256, &[3]),
+            ("16x64/w16x16/k64/c2", 128, &[1]),
+            ("16x64/w16x32/k64/c4", 128, &[3]),
+            ("16x128/w16x32/k32/c2", 64, &[1]),
+            ("16x128/w16x64/k32/c4", 64, &[1]),
+            ("32x128/w32x32/k32/c4", 64, &[1]),
+        ] {
+            check(&engine, tile(name), size, splits);
+        }
+        check(&unpacking, tile("16x64/w16x16/k64/c1"), 64, &[1]);
+        if std::env::var_os("FERROTENSOR_EVERY_CODE_TILE").is_some() {
+            for tile in CoopTile::CODES {
+                check(&engine, tile, 256, &[1, 3]);
+            }
+        }
+        eprintln!("within {worst:.2e} of the product");
+    }
+
+    #[test]
+    #[ignore = "needs a GPU"]
     fn the_router_gives_the_f16_rounded_product_at_any_number_of_rows() {
         let Some((ctx, engine)) = engine() else {
             return;
@@ -329,21 +434,29 @@ mod tests {
         };
         let (m, k, n) = (3, 256, 200);
         let (w_t, _) = weight(&ctx, (k, n), 256, 8);
-        let mut a = values(m * k, 9);
-        a[k + 5] = 70_000.0;
-        let out = UnifiedTensor::zeros(&ctx, &[m, n]);
-        engine
-            .matmul_coop_into(
-                &ctx,
-                false,
-                [&UnifiedTensor::new(&ctx, &a, &[m, k]), &w_t, &out],
-                Epilogue::STORE,
-            )
-            .expect("the kernel runs");
-        let got = pollster::block_on(out.to_vec(&ctx)).expect("a readback");
-        assert!(got[0].is_nan(), "{}", got[0]);
-        let overflows = pollster::block_on(engine.coop_f16_overflows(&ctx)).expect("a readback");
-        assert!(overflows > 0);
+        let codes = CoopTile::by_name("16x64/w16x16/k64/c1").expect("a tile of the list");
+        let codes = CoopConfig {
+            tile: codes,
+            split: 1,
+        };
+        let mut before = 0;
+        for config in [None, Some(codes)] {
+            for past in [70_000.0, f32::NEG_INFINITY, f32::NAN] {
+                let mut a = values(m * k, 9);
+                a[k + 5] = past;
+                let a = UnifiedTensor::new(&ctx, &a, &[m, k]);
+                let out = UnifiedTensor::zeros(&ctx, &[m, n]);
+                engine
+                    .matmul_coop_config_into(&ctx, false, [&a, &w_t, &out], config, Epilogue::STORE)
+                    .expect("the kernel runs");
+                let got = pollster::block_on(out.to_vec(&ctx)).expect("a readback");
+                assert!(got[0].is_nan(), "{config:?}, {past}: {}", got[0]);
+                let overflows =
+                    pollster::block_on(engine.coop_f16_overflows(&ctx)).expect("a readback");
+                assert!(overflows > before, "{config:?}, {past}");
+                before = overflows;
+            }
+        }
     }
 
     #[test]

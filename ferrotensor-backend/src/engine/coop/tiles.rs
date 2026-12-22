@@ -30,6 +30,9 @@ pub struct CoopTile {
     pub double: bool,
     /// Register prefetch of the next K step (see [`CoopTile`]).
     pub prefetch: bool,
+    /// 0, or for a 4-bit weight whose codes are multiplied as they are (see
+    /// `codes.rs`), how many K steps of codes are loaded at once: 1, 2, 4 or 8.
+    pub codes: u32,
 }
 
 impl CoopTile {
@@ -42,6 +45,7 @@ impl CoopTile {
             bk,
             double,
             prefetch: false,
+            codes: 0,
         }
     }
 
@@ -50,6 +54,21 @@ impl CoopTile {
         Self {
             prefetch: true,
             ..Self::new(bm, bn, (wm, wn), bk, double)
+        }
+    }
+
+    /// A tile that multiplies 4-bit codes and loads `codes` K steps of them at
+    /// once.
+    const fn multiplying_codes(
+        bm: u32,
+        bn: u32,
+        (wm, wn): (u32, u32),
+        bk: u32,
+        codes: u32,
+    ) -> Self {
+        Self {
+            codes,
+            ..Self::prefetching(bm, bn, (wm, wn), bk, false)
         }
     }
 
@@ -194,6 +213,28 @@ impl CoopTile {
         Self::T32X256_W32X64_K32_PF1,
     ];
 
+    /// The tiles that multiply the codes of a 4-bit weight, for products of few
+    /// rows. They run against no other weight, so [`every`](Self::every) leaves
+    /// them out.
+    pub const CODES: [Self; 16] = [
+        Self::multiplying_codes(16, 64, (16, 16), 64, 1),
+        Self::multiplying_codes(16, 64, (16, 16), 64, 2),
+        Self::multiplying_codes(16, 64, (16, 16), 64, 4),
+        Self::multiplying_codes(16, 64, (16, 16), 64, 8),
+        Self::multiplying_codes(16, 64, (16, 32), 64, 1),
+        Self::multiplying_codes(16, 64, (16, 32), 64, 4),
+        Self::multiplying_codes(16, 64, (16, 32), 64, 8),
+        Self::multiplying_codes(16, 128, (16, 32), 32, 2),
+        Self::multiplying_codes(16, 128, (16, 32), 32, 4),
+        Self::multiplying_codes(16, 128, (16, 32), 32, 8),
+        Self::multiplying_codes(16, 128, (16, 32), 64, 2),
+        Self::multiplying_codes(16, 128, (16, 32), 64, 4),
+        Self::multiplying_codes(16, 128, (16, 64), 32, 4),
+        Self::multiplying_codes(16, 32, (16, 32), 64, 4),
+        Self::multiplying_codes(32, 64, (32, 16), 64, 4),
+        Self::multiplying_codes(32, 128, (32, 32), 32, 4),
+    ];
+
     /// The tiles the Metal router can pick that are in neither
     /// [`ALL`](Self::ALL) nor [`PIPELINED`](Self::PIPELINED). They are kept
     /// apart because the pinned source hashes of the NVIDIA kernels walk `ALL`
@@ -212,11 +253,18 @@ impl CoopTile {
 
     /// The tile with `name` (see [`name`](Self::name)), if any list has one.
     pub fn by_name(name: &str) -> Option<Self> {
-        Self::every().find(|t| t.name() == name)
+        Self::every().chain(Self::CODES).find(|t| t.name() == name)
     }
 
-    /// A short name such as `128x64/w64x32/k32/db`.
+    /// A short name such as `128x64/w64x32/k32/db`, or `16x64/w16x16/k64/c2` for
+    /// a tile that multiplies codes.
     pub fn name(self) -> String {
+        if self.codes > 0 {
+            return format!(
+                "{}x{}/w{}x{}/k{}/c{}",
+                self.bm, self.bn, self.wm, self.wn, self.bk, self.codes
+            );
+        }
         format!(
             "{}x{}/w{}x{}/k{}{}{}",
             self.bm,
@@ -264,6 +312,9 @@ impl CoopTile {
     /// of each when double-buffered) and one 16x16 f32 staging fragment per
     /// subgroup.
     pub fn workgroup_bytes(self, transposed_b: bool) -> u32 {
+        if self.codes > 0 {
+            return super::codes::workgroup_bytes(self);
+        }
         self.stages() * (self.a_len() + self.b_len(transposed_b)) * 2 + self.warps() * 256 * 4
     }
 
