@@ -2,7 +2,12 @@
 //!
 //! This is the first form of it, to have every layer right: it keeps no cache, reads the
 //! index's scores and the router's back to choose on the host, and runs the experts token
-//! by token. Its weights are the names of the released inference code.
+//! by token. It reads the published checkpoint ([`MxCheckpoint`]), whose tensors have the
+//! names of the released inference code.
+//!
+//! A [`DeepseekText`] has a run of the layers. What one run hands to the next goes through
+//! the memory of the host ([`Handed`]), so the runs can be on several devices, or on one
+//! after the other. Experts and rows of the lookup tables are read when a token needs them.
 
 use super::engram::EngramLayout;
 use crate::muse::join_columns;
@@ -14,8 +19,9 @@ use ferrotensor_backend::{
     DEEPSEEK_IN_STORE, DEEPSEEK_MIXES, DEEPSEEK_NO_POSITION,
 };
 use ferrotensor_loader::deepseek_config::TextConfig;
-use ferrotensor_loader::WeightsContext;
-use std::sync::Arc;
+use ferrotensor_loader::mx_checkpoint::MxCheckpoint;
+use std::ops::Range;
+use std::sync::{Arc, Mutex, PoisonError};
 
 /// What a pass shows on its way, for a test.
 pub enum Seen<'a> {
@@ -25,75 +31,126 @@ pub enum Seen<'a> {
     Choice(&'a [Vec<u32>]),
 }
 
+/// What a run of layers hands to the next one, in the memory of the host.
+#[derive(Debug, Clone, Default)]
+pub struct Handed {
+    /// The residual stream, `[rows, copies, dim]`.
+    stream: Vec<f32>,
+    /// The numbers of the last sublayer, which merge the copies for the next.
+    mixes: Vec<f32>,
+    /// The store and the index's keys of the last layer that made them, as places and
+    /// values.
+    store: Option<(usize, Vec<f32>)>,
+    keys: Option<(usize, Vec<f32>)>,
+    /// The places of the store that each row reads.
+    choice: Vec<Vec<u32>>,
+    /// Which places the first of the two levels of the choice left, for each row.
+    candidates: Option<Vec<bool>>,
+}
+
+/// A weight as products take it, in parts of whole outputs where the device cannot bind
+/// all of it.
+struct Weight(Vec<UnifiedTensor>);
+
 struct Layer {
     attn_norm: UnifiedTensor,
     ffn_norm: UnifiedTensor,
     /// The projection and the coefficients of the mixes, for attention and the experts.
     mixes: [(UnifiedTensor, UnifiedTensor); 2],
     sinks: UnifiedTensor,
-    wq_a: UnifiedTensor,
+    wq_a: Weight,
     q_norm: RMSNorm,
-    wq_b: UnifiedTensor,
-    wkv: UnifiedTensor,
+    wq_b: Weight,
+    wkv: Weight,
     kv_norm: RMSNorm,
     /// The first half of the output projection, for each group of heads.
-    wo_a: Vec<UnifiedTensor>,
-    wo_b: UnifiedTensor,
+    wo_a: Vec<Weight>,
+    wo_b: Weight,
     /// What pools the store, in a layer that makes one: values, gates and their norm.
-    store: Option<(UnifiedTensor, Option<UnifiedTensor>, RMSNorm)>,
+    store: Option<(Weight, Option<Weight>, RMSNorm)>,
     index: Option<Index>,
-    router: UnifiedTensor,
+    router: Weight,
     bias: Vec<f32>,
-    /// The routed experts, then the shared one.
-    experts: ExpertSlots,
-    lookup: Option<Lookup>,
+    experts: Experts,
+    /// The projection of the rows of the lookup table, and the weights of the match.
+    lookup: Option<(Weight, UnifiedTensor)>,
 }
 
 struct Index {
-    wq_b: UnifiedTensor,
-    by_head: UnifiedTensor,
+    wq_b: Weight,
+    by_head: Weight,
     /// The projection of the keys and their norm, in a layer that makes the store.
-    keys: Option<(UnifiedTensor, RMSNorm)>,
+    keys: Option<(Weight, RMSNorm)>,
 }
 
-struct Lookup {
-    /// The table, which stays on the host.
-    table: Vec<f32>,
-    wkv: UnifiedTensor,
-    weight: UnifiedTensor,
+/// The experts of a layer on the device: the shared one, and the routed ones that were
+/// needed last.
+struct Experts {
+    shared: ExpertSlots,
+    /// The slots of the routed ones, in buffers of as many as a binding holds.
+    routed: Vec<ExpertSlots>,
+    /// The expert in each slot, buffer after buffer, and when it was used.
+    held: Mutex<Vec<Option<(u32, u64)>>>,
 }
 
-/// The text model.
+impl Experts {
+    /// Slots for `count` routed experts at least, and the shared one read from `name`.
+    fn new(
+        r: &Reader<'_>,
+        c: &TextConfig,
+        count: usize,
+        shared: impl Fn(&str) -> String,
+    ) -> Result<Self, String> {
+        let slots = |n: usize| {
+            let slots = ExpertSlots::new(r.0, n, c.dim, c.moe_inter_dim)?;
+            slots.with_swiglu_limit(c.swiglu_limit)
+        };
+        let one = slots(1)?;
+        r.expert(&one, 0, shared)?;
+        let limit = r.0.profile().max_storage_binding_size / one.slot_bytes().max(1) as u64;
+        let each = usize::try_from(limit)
+            .unwrap_or(count)
+            .clamp(1, count.max(1));
+        let routed: Result<Vec<_>, String> =
+            (0..count.div_ceil(each)).map(|_| slots(each)).collect();
+        let routed = routed?;
+        Ok(Self {
+            shared: one,
+            held: Mutex::new(vec![None; routed.len() * each]),
+            routed,
+        })
+    }
+}
+
+/// A run of the text model's layers.
 pub struct DeepseekText {
     ctx: Arc<WgpuContext>,
     engine: Arc<ComputeEngine>,
     config: TextConfig,
-    embed: Vec<f32>,
+    checkpoint: Arc<MxCheckpoint>,
+    first: usize,
     layers: Vec<Layer>,
-    norm: UnifiedTensor,
-    head: UnifiedTensor,
+    /// The last norm and the output head, with the last layer.
+    head: Option<(UnifiedTensor, Weight)>,
     layout: EngramLayout,
     multipliers: Vec<Vec<i64>>,
 }
 
-/// What the layers hand down: the store and the index's keys of the last layer that made
-/// them, and the last choice.
-#[derive(Default)]
+/// What the layers hand down on the device.
 struct Shared {
     store: Option<UnifiedTensor>,
     keys: Option<UnifiedTensor>,
     choice: Vec<Vec<u32>>,
-    /// Which positions the first of the two levels left, for each row.
     candidates: Option<Vec<bool>>,
 }
 
 /// Reads weights by name.
-struct Reader<'a>(&'a Arc<WgpuContext>, &'a WeightsContext);
+struct Reader<'a>(&'a Arc<WgpuContext>, &'a MxCheckpoint);
 
 impl Reader<'_> {
     fn values(&self, name: &str) -> Result<(Vec<f32>, Vec<usize>), String> {
-        let read = self.1.read_f32_tensor(name);
-        read.map_err(|e| format!("{name}: {e}"))
+        let read = self.1.values(name)?;
+        Ok((read.values, read.shape))
     }
 
     /// A tensor as it is stored.
@@ -102,78 +159,153 @@ impl Reader<'_> {
         Ok(UnifiedTensor::new(self.0, &values, &shape))
     }
 
-    /// A weight stored `[out, in]`, as products take it.
-    fn weight(&self, name: &str) -> Result<UnifiedTensor, String> {
-        let (values, shape) = self.values(name)?;
-        let &[out, inputs] = &shape[..] else {
-            return Err(format!("{name} has shape {shape:?}"));
+    /// The weight `name`, stored `[out, in]`, for each of `groups` runs of its outputs. It
+    /// takes f16 where that holds every value.
+    fn weights(&self, name: &str, groups: usize) -> Result<Vec<Weight>, String> {
+        let read = self.1.values(name)?;
+        let &[out, inputs] = &read.shape[..] else {
+            return Err(format!("{name} has shape {:?}", read.shape));
         };
-        let f32 = DType::FP32;
-        Ok(UnifiedTensor::from_f32_transposed(
-            self.0, &values, out, inputs, f32,
-        ))
+        if groups == 0 || !out.is_multiple_of(groups) {
+            return Err(format!("{name} has {out} outputs for {groups} groups"));
+        }
+        let dtype = if read.exact_in_f16 {
+            DType::FP16
+        } else {
+            DType::FP32
+        };
+        let limit = self.0.profile().max_storage_binding_size;
+        let most = limit / (inputs * dtype.size_bytes()).max(1) as u64;
+        let most = usize::try_from(most).unwrap_or(usize::MAX).max(1);
+        let part = |values: &[f32]| {
+            let rows = values.len() / inputs;
+            UnifiedTensor::from_f32_transposed(self.0, values, rows, inputs, dtype)
+        };
+        let group = |values: &[f32]| Weight(values.chunks(most * inputs).map(part).collect());
+        let size = out / groups * inputs;
+        Ok(read.values.chunks(size.max(1)).map(group).collect())
+    }
+
+    fn weight(&self, name: &str) -> Result<Weight, String> {
+        let one = self.weights(name, 1)?.pop();
+        one.ok_or_else(|| format!("{name} is empty"))
     }
 
     fn norm(&self, name: &str, eps: f32) -> Result<RMSNorm, String> {
         let weight = Tensor::frozen(self.0.clone(), self.tensor(name)?);
         Ok(RMSNorm::new(weight, eps))
     }
+
+    /// Writes an expert into a slot; `name` gives the name of each of its matrices.
+    fn expert(
+        &self,
+        slots: &ExpertSlots,
+        slot: usize,
+        name: impl Fn(&str) -> String,
+    ) -> Result<(), String> {
+        let mut gate_up = self.values(&name("w1"))?.0;
+        gate_up.extend(self.values(&name("w3"))?.0);
+        slots.write_expert_f32(self.0, slot, &gate_up, &self.values(&name("w2"))?.0)
+    }
 }
 
 impl DeepseekText {
-    /// Loads the model from decoded weights. `multipliers` has the odd numbers that each
-    /// lookup layer hashes with, one for each look-back.
+    /// Loads the layers `layers`, and with the last one the output head. `multipliers` has
+    /// the odd numbers that each lookup layer of the model hashes with, one for each
+    /// look-back. The device holds `experts` routed experts of each layer at most.
     ///
     /// # Errors
     /// A sentence that names a missing or misshapen tensor, or a setting this model cannot
     /// have.
     pub fn load(
         (ctx, engine): (&Arc<WgpuContext>, &Arc<ComputeEngine>),
-        weights: &WeightsContext,
-        config: TextConfig,
+        checkpoint: &Arc<MxCheckpoint>,
+        config: &TextConfig,
         multipliers: Vec<Vec<i64>>,
+        (layers, experts): (Range<usize>, usize),
     ) -> Result<Self, String> {
-        let c = &config;
+        let c = config;
         if c.hc_mult != DEEPSEEK_COPIES {
             return Err(format!("{} copies of the residual stream", c.hc_mult));
         }
-        if c.compress_ratios.len() < c.n_layers {
-            return Err(format!("{} layers, {:?}", c.n_layers, c.compress_ratios));
+        if layers.end > c.n_layers {
+            return Err(format!(
+                "a model of {} layers has no {layers:?}",
+                c.n_layers
+            ));
         }
-        let r = Reader(ctx, weights);
-        let layers: Result<Vec<Layer>, String> = (0..c.n_layers).map(|l| layer(&r, c, l)).collect();
-        let layers = layers?;
-        let tables = layers.iter().filter_map(|l| l.lookup.as_ref());
-        let rows: Vec<u64> = tables
-            .map(|t| (t.table.len() / c.engram_head_dim.max(1)) as u64)
-            .collect();
+        if experts < c.n_activated_experts {
+            return Err(format!(
+                "a token needs {} experts at once and not {experts}",
+                c.n_activated_experts
+            ));
+        }
+        let rows = |l: &usize| {
+            let name = table(*l);
+            let shape = checkpoint.shape(&name);
+            let rows = shape.and_then(|shape| shape.first().copied());
+            rows.map(|n| n as u64).ok_or(format!("{name} is missing"))
+        };
+        let rows: Result<Vec<u64>, String> = c.engram_layer_ids.iter().map(rows).collect();
         let layout = EngramLayout::new(
             &c.engram_layer_ids,
             c.engram_max_ngram_size,
             c.engram_n_heads,
             c.engram_vocab_size,
-            &rows,
+            &rows?,
         )?;
+        let r = Reader(ctx, checkpoint);
+        let head = (layers.end == c.n_layers).then(|| {
+            let norm = r.tensor("norm.weight")?;
+            Ok::<_, String>((norm, r.weight("head.weight")?))
+        });
+        let experts = experts.min(c.n_routed_experts);
         Ok(Self {
             ctx: ctx.clone(),
             engine: engine.clone(),
-            embed: r.values("embed.weight")?.0,
-            layers,
-            norm: r.tensor("norm.weight")?,
-            head: r.weight("head.weight")?,
+            config: config.clone(),
+            checkpoint: checkpoint.clone(),
+            first: layers.start,
+            layers: layers
+                .map(|l| layer(&r, c, l, experts))
+                .collect::<Result<_, String>>()?,
+            head: head.transpose()?,
             layout,
             multipliers,
-            config,
         })
     }
 
-    /// The logits (`[ids.len(), vocab]`) of `ids`, a sequence from its start. `compressed`
-    /// has the tokens under the ids that n-grams are hashed over, `pad` the one that stands
-    /// before the start. With `rounded` the keys and values that a cache would hold, and
-    /// the index, are rounded to their formats. `see` gets what a test looks at.
+    /// What the first layer takes for `ids`, a sequence from its start.
     ///
     /// # Errors
-    /// What the device refuses.
+    /// For an id that the model does not have.
+    pub fn start(&self, ids: &[u32]) -> Result<Handed, String> {
+        let dim = self.config.dim;
+        let ids: Vec<u64> = ids.iter().map(|&id| u64::from(id)).collect();
+        let rows = self.checkpoint.rows("embed.weight", &ids)?;
+        // The first sublayer reads the first copy.
+        let mut mixes = vec![0.0; ids.len() * DEEPSEEK_MIXES];
+        mixes
+            .chunks_mut(DEEPSEEK_MIXES)
+            .for_each(|row| row[0] = 1.0);
+        Ok(Handed {
+            stream: rows
+                .chunks(dim)
+                .flat_map(|r| r.repeat(DEEPSEEK_COPIES))
+                .collect(),
+            mixes,
+            ..Handed::default()
+        })
+    }
+
+    /// The logits (`[ids.len(), vocab]`) of `ids`, a sequence from its start, for a model
+    /// loaded whole. `compressed` has the tokens under the ids that n-grams are hashed over,
+    /// `pad` the one that stands before the start. With `rounded` the keys and values that a
+    /// cache would hold, and the index, are rounded to their formats. `see` gets what a test
+    /// looks at.
+    ///
+    /// # Errors
+    /// What the device refuses, and when this is not the whole model.
     pub fn forward(
         &self,
         ids: &[u32],
@@ -181,47 +313,87 @@ impl DeepseekText {
         rounded: bool,
         see: &mut dyn FnMut(&str, Seen<'_>) -> Result<(), String>,
     ) -> Result<UnifiedTensor, String> {
-        no_grad(|| self.pass(ids, (compressed, pad), rounded, see))
+        if self.first != 0 {
+            return Err(format!("the model starts at layer {}", self.first));
+        }
+        let hashes = self.hashes(compressed, pad);
+        let handed = self.run(self.start(ids)?, &hashes, rounded, see)?;
+        self.logits(&handed)
     }
 
     /// The rows that every n-gram has in the tables, `[ids][lookup layers][columns]`.
-    #[doc(hidden)]
+    #[must_use]
     pub fn hashes(&self, compressed: &[i64], pad: i64) -> Vec<u64> {
         self.layout.hash(compressed, 0, pad, &self.multipliers)
     }
 
-    fn pass(
-        &self,
-        ids: &[u32],
-        (compressed, pad): (&[i64], i64),
-        rounded: bool,
-        see: &mut dyn FnMut(&str, Seen<'_>) -> Result<(), String>,
-    ) -> Result<UnifiedTensor, String> {
-        let (ctx, engine, c) = (&self.ctx, &self.engine, &self.config);
-        let (rows, dim) = (ids.len(), c.dim);
+    /// The logits of every row after the last layer.
+    ///
+    /// # Errors
+    /// What the device refuses, and when this run of layers is not the last.
+    pub fn logits(&self, handed: &Handed) -> Result<UnifiedTensor, String> {
+        let (norm, head) = self.head.as_ref().ok_or("these are not the last layers")?;
+        let (s, stream, mixes) = self.take(handed)?;
+        let merged = (&mixes, norm);
+        let x = self.engine.deepseek_merge(&self.ctx, &s, &stream, merged)?;
+        Ok(self.product(&x, head))
+    }
+
+    /// The stream and the mixes on the device.
+    fn take(&self, h: &Handed) -> Result<(DeepseekStream, UnifiedTensor, UnifiedTensor), String> {
+        let (rows, dim) = (h.mixes.len() / DEEPSEEK_MIXES, self.config.dim);
+        if h.stream.len() != rows * DEEPSEEK_COPIES * dim {
+            return Err(format!("{} values for {rows} rows", h.stream.len()));
+        }
         let s = DeepseekStream {
             rows,
             dim,
-            eps: c.norm_eps,
+            eps: self.config.norm_eps,
         };
-        let mut start = Vec::with_capacity(rows * DEEPSEEK_COPIES * dim);
-        for &id in ids {
-            let row = &self.embed[id as usize * dim..][..dim];
-            (0..DEEPSEEK_COPIES).for_each(|_| start.extend_from_slice(row));
-        }
-        let stream = UnifiedTensor::new(ctx, &start, &[rows, DEEPSEEK_COPIES, dim]);
-        // The first sublayer reads the first copy.
-        let mut one = vec![0.0; rows * DEEPSEEK_MIXES];
-        one.chunks_mut(DEEPSEEK_MIXES).for_each(|row| row[0] = 1.0);
-        let mut before = UnifiedTensor::new(ctx, &one, &[rows, DEEPSEEK_MIXES]);
-        let hashes = self.hashes(compressed, pad);
-        let mut shared = Shared::default();
-        for (l, layer) in self.layers.iter().enumerate() {
+        let stream = UnifiedTensor::new(&self.ctx, &h.stream, &[rows, DEEPSEEK_COPIES, dim]);
+        let mixes = UnifiedTensor::new(&self.ctx, &h.mixes, &[rows, DEEPSEEK_MIXES]);
+        Ok((s, stream, mixes))
+    }
+
+    /// These layers on what the layers before handed over. `hashes` are those of the whole
+    /// sequence ([`hashes`](Self::hashes)).
+    ///
+    /// # Errors
+    /// What the device refuses, or a tensor of the checkpoint that cannot be read.
+    pub fn run(
+        &self,
+        handed: Handed,
+        hashes: &[u64],
+        rounded: bool,
+        see: &mut dyn FnMut(&str, Seen<'_>) -> Result<(), String>,
+    ) -> Result<Handed, String> {
+        no_grad(|| self.pass(handed, hashes, rounded, see))
+    }
+
+    fn pass(
+        &self,
+        handed: Handed,
+        hashes: &[u64],
+        rounded: bool,
+        see: &mut dyn FnMut(&str, Seen<'_>) -> Result<(), String>,
+    ) -> Result<Handed, String> {
+        let (ctx, engine, c) = (&self.ctx, &self.engine, &self.config);
+        let (s, stream, mut before) = self.take(&handed)?;
+        let shape = |(places, values): (usize, Vec<f32>)| {
+            let shape = [places, values.len() / places.max(1)];
+            UnifiedTensor::new(ctx, &values, &shape)
+        };
+        let mut shared = Shared {
+            store: handed.store.map(shape),
+            keys: handed.keys.map(shape),
+            choice: handed.choice,
+            candidates: handed.candidates,
+        };
+        for (l, layer) in (self.first..).zip(&self.layers) {
             let name = |what: &str| format!("layers.{l}.{what}");
-            if let Some(lookup) = &layer.lookup {
-                let of = c.engram_layer_ids.iter().position(|&id| id == l);
-                let found = self.look_up(lookup, &hashes, (rows, of.unwrap_or(0)))?;
-                engine.deepseek_lookup(ctx, &s, (&found, &lookup.weight), &stream)?;
+            if let Some((project, weight)) = &layer.lookup {
+                let found = self.product(&self.look_up(l, hashes, s.rows)?, project);
+                engine.deepseek_lookup(ctx, &s, (&found, weight), &stream)?;
                 see(&name("after_lookup"), Seen::Tensor(&stream))?;
             }
             let steer = (c.hc_sinkhorn_iters, c.hc_eps);
@@ -239,22 +411,40 @@ impl DeepseekText {
             engine.deepseek_spread(ctx, &s, (&x, &now), &stream)?;
             let after = mixes(experts)?;
             let x = engine.deepseek_merge(ctx, &s, &stream, (&now, &layer.ffn_norm))?;
-            let x = self.run_experts(layer, &x)?;
+            let x = self.run_experts(l, layer, &x)?;
             see(&name("experts"), Seen::Tensor(&x))?;
             engine.deepseek_spread(ctx, &s, (&x, &after), &stream)?;
             see(&name("out"), Seen::Tensor(&stream))?;
             before = after;
         }
-        let x = engine.deepseek_merge(ctx, &s, &stream, (&before, &self.norm))?;
-        Ok(self.product(&x, &self.head))
+        let host = |t: Option<UnifiedTensor>| -> Result<Option<(usize, Vec<f32>)>, String> {
+            t.map(|t| Ok((t.shape[0], self.read(&t)?))).transpose()
+        };
+        Ok(Handed {
+            stream: self.read(&stream)?,
+            mixes: self.read(&before)?,
+            store: host(shared.store)?,
+            keys: host(shared.keys)?,
+            choice: shared.choice,
+            candidates: shared.candidates,
+        })
     }
 
-    /// `x` (`[rows, in]`) times a weight (`[in, out]`).
-    fn product(&self, x: &UnifiedTensor, weight: &UnifiedTensor) -> UnifiedTensor {
-        let out = UnifiedTensor::empty(&self.ctx, &[x.shape[0], weight.shape[1]]);
-        self.engine
-            .matmul_into(&self.ctx, x, weight, &out, Epilogue::STORE);
-        out
+    /// `x` (`[rows, in]`) times a weight.
+    fn product(&self, x: &UnifiedTensor, weight: &Weight) -> UnifiedTensor {
+        let part = |weight: &UnifiedTensor| {
+            let out = UnifiedTensor::empty(&self.ctx, &[x.shape[0], weight.shape[1]]);
+            let store = Epilogue::STORE;
+            self.engine.matmul_into(&self.ctx, x, weight, &out, store);
+            out
+        };
+        if let [whole] = &weight.0[..] {
+            return part(whole);
+        }
+        let frozen = |t: UnifiedTensor| Tensor::frozen(self.ctx.clone(), t);
+        let parts: Vec<Tensor> = weight.0.iter().map(|w| frozen(part(w))).collect();
+        let joined = join_columns(&self.engine, &frozen(x.clone()), &parts);
+        (*joined.data).clone()
     }
 
     fn normed(&self, norm: &RMSNorm, x: UnifiedTensor) -> UnifiedTensor {
@@ -379,47 +569,100 @@ impl DeepseekText {
         Ok(self.product(&joined.data, &layer.wo_b))
     }
 
-    /// The experts of a layer on every row of `x`.
-    fn run_experts(&self, layer: &Layer, x: &UnifiedTensor) -> Result<UnifiedTensor, String> {
+    /// The experts of layer `l` on every row of `x`.
+    fn run_experts(
+        &self,
+        l: usize,
+        layer: &Layer,
+        x: &UnifiedTensor,
+    ) -> Result<UnifiedTensor, String> {
         let (ctx, c) = (&self.ctx, &self.config);
         let logits = self.read(&self.product(x, &layer.router))?;
         let out = UnifiedTensor::empty(ctx, &x.shape);
         for (row, logits) in logits.chunks(c.n_routed_experts).enumerate() {
             let k = c.n_activated_experts;
-            let mut route = moe_route_sqrt_softplus(logits, &layer.bias, k, c.route_scale)?;
-            // The shared expert has the last slot and takes a whole part.
-            route.experts.push(c.n_routed_experts as u32);
-            route.weights.push(1.0);
-            let weights = UnifiedTensor::new(ctx, &route.weights, &[route.weights.len()]);
-            let slots = &layer.experts;
-            self.engine
-                .moe_experts(ctx, slots, x, row, &route.experts, &weights, &out, false)?;
+            let route = moe_route_sqrt_softplus(logits, &layer.bias, k, c.route_scale)?;
+            let experts = &layer.experts;
+            let places = self.place(l, experts, &route.experts)?;
+            // The shared expert first, which takes a whole part.
+            let one = UnifiedTensor::new(ctx, &[1.0], &[1]);
+            let engine = &self.engine;
+            engine.moe_experts(ctx, &experts.shared, x, row, &[0], &one, &out, false)?;
+            for (buffer, slots) in experts.routed.iter().enumerate() {
+                let here = places.iter().zip(&route.weights);
+                let here = here.filter(|((of, _), _)| *of == buffer);
+                let (ids, weights): (Vec<u32>, Vec<f32>) =
+                    here.map(|((_, slot), w)| (*slot, *w)).unzip();
+                if ids.is_empty() {
+                    continue;
+                }
+                let weights = UnifiedTensor::new(ctx, &weights, &[weights.len()]);
+                engine.moe_experts(ctx, slots, x, row, &ids, &weights, &out, true)?;
+            }
         }
         Ok(out)
     }
 
-    /// The keys and the value that the n-grams ending at every row have in the table of
-    /// lookup layer `of`: `[rows, copies + 1, dim]`.
-    fn look_up(
+    /// The buffer and the slot of each of the routed experts `wanted` of layer `l`, which are
+    /// read from the checkpoint where no slot has them, into the slots that were used longest
+    /// ago.
+    fn place(
         &self,
-        lookup: &Lookup,
-        hashes: &[u64],
-        (rows, of): (usize, usize),
-    ) -> Result<UnifiedTensor, String> {
-        let (cols, dim) = (self.layout.cols(), self.config.engram_head_dim);
-        let mut found = Vec::with_capacity(rows * cols * dim);
-        for row in hashes.chunks(self.layout.layers.len() * cols) {
-            for &id in &row[of * cols..][..cols] {
-                let id = usize::try_from(id).map_err(|e| e.to_string())?;
-                found.extend_from_slice(&lookup.table[id * dim..][..dim]);
+        l: usize,
+        experts: &Experts,
+        wanted: &[u32],
+    ) -> Result<Vec<(usize, u32)>, String> {
+        let mut held = experts.held.lock().unwrap_or_else(PoisonError::into_inner);
+        let used = held.iter().flatten().map(|(_, at)| *at).max();
+        let now = used.unwrap_or(0) + 1;
+        for slot in held.iter_mut().flatten() {
+            if wanted.contains(&slot.0) {
+                slot.1 = now;
             }
         }
-        let found = UnifiedTensor::new(&self.ctx, &found, &[rows, cols * dim]);
-        Ok(self.product(&found, &lookup.wkv))
+        let mut places = Vec::with_capacity(wanted.len());
+        let each = experts.routed.first().map_or(1, ExpertSlots::slots);
+        let place = |slot: usize| (slot / each, (slot % each) as u32);
+        for &expert in wanted {
+            let has = |slot: &Option<(u32, u64)>| slot.is_some_and(|(e, _)| e == expert);
+            if let Some(slot) = held.iter().position(has) {
+                places.push(place(slot));
+                continue;
+            }
+            let oldest = |slot: &usize| held[*slot].map_or(0, |(_, at)| at);
+            let slot = (0..held.len()).min_by_key(oldest).ok_or("no slots")?;
+            // The write joins the recorded work, which still reads the expert that goes.
+            let reader = Reader(&self.ctx, &self.checkpoint);
+            let name = |w: &str| format!("layers.{l}.ffn.experts.{expert}.{w}.weight");
+            let (buffer, at) = place(slot);
+            reader.expert(&experts.routed[buffer], at as usize, name)?;
+            held[slot] = Some((expert, now));
+            places.push((buffer, at));
+        }
+        Ok(places)
+    }
+
+    /// The rows of the table of layer `l` for the n-grams that end at each of `rows` rows,
+    /// side by side.
+    fn look_up(&self, l: usize, hashes: &[u64], rows: usize) -> Result<UnifiedTensor, String> {
+        let (cols, all) = (self.layout.cols(), &self.config.engram_layer_ids);
+        let of = all.iter().position(|&id| id == l).unwrap_or(0);
+        let rows_of = hashes.chunks(all.len() * cols).take(rows);
+        let ids: Vec<u64> = rows_of
+            .flat_map(|r| r[of * cols..][..cols].to_vec())
+            .collect();
+        let found = self.checkpoint.rows(&table(l), &ids)?;
+        let width = found.len() / rows.max(1);
+        Ok(UnifiedTensor::new(&self.ctx, &found, &[rows, width]))
     }
 }
 
-fn layer(r: &Reader<'_>, c: &TextConfig, l: usize) -> Result<Layer, String> {
+/// The name of a layer's lookup table.
+fn table(l: usize) -> String {
+    format!("layers.{l}.engram.embed.weight")
+}
+
+fn layer(r: &Reader<'_>, c: &TextConfig, l: usize, experts: usize) -> Result<Layer, String> {
     let n = |what: &str| format!("layers.{l}.{what}");
     let attn = |what: &str| format!("layers.{l}.attn.{what}");
     let mixes = |part: &str| -> Result<_, String> {
@@ -430,14 +673,6 @@ fn layer(r: &Reader<'_>, c: &TextConfig, l: usize) -> Result<Layer, String> {
         let shape = [coefficients.len()];
         Ok((projection, UnifiedTensor::new(r.0, &coefficients, &shape)))
     };
-    let (wo_a, shape) = r.values(&attn("wo_a.weight"))?;
-    let (rank, width) = (c.o_lora_rank, c.n_heads * c.head_dim / c.o_groups);
-    if shape != [c.o_groups * rank, width] {
-        return Err(format!(
-            "the output projection of layer {l} has shape {shape:?}"
-        ));
-    }
-    let of_group = |w: &[f32]| UnifiedTensor::from_f32_transposed(r.0, w, rank, width, DType::FP32);
     let makes = c.kv_source_layers.contains(&l);
     let store = makes.then(|| {
         let gates = (c.compress_ratios[l] > 1).then(|| r.weight(&attn("compressor.wgate.weight")));
@@ -463,23 +698,12 @@ fn layer(r: &Reader<'_>, c: &TextConfig, l: usize) -> Result<Layer, String> {
         let q = r.values(&n("engram.q_weight"))?.0;
         let k = r.values(&n("engram.k_weight"))?.0;
         let weight: Vec<f32> = q.iter().zip(k).map(|(q, k)| q * k).collect();
-        Ok::<_, String>(Lookup {
-            table: r.values(&n("engram.embed.weight"))?.0,
-            wkv: r.weight(&n("engram.wkv.weight"))?,
-            weight: UnifiedTensor::new(r.0, &weight, &[c.hc_mult, c.dim]),
-        })
+        let weight = UnifiedTensor::new(r.0, &weight, &[c.hc_mult, c.dim]);
+        Ok::<_, String>((r.weight(&n("engram.wkv.weight"))?, weight))
     });
-    let experts = ExpertSlots::new(r.0, c.n_routed_experts + 1, c.dim, c.moe_inter_dim)?
-        .with_swiglu_limit(c.swiglu_limit)?;
-    for slot in 0..=c.n_routed_experts {
-        let of = |w: &str| match slot == c.n_routed_experts {
-            true => n(&format!("ffn.shared_experts.{w}.weight")),
-            false => n(&format!("ffn.experts.{slot}.{w}.weight")),
-        };
-        let mut gate_up = r.values(&of("w1"))?.0;
-        gate_up.extend(r.values(&of("w3"))?.0);
-        experts.write_expert_f32(r.0, slot, &gate_up, &r.values(&of("w2"))?.0)?;
-    }
+    let experts = Experts::new(r, c, experts, |w| {
+        n(&format!("ffn.shared_experts.{w}.weight"))
+    })?;
     Ok(Layer {
         attn_norm: r.tensor(&n("attn_norm.weight"))?,
         ffn_norm: r.tensor(&n("ffn_norm.weight"))?,
@@ -490,7 +714,7 @@ fn layer(r: &Reader<'_>, c: &TextConfig, l: usize) -> Result<Layer, String> {
         wq_b: r.weight(&attn("wq_b.weight"))?,
         wkv: r.weight(&attn("wkv.weight"))?,
         kv_norm: r.norm(&attn("kv_norm.weight"), c.norm_eps)?,
-        wo_a: wo_a.chunks(rank * width).map(of_group).collect(),
+        wo_a: r.weights(&attn("wo_a.weight"), c.o_groups)?,
         wo_b: r.weight(&attn("wo_b.weight"))?,
         store: store.transpose()?,
         index: index.transpose()?,
