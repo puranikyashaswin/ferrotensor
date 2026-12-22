@@ -200,6 +200,7 @@ fn attention_over_pages_matches_f64_for_rows_of_many_sequences() {
         ((16, 1, 128), 0, 10_000, None),
         ((16, 1, 128), 300, 7, None),
         ((16, 1, 128), 300, 7, Some(8)),
+        ((8, 2, 256), 0, 10_000, None),
         ((8, 2, 64), 0, 10_000, None),
         ((8, 2, 64), 100, 20, Some(2)),
         ((9, 3, 64), 129, 1, None),
