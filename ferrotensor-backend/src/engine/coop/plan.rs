@@ -741,7 +741,8 @@ pub(super) fn plan_codes(
     let tiles: &[CoopTile] = match m {
         ..=16 => &[CoopTile::T16X64_W16X16_K64_C4],
         17..=32 => &[CoopTile::T32X64_W32X16_K64_C4],
-        _ if narrow(k, n) => &[],
+        // The larger tiles are half empty on a small weight.
+        _ if narrow(k, n) => &[CoopTile::T32X64_W32X16_K64_C4],
         33..=96 => &[
             CoopTile::T64X128_W32X64_K64_C4,
             CoopTile::T64X64_W32X32_K64_C4,
