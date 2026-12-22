@@ -5,34 +5,73 @@
 
 use super::{grid, groups64, immediate_params, uniform, ComputeEngine, Kernel};
 use crate::{DType, UnifiedTensor, WgpuContext};
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex, PoisonError};
 
-/// The WGSL of the kernels, which is a module of its own.
-fn source() -> &'static str {
-    include_str!("../shaders/muse_layer.wgsl")
+/// Values of a row that the threads of the norms' workgroup take in one step,
+/// a vec4 each.
+const NORM_STEP: usize = 1024;
+
+/// The WGSL of the kernels, which is a module of its own, with norms of rows of
+/// up to `steps` times [`NORM_STEP`] values.
+fn source(steps: usize) -> String {
+    include_str!("../shaders/muse_layer.wgsl").replace("%MS_STEPS%", &steps.to_string())
 }
 
 /// The kernels of one engine.
 pub(super) struct MuseLayerKernels {
     qkv_split: Kernel,
     gate: Kernel,
-    sandwich: Kernel,
+    /// The norms around a sum, by the steps of a row, compiled the first time a
+    /// width runs.
+    sandwich: Mutex<HashMap<usize, Arc<Kernel>>>,
 }
 
 impl MuseLayerKernels {
-    /// Compiles the kernels, or returns why the device refused them.
+    /// Compiles the kernels, or returns why the device refused them. The norms
+    /// are compiled for rows of one step here, which shows that the device
+    /// takes them.
     fn compile(ctx: &WgpuContext, immediates: bool) -> Result<Self, String> {
-        let src = if immediates {
-            immediate_params(source())
-        } else {
-            source().to_string()
-        };
-        let module =
-            ctx.catch_errors(|| ctx.shader_checks().module(&ctx.device, "muse_layer", src))?;
+        let module = Self::module(ctx, immediates, 1)?;
         ctx.catch_errors(|| Self {
             qkv_split: Kernel::new(ctx, &module, "muse_qkv_split"),
             gate: Kernel::new(ctx, &module, "muse_gate"),
-            sandwich: Kernel::new(ctx, &module, "muse_sandwich"),
+            sandwich: Mutex::new(HashMap::from([(
+                1,
+                Arc::new(Kernel::new(ctx, &module, "muse_sandwich")),
+            )])),
         })
+    }
+
+    fn module(
+        ctx: &WgpuContext,
+        immediates: bool,
+        steps: usize,
+    ) -> Result<wgpu::ShaderModule, String> {
+        let mut src = source(steps);
+        if immediates {
+            src = immediate_params(&src);
+        }
+        ctx.catch_errors(|| ctx.shader_checks().module(&ctx.device, "muse_layer", src))
+    }
+
+    /// The norms around a sum for rows of `n` values.
+    fn sandwich(
+        &self,
+        ctx: &WgpuContext,
+        immediates: bool,
+        n: usize,
+    ) -> Result<Arc<Kernel>, String> {
+        let steps = n.div_ceil(NORM_STEP);
+        let mut cache = self.sandwich.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(kernel) = cache.get(&steps) {
+            return Ok(Arc::clone(kernel));
+        }
+        let module = Self::module(ctx, immediates, steps)?;
+        let kernel = ctx.catch_errors(|| Kernel::new(ctx, &module, "muse_sandwich"))?;
+        let kernel = Arc::new(kernel);
+        cache.insert(steps, Arc::clone(&kernel));
+        Ok(kernel)
     }
 }
 
@@ -282,7 +321,9 @@ impl ComputeEngine {
             holds(name, t, want)?;
         }
         to_u32(rows * n)?;
-        let kernels = self.muse_layer_or_err(ctx)?;
+        let kernel = self
+            .muse_layer_or_err(ctx)?
+            .sandwich(ctx, self.immediates, n)?;
         if rows == 0 {
             return Ok(());
         }
@@ -297,7 +338,7 @@ impl ComputeEngine {
         );
         self.run(
             ctx,
-            &kernels.sandwich,
+            &kernel,
             &[
                 (0, a.buffer()),
                 (1, x.buffer()),
@@ -316,7 +357,7 @@ impl ComputeEngine {
 #[cfg(test)]
 #[allow(clippy::panic)]
 mod tests {
-    use super::{source, MuseRows};
+    use super::{source, MuseRows, NORM_STEP};
     use crate::engine::{immediate_params, IMMEDIATE_BYTES};
 
     fn validated(src: &str, capabilities: naga::valid::Capabilities) -> naga::Module {
@@ -337,8 +378,11 @@ mod tests {
 
     #[test]
     fn the_kernels_validate_with_uniforms_and_with_immediates() {
-        validated(source(), naga::valid::Capabilities::empty());
-        let src = immediate_params(source());
+        // Rows of up to 1024 values, and of Muse Glimmer 1.5's 6656.
+        assert_eq!(6656usize.div_ceil(NORM_STEP), 7);
+        validated(&source(1), naga::valid::Capabilities::empty());
+        validated(&source(7), naga::valid::Capabilities::empty());
+        let src = immediate_params(&source(7));
         assert!(!src.contains("var<uniform>"));
         let module = validated(&src, naga::valid::Capabilities::IMMEDIATES);
         assert_eq!(

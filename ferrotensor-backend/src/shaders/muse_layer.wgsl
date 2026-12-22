@@ -118,6 +118,7 @@ fn muse_gate(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_workgro
 @group(0) @binding(6) var<uniform> ms_params: vec4<u32>; // n, rows, eps bits of the norm of `a`, eps bits of the other
 
 const MS_WG: u32 = 256u;
+const MS_STEPS: u32 = %MS_STEPS%u; // vec4s of a row that a thread takes: n / 1024, rounded up
 // The threads' values, then the sums of 16 threads each.
 var<workgroup> ms_red: array<f32, 272>;
 
@@ -138,7 +139,8 @@ fn ms_total(lid: u32, v: f32) -> f32 {
     return total;
 }
 
-// One workgroup per row.
+// One workgroup per row. A thread asks for everything it needs at once, so it
+// waits for global memory one time, and keeps the sum in registers.
 @compute @workgroup_size(256)
 fn muse_sandwich(
     @builtin(local_invocation_index) lid: u32,
@@ -149,22 +151,36 @@ fn muse_sandwich(
     if (row >= ms_params.y) { return; } // uniform: the whole workgroup exits
     let n4 = ms_params.x / 4u;
     let first = row * n4;
-    var squares = 0.0;
-    for (var i = lid; i < n4; i += MS_WG) {
-        let a = ms_a[first + i];
-        squares += dot(a, a);
+    var a: array<vec4<f32>, MS_STEPS>;
+    var x: array<vec4<f32>, MS_STEPS>;
+    var post: array<vec4<f32>, MS_STEPS>;
+    var pre: array<vec4<f32>, MS_STEPS>;
+    for (var s = 0u; s < MS_STEPS; s++) {
+        let i = lid + s * MS_WG;
+        if (i < n4) {
+            a[s] = ms_a[first + i];
+            x[s] = ms_x[first + i];
+            post[s] = ms_post[i];
+            pre[s] = ms_pre[i];
+        }
     }
+    // A vec4 past the end of the row stays zero and adds nothing.
+    var squares = 0.0;
+    for (var s = 0u; s < MS_STEPS; s++) { squares += dot(a[s], a[s]); }
     let mean_a = ms_total(lid, squares) / f32(ms_params.x);
     let inv_a = 1.0 / sqrt(mean_a + bitcast<f32>(ms_params.z));
     squares = 0.0;
-    for (var i = lid; i < n4; i += MS_WG) {
-        let sum = ms_x[first + i] + ms_a[first + i] * inv_a * ms_post[i];
-        ms_sum[first + i] = sum;
-        squares += dot(sum, sum);
+    for (var s = 0u; s < MS_STEPS; s++) {
+        x[s] = x[s] + a[s] * inv_a * post[s];
+        squares += dot(x[s], x[s]);
     }
     let mean_sum = ms_total(lid, squares) / f32(ms_params.x);
     let inv_sum = 1.0 / sqrt(mean_sum + bitcast<f32>(ms_params.w));
-    for (var i = lid; i < n4; i += MS_WG) {
-        ms_out[first + i] = ms_sum[first + i] * inv_sum * ms_pre[i];
+    for (var s = 0u; s < MS_STEPS; s++) {
+        let i = lid + s * MS_WG;
+        if (i < n4) {
+            ms_sum[first + i] = x[s];
+            ms_out[first + i] = x[s] * inv_sum * pre[s];
+        }
     }
 }
