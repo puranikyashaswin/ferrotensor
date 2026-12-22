@@ -27,6 +27,11 @@ jobs:
             target: aarch64-apple-darwin
           - os: ubuntu-latest
             target: x86_64-unknown-linux-gnu
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
+    defaults:
+      run:
+        shell: bash
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
       - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # stable
@@ -35,7 +40,14 @@ jobs:
           targets: ${{ matrix.target }}
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
       - name: Build
-        if: runner.os != 'Linux'
+        if: runner.os == 'macOS'
+        run: cargo build --release --locked -p ferrotensor-cli --target ${{ matrix.target }}
+      # With the C runtime linked in, the program starts on a Windows machine that
+      # does not have the Visual C++ redistributable.
+      - name: Build (Windows, C runtime linked in)
+        if: runner.os == 'Windows'
+        env:
+          RUSTFLAGS: -C target-feature=+crt-static
         run: cargo build --release --locked -p ferrotensor-cli --target ${{ matrix.target }}
       # The Linux binary links the glibc of the machine that builds it, and it needs
       # a glibc at least that new to start. The Linux asset of release 0.7.4, built on
@@ -69,18 +81,39 @@ jobs:
             echo "::error::the binary needs glibc $highest, newer than the floor $GLIBC_FLOOR"
             exit 1
           fi
+      # Fails the release when the Windows binary needs the Visual C++ redistributable,
+      # which a fresh Windows does not have.
+      - name: Check the DLLs the Windows binary needs
+        if: runner.os == 'Windows'
+        run: |
+          dlls="$(objdump -p "target/${{ matrix.target }}/release/ferrotensor.exe" | grep 'DLL Name' | sort)"
+          echo "$dlls"
+          if grep -iq 'vcruntime\|msvcp' <<<"$dlls"; then
+            echo "::error::the binary needs the Visual C++ redistributable"
+            exit 1
+          fi
       - name: Package
         run: |
           # The ref name of a pull request is "<number>/merge", and a file name cannot hold the slash.
           name="ferrotensor-cli-${GITHUB_REF_NAME//\//-}-${{ matrix.target }}"
           mkdir "$name"
-          cp "target/${{ matrix.target }}/release/ferrotensor" LICENSE-MIT LICENSE-APACHE README.md "$name/"
-          tar czf "$name.tar.gz" "$name"
-          shasum -a 256 "$name.tar.gz" > "$name.tar.gz.sha256"
+          if [ "$RUNNER_OS" = Windows ]; then
+            cp "target/${{ matrix.target }}/release/ferrotensor.exe" LICENSE-MIT LICENSE-APACHE README.md "$name/"
+            7z a "$name.zip" "$name"
+            sha256sum "$name.zip" > "$name.zip.sha256"
+          else
+            cp "target/${{ matrix.target }}/release/ferrotensor" LICENSE-MIT LICENSE-APACHE README.md "$name/"
+            tar czf "$name.tar.gz" "$name"
+            shasum -a 256 "$name.tar.gz" > "$name.tar.gz.sha256"
+          fi
+          # The packaged program starts.
+          "$name/ferrotensor" --version
       - uses: actions/upload-artifact@b4b15b8c7c6ac21ea08fcf65892d2ee8f75cf882 # v4.4.3
         with:
           name: ferrotensor-cli-${{ matrix.target }}
-          path: ferrotensor-cli-*.tar.gz*
+          path: |
+            ferrotensor-cli-*.tar.gz*
+            ferrotensor-cli-*.zip*
 
   release:
     name: Publish release
