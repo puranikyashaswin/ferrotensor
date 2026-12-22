@@ -12,6 +12,11 @@
 //! and `expected.safetensors`), or several such directories separated by `:`
 //! (the script's float and `--int4` outputs, or the first layers of a released
 //! checkpoint, `--cut`); without it the tests are skipped.
+//!
+//! On a device with cooperative matrices, products of several rows against 4-bit
+//! weights round their operands to f16. There each comparison with the reference
+//! runs twice: with those kernels off, to the bound of the f32 kernels, and with
+//! them on, to a bound of its own.
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
@@ -69,6 +74,48 @@ fn layout(joined: bool) -> Option<MuseLayout> {
     })
 }
 
+/// Largest error of the f32 kernels against the reference, over the largest
+/// logit.
+const F32_BOUND: f64 = 1e-4;
+
+/// The same with products of f16-rounded operands. The released formula rounds
+/// every weight to bf16, which moves the logits of the published INT4 weights by
+/// 3e-3; f16 keeps three bits more.
+const F16_BOUND: f64 = 5e-3;
+
+/// Runs `test` with the cooperative kernels off and, where the device has them,
+/// again with them on, each time with the bound that holds there.
+fn on_each_product(gpu: &common::Gpu, test: impl Fn(&str, f64)) {
+    let active = gpu.engine.coop_matmul_active();
+    gpu.engine.set_coop_routed(false);
+    test("f32 products", F32_BOUND);
+    gpu.engine.set_coop_routed(active);
+    if active {
+        test("f16 cooperative products", F16_BOUND);
+    }
+}
+
+/// Keeps the cooperative kernels off until it is dropped, for a test that
+/// compares two layouts of the same products more tightly than f16 allows.
+struct F32Products<'a> {
+    gpu: &'a common::Gpu,
+    active: bool,
+}
+
+impl<'a> F32Products<'a> {
+    fn on(gpu: &'a common::Gpu) -> Self {
+        let active = gpu.engine.coop_matmul_active();
+        gpu.engine.set_coop_routed(false);
+        Self { gpu, active }
+    }
+}
+
+impl Drop for F32Products<'_> {
+    fn drop(&mut self) {
+        self.gpu.engine.set_coop_routed(self.active);
+    }
+}
+
 /// Largest difference over the largest expected magnitude.
 fn rel_err(got: &[f32], want: &[f32]) -> f64 {
     assert_eq!(got.len(), want.len());
@@ -98,14 +145,16 @@ fn reduced_muse_matches_the_reference_in_one_pass() {
     for dir in dirs {
         let model = build(&gpu, &dir, None);
         let (ids, want, _) = expected(&dir);
-        let out = model.forward(&gpu.ctx, &gpu.engine, &ids, 0, None);
-        let err = rel_err(&logits(&gpu, &model, &out), &want);
-        eprintln!(
-            "{}: one pass of {} tokens, max error {err:.3e} of the largest logit",
-            dir.display(),
-            ids.len()
-        );
-        assert!(err < 1e-4, "{}: {err}", dir.display());
+        on_each_product(&gpu, |products, bound| {
+            let out = model.forward(&gpu.ctx, &gpu.engine, &ids, 0, None);
+            let err = rel_err(&logits(&gpu, &model, &out), &want);
+            eprintln!(
+                "{}: {products}, one pass of {} tokens, max error {err:.3e} of the largest logit",
+                dir.display(),
+                ids.len()
+            );
+            assert!(err < bound, "{}: {products}: {err}", dir.display());
+        });
     }
 }
 
@@ -113,6 +162,7 @@ fn reduced_muse_matches_the_reference_in_one_pass() {
 #[ignore = "needs a GPU"]
 fn a_head_in_parts_gives_the_logits_of_the_whole_head() {
     let gpu = common::gpu();
+    let _f32 = F32Products::on(&gpu);
     for dir in fixtures() {
         // Only an INT4 head is split, and the head of a whole released
         // checkpoint is large enough for the device to split by itself.
@@ -152,6 +202,7 @@ fn a_head_in_parts_gives_the_logits_of_the_whole_head() {
 #[ignore = "needs a GPU"]
 fn joined_projections_give_the_logits_of_separate_ones() {
     let gpu = common::gpu();
+    let _f32 = F32Products::on(&gpu);
     let (ctx, engine) = (&gpu.ctx, &gpu.engine);
     for dir in fixtures() {
         let (ids, _, vocab) = expected(&dir);
@@ -210,6 +261,7 @@ fn a_prompt_read_in_parts_gives_the_logits_of_one_pass() {
     // Parts shorter and longer than the sliding window of 8, and one that ends
     // on the last token.
     let gpu = common::gpu();
+    let _f32 = F32Products::on(&gpu);
     for dir in fixtures() {
         let (ids, want, vocab) = expected(&dir);
         if vocab > 1000 {
@@ -287,31 +339,37 @@ fn reduced_muse_decodes_token_by_token_with_its_cache() {
         let model = build(&gpu, &dir, None);
         let (ids, want, vocab) = expected(&dir);
         let prefill = 12;
-        // The whole prefill's logits, then only its last row's.
-        for (what, first_row) in [("forward", 0), ("forward_last_row", prefill - 1)] {
-            let cache = model.new_kv_cache(&gpu.ctx, ids.len().max(32));
-            let run = |ids: &[u32], pos: usize| {
-                let (ctx, engine) = (&gpu.ctx, &gpu.engine);
-                let out = match first_row {
-                    0 => model.forward(ctx, engine, ids, pos, Some(&cache)),
-                    _ => model.forward_last_row(ctx, engine, ids, pos, Some(&cache)),
+        on_each_product(&gpu, |products, bound| {
+            // The whole prefill's logits, then only its last row's.
+            for (what, first_row) in [("forward", 0), ("forward_last_row", prefill - 1)] {
+                let cache = model.new_kv_cache(&gpu.ctx, ids.len().max(32));
+                let run = |ids: &[u32], pos: usize| {
+                    let (ctx, engine) = (&gpu.ctx, &gpu.engine);
+                    let out = match first_row {
+                        0 => model.forward(ctx, engine, ids, pos, Some(&cache)),
+                        _ => model.forward_last_row(ctx, engine, ids, pos, Some(&cache)),
+                    };
+                    logits(&gpu, &model, &out)
                 };
-                logits(&gpu, &model, &out)
-            };
-            let mut worst = rel_err(
-                &run(&ids[..prefill], 0),
-                &want[first_row * vocab..prefill * vocab],
-            );
-            for t in prefill..ids.len() {
-                let row = &want[t * vocab..(t + 1) * vocab];
-                worst = worst.max(rel_err(&run(&ids[t..=t], t), row));
-            }
-            eprintln!(
-                "{}: {what}, prefill {prefill}, then {} decode steps, max error {worst:.3e}",
+                let mut worst = rel_err(
+                    &run(&ids[..prefill], 0),
+                    &want[first_row * vocab..prefill * vocab],
+                );
+                for t in prefill..ids.len() {
+                    let row = &want[t * vocab..(t + 1) * vocab];
+                    worst = worst.max(rel_err(&run(&ids[t..=t], t), row));
+                }
+                eprintln!(
+                "{}: {products}, {what}, prefill {prefill}, then {} decode steps, max error {worst:.3e}",
                 dir.display(),
                 ids.len() - prefill
             );
-            assert!(worst < 1e-4, "{}: {what}: {worst}", dir.display());
-        }
+                assert!(
+                    worst < bound,
+                    "{}: {products}, {what}: {worst}",
+                    dir.display()
+                );
+            }
+        });
     }
 }
