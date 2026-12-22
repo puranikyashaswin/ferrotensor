@@ -1,10 +1,12 @@
 //! Which sequence owns which pages of a cache, and what is kept for the prompts
 //! to come. All of it is host-side bookkeeping: the device only sees the places.
 //!
-//! Every layer of a [`PageBook`] group sees the same window of positions, so the
-//! layers of a group store a position at the same place. A sequence owns a page
-//! for every [`PAGE`] positions of a group without a window, and only the last
-//! pages of a group with one.
+//! Every layer of a [`Group`] sees the same window of positions, so the layers of
+//! a group store a position at the same place. A sequence owns a page for every
+//! [`PAGE`] positions of a group without a window, and only the last pages of a
+//! group with one. Groups whose pages have the same size take them from one pool,
+//! so the memory goes to whichever group needs it: long conversations need pages of
+//! the groups without a window, and many short ones those of the others.
 //!
 //! At the end of a prompt and at the end of a reply the state of a sequence can be
 //! kept ([`PageBook::keep`]): its tokens and a share in its pages, which costs no
@@ -45,39 +47,18 @@ pub struct PageCopy {
 /// sequence; `None` for a page that is behind the window.
 type Places = Vec<Option<u32>>;
 
-/// The pages of one group of layers.
-#[derive(Debug)]
-struct Pool {
-    window: Option<usize>,
-    /// How many sequences and kept states share each page.
-    holders: Vec<u32>,
-    free: Vec<u32>,
-    /// Pages that the running sequences may come to own.
-    reserved: usize,
+/// A group of layers that store a position at the same place.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Group {
+    /// How many positions a row sees, itself included; `None` for all.
+    pub window: Option<usize>,
+    /// The pool that its pages come from.
+    pub pool: usize,
 }
 
-impl Pool {
-    fn new(window: Option<usize>, pages: usize) -> Self {
-        let mut pool = Self {
-            window,
-            holders: Vec::new(),
-            free: Vec::new(),
-            reserved: 0,
-        };
-        pool.grow(pages);
-        pool
-    }
-
-    fn grow(&mut self, pages: usize) {
-        let new = self.holders.len()..pages.max(self.holders.len());
-        self.holders.resize(new.end, 0);
-        // The lowest place is taken first.
-        let places = new.rev().filter_map(|p| u32::try_from(p).ok());
-        self.free.splice(0..0, places);
-    }
-
+impl Group {
     /// The first page that a row at position `next` sees, or needs to keep.
-    fn first_page(&self, next: usize, slack: usize) -> usize {
+    fn first_page(self, next: usize, slack: usize) -> usize {
         match self.window {
             Some(window) => ((next + 1).saturating_sub(window) / PAGE).saturating_sub(slack),
             None => 0,
@@ -86,12 +67,32 @@ impl Pool {
 
     /// The most pages a sequence of `total` positions owns that runs at most
     /// `chunk` of them in a step.
-    fn most(&self, total: usize, chunk: usize) -> usize {
+    fn most(self, total: usize, chunk: usize) -> usize {
         let all = total.div_ceil(PAGE);
         match self.window {
             Some(window) => all.min((window + chunk).div_ceil(PAGE) + 1 + SLACK),
             None => all,
         }
+    }
+}
+
+/// Pages of one size.
+#[derive(Debug, Default)]
+struct Pool {
+    /// How many sequences and kept states share each page.
+    holders: Vec<u32>,
+    free: Vec<u32>,
+    /// Pages that the running sequences may come to own.
+    reserved: usize,
+}
+
+impl Pool {
+    fn grow(&mut self, pages: usize) {
+        let new = self.holders.len()..pages.max(self.holders.len());
+        self.holders.resize(new.end, 0);
+        // The lowest place is taken first.
+        let places = new.rev().filter_map(|p| u32::try_from(p).ok());
+        self.free.splice(0..0, places);
     }
 
     fn share(&mut self, place: u32) {
@@ -116,7 +117,7 @@ impl Pool {
 pub struct Sequence {
     ids: Vec<u32>,
     places: Vec<Places>,
-    /// The pages reserved for it in each group.
+    /// The pages reserved for it in each pool.
     reserved: Vec<usize>,
     /// The tokens of its prompt.
     prompt: usize,
@@ -176,13 +177,14 @@ pub struct Begin {
 pub enum Refused {
     /// The running sequences hold the pages; it can start when one of them ends.
     Later,
-    /// It needs more pages than the cache has, by group.
+    /// It needs more pages than the cache has, by pool.
     TooLong(Vec<usize>),
 }
 
 /// The pages of a cache.
 #[derive(Debug)]
 pub struct PageBook {
+    groups: Vec<Group>,
     pools: Vec<Pool>,
     kept: Vec<Kept>,
     /// Counts uses and turns.
@@ -196,31 +198,37 @@ fn common(a: &[u32], b: &[u32]) -> usize {
 }
 
 impl PageBook {
-    /// The pages of groups of layers with their windows and page counts, for
-    /// sequences that run at most `chunk` tokens in a step.
+    /// The pages of `groups`, from pools of so many `pages`, for sequences that run at
+    /// most `chunk` tokens in a step.
     #[must_use]
-    pub fn new(groups: &[(Option<usize>, usize)], chunk: usize) -> Self {
+    pub fn new(groups: &[Group], pages: &[usize], chunk: usize) -> Self {
+        let pool = |&n: &usize| {
+            let mut pool = Pool::default();
+            pool.grow(n);
+            pool
+        };
         Self {
-            pools: groups.iter().map(|&(w, n)| Pool::new(w, n)).collect(),
+            groups: groups.to_vec(),
+            pools: pages.iter().map(pool).collect(),
             kept: Vec::new(),
             clock: 0,
             chunk: chunk.max(1),
         }
     }
 
-    /// The pages of each group.
+    /// The pages of each pool.
     #[must_use]
     pub fn pages(&self) -> Vec<usize> {
         self.pools.iter().map(|p| p.holders.len()).collect()
     }
 
-    /// The pages of each group that a sequence or a kept state holds.
+    /// The pages of each pool that a sequence or a kept state holds.
     #[must_use]
     pub fn held(&self) -> Vec<usize> {
         self.pools.iter().map(Pool::held).collect()
     }
 
-    /// The pages of each group that the running sequences have reserved.
+    /// The pages of each pool that the running sequences have reserved.
     #[must_use]
     pub fn reserved(&self) -> Vec<usize> {
         self.pools.iter().map(|p| p.reserved).collect()
@@ -232,16 +240,17 @@ impl PageBook {
         self.kept.len()
     }
 
-    /// The most pages of each group that a sequence of `total` positions comes to own.
+    /// The most pages of each pool that a sequence of `total` positions comes to own.
     #[must_use]
     pub fn need(&self, total: usize) -> Vec<usize> {
-        self.pools
-            .iter()
-            .map(|p| p.most(total, self.chunk))
-            .collect()
+        let mut need = vec![0; self.pools.len()];
+        for group in &self.groups {
+            need[group.pool] += group.most(total, self.chunk);
+        }
+        need
     }
 
-    /// Makes the groups larger, to `pages` each where that is more.
+    /// Makes the pools larger, to `pages` each where that is more.
     pub fn grow(&mut self, pages: &[usize]) {
         for (pool, &pages) in self.pools.iter_mut().zip(pages) {
             pool.grow(pages);
@@ -253,8 +262,8 @@ impl PageBook {
     /// second value says whether every page that the next token sees is there.
     fn covers(&self, kept: &Kept, prompt: &[u32]) -> (usize, bool) {
         let shared = common(&kept.ids, prompt).min(prompt.len().saturating_sub(1));
-        let there = self.pools.iter().zip(&kept.places).all(|(pool, places)| {
-            let pages = pool.first_page(shared, 0)..shared.div_ceil(PAGE);
+        let there = self.groups.iter().zip(&kept.places).all(|(group, places)| {
+            let pages = group.first_page(shared, 0)..shared.div_ceil(PAGE);
             pages
                 .into_iter()
                 .all(|page| matches!(places.get(page), Some(Some(_))))
@@ -294,7 +303,7 @@ impl PageBook {
         self.clock += 1;
         let mut sequence = Sequence {
             ids: Vec::new(),
-            places: vec![Places::new(); self.pools.len()],
+            places: vec![Places::new(); self.groups.len()],
             reserved: need,
             prompt: prompt.len(),
             turn: self.clock,
@@ -312,8 +321,9 @@ impl PageBook {
             // Whole pages are shared. The holders are counted before any page is
             // taken, which can drop this very state.
             let mut partial = Vec::new();
-            for (g, pool) in self.pools.iter_mut().enumerate() {
-                let first = pool.first_page(shared, SLACK);
+            for (g, group) in self.groups.iter().enumerate() {
+                let pool = &mut self.pools[group.pool];
+                let first = group.first_page(shared, SLACK);
                 let from = &self.kept[i].places[g];
                 let places = &mut sequence.places[g];
                 for page in 0..shared / PAGE {
@@ -336,7 +346,7 @@ impl PageBook {
                 copies.push(PageCopy { group, from, to });
                 // The copy runs before any later step writes to a page that is free
                 // again, so the place need not stay held.
-                self.pools[group].release(from);
+                self.pools[self.groups[group].pool].release(from);
             }
         }
         let branch = (longest >= reused + MIN_BRANCH).then_some(longest);
@@ -355,9 +365,10 @@ impl PageBook {
         reason = "a sequence that takes more pages than it reserved is a bug in this module"
     )]
     fn take(&mut self, group: usize) -> u32 {
+        let pool = self.groups[group].pool;
         loop {
-            if let Some(place) = self.pools[group].free.pop() {
-                self.pools[group].holders[place as usize] = 1;
+            if let Some(place) = self.pools[pool].free.pop() {
+                self.pools[pool].holders[place as usize] = 1;
                 return place;
             }
             if !self.drop_one() {
@@ -383,9 +394,9 @@ impl PageBook {
     }
 
     fn release(&mut self, places: &[Places]) {
-        for (pool, places) in self.pools.iter_mut().zip(places) {
+        for (group, places) in self.groups.iter().zip(places) {
             for place in places.iter().flatten() {
-                pool.release(*place);
+                self.pools[group.pool].release(*place);
             }
         }
     }
@@ -411,7 +422,7 @@ impl PageBook {
         pages: &mut Vec<u32>,
     ) -> SpanAt {
         let position = sequence.len();
-        let first_page = self.pools[group].first_page(position, 0);
+        let first_page = self.groups[group].first_page(position, 0);
         let start = pages.len();
         let end = (position + rows).div_ceil(PAGE);
         pages.extend(sequence.places[group][first_page..end].iter().flatten());
@@ -428,8 +439,11 @@ impl PageBook {
     /// frees the pages that are behind the window now.
     pub fn advance(&mut self, sequence: &mut Sequence, ids: &[u32]) {
         sequence.ids.extend_from_slice(ids);
-        for (pool, places) in self.pools.iter_mut().zip(&mut sequence.places) {
-            let first = pool.first_page(sequence.ids.len(), SLACK).min(places.len());
+        for (group, places) in self.groups.iter().zip(&mut sequence.places) {
+            let pool = &mut self.pools[group.pool];
+            let first = group
+                .first_page(sequence.ids.len(), SLACK)
+                .min(places.len());
             // The pages in front of the first `Some` are behind the window already.
             for place in places[..first].iter_mut().rev() {
                 match place.take() {
@@ -473,9 +487,9 @@ impl PageBook {
         if self.kept.len() >= MAX_KEPT {
             self.drop_one();
         }
-        for (pool, places) in self.pools.iter_mut().zip(&sequence.places) {
+        for (group, places) in self.groups.iter().zip(&sequence.places) {
             for place in places.iter().flatten() {
-                pool.share(*place);
+                self.pools[group.pool].share(*place);
             }
         }
         self.kept.push(Kept {
@@ -545,6 +559,8 @@ mod tests {
     /// What a cache would hold: for every place and slot a number that stands for all
     /// the tokens up to that position, as a key and a value do.
     struct Mirror {
+        groups: Vec<Group>,
+        /// By pool: what a group writes to a page of another is seen.
         held: Vec<Vec<[u64; PAGE]>>,
     }
 
@@ -558,7 +574,8 @@ mod tests {
     impl Mirror {
         fn copy(&mut self, copies: &[PageCopy]) {
             for c in copies {
-                self.held[c.group][c.to as usize] = self.held[c.group][c.from as usize];
+                let held = &mut self.held[self.groups[c.group].pool];
+                held[c.to as usize] = held[c.from as usize];
             }
         }
 
@@ -574,7 +591,10 @@ mod tests {
                 hash = step(hash, id);
                 hashes.push(hash);
             }
-            for g in 0..book.pools.len() {
+            for (g, group) in self.groups.iter().enumerate() {
+                let held = &mut self.held[group.pool];
+                let hashes = hashes.iter().map(|hash| hash ^ g as u64);
+                let hashes: Vec<u64> = hashes.collect();
                 let mut pages = Vec::new();
                 let at = book.rows(sequence, (g, ids.len(), false), &mut pages);
                 let span = at.span(&pages);
@@ -582,15 +602,13 @@ mod tests {
                 let place = |p: usize| (span.pages[p / PAGE - span.first_page] as usize, p % PAGE);
                 for (p, hash) in hashes.iter().enumerate().skip(span.position) {
                     let (page, slot) = place(p);
-                    self.held[g][page][slot] = *hash;
+                    held[page][slot] = *hash;
                 }
                 for p in span.position..span.position + span.rows {
-                    let first = book.pools[g]
-                        .window
-                        .map_or(0, |w| (p + 1).saturating_sub(w));
+                    let first = group.window.map_or(0, |w| (p + 1).saturating_sub(w));
                     for (q, hash) in hashes.iter().enumerate().take(p + 1).skip(first) {
                         let (page, slot) = place(q);
-                        assert_eq!(self.held[g][page][slot], *hash, "row {p} sees {q}");
+                        assert_eq!(held[page][slot], *hash, "row {p} sees {q}");
                     }
                 }
             }
@@ -600,12 +618,18 @@ mod tests {
 
     /// Every page has as many holders as there are sequences and states with it.
     fn check(book: &PageBook, running: &[&Sequence]) {
-        for (g, pool) in book.pools.iter().enumerate() {
+        let groups = |of: usize| {
+            let all = book.groups.iter().enumerate();
+            all.filter(move |(_, g)| g.pool == of).map(|(g, _)| g)
+        };
+        for (p, pool) in book.pools.iter().enumerate() {
             let mut holders = vec![0; pool.holders.len()];
-            let kept = book.kept.iter().map(|k| &k.places[g]);
-            for places in running.iter().map(|s| &s.places[g]).chain(kept) {
-                for place in places.iter().flatten() {
-                    holders[*place as usize] += 1;
+            for g in groups(p) {
+                let kept = book.kept.iter().map(|k| &k.places[g]);
+                for places in running.iter().map(|s| &s.places[g]).chain(kept) {
+                    for place in places.iter().flatten() {
+                        holders[*place as usize] += 1;
+                    }
                 }
             }
             assert_eq!(pool.holders, holders);
@@ -613,15 +637,25 @@ mod tests {
             assert_eq!(pool.free.len(), unused);
             assert!(pool.reserved <= pool.holders.len());
             for s in running {
-                let owned = s.places[g].iter().flatten().count();
-                assert!(owned <= s.reserved[g], "{owned} of {}", s.reserved[g]);
+                let owned = groups(p).map(|g| s.places[g].iter().flatten().count());
+                let owned: usize = owned.sum();
+                assert!(owned <= s.reserved[p], "{owned} of {}", s.reserved[p]);
             }
         }
     }
 
-    fn mirror(book: &PageBook) -> Mirror {
-        let held = book.pages().iter().map(|&n| vec![[0; PAGE]; n]).collect();
-        Mirror { held }
+    /// Groups with these windows and pools, whose pools have so many pages, and what the
+    /// cache holds.
+    fn book(
+        groups: &[(Option<usize>, usize)],
+        pages: &[usize],
+        chunk: usize,
+    ) -> (PageBook, Mirror) {
+        let group = |&(window, pool): &(Option<usize>, usize)| Group { window, pool };
+        let groups: Vec<Group> = groups.iter().map(group).collect();
+        let book = PageBook::new(&groups, pages, chunk);
+        let held = pages.iter().map(|&n| vec![[0; PAGE]; n]).collect();
+        (book, Mirror { groups, held })
     }
 
     /// A conversation that runs: its number, sequence and prompt, the tokens left of its
@@ -632,11 +666,16 @@ mod tests {
     fn random_conversations_side_by_side_always_find_their_own_tokens() {
         for seed in 1..=12 {
             let mut r = Random(seed * 0x9E37_79B9);
-            // A group without a window and one with, and barely the pages for a few.
-            let window = [200, 128, 700][seed as usize % 3];
+            // Groups without a window and with one, each with its own pages or from one
+            // pool, and barely the pages for a few conversations.
+            let window = Some([200, 128, 700][seed as usize % 3]);
             let chunk = [64, 300, 128][seed as usize / 4 % 3];
-            let mut book = PageBook::new(&[(None, 60), (Some(window), 50)], chunk);
-            let mut mirror = mirror(&book);
+            let (mut book, mut mirror) = if seed % 2 == 0 {
+                book(&[(None, 0), (window, 1)], &[60, 50], chunk)
+            } else {
+                let groups = [(window, 0), (None, 0), (window, 0), (window, 1)];
+                book(&groups, &[160, 50], chunk)
+            };
             let system: Vec<u32> = (0..600).map(|_| r.below(50) as u32).collect();
             let mut chats: Vec<Vec<u32>> = vec![system.clone(); 5];
             let mut running: Vec<Running> = Vec::new();
@@ -740,8 +779,8 @@ mod tests {
 
     #[test]
     fn a_conversation_takes_over_its_last_turn_with_or_without_the_reply() {
-        let mut book = PageBook::new(&[(None, 100), (Some(256), 40)], 2000);
-        let mut mirror = mirror(&book);
+        let groups = [(None, 0), (Some(256), 1)];
+        let (mut book, mut mirror) = book(&groups, &[100, 40], 2000);
         let (first, reply) = (ids(1000, 0), ids(900, 5000));
         assert_eq!(turn(&mut book, &mut mirror, &first, &reply), 0);
         // The reply as it was, then the prompt's own state, since the window has moved
@@ -755,8 +794,8 @@ mod tests {
 
     #[test]
     fn a_second_conversation_with_the_same_start_leaves_a_state_for_the_third() {
-        let mut book = PageBook::new(&[(None, 100), (Some(256), 100)], 4000);
-        let mut mirror = mirror(&book);
+        let groups = [(None, 0), (Some(256), 1)];
+        let (mut book, mut mirror) = book(&groups, &[100, 100], 4000);
         let system = ids(1500, 0);
         let chat = |first: u32| [&system[..], &ids(2000, first)[..]].concat();
         // The window has moved past the common start by the end of the first prompt.
@@ -764,8 +803,7 @@ mod tests {
         assert_eq!(turn(&mut book, &mut mirror, &chat(20_000), &[1]), 0);
         assert_eq!(turn(&mut book, &mut mirror, &chat(30_000), &[1]), 1500);
         // Without a window the second one has it already.
-        let mut book = PageBook::new(&[(None, 100)], 4000);
-        let mut mirror = super::tests::mirror(&book);
+        let (mut book, mut mirror) = super::tests::book(&[(None, 0)], &[100], 4000);
         assert_eq!(turn(&mut book, &mut mirror, &chat(10_000), &[1]), 0);
         assert_eq!(turn(&mut book, &mut mirror, &chat(20_000), &[1]), 1500);
     }
@@ -773,8 +811,8 @@ mod tests {
     #[test]
     fn a_long_conversation_drops_its_own_old_turns_before_those_of_another() {
         // Pages for the last state of both and a little more.
-        let mut book = PageBook::new(&[(None, 40), (Some(256), 36)], 4000);
-        let mut mirror = mirror(&book);
+        let groups = [(None, 0), (Some(256), 1)];
+        let (mut book, mut mirror) = book(&groups, &[40, 36], 4000);
         let mut quiet = ids(700, 50_000);
         turn(&mut book, &mut mirror, &quiet, &[1, 2, 3]);
         let mut busy = ids(700, 0);
@@ -793,7 +831,7 @@ mod tests {
 
     #[test]
     fn a_sequence_waits_for_pages_and_one_that_never_fits_is_told() {
-        let mut book = PageBook::new(&[(None, 10)], 1000);
+        let (mut book, _) = super::tests::book(&[(None, 0)], &[10], 1000);
         let one = book.begin(&ids(700, 0), 800).expect("room");
         assert_eq!(book.begin(&ids(600, 0), 700).err(), Some(Refused::Later));
         assert_eq!(
