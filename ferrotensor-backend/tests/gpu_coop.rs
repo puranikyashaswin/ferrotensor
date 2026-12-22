@@ -20,7 +20,7 @@ mod common;
 mod gpu_lock;
 
 use common::attention::{cpu_attention, cpu_attention_backward, cpu_attention_lse};
-use ferrotensor_backend::q4::Q4Group;
+use ferrotensor_backend::q4::{self, Q4Group};
 use ferrotensor_backend::{
     AttentionOptions, ComputeEngine, CoopConfig, CoopTile, Epilogue, MatmulPath, UnifiedTensor,
     WgpuContext,
@@ -2026,6 +2026,60 @@ fn coop_q4_matches_scalar_q4_across_layouts_groups_and_shapes() {
             }
         }
     }
+}
+
+/// The contract of the cooperative product against a 4-bit weight: `a` and every
+/// decoded weight rounded once to f16, summed in f32. So it is within the
+/// rounding of those sums of the f64 product of the f16-rounded operands, on
+/// every tile, with K whole and split.
+#[test]
+#[ignore = "needs a GPU; run with --ignored --test-threads=1"]
+fn coop_q4_is_the_product_of_the_f16_rounded_operands_on_every_tile() {
+    let Some((_lock, g)) =
+        coop_gpu("coop_q4_is_the_product_of_the_f16_rounded_operands_on_every_tile")
+    else {
+        return;
+    };
+    // Groups of 256, as in Muse Glimmer 1.5's INT4 build, and of 32; rows and
+    // columns off every tile.
+    let (m, n) = (37, 300);
+    let mut worst = 0f64;
+    let mut ran = 0;
+    for (seed, (size, k)) in [(256usize, 1536usize), (32, 1504)].into_iter().enumerate() {
+        let group = Q4Group::new(size).unwrap();
+        let a = rand_vec(m * k, 1100 + seed as u64);
+        let w: Vec<f32> = rand_vec(k * n, 1110 + seed as u64)
+            .iter()
+            .map(|v| v * 0.1 + 0.02)
+            .collect();
+        let words = q4::quantize(&w, k, n, group).unwrap();
+        let w16 = f16_round(&q4::dequantize(&words, k, n, group));
+        let want = cpu_matmul(&f16_round(&a), &w16, (m, k, n));
+        let a_t = UnifiedTensor::new(&g.ctx, &a, &[m, k]);
+        let w_t = UnifiedTensor::from_q4_words(&g.ctx, &words, [k, n], group).unwrap();
+        for tile in CoopTile::every() {
+            for split in [1, 3, 8] {
+                let out = UnifiedTensor::zeros(&g.ctx, &[m, n]);
+                let config = Some(CoopConfig { tile, split });
+                let tensors = [&a_t, &w_t, &out];
+                // A tile past this device's workgroup memory.
+                if g.engine
+                    .matmul_coop_config_into(&g.ctx, false, tensors, config, Epilogue::STORE)
+                    .is_err()
+                {
+                    continue;
+                }
+                let got = pollster::block_on(out.to_vec(&g.ctx)).unwrap();
+                let err = max_rel_error(&got, &want);
+                let name = tile.name();
+                assert!(err < 1e-5, "{name} split {split} G={size}: {err:e}");
+                worst = worst.max(err);
+                ran += 1;
+            }
+        }
+    }
+    eprintln!("{ran} configurations: within {worst:.2e} of the f16-rounded product");
+    assert!(ran > 100, "only {ran} configurations fit");
 }
 
 #[test]
