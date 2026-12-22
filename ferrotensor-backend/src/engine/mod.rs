@@ -17,6 +17,7 @@ mod decode_matvec_gen;
 mod decode_matvec_nk;
 mod decode_matvec_wide;
 mod decode_split;
+mod draft_conv;
 mod elementwise;
 mod embedding_half;
 mod flash_coop;
@@ -46,6 +47,7 @@ mod training;
 pub use attention::{AttentionOptions, RopeFreqs, RopeTableError};
 pub(crate) use coop::{autotune_requested, coop_check_failed};
 pub use coop::{AutotuneReport, CoopConfig, CoopTile, AUTOTUNE_ENV, MIN_ROWS as COOP_MIN_ROWS};
+pub use draft_conv::DraftConvArgs;
 pub use elementwise::ExpGateError;
 pub use flash_coop::FLASH_COOP_ENV;
 pub use fused_decode::QkvSplit;
@@ -61,7 +63,7 @@ pub use moe::{
 };
 pub use muse_layer::{MuseHeads, MuseRows};
 pub use norm::LayerNormError;
-pub use paged::{PagedRows, PagedSpan, PAGE};
+pub use paged::{PagedHeads, PagedRows, PagedSpan, PAGE};
 pub use qwen4_attention::{
     qwen4_rope_table, Qwen4AttnArgs, Qwen4AttnPath, Qwen4AttnShape, QWEN4_MAX_HEAD_DIM,
 };
@@ -529,6 +531,8 @@ pub struct ComputeEngine {
     /// The kernel that picks the best logits of a row; `None` inside when the device
     /// refused it.
     top_logits: std::sync::OnceLock<Option<Kernel>>,
+    /// The convolution of a draft head, or why the device refused it.
+    draft_conv: std::sync::OnceLock<Result<Kernel, String>>,
     /// The Qwen4 full-attention kernels, compiled the first time a layer runs;
     /// `None` inside when the device refused them.
     qwen4_attn: qwen4_attention::Qwen4AttnCell,
@@ -690,6 +694,7 @@ impl ComputeEngine {
             muse_layer: std::sync::OnceLock::new(),
             paged: paged::PagedKernels::default(),
             top_logits: std::sync::OnceLock::new(),
+            draft_conv: std::sync::OnceLock::new(),
             qwen4_attn: std::sync::OnceLock::new(),
             qwen4_idx: std::sync::OnceLock::new(),
             moe: std::sync::OnceLock::new(),
@@ -923,6 +928,7 @@ mod shader_tests {
         let sources = [
             super::immediate_params(&super::shader_source()),
             super::immediate_params(&super::top_logits::source()),
+            super::immediate_params(&super::draft_conv::source()),
             super::immediate_params(&super::small_m::source(
                 tile,
                 true,

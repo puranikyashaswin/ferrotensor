@@ -9,7 +9,9 @@
 //! The models are the small Llama of the other tests, made into the variants of the
 //! other families, and with `FERROTENSOR_MUSE_TINY_FIXTURE` the reduced Muse Glimmer
 //! of `gpu_muse_tiny.rs`. The logits to match are those of one pass over the whole
-//! sequence without a cache, which other tests hold against references.
+//! sequence without a cache, which other tests hold against references. With
+//! `FERROTENSOR_MUSE_DRAFT_FIXTURE` too, the last of those Muses also runs with the
+//! reduced draft heads that `scripts/muse_draft_reference.py` wrote for it.
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
@@ -17,14 +19,19 @@ mod common;
 
 use common::{pseudo_random, Gpu, HEAD_DIM, HIDDEN, VOCAB};
 use ferrotensor_autograd::Tensor;
-use ferrotensor_backend::{DType, UnifiedTensor};
+use ferrotensor_backend::{DType, TopRow, UnifiedTensor};
 use ferrotensor_graph::lfm::{Lfm2LayerOp, Lfm2Model};
 use ferrotensor_graph::model_builder::Lfm2ModelBuilder;
 use ferrotensor_graph::muse::MuseModel;
-use ferrotensor_graph::paged::{CacheLimits, Conversations, PagedModel, Part, Sequence};
+use ferrotensor_graph::muse_draft::DraftedMuse;
+use ferrotensor_graph::paged::{
+    CacheLimits, Conversations, Drafter, PagedModel, Part, Proposal, Sequence, Wanted,
+};
 use ferrotensor_graph::{Attention, RMSNorm};
+use ferrotensor_loader::draft_config::load_draft_config;
 use ferrotensor_loader::muse_config::load_muse_config;
 use ferrotensor_loader::WeightsContext;
+use safetensors::SafeTensors;
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::path::Path;
@@ -97,10 +104,12 @@ fn side_by_side(
                 continue;
             }
             let to = chat.ids.len().min(at + chunk);
-            let logits = to == chat.ids.len();
-            if logits {
+            let logits = if to == chat.ids.len() {
                 who.push(i);
-            }
+                Wanted::Last
+            } else {
+                Wanted::None
+            };
             parts.push(Part {
                 sequence: &mut chat.sequence,
                 ids: &chat.ids[at..to],
@@ -112,8 +121,9 @@ fn side_by_side(
             // A step can run again until its tokens are taken.
             logits = cache.run(model, &gpu.engine, &mut parts).unwrap();
         }
-        cache.advance(&mut parts);
-        drop(parts);
+        for part in parts {
+            cache.advance(part.sequence, part.ids);
+        }
         let rows = logits.map_or(Vec::new(), |t| read(gpu, &t));
         assert_eq!(rows.len(), who.len() * vocab);
         for (row, &i) in rows.chunks(vocab).zip(&who) {
@@ -274,5 +284,308 @@ fn conversations_with_muse_side_by_side_get_the_logits_they_get_alone() {
             read(&gpu, &logits)
         };
         check(dir, &gpu, &model, &whole, vocab);
+    }
+}
+
+/// The last of the reduced Muses, each with the reduced heads that
+/// `scripts/muse_draft_reference.py` wrote for it.
+fn drafted_muses(gpu: &Gpu) -> Vec<(String, DraftedMuse)> {
+    let read = |name: &str| std::env::var(name).unwrap_or_default();
+    let muses = read("FERROTENSOR_MUSE_TINY_FIXTURE");
+    let heads = read("FERROTENSOR_MUSE_DRAFT_FIXTURE");
+    let Some(dir) = muses.split(':').rfind(|d| !d.is_empty()) else {
+        return Vec::new();
+    };
+    heads
+        .split(':')
+        .filter(|head| Path::new(head).join("expected.safetensors").exists())
+        .map(|head| {
+            let path = Path::new(head);
+            let (config, draft) = load_draft_config(&path.join("config.json")).unwrap();
+            let mut weights = WeightsContext::new();
+            let file = path.join("model.safetensors");
+            weights.load_file(file.to_str().unwrap()).unwrap();
+            let draft =
+                Lfm2ModelBuilder::new(gpu.ctx.clone(), gpu.engine.clone(), &weights, config)
+                    .build_muse_draft(&draft)
+                    .unwrap();
+            let muse = muse(gpu, Path::new(dir));
+            (head.to_string(), DraftedMuse::new(muse, draft).unwrap())
+        })
+        .collect()
+}
+
+/// The f32 values of a tensor of a file, and its shape.
+fn tensor(bytes: &[u8], name: &str) -> (Vec<f32>, Vec<usize>) {
+    let file = SafeTensors::deserialize(bytes).unwrap();
+    let t = file.tensor(name).unwrap();
+    let (quads, _) = t.data().as_chunks::<4>();
+    let values = quads.iter().map(|q| f32::from_le_bytes(*q)).collect();
+    (values, t.shape().to_vec())
+}
+
+fn draft_cache(gpu: &Gpu, model: &DraftedMuse, dtype: DType) -> Conversations {
+    let limits = CacheLimits {
+        bytes: 32 << 20,
+        context: 400,
+        chunk: 256,
+        dtype,
+    };
+    Conversations::new(model, &gpu.engine, limits).unwrap()
+}
+
+/// The pass of the head of `model` for `blocks`, read back.
+fn draft_values(
+    gpu: &Gpu,
+    cache: &mut Conversations,
+    model: &DraftedMuse,
+    blocks: &mut [(&mut Sequence, u32)],
+) -> Vec<Vec<f32>> {
+    let out = cache.draft(model, &gpu.engine, blocks).unwrap();
+    let out: Vec<&UnifiedTensor> = out.iter().collect();
+    pollster::block_on(UnifiedTensor::read_many(&gpu.ctx, &out)).unwrap()
+}
+
+/// The ids that `model` proposes from what [`draft_values`] read.
+fn proposed(model: &DraftedMuse, last: &[u32], values: &[Vec<f32>]) -> Vec<Vec<u32>> {
+    let blocks = model.choose(last, values);
+    let sure = |p: &Proposal| p.sure > 0.0 && p.sure <= 1.0;
+    assert!(blocks.iter().flatten().all(sure));
+    let ids = |block: &Vec<Proposal>| block.iter().map(|p| p.id).collect();
+    blocks.iter().map(ids).collect()
+}
+
+#[test]
+#[ignore = "needs a GPU, FERROTENSOR_MUSE_TINY_FIXTURE and FERROTENSOR_MUSE_DRAFT_FIXTURE"]
+fn a_draft_head_proposes_what_the_reference_proposes() {
+    let gpu = common::gpu();
+    gpu.engine.set_coop_routed(false);
+    for (what, model) in drafted_muses(&gpu) {
+        let bytes = std::fs::read(Path::new(&what).join("expected.safetensors")).unwrap();
+        let read = |name: &str| tensor(&bytes, name);
+        let ids = |name: &str| -> Vec<u32> { read(name).0.iter().map(|v| *v as u32).collect() };
+        let (tokens, at, drafted) = (ids("tokens"), ids("at"), ids("drafted"));
+        let (candidates, (want, shape)) = (ids("candidates"), read("logits"));
+        let (rows, top) = (shape[1], shape[2]);
+        for dtype in [DType::FP32, DType::FP16] {
+            let mut cache = draft_cache(&gpu, &model, dtype);
+            // Every block at once, each after its own part of the tokens.
+            let mut sequences: Vec<Sequence> = at
+                .iter()
+                .map(|&at| {
+                    let ids = &tokens[..at as usize];
+                    let begin = cache.begin(&gpu.engine, ids, ids.len() + model.block());
+                    begin.expect("room").sequence
+                })
+                .collect();
+            let mut parts: Vec<Part<'_>> = sequences
+                .iter_mut()
+                .zip(&at)
+                .map(|(sequence, &at)| Part {
+                    sequence,
+                    ids: &tokens[..at as usize],
+                    logits: Wanted::None,
+                })
+                .collect();
+            assert!(cache
+                .run(&model, &gpu.engine, &mut parts)
+                .unwrap()
+                .is_none());
+            for part in parts {
+                cache.advance(part.sequence, part.ids);
+            }
+            let last: Vec<u32> = at.iter().map(|&at| tokens[at as usize]).collect();
+            let mut blocks: Vec<_> = sequences.iter_mut().zip(last.iter().copied()).collect();
+            let values = draft_values(&gpu, &mut cache, &model, &mut blocks);
+            let mut worst = 0f64;
+            for (row, best) in TopRow::parse(&values[0]).iter().enumerate() {
+                let best = &best.as_ref().unwrap().entries;
+                let at = row * top..(row + 1) * top;
+                let got: Vec<f32> = best.iter().map(|e| e.1).collect();
+                worst = worst.max(rel_err(&got, &want[at.clone()]));
+                let got: Vec<u32> = best.iter().map(|e| e.0).collect();
+                assert_eq!(got, candidates[at], "{what}: row {row}");
+            }
+            eprintln!("{what}, {dtype:?}: the best logits within {worst:.2e}");
+            assert!(
+                worst < if dtype == DType::FP32 { 1e-5 } else { 1e-2 },
+                "{worst}"
+            );
+            let got = proposed(&model, &last, &values);
+            let want: Vec<Vec<u32>> = drafted.chunks(rows).map(<[u32]>::to_vec).collect();
+            assert_eq!(got, want, "{what}");
+        }
+    }
+}
+
+/// Greedy replies up to `end` ids, where a round proposes for every conversation at
+/// once and a step checks the proposals. Of what the head proposes in round `r` the
+/// first `r % 5` ids are replaced by those of `right`, so that some are taken.
+/// Returns the ids and the rounds.
+fn drafted_replies(
+    (gpu, model): (&Gpu, &DraftedMuse),
+    cache: &mut Conversations,
+    prompts: &[Vec<u32>],
+    right: &[Vec<u32>],
+) -> (Vec<Vec<u32>>, usize) {
+    let block = model.block();
+    let mut chats: Vec<Chat> = prompts
+        .iter()
+        .zip(right)
+        .map(|(prompt, right)| {
+            let begin = cache.begin(&gpu.engine, prompt, right.len() + block);
+            Chat {
+                sequence: begin.expect("room").sequence,
+                ids: prompt.clone(),
+                prompt: prompt.len(),
+                end: right.len(),
+            }
+        })
+        .collect();
+    let mut rounds = 0;
+    while chats.iter().any(|c| c.ids.len() < c.end) {
+        let writes = |c: &Chat| c.ids.len() > c.prompt && c.ids.len() < c.end;
+        let mut blocks: Vec<(&mut Sequence, u32)> = Vec::new();
+        for chat in chats.iter_mut().filter(|c| writes(c)) {
+            let last = *chat.ids.last().unwrap();
+            blocks.push((&mut chat.sequence, last));
+        }
+        let drafts = if blocks.is_empty() {
+            Vec::new()
+        } else {
+            let values = draft_values(gpu, cache, model, &mut blocks);
+            let last: Vec<u32> = blocks.iter().map(|(_, id)| *id).collect();
+            proposed(model, &last, &values)
+        };
+        let mut drafts = drafts.into_iter();
+        // The ids each conversation runs: the rest of its prompt, or the last id and
+        // the proposals.
+        let ids: Vec<Vec<u32>> = chats
+            .iter()
+            .zip(right)
+            .map(|(chat, right)| {
+                let at = chat.sequence.len();
+                let mut ids = chat.ids[at..].to_vec();
+                if writes(chat) {
+                    let mut draft = drafts.next().unwrap();
+                    assert_eq!(draft.len(), block - 1);
+                    let known = right[chat.ids.len()..].iter().take(rounds % 5);
+                    draft.iter_mut().zip(known).for_each(|(d, k)| *d = *k);
+                    draft.truncate(chat.end - chat.ids.len() - 1);
+                    ids.extend(draft);
+                }
+                ids
+            })
+            .collect();
+        let mut parts: Vec<Part<'_>> = chats
+            .iter_mut()
+            .zip(&ids)
+            .filter(|(chat, _)| chat.ids.len() < chat.end)
+            .map(|(chat, ids)| Part {
+                logits: if chat.ids.len() > chat.prompt {
+                    Wanted::All
+                } else {
+                    Wanted::Last
+                },
+                sequence: &mut chat.sequence,
+                ids,
+            })
+            .collect();
+        let logits = cache.run(model, &gpu.engine, &mut parts).unwrap().unwrap();
+        let logits = read(gpu, &logits);
+        let mut rows = logits.chunks(300);
+        for (chat, ids) in chats.iter_mut().zip(&ids) {
+            if chat.ids.len() == chat.end {
+                continue;
+            }
+            if chat.ids.len() == chat.prompt {
+                chat.ids.push(best(rows.next().unwrap()));
+                cache.advance(&mut chat.sequence, ids);
+                continue;
+            }
+            let given: Vec<u32> = rows.by_ref().take(ids.len()).map(best).collect();
+            let taken = given.iter().zip(&ids[1..]).take_while(|(a, b)| a == b);
+            let taken = taken.count();
+            chat.ids.extend(&given[..=taken]);
+            cache.advance(&mut chat.sequence, &ids[..=taken]);
+        }
+        rounds += 1;
+    }
+    let ids = chats
+        .into_iter()
+        .map(|chat| {
+            cache.keep(&chat.sequence);
+            cache.finish(chat.sequence);
+            chat.ids
+        })
+        .collect();
+    (ids, rounds)
+}
+
+#[test]
+#[ignore = "needs a GPU, FERROTENSOR_MUSE_TINY_FIXTURE and FERROTENSOR_MUSE_DRAFT_FIXTURE"]
+fn replies_with_a_draft_head_are_those_without_one() {
+    let gpu = common::gpu();
+    gpu.engine.set_coop_routed(false);
+    for (what, model) in drafted_muses(&gpu) {
+        let whole = |ids: &[u32]| {
+            let logits = model
+                .muse
+                .forward_last_row(&gpu.ctx, &gpu.engine, ids, 0, None);
+            read(&gpu, &logits)
+        };
+        // One prompt that fills most of a page, one longer than the head's window, and
+        // a short one.
+        let prompts: Vec<Vec<u32>> = [(120, 3), (40, 5), (3, 7)]
+            .iter()
+            .map(|&(n, seed)| pseudo_random(n, seed, 1.0))
+            .map(|v| v.iter().map(|v| ((v.abs() * 1e4) as u32) % 256).collect())
+            .collect();
+        let right: Vec<Vec<u32>> = prompts
+            .iter()
+            .map(|prompt| {
+                let mut ids = prompt.clone();
+                while ids.len() < prompt.len() + 24 {
+                    ids.push(best(&whole(&ids)));
+                }
+                ids
+            })
+            .collect();
+        let mut cache = draft_cache(&gpu, &model, DType::FP32);
+        let (got, rounds) = drafted_replies((&gpu, &model), &mut cache, &prompts, &right);
+        assert_eq!(got, right, "{what}");
+        // Some proposals were taken and some were not.
+        assert!((8..20).contains(&rounds), "{what}: {rounds} rounds");
+        eprintln!("{what}: 24 ids each in {rounds} rounds");
+
+        // What the head proposes next does not depend on how the ids came into the
+        // cache: in rounds with tokens taken back, from a kept state, or as one prompt.
+        let next = |cache: &mut Conversations, ids: &[u32]| {
+            let (last, before) = ids.split_last().unwrap();
+            let begin = cache.begin(&gpu.engine, before, ids.len() + model.block());
+            let mut sequence = begin.expect("room").sequence;
+            let kept = sequence.len();
+            let mut part = [Part {
+                sequence: &mut sequence,
+                ids: &before[kept..],
+                logits: Wanted::None,
+            }];
+            cache.run(&model, &gpu.engine, &mut part).unwrap();
+            cache.advance(&mut sequence, &before[kept..]);
+            let values = draft_values(&gpu, cache, &model, &mut [(&mut sequence, *last)]);
+            cache.finish(sequence);
+            (values, kept)
+        };
+        for ids in &got {
+            let (warm, kept) = next(&mut cache, ids);
+            let mut fresh = draft_cache(&gpu, &model, DType::FP32);
+            let (cold, none) = next(&mut fresh, ids);
+            assert!(kept > ids.len() - 24 && none == 0, "{what}: {kept} kept");
+            let err = rel_err(&warm[1], &cold[1]);
+            assert!(err < 2e-5, "{what}: {err}");
+            let last = [*ids.last().unwrap()];
+            let warm = proposed(&model, &last, &warm);
+            assert_eq!(warm, proposed(&model, &last, &cold));
+        }
     }
 }

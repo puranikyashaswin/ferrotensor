@@ -216,11 +216,12 @@ fn check(gpu: &common::Gpu, dir: &Path, head: &MuseDraft) {
         for (norm, name) in [
             (&layer.input_norm, "input_layernorm"),
             (&layer.post_norm, "post_attention_layernorm"),
-            (&layer.q_norm, "self_attn.q_norm"),
-            (&layer.k_norm, "self_attn.k_norm"),
         ] {
             c.values(&norm.weight.data, &format!("layers.{l}.{name}.weight"));
         }
+        let norms =
+            ["q_norm", "k_norm"].map(|n| bf16(&c.st, &format!("layers.{l}.self_attn.{n}.weight")));
+        assert_eq!(c.read(&layer.head_norms), norms.concat(), "layer {l}");
         for (conv, name) in [
             (&layer.attention_conv, "attention_conv"),
             (&layer.mlp_conv, "mlp_conv"),
@@ -239,7 +240,8 @@ fn check(gpu: &common::Gpu, dir: &Path, head: &MuseDraft) {
         (&head.selector.previous, "predecessor_codebook"),
         (&head.selector.next, "successor_codebook"),
     ] {
-        c.values(table, &format!("{selector}.{name}"));
+        let want = bf16(&c.st, &format!("{selector}.{name}"));
+        assert!(table.iter().map(|v| v.to_f32()).eq(want), "{name}");
     }
     eprintln!(
         "{}: {} matrices within {:.2e} of the checkpoint's",

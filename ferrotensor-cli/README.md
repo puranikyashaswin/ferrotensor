@@ -1657,7 +1657,7 @@ chunk with the token counts before `[DONE]`.
 
 | Endpoint | Answer |
 |---|---|
-| `POST /v1/chat/completions` | A `chat.completion` object with `choices[0].message`, `finish_reason` (`stop`, `length` or `tool_calls`) and `usage` (`prompt_tokens`, `completion_tokens`, `total_tokens`, and `prompt_tokens_details.cached_tokens`, the part of the prompt that was in the cache), or the event stream. |
+| `POST /v1/chat/completions` | A `chat.completion` object with `choices[0].message`, `finish_reason` (`stop`, `length` or `tool_calls`) and `usage` (`prompt_tokens`, `completion_tokens`, `total_tokens`, `prompt_tokens_details.cached_tokens`, the part of the prompt that was in the cache, and `completion_tokens_details` with `accepted_prediction_tokens` and `rejected_prediction_tokens`, which count what a draft head proposed), or the event stream. |
 | `GET /v1/models` | The one loaded model: the name of its directory, or the id as given. |
 | `GET /health` | `{"status": "ok"}`, also while a reply is being generated. |
 
@@ -1681,6 +1681,14 @@ conversation answers with a 400 and its own message. The template runs in an int
 for the part of Jinja2 that chat templates use. A model without a template gets ChatML,
 as in `chat`, when its tokenizer has `<|im_start|>` and `<|im_end|>`, and is refused
 otherwise.
+
+**A draft head** (`--draft DIR`) makes replies faster and leaves them as they are. For Muse
+Glimmer this is the DFlash-2 head released with it: one pass proposes up to 15 tokens, and
+the model checks them together in its next step. The reply takes the proposals that are the
+tokens it would have got anyway, greedy or drawn with a seed, and goes on from there. At
+its start the server times steps and passes on the device; it then checks as many proposals
+as give the most tokens a second for all replies together, and leaves the head out while it
+does not pay.
 
 **The reply** is split as the model marks it. A tool call comes as `tool_calls` with
 the finish reason `tool_calls`, and what a model thinks before it answers as

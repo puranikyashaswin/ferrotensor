@@ -13,8 +13,8 @@
 mod gpu_lock;
 
 use ferrotensor_backend::{
-    ComputeEngine, DType, MuseHeads, MuseRows, PagedRows, PagedSpan, RopeFreqs, UnifiedTensor,
-    WgpuContext, PAGE,
+    ComputeEngine, DType, MuseHeads, MuseRows, PagedHeads, PagedRows, PagedSpan, RopeFreqs,
+    UnifiedTensor, WgpuContext, PAGE,
 };
 use gpu_lock::GpuLock;
 use std::sync::OnceLock;
@@ -163,6 +163,7 @@ fn spans(sequences: &[Sequence]) -> Vec<PagedSpan<'_>> {
             rows: s.rows,
             first_page: 0,
             pages: &s.pages,
+            block: false,
         })
         .collect()
 }
@@ -346,16 +347,43 @@ fn muse_rows_are_split_by_their_position_into_their_place() {
         for f16 in [false, true] {
             let c = cache(&g.ctx, pages, shape, f16);
             let q = UnifiedTensor::zeros(&g.ctx, &[rows, layout.q_width()]);
-            g.engine
-                .muse_qkv_split_paged(
-                    &g.ctx,
-                    &table,
-                    &joined_t,
-                    (&layout, &heads),
-                    &q,
-                    (&c.k, &c.v),
-                )
-                .unwrap();
+            // The factors of the other kernel as weights of the norms.
+            let factors = [[heads.q_scale; 2], [heads.k_scale; 2]];
+            let norms: Vec<f32> = factors
+                .iter()
+                .flat_map(|f| f.repeat(head_dim / 2))
+                .collect();
+            let norms = UnifiedTensor::new(&g.ctx, &norms, &[2, head_dim]);
+            let all = PagedHeads {
+                width: layout.width(),
+                first: 0,
+                q_heads: 4,
+                kv_heads: 2,
+                theta,
+                norms: &norms,
+                eps: heads.eps,
+            };
+            let run = |heads: &PagedHeads<'_>, q: Option<&UnifiedTensor>| {
+                let kv = (&c.k, &c.v);
+                g.engine
+                    .paged_split_heads(&g.ctx, &table, &joined_t, heads, q, kv)
+                    .unwrap();
+            };
+            if f16 {
+                run(&all, Some(&q));
+            } else {
+                // The keys and values alone, from further on in the rows, and then all
+                // of it, which writes the same.
+                let kv = PagedHeads {
+                    first: layout.q_width(),
+                    q_heads: 0,
+                    ..all
+                };
+                run(&kv, None);
+                let first = read(&g.ctx, &c.k);
+                run(&all, Some(&q));
+                assert!(first == read(&g.ctx, &c.k), "keys without queries");
+            }
             let (got_q, got_k, got_v) = (read(&g.ctx, &q), read(&g.ctx, &c.k), read(&g.ctx, &c.v));
             let mut worst = 0f64;
             let mut row = 0;
@@ -413,6 +441,7 @@ fn wrong_sizes_and_pages_outside_the_cache_are_errors() {
             rows: 2,
             first_page: 0,
             pages: &pages,
+            block: false,
         };
         PagedRows::new(&g.ctx, &[span], None, (4, 32)).unwrap()
     };

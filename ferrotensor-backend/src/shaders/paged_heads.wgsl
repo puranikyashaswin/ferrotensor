@@ -1,12 +1,13 @@
-// The split of Muse Glimmer's joined rows [q | k | v | gate] for a cache in
-// pages, muse_qkv_split of muse_layer.wgsl with a position and a place for every
-// row (see paged_rows.wgsl, whose declarations stand before this text): every
-// query and key head is divided by its root mean square and rotated when the
-// layer has positions; q is written out, k and v go to the row's place.
+// The split of joined projections [.. | q | k | v | ..] into heads, for a cache in
+// pages (see paged_rows.wgsl, whose declarations stand before this text): every
+// query and key head goes through an RMSNorm with weights and is rotated when the
+// layer has positions; q is written out, k and v go to the row's place. With no
+// query heads it writes the keys and values of rows that ask nothing.
 
 @group(0) @binding(3) var<storage, read> pm_in: array<vec4<f32>>; // [rows, width]
 @group(0) @binding(4) var<storage, read_write> pm_q: array<vec4<f32>>; // [rows, q_heads * head_dim]
-@group(0) @binding(5) var<uniform> pm_params: array<vec4<u32>, 3>; // [head_dim / 8, q_heads, kv_heads, rows], [width / 4, theta bits, RoPE flag, eps bits], [q scale bits, k scale bits, 0, 0]
+@group(0) @binding(5) var<storage, read> pm_norms: array<vec4<f32>>; // [2, head_dim]: the weights of the query and of the key norm
+@group(0) @binding(6) var<uniform> pm_params: array<vec4<u32>, 3>; // [head_dim / 8, q_heads, kv_heads, rows], [width / 4, theta bits, RoPE flag, eps bits], [first column / 4, 0, 0, 0]
 
 const PM_WG: u32 = 64u;
 // The threads' values, then the sums of 8 threads each.
@@ -31,7 +32,7 @@ fn pm_total(lid: u32, v: f32) -> f32 {
 // rotation pairs at a time; a key head's workgroup also copies the value head
 // beside it.
 @compute @workgroup_size(64)
-fn paged_muse_split(
+fn paged_split_heads(
     @builtin(local_invocation_index) lid: u32,
     @builtin(workgroup_id) wg: vec3<u32>,
     @builtin(num_workgroups) nwg: vec3<u32>,
@@ -45,7 +46,7 @@ fn paged_muse_split(
     if (id >= pm_params[0].w * vectors) { return; } // uniform: the whole workgroup exits
     let row = id / vectors;
     let head = id % vectors;
-    let first = row * pm_params[1].x + head * d4;
+    let first = row * pm_params[1].x + pm_params[2].x + head * d4;
     var squares = 0.0;
     for (var i = lid; i < h4; i += PM_WG) {
         let a = pm_in[first + i];
@@ -55,13 +56,13 @@ fn paged_muse_split(
     let head_dim = f32(4u * d4);
     let inv_rms = 1.0 / sqrt(pm_total(lid, squares) / head_dim + bitcast<f32>(pm_params[1].w));
     let is_query = head < q_heads;
-    let scale = bitcast<f32>(select(pm_params[2].y, pm_params[2].x, is_query));
+    let norm = select(d4, 0u, is_query); // where the weights of the head's norm start
     let pos = f32(pr_places[row].x);
     let theta = bitcast<f32>(pm_params[1].y);
     let rotate = pm_params[1].z != 0u;
     for (var i = lid; i < h4; i += PM_WG) {
-        var a = pm_in[first + i] * inv_rms * scale;
-        var b = pm_in[first + h4 + i] * inv_rms * scale;
+        var a = pm_in[first + i] * inv_rms * pm_norms[norm + i];
+        var b = pm_in[first + h4 + i] * inv_rms * pm_norms[norm + h4 + i];
         if (rotate) {
             let pair = f32(4u * i) + vec4<f32>(0.0, 1.0, 2.0, 3.0);
             let angle = pos * pow(vec4<f32>(theta), -2.0 * pair / head_dim);

@@ -56,12 +56,13 @@ fn templates_print_what_jinja2_prints() {
 }
 
 /// The released templates of models, rendered by Jinja2 into files of cases:
-/// `FERROTENSOR_CHAT_TEMPLATE_CASES` names the files, with colons between them.
+/// `FERROTENSOR_CHAT_TEMPLATE_CASES` names the files, with colons between them; without
+/// it the test is skipped.
 #[test]
 #[ignore = "needs files of cases made from released templates"]
 fn released_templates_print_what_jinja2_prints() {
-    let files = std::env::var("FERROTENSOR_CHAT_TEMPLATE_CASES").expect("the files of cases");
-    for file in files.split(':') {
+    let files = std::env::var("FERROTENSOR_CHAT_TEMPLATE_CASES").unwrap_or_default();
+    for file in files.split(':').filter(|file| !file.is_empty()) {
         check(Path::new(file));
     }
 }

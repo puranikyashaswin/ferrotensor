@@ -54,13 +54,14 @@ pub use context::{
 pub use device_profile::{CoopGeometry, DeviceProfile};
 pub use engine::{
     moe_route, moe_route_skipping, moe_route_sqrt_softplus, qwen4_index_rope, qwen4_rope_table,
-    AdamParams, AttentionOptions, AutotuneReport, ComputeEngine, DeltaDims, Epilogue, ExpGateError,
-    ExpertEncoding, ExpertSlots, ExpertStore, FlatLayout, FusedA, FusedOut, FusedSpec, GateAct,
-    LayerNormError, LinearAttnError, LoraGrad, LoraMirror, LoraProj, MoeBlock, MoeRouting,
-    MuseHeads, MuseRows, PagedRows, PagedSpan, PlacedExperts, QkvSplit, Qwen4AttnArgs,
-    Qwen4AttnPath, Qwen4AttnShape, Qwen4IndexArgs, Qwen4IndexShape, ResolveSlots, RopeFreqs,
-    RopeTableError, TopAsk, TopRow, AUTOTUNE_ENV, COOP_MIN_ROWS, FLAT_MAX_ELEMS, LORA_GROUP_MAX,
-    LORA_GROUP_MAX_RANK, MASKED_CE_SKIP, PAGE, QWEN4_MAX_HEAD_DIM, SUM_SQUARES_CHUNK,
+    AdamParams, AttentionOptions, AutotuneReport, ComputeEngine, DeltaDims, DraftConvArgs,
+    Epilogue, ExpGateError, ExpertEncoding, ExpertSlots, ExpertStore, FlatLayout, FusedA, FusedOut,
+    FusedSpec, GateAct, LayerNormError, LinearAttnError, LoraGrad, LoraMirror, LoraProj, MoeBlock,
+    MoeRouting, MuseHeads, MuseRows, PagedHeads, PagedRows, PagedSpan, PlacedExperts, QkvSplit,
+    Qwen4AttnArgs, Qwen4AttnPath, Qwen4AttnShape, Qwen4IndexArgs, Qwen4IndexShape, ResolveSlots,
+    RopeFreqs, RopeTableError, TopAsk, TopRow, AUTOTUNE_ENV, COOP_MIN_ROWS, FLAT_MAX_ELEMS,
+    LORA_GROUP_MAX, LORA_GROUP_MAX_RANK, MASKED_CE_SKIP, PAGE, QWEN4_MAX_HEAD_DIM,
+    SUM_SQUARES_CHUNK,
 };
 #[doc(hidden)]
 pub use engine::{

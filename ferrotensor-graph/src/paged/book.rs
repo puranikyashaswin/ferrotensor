@@ -402,11 +402,12 @@ impl PageBook {
 
     /// The rows of the next `rows` tokens of `sequence` in `group`, whose pages
     /// [`extend`](Self::extend) gave it: their pages are appended to `pages`, and
-    /// the span has to be made from them with [`SpanAt::span`].
+    /// the span has to be made from them with [`SpanAt::span`]. The rows of a `block`
+    /// see each other whole.
     pub fn rows(
         &self,
         sequence: &Sequence,
-        (group, rows): (usize, usize),
+        (group, rows, block): (usize, usize, bool),
         pages: &mut Vec<u32>,
     ) -> SpanAt {
         let position = sequence.len();
@@ -419,6 +420,7 @@ impl PageBook {
             rows,
             first_page,
             pages: start..pages.len(),
+            block,
         }
     }
 
@@ -506,6 +508,7 @@ pub struct SpanAt {
     rows: usize,
     first_page: usize,
     pages: std::ops::Range<usize>,
+    block: bool,
 }
 
 impl SpanAt {
@@ -517,6 +520,7 @@ impl SpanAt {
             rows: self.rows,
             first_page: self.first_page,
             pages: &pages[self.pages.clone()],
+            block: self.block,
         }
     }
 }
@@ -572,7 +576,7 @@ mod tests {
             }
             for g in 0..book.pools.len() {
                 let mut pages = Vec::new();
-                let at = book.rows(sequence, (g, ids.len()), &mut pages);
+                let at = book.rows(sequence, (g, ids.len(), false), &mut pages);
                 let span = at.span(&pages);
                 assert_eq!((span.position, span.rows), (sequence.len(), ids.len()));
                 let place = |p: usize| (span.pages[p / PAGE - span.first_page] as usize, p % PAGE);

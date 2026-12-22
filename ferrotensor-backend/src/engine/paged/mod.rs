@@ -13,7 +13,6 @@ mod shaders;
 pub use shaders::PAGE;
 
 use super::{grid, groups64, immediate_params, uniform, Arg, ComputeEngine, Kernel, RopeFreqs};
-use super::{MuseHeads, MuseRows};
 use crate::{DType, UnifiedTensor, WgpuContext};
 use shaders::{rows_source, Variant};
 use std::collections::HashMap;
@@ -37,6 +36,32 @@ pub struct PagedSpan<'a> {
     /// The places in the cache of the sequence's pages from `first_page` to the
     /// one that holds the last row.
     pub pages: &'a [u32],
+    /// Whether every row sees all of these rows, the later ones too and whatever the
+    /// window, as the rows of a block that a draft head fills do. Otherwise a row sees
+    /// those up to its own.
+    pub block: bool,
+}
+
+/// Where [`ComputeEngine::paged_split_heads`] finds the heads in the rows of a joined
+/// projection, and what it does to them.
+#[derive(Clone, Copy)]
+pub struct PagedHeads<'a> {
+    /// Values of a joined row.
+    pub width: usize,
+    /// The first value of the heads in it: the query heads, then the key heads, then
+    /// the value heads. A multiple of 4, as `width` is.
+    pub first: usize,
+    /// Query heads, or 0 for rows that only leave keys and values.
+    pub q_heads: usize,
+    /// Key heads, and value heads.
+    pub kv_heads: usize,
+    /// The RoPE base frequency, or `None` for a layer without positions.
+    pub theta: Option<f32>,
+    /// `[2, head_dim]`: the weights of the RMSNorm of the query heads, then of that of
+    /// the key heads.
+    pub norms: &'a UnifiedTensor,
+    /// The epsilon of both norms.
+    pub eps: f32,
 }
 
 /// Rows of the step that run in one dispatch.
@@ -88,13 +113,17 @@ fn table(spans: &[PagedSpan<'_>], window: usize, slots: usize) -> Result<Table, 
     };
     for (s, span) in spans.iter().enumerate() {
         let seen = |r: usize| {
-            let end = span.position + r + 1;
+            let next = span.position + r + 1;
             let begin = if window == 0 {
                 0
             } else {
-                end.saturating_sub(window)
+                next.saturating_sub(window)
             };
-            (begin, end)
+            if span.block {
+                (begin.min(span.position), span.position + span.rows)
+            } else {
+                (begin, next)
+            }
         };
         let page_of = |p: usize| span.pages.get(p.wrapping_sub(span.first_page)).copied();
         // The first row of the span that the current pass has.
@@ -142,10 +171,11 @@ fn table(spans: &[PagedSpan<'_>], window: usize, slots: usize) -> Result<Table, 
             if pages > MAX_GROUPS {
                 return Err(format!("a row sees {pages} pages, more than a grid has"));
             }
-            let page = page_of((end - 1) / PAGE)
-                .ok_or_else(|| format!("sequence {s} has no page for its position {}", end - 1))?;
-            let place = page as usize * PAGE + (end - 1) % PAGE;
-            out.places.extend([to_u32(end - 1)?, to_u32(place)?]);
+            let own = span.position + r;
+            let page = page_of(own / PAGE)
+                .ok_or_else(|| format!("sequence {s} has no page for its position {own}"))?;
+            let place = page as usize * PAGE + own % PAGE;
+            out.places.extend([to_u32(own)?, to_u32(place)?]);
             out.rows
                 .push([to_u32(begin)?, to_u32(end)?, pass.slots, to_u32(pages)?]);
             pass.slots += to_u32(pages)?;
@@ -281,7 +311,7 @@ struct AttentionKernels {
 struct RowKernels {
     store: Kernel,
     rope: Kernel,
-    muse: Kernel,
+    heads: Kernel,
 }
 
 type Built<T> = Option<Arc<T>>;
@@ -329,7 +359,7 @@ impl ComputeEngine {
 
     fn paged_row_kernels(&self, ctx: &WgpuContext, half: bool) -> Result<&RowKernels, String> {
         let built = self.paged.rows[usize::from(half)].get_or_init(|| {
-            let mut src = rows_source(half, true);
+            let mut src = rows_source(half);
             if self.immediates {
                 src = immediate_params(&src);
             }
@@ -338,7 +368,7 @@ impl ComputeEngine {
                     ctx.catch_errors(|| RowKernels {
                         store: Kernel::new(ctx, &module, "paged_store"),
                         rope: Kernel::new(ctx, &module, "paged_rope"),
-                        muse: Kernel::new(ctx, &module, "paged_muse_split"),
+                        heads: Kernel::new(ctx, &module, "paged_split_heads"),
                     })
                 })
                 .map_err(|e| log::warn!("this device cannot write a cache in pages: {e}"))
@@ -560,59 +590,81 @@ impl ComputeEngine {
         Ok(())
     }
 
-    /// [`muse_qkv_split`](Self::muse_qkv_split) for the rows of a step: each query
-    /// and key head is normalised and rotated by the row's position, the queries go
-    /// to `q`, and the keys and values to the row's place in the cache tensors
-    /// `(k, v)`. The position and the cache row of `heads` are not read, nor is its
-    /// number of rows.
+    /// Splits the `joined` rows of a projection (`[rows, heads.width]`) into heads:
+    /// each query and key head goes through its RMSNorm and is rotated by the row's
+    /// position, the queries go to `q` (`[rows, q_heads * head_dim]`, `None` without
+    /// query heads), and the keys and values to the row's place in the cache tensors
+    /// `(k, v)`.
     ///
     /// # Errors
     /// As [`paged_attention`](Self::paged_attention), and for heads whose size is not
     /// a multiple of 8.
-    pub fn muse_qkv_split_paged(
+    pub fn paged_split_heads(
         &self,
         ctx: &WgpuContext,
         rows: &PagedRows,
         joined: &UnifiedTensor,
-        (layout, heads): (&MuseRows, &MuseHeads),
-        q: &UnifiedTensor,
+        heads: &PagedHeads<'_>,
+        q: Option<&UnifiedTensor>,
         (k, v): (&UnifiedTensor, &UnifiedTensor),
     ) -> Result<(), String> {
-        let head_dim = layout.head_dim;
-        if head_dim != rows.head_dim || !head_dim.is_multiple_of(8) {
-            return Err(format!("{layout:?} is not a layer these rows are for"));
+        let head_dim = rows.head_dim;
+        let end = heads.first + (heads.q_heads + 2 * heads.kv_heads) * head_dim;
+        let sized = heads.first.is_multiple_of(4) && heads.width.is_multiple_of(4);
+        if !head_dim.is_multiple_of(8) || !sized || end > heads.width || heads.kv_heads == 0 {
+            return Err(format!(
+                "heads of {head_dim} values from {} on do not fit rows of {}",
+                heads.first, heads.width
+            ));
         }
-        rows.holds("the joined rows", joined, layout.width())?;
-        rows.holds("the queries", q, layout.q_width())?;
-        let half = rows.check(k, v, layout.kv_heads)?;
+        rows.holds("the joined rows", joined, heads.width)?;
+        let norms: usize = heads.norms.shape.iter().product();
+        if heads.norms.dtype != DType::FP32 || norms != 2 * head_dim {
+            return Err(format!(
+                "the norms' weights must be {} f32 values",
+                2 * head_dim
+            ));
+        }
+        match q {
+            Some(q) => rows.holds("the queries", q, heads.q_heads * head_dim)?,
+            None if heads.q_heads == 0 => {}
+            None => return Err("the queries have nowhere to go".into()),
+        }
+        let half = rows.check(k, v, heads.kv_heads)?;
         let kernels = self.paged_row_kernels(ctx, half)?;
         let params = uniform(
             ctx,
             bytemuck::cast_slice(&[
                 to_u32(head_dim / 8)?,
-                to_u32(layout.q_heads)?,
-                to_u32(layout.kv_heads)?,
+                to_u32(heads.q_heads)?,
+                to_u32(heads.kv_heads)?,
                 to_u32(rows.rows)?,
-                to_u32(layout.width() / 4)?,
+                to_u32(heads.width / 4)?,
                 heads.theta.unwrap_or(1.0).to_bits(),
                 u32::from(heads.theta.is_some()),
                 heads.eps.to_bits(),
-                heads.q_scale.to_bits(),
-                heads.k_scale.to_bits(),
+                to_u32(heads.first / 4)?,
+                0,
                 0,
                 0,
             ]),
         );
-        let entries: [(u32, &dyn Arg); 6] = [
+        let none = super::dummy_storage_of(ctx, 16);
+        let queries: &dyn Arg = match q {
+            Some(q) => q.buffer(),
+            None => &none,
+        };
+        let entries: [(u32, &dyn Arg); 7] = [
             (0, k.buffer()),
             (1, v.buffer()),
             (2, rows.places.buffer()),
             (3, joined.buffer()),
-            (4, q.buffer()),
-            (5, &params),
+            (4, queries),
+            (5, heads.norms.buffer()),
+            (6, &params),
         ];
-        let vectors = to_u32(rows.rows * (layout.q_heads + layout.kv_heads))?;
-        self.run(ctx, &kernels.muse, &entries, grid(vectors));
+        let vectors = to_u32(rows.rows * (heads.q_heads + heads.kv_heads))?;
+        self.run(ctx, &kernels.heads, &entries, grid(vectors));
         Ok(())
     }
 }
@@ -628,6 +680,7 @@ mod tests {
             rows,
             first_page,
             pages,
+            block: false,
         }
     }
 
@@ -699,6 +752,34 @@ mod tests {
             }
             assert_eq!((row as usize, item as usize), (44, got.items.len()));
         }
+    }
+
+    #[test]
+    fn the_rows_of_a_block_see_each_other_whole() {
+        let block = PagedSpan {
+            block: true,
+            ..span(127, 3, 0, &[4, 5])
+        };
+        let got = table(&[block], 10, 1000).expect("a table");
+        let own = [127, 4 * 128 + 127, 128, 5 * 128, 129, 5 * 128 + 1];
+        assert_eq!(got.places, own);
+        assert_eq!(
+            got.rows,
+            [[118, 130, 0, 2], [119, 130, 2, 2], [120, 130, 4, 2]]
+        );
+        let items = [
+            [0, 0, 0, 4],
+            [1, 0, 0, 4],
+            [2, 0, 0, 4],
+            [0, 1, 128, 5],
+            [1, 1, 128, 5],
+            [2, 1, 128, 5],
+        ];
+        assert_eq!(got.items, items);
+        // A window shorter than the block takes none of it away.
+        let got = table(&[block], 2, 1000).expect("a table");
+        let seen: Vec<[u32; 2]> = got.rows.iter().map(|r| [r[0], r[1]]).collect();
+        assert_eq!(seen, [[126, 130], [127, 130], [127, 130]]);
     }
 
     #[test]

@@ -27,7 +27,7 @@ use crate::paged::{LayerShape, LayerStep, PagedModel, Step};
 use crate::{Attention, Embedding, KVCache, KVCacheLayer, Linear, RMSNorm, MLP};
 use ferrotensor_autograd::{no_grad, Tensor};
 use ferrotensor_backend::{
-    AttentionOptions, ComputeEngine, MuseHeads, MuseRows, UnifiedTensor, WgpuContext,
+    AttentionOptions, ComputeEngine, MuseHeads, MuseRows, PagedHeads, UnifiedTensor, WgpuContext,
 };
 use std::sync::Arc;
 
@@ -139,6 +139,9 @@ pub struct MuseJoined {
     pub gate_up: Option<Linear>,
     /// The factor on the normalised query heads (`qk_scale_factor`).
     pub q_scale: f32,
+    /// The weights of the norms of the query and key heads, `[2, head_dim]`: that
+    /// factor and ones.
+    pub norms: UnifiedTensor,
     /// The epsilon of the query and key norms.
     pub eps: f32,
 }
@@ -349,12 +352,13 @@ impl MuseBlock {
             kv_heads: attn.num_kv_heads,
             rows: rows.len(),
         };
-        let heads = MuseHeads {
-            pos: 0,
-            cache_row: 0,
+        let heads = PagedHeads {
+            width: layout.width(),
+            first: 0,
+            q_heads: attn.n_heads,
+            kv_heads: attn.num_kv_heads,
             theta: attn.rope.then_some(attn.rope_theta),
-            q_scale: joined.q_scale,
-            k_scale: 1.0,
+            norms: &joined.norms,
             eps: joined.eps,
         };
         let row = joined.qkvg.forward(engine, normed);
@@ -362,7 +366,7 @@ impl MuseBlock {
         let q = UnifiedTensor::empty(ctx, &shape);
         let (k, v) = (&cache.key, &cache.value);
         engine
-            .muse_qkv_split_paged(ctx, rows, &row.data, (&layout, &heads), &q, (k, v))
+            .paged_split_heads(ctx, rows, &row.data, &heads, Some(&q), (k, v))
             .unwrap_or_else(|e| panic!("the split of the joined projections: {e}"));
         let attended = UnifiedTensor::empty(ctx, &shape);
         engine
@@ -563,14 +567,11 @@ impl MuseModel {
 
     /// The projection of normed hidden states to the vocabulary, and its factor.
     fn head(&self, engine: &ComputeEngine, x: &Tensor) -> Tensor {
-        let logits = match &self.lm_head[..] {
-            [whole] => whole.forward(engine, x),
-            parts => {
-                let parts: Vec<Tensor> = parts.iter().map(|p| p.forward(engine, x)).collect();
-                join_columns(engine, x, &parts)
-            }
-        };
-        Tensor::scale(&logits, self.output_multiplier, engine)
+        Tensor::scale(
+            &self.unscaled_logits(engine, x),
+            self.output_multiplier,
+            engine,
+        )
     }
 
     /// Applies the softcap in place to logits read back from
@@ -601,6 +602,50 @@ impl MuseModel {
     }
 }
 
+impl MuseModel {
+    /// The layers on the rows of a step over a cache in pages: the output of the final
+    /// norm, and the outputs of the layers `keep`, as
+    /// [`hidden_states`](Self::hidden_states) gives them.
+    pub(crate) fn step_states(
+        &self,
+        engine: &ComputeEngine,
+        ids: &[u32],
+        step: Step<'_>,
+        keep: &[usize],
+    ) -> (Tensor, Vec<Tensor>) {
+        let past = |i: usize| Past::Pages(step.layer(i));
+        self.run_layers_with(self.device(), engine, ids, past, keep)
+    }
+
+    /// The logits of the rows `outputs` of the `rows` rows `normed`, outputs of the
+    /// final norm: a prompt is spared the vocabulary-sized product of its other rows.
+    pub(crate) fn step_logits(
+        &self,
+        engine: &ComputeEngine,
+        normed: Tensor,
+        (rows, outputs): (usize, &[u32]),
+    ) -> Tensor {
+        if outputs.len() == rows {
+            return self.head(engine, &normed);
+        }
+        match Tensor::gather_rows(&normed, outputs, engine) {
+            Some(picked) => self.head(engine, &picked),
+            None => normed,
+        }
+    }
+
+    /// The projection of normed rows to the vocabulary without the output multiplier.
+    pub(crate) fn unscaled_logits(&self, engine: &ComputeEngine, x: &Tensor) -> Tensor {
+        match &self.lm_head[..] {
+            [whole] => whole.forward(engine, x),
+            parts => {
+                let parts: Vec<Tensor> = parts.iter().map(|p| p.forward(engine, x)).collect();
+                join_columns(engine, x, &parts)
+            }
+        }
+    }
+}
+
 impl PagedModel for MuseModel {
     fn device(&self) -> &Arc<WgpuContext> {
         &self.norm.weight.ctx
@@ -617,16 +662,8 @@ impl PagedModel for MuseModel {
         step: Step<'_>,
         outputs: &[u32],
     ) -> Tensor {
-        let ctx = self.device();
-        let past = |i: usize| Past::Pages(step.layer(i));
-        let normed = self.run_layers_with(ctx, engine, ids, past, &[]).0;
-        // A prompt is spared the vocabulary-sized product of its other rows.
-        let rows = if outputs.len() == ids.len() {
-            Some(normed.clone())
-        } else {
-            Tensor::gather_rows(&normed, outputs, engine)
-        };
-        rows.map_or(normed, |rows| self.head(engine, &rows))
+        let normed = self.step_states(engine, ids, step, &[]).0;
+        self.step_logits(engine, normed, (ids.len(), outputs))
     }
 
     fn logit_cap(&self) -> Option<f32> {

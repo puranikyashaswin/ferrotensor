@@ -9,8 +9,10 @@ use crate::{
 };
 use ferrotensor_backend::{ComputeEngine, KernelTiming, WgpuContext};
 use ferrotensor_graph::model_builder::Lfm2ModelBuilder;
+use ferrotensor_graph::muse_draft::DraftedMuse;
 use ferrotensor_graph::paged::PagedModel;
 use ferrotensor_loader::chat_template::ChatTemplate;
+use ferrotensor_loader::draft_config::load_draft_config;
 use ferrotensor_loader::muse_config::load_muse_config;
 use ferrotensor_loader::{Lfm2Config, Tokenizer, WeightsContext};
 use serde::Deserialize;
@@ -142,6 +144,11 @@ type Loaded = (
 /// A model of the Llama, Mistral, Qwen2, Qwen3 or GPT-2 family, with an adapter if one
 /// is given.
 async fn load_llama(args: &ServeArgs) -> Result<Loaded> {
+    if args.draft.is_some() {
+        return Err(unmet(
+            "--draft is supported for Muse Glimmer only: no other model has a draft head here",
+        ));
+    }
     let base = load_base(&args.model, KernelTiming::Off).await?;
     let meta = args.lora.as_deref().map(adapter_metadata).transpose()?;
     let model = build_model(&base, meta.as_ref(), false)?;
@@ -184,5 +191,20 @@ async fn load_muse(args: &ServeArgs, dir: &Path) -> Result<Loaded> {
     );
     let model = Lfm2ModelBuilder::new(ctx.clone(), engine.clone(), &weights, config.clone())
         .build_muse(&muse)?;
+    let Some(draft) = &args.draft else {
+        return Ok((Box::new(model), ctx, engine, tokenizer, config));
+    };
+    let dir = model_id::resolve_model(draft)?;
+    let (head, options) = load_draft_config(&dir.join("config.json"))?;
+    let mut weights = WeightsContext::new();
+    weights.load_model_dir(&dir)?;
+    let head = Lfm2ModelBuilder::new(ctx.clone(), engine.clone(), &weights, head)
+        .build_muse_draft(&options)?;
+    let model = DraftedMuse::new(model, head).map_err(unmet)?;
+    eprintln!(
+        "draft:  {} (up to {} tokens a round)",
+        dir.display(),
+        options.block_size
+    );
     Ok((Box::new(model), ctx, engine, tokenizer, config))
 }

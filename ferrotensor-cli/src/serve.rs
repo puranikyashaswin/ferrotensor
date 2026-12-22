@@ -13,7 +13,7 @@ use crate::qwen4_run;
 use crate::{new_tokens_within, unmet, KvCacheArgs, ModelArgs, Result, Unmet};
 use clap::Args;
 use ferrotensor_backend::DType;
-use ferrotensor_graph::paged::{CacheLimits, Conversations};
+use ferrotensor_graph::paged::{CacheLimits, Conversations, Drafter};
 use ferrotensor_graph::KvCacheDtype;
 use format::{ChatFormat, Schemas};
 use many::{Asked, Desk, Floor, Shares};
@@ -51,6 +51,7 @@ const ACCEPT_BACKOFF: Duration = Duration::from_millis(50);
 /// The most stop strings one request may carry, as in the OpenAI API.
 const MAX_STOPS: usize = 4;
 
+mod drafting;
 mod format;
 mod load;
 mod many;
@@ -66,6 +67,11 @@ pub struct ServeArgs {
     /// LoRA adapter to apply: a Ferrotensor file or a PEFT adapter directory.
     #[arg(long, value_name = "FILE")]
     lora: Option<PathBuf>,
+    /// A draft head for the model: a folder with its config.json and its weights, as
+    /// DFlash-2 for Muse Glimmer. It proposes the next tokens of a reply and the model
+    /// checks them together, which gives the same reply in less time.
+    #[arg(long, value_name = "DIR")]
+    draft: Option<PathBuf>,
     /// Address to listen on. The server has no authentication: any other
     /// address than the loopback default lets everyone who can reach it use
     /// the model.
@@ -266,7 +272,9 @@ pub async fn run(args: ServeArgs) -> Result<()> {
     };
     let wanted = limits.context;
     let cache = Conversations::new(served.model.as_ref(), &served.engine, limits).map_err(unmet)?;
-    let context = cache.limits().context;
+    // A block of a draft head needs room past the last token.
+    let block = served.model.drafter().map_or(0, Drafter::block);
+    let context = cache.limits().context.saturating_sub(block);
     eprintln!(
         "cache:  up to {} GB, conversations of up to {context} tokens{}",
         args.cache_gb,
@@ -309,6 +317,7 @@ pub async fn run(args: ServeArgs) -> Result<()> {
         keep: !args.no_keep,
         vocab: served.config.vocab_size,
         overflows: 0,
+        drafting: None,
     };
     floor.warm_up()?;
     let _acceptor = start_listener(listener, name, defaults, Counter::Many(desk))?;
@@ -425,6 +434,9 @@ struct Usage {
     completion: usize,
     /// The part of the prompt that the cache had.
     cached: usize,
+    /// The proposals of a draft head that became tokens of the reply, and those that did
+    /// not.
+    proposals: (usize, usize),
 }
 
 fn usage_json(usage: Usage) -> Value {
@@ -433,6 +445,10 @@ fn usage_json(usage: Usage) -> Value {
         "completion_tokens": usage.completion,
         "total_tokens": usage.prompt.saturating_add(usage.completion),
         "prompt_tokens_details": {"cached_tokens": usage.cached},
+        "completion_tokens_details": {
+            "accepted_prediction_tokens": usage.proposals.0,
+            "rejected_prediction_tokens": usage.proposals.1,
+        },
     })
 }
 
@@ -1250,6 +1266,8 @@ struct ReplyTransport<'a> {
     said: Said,
     /// The tokens of the prompt that the cache had, for the usage field.
     cached_tokens: usize,
+    /// The accepted and the rejected proposals of a draft head, for the usage field.
+    proposals: (usize, usize),
     write_error: Option<io::Error>,
 }
 
@@ -1273,6 +1291,7 @@ impl<'a> ReplyTransport<'a> {
             filter: StopFilter::new(&request.stop),
             said: Said::default(),
             cached_tokens: 0,
+            proposals: (0, 0),
             write_error: None,
         })
     }
@@ -1401,6 +1420,7 @@ impl<'a> ReplyTransport<'a> {
             prompt: prompt_tokens,
             completion: completion_tokens,
             cached: self.cached_tokens,
+            proposals: self.proposals,
         };
         let reason = if self.said.calls.is_empty() {
             finish_reason(self.filter.stopped, timed_out, completion_tokens, max_new)
@@ -1838,6 +1858,7 @@ mod tests {
             prompt,
             completion,
             cached: 5,
+            proposals: (2, 1),
         }
     }
 
@@ -1861,6 +1882,9 @@ mod tests {
         assert_eq!(body["usage"]["completion_tokens"], 2);
         assert_eq!(body["usage"]["total_tokens"], 9);
         assert_eq!(body["usage"]["prompt_tokens_details"]["cached_tokens"], 5);
+        let details = &body["usage"]["completion_tokens_details"];
+        assert_eq!(details["accepted_prediction_tokens"], 2);
+        assert_eq!(details["rejected_prediction_tokens"], 1);
         assert!(body["choices"][0]["message"]
             .get("reasoning_content")
             .is_none());

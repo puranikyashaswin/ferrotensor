@@ -87,6 +87,7 @@ fn paged(ctx: &WgpuContext, engine: &ComputeEngine, reps: usize, quick: bool) {
                     rows,
                     first_page: 0,
                     pages,
+                    block: false,
                 })
                 .collect();
             for (most, pass_mb) in [(8, 64), (16, 16), (16, 64), (16, 256)] {

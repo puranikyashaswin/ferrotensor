@@ -42,6 +42,7 @@ use crate::fused::placeholder;
 use crate::lfm::{Lfm2Block, Lfm2Conv, Lfm2LayerOp, Lfm2Model};
 use crate::muse::{MuseBlock, MuseEmbedding, MuseJoined, MuseModel, INT4_GROUP};
 use crate::muse_draft::{DraftBlock, DraftConv, DraftSelector, MuseDraft};
+use crate::paged::LayerShape;
 use crate::{Attention, Embedding, FusedSlot, Linear, LoRAAdapter, RMSNorm, MLP};
 use ferrotensor_autograd::Tensor;
 use ferrotensor_backend::q4::Q4Group;
@@ -1380,6 +1381,11 @@ impl<'a> Lfm2ModelBuilder<'a> {
                     qkvg,
                     gate_up,
                     q_scale: muse.qk_scale_factor,
+                    norms: UnifiedTensor::new(
+                        &self.ctx,
+                        &[vec![muse.qk_scale_factor; head_dim], vec![1.0; head_dim]].concat(),
+                        &[2, head_dim],
+                    ),
                     eps: muse.rms_norm_eps,
                 }),
             });
@@ -1458,11 +1464,22 @@ impl<'a> Lfm2ModelBuilder<'a> {
                 )?,
             })
         };
-        let table = |name: &str| -> Result<UnifiedTensor> {
+        let table = |name: &str| -> Result<Vec<half::bf16>> {
             let name = format!("candidate_selector.{name}");
             let (values, shape) = self.read(&name)?;
             sized(&name, &shape, &[c.vocab_size, draft.selector_rank])?;
-            Ok(UnifiedTensor::from_f32_as_f16(&self.ctx, &values, &shape))
+            Ok(values.into_iter().map(half::bf16::from_f32).collect())
+        };
+        // The weights of the norms of a layer's query and key heads, one after the other.
+        let head_norms = |at: &str| -> Result<UnifiedTensor> {
+            let mut both = Vec::with_capacity(2 * head_dim);
+            for name in ["q_norm", "k_norm"] {
+                let name = format!("{at}.self_attn.{name}.weight");
+                let (values, shape) = self.read(&name)?;
+                sized(&name, &shape, &[head_dim])?;
+                both.extend(values);
+            }
+            Ok(UnifiedTensor::new(&self.ctx, &both, &[2, head_dim]))
         };
         let of = |l: usize, names: &[&str]| -> Vec<String> {
             names.iter().map(|n| format!("layers.{l}.{n}")).collect()
@@ -1480,8 +1497,7 @@ impl<'a> Lfm2ModelBuilder<'a> {
                     ),
                     [hidden, q + 2 * kv],
                 )?,
-                q_norm: norm(format!("{at}.self_attn.q_norm.weight"), head_dim)?,
-                k_norm: norm(format!("{at}.self_attn.k_norm.weight"), head_dim)?,
+                head_norms: head_norms(&at)?,
                 o_proj: int4(&of(l, &["self_attn.o_proj"]), [q, hidden])?,
                 post_norm: norm(format!("{at}.post_attention_layernorm.weight"), hidden)?,
                 mlp_conv: conv(format!("{at}.mlp_conv"))?,
@@ -1503,6 +1519,13 @@ impl<'a> Lfm2ModelBuilder<'a> {
             .collect();
         let head = MuseDraft {
             config: draft.clone(),
+            attention: LayerShape {
+                heads: q / head_dim,
+                kv_heads: kv / head_dim,
+                head_dim,
+                window: u32::try_from(draft.sliding_window).ok(),
+            },
+            eps: c.norm_eps,
             fc: int4(
                 &["fc".to_string()],
                 [draft.target_layer_ids.len() * hidden, hidden],

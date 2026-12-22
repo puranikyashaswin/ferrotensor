@@ -5,7 +5,8 @@
 //! sequence with whatever part of its prompt is in the cache already,
 //! [`run`](Conversations::run) puts tokens of any number of sequences through the
 //! model in one step, [`advance`](Conversations::advance) takes them into the
-//! sequences, and [`keep`](Conversations::keep) leaves the state of a
+//! sequences, [`draft`](Conversations::draft) lets a draft head propose the next
+//! tokens of each, and [`keep`](Conversations::keep) leaves the state of a
 //! sequence for the prompts to come. It works for every model that is a
 //! [`PagedModel`].
 
@@ -65,14 +66,56 @@ pub trait PagedModel {
     fn logit_cap(&self) -> Option<f32> {
         None
     }
+
+    /// The draft head of the model, when it has one.
+    fn drafter(&self) -> Option<&dyn Drafter> {
+        None
+    }
+}
+
+/// A head that proposes the next tokens of a sequence in one pass over a block: the
+/// last token and a place for each token to propose. The model then checks them all
+/// in one step.
+pub trait Drafter {
+    /// The rows of a block.
+    fn block(&self) -> usize;
+
+    /// The layers of the head among those of
+    /// [`layer_shapes`](PagedModel::layer_shapes).
+    fn layers(&self) -> std::ops::Range<usize>;
+
+    /// The pass over a block for each of the tokens `last`, whose sequences hold every
+    /// token before them: what [`choose`](Self::choose) needs, to be read back.
+    ///
+    /// # Errors
+    /// What the device refuses.
+    fn draft_step(
+        &self,
+        engine: &ComputeEngine,
+        last: &[u32],
+        step: Step<'_>,
+    ) -> Result<Vec<UnifiedTensor>, String>;
+
+    /// The proposals of each block, at most `block() - 1`, from the values read back.
+    fn choose(&self, last: &[u32], read: &[Vec<f32>]) -> Vec<Vec<Proposal>>;
+}
+
+/// A token that a draft head proposes.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Proposal {
+    /// The token.
+    pub id: u32,
+    /// How sure the head is of it, from 0 to 1: its share among the candidates that the
+    /// head chose from, given that the tokens before it are right.
+    pub sure: f32,
 }
 
 /// The rows of a step and the cache they run against.
 #[derive(Clone, Copy)]
 pub struct Step<'a> {
     cache: &'a PagedCache,
-    /// The rows as the layers of each group see them.
-    groups: &'a [PagedRows],
+    /// The rows as the layers of each group see them, for the groups that run.
+    groups: &'a [Option<PagedRows>],
     /// The position of every row in its sequence.
     pub positions: &'a [u32],
 }
@@ -88,10 +131,17 @@ pub struct LayerStep<'a> {
 
 impl<'a> Step<'a> {
     /// What layer `layer` sees of the step.
+    #[expect(
+        clippy::panic,
+        reason = "a step has the groups of every layer that its pass runs"
+    )]
     #[must_use]
     pub fn layer(&self, layer: usize) -> LayerStep<'a> {
+        let Some(rows) = &self.groups[self.cache.group_of[layer]] else {
+            panic!("the step has no rows for layer {layer}");
+        };
         LayerStep {
-            rows: &self.groups[self.cache.group_of[layer]],
+            rows,
             cache: &self.cache.layers[layer],
         }
     }
@@ -194,8 +244,19 @@ pub struct Part<'a> {
     pub sequence: &'a mut Sequence,
     /// Its tokens, which follow those in the cache.
     pub ids: &'a [u32],
-    /// Whether the logits of the last of them are wanted.
-    pub logits: bool,
+    /// The tokens whose logits are wanted.
+    pub logits: Wanted,
+}
+
+/// The tokens of a [`Part`] whose logits are wanted.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Wanted {
+    /// None of them, in the middle of a prompt.
+    None,
+    /// The last one.
+    Last,
+    /// All, to check tokens that a draft head proposed.
+    All,
 }
 
 /// Limits of [`Conversations`].
@@ -362,8 +423,32 @@ impl Conversations {
         Ok(begin)
     }
 
+    /// The rows of the next tokens of `parts`, as many of each as its number says, for the
+    /// groups of layers that `runs` names.
+    fn rows(
+        &self,
+        parts: &[(&Sequence, usize)],
+        block: bool,
+        runs: impl Fn(usize) -> bool,
+    ) -> Result<Vec<Option<PagedRows>>, String> {
+        let one = |(g, shape): (usize, &LayerShape)| {
+            if !runs(g) {
+                return Ok(None);
+            }
+            let mut pages = Vec::new();
+            let spans: Vec<SpanAt> = parts
+                .iter()
+                .map(|&(sequence, rows)| self.book.rows(sequence, (g, rows, block), &mut pages))
+                .collect();
+            let spans: Vec<_> = spans.iter().map(|s| s.span(&pages)).collect();
+            let heads = (shape.heads, shape.head_dim);
+            PagedRows::new(&self.cache.ctx, &spans, shape.window, heads).map(Some)
+        };
+        self.cache.groups.iter().enumerate().map(one).collect()
+    }
+
     /// Puts the tokens of `parts` through `model` in one step, and returns the logits
-    /// of the parts that ask for them, a row each, in order; `None` when none does. The
+    /// that the parts ask for, a row each, in order; `None` when none does. The
     /// sequences go on with [`advance`](Self::advance); without it the same step can run
     /// again, over the same places.
     ///
@@ -378,29 +463,20 @@ impl Conversations {
         for part in parts.iter_mut() {
             self.book.extend(part.sequence, part.ids.len());
         }
-        let mut groups = Vec::with_capacity(self.cache.groups.len());
-        for (g, shape) in self.cache.groups.iter().enumerate() {
-            let mut pages = Vec::new();
-            let spans: Vec<SpanAt> = parts
-                .iter()
-                .map(|p| self.book.rows(p.sequence, (g, p.ids.len()), &mut pages))
-                .collect();
-            let spans: Vec<_> = spans.iter().map(|s| s.span(&pages)).collect();
-            let heads = (shape.heads, shape.head_dim);
-            groups.push(PagedRows::new(
-                &self.cache.ctx,
-                &spans,
-                shape.window,
-                heads,
-            )?);
-        }
+        let rows: Vec<(&Sequence, usize)> =
+            parts.iter().map(|p| (&*p.sequence, p.ids.len())).collect();
+        let groups = self.rows(&rows, false, |_| true)?;
         let (mut ids, mut positions, mut outputs) = (Vec::new(), Vec::new(), Vec::new());
         for part in parts.iter() {
             let first = part.sequence.len();
+            let row = ids.len() as u32;
             ids.extend_from_slice(part.ids);
             positions.extend((first..first + part.ids.len()).map(|p| p as u32));
-            if part.logits {
-                outputs.push(ids.len() as u32 - 1);
+            let end = ids.len() as u32;
+            match part.logits {
+                Wanted::None => {}
+                Wanted::Last => outputs.push(end - 1),
+                Wanted::All => outputs.extend(row..end),
             }
         }
         let step = Step {
@@ -412,12 +488,44 @@ impl Conversations {
         Ok((!outputs.is_empty()).then_some(logits))
     }
 
-    /// Takes the tokens of `parts`, which [`run`](Self::run) has run, into their
-    /// sequences.
-    pub fn advance(&mut self, parts: &mut [Part<'_>]) {
-        for part in parts {
-            self.book.advance(part.sequence, part.ids);
+    /// The pass of a draft head after the token of each of `blocks`, whose sequences hold
+    /// every token before it: the tensors that [`Drafter::choose`] makes the proposals
+    /// from once they are read back. Nothing joins the sequences: a step with the token
+    /// and its proposals does that.
+    ///
+    /// # Errors
+    /// What the device refuses.
+    pub fn draft(
+        &mut self,
+        drafter: &dyn Drafter,
+        engine: &ComputeEngine,
+        blocks: &mut [(&mut Sequence, u32)],
+    ) -> Result<Vec<UnifiedTensor>, String> {
+        let rows = drafter.block();
+        for (sequence, _) in blocks.iter_mut() {
+            self.book.extend(sequence, rows);
         }
+        let parts: Vec<(&Sequence, usize)> = blocks.iter().map(|(s, _)| (&**s, rows)).collect();
+        let layers = drafter.layers();
+        let runs = |g| self.cache.group_of[layers.clone()].contains(&g);
+        let groups = self.rows(&parts, true, runs)?;
+        let positions: Vec<u32> = parts
+            .iter()
+            .flat_map(|(s, _)| (s.len()..s.len() + rows).map(|p| p as u32))
+            .collect();
+        let step = Step {
+            cache: &self.cache,
+            groups: &groups,
+            positions: &positions,
+        };
+        let last: Vec<u32> = blocks.iter().map(|(_, id)| *id).collect();
+        no_grad(|| drafter.draft_step(engine, &last, step))
+    }
+
+    /// Takes `ids`, the first tokens of a part that [`run`](Self::run) has run, into their
+    /// sequence. What the step wrote for the others is written over by the next.
+    pub fn advance(&mut self, sequence: &mut Sequence, ids: &[u32]) {
+        self.book.advance(sequence, ids);
     }
 
     /// Takes `ids` into `sequence` without running them, so that a benchmark has a long

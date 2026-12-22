@@ -262,9 +262,9 @@ fn round_f16() -> &'static str {
     &text[start..end]
 }
 
-/// The WGSL of `paged_store` and `paged_rope`, and of `paged_muse_split` with
-/// `muse`, for a cache of f16 pairs or of f32.
-pub(super) fn rows_source(half: bool, muse: bool) -> String {
+/// The WGSL of `paged_store`, `paged_rope` and `paged_split_heads`, for a cache of
+/// f16 pairs or of f32.
+pub(super) fn rows_source(half: bool) -> String {
     let stores = if half {
         round_f16().to_string()
             + "\
@@ -286,11 +286,7 @@ fn pr_store_v(i: u32, v: vec4<f32>) { pr_v[i] = v; }"
             .to_string()
     };
     let rows = include_str!("../../shaders/paged_rows.wgsl").replace("%PR_KV%", &stores);
-    if muse {
-        rows + "\n" + include_str!("../../shaders/paged_muse.wgsl")
-    } else {
-        rows
-    }
+    rows + "\n" + include_str!("../../shaders/paged_heads.wgsl")
 }
 
 #[cfg(test)]
@@ -319,9 +315,7 @@ mod tests {
     fn every_shader_validates_with_uniforms_and_with_immediates() {
         assert!(round_f16().starts_with("fn kv_f16_bits_rne") && round_f16().ends_with("}\n"));
         for half in [false, true] {
-            for muse in [false, true] {
-                validate("the rows", &rows_source(half, muse));
-            }
+            validate("the rows", &rows_source(half));
             // Query heads on a KV head and values of a head: Muse Glimmer 1.5, Llama
             // 3 and Qwen3, SmolLM2, multi-query attention, and small test models.
             for shape in [

@@ -17,7 +17,7 @@ use ferrotensor_backend::{
     wgpu, ComputeEngine, KernelTiming, TopAsk, TopRow, UnifiedTensor, WgpuContext,
 };
 use ferrotensor_graph::model_builder::Lfm2ModelBuilder;
-use ferrotensor_graph::paged::{CacheLimits, Conversations, PagedModel, Part, Sequence};
+use ferrotensor_graph::paged::{CacheLimits, Conversations, PagedModel, Part, Sequence, Wanted};
 use ferrotensor_loader::muse_config::load_muse_config;
 use ferrotensor_loader::{ModelLoader, WeightsContext};
 use std::path::Path;
@@ -103,12 +103,17 @@ impl Bench<'_> {
                 } else {
                     prompt
                 },
-                logits: i < writers,
+                logits: if i < writers {
+                    Wanted::Last
+                } else {
+                    Wanted::None
+                },
             })
             .collect();
         let logits = self.cache.run(self.model, self.engine, &mut parts)?;
-        self.cache.advance(&mut parts);
-        drop(parts);
+        for part in parts {
+            self.cache.advance(part.sequence, part.ids);
+        }
         let logits = logits.ok_or("no logits")?;
         let ask = TopAsk {
             values: 64,
