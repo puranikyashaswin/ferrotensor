@@ -2361,10 +2361,13 @@ fn serve_matches_chat_greedy_output_streamed_and_not() {
         completion["choices"][0]["message"]["content"],
         reply2.as_str()
     );
-    assert_eq!(
-        completion["usage"]["prompt_tokens"],
-        replies[1]["prompt_tokens"]
-    );
+    let prompt_tokens = &replies[1]["prompt_tokens"];
+    assert_eq!(&completion["usage"]["prompt_tokens"], prompt_tokens);
+    // The first turn is still in the cache.
+    let cached = &completion["usage"]["prompt_tokens_details"]["cached_tokens"];
+    let cached = cached.as_u64().expect("cached_tokens");
+    let first_prompt = replies[0]["prompt_tokens"].as_u64().expect("prompt_tokens");
+    assert!(cached >= first_prompt, "{cached} of {prompt_tokens}");
 
     // Streamed: the same second turn.
     let stream = serde_json::json!({"stream": true, "stream_options": {"include_usage": true}});
@@ -2445,6 +2448,69 @@ fn serve_matches_chat_greedy_output_streamed_and_not() {
     );
 }
 
+/// Conversations of several turns that run at the same time get the replies they get
+/// one after the other, and take their earlier turns from the cache in both.
+#[test]
+#[ignore = "needs a GPU"]
+fn serve_answers_many_conversations_at_once_as_it_answers_one() {
+    let model = chatml_model_dir("serve-many");
+    // More conversations than run at once, so some wait for their turn.
+    let flags = [
+        "--max-batch",
+        "3",
+        "--prompt-step",
+        "5",
+        "--max-context",
+        "400",
+    ];
+    let server = Server::start(model.path(), &flags);
+    let addr = server.addr.as_str();
+    // The replies of a conversation, its prompt tokens and those from the cache.
+    let converse = |who: usize| -> (Vec<String>, u64, u64) {
+        let (mut said, mut asked, mut cached) = (Vec::new(), 0, 0);
+        let mut messages = vec![("system".to_owned(), "w1 w2 w3 w4".to_owned())];
+        for turn in 0..3 {
+            let words: Vec<String> = (0..12)
+                .map(|i| format!("w{}", (who * 7 + turn * 5 + i * (who + 1)) % 20))
+                .collect();
+            messages.push(("user".to_owned(), words.join(" ")));
+            let pairs: Vec<(&str, &str)> = messages
+                .iter()
+                .map(|(role, text)| (role.as_str(), text.as_str()))
+                .collect();
+            let body = chat_body(&pairs, serde_json::json!({"max_tokens": 6}));
+            let (status, body) = http_post(addr, "/v1/chat/completions", &body);
+            assert_eq!(status, 200, "{body}");
+            let reply = json_body(&body);
+            let count = |of: &serde_json::Value| of.as_u64().expect("a count");
+            asked += count(&reply["usage"]["prompt_tokens"]);
+            cached += count(&reply["usage"]["prompt_tokens_details"]["cached_tokens"]);
+            let text = &reply["choices"][0]["message"]["content"];
+            let text = text.as_str().expect("a reply").to_owned();
+            messages.push(("assistant".to_owned(), text.clone()));
+            said.push(text);
+        }
+        (said, asked, cached)
+    };
+    let alone: Vec<_> = (0..6).map(converse).collect();
+    let together: Vec<_> = std::thread::scope(|scope| {
+        let threads: Vec<_> = (0..6)
+            .map(|who| scope.spawn(move || converse(who)))
+            .collect();
+        threads
+            .into_iter()
+            .map(|t| t.join().expect("a conversation"))
+            .collect()
+    });
+    for (who, (one, many)) in alone.iter().zip(&together).enumerate() {
+        assert_eq!(one.0, many.0, "conversation {who}");
+        assert_eq!(one.1, many.1);
+        // The second time every prompt has been seen before, up to its last token.
+        assert_eq!(many.2, many.1 - 3, "conversation {who}: {many:?}");
+        assert!(one.2 * 2 > one.1, "conversation {who}: {one:?}");
+    }
+}
+
 #[test]
 #[ignore = "needs a GPU"]
 fn serve_caps_the_reply_length_whatever_the_request_asks_for() {
@@ -2486,7 +2552,7 @@ fn serve_refuses_a_tokenizer_without_chatml_tokens() {
     let run = ferrotensor(&["serve", "--model", s(model.path()), "--port", "0"]);
     let stderr = text(&run.stderr);
     assert_eq!(run.status.code(), Some(2), "stderr: {stderr}");
-    assert!(stderr.contains("ChatML models only"), "stderr: {stderr}");
+    assert!(stderr.contains("no chat template"), "stderr: {stderr}");
 }
 
 #[test]

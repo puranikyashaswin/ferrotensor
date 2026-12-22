@@ -4,7 +4,8 @@
 //! [`Conversations`] is the whole of it: [`begin`](Conversations::begin) starts a
 //! sequence with whatever part of its prompt is in the cache already,
 //! [`run`](Conversations::run) puts tokens of any number of sequences through the
-//! model in one step, and [`keep`](Conversations::keep) leaves the state of a
+//! model in one step, [`advance`](Conversations::advance) takes them into the
+//! sequences, and [`keep`](Conversations::keep) leaves the state of a
 //! sequence for the prompts to come. It works for every model that is a
 //! [`PagedModel`].
 
@@ -58,9 +59,12 @@ pub trait PagedModel {
         outputs: &[u32],
     ) -> Tensor;
 
-    /// Puts the factor or bound on `logits`, values read back from
-    /// [`forward_step`](Self::forward_step), that does not change their order.
-    fn finish_logits(&self, _logits: &mut [f32]) {}
+    /// The softcap `cap * tanh(x / cap)` that the logits of
+    /// [`forward_step`](Self::forward_step) still have to go through, if any. It does
+    /// not change their order.
+    fn logit_cap(&self) -> Option<f32> {
+        None
+    }
 }
 
 /// The rows of a step and the cache they run against.
@@ -359,7 +363,9 @@ impl Conversations {
     }
 
     /// Puts the tokens of `parts` through `model` in one step, and returns the logits
-    /// of the parts that ask for them, a row each, in order; `None` when none does.
+    /// of the parts that ask for them, a row each, in order; `None` when none does. The
+    /// sequences go on with [`advance`](Self::advance); without it the same step can run
+    /// again, over the same places.
     ///
     /// # Errors
     /// A sentence when a sequence of `parts` was not begun here.
@@ -403,10 +409,15 @@ impl Conversations {
             positions: &positions,
         };
         let logits = no_grad(|| model.forward_step(engine, &ids, step, &outputs));
-        for part in parts.iter_mut() {
+        Ok((!outputs.is_empty()).then_some(logits))
+    }
+
+    /// Takes the tokens of `parts`, which [`run`](Self::run) has run, into their
+    /// sequences.
+    pub fn advance(&mut self, parts: &mut [Part<'_>]) {
+        for part in parts {
             self.book.advance(part.sequence, part.ids);
         }
-        Ok((!outputs.is_empty()).then_some(logits))
     }
 
     /// Keeps the state of `sequence` for the next turn of its conversation.

@@ -112,7 +112,7 @@ impl Pool {
 }
 
 /// A sequence that runs: its tokens in the cache and where they are.
-#[derive(Debug)]
+#[derive(Debug, Default)]
 pub struct Sequence {
     ids: Vec<u32>,
     places: Vec<Places>,

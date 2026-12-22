@@ -107,7 +107,12 @@ fn side_by_side(
                 logits,
             });
         }
-        let logits = cache.run(model, &gpu.engine, &mut parts).unwrap();
+        let mut logits = cache.run(model, &gpu.engine, &mut parts).unwrap();
+        if parts.len() == 3 {
+            // A step can run again until its tokens are taken.
+            logits = cache.run(model, &gpu.engine, &mut parts).unwrap();
+        }
+        cache.advance(&mut parts);
         drop(parts);
         let rows = logits.map_or(Vec::new(), |t| read(gpu, &t));
         assert_eq!(rows.len(), who.len() * vocab);

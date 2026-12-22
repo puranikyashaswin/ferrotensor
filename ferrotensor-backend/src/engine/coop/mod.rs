@@ -610,6 +610,13 @@ impl ComputeEngine {
         })
     }
 
+    /// The one-value counter behind [`coop_f16_overflows`](Self::coop_f16_overflows), a
+    /// `u32` read as f32 bits, for a caller that reads it back together with other
+    /// tensors; `None` without cooperative matrices.
+    pub fn coop_overflow_counter(&self) -> Option<&UnifiedTensor> {
+        self.coop.as_ref().map(|coop| &coop.overflows)
+    }
+
     /// Whether [`matmul_run`](Self::matmul_run) sends an `m x k x n` product
     /// against a `dtype` weight to the cooperative-matrix kernel.
     pub(super) fn coop_routes(&self, dtype: DType, (m, k, n): (u32, u32, u32)) -> bool {

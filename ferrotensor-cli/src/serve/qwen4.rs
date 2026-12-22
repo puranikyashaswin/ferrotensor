@@ -10,10 +10,11 @@
 mod prompt_cache;
 mod template;
 
+use super::load::Released;
 use super::{
-    model_name, send_api_error, start_listener, ApiError, ApiResult, ChatRequest, Defaults,
-    IdGenerator, Job, JobSocket, ReplyIds, ReplyTransport, ServeArgs, Template,
-    CLIENT_CHECK_TOKENS,
+    model_name, send_api_error, start_listener, ApiError, ApiResult, ChatRequest, Counter,
+    Defaults, IdGenerator, Job, JobSocket, ReplyIds, ReplyTransport, ServeArgs, Template,
+    CLIENT_CHECK_TOKENS, QUEUE_DEPTH,
 };
 use crate::qwen4_run::{self, build_run, ChatIds, Qwen4Input, Run, Watcher, CLOSING_TOKENS};
 use crate::{unmet, Result};
@@ -25,6 +26,7 @@ use serde::Deserialize;
 use std::io;
 use std::net::{TcpListener, TcpStream};
 use std::path::Path;
+use std::sync::mpsc::sync_channel;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use template::{Json, Piece, ReplyParser, CALL_CLOSE, CALL_OPEN};
@@ -222,10 +224,16 @@ pub(super) async fn run(args: ServeArgs, input: Qwen4Input, listener: TcpListene
         Qwen4Input::Pack(path) => pack_name(path),
         Qwen4Input::Dir(_) => model_name(&args.model.model),
     };
-    let mut defaults = Defaults::from_args(&args.sampling, args.max_tokens_cap);
-    defaults.template = Template::Qwen4;
+    let defaults = Defaults::from_args(
+        &args.sampling,
+        &Released::default(),
+        args.max_tokens_cap,
+        Template::Qwen4,
+    )?;
     let addr = listener.local_addr()?;
-    let (shared, jobs, acceptor) = start_listener(listener, name, defaults)?;
+    let (queue, jobs) = sync_channel(QUEUE_DEPTH);
+    let counter = Counter::OneByOne(queue);
+    let acceptor = start_listener(listener, name.clone(), defaults, counter)?;
     eprintln!("listening on http://{addr}");
     let mut backend = Backend {
         ctx,
@@ -243,7 +251,7 @@ pub(super) async fn run(args: ServeArgs, input: Qwen4Input, listener: TcpListene
         owes_closing: false,
         cache,
         cache_min: args.prompt_cache_min_tokens,
-        ids: IdGenerator::new(shared.name.clone()),
+        ids: IdGenerator::new(name),
         timeout: Duration::from_secs(args.request_timeout),
     };
     while let Ok(job) = jobs.recv() {
@@ -352,7 +360,7 @@ impl<'a> Output<'a> {
     }
 
     fn fail(self, err: &(dyn std::error::Error + 'static)) -> io::Result<()> {
-        self.transport.fail(err, false, true)
+        self.transport.fail(err, false)
     }
 
     /// Ends the reply: what the parser held back, the finish reason, usage.

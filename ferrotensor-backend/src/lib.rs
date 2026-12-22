@@ -59,7 +59,7 @@ pub use engine::{
     LayerNormError, LinearAttnError, LoraGrad, LoraMirror, LoraProj, MoeBlock, MoeRouting,
     MuseHeads, MuseRows, PagedRows, PagedSpan, PlacedExperts, QkvSplit, Qwen4AttnArgs,
     Qwen4AttnPath, Qwen4AttnShape, Qwen4IndexArgs, Qwen4IndexShape, ResolveSlots, RopeFreqs,
-    RopeTableError, AUTOTUNE_ENV, COOP_MIN_ROWS, FLAT_MAX_ELEMS, LORA_GROUP_MAX,
+    RopeTableError, TopAsk, TopRow, AUTOTUNE_ENV, COOP_MIN_ROWS, FLAT_MAX_ELEMS, LORA_GROUP_MAX,
     LORA_GROUP_MAX_RANK, MASKED_CE_SKIP, PAGE, QWEN4_MAX_HEAD_DIM, SUM_SQUARES_CHUNK,
 };
 #[doc(hidden)]

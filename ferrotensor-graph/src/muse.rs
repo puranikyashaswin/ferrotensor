@@ -629,7 +629,7 @@ impl PagedModel for MuseModel {
         rows.map_or(normed, |rows| self.head(engine, &rows))
     }
 
-    fn finish_logits(&self, logits: &mut [f32]) {
-        self.cap_logits(logits);
+    fn logit_cap(&self) -> Option<f32> {
+        self.logit_cap
     }
 }

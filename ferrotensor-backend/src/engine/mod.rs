@@ -40,6 +40,7 @@ mod qwen4_attention;
 mod qwen4_index;
 mod skinny;
 mod small_m;
+mod top_logits;
 mod training;
 
 pub use attention::{AttentionOptions, RopeFreqs, RopeTableError};
@@ -67,6 +68,7 @@ pub use qwen4_attention::{
 pub use qwen4_index::{qwen4_index_rope, Qwen4IndexArgs, Qwen4IndexShape};
 pub use skinny::SkinnyTile;
 pub use small_m::{SmallMLaunch, SmallMTile};
+pub use top_logits::{TopAsk, TopRow};
 pub use training::{AdamParams, FlatLayout, FLAT_MAX_ELEMS, MASKED_CE_SKIP, SUM_SQUARES_CHUNK};
 
 /// The full WGSL source compiled into the engine's shader module.
@@ -522,7 +524,11 @@ pub struct ComputeEngine {
     /// The kernels between the products of a Muse Glimmer layer, compiled the
     /// first time one is needed; `None` inside when the device refused them.
     muse_layer: std::sync::OnceLock<Option<muse_layer::MuseLayerKernels>>,
+    /// The kernels of a key-value cache in pages.
     paged: paged::PagedKernels,
+    /// The kernel that picks the best logits of a row; `None` inside when the device
+    /// refused it.
+    top_logits: std::sync::OnceLock<Option<Kernel>>,
     /// The Qwen4 full-attention kernels, compiled the first time a layer runs;
     /// `None` inside when the device refused them.
     qwen4_attn: qwen4_attention::Qwen4AttnCell,
@@ -683,6 +689,7 @@ impl ComputeEngine {
             fused_decode: std::sync::OnceLock::new(),
             muse_layer: std::sync::OnceLock::new(),
             paged: paged::PagedKernels::default(),
+            top_logits: std::sync::OnceLock::new(),
             qwen4_attn: std::sync::OnceLock::new(),
             qwen4_idx: std::sync::OnceLock::new(),
             moe: std::sync::OnceLock::new(),
@@ -915,6 +922,7 @@ mod shader_tests {
         };
         let sources = [
             super::immediate_params(&super::shader_source()),
+            super::immediate_params(&super::top_logits::source()),
             super::immediate_params(&super::small_m::source(
                 tile,
                 true,

@@ -996,6 +996,23 @@ async fn load_base(args: &ModelArgs, timing: KernelTiming) -> Result<Loaded> {
     load_base_with(args, timing, false).await
 }
 
+/// The device `--device` asks for and an engine on it.
+async fn open_device(
+    args: &ModelArgs,
+    timing: KernelTiming,
+) -> Result<(Arc<WgpuContext>, Arc<ComputeEngine>)> {
+    let (power, fallback) = match args.device {
+        Device::Auto | Device::Gpu => (
+            ferrotensor_backend::wgpu::PowerPreference::HighPerformance,
+            false,
+        ),
+        Device::Cpu => (ferrotensor_backend::wgpu::PowerPreference::LowPower, true),
+    };
+    let ctx = Arc::new(WgpuContext::try_new_with_timing(power, fallback, timing).await?);
+    let engine = Arc::new(ComputeEngine::new(&ctx));
+    Ok((ctx, engine))
+}
+
 /// [`load_base`]; with `quiet` it prints nothing to stderr, for a load while a
 /// full-screen chat owns the terminal.
 async fn load_base_with(args: &ModelArgs, timing: KernelTiming, quiet: bool) -> Result<Loaded> {
@@ -1014,15 +1031,7 @@ async fn load_base_with(args: &ModelArgs, timing: KernelTiming, quiet: bool) -> 
     let dir = &source.path().to_path_buf();
     let weights = source.into_weights()?;
 
-    let (power, fallback) = match args.device {
-        Device::Auto | Device::Gpu => (
-            ferrotensor_backend::wgpu::PowerPreference::HighPerformance,
-            false,
-        ),
-        Device::Cpu => (ferrotensor_backend::wgpu::PowerPreference::LowPower, true),
-    };
-    let ctx = Arc::new(WgpuContext::try_new_with_timing(power, fallback, timing).await?);
-    let engine = Arc::new(ComputeEngine::new(&ctx));
+    let (ctx, engine) = open_device(args, timing).await?;
     if !quiet {
         eprintln!("device: {}", ctx.adapter_info());
         eprintln!(
@@ -1661,7 +1670,15 @@ async fn coop_overflow_fallback(base: &Loaded, before: Option<u64>) -> Result<Op
     if grown == 0 {
         return Ok(None);
     }
-    base.engine.disable_coop();
+    coop_overflowed(&base.engine, grown);
+    Ok(Some(grown))
+}
+
+/// Turns the cooperative-matrix kernels off for the rest of the process after `grown`
+/// values left the f16 range in them, and says so once on stderr. The caller runs the
+/// forward again.
+fn coop_overflowed(engine: &ComputeEngine, grown: u64) {
+    engine.disable_coop();
     if !COOP_FALLBACK_WARNED.swap(true, std::sync::atomic::Ordering::Relaxed) {
         eprintln!(
             "warning: {grown} values went past the f16 range in the cooperative-matrix \
@@ -1670,7 +1687,6 @@ async fn coop_overflow_fallback(base: &Loaded, before: Option<u64>) -> Result<Op
              without them)"
         );
     }
-    Ok(Some(grown))
 }
 
 /// The loss and token count of [`evaluate`], and how many f16 overflows made
@@ -2075,12 +2091,11 @@ impl DecodeCache {
 struct Prompt {
     ids: Vec<u32>,
     stop: Vec<u32>,
-    /// Strings that end the reply once the text streamed so far holds one,
-    /// as the stop sequences of `serve` do. The token that completes the
+    /// Strings that end the reply once the text streamed so far holds one. The token that completes the
     /// string is the last one decoded, and the caller drops the string.
     stop_text: Vec<String>,
-    /// A flag the caller sets to end the reply early, as `serve` does when
-    /// the client goes away.
+    /// A flag the caller sets to end the reply early, as the full-screen chat
+    /// does on Esc.
     cancel: Option<Arc<std::sync::atomic::AtomicBool>>,
 }
 
