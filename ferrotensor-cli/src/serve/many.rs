@@ -599,7 +599,9 @@ impl Floor<'_> {
             .zip(&shares)
             .filter(|(r, _)| r.last.is_none());
         let beside = prompts.map(|(_, share)| share).sum();
+        let start = Instant::now();
         let proposals = self.propose(running, beside)?;
+        let drafted = start.elapsed();
         // The ids that each conversation runs: a part of its prompt, or its last token and
         // the proposals after it.
         let mut runs: Vec<(usize, Vec<u32>, Wanted)> = Vec::new();
@@ -650,6 +652,16 @@ impl Floor<'_> {
         }
         let (logits, tops) = self.forward(&mut parts, &asks)?;
         drop(parts);
+        let checked: usize = proposals.iter().map(Vec::len).sum();
+        log::debug!(
+            "step: {} parts, {beside} rows of prompts, {checked} proposals, {} rows of logits; {:.1} ms, {:.1} of them for the proposals; {:?} pages held of {:?}",
+            runs.len(),
+            asks.len(),
+            start.elapsed().as_secs_f64() * 1e3,
+            drafted.as_secs_f64() * 1e3,
+            self.cache.book().held(),
+            self.cache.book().pages(),
+        );
         let mut tokens = Vec::with_capacity(runs.len());
         let mut row = 0;
         for one in &runs {
