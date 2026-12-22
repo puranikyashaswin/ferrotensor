@@ -59,10 +59,10 @@ pub use engine::{
     ExpertStore, FlatLayout, FusedA, FusedOut, FusedSpec, GateAct, LayerNormError, LinearAttnError,
     LoraGrad, LoraMirror, LoraProj, MoeBlock, MoeRouting, MuseHeads, MuseRows, PagedHeads,
     PagedRows, PagedSpan, PlacedExperts, QkvSplit, Qwen4AttnArgs, Qwen4AttnPath, Qwen4AttnShape,
-    Qwen4IndexArgs, Qwen4IndexShape, ResolveSlots, RopeFreqs, RopeTableError, TopAsk, TopRow,
-    AUTOTUNE_ENV, COOP_MIN_ROWS, DEEPSEEK_COPIES, DEEPSEEK_IN_STORE, DEEPSEEK_MIXES,
-    DEEPSEEK_NO_POSITION, DEEPSEEK_PLACES, FLAT_MAX_ELEMS, LORA_GROUP_MAX, LORA_GROUP_MAX_RANK,
-    MASKED_CE_SKIP, PAGE, QWEN4_MAX_HEAD_DIM, SUM_SQUARES_CHUNK,
+    Qwen4IndexArgs, Qwen4IndexShape, ResolveSlots, RopeFreqs, RopeTableError, StateRows, StateSpan,
+    TopAsk, TopRow, AUTOTUNE_ENV, COOP_MIN_ROWS, DEEPSEEK_COPIES, DEEPSEEK_IN_STORE,
+    DEEPSEEK_MIXES, DEEPSEEK_NO_POSITION, DEEPSEEK_PLACES, FLAT_MAX_ELEMS, LORA_GROUP_MAX,
+    LORA_GROUP_MAX_RANK, MASKED_CE_SKIP, PAGE, QWEN4_MAX_HEAD_DIM, SUM_SQUARES_CHUNK,
 };
 #[doc(hidden)]
 pub use engine::{
