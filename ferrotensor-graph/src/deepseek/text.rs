@@ -15,8 +15,8 @@ use crate::RMSNorm;
 use ferrotensor_autograd::{no_grad, Tensor};
 use ferrotensor_backend::{
     moe_route_sqrt_softplus, ComputeEngine, DType, DeepseekRounding, DeepseekStream,
-    DeepseekVectors, Epilogue, ExpertSlots, UnifiedTensor, WgpuContext, DEEPSEEK_COPIES,
-    DEEPSEEK_IN_STORE, DEEPSEEK_MIXES, DEEPSEEK_NO_POSITION,
+    DeepseekVectors, Epilogue, ExpertEncoding, ExpertSlots, UnifiedTensor, WgpuContext,
+    DEEPSEEK_COPIES, DEEPSEEK_IN_STORE, DEEPSEEK_MIXES, DEEPSEEK_NO_POSITION,
 };
 use ferrotensor_loader::deepseek_config::TextConfig;
 use ferrotensor_loader::mx_checkpoint::MxCheckpoint;
@@ -94,25 +94,29 @@ struct Experts {
 }
 
 impl Experts {
-    /// Slots for `count` routed experts at least, and the shared one read from `name`.
-    fn new(
-        r: &Reader<'_>,
-        c: &TextConfig,
-        count: usize,
-        shared: impl Fn(&str) -> String,
-    ) -> Result<Self, String> {
-        let slots = |n: usize| {
-            let slots = ExpertSlots::new(r.0, n, c.dim, c.moe_inter_dim)?;
+    /// Slots for `count` routed experts of layer `l` at least, and the shared one.
+    fn new(r: &Reader<'_>, c: &TextConfig, l: usize, count: usize) -> Result<Self, String> {
+        let ffn = |what: &str| format!("layers.{l}.ffn.{what}.weight");
+        let slots = |n: usize, encoding| {
+            let (hidden, inter) = (c.dim, c.moe_inter_dim);
+            let slots = ExpertSlots::with_encoding(r.0, n, hidden, inter, encoding)?;
             slots.with_swiglu_limit(c.swiglu_limit)
         };
-        let one = slots(1)?;
-        r.expert(&one, 0, shared)?;
-        let limit = r.0.profile().max_storage_binding_size / one.slot_bytes().max(1) as u64;
+        let one = slots(1, ExpertEncoding::F16)?;
+        r.expert(&one, 0, |w| ffn(&format!("shared_experts.{w}")))?;
+        // The routed ones stay in FP4 where they are published in it.
+        let encoding = match r.1.fp4(&ffn("experts.0.w1")) {
+            Some(_) => ExpertEncoding::Fp4,
+            None => ExpertEncoding::F16,
+        };
+        let size = encoding.slot_bytes(c.dim, c.moe_inter_dim).max(1) as u64;
+        let limit = r.0.profile().max_storage_binding_size / size;
         let each = usize::try_from(limit)
             .unwrap_or(count)
             .clamp(1, count.max(1));
-        let routed: Result<Vec<_>, String> =
-            (0..count.div_ceil(each)).map(|_| slots(each)).collect();
+        let routed: Result<Vec<_>, String> = (0..count.div_ceil(each))
+            .map(|_| slots(each, encoding))
+            .collect();
         let routed = routed?;
         Ok(Self {
             shared: one,
@@ -203,6 +207,19 @@ impl Reader<'_> {
         slot: usize,
         name: impl Fn(&str) -> String,
     ) -> Result<(), String> {
+        if slots.encoding() == ExpertEncoding::Fp4 {
+            // The slot has the published bytes.
+            let mut bytes = Vec::with_capacity(slots.slot_bytes());
+            for w in ["w1", "w3", "w2"] {
+                let name = name(w);
+                let of = self
+                    .1
+                    .fp4(&name)
+                    .ok_or_else(|| format!("{name} is not in FP4"))?;
+                of.iter().for_each(|part| bytes.extend_from_slice(part));
+            }
+            return slots.write_slot_bytes(self.0, slot, &bytes);
+        }
         let mut gate_up = self.values(&name("w1"))?.0;
         gate_up.extend(self.values(&name("w3"))?.0);
         slots.write_expert_f32(self.0, slot, &gate_up, &self.values(&name("w2"))?.0)
@@ -701,9 +718,7 @@ fn layer(r: &Reader<'_>, c: &TextConfig, l: usize, experts: usize) -> Result<Lay
         let weight = UnifiedTensor::new(r.0, &weight, &[c.hc_mult, c.dim]);
         Ok::<_, String>((r.weight(&n("engram.wkv.weight"))?, weight))
     });
-    let experts = Experts::new(r, c, experts, |w| {
-        n(&format!("ffn.shared_experts.{w}.weight"))
-    })?;
+    let experts = Experts::new(r, c, l, experts)?;
     Ok(Layer {
         attn_norm: r.tensor(&n("attn_norm.weight"))?,
         ffn_norm: r.tensor(&n("ffn_norm.weight"))?,

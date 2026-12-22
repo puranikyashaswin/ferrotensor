@@ -22,7 +22,7 @@ mod st;
 
 use ferrotensor_backend::mxfp::{fp8_blocks_to_f16, mxfp4_to_f16};
 use ferrotensor_backend::{
-    moe_route_sqrt_softplus, ComputeEngine, ExpertSlots, UnifiedTensor, WgpuContext,
+    moe_route_sqrt_softplus, ComputeEngine, ExpertEncoding, ExpertSlots, UnifiedTensor, WgpuContext,
 };
 use gpu_lock::GpuLock;
 use std::sync::OnceLock;
@@ -290,6 +290,57 @@ fn a_reduced_deepseek_moe_layer_matches_the_f64_reference() {
         let err = max_rel_err(&got, &want);
         eprintln!("H={hidden} I={inter} E={experts}: max error {err:.3e} of the largest output");
         assert!(err < 2e-5, "H={hidden}: {err}");
+    }
+}
+
+#[test]
+#[ignore = "needs a GPU"]
+fn experts_in_the_published_format_give_the_f64_reference() {
+    let (_lock, g) = gpu();
+    for (hidden, inter) in [(64, 32), (256, 128)] {
+        let mut rng = Rng(31 + hidden as u64);
+        let (experts, h, i) = (5usize, hidden, inter);
+        let slots = ExpertSlots::with_encoding(&g.ctx, experts, h, i, ExpertEncoding::Fp4)
+            .and_then(|slots| slots.with_swiglu_limit(10.0))
+            .unwrap();
+        let mut decoded = Vec::new();
+        for slot in 0..experts {
+            let mut matrix = |rows: usize, cols: usize| {
+                let codes = rng.bytes(rows * cols / 2);
+                (codes, rng.range(rows * cols / 32, 127 - 8, 127 - 1))
+            };
+            let (w1, w3, w2) = (matrix(i, h), matrix(i, h), matrix(h, i));
+            let parts = [&w1.0, &w1.1, &w3.0, &w3.1, &w2.0, &w2.1];
+            let bytes: Vec<u8> = parts.iter().flat_map(|p| p.iter().copied()).collect();
+            assert_eq!(bytes.len(), slots.slot_bytes());
+            slots.write_slot_bytes(&g.ctx, slot, &bytes).unwrap();
+            let of = [&w1, &w3, &w2].map(|(codes, scales)| (&codes[..], &scales[..]));
+            decoded.push(mxfp4_expert(of[0], of[1], of[2], h, i));
+        }
+        let x: Vec<f32> = (0..2 * h).map(|_| rng.unit() * 2.0).collect();
+        let x_t = UnifiedTensor::new(&g.ctx, &x, &[2, h]);
+        let (ids, w) = ([4u32, 0, 3], [0.7f32, 0.5, 0.3]);
+        let w_t = UnifiedTensor::new(&g.ctx, &w, &[3]);
+        let out = UnifiedTensor::zeros(&g.ctx, &[2, h]);
+        let mut want = Vec::new();
+        for token in 0..2 {
+            g.engine
+                .moe_experts(&g.ctx, &slots, &x_t, token, &ids, &w_t, &out, false)
+                .unwrap();
+            let mut y = vec![0.0f64; h];
+            for (&e, &w) in ids.iter().zip(&w) {
+                let x = &x[token * h..][..h];
+                let of = expert_ref(&decoded[e as usize], x, h, i, 10.0);
+                y.iter_mut()
+                    .zip(of)
+                    .for_each(|(y, v)| *y += f64::from(w) * v);
+            }
+            want.extend(y);
+        }
+        let got = pollster::block_on(out.to_vec(&g.ctx)).unwrap();
+        let err = max_rel_err(&got, &want);
+        eprintln!("H={h} I={i} in FP4: max error {err:.3e} of the largest output");
+        assert!(err < 2e-6, "H={h}: {err}");
     }
 }
 

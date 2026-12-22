@@ -1520,6 +1520,55 @@ fn waves_of(experts: usize, slots: usize) -> Vec<Vec<(u32, u32)>> {
 
 #[test]
 #[ignore = "needs a GPU"]
+fn rows_calls_keep_the_limit_on_the_activations() {
+    let (_lock, g) = gpu();
+    let (hidden, inter, experts, k, rows) = (256, 128, 4, 2, 6);
+    for group in [None, Some(64)] {
+        let encoding = group.map_or(ExpertEncoding::F16, |group| ExpertEncoding::Q4 {
+            group: group as u32,
+        });
+        let mut rng = Rng(77);
+        let pool = RowsPool::new(&mut rng, experts, hidden, inter, group);
+        let x = UnifiedTensor::new(&g.ctx, &rng.vec(rows * hidden, 4.0), &[rows, hidden]);
+        let (picks, weights) = random_picks(&mut rng, rows, experts, k);
+        let batch = batch_of(&picks, &weights, &waves_of(experts, experts));
+        let [free, limited] = [0.0, 0.25].map(|limit| {
+            let slots = ExpertSlots::with_encoding(&g.ctx, experts, hidden, inter, encoding)
+                .and_then(|slots| slots.with_swiglu_limit(limit))
+                .unwrap();
+            for e in 0..experts {
+                pool.write(g, &slots, e, e);
+            }
+            let one = UnifiedTensor::zeros(&g.ctx, &[rows, hidden]);
+            for r in 0..rows {
+                let wt = UnifiedTensor::new(&g.ctx, &weights[r], &[weights[r].len()]);
+                g.engine
+                    .moe_experts(&g.ctx, &slots, &x, r, &picks[r], &wt, &one, false)
+                    .unwrap();
+            }
+            let bufs = buffers_of(g, &slots, &batch);
+            g.engine
+                .moe_experts_rows(&g.ctx, &slots, &x, &batch, &bufs, 0)
+                .unwrap();
+            let got = UnifiedTensor::zeros(&g.ctx, &[rows, hidden]);
+            g.engine
+                .moe_combine_rows(&g.ctx, &slots, &batch, &bufs, &got, false)
+                .unwrap();
+            let one: Vec<f64> = read(g, &one).into_iter().map(f64::from).collect();
+            let far = max_err(&read(g, &got), &one);
+            assert!(far < 1e-5, "limit {limit}: {far} from the one-row calls");
+            one
+        });
+        let moved = free
+            .iter()
+            .zip(&limited)
+            .fold(0.0f64, |m, (a, b)| m.max((a - b).abs()));
+        assert!(moved > 1e-2, "the limit changes nothing here: {moved}");
+    }
+}
+
+#[test]
+#[ignore = "needs a GPU"]
 fn rows_calls_give_the_one_row_calls_within_rounding() {
     let (_lock, g) = gpu();
     // (hidden, inter, experts, k, slots, group): the three sizes of the

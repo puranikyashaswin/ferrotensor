@@ -225,6 +225,18 @@ impl MxCheckpoint {
         })
     }
 
+    /// The bytes of a weight in FP4 as they are stored, its values and its scales; `None`
+    /// for a weight in another format.
+    #[must_use]
+    pub fn fp4(&self, name: &str) -> Option<[&[u8]; 2]> {
+        let (data, entry) = self.data(name).filter(|(_, entry)| is_fp4(entry))?;
+        let rows = entry.shape.iter().product::<usize>() / entry.shape.last()?.max(&1);
+        let scale = name.strip_suffix(".weight")?;
+        let (scales, _) = self.data(&format!("{scale}.scale"))?;
+        let across = (2 * entry.shape.last()?).div_ceil(BLOCK);
+        (scales.len() == rows * across).then_some([data, scales])
+    }
+
     /// The rows `ids` of a table, one after the other.
     ///
     /// # Errors
@@ -395,6 +407,8 @@ mod tests {
         assert_eq!(c.values("n").unwrap().values[0], 1.0);
         assert!(!c.values("n").unwrap().exact_in_f16);
         assert_eq!(c.shape("b.weight"), Some(vec![2, 64]));
+        assert_eq!(c.fp4("b.weight").map(|b| b.map(<[u8]>::len)), Some([64, 4]));
+        assert_eq!((c.fp4("a.weight"), c.fp4("b.scale")), (None, None));
         for (what, got) in [
             ("missing", c.values("nothing").map(|_| ())),
             ("no scales", c.values("bare.weight").map(|_| ())),
