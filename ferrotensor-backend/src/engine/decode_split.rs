@@ -39,6 +39,10 @@ const MAX_SUMS: u32 = 4;
 /// The largest dimension of a dispatch grid.
 const MAX_GROUPS: u32 = 65_535;
 
+/// Most bytes of partial outputs of one pass: a call with more query rows runs in
+/// several.
+const PASS_BYTES: u64 = 64 << 20;
+
 /// The shapes of one decode attention call: `q` is
 /// `[batch, rows, heads, head_dim]` and `k`, `v` are
 /// `[batch, seq_k, kv_heads, head_dim]`.
@@ -113,6 +117,20 @@ pub(super) struct SplitPlan {
     pub(super) parts: u32,
 }
 
+impl SplitPlan {
+    /// Query rows of one pass: as many as keep its partial outputs within
+    /// [`PASS_BYTES`], all of them when a chunk holds every key a row sees.
+    fn pass_rows(&self, shape: DecodeShape) -> u32 {
+        if self.chunks == 1 {
+            return MAX_GROUPS;
+        }
+        let row = 4 * u64::from(shape.heads) * u64::from(self.chunks) * u64::from(shape.head_dim);
+        u32::try_from(PASS_BYTES / row)
+            .unwrap_or(MAX_GROUPS)
+            .clamp(1, MAX_GROUPS)
+    }
+}
+
 /// The fewest equal parts of at most [`MAX_GROUP`] query heads each that the
 /// `heads / kv_heads` heads of a KV head make, or `None` when the KV heads do
 /// not divide the heads.
@@ -183,15 +201,16 @@ pub(super) fn plan(
     // The rows see one key more each until the window is full.
     let (begin, end) = visible_keys(seq_k, &last_row);
     let visible = end - begin;
-    let queries = batch.checked_mul(rows)?;
+    batch.checked_mul(rows)?;
     let chunk = match chunk {
         Some(c) if (1..=MAX_CHUNK).contains(&c) => c,
         Some(_) => return None,
         None => MAX_CHUNK,
     };
     let chunks = visible.div_ceil(chunk);
-    // Grid dimensions: (chunks, kv_heads * parts, queries) and (heads, queries).
-    if [chunks, queries, heads].iter().any(|&n| n > MAX_GROUPS) {
+    // Grid dimensions: (queries of a pass, kv_heads * parts, chunks) and (heads,
+    // queries of a pass).
+    if [chunks, heads].iter().any(|&n| n > MAX_GROUPS) {
         return None;
     }
     Some(SplitPlan {
@@ -301,17 +320,18 @@ impl ComputeEngine {
             .is_some_and(|v| self.decode_split_kernels(ctx, v).is_some())
     }
 
-    /// Runs attention of one or a few query rows through the split kernels when
-    /// they can run it, and returns whether they did; `false` records nothing.
+    /// Runs attention through the split kernels when they can run it, and
+    /// returns whether they did; `false` records nothing.
     // The caller has checked that there is no mask, no dropout and no saved
-    // statistics. `chunk` is `None` outside tests.
+    // statistics. `forced` is a chunk size and a number of query rows a pass,
+    // `None` outside tests and benchmarks.
     pub(super) fn flash_decode_split(
         &self,
         ctx: &WgpuContext,
         shape: DecodeShape,
         [q, k, v, out]: [&UnifiedTensor; 4],
         opts: &AttentionOptions,
-        chunk: Option<u32>,
+        forced: Option<(u32, u32)>,
     ) -> bool {
         // q and out are f32. k and v are both f32 or both f16, which picks the kernel.
         let half = k.dtype == DType::FP16;
@@ -321,7 +341,7 @@ impl ComputeEngine {
         {
             return false;
         }
-        let Some(plan) = plan(shape, opts, chunk) else {
+        let Some(plan) = plan(shape, opts, forced.map(|(chunk, _)| chunk)) else {
             return false;
         };
         let heads = (shape.heads, shape.kv_heads, shape.head_dim);
@@ -331,6 +351,30 @@ impl ComputeEngine {
         let Some(kernels) = kernels else {
             return false;
         };
+        let queries = shape.batch * shape.rows;
+        let pass = forced.map_or_else(|| plan.pass_rows(shape), |(_, rows)| rows.max(1));
+        for query0 in (0..queries).step_by(pass as usize) {
+            let count = pass.min(queries - query0);
+            self.decode_split_pass(
+                ctx,
+                &kernels,
+                (shape, plan, opts.window),
+                [q, k, v, out],
+                (query0, count),
+            );
+        }
+        true
+    }
+
+    /// Records the pass over `count` query rows from `query0` on.
+    fn decode_split_pass(
+        &self,
+        ctx: &WgpuContext,
+        kernels: &SplitKernels,
+        (shape, plan, window): (DecodeShape, SplitPlan, u32),
+        [q, k, v, out]: [&UnifiedTensor; 4],
+        (query0, count): (u32, u32),
+    ) {
         let scale = 1.0 / (shape.head_dim as f32).sqrt();
         let params = uniform(
             ctx,
@@ -346,14 +390,15 @@ impl ComputeEngine {
                 scale.to_bits(),
                 plan.parts,
                 shape.rows,
-                opts.window,
+                window,
+                query0,
+                0,
+                0,
+                0,
             ]),
         );
-        let queries = shape.batch * shape.rows;
-        let groups = (plan.chunks, shape.kv_heads * plan.parts, queries);
-        if plan.chunks == 1 {
-            // The kernel writes the output itself; the partial buffers are unused.
-            let (opart, ml) = (dummy_storage_of(ctx, 16), dummy_storage_of(ctx, 16));
+        let groups = (count, shape.kv_heads * plan.parts, plan.chunks);
+        let split = |opart: &dyn Arg, ml: &dyn Arg| {
             self.run(
                 ctx,
                 &kernels.split,
@@ -363,41 +408,32 @@ impl ComputeEngine {
                     (2, v.buffer()),
                     (3, out.buffer()),
                     (4, &params),
-                    (5, &opart),
-                    (6, &ml),
+                    (5, opart),
+                    (6, ml),
                 ],
                 groups,
             );
-            return true;
+        };
+        if plan.chunks == 1 {
+            // The kernel writes the output itself; the partial buffers are unused.
+            split(&dummy_storage_of(ctx, 16), &dummy_storage_of(ctx, 16));
+            return;
         }
-        let rows = queries as usize * shape.heads as usize * plan.chunks as usize;
+        let rows = count as usize * shape.heads as usize * plan.chunks as usize;
         let opart = UnifiedTensor::empty(ctx, &[rows, shape.head_dim as usize]);
         let ml = UnifiedTensor::empty(ctx, &[rows, 2]);
-        self.run(
-            ctx,
-            &kernels.split,
-            &[
-                (0, q.buffer()),
-                (1, k.buffer()),
-                (2, v.buffer()),
-                (3, out.buffer()),
-                (4, &params),
-                (5, opart.buffer()),
-                (6, ml.buffer()),
-            ],
-            groups,
-        );
+        split(opart.buffer(), ml.buffer());
         let reduce: [(u32, &dyn Arg); 4] = [
             (3, out.buffer()),
             (4, &params),
             (5, opart.buffer()),
             (6, ml.buffer()),
         ];
-        self.run(ctx, &kernels.reduce, &reduce, (shape.heads, queries, 1));
-        true
+        self.run(ctx, &kernels.reduce, &reduce, (shape.heads, count, 1));
     }
 
-    /// Runs attention through the split kernels with `chunk` keys per workgroup.
+    /// Runs attention through the split kernels with `chunk` keys per workgroup
+    /// and at most `pass` query rows in a pass.
     ///
     /// # Errors
     ///
@@ -408,14 +444,14 @@ impl ComputeEngine {
     /// `k` and `v` may be f16 (both or neither); `q` and `out` are f32.
     // Returns `Ok(false)`, with nothing recorded, when the kernels cannot run
     // the shape, the dtype or the chunk size. This is for tests of the chunk
-    // boundaries; `flash_attention_v2_with` picks the chunk size itself.
+    // boundaries and for benchmarks; `flash_attention_v2_with` picks both itself.
     #[doc(hidden)]
     pub fn flash_attention_decode_split(
         &self,
         ctx: &WgpuContext,
         [q, k, v, out]: [&UnifiedTensor; 4],
         opts: &AttentionOptions,
-        chunk: u32,
+        (chunk, pass): (u32, u32),
     ) -> Result<bool, String> {
         let [batch, rows, heads, head_dim] = q.shape[..] else {
             return Err(format!(
@@ -454,7 +490,7 @@ impl ComputeEngine {
             head_dim: to_u32(head_dim)?,
             seq_k: to_u32(seq_k)?,
         };
-        Ok(self.flash_decode_split(ctx, shape, [q, k, v, out], opts, Some(chunk)))
+        Ok(self.flash_decode_split(ctx, shape, [q, k, v, out], opts, Some((chunk, pass))))
     }
 }
 
@@ -596,6 +632,24 @@ mod tests {
         assert!(cut(rows(16, 135), at(120, true, 0), None).is_none());
         assert!(cut(rows(16, 4096), at(120, false, 0), None).is_none());
         assert!(cut(rows(0, 4096), at(120, true, 0), None).is_none());
+    }
+
+    #[test]
+    fn a_prompt_runs_in_passes_that_keep_the_partial_outputs_small() {
+        // A prompt of 2471 tokens in Muse Glimmer 1.5's sliding layers: 16
+        // chunks of 32 heads of 512 bytes, 256 KiB a row.
+        let prompt = DecodeShape {
+            rows: 2471,
+            ..shape(1, 32, 2, 128, 4096)
+        };
+        let pass = |opts: AttentionOptions| {
+            plan(prompt, &opts, None).map(|p| (p.chunks, p.pass_rows(prompt)))
+        };
+        assert_eq!(pass(at(0, true, 2048)), Some((16, 256)));
+        // Without a window its last row sees 20 chunks.
+        assert_eq!(pass(at(0, true, 0)), Some((20, 204)));
+        // Rows that see one chunk need no partial outputs.
+        assert_eq!(pass(at(0, true, 100)), Some((1, 65_535)));
     }
 
     fn validate(src: &str, what: &str, capabilities: naga::valid::Capabilities) {

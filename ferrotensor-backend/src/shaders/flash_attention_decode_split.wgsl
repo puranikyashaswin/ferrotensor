@@ -20,8 +20,12 @@
 // over (FDS_G heads, FDS_D4 vec4s of a head) are constants of the module, which
 // lets the compiler unroll them.
 //
-// flash_attention_decode_split: one workgroup per (chunk, part of a KV head's
-// query heads, query row). Each thread takes one key of the chunk: it reads the
+// A call with many query rows runs in passes, each from query row query0 on, so
+// that the partial outputs stay small. Query rows are the fastest index of the grid: the workgroups that run
+// side by side then read the same keys and values.
+//
+// flash_attention_decode_split: one workgroup per (query row, part of a KV
+// head's query heads, chunk). Each thread takes one key of the chunk: it reads the
 // key's row and has its scores for all heads of the part. The scores stay in
 // workgroup memory, the chunk max and sum are taken, then each thread adds up
 // one vec4 of the outputs over every FDS_P-th value row, and FDS_P partial sums
@@ -29,8 +33,8 @@
 // more, the unnormalised partial output goes to fds_opart and the chunk max and
 // sum to fds_ml.
 //
-// flash_attention_decode_reduce: one workgroup per (head, query row) combines
-// the chunks: out = sum_c exp(m_c - M) o_c / sum_c exp(m_c - M) l_c.
+// flash_attention_decode_reduce: one workgroup per (head, query row of the pass)
+// combines the chunks: out = sum_c exp(m_c - M) o_c / sum_c exp(m_c - M) l_c.
 //
 // Workgroup memory in bytes, with G heads of D4 vec4s and P partial sums:
 // 16 G D4 (queries), 512 G (scores), 16 max(P G D4, 128) (partial sums), 576.
@@ -63,11 +67,15 @@ struct FdsParams {
     parts: u32, // workgroups that share a KV head's query heads
     rows: u32, // query rows of one batch
     window: u32, // keys a row sees at most, 0 for all; read with several rows
+    query0: u32, // the pass's first query row, over all batches
+    _pad0: u32,
+    _pad1: u32,
+    _pad2: u32,
 };
 @group(0) @binding(4) var<uniform> fds_params: FdsParams;
-// Unnormalised partial outputs [batch * rows, num_heads, chunks, head_dim].
+// Unnormalised partial outputs [query rows of the pass, num_heads, chunks, head_dim].
 @group(0) @binding(5) var<storage, read_write> fds_opart: array<vec4<f32>>;
-// Chunk max and sum [batch * rows, num_heads, chunks].
+// Chunk max and sum [query rows of the pass, num_heads, chunks].
 @group(0) @binding(6) var<storage, read_write> fds_ml: array<vec2<f32>>;
 
 // The scaled queries of the part's heads: [FDS_G][FDS_D4].
@@ -87,15 +95,17 @@ fn flash_attention_decode_split(
     @builtin(workgroup_id) wg: vec3<u32>,
 ) {
     let p = fds_params;
-    let batch_idx = wg.z / p.rows;
+    let query = p.query0 + wg.x;
+    let batch_idx = query / p.rows;
     let kv_idx = wg.y / p.parts;
-    // The part's first query head.
-    let head0 = wg.z * p.num_heads + wg.y * FDS_G;
+    // The part's first query head, in the pass and over all query rows.
+    let head0 = wg.x * p.num_heads + wg.y * FDS_G;
+    let all0 = p.query0 * p.num_heads + head0;
     // The keys of this query row. `&` and `select` keep the flow uniform.
-    let k_end = p.k_end + wg.z % p.rows;
+    let k_end = p.k_end + query % p.rows;
     let full = (p.window > 0u) & (k_end > p.window);
     let k_begin = select(select(0u, k_end - p.window, full), p.k_begin, p.rows == 1u);
-    let chunk_start = k_begin + wg.x * p.chunk;
+    let chunk_start = k_begin + wg.z * p.chunk;
     let chunk_len = select(0u, min(p.chunk, k_end - chunk_start), chunk_start < k_end);
     // The first vec4 of the chunk's first key or value row, and from one row to
     // the next.
@@ -106,7 +116,7 @@ fn flash_attention_decode_split(
     for (var s = 0u; s < (FDS_G * FDS_D4 + FDS_THREADS - 1u) / FDS_THREADS; s++) {
         let i = lid + s * FDS_THREADS;
         if (i < FDS_G * FDS_D4) {
-            fds_q[i] = fds_q_in[head0 * FDS_D4 + i] * p.scale;
+            fds_q[i] = fds_q_in[all0 * FDS_D4 + i] * p.scale;
         }
     }
     workgroupBarrier();
@@ -206,14 +216,14 @@ fn flash_attention_decode_split(
             let g = i / FDS_D4;
             let c = i % FDS_D4;
             if (p.chunks == 1u) {
-                fds_out[(head0 + g) * FDS_D4 + c] = total / fds_l[g];
+                fds_out[(all0 + g) * FDS_D4 + c] = total / fds_l[g];
             } else {
-                fds_opart[((head0 + g) * p.chunks + wg.x) * FDS_D4 + c] = total;
+                fds_opart[((head0 + g) * p.chunks + wg.z) * FDS_D4 + c] = total;
             }
         }
     }
     if (lid < FDS_G && p.chunks > 1u) {
-        fds_ml[(head0 + lid) * p.chunks + wg.x] = vec2<f32>(fds_m[lid], fds_l[lid]);
+        fds_ml[(head0 + lid) * p.chunks + wg.z] = vec2<f32>(fds_m[lid], fds_l[lid]);
     }
 }
 
@@ -275,6 +285,6 @@ fn flash_attention_decode_reduce(
             total += fds_part[r * FDS_D4 + lid];
             l_total += fds_red[r * FDS_D4 + lid];
         }
-        fds_out[(wg.y * p.num_heads + wg.x) * FDS_D4 + lid] = total / l_total;
+        fds_out[((p.query0 + wg.y) * p.num_heads + wg.x) * FDS_D4 + lid] = total / l_total;
     }
 }
