@@ -671,22 +671,27 @@ pub(super) fn plan_fused(
 }
 
 /// How many times the router's target of workgroups a product of up to 16 rows
-/// against a 4-bit weight aims for (see [`plan_q4`]).
+/// against a 4-bit weight aims for when it decodes the weight (see [`plan_q4`]).
 const Q4_FEW_ROWS_FILL: u32 = 3;
+
+/// The same, as a fraction, for a product of up to 32 rows that multiplies the
+/// codes of the weight.
+const Q4_CODES_FILL: (u32, u32) = (5, 3);
 
 /// The configuration a product runs with against a 4-bit weight whose codes run
 /// along K (`a @ b`), on a discrete GPU.
 ///
-/// Up to 32 rows run on a 16 or 32-row tile of [`CoopTile::FEW_ROWS`] with K
-/// split until enough workgroups load at once, and more than 256 rows on the
-/// first of two large tiles that fits. The rows between are those of [`plan`].
+/// Up to 32 rows run on a 16 or 32-row tile that multiplies the codes, or on one
+/// of [`CoopTile::FEW_ROWS`] where the weight or the device does not take that,
+/// with K split until enough workgroups load at once. More than 256 rows run on
+/// the first of two large tiles that fits. The rows between are those of [`plan`].
 // Timed on an RTX PRO 4500 Blackwell (22 December 2026) on the products of Muse
-// Glimmer 1.5, groups of 256. All products of a pass of 16 rows take 51.7 ms by
-// this rule and 51.1 with the fastest configuration of each; the other tiles take
-// 53 to 82 at the same fill. The 32-row tile is the fastest of its height on those
-// 16 rows; 17 to 32 rows were not timed. At 2471 rows the first large tile was the
-// fastest on every product, at 75 to 86 TFLOP/s, and the second, which needs less
-// workgroup memory, reached 68 to 82.
+// Glimmer 1.5, groups of 256. All products of a pass of 16 rows take 36.4 ms by
+// this rule, 35.1 with the fastest configuration of each, and 53.5 with the fastest
+// that decodes the weights. The 32-row tiles were timed on those 16 rows and not
+// on 17 to 32. At 2471 rows the first large tile was the fastest on every product,
+// at 75 to 86 TFLOP/s, and the second, which needs less workgroup memory, reached
+// 68 to 82.
 pub(super) fn plan_q4(
     dims: (u32, u32, u32),
     target: (u32, bool),
@@ -695,14 +700,24 @@ pub(super) fn plan_q4(
     let (m, k, n) = dims;
     let usable = |tile: CoopTile, split| fits(tile) && grid_fits(tile, m, n, split);
     if m <= 32 {
-        let (tile, fill) = if m <= 16 {
-            (CoopTile::T16X64_W16X16_K64_PF1, Q4_FEW_ROWS_FILL)
+        let (times, parts) = Q4_CODES_FILL;
+        let codes_fill = (times * target.0).div_ceil(parts);
+        let few = if m <= 16 {
+            [
+                (CoopTile::T16X64_W16X16_K64_C4, codes_fill),
+                (CoopTile::T16X64_W16X16_K64_PF1, Q4_FEW_ROWS_FILL * target.0),
+            ]
         } else {
-            (CoopTile::T32X256_W32X64_K32_PF1, 1)
+            [
+                (CoopTile::T32X64_W32X16_K64_C4, codes_fill),
+                (CoopTile::T32X256_W32X64_K32_PF1, target.0),
+            ]
         };
-        let split = split_to_fill(tile, dims, fill * target.0);
-        if usable(tile, split) {
-            return Some(CoopConfig { tile, split });
+        for (tile, fill) in few {
+            let split = split_to_fill(tile, dims, fill);
+            if usable(tile, split) {
+                return Some(CoopConfig { tile, split });
+            }
         }
     }
     let planned = plan(dims, true, target, &fits)?;
@@ -789,20 +804,28 @@ mod tests {
     #[test]
     fn few_rows_against_a_4_bit_weight_split_k_until_enough_workgroups_load() {
         let all = |_: CoopTile| true;
-        let got = |m, k, n| {
-            let c = plan_q4((m, k, n), (160, true), all).expect("a configuration");
-            let (gx, gy) = c.tile.groups(m, n);
+        let with = |dims: (u32, u32, u32), fits: fn(CoopTile) -> bool| {
+            let c = plan_q4(dims, (160, true), fits).expect("a configuration");
+            let (gx, gy) = c.tile.groups(dims.0, dims.2);
             (c.tile, gx * gy * c.split)
         };
+        let got = |m, k, n| with((m, k, n), |_| true);
+        let decoded = |m, k, n| with((m, k, n), |t| t.codes == 0);
         // Muse Glimmer 1.5's products for a block of 16 tokens: the joined
         // attention input, the output, and the feed-forward's gate and up, down.
         for (k, n) in [(6656, 8704), (4096, 6656), (6656, 39_936), (19_968, 6656)] {
             let (tile, groups) = got(16, k, n);
-            assert_eq!((tile.bm, tile.bn), (16, 64), "{k} x {n}");
-            assert!(groups >= 480, "{k} x {n}: {groups}");
-            assert!(groups < 2 * 480, "{k} x {n}: {groups}");
+            assert_eq!(tile, CoopTile::T16X64_W16X16_K64_C4, "{k} x {n}");
+            assert!((267..2 * 320).contains(&groups), "{k} x {n}: {groups}");
             let (tile, groups) = got(17, k, n);
-            assert_eq!((tile.bm, tile.bn), (32, 256), "{k} x {n}");
+            assert_eq!(tile, CoopTile::T32X64_W32X16_K64_C4, "{k} x {n}");
+            assert!((267..2 * 320).contains(&groups), "{k} x {n}: {groups}");
+            // A weight whose groups or rows no tile of codes takes is decoded.
+            let (tile, groups) = decoded(16, k, n);
+            assert_eq!(tile, CoopTile::T16X64_W16X16_K64_PF1, "{k} x {n}");
+            assert!((480..2 * 480).contains(&groups), "{k} x {n}: {groups}");
+            let (tile, groups) = decoded(17, k, n);
+            assert_eq!(tile, CoopTile::T32X256_W32X64_K32_PF1, "{k} x {n}");
             assert!((150..2 * 160).contains(&groups), "{k} x {n}: {groups}");
             // Between 33 and 256 rows the plan is that of an f16 weight.
             let f16 = plan((100, k, n), true, (160, true), all);

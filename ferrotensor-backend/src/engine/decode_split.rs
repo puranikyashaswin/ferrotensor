@@ -27,9 +27,12 @@ const MAX_HEAD_DIM: u32 = 128;
 /// registers of a thread: it adds up one vec4 for each of them.
 const MAX_VECTORS: u32 = 32;
 
-/// The numbers of query rows a workgroup can take, most first. All of them read
-/// the same keys and values once.
-const SHARES: [u32; 4] = [8, 4, 2, 1];
+/// Query rows the router gives a workgroup. The kernels also take 2, 4 or 8, which
+/// then read their keys and values once.
+// On an RTX PRO 4500 Blackwell (22 December 2026) that is slower: 16 rows of Muse
+// Glimmer 1.5's heads against 2,487 keys took 108 us with one row a workgroup, 430
+// with 2 and 542 with 4, and a prompt of 2,471 rows 7.4, 33.7 and 32.2 ms.
+const ROUTED_SHARE: u32 = 1;
 
 /// Vec4s of workgroup memory the partial sums may take beyond the space of the
 /// queries.
@@ -474,17 +477,8 @@ impl ComputeEngine {
             return false;
         }
         let heads = (shape.heads, shape.kv_heads, shape.head_dim);
-        // The most rows a workgroup can take, unless it would lack rows for them.
-        let variant = |share: u32| self.decode_split_variant(heads, share, half);
-        let variant = match forced {
-            Some((_, _, share)) => variant(share),
-            None => SHARES
-                .into_iter()
-                .filter(|&share| share < 2 * shape.rows)
-                .filter(|&share| shape.batch == 1 || shape.rows.is_multiple_of(share))
-                .find_map(variant),
-        };
-        let Some(v) = variant else {
+        let share = forced.map_or(ROUTED_SHARE, |(_, _, share)| share);
+        let Some(v) = self.decode_split_variant(heads, share, half) else {
             return false;
         };
         let Some(plan) = plan(shape, opts, forced.map(|(chunk, _, _)| chunk), v.share) else {

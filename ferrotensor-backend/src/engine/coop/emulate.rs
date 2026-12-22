@@ -393,7 +393,7 @@ mod tests {
 
     #[test]
     #[ignore = "needs a GPU"]
-    fn the_router_gives_the_f16_rounded_product_at_any_number_of_rows() {
+    fn the_router_gives_the_rounded_product_at_any_number_of_rows() {
         let Some((ctx, engine)) = engine() else {
             return;
         };
@@ -403,7 +403,13 @@ mod tests {
             let a = values(m * k, 6 + m as u64);
             let old = values(m * n, 7);
             let a_t = UnifiedTensor::new(&ctx, &a, &[m, k]);
-            let product = reference(&a, &w, (m, k, n));
+            // Up to 32 rows run on a tile that multiplies the codes, which rounds the
+            // input alone, and more on one that rounds the weight as well.
+            let product = if m <= 32 {
+                reference_of_codes(&a, &w, (m, k, n))
+            } else {
+                reference(&a, &w, (m, k, n))
+            };
             for ep in [
                 Epilogue::STORE,
                 Epilogue {

@@ -213,13 +213,19 @@ impl CoopTile {
         Self::T32X256_W32X64_K32_PF1,
     ];
 
+    /// The 16x64 tile of 16x16 per subgroup, K 64, that multiplies codes and loads
+    /// them four steps at a time.
+    pub(super) const T16X64_W16X16_K64_C4: Self = Self::multiplying_codes(16, 64, (16, 16), 64, 4);
+    /// The 32x64 tile of 32x16 per subgroup, K 64, that does the same.
+    pub(super) const T32X64_W32X16_K64_C4: Self = Self::multiplying_codes(32, 64, (32, 16), 64, 4);
+
     /// The tiles that multiply the codes of a 4-bit weight, for products of few
     /// rows. They run against no other weight, so [`every`](Self::every) leaves
     /// them out.
     pub const CODES: [Self; 16] = [
         Self::multiplying_codes(16, 64, (16, 16), 64, 1),
         Self::multiplying_codes(16, 64, (16, 16), 64, 2),
-        Self::multiplying_codes(16, 64, (16, 16), 64, 4),
+        Self::T16X64_W16X16_K64_C4,
         Self::multiplying_codes(16, 64, (16, 16), 64, 8),
         Self::multiplying_codes(16, 64, (16, 32), 64, 1),
         Self::multiplying_codes(16, 64, (16, 32), 64, 4),
@@ -231,7 +237,7 @@ impl CoopTile {
         Self::multiplying_codes(16, 128, (16, 32), 64, 4),
         Self::multiplying_codes(16, 128, (16, 64), 32, 4),
         Self::multiplying_codes(16, 32, (16, 32), 64, 4),
-        Self::multiplying_codes(32, 64, (32, 16), 64, 4),
+        Self::T32X64_W32X16_K64_C4,
         Self::multiplying_codes(32, 128, (32, 32), 32, 4),
     ];
 

@@ -19,10 +19,10 @@ const ROUTED_ROWS: u32 = 16;
 
 /// The same on an NVIDIA GPU that runs cooperative matrices, which read the
 /// weight once for all rows. On an RTX PRO 4500 Blackwell (22 December 2026) all
-/// products of a pass of Muse Glimmer 1.5 took 53.3 ms on the few-row kernel and
-/// 48.6 on cooperative matrices at 4 rows, and 198 and 51.1 ms at 16; 2 and 3 rows
-/// were not timed.
-const ROUTED_ROWS_BESIDE_COOP: u32 = 3;
+/// products of a pass of Muse Glimmer 1.5 took 19.9 ms on this kernel at one row
+/// and 53.3 at 4, about 13 ms a row, and 36.4 ms on cooperative matrices at 16
+/// rows, whose tiles do the same work for fewer; 2 and 3 rows were not timed.
+const ROUTED_ROWS_BESIDE_COOP: u32 = 2;
 
 /// Threads of a simdgroup, fixed by the shader (Apple and NVIDIA GPUs).
 const LANES: u32 = 32;
