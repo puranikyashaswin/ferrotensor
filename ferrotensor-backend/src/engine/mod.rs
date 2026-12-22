@@ -500,11 +500,8 @@ pub struct ComputeEngine {
     /// forced path; compiled the first time each runs.
     decode_nk: decode_matvec_nk::DecodeNk,
     /// The split decode attention kernels, compiled the first time a decode
-    /// call routes to them; `None` inside when the device refused them.
-    decode_split: std::sync::OnceLock<Option<decode_split::SplitKernels>>,
-    /// The same kernels reading an f16 cache, compiled the first time one is
-    /// read; `None` inside when the device refused them.
-    decode_split_half: std::sync::OnceLock<Option<decode_split::SplitKernels>>,
+    /// call of a shape routes to them.
+    decode_split: decode_split::SplitCache,
     /// The kernels that write and widen an f16 key-value cache, compiled the
     /// first time one is needed; `None` inside when the device refused them.
     kv_half: std::sync::OnceLock<Option<kv_half::KvHalfKernels>>,
@@ -675,8 +672,7 @@ impl ComputeEngine {
             multirow: multirow::MultiRow::default(),
             multirow_mode: multirow::MultirowMode::from_env(),
             decode_nk: decode_matvec_nk::DecodeNk::default(),
-            decode_split: std::sync::OnceLock::new(),
-            decode_split_half: std::sync::OnceLock::new(),
+            decode_split: Mutex::new(HashMap::new()),
             kv_half: std::sync::OnceLock::new(),
             embedding_half: std::sync::OnceLock::new(),
             linear_attn: std::sync::OnceLock::new(),
@@ -864,12 +860,18 @@ impl ComputeEngine {
 /// A 4-byte storage buffer bound where a kernel needs a buffer that is unused.
 /// Counted like [`uniform_buffer`].
 fn dummy_storage(ctx: &WgpuContext) -> Scratch {
-    ctx.memory().count_dispatch_buffer(4);
+    dummy_storage_of(ctx, 4)
+}
+
+/// [`dummy_storage`] with `bytes` bytes, the size of one element of what the
+/// kernel declares there.
+fn dummy_storage_of(ctx: &WgpuContext, bytes: usize) -> Scratch {
+    ctx.memory().count_dispatch_buffer(bytes as u64);
     let buffer = ctx
         .device
         .create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("Dummy Storage"),
-            contents: &[0u8; 4],
+            contents: &vec![0u8; bytes],
             usage: wgpu::BufferUsages::STORAGE,
         });
     Scratch(buffer)

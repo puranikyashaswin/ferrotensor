@@ -4,19 +4,16 @@
 //! second pass (see flash_attention_decode_split.wgsl).
 
 use super::{
-    dummy_storage, immediate_params, uniform, Arg, AttentionOptions, ComputeEngine, Kernel,
+    dummy_storage_of, immediate_params, uniform, Arg, AttentionOptions, ComputeEngine, Kernel,
 };
 use crate::{DType, UnifiedTensor, WgpuContext};
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex, PoisonError};
 
-/// Most keys one workgroup takes, fixed by the shader's score storage.
+/// Most keys one workgroup takes: each of its threads has one key. The router
+/// always asks for this many, since a smaller chunk leaves threads idle and
+/// gives the second pass more to add up.
 const MAX_CHUNK: u32 = 128;
-
-/// Fewest keys the router gives one workgroup when it shrinks chunks to fill the GPU.
-const MIN_CHUNK: u32 = 32;
-
-/// Workgroups the router aims for before it stops shrinking chunks.
-// About two per streaming multiprocessor of the A10G. Not tuned yet.
-const FILL_GROUPS: u32 = 160;
 
 /// Most query heads one workgroup takes, fixed by the shader's storage. More
 /// heads on one KV head are cut into parts of at most this many, each with its
@@ -35,9 +32,9 @@ pub(super) const MAX_ROWS: u32 = 31;
 /// Threads of a workgroup, fixed by the shader.
 const THREADS: u32 = 128;
 
-/// Bytes of workgroup memory the split kernel declares: the queries, the
-/// scores, the partial sums, the reduction slots and the chunk statistics.
-const WORKGROUP_BYTES: u32 = 4096 + 4096 + 4096 + 512 + 64;
+/// Most partial sums the outputs of a chunk are added up in: with four, a
+/// thread reads a quarter of the chunk's value rows.
+const MAX_SUMS: u32 = 4;
 
 /// The largest dimension of a dispatch grid.
 const MAX_GROUPS: u32 = 65_535;
@@ -53,6 +50,55 @@ pub(super) struct DecodeShape {
     pub(super) kv_heads: u32,
     pub(super) head_dim: u32,
     pub(super) seq_k: u32,
+}
+
+/// What one compiled pair of split kernels is specialised for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(super) struct Variant {
+    /// The cache holds f16 pairs.
+    half: bool,
+    /// Query heads of a workgroup (`FDS_G`).
+    heads: u32,
+    /// Vec4s of a head (`FDS_D4`).
+    d4: u32,
+    /// Partial sums of the outputs (`FDS_P`).
+    sums: u32,
+}
+
+impl Variant {
+    /// The kernels for `heads` query heads on `kv_heads` KV heads of `head_dim`
+    /// values on a device with `max_bytes` of workgroup memory: as many partial
+    /// sums as fit. `None` when the kernels cannot take the shape or one partial
+    /// sum does not fit.
+    fn of(
+        (heads, kv_heads, head_dim): (u32, u32, u32),
+        half: bool,
+        max_bytes: u32,
+    ) -> Option<Self> {
+        let parts = head_parts(heads, kv_heads)?;
+        if head_dim == 0 || head_dim > MAX_HEAD_DIM || !head_dim.is_multiple_of(4) {
+            return None;
+        }
+        let d4 = head_dim / 4;
+        let with = |sums| Self {
+            half,
+            heads: heads / (kv_heads * parts),
+            d4,
+            sums,
+        };
+        (1..=MAX_SUMS.min(THREADS / d4))
+            .rev()
+            .map(with)
+            .find(|v| v.workgroup_bytes() <= max_bytes)
+    }
+
+    /// Bytes of workgroup memory the kernels declare: the queries, the scores,
+    /// the partial sums, the reduction slots and the chunk statistics.
+    fn workgroup_bytes(self) -> u32 {
+        let queries = self.heads * self.d4;
+        let sums = (self.sums * queries).max(THREADS);
+        16 * queries + 4 * MAX_CHUNK * self.heads + 16 * sums + 4 * THREADS + 64
+    }
 }
 
 /// How a decode call is cut up: the keys the first query row sees, the chunk
@@ -141,17 +187,7 @@ pub(super) fn plan(
     let chunk = match chunk {
         Some(c) if (1..=MAX_CHUNK).contains(&c) => c,
         Some(_) => return None,
-        None => {
-            // A cache of one chunk keeps one pass, with no reduction.
-            let mut c = MAX_CHUNK;
-            while visible > MAX_CHUNK
-                && c > MIN_CHUNK
-                && queries * kv_heads * parts * visible.div_ceil(c) < FILL_GROUPS
-            {
-                c /= 2;
-            }
-            c
-        }
+        None => MAX_CHUNK,
     };
     let chunks = visible.div_ceil(chunk);
     // Grid dimensions: (chunks, kv_heads * parts, queries) and (heads, queries).
@@ -170,44 +206,39 @@ pub(super) fn plan(
 /// The bindings and loads of `k` and `v` for an f32 cache.
 const KV_F32: &str = "\
 @group(0) @binding(1) var<storage, read> fds_k: array<vec4<f32>>;
-@group(0) @binding(2) var<storage, read> fds_v: array<f32>;
+@group(0) @binding(2) var<storage, read> fds_v: array<vec4<f32>>;
 fn fds_load_k(i: u32) -> vec4<f32> { return fds_k[i]; }
-fn fds_load_v(i: u32) -> f32 { return fds_v[i]; }
+fn fds_load_v(i: u32) -> vec4<f32> { return fds_v[i]; }
 ";
 
-/// The bindings and loads of `k` and `v` for an f16 cache: two values per
-/// u32 word, the first in the low half. A key vec4 is one `vec2<u32>`; a
-/// value is picked from its word by the parity of its index.
+/// The bindings and loads of `k` and `v` for an f16 cache: two values per u32
+/// word, the first in the low half, so a vec4 is one `vec2<u32>`.
 const KV_F16: &str = "\
 @group(0) @binding(1) var<storage, read> fds_k: array<vec2<u32>>;
-@group(0) @binding(2) var<storage, read> fds_v: array<u32>;
-fn fds_load_k(i: u32) -> vec4<f32> {
-    let w = fds_k[i];
+@group(0) @binding(2) var<storage, read> fds_v: array<vec2<u32>>;
+fn fds_wide(w: vec2<u32>) -> vec4<f32> {
     return vec4<f32>(unpack2x16float(w.x), unpack2x16float(w.y));
 }
-fn fds_load_v(i: u32) -> f32 {
-    let h = unpack2x16float(fds_v[i >> 1u]);
-    return select(h.x, h.y, (i & 1u) == 1u);
-}
+fn fds_load_k(i: u32) -> vec4<f32> { return fds_wide(fds_k[i]); }
+fn fds_load_v(i: u32) -> vec4<f32> { return fds_wide(fds_v[i]); }
 ";
 
-/// The WGSL of the split kernels, which is a module of its own: the one for
-/// an f16 cache when `half`, else the one for an f32 cache.
-pub(super) fn source(half: bool) -> String {
+/// The WGSL of the split kernels for `v`, which is a module of its own.
+pub(super) fn source(v: Variant) -> String {
+    let shape = format!(
+        "const FDS_G: u32 = {}u;\nconst FDS_D4: u32 = {}u;\nconst FDS_P: u32 = {}u;",
+        v.heads, v.d4, v.sums
+    );
     include_str!("../shaders/flash_attention_decode_split.wgsl")
-        .replace("%FDS_KV%", if half { KV_F16 } else { KV_F32 })
+        .replace("%FDS_SHAPE%", &shape)
+        .replace("%FDS_KV%", if v.half { KV_F16 } else { KV_F32 })
 }
 
-/// Whether the split kernel can read the f16 cache of a layer with these
-/// head counts and this head size (the limits of [`plan`], without a length).
-pub(super) fn half_cache_shape_ok(heads: u32, kv_heads: u32, head_dim: u32) -> bool {
-    head_parts(heads, kv_heads).is_some()
-        && head_dim != 0
-        && head_dim <= MAX_HEAD_DIM
-        && head_dim.is_multiple_of(4)
-}
+/// The compiled split and reduce kernels of one engine, by variant; `None` is
+/// a variant this device refused.
+pub(super) type SplitCache = Mutex<HashMap<Variant, Option<Arc<SplitKernels>>>>;
 
-/// The split and reduce kernels of one engine.
+/// The split and reduce kernels of one variant.
 pub(super) struct SplitKernels {
     split: Kernel,
     reduce: Kernel,
@@ -217,8 +248,8 @@ impl SplitKernels {
     /// Compiles both kernels, or returns why the device refused them.
     // The module is its own, not part of the combined one, so a shader error
     // on one backend costs this route and not the engine.
-    fn compile(ctx: &WgpuContext, immediates: bool, half: bool) -> Result<Self, String> {
-        let mut src = source(half);
+    fn compile(ctx: &WgpuContext, immediates: bool, v: Variant) -> Result<Self, String> {
+        let mut src = source(v);
         if immediates {
             src = immediate_params(&src);
         }
@@ -234,31 +265,40 @@ impl SplitKernels {
 }
 
 impl ComputeEngine {
-    /// The split kernels for an f16 cache when `half`, else for an f32 cache,
-    /// compiled on the first call, or `None` when this device cannot build them.
-    pub(super) fn decode_split_kernels(
-        &self,
-        ctx: &WgpuContext,
-        half: bool,
-    ) -> Option<&SplitKernels> {
-        let cell = if half {
-            &self.decode_split_half
-        } else {
-            &self.decode_split
-        };
-        cell.get_or_init(|| match SplitKernels::compile(ctx, self.immediates, half) {
-            Ok(kernels) => Some(kernels),
-            Err(e) => {
-                log::warn!("split decode attention is off, the earlier kernel runs: {e}");
-                None
-            }
-        })
-        .as_ref()
+    /// The split kernels for `v`, compiled on the first call, or `None` when
+    /// this device cannot build them.
+    fn decode_split_kernels(&self, ctx: &WgpuContext, v: Variant) -> Option<Arc<SplitKernels>> {
+        let mut cache = self
+            .decode_split
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        cache
+            .entry(v)
+            .or_insert_with(|| match SplitKernels::compile(ctx, self.immediates, v) {
+                Ok(kernels) => Some(Arc::new(kernels)),
+                Err(e) => {
+                    log::warn!("split decode attention is off, the earlier kernel runs: {e}");
+                    None
+                }
+            })
+            .clone()
     }
 
-    /// Whether this device has the threads and workgroup memory of the split kernel.
-    pub(super) fn decode_split_fits(&self) -> bool {
-        THREADS <= self.small_m_max_threads && WORKGROUP_BYTES <= self.small_m_max_bytes
+    /// The variant of the split kernels for a layer of `(heads, kv_heads,
+    /// head_dim)`, or `None` when they cannot take it or this device has too
+    /// few threads or too little workgroup memory.
+    fn decode_split_variant(&self, shape: (u32, u32, u32), half: bool) -> Option<Variant> {
+        if THREADS > self.small_m_max_threads {
+            return None;
+        }
+        Variant::of(shape, half, self.small_m_max_bytes)
+    }
+
+    /// Whether the split kernels read the f16 cache of a layer of `(heads,
+    /// kv_heads, head_dim)` on this device. Compiles them on the first call.
+    pub(super) fn decode_split_reads_f16(&self, ctx: &WgpuContext, shape: (u32, u32, u32)) -> bool {
+        self.decode_split_variant(shape, true)
+            .is_some_and(|v| self.decode_split_kernels(ctx, v).is_some())
     }
 
     /// Runs attention of one or a few query rows through the split kernels when
@@ -278,14 +318,17 @@ impl ComputeEngine {
         let cache = if half { DType::FP16 } else { DType::FP32 };
         if [q, out].iter().any(|t| t.dtype != DType::FP32)
             || [k, v].iter().any(|t| t.dtype != cache)
-            || !self.decode_split_fits()
         {
             return false;
         }
         let Some(plan) = plan(shape, opts, chunk) else {
             return false;
         };
-        let Some(kernels) = self.decode_split_kernels(ctx, half) else {
+        let heads = (shape.heads, shape.kv_heads, shape.head_dim);
+        let kernels = self
+            .decode_split_variant(heads, half)
+            .and_then(|v| self.decode_split_kernels(ctx, v));
+        let Some(kernels) = kernels else {
             return false;
         };
         let scale = 1.0 / (shape.head_dim as f32).sqrt();
@@ -310,7 +353,7 @@ impl ComputeEngine {
         let groups = (plan.chunks, shape.kv_heads * plan.parts, queries);
         if plan.chunks == 1 {
             // The kernel writes the output itself; the partial buffers are unused.
-            let (opart, ml) = (dummy_storage(ctx), dummy_storage(ctx));
+            let (opart, ml) = (dummy_storage_of(ctx, 16), dummy_storage_of(ctx, 16));
             self.run(
                 ctx,
                 &kernels.split,
@@ -419,8 +462,7 @@ impl ComputeEngine {
 #[allow(clippy::panic)]
 mod tests {
     use super::{
-        half_cache_shape_ok, head_parts, plan, source, visible_keys, AttentionOptions, DecodeShape,
-        SplitPlan,
+        head_parts, plan, source, visible_keys, AttentionOptions, DecodeShape, SplitPlan, Variant,
     };
 
     fn shape(batch: u32, heads: u32, kv_heads: u32, head_dim: u32, seq_k: u32) -> DecodeShape {
@@ -479,16 +521,13 @@ mod tests {
     }
 
     #[test]
-    fn the_router_shrinks_chunks_until_the_grid_is_full() {
-        // 32 KV heads fill the GPU with the largest chunks.
-        let big = plan(shape(1, 32, 32, 64, 2048), &at(1556, true, 0), None);
-        assert_eq!(big.map(|p| p.chunk), Some(128));
-        // 3 KV heads need smaller chunks, but never below the floor.
-        let small = plan(shape(1, 9, 3, 64, 2048), &at(1556, true, 0), None);
-        assert_eq!(small.map(|p| (p.chunk, p.chunks)), Some((32, 49)));
-        // A cache that fits one chunk stays one chunk.
-        let tiny = plan(shape(1, 9, 3, 64, 2048), &at(100, true, 0), None);
-        assert_eq!(tiny.map(|p| (p.chunk, p.chunks)), Some((128, 1)));
+    fn the_router_gives_every_thread_of_a_chunk_a_key() {
+        let chunks = |shape, pos| {
+            plan(shape, &at(pos, true, 0), None).map(|p: SplitPlan| (p.chunk, p.chunks))
+        };
+        assert_eq!(chunks(shape(1, 32, 32, 64, 2048), 1556), Some((128, 13)));
+        assert_eq!(chunks(shape(1, 9, 3, 64, 2048), 1556), Some((128, 13)));
+        assert_eq!(chunks(shape(1, 9, 3, 64, 2048), 100), Some((128, 1)));
     }
 
     #[test]
@@ -527,12 +566,11 @@ mod tests {
         assert_eq!(head_parts(3, 2), None);
         assert_eq!(head_parts(4, 0), None);
         assert_eq!(head_parts(0, 1), None);
-        // The parts count as workgroups when the router fills the GPU: 2 KV
-        // heads of 16 query heads, 2048 keys.
+        // Muse Glimmer 1.5: 2 KV heads of 16 query heads, 2048 keys.
         let got = plan(shape(1, 32, 2, 128, 4096), &at(3000, true, 2048), None);
         assert_eq!(
             got.map(|p| (p.k_begin, p.k_end, p.chunk, p.chunks, p.parts)),
-            Some((953, 3001, 32, 64, 2))
+            Some((953, 3001, 128, 16, 2))
         );
     }
 
@@ -551,7 +589,6 @@ mod tests {
         // A window of 100 is full from the first row on: 100 keys for each.
         let got = cut(rows(16, 4096), at(120, true, 100), Some(128));
         assert_eq!(got, Some((21, 121, 128, 1)));
-        // 16 rows of 4 workgroups a chunk fill the GPU with the largest chunks.
         let got = cut(rows(16, 4096), at(3000, true, 2048), None);
         assert_eq!(got, Some((953, 3001, 128, 16)));
         // Rows past the cache, rows without causality, and no rows.
@@ -573,90 +610,74 @@ mod tests {
         }
     }
 
-    // The kernels are not in the combined module, so `combined_wgsl_validates`
-    // does not cover them; this keeps a shader error a failure of plain
-    // `cargo test`. Validation includes the uniformity of the barriers.
-    #[test]
-    fn the_split_shader_validates() {
-        validate(
-            &source(false),
-            "split decode attention",
-            naga::valid::Capabilities::empty(),
-        );
-    }
-
-    // The f16 loads use unpack2x16float, which naga 30 gates by this capability;
-    // wgpu grants it from the adapter's `SHADER_F16_IN_F32` downlevel flag.
-    #[test]
-    fn the_f16_split_shader_validates() {
-        let src = source(true);
-        assert!(!src.contains("%FDS_KV%"));
-        validate(
-            &src,
-            "split decode attention over an f16 cache",
-            naga::valid::Capabilities::SHADER_FLOAT16_IN_FLOAT32,
-        );
-    }
-
-    #[test]
-    fn the_f32_shader_needs_no_f16_capability() {
-        let src = source(false);
-        assert!(!src.contains("%FDS_KV%"));
-        assert!(!src.contains("unpack2x16float"));
-    }
-
-    #[test]
-    fn the_split_shader_validates_with_immediates() {
-        for (half, capabilities) in [
-            (false, naga::valid::Capabilities::IMMEDIATES),
-            (
-                true,
-                naga::valid::Capabilities::IMMEDIATES
-                    | naga::valid::Capabilities::SHADER_FLOAT16_IN_FLOAT32,
-            ),
-        ] {
-            let src = super::immediate_params(&source(half));
-            assert!(!src.contains("var<uniform>"));
-            validate(&src, "split decode attention with immediates", capabilities);
-            let module = match naga::front::wgsl::parse_str(&src) {
-                Ok(m) => m,
-                Err(e) => panic!("WGSL parse error:\n{}", e.emit_to_string(&src)),
-            };
-            assert_eq!(
-                naga::valid::ImmediateSlots::size_for_module(&module),
-                super::super::IMMEDIATE_BYTES
-            );
+    /// The shapes the kernels are compiled for in the tests: head layouts of
+    /// 1 to 16 query heads per KV head, and head sizes down to one vec4 and off
+    /// the vec4s a thread loads at once.
+    fn shapes() -> Vec<(u32, u32, u32)> {
+        let mut out = Vec::new();
+        for (heads, kv_heads) in [(4, 4), (9, 3), (8, 2), (14, 2), (8, 1), (9, 1), (32, 2)] {
+            for head_dim in [4, 36, 64, 128] {
+                out.push((heads, kv_heads, head_dim));
+            }
         }
+        out
     }
 
     #[test]
-    fn the_f16_cache_shapes_match_the_plan_limits() {
-        // Groups of 1, 3, 4, 7, 8, 9 and 16 with head sizes 64 and 128 are served.
-        for (heads, kv_heads) in [
-            (4, 4),
-            (9, 3),
-            (8, 2),
-            (14, 2),
-            (7, 1),
-            (8, 1),
-            (9, 1),
-            (32, 2),
-        ] {
-            for head_dim in [64, 128] {
-                assert!(half_cache_shape_ok(heads, kv_heads, head_dim));
-                assert!(plan(
-                    shape(1, heads, kv_heads, head_dim, 64),
-                    &at(10, true, 0),
-                    None
-                )
-                .is_some());
+    fn a_variant_takes_as_many_partial_sums_as_the_device_holds() {
+        let muse = (32, 2, 128);
+        let of = |shape, bytes| Variant::of(shape, false, bytes).map(|v| (v.heads, v.d4, v.sums));
+        // NVIDIA's 48 KB, 32 KB, and the 16 KB every WebGPU adapter offers.
+        assert_eq!(of(muse, 49_152), Some((8, 32, 4)));
+        assert_eq!(of(muse, 32_768), Some((8, 32, 4)));
+        assert_eq!(of(muse, 16_384), Some((8, 32, 1)));
+        assert_eq!(of(muse, 8_192), None);
+        // Every shape the kernels take runs within 16 KB.
+        for shape in shapes() {
+            for (bytes, half) in [(16_384, false), (16_384, true), (49_152, false)] {
+                let v = Variant::of(shape, half, bytes);
+                assert!(v.is_some_and(|v| v.workgroup_bytes() <= bytes), "{shape:?}");
             }
         }
         // An uneven group, no KV heads, and head sizes off 4, zero, over 128.
-        assert!(!half_cache_shape_ok(3, 2, 64));
-        assert!(!half_cache_shape_ok(4, 0, 64));
-        assert!(!half_cache_shape_ok(4, 4, 6));
-        assert!(!half_cache_shape_ok(4, 4, 0));
-        assert!(!half_cache_shape_ok(4, 4, 132));
+        for shape in [(3, 2, 64), (4, 0, 64), (4, 4, 6), (4, 4, 0), (4, 4, 132)] {
+            assert_eq!(Variant::of(shape, true, 49_152), None, "{shape:?}");
+        }
+    }
+
+    // The kernels are not in the combined module, so `combined_wgsl_validates`
+    // does not cover them; this keeps a shader error a failure of plain
+    // `cargo test`. Validation includes the uniformity of the barriers. The f16
+    // loads use unpack2x16float, which naga 30 gates by a capability that wgpu
+    // grants from the adapter's `SHADER_F16_IN_F32` downlevel flag; the f32
+    // kernels must not need it.
+    #[test]
+    fn every_split_shader_validates_with_uniforms_and_with_immediates() {
+        let f16 = naga::valid::Capabilities::SHADER_FLOAT16_IN_FLOAT32;
+        for shape in shapes() {
+            for bytes in [16_384, 49_152] {
+                for (half, needs) in [(false, naga::valid::Capabilities::empty()), (true, f16)] {
+                    let Some(v) = Variant::of(shape, half, bytes) else {
+                        panic!("no variant for {shape:?} in {bytes} bytes");
+                    };
+                    let src = source(v);
+                    assert!(!src.contains("%FDS"), "a placeholder is left");
+                    assert_eq!(src.contains("unpack2x16float"), half);
+                    validate(&src, "split decode attention", needs);
+                    let src = super::immediate_params(&src);
+                    assert!(!src.contains("var<uniform>"));
+                    let needs = needs | naga::valid::Capabilities::IMMEDIATES;
+                    validate(&src, "split decode attention with immediates", needs);
+                    let module = match naga::front::wgsl::parse_str(&src) {
+                        Ok(m) => m,
+                        Err(e) => panic!("WGSL parse error:\n{}", e.emit_to_string(&src)),
+                    };
+                    assert_eq!(
+                        naga::valid::ImmediateSlots::size_for_module(&module),
+                        super::super::IMMEDIATE_BYTES
+                    );
+                }
+            }
+        }
     }
 }
