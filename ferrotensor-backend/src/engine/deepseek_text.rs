@@ -1,0 +1,470 @@
+//! What stands between the matrix products of DeepSeek-V4.1-Flash's layers (see
+//! deepseek_text.wgsl): the copies of the residual stream, attention over positions that a
+//! table names, the pooled store with its index, the rounding of what a cache holds, and
+//! the gate of the n-gram lookups.
+
+use super::muse_layer::{holds, to_u32};
+use super::{grid, groups64, immediate_params, uniform, Arg, ComputeEngine, Kernel, Params};
+use crate::{UnifiedTensor, WgpuContext};
+
+/// Copies of the residual stream.
+pub const DEEPSEEK_COPIES: usize = 4;
+
+/// Numbers that steer a sublayer, for each row: [`DEEPSEEK_COPIES`] weights that merge the
+/// copies, as many for the sublayer's output, and the matrix that mixes the copies.
+pub const DEEPSEEK_MIXES: usize = (2 + DEEPSEEK_COPIES) * DEEPSEEK_COPIES;
+
+/// The most positions that a query reads.
+pub const DEEPSEEK_PLACES: usize = 1024;
+
+/// An unused place in the table of [`ComputeEngine::deepseek_attend`].
+pub const DEEPSEEK_NO_POSITION: u32 = u32::MAX;
+
+/// With this bit an entry of that table is a position of the store and not of the window.
+pub const DEEPSEEK_IN_STORE: u32 = 1 << 31;
+
+fn source() -> String {
+    include_str!("../shaders/deepseek_text.wgsl").to_string()
+}
+
+/// The kernels of one engine.
+pub(super) struct DeepseekTextKernels {
+    mixes: Kernel,
+    merge: Kernel,
+    spread: Kernel,
+    turn: Kernel,
+    attend: Kernel,
+    round: Kernel,
+    scores: Kernel,
+    pool: Kernel,
+    lookup: Kernel,
+}
+
+/// Rows of the residual stream.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct DeepseekStream {
+    /// Rows, one a token.
+    pub rows: usize,
+    /// Values of a copy.
+    pub dim: usize,
+    /// The epsilon under the root of a mean square.
+    pub eps: f32,
+}
+
+/// Vectors whose last values [`ComputeEngine::deepseek_turn`] turns.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct DeepseekVectors {
+    /// Rows, each with angles of its own.
+    pub rows: usize,
+    /// Vectors of a row, such as its heads.
+    pub each: usize,
+    /// Values of a vector.
+    pub dim: usize,
+    /// The values at its end that are turned, neighbours as a pair.
+    pub turned: usize,
+}
+
+/// The formats that the cache and the index are rounded to.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DeepseekRounding {
+    /// FP8 (E4M3), a power of two for every 32 values: the keys of the window.
+    Fp8,
+    /// FP4 (E2M1), a power of two for every 32 values: the index.
+    Fp4,
+    /// FP4, an FP8 value for every 16 values: the pooled store.
+    Fp4ByFp8,
+}
+
+impl ComputeEngine {
+    /// The kernels, compiled on the first call.
+    fn deepseek_text_kernels(&self, ctx: &WgpuContext) -> Result<&DeepseekTextKernels, String> {
+        let compile = || {
+            let mut src = source();
+            if self.immediates {
+                src = immediate_params(&src);
+            }
+            let checks = ctx.shader_checks();
+            let module = ctx.catch_errors(|| checks.module(&ctx.device, "deepseek_text", src))?;
+            let kernel = |name| Kernel::new(ctx, &module, name);
+            ctx.catch_errors(|| DeepseekTextKernels {
+                mixes: kernel("dt_mixes"),
+                merge: kernel("dt_merge"),
+                spread: kernel("dt_spread"),
+                turn: kernel("dt_turn"),
+                attend: kernel("dt_attend"),
+                round: kernel("dt_round"),
+                scores: kernel("dt_scores"),
+                pool: kernel("dt_pool"),
+                lookup: kernel("dt_lookup"),
+            })
+        };
+        let compiled = self.deepseek_text.get_or_init(compile).as_ref();
+        compiled.map_err(|e| {
+            format!("this device cannot build the kernels of DeepSeek's text model: {e}")
+        })
+    }
+
+    /// The numbers that steer a sublayer, [`DEEPSEEK_MIXES`] for each row of `stream`
+    /// (`[rows, copies, dim]`): its projection with `projection` (`[DEEPSEEK_MIXES,
+    /// copies * dim]`), over the row's root mean square, times 3 scales and plus an offset
+    /// each (`coefficients`: the scales, a 0, the offsets), then two sigmoids and `rounds`
+    /// rounds that make the mixing matrix's rows and columns add up to 1.
+    ///
+    /// # Errors
+    /// When a tensor has the wrong size and when this device cannot build the kernel.
+    /// Nothing is recorded then. The other calls fail for the same reasons.
+    pub fn deepseek_mixes(
+        &self,
+        ctx: &WgpuContext,
+        s: &DeepseekStream,
+        stream: &UnifiedTensor,
+        (projection, coefficients): (&UnifiedTensor, &UnifiedTensor),
+        (rounds, eps): (usize, f32),
+    ) -> Result<UnifiedTensor, String> {
+        let all = DEEPSEEK_COPIES * s.dim;
+        holds("the stream", stream, s.rows * all)?;
+        holds("the projection", projection, DEEPSEEK_MIXES * all)?;
+        holds("the coefficients", coefficients, 4 + DEEPSEEK_MIXES)?;
+        let out = UnifiedTensor::empty(ctx, &[s.rows, DEEPSEEK_MIXES]);
+        let words = [to_u32(s.rows)?, to_u32(all / 4)?, to_u32(rounds)?, 0];
+        let params = params(ctx, words, [s.eps.to_bits(), eps.to_bits(), 0, 0]);
+        self.run(
+            ctx,
+            &self.deepseek_text_kernels(ctx)?.mixes,
+            &[
+                (0, &params),
+                (1, stream.buffer()),
+                (2, projection.buffer()),
+                (4, coefficients.buffer()),
+                (7, out.buffer()),
+            ],
+            grid(to_u32(s.rows)?),
+        );
+        Ok(out)
+    }
+
+    /// The input of a sublayer: the copies of `stream` merged with the first numbers of
+    /// `mixes`, which come from the sublayer before, over their root mean square and times
+    /// `weight` (`[dim]`): `[rows, dim]`.
+    ///
+    /// # Errors
+    /// As [`deepseek_mixes`](Self::deepseek_mixes).
+    pub fn deepseek_merge(
+        &self,
+        ctx: &WgpuContext,
+        s: &DeepseekStream,
+        stream: &UnifiedTensor,
+        (mixes, weight): (&UnifiedTensor, &UnifiedTensor),
+    ) -> Result<UnifiedTensor, String> {
+        holds("the stream", stream, s.rows * DEEPSEEK_COPIES * s.dim)?;
+        holds("the mixes", mixes, s.rows * DEEPSEEK_MIXES)?;
+        holds("the norm", weight, s.dim)?;
+        let out = UnifiedTensor::empty(ctx, &[s.rows, s.dim]);
+        let words = [to_u32(s.rows)?, to_u32(s.dim / 4)?, 0, 0];
+        let params = params(ctx, words, [s.eps.to_bits(), 0, 0, 0]);
+        self.run(
+            ctx,
+            &self.deepseek_text_kernels(ctx)?.merge,
+            &[
+                (0, &params),
+                (1, stream.buffer()),
+                (2, weight.buffer()),
+                (4, mixes.buffer()),
+                (8, out.buffer()),
+            ],
+            grid(to_u32(s.rows)?),
+        );
+        Ok(out)
+    }
+
+    /// Mixes the copies of `stream` and adds a sublayer's output `x` (`[rows, dim]`) to
+    /// each, in place.
+    ///
+    /// # Errors
+    /// As [`deepseek_mixes`](Self::deepseek_mixes).
+    pub fn deepseek_spread(
+        &self,
+        ctx: &WgpuContext,
+        s: &DeepseekStream,
+        (x, mixes): (&UnifiedTensor, &UnifiedTensor),
+        stream: &UnifiedTensor,
+    ) -> Result<(), String> {
+        holds("the stream", stream, s.rows * DEEPSEEK_COPIES * s.dim)?;
+        holds("the mixes", mixes, s.rows * DEEPSEEK_MIXES)?;
+        holds("the output", x, s.rows * s.dim)?;
+        let words = [to_u32(s.rows)?, to_u32(s.dim / 4)?, 0, 0];
+        let params = params(ctx, words, [0; 4]);
+        self.run(
+            ctx,
+            &self.deepseek_text_kernels(ctx)?.spread,
+            &[
+                (0, &params),
+                (1, x.buffer()),
+                (4, mixes.buffer()),
+                (8, stream.buffer()),
+            ],
+            groups64(s.rows * s.dim / 4),
+        );
+        Ok(())
+    }
+
+    /// Turns the last values of vectors by the angles of their row, or back, in place.
+    /// `table` has a cosine and a sine for each pair: `[rows, turned / 2, 2]`.
+    ///
+    /// # Errors
+    /// As [`deepseek_mixes`](Self::deepseek_mixes).
+    pub fn deepseek_turn(
+        &self,
+        ctx: &WgpuContext,
+        v: &DeepseekVectors,
+        (table, back): (&UnifiedTensor, bool),
+        vectors: &UnifiedTensor,
+    ) -> Result<(), String> {
+        holds("the vectors", vectors, v.rows * v.each * v.dim)?;
+        holds("the angles", table, v.rows * v.turned)?;
+        if v.turned > v.dim || !v.turned.is_multiple_of(2) {
+            return Err(format!("{v:?} cannot be turned"));
+        }
+        let words = [
+            to_u32(v.rows)?,
+            to_u32(v.each)?,
+            to_u32(v.dim)?,
+            to_u32(v.turned)?,
+        ];
+        let params = params(ctx, words, [u32::from(back), 0, 0, 0]);
+        self.run(
+            ctx,
+            &self.deepseek_text_kernels(ctx)?.turn,
+            &[(0, &params), (4, table.buffer()), (7, vectors.buffer())],
+            groups64(v.rows * v.each * v.turned / 2),
+        );
+        Ok(())
+    }
+
+    /// Attention of `queries` (`[rows, heads, head_dim]`) over the positions that `table`
+    /// (u32 `[rows, places]`) names for each row, in `window` or, with
+    /// [`DEEPSEEK_IN_STORE`], in `store` (`[positions, head_dim]`). A position has one
+    /// vector for all heads, its key and its value. `sinks` has a score for each head that
+    /// takes a part of the softmax and gives nothing.
+    ///
+    /// # Errors
+    /// As [`deepseek_mixes`](Self::deepseek_mixes), and for more than [`DEEPSEEK_PLACES`]
+    /// places.
+    pub fn deepseek_attend(
+        &self,
+        ctx: &WgpuContext,
+        (queries, sinks): (&UnifiedTensor, &UnifiedTensor),
+        (window, store): (&UnifiedTensor, Option<&UnifiedTensor>),
+        table: &UnifiedTensor,
+    ) -> Result<UnifiedTensor, String> {
+        let (&[rows, heads, dim], &[of, places]) = (&queries.shape[..], &table.shape[..]) else {
+            return Err(format!(
+                "queries {:?}, table {:?}",
+                queries.shape, table.shape
+            ));
+        };
+        holds("the sinks", sinks, heads)?;
+        if of != rows || places > DEEPSEEK_PLACES || !dim.is_multiple_of(4) {
+            return Err(format!(
+                "{rows} rows of heads of {dim}, a table of {of} x {places}"
+            ));
+        }
+        let out = UnifiedTensor::empty(ctx, &[rows, heads, dim]);
+        let words = [
+            to_u32(rows)?,
+            to_u32(heads)?,
+            to_u32(dim / 4)?,
+            to_u32(places)?,
+        ];
+        let scale = (dim as f32).sqrt().recip();
+        let params = params(ctx, words, [scale.to_bits(), 0, 0, 0]);
+        let entries: [(u32, &dyn Arg); 7] = [
+            (0, &params),
+            (1, queries.buffer()),
+            (2, window.buffer()),
+            (3, store.unwrap_or(window).buffer()),
+            (4, sinks.buffer()),
+            (6, table.buffer()),
+            (8, out.buffer()),
+        ];
+        let kernel = &self.deepseek_text_kernels(ctx)?.attend;
+        self.run(ctx, kernel, &entries, (to_u32(heads)?, to_u32(rows)?, 1));
+        Ok(out)
+    }
+
+    /// Rounds `values` in place, in groups along their last axis.
+    ///
+    /// # Errors
+    /// As [`deepseek_mixes`](Self::deepseek_mixes), and when the last axis is no multiple of
+    /// a group.
+    pub fn deepseek_round(
+        &self,
+        ctx: &WgpuContext,
+        format: DeepseekRounding,
+        values: &UnifiedTensor,
+    ) -> Result<(), String> {
+        let (size, code) = match format {
+            DeepseekRounding::Fp8 => (32, 0),
+            DeepseekRounding::Fp4 => (32, 1),
+            DeepseekRounding::Fp4ByFp8 => (16, 2),
+        };
+        let all: usize = values.shape.iter().product();
+        holds("the values", values, all)?;
+        if !values.shape.last().is_some_and(|n| n.is_multiple_of(size)) {
+            return Err(format!("{:?} has no whole groups of {size}", values.shape));
+        }
+        let words = [to_u32(all / size)?, to_u32(size / 4)?, code, 0];
+        let params = params(ctx, words, [0; 4]);
+        self.run(
+            ctx,
+            &self.deepseek_text_kernels(ctx)?.round,
+            &[(0, &params), (8, values.buffer())],
+            groups64(all / size),
+        );
+        Ok(())
+    }
+
+    /// The index's scores of the positions of a store: for each of `queries` (`[rows,
+    /// heads, dim]`) and `keys` (`[positions, dim]`) the products of the heads, none below
+    /// 0, weighted by `by_head` (`[rows, heads]`) and added: `[rows, positions]`.
+    ///
+    /// # Errors
+    /// As [`deepseek_mixes`](Self::deepseek_mixes).
+    pub fn deepseek_index_scores(
+        &self,
+        ctx: &WgpuContext,
+        (queries, by_head): (&UnifiedTensor, &UnifiedTensor),
+        keys: &UnifiedTensor,
+    ) -> Result<UnifiedTensor, String> {
+        let (&[rows, heads, dim], &[positions, of]) = (&queries.shape[..], &keys.shape[..]) else {
+            return Err(format!(
+                "queries {:?}, keys {:?}",
+                queries.shape, keys.shape
+            ));
+        };
+        holds("the weights of the heads", by_head, rows * heads)?;
+        if of != dim || !dim.is_multiple_of(4) {
+            return Err(format!("queries of {dim} values and keys of {of}"));
+        }
+        let out = UnifiedTensor::empty(ctx, &[rows, positions]);
+        let words = [
+            to_u32(rows)?,
+            to_u32(heads)?,
+            to_u32(dim / 4)?,
+            to_u32(positions)?,
+        ];
+        let params = params(ctx, words, [0; 4]);
+        self.run(
+            ctx,
+            &self.deepseek_text_kernels(ctx)?.scores,
+            &[
+                (0, &params),
+                (1, queries.buffer()),
+                (2, keys.buffer()),
+                (4, by_head.buffer()),
+                (7, out.buffer()),
+            ],
+            groups64(rows * positions),
+        );
+        Ok(out)
+    }
+
+    /// Every `ratio` rows of `values` (`[rows, dim]`) as one, weighed value by value by the
+    /// softmax of `gates`; rows that do not fill a group are left out.
+    ///
+    /// # Errors
+    /// As [`deepseek_mixes`](Self::deepseek_mixes).
+    pub fn deepseek_pool(
+        &self,
+        ctx: &WgpuContext,
+        (values, gates): (&UnifiedTensor, &UnifiedTensor),
+        ratio: usize,
+    ) -> Result<UnifiedTensor, String> {
+        let &[rows, dim] = &values.shape[..] else {
+            return Err(format!("values {:?} to pool", values.shape));
+        };
+        holds("the gates", gates, rows * dim)?;
+        let groups = rows.checked_div(ratio).unwrap_or(0);
+        if groups == 0 {
+            return Err(format!("{rows} rows to pool in groups of {ratio}"));
+        }
+        let out = UnifiedTensor::empty(ctx, &[groups, dim]);
+        let words = [to_u32(groups)?, to_u32(ratio)?, to_u32(dim)?, 0];
+        let params = params(ctx, words, [0; 4]);
+        self.run(
+            ctx,
+            &self.deepseek_text_kernels(ctx)?.pool,
+            &[
+                (0, &params),
+                (4, values.buffer()),
+                (5, gates.buffer()),
+                (7, out.buffer()),
+            ],
+            groups64(groups * dim),
+        );
+        Ok(out)
+    }
+
+    /// Adds the value of an n-gram lookup to the copies of `stream`, in place, each as far
+    /// as its key matches the copy. `found` is `[rows, copies + 1, dim]`, a key for each
+    /// copy and the value; `weight` (`[copies, dim]`) weighs the match.
+    ///
+    /// # Errors
+    /// As [`deepseek_mixes`](Self::deepseek_mixes).
+    pub fn deepseek_lookup(
+        &self,
+        ctx: &WgpuContext,
+        s: &DeepseekStream,
+        (found, weight): (&UnifiedTensor, &UnifiedTensor),
+        stream: &UnifiedTensor,
+    ) -> Result<(), String> {
+        holds("the stream", stream, s.rows * DEEPSEEK_COPIES * s.dim)?;
+        holds("the lookup", found, s.rows * (DEEPSEEK_COPIES + 1) * s.dim)?;
+        holds("the weights of the match", weight, DEEPSEEK_COPIES * s.dim)?;
+        let words = [to_u32(s.rows)?, to_u32(s.dim / 4)?, 0, 0];
+        let params = params(ctx, words, [s.eps.to_bits(), 0, 0, 0]);
+        self.run(
+            ctx,
+            &self.deepseek_text_kernels(ctx)?.lookup,
+            &[
+                (0, &params),
+                (1, found.buffer()),
+                (2, weight.buffer()),
+                (8, stream.buffer()),
+            ],
+            (DEEPSEEK_COPIES as u32, to_u32(s.rows)?, 1),
+        );
+        Ok(())
+    }
+}
+
+fn params(ctx: &WgpuContext, first: [u32; 4], second: [u32; 4]) -> Params {
+    uniform(ctx, bytemuck::cast_slice(&[first, second]))
+}
+
+#[cfg(test)]
+#[allow(clippy::panic)]
+mod tests {
+    use super::source;
+    use crate::engine::immediate_params;
+
+    #[test]
+    fn the_kernels_validate_with_uniforms_and_with_immediates() {
+        for (src, capabilities) in [
+            (source(), naga::valid::Capabilities::empty()),
+            (
+                immediate_params(&source()),
+                naga::valid::Capabilities::IMMEDIATES,
+            ),
+        ] {
+            let module = match naga::front::wgsl::parse_str(&src) {
+                Ok(module) => module,
+                Err(e) => panic!("{}", e.emit_to_string(&src)),
+            };
+            let flags = naga::valid::ValidationFlags::all();
+            if let Err(e) = naga::valid::Validator::new(flags, capabilities).validate(&module) {
+                panic!("{}", e.emit_to_string(&src));
+            }
+        }
+    }
+}

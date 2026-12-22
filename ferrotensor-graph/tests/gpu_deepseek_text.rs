@@ -1,0 +1,243 @@
+//! DeepSeek-V4.1-Flash's text model at reduced size against the float64 reference of the
+//! released formula, layer by layer.
+//!
+//! ```text
+//! python3 -I scripts/deepseek_reference.py DIR
+//! FERROTENSOR_DEEPSEEK_TEXT_FIXTURE=DIR FERROTENSOR_RUN_GPU_TESTS=1 \
+//!   cargo test -p ferrotensor-graph --test gpu_deepseek_text -- --ignored --test-threads=1
+//! ```
+
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
+mod common;
+
+use ferrotensor_graph::deepseek::engram::DEEPSEEK_V41_FLASH_MULTIPLIERS;
+use ferrotensor_graph::deepseek::text::{DeepseekText, Seen};
+use ferrotensor_loader::deepseek_config::TextConfig;
+use ferrotensor_loader::mx_checkpoint::MxCheckpoint;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+/// The reference's file of expected values.
+struct Expected(Vec<u8>);
+
+impl Expected {
+    fn open(path: &Path) -> Self {
+        Self(std::fs::read(path).unwrap())
+    }
+
+    fn floats(&self, name: &str) -> Vec<f32> {
+        let file = safetensors::SafeTensors::deserialize(&self.0).unwrap();
+        let (values, _) = file.tensor(name).expect(name).data().as_chunks::<4>();
+        values.iter().map(|b| f32::from_le_bytes(*b)).collect()
+    }
+
+    fn integers(&self, name: &str) -> (Vec<i64>, Vec<usize>) {
+        let file = safetensors::SafeTensors::deserialize(&self.0).unwrap();
+        let tensor = file.tensor(name).expect(name);
+        let (values, _) = tensor.data().as_chunks::<8>();
+        let values = values.iter().map(|b| i64::from_le_bytes(*b)).collect();
+        (values, tensor.shape().to_vec())
+    }
+}
+
+/// The largest difference, of the largest value.
+fn apart(got: &[f32], want: &[f32]) -> f64 {
+    assert_eq!(got.len(), want.len());
+    let top = want.iter().fold(0f32, |m, v| m.max(v.abs()));
+    let far = got.iter().zip(want).map(|(a, b)| (a - b).abs());
+    f64::from(far.fold(0f32, f32::max)) / f64::from(top)
+}
+
+/// What a pass over `layers` gives at every step, held against the reference's values for
+/// `level`: the largest difference, and where.
+struct Check<'a> {
+    gpu: &'a common::Gpu,
+    expected: &'a Expected,
+    level: &'a str,
+    worst: (f64, String),
+}
+
+impl Check<'_> {
+    fn see(&mut self, name: &str, seen: Seen<'_>) -> Result<(), String> {
+        let name = format!("{}.{name}", self.level);
+        match seen {
+            Seen::Tensor(t) => {
+                let got = pollster::block_on(t.to_vec(&self.gpu.ctx)).map_err(|e| e.to_string())?;
+                let far = apart(&got, &self.expected.floats(&name));
+                eprintln!("  {name:32} {far:.2e}");
+                if far > self.worst.0 {
+                    self.worst = (far, name);
+                }
+            }
+            Seen::Choice(choice) => {
+                let (want, shape) = self.expected.integers(&name);
+                for (row, (got, want)) in choice.iter().zip(want.chunks(shape[1])).enumerate() {
+                    let seen = want.iter().filter(|v| **v >= 0);
+                    let want: Vec<u32> = seen.map(|v| *v as u32).collect();
+                    assert_eq!(*got, want, "{name}, row {row}");
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+#[test]
+#[ignore = "needs a GPU and FERROTENSOR_DEEPSEEK_TEXT_FIXTURE"]
+fn every_layer_gives_what_the_released_formula_gives() {
+    let Some(dir) = std::env::var_os("FERROTENSOR_DEEPSEEK_TEXT_FIXTURE").map(PathBuf::from) else {
+        eprintln!("FERROTENSOR_DEEPSEEK_TEXT_FIXTURE is not set: skipped");
+        return;
+    };
+    let gpu = common::gpu();
+    // The products on cooperative matrices round to f16.
+    gpu.engine.set_coop_routed(false);
+    let json = std::fs::read_to_string(dir.join("config.json")).unwrap();
+    let config = TextConfig::read(&json).unwrap();
+    let checkpoint = Arc::new(MxCheckpoint::open(dir.join("model.safetensors")).unwrap());
+    let expected = Expected::open(&dir.join("expected.safetensors"));
+    let (multipliers, shape) = expected.integers("hash_multipliers");
+    let multipliers: Vec<Vec<i64>> = multipliers.chunks(shape[1]).map(<[i64]>::to_vec).collect();
+    let load = |layers, experts| {
+        let (on, m) = ((&gpu.ctx, &gpu.engine), multipliers.clone());
+        DeepseekText::load(on, &checkpoint, &config, m, (layers, experts)).unwrap()
+    };
+    let ids: Vec<u32> = expected
+        .integers("input_ids")
+        .0
+        .iter()
+        .map(|v| *v as u32)
+        .collect();
+    let map = expected.integers("token_map").0;
+    let compressed: Vec<i64> = ids.iter().map(|&id| map[id as usize]).collect();
+    let pad = map[2];
+    // Slots for all experts.
+    let model = load(0..config.n_layers, config.n_routed_experts);
+    let hashes = model.hashes(&compressed, pad);
+    let want: Vec<u64> = expected
+        .integers("hash_ids")
+        .0
+        .iter()
+        .map(|v| *v as u64)
+        .collect();
+    assert_eq!(hashes, want, "the rows of the n-gram tables");
+    for (level, rounded) in [("exact", false), ("stores", true)] {
+        let mut check = Check {
+            gpu: &gpu,
+            expected: &expected,
+            level,
+            worst: (0.0, String::new()),
+        };
+        let mut see = |name: &str, seen: Seen<'_>| check.see(name, seen);
+        let logits = model
+            .forward(&ids, (&compressed, pad), rounded, &mut see)
+            .unwrap();
+        let logits = pollster::block_on(logits.to_vec(&gpu.ctx)).unwrap();
+        let far = apart(&logits, &expected.floats(&format!("logits.{level}")));
+        eprintln!(
+            "{level}: {} layers, {} tokens, logits {far:.2e} of the largest apart; the worst on the way {:.2e} in {}",
+            config.n_layers,
+            ids.len(),
+            check.worst.0,
+            check.worst.1
+        );
+        assert!(
+            far < 2e-5 && check.worst.0 < 2e-5,
+            "{level}: {far}, {:?}",
+            check.worst
+        );
+        // The same bits from two runs of layers, cut where the second reads the store and the
+        // choice of the first, with room for as many experts as a token needs.
+        let few = config.n_activated_experts;
+        let (one, two) = (load(0..3, few), load(3..config.n_layers, few));
+        let nothing = &mut |_: &str, _: Seen<'_>| Ok(());
+        let handed = one
+            .run(one.start(&ids).unwrap(), &hashes, rounded, nothing)
+            .unwrap();
+        let handed = two.run(handed, &hashes, rounded, nothing).unwrap();
+        let cut = pollster::block_on(two.logits(&handed).unwrap().to_vec(&gpu.ctx)).unwrap();
+        assert_eq!(cut, logits, "{level}: in two runs of layers");
+    }
+}
+
+/// The published weights, layer after layer, against the reference's pass over them.
+/// `FERROTENSOR_DEEPSEEK_CHECKPOINT` names a directory with the checkpoint's files, in which
+/// only the parts have to be there that the pass reads, and `FERROTENSOR_DEEPSEEK_RUN` one
+/// with `config.json` and the reference's `expected.safetensors`.
+#[test]
+#[ignore = "needs a GPU and parts of the published checkpoint"]
+fn the_published_weights_give_what_the_reference_gives() {
+    let dir = |name: &str| std::env::var_os(name).map(PathBuf::from);
+    let (Some(weights), Some(run)) = (
+        dir("FERROTENSOR_DEEPSEEK_CHECKPOINT"),
+        dir("FERROTENSOR_DEEPSEEK_RUN"),
+    ) else {
+        eprintln!(
+            "FERROTENSOR_DEEPSEEK_CHECKPOINT or FERROTENSOR_DEEPSEEK_RUN is not set: skipped"
+        );
+        return;
+    };
+    let gpu = common::gpu();
+    gpu.engine.set_coop_routed(false);
+    let config = std::fs::read_to_string(run.join("config.json")).unwrap();
+    let config = TextConfig::read(&config).unwrap();
+    let checkpoint = Arc::new(MxCheckpoint::open(&weights).unwrap());
+    let expected = Expected::open(&run.join("expected.safetensors"));
+    let ids: Vec<u32> = expected
+        .integers("input_ids")
+        .0
+        .iter()
+        .map(|v| *v as u32)
+        .collect();
+    let (compressed, pad) = (
+        expected.integers("compressed").0,
+        expected.integers("pad").0[0],
+    );
+    let layers = usize::try_from(expected.integers("layers").0[0]).unwrap();
+    let multipliers = DEEPSEEK_V41_FLASH_MULTIPLIERS.map(|m| m.to_vec()).to_vec();
+    let mut check = Check {
+        gpu: &gpu,
+        expected: &expected,
+        level: "stores",
+        worst: (0.0, String::new()),
+    };
+    let mut handed = None;
+    for l in 0..layers {
+        let start = std::time::Instant::now();
+        // One layer at a time on the device, with the experts of six tokens at most.
+        let (on, m) = ((&gpu.ctx, &gpu.engine), multipliers.clone());
+        let model = DeepseekText::load(on, &checkpoint, &config, m, (l..l + 1, 36)).unwrap();
+        let hashes = model.hashes(&compressed, pad);
+        let want: Vec<u64> = expected
+            .integers("hash_ids")
+            .0
+            .iter()
+            .map(|v| *v as u64)
+            .collect();
+        assert_eq!(hashes, want, "the rows of the n-gram tables");
+        let loaded = start.elapsed();
+        let before = handed.take().unwrap_or_else(|| model.start(&ids).unwrap());
+        let mut see = |name: &str, seen: Seen<'_>| check.see(name, seen);
+        handed = Some(model.run(before, &hashes, true, &mut see).unwrap());
+        eprintln!(
+            "layer {l}: loaded in {:.1} s, run in {:.1} s",
+            loaded.as_secs_f64(),
+            (start.elapsed() - loaded).as_secs_f64()
+        );
+        if l + 1 == config.n_layers {
+            let logits = model.logits(handed.as_ref().unwrap()).unwrap();
+            let logits = pollster::block_on(logits.to_vec(&gpu.ctx)).unwrap();
+            let far = apart(&logits, &expected.floats("logits.stores"));
+            let last = &logits[logits.len() - config.vocab_size..];
+            let best = (0..last.len()).max_by(|&a, &b| last[a].total_cmp(&last[b]));
+            eprintln!("logits {far:.2e} of the largest apart, the next token is {best:?}");
+        }
+    }
+    let (far, name) = &check.worst;
+    eprintln!(
+        "{layers} layers, {} tokens: the worst {far:.2e} in {name}",
+        ids.len()
+    );
+    assert!(*far < 1e-4, "{far} in {name}");
+}

@@ -17,6 +17,7 @@ mod decode_matvec_gen;
 mod decode_matvec_nk;
 mod decode_matvec_wide;
 mod decode_split;
+mod deepseek_text;
 mod draft_conv;
 mod elementwise;
 mod embedding_half;
@@ -54,6 +55,10 @@ mod training;
 pub use attention::{AttentionOptions, RopeFreqs, RopeTableError};
 pub(crate) use coop::{autotune_requested, coop_check_failed};
 pub use coop::{AutotuneReport, CoopConfig, CoopTile, AUTOTUNE_ENV, MIN_ROWS as COOP_MIN_ROWS};
+pub use deepseek_text::{
+    DeepseekRounding, DeepseekStream, DeepseekVectors, DEEPSEEK_COPIES, DEEPSEEK_IN_STORE,
+    DEEPSEEK_MIXES, DEEPSEEK_NO_POSITION, DEEPSEEK_PLACES,
+};
 pub use draft_conv::DraftConvArgs;
 pub use elementwise::ExpGateError;
 pub use flash_coop::FLASH_COOP_ENV;
@@ -551,6 +556,9 @@ pub struct ComputeEngine {
     /// The kernels between the products of a Muse Glimmer layer, compiled the
     /// first time one is needed; `None` inside when the device refused them.
     muse_layer: std::sync::OnceLock<Option<muse_layer::MuseLayerKernels>>,
+    /// What the layers of DeepSeek-V4.1-Flash have between their products, compiled on the
+    /// first use.
+    deepseek_text: std::sync::OnceLock<Result<deepseek_text::DeepseekTextKernels, String>>,
     /// The kernels of a key-value cache in pages.
     paged: paged::PagedKernels,
     /// The kernel that picks the best logits of a row; `None` inside when the device
@@ -729,6 +737,7 @@ impl ComputeEngine {
             q8: q8::Q8Kernels::new(),
             fused_decode: std::sync::OnceLock::new(),
             muse_layer: std::sync::OnceLock::new(),
+            deepseek_text: std::sync::OnceLock::new(),
             paged: paged::PagedKernels::default(),
             top_logits: std::sync::OnceLock::new(),
             draft_conv: std::sync::OnceLock::new(),

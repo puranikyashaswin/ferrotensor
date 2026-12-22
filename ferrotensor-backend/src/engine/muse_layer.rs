@@ -135,7 +135,7 @@ pub struct MuseHeads {
 }
 
 /// Whether `t` is f32 with exactly `want` values, or what it is instead.
-fn holds(name: &str, t: &UnifiedTensor, want: usize) -> Result<(), String> {
+pub(super) fn holds(name: &str, t: &UnifiedTensor, want: usize) -> Result<(), String> {
     let got = t.shape.iter().product::<usize>();
     if t.dtype != DType::FP32 || got != want {
         return Err(format!(
@@ -146,7 +146,7 @@ fn holds(name: &str, t: &UnifiedTensor, want: usize) -> Result<(), String> {
     Ok(())
 }
 
-fn to_u32(n: usize) -> Result<u32, String> {
+pub(super) fn to_u32(n: usize) -> Result<u32, String> {
     u32::try_from(n).map_err(|_| format!("{n} does not fit in a u32"))
 }
 
