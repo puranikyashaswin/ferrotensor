@@ -240,7 +240,10 @@ fn attention_over_pages_matches_f64_for_rows_of_many_sequences() {
                 }
             }
             eprintln!("{shape:?}, window {window}, f16 {f16}: within {worst:.2e}");
-            assert!(worst < 1e-6, "{shape:?}, window {window}: {worst}");
+            // A device with cooperative matrices takes rows that share their pages of f16
+            // together on those, with queries, scores and sums rounded to f16.
+            let limit = if f16 && most.is_none() { 1e-3 } else { 1e-6 };
+            assert!(worst < limit, "{shape:?}, window {window}: {worst}");
         }
     }
 }

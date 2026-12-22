@@ -11,7 +11,7 @@
 use crate::http::{self, Deadline, HttpError, Request, LIMITS};
 use crate::qwen4_run;
 use crate::{new_tokens_within, unmet, KvCacheArgs, ModelArgs, Result, Unmet};
-use clap::Args;
+use clap::{Args, ValueEnum};
 use ferrotensor_backend::DType;
 use ferrotensor_graph::paged::{CacheLimits, Conversations, Drafter};
 use ferrotensor_graph::KvCacheDtype;
@@ -72,6 +72,12 @@ pub struct ServeArgs {
     /// checks them together, which gives the same reply in less time.
     #[arg(long, value_name = "DIR")]
     draft: Option<PathBuf>,
+    /// What the products of the layers compute with. `int8` rounds what goes into each
+    /// product to 8 bits, in groups of 256 values with a scale each; an NVIDIA GPU
+    /// multiplies those twice as fast. The model's answers stay about as good and are not
+    /// word for word the same. For Muse Glimmer in its INT4 build.
+    #[arg(long, value_enum, default_value_t = Activations::Full)]
+    activations: Activations,
     /// Address to listen on. The server has no authentication: any other
     /// address than the loopback default lets everyone who can reach it use
     /// the model.
@@ -129,6 +135,15 @@ pub struct ServeArgs {
     /// gets a file.
     #[arg(long, default_value_t = 16, value_name = "TOKENS")]
     prompt_cache_min_tokens: usize,
+}
+
+/// The numbers that go into the products of a model's layers.
+#[derive(ValueEnum, Clone, Copy, Debug, PartialEq, Eq)]
+enum Activations {
+    /// As the layers before made them.
+    Full,
+    /// Rounded to 8 bits.
+    Int8,
 }
 
 /// The sampling settings of a request that sets none. Where a flag is not given, the

@@ -16,7 +16,8 @@
 //!   subgroup write to different banks.
 //!
 //! The rows of `a` are rounded to f16 once, before the kernel, and put into the order
-//! of the codes ([`rows_source`]), instead of once in every column of tiles. That pass
+//! of the codes and of the tiles ([`rows_source`]), instead of once in every column of
+//! tiles. That pass
 //! also adds up `s`, and divides every group of a row by a power of two that leaves no
 //! value above 1. So the sums `p` can be f16: 256 products of at most 1 stay in its
 //! range, and the centered codes keep them small, which is what their rounding is
@@ -33,6 +34,16 @@
 // for 64 rows and 110.6 ms for 128, with `a` prepared 51.7 and 88.4, and with sums in
 // f16 as well 48.4 and 76.6.
 
+//!
+//! # Rows in 8 bits
+//!
+//! With [`Rows::Eight`] the rows of `a` are whole numbers from -127 to 127, under a scale
+//! for every group of a row that makes its largest value 127, and the matrices are of
+//! 8-bit integers: a tensor core multiplies twice as many of those as of f16. The codes
+//! need nothing but a mask to be bytes, the sums are exact, and all that is lost is the
+//! rounding of `a`. WGSL has no such matrices, so `spirv.rs` changes the types in the
+//! module that naga writes.
+
 use super::loader::{LoaderKind, Q4_SCALES_BINDING};
 use super::{CoopKey, CoopTile, EpilogueKind, COLUMN_TILE_MAP, GROUPED_TILE_MAP};
 use std::fmt::Write as _;
@@ -40,6 +51,15 @@ use std::fmt::Write as _;
 /// The binding of the factors and sums of the rows, where the other kernels of a
 /// product count overflows.
 pub(super) const SUMS_BINDING: u32 = 4;
+
+/// The numbers that the rows of `a` are rounded to.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(in crate::engine) enum Rows {
+    /// f16.
+    Half,
+    /// 8-bit whole numbers under a scale for each group of codes.
+    Eight,
+}
 
 /// Codes a thread loads at once.
 const LOAD: u32 = 32;
@@ -54,11 +74,13 @@ const FRAGMENT: u32 = 64;
 #[derive(Clone, Copy, Debug)]
 struct Sizes {
     tile: CoopTile,
+    /// The numbers of `a`, and so of the matrices.
+    rows: Rows,
     /// 16x16 fragments of a subgroup's block, along M and along N.
     fragments: (u32, u32),
-    /// Vec4s from one staged row to the next: two more than a row holds, against
-    /// bank conflicts. Two are 16 bytes, which a cooperative load must be aligned
-    /// to, its stride included.
+    /// Vec4s from one staged row to the next: 16 bytes more than a row holds, against
+    /// bank conflicts. A cooperative load must be aligned to 16 bytes, its stride
+    /// included.
     pitch: u32,
     /// Loads of codes a thread makes per step.
     loads: u32,
@@ -67,15 +89,28 @@ struct Sizes {
 }
 
 impl Sizes {
-    fn of(tile: CoopTile) -> Self {
+    fn of(tile: CoopTile, rows: Rows) -> Self {
         let threads = tile.threads();
         let blocks = tile.bm * (tile.bk / BLOCK);
         Self {
             tile,
+            rows,
             fragments: (tile.wm / 16, tile.wn / 16),
-            pitch: tile.bk / 4 + 2,
+            pitch: match rows {
+                Rows::Half => tile.bk / 4 + 2,
+                Rows::Eight => tile.bk / 16 + 1,
+            },
             loads: tile.bn * (tile.bk / LOAD) / threads,
             blocks: (blocks, blocks.div_ceil(threads)),
+        }
+    }
+
+    /// The bytes of a vec4 in workgroup memory: of f16, or of 32 bits, which hold 16
+    /// staged values or four sums.
+    fn vec4_bytes(self) -> u32 {
+        match self.rows {
+            Rows::Half => 8,
+            Rows::Eight => 16,
         }
     }
 
@@ -87,15 +122,86 @@ impl Sizes {
 
 /// Workgroup memory in bytes: the staged `a` and codes, and the accumulators of a
 /// group.
-pub(super) fn workgroup_bytes(tile: CoopTile) -> u32 {
-    let sizes = Sizes::of(tile);
-    (tile.bm + tile.bn) * sizes.pitch * 8 + sizes.accumulators() * 8
+pub(super) fn workgroup_bytes(tile: CoopTile, rows: Rows) -> u32 {
+    let sizes = Sizes::of(tile, rows);
+    ((tile.bm + tile.bn) * sizes.pitch + sizes.accumulators()) * sizes.vec4_bytes()
 }
 
-/// The WGSL of the pass that prepares the rows of `a` for a weight in groups of
-/// `group` codes, 32 to 256, entry point `coop_rows`.
-pub(super) fn rows_source(group: u32) -> String {
-    let text = include_str!("../../shaders/coop_rows.wgsl");
+/// What the pass that prepares rows writes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(in crate::engine) enum Prepared {
+    /// The rows as a kernel on matrices of these numbers takes them.
+    For(Rows),
+    /// The rows in 8 bits as the f32 that they stand for, each in its place, for any
+    /// other kernel.
+    InPlace,
+}
+
+/// The lines of `coop_rows.wgsl` that differ between what it writes.
+fn rows_lines(prepared: Prepared) -> [(&'static str, &'static str); 4] {
+    let in_127ths = "    let factor$q = max(most$q, vec4<f32>(1e-30)) / 127.0;
+    let inverse$q = 127.0 / max(most$q, vec4<f32>(1e-30));";
+    match prepared {
+        // The scale is twice the power of two at or below the largest value. The bits of
+        // a power of two and of its inverse add up to twice those of 1.
+        Prepared::For(Rows::Half) => [
+            ("%STORED%", "vec2<u32>"),
+            (
+                "%SCALE%",
+                "    let bits$q = bitcast<vec4<u32>>(most$q);
+    let exponent$q = clamp((bits$q >> vec4<u32>(23u)) + vec4<u32>(1u), vec4<u32>(27u), vec4<u32>(253u));
+    let inverse$q = bitcast<vec4<f32>>((vec4<u32>(254u) - exponent$q) << vec4<u32>(23u));
+    let factor$q = bitcast<vec4<f32>>(exponent$q << vec4<u32>(23u));",
+            ),
+            ("%ROUND%", "rw_rounded"),
+            (
+                "%STORE%",
+                "        let at = li / 4u * 4u * RW_ROWS + $ru;
+        let h = vec4<f32>(
+            rw_part[at][li % 4u],
+            rw_part[at + RW_ROWS][li % 4u],
+            rw_part[at + 2u * RW_ROWS][li % 4u],
+            rw_part[at + 3u * RW_ROWS][li % 4u],
+        );
+        let to = rw_place(row + $ru, first - first % 16u) / 4u + li % 4u;
+        rw_rows[to] = vec2<u32>(pack2x16float(h.xy), pack2x16float(h.zw));",
+            ),
+        ],
+        Prepared::InPlace => [
+            ("%STORED%", "vec4<f32>"),
+            ("%SCALE%", in_127ths),
+            ("%ROUND%", "round"),
+            (
+                "%STORE%",
+                "        rw_rows[((row + $ru) * k + first) / 4u] = v$r * factor$q[$c];",
+            ),
+        ],
+        Prepared::For(Rows::Eight) => [
+            ("%STORED%", "u32"),
+            ("%SCALE%", in_127ths),
+            ("%ROUND%", "round"),
+            // A pair of threads has the 8 values of a word of codes. The first writes those
+            // with an even place, the second the others, 4 words further on.
+            (
+                "%STORE%",
+                "        let at = li / 2u * 2u * RW_ROWS + $ru;
+        let odd = li % 2u;
+        let h = vec2<f32>(rw_part[at][odd], rw_part[at][2u + odd]);
+        let l = vec2<f32>(rw_part[at + RW_ROWS][odd], rw_part[at + RW_ROWS][2u + odd]);
+        let to = rw_place(row + $ru, first - first % 32u) / 4u + li % 8u / 2u + 4u * odd;
+        rw_rows[to] = pack4xI8(vec4<i32>(vec4<f32>(h, l)));",
+            ),
+        ],
+    }
+}
+
+/// The WGSL of the pass that rounds the rows of `a` for a weight in groups of `group`
+/// codes, 16 to 256, entry point `coop_rows`.
+pub(in crate::engine) fn rows_source(group: u32, prepared: Prepared) -> String {
+    let mut text = include_str!("../../shaders/coop_rows.wgsl").to_owned();
+    for (name, line) in rows_lines(prepared) {
+        text = text.replace(name, line);
+    }
     let mut out = String::new();
     // The lines between `%FOR` and `%END` once for each row, or for each four of them.
     let mut lines = text.lines();
@@ -125,12 +231,22 @@ pub(super) fn rows_source(group: u32) -> String {
 }
 
 /// Rows that a workgroup of that pass takes.
-pub(super) const ROWS_AT_ONCE: u32 = 16;
+pub(in crate::engine) const ROWS_AT_ONCE: u32 = 16;
 
-/// The elements that the pass writes for `m` rows of `k` values: of the f16 rows, in
-/// f32s, and of their factors and sums.
-pub(super) fn rows_len((m, k): (usize, usize), group: usize) -> (usize, usize) {
-    ((m * k).div_ceil(2), m.div_ceil(4) * (k / group) * 8)
+/// The elements that the pass writes for `m` rows of `k` values in tiles of `tile` rows:
+/// of the rounded rows, in words of 32 bits, and of their factors and sums.
+pub(super) fn rows_len(
+    (m, k): (usize, usize),
+    tile: usize,
+    group: usize,
+    rows: Rows,
+) -> (usize, usize) {
+    let in_a_word = match rows {
+        Rows::Half => 2,
+        Rows::Eight => 4,
+    };
+    let sums = m.div_ceil(4) * (k / group) * 8;
+    ((m.next_multiple_of(tile) * k).div_ceil(in_a_word), sums)
 }
 
 /// The codes along K that a slice of `tile` has a multiple of, against a weight in
@@ -168,10 +284,27 @@ fn load_codes(sizes: Sizes, set: u32, k0: &str) -> String {
     s
 }
 
-/// Writes the codes in the registers of `set` to the staged tile as f16.
+/// Writes the codes in the registers of `set` to the staged tile as f16, or as bytes:
+/// those with an even place in their word, then the others.
 fn store_codes(sizes: Sizes, set: u32) -> String {
     let (nt, per_row) = (sizes.tile.threads(), sizes.tile.bk / LOAD);
     let mut s = String::new();
+    if sizes.rows == Rows::Eight {
+        for i in 0..sizes.loads {
+            let _ = write!(
+                s,
+                "      {{
+        let idx = li + {off}u;
+        let o = (idx / {per_row}u) * PITCH + (idx % {per_row}u) * 2u;
+        sb[o] = q{set}_{i} & vec4<u32>(0x0F0F0F0Fu);
+        sb[o + 1u] = (q{set}_{i} >> vec4<u32>(4u)) & vec4<u32>(0x0F0F0F0Fu);
+      }}
+",
+                off = i * nt
+            );
+        }
+        return s;
+    }
     for i in 0..sizes.loads {
         let _ = write!(
             s,
@@ -210,6 +343,15 @@ fn store_codes(sizes: Sizes, set: u32) -> String {
 fn load_a(sizes: Sizes, k0: &str) -> String {
     let (nt, per_row) = (sizes.tile.threads(), sizes.tile.bk / BLOCK);
     let (blocks, most) = sizes.blocks;
+    // The rows of a tile stand side by side for each step (see `coop_rows.wgsl`).
+    let load = |i: u32| match sizes.rows {
+        Rows::Half => format!(
+            "let at = (m0 * k + ({k0}) * BM + idx * {BLOCK}u) / 8u;
+          x{i}_0 = a[at];
+          x{i}_1 = a[at + 1u];"
+        ),
+        Rows::Eight => format!("x{i}_0 = a[(m0 * k + ({k0}) * BM) / 16u + idx];"),
+    };
     let mut s = String::new();
     for i in 0..most {
         let _ = write!(
@@ -219,13 +361,12 @@ fn load_a(sizes: Sizes, k0: &str) -> String {
         let gr = m0 + idx / {per_row}u;
         let gk = {k0} + (idx % {per_row}u) * {BLOCK}u;
         if (idx < {blocks}u && gr < m && gk < k) {{
-          let at = (gr * k + gk) / 8u;
-          x{i}_0 = a[at];
-          x{i}_1 = a[at + 1u];
+          {load}
         }}
       }}
 ",
-            off = i * nt
+            off = i * nt,
+            load = load(i),
         );
     }
     s
@@ -237,6 +378,20 @@ fn store_a(sizes: Sizes) -> String {
     let (blocks, most) = sizes.blocks;
     let codes = sizes.tile.bk / LOAD;
     let mut s = String::new();
+    if sizes.rows == Rows::Eight {
+        for i in 0..most {
+            let _ = write!(
+                s,
+                "      if (li + {off}u < {blocks}u) {{
+        let idx = li + {off}u;
+        sa[(idx / {per_row}u) * PITCH + idx % {per_row}u] = x{i}_0;
+      }}
+",
+                off = i * nt,
+            );
+        }
+        return s;
+    }
     for i in 0..most {
         let _ = write!(
             s,
@@ -262,15 +417,20 @@ fn store_a(sizes: Sizes) -> String {
 /// The multiplies of the staged step.
 fn multiply(sizes: Sizes) -> String {
     let (ti, tj) = sizes.fragments;
+    // Along K a matrix of f16 has 16 values, 4 vec4s, and one of bytes 32, 2 vec4s.
+    let (wide, vec4s) = match sizes.rows {
+        Rows::Half => (16, 4),
+        Rows::Eight => (32, 2),
+    };
     let mut s = String::new();
-    for kk in 0..sizes.tile.bk / 16 {
+    for kk in 0..sizes.tile.bk / wide {
         s.push_str("    {\n");
         for i in 0..ti {
             let _ = writeln!(
                 s,
                 "      let fa{i} = coopLoadT<coop_mat16x16<f16, A>>(&sa[(wr + {}u) * PITCH + {}u], PITCH);",
                 i * 16,
-                kk * 4
+                kk * vec4s
             );
         }
         for j in 0..tj {
@@ -278,7 +438,7 @@ fn multiply(sizes: Sizes) -> String {
                 s,
                 "      let fb{j} = coopLoad<coop_mat16x16<f16, B>>(&sb[(wc + {}u) * PITCH + {}u], PITCH);",
                 j * 16,
-                kk * 4
+                kk * vec4s
             );
         }
         for i in 0..ti {
@@ -318,23 +478,36 @@ fn end_group(sizes: Sizes) -> String {
 /// columns.
 fn scale_group(sizes: Sizes) -> String {
     let (ti, tj) = sizes.fragments;
+    // The f16 matrices hold `(q - 8) / 8` for a code `q`, those of bytes `q` itself.
+    let (by_code, by_sum) = match sizes.rows {
+        Rows::Half => ("8.0 * sm.x", "sm.y + by_code"),
+        Rows::Eight => ("sm.x", "sm.y"),
+    };
+    let sums = |at: String| match sizes.rows {
+        Rows::Half => format!("vec4<f32>(cs[{at}])"),
+        Rows::Eight => format!("vec4<f32>(bitcast<vec4<i32>>(cs[{at}]))"),
+    };
     let mut s = String::new();
     for j in 0..tj {
         let _ = write!(
             s,
             "    {{
       let sm = unpack2x16float(scale{j});
-      let by_code = 8.0 * sm.x;
-      let by_sum = sm.y + by_code;
+      let by_code = {by_code};
+      let by_sum = {by_sum};
 "
         );
         for i in 0..ti {
             for h in 0..2 {
-                let _ = writeln!(
-                    s,
-                    "      o{i}_{j}_{h} += (by_code * f{i}_{h}) * vec4<f32>(cs[warp * {}u + {}u + col * 4u + part * 2u]) + by_sum * s{i}_{h};",
+                let at = format!(
+                    "warp * {}u + {}u + col * 4u + part * 2u",
                     ti * tj * FRAGMENT,
                     (i * tj + j) * FRAGMENT + h,
+                );
+                let _ = writeln!(
+                    s,
+                    "      o{i}_{j}_{h} += (by_code * f{i}_{h}) * {} + by_sum * s{i}_{h};",
+                    sums(at)
                 );
             }
         }
@@ -447,10 +620,10 @@ fn declarations(sizes: Sizes) -> String {
         }
     }
     for i in 0..sizes.blocks.1 {
-        let _ = writeln!(
-            s,
-            "  var x{i}_0 = vec4<u32>();\n  var x{i}_1 = vec4<u32>();"
-        );
+        let _ = writeln!(s, "  var x{i}_0 = vec4<u32>();");
+        if sizes.rows == Rows::Half {
+            let _ = writeln!(s, "  var x{i}_1 = vec4<u32>();");
+        }
     }
     for i in 0..ti {
         for h in 0..2 {
@@ -509,12 +682,15 @@ fn write_out(sizes: Sizes) -> String {
 /// is what [`rows_source`] writes.
 /// With `int16` the bits of the codes become f16 through 16-bit integers, else
 /// through `unpack2x16float`, which gives the same values.
-pub(super) fn source(key: CoopKey, lg: u32, int16: bool) -> String {
+///
+/// With [`Rows::Eight`] the text names f16 matrices and loads them from `u32`s:
+/// `spirv.rs` gives them the types they stand for.
+pub(super) fn source(key: CoopKey, (lg, rows): (u32, Rows), int16: bool) -> String {
     debug_assert!(key.transposed_b && key.a_vec4);
     debug_assert_eq!(key.loader, LoaderKind::Plain);
     debug_assert_eq!(key.epilogue, EpilogueKind::AlphaBeta);
     let t = key.tile;
-    let sizes = Sizes::of(t);
+    let sizes = Sizes::of(t, rows);
     let steps = (1 << lg) / t.bk;
     let raster = super::raster_group();
     let (group_const, tile_map) = if key.grouped && raster > 1 {
@@ -522,16 +698,20 @@ pub(super) fn source(key: CoopKey, lg: u32, int16: bool) -> String {
     } else {
         (String::new(), COLUMN_TILE_MAP)
     };
-    let (enable, halves) = if int16 {
-        (
-            "enable wgpu_int16;\n",
-            "bitcast<vec4<f16>>(vec4<u16>(vec4<u32>(w.x, w.x >> 16u, w.y, w.y >> 16u)))",
-        )
-    } else {
-        (
-            "",
-            "vec4<f16>(vec4<f32>(unpack2x16float(w.x), unpack2x16float(w.y)))",
-        )
+    let int16 = int16 && rows == Rows::Half;
+    let enable = if int16 { "enable wgpu_int16;\n" } else { "" };
+    let halves = match (rows, int16) {
+        (Rows::Eight, _) => String::new(),
+        (Rows::Half, true) => {
+            halves("bitcast<vec4<f16>>(vec4<u16>(vec4<u32>(w.x, w.x >> 16u, w.y, w.y >> 16u)))")
+        }
+        (Rows::Half, false) => {
+            halves("vec4<f16>(vec4<f32>(unpack2x16float(w.x), unpack2x16float(w.y)))")
+        }
+    };
+    let (staged, sums) = match rows {
+        Rows::Half => ("f16", "f16"),
+        Rows::Eight => ("u32", "f32"),
     };
     format!(
         "enable f16;
@@ -549,15 +729,10 @@ const BN: u32 = {bn}u;
 const BK: u32 = {bk}u;
 const PITCH: u32 = {pitch}u;
 {group_const}
-var<workgroup> sa: array<vec4<f16>, {sa_len}>;
-var<workgroup> sb: array<vec4<f16>, {sb_len}>;
-var<workgroup> cs: array<vec4<f16>, {cs_len}>;
-
-// The four f16 whose bits are the halves of `w`.
-fn halves(w: vec2<u32>) -> vec4<f16> {{
-  return {halves};
-}}
-
+var<workgroup> sa: array<vec4<{staged}>, {sa_len}>;
+var<workgroup> sb: array<vec4<{staged}>, {sb_len}>;
+var<workgroup> cs: array<vec4<{sums}>, {cs_len}>;
+{halves}
 @compute @workgroup_size({nt})
 fn matmul_coop(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index) li: u32) {{
   let m = params[0].x;
@@ -581,7 +756,7 @@ fn matmul_coop(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_i
   // A thread scales and writes half a column, 8 rows, of each fragment.
   let col = lane % 16u;
   let part = lane / 16u;
-  for (var i = li; i < {FRAGMENT}u; i += {nt}u) {{ cs[i] = vec4<f16>(); }}
+  for (var i = li; i < {FRAGMENT}u; i += {nt}u) {{ cs[i] = vec4<{sums}>(); }}
   workgroupBarrier();
   let zero = coopLoad<coop_mat16x16<f16, C>>(&cs[0], 4u);
 {declarations}{group_loop}{write_out}}}
@@ -603,14 +778,28 @@ fn matmul_coop(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_i
     )
 }
 
+/// The function that makes four f16 of the bits in two `u32`s by `expression`.
+fn halves(expression: &str) -> String {
+    format!(
+        "
+// The four f16 whose bits are the halves of `w`.
+fn halves(w: vec2<u32>) -> vec4<f16> {{
+  return {expression};
+}}
+"
+    )
+}
+
 #[cfg(test)]
 #[allow(clippy::panic)]
 mod tests {
     use super::super::{coop_key, immediate_source, WeightKind};
     use super::*;
 
+    const ROWS: [Rows; 2] = [Rows::Half, Rows::Eight];
+
     fn key(tile: CoopTile, group: u32, n: u32) -> CoopKey {
-        let q4 = (WeightKind::Q4 { words: 1 }, group);
+        let q4 = (WeightKind::Q4 { words: 1 }, group, Rows::Half);
         coop_key(tile, q4, (true, LoaderKind::Plain), (6656, n))
     }
 
@@ -632,10 +821,19 @@ mod tests {
 
     #[test]
     fn the_pass_that_prepares_the_rows_is_valid_for_every_group() {
-        for group in [32, 64, 128, 256] {
-            let src = rows_source(group);
-            assert!(!src.contains('%') || !src.contains("%FOR"), "{src}");
-            assert!(!src.contains('$'), "{src}");
+        let every = [
+            Prepared::For(Rows::Half),
+            Prepared::For(Rows::Eight),
+            Prepared::InPlace,
+        ];
+        for (group, prepared) in [16, 32, 64, 128, 256]
+            .iter()
+            .flat_map(|&group| every.map(|prepared| (group, prepared)))
+        {
+            let src = rows_source(group, prepared);
+            for left in ["%FOR", "%END", "%S", "%R", "$"] {
+                assert!(!src.contains(left), "{src}");
+            }
             validate(&src, "rows", naga::valid::Capabilities::empty());
             validate(
                 &crate::engine::immediate_params(&src),
@@ -643,7 +841,9 @@ mod tests {
                 naga::valid::Capabilities::IMMEDIATES,
             );
         }
-        assert_eq!(rows_len((5, 512), 256), (5 * 256, 2 * 2 * 8));
+        let len = |rows| rows_len((5, 512), 16, 256, rows);
+        assert_eq!(len(Rows::Half), (16 * 256, 2 * 2 * 8));
+        assert_eq!(len(Rows::Eight), (16 * 128, 2 * 2 * 8));
     }
 
     #[test]
@@ -654,16 +854,19 @@ mod tests {
             // Few and many columns, for both walks of the grid.
             for n in [512, 202_048] {
                 let key = key(tile, 256, n);
-                assert_eq!(key.weight, WeightKind::Q4Codes { lg: 8 });
-                let src = source(key, 8, true);
+                let rows = Rows::Half;
+                assert_eq!(key.weight, WeightKind::Q4Codes { lg: 8, rows });
+                let src = source(key, (8, rows), true);
                 validate(&src, &tile.name(), int16);
                 validate(
                     &immediate_source(&src),
                     &tile.name(),
                     int16 | naga::valid::Capabilities::IMMEDIATES,
                 );
-                let src = source(key, 8, false);
-                validate(&src, &tile.name(), naga::valid::Capabilities::empty());
+                for rows in ROWS {
+                    let src = source(key, (8, rows), false);
+                    validate(&src, &tile.name(), naga::valid::Capabilities::empty());
+                }
             }
         }
     }
@@ -673,11 +876,13 @@ mod tests {
     /// workgroup memory one after another.
     #[test]
     fn cooperative_loads_and_every_array_are_aligned_to_16_bytes() {
-        for tile in CoopTile::CODES {
-            let sizes = Sizes::of(tile);
-            // Vec4s of f16, f32, f32 and vec4s of f32.
-            assert!((sizes.pitch * 8).is_multiple_of(16), "{}", tile.name());
-            assert!((sizes.blocks.0 * 4).is_multiple_of(16), "{}", tile.name());
+        for (tile, rows) in CoopTile::CODES
+            .iter()
+            .flat_map(|&tile| ROWS.map(|rows| (tile, rows)))
+        {
+            let sizes = Sizes::of(tile, rows);
+            let pitch = sizes.pitch * sizes.vec4_bytes();
+            assert!(pitch.is_multiple_of(16), "{}", tile.name());
             assert!(tile.bm.is_multiple_of(4), "{}", tile.name());
             // Threads have whole loads, and the blocks of `a` have a thread each.
             assert_eq!(
@@ -686,8 +891,13 @@ mod tests {
                 "{}",
                 tile.name()
             );
-            assert!(workgroup_bytes(tile) <= 48 * 1024, "{}", tile.name());
-            let src = source(key(tile, 256, 512), 8, true);
+            assert!(workgroup_bytes(tile, rows) <= 48 * 1024, "{}", tile.name());
+            if rows == Rows::Eight {
+                // Every vec4 is 16 bytes.
+                continue;
+            }
+            assert!((sizes.blocks.0 * 4).is_multiple_of(16), "{}", tile.name());
+            let src = source(key(tile, 256, 512), (8, rows), true);
             let vec4s = |line: &str| -> u32 {
                 let at = line.rfind(" + ").map_or(0, |i| i + 3);
                 line[at..]

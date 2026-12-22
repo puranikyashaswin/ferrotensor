@@ -698,39 +698,52 @@ pub(super) fn plan_q4(
     target: (u32, bool),
     fits: impl Fn(CoopTile) -> bool,
 ) -> Option<CoopConfig> {
+    if let Some(config) = plan_codes(dims, target.0, &fits) {
+        return Some(config);
+    }
     let (m, k, n) = dims;
-    let usable = |tile: CoopTile, split| fits(tile) && grid_fits(tile, m, n, split);
-    let (times, parts) = Q4_CODES_FILL;
-    let codes_fill = (times * target.0).div_ceil(parts);
-    let tiles = if m <= 16 {
-        [
-            (CoopTile::T16X64_W16X16_K64_C4, codes_fill),
-            (CoopTile::T16X64_W16X16_K64_PF1, Q4_FEW_ROWS_FILL * target.0),
-        ]
-    } else if m <= 32 {
-        [
-            (CoopTile::T32X64_W32X16_K64_C4, codes_fill),
-            (CoopTile::T32X256_W32X64_K32_PF1, target.0),
-        ]
-    } else if m <= 64 {
-        [
-            (CoopTile::T64X128_W32X64_K32_C8, codes_fill),
-            (CoopTile::T64X128_W32X64_K32_DB, target.0),
-        ]
-    } else {
-        [
-            (CoopTile::T64X128_W32X64_K32_C8, codes_fill),
-            (CoopTile::T128X256_W64X64_K32_PF1, target.0),
-        ]
+    let (tile, fill) = match m {
+        ..=16 => (CoopTile::T16X64_W16X16_K64_PF1, Q4_FEW_ROWS_FILL * target.0),
+        17..=32 => (CoopTile::T32X256_W32X64_K32_PF1, target.0),
+        33..=64 => (CoopTile::T64X128_W32X64_K32_DB, target.0),
+        _ => (CoopTile::T128X256_W64X64_K32_PF1, target.0),
     };
-    let small = k < 128 || n < 256;
-    for (tile, fill) in tiles {
-        let split = split_to_fill(tile, dims, fill);
-        if usable(tile, split) && !(small && m > 32) {
-            return Some(CoopConfig { tile, split });
-        }
+    let split = split_to_fill(tile, dims, fill);
+    if fits(tile) && grid_fits(tile, m, n, split) && !(narrow(k, n) && m > 32) {
+        return Some(CoopConfig { tile, split });
     }
     plan(dims, true, target, &fits)
+}
+
+/// Whether a weight is too small for the larger tiles of [`plan_q4`].
+fn narrow(k: u32, n: u32) -> bool {
+    k < 128 || n < 256
+}
+
+/// The configuration of [`plan_q4`] that multiplies the codes of the weight, on a device
+/// for which the router aims at `target` workgroups; `None` where `fits` refuses its tiles.
+/// Over 32 rows the second has half the columns and so half the sums, for matrices of
+/// bytes on a device with 32 KB of workgroup memory.
+pub(super) fn plan_codes(
+    dims: (u32, u32, u32),
+    target: u32,
+    fits: impl Fn(CoopTile) -> bool,
+) -> Option<CoopConfig> {
+    let (m, k, n) = dims;
+    let tiles: &[CoopTile] = match m {
+        ..=16 => &[CoopTile::T16X64_W16X16_K64_C4],
+        17..=32 => &[CoopTile::T32X64_W32X16_K64_C4],
+        _ if narrow(k, n) => &[],
+        _ => &[
+            CoopTile::T64X128_W32X64_K32_C8,
+            CoopTile::T64X64_W32X32_K64_C4,
+        ],
+    };
+    let (times, parts) = Q4_CODES_FILL;
+    tiles.iter().find_map(|&tile| {
+        let split = split_to_fill(tile, dims, (times * target).div_ceil(parts));
+        (fits(tile) && grid_fits(tile, m, n, split)).then_some(CoopConfig { tile, split })
+    })
 }
 
 /// The configuration a product runs with on Metal: [`METAL_TILES`] for every

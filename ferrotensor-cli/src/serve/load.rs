@@ -2,7 +2,7 @@
 //! settings it is released with.
 
 use super::format::ChatFormat;
-use super::ServeArgs;
+use super::{Activations, ServeArgs};
 use crate::{
     adapter_metadata, build_model, load_base, loaded_line, model_id, open_device, restore_adapter,
     unmet, Result,
@@ -144,6 +144,9 @@ type Loaded = (
 /// A model of the Llama, Mistral, Qwen2, Qwen3 or GPT-2 family, with an adapter if one
 /// is given.
 async fn load_llama(args: &ServeArgs) -> Result<Loaded> {
+    if args.activations != Activations::Full {
+        return Err(unmet("--activations is supported for Muse Glimmer only"));
+    }
     if args.draft.is_some() {
         return Err(unmet(
             "--draft is supported for Muse Glimmer only: no other model has a draft head here",
@@ -190,6 +193,7 @@ async fn load_muse(args: &ServeArgs, dir: &Path) -> Result<Loaded> {
         config.vocab_size
     );
     let model = Lfm2ModelBuilder::new(ctx.clone(), engine.clone(), &weights, config.clone())
+        .with_int8_activations(args.activations == Activations::Int8)
         .build_muse(&muse)?;
     let Some(draft) = &args.draft else {
         return Ok((Box::new(model), ctx, engine, tokenizer, config));
@@ -198,7 +202,9 @@ async fn load_muse(args: &ServeArgs, dir: &Path) -> Result<Loaded> {
     let (head, options) = load_draft_config(&dir.join("config.json"))?;
     let mut weights = WeightsContext::new();
     weights.load_model_dir(&dir)?;
+    // The model checks what the head proposes, so the head may round.
     let head = Lfm2ModelBuilder::new(ctx.clone(), engine.clone(), &weights, head)
+        .with_int8_activations(true)
         .build_muse_draft(&options)?;
     let model = DraftedMuse::new(model, head).map_err(unmet)?;
     eprintln!(

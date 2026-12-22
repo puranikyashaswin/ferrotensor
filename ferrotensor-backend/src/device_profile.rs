@@ -69,6 +69,11 @@ pub struct DeviceProfile {
     pub coop_geometry: CoopGeometry,
     /// Whether 16x16 fragments of f16 inputs can also accumulate in f16.
     pub coop_f16_sums: bool,
+    /// Whether kernels on cooperative matrices of bytes run: an NVIDIA GPU with matrices
+    /// of 16x16 in Vulkan, on a device that takes SPIR-V as it is.
+    // wgpu lists no shape that is 32 wide, but the driver has the one of signed bytes
+    // with sums in `i32` on every GPU with tensor cores.
+    pub coop_bytes: bool,
     /// Whether `SHADER_F16` is active on the device.
     pub has_f16: bool,
     /// Whether `SUBGROUP` operations are active on the device.
@@ -157,6 +162,9 @@ impl DeviceProfile {
             subgroup_max_size: info.subgroup_max_size,
             coop_geometry,
             coop_f16_sums: coop_geometry == CoopGeometry::Tile16x16 && has_fragment(16, "f16"),
+            coop_bytes: coop_geometry == CoopGeometry::Tile16x16
+                && crate::adapters::has_matrices_of_bytes(info.backend, info.vendor)
+                && features.contains(wgpu::Features::PASSTHROUGH_SHADERS),
             has_f16,
             has_subgroups,
             has_immediates,

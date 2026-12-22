@@ -121,6 +121,8 @@ pub struct UnifiedTensor {
     /// Element type of the buffer.
     pub dtype: DType,
     q4_group: Option<Q4Group>,
+    /// See [`with_inputs_in_8_bits`](Self::with_inputs_in_8_bits).
+    inputs_in_8_bits: bool,
 }
 
 #[derive(Debug)]
@@ -248,6 +250,7 @@ impl UnifiedTensor {
             shape: shape.to_vec(),
             dtype: DType::FP32,
             q4_group: None,
+            inputs_in_8_bits: false,
         }
     }
 
@@ -276,6 +279,7 @@ impl UnifiedTensor {
             shape: shape.to_vec(),
             dtype,
             q4_group: None,
+            inputs_in_8_bits: false,
         }
     }
 
@@ -308,6 +312,7 @@ impl UnifiedTensor {
             shape: shape.to_vec(),
             dtype,
             q4_group: None,
+            inputs_in_8_bits: false,
         }
     }
 
@@ -373,6 +378,7 @@ impl UnifiedTensor {
             shape: shape.to_vec(),
             dtype,
             q4_group: None,
+            inputs_in_8_bits: false,
         }
     }
 
@@ -533,6 +539,34 @@ impl UnifiedTensor {
         self.q4_group
     }
 
+    /// This 4-bit weight with the products against it taken of inputs that are rounded to
+    /// 8 bits: in every row, each group of values that shares a group of the weight
+    /// becomes whole numbers from -127 to 127 times a 127th of its largest magnitude.
+    ///
+    /// Tensor cores multiply such numbers at twice the rate of f16. The rounding is part of
+    /// the product, so every kernel gives that same product, whatever the number of rows.
+    ///
+    /// # Panics
+    ///
+    /// When this is no 4-bit weight.
+    #[must_use]
+    pub fn with_inputs_in_8_bits(mut self) -> Self {
+        assert!(
+            self.dtype == DType::Q4,
+            "only a 4-bit weight takes inputs rounded to 8 bits, not {:?}",
+            self.dtype
+        );
+        self.inputs_in_8_bits = true;
+        self
+    }
+
+    /// Whether products against this weight round their inputs to 8 bits (see
+    /// [`with_inputs_in_8_bits`](Self::with_inputs_in_8_bits)).
+    #[must_use]
+    pub fn inputs_in_8_bits(&self) -> bool {
+        self.inputs_in_8_bits
+    }
+
     /// Quantises row-major `data` of 2-D `shape` `[k, n]` to the 8-bit
     /// format of [`crate::q8`] as a [`DType::Q8`] tensor of logical shape
     /// `shape` (8.5 bits per weight). Read it with the `*_q8b` matmuls, not
@@ -670,6 +704,7 @@ impl UnifiedTensor {
             shape: new_shape.to_vec(),
             dtype: self.dtype,
             q4_group: self.q4_group,
+            inputs_in_8_bits: self.inputs_in_8_bits,
         }
     }
 
@@ -963,6 +998,7 @@ impl UnifiedTensor {
             shape: shape.to_vec(),
             dtype,
             q4_group: None,
+            inputs_in_8_bits: false,
         }
     }
 }

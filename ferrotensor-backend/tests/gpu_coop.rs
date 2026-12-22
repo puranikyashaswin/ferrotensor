@@ -2207,3 +2207,75 @@ fn coop_q8_matches_scalar_q8_across_layouts_and_shapes() {
         }
     }
 }
+
+/// A weight that takes its inputs in 8 bits gives the product of the rounded inputs and
+/// the exact weight, for any number of rows and on every kernel: matrices of bytes where
+/// the device has them, and the kernels for one row and for f32 after a pass that rounds.
+#[test]
+#[ignore = "needs a GPU; run with --ignored --test-threads=1"]
+fn a_weight_with_inputs_in_8_bits_gives_one_product_on_every_kernel() {
+    let (_lock, g) = gpu();
+    let (k, n) = (1536, 640);
+    let mut worst = 0f64;
+    let mut tiles = 0;
+    for size in [64, 256] {
+        let group = Q4Group::new(size).unwrap();
+        let w = rand_vec(k * n, 1310);
+        let words = q4::quantize(&w, k, n, group).unwrap();
+        let exact = q4::dequantize(&words, k, n, group);
+        let w_t = UnifiedTensor::from_q4_words(&g.ctx, &words, [k, n], group)
+            .unwrap()
+            .with_inputs_in_8_bits();
+        for m in [1, 2, 7, 16, 17, 32, 33, 64, 65, 200, 300] {
+            // Values that no two ways to compute their 8-bit form in f32 round apart:
+            // whole numbers of 127ths of the largest one of their group, plus at most
+            // 0.4 of one. The groups are of very different sizes.
+            let mut a = rand_vec(m * k, 1320 + m as u64);
+            let mut rounded = vec![0f32; m * k];
+            for (at, (a, rounded)) in a.chunks_mut(size).zip(rounded.chunks_mut(size)).enumerate() {
+                let most = (0.5 + 0.49 * a[0].abs()) * 10f32.powi(at as i32 % 12 - 5);
+                (a[0], rounded[0]) = (-most, -most);
+                for (a, rounded) in a.iter_mut().zip(rounded).skip(1) {
+                    let whole = (*a * 126.0).round();
+                    *rounded = whole * most / 127.0;
+                    *a = (whole + 0.4 * (*a * 9999.0).fract()) * most / 127.0;
+                }
+            }
+            let want = cpu_matmul(&rounded, &exact, (m, k, n));
+            let a_t = UnifiedTensor::new(&g.ctx, &a, &[m, k]);
+            let mut check = |out: &UnifiedTensor, what: &str| {
+                let got = pollster::block_on(out.to_vec(&g.ctx)).unwrap();
+                for (got, want) in got.chunks(n).zip(want.chunks(n)) {
+                    let err = max_rel_error(got, want);
+                    assert!(err < 1e-5, "{what}, {m} rows, G={size}: {err:e}");
+                    worst = worst.max(err);
+                }
+            };
+            let out = UnifiedTensor::zeros(&g.ctx, &[m, n]);
+            g.engine
+                .matmul_into(&g.ctx, &a_t, &w_t, &out, Epilogue::STORE);
+            check(&out, "as routed");
+            if ![16, 65].contains(&m) {
+                continue;
+            }
+            for tile in CoopTile::CODES {
+                for split in [1, 3] {
+                    let config = Some(CoopConfig { tile, split });
+                    let tensors = [&a_t, &w_t, &out];
+                    let ran = g.engine.matmul_coop_config_into(
+                        &g.ctx,
+                        false,
+                        tensors,
+                        config,
+                        Epilogue::STORE,
+                    );
+                    if ran.is_ok() {
+                        check(&out, &tile.name());
+                        tiles += 1;
+                    }
+                }
+            }
+        }
+    }
+    eprintln!("within {worst:.2e} of the product, {tiles} times on matrices of bytes");
+}

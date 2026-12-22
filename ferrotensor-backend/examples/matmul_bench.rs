@@ -44,7 +44,8 @@
 //! the same input joined: what the router picks (`"router"`), the few-row form
 //! of the fast matvec for up to 32 rows (`"rows"`: at most `rows` rows in a
 //! dispatch), and the cooperative kernel with every tile of about that height
-//! and every K split that gives a new number of workgroups (`"coop"`). It goes
+//! and every K split that gives a new number of workgroups (`"coop"`). With `--int8`
+//! the weights take their inputs in 8 bits. It goes
 //! over copies as `--q4` does. `gbs` is the weight bytes over `us`, the wall
 //! time per product without kernel timestamps, and `max_rel_diff` the largest
 //! difference from the one-row kernel over the largest value, on the first and
@@ -87,6 +88,7 @@ struct Options {
     q8: bool,
     q4: bool,
     q4_blocks: bool,
+    int8: bool,
     tiles: bool,
     model: Option<String>,
     rows: Vec<usize>,
@@ -102,6 +104,7 @@ fn options() -> Options {
         q8: false,
         q4: false,
         q4_blocks: false,
+        int8: false,
         tiles: false,
         model: None,
         rows: vec![32, 48, 64, 80, 96, 128, 1024],
@@ -123,6 +126,7 @@ fn options() -> Options {
                 o.q4_blocks = true;
                 o.rows = vec![2, 4, 8, 16, 32, 2471];
             }
+            "--int8" => o.int8 = true,
             "--tiles" => o.tiles = true,
             "--model" => o.model = Some(args.next().expect("--model takes a size")),
             "--rows" => {
@@ -681,6 +685,7 @@ fn q4_blocks_main(o: &Options) {
         };
         let copies: Vec<UnifiedTensor> = (0..copies)
             .map(|_| UnifiedTensor::from_q4_words(&ctx, &words, [k, n], group).expect("packed"))
+            .map(|w| if o.int8 { w.with_inputs_in_8_bits() } else { w })
             .collect();
         for &m in &o.rows {
             // A prompt computes the logits of its last row alone.
