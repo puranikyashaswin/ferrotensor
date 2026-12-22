@@ -1,6 +1,6 @@
 //! Staging `a` and `b` from global memory into workgroup memory.
 
-use super::CoopKey;
+use super::{CoopKey, CoopTile};
 
 /// How the weight matrix `b` is stored in global memory before staging into
 /// workgroup `f16` tiles (`sb`).
@@ -11,7 +11,11 @@ pub(in crate::engine) enum WeightKind {
     /// 4-bit affine weights ([`crate::q4`]): 8 nibbles per `u32` followed by
     /// per-group `(scale, min)` packed as f16 pairs; `params[1].z` carries
     /// `log2(group_size)`. Logical `[K, N]` is stored in `[N, K]` order.
-    Q4,
+    Q4 {
+        /// `u32` words of codes (1, 2 or 4) a thread loads at once, all under
+        /// one `(scale, min)`: see [`q4_load_words`].
+        words: u8,
+    },
     /// 8-bit symmetric weights ([`crate::q8`]): 4 signed `i8` codes per `u32`
     /// in blocks of 32 followed by packed f16 scales. Logical `[K, N]` is
     /// stored in `[N, kp]` order where `kp = (K + 31) & !31`.
@@ -43,6 +47,134 @@ pub(in crate::engine) enum LoaderKind {
     // Converted to f16 with the overflow check, as for [`LoaderKind::Plain`]; always read one value
     // at a time, because the neighbours along K are `M` values apart.
     TransposedA,
+}
+
+/// The most `u32` words of 4-bit codes a thread can load at once: 4 or 2 when
+/// every thread of the tile's staging loop gets a whole number of such loads and
+/// each load lies in one group of `group` codes, else 1. `row` is the length of
+/// a stored row, the dimension the codes run along.
+pub(in crate::engine) fn q4_load_words(tile: CoopTile, row: u32, group: u32) -> u8 {
+    let per_thread = tile.bn * tile.bk / tile.threads();
+    let fits = |words: u8| {
+        let codes = 8 * u32::from(words);
+        row.is_multiple_of(codes) && group >= codes && per_thread.is_multiple_of(codes)
+    };
+    [4, 2].into_iter().find(|&words| fits(words)).unwrap_or(1)
+}
+
+/// The binding of the `(scale, min)` words of a 4-bit `b` whose codes are
+/// loaded as vectors: the buffer of `b` again, as single words. Only the plain
+/// loader reads such a `b`, so the slot of the first extra source is free.
+pub(in crate::engine) const Q4_SCALES_BINDING: u32 = SOURCE_BINDING;
+
+/// The declarations a 4-bit `b` adds to the kernel: the binding of its scales
+/// when its codes are loaded as vectors, and the decoding of four codes.
+pub(super) fn q4_helpers(key: CoopKey) -> String {
+    let WeightKind::Q4 { words } = key.weight else {
+        return String::new();
+    };
+    if !key.b_vec8 {
+        return String::new();
+    }
+    let scales = if words > 1 {
+        format!(
+            "@group(0) @binding({Q4_SCALES_BINDING}) var<storage, read> b_scales: array<u32>;\n"
+        )
+    } else {
+        String::new()
+    };
+    format!(
+        "{scales}// The four low codes of `codes` under the scale and minimum `sm`, decoded in
+// f32 and rounded once to f16.
+fn q4_halves(codes: u32, sm: vec2<f32>) -> vec4<f16> {{
+  let q = vec4<f32>(vec4<u32>(codes) & vec4<u32>(0xFu, 0xF0u, 0xF00u, 0xF000u));
+  return vec4<f16>(q * (sm.x * vec4<f32>(1.0, 0.0625, 0.00390625, 0.000244140625)) + sm.y);
+}}
+"
+    )
+}
+
+/// The type of one load of 4-bit codes.
+pub(super) fn q4_type(words: u8) -> &'static str {
+    match words {
+        4 => "vec4<u32>",
+        2 => "vec2<u32>",
+        _ => "u32",
+    }
+}
+
+/// The first scale word of a 4-bit `b`, as `q4_scales`, and the shift from a
+/// storage index to its group, as `q4_lg`.
+pub(super) const Q4_PREAMBLE: &str = "let q4_lg = params[1].z;
+  let q4_groups = (k * n + (1u << q4_lg) - 1u) >> q4_lg;
+  let q4_scales = q4_groups << (q4_lg - 3u);
+";
+
+/// Where load `idx` of a 4-bit staging step comes from and goes: `gn` and `gk`,
+/// the storage index `s` of its first code and the offset `o` of that code in
+/// the staged tile.
+pub(super) fn q4_coords(key: CoopKey, words: u8) -> String {
+    let codes = 8 * u32::from(words);
+    if key.transposed_b {
+        let per_row = key.tile.bk / codes;
+        format!(
+            "      let gn = n0 + idx / {per_row}u;
+      let gk = k0 + (idx % {per_row}u) * {codes}u;
+      let s = gn * k + gk;
+      let o = (idx / {per_row}u) * AP + (idx % {per_row}u) * {codes}u;
+"
+        )
+    } else {
+        let per_row = key.tile.bn / codes;
+        format!(
+            "      let gk = k0 + idx / {per_row}u;
+      let gn = n0 + (idx % {per_row}u) * {codes}u;
+      let s = gk * n + gn;
+      let o = (idx / {per_row}u) * BP + (idx % {per_row}u) * {codes}u;
+"
+        )
+    }
+}
+
+/// Loads the codes at `s` into `codes` and their scale word into `scale` when
+/// `(gk, gn)` is inside the matrix, and zeros otherwise, which decode to zeros.
+pub(super) fn q4_load(words: u8, (codes, scale): (&str, &str)) -> String {
+    let ty = q4_type(words);
+    let shift = 3 + words.trailing_zeros();
+    let scales = if words > 1 { "b_scales" } else { "b" };
+    format!(
+        "      {codes} = {ty}();
+      {scale} = 0u;
+      if (gn < n && gk < k) {{
+        {codes} = b[s >> {shift}u];
+        {scale} = {scales}[q4_scales + (s >> q4_lg)];
+      }}
+"
+    )
+}
+
+/// Decodes the codes `codes` under the scale word `scale` into `sb` from offset
+/// `o`, in address order so that the driver can merge the f16 stores.
+pub(super) fn q4_store(words: u8, (codes, scale): (&str, &str), sb: &str) -> String {
+    let mut out = format!("      let sm = unpack2x16float({scale});\n");
+    for word in 0..usize::from(words) {
+        let codes = if words == 1 {
+            codes.to_string()
+        } else {
+            format!("{codes}.{}", ["x", "y", "z", "w"][word])
+        };
+        for (half, shift) in ["", " >> 16u"].iter().enumerate() {
+            let name = format!("h{word}_{half}");
+            out.push_str(&format!(
+                "      let {name} = q4_halves({codes}{shift}, sm);\n"
+            ));
+            for (i, lane) in ["x", "y", "z", "w"].iter().enumerate() {
+                let at = 8 * word + 4 * half + i;
+                out.push_str(&format!("      {sb}[o + {at}u] = {name}.{lane};\n"));
+            }
+        }
+    }
+    out
 }
 
 /// Most matrices a [`LoaderKind::Sources`] loader reads.
@@ -205,7 +337,7 @@ fn load_a(key: CoopKey, sa: &str) -> String {
 fn load_b(key: CoopKey, sb: &str) -> String {
     match key.weight {
         WeightKind::F16 => load_b_f16(key, sb),
-        WeightKind::Q4 => load_b_q4(key, sb),
+        WeightKind::Q4 { words } => load_b_q4(key, words, sb),
         WeightKind::Q8 => load_b_q8(key, sb),
     }
 }
@@ -270,74 +402,38 @@ fn load_b_f16(key: CoopKey, sb: &str) -> String {
     }
 }
 
-/// Staging a 4-bit affine `b` tile into `sb` as f16.
+/// Staging a 4-bit affine `b` tile into `sb`, each weight decoded in f32 and
+/// rounded once to f16.
 ///
 /// With `b_vec8` the contiguous storage dimension (`k` when `transposed_b`,
-/// `n` otherwise) is a multiple of 8, so each aligned 8-nibble word belongs
-/// to one group (`group_size >= 16`) and shares one `(scale, min)` load.
-fn load_b_q4(key: CoopKey, sb: &str) -> String {
+/// `n` otherwise) is a multiple of 8, so a thread loads `words` whole words of
+/// codes that share one `(scale, min)`; without, one code at a time.
+fn load_b_q4(key: CoopKey, words: u8, sb: &str) -> String {
     let nt = key.tile.threads();
-    let (bn, bk) = (key.tile.bn, key.tile.bk);
-    let preamble = "    let q4_lg = params[1].z;\n    let q4_groups = (k * n + (1u << q4_lg) - 1u) >> q4_lg;\n    let q4_scales = q4_groups << (q4_lg - 3u);\n";
+    let staged = key.tile.bk * key.tile.bn;
     if key.b_vec8 {
-        let ((rows, chunks), coords) = if key.transposed_b {
-            (
-                (bn, bk / 8),
-                "      let gn = n0 + r;\n      let gk = k0 + q * 8u;\n      let s = gn * k + gk;\n      let o = r * AP + q * 8u;\n",
-            )
-        } else {
-            (
-                (bk, bn / 8),
-                "      let gk = k0 + r;\n      let gn = n0 + q * 8u;\n      let s = gk * n + gn;\n      let o = r * BP + q * 8u;\n",
-            )
-        };
-        let count = rows * chunks / nt;
-        format!(
-            "{preamble}    for (var i = 0u; i < {count}u; i++) {{
+        let count = staged / (8 * u32::from(words)) / nt;
+        return format!(
+            "    {Q4_PREAMBLE}    for (var i = 0u; i < {count}u; i++) {{
       let idx = li + i * {nt}u;
-      let r = idx / {chunks}u;
-      let q = idx % {chunks}u;
-{coords}      var p = 0u;
-      var sm_u = 0u;
-      if (gn < n && gk < k) {{
-        p = b[s >> 3u];
-        sm_u = b[q4_scales + (s >> q4_lg)];
-      }}
-      let sm = vec2<f16>(unpack2x16float(sm_u));
-      let sc = vec4<f16>(sm.x);
-      let mn = vec4<f16>(sm.y);
-      let h0 = vec4<f16>(
-        f16(p & 15u),
-        f16((p >> 4u) & 15u),
-        f16((p >> 8u) & 15u),
-        f16((p >> 12u) & 15u)
-      ) * sc + mn;
-      let h1 = vec4<f16>(
-        f16((p >> 16u) & 15u),
-        f16((p >> 20u) & 15u),
-        f16((p >> 24u) & 15u),
-        f16((p >> 28u) & 15u)
-      ) * sc + mn;
-      {sb}[o] = h0.x;
-      {sb}[o + 1u] = h0.y;
-      {sb}[o + 2u] = h0.z;
-      {sb}[o + 3u] = h0.w;
-      {sb}[o + 4u] = h1.x;
-      {sb}[o + 5u] = h1.y;
-      {sb}[o + 6u] = h1.z;
-      {sb}[o + 7u] = h1.w;
-    }}
-"
-        )
+{coords}      var codes = {ty}();
+      var scale = 0u;
+{load}{store}    }}
+",
+            coords = q4_coords(key, words),
+            ty = q4_type(words),
+            load = q4_load(words, ("codes", "scale")),
+            store = q4_store(words, ("codes", "scale"), sb),
+        );
+    }
+    let count = staged / nt;
+    let coords = if key.transposed_b {
+        "      let r = idx / BK;\n      let q = idx % BK;\n      let gn = n0 + r;\n      let gk = k0 + q;\n      let s = gn * k + gk;\n      let o = r * AP + q;\n"
     } else {
-        let count = bk * bn / nt;
-        let coords = if key.transposed_b {
-            "      let r = idx / BK;\n      let q = idx % BK;\n      let gn = n0 + r;\n      let gk = k0 + q;\n      let s = gn * k + gk;\n      let o = r * AP + q;\n"
-        } else {
-            "      let r = idx / BN;\n      let q = idx % BN;\n      let gk = k0 + r;\n      let gn = n0 + q;\n      let s = gk * n + gn;\n      let o = r * BP + q;\n"
-        };
-        format!(
-            "{preamble}    for (var i = 0u; i < {count}u; i++) {{
+        "      let r = idx / BN;\n      let q = idx % BN;\n      let gk = k0 + r;\n      let gn = n0 + q;\n      let s = gk * n + gn;\n      let o = r * BP + q;\n"
+    };
+    format!(
+        "    {Q4_PREAMBLE}    for (var i = 0u; i < {count}u; i++) {{
       let idx = li + i * {nt}u;
 {coords}      var v = 0.0;
       if (gn < n && gk < k) {{
@@ -349,8 +445,7 @@ fn load_b_q4(key: CoopKey, sb: &str) -> String {
       {sb}[o] = f16(clamp(v, -F16_MAX, F16_MAX));
     }}
 "
-        )
-    }
+    )
 }
 
 /// Staging an 8-bit symmetric `b` tile into `sb` as f16.

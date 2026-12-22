@@ -288,7 +288,7 @@ impl TuneKey {
     fn line_key(&self) -> String {
         let weight = match self.weight {
             WeightKind::F16 => "",
-            WeightKind::Q4 => ";weight=q4",
+            WeightKind::Q4 { .. } => ";weight=q4",
             WeightKind::Q8 => ";weight=q8",
         };
         format!(

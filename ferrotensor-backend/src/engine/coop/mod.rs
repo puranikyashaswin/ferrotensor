@@ -27,7 +27,7 @@
 //! candidates where they run, when `FERROTENSOR_AUTOTUNE=1`. This file holds
 //! the kernel template, the cache of compiled kernels and the engine methods.
 
-use super::{grid, immediate_params, uniform, ComputeEngine, Epilogue, Kernel};
+use super::{grid, immediate_params, uniform, Arg, ComputeEngine, Epilogue, Kernel};
 use crate::kernel_timing::KernelLabel;
 use crate::shader_checks::ShaderChecks;
 use crate::{DType, ReadbackError, UnifiedTensor, WgpuContext};
@@ -38,6 +38,9 @@ use std::time::Instant;
 
 mod autotune;
 mod autotune_cache;
+#[cfg(test)]
+#[allow(clippy::expect_used, clippy::panic)]
+mod emulate;
 mod epilogue;
 mod fused;
 mod loader;
@@ -53,9 +56,10 @@ use epilogue::{poison, store_fragment};
 pub(super) use epilogue::{EpilogueKind, BIAS_BINDING, FIRST_BINDING, MAX_SEGMENTS};
 use fused::params_vec4s;
 pub(super) use fused::{params_vec4s as kind_params_vec4s, reference_source};
+use loader::Q4_SCALES_BINDING;
 pub(super) use loader::{LoaderKind, WeightKind, MAX_SOURCES, SOURCE_BINDING};
 use mainloop::main_loop;
-use plan::{grid_fits, plan, plan_fused, plan_metal, split_k};
+use plan::{grid_fits, plan, plan_fused, plan_metal, plan_q4, split_k};
 use tiles::PAD;
 pub use tiles::{CoopConfig, CoopTile};
 
@@ -80,11 +84,12 @@ fn shape_routes(dtype: DType, (m, k, n): (u32, u32, u32)) -> bool {
 }
 
 /// The cooperative-matrix weight loader for `dtype`, or `None` for dtypes
-/// the kernel does not read (f32).
+/// the kernel does not read (f32). [`coop_key`] settles how many 4-bit codes a
+/// thread loads at once, which depends on the tile.
 fn weight_kind(dtype: DType) -> Option<WeightKind> {
     match dtype {
         DType::FP16 => Some(WeightKind::F16),
-        DType::Q4 => Some(WeightKind::Q4),
+        DType::Q4 => Some(WeightKind::Q4 { words: 1 }),
         DType::Q8 => Some(WeightKind::Q8),
         DType::FP32 => None,
     }
@@ -100,7 +105,7 @@ fn weight_kind(dtype: DType) -> Option<WeightKind> {
 fn sb_transposed(weight: WeightKind, transposed_b: bool) -> bool {
     match weight {
         WeightKind::F16 => transposed_b,
-        WeightKind::Q4 | WeightKind::Q8 => !transposed_b,
+        WeightKind::Q4 { .. } | WeightKind::Q8 => !transposed_b,
     }
 }
 
@@ -199,6 +204,9 @@ pub(super) struct Coop {
     /// The autotuner; `None` unless `FERROTENSOR_AUTOTUNE` asks for it on a
     /// device that routes matmuls here and times dispatches.
     tuner: Option<Mutex<Tuner>>,
+    /// Whether loops stand in for the cooperative matrices (see `emulate`).
+    #[cfg(test)]
+    emulated: bool,
 }
 
 /// The adapter line of the autotune cache file for `ctx`: what a cached
@@ -223,16 +231,22 @@ pub(crate) fn coop_check_failed(ctx: &WgpuContext) -> bool {
     .is_some_and(|verdict| matches!(verdict, selfcheck::Verdict::Fail(_)))
 }
 
-/// The kernel `tile` runs a product with `b` stored as `weight` and staged
-/// with `sb` orientation `sb_t`, `a` read by `loader` (`Plain` or
-/// `TransposedA`), and K and N of `(k, n)`.
+/// The kernel `tile` runs a product with `b` stored as `weight` (a 4-bit one in
+/// groups of `q4_group` codes) and staged with `sb` orientation `sb_t`, `a` read
+/// by `loader` (`Plain` or `TransposedA`), and K and N of `(k, n)`.
 fn coop_key(
     tile: CoopTile,
-    weight: WeightKind,
+    (weight, q4_group): (WeightKind, u32),
     (sb_t, loader): (bool, LoaderKind),
     (k, n): (u32, u32),
 ) -> CoopKey {
     let b_row = if sb_t { k } else { n };
+    let weight = match weight {
+        WeightKind::Q4 { .. } => WeightKind::Q4 {
+            words: loader::q4_load_words(tile, b_row, q4_group),
+        },
+        other => other,
+    };
     CoopKey {
         tile,
         transposed_b: sb_t,
@@ -291,20 +305,26 @@ impl Coop {
         if policy == crate::adapters::CoopPolicy::Off {
             return None;
         }
+        let forced = policy == crate::adapters::CoopPolicy::Forced;
+        Some(Self::with(ctx, target, frag, forced))
+    }
+
+    /// The kernels for `ctx` on hardware fragments of size `frag`.
+    fn with(ctx: &WgpuContext, target: u32, frag: Frag, forced: bool) -> Self {
         let profile = ctx.profile();
         let tuner = Tuner::from_env(
             &|name| std::env::var(name).ok(),
             (true, ctx.has_timestamps()),
             || adapter_header(ctx),
         );
-        Some(Self {
+        Self {
             kernels: Mutex::new(HashMap::new()),
             fused_reduce: Mutex::new(HashMap::new()),
             overflows: UnifiedTensor::zeros(ctx, &[1]),
             frag,
             flash: Some(super::flash_coop::FlashCoop::new(frag)),
             routed: AtomicBool::new(true),
-            forced: policy == crate::adapters::CoopPolicy::Forced,
+            forced,
             refused: AtomicBool::new(false),
             target,
             tuned: profile.is_discrete(),
@@ -312,7 +332,9 @@ impl Coop {
             max_threads: profile.max_workgroup_threads,
             immediates: ctx.uses_immediates(),
             tuner: tuner.map(Mutex::new),
-        })
+            #[cfg(test)]
+            emulated: false,
+        }
     }
 
     fn tuner(&self) -> Option<MutexGuard<'_, Tuner>> {
@@ -376,6 +398,21 @@ impl Coop {
         }
     }
 
+    /// As [`planned`](Self::planned) for a product against a `weight` staged
+    /// with orientation `sb_t`.
+    fn planned_for(
+        &self,
+        dims: (u32, u32, u32),
+        (weight, sb_t): (WeightKind, bool),
+        fits: impl Fn(CoopTile) -> bool,
+    ) -> Option<CoopConfig> {
+        let q4 = matches!(weight, WeightKind::Q4 { .. });
+        if q4 && sb_t && self.tuned && self.frag == Frag::Sixteen {
+            return plan_q4(dims, (self.target, self.tuned), fits);
+        }
+        self.planned(dims, sb_t, fits)
+    }
+
     /// As [`planned`](Self::planned) for a weight gradient (`LoaderKind::TransposedA`).
     // The measured rows and the step rule are keyed on the `k` and `n` of a weight, and here `k` is
     // the token count and the weight is `m x n`, so the same key stands for another product (the
@@ -430,6 +467,10 @@ impl Coop {
             let mut src = source_with(key, self.frag);
             if self.immediates {
                 src = immediate_source(&src);
+            }
+            #[cfg(test)]
+            if self.emulated {
+                src = emulate::emulated(&src);
             }
             let checks = if unchecked {
                 ShaderChecks {
@@ -624,7 +665,7 @@ impl ComputeEngine {
                     c.split
                 ));
             }
-            None => coop.planned(dims, sb_t, fits),
+            None => coop.planned_for(dims, (weight, sb_t), fits),
         };
         let Some(config) = config else {
             return Err(format!(
@@ -665,26 +706,11 @@ impl ComputeEngine {
         let planned = if loader == LoaderKind::TransposedA {
             coop.planned_dw(dims, fits)
         } else {
-            coop.planned(dims, sb_t, fits)
+            coop.planned_for(dims, (weight, sb_t), fits)
         };
-        let Some(mut config) = planned else {
+        let Some(config) = planned else {
             return false;
         };
-        // A 4-bit row of bk = 32 is only 16 bytes (half an L2 sector); with
-        // bk = 64 each row read spans a full 32-byte sector and one group of 64.
-        if weight == WeightKind::Q4
-            && loader == LoaderKind::Plain
-            && sb_t
-            && coop.tuned
-            && dims.0 > 256
-            && dims.1 >= 128
-            && dims.2 >= 256
-        {
-            let k64 = CoopTile::T128X128_W64X32_K64_PF1;
-            if coop.fits(k64, sb_t) && grid_fits(k64, dims.0, dims.2, config.split) {
-                config.tile = k64;
-            }
-        }
         let (config, tune) = coop.autotuned_weight(
             ctx,
             sb_t,
@@ -829,7 +855,8 @@ impl ComputeEngine {
         let sb_t = sb_transposed(weight, transposed_b);
         let tile = config.tile;
         let (split, kps) = split_k(k, tile.bk, config.split);
-        let key = coop_key(tile, weight, (sb_t, loader), (k, n));
+        let q4_group = b.q4_group().map_or(0, |g| g.size() as u32);
+        let key = coop_key(tile, (weight, q4_group), (sb_t, loader), (k, n));
         let compiling = Instant::now();
         let kernel = coop.kernel(ctx, key, m);
         if tune.is_some() {
@@ -843,7 +870,7 @@ impl ComputeEngine {
         let kernel_ep = if split == 1 { ep } else { Epilogue::STORE };
         let (alpha, beta) = (kernel_ep.alpha.to_bits(), kernel_ep.beta.to_bits());
         let q4_lg = match weight {
-            WeightKind::Q4 => b.q4_group().map_or(6, |g| g.size().trailing_zeros()),
+            WeightKind::Q4 { .. } => q4_group.trailing_zeros(),
             WeightKind::F16 | WeightKind::Q8 => 0,
         };
         let words = [m, k, n, kps, alpha, beta, q4_lg, 0];
@@ -854,45 +881,32 @@ impl ComputeEngine {
                 (LoaderKind::TransposedA, _, _) => "aT@b",
                 (_, WeightKind::F16, false) => "a@b",
                 (_, WeightKind::F16, true) => "a@bT",
-                (_, WeightKind::Q4, false) => "a@b(q4)",
-                (_, WeightKind::Q4, true) => "a@bT(q4)",
+                (_, WeightKind::Q4 { .. }, false) => "a@b(q4)",
+                (_, WeightKind::Q4 { .. }, true) => "a@bT(q4)",
                 (_, WeightKind::Q8, false) => "a@b(q8)",
                 (_, WeightKind::Q8, true) => "a@bT(q8)",
             },
             size_class: if m <= 256 { "m<=256" } else { "m>256" },
         };
         let (gx, gy) = tile.groups(m, n);
+        let product = |out: &UnifiedTensor, split: u32| {
+            let mut entries: Vec<(u32, &dyn Arg)> = vec![
+                (0, a.buffer()),
+                (1, b.buffer()),
+                (2, out.buffer()),
+                (3, &params),
+                (4, coop.overflows.buffer()),
+            ];
+            if matches!(key.weight, WeightKind::Q4 { words } if words > 1) {
+                entries.push((Q4_SCALES_BINDING, b.buffer()));
+            }
+            self.run_tagged(ctx, &kernel, label, &entries, (gx, gy, split), tune);
+        };
         if split == 1 {
-            self.run_tagged(
-                ctx,
-                &kernel,
-                label,
-                &[
-                    (0, a.buffer()),
-                    (1, b.buffer()),
-                    (2, out.buffer()),
-                    (3, &params),
-                    (4, coop.overflows.buffer()),
-                ],
-                (gx, gy, 1),
-                tune,
-            );
+            product(out, 1);
         } else {
             let parts = UnifiedTensor::empty(ctx, &[split as usize, m as usize, n as usize]);
-            self.run_tagged(
-                ctx,
-                &kernel,
-                label,
-                &[
-                    (0, a.buffer()),
-                    (1, b.buffer()),
-                    (2, parts.buffer()),
-                    (3, &params),
-                    (4, coop.overflows.buffer()),
-                ],
-                (gx, gy, split),
-                tune,
-            );
+            product(&parts, split);
             let len = m * n;
             let params = uniform(
                 ctx,
@@ -996,7 +1010,9 @@ pub(super) fn source_with(key: CoopKey, frag: Frag) -> String {
     };
     let extra_bindings =
         loader::bindings(key.loader, key.a_vec4) + &epilogue::bindings(key.epilogue);
-    let helpers = loader::helpers(key.loader, key.a_vec4) + &epilogue::helpers(key.epilogue);
+    let helpers = loader::helpers(key.loader, key.a_vec4)
+        + &epilogue::helpers(key.epilogue)
+        + &loader::q4_helpers(key);
     format!(
         "enable f16;
 enable wgpu_cooperative_matrix;
@@ -1047,10 +1063,10 @@ fn matmul_coop(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_i
         params_len = params_vec4s(key.loader, key.epilogue),
         poison = poison(key.epilogue),
         a_ty = if key.a_vec4 { "vec4<f32>" } else { "f32" },
-        b_ty = if key.weight == WeightKind::F16 && key.b_vec8 {
-            "vec4<u32>"
-        } else {
-            "u32"
+        b_ty = match key.weight {
+            WeightKind::F16 if key.b_vec8 => "vec4<u32>",
+            WeightKind::Q4 { words } if key.b_vec8 => loader::q4_type(words),
+            _ => "u32",
         },
         bm = t.bm,
         bn = t.bn,
@@ -1653,6 +1669,24 @@ mod tests {
     }
 
     #[test]
+    fn a_thread_loads_the_most_4_bit_codes_that_share_one_scale() {
+        use super::loader::q4_load_words;
+        // 32 codes a thread and step: one vec4 for Muse's rows of 6656 codes
+        // in groups of 256.
+        let k64 = CoopTile::T128X128_W64X32_K64_PF1;
+        assert_eq!(k64.bn * k64.bk / k64.threads(), 32);
+        assert_eq!(q4_load_words(k64, 6656, 256), 4);
+        // 16 codes a thread and step: half of that.
+        let db = CoopTile::T128X128_W64X32_K32_PF;
+        assert_eq!(db.bn * db.bk / db.threads(), 16);
+        assert_eq!(q4_load_words(db, 6656, 256), 2);
+        // Groups of 16, and rows that are not whole vec4s or vec2s.
+        assert_eq!(q4_load_words(k64, 6656, 16), 2);
+        assert_eq!(q4_load_words(k64, 6656 + 16, 64), 2);
+        assert_eq!(q4_load_words(k64, 6656 + 8, 64), 1);
+    }
+
+    #[test]
     fn q4_and_q8_shapes_route_and_orient_sb_along_their_contiguous_axis() {
         for dtype in [DType::Q4, DType::Q8] {
             for m in [2, 16, 17, 256, 512] {
@@ -1662,8 +1696,9 @@ mod tests {
             assert!(!shape_routes(dtype, (32, 8, 2048)), "{dtype:?} k<16");
             assert!(!shape_routes(dtype, (32, 2048, 8)), "{dtype:?} n<16");
         }
-        assert!(super::sb_transposed(WeightKind::Q4, false));
-        assert!(!super::sb_transposed(WeightKind::Q4, true));
+        let q4 = WeightKind::Q4 { words: 1 };
+        assert!(super::sb_transposed(q4, false));
+        assert!(!super::sb_transposed(q4, true));
         assert!(super::sb_transposed(WeightKind::Q8, false));
         assert!(!super::sb_transposed(WeightKind::Q8, true));
         assert!(!super::sb_transposed(WeightKind::F16, false));
@@ -1676,10 +1711,21 @@ mod tests {
             CoopTile::ALL[0],
             CoopTile::ALL[4],
             CoopTile::PIPELINED[0],
+            CoopTile::T128X128_W64X32_K64_PF1,
+            CoopTile::FEW_ROWS[0],
             CoopTile::METAL_ONLY[0],
         ];
-        for weight in [WeightKind::Q4, WeightKind::Q8] {
+        let q4 = |words: u8| WeightKind::Q4 { words };
+        for weight in [q4(1), q4(2), q4(4), WeightKind::Q8] {
             for &tile in &tiles {
+                // A tile whose threads do not get whole loads of this width.
+                let codes = match weight {
+                    WeightKind::Q4 { words } => 8 * u32::from(words),
+                    _ => 8,
+                };
+                if !(tile.bn * tile.bk / tile.threads()).is_multiple_of(codes) {
+                    continue;
+                }
                 for transposed_b in [false, true] {
                     for b_vec8 in [false, true] {
                         let key = CoopKey {
@@ -1698,10 +1744,15 @@ mod tests {
                             Frag::Sixteen
                         };
                         let src = source_with(key, frag);
+                        let b_type = match weight {
+                            WeightKind::Q4 { words } if b_vec8 => super::loader::q4_type(words),
+                            _ => "u32",
+                        };
                         assert!(
-                            src.contains("var<storage, read> b: array<u32>;"),
+                            src.contains(&format!("var<storage, read> b: array<{b_type}>;")),
                             "{key:?} {frag:?}"
                         );
+                        assert_eq!(src.contains("b_scales"), b_type != "u32", "{key:?}");
                         assert_eq!(
                             src.contains("var pb0"),
                             tile.prefetch && b_vec8,

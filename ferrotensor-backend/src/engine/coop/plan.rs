@@ -670,6 +670,46 @@ pub(super) fn plan_fused(
     plan_with(dims, transposed_b, target, (&LARGE_M_TILES, small), fits)
 }
 
+/// How many times the router's target of workgroups a product of few rows
+/// against a 4-bit weight aims for. Such a product is bounded by global memory,
+/// so what counts is the bytes on their way to the GPU: a tile of
+/// [`CoopTile::FEW_ROWS`] keeps 2 KiB of codes in flight, where 800 GB/s at a
+/// latency of about 1.5 us needs over 1 MB in all. An estimate, not measured.
+const Q4_FEW_ROWS_FILL: u32 = 4;
+
+/// The configuration a product runs with against a 4-bit weight whose codes run
+/// along K (`a @ b`), on a discrete GPU.
+///
+/// Up to 32 rows run on a 16 or 32-row tile of [`CoopTile::FEW_ROWS`] with K
+/// split until enough workgroups load at once. More than 256 rows run on
+/// 128x128 tiles that step 64 through K: a row of the staged tile is then 32
+/// bytes of codes, a whole sector of the L2 cache, and 32 of them for each
+/// thread are one load. The rows between are those of [`plan`].
+pub(super) fn plan_q4(
+    dims: (u32, u32, u32),
+    target: (u32, bool),
+    fits: impl Fn(CoopTile) -> bool,
+) -> Option<CoopConfig> {
+    let (m, k, n) = dims;
+    let usable = |tile: CoopTile, split| fits(tile) && grid_fits(tile, m, n, split);
+    if m <= 32 {
+        let tile = CoopTile::FEW_ROWS[if m <= 16 { 0 } else { 6 }];
+        let split = split_to_fill(tile, dims, Q4_FEW_ROWS_FILL * target.0);
+        if usable(tile, split) {
+            return Some(CoopConfig { tile, split });
+        }
+    }
+    let planned = plan(dims, true, target, &fits)?;
+    let tile = CoopTile::T128X128_W64X32_K64_PF1;
+    if m > 256 && k >= 128 && n >= 256 && usable(tile, planned.split) {
+        return Some(CoopConfig {
+            tile,
+            split: planned.split,
+        });
+    }
+    Some(planned)
+}
+
 /// The configuration a product runs with on Metal: [`METAL_TILES`] for every
 /// row count, and none of the A10G's [`TUNED`] rows.
 pub(super) fn plan_metal(
@@ -734,9 +774,36 @@ pub(super) fn split_to_fill(tile: CoopTile, (m, k, n): (u32, u32, u32), target: 
 #[allow(clippy::expect_used)]
 mod tests {
     use super::{
-        bucket_of, plan, plan_fused, plan_metal, split_k, CoopTile, LARGE_M_TILES, METAL_TILES,
-        SMALL_M_TILES, STEP_TILES, TUNED,
+        bucket_of, plan, plan_fused, plan_metal, plan_q4, split_k, CoopTile, LARGE_M_TILES,
+        METAL_TILES, SMALL_M_TILES, STEP_TILES, TUNED,
     };
+
+    #[test]
+    fn few_rows_against_a_4_bit_weight_split_k_until_enough_workgroups_load() {
+        let all = |_: CoopTile| true;
+        let got = |m, k, n| {
+            let c = plan_q4((m, k, n), (160, true), all).expect("a configuration");
+            let (gx, gy) = c.tile.groups(m, n);
+            (c.tile, gx * gy * c.split)
+        };
+        // Muse Glimmer 1.5's products for a block of 16 tokens: the joined
+        // attention input, the output, and the feed-forward's gate and up, down.
+        for (k, n) in [(6656, 8704), (4096, 6656), (6656, 39_936), (19_968, 6656)] {
+            let (tile, groups) = got(16, k, n);
+            assert_eq!((tile.bm, tile.bn), (16, 128), "{k} x {n}");
+            assert!(groups >= 640, "{k} x {n}: {groups}");
+            assert!(groups < 4 * 640, "{k} x {n}: {groups}");
+            assert_eq!(got(17, k, n).0.bm, 32);
+            // Between 33 and 256 rows the plan is that of an f16 weight.
+            let f16 = plan((100, k, n), true, (160, true), all);
+            assert_eq!(plan_q4((100, k, n), (160, true), all), f16);
+            assert_eq!(got(2471, k, n).0, CoopTile::T128X128_W64X32_K64_PF1);
+        }
+        // A device without room for the tile gets one that fits.
+        let small = |t: CoopTile| t.workgroup_bytes(true) <= 16 * 1024;
+        let c = plan_q4((2471, 6656, 8704), (160, true), small).expect("a tile");
+        assert!(small(c.tile));
+    }
 
     #[test]
     fn metal_plan_takes_the_first_tile_that_reaches_the_target_at_any_row_count() {
