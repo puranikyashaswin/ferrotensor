@@ -29,6 +29,8 @@ norm, and 4,096 rows of its embedding and head (row 0 is the start token's, row 
 An INT4 weight is decoded twice: by the released formula, which rounds (q + offset) * scale to bf16
 ("released_logits"), and as Ferrotensor's 4-bit format holds it, offset * scale rounded to f16 once per
 group and nothing else rounded ("logits"). The embedding rows follow the released formula in both.
+expected.safetensors also holds the outputs of some layers ("states", [layers, tokens, hidden], of the
+layers "state_layers"), which a draft head reads: every layer of a small model, five of the released one.
 Usage: python3 -I muse_reference.py OUT_DIR [--int4]
        python3 -I muse_reference.py OUT_DIR [--cut RELEASED_DIR] --checkpoint IDS
 """
@@ -105,9 +107,9 @@ def rope(x, theta):
 
 
 def forward(ids, table, vector, linear):
-    """The logits of every position. table(ids): embedding rows; vector(name): a norm's weight;
-    linear(name, x): x times the transposed weight."""
-    T = len(ids)
+    """The logits of every position, and the output of every layer. table(ids): embedding rows;
+    vector(name): a norm's weight; linear(name, x): x times the transposed weight."""
+    T, states = len(ids), []
     x = rms(table(ids), EPS)
     for l in range(L):
         p = f"model.language_model.layers.{l}."
@@ -136,9 +138,10 @@ def forward(ids, table, vector, linear):
         gt, up = linear(p + "mlp.gate_proj", h), linear(p + "mlp.up_proj", h)
         mlp = linear(p + "mlp.down_proj", gt / (1 + np.exp(-gt)) * up)
         x = x + rms(mlp, POST_EPS) * (1 + vector(p + "post_feedforward_layernorm"))
+        states.append(x)
     x = rms(x, EPS) * vector("model.language_model.norm")
     logits = linear("lm_head", x) * OUT_MULT
-    return CAP * np.tanh(logits / CAP)
+    return CAP * np.tanh(logits / CAP), states
 
 
 class Checkpoint:
@@ -229,16 +232,18 @@ if CHECKPOINT:
     EPS, POST_EPS, LAYER_TYPES, LAYER_THETA = (c[k] for k in ("rms_norm_eps", "post_norm_eps", "layer_types", "layer_rope_theta"))
     ids = np.array([int(i) for i in sys.argv[sys.argv.index("--checkpoint") + 1].split(",")])
     ckpt = Checkpoint(out_dir)
-    logits, released = ckpt.logits(ids, False), ckpt.logits(ids, True)
+    (logits, states), (released, _) = ckpt.logits(ids, False), ckpt.logits(ids, True)
+    kept = [1, 13, 25, 37, 49] if L == 52 else list(range(L))
     write_st(os.path.join(out_dir, "expected.safetensors"),
-             {"input_ids": (f32(ids), "F32"), "logits": (f32(logits), "F32"), "released_logits": (f32(released), "F32")})
+             {"input_ids": (f32(ids), "F32"), "logits": (f32(logits), "F32"), "released_logits": (f32(released), "F32"),
+              "state_layers": (f32(kept), "F32"), "states": (f32(np.stack([states[i] for i in kept])), "F32")})
     print(f"wrote expected.safetensors: {L} layers, {len(ids)} tokens; logits {logits.min():.3f} to {logits.max():.3f}; "
           f"against the released formula: largest difference {abs(logits - released).max() / abs(released).max():.3e} of the largest logit, "
           f"mean {abs(logits - released).mean():.3e}, same top token at {(logits.argmax(-1) == released.argmax(-1)).sum()} of {len(ids)} positions")
     sys.exit()
 g = {k: v.astype(np.float64) for k, v in W.items()}
-logits = forward(ids, lambda i: g["model.language_model.embed_tokens.weight"][i],
-                 lambda name: g[name + ".weight"], lambda name, x: x @ g[name + ".weight"].T)
+logits, states = forward(ids, lambda i: g["model.language_model.embed_tokens.weight"][i],
+                         lambda name: g[name + ".weight"], lambda name, x: x @ g[name + ".weight"].T)
 os.makedirs(out_dir, exist_ok=True)
 config = {"architectures": ["MuseGlimmerForConditionalGeneration"], "model_type": "muse_glimmer", "dtype": "float32",
           "text_config": {"model_type": "muse_glimmer_text", "vocab_size": V, "hidden_size": H, "intermediate_size": I,
@@ -251,6 +256,8 @@ config = {"architectures": ["MuseGlimmerForConditionalGeneration"], "model_type"
                           "pad_token_id": 0}}
 json.dump(config, open(os.path.join(out_dir, "config.json"), "w"), indent=1)
 write_st(os.path.join(out_dir, "model.safetensors"), STORED)
-write_st(os.path.join(out_dir, "expected.safetensors"), {"input_ids": (f32(ids), "F32"), "logits": (f32(logits), "F32")})
+write_st(os.path.join(out_dir, "expected.safetensors"),
+         {"input_ids": (f32(ids), "F32"), "logits": (f32(logits), "F32"),
+          "state_layers": (f32(range(L)), "F32"), "states": (f32(np.stack(states)), "F32")})
 print(f"wrote {out_dir}: {L} layers ({LAYER_TYPES}), {T} tokens, window {WINDOW}; "
       f"logits range {logits.min():.3f} to {logits.max():.3f}, capped at {CAP}")

@@ -409,6 +409,29 @@ impl MuseModel {
         })
     }
 
+    /// The pass through the layers alone: the output of the final norm for `ids`,
+    /// the first at position `pos`, which [`logits`](Self::logits) projects to the
+    /// vocabulary, and the outputs of the layers `keep` (indices from 0, in
+    /// ascending order), which a draft head reads. All are `[1, seq, hidden]`. The
+    /// whole of `ids` runs in one pass.
+    pub fn hidden_states(
+        &self,
+        ctx: &WgpuContext,
+        engine: &ComputeEngine,
+        ids: &[u32],
+        pos: usize,
+        cache: Option<&KVCache>,
+        keep: &[usize],
+    ) -> (Tensor, Vec<Tensor>) {
+        no_grad(|| self.run_layers(ctx, engine, ids, pos, cache, keep))
+    }
+
+    /// The logits of `normed`, outputs of the final norm, as
+    /// [`forward`](Self::forward) gives them.
+    pub fn logits(&self, engine: &ComputeEngine, normed: &Tensor) -> Tensor {
+        no_grad(|| self.head(engine, normed))
+    }
+
     /// The embedding, every layer and the final norm: `[1, seq, hidden]`.
     fn blocks_output(
         &self,
@@ -418,20 +441,38 @@ impl MuseModel {
         pos: usize,
         cache: Option<&KVCache>,
     ) -> Tensor {
+        self.run_layers(ctx, engine, ids, pos, cache, &[]).0
+    }
+
+    /// [`hidden_states`](Self::hidden_states) under whatever gradient mode the
+    /// caller set.
+    fn run_layers(
+        &self,
+        ctx: &WgpuContext,
+        engine: &ComputeEngine,
+        ids: &[u32],
+        pos: usize,
+        cache: Option<&KVCache>,
+        keep: &[usize],
+    ) -> (Tensor, Vec<Tensor>) {
         let x = self.embed_tokens.forward(ctx, engine, ids);
         let mut x = self.embed_norm.forward(engine, &x);
         // The norm that follows layer `i`: the next layer's first, or the final one.
         let after = |i: usize| self.layers.get(i).map_or(&self.norm, |l| &l.input_norm);
         let mut normed = after(0).forward(engine, &x);
+        let mut kept = Vec::with_capacity(keep.len());
         for (i, layer) in self.layers.iter().enumerate() {
             let cache = cache.map(|c| &c.layers[i]);
             [x, normed] = layer.forward(engine, [&x, &normed], after(i + 1), pos, cache);
+            if keep.contains(&i) {
+                kept.push(x.clone());
+            }
             // The GPU starts on the first layer while the host records the rest.
             if i == 0 {
                 ctx.flush();
             }
         }
-        normed
+        (normed, kept)
     }
 
     /// The projection of normed hidden states to the vocabulary, and its factor.

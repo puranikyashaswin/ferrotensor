@@ -39,16 +39,19 @@ fn fixtures() -> Vec<PathBuf> {
         .unwrap_or_default()
 }
 
-/// The input ids, the expected logits (capped) and the vocabulary size.
-fn expected(dir: &Path) -> (Vec<u32>, Vec<f32>, usize) {
+/// The f32 tensor `name` of the reference's outputs in `dir`.
+fn expected_tensor(dir: &Path, name: &str) -> Vec<f32> {
     let bytes = std::fs::read(dir.join("expected.safetensors")).unwrap();
     let st = safetensors::SafeTensors::deserialize(&bytes).unwrap();
-    let read = |name: &str| -> Vec<f32> {
-        let (quads, _) = st.tensor(name).unwrap().data().as_chunks::<4>();
-        quads.iter().map(|q| f32::from_le_bytes(*q)).collect()
-    };
-    let ids: Vec<u32> = read("input_ids").into_iter().map(|v| v as u32).collect();
-    let logits = read("logits");
+    let (quads, _) = st.tensor(name).unwrap().data().as_chunks::<4>();
+    quads.iter().map(|q| f32::from_le_bytes(*q)).collect()
+}
+
+/// The input ids, the expected logits (capped) and the vocabulary size.
+fn expected(dir: &Path) -> (Vec<u32>, Vec<f32>, usize) {
+    let ids = expected_tensor(dir, "input_ids");
+    let ids: Vec<u32> = ids.into_iter().map(|v| v as u32).collect();
+    let logits = expected_tensor(dir, "logits");
     let vocab = logits.len() / ids.len();
     (ids, logits, vocab)
 }
@@ -154,6 +157,42 @@ fn reduced_muse_matches_the_reference_in_one_pass() {
                 ids.len()
             );
             assert!(err < bound, "{}: {products}: {err}", dir.display());
+        });
+    }
+}
+
+#[test]
+#[ignore = "needs a GPU"]
+fn the_outputs_of_chosen_layers_match_the_reference() {
+    // What a draft head reads, with the logits of the same pass.
+    let gpu = common::gpu();
+    for dir in fixtures() {
+        let model = build(&gpu, &dir, None);
+        let (ids, want, _) = expected(&dir);
+        let layers: Vec<usize> = expected_tensor(&dir, "state_layers")
+            .into_iter()
+            .map(|v| v as usize)
+            .collect();
+        let states = expected_tensor(&dir, "states");
+        on_each_product(&gpu, |products, bound| {
+            let (ctx, engine) = (&gpu.ctx, &gpu.engine);
+            let (normed, kept) = model.hidden_states(ctx, engine, &ids, 0, None, &layers);
+            assert_eq!(kept.len(), layers.len());
+            let mut worst = 0f64;
+            for (got, want) in kept.iter().zip(states.chunks(states.len() / layers.len())) {
+                let got = pollster::block_on(got.data.to_vec(ctx)).unwrap();
+                worst = worst.max(rel_err(&got, want));
+            }
+            let err = rel_err(&logits(&gpu, &model, &model.logits(engine, &normed)), &want);
+            eprintln!(
+                "{}: {products}, outputs of layers {layers:?}, max error {worst:.3e} of the largest value; logits {err:.3e}",
+                dir.display()
+            );
+            assert!(
+                worst < bound && err < bound,
+                "{}: {products}",
+                dir.display()
+            );
         });
     }
 }
