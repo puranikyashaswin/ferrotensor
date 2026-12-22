@@ -24,6 +24,7 @@ pub mod muse;
 pub mod muse_draft;
 pub mod muse_stages;
 pub mod paged;
+pub mod qwen35;
 /// Qwen4 layers: Gated DeltaNet, hyper-connections and the n-gram embedding.
 pub mod qwen4;
 /// Host-side RoPE frequency tables.

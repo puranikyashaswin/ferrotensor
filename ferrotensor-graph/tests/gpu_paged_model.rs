@@ -8,8 +8,9 @@
 //!
 //! The models are the small Llama of the other tests, made into the variants of the
 //! other families, and with `FERROTENSOR_MUSE_TINY_FIXTURE` the reduced Muse Glimmer
-//! of `gpu_muse_tiny.rs`. The logits to match are those of one pass over the whole
-//! sequence without a cache, which other tests hold against references. With
+//! of `gpu_muse_tiny.rs`, and with `FERROTENSOR_QWEN35_TINY_FIXTURE` the small Qwen3.5 of
+//! `gpu_qwen35.rs`. The logits to match are those of one pass over the whole sequence,
+//! without a cache or in one step, which other tests hold against references. With
 //! `FERROTENSOR_MUSE_DRAFT_FIXTURE` too, the last of those Muses also runs with the
 //! reduced draft heads that `scripts/muse_draft_reference.py` wrote for it.
 
@@ -31,6 +32,7 @@ use ferrotensor_graph::paged::{
 use ferrotensor_graph::{Attention, RMSNorm};
 use ferrotensor_loader::draft_config::load_draft_config;
 use ferrotensor_loader::muse_config::load_muse_config;
+use ferrotensor_loader::qwen35_config::load_qwen35_config;
 use ferrotensor_loader::WeightsContext;
 use safetensors::SafeTensors;
 use std::cell::RefCell;
@@ -119,7 +121,7 @@ fn side_by_side(
             });
         }
         let mut logits = cache.run(model, &gpu.engine, &mut parts).unwrap();
-        if parts.len() == 3 {
+        if parts.len() == 3 && !cache.has_states() {
             // A step can run again until its tokens are taken.
             logits = cache.run(model, &gpu.engine, &mut parts).unwrap();
         }
@@ -287,6 +289,78 @@ fn conversations_with_muse_side_by_side_get_the_logits_they_get_alone() {
         };
         check(dir, &gpu, &model, &whole, vocab);
     }
+}
+
+#[test]
+#[ignore = "needs a GPU and FERROTENSOR_QWEN35_TINY_FIXTURE"]
+fn conversations_with_qwen35_side_by_side_get_the_logits_they_get_alone() {
+    let Ok(dir) = std::env::var("FERROTENSOR_QWEN35_TINY_FIXTURE") else {
+        eprintln!("FERROTENSOR_QWEN35_TINY_FIXTURE is not set, nothing to run");
+        return;
+    };
+    let dir = Path::new(&dir);
+    let gpu = common::gpu();
+    let (config, text) = load_qwen35_config(&dir.join("config.json")).unwrap();
+    let mut weights = WeightsContext::new();
+    weights.load_model_dir(dir).unwrap();
+    let model = Lfm2ModelBuilder::new(gpu.ctx.clone(), gpu.engine.clone(), &weights, config)
+        .build_qwen35(&text)
+        .unwrap();
+    let limits = |bytes: u64| CacheLimits {
+        bytes,
+        context: 600,
+        chunk: 1000,
+        dtype: DType::FP32,
+    };
+    let whole = |ids: &[u32]| {
+        let mut cache = Conversations::new(&model, &gpu.engine, limits(64 << 20)).unwrap();
+        let begin = cache.begin(&gpu.engine, ids, ids.len()).unwrap();
+        let mut sequence = begin.sequence;
+        let mut parts = [Part {
+            sequence: &mut sequence,
+            ids,
+            logits: Wanted::Last,
+        }];
+        let logits = cache.run(&model, &gpu.engine, &mut parts).unwrap();
+        read(&gpu, &logits.unwrap())
+    };
+    check("Qwen3.5", &gpu, &model, &whole, 300);
+
+    // A state cannot go back: a prompt that parts from the turn before it starts at the
+    // state where they part, or anew.
+    let mut cache = Conversations::new(&model, &gpu.engine, limits(64 << 20)).unwrap();
+    let start = ids(300, 40, 300);
+    let prompt = |seed: u64| [&start[..], &ids(20, seed, 300)[..]].concat();
+    let on = (&gpu, &model as &dyn PagedModel, &whole as Whole<'_>);
+    let (_, kept, _) = side_by_side(on, &mut cache, &[prompt(41)], 1000);
+    assert_eq!(kept, 0);
+    // The first prompt that parts from it runs whole, and says where.
+    let begin = cache.begin(&gpu.engine, &prompt(42), 400).unwrap();
+    assert_eq!((begin.sequence.len(), begin.branch), (0, Some(300)));
+    let mut sequence = begin.sequence;
+    let mut parts = [Part {
+        sequence: &mut sequence,
+        ids: &start,
+        logits: Wanted::None,
+    }];
+    cache.run(&model, &gpu.engine, &mut parts).unwrap();
+    cache.advance(&mut sequence, &start);
+    cache.keep_branch(&gpu.engine, &sequence);
+    // A step that was not taken as it ran cannot be followed by another.
+    let more = ids(5, 43, 300);
+    let mut parts = [Part {
+        sequence: &mut sequence,
+        ids: &more,
+        logits: Wanted::None,
+    }];
+    cache.run(&model, &gpu.engine, &mut parts).unwrap();
+    assert!(cache.run(&model, &gpu.engine, &mut parts).is_err());
+    cache.finish(sequence);
+    // The next ones go on from the state that was kept there.
+    let next = [prompt(44), prompt(45)];
+    let (_, kept, worst) = side_by_side(on, &mut cache, &next, 1000);
+    assert_eq!(kept, 600);
+    assert!(worst < 2e-5, "{worst}");
 }
 
 /// `n` devices. They are on the GPUs that `FERROTENSOR_TEST_GPUS` numbers (as `0,1`), or
