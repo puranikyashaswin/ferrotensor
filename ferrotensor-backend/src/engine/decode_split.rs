@@ -50,7 +50,10 @@ const MAX_GROUPS: u32 = 65_535;
 
 /// Most bytes of partial outputs of one pass: a call with more query rows runs in
 /// several.
-const PASS_BYTES: u64 = 64 << 20;
+// 64 rows a pass, 16 MiB in the sliding layers of Muse Glimmer 1.5, were the
+// fastest of 64, 128, 256 and 512 on an RTX PRO 4500 Blackwell (22 December 2026,
+// 2471 tokens): 7.0 ms a layer against 7.5 at 256.
+const PASS_BYTES: u64 = 16 << 20;
 
 /// The shapes of one decode attention call: `q` is
 /// `[batch, rows, heads, head_dim]` and `k`, `v` are
@@ -666,9 +669,9 @@ mod tests {
         let pass = |opts: AttentionOptions| {
             plan(prompt, &opts, None).map(|p| (p.chunks, p.pass_rows(prompt)))
         };
-        assert_eq!(pass(at(0, true, 2048)), Some((16, 256)));
+        assert_eq!(pass(at(0, true, 2048)), Some((16, 64)));
         // Without a window its last row sees 20 chunks.
-        assert_eq!(pass(at(0, true, 0)), Some((20, 204)));
+        assert_eq!(pass(at(0, true, 0)), Some((20, 51)));
         // Rows that see one chunk need no partial outputs.
         assert_eq!(pass(at(0, true, 100)), Some((1, 65_535)));
     }

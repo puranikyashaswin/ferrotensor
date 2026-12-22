@@ -2,6 +2,7 @@
 
 use super::decode_split::{self, DecodeShape};
 use super::flash_coop::{Rope, Shape};
+use super::matvec_q4_fast::Measured;
 use super::{dummy_storage, grid, groups64, uniform, Arg, ComputeEngine, Params, Scratch};
 use crate::{DType, UnifiedTensor, WgpuContext};
 use std::sync::Arc;
@@ -350,6 +351,30 @@ impl ComputeEngine {
         self.attention_forward(ctx, q, k, v, out, None, opts, mask, None);
     }
 
+    /// [`flash_attention_v2_with`](Self::flash_attention_v2_with) without a
+    /// mask, for a pass that records no gradient and need not give the bits of
+    /// one that does. On the GPUs where the split decode kernels were measured
+    /// faster on a whole prompt, they take any number of causal rows.
+    // On an RTX PRO 4500 Blackwell (22 December 2026) a prompt of 2471 tokens took
+    // 7.0 ms in a layer of Muse Glimmer 1.5 (32 query and 2 KV heads of 128) with a
+    // window of 2048 on the split kernels and 10.0 on the others, and 7.5 against
+    // 10.3 in a layer without one.
+    pub fn flash_attention_inference(
+        &self,
+        ctx: &WgpuContext,
+        [q, k, v, out]: [&UnifiedTensor; 4],
+        opts: &AttentionOptions,
+    ) {
+        let measured = Measured::of(ctx.profile()) == Some(Measured::Nvidia);
+        if measured && opts.dropout_prob <= 0.0 {
+            let shape = AttentionDims::new(q, k).decode_shape();
+            if self.flash_decode_split(ctx, shape, [q, k, v, out], opts, None) {
+                return;
+            }
+        }
+        self.flash_attention_v2_with(ctx, q, k, v, out, opts, None);
+    }
+
     /// [`flash_attention_v2_with`](Self::flash_attention_v2_with) that also
     /// saves each query row's log-sum-exp for
     /// [`flash_attention_v2_backward_with_stats`](Self::flash_attention_v2_backward_with_stats).
@@ -443,20 +468,7 @@ impl ComputeEngine {
             && mask.is_none()
             && rope.is_none()
             && opts.dropout_prob <= 0.0
-            && self.flash_decode_split(
-                ctx,
-                DecodeShape {
-                    batch: dims.batch,
-                    rows: dims.seq_q,
-                    heads: dims.heads,
-                    kv_heads: dims.kv_heads,
-                    head_dim: dims.head_dim,
-                    seq_k: dims.seq_k,
-                },
-                [q, k, v, out],
-                opts,
-                None,
-            )
+            && self.flash_decode_split(ctx, dims.decode_shape(), [q, k, v, out], opts, None)
         {
             return;
         }
@@ -538,20 +550,7 @@ impl ComputeEngine {
             && mask.is_none()
             && rope.is_none()
             && opts.dropout_prob <= 0.0
-            && self.flash_decode_split(
-                ctx,
-                DecodeShape {
-                    batch: dims.batch,
-                    rows: dims.seq_q,
-                    heads: dims.heads,
-                    kv_heads: dims.kv_heads,
-                    head_dim: dims.head_dim,
-                    seq_k: dims.seq_k,
-                },
-                [q, k, v, out],
-                opts,
-                None,
-            )
+            && self.flash_decode_split(ctx, dims.decode_shape(), [q, k, v, out], opts, None)
         {
             return;
         }
@@ -1041,6 +1040,18 @@ impl AttentionDims {
             dims.kv_heads
         );
         dims
+    }
+
+    /// The call as the split decode kernels take it.
+    fn decode_shape(&self) -> DecodeShape {
+        DecodeShape {
+            batch: self.batch,
+            rows: self.seq_q,
+            heads: self.heads,
+            kv_heads: self.kv_heads,
+            head_dim: self.head_dim,
+            seq_k: self.seq_k,
+        }
     }
 
     /// Panics unless `stats` holds two `f32` values per (batch, head, query) row.

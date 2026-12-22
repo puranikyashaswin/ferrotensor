@@ -25,7 +25,9 @@
 
 use crate::{Attention, Embedding, KVCache, KVCacheLayer, Linear, RMSNorm, MLP};
 use ferrotensor_autograd::{no_grad, Tensor};
-use ferrotensor_backend::{ComputeEngine, MuseHeads, MuseRows, UnifiedTensor, WgpuContext};
+use ferrotensor_backend::{
+    AttentionOptions, ComputeEngine, MuseHeads, MuseRows, UnifiedTensor, WgpuContext,
+};
 use std::sync::Arc;
 
 /// Most tokens [`MuseModel::forward_last_row`] takes through the layers in one
@@ -274,10 +276,27 @@ impl MuseBlock {
                 (&cache.key, &cache.value),
             )
             .unwrap_or_else(|e| panic!("the split of the joined projections: {e}"));
-        let attended = attn.attend_rows(engine, normed, &q, (cache_row, cache, None));
+        let by_head =
+            |t: &UnifiedTensor, heads: usize| t.reshaped(&[1, t.shape[1], heads, attn.head_dim]);
+        let attended = UnifiedTensor::empty(ctx, &[1, seq, attn.n_heads, attn.head_dim]);
+        engine.flash_attention_inference(
+            ctx,
+            [
+                &by_head(&q, attn.n_heads),
+                &by_head(&cache.key, attn.num_kv_heads),
+                &by_head(&cache.value, attn.num_kv_heads),
+                &attended,
+            ],
+            &AttentionOptions {
+                causal: true,
+                causal_offset: cache_row as u32,
+                window: attn.window.unwrap_or(0),
+                ..AttentionOptions::default()
+            },
+        );
         let gated = UnifiedTensor::empty(ctx, &shape);
         engine
-            .muse_gate(ctx, &attended.data, (&row.data, &rows), &gated)
+            .muse_gate(ctx, &attended, (&row.data, &rows), &gated)
             .unwrap_or_else(|e| panic!("the gate of the attention: {e}"));
         attn.o_proj
             .forward(engine, &Tensor::frozen(ctx.clone(), gated))
