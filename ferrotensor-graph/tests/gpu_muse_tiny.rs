@@ -17,7 +17,7 @@
 
 mod common;
 
-use ferrotensor_graph::model_builder::Lfm2ModelBuilder;
+use ferrotensor_graph::model_builder::{Lfm2ModelBuilder, MuseLayout};
 use ferrotensor_graph::muse::MuseModel;
 use ferrotensor_loader::muse_config::load_muse_config;
 use ferrotensor_loader::WeightsContext;
@@ -48,17 +48,25 @@ fn expected(dir: &Path) -> (Vec<u32>, Vec<f32>, usize) {
     (ids, logits, vocab)
 }
 
-/// The model of `dir`, its output head in parts of at most `max_binding` bytes.
-fn build(gpu: &common::Gpu, dir: &Path, max_binding: Option<usize>) -> MuseModel {
+/// The model of `dir`, its INT4 weights stored as `layout` says.
+fn build(gpu: &common::Gpu, dir: &Path, layout: Option<MuseLayout>) -> MuseModel {
     let (config, muse) = load_muse_config(&dir.join("config.json")).unwrap();
     let mut weights = WeightsContext::new();
     weights.load_model_dir(dir).unwrap();
     let builder = Lfm2ModelBuilder::new(gpu.ctx.clone(), gpu.engine.clone(), &weights, config);
-    match max_binding {
-        Some(bytes) => builder.build_muse_with_max_binding(&muse, bytes),
+    match layout {
+        Some(layout) => builder.build_muse_with(&muse, layout),
         None => builder.build_muse(&muse),
     }
     .unwrap()
+}
+
+/// Weights of any size, with the projections joined or apart.
+fn layout(joined: bool) -> Option<MuseLayout> {
+    Some(MuseLayout {
+        max_binding: usize::MAX,
+        joined,
+    })
 }
 
 /// Largest difference over the largest expected magnitude.
@@ -117,7 +125,11 @@ fn a_head_in_parts_gives_the_logits_of_the_whole_head() {
             continue;
         }
         let row = whole.lm_head[0].weight.data.size_in_bytes() as usize / vocab;
-        let split = build(&gpu, &dir, Some(row * 70 + 1));
+        let parts = MuseLayout {
+            max_binding: row * 70 + 1,
+            joined: true,
+        };
+        let split = build(&gpu, &dir, Some(parts));
         assert_eq!(split.lm_head.len(), vocab.div_ceil(70));
         let all = |m: &MuseModel| {
             let rows = m.forward(&gpu.ctx, &gpu.engine, &ids, 0, None);
@@ -133,6 +145,62 @@ fn a_head_in_parts_gives_the_logits_of_the_whole_head() {
             dir.display(),
             split.lm_head.len()
         );
+    }
+}
+
+#[test]
+#[ignore = "needs a GPU"]
+fn joined_projections_give_the_logits_of_separate_ones() {
+    let gpu = common::gpu();
+    let (ctx, engine) = (&gpu.ctx, &gpu.engine);
+    for dir in fixtures() {
+        let (ids, _, vocab) = expected(&dir);
+        if vocab > 1000 {
+            continue;
+        }
+        let apart = build(&gpu, &dir, layout(false));
+        assert!(apart.layers.iter().all(|l| l.joined.is_none()));
+        let joined = build(&gpu, &dir, layout(true));
+        let Some(first) = &joined.layers[0].joined else {
+            // A float checkpoint keeps its projections apart.
+            assert!(apart.lm_head[0].weight.data.q4_group().is_none());
+            continue;
+        };
+        let gate_up = first.gate_up.as_ref().unwrap();
+        let bytes = gate_up.weight.data.size_in_bytes() as usize;
+        assert!(first.qkvg.weight.data.size_in_bytes() < bytes as u64);
+        // On a device that cannot bind the gate and the up projection together
+        // those two stay apart.
+        let small = MuseLayout {
+            max_binding: bytes - 1,
+            joined: true,
+        };
+        let partly = build(&gpu, &dir, Some(small));
+        let kept = partly.layers[0].joined.as_ref().unwrap();
+        assert!(kept.gate_up.is_none());
+
+        // One pass without a cache at a position that is not 0, then a prompt
+        // and single tokens through a cache.
+        let run = |m: &MuseModel| {
+            let mut all = logits(&gpu, m, &m.forward(ctx, engine, &ids, 5, None));
+            let cache = m.new_kv_cache(ctx, ids.len());
+            all.extend(logits(
+                &gpu,
+                m,
+                &m.forward(ctx, engine, &ids[..9], 0, Some(&cache)),
+            ));
+            for t in 9..ids.len() {
+                let out = m.forward(ctx, engine, &ids[t..=t], t, Some(&cache));
+                all.extend(logits(&gpu, m, &out));
+            }
+            all
+        };
+        let want = run(&apart);
+        for (what, model) in [("joined", &joined), ("gate and up apart", &partly)] {
+            let err = rel_err(&run(model), &want);
+            eprintln!("{}: {what}, max difference {err:.3e}", dir.display());
+            assert!(err < 1e-5, "{}: {what}: {err}", dir.display());
+        }
     }
 }
 

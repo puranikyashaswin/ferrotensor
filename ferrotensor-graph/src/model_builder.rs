@@ -38,8 +38,9 @@
 //! rejected.
 
 use crate::family::{family_spec, FamilySpec, LayerKind, NormKind, Positions};
+use crate::fused::placeholder;
 use crate::lfm::{Lfm2Block, Lfm2Conv, Lfm2LayerOp, Lfm2Model};
-use crate::muse::{MuseBlock, MuseEmbedding, MuseModel, INT4_GROUP};
+use crate::muse::{MuseBlock, MuseEmbedding, MuseJoined, MuseModel, INT4_GROUP};
 use crate::{Attention, Embedding, FusedSlot, Linear, LoRAAdapter, RMSNorm, MLP};
 use ferrotensor_autograd::Tensor;
 use ferrotensor_backend::q4::Q4Group;
@@ -164,6 +165,18 @@ impl std::fmt::Display for BuildError {
 impl std::error::Error for BuildError {}
 
 type Result<T> = std::result::Result<T, BuildError>;
+
+/// How [`Lfm2ModelBuilder::build_muse_with`] stores Muse's INT4 weights.
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MuseLayout {
+    /// Most bytes of one weight: a larger output head is stored in parts, and
+    /// projections that would exceed it together stay apart.
+    pub max_binding: usize,
+    /// Whether the projections of a layer that read the same input are stored
+    /// as one weight (see [`MuseJoined`]).
+    pub joined: bool,
+}
 
 /// Builds an [`Lfm2Model`] from loaded weights.
 pub struct Lfm2ModelBuilder<'a> {
@@ -1139,6 +1152,38 @@ impl<'a> Lfm2ModelBuilder<'a> {
         Ok(Linear::new(self.wrap(weight)))
     }
 
+    /// The INT4 weights of `prefixes`, which share their input, as one weight
+    /// with the output columns in that order; `None` when one of them is not
+    /// INT4 or the whole takes more than `max_binding` bytes.
+    fn muse_joined(&self, prefixes: &[String], max_binding: usize) -> Result<Option<Linear>> {
+        let failed = |e: String| BuildError(format!("{}: {e}", prefixes.join(", ")));
+        let group = Q4Group::new(INT4_GROUP).map_err(|e| failed(e.to_string()))?;
+        let (mut codes, mut scales, mut offsets) = (Vec::new(), Vec::new(), Vec::new());
+        let (mut inputs, mut outputs) = (0, 0);
+        for prefix in prefixes {
+            let Some((c, s, o, k, n)) = self.muse_int4(prefix)? else {
+                return Ok(None);
+            };
+            if outputs > 0 && k != inputs {
+                return Err(failed(format!("{prefix} takes {k} inputs, not {inputs}")));
+            }
+            (inputs, outputs) = (k, outputs + n);
+            if ferrotensor_backend::q4::packed_words(inputs, outputs, group) * 4 > max_binding {
+                return Ok(None);
+            }
+            codes.extend(c);
+            scales.extend(s);
+            offsets.extend(o);
+        }
+        let words = ferrotensor_backend::q4::pack_fractional_bytes(
+            &codes, &scales, &offsets, inputs, outputs, group,
+        )
+        .map_err(|e| failed(e.to_string()))?;
+        let weight = UnifiedTensor::from_q4_words(&self.ctx, &words, [inputs, outputs], group)
+            .map_err(|e| failed(e.to_string()))?;
+        Ok(Some(Linear::new(self.wrap(weight))))
+    }
+
     /// Muse's output head: Meta's INT4 head in parts of whole rows of at most
     /// `max_binding` bytes each (one part when it fits), or the float head.
     fn muse_head(&self, max_binding: usize) -> Result<Vec<Linear>> {
@@ -1207,17 +1252,17 @@ impl<'a> Lfm2ModelBuilder<'a> {
     /// than the attention kernel's 128.
     pub fn build_muse(self, muse: &MuseTextConfig) -> Result<MuseModel> {
         let limit = self.ctx.profile().max_storage_binding_size;
-        self.build_muse_with_max_binding(muse, usize::try_from(limit).unwrap_or(usize::MAX))
+        let layout = MuseLayout {
+            max_binding: usize::try_from(limit).unwrap_or(usize::MAX),
+            joined: true,
+        };
+        self.build_muse_with(muse, layout)
     }
 
-    /// [`build_muse`](Self::build_muse) with an output head in parts of at most
-    /// `max_binding` bytes, as on a device with that limit.
+    /// [`build_muse`](Self::build_muse) with the INT4 weights stored as
+    /// `layout` says, as on a device with that binding limit.
     #[doc(hidden)]
-    pub fn build_muse_with_max_binding(
-        self,
-        muse: &MuseTextConfig,
-        max_binding: usize,
-    ) -> Result<MuseModel> {
+    pub fn build_muse_with(self, muse: &MuseTextConfig, layout: MuseLayout) -> Result<MuseModel> {
         let c = &self.config;
         let (hidden, n_heads) = (c.hidden_size, c.num_attention_heads);
         let num_kv_heads = c.num_key_value_heads.unwrap_or(n_heads);
@@ -1253,13 +1298,42 @@ impl<'a> Lfm2ModelBuilder<'a> {
             let seed = l as u64 * 16;
             let linear =
                 |name: &str, k: u64| self.muse_linear(&format!("{lp}.{name}"), name, seed + k);
+            let join = |names: &[&str]| {
+                let prefixes: Vec<String> = names.iter().map(|n| format!("{lp}.{n}")).collect();
+                self.muse_joined(&prefixes, layout.max_binding)
+            };
+            // The kernels that split the joined rows take whole vec4s.
+            let fits = head_dim.is_multiple_of(4) && self.engine.muse_layer_ready(&self.ctx);
+            let qkvg = if layout.joined && fits {
+                join(&[
+                    "self_attn.q_proj",
+                    "self_attn.k_proj",
+                    "self_attn.v_proj",
+                    "self_attn.gate_proj",
+                ])?
+            } else {
+                None
+            };
+            let gate_up = if qkvg.is_some() && self.engine.fused_decode_ready(&self.ctx) {
+                join(&["mlp.gate_proj", "mlp.up_proj"])?
+            } else {
+                None
+            };
+            // A projection inside a joined weight keeps no copy of its own.
+            let unless = |joined: bool, name: &str, k: u64| {
+                if joined {
+                    return Ok(Linear::new(placeholder(&self.ctx)));
+                }
+                linear(name, k)
+            };
+            let (in_qkvg, in_gate_up) = (qkvg.is_some(), gate_up.is_some());
             let theta = muse.layer_rope_theta[l];
             let sliding = muse.layer_types[l] == "sliding_attention";
             let window = if sliding { muse.sliding_window } else { None };
             let attn = Attention {
-                q_proj: linear("self_attn.q_proj", 0)?,
-                k_proj: linear("self_attn.k_proj", 1)?,
-                v_proj: linear("self_attn.v_proj", 2)?,
+                q_proj: unless(in_qkvg, "self_attn.q_proj", 0)?,
+                k_proj: unless(in_qkvg, "self_attn.k_proj", 1)?,
+                v_proj: unless(in_qkvg, "self_attn.v_proj", 2)?,
                 o_proj: linear("self_attn.o_proj", 3)?,
                 n_heads,
                 head_dim,
@@ -1275,11 +1349,11 @@ impl<'a> Lfm2ModelBuilder<'a> {
                 window: window.map(|w| u32::try_from(w).unwrap_or(u32::MAX)),
                 rope: theta > 0.0,
                 fused: FusedSlot::default(),
-                out_gate: Some(linear("self_attn.gate_proj", 4)?),
+                out_gate: Some(unless(in_qkvg, "self_attn.gate_proj", 4)?),
             };
             let mlp = MLP {
-                gate_proj: Some(linear("mlp.gate_proj", 5)?),
-                up_proj: linear("mlp.up_proj", 6)?,
+                gate_proj: Some(unless(in_gate_up, "mlp.gate_proj", 5)?),
+                up_proj: unless(in_gate_up, "mlp.up_proj", 6)?,
                 down_proj: linear("mlp.down_proj", 7)?,
                 act: crate::family::Act::Silu,
                 fused: FusedSlot::default(),
@@ -1300,6 +1374,12 @@ impl<'a> Lfm2ModelBuilder<'a> {
                     &format!("{lp}.post_feedforward_layernorm.weight"),
                     muse.post_norm_eps,
                 )?,
+                joined: qkvg.map(|qkvg| MuseJoined {
+                    qkvg,
+                    gate_up,
+                    q_scale: muse.qk_scale_factor,
+                    eps: muse.rms_norm_eps,
+                }),
             });
         }
         Ok(MuseModel {
@@ -1310,7 +1390,7 @@ impl<'a> Lfm2ModelBuilder<'a> {
                 self.load_raw_tensor(&format!("{p}.norm.weight"))?,
                 muse.rms_norm_eps,
             ),
-            lm_head: self.muse_head(max_binding)?,
+            lm_head: self.muse_head(layout.max_binding)?,
             output_multiplier: muse.output_multiplier,
             logit_cap: muse.final_logit_softcapping,
         })

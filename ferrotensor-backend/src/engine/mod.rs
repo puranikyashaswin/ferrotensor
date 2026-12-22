@@ -31,6 +31,7 @@ mod matvec_q4_fast;
 mod misc;
 mod moe;
 mod multirow;
+mod muse_layer;
 mod norm;
 mod q8;
 mod quant;
@@ -56,6 +57,7 @@ pub use moe::{
     moe_route, moe_route_skipping, moe_route_sqrt_softplus, ExpertEncoding, ExpertSlots,
     ExpertStore, MoeBlock, MoeRouting, PlacedExperts, ResolveSlots,
 };
+pub use muse_layer::{MuseHeads, MuseRows};
 pub use norm::LayerNormError;
 pub use qwen4_attention::{
     qwen4_rope_table, Qwen4AttnArgs, Qwen4AttnPath, Qwen4AttnShape, QWEN4_MAX_HEAD_DIM,
@@ -518,6 +520,9 @@ pub struct ComputeEngine {
     /// compiled the first time one is needed; `None` inside when the device
     /// refused them.
     fused_decode: std::sync::OnceLock<Option<fused_decode::FusedDecodeKernels>>,
+    /// The kernels between the products of a Muse Glimmer layer, compiled the
+    /// first time one is needed; `None` inside when the device refused them.
+    muse_layer: std::sync::OnceLock<Option<muse_layer::MuseLayerKernels>>,
     /// The Qwen4 full-attention kernels, compiled the first time a layer runs;
     /// `None` inside when the device refused them.
     qwen4_attn: qwen4_attention::Qwen4AttnCell,
@@ -677,6 +682,7 @@ impl ComputeEngine {
             linear_attn: std::sync::OnceLock::new(),
             q8: q8::Q8Kernels::new(),
             fused_decode: std::sync::OnceLock::new(),
+            muse_layer: std::sync::OnceLock::new(),
             qwen4_attn: std::sync::OnceLock::new(),
             qwen4_idx: std::sync::OnceLock::new(),
             moe: std::sync::OnceLock::new(),

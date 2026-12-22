@@ -16,10 +16,16 @@
 //! multiplied by `output_multiplier`. The softcap `cap * tanh(logits / cap)`
 //! runs on the host ([`MuseModel::cap_logits`]); greedy decoding can skip it,
 //! since it keeps the order of the logits.
+//!
+//! The INT4 build's projections that read the same input are stored as one
+//! matrix each ([`MuseJoined`]), and the steps between the products run as
+//! few kernels as they can: one splits the joined row into normalised and
+//! rotated heads and writes the cache, and one takes the norm after a sublayer,
+//! the residual sum and the norm before the next sublayer.
 
 use crate::{Attention, Embedding, KVCache, KVCacheLayer, Linear, RMSNorm, MLP};
 use ferrotensor_autograd::{no_grad, Tensor};
-use ferrotensor_backend::{ComputeEngine, UnifiedTensor, WgpuContext};
+use ferrotensor_backend::{ComputeEngine, MuseHeads, MuseRows, UnifiedTensor, WgpuContext};
 use std::sync::Arc;
 
 /// Most tokens [`MuseModel::forward_last_row`] takes through the layers in one
@@ -118,6 +124,22 @@ fn join_columns(engine: &ComputeEngine, x: &Tensor, parts: &[Tensor]) -> Tensor 
     Tensor::frozen(x.ctx.clone(), out)
 }
 
+/// The projections of a layer that read the same input, side by side in one
+/// weight. A layer that has them keeps no other copy: the projections of its
+/// [`Attention`] and [`MLP`] that stand here are placeholders.
+pub struct MuseJoined {
+    /// `[hidden, q + k + v + gate]`: the attention's four input projections.
+    pub qkvg: Linear,
+    /// `[hidden, 2 * intermediate]`, the feed-forward's gate and then its up
+    /// projection; `None` where one storage binding cannot hold both, and the
+    /// layer keeps the two.
+    pub gate_up: Option<Linear>,
+    /// The factor on the normalised query heads (`qk_scale_factor`).
+    pub q_scale: f32,
+    /// The epsilon of the query and key norms.
+    pub eps: f32,
+}
+
 /// One decoder layer of Muse Glimmer.
 pub struct MuseBlock {
     /// Norm before attention (`input_layernorm`, weights `1 + w`).
@@ -132,23 +154,151 @@ pub struct MuseBlock {
     pub mlp: MLP,
     /// Norm of the feed-forward's output (`post_feedforward_layernorm`).
     pub post_ff_norm: RMSNorm,
+    /// The joined projections, for the INT4 build.
+    pub joined: Option<MuseJoined>,
+}
+
+/// `[x + post(a), pre(x + post(a))]`, with the end of the sublayer that gave `a`
+/// and the start of the next in one kernel where the device builds it.
+#[expect(
+    clippy::panic,
+    reason = "the builder checks the norms' sizes, and the forward pass returns no Result"
+)]
+fn sandwich(
+    engine: &ComputeEngine,
+    [a, x]: [&Tensor; 2],
+    post: &RMSNorm,
+    pre: &RMSNorm,
+) -> [Tensor; 2] {
+    let ctx = &x.ctx;
+    let shape = &x.data.shape;
+    let n = shape.last().copied().unwrap_or(0);
+    let fused = n.is_multiple_of(4) && post.bias.is_none() && pre.bias.is_none();
+    if !fused || !engine.muse_layer_ready(ctx) {
+        let sum = Tensor::add(x, &post.forward(engine, a), engine);
+        let normed = pre.forward(engine, &sum);
+        return [sum, normed];
+    }
+    let rows = shape.iter().product::<usize>() / n.max(1);
+    let (sum, normed) = (
+        UnifiedTensor::empty(ctx, shape),
+        UnifiedTensor::empty(ctx, shape),
+    );
+    engine
+        .muse_sandwich(
+            ctx,
+            [&a.data, &x.data, &sum, &normed],
+            (&post.weight.data, post.eps),
+            (&pre.weight.data, pre.eps),
+            (rows, n),
+        )
+        .unwrap_or_else(|e| panic!("the norms around a residual sum: {e}"));
+    [sum, normed].map(|t| Tensor::frozen(ctx.clone(), t))
 }
 
 impl MuseBlock {
-    /// The layer on `x` (`[1, seq, hidden]`) whose first token is at `pos`.
+    /// The layer on `x` (`[1, seq, hidden]`), whose first token is at `pos`,
+    /// given `normed`, its [`input_norm`](Self::input_norm) of `x`: the output
+    /// and `next` of it, which is what the next layer or the head starts from.
     pub fn forward(
         &self,
         engine: &ComputeEngine,
-        x: &Tensor,
+        [x, normed]: [&Tensor; 2],
+        next: &RMSNorm,
+        pos: usize,
+        cache: Option<&KVCacheLayer>,
+    ) -> [Tensor; 2] {
+        let a = match &self.joined {
+            Some(joined) => self.joined_attention(engine, joined, normed, pos, cache),
+            None => self.attn.forward(engine, normed, pos, cache, None),
+        };
+        let [h, m] = sandwich(engine, [&a, x], &self.post_attn_norm, &self.pre_ff_norm);
+        let f = match self.joined.as_ref().and_then(|j| j.gate_up.as_ref()) {
+            Some(gate_up) => self.joined_feed_forward(engine, gate_up, &m),
+            None => self.mlp.forward(engine, &m),
+        };
+        sandwich(engine, [&f, &h], &self.post_ff_norm, next)
+    }
+
+    /// The gated attention of `normed` through the joined weight.
+    #[expect(
+        clippy::panic,
+        reason = "a cache without room for the tokens is a caller error; the forward pass returns no Result"
+    )]
+    fn joined_attention(
+        &self,
+        engine: &ComputeEngine,
+        joined: &MuseJoined,
+        normed: &Tensor,
         pos: usize,
         cache: Option<&KVCacheLayer>,
     ) -> Tensor {
-        let n = self.input_norm.forward(engine, x);
-        let a = self.attn.forward(engine, &n, pos, cache, None);
-        let h = Tensor::add(x, &self.post_attn_norm.forward(engine, &a), engine);
-        let m = self.pre_ff_norm.forward(engine, &h);
-        let f = self.mlp.forward(engine, &m);
-        Tensor::add(&h, &self.post_ff_norm.forward(engine, &f), engine)
+        let (ctx, attn) = (&normed.ctx, &self.attn);
+        let seq = normed.data.shape[1];
+        let rows = MuseRows {
+            head_dim: attn.head_dim,
+            q_heads: attn.n_heads,
+            kv_heads: attn.num_kv_heads,
+            rows: seq,
+        };
+        // Without a cache the keys and values of this pass get one of their own.
+        let own;
+        let (cache, cache_row) = match cache {
+            Some(cache) => (cache, pos),
+            None => {
+                let shape = [1, seq, rows.kv_width()];
+                own = KVCacheLayer {
+                    key: UnifiedTensor::empty(ctx, &shape),
+                    value: UnifiedTensor::empty(ctx, &shape),
+                };
+                (&own, 0)
+            }
+        };
+        let heads = MuseHeads {
+            pos,
+            cache_row,
+            theta: attn.rope.then_some(attn.rope_theta),
+            q_scale: joined.q_scale,
+            k_scale: 1.0,
+            eps: joined.eps,
+        };
+        let row = joined.qkvg.forward(engine, normed);
+        let shape = [1, seq, rows.q_width()];
+        let q = UnifiedTensor::empty(ctx, &shape);
+        engine
+            .muse_qkv_split(
+                ctx,
+                &row.data,
+                (&rows, &heads),
+                &q,
+                (&cache.key, &cache.value),
+            )
+            .unwrap_or_else(|e| panic!("the split of the joined projections: {e}"));
+        let attended = attn.attend_rows(engine, normed, &q, (cache_row, cache, None));
+        let gated = UnifiedTensor::empty(ctx, &shape);
+        engine
+            .muse_gate(ctx, &attended.data, (&row.data, &rows), &gated)
+            .unwrap_or_else(|e| panic!("the gate of the attention: {e}"));
+        attn.o_proj
+            .forward(engine, &Tensor::frozen(ctx.clone(), gated))
+    }
+
+    /// The SwiGLU feed-forward of `m` through the joined weight `gate_up`.
+    #[expect(
+        clippy::panic,
+        reason = "the builder checks the weights' sizes, and the forward pass returns no Result"
+    )]
+    fn joined_feed_forward(&self, engine: &ComputeEngine, gate_up: &Linear, m: &Tensor) -> Tensor {
+        let ctx = &m.ctx;
+        let (seq, inter) = (m.data.shape[1], gate_up.out_features() / 2);
+        let both = gate_up.forward(engine, m);
+        let hidden = UnifiedTensor::empty(ctx, &[1, seq, inter]);
+        engine
+            .silu_gate_split(ctx, &both.data, &hidden, (seq, inter))
+            .unwrap_or_else(|e| panic!("the split of the feed-forward's gate: {e}"));
+        self.mlp
+            .down_proj
+            .forward(engine, &Tensor::frozen(ctx.clone(), hidden))
     }
 }
 
@@ -190,9 +340,9 @@ impl MuseModel {
     }
 
     /// The logits of the last of `ids` (one row of `vocab` values), as
-    /// [`forward`](Self::forward) gives them, with the final norm and the head
-    /// run on that position alone: a prompt is spared the vocabulary-sized
-    /// product and the logits buffer of its other positions. The keys and
+    /// [`forward`](Self::forward) gives them, with the head run on that
+    /// position alone: a prompt is spared the vocabulary-sized product and the
+    /// logits buffer of its other positions. The keys and
     /// values of all of `ids` still join `cache`, and with a cache a prompt of
     /// more than 4,096 tokens is read in parts of that size. `ids` must not be
     /// empty.
@@ -240,7 +390,7 @@ impl MuseModel {
         })
     }
 
-    /// The embedding and every layer: hidden states `[1, seq, hidden]`.
+    /// The embedding, every layer and the final norm: `[1, seq, hidden]`.
     fn blocks_output(
         &self,
         ctx: &WgpuContext,
@@ -251,20 +401,23 @@ impl MuseModel {
     ) -> Tensor {
         let x = self.embed_tokens.forward(ctx, engine, ids);
         let mut x = self.embed_norm.forward(engine, &x);
+        // The norm that follows layer `i`: the next layer's first, or the final one.
+        let after = |i: usize| self.layers.get(i).map_or(&self.norm, |l| &l.input_norm);
+        let mut normed = after(0).forward(engine, &x);
         for (i, layer) in self.layers.iter().enumerate() {
-            x = layer.forward(engine, &x, pos, cache.map(|c| &c.layers[i]));
+            let cache = cache.map(|c| &c.layers[i]);
+            [x, normed] = layer.forward(engine, [&x, &normed], after(i + 1), pos, cache);
         }
-        x
+        normed
     }
 
-    /// The final norm, the projection to the vocabulary and its factor.
+    /// The projection of normed hidden states to the vocabulary, and its factor.
     fn head(&self, engine: &ComputeEngine, x: &Tensor) -> Tensor {
-        let x = self.norm.forward(engine, x);
         let logits = match &self.lm_head[..] {
-            [whole] => whole.forward(engine, &x),
+            [whole] => whole.forward(engine, x),
             parts => {
-                let parts: Vec<Tensor> = parts.iter().map(|p| p.forward(engine, &x)).collect();
-                join_columns(engine, &x, &parts)
+                let parts: Vec<Tensor> = parts.iter().map(|p| p.forward(engine, x)).collect();
+                join_columns(engine, x, &parts)
             }
         };
         Tensor::scale(&logits, self.output_multiplier, engine)
