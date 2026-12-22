@@ -132,7 +132,7 @@ fn side_by_side(
             let chat = &mut chats[i];
             worst = worst.max(rel_err(row, &whole(&chat.ids)));
             if chat.ids.len() == chat.prompt {
-                cache.keep(&chat.sequence);
+                cache.keep(&gpu.engine, &chat.sequence);
             }
             chat.ids.push(best(row));
         }
@@ -140,7 +140,7 @@ fn side_by_side(
     let ids = chats
         .into_iter()
         .map(|chat| {
-            cache.keep(&chat.sequence);
+            cache.keep(&gpu.engine, &chat.sequence);
             cache.finish(chat.sequence);
             chat.ids
         })
@@ -569,7 +569,7 @@ fn drafted_replies(
     let ids = chats
         .into_iter()
         .map(|chat| {
-            cache.keep(&chat.sequence);
+            cache.keep(&gpu.engine, &chat.sequence);
             cache.finish(chat.sequence);
             chat.ids
         })

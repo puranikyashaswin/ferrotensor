@@ -15,6 +15,11 @@
 //! that got it from the free list; a sequence that starts in the middle of a kept
 //! page gets a copy of it.
 //!
+//! Some models also have layers that keep one state of the whole sequence, which every
+//! token changes ([`PageBook::with_states`]). Each running sequence and each kept state
+//! has a place of its own for these. A prompt can only go on from a kept state whose
+//! tokens it has all of, since such a state cannot go back.
+//!
 //! A kept state goes when its pages are needed: first those of a turn whose
 //! conversation has gone on, then the one used longest ago. The two states of a
 //! turn stay together, since a client may send the reply back as the model wrote
@@ -38,6 +43,16 @@ pub struct PageCopy {
     /// The group of layers.
     pub group: usize,
     /// The place of the page that is shared.
+    pub from: u32,
+    /// The place of the copy.
+    pub to: u32,
+}
+
+/// What the layers that keep a state of a whole sequence have at one place, to copy to
+/// another.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StateCopy {
+    /// The place of the state that stays.
     pub from: u32,
     /// The place of the copy.
     pub to: u32,
@@ -95,6 +110,13 @@ impl Pool {
         self.free.splice(0..0, places);
     }
 
+    /// A page that nothing holds, held by the caller from now on.
+    fn take(&mut self) -> Option<u32> {
+        let place = self.free.pop()?;
+        self.holders[place as usize] = 1;
+        Some(place)
+    }
+
     fn share(&mut self, place: u32) {
         self.holders[place as usize] += 1;
     }
@@ -117,6 +139,10 @@ impl Pool {
 pub struct Sequence {
     ids: Vec<u32>,
     places: Vec<Places>,
+    /// The place of its state as a whole, for a model that has one, and the tokens which
+    /// that state has gone through.
+    state: Option<u32>,
+    seen: usize,
     /// The pages reserved for it in each pool.
     reserved: Vec<usize>,
     /// The tokens of its prompt.
@@ -144,6 +170,23 @@ impl Sequence {
     pub fn is_empty(&self) -> bool {
         self.ids.is_empty()
     }
+
+    /// The place of its state as a whole, for a model that has one.
+    pub(super) fn state(&self) -> Option<u32> {
+        self.state
+    }
+
+    /// Whether the next token can go through its state as a whole: that state has gone
+    /// through its tokens and no more. The state of a sequence without tokens counts as
+    /// empty whatever it has gone through.
+    pub(super) fn in_step(&self) -> bool {
+        self.state.is_none() || self.is_empty() || self.seen == self.len()
+    }
+
+    /// Takes note that its state as a whole has gone through `tokens` tokens.
+    pub(super) fn has_seen(&mut self, tokens: usize) {
+        self.seen = tokens;
+    }
 }
 
 /// The state of a sequence at some point, for later prompts.
@@ -151,6 +194,8 @@ impl Sequence {
 struct Kept {
     ids: Vec<u32>,
     places: Vec<Places>,
+    /// The place of the state as a whole, for a model that has one.
+    state: Option<u32>,
     /// When it was last used.
     used: u64,
     /// The turn it belongs to and the tokens of that turn's prompt; `None` for a
@@ -167,6 +212,8 @@ pub struct Begin {
     pub sequence: Sequence,
     /// Pages to copy before its first step.
     pub copies: Vec<PageCopy>,
+    /// The state as a whole to copy before it.
+    pub state: Option<StateCopy>,
     /// Where the prompt parts from an earlier one whose state is gone: worth keeping
     /// a state at when the sequence gets there.
     pub branch: Option<usize>,
@@ -191,6 +238,9 @@ pub struct PageBook {
     clock: u64,
     /// The most tokens a sequence runs in one step.
     chunk: usize,
+    /// The pool of places for states of whole sequences: the last one, if the model has
+    /// layers that keep such a state.
+    states: Option<usize>,
 }
 
 fn common(a: &[u32], b: &[u32]) -> usize {
@@ -213,7 +263,16 @@ impl PageBook {
             kept: Vec::new(),
             clock: 0,
             chunk: chunk.max(1),
+            states: None,
         }
+    }
+
+    /// The same with the last pool, which no group takes pages from, as places for states
+    /// of whole sequences: one for each running sequence and one for each state kept.
+    #[must_use]
+    pub fn with_states(mut self) -> Self {
+        self.states = self.pools.len().checked_sub(1);
+        self
     }
 
     /// The pages of each pool.
@@ -247,6 +306,9 @@ impl PageBook {
         for group in &self.groups {
             need[group.pool] += group.most(total, self.chunk);
         }
+        if let Some(states) = self.states {
+            need[states] += 1;
+        }
         need
     }
 
@@ -259,7 +321,8 @@ impl PageBook {
 
     /// How many tokens of `prompt` the kept state `kept` can stand for: those both
     /// start with, but the last token of the prompt, whose logits are needed. The
-    /// second value says whether every page that the next token sees is there.
+    /// second value says whether every page that the next token sees is there, and the
+    /// state as a whole at that token, for a model that has one.
     fn covers(&self, kept: &Kept, prompt: &[u32]) -> (usize, bool) {
         let shared = common(&kept.ids, prompt).min(prompt.len().saturating_sub(1));
         let there = self.groups.iter().zip(&kept.places).all(|(group, places)| {
@@ -268,7 +331,8 @@ impl PageBook {
                 .into_iter()
                 .all(|page| matches!(places.get(page), Some(Some(_))))
         });
-        (shared, there)
+        let state = self.states.is_none() || shared == kept.ids.len();
+        (shared, there && state)
     }
 
     /// Starts a sequence for `prompt` that may grow to `total` positions, with as
@@ -304,12 +368,15 @@ impl PageBook {
         let mut sequence = Sequence {
             ids: Vec::new(),
             places: vec![Places::new(); self.groups.len()],
+            state: None,
+            seen: 0,
             reserved: need,
             prompt: prompt.len(),
             turn: self.clock,
             before: None,
         };
         let mut copies = Vec::new();
+        let mut state = None;
         let mut reused = 0;
         if let Some((shared, i)) = best {
             reused = shared;
@@ -320,6 +387,10 @@ impl PageBook {
             sequence.ids.extend_from_slice(&prompt[..shared]);
             // Whole pages are shared. The holders are counted before any page is
             // taken, which can drop this very state.
+            if let Some((pool, from)) = self.states.zip(self.kept[i].state) {
+                self.pools[pool].share(from);
+                state = Some(from);
+            }
             let mut partial = Vec::new();
             for (g, group) in self.groups.iter().enumerate() {
                 let pool = &mut self.pools[group.pool];
@@ -349,30 +420,42 @@ impl PageBook {
                 self.pools[self.groups[group].pool].release(from);
             }
         }
+        let state = self.states.and_then(|pool| {
+            let to = self.take_from(pool);
+            sequence.state = Some(to);
+            sequence.seen = reused;
+            let from = state?;
+            self.pools[pool].release(from);
+            Some(StateCopy { from, to })
+        });
         let branch = (longest >= reused + MIN_BRANCH).then_some(longest);
         Ok(Begin {
             sequence,
             copies,
+            state,
             branch,
         })
     }
 
     /// A free page of `group`, after dropping kept states when there is none.
+    fn take(&mut self, group: usize) -> u32 {
+        self.take_from(self.groups[group].pool)
+    }
+
+    /// A free page of `pool`, after dropping kept states when there is none.
     // The running sequences reserved their pages, so dropping every kept state
     // always frees enough.
     #[expect(
         clippy::panic,
         reason = "a sequence that takes more pages than it reserved is a bug in this module"
     )]
-    fn take(&mut self, group: usize) -> u32 {
-        let pool = self.groups[group].pool;
+    fn take_from(&mut self, pool: usize) -> u32 {
         loop {
-            if let Some(place) = self.pools[pool].free.pop() {
-                self.pools[pool].holders[place as usize] = 1;
+            if let Some(place) = self.pools[pool].take() {
                 return place;
             }
             if !self.drop_one() {
-                panic!("the pages of group {group} are all in use");
+                panic!("the pages of pool {pool} are all in use");
             }
         }
     }
@@ -389,11 +472,14 @@ impl PageBook {
             return false;
         };
         let kept = self.kept.swap_remove(worst);
-        self.release(&kept.places);
+        self.release(&kept.places, kept.state);
         true
     }
 
-    fn release(&mut self, places: &[Places]) {
+    fn release(&mut self, places: &[Places], state: Option<u32>) {
+        if let Some((pool, place)) = self.states.zip(state) {
+            self.pools[pool].release(place);
+        }
         for (group, places) in self.groups.iter().zip(places) {
             for place in places.iter().flatten() {
                 self.pools[group.pool].release(*place);
@@ -455,24 +541,25 @@ impl PageBook {
     }
 
     /// Keeps the state of `sequence` as it is now for the next turn of its
-    /// conversation.
-    pub fn keep(&mut self, sequence: &Sequence) {
-        self.keep_as(sequence, Some((sequence.turn, sequence.prompt)));
+    /// conversation. A state as a whole has to be copied before the next step.
+    pub fn keep(&mut self, sequence: &Sequence) -> Option<StateCopy> {
+        let copy = self.keep_as(sequence, Some((sequence.turn, sequence.prompt)));
         for kept in &mut self.kept {
             let turn = kept.turn.map(|(turn, _)| turn);
             kept.replaced |= turn.is_some() && turn == sequence.before;
         }
+        copy
     }
 
     /// Keeps the state of `sequence` as it is now for other conversations that start
-    /// with the same tokens.
-    pub fn keep_branch(&mut self, sequence: &Sequence) {
-        self.keep_as(sequence, None);
+    /// with the same tokens, as [`keep`](Self::keep) does for its own.
+    pub fn keep_branch(&mut self, sequence: &Sequence) -> Option<StateCopy> {
+        self.keep_as(sequence, None)
     }
 
-    fn keep_as(&mut self, sequence: &Sequence, turn: Option<(u64, usize)>) {
-        if sequence.is_empty() {
-            return;
+    fn keep_as(&mut self, sequence: &Sequence, turn: Option<(u64, usize)>) -> Option<StateCopy> {
+        if sequence.is_empty() || !sequence.in_step() {
+            return None;
         }
         self.clock += 1;
         if let Some(kept) = self.kept.iter_mut().find(|k| k.ids == sequence.ids) {
@@ -482,10 +569,23 @@ impl PageBook {
                 kept.turn = turn;
                 kept.replaced = false;
             }
-            return;
+            return None;
         }
         if self.kept.len() >= MAX_KEPT {
             self.drop_one();
+        }
+        let mut copy = None;
+        if let Some((pool, from)) = self.states.zip(sequence.state) {
+            // Another kept state goes for it, but the running sequences keep their places.
+            let to = loop {
+                if let Some(to) = self.pools[pool].take() {
+                    break to;
+                }
+                if !self.drop_one() {
+                    return None;
+                }
+            };
+            copy = Some(StateCopy { from, to });
         }
         for (group, places) in self.groups.iter().zip(&sequence.places) {
             for place in places.iter().flatten() {
@@ -495,10 +595,12 @@ impl PageBook {
         self.kept.push(Kept {
             ids: sequence.ids.clone(),
             places: sequence.places.clone(),
+            state: copy.map(|copy| copy.to),
             used: self.clock,
             turn,
             replaced: false,
         });
+        copy
     }
 
     /// Ends `sequence` and frees the pages that nothing else holds.
@@ -506,7 +608,7 @@ impl PageBook {
         for (pool, reserved) in self.pools.iter_mut().zip(&sequence.reserved) {
             pool.reserved -= reserved;
         }
-        self.release(&sequence.places);
+        self.release(&sequence.places, sequence.state);
     }
 
     /// Drops every kept state.
@@ -562,6 +664,8 @@ mod tests {
         groups: Vec<Group>,
         /// By pool: what a group writes to a page of another is seen.
         held: Vec<Vec<[u64; PAGE]>>,
+        /// For every place of a state the number of all tokens it has gone through.
+        states: Vec<u64>,
     }
 
     fn step(hash: u64, id: u32) -> u64 {
@@ -579,10 +683,35 @@ mod tests {
             }
         }
 
+        fn copy_state(&mut self, copy: Option<StateCopy>) {
+            if let Some(StateCopy { from, to }) = copy {
+                assert_ne!(from, to);
+                self.states[to as usize] = self.states[from as usize];
+            }
+        }
+
+        /// The state of `sequence` goes through `ids`, after the tokens before them.
+        fn run_state(&mut self, sequence: &mut Sequence, ids: &[u32]) {
+            assert!(sequence.in_step());
+            let Some(place) = sequence.state() else {
+                return;
+            };
+            let after = |hash, ids: &[u32]| ids.iter().fold(hash, |hash, &id| step(hash, id));
+            let before = after(7, sequence.ids());
+            let state = &mut self.states[place as usize];
+            assert!(
+                sequence.is_empty() || *state == before,
+                "a state of other tokens"
+            );
+            *state = after(before, ids);
+            sequence.has_seen(sequence.len() + ids.len());
+        }
+
         /// Runs `ids` of `sequence`, writing first as a layer does, and checks that
         /// every row finds the tokens before it.
         fn run(&mut self, book: &mut PageBook, sequence: &mut Sequence, ids: &[u32]) {
             book.extend(sequence, ids.len());
+            self.run_state(sequence, ids);
             let mut all = sequence.ids().to_vec();
             all.extend_from_slice(ids);
             let mut hashes = Vec::with_capacity(all.len());
@@ -624,6 +753,13 @@ mod tests {
         };
         for (p, pool) in book.pools.iter().enumerate() {
             let mut holders = vec![0; pool.holders.len()];
+            if book.states == Some(p) {
+                let kept = book.kept.iter().map(|k| k.state);
+                for state in running.iter().map(|s| s.state).chain(kept) {
+                    holders[state.expect("a place for each state") as usize] += 1;
+                }
+                assert!(holders.iter().all(|&n| n < 2), "two with one state");
+            }
             for g in groups(p) {
                 let kept = book.kept.iter().map(|k| &k.places[g]);
                 for places in running.iter().map(|s| &s.places[g]).chain(kept) {
@@ -644,6 +780,18 @@ mod tests {
         }
     }
 
+    /// The same with so many places for states of whole sequences.
+    fn with_states(
+        (mut book, mut mirror): (PageBook, Mirror),
+        places: usize,
+    ) -> (PageBook, Mirror) {
+        let mut pool = Pool::default();
+        pool.grow(places);
+        book.pools.push(pool);
+        mirror.states = vec![0; places];
+        (book.with_states(), mirror)
+    }
+
     /// Groups with these windows and pools, whose pools have so many pages, and what the
     /// cache holds.
     fn book(
@@ -655,7 +803,13 @@ mod tests {
         let groups: Vec<Group> = groups.iter().map(group).collect();
         let book = PageBook::new(&groups, pages, chunk);
         let held = pages.iter().map(|&n| vec![[0; PAGE]; n]).collect();
-        (book, Mirror { groups, held })
+        let states = Vec::new();
+        let mirror = Mirror {
+            groups,
+            held,
+            states,
+        };
+        (book, mirror)
     }
 
     /// A conversation that runs: its number, sequence and prompt, the tokens left of its
@@ -676,6 +830,12 @@ mod tests {
                 let groups = [(window, 0), (None, 0), (window, 0), (window, 1)];
                 book(&groups, &[160, 50], chunk)
             };
+            // Some models keep a state of the whole sequence too, with room for few or for
+            // the last of every conversation.
+            let places = [0, 5, 14][seed as usize / 2 % 3];
+            if places > 0 {
+                (book, mirror) = with_states((book, mirror), places);
+            }
             let system: Vec<u32> = (0..600).map(|_| r.below(50) as u32).collect();
             let mut chats: Vec<Vec<u32>> = vec![system.clone(); 5];
             let mut running: Vec<Running> = Vec::new();
@@ -693,6 +853,7 @@ mod tests {
                     match book.begin(&prompt, prompt.len() + reply) {
                         Ok(begin) => {
                             mirror.copy(&begin.copies);
+                            mirror.copy_state(begin.state);
                             reused += begin.sequence.len();
                             asked += prompt.len();
                             turns += 1;
@@ -714,10 +875,10 @@ mod tests {
                     }
                     mirror.run(&mut book, sequence, &prompt[at..end]);
                     if *branch == Some(end) {
-                        book.keep_branch(sequence);
+                        mirror.copy_state(book.keep_branch(sequence));
                     }
                     if end == prompt.len() {
-                        book.keep(sequence);
+                        mirror.copy_state(book.keep(sequence));
                     }
                 } else if *left > 0 {
                     let id = [r.below(50) as u32];
@@ -731,21 +892,21 @@ mod tests {
                         chats[*c].truncate(n + r.below(3));
                     }
                     let (_, sequence, ..) = running.swap_remove(i);
-                    book.keep(&sequence);
+                    mirror.copy_state(book.keep(&sequence));
                     book.finish(sequence);
                 }
                 check(&book, &running.iter().map(|r| &r.1).collect::<Vec<_>>());
             }
             assert!(
-                turns > 40 && reused * 2 > asked,
+                turns > 40 && (reused * 2 > asked || places == 5),
                 "seed {seed}: {reused} of {asked} tokens of {turns} turns reused"
             );
             for (_, sequence, ..) in running {
                 book.finish(sequence);
             }
-            assert_eq!(book.reserved(), [0, 0]);
+            assert!(book.reserved().iter().all(|&n| n == 0));
             book.forget();
-            assert_eq!(book.held(), [0, 0]);
+            assert!(book.held().iter().all(|&n| n == 0));
         }
     }
 
@@ -759,19 +920,20 @@ mod tests {
         let total = prompt.len() + reply.len();
         let begin = book.begin(prompt, total).expect("room for the turn");
         mirror.copy(&begin.copies);
+        mirror.copy_state(begin.state);
         let mut sequence = begin.sequence;
         let reused = sequence.len();
         if let Some(branch) = begin.branch {
             mirror.run(book, &mut sequence, &prompt[reused..branch]);
-            book.keep_branch(&sequence);
+            mirror.copy_state(book.keep_branch(&sequence));
         }
         let from = sequence.len();
         mirror.run(book, &mut sequence, &prompt[from..]);
-        book.keep(&sequence);
+        mirror.copy_state(book.keep(&sequence));
         for id in reply {
             mirror.run(book, &mut sequence, &[*id]);
         }
-        book.keep(&sequence);
+        mirror.copy_state(book.keep(&sequence));
         book.finish(sequence);
         check(book, &[]);
         reused
@@ -806,6 +968,25 @@ mod tests {
         let (mut book, mut mirror) = super::tests::book(&[(None, 0)], &[100], 4000);
         assert_eq!(turn(&mut book, &mut mirror, &chat(10_000), &[1]), 0);
         assert_eq!(turn(&mut book, &mut mirror, &chat(20_000), &[1]), 1500);
+    }
+
+    #[test]
+    fn a_state_of_the_whole_sequence_serves_prompts_that_have_all_of_it() {
+        let (mut book, mut mirror) = with_states(book(&[(None, 0)], &[200], 4000), 8);
+        let (first, reply) = (ids(1000, 0), ids(300, 5000));
+        assert_eq!(turn(&mut book, &mut mirror, &first, &reply), 0);
+        let next = [&first[..], &reply[..], &ids(10, 9000)[..]].concat();
+        assert_eq!(turn(&mut book, &mut mirror, &next, &reply), 1300);
+        // Without the reply, the state at the end of the first prompt.
+        let without = [&first[..], &ids(500, 7000)[..]].concat();
+        assert_eq!(turn(&mut book, &mut mirror, &without, &reply), 1000);
+        // A prompt that parts from others before the end of any starts anew, and leaves a
+        // state there for the next.
+        let parts = |seed: u32| [&first[..600], &ids(400, seed)[..]].concat();
+        assert_eq!(turn(&mut book, &mut mirror, &parts(20_000), &reply), 0);
+        assert_eq!(turn(&mut book, &mut mirror, &parts(30_000), &reply), 600);
+        // The same prompt again has a last token to run, which no state can give back.
+        assert_eq!(turn(&mut book, &mut mirror, &parts(30_000), &reply), 600);
     }
 
     #[test]

@@ -770,7 +770,7 @@ impl Floor<'_> {
         for (i, ids) in tokens {
             let run = &mut running[*i];
             if run.last.is_none() && self.keep {
-                self.cache.keep(&run.sequence);
+                self.cache.keep(self.engine, &run.sequence);
             }
             run.last = ids.last().copied();
         }
@@ -780,7 +780,7 @@ impl Floor<'_> {
             let ids = new.next_if(|(at, _)| *at == i).map(|(_, ids)| ids);
             i += 1;
             if run.branch == Some(run.sequence.len()) && self.keep {
-                self.cache.keep_branch(&run.sequence);
+                self.cache.keep_branch(self.engine, &run.sequence);
                 run.branch = None;
             }
             let mut over = false;
@@ -802,7 +802,7 @@ impl Floor<'_> {
             }
             // What is there is worth keeping also when the client left: it may ask again.
             if self.keep {
-                self.cache.keep(&run.sequence);
+                self.cache.keep(self.engine, &run.sequence);
             }
             self.cache.finish(std::mem::take(&mut run.sequence));
             false
