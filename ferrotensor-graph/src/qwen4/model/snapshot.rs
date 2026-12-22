@@ -2,7 +2,8 @@
 //! that was run once can be loaded instead of run again.
 //!
 //! A step reads these pieces of state, and only these: the position, the
-//! convolution inputs and recurrent matrices of the Gated DeltaNet layers, the
+//! convolution inputs and recurrent matrices of the Gated DeltaNet layers with
+//! the updates that wait beside the matrices, the
 //! n-gram hash history and convolution inputs of the n-gram layers, and for
 //! each full-attention layer the keys and values of the cache and the keys of
 //! the sparse indexer. The hyper-connection streams are rebuilt from the token
@@ -10,12 +11,14 @@
 //! the speed but not the logits.
 
 use super::{Mixer, Qwen4Model};
-use crate::qwen4::Qwen4Error;
-use ferrotensor_backend::{UnifiedTensor, WgpuContext};
+use crate::qwen4::{GatedDeltaNet, Qwen4Error};
+use ferrotensor_backend::{DeltaList, UnifiedTensor, WgpuContext};
 use std::io::{Read, Write};
 
 const MAGIC: &[u8; 8] = b"FQ4STATE";
-const VERSION: u32 = 1;
+/// Version 2 adds the waiting updates of the Gated DeltaNet layers. A file of
+/// version 1 has none and still loads.
+const VERSION: u32 = 2;
 const TRAILER: &[u8; 4] = b"END!";
 
 fn fail(what: &str, e: impl std::fmt::Display) -> Qwen4Error {
@@ -59,6 +62,14 @@ fn add<'a>(parts: &mut Vec<(&'a UnifiedTensor, usize)>, tensor: &'a UnifiedTenso
 }
 
 impl Qwen4Model {
+    /// The Gated DeltaNet layers in order.
+    fn linear_layers(&self) -> impl Iterator<Item = &GatedDeltaNet> {
+        self.layers.iter().filter_map(|layer| match &layer.mixer {
+            Mixer::Linear(gdn) => Some(gdn.as_ref()),
+            Mixer::Attention(_) => None,
+        })
+    }
+
     /// The tensors that hold the state of `pos` tokens, each with the bytes
     /// from the start of its buffer that the state needs: the whole of a
     /// recurrent state, the first `pos` rows of a cache.
@@ -96,6 +107,7 @@ impl Qwen4Model {
     /// A [`Qwen4Error`] when a tensor cannot be read back, when the write
     /// fails, or when the draft head is loaded (its state is not saved).
     pub fn save_state(&self, ctx: &WgpuContext, out: &mut dyn Write) -> Result<(), Qwen4Error> {
+        self.no_open_pass()?;
         if self.mtp.is_some() {
             return Err(Qwen4Error(
                 "the state of a model with the draft head is not saved".to_owned(),
@@ -127,6 +139,21 @@ impl Qwen4Model {
         for bytes in &payloads {
             put(out, bytes)?;
         }
+        for gdn in self.linear_layers() {
+            let list = gdn.updates().filter(|list| list.pending() > 0);
+            let waiting = list.map_or(0, DeltaList::pending) as u64;
+            put(out, &waiting.to_le_bytes())?;
+            if let Some(list) = list {
+                let size = usize::try_from(list.tensor().size_in_bytes())
+                    .map_err(|e| fail("saving the state", e))?;
+                let part = [(list.tensor(), size)];
+                let read = pollster::block_on(UnifiedTensor::read_many_prefixes(ctx, &part))
+                    .map_err(|e| fail("reading a tensor", e))?;
+                for bytes in read {
+                    put(out, &bytes)?;
+                }
+            }
+        }
         out.write_all(TRAILER)
             .map_err(|e| fail("saving the state", e))
     }
@@ -153,7 +180,8 @@ impl Qwen4Model {
         input
             .read_exact(&mut head)
             .map_err(|e| fail("reading the state", e))?;
-        if &head[..8] != MAGIC || head[8..] != VERSION.to_le_bytes() {
+        let version = u32::from_le_bytes([head[8], head[9], head[10], head[11]]);
+        if &head[..8] != MAGIC || !(1..=VERSION).contains(&version) {
             return Err(Qwen4Error("not a saved Qwen4 state of this version".into()));
         }
         let mut buf = Vec::new();
@@ -172,6 +200,9 @@ impl Qwen4Model {
                     self.positions
                 ))
             })?;
+        // The state is replaced whole, so the undo of an open pass is void.
+        self.wide = None;
+        self.wide_span = None;
         for layer in &mut self.layers {
             if let Some(ple) = &mut layer.ple {
                 let size = ple.hasher().history().len() * 4;
@@ -188,6 +219,32 @@ impl Qwen4Model {
         for (tensor, bytes) in self.state_parts(pos) {
             read_section(input, bytes, &mut buf)?;
             tensor.write_data(ctx, &buf);
+        }
+        for gdn in self.linear_layers() {
+            let mut waiting = [0u8; 8];
+            if version >= 2 {
+                read_section(input, 8, &mut buf)?;
+                waiting.copy_from_slice(&buf);
+            }
+            let waiting = usize::try_from(u64::from_le_bytes(waiting))
+                .map_err(|e| fail("reading the state", e))?;
+            match gdn.updates() {
+                Some(list) => {
+                    if waiting > 0 {
+                        let size = usize::try_from(list.tensor().size_in_bytes())
+                            .map_err(|e| fail("reading the state", e))?;
+                        read_section(input, size, &mut buf)?;
+                        list.tensor().write_data(ctx, &buf);
+                    }
+                    list.restore(waiting)?;
+                }
+                None if waiting > 0 => {
+                    return Err(Qwen4Error(
+                        "the saved state has waiting updates, which this device cannot run".into(),
+                    ));
+                }
+                None => {}
+            }
         }
         let mut trailer = [0u8; 4];
         input

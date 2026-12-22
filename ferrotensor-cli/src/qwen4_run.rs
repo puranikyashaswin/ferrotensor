@@ -3,6 +3,8 @@
 //! slots sized to the memory the machine has free.
 
 use crate::plan::{BudgetArgs, BudgetSource};
+use crate::qwen4_fast::{self, FastReply, FastReport};
+use crate::reply_text::ReplyThread;
 use crate::{unmet, GenerateArgs, Result};
 use ferrotensor_backend::adapters::AdapterReport;
 use ferrotensor_backend::{ComputeEngine, WgpuContext};
@@ -84,6 +86,9 @@ struct Qwen4Summary {
     /// With `--profile`: the GPU work of the prompt and of a decode step.
     #[serde(skip_serializing_if = "Option::is_none")]
     profile: Option<serde_json::Value>,
+    /// How `--fast` wrote the reply.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    fast: Option<FastReport>,
 }
 
 /// The guesses of the draft head against the tokens the model then chose.
@@ -732,15 +737,16 @@ impl Watcher {
 }
 
 /// Runs the prompt tokens `tokens` in chunks of `chunk` and returns the
-/// logits after the last one. The watcher looks at the machine between
-/// chunks, when no expert is being read or used.
+/// logits after the last one. With `draft_head` the head takes in each chunk
+/// too. The watcher looks at the machine between chunks, when no expert is
+/// being read or used.
 fn chunked_prompt(
     ctx: &WgpuContext,
     engine: &ComputeEngine,
     model: &mut Qwen4Model,
     watcher: &mut Watcher,
     tokens: &[u32],
-    chunk: usize,
+    (chunk, draft_head): (usize, bool),
 ) -> Result<Vec<f32>> {
     let mut logits = Vec::new();
     let mut rest = tokens;
@@ -750,6 +756,12 @@ fn chunked_prompt(
             logits = model.prefill_chunked(ctx, engine, part, chunk)?;
         } else {
             model.advance_chunked(ctx, engine, part, chunk)?;
+        }
+        if draft_head {
+            // The token after each of the part; the last of the prompt has
+            // none yet.
+            let known = rest.len().min(part.len() + 1);
+            model.mtp_fill(ctx, engine, &rest[1..known])?;
         }
         watcher.after_tokens(ctx, model, part.len(), false)?;
         rest = after;
@@ -1005,6 +1017,33 @@ impl Taps {
 /// The flags of `generate` and `chat` that size and feed a Qwen4 run.
 #[derive(clap::Args, Debug, Clone)]
 pub(crate) struct Qwen4RunArgs {
+    /// `generate` and `chat` with a Qwen4 mixture-of-experts model from a
+    /// 4-bit pack only: write replies several times faster and less exactly.
+    /// A layer does not wait for an expert that is not in memory: it is read
+    /// while the next layer runs and added late, or left out when the router
+    /// gave it little weight. A pass of the model takes up to 4 tokens, with
+    /// guesses from the conversation and from the draft head of the model.
+    /// The prompt runs with all its experts. Sets --hyper-q4 and
+    /// --no-q8-sidecar and, where you give no value of your own,
+    /// --expert-slots 32, --read-ahead layer, --prefill-chunk 256 and
+    /// --temperature 0. On macOS 15 and newer the model stays in memory while
+    /// it writes. `chat` replies with up to half of --context.
+    #[arg(
+        long,
+        conflicts_with_all = ["q8_sidecar", "skip_experts", "experts_per_token"]
+    )]
+    pub(crate) fast: bool,
+    /// With --fast: a missing expert is read when it has at least this share
+    /// of the routing weight of its layer. Lower is closer to the exact model
+    /// and slower; 0 reads up to 8 for a layer.
+    #[arg(
+        long,
+        default_value_t = qwen4_fast::FLOOR,
+        value_name = "SHARE",
+        value_parser = parse_share,
+        requires = "fast"
+    )]
+    pub(crate) fast_floor: f32,
     /// Qwen4 mixture-of-experts models only: routed experts kept on the GPU
     /// per layer. `auto` starts with what the memory of the machine has
     /// free, adds slots while the machine is calm (normal pressure with memory
@@ -1032,13 +1071,13 @@ pub(crate) struct Qwen4RunArgs {
     #[arg(long, value_name = "TOKENS", default_value_t = 8192)]
     pub(crate) context: usize,
     /// Qwen4 mixture-of-experts models from a 4-bit pack only: how the
-    /// experts that miss a slot are read. `off` reads them one at a time;
-    /// `layer` reads all misses of a layer at once on reader threads, around
-    /// the page cache on macOS; `predict` also guesses the next layer's
-    /// experts from this layer's input and reads them while this layer
-    /// computes. Routing stays exact in all three.
-    #[arg(long, value_enum, default_value = "off", value_name = "MODE")]
-    pub(crate) read_ahead: crate::ReadAheadArg,
+    /// experts that miss a slot are read. `off` (the default) reads them one
+    /// at a time; `layer` reads all misses of a layer at once on reader
+    /// threads, around the page cache on macOS; `predict` also guesses the
+    /// next layer's experts from this layer's input and reads them while this
+    /// layer computes. Routing stays exact in all three.
+    #[arg(long, value_enum, value_name = "MODE")]
+    pub(crate) read_ahead: Option<crate::ReadAheadArg>,
     /// Reader threads of --read-ahead layer and predict (4 gave the most
     /// SSD throughput on an M2 Air; 8 added latency).
     #[arg(long, default_value_t = 4, value_name = "N")]
@@ -1080,8 +1119,26 @@ pub(crate) struct Qwen4RunArgs {
     /// bits, and a router choice that was a near-tie can go the other way.
     /// The default is 16; 1 runs the prompt token by token, as do
     /// `--speculate mtp`, `--trace` and `--dump-layers`.
-    #[arg(long, default_value_t = DEFAULT_PREFILL_CHUNK, value_name = "N")]
-    pub(crate) prefill_chunk: usize,
+    #[arg(long, value_name = "N")]
+    pub(crate) prefill_chunk: Option<usize>,
+}
+
+impl Qwen4RunArgs {
+    pub(crate) fn read_ahead(&self) -> crate::ReadAheadArg {
+        self.read_ahead.unwrap_or(crate::ReadAheadArg::Off)
+    }
+
+    pub(crate) fn prefill_chunk(&self) -> usize {
+        self.prefill_chunk.unwrap_or(DEFAULT_PREFILL_CHUNK)
+    }
+}
+
+/// A number from 0 to 1.
+fn parse_share(text: &str) -> std::result::Result<f32, String> {
+    match text.parse() {
+        Ok(share) if (0.0..=1.0).contains(&share) => Ok(share),
+        _ => Err("give a number from 0 to 1".to_owned()),
+    }
 }
 
 /// The 8-bit sidecar a run uses: the file of `--q8-sidecar`, or for a pack
@@ -1147,6 +1204,9 @@ pub(crate) async fn build_run(
     trace_file: Option<&Path>,
     profile: bool,
 ) -> Result<Run> {
+    if flags.fast {
+        qwen4_fast::check(flags, input, config)?;
+    }
     let sidecar = sidecar_path(input, flags);
     if sidecar.is_some() && matches!(input, Qwen4Input::Dir(_)) {
         return Err(unmet(
@@ -1166,6 +1226,12 @@ pub(crate) async fn build_run(
         )
         .await?,
     );
+    if flags.fast {
+        qwen4_fast::hold_machine(&ctx);
+    }
+    // While the model loads, so that the first weights are not compressed
+    // while the last ones are read.
+    let _loading = ctx.hold_pins();
     let engine = ComputeEngine::new(&ctx);
     eprintln!("device: {}", ctx.adapter_info());
     let kv = kv_cost(config, positions);
@@ -1205,7 +1271,7 @@ pub(crate) async fn build_run(
         positions,
         expert_slots,
         q4_experts: true,
-        read_ahead: match flags.read_ahead {
+        read_ahead: match flags.read_ahead() {
             crate::ReadAheadArg::Off => ReadAheadMode::Off,
             crate::ReadAheadArg::Layer => ReadAheadMode::Layer,
             crate::ReadAheadArg::Predict => ReadAheadMode::Predict,
@@ -1214,6 +1280,8 @@ pub(crate) async fn build_run(
         q4_hyper: flags.hyper_q4,
         skip_experts: flags.skip_experts,
         experts_per_token: flags.experts_per_token,
+        resident: flags.resident(),
+        ..Qwen4Options::default()
     };
     let layout = Layout::new(config.layers, config.top_k, config.experts);
     let header = trace_header(
@@ -1265,11 +1333,13 @@ pub(crate) async fn build_run(
             flags.skip_experts
         )));
     }
-    if flags.prefill_chunk == 0 {
+    if flags.prefill_chunk() == 0 {
         return Err(unmet("--prefill-chunk must be at least 1"));
     }
     let mut model = Qwen4Model::build(&ctx, config.clone(), source, options)?;
-    model.set_trace(Some(trace.clone()));
+    qwen4_fast::report_pins(&ctx);
+    // The records of a trace are steps of one token.
+    model.set_trace((!flags.fast).then(|| trace.clone()));
     let watcher = Watcher::new(governor, gpu, model.expert_slots());
     Ok(Run {
         ctx,
@@ -1282,7 +1352,7 @@ pub(crate) async fn build_run(
 }
 
 /// Runs `generate` for a Qwen4 model.
-pub async fn generate(args: GenerateArgs, input: Qwen4Input) -> Result<()> {
+pub async fn generate(mut args: GenerateArgs, input: Qwen4Input) -> Result<()> {
     if !args.raw {
         return Err(unmet(
             "generate runs qwen4_moe with --raw only: use `ferrotensor chat` for the chat template",
@@ -1291,8 +1361,15 @@ pub async fn generate(args: GenerateArgs, input: Qwen4Input) -> Result<()> {
     if args.lora.is_some() {
         return Err(unmet("--lora is not supported for qwen4_moe models"));
     }
+    args.qwen4.apply_fast(&mut args.sampling);
+    let fast = args.qwen4.fast;
+    if fast && (args.speculate.is_set() || args.trace.is_some() || args.dump_layers.is_some()) {
+        return Err(unmet(
+            "--fast does not run with --speculate, --trace or --dump-layers",
+        ));
+    }
     let config = load_config(&input)?;
-    let tokenizer = load_tokenizer(&input)?;
+    let tokenizer = Arc::new(load_tokenizer(&input)?);
     let prompt = tokenizer.encode(&args.prompt)?;
     if prompt.is_empty() {
         return Err(unmet("the prompt encodes to no tokens"));
@@ -1313,7 +1390,7 @@ pub async fn generate(args: GenerateArgs, input: Qwen4Input) -> Result<()> {
         .map(|dir| LayerDump::create(dir, config.layers))
         .transpose()?;
     let (layers, streams, hidden) = (config.layers, config.hc_streams, config.hidden);
-    let (experts, eos) = (config.experts, config.eos);
+    let (experts, eos, vocab) = (config.experts, config.eos, config.vocab);
     let Run {
         ctx,
         engine,
@@ -1331,6 +1408,7 @@ pub async fn generate(args: GenerateArgs, input: Qwen4Input) -> Result<()> {
         args.profile,
     )
     .await?;
+    let _pins = ctx.hold_pins();
     let mut taps = Taps {
         trace: args.trace.is_some().then(|| trace.clone()),
         dump: dump_config,
@@ -1342,25 +1420,28 @@ pub async fn generate(args: GenerateArgs, input: Qwen4Input) -> Result<()> {
     if mtp {
         model.enable_mtp(&ctx, MTP_SLOTS, args.qwen4.hyper_q4)?;
     }
+    if fast {
+        qwen4_fast::load_draft_head(&ctx, &mut model, &tokenizer, vocab)?;
+    }
     let mut report = MtpReport::default();
     let start = Instant::now();
     let gpu_start = crate::profile_report::GpuMark::now(&ctx);
-    // The draft head and the per-layer taps and dumps need every token by
-    // itself.
+    // The guesses of --speculate and the per-layer taps and dumps need every
+    // token by itself.
     let prefill_chunk = if mtp || taps.trace.is_some() || taps.dump.is_some() {
         1
     } else {
-        args.qwen4.prefill_chunk
+        args.qwen4.prefill_chunk()
     };
     let mut logits = Vec::new();
-    if prefill_chunk > 1 {
+    if fast || prefill_chunk > 1 {
         logits = chunked_prompt(
             &ctx,
             &engine,
             &mut model,
             &mut watcher,
             &prompt,
-            prefill_chunk,
+            (prefill_chunk, fast),
         )?;
     } else {
         for (i, &token) in prompt.iter().enumerate() {
@@ -1398,12 +1479,30 @@ pub async fn generate(args: GenerateArgs, input: Qwen4Input) -> Result<()> {
         });
         dump.finish(&manifest, &logits)?;
     }
+    if fast {
+        model.start_resident_routing(&ctx)?;
+    }
     let decode_start = Instant::now();
     let mut ids = Vec::new();
-    let mut text = String::new();
+    let reply = ReplyThread::start(tokenizer.clone(), args.json)?;
     let mut decode_steps = 0usize;
     let mut guess: Option<u32> = None;
-    while ids.len() < max_new {
+    let mut fast_report = None;
+    if fast {
+        let writer = FastReply {
+            ctx: &ctx,
+            engine: &engine,
+            said: &prompt,
+            max_new,
+            ends: &[eos],
+        };
+        let (written, done) =
+            writer.write(&mut model, &mut watcher, &mut sampler, &logits, &reply)?;
+        ids = written.ids;
+        decode_steps = written.report.tokens;
+        fast_report = Some(done);
+    }
+    while !fast && ids.len() < max_new {
         let next = sampler.sample(&logits);
         if next == eos {
             break;
@@ -1416,18 +1515,14 @@ pub async fn generate(args: GenerateArgs, input: Qwen4Input) -> Result<()> {
             guess = model.mtp_next(&ctx, &engine, next, true)?;
         }
         ids.push(next);
-        let piece = tokenizer.decode(&ids)?;
-        if let Some(delta) = piece.strip_prefix(text.as_str()) {
-            crate::stream_text(delta, args.json);
-        }
-        text = piece;
-        if ids.len() == max_new {
+        if !reply.push(next) || ids.len() == max_new {
             break;
         }
         logits = taps.step(&ctx, &engine, &mut model, next, false, true)?;
         decode_steps += 1;
         watcher.after_token(&ctx, &mut model, true)?;
     }
+    let text = reply.finish()?;
     crate::stream_text("\n", args.json);
     let stats = model.expert_stats();
     model.set_trace(None);
@@ -1471,7 +1566,11 @@ pub async fn generate(args: GenerateArgs, input: Qwen4Input) -> Result<()> {
         trace: TraceReport::new(&trace_summary, args.trace.as_deref(), entry_bytes),
         mtp: mtp.then_some(report),
         profile,
+        fast: fast_report,
     };
+    if let Some(fast) = &summary.fast {
+        eprintln!("fast: {}", fast.line());
+    }
     eprintln!(
         "{} prompt tokens in {:.2}s, {} new tokens at {:.2} tokens/s, experts: {} slots of {} after {} resizes, {} hits, {} misses, {} experts per token per layer",
         summary.prompt_tokens,
@@ -1548,7 +1647,7 @@ fn user_turn(message: &str) -> String {
 
 /// Runs `chat` for a Qwen4 model: the conversation stays in the model (the
 /// DeltaNet states and the KV cache), so each turn runs only its new tokens.
-pub async fn chat(args: crate::chat::ChatArgs, input: Qwen4Input) -> Result<()> {
+pub async fn chat(mut args: crate::chat::ChatArgs, input: Qwen4Input) -> Result<()> {
     if args.lora.is_some() {
         return Err(unmet("--lora is not supported for qwen4_moe models"));
     }
@@ -1562,15 +1661,17 @@ pub async fn chat(args: crate::chat::ChatArgs, input: Qwen4Input) -> Result<()> 
             "--rerun-conversation is not supported for qwen4_moe models",
         ));
     }
+    args.qwen4.apply_fast(&mut args.sampling);
+    let fast = args.qwen4.fast;
     let config = load_config(&input)?;
-    let tokenizer = load_tokenizer(&input)?;
+    let tokenizer = Arc::new(load_tokenizer(&input)?);
     let ids = chat_ids(&tokenizer)?;
     let eos = config.eos;
     // The whole conversation shares one sequence of at most `--context`
     // tokens. Its KV cache is small: only the full-attention layers keep one
     // (2 KV heads of 256 values per position), and `build_run` prints it.
     let positions = args.qwen4.context;
-    let max_new = chat_reply_limit(&args.sampling, positions);
+    let max_new = chat_reply_limit(&args.sampling, positions, fast);
     let mut sampler = args.sampling.sampler()?;
     let Run {
         ctx,
@@ -1589,10 +1690,15 @@ pub async fn chat(args: crate::chat::ChatArgs, input: Qwen4Input) -> Result<()> 
         false,
     )
     .await?;
+    if fast {
+        qwen4_fast::load_draft_head(&ctx, &mut model, &tokenizer, config.vocab)?;
+    }
     if std::io::stdin().is_terminal() {
         eprintln!("/reset clears the conversation, /exit ends it");
     }
     let mut fresh = true;
+    // Every token of the conversation, for the guesses copied from it.
+    let mut said: Vec<u32> = Vec::new();
     let mut lines = std::io::stdin().lock().lines();
     loop {
         if !args.json {
@@ -1608,6 +1714,7 @@ pub async fn chat(args: crate::chat::ChatArgs, input: Qwen4Input) -> Result<()> 
             "/reset" => {
                 model.reset(&ctx);
                 fresh = true;
+                said.clear();
                 continue;
             }
             _ => {}
@@ -1628,20 +1735,29 @@ pub async fn chat(args: crate::chat::ChatArgs, input: Qwen4Input) -> Result<()> 
             )));
         }
         fresh = false;
+        // Until some time after this reply, the weights stay in memory.
+        let _pins = ctx.hold_pins();
         let stats_before = model.expert_stats();
         let resizes_before = watcher.resizes();
         // The machine may have changed while the user wrote.
         watcher.look(&ctx, &mut model, false)?;
         let prefill_start = Instant::now();
         let mut logits = Vec::new();
-        if args.qwen4.prefill_chunk > 1 {
+        if fast {
+            if let (true, Some(&first)) = (cached > 0, turn.first()) {
+                // The draft head waits for the token after the last reply.
+                model.mtp_next(&ctx, &engine, first, false)?;
+            }
+            said.extend(&turn);
+        }
+        if fast || args.qwen4.prefill_chunk() > 1 {
             logits = chunked_prompt(
                 &ctx,
                 &engine,
                 &mut model,
                 &mut watcher,
                 &turn,
-                args.qwen4.prefill_chunk,
+                (args.qwen4.prefill_chunk(), fast),
             )?;
         } else {
             for (i, &token) in turn.iter().enumerate() {
@@ -1654,6 +1770,10 @@ pub async fn chat(args: crate::chat::ChatArgs, input: Qwen4Input) -> Result<()> 
                 watcher.after_token(&ctx, &mut model, false)?;
             }
         }
+        if fast {
+            // The reads that fill the slots for the reply count as prompt time.
+            model.start_resident_routing(&ctx)?;
+        }
         let prefill = prefill_start.elapsed();
         let prompt_tokens = model.position();
         // Room left for the reply once the end of the turn is reserved.
@@ -1661,19 +1781,33 @@ pub async fn chat(args: crate::chat::ChatArgs, input: Qwen4Input) -> Result<()> 
         let limit = max_new.min(room);
         let decode_start = Instant::now();
         let mut reply_ids = Vec::new();
-        let mut reply = String::new();
+        let reply = ReplyThread::start(tokenizer.clone(), args.json)?;
         let mut steps = 0usize;
-        while reply_ids.len() < limit {
+        let mut fast_report = None;
+        if fast {
+            let writer = FastReply {
+                ctx: &ctx,
+                engine: &engine,
+                said: &said,
+                max_new: limit,
+                ends: &[ids.im_end, eos],
+            };
+            let (written, done) =
+                writer.write(&mut model, &mut watcher, &mut sampler, &logits, &reply)?;
+            written.settle((&ctx, &engine), &mut model, ids.im_end)?;
+            reply_ids = written.ids;
+            steps = done.tokens();
+            fast_report = Some(done);
+        }
+        while !fast && reply_ids.len() < limit {
             let next = sampler.sample(&logits);
             if next == ids.im_end || next == eos {
                 break;
             }
             reply_ids.push(next);
-            let piece = tokenizer.decode(&reply_ids)?;
-            if let Some(delta) = piece.strip_prefix(reply.as_str()) {
-                crate::stream_text(delta, args.json);
+            if !reply.push(next) {
+                break;
             }
-            reply = piece;
             // Every token is stepped, the last one too, so that the state
             // holds the whole reply when the turn ends.
             logits = model.step(&ctx, &engine, next)?;
@@ -1681,37 +1815,53 @@ pub async fn chat(args: crate::chat::ChatArgs, input: Qwen4Input) -> Result<()> 
             watcher.after_token(&ctx, &mut model, true)?;
         }
         let decode = decode_start.elapsed();
+        let reply = reply.finish()?;
         crate::stream_text("\n", args.json);
+        if fast {
+            // The end of the turn and the next message run every expert.
+            model.stop_resident_routing();
+        }
         // The template ends a reply with `<|im_end|>` and a newline whether
         // the model stopped by itself or ran out of tokens.
-        for token in [ids.im_end, ids.newline] {
-            model.advance(&ctx, &engine, token)?;
+        model.advance(&ctx, &engine, ids.im_end)?;
+        if fast {
+            model.mtp_next(&ctx, &engine, ids.newline, false)?;
+            said.extend(&reply_ids);
+            said.extend([ids.im_end, ids.newline]);
         }
+        model.advance(&ctx, &engine, ids.newline)?;
         if reply_ids.len() == limit && limit < max_new {
             eprintln!("the reply was cut at the {positions} tokens a qwen4_moe sequence may hold");
         }
         let tokens_per_second = (steps > 0).then(|| steps as f32 / decode.as_secs_f32().max(1e-6));
         let experts_per_token = model.expert_stats().since(stats_before).experts_per_token();
         eprintln!(
-            "{} tokens, {} tok/s, prefill {:.2} s, {} experts per token per layer",
+            "{} tokens, {} tok/s, prefill {:.2} s, {}",
             reply_ids.len(),
             tokens_per_second.map_or_else(|| "n/a".to_owned(), |t| format!("{t:.2}")),
             prefill.as_secs_f32(),
-            experts_per_token.map_or_else(|| "n/a".to_owned(), |e| format!("{e:.3}"))
+            match (&fast_report, experts_per_token) {
+                (Some(fast), _) => fast.line(),
+                (None, Some(e)) => format!("{e:.3} experts per token per layer"),
+                (None, None) => "n/a experts per token per layer".to_owned(),
+            }
         );
         if args.json {
-            let line = serde_json::json!({
+            let mut line = serde_json::json!({
                 "reply": reply,
                 "prompt_tokens": prompt_tokens,
                 "cached_tokens": cached,
                 "new_tokens": reply_ids.len(),
                 "tokens_per_second": tokens_per_second,
                 "prefill_seconds": prefill.as_secs_f32(),
-                "prefill_chunk": args.qwen4.prefill_chunk,
+                "prefill_chunk": args.qwen4.prefill_chunk(),
                 "experts_per_token": experts_per_token,
                 "expert_slots": model.expert_slots(),
                 "slot_resizes": watcher.resizes() - resizes_before,
             });
+            if let Some(fast) = &fast_report {
+                line["fast"] = serde_json::to_value(fast)?;
+            }
             println!("{line}");
         }
     }
@@ -1722,9 +1872,13 @@ pub async fn chat(args: crate::chat::ChatArgs, input: Qwen4Input) -> Result<()> 
     Ok(())
 }
 
-/// The reply length of a qwen4_moe chat: the rule of every other chat path.
-fn chat_reply_limit(sampling: &crate::SamplingArgs, positions: usize) -> usize {
-    sampling.chat_max_new(Some(positions))
+/// The reply length of a qwen4_moe chat: the rule of every other chat path,
+/// or with `--fast` and no length of the user half of the positions.
+fn chat_reply_limit(sampling: &crate::SamplingArgs, positions: usize, fast: bool) -> usize {
+    match sampling.max_new_tokens {
+        None if fast => (positions / 2).max(1),
+        _ => sampling.chat_max_new(Some(positions)),
+    }
 }
 
 #[cfg(test)]
@@ -1743,7 +1897,7 @@ mod tests {
         let cli =
             crate::Cli::try_parse_from(args.chain(flags.iter().copied())).expect("the flags parse");
         let limit = match cli.command {
-            crate::Command::Chat(c) => Some(chat_reply_limit(&c.sampling, positions)),
+            crate::Command::Chat(c) => Some(chat_reply_limit(&c.sampling, positions, c.qwen4.fast)),
             _ => None,
         };
         limit.expect("chat parses as the chat command")
@@ -1758,6 +1912,16 @@ mod tests {
         // A given length stays as it is, whatever the context.
         assert_eq!(reply_limit(&["--max-new-tokens", "150"], 200), 150);
         assert_eq!(reply_limit(&["--max-new-tokens", "9"], 200), 9);
+    }
+
+    #[test]
+    fn a_fast_chat_may_reply_with_half_of_its_context() {
+        assert_eq!(reply_limit(&["--fast"], 8192), 4096);
+        assert_eq!(reply_limit(&["--fast"], 1), 1);
+        assert_eq!(
+            reply_limit(&["--fast", "--max-new-tokens", "128"], 8192),
+            128
+        );
     }
 
     #[test]

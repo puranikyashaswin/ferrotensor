@@ -8,6 +8,7 @@
 
 use super::{expect_len, vector, Proj, Qwen4Error};
 use ferrotensor_backend::{ComputeEngine, UnifiedTensor, WgpuContext};
+use std::collections::VecDeque;
 use std::ops::Range;
 use std::sync::Arc;
 
@@ -285,6 +286,18 @@ pub trait NgramRows {
     /// # Errors
     /// Returns a [`Qwen4Error`] when the row does not exist.
     fn read_row(&self, row: usize, out: &mut [f32]) -> Result<(), Qwen4Error>;
+    /// Writes the rows `rows` one after the other into `out`, which holds
+    /// `dim()` values for each. A table on a disk overrides this to read them
+    /// at the same time.
+    ///
+    /// # Errors
+    /// As [`read_row`](Self::read_row).
+    fn read_rows(&self, rows: &[usize], out: &mut [f32]) -> Result<(), Qwen4Error> {
+        for (&row, out) in rows.iter().zip(out.chunks_exact_mut(self.dim())) {
+            self.read_row(row, out)?;
+        }
+        Ok(())
+    }
 }
 
 /// A table held in memory as f32.
@@ -446,6 +459,9 @@ pub struct NgramPle {
     norm_conv: UnifiedTensor,
     conv_weight: UnifiedTensor,
     conv_state: UnifiedTensor,
+    /// The row ids of a coming token and their rows, from
+    /// [`prepare`](Self::prepare).
+    prepared: VecDeque<(Vec<usize>, Vec<f32>)>,
 }
 
 impl NgramPle {
@@ -502,6 +518,7 @@ impl NgramPle {
             hasher,
             rows,
             config,
+            prepared: VecDeque::new(),
         })
     }
 
@@ -527,18 +544,48 @@ impl NgramPle {
         &self.conv_state
     }
 
+    /// Reads the table rows that `tokens` need when they come next, for
+    /// [`embed_rows`](Self::embed_rows) to find. The hash history stays as it
+    /// is, so other tokens may still come instead.
+    ///
+    /// # Errors
+    /// Returns a [`Qwen4Error`] when the table lacks a row.
+    pub fn prepare(&mut self, tokens: &[u32]) -> Result<(), Qwen4Error> {
+        self.prepared.clear();
+        let mut hasher = self.hasher.clone();
+        let ids: Vec<Vec<usize>> = tokens.iter().map(|&t| hasher.next_ids(t)).collect();
+        // All in one call, which reads them side by side.
+        let rows = self.read(&ids.concat())?;
+        let mut rest = rows.as_slice();
+        for ids in ids {
+            let (own, others) = rest.split_at(ids.len() * self.config.row_dim());
+            rest = others;
+            self.prepared.push_back((ids, own.to_vec()));
+        }
+        Ok(())
+    }
+
+    fn read(&self, ids: &[usize]) -> Result<Vec<f32>, Qwen4Error> {
+        let mut rows = vec![0.0f32; ids.len() * self.config.row_dim()];
+        self.rows.read_rows(ids, &mut rows)?;
+        Ok(rows)
+    }
+
     /// Reads the table rows of `token` and advances the hash history.
     ///
     /// # Errors
     /// Returns a [`Qwen4Error`] when the table lacks a row.
     pub fn embed_rows(&mut self, token: u32) -> Result<(Vec<usize>, Vec<f32>), Qwen4Error> {
         let ids = self.hasher.next_ids(token);
-        let dim = self.config.row_dim();
-        let mut embedding = vec![0.0f32; ids.len() * dim];
-        for (id, out) in ids.iter().zip(embedding.chunks_exact_mut(dim)) {
-            self.rows.read_row(*id, out)?;
+        if let Some((prepared, rows)) = self.prepared.pop_front() {
+            if prepared == ids {
+                return Ok((ids, rows));
+            }
+            // Another token came: the rows after it are of its past.
+            self.prepared.clear();
         }
-        Ok((ids, embedding))
+        let rows = self.read(&ids)?;
+        Ok((ids, rows))
     }
 
     /// Runs `tokens` in order: `hidden_streams` is the `[tokens, streams *

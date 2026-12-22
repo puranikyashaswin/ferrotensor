@@ -60,6 +60,35 @@ pub trait Qwen4Source: Send + Sync {
         Ok(None)
     }
 
+    /// The bytes of the words of [`q4_rows`](Self::q4_rows) at the start of
+    /// `buf`, the rest of it zero, and the group; `None` where `q4_rows` has
+    /// none.
+    ///
+    /// # Errors
+    /// As [`q4_rows`](Self::q4_rows), and for a `buf` that is too short.
+    fn q4_rows_into(
+        &self,
+        name: &str,
+        first: usize,
+        count: usize,
+        buf: &mut [u8],
+    ) -> Result<Option<usize>, Qwen4Error> {
+        let Some(rows) = self.q4_rows(name, first, count)? else {
+            return Ok(None);
+        };
+        let Some((out, rest)) = buf.split_at_mut_checked(4 * rows.words.len()) else {
+            return Err(Qwen4Error(format!(
+                "{count} rows of {name} do not fit in {} bytes",
+                buf.len()
+            )));
+        };
+        for (bytes, word) in out.as_chunks_mut::<4>().0.iter_mut().zip(&rows.words) {
+            *bytes = word.to_le_bytes();
+        }
+        rest.fill(0);
+        Ok(Some(rows.group))
+    }
+
     /// Rows `first..first + count` of the 2-D tensor `name` as 8-bit words,
     /// when the source holds it at 8 bits, so that the GPU can keep it so.
     /// `None` otherwise (the default). A caller asks this before
@@ -115,6 +144,20 @@ pub trait Qwen4Source: Send + Sync {
         staging: &mut StagingBuf,
     ) -> Result<(), Qwen4Error> {
         self.expert_raw(layer, expert, staging.entry_mut())
+    }
+
+    /// [`expert_raw_staged`](Self::expert_raw_staged) into memory that the GPU
+    /// reads the expert from. After an error `buf` holds any bytes.
+    ///
+    /// # Errors
+    /// As [`expert_raw`](Self::expert_raw).
+    fn expert_raw_into(
+        &self,
+        layer: usize,
+        expert: usize,
+        buf: &mut [u8],
+    ) -> Result<(), Qwen4Error> {
+        self.expert_raw(layer, expert, buf)
     }
 }
 
@@ -284,6 +327,18 @@ impl Qwen4Source for PackSource {
         self.pack.read_q4_rows(name, first, count).map_err(err)
     }
 
+    fn q4_rows_into(
+        &self,
+        name: &str,
+        first: usize,
+        count: usize,
+        buf: &mut [u8],
+    ) -> Result<Option<usize>, Qwen4Error> {
+        self.pack
+            .read_q4_rows_into(name, first, count, buf)
+            .map_err(err)
+    }
+
     fn raw_experts(&self) -> Option<RawExperts> {
         let geometry = self.pack.geometry();
         match geometry.encoding {
@@ -308,6 +363,15 @@ impl Qwen4Source for PackSource {
         self.pack
             .read_expert_staged(layer, expert, staging)
             .map_err(err)
+    }
+
+    fn expert_raw_into(
+        &self,
+        layer: usize,
+        expert: usize,
+        buf: &mut [u8],
+    ) -> Result<(), Qwen4Error> {
+        self.pack.read_expert_into(layer, expert, buf).map_err(err)
     }
 }
 
@@ -387,6 +451,19 @@ impl Qwen4Source for SidecarSource {
         self.base.q4_rows(name, first, count)
     }
 
+    fn q4_rows_into(
+        &self,
+        name: &str,
+        first: usize,
+        count: usize,
+        buf: &mut [u8],
+    ) -> Result<Option<usize>, Qwen4Error> {
+        if self.sidecar.shape(name).is_some() {
+            return Ok(None);
+        }
+        self.base.q4_rows_into(name, first, count, buf)
+    }
+
     fn q8_rows(
         &self,
         name: &str,
@@ -422,7 +499,20 @@ impl Qwen4Source for SidecarSource {
     ) -> Result<(), Qwen4Error> {
         self.base.expert_raw_staged(layer, expert, staging)
     }
+
+    fn expert_raw_into(
+        &self,
+        layer: usize,
+        expert: usize,
+        buf: &mut [u8],
+    ) -> Result<(), Qwen4Error> {
+        self.base.expert_raw_into(layer, expert, buf)
+    }
 }
+
+/// Threads that read the n-gram rows of one token. They wait for the disk and
+/// hardly compute, so there may be more of them than cores.
+const ROW_THREADS: usize = 16;
 
 /// The n-gram table of a layer as shards of rows read from a source on
 /// demand: `shard_{s}.weight` holds rows `s * rows_per_shard ..`.
@@ -488,5 +578,95 @@ impl NgramRows for SourceRows {
         }
         out.copy_from_slice(&data);
         Ok(())
+    }
+
+    /// The rows of a token lie far apart in a table larger than the memory,
+    /// so each is a read of the disk that waits; one after the other they
+    /// took longer than several layers on the GPU.
+    fn read_rows(&self, rows: &[usize], out: &mut [f32]) -> Result<(), Qwen4Error> {
+        let each = rows.len().div_ceil(ROW_THREADS).max(1);
+        std::thread::scope(|scope| {
+            let threads: Vec<_> = rows
+                .chunks(each)
+                .zip(out.chunks_mut(each * self.dim))
+                .map(|(rows, out)| {
+                    scope.spawn(move || {
+                        for (&row, out) in rows.iter().zip(out.chunks_exact_mut(self.dim)) {
+                            self.read_row(row, out)?;
+                        }
+                        Ok::<(), Qwen4Error>(())
+                    })
+                })
+                .collect();
+            for thread in threads {
+                thread
+                    .join()
+                    .map_err(|_| err("a thread that read n-gram rows panicked"))??;
+            }
+            Ok(())
+        })
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+
+    const DIM: usize = 5;
+    const PER_SHARD: usize = 7;
+
+    /// A table of three shards whose value at a row and a column is known.
+    struct Table;
+
+    fn value(row: usize, column: usize) -> f32 {
+        (row * 100 + column) as f32
+    }
+
+    impl Qwen4Source for Table {
+        fn shape(&self, name: &str) -> Option<Vec<usize>> {
+            name.starts_with("t.shard_").then(|| vec![PER_SHARD, DIM])
+        }
+
+        fn tensor(&self, name: &str) -> Result<Vec<f32>, Qwen4Error> {
+            self.rows(name, 0, PER_SHARD)
+        }
+
+        fn rows(&self, name: &str, first: usize, count: usize) -> Result<Vec<f32>, Qwen4Error> {
+            let shard: usize = name["t.shard_".len()..]
+                .trim_end_matches(".weight")
+                .parse()
+                .map_err(err)?;
+            Ok((first..first + count)
+                .flat_map(|row| (0..DIM).map(move |c| value(shard * PER_SHARD + row, c)))
+                .collect())
+        }
+
+        fn expert(&self, _: usize, _: usize) -> Result<(Vec<f32>, Vec<f32>), Qwen4Error> {
+            Err(err("a table without experts"))
+        }
+    }
+
+    #[test]
+    fn rows_read_at_the_same_time_keep_their_order() {
+        let table = SourceRows::new(Arc::new(Table), "t", 3).unwrap();
+        // Fewer rows than threads, as many, and more; rows repeat.
+        for count in [0, 1, 3, ROW_THREADS, ROW_THREADS + 1, 40] {
+            let rows: Vec<usize> = (0..count).map(|i| (i * 13 + 4) % 21).collect();
+            let mut out = vec![f32::NAN; count * DIM];
+            table.read_rows(&rows, &mut out).unwrap();
+            let want: Vec<f32> = rows
+                .iter()
+                .flat_map(|&row| (0..DIM).map(move |c| value(row, c)))
+                .collect();
+            assert_eq!(out, want, "{count} rows");
+        }
+    }
+
+    #[test]
+    fn a_row_past_the_table_is_an_error_among_good_rows() {
+        let table = SourceRows::new(Arc::new(Table), "t", 3).unwrap();
+        let mut out = vec![0.0; 3 * DIM];
+        assert!(table.read_rows(&[2, 21, 5], &mut out).is_err());
     }
 }

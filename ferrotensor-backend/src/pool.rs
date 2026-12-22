@@ -1,8 +1,9 @@
 use crate::bind_cache::BindGroupCache;
 use crate::memory::{wgpu_buffer_size, MemoryTracker};
+use crate::metal::Pins;
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::Relaxed};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use wgpu::{Buffer, BufferDescriptor, BufferUsages, Device};
 
 /// Default cap on the bytes a pool keeps for reuse (512 MiB).
@@ -99,6 +100,8 @@ pub struct BufferPool {
     /// Bind groups of the context's dispatches; the pool evicts the buffers
     /// it lets go.
     bind_groups: Arc<BindGroupCache>,
+    /// Makes the large buffers when the context pins them.
+    pins: OnceLock<Arc<Pins>>,
     created: AtomicU64,
     reused: AtomicU64,
     /// Whether `create_nanos` runs (host timing for `--profile`).
@@ -236,6 +239,7 @@ impl BufferPool {
             usage,
             tracker: Arc::new(MemoryTracker::new()),
             bind_groups: Arc::new(BindGroupCache::default()),
+            pins: OnceLock::new(),
             created: AtomicU64::new(0),
             reused: AtomicU64::new(0),
             time_creates: AtomicBool::new(false),
@@ -256,9 +260,22 @@ impl BufferPool {
         &self.bind_groups
     }
 
+    /// The pins of the context that owns this pool, once it has them.
+    pub(crate) fn pins(&self) -> &OnceLock<Arc<Pins>> {
+        &self.pins
+    }
+
+    /// Takes `buffer`, about to be dropped, out of the bind groups and pins.
+    fn let_go(&self, buffer: &Buffer) {
+        self.bind_groups.evict(buffer);
+        if let Some(pins) = self.pins.get() {
+            pins.forget(buffer);
+        }
+    }
+
     fn release_all(&self, state: &mut PoolState) {
         for (size, buffer) in state.lists.drain() {
-            self.bind_groups.evict(&buffer);
+            self.let_go(&buffer);
             self.tracker.pool_take(size);
             self.tracker.gpu_dropped(size);
         }
@@ -385,11 +402,18 @@ impl BufferPool {
             .time_creates
             .load(Relaxed)
             .then(std::time::Instant::now);
-        let buffer = Arc::new(device.create_buffer(&BufferDescriptor {
-            label: Some("Pooled Buffer"),
-            size: created,
-            usage: self.usage,
-            mapped_at_creation: false,
+        let label = "Pooled Buffer";
+        let pinned = self
+            .pins
+            .get()
+            .and_then(|pins| pins.zeroed(label, created, self.usage));
+        let buffer = Arc::new(pinned.unwrap_or_else(|| {
+            device.create_buffer(&BufferDescriptor {
+                label: Some(label),
+                size: created,
+                usage: self.usage,
+                mapped_at_creation: false,
+            })
         }));
         if let Some(started) = started {
             let nanos = u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX);
@@ -453,7 +477,7 @@ impl BufferPool {
         if !state.overflow && state.lists.pooled_bytes + size > state.max_pooled_bytes {
             // Dropping the last reference releases the GPU memory once the
             // work using it has finished and the device is polled.
-            self.bind_groups.evict(&buffer);
+            self.let_go(&buffer);
             self.tracker.gpu_dropped(size);
             return;
         }
@@ -478,7 +502,7 @@ impl BufferPool {
             state.lists.trim(max, self.tracker.completed_serial())
         };
         for (size, buffer) in &dropped {
-            self.bind_groups.evict(buffer);
+            self.let_go(buffer);
             self.tracker.pool_take(*size);
         }
         dropped.len()

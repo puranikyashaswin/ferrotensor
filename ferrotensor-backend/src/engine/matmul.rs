@@ -1,6 +1,7 @@
 //! Matrix multiplication kernels.
 
 use super::coop::LoaderKind;
+use super::matvec_q4_fast::apple_subgroups;
 use super::skinny::SkinnyTile;
 use super::small_m::{self, SmallMLaunch, SmallMTile};
 use super::{decode_matvec, decode_matvec_nk, decode_matvec_wide};
@@ -611,7 +612,9 @@ impl ComputeEngine {
     /// [`decode_matvec_wide::auto_tile`] when the grid is large enough, which
     /// is the default, else the single pass, and always the single pass when
     /// `FERROTENSOR_DECODE_MATVEC=single` was set at engine creation; see
-    /// [`decode_matvec::auto_split`]), the multi-row matvec for 2 to 15 rows
+    /// [`decode_matvec::auto_split`]), the lane kernel for 2 to 4 rows against
+    /// a 4-bit weight inside a [`q4_lane_rows`](Self::q4_lane_rows) on an Apple
+    /// GPU (see q4_lanes.rs), the multi-row matvec for 2 to 15 rows
     /// against such a weight when `FERROTENSOR_MULTIROW` is `on` (off by
     /// default; see `multirow::routes`), the small-M kernel when
     /// [`small_m::routes`] takes the shape, a tile fits the device and the
@@ -677,6 +680,12 @@ impl ComputeEngine {
             let subgroup = self.decode_matvec_subgroup_size();
             self.matvec_decode_routed(ctx, (k, n), [a, b, out], subgroup, ep);
             return None;
+        }
+        if matches!(layout, Layout::Plain) && ep == Epilogue::STORE {
+            if let Some(config) = self.q4_lanes_routes(ctx, (m, k, n), [a, b, out]) {
+                self.matmul_q4_lanes(ctx, config, (m, k, n), [a, b, out]);
+                return None;
+            }
         }
         if matches!(layout, Layout::Plain)
             && ep == Epilogue::STORE
@@ -848,6 +857,10 @@ impl ComputeEngine {
         ep: Epilogue,
     ) {
         if self.q4_fast_routes(ctx, b, k) && ep == Epilogue::STORE {
+            if apple_subgroups(ctx) {
+                self.matvec_q4_open(ctx, (k, n), [a, b, out]);
+                return;
+            }
             let config = self.q4_fast_config(ctx, n);
             self.matvec_q4_fast_with(ctx, config, (k, n), [a, b, out]);
             return;

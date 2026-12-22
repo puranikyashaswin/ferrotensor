@@ -10,9 +10,14 @@
 //! missing experts into slots in the callback. The module is its own and is
 //! built on first use.
 
+use super::moe_rows::{RowBatch, ROW_TILE};
 use super::{immediate_params, uniform, ComputeEngine, Kernel, Params};
 use crate::q4::Q4Group;
-use crate::{DType, UnifiedTensor, WgpuContext};
+use crate::shader_checks::ShaderChecks;
+use crate::slot_memory::{Lent, SlotUses, SlotsInUse};
+use crate::{DType, SlotMemory, UnifiedTensor, WgpuContext};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
 use std::sync::OnceLock;
 
 /// The shader of this module.
@@ -29,6 +34,72 @@ const THREADS: u32 = 256;
 /// Bytes of workgroup memory the expert kernels declare.
 const WORKGROUP_BYTES: u32 = 2 * 4 * 256;
 
+/// Bytes of workgroup memory the rows kernels declare: two sums of 256 values
+/// for each row of a tile.
+const ROWS_WORKGROUP_BYTES: u32 = WORKGROUP_BYTES * ROW_TILE as u32;
+
+/// The kernels that run an expert for several rows of a chunk.
+struct RowsKernels {
+    gate_up: Kernel,
+    down: Kernel,
+    gate_up_q4: Kernel,
+    down_q4: Kernel,
+    combine: Kernel,
+}
+
+impl RowsKernels {
+    fn compile(ctx: &WgpuContext, immediates: bool) -> Result<Self, String> {
+        let mut src = source();
+        if immediates {
+            src = immediate_params(&src);
+        }
+        let module = ctx.catch_errors(|| {
+            ctx.shader_checks()
+                .module(&ctx.device, "moe_experts_rows", src)
+        })?;
+        ctx.catch_errors(|| Self {
+            gate_up: kernel_without_zeroing(ctx, &module, "moe_gate_up_rows"),
+            down: kernel_without_zeroing(ctx, &module, "moe_down_rows"),
+            gate_up_q4: kernel_without_zeroing(ctx, &module, "moe_gate_up_q4_rows"),
+            down_q4: kernel_without_zeroing(ctx, &module, "moe_down_q4_rows"),
+            combine: kernel_without_zeroing(ctx, &module, "moe_combine_rows"),
+        })
+    }
+}
+
+/// The pipeline of `entry_point` without the zeroing of workgroup memory.
+/// Every kernel built with it writes each of its workgroup values (the rows
+/// kernels: all rows of the tile, all 256 threads) before the first barrier
+/// and reads only values it wrote, so the zeroing only costs time: the rows
+/// kernels declare 2 KiB a row of the tile, which every workgroup would clear.
+fn kernel_without_zeroing(
+    ctx: &WgpuContext,
+    module: &wgpu::ShaderModule,
+    entry_point: &'static str,
+) -> Kernel {
+    let checks = ShaderChecks {
+        zero_workgroup_memory: false,
+        ..ctx.shader_checks()
+    };
+    let pipeline = Arc::new(
+        ctx.device
+            .create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+                label: Some(entry_point),
+                layout: None,
+                module,
+                entry_point: Some(entry_point),
+                compilation_options: checks.compilation_options(),
+                cache: None,
+            }),
+    );
+    let layout = pipeline.get_bind_group_layout(0);
+    Kernel {
+        pipeline,
+        layout,
+        entry_point,
+    }
+}
+
 /// The kernels of one engine.
 pub(super) struct MoeKernels {
     gate_up: Kernel,
@@ -36,7 +107,25 @@ pub(super) struct MoeKernels {
     gate_up_q4: Kernel,
     down_q4: Kernel,
     scalar_gate: Kernel,
+    /// The rows kernels, compiled the first time a batch runs so that
+    /// decoding does not pay for them.
+    rows: OnceLock<Option<RowsKernels>>,
+    /// The fast 4-bit down kernel, in a module of its own because it uses
+    /// subgroup operations, compiled the first time a one-token down call
+    /// reaches a device that has them.
+    down_q4_fast: OnceLock<Option<Kernel>>,
+    /// The gate-and-up and the down kernel that run the shared expert beside
+    /// the routed ones, compiled the first time a block of the sizes of
+    /// Qwen4-35B-A3B reaches a device that runs them.
+    with_shared: OnceLock<Option<[Kernel; 2]>>,
 }
+
+/// The shader of `with_shared` and of the late experts (Apple GPUs only, the
+/// sizes of [`fits_joint_kernels`]).
+pub(super) const JOINT_SOURCE: &str = include_str!("../shaders/qwen4_moe.wgsl");
+
+/// The fast 4-bit down shader (Metal with subgroup operations only).
+const DOWN_Q4_FAST_SOURCE: &str = include_str!("../shaders/moe_down_q4_fast.wgsl");
 
 impl MoeKernels {
     /// Compiles every entry point, or returns why the device refused them.
@@ -53,8 +142,296 @@ impl MoeKernels {
             gate_up_q4: Kernel::new(ctx, &module, "moe_gate_up_q4"),
             down_q4: Kernel::new(ctx, &module, "moe_down_q4"),
             scalar_gate: Kernel::new(ctx, &module, "moe_scalar_gate"),
+            rows: OnceLock::new(),
+            down_q4_fast: OnceLock::new(),
+            with_shared: OnceLock::new(),
         })
     }
+}
+
+impl ComputeEngine {
+    /// The fast 4-bit down kernel of `slots`, or `None` when this device or
+    /// these sizes do not run it.
+    fn moe_down_q4_fast(&self, ctx: &WgpuContext, slots: &ExpertSlots) -> Option<&Kernel> {
+        // Each of the 32 threads of a simdgroup takes one block of 16 codes of
+        // a row, so a row has at most 512.
+        let fits = slots.inter.is_multiple_of(16) && slots.inter <= 32 * 16;
+        if !fits || !super::matvec_q4_fast::apple_subgroups(ctx) {
+            return None;
+        }
+        let kernels = self.moe_kernels(ctx)?;
+        kernels
+            .down_q4_fast
+            .get_or_init(|| {
+                let mut src = DOWN_Q4_FAST_SOURCE.to_string();
+                if self.immediates {
+                    src = immediate_params(&src);
+                }
+                let built = ctx.catch_errors(|| {
+                    let module = ctx
+                        .shader_checks()
+                        .module(&ctx.device, "moe_down_q4_fast", src);
+                    Kernel::new(ctx, &module, "moe_down_q4_fast")
+                });
+                match built {
+                    Ok(kernel) => Some(kernel),
+                    Err(e) => {
+                        log::warn!(
+                            "the fast 4-bit down kernel is off, this device refused it: {e}"
+                        );
+                        None
+                    }
+                }
+            })
+            .as_ref()
+    }
+}
+
+impl ComputeEngine {
+    /// The kernels that run the shared expert as one more routed expert, or
+    /// `None` when the sizes or the device are not theirs.
+    fn moe_with_shared(
+        &self,
+        ctx: &WgpuContext,
+        slots: &ExpertSlots,
+        shared: &ExpertSlots,
+    ) -> Option<&[Kernel; 2]> {
+        if !fits_joint_kernels(slots)
+            || !fits_joint_kernels(shared)
+            || !super::matvec_q4_fast::apple_subgroups(ctx)
+        {
+            return None;
+        }
+        self.moe_kernels(ctx)?
+            .with_shared
+            .get_or_init(|| {
+                let mut src = JOINT_SOURCE.to_string();
+                if self.immediates {
+                    src = immediate_params(&src);
+                }
+                let built = ctx.catch_errors(|| {
+                    ctx.shader_checks().module(&ctx.device, "qwen4_moe", src)
+                });
+                let built = built.and_then(|module| {
+                    ctx.catch_errors(|| {
+                        ["moe_all_gate_up", "moe_all_down"]
+                            .map(|entry| Kernel::new(ctx, &module, entry))
+                    })
+                });
+                match built {
+                    Ok(kernels) => Some(kernels),
+                    Err(e) => {
+                        log::warn!(
+                            "the shared expert runs on its own, this device refused the joint kernels: {e}"
+                        );
+                        None
+                    }
+                }
+            })
+            .as_ref()
+    }
+
+    /// Records the gate and up products of the experts `picks` of a token as
+    /// [`gate_up`](Self::gate_up) does and, with `shared`, those of the shared
+    /// expert and its scalar gate. `act` has two rows more than the token has
+    /// experts: the row of the shared expert and the one of its gate.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the call carries both slot buffers, the token, its slots, the experts to run and their activations"
+    )]
+    fn gate_up_with_shared(
+        &self,
+        ctx: &WgpuContext,
+        kernel: &Kernel,
+        slots: &ExpertSlots,
+        shared: (&ExpertSlots, &UnifiedTensor, bool),
+        x: &UnifiedTensor,
+        token: usize,
+        slot_ids: &[u32],
+        picks: &[u32],
+        act: &UnifiedTensor,
+    ) -> Result<(), String> {
+        let mut call_ids = Vec::with_capacity(2 * picks.len() + 1);
+        for &j in picks {
+            let slot = slot_ids
+                .get(j as usize)
+                .ok_or_else(|| format!("expert {j} of {} picks", slot_ids.len()))?;
+            call_ids.push(*slot);
+        }
+        call_ids.extend_from_slice(picks);
+        if call_ids.is_empty() {
+            call_ids.push(0); // A buffer cannot be empty.
+        }
+        let ids =
+            UnifiedTensor::from_bytes(ctx, bytemuck::cast_slice(&call_ids), &[call_ids.len()]);
+        let experts = (picks.len(), slot_ids.len());
+        self.gate_up_ids_with_shared(ctx, kernel, slots, shared, x, token, &ids, experts, act)
+    }
+
+    /// [`gate_up_with_shared`](Self::gate_up_with_shared) for ids on the
+    /// device, in the layout of [`gate_up_ids`](Self::gate_up_ids):
+    /// `(experts of the call, experts of the token)`.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the call carries both slot buffers, the token, its slots, how many experts run and their activations"
+    )]
+    fn gate_up_ids_with_shared(
+        &self,
+        ctx: &WgpuContext,
+        kernel: &Kernel,
+        slots: &ExpertSlots,
+        (shared, shared_gate, run_shared): (&ExpertSlots, &UnifiedTensor, bool),
+        x: &UnifiedTensor,
+        token: usize,
+        ids: &UnifiedTensor,
+        (picks, experts): (usize, usize),
+        act: &UnifiedTensor,
+    ) -> Result<(), String> {
+        let calls = picks + usize::from(run_shared);
+        if calls == 0 {
+            return Ok(());
+        }
+        let params = with_shared_params(ctx, slots, token, picks, experts)?;
+        let calls = u32::try_from(calls).map_err(|_| format!("{calls} experts in one call"))?;
+        self.run(
+            ctx,
+            kernel,
+            &[
+                (0, &params),
+                (1, x.buffer()),
+                (2, ids.buffer()),
+                (3, slots.weights.buffer()),
+                (4, slots.weights.buffer()),
+                (5, shared.weights.buffer()),
+                (6, shared.weights.buffer()),
+                (7, shared_gate.buffer()),
+                (8, act.buffer()),
+            ],
+            (64, calls, 1),
+        );
+        Ok(())
+    }
+
+    /// Records the one sum over the `experts` routed experts of a token, whose
+    /// slots are the first values of `ids` on the device, and the shared
+    /// expert, written over row `token` of `out`.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the call carries both slot buffers, the token, its slots, activations and weights, and the output"
+    )]
+    fn down_ids_with_shared(
+        &self,
+        ctx: &WgpuContext,
+        kernel: &Kernel,
+        slots: &ExpertSlots,
+        shared: &ExpertSlots,
+        token: usize,
+        ids: &UnifiedTensor,
+        experts: usize,
+        act: &UnifiedTensor,
+        weights: &UnifiedTensor,
+        out: &UnifiedTensor,
+    ) -> Result<(), String> {
+        let params = with_shared_params(ctx, slots, token, 0, experts)?;
+        self.run(
+            ctx,
+            kernel,
+            &[
+                (0, &params),
+                (1, act.buffer()),
+                (2, ids.buffer()),
+                (3, slots.weights.buffer()),
+                (4, slots.weights.buffer()),
+                (5, shared.weights.buffer()),
+                (6, shared.weights.buffer()),
+                (7, weights.buffer()),
+                (8, out.buffer()),
+            ],
+            (256, 1, 1),
+        );
+        Ok(())
+    }
+
+    /// Records the block of one token whose experts are all in their slots:
+    /// `out[token] = sum_j weights[j] * expert_{ids[j]}(x[token]) +
+    /// sigmoid(shared_gate . x[token]) * shared(x[token])` over `experts`
+    /// experts, with `ids` on the device: the slot of each, then the numbers
+    /// from 0 to `experts - 1`. One with the slot `u32::MAX` is skipped.
+    /// Returns whether this device and these sizes have the kernels; if not,
+    /// nothing is recorded.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the call carries both slot buffers, the token, its slots and weights, and the output"
+    )]
+    pub(super) fn experts_and_shared_ids(
+        &self,
+        ctx: &WgpuContext,
+        slots: &ExpertSlots,
+        (shared, shared_gate): (&ExpertSlots, &UnifiedTensor),
+        x: &UnifiedTensor,
+        token: usize,
+        ids: &UnifiedTensor,
+        experts: usize,
+        weights: &UnifiedTensor,
+        out: &UnifiedTensor,
+    ) -> Result<bool, String> {
+        let Some([gate_up, down]) = self.moe_with_shared(ctx, slots, shared) else {
+            return Ok(false);
+        };
+        check_shared_gate(shared, shared_gate)?;
+        let _shared = shared.record(vec![0])?;
+        let act = UnifiedTensor::empty(ctx, &[(experts + 2) * slots.inter]);
+        let (block, all) = ((shared, shared_gate, true), (experts, experts));
+        self.gate_up_ids_with_shared(ctx, gate_up, slots, block, x, token, ids, all, &act)?;
+        self.down_ids_with_shared(
+            ctx, down, slots, shared, token, ids, experts, &act, weights, out,
+        )?;
+        Ok(true)
+    }
+}
+
+/// Refuses a shared gate that is not one f32 value per hidden unit.
+fn check_shared_gate(shared: &ExpertSlots, shared_gate: &UnifiedTensor) -> Result<(), String> {
+    let h = shared.hidden;
+    if shared_gate.dtype != DType::FP32 || shared_gate.shape.iter().product::<usize>() != h {
+        return Err(format!(
+            "the shared gate must be {h} f32 values, not {:?} {:?}",
+            shared_gate.dtype, shared_gate.shape
+        ));
+    }
+    Ok(())
+}
+
+/// Whether `slots` holds experts of the size and encoding that qwen4_moe.wgsl
+/// is written for.
+pub(super) fn fits_joint_kernels(slots: &ExpertSlots) -> bool {
+    (slots.hidden, slots.inter, slots.encoding) == (2048, 512, ExpertEncoding::Q4 { group: 64 })
+}
+
+/// The parameters of the kernels of qwen4_moe.wgsl for a call over `picks`
+/// routed experts of a token that has `experts`.
+fn with_shared_params(
+    ctx: &WgpuContext,
+    slots: &ExpertSlots,
+    token: usize,
+    picks: usize,
+    experts: usize,
+) -> Result<Params, String> {
+    let to_u32 = |v: usize| u32::try_from(v).map_err(|_| format!("{v} does not fit in a u32"));
+    let words = slots.slot_bytes() / 4;
+    Ok(uniform(
+        ctx,
+        bytemuck::cast_slice(&[
+            to_u32(picks)?,
+            to_u32(token * slots.hidden / 4)?,
+            to_u32(words)?,
+            to_u32(words / 3)?,
+            to_u32(experts)?,
+            0,
+            0,
+            0,
+        ]),
+    ))
 }
 
 /// The engine's cell for the kernels.
@@ -114,7 +491,10 @@ impl ExpertEncoding {
 /// used. One buffer is one storage binding, so its size is bounded by the
 /// device's limit; a larger pool is several `ExpertSlots`.
 pub struct ExpertSlots {
+    /// Work that reads or writes it is recorded under a
+    /// [`record`](Self::record) of the slots it names.
     weights: UnifiedTensor,
+    uses: SlotUses,
     slots: usize,
     hidden: usize,
     inter: usize,
@@ -182,18 +562,17 @@ impl ExpertSlots {
         }
         // A buffer of its own, not one of the pool: the pool keeps dropped
         // buffers for reuse, and a pool that shrinks must give its memory back.
-        let weights = match encoding {
-            ExpertEncoding::F16 => {
-                UnifiedTensor::empty_unpooled(ctx, &[slots, 3 * inter * hidden], DType::FP16)
+        let (shape, dtype) = match encoding {
+            ExpertEncoding::F16 => ([slots, 3 * inter * hidden], DType::FP16),
+            ExpertEncoding::Q4 { .. } => {
+                ([slots, encoding.slot_bytes(hidden, inter) / 4], DType::FP32)
             }
-            ExpertEncoding::Q4 { .. } => UnifiedTensor::empty_unpooled(
-                ctx,
-                &[slots, encoding.slot_bytes(hidden, inter) / 4],
-                DType::FP32,
-            ),
         };
+        let weights = UnifiedTensor::empty_shared(ctx, &shape, dtype);
+        let uses = SlotUses::new(slots, ctx.memory().clone(), ctx.device.clone());
         Ok(Self {
             weights,
+            uses,
             slots,
             hidden,
             inter,
@@ -209,7 +588,8 @@ impl ExpertSlots {
     /// # Errors
     ///
     /// As [`with_encoding`](Self::with_encoding), and when `keep` is longer
-    /// than `slots` or names a slot this buffer does not have.
+    /// than `slots` or names a slot this buffer does not have or a
+    /// [`SlotMemory`] holds.
     pub fn resized(&self, ctx: &WgpuContext, slots: usize, keep: &[usize]) -> Result<Self, String> {
         if keep.len() > slots {
             return Err(format!(
@@ -222,6 +602,8 @@ impl ExpertSlots {
             return Err(format!("slot {bad} of {}", self.slots));
         }
         let new = Self::with_encoding(ctx, slots, self.hidden, self.inter, self.encoding)?;
+        let _from = self.record(keep.iter().map(|&s| s as u32).collect())?;
+        let filled = new.record((0u32..).take(keep.len()).collect())?;
         let bytes = self.slot_bytes() as u64;
         // Slots that stay next to each other move in one copy.
         let mut to = 0;
@@ -246,12 +628,18 @@ impl ExpertSlots {
             });
             to += run;
         }
+        drop(filled);
         Ok(new)
     }
 
     /// Number of slots.
     pub fn slots(&self) -> usize {
         self.slots
+    }
+
+    /// The buffer of every slot.
+    pub(super) fn weights(&self) -> &UnifiedTensor {
+        &self.weights
     }
 
     /// Values of the model's hidden size in one expert's input.
@@ -274,13 +662,69 @@ impl ExpertSlots {
         self.encoding.slot_bytes(self.hidden, self.inter)
     }
 
+    /// The memory of `slot`, for a thread that reads an expert straight into
+    /// it: [`slot_bytes`](Self::slot_bytes) bytes in the slot layout. The
+    /// other slots may be in use meanwhile.
+    ///
+    /// `None` when the GPU does not share its memory with the host, for a slot
+    /// this buffer does not have, while an earlier `SlotMemory` of it is alive,
+    /// and while recorded or unfinished work names the slot: then
+    /// [`write_slot_bytes`](Self::write_slot_bytes), which queues behind that
+    /// work, still does it. As long as the `SlotMemory` lives, calls that name
+    /// the slot return an error. See the invariant of [`SlotMemory`].
+    pub fn slot_memory(&self, slot: usize) -> Option<SlotMemory> {
+        if slot >= self.slots {
+            return None;
+        }
+        let bytes = self.slot_bytes();
+        // Taken first and looked at after: `record` does it the other way
+        // around, so of two threads at least one sees the other.
+        let memory = self.weights.slot_memory(slot * bytes, bytes)?;
+        self.uses.is_free(slot).then_some(memory)
+    }
+
+    /// Marks `slots` as used by the work recorded until the guard drops, or
+    /// says which of them a [`SlotMemory`] holds.
+    pub(super) fn record(&self, slots: Vec<u32>) -> Result<SlotsInUse<'_>, String> {
+        let used = self.uses.record(slots);
+        let filling = self.lent(used.slots()).next().map(|(slot, _)| slot);
+        match filling {
+            Some(slot) => Err(being_filled(slot)),
+            None => Ok(used),
+        }
+    }
+
+    /// [`record`](Self::record) for work that reads the slots. A slot that a
+    /// [`SlotMemory`] holds is allowed while `ctx` holds the recorded work:
+    /// the hold then lasts until the memory is dropped.
+    pub(super) fn record_read(
+        &self,
+        ctx: &WgpuContext,
+        slots: Vec<u32>,
+    ) -> Result<SlotsInUse<'_>, String> {
+        let used = self.uses.record(slots);
+        let (slots, lent): (Vec<u32>, Vec<Lent>) = self.lent(used.slots()).unzip();
+        match slots.first() {
+            Some(&slot) if !ctx.hold_for(lent) => Err(being_filled(slot)),
+            _ => Ok(used),
+        }
+    }
+
+    /// Those of `slots` that a [`SlotMemory`] holds.
+    fn lent<'a>(&'a self, slots: &'a [u32]) -> impl Iterator<Item = (u32, Lent)> + 'a {
+        let bytes = self.slot_bytes();
+        let lent = move |slot: u32| self.weights.lent(slot as usize * bytes, bytes);
+        slots.iter().filter_map(move |&s| Some((s, lent(s)?)))
+    }
+
     /// Writes the bytes of one expert into `slot`, in the slot layout: the f16
     /// little-endian values, or for [`ExpertEncoding::Q4`] the entry of the
     /// pack. This is what a streaming store copies from a pack.
     ///
     /// # Errors
     ///
-    /// Returns an error when `slot` is out of range or `bytes` is not exactly
+    /// Returns an error when `slot` is out of range or held by a
+    /// [`SlotMemory`], or `bytes` is not exactly
     /// [`slot_bytes`](Self::slot_bytes) long.
     pub fn write_slot_bytes(
         &self,
@@ -288,6 +732,75 @@ impl ExpertSlots {
         slot: usize,
         bytes: &[u8],
     ) -> Result<(), String> {
+        let at = self.slot_at(slot, bytes)?;
+        let _slot = self.record(vec![slot as u32])?;
+        // The copy joins the recorded commands, so the tokens recorded before
+        // it still see the old expert and the ones after it see the new one.
+        ctx.upload_staged(self.weights.buffer(), at, bytes)
+    }
+
+    /// Writes the bytes of one expert into each of `targets`, slots and the
+    /// number of one, after the submitted work and in front of the work that a
+    /// [`WgpuContext::hold`] keeps back.
+    ///
+    /// # Errors
+    ///
+    /// As [`write_slot_bytes`](Self::write_slot_bytes), and when no work is
+    /// held.
+    pub fn write_ahead(
+        ctx: &WgpuContext,
+        targets: &[(&Self, usize)],
+        bytes: &[u8],
+    ) -> Result<(), String> {
+        let at = targets
+            .iter()
+            .map(|&(slots, slot)| Ok((slots.weights.buffer(), slots.slot_at(slot, bytes)?)))
+            .collect::<Result<Vec<_>, String>>()?;
+        let _slots = targets
+            .iter()
+            .map(|&(slots, slot)| slots.record(vec![slot as u32]))
+            .collect::<Result<Vec<_>, String>>()?;
+        ctx.upload_ahead(&at, bytes)
+    }
+
+    /// Records a copy of slot `from_slot` of `from` into `slot`. As a product
+    /// may, it can name a slot of `from` that a [`SlotMemory`] holds while
+    /// `ctx` holds the recorded work.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when a slot is out of range or held by a
+    /// [`SlotMemory`], when `from` is the same buffer, and when its slots have
+    /// another layout.
+    pub fn copy_slot(
+        &self,
+        ctx: &WgpuContext,
+        slot: usize,
+        (from, from_slot): (&Self, usize),
+    ) -> Result<(), String> {
+        if slot >= self.slots || from_slot >= from.slots {
+            return Err(format!(
+                "a copy of slot {from_slot} of {} to slot {slot} of {}",
+                from.slots, self.slots
+            ));
+        }
+        let layout = |s: &Self| (s.encoding, s.hidden, s.inter);
+        if layout(self) != layout(from) || self.weights.buffer() == from.weights.buffer() {
+            return Err("a slot is copied between two buffers of one layout".to_string());
+        }
+        let _from = from.record_read(ctx, vec![from_slot as u32])?;
+        let _to = self.record(vec![slot as u32])?;
+        let bytes = self.slot_bytes() as u64;
+        let (at, to) = (from_slot as u64 * bytes, slot as u64 * bytes);
+        ctx.record(|encoder| {
+            let (from, buffer) = (from.weights.buffer(), self.weights.buffer());
+            encoder.copy_buffer_to_buffer(from, at, buffer, to, bytes);
+        });
+        Ok(())
+    }
+
+    /// The offset of `slot`, when `bytes` fit it.
+    fn slot_at(&self, slot: usize, bytes: &[u8]) -> Result<u64, String> {
         if slot >= self.slots {
             return Err(format!("slot {slot} of {}", self.slots));
         }
@@ -298,14 +811,7 @@ impl ExpertSlots {
                 bytes.len()
             ));
         }
-        // The copy joins the recorded commands, so the tokens recorded before
-        // it still see the old expert and the ones after it see the new one.
-        ctx.upload_staged(
-            self.weights.buffer(),
-            (slot * self.slot_bytes()) as u64,
-            bytes,
-        )?;
-        Ok(())
+        Ok((slot * self.slot_bytes()) as u64)
     }
 
     /// Writes one expert into `slot` from f32 values rounded to f16:
@@ -360,9 +866,13 @@ impl ExpertSlots {
     }
 }
 
+fn being_filled(slot: u32) -> String {
+    format!("slot {slot} is being filled by the host")
+}
+
 /// The experts a token is sent to and the weight of each, in the order of
 /// decreasing router probability.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct MoeRouting {
     /// Expert indexes.
     pub experts: Vec<u32>,
@@ -470,9 +980,27 @@ pub struct PlacedExperts {
 }
 
 /// A store that brings experts into slots while a block runs, for
-/// [`ComputeEngine::moe_block_forward_streamed`]. Both methods are called
-/// once per token, `place` first.
+/// [`ComputeEngine::moe_block_forward_streamed`]. Per token `route`, `place`
+/// and `load` are called once, in this order.
 pub trait ExpertStore {
+    /// Chooses the experts of a token from its router logits, before
+    /// `place`. The default is the routing of the model,
+    /// [`moe_route_skipping`]; a store that overrides it changes what the
+    /// token computes.
+    ///
+    /// # Errors
+    ///
+    /// Why the token cannot be routed.
+    fn route(
+        &mut self,
+        logits: &[f32],
+        top_k: usize,
+        norm_topk_prob: bool,
+        skip_beta: f32,
+    ) -> Result<MoeRouting, String> {
+        moe_route_skipping(logits, top_k, norm_topk_prob, skip_beta)
+    }
+
     /// Maps the picked experts of a token to slots and starts to fetch the
     /// ones that no slot holds, without waiting for them.
     ///
@@ -490,6 +1018,42 @@ pub trait ExpertStore {
     ///
     /// Why an expert could not be loaded.
     fn load(&mut self, ctx: &WgpuContext) -> Result<(), String>;
+
+    /// An f32 tensor, already queued, that the store wants to read together
+    /// with the router logits: the block copies both to the host in one
+    /// readback, so the host waits for the GPU once and not twice. `None`
+    /// (the default) asks for nothing. A store that returns a tensor gets
+    /// its values from [`set_companion`](Self::set_companion) before
+    /// `place`.
+    fn companion(&self) -> Option<UnifiedTensor> {
+        None
+    }
+
+    /// The values of [`companion`](Self::companion), read with the router
+    /// logits.
+    fn set_companion(&mut self, _values: Vec<f32>) {}
+}
+
+/// Copies `a` and `b` (f32 tensors) to the host with one readback: the two
+/// are joined on the GPU in order and the joined tensor is read, so the host
+/// waits once. The values are those of two separate reads.
+fn read_together(
+    ctx: &WgpuContext,
+    a: &UnifiedTensor,
+    b: &UnifiedTensor,
+) -> Result<(Vec<f32>, Vec<f32>), String> {
+    if a.dtype != DType::FP32 || b.dtype != DType::FP32 {
+        return Err("a joined readback is for f32 tensors".to_string());
+    }
+    let (bytes_a, bytes_b) = (a.size_in_bytes(), b.size_in_bytes());
+    let joined = UnifiedTensor::empty(ctx, &[((bytes_a + bytes_b) / 4) as usize]);
+    ctx.record(|encoder| {
+        encoder.copy_buffer_to_buffer(a.buffer(), 0, joined.buffer(), 0, bytes_a);
+        encoder.copy_buffer_to_buffer(b.buffer(), 0, joined.buffer(), bytes_a, bytes_b);
+    });
+    let mut values = pollster::block_on(joined.to_vec(ctx)).map_err(|e| e.to_string())?;
+    let second = values.split_off((bytes_a / 4) as usize);
+    Ok((values, second))
 }
 
 /// A [`ResolveSlots`] callback as a store: every expert is in its slot when
@@ -586,6 +1150,183 @@ fn expert_params(
     ))
 }
 
+/// The device buffers of the rows calls for one layer of a chunk: the table
+/// and weights of a [`RowBatch`], the activations of its entries and their
+/// down products. Made once for the largest chunk and refilled for each layer
+/// with [`fill`](Self::fill): a refill is a queue write after the work already
+/// recorded, so the layer before keeps its own table until it has run.
+pub struct RowBuffers {
+    table: UnifiedTensor,
+    weights: UnifiedTensor,
+    /// The activations `silu(gate x) * (up x)` of the entries.
+    act: UnifiedTensor,
+    /// The down products of the entries, not yet weighted.
+    part: UnifiedTensor,
+    entries: usize,
+    table_words: usize,
+    hidden: usize,
+    inter: usize,
+    /// The id of the batch the table holds, 0 for none.
+    filled: AtomicU64,
+}
+
+impl RowBuffers {
+    /// Buffers for any batch of at most `rows` rows and `entries` entries over
+    /// experts of `slots`' size.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for no entries, and when a buffer would be larger than
+    /// one storage binding of this device.
+    pub fn with_capacity(
+        ctx: &WgpuContext,
+        slots: &ExpertSlots,
+        rows: usize,
+        entries: usize,
+    ) -> Result<Self, String> {
+        if rows == 0 || entries == 0 {
+            return Err("row buffers need rows and entries above 0".to_string());
+        }
+        let limits = ctx.device.limits();
+        let limit = limits
+            .max_storage_buffer_binding_size
+            .min(limits.max_buffer_size)
+            .min(u64::from(u32::MAX));
+        let table_words = RowBatch::max_table_words(rows, entries);
+        let widest = (entries * slots.hidden.max(slots.inter)).max(table_words) as u64 * 4;
+        if widest > limit {
+            return Err(format!(
+                "{entries} entries of {} values take {widest} bytes, above the {limit} of one storage binding",
+                slots.hidden.max(slots.inter)
+            ));
+        }
+        Ok(Self {
+            table: UnifiedTensor::empty_unpooled(ctx, &[table_words], DType::FP32),
+            weights: UnifiedTensor::empty_unpooled(ctx, &[entries], DType::FP32),
+            act: UnifiedTensor::empty_unpooled(ctx, &[entries * slots.inter], DType::FP32),
+            part: UnifiedTensor::empty_unpooled(ctx, &[entries * slots.hidden], DType::FP32),
+            entries,
+            table_words,
+            hidden: slots.hidden,
+            inter: slots.inter,
+            filled: AtomicU64::new(0),
+        })
+    }
+
+    /// Writes the table and weights of `batch`. The calls recorded before run
+    /// with what the buffers held, the ones after with `batch`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the batch has more entries than the buffers were
+    /// made for, or a table that is longer, and while work is held
+    /// ([`WgpuContext::hold`]), which the write would overtake.
+    pub fn fill(&self, ctx: &WgpuContext, batch: &RowBatch) -> Result<(), String> {
+        if ctx.is_held() {
+            return Err("a batch cannot be written while work is held".to_string());
+        }
+        if batch.entries() > self.entries || batch.table().len() > self.table_words {
+            return Err(format!(
+                "a batch of {} entries and {} table words does not fit buffers of {} and {}",
+                batch.entries(),
+                batch.table().len(),
+                self.entries,
+                self.table_words
+            ));
+        }
+        self.table
+            .write_data(ctx, bytemuck::cast_slice(batch.table()));
+        self.weights
+            .write_data(ctx, bytemuck::cast_slice(batch.weights()));
+        self.filled.store(batch.id(), Ordering::Relaxed);
+        Ok(())
+    }
+}
+
+/// Refuses a rows call the kernels cannot run: see the errors of
+/// [`ComputeEngine::moe_experts_rows`].
+fn check_experts_rows(
+    slots: &ExpertSlots,
+    x: &UnifiedTensor,
+    batch: &RowBatch,
+    buffers: &RowBuffers,
+    wave: usize,
+) -> Result<(), String> {
+    let h = slots.hidden;
+    if wave >= batch.waves() {
+        return Err(format!("wave {wave} of {}", batch.waves()));
+    }
+    if batch.wave_tiles(wave).len() > 65535 {
+        return Err(format!(
+            "wave {wave} has {} tiles, above the 65535 of a grid",
+            batch.wave_tiles(wave).len()
+        ));
+    }
+    if batch.max_slot() as usize >= slots.slots {
+        return Err(format!("slot {} of {}", batch.max_slot(), slots.slots));
+    }
+    if x.dtype != DType::FP32 || x.shape.iter().product::<usize>() % h != 0 {
+        return Err(format!(
+            "x must be f32 rows of {h} values, not {:?} {:?}",
+            x.dtype, x.shape
+        ));
+    }
+    let x_rows = x.shape.iter().product::<usize>() / h;
+    if batch.rows() > x_rows {
+        return Err(format!(
+            "{} rows in the batch, {x_rows} rows of x",
+            batch.rows()
+        ));
+    }
+    if buffers.hidden != h || buffers.inter != slots.inter {
+        return Err(format!(
+            "buffers for experts of {} by {}, slots of {h} by {}",
+            buffers.hidden, buffers.inter, slots.inter
+        ));
+    }
+    if buffers.filled.load(Ordering::Relaxed) != batch.id() {
+        return Err("the buffers hold another batch: fill them with this one first".to_string());
+    }
+    Ok(())
+}
+
+/// The parameters of a rows kernel: the table section it reads and the first
+/// tile of its wave.
+fn rows_params(
+    ctx: &WgpuContext,
+    slots: &ExpertSlots,
+    table_off: usize,
+    tile0: usize,
+    accumulate: bool,
+) -> Result<Params, String> {
+    let (h, i) = (slots.hidden, slots.inter);
+    let to_u32 = |v: usize| u32::try_from(v).map_err(|_| format!("{v} does not fit in a u32"));
+    let (group, section_words) = match slots.encoding {
+        ExpertEncoding::F16 => (0, 0),
+        ExpertEncoding::Q4 { group } => (
+            group,
+            ExpertEncoding::q4_section_bytes(h, i, group as usize) / 4,
+        ),
+    };
+    Ok(uniform(
+        ctx,
+        bytemuck::cast_slice(&[
+            to_u32(h)?,
+            to_u32(i)?,
+            0,
+            0,
+            0,
+            u32::from(accumulate),
+            group,
+            to_u32(slots.slot_bytes() / 4)?,
+            to_u32(section_words)?,
+            to_u32(2 * section_words)?,
+            to_u32(table_off)?,
+            to_u32(tile0)?,
+        ]),
+    ))
+}
+
 /// The weights of one MoE block, which [`ComputeEngine::moe_block_forward`]
 /// reads.
 pub struct MoeBlock<'a> {
@@ -634,9 +1375,11 @@ impl ComputeEngine {
     /// # Errors
     ///
     /// Returns an error when `slot_ids` and `weights` differ in length or are
-    /// empty, when a slot is out of range, when `x` or `out` is not f32 with
-    /// `hidden` values per row, when `token` is not a row of both, and when
-    /// this device cannot build the kernels or lacks their workgroup memory.
+    /// empty, when a slot is out of range or, without a
+    /// [`WgpuContext::hold`], held by a [`SlotMemory`], when `x` or `out` is
+    /// not f32 with `hidden` values per row, when `token` is not a row of both,
+    /// and when this device cannot build the kernels or lacks their workgroup
+    /// memory.
     #[expect(
         clippy::too_many_arguments,
         reason = "the call carries the slot buffer, the token, its slots and weights, and the output"
@@ -653,6 +1396,7 @@ impl ComputeEngine {
         accumulate: bool,
     ) -> Result<(), String> {
         check_experts(slots, x, token, slot_ids, weights, out)?;
+        let _slots = slots.record_read(ctx, slot_ids.to_vec())?;
         let k = slot_ids.len();
         let act = UnifiedTensor::empty(ctx, &[k * slots.inter]);
         let rows: Vec<u32> = (0u32..).take(k).collect();
@@ -681,8 +1425,6 @@ impl ComputeEngine {
         if picks.is_empty() {
             return Ok(());
         }
-        let kernels = self.moe_kernels_checked(ctx)?;
-        let to_u32 = |v: usize| u32::try_from(v).map_err(|_| format!("{v} does not fit in a u32"));
         // The slot of each expert of this call, then the row of `act` it writes.
         let mut call_ids = Vec::with_capacity(2 * picks.len());
         for &j in picks {
@@ -694,8 +1436,31 @@ impl ComputeEngine {
         call_ids.extend_from_slice(picks);
         let ids =
             UnifiedTensor::from_bytes(ctx, bytemuck::cast_slice(&call_ids), &[call_ids.len()]);
-        let params = expert_params(ctx, slots, picks.len(), token, false)?;
-        let groups = (to_u32(slots.inter.div_ceil(ROWS))?, to_u32(picks.len())?, 1);
+        self.gate_up_ids(ctx, slots, x, token, &ids, picks.len(), act)
+    }
+
+    /// [`gate_up`](Self::gate_up) for `experts` experts whose ids are on the
+    /// device: `ids` holds the slot of each, then the row of `act` each one
+    /// writes. An expert with the slot `u32::MAX` is skipped.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the call carries the slot buffer, the token, its slots, the experts to run and their activations"
+    )]
+    pub(super) fn gate_up_ids(
+        &self,
+        ctx: &WgpuContext,
+        slots: &ExpertSlots,
+        x: &UnifiedTensor,
+        token: usize,
+        ids: &UnifiedTensor,
+        experts: usize,
+        act: &UnifiedTensor,
+    ) -> Result<(), String> {
+        let kernels = self.moe_kernels_checked(ctx)?;
+        let to_u32 = |v: usize| u32::try_from(v).map_err(|_| format!("{v} does not fit in a u32"));
+        let params = expert_params(ctx, slots, experts, token, false)?;
+        // The gate and up matrices are two of the three of a slot.
+        let groups = (to_u32(slots.inter.div_ceil(ROWS))?, to_u32(experts)?, 1);
         match slots.encoding {
             ExpertEncoding::F16 => self.run(
                 ctx,
@@ -743,9 +1508,33 @@ impl ComputeEngine {
         out: &UnifiedTensor,
         accumulate: bool,
     ) -> Result<(), String> {
-        let kernels = self.moe_kernels_checked(ctx)?;
         let ids = UnifiedTensor::from_bytes(ctx, bytemuck::cast_slice(slot_ids), &[slot_ids.len()]);
-        let params = expert_params(ctx, slots, slot_ids.len(), token, accumulate)?;
+        let experts = slot_ids.len();
+        self.down_ids(
+            ctx, slots, token, &ids, experts, act, weights, out, accumulate,
+        )
+    }
+
+    /// [`down`](Self::down) for `experts` experts whose slots are the first
+    /// values of `ids` on the device. One with the slot `u32::MAX` is skipped.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the call carries the slot buffer, the token, its slots, activations and weights, and the output"
+    )]
+    pub(super) fn down_ids(
+        &self,
+        ctx: &WgpuContext,
+        slots: &ExpertSlots,
+        token: usize,
+        ids: &UnifiedTensor,
+        experts: usize,
+        act: &UnifiedTensor,
+        weights: &UnifiedTensor,
+        out: &UnifiedTensor,
+        accumulate: bool,
+    ) -> Result<(), String> {
+        let kernels = self.moe_kernels_checked(ctx)?;
+        let params = expert_params(ctx, slots, experts, token, accumulate)?;
         let rows = u32::try_from(slots.hidden.div_ceil(ROWS))
             .map_err(|_| format!("hidden {} does not fit in a u32", slots.hidden))?;
         match slots.encoding {
@@ -762,20 +1551,207 @@ impl ComputeEngine {
                 ],
                 (rows, 1, 1),
             ),
-            ExpertEncoding::Q4 { .. } => self.run(
-                ctx,
-                &kernels.down_q4,
-                &[
+            ExpertEncoding::Q4 { .. } => {
+                let entries: [(u32, &dyn super::Arg); 6] = [
                     (0, &params),
                     (3, ids.buffer()),
                     (5, act.buffer()),
                     (6, weights.buffer()),
                     (9, out.buffer()),
                     (10, slots.weights.buffer()),
-                ],
-                (rows, 1, 1),
-            ),
+                ];
+                if let Some(fast) = self.moe_down_q4_fast(ctx, slots) {
+                    let alias = slots.weights.buffer();
+                    let fast_entries: [(u32, &dyn super::Arg); 7] = [
+                        (0, &params),
+                        (3, ids.buffer()),
+                        (5, act.buffer()),
+                        (6, weights.buffer()),
+                        (9, out.buffer()),
+                        (10, alias),
+                        (13, alias),
+                    ];
+                    self.run(ctx, fast, &fast_entries, (rows, 1, 1))
+                } else {
+                    self.run(ctx, &kernels.down_q4, &entries, (rows, 1, 1))
+                }
+            }
         }
+        Ok(())
+    }
+
+    /// The rows kernels, or why they cannot run here.
+    fn moe_rows_kernels(&self, ctx: &WgpuContext) -> Result<&RowsKernels, String> {
+        if THREADS > self.small_m_max_threads || ROWS_WORKGROUP_BYTES > self.small_m_max_bytes {
+            return Err(format!(
+                "this device lacks the threads or the {ROWS_WORKGROUP_BYTES} bytes of workgroup memory of the rows kernels"
+            ));
+        }
+        self.moe_kernels_checked(ctx)?
+            .rows
+            .get_or_init(|| match RowsKernels::compile(ctx, self.immediates) {
+                Ok(kernels) => Some(kernels),
+                Err(e) => {
+                    log::warn!("the MoE rows kernels are off, this device refused them: {e}");
+                    None
+                }
+            })
+            .as_ref()
+            .ok_or_else(|| "this device cannot build the MoE rows kernels".to_string())
+    }
+
+    /// Runs the experts of one wave of `batch` for every row that picked them:
+    /// two dispatches. Each entry `e` of the wave gets
+    /// `act[e] = silu(gate x[row_e]) * (up x[row_e])` of the expert in its
+    /// slot, then `part[e] = down . act[e]`. The router weights are applied by
+    /// [`moe_combine_rows`](Self::moe_combine_rows). The sums are those of the
+    /// one-row call ([`moe_experts`](Self::moe_experts)) apart from fused
+    /// multiply-add rounding.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when `wave` is not a wave of `batch`, when a slot of
+    /// the batch is not one of `slots`, when `x` is not f32 rows of `hidden`
+    /// values or has fewer rows than the batch, when `buffers` were made for
+    /// other experts or hold another batch, and when this device cannot build
+    /// the kernels or lacks their workgroup memory (8 KiB).
+    pub fn moe_experts_rows(
+        &self,
+        ctx: &WgpuContext,
+        slots: &ExpertSlots,
+        x: &UnifiedTensor,
+        batch: &RowBatch,
+        buffers: &RowBuffers,
+        wave: usize,
+    ) -> Result<(), String> {
+        check_experts_rows(slots, x, batch, buffers, wave)?;
+        let tiles = batch.wave_tiles(wave);
+        let kernels = self.moe_rows_kernels(ctx)?;
+        if tiles.is_empty() {
+            return Ok(());
+        }
+        let slot_of = |tile| batch.tile_info(tile).map(|(slot, _, _)| slot);
+        let _slots = slots.record(tiles.clone().filter_map(slot_of).collect())?;
+        let params = rows_params(ctx, slots, batch.entry_row_at(), tiles.start, false)?;
+        let n = u32::try_from(tiles.len()).map_err(|_| "too many tiles".to_string())?;
+        let inter_groups = u32::try_from(slots.inter.div_ceil(ROWS))
+            .map_err(|_| format!("inter {} does not fit in a u32", slots.inter))?;
+        let hidden_groups = u32::try_from(slots.hidden.div_ceil(ROWS))
+            .map_err(|_| format!("hidden {} does not fit in a u32", slots.hidden))?;
+        match slots.encoding {
+            ExpertEncoding::F16 => {
+                self.run(
+                    ctx,
+                    &kernels.gate_up,
+                    &[
+                        (0, &params),
+                        (1, x.buffer()),
+                        (2, slots.weights.buffer()),
+                        (4, buffers.act.buffer()),
+                        (11, buffers.table.buffer()),
+                    ],
+                    (inter_groups, n, 1),
+                );
+                self.run(
+                    ctx,
+                    &kernels.down,
+                    &[
+                        (0, &params),
+                        (2, slots.weights.buffer()),
+                        (5, buffers.act.buffer()),
+                        (11, buffers.table.buffer()),
+                        (12, buffers.part.buffer()),
+                    ],
+                    (hidden_groups, n, 1),
+                );
+            }
+            ExpertEncoding::Q4 { .. } => {
+                self.run(
+                    ctx,
+                    &kernels.gate_up_q4,
+                    &[
+                        (0, &params),
+                        (1, x.buffer()),
+                        (4, buffers.act.buffer()),
+                        (10, slots.weights.buffer()),
+                        (11, buffers.table.buffer()),
+                    ],
+                    (inter_groups, n, 1),
+                );
+                self.run(
+                    ctx,
+                    &kernels.down_q4,
+                    &[
+                        (0, &params),
+                        (5, buffers.act.buffer()),
+                        (10, slots.weights.buffer()),
+                        (11, buffers.table.buffer()),
+                        (12, buffers.part.buffer()),
+                    ],
+                    (hidden_groups, n, 1),
+                );
+            }
+        }
+        Ok(())
+    }
+
+    /// Adds up the weighted down products of every row of `batch`, after the
+    /// calls of all its waves: `out[row] = sum_e weights[e] * part[e]` over the
+    /// entries of the row in the order of its waves, or with `accumulate` that
+    /// sum added to what `out` holds (the shared expert written first). One
+    /// dispatch.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when `out` is not f32 rows of `hidden` values with
+    /// at least the rows of the batch, when `buffers` were made for other
+    /// experts or hold another batch, and when this device cannot build the
+    /// kernels.
+    pub fn moe_combine_rows(
+        &self,
+        ctx: &WgpuContext,
+        slots: &ExpertSlots,
+        batch: &RowBatch,
+        buffers: &RowBuffers,
+        out: &UnifiedTensor,
+        accumulate: bool,
+    ) -> Result<(), String> {
+        let h = slots.hidden;
+        if out.dtype != DType::FP32 || out.shape.iter().product::<usize>() % h != 0 {
+            return Err(format!(
+                "out must be f32 rows of {h} values, not {:?} {:?}",
+                out.dtype, out.shape
+            ));
+        }
+        let out_rows = out.shape.iter().product::<usize>() / h;
+        if batch.rows() > out_rows {
+            return Err(format!(
+                "{} rows in the batch, {out_rows} rows of out",
+                batch.rows()
+            ));
+        }
+        if buffers.hidden != h || buffers.filled.load(Ordering::Relaxed) != batch.id() {
+            return Err("the buffers are for other experts or hold another batch".to_string());
+        }
+        let kernels = self.moe_rows_kernels(ctx)?;
+        let params = rows_params(ctx, slots, batch.row_off_at(), 0, accumulate)?;
+        let rows = u32::try_from(batch.rows()).map_err(|_| "too many rows".to_string())?;
+        if rows > 65535 {
+            return Err(format!("{rows} rows, above the 65535 of a grid"));
+        }
+        let columns = u32::try_from(h.div_ceil(256)).map_err(|_| "hidden too large".to_string())?;
+        self.run(
+            ctx,
+            &kernels.combine,
+            &[
+                (0, &params),
+                (6, buffers.weights.buffer()),
+                (9, out.buffer()),
+                (11, buffers.table.buffer()),
+                (12, buffers.part.buffer()),
+            ],
+            (columns, rows, 1),
+        );
         Ok(())
     }
 
@@ -816,7 +1792,7 @@ impl ComputeEngine {
         clippy::too_many_arguments,
         reason = "the call carries the shared slot and its gate, the token, the output and how it is written"
     )]
-    fn shared_expert(
+    pub(super) fn shared_expert(
         &self,
         ctx: &WgpuContext,
         shared: &ExpertSlots,
@@ -827,12 +1803,7 @@ impl ComputeEngine {
         accumulate: bool,
     ) -> Result<(), String> {
         let h = shared.hidden;
-        if shared_gate.dtype != DType::FP32 || shared_gate.shape.iter().product::<usize>() != h {
-            return Err(format!(
-                "the shared gate must be {h} f32 values, not {:?} {:?}",
-                shared_gate.dtype, shared_gate.shape
-            ));
-        }
+        check_shared_gate(shared, shared_gate)?;
         let kernels = self.moe_kernels_checked(ctx)?;
         let to_u32 = |v: usize| u32::try_from(v).map_err(|_| format!("{v} does not fit in a u32"));
         let gate = UnifiedTensor::empty(ctx, &[1]);
@@ -967,20 +1938,32 @@ impl ComputeEngine {
             return Err(format!("x must be f32 [n, {h}], not {:?}", x.shape));
         }
         let x2 = x.reshaped(&[n, h]);
-        let logits =
-            pollster::block_on(self.moe_router_logits(ctx, block.router, &x2)?.to_vec(ctx))
-                .map_err(|e| e.to_string())?;
+        let router_logits = self.moe_router_logits(ctx, block.router, &x2)?;
+        // One readback per layer: a tensor that the store queued before the
+        // router (the guess of the next layer) comes back with the logits.
+        let logits = if let Some(companion) = store.companion() {
+            let (logits, values) = read_together(ctx, &router_logits, &companion)?;
+            store.set_companion(values);
+            logits
+        } else {
+            pollster::block_on(router_logits.to_vec(ctx)).map_err(|e| e.to_string())?
+        };
+        check_shared_gate(block.shared, block.shared_gate)?;
+        let joint = self.moe_with_shared(ctx, block.experts, block.shared);
         let mut routings = Vec::with_capacity(n);
         for t in 0..n {
             // A skipped expert is gone before `place`, so it gets no slot, no
             // read and no kernel call.
-            let routing = moe_route_skipping(
+            let routing = store.route(
                 &logits[t * experts..(t + 1) * experts],
                 block.top_k,
                 block.norm_topk_prob,
                 block.skip_beta,
             )?;
             let k = routing.experts.len();
+            if k == 0 {
+                return Err(format!("the store chose no expert for token {t}"));
+            }
             let placed = store.place(&routing.experts)?;
             if placed.slots.len() != k || placed.loading.len() != k {
                 return Err(format!(
@@ -993,27 +1976,51 @@ impl ComputeEngine {
             check_experts(block.experts, &x2, t, &placed.slots, &weights, out)?;
             // The shared expert and the experts in a slot need nothing from
             // the store, so they go first and the GPU has them to run while
-            // the store reads the others. `shared + routed` has the same
-            // bits as `routed + shared`.
-            self.shared_expert(ctx, block.shared, block.shared_gate, &x2, t, out, false)?;
-            let act = UnifiedTensor::empty(ctx, &[k * block.experts.inter]);
+            // the store reads the others. One down call runs over all the
+            // experts in the order of the picks: two partial sums would round
+            // differently from the one sum.
             let (late, ready): (Vec<u32>, Vec<u32>) =
                 (0u32..).take(k).partition(|&j| placed.loading[j as usize]);
-            self.gate_up(ctx, block.experts, &x2, t, &placed.slots, &ready, &act)?;
-            store.load(ctx)?;
-            self.gate_up(ctx, block.experts, &x2, t, &placed.slots, &late, &act)?;
-            // One call over all the experts in the order of the picks: two
-            // partial sums would round differently from the one sum.
-            self.down(
-                ctx,
-                block.experts,
-                t,
-                &placed.slots,
-                &act,
-                &weights,
-                out,
-                true,
-            )?;
+            let ids = &placed.slots;
+            // The store may still fill the slots of the others.
+            let now = ready.iter().map(|&j| ids[j as usize]).collect();
+            let _ready = block.experts.record(now)?;
+            if let Some([gate_up, down]) = joint {
+                let _shared = block.shared.record(vec![0])?;
+                let act = UnifiedTensor::empty(ctx, &[(k + 2) * block.experts.inter]);
+                let gates = |picks: &[u32], shared: bool| {
+                    let shared = (block.shared, block.shared_gate, shared);
+                    self.gate_up_with_shared(
+                        ctx,
+                        gate_up,
+                        block.experts,
+                        shared,
+                        &x2,
+                        t,
+                        ids,
+                        picks,
+                        &act,
+                    )
+                };
+                gates(&ready, true)?;
+                store.load(ctx)?;
+                let _all = block.experts.record(ids.clone())?;
+                gates(&late, false)?;
+                let (experts, shared) = (block.experts, block.shared);
+                let slots = UnifiedTensor::from_bytes(ctx, bytemuck::cast_slice(ids), &[k]);
+                self.down_ids_with_shared(
+                    ctx, down, experts, shared, t, &slots, k, &act, &weights, out,
+                )?;
+            } else {
+                // `shared + routed` has the same bits as `routed + shared`.
+                self.shared_expert(ctx, block.shared, block.shared_gate, &x2, t, out, false)?;
+                let act = UnifiedTensor::empty(ctx, &[k * block.experts.inter]);
+                self.gate_up(ctx, block.experts, &x2, t, ids, &ready, &act)?;
+                store.load(ctx)?;
+                let _all = block.experts.record(ids.clone())?;
+                self.gate_up(ctx, block.experts, &x2, t, ids, &late, &act)?;
+                self.down(ctx, block.experts, t, ids, &act, &weights, out, true)?;
+            }
             routings.push(routing);
         }
         Ok(routings)
@@ -1057,6 +2064,21 @@ mod tests {
             naga::valid::Capabilities::SHADER_FLOAT16_IN_FLOAT32
                 | naga::valid::Capabilities::IMMEDIATES,
         );
+    }
+
+    #[test]
+    fn the_shader_with_the_shared_expert_validates() {
+        let capabilities = naga::valid::Capabilities::all();
+        validate(super::JOINT_SOURCE, capabilities);
+        let src = super::immediate_params(super::JOINT_SOURCE);
+        assert!(!src.contains("var<uniform>"));
+        validate(&src, capabilities);
+    }
+
+    #[test]
+    fn the_shader_has_the_tile_of_the_engine() {
+        let line = format!("const MO_R: u32 = {}u;", super::ROW_TILE);
+        assert!(source().contains(&line));
     }
 
     #[test]

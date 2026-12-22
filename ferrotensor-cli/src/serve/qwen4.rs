@@ -16,6 +16,7 @@ use super::{
     CLIENT_CHECK_TOKENS,
 };
 use crate::qwen4_run::{self, build_run, ChatIds, Qwen4Input, Run, Watcher, CLOSING_TOKENS};
+use crate::reply_text::stable_tail;
 use crate::{unmet, Result};
 use ferrotensor_backend::{ComputeEngine, WgpuContext};
 use ferrotensor_graph::qwen4::{Qwen4Model, Trace};
@@ -122,19 +123,6 @@ fn plan_reuse(history: &[u32], ids: &[u32]) -> Reuse {
     }
 }
 
-/// The part of `text` after the first `emitted` bytes that is safe to send.
-///
-/// A character cut in the middle decodes to U+FFFD until its last byte
-/// arrives, so a replacement character at the end is held back.
-fn stable_tail(text: &str, emitted: usize) -> Option<&str> {
-    let stable = text.trim_end_matches('\u{FFFD}');
-    if stable.len() > emitted && stable.is_char_boundary(emitted) {
-        Some(&stable[emitted..])
-    } else {
-        None
-    }
-}
-
 /// Checks that a prompt of `prompt_len` tokens leaves room in a sequence of
 /// `positions` for one reply token and the end of its turn.
 ///
@@ -238,7 +226,7 @@ pub(super) async fn run(args: ServeArgs, input: Qwen4Input, listener: TcpListene
         tags,
         eos: config.eos,
         positions,
-        prefill_chunk: args.qwen4.prefill_chunk,
+        prefill_chunk: args.qwen4.prefill_chunk(),
         history: Vec::new(),
         owes_closing: false,
         cache,
@@ -694,16 +682,6 @@ mod tests {
             seed: None,
             template: Template::Qwen4,
         }
-    }
-
-    #[test]
-    fn a_character_cut_in_the_middle_is_held_back() {
-        // "ab" and the first byte of an emoji decode to "ab" and U+FFFD.
-        assert_eq!(stable_tail("ab\u{FFFD}", 0), Some("ab"));
-        assert_eq!(stable_tail("ab\u{FFFD}", 2), None);
-        // The finished emoji follows once its last byte has arrived.
-        assert_eq!(stable_tail("ab\u{1F44B}", 2), Some("\u{1F44B}"));
-        assert_eq!(stable_tail("ab", 2), None);
     }
 
     #[test]

@@ -57,8 +57,11 @@ pub async fn run(args: ChatArgs) -> Result<()> {
     if let Some(input) = qwen4_run::detect(&args.model.model) {
         return qwen4_run::chat(args, input).await;
     }
-    if args.qwen4.read_ahead != ReadAheadArg::Off {
+    if args.qwen4.read_ahead() != ReadAheadArg::Off {
         return Err(unmet("--read-ahead is for qwen4_moe models only"));
+    }
+    if args.qwen4.fast {
+        return Err(unmet("--fast is for qwen4_moe models only"));
     }
     let base = load_base(&args.model, KernelTiming::Off).await?;
     let tokenizer = &base.tokenizer;
@@ -323,10 +326,10 @@ mod tests {
             "--seed",
             "3",
         ];
-        let defaults = (None, 0.7, 50, 0.9, None);
+        let defaults = (None, None, 50, 0.9, None);
         for command in ["generate", "chat"] {
             for (flags, want) in [
-                (&set[..], (Some(9), 0.5, 7, 0.8, Some(3))),
+                (&set[..], (Some(9), Some(0.5), 7, 0.8, Some(3))),
                 (&[][..], defaults),
             ] {
                 let args = ["ferrotensor", command, "--model", "m"].into_iter();

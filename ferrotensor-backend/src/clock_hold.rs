@@ -6,7 +6,9 @@ use std::sync::Arc;
 use std::thread::{JoinHandle, Thread};
 use std::time::{Duration, Instant};
 
-/// Turns the hold on: `1` (or `on`, `true`, `yes`).
+/// `1` (or `on`, `true`, `yes`) holds the clock for every context, `0` (or
+/// `off`, `false`, `no`) keeps
+/// [`WgpuContext::hold_gpu_clock`](crate::WgpuContext::hold_gpu_clock) from it.
 pub const CLOCK_HOLD_ENV: &str = "FERROTENSOR_GPU_CLOCK_HOLD";
 
 /// The hold stops this long after the last submission of the context, so an
@@ -78,9 +80,13 @@ pub(crate) struct ClockHold {
     join: Option<JoinHandle<()>>,
 }
 
-/// Whether the environment value of [`CLOCK_HOLD_ENV`] asks for the hold.
-pub(crate) fn hold_from_env_value(value: Option<&str>) -> bool {
-    matches!(value.map(str::trim), Some("1" | "on" | "true" | "yes"))
+/// What the value of [`CLOCK_HOLD_ENV`] asks for; `None` when it says nothing.
+pub(crate) fn hold_from_env_value(value: Option<&str>) -> Option<bool> {
+    match value.map(str::trim) {
+        Some("1" | "on" | "true" | "yes") => Some(true),
+        Some("0" | "off" | "false" | "no") => Some(false),
+        _ => None,
+    }
 }
 
 impl ClockHold {
@@ -118,6 +124,12 @@ impl ClockHold {
             thread: join.thread().clone(),
             join: Some(join),
         })
+    }
+
+    /// Whether the thread still runs; it ends early when the second device no
+    /// longer answers.
+    pub(crate) fn runs(&self) -> bool {
+        self.join.as_ref().is_some_and(|join| !join.is_finished())
     }
 
     /// Records a submission of the context and wakes the thread if it parked.
@@ -245,12 +257,17 @@ mod tests {
     use super::*;
 
     #[test]
-    fn the_environment_value_turns_the_hold_on_only_when_it_says_so() {
-        assert!(hold_from_env_value(Some("1")));
-        assert!(hold_from_env_value(Some(" on ")));
-        assert!(!hold_from_env_value(Some("0")));
-        assert!(!hold_from_env_value(Some("")));
-        assert!(!hold_from_env_value(None));
+    fn the_environment_value_turns_the_hold_on_or_forbids_it() {
+        for on in ["1", " on ", "true", "yes"] {
+            assert_eq!(hold_from_env_value(Some(on)), Some(true), "{on}");
+        }
+        for off in ["0", "off", " false ", "no"] {
+            assert_eq!(hold_from_env_value(Some(off)), Some(false), "{off}");
+        }
+        // Unset or unclear: the constructor leaves it off, a call turns it on.
+        assert_eq!(hold_from_env_value(Some("")), None);
+        assert_eq!(hold_from_env_value(Some("2")), None);
+        assert_eq!(hold_from_env_value(None), None);
     }
 
     /// Polls `parked` until it equals `want`, calling `each` before every look.
@@ -294,5 +311,15 @@ mod tests {
         // Drop joins the thread: a thread that missed the stop would hang here.
         hold.touch();
         drop(hold);
+    }
+
+    #[test]
+    #[ignore = "needs a GPU"]
+    fn a_context_starts_the_hold_when_asked_and_a_second_call_changes_nothing() {
+        let env = std::env::var(CLOCK_HOLD_ENV).ok();
+        let allowed = hold_from_env_value(env.as_deref()) != Some(false);
+        let ctx = pollster::block_on(crate::WgpuContext::new());
+        assert_eq!(ctx.hold_gpu_clock(), allowed);
+        assert_eq!(ctx.hold_gpu_clock(), allowed);
     }
 }

@@ -37,7 +37,10 @@ mod pretrain;
 mod pretrain_plan;
 mod profile_report;
 mod q4_report;
+mod qwen4_drafts;
+mod qwen4_fast;
 mod qwen4_run;
+mod reply_text;
 mod serve;
 mod speculate;
 
@@ -257,7 +260,8 @@ enum Command {
     /// Write a Llama-style model as one GGUF file for llama.cpp and Ollama.
     ExportGguf(export_gguf::ExportGgufArgs),
     /// Write a Llama-style model as one FerroPack file: a GGUF file for
-    /// llama.cpp and Ollama with a Ferrotensor tail after its data.
+    /// llama.cpp and Ollama with a Ferrotensor tail after its data. A Qwen4
+    /// mixture-of-experts model becomes a 4-bit pack that only Ferrotensor runs.
     Pack(pack::PackArgs),
     /// How much 4-bit storage (--q4-weights) changes each weight matrix of
     /// a checkpoint, measured on the host without a GPU.
@@ -314,8 +318,8 @@ enum Device {
 
 #[derive(Args, Debug, Clone)]
 struct ModelArgs {
-    /// Model directory (config.json, tokenizer.json, *.safetensors), or a
-    /// Hugging Face model id already in the local cache.
+    /// Model directory (config.json, tokenizer.json, *.safetensors), a file
+    /// written by `pack`, or a Hugging Face model id already in the local cache.
     #[arg(long, value_name = "DIR_OR_ID")]
     model: PathBuf,
     /// Compute device.
@@ -768,9 +772,9 @@ struct SamplingArgs {
     /// model's positions when that is fewer).
     #[arg(long)]
     max_new_tokens: Option<usize>,
-    /// Sampling temperature (0 = greedy).
-    #[arg(long, default_value_t = 0.7)]
-    temperature: f32,
+    /// Sampling temperature, 0 for greedy (default 0.7, or 0 with `--fast`).
+    #[arg(long)]
+    temperature: Option<f32>,
     /// Sample from the K most likely tokens (0 = no limit).
     #[arg(long, default_value_t = 50)]
     top_k: usize,
@@ -784,6 +788,9 @@ struct SamplingArgs {
 
 /// Reply length when `--max-new-tokens` is not given.
 const DEFAULT_MAX_NEW_TOKENS: usize = 128;
+
+/// Sampling temperature when `--temperature` is not given.
+const DEFAULT_TEMPERATURE: f32 = 0.7;
 
 /// The reply length `chat` uses when the user gave none: 128, or half of the
 /// model's positions when that is fewer, so that a model trained from scratch
@@ -808,16 +815,17 @@ impl SamplingArgs {
             .unwrap_or_else(|| default_chat_max_new(limit))
     }
 
+    /// `--temperature`, or 0.7 when it was not given.
+    fn temperature(&self) -> f32 {
+        self.temperature.unwrap_or(DEFAULT_TEMPERATURE)
+    }
+
     fn sampler(&self) -> Result<Sampler> {
-        if !(0.0..=1.0).contains(&self.top_p) || self.temperature < 0.0 {
+        let temperature = self.temperature();
+        if !(0.0..=1.0).contains(&self.top_p) || temperature < 0.0 {
             return Err(unmet("--top-p must be in [0, 1] and --temperature >= 0"));
         }
-        Ok(Sampler::new(
-            self.temperature,
-            self.top_k,
-            self.top_p,
-            self.seed,
-        ))
+        Ok(Sampler::new(temperature, self.top_k, self.top_p, self.seed))
     }
 }
 
@@ -876,7 +884,10 @@ fn install_gpu_memory_hint() {
 }
 
 fn main() {
-    env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("warn")).init();
+    // The tokenizers library warns about each special token of a file that it
+    // has not added yet, 33 lines for Qwen4, and then adds them.
+    let filter = env_logger::Env::default().default_filter_or("warn,tokenizers=error");
+    env_logger::Builder::from_env(filter).init();
     install_gpu_memory_hint();
     // Parsed through ArgMatches so `finetune` can tell flags given on the
     // command line from defaults.
@@ -1836,8 +1847,11 @@ async fn generate(args: GenerateArgs) -> Result<()> {
     if let Some(input) = qwen4_run::detect(&args.model.model) {
         return qwen4_run::generate(args, input).await;
     }
-    if args.qwen4.read_ahead != ReadAheadArg::Off {
+    if args.qwen4.read_ahead() != ReadAheadArg::Off {
         return Err(unmet("--read-ahead is for qwen4_moe models only"));
+    }
+    if args.qwen4.fast {
+        return Err(unmet("--fast is for qwen4_moe models only"));
     }
     if args.trace.is_some() || args.dump_layers.is_some() {
         return Err(unmet(
