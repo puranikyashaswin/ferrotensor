@@ -31,12 +31,14 @@ python3 -m venv hf
 
 On Linux (x86-64, glibc 2.28 or newer) the second line is
 `V=0.7.6; T=ferrotensor-cli-v$V-x86_64-unknown-linux-gnu`, and the GPU needs its
-Vulkan driver: see [Linux](#linux). Windows has its [own steps](#windows).
+Vulkan driver. Ubuntu also needs `sudo apt install python3-venv curl libvulkan1`
+first: see [Linux](#linux). Windows has its [own steps](#windows).
 
 The model is a download of 32.3 GB, already packed at 4 bits. You can also
 [pack it yourself](#get-the-weights) from the original checkpoint. `--fast`
-came with release 0.7.6. On a GPU with 6 GB or less of its own memory, add
-`--expert-slots 8` to the last command (not measured with `--fast`).
+came with release 0.7.6 and has been measured on an Apple M2 only. On a GPU
+with 6 GB or less of its own memory, add `--expert-slots 8` to the last command
+(not measured with `--fast`).
 
 The sections below have each step, the exact model without `--fast`, and what
 was measured. They call the program `./ferrotensor`. If you
@@ -164,6 +166,7 @@ What the flags do:
 
 Type a message and press Enter. `/reset` clears the conversation and `/exit`
 ends it. The conversation can hold up to 8,192 tokens by default (`--context`).
+A message that no longer fits is refused, and the chat stays open for `/reset`.
 On the two Linux machines of the table a reply ran at 1.2 to 9.4 tok/s.
 
 ## Fast mode
@@ -177,7 +180,8 @@ from the disk. `--fast` writes the reply without that wait:
 
 This is the whole command. `--fast` sets the pool, the reads and the chunks of
 the prompt itself, and a reply of `chat` may take half of `--context`. It needs
-about 4.9 GB of memory. With less GPU memory than that, add
+about 4.9 GB of memory, does not check that so much is free, and keeps its pool
+at one size. With less GPU memory than that, add
 `--expert-slots 8`, the smallest pool that the model takes; that was not
 measured with `--fast`. `generate --raw` takes it too; `serve` runs the exact
 model only.
@@ -311,8 +315,9 @@ Python.Python.3.12 -e`, then a new window in the same folder):
 
 ```powershell
 $env:WGPU_BACKEND = "vulkan"  # or "dx12"
-python -m pip install -U huggingface_hub
-hf download puranikyashaswinsharma/qwen4-35b-a3b-ferrotensor-q4 --local-dir qwen4
+python -m venv hf
+.\hf\Scripts\pip install -U huggingface_hub
+.\hf\Scripts\hf download puranikyashaswinsharma/qwen4-35b-a3b-ferrotensor-q4 --local-dir qwen4
 .\ferrotensor.exe chat --model qwen4\qwen4-35b-a3b-q4.ft.gguf --fast
 ```
 
@@ -373,6 +378,7 @@ macOS 15 and newer it also keeps the weights in memory while a reply is written.
 | Apple M2 Air, 8 GB | macOS, Metal | Apple M2 (8 GB shared) | `generate --raw`, the flags of this page, 8 slots, 32 tokens, earlier commits of this work (d76fa53 to 4b885ae), other programs open, `FERROTENSOR_GPU_CLOCK_HOLD=1` | Decode 4.7 to 6.1 tok/s over runs (one run each, noise about 20%). Peak footprint 2.2 to 2.4 GB. |
 | Apple M2 Air, 8 GB | macOS, Metal | Apple M2 (8 GB shared) | `generate --raw --hyper-q4 --no-q8-sidecar --expert-slots 32 --read-ahead predict`, 96 tokens, earlier commit, other programs open | Median 7.0 tok/s without the clock hold and 7.8 tok/s with it (17 pairs of runs). Footprint about 4.1 GB. 40 slots ended in a stop for critical memory pressure. |
 | Apple M2 Air, 8 GB | macOS 27.3, Metal | Apple M2 (8 GB shared) | `chat --fast`: three questions with up to 300 tokens each (two runs) and one reply of 1,024 tokens (two runs), on mains, other programs open | 11.7 to 25.6 tok/s on the three questions, 24.4 and 23.0 tok/s on the long reply. Prompts read in 2.0 to 6.1 s. Peak footprint 4.7 to 4.9 GB. The same next token as the exact model in 91% of 1,850 places (an earlier commit). |
+| Apple M2 Air, 8 GB | macOS 27.3, Metal | Apple M2 (8 GB shared) | `chat --hyper-q4 --expert-slots 8 --read-ahead predict --temperature 0 --max-new-tokens 60`, the same three questions, 0.7.6 and 0.7.5, both built from source, in turns, two runs each | 4.8 to 5.4 tok/s with 0.7.6 and 4.0 to 4.5 tok/s with 0.7.5, the same text. Peak footprint 2.9 GB and 2.5 to 2.6 GB. |
 | Apple M2 Air, 8 GB | macOS 27.3, Metal | Apple M2 (8 GB shared) | The same three questions without `--fast`: `chat --hyper-q4 --no-q8-sidecar --expert-slots 32 --read-ahead predict --temperature 0`, `FERROTENSOR_GPU_CLOCK_HOLD=1`, two runs | 3.1 to 6.6 tok/s. Peak footprint 4.6 GB. |
 | Laptop, 22.6 GiB RAM | Linux (CachyOS), NVIDIA driver 620.85.02, Mesa 26.3.1 | NVIDIA RTX 4050 Laptop (6 GB), Vulkan | `info --check` on 0.7.4 | Passed: 8 of 8 checks. Qwen4 was not run. |
 | Same laptop | Same | AMD Radeon 880M (integrated), Vulkan RADV | `info --check` on 0.7.4, with `VK_DRIVER_FILES` set | Passed: 3 of 3 basic checks. Qwen4 was not run. |
