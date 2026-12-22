@@ -23,6 +23,18 @@ const MAX_GROUP: u32 = 8;
 /// Most head size, a multiple of 4, fixed by the shader's storage.
 const MAX_HEAD_DIM: u32 = 128;
 
+/// Most query vectors (heads times rows) of a workgroup, which bounds the
+/// registers of a thread: it adds up one vec4 for each of them.
+const MAX_VECTORS: u32 = 32;
+
+/// The numbers of query rows a workgroup can take, most first. All of them read
+/// the same keys and values once.
+const SHARES: [u32; 4] = [8, 4, 2, 1];
+
+/// Vec4s of workgroup memory the partial sums may take beyond the space of the
+/// queries.
+const SUMS_VEC4S: u32 = 1024;
+
 /// Most query rows the router sends to the split kernels: the kernels for many
 /// rows give a workgroup 16 rows and all the keys, so with fewer than two such
 /// tiles a head they leave most of the GPU idle, where the split kernels make
@@ -75,19 +87,26 @@ pub(super) struct Variant {
     half: bool,
     /// Query heads of a workgroup (`FDS_G`).
     heads: u32,
+    /// Query rows of a workgroup (`FDS_R`).
+    share: u32,
     /// Vec4s of a head (`FDS_D4`).
     d4: u32,
     /// Partial sums of the outputs (`FDS_P`).
     sums: u32,
+    /// Query vectors whose partial sums are in workgroup memory at once
+    /// (`FDS_B`).
+    batch: u32,
 }
 
 impl Variant {
     /// The kernels for `heads` query heads on `kv_heads` KV heads of `head_dim`
-    /// values on a device with `max_bytes` of workgroup memory: as many partial
-    /// sums as fit. `None` when the kernels cannot take the shape or one partial
-    /// sum does not fit.
+    /// values whose workgroups take `share` query rows, on a device with
+    /// `max_bytes` of workgroup memory: as many partial sums as fit, of as many
+    /// vectors at a time. `None` when the kernels cannot take the shape or it does
+    /// not fit.
     fn of(
         (heads, kv_heads, head_dim): (u32, u32, u32),
+        share: u32,
         half: bool,
         max_bytes: u32,
     ) -> Option<Self> {
@@ -96,24 +115,42 @@ impl Variant {
             return None;
         }
         let d4 = head_dim / 4;
-        let with = |sums| Self {
-            half,
-            heads: heads / (kv_heads * parts),
-            d4,
-            sums,
-        };
+        let heads = heads / (kv_heads * parts);
+        let vectors = heads * share;
+        if share == 0 || vectors > MAX_VECTORS {
+            return None;
+        }
+        let room = (vectors * d4).max(SUMS_VEC4S);
         (1..=MAX_SUMS.min(THREADS / d4))
             .rev()
-            .map(with)
+            .flat_map(|sums| {
+                (1..=vectors)
+                    .rev()
+                    .filter(move |&b| vectors.is_multiple_of(b) && sums * b * d4 <= room)
+                    .map(move |batch| Self {
+                        half,
+                        heads,
+                        share,
+                        d4,
+                        sums,
+                        batch,
+                    })
+            })
             .find(|v| v.workgroup_bytes() <= max_bytes)
     }
 
-    /// Bytes of workgroup memory the kernels declare: the queries, the scores,
-    /// the partial sums, the reduction slots and the chunk statistics.
+    /// Query vectors of a workgroup (`FDS_V`).
+    fn vectors(self) -> u32 {
+        self.heads * self.share
+    }
+
+    /// Bytes of workgroup memory the kernels declare: the queries, whose space
+    /// the partial sums take over, the scores, the reduction slots and the chunk
+    /// statistics.
     fn workgroup_bytes(self) -> u32 {
-        let queries = self.heads * self.d4;
-        let sums = (self.sums * queries).max(THREADS);
-        16 * queries + 4 * MAX_CHUNK * self.heads + 16 * sums + 4 * THREADS + 64
+        let vectors = self.vectors();
+        let tile = (vectors.max(self.sums * self.batch) * self.d4).max(THREADS);
+        16 * tile + 4 * MAX_CHUNK * vectors + 4 * THREADS + 8 * vectors.max(8)
     }
 }
 
@@ -130,16 +167,20 @@ pub(super) struct SplitPlan {
 }
 
 impl SplitPlan {
-    /// Query rows of one pass: as many as keep its partial outputs within
-    /// [`PASS_BYTES`], all of them when a chunk holds every key a row sees.
-    fn pass_rows(&self, shape: DecodeShape) -> u32 {
-        if self.chunks == 1 {
-            return MAX_GROUPS;
-        }
-        let row = 4 * u64::from(shape.heads) * u64::from(self.chunks) * u64::from(shape.head_dim);
-        u32::try_from(PASS_BYTES / row)
-            .unwrap_or(MAX_GROUPS)
-            .clamp(1, MAX_GROUPS)
+    /// Query rows of one pass, whole workgroups of `share`: as many as keep its
+    /// partial outputs within [`PASS_BYTES`], all of them when a chunk holds every
+    /// key a row sees.
+    fn pass_rows(&self, shape: DecodeShape, share: u32) -> u32 {
+        let rows = if self.chunks == 1 {
+            MAX_GROUPS
+        } else {
+            let row =
+                4 * u64::from(shape.heads) * u64::from(self.chunks) * u64::from(shape.head_dim);
+            u32::try_from(PASS_BYTES / row)
+                .unwrap_or(MAX_GROUPS)
+                .min(MAX_GROUPS)
+        };
+        (rows / share).max(1) * share
     }
 }
 
@@ -175,8 +216,25 @@ pub(super) fn visible_keys(seq_k: u32, opts: &AttentionOptions) -> (u32, u32) {
     (begin, end)
 }
 
-/// The split of `shape` under `opts`, or `None` when the split kernel cannot
-/// run it. `chunk` fixes the chunk size; `None` lets the router pick one.
+/// The most keys between the first that the first row of a workgroup sees and
+/// the last that its last row sees, when workgroups take `share` of the `rows`
+/// causal rows from position `opts.causal_offset` on.
+fn widest_span(rows: u32, opts: &AttentionOptions, share: u32) -> u32 {
+    let end = |row: u32| opts.causal_offset + row + 1;
+    let begin = |row: u32| match opts.window {
+        0 => 0,
+        window => end(row).saturating_sub(window),
+    };
+    // Spans grow until the window is full and then stay, so the widest is that of
+    // the last workgroup, or of the one before it when the last is short of rows.
+    let last = (rows - 1) / share * share;
+    let whole = last.checked_sub(share).map(|at| end(last - 1) - begin(at));
+    (end(rows - 1) - begin(last)).max(whole.unwrap_or(0))
+}
+
+/// The split of `shape` under `opts` for workgroups of `share` query rows, or
+/// `None` when the split kernel cannot run it. `chunk` fixes the chunk size;
+/// `None` lets the router pick one.
 ///
 /// Row `i` of a causal call is at position `causal_offset + i`, so its keys end
 /// one later than the row's before it and, once the window is full, begin one
@@ -186,6 +244,7 @@ pub(super) fn plan(
     shape: DecodeShape,
     opts: &AttentionOptions,
     chunk: Option<u32>,
+    share: u32,
 ) -> Option<SplitPlan> {
     let DecodeShape {
         batch,
@@ -210,9 +269,15 @@ pub(super) fn plan(
     if rows > 1 && (!opts.causal || last_row.causal_offset >= seq_k) {
         return None;
     }
-    // The rows see one key more each until the window is full.
-    let (begin, end) = visible_keys(seq_k, &last_row);
-    let visible = end - begin;
+    // A workgroup's rows are of one batch.
+    if share == 0 || (batch > 1 && !rows.is_multiple_of(share)) {
+        return None;
+    }
+    let visible = if rows == 1 {
+        k_end - k_begin
+    } else {
+        widest_span(rows, opts, share)
+    };
     batch.checked_mul(rows)?;
     let chunk = match chunk {
         Some(c) if (1..=MAX_CHUNK).contains(&c) => c,
@@ -254,15 +319,64 @@ fn fds_load_k(i: u32) -> vec4<f32> { return fds_wide(fds_k[i]); }
 fn fds_load_v(i: u32) -> vec4<f32> { return fds_wide(fds_v[i]); }
 ";
 
+/// The partial sums of the vectors from `%FIRST%` on, `FDS_B` of them, through
+/// workgroup memory to the output or the partial outputs.
+const SUMS: &str = "\
+    if (vp < FDS_P) {
+        for (var i = 0u; i < FDS_B; i++) {
+            fds_tile[(vp * FDS_B + i) * FDS_D4 + vd] = acc[%FIRST% + i];
+        }
+    }
+    workgroupBarrier();
+    for (var s = 0u; s < FDS_OUTPUTS; s++) {
+        let i = lid + s * FDS_THREADS;
+        let v = %FIRST% + i / FDS_D4;
+        let r = v / FDS_G;
+        if (i < FDS_B * FDS_D4 && r < rows) {
+            var total = vec4<f32>(0.0);
+            for (var part = 0u; part < FDS_P; part++) {
+                total += fds_tile[part * FDS_B * FDS_D4 + i];
+            }
+            let head = (wg.x * FDS_R + r) * p.num_heads + first_head + v % FDS_G;
+            let c = i % FDS_D4;
+            if (p.chunks == 1u) {
+                fds_out[(p.query0 * p.num_heads + head) * FDS_D4 + c] = total / fds_l[v];
+            } else {
+                fds_opart[(head * p.chunks + wg.z) * FDS_D4 + c] = total;
+            }
+        }
+    }
+";
+
 /// The WGSL of the split kernels for `v`, which is a module of its own.
 pub(super) fn source(v: Variant) -> String {
-    let shape = format!(
-        "const FDS_G: u32 = {}u;\nconst FDS_D4: u32 = {}u;\nconst FDS_P: u32 = {}u;",
-        v.heads, v.d4, v.sums
-    );
+    let shape: Vec<String> = [
+        ("G", v.heads),
+        ("R", v.share),
+        ("D4", v.d4),
+        ("P", v.sums),
+        ("B", v.batch),
+    ]
+    .iter()
+    .map(|(name, value)| format!("const FDS_{name}: u32 = {value}u;"))
+    .collect();
+    let sums: String = (0..v.vectors())
+        .step_by(v.batch as usize)
+        .map(|first| {
+            // The space of the queries is free by now; that of the last batch
+            // once every thread has read it.
+            let free = if first > 0 {
+                "    workgroupBarrier();\n"
+            } else {
+                ""
+            };
+            format!("{free}{}", SUMS.replace("%FIRST%", &format!("{first}u")))
+        })
+        .collect();
     include_str!("../shaders/flash_attention_decode_split.wgsl")
-        .replace("%FDS_SHAPE%", &shape)
+        .replace("%FDS_SHAPE%", &shape.join("\n"))
         .replace("%FDS_KV%", if v.half { KV_F16 } else { KV_F32 })
+        .replace("%FDS_SUMS%\n", &sums)
 }
 
 /// The compiled split and reduce kernels of one engine, by variant; `None` is
@@ -316,63 +430,82 @@ impl ComputeEngine {
     }
 
     /// The variant of the split kernels for a layer of `(heads, kv_heads,
-    /// head_dim)`, or `None` when they cannot take it or this device has too
-    /// few threads or too little workgroup memory.
-    fn decode_split_variant(&self, shape: (u32, u32, u32), half: bool) -> Option<Variant> {
+    /// head_dim)` whose workgroups take `share` query rows, or `None` when they
+    /// cannot take it or this device has too few threads or too little workgroup
+    /// memory.
+    fn decode_split_variant(
+        &self,
+        shape: (u32, u32, u32),
+        share: u32,
+        half: bool,
+    ) -> Option<Variant> {
         if THREADS > self.small_m_max_threads {
             return None;
         }
-        Variant::of(shape, half, self.small_m_max_bytes)
+        Variant::of(shape, share, half, self.small_m_max_bytes)
     }
 
     /// Whether the split kernels read the f16 cache of a layer of `(heads,
     /// kv_heads, head_dim)` on this device. Compiles them on the first call.
     pub(super) fn decode_split_reads_f16(&self, ctx: &WgpuContext, shape: (u32, u32, u32)) -> bool {
-        self.decode_split_variant(shape, true)
+        self.decode_split_variant(shape, 1, true)
             .is_some_and(|v| self.decode_split_kernels(ctx, v).is_some())
     }
 
     /// Runs attention through the split kernels when they can run it, and
     /// returns whether they did; `false` records nothing.
     // The caller has checked that there is no mask, no dropout and no saved
-    // statistics. `forced` is a chunk size and a number of query rows a pass,
-    // `None` outside tests and benchmarks.
+    // statistics. `forced` is a chunk size, a number of query rows a pass and one
+    // a workgroup, `None` outside tests and benchmarks.
     pub(super) fn flash_decode_split(
         &self,
         ctx: &WgpuContext,
         shape: DecodeShape,
-        [q, k, v, out]: [&UnifiedTensor; 4],
+        [q, k, values, out]: [&UnifiedTensor; 4],
         opts: &AttentionOptions,
-        forced: Option<(u32, u32)>,
+        forced: Option<(u32, u32, u32)>,
     ) -> bool {
         // q and out are f32. k and v are both f32 or both f16, which picks the kernel.
         let half = k.dtype == DType::FP16;
         let cache = if half { DType::FP16 } else { DType::FP32 };
         if [q, out].iter().any(|t| t.dtype != DType::FP32)
-            || [k, v].iter().any(|t| t.dtype != cache)
+            || [k, values].iter().any(|t| t.dtype != cache)
         {
             return false;
         }
-        let Some(plan) = plan(shape, opts, forced.map(|(chunk, _)| chunk)) else {
+        let heads = (shape.heads, shape.kv_heads, shape.head_dim);
+        // The most rows a workgroup can take, unless it would lack rows for them.
+        let variant = |share: u32| self.decode_split_variant(heads, share, half);
+        let variant = match forced {
+            Some((_, _, share)) => variant(share),
+            None => SHARES
+                .into_iter()
+                .filter(|&share| share < 2 * shape.rows)
+                .filter(|&share| shape.batch == 1 || shape.rows.is_multiple_of(share))
+                .find_map(variant),
+        };
+        let Some(v) = variant else {
             return false;
         };
-        let heads = (shape.heads, shape.kv_heads, shape.head_dim);
-        let kernels = self
-            .decode_split_variant(heads, half)
-            .and_then(|v| self.decode_split_kernels(ctx, v));
-        let Some(kernels) = kernels else {
+        let Some(plan) = plan(shape, opts, forced.map(|(chunk, _, _)| chunk), v.share) else {
+            return false;
+        };
+        let Some(kernels) = self.decode_split_kernels(ctx, v) else {
             return false;
         };
         let queries = shape.batch * shape.rows;
-        let pass = forced.map_or_else(|| plan.pass_rows(shape), |(_, rows)| rows.max(1));
+        let pass = forced.map_or_else(
+            || plan.pass_rows(shape, v.share),
+            |(_, rows, _)| (rows / v.share).max(1) * v.share,
+        );
         for query0 in (0..queries).step_by(pass as usize) {
             let count = pass.min(queries - query0);
             self.decode_split_pass(
                 ctx,
                 &kernels,
                 (shape, plan, opts.window),
-                [q, k, v, out],
-                (query0, count),
+                [q, k, values, out],
+                (query0, count, v.share),
             );
         }
         true
@@ -385,7 +518,7 @@ impl ComputeEngine {
         kernels: &SplitKernels,
         (shape, plan, window): (DecodeShape, SplitPlan, u32),
         [q, k, v, out]: [&UnifiedTensor; 4],
-        (query0, count): (u32, u32),
+        (query0, count, share): (u32, u32, u32),
     ) {
         let scale = 1.0 / (shape.head_dim as f32).sqrt();
         let params = uniform(
@@ -404,12 +537,16 @@ impl ComputeEngine {
                 shape.rows,
                 window,
                 query0,
-                0,
+                shape.batch * shape.rows,
                 0,
                 0,
             ]),
         );
-        let groups = (count, shape.kv_heads * plan.parts, plan.chunks);
+        let groups = (
+            count.div_ceil(share),
+            shape.kv_heads * plan.parts,
+            plan.chunks,
+        );
         let split = |opart: &dyn Arg, ml: &dyn Arg| {
             self.run(
                 ctx,
@@ -444,8 +581,9 @@ impl ComputeEngine {
         self.run(ctx, &kernels.reduce, &reduce, (shape.heads, count, 1));
     }
 
-    /// Runs attention through the split kernels with `chunk` keys per workgroup
-    /// and at most `pass` query rows in a pass.
+    /// Runs attention through the split kernels with `chunk` keys and `share`
+    /// query rows (1, 2, 4 or 8) per workgroup and at most `pass` query rows in a
+    /// pass, or whole workgroups of them.
     ///
     /// # Errors
     ///
@@ -463,7 +601,7 @@ impl ComputeEngine {
         ctx: &WgpuContext,
         [q, k, v, out]: [&UnifiedTensor; 4],
         opts: &AttentionOptions,
-        (chunk, pass): (u32, u32),
+        (chunk, pass, share): (u32, u32, u32),
     ) -> Result<bool, String> {
         let [batch, rows, heads, head_dim] = q.shape[..] else {
             return Err(format!(
@@ -502,7 +640,8 @@ impl ComputeEngine {
             head_dim: to_u32(head_dim)?,
             seq_k: to_u32(seq_k)?,
         };
-        Ok(self.flash_decode_split(ctx, shape, [q, k, v, out], opts, Some((chunk, pass))))
+        let forced = Some((chunk, pass, share));
+        Ok(self.flash_decode_split(ctx, shape, [q, k, v, out], opts, forced))
     }
 }
 
@@ -510,8 +649,8 @@ impl ComputeEngine {
 #[allow(clippy::panic)]
 mod tests {
     use super::{
-        head_parts, plan, routes, source, visible_keys, AttentionOptions, DecodeShape, SplitPlan,
-        Variant,
+        head_parts, plan, routes, source, visible_keys, widest_span, AttentionOptions, DecodeShape,
+        SplitPlan, Variant,
     };
 
     fn shape(batch: u32, heads: u32, kv_heads: u32, head_dim: u32, seq_k: u32) -> DecodeShape {
@@ -563,7 +702,7 @@ mod tests {
     #[test]
     fn the_plan_covers_the_visible_keys_exactly() {
         // A fixed chunk size cuts [0, 257) into 3 chunks of at most 128.
-        let got = plan(shape(1, 9, 3, 64, 4096), &at(256, true, 0), Some(128));
+        let got = plan(shape(1, 9, 3, 64, 4096), &at(256, true, 0), Some(128), 1);
         assert_eq!(
             got,
             Some(SplitPlan {
@@ -574,16 +713,16 @@ mod tests {
                 parts: 1
             })
         );
-        let got = plan(shape(1, 9, 3, 64, 4096), &at(255, true, 0), Some(128));
+        let got = plan(shape(1, 9, 3, 64, 4096), &at(255, true, 0), Some(128), 1);
         assert_eq!(got.map(|p| p.chunks), Some(2));
-        let got = plan(shape(1, 9, 3, 64, 4096), &at(0, true, 0), Some(128));
+        let got = plan(shape(1, 9, 3, 64, 4096), &at(0, true, 0), Some(128), 1);
         assert_eq!(got.map(|p| (p.k_end, p.chunks)), Some((1, 1)));
     }
 
     #[test]
     fn the_router_gives_every_thread_of_a_chunk_a_key() {
         let chunks = |shape, pos| {
-            plan(shape, &at(pos, true, 0), None).map(|p: SplitPlan| (p.chunk, p.chunks))
+            plan(shape, &at(pos, true, 0), None, 1).map(|p: SplitPlan| (p.chunk, p.chunks))
         };
         assert_eq!(chunks(shape(1, 32, 32, 64, 2048), 1556), Some((128, 13)));
         assert_eq!(chunks(shape(1, 9, 3, 64, 2048), 1556), Some((128, 13)));
@@ -594,13 +733,13 @@ mod tests {
     fn the_plan_refuses_what_the_kernel_cannot_run() {
         let ok = at(10, true, 0);
         // A head size off 4, or over 128, and KV heads that do not divide the heads.
-        assert_eq!(plan(shape(1, 2, 2, 6, 64), &ok, None), None);
-        assert_eq!(plan(shape(1, 2, 2, 132, 64), &ok, None), None);
-        assert_eq!(plan(shape(1, 3, 2, 64, 64), &ok, None), None);
+        assert_eq!(plan(shape(1, 2, 2, 6, 64), &ok, None, 1), None);
+        assert_eq!(plan(shape(1, 2, 2, 132, 64), &ok, None, 1), None);
+        assert_eq!(plan(shape(1, 3, 2, 64, 64), &ok, None, 1), None);
         // A chunk size the shader cannot hold, and no visible key.
-        assert_eq!(plan(shape(1, 2, 2, 64, 64), &ok, Some(0)), None);
-        assert_eq!(plan(shape(1, 2, 2, 64, 64), &ok, Some(129)), None);
-        assert_eq!(plan(shape(1, 2, 2, 64, 0), &ok, None), None);
+        assert_eq!(plan(shape(1, 2, 2, 64, 64), &ok, Some(0), 1), None);
+        assert_eq!(plan(shape(1, 2, 2, 64, 64), &ok, Some(129), 1), None);
+        assert_eq!(plan(shape(1, 2, 2, 64, 0), &ok, None, 1), None);
     }
 
     #[test]
@@ -627,7 +766,7 @@ mod tests {
         assert_eq!(head_parts(4, 0), None);
         assert_eq!(head_parts(0, 1), None);
         // Muse Glimmer 1.5: 2 KV heads of 16 query heads, 2048 keys.
-        let got = plan(shape(1, 32, 2, 128, 4096), &at(3000, true, 2048), None);
+        let got = plan(shape(1, 32, 2, 128, 4096), &at(3000, true, 2048), None, 1);
         assert_eq!(
             got.map(|p| (p.k_begin, p.k_end, p.chunk, p.chunks, p.parts)),
             Some((953, 3001, 128, 16, 2))
@@ -641,7 +780,7 @@ mod tests {
             ..shape(1, 32, 2, 128, seq_k)
         };
         let cut = |s: DecodeShape, opts: AttentionOptions, chunk: Option<u32>| {
-            plan(s, &opts, chunk).map(|p| (p.k_begin, p.k_end, p.chunk, p.chunks))
+            plan(s, &opts, chunk, 1).map(|p| (p.k_begin, p.k_end, p.chunk, p.chunks))
         };
         // Rows at 120 to 135 see 121 to 136 keys: two chunks for the last rows.
         let got = cut(rows(16, 4096), at(120, true, 0), Some(128));
@@ -666,14 +805,51 @@ mod tests {
             rows: 2471,
             ..shape(1, 32, 2, 128, 4096)
         };
-        let pass = |opts: AttentionOptions| {
-            plan(prompt, &opts, None).map(|p| (p.chunks, p.pass_rows(prompt)))
+        let pass = |opts: AttentionOptions, share| {
+            plan(prompt, &opts, None, share).map(|p| (p.chunks, p.pass_rows(prompt, share)))
         };
-        assert_eq!(pass(at(0, true, 2048)), Some((16, 64)));
+        assert_eq!(pass(at(0, true, 2048), 1), Some((16, 64)));
+        // Four rows of a workgroup see 2051 keys, and a pass has whole workgroups.
+        assert_eq!(pass(at(0, true, 2048), 4), Some((17, 60)));
         // Without a window its last row sees 20 chunks.
-        assert_eq!(pass(at(0, true, 0)), Some((20, 51)));
+        assert_eq!(pass(at(0, true, 0), 1), Some((20, 51)));
+        assert_eq!(pass(at(0, true, 0), 4), Some((20, 48)));
         // Rows that see one chunk need no partial outputs.
-        assert_eq!(pass(at(0, true, 100)), Some((1, 65_535)));
+        assert_eq!(pass(at(0, true, 100), 1), Some((1, 65_535)));
+        assert_eq!(pass(at(0, true, 100), 4), Some((1, 65_532)));
+    }
+
+    #[test]
+    fn a_workgroup_of_several_rows_spans_the_keys_of_all_of_them() {
+        // Every group of rows by hand against `widest_span`.
+        for share in [1, 2, 4, 8] {
+            for rows in 2..40 {
+                for (pos, window) in [(0, 0), (0, 20), (15, 20), (100, 20), (100, 0)] {
+                    let opts = at(pos, true, window);
+                    let end = |row: u32| pos + row + 1;
+                    let begin = |row: u32| match window {
+                        0 => 0,
+                        w => end(row).saturating_sub(w),
+                    };
+                    let widest = (0..rows)
+                        .step_by(share as usize)
+                        .map(|first| end((first + share).min(rows) - 1) - begin(first))
+                        .max();
+                    assert_eq!(
+                        Some(widest_span(rows, &opts, share)),
+                        widest,
+                        "{rows} rows from {pos}, window {window}, {share} a workgroup"
+                    );
+                }
+            }
+        }
+        // Rows of two batches do not share a workgroup.
+        let batch = |rows| DecodeShape {
+            rows,
+            ..shape(2, 32, 2, 128, 4096)
+        };
+        assert!(plan(batch(8), &at(5, true, 0), None, 4).is_some());
+        assert!(plan(batch(6), &at(5, true, 0), None, 4).is_none());
     }
 
     fn validate(src: &str, what: &str, capabilities: naga::valid::Capabilities) {
@@ -703,23 +879,31 @@ mod tests {
 
     #[test]
     fn a_variant_takes_as_many_partial_sums_as_the_device_holds() {
-        let muse = (32, 2, 128);
-        let of = |shape, bytes| Variant::of(shape, false, bytes).map(|v| (v.heads, v.d4, v.sums));
+        let muse = |share, bytes| {
+            Variant::of((32, 2, 128), share, false, bytes)
+                .map(|v| (v.heads, v.d4, v.sums, v.batch, v.workgroup_bytes()))
+        };
         // NVIDIA's 48 KB, 32 KB, and the 16 KB every WebGPU adapter offers.
-        assert_eq!(of(muse, 49_152), Some((8, 32, 4)));
-        assert_eq!(of(muse, 32_768), Some((8, 32, 4)));
-        assert_eq!(of(muse, 16_384), Some((8, 32, 1)));
-        assert_eq!(of(muse, 8_192), None);
+        for bytes in [49_152, 32_768] {
+            assert_eq!(muse(1, bytes), Some((8, 32, 4, 8, 21_056)));
+            assert_eq!(muse(2, bytes), Some((8, 32, 4, 8, 25_216)));
+        }
+        assert_eq!(muse(1, 16_384), Some((8, 32, 4, 4, 12_864)));
+        assert_eq!(muse(1, 8_192), None);
+        // Four rows of eight heads are the most vectors, and need more than 32 KB.
+        assert_eq!(muse(4, 49_152), Some((8, 32, 4, 8, 33_536)));
+        assert_eq!(muse(4, 32_768), None);
+        assert_eq!(muse(8, 1 << 20), None);
         // Every shape the kernels take runs within 16 KB.
         for shape in shapes() {
             for (bytes, half) in [(16_384, false), (16_384, true), (49_152, false)] {
-                let v = Variant::of(shape, half, bytes);
+                let v = Variant::of(shape, 1, half, bytes);
                 assert!(v.is_some_and(|v| v.workgroup_bytes() <= bytes), "{shape:?}");
             }
         }
         // An uneven group, no KV heads, and head sizes off 4, zero, over 128.
         for shape in [(3, 2, 64), (4, 0, 64), (4, 4, 6), (4, 4, 0), (4, 4, 132)] {
-            assert_eq!(Variant::of(shape, true, 49_152), None, "{shape:?}");
+            assert_eq!(Variant::of(shape, 1, true, 49_152), None, "{shape:?}");
         }
     }
 
@@ -733,10 +917,12 @@ mod tests {
     fn every_split_shader_validates_with_uniforms_and_with_immediates() {
         let f16 = naga::valid::Capabilities::SHADER_FLOAT16_IN_FLOAT32;
         for shape in shapes() {
-            for bytes in [16_384, 49_152] {
+            for (share, bytes) in [(1, 16_384), (1, 49_152), (2, 49_152), (4, 49_152)] {
                 for (half, needs) in [(false, naga::valid::Capabilities::empty()), (true, f16)] {
-                    let Some(v) = Variant::of(shape, half, bytes) else {
-                        panic!("no variant for {shape:?} in {bytes} bytes");
+                    let Some(v) = Variant::of(shape, share, half, bytes) else {
+                        // Four rows of more than eight heads are too many vectors.
+                        assert!(share > 1, "no variant for {shape:?} in {bytes} bytes");
+                        continue;
                     };
                     let src = source(v);
                     assert!(!src.contains("%FDS"), "a placeholder is left");

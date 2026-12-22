@@ -6,14 +6,16 @@
 //!
 //! The cases are one decoded token and a block of 16, each after a prompt of
 //! 2,471 and of 17,390 tokens, and the prompt of 2,471 tokens itself. Each runs
-//! on the kernel the router picks (`"router"`) and, for the prompt, on the split
-//! decode kernels with passes of 64, 128, 256 and 512 rows (`"split"`).
+//! on the kernel the router picks (`"router"`) and on the split decode kernels
+//! (`"split"`) with 1, 2, 4 and 8 query rows a workgroup, for the prompt in passes
+//! of 32, 64 and 128 rows.
 //! `--quick` runs one small case. `--reps N` (default 5) sets how many batches
 //! of calls the median is taken of; each batch goes over 8 caches, as a decode
 //! step goes over the caches of its layers.
 //!
 //! Output: one JSON object per line: `kernel`, `rows`, `keys` (in the cache),
-//! `window`, `pass` (null for the router), `us` (wall time per call) and
+//! `window`, `pass` and `share` (rows of a pass and of a workgroup, null for the
+//! router), `us` (wall time per call) and
 //! `max_abs_diff` (against the router's output, whose values are below 1).
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
@@ -85,23 +87,32 @@ fn main() {
             ..AttentionOptions::default()
         };
         let mut kernels = vec![None];
-        if rows > 31 {
-            kernels.extend([64, 128, 256, 512].map(Some));
+        let passes: &[u32] = if rows > 31 {
+            &[32, 64, 128]
+        } else {
+            &[u32::MAX]
+        };
+        for &pass in passes {
+            let shares = [1, 2, 4, 8].into_iter().filter(|&s| s <= rows as u32);
+            kernels.extend(shares.map(|share| Some((pass, share))));
         }
         let mut reference = Vec::new();
-        for pass in kernels {
-            let run = |[k, v]: &[UnifiedTensor; 2]| match pass {
-                None => engine.flash_attention_v2_with(&ctx, &q, k, v, &out, &opts, None),
-                Some(pass) => {
-                    let ran = engine
-                        .flash_attention_decode_split(&ctx, [&q, k, v, &out], &opts, (128, pass))
-                        .expect("matching shapes");
-                    assert!(ran, "the split kernels refused {rows} rows");
+        for kernel in kernels {
+            let run = |[k, v]: &[UnifiedTensor; 2]| match kernel {
+                None => {
+                    engine.flash_attention_inference(&ctx, [&q, k, v, &out], &opts);
+                    true
                 }
+                Some((pass, share)) => engine
+                    .flash_attention_decode_split(&ctx, [&q, k, v, &out], &opts, (128, pass, share))
+                    .expect("matching shapes"),
             };
-            run(&caches[0]);
+            // More vectors, or more workgroup memory, than there can be.
+            if !run(&caches[0]) {
+                continue;
+            }
             let got = pollster::block_on(out.to_vec(&ctx)).expect("GPU readback");
-            if pass.is_none() {
+            if kernel.is_none() {
                 reference.clone_from(&got);
             }
             let diff = got
@@ -112,16 +123,23 @@ fn main() {
             let mut wall: Vec<f64> = (0..reps.max(1))
                 .map(|_| {
                     let start = Instant::now();
-                    caches.iter().for_each(run);
+                    for cache in &caches {
+                        run(cache);
+                    }
                     ctx.synchronize();
                     start.elapsed().as_secs_f64() * 1e6 / CACHES as f64
                 })
                 .collect();
             wall.sort_by(f64::total_cmp);
+            let (name, forced) = match kernel {
+                None => ("router", "\"pass\":null,\"share\":null".to_string()),
+                Some((pass, share)) => (
+                    "split",
+                    format!("\"pass\":{},\"share\":{share}", pass.min(rows as u32)),
+                ),
+            };
             println!(
-                "{{\"kernel\":\"{}\",\"rows\":{rows},\"keys\":{keys},\"window\":{window},\"pass\":{},\"us\":{:.1},\"max_abs_diff\":{diff:.2e}}}",
-                if pass.is_none() { "router" } else { "split" },
-                pass.map_or_else(|| "null".to_string(), |p| p.to_string()),
+                "{{\"kernel\":\"{name}\",\"rows\":{rows},\"keys\":{keys},\"window\":{window},{forced},\"us\":{:.1},\"max_abs_diff\":{diff:.2e}}}",
                 wall[wall.len() / 2],
             );
         }

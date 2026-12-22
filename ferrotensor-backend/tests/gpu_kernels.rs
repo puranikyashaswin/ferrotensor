@@ -5054,7 +5054,7 @@ fn run_decode(c: Decode, chunk: Option<u32>, seed: u64) -> (Vec<f32>, Vec<f32>) 
                     &g.ctx,
                     [&tq, &tk, &tv, &out],
                     &opts,
-                    (chunk, u32::MAX)
+                    (chunk, u32::MAX, 1)
                 )
                 .unwrap(),
             "the split kernels refused {c:?} at chunk {chunk}"
@@ -5251,7 +5251,7 @@ fn split_decode_attention_refuses_what_it_cannot_run_and_the_router_falls_back()
                     &g.ctx,
                     [&tq, &tk, &tk, &out],
                     &opts,
-                    (chunk, u32::MAX)
+                    (chunk, u32::MAX, 1)
                 )
                 .unwrap(),
             "{c:?} chunk {chunk} should be refused"
@@ -5276,7 +5276,7 @@ fn split_decode_attention_entry_point_rejects_bad_inputs() {
     let opts = AttentionOptions::default();
     let call = |v: &UnifiedTensor, out: &UnifiedTensor, opts: &AttentionOptions| {
         g.engine
-            .flash_attention_decode_split(&g.ctx, [&q, &k, v, out], opts, (32, u32::MAX))
+            .flash_attention_decode_split(&g.ctx, [&q, &k, v, out], opts, (32, u32::MAX, 1))
     };
     assert_eq!(call(&k, &out, &opts), Ok(true));
     // A value tensor and an output of the wrong shape, and dropout.
@@ -5298,8 +5298,12 @@ fn split_decode_attention_entry_point_rejects_bad_inputs() {
             causal_offset: pos as u32,
             ..opts
         };
-        g.engine
-            .flash_attention_decode_split(&g.ctx, [&q2, &k, &k, &out2], &opts, (32, u32::MAX))
+        g.engine.flash_attention_decode_split(
+            &g.ctx,
+            [&q2, &k, &k, &out2],
+            &opts,
+            (32, u32::MAX, 1),
+        )
     };
     assert_eq!(two(true, n - 2), Ok(true));
     assert_eq!(two(true, n - 1), Ok(false));
@@ -5324,7 +5328,15 @@ fn split_decode_attention_reads_a_block_of_rows_like_one_row_at_a_time() {
         // A prompt from position 0, whose first rows see one chunk of keys.
         (1, 150, (32, 2), 128, 0, 0),
         (1, 150, (32, 2), 128, 0, 130),
+        // Heads of 64, so that eight of them for four rows fit 32 KB, over a
+        // window that fills inside a workgroup's rows and one that is full, and
+        // one that is narrower than the rows of a workgroup.
+        (1, 18, (16, 2), 64, 120, 130),
+        (1, 16, (16, 2), 64, 300, 257),
+        (1, 11, (16, 2), 64, 40, 3),
+        (2, 8, (9, 3), 64, 200, 128),
     ];
+    let mut shared = 0;
     for (i, (b, rows, (h, hkv), d, pos, window)) in cases.into_iter().enumerate() {
         let seed = 13_000 + 10 * i as u64;
         let sk = pos + rows + 7;
@@ -5371,29 +5383,53 @@ fn split_decode_attention_reads_a_block_of_rows_like_one_row_at_a_time() {
                 (upload(&k, &shape), upload(&v, &shape), reference(&k, &v))
             };
             // The router's choice, and chunks of 32 and 128 keys with all rows
-            // in one pass or 7 of them, which splits a batch of 5 or 31 rows.
-            let forced = [(32, 7), (128, 7), (128, u32::MAX)];
+            // in one pass or 7 of them, which splits a batch of 5 or 31 rows,
+            // and with 1 to 8 rows a workgroup.
+            let all = u32::MAX;
+            let forced = [
+                (32, 7, 1),
+                (128, 7, 1),
+                (128, all, 1),
+                (128, all, 2),
+                (32, 7, 4),
+                (128, all, 4),
+                (128, all, 8),
+            ];
             for forced in std::iter::once(None).chain(forced.map(Some)) {
                 let out = zeros(&[b, rows, h, d]);
                 match forced {
-                    Some(forced) => assert_eq!(
-                        g.engine.flash_attention_decode_split(
-                            &g.ctx,
-                            [&tq, &tk, &tv, &out],
-                            &opts,
-                            forced
-                        ),
-                        Ok(true)
-                    ),
+                    Some((chunk, pass, share)) => {
+                        let ran = g
+                            .engine
+                            .flash_attention_decode_split(
+                                &g.ctx,
+                                [&tq, &tk, &tv, &out],
+                                &opts,
+                                (chunk, pass, share),
+                            )
+                            .unwrap();
+                        // Rows of two batches, more than 32 vectors, or more memory
+                        // than the device has.
+                        assert!(ran || share > 1, "case {i}: {forced:?} is refused");
+                        shared += usize::from(ran && share > 1);
+                        if !ran {
+                            continue;
+                        }
+                    }
                     None => g
                         .engine
                         .flash_attention_v2_with(&g.ctx, &tq, &tk, &tv, &out, &opts, None),
                 }
-                let name = format!("case {i}, f16 cache {half}, chunk and pass {forced:?}");
+                let name = format!("case {i}, f16 cache {half}, chunk, pass, share {forced:?}");
                 assert_close(&name, &read(&out), &want, SPLIT_ATOL, SPLIT_RTOL);
             }
         }
     }
+    let _ = writeln!(
+        std::io::stderr(),
+        "{shared} runs gave a workgroup several rows"
+    );
+    assert!(shared >= 30, "only {shared}");
 }
 
 // ---------------------------------------------------------------------------
@@ -5452,7 +5488,7 @@ fn run_decode_f16(c: Decode, chunk: Option<u32>, seed: u64) -> (Vec<f32>, Vec<f3
                     &g.ctx,
                     [&tq, &tk, &tv, &out],
                     &opts,
-                    (chunk, u32::MAX)
+                    (chunk, u32::MAX, 1)
                 )
                 .unwrap(),
             "the split kernels refused {c:?} over an f16 cache at chunk {chunk}"
@@ -5624,7 +5660,7 @@ fn split_decode_attention_refuses_an_f16_cache_it_cannot_read() {
                 &g.ctx,
                 [&tq, &tk, &tv, &out],
                 &opts,
-                (chunk, u32::MAX)
+                (chunk, u32::MAX, 1)
             ),
             Ok(false),
             "{c:?} chunk {chunk} should be refused"
@@ -5663,8 +5699,12 @@ fn split_decode_attention_refuses_an_f16_cache_it_cannot_read() {
         ..AttentionOptions::default()
     };
     assert_eq!(
-        g.engine
-            .flash_attention_decode_split(&g.ctx, [&tq, &tk, &tv, &out], &opts, (32, u32::MAX)),
+        g.engine.flash_attention_decode_split(
+            &g.ctx,
+            [&tq, &tk, &tv, &out],
+            &opts,
+            (32, u32::MAX, 1)
+        ),
         Ok(false)
     );
 }
