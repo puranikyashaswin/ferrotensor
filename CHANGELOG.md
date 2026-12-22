@@ -7,13 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.7.6] - 2026-12-23
+
 ### Added
+- `ferrotensor generate` and `chat` take `--fast` for a `qwen4_moe` pack: a reply that does not wait for the experts that are not in memory. A layer runs the experts it wants that are in memory, adds the missing ones with at least 12% of its routing weight (`--fast-floor`) one layer late and leaves the others out; a pass of the model takes up to 4 tokens, with guesses copied from the conversation or made by the draft head of the model, and the model checks each guess. The prompt runs with all its experts. On an Apple M2 Air (8 GB, Metal, other programs open) three questions ran at 11.7 to 25.6 tok/s, against 3.1 to 6.6 tok/s for the exact model with as many experts in memory (two runs each), with a peak footprint of 4.9 GB. The replies are not those of the exact model; `docs/qwen4.md` has the measured difference, and starts from a packed model of 32.3 GB that is ready to download.
+- A release has a program for Windows (x86-64), as a `.zip`, besides those for macOS (arm64) and Linux (x86-64). The C runtime is linked in, so it needs no Visual C++ redistributable. It has not run on a Windows machine with a GPU yet.
 - `ferrotensor-backend`: add `DeviceProfile` and `CoopGeometry` (exposed via `WgpuContext::profile()`) to capture adapter backend, device class, unified-memory status, fixed subgroup size, cooperative-matrix geometry, workgroup limits, and dispatch-policy defaults once at device creation, wiring `ComputeEngine`, `DecodeMatvec`, and `Coop` to read the shared profile.
 - `ferrotensor-graph`: generalized gated MLP forward and backward passes to support all `Act` variants (`Silu`, `GeluTanh`, `GeluErf`, `Relu` for SwiGLU, GeGLU, and ReGLU), added fused `qkv_proj` and `gate_up_proj` checkpoint loading (splitting row-major PyTorch weights and optional biases into separate projections with f32, f16, q4, q8, and LoRA support), and enabled `phi3` sliding-window attention in `family_spec`.
-- `ferrotensor generate` and `chat` take `--fast` for a `qwen4_moe` pack: a reply that does not wait for the experts that are not in memory. A layer runs the experts it wants that are in memory, adds the missing ones with at least 12% of its routing weight (`--fast-floor`) one layer late and leaves the others out; a pass of the model takes up to 4 tokens, with guesses copied from the conversation or made by the draft head of the model, and the model checks each guess. The prompt runs with all its experts. On an Apple M2 Air (8 GB, Metal, other programs open) three questions ran at 11.7 to 25.6 tok/s, against 3.1 to 6.6 tok/s for the exact model with as many experts in memory (two runs each), with a peak footprint of 4.9 GB. The replies are not those of the exact model; `docs/qwen4.md` has the measured difference, and starts from a packed model of 32.3 GB that is ready to download.
 - `ferrotensor-backend`: `WgpuContext::pin_buffers` and `hold_pins` keep the weights of a model in memory while it runs on macOS 15 and newer (`FERROTENSOR_PIN=0` turns it off), and `WgpuContext::hold_gpu_clock` starts from code what `FERROTENSOR_GPU_CLOCK_HOLD=1` starts from the environment. The Metal crates `objc2` and `objc2-metal`, which wgpu already used, are now direct dependencies on Apple systems.
 
 ### Changed
+- `ferrotensor-graph`: `Qwen4Options` has two more public fields, `head_chunk_bytes` and `resident`. Code that names every field of the struct needs `..Qwen4Options::default()` at its end.
 - On Apple GPUs a `qwen4_moe` model runs a token through fewer kernels: the routed and the shared experts of a layer together, the recurrence of a Gated DeltaNet layer from its projections to its output, and a hyper-connection together with the combine of the one before it. The sums are taken in another order, so the logits of the exact model move in their last bits, and a reply can go on in other words where two experts are almost tied.
 - The command line leaves out the warnings of the `tokenizers` library, which listed every special token of a Qwen4 tokenizer at the start of a chat. `RUST_LOG=warn` shows them.
 - On Apple GPUs one row times a 4-bit weight, in `qwen4_moe` models and with `--q4-weights`, runs through a kernel whose loops are written out. On an Apple M2 it took 0.82 to 0.99 of the time of the one before over eight shapes, from 256x8192 to 2048x65536.
@@ -456,7 +460,8 @@ First public version.
 - Renamed the project from Rusty to Ferrotensor; crates are now `ferrotensor-*` and the CLI binary is `ferrotensor`.
 - Licensed under MIT OR Apache-2.0 (previously MIT only).
 
-[Unreleased]: https://github.com/puranikyashaswin/ferrotensor/compare/v0.7.5...HEAD
+[Unreleased]: https://github.com/puranikyashaswin/ferrotensor/compare/v0.7.6...HEAD
+[0.7.6]: https://github.com/puranikyashaswin/ferrotensor/compare/v0.7.5...v0.7.6
 [0.7.5]: https://github.com/puranikyashaswin/ferrotensor/compare/v0.7.4...v0.7.5
 [0.7.4]: https://github.com/puranikyashaswin/ferrotensor/compare/v0.7.3...v0.7.4
 [0.7.3]: https://github.com/puranikyashaswin/ferrotensor/compare/v0.7.2...v0.7.3

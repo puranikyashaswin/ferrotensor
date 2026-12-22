@@ -1,6 +1,6 @@
 [package]
 name = "ferrotensor-hub"
-version = "0.7.5"
+version = "0.7.6"
 edition = "2021"
 description = "HuggingFace Hub integration for the Ferrotensor ML framework"
 authors.workspace = true

@@ -15,35 +15,38 @@ model: see [Fast mode](#fast-mode).
 
 ## In short
 
-From nothing to a chat on Linux or a Mac. It needs git, Python,
-[Rust](https://rustup.rs), a C toolchain and, on Linux, a Vulkan driver: see
-[Linux](#linux) and [macOS](#macos) for the packages. Windows has its
-[own steps](#windows).
+From nothing to a chat on a Mac with Apple silicon. It needs Python for the
+download of the model.
 
 ```bash
-git clone -b develop https://github.com/puranikyashaswin/ferrotensor
-cd ferrotensor
-cargo build --release -p ferrotensor-cli
+mkdir qwen4-chat && cd qwen4-chat
+V=0.7.6; T=ferrotensor-cli-v$V-aarch64-apple-darwin
+curl -LO https://github.com/puranikyashaswin/ferrotensor/releases/download/v$V/$T.tar.gz
+tar xzf $T.tar.gz && cp $T/ferrotensor .
 python3 -m venv hf
 ./hf/bin/pip install -U huggingface_hub
 ./hf/bin/hf download puranikyashaswinsharma/qwen4-35b-a3b-ferrotensor-q4 --local-dir qwen4
-./target/release/ferrotensor chat --model qwen4/qwen4-35b-a3b-q4.ft.gguf --fast
+./ferrotensor chat --model qwen4/qwen4-35b-a3b-q4.ft.gguf --fast
 ```
 
-The download is 32.3 GB: the model, already packed at 4 bits. You can also
-[pack it yourself](#get-the-weights) from the original checkpoint. The released
-binaries do not have `--fast` yet, so build from `develop` as above. On a GPU
-with 6 GB or less of its own memory, add `--expert-slots 8` to the last command
-(not measured with `--fast`).
+On Linux (x86-64, glibc 2.28 or newer) the second line is
+`V=0.7.6; T=ferrotensor-cli-v$V-x86_64-unknown-linux-gnu`, and the GPU needs its
+Vulkan driver: see [Linux](#linux). Windows has its [own steps](#windows).
+
+The model is a download of 32.3 GB, already packed at 4 bits. You can also
+[pack it yourself](#get-the-weights) from the original checkpoint. `--fast`
+came with release 0.7.6. On a GPU with 6 GB or less of its own memory, add
+`--expert-slots 8` to the last command (not measured with `--fast`).
 
 The sections below have each step, the exact model without `--fast`, and what
-was measured.
+was measured. They call the program `./ferrotensor`. If you
+[build it yourself](#build-it-yourself), it is `./target/release/ferrotensor`.
 
 ## Requirements
 
 - A GPU that wgpu reaches through Vulkan, Metal or DX12, with f16 support.
   `ferrotensor info --check` must select that GPU and pass its checks (see
-  [Build and check](#build-and-check)). A CPU adapter such as llvmpipe or
+  [Check the GPU](#check-the-gpu)). A CPU adapter such as llvmpipe or
   `Microsoft Basic Render Driver` does not count.
 - RAM: the runs below used 8 GB (Apple M2, shared with the GPU) and 16 GB
   (a machine with a 24 GB GPU).
@@ -53,11 +56,23 @@ was measured.
 - A fast internal SSD. On every token the runtime reads the experts that are
   not in the pool. In the first Linux run below, about 1.0 s of the 1.16 s
   of a token was waiting for these reads.
-- Rust 1.88 or newer, and a C toolchain for your system.
+- To build the program yourself: Git, Rust 1.88 or newer and a C toolchain for
+  your system. The released programs need none of these.
 
-## Build and check
+## Check the GPU
 
-If you ran the commands above, only the last line is new.
+```bash
+./ferrotensor info --check --json
+```
+
+In the output, the GPU you want to use must have `"selected": true`
+and every entry of `checks` must have `"passed": true`. If the wrong adapter
+is selected, restrict the backend with `WGPU_BACKEND` (`vulkan`, `metal`,
+`dx12` or `gl`) and run the check again.
+
+## Build it yourself
+
+For the newest changes, or for a system that has no released program:
 
 ```bash
 git clone -b develop https://github.com/puranikyashaswin/ferrotensor
@@ -68,11 +83,6 @@ cargo build --release -p ferrotensor-cli
 
 The binary is `target/release/ferrotensor` (`ferrotensor.exe` on Windows).
 `develop` is the branch with the newest changes; `main` has the last release.
-
-In the output of `info`, the GPU you want to use must have `"selected": true`
-and every entry of `checks` must have `"passed": true`. If the wrong adapter
-is selected, restrict the backend with `WGPU_BACKEND` (`vulkan`, `metal`,
-`dx12` or `gl`) and run the check again.
 
 ## Get the weights
 
@@ -98,7 +108,7 @@ the download took about 10 minutes and the pack about 5.
 ```bash
 mkdir -p qwen4
 ./hf/bin/hf download Qwen/Qwen4-35B-A3B --revision 849378c8db0d --local-dir ./Qwen4-35B-A3B
-./target/release/ferrotensor pack --model ./Qwen4-35B-A3B --out qwen4/qwen4-35b-a3b-q4.ft.gguf --json
+./ferrotensor pack --model ./Qwen4-35B-A3B --out qwen4/qwen4-35b-a3b-q4.ft.gguf --json
 ```
 
 `pack` reads the checkpoint by memory map and writes the 4-bit file in
@@ -118,7 +128,7 @@ an effect of it on speed.
 Close programs that use the GPU or a lot of memory, then run:
 
 ```bash
-./target/release/ferrotensor generate --raw \
+./ferrotensor generate --raw \
   --model qwen4/qwen4-35b-a3b-q4.ft.gguf \
   --prompt "The capital of France is" --max-new-tokens 32 --temperature 0 \
   --hyper-q4 --no-q8-sidecar --expert-slots 8 \
@@ -145,7 +155,7 @@ What the flags do:
 ## Chat
 
 ```bash
-./target/release/ferrotensor chat \
+./ferrotensor chat \
   --model qwen4/qwen4-35b-a3b-q4.ft.gguf \
   --hyper-q4 --no-q8-sidecar --expert-slots 8 \
   --read-ahead predict --read-threads 2 \
@@ -162,7 +172,7 @@ With a small pool, most of the time of a token goes into waiting for experts
 from the disk. `--fast` writes the reply without that wait:
 
 ```bash
-./target/release/ferrotensor chat --model qwen4/qwen4-35b-a3b-q4.ft.gguf --fast
+./ferrotensor chat --model qwen4/qwen4-35b-a3b-q4.ft.gguf --fast
 ```
 
 This is the whole command. `--fast` sets the pool, the reads and the chunks of
@@ -266,8 +276,9 @@ one value at a time.
   Vulkan loader and `vulkaninfo`. On Arch based systems the packages are
   `vulkan-icd-loader`, `vulkan-tools` and `nvidia-utils`. On Ubuntu they are
   `libvulkan1` and `vulkan-tools`. `vulkaninfo --summary` must list the GPU.
-- Build tools: `base-devel` on Arch based systems, `build-essential
-  pkg-config git curl` on Ubuntu, then Rust from `rustup`.
+- For the download of the model, Ubuntu needs `python3-venv` and `curl`.
+- To build the program yourself: `base-devel` on Arch based systems,
+  `build-essential pkg-config git curl` on Ubuntu, then Rust from `rustup`.
 - AMD: the Mesa RADV driver provides Vulkan. On one Arch based system the
   program found no Vulkan driver until `VK_DRIVER_FILES` named the ICD file
   of the card (`/usr/share/vulkan/icd.d/radeon_icd.json`; the file name
@@ -283,49 +294,56 @@ one value at a time.
 Run everything natively in PowerShell. Do not use WSL2 (see the table).
 
 ```powershell
-winget install --id Git.Git -e
-winget install --id Rustlang.Rustup -e
-winget install --id Python.Python.3.12 -e
-winget install --id Microsoft.VisualStudio.2022.BuildTools -e --override "--quiet --wait --add Microsoft.VisualStudio.Workload.VCTools --includeRecommended"
+mkdir qwen4-chat; cd qwen4-chat
+$V = "0.7.6"; $T = "ferrotensor-cli-v$V-x86_64-pc-windows-msvc"
+curl.exe -LO "https://github.com/puranikyashaswin/ferrotensor/releases/download/v$V/$T.zip"
+Expand-Archive "$T.zip" .
+Copy-Item "$T\ferrotensor.exe" .
+$env:WGPU_BACKEND = "vulkan"
+.\ferrotensor.exe info --check --json
+$env:WGPU_BACKEND = "dx12"
+.\ferrotensor.exe info --check --json
 ```
 
-Open a new PowerShell window, then:
+Use the backend that passes, Vulkan first; the NVIDIA Windows driver includes
+Vulkan. The download of the model needs Python (`winget install --id
+Python.Python.3.12 -e`, then a new window in the same folder):
+
+```powershell
+$env:WGPU_BACKEND = "vulkan"  # or "dx12"
+python -m pip install -U huggingface_hub
+hf download puranikyashaswinsharma/qwen4-35b-a3b-ferrotensor-q4 --local-dir qwen4
+.\ferrotensor.exe chat --model qwen4\qwen4-35b-a3b-q4.ft.gguf --fast
+```
+
+Without `--fast`, always pass a number to `--expert-slots` on Windows. Qwen4 has
+not been run on Windows yet.
+
+To build the program yourself, install the tools, open a new window, and build:
+
+```powershell
+winget install --id Git.Git -e
+winget install --id Rustlang.Rustup -e
+winget install --id Microsoft.VisualStudio.2022.BuildTools -e --override "--quiet --wait --add Microsoft.VisualStudio.Workload.VCTools --includeRecommended"
+```
 
 ```powershell
 git clone -b develop https://github.com/puranikyashaswin/ferrotensor
 cd ferrotensor
 rustup default stable-x86_64-pc-windows-msvc
 cargo build --release -p ferrotensor-cli
-$env:WGPU_BACKEND = "vulkan"
-.\target\release\ferrotensor.exe info --check --json
-$env:WGPU_BACKEND = "dx12"
-.\target\release\ferrotensor.exe info --check --json
 ```
-
-Use the backend that passes, Vulkan first; the NVIDIA Windows driver includes
-Vulkan. In the same window:
-
-```powershell
-$env:WGPU_BACKEND = "vulkan"  # or "dx12"
-python -m pip install -U huggingface_hub
-hf download puranikyashaswinsharma/qwen4-35b-a3b-ferrotensor-q4 --local-dir qwen4
-.\target\release\ferrotensor.exe chat --model qwen4\qwen4-35b-a3b-q4.ft.gguf --fast
-```
-
-Without `--fast`, always pass a number to `--expert-slots` on Windows. Qwen4 has
-not been run on Windows yet.
 
 ## macOS
 
-Metal is the backend. Install the Xcode command line tools and Rust, then
-build and run as above. The Apple M2 with 8 GB is the smallest machine
-measured. Its GPU shares the system memory, so `--expert-slots auto` sizes the
-pool from the memory the machine has free and shrinks it when macOS reports
-memory pressure. `FERROTENSOR_GPU_CLOCK_HOLD=1` (off by default) keeps the GPU
-awake between submissions; the Mac rows below say where it was on. `--fast`
-turns it on, and on macOS 15 and newer it also keeps the weights in memory while
-a reply is written. `FERROTENSOR_GPU_CLOCK_HOLD=0` and `FERROTENSOR_PIN=0` turn
-these two off.
+Metal is the backend. To build the program yourself, install the Xcode command
+line tools and Rust. The Apple M2 with 8 GB is the smallest machine measured. Its
+GPU shares the system memory, so `--expert-slots auto` sizes the pool from the
+memory the machine has free and shrinks it when macOS reports memory pressure.
+`FERROTENSOR_GPU_CLOCK_HOLD=1` (off by default) keeps the GPU awake between
+submissions; the Mac rows below say where it was on. `--fast` turns it on, and on
+macOS 15 and newer it also keeps the weights in memory while a reply is written.
+`FERROTENSOR_GPU_CLOCK_HOLD=0` and `FERROTENSOR_PIN=0` turn these two off.
 
 ## Troubleshooting
 
@@ -337,6 +355,7 @@ these two off.
 | Exit code 2 that names `--vram-mib` | The program guessed the GPU memory too low. Give the size with `--vram-mib MIB`. |
 | Exit code 101, "device lost" or out of memory | Lower `--expert-slots`, down to 8, and then `--context`, and close other programs that use the GPU. |
 | A shader or pipeline error on Vulkan (Windows) | Set `WGPU_BACKEND=dx12` and run the check and the test again. If both fail, report it with the output of `info --check --json`. |
+| macOS or Windows refuses to start the program | The browser marked the download. Take the file with `curl` as above, or remove the mark: `xattr -d com.apple.quarantine ferrotensor` on a Mac, `Unblock-File .\ferrotensor.exe` on Windows. |
 | Build error about `link.exe` or MSVC (Windows) | The C++ build tools are missing. Run the Build Tools line again, open a new window and build again. |
 | Other build errors | Run `rustup update stable` and build again. |
 | Slow replies | The first reply is the slowest. If every reply is slow, check that no other program uses the GPU (`nvidia-smi`) and that the pack is on the internal SSD. |
