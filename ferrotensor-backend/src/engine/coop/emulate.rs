@@ -239,6 +239,10 @@ mod tests {
             / peak
     }
 
+    fn values_of_a_weight(n: usize, seed: u64) -> Vec<f32> {
+        values(n, seed).iter().map(|v| v * 0.1 + 0.02).collect()
+    }
+
     /// A 4-bit weight `[k, n]` in groups of `size`: the tensor and its decoded
     /// values.
     fn weight(
@@ -248,7 +252,7 @@ mod tests {
         seed: u64,
     ) -> (UnifiedTensor, Vec<f32>) {
         let group = Q4Group::new(size).expect("a group size");
-        let w: Vec<f32> = values(k * n, seed).iter().map(|v| v * 0.1 + 0.02).collect();
+        let w = values_of_a_weight(k * n, seed);
         let words = q4::quantize(&w, k, n, group).expect("finite weights");
         let decoded = q4::dequantize(&words, k, n, group);
         let tensor =
@@ -398,12 +402,17 @@ mod tests {
             // Rows off a 16-row tile, columns on and off every tile, and a K that
             // leaves the last of three slices short.
             let step = size.max((tile.bk * tile.codes) as usize);
-            let (m, k, n) = (19, 5 * step, 70);
+            let (m, k, n) = (19, 5 * step, 192);
             let (a, rounded) = values_for_8_bits((m, k), size, 21);
             let a_t = UnifiedTensor::new(&ctx, &a, &[m, k]);
             let (w_t, w) = weight(&ctx, (k, n), size, 22);
-            // Matrices of f16, then of bytes.
-            let of_bytes = w_t.clone().with_inputs_in_8_bits();
+            // Matrices of f16, then of bytes against the same weight in blocks.
+            let group = Q4Group::new(size).expect("a group size");
+            let words = q4::quantize(&values_of_a_weight(k * n, 22), k, n, group);
+            let words = words.expect("finite weights");
+            let of_bytes = UnifiedTensor::from_q4_words_in_blocks(&ctx, &words, [k, n], group)
+                .expect("packed weights")
+                .with_inputs_in_8_bits();
             let both = [
                 (&w_t, reference_of_codes(&a, &w, (m, k, n))),
                 (&of_bytes, exact(&rounded, &w, (m, k, n))),
@@ -621,7 +630,12 @@ mod tests {
     fn a_kernel_loses_its_cooperative_matrices_and_nothing_else() {
         use super::super::{coop_key, source, LoaderKind, WeightKind};
         let tile = CoopTile::FEW_ROWS[0];
-        let q4 = (WeightKind::Q4 { words: 1 }, 256, super::super::Rows::Half);
+        let q4 = (
+            WeightKind::Q4 { words: 1 },
+            256,
+            super::super::Rows::Half,
+            false,
+        );
         let key = coop_key(tile, q4, (true, LoaderKind::Plain), (6656, 8704));
         let (src, out) = (source(key), emulated(&source(key)));
         let count = |text: &str, what: &str| text.matches(what).count();

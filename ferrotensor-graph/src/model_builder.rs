@@ -1162,9 +1162,25 @@ impl<'a> Lfm2ModelBuilder<'a> {
         let words =
             ferrotensor_backend::q4::pack_fractional_bytes(&codes, &scales, &offsets, k, n, group)
                 .map_err(|e| BuildError(format!("{prefix}: {e}")))?;
-        let weight = UnifiedTensor::from_q4_words(&self.ctx, &words, [k, n], group)
+        let weight = self
+            .q4_weight(&words, [k, n], group)
             .map_err(|e| BuildError(format!("{prefix}: {e}")))?;
         Ok(Linear::new(self.wrap(self.with_activations(weight))))
+    }
+
+    /// The packed 4-bit weight `words`, in blocks where the device reads those faster.
+    fn q4_weight(
+        &self,
+        words: &[u32],
+        [k, n]: [usize; 2],
+        group: Q4Group,
+    ) -> std::result::Result<UnifiedTensor, ferrotensor_backend::q4::Q4Error> {
+        let fits = ferrotensor_backend::q4::fits_blocks(k, n, group);
+        if fits && self.engine.q4_in_blocks_ready() {
+            UnifiedTensor::from_q4_words_in_blocks(&self.ctx, words, [k, n], group)
+        } else {
+            UnifiedTensor::from_q4_words(&self.ctx, words, [k, n], group)
+        }
     }
 
     /// A 4-bit weight of a layer, with its inputs in 8 bits when
@@ -1204,7 +1220,8 @@ impl<'a> Lfm2ModelBuilder<'a> {
             &codes, &scales, &offsets, inputs, outputs, group,
         )
         .map_err(|e| failed(e.to_string()))?;
-        let weight = UnifiedTensor::from_q4_words(&self.ctx, &words, [inputs, outputs], group)
+        let weight = self
+            .q4_weight(&words, [inputs, outputs], group)
             .map_err(|e| failed(e.to_string()))?;
         Ok(Some(Linear::new(self.wrap(self.with_activations(weight)))))
     }
@@ -1236,7 +1253,8 @@ impl<'a> Lfm2ModelBuilder<'a> {
                     group,
                 )
                 .map_err(|e| failed(e.to_string()))?;
-                let weight = UnifiedTensor::from_q4_words(&self.ctx, &words, [k, count], group)
+                let weight = self
+                    .q4_weight(&words, [k, count], group)
                     .map_err(|e| failed(e.to_string()))?;
                 Ok(Linear::new(self.wrap(weight)))
             })

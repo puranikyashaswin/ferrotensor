@@ -679,8 +679,8 @@ const Q4_CODES_FILL: (u32, u32) = (5, 3);
 
 /// The configuration a product runs with against a 4-bit weight whose codes run
 /// along K (`a @ b`), on a discrete GPU: a tile that multiplies the codes, 16 or 32 rows
-/// high for so many rows and 64 for more, with K split until enough workgroups load
-/// at once.
+/// high for so many rows, 64 for up to 96 and 128 for more, with K split until enough
+/// workgroups load at once.
 ///
 /// Where the weight or the device does not take these, a tile that decodes the weight:
 /// one of [`CoopTile::FEW_ROWS`] up to 32 rows, one of 64 rows up to 64, and a large
@@ -722,8 +722,16 @@ fn narrow(k: u32, n: u32) -> bool {
 
 /// The configuration of [`plan_q4`] that multiplies the codes of the weight, on a device
 /// for which the router aims at `target` workgroups; `None` where `fits` refuses its tiles.
-/// Over 32 rows the second has half the columns and so half the sums, for matrices of
-/// bytes on a device with 32 KB of workgroup memory.
+/// Over 32 rows the second has half the sums, for matrices of bytes on a device with
+/// 32 KB of workgroup memory.
+// The two tiles over 32 rows take 43 to 47 KB of workgroup memory, so that two of them
+// fit the 128 KB a core of an NVIDIA GPU has for that and for its first cache, and leave
+// it 34 KB or more. The 64x128 tile with steps of 32 fits three times (41 KB) or four
+// (31 KB, in f16) and leaves the cache next to nothing: on an RTX PRO 4500 Blackwell (22
+// December 2026) every product of it took 5 to 14 times as long for several steps of a
+// server at a time. For 256 rows of int8 the products of a layer of Muse Glimmer 1.5 take
+// 2,345 us on the 128x64 tile and 2,566 on that one, for 64 rows 859 on the 64x128 tile
+// with steps of 64 and 886.
 pub(super) fn plan_codes(
     dims: (u32, u32, u32),
     target: u32,
@@ -734,8 +742,12 @@ pub(super) fn plan_codes(
         ..=16 => &[CoopTile::T16X64_W16X16_K64_C4],
         17..=32 => &[CoopTile::T32X64_W32X16_K64_C4],
         _ if narrow(k, n) => &[],
+        33..=96 => &[
+            CoopTile::T64X128_W32X64_K64_C4,
+            CoopTile::T64X64_W32X32_K64_C4,
+        ],
         _ => &[
-            CoopTile::T64X128_W32X64_K32_C8,
+            CoopTile::T128X64_W32X64_K64_C4,
             CoopTile::T64X64_W32X32_K64_C4,
         ],
     };
@@ -841,7 +853,12 @@ mod tests {
             assert!((150..2 * 160).contains(&groups), "{k} x {n}: {groups}");
             for m in [33, 64, 65, 256, 2471] {
                 let (tile, groups) = got(m, k, n);
-                assert_eq!(tile, CoopTile::T64X128_W32X64_K32_C8, "{m} x {k} x {n}");
+                let want = if m <= 96 {
+                    CoopTile::T64X128_W32X64_K64_C4
+                } else {
+                    CoopTile::T128X64_W32X64_K64_C4
+                };
+                assert_eq!(tile, want, "{m} x {k} x {n}");
                 assert!(groups >= 267, "{m} x {k} x {n}: {groups}");
                 let (tile, groups) = decoded(m, k, n);
                 let want = if m <= 64 {

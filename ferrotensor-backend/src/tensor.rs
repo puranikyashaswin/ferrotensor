@@ -123,6 +123,8 @@ pub struct UnifiedTensor {
     q4_group: Option<Q4Group>,
     /// See [`with_inputs_in_8_bits`](Self::with_inputs_in_8_bits).
     inputs_in_8_bits: bool,
+    /// See [`from_q4_words_in_blocks`](Self::from_q4_words_in_blocks).
+    q4_in_blocks: bool,
 }
 
 #[derive(Debug)]
@@ -251,6 +253,7 @@ impl UnifiedTensor {
             dtype: DType::FP32,
             q4_group: None,
             inputs_in_8_bits: false,
+            q4_in_blocks: false,
         }
     }
 
@@ -280,6 +283,7 @@ impl UnifiedTensor {
             dtype,
             q4_group: None,
             inputs_in_8_bits: false,
+            q4_in_blocks: false,
         }
     }
 
@@ -313,6 +317,7 @@ impl UnifiedTensor {
             dtype,
             q4_group: None,
             inputs_in_8_bits: false,
+            q4_in_blocks: false,
         }
     }
 
@@ -379,6 +384,7 @@ impl UnifiedTensor {
             dtype,
             q4_group: None,
             inputs_in_8_bits: false,
+            q4_in_blocks: false,
         }
     }
 
@@ -532,6 +538,46 @@ impl UnifiedTensor {
             q4_group: Some(group),
             ..tensor
         })
+    }
+
+    /// As [`from_q4_words`](Self::from_q4_words), with the codes stored in blocks of 64
+    /// columns by 64 codes ([`crate::q4::to_blocks`]), which the kernels that multiply
+    /// codes on cooperative matrices read faster. Such a weight takes part in products
+    /// `a @ b` alone.
+    ///
+    /// # Errors
+    ///
+    /// As [`from_q4_words`](Self::from_q4_words).
+    ///
+    /// # Panics
+    ///
+    /// When the weight does not fit blocks ([`crate::q4::fits_blocks`]).
+    pub fn from_q4_words_in_blocks(
+        context: &WgpuContext,
+        words: &[u32],
+        shape: [usize; 2],
+        group: Q4Group,
+    ) -> Result<Self, Q4Error> {
+        let want = crate::q4::packed_words(shape[0], shape[1], group);
+        if words.len() != want {
+            return Err(Q4Error::WrongWords {
+                got: words.len(),
+                want,
+            });
+        }
+        let words = crate::q4::to_blocks(words, shape[0], shape[1], group);
+        let tensor = Self::from_q4_words(context, &words, shape, group)?;
+        Ok(Self {
+            q4_in_blocks: true,
+            ..tensor
+        })
+    }
+
+    /// Whether the codes of this 4-bit weight are stored in blocks (see
+    /// [`from_q4_words_in_blocks`](Self::from_q4_words_in_blocks)).
+    #[must_use]
+    pub fn q4_in_blocks(&self) -> bool {
+        self.q4_in_blocks
     }
 
     /// Weights per scale of a [`DType::Q4`] tensor; `None` for other types.
@@ -705,6 +751,7 @@ impl UnifiedTensor {
             dtype: self.dtype,
             q4_group: self.q4_group,
             inputs_in_8_bits: self.inputs_in_8_bits,
+            q4_in_blocks: self.q4_in_blocks,
         }
     }
 
@@ -999,6 +1046,7 @@ impl UnifiedTensor {
             dtype,
             q4_group: None,
             inputs_in_8_bits: false,
+            q4_in_blocks: false,
         }
     }
 }
