@@ -683,15 +683,18 @@ const Q4_CODES_FILL: (u32, u32) = (5, 3);
 ///
 /// Up to 32 rows run on a 16 or 32-row tile that multiplies the codes, or on one
 /// of [`CoopTile::FEW_ROWS`] where the weight or the device does not take that,
-/// with K split until enough workgroups load at once. More than 256 rows run on
-/// the first of two large tiles that fits. The rows between are those of [`plan`].
+/// with K split until enough workgroups load at once. Up to 256 rows run on a tile
+/// that holds them, or half of them, and more on the first of two large tiles that
+/// fits; where the device has no room for these, on those of [`plan`].
 // Timed on an RTX PRO 4500 Blackwell (22 December 2026) on the products of Muse
 // Glimmer 1.5, groups of 256. All products of a pass of 16 rows take 36.4 ms by
 // this rule, 35.1 with the fastest configuration of each, and 53.5 with the fastest
 // that decodes the weights. The 32-row tiles were timed on those 16 rows and not
 // on 17 to 32. At 2471 rows the first large tile was the fastest on every product,
 // at 75 to 86 TFLOP/s, and the second, which needs less workgroup memory, reached
-// 68 to 82.
+// 68 to 82. At 64 rows the 64-row tile here was the fastest that decodes, at 35 to
+// 41 TFLOP/s where the tiles of `plan` reached 21 to 25, and at 128 rows the first
+// large tile, at 46 to 54 where they reached 24 to 27.
 pub(super) fn plan_q4(
     dims: (u32, u32, u32),
     target: (u32, bool),
@@ -721,8 +724,18 @@ pub(super) fn plan_q4(
         }
     }
     let planned = plan(dims, true, target, &fits)?;
-    if m <= 256 || k < 128 || n < 256 {
+    if k < 128 || n < 256 {
         return Some(planned);
+    }
+    if (33..=256).contains(&m) {
+        let tile = if m <= 64 {
+            CoopTile::T64X128_W32X64_K32_DB
+        } else {
+            CoopTile::T128X128_W64X64_K32_PF
+        };
+        let split = split_to_fill(tile, dims, target.0);
+        let taken = usable(tile, split).then_some(CoopConfig { tile, split });
+        return Some(taken.unwrap_or(planned));
     }
     let large = [
         CoopTile::T128X128_W64X64_K32_PF,
@@ -803,7 +816,6 @@ mod tests {
 
     #[test]
     fn few_rows_against_a_4_bit_weight_split_k_until_enough_workgroups_load() {
-        let all = |_: CoopTile| true;
         let with = |dims: (u32, u32, u32), fits: fn(CoopTile) -> bool| {
             let c = plan_q4(dims, (160, true), fits).expect("a configuration");
             let (gx, gy) = c.tile.groups(dims.0, dims.2);
@@ -827,9 +839,17 @@ mod tests {
             let (tile, groups) = decoded(17, k, n);
             assert_eq!(tile, CoopTile::T32X256_W32X64_K32_PF1, "{k} x {n}");
             assert!((150..2 * 160).contains(&groups), "{k} x {n}: {groups}");
-            // Between 33 and 256 rows the plan is that of an f16 weight.
-            let f16 = plan((100, k, n), true, (160, true), all);
-            assert_eq!(plan_q4((100, k, n), (160, true), all), f16);
+            // Up to 256 rows a tile that holds the rows, or half of them.
+            for (m, want) in [
+                (33, CoopTile::T64X128_W32X64_K32_DB),
+                (64, CoopTile::T64X128_W32X64_K32_DB),
+                (65, CoopTile::T128X128_W64X64_K32_PF),
+                (256, CoopTile::T128X128_W64X64_K32_PF),
+            ] {
+                let (tile, groups) = got(m, k, n);
+                assert_eq!(tile, want, "{m} x {k} x {n}");
+                assert!((160..=2 * 312).contains(&groups), "{k} x {n}: {groups}");
+            }
             assert_eq!(got(2471, k, n).0, CoopTile::T128X128_W64X64_K32_PF);
         }
         // A device without room for the tile gets the next one, or one that fits.
@@ -839,8 +859,10 @@ mod tests {
         });
         assert_eq!(c.expect("a tile").tile, CoopTile::T128X256_W64X64_K32_PF1);
         let small = |t: CoopTile| t.workgroup_bytes(true) <= 16 * 1024;
-        let c = plan_q4((2471, 6656, 8704), (160, true), small).expect("a tile");
-        assert!(small(c.tile));
+        for m in [64, 128, 2471] {
+            let c = plan_q4((m, 6656, 8704), (160, true), small).expect("a tile");
+            assert!(small(c.tile));
+        }
     }
 
     #[test]

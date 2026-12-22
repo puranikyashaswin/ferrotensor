@@ -219,10 +219,10 @@ impl CoopTile {
     /// The 32x64 tile of 32x16 per subgroup, K 64, that does the same.
     pub(super) const T32X64_W32X16_K64_C4: Self = Self::multiplying_codes(32, 64, (32, 16), 64, 4);
 
-    /// The tiles that multiply the codes of a 4-bit weight, for products of few
-    /// rows. They run against no other weight, so [`every`](Self::every) leaves
-    /// them out.
-    pub const CODES: [Self; 16] = [
+    /// The tiles that multiply the codes of a 4-bit weight, for products of up to a
+    /// few hundred rows. They run against no other weight, so [`every`](Self::every)
+    /// leaves them out.
+    pub const CODES: [Self; 27] = [
         Self::multiplying_codes(16, 64, (16, 16), 64, 1),
         Self::multiplying_codes(16, 64, (16, 16), 64, 2),
         Self::T16X64_W16X16_K64_C4,
@@ -239,6 +239,17 @@ impl CoopTile {
         Self::multiplying_codes(16, 32, (16, 32), 64, 4),
         Self::T32X64_W32X16_K64_C4,
         Self::multiplying_codes(32, 128, (32, 32), 32, 4),
+        Self::multiplying_codes(32, 128, (32, 32), 64, 4),
+        Self::multiplying_codes(32, 128, (32, 64), 32, 4),
+        Self::multiplying_codes(32, 128, (32, 64), 32, 8),
+        Self::multiplying_codes(64, 64, (32, 32), 64, 4),
+        Self::multiplying_codes(64, 64, (32, 32), 64, 8),
+        Self::multiplying_codes(64, 64, (64, 32), 64, 4),
+        Self::multiplying_codes(64, 64, (64, 16), 64, 4),
+        Self::multiplying_codes(64, 128, (32, 64), 32, 4),
+        Self::multiplying_codes(64, 128, (32, 64), 32, 8),
+        Self::multiplying_codes(64, 128, (64, 32), 32, 4),
+        Self::multiplying_codes(64, 128, (64, 64), 32, 4),
     ];
 
     /// The tiles the Metal router can pick that are in neither
