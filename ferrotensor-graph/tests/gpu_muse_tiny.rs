@@ -138,6 +138,76 @@ fn a_head_in_parts_gives_the_logits_of_the_whole_head() {
 
 #[test]
 #[ignore = "needs a GPU"]
+fn a_prompt_read_in_parts_gives_the_logits_of_one_pass() {
+    // Parts shorter and longer than the sliding window of 8, and one that ends
+    // on the last token.
+    let gpu = common::gpu();
+    for dir in fixtures() {
+        let (ids, want, vocab) = expected(&dir);
+        if vocab > 1000 {
+            continue;
+        }
+        let model = build(&gpu, &dir, None);
+        let last = &want[want.len() - vocab..];
+        for pass in [1, 3, 7, 11, ids.len()] {
+            let cache = model.new_kv_cache(&gpu.ctx, ids.len() + 1);
+            let (ctx, engine) = (&gpu.ctx, &gpu.engine);
+            let out = model.forward_last_row_in_parts(ctx, engine, &ids, 0, Some(&cache), pass);
+            let err = rel_err(&logits(&gpu, &model, &out), last);
+            assert!(err < 1e-4, "{}: parts of {pass}: {err}", dir.display());
+        }
+        eprintln!(
+            "{}: parts of 1 to {} tokens agree",
+            dir.display(),
+            ids.len()
+        );
+    }
+}
+
+#[test]
+#[ignore = "needs a GPU"]
+fn a_prompt_holds_the_buffers_of_one_layer_at_a_time() {
+    // The gradient graph of a pass would keep every layer's buffers, tens of
+    // GB for a prompt of 2,500 tokens through the 52 layers of the release.
+    let gpu = common::gpu();
+    for dir in fixtures() {
+        let (ids, _, vocab) = expected(&dir);
+        if vocab > 1000 {
+            continue;
+        }
+        let ids: Vec<u32> = ids.iter().copied().cycle().take(1024).collect();
+        let mut model = build(&gpu, &dir, None);
+        let memory = gpu.ctx.memory();
+        let mut peak = |layers: usize| {
+            model.layers.truncate(layers);
+            let cache = model.new_kv_cache(&gpu.ctx, ids.len());
+            let run = || {
+                gpu.ctx.synchronize();
+                let before = memory.live_bytes();
+                memory.reset_peak();
+                let out = model.forward_last_row(&gpu.ctx, &gpu.engine, &ids, 0, Some(&cache));
+                logits(&gpu, &model, &out);
+                (
+                    memory.peak_live_bytes().saturating_sub(before),
+                    memory.peak_awaiting_gpu_bytes(),
+                    memory.peak_total_bytes(),
+                )
+            };
+            // The second pass finds the pool filled.
+            run();
+            run()
+        };
+        let (four, one) = (peak(4), peak(1));
+        eprintln!(
+            "{}: live, waiting for the GPU and total peak of 1,024 tokens: {four:?} bytes in 4 layers, {one:?} in 1",
+            dir.display()
+        );
+        assert!(four.0 < one.0 * 3 / 2, "{four:?} in 4 layers, {one:?} in 1");
+    }
+}
+
+#[test]
+#[ignore = "needs a GPU"]
 fn reduced_muse_decodes_token_by_token_with_its_cache() {
     let dirs = fixtures();
     if dirs.is_empty() {

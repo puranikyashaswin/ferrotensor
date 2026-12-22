@@ -18,9 +18,14 @@
 //! since it keeps the order of the logits.
 
 use crate::{Attention, Embedding, KVCache, KVCacheLayer, Linear, RMSNorm, MLP};
-use ferrotensor_autograd::Tensor;
+use ferrotensor_autograd::{no_grad, Tensor};
 use ferrotensor_backend::{ComputeEngine, UnifiedTensor, WgpuContext};
 use std::sync::Arc;
+
+/// Most tokens [`MuseModel::forward_last_row`] takes through the layers in one
+/// pass: its buffers grow with the pass, by about half a megabyte a token for
+/// the released model.
+const PROMPT_PASS: usize = 4096;
 
 /// Weights per scale and zero point in Meta's INT4 build.
 pub const INT4_GROUP: usize = 256;
@@ -167,6 +172,8 @@ pub struct MuseModel {
     pub logit_cap: Option<f32>,
 }
 
+/// Both passes run without a gradient graph, which would keep the buffers of
+/// every layer alive until the pass ends.
 impl MuseModel {
     /// Logits `[1, seq, vocab]` for `ids`, the first at position `pos`, times
     /// `output_multiplier` and before the softcap. With `cache`, the keys and
@@ -179,14 +186,16 @@ impl MuseModel {
         pos: usize,
         cache: Option<&KVCache>,
     ) -> Tensor {
-        self.head(engine, &self.blocks_output(ctx, engine, ids, pos, cache))
+        no_grad(|| self.head(engine, &self.blocks_output(ctx, engine, ids, pos, cache)))
     }
 
     /// The logits of the last of `ids` (one row of `vocab` values), as
     /// [`forward`](Self::forward) gives them, with the final norm and the head
     /// run on that position alone: a prompt is spared the vocabulary-sized
     /// product and the logits buffer of its other positions. The keys and
-    /// values of all of `ids` still join `cache`. `ids` must not be empty.
+    /// values of all of `ids` still join `cache`, and with a cache a prompt of
+    /// more than 4,096 tokens is read in parts of that size. `ids` must not be
+    /// empty.
     pub fn forward_last_row(
         &self,
         ctx: &WgpuContext,
@@ -195,17 +204,40 @@ impl MuseModel {
         pos: usize,
         cache: Option<&KVCache>,
     ) -> Tensor {
-        let x = self.blocks_output(ctx, engine, ids, pos, cache);
-        let last = [ids.len().saturating_sub(1) as u32];
-        // A single id has no other row to skip.
-        if ids.len() < 2 {
-            return self.head(engine, &x);
-        }
-        if let Some(row) = Tensor::gather_rows(&x, &last, engine) {
-            return self.head(engine, &row);
-        }
-        let logits = self.head(engine, &x);
-        Tensor::gather_rows(&logits, &last, engine).unwrap_or(logits)
+        self.forward_last_row_in_parts(ctx, engine, ids, pos, cache, PROMPT_PASS)
+    }
+
+    /// [`forward_last_row`](Self::forward_last_row) with at most `pass` tokens
+    /// in one pass.
+    #[doc(hidden)]
+    pub fn forward_last_row_in_parts(
+        &self,
+        ctx: &WgpuContext,
+        engine: &ComputeEngine,
+        ids: &[u32],
+        pos: usize,
+        cache: Option<&KVCache>,
+        pass: usize,
+    ) -> Tensor {
+        no_grad(|| {
+            let (mut ids, mut pos) = (ids, pos);
+            while cache.is_some() && ids.len() > pass.max(1) {
+                let (part, rest) = ids.split_at(pass.max(1));
+                self.blocks_output(ctx, engine, part, pos, cache);
+                (ids, pos) = (rest, pos + part.len());
+            }
+            let x = self.blocks_output(ctx, engine, ids, pos, cache);
+            let last = [ids.len().saturating_sub(1) as u32];
+            // A single id has no other row to skip.
+            if ids.len() < 2 {
+                return self.head(engine, &x);
+            }
+            if let Some(row) = Tensor::gather_rows(&x, &last, engine) {
+                return self.head(engine, &row);
+            }
+            let logits = self.head(engine, &x);
+            Tensor::gather_rows(&logits, &last, engine).unwrap_or(logits)
+        })
     }
 
     /// The embedding and every layer: hidden states `[1, seq, hidden]`.
