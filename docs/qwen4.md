@@ -26,16 +26,15 @@ cd ferrotensor
 cargo build --release -p ferrotensor-cli
 python3 -m venv hf
 ./hf/bin/pip install -U huggingface_hub
-./hf/bin/hf download Qwen/Qwen4-35B-A3B --revision 849378c8db0d --local-dir ./Qwen4-35B-A3B
-./target/release/ferrotensor pack --model ./Qwen4-35B-A3B --out qwen4-35b-a3b-q4.ft.gguf
-./target/release/ferrotensor chat --model qwen4-35b-a3b-q4.ft.gguf --fast
+./hf/bin/hf download puranikyashaswinsharma/qwen4-35b-a3b-ferrotensor-q4 --local-dir qwen4
+./target/release/ferrotensor chat --model qwen4/qwen4-35b-a3b-q4.ft.gguf --fast
 ```
 
-The download is 106 GB, and it needs about 140 GB of free disk until the pack
-is made. On the first machine of the [table](#tested) the download took about
-10 minutes and the pack about 5. The released binaries do not have `--fast`
-yet, so build from `develop` as above. On a GPU with 6 GB or less of its own
-memory, add `--expert-slots 8` to the last command (not measured with `--fast`).
+The download is 32.3 GB: the model, already packed at 4 bits. You can also
+[pack it yourself](#get-the-weights) from the original checkpoint. The released
+binaries do not have `--fast` yet, so build from `develop` as above. On a GPU
+with 6 GB or less of its own memory, add `--expert-slots 8` to the last command
+(not measured with `--fast`).
 
 The sections below have each step, the exact model without `--fast`, and what
 was measured.
@@ -48,10 +47,9 @@ was measured.
   `Microsoft Basic Render Driver` does not count.
 - RAM: the runs below used 8 GB (Apple M2, shared with the GPU) and 16 GB
   (a machine with a 24 GB GPU).
-- Free disk: the original checkpoint is 106 GB (55 files) and the pack is
-  32,305,540,729 bytes (30.1 GiB). Both exist while you pack, so plan for
-  about 140 GB, and delete the original afterwards if you like. The pack
-  needs only its own 30.1 GiB to run.
+- Free disk: 32.3 GB (30.1 GiB) for the packed model. Packing it yourself
+  needs about 140 GB until you are done, because the original checkpoint
+  (106 GB, 55 files) and the pack exist side by side.
 - A fast internal SSD. On every token the runtime reads the experts that are
   not in the pool. In the first Linux run below, about 1.0 s of the 1.16 s
   of a token was waiting for these reads.
@@ -78,14 +76,29 @@ is selected, restrict the backend with `WGPU_BACKEND` (`vulkan`, `metal`,
 
 ## Get the weights
 
-Download the original public checkpoint and pack it. Nothing needs a login.
-The command below uses the revision that the runs in this page used.
+There are two ways, and neither needs a login. The short one is to download
+the packed model:
 
 ```bash
 python3 -m venv hf
 ./hf/bin/pip install -U huggingface_hub
+./hf/bin/hf download puranikyashaswinsharma/qwen4-35b-a3b-ferrotensor-q4 --local-dir qwen4
+```
+
+The folder then holds the pack and a folder with its tokenizer. Keep both
+names, because the program finds the tokenizer by the name of the pack. The
+[model page](https://huggingface.co/puranikyashaswinsharma/qwen4-35b-a3b-ferrotensor-q4)
+has the checksums. The Mac runs with macOS 27.3 in the [table](#tested) used
+this file.
+
+The other way is to pack the original checkpoint yourself. The command uses the
+revision that the Linux runs on this page used. On the first of those machines
+the download took about 10 minutes and the pack about 5.
+
+```bash
+mkdir -p qwen4
 ./hf/bin/hf download Qwen/Qwen4-35B-A3B --revision 849378c8db0d --local-dir ./Qwen4-35B-A3B
-./target/release/ferrotensor pack --model ./Qwen4-35B-A3B --out qwen4-35b-a3b-q4.ft.gguf --json
+./target/release/ferrotensor pack --model ./Qwen4-35B-A3B --out qwen4/qwen4-35b-a3b-q4.ft.gguf --json
 ```
 
 `pack` reads the checkpoint by memory map and writes the 4-bit file in
@@ -106,7 +119,7 @@ Close programs that use the GPU or a lot of memory, then run:
 
 ```bash
 ./target/release/ferrotensor generate --raw \
-  --model qwen4-35b-a3b-q4.ft.gguf \
+  --model qwen4/qwen4-35b-a3b-q4.ft.gguf \
   --prompt "The capital of France is" --max-new-tokens 32 --temperature 0 \
   --hyper-q4 --no-q8-sidecar --expert-slots 8 \
   --read-ahead predict --read-threads 2 --json
@@ -133,7 +146,7 @@ What the flags do:
 
 ```bash
 ./target/release/ferrotensor chat \
-  --model qwen4-35b-a3b-q4.ft.gguf \
+  --model qwen4/qwen4-35b-a3b-q4.ft.gguf \
   --hyper-q4 --no-q8-sidecar --expert-slots 8 \
   --read-ahead predict --read-threads 2 \
   --temperature 0.7 --top-p 0.8 --top-k 20 --max-new-tokens 512
@@ -149,7 +162,7 @@ With a small pool, most of the time of a token goes into waiting for experts
 from the disk. `--fast` writes the reply without that wait:
 
 ```bash
-./target/release/ferrotensor chat --model qwen4-35b-a3b-q4.ft.gguf --fast
+./target/release/ferrotensor chat --model qwen4/qwen4-35b-a3b-q4.ft.gguf --fast
 ```
 
 This is the whole command. `--fast` sets the pool, the reads and the chunks of
@@ -295,9 +308,8 @@ Vulkan. In the same window:
 ```powershell
 $env:WGPU_BACKEND = "vulkan"  # or "dx12"
 python -m pip install -U huggingface_hub
-hf download Qwen/Qwen4-35B-A3B --revision 849378c8db0d --local-dir .\Qwen4-35B-A3B
-.\target\release\ferrotensor.exe pack --model .\Qwen4-35B-A3B --out qwen4-35b-a3b-q4.ft.gguf
-.\target\release\ferrotensor.exe chat --model qwen4-35b-a3b-q4.ft.gguf --fast
+hf download puranikyashaswinsharma/qwen4-35b-a3b-ferrotensor-q4 --local-dir qwen4
+.\target\release\ferrotensor.exe chat --model qwen4\qwen4-35b-a3b-q4.ft.gguf --fast
 ```
 
 Without `--fast`, always pass a number to `--expert-slots` on Windows. Qwen4 has
@@ -329,9 +341,9 @@ these two off.
 | Other build errors | Run `rustup update stable` and build again. |
 | Slow replies | The first reply is the slowest. If every reply is slow, check that no other program uses the GPU (`nvidia-smi`) and that the pack is on the internal SSD. |
 | `hf download` warns about a missing token | Harmless for this public repository. |
-| `generate` or `chat` prints warnings that a token "was expected to have ID" a number "but was given ID 'None'" | Printed while the tokenizer stored in the pack loads. In the second Linux run below the text was the same as in the first, which used a separate tokenizer file. |
+| `generate` or `chat` prints warnings that a token "was expected to have ID" a number "but was given ID 'None'" | Printed by the tokenizer library while it loads, up to version 0.7.5. In the second Linux run below the text was the same as in the first, which used a separate tokenizer file. |
 | A warning that `huggingface_hub` has no `cli` extra | Harmless. The `hf` command still works. |
-| `generate` says it cannot find `tokenizer.json` | A pack made by an older version keeps it in a folder named like the pack plus `.tokenizer`, for example `qwen4-35b-a3b-q4.ft.gguf.tokenizer/`. Pack again with this version. |
+| `generate` says it cannot find `tokenizer.json` | The downloaded pack keeps it in a folder named like the pack plus `.tokenizer`: `qwen4/qwen4-35b-a3b-q4.ft.gguf.tokenizer/`. Both must sit side by side under these names. A pack that you make yourself has it inside. |
 
 ## Tested
 
