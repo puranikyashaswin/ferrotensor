@@ -1198,6 +1198,12 @@ fn check_experts(
     Ok(())
 }
 
+/// The words of `MoParams` for a kernel of moe_experts.wgsl, all of them: a kernel
+/// that gets fewer than the struct has is refused.
+fn kernel_params(ctx: &WgpuContext, words: &[u32; 16]) -> Params {
+    uniform(ctx, bytemuck::cast_slice(words))
+}
+
 /// The parameters of an expert kernel over `experts` experts of `slots`, for
 /// row `token` of the input and the output.
 fn expert_params(
@@ -1216,9 +1222,9 @@ fn expert_params(
             ExpertEncoding::q4_section_bytes(h, i, group as usize) / 4,
         ),
     };
-    Ok(uniform(
+    Ok(kernel_params(
         ctx,
-        bytemuck::cast_slice(&[
+        &[
             to_u32(h)?,
             to_u32(i)?,
             to_u32(experts)?,
@@ -1235,7 +1241,7 @@ fn expert_params(
             0,
             0,
             0,
-        ]),
+        ],
     ))
 }
 
@@ -1397,9 +1403,9 @@ fn rows_params(
             ExpertEncoding::q4_section_bytes(h, i, group as usize) / 4,
         ),
     };
-    Ok(uniform(
+    Ok(kernel_params(
         ctx,
-        bytemuck::cast_slice(&[
+        &[
             to_u32(h)?,
             to_u32(i)?,
             0,
@@ -1416,7 +1422,7 @@ fn rows_params(
             0,
             0,
             0,
-        ]),
+        ],
     ))
 }
 
@@ -1900,10 +1906,9 @@ impl ComputeEngine {
         let kernels = self.moe_kernels_checked(ctx)?;
         let to_u32 = |v: usize| u32::try_from(v).map_err(|_| format!("{v} does not fit in a u32"));
         let gate = UnifiedTensor::empty(ctx, &[1]);
-        let params = uniform(
-            ctx,
-            bytemuck::cast_slice(&[to_u32(h)?, 0, 1, to_u32(token * h)?, 0, 0, 0, 0, 0, 0, 0, 0]),
-        );
+        let mut words = [0; 16];
+        [words[0], words[2], words[3]] = [to_u32(h)?, 1, to_u32(token * h)?];
+        let params = kernel_params(ctx, &words);
         self.run(
             ctx,
             &kernels.scalar_gate,
