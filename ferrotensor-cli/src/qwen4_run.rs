@@ -1214,6 +1214,7 @@ pub(crate) async fn build_run(
         q4_hyper: flags.hyper_q4,
         skip_experts: flags.skip_experts,
         experts_per_token: flags.experts_per_token,
+        ..Qwen4Options::default()
     };
     let layout = Layout::new(config.layers, config.top_k, config.experts);
     let header = trace_header(

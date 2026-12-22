@@ -329,6 +329,58 @@ fn gated_delta_net_matches_the_f64_recurrence_over_16_tokens() {
     eprintln!("gated delta net, 128-wide heads: worst relative error over 16 tokens {worst:e}");
 }
 
+/// The sizes of Qwen4-35B-A3B with f16 weights, which an Apple GPU runs through
+/// the fused kernel and other devices through the separate ones.
+#[test]
+#[ignore = "needs a GPU"]
+fn gated_delta_net_at_the_35b_sizes_matches_f64_alone_and_in_chunks() {
+    let cfg = GatedDeltaNetConfig {
+        hidden: 2048,
+        key_heads: 16,
+        value_heads: 32,
+        key_dim: 128,
+        value_dim: 128,
+        conv_taps: 4,
+        eps: 1e-6,
+    };
+    let g = gpu();
+    let mut rng = Lcg(13);
+    let mut data = GdnData::random(cfg, &mut rng);
+    for w in [
+        &mut data.qkv,
+        &mut data.z,
+        &mut data.b,
+        &mut data.a,
+        &mut data.out,
+    ] {
+        for v in w.iter_mut() {
+            *v = half::f16::from_f32(*v).to_f32();
+        }
+    }
+    let layer = GatedDeltaNet::new(&g.ctx, cfg, data.weights(), true).expect("layer");
+    let mut reference = RefGdn::new(&data);
+    // Steps past one fold of the list, then a short call, chunks that need the
+    // updates in the matrices, and steps between them. The f16 product for
+    // several rows sums in f16, and its error stays in the state, so the limit
+    // is wider from the first such call on; the separate kernels need it too.
+    let mut worst = [0.0f64; 2];
+    let calls = [1; 12].into_iter().chain([3, 1, 12, 1, 1, 9, 1]);
+    for (call, rows) in calls.enumerate() {
+        let x = rng.vec(rows * cfg.hidden, 1.5);
+        let input = UnifiedTensor::new(&g.ctx, &x, &[rows, cfg.hidden]);
+        let got = layer.step(&g.ctx, &g.engine, &input).expect("step");
+        let got = read(&g, &got);
+        for (x, got) in x.chunks(cfg.hidden).zip(got.chunks(cfg.hidden)) {
+            let (err, scale) = max_err(got, &reference.step(&f64s(x)));
+            let worst = &mut worst[usize::from(call >= 12)];
+            *worst = worst.max(err / scale);
+        }
+    }
+    let [steps, chunks] = worst;
+    eprintln!("gated delta net at the 35B sizes: steps {steps:e}, with chunks {chunks:e}");
+    assert!(steps < 1e-5 && chunks < 2e-3, "{steps:e} {chunks:e}");
+}
+
 // -------------------------------------------------------- hyper-connections
 
 struct HcData {
@@ -429,6 +481,73 @@ fn hyper_connection_at_4_bits_matches_the_f64_reference_of_the_decoded_weights()
         err <= 1e-4 * scale.max(1.0),
         "4-bit mix error {err:e} of {scale:e}"
     );
+}
+
+/// The sizes of Qwen4-35B-A3B at 4 bits with an f16 injection matrix.
+#[test]
+#[ignore = "needs a GPU"]
+fn hyper_connection_at_the_35b_sizes_matches_f64_alone_and_in_rows() {
+    use ferrotensor_backend::q4::{dequantize, quantize_rows, Q4Group};
+    let g = gpu();
+    let mut rng = Lcg(17);
+    let mut d = HcData::random(2048, 4, 256, &mut rng);
+    let total = d.hidden * d.streams;
+    for v in &mut d.inject {
+        *v = half::f16::from_f32(*v).to_f32();
+    }
+    let layer = HyperConnection::new(
+        &g.ctx,
+        (d.hidden, d.streams, d.lowrank),
+        1e-6,
+        &d.norm,
+        &d.down,
+        &d.up,
+        Some(&d.inject),
+        (true, true),
+    )
+    .expect("hyper-connection");
+    let decode = |w: &[f32], out: usize, inp: usize| -> Vec<f32> {
+        let words = quantize_rows(w, out, inp, Q4Group::DEFAULT).expect("quantize");
+        let t = dequantize(&words, inp, out, Q4Group::DEFAULT);
+        (0..out * inp)
+            .map(|i| t[(i % inp) * out + i / inp])
+            .collect()
+    };
+    d.down = decode(&d.down, d.lowrank, total);
+    d.up = decode(&d.up, total, d.lowrank);
+    let (rows, hidden) = (3, d.hidden);
+    let x = rng.vec(rows * total, 2.0);
+    let block = rng.vec(rows * hidden, 2.0);
+    let run = |r: usize, n: usize| {
+        let x = UnifiedTensor::new(&g.ctx, &x[r * total..][..n * total], &[n, total]);
+        let b = UnifiedTensor::new(&g.ctx, &block[r * hidden..][..n * hidden], &[n, hidden]);
+        let mixed = layer.mix(&g.ctx, &g.engine, &x).expect("mix");
+        let out = layer
+            .combine(&g.ctx, &g.engine, &x, &b, &mixed)
+            .expect("combine");
+        (read(&g, &mixed.block_input), read(&g, &out))
+    };
+    let together = run(0, rows);
+    let mut worst = 0.0f64;
+    for r in 0..rows {
+        let x64 = f64s(&x[r * total..][..total]);
+        let (want_mixed, inj) = d.reference(&x64, true);
+        let want_out: Vec<f64> = (0..total)
+            .map(|i| x64[i] + inj[i / hidden] * f64::from(block[r * hidden + i % hidden]))
+            .collect();
+        let (mixed, out) = run(r, 1);
+        for (got, want) in [
+            (&mixed[..], &want_mixed),
+            (&together.0[r * hidden..][..hidden], &want_mixed),
+            (&out[..], &want_out),
+            (&together.1[r * total..][..total], &want_out),
+        ] {
+            let (err, scale) = max_err(got, want);
+            worst = worst.max(err / scale);
+        }
+    }
+    eprintln!("hyper-connection at the 35B sizes: worst relative error {worst:e}");
+    assert!(worst < 1e-4, "{worst:e}");
 }
 
 #[test]
@@ -670,6 +789,16 @@ fn ngram_layer_matches_the_f64_reference() {
     let mut worst = 0.0f64;
     for (t, token) in tokens.iter().enumerate() {
         let hidden = rng.vec(cfg.hidden * cfg.streams, 1.0);
+        // Rows read ahead for the right token, for another one, or not at all
+        // must make no difference; nor must rows for more than one token.
+        match t % 6 {
+            0 => layer.prepare(&[*token]).expect("prepare"),
+            1 => layer.prepare(&[*token ^ 3]).expect("prepare"),
+            3 => layer
+                .prepare(&[*token, tokens[(t + 1) % tokens.len()], *token])
+                .expect("prepare"),
+            _ => {}
+        }
         let got = layer
             .apply(&g.ctx, &g.engine, &row(&g, &hidden), &[*token])
             .expect("apply");
