@@ -590,7 +590,8 @@ impl UnifiedTensor {
     /// becomes whole numbers from -127 to 127 times a 127th of its largest magnitude.
     ///
     /// Tensor cores multiply such numbers at twice the rate of f16. The rounding is part of
-    /// the product, so every kernel gives that same product, whatever the number of rows.
+    /// the product, so every kernel gives that product whatever the number of rows, up to
+    /// the precision that it adds in.
     ///
     /// # Panics
     ///

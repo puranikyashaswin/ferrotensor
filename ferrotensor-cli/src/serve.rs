@@ -74,8 +74,9 @@ pub struct ServeArgs {
     draft: Option<PathBuf>,
     /// What the products of the layers compute with. `int8` rounds what goes into each
     /// product to 8 bits, in groups of 256 values with a scale each; an NVIDIA GPU
-    /// multiplies those twice as fast. The model's answers stay about as good and are not
-    /// word for word the same. For Muse Glimmer in its INT4 build.
+    /// multiplies those up to twice as fast. The model's choices stay close to those
+    /// without it but not the same, and at temperature 0 the same request can get another
+    /// answer the next time. For Muse Glimmer in its INT4 build.
     #[arg(long, value_enum, default_value_t = Activations::Full)]
     activations: Activations,
     /// Address to listen on. The server has no authentication: any other

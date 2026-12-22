@@ -724,14 +724,12 @@ fn narrow(k: u32, n: u32) -> bool {
 /// for which the router aims at `target` workgroups; `None` where `fits` refuses its tiles.
 /// Over 32 rows the second has half the sums, for matrices of bytes on a device with
 /// 32 KB of workgroup memory.
-// The two tiles over 32 rows take 43 to 47 KB of workgroup memory, so that two of them
-// fit the 128 KB a core of an NVIDIA GPU has for that and for its first cache, and leave
-// it 34 KB or more. The 64x128 tile with steps of 32 fits three times (41 KB) or four
-// (31 KB, in f16) and leaves the cache next to nothing: on an RTX PRO 4500 Blackwell (22
-// December 2026) every product of it took 5 to 14 times as long for several steps of a
-// server at a time. For 256 rows of int8 the products of a layer of Muse Glimmer 1.5 take
-// 2,345 us on the 128x64 tile and 2,566 on that one, for 64 rows 859 on the 64x128 tile
-// with steps of 64 and 886.
+// The fastest of those tried on an RTX PRO 4500 Blackwell (22 December 2026) with the
+// products of a layer of Muse Glimmer 1.5 in int8: for 256 rows 2,345 us on the 128x64
+// tile and 2,566 on the 64x128 tile with steps of 32, for 64 rows 859 on the 64x128 tile
+// with steps of 64 and 886 with steps of 32. In a server on that card every product of the
+// tile that does most of the work takes 5 to 14 times as long for five or six steps in a
+// row now and then. That happened with each of these tiles; the cause is not known.
 pub(super) fn plan_codes(
     dims: (u32, u32, u32),
     target: u32,

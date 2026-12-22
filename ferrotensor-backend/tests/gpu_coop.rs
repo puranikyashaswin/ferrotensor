@@ -2286,7 +2286,7 @@ fn a_weight_with_inputs_in_8_bits_gives_one_product_on_every_kernel() {
 #[ignore = "needs a GPU; run with --ignored --test-threads=1"]
 fn a_weight_in_blocks_gives_the_product_of_the_weight() {
     let (_lock, g) = gpu();
-    for (size, k, n) in [(64, 1536, 640), (256, 1280, 192), (128, 128, 64)] {
+    for (size, k, n) in [(64, 1536, 640), (256, 1280, 192), (128, 256, 64)] {
         let group = Q4Group::new(size).unwrap();
         let w = rand_vec(k * n, 1410);
         let words = q4::quantize(&w, k, n, group).unwrap();
