@@ -884,7 +884,10 @@ fn install_gpu_memory_hint() {
 }
 
 fn main() {
-    env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("warn")).init();
+    // The tokenizers library warns about each special token of a file that it
+    // has not added yet, 33 lines for Qwen4, and then adds them.
+    let filter = env_logger::Env::default().default_filter_or("warn,tokenizers=error");
+    env_logger::Builder::from_env(filter).init();
     install_gpu_memory_hint();
     // Parsed through ArgMatches so `finetune` can tell flags given on the
     // command line from defaults.
