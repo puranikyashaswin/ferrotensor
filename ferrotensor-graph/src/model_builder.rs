@@ -193,6 +193,7 @@ pub struct Lfm2ModelBuilder<'a> {
     f16_weights: bool,
     q4: Option<Q4Selection>,
     q8: bool,
+    int8_activations: bool,
 }
 
 impl<'a> Lfm2ModelBuilder<'a> {
@@ -213,7 +214,18 @@ impl<'a> Lfm2ModelBuilder<'a> {
             f16_weights: false,
             q4: None,
             q8: false,
+            int8_activations: false,
         }
+    }
+
+    /// Round what goes into the products with the INT4 weights of Muse Glimmer 1.5's
+    /// layers to 8 bits, in groups of 256 values with a scale each
+    /// ([`UnifiedTensor::with_inputs_in_8_bits`]). Tensor cores multiply such numbers at
+    /// twice the rate of f16; the logits move a little. The output head keeps its
+    /// inputs as they are. Off by default.
+    pub fn with_int8_activations(mut self, int8: bool) -> Self {
+        self.int8_activations = int8;
+        self
     }
 
     /// Attach LoRA adapters to the projections named in `lora_config`.
@@ -1152,7 +1164,17 @@ impl<'a> Lfm2ModelBuilder<'a> {
                 .map_err(|e| BuildError(format!("{prefix}: {e}")))?;
         let weight = UnifiedTensor::from_q4_words(&self.ctx, &words, [k, n], group)
             .map_err(|e| BuildError(format!("{prefix}: {e}")))?;
-        Ok(Linear::new(self.wrap(weight)))
+        Ok(Linear::new(self.wrap(self.with_activations(weight))))
+    }
+
+    /// A 4-bit weight of a layer, with its inputs in 8 bits when
+    /// [`with_int8_activations`](Self::with_int8_activations) says so.
+    fn with_activations(&self, weight: UnifiedTensor) -> UnifiedTensor {
+        if self.int8_activations {
+            weight.with_inputs_in_8_bits()
+        } else {
+            weight
+        }
     }
 
     /// The INT4 weights of `prefixes`, which share their input, as one weight
@@ -1184,7 +1206,7 @@ impl<'a> Lfm2ModelBuilder<'a> {
         .map_err(|e| failed(e.to_string()))?;
         let weight = UnifiedTensor::from_q4_words(&self.ctx, &words, [inputs, outputs], group)
             .map_err(|e| failed(e.to_string()))?;
-        Ok(Some(Linear::new(self.wrap(weight))))
+        Ok(Some(Linear::new(self.wrap(self.with_activations(weight)))))
     }
 
     /// Muse's output head: Meta's INT4 head in parts of whole rows of at most

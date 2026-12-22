@@ -183,7 +183,7 @@ pub fn coop_default_allowed(
         })
     };
     match backend {
-        wgpu::Backend::Vulkan => vendor == 0x10de && subgroup_sizes == (32, 32) && has(16),
+        wgpu::Backend::Vulkan => vendor == NVIDIA && subgroup_sizes == (32, 32) && has(16),
         wgpu::Backend::Metal => name.starts_with("Apple") && has(8),
         _ => false,
     }
@@ -236,9 +236,23 @@ pub fn optional_features(adapter: &wgpu::Adapter) -> wgpu::Features {
     }
     if coop_requested(adapter) {
         wanted |= wgpu::Features::EXPERIMENTAL_COOPERATIVE_MATRIX;
+        // Kernels on matrices of bytes, which WGSL has no name for, reach the driver as
+        // SPIR-V.
+        if has_matrices_of_bytes(info.backend, info.vendor) {
+            wanted |= wgpu::Features::PASSTHROUGH_SHADERS;
+        }
     }
     adapter.features() & wanted
 }
+
+/// Whether a GPU that has cooperative matrices of f16 under `backend` has those of signed
+/// bytes too, 32 wide, with sums in `i32`: NVIDIA's Vulkan driver.
+pub(crate) fn has_matrices_of_bytes(backend: wgpu::Backend, vendor: u32) -> bool {
+    backend == wgpu::Backend::Vulkan && vendor == NVIDIA
+}
+
+/// The PCI vendor id of NVIDIA.
+const NVIDIA: u32 = 0x10de;
 
 /// The token wgpu needs before a device may enable an experimental feature
 /// in `features`; disabled when there is none.
@@ -276,7 +290,7 @@ fn enable_experimental_features() -> wgpu::ExperimentalFeatures {
 pub fn vendor_name(id: u32) -> String {
     match id {
         0x1002 | 0x1022 => "AMD".into(),
-        0x10de => "NVIDIA".into(),
+        NVIDIA => "NVIDIA".into(),
         0x8086 => "Intel".into(),
         0x106b => "Apple".into(),
         0x5143 => "Qualcomm".into(),

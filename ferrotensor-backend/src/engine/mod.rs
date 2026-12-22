@@ -44,6 +44,7 @@ mod quant;
 mod qwen4_attention;
 mod qwen4_index;
 mod qwen4_step;
+mod round_inputs;
 mod skinny;
 mod small_m;
 mod top_logits;
@@ -556,6 +557,9 @@ pub struct ComputeEngine {
     top_logits: std::sync::OnceLock<Option<Kernel>>,
     /// The convolution of a draft head, or why the device refused it.
     draft_conv: std::sync::OnceLock<Result<Kernel, String>>,
+    /// The pass that rounds the inputs of a product to 8 bits, by the group size of the
+    /// weight.
+    round_inputs: std::sync::Mutex<std::collections::HashMap<u32, Arc<Kernel>>>,
     /// The Qwen4 full-attention kernels, compiled the first time a layer runs;
     /// `None` inside when the device refused them.
     qwen4_attn: qwen4_attention::Qwen4AttnCell,
@@ -725,6 +729,7 @@ impl ComputeEngine {
             paged: paged::PagedKernels::default(),
             top_logits: std::sync::OnceLock::new(),
             draft_conv: std::sync::OnceLock::new(),
+            round_inputs: std::sync::Mutex::default(),
             qwen4_attn: std::sync::OnceLock::new(),
             qwen4_idx: std::sync::OnceLock::new(),
             moe: std::sync::OnceLock::new(),

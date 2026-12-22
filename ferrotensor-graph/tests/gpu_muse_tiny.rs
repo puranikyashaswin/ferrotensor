@@ -58,10 +58,16 @@ fn expected(dir: &Path) -> (Vec<u32>, Vec<f32>, usize) {
 
 /// The model of `dir`, its INT4 weights stored as `layout` says.
 fn build(gpu: &common::Gpu, dir: &Path, layout: Option<MuseLayout>) -> MuseModel {
+    build_with(gpu, dir, layout, false)
+}
+
+/// As [`build`], with what goes into the products of the layers in 8 bits if `int8`.
+fn build_with(gpu: &common::Gpu, dir: &Path, layout: Option<MuseLayout>, int8: bool) -> MuseModel {
     let (config, muse) = load_muse_config(&dir.join("config.json")).unwrap();
     let mut weights = WeightsContext::new();
     weights.load_model_dir(dir).unwrap();
-    let builder = Lfm2ModelBuilder::new(gpu.ctx.clone(), gpu.engine.clone(), &weights, config);
+    let builder = Lfm2ModelBuilder::new(gpu.ctx.clone(), gpu.engine.clone(), &weights, config)
+        .with_int8_activations(int8);
     match layout {
         Some(layout) => builder.build_muse_with(&muse, layout),
         None => builder.build_muse(&muse),
@@ -414,5 +420,69 @@ fn reduced_muse_decodes_token_by_token_with_its_cache() {
                 );
             }
         });
+    }
+}
+
+/// With activations in 8 bits every kernel computes the same rounded product, so the
+/// logits are the same in one pass as token by token, on matrices of bytes as in f32. They
+/// are not those of the reference, which rounds nothing: how far off they are is printed.
+#[test]
+#[ignore = "needs a GPU"]
+fn int8_activations_give_the_same_logits_on_every_path() {
+    let dirs = fixtures();
+    if dirs.is_empty() {
+        eprintln!("FERROTENSOR_MUSE_TINY_FIXTURE is not set: skipped");
+        return;
+    }
+    let gpu = common::gpu();
+    for dir in dirs {
+        let model = build_with(&gpu, &dir, None, true);
+        let (ids, reference, vocab) = expected(&dir);
+        let active = gpu.engine.coop_matmul_active();
+        let run = |coop: bool| {
+            gpu.engine.set_coop_routed(coop && active);
+            let whole = model.forward(&gpu.ctx, &gpu.engine, &ids, 0, None);
+            let whole = logits(&gpu, &model, &whole);
+            let cache = model.new_kv_cache(&gpu.ctx, ids.len().max(32));
+            let mut parts = Vec::new();
+            for (at, ids) in [(0, &ids[..5]), (5, &ids[5..12])]
+                .into_iter()
+                .chain((12..ids.len()).map(|at| (at, &ids[at..=at])))
+            {
+                let out = model.forward(&gpu.ctx, &gpu.engine, ids, at, Some(&cache));
+                parts.extend(logits(&gpu, &model, &out));
+            }
+            gpu.engine.set_coop_routed(active);
+            (whole, parts)
+        };
+        let (want, by_token) = run(false);
+        let (bytes, bytes_by_token) = run(true);
+        for (what, got) in [
+            ("token by token in f32", &by_token),
+            ("one pass as routed", &bytes),
+            ("token by token as routed", &bytes_by_token),
+        ] {
+            let err = rel_err(got, &want);
+            eprintln!("{}: {what}, max difference {err:.3e}", dir.display());
+            // A value that lies between two whole numbers may round either way after the
+            // least difference before it.
+            assert!(err < 2e-3, "{}: {what}: {err}", dir.display());
+        }
+        let first = |of: &[f32]| -> Vec<Option<usize>> {
+            of.chunks(vocab)
+                .map(|row| (0..vocab).max_by(|&a, &b| row[a].total_cmp(&row[b])))
+                .collect()
+        };
+        let same = first(&want)
+            .iter()
+            .zip(first(&reference))
+            .filter(|(a, b)| **a == *b)
+            .count();
+        eprintln!(
+            "{}: {:.3e} of the largest logit off the reference, the same first choice for {same} of {} tokens",
+            dir.display(),
+            rel_err(&want, &reference),
+            ids.len()
+        );
     }
 }

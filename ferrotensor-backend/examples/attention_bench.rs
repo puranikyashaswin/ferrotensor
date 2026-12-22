@@ -62,13 +62,19 @@ fn paged(ctx: &WgpuContext, engine: &ComputeEngine, reps: usize, quick: bool) {
             (32, 2000, 1, 2048),
             (16, 16_000, 1, 0),
             (32, 16_000, 1, 0),
+            // Tokens proposed after the last one of each sequence, and parts of prompts.
+            (1, 2000, 16, 2048),
+            (8, 2000, 8, 2048),
+            (8, 2000, 16, 2048),
             (1, 2000, 256, 2048),
+            (1, 16_000, 256, 0),
+            (1, 2000, 1024, 2048),
         ]
     };
     for &(sequences, position, rows, window) in cases {
         let of_one = (position + rows).div_ceil(PAGE);
         let pages = sequences * of_one;
-        for half in [false, true] {
+        for half in [true, false] {
             let dtype = if half { DType::FP16 } else { DType::FP32 };
             // The time does not depend on the values, so the pages are zeros.
             let shape = [pages, KV_HEADS, PAGE, HEAD_DIM];
@@ -90,7 +96,9 @@ fn paged(ctx: &WgpuContext, engine: &ComputeEngine, reps: usize, quick: bool) {
                     block: false,
                 })
                 .collect();
-            for (most, pass_mb) in [(8, 64), (16, 16), (16, 64), (16, 256)] {
+            // As the engine routes it, which takes rows that share their pages together
+            // on cooperative matrices, and one row after the other.
+            for (most, pass_mb) in [(None, 64), (Some(16), 64), (None, 256)] {
                 let slots = (pass_mb << 20) / (HEADS * HEAD_DIM * 4);
                 let window = (window > 0).then_some(window as u32);
                 let heads = (HEADS, HEAD_DIM);
@@ -98,7 +106,7 @@ fn paged(ctx: &WgpuContext, engine: &ComputeEngine, reps: usize, quick: bool) {
                     .expect("the pages of every row");
                 let run = |[k, v]: &[UnifiedTensor; 2]| {
                     let kv = (k, v, KV_HEADS);
-                    engine.paged_attention_in_parts(ctx, &table, &q, kv, &out, Some(most))
+                    engine.paged_attention_in_parts(ctx, &table, &q, kv, &out, most)
                 };
                 if run(&caches[0]).is_err() {
                     continue;
@@ -116,9 +124,10 @@ fn paged(ctx: &WgpuContext, engine: &ComputeEngine, reps: usize, quick: bool) {
                     .collect();
                 wall.sort_by(f64::total_cmp);
                 println!(
-                    "{{\"kernel\":\"paged\",\"sequences\":{sequences},\"rows\":{all},\"keys\":{},\"window\":{},\"half\":{half},\"most\":{most},\"pass_mb\":{pass_mb},\"us\":{:.1}}}",
+                    "{{\"kernel\":\"paged\",\"sequences\":{sequences},\"rows\":{all},\"keys\":{},\"window\":{},\"half\":{half},\"by_row\":{},\"pass_mb\":{pass_mb},\"us\":{:.1}}}",
                     position + rows,
                     window.unwrap_or(0),
+                    most.is_some(),
                     wall[wall.len() / 2],
                 );
             }

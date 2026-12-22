@@ -629,6 +629,20 @@ impl ComputeEngine {
         [a, b, out]: [&UnifiedTensor; 3],
         ep: Epilogue,
     ) -> Option<SmallMLaunch> {
+        // A weight that takes its inputs in 8 bits: matrices of bytes where the device has
+        // them, else any kernel below with the inputs rounded before it.
+        let rounded;
+        let mut a = a;
+        if let Some(group) = b
+            .q4_group()
+            .filter(|_| b.inputs_in_8_bits() && matches!(layout, Layout::Plain))
+        {
+            if self.matmul_bytes(ctx, (m, k, n), [a, b, out], ep) {
+                return None;
+            }
+            rounded = self.round_to_8_bits(ctx, a, (m, k), group.size() as u32);
+            a = &rounded;
+        }
         let coop_layout = match layout {
             Layout::Plain => Some(false),
             Layout::TransposedB => Some(true),

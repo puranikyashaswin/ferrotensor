@@ -40,6 +40,7 @@ use std::time::Instant;
 
 mod autotune;
 mod autotune_cache;
+mod bytes;
 mod codes;
 #[cfg(test)]
 #[allow(clippy::expect_used, clippy::panic)]
@@ -55,6 +56,8 @@ mod tiles;
 pub(crate) use autotune::autotune_requested;
 use autotune::{candidates, TuneKey, Tuner};
 pub use autotune::{AutotuneReport, AUTOTUNE_ENV};
+use codes::Rows;
+pub(super) use codes::{rows_source, Prepared, ROWS_AT_ONCE};
 use epilogue::{poison, store_fragment};
 pub(super) use epilogue::{EpilogueKind, BIAS_BINDING, FIRST_BINDING, MAX_SEGMENTS};
 use fused::params_vec4s;
@@ -62,7 +65,7 @@ pub(super) use fused::{params_vec4s as kind_params_vec4s, reference_source};
 use loader::Q4_SCALES_BINDING;
 pub(super) use loader::{LoaderKind, WeightKind, MAX_SOURCES, SOURCE_BINDING};
 use mainloop::main_loop;
-use plan::{grid_fits, plan, plan_fused, plan_metal, plan_q4, split_k};
+use plan::{grid_fits, plan, plan_codes, plan_fused, plan_metal, plan_q4, split_k};
 use tiles::PAD;
 pub use tiles::{CoopConfig, CoopTile};
 
@@ -178,6 +181,11 @@ pub(super) struct CoopKey {
 pub(super) struct Coop {
     /// By key and whether the module was compiled without bounds checks.
     kernels: Mutex<HashMap<(CoopKey, bool), Arc<Kernel>>>,
+    /// The passes that prepare the rows of `a` for the kernels that multiply codes, by
+    /// the group size of the weight and what they round to.
+    rows: Mutex<HashMap<(u32, Rows), Arc<Kernel>>>,
+    /// Whether the device multiplies matrices of bytes (see `bytes.rs`).
+    bytes: bool,
     /// The reduction passes of split fused products, by epilogue.
     fused_reduce: Mutex<HashMap<EpilogueKind, Arc<Kernel>>>,
     /// One `u32` counter of staging threads that clamped an `a` value (or a
@@ -206,6 +214,9 @@ pub(super) struct Coop {
     immediates: bool,
     /// Whether shaders have 16-bit integers.
     int16: bool,
+    /// Whether the fragments can accumulate in f16, as the kernels that multiply codes
+    /// do.
+    f16_sums: bool,
     /// The autotuner; `None` unless `FERROTENSOR_AUTOTUNE` asks for it on a
     /// device that routes matmuls here and times dispatches.
     tuner: Option<Mutex<Tuner>>,
@@ -237,11 +248,12 @@ pub(crate) fn coop_check_failed(ctx: &WgpuContext) -> bool {
 }
 
 /// The kernel `tile` runs a product with `b` stored as `weight` (a 4-bit one in
-/// groups of `q4_group` codes) and staged with `sb` orientation `sb_t`, `a` read
+/// groups of `q4_group` codes, against rows rounded to `rows` where `tile` multiplies
+/// them) and staged with `sb` orientation `sb_t`, `a` read
 /// by `loader` (`Plain` or `TransposedA`), and K and N of `(k, n)`.
 fn coop_key(
     tile: CoopTile,
-    (weight, q4_group): (WeightKind, u32),
+    (weight, q4_group, rows): (WeightKind, u32, Rows),
     (sb_t, loader): (bool, LoaderKind),
     (k, n): (u32, u32),
 ) -> CoopKey {
@@ -249,6 +261,7 @@ fn coop_key(
     let weight = match weight {
         WeightKind::Q4 { .. } if tile.codes > 0 => WeightKind::Q4Codes {
             lg: q4_group.trailing_zeros() as u8,
+            rows,
         },
         WeightKind::Q4 { .. } => WeightKind::Q4 {
             words: loader::q4_load_words(tile, b_row, q4_group),
@@ -271,7 +284,7 @@ fn coop_key(
 
 /// `src` with its parameters moved to immediates. The `enable` directives
 /// must stay first in the module, so only the text after them is rewritten.
-pub(super) fn immediate_source(src: &str) -> String {
+pub(in crate::engine) fn immediate_source(src: &str) -> String {
     const LAST_ENABLE: &str = "enable wgpu_cooperative_matrix;\n";
     let split = src.find(LAST_ENABLE).map_or(0, |at| at + LAST_ENABLE.len());
     let (directives, body) = src.split_at(split);
@@ -327,6 +340,7 @@ impl Coop {
         );
         Self {
             kernels: Mutex::new(HashMap::new()),
+            rows: Mutex::new(HashMap::new()),
             fused_reduce: Mutex::new(HashMap::new()),
             overflows: UnifiedTensor::zeros(ctx, &[1]),
             frag,
@@ -340,6 +354,8 @@ impl Coop {
             max_threads: profile.max_workgroup_threads,
             immediates: ctx.uses_immediates(),
             int16: ctx.device.features().contains(wgpu::Features::SHADER_I16),
+            f16_sums: profile.coop_f16_sums,
+            bytes: profile.coop_bytes,
             tuner: tuner.map(Mutex::new),
             #[cfg(test)]
             emulated: false,
@@ -459,8 +475,31 @@ impl Coop {
     /// orientation `sb_t`, a 4-bit one in groups of `group` codes and any other
     /// with a `group` of 0. Only a tile that multiplies codes is particular.
     fn takes(&self, tile: CoopTile, (group, k): (u32, u32), sb_t: bool) -> bool {
-        tile.codes == 0
-            || (self.frag == Frag::Sixteen && sb_t && group > 0 && codes::runs(tile, group, k))
+        tile.codes == 0 || (self.f16_sums && self.runs_codes(tile, (group, k), sb_t))
+    }
+
+    /// As [`takes`](Self::takes) for a tile that multiplies codes, whatever the numbers
+    /// of its matrices.
+    fn runs_codes(&self, tile: CoopTile, (group, k): (u32, u32), sb_t: bool) -> bool {
+        self.frag == Frag::Sixteen && sb_t && group > 0 && codes::runs(tile, group, k)
+    }
+
+    /// Whether matrices of bytes run a product with `tile` against a weight whose rows of
+    /// `k` codes, staged with orientation `sb_t`, are in groups of `group`.
+    fn takes_bytes(&self, tile: CoopTile, (group, k): (u32, u32), sb_t: bool) -> bool {
+        self.bytes
+            && tile.codes > 0
+            && tile.threads() <= self.max_threads
+            && codes::workgroup_bytes(tile, Rows::Eight) <= self.max_bytes
+            && self.runs_codes(tile, (group, k), sb_t)
+    }
+
+    /// Whether loops stand in for the cooperative matrices.
+    fn emulated(&self) -> bool {
+        #[cfg(test)]
+        return self.emulated;
+        #[cfg(not(test))]
+        false
     }
 
     /// The compiled kernel for `key`, for a product of `rows` output rows.
@@ -486,7 +525,9 @@ impl Coop {
         let mut cache = self.kernels.lock().unwrap_or_else(PoisonError::into_inner);
         Arc::clone(cache.entry((key, unchecked)).or_insert_with(|| {
             let mut src = match key.weight {
-                WeightKind::Q4Codes { lg } => codes::source(key, u32::from(lg), self.int16),
+                WeightKind::Q4Codes { lg, rows } => {
+                    codes::source(key, (u32::from(lg), rows), self.int16)
+                }
                 _ => source_with(key, self.frag),
             };
             if self.immediates {
@@ -495,6 +536,16 @@ impl Coop {
             #[cfg(test)]
             if self.emulated {
                 src = emulate::emulated(&src);
+            }
+            let eight = matches!(
+                key.weight,
+                WeightKind::Q4Codes {
+                    rows: Rows::Eight,
+                    ..
+                }
+            );
+            if eight && !self.emulated() {
+                return Arc::new(bytes::kernel(ctx, &src, self.immediates));
             }
             let checks = if unchecked {
                 ShaderChecks {
@@ -617,6 +668,24 @@ impl ComputeEngine {
         self.coop.as_ref().map(|coop| &coop.overflows)
     }
 
+    /// Whether the cooperative matrices are those of 16x16 that a kernel of
+    /// [`coop_text`](Self::coop_text) needs.
+    pub(super) fn coop_sixteen(&self) -> bool {
+        self.coop.as_ref().is_some_and(|c| c.frag == Frag::Sixteen)
+    }
+
+    /// The text of a kernel on 16x16 matrices outside this module as this device takes it.
+    pub(super) fn coop_text(&self, mut src: String) -> String {
+        if self.immediates {
+            src = immediate_source(&src);
+        }
+        #[cfg(test)]
+        if self.coop.as_ref().is_some_and(|c| c.emulated) {
+            src = emulate::emulated(&src);
+        }
+        src
+    }
+
     /// Whether [`matmul_run`](Self::matmul_run) sends an `m x k x n` product
     /// against a `dtype` weight to the cooperative-matrix kernel.
     pub(super) fn coop_routes(&self, dtype: DType, (m, k, n): (u32, u32, u32)) -> bool {
@@ -687,7 +756,15 @@ impl ComputeEngine {
         let dims = (*m as u32, *k as u32, *n as u32);
         let sb_t = sb_transposed(weight, transposed_b);
         let group = b.q4_group().map_or(0, |g| g.size() as u32);
-        let fits = |t: CoopTile| coop.fits(t, sb_t) && coop.takes(t, (group, dims.1), sb_t);
+        // A weight that takes its inputs in 8 bits runs on matrices of bytes alone here.
+        let bytes = b.inputs_in_8_bits() && !transposed_b;
+        let fits = |t: CoopTile| {
+            if bytes {
+                coop.takes_bytes(t, (group, dims.1), sb_t)
+            } else {
+                coop.fits(t, sb_t) && coop.takes(t, (group, dims.1), sb_t)
+            }
+        };
         let config = match config {
             Some(c) if fits(c.tile) && grid_fits(c.tile, dims.0, dims.2, c.split) => Some(c),
             Some(c) => {
@@ -704,15 +781,42 @@ impl ComputeEngine {
                 "matmul_coop_into: no tile fits {m} x {n} on this device"
             ));
         };
+        let rows = if bytes { Rows::Eight } else { Rows::Half };
         self.matmul_coop_run(
             ctx,
-            (transposed_b, LoaderKind::Plain),
+            (transposed_b, LoaderKind::Plain, rows),
             dims,
             [a, b, out],
             (config, None),
             ep,
         )
         .ok_or_else(|| "matmul_coop_into: no cooperative-matrix kernel".into())
+    }
+
+    /// Records `a[M, K] @ b[K, N]` against a 4-bit weight on matrices of bytes, its rows
+    /// rounded to 8 bits; false (recording nothing) when the device has none, the
+    /// product has a single row, or no tile fits.
+    pub(super) fn matmul_bytes(
+        &self,
+        ctx: &WgpuContext,
+        dims: (u32, u32, u32),
+        tensors: [&UnifiedTensor; 3],
+        ep: Epilogue,
+    ) -> bool {
+        let Some(coop) = self.coop.as_ref() else {
+            return false;
+        };
+        if !coop.bytes || !self.coop_routes(tensors[1].dtype, dims) {
+            return false;
+        }
+        let group = tensors[1].q4_group().map_or(0, |g| g.size() as u32);
+        let fits = |t: CoopTile| coop.takes_bytes(t, (group, dims.1), true);
+        let Some(config) = plan_codes(dims, coop.target, fits) else {
+            return false;
+        };
+        let kinds = (false, LoaderKind::Plain, Rows::Eight);
+        self.matmul_coop_run(ctx, kinds, dims, tensors, (config, None), ep)
+            .is_some()
     }
 
     /// Records the cooperative-matrix matmul, with `a` read by `loader`
@@ -754,7 +858,7 @@ impl ComputeEngine {
         );
         self.matmul_coop_run(
             ctx,
-            (transposed_b, loader),
+            (transposed_b, loader, Rows::Half),
             dims,
             tensors,
             (config, tune),
@@ -869,15 +973,54 @@ impl ComputeEngine {
         Some(tuner.report())
     }
 
+    /// Records the pass that prepares `a` (`[m, k]`) for the kernel of `tile` that
+    /// multiplies the codes of a weight in groups of `group`: its rows rounded to `to`,
+    /// and the factors and sums of each group of them.
+    fn coop_rows(
+        &self,
+        ctx: &WgpuContext,
+        coop: &Coop,
+        a: &UnifiedTensor,
+        (m, k): (u32, u32),
+        (tile, group, to): (CoopTile, u32, Rows),
+    ) -> (UnifiedTensor, UnifiedTensor) {
+        let kernel = {
+            let mut cache = coop.rows.lock().unwrap_or_else(PoisonError::into_inner);
+            Arc::clone(cache.entry((group, to)).or_insert_with(|| {
+                let mut src = codes::rows_source(group, Prepared::For(to));
+                if coop.immediates {
+                    src = super::immediate_params(&src);
+                }
+                let module = ctx.shader_checks().module(&ctx.device, "coop_rows", src);
+                Arc::new(Kernel::new(ctx, &module, "coop_rows"))
+            }))
+        };
+        let dims = (m as usize, k as usize);
+        let (rows, sums) = codes::rows_len(dims, tile.bm as usize, group as usize, to);
+        let rows = UnifiedTensor::empty(ctx, &[rows]);
+        let sums = UnifiedTensor::empty(ctx, &[sums]);
+        let params = uniform(ctx, bytemuck::cast_slice(&[m, k, tile.bm, tile.bk]));
+        let entries: [(u32, &dyn Arg); 4] = [
+            (0, a.buffer()),
+            (1, rows.buffer()),
+            (2, sums.buffer()),
+            (3, &params),
+        ];
+        let groups = (k / group, m.div_ceil(codes::ROWS_AT_ONCE), 1);
+        self.run(ctx, &kernel, &entries, groups);
+        (rows, sums)
+    }
+
     /// Records `config` for the product: one pass that applies `ep`, or with
     /// K split, one pass of partial sums and the reduction that adds them in
     /// slice order and applies `ep`. The dispatches carry the autotuner's
     /// sample id `tune` when the run is a timing. Returns the configuration
-    /// that ran, or `None` (recording nothing) without the kernel.
+    /// that ran, or `None` (recording nothing) without the kernel. A tile that multiplies
+    /// codes does so against rows rounded to `rows`.
     fn matmul_coop_run(
         &self,
         ctx: &WgpuContext,
-        (transposed_b, loader): (bool, LoaderKind),
+        (transposed_b, loader, rows): (bool, LoaderKind, Rows),
         (m, k, n): (u32, u32, u32),
         [a, b, out]: [&UnifiedTensor; 3],
         (config, tune): (CoopConfig, Option<u64>),
@@ -888,7 +1031,7 @@ impl ComputeEngine {
         let sb_t = sb_transposed(weight, transposed_b);
         let tile = config.tile;
         let q4_group = b.q4_group().map_or(0, |g| g.size() as u32);
-        let key = coop_key(tile, (weight, q4_group), (sb_t, loader), (k, n));
+        let key = coop_key(tile, (weight, q4_group, rows), (sb_t, loader), (k, n));
         let step = match key.weight {
             WeightKind::Q4Codes { .. } => codes::slice_step(tile, q4_group),
             _ => tile.bk,
@@ -916,7 +1059,10 @@ impl ComputeEngine {
             entry: "matmul_coop",
             layout: match (loader, key.weight, transposed_b) {
                 (LoaderKind::TransposedA, _, _) => "aT@b",
-                (_, WeightKind::Q4Codes { .. }, _) => "a@b(q4 codes)",
+                (_, WeightKind::Q4Codes { rows, .. }, _) => match rows {
+                    Rows::Half => "a@b(q4 codes)",
+                    Rows::Eight => "a@b(q4 codes, 8-bit rows)",
+                },
                 (_, WeightKind::F16, false) => "a@b",
                 (_, WeightKind::F16, true) => "a@bT",
                 (_, WeightKind::Q4 { .. }, false) => "a@b(q4)",
@@ -927,13 +1073,19 @@ impl ComputeEngine {
             size_class: if m <= 256 { "m<=256" } else { "m>256" },
         };
         let (gx, gy) = tile.groups(m, n);
+        let prepared = matches!(key.weight, WeightKind::Q4Codes { .. })
+            .then(|| self.coop_rows(ctx, coop, a, (m, k), (tile, q4_group, rows)));
         let product = |out: &UnifiedTensor, split: u32| {
+            let (rows, count) = match &prepared {
+                Some((rows, sums)) => (rows, sums),
+                None => (a, &coop.overflows),
+            };
             let mut entries: Vec<(u32, &dyn Arg)> = vec![
-                (0, a.buffer()),
+                (0, rows.buffer()),
                 (1, b.buffer()),
                 (2, out.buffer()),
                 (3, &params),
-                (4, coop.overflows.buffer()),
+                (codes::SUMS_BINDING, count.buffer()),
             ];
             let scales = match key.weight {
                 WeightKind::Q4 { words } => words > 1,

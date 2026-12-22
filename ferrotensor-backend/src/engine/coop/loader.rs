@@ -1,5 +1,6 @@
 //! Staging `a` and `b` from global memory into workgroup memory.
 
+use super::codes::Rows;
 use super::{CoopKey, CoopTile};
 
 /// How the weight matrix `b` is stored in global memory before staging into
@@ -21,6 +22,8 @@ pub(in crate::engine) enum WeightKind {
     Q4Codes {
         /// log2 of the group size.
         lg: u8,
+        /// What the rows of `a` are rounded to.
+        rows: Rows,
     },
     /// 8-bit symmetric weights ([`crate::q8`]): 4 signed `i8` codes per `u32`
     /// in blocks of 32 followed by packed f16 scales. Logical `[K, N]` is
