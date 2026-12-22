@@ -17,7 +17,18 @@ use std::sync::OnceLock;
 
 /// The shader of this module.
 pub(super) fn source() -> String {
-    include_str!("../shaders/moe_experts.wgsl").replace("\r\n", "\n")
+    with_format(include_str!("../shaders/moe_q4_format.wgsl"))
+}
+
+/// The shader for slots of [`ExpertEncoding::Fp4`], whose 4-bit kernels read that format.
+fn fp4_source() -> String {
+    with_format(include_str!("../shaders/moe_fp4_format.wgsl"))
+}
+
+fn with_format(format: &str) -> String {
+    include_str!("../shaders/moe_experts.wgsl")
+        .replace("%MO_4BIT%", format)
+        .replace("\r\n", "\n")
 }
 
 /// Rows of an output a workgroup covers, fixed by the shader.
@@ -36,9 +47,27 @@ pub(super) struct MoeKernels {
     gate_up_q4: Kernel,
     down_q4: Kernel,
     scalar_gate: Kernel,
+    /// The two 4-bit kernels for slots of [`ExpertEncoding::Fp4`], compiled the first time
+    /// such a slot runs.
+    fp4: OnceLock<Result<[Kernel; 2], String>>,
 }
 
 impl MoeKernels {
+    /// The gate-and-up and the down kernel for slots of [`ExpertEncoding::Fp4`].
+    fn fp4(&self, ctx: &WgpuContext, immediates: bool) -> Result<&[Kernel; 2], String> {
+        let compile = || {
+            let mut src = fp4_source();
+            if immediates {
+                src = immediate_params(&src);
+            }
+            let checks = ctx.shader_checks();
+            let module = ctx.catch_errors(|| checks.module(&ctx.device, "moe_experts_fp4", src))?;
+            let names = ["moe_gate_up_q4", "moe_down_q4"];
+            ctx.catch_errors(|| names.map(|name| Kernel::new(ctx, &module, name)))
+        };
+        self.fp4.get_or_init(compile).as_ref().map_err(Clone::clone)
+    }
+
     /// Compiles every entry point, or returns why the device refused them.
     fn compile(ctx: &WgpuContext, immediates: bool) -> Result<Self, String> {
         let mut src = source();
@@ -53,6 +82,7 @@ impl MoeKernels {
             gate_up_q4: Kernel::new(ctx, &module, "moe_gate_up_q4"),
             down_q4: Kernel::new(ctx, &module, "moe_down_q4"),
             scalar_gate: Kernel::new(ctx, &module, "moe_scalar_gate"),
+            fp4: OnceLock::new(),
         })
     }
 }
@@ -78,7 +108,15 @@ pub enum ExpertEncoding {
         /// Weights per scale and minimum; one of `Q4Group::SIZES`.
         group: u32,
     },
+    /// FP4 (E2M1) with a power of two for every [`FP4_GROUP`] weights of a row, as
+    /// DeepSeek-V4's experts are published: the gate, up and down matrices one after the
+    /// other, each the bytes of its values, two to a byte, and then those of its scales
+    /// (E8M0).
+    Fp4,
 }
+
+/// Weights of a row that share a scale in [`ExpertEncoding::Fp4`].
+pub const FP4_GROUP: usize = 32;
 
 /// The alignment of each section of a [`ExpertEncoding::Q4`] entry, the same
 /// as `SECTION_ALIGN` of the FerroPack format.
@@ -90,7 +128,13 @@ impl ExpertEncoding {
         match self {
             Self::F16 => 6 * inter * hidden,
             Self::Q4 { group } => 3 * Self::q4_section_bytes(hidden, inter, group as usize),
+            Self::Fp4 => 3 * Self::fp4_matrix_bytes(hidden, inter),
         }
+    }
+
+    /// Bytes of one matrix of an expert in [`Fp4`](Self::Fp4), values and scales.
+    pub fn fp4_matrix_bytes(hidden: usize, inter: usize) -> usize {
+        hidden * inter / 2 + hidden * inter / FP4_GROUP
     }
 
     /// Bytes from the start of one section of a q4 entry to the start of the
@@ -170,6 +214,13 @@ impl ExpertSlots {
                 ));
             }
         }
+        if encoding == ExpertEncoding::Fp4
+            && (!hidden.is_multiple_of(FP4_GROUP) || !inter.is_multiple_of(FP4_GROUP))
+        {
+            return Err(format!(
+                "hidden {hidden} and inter {inter} must be multiples of {FP4_GROUP} for FP4"
+            ));
+        }
         let bytes = (slots * encoding.slot_bytes(hidden, inter)) as u64;
         let limits = ctx.device.limits();
         let limit = limits
@@ -187,7 +238,7 @@ impl ExpertSlots {
             ExpertEncoding::F16 => {
                 UnifiedTensor::empty_unpooled(ctx, &[slots, 3 * inter * hidden], DType::FP16)
             }
-            ExpertEncoding::Q4 { .. } => UnifiedTensor::empty_unpooled(
+            ExpertEncoding::Q4 { .. } | ExpertEncoding::Fp4 => UnifiedTensor::empty_unpooled(
                 ctx,
                 &[slots, encoding.slot_bytes(hidden, inter) / 4],
                 DType::FP32,
@@ -651,6 +702,7 @@ fn expert_params(
             group,
             ExpertEncoding::q4_section_bytes(h, i, group as usize) / 4,
         ),
+        ExpertEncoding::Fp4 => (FP4_GROUP as u32, ExpertEncoding::fp4_matrix_bytes(h, i) / 4),
     };
     Ok(uniform(
         ctx,
@@ -794,9 +846,12 @@ impl ComputeEngine {
                 ],
                 groups,
             ),
-            ExpertEncoding::Q4 { .. } => self.run(
+            ExpertEncoding::Q4 { .. } | ExpertEncoding::Fp4 => self.run(
                 ctx,
-                &kernels.gate_up_q4,
+                match slots.encoding {
+                    ExpertEncoding::Fp4 => &kernels.fp4(ctx, self.immediates)?[0],
+                    _ => &kernels.gate_up_q4,
+                },
                 &[
                     (0, &params),
                     (1, x.buffer()),
@@ -847,9 +902,12 @@ impl ComputeEngine {
                 ],
                 (rows, 1, 1),
             ),
-            ExpertEncoding::Q4 { .. } => self.run(
+            ExpertEncoding::Q4 { .. } | ExpertEncoding::Fp4 => self.run(
                 ctx,
-                &kernels.down_q4,
+                match slots.encoding {
+                    ExpertEncoding::Fp4 => &kernels.fp4(ctx, self.immediates)?[1],
+                    _ => &kernels.down_q4,
+                },
                 &[
                     (0, &params),
                     (3, ids.buffer()),

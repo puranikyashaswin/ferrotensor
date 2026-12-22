@@ -99,7 +99,7 @@ fn every_layer_gives_what_the_released_formula_gives() {
     let expected = Expected::open(&dir.join("expected.safetensors"));
     let (multipliers, shape) = expected.integers("hash_multipliers");
     let multipliers: Vec<Vec<i64>> = multipliers.chunks(shape[1]).map(<[i64]>::to_vec).collect();
-    let load = |layers, experts| {
+    let load = |gpu: &common::Gpu, layers, experts| {
         let (on, m) = ((&gpu.ctx, &gpu.engine), multipliers.clone());
         DeepseekText::load(on, &checkpoint, &config, m, (layers, experts)).unwrap()
     };
@@ -113,7 +113,7 @@ fn every_layer_gives_what_the_released_formula_gives() {
     let compressed: Vec<i64> = ids.iter().map(|&id| map[id as usize]).collect();
     let pad = map[2];
     // Slots for all experts.
-    let model = load(0..config.n_layers, config.n_routed_experts);
+    let model = load(&gpu, 0..config.n_layers, config.n_routed_experts);
     let hashes = model.hashes(&compressed, pad);
     let want: Vec<u64> = expected
         .integers("hash_ids")
@@ -147,17 +147,20 @@ fn every_layer_gives_what_the_released_formula_gives() {
             "{level}: {far}, {:?}",
             check.worst
         );
-        // The same bits from two runs of layers, cut where the second reads the store and the
-        // choice of the first, with room for as many experts as a token needs.
+        // The same bits from two runs of layers on two devices, cut where the second reads the
+        // store and the choice of the first, with room for as many experts as a token needs.
+        let other = common::gpu();
+        other.engine.set_coop_routed(false);
         let few = config.n_activated_experts;
-        let (one, two) = (load(0..3, few), load(3..config.n_layers, few));
+        let one = load(&gpu, 0..3, few);
+        let two = load(&other, 3..config.n_layers, few);
         let nothing = &mut |_: &str, _: Seen<'_>| Ok(());
-        let handed = one
-            .run(one.start(&ids).unwrap(), &hashes, rounded, nothing)
-            .unwrap();
+        let start = one.start(&ids).unwrap();
+        let handed = one.run(start, &hashes, rounded, nothing).unwrap();
         let handed = two.run(handed, &hashes, rounded, nothing).unwrap();
-        let cut = pollster::block_on(two.logits(&handed).unwrap().to_vec(&gpu.ctx)).unwrap();
-        assert_eq!(cut, logits, "{level}: in two runs of layers");
+        let cut = two.logits(&handed).unwrap();
+        let cut = pollster::block_on(cut.to_vec(&other.ctx)).unwrap();
+        assert_eq!(cut, logits, "{level}: in two runs of layers on two devices");
     }
 }
 

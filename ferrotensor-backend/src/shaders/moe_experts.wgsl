@@ -87,16 +87,9 @@ fn mo_load(i: u32) -> vec4<f32> {
     return vec4<f32>(unpack2x16float(w.x), unpack2x16float(w.y));
 }
 
-// The dot product of x (eight values, two vec4, with precomputed sum `x_sum`)
-// with the eight codes of word `w`, decoded with the scale and minimum word `sm`.
-fn mo_q4_dot(w: u32, sm: u32, x0: vec4<f32>, x1: vec4<f32>, x_sum: f32) -> f32 {
-    let sc = unpack2x16float(sm);
-    let q0 = vec4<f32>(
-        f32(w & 15u), f32((w >> 4u) & 15u), f32((w >> 8u) & 15u), f32((w >> 12u) & 15u));
-    let q1 = vec4<f32>(
-        f32((w >> 16u) & 15u), f32((w >> 20u) & 15u), f32((w >> 24u) & 15u), f32(w >> 28u));
-    return (dot(x0, q0) + dot(x1, q1)) * sc.x + x_sum * sc.y;
-}
+// mo_4bit_scale and mo_4bit_dot, for the format of the slots: moe_q4_format.wgsl or
+// moe_fp4_format.wgsl.
+%MO_4BIT%
 
 // silu(g) = g / (1 + exp(-g)), with the exponent held to +-40.
 fn mo_silu(g: f32) -> f32 {
@@ -207,9 +200,9 @@ fn moe_gate_up_q4(
             let x0 = mo_x[p.x_off / 4u + 2u * c];
             let x1 = mo_x[p.x_off / 4u + 2u * c + 1u];
             let x_sum = dot(x0 + x1, vec4<f32>(1.0));
-            g_sum += mo_q4_dot(mo_qw[base + word], mo_qw[base + codes + group], x0, x1, x_sum);
+            g_sum += mo_4bit_dot(mo_qw[base + word], mo_4bit_scale(base + codes, group), x0, x1, x_sum);
             let up = base + p.up_words;
-            u_sum += mo_q4_dot(mo_qw[up + word], mo_qw[up + codes + group], x0, x1, x_sum);
+            u_sum += mo_4bit_dot(mo_qw[up + word], mo_4bit_scale(up + codes, group), x0, x1, x_sum);
         }
     }
     mo_gred[lid] = g_sum;
@@ -248,8 +241,8 @@ fn moe_down_q4(
                 let x0 = mo_act_r[j * i4 + 2u * c];
                 let x1 = mo_act_r[j * i4 + 2u * c + 1u];
                 let x_sum = dot(x0 + x1, vec4<f32>(1.0));
-                part += mo_q4_dot(
-                    mo_qw[base + word], mo_qw[base + codes + word * 8u / p.group], x0, x1, x_sum);
+                part += mo_4bit_dot(
+                    mo_qw[base + word], mo_4bit_scale(base + codes, word * 8u / p.group), x0, x1, x_sum);
             }
             sum += mo_wt[j] * part;
         }
