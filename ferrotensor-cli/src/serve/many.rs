@@ -13,7 +13,7 @@ use super::{
     fit_reply, send_api_error, ApiError, ApiResult, ChatRequest, IdGenerator, ReplyTransport,
     CLIENT_CHECK_TOKENS, REPLY_WRITE_TIMEOUT,
 };
-use crate::Result;
+use crate::{unmet, Result};
 use ferrotensor_autograd::Tensor;
 use ferrotensor_backend::{ComputeEngine, TopAsk, TopRow, UnifiedTensor, WgpuContext};
 use ferrotensor_graph::paged::{Conversations, PagedModel, Part, Refused, Sequence};
@@ -279,13 +279,64 @@ pub(super) struct Floor<'a> {
     /// The ids that end a reply.
     pub(super) stop: Vec<u32>,
     pub(super) shares: Shares,
+    /// Whether the states of prompts and replies are kept for later ones.
+    pub(super) keep: bool,
     pub(super) vocab: usize,
     /// The count of f16 overflows seen so far (see
     /// [`ComputeEngine::coop_f16_overflows`]).
     pub(super) overflows: u32,
 }
 
+/// The rows of the steps that [`Floor::warm_up`] runs: one for each kernel that the
+/// products of a step are routed to by their number of rows.
+const WARM_UP: [usize; 5] = [1, 4, 20, 100, 300];
+
 impl Floor<'_> {
+    /// Runs a few steps on tokens of no meaning, so that every kernel is compiled before
+    /// the first request, and a model that this device cannot run is found out.
+    ///
+    /// # Errors
+    /// What the device refuses.
+    pub(super) fn warm_up(&mut self) -> Result<()> {
+        let context = self.cache.limits().context;
+        let fits = |rows: &usize| rows + 1 < context;
+        let total: usize = WARM_UP.iter().filter(|rows| fits(rows)).sum();
+        let ids = vec![0; total.min(context - 1).max(1)];
+        let begin = self.cache.begin(self.engine, &ids, ids.len());
+        let begin = begin.map_err(|e| format!("the cache has no room to warm up: {e:?}"))?;
+        let mut sequence = begin.sequence;
+        for rows in WARM_UP.into_iter().filter(fits) {
+            let at = sequence.len();
+            let ids = &ids[at..ids.len().min(at + rows)];
+            if ids.is_empty() {
+                break;
+            }
+            let mut parts = [Part {
+                sequence: &mut sequence,
+                ids,
+                logits: true,
+            }];
+            let ask = TopAsk {
+                values: 1,
+                temperature: 1.0,
+            };
+            let ctx = self.ctx;
+            let ran = ctx.catch_errors(|| self.forward(&mut parts, &[ask]));
+            ran.map_err(|e| {
+                // The device's message goes over several lines.
+                let lines = e.lines().map(str::trim).filter(|l| !l.is_empty());
+                let e: Vec<&str> = lines.filter(|l| *l != "Caused by:").collect();
+                unmet(format!(
+                    "this device cannot run the model: {}",
+                    e.join(": ")
+                ))
+            })??;
+            self.cache.advance(&mut parts);
+        }
+        self.cache.finish(sequence);
+        Ok(())
+    }
+
     /// Answers the requests of `asks` until its senders are gone.
     ///
     /// # Errors
@@ -479,7 +530,7 @@ impl Floor<'_> {
     fn settle(&mut self, running: &mut Vec<Running>, tokens: &[(usize, u32)]) {
         for &(i, id) in tokens {
             let run = &mut running[i];
-            if run.last.is_none() {
+            if run.last.is_none() && self.keep {
                 self.cache.keep(&run.sequence);
             }
             run.last = Some(id);
@@ -489,7 +540,7 @@ impl Floor<'_> {
         running.retain_mut(|run| {
             let token = new.next_if(|(at, _)| *at == i).map(|&(_, id)| id);
             i += 1;
-            if run.branch == Some(run.sequence.len()) {
+            if run.branch == Some(run.sequence.len()) && self.keep {
                 self.cache.keep_branch(&run.sequence);
                 run.branch = None;
             }
@@ -510,7 +561,9 @@ impl Floor<'_> {
                 return true;
             }
             // What is there is worth keeping also when the client left: it may ask again.
-            self.cache.keep(&run.sequence);
+            if self.keep {
+                self.cache.keep(&run.sequence);
+            }
             self.cache.finish(std::mem::take(&mut run.sequence));
             false
         });

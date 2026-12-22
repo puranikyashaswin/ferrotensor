@@ -9,6 +9,12 @@
 //! on the kernel the router picks (`"router"`) and on the split decode kernels
 //! (`"split"`) with 1, 2, 4 and 8 query rows a workgroup, for the prompt in passes
 //! of 32, 64 and 128 rows.
+//! With `--paged` it times the kernels for a cache in pages instead: one token of 1,
+//! 16 and 32 sequences that stand at 2,000 or 16,000 positions with pages of their
+//! own, and 256 rows of one prompt. `half` says whether the cache is f16, `most` how
+//! many query heads a workgroup takes at most, and `pass_mb` how many megabytes of
+//! partial outputs a pass may have.
+//!
 //! `--quick` runs one small case. `--reps N` (default 5) sets how many batches
 //! of calls the median is taken of; each batch goes over 8 caches, as a decode
 //! step goes over the caches of its layers.
@@ -20,7 +26,9 @@
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
-use ferrotensor_backend::{AttentionOptions, ComputeEngine, UnifiedTensor, WgpuContext};
+use ferrotensor_backend::{
+    AttentionOptions, ComputeEngine, DType, PagedRows, PagedSpan, UnifiedTensor, WgpuContext, PAGE,
+};
 use std::time::Instant;
 
 const HEADS: usize = 32;
@@ -42,6 +50,81 @@ fn values(n: usize, seed: u64) -> Vec<f32> {
         .collect()
 }
 
+/// Times the attention over pages: the sequences of a case with their positions and
+/// rows, and the window.
+fn paged(ctx: &WgpuContext, engine: &ComputeEngine, reps: usize, quick: bool) {
+    let cases: &[(usize, usize, usize, usize)] = if quick {
+        &[(3, 200, 1, 100)]
+    } else {
+        &[
+            (1, 2000, 1, 2048),
+            (16, 2000, 1, 2048),
+            (32, 2000, 1, 2048),
+            (16, 16_000, 1, 0),
+            (32, 16_000, 1, 0),
+            (1, 2000, 256, 2048),
+        ]
+    };
+    for &(sequences, position, rows, window) in cases {
+        let of_one = (position + rows).div_ceil(PAGE);
+        let pages = sequences * of_one;
+        for half in [false, true] {
+            let dtype = if half { DType::FP16 } else { DType::FP32 };
+            // The time does not depend on the values, so the pages are zeros.
+            let shape = [pages, KV_HEADS, PAGE, HEAD_DIM];
+            let caches: Vec<[UnifiedTensor; 2]> = (0..CACHES / 2)
+                .map(|_| [0, 1].map(|_| UnifiedTensor::empty_unpooled(ctx, &shape, dtype)))
+                .collect();
+            let all = sequences * rows;
+            let shape = [all, HEADS, HEAD_DIM];
+            let q = UnifiedTensor::new(ctx, &values(all * HEADS * HEAD_DIM, 99), &shape);
+            let out = UnifiedTensor::zeros(ctx, &shape);
+            let places: Vec<u32> = (0..pages as u32).collect();
+            let spans: Vec<PagedSpan<'_>> = places
+                .chunks(of_one)
+                .map(|pages| PagedSpan {
+                    position,
+                    rows,
+                    first_page: 0,
+                    pages,
+                })
+                .collect();
+            for (most, pass_mb) in [(8, 64), (16, 16), (16, 64), (16, 256)] {
+                let slots = (pass_mb << 20) / (HEADS * HEAD_DIM * 4);
+                let window = (window > 0).then_some(window as u32);
+                let heads = (HEADS, HEAD_DIM);
+                let table = PagedRows::in_passes(ctx, &spans, window, heads, slots)
+                    .expect("the pages of every row");
+                let run = |[k, v]: &[UnifiedTensor; 2]| {
+                    let kv = (k, v, KV_HEADS);
+                    engine.paged_attention_in_parts(ctx, &table, &q, kv, &out, Some(most))
+                };
+                if run(&caches[0]).is_err() {
+                    continue;
+                }
+                ctx.synchronize();
+                let mut wall: Vec<f64> = (0..reps.max(1))
+                    .map(|_| {
+                        let start = Instant::now();
+                        for cache in &caches {
+                            run(cache).expect("it ran before");
+                        }
+                        ctx.synchronize();
+                        start.elapsed().as_secs_f64() * 1e6 / caches.len() as f64
+                    })
+                    .collect();
+                wall.sort_by(f64::total_cmp);
+                println!(
+                    "{{\"kernel\":\"paged\",\"sequences\":{sequences},\"rows\":{all},\"keys\":{},\"window\":{},\"half\":{half},\"most\":{most},\"pass_mb\":{pass_mb},\"us\":{:.1}}}",
+                    position + rows,
+                    window.unwrap_or(0),
+                    wall[wall.len() / 2],
+                );
+            }
+        }
+    }
+}
+
 fn main() {
     env_logger::init();
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -54,6 +137,10 @@ fn main() {
     let ctx = pollster::block_on(WgpuContext::new());
     let engine = ComputeEngine::new(&ctx);
     eprintln!("adapter: {}", ctx.adapter_info());
+    if args.iter().any(|a| a == "--paged") {
+        paged(&ctx, &engine, reps, quick);
+        return;
+    }
 
     // Query rows, the position of the first, and the window (0: none).
     let mut cases: Vec<(usize, usize, usize)> = Vec::new();

@@ -420,6 +420,16 @@ impl Conversations {
         }
     }
 
+    /// Takes `ids` into `sequence` without running them, so that a benchmark has a long
+    /// sequence at once: their keys and values are whatever the pages held.
+    #[doc(hidden)]
+    pub fn pretend(&mut self, sequence: &mut Sequence, ids: &[u32]) {
+        for ids in ids.chunks(self.limits.chunk) {
+            self.book.extend(sequence, ids.len());
+            self.book.advance(sequence, ids);
+        }
+    }
+
     /// Keeps the state of `sequence` for the next turn of its conversation.
     pub fn keep(&mut self, sequence: &Sequence) {
         self.book.keep(sequence);

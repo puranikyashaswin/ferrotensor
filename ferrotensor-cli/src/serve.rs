@@ -82,6 +82,10 @@ pub struct ServeArgs {
     /// request of a conversation runs only what is new. It grows as it is used.
     #[arg(long, default_value_t = 2.0, value_name = "GB")]
     cache_gb: f64,
+    /// Keep nothing of a prompt or a reply once it is over: every request reads its
+    /// whole prompt. For comparisons.
+    #[arg(long)]
+    no_keep: bool,
     /// The most conversations that run at once; more wait for their turn.
     #[arg(long, default_value_t = 32, value_name = "N")]
     max_batch: usize,
@@ -291,11 +295,7 @@ pub async fn run(args: ServeArgs) -> Result<()> {
         context,
         IdGenerator::new(name.clone()),
     );
-    let _acceptor = start_listener(listener, name, defaults, Counter::Many(desk))?;
-    eprintln!("listening on http://{addr}");
-    // The listener thread holds the sending side, so this runs until the process is
-    // stopped.
-    Floor {
+    let mut floor = Floor {
         model: served.model.as_ref(),
         ctx: &served.ctx,
         engine: &served.engine,
@@ -306,10 +306,16 @@ pub async fn run(args: ServeArgs) -> Result<()> {
             beside_replies: args.prompt_step,
             timeout: Duration::from_secs(args.request_timeout),
         },
+        keep: !args.no_keep,
         vocab: served.config.vocab_size,
         overflows: 0,
-    }
-    .run(&asks)
+    };
+    floor.warm_up()?;
+    let _acceptor = start_listener(listener, name, defaults, Counter::Many(desk))?;
+    eprintln!("listening on http://{addr}");
+    // The listener thread holds the sending side, so this runs until the process is
+    // stopped.
+    floor.run(&asks)
 }
 
 /// The most tokens of prompts in a step that no reply waits for.

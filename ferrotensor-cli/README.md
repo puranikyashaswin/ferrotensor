@@ -1657,43 +1657,69 @@ chunk with the token counts before `[DONE]`.
 
 | Endpoint | Answer |
 |---|---|
-| `POST /v1/chat/completions` | A `chat.completion` object with `choices[0].message`, `finish_reason` (`stop` or `length`) and `usage` (`prompt_tokens`, `completion_tokens`, `total_tokens`), or the event stream. |
+| `POST /v1/chat/completions` | A `chat.completion` object with `choices[0].message`, `finish_reason` (`stop`, `length` or `tool_calls`) and `usage` (`prompt_tokens`, `completion_tokens`, `total_tokens`, and `prompt_tokens_details.cached_tokens`, the part of the prompt that was in the cache), or the event stream. |
 | `GET /v1/models` | The one loaded model: the name of its directory, or the id as given. |
 | `GET /health` | `{"status": "ok"}`, also while a reply is being generated. |
 
-A request takes `messages` (roles `system`, `user` and `assistant`; `developer`
-counts as `system`; `content` is a string or an array of `text` parts; the last
-message must be a `user` message), `max_tokens` or `max_completion_tokens`,
-`temperature` (0 to 2), `top_p` (0 to 1), `seed`, `stop` (a string or up to four
-strings), `stream` and `stream_options`. `top_k` is an addition to the OpenAI
-API. A field that is left out takes the value of the flag of the same name
-(`--max-new-tokens`, `--temperature`, `--top-k`, `--top-p`, `--seed`). `model`
-is ignored, since one model is loaded. `n` above 1, tools, images and log
+A request takes `messages` (`content` is a string or an array of `text` parts; the
+last message must not be the assistant's), `tools`, `tool_choice` (`auto` or `none`),
+`max_tokens` or `max_completion_tokens`, `temperature` (0 to 2), `top_p` (0 to 1),
+`seed`, `stop` (a string or up to four strings), `stream`, `stream_options` and
+`reasoning_effort`. `top_k` and `chat_template_kwargs`, an object with more variables
+for the chat template such as `{"enable_thinking": false}`, are additions to the
+OpenAI API. A sampling field that is left out takes the value of the flag
+(`--temperature`, `--top-k`, `--top-p`, `--seed`), then the one in the model's
+`generation_config.json`, then 0.7, 50 and 0.9; a request without a length may use
+`--max-new-tokens`, or the whole of `--max-tokens-cap`. `model` is ignored, since one
+model is loaded. `n` above 1, a `tool_choice` that forces a call, images and log
 probabilities are not supported.
 
-The prompt is the ChatML template of `chat`, and the KV cache is kept across
-requests, so a conversation that grows by one turn runs only the new tokens.
-Requests are answered one at a time; up to 16 wait in a queue, and one more
-gets a 503. A stop string ends the decoding as soon as it appears, and the text
-before it is the reply. A client that goes away ends the decoding: a streamed
-reply notices it at the next write (a write that stalls for 5 seconds counts as
-gone), a reply that is not streamed checks the connection every 16 tokens, and a
-request whose client left while it waited in the queue is skipped. A client that
-closes only its sending side after the request counts as gone too, so keep the
+**The prompt** is written by the chat template the model is released with
+(`chat_template.jinja`, or `chat_template` in `tokenizer_config.json`), so roles, tools
+and tool results appear as the model was trained on them; a template that refuses a
+conversation answers with a 400 and its own message. The template runs in an interpreter
+for the part of Jinja2 that chat templates use. A model without a template gets ChatML,
+as in `chat`, when its tokenizer has `<|im_start|>` and `<|im_end|>`, and is refused
+otherwise.
+
+**The reply** is split as the model marks it. A tool call comes as `tool_calls` with
+the finish reason `tool_calls`, and what a model thinks before it answers as
+`reasoning_content` beside `content`. This is read from the `<think>` and `<tool_call>`
+blocks that Qwen and many other models write (the call as JSON or as `<function=...>`),
+and from the messages of Muse Glimmer; any other reply is all `content`.
+
+**Many conversations** run at once. Each step of the model takes the next token of every
+reply (at most `--max-batch`, default 32; more requests wait, up to 64 in a queue, and
+one more gets a 503) and beside them up to `--prompt-step` tokens (default 256) of the
+prompts that are still being read.
+
+**The cache.** The keys and values of all conversations share one cache of up to
+`--cache-gb` gigabytes (default 2), which grows as it is used. When a prompt has been
+read and when a reply ends, the state stays there, so the next request of the
+conversation runs only what is new, whether the client sends the reply back whole or
+without its reasoning. A request of another conversation that starts with the same
+system message and tools takes that part over. States go when their memory is needed:
+first those a conversation has gone on from, then the ones used longest ago. Layers with
+a sliding window keep the positions of their window and no more. `--no-keep` keeps
+nothing, for comparisons, and `--f32-kv-cache` stores f32 where f16 is the default.
+
+A stop string ends the decoding, and the text before it is the reply. A client that goes
+away ends it too: a streamed reply notices at the next write (a write that stalls for 5
+seconds counts as gone), one that is not streamed looks at the connection every 16 tokens.
+A client that closes only its sending side after the request counts as gone, so keep the
 connection open until the answer arrives (`curl` does).
 
-`--max-tokens-cap N` (default 2048) cuts `max_tokens` and
+`--max-tokens-cap N` (default 4096) cuts `max_tokens` and
 `max_completion_tokens` to at most `N`, whatever the request asks for.
 `--max-context N` (default 4096) is the context length of a model whose
 `config.json` has no `max_position_embeddings`; with that value or the one of
-the config, a conversation that leaves no room for one reply token gets a 400
-with the code `context_length_exceeded`, so the prompt of one request is never
-longer than the context. `--request-timeout SECS` (default 300) limits the time
+the config, or less where the cache does not hold a conversation that long (the
+server prints the length when it starts), a conversation that leaves no room for
+one reply token gets a 400 with the code `context_length_exceeded`. `--request-timeout SECS` (default 300) limits the time
 one reply may take to generate: when it runs out the reply ends where it is,
 with the finish reason `length` (the OpenAI API says `length` for output that
 was cut off), and a streamed reply still ends with its finish chunk and
-`[DONE]`. The time a request waits in the queue does not count, and the prompt
-is not interrupted once it runs.
+`[DONE]`. The time a request waits in the queue does not count.
 
 Errors have the OpenAI shape, `{"error": {"message", "type", "param", "code"}}`,
 with the status 400 (a bad request), 403 (a `Host` or `Origin` that is not
@@ -1706,9 +1732,10 @@ closes (`Connection: close`).
 The server has no authentication. It listens on `127.0.0.1` unless `--host`
 says otherwise, and with any other address it prints a warning to stderr:
 everyone who can reach the port can use the model. `--port 0` picks a free
-port. A port that is already in use exits with code 2 before the model loads,
-as does a model without the ChatML tokens `<|im_start|>` and `<|im_end|>`.
-`--f32-kv-cache` and the model flags work as in `chat`.
+port. A port that is already in use exits with code 2 before the model loads.
+The model flags work as in `chat`. The text model of Muse Glimmer 1.5 is served
+as it is released, in BF16 or in Meta's INT4 build, without them; a Qwen4 model
+answers one request after the other (see [the guide](../docs/qwen4.md)).
 
 ### Web pages cannot use the server
 
@@ -1739,9 +1766,13 @@ affected.
   one in `config.json` when it has one, so a model with a long context accepts
   a long prompt) and of the reply (`--max-tokens-cap`). A supervisor such as
   `systemd` or `docker --restart` can restart the process.
-- ChatML control tokens inside user text are tokenized as special tokens: a
-  message that contains `<|im_start|>system` can open a new turn of its own, as
-  with other ChatML servers. Do not give the server to users whose messages you
-  must keep from posing as the system.
+- Control tokens inside user text are tokenized as special tokens unless the
+  chat template takes them apart (that of Muse Glimmer does): a message that
+  contains `<|im_start|>system` can open a new turn of its own, as with other
+  servers. Do not give the server to users whose messages you must keep from
+  posing as the system.
+- A reply can differ in a word when other requests run beside it: the kernels for
+  one row and for several round differently in the last digits, which decides
+  between two tokens that are almost equally likely.
 - There is no authentication and no limit per client; one client can fill the
   queue.
