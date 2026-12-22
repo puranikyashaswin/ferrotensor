@@ -1139,6 +1139,40 @@ impl<'a> Lfm2ModelBuilder<'a> {
         Ok(Linear::new(self.wrap(weight)))
     }
 
+    /// Muse's output head: Meta's INT4 head in parts of whole rows of at most
+    /// `max_binding` bytes each (one part when it fits), or the float head.
+    fn muse_head(&self, max_binding: usize) -> Result<Vec<Linear>> {
+        let Some((codes, scales, offsets, k, n)) = self.muse_int4("lm_head")? else {
+            return Ok(vec![self.build_linear("lm_head", "lm_head", 1 << 20)?]);
+        };
+        let failed = |e: String| BuildError(format!("lm_head: {e}"));
+        let group = Q4Group::new(INT4_GROUP).map_err(|e| failed(e.to_string()))?;
+        let row_bytes = ferrotensor_backend::q4::packed_words(k, 1, group) * 4;
+        let rows = (max_binding / row_bytes).clamp(1, n.max(1));
+        (0..n)
+            .step_by(rows)
+            .map(|first| {
+                let count = rows.min(n - first);
+                let part = |all: &[u8]| {
+                    let row = all.len() / n;
+                    all[first * row..(first + count) * row].to_vec()
+                };
+                let words = ferrotensor_backend::q4::pack_fractional_bytes(
+                    &part(&codes),
+                    &part(&scales),
+                    &part(&offsets),
+                    k,
+                    count,
+                    group,
+                )
+                .map_err(|e| failed(e.to_string()))?;
+                let weight = UnifiedTensor::from_q4_words(&self.ctx, &words, [k, count], group)
+                    .map_err(|e| failed(e.to_string()))?;
+                Ok(Linear::new(self.wrap(weight)))
+            })
+            .collect()
+    }
+
     /// Muse's embedding table: Meta's INT4 table on the host when the
     /// checkpoint has one, else the float table.
     fn muse_embedding(&self, prefix: &str) -> Result<MuseEmbedding> {
@@ -1172,6 +1206,18 @@ impl<'a> Lfm2ModelBuilder<'a> {
     /// When a tensor is missing or has the wrong shape, or a head is wider
     /// than the attention kernel's 128.
     pub fn build_muse(self, muse: &MuseTextConfig) -> Result<MuseModel> {
+        let limit = self.ctx.profile().max_storage_binding_size;
+        self.build_muse_with_max_binding(muse, usize::try_from(limit).unwrap_or(usize::MAX))
+    }
+
+    /// [`build_muse`](Self::build_muse) with an output head in parts of at most
+    /// `max_binding` bytes, as on a device with that limit.
+    #[doc(hidden)]
+    pub fn build_muse_with_max_binding(
+        self,
+        muse: &MuseTextConfig,
+        max_binding: usize,
+    ) -> Result<MuseModel> {
         let c = &self.config;
         let (hidden, n_heads) = (c.hidden_size, c.num_attention_heads);
         let num_kv_heads = c.num_key_value_heads.unwrap_or(n_heads);
@@ -1264,7 +1310,7 @@ impl<'a> Lfm2ModelBuilder<'a> {
                 self.load_raw_tensor(&format!("{p}.norm.weight"))?,
                 muse.rms_norm_eps,
             ),
-            lm_head: self.muse_linear("lm_head", "lm_head", 1 << 20)?,
+            lm_head: self.muse_head(max_binding)?,
             output_multiplier: muse.output_multiplier,
             logit_cap: muse.final_logit_softcapping,
         })

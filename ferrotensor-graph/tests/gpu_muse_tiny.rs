@@ -48,13 +48,17 @@ fn expected(dir: &Path) -> (Vec<u32>, Vec<f32>, usize) {
     (ids, logits, vocab)
 }
 
-fn build(gpu: &common::Gpu, dir: &Path) -> MuseModel {
+/// The model of `dir`, its output head in parts of at most `max_binding` bytes.
+fn build(gpu: &common::Gpu, dir: &Path, max_binding: Option<usize>) -> MuseModel {
     let (config, muse) = load_muse_config(&dir.join("config.json")).unwrap();
     let mut weights = WeightsContext::new();
-    weights.load_file(dir.join("model.safetensors")).unwrap();
-    Lfm2ModelBuilder::new(gpu.ctx.clone(), gpu.engine.clone(), &weights, config)
-        .build_muse(&muse)
-        .unwrap()
+    weights.load_model_dir(dir).unwrap();
+    let builder = Lfm2ModelBuilder::new(gpu.ctx.clone(), gpu.engine.clone(), &weights, config);
+    match max_binding {
+        Some(bytes) => builder.build_muse_with_max_binding(&muse, bytes),
+        None => builder.build_muse(&muse),
+    }
+    .unwrap()
 }
 
 /// Largest difference over the largest expected magnitude.
@@ -84,7 +88,7 @@ fn reduced_muse_matches_the_reference_in_one_pass() {
     }
     let gpu = common::gpu();
     for dir in dirs {
-        let model = build(&gpu, &dir);
+        let model = build(&gpu, &dir, None);
         let (ids, want, _) = expected(&dir);
         let out = model.forward(&gpu.ctx, &gpu.engine, &ids, 0, None);
         let err = rel_err(&logits(&gpu, &model, &out), &want);
@@ -99,6 +103,41 @@ fn reduced_muse_matches_the_reference_in_one_pass() {
 
 #[test]
 #[ignore = "needs a GPU"]
+fn a_head_in_parts_gives_the_logits_of_the_whole_head() {
+    let gpu = common::gpu();
+    for dir in fixtures() {
+        // Only an INT4 head is split, and the head of a whole released
+        // checkpoint is large enough for the device to split by itself.
+        let (ids, want, vocab) = expected(&dir);
+        if vocab > 1000 {
+            continue;
+        }
+        let whole = build(&gpu, &dir, None);
+        if whole.lm_head[0].weight.data.q4_group().is_none() {
+            continue;
+        }
+        let row = whole.lm_head[0].weight.data.size_in_bytes() as usize / vocab;
+        let split = build(&gpu, &dir, Some(row * 70 + 1));
+        assert_eq!(split.lm_head.len(), vocab.div_ceil(70));
+        let all = |m: &MuseModel| {
+            let rows = m.forward(&gpu.ctx, &gpu.engine, &ids, 0, None);
+            let last = m.forward_last_row(&gpu.ctx, &gpu.engine, &ids, 0, None);
+            (logits(&gpu, m, &rows), logits(&gpu, m, &last))
+        };
+        let ((a, a_last), (b, b_last)) = (all(&whole), all(&split));
+        assert!(rel_err(&b, &want) < 1e-4, "{}", dir.display());
+        assert!(rel_err(&b, &a) < 1e-6, "{}", dir.display());
+        assert!(rel_err(&b_last, &a_last) < 1e-6, "{}", dir.display());
+        eprintln!(
+            "{}: a head in {} parts agrees",
+            dir.display(),
+            split.lm_head.len()
+        );
+    }
+}
+
+#[test]
+#[ignore = "needs a GPU"]
 fn reduced_muse_decodes_token_by_token_with_its_cache() {
     let dirs = fixtures();
     if dirs.is_empty() {
@@ -107,7 +146,7 @@ fn reduced_muse_decodes_token_by_token_with_its_cache() {
     }
     let gpu = common::gpu();
     for dir in dirs {
-        let model = build(&gpu, &dir);
+        let model = build(&gpu, &dir, None);
         let (ids, want, vocab) = expected(&dir);
         let prefill = 12;
         // The whole prefill's logits, then only its last row's.

@@ -90,6 +90,29 @@ impl MuseEmbedding {
     }
 }
 
+/// `parts`, each `[.., n]` for the rows of `x` (`[.., hidden]`), side by side
+/// as `[.., sum of n]`, without a gradient.
+fn join_columns(engine: &ComputeEngine, x: &Tensor, parts: &[Tensor]) -> Tensor {
+    let width = |t: &Tensor| t.data.shape.last().copied().unwrap_or(0);
+    let total = parts.iter().map(width).sum();
+    let mut shape = x.data.shape.clone();
+    let rows = shape.iter().product::<usize>() / width(x).max(1);
+    if let Some(last) = shape.last_mut() {
+        *last = total;
+    }
+    let out = UnifiedTensor::empty(&x.ctx, &shape);
+    let mut first = 0;
+    for part in parts {
+        let bytes = width(part) * 4;
+        for row in 0..rows {
+            let to = (row * total + first) * 4;
+            engine.copy_tensor_slice(&x.ctx, &part.data, row * bytes, &out, to, bytes);
+        }
+        first += width(part);
+    }
+    Tensor::frozen(x.ctx.clone(), out)
+}
+
 /// One decoder layer of Muse Glimmer.
 pub struct MuseBlock {
     /// Norm before attention (`input_layernorm`, weights `1 + w`).
@@ -134,8 +157,10 @@ pub struct MuseModel {
     pub layers: Vec<MuseBlock>,
     /// Final norm (weights `w`, not centered).
     pub norm: RMSNorm,
-    /// Projection to the vocabulary (not tied to the embedding).
-    pub lm_head: Linear,
+    /// Projection to the vocabulary (not tied to the embedding), as one weight,
+    /// or in parts of whole output rows, in order, on a device whose storage
+    /// bindings cannot hold it (4 bits of 202,048 rows are 0.69 GB).
+    pub lm_head: Vec<Linear>,
     /// The factor the logits are multiplied by.
     pub output_multiplier: f32,
     /// The softcap of the logits, if any.
@@ -203,11 +228,14 @@ impl MuseModel {
     /// The final norm, the projection to the vocabulary and its factor.
     fn head(&self, engine: &ComputeEngine, x: &Tensor) -> Tensor {
         let x = self.norm.forward(engine, x);
-        Tensor::scale(
-            &self.lm_head.forward(engine, &x),
-            self.output_multiplier,
-            engine,
-        )
+        let logits = match &self.lm_head[..] {
+            [whole] => whole.forward(engine, &x),
+            parts => {
+                let parts: Vec<Tensor> = parts.iter().map(|p| p.forward(engine, &x)).collect();
+                join_columns(engine, &x, &parts)
+            }
+        };
+        Tensor::scale(&logits, self.output_multiplier, engine)
     }
 
     /// Applies the softcap in place to logits read back from
