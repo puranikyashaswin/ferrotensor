@@ -14,6 +14,22 @@ pub const SUM_SQUARES_CHUNK: usize = 4096;
 /// `f32`, under wgpu's default 128 MiB limit on one storage binding.
 pub const FLAT_MAX_ELEMS: usize = 1 << 24;
 
+/// A run of `f32` values that [`ComputeEngine::copy_ranges`] copies between
+/// two tensors. Places and lengths count values.
+#[derive(Clone, Copy)]
+pub struct CopyRange<'a> {
+    /// Where the values come from.
+    pub from: &'a UnifiedTensor,
+    /// The first value read.
+    pub from_at: usize,
+    /// Where they go.
+    pub to: &'a UnifiedTensor,
+    /// The first value written.
+    pub to_at: usize,
+    /// How many there are.
+    pub values: usize,
+}
+
 /// Where each of a list of `f32` tensors starts in one flat buffer.
 ///
 /// Every tensor starts on a [`SUM_SQUARES_CHUNK`] boundary and the gap after
@@ -250,6 +266,31 @@ impl ComputeEngine {
         dst: &UnifiedTensor,
     ) {
         self.copy_tensor_slice(ctx, flat, offset * 4, dst, 0, dst.size_in_bytes() as usize);
+    }
+
+    /// Copies all of `ranges`, in order. They share one stretch of copies: a
+    /// copy between two kernels ends their compute pass, so many of them cost
+    /// more than the bytes they move.
+    ///
+    /// # Panics
+    /// When a range passes the end of one of its tensors, or both are the same
+    /// buffer.
+    pub fn copy_ranges(&self, ctx: &WgpuContext, ranges: &[CopyRange<'_>]) {
+        if ranges.is_empty() {
+            return;
+        }
+        let bytes = |values: usize| (values * 4) as u64;
+        ctx.record(|encoder| {
+            for range in ranges {
+                encoder.copy_buffer_to_buffer(
+                    range.from.buffer(),
+                    bytes(range.from_at),
+                    range.to.buffer(),
+                    bytes(range.to_at),
+                    bytes(range.values),
+                );
+            }
+        });
     }
 
     /// Per-element squared error `out = 0.5 * (pred - target)^2` (not reduced).

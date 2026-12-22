@@ -567,6 +567,8 @@ dependencies = [
  "half",
  "log",
  "naga",
+ "objc2",
+ "objc2-metal",
  "pollster",
  "wgpu",
 ]

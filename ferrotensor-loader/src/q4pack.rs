@@ -725,6 +725,53 @@ impl Q4Pack {
         })?
     }
 
+    /// The bytes of [`read_q4_rows`](Self::read_q4_rows) at the start of
+    /// `buf`, the rest of it zero, with two `pread`s on the handle of the
+    /// experts and not through the map: for a small part of a large matrix
+    /// that is read while a token waits. `None` when the tensor is not a 4-bit
+    /// matrix, else its group.
+    ///
+    /// # Errors
+    ///
+    /// As [`read_q4_rows`](Self::read_q4_rows), or [`LoaderError::Pack`] for a
+    /// `buf` that is too short.
+    pub fn read_q4_rows_into(
+        &self,
+        name: &str,
+        first: usize,
+        count: usize,
+        buf: &mut [u8],
+    ) -> Result<Option<usize>, LoaderError> {
+        let entry = self.entry(name)?;
+        let Encoding::Q4 { group } = entry.encoding else {
+            return Ok(None);
+        };
+        let (rows, cols) = entry.stored_matrix()?;
+        // `matrix_bytes` was checked at open: the group divides `cols`.
+        let (code_bytes, scale_bytes) = (cols / 8 * 4, cols / group * 4);
+        if first.checked_add(count).is_none_or(|end| end > rows)
+            || count * (code_bytes + scale_bytes) > buf.len()
+        {
+            return Err(bad(format!(
+                "rows {first}+{count} of the {rows} rows of {name} into {} bytes",
+                buf.len()
+            )));
+        }
+        let (codes, rest) = buf.split_at_mut(count * code_bytes);
+        let (scales, rest) = rest.split_at_mut(count * scale_bytes);
+        rest.fill(0);
+        let scales_at = rows * code_bytes + first * scale_bytes;
+        for (part, at) in [(codes, first * code_bytes), (scales, scales_at)] {
+            read_exact_at(&self.expert_file, part, entry.offset + at as u64).map_err(|e| {
+                LoaderError::Io(std::io::Error::new(
+                    e.kind(),
+                    format!("{}: {name}: {e}", self.path.display()),
+                ))
+            })?;
+        }
+        Ok(Some(group))
+    }
+
     /// The values of an `i64` tensor.
     ///
     /// # Errors
@@ -839,9 +886,6 @@ impl Q4Pack {
         expert: usize,
         staging: &mut StagingBuf,
     ) -> Result<(), LoaderError> {
-        let offset = self
-            .expert_offset(layer, expert)
-            .ok_or_else(|| bad(format!("the pack has no expert {expert} in layer {layer}")))?;
         let entry = self.experts.geometry.entry_bytes;
         if staging.entry_bytes() != entry {
             return Err(bad(format!(
@@ -849,6 +893,45 @@ impl Q4Pack {
                 staging.entry_bytes()
             )));
         }
+        self.read_around_cache(layer, expert, staging.region_mut())
+    }
+
+    /// [`read_expert_staged`](Self::read_expert_staged) into memory of the
+    /// caller, as long as the entry. The read goes around the page cache only
+    /// when `buf` is aligned to a page and a whole number of pages long.
+    ///
+    /// # Errors
+    ///
+    /// As [`read_expert`](Self::read_expert). After an error `buf` holds any
+    /// bytes.
+    pub fn read_expert_into(
+        &self,
+        layer: usize,
+        expert: usize,
+        buf: &mut [u8],
+    ) -> Result<(), LoaderError> {
+        let entry = self.experts.geometry.entry_bytes;
+        if buf.len() != entry {
+            return Err(bad(format!(
+                "an expert entry is {entry} bytes, the buffer {}",
+                buf.len()
+            )));
+        }
+        self.read_around_cache(layer, expert, buf)
+    }
+
+    /// Reads the entry of an expert to the start of `region`, which is at
+    /// least as long, through the handle that skips the page cache.
+    fn read_around_cache(
+        &self,
+        layer: usize,
+        expert: usize,
+        region: &mut [u8],
+    ) -> Result<(), LoaderError> {
+        let offset = self
+            .expert_offset(layer, expert)
+            .ok_or_else(|| bad(format!("the pack has no expert {expert} in layer {layer}")))?;
+        let entry = self.experts.geometry.entry_bytes;
         let io = |e: std::io::Error| {
             LoaderError::Io(std::io::Error::new(
                 e.kind(),
@@ -860,7 +943,6 @@ impl Q4Pack {
         };
         // The rounded length can pass the end of the file for the last
         // entry: read what is there and ask for the entry's own bytes only.
-        let region = staging.region_mut();
         let mut done = 0usize;
         while done < entry {
             let n = read_at(&self.expert_file, &mut region[done..], offset + done as u64)

@@ -2,16 +2,18 @@
 
 use crate::bind_cache::BindGroupCache;
 use crate::memory::{Allocation, MemoryCategory};
+use crate::metal::{HostMemory, Pins};
 use crate::pool::BufferPool;
 use crate::profile::GpuCounters;
 use crate::q4::{Q4Error, Q4Group};
 use crate::q8::Q8Error;
-use crate::WgpuContext;
+use crate::slot_memory::Lent;
+use crate::{SlotMemory, WgpuContext};
 use std::fmt;
 use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::Arc;
 use std::time::Instant;
-use wgpu::{util::DeviceExt, Buffer};
+use wgpu::Buffer;
 
 /// Why a readback ([`UnifiedTensor::to_vec`], [`UnifiedTensor::read_many`])
 /// or another wait for the GPU returned no result: wgpu could not map the
@@ -132,6 +134,10 @@ struct TensorData {
     memory: Option<Allocation>,
     /// Evicts the buffer when the tensor owns it and drops it.
     bind_groups: Arc<BindGroupCache>,
+    /// Lets go of the buffer when the tensor owns it and drops it.
+    pins: Option<Arc<Pins>>,
+    /// The buffer's memory, where the host can write it.
+    host: Option<Arc<HostMemory>>,
 }
 
 impl TensorData {
@@ -168,6 +174,8 @@ impl TensorData {
             pool,
             memory: Some(memory),
             bind_groups: Arc::clone(context.pool.bind_groups()),
+            pins: context.pool.pins().get().cloned(),
+            host: None,
         }
     }
 }
@@ -179,7 +187,12 @@ impl Drop for TensorData {
         drop(self.memory.take());
         match &self.pool {
             Some(pool) => pool.return_buffer(self.buffer.size(), self.buffer.clone()),
-            None => self.bind_groups.evict(&self.buffer),
+            None => {
+                self.bind_groups.evict(&self.buffer);
+                if let Some(pins) = &self.pins {
+                    pins.forget(&self.buffer);
+                }
+            }
         }
     }
 }
@@ -212,7 +225,8 @@ impl UnifiedTensor {
         }
     }
 
-    /// Uploads `data` to the start of the buffer, after all recorded work.
+    /// Uploads `data` to the start of the buffer, after all recorded work but
+    /// before the work that a [`hold`](WgpuContext::hold) keeps back.
     pub fn write_data(&self, context: &WgpuContext, data: &[u8]) {
         // A queue write runs before commands not yet submitted, so submit
         // them first: ops recorded earlier must see the old contents.
@@ -226,15 +240,7 @@ impl UnifiedTensor {
     /// Uploads `data` as an `f32` tensor of the given shape.
     pub fn new(context: &WgpuContext, data: &[f32], shape: &[usize]) -> Self {
         let size_in_bytes = (data.len() * 4) as u64;
-        let buffer = context
-            .device
-            .create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                label: Some("Tensor"),
-                contents: bytemuck::cast_slice(data),
-                usage: wgpu::BufferUsages::STORAGE
-                    | wgpu::BufferUsages::COPY_DST
-                    | wgpu::BufferUsages::COPY_SRC,
-            });
+        let buffer = context.filled_buffer("Tensor", bytemuck::cast_slice(data));
         context.note_upload(size_in_bytes);
         Self {
             data: Arc::new(TensorData::new(
@@ -288,14 +294,7 @@ impl UnifiedTensor {
             "empty_unpooled: Q4 and Q8 tensors are built with from_f32_as_q4 and from_f32_as_q8"
         );
         let size_in_bytes = (shape.iter().product::<usize>() * dtype.size_bytes()) as u64;
-        let buffer = context.device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("Unpooled Tensor"),
-            size: crate::memory::wgpu_buffer_size(size_in_bytes),
-            usage: wgpu::BufferUsages::STORAGE
-                | wgpu::BufferUsages::COPY_DST
-                | wgpu::BufferUsages::COPY_SRC,
-            mapped_at_creation: false,
-        });
+        let buffer = context.zeroed_buffer("Unpooled Tensor", size_in_bytes);
         Self {
             data: Arc::new(TensorData::new(
                 context,
@@ -309,6 +308,52 @@ impl UnifiedTensor {
             dtype,
             q4_group: None,
         }
+    }
+
+    /// A tensor of zeros of `dtype` in a buffer of its own, as
+    /// [`empty_unpooled`](Self::empty_unpooled), whose memory the host can
+    /// write directly on a GPU that shares it: see
+    /// [`slot_memory`](Self::slot_memory).
+    pub fn empty_shared(context: &WgpuContext, shape: &[usize], dtype: DType) -> Self {
+        assert!(
+            dtype != DType::Q4 && dtype != DType::Q8,
+            "empty_shared: Q4 and Q8 tensors are built with from_f32_as_q4 and from_f32_as_q8"
+        );
+        let size_in_bytes = (shape.iter().product::<usize>() * dtype.size_bytes()) as u64;
+        let Some((buffer, host)) = context.shared_buffer("Shared Tensor", size_in_bytes) else {
+            return Self::empty_unpooled(context, shape, dtype);
+        };
+        let buffer = Arc::new(buffer);
+        let mut data = TensorData::new(context, buffer, size_in_bytes, None, shape, dtype);
+        data.host = Some(host);
+        Self {
+            data: Arc::new(data),
+            shape: shape.to_vec(),
+            dtype,
+            q4_group: None,
+        }
+    }
+
+    /// `len` bytes of the tensor from byte `offset` on, to be written by the
+    /// host without a copy. `None` when the tensor was not made with
+    /// [`empty_shared`](Self::empty_shared), the GPU does not share its memory
+    /// with the host, the part is empty or passes the end, or another
+    /// [`SlotMemory`] that overlaps it is alive.
+    ///
+    /// No recorded or running work may use these bytes until it is dropped.
+    /// Nothing checks that here, unlike for
+    /// [`ExpertSlots::slot_memory`](crate::ExpertSlots::slot_memory).
+    pub fn slot_memory(&self, offset: usize, len: usize) -> Option<SlotMemory> {
+        let host = self.data.host.as_ref()?;
+        host.range(offset, len).map(SlotMemory::new)
+    }
+
+    /// The `len` bytes from byte `offset` on while a [`SlotMemory`] that
+    /// overlaps them is alive.
+    pub(crate) fn lent(&self, offset: usize, len: usize) -> Option<Lent> {
+        let host = self.data.host.as_ref()?;
+        let lent = Lent::new(Arc::clone(host), offset, len);
+        lent.is_alive().then_some(lent)
     }
 
     /// A zero-filled `f32` tensor.
@@ -351,15 +396,7 @@ impl UnifiedTensor {
         dtype: DType,
     ) -> Self {
         let size_in_bytes = data.len() as u64;
-        let buffer = context
-            .device
-            .create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                label: Some("Byte Tensor"),
-                contents: data,
-                usage: wgpu::BufferUsages::STORAGE
-                    | wgpu::BufferUsages::COPY_DST
-                    | wgpu::BufferUsages::COPY_SRC,
-            });
+        let buffer = context.filled_buffer("Byte Tensor", data);
         context.note_upload(size_in_bytes);
         Self {
             data: Arc::new(TensorData::new(
@@ -716,6 +753,40 @@ impl UnifiedTensor {
         Ok(res)
     }
 
+    /// Copies several `f32` tensors back to the CPU as one run of values, in
+    /// order, with one readback: the parts are joined on the GPU and the host
+    /// waits once. The values equal those of one [`to_vec`](Self::to_vec) per
+    /// part, put end to end.
+    ///
+    /// # Panics
+    /// When a part is not [`DType::FP32`].
+    ///
+    /// # Errors
+    /// As [`to_vec`](Self::to_vec).
+    pub async fn to_vec_joined(
+        context: &WgpuContext,
+        parts: &[&UnifiedTensor],
+    ) -> Result<Vec<f32>, ReadbackError> {
+        assert!(
+            parts.iter().all(|part| part.dtype == DType::FP32),
+            "to_vec_joined joins f32 tensors"
+        );
+        if let [only] = parts {
+            return only.to_vec(context).await;
+        }
+        let total: u64 = parts.iter().map(|part| part.size_in_bytes()).sum();
+        let joined = UnifiedTensor::empty(context, &[(total / 4) as usize]);
+        context.record(|encoder| {
+            let mut at = 0;
+            for part in parts {
+                let size = part.size_in_bytes();
+                encoder.copy_buffer_to_buffer(&part.data.buffer, 0, &joined.data.buffer, at, size);
+                at += size;
+            }
+        });
+        joined.to_vec(context).await
+    }
+
     /// Starts the copy of the tensor back to the CPU and returns without
     /// waiting for it: the copy is queued behind the work recorded so far,
     /// that work is submitted, and work recorded afterwards runs after the
@@ -740,7 +811,7 @@ impl UnifiedTensor {
             encoder.copy_buffer_to_buffer(&self.data.buffer, 0, &staging, 0, size);
         });
         context.flush();
-        let state = request_map(&staging.slice(..));
+        let state = request_map(context, &staging.slice(..));
         PendingReadback {
             staging,
             state,
@@ -941,15 +1012,7 @@ impl UnifiedTensor {
         // memory that `create_buffer_init` then copies in.
         let mut host = vec![0u8; size_in_bytes];
         fill(&mut host);
-        let buffer = context
-            .device
-            .create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                label: Some("Byte Tensor"),
-                contents: &host,
-                usage: wgpu::BufferUsages::STORAGE
-                    | wgpu::BufferUsages::COPY_DST
-                    | wgpu::BufferUsages::COPY_SRC,
-            });
+        let buffer = context.filled_buffer("Byte Tensor", &host);
         context.note_upload(size_in_bytes as u64);
         Self {
             data: Arc::new(TensorData::new(
@@ -1116,7 +1179,7 @@ fn map_for_read(
     context: &WgpuContext,
     slice: &wgpu::BufferSlice<'_>,
 ) -> Result<wgpu::BufferView, ReadbackError> {
-    let state = request_map(slice);
+    let state = request_map(context, slice);
     context.poll_until(|| state.load(Ordering::Acquire) != 0)?;
     if state.load(Ordering::Acquire) == MAP_FAILED {
         return Err(ReadbackError::Map(wgpu::BufferAsyncError));
@@ -1132,8 +1195,14 @@ const MAP_FAILED: u8 = 2;
 /// Asks wgpu to map `slice` for reading and returns the state the request
 /// reaches: 0 while it is pending, then [`MAP_MAPPED`] or [`MAP_FAILED`]. The
 /// state changes only while the device is polled, after the submission that
-/// writes the buffer has finished.
-fn request_map(slice: &wgpu::BufferSlice<'_>) -> Arc<AtomicU8> {
+/// writes the buffer has finished. It is [`MAP_FAILED`] from the start while
+/// the recorded work is held.
+fn request_map(context: &WgpuContext, slice: &wgpu::BufferSlice<'_>) -> Arc<AtomicU8> {
+    if context.is_held() {
+        // The copy is in work that is not submitted, so the mapping would
+        // succeed at once and show a buffer that nothing was written to.
+        return Arc::new(AtomicU8::new(MAP_FAILED));
+    }
     let state = Arc::new(AtomicU8::new(0));
     let flag = state.clone();
     slice.map_async(wgpu::MapMode::Read, move |result| {
@@ -1160,6 +1229,16 @@ pub struct PendingReadback {
 }
 
 impl PendingReadback {
+    /// Whether the copy has finished, or failed, without waiting for it: polls
+    /// the device once.
+    ///
+    /// # Errors
+    /// [`ReadbackError::Poll`] when wgpu fails to poll the device.
+    pub fn is_ready(&self, context: &WgpuContext) -> Result<bool, ReadbackError> {
+        context.poll()?;
+        Ok(self.state.load(Ordering::Acquire) != 0)
+    }
+
     /// Waits for the copy to finish and returns the values of the tensor as
     /// they were when the copy ran.
     ///

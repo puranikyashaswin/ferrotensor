@@ -426,7 +426,7 @@ fn fast_q4_matvec_matches_the_f64_reference_of_the_decoded_weights() {
     } else {
         &[false]
     };
-    let mut worst = 0f64;
+    let (mut worst, mut routed) = (0f64, 0f64);
     for (seed, &(k, n)) in [
         (64, 3),
         (128, 33),
@@ -456,6 +456,17 @@ fn fast_q4_matvec_matches_the_f64_reference_of_the_decoded_weights() {
                     .sum()
             })
             .collect();
+        // The variant the router picks.
+        let y = zeros(&[1, n]);
+        g.engine.matmul_q4b(&g.ctx, &xt, &w_q, &y);
+        for (c, (&gv, &wv)) in read(&y).iter().zip(&want).enumerate() {
+            let err = (f64::from(gv) - wv).abs();
+            routed = routed.max(err);
+            assert!(
+                err <= 1e-4 + 1e-4 * wv.abs(),
+                "routed {k}x{n} column {c}: got {gv}, want {wv}"
+            );
+        }
         for &subgroup in subgroup_options {
             for (rows, simdgroups, blocks) in [
                 (4, 2, 1),
@@ -488,7 +499,7 @@ fn fast_q4_matvec_matches_the_f64_reference_of_the_decoded_weights() {
     }
     let _ = writeln!(
         std::io::stderr(),
-        "fast q4 matvec vs f64 reference of the decoded weights: max |diff| {worst:.3e} (tolerance 1e-4 + 1e-4 |want|)"
+        "fast q4 matvec vs f64 reference of the decoded weights: max |diff| {worst:.3e}, routed {routed:.3e} (tolerance 1e-4 + 1e-4 |want|)"
     );
 }
 

@@ -30,12 +30,17 @@ mod matmul_fused;
 mod matvec_q4_fast;
 mod misc;
 mod moe;
+mod moe_late;
+mod moe_route_gpu;
+mod moe_rows;
 mod multirow;
 mod norm;
+mod q4_lanes;
 mod q8;
 mod quant;
 mod qwen4_attention;
 mod qwen4_index;
+mod qwen4_step;
 mod skinny;
 mod small_m;
 mod training;
@@ -54,16 +59,29 @@ pub use matmul_fused::{FusedA, FusedOut, FusedSpec};
 pub use matvec_q4_fast::Q4FastConfig;
 pub use moe::{
     moe_route, moe_route_skipping, ExpertEncoding, ExpertSlots, ExpertStore, MoeBlock, MoeRouting,
-    PlacedExperts, ResolveSlots,
+    PlacedExperts, ResolveSlots, RowBuffers,
 };
+pub use moe_late::{LateExpert, LateInputs, LATE_ENTRIES_MAX, LATE_PLACES_MAX};
+pub use moe_route_gpu::{
+    PendingRoutes, ResidentArgs, ResidentPicks, ResidentTable, RouteLog, RoutedBlock, TableChange,
+    MAX_ROUTED_EXPERTS, RESIDENT_TOP_K_MAX,
+};
+pub use moe_rows::{RowBatch, RowEntry};
 pub use norm::LayerNormError;
+pub use q4_lanes::{Q4LaneConfig, Q4LaneRows};
 pub use qwen4_attention::{
     qwen4_rope_table, Qwen4AttnArgs, Qwen4AttnPath, Qwen4AttnShape, QWEN4_MAX_HEAD_DIM,
 };
 pub use qwen4_index::{qwen4_index_rope, Qwen4IndexArgs, Qwen4IndexShape};
+pub use qwen4_step::{
+    DeltaCore, DeltaList, HyperKeep, HyperMixOut, HyperPending, HyperWeights, DELTA_CORE_ROWS,
+    HYPER_MIX_ROWS,
+};
 pub use skinny::SkinnyTile;
 pub use small_m::{SmallMLaunch, SmallMTile};
-pub use training::{AdamParams, FlatLayout, FLAT_MAX_ELEMS, MASKED_CE_SKIP, SUM_SQUARES_CHUNK};
+pub use training::{
+    AdamParams, CopyRange, FlatLayout, FLAT_MAX_ELEMS, MASKED_CE_SKIP, SUM_SQUARES_CHUNK,
+};
 
 /// The full WGSL source compiled into the engine's shader module.
 fn shader_source() -> String {
@@ -512,6 +530,11 @@ pub struct ComputeEngine {
     /// The Gated DeltaNet, hyper-connection and n-gram kernels, compiled the
     /// first time one is needed; the error is why the device refused them.
     linear_attn: std::sync::OnceLock<Result<linear_attn::LinearAttnKernels, String>>,
+    /// The fused kernels of a Qwen4 step.
+    qwen4_step: qwen4_step::Qwen4StepKernels,
+    /// The 4-bit kernels for the rows of a pass on an Apple GPU, compiled the
+    /// first time a size runs.
+    q4_lanes: q4_lanes::Q4Lanes,
     /// The 8-bit weight kernels, compiled the first time a product runs.
     q8: q8::Q8Kernels,
     /// The kernels that split the output of the fused decode projections,
@@ -527,6 +550,11 @@ pub struct ComputeEngine {
     /// The MoE expert kernels, compiled the first time a block runs; `None`
     /// inside when the device refused them.
     moe: moe::MoeCell,
+    /// The kernels of experts that arrive after their layer ran.
+    moe_late: moe_late::LateKernels,
+    /// The resident routing kernel, compiled the first time a layer routes on
+    /// the GPU; `None` inside when the device refused it.
+    moe_route: moe_route_gpu::RouteCell,
     /// Cooperative-matrix matmul kernels, when the device has them.
     coop: Option<coop::Coop>,
     /// Skinny matmul kernels, compiled the first time a tile and layout run.
@@ -675,11 +703,15 @@ impl ComputeEngine {
             kv_half: std::sync::OnceLock::new(),
             embedding_half: std::sync::OnceLock::new(),
             linear_attn: std::sync::OnceLock::new(),
+            qwen4_step: qwen4_step::Qwen4StepKernels::new(),
+            q4_lanes: q4_lanes::Q4Lanes::default(),
             q8: q8::Q8Kernels::new(),
             fused_decode: std::sync::OnceLock::new(),
             qwen4_attn: std::sync::OnceLock::new(),
             qwen4_idx: std::sync::OnceLock::new(),
             moe: std::sync::OnceLock::new(),
+            moe_late: moe_late::LateKernels::default(),
+            moe_route: std::sync::OnceLock::new(),
             coop: coop::Coop::new(ctx, profile.fill_target_workgroups()),
             skinny: Mutex::new(HashMap::new()),
             fused_ref: Mutex::new(HashMap::new()),
