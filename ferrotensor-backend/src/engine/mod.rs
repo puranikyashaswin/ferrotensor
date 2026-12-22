@@ -33,6 +33,7 @@ mod moe;
 mod multirow;
 mod muse_layer;
 mod norm;
+mod paged;
 mod q8;
 mod quant;
 mod qwen4_attention;
@@ -59,6 +60,7 @@ pub use moe::{
 };
 pub use muse_layer::{MuseHeads, MuseRows};
 pub use norm::LayerNormError;
+pub use paged::{PagedRows, PagedSpan, PAGE};
 pub use qwen4_attention::{
     qwen4_rope_table, Qwen4AttnArgs, Qwen4AttnPath, Qwen4AttnShape, QWEN4_MAX_HEAD_DIM,
 };
@@ -520,6 +522,7 @@ pub struct ComputeEngine {
     /// The kernels between the products of a Muse Glimmer layer, compiled the
     /// first time one is needed; `None` inside when the device refused them.
     muse_layer: std::sync::OnceLock<Option<muse_layer::MuseLayerKernels>>,
+    paged: paged::PagedKernels,
     /// The Qwen4 full-attention kernels, compiled the first time a layer runs;
     /// `None` inside when the device refused them.
     qwen4_attn: qwen4_attention::Qwen4AttnCell,
@@ -679,6 +682,7 @@ impl ComputeEngine {
             q8: q8::Q8Kernels::new(),
             fused_decode: std::sync::OnceLock::new(),
             muse_layer: std::sync::OnceLock::new(),
+            paged: paged::PagedKernels::default(),
             qwen4_attn: std::sync::OnceLock::new(),
             qwen4_idx: std::sync::OnceLock::new(),
             moe: std::sync::OnceLock::new(),
