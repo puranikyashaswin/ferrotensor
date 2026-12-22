@@ -74,7 +74,9 @@ type Picks = Vec<(u32, f32)>;
 /// largest logit, then by index.
 fn route_ref(logits: &[f32], top_k: usize, held: impl Fn(u32) -> bool) -> (Picks, Picks) {
     let max = logits.iter().copied().fold(f32::NEG_INFINITY, f32::max);
-    let distance = |e: u32| max - logits[e as usize];
+    // `abs`, because the largest of 0.0 and -0.0 is either of the two on some
+    // processors, and a distance of -0.0 would sort before one of 0.0.
+    let distance = |e: u32| (max - logits[e as usize]).abs();
     let mut order: Vec<u32> = (0..logits.len() as u32).collect();
     order.sort_by(|&a, &b| distance(a).total_cmp(&distance(b)).then(a.cmp(&b)));
     order.truncate(top_k);
