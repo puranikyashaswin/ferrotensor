@@ -1,4 +1,5 @@
 use crate::model_builder::Architecture;
+use crate::paged::{LayerShape, LayerStep, PagedModel, Step};
 use crate::{Attention, FuseChoice, FusedMode, KVCacheLayer, Linear, RMSNorm, Tensor, MLP};
 use ferrotensor_backend::{ComputeEngine, DType, MemoryCategory, UnifiedTensor};
 use std::cell::RefCell;
@@ -187,6 +188,22 @@ impl Lfm2Block {
             && x.data.dtype == DType::FP32
             && matches!(x.data.shape.as_slice(), [1, 1, _]);
         self.forward_residuals(engine, &x, (pos, cache, mask), None, in_place)
+    }
+
+    /// The block on the rows of a step over a cache in pages (see
+    /// [`Attention::forward_paged`]).
+    #[expect(
+        clippy::panic,
+        reason = "a model with a conv block refuses such a step before its cache is made"
+    )]
+    fn forward_paged(&self, engine: &ComputeEngine, x: &Tensor, step: LayerStep<'_>) -> Tensor {
+        let Lfm2LayerOp::Attention(attn) = &self.op else {
+            panic!("a conv block has no key-value cache");
+        };
+        let normed = self.operator_norm.forward(engine, x);
+        let h = Tensor::add(x, &attn.forward_paged(engine, &normed, step), engine);
+        let m = self.ffn_norm.forward(engine, &h);
+        self.mlp.forward_residual(engine, (&m, &h), false)
     }
 
     /// The block, with the residual adds folded into the output projections
@@ -1309,18 +1326,29 @@ impl Lfm2Model {
         rows: &[&[u32]],
         pos: usize,
     ) -> Tensor {
+        let seq_len = rows.first().map_or(0, |r| r.len());
+        let ids: Vec<u32> = (pos..pos + seq_len).map(|p| p as u32).collect();
+        self.embed_at(engine, ctx, rows, &vec![ids.as_slice(); rows.len()])
+    }
+
+    /// [`embed`](Self::embed) with the position of every id, shaped like `rows`.
+    fn embed_at(
+        &self,
+        engine: &ComputeEngine,
+        ctx: &Arc<ferrotensor_backend::WgpuContext>,
+        rows: &[&[u32]],
+        at: &[&[u32]],
+    ) -> Tensor {
         let mut x = self.lookup_embeddings(engine, ctx, rows);
         if let Some(table) = &self.embed_positions {
-            let seq_len = rows.first().map_or(0, |r| r.len());
             let positions = table.data.shape.first().copied().unwrap_or(0);
+            let last = at.iter().flat_map(|row| row.iter()).max();
             assert!(
-                pos + seq_len <= positions,
-                "positions {pos}..{} run past the {positions} learned position embeddings of the model",
-                pos + seq_len
+                last.is_none_or(|&last| (last as usize) < positions),
+                "position {} runs past the {positions} learned position embeddings of the model",
+                last.copied().unwrap_or(0)
             );
-            let ids: Vec<u32> = (pos..pos + seq_len).map(|p| p as u32).collect();
-            let position_rows = vec![ids.as_slice(); rows.len()];
-            let learned = Tensor::embedding_gpu(table, &position_rows, engine);
+            let learned = Tensor::embedding_gpu(table, at, engine);
             x = Tensor::add(&x, &learned, engine);
         }
         if let Some(norm) = &self.embedding_norm {
@@ -1633,6 +1661,47 @@ impl Lfm2Model {
                 .filter(|(name, _)| name.contains("lora_")),
         );
         map
+    }
+}
+
+impl PagedModel for Lfm2Model {
+    fn device(&self) -> &Arc<ferrotensor_backend::WgpuContext> {
+        &self.embed_tokens.ctx
+    }
+
+    fn layer_shapes(&self) -> Result<Vec<LayerShape>, String> {
+        self.layers
+            .iter()
+            .map(|l| match &l.op {
+                Lfm2LayerOp::Attention(attn) => Ok(attn.shape()),
+                Lfm2LayerOp::Conv(_) => {
+                    Err("the model has convolution blocks, which keep no cache".to_string())
+                }
+            })
+            .collect()
+    }
+
+    fn forward_step(
+        &self,
+        engine: &ComputeEngine,
+        ids: &[u32],
+        step: Step<'_>,
+        outputs: &[u32],
+    ) -> Tensor {
+        let ctx = self.embed_tokens.ctx.clone();
+        let mut x = self.embed_at(engine, &ctx, &[ids], &[step.positions]);
+        for (i, layer) in self.layers.iter().enumerate() {
+            x = layer.forward_paged(engine, &x, step.layer(i));
+        }
+        if outputs.is_empty() {
+            return x;
+        }
+        if outputs.len() == ids.len() {
+            return self
+                .lm_head
+                .forward(engine, &self.norm_f.forward(engine, &x));
+        }
+        self.head_on_rows(engine, x, outputs)
     }
 }
 

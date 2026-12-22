@@ -1,0 +1,426 @@
+//! A key-value cache in pages, for a server that answers many conversations at
+//! once and keeps their prompts.
+//!
+//! [`Conversations`] is the whole of it: [`begin`](Conversations::begin) starts a
+//! sequence with whatever part of its prompt is in the cache already,
+//! [`run`](Conversations::run) puts tokens of any number of sequences through the
+//! model in one step, and [`keep`](Conversations::keep) leaves the state of a
+//! sequence for the prompts to come. It works for every model that is a
+//! [`PagedModel`].
+
+mod book;
+
+pub use book::{Begin, PageBook, PageCopy, Refused, Sequence, SpanAt};
+
+use crate::KVCacheLayer;
+use ferrotensor_autograd::{no_grad, Tensor};
+use ferrotensor_backend::{ComputeEngine, DType, PagedRows, UnifiedTensor, WgpuContext, PAGE};
+use std::sync::Arc;
+
+/// What the attention of a layer needs from its cache.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LayerShape {
+    /// Query heads.
+    pub heads: usize,
+    /// Key and value heads.
+    pub kv_heads: usize,
+    /// Values of a head.
+    pub head_dim: usize,
+    /// How many positions a token sees, itself included; `None` for all.
+    pub window: Option<u32>,
+}
+
+impl LayerShape {
+    /// Bytes of a page of this layer, keys and values.
+    fn page_bytes(&self, dtype: DType) -> u64 {
+        2 * (PAGE * self.kv_heads * self.head_dim * dtype.size_bytes()) as u64
+    }
+}
+
+/// A model that can run rows of many sequences in one step.
+pub trait PagedModel {
+    /// The device its layers are on.
+    fn device(&self) -> &Arc<WgpuContext>;
+
+    /// The attention of each layer, in order, or why the model cannot run this way.
+    ///
+    /// # Errors
+    /// A sentence about what the model has that such a step does not support.
+    fn layer_shapes(&self) -> Result<Vec<LayerShape>, String>;
+
+    /// The logits (`[outputs.len(), vocab]`) of the rows `outputs` of a step whose
+    /// tokens are `ids`. The keys and values of every row join the cache.
+    fn forward_step(
+        &self,
+        engine: &ComputeEngine,
+        ids: &[u32],
+        step: Step<'_>,
+        outputs: &[u32],
+    ) -> Tensor;
+
+    /// Puts the factor or bound on `logits`, values read back from
+    /// [`forward_step`](Self::forward_step), that does not change their order.
+    fn finish_logits(&self, _logits: &mut [f32]) {}
+}
+
+/// The rows of a step and the cache they run against.
+#[derive(Clone, Copy)]
+pub struct Step<'a> {
+    cache: &'a PagedCache,
+    /// The rows as the layers of each group see them.
+    groups: &'a [PagedRows],
+    /// The position of every row in its sequence.
+    pub positions: &'a [u32],
+}
+
+/// The rows of a step for one layer, and that layer's cache.
+#[derive(Clone, Copy)]
+pub struct LayerStep<'a> {
+    /// The rows and the pages they see.
+    pub rows: &'a PagedRows,
+    /// The keys and values, `[pages, kv_heads, PAGE, head_dim]`.
+    pub cache: &'a KVCacheLayer,
+}
+
+impl<'a> Step<'a> {
+    /// What layer `layer` sees of the step.
+    #[must_use]
+    pub fn layer(&self, layer: usize) -> LayerStep<'a> {
+        LayerStep {
+            rows: &self.groups[self.cache.group_of[layer]],
+            cache: &self.cache.layers[layer],
+        }
+    }
+}
+
+/// The keys and values of every layer of a model, in pages.
+struct PagedCache {
+    ctx: Arc<WgpuContext>,
+    dtype: DType,
+    layers: Vec<KVCacheLayer>,
+    /// The attention of the layers that share their places.
+    groups: Vec<LayerShape>,
+    /// The group of each layer.
+    group_of: Vec<usize>,
+}
+
+impl PagedCache {
+    /// A cache without pages for layers of `shapes`.
+    fn new(ctx: &Arc<WgpuContext>, shapes: &[LayerShape], dtype: DType) -> Self {
+        let mut groups: Vec<LayerShape> = Vec::new();
+        let mut group_of = Vec::with_capacity(shapes.len());
+        for shape in shapes {
+            let known = groups.iter().position(|g| g == shape);
+            group_of.push(known.unwrap_or(groups.len()));
+            if known.is_none() {
+                groups.push(*shape);
+            }
+        }
+        Self {
+            ctx: ctx.clone(),
+            dtype,
+            layers: Vec::new(),
+            groups,
+            group_of,
+        }
+    }
+
+    /// Bytes of a page in all layers of each group.
+    fn page_bytes(&self) -> Vec<u64> {
+        let mut bytes = vec![0; self.groups.len()];
+        for &g in &self.group_of {
+            bytes[g] += self.groups[g].page_bytes(self.dtype);
+        }
+        bytes
+    }
+
+    /// The most pages one binding of the keys or values of a layer holds.
+    fn most_pages(&self) -> usize {
+        let limits = self.ctx.device.limits();
+        let most = limits
+            .max_storage_buffer_binding_size
+            .min(limits.max_buffer_size);
+        let page = self.groups.iter().map(|g| g.page_bytes(self.dtype) / 2);
+        usize::try_from(most / page.max().unwrap_or(1).max(1)).unwrap_or(usize::MAX)
+    }
+
+    /// Gives every group `pages` pages, with those it has as they are.
+    fn grow(&mut self, engine: &ComputeEngine, pages: &[usize]) {
+        let make = |shape: &LayerShape, pages: usize| {
+            // A new buffer reads as zeros. The kernels multiply what lies past a
+            // sequence by a weight of zero, so it must never be an infinity.
+            let shape = [pages, shape.kv_heads, PAGE, shape.head_dim];
+            UnifiedTensor::empty_unpooled(&self.ctx, &shape, self.dtype)
+        };
+        let mut layers = Vec::with_capacity(self.group_of.len());
+        for (i, &g) in self.group_of.iter().enumerate() {
+            let new = KVCacheLayer {
+                key: make(&self.groups[g], pages[g]),
+                value: make(&self.groups[g], pages[g]),
+            };
+            if let Some(old) = self.layers.get(i) {
+                engine.copy_tensor(&self.ctx, &old.key, &new.key, 0);
+                engine.copy_tensor(&self.ctx, &old.value, &new.value, 0);
+            }
+            layers.push(new);
+        }
+        self.layers = layers;
+    }
+
+    /// Copies pages, in order.
+    fn copy(&self, engine: &ComputeEngine, copies: &[PageCopy]) {
+        for (layer, &g) in self.layers.iter().zip(&self.group_of) {
+            let bytes = (self.groups[g].page_bytes(self.dtype) / 2) as usize;
+            for copy in copies.iter().filter(|c| c.group == g) {
+                for t in [&layer.key, &layer.value] {
+                    // A buffer cannot be copied into itself.
+                    let page = UnifiedTensor::empty(&self.ctx, &[bytes / 4]);
+                    let (from, to) = (copy.from as usize * bytes, copy.to as usize * bytes);
+                    engine.copy_tensor_slice(&self.ctx, t, from, &page, 0, bytes);
+                    engine.copy_tensor_slice(&self.ctx, &page, 0, t, to, bytes);
+                }
+            }
+        }
+    }
+}
+
+/// The next tokens of a sequence in a step.
+pub struct Part<'a> {
+    /// The sequence.
+    pub sequence: &'a mut Sequence,
+    /// Its tokens, which follow those in the cache.
+    pub ids: &'a [u32],
+    /// Whether the logits of the last of them are wanted.
+    pub logits: bool,
+}
+
+/// Limits of [`Conversations`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CacheLimits {
+    /// The most bytes the cache may take.
+    pub bytes: u64,
+    /// The most positions of one sequence.
+    pub context: usize,
+    /// The most tokens of a sequence in one step.
+    pub chunk: usize,
+    /// How keys and values are stored.
+    pub dtype: DType,
+}
+
+/// Many conversations with one model, whose keys and values share a cache.
+pub struct Conversations {
+    cache: PagedCache,
+    book: PageBook,
+    limits: CacheLimits,
+    /// The pages of each group that one sequence of the longest length needs. No
+    /// group grows into the memory for them.
+    one: Vec<usize>,
+}
+
+impl Conversations {
+    /// An empty cache for `model`, which grows as it is used, up to `limits.bytes`.
+    /// Where one sequence of `limits.context` positions does not fit in that, the
+    /// context is as long as does ([`limits`](Self::limits)).
+    ///
+    /// # Errors
+    /// A sentence when the model or this device cannot run rows of many sequences,
+    /// or when the limits leave no room for a sequence of some length.
+    pub fn new(
+        model: &dyn PagedModel,
+        engine: &ComputeEngine,
+        limits: CacheLimits,
+    ) -> Result<Self, String> {
+        let ctx = model.device();
+        let cache = PagedCache::new(ctx, &model.layer_shapes()?, limits.dtype);
+        let half = match limits.dtype {
+            DType::FP32 => false,
+            DType::FP16 => true,
+            other => return Err(format!("a cache cannot be stored as {other:?}")),
+        };
+        for g in &cache.groups {
+            let shape = (g.heads, g.kv_heads, g.head_dim);
+            if !engine.paged_attention_ready(ctx, shape, half) {
+                return Err(format!(
+                    "this device cannot run attention over pages for {} heads of {} values",
+                    g.heads, g.head_dim
+                ));
+            }
+        }
+        let windows: Vec<(Option<usize>, usize)> = cache
+            .groups
+            .iter()
+            .map(|g| (g.window.map(|w| w as usize), 0))
+            .collect();
+        let book = PageBook::new(&windows, limits.chunk);
+        let bytes = cache.page_bytes();
+        let most = cache.most_pages();
+        let holds = |context: usize| {
+            let need = book.need(context);
+            let all: u64 = need.iter().zip(&bytes).map(|(&n, b)| n as u64 * b).sum();
+            all <= limits.bytes && need.iter().all(|&n| n <= most)
+        };
+        // The longest context that fits, in whole pages when it is not all of it.
+        let mut context = limits.context;
+        if !holds(context) {
+            let (mut low, mut high) = (0, context / PAGE + 1);
+            while low + 1 < high {
+                let middle = (low + high) / 2;
+                if holds(middle * PAGE) {
+                    low = middle;
+                } else {
+                    high = middle;
+                }
+            }
+            context = low * PAGE;
+        }
+        if context == 0 {
+            return Err(format!(
+                "a cache of {} bytes does not hold a page of {PAGE} positions of every layer",
+                limits.bytes
+            ));
+        }
+        let one = book.need(context);
+        let limits = CacheLimits { context, ..limits };
+        Ok(Self {
+            cache,
+            book,
+            limits,
+            one,
+        })
+    }
+
+    /// The limits it was made with.
+    #[must_use]
+    pub fn limits(&self) -> &CacheLimits {
+        &self.limits
+    }
+
+    /// The pages and what they hold.
+    #[must_use]
+    pub fn book(&self) -> &PageBook {
+        &self.book
+    }
+
+    /// Bytes the cache takes now.
+    #[must_use]
+    pub fn bytes(&self) -> u64 {
+        let pages = self.book.pages();
+        pages
+            .iter()
+            .zip(self.cache.page_bytes())
+            .map(|(&n, b)| n as u64 * b)
+            .sum()
+    }
+
+    /// The pages each group should have to take in `need` more: twice as many as now
+    /// where they are not enough, as far as the memory goes.
+    fn grown(&self, need: &[usize]) -> Vec<usize> {
+        let (pages, held) = (self.book.pages(), self.book.held());
+        let (reserved, bytes) = (self.book.reserved(), self.cache.page_bytes());
+        let mut want = pages.clone();
+        for g in 0..need.len() {
+            let used = held[g].max(reserved[g]) + need[g];
+            if used <= pages[g] {
+                continue;
+            }
+            let others: u64 = (0..need.len())
+                .filter(|&o| o != g)
+                .map(|o| want[o].max(self.one[o]) as u64 * bytes[o])
+                .sum();
+            let left = self.limits.bytes.saturating_sub(others) / bytes[g].max(1);
+            let most = usize::try_from(left).unwrap_or(usize::MAX);
+            let most = most.min(self.cache.most_pages());
+            want[g] = used.max(2 * pages[g]).min(most).max(pages[g]);
+        }
+        want
+    }
+
+    /// Starts a sequence for `prompt` that may grow to `total` positions, with the
+    /// part of the prompt that the cache has. The cache grows before a kept state is
+    /// dropped for it.
+    ///
+    /// # Errors
+    /// [`Refused`] when the pages are not there.
+    pub fn begin(
+        &mut self,
+        engine: &ComputeEngine,
+        prompt: &[u32],
+        total: usize,
+    ) -> Result<Begin, Refused> {
+        let need = self.book.need(total.max(prompt.len()));
+        let want = self.grown(&need);
+        if want != self.book.pages() {
+            self.cache.grow(engine, &want);
+            self.book.grow(&want);
+        }
+        let begin = self.book.begin(prompt, total)?;
+        self.cache.copy(engine, &begin.copies);
+        Ok(begin)
+    }
+
+    /// Puts the tokens of `parts` through `model` in one step, and returns the logits
+    /// of the parts that ask for them, a row each, in order; `None` when none does.
+    ///
+    /// # Errors
+    /// A sentence when a sequence of `parts` was not begun here.
+    pub fn run(
+        &mut self,
+        model: &dyn PagedModel,
+        engine: &ComputeEngine,
+        parts: &mut [Part<'_>],
+    ) -> Result<Option<Tensor>, String> {
+        for part in parts.iter_mut() {
+            self.book.extend(part.sequence, part.ids.len());
+        }
+        let mut groups = Vec::with_capacity(self.cache.groups.len());
+        for (g, shape) in self.cache.groups.iter().enumerate() {
+            let mut pages = Vec::new();
+            let spans: Vec<SpanAt> = parts
+                .iter()
+                .map(|p| self.book.rows(p.sequence, (g, p.ids.len()), &mut pages))
+                .collect();
+            let spans: Vec<_> = spans.iter().map(|s| s.span(&pages)).collect();
+            let heads = (shape.heads, shape.head_dim);
+            groups.push(PagedRows::new(
+                &self.cache.ctx,
+                &spans,
+                shape.window,
+                heads,
+            )?);
+        }
+        let (mut ids, mut positions, mut outputs) = (Vec::new(), Vec::new(), Vec::new());
+        for part in parts.iter() {
+            let first = part.sequence.len();
+            ids.extend_from_slice(part.ids);
+            positions.extend((first..first + part.ids.len()).map(|p| p as u32));
+            if part.logits {
+                outputs.push(ids.len() as u32 - 1);
+            }
+        }
+        let step = Step {
+            cache: &self.cache,
+            groups: &groups,
+            positions: &positions,
+        };
+        let logits = no_grad(|| model.forward_step(engine, &ids, step, &outputs));
+        for part in parts.iter_mut() {
+            self.book.advance(part.sequence, part.ids);
+        }
+        Ok((!outputs.is_empty()).then_some(logits))
+    }
+
+    /// Keeps the state of `sequence` for the next turn of its conversation.
+    pub fn keep(&mut self, sequence: &Sequence) {
+        self.book.keep(sequence);
+    }
+
+    /// Keeps the state of `sequence` for other conversations with the same start.
+    pub fn keep_branch(&mut self, sequence: &Sequence) {
+        self.book.keep_branch(sequence);
+    }
+
+    /// Ends `sequence`.
+    pub fn finish(&mut self, sequence: Sequence) {
+        self.book.finish(sequence);
+    }
+}

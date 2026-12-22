@@ -22,6 +22,7 @@ pub mod lfm;
 pub mod model_builder;
 pub mod muse;
 pub mod muse_draft;
+pub mod paged;
 /// Qwen4 layers: Gated DeltaNet, hyper-connections and the n-gram embedding.
 pub mod qwen4;
 /// Host-side RoPE frequency tables.
@@ -726,6 +727,71 @@ impl Attention {
         let out = Tensor::reshape(&out, &[batch * seq, self.n_heads * self.head_dim]);
         let out = Tensor::gather_rows(&out, rows, engine)?;
         Some(self.o_proj.forward(engine, &out))
+    }
+
+    /// What the layer needs from a cache in pages.
+    pub(crate) fn shape(&self) -> paged::LayerShape {
+        paged::LayerShape {
+            heads: self.n_heads,
+            kv_heads: self.num_kv_heads,
+            head_dim: self.head_dim,
+            window: self.window,
+        }
+    }
+
+    /// Attention of the rows `x` (`[1, rows, hidden]`) of a step over a cache in
+    /// pages, whose keys and values join the cache first. For inference: the result
+    /// carries no gradient, and there is no dropout.
+    #[expect(
+        clippy::panic,
+        reason = "the cache is made for the model's layers, and the forward pass returns no Result"
+    )]
+    pub(crate) fn forward_paged(
+        &self,
+        engine: &ComputeEngine,
+        x: &Tensor,
+        paged::LayerStep { rows, cache }: paged::LayerStep<'_>,
+    ) -> Tensor {
+        let ctx = &x.ctx;
+        let restored = self
+            .unfused_qkv(ctx)
+            .or_else(|| self.decode_unfused_qkv(ctx));
+        let [q_proj, k_proj, v_proj] = match &restored {
+            Some([q, k, v]) => [q, k, v],
+            None => [&self.q_proj, &self.k_proj, &self.v_proj],
+        };
+        let q = per_head_norm(
+            self.q_norm.as_ref(),
+            engine,
+            q_proj.forward(engine, x),
+            self.head_dim,
+        );
+        let k = per_head_norm(
+            self.k_norm.as_ref(),
+            engine,
+            k_proj.forward(engine, x),
+            self.head_dim,
+        );
+        let v = v_proj.forward(engine, x);
+        let turned = |t: Tensor| {
+            if !self.rope {
+                return t;
+            }
+            let out = UnifiedTensor::empty(ctx, &t.data.shape);
+            let freqs = (self.rope_theta, self.rope_inv_freq.as_ref());
+            engine
+                .paged_rope(ctx, rows, (&t.data, &out), freqs)
+                .unwrap_or_else(|e| panic!("the rotation of a step's rows: {e}"));
+            Tensor::frozen(ctx.clone(), out)
+        };
+        let (q, k) = (turned(q), turned(k));
+        let layer = (&cache.key, &cache.value, self.num_kv_heads);
+        let out = UnifiedTensor::empty(ctx, &q.data.shape);
+        engine
+            .paged_store(ctx, rows, (&k.data, &v.data), layer)
+            .and_then(|()| engine.paged_attention(ctx, rows, &q.data, layer, &out))
+            .unwrap_or_else(|e| panic!("the attention over pages: {e}"));
+        self.project_out(engine, x, &Tensor::frozen(ctx.clone(), out))
     }
 
     /// Attention of the rotated `q` and the new `k` and `v` (`[batch, seq,

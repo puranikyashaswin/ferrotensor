@@ -125,10 +125,9 @@ impl Variant {
     if (lid + {first}u < {vec4s}u) {{ q_{first} = pa_q[q0 + lid + {first}u] * scale; }}
 "
             );
-            let _ = write!(
+            let _ = writeln!(
                 store,
-                "    if (lid + {first}u < {vec4s}u) {{ pa_tile[lid + {first}u] = q_{first}; }}
-"
+                "    if (lid + {first}u < {vec4s}u) {{ pa_tile[lid + {first}u] = q_{first}; }}"
             );
         }
         load + &store

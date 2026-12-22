@@ -23,6 +23,7 @@
 //! rotated heads and writes the cache, and one takes the norm after a sublayer,
 //! the residual sum and the norm before the next sublayer.
 
+use crate::paged::{LayerShape, LayerStep, PagedModel, Step};
 use crate::{Attention, Embedding, KVCache, KVCacheLayer, Linear, RMSNorm, MLP};
 use ferrotensor_autograd::{no_grad, Tensor};
 use ferrotensor_backend::{
@@ -198,6 +199,16 @@ fn sandwich(
     [sum, normed].map(|t| Tensor::frozen(ctx.clone(), t))
 }
 
+/// Where the keys and values of a pass go and what its rows see.
+#[derive(Clone, Copy)]
+enum Past<'a> {
+    /// The rows follow each other from a position on, against a cache in one piece
+    /// or against themselves alone.
+    Run(usize, Option<&'a KVCacheLayer>),
+    /// The rows are those of a step over a cache in pages.
+    Pages(LayerStep<'a>),
+}
+
 impl MuseBlock {
     /// The layer on `x` (`[1, seq, hidden]`), whose first token is at `pos`,
     /// given `normed`, its [`input_norm`](Self::input_norm) of `x`: the output
@@ -205,14 +216,30 @@ impl MuseBlock {
     pub fn forward(
         &self,
         engine: &ComputeEngine,
-        [x, normed]: [&Tensor; 2],
+        rows: [&Tensor; 2],
         next: &RMSNorm,
         pos: usize,
         cache: Option<&KVCacheLayer>,
     ) -> [Tensor; 2] {
-        let a = match &self.joined {
-            Some(joined) => self.joined_attention(engine, joined, normed, pos, cache),
-            None => self.attn.forward(engine, normed, pos, cache, None),
+        self.forward_with(engine, rows, next, Past::Run(pos, cache))
+    }
+
+    fn forward_with(
+        &self,
+        engine: &ComputeEngine,
+        [x, normed]: [&Tensor; 2],
+        next: &RMSNorm,
+        past: Past<'_>,
+    ) -> [Tensor; 2] {
+        let a = match (&self.joined, past) {
+            (Some(joined), Past::Run(pos, cache)) => {
+                self.joined_attention(engine, joined, normed, pos, cache)
+            }
+            (Some(joined), Past::Pages(step)) => {
+                self.joined_attention_paged(engine, joined, normed, step)
+            }
+            (None, Past::Run(pos, cache)) => self.attn.forward(engine, normed, pos, cache, None),
+            (None, Past::Pages(step)) => self.attn.forward_paged(engine, normed, step),
         };
         let [h, m] = sandwich(engine, [&a, x], &self.post_attn_norm, &self.pre_ff_norm);
         let f = match self.joined.as_ref().and_then(|j| j.gate_up.as_ref()) {
@@ -297,6 +324,53 @@ impl MuseBlock {
         let gated = UnifiedTensor::empty(ctx, &shape);
         engine
             .muse_gate(ctx, &attended, (&row.data, &rows), &gated)
+            .unwrap_or_else(|e| panic!("the gate of the attention: {e}"));
+        attn.o_proj
+            .forward(engine, &Tensor::frozen(ctx.clone(), gated))
+    }
+
+    /// [`joined_attention`](Self::joined_attention) of the rows of a step over a cache
+    /// in pages.
+    #[expect(
+        clippy::panic,
+        reason = "the cache is made for the model's layers, and the forward pass returns no Result"
+    )]
+    fn joined_attention_paged(
+        &self,
+        engine: &ComputeEngine,
+        joined: &MuseJoined,
+        normed: &Tensor,
+        LayerStep { rows, cache }: LayerStep<'_>,
+    ) -> Tensor {
+        let (ctx, attn) = (&normed.ctx, &self.attn);
+        let layout = MuseRows {
+            head_dim: attn.head_dim,
+            q_heads: attn.n_heads,
+            kv_heads: attn.num_kv_heads,
+            rows: rows.len(),
+        };
+        let heads = MuseHeads {
+            pos: 0,
+            cache_row: 0,
+            theta: attn.rope.then_some(attn.rope_theta),
+            q_scale: joined.q_scale,
+            k_scale: 1.0,
+            eps: joined.eps,
+        };
+        let row = joined.qkvg.forward(engine, normed);
+        let shape = [1, rows.len(), layout.q_width()];
+        let q = UnifiedTensor::empty(ctx, &shape);
+        let (k, v) = (&cache.key, &cache.value);
+        engine
+            .muse_qkv_split_paged(ctx, rows, &row.data, (&layout, &heads), &q, (k, v))
+            .unwrap_or_else(|e| panic!("the split of the joined projections: {e}"));
+        let attended = UnifiedTensor::empty(ctx, &shape);
+        engine
+            .paged_attention(ctx, rows, &q, (k, v, attn.num_kv_heads), &attended)
+            .unwrap_or_else(|e| panic!("the attention over pages: {e}"));
+        let gated = UnifiedTensor::empty(ctx, &shape);
+        engine
+            .muse_gate(ctx, &attended, (&row.data, &layout), &gated)
             .unwrap_or_else(|e| panic!("the gate of the attention: {e}"));
         attn.o_proj
             .forward(engine, &Tensor::frozen(ctx.clone(), gated))
@@ -455,6 +529,19 @@ impl MuseModel {
         cache: Option<&KVCache>,
         keep: &[usize],
     ) -> (Tensor, Vec<Tensor>) {
+        let past = |i: usize| Past::Run(pos, cache.map(|c| &c.layers[i]));
+        self.run_layers_with(ctx, engine, ids, past, keep)
+    }
+
+    /// The layers on the embeddings of `ids`, layer `i` with the cache `past(i)`.
+    fn run_layers_with<'a>(
+        &self,
+        ctx: &WgpuContext,
+        engine: &ComputeEngine,
+        ids: &[u32],
+        past: impl Fn(usize) -> Past<'a>,
+        keep: &[usize],
+    ) -> (Tensor, Vec<Tensor>) {
         let x = self.embed_tokens.forward(ctx, engine, ids);
         let mut x = self.embed_norm.forward(engine, &x);
         // The norm that follows layer `i`: the next layer's first, or the final one.
@@ -462,8 +549,7 @@ impl MuseModel {
         let mut normed = after(0).forward(engine, &x);
         let mut kept = Vec::with_capacity(keep.len());
         for (i, layer) in self.layers.iter().enumerate() {
-            let cache = cache.map(|c| &c.layers[i]);
-            [x, normed] = layer.forward(engine, [&x, &normed], after(i + 1), pos, cache);
+            [x, normed] = layer.forward_with(engine, [&x, &normed], after(i + 1), past(i));
             if keep.contains(&i) {
                 kept.push(x.clone());
             }
@@ -512,5 +598,38 @@ impl MuseModel {
                 })
                 .collect(),
         }
+    }
+}
+
+impl PagedModel for MuseModel {
+    fn device(&self) -> &Arc<WgpuContext> {
+        &self.norm.weight.ctx
+    }
+
+    fn layer_shapes(&self) -> Result<Vec<LayerShape>, String> {
+        Ok(self.layers.iter().map(|l| l.attn.shape()).collect())
+    }
+
+    fn forward_step(
+        &self,
+        engine: &ComputeEngine,
+        ids: &[u32],
+        step: Step<'_>,
+        outputs: &[u32],
+    ) -> Tensor {
+        let ctx = self.device();
+        let past = |i: usize| Past::Pages(step.layer(i));
+        let normed = self.run_layers_with(ctx, engine, ids, past, &[]).0;
+        // A prompt is spared the vocabulary-sized product of its other rows.
+        let rows = if outputs.len() == ids.len() {
+            Some(normed.clone())
+        } else {
+            Tensor::gather_rows(&normed, outputs, engine)
+        };
+        rows.map_or(normed, |rows| self.head(engine, &rows))
+    }
+
+    fn finish_logits(&self, logits: &mut [f32]) {
+        self.cap_logits(logits);
     }
 }
