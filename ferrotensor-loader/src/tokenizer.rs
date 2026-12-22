@@ -809,11 +809,20 @@ impl Sampler {
             return argmax(logits);
         }
 
-        // Candidates sorted by logit, highest first; NaNs sort last.
-        let mut order: Vec<usize> = (0..logits.len()).collect();
-        order.sort_unstable_by(|&a, &b| logits[b].total_cmp(&logits[a]));
-        if self.top_k > 0 {
-            order.truncate(self.top_k);
+        // Candidates, highest logit first.
+        let mut order = if (1..=ONE_PASS_TOP_K).contains(&self.top_k) {
+            largest(logits, self.top_k)
+        } else {
+            let mut all: Vec<usize> = (0..logits.len()).collect();
+            all.sort_unstable_by(|&a, &b| logits[b].total_cmp(&logits[a]));
+            if self.top_k > 0 {
+                all.truncate(self.top_k);
+            }
+            all
+        };
+        if order.is_empty() {
+            // Every logit is NaN.
+            return argmax(logits);
         }
 
         let max = logits[order[0]];
@@ -850,14 +859,45 @@ impl Sampler {
     }
 }
 
-/// Index of the largest logit (NaN-safe).
+/// Up to this `top_k` the candidates come from [`largest`]; a list this short
+/// costs less to keep in order than a sort of the whole vocabulary.
+const ONE_PASS_TOP_K: usize = 256;
+
+/// The indices of the `k` largest logits, largest first. Of equal logits the
+/// lower index comes first. NaNs are left out.
+fn largest(logits: &[f32], k: usize) -> Vec<usize> {
+    let mut best: Vec<usize> = Vec::with_capacity(k.min(logits.len()) + 1);
+    let mut least = f32::NEG_INFINITY;
+    for (i, &value) in logits.iter().enumerate() {
+        let full = best.len() == k;
+        if value.is_nan() || (full && value <= least) {
+            continue;
+        }
+        let at = best.partition_point(|&j| logits[j] >= value);
+        best.insert(at, i);
+        best.truncate(k);
+        if best.len() == k {
+            least = logits[best[k - 1]];
+        }
+    }
+    best
+}
+
+/// Index of the largest logit (NaN-safe); the last of equal ones.
+///
+/// Two passes over integers in the order of [`f32::total_cmp`], each a loop
+/// that compiles to vector instructions: a row has 248,320 logits here, and
+/// the token waits for this.
 pub fn argmax(logits: &[f32]) -> u32 {
+    let key = |v: &f32| {
+        let bits = v.to_bits() as i32;
+        bits ^ (((bits >> 31) as u32) >> 1) as i32
+    };
+    let max = logits.iter().map(key).fold(i32::MIN, i32::max);
     logits
         .iter()
-        .enumerate()
-        .max_by(|a, b| a.1.total_cmp(b.1))
-        .map(|(i, _)| i as u32)
-        .unwrap_or(0)
+        .rposition(|v| key(v) == max)
+        .map_or(0, |i| i as u32)
 }
 
 #[cfg(test)]
@@ -929,6 +969,39 @@ mod tests {
     }
 
     #[test]
+    fn argmax_orders_all_values_as_total_cmp_does() {
+        let special = [
+            f32::NAN,
+            -f32::NAN,
+            f32::INFINITY,
+            f32::NEG_INFINITY,
+            0.0,
+            -0.0,
+            f32::MIN_POSITIVE / 2.0,
+            -f32::MIN_POSITIVE / 2.0,
+            1.0,
+            -1.0,
+        ];
+        let mut state = 1u32;
+        let mut next = || {
+            state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            state >> 8
+        };
+        for _ in 0..2000 {
+            let len = next() as usize % 70;
+            let row: Vec<f32> = (0..len)
+                .map(|_| special[next() as usize % special.len()])
+                .collect();
+            let expected = row
+                .iter()
+                .enumerate()
+                .max_by(|a, b| a.1.total_cmp(b.1))
+                .map_or(0, |(i, _)| i as u32);
+            assert_eq!(argmax(&row), expected, "{row:?}");
+        }
+    }
+
+    #[test]
     fn top_k_one_is_greedy() {
         let mut s = Sampler::new(1.5, 1, 1.0, Some(7));
         assert!(s.is_greedy());
@@ -944,6 +1017,36 @@ mod tests {
         for _ in 0..200 {
             let t = s.sample(&[1.0, 4.0, 3.9, 0.0, -2.0]);
             assert!(t == 1 || t == 2, "sampled {t}");
+        }
+    }
+
+    #[test]
+    fn largest_equals_the_head_of_a_full_sort() {
+        use rand::{Rng, SeedableRng};
+        for seed in 0..200 {
+            let mut rng = rand::rngs::StdRng::seed_from_u64(seed);
+            // Few distinct values, so that ties are common.
+            let logits: Vec<f32> = (0..700)
+                .map(|_| (rng.gen_range(-60..60) as f32) * 0.25)
+                .collect();
+            let mut sorted: Vec<usize> = (0..logits.len()).collect();
+            sorted.sort_by(|&a, &b| logits[b].total_cmp(&logits[a]));
+            for k in [1, 2, 20, 256] {
+                assert_eq!(largest(&logits, k), sorted[..k], "seed {seed}, k {k}");
+            }
+        }
+    }
+
+    #[test]
+    fn largest_leaves_nan_out_and_takes_what_there_is() {
+        let nan = f32::NAN;
+        assert_eq!(largest(&[nan, 1.0, -nan, 3.0], 3), [3, 1]);
+        assert_eq!(largest(&[f32::NEG_INFINITY, 0.0], 5), [1, 0]);
+        assert!(largest(&[nan, nan], 2).is_empty());
+        let mut s = Sampler::new(1.0, 2, 1.0, Some(5));
+        assert!(s.sample(&[nan, nan]) < 2);
+        for _ in 0..50 {
+            assert_ne!(s.sample(&[nan, 1.0, 2.0]), 0);
         }
     }
 

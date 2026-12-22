@@ -20,8 +20,9 @@ mod gpu_lock;
 mod st;
 
 use ferrotensor_backend::{
-    moe_route_skipping, ComputeEngine, ExpertEncoding, ExpertSlots, ExpertStore, MoeBlock,
-    PlacedExperts, UnifiedTensor, WgpuContext,
+    moe_route_skipping, ComputeEngine, ExpertEncoding, ExpertSlots, ExpertStore, LateExpert,
+    LateInputs, MoeBlock, PlacedExperts, RowBatch, RowBuffers, RowEntry, UnifiedTensor,
+    WgpuContext,
 };
 use gpu_lock::GpuLock;
 use std::sync::OnceLock;
@@ -643,7 +644,7 @@ impl ExpertStore for LateStore<'_> {
 
 #[test]
 #[ignore = "needs a GPU"]
-fn experts_that_load_late_give_the_bits_of_the_calls_in_the_old_order() {
+fn experts_that_load_late_give_the_bits_of_experts_that_are_there() {
     let (_lock, g) = gpu();
     // (hidden, inter, shared inter, experts, k, slots, Q4 group or 0 for
     // f16): the tiny pack's shape in both encodings, and the 35B model's
@@ -732,22 +733,22 @@ fn experts_that_load_late_give_the_bits_of_the_calls_in_the_old_order() {
             .unwrap();
         let got = read(g, &out);
 
-        // The same picks through the two public calls in the order the block
-        // had before the split, every expert in its own slot from the start.
+        // The same block with every expert in its own slot from the start:
+        // what is late changes no bit.
         let all = make(e, inter);
         for ex in 0..e {
             write(&all, ex, ex as u32);
         }
         let old = UnifiedTensor::zeros(&g.ctx, &[n, hidden]);
-        for (t, routing) in picks.iter().enumerate() {
-            let wt = UnifiedTensor::new(&g.ctx, &routing.weights, &[k]);
-            g.engine
-                .moe_experts(&g.ctx, &all, &xt, t, &routing.experts, &wt, &old, false)
-                .unwrap();
-            g.engine
-                .moe_shared_expert(&g.ctx, &shared, &shared_gate, &xt, t, &old)
-                .unwrap();
-        }
+        let block = MoeBlock {
+            experts: &all,
+            ..block
+        };
+        let there = g
+            .engine
+            .moe_block_forward(&g.ctx, &block, &xt, &old, &mut resident)
+            .unwrap();
+        assert_eq!(there, picks);
         let want = read(g, &old);
         let differ = got
             .iter()
@@ -859,6 +860,121 @@ fn the_calls_refuse_what_they_cannot_run() {
             &mut |_| Err("no slot".to_string())
         )
         .is_err());
+    rows_calls_refuse_what_they_cannot_run(g, &slots, &x, &out);
+}
+
+/// The batch of rows whose picks are `picks[row]` with the router weights
+/// `weights[row]`, where wave `w` holds the experts `waves[w]`, each as
+/// `(expert, slot)`.
+fn batch_of(picks: &[Vec<u32>], weights: &[Vec<f32>], waves: &[Vec<(u32, u32)>]) -> RowBatch {
+    let entries: Vec<Vec<RowEntry>> = waves
+        .iter()
+        .map(|wave| {
+            let mut entries = Vec::new();
+            for (row, row_picks) in picks.iter().enumerate() {
+                for (pick, expert) in row_picks.iter().enumerate() {
+                    if let Some(&(_, slot)) = wave.iter().find(|(e, _)| e == expert) {
+                        entries.push(RowEntry {
+                            row: row as u32,
+                            pick: pick as u32,
+                            slot,
+                        });
+                    }
+                }
+            }
+            entries
+        })
+        .collect();
+    RowBatch::from_entries(4, weights, &entries).unwrap()
+}
+
+/// Buffers sized for `batch`, filled with it.
+fn buffers_of(g: &Gpu, slots: &ExpertSlots, batch: &RowBatch) -> RowBuffers {
+    let buffers = RowBuffers::with_capacity(&g.ctx, slots, batch.rows(), batch.entries()).unwrap();
+    buffers.fill(&g.ctx, batch).unwrap();
+    buffers
+}
+
+/// The refusals of the rows calls, on `slots` of 2 experts of 128 by 16.
+fn rows_calls_refuse_what_they_cannot_run(
+    g: &Gpu,
+    slots: &ExpertSlots,
+    x: &UnifiedTensor,
+    out: &UnifiedTensor,
+) {
+    let hidden = 128;
+    let picks = vec![vec![0u32, 1]];
+    let weights = vec![vec![0.5f32, 0.5]];
+    let waves = vec![vec![(0u32, 0u32), (1, 1)]];
+    let batch = batch_of(&picks, &weights, &waves);
+    let bufs = buffers_of(g, slots, &batch);
+    // The calls that are right.
+    g.engine
+        .moe_experts_rows(&g.ctx, slots, x, &batch, &bufs, 0)
+        .unwrap();
+    g.engine
+        .moe_combine_rows(&g.ctx, slots, &batch, &bufs, out, false)
+        .unwrap();
+    // A wave the batch does not have.
+    assert!(g
+        .engine
+        .moe_experts_rows(&g.ctx, slots, x, &batch, &bufs, 1)
+        .is_err());
+    // A slot that the slot buffer does not have.
+    let high = batch_of(&picks, &weights, &[vec![(0, 0), (1, 2)]]);
+    let high_bufs = buffers_of(g, slots, &high);
+    assert!(g
+        .engine
+        .moe_experts_rows(&g.ctx, slots, x, &high, &high_bufs, 0)
+        .is_err());
+    // An x with fewer rows than the batch, and one that is not f32 rows.
+    let two = batch_of(&[vec![0, 1], vec![1]], &[vec![0.5, 0.5], vec![1.0]], &waves);
+    let two_bufs = buffers_of(g, slots, &two);
+    assert!(g
+        .engine
+        .moe_experts_rows(&g.ctx, slots, x, &two, &two_bufs, 0)
+        .is_err());
+    let narrow = UnifiedTensor::zeros(&g.ctx, &[1, hidden / 2]);
+    assert!(g
+        .engine
+        .moe_experts_rows(&g.ctx, slots, &narrow, &batch, &bufs, 0)
+        .is_err());
+    // Buffers that hold another batch, and one that does not fit.
+    assert!(g
+        .engine
+        .moe_experts_rows(&g.ctx, slots, x, &batch, &high_bufs, 0)
+        .is_err());
+    assert!(g
+        .engine
+        .moe_combine_rows(&g.ctx, slots, &batch, &high_bufs, out, false)
+        .is_err());
+    assert!(bufs.fill(&g.ctx, &two).is_err());
+    bufs.fill(&g.ctx, &high).unwrap();
+    assert!(g
+        .engine
+        .moe_combine_rows(&g.ctx, slots, &batch, &bufs, out, false)
+        .is_err());
+    // Buffers made for experts of another size.
+    let other = ExpertSlots::new(&g.ctx, 2, hidden, 32).unwrap();
+    bufs.fill(&g.ctx, &batch).unwrap();
+    assert!(g
+        .engine
+        .moe_experts_rows(&g.ctx, &other, x, &batch, &bufs, 0)
+        .is_err());
+    // An out with fewer rows than the batch, and one that is not f32 rows.
+    let short = UnifiedTensor::zeros(&g.ctx, &[1, hidden]);
+    two_bufs.fill(&g.ctx, &two).unwrap();
+    assert!(g
+        .engine
+        .moe_combine_rows(&g.ctx, slots, &two, &two_bufs, &short, false)
+        .is_err());
+    assert!(g
+        .engine
+        .moe_combine_rows(&g.ctx, slots, &batch, &bufs, &narrow, false)
+        .is_err());
+    // No buffers for nothing.
+    assert!(RowBuffers::with_capacity(&g.ctx, slots, 0, 1).is_err());
+    assert!(RowBuffers::with_capacity(&g.ctx, slots, 1, 0).is_err());
 }
 
 /// The MoE weights of one layer of the tiny fixture.
@@ -997,12 +1113,15 @@ fn expert_ref_exact(e: &Expert, x: &[f32], hidden: usize, inter: usize) -> Vec<f
 fn q4_slots_match_the_decoded_reference() {
     let (_lock, g) = gpu();
     // (hidden, inter, group, experts, k): the tiny pack's shape with group
-    // 16, groups 32 and 128, and the 35B model's shape with group 64.
+    // 16, groups 32 and 128, the 35B model's shape with group 64, and rows
+    // longer than the fast kernel of Apple GPUs takes.
     for (hidden, inter, group, experts, k) in [
         (128, 16, 16, 8, 2),
         (512, 256, 32, 16, 4),
         (512, 256, 128, 16, 4),
         (2048, 512, 64, 16, 8),
+        (256, 768, 64, 4, 2),
+        (256, 1024, 128, 4, 2),
     ] {
         let mut rng = Rng(300 + hidden as u64 + group as u64);
         let encoding = ExpertEncoding::Q4 {
@@ -1061,6 +1180,224 @@ fn q4_slots_match_the_decoded_reference() {
 
 #[test]
 #[ignore = "needs a GPU"]
+fn the_shared_expert_beside_the_routed_ones_matches_the_reference() {
+    let (_lock, g) = gpu();
+    let (hidden, inter, group, experts, rows) = (2048, 512, 64, 10, 3);
+    let mut rng = Rng(911);
+    let encoding = ExpertEncoding::Q4 { group: 64 };
+    let slots = ExpertSlots::with_encoding(&g.ctx, experts, hidden, inter, encoding).unwrap();
+    let own = ExpertSlots::with_encoding(&g.ctx, 1, hidden, inter, encoding).unwrap();
+    let mut pool = Vec::new();
+    for s in 0..=experts {
+        let (entry, decoded) = q4_entry(
+            &random_expert(&mut rng, hidden, inter),
+            hidden,
+            inter,
+            group,
+        );
+        let (to, at) = if s < experts { (&slots, s) } else { (&own, 0) };
+        to.write_slot_bytes(&g.ctx, at, &entry).unwrap();
+        pool.push(decoded);
+    }
+    let gate = rng.vec(hidden, 0.05);
+    let router = rng.vec(experts * hidden, 0.1);
+    let x = rng.vec(rows * hidden, 1.0);
+    let gate_t = UnifiedTensor::new(&g.ctx, &gate, &[1, hidden]);
+    let router_t = UnifiedTensor::new(&g.ctx, &router, &[experts, hidden]);
+    let xt = UnifiedTensor::new(&g.ctx, &x, &[rows, hidden]);
+    for top_k in [8, 6, 1] {
+        let block = MoeBlock {
+            router: &router_t,
+            experts: &slots,
+            shared: &own,
+            shared_gate: &gate_t,
+            top_k,
+            norm_topk_prob: true,
+            skip_beta: 0.0,
+        };
+        // Filled with ones: the block has to replace what is there.
+        let out = UnifiedTensor::new(&g.ctx, &vec![1.0; rows * hidden], &[rows, hidden]);
+        let routings = g
+            .engine
+            .moe_block_forward(&g.ctx, &block, &xt, &out, &mut resident)
+            .unwrap();
+        let out = read(g, &out);
+        for (token, routing) in routings.iter().enumerate() {
+            let at = token * hidden..(token + 1) * hidden;
+            let row = &x[at.clone()];
+            let score: f64 = gate
+                .iter()
+                .zip(row)
+                .map(|(&a, &b)| f64::from(a) * f64::from(b))
+                .sum();
+            let mut want = expert_ref_exact(&pool[experts], row, hidden, inter);
+            want.iter_mut().for_each(|v| *v /= 1.0 + (-score).exp());
+            assert_eq!(routing.experts.len(), top_k);
+            for (&e, &w) in routing.experts.iter().zip(&routing.weights) {
+                let y = expert_ref_exact(&pool[e as usize], row, hidden, inter);
+                want.iter_mut()
+                    .zip(y)
+                    .for_each(|(v, y)| *v += f64::from(w) * y);
+            }
+            let scale = want.iter().fold(0.0f64, |m, v| m.max(v.abs()));
+            let error = max_err(&out[at], &want);
+            eprintln!("{top_k} routed and the shared expert: max error {error:.3e} on outputs up to {scale:.3e}");
+            assert!(error < 1e-5 * scale, "{top_k} routed: {error}");
+        }
+    }
+}
+
+#[test]
+#[ignore = "needs a GPU"]
+fn late_experts_add_to_the_streams_what_the_reference_adds() {
+    let (_lock, g) = gpu();
+    // The merged kernels run the first size, the calls by layer the others.
+    for (hidden, inter, group) in [(2048, 512, 64), (2048, 512, 32), (128, 16, 16)] {
+        let (layers, places) = (40, 20);
+        let mut rng = Rng(4711);
+        let encoding = ExpertEncoding::Q4 {
+            group: group as u32,
+        };
+        let slots = ExpertSlots::with_encoding(&g.ctx, places, hidden, inter, encoding).unwrap();
+        let pool: Vec<Expert> = (0..places)
+            .map(|at| {
+                let raw = random_expert(&mut rng, hidden, inter);
+                let (entry, decoded) = q4_entry(&raw, hidden, inter, group);
+                slots.write_slot_bytes(&g.ctx, at, &entry).unwrap();
+                decoded
+            })
+            .collect();
+        let x = rng.vec(layers * hidden, 1.0);
+        let coef = rng.vec(layers * 4, 0.5);
+        let tokens = 4;
+        let before = rng.vec(tokens * 4 * hidden, 2.0);
+        let xt = UnifiedTensor::new(&g.ctx, &x, &[layers, hidden]);
+        let coef_t = UnifiedTensor::new(&g.ctx, &coef, &[layers, 4]);
+        let inputs = LateInputs {
+            places: &slots,
+            x: &xt,
+            coef: &coef_t,
+            scale: 2.0,
+        };
+        // Entries, the places they share, and the tokens they are for.
+        for (n, shared, targets) in [
+            (0usize, 20usize, 1usize),
+            (1, 20, 1),
+            (5, 20, 1),
+            (16, 16, 1),
+            (12, 5, 4),
+            (64, 16, 4),
+        ] {
+            // From 5 on the first two are of one layer, the third has no place
+            // and the last reads the coefficients of another row.
+            let mut entries: Vec<LateExpert> = (0..n)
+                .map(|e| LateExpert {
+                    x_row: (39 + e * 7) % layers,
+                    place: Some((19 - (e / targets * 3) % shared) as u32),
+                    weight: rng.vec(1, 0.5)[0].abs() + 0.01,
+                    coef_row: (39 + e * 7) % layers,
+                    // One token is the third, so the others must stay as they are.
+                    target: if targets == 1 { 2 } else { e % targets },
+                })
+                .collect();
+            if n >= 5 {
+                (entries[1].x_row, entries[1].coef_row) = (39, 39);
+                entries[2].place = None;
+                entries[n - 1].x_row = 39;
+            }
+            let mut want: Vec<f64> = before.iter().map(|&v| f64::from(v)).collect();
+            let mut size = 0.0f64;
+            for e in &entries {
+                let Some(place) = e.place else { continue };
+                let row = &x[e.x_row * hidden..(e.x_row + 1) * hidden];
+                let y = expert_ref_exact(&pool[place as usize], row, hidden, inter);
+                for s in 0..4 {
+                    let c = 2.0 * f64::from(coef[e.coef_row * 4 + s]) * f64::from(e.weight);
+                    let at = (e.target * 4 + s) * hidden;
+                    for (w, y) in want[at..at + hidden].iter_mut().zip(&y) {
+                        *w += c * y;
+                        size = size.max((c * y).abs());
+                    }
+                }
+            }
+            let streams = UnifiedTensor::new(&g.ctx, &before, &[tokens, 4 * hidden]);
+            g.engine
+                .moe_late_experts(&g.ctx, &inputs, &entries, &streams)
+                .unwrap();
+            let got = read(g, &streams);
+            let err = max_err(&got, &want);
+            eprintln!("late experts {hidden}x{inter} group {group}, {n} entries for {targets} tokens: max error {err:.3e}, largest term {size:.3e}, streams up to 2");
+            assert!(err <= 1e-6 * (2.0 + size), "{n} entries: {err}");
+            for t in (0..tokens).filter(|&t| entries.iter().all(|e| e.target != t)) {
+                let of_t = t * 4 * hidden..(t + 1) * 4 * hidden;
+                assert_eq!(got[of_t.clone()], before[of_t], "token {t} has no entry");
+            }
+        }
+        // What the call refuses leaves the streams alone.
+        let streams = UnifiedTensor::new(&g.ctx, &before, &[tokens, 4 * hidden]);
+        let bad = LateExpert {
+            x_row: 0,
+            place: Some(places as u32),
+            weight: 1.0,
+            coef_row: 0,
+            target: 0,
+        };
+        assert!(g
+            .engine
+            .moe_late_experts(&g.ctx, &inputs, &[bad], &streams)
+            .is_err());
+        assert_eq!(read(g, &streams), before);
+    }
+}
+
+#[test]
+#[ignore = "needs a GPU"]
+fn many_slot_writes_land_in_order_and_share_a_few_submissions() {
+    let (_lock, g) = gpu();
+    let (hidden, inter, group, experts) = (128, 16, 16, 40);
+    let mut rng = Rng(77);
+    let encoding = ExpertEncoding::Q4 {
+        group: group as u32,
+    };
+    let slots = ExpertSlots::with_encoding(&g.ctx, experts, hidden, inter, encoding).unwrap();
+    let mut pool = Vec::new();
+    let before = g.ctx.gpu_counters();
+    for s in 0..experts {
+        let raw = random_expert(&mut rng, hidden, inter);
+        let (entry, decoded) = q4_entry(&raw, hidden, inter, group);
+        slots.write_slot_bytes(&g.ctx, s, &entry).unwrap();
+        pool.push(decoded);
+    }
+    let written = g.ctx.gpu_counters().since(&before);
+    // The 8 staging buffers are mapped again after a submission that carried
+    // their copies, not after one submission per write.
+    assert!(
+        written.submits <= (experts / 8 + 1) as u64,
+        "{} submits for {experts} writes",
+        written.submits
+    );
+    // Slot 3 again, with another expert, while the earlier copies still wait.
+    let raw = random_expert(&mut rng, hidden, inter);
+    let (entry, decoded) = q4_entry(&raw, hidden, inter, group);
+    slots.write_slot_bytes(&g.ctx, 3, &entry).unwrap();
+    pool[3] = decoded;
+    let x = rng.vec(hidden, 1.0);
+    let xt = UnifiedTensor::new(&g.ctx, &x, &[1, hidden]);
+    let one = UnifiedTensor::new(&g.ctx, &[1.0], &[1]);
+    for (s, want) in pool.iter().enumerate() {
+        let out = UnifiedTensor::zeros(&g.ctx, &[1, hidden]);
+        g.engine
+            .moe_experts(&g.ctx, &slots, &xt, 0, &[s as u32], &one, &out, false)
+            .unwrap();
+        let reference = expert_ref_exact(want, &x, hidden, inter);
+        let err = max_err(&read(g, &out), &reference);
+        let scale = reference.iter().fold(1.0f64, |m, v| m.max(v.abs()));
+        assert!(err < 1e-5 * scale, "slot {s}: {err}");
+    }
+}
+
+#[test]
+#[ignore = "needs a GPU"]
 fn q4_slots_refuse_what_they_cannot_hold() {
     let (_lock, g) = gpu();
     // A group that does not divide the widths, and one that is not a size.
@@ -1079,4 +1416,212 @@ fn q4_slots_refuse_what_they_cannot_hold() {
     assert!(slots
         .write_slot_bytes(&g.ctx, 2, &vec![0; slots.slot_bytes()])
         .is_err());
+}
+
+/// Experts for a rows test: f16 slots with the f32 values the reference
+/// rounds, or 4-bit entries with the values they decode to.
+struct RowsPool {
+    /// The entries as written into a slot (f16 values are written from `raw`).
+    entries: Vec<Option<Vec<u8>>>,
+    raw: Vec<Expert>,
+    /// What the reference reads: `raw` for f16, the decoded values for 4-bit.
+    refs: Vec<Expert>,
+}
+
+impl RowsPool {
+    fn new(
+        rng: &mut Rng,
+        experts: usize,
+        hidden: usize,
+        inter: usize,
+        group: Option<usize>,
+    ) -> Self {
+        let mut pool = Self {
+            entries: Vec::new(),
+            raw: Vec::new(),
+            refs: Vec::new(),
+        };
+        for _ in 0..experts {
+            let raw = random_expert(rng, hidden, inter);
+            match group {
+                None => {
+                    pool.entries.push(None);
+                    pool.refs.push(raw.clone());
+                }
+                Some(group) => {
+                    let (entry, decoded) = q4_entry(&raw, hidden, inter, group);
+                    pool.entries.push(Some(entry));
+                    pool.refs.push(decoded);
+                }
+            }
+            pool.raw.push(raw);
+        }
+        pool
+    }
+
+    fn write(&self, g: &Gpu, slots: &ExpertSlots, slot: usize, expert: usize) {
+        match &self.entries[expert] {
+            None => load(g, slots, slot, &self.raw[expert]),
+            Some(bytes) => slots.write_slot_bytes(&g.ctx, slot, bytes).unwrap(),
+        }
+    }
+
+    fn reference(
+        &self,
+        expert: usize,
+        x: &[f32],
+        hidden: usize,
+        inter: usize,
+        f16: bool,
+    ) -> Vec<f64> {
+        if f16 {
+            expert_ref(&self.refs[expert], x, hidden, inter)
+        } else {
+            expert_ref_exact(&self.refs[expert], x, hidden, inter)
+        }
+    }
+}
+
+/// `picks` of `k` distinct experts for each of `rows` rows (the last row
+/// picks two fewer, as a skipped row does), with positive weights.
+fn random_picks(
+    rng: &mut Rng,
+    rows: usize,
+    experts: usize,
+    k: usize,
+) -> (Vec<Vec<u32>>, Vec<Vec<f32>>) {
+    let mut picks = Vec::new();
+    let mut weights = Vec::new();
+    for r in 0..rows {
+        let n = if r + 1 == rows && k > 2 { k - 2 } else { k };
+        let mut row: Vec<u32> = Vec::new();
+        while row.len() < n {
+            let e = ((rng.next() * 0.5 + 0.5) * experts as f32) as usize % experts;
+            if !row.contains(&(e as u32)) {
+                row.push(e as u32);
+            }
+        }
+        weights.push(rng.vec(n, 0.5).into_iter().map(f32::abs).collect());
+        picks.push(row);
+    }
+    (picks, weights)
+}
+
+/// The waves of `slots` experts each, every expert in the wave of its number.
+fn waves_of(experts: usize, slots: usize) -> Vec<Vec<(u32, u32)>> {
+    (0..experts.div_ceil(slots))
+        .map(|w| {
+            (w * slots..((w + 1) * slots).min(experts))
+                .map(|e| (e as u32, (e % slots) as u32))
+                .collect()
+        })
+        .collect()
+}
+
+#[test]
+#[ignore = "needs a GPU"]
+fn rows_calls_give_the_one_row_calls_within_rounding() {
+    let (_lock, g) = gpu();
+    // (hidden, inter, experts, k, slots, group): the three sizes of the
+    // routed experts test with a slot for each expert, and the 35B shape in
+    // 4-bit with ten slots and so two waves.
+    let cases = [
+        (128, 16, 8, 2, 8, None),
+        (512, 256, 16, 4, 16, None),
+        (2048, 512, 16, 8, 16, None),
+        (2048, 512, 16, 8, 10, Some(64)),
+    ];
+    for (hidden, inter, experts, k, nslots, group) in cases {
+        let f16 = group.is_none();
+        let encoding = group.map_or(ExpertEncoding::F16, |group| ExpertEncoding::Q4 {
+            group: group as u32,
+        });
+        let mut rng = Rng(900 + hidden as u64 + nslots as u64);
+        let pool = RowsPool::new(&mut rng, experts, hidden, inter, group);
+        // Every expert in its own slot, for the one-row calls.
+        let all = ExpertSlots::with_encoding(&g.ctx, experts, hidden, inter, encoding).unwrap();
+        for e in 0..experts {
+            pool.write(g, &all, e, e);
+        }
+        let wave_slots =
+            ExpertSlots::with_encoding(&g.ctx, nslots, hidden, inter, encoding).unwrap();
+        let rows = if hidden >= 2048 { 20 } else { 14 };
+        let x = rng.vec(rows * hidden, 1.0);
+        let xt = UnifiedTensor::new(&g.ctx, &x, &[rows, hidden]);
+        let (picks, weights) = random_picks(&mut rng, rows, experts, k);
+        let waves = waves_of(experts, nslots);
+        // The one-row calls: the order of the picks, one call a row.
+        let base = rng.vec(rows * hidden, 0.5);
+        let one = UnifiedTensor::new(&g.ctx, &base, &[rows, hidden]);
+        for r in 0..rows {
+            let wt = UnifiedTensor::new(&g.ctx, &weights[r], &[weights[r].len()]);
+            g.engine
+                .moe_experts(&g.ctx, &all, &xt, r, &picks[r], &wt, &one, true)
+                .unwrap();
+        }
+        let one = read(g, &one);
+        // The f64 reference of every row.
+        let mut want = vec![0.0f64; rows * hidden];
+        let mut scale = 0.0f64;
+        for r in 0..rows {
+            for (j, &e) in picks[r].iter().enumerate() {
+                let y = pool.reference(
+                    e as usize,
+                    &x[r * hidden..(r + 1) * hidden],
+                    hidden,
+                    inter,
+                    f16,
+                );
+                for c in 0..hidden {
+                    want[r * hidden + c] += f64::from(weights[r][j]) * y[c];
+                }
+            }
+            for c in 0..hidden {
+                want[r * hidden + c] += f64::from(base[r * hidden + c]);
+                scale = scale.max(want[r * hidden + c].abs());
+            }
+        }
+        let batch = batch_of(&picks, &weights, &waves);
+        let bufs = buffers_of(g, &wave_slots, &batch);
+        for (w, wave) in waves.iter().enumerate() {
+            for &(e, s) in wave {
+                pool.write(g, &wave_slots, s as usize, e as usize);
+            }
+            g.engine
+                .moe_experts_rows(&g.ctx, &wave_slots, &xt, &batch, &bufs, w)
+                .unwrap();
+        }
+        // Added to the same base the one-row calls started from.
+        let got = UnifiedTensor::new(&g.ctx, &base, &[rows, hidden]);
+        g.engine
+            .moe_combine_rows(&g.ctx, &wave_slots, &batch, &bufs, &got, true)
+            .unwrap();
+        let got = read(g, &got);
+        let to_ref = max_err(&got, &want);
+        let to_one = got
+            .iter()
+            .zip(&one)
+            .map(|(a, b)| f64::from((a - b).abs()) / (1.0 + f64::from(b.abs())))
+            .fold(0.0, f64::max);
+        eprintln!(
+            "rows H={hidden} I={inter} k={k} slots={nslots} {}: {:.3e} from the f64 reference, {:.3e} from the one-row calls (relative), outputs up to {scale:.3e}",
+            if f16 { "f16" } else { "q4" },
+            to_ref,
+            to_one
+        );
+        assert!(to_ref < 1e-4, "H={hidden}: {to_ref}");
+        assert!(to_one < 1e-5, "H={hidden}: {to_one}");
+        // Without accumulate the base is not added.
+        let plain = UnifiedTensor::zeros(&g.ctx, &[rows, hidden]);
+        g.engine
+            .moe_combine_rows(&g.ctx, &wave_slots, &batch, &bufs, &plain, false)
+            .unwrap();
+        let plain = read(g, &plain);
+        let want_plain: Vec<f64> = want
+            .iter()
+            .zip(&base)
+            .map(|(w, b)| w - f64::from(*b))
+            .collect();
+        assert!(max_err(&plain, &want_plain) < 1e-4, "H={hidden} plain");
+    }
 }

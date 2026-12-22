@@ -1,7 +1,9 @@
 //! The Gated DeltaNet layer of Qwen4, one token at a time.
 
 use super::{expect_len, vector, Proj, Qwen4Error, Qwen4Source};
-use ferrotensor_backend::{ComputeEngine, DeltaDims, GateAct, UnifiedTensor, WgpuContext};
+use ferrotensor_backend::{
+    ComputeEngine, DeltaCore, DeltaDims, DeltaList, GateAct, UnifiedTensor, WgpuContext,
+};
 
 /// The sizes of a Gated DeltaNet layer.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -22,7 +24,23 @@ pub struct GatedDeltaNetConfig {
     pub eps: f32,
 }
 
+/// Epsilon of the l2 norm of q and k.
+const QK_EPS: f32 = 1e-6;
+
+/// The most tokens of a call that run one by one through the fused kernel.
+/// More of them (the chunks of a prompt) take the kernel for many rows.
+const FUSED_ROWS: usize = 8;
+
 impl GatedDeltaNetConfig {
+    fn dims(&self) -> DeltaDims {
+        DeltaDims {
+            key_heads: self.key_heads,
+            value_heads: self.value_heads,
+            key_dim: self.key_dim,
+            value_dim: self.value_dim,
+        }
+    }
+
     fn conv_channels(&self) -> usize {
         2 * self.key_heads * self.key_dim + self.value_heads * self.value_dim
     }
@@ -75,6 +93,9 @@ pub struct GatedDeltaNet {
     norm: UnifiedTensor,
     conv_state: UnifiedTensor,
     recurrent_state: UnifiedTensor,
+    /// The updates that are not in `recurrent_state` yet, for a layer that the
+    /// fused kernel can run.
+    updates: Option<DeltaList>,
 }
 
 impl GatedDeltaNet {
@@ -178,8 +199,11 @@ impl GatedDeltaNet {
         expect_len("A_log", weights.a_log, value_heads)?;
         expect_len("dt_bias", weights.dt_bias, value_heads)?;
         expect_len("norm", weights.norm, value_dim)?;
+        let updates =
+            DeltaList::for_layer(ctx, config.dims(), (projs.a.weight(), projs.b.weight()));
         Ok(Self {
             config,
+            updates,
             in_qkv: projs.qkv,
             in_z: projs.z,
             in_b: projs.b,
@@ -195,9 +219,15 @@ impl GatedDeltaNet {
     }
 
     /// The two tensors that carry the sequence from one token to the next: the
-    /// convolution inputs and the recurrent matrices.
+    /// convolution inputs and the recurrent matrices. With
+    /// [`updates`](Self::updates) they are the whole state.
     pub(crate) fn state_tensors(&self) -> [&UnifiedTensor; 2] {
         [&self.conv_state, &self.recurrent_state]
+    }
+
+    /// The updates that wait beside the recurrent matrices.
+    pub(crate) fn updates(&self) -> Option<&DeltaList> {
+        self.updates.as_ref()
     }
 
     /// Clears the state, as for the first token of a new sequence.
@@ -208,6 +238,9 @@ impl GatedDeltaNet {
         };
         zeros(&self.conv_state);
         zeros(&self.recurrent_state);
+        if let Some(list) = &self.updates {
+            list.clear();
+        }
     }
 
     /// Runs the tokens of `x` in order: `x` is the `[rows, hidden]` input of
@@ -223,6 +256,17 @@ impl GatedDeltaNet {
         engine: &ComputeEngine,
         x: &UnifiedTensor,
     ) -> Result<UnifiedTensor, Qwen4Error> {
+        Ok(self.step_with_inputs(ctx, engine, x)?.0)
+    }
+
+    /// [`step`](Self::step), and beside its output the `[rows, channels]`
+    /// inputs of the convolution, the rows that its state takes in.
+    pub(crate) fn step_with_inputs(
+        &self,
+        ctx: &WgpuContext,
+        engine: &ComputeEngine,
+        x: &UnifiedTensor,
+    ) -> Result<(UnifiedTensor, UnifiedTensor), Qwen4Error> {
         let GatedDeltaNetConfig {
             key_heads,
             value_heads,
@@ -237,8 +281,6 @@ impl GatedDeltaNet {
 
         let mixed = self.in_qkv.forward_rows(ctx, engine, x, rows);
         let z = self.in_z.forward_rows(ctx, engine, x, rows);
-        let b = self.in_b.forward_rows(ctx, engine, x, rows);
-        let a = self.in_a.forward_rows(ctx, engine, x, rows);
 
         // q and k land in one tensor of 2 * key_heads rows a token, so one
         // normalisation covers both.
@@ -252,8 +294,38 @@ impl GatedDeltaNet {
             (&qk, &v),
             (conv_taps, 1),
         )?;
+        let q_scale = 1.0 / (key_dim as f32).sqrt();
+        let gated = UnifiedTensor::empty(ctx, &[rows, value_total]);
+        let list = self
+            .updates
+            .as_ref()
+            .filter(|_| engine.delta_core_builds(ctx));
+        if let Some(list) = list.filter(|_| rows <= FUSED_ROWS) {
+            let input = DeltaCore {
+                qk: &qk,
+                v: &v,
+                z: &z,
+                x,
+                proj_ab: (self.in_a.weight(), self.in_b.weight()),
+                decay: (&self.a_log, &self.dt_bias),
+                norm: &self.norm,
+                eps: (QK_EPS, eps),
+            };
+            // One call a token, so that a row has the bits of a step.
+            for r in 0..rows {
+                let state = (&self.recurrent_state, list);
+                engine.delta_core(ctx, &input, state, &gated, q_scale, r..r + 1)?;
+            }
+            let out = self.out_proj.forward_rows(ctx, engine, &gated, rows);
+            return Ok((out, mixed));
+        }
+        if let Some(list) = list {
+            engine.delta_fold(ctx, &self.recurrent_state, list)?;
+        }
+        let b = self.in_b.forward_rows(ctx, engine, x, rows);
+        let a = self.in_a.forward_rows(ctx, engine, x, rows);
         let qk_unit = UnifiedTensor::empty(ctx, &[rows * 2 * key_heads, key_dim]);
-        engine.l2_norm(ctx, &qk, &qk_unit, 1e-6);
+        engine.l2_norm(ctx, &qk, &qk_unit, QK_EPS);
 
         let beta = UnifiedTensor::empty(ctx, &[rows, value_heads]);
         engine.sigmoid(ctx, &b, &beta);
@@ -265,21 +337,15 @@ impl GatedDeltaNet {
         let core = UnifiedTensor::empty(ctx, &[rows, value_total]);
         engine.delta_step(
             ctx,
-            DeltaDims {
-                key_heads,
-                value_heads,
-                key_dim,
-                value_dim,
-            },
+            self.config.dims(),
             &qk_unit,
             &v,
             (&decay, &beta),
             &self.recurrent_state,
             &core,
-            1.0 / (key_dim as f32).sqrt(),
+            q_scale,
         )?;
 
-        let gated = UnifiedTensor::empty(ctx, &[rows, value_total]);
         engine.gated_rms_norm(
             ctx,
             (&core, &z),
@@ -288,6 +354,7 @@ impl GatedDeltaNet {
             (value_dim, eps),
             GateAct::Sigmoid,
         )?;
-        Ok(self.out_proj.forward_rows(ctx, engine, &gated, rows))
+        let out = self.out_proj.forward_rows(ctx, engine, &gated, rows);
+        Ok((out, mixed))
     }
 }

@@ -7,6 +7,8 @@ use ferrotensor_backend::{ComputeEngine, LinearAttnError, UnifiedTensor, WgpuCon
 
 mod chat;
 mod delta_net;
+mod embedding;
+mod expert_policy;
 mod hyper;
 mod model;
 mod ngram;
@@ -20,7 +22,10 @@ pub use chat::{
 };
 pub use delta_net::{GatedDeltaNet, GatedDeltaNetConfig, GatedDeltaNetWeights};
 pub use hyper::{HyperConnection, HyperMixed};
-pub use model::{ExpertStats, Qwen4Model, Qwen4Options, ReadAheadMode};
+pub use model::{
+    ExpertStats, LateStats, MtpChainOptions, MtpTimes, Qwen4Model, Qwen4Options, ReadAheadMode,
+    ResidentOptions, ResidentToken, WIDE_ROWS,
+};
 pub use ngram::{
     ByteSlice, NgramConfig, NgramHasher, NgramPle, NgramPleWeights, NgramRows, ShardedBf16Rows,
     VecRows,
@@ -212,6 +217,11 @@ impl Proj {
         debug_assert_eq!(x.shape.iter().product::<usize>(), rows * self.in_dim);
         self.run(ctx, engine, &x.reshaped(&[rows, self.in_dim]), &out);
         out
+    }
+
+    /// The weight as it lies on the GPU.
+    pub(crate) fn weight(&self) -> &UnifiedTensor {
+        &self.weight
     }
 
     fn run(

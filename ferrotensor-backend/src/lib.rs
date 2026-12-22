@@ -36,40 +36,54 @@ pub mod device_profile;
 mod engine;
 mod kernel_timing;
 pub mod memory;
+#[cfg(target_vendor = "apple")]
+mod metal;
+#[cfg(not(target_vendor = "apple"))]
+#[path = "metal_none.rs"]
+mod metal;
 pub mod mxfp;
 mod par;
+mod pin;
 /// Size-keyed reuse of GPU buffers.
 pub mod pool;
 mod profile;
 pub mod q4;
 pub mod q8;
 mod shader_checks;
+mod slot_memory;
 mod staging;
 mod tensor;
 
 pub use context::{
-    gpu_stalled, record_gpu_stall, ContextError, WgpuContext, GPU_TIMEOUT_ENV, PASS_DISPATCHES_ENV,
-    PENDING_OPS_ENV, UNIFORM_PARAMS_ENV, UPLOAD_RELEASE_BYTES,
+    gpu_stalled, record_gpu_stall, ContextError, HeldWork, WgpuContext, GPU_TIMEOUT_ENV,
+    PASS_DISPATCHES_ENV, PENDING_OPS_ENV, UNIFORM_PARAMS_ENV, UPLOAD_RELEASE_BYTES,
 };
 pub use device_profile::{CoopGeometry, DeviceProfile};
 pub use engine::{
     moe_route, moe_route_skipping, moe_route_sqrt_softplus, qwen4_index_rope, qwen4_rope_table,
-    AdamParams, AttentionOptions, AutotuneReport, ComputeEngine, DeltaDims, DraftConvArgs,
-    Epilogue, ExpGateError, ExpertEncoding, ExpertSlots, ExpertStore, FlatLayout, FusedA, FusedOut,
-    FusedSpec, GateAct, LayerNormError, LinearAttnError, LoraGrad, LoraMirror, LoraProj, MoeBlock,
-    MoeRouting, MuseHeads, MuseRows, PagedHeads, PagedRows, PagedSpan, PlacedExperts, QkvSplit,
-    Qwen4AttnArgs, Qwen4AttnPath, Qwen4AttnShape, Qwen4IndexArgs, Qwen4IndexShape, ResolveSlots,
-    RopeFreqs, RopeTableError, TopAsk, TopRow, AUTOTUNE_ENV, COOP_MIN_ROWS, FLAT_MAX_ELEMS,
-    LORA_GROUP_MAX, LORA_GROUP_MAX_RANK, MASKED_CE_SKIP, PAGE, QWEN4_MAX_HEAD_DIM,
+    AdamParams, AttentionOptions, AutotuneReport, ComputeEngine, CopyRange, DeltaCore, DeltaDims,
+    DeltaList, DraftConvArgs, Epilogue, ExpGateError, ExpertEncoding, ExpertSlots, ExpertStore,
+    FlatLayout, FusedA, FusedOut, FusedSpec, GateAct, HyperKeep, HyperMixOut, HyperPending,
+    HyperWeights, LateExpert, LateInputs, LayerNormError, LinearAttnError, LoraGrad, LoraMirror,
+    LoraProj, MoeBlock, MoeRouting, MuseHeads, MuseRows, PagedHeads, PagedRows, PagedSpan,
+    PendingRoutes, PlacedExperts, Q4LaneRows, QkvSplit, Qwen4AttnArgs, Qwen4AttnPath,
+    Qwen4AttnShape, Qwen4IndexArgs, Qwen4IndexShape, ResidentArgs, ResidentPicks, ResidentTable,
+    ResolveSlots, RopeFreqs, RopeTableError, RouteLog, RoutedBlock, RowBatch, RowBuffers, RowEntry,
+    TableChange, TopAsk, TopRow, AUTOTUNE_ENV, COOP_MIN_ROWS, DELTA_CORE_ROWS, FLAT_MAX_ELEMS,
+    HYPER_MIX_ROWS, LATE_ENTRIES_MAX, LATE_PLACES_MAX, LORA_GROUP_MAX, LORA_GROUP_MAX_RANK,
+    MASKED_CE_SKIP, MAX_ROUTED_EXPERTS, PAGE, QWEN4_MAX_HEAD_DIM, RESIDENT_TOP_K_MAX,
     SUM_SQUARES_CHUNK,
 };
 #[doc(hidden)]
 pub use engine::{
-    CoopConfig, CoopTile, MatmulPath, Q4FastConfig, SkinnyTile, SmallMLaunch, SmallMTile,
-    FLASH_COOP_ENV,
+    CoopConfig, CoopTile, MatmulPath, Q4FastConfig, Q4LaneConfig, SkinnyTile, SmallMLaunch,
+    SmallMTile, FLASH_COOP_ENV,
 };
 pub use kernel_timing::{KernelTime, KernelTimes, KernelTiming, KernelTimingMode};
 pub use memory::{MemoryCategory, MemorySnapshot, MemoryTracker};
+pub use pin::{PinHold, PinOptions, PinnedBytes, PIN_ENV};
 pub use profile::GpuCounterSnapshot;
 pub use shader_checks::{ShaderChecks, SHADER_CHECKS_ENV};
+pub use slot_memory::SlotMemory;
+pub use staging::MAX_UPLOADS_AHEAD;
 pub use tensor::{DType, PendingReadback, ReadbackError, UnifiedTensor};

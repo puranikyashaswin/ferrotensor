@@ -10,6 +10,8 @@ use std::collections::HashMap;
 use std::fmt::Write as _;
 use std::sync::{Arc, Mutex, PoisonError};
 
+const OPEN_TEMPLATE: &str = include_str!("../shaders/matvec_q4_open.wgsl");
+
 /// The most rows one dispatch of the few-row kernel takes: its sums stay in
 /// registers, `rows * columns per simdgroup` of them per thread.
 pub(super) const MAX_ROWS: u32 = 8;
@@ -58,6 +60,8 @@ pub(super) struct Q4Fast {
     kernels: Mutex<HashMap<Q4FastConfig, Arc<Kernel>>>,
     /// The few-row variants, by config and number of rows.
     row_kernels: Mutex<HashMap<(Q4FastConfig, u32), Arc<Kernel>>>,
+    /// The written-out variants, by columns per simdgroup.
+    open_kernels: Mutex<HashMap<u32, Arc<Kernel>>>,
 }
 
 impl Q4Fast {
@@ -65,6 +69,7 @@ impl Q4Fast {
         Self {
             kernels: Mutex::new(HashMap::new()),
             row_kernels: Mutex::new(HashMap::new()),
+            open_kernels: Mutex::new(HashMap::new()),
         }
     }
 }
@@ -93,7 +98,7 @@ impl Measured {
 
     /// Whether the router sends a `[k, n]` weight of `dtype` with groups of
     /// `group` to the kernel on these GPUs.
-    fn routes(self, dtype: DType, group: Option<usize>, k: u32) -> bool {
+    pub(super) fn routes(self, dtype: DType, group: Option<usize>, k: u32) -> bool {
         let sizes: &[usize] = match self {
             Self::Apple => &[64],
             Self::Nvidia => &[32, 64, 128, 256],
@@ -318,9 +323,64 @@ pub(super) fn source(c: Q4FastConfig) -> String {
     emit_q4_wgsl(c, None)
 }
 
+/// Simdgroups of one workgroup of the written-out variants.
+const OPEN_SIMDGROUPS: u32 = 2;
+
+/// The WGSL of matvec_q4_open.wgsl for `r` columns per simdgroup.
+fn open_source(r: u32) -> String {
+    let (mut sums, mut input, mut columns, mut reduce) =
+        (String::new(), String::new(), String::new(), String::new());
+    for e in 0..4 {
+        let (l, h) = (2 * e, 2 * e + 1);
+        input += &format!(
+            "        let l{e} = mqo_x[b + {l}u]; let h{e} = mqo_x[b + {h}u];\n        \
+             let e{e} = vec4<f32>(l{e}.xz, h{e}.xz); let d{e} = vec4<f32>(l{e}.yw, h{e}.yw);\n"
+        );
+    }
+    input += "        let xs = dot(e0 + d0 + e1 + d1 + e2 + d2 + e3 + d3, vec4<f32>(1.0));";
+    for c in 0..r {
+        sums += &format!("    var a{c} = 0.0;\n");
+        columns += &format!(
+            "        {{\n            let at = min(col0 + {c}u, n - 1u) * k + i;\n            \
+             let g = mqo_w[at >> 5u];\n            \
+             let sm = unpack2x16float(mqo_s[scales + (at >> 6u)]);\n            \
+             let lo = g & vec4<u32>(0x0F0F0F0Fu);\n            \
+             let hi = (g >> vec4<u32>(4u)) & vec4<u32>(0x0F0F0F0Fu);\n            \
+             var s = 0.0;\n"
+        );
+        for (e, z) in ["x", "y", "z", "w"].iter().enumerate() {
+            columns += &format!(
+                "            s += dot(vec4<f32>(unpack4xU8(lo.{z})), e{e}) + dot(vec4<f32>(unpack4xU8(hi.{z})), d{e});\n"
+            );
+        }
+        columns += &format!("            a{c} += sm.x * s + sm.y * xs;\n        }}\n");
+        reduce += &format!(
+            "    {{ let s = subgroupAdd(a{c}); if (sg_id == 0u && col0 + {c}u < n) {{ mqo_out[col0 + {c}u] = s; }} }}\n"
+        );
+    }
+    OPEN_TEMPLATE
+        .replace("\r\n", "\n")
+        .replace("%THREADS%", &(OPEN_SIMDGROUPS * LANES).to_string())
+        .replace("%SG%", &OPEN_SIMDGROUPS.to_string())
+        .replace("%R%", &r.to_string())
+        .replace("%SUMS%", &sums)
+        .replace("%INPUT%", &input)
+        .replace("%COLUMNS%", &columns)
+        .replace("%REDUCE%", &reduce)
+}
+
 /// The WGSL of the few-row variant of `c` for `m` rows.
 pub(super) fn rows_source(c: Q4FastConfig, m: u32) -> String {
     emit_q4_wgsl(c, Some(m))
+}
+
+/// Whether the kernels written for simdgroups of 32 threads run on this device:
+/// Metal on an Apple GPU, the only one they are measured on.
+pub(super) fn apple_subgroups(ctx: &WgpuContext) -> bool {
+    let info = ctx.adapter.get_info();
+    ctx.device.features().contains(wgpu::Features::SUBGROUP)
+        && info.backend == wgpu::Backend::Metal
+        && info.name.starts_with("Apple")
 }
 
 impl ComputeEngine {
@@ -349,7 +409,17 @@ impl ComputeEngine {
         Q4FastConfig {
             rows: if subgroup || n < 4096 { 4 } else { 8 },
             simdgroups: if nvidia { 1 } else { 2 },
-            blocks: 1,
+            // A narrow output (< 4096 columns) has too few workgroups to fill
+            // the GPU, so one thread takes two 16-byte blocks of K per step:
+            // measured on an Apple M2 (18 December 2026) at 2048x2048,
+            // 100.7 us gpu / 88.8 us wall with one block against 44.1 us gpu /
+            // 38.7 us wall with two. Wide outputs do not gain (2048x8192:
+            // 137.0 against 129.3 us), so they keep one block.
+            blocks: if !nvidia && subgroup && n < 4096 {
+                2
+            } else {
+                1
+            },
             subgroup,
             group,
         }
@@ -378,6 +448,56 @@ impl ComputeEngine {
                 .module(&ctx.device, "matvec_q4_fast", src);
             Arc::new(Kernel::new(ctx, &module, "matvec_q4_fast"))
         }))
+    }
+
+    /// Records the product of [`matvec_q4_fast_with`](Self::matvec_q4_fast_with)
+    /// through matvec_q4_open.wgsl. The caller checks [`routes`] and
+    /// [`apple_subgroups`].
+    // Measured on an Apple M2 (22 December 2026) over the products of a token
+    // of Qwen4-35B-A3B: 1.1 to 1.4 ms less per token than matvec_q4_fast.wgsl.
+    pub(super) fn matvec_q4_open(
+        &self,
+        ctx: &WgpuContext,
+        (k, n): (u32, u32),
+        [a, b, out]: [&UnifiedTensor; 3],
+    ) {
+        let columns = if n > 8192 { 2 } else { 4 };
+        let kernel = {
+            let mut cache = self
+                .q4_fast
+                .open_kernels
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            Arc::clone(cache.entry(columns).or_insert_with(|| {
+                let mut src = open_source(columns);
+                if self.immediates {
+                    src = immediate_params(&src);
+                }
+                let module = ctx
+                    .shader_checks()
+                    .module(&ctx.device, "matvec_q4_open", src);
+                Arc::new(Kernel::new(ctx, &module, "matvec_q4_open"))
+            }))
+        };
+        let params = uniform(ctx, bytemuck::cast_slice(&[k, n, 0, 0]));
+        let label = KernelLabel {
+            entry: kernel.entry_point,
+            layout: "a@b",
+            size_class: "m<=4",
+        };
+        self.run_labeled(
+            ctx,
+            &kernel,
+            label,
+            &[
+                (0, a.buffer()),
+                (1, b.buffer()),
+                (2, out.buffer()),
+                (3, &params),
+                (4, b.buffer()),
+            ],
+            grid(n.div_ceil(columns * OPEN_SIMDGROUPS)),
+        );
     }
 
     /// Records `out[1, N] = a[1, K] @ b[K, N]` for a 4-bit `b` through variant
@@ -507,7 +627,7 @@ impl ComputeEngine {
 }
 
 #[cfg(test)]
-#[allow(clippy::expect_used)]
+#[allow(clippy::expect_used, clippy::panic)]
 mod tests {
     use super::*;
     use wgpu::naga;
@@ -596,6 +716,25 @@ mod tests {
                     validate(&multi, subgroup);
                     validate(&immediate_params(&multi), subgroup);
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn the_written_out_shader_validates() {
+        for columns in [2, 4] {
+            let src = open_source(columns);
+            for src in [immediate_params(&src), src] {
+                let module = naga::front::wgsl::parse_str(&src)
+                    .unwrap_or_else(|e| panic!("{}", e.emit_to_string(&src)));
+                naga::valid::Validator::new(
+                    naga::valid::ValidationFlags::all(),
+                    naga::valid::Capabilities::all(),
+                )
+                .subgroup_stages(naga::valid::ShaderStages::COMPUTE)
+                .subgroup_operations(naga::valid::SubgroupOperationSet::all())
+                .validate(&module)
+                .unwrap_or_else(|e| panic!("{}", e.emit_to_string(&src)));
             }
         }
     }

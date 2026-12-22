@@ -1568,6 +1568,15 @@ mod tests {
                 .unwrap()
                 .unwrap();
             assert_eq!((q.rows, q.cols, q.group), (count, 128, 64));
+            let mut words: Vec<u8> = q.words.iter().flat_map(|w| w.to_le_bytes()).collect();
+            let mut bytes = vec![7; words.len() + 5];
+            words.resize(bytes.len(), 0);
+            let read = |buf: &mut [u8]| {
+                pack.read_q4_rows_into("model.embed_tokens.weight", first, count, buf)
+            };
+            assert_eq!(read(&mut bytes).unwrap(), Some(64));
+            assert_eq!(bytes, words);
+            assert!(read(&mut bytes[..words.len() - 6]).is_err());
             let group = ferrotensor_backend::q4::Q4Group::new(q.group).unwrap();
             let decoded = dequantize(&q.words, q.cols, q.rows, group);
             for r in 0..count {
@@ -1583,6 +1592,13 @@ mod tests {
         assert!(pack
             .read_q4_rows("model.embed_tokens.weight", 39, 2)
             .is_err());
+        assert!(pack
+            .read_q4_rows_into("model.embed_tokens.weight", 39, 2, &mut [0; 4096])
+            .is_err());
+        assert!(pack
+            .read_q4_rows_into("model.layers.1.mlp.gate.weight", 0, 1, &mut [0; 4096])
+            .unwrap()
+            .is_none());
         assert!(pack
             .read_q4_rows("model.layers.1.mlp.gate.weight", 0, 1)
             .unwrap()
