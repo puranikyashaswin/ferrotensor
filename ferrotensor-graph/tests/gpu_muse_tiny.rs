@@ -170,14 +170,16 @@ fn a_head_in_parts_gives_the_logits_of_the_whole_head() {
         if vocab > 1000 {
             continue;
         }
-        let whole = build(&gpu, &dir, None);
+        // The limit that splits the head would also keep some projections of the
+        // layers apart, so both models keep all of them apart: only the head differs.
+        let whole = build(&gpu, &dir, layout(false));
         if whole.lm_head[0].weight.data.q4_group().is_none() {
             continue;
         }
         let row = whole.lm_head[0].weight.data.size_in_bytes() as usize / vocab;
         let parts = MuseLayout {
             max_binding: row * 70 + 1,
-            joined: true,
+            joined: false,
         };
         let split = build(&gpu, &dir, Some(parts));
         assert_eq!(split.lm_head.len(), vocab.div_ceil(70));
@@ -187,14 +189,16 @@ fn a_head_in_parts_gives_the_logits_of_the_whole_head() {
             (logits(&gpu, m, &rows), logits(&gpu, m, &last))
         };
         let ((a, a_last), (b, b_last)) = (all(&whole), all(&split));
-        assert!(rel_err(&b, &want) < 1e-4, "{}", dir.display());
-        assert!(rel_err(&b, &a) < 1e-6, "{}", dir.display());
-        assert!(rel_err(&b_last, &a_last) < 1e-6, "{}", dir.display());
+        let to_reference = rel_err(&b, &want);
+        let (all_rows, last_row) = (rel_err(&b, &a), rel_err(&b_last, &a_last));
         eprintln!(
-            "{}: a head in {} parts agrees",
+            "{}: a head in {} parts, max error {to_reference:.3e}; against the whole head {all_rows:.3e}, for the last row alone {last_row:.3e}",
             dir.display(),
             split.lm_head.len()
         );
+        assert!(to_reference < 1e-4, "{}", dir.display());
+        assert!(all_rows < 1e-6, "{}", dir.display());
+        assert!(last_row < 1e-6, "{}", dir.display());
     }
 }
 
