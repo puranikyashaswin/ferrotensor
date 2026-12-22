@@ -517,7 +517,15 @@ fn few_row_q4_products_match_the_f64_reference_and_the_one_row_kernel() {
     // one-row kernel, which adds the same sums in the same order: the two
     // differ by the rounding of the compiler's fused multiply-adds only.
     let (_lock, g) = gpu();
-    let apple = g.ctx.adapter.get_info().name.starts_with("Apple");
+    let info = g.ctx.adapter.get_info();
+    let apple = info.name.starts_with("Apple");
+    // The rows from which cooperative matrices, which round to f16, run the
+    // product where the device has them.
+    let coop_from = match info.vendor {
+        _ if apple => 17,
+        0x10de => 4,
+        _ => 2,
+    };
     let mut worst = 0f64;
     for (seed, &(k, n)) in [(64, 3), (1088, 37), (2048, 512), (512, 2048), (2048, 8192)]
         .iter()
@@ -531,7 +539,7 @@ fn few_row_q4_products_match_the_f64_reference_and_the_one_row_kernel() {
         let w_dq = q4::dequantize(&words, k, n, Q4Group::DEFAULT);
         let w_q = UnifiedTensor::from_q4_words(&g.ctx, &words, [k, n], Q4Group::DEFAULT).unwrap();
         for m in [2usize, 3, 4, 5, 8, 9, 16, 17, 20] {
-            let coop_q4 = g.engine.coop_matmul_active() && m > 16 && k >= 16 && n >= 16;
+            let coop_q4 = g.engine.coop_matmul_active() && m >= coop_from && k >= 16 && n >= 16;
             let tol = if coop_q4 { 2e-3 } else { 1e-4 };
             let x = rand_vec(m * k, 2000 + (seed * 31 + m) as u64);
             let xt = upload(&x, &[m, k]);

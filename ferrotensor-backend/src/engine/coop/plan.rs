@@ -670,21 +670,23 @@ pub(super) fn plan_fused(
     plan_with(dims, transposed_b, target, (&LARGE_M_TILES, small), fits)
 }
 
-/// How many times the router's target of workgroups a product of few rows
-/// against a 4-bit weight aims for. Such a product is bounded by global memory,
-/// so what counts is the bytes on their way to the GPU: a tile of
-/// [`CoopTile::FEW_ROWS`] keeps 2 KiB of codes in flight, where 800 GB/s at a
-/// latency of about 1.5 us needs over 1 MB in all. An estimate, not measured.
-const Q4_FEW_ROWS_FILL: u32 = 4;
+/// How many times the router's target of workgroups a product of up to 16 rows
+/// against a 4-bit weight aims for (see [`plan_q4`]).
+const Q4_FEW_ROWS_FILL: u32 = 3;
 
 /// The configuration a product runs with against a 4-bit weight whose codes run
 /// along K (`a @ b`), on a discrete GPU.
 ///
 /// Up to 32 rows run on a 16 or 32-row tile of [`CoopTile::FEW_ROWS`] with K
-/// split until enough workgroups load at once. More than 256 rows run on
-/// 128x128 tiles that step 64 through K: a row of the staged tile is then 32
-/// bytes of codes, a whole sector of the L2 cache, and 32 of them for each
-/// thread are one load. The rows between are those of [`plan`].
+/// split until enough workgroups load at once, and more than 256 rows on the
+/// first of two large tiles that fits. The rows between are those of [`plan`].
+// Timed on an RTX PRO 4500 Blackwell (22 December 2026) on the products of Muse
+// Glimmer 1.5, groups of 256. All products of a pass of 16 rows take 51.7 ms by
+// this rule and 51.1 with the fastest configuration of each; the other tiles take
+// 53 to 82 at the same fill. The 32-row tile is the fastest of its height on those
+// 16 rows; 17 to 32 rows were not timed. At 2471 rows the first large tile was the
+// fastest on every product, at 75 to 86 TFLOP/s, and the second, which needs less
+// workgroup memory, reached 68 to 82.
 pub(super) fn plan_q4(
     dims: (u32, u32, u32),
     target: (u32, bool),
@@ -693,21 +695,27 @@ pub(super) fn plan_q4(
     let (m, k, n) = dims;
     let usable = |tile: CoopTile, split| fits(tile) && grid_fits(tile, m, n, split);
     if m <= 32 {
-        let tile = CoopTile::FEW_ROWS[if m <= 16 { 0 } else { 6 }];
-        let split = split_to_fill(tile, dims, Q4_FEW_ROWS_FILL * target.0);
+        let (tile, fill) = if m <= 16 {
+            (CoopTile::T16X64_W16X16_K64_PF1, Q4_FEW_ROWS_FILL)
+        } else {
+            (CoopTile::T32X256_W32X64_K32_PF1, 1)
+        };
+        let split = split_to_fill(tile, dims, fill * target.0);
         if usable(tile, split) {
             return Some(CoopConfig { tile, split });
         }
     }
     let planned = plan(dims, true, target, &fits)?;
-    let tile = CoopTile::T128X128_W64X32_K64_PF1;
-    if m > 256 && k >= 128 && n >= 256 && usable(tile, planned.split) {
-        return Some(CoopConfig {
-            tile,
-            split: planned.split,
-        });
+    if m <= 256 || k < 128 || n < 256 {
+        return Some(planned);
     }
-    Some(planned)
+    let large = [
+        CoopTile::T128X128_W64X64_K32_PF,
+        CoopTile::T128X256_W64X64_K32_PF1,
+    ];
+    let split = planned.split;
+    let tile = large.into_iter().find(|&tile| usable(tile, split));
+    Some(tile.map_or(planned, |tile| CoopConfig { tile, split }))
 }
 
 /// The configuration a product runs with on Metal: [`METAL_TILES`] for every
@@ -790,16 +798,23 @@ mod tests {
         // attention input, the output, and the feed-forward's gate and up, down.
         for (k, n) in [(6656, 8704), (4096, 6656), (6656, 39_936), (19_968, 6656)] {
             let (tile, groups) = got(16, k, n);
-            assert_eq!((tile.bm, tile.bn), (16, 128), "{k} x {n}");
-            assert!(groups >= 640, "{k} x {n}: {groups}");
-            assert!(groups < 4 * 640, "{k} x {n}: {groups}");
-            assert_eq!(got(17, k, n).0.bm, 32);
+            assert_eq!((tile.bm, tile.bn), (16, 64), "{k} x {n}");
+            assert!(groups >= 480, "{k} x {n}: {groups}");
+            assert!(groups < 2 * 480, "{k} x {n}: {groups}");
+            let (tile, groups) = got(17, k, n);
+            assert_eq!((tile.bm, tile.bn), (32, 256), "{k} x {n}");
+            assert!((150..2 * 160).contains(&groups), "{k} x {n}: {groups}");
             // Between 33 and 256 rows the plan is that of an f16 weight.
             let f16 = plan((100, k, n), true, (160, true), all);
             assert_eq!(plan_q4((100, k, n), (160, true), all), f16);
-            assert_eq!(got(2471, k, n).0, CoopTile::T128X128_W64X32_K64_PF1);
+            assert_eq!(got(2471, k, n).0, CoopTile::T128X128_W64X64_K32_PF);
         }
-        // A device without room for the tile gets one that fits.
+        // A device without room for the tile gets the next one, or one that fits.
+        let first = CoopTile::T128X128_W64X64_K32_PF.workgroup_bytes(true);
+        let c = plan_q4((2471, 6656, 8704), (160, true), |t| {
+            t.workgroup_bytes(true) < first
+        });
+        assert_eq!(c.expect("a tile").tile, CoopTile::T128X256_W64X64_K32_PF1);
         let small = |t: CoopTile| t.workgroup_bytes(true) <= 16 * 1024;
         let c = plan_q4((2471, 6656, 8704), (160, true), small).expect("a tile");
         assert!(small(c.tile));

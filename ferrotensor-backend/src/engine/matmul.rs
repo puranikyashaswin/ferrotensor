@@ -631,13 +631,13 @@ impl ComputeEngine {
             Layout::TransposedB => Some(true),
             Layout::TransposedA => None,
         };
-        // Keep the specialized few-row Q4 matvec for small plain Q4 products
-        // (such as chunked prefill up to 16 rows); larger Q4 products and all
-        // Q4 backward passes (TransposedB) use cooperative matrices when active.
+        // Keep the specialized few-row Q4 matvec for the plain Q4 products of few
+        // rows it takes (see `q4_rows_routes`); larger Q4 products and all Q4
+        // backward passes (TransposedB) use cooperative matrices when active.
         let keep_q4_rows = b.dtype == DType::Q4
             && matches!(layout, Layout::Plain)
             && ep == Epilogue::STORE
-            && self.q4_rows_routes(ctx, b, (m, k), 16);
+            && self.q4_rows_routes(ctx, b, (m, k));
         if !keep_q4_rows {
             if let Some(transposed_b) = coop_layout.filter(|_| self.coop_routes(b.dtype, (m, k, n)))
             {
@@ -690,7 +690,7 @@ impl ComputeEngine {
         }
         if matches!(layout, Layout::Plain)
             && ep == Epilogue::STORE
-            && self.q4_rows_routes(ctx, b, (m, k), 16)
+            && self.q4_rows_routes(ctx, b, (m, k))
         {
             self.matvec_q4_rows(ctx, (m, k, n), [a, b, out]);
             return None;

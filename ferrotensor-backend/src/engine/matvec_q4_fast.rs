@@ -14,6 +14,16 @@ use std::sync::{Arc, Mutex, PoisonError};
 /// registers, `rows * columns per simdgroup` of them per thread.
 pub(super) const MAX_ROWS: u32 = 8;
 
+/// Most rows the router gives the few-row kernel.
+const ROUTED_ROWS: u32 = 16;
+
+/// The same on an NVIDIA GPU that runs cooperative matrices, which read the
+/// weight once for all rows. On an RTX PRO 4500 Blackwell (22 December 2026) all
+/// products of a pass of Muse Glimmer 1.5 took 53.3 ms on the few-row kernel and
+/// 48.6 on cooperative matrices at 4 rows, and 198 and 51.1 ms at 16; 2 and 3 rows
+/// were not timed.
+const ROUTED_ROWS_BESIDE_COOP: u32 = 3;
+
 /// Threads of a simdgroup, fixed by the shader (Apple and NVIDIA GPUs).
 const LANES: u32 = 32;
 
@@ -61,7 +71,7 @@ impl Q4Fast {
 
 /// A family of GPUs the kernel is measured on, where the router uses it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Measured {
+pub(super) enum Measured {
     /// An Apple GPU under Metal: groups of 64.
     Apple,
     /// An NVIDIA GPU under Vulkan, whose subgroups have 32 threads.
@@ -69,7 +79,7 @@ enum Measured {
 }
 
 impl Measured {
-    fn of(profile: &DeviceProfile) -> Option<Self> {
+    pub(super) fn of(profile: &DeviceProfile) -> Option<Self> {
         match profile.backend {
             wgpu::Backend::Metal if profile.name.starts_with("Apple") => Some(Self::Apple),
             wgpu::Backend::Vulkan
@@ -414,9 +424,14 @@ impl ComputeEngine {
         ctx: &WgpuContext,
         b: &UnifiedTensor,
         (m, k): (u32, u32),
-        max_rows: u32,
     ) -> bool {
-        (2..=max_rows).contains(&m) && self.q4_fast_routes(ctx, b, k)
+        let nvidia = Measured::of(ctx.profile()) == Some(Measured::Nvidia);
+        let most = if nvidia && self.coop_matmul_active() {
+            ROUTED_ROWS_BESIDE_COOP
+        } else {
+            ROUTED_ROWS
+        };
+        (2..=most).contains(&m) && self.q4_fast_routes(ctx, b, k)
     }
 
     fn q4_rows_kernel(&self, ctx: &WgpuContext, c: Q4FastConfig, m: u32) -> Arc<Kernel> {

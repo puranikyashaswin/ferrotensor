@@ -169,10 +169,17 @@ impl CoopTile {
         Self::T32X32_W16X16_K64_DB,
     ];
 
+    /// The 16x64 tile of 16x16 per subgroup, K 64, one staging buffer, register
+    /// prefetch.
+    pub(super) const T16X64_W16X16_K64_PF1: Self = Self::prefetching(16, 64, (16, 16), 64, false);
+
+    /// The 32x256 tile of 32x64 per subgroup, K 32, one staging buffer, register
+    /// prefetch.
+    pub(super) const T32X256_W32X64_K32_PF1: Self = Self::prefetching(32, 256, (32, 64), 32, false);
+
     /// The tiles for products of up to 32 rows against a 4-bit weight, such as
     /// a pass that checks a block of drafted tokens. Such a product reads the
-    /// weight once for all its rows, so what bounds it is how many codes are on
-    /// their way from global memory: the tiles are 16 or 32 rows high and wide
+    /// weight once for all its rows: the tiles are 16 or 32 rows high and wide
     /// in N, hold little workgroup memory for the codes they load, and prefetch.
     /// They are kept apart from [`ALL`](Self::ALL) as
     /// [`PIPELINED`](Self::PIPELINED) is.
@@ -180,11 +187,11 @@ impl CoopTile {
         Self::prefetching(16, 128, (16, 32), 32, true),
         Self::prefetching(16, 128, (16, 32), 32, false),
         Self::prefetching(16, 256, (16, 64), 32, false),
-        Self::prefetching(16, 64, (16, 16), 64, false),
+        Self::T16X64_W16X16_K64_PF1,
         Self::prefetching(16, 128, (16, 32), 64, false),
         Self::prefetching(16, 256, (16, 32), 64, false),
         Self::prefetching(32, 128, (32, 32), 32, false),
-        Self::prefetching(32, 256, (32, 64), 32, false),
+        Self::T32X256_W32X64_K32_PF1,
     ];
 
     /// The tiles the Metal router can pick that are in neither
