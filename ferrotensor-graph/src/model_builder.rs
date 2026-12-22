@@ -50,7 +50,7 @@ use ferrotensor_backend::{ComputeEngine, DType, RopeFreqs, UnifiedTensor, WgpuCo
 use ferrotensor_loader::draft_config::DraftConfig;
 use ferrotensor_loader::muse_config::MuseTextConfig;
 use ferrotensor_loader::{Lfm2Config, WeightsContext};
-use std::ops::RangeInclusive;
+use std::ops::{Range, RangeInclusive};
 use std::sync::Arc;
 
 pub use crate::family::Architecture;
@@ -1306,6 +1306,39 @@ impl<'a> Lfm2ModelBuilder<'a> {
     /// `layout` says, as on a device with that binding limit.
     #[doc(hidden)]
     pub fn build_muse_with(self, muse: &MuseTextConfig, layout: MuseLayout) -> Result<MuseModel> {
+        let all = 0..self.config.num_hidden_layers;
+        self.build_muse_layers(muse, layout, all)
+    }
+
+    /// The layers `layers` of [`build_muse`](Self::build_muse)'s model, for a device that
+    /// holds a part of it (see [`crate::muse_stages`]): the embedding comes with the first
+    /// layer, the final norm and the output head come with the last. A placeholder stands
+    /// for what the part lacks.
+    ///
+    /// # Errors
+    ///
+    /// As [`build_muse`](Self::build_muse), and when the model has no such layers.
+    pub fn build_muse_part(self, muse: &MuseTextConfig, layers: Range<usize>) -> Result<MuseModel> {
+        if layers.is_empty() || layers.end > self.config.num_hidden_layers {
+            return Err(BuildError(format!(
+                "a model of {} layers has no layers {layers:?}",
+                self.config.num_hidden_layers
+            )));
+        }
+        let limit = self.ctx.profile().max_storage_binding_size;
+        let layout = MuseLayout {
+            max_binding: usize::try_from(limit).unwrap_or(usize::MAX),
+            joined: true,
+        };
+        self.build_muse_layers(muse, layout, layers)
+    }
+
+    fn build_muse_layers(
+        self,
+        muse: &MuseTextConfig,
+        layout: MuseLayout,
+        which: Range<usize>,
+    ) -> Result<MuseModel> {
         let c = &self.config;
         let (hidden, n_heads) = (c.hidden_size, c.num_attention_heads);
         let num_kv_heads = c.num_key_value_heads.unwrap_or(n_heads);
@@ -1334,9 +1367,14 @@ impl<'a> Lfm2ModelBuilder<'a> {
                 eps,
             ))
         };
-        let embed = self.muse_embedding(&format!("{p}.embed_tokens"))?;
-        let mut layers = Vec::with_capacity(c.num_hidden_layers);
-        for l in 0..c.num_hidden_layers {
+        let embed = if which.start == 0 {
+            self.muse_embedding(&format!("{p}.embed_tokens"))?
+        } else {
+            MuseEmbedding::Dense(Embedding::new(placeholder(&self.ctx)))
+        };
+        let ends = which.end == c.num_hidden_layers;
+        let mut layers = Vec::with_capacity(which.len());
+        for l in which {
             let lp = format!("{p}.layers.{l}");
             let seed = l as u64 * 16;
             let linear =
@@ -1435,10 +1473,18 @@ impl<'a> Lfm2ModelBuilder<'a> {
             embed_norm: RMSNorm::new(filled(1.0, hidden), muse.rms_norm_eps),
             layers,
             norm: RMSNorm::new(
-                self.load_raw_tensor(&format!("{p}.norm.weight"))?,
+                if ends {
+                    self.load_raw_tensor(&format!("{p}.norm.weight"))?
+                } else {
+                    filled(1.0, hidden)
+                },
                 muse.rms_norm_eps,
             ),
-            lm_head: self.muse_head(layout.max_binding)?,
+            lm_head: if ends {
+                self.muse_head(layout.max_binding)?
+            } else {
+                Vec::new()
+            },
             output_multiplier: muse.output_multiplier,
             logit_cap: muse.final_logit_softcapping,
         })
@@ -1564,6 +1610,7 @@ impl<'a> Lfm2ModelBuilder<'a> {
                 kv_heads: kv / head_dim,
                 head_dim,
                 window: u32::try_from(draft.sliding_window).ok(),
+                device: 0,
             },
             eps: c.norm_eps,
             fc: int4(

@@ -263,6 +263,7 @@ pub async fn run(args: ServeArgs) -> Result<()> {
         );
     }
     if let Some(input) = qwen4_run::detect(&args.model.model) {
+        qwen4_run::refuse_gpu_number(&args.model)?;
         return qwen4::run(args, input, listener).await;
     }
     if args.qwen4.read_ahead != crate::ReadAheadArg::Off {
@@ -320,6 +321,9 @@ pub async fn run(args: ServeArgs) -> Result<()> {
         IdGenerator::new(name.clone()),
     );
     served.ctx.pool.set_max_pooled_bytes(KEPT_BUFFERS);
+    for place in served.model.places() {
+        place.ctx.pool.set_max_pooled_bytes(KEPT_BUFFERS);
+    }
     let mut floor = Floor {
         model: served.model.as_ref(),
         ctx: &served.ctx,

@@ -19,13 +19,14 @@ mod common;
 
 use common::{pseudo_random, Gpu, HEAD_DIM, HIDDEN, VOCAB};
 use ferrotensor_autograd::Tensor;
-use ferrotensor_backend::{DType, TopRow, UnifiedTensor};
+use ferrotensor_backend::{ComputeEngine, DType, KernelTiming, TopRow, UnifiedTensor, WgpuContext};
 use ferrotensor_graph::lfm::{Lfm2LayerOp, Lfm2Model};
 use ferrotensor_graph::model_builder::Lfm2ModelBuilder;
 use ferrotensor_graph::muse::MuseModel;
 use ferrotensor_graph::muse_draft::DraftedMuse;
+use ferrotensor_graph::muse_stages::MuseStages;
 use ferrotensor_graph::paged::{
-    CacheLimits, Conversations, Drafter, PagedModel, Part, Proposal, Sequence, Wanted,
+    CacheLimits, Conversations, Drafter, PagedModel, Part, Place, Proposal, Sequence, Wanted,
 };
 use ferrotensor_graph::{Attention, RMSNorm};
 use ferrotensor_loader::draft_config::load_draft_config;
@@ -35,6 +36,7 @@ use safetensors::SafeTensors;
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::path::Path;
+use std::sync::Arc;
 
 /// The logits of the last of some ids, from one pass without a cache.
 type Whole<'a> = &'a dyn Fn(&[u32]) -> Vec<f32>;
@@ -284,6 +286,59 @@ fn conversations_with_muse_side_by_side_get_the_logits_they_get_alone() {
             read(&gpu, &logits)
         };
         check(dir, &gpu, &model, &whole, vocab);
+    }
+}
+
+/// `n` devices. They are on the GPUs that `FERROTENSOR_TEST_GPUS` numbers (as `0,1`), or
+/// all on one: a buffer of one device is an error on another even then.
+fn places(n: usize) -> Vec<Place> {
+    let numbers = std::env::var("FERROTENSOR_TEST_GPUS").unwrap_or_default();
+    let mut numbers = numbers.split(',').filter_map(|s| s.trim().parse().ok());
+    let mut place = || {
+        let ctx = match numbers.next() {
+            Some(number) => pollster::block_on(WgpuContext::try_new_at(number, KernelTiming::Off)),
+            None => pollster::block_on(WgpuContext::try_new()),
+        };
+        let ctx = Arc::new(ctx.unwrap());
+        let engine = Arc::new(ComputeEngine::new(&ctx));
+        engine.set_coop_routed(false);
+        Place { ctx, engine }
+    };
+    (0..n).map(|_| place()).collect()
+}
+
+/// The same with the layers of Muse divided over two devices, and over three.
+#[test]
+#[ignore = "needs a GPU and FERROTENSOR_MUSE_TINY_FIXTURE"]
+fn conversations_with_muse_over_several_devices_get_the_logits_they_get_alone() {
+    let gpu = common::gpu();
+    gpu.engine.set_coop_routed(false);
+    let fixtures = std::env::var("FERROTENSOR_MUSE_TINY_FIXTURE").unwrap_or_default();
+    for dir in fixtures.split(':').filter(|d| !d.is_empty()) {
+        let model = muse(&gpu, Path::new(dir));
+        let whole = |ids: &[u32]| {
+            let logits = model.forward_last_row(&gpu.ctx, &gpu.engine, ids, 0, None);
+            read(&gpu, &logits)
+        };
+        for n in [2, 3] {
+            let places = places(n);
+            let (config, muse) = load_muse_config(&Path::new(dir).join("config.json")).unwrap();
+            let mut weights = WeightsContext::new();
+            weights.load_model_dir(Path::new(dir)).unwrap();
+            let model = MuseStages::build(&places, (&weights, &config), &muse, false).unwrap();
+            assert_eq!(model.layers().len(), n);
+            let last = Gpu {
+                ctx: places[n - 1].ctx.clone(),
+                engine: places[n - 1].engine.clone(),
+            };
+            check(
+                &format!("{dir} over {n} devices"),
+                &last,
+                &model,
+                &whole,
+                300,
+            );
+        }
     }
 }
 

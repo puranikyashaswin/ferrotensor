@@ -321,6 +321,16 @@ struct ModelArgs {
     /// Compute device.
     #[arg(long, value_enum, default_value_t = Device::Auto)]
     device: Device,
+    /// The GPU to run on, by its number in `ferrotensor info` (default: the one marked
+    /// there). `serve` takes several for Muse Glimmer, as `0,1`, and gives each a part of
+    /// the layers: room for a model that does not fit on one GPU, not more speed.
+    #[arg(
+        long,
+        value_name = "N",
+        value_delimiter = ',',
+        conflicts_with = "device"
+    )]
+    gpu: Vec<usize>,
     /// Store frozen base weights as f32 instead of the default f16. f16 halves
     /// their memory and computation stays f32; on SmolLM2-1.7B the held-out
     /// loss after LoRA differs by under 0.002. Weights that train are always f32.
@@ -1008,7 +1018,14 @@ async fn open_device(
         ),
         Device::Cpu => (ferrotensor_backend::wgpu::PowerPreference::LowPower, true),
     };
-    let ctx = Arc::new(WgpuContext::try_new_with_timing(power, fallback, timing).await?);
+    let ctx = match args.gpu[..] {
+        [] => WgpuContext::try_new_with_timing(power, fallback, timing).await?,
+        [number] => WgpuContext::try_new_at(number, timing).await?,
+        _ => return Err(unmet(
+            "one GPU runs this: only `serve` divides a model over several, and only Muse Glimmer",
+        )),
+    };
+    let ctx = Arc::new(ctx);
     let engine = Arc::new(ComputeEngine::new(&ctx));
     Ok((ctx, engine))
 }
@@ -1850,6 +1867,7 @@ struct EvalSummary {
 
 async fn generate(args: GenerateArgs) -> Result<()> {
     if let Some(input) = qwen4_run::detect(&args.model.model) {
+        qwen4_run::refuse_gpu_number(&args.model)?;
         return qwen4_run::generate(args, input).await;
     }
     if args.qwen4.read_ahead != ReadAheadArg::Off {
@@ -4791,6 +4809,7 @@ mod tests {
             &ModelArgs {
                 model: dir.to_path_buf(),
                 device: Device::Auto,
+                gpu: Vec::new(),
                 f32_weights,
                 f16_weights: false,
                 q4_weights: false,

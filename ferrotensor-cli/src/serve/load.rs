@@ -10,7 +10,8 @@ use crate::{
 use ferrotensor_backend::{ComputeEngine, KernelTiming, WgpuContext};
 use ferrotensor_graph::model_builder::Lfm2ModelBuilder;
 use ferrotensor_graph::muse_draft::DraftedMuse;
-use ferrotensor_graph::paged::PagedModel;
+use ferrotensor_graph::muse_stages::MuseStages;
+use ferrotensor_graph::paged::{PagedModel, Place};
 use ferrotensor_loader::chat_template::ChatTemplate;
 use ferrotensor_loader::draft_config::load_draft_config;
 use ferrotensor_loader::muse_config::load_muse_config;
@@ -169,6 +170,17 @@ async fn load_llama(args: &ServeArgs) -> Result<Loaded> {
     Ok((Box::new(model), ctx, engine, tokenizer, config))
 }
 
+/// The GPUs `numbers`, each with an engine.
+async fn open_places(numbers: &[usize]) -> Result<Vec<Place>> {
+    let mut places = Vec::with_capacity(numbers.len());
+    for &number in numbers {
+        let ctx = Arc::new(WgpuContext::try_new_at(number, KernelTiming::Off).await?);
+        let engine = Arc::new(ComputeEngine::new(&ctx));
+        places.push(Place { ctx, engine });
+    }
+    Ok(places)
+}
+
 /// The text model of Muse Glimmer, in BF16 or in Meta's INT4 build.
 async fn load_muse(args: &ServeArgs, dir: &Path) -> Result<Loaded> {
     if args.lora.is_some() {
@@ -183,17 +195,39 @@ async fn load_muse(args: &ServeArgs, dir: &Path) -> Result<Loaded> {
     let tokenizer = Tokenizer::from_file(dir.join("tokenizer.json")).map_err(unmet)?;
     let mut weights = WeightsContext::new();
     weights.load_model_dir(dir)?;
-    let (ctx, engine) = open_device(&args.model, KernelTiming::Off).await?;
-    eprintln!("device: {}", ctx.adapter_info());
-    eprintln!(
+    let model_line = format!(
         "model:  {} ({} layers, hidden {}, vocab {})",
         dir.display(),
         config.num_hidden_layers,
         config.hidden_size,
         config.vocab_size
     );
+    let int8 = args.activations == Activations::Int8;
+    if args.model.gpu.len() > 1 {
+        if args.draft.is_some() {
+            return Err(unmet("--draft needs the whole model on one GPU for now"));
+        }
+        let places = open_places(&args.model.gpu).await?;
+        let model = MuseStages::build(&places, (&weights, &config), &muse, int8)?;
+        for (place, layers) in places.iter().zip(model.layers()) {
+            let of = place.ctx.adapter_info();
+            eprintln!(
+                "device: {of}, layers {} to {}",
+                layers.start,
+                layers.end - 1
+            );
+        }
+        eprintln!("{model_line}");
+        let Some(Place { ctx, engine }) = places.last().cloned() else {
+            return Err(unmet("--gpu names no GPU"));
+        };
+        return Ok((Box::new(model), ctx, engine, tokenizer, config));
+    }
+    let (ctx, engine) = open_device(&args.model, KernelTiming::Off).await?;
+    eprintln!("device: {}", ctx.adapter_info());
+    eprintln!("{model_line}");
     let model = Lfm2ModelBuilder::new(ctx.clone(), engine.clone(), &weights, config.clone())
-        .with_int8_activations(args.activations == Activations::Int8)
+        .with_int8_activations(int8)
         .build_muse(&muse)?;
     let Some(draft) = &args.draft else {
         return Ok((Box::new(model), ctx, engine, tokenizer, config));

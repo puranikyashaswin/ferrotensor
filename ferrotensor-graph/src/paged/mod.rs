@@ -33,6 +33,18 @@ pub struct LayerShape {
     pub head_dim: usize,
     /// How many positions a token sees, itself included; `None` for all.
     pub window: Option<u32>,
+    /// Which of the model's devices ([`PagedModel::places`]) the layer is on; 0 for a
+    /// model on one.
+    pub device: usize,
+}
+
+/// A device and the engine on it.
+#[derive(Clone)]
+pub struct Place {
+    /// The device.
+    pub ctx: Arc<WgpuContext>,
+    /// Its engine.
+    pub engine: Arc<ComputeEngine>,
 }
 
 impl LayerShape {
@@ -44,8 +56,15 @@ impl LayerShape {
 
 /// A model that can run rows of many sequences in one step.
 pub trait PagedModel {
-    /// The device its layers are on.
+    /// The device its layers are on, or the one that gives the logits when there are
+    /// several.
     fn device(&self) -> &Arc<WgpuContext>;
+
+    /// The devices of a model that is divided over several, in the order that a step goes
+    /// through them; none for a model on one device. The last is that of the logits.
+    fn places(&self) -> Vec<Place> {
+        Vec::new()
+    }
 
     /// The attention of each layer, in order, or why the model cannot run this way.
     ///
@@ -55,13 +74,16 @@ pub trait PagedModel {
 
     /// The logits (`[outputs.len(), vocab]`) of the rows `outputs` of a step whose
     /// tokens are `ids`. The keys and values of every row join the cache.
+    ///
+    /// # Errors
+    /// When a device is lost between two parts of the model.
     fn forward_step(
         &self,
         engine: &ComputeEngine,
         ids: &[u32],
         step: Step<'_>,
         outputs: &[u32],
-    ) -> Tensor;
+    ) -> Result<Tensor, String>;
 
     /// The softcap `cap * tanh(x / cap)` that the logits of
     /// [`forward_step`](Self::forward_step) still have to go through, if any. It does
@@ -152,9 +174,39 @@ impl<'a> Step<'a> {
     }
 }
 
-/// The keys and values of every layer of a model, in pages.
-struct PagedCache {
+/// A device that holds a part of a cache, with its engine unless that is the caller's.
+struct Home {
     ctx: Arc<WgpuContext>,
+    engine: Option<Arc<ComputeEngine>>,
+}
+
+impl Home {
+    /// The devices of `model`.
+    fn of(model: &dyn PagedModel) -> Vec<Self> {
+        let places = model.places();
+        if places.is_empty() {
+            return vec![Self {
+                ctx: model.device().clone(),
+                engine: None,
+            }];
+        }
+        let home = |place: Place| Self {
+            ctx: place.ctx,
+            engine: Some(place.engine),
+        };
+        places.into_iter().map(home).collect()
+    }
+
+    /// The device and its engine, given the caller's.
+    fn on<'a>(&'a self, engine: &'a ComputeEngine) -> (&'a Arc<WgpuContext>, &'a ComputeEngine) {
+        (&self.ctx, self.engine.as_deref().unwrap_or(engine))
+    }
+}
+
+/// The keys and values of every layer of a model, in pages. Every pool is on one device,
+/// that of its layers.
+struct PagedCache {
+    homes: Vec<Home>,
     dtype: DType,
     layout: Layout,
     /// The tensors of each pool, by column.
@@ -162,11 +214,11 @@ struct PagedCache {
 }
 
 impl PagedCache {
-    /// A cache without pages for layers of `shapes`.
-    fn new(ctx: &Arc<WgpuContext>, shapes: &[LayerShape], dtype: DType) -> Self {
+    /// A cache without pages for layers of `shapes` on the devices `homes`.
+    fn new(homes: Vec<Home>, shapes: &[LayerShape], dtype: DType) -> Self {
         let layout = Layout::new(shapes);
         Self {
-            ctx: ctx.clone(),
+            homes,
             dtype,
             pools: layout.pools.iter().map(|_| Vec::new()).collect(),
             layout,
@@ -182,10 +234,12 @@ impl PagedCache {
 
     /// The most pages one binding of the keys or values of a layer holds.
     fn most_pages(&self) -> usize {
-        let limits = self.ctx.device.limits();
-        let most = limits
-            .max_storage_buffer_binding_size
-            .min(limits.max_buffer_size);
+        let most = self.homes.iter().map(|home| {
+            let limits = home.ctx.device.limits();
+            let binding = limits.max_storage_buffer_binding_size;
+            binding.min(limits.max_buffer_size)
+        });
+        let most = most.min().unwrap_or(0);
         let pools = self.layout.pools.iter();
         let page = pools.map(|(shape, _)| shape.page_bytes(self.dtype) / 2);
         usize::try_from(most / page.max().unwrap_or(1).max(1)).unwrap_or(usize::MAX)
@@ -201,11 +255,12 @@ impl PagedCache {
             if pages <= has {
                 continue;
             }
+            let (ctx, engine) = self.homes[shape.device].on(engine);
             let make = || {
                 // A new buffer reads as zeros. The kernels multiply what lies past a
                 // sequence by a weight of zero, so it must never be an infinity.
                 let shape = [pages, shape.kv_heads, PAGE, shape.head_dim];
-                UnifiedTensor::empty_unpooled(&self.ctx, &shape, self.dtype)
+                UnifiedTensor::empty_unpooled(ctx, &shape, self.dtype)
             };
             for column in 0..*columns {
                 let new = KVCacheLayer {
@@ -216,12 +271,12 @@ impl PagedCache {
                     pool.push(new);
                     continue;
                 };
-                engine.copy_tensor(&self.ctx, &old.key, &new.key, 0);
-                engine.copy_tensor(&self.ctx, &old.value, &new.value, 0);
+                engine.copy_tensor(ctx, &old.key, &new.key, 0);
+                engine.copy_tensor(ctx, &old.value, &new.value, 0);
                 *old = new;
                 // The memory of the old tensors comes back before the next ones are made, so
                 // that the cache never takes twice its size.
-                self.ctx.synchronize();
+                ctx.synchronize();
             }
         }
     }
@@ -230,14 +285,16 @@ impl PagedCache {
     fn copy(&self, engine: &ComputeEngine, copies: &[PageCopy]) {
         for copy in copies {
             let pool = self.layout.groups[copy.group].pool;
-            let bytes = (self.layout.pools[pool].0.page_bytes(self.dtype) / 2) as usize;
+            let shape = &self.layout.pools[pool].0;
+            let (ctx, engine) = self.homes[shape.device].on(engine);
+            let bytes = (shape.page_bytes(self.dtype) / 2) as usize;
             let (from, to) = (copy.from as usize * bytes, copy.to as usize * bytes);
             for layer in &self.pools[pool] {
                 for t in [&layer.key, &layer.value] {
                     // A buffer cannot be copied into itself.
-                    let page = UnifiedTensor::empty(&self.ctx, &[bytes / 4]);
-                    engine.copy_tensor_slice(&self.ctx, t, from, &page, 0, bytes);
-                    engine.copy_tensor_slice(&self.ctx, &page, 0, t, to, bytes);
+                    let page = UnifiedTensor::empty(ctx, &[bytes / 4]);
+                    engine.copy_tensor_slice(ctx, t, from, &page, 0, bytes);
+                    engine.copy_tensor_slice(ctx, &page, 0, t, to, bytes);
                 }
             }
         }
@@ -300,8 +357,14 @@ impl Conversations {
         engine: &ComputeEngine,
         limits: CacheLimits,
     ) -> Result<Self, String> {
-        let ctx = model.device();
-        let cache = PagedCache::new(ctx, &model.layer_shapes()?, limits.dtype);
+        let (homes, shapes) = (Home::of(model), model.layer_shapes()?);
+        if shapes.iter().any(|shape| shape.device >= homes.len()) {
+            return Err(format!(
+                "a layer is on a device past the {} of the model",
+                homes.len()
+            ));
+        }
+        let cache = PagedCache::new(homes, &shapes, limits.dtype);
         let half = match limits.dtype {
             DType::FP32 => false,
             DType::FP16 => true,
@@ -309,6 +372,7 @@ impl Conversations {
         };
         for g in &cache.layout.shapes {
             let shape = (g.heads, g.kv_heads, g.head_dim);
+            let (ctx, engine) = cache.homes[g.device].on(engine);
             if !engine.paged_attention_ready(ctx, shape, half) {
                 return Err(format!(
                     "this device cannot run attention over pages for {} heads of {} values",
@@ -414,7 +478,8 @@ impl Conversations {
                 .collect();
             let spans: Vec<_> = spans.iter().map(|s| s.span(&pages)).collect();
             let heads = (shape.heads, shape.head_dim);
-            PagedRows::new(&self.cache.ctx, &spans, shape.window, heads).map(Some)
+            let ctx = &self.cache.homes[shape.device].ctx;
+            PagedRows::new(ctx, &spans, shape.window, heads).map(Some)
         };
         self.cache
             .layout
@@ -462,7 +527,7 @@ impl Conversations {
             groups: &groups,
             positions: &positions,
         };
-        let logits = no_grad(|| model.forward_step(engine, &ids, step, &outputs));
+        let logits = no_grad(|| model.forward_step(engine, &ids, step, &outputs))?;
         Ok((!outputs.is_empty()).then_some(logits))
     }
 
