@@ -314,9 +314,10 @@ pub(super) struct Floor<'a> {
     pub(super) drafting: Option<Drafting>,
 }
 
-/// The rows of the steps that [`Floor::warm_up`] runs: one for each kernel that the
-/// products of a step are routed to by their number of rows.
-const WARM_UP: [usize; 5] = [1, 4, 20, 100, 300];
+/// The rows of the steps that [`Floor::warm_up`] runs after one of the largest number of
+/// rows, whose buffers serve the others too: one for each kernel that the products of a
+/// step are routed to by their rows.
+const WARM_UP: [usize; 4] = [300, 40, 20, 4];
 
 /// The rows of the steps that are timed for a model with a draft head.
 const TIMED: [usize; 11] = [1, 4, 8, 16, 24, 32, 48, 64, 128, 256, 512];
@@ -331,22 +332,16 @@ impl Floor<'_> {
     /// # Errors
     /// What the device refuses.
     pub(super) fn warm_up(&mut self) -> Result<()> {
-        let context = self.cache.limits().context;
-        let fits = |rows: &usize| rows + 1 < context;
-        let total: usize = WARM_UP.iter().filter(|rows| fits(rows)).sum();
-        let ids = vec![0; total.min(context - 1).max(1)];
+        let limits = self.cache.limits();
+        let ids = vec![0; limits.chunk.min(limits.context)];
         let begin = self.cache.begin(self.engine, &ids, ids.len());
         let begin = begin.map_err(|e| format!("the cache has no room to warm up: {e:?}"))?;
         let mut sequence = begin.sequence;
-        for rows in WARM_UP.into_iter().filter(fits) {
-            let at = sequence.len();
-            let ids = &ids[at..ids.len().min(at + rows)];
-            if ids.is_empty() {
-                break;
-            }
+        // The sequence stays where it is, so every step is its first.
+        for rows in [ids.len()].into_iter().chain(WARM_UP).chain([1]) {
             let mut parts = [Part {
                 sequence: &mut sequence,
-                ids,
+                ids: &ids[..rows.min(ids.len())],
                 logits: Wanted::Last,
             }];
             let ask = TopAsk {
@@ -364,7 +359,6 @@ impl Floor<'_> {
                     e.join(": ")
                 ))
             })??;
-            self.cache.advance(&mut sequence, ids);
         }
         self.cache.finish(sequence);
         self.drafting = match self.model.drafter() {

@@ -303,6 +303,7 @@ pub async fn run(args: ServeArgs) -> Result<()> {
         context,
         IdGenerator::new(name.clone()),
     );
+    served.ctx.pool.set_max_pooled_bytes(KEPT_BUFFERS);
     let mut floor = Floor {
         model: served.model.as_ref(),
         ctx: &served.ctx,
@@ -328,7 +329,13 @@ pub async fn run(args: ServeArgs) -> Result<()> {
 }
 
 /// The most tokens of prompts in a step that no reply waits for.
-const PROMPT_CHUNK: usize = 2048;
+// On an RTX PRO 4500 Blackwell (22 December 2026) Muse Glimmer 1.5 takes 0.72 ms a token
+// in steps of 512 and 0.95 in steps of 2,048, whose buffers are four times as large.
+const PROMPT_CHUNK: usize = 1024;
+
+/// Idle buffers that stay for the steps to come, in bytes. The rows of a step differ from
+/// one to the next, so with less some buffers would be made anew all the time.
+const KEPT_BUFFERS: u64 = 3 << 30;
 
 /// Starts the thread that accepts connections and sends the chat requests to `counter`.
 fn start_listener(
