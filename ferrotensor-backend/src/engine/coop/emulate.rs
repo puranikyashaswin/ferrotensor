@@ -131,6 +131,11 @@ pub(super) fn emulated(src: &str) -> String {
             out.push('\n');
         }
     }
+    // Sums in f16 are the hardware's; here they stay as they are, so that nothing hides
+    // what else a kernel rounds.
+    let out = out
+        .replace("cs: array<vec4<f16>,", "cs: array<vec4<f32>,")
+        .replace("cs[i] = vec4<f16>();", "cs[i] = vec4<f32>();");
     // The entry point keeps its name, `matmul_coop`.
     for left in ["coop_mat", "coopLoad", "coopStore", "coopMultiplyAdd"] {
         assert!(!out.contains(left), "{left} is left in the kernel");
@@ -149,6 +154,7 @@ impl Coop {
         coop.emulated = true;
         // The attention kernels have no emulation.
         coop.flash = None;
+        coop.f16_sums = true;
         // The plans of a discrete GPU are the ones to check.
         coop.tuned = true;
         Some(coop)
@@ -384,7 +390,11 @@ mod tests {
         }
         check(&unpacking, tile("16x64/w16x16/k64/c1"), 64, &[1]);
         if std::env::var_os("FERROTENSOR_EVERY_CODE_TILE").is_some() {
-            for tile in CoopTile::CODES {
+            // The sums take twice their memory here.
+            let sums = |t: &CoopTile| t.bm * t.bn * 2;
+            let room = ctx.profile().max_workgroup_storage_bytes;
+            let fits = |t: &CoopTile| t.workgroup_bytes(true) + sums(t) <= room;
+            for tile in CoopTile::CODES.into_iter().filter(fits) {
                 check(&engine, tile, 256, &[1, 3]);
             }
         }
@@ -434,33 +444,54 @@ mod tests {
 
     #[test]
     #[ignore = "needs a GPU"]
-    fn an_input_past_f16_poisons_its_tile_and_is_counted() {
+    fn an_input_past_f16_poisons_a_decoding_tile_and_is_right_on_one_of_codes() {
         let Some((ctx, engine)) = engine() else {
             return;
         };
-        let (m, k, n) = (3, 256, 200);
-        let (w_t, _) = weight(&ctx, (k, n), 256, 8);
-        let codes = CoopTile::by_name("16x64/w16x16/k64/c1").expect("a tile of the list");
-        let codes = CoopConfig {
-            tile: codes,
-            split: 1,
-        };
+        let (m, k, n) = (7, 256, 200);
+        let (w_t, w) = weight(&ctx, (k, n), 256, 8);
+        let tile = |name: &str| CoopTile::by_name(name).expect("a tile of the list");
         let mut before = 0;
-        for config in [None, Some(codes)] {
-            for past in [70_000.0, f32::NEG_INFINITY, f32::NAN] {
+        for name in ["32x32/w16x16/k32", "16x64/w16x16/k64/c1"] {
+            let codes = tile(name).codes > 0;
+            for past in [70_000.0, 3e30, f32::NEG_INFINITY, f32::NAN] {
+                // Value 5 of row 5.
                 let mut a = values(m * k, 9);
-                a[k + 5] = past;
-                let a = UnifiedTensor::new(&ctx, &a, &[m, k]);
+                a[5 * k + 5] = past;
+                let a_t = UnifiedTensor::new(&ctx, &a, &[m, k]);
                 let out = UnifiedTensor::zeros(&ctx, &[m, n]);
+                let config = Some(CoopConfig {
+                    tile: tile(name),
+                    split: 1,
+                });
+                let tensors = [&a_t, &w_t, &out];
                 engine
-                    .matmul_coop_config_into(&ctx, false, [&a, &w_t, &out], config, Epilogue::STORE)
+                    .matmul_coop_config_into(&ctx, false, tensors, config, Epilogue::STORE)
                     .expect("the kernel runs");
                 let got = pollster::block_on(out.to_vec(&ctx)).expect("a readback");
-                assert!(got[0].is_nan(), "{config:?}, {past}: {}", got[0]);
-                let overflows =
-                    pollster::block_on(engine.coop_f16_overflows(&ctx)).expect("a readback");
-                assert!(overflows > before, "{config:?}, {past}");
-                before = overflows;
+                let overflows = pollster::block_on(engine.coop_f16_overflows(&ctx));
+                let overflows = overflows.expect("a readback");
+                if !codes {
+                    assert!(got[0].is_nan(), "{past}: {}", got[0]);
+                    assert!(overflows > before, "{past} is counted");
+                    before = overflows;
+                    continue;
+                }
+                assert_eq!(overflows, before, "nothing is counted");
+                let (row, rest) = (5 * n..6 * n, [&got[..5 * n], &got[6 * n..]].concat());
+                a[5 * k..6 * k].fill(0.0);
+                let mut want = reference_of_codes(&a, &w, (m, k, n));
+                want.drain(row.clone());
+                assert!(error(&rest, &want) < TOLERANCE, "the other rows");
+                for (got, w) in got[row].iter().zip(&w[5 * n..6 * n]) {
+                    // The rest of the row adds less than 40.
+                    let want = f64::from(past) * f64::from(*w);
+                    let near = (f64::from(*got) - want).abs() <= want.abs() / 1024.0 + 40.0;
+                    assert!(
+                        if past.is_finite() { near } else { got.is_nan() },
+                        "{past}: {got}"
+                    );
+                }
             }
         }
     }

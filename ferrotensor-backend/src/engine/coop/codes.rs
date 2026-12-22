@@ -6,20 +6,21 @@
 //! the scales are applied to the sums, once per group of K:
 //!
 //! - A code `q` in the four upper mantissa bits under the exponent of 2.0 is the
-//!   f16 `2 + q / 8`, exactly. With `p` the sum of `x * (2 + q / 8)` over a group
-//!   and `s` the sum of `x`, the group adds
-//!   `scale * sum(x * q) + min * s = 8 * scale * p + (min - 16 * scale) * s`.
+//!   f16 `2 + q / 8`, exactly, and less 3 it is `(q - 8) / 8`. With `p` the sum of
+//!   `x * (q - 8) / 8` over a group and `s` the sum of `x`, the group adds
+//!   `scale * sum(x * q) + min * s = 8 * scale * p + (min + 8 * scale) * s`.
 //! - One shift and one mask put codes 0 and 4 of a word into the halves of a
 //!   `u32`, another shift codes 1 and 5, and so on. So the codes stand in
-//!   workgroup memory in an order of their own within a step, and `a` is staged
-//!   in the same order: 16 of its values, four vec4s, become the vec4s of their
-//!   columns. A step of 64 also interleaves its two loads of 32 codes vec4 by
-//!   vec4, so that the threads of a subgroup write to different banks.
+//!   workgroup memory in an order of their own within a step. A step of 64 also
+//!   interleaves its two loads of 32 codes vec4 by vec4, so that the threads of a
+//!   subgroup write to different banks.
 //!
-//! `a` is rounded once to f16, as in every cooperative kernel, and `s` is the sum
-//! of the rounded values: `min - 16 * scale` is several times a weight, so a sum
-//! of the values before the rounding would cost as much accuracy again. The
-//! weights are not rounded.
+//! The rows of `a` are rounded to f16 once, before the kernel, and put into the order
+//! of the codes ([`rows_source`]), instead of once in every column of tiles. That pass
+//! also adds up `s`, and divides every group of a row by a power of two that leaves no
+//! value above 1. So the sums `p` can be f16: 256 products of at most 1 stay in its
+//! range, and the centered codes keep them small, which is what their rounding is
+//! relative to. No value of `a` is too large for the kernel.
 //!
 //! The K loop is that of a tile with prefetch and one staging buffer: a step's
 //! loads go to registers before the multiplies of an earlier step and to
@@ -27,10 +28,18 @@
 //! ([`CoopTile::codes`]): a step of 64 is 32 bytes of each column, and columns are
 //! kilobytes apart, so a longer burst asks global memory for longer runs. Slices
 //! of K are whole groups and whole bursts.
+// Measured on an RTX PRO 4500 Blackwell (22 December 2026), the products of the 52
+// layers of Muse Glimmer 1.5: with `a` rounded in every tile and sums in f32 62.8 ms
+// for 64 rows and 110.6 ms for 128, with `a` prepared 51.7 and 88.4, and with sums in
+// f16 as well 48.4 and 76.6.
 
 use super::loader::{LoaderKind, Q4_SCALES_BINDING};
 use super::{CoopKey, CoopTile, EpilogueKind, COLUMN_TILE_MAP, GROUPED_TILE_MAP};
 use std::fmt::Write as _;
+
+/// The binding of the factors and sums of the rows, where the other kernels of a
+/// product count overflows.
+pub(super) const SUMS_BINDING: u32 = 4;
 
 /// Codes a thread loads at once.
 const LOAD: u32 = 32;
@@ -38,7 +47,7 @@ const LOAD: u32 = 32;
 /// Values of `a` a thread stages at once.
 const BLOCK: u32 = 16;
 
-/// Vec4s of the 16x16 f32 fragments in workgroup memory.
+/// Vec4s of the 16x16 fragments in workgroup memory.
 const FRAGMENT: u32 = 64;
 
 /// The sizes the kernel of a tile is made of.
@@ -76,12 +85,23 @@ impl Sizes {
     }
 }
 
-/// Workgroup memory in bytes: the staged `a` and codes, the accumulators of a
-/// group, and the partial and whole sums of the rows of `a`.
+/// Workgroup memory in bytes: the staged `a` and codes, and the accumulators of a
+/// group.
 pub(super) fn workgroup_bytes(tile: CoopTile) -> u32 {
     let sizes = Sizes::of(tile);
-    let staged = (tile.bm + tile.bn) * sizes.pitch * 8;
-    staged + sizes.accumulators() * 16 + sizes.blocks.0 * 4 + tile.bm * 4
+    (tile.bm + tile.bn) * sizes.pitch * 8 + sizes.accumulators() * 8
+}
+
+/// The WGSL of the pass that prepares the rows of `a` for a weight in groups of
+/// `group` codes, 32 to 256, entry point `coop_rows`.
+pub(super) fn rows_source(group: u32) -> String {
+    include_str!("../../shaders/coop_rows.wgsl").replace("{{GROUP}}", &group.to_string())
+}
+
+/// The elements that the pass writes for `m` rows of `k` values: of the f16 rows, in
+/// f32s, and of their factors and sums.
+pub(super) fn rows_len((m, k): (usize, usize), group: usize) -> (usize, usize) {
+    ((m * k).div_ceil(2), m.div_ceil(4) * (k / group) * 8)
 }
 
 /// The codes along K that a slice of `tile` has a multiple of, against a weight in
@@ -145,8 +165,8 @@ fn store_codes(sizes: Sizes, set: u32) -> String {
             let _ = write!(
                 s,
                 "        let w{j} = ((w {shift}) & vec4<u32>(0x03C003C0u)) | vec4<u32>(0x40004000u);
-        sb[o + {}u] = halves(w{j}.xy);
-        sb[o + {}u] = halves(w{j}.zw);
+        sb[o + {}u] = halves(w{j}.xy) - vec4<f16>(3.0);
+        sb[o + {}u] = halves(w{j}.zw) - vec4<f16>(3.0);
 ",
                 2 * j as u32 * per_row,
                 (2 * j as u32 + 1) * per_row
@@ -170,11 +190,9 @@ fn load_a(sizes: Sizes, k0: &str) -> String {
         let gr = m0 + idx / {per_row}u;
         let gk = {k0} + (idx % {per_row}u) * {BLOCK}u;
         if (idx < {blocks}u && gr < m && gk < k) {{
-          let at = (gr * k + gk) / 4u;
+          let at = (gr * k + gk) / 8u;
           x{i}_0 = a[at];
           x{i}_1 = a[at + 1u];
-          x{i}_2 = a[at + 2u];
-          x{i}_3 = a[at + 3u];
         }}
       }}
 ",
@@ -184,10 +202,8 @@ fn load_a(sizes: Sizes, k0: &str) -> String {
     s
 }
 
-/// Writes the registers of `a` to the staged tile as f16, in the order of the
-/// codes, and adds them to the thread's sums; after the last step of a group
-/// (`ends`) the sums go to `xp`.
-fn store_a(sizes: Sizes, ends: bool) -> String {
+/// Writes the registers of `a` to the staged tile, in the order of the codes.
+fn store_a(sizes: Sizes) -> String {
     let (nt, per_row) = (sizes.tile.threads(), sizes.tile.bk / BLOCK);
     let (blocks, most) = sizes.blocks;
     let codes = sizes.tile.bk / LOAD;
@@ -199,38 +215,17 @@ fn store_a(sizes: Sizes, ends: bool) -> String {
         let idx = li + {off}u;
         let q = idx % {per_row}u;
         let o = (idx / {per_row}u) * PITCH + (q % 2u) * {codes}u + q / 2u;
-        if (past_f16(x{i}_0) || past_f16(x{i}_1) || past_f16(x{i}_2) || past_f16(x{i}_3)) {{
-          overflow = true;
-        }}
-        let r0 = rounded(x{i}_0);
-        let r1 = rounded(x{i}_1);
-        let r2 = rounded(x{i}_2);
-        let r3 = rounded(x{i}_3);
-        let h0 = vec4<f16>(r0);
-        let h1 = vec4<f16>(r1);
-        let h2 = vec4<f16>(r2);
-        let h3 = vec4<f16>(r3);
-        sa[o] = vec4<f16>(h0.x, h1.x, h2.x, h3.x);
-        sa[o + {y}u] = vec4<f16>(h0.y, h1.y, h2.y, h3.y);
-        sa[o + {z}u] = vec4<f16>(h0.z, h1.z, h2.z, h3.z);
-        sa[o + {w}u] = vec4<f16>(h0.w, h1.w, h2.w, h3.w);
-        let sums = (r0 + r1) + (r2 + r3);
-        xsum{i} += (sums.x + sums.y) + (sums.z + sums.w);
+        sa[o] = halves(x{i}_0.xy);
+        sa[o + {y}u] = halves(x{i}_0.zw);
+        sa[o + {z}u] = halves(x{i}_1.xy);
+        sa[o + {w}u] = halves(x{i}_1.zw);
+      }}
 ",
             off = i * nt,
             y = 2 * codes,
             z = 4 * codes,
             w = 6 * codes,
         );
-        if ends {
-            let _ = write!(
-                s,
-                "        xp[idx] = xsum{i};
-        xsum{i} = 0.0;
-"
-            );
-        }
-        s.push_str("      }\n");
     }
     s
 }
@@ -270,26 +265,11 @@ fn multiply(sizes: Sizes) -> String {
     s
 }
 
-/// The end of a group before its barrier: the sums of the rows of `a` from their
-/// parts, and the accumulators to `cs`, column after column, and back to zero.
+/// The end of a group before its barrier: the accumulators to `cs`, column after
+/// column, and back to zero.
 fn end_group(sizes: Sizes) -> String {
     let (ti, tj) = sizes.fragments;
-    let per_row = sizes.tile.bk / BLOCK;
-    let mut s = format!(
-        "    if (li < {}u) {{
-      var sums = vec4<f32>();
-      for (var q = 0u; q < {per_row}u; q++) {{
-        let at = li * {}u + q;
-        sums += vec4<f32>(xp[at], xp[at + {per_row}u], xp[at + {}u], xp[at + {}u]);
-      }}
-      xs[li] = sums;
-    }}
-",
-        sizes.tile.bm / 4,
-        4 * per_row,
-        2 * per_row,
-        3 * per_row
-    );
+    let mut s = String::new();
     for i in 0..ti {
         for j in 0..tj {
             let _ = write!(
@@ -316,17 +296,16 @@ fn scale_group(sizes: Sizes) -> String {
             "    {{
       let sm = unpack2x16float(scale{j});
       let by_code = 8.0 * sm.x;
-      let by_sum = sm.y - 16.0 * sm.x;
+      let by_sum = sm.y + by_code;
 "
         );
         for i in 0..ti {
             for h in 0..2 {
                 let _ = writeln!(
                     s,
-                    "      o{i}_{j}_{h} += by_code * cs[warp * {}u + {}u + col * 4u + part * 2u] + by_sum * xs[wr / 4u + {}u + part * 2u];",
+                    "      o{i}_{j}_{h} += (by_code * f{i}_{h}) * vec4<f32>(cs[warp * {}u + {}u + col * 4u + part * 2u]) + by_sum * s{i}_{h};",
                     ti * tj * FRAGMENT,
                     (i * tj + j) * FRAGMENT + h,
-                    i * 4 + h
                 );
             }
         }
@@ -335,16 +314,35 @@ fn scale_group(sizes: Sizes) -> String {
     s
 }
 
-/// The loads of the scales of the group at `kg + first`, one for each column of a
-/// thread.
+/// The loads for the group at `kg + first`: the scale of each column of a thread, and
+/// the factors and sums of its rows.
 fn load_scales(sizes: Sizes, first: u32) -> String {
-    (0..sizes.fragments.1)
-        .map(|j| {
-            format!(
-                "    if (gn{j} < n) {{ scale{j} = b_scales[q4_scales + ((gn{j} * k + kg + {first}u) >> q4_lg)]; }}\n"
-            )
-        })
-        .collect()
+    let (ti, tj) = sizes.fragments;
+    let mut s = format!("    let group{first} = (kg + {first}u) >> q4_lg;\n");
+    for j in 0..tj {
+        let _ = writeln!(
+            s,
+            "    if (gn{j} < n) {{ scale{j} = b_scales[q4_scales + gn{j} * q4_groups + group{first}]; }}"
+        );
+    }
+    for i in 0..ti {
+        for h in 0..2 {
+            let _ = write!(
+                s,
+                "    {{
+      let gr = m0 + wr + {}u + part * 8u;
+      if (gr < m) {{
+        let at = 2u * ((gr / 4u) * q4_groups + group{first});
+        f{i}_{h} = a_sums[at];
+        s{i}_{h} = a_sums[at + 1u];
+      }}
+    }}
+",
+                i * 16 + h * 4
+            );
+        }
+    }
+    s
 }
 
 /// The K loop over the slice in rounds of `round` steps, each of whole groups of
@@ -371,7 +369,7 @@ fn group_loop(sizes: Sizes, steps: u32) -> String {
 ",
         load_a(sizes, "kb"),
         codes_at("kb", 0),
-        store_a(sizes, steps == 1),
+        store_a(sizes),
         store_codes(sizes, 0),
         round * bk
     );
@@ -402,7 +400,7 @@ fn group_loop(sizes: Sizes, steps: u32) -> String {
             "    if (done + {next}u < steps) {{\n{a}{codes}    }}
     workgroupBarrier();
 ",
-            a = store_a(sizes, (next + 1) % steps == 0),
+            a = store_a(sizes),
             codes = store_codes(sizes, next % burst),
         );
     }
@@ -420,10 +418,18 @@ fn declarations(sizes: Sizes) -> String {
         }
     }
     for i in 0..sizes.blocks.1 {
-        for v in 0..4 {
-            let _ = writeln!(s, "  var x{i}_{v} = vec4<f32>();");
+        let _ = writeln!(
+            s,
+            "  var x{i}_0 = vec4<u32>();\n  var x{i}_1 = vec4<u32>();"
+        );
+    }
+    for i in 0..ti {
+        for h in 0..2 {
+            let _ = writeln!(
+                s,
+                "  var f{i}_{h} = vec4<f32>();\n  var s{i}_{h} = vec4<f32>();"
+            );
         }
-        let _ = writeln!(s, "  var xsum{i} = 0.0;");
     }
     for j in 0..tj {
         let _ = write!(
@@ -470,7 +476,8 @@ fn write_out(sizes: Sizes) -> String {
 }
 
 /// The WGSL of the kernel for `key`, whose weight is in groups of `1 << lg`
-/// codes, entry point `matmul_coop`, with the parameters of the plain kernel.
+/// codes, entry point `matmul_coop`, with the parameters of the plain kernel. Its `a`
+/// is what [`rows_source`] writes.
 /// With `int16` the bits of the codes become f16 through 16-bit integers, else
 /// through `unpack2x16float`, which gives the same values.
 pub(super) fn source(key: CoopKey, lg: u32, int16: bool) -> String {
@@ -501,42 +508,25 @@ pub(super) fn source(key: CoopKey, lg: u32, int16: bool) -> String {
         "enable f16;
 {enable}enable wgpu_cooperative_matrix;
 
-@group(0) @binding(0) var<storage, read> a: array<vec4<f32>>;
+@group(0) @binding(0) var<storage, read> a: array<vec4<u32>>;
 @group(0) @binding(1) var<storage, read> b: array<vec4<u32>>;
 @group(0) @binding(2) var<storage, read_write> c: array<f32>;
 @group(0) @binding(3) var<uniform> params: array<vec4<u32>, 2>;
-@group(0) @binding(4) var<storage, read_write> overflows: array<atomic<u32>>;
+@group(0) @binding({SUMS_BINDING}) var<storage, read> a_sums: array<vec4<f32>>;
 @group(0) @binding({Q4_SCALES_BINDING}) var<storage, read> b_scales: array<u32>;
 
 const BM: u32 = {bm}u;
 const BN: u32 = {bn}u;
 const BK: u32 = {bk}u;
 const PITCH: u32 = {pitch}u;
-{group_const}const F16_MAX: f32 = 65504.0;
-
+{group_const}
 var<workgroup> sa: array<vec4<f16>, {sa_len}>;
 var<workgroup> sb: array<vec4<f16>, {sb_len}>;
-var<workgroup> cs: array<vec4<f32>, {cs_len}>;
-var<workgroup> xp: array<f32, {xp_len}>;
-var<workgroup> xs: array<vec4<f32>, {xs_len}>;
+var<workgroup> cs: array<vec4<f16>, {cs_len}>;
 
 // The four f16 whose bits are the halves of `w`.
 fn halves(w: vec2<u32>) -> vec4<f16> {{
   return {halves};
-}}
-
-fn past_f16(v: vec4<f32>) -> bool {{
-  return any(!(abs(v) <= vec4<f32>(F16_MAX)));
-}}
-
-// `v` clamped to the range of f16 and rounded to its 11 significant bits, to
-// nearest and ties to even. By bits: a compiler may drop a conversion to f16 and
-// back, and the sums need the values the products see. (Below 2^-14 an f16 has
-// fewer bits and the conversion rounds again, by at most 2^-25.)
-fn rounded(v: vec4<f32>) -> vec4<f32> {{
-  let b = bitcast<vec4<u32>>(clamp(v, vec4<f32>(-F16_MAX), vec4<f32>(F16_MAX)));
-  let up = vec4<u32>(0xFFFu) + ((b >> vec4<u32>(13u)) & vec4<u32>(1u));
-  return bitcast<vec4<f32>>((b + up) & vec4<u32>(0xFFFFE000u));
 }}
 
 @compute @workgroup_size({nt})
@@ -557,21 +547,15 @@ fn matmul_coop(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_i
   let steps = select(0u, (ke - kb) / BK, kb < ke);
   let base = wg.z * m * n;
   let q4_lg = params[1].z;
+  let q4_groups = k >> q4_lg;
   let q4_scales = ((k * n) >> q4_lg) << (q4_lg - 3u);
   // A thread scales and writes half a column, 8 rows, of each fragment.
   let col = lane % 16u;
   let part = lane / 16u;
-  for (var i = li; i < {FRAGMENT}u; i += {nt}u) {{ cs[i] = vec4<f32>(); }}
+  for (var i = li; i < {FRAGMENT}u; i += {nt}u) {{ cs[i] = vec4<f16>(); }}
   workgroupBarrier();
-  let zero = coopLoad<coop_mat16x16<f32, C>>(&cs[0], 4u);
-{declarations}  var overflow = false;
-{group_loop}{write_out}  // After the writes, so the poison is the last write to that element.
-  storageBarrier();
-  if (overflow) {{
-    atomicAdd(&overflows[0], 1u);
-    c[base + m0 * n + n0] = bitcast<f32>(0x7fc00000u);
-  }}
-}}
+  let zero = coopLoad<coop_mat16x16<f16, C>>(&cs[0], 4u);
+{declarations}{group_loop}{write_out}}}
 ",
         bm = t.bm,
         bn = t.bn,
@@ -580,8 +564,6 @@ fn matmul_coop(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_i
         sa_len = t.bm * sizes.pitch,
         sb_len = t.bn * sizes.pitch,
         cs_len = sizes.accumulators(),
-        xp_len = sizes.blocks.0,
-        xs_len = t.bm / 4,
         nt = t.threads(),
         warps_n = t.bn / t.wn,
         wm = t.wm,
@@ -617,6 +599,21 @@ mod tests {
         if let Err(e) = validator.validate(&module) {
             panic!("{what}: WGSL validation error:\n{}", e.emit_to_string(src));
         }
+    }
+
+    #[test]
+    fn the_pass_that_prepares_the_rows_is_valid_for_every_group() {
+        for group in [32, 64, 128, 256] {
+            let src = rows_source(group);
+            assert!(!src.contains("{{"), "{src}");
+            validate(&src, "rows", naga::valid::Capabilities::empty());
+            validate(
+                &crate::engine::immediate_params(&src),
+                "rows with immediates",
+                naga::valid::Capabilities::IMMEDIATES,
+            );
+        }
+        assert_eq!(rows_len((5, 512), 256), (5 * 256, 2 * 2 * 8));
     }
 
     #[test]

@@ -178,6 +178,9 @@ pub(super) struct CoopKey {
 pub(super) struct Coop {
     /// By key and whether the module was compiled without bounds checks.
     kernels: Mutex<HashMap<(CoopKey, bool), Arc<Kernel>>>,
+    /// The passes that prepare the rows of `a` for the kernels that multiply codes, by
+    /// the group size of the weight.
+    rows: Mutex<HashMap<u32, Arc<Kernel>>>,
     /// The reduction passes of split fused products, by epilogue.
     fused_reduce: Mutex<HashMap<EpilogueKind, Arc<Kernel>>>,
     /// One `u32` counter of staging threads that clamped an `a` value (or a
@@ -206,6 +209,9 @@ pub(super) struct Coop {
     immediates: bool,
     /// Whether shaders have 16-bit integers.
     int16: bool,
+    /// Whether the fragments can accumulate in f16, as the kernels that multiply codes
+    /// do.
+    f16_sums: bool,
     /// The autotuner; `None` unless `FERROTENSOR_AUTOTUNE` asks for it on a
     /// device that routes matmuls here and times dispatches.
     tuner: Option<Mutex<Tuner>>,
@@ -327,6 +333,7 @@ impl Coop {
         );
         Self {
             kernels: Mutex::new(HashMap::new()),
+            rows: Mutex::new(HashMap::new()),
             fused_reduce: Mutex::new(HashMap::new()),
             overflows: UnifiedTensor::zeros(ctx, &[1]),
             frag,
@@ -340,6 +347,7 @@ impl Coop {
             max_threads: profile.max_workgroup_threads,
             immediates: ctx.uses_immediates(),
             int16: ctx.device.features().contains(wgpu::Features::SHADER_I16),
+            f16_sums: profile.coop_f16_sums,
             tuner: tuner.map(Mutex::new),
             #[cfg(test)]
             emulated: false,
@@ -460,7 +468,11 @@ impl Coop {
     /// with a `group` of 0. Only a tile that multiplies codes is particular.
     fn takes(&self, tile: CoopTile, (group, k): (u32, u32), sb_t: bool) -> bool {
         tile.codes == 0
-            || (self.frag == Frag::Sixteen && sb_t && group > 0 && codes::runs(tile, group, k))
+            || (self.frag == Frag::Sixteen
+                && self.f16_sums
+                && sb_t
+                && group > 0
+                && codes::runs(tile, group, k))
     }
 
     /// The compiled kernel for `key`, for a product of `rows` output rows.
@@ -869,6 +881,42 @@ impl ComputeEngine {
         Some(tuner.report())
     }
 
+    /// Records the pass that prepares `a` (`[m, k]`) for a kernel that multiplies the
+    /// codes of a weight in groups of `group`: its rows in f16, and the factors and sums of
+    /// each group of them.
+    fn coop_rows(
+        &self,
+        ctx: &WgpuContext,
+        coop: &Coop,
+        a: &UnifiedTensor,
+        (m, k): (u32, u32),
+        group: u32,
+    ) -> (UnifiedTensor, UnifiedTensor) {
+        let kernel = {
+            let mut cache = coop.rows.lock().unwrap_or_else(PoisonError::into_inner);
+            Arc::clone(cache.entry(group).or_insert_with(|| {
+                let mut src = codes::rows_source(group);
+                if coop.immediates {
+                    src = super::immediate_params(&src);
+                }
+                let module = ctx.shader_checks().module(&ctx.device, "coop_rows", src);
+                Arc::new(Kernel::new(ctx, &module, "coop_rows"))
+            }))
+        };
+        let (rows, sums) = codes::rows_len((m as usize, k as usize), group as usize);
+        let rows = UnifiedTensor::empty(ctx, &[rows]);
+        let sums = UnifiedTensor::empty(ctx, &[sums]);
+        let params = uniform(ctx, bytemuck::cast_slice(&[m, k, 0, 0]));
+        let entries: [(u32, &dyn Arg); 4] = [
+            (0, a.buffer()),
+            (1, rows.buffer()),
+            (2, sums.buffer()),
+            (3, &params),
+        ];
+        self.run(ctx, &kernel, &entries, (k / group, m.div_ceil(4), 1));
+        (rows, sums)
+    }
+
     /// Records `config` for the product: one pass that applies `ep`, or with
     /// K split, one pass of partial sums and the reduction that adds them in
     /// slice order and applies `ep`. The dispatches carry the autotuner's
@@ -927,13 +975,19 @@ impl ComputeEngine {
             size_class: if m <= 256 { "m<=256" } else { "m>256" },
         };
         let (gx, gy) = tile.groups(m, n);
+        let prepared = matches!(key.weight, WeightKind::Q4Codes { .. })
+            .then(|| self.coop_rows(ctx, coop, a, (m, k), q4_group));
         let product = |out: &UnifiedTensor, split: u32| {
+            let (rows, count) = match &prepared {
+                Some((rows, sums)) => (rows, sums),
+                None => (a, &coop.overflows),
+            };
             let mut entries: Vec<(u32, &dyn Arg)> = vec![
-                (0, a.buffer()),
+                (0, rows.buffer()),
                 (1, b.buffer()),
                 (2, out.buffer()),
                 (3, &params),
-                (4, coop.overflows.buffer()),
+                (codes::SUMS_BINDING, count.buffer()),
             ];
             let scales = match key.weight {
                 WeightKind::Q4 { words } => words > 1,

@@ -2083,7 +2083,8 @@ fn coop_q4_is_the_product_of_the_f16_rounded_operands_on_every_tile() {
 }
 
 /// The contract of the tiles that multiply the codes of a 4-bit weight: `a`
-/// rounded once to f16 and the weight not at all, summed in f32.
+/// rounded once to f16 and the weight not at all, summed in f16 within a group of
+/// codes and in f32 over the groups.
 #[test]
 #[ignore = "needs a GPU; run with --ignored --test-threads=1"]
 fn coop_q4_codes_give_the_product_of_the_rounded_input_and_the_exact_weight() {
@@ -2106,14 +2107,21 @@ fn coop_q4_codes_give_the_product_of_the_rounded_input_and_the_exact_weight() {
     .enumerate()
     {
         let group = Q4Group::new(size).unwrap();
-        let a = rand_vec(m * k, 1200 + seed as u64);
+        let mut a = rand_vec(m * k, 1200 + seed as u64);
+        if seed == 1 {
+            // Rows of very different sizes, some past the range of f16.
+            for (row, values) in a.chunks_mut(k).enumerate() {
+                let by = 10f32.powi(row as i32 % 12 - 5);
+                values.iter_mut().for_each(|v| *v *= by);
+            }
+        }
         let w: Vec<f32> = rand_vec(k * n, 1210 + seed as u64)
             .iter()
             .map(|v| v * 0.1 + 0.02)
             .collect();
         let words = q4::quantize(&w, k, n, group).unwrap();
         let exact = q4::dequantize(&words, k, n, group);
-        let want = cpu_matmul(&f16_round(&a), &exact, (m, k, n));
+        let want = cpu_matmul(&a, &exact, (m, k, n));
         let a_t = UnifiedTensor::new(&g.ctx, &a, &[m, k]);
         let w_t = UnifiedTensor::from_q4_words(&g.ctx, &words, [k, n], group).unwrap();
         for tile in CoopTile::CODES {
@@ -2129,13 +2137,16 @@ fn coop_q4_codes_give_the_product_of_the_rounded_input_and_the_exact_weight() {
                     continue;
                 }
                 let got = pollster::block_on(out.to_vec(&g.ctx)).unwrap();
-                let err = max_rel_error(&got, &want);
                 let name = tile.name();
-                assert!(
-                    err < 1e-5,
-                    "{name} split {split} {m}x{k}x{n} G={size}: {err:e}"
-                );
-                worst = worst.max(err);
+                // Each row against its own largest value.
+                for (got, want) in got.chunks(n).zip(want.chunks(n)) {
+                    let err = max_rel_error(got, want);
+                    assert!(
+                        err < 1e-3,
+                        "{name} split {split} {m}x{k}x{n} G={size}: {err:e}"
+                    );
+                    worst = worst.max(err);
+                }
                 ran += 1;
             }
         }
