@@ -22,8 +22,8 @@ F16 scale and an F16 fractional zero point per 256 inputs, w = (q + offset) * sc
 powers of two and the zero points multiples of 1/8, so every w and every offset * scale is exact in
 f16 and the reference's weights are the stored ones exactly.
 
-With --checkpoint, OUT_DIR already holds a checkpoint in the released layout (config.json and one
-model.safetensors, in BF16 or INT4) and only expected.safetensors is written, for the comma-separated
+With --checkpoint, OUT_DIR already holds a checkpoint in the released layout (config.json and the
+safetensors files, in BF16 or INT4) and only expected.safetensors is written, for the comma-separated
 IDS. --cut RELEASED_DIR first makes that checkpoint from a downloaded one: its first 4 layers and final
 norm, and 4,096 rows of its embedding and head (row 0 is the start token's, row i that of id i - 1).
 An INT4 weight is decoded twice: by the released formula, which rounds (q + offset) * scale to bf16
@@ -142,18 +142,23 @@ def forward(ids, table, vector, linear):
 
 
 class Checkpoint:
-    """The tensors of one safetensors file, decoded to float64 a block of rows at a time."""
+    """The tensors of a checkpoint directory, decoded to float64 a block of rows at a time."""
 
     def __init__(self, path):
-        self.data = np.memmap(path, np.uint8, "r")
-        n = int(self.data[:8].view("<u8")[0])
-        self.header, self.base = json.loads(bytes(self.data[8:8 + n])), 8 + n
+        index = os.path.join(path, "model.safetensors.index.json")
+        files = set(json.load(open(index))["weight_map"].values()) if os.path.exists(index) else ["model.safetensors"]
+        self.header, self.file = {}, {}
+        for f in sorted(files):
+            data = np.memmap(os.path.join(path, f), np.uint8, "r")
+            n = int(data[:8].view("<u8")[0])
+            for name, t in json.loads(bytes(data[8:8 + n])).items():
+                self.header[name], self.file[name] = t, (data, 8 + n)
 
     def raw(self, name):
-        t = self.header[name]
+        t, (data, base) = self.header[name], self.file[name]
         a, b = t["data_offsets"]
         kind = {"F32": "<f4", "F16": "<f2", "BF16": "<u2", "U8": "u1"}[t["dtype"]]
-        return self.data[self.base + a:self.base + b].view(kind).reshape(t["shape"]), t["dtype"]
+        return data[base + a:base + b].view(kind).reshape(t["shape"]), t["dtype"]
 
     def rows(self, name, pick, released):
         """Rows `pick` of a weight: an INT4 one by the released formula or as Ferrotensor holds it."""
@@ -187,17 +192,14 @@ def cut(released_dir, out_dir, layers=4, rows=4096):
     t = c["text_config"]
     rows = min(rows, t["vocab_size"])
     pick = np.r_[t["bos_token_id"], 0:rows - 1]
-    index = os.path.join(released_dir, "model.safetensors.index.json")
-    files = set(json.load(open(index))["weight_map"].values()) if os.path.exists(index) else ["model.safetensors"]
-    kept = {}
-    for shard in (Checkpoint(os.path.join(released_dir, f)) for f in sorted(files)):
-        for name in shard.header:
-            part = name.removeprefix("model.language_model.").split(".")
-            if part[0] in ("embed_tokens", "lm_head"):
-                a, dtype = shard.raw(name)
-                kept[name] = (a[pick], dtype)
-            elif part[0] == "norm" or part[0] == "layers" and int(part[1]) < layers:
-                kept[name] = shard.raw(name)
+    released, kept = Checkpoint(released_dir), {}
+    for name in released.header:
+        part = name.removeprefix("model.language_model.").split(".")
+        if part[0] in ("embed_tokens", "lm_head"):
+            a, dtype = released.raw(name)
+            kept[name] = (a[pick], dtype)
+        elif part[0] == "norm" or part[0] == "layers" and int(part[1]) < layers:
+            kept[name] = released.raw(name)
     t.update(num_hidden_layers=layers, vocab_size=rows, bos_token_id=0, eos_token_id=1, pad_token_id=2,
              layer_types=t["layer_types"][:layers], layer_rope_theta=t["layer_rope_theta"][:layers])
     os.makedirs(out_dir, exist_ok=True)
@@ -226,7 +228,7 @@ if CHECKPOINT:
     WINDOW, QK_SCALE, OUT_MULT, CAP = (c[k] for k in ("sliding_window", "qk_scale_factor", "output_multiplier", "final_logit_softcapping"))
     EPS, POST_EPS, LAYER_TYPES, LAYER_THETA = (c[k] for k in ("rms_norm_eps", "post_norm_eps", "layer_types", "layer_rope_theta"))
     ids = np.array([int(i) for i in sys.argv[sys.argv.index("--checkpoint") + 1].split(",")])
-    ckpt = Checkpoint(os.path.join(out_dir, "model.safetensors"))
+    ckpt = Checkpoint(out_dir)
     logits, released = ckpt.logits(ids, False), ckpt.logits(ids, True)
     write_st(os.path.join(out_dir, "expected.safetensors"),
              {"input_ids": (f32(ids), "F32"), "logits": (f32(logits), "F32"), "released_logits": (f32(released), "F32")})
