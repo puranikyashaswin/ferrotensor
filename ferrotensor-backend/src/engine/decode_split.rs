@@ -1,7 +1,7 @@
-//! Decode attention split over the key sequence: one query row per head
-//! against a KV cache, cut into chunks of keys that run as separate
-//! workgroups, then combined by a second pass (see
-//! flash_attention_decode_split.wgsl).
+//! Decode attention split over the key sequence: one query row per head, or a
+//! few (a short prompt, a block of drafted tokens), against a KV cache, cut
+//! into chunks of keys that run as separate workgroups, then combined by a
+//! second pass (see flash_attention_decode_split.wgsl).
 
 use super::{
     dummy_storage, immediate_params, uniform, Arg, AttentionOptions, ComputeEngine, Kernel,
@@ -26,6 +26,12 @@ const MAX_GROUP: u32 = 8;
 /// Most head size, a multiple of 4, fixed by the shader's storage.
 const MAX_HEAD_DIM: u32 = 128;
 
+/// Most query rows the router sends to the split kernels: the kernels for many
+/// rows give a workgroup 16 rows and all the keys, so with fewer than two such
+/// tiles a head they leave most of the GPU idle, where the split kernels make
+/// a workgroup of every chunk of keys of every row.
+pub(super) const MAX_ROWS: u32 = 31;
+
 /// Threads of a workgroup, fixed by the shader.
 const THREADS: u32 = 128;
 
@@ -36,19 +42,22 @@ const WORKGROUP_BYTES: u32 = 4096 + 4096 + 4096 + 512 + 64;
 /// The largest dimension of a dispatch grid.
 const MAX_GROUPS: u32 = 65_535;
 
-/// The shapes of one decode attention call: `q` is `[batch, 1, heads, head_dim]`
-/// and `k`, `v` are `[batch, seq_k, kv_heads, head_dim]`.
+/// The shapes of one decode attention call: `q` is
+/// `[batch, rows, heads, head_dim]` and `k`, `v` are
+/// `[batch, seq_k, kv_heads, head_dim]`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) struct DecodeShape {
     pub(super) batch: u32,
+    pub(super) rows: u32,
     pub(super) heads: u32,
     pub(super) kv_heads: u32,
     pub(super) head_dim: u32,
     pub(super) seq_k: u32,
 }
 
-/// How a decode call is cut up: the visible keys, the chunk size and count,
-/// and the equal parts the query heads of a KV head are taken in.
+/// How a decode call is cut up: the keys the first query row sees, the chunk
+/// size, the chunks of the row that sees the most keys, and the equal parts the
+/// query heads of a KV head are taken in.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) struct SplitPlan {
     pub(super) k_begin: u32,
@@ -92,6 +101,11 @@ pub(super) fn visible_keys(seq_k: u32, opts: &AttentionOptions) -> (u32, u32) {
 
 /// The split of `shape` under `opts`, or `None` when the split kernel cannot
 /// run it. `chunk` fixes the chunk size; `None` lets the router pick one.
+///
+/// Row `i` of a causal call is at position `causal_offset + i`, so its keys end
+/// one later than the row's before it and, once the window is full, begin one
+/// later; the kernel works both out from the first row's. Several rows without
+/// causality, or past the end of the cache, are refused.
 pub(super) fn plan(
     shape: DecodeShape,
     opts: &AttentionOptions,
@@ -99,6 +113,7 @@ pub(super) fn plan(
 ) -> Option<SplitPlan> {
     let DecodeShape {
         batch,
+        rows,
         heads,
         kv_heads,
         head_dim,
@@ -109,10 +124,20 @@ pub(super) fn plan(
         return None;
     }
     let (k_begin, k_end) = visible_keys(seq_k, opts);
-    if k_end <= k_begin || batch == 0 {
+    if k_end <= k_begin || batch == 0 || rows == 0 {
         return None;
     }
-    let visible = k_end - k_begin;
+    let last_row = AttentionOptions {
+        causal_offset: opts.causal_offset.checked_add(rows - 1)?,
+        ..*opts
+    };
+    if rows > 1 && (!opts.causal || last_row.causal_offset >= seq_k) {
+        return None;
+    }
+    // The rows see one key more each until the window is full.
+    let (begin, end) = visible_keys(seq_k, &last_row);
+    let visible = end - begin;
+    let queries = batch.checked_mul(rows)?;
     let chunk = match chunk {
         Some(c) if (1..=MAX_CHUNK).contains(&c) => c,
         Some(_) => return None,
@@ -121,7 +146,7 @@ pub(super) fn plan(
             let mut c = MAX_CHUNK;
             while visible > MAX_CHUNK
                 && c > MIN_CHUNK
-                && batch * kv_heads * parts * visible.div_ceil(c) < FILL_GROUPS
+                && queries * kv_heads * parts * visible.div_ceil(c) < FILL_GROUPS
             {
                 c /= 2;
             }
@@ -129,8 +154,8 @@ pub(super) fn plan(
         }
     };
     let chunks = visible.div_ceil(chunk);
-    // Grid dimensions: (chunks, kv_heads * parts, batch) and (heads, batch).
-    if [chunks, batch, heads].iter().any(|&n| n > MAX_GROUPS) {
+    // Grid dimensions: (chunks, kv_heads * parts, queries) and (heads, queries).
+    if [chunks, queries, heads].iter().any(|&n| n > MAX_GROUPS) {
         return None;
     }
     Some(SplitPlan {
@@ -236,10 +261,10 @@ impl ComputeEngine {
         THREADS <= self.small_m_max_threads && WORKGROUP_BYTES <= self.small_m_max_bytes
     }
 
-    /// Runs one-query attention through the split kernels when they can run
-    /// it, and returns whether they did; `false` records nothing.
-    // The caller has checked that there is one query, no mask, no dropout and
-    // no saved statistics. `chunk` is `None` outside tests.
+    /// Runs attention of one or a few query rows through the split kernels when
+    /// they can run it, and returns whether they did; `false` records nothing.
+    // The caller has checked that there is no mask, no dropout and no saved
+    // statistics. `chunk` is `None` outside tests.
     pub(super) fn flash_decode_split(
         &self,
         ctx: &WgpuContext,
@@ -277,11 +302,12 @@ impl ComputeEngine {
                 plan.chunks,
                 scale.to_bits(),
                 plan.parts,
-                0,
-                0,
+                shape.rows,
+                opts.window,
             ]),
         );
-        let groups = (plan.chunks, shape.kv_heads * plan.parts, shape.batch);
+        let queries = shape.batch * shape.rows;
+        let groups = (plan.chunks, shape.kv_heads * plan.parts, queries);
         if plan.chunks == 1 {
             // The kernel writes the output itself; the partial buffers are unused.
             let (opart, ml) = (dummy_storage(ctx), dummy_storage(ctx));
@@ -301,7 +327,7 @@ impl ComputeEngine {
             );
             return true;
         }
-        let rows = shape.batch as usize * shape.heads as usize * plan.chunks as usize;
+        let rows = queries as usize * shape.heads as usize * plan.chunks as usize;
         let opart = UnifiedTensor::empty(ctx, &[rows, shape.head_dim as usize]);
         let ml = UnifiedTensor::empty(ctx, &[rows, 2]);
         self.run(
@@ -324,15 +350,15 @@ impl ComputeEngine {
             (5, opart.buffer()),
             (6, ml.buffer()),
         ];
-        self.run(ctx, &kernels.reduce, &reduce, (shape.heads, shape.batch, 1));
+        self.run(ctx, &kernels.reduce, &reduce, (shape.heads, queries, 1));
         true
     }
 
-    /// Runs one-query attention through the split kernels with `chunk` keys per workgroup.
+    /// Runs attention through the split kernels with `chunk` keys per workgroup.
     ///
     /// # Errors
     ///
-    /// Returns an error for tensors that are not `q` `[batch, 1, heads, head_dim]`,
+    /// Returns an error for tensors that are not `q` `[batch, rows, heads, head_dim]`,
     /// `k` and `v` `[batch, seq_k, kv_heads, head_dim]` and `out` shaped like `q`, for
     /// a nonzero dropout probability, and for a dimension above `u32::MAX`.
     ///
@@ -348,9 +374,9 @@ impl ComputeEngine {
         opts: &AttentionOptions,
         chunk: u32,
     ) -> Result<bool, String> {
-        let [batch, 1, heads, head_dim] = q.shape[..] else {
+        let [batch, rows, heads, head_dim] = q.shape[..] else {
             return Err(format!(
-                "q must be [batch, 1, heads, head_dim], not {:?}",
+                "q must be [batch, rows, heads, head_dim], not {:?}",
                 q.shape
             ));
         };
@@ -379,6 +405,7 @@ impl ComputeEngine {
             |n: usize| u32::try_from(n).map_err(|_| format!("dimension {n} does not fit in a u32"));
         let shape = DecodeShape {
             batch: to_u32(batch)?,
+            rows: to_u32(rows)?,
             heads: to_u32(heads)?,
             kv_heads: to_u32(kv_heads)?,
             head_dim: to_u32(head_dim)?,
@@ -399,6 +426,7 @@ mod tests {
     fn shape(batch: u32, heads: u32, kv_heads: u32, head_dim: u32, seq_k: u32) -> DecodeShape {
         DecodeShape {
             batch,
+            rows: 1,
             heads,
             kv_heads,
             head_dim,
@@ -506,6 +534,31 @@ mod tests {
             got.map(|p| (p.k_begin, p.k_end, p.chunk, p.chunks, p.parts)),
             Some((953, 3001, 32, 64, 2))
         );
+    }
+
+    #[test]
+    fn a_few_rows_are_cut_by_the_row_that_sees_the_most_keys() {
+        let rows = |rows, seq_k| DecodeShape {
+            rows,
+            ..shape(1, 32, 2, 128, seq_k)
+        };
+        let cut = |s: DecodeShape, opts: AttentionOptions, chunk: Option<u32>| {
+            plan(s, &opts, chunk).map(|p| (p.k_begin, p.k_end, p.chunk, p.chunks))
+        };
+        // Rows at 120 to 135 see 121 to 136 keys: two chunks for the last rows.
+        let got = cut(rows(16, 4096), at(120, true, 0), Some(128));
+        assert_eq!(got, Some((0, 121, 128, 2)));
+        // A window of 100 is full from the first row on: 100 keys for each.
+        let got = cut(rows(16, 4096), at(120, true, 100), Some(128));
+        assert_eq!(got, Some((21, 121, 128, 1)));
+        // 16 rows of 4 workgroups a chunk fill the GPU with the largest chunks.
+        let got = cut(rows(16, 4096), at(3000, true, 2048), None);
+        assert_eq!(got, Some((953, 3001, 128, 16)));
+        // Rows past the cache, rows without causality, and no rows.
+        assert!(cut(rows(16, 136), at(120, true, 0), None).is_some());
+        assert!(cut(rows(16, 135), at(120, true, 0), None).is_none());
+        assert!(cut(rows(16, 4096), at(120, false, 0), None).is_none());
+        assert!(cut(rows(0, 4096), at(120, true, 0), None).is_none());
     }
 
     fn validate(src: &str, what: &str, capabilities: naga::valid::Capabilities) {

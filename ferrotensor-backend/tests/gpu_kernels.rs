@@ -5271,13 +5271,105 @@ fn split_decode_attention_entry_point_rejects_bad_inputs() {
         ..opts
     };
     assert!(call(&k, &out, &dropout).is_err());
-    // A query of more than one row is not decoding.
+    // Two rows without causality, and two of which the second is past the cache.
     let q2 = upload(&rand_vec(2 * h * d, 9903), &[1, 2, h, d]);
     let out2 = zeros(&[1, 2, h, d]);
-    assert!(g
-        .engine
-        .flash_attention_decode_split(&g.ctx, [&q2, &k, &k, &out2], &opts, 32)
-        .is_err());
+    let two = |causal: bool, pos: usize| {
+        let opts = AttentionOptions {
+            causal,
+            causal_offset: pos as u32,
+            ..opts
+        };
+        g.engine
+            .flash_attention_decode_split(&g.ctx, [&q2, &k, &k, &out2], &opts, 32)
+    };
+    assert_eq!(two(true, n - 2), Ok(true));
+    assert_eq!(two(true, n - 1), Ok(false));
+    assert_eq!(two(false, 0), Ok(false));
+}
+
+#[test]
+#[ignore = "needs a GPU; run with --ignored --test-threads=1"]
+fn split_decode_attention_reads_a_block_of_rows_like_one_row_at_a_time() {
+    let (_lock, g) = gpu();
+    // Muse Glimmer 1.5's heads and SmolLM2-135M's, blocks of 2 to 31 rows, and
+    // windows that are never full, full from the first row, and that fill inside
+    // the block (at row 12 of positions 88 to 104); 88 + 16 rows also cross a
+    // chunk boundary at 96 keys.
+    let cases = [
+        (1, 16, (32, 2), 128, 88, 0),
+        (1, 16, (32, 2), 128, 88, 100),
+        (1, 16, (32, 2), 128, 88, 20),
+        (1, 2, (32, 2), 128, 2300, 2048),
+        (2, 5, (9, 3), 64, 0, 0),
+        (2, 31, (9, 3), 64, 110, 120),
+    ];
+    for (i, (b, rows, (h, hkv), d, pos, window)) in cases.into_iter().enumerate() {
+        let seed = 13_000 + 10 * i as u64;
+        let sk = pos + rows + 7;
+        let q: Vec<f32> = rand_vec(b * rows * h * d, seed)
+            .iter()
+            .map(|x| 4.0 * x)
+            .collect();
+        let k = rand_vec(b * sk * hkv * d, seed + 1);
+        let v = rand_vec(b * sk * hkv * d, seed + 2);
+        // The reference, one row of the block at a time.
+        let reference = |k: &[f32], v: &[f32]| -> Vec<f32> {
+            let mut want = vec![0.0; b * rows * h * d];
+            for r in 0..rows {
+                let row = |b: usize| ((b * rows + r) * h * d, (b * rows + r + 1) * h * d);
+                let qr: Vec<f32> = (0..b)
+                    .flat_map(|b| q[row(b).0..row(b).1].to_vec())
+                    .collect();
+                let at = pos + r;
+                let got = decode_reference((&qr, k, v), (b, sk, h, hkv, d), |j| {
+                    j <= at && (window == 0 || at - j < window)
+                });
+                for (b, part) in got.chunks(h * d).enumerate() {
+                    want[row(b).0..row(b).1].copy_from_slice(part);
+                }
+            }
+            want
+        };
+        let shape = [b, sk, hkv, d];
+        let tq = upload(&q, &[b, rows, h, d]);
+        let opts = AttentionOptions {
+            causal: true,
+            causal_offset: pos as u32,
+            window: window as u32,
+            ..AttentionOptions::default()
+        };
+        for half in [false, true] {
+            let (tk, tv, want) = if half {
+                (
+                    UnifiedTensor::from_f32_as_f16(&g.ctx, &k, &shape),
+                    UnifiedTensor::from_f32_as_f16(&g.ctx, &v, &shape),
+                    reference(&round_f16(&k), &round_f16(&v)),
+                )
+            } else {
+                (upload(&k, &shape), upload(&v, &shape), reference(&k, &v))
+            };
+            for chunk in [None, Some(32), Some(128)] {
+                let out = zeros(&[b, rows, h, d]);
+                match chunk {
+                    Some(chunk) => assert_eq!(
+                        g.engine.flash_attention_decode_split(
+                            &g.ctx,
+                            [&tq, &tk, &tv, &out],
+                            &opts,
+                            chunk
+                        ),
+                        Ok(true)
+                    ),
+                    None => g
+                        .engine
+                        .flash_attention_v2_with(&g.ctx, &tq, &tk, &tv, &out, &opts, None),
+                }
+                let name = format!("case {i}, f16 cache {half}, chunk {chunk:?}");
+                assert_close(&name, &read(&out), &want, SPLIT_ATOL, SPLIT_RTOL);
+            }
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -5545,8 +5637,8 @@ fn split_decode_attention_refuses_an_f16_cache_it_cannot_read() {
 }
 
 /// One attention call over an f16 cache that the split kernel does not take:
-/// `sq` queries from position `pos` (many queries, a mask, a window or a
-/// shape the kernel refuses).
+/// `sq` queries from position `pos` (more queries than it is sent, a mask, a
+/// missing causality or a shape the kernel refuses).
 #[derive(Clone, Copy, Debug)]
 struct Widened {
     sq: usize,
@@ -5565,8 +5657,8 @@ struct Widened {
 fn attention_over_an_f16_cache_widens_what_the_split_kernel_does_not_take() {
     let (_lock, g) = gpu();
     let base = Widened {
-        sq: 5,
-        cache: 40,
+        sq: 40,
+        cache: 70,
         heads: 9,
         kv_heads: 3,
         head_dim: 64,

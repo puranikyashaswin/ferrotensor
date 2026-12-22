@@ -1,21 +1,22 @@
 // ============================================================================
 // SPLIT-SEQUENCE DECODE ATTENTION (flash-decoding)
 // ============================================================================
-// One query row per head against a KV cache, with the key range cut into
-// chunks so that a long cache fills the GPU. Layout: q/out
-// [batch, num_heads, head_dim], k/v [batch, seq_k, num_kv_heads, head_dim];
+// One query row per head, or a few, against a KV cache, with the key range cut
+// into chunks so that a long cache fills the GPU. Layout: q/out
+// [batch, rows, num_heads, head_dim], k/v [batch, seq_k, num_kv_heads, head_dim];
 // head_dim is a multiple of 4 and at most 128. The query heads of a KV head are
 // taken in `parts` equal parts of at most FDS_MAX_G heads. The host passes the
-// visible key range
-// [k_begin, k_end) (causal offset and window already applied), so no key in
-// a chunk is masked. No mask and no dropout. k and v are f32, or f16 pairs
-// in u32 words (two values per word, the first in the low half, as
-// UnifiedTensor::from_f32_as_f16 stores them) and widened on load; the
-// arithmetic is f32 either way.
+// key range [k_begin, k_end) that row 0 sees (causal offset and window already
+// applied); several rows are causal, and row r sees keys up to k_end + r, the
+// last `window` of them when there is a window. So no key in a chunk is masked,
+// and a row with fewer keys than the last one can have an empty last chunk. No
+// mask and no dropout. k and v are f32, or f16 pairs in u32 words (two values
+// per word, the first in the low half, as UnifiedTensor::from_f32_as_f16 stores
+// them) and widened on load; the arithmetic is f32 either way.
 //
 // flash_attention_decode_split: one workgroup per (chunk, part of a KV head's
-// query heads, batch). It reads each key and value row once for all query heads
-// of its part.
+// query heads, query row). It reads each key and value row once for all query
+// heads of its part.
 // A key row is read by FDS_LANES neighbouring threads, one vec4 each, so
 // the loads of a pass are contiguous; the lanes' partial dot products are
 // added through workgroup memory. The chunk's scores stay in workgroup
@@ -25,7 +26,7 @@
 // the unnormalised partial output goes to fds_opart and the chunk max and
 // sum to fds_ml.
 //
-// flash_attention_decode_reduce: one workgroup per (head, batch) combines
+// flash_attention_decode_reduce: one workgroup per (head, query row) combines
 // the chunks: out = sum_c exp(m_c - M) o_c / sum_c exp(m_c - M) l_c.
 //
 // Workgroup memory: 4096 + 4096 + 4096 + 512 + 64 bytes, under the 16 KB
@@ -57,13 +58,13 @@ struct FdsParams {
     chunks: u32,
     scale: f32,
     parts: u32, // workgroups that share a KV head's query heads
-    _pad1: u32,
-    _pad2: u32,
+    rows: u32, // query rows of one batch
+    window: u32, // keys a row sees at most, 0 for all; read with several rows
 };
 @group(0) @binding(4) var<uniform> fds_params: FdsParams;
-// Unnormalised partial outputs [batch, num_heads, chunks, head_dim].
+// Unnormalised partial outputs [batch * rows, num_heads, chunks, head_dim].
 @group(0) @binding(5) var<storage, read_write> fds_opart: array<f32>;
-// Chunk max and sum [batch, num_heads, chunks, 2].
+// Chunk max and sum [batch * rows, num_heads, chunks, 2].
 @group(0) @binding(6) var<storage, read_write> fds_ml: array<f32>;
 
 // The scaled queries of the part's heads: [FDS_MAX_G][FDS_MAX_D4].
@@ -86,12 +87,16 @@ fn flash_attention_decode_split(
     let d_len = p.head_dim;
     let d4 = d_len / 4u;
     let gsize = p.num_heads / (p.num_kv_heads * p.parts);
-    let batch_idx = wg.z;
+    let batch_idx = wg.z / p.rows;
     let kv_idx = wg.y / p.parts;
     // The part's first query head.
-    let head0 = batch_idx * p.num_heads + wg.y * gsize;
-    let chunk_start = p.k_begin + wg.x * p.chunk;
-    let chunk_len = min(p.chunk, p.k_end - chunk_start);
+    let head0 = wg.z * p.num_heads + wg.y * gsize;
+    // The keys of this query row. `&` and `select` keep the flow uniform.
+    let k_end = p.k_end + wg.z % p.rows;
+    let full = (p.window > 0u) & (k_end > p.window);
+    let k_begin = select(select(0u, k_end - p.window, full), p.k_begin, p.rows == 1u);
+    let chunk_start = k_begin + wg.x * p.chunk;
+    let chunk_len = select(0u, min(p.chunk, k_end - chunk_start), chunk_start < k_end);
 
     // The part's queries, scaled once.
     for (var i = lid; i < gsize * d4; i += FDS_THREADS) {

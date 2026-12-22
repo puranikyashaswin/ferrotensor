@@ -1,6 +1,6 @@
 //! Rotary embeddings and fused (flash) attention.
 
-use super::decode_split::DecodeShape;
+use super::decode_split::{self, DecodeShape};
 use super::flash_coop::{Rope, Shape};
 use super::{dummy_storage, grid, groups64, uniform, Arg, ComputeEngine, Params, Scratch};
 use crate::{DType, UnifiedTensor, WgpuContext};
@@ -417,7 +417,7 @@ impl ComputeEngine {
     /// Attention over a key-value cache kept in f16 (see
     /// [`kv_store_f16`](Self::kv_store_f16)); `q` and `out` are f32.
     // The split decode kernel reads the f16 cache as it is. Every other call
-    // (many queries, a mask, saved statistics, dropout, a device that cannot
+    // (more than a few queries, a mask, saved statistics, dropout, a device that cannot
     // build the kernel) widens the rows it can see to f32 and runs the f32
     // route, so a cache that is f16 never changes what a call computes beyond
     // the rounding already in the cache.
@@ -438,7 +438,7 @@ impl ComputeEngine {
             v.shape
         );
         let dims = AttentionDims::new(q, k);
-        if dims.seq_q == 1
+        if dims.seq_q <= decode_split::MAX_ROWS
             && stats.is_none()
             && mask.is_none()
             && rope.is_none()
@@ -447,6 +447,7 @@ impl ComputeEngine {
                 ctx,
                 DecodeShape {
                     batch: dims.batch,
+                    rows: dims.seq_q,
                     heads: dims.heads,
                     kv_heads: dims.kv_heads,
                     head_dim: dims.head_dim,
@@ -528,10 +529,10 @@ impl ComputeEngine {
                 return;
             }
         }
-        // One query against a cache, with no mask, dropout, stats or rotation,
-        // runs split over the keys when the split kernels can take it; the
-        // kernels below stay for everything else.
-        if dims.seq_q == 1
+        // One query against a cache or a few, with no mask, dropout, stats or
+        // rotation, run split over the keys when the split kernels can take
+        // them; the kernels below stay for everything else.
+        if dims.seq_q <= decode_split::MAX_ROWS
             && stats.is_none()
             && mask.is_none()
             && rope.is_none()
@@ -540,6 +541,7 @@ impl ComputeEngine {
                 ctx,
                 DecodeShape {
                     batch: dims.batch,
+                    rows: dims.seq_q,
                     heads: dims.heads,
                     kv_heads: dims.kv_heads,
                     head_dim: dims.head_dim,
