@@ -1,10 +1,11 @@
 //! The 4-bit matvec for groups of 32 to 256, one simdgroup per few columns:
 //! the product of every 4-bit linear layer when decoding one token or a few
-//! rows. The router sends it groups of 64 on Apple GPUs only.
+//! rows. The router uses it on the GPUs it is measured on: Apple GPUs (groups
+//! of 64) and NVIDIA GPUs under Vulkan (every group size it takes).
 
 use super::{grid, immediate_params, uniform, ComputeEngine, Kernel};
 use crate::kernel_timing::KernelLabel;
-use crate::{DType, UnifiedTensor, WgpuContext};
+use crate::{DType, DeviceProfile, UnifiedTensor, WgpuContext};
 use std::collections::HashMap;
 use std::fmt::Write as _;
 use std::sync::{Arc, Mutex, PoisonError};
@@ -13,8 +14,11 @@ use std::sync::{Arc, Mutex, PoisonError};
 /// registers, `rows * columns per simdgroup` of them per thread.
 pub(super) const MAX_ROWS: u32 = 8;
 
-/// Threads of a simdgroup, fixed by the shader (Apple GPUs).
+/// Threads of a simdgroup, fixed by the shader (Apple and NVIDIA GPUs).
 const LANES: u32 = 32;
+
+/// PCI vendor id of NVIDIA.
+const NVIDIA: u32 = 0x10de;
 
 /// The shape of one compiled variant.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -55,9 +59,38 @@ impl Q4Fast {
     }
 }
 
-/// Whether the fast kernel takes a `[k, n]` weight of `dtype` with groups of `group`.
-pub(super) fn routes(dtype: DType, group: Option<usize>, k: u32) -> bool {
-    dtype == DType::Q4 && group == Some(64) && k.is_multiple_of(64)
+/// A family of GPUs the kernel is measured on, where the router uses it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Measured {
+    /// An Apple GPU under Metal: groups of 64.
+    Apple,
+    /// An NVIDIA GPU under Vulkan, whose subgroups have 32 threads.
+    Nvidia,
+}
+
+impl Measured {
+    fn of(profile: &DeviceProfile) -> Option<Self> {
+        match profile.backend {
+            wgpu::Backend::Metal if profile.name.starts_with("Apple") => Some(Self::Apple),
+            wgpu::Backend::Vulkan
+                if profile.vendor_id == NVIDIA && profile.fixed_subgroup_size == Some(LANES) =>
+            {
+                Some(Self::Nvidia)
+            }
+            _ => None,
+        }
+    }
+
+    /// Whether the router sends a `[k, n]` weight of `dtype` with groups of
+    /// `group` to the kernel on these GPUs.
+    fn routes(self, dtype: DType, group: Option<usize>, k: u32) -> bool {
+        let sizes: &[usize] = match self {
+            Self::Apple => &[64],
+            Self::Nvidia => &[32, 64, 128, 256],
+        };
+        dtype == DType::Q4
+            && group.is_some_and(|g| sizes.contains(&g) && (k as usize).is_multiple_of(g))
+    }
 }
 
 /// Emits the shared bindings, 32-nibble block dot helper, and reduction for
@@ -284,8 +317,8 @@ impl ComputeEngine {
     /// Whether this device runs the subgroup variants of the fast 4-bit matvec.
     #[doc(hidden)]
     pub fn q4_fast_subgroups(&self, ctx: &WgpuContext) -> bool {
-        ctx.device.features().contains(wgpu::Features::SUBGROUP)
-            && ctx.adapter.get_info().backend == wgpu::Backend::Metal
+        let profile = ctx.profile();
+        profile.has_subgroups && (profile.is_metal() || profile.fixed_subgroup_size == Some(LANES))
     }
 
     /// The variant the router picks for `n` columns and groups of `group` on this device.
@@ -293,24 +326,30 @@ impl ComputeEngine {
     // with subgroupAdd reach 77 to 87 GB/s of GPU time on the dense
     // projections and the LM-head chunks; without subgroup operations 8
     // columns hide the slower reduction on wide products.
+    //
+    // Measured on an NVIDIA RTX PRO 4500 Blackwell (22 December 2026), groups
+    // of 256: 4 columns per subgroup, one subgroup per workgroup and
+    // subgroupAdd are within 0.1% of the fastest of 90 variants, at 714 GB/s
+    // on 6656 x 19968 and 763 on 6656 x 202048, where the generic kernel
+    // reads 361 and 379.
     #[doc(hidden)]
     pub fn q4_fast_config(&self, ctx: &WgpuContext, n: u32, group: u32) -> Q4FastConfig {
         let subgroup = self.q4_fast_subgroups(ctx);
+        let nvidia = Measured::of(ctx.profile()) == Some(Measured::Nvidia);
         Q4FastConfig {
             rows: if subgroup || n < 4096 { 4 } else { 8 },
-            simdgroups: 2,
+            simdgroups: if nvidia { 1 } else { 2 },
             blocks: 1,
             subgroup,
             group,
         }
     }
 
-    /// Whether the router sends a one-row product with this 4-bit `b` to the fast kernel.
-    // Metal on an Apple GPU only: the kernel is measured nowhere else.
+    /// Whether the router sends a one-row product with this 4-bit `b` to the
+    /// fast kernel: on the GPUs it is measured on only.
     pub(super) fn q4_fast_routes(&self, ctx: &WgpuContext, b: &UnifiedTensor, k: u32) -> bool {
-        routes(b.dtype, b.q4_group().map(|g| g.size()), k)
-            && ctx.adapter.get_info().backend == wgpu::Backend::Metal
-            && ctx.adapter.get_info().name.starts_with("Apple")
+        Measured::of(ctx.profile())
+            .is_some_and(|gpu| gpu.routes(b.dtype, b.q4_group().map(|g| g.size()), k))
     }
 
     fn q4_fast_kernel(&self, ctx: &WgpuContext, c: Q4FastConfig) -> Arc<Kernel> {
@@ -398,9 +437,10 @@ impl ComputeEngine {
         }))
     }
 
-    /// Records `out[M, N] = a[M, K] @ b[K, N]` for a 4-bit `b` with groups of
-    /// 64 and `M` rows from 2 to `MAX_ROWS`: each row has the sums of the
-    /// one-row kernel in the same order, and `b` is read once for all of them.
+    /// Records `out[M, N] = a[M, K] @ b[K, N]` for a 4-bit `b` that
+    /// [`q4_fast_routes`](Self::q4_fast_routes) takes, `MAX_ROWS` rows at a
+    /// time: each row has the sums of the one-row kernel in the same order,
+    /// and `b` is read once for the rows of a dispatch.
     pub(super) fn matvec_q4_rows(
         &self,
         ctx: &WgpuContext,
@@ -454,6 +494,59 @@ mod tests {
         naga::valid::Validator::new(naga::valid::ValidationFlags::all(), caps)
             .validate(&module)
             .expect("WGSL validate");
+    }
+
+    /// The profile of a GPU with subgroups of `subgroup` threads.
+    fn profile(
+        (name, vendor): (&str, u32),
+        backend: wgpu::Backend,
+        subgroup: (u32, u32),
+    ) -> DeviceProfile {
+        let info = wgpu::AdapterInfo {
+            name: name.to_owned(),
+            vendor,
+            device: 0,
+            device_type: wgpu::DeviceType::DiscreteGpu,
+            device_pci_bus_id: String::new(),
+            driver: String::new(),
+            driver_info: String::new(),
+            backend,
+            subgroup_min_size: subgroup.0,
+            subgroup_max_size: subgroup.1,
+            transient_saves_memory: Some(false),
+            limit_bucket: None,
+        };
+        DeviceProfile::from_parts(
+            &info,
+            wgpu::Features::SUBGROUP,
+            &wgpu::Limits::default(),
+            &[],
+            false,
+        )
+    }
+
+    #[test]
+    fn the_router_uses_the_kernel_on_the_gpus_it_is_measured_on() {
+        let nvidia = ("NVIDIA RTX PRO 4500 Blackwell Server Edition", NVIDIA);
+        let apple = ("Apple M2", 0);
+        let (vulkan, metal) = (wgpu::Backend::Vulkan, wgpu::Backend::Metal);
+        let on = |gpu, backend, subgroup| Measured::of(&profile(gpu, backend, subgroup));
+        assert_eq!(on(nvidia, vulkan, (32, 32)), Some(Measured::Nvidia));
+        assert_eq!(on(apple, metal, (4, 64)), Some(Measured::Apple));
+        // Another backend, subgroups that are not fixed at 32, a software adapter.
+        assert_eq!(on(nvidia, wgpu::Backend::Dx12, (32, 32)), None);
+        assert_eq!(on(nvidia, vulkan, (32, 64)), None);
+        assert_eq!(on(("llvmpipe", 0x10005), vulkan, (8, 8)), None);
+
+        let q4 = DType::Q4;
+        for group in [32, 64, 128, 256] {
+            assert!(Measured::Nvidia.routes(q4, Some(group), 6656));
+            assert_eq!(Measured::Apple.routes(q4, Some(group), 6656), group == 64);
+        }
+        // A group that a thread's 32 codes do not fit, or that does not divide K.
+        assert!(!Measured::Nvidia.routes(q4, Some(16), 6656));
+        assert!(!Measured::Nvidia.routes(q4, Some(256), 6656 + 64));
+        assert!(!Measured::Nvidia.routes(DType::FP16, None, 6656));
     }
 
     #[test]
