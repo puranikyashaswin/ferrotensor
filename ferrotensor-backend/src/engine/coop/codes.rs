@@ -44,7 +44,7 @@
 //! rounding of `a`. WGSL has no such matrices, so `spirv.rs` changes the types in the
 //! module that naga writes.
 
-use super::loader::{LoaderKind, Q4_SCALES_BINDING};
+use super::loader::{LoaderKind, WeightKind, Q4_SCALES_BINDING};
 use super::{CoopKey, CoopTile, EpilogueKind, COLUMN_TILE_MAP, GROUPED_TILE_MAP};
 use std::fmt::Write as _;
 
@@ -76,6 +76,8 @@ struct Sizes {
     tile: CoopTile,
     /// The numbers of `a`, and so of the matrices.
     rows: Rows,
+    /// Whether the codes of the weight stand in blocks.
+    in_blocks: bool,
     /// 16x16 fragments of a subgroup's block, along M and along N.
     fragments: (u32, u32),
     /// Vec4s from one staged row to the next: 16 bytes more than a row holds, against
@@ -95,6 +97,7 @@ impl Sizes {
         Self {
             tile,
             rows,
+            in_blocks: false,
             fragments: (tile.wm / 16, tile.wn / 16),
             pitch: match rows {
                 Rows::Half => tile.bk / 4 + 2,
@@ -267,6 +270,12 @@ pub(super) fn runs(tile: CoopTile, group: u32, k: u32) -> bool {
 /// The loads of the codes of the step at `k0` into the registers of `set`.
 fn load_codes(sizes: Sizes, set: u32, k0: &str) -> String {
     let (nt, per_row) = (sizes.tile.threads(), sizes.tile.bk / LOAD);
+    // Column after column, or in blocks of 64 columns by 64 codes (`q4::to_blocks`).
+    let place = if sizes.in_blocks {
+        "gn / 64u * k * 64u + gk / 64u * 4096u + gn % 64u * 64u + gk % 64u"
+    } else {
+        "gn * k + gk"
+    };
     let mut s = String::new();
     for i in 0..sizes.loads {
         let _ = write!(
@@ -275,7 +284,7 @@ fn load_codes(sizes: Sizes, set: u32, k0: &str) -> String {
         let idx = li + {off}u;
         let gn = n0 + idx / {per_row}u;
         let gk = {k0} + (idx % {per_row}u) * {LOAD}u;
-        if (gn < n && gk < k) {{ q{set}_{i} = b[(gn * k + gk) / {LOAD}u]; }}
+        if (gn < n && gk < k) {{ q{set}_{i} = b[({place}) / {LOAD}u]; }}
       }}
 ",
             off = i * nt
@@ -690,7 +699,10 @@ pub(super) fn source(key: CoopKey, (lg, rows): (u32, Rows), int16: bool) -> Stri
     debug_assert_eq!(key.loader, LoaderKind::Plain);
     debug_assert_eq!(key.epilogue, EpilogueKind::AlphaBeta);
     let t = key.tile;
-    let sizes = Sizes::of(t, rows);
+    let sizes = Sizes {
+        in_blocks: matches!(key.weight, WeightKind::Q4Codes { blocks: true, .. }),
+        ..Sizes::of(t, rows)
+    };
     let steps = (1 << lg) / t.bk;
     let raster = super::raster_group();
     let (group_const, tile_map) = if key.grouped && raster > 1 {
@@ -793,13 +805,13 @@ fn halves(w: vec2<u32>) -> vec4<f16> {{
 #[cfg(test)]
 #[allow(clippy::panic)]
 mod tests {
-    use super::super::{coop_key, immediate_source, WeightKind};
+    use super::super::{coop_key, immediate_source};
     use super::*;
 
     const ROWS: [Rows; 2] = [Rows::Half, Rows::Eight];
 
     fn key(tile: CoopTile, group: u32, n: u32) -> CoopKey {
-        let q4 = (WeightKind::Q4 { words: 1 }, group, Rows::Half);
+        let q4 = (WeightKind::Q4 { words: 1 }, group, Rows::Half, n == 512);
         coop_key(tile, q4, (true, LoaderKind::Plain), (6656, n))
     }
 
@@ -854,8 +866,13 @@ mod tests {
             // Few and many columns, for both walks of the grid.
             for n in [512, 202_048] {
                 let key = key(tile, 256, n);
-                let rows = Rows::Half;
-                assert_eq!(key.weight, WeightKind::Q4Codes { lg: 8, rows });
+                let (rows, blocks) = (Rows::Half, n == 512);
+                let kind = WeightKind::Q4Codes {
+                    lg: 8,
+                    rows,
+                    blocks,
+                };
+                assert_eq!(key.weight, kind);
                 let src = source(key, (8, rows), true);
                 validate(&src, &tile.name(), int16);
                 validate(

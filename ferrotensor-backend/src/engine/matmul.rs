@@ -643,6 +643,18 @@ impl ComputeEngine {
             rounded = self.round_to_8_bits(ctx, a, (m, k), group.size() as u32);
             a = &rounded;
         }
+        if b.q4_in_blocks() {
+            assert!(
+                matches!(layout, Layout::Plain),
+                "a weight in blocks is read as `a @ b` only"
+            );
+            if !self.coop_routes(b.dtype, (m, k, n))
+                || !self.matmul_coop(ctx, (false, LoaderKind::Plain), (m, k, n), [a, b, out], ep)
+            {
+                self.matvec_q4_blocks(ctx, (m, k, n), [a, b, out], ep);
+            }
+            return None;
+        }
         let coop_layout = match layout {
             Layout::Plain => Some(false),
             Layout::TransposedB => Some(true),

@@ -248,12 +248,12 @@ pub(crate) fn coop_check_failed(ctx: &WgpuContext) -> bool {
 }
 
 /// The kernel `tile` runs a product with `b` stored as `weight` (a 4-bit one in
-/// groups of `q4_group` codes, against rows rounded to `rows` where `tile` multiplies
-/// them) and staged with `sb` orientation `sb_t`, `a` read
+/// groups of `q4_group` codes, in blocks or not, against rows rounded to `rows` where
+/// `tile` multiplies them) and staged with `sb` orientation `sb_t`, `a` read
 /// by `loader` (`Plain` or `TransposedA`), and K and N of `(k, n)`.
 fn coop_key(
     tile: CoopTile,
-    (weight, q4_group, rows): (WeightKind, u32, Rows),
+    (weight, q4_group, rows, blocks): (WeightKind, u32, Rows, bool),
     (sb_t, loader): (bool, LoaderKind),
     (k, n): (u32, u32),
 ) -> CoopKey {
@@ -262,6 +262,7 @@ fn coop_key(
         WeightKind::Q4 { .. } if tile.codes > 0 => WeightKind::Q4Codes {
             lg: q4_group.trailing_zeros() as u8,
             rows,
+            blocks,
         },
         WeightKind::Q4 { .. } => WeightKind::Q4 {
             words: loader::q4_load_words(tile, b_row, q4_group),
@@ -525,7 +526,7 @@ impl Coop {
         let mut cache = self.kernels.lock().unwrap_or_else(PoisonError::into_inner);
         Arc::clone(cache.entry((key, unchecked)).or_insert_with(|| {
             let mut src = match key.weight {
-                WeightKind::Q4Codes { lg, rows } => {
+                WeightKind::Q4Codes { lg, rows, .. } => {
                     codes::source(key, (u32::from(lg), rows), self.int16)
                 }
                 _ => source_with(key, self.frag),
@@ -668,6 +669,13 @@ impl ComputeEngine {
         self.coop.as_ref().map(|coop| &coop.overflows)
     }
 
+    /// Whether some kernel multiplies the codes of 4-bit weights on cooperative matrices.
+    pub(super) fn coop_multiplies_codes(&self) -> bool {
+        self.coop
+            .as_ref()
+            .is_some_and(|c| c.frag == Frag::Sixteen && c.f16_sums)
+    }
+
     /// Whether the cooperative matrices are those of 16x16 that a kernel of
     /// [`coop_text`](Self::coop_text) needs.
     pub(super) fn coop_sixteen(&self) -> bool {
@@ -762,7 +770,9 @@ impl ComputeEngine {
             if bytes {
                 coop.takes_bytes(t, (group, dims.1), sb_t)
             } else {
-                coop.fits(t, sb_t) && coop.takes(t, (group, dims.1), sb_t)
+                coop.fits(t, sb_t)
+                    && coop.takes(t, (group, dims.1), sb_t)
+                    && (t.codes > 0 || !b.q4_in_blocks())
             }
         };
         let config = match config {
@@ -839,7 +849,11 @@ impl ComputeEngine {
         };
         let sb_t = sb_transposed(weight, transposed_b);
         let group = tensors[1].q4_group().map_or(0, |g| g.size() as u32);
-        let fits = |t: CoopTile| coop.fits(t, sb_t) && coop.takes(t, (group, dims.1), sb_t);
+        // Only the tiles that multiply codes read them from blocks.
+        let blocks = tensors[1].q4_in_blocks();
+        let fits = |t: CoopTile| {
+            coop.fits(t, sb_t) && coop.takes(t, (group, dims.1), sb_t) && (t.codes > 0 || !blocks)
+        };
         let planned = if loader == LoaderKind::TransposedA {
             coop.planned_dw(dims, fits)
         } else {
@@ -1031,7 +1045,8 @@ impl ComputeEngine {
         let sb_t = sb_transposed(weight, transposed_b);
         let tile = config.tile;
         let q4_group = b.q4_group().map_or(0, |g| g.size() as u32);
-        let key = coop_key(tile, (weight, q4_group, rows), (sb_t, loader), (k, n));
+        let weight_of = (weight, q4_group, rows, b.q4_in_blocks());
+        let key = coop_key(tile, weight_of, (sb_t, loader), (k, n));
         let step = match key.weight {
             WeightKind::Q4Codes { .. } => codes::slice_step(tile, q4_group),
             _ => tile.bk,

@@ -384,13 +384,13 @@ impl PagedModel for DraftedMuse {
         ids: &[u32],
         step: Step<'_>,
         outputs: &[u32],
-    ) -> Tensor {
+    ) -> Result<Tensor, String> {
         let reads = &self.draft.config.target_layer_ids;
         let (normed, states) = self.muse.step_states(engine, ids, step, reads);
         let first = self.muse.layers.len();
         self.draft
             .keep_context(engine, &states, |l| step.layer(first + l));
-        self.muse.step_logits(engine, normed, (ids.len(), outputs))
+        Ok(self.muse.step_logits(engine, normed, (ids.len(), outputs)))
     }
 
     fn logit_cap(&self) -> Option<f32> {

@@ -2,7 +2,7 @@
 //! key-value cache in pages, for a growing number of sequences.
 //!
 //! ```text
-//! cargo run --release -p ferrotensor-graph --example many_sequences -- DIR [--n 1,8,16,32] [--context 2000] [--steps 20] [--prompt 256] [--profile]
+//! cargo run --release -p ferrotensor-graph --example many_sequences -- DIR [--n 1,8,16,32] [--context 2000] [--steps 20] [--prompt 256,1024] [--profile] [--int8] [--gpu 0,1]
 //! ```
 //!
 //! `DIR` holds a Muse Glimmer 1.5 checkpoint, or one of the Llama, Mistral, Qwen2,
@@ -10,14 +10,19 @@
 //! its own, whose contents are not computed: the time of a step does not depend on
 //! them. A step runs one token of each and picks the best logits of every row on the
 //! GPU, as a server does. With `--prompt` it also times steps in which another sequence
-//! reads that many tokens of its prompt beside the others. With `--profile` it prints
-//! the GPU time of each kernel of a step; the timestamps cost some speed.
+//! reads that many tokens of its prompt beside the others; 0 leaves them out. With `--profile` it prints
+//! the GPU time of each kernel of a step; the timestamps cost some speed. `--int8` rounds
+//! the activations of Muse to 8 bits. `--gpu` names the GPU by its number in `ferrotensor
+//! info`, or several that Muse's layers are divided over.
 
 use ferrotensor_backend::{
     wgpu, ComputeEngine, KernelTiming, TopAsk, TopRow, UnifiedTensor, WgpuContext,
 };
 use ferrotensor_graph::model_builder::Lfm2ModelBuilder;
-use ferrotensor_graph::paged::{CacheLimits, Conversations, PagedModel, Part, Sequence, Wanted};
+use ferrotensor_graph::muse_stages::MuseStages;
+use ferrotensor_graph::paged::{
+    CacheLimits, Conversations, PagedModel, Part, Place, Sequence, Wanted,
+};
 use ferrotensor_loader::muse_config::load_muse_config;
 use ferrotensor_loader::{ModelLoader, WeightsContext};
 use std::path::Path;
@@ -31,8 +36,17 @@ struct Options {
     sequences: Vec<usize>,
     context: usize,
     steps: usize,
-    prompt: usize,
+    prompt: Vec<usize>,
     profile: bool,
+    int8: bool,
+    gpu: Vec<usize>,
+}
+
+impl Options {
+    /// The most positions a sequence comes to.
+    fn positions(&self) -> usize {
+        self.context + 4 * self.steps + 8 * self.prompt.iter().sum::<usize>() + 64
+    }
 }
 
 fn options() -> Result<Options> {
@@ -42,8 +56,10 @@ fn options() -> Result<Options> {
         sequences: vec![1, 8, 16, 32],
         context: 2000,
         steps: 20,
-        prompt: 256,
+        prompt: vec![256],
         profile: false,
+        int8: false,
+        gpu: Vec::new(),
     };
     while let Some(flag) = args.next() {
         let mut value = || args.next().ok_or(format!("{flag} needs a value"));
@@ -55,25 +71,40 @@ fn options() -> Result<Options> {
             }
             "--context" => out.context = value()?.parse()?,
             "--steps" => out.steps = value()?.parse()?,
-            "--prompt" => out.prompt = value()?.parse()?,
+            "--prompt" => {
+                let list = value()?;
+                let rows = list.split(',').map(str::parse);
+                out.prompt = rows.collect::<std::result::Result<_, _>>()?;
+            }
             "--profile" => out.profile = true,
+            "--int8" => out.int8 = true,
+            "--gpu" => {
+                let list = value()?;
+                let numbers = list.split(',').map(str::parse);
+                out.gpu = numbers.collect::<std::result::Result<_, _>>()?;
+            }
             other => return Err(format!("unknown flag {other}").into()),
         }
     }
     Ok(out)
 }
 
-fn load(
-    dir: &Path,
-    ctx: &Arc<WgpuContext>,
-    engine: &Arc<ComputeEngine>,
-) -> Result<Box<dyn PagedModel>> {
+fn load(dir: &Path, places: &[Place], int8: bool) -> Result<Box<dyn PagedModel>> {
     let mut weights = WeightsContext::new();
     weights.load_model_dir(dir)?;
     let config = dir.join("config.json");
-    if let Ok((config, muse)) = load_muse_config(&config) {
+    let muse = load_muse_config(&config);
+    let [Place { ctx, engine }] = places else {
+        let (config, muse) = muse.map_err(|e| format!("one GPU runs this model: {e}"))?;
+        let model = MuseStages::build(places, (&weights, &config), &muse, int8)?;
+        println!("layers: {:?}", model.layers());
+        return Ok(Box::new(model));
+    };
+    if let Ok((config, muse)) = muse {
         let builder = Lfm2ModelBuilder::new(ctx.clone(), engine.clone(), &weights, config);
-        return Ok(Box::new(builder.build_muse(&muse)?));
+        return Ok(Box::new(
+            builder.with_int8_activations(int8).build_muse(&muse)?,
+        ));
     }
     let config = ModelLoader::load_config(&config)?;
     let builder = Lfm2ModelBuilder::new(ctx.clone(), engine.clone(), &weights, config);
@@ -134,7 +165,7 @@ impl Bench<'_> {
     }
 
     fn run(&mut self, n: usize, o: &Options) -> Result<()> {
-        let total = o.context + 4 * o.steps + 8 * o.prompt.max(1) + 64;
+        let total = o.positions();
         let mut sequences = Vec::new();
         for i in 0..=n {
             // The last one reads its prompt; ids of their own keep the pages apart.
@@ -163,8 +194,8 @@ impl Bench<'_> {
             each * 1e3,
             n as f64 / each
         );
-        if o.prompt > 0 {
-            let prompt = vec![7; o.prompt];
+        for &rows in o.prompt.iter().filter(|&&rows| rows > 0) {
+            let prompt = vec![7; rows];
             for _ in 0..2 {
                 self.step(&mut sequences, &mut next, &prompt)?;
             }
@@ -173,11 +204,7 @@ impl Bench<'_> {
                 self.step(&mut sequences, &mut next, &prompt)?;
             }
             let beside = start.elapsed().as_secs_f64() / 3.0;
-            print!(
-                "; {:6.1} ms beside {} tokens of a prompt",
-                beside * 1e3,
-                o.prompt
-            );
+            print!("; {:6.1} ms beside {rows} tokens of a prompt", beside * 1e3);
         }
         println!();
         if o.profile {
@@ -212,24 +239,36 @@ fn main() -> Result<()> {
     } else {
         KernelTiming::Off
     };
-    let power = wgpu::PowerPreference::HighPerformance;
-    let ctx = Arc::new(pollster::block_on(WgpuContext::try_new_with_timing(
-        power, false, timing,
-    ))?);
-    let engine = Arc::new(ComputeEngine::new(&ctx));
-    let model = load(Path::new(&o.dir), &ctx, &engine)?;
-    println!("adapter: {}", ctx.adapter_info());
-    let chunk = o.prompt.max(512);
+    let mut contexts = Vec::new();
+    if o.gpu.is_empty() {
+        let power = wgpu::PowerPreference::HighPerformance;
+        let ctx = WgpuContext::try_new_with_timing(power, false, timing);
+        contexts.push(pollster::block_on(ctx)?);
+    }
+    for &number in &o.gpu {
+        contexts.push(pollster::block_on(WgpuContext::try_new_at(number, timing))?);
+    }
+    let place = |ctx: WgpuContext| {
+        println!("adapter: {}", ctx.adapter_info());
+        let ctx = Arc::new(ctx);
+        let engine = Arc::new(ComputeEngine::new(&ctx));
+        Place { ctx, engine }
+    };
+    let places: Vec<Place> = contexts.into_iter().map(place).collect();
+    let model = load(Path::new(&o.dir), &places, o.int8)?;
+    // The logits come from the last.
+    let Place { ctx, engine } = places.last().ok_or("no GPU")?;
+    let chunk = o.prompt.iter().copied().max().unwrap_or(0).max(512);
     let limits = CacheLimits {
         bytes: 64 << 30,
-        context: o.context + 4 * o.steps + 8 * o.prompt.max(1) + 64,
+        context: o.positions(),
         chunk,
         dtype: ctx.profile().recommended_kv_dtype(),
     };
-    let cache = Conversations::new(model.as_ref(), &engine, limits)?;
+    let cache = Conversations::new(model.as_ref(), engine, limits)?;
     let mut bench = Bench {
-        ctx: &ctx,
-        engine: &engine,
+        ctx,
+        engine,
         model: model.as_ref(),
         cache,
     };

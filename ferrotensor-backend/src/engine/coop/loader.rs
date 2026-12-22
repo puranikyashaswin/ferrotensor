@@ -24,6 +24,8 @@ pub(in crate::engine) enum WeightKind {
         lg: u8,
         /// What the rows of `a` are rounded to.
         rows: Rows,
+        /// Whether the codes stand in blocks ([`crate::q4::to_blocks`]).
+        blocks: bool,
     },
     /// 8-bit symmetric weights ([`crate::q8`]): 4 signed `i8` codes per `u32`
     /// in blocks of 32 followed by packed f16 scales. Logical `[K, N]` is

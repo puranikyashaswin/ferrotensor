@@ -280,6 +280,55 @@ pub fn pack_fractional_bytes(
     )
 }
 
+/// Columns of a block of [`to_blocks`], and codes of each in it.
+pub const BLOCK: usize = 64;
+
+/// Whether a `[k, n]` weight in groups of `group` can stand in blocks: whole blocks both
+/// ways, and no group smaller than one.
+pub fn fits_blocks(k: usize, n: usize, group: Q4Group) -> bool {
+    group.size() >= BLOCK && k.is_multiple_of(group.size()) && n.is_multiple_of(BLOCK) && n > 0
+}
+
+/// The packed `words` of a `[k, n]` weight with its codes in blocks of 64 columns by 64
+/// codes along K: block after block along K for the first 64 columns, then for the next.
+/// Within a block a column's codes follow each other. The scales keep their places.
+///
+/// A kernel that reads 64 columns at a time then reads 2 KB in one place, not 32 bytes in
+/// 64 places that are a whole column apart.
+///
+/// # Panics
+///
+/// When [`fits_blocks`] says no, or `words` are not those of such a weight.
+pub fn to_blocks(words: &[u32], k: usize, n: usize, group: Q4Group) -> Vec<u32> {
+    assert!(fits_blocks(k, n, group), "a {k} x {n} weight in blocks");
+    assert_eq!(words.len(), packed_words(k, n, group), "packed words");
+    // Codes in a word, and words of a column in a block.
+    let (column, piece) = (k / 8, BLOCK / 8);
+    let (codes, scales) = words.split_at(column * n);
+    let mut out = vec![0u32; words.len()];
+    let (to, to_scales) = out.split_at_mut(codes.len());
+    to_scales.copy_from_slice(scales);
+    let strip = column * BLOCK;
+    let threads = std::thread::available_parallelism().map_or(1, |t| t.get().min(8));
+    // Whole strips of 64 columns for every thread.
+    let share = (n / BLOCK).div_ceil(threads) * strip;
+    std::thread::scope(|scope| {
+        for (from, to) in codes.chunks(share).zip(to.chunks_mut(share)) {
+            scope.spawn(move || {
+                for (from, to) in from.chunks(strip).zip(to.chunks_mut(strip)) {
+                    for (c, from) in from.chunks(column).enumerate() {
+                        for (b, from) in from.chunks(piece).enumerate() {
+                            let at = (b * BLOCK + c) * piece;
+                            to[at..at + piece].copy_from_slice(from);
+                        }
+                    }
+                }
+            });
+        }
+    });
+    out
+}
+
 /// Number of `u32` words [`quantize`] returns for a `[k, n]` weight (at least 1).
 pub fn packed_words(k: usize, n: usize, group: Q4Group) -> usize {
     (nib_words(k, n, group) + groups(k, n, group)).max(1)
@@ -828,6 +877,30 @@ mod tests {
             }
         }
         e
+    }
+
+    #[test]
+    fn blocks_hold_every_code_of_a_weight_in_its_place() {
+        let group = Q4Group::new(256).unwrap();
+        for (k, n) in [(256, 64), (768, 192), (512, 1024)] {
+            assert!(fits_blocks(k, n, group));
+            let words: Vec<u32> = (0..packed_words(k, n, group) as u32)
+                .map(|i| i.wrapping_mul(0x9E37_79B9) ^ (i >> 3))
+                .collect();
+            let blocks = to_blocks(&words, k, n, group);
+            assert_eq!(blocks.len(), words.len());
+            let code = |words: &[u32], at: usize| (words[at / 8] >> (4 * (at % 8))) & 15;
+            for c in 0..n {
+                for i in 0..k {
+                    let at = c / 64 * k * 64 + i / 64 * 4096 + c % 64 * 64 + i % 64;
+                    assert_eq!(code(&blocks, at), code(&words, c * k + i), "{i}, {c}");
+                }
+            }
+            assert_eq!(blocks[k * n / 8..], words[k * n / 8..]);
+        }
+        // Columns off a block, and groups smaller than one.
+        assert!(!fits_blocks(256, 100, group));
+        assert!(!fits_blocks(256, 64, Q4Group::new(32).unwrap()));
     }
 
     #[test]

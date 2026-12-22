@@ -1192,6 +1192,17 @@ pub(crate) struct Run {
     pub(crate) entry_bytes: u64,
 }
 
+/// These models open the GPU that `ferrotensor info` marks and no other.
+///
+/// # Errors
+/// When `--gpu` names one.
+pub(crate) fn refuse_gpu_number(args: &crate::ModelArgs) -> Result<()> {
+    if args.gpu.is_empty() {
+        return Ok(());
+    }
+    Err(unmet("--gpu is not supported for qwen4_moe models yet"))
+}
+
 /// Sizes the expert pool, opens the device and the trace, and builds the
 /// model for a sequence of up to `positions` tokens; `generate` and `chat`
 /// both start here.

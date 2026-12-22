@@ -546,8 +546,31 @@ impl MuseModel {
         past: impl Fn(usize) -> Past<'a>,
         keep: &[usize],
     ) -> (Tensor, Vec<Tensor>) {
+        let x = self.embedded(ctx, engine, ids);
+        let ([_, normed], kept) = self.run_on(engine, x, past, keep);
+        (normed, kept)
+    }
+
+    /// The embeddings of `ids` as the first layer takes them.
+    pub(crate) fn embedded(
+        &self,
+        ctx: &WgpuContext,
+        engine: &ComputeEngine,
+        ids: &[u32],
+    ) -> Tensor {
         let x = self.embed_tokens.forward(ctx, engine, ids);
-        let mut x = self.embed_norm.forward(engine, &x);
+        self.embed_norm.forward(engine, &x)
+    }
+
+    /// The layers on `x`, layer `i` with the cache `past(i)`: the output of the last as it
+    /// is and through the final norm, and the outputs of the layers `keep`.
+    fn run_on<'a>(
+        &self,
+        engine: &ComputeEngine,
+        mut x: Tensor,
+        past: impl Fn(usize) -> Past<'a>,
+        keep: &[usize],
+    ) -> ([Tensor; 2], Vec<Tensor>) {
         // The norm that follows layer `i`: the next layer's first, or the final one.
         let after = |i: usize| self.layers.get(i).map_or(&self.norm, |l| &l.input_norm);
         let mut normed = after(0).forward(engine, &x);
@@ -559,10 +582,10 @@ impl MuseModel {
             }
             // The GPU starts on the first layer while the host records the rest.
             if i == 0 {
-                ctx.flush();
+                x.ctx.flush();
             }
         }
-        (normed, kept)
+        ([x, normed], kept)
     }
 
     /// The projection of normed hidden states to the vocabulary, and its factor.
@@ -617,6 +640,19 @@ impl MuseModel {
         self.run_layers_with(self.device(), engine, ids, past, keep)
     }
 
+    /// The layers on the rows `x` of a step, for a part of the model whose first layer is
+    /// layer `first` of the whole: their output, as it is and through the final norm.
+    pub(crate) fn step_on(
+        &self,
+        engine: &ComputeEngine,
+        x: Tensor,
+        step: Step<'_>,
+        first: usize,
+    ) -> [Tensor; 2] {
+        let past = |i: usize| Past::Pages(step.layer(first + i));
+        self.run_on(engine, x, past, &[]).0
+    }
+
     /// The logits of the rows `outputs` of the `rows` rows `normed`, outputs of the
     /// final norm: a prompt is spared the vocabulary-sized product of its other rows.
     pub(crate) fn step_logits(
@@ -661,9 +697,9 @@ impl PagedModel for MuseModel {
         ids: &[u32],
         step: Step<'_>,
         outputs: &[u32],
-    ) -> Tensor {
+    ) -> Result<Tensor, String> {
         let normed = self.step_states(engine, ids, step, &[]).0;
-        self.step_logits(engine, normed, (ids.len(), outputs))
+        Ok(self.step_logits(engine, normed, (ids.len(), outputs)))
     }
 
     fn logit_cap(&self) -> Option<f32> {

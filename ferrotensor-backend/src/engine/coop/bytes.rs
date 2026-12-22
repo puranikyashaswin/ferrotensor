@@ -341,7 +341,7 @@ mod tests {
     #[test]
     fn every_code_tile_makes_a_module_with_matrices_of_bytes() {
         for tile in CoopTile::CODES {
-            let q4 = (WeightKind::Q4 { words: 1 }, 256, Rows::Eight);
+            let q4 = (WeightKind::Q4 { words: 1 }, 256, Rows::Eight, true);
             let key = coop_key(tile, q4, (true, LoaderKind::Plain), (6656, 8704));
             for immediates in [false, true] {
                 let mut src = codes::source(key, (8, Rows::Eight), true);

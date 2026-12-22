@@ -1687,21 +1687,20 @@ impl PagedModel for Lfm2Model {
         ids: &[u32],
         step: Step<'_>,
         outputs: &[u32],
-    ) -> Tensor {
+    ) -> Result<Tensor, String> {
         let ctx = self.embed_tokens.ctx.clone();
         let mut x = self.embed_at(engine, &ctx, &[ids], &[step.positions]);
         for (i, layer) in self.layers.iter().enumerate() {
             x = layer.forward_paged(engine, &x, step.layer(i));
         }
-        if outputs.is_empty() {
-            return x;
-        }
-        if outputs.len() == ids.len() {
-            return self
-                .lm_head
-                .forward(engine, &self.norm_f.forward(engine, &x));
-        }
-        self.head_on_rows(engine, x, outputs)
+        Ok(if outputs.is_empty() {
+            x
+        } else if outputs.len() == ids.len() {
+            let normed = self.norm_f.forward(engine, &x);
+            self.lm_head.forward(engine, &normed)
+        } else {
+            self.head_on_rows(engine, x, outputs)
+        })
     }
 }
 

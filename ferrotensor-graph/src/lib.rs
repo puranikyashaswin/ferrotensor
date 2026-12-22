@@ -22,6 +22,7 @@ pub mod lfm;
 pub mod model_builder;
 pub mod muse;
 pub mod muse_draft;
+pub mod muse_stages;
 pub mod paged;
 /// Qwen4 layers: Gated DeltaNet, hyper-connections and the n-gram embedding.
 pub mod qwen4;
@@ -736,6 +737,7 @@ impl Attention {
             kv_heads: self.num_kv_heads,
             head_dim: self.head_dim,
             window: self.window,
+            device: 0,
         }
     }
 

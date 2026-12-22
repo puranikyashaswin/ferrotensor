@@ -45,7 +45,8 @@
 //! of the fast matvec for up to 32 rows (`"rows"`: at most `rows` rows in a
 //! dispatch), and the cooperative kernel with every tile of about that height
 //! and every K split that gives a new number of workgroups (`"coop"`). With `--int8`
-//! the weights take their inputs in 8 bits. It goes
+//! the weights take their inputs in 8 bits, with `--in-blocks` their codes stand in blocks
+//! of 64 columns by 64 (only kernels that read those run then). It goes
 //! over copies as `--q4` does. `gbs` is the weight bytes over `us`, the wall
 //! time per product without kernel timestamps, and `max_rel_diff` the largest
 //! difference from the one-row kernel over the largest value, on the first and
@@ -89,6 +90,7 @@ struct Options {
     q4: bool,
     q4_blocks: bool,
     int8: bool,
+    in_blocks: bool,
     tiles: bool,
     model: Option<String>,
     rows: Vec<usize>,
@@ -105,6 +107,7 @@ fn options() -> Options {
         q4: false,
         q4_blocks: false,
         int8: false,
+        in_blocks: false,
         tiles: false,
         model: None,
         rows: vec![32, 48, 64, 80, 96, 128, 1024],
@@ -127,6 +130,7 @@ fn options() -> Options {
                 o.rows = vec![2, 4, 8, 16, 32, 2471];
             }
             "--int8" => o.int8 = true,
+            "--in-blocks" => o.in_blocks = true,
             "--tiles" => o.tiles = true,
             "--model" => o.model = Some(args.next().expect("--model takes a size")),
             "--rows" => {
@@ -616,9 +620,12 @@ enum BlockKernel {
 /// the block (or 32 rows) and, for a prompt, at least 64; its K is whole or
 /// split to give about 160, 320, 640, 1280 and 2560 workgroups of at least two
 /// steps, or a group and a burst of codes on a tile that multiplies them.
-fn block_kernels((m, k, n): (usize, usize, usize), coop: bool) -> Vec<BlockKernel> {
+fn block_kernels(
+    (m, k, n): (usize, usize, usize),
+    (coop, in_blocks): (bool, bool),
+) -> Vec<BlockKernel> {
     let mut out = vec![BlockKernel::Router];
-    if m <= 32 {
+    if m <= 32 && !in_blocks {
         out.extend([4, 8, 16].map(BlockKernel::Rows));
     }
     if !coop {
@@ -684,7 +691,14 @@ fn q4_blocks_main(o: &Options) {
             (Q4_SPAN / bytes).clamp(1, 64)
         };
         let copies: Vec<UnifiedTensor> = (0..copies)
-            .map(|_| UnifiedTensor::from_q4_words(&ctx, &words, [k, n], group).expect("packed"))
+            .map(|_| {
+                if o.in_blocks {
+                    UnifiedTensor::from_q4_words_in_blocks(&ctx, &words, [k, n], group)
+                } else {
+                    UnifiedTensor::from_q4_words(&ctx, &words, [k, n], group)
+                }
+                .expect("packed")
+            })
             .map(|w| if o.int8 { w.with_inputs_in_8_bits() } else { w })
             .collect();
         for &m in &o.rows {
@@ -706,7 +720,7 @@ fn q4_blocks_main(o: &Options) {
                 })
                 .collect();
             let peak = want.iter().flatten().fold(0.0f32, |p, v| p.max(v.abs()));
-            for kernel in block_kernels((m, k, n), engine.coop_matmul_available()) {
+            for kernel in block_kernels((m, k, n), (engine.coop_matmul_available(), o.in_blocks)) {
                 let run = |w: &UnifiedTensor| -> Result<(), String> {
                     let dims = (m as u32, k as u32, n as u32);
                     match kernel {

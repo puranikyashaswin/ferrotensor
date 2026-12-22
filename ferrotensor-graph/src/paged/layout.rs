@@ -5,7 +5,8 @@
 //! that see the same positions form groups of that many, and all groups whose
 //! layers have keys and values of one size take their pages from one pool. Muse
 //! Glimmer has 39 layers with a window and 13 without: four groups of 13 layers on
-//! one pool, so that no memory is set aside for one kind of layer.
+//! one pool, so that no memory is set aside for one kind of layer. Layers on different
+//! devices never share a page.
 
 use super::{CacheLimits, Group, LayerShape};
 use ferrotensor_backend::PAGE;
@@ -53,7 +54,7 @@ impl Layout {
                 None => kinds.push((*shape, vec![i])),
             }
         }
-        let size = |shape: &LayerShape| (shape.kv_heads, shape.head_dim);
+        let size = |shape: &LayerShape| (shape.kv_heads, shape.head_dim, shape.device);
         let mut layout = Self {
             groups: Vec::new(),
             shapes: Vec::new(),
@@ -150,6 +151,7 @@ mod tests {
             kv_heads,
             head_dim: 128,
             window,
+            device: 0,
         }
     }
 
@@ -159,6 +161,21 @@ mod tests {
         let mut layers = [local, local, local, global].repeat(13);
         layers.extend([shape(8, Some(2048)); 5]);
         layers
+    }
+
+    #[test]
+    fn layers_on_different_devices_share_no_pool() {
+        let mut layers = muse();
+        layers.truncate(52);
+        layers[28..].iter_mut().for_each(|layer| layer.device = 1);
+        let layout = Layout::new(&layers);
+        // 21 layers with a window and 7 without, then 18 and 6.
+        let pools: Vec<_> = layout.pools.iter().map(|(s, n)| (s.device, *n)).collect();
+        assert_eq!(pools, [(0, 7), (1, 6)]);
+        for (layer, (group, _)) in layers.iter().zip(&layout.layers) {
+            assert_eq!(layout.groups[*group].pool, layer.device);
+            assert_eq!(layout.shapes[*group], *layer);
+        }
     }
 
     #[test]

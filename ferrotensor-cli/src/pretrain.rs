@@ -982,6 +982,7 @@ fn train_args(args: &PretrainArgs, seq_len: usize, settings: &Settings) -> Train
         model: ModelArgs {
             model: args.out.join(INIT_DIR),
             device: args.device,
+            gpu: Vec::new(),
             f32_weights: true,
             f16_weights: false,
             q4_weights: false,

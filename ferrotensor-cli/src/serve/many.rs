@@ -864,6 +864,7 @@ mod tests {
                 kv_heads: 1,
                 head_dim: 8,
                 window: None,
+                device: 0,
             }])
         }
 
@@ -873,14 +874,14 @@ mod tests {
             ids: &[u32],
             step: Step<'_>,
             outputs: &[u32],
-        ) -> Tensor {
+        ) -> std::result::Result<Tensor, String> {
             self.steps.set(self.steps.get() + 1);
             let row = |row: &u32| logits(ids[*row as usize], step.positions[*row as usize]);
             // A step without logits still gives a tensor.
             let rows = if outputs.is_empty() { &[0] } else { outputs };
             let values: Vec<f32> = rows.iter().flat_map(row).collect();
             let values = UnifiedTensor::new(&self.ctx, &values, &[1, rows.len(), VOCAB]);
-            Tensor::frozen(self.ctx.clone(), values)
+            Ok(Tensor::frozen(self.ctx.clone(), values))
         }
 
         fn drafter(&self) -> Option<&dyn Drafter> {

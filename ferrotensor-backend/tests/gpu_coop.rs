@@ -2279,3 +2279,62 @@ fn a_weight_with_inputs_in_8_bits_gives_one_product_on_every_kernel() {
     }
     eprintln!("within {worst:.2e} of the product, {tiles} times on matrices of bytes");
 }
+
+/// A weight in blocks gives the product of the same weight in rows, for one row and for
+/// many, with the inputs as they are and in 8 bits, stored into the output and added to it.
+#[test]
+#[ignore = "needs a GPU; run with --ignored --test-threads=1"]
+fn a_weight_in_blocks_gives_the_product_of_the_weight() {
+    let (_lock, g) = gpu();
+    for (size, k, n) in [(64, 1536, 640), (256, 1280, 192), (128, 256, 64)] {
+        let group = Q4Group::new(size).unwrap();
+        let w = rand_vec(k * n, 1410);
+        let words = q4::quantize(&w, k, n, group).unwrap();
+        let exact = q4::dequantize(&words, k, n, group);
+        let w_t = UnifiedTensor::from_q4_words_in_blocks(&g.ctx, &words, [k, n], group).unwrap();
+        assert!(w_t.q4_in_blocks());
+        for m in [1, 2, 5, 16, 40, 130] {
+            let a = rand_vec(m * k, 1420 + m as u64);
+            let old = rand_vec(m * n, 1430);
+            let a_t = UnifiedTensor::new(&g.ctx, &a, &[m, k]);
+            let product = cpu_matmul(&a, &exact, (m, k, n));
+            for ep in [
+                Epilogue::STORE,
+                Epilogue {
+                    alpha: 0.5,
+                    beta: 2.0,
+                },
+            ] {
+                let want: Vec<f64> = product
+                    .iter()
+                    .zip(&old)
+                    .map(|(p, o)| f64::from(ep.alpha) * p + f64::from(ep.beta) * f64::from(*o))
+                    .collect();
+                let out = UnifiedTensor::new(&g.ctx, &old, &[m, n]);
+                g.engine.matmul_into(&g.ctx, &a_t, &w_t, &out, ep);
+                let got = pollster::block_on(out.to_vec(&g.ctx)).unwrap();
+                let err = max_rel_error(&got, &want);
+                // One row is summed in f32, more of them on matrices of f16 where the
+                // device has those.
+                let limit = if m == 1 || !g.engine.coop_matmul_active() {
+                    2e-6
+                } else {
+                    2e-3
+                };
+                assert!(err < limit, "{m} x {k} x {n}, G={size}, {ep:?}: {err:e}");
+            }
+            // In 8 bits every path gives the product of a weight in rows, to the last bits.
+            let rows = UnifiedTensor::from_q4_words(&g.ctx, &words, [k, n], group).unwrap();
+            let run = |w: UnifiedTensor| {
+                let out = UnifiedTensor::zeros(&g.ctx, &[m, n]);
+                let w = w.with_inputs_in_8_bits();
+                g.engine
+                    .matmul_into(&g.ctx, &a_t, &w, &out, Epilogue::STORE);
+                pollster::block_on(out.to_vec(&g.ctx)).unwrap()
+            };
+            let want: Vec<f64> = run(rows).into_iter().map(f64::from).collect();
+            let err = max_rel_error(&run(w_t.clone()), &want);
+            assert!(err < 2e-6, "{m} x {k} x {n}, G={size}, in 8 bits: {err:e}");
+        }
+    }
+}
