@@ -136,7 +136,7 @@ impl Defaults {
         Self {
             max_tokens: args.max_new(),
             max_tokens_cap,
-            temperature: args.temperature,
+            temperature: args.temperature(),
             top_k: args.top_k,
             top_p: args.top_p,
             seed: args.seed,
@@ -164,6 +164,11 @@ pub async fn run(args: ServeArgs) -> Result<()> {
             return Err(unmet(format!("{name} must be at least 1")));
         }
     }
+    if args.qwen4.fast {
+        return Err(unmet(
+            "--fast is for `generate` and `chat`: the server runs the exact model only",
+        ));
+    }
     // Bind first: a port that is taken fails now, not after the model loads.
     let listener = TcpListener::bind((args.host.as_str(), args.port))
         .map_err(|e| unmet(format!("cannot listen on {}:{}: {e}", args.host, args.port)))?;
@@ -176,7 +181,7 @@ pub async fn run(args: ServeArgs) -> Result<()> {
     if let Some(input) = qwen4_run::detect(&args.model.model) {
         return qwen4::run(args, input, listener).await;
     }
-    if args.qwen4.read_ahead != crate::ReadAheadArg::Off {
+    if args.qwen4.read_ahead() != crate::ReadAheadArg::Off {
         return Err(unmet("--read-ahead is for qwen4_moe models only"));
     }
     if args.prompt_cache.is_some() {
