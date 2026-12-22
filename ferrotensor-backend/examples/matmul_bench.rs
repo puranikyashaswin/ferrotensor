@@ -38,6 +38,18 @@
 //! bytes over `gpu_ms`, or over `ms` without timestamps) are per product, and
 //! `max_abs_diff` is against `router`.
 //!
+//! `--q4-blocks` times products of several rows against such weights, those of
+//! a block of drafted tokens (2, 4, 8, 16 and 32 rows) and of a prompt (2,471
+//! rows; `--rows A,B,C` sets others), with the projections of a layer that read
+//! the same input joined: what the router picks (`"router"`), the few-row form
+//! of the fast matvec for up to 32 rows (`"rows"`: at most `rows` rows in a
+//! dispatch), and the cooperative kernel with every tile of about that height
+//! and every K split that gives a new number of workgroups (`"coop"`). It goes
+//! over copies as `--q4` does. `gbs` is the weight bytes over `us`, the wall
+//! time per product without kernel timestamps, and `max_rel_diff` the largest
+//! difference from the one-row kernel over the largest value, on the first and
+//! the last rows.
+//!
 //! `--fused` times the base-weight products of a SmolLM2 training step
 //! instead (135M, 360M and 1.7B; `--model NAME` keeps one): the fused QKV
 //! (and, at 135M, gate and up) forward with a column-split epilogue, their
@@ -74,6 +86,7 @@ struct Options {
     fused: bool,
     q8: bool,
     q4: bool,
+    q4_blocks: bool,
     tiles: bool,
     model: Option<String>,
     rows: Vec<usize>,
@@ -88,6 +101,7 @@ fn options() -> Options {
         fused: false,
         q8: false,
         q4: false,
+        q4_blocks: false,
         tiles: false,
         model: None,
         rows: vec![32, 48, 64, 80, 96, 128, 1024],
@@ -105,6 +119,10 @@ fn options() -> Options {
                 o.rows = vec![16, 32, 49, 64, 128, 256];
             }
             "--q4" => o.q4 = true,
+            "--q4-blocks" => {
+                o.q4_blocks = true;
+                o.rows = vec![2, 4, 8, 16, 32, 2471];
+            }
             "--tiles" => o.tiles = true,
             "--model" => o.model = Some(args.next().expect("--model takes a size")),
             "--rows" => {
@@ -297,6 +315,10 @@ fn main() {
     }
     if o.q4 {
         q4_main(&o);
+        return;
+    }
+    if o.q4_blocks {
+        q4_blocks_main(&o);
         return;
     }
     let ctx = pollster::block_on(WgpuContext::try_new_with_timing(
@@ -561,6 +583,180 @@ fn q8_main(o: &Options) {
                         }
                     }
                 }
+            }
+        }
+    }
+}
+
+/// Name, K and N of the products of a layer of Muse Glimmer 1.5 whose
+/// projections that read the same input are joined, and of its head.
+const Q4_BLOCK_WEIGHTS: [(&str, usize, usize); 5] = [
+    ("attn q, k, v, gate", 6656, 8704),
+    ("attn o", 4096, 6656),
+    ("mlp gate, up", 6656, 39_936),
+    ("mlp down", 19968, 6656),
+    ("head", 6656, 202_048),
+];
+
+/// A kernel `--q4-blocks` times.
+#[derive(Clone, Copy)]
+enum BlockKernel {
+    Router,
+    /// The few-row matvec, at most this many rows in a dispatch.
+    Rows(u32),
+    Coop(CoopConfig),
+}
+
+/// The kernels worth timing for an `m x k x n` product, with `coop` on a device
+/// that has cooperative matrices. A cooperative tile is at most twice as high as
+/// the block (or 32 rows) and, for a prompt, at least 64; its K is whole or
+/// split to give about 160, 320, 640 and 1280 workgroups of at least two steps.
+fn block_kernels((m, k, n): (usize, usize, usize), coop: bool) -> Vec<BlockKernel> {
+    let mut out = vec![BlockKernel::Router];
+    if m <= 32 {
+        out.extend([4, 8, 16].map(BlockKernel::Rows));
+    }
+    if !coop {
+        return out;
+    }
+    let tiles = CoopTile::ALL
+        .into_iter()
+        .chain(CoopTile::PIPELINED)
+        .chain(CoopTile::FEW_ROWS);
+    for tile in tiles {
+        let height = tile.bm as usize;
+        if height > (2 * m).max(32) || height < m.min(64) {
+            continue;
+        }
+        let groups = n.div_ceil(tile.bn as usize) * m.div_ceil(height);
+        let bk = tile.bk as usize;
+        let mut splits = vec![1];
+        for target in [160, 320, 640, 1280] {
+            let most = (k / bk / 2).max(1);
+            let wanted = (target / groups).clamp(1, most) as u32;
+            let split = effective_split(k, bk, wanted);
+            if !splits.contains(&split) {
+                splits.push(split);
+            }
+        }
+        out.extend(
+            splits
+                .into_iter()
+                .map(|split| BlockKernel::Coop(CoopConfig { tile, split })),
+        );
+    }
+    out
+}
+
+/// The first and the last of `m` rows, four of each at most.
+fn checked_rows(m: usize) -> Vec<usize> {
+    (0..m).filter(|&r| r < 4 || r + 4 >= m).collect()
+}
+
+fn q4_blocks_main(o: &Options) {
+    let Rig { ctx, engine } = rig(KernelTiming::Off);
+    eprintln!("adapter: {}", ctx.adapter_info());
+    let group = Q4Group::new(Q4_GROUP).expect("a supported group size");
+    let quick = [("quick", 512, 320)];
+    let weights: &[(&str, usize, usize)] = if o.quick { &quick } else { &Q4_BLOCK_WEIGHTS };
+    for &(name, k, n) in weights {
+        let bytes = q4::packed_words(k, n, group) * 4;
+        if bytes as u64 > ctx.device.limits().max_storage_buffer_binding_size {
+            eprintln!("{name}: {bytes} bytes do not fit one binding here: skipped");
+            continue;
+        }
+        let words = q4_words(k, n);
+        let copies = if o.quick {
+            1
+        } else {
+            (Q4_SPAN / bytes).clamp(1, 64)
+        };
+        let copies: Vec<UnifiedTensor> = (0..copies)
+            .map(|_| UnifiedTensor::from_q4_words(&ctx, &words, [k, n], group).expect("packed"))
+            .collect();
+        for &m in &o.rows {
+            // A prompt computes the logits of its last row alone.
+            if name == "head" && m > 32 {
+                continue;
+            }
+            let a_data = values(m * k, 1);
+            let a = UnifiedTensor::new(&ctx, &a_data, &[m, k]);
+            let out = UnifiedTensor::zeros(&ctx, &[m, n]);
+            let rows = checked_rows(m);
+            let row = UnifiedTensor::zeros(&ctx, &[1, n]);
+            let want: Vec<Vec<f32>> = rows
+                .iter()
+                .map(|&r| {
+                    let x = UnifiedTensor::new(&ctx, &a_data[r * k..(r + 1) * k], &[1, k]);
+                    engine.matmul_q4b(&ctx, &x, &copies[0], &row);
+                    read(&ctx, &row)
+                })
+                .collect();
+            let peak = want.iter().flatten().fold(0.0f32, |p, v| p.max(v.abs()));
+            for kernel in block_kernels((m, k, n), engine.coop_matmul_available()) {
+                let run = |w: &UnifiedTensor| -> Result<(), String> {
+                    let dims = (m as u32, k as u32, n as u32);
+                    match kernel {
+                        BlockKernel::Router => engine.matmul_q4b(&ctx, &a, w, &out),
+                        BlockKernel::Rows(rows) => {
+                            let config = engine.q4_fast_config(&ctx, dims.2, Q4_GROUP as u32);
+                            engine.matvec_q4_rows_with(&ctx, (config, rows), dims, [&a, w, &out]);
+                        }
+                        BlockKernel::Coop(config) => {
+                            engine.matmul_coop_config_into(
+                                &ctx,
+                                false,
+                                [&a, w, &out],
+                                Some(config),
+                                Epilogue::STORE,
+                            )?;
+                        }
+                    }
+                    Ok(())
+                };
+                let shape = match kernel {
+                    BlockKernel::Router => "\"kernel\":\"router\"".to_string(),
+                    BlockKernel::Rows(rows) => format!("\"kernel\":\"rows\",\"rows\":{rows}"),
+                    BlockKernel::Coop(c) => format!(
+                        "\"kernel\":\"coop\",\"tile\":\"{}\",\"split\":{}",
+                        c.tile.name(),
+                        c.split
+                    ),
+                };
+                let head = format!("{shape},\"weight\":\"{name}\",\"m\":{m},\"k\":{k},\"n\":{n}");
+                if let Err(e) = run(&copies[0]) {
+                    println!("{{{head},\"error\":\"{}\"}}", e.replace('"', "'"));
+                    continue;
+                }
+                let mut diff = 0.0f32;
+                for (&r, want) in rows.iter().zip(&want) {
+                    engine.copy_tensor_slice(&ctx, &out, r * n * 4, &row, 0, n * 4);
+                    let got = read(&ctx, &row);
+                    diff = got
+                        .iter()
+                        .zip(want)
+                        .map(|(g, w)| (g - w).abs())
+                        .fold(diff, |d, v| if v.is_nan() { f32::NAN } else { d.max(v) });
+                }
+                let mut wall = Vec::new();
+                for _ in 0..o.reps {
+                    let start = Instant::now();
+                    for w in &copies {
+                        run(w).expect("the kernel ran before");
+                    }
+                    ctx.synchronize();
+                    wall.push(start.elapsed().as_secs_f64() * 1e6 / copies.len() as f64);
+                }
+                let us = median(wall);
+                let flops = 2.0 * (m * k) as f64 * n as f64;
+                println!(
+                    "{{{head},\"copies\":{},\"us\":{},\"gbs\":{},\"tflops\":{},\"max_rel_diff\":{}}}",
+                    copies.len(),
+                    json_f64(Some(us)),
+                    json_f64(Some(bytes as f64 / us / 1e3)),
+                    json_f64(Some(flops / us / 1e6)),
+                    json_f64(Some(f64::from(diff / peak))),
+                );
             }
         }
     }

@@ -444,15 +444,28 @@ impl ComputeEngine {
     pub(super) fn matvec_q4_rows(
         &self,
         ctx: &WgpuContext,
+        dims: (u32, u32, u32),
+        tensors: [&UnifiedTensor; 3],
+    ) {
+        let group = tensors[1].q4_group().map_or(64, |g| g.size() as u32);
+        let config = self.q4_fast_config(ctx, dims.2, group);
+        self.matvec_q4_rows_with(ctx, (config, MAX_ROWS), dims, tensors);
+    }
+
+    /// The few-row product through variant `config`, at most `rows` rows in a
+    /// dispatch, under the conditions of
+    /// [`matvec_q4_fast_with`](Self::matvec_q4_fast_with).
+    #[doc(hidden)]
+    pub fn matvec_q4_rows_with(
+        &self,
+        ctx: &WgpuContext,
+        (config, rows): (Q4FastConfig, u32),
         (m, k, n): (u32, u32, u32),
         [a, b, out]: [&UnifiedTensor; 3],
     ) {
-        let group = b.q4_group().map_or(64, |g| g.size() as u32);
-        let config = self.q4_fast_config(ctx, n, group);
-        let rows = MAX_ROWS;
         let mut row0 = 0;
         while row0 < m {
-            let take = (m - row0).min(rows);
+            let take = (m - row0).min(rows.max(1));
             let kernel = self.q4_rows_kernel(ctx, config, take);
             let params = uniform(ctx, bytemuck::cast_slice(&[k, n, row0, 0]));
             let label = KernelLabel {
