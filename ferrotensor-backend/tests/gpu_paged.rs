@@ -462,3 +462,53 @@ fn wrong_sizes_and_pages_outside_the_cache_are_errors() {
     assert_eq!(f16.dtype, DType::FP16);
     assert!(PagedRows::new(&g.ctx, &[], None, (4, 32)).is_err());
 }
+
+/// Rows that share their pages, a part of a prompt and a block that sees itself whole,
+/// beside rows that share none, get what the kernel for single rows gives. On
+/// cooperative matrices they run on a kernel of their own, elsewhere on the same one.
+#[test]
+#[ignore = "needs a GPU"]
+fn rows_that_share_pages_attend_as_they_would_one_by_one() {
+    let (_lock, g) = gpu();
+    for (heads, kv_heads, head_dim, window) in [
+        (32, 2, 128, None),
+        (32, 8, 128, Some(300)),
+        (4, 4, 64, Some(140)),
+    ] {
+        let shape = [9, kv_heads, PAGE, head_dim];
+        let cache = |seed| {
+            let v = values(shape.iter().product(), seed);
+            UnifiedTensor::from_f32_as_f16(&g.ctx, &v, &shape)
+        };
+        let (k, v) = (cache(31), cache(32));
+        let span = |position, rows, pages, block| PagedSpan {
+            position,
+            rows,
+            first_page: 0,
+            pages,
+            block,
+        };
+        let spans = [
+            span(250, 13, &[5, 2, 7][..], false),
+            span(40, 1, &[1], false),
+            span(380, 16, &[3, 0, 8, 1], true),
+            span(127, 2, &[4, 6], false),
+        ];
+        let rows = PagedRows::new(&g.ctx, &spans, window, (heads, head_dim)).unwrap();
+        let shape = [rows.len(), heads * head_dim];
+        let q = UnifiedTensor::new(&g.ctx, &values(shape[0] * shape[1], 33), &shape);
+        let run = |most: Option<u32>| {
+            let out = UnifiedTensor::zeros(&g.ctx, &shape);
+            g.engine
+                .paged_attention_in_parts(&g.ctx, &rows, &q, (&k, &v, kv_heads), &out, most)
+                .unwrap();
+            read(&g.ctx, &out)
+        };
+        let (got, want) = (run(None), run(Some(16)));
+        let peak = want.iter().fold(0f32, |m, v| m.max(v.abs()));
+        let off = got.iter().zip(&want).map(|(a, b)| (a - b).abs());
+        let err = off.fold(0f32, f32::max) / peak;
+        eprintln!("{heads} heads on {kv_heads} of {head_dim}: within {err:.2e}");
+        assert!(err < 2e-3, "{err}");
+    }
+}

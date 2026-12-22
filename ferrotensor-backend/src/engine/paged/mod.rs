@@ -8,12 +8,14 @@
 //! its sequence stands and where its pages are. One such table serves every layer
 //! with the same attention window.
 
+mod blocks;
 mod shaders;
 
 pub use shaders::PAGE;
 
 use super::{grid, groups64, immediate_params, uniform, Arg, ComputeEngine, Kernel, RopeFreqs};
 use crate::{DType, UnifiedTensor, WgpuContext};
+use blocks::BlockShape;
 use shaders::{rows_source, Variant};
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
@@ -87,6 +89,19 @@ pub struct PagedRows {
     /// The rows and then the pages they see (see paged_attention.wgsl).
     table: UnifiedTensor,
     passes: Vec<Pass>,
+    /// The rows and pages as the host made them.
+    host: (Vec<[u32; 4]>, Vec<[u32; 4]>),
+    /// The table with the pages sorted for the two kernels, by the rows that a workgroup
+    /// of paged_blocks.wgsl takes.
+    sorted: Mutex<HashMap<u32, Arc<Sorted>>>,
+}
+
+/// The table of a step for the kernel of paged_attention.wgsl and that of
+/// paged_blocks.wgsl.
+struct Sorted {
+    table: UnifiedTensor,
+    /// Of each pass, the first entry and how many there are for the one and the other.
+    passes: Vec<[(u32, u32); 2]>,
 }
 
 /// The table of a step before it goes to the device.
@@ -253,7 +268,37 @@ impl PagedRows {
             places: UnifiedTensor::from_u32(ctx, &table.places, &[rows, 2]),
             table: UnifiedTensor::from_u32(ctx, &words, &[entries, 4]),
             passes,
+            host: (table.rows, table.items),
+            sorted: Mutex::default(),
         })
+    }
+
+    /// The table with the pages sorted for workgroups of `most` rows.
+    fn sorted(&self, ctx: &WgpuContext, most: u32) -> Arc<Sorted> {
+        let mut cache = self.sorted.lock().unwrap_or_else(PoisonError::into_inner);
+        let made = cache.entry(most).or_insert_with(|| {
+            let (rows, items) = &self.host;
+            let mut words: Vec<[u32; 4]> = rows.clone();
+            let mut passes = Vec::with_capacity(self.passes.len());
+            for pass in &self.passes {
+                // The entries of a pass are counted from the first row of the table.
+                let first = pass.items.0 as usize - rows.len();
+                let of = &items[first..first + pass.items.1 as usize];
+                let (single, blocks) = blocks::sort(of, most);
+                let mut add = |entries: &[[u32; 4]]| {
+                    let first = words.len() as u32;
+                    words.extend_from_slice(entries);
+                    (first, entries.len() as u32)
+                };
+                passes.push([add(&single), add(&blocks)]);
+            }
+            let flat: Vec<u32> = words.iter().flatten().copied().collect();
+            Arc::new(Sorted {
+                table: UnifiedTensor::from_u32(ctx, &flat, &[words.len(), 4]),
+                passes,
+            })
+        });
+        Arc::clone(made)
     }
 
     /// The rows of the step.
@@ -320,6 +365,8 @@ type Built<T> = Option<Arc<T>>;
 #[derive(Default)]
 pub(super) struct PagedKernels {
     attention: Mutex<HashMap<Variant, Built<AttentionKernels>>>,
+    /// For rows that share their pages, on cooperative matrices.
+    blocks: Mutex<HashMap<BlockShape, Built<Kernel>>>,
     /// For a cache in f32 and in f16.
     rows: [OnceLock<Built<RowKernels>>; 2],
 }
@@ -355,6 +402,37 @@ impl ComputeEngine {
                     .map(Arc::new)
             })
             .clone()
+    }
+
+    /// The kernel for rows that share their pages, and the rows it takes at once: on a
+    /// device whose cooperative matrices the products run on, for a cache in f16.
+    fn paged_block_kernel(
+        &self,
+        ctx: &WgpuContext,
+        (heads, kv_heads, head_dim): (usize, usize, usize),
+        half: bool,
+    ) -> Option<(Arc<Kernel>, u32)> {
+        let shape = BlockShape::of(heads / kv_heads.max(1), head_dim)?;
+        let routed = self.coop_matmul_active() && self.coop_sixteen();
+        if !half || !routed || shape.workgroup_bytes() > self.small_m_max_bytes {
+            return None;
+        }
+        let mut cache = self
+            .paged
+            .blocks
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let built = cache.entry(shape).or_insert_with(|| {
+            let src = self.coop_text(shape.source());
+            ctx.catch_errors(|| ctx.shader_checks().module(&ctx.device, "paged_blocks", src))
+                .and_then(|module| {
+                    ctx.catch_errors(|| Kernel::new(ctx, &module, "paged_attention_blocks"))
+                })
+                .map_err(|e| log::warn!("this device attends row by row: {e}"))
+                .ok()
+                .map(Arc::new)
+        });
+        built.clone().map(|kernel| (kernel, shape.rows()))
     }
 
     fn paged_row_kernels(&self, ctx: &WgpuContext, half: bool) -> Result<&RowKernels, String> {
@@ -458,34 +536,56 @@ impl ComputeEngine {
             .paged_attention_kernels(ctx, variant)
             .ok_or_else(refused)?;
         let scale = 1.0 / (head_dim as f32).sqrt();
-        for pass in &rows.passes {
-            let params = uniform(
-                ctx,
-                bytemuck::cast_slice(&[
-                    to_u32(heads)?,
-                    to_u32(kv_heads)?,
-                    parts,
-                    scale.to_bits(),
-                    pass.rows.0,
-                    pass.items.0,
-                    0,
-                    0,
-                ]),
-            );
+        let blocks = match most {
+            None => self.paged_block_kernel(ctx, shape, half),
+            Some(_) => None,
+        };
+        let blocks = blocks.map(|(kernel, most)| (kernel, rows.sorted(ctx, most)));
+        for (number, pass) in rows.passes.iter().enumerate() {
+            let params = |first: u32| -> Result<_, String> {
+                Ok(uniform(
+                    ctx,
+                    bytemuck::cast_slice(&[
+                        to_u32(heads)?,
+                        to_u32(kv_heads)?,
+                        parts,
+                        scale.to_bits(),
+                        pass.rows.0,
+                        first,
+                        0,
+                        0,
+                    ]),
+                ))
+            };
             let slots = pass.slots as usize * heads;
             let part = UnifiedTensor::empty(ctx, &[slots, head_dim]);
             let ml = UnifiedTensor::empty(ctx, &[slots, 2]);
-            let split: [(u32, &dyn Arg); 7] = [
-                (0, q.buffer()),
-                (1, k.buffer()),
-                (2, v.buffer()),
-                (3, rows.table.buffer()),
-                (4, part.buffer()),
-                (5, ml.buffer()),
-                (6, &params),
-            ];
-            let groups = (to_u32(kv_heads)? * parts, pass.items.1, 1);
-            self.run(ctx, &kernels.split, &split, groups);
+            let split = |kernel: &Kernel, table: &UnifiedTensor, items: (u32, u32), parts: u32| {
+                if items.1 == 0 {
+                    return Ok(());
+                }
+                let params = params(items.0)?;
+                let entries: [(u32, &dyn Arg); 7] = [
+                    (0, q.buffer()),
+                    (1, k.buffer()),
+                    (2, v.buffer()),
+                    (3, table.buffer()),
+                    (4, part.buffer()),
+                    (5, ml.buffer()),
+                    (6, &params),
+                ];
+                self.run(ctx, kernel, &entries, (kv_heads as u32 * parts, items.1, 1));
+                Ok::<(), String>(())
+            };
+            match &blocks {
+                Some((kernel, sorted)) => {
+                    let [single, shared] = sorted.passes[number];
+                    split(&kernels.split, &sorted.table, single, parts)?;
+                    split(kernel, &sorted.table, shared, 1)?;
+                }
+                None => split(&kernels.split, &rows.table, pass.items, parts)?,
+            }
+            let params = params(pass.items.0)?;
             let reduce: [(u32, &dyn Arg); 5] = [
                 (3, rows.table.buffer()),
                 (4, part.buffer()),

@@ -95,8 +95,37 @@ pub(super) fn workgroup_bytes(tile: CoopTile) -> u32 {
 /// The WGSL of the pass that prepares the rows of `a` for a weight in groups of
 /// `group` codes, 32 to 256, entry point `coop_rows`.
 pub(super) fn rows_source(group: u32) -> String {
-    include_str!("../../shaders/coop_rows.wgsl").replace("{{GROUP}}", &group.to_string())
+    let text = include_str!("../../shaders/coop_rows.wgsl");
+    let mut out = String::new();
+    // The lines between `%FOR` and `%END` once for each row, or for each four of them.
+    let mut lines = text.lines();
+    while let Some(line) = lines.next() {
+        let Some(what) = line.strip_prefix("%FOR ") else {
+            out.push_str(line);
+            out.push('\n');
+            continue;
+        };
+        let block: Vec<&str> = lines.by_ref().take_while(|line| *line != "%END").collect();
+        let block = block.join("\n") + "\n";
+        let sets = ROWS_AT_ONCE / 4;
+        for i in 0..if what == "ROW" { ROWS_AT_ONCE } else { sets } {
+            let text = if what == "ROW" {
+                let of = block.replace("$r", &i.to_string());
+                let of = of.replace("$q", &(i / 4).to_string());
+                of.replace("$c", &(i % 4).to_string())
+            } else {
+                (0..4).fold(block.replace("$q", &i.to_string()), |text, r| {
+                    text.replace(&format!("${r}"), &(4 * i + r).to_string())
+                })
+            };
+            out.push_str(&text);
+        }
+    }
+    out.replace("%GROUP%", &group.to_string())
 }
+
+/// Rows that a workgroup of that pass takes.
+pub(super) const ROWS_AT_ONCE: u32 = 16;
 
 /// The elements that the pass writes for `m` rows of `k` values: of the f16 rows, in
 /// f32s, and of their factors and sums.
@@ -605,7 +634,8 @@ mod tests {
     fn the_pass_that_prepares_the_rows_is_valid_for_every_group() {
         for group in [32, 64, 128, 256] {
             let src = rows_source(group);
-            assert!(!src.contains("{{"), "{src}");
+            assert!(!src.contains('%') || !src.contains("%FOR"), "{src}");
+            assert!(!src.contains('$'), "{src}");
             validate(&src, "rows", naga::valid::Capabilities::empty());
             validate(
                 &crate::engine::immediate_params(&src),

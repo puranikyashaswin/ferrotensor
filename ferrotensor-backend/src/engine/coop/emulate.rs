@@ -2,7 +2,7 @@
 //!
 //! [`emulated`] rewrites the text of a generated kernel: the 16x16 loads,
 //! multiply-adds and stores become loops that the first thread of each group of
-//! 32 runs over the same workgroup memory. Everything else is the kernel's own:
+//! 32 runs over the same memory. Everything else is the kernel's own:
 //! the loads from global memory, the decoding, the staging offsets, the K loop
 //! with its barriers, the split of K and the epilogue. So a software adapter
 //! checks all of it but the hardware's matrix instructions.
@@ -11,8 +11,7 @@ use super::{device_supports, Coop, Frag};
 use crate::WgpuContext;
 use std::collections::HashMap;
 
-/// A fragment `coopLoad` or `coopStore` names: the workgroup array, whether it
-/// holds vec4s, the offset of its first element, the stride, and whether rows
+/// A fragment `coopLoad` or `coopStore` names: the array, whether it holds vec4s, the offset of its first element, the stride, and whether rows
 /// (the names with a `T`) or columns follow each other in memory. Offset and
 /// stride count the elements of the array, as in SPIR-V.
 struct Fragment<'a> {
@@ -30,7 +29,9 @@ impl<'a> Fragment<'a> {
         let (array, first) = at.split_once('[').unwrap_or_else(|| panic!("{at}"));
         Self {
             array,
-            vec4s: src.contains(&format!("var<workgroup> {array}: array<vec4<")),
+            vec4s: ["workgroup", "storage, read"]
+                .iter()
+                .any(|space| src.contains(&format!("var<{space}> {array}: array<vec4<"))),
             first,
             stride,
             row_major,
@@ -107,10 +108,11 @@ pub(super) fn emulated(src: &str) -> String {
                 a.element("er", "ek"),
                 b.element("ek", "ec"),
             ));
-        } else if trimmed.starts_with("coopStore(") {
-            let acc = between(trimmed, "coopStore(", ", &");
+        } else if trimmed.starts_with("coopStore(") || trimmed.starts_with("coopStoreT(") {
+            let acc = between(trimmed, "(", ", &");
             let at = between(trimmed, "&", "], ");
-            let to = Fragment::at(src, at, between(trimmed, "], ", ");"), false);
+            let rows = trimmed.starts_with("coopStoreT(");
+            let to = Fragment::at(src, at, between(trimmed, "], ", ");"), rows);
             out.push_str(&format!(
                 "    if (lane == 0u) {{
       for (var er = 0u; er < 16u; er++) {{
@@ -118,13 +120,6 @@ pub(super) fn emulated(src: &str) -> String {
       }}
     }}\n",
                 to.element("er", "ec"),
-            ));
-        } else if trimmed.starts_with("coopStoreT(") {
-            let (acc, to) = between(trimmed, "coopStoreT(", "], 16u);")
-                .split_once(", &cs[")
-                .unwrap_or_else(|| panic!("{line}"));
-            out.push_str(&format!(
-                "  if (lane == 0u) {{ for (var e = 0u; e < 256u; e++) {{ cs[{to} + e] = {acc}[e]; }} }}\n"
             ));
         } else {
             out.push_str(line);
@@ -413,13 +408,9 @@ mod tests {
             let a = values(m * k, 6 + m as u64);
             let old = values(m * n, 7);
             let a_t = UnifiedTensor::new(&ctx, &a, &[m, k]);
-            // Up to 32 rows run on a tile that multiplies the codes, which rounds the
-            // input alone, and more on one that rounds the weight as well.
-            let product = if m <= 32 {
-                reference_of_codes(&a, &w, (m, k, n))
-            } else {
-                reference(&a, &w, (m, k, n))
-            };
+            // Every number of rows runs on a tile that multiplies the codes, which rounds
+            // the input alone.
+            let product = reference_of_codes(&a, &w, (m, k, n));
             for ep in [
                 Epilogue::STORE,
                 Epilogue {
@@ -493,6 +484,60 @@ mod tests {
                     );
                 }
             }
+        }
+    }
+
+    /// Rows that share their pages, a part of a prompt and a block that sees itself
+    /// whole, beside rows that share none, get what the kernel for single rows gives.
+    #[test]
+    #[ignore = "needs a GPU"]
+    fn rows_that_share_pages_attend_as_they_would_one_by_one() {
+        use crate::{DType, PagedRows, PagedSpan, PAGE};
+        let Some((ctx, engine)) = engine() else {
+            return;
+        };
+        for (heads, kv_heads, head_dim, window) in [
+            (32, 2, 128, None),
+            (32, 8, 128, Some(300)),
+            (4, 4, 64, Some(140)),
+        ] {
+            let pages = 9;
+            let shape = [pages, kv_heads, PAGE, head_dim];
+            let cache = |seed| {
+                let v = values(shape.iter().product(), seed);
+                UnifiedTensor::from_f32_as_f16(&ctx, &v, &shape)
+            };
+            let (k, v) = (cache(31), cache(32));
+            let span = |position, rows, first_page, pages, block| PagedSpan {
+                position,
+                rows,
+                first_page,
+                pages,
+                block,
+            };
+            let spans = [
+                span(250, 13, 0, &[5, 2, 7][..], false),
+                span(40, 1, 0, &[1], false),
+                span(380, 16, 0, &[3, 0, 8, 1], true),
+                span(127, 2, 0, &[4, 6], false),
+            ];
+            let rows = PagedRows::new(&ctx, &spans, window, (heads, head_dim)).expect("rows");
+            let shape = [rows.len(), heads * head_dim];
+            let q = values(shape[0] * shape[1], 33);
+            let q = UnifiedTensor::new(&ctx, &q, &shape);
+            let run = |most: Option<u32>| {
+                let out = UnifiedTensor::zeros(&ctx, &shape);
+                engine
+                    .paged_attention_in_parts(&ctx, &rows, &q, (&k, &v, kv_heads), &out, most)
+                    .expect("the kernels run");
+                pollster::block_on(out.to_vec(&ctx)).expect("a readback")
+            };
+            let one_by_one: Vec<f64> = run(Some(16)).iter().map(|v| f64::from(*v)).collect();
+            let err = error(&run(None), &one_by_one);
+            eprintln!("{heads} heads on {kv_heads} of {head_dim}: within {err:.2e}");
+            // The queries and the weights are rounded to f16.
+            assert!(err < 2e-3, "{err}");
+            assert_eq!(k.dtype, DType::FP16);
         }
     }
 

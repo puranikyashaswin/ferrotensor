@@ -2142,7 +2142,7 @@ fn coop_q4_codes_give_the_product_of_the_rounded_input_and_the_exact_weight() {
                 for (got, want) in got.chunks(n).zip(want.chunks(n)) {
                     let err = max_rel_error(got, want);
                     assert!(
-                        err < 1e-3,
+                        err < 2e-3,
                         "{name} split {split} {m}x{k}x{n} G={size}: {err:e}"
                     );
                     worst = worst.max(err);

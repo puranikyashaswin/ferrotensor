@@ -277,7 +277,7 @@ fn coop_key(
 
 /// `src` with its parameters moved to immediates. The `enable` directives
 /// must stay first in the module, so only the text after them is rewritten.
-pub(super) fn immediate_source(src: &str) -> String {
+pub(in crate::engine) fn immediate_source(src: &str) -> String {
     const LAST_ENABLE: &str = "enable wgpu_cooperative_matrix;\n";
     let split = src.find(LAST_ENABLE).map_or(0, |at| at + LAST_ENABLE.len());
     let (directives, body) = src.split_at(split);
@@ -629,6 +629,24 @@ impl ComputeEngine {
         self.coop.as_ref().map(|coop| &coop.overflows)
     }
 
+    /// Whether the cooperative matrices are those of 16x16 that a kernel of
+    /// [`coop_text`](Self::coop_text) needs.
+    pub(super) fn coop_sixteen(&self) -> bool {
+        self.coop.as_ref().is_some_and(|c| c.frag == Frag::Sixteen)
+    }
+
+    /// The text of a kernel on 16x16 matrices outside this module as this device takes it.
+    pub(super) fn coop_text(&self, mut src: String) -> String {
+        if self.immediates {
+            src = immediate_source(&src);
+        }
+        #[cfg(test)]
+        if self.coop.as_ref().is_some_and(|c| c.emulated) {
+            src = emulate::emulated(&src);
+        }
+        src
+    }
+
     /// Whether [`matmul_run`](Self::matmul_run) sends an `m x k x n` product
     /// against a `dtype` weight to the cooperative-matrix kernel.
     pub(super) fn coop_routes(&self, dtype: DType, (m, k, n): (u32, u32, u32)) -> bool {
@@ -913,7 +931,8 @@ impl ComputeEngine {
             (2, sums.buffer()),
             (3, &params),
         ];
-        self.run(ctx, &kernel, &entries, (k / group, m.div_ceil(4), 1));
+        let groups = (k / group, m.div_ceil(codes::ROWS_AT_ONCE), 1);
+        self.run(ctx, &kernel, &entries, groups);
         (rows, sums)
     }
 
