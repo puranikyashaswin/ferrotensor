@@ -366,27 +366,36 @@ class Pass:
         gate = sigmoid(np.copysign(np.sqrt(np.maximum(np.abs(dot), 1e-6)), dot))
         return h + gate[:, :, None] * value[:, None, :]
 
-    def run(self, ids, hashes):
-        w = self.w
-        h = np.repeat(w["embed.weight"][ids][:, None, :], A["hc_mult"], axis=1)
+    def start(self, ids):
+        """The stream before the first layer, and the weights that merge its copies there: the first one."""
         weigh = np.zeros((T, A["hc_mult"]))
         weigh[:, 0] = 1
-        merge = lambda h, weigh: np.einsum("tk,tkd->td", weigh, h)
+        return np.repeat(self.w["embed.weight"][ids][:, None, :], A["hc_mult"], axis=1), weigh
+
+    def merge(self, h, weigh, norm):
+        return rms(np.einsum("tk,tkd->td", weigh, h), self.w[norm])
+
+    def layer(self, l, h, weigh, hashes):
+        w, p = self.w, f"layers.{l}."
+        if l in A["engram_layer_ids"]:
+            h = self.lookup(l, h, hashes[:, A["engram_layer_ids"].index(l)])
+            self.notes[p + "after_lookup"] = h
+        pre, post, comb = mixes(h, w[p + "hc_attn_fn"], w[p + "hc_attn_scale"], w[p + "hc_attn_base"])
+        x = self.attention(l, self.merge(h, weigh, p + "attn_norm.weight"))
+        self.notes[p + "attention"] = x
+        h = spread(x, h, post, comb)
+        after, post, comb = mixes(h, w[p + "hc_ffn_fn"], w[p + "hc_ffn_scale"], w[p + "hc_ffn_base"])
+        x = self.experts(l, self.merge(h, pre, p + "ffn_norm.weight"))
+        self.notes[p + "experts"] = x
+        h = spread(x, h, post, comb)
+        self.notes[p + "out"] = h
+        return h, after
+
+    def run(self, ids, hashes):
+        h, weigh = self.start(ids)
         for l in range(A["n_layers"]):
-            p = f"layers.{l}."
-            if l in A["engram_layer_ids"]:
-                h = self.lookup(l, h, hashes[:, A["engram_layer_ids"].index(l)])
-                self.notes[p + "after_lookup"] = h
-            pre, post, comb = mixes(h, w[p + "hc_attn_fn"], w[p + "hc_attn_scale"], w[p + "hc_attn_base"])
-            x = self.attention(l, rms(merge(h, weigh), w[p + "attn_norm.weight"]))
-            self.notes[p + "attention"] = x
-            h = spread(x, h, post, comb)
-            after, post, comb = mixes(h, w[p + "hc_ffn_fn"], w[p + "hc_ffn_scale"], w[p + "hc_ffn_base"])
-            x = self.experts(l, rms(merge(h, pre), w[p + "ffn_norm.weight"]))
-            self.notes[p + "experts"] = x
-            h, weigh = spread(x, h, post, comb), after
-            self.notes[p + "out"] = h
-        return rms(merge(h, weigh), w["norm.weight"]) @ w["head.weight"].T
+            h, weigh = self.layer(l, h, weigh, hashes)
+        return self.merge(h, weigh, "norm.weight") @ self.w["head.weight"].T
 
 
 # ---------------------------------------------------------------- the files
