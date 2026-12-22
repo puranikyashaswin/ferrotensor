@@ -4,16 +4,18 @@
 // One query row per head against a KV cache, with the key range cut into
 // chunks so that a long cache fills the GPU. Layout: q/out
 // [batch, num_heads, head_dim], k/v [batch, seq_k, num_kv_heads, head_dim];
-// head_dim is a multiple of 4 and at most 128, and a KV head serves at most
-// FDS_MAX_G query heads. The host passes the visible key range
+// head_dim is a multiple of 4 and at most 128. The query heads of a KV head are
+// taken in `parts` equal parts of at most FDS_MAX_G heads. The host passes the
+// visible key range
 // [k_begin, k_end) (causal offset and window already applied), so no key in
 // a chunk is masked. No mask and no dropout. k and v are f32, or f16 pairs
 // in u32 words (two values per word, the first in the low half, as
 // UnifiedTensor::from_f32_as_f16 stores them) and widened on load; the
 // arithmetic is f32 either way.
 //
-// flash_attention_decode_split: one workgroup per (chunk, KV head, batch).
-// It reads each key and value row once for all query heads of the KV head.
+// flash_attention_decode_split: one workgroup per (chunk, part of a KV head's
+// query heads, batch). It reads each key and value row once for all query heads
+// of its part.
 // A key row is read by FDS_LANES neighbouring threads, one vec4 each, so
 // the loads of a pass are contiguous; the lanes' partial dot products are
 // added through workgroup memory. The chunk's scores stay in workgroup
@@ -32,7 +34,7 @@
 const FDS_THREADS: u32 = 128u;
 const FDS_LANES: u32 = 8u;   // threads that share a key row
 const FDS_KEYS: u32 = 16u;   // keys per pass: FDS_THREADS / FDS_LANES
-const FDS_MAX_G: u32 = 8u;   // query heads per KV head
+const FDS_MAX_G: u32 = 8u;   // query heads per workgroup
 const FDS_MAX_C: u32 = 128u; // keys per chunk
 const FDS_MAX_D4: u32 = 32u; // vec4s of head_dim
 // A sentinel below every score (the maximum of an empty set).
@@ -54,7 +56,7 @@ struct FdsParams {
     chunk: u32,
     chunks: u32,
     scale: f32,
-    _pad0: u32,
+    parts: u32, // workgroups that share a KV head's query heads
     _pad1: u32,
     _pad2: u32,
 };
@@ -64,7 +66,7 @@ struct FdsParams {
 // Chunk max and sum [batch, num_heads, chunks, 2].
 @group(0) @binding(6) var<storage, read_write> fds_ml: array<f32>;
 
-// The scaled queries of the KV head's query heads: [FDS_MAX_G][FDS_MAX_D4].
+// The scaled queries of the part's heads: [FDS_MAX_G][FDS_MAX_D4].
 var<workgroup> fds_q: array<vec4<f32>, 256>;
 // Scores, then softmax weights: [FDS_MAX_G][FDS_MAX_C].
 var<workgroup> fds_sc: array<f32, 1024>;
@@ -83,18 +85,19 @@ fn flash_attention_decode_split(
     let p = fds_params;
     let d_len = p.head_dim;
     let d4 = d_len / 4u;
-    let gsize = p.num_heads / p.num_kv_heads;
+    let gsize = p.num_heads / (p.num_kv_heads * p.parts);
     let batch_idx = wg.z;
-    let kv_idx = wg.y;
+    let kv_idx = wg.y / p.parts;
+    // The part's first query head.
+    let head0 = batch_idx * p.num_heads + wg.y * gsize;
     let chunk_start = p.k_begin + wg.x * p.chunk;
     let chunk_len = min(p.chunk, p.k_end - chunk_start);
 
-    // Queries of this KV head's heads, scaled once.
-    let q_row0 = batch_idx * p.num_heads + kv_idx * gsize;
+    // The part's queries, scaled once.
     for (var i = lid; i < gsize * d4; i += FDS_THREADS) {
         let g = i / d4;
         let c = i % d4;
-        fds_q[g * FDS_MAX_D4 + c] = fds_q_in[(q_row0 + g) * d4 + c] * p.scale;
+        fds_q[g * FDS_MAX_D4 + c] = fds_q_in[(head0 + g) * d4 + c] * p.scale;
     }
     workgroupBarrier();
 
@@ -192,7 +195,7 @@ fn flash_attention_decode_split(
             for (var i = 0u; i < parts; i++) {
                 total += fds_part[(i * gsize + g) * d_len + lid];
             }
-            let bh = batch_idx * p.num_heads + kv_idx * gsize + g;
+            let bh = head0 + g;
             if (p.chunks == 1u) {
                 fds_out[bh * d_len + lid] = total / fds_l[g];
             } else {
@@ -201,7 +204,7 @@ fn flash_attention_decode_split(
         }
     }
     if (lid < gsize && p.chunks > 1u) {
-        let bh = batch_idx * p.num_heads + kv_idx * gsize + lid;
+        let bh = head0 + lid;
         let at = (bh * p.chunks + wg.x) * 2u;
         fds_ml[at] = fds_m[lid];
         fds_ml[at + 1u] = fds_l[lid];

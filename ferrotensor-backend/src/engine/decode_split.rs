@@ -18,7 +18,9 @@ const MIN_CHUNK: u32 = 32;
 // About two per streaming multiprocessor of the A10G. Not tuned yet.
 const FILL_GROUPS: u32 = 160;
 
-/// Most query heads that share one KV head, fixed by the shader's storage.
+/// Most query heads one workgroup takes, fixed by the shader's storage. More
+/// heads on one KV head are cut into parts of at most this many, each with its
+/// own workgroups.
 const MAX_GROUP: u32 = 8;
 
 /// Most head size, a multiple of 4, fixed by the shader's storage.
@@ -45,13 +47,26 @@ pub(super) struct DecodeShape {
     pub(super) seq_k: u32,
 }
 
-/// How a decode call is cut up: the visible keys, the chunk size and count.
+/// How a decode call is cut up: the visible keys, the chunk size and count,
+/// and the equal parts the query heads of a KV head are taken in.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) struct SplitPlan {
     pub(super) k_begin: u32,
     pub(super) k_end: u32,
     pub(super) chunk: u32,
     pub(super) chunks: u32,
+    pub(super) parts: u32,
+}
+
+/// The fewest equal parts of at most [`MAX_GROUP`] query heads each that the
+/// `heads / kv_heads` heads of a KV head make, or `None` when the KV heads do
+/// not divide the heads.
+fn head_parts(heads: u32, kv_heads: u32) -> Option<u32> {
+    if kv_heads == 0 || heads == 0 || !heads.is_multiple_of(kv_heads) {
+        return None;
+    }
+    let group = heads / kv_heads;
+    (group.div_ceil(MAX_GROUP)..=group).find(|&parts| group.is_multiple_of(parts))
 }
 
 /// The keys `[begin, end)` the one query at `opts.causal_offset` sees.
@@ -89,9 +104,7 @@ pub(super) fn plan(
         head_dim,
         seq_k,
     } = shape;
-    if kv_heads == 0 || !heads.is_multiple_of(kv_heads) || heads / kv_heads > MAX_GROUP {
-        return None;
-    }
+    let parts = head_parts(heads, kv_heads)?;
     if head_dim == 0 || head_dim > MAX_HEAD_DIM || !head_dim.is_multiple_of(4) {
         return None;
     }
@@ -108,7 +121,7 @@ pub(super) fn plan(
             let mut c = MAX_CHUNK;
             while visible > MAX_CHUNK
                 && c > MIN_CHUNK
-                && batch * kv_heads * visible.div_ceil(c) < FILL_GROUPS
+                && batch * kv_heads * parts * visible.div_ceil(c) < FILL_GROUPS
             {
                 c /= 2;
             }
@@ -116,11 +129,8 @@ pub(super) fn plan(
         }
     };
     let chunks = visible.div_ceil(chunk);
-    // Grid dimensions: (chunks, kv_heads, batch) and (heads, batch).
-    if [chunks, kv_heads, batch, heads]
-        .iter()
-        .any(|&n| n > MAX_GROUPS)
-    {
+    // Grid dimensions: (chunks, kv_heads * parts, batch) and (heads, batch).
+    if [chunks, batch, heads].iter().any(|&n| n > MAX_GROUPS) {
         return None;
     }
     Some(SplitPlan {
@@ -128,6 +138,7 @@ pub(super) fn plan(
         k_end,
         chunk,
         chunks,
+        parts,
     })
 }
 
@@ -165,9 +176,7 @@ pub(super) fn source(half: bool) -> String {
 /// Whether the split kernel can read the f16 cache of a layer with these
 /// head counts and this head size (the limits of [`plan`], without a length).
 pub(super) fn half_cache_shape_ok(heads: u32, kv_heads: u32, head_dim: u32) -> bool {
-    kv_heads != 0
-        && heads.is_multiple_of(kv_heads)
-        && heads / kv_heads <= MAX_GROUP
+    head_parts(heads, kv_heads).is_some()
         && head_dim != 0
         && head_dim <= MAX_HEAD_DIM
         && head_dim.is_multiple_of(4)
@@ -267,12 +276,12 @@ impl ComputeEngine {
                 plan.chunk,
                 plan.chunks,
                 scale.to_bits(),
-                0,
+                plan.parts,
                 0,
                 0,
             ]),
         );
-        let groups = (plan.chunks, shape.kv_heads, shape.batch);
+        let groups = (plan.chunks, shape.kv_heads * plan.parts, shape.batch);
         if plan.chunks == 1 {
             // The kernel writes the output itself; the partial buffers are unused.
             let (opart, ml) = (dummy_storage(ctx), dummy_storage(ctx));
@@ -383,7 +392,8 @@ impl ComputeEngine {
 #[allow(clippy::panic)]
 mod tests {
     use super::{
-        half_cache_shape_ok, plan, source, visible_keys, AttentionOptions, DecodeShape, SplitPlan,
+        half_cache_shape_ok, head_parts, plan, source, visible_keys, AttentionOptions, DecodeShape,
+        SplitPlan,
     };
 
     fn shape(batch: u32, heads: u32, kv_heads: u32, head_dim: u32, seq_k: u32) -> DecodeShape {
@@ -430,7 +440,8 @@ mod tests {
                 k_begin: 0,
                 k_end: 257,
                 chunk: 128,
-                chunks: 3
+                chunks: 3,
+                parts: 1
             })
         );
         let got = plan(shape(1, 9, 3, 64, 4096), &at(255, true, 0), Some(128));
@@ -455,8 +466,7 @@ mod tests {
     #[test]
     fn the_plan_refuses_what_the_kernel_cannot_run() {
         let ok = at(10, true, 0);
-        // More than 8 query heads per KV head, a head size off 4, over 128.
-        assert_eq!(plan(shape(1, 16, 1, 64, 64), &ok, None), None);
+        // A head size off 4, or over 128, and KV heads that do not divide the heads.
         assert_eq!(plan(shape(1, 2, 2, 6, 64), &ok, None), None);
         assert_eq!(plan(shape(1, 2, 2, 132, 64), &ok, None), None);
         assert_eq!(plan(shape(1, 3, 2, 64, 64), &ok, None), None);
@@ -464,6 +474,38 @@ mod tests {
         assert_eq!(plan(shape(1, 2, 2, 64, 64), &ok, Some(0)), None);
         assert_eq!(plan(shape(1, 2, 2, 64, 64), &ok, Some(129)), None);
         assert_eq!(plan(shape(1, 2, 2, 64, 0), &ok, None), None);
+    }
+
+    #[test]
+    fn many_query_heads_on_a_kv_head_are_taken_in_equal_parts() {
+        for (heads, kv_heads, parts) in [
+            (32, 32, 1),
+            (8, 1, 1),
+            (9, 3, 1),
+            // 16 heads in 2 parts of 8, 12 in 2 of 6, 9 in 3 of 3, 24 in 3 of 8.
+            (32, 2, 2),
+            (12, 1, 2),
+            (9, 1, 3),
+            (24, 1, 3),
+            // A prime number of heads leaves one head a part.
+            (11, 1, 11),
+        ] {
+            assert_eq!(
+                head_parts(heads, kv_heads),
+                Some(parts),
+                "{heads}/{kv_heads}"
+            );
+        }
+        assert_eq!(head_parts(3, 2), None);
+        assert_eq!(head_parts(4, 0), None);
+        assert_eq!(head_parts(0, 1), None);
+        // The parts count as workgroups when the router fills the GPU: 2 KV
+        // heads of 16 query heads, 2048 keys.
+        let got = plan(shape(1, 32, 2, 128, 4096), &at(3000, true, 2048), None);
+        assert_eq!(
+            got.map(|p| (p.k_begin, p.k_end, p.chunk, p.chunks, p.parts)),
+            Some((953, 3001, 32, 64, 2))
+        );
     }
 
     fn validate(src: &str, what: &str, capabilities: naga::valid::Capabilities) {
@@ -536,8 +578,17 @@ mod tests {
 
     #[test]
     fn the_f16_cache_shapes_match_the_plan_limits() {
-        // Group 1, 3, 4, 7 and 8 with head sizes 64 and 128 are served.
-        for (heads, kv_heads) in [(4, 4), (9, 3), (8, 2), (14, 2), (7, 1), (8, 1)] {
+        // Groups of 1, 3, 4, 7, 8, 9 and 16 with head sizes 64 and 128 are served.
+        for (heads, kv_heads) in [
+            (4, 4),
+            (9, 3),
+            (8, 2),
+            (14, 2),
+            (7, 1),
+            (8, 1),
+            (9, 1),
+            (32, 2),
+        ] {
             for head_dim in [64, 128] {
                 assert!(half_cache_shape_ok(heads, kv_heads, head_dim));
                 assert!(plan(
@@ -548,8 +599,7 @@ mod tests {
                 .is_some());
             }
         }
-        // Group 9, an uneven group, no KV heads, and head sizes off 4, zero, over 128.
-        assert!(!half_cache_shape_ok(9, 1, 64));
+        // An uneven group, no KV heads, and head sizes off 4, zero, over 128.
         assert!(!half_cache_shape_ok(3, 2, 64));
         assert!(!half_cache_shape_ok(4, 0, 64));
         assert!(!half_cache_shape_ok(4, 4, 6));

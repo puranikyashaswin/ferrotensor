@@ -5051,14 +5051,18 @@ const SPLIT_RTOL: f32 = 1e-3;
 #[ignore = "needs a GPU; run with --ignored --test-threads=1"]
 fn split_decode_attention_matches_f64_at_the_model_shapes() {
     let _lock = gpu_lock::lock();
-    // GQA ratios 1, 3, 7 and 4: a 4/4 head layout, SmolLM2-135M (9/3),
-    // Qwen2.5-0.5B (14/2) and Llama-3.2-1B (32/8); head sizes 64 and 128;
+    // GQA ratios 1, 3, 7, 4 and 16: a 4/4 head layout, SmolLM2-135M (9/3),
+    // Qwen2.5-0.5B (14/2), Llama-3.2-1B (32/8) and Muse Glimmer 1.5 (32/2,
+    // whose 16 heads take two workgroups); head sizes 64 and 128;
     // key counts around the chunk sizes and the long prompts of the A10G run.
     for (i, n) in [1, 127, 128, 129, 255, 256, 257, 1557, 4096]
         .into_iter()
         .enumerate()
     {
-        for (j, heads) in [(4, 4), (9, 3), (14, 2), (32, 8)].into_iter().enumerate() {
+        for (j, heads) in [(4, 4), (9, 3), (14, 2), (32, 8), (32, 2)]
+            .into_iter()
+            .enumerate()
+        {
             for head_dim in [64, 128] {
                 let c = Decode::causal(n, heads, head_dim);
                 let seed = 9000 + (100 * i + 10 * j + head_dim / 64) as u64;
@@ -5090,7 +5094,7 @@ fn split_decode_attention_keeps_the_window() {
     // above): a one-key window, one inside a chunk, and ones that span chunks.
     for (i, n) in [129, 257, 1557].into_iter().enumerate() {
         for window in [1, 100, 256] {
-            for (heads, head_dim) in [((9, 3), 64), ((4, 4), 128)] {
+            for (heads, head_dim) in [((9, 3), 64), ((4, 4), 128), ((32, 2), 128)] {
                 let c = Decode::causal(n, heads, head_dim).windowed(window);
                 let seed = 9500 + (10 * i + window % 7) as u64;
                 let (got, want) = run_decode(c, None, seed);
@@ -5160,6 +5164,9 @@ fn split_decode_attention_is_exact_at_every_chunk_boundary() {
         (1, (4, 4), 128),
         (1, (8, 1), 64),
         (2, (14, 2), 64),
+        // Parts of 8 heads, with a batch of 2, and of 3 heads.
+        (2, (32, 2), 128),
+        (1, (9, 1), 64),
     ];
     for chunk in [16u32, 48, 128] {
         for (i, n) in [1, 15, 16, 17, 47, 48, 49, 127, 128, 129, 300]
@@ -5189,10 +5196,9 @@ fn split_decode_attention_is_exact_at_every_chunk_boundary() {
 #[ignore = "needs a GPU; run with --ignored --test-threads=1"]
 fn split_decode_attention_refuses_what_it_cannot_run_and_the_router_falls_back() {
     let (_lock, g) = gpu();
-    // 16 query heads on one KV head, a head size off 4 and a chunk over 128 are
-    // outside the kernels; the call records nothing and says so.
+    // A head size off 4 and a chunk over 128 are outside the kernels; the call
+    // records nothing and says so.
     let refused = [
-        (Decode::causal(40, (16, 1), 64), 64),
         (Decode::causal(40, (2, 2), 6), 64),
         (Decode::causal(40, (2, 2), 64), 129),
     ];
@@ -5419,13 +5425,16 @@ fn split_decode_attention_over_an_f16_cache_keeps_the_window() {
 fn split_decode_attention_over_an_f16_cache_is_exact_at_every_chunk_boundary() {
     let _lock = gpu_lock::lock();
     // Chunk sizes 16, 48 and 128 with key counts one either side of each
-    // boundary. The layouts cover GQA ratios 3, 1, 8 and 7 (with a batch of 2,
-    // so the batch stride of the f16 cache is checked).
+    // boundary. The layouts cover GQA ratios 3, 1, 8, 7 and 16 (with a batch of
+    // 2, so the batch stride of the f16 cache is checked) and 9.
     let layouts = [
         (1, (9, 3), 64),
         (1, (4, 4), 128),
         (1, (8, 1), 64),
         (2, (14, 2), 64),
+        // Parts of 8 heads, with a batch of 2, and of 3 heads.
+        (2, (32, 2), 128),
+        (1, (9, 1), 64),
     ];
     for chunk in [16u32, 48, 128] {
         for (i, n) in [1, 15, 16, 17, 47, 48, 49, 127, 128, 129, 300]
@@ -5448,11 +5457,10 @@ fn split_decode_attention_over_an_f16_cache_is_exact_at_every_chunk_boundary() {
 #[ignore = "needs a GPU; run with --ignored --test-threads=1"]
 fn split_decode_attention_refuses_an_f16_cache_it_cannot_read() {
     let (_lock, g) = gpu();
-    // 16 query heads on one KV head, a head size off 4 and a chunk over 128
-    // are outside the kernels. The call records nothing and says so, and the
-    // router widens the cache and runs the earlier kernel instead.
+    // A head size off 4 and a chunk over 128 are outside the kernels. The call
+    // records nothing and says so, and the router widens the cache and runs
+    // the earlier kernel instead.
     let refused = [
-        (Decode::causal(40, (16, 1), 64), 64),
         (Decode::causal(40, (2, 2), 6), 64),
         (Decode::causal(40, (2, 2), 64), 129),
     ];
