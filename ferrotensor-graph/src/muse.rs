@@ -407,6 +407,10 @@ impl MuseModel {
         for (i, layer) in self.layers.iter().enumerate() {
             let cache = cache.map(|c| &c.layers[i]);
             [x, normed] = layer.forward(engine, [&x, &normed], after(i + 1), pos, cache);
+            // The GPU starts on the first layer while the host records the rest.
+            if i == 0 {
+                ctx.flush();
+            }
         }
         normed
     }

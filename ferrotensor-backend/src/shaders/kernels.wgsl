@@ -498,6 +498,7 @@ fn top_k(@builtin(local_invocation_index) lid: u32) {
 var<workgroup> am_key: array<u32, 256>;
 var<workgroup> am_idx: array<u32, 256>;
 
+const AM_STEP: u32 = 8u;
 // A key whose unsigned order is f32::total_cmp's order of the bits.
 fn am_order_key(bits: u32) -> u32 {
     if ((bits & 0x80000000u) != 0u) { return ~bits; }
@@ -514,9 +515,21 @@ fn argmax_rows(@builtin(local_invocation_index) lid: u32,
     // element: 0 is the lowest key, and on equal keys the larger index wins.
     var key = 0u;
     var idx = 0u;
-    for (var i = lid; i < len; i += ROW_WG) {
-        let ki = am_order_key(am_bits[base + i]);
-        if (ki >= key) { key = ki; idx = i; }
+    // Eight loads are on their way at once: a row of logits is hundreds of
+    // steps long, and a thread would wait for global memory at each of them.
+    for (var i0 = lid; i0 < len; i0 += AM_STEP * ROW_WG) {
+        var bits: array<u32, AM_STEP>;
+        for (var s = 0u; s < AM_STEP; s++) {
+            let i = i0 + s * ROW_WG;
+            if (i < len) { bits[s] = am_bits[base + i]; }
+        }
+        for (var s = 0u; s < AM_STEP; s++) {
+            let i = i0 + s * ROW_WG;
+            if (i < len) {
+                let ki = am_order_key(bits[s]);
+                if (ki >= key) { key = ki; idx = i; }
+            }
+        }
     }
     am_key[lid] = key;
     am_idx[lid] = idx;
