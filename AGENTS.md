@@ -80,8 +80,10 @@ the commands); piped input, `--json` and `--plain` keep the line protocol below.
 A `qwen4_moe` model always uses the line chat, in a terminal too, and `--plain` is
 accepted there and changes nothing.
 Without `--max-new-tokens`, `chat` replies with at most 128 new tokens or half of the
-model's positions, whichever is fewer, in every mode; a value you give stays strict
-and exits with 2 when the message cannot fit next to it.
+model's positions, whichever is fewer, in every mode but `--fast`, where it is half of
+`--context`; a value you give stays strict and exits with 2 when the message cannot fit
+next to it. `--fast` is for a `qwen4_moe` pack in `generate` and `chat`: it writes
+replies faster and less exactly, and `docs/qwen4.md` has the measured difference.
 
 `serve` loads one ChatML model once and answers the OpenAI chat completions
 API with the standard library only: `POST /v1/chat/completions` (`messages`,
@@ -177,8 +179,8 @@ is `null`. On an error stdout carries `{"error": "<message>"}` instead.
 | `train` | `steps`, `first_loss`, `final_loss`, `eval_loss_before`, `eval_loss_after` (null without `--eval-data`), `measured_peak_mib`, `seconds`, `out_dir`, `adapter` (null on ranks above 0, which save nothing), and with `--keep-best` only, `best_step` (the step whose adapter was saved), `best_eval_loss` (its held-out loss) and `stopped_early` (true when `--patience` ended the run before the last step; `steps` still counts the steps that ran and `eval_loss_after` is the loss after the last of them), and with `--q4-weights` only, `q4_weights` (`modules`, `skip`, `group`, `tensors`: the 4-bit selection and how many tensors it stored at 4 bits), and with `--q8-weights` only, `q8_weights` (`tensors`: how many tensors it stored at 8 bits), and when the cooperative-matrix kernels run only, `loss_scaler` (`scale`, `skipped_steps`, `f16_overflows`: the dynamic loss scale at the end, the optimizer steps it skipped on overflow, and the matmul workgroups that clamped an input past the f16 range), and with `FERROTENSOR_AUTOTUNE` on in that setting only, `autotune` (`mode`, `seconds` spent on trials, `shapes_tuned`, `shapes_cached`, `shapes_open`, `shapes_settled_at_end`, `budget_exhausted`, `cache_file`), and with `--task dpo` only, `rewards_chosen` and `rewards_rejected` (`dpo_beta` times the log-ratio of the policy to the reference, the mean over the pairs of the last logged window), `reward_accuracy` (the share of those pairs whose chosen reward is above the rejected one) and `dpo_beta`; `first_loss`, `final_loss` and the eval losses are then DPO losses |
 | `eval` | `examples`, `tokens`, `loss`, `perplexity`, `seconds`, `f16_overflows` (staging threads of the cooperative-matrix kernels that went past the f16 range, which made an example run again on the f32 kernels; 0 when none did; absent with `--task dpo`); with `--task dpo`, `examples` counts pairs, `loss` is the DPO loss, `perplexity` is absent, and `rewards_chosen`, `rewards_rejected`, `reward_accuracy` and `dpo_beta` are the means over the whole file |
 | `generate` | `text`, `prompt_tokens`, `new_tokens`, `tokens_per_second` (decode speed: tokens picked after the first per second of decode time, prompt time left out; null when none were), `prefill_seconds` (time to run the prompt), `kv_cache`, `f16_overflows` (as for `eval`, for the pass over the prompt), `draft_tokens_proposed` and `draft_tokens_accepted` (guessed tokens that went into a pass with `--speculate`, and the ones that were the model's own pick; both 0 without it), and with `--profile` only, `profile` (`kernel_timing`, `prefill` and `decode`: see [GPU time by kernel](#gpu-time-by-kernel---profile)) |
-| `generate` (a `qwen4_moe` model) | `text`, `prompt_tokens`, `new_tokens`, `token_ids`, `tokens_per_second`, `prefill_seconds`, `prefill_chunk` (prompt tokens that went through a layer together; 1 is token by token), `expert_slots` (per layer, on the GPU, when the run ended), `slot_resizes` (how often the pool changed its size; 0 with `--expert-slots N`), `slot_sizes` (the slots per layer in order, the start first), `experts` (per layer), `expert_hits`, `expert_misses` |
-| `chat` (a `qwen4_moe` model) | the `chat` keys, then `prefill_chunk`, `experts_per_token`, `expert_slots` (per layer, after the reply) and `slot_resizes` (during this turn) |
+| `generate` (a `qwen4_moe` model) | `text`, `prompt_tokens`, `new_tokens`, `token_ids`, `tokens_per_second`, `prefill_seconds`, `prefill_chunk` (prompt tokens that went through a layer together; 1 is token by token), `expert_slots` (per layer, on the GPU, when the run ended), `slot_resizes` (how often the pool changed its size; 0 with `--expert-slots N`), `slot_sizes` (the slots per layer in order, the start first), `experts` (per layer), `expert_hits`, `expert_misses`; with `--fast` also `fast`: `weight_late` and `weight_left_out` (the share of the routing weight whose experts were added a layer late or not at all), `mb_read_per_token` and `passes` (`rows`, `passes`, `tokens`, `tokens_per_pass`, `ms_per_pass`, `ms_gpu_wait_per_pass`, `ms_drafts_per_pass`, and for the guesses of the `head` and those by `copy`: `passes`, `ran`, `judged` and `right` per depth) |
+| `chat` (a `qwen4_moe` model) | the `chat` keys, then `prefill_chunk`, `experts_per_token`, `expert_slots` (per layer, after the reply) and `slot_resizes` (during this turn); with `--fast` also `fast`, as for `generate` |
 | `chat` | one object per reply, each on its own line: `reply`, `prompt_tokens` (the whole conversation), `cached_tokens` (prompt tokens taken from the KV cache of earlier turns, not run again), `new_tokens`, `tokens_per_second`, `prefill_seconds`, `f16_overflows`, `draft_tokens_proposed` and `draft_tokens_accepted` (as for `generate`; with the kept cache the prefill runs only the uncached tokens) |
 | `merge` | `out_dir`, `merged` (tensors with the adapter added), `copied` (tensors copied byte for byte) |
 | `export-gguf` | `out_file`, `tensors` (tensors in the GGUF file), `merged` (tensors with the `--lora` adapter added; 0 without it); with `--adapter-only`, `adapted` (the weights the adapter changes, each written as a `lora_a` and a `lora_b` tensor) in place of `merged` |
@@ -574,6 +576,9 @@ warning.
   `FERROTENSOR_QWEN4_TINY_PACK` (that checkpoint packed with
   `ferrotensor pack`), `FERROTENSOR_QWEN4_TINY_MODEL` (a tiny checkpoint
   directory with a `tokenizer.json`, for the CLI tests),
+  `FERROTENSOR_QWEN4_DRAFT_FIXTURE` (the tiny checkpoint with a draft head from
+  `scripts/gen_qwen4_draft_fixture.py` and its pack `model.ft.gguf`, for the
+  tests of `--fast`),
   `FERROTENSOR_QWEN4_COMPAT_DIR` (the real `tokenizer-compat` directory) and
   `FERROTENSOR_QWEN4_TOKENIZER_JSON` (the real `tokenizer.json`).
 - No `unwrap`, `expect` or `panic!` outside tests; propagate errors with `?`.
@@ -595,7 +600,9 @@ warning.
   more is also built without bounds checks: each of its accesses has its own
   guard (see `Coop::kernel`), and the `fcntl(F_NOCACHE)` call in
   `ferrotensor-loader/src/nocache.rs`, which makes the reads of expert entries
-  skip the page cache on macOS.
+  skip the page cache on macOS, and `ferrotensor-backend/src/metal.rs`, which
+  makes Metal buffers through wgpu's `as_hal`: buffers in memory that the host
+  writes directly, and a residency set that keeps the weights in memory.
 - A comment says why the code does something. A doc comment is one summary sentence, plus
   `# Errors`, `# Panics` or `# Safety` when they apply.
 - No new dependency without the maintainer's approval. One concern per PR.
