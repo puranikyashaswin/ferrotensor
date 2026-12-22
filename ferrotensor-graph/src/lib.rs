@@ -21,6 +21,7 @@ pub mod fused_decode;
 pub mod lfm;
 pub mod model_builder;
 pub mod muse;
+pub mod muse_draft;
 /// Qwen4 layers: Gated DeltaNet, hyper-connections and the n-gram embedding.
 pub mod qwen4;
 /// Host-side RoPE frequency tables.

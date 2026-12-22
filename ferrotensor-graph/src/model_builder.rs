@@ -41,10 +41,12 @@ use crate::family::{family_spec, FamilySpec, LayerKind, NormKind, Positions};
 use crate::fused::placeholder;
 use crate::lfm::{Lfm2Block, Lfm2Conv, Lfm2LayerOp, Lfm2Model};
 use crate::muse::{MuseBlock, MuseEmbedding, MuseJoined, MuseModel, INT4_GROUP};
+use crate::muse_draft::{DraftBlock, DraftConv, DraftSelector, MuseDraft};
 use crate::{Attention, Embedding, FusedSlot, Linear, LoRAAdapter, RMSNorm, MLP};
 use ferrotensor_autograd::Tensor;
 use ferrotensor_backend::q4::Q4Group;
 use ferrotensor_backend::{ComputeEngine, DType, RopeFreqs, UnifiedTensor, WgpuContext};
+use ferrotensor_loader::draft_config::DraftConfig;
 use ferrotensor_loader::muse_config::MuseTextConfig;
 use ferrotensor_loader::{Lfm2Config, WeightsContext};
 use std::ops::RangeInclusive;
@@ -1394,6 +1396,145 @@ impl<'a> Lfm2ModelBuilder<'a> {
             output_multiplier: muse.output_multiplier,
             logit_cap: muse.final_logit_softcapping,
         })
+    }
+
+    /// The draft head of Muse Glimmer 1.5 from its INT4 checkpoint, for inference
+    /// (see [`crate::muse_draft`]). `draft` holds the fields only a draft head has,
+    /// from [`load_draft_config`](ferrotensor_loader::draft_config::load_draft_config).
+    ///
+    /// # Errors
+    ///
+    /// When a tensor is missing or has the wrong shape, when a projection is not
+    /// INT4, and when the checkpoint holds a tensor the head does not read, such as
+    /// an embedding or an output head of its own.
+    pub fn build_muse_draft(self, draft: &DraftConfig) -> Result<MuseDraft> {
+        let c = &self.config;
+        let (hidden, inter) = (c.hidden_size, c.intermediate_size);
+        let head_dim = c.head_dim.unwrap_or(hidden / c.num_attention_heads.max(1));
+        let (q, kv) = (
+            c.num_attention_heads * head_dim,
+            c.num_key_value_heads.unwrap_or(c.num_attention_heads) * head_dim,
+        );
+        let sized = |name: &str, got: &[usize], want: &[usize]| {
+            if got == want {
+                return Ok(());
+            }
+            Err(BuildError(format!(
+                "{name} has shape {got:?}, expected {want:?}"
+            )))
+        };
+        let limit = self.ctx.profile().max_storage_binding_size;
+        let limit = usize::try_from(limit).unwrap_or(usize::MAX);
+        // The INT4 weights `names` as one, `[inputs, outputs]` in all.
+        let int4 = |names: &[String], want: [usize; 2]| -> Result<Linear> {
+            let name = names.join(", ");
+            let weight = self.muse_joined(names, limit)?.ok_or_else(|| {
+                BuildError(format!(
+                    "{name}: not INT4, or more than the {limit} bytes this device binds at once"
+                ))
+            })?;
+            sized(&name, &weight.weight.data.shape, &want)?;
+            Ok(weight)
+        };
+        let norm = |name: String, n: usize| -> Result<RMSNorm> {
+            let weight = self.load_raw_tensor(&name)?;
+            sized(&name, &weight.data.shape, &[n])?;
+            Ok(RMSNorm::new(weight, c.norm_eps))
+        };
+        let linear = |prefix: String, want: [usize; 2]| -> Result<Linear> {
+            let linear = self.build_linear(&prefix, &prefix, 0)?;
+            sized(&prefix, &linear.weight.data.shape, &want)?;
+            Ok(linear)
+        };
+        let conv = |prefix: String| -> Result<DraftConv> {
+            let name = format!("{prefix}.base_kernel");
+            let (base, shape) = self.read(&name)?;
+            sized(&name, &shape, &[2, 2, hidden])?;
+            Ok(DraftConv {
+                base: UnifiedTensor::new(&self.ctx, &base, &shape),
+                share: linear(
+                    format!("{prefix}.kernel_projection"),
+                    [hidden, 4 * (hidden / draft.conv_group_size)],
+                )?,
+            })
+        };
+        let table = |name: &str| -> Result<UnifiedTensor> {
+            let name = format!("candidate_selector.{name}");
+            let (values, shape) = self.read(&name)?;
+            sized(&name, &shape, &[c.vocab_size, draft.selector_rank])?;
+            Ok(UnifiedTensor::from_f32_as_f16(&self.ctx, &values, &shape))
+        };
+        let of = |l: usize, names: &[&str]| -> Vec<String> {
+            names.iter().map(|n| format!("layers.{l}.{n}")).collect()
+        };
+        let mut layers = Vec::with_capacity(c.num_hidden_layers);
+        for l in 0..c.num_hidden_layers {
+            let at = format!("layers.{l}");
+            layers.push(DraftBlock {
+                input_norm: norm(format!("{at}.input_layernorm.weight"), hidden)?,
+                attention_conv: conv(format!("{at}.attention_conv"))?,
+                qkv: int4(
+                    &of(
+                        l,
+                        &["self_attn.q_proj", "self_attn.k_proj", "self_attn.v_proj"],
+                    ),
+                    [hidden, q + 2 * kv],
+                )?,
+                q_norm: norm(format!("{at}.self_attn.q_norm.weight"), head_dim)?,
+                k_norm: norm(format!("{at}.self_attn.k_norm.weight"), head_dim)?,
+                o_proj: int4(&of(l, &["self_attn.o_proj"]), [q, hidden])?,
+                post_norm: norm(format!("{at}.post_attention_layernorm.weight"), hidden)?,
+                mlp_conv: conv(format!("{at}.mlp_conv"))?,
+                gate_up: match self.muse_joined(&of(l, &["mlp.gate_proj", "mlp.up_proj"]), limit)? {
+                    Some(both) => {
+                        sized(&at, &both.weight.data.shape, &[hidden, 2 * inter])?;
+                        vec![both]
+                    }
+                    None => vec![
+                        int4(&of(l, &["mlp.gate_proj"]), [hidden, inter])?,
+                        int4(&of(l, &["mlp.up_proj"]), [hidden, inter])?,
+                    ],
+                },
+                down_proj: int4(&of(l, &["mlp.down_proj"]), [inter, hidden])?,
+            });
+        }
+        let context_kv: Vec<String> = (0..c.num_hidden_layers)
+            .flat_map(|l| of(l, &["self_attn.k_proj", "self_attn.v_proj"]))
+            .collect();
+        let head = MuseDraft {
+            config: draft.clone(),
+            fc: int4(
+                &["fc".to_string()],
+                [draft.target_layer_ids.len() * hidden, hidden],
+            )?,
+            context_norm: norm("hidden_norm.weight".into(), hidden)?,
+            context_kv: int4(&context_kv, [hidden, 2 * kv * c.num_hidden_layers])?,
+            layers,
+            norm: norm("norm.weight".into(), hidden)?,
+            selector: DraftSelector {
+                hidden: linear(
+                    "candidate_selector.hidden_projection".into(),
+                    [hidden, draft.selector_rank],
+                )?,
+                previous: table("predecessor_codebook")?,
+                next: table("successor_codebook")?,
+            },
+        };
+        let read: std::collections::HashSet<String> =
+            self.weights.tensors_read().into_iter().collect();
+        let mut unread: Vec<&str> = self
+            .weights
+            .tensor_names()
+            .filter(|name| !read.contains(*name))
+            .collect();
+        unread.sort_unstable();
+        if !unread.is_empty() {
+            return Err(BuildError(format!(
+                "the draft head does not read {}",
+                unread.join(", ")
+            )));
+        }
+        Ok(head)
     }
 
     /// Build the complete model, or explain which weight or setting is

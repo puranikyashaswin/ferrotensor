@@ -18,6 +18,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use thiserror::Error;
 
 pub mod admission;
+pub mod draft_config;
 pub mod engram_vocab;
 pub mod expert_store;
 pub mod muse_config;

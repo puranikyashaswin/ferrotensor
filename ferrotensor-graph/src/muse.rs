@@ -105,7 +105,7 @@ impl MuseEmbedding {
 
 /// `parts`, each `[.., n]` for the rows of `x` (`[.., hidden]`), side by side
 /// as `[.., sum of n]`, without a gradient.
-fn join_columns(engine: &ComputeEngine, x: &Tensor, parts: &[Tensor]) -> Tensor {
+pub(crate) fn join_columns(engine: &ComputeEngine, x: &Tensor, parts: &[Tensor]) -> Tensor {
     let width = |t: &Tensor| t.data.shape.last().copied().unwrap_or(0);
     let total = parts.iter().map(width).sum();
     let mut shape = x.data.shape.clone();
