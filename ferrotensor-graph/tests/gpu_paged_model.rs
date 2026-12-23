@@ -294,12 +294,14 @@ fn conversations_with_muse_side_by_side_get_the_logits_they_get_alone() {
 #[test]
 #[ignore = "needs a GPU and FERROTENSOR_QWEN35_TINY_FIXTURE"]
 fn conversations_with_qwen35_side_by_side_get_the_logits_they_get_alone() {
-    let Ok(dir) = std::env::var("FERROTENSOR_QWEN35_TINY_FIXTURE") else {
-        eprintln!("FERROTENSOR_QWEN35_TINY_FIXTURE is not set, nothing to run");
-        return;
-    };
-    let dir = Path::new(&dir);
+    let dirs = std::env::var("FERROTENSOR_QWEN35_TINY_FIXTURE").unwrap_or_default();
     let gpu = common::gpu();
+    for dir in dirs.split(':').filter(|dir| !dir.is_empty()) {
+        qwen35_side_by_side(&gpu, Path::new(dir));
+    }
+}
+
+fn qwen35_side_by_side(gpu: &Gpu, dir: &Path) {
     let (config, text) = load_qwen35_config(&dir.join("config.json")).unwrap();
     let mut weights = WeightsContext::new();
     weights.load_model_dir(dir).unwrap();
@@ -322,16 +324,19 @@ fn conversations_with_qwen35_side_by_side_get_the_logits_they_get_alone() {
             logits: Wanted::Last,
         }];
         let logits = cache.run(&model, &gpu.engine, &mut parts).unwrap();
-        read(&gpu, &logits.unwrap())
+        read(gpu, &logits.unwrap())
     };
-    check("Qwen3.5", &gpu, &model, &whole, 300);
+    check(&dir.display().to_string(), gpu, &model, &whole, 300);
+    if model.state_shapes().is_empty() {
+        return;
+    }
 
     // A state cannot go back: a prompt that parts from the turn before it starts at the
     // state where they part, or anew.
     let mut cache = Conversations::new(&model, &gpu.engine, limits(64 << 20)).unwrap();
     let start = ids(300, 40, 300);
     let prompt = |seed: u64| [&start[..], &ids(20, seed, 300)[..]].concat();
-    let on = (&gpu, &model as &dyn PagedModel, &whole as Whole<'_>);
+    let on = (gpu, &model as &dyn PagedModel, &whole as Whole<'_>);
     let (_, kept, _) = side_by_side(on, &mut cache, &[prompt(41)], 1000);
     assert_eq!(kept, 0);
     // The first prompt that parts from it runs whole, and says where.

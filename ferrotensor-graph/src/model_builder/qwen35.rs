@@ -1,17 +1,27 @@
-//! Builds the text model of Qwen3.5 from a checkpoint (see [`crate::qwen35`]).
+//! Builds the text models of Qwen3.5, and Qwen3 with experts, from a checkpoint (see
+//! [`crate::qwen35`]).
 
 use super::{BuildError, Lfm2ModelBuilder, Result};
 use crate::family::Act;
 use crate::fused::FusedSlot;
-use crate::qwen35::{DeltaNet, HostTable, Mixer, Qwen35Layer, Qwen35Model};
+use crate::qwen35::{
+    widen, DeltaNet, Experts, FeedForward, HostTable, Mixer, Qwen35Layer, Qwen35Model,
+};
 use crate::{Attention, Linear, RMSNorm, MLP};
-use ferrotensor_backend::{DeltaDims, RopeFreqs, UnifiedTensor};
-use ferrotensor_loader::qwen35_config::Qwen35TextConfig;
+use ferrotensor_backend::q4::{quantize_rows, Q4Group};
+use ferrotensor_backend::{
+    DeltaDims, ExpertEncoding, ExpertSlots, RopeFreqs, RowPicks, UnifiedTensor,
+};
+use ferrotensor_loader::qwen35_config::{ExpertsConfig, Qwen35TextConfig};
 use safetensors::Dtype;
+use std::ops::Range;
 
 /// The most bytes of one part of the head, so that the host never holds the f32 values of
 /// a whole large table.
 const HEAD_PART: usize = 1 << 30;
+
+/// Reads the f32 values of a range of a tensor.
+type Values<'a> = &'a dyn Fn(Range<usize>) -> Vec<f32>;
 
 /// The order of the values of a head of `head_dim` whose first `rotary` ones RoPE turns,
 /// value `i` with value `rotary / 2 + i`: those pairs first and then the others, with the
@@ -31,22 +41,25 @@ fn pick_rows(data: &[f32], cols: usize, order: impl Iterator<Item = usize>) -> V
 }
 
 impl Lfm2ModelBuilder<'_> {
-    /// Qwen3.5's text model, for inference over a cache in pages (see [`crate::qwen35`]).
-    /// The tensors are those of the released checkpoint, or of one of the text model
-    /// alone. `text` holds the fields only this family has, from
+    /// The text model of Qwen3.5, with or without experts, or Qwen3 with experts, for
+    /// inference over a cache in pages (see [`crate::qwen35`]). The tensors are those of
+    /// the released checkpoint, or of one of the text model alone. `text` holds the fields only this family has, from
     /// [`load_qwen35_config`](ferrotensor_loader::qwen35_config::load_qwen35_config).
     ///
     /// The storage of the weights follows [`with_f16_weights`](Self::with_f16_weights),
     /// [`with_q4_weights`](Self::with_q4_weights) and
     /// [`with_q8_weights`](Self::with_q8_weights), except for the two projections of a
-    /// Gated DeltaNet that steer its heads: these are small, and stay as they are.
+    /// Gated DeltaNet that steer its heads and for a router: these are small, and stay as
+    /// they are. Experts are in 4 bits where the selection takes them, and in f16 otherwise.
     ///
     /// # Errors
     /// When a tensor is missing or has the wrong shape, when this device cannot run the
     /// layers, and when the builder is to train the model.
     pub fn build_qwen35(self, text: &Qwen35TextConfig) -> Result<Qwen35Model> {
         if self.trainable_base || self.lora_config.is_some() {
-            return Err(BuildError("Qwen3.5 runs for inference only".to_string()));
+            return Err(BuildError(
+                "Qwen3.5 and Qwen3 with experts run for inference only".to_string(),
+            ));
         }
         let c = &self.config;
         if c.hidden_act.as_deref().is_some_and(|act| act != "silu") {
@@ -63,36 +76,47 @@ impl Lfm2ModelBuilder<'_> {
                 Err(e) => Some(Err(e)),
             })
             .ok_or_else(|| BuildError("the checkpoint has no token embeddings".to_string()))??;
-        let d = text.delta;
-        let dims = DeltaDims {
-            key_heads: d.key_heads,
-            value_heads: d.value_heads,
-            key_dim: d.key_dim,
-            value_dim: d.value_dim,
-        };
-        self.engine
-            .delta_rows_ready(&self.ctx, dims, d.taps)
-            .map_err(BuildError)?;
+        let delta = text.delta.map(|d| {
+            let dims = DeltaDims {
+                key_heads: d.key_heads,
+                value_heads: d.value_heads,
+                key_dim: d.key_dim,
+                value_dim: d.value_dim,
+            };
+            (dims, d.taps)
+        });
+        if let Some((dims, taps)) = delta {
+            let ready = self.engine.delta_rows_ready(&self.ctx, dims, taps);
+            ready.map_err(BuildError)?;
+        }
+        let gated = text.gated;
         let mut layers = Vec::with_capacity(c.num_hidden_layers);
         for (l, &recurrent) in text.recurrent.iter().enumerate() {
             let lp = format!("{prefix}.layers.{l}");
-            let mixer = if recurrent {
-                Mixer::Delta(self.delta_net(&format!("{lp}.linear_attn"), dims, d.taps)?)
-            } else {
-                Mixer::Attention(self.gated_attention(&format!("{lp}.self_attn"), text)?)
+            let mixer = match delta.filter(|_| recurrent) {
+                Some((dims, taps)) => {
+                    Mixer::Delta(self.delta_net(&format!("{lp}.linear_attn"), dims, taps)?)
+                }
+                None => Mixer::Attention(self.headed(&format!("{lp}.self_attn"), text)?),
             };
-            let proj = |name: &str| self.build_linear(&format!("{lp}.mlp.{name}"), name, 0);
+            let mlp = match &text.experts {
+                Some(experts) => FeedForward::Experts(self.experts(&format!("{lp}.mlp"), experts)?),
+                None => {
+                    let proj = |name: &str| self.build_linear(&format!("{lp}.mlp.{name}"), name, 0);
+                    FeedForward::Dense(MLP {
+                        gate_proj: Some(proj("gate_proj")?),
+                        up_proj: proj("up_proj")?,
+                        down_proj: proj("down_proj")?,
+                        act: Act::Silu,
+                        fused: FusedSlot::default(),
+                    })
+                }
+            };
             layers.push(Qwen35Layer {
-                input_norm: self.centered(&format!("{lp}.input_layernorm"), None)?,
+                input_norm: self.norm_of(&format!("{lp}.input_layernorm"), gated, None)?,
                 mixer,
-                mlp_norm: self.centered(&format!("{lp}.post_attention_layernorm"), None)?,
-                mlp: MLP {
-                    gate_proj: Some(proj("gate_proj")?),
-                    up_proj: proj("up_proj")?,
-                    down_proj: proj("down_proj")?,
-                    act: Act::Silu,
-                    fused: FusedSlot::default(),
-                },
+                mlp_norm: self.norm_of(&format!("{lp}.post_attention_layernorm"), gated, None)?,
+                mlp,
             });
         }
         let embed_tokens = self.host_table(&format!("{prefix}.embed_tokens.weight"))?;
@@ -104,7 +128,7 @@ impl Lfm2ModelBuilder<'_> {
         Ok(Qwen35Model {
             embed_tokens,
             layers,
-            norm: self.centered(&format!("{prefix}.norm"), None)?,
+            norm: self.norm_of(&format!("{prefix}.norm"), gated, None)?,
             lm_head,
         })
     }
@@ -120,22 +144,23 @@ impl Lfm2ModelBuilder<'_> {
         Ok(data)
     }
 
-    /// The norm `x / rms(x) * (1 + w)` of the hidden size, or of a head whose values stand
-    /// in `order`.
-    fn centered(&self, prefix: &str, order: Option<&[usize]>) -> Result<RMSNorm> {
+    /// The norm `prefix` of the hidden size, or of a head whose values stand in `order`:
+    /// `x / rms(x) * w`, or with `1 + w` where the weights are stored less 1.
+    fn norm_of(&self, prefix: &str, less_one: bool, order: Option<&[usize]>) -> Result<RMSNorm> {
         let n = order.map_or(self.config.hidden_size, <[usize]>::len);
         let w = self.shaped(&format!("{prefix}.weight"), &[n])?;
-        let one_plus: Vec<f32> = match order {
-            Some(order) => order.iter().map(|&i| 1.0 + w[i]).collect(),
-            None => w.iter().map(|w| 1.0 + w).collect(),
+        let more = if less_one { 1.0 } else { 0.0 };
+        let weight: Vec<f32> = match order {
+            Some(order) => order.iter().map(|&i| more + w[i]).collect(),
+            None => w.iter().map(|w| more + w).collect(),
         };
-        let weight = UnifiedTensor::new(&self.ctx, &one_plus, &[n]);
+        let weight = UnifiedTensor::new(&self.ctx, &weight, &[n]);
         Ok(RMSNorm::new(self.wrap(weight), self.config.norm_eps))
     }
 
-    /// Grouped-query attention whose query projection also gives the output gate, head by
-    /// head.
-    fn gated_attention(&self, prefix: &str, text: &Qwen35TextConfig) -> Result<Attention> {
+    /// Grouped-query attention with a norm on each query and key head. The query projection
+    /// of Qwen3.5 also gives the gate of the output, head by head.
+    fn headed(&self, prefix: &str, text: &Qwen35TextConfig) -> Result<Attention> {
         let c = &self.config;
         let (hidden, n_heads) = (c.hidden_size, c.num_attention_heads);
         let num_kv_heads = c.num_key_value_heads.unwrap_or(n_heads);
@@ -143,7 +168,9 @@ impl Lfm2ModelBuilder<'_> {
         let order = paired(head_dim, text.rotary_dim);
         let q_name = format!("{prefix}.q_proj.weight");
         let k_name = format!("{prefix}.k_proj.weight");
-        let both = self.shaped(&q_name, &[2 * n_heads * head_dim, hidden])?;
+        // A head of the query projection has its queries and then its gate.
+        let q_dim = head_dim * (1 + usize::from(text.gated));
+        let both = self.shaped(&q_name, &[n_heads * q_dim, hidden])?;
         let keys = self.shaped(&k_name, &[num_kv_heads * head_dim, hidden])?;
         // Head `h` of `heads`, its values in `order`.
         let heads = |n: usize, each: usize, order: &[usize]| -> Vec<usize> {
@@ -156,8 +183,8 @@ impl Lfm2ModelBuilder<'_> {
             let data = pick_rows(data, hidden, rows.into_iter());
             self.build_linear_from_rows(name, &data, n, hidden, None, module, 0)
         };
-        let q_rows = heads(n_heads, 2 * head_dim, &order);
-        let gate_rows = heads(n_heads, 2 * head_dim, &gate);
+        let q_rows = heads(n_heads, q_dim, &order);
+        let gate_rows = text.gated.then(|| heads(n_heads, q_dim, &gate));
         let k_rows = heads(num_kv_heads, head_dim, &order);
         let turned = text.rotary_dim / 2;
         let freqs: Vec<f32> = (0..head_dim / 2)
@@ -182,13 +209,146 @@ impl Lfm2ModelBuilder<'_> {
             dropout_prob: 0.0,
             rope_theta: text.rope_theta as f32,
             rope_inv_freq: Some(freqs),
-            q_norm: Some(self.centered(&format!("{prefix}.q_norm"), Some(&order))?),
-            k_norm: Some(self.centered(&format!("{prefix}.k_norm"), Some(&order))?),
+            q_norm: Some(self.norm_of(&format!("{prefix}.q_norm"), text.gated, Some(&order))?),
+            k_norm: Some(self.norm_of(&format!("{prefix}.k_norm"), text.gated, Some(&order))?),
             window: None,
             rope: true,
             fused: FusedSlot::default(),
-            out_gate: Some(part(&q_name, &both, gate_rows, "q_proj")?),
+            out_gate: gate_rows
+                .map(|rows| part(&q_name, &both, rows, "q_proj"))
+                .transpose()?,
         })
+    }
+
+    /// The experts of the layer `prefix`, with their router. The released files of Qwen3.5
+    /// have those of a layer in two tensors, and those of Qwen3 each on its own.
+    fn experts(&self, prefix: &str, e: &ExpertsConfig) -> Result<Experts> {
+        let hidden = self.config.hidden_size;
+        if self.q8 {
+            return Err(BuildError(
+                "experts are stored as f16 or in 4 bits, not in 8".to_string(),
+            ));
+        }
+        let name = |part: &str| format!("{prefix}.{part}");
+        let q4 = self.q4_for(&name("experts.weight"), &[hidden, e.inter]);
+        let q4 = q4.map(|q4| q4.group);
+        let encoding = q4.map_or(ExpertEncoding::F16, |group| ExpertEncoding::Q4 {
+            group: group.size() as u32,
+        });
+        let picks = RowPicks {
+            experts: e.count,
+            top_k: e.top_k,
+            shared: e.shared,
+        };
+        let all = e.count + usize::from(e.shared);
+        let slots = ExpertSlots::with_encoding(&self.ctx, all, hidden, e.inter, encoding);
+        let slots = slots.map_err(|e| BuildError(format!("{prefix}: {e}")))?;
+        let ready = self.engine.moe_routed_rows_ready(&self.ctx, &slots, picks);
+        ready.map_err(|e| BuildError(format!("{prefix}: {e}")))?;
+        let (gate_up, down) = (name("experts.gate_up_proj"), name("experts.down_proj"));
+        if self.has(&gate_up)? {
+            let of = |i: usize, n: usize| i * n * hidden * e.inter..(i + 1) * n * hidden * e.inter;
+            let gate_up_shape = [e.count, 2 * e.inter, hidden];
+            self.with_values(&gate_up, &gate_up_shape, &mut |gate_up| {
+                self.with_values(&down, &[e.count, hidden, e.inter], &mut |down| {
+                    (0..e.count).try_for_each(|i| {
+                        self.write_expert(&slots, (i, q4), &gate_up(of(i, 2)), &down(of(i, 1)))
+                    })
+                })
+            })?;
+        }
+        // An expert on its own, or the shared one.
+        let one = |slot: usize, which: String| {
+            let part = |part: &str, shape: [usize; 2]| {
+                self.shaped(&name(&format!("{which}.{part}.weight")), &shape)
+            };
+            let mut gate_up = part("gate_proj", [e.inter, hidden])?;
+            gate_up.extend(part("up_proj", [e.inter, hidden])?);
+            let down = part("down_proj", [hidden, e.inter])?;
+            self.write_expert(&slots, (slot, q4), &gate_up, &down)
+        };
+        if !self.has(&gate_up)? {
+            (0..e.count).try_for_each(|i| one(i, format!("experts.{i}")))?;
+        }
+        let mut router = self.shaped(&name("gate.weight"), &[e.count, hidden])?;
+        if e.shared {
+            one(e.count, "shared_expert".to_string())?;
+            router.extend(self.shaped(&name("shared_expert_gate.weight"), &[1, hidden])?);
+        }
+        let dtype = self.linear_dtype();
+        let router = UnifiedTensor::from_f32_transposed(&self.ctx, &router, all, hidden, dtype);
+        Ok(Experts {
+            router: Linear::new(self.wrap(router)),
+            slots,
+            picks,
+        })
+    }
+
+    /// Calls `with` with a way to read the f32 values of a range of the tensor `name`, which
+    /// must have the shape `want`: the experts of a layer take gigabytes at once.
+    fn with_values(
+        &self,
+        name: &str,
+        want: &[usize],
+        with: &mut dyn FnMut(Values<'_>) -> Result<()>,
+    ) -> Result<()> {
+        let failed = |e: String| BuildError(format!("{name}: {e}"));
+        let stored = self.weights.get_tensor_metadata(name);
+        let stored = stored.map_err(|e| failed(e.to_string()))?;
+        if stored.shape != want {
+            let shape = stored.shape;
+            return Err(failed(format!("shape {shape:?}, expected {want:?}")));
+        }
+        let size = match stored.dtype {
+            Dtype::BF16 | Dtype::F16 => 2,
+            Dtype::F32 => 4,
+            other => return Err(failed(format!("stored as {other:?}"))),
+        };
+        let mut done = Ok(());
+        let read = self.weights.read_bytes(name, |bytes, _| {
+            done = with(&|range| {
+                let mut out = Vec::with_capacity(range.len());
+                widen(
+                    stored.dtype,
+                    &bytes[range.start * size..range.end * size],
+                    &mut out,
+                );
+                out
+            });
+        });
+        read.map_err(|e| failed(e.to_string()))?;
+        done
+    }
+
+    /// Writes an expert into its slot, in f16 or in 4 bits with so many weights to a scale.
+    fn write_expert(
+        &self,
+        slots: &ExpertSlots,
+        (slot, q4): (usize, Option<Q4Group>),
+        gate_up: &[f32],
+        down: &[f32],
+    ) -> Result<()> {
+        let failed = |e: String| BuildError(format!("expert {slot}: {e}"));
+        let Some(group) = q4 else {
+            let written = slots.write_expert_f32(&self.ctx, slot, gate_up, down);
+            return written.map_err(failed);
+        };
+        let (hidden, inter) = (slots.hidden(), slots.inter());
+        let section = ExpertEncoding::q4_section_bytes(hidden, inter, group.size());
+        let mut entry = Vec::with_capacity(slots.slot_bytes());
+        let (gate, up) = gate_up.split_at(inter * hidden);
+        for (i, (part, cols)) in [(gate, hidden), (up, hidden), (down, inter)]
+            .iter()
+            .enumerate()
+        {
+            let words = quantize_rows(part, part.len() / cols, *cols, group);
+            let words = words.map_err(|e| failed(e.to_string()))?;
+            entry.extend_from_slice(bytemuck::cast_slice(&words));
+            entry.resize((i + 1) * section, 0);
+        }
+        slots
+            .write_slot_bytes(&self.ctx, slot, &entry)
+            .map_err(failed)
     }
 
     /// The Gated DeltaNet `prefix`.

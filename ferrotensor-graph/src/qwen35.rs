@@ -1,11 +1,13 @@
-//! Qwen3.5's text model, for inference over a cache in pages ([`crate::paged`]).
+//! Qwen3.5's text models, for inference over a cache in pages ([`crate::paged`]). Qwen3
+//! with experts runs here too: it has the same parts but the recurrence and the gate.
 //!
 //! Each layer is `h = x + mixer(input_norm(x))` and then `h + mlp(mlp_norm(h))`. Three
 //! mixers of four are Gated DeltaNets ([`DeltaNet`]), which keep a state of the whole
 //! sequence. The others are grouped-query attention with an RMSNorm on each query and key
 //! head, RoPE on a quarter of a head and a gate on the output ([`Attention::out_gate`]).
 //! The norms are "centered", `x / rms(x) * (1 + w)`, and the builder stores `1 + w` as the
-//! weight of an ordinary RMSNorm.
+//! weight of an ordinary RMSNorm. The larger models have experts ([`Experts`]) for the
+//! feed-forward, all of them on the GPU.
 //!
 //! The builder reorders the values of a query or key head so that the two of each pair
 //! that RoPE turns stand half a head apart, as in a head that is turned whole; the pairs
@@ -16,7 +18,9 @@ use crate::muse::join_columns;
 use crate::paged::{LayerShape, PagedModel, StateShape, StateStep, Step};
 use crate::{Attention, Linear, RMSNorm, MLP};
 use ferrotensor_autograd::Tensor;
-use ferrotensor_backend::{ComputeEngine, DeltaDims, UnifiedTensor, WgpuContext};
+use ferrotensor_backend::{
+    ComputeEngine, DeltaDims, ExpertSlots, RowPicks, UnifiedTensor, WgpuContext,
+};
 use safetensors::Dtype;
 use std::sync::Arc;
 
@@ -27,6 +31,20 @@ pub struct HostTable {
     pub(crate) bytes: Vec<u8>,
     pub(crate) dtype: Dtype,
     pub(crate) width: usize,
+}
+
+/// Appends the values of `bytes`, stored as `dtype`, to `out`.
+pub(crate) fn widen(dtype: Dtype, bytes: &[u8], out: &mut Vec<f32>) {
+    let pairs = bytes.as_chunks::<2>().0.iter();
+    let fours = bytes.as_chunks::<4>().0.iter();
+    match dtype {
+        Dtype::BF16 => out.extend(pairs.map(|b| {
+            let bits = u32::from(u16::from_le_bytes(*b));
+            f32::from_bits(bits << 16)
+        })),
+        Dtype::F16 => out.extend(pairs.map(|b| half::f16::from_le_bytes(*b).to_f32())),
+        _ => out.extend(fours.map(|b| f32::from_le_bytes(*b))),
+    }
 }
 
 impl HostTable {
@@ -46,26 +64,7 @@ impl HostTable {
     pub(crate) fn values(&self, first: usize, rows: usize, out: &mut Vec<f32>) {
         let row = self.width * self.dtype.size();
         let bytes = &self.bytes[first * row..(first + rows) * row];
-        match self.dtype {
-            Dtype::BF16 => out.extend(bytes.as_chunks::<2>().0.iter().map(|b| {
-                let bits = u32::from(u16::from_le_bytes(*b));
-                f32::from_bits(bits << 16)
-            })),
-            Dtype::F16 => out.extend(
-                bytes
-                    .as_chunks::<2>()
-                    .0
-                    .iter()
-                    .map(|b| half::f16::from_le_bytes(*b).to_f32()),
-            ),
-            _ => out.extend(
-                bytes
-                    .as_chunks::<4>()
-                    .0
-                    .iter()
-                    .map(|b| f32::from_le_bytes(*b)),
-            ),
-        }
+        widen(self.dtype, bytes, out);
     }
 
     /// The rows of `ids` as `[1, ids.len(), width]`.
@@ -154,6 +153,36 @@ pub enum Mixer {
     Delta(DeltaNet),
 }
 
+/// A mixture of experts: every token takes the few that the router likes best, and the
+/// shared one where there is one. All of them stay on the GPU.
+pub struct Experts {
+    /// A logit for each expert, and then the gate of the shared one.
+    pub router: Linear,
+    /// The experts by their number, and then the shared one.
+    pub slots: ExpertSlots,
+    /// How the logits choose.
+    pub picks: RowPicks,
+}
+
+impl Experts {
+    fn forward(&self, engine: &ComputeEngine, x: &Tensor) -> Result<Tensor, String> {
+        let logits = self.router.forward(engine, x);
+        let out = UnifiedTensor::empty(&x.ctx, &x.data.shape);
+        let rows = (&*logits.data, &*x.data);
+        engine.moe_routed_rows(&x.ctx, &self.slots, self.picks, rows, &out)?;
+        Ok(Tensor::frozen(x.ctx.clone(), out))
+    }
+}
+
+/// The feed-forward of a layer.
+#[allow(clippy::large_enum_variant)]
+pub enum FeedForward {
+    /// One for every token.
+    Dense(MLP),
+    /// Experts that the token chooses.
+    Experts(Experts),
+}
+
 /// A layer.
 pub struct Qwen35Layer {
     /// Norm before the mixer.
@@ -163,7 +192,7 @@ pub struct Qwen35Layer {
     /// Norm before the feed-forward.
     pub mlp_norm: RMSNorm,
     /// Feed-forward.
-    pub mlp: MLP,
+    pub mlp: FeedForward,
 }
 
 /// The model, as [`Lfm2ModelBuilder::build_qwen35`] makes it. It runs over a cache in pages
@@ -179,6 +208,15 @@ pub struct Qwen35Model {
     pub norm: RMSNorm,
     /// The projection to the vocabulary, in parts of whole columns.
     pub lm_head: Vec<Linear>,
+}
+
+impl Qwen35Model {
+    /// Whether its feed-forwards are mixtures of experts.
+    #[must_use]
+    pub fn has_experts(&self) -> bool {
+        let experts = |layer: &Qwen35Layer| matches!(layer.mlp, FeedForward::Experts(_));
+        self.layers.iter().any(experts)
+    }
 }
 
 impl PagedModel for Qwen35Model {
@@ -232,7 +270,12 @@ impl PagedModel for Qwen35Model {
             };
             let h = Tensor::add(&x, &mixed, engine);
             let normed = layer.mlp_norm.forward(engine, &h);
-            x = layer.mlp.forward_residual(engine, (&normed, &h), false);
+            x = match &layer.mlp {
+                FeedForward::Dense(mlp) => mlp.forward_residual(engine, (&normed, &h), false),
+                FeedForward::Experts(experts) => {
+                    Tensor::add(&h, &experts.forward(engine, &normed)?, engine)
+                }
+            };
             // The GPU starts on the first layer while the host records the rest.
             if i == 0 {
                 x.ctx.flush();
