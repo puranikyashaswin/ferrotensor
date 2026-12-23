@@ -69,12 +69,12 @@ pub use engine::{
     MuseHeads, MuseRows, PagedHeads, PagedRows, PagedSpan, PendingRoutes, PlacedExperts,
     Q4LaneRows, QkvSplit, Qwen4AttnArgs, Qwen4AttnPath, Qwen4AttnShape, Qwen4IndexArgs,
     Qwen4IndexShape, ResidentArgs, ResidentPicks, ResidentTable, ResolveSlots, RopeFreqs,
-    RopeTableError, RouteLog, RoutedBlock, RowBatch, RowBuffers, RowEntry, StateRows, StateSpan,
-    TableChange, TopAsk, TopRow, AUTOTUNE_ENV, COOP_MIN_ROWS, DEEPSEEK_COPIES, DEEPSEEK_IN_STORE,
-    DEEPSEEK_MIXES, DEEPSEEK_NO_POSITION, DEEPSEEK_PLACES, DELTA_CORE_ROWS, FLAT_MAX_ELEMS,
-    HYPER_MIX_ROWS, LATE_ENTRIES_MAX, LATE_PLACES_MAX, LORA_GROUP_MAX, LORA_GROUP_MAX_RANK,
-    MASKED_CE_SKIP, MAX_ROUTED_EXPERTS, PAGE, QWEN4_MAX_HEAD_DIM, RESIDENT_TOP_K_MAX,
-    SUM_SQUARES_CHUNK,
+    RopeTableError, RouteLog, RoutedBlock, RowBatch, RowBuffers, RowEntry, RowPicks, StateRows,
+    StateSpan, TableChange, TopAsk, TopRow, AUTOTUNE_ENV, COOP_MIN_ROWS, DEEPSEEK_COPIES,
+    DEEPSEEK_IN_STORE, DEEPSEEK_MIXES, DEEPSEEK_NO_POSITION, DEEPSEEK_PLACES, DELTA_CORE_ROWS,
+    FLAT_MAX_ELEMS, HYPER_MIX_ROWS, LATE_ENTRIES_MAX, LATE_PLACES_MAX, LORA_GROUP_MAX,
+    LORA_GROUP_MAX_RANK, MASKED_CE_SKIP, MAX_ROUTED_EXPERTS, PAGE, QWEN4_MAX_HEAD_DIM,
+    RESIDENT_TOP_K_MAX, SUM_SQUARES_CHUNK,
 };
 #[doc(hidden)]
 pub use engine::{

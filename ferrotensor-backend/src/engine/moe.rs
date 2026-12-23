@@ -20,6 +20,11 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::sync::OnceLock;
 
+mod routed_rows;
+
+pub(super) use routed_rows::PickCell;
+pub use routed_rows::RowPicks;
+
 /// The shader of this module.
 pub(super) fn source() -> String {
     with_format(include_str!("../shaders/moe_q4_format.wgsl"))
@@ -1443,8 +1448,19 @@ fn check_experts_rows(
 /// Why slots of [`ExpertEncoding::Fp4`] run one token at a time.
 const NO_FP4_ROWS: &str = "the kernels for several rows do not read experts in FP4";
 
+/// Whether the rows kernels take experts of the sizes of `slots`.
+fn check_layout(slots: &ExpertSlots) -> Result<(), String> {
+    if slots.hidden.is_multiple_of(4) && slots.inter.is_multiple_of(4) {
+        return Ok(());
+    }
+    Err(format!(
+        "experts of {} by {} values: both must be multiples of 4",
+        slots.inter, slots.hidden
+    ))
+}
+
 /// The parameters of a rows kernel: the table section it reads and the first
-/// tile of its wave.
+/// tile of its wave, or the first row that the combine writes.
 fn rows_params(
     ctx: &WgpuContext,
     slots: &ExpertSlots,

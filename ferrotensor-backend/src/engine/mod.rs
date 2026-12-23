@@ -73,7 +73,7 @@ pub use matmul_fused::{FusedA, FusedOut, FusedSpec};
 pub use matvec_q4_fast::Q4FastConfig;
 pub use moe::{
     moe_route, moe_route_skipping, moe_route_sqrt_softplus, ExpertEncoding, ExpertSlots,
-    ExpertStore, MoeBlock, MoeRouting, PlacedExperts, ResolveSlots, RowBuffers,
+    ExpertStore, MoeBlock, MoeRouting, PlacedExperts, ResolveSlots, RowBuffers, RowPicks,
 };
 pub use moe_late::{LateExpert, LateInputs, LATE_ENTRIES_MAX, LATE_PLACES_MAX};
 pub use moe_route_gpu::{
@@ -563,6 +563,8 @@ pub struct ComputeEngine {
     deepseek_text: std::sync::OnceLock<Result<deepseek_text::DeepseekTextKernels, String>>,
     /// The kernels of a Gated DeltaNet layer for the rows of many sequences.
     delta_rows: delta_rows::BuiltDeltaRows,
+    /// The kernels that choose the experts of many rows on the device.
+    moe_picks: moe::PickCell,
     /// The kernels of a key-value cache in pages.
     paged: paged::PagedKernels,
     /// The kernel that picks the best logits of a row; `None` inside when the device
@@ -743,6 +745,7 @@ impl ComputeEngine {
             muse_layer: std::sync::OnceLock::new(),
             deepseek_text: std::sync::OnceLock::new(),
             delta_rows: delta_rows::BuiltDeltaRows::default(),
+            moe_picks: moe::PickCell::new(),
             paged: paged::PagedKernels::default(),
             top_logits: std::sync::OnceLock::new(),
             draft_conv: std::sync::OnceLock::new(),
