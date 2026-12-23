@@ -86,6 +86,7 @@ struct Fields {
     #[serde(default)]
     layer_types: Vec<String>,
     attn_output_gate: Option<bool>,
+    output_gate_type: Option<String>,
     use_sliding_window: Option<bool>,
     rope_parameters: Option<Rope>,
     rope_scaling: Option<serde_json::Value>,
@@ -206,6 +207,11 @@ fn parse(path: &Path, bytes: &[u8]) -> Result<(Lfm2Config, Qwen35TextConfig), Lo
             "attention without an output gate is not supported".into()
         ));
     }
+    // What a recurrent layer does to the gate of its output.
+    let gate = fields.output_gate_type.as_deref().unwrap_or("swish");
+    if !["swish", "silu"].contains(&gate) {
+        return Err(bad(format!("output_gate_type {gate:?} is not supported")));
+    }
     if fields.use_sliding_window == Some(true) {
         return Err(bad("a sliding window is not supported".into()));
     }
@@ -262,6 +268,7 @@ mod tests {
             "layer_types": ["linear_attention", "linear_attention", "linear_attention", "full_attention"],
             "linear_conv_kernel_dim": 4, "linear_key_head_dim": 128, "linear_value_head_dim": 128,
             "linear_num_key_heads": 16, "linear_num_value_heads": 16, "attn_output_gate": true,
+            "output_gate_type": "swish",
             "rope_parameters": {"rope_type": "default", "rope_theta": 10_000_000, "partial_rotary_factor": 0.25,
                 "mrope_interleaved": true, "mrope_section": [11, 11, 10]},
             "tie_word_embeddings": true, "eos_token_id": 248_044
@@ -356,6 +363,7 @@ mod tests {
                 "1 entries for 4 layers",
             ),
             (text(), "num_experts", json!(256), "num_experts_per_tok"),
+            (text(), "output_gate_type", json!("sigmoid"), "sigmoid"),
             (text(), "attn_output_gate", json!(false), "output gate"),
             (
                 text(),

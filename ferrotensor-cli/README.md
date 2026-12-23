@@ -1750,13 +1750,13 @@ The model flags work as in `chat`. The text model of Muse Glimmer 1.5 is served
 as it is released, in BF16 or in Meta's INT4 build, without them; a Qwen4 model
 answers one request after the other (see [the guide](../docs/qwen4.md)).
 
-The text models of Qwen3.5 (and 3.6, which has the same code) and Qwen3 with experts run in
+The text models of Qwen3.5, 3.6 and 3.8, which have one form, and Qwen3 with experts run in
 `serve` only, from the released checkpoint and with `--q4-weights`, `--q8-weights` or
 `--f32-weights` if you like. All experts stay on the GPU, in f16 or in 4 bits: with
 `--q4-weights` the 35B model takes about 20 GB and Qwen3-30B-A3B about 17 GB. Three of four
-layers of Qwen3.5 keep one state of the whole conversation, 20 MB for the 0.8B model and
-50 to 70 MB for the 4B and 35B ones. `--cache-gb` has to hold one for every conversation that
-runs and a few for those that may go on, beside the keys and values.
+layers of Qwen3.5 keep one state of the whole conversation: 20 MB for the 0.8B model, 53 MB
+for the 4B, 66 MB for the 35B and 157 MB for the 27B. `--cache-gb` has to hold one for every
+conversation that runs and a few for those that may go on, beside the keys and values.
 
 `--gpu N` runs the server on another GPU than the one marked in `ferrotensor info`,
 by the number it has there. To answer more people with several GPUs, start a server
