@@ -1702,7 +1702,7 @@ blocks that Qwen and many other models write (the call as JSON or as `<function=
 and from the messages of Muse Glimmer; any other reply is all `content`.
 
 **Many conversations** run at once. Each step of the model takes the next token of every
-reply (at most `--max-batch`, default 32; more requests wait, up to 64 in a queue, and
+reply (at most `--max-batch`, default 32; up to 64 more requests wait, and
 one more gets a 503) and beside them up to `--prompt-step` tokens (default 256) of the
 prompts that are still being read.
 
@@ -1732,7 +1732,11 @@ one reply token gets a 400 with the code `context_length_exceeded`. `--request-t
 one reply may take to generate: when it runs out the reply ends where it is,
 with the finish reason `length` (the OpenAI API says `length` for output that
 was cut off), and a streamed reply still ends with its finish chunk and
-`[DONE]`. The time a request waits in the queue does not count.
+`[DONE]`. The time counts from when the request starts. One that waits for longer than
+that, or whose prompt is not read by then, gets a 503.
+
+A step of the model that fails ends the conversations that had a part in it, with a 500,
+and the others go on. The server itself ends when the GPU is lost.
 
 Errors have the OpenAI shape, `{"error": {"message", "type", "param", "code"}}`,
 with the status 400 (a bad request), 403 (a `Host` or `Origin` that is not
@@ -1755,8 +1759,8 @@ The text models of Qwen3.5, 3.6 and 3.8, which have one form, and Qwen3 with exp
 `--f32-weights` if you like. All experts stay on the GPU, in f16 or in 4 bits: with
 `--q4-weights` the 35B model takes about 20 GB and Qwen3-30B-A3B about 17 GB. Three of four
 layers of Qwen3.5 keep one state of the whole conversation: 20 MB for the 0.8B model, 53 MB
-for the 4B, 66 MB for the 35B and 157 MB for the 27B. `--cache-gb` has to hold one for every
-conversation that runs and a few for those that may go on, beside the keys and values.
+for the 4B, 66 MB for the 35B and 157 MB for the 27B. `--cache-gb` has to hold two for every
+conversation that runs and one for each that may go on, beside the keys and values.
 
 `--gpu N` runs the server on another GPU than the one marked in `ferrotensor info`,
 by the number it has there. To answer more people with several GPUs, start a server

@@ -110,7 +110,8 @@ pub struct ServeArgs {
     #[arg(long, default_value_t = 4096, value_name = "N")]
     max_tokens_cap: usize,
     /// Seconds one reply may take to generate; a longer one ends with the
-    /// finish reason `length`.
+    /// finish reason `length`. A request that waits for as long, or whose prompt takes as
+    /// long to read, ends with an error.
     #[arg(long, default_value_t = 300, value_name = "SECS")]
     request_timeout: u64,
     #[command(flatten)]

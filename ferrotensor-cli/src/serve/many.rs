@@ -14,19 +14,21 @@ use super::drafting::{Curve, Drafted, Drafting};
 use super::format::{ChatFormat, Piece, Prompted, ReplyReader};
 use super::{
     fit_reply, send_api_error, ApiError, ApiResult, ChatRequest, IdGenerator, ReplyTransport,
-    CLIENT_CHECK_TOKENS, REPLY_WRITE_TIMEOUT,
+    CLIENT_CHECK_TOKENS, QUEUE_DEPTH, REPLY_WRITE_TIMEOUT,
 };
 use crate::{unmet, Result};
 use ferrotensor_autograd::Tensor;
-use ferrotensor_backend::{ComputeEngine, TopAsk, TopRow, UnifiedTensor, WgpuContext};
+use ferrotensor_backend::{
+    ComputeEngine, ReadbackError, TopAsk, TopRow, UnifiedTensor, WgpuContext,
+};
 use ferrotensor_graph::paged::{
-    Conversations, Drafter, PagedModel, Part, Proposal, Refused, Sequence, Wanted,
+    CacheLimits, Conversations, Drafter, PagedModel, Part, Proposal, Refused, Sequence, Wanted,
 };
 use ferrotensor_loader::{Sampler, Tokenizer};
 use std::collections::VecDeque;
 use std::io;
 use std::net::TcpStream;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender, SyncSender, TrySendError};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -36,8 +38,32 @@ use std::time::{Duration, Instant};
 /// without a stream is looked at as often.
 const KEEP_ALIVE: Duration = Duration::from_secs(5);
 
+/// A place among the requests that wait, free again when this is dropped.
+struct Place(Arc<AtomicUsize>);
+
+impl Place {
+    /// One of `most` places, of which `taken` counts those in use; `None` when there is
+    /// none.
+    fn take(taken: &Arc<AtomicUsize>, most: usize) -> Option<Self> {
+        let had = taken.fetch_add(1, Ordering::Relaxed);
+        // One too many goes again at once.
+        let place = Self(Arc::clone(taken));
+        (had < most).then_some(place)
+    }
+}
+
+impl Drop for Place {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
 /// A request on its way to the model.
 pub(super) struct Asked {
+    /// Its place among those that wait, until it starts.
+    place: Option<Place>,
+    /// When it came.
+    since: Instant,
     /// The prompt.
     ids: Vec<u32>,
     /// Where the turn of the reply starts in it.
@@ -48,6 +74,9 @@ pub(super) struct Asked {
     /// Set when nobody wants the rest of the reply.
     cancel: Arc<AtomicBool>,
 }
+
+/// What a request is told that finds every place taken.
+const BUSY: &str = "the server is busy; try again";
 
 /// What the model says about a request.
 #[derive(Debug)]
@@ -79,6 +108,8 @@ pub(super) struct End {
 /// What the threads of the connections need to answer chat requests.
 pub(super) struct Desk {
     queue: SyncSender<Asked>,
+    /// The requests that wait, in the queue or with the model.
+    waiting: Arc<AtomicUsize>,
     tokenizer: Arc<Tokenizer>,
     /// The chat format of the model, or `None` for plain ChatML.
     format: Option<ChatFormat>,
@@ -99,6 +130,7 @@ impl Desk {
     ) -> Self {
         Self {
             queue,
+            waiting: Arc::default(),
             tokenizer,
             format,
             turn,
@@ -119,6 +151,10 @@ impl Desk {
     /// Answers `request` on `stream`, from this thread, as the model goes on.
     pub(super) fn answer(&self, request: &ChatRequest, mut stream: TcpStream) -> io::Result<()> {
         stream.set_write_timeout(Some(REPLY_WRITE_TIMEOUT))?;
+        let since = Instant::now();
+        let Some(place) = Place::take(&self.waiting, QUEUE_DEPTH) else {
+            return send_api_error(&mut stream, &ApiError::new(503, BUSY));
+        };
         let fitted = self.encode(&request.prompt).and_then(|ids| {
             let max_new = fit_reply(self.context, ids.len(), request.max_tokens)?;
             Ok((ids, max_new))
@@ -136,6 +172,8 @@ impl Desk {
         let cancel = Arc::new(AtomicBool::new(false));
         let turn = self.turn.and_then(|t| ids.iter().rposition(|id| *id == t));
         let asked = Asked {
+            place: Some(place),
+            since,
             ids,
             turn,
             max_new,
@@ -150,7 +188,7 @@ impl Desk {
         };
         if let Err(refused) = self.queue.try_send(asked) {
             let error = match refused {
-                TrySendError::Full(_) => ApiError::new(503, "the server is busy; try again"),
+                TrySendError::Full(_) => ApiError::new(503, BUSY),
                 TrySendError::Disconnected(_) => ApiError::new(500, "the server is shutting down"),
             };
             return send_api_error(&mut stream, &error);
@@ -257,7 +295,7 @@ pub(super) struct Shares {
     pub(super) conversations: usize,
     /// The most tokens of prompts in a step while replies run.
     pub(super) beside_replies: usize,
-    /// How long one reply may take.
+    /// How long a request may wait, and how long its prompt and its reply may take.
     pub(super) timeout: Duration,
 }
 
@@ -275,6 +313,8 @@ struct Running {
     last: Option<u32>,
     new_tokens: usize,
     deadline: Option<Instant>,
+    /// Whether it has a part in the step that runs.
+    in_step: bool,
     /// What came of the proposals of the draft head.
     end: End,
 }
@@ -436,11 +476,13 @@ impl Floor<'_> {
         Ok(Drafting::new(step, pass))
     }
 
-    /// Answers the requests of `asks` until its senders are gone.
+    /// Answers the requests of `asks` until its senders are gone. A step that fails ends
+    /// the conversations that had a part in it, and the others go on.
     ///
     /// # Errors
     /// When the device is lost.
     pub(super) fn run(mut self, asks: &Receiver<Asked>) -> Result<()> {
+        let ctx = self.ctx;
         let mut waiting: VecDeque<Asked> = VecDeque::new();
         let mut running: Vec<Running> = Vec::new();
         loop {
@@ -451,27 +493,103 @@ impl Floor<'_> {
                 }
             }
             waiting.extend(asks.try_iter());
-            self.admit(&mut waiting, &mut running);
-            let tokens = self.step(&mut running)?;
-            self.settle(&mut running, &tokens);
+            self.admit(&mut waiting, &mut running)?;
+            match ctx.catch_errors(|| self.step(&mut running)) {
+                Ok(Ok(tokens)) => self.settle(&mut running, &tokens),
+                Ok(Err(e)) => {
+                    self.give_up(&mut running, &e.to_string(), e.is::<ReadbackError>())?
+                }
+                Err(e) => self.give_up(&mut running, &e, false)?,
+            }
         }
     }
 
-    /// Starts the requests that wait, in their order, as far as there is room.
-    fn admit(&mut self, waiting: &mut VecDeque<Asked>, running: &mut Vec<Running>) {
-        waiting.retain(|asked| !asked.cancel.load(Ordering::Relaxed));
+    /// Ends the conversations of a step that failed with `error`.
+    ///
+    /// # Errors
+    /// `error`, when the device is `lost` or does not even give back a number.
+    fn give_up(&mut self, running: &mut Vec<Running>, error: &str, lost: bool) -> Result<()> {
+        let probe = || {
+            let one = UnifiedTensor::from_u32(self.ctx, &[1], &[1]);
+            pollster::block_on(one.to_vec(self.ctx))
+        };
+        if lost || !matches!(self.ctx.catch_errors(probe), Ok(Ok(_))) {
+            return Err(error.into());
+        }
+        log::error!("a step failed, and its conversations end: {error}");
+        let reason = error.lines().next().unwrap_or_default();
+        let told = format!("the model could not go on with this conversation: {reason}");
+        // Whoever made it fail had a part in it.
+        let all = running.iter().all(|run| !run.in_step);
+        running.retain_mut(|run| {
+            if !run.in_step && !all {
+                return true;
+            }
+            run.tell(Event::Failed(ApiError::new(500, told.clone())));
+            self.cache.finish(std::mem::take(&mut run.sequence));
+            false
+        });
+        Ok(())
+    }
+
+    /// Starts the cache anew with no more memory than the `bytes` it had, after the device
+    /// refused it more: what it holds is not whole any more, so all conversations end.
+    ///
+    /// # Errors
+    /// When that is too little for any conversation, or the device is lost.
+    fn shrink(&mut self, running: &mut Vec<Running>, bytes: u64, error: &str) -> Result<()> {
+        running.iter_mut().for_each(|run| run.in_step = true);
+        self.give_up(running, error, false)?;
+        let limits = CacheLimits {
+            bytes,
+            ..*self.cache.limits()
+        };
+        self.cache = Conversations::new(self.model, self.engine, limits)?;
+        let context = self.cache.limits().context;
+        log::error!("the cache stays at {bytes} bytes, for conversations of {context} tokens");
+        Ok(())
+    }
+
+    /// Starts the requests that wait, in their order, as far as there is room, and turns
+    /// away those that have waited for too long.
+    ///
+    /// # Errors
+    /// When the cache cannot be made again after the device refused it memory.
+    fn admit(&mut self, waiting: &mut VecDeque<Asked>, running: &mut Vec<Running>) -> Result<()> {
+        let limit = self.shares.timeout;
+        waiting.retain(|asked| {
+            let late = asked.since.elapsed() >= limit;
+            if late {
+                let told = format!("the server was too busy to start within {limit:?}; try again");
+                // A connection that is gone needs no answer.
+                let _ = asked.events.send(Event::Failed(ApiError::new(503, told)));
+            }
+            !late && !asked.cancel.load(Ordering::Relaxed)
+        });
         while running.len() < self.shares.conversations {
-            let Some(asked) = waiting.pop_front() else {
-                return;
+            let Some(mut asked) = waiting.pop_front() else {
+                return Ok(());
             };
             let total = asked.ids.len() + asked.max_new;
             // A block of the draft head goes past the last token.
             let block = self.model.drafter().map_or(0, Drafter::block);
-            let begin = match self.cache.begin(self.engine, &asked.ids, total + block) {
+            let (ctx, had) = (self.ctx, self.cache.bytes());
+            let begin =
+                ctx.catch_errors(|| self.cache.begin(self.engine, &asked.ids, total + block));
+            let begin = match begin {
+                Ok(begin) => begin,
+                Err(e) => {
+                    let told = "the GPU has no memory for this conversation";
+                    let _ = asked.events.send(Event::Failed(ApiError::new(503, told)));
+                    self.shrink(running, had, &e)?;
+                    continue;
+                }
+            };
+            let begin = match begin {
                 Ok(begin) => begin,
                 Err(Refused::Later) => {
                     waiting.push_front(asked);
-                    return;
+                    return Ok(());
                 }
                 Err(Refused::TooLong(_)) => {
                     let error = ApiError::invalid(format!(
@@ -484,6 +602,8 @@ impl Floor<'_> {
                 }
             };
             let at = begin.sequence.len();
+            // Its place is free for another one.
+            asked.place = None;
             let run = Running {
                 deadline: Instant::now().checked_add(self.shares.timeout),
                 sequence: begin.sequence,
@@ -493,12 +613,14 @@ impl Floor<'_> {
                     .filter(|turn| self.cache.has_states() && *turn > at),
                 last: None,
                 new_tokens: 0,
+                in_step: false,
                 end: End::default(),
                 asked,
             };
             run.tell(Event::Started(run.sequence.len()));
             running.push(run);
         }
+        Ok(())
     }
 
     /// The tokens every running conversation gets in the next step, 0 for one that
@@ -569,6 +691,7 @@ impl Floor<'_> {
         let (mut who, mut blocks) = (Vec::new(), Vec::new());
         for (i, run) in running.iter_mut().enumerate() {
             if let Some(last) = run.last.filter(|_| writes(run) && run.room() > 0) {
+                run.in_step = true;
                 who.push(i);
                 blocks.push((&mut run.sequence, last));
             }
@@ -602,6 +725,7 @@ impl Floor<'_> {
     /// Runs one step and samples the new tokens of every reply in it: the place of the
     /// conversation in `running`, and its tokens.
     fn step(&mut self, running: &mut [Running]) -> Result<Vec<(usize, Vec<u32>)>> {
+        running.iter_mut().for_each(|run| run.in_step = false);
         let shares = self.share_out(running);
         let prompts = running
             .iter()
@@ -652,6 +776,7 @@ impl Floor<'_> {
         let mut places = runs.iter().peekable();
         for (i, run) in running.iter_mut().enumerate() {
             if let Some((_, ids, logits)) = places.next_if(|(at, _, _)| *at == i) {
+                run.in_step = true;
                 parts.push(Part {
                     sequence: &mut run.sequence,
                     ids,
@@ -815,10 +940,14 @@ impl Floor<'_> {
                 run.new_tokens += 1;
                 over = run.new_tokens == run.asked.max_new;
             }
-            let late = run.deadline.is_some_and(|at| Instant::now() >= at);
-            run.end.timed_out = !over && late && ids.is_some();
+            let late = !over && run.deadline.is_some_and(|at| Instant::now() >= at);
+            run.end.timed_out = late && run.last.is_some();
             if over || run.end.timed_out {
                 run.tell(Event::End(run.end));
+            } else if late {
+                let limit = self.shares.timeout;
+                let told = format!("the prompt was not read within {limit:?}; try again");
+                run.tell(Event::Failed(ApiError::new(503, told)));
             } else if !run.cancelled() {
                 return true;
             }
@@ -847,14 +976,21 @@ fn shortest(one: &mut dyn FnMut() -> Result<()>) -> Result<f64> {
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
     use super::*;
-    use ferrotensor_backend::DType;
-    use ferrotensor_graph::paged::{CacheLimits, LayerShape, StateShape, Step};
+    use ferrotensor_backend::{wgpu, DType};
+    use ferrotensor_graph::paged::{LayerShape, StateShape, Step};
     use std::cell::Cell;
     use std::ops::Range;
 
     const VOCAB: usize = 40;
     const BLOCK: usize = 8;
     const STOP: u32 = 3;
+
+    /// How a step fails: the model says so, or the device refuses something.
+    #[derive(Clone, Copy)]
+    enum Fault {
+        Said,
+        Device,
+    }
 
     /// A model whose next token depends on the last one and its position alone, and a
     /// draft head that knows it but is wrong at every sixth position.
@@ -863,6 +999,8 @@ mod tests {
         /// Whether it has a layer that keeps a state of the whole sequence.
         states: bool,
         head: bool,
+        /// The step that fails, and how.
+        fault: Option<(usize, Fault)>,
         steps: Cell<usize>,
         passes: Cell<usize>,
     }
@@ -905,6 +1043,20 @@ mod tests {
             outputs: &[u32],
         ) -> std::result::Result<Tensor, String> {
             self.steps.set(self.steps.get() + 1);
+            match self.fault.filter(|(step, _)| *step == self.steps.get()) {
+                Some((_, Fault::Said)) => return Err("this step is not to be".to_string()),
+                Some((_, Fault::Device)) => {
+                    // No buffer can be mapped for reading and be of storage.
+                    let usage = wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::STORAGE;
+                    let _refused = self.ctx.device.create_buffer(&wgpu::BufferDescriptor {
+                        label: None,
+                        size: 4,
+                        usage,
+                        mapped_at_creation: false,
+                    });
+                }
+                None => {}
+            }
             let row = |row: &u32| logits(ids[*row as usize], step.positions[*row as usize]);
             // A step without logits still gives a tensor.
             let rows = if outputs.is_empty() { &[0] } else { outputs };
@@ -994,6 +1146,7 @@ mod tests {
             ctx: ctx.clone(),
             states: false,
             head,
+            fault: None,
             steps: Cell::new(0),
             passes: Cell::new(0),
         };
@@ -1016,6 +1169,8 @@ mod tests {
             let (events, replies) = mpsc::channel();
             let ids = (0..prompt).map(|i| (i * 7 % VOCAB) as u32).collect();
             let asked = Asked {
+                place: None,
+                since: Instant::now(),
                 ids,
                 turn: None,
                 max_new,
@@ -1096,6 +1251,7 @@ mod tests {
                 ctx: ctx.clone(),
                 states,
                 head: false,
+                fault: None,
                 steps: Cell::new(0),
                 passes: Cell::new(0),
             };
@@ -1105,6 +1261,8 @@ mod tests {
                     let (events, replies) = mpsc::channel();
                     let at = ids.iter().rposition(|id| *id == TURN);
                     let asked = Asked {
+                        place: None,
+                        since: Instant::now(),
                         ids,
                         turn: at.filter(|_| turn),
                         max_new: 5,
@@ -1136,5 +1294,171 @@ mod tests {
             });
             assert_eq!(kept, [0, found], "states {states}, turn {turn}");
         }
+    }
+
+    /// What becomes of a request that has a prompt of so many tokens: the tokens of its
+    /// reply, or the status and the message of its error.
+    type Outcome = std::result::Result<usize, (u16, String)>;
+
+    /// Sends a request to `queue` for each of `prompts`, all at once.
+    fn send(queue: &SyncSender<Asked>, prompts: &[usize]) -> Vec<Receiver<Event>> {
+        let ask = |&prompt: &usize| {
+            let (events, replies) = mpsc::channel();
+            let asked = Asked {
+                place: None,
+                since: Instant::now(),
+                ids: (0..prompt).map(|i| (i * 7 % 30 + 8) as u32).collect(),
+                turn: None,
+                max_new: 4,
+                sampler: Sampler::new(0.0, 0, 1.0, None),
+                events,
+                cancel: Arc::new(AtomicBool::new(false)),
+            };
+            assert!(queue.try_send(asked).is_ok());
+            replies
+        };
+        prompts.iter().map(ask).collect()
+    }
+
+    fn outcome(events: &Receiver<Event>) -> Outcome {
+        let mut tokens = 0;
+        for event in events {
+            match event {
+                Event::Started(_) => {}
+                Event::Token(_) => tokens += 1,
+                Event::End(_) => return Ok(tokens),
+                Event::Failed(e) => return Err((e.status, e.message)),
+            }
+        }
+        panic!("the reply has no end");
+    }
+
+    fn known(ctx: &Arc<WgpuContext>, fault: Option<(usize, Fault)>) -> Known {
+        Known {
+            ctx: ctx.clone(),
+            states: true,
+            head: false,
+            fault,
+            steps: Cell::new(0),
+            passes: Cell::new(0),
+        }
+    }
+
+    #[test]
+    #[ignore = "needs a GPU"]
+    fn a_step_that_fails_ends_its_conversations_and_no_others() {
+        let ctx = Arc::new(pollster::block_on(WgpuContext::new()));
+        let engine = ComputeEngine::new(&ctx);
+        for fault in [Fault::Said, Fault::Device] {
+            // The first step reads 256 tokens of the first prompt and none of the second.
+            let model = known(&ctx, Some((1, fault)));
+            let (queue, asks) = mpsc::sync_channel(4);
+            let first = send(&queue, &[300, 310]);
+            let replies = std::thread::spawn(move || {
+                let first: Vec<Outcome> = first.iter().map(outcome).collect();
+                let later = outcome(&send(&queue, &[20])[0]);
+                (first, later)
+            });
+            let ran = floor(&model, &ctx, &engine).run(&asks);
+            ran.expect("the server goes on");
+            let (first, later) = replies.join().expect("the replies");
+            let (status, told) = first[0].clone().expect_err("it had a part in the step");
+            assert_eq!(status, 500);
+            assert!(told.starts_with("the model could not go on"), "{told}");
+            assert!(first[1].is_ok(), "{:?}", first[1]);
+            assert!(later.is_ok(), "{later:?}");
+        }
+        // Without its device a server ends, and says why.
+        let model = known(&ctx, None);
+        let mut floor = floor(&model, &ctx, &engine);
+        let ended = floor.give_up(&mut Vec::new(), "the device is gone", true);
+        assert_eq!(
+            ended.expect_err("no device").to_string(),
+            "the device is gone"
+        );
+        floor
+            .give_up(&mut Vec::new(), "a passing fault", false)
+            .expect("it lives");
+    }
+
+    #[test]
+    #[ignore = "needs a GPU"]
+    fn a_cache_that_gets_no_more_memory_goes_on_with_what_it_had() {
+        let ctx = Arc::new(pollster::block_on(WgpuContext::new()));
+        let engine = ComputeEngine::new(&ctx);
+        let model = known(&ctx, None);
+        let mut floor = floor(&model, &ctx, &engine);
+        let (queue, asks) = mpsc::sync_channel(4);
+        let running_one = send(&queue, &[40]);
+        let (mut waiting, mut running) = (VecDeque::new(), Vec::new());
+        waiting.extend(asks.try_iter());
+        floor.admit(&mut waiting, &mut running).expect("room");
+        assert_eq!(running.len(), 1);
+        let had = 1 << 20;
+        floor
+            .shrink(&mut running, had, "no memory")
+            .expect("a smaller cache");
+        assert!(running.is_empty());
+        assert_eq!(outcome(&running_one[0]).expect_err("it ran").0, 500);
+        assert_eq!(floor.cache.limits().bytes, had);
+        let next = send(&queue, &[300, 20]);
+        drop(queue);
+        floor.run(&asks).expect("the replies");
+        assert!(next.iter().map(outcome).all(|outcome| outcome.is_ok()));
+    }
+
+    #[test]
+    #[ignore = "needs a GPU"]
+    fn requests_that_wait_or_are_read_for_too_long_end_with_an_error() {
+        let ctx = Arc::new(pollster::block_on(WgpuContext::new()));
+        let engine = ComputeEngine::new(&ctx);
+        let model = known(&ctx, None);
+        let run = |timeout: Duration, prompts: &[usize]| {
+            let (queue, asks) = mpsc::sync_channel(4);
+            let replies = send(&queue, prompts);
+            drop(queue);
+            let mut floor = floor(&model, &ctx, &engine);
+            floor.shares.timeout = timeout;
+            floor.shares.conversations = 1;
+            floor.run(&asks).expect("the replies");
+            replies.iter().map(outcome).collect::<Vec<_>>()
+        };
+        // No time at all: none of them even starts.
+        for outcome in run(Duration::ZERO, &[5, 6]) {
+            let (status, told) = outcome.expect_err("it waited");
+            assert_eq!(status, 503);
+            assert!(told.starts_with("the server was too busy"), "{told}");
+        }
+        assert!(run(Duration::from_secs(60), &[5, 6])
+            .iter()
+            .all(Outcome::is_ok));
+        // A prompt in several steps, of which the first takes longer than there is.
+        let (queue, asks) = mpsc::sync_channel(4);
+        let replies = send(&queue, &[900]);
+        drop(queue);
+        let mut floor = floor(&model, &ctx, &engine);
+        let (mut waiting, mut running) = (VecDeque::new(), Vec::new());
+        waiting.extend(asks.try_iter());
+        floor.admit(&mut waiting, &mut running).expect("room");
+        running[0].deadline = Some(Instant::now());
+        let tokens = floor.step(&mut running).expect("a step");
+        floor.settle(&mut running, &tokens);
+        assert!(running.is_empty());
+        let (status, told) = outcome(&replies[0]).expect_err("it was not read");
+        assert_eq!(status, 503);
+        assert!(told.starts_with("the prompt was not read"), "{told}");
+    }
+
+    #[test]
+    fn every_request_that_waits_has_one_of_so_many_places() {
+        let taken = Arc::new(AtomicUsize::new(0));
+        let mut places: Vec<Place> = (0..3).filter_map(|_| Place::take(&taken, 3)).collect();
+        assert_eq!((places.len(), taken.load(Ordering::Relaxed)), (3, 3));
+        assert!(Place::take(&taken, 3).is_none());
+        // One starts or gives up, and there is room for another.
+        places.pop();
+        assert!(Place::take(&taken, 3).is_some_and(|_| Place::take(&taken, 3).is_none()));
+        drop(places);
+        assert_eq!(taken.load(Ordering::Relaxed), 0);
     }
 }
