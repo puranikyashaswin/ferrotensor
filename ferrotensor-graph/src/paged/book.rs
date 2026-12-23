@@ -198,7 +198,7 @@ struct Kept {
     state: Option<u32>,
     /// When it was last used.
     used: u64,
-    /// The turn it belongs to and the tokens of that turn's prompt; `None` for a
+    /// The turn it belongs to and the tokens it has of that turn's prompt; `None` for a
     /// state at a point where conversations part.
     turn: Option<(u64, usize)>,
     /// Whether the conversation has gone on from it.
@@ -543,7 +543,8 @@ impl PageBook {
     /// Keeps the state of `sequence` as it is now for the next turn of its
     /// conversation. A state as a whole has to be copied before the next step.
     pub fn keep(&mut self, sequence: &Sequence) -> Option<StateCopy> {
-        let copy = self.keep_as(sequence, Some((sequence.turn, sequence.prompt)));
+        let prompt = sequence.prompt.min(sequence.len());
+        let copy = self.keep_as(sequence, Some((sequence.turn, prompt)));
         for kept in &mut self.kept {
             let turn = kept.turn.map(|(turn, _)| turn);
             kept.replaced |= turn.is_some() && turn == sequence.before;

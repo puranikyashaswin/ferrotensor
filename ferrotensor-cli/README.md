@@ -1745,6 +1745,12 @@ The model flags work as in `chat`. The text model of Muse Glimmer 1.5 is served
 as it is released, in BF16 or in Meta's INT4 build, without them; a Qwen4 model
 answers one request after the other (see [the guide](../docs/qwen4.md)).
 
+The text models of Qwen3.5 without experts run in `serve` only, from the released
+checkpoint and with `--q4-weights`, `--q8-weights` or `--f32-weights` if you like. Three of
+their four layers keep one state of the whole conversation: 20 MB for the 0.8B model and
+50 MB for the 4B one. `--cache-gb` has to hold one for every conversation that runs and a
+few for those that may go on, beside the keys and values.
+
 `--gpu N` runs the server on another GPU than the one marked in `ferrotensor info`,
 by the number it has there. To answer more people with several GPUs, start a server
 on each, with a `--port` of its own: nothing passes between them, and a conversation

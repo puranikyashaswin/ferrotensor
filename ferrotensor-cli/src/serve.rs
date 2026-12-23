@@ -316,7 +316,7 @@ pub async fn run(args: ServeArgs) -> Result<()> {
     let desk = Desk::new(
         queue,
         Arc::clone(&served.tokenizer),
-        served.format.clone(),
+        (served.format.clone(), served.turn),
         context,
         IdGenerator::new(name.clone()),
     );

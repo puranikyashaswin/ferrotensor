@@ -15,6 +15,7 @@ use ferrotensor_graph::paged::{PagedModel, Place};
 use ferrotensor_loader::chat_template::ChatTemplate;
 use ferrotensor_loader::draft_config::load_draft_config;
 use ferrotensor_loader::muse_config::load_muse_config;
+use ferrotensor_loader::qwen35_config::{load_qwen35_config, QWEN35_MODEL_TYPES};
 use ferrotensor_loader::{Lfm2Config, Tokenizer, WeightsContext};
 use serde::Deserialize;
 use std::path::Path;
@@ -30,6 +31,8 @@ pub(super) struct Served {
     pub(super) format: Option<ChatFormat>,
     /// The ids that end a reply.
     pub(super) stop: Vec<u32>,
+    /// The id that starts a turn, if the model has one.
+    pub(super) turn: Option<u32>,
     pub(super) config: Lfm2Config,
     pub(super) released: Released,
 }
@@ -71,16 +74,14 @@ fn template_source(dir: &Path) -> String {
         .unwrap_or_default()
 }
 
-/// Whether `dir` holds a Muse Glimmer model.
-fn is_muse(dir: &Path) -> bool {
+/// The `model_type` of the model in `dir`.
+fn model_type(dir: &Path) -> Option<String> {
     #[derive(Deserialize)]
     struct Kind {
         model_type: Option<String>,
     }
-    std::fs::read(dir.join("config.json"))
-        .ok()
-        .and_then(|bytes| serde_json::from_slice::<Kind>(&bytes).ok())
-        .is_some_and(|kind| kind.model_type.as_deref() == Some("muse_glimmer"))
+    let bytes = std::fs::read(dir.join("config.json")).ok()?;
+    serde_json::from_slice::<Kind>(&bytes).ok()?.model_type
 }
 
 /// Loads the model that `args` name.
@@ -89,10 +90,11 @@ fn is_muse(dir: &Path) -> bool {
 /// [`Unmet`](crate::Unmet) with a sentence that says why a model cannot be served.
 pub(super) async fn load(args: &ServeArgs) -> Result<Served> {
     let dir = model_id::resolve_model(&args.model.model).ok();
-    let muse = dir.as_deref().filter(|dir| is_muse(dir));
-    let (model, ctx, engine, tokenizer, config) = match muse {
-        Some(dir) => load_muse(args, dir).await?,
-        None => load_llama(args).await?,
+    let kind = dir.as_deref().and_then(model_type).unwrap_or_default();
+    let (model, ctx, engine, tokenizer, config) = match dir.as_deref() {
+        Some(dir) if kind == "muse_glimmer" => load_muse(args, dir).await?,
+        Some(dir) if QWEN35_MODEL_TYPES.contains(&&*kind) => load_qwen35(args, dir).await?,
+        _ => load_llama(args).await?,
     };
     let (released, template) = match dir.as_deref().filter(|dir| dir.is_dir()) {
         Some(dir) => (Released::of(dir)?, ChatTemplate::from_dir(dir)?),
@@ -116,6 +118,7 @@ pub(super) async fn load(args: &ServeArgs) -> Result<Served> {
     stop.extend(token("<|endoftext|>"));
     // It closes a turn of ChatML even when the config names another token.
     stop.extend(chatml.filter(|_| format.is_none() || source.contains("<|im_end|>")));
+    let turn = token("<|im_start|>");
     // The tokenizer only guesses its end token, by the usual names or as id 2.
     if stop.is_empty() {
         stop.push(tokenizer.eos_token_id);
@@ -129,6 +132,7 @@ pub(super) async fn load(args: &ServeArgs) -> Result<Served> {
         tokenizer: Arc::new(tokenizer),
         format,
         stop,
+        turn,
         config,
         released,
     })
@@ -145,14 +149,7 @@ type Loaded = (
 /// A model of the Llama, Mistral, Qwen2, Qwen3 or GPT-2 family, with an adapter if one
 /// is given.
 async fn load_llama(args: &ServeArgs) -> Result<Loaded> {
-    if args.activations != Activations::Full {
-        return Err(unmet("--activations is supported for Muse Glimmer only"));
-    }
-    if args.draft.is_some() {
-        return Err(unmet(
-            "--draft is supported for Muse Glimmer only: no other model has a draft head here",
-        ));
-    }
+    refuse(args, "this model")?;
     let base = load_base(&args.model, KernelTiming::Off).await?;
     let meta = args.lora.as_deref().map(adapter_metadata).transpose()?;
     let model = build_model(&base, meta.as_ref(), false)?;
@@ -167,6 +164,50 @@ async fn load_llama(args: &ServeArgs) -> Result<Loaded> {
         config,
         ..
     } = base;
+    Ok((Box::new(model), ctx, engine, tokenizer, config))
+}
+
+/// Refuses what only a model of the Llama family or only Muse Glimmer has.
+fn refuse(args: &ServeArgs, model: &str) -> Result<()> {
+    if args.activations != Activations::Full {
+        return Err(unmet("--activations is supported for Muse Glimmer only"));
+    }
+    if args.draft.is_some() {
+        return Err(unmet(format!(
+            "--draft is supported for Muse Glimmer only: {model} has no draft head here"
+        )));
+    }
+    Ok(())
+}
+
+/// The text model of Qwen3.5, without experts.
+async fn load_qwen35(args: &ServeArgs, dir: &Path) -> Result<Loaded> {
+    refuse(args, "Qwen3.5")?;
+    if args.lora.is_some() {
+        return Err(unmet("--lora is not supported for Qwen3.5"));
+    }
+    let (config, text) = load_qwen35_config(&dir.join("config.json"))?;
+    let tokenizer = Tokenizer::from_file(dir.join("tokenizer.json")).map_err(unmet)?;
+    let mut weights = WeightsContext::new();
+    weights.load_model_dir(dir)?;
+    let (ctx, engine) = open_device(&args.model, KernelTiming::Off).await?;
+    eprintln!("device: {}", ctx.adapter_info());
+    eprintln!(
+        "model:  {} ({} layers, hidden {}, vocab {})",
+        dir.display(),
+        config.num_hidden_layers,
+        config.hidden_size,
+        config.vocab_size
+    );
+    let mut builder = Lfm2ModelBuilder::new(ctx.clone(), engine.clone(), &weights, config.clone())
+        .with_f16_weights(!args.model.f32_weights)
+        .with_q8_weights(args.model.q8_weights);
+    if let Some(q4) = args.model.q4_selection() {
+        builder = builder.with_q4_selection(q4);
+    }
+    let model = builder
+        .build_qwen35(&text)
+        .map_err(|e| unmet(e.to_string()))?;
     Ok((Box::new(model), ctx, engine, tokenizer, config))
 }
 

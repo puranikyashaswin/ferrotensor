@@ -63,7 +63,7 @@ pub use crate::family::Architecture;
 /// `key` is case-insensitive: `all` is every weight but the token
 /// embedding, `full` every weight, `embed` (or `embedding`) the token
 /// embedding and the learned position embedding of GPT-2, `attn` (or `attention`) the attention or LFM2 attention
-/// blocks, `mlp` the MLPs (`mlp` in Llama blocks, `feed_forward` in LFM2),
+/// blocks and the Gated DeltaNets of Qwen3.5, `mlp` the MLPs (`mlp` in Llama blocks, `feed_forward` in LFM2),
 /// `head` the `lm_head`, `layers.N` the blocks of layer `N` and
 /// `layers.A-B` those of layers `A` to `B` inclusive. Any other key matches
 /// the names that contain it, such as `q_proj` or `norm`.
@@ -76,7 +76,7 @@ pub fn module_matches(key: &str, name: &str) -> bool {
         "all" => return !name.contains("embed_tokens"),
         "full" => return true,
         "embed" | "embedding" => &["embed_tokens", "embed_positions"],
-        "attn" | "attention" => &["self_attn"],
+        "attn" | "attention" => &["self_attn", "linear_attn"],
         "mlp" => &[".mlp.", ".feed_forward."],
         "head" => &["lm_head"],
         other => return name.contains(other),

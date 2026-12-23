@@ -40,6 +40,8 @@ const KEEP_ALIVE: Duration = Duration::from_secs(5);
 pub(super) struct Asked {
     /// The prompt.
     ids: Vec<u32>,
+    /// Where the turn of the reply starts in it.
+    turn: Option<usize>,
     max_new: usize,
     sampler: Sampler,
     events: Sender<Event>,
@@ -80,6 +82,8 @@ pub(super) struct Desk {
     tokenizer: Arc<Tokenizer>,
     /// The chat format of the model, or `None` for plain ChatML.
     format: Option<ChatFormat>,
+    /// The token that starts a turn, if the model has one.
+    turn: Option<u32>,
     /// The most positions of a conversation.
     context: usize,
     ids: IdGenerator,
@@ -89,7 +93,7 @@ impl Desk {
     pub(super) fn new(
         queue: SyncSender<Asked>,
         tokenizer: Arc<Tokenizer>,
-        format: Option<ChatFormat>,
+        (format, turn): (Option<ChatFormat>, Option<u32>),
         context: usize,
         ids: IdGenerator,
     ) -> Self {
@@ -97,6 +101,7 @@ impl Desk {
             queue,
             tokenizer,
             format,
+            turn,
             context,
             ids,
         }
@@ -129,8 +134,10 @@ impl Desk {
         }
         let (events, replies) = mpsc::channel();
         let cancel = Arc::new(AtomicBool::new(false));
+        let turn = self.turn.and_then(|t| ids.iter().rposition(|id| *id == t));
         let asked = Asked {
             ids,
+            turn,
             max_new,
             sampler: Sampler::new(
                 request.temperature,
@@ -260,6 +267,10 @@ struct Running {
     sequence: Sequence,
     /// Where its prompt parts from that of another conversation.
     branch: Option<usize>,
+    /// Where the turn of the reply starts, for a model whose states cannot go back. The
+    /// next prompt of the conversation often parts from this one right after that, since
+    /// templates leave out the reasoning of earlier turns.
+    turn: Option<usize>,
     /// The last token of the reply, which the next step runs.
     last: Option<u32>,
     new_tokens: usize,
@@ -472,10 +483,14 @@ impl Floor<'_> {
                     continue;
                 }
             };
+            let at = begin.sequence.len();
             let run = Running {
                 deadline: Instant::now().checked_add(self.shares.timeout),
                 sequence: begin.sequence,
                 branch: begin.branch,
+                turn: asked
+                    .turn
+                    .filter(|turn| self.cache.has_states() && *turn > at),
                 last: None,
                 new_tokens: 0,
                 end: End::default(),
@@ -503,11 +518,11 @@ impl Floor<'_> {
                     return 1;
                 }
                 let mut take = r.pending().min(left);
-                // The state where prompts part is kept, so a step ends there.
-                if let Some(branch) = r.branch {
-                    let at = r.sequence.len();
-                    if at < branch {
-                        take = take.min(branch - at);
+                // The states where prompts part are kept, so a step ends there.
+                let at = r.sequence.len();
+                for keep in [r.branch, r.turn].into_iter().flatten() {
+                    if at < keep {
+                        take = take.min(keep - at);
                     }
                 }
                 left -= take;
@@ -769,7 +784,10 @@ impl Floor<'_> {
     fn settle(&mut self, running: &mut Vec<Running>, tokens: &[(usize, Vec<u32>)]) {
         for (i, ids) in tokens {
             let run = &mut running[*i];
-            if run.last.is_none() && self.keep {
+            // A state that cannot go back serves the next prompt from the start of this
+            // turn, where it is kept below, and hardly ever from here.
+            let kept = self.cache.has_states() && run.asked.turn.is_some();
+            if run.last.is_none() && self.keep && !kept {
                 self.cache.keep(self.engine, &run.sequence);
             }
             run.last = ids.last().copied();
@@ -782,6 +800,10 @@ impl Floor<'_> {
             if run.branch == Some(run.sequence.len()) && self.keep {
                 self.cache.keep_branch(self.engine, &run.sequence);
                 run.branch = None;
+            }
+            if run.turn == Some(run.sequence.len()) && self.keep {
+                self.cache.keep(self.engine, &run.sequence);
+                run.turn = None;
             }
             let mut over = false;
             for id in ids.into_iter().flatten() {
@@ -826,7 +848,7 @@ fn shortest(one: &mut dyn FnMut() -> Result<()>) -> Result<f64> {
 mod tests {
     use super::*;
     use ferrotensor_backend::DType;
-    use ferrotensor_graph::paged::{CacheLimits, LayerShape, Step};
+    use ferrotensor_graph::paged::{CacheLimits, LayerShape, StateShape, Step};
     use std::cell::Cell;
     use std::ops::Range;
 
@@ -838,6 +860,8 @@ mod tests {
     /// draft head that knows it but is wrong at every sixth position.
     struct Known {
         ctx: Arc<WgpuContext>,
+        /// Whether it has a layer that keeps a state of the whole sequence.
+        states: bool,
         head: bool,
         steps: Cell<usize>,
         passes: Cell<usize>,
@@ -866,6 +890,11 @@ mod tests {
                 window: None,
                 device: 0,
             }])
+        }
+
+        fn state_shapes(&self) -> Vec<StateShape> {
+            let shape = StateShape { values: [4, 8] };
+            self.states.then_some(shape).into_iter().collect()
         }
 
         fn forward_step(
@@ -930,29 +959,18 @@ mod tests {
         }
     }
 
-    /// The replies to some requests that come at once, how each ended, and the steps and
-    /// passes that it took.
-    fn replies(
-        (ctx, engine): (&Arc<WgpuContext>, &ComputeEngine),
-        head: bool,
-    ) -> (Vec<(Vec<u32>, End)>, usize, usize) {
-        let model = Known {
-            ctx: ctx.clone(),
-            head,
-            steps: Cell::new(0),
-            passes: Cell::new(0),
-        };
+    fn floor<'a>(model: &'a Known, ctx: &'a WgpuContext, engine: &'a ComputeEngine) -> Floor<'a> {
         let limits = CacheLimits {
             bytes: 16 << 20,
             context: 1000,
             chunk: 256,
             dtype: DType::FP32,
         };
-        let mut floor = Floor {
-            model: &model,
+        Floor {
+            model,
             ctx,
             engine,
-            cache: Conversations::new(&model, engine, limits).expect("a cache"),
+            cache: Conversations::new(model, engine, limits).expect("a cache"),
             stop: vec![STOP],
             shares: Shares {
                 conversations: 4,
@@ -963,7 +981,23 @@ mod tests {
             vocab: VOCAB,
             overflows: 0,
             drafting: None,
+        }
+    }
+
+    /// The replies to some requests that come at once, how each ended, and the steps and
+    /// passes that it took.
+    fn replies(
+        (ctx, engine): (&Arc<WgpuContext>, &ComputeEngine),
+        head: bool,
+    ) -> (Vec<(Vec<u32>, End)>, usize, usize) {
+        let model = Known {
+            ctx: ctx.clone(),
+            states: false,
+            head,
+            steps: Cell::new(0),
+            passes: Cell::new(0),
         };
+        let mut floor = floor(&model, ctx, engine);
         floor.warm_up().expect("it runs");
         assert_eq!(floor.drafting.is_some(), head);
         if head {
@@ -983,6 +1017,7 @@ mod tests {
             let ids = (0..prompt).map(|i| (i * 7 % VOCAB) as u32).collect();
             let asked = Asked {
                 ids,
+                turn: None,
                 max_new,
                 sampler: Sampler::new(temperature, top_k, 0.9, Some(prompt as u64)),
                 events,
@@ -1046,5 +1081,60 @@ mod tests {
             passes > 0 && fewer < steps,
             "{fewer} steps and {passes} passes, not {steps} steps"
         );
+    }
+
+    /// Two turns of a conversation whose template shows a reply without the tokens that
+    /// opened it, as those of reasoning models do.
+    #[test]
+    #[ignore = "needs a GPU"]
+    fn a_state_that_cannot_go_back_is_kept_where_the_next_prompt_parts() {
+        const TURN: u32 = 7;
+        let ctx = Arc::new(pollster::block_on(WgpuContext::new()));
+        let engine = ComputeEngine::new(&ctx);
+        for (states, turn, found) in [(true, true, 500), (true, false, 0), (false, true, 501)] {
+            let model = Known {
+                ctx: ctx.clone(),
+                states,
+                head: false,
+                steps: Cell::new(0),
+                passes: Cell::new(0),
+            };
+            let (queue, asks) = mpsc::sync_channel(4);
+            let found_by = move |queue: SyncSender<Asked>| {
+                let ask = |ids: Vec<u32>| -> Vec<Event> {
+                    let (events, replies) = mpsc::channel();
+                    let at = ids.iter().rposition(|id| *id == TURN);
+                    let asked = Asked {
+                        ids,
+                        turn: at.filter(|_| turn),
+                        max_new: 5,
+                        sampler: Sampler::new(0.0, 0, 1.0, None),
+                        events,
+                        cancel: Arc::new(AtomicBool::new(false)),
+                    };
+                    assert!(queue.try_send(asked).is_ok());
+                    replies.iter().collect()
+                };
+                let start: Vec<u32> = (0..500).map(|i| 8 + i % 30).collect();
+                let open = [TURN, 1, 2];
+                // The second prompt has a reply without what opened it, and more.
+                let prompts = [
+                    [&start[..], &open].concat(),
+                    [&start[..], &[TURN, 20, 21], &open].concat(),
+                ];
+                prompts.map(|prompt| match ask(prompt).first() {
+                    Some(Event::Started(kept)) => *kept,
+                    other => panic!("{other:?}"),
+                })
+            };
+            let kept = std::thread::scope(|scope| {
+                let asking = scope.spawn(move || found_by(queue));
+                floor(&model, &ctx, &engine)
+                    .run(&asks)
+                    .expect("the replies");
+                asking.join().expect("both replies")
+            });
+            assert_eq!(kept, [0, found], "states {states}, turn {turn}");
+        }
     }
 }
