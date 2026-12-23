@@ -18,6 +18,7 @@ mod decode_matvec_nk;
 mod decode_matvec_wide;
 mod decode_split;
 mod deepseek_text;
+mod delta_rows;
 mod draft_conv;
 mod elementwise;
 mod embedding_half;
@@ -59,6 +60,7 @@ pub use deepseek_text::{
     DeepseekRounding, DeepseekStream, DeepseekVectors, DEEPSEEK_COPIES, DEEPSEEK_IN_STORE,
     DEEPSEEK_MIXES, DEEPSEEK_NO_POSITION, DEEPSEEK_PLACES,
 };
+pub use delta_rows::{StateRows, StateSpan};
 pub use draft_conv::DraftConvArgs;
 pub use elementwise::ExpGateError;
 pub use flash_coop::FLASH_COOP_ENV;
@@ -559,6 +561,8 @@ pub struct ComputeEngine {
     /// What the layers of DeepSeek-V4.1-Flash have between their products, compiled on the
     /// first use.
     deepseek_text: std::sync::OnceLock<Result<deepseek_text::DeepseekTextKernels, String>>,
+    /// The kernels of a Gated DeltaNet layer for the rows of many sequences.
+    delta_rows: delta_rows::BuiltDeltaRows,
     /// The kernels of a key-value cache in pages.
     paged: paged::PagedKernels,
     /// The kernel that picks the best logits of a row; `None` inside when the device
@@ -738,6 +742,7 @@ impl ComputeEngine {
             fused_decode: std::sync::OnceLock::new(),
             muse_layer: std::sync::OnceLock::new(),
             deepseek_text: std::sync::OnceLock::new(),
+            delta_rows: delta_rows::BuiltDeltaRows::default(),
             paged: paged::PagedKernels::default(),
             top_logits: std::sync::OnceLock::new(),
             draft_conv: std::sync::OnceLock::new(),

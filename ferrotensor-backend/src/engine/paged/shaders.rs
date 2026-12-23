@@ -15,7 +15,7 @@ const KEYS: u32 = PAGE as u32;
 const MAX_HEADS: u32 = 16;
 
 /// Most values of a head.
-const MAX_HEAD_DIM: u32 = 128;
+const MAX_HEAD_DIM: u32 = 256;
 
 /// Most partial sums the outputs of a page are added up in.
 const MAX_SUMS: u32 = 4;
@@ -317,7 +317,7 @@ mod tests {
         for half in [false, true] {
             validate("the rows", &rows_source(half));
             // Query heads on a KV head and values of a head: Muse Glimmer 1.5, Llama
-            // 3 and Qwen3, SmolLM2, multi-query attention, and small test models.
+            // 3 and Qwen3, SmolLM2, multi-query attention, small test models, and Qwen3.5.
             for shape in [
                 (16, 128),
                 (4, 128),
@@ -326,6 +326,7 @@ mod tests {
                 (48, 64),
                 (2, 8),
                 (5, 96),
+                (4, 256),
             ] {
                 for bytes in [16_384, 32_768, 49_152] {
                     for most in [None, Some(8)] {
@@ -340,7 +341,7 @@ mod tests {
                 }
             }
         }
-        for shape in [(0, 64), (4, 0), (4, 130), (4, 256)] {
+        for shape in [(0, 64), (4, 0), (4, 130), (4, 260)] {
             assert_eq!(Variant::of(shape, false, 49_152, None), None, "{shape:?}");
         }
     }

@@ -29,6 +29,7 @@ pub mod nocache;
 pub mod pack;
 pub mod q4pack;
 pub mod q8side;
+pub mod qwen35_config;
 pub mod qwen4_config;
 pub mod qwen4_names;
 mod release;

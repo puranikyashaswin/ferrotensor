@@ -89,26 +89,33 @@ impl Layout {
     /// The most pages of each pool within the limits, and the longest sequence that has
     /// room in them, given the bytes of a page of each pool and the pages that a sequence
     /// needs; `None` when there is no room for any. Several pools divide the memory as a
-    /// conversation of a usual length does, and each is held to its part, so that none
-    /// takes what the others need.
+    /// conversation of a usual length does, which keeps `kept` pages of each beside those
+    /// of its running sequence, and each is held to its part, so that none takes what the
+    /// others need. `most` is the most pages that a pool can have on the device.
     pub(super) fn divide(
         limits: &CacheLimits,
-        (bytes, most): (&[u64], usize),
+        (bytes, most): (&[u64], &[usize]),
+        kept: &[usize],
         need: impl Fn(usize) -> Vec<usize>,
     ) -> Option<(Vec<usize>, usize)> {
+        let with_kept = |context: usize| -> Vec<usize> {
+            let need = need(context);
+            need.iter().zip(kept).map(|(n, kept)| n + kept).collect()
+        };
         let taken = |need: &[usize]| -> u64 {
             let each = need.iter().zip(bytes).map(|(&n, b)| n as u64 * b);
             each.sum()
         };
         let usual = longest(limits.context.min(USUAL), |context| {
-            let need = need(context);
-            taken(&need) <= limits.bytes && need.iter().all(|&n| n <= most)
+            let need = with_kept(context);
+            taken(&need) <= limits.bytes && need.iter().zip(most).all(|(n, most)| n <= most)
         });
-        let one = need(usual);
+        let one = with_kept(usual);
         let all = u128::from(taken(&one).max(1));
         let caps: Vec<usize> = one
             .iter()
-            .map(|&n| {
+            .zip(most)
+            .map(|(&n, &most)| {
                 let cap = u128::from(limits.bytes) * n as u128 / all;
                 usize::try_from(cap).unwrap_or(usize::MAX).min(most)
             })
@@ -230,8 +237,10 @@ mod tests {
             dtype: DType::FP16,
         };
         let sized = PageBook::new(&layout.groups, &[0; 2], limits.chunk);
-        let (caps, context) =
-            Layout::divide(&limits, (&bytes, usize::MAX), |c| sized.need(c)).expect("room");
+        let (caps, context) = Layout::divide(&limits, (&bytes, &[usize::MAX; 2]), &[0; 2], |c| {
+            sized.need(c)
+        })
+        .expect("room");
         assert!(context > 400_000, "{context}");
         let taken: u64 = caps.iter().zip(&bytes).map(|(&n, b)| n as u64 * b).sum();
         assert!(
@@ -288,7 +297,9 @@ mod tests {
             dtype: DType::FP16,
         };
         let page: Vec<u64> = vec![1_703_936, 2_621_440];
-        let divide = |bytes| Layout::divide(&limits(bytes), (&page, usize::MAX), |c| sized.need(c));
+        let most = [usize::MAX; 2];
+        let need = |c| sized.need(c);
+        let divide = |bytes| Layout::divide(&limits(bytes), (&page, &most), &[0; 2], need);
         // A page of every group is 4 of the first pool and one of the second.
         assert_eq!(divide(9_000_000), None);
         let (caps, context) = divide(10_000_000).expect("a page");
@@ -298,7 +309,7 @@ mod tests {
             context: 300,
             ..limits(1 << 40)
         };
-        let divided = Layout::divide(&short, (&page, usize::MAX), |c| sized.need(c));
+        let divided = Layout::divide(&short, (&page, &most), &[0; 2], need);
         assert_eq!(divided.expect("room").1, 300);
     }
 }
