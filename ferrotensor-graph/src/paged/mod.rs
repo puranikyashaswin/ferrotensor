@@ -11,8 +11,8 @@
 //! [`PagedModel`].
 //!
 //! A layer whose output depends on one state of the whole sequence, which every token
-//! changes, has such a state for each sequence beside the pages ([`StateShape`]). A step
-//! over such layers cannot be taken back or run again.
+//! changes, has such a state for each sequence beside the pages ([`StateShape`]). The
+//! tokens of a step over such layers have to be taken all or not at all.
 
 mod book;
 mod layout;
@@ -612,17 +612,17 @@ impl Conversations {
         let span = |&(sequence, rows): &(&Sequence, usize)| {
             if !sequence.in_step() {
                 return Err(
-                    "the state of a sequence has gone through more tokens than the sequence: a step of this model cannot be taken in part"
+                    "the state of a sequence is behind its tokens: a step of this model cannot be taken in part"
                         .to_string(),
                 );
             }
-            let place = sequence
-                .state()
+            let [from, to] = sequence
+                .states()
                 .ok_or_else(|| "a sequence was not begun in this cache".to_string())?;
             Ok(StateSpan {
                 rows,
-                place,
-                fresh: sequence.is_empty(),
+                from: (!sequence.is_empty()).then_some(from),
+                to,
             })
         };
         let spans = parts.iter().map(span).collect::<Result<Vec<_>, _>>()?;
@@ -663,8 +663,8 @@ impl Conversations {
     /// Puts the tokens of `parts` through `model` in one step, and returns the logits
     /// that the parts ask for, a row each, in order; `None` when none does. The
     /// sequences go on with [`advance`](Self::advance); without it the same step can run
-    /// again, over the same places. Where layers keep a state of the whole sequence, that
-    /// holds for its first step only, and later ones have to be taken as they ran.
+    /// again, over the same places. Where layers keep a state of the whole sequence, a
+    /// step has to be taken as it ran.
     ///
     /// # Errors
     /// A sentence when a sequence of `parts` was not begun here, or cannot go on.
@@ -695,8 +695,7 @@ impl Conversations {
             }
         }
         for part in parts.iter_mut() {
-            let tokens = part.sequence.len() + part.ids.len();
-            part.sequence.has_seen(tokens);
+            part.sequence.ran(part.ids.len());
         }
         let step = Step {
             cache: &self.cache,
@@ -761,7 +760,7 @@ impl Conversations {
             self.book.extend(sequence, ids.len());
             self.book.advance(sequence, ids);
         }
-        sequence.has_seen(sequence.len());
+        sequence.pretend();
     }
 
     /// Makes places for the state of a whole sequence that is to be kept, up to the part of

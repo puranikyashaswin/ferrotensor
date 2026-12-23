@@ -121,7 +121,7 @@ fn side_by_side(
             });
         }
         let mut logits = cache.run(model, &gpu.engine, &mut parts).unwrap();
-        if parts.len() == 3 && !cache.has_states() {
+        if parts.len() == 3 {
             // A step can run again until its tokens are taken.
             logits = cache.run(model, &gpu.engine, &mut parts).unwrap();
         }
@@ -351,7 +351,7 @@ fn qwen35_side_by_side(gpu: &Gpu, dir: &Path) {
     cache.run(&model, &gpu.engine, &mut parts).unwrap();
     cache.advance(&mut sequence, &start);
     cache.keep_branch(&gpu.engine, &sequence);
-    // A step that was not taken as it ran cannot be followed by another.
+    // A step can run again, but when it is not taken as it ran none can follow.
     let more = ids(5, 43, 300);
     let mut parts = [Part {
         sequence: &mut sequence,
@@ -359,6 +359,13 @@ fn qwen35_side_by_side(gpu: &Gpu, dir: &Path) {
         logits: Wanted::None,
     }];
     cache.run(&model, &gpu.engine, &mut parts).unwrap();
+    cache.run(&model, &gpu.engine, &mut parts).unwrap();
+    cache.advance(&mut sequence, &more[..3]);
+    let mut parts = [Part {
+        sequence: &mut sequence,
+        ids: &more[3..],
+        logits: Wanted::None,
+    }];
     assert!(cache.run(&model, &gpu.engine, &mut parts).is_err());
     cache.finish(sequence);
     // The next ones go on from the state that was kept there.

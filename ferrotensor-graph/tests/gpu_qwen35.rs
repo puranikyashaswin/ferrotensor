@@ -3,10 +3,10 @@
 //!
 //! ```text
 //! for kind in qwen3_5 qwen3_5_moe qwen3_moe; do
-//!   python3 scripts/qwen35_reference.py /tmp/$kind $kind
+//!   python3 scripts/qwen35_reference.py FIXTURES/$kind $kind
 //! done
 //! FERROTENSOR_RUN_GPU_TESTS=1 \
-//! FERROTENSOR_QWEN35_TINY_FIXTURE=/tmp/qwen3_5:/tmp/qwen3_5_moe:/tmp/qwen3_moe \
+//! FERROTENSOR_QWEN35_TINY_FIXTURE=FIXTURES/qwen3_5:FIXTURES/qwen3_5_moe:FIXTURES/qwen3_moe \
 //!   cargo test -p ferrotensor-graph --test gpu_qwen35 -- --ignored --test-threads=1 --nocapture
 //! ```
 //!

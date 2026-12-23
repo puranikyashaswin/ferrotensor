@@ -2,16 +2,18 @@
 // GATED DELTANET FOR THE ROWS OF MANY SEQUENCES
 // ============================================================================
 // The rows of a step belong to any number of sequences, one sequence after the
-// other, and each sequence has a place of its own in the two tensors that a layer
+// other, and each sequence has places of its own in the two tensors that a layer
 // keeps: the last inputs of its convolution and its recurrent matrices. A table from
-// the host says of every sequence [first row, rows, place, 1 when it starts here, so
-// that its state counts as zeros]. The arithmetic is f32.
+// the host says of every sequence [first row, rows, the place of its state before them
+// or DR_NONE when it starts here, the place for its state after them], so that a step
+// can run again. The arithmetic is f32.
 //
 // delta_rows.rs writes the constants, and the lines that go through a column of the
 // state: a thread holds its column in registers from the first row of its sequence to
 // the last, so a prompt reads and writes the state once and not once a token.
 
 %DR_SHAPE%
+const DR_NONE: u32 = 0xffffffffu;
 
 fn dr_silu(x: vec4<f32>) -> vec4<f32> {
     return x / (vec4<f32>(1.0) + exp(-clamp(x, vec4<f32>(-80.0), vec4<f32>(80.0))));
@@ -33,13 +35,15 @@ fn delta_conv(@builtin(local_invocation_index) lid: u32, @builtin(workgroup_id) 
     let c = wg.x * 64u + lid;
     if (c >= channels) { return; }
     let own = dc_table[wg.y];
-    let state = own.z * (DR_TAPS - 1u) * channels + c;
+    let fresh = own.z == DR_NONE;
+    let state = select(own.z, own.w, fresh) * (DR_TAPS - 1u) * channels + c;
+    let after = own.w * (DR_TAPS - 1u) * channels + c;
     var w: array<vec4<f32>, DR_TAPS>;
     // The inputs that the convolution sees, the oldest first.
     var past: array<vec4<f32>, DR_TAPS>;
     for (var k = 0u; k < DR_TAPS; k++) { w[k] = dc_w[k * channels + c]; }
     for (var k = 1u; k < DR_TAPS; k++) {
-        past[k] = select(dc_state[state + (k - 1u) * channels], vec4<f32>(0.0), own.w == 1u);
+        past[k] = select(dc_state[state + (k - 1u) * channels], vec4<f32>(0.0), fresh);
     }
     for (var t = own.x; t < own.x + own.y; t++) {
         for (var k = 1u; k < DR_TAPS; k++) { past[k - 1u] = past[k]; }
@@ -48,7 +52,7 @@ fn delta_conv(@builtin(local_invocation_index) lid: u32, @builtin(workgroup_id) 
         for (var k = 0u; k < DR_TAPS; k++) { sum += w[k] * past[k]; }
         dc_out[t * channels + c] = dr_silu(sum);
     }
-    for (var k = 1u; k < DR_TAPS; k++) { dc_state[state + (k - 1u) * channels] = past[k]; }
+    for (var k = 1u; k < DR_TAPS; k++) { dc_state[after + (k - 1u) * channels] = past[k]; }
 }
 
 // --- 2. The gated delta rule ---
@@ -87,8 +91,10 @@ fn delta_rule(@builtin(local_invocation_index) lid: u32, @builtin(workgroup_id) 
     let width = 2u * key_heads * DR_K4 + heads * (DR_VALUES / 4u);
     let v_at = 2u * key_heads * DR_K4 + (h * DR_VALUES + j) / 4u;
     let mine = j < DR_VALUES;
-    let at = ((own.z * heads + h) * DR_VALUES + min(j, DR_VALUES - 1u)) * DR_K4;
-    let fresh = own.w == 1u;
+    let column = h * DR_VALUES + min(j, DR_VALUES - 1u);
+    let fresh = own.z == DR_NONE;
+    let at = (select(own.z, own.w, fresh) * heads * DR_VALUES + column) * DR_K4;
+    let after = (own.w * heads * DR_VALUES + column) * DR_K4;
 %DR_LOAD%
     for (var t0 = 0u; t0 < own.y; t0 += DD_ROWS) {
         for (var i = lid; i < DD_ROWS * DR_K4; i += 64u) {

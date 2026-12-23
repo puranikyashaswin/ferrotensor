@@ -174,11 +174,12 @@ fn sequences_of_a_step_give_what_each_gives_alone() {
         let want: Vec<Vec<f64>> = sequences.iter().map(|s| reference(&layer, s)).collect();
         let [weight, heads, norm] = [&layer.weight, &layer.heads, &layer.norm]
             .map(|v| UnifiedTensor::new(&ctx, v, &[v.len()]));
-        // Five places, of which the sequences have three; what lies there does not count.
-        let places = [4u32, 0, 2];
+        // Each sequence goes back and forth between two places of its own. What lies there
+        // at the start does not count, and the seventh place is nobody's.
+        let mut places = [[4u32, 1], [0, 5], [2, 6]];
         let full = |each: usize| {
-            let stale = vec![7.0f32; 5 * each];
-            UnifiedTensor::new(&ctx, &stale, &[5, each])
+            let stale = vec![7.0f32; 7 * each];
+            UnifiedTensor::new(&ctx, &stale, &[7, each])
         };
         let (past, state) = (full((taps - 1) * channels), full(width * key_dim));
         // The rows of each sequence in each step.
@@ -190,8 +191,8 @@ fn sequences_of_a_step_give_what_each_gives_alone() {
                 .iter()
                 .map(|&s| StateSpan {
                     rows: step[s],
-                    place: places[s],
-                    fresh: at[s] == 0,
+                    from: (at[s] > 0).then_some(places[s][0]),
+                    to: places[s][1],
                 })
                 .collect();
             let rows = StateRows::new(&ctx, &spans).unwrap();
@@ -212,15 +213,18 @@ fn sequences_of_a_step_give_what_each_gives_alone() {
                 UnifiedTensor::empty(&ctx, &[n, width]),
             );
             let shape = (dims, taps);
-            engine
-                .delta_conv(&ctx, &rows, shape, (&x, &weight), &past, &qkv)
-                .unwrap();
-            engine
-                .delta_rule(&ctx, &rows, shape, (&qkv, &ba, &heads), &state, &core)
-                .unwrap();
-            engine
-                .delta_norm(&ctx, &rows, shape, (&core, &z), (&norm, EPS), &out)
-                .unwrap();
+            // The second time gives the same, since the first left the states before it.
+            for _ in 0..2 {
+                engine
+                    .delta_conv(&ctx, &rows, shape, (&x, &weight), &past, &qkv)
+                    .unwrap();
+                engine
+                    .delta_rule(&ctx, &rows, shape, (&qkv, &ba, &heads), &state, &core)
+                    .unwrap();
+                engine
+                    .delta_norm(&ctx, &rows, shape, (&core, &z), (&norm, EPS), &out)
+                    .unwrap();
+            }
             let got = pollster::block_on(out.to_vec(&ctx)).unwrap();
             let mut row = 0;
             for &s in &of {
@@ -233,17 +237,13 @@ fn sequences_of_a_step_give_what_each_gives_alone() {
                     row += 1;
                 }
                 at[s] += step[s];
+                places[s].reverse();
             }
         }
         assert_eq!(at, [37, 5, 21]);
-        // Nobody wrote to the places between.
         let left = pollster::block_on(state.to_vec(&ctx)).unwrap();
-        for place in [1, 3] {
-            let each = width * key_dim;
-            assert!(left[place * each..(place + 1) * each]
-                .iter()
-                .all(|&x| x == 7.0));
-        }
+        let each = width * key_dim;
+        assert!(left[3 * each..4 * each].iter().all(|&x| x == 7.0));
     }
 }
 
@@ -254,10 +254,17 @@ fn a_place_belongs_to_one_sequence() {
     let ctx = pollster::block_on(WgpuContext::new());
     let span = |place| StateSpan {
         rows: 1,
-        place,
-        fresh: true,
+        from: None,
+        to: place,
+    };
+    let after = |from: u32, to: u32| StateSpan {
+        from: Some(from),
+        ..span(to)
     };
     assert!(StateRows::new(&ctx, &[span(1), span(1)]).is_err());
+    assert!(StateRows::new(&ctx, &[after(0, 1), after(1, 2)]).is_err());
     assert!(StateRows::new(&ctx, &[]).is_err());
     assert_eq!(StateRows::new(&ctx, &[span(1), span(0)]).unwrap().len(), 2);
+    let two = StateRows::new(&ctx, &[after(0, 1), after(3, 2)]);
+    assert_eq!(two.unwrap().len(), 2);
 }

@@ -1,6 +1,7 @@
 //! The kernels of a Gated DeltaNet layer for the rows of many sequences in one step (see
-//! delta_rows.wgsl). The state of each sequence has a place of its own in the tensors of
-//! the layer, and [`StateRows`] says which rows belong to which.
+//! delta_rows.wgsl). The states of the sequences have places in the tensors of the layer:
+//! a step reads each at one and writes what comes of it to another, so that it can run
+//! again. [`StateRows`] says which rows belong to which.
 
 use super::muse_layer::{holds, to_u32};
 use super::{immediate_params, uniform, ComputeEngine, DeltaDims, Kernel};
@@ -14,11 +15,15 @@ use std::sync::{Arc, Mutex, PoisonError};
 pub struct StateSpan {
     /// The rows: one of a sequence that decodes, more of a prompt.
     pub rows: usize,
-    /// The place of its state in the tensors of every layer.
-    pub place: u32,
-    /// Whether it starts here, so that whatever the place holds does not count.
-    pub fresh: bool,
+    /// The place of its state before them in the tensors of every layer, or `None` when it
+    /// starts here.
+    pub from: Option<u32>,
+    /// The place for its state after them.
+    pub to: u32,
 }
+
+/// The place that no state has, fixed by the shader.
+const NO_PLACE: u32 = u32::MAX;
 
 /// Which rows of a step belong to which sequence, and where the states of these are, on
 /// the device.
@@ -34,10 +39,14 @@ impl StateRows {
     /// The rows of `spans`, one sequence after the other.
     ///
     /// # Errors
-    /// When there are no rows, when two sequences have one place, and when a number does
-    /// not fit in a `u32`.
+    /// When there are no rows, when a sequence writes to a place that another one reads or
+    /// writes, and when a number does not fit in a `u32`.
     pub fn new(ctx: &WgpuContext, spans: &[StateSpan]) -> Result<Self, String> {
-        let mut places: Vec<u32> = spans.iter().map(|span| span.place).collect();
+        let mut places: Vec<u32> = Vec::with_capacity(2 * spans.len());
+        for span in spans {
+            places.push(span.to);
+            places.extend(span.from.filter(|from| *from != span.to));
+        }
         places.sort_unstable();
         if places.windows(2).any(|pair| pair[0] == pair[1]) {
             return Err("two sequences of a step have their states in one place".to_string());
@@ -48,8 +57,8 @@ impl StateRows {
             words.extend([
                 to_u32(rows)?,
                 to_u32(span.rows)?,
-                span.place,
-                u32::from(span.fresh),
+                span.from.unwrap_or(NO_PLACE),
+                span.to,
             ]);
             rows += span.rows;
         }
@@ -153,7 +162,7 @@ impl DeltaShape {
                 "                s_{n} = s_{n} * decay + dd_k[base + {n}u] * change; out += dot(s_{n}, dd_q[base + {n}u]);"
             )
         });
-        let store = lines(&|n| format!("        dd_state[at + {n}u] = s_{n};"));
+        let store = lines(&|n| format!("        dd_state[after + {n}u] = s_{n};"));
         include_str!("../shaders/delta_rows.wgsl")
             .replace("%DR_SHAPE%", &shape)
             .replace("%DR_LOAD%\n", &load)
@@ -213,8 +222,8 @@ impl ComputeEngine {
     /// The causal convolution of every channel of `x` (`[rows, channels]`) over the inputs
     /// of its own sequence, then silu: `out[t][c] = silu(sum_k weight[k][c]
     /// x[t - taps + 1 + k][c])`, with `weight` of shape `[taps, channels]`. The shape of `state` is
-    /// `[places, taps - 1, channels]`: the inputs before the first row, and afterwards those
-    /// before the next one.
+    /// `[places, taps - 1, channels]`: the inputs before the first row of a sequence at the
+    /// one place, and afterwards those before its next one at the other.
     ///
     /// # Errors
     /// When a tensor has the wrong size, and as [`delta_rows_ready`](Self::delta_rows_ready).
