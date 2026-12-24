@@ -217,7 +217,8 @@ To check your GPU in one command, `ferrotensor info --check` lists the adapters
 wgpu can see and runs the matmul, softmax and RMSNorm kernels against a CPU
 reference ([details](docs/testing-on-your-gpu.md)). It exits with code 2 when the
 adapter it would use is a software rasteriser (llvmpipe, lavapipe or WARP) and
-says so; `--allow-software` runs the check there too.
+says so; `--allow-software` runs the check there too. On Windows it also names a
+GPU that Windows lists and no backend could open.
 
 ### On Linux
 
