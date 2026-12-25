@@ -816,8 +816,12 @@ impl Device {
     pub async fn gpu_async() -> Option<Self> {
         // WGPU_BACKEND (e.g. "vulkan", "metal", "dx12", "gl") restricts the backends tried.
         // WGPU_DX12_COMPILER ("dxc" or "fxc") picks the DX12 shader compiler.
+        // The flag variables of wgpu count too, so with
+        // WGPU_ALLOW_UNDERLYING_NONCOMPLIANT_ADAPTER=1 this device is the one
+        // that `ferrotensor info` lists.
         let mut desc = wgpu::InstanceDescriptor::new_without_display_handle();
         desc.backends = wgpu::Backends::from_env().unwrap_or(wgpu::Backends::all());
+        desc.flags = wgpu::InstanceFlags::from_build_config().with_env();
         desc.backend_options = wgpu::BackendOptions::from_env_or_default();
         let instance = wgpu::Instance::new(desc);
         let adapter = instance

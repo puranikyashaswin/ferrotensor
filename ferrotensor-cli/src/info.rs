@@ -119,6 +119,15 @@ pub fn run(args: InfoArgs) -> Result<Exit, Box<dyn std::error::Error>> {
     } else {
         "ok"
     };
+    // Under WSL2 the GPU has no Vulkan driver of its own; it is reached
+    // through Direct3D 12, by Mesa's OpenGL or its Dozen Vulkan driver.
+    let mut hints = Vec::new();
+    if (software || selected.is_none()) && adapters::under_wsl() {
+        hints.push(
+            "under WSL2 the GPU is reached through Direct3D 12: set GALLIUM_DRIVER=d3d12 and MESA_D3D12_DEFAULT_ADAPTER_NAME to a part of the GPU's name (for example NVIDIA) for OpenGL on it, or WGPU_ALLOW_UNDERLYING_NONCOMPLIANT_ADAPTER=1 for Mesa's Dozen Vulkan driver"
+                .to_string(),
+        );
+    }
     let failure = if adapters.is_empty() {
         Some((Exit::Unmet, "no GPU adapter found".to_string()))
     } else if let Some(failed) = failed {
@@ -154,6 +163,7 @@ pub fn run(args: InfoArgs) -> Result<Exit, Box<dyn std::error::Error>> {
             "status": status,
             "hidden_adapters": hidden.iter().map(hidden_json).collect::<Vec<_>>(),
             "warnings": warnings,
+            "hints": hints,
         });
         if let Some((_, message)) = &failure {
             out["error"] = json!(message);
@@ -212,6 +222,9 @@ pub fn run(args: InfoArgs) -> Result<Exit, Box<dyn std::error::Error>> {
         }
         for w in &warnings {
             println!("warning: {w}");
+        }
+        for h in &hints {
+            println!("hint: {h}");
         }
         if let Some(checks) = &checks {
             println!("\nKernel check against a CPU reference:");

@@ -67,7 +67,8 @@ jobs:
           for py in 3.10 3.14; do
             python$py -m venv "$RUNNER_TEMP/venv-$py"
             venv="$RUNNER_TEMP/venv-$py/bin"
-            "$venv/pip" install --quiet pytest
+            # numpy is for the tests that pass arrays in; the wheel does not need it.
+            "$venv/pip" install --quiet pytest numpy
             "$venv/pip" install --quiet --no-index --find-links ferrotensor-py/dist ferrotensor
             (cd "$RUNNER_TEMP/tests" && "$venv/python" -m pytest -q)
             # The examples check their own results and exit non-zero when they are wrong.
