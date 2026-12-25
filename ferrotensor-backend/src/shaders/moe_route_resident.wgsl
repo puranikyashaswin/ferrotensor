@@ -59,9 +59,11 @@ struct RrParams {
 @group(0) @binding(4) var<storage, read_write> rr_wt: array<u32>;
 @group(0) @binding(5) var<storage, read_write> rr_log: array<u32>;
 
-// Workgroup memory starts at 0, so everything below is a maximum in which 0
-// stands for nothing. First the largest logit (as rr_ordered), whether a logit
-// is NaN or +inf and whether one is finite.
+// The kernel sets its workgroup memory to 0 first, so everything below is a
+// maximum in which 0 stands for nothing. It does so itself, because the zeroing
+// that wgpu adds can be left out (FERROTENSOR_SHADER_CHECKS=nozeroinit). First
+// the largest logit (as rr_ordered), whether a logit is NaN or +inf and whether
+// one is finite.
 var<workgroup> rr_largest: atomic<u32>;
 var<workgroup> rr_unordered: atomic<u32>;
 var<workgroup> rr_finite: atomic<u32>;
@@ -225,6 +227,19 @@ fn rr_key(largest: u32, logit: u32) -> u32 {
 @compute @workgroup_size(256, 1, 1)
 fn moe_route_resident(@builtin(local_invocation_index) lid: u32) {
     let p = rr_params;
+    if (lid == 0u) {
+        atomicStore(&rr_largest, 0u);
+        atomicStore(&rr_unordered, 0u);
+        atomicStore(&rr_finite, 0u);
+    }
+    if (lid < RR_MAX_K) {
+        atomicStore(&rr_best[lid], 0u);
+        atomicStore(&rr_who[lid], 0u);
+        rr_pick_exp[lid] = vec3<u32>(0u, 0u, 0u);
+        rr_pick_slot[lid] = 0u;
+    }
+    workgroupBarrier();
+
     let is_expert = lid < p.experts;
     var logit = 0u;
     var slot = RR_NONE;
