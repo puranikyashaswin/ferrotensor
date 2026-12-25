@@ -4,7 +4,7 @@
 //! Supports SFT (response-masked) and pretraining (next-token) sample formats.
 
 use ferrotensor_backend::par::try_map;
-use ferrotensor_loader::Tokenizer;
+use ferrotensor_loader::{ChatTemplate, Tokenizer};
 use serde::Deserialize;
 use std::fs;
 use std::io::{BufRead, BufReader, Read};
@@ -524,8 +524,9 @@ impl TextDataset {
 /// Tokenize one SFT pair into a response-masked example of at most
 /// `max_len` input tokens.
 ///
-/// With `use_chat_template` the prompt is wrapped in the ChatML template
-/// and the response is followed by the end-of-turn token, so the model also
+/// With `use_chat_template` the prompt is wrapped in the tokenizer's chat
+/// template ([`Tokenizer::chat_template_or_chatml`]) and the response is
+/// followed by the end-of-turn token, so the model also
 /// learns where to stop. The response is tokenized without special tokens.
 /// Long examples are truncated at the end (the prompt is kept whole);
 /// examples whose prompt leaves no room for a response token are dropped
@@ -558,7 +559,7 @@ pub fn build_sft_example(
     ))
 }
 
-/// The tokens of one SFT row in the ChatML template: the prompt turns up to the assistant header,
+/// The tokens of one SFT row in the tokenizer's chat template (ChatML when none is detected): the prompt turns up to the assistant header,
 /// and the response followed by the end-of-turn token.
 ///
 /// # Errors
@@ -572,8 +573,7 @@ pub fn render_sft_row(
     response: &str,
     system: Option<&str>,
 ) -> Result<(Vec<u32>, Vec<u32>), String> {
-    let mut response_tokens = tokenizer.encode_continuation(response)?;
-    response_tokens.push(tokenizer.eos_token_id);
+    let response_tokens = tokenizer.encode_reply(response)?;
     Ok((tokenizer.encode_chat(system, prompt)?, response_tokens))
 }
 
@@ -868,12 +868,13 @@ pub enum ChatLoss {
 /// # Errors
 ///
 /// If the tokenizer fails on the row, or does not turn `<|im_end|>` into its
-/// end-of-turn id.
+/// end-of-turn id, or has a chat template other than ChatML and the row is a
+/// conversation.
 // [`TextDataset::from_packed_tokens_masked`] cuts such a stream into windows.
 //
 // An exchange is rendered with [`render_sft_row`]. A conversation is rendered turn by turn as
-// `ferrotensor chat` renders a running conversation: `<|im_start|>role\ntext<|im_end|>\n` for each
-// message.
+// `ferrotensor chat` renders a running ChatML conversation: `<|im_start|>role\ntext<|im_end|>\n`
+// for each message. No other template is written here.
 pub fn append_chat_row(
     tokenizer: &Tokenizer,
     row: &ChatRow,
@@ -896,6 +897,15 @@ pub fn append_chat_row(
             tokens.extend(response);
         }
         ChatRow::Conversation(messages) => {
+            let other = tokenizer
+                .chat_template()
+                .filter(|template| *template != ChatTemplate::ChatMl);
+            if let Some(template) = other {
+                return Err(format!(
+                    "a conversation row is written in the ChatML template only, and the tokenizer has the {} chat template",
+                    template.name()
+                ));
+            }
             for message in messages {
                 let supervised = on_all == 1 || message.role == ChatRole::Assistant;
                 let role = message.role.name();
@@ -1011,11 +1021,11 @@ pub fn build_preference_pair(
         tokenizer.encode(prompt)?
     };
     let response = |text: &str| -> Result<Vec<u32>, String> {
-        let mut tokens = tokenizer.encode_continuation(text)?;
         if use_chat_template {
-            tokens.push(tokenizer.eos_token_id);
+            tokenizer.encode_reply(text)
+        } else {
+            tokenizer.encode_continuation(text)
         }
-        Ok(tokens)
     };
     Ok(PreferencePair::from_tokens(
         &prompt_tokens,
@@ -2054,6 +2064,116 @@ mod tests {
 
     fn byte_ids(text: &str) -> Vec<u32> {
         text.bytes().map(|b| u32::from(b) + 3).collect()
+    }
+
+    /// A byte-level tokenizer with `specials` as added tokens from id 259 and
+    /// a post-processor that puts the first of them in front, as the published
+    /// Llama 3.2 and Mistral v0.3 files do. `<s>` and `</s>` are renamed away
+    /// for Llama 3 and made added tokens otherwise.
+    fn bos_adding_tokenizer(specials: &[&str], bos: &str, llama3: bool) -> Tokenizer {
+        let mut json = ferrotensor_loader::tokenizer::byte_level_tokenizer_json();
+        let vocab = json["model"]["vocab"].as_object_mut().expect("vocab");
+        let mut names: Vec<(u64, &str)> = (259..).zip(specials.iter().copied()).collect();
+        if llama3 {
+            for (old, new) in [("<s>", "x1"), ("</s>", "x2")] {
+                let id = vocab.remove(old).expect("special token");
+                vocab.insert(new.to_string(), id);
+            }
+        } else {
+            names.extend([(1, "<s>"), (2, "</s>")]);
+        }
+        let mut added = Vec::new();
+        for &(id, content) in &names {
+            vocab.insert(content.to_string(), id.into());
+            added.push(serde_json::json!({
+                "id": id, "content": content, "single_word": false, "lstrip": false,
+                "rstrip": false, "normalized": false, "special": true
+            }));
+        }
+        let id = vocab[bos].clone();
+        json["added_tokens"] = serde_json::Value::Array(added);
+        let sequence = |name: &str| serde_json::json!({"Sequence": {"id": name, "type_id": 0}});
+        let special = serde_json::json!({"SpecialToken": {"id": bos, "type_id": 0}});
+        json["post_processor"] = serde_json::json!({
+            "type": "TemplateProcessing",
+            "single": [special, sequence("A")],
+            "pair": [special, sequence("A"), special, sequence("B")],
+            "special_tokens": {(bos): {"id": bos, "ids": [id], "tokens": [bos]}}
+        });
+        Tokenizer::from_json_text(Path::new("test"), &json.to_string(), None).expect("load")
+    }
+
+    /// `<|begin_of_text|>` 259, the header markers 260 and 261, `<|eot_id|>` 262.
+    fn llama3_byte_tokenizer() -> Tokenizer {
+        let specials = [
+            "<|begin_of_text|>",
+            "<|start_header_id|>",
+            "<|end_header_id|>",
+            "<|eot_id|>",
+        ];
+        bos_adding_tokenizer(&specials, "<|begin_of_text|>", true)
+    }
+
+    #[test]
+    fn an_sft_row_of_a_llama3_tokenizer_has_one_bos_and_a_supervised_eot() {
+        let tok = llama3_byte_tokenizer();
+        let turn = |role: &str| [vec![260], byte_ids(role), vec![261], byte_ids("\n\n")].concat();
+        let want_prompt = [
+            vec![259],
+            turn("user"),
+            byte_ids("hi"),
+            vec![262],
+            turn("assistant"),
+        ]
+        .concat();
+        let want_response = [byte_ids("yo"), vec![262]].concat();
+        let (prompt, response) = render_sft_row(&tok, "hi", "yo", None).expect("render");
+        assert_eq!(prompt, want_prompt);
+        assert_eq!(response, want_response);
+
+        let example = build_sft_example(&tok, "hi", "yo", None, true, 256)
+            .expect("build")
+            .expect("fits");
+        assert_eq!(example.input_ids.iter().filter(|&&id| id == 259).count(), 1);
+        let supervised: Vec<u32> = example
+            .target_ids
+            .iter()
+            .zip(&example.loss_mask)
+            .filter(|(_, &m)| m != 0)
+            .map(|(&id, _)| id)
+            .collect();
+        assert_eq!(supervised, want_response);
+
+        let pair = build_preference_pair(&tok, "hi", "yo", "no", None, true, 256)
+            .expect("build")
+            .expect("fits");
+        assert_eq!(pair.chosen.input_ids, example.input_ids);
+        assert_eq!(pair.rejected.target_ids.last(), Some(&262));
+    }
+
+    #[test]
+    fn a_mistral_row_keeps_the_space_before_the_reply() {
+        let tok = bos_adding_tokenizer(&["[INST]", "[/INST]"], "<s>", false);
+        let (prompt, response) = render_sft_row(&tok, "hi", "yo", None).expect("render");
+        let want = [vec![1, 259], byte_ids(" hi"), vec![260]].concat();
+        assert_eq!(prompt, want);
+        assert_eq!(response, [byte_ids(" yo"), vec![2]].concat());
+        let pair = build_preference_pair(&tok, "hi", "yo", "no", None, true, 256)
+            .expect("build")
+            .expect("fits");
+        assert_eq!(pair.chosen.target_ids.last(), Some(&2));
+        assert_eq!(pair.chosen.input_ids[want.len()], byte_ids(" ")[0]);
+    }
+
+    #[test]
+    fn a_conversation_row_is_refused_for_a_template_other_than_chatml() {
+        let tok = llama3_byte_tokenizer();
+        let row = conversation(&[(ChatRole::User, "u"), (ChatRole::Assistant, "a")]);
+        let (mut tokens, mut mask) = (Vec::new(), Vec::new());
+        let error = append_chat_row(&tok, &row, ChatLoss::Response, &mut tokens, &mut mask)
+            .expect_err("conversation rows are ChatML only");
+        assert!(error.contains("Llama 3 chat template"), "{error}");
+        assert!(tokens.is_empty() && mask.is_empty());
     }
 
     fn record(prompt: &str, response: &str, system: Option<&str>) -> SftRecord {

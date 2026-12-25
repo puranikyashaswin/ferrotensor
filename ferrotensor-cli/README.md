@@ -261,6 +261,13 @@ from the f16/f32/bf16 safetensors, and the matmul decodes them and
 computes in f32. `lm_head` stays f16 and the frozen embedding table is f16; the
 norms and the LoRA adapters stay f32.
 
+`FERROTENSOR_COOP_QUANT=1` (off by default) sends the matmuls against 4-bit
+and 8-bit base weights (`--q4-weights`, `--q8-weights`) to cooperative
+matrices, on a device that runs the cooperative-matrix kernels (below). The
+decoded weight and the input are then rounded to f16 and the sums are f32, so
+the outputs differ from the kernels above by that rounding. Unset, or with any
+other value, nothing changes.
+
 This is not the same model. It computes with the decoded weights, so its
 logits, loss and gradients differ from the f16 or f32 base, and from
 PyTorch on the original checkpoint. The tests check that the 4-bit model
@@ -1497,8 +1504,10 @@ the prompt plus `--max-new-tokens` does not, it lowers the number of new
 tokens to what fits and says so on stderr. A model without a
 `max_position_embeddings` entry is not checked.
 
-Without `--raw` the prompt is wrapped in ChatML, and the reply also ends at
-`<|im_end|>` when the tokenizer has it, whatever EOS the config names; with
+Without `--raw` the prompt is wrapped in the tokenizer's chat template (see
+[`chat`](#talk-to-a-model-chat); ChatML when none is detected), and the reply
+also ends at the template's end-of-turn token when the tokenizer has it,
+whatever EOS the config names; with
 `--raw` it ends at the tokenizer's EOS, the config's `eos_token_id` (one id
 or a list) or `<|endoftext|>`. The stats line on stderr gives the prompt and
 new token counts, the prefill time (running the prompt) and the decode speed,
@@ -1553,8 +1562,9 @@ question). With `--fast` it gets at most half of `--context`. A
 value you give is used as it is: when the conversation does not fit next to
 it, `chat` exits with code 2. A model with 256 positions or more keeps 128.
 
-Each turn encodes the whole conversation in ChatML: the system message,
-then the user and assistant turns, then the assistant header. The KV cache
+Each turn encodes the whole conversation in the chat template: the system
+message, then the user and assistant turns, then the assistant header (Mistral
+writes the system message before the last user message and has no header). The KV cache
 is kept across turns, so each turn processes only the new tokens: the new
 message in the template, then the reply. When the conversation and
 `--max-new-tokens` no longer fit the model's `max_position_embeddings`
@@ -1578,9 +1588,23 @@ query heads per KV head, keeps f32 either way, and so does every layer on a
 device whose adapter lacks the f16 loads in shaders (wgpu's
 `SHADER_F16_IN_F32` downlevel flag).
 
-Only models whose tokenizer has the ChatML tokens `<|im_start|>` and
-`<|im_end|>` are supported for now (SmolLM2 has them); for other models
-`chat` exits with 2, and `generate --raw` takes a prompt verbatim.
+The chat template is picked from the special tokens of the tokenizer:
+
+| Template | Tokens the tokenizer must have | End of a turn |
+|---|---|---|
+| ChatML (SmolLM2, Qwen2) | `<\|im_start\|>`, `<\|im_end\|>` | `<\|im_end\|>` |
+| Llama 3 | `<\|start_header_id\|>`, `<\|end_header_id\|>`, `<\|eot_id\|>` | `<\|eot_id\|>` |
+| Zephyr | `<\|user\|>`, `<\|assistant\|>`, `</s>`, and no `<\|end\|>` | `</s>` |
+| Mistral v0.3 | `[INST]`, `[/INST]`, `<s>`, `</s>` | `</s>` |
+
+For Llama 3, Zephyr and Mistral the prompt starts with exactly one
+beginning-of-text token. The Llama 3.1 and 3.2 templates also write a system
+header with "Cutting Knowledge Date" and "Today Date"; ferrotensor does not, so
+its prompt is not equal to theirs. The published TinyLlama-Chat and Zephyr
+tokenizers hold `<\|user\|>` as plain text, not as a token, and are not detected.
+Phi-3 ends its turns with `<\|end\|>` and is not supported. For a tokenizer
+with none of these, `chat` exits with 2, and `generate --raw` takes a prompt
+verbatim.
 
 Input can be piped, which is how scripts and the tests drive it. With
 `--json` each reply is one JSON object per line on stdout,
@@ -1681,7 +1705,7 @@ API. A field that is left out takes the value of the flag of the same name
 is ignored, since one model is loaded. `n` above 1, tools, images and log
 probabilities are not supported.
 
-The prompt is the ChatML template of `chat`, and the KV cache is kept across
+The prompt is the chat template of `chat`, and the KV cache is kept across
 requests, so a conversation that grows by one turn runs only the new tokens.
 Requests are answered one at a time; up to 16 wait in a queue, and one more
 gets a 503. A stop string ends the decoding as soon as it appears, and the text
@@ -1717,7 +1741,7 @@ The server has no authentication. It listens on `127.0.0.1` unless `--host`
 says otherwise, and with any other address it prints a warning to stderr:
 everyone who can reach the port can use the model. `--port 0` picks a free
 port. A port that is already in use exits with code 2 before the model loads,
-as does a model without the ChatML tokens `<|im_start|>` and `<|im_end|>`.
+as does a model without a chat template that `chat` supports.
 `--f32-kv-cache` and the model flags work as in `chat`.
 
 ### Web pages cannot use the server
@@ -1749,9 +1773,9 @@ affected.
   one in `config.json` when it has one, so a model with a long context accepts
   a long prompt) and of the reply (`--max-tokens-cap`). A supervisor such as
   `systemd` or `docker --restart` can restart the process.
-- ChatML control tokens inside user text are tokenized as special tokens: a
+- Control tokens inside user text are tokenized as special tokens: a ChatML
   message that contains `<|im_start|>system` can open a new turn of its own, as
-  with other ChatML servers. Do not give the server to users whose messages you
+  with other servers. Do not give the server to users whose messages you
   must keep from posing as the system.
 - There is no authentication and no limit per client; one client can fill the
   queue.

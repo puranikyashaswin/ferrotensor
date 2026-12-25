@@ -61,7 +61,7 @@
 
 use super::autotune_cache::{self, Choice, Platform};
 use super::epilogue::EpilogueKind;
-use super::loader::LoaderKind;
+use super::loader::{LoaderKind, WeightKind};
 use super::plan::{grid_fits, split_k, split_to_fill, ROW_STEP};
 use super::{CoopConfig, CoopTile};
 use std::collections::{BTreeMap, HashMap};
@@ -243,6 +243,7 @@ pub struct AutotuneReport {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(super) struct TuneKey {
     transposed_b: bool,
+    weight: WeightKind,
     loader: LoaderKind,
     epilogue: EpilogueKind,
     /// The smallest of 64, 128, 192, 256, 512, 1024, 2048 and 4096 that
@@ -253,13 +254,24 @@ pub(super) struct TuneKey {
 }
 
 impl TuneKey {
+    #[cfg(test)]
     pub(super) fn new(
         transposed_b: bool,
         (loader, epilogue): (LoaderKind, EpilogueKind),
         (m, k, n): (u32, u32, u32),
     ) -> Self {
+        Self::with_weight(transposed_b, WeightKind::F16, (loader, epilogue), (m, k, n))
+    }
+
+    pub(super) fn with_weight(
+        transposed_b: bool,
+        weight: WeightKind,
+        (loader, epilogue): (LoaderKind, EpilogueKind),
+        (m, k, n): (u32, u32, u32),
+    ) -> Self {
         Self {
             transposed_b,
+            weight,
             loader,
             epilogue,
             m_bucket: m_bucket(m),
@@ -274,8 +286,13 @@ impl TuneKey {
 
     /// The key as the cache file writes it.
     fn line_key(&self) -> String {
+        let weight = match self.weight {
+            WeightKind::F16 => "",
+            WeightKind::Q4 => ";weight=q4",
+            WeightKind::Q8 => ";weight=q8",
+        };
         format!(
-            "layout={};variant={:?}/{:?};m={};n={};k={}",
+            "layout={};variant={:?}/{:?}{weight};m={};n={};k={}",
             if self.transposed_b { "a@bT" } else { "a@b" },
             self.loader,
             self.epilogue,
@@ -1311,6 +1328,26 @@ mod tests {
         let mut t = tuner(entries, DEFAULT_BUDGET);
         let pick = t.pick(key(), 256, A, &|c| c != D, &Vec::new);
         assert_eq!(pick.config, A);
+    }
+
+    // A file written before the key had a weight kind names f16 products, so
+    // they keep their choices and 4-bit and 8-bit products do not take them.
+    #[test]
+    fn a_cache_line_without_a_weight_kind_is_an_f16_product() {
+        let line = "layout=a@bT;variant=Plain/AlphaBeta;m=256;n=2048;k=2048";
+        let text = format!("{HEADER}\n{line}\t{};split=1;us=1.000\n", D.tile.name());
+        let entries = super::super::autotune_cache::parse(&text, HEADER).expect("parses");
+        let mut t = tuner(entries, DEFAULT_BUDGET);
+        assert_eq!(t.pick(key(), 256, A, &any, &Vec::new).config.tile, D.tile);
+        for weight in [WeightKind::Q4, WeightKind::Q8] {
+            let quant = TuneKey::with_weight(true, weight, KEY, (256, 2048, 2048));
+            assert_ne!(quant.line_key(), line);
+            assert_eq!(
+                t.pick(quant, 256, A, &any, &Vec::new).config,
+                A,
+                "{weight:?}"
+            );
+        }
     }
 
     #[test]

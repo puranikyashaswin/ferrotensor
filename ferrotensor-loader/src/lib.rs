@@ -27,7 +27,7 @@ pub mod qwen4_config;
 pub mod qwen4_names;
 mod release;
 pub mod tokenizer;
-pub use tokenizer::{argmax, Sampler, Tokenizer};
+pub use tokenizer::{argmax, ChatTemplate, Sampler, Tokenizer};
 
 use ferrotensor_backend::UnifiedTensor;
 

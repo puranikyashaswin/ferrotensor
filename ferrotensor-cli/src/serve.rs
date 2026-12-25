@@ -18,7 +18,7 @@ use clap::Args;
 use ferrotensor_backend::KernelTiming;
 use ferrotensor_graph::lfm::Lfm2Model;
 use ferrotensor_graph::KvCacheDtype;
-use ferrotensor_loader::Sampler;
+use ferrotensor_loader::{ChatTemplate, Sampler};
 use serde_json::{json, Map, Value};
 use std::io::{self, BufReader, Read, Write};
 use std::net::{IpAddr, Shutdown, SocketAddr, TcpListener, TcpStream};
@@ -113,8 +113,8 @@ pub struct ServeArgs {
 /// How the messages of a request become a prompt.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Template {
-    /// ChatML, for the Llama-style models.
-    ChatMl,
+    /// Auto-detected chat template (ChatML, Llama 3, Zephyr or Mistral).
+    Chat(ChatTemplate),
     /// The chat template of Qwen4, with tools.
     Qwen4,
 }
@@ -140,7 +140,7 @@ impl Defaults {
             top_k: args.top_k,
             top_p: args.top_p,
             seed: args.seed,
-            template: Template::ChatMl,
+            template: Template::Chat(ChatTemplate::ChatMl),
         }
     }
 }
@@ -148,8 +148,8 @@ impl Defaults {
 /// Runs the server until the process ends.
 ///
 /// # Errors
-/// [`Unmet`] when the address cannot be bound or the model is not a ChatML
-/// model; the usual loading errors otherwise.
+/// [`Unmet`] when the address cannot be bound or the tokenizer has no
+/// supported chat template; the usual loading errors otherwise.
 pub async fn run(args: ServeArgs) -> Result<()> {
     args.sampling.sampler()?;
     if args.sampling.max_new() == 0 {
@@ -188,14 +188,11 @@ pub async fn run(args: ServeArgs) -> Result<()> {
         return Err(unmet("--prompt-cache is for qwen4_moe models only"));
     }
     let base = load_base(&args.model, KernelTiming::Off).await?;
-    if !["<|im_start|>", "<|im_end|>"]
-        .iter()
-        .all(|token| base.tokenizer.vocab.contains_key(*token))
-    {
+    let Some(chat_template) = base.tokenizer.chat_template() else {
         return Err(unmet(
-            "serve supports ChatML models only for now: the tokenizer has no <|im_start|> and <|im_end|> tokens",
+            "serve found no supported chat template (ChatML, Llama 3, Zephyr or Mistral) in the tokenizer",
         ));
-    }
+    };
     let meta = args.lora.as_deref().map(adapter_metadata).transpose()?;
     let mut model = build_model(&base, meta.as_ref(), false)?;
     if let Some(path) = &args.lora {
@@ -205,15 +202,18 @@ pub async fn run(args: ServeArgs) -> Result<()> {
     // After the adapter is loaded, as in `chat`; `FERROTENSOR_FUSE_DECODE=off`
     // keeps the separate weights.
     fuse_for_decode(&base, &mut model)?;
-    let defaults = Defaults::from_args(&args.sampling, args.max_tokens_cap);
+    let mut defaults = Defaults::from_args(&args.sampling, args.max_tokens_cap);
+    defaults.template = Template::Chat(chat_template);
     let (shared, jobs, acceptor) =
         start_listener(listener, model_name(&args.model.model), defaults)?;
+    eprintln!("chat template: {}", chat_template.name());
     eprintln!("listening on http://{addr}");
     let mut engine = Engine {
         base: &base,
         model: &model,
         kv_dtype: args.kv_cache.dtype(),
         cache: None,
+        template: chat_template,
         ids: IdGenerator::new(shared.name.clone()),
         context: args.max_context,
         timeout: Duration::from_secs(args.request_timeout),
@@ -611,10 +611,10 @@ fn message_text(content: Option<&Value>, index: usize) -> ApiResult<String> {
     }
 }
 
-/// The conversation in the ChatML template, ending with the open assistant
+/// The conversation formatted with `template`, ending with the open assistant
 /// turn.
-fn chatml_prompt(messages: &[Value]) -> ApiResult<String> {
-    let mut prompt = String::new();
+fn format_chat_prompt(template: ChatTemplate, messages: &[Value]) -> ApiResult<String> {
+    let mut pairs: Vec<(&str, String)> = Vec::with_capacity(messages.len());
     let mut last_role = "";
     for (index, message) in messages.iter().enumerate() {
         let Some(message) = message.as_object() else {
@@ -638,7 +638,7 @@ fn chatml_prompt(messages: &[Value]) -> ApiResult<String> {
             }
         };
         let text = message_text(message.get("content"), index)?;
-        prompt.push_str(&format!("<|im_start|>{role}\n{text}<|im_end|>\n"));
+        pairs.push((role, text));
         last_role = role;
     }
     if last_role != "user" {
@@ -646,8 +646,8 @@ fn chatml_prompt(messages: &[Value]) -> ApiResult<String> {
             "the last message must have the role user",
         ));
     }
-    prompt.push_str("<|im_start|>assistant\n");
-    Ok(prompt)
+    let refs: Vec<(&str, &str)> = pairs.iter().map(|(r, t)| (*r, t.as_str())).collect();
+    Ok(template.format_messages(&refs))
 }
 
 /// The stop strings of a request: one string or up to four; empty ones are
@@ -689,7 +689,7 @@ impl ChatRequest {
             .filter(|messages| !messages.is_empty())
             .ok_or_else(|| ApiError::invalid("messages must be a non-empty array"))?;
         let (prompt, schemas) = match defaults.template {
-            Template::ChatMl => (chatml_prompt(messages)?, None),
+            Template::Chat(t) => (format_chat_prompt(t, messages)?, None),
             Template::Qwen4 => {
                 let (prompt, schemas) = qwen4::prompt(body)?;
                 (prompt, Some(schemas))
@@ -1317,6 +1317,9 @@ struct Engine<'a> {
     model: &'a Lfm2Model,
     kv_dtype: KvCacheDtype,
     cache: Option<DecodeCache>,
+    /// The chat template of the tokenizer, the one the requests are
+    /// formatted with.
+    template: ChatTemplate,
     ids: IdGenerator,
     /// The context length for a model whose config has none.
     context: usize,
@@ -1380,7 +1383,7 @@ impl Engine<'_> {
         let ids = self
             .base
             .tokenizer
-            .encode(&request.prompt)
+            .encode_templated(self.template, &request.prompt)
             .map_err(|e| ApiError::new(500, e))?;
         let limit = self
             .base
@@ -1389,7 +1392,7 @@ impl Engine<'_> {
             .unwrap_or(self.context);
         let max_new = fit_reply(limit, ids.len(), request.max_tokens)?;
         Ok((
-            Prompt::chatml(&self.base.tokenizer, &self.base.config, ids),
+            Prompt::for_template(&self.base.tokenizer, &self.base.config, self.template, ids),
             max_new,
         ))
     }
@@ -1496,7 +1499,7 @@ mod tests {
             top_k: 50,
             top_p: 0.9,
             seed: None,
-            template: Template::ChatMl,
+            template: Template::Chat(ChatTemplate::ChatMl),
         }
     }
 

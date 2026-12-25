@@ -629,20 +629,23 @@ impl ComputeEngine {
         [a, b, out]: [&UnifiedTensor; 3],
         ep: Epilogue,
     ) -> Option<SmallMLaunch> {
-        if b.dtype == DType::Q8 {
-            assert!(
-                !matches!(layout, Layout::TransposedA),
-                "a Q8 weight is read as `a @ b` or `a @ b^T` only"
-            );
-            let transposed_b = matches!(layout, Layout::TransposedB);
-            return self.matmul_q8(ctx, transposed_b, (m, k, n), [a, b, out], ep);
-        }
         let coop_layout = match layout {
             Layout::Plain => Some(false),
             Layout::TransposedB => Some(true),
             Layout::TransposedA => None,
         };
-        if let Some(transposed_b) = coop_layout.filter(|_| self.coop_routes(b.dtype, (m, k, n))) {
+        // A 4-bit or 8-bit weight routes here only with FERROTENSOR_COOP_QUANT=1
+        // (`coop_routes`). Then the few-row Q4 matvec still takes small plain
+        // Q4 products, such as chunked prefill of up to 16 rows.
+        let keep_q4_rows = || {
+            b.dtype == DType::Q4
+                && matches!(layout, Layout::Plain)
+                && ep == Epilogue::STORE
+                && self.q4_rows_routes(ctx, b, (m, k), 16)
+        };
+        if let Some(transposed_b) =
+            coop_layout.filter(|_| self.coop_routes(b.dtype, (m, k, n)) && !keep_q4_rows())
+        {
             if self.matmul_coop(
                 ctx,
                 (transposed_b, LoaderKind::Plain),
@@ -652,6 +655,14 @@ impl ComputeEngine {
             ) {
                 return None;
             }
+        }
+        if b.dtype == DType::Q8 {
+            assert!(
+                !matches!(layout, Layout::TransposedA),
+                "a Q8 weight is read as `a @ b` or `a @ b^T` only"
+            );
+            let transposed_b = matches!(layout, Layout::TransposedB);
+            return self.matmul_q8(ctx, transposed_b, (m, k, n), [a, b, out], ep);
         }
         if let Some((transposed_b, tile)) = self.skinny_route(layout, b.dtype, (m, n)) {
             self.matmul_skinny(ctx, transposed_b, (m, k, n), [a, b, out], tile, ep);

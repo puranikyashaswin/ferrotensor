@@ -231,7 +231,7 @@ enum Command {
     /// Generate text from a prompt (top-k / top-p / temperature sampling).
     #[command(visible_alias = "infer")]
     Generate(GenerateArgs),
-    /// A multi-turn conversation with a ChatML model, one user message per
+    /// A multi-turn conversation with a chat model, one user message per
     /// line of stdin.
     Chat(chat::ChatArgs),
     /// A local HTTP server with the OpenAI chat completions API, for editors,
@@ -451,7 +451,7 @@ struct DataArgs {
     /// Use only the first N examples.
     #[arg(long)]
     max_samples: Option<usize>,
-    /// Do not wrap SFT prompts in the ChatML template.
+    /// Do not wrap SFT prompts in the tokenizer's chat template.
     #[arg(long)]
     no_chat_template: bool,
     /// For a packed `.bin` with --task pretrain: a file of one byte per token, nonzero where the
@@ -723,7 +723,7 @@ struct GenerateArgs {
     /// then loads in f32.
     #[arg(long, value_name = "FILE")]
     lora: Option<PathBuf>,
-    /// The user message (wrapped in the ChatML template unless --raw).
+    /// The user message (wrapped in the tokenizer's chat template unless --raw).
     #[arg(long, default_value = "Hello!")]
     prompt: String,
     /// Optional system message.
@@ -1625,7 +1625,8 @@ async fn evaluate(
 }
 
 /// Fewest rows of a pass whose projections can run on the cooperative-matrix
-/// matmul (the backend's minimum). Only an f16 weight takes that kernel.
+/// matmul (the backend's minimum). f16 weights take that kernel, and 4-bit and
+/// 8-bit ones with `FERROTENSOR_COOP_QUANT=1`.
 const COOP_MIN_ROWS: usize = ferrotensor_backend::COOP_MIN_ROWS as usize;
 
 /// Fewest rows of a pass whose attention can run on the cooperative-matrix
@@ -1636,7 +1637,8 @@ const FLASH_COOP_MIN_ROWS: usize = 32;
 /// overflow counter is worth reading. A shorter pass with f32 weights runs on
 /// the f32 kernels and needs no check or counter readback.
 fn coop_may_run(base: &Loaded, rows: usize) -> bool {
-    rows >= FLASH_COOP_MIN_ROWS || (rows >= COOP_MIN_ROWS && base.f16_weights)
+    rows >= FLASH_COOP_MIN_ROWS
+        || (rows >= COOP_MIN_ROWS && (base.f16_weights || base.engine.coop_quant_active()))
 }
 
 /// Whether a coop-fallback warning has been printed in this process.
@@ -1868,10 +1870,13 @@ async fn generate(args: GenerateArgs) -> Result<()> {
         let ids = base.tokenizer.encode(&args.prompt)?;
         Prompt::raw(&base.tokenizer, &base.config, ids)
     } else {
-        let ids = base
-            .tokenizer
-            .encode_chat(args.system.as_deref(), &args.prompt)?;
-        Prompt::chatml(&base.tokenizer, &base.config, ids)
+        let template = base.tokenizer.chat_template_or_chatml();
+        let ids = base.tokenizer.encode_conversation_with(
+            template,
+            args.system.as_deref(),
+            &[&args.prompt],
+        )?;
+        Prompt::for_template(&base.tokenizer, &base.config, template, ids)
     };
     let mut max_new = args.sampling.max_new();
     if let Some(limit) = base.config.max_position_embeddings {
@@ -2118,12 +2123,30 @@ impl Prompt {
         }
     }
 
-    /// A prompt in the ChatML template: the reply also ends at `<|im_end|>`,
-    /// which closes the assistant turn even when the config names another
-    /// EOS.
+    /// A prompt in the ChatML template, as [`Prompt::for_template`] makes it.
+    #[cfg(test)]
     fn chatml(tokenizer: &Tokenizer, config: &Lfm2Config, ids: Vec<u32>) -> Self {
+        Self::for_template(
+            tokenizer,
+            config,
+            ferrotensor_loader::ChatTemplate::ChatMl,
+            ids,
+        )
+    }
+
+    /// A prompt in a chat template: the reply also ends at the template's
+    /// stop token, which closes the assistant turn even when the config names
+    /// another EOS.
+    fn for_template(
+        tokenizer: &Tokenizer,
+        config: &Lfm2Config,
+        template: ferrotensor_loader::ChatTemplate,
+        ids: Vec<u32>,
+    ) -> Self {
         let mut prompt = Self::raw(tokenizer, config, ids);
-        prompt.stop.extend(tokenizer.vocab.get("<|im_end|>"));
+        prompt
+            .stop
+            .extend(tokenizer.vocab.get(template.stop_token()));
         prompt
     }
 
@@ -3621,8 +3644,11 @@ async fn train_with_flag(
     }
 
     if let Some(prompt) = &args.sample_prompt {
-        let ids = base.tokenizer.encode_chat(None, prompt)?;
-        let sample_prompt = Prompt::chatml(&base.tokenizer, &base.config, ids);
+        let template = base.tokenizer.chat_template_or_chatml();
+        let ids = base
+            .tokenizer
+            .encode_conversation_with(template, None, &[prompt])?;
+        let sample_prompt = Prompt::for_template(&base.tokenizer, &base.config, template, ids);
         let mut sampler = Sampler::new(0.0, 0, 1.0, None);
         eprintln!("sample ({prompt:?}):");
         let mut cache = DecodeCache::new(
