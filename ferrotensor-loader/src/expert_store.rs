@@ -533,6 +533,13 @@ impl<S: PageSource> PageStore<S> {
         if page_bytes == 0 {
             return Err(bad("a page of the source has no bytes".into()));
         }
+        // The GPU takes writes in whole words only and panics on others.
+        if !(page_bytes as u64).is_multiple_of(wgpu::COPY_BUFFER_ALIGNMENT) {
+            return Err(bad(format!(
+                "a page of {page_bytes} bytes is not a multiple of {} bytes",
+                wgpu::COPY_BUFFER_ALIGNMENT
+            )));
+        }
         let layer_bytes = slots
             .checked_mul(page_bytes)
             .ok_or_else(|| bad("the slots of a layer are too big".into()))?;
@@ -704,8 +711,9 @@ impl<S: PageSource> PageStore<S> {
     /// while preserving all resident pages in their existing GPU slots.
     ///
     /// `probe` is the machine as it is now
-    /// ([`admission::probe`]); for a card with its
-    /// own memory it has to carry what the card may hold.
+    /// ([`admission::probe`]). For a card with its
+    /// own memory `gpu_budget` has to be what this pool alone may hold: the
+    /// check does not know the other buffers on the card.
     ///
     /// # Errors
     ///
@@ -991,6 +999,7 @@ mod tests {
     }
 
     /// Synthetic in-memory [`PageSource`] for model-agnostic GPU tests.
+    #[derive(Debug)]
     struct SyntheticSource {
         geometry: PageGeometry,
         orders: Vec<Vec<u32>>,
@@ -1182,6 +1191,9 @@ mod tests {
         }
         let empty = Arc::new(SyntheticSource::new(1, 8, 0));
         assert!(PageStore::new(ctx.clone(), empty, 1, 0).is_err());
+        let odd = Arc::new(SyntheticSource::new(1, 8, 6));
+        let e = PageStore::new(ctx.clone(), odd, 1, 0).unwrap_err();
+        assert!(e.to_string().contains("multiple of 4"), "{e}");
         let many = Arc::new(Endless { banks: usize::MAX });
         let e = PageStore::new(ctx.clone(), many, 1, 0).unwrap_err();
         assert!(e.to_string().contains("all layers are too big"), "{e}");

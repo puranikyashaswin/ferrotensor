@@ -797,6 +797,18 @@ fn prepare_export<'a>(
     if let Some(adapter) = adapter {
         crate::pissa::overlay_residual(&mut weights, adapter)?;
     }
+    // Without `head_dim` it is hidden_size / heads here. Another reader may
+    // take another default, so the weights have to agree with it.
+    if let Ok(q) = weights.get_tensor_metadata("model.layers.0.self_attn.q_proj.weight") {
+        if q.shape.first() != Some(&(heads * head_dim)) {
+            return Err(format!(
+                "{}: q_proj has shape {:?}, which does not fit {heads} heads of {head_dim} values; check head_dim",
+                config_path.display(),
+                q.shape
+            )
+            .into());
+        }
+    }
     let mut hf_names: Vec<&str> = weights.tensor_names().collect();
     hf_names.sort_unstable();
     if let Some(scales) = hf_names.iter().find(|n| n.ends_with(".scales")) {
@@ -2060,6 +2072,21 @@ mod tests {
         export_gguf(&dir, "tiny", None, &out, GgufPrecision::F16).unwrap();
         assert!(out.exists());
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn refuses_a_head_dim_that_does_not_fit_the_weights() {
+        let err = refusal("head_dim", |dir| {
+            let mut config = tiny_config();
+            config["head_dim"] = 6.into();
+            write_json(&dir.join("config.json"), &config);
+        });
+        assert!(
+            err.ends_with(
+                "q_proj has shape [8, 8], which does not fit 2 heads of 6 values; check head_dim"
+            ),
+            "{err}"
+        );
     }
 
     #[test]
