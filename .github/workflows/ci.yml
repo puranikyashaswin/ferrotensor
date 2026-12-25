@@ -385,12 +385,15 @@ jobs:
       # steps, which check forward values and gradients against the CPU, the
       # job took 36 minutes. The PyTorch gradient parity binary alone took 7
       # more. The GPU counter and kernel timing tests are small and run here
-      # too.
+      # too, and so do the tests of the Qwen4 kernels (3 min).
       - name: GPU kernels (DX12 pull-request subset)
         if: ${{ !cancelled() && env.FULL_SUITE != 'true' }}
         run: |
           echo "pull request on DX12: running the subset; the full suite runs on main and develop, weekly and by workflow_dispatch"
-          cargo test --release -p ferrotensor-backend --test gpu_kernels --test gpu_counters --no-fail-fast -- --ignored --test-threads=1
+          cargo test --release -p ferrotensor-backend --test gpu_kernels --test gpu_counters \
+            --test gpu_moe_route --test gpu_q4_lanes --test gpu_qwen4_attention --test gpu_qwen4_index \
+            --test gpu_qwen4_moe --test gpu_qwen4_step --test gpu_slot_memory \
+            --no-fail-fast -- --ignored --test-threads=1
       # The same kernels with the zeroing of workgroup memory on, which is how
       # a DX12 user builds them. Each pipeline costs minutes on WARP, so one
       # test runs: one product per kernel (matrix-vector, thin, 64x64 tiles,
