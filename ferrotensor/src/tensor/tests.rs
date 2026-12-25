@@ -1175,3 +1175,25 @@ fn softmax_row_matches_the_sequential_kernel_on_nan_and_neg_inf_rows_on_gpu() {
         }
     }
 }
+
+/// Panics on another thread while it holds the write lock of `x`.
+fn poison(x: &Tensor) {
+    let x = x.clone();
+    let holder = std::thread::spawn(move || {
+        let super::Storage::Cpu(lock) = &*x.storage else {
+            return;
+        };
+        let _guard = lock.write().expect("fresh lock");
+        panic!("poison the lock");
+    });
+    assert!(holder.join().is_err(), "the lock was not poisoned");
+}
+
+/// The raw CPU ops treat a poisoned lock as `to_vec` does.
+#[test]
+#[should_panic(expected = "tensor lock poisoned")]
+fn raw_cpu_ops_panic_on_a_poisoned_lock() {
+    let x = Tensor::from_vec(vec![1.0, 2.0], &[2], &Device::cpu());
+    poison(&x);
+    let _ = x.neg();
+}

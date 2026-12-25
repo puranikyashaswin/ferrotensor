@@ -35,9 +35,13 @@ impl Deref for HostSlice<'_> {
     }
 }
 
+#[expect(
+    clippy::expect_used,
+    reason = "lock poisoning means another thread panicked while holding the lock"
+)]
 fn borrow_host(t: &Tensor) -> HostSlice<'_> {
     match &*t.storage {
-        Storage::Cpu(lock) => HostSlice::Guard(lock.read().unwrap_or_else(|e| e.into_inner())),
+        Storage::Cpu(lock) => HostSlice::Guard(lock.read().expect("tensor lock poisoned")),
         Storage::Gpu(_) => HostSlice::Owned(t.to_vec()),
     }
 }
