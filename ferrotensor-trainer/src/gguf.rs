@@ -2461,6 +2461,11 @@ mod tests {
                 .iter()
                 .any(|e| e.name == gguf_name && e.store == "tail"));
         }
+        // Ferrotensor opens the pack it wrote: the config check knows the head norms.
+        let opened = ferrotensor_loader::pack::PackFile::open(&pack_out).unwrap();
+        let tail = opened.blob("config.json").unwrap().unwrap();
+        let config = ModelLoader::config_from_bytes(&pack_out, tail).unwrap();
+        opened.check_config(&config).unwrap();
         std::fs::remove_dir_all(dir).unwrap();
 
         // Qwen3 refuses QKV biases.
