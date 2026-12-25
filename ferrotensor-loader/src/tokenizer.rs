@@ -694,96 +694,6 @@ impl Default for Sampler {
     }
 }
 
-/// Ordering for descending logit selection: larger finite/infinite values
-/// first, NaNs last, ties broken by lower index for determinism.
-fn cmp_logit_desc(a: (f32, u32), b: (f32, u32)) -> std::cmp::Ordering {
-    match (a.0.is_nan(), b.0.is_nan()) {
-        (true, true) => a.1.cmp(&b.1),
-        (true, false) => std::cmp::Ordering::Greater,
-        (false, true) => std::cmp::Ordering::Less,
-        (false, false) => b.0.total_cmp(&a.0).then_with(|| a.1.cmp(&b.1)),
-    }
-}
-
-/// Wrapper for min-heap top-k selection: the smallest candidate sits at the top
-/// so worse values are rejected in O(1) during a single sequential scan.
-#[derive(Clone, Copy)]
-struct MinCandidate {
-    val: f32,
-    idx: u32,
-}
-
-impl PartialEq for MinCandidate {
-    fn eq(&self, other: &Self) -> bool {
-        self.val.to_bits() == other.val.to_bits() && self.idx == other.idx
-    }
-}
-
-impl Eq for MinCandidate {}
-
-impl PartialOrd for MinCandidate {
-    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
-        Some(self.cmp(other))
-    }
-}
-
-impl Ord for MinCandidate {
-    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
-        // BinaryHeap is a max-heap; placing the *worse* candidate higher makes
-        // peek() return the cutoff of the current top-k set.
-        cmp_logit_desc((self.val, self.idx), (other.val, other.idx))
-    }
-}
-
-/// Top `k` `(logit, idx)` pairs in descending order, in O(V log k) for small
-/// `k` (with a min-heap over a single sequential scan) and O(V + k log k) via
-/// `select_nth_unstable_by` for larger `k`.
-fn select_top_k(logits: &[f32], k: usize) -> Vec<(f32, u32)> {
-    const HEAP_MAX_K: usize = 512;
-    let mut out = if k <= HEAP_MAX_K {
-        let mut heap: BinaryHeap<MinCandidate> = BinaryHeap::with_capacity(k);
-        for (i, &v) in logits.iter().enumerate() {
-            let cand = MinCandidate {
-                val: v,
-                idx: i as u32,
-            };
-            if heap.len() < k {
-                heap.push(cand);
-            } else if let Some(&worst) = heap.peek() {
-                if cmp_logit_desc((cand.val, cand.idx), (worst.val, worst.idx)).is_lt() {
-                    heap.pop();
-                    heap.push(cand);
-                }
-            }
-        }
-        heap.into_iter().map(|c| (c.val, c.idx)).collect::<Vec<_>>()
-    } else {
-        let mut pairs: Vec<(f32, u32)> = logits
-            .iter()
-            .enumerate()
-            .map(|(i, &v)| (v, i as u32))
-            .collect();
-        pairs.select_nth_unstable_by(k - 1, |&a, &b| cmp_logit_desc(a, b));
-        pairs.truncate(k);
-        pairs
-    };
-    out.sort_unstable_by(|&a, &b| cmp_logit_desc(a, b));
-    out
-}
-
-/// Draw from `(weight, idx)` pairs with known positive weight sum `total`.
-fn draw_weighted(rng: &mut rand::rngs::StdRng, items: &[(f32, u32)], total: f32) -> u32 {
-    use rand::Rng;
-    let mut r = rng.gen::<f32>() * total;
-    for &(w, idx) in items {
-        if r < w {
-            return idx;
-        }
-        r -= w;
-    }
-    items.last().map_or(0, |&(_, idx)| idx)
-}
-
 impl Sampler {
     /// A sampler; `seed` makes the draws reproducible.
     pub fn new(temperature: f32, top_k: usize, top_p: f32, seed: Option<u64>) -> Self {
@@ -811,168 +721,104 @@ impl Sampler {
         if logits.is_empty() {
             return 0;
         }
-        if self.is_greedy() {
+        // A row of only NaN has nothing to draw from.
+        if self.is_greedy() || logits.iter().all(|v| v.is_nan()) {
             return argmax(logits);
         }
-
-        let inv_t = 1.0 / self.temperature;
-
-        // Top-k path: select only the k highest logits in O(V) without sorting
-        // the full vocabulary.
-        if self.top_k > 0 && self.top_k < logits.len() {
-            let top = select_top_k(logits, self.top_k);
-            return self.sample_sorted_candidates(&top, inv_t);
-        }
-
-        // Full-vocabulary sequential max (NaNs skipped unless all are NaN).
-        let mut max_logit = f32::NEG_INFINITY;
-        let mut any_non_nan = false;
-        for &v in logits {
-            if !v.is_nan() && (!any_non_nan || v > max_logit) {
-                max_logit = v;
-                any_non_nan = true;
-            }
-        }
-        if !any_non_nan {
-            return 0;
-        }
-
-        // Pure temperature sampling (no top-k and no top-p): O(V) with no sort.
-        if self.top_p >= 1.0 {
-            let mut weights = Vec::with_capacity(logits.len());
-            let mut total = 0.0f32;
-            for &v in logits {
-                let w = if v.is_nan() {
-                    0.0
-                } else {
-                    ((v - max_logit) * inv_t).exp()
-                };
-                weights.push(w);
-                total += w;
-            }
-            let mut r = self.rng.gen::<f32>() * total;
-            for (i, &w) in weights.iter().enumerate() {
-                if r < w {
-                    return i as u32;
-                }
-                r -= w;
-            }
-            return (logits.len() - 1) as u32;
-        }
-
-        // Exact nucleus (top-p) sampling in O(V) average time:
-        // Since total unnormalized exp weight Z >= exp(0) = 1, any token with
-        // exp((v - max) / T) < (1 - top_p) / (2 * V) has probability
-        // < (1 - top_p) / (2 * V), so all such tokens combined carry strictly
-        // less than (1 - top_p) / 2 of the total mass. The nucleus cutoff is
-        // guaranteed to fall inside the tokens at or above `logit_floor`.
-        let tail_margin = ((1.0 - self.top_p) as f64) / (2.0 * logits.len() as f64);
-        let logit_floor = if tail_margin > 0.0 {
-            Some(max_logit + (self.temperature as f64 * tail_margin.ln()) as f32)
-        } else {
-            None
-        };
-
-        let mut total = 0.0f32;
-        let mut kept: Vec<(f32, u32)> = Vec::new();
-        for (i, &v) in logits.iter().enumerate() {
-            if v.is_nan() {
-                continue;
-            }
-            let w = ((v - max_logit) * inv_t).exp();
-            total += w;
-            if logit_floor.is_none_or(|floor| v >= floor) {
-                kept.push((w, i as u32));
-            }
-        }
-
-        // Tighten with the exact partition sum `total` before sorting when
-        // many tail tokens cleared the conservative `total >= 1` floor.
-        if kept.len() > 1024 && tail_margin > 0.0 {
-            let min_weight = (total as f64 * tail_margin) as f32;
-            kept.retain(|&(w, _)| w >= min_weight);
-        }
-
-        // Guard against extreme rounding or degenerate top_p very close to 1.
-        let kept_mass: f32 = kept.iter().map(|&(w, _)| w).sum();
-        if total <= 0.0 || kept.is_empty() || kept_mass < self.top_p * total {
-            kept.clear();
-            kept.reserve(logits.len());
-            total = 0.0;
-            for (i, &v) in logits.iter().enumerate() {
-                if v.is_nan() {
-                    continue;
-                }
-                let w = ((v - max_logit) * inv_t).exp();
-                total += w;
-                kept.push((w, i as u32));
-            }
-        }
-
-        kept.sort_unstable_by(|&a, &b| cmp_logit_desc(a, b));
-        let inv_total = 1.0 / total;
-        let mut cumsum = 0.0f32;
-        let mut keep = kept.len();
-        let mut kept_total = 0.0f32;
-        for (i, &(w, _)) in kept.iter().enumerate() {
-            let p = w * inv_total;
-            cumsum += p;
-            kept_total += w;
-            if cumsum >= self.top_p {
-                keep = i + 1;
-                break;
-            }
-        }
-        kept.truncate(keep);
-        draw_weighted(&mut self.rng, &kept, kept_total)
+        let u = self.rng.gen::<f32>();
+        self.token_at(logits, u)
     }
 
-    /// Sample from `(logit, idx)` pairs already sorted in descending order.
-    fn sample_sorted_candidates(&mut self, sorted: &[(f32, u32)], inv_t: f32) -> u32 {
-        let max_logit = sorted[0].0;
-        if max_logit.is_nan() {
-            return sorted[0].1;
-        }
-        let mut weighted: Vec<(f32, u32)> = Vec::with_capacity(sorted.len());
-        let mut total = 0.0f32;
-        for &(v, idx) in sorted {
-            let w = if v.is_nan() {
-                0.0
-            } else {
-                ((v - max_logit) * inv_t).exp()
-            };
-            total += w;
-            weighted.push((w, idx));
-        }
-
-        if self.top_p < 1.0 {
-            let inv_total = 1.0 / total;
-            let mut cumsum = 0.0f32;
-            let mut keep = weighted.len();
-            let mut kept_total = 0.0f32;
-            for (i, &(w, _)) in weighted.iter().enumerate() {
-                cumsum += w * inv_total;
-                kept_total += w;
-                if cumsum >= self.top_p {
-                    keep = i + 1;
-                    break;
+    /// The token that the draw `u`, in `[0, 1)`, picks from a row that holds a
+    /// number.
+    fn token_at(&self, logits: &[f32], u: f32) -> u32 {
+        let k = match self.top_k {
+            0 => logits.len(),
+            k => k.min(logits.len()),
+        };
+        // A long list has to be sorted, and most of a vocabulary weighs too
+        // little to change an f32 sum. So try the part that can change it first.
+        if k > ONE_PASS_TOP_K {
+            let head = head_len(logits, self.temperature);
+            if head < k {
+                let order = largest(logits, head);
+                let (token, holds) = draw(logits, &order, self.temperature, self.top_p, u);
+                if holds {
+                    return token;
                 }
             }
-            weighted.truncate(keep);
-            total = kept_total;
         }
-
-        draw_weighted(&mut self.rng, &weighted, total)
+        draw(logits, &largest(logits, k), self.temperature, self.top_p, u).0
     }
 }
 
-/// Up to this `top_k` the candidates come from [`largest`]; a list this short
-/// costs less to keep in order than a sort of the whole vocabulary.
+/// How many logits weigh enough next to the largest, whose weight is 1, to
+/// change an f32 sum; at least 1. Each of the others weighs less than
+/// `exp(-18)`, under half of the last bit of any sum from 0.5 up.
+fn head_len(logits: &[f32], temperature: f32) -> usize {
+    let max = logits.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+    let floor = max - 18.0 * temperature;
+    logits.iter().filter(|&&v| v >= floor).count().max(1)
+}
+
+/// Draws with `u`, in `[0, 1)`, from the softmax of the logits listed in
+/// `order`, largest first, cut to the nucleus `top_p`.
+///
+/// The flag says that a longer list would give the same token: the nucleus or
+/// the draw ended inside this one. It holds when what is left off is what
+/// [`head_len`] leaves off.
+fn draw(logits: &[f32], order: &[usize], temperature: f32, top_p: f32, u: f32) -> (u32, bool) {
+    let max = logits[order[0]];
+    let mut probs: Vec<f32> = order
+        .iter()
+        .map(|&i| ((logits[i] - max) / temperature).exp())
+        .collect();
+    let total: f32 = probs.iter().sum();
+    probs.iter_mut().for_each(|p| *p /= total);
+
+    let mut nucleus_ended = false;
+    if top_p < 1.0 {
+        let mut cumsum = 0.0;
+        let mut keep = probs.len();
+        for (i, p) in probs.iter().enumerate() {
+            cumsum += p;
+            if cumsum >= top_p {
+                keep = i + 1;
+                nucleus_ended = true;
+                break;
+            }
+        }
+        probs.truncate(keep);
+    }
+
+    let total: f32 = probs.iter().sum();
+    let mut r = u * total;
+    for (&idx, &p) in order.iter().zip(&probs) {
+        if r < p {
+            return (idx as u32, true);
+        }
+        r -= p;
+    }
+    (order[probs.len() - 1] as u32, nucleus_ended)
+}
+
+/// Up to this `k` [`largest`] keeps its list in order while it reads the row
+/// once; a longer list costs less to pick out first and sort afterwards.
 const ONE_PASS_TOP_K: usize = 256;
 
-/// The indices of the `k` largest logits, largest first. Of equal logits the
-/// lower index comes first. NaNs are left out.
+/// The indices of the `k` largest logits, largest first; `k` is not 0. Of equal
+/// logits the lower index comes first. NaNs are left out.
 fn largest(logits: &[f32], k: usize) -> Vec<usize> {
+    if k > ONE_PASS_TOP_K {
+        let order = |&a: &usize, &b: &usize| logits[b].total_cmp(&logits[a]).then(a.cmp(&b));
+        let mut best: Vec<usize> = (0..logits.len()).filter(|&i| !logits[i].is_nan()).collect();
+        if k < best.len() {
+            best.select_nth_unstable_by(k, order);
+            best.truncate(k);
+        }
+        best.sort_unstable_by(order);
+        return best;
+    }
     let mut best: Vec<usize> = Vec::with_capacity(k.min(logits.len()) + 1);
     let mut least = f32::NEG_INFINITY;
     for (i, &value) in logits.iter().enumerate() {
@@ -1087,7 +933,7 @@ mod tests {
                 .collect();
             let mut sorted: Vec<usize> = (0..logits.len()).collect();
             sorted.sort_by(|&a, &b| logits[b].total_cmp(&logits[a]));
-            for k in [1, 2, 20, 256] {
+            for k in [1, 2, 20, 256, 257, 699, 700] {
                 assert_eq!(largest(&logits, k), sorted[..k], "seed {seed}, k {k}");
             }
         }
@@ -1127,7 +973,7 @@ mod tests {
 
     #[test]
     fn sampler_top_k_and_top_p_match_exact_support_and_skip_nans() {
-        // Large-vocab top-k (both heap <= 512 and select_nth > 512) and top-p.
+        // Large-vocab top-k, on both sides of `ONE_PASS_TOP_K`, and top-p.
         let mut logits = vec![-10.0f32; 2048];
         logits[77] = 8.0;
         logits[1500] = 7.5;
@@ -1170,6 +1016,212 @@ mod tests {
             assert_ne!(t, 999);
             assert!((t as usize) < logits.len());
         }
+    }
+
+    /// `Sampler::sample` as develop had it before `largest` took over every
+    /// `top_k`, word for word, to hold the seeded tokens against. The generator
+    /// is a type parameter so that a test can choose the draw.
+    struct Develop<R> {
+        temperature: f32,
+        top_k: usize,
+        top_p: f32,
+        rng: R,
+    }
+
+    impl<R: rand::Rng> Develop<R> {
+        fn sample(&mut self, logits: &[f32]) -> u32 {
+            if logits.is_empty() {
+                return 0;
+            }
+            if self.temperature <= 0.0 || self.top_k == 1 {
+                return argmax(logits);
+            }
+
+            // Candidates, highest logit first.
+            let mut order = if (1..=256).contains(&self.top_k) {
+                develop_largest(logits, self.top_k)
+            } else {
+                let mut all: Vec<usize> = (0..logits.len()).collect();
+                all.sort_unstable_by(|&a, &b| logits[b].total_cmp(&logits[a]));
+                if self.top_k > 0 {
+                    all.truncate(self.top_k);
+                }
+                all
+            };
+            if order.is_empty() {
+                // Every logit is NaN.
+                return argmax(logits);
+            }
+
+            let max = logits[order[0]];
+            let mut probs: Vec<f32> = order
+                .iter()
+                .map(|&i| ((logits[i] - max) / self.temperature).exp())
+                .collect();
+            let total: f32 = probs.iter().sum();
+            probs.iter_mut().for_each(|p| *p /= total);
+
+            if self.top_p < 1.0 {
+                let mut cumsum = 0.0;
+                let mut keep = probs.len();
+                for (i, p) in probs.iter().enumerate() {
+                    cumsum += p;
+                    if cumsum >= self.top_p {
+                        keep = i + 1;
+                        break;
+                    }
+                }
+                order.truncate(keep);
+                probs.truncate(keep);
+            }
+
+            let total: f32 = probs.iter().sum();
+            let mut r = self.rng.gen::<f32>() * total;
+            for (&idx, &p) in order.iter().zip(&probs) {
+                if r < p {
+                    return idx as u32;
+                }
+                r -= p;
+            }
+            order[order.len() - 1] as u32
+        }
+    }
+
+    /// Develop's `largest`, word for word.
+    fn develop_largest(logits: &[f32], k: usize) -> Vec<usize> {
+        let mut best: Vec<usize> = Vec::with_capacity(k.min(logits.len()) + 1);
+        let mut least = f32::NEG_INFINITY;
+        for (i, &value) in logits.iter().enumerate() {
+            let full = best.len() == k;
+            if value.is_nan() || (full && value <= least) {
+                continue;
+            }
+            let at = best.partition_point(|&j| logits[j] >= value);
+            best.insert(at, i);
+            best.truncate(k);
+            if best.len() == k {
+                least = logits[best[k - 1]];
+            }
+        }
+        best
+    }
+
+    /// Rows of three shapes with no two logits equal, in a random order: a long
+    /// tail, three tokens far above the rest, and a nearly flat row.
+    fn sampler_rows(len: usize, rng: &mut rand::rngs::StdRng) -> [Vec<f32>; 3] {
+        use rand::seq::SliceRandom;
+        let mut row = |logit: &dyn Fn(usize) -> f32| {
+            let mut logits: Vec<f32> = (0..len).map(logit).collect();
+            logits.shuffle(rng);
+            logits
+        };
+        [
+            row(&|rank| 30.0 - 0.07 * rank as f32),
+            row(&|rank| match rank {
+                0..3 => 30.0 - rank as f32,
+                _ => -0.001 * rank as f32,
+            }),
+            row(&|rank| 0.001 * rank as f32),
+        ]
+    }
+
+    #[test]
+    fn seeded_tokens_are_those_of_develop() {
+        use rand::rngs::StdRng;
+        use rand::seq::SliceRandom;
+        use rand::SeedableRng;
+        const LEN: usize = 1000;
+        for seed in 0..16 {
+            let mut rng = StdRng::seed_from_u64(1000 + seed);
+            for (shape, row) in sampler_rows(LEN, &mut rng).into_iter().enumerate() {
+                // The same row with NaNs of both signs and -inf dropped in.
+                let mut broken = row.clone();
+                let mut at: Vec<usize> = (0..LEN).collect();
+                at.shuffle(&mut rng);
+                for (n, &i) in at[..30].iter().enumerate() {
+                    broken[i] = [f32::NAN, -f32::NAN, f32::NEG_INFINITY][n % 3];
+                }
+                let numbers: Vec<usize> = (0..LEN).filter(|&i| !broken[i].is_nan()).collect();
+                let without_nan: Vec<f32> = numbers.iter().map(|&i| broken[i]).collect();
+
+                for temperature in [0.7, 1.0, 5.0] {
+                    for top_k in [0, 1, 40, 256, 257, LEN] {
+                        for top_p in [0.1, 0.9, 1.0] {
+                            let case = format!(
+                                "seed {seed}, row {shape}, t {temperature}, k {top_k}, p {top_p}"
+                            );
+                            let new = || Sampler::new(temperature, top_k, top_p, Some(seed));
+                            let old = || Develop {
+                                temperature,
+                                top_k,
+                                top_p,
+                                rng: StdRng::seed_from_u64(seed),
+                            };
+
+                            let (mut a, mut b) = (new(), old());
+                            for turn in 0..8 {
+                                assert_eq!(a.sample(&row), b.sample(&row), "{case}, turn {turn}");
+                            }
+
+                            // For these `top_k` develop sorted the whole row, which
+                            // ranks a NaN above or below every number. It is left
+                            // out now.
+                            let sorted = top_k == 0 || top_k > 256;
+                            let (mut a, mut b) = (new(), old());
+                            for turn in 0..8 {
+                                let expected = if sorted {
+                                    numbers[b.sample(&without_nan) as usize] as u32
+                                } else {
+                                    b.sample(&broken)
+                                };
+                                assert_eq!(a.sample(&broken), expected, "{case}, turn {turn}, NaN");
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_draw_past_the_head_takes_the_whole_list() {
+        use rand::rngs::mock::StepRng;
+        use rand::rngs::StdRng;
+        use rand::seq::SliceRandom;
+        use rand::{Rng, SeedableRng};
+        // The largest draw below 1, which this generator gives, and a `top_p`
+        // as close to 1.
+        let last = 1.0 - f32::EPSILON / 2.0;
+        let fixed = || StepRng::new(u64::MAX, 0);
+        assert_eq!(fixed().gen::<f32>(), last);
+
+        let mut past_the_head = 0;
+        for seed in 0..32 {
+            let step = 0.05 + 0.002 * seed as f32;
+            let mut row: Vec<f32> = (0..1000).map(|rank| 30.0 - step * rank as f32).collect();
+            row.shuffle(&mut StdRng::seed_from_u64(seed));
+            let head = head_len(&row, 1.0);
+            assert!(head < row.len(), "seed {seed}");
+
+            for top_p in [last, 1.0] {
+                if !draw(&row, &largest(&row, head), 1.0, top_p, last).1 {
+                    past_the_head += 1;
+                }
+                let sampler = Sampler::new(1.0, 0, top_p, Some(seed));
+                let mut develop = Develop {
+                    temperature: 1.0,
+                    top_k: 0,
+                    top_p,
+                    rng: fixed(),
+                };
+                assert_eq!(
+                    sampler.token_at(&row, last),
+                    develop.sample(&row),
+                    "seed {seed}, top_p {top_p}"
+                );
+            }
+        }
+        assert!(past_the_head > 0, "no draw went past the head");
     }
 
     #[test]
