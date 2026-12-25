@@ -1220,21 +1220,34 @@ fn tokenize_corpus(args: &PretrainArgs, size: &LlamaSize) -> Result<()> {
     }
 
     let tokens_path = args.out.join("tokens.bin");
-    // Lines are encoded one at a time, as the BPE tokenizer learned them.
-    let ids: Box<dyn Iterator<Item = std::result::Result<u32, String>> + '_> = match bpe_text {
-        None => Box::new(
-            corpus
-                .iter()
-                .map(|&byte| Ok::<_, String>(u32::from(byte) + BYTE_LEVEL_FIRST_BYTE_ID)),
-        ),
-        Some(text) => Box::new(text.split_inclusive('\n').flat_map(|line| {
-            match tokenizer.encode_continuation(line) {
-                Ok(ids) => ids.into_iter().map(Ok).collect(),
-                Err(e) => vec![Err(e)],
+    // Lines are encoded one at a time, as the BPE tokenizer learned them,
+    // across CPU cores in order.
+    let token_count = match bpe_text {
+        None => {
+            let mut file = BufWriter::new(File::create(&tokens_path)?);
+            let mut buf = [0u32; 1024];
+            for chunk in corpus.chunks(buf.len()) {
+                for (dst, &byte) in buf.iter_mut().zip(chunk) {
+                    *dst = u32::from(byte) + BYTE_LEVEL_FIRST_BYTE_ID;
+                }
+                write_u32_le(&mut file, &buf[..chunk.len()])?;
             }
-        })),
+            sync_writer(file)?;
+            corpus.len()
+        }
+        Some(text) => {
+            let lines: Vec<&str> = text.split_inclusive('\n').collect();
+            let chunks = encode_lines_parallel(&tokenizer, &lines)?;
+            let mut file = BufWriter::new(File::create(&tokens_path)?);
+            let mut count = 0usize;
+            for ids in &chunks {
+                write_u32_le(&mut file, ids)?;
+                count += ids.len();
+            }
+            sync_writer(file)?;
+            count
+        }
     };
-    let token_count = write_tokens(ids, &tokens_path)?;
     eprintln!(
         "tokens: {token_count} from {} bytes of {} -> {}",
         corpus.len(),
@@ -1331,25 +1344,34 @@ fn tokenize_rows(args: &PretrainArgs, size: &LlamaSize) -> Result<()> {
     let mask_path = args.out.join(LOSS_MASK_FILE);
     let mut token_file = BufWriter::new(File::create(&tokens_path)?);
     let mut mask_file = BufWriter::new(File::create(&mask_path)?);
-    let (mut tokens, mut mask) = (Vec::new(), Vec::new());
     let (mut total, mut supervised) = (0usize, 0usize);
     let started = Instant::now();
     let write_error = |e: std::io::Error| e.to_string();
-    let rows = for_each_chat_row(&args.data, json_array, |row| {
-        tokens.clear();
-        mask.clear();
-        append_chat_row(&tokenizer, &row, loss.into(), &mut tokens, &mut mask)?;
-        for id in &tokens {
-            token_file
-                .write_all(&id.to_le_bytes())
-                .map_err(write_error)?;
+    const ROW_BATCH: usize = 512;
+    let mut batch: Vec<ChatRow> = Vec::with_capacity(ROW_BATCH);
+    let mut flush_batch = |batch: &mut Vec<ChatRow>| -> std::result::Result<(), String> {
+        if batch.is_empty() {
+            return Ok(());
         }
-        mask_file.write_all(&mask).map_err(write_error)?;
-        total += tokens.len();
-        supervised += mask.iter().filter(|&&m| m == 1).count();
+        let encoded = encode_chat_rows_parallel(&tokenizer, batch, loss.into())?;
+        for (tokens, mask) in &encoded {
+            write_u32_le(&mut token_file, tokens).map_err(write_error)?;
+            mask_file.write_all(mask).map_err(write_error)?;
+            total += tokens.len();
+            supervised += mask.iter().filter(|&&m| m == 1).count();
+        }
+        batch.clear();
+        Ok(())
+    };
+    let rows = for_each_chat_row(&args.data, json_array, |row| {
+        batch.push(row);
+        if batch.len() >= ROW_BATCH {
+            flush_batch(&mut batch)?;
+        }
         Ok(())
     })
     .map_err(read_error)?;
+    flush_batch(&mut batch).map_err(unmet)?;
     sync_writer(token_file)?;
     sync_writer(mask_file)?;
     if rows == 0 {
@@ -1395,20 +1417,108 @@ fn write_initial_model(args: &PretrainArgs, size: &LlamaSize, tokenizer: &str) -
     Ok(())
 }
 
-/// Writes `ids` to `path` as packed little-endian `u32`, returning how many;
-/// stops at the first id that is an encoding error.
-fn write_tokens(
-    ids: impl Iterator<Item = std::result::Result<u32, String>>,
-    path: &Path,
-) -> Result<usize> {
-    let mut tokens = BufWriter::new(File::create(path)?);
-    let mut count = 0;
-    for id in ids {
-        tokens.write_all(&id?.to_le_bytes())?;
-        count += 1;
+/// Writes `ids` as packed little-endian `u32` values in 4 KB chunks.
+fn write_u32_le(writer: &mut impl std::io::Write, ids: &[u32]) -> std::io::Result<()> {
+    let mut buf = [0u8; 4096];
+    for chunk in ids.chunks(buf.len() / 4) {
+        for (dst, &id) in buf.as_chunks_mut::<4>().0.iter_mut().zip(chunk) {
+            *dst = id.to_le_bytes();
+        }
+        writer.write_all(&buf[..chunk.len() * 4])?;
     }
-    sync_writer(tokens)?;
-    Ok(count)
+    Ok(())
+}
+
+fn pretrain_threads(items: usize) -> usize {
+    if items < 32 {
+        return 1;
+    }
+    std::thread::available_parallelism()
+        .map(usize::from)
+        .unwrap_or(1)
+        .min(items / 16)
+        .max(1)
+}
+
+/// Encodes `lines` with `tokenizer.encode_continuation` across CPU cores,
+/// preserving exact line order and reporting the first error in order.
+fn encode_lines_parallel(
+    tokenizer: &Tokenizer,
+    lines: &[&str],
+) -> std::result::Result<Vec<Vec<u32>>, String> {
+    let threads = pretrain_threads(lines.len());
+    if threads <= 1 {
+        let mut out = Vec::new();
+        for &line in lines {
+            out.extend(tokenizer.encode_continuation(line)?);
+        }
+        return Ok(vec![out]);
+    }
+    let chunk_size = lines.len().div_ceil(threads);
+    let results: Vec<std::result::Result<Vec<u32>, String>> = std::thread::scope(|scope| {
+        let handles: Vec<_> = lines
+            .chunks(chunk_size)
+            .map(|chunk| {
+                scope.spawn(move || {
+                    let mut out = Vec::new();
+                    for &line in chunk {
+                        out.extend(tokenizer.encode_continuation(line)?);
+                    }
+                    Ok(out)
+                })
+            })
+            .collect();
+        handles
+            .into_iter()
+            .map(|h| {
+                h.join()
+                    .unwrap_or_else(|_| Err("tokenizer worker thread panicked".to_string()))
+            })
+            .collect()
+    });
+    results.into_iter().collect()
+}
+
+type EncodedChunk = (Vec<u32>, Vec<u8>);
+
+/// Encodes a batch of chat rows across CPU cores, preserving exact row order
+/// and reporting the first error in order.
+fn encode_chat_rows_parallel(
+    tokenizer: &Tokenizer,
+    rows: &[ChatRow],
+    loss: ChatLoss,
+) -> std::result::Result<Vec<EncodedChunk>, String> {
+    let threads = pretrain_threads(rows.len());
+    if threads <= 1 {
+        let (mut tokens, mut mask) = (Vec::new(), Vec::new());
+        for row in rows {
+            append_chat_row(tokenizer, row, loss, &mut tokens, &mut mask)?;
+        }
+        return Ok(vec![(tokens, mask)]);
+    }
+    let chunk_size = rows.len().div_ceil(threads);
+    let results: Vec<std::result::Result<EncodedChunk, String>> = std::thread::scope(|scope| {
+        let handles: Vec<_> = rows
+            .chunks(chunk_size)
+            .map(|chunk| {
+                scope.spawn(move || {
+                    let (mut tokens, mut mask) = (Vec::new(), Vec::new());
+                    for row in chunk {
+                        append_chat_row(tokenizer, row, loss, &mut tokens, &mut mask)?;
+                    }
+                    Ok((tokens, mask))
+                })
+            })
+            .collect();
+        handles
+            .into_iter()
+            .map(|h| {
+                h.join()
+                    .unwrap_or_else(|_| Err("tokenizer worker thread panicked".to_string()))
+            })
+            .collect()
+    });
+    results.into_iter().collect()
 }
 
 /// Flushes `writer` and syncs its file to disk.
@@ -2471,5 +2581,71 @@ mod tests {
             [94, 37, 107, 104, 111, 111, 114, 37, 96]
         );
         fs::remove_dir_all(&dir).expect("clean up");
+    }
+
+    #[test]
+    fn parallel_line_and_chat_encoding_match_sequential() {
+        let tok_json = with_chatml_tokens(byte_level_tokenizer_json())
+            .expect("chatml")
+            .to_string();
+        let tokenizer =
+            Tokenizer::from_json_text(Path::new("tokenizer.json"), &tok_json, None).expect("tok");
+
+        let owned_lines: Vec<String> = (0..128)
+            .map(|i| format!("row {i}: quick brown fox jumps over {}.\n", i * 7))
+            .collect();
+        let lines: Vec<&str> = owned_lines.iter().map(String::as_str).collect();
+        let par_lines: Vec<u32> = encode_lines_parallel(&tokenizer, &lines)
+            .expect("parallel lines")
+            .into_iter()
+            .flatten()
+            .collect();
+        let mut seq_lines = Vec::new();
+        for &line in &lines {
+            seq_lines.extend(tokenizer.encode_continuation(line).expect("seq line"));
+        }
+        assert_eq!(par_lines, seq_lines);
+
+        let mut jsonl = String::new();
+        for i in 0..128 {
+            jsonl.push_str(&format!(
+                "{{\"prompt\": \"question {i}\", \"response\": \"answer {}\"}}\n",
+                i * 3
+            ));
+        }
+        let mut parsed_rows = Vec::new();
+        let dir = std::env::temp_dir().join(format!("ferro-par-rows-{}", std::process::id()));
+        fs::create_dir_all(&dir).expect("mkdir");
+        let path = dir.join("rows.jsonl");
+        fs::write(&path, &jsonl).expect("write");
+        for_each_chat_row(&path, false, |row| {
+            parsed_rows.push(row);
+            Ok(())
+        })
+        .expect("parse");
+        fs::remove_dir_all(&dir).expect("cleanup");
+
+        let par_chunks =
+            encode_chat_rows_parallel(&tokenizer, &parsed_rows, ChatLoss::Response).expect("par");
+        let mut par_tokens = Vec::new();
+        let mut par_mask = Vec::new();
+        for (t, m) in par_chunks {
+            par_tokens.extend(t);
+            par_mask.extend(m);
+        }
+        let mut seq_tokens = Vec::new();
+        let mut seq_mask = Vec::new();
+        for row in &parsed_rows {
+            append_chat_row(
+                &tokenizer,
+                row,
+                ChatLoss::Response,
+                &mut seq_tokens,
+                &mut seq_mask,
+            )
+            .expect("seq");
+        }
+        assert_eq!(par_tokens, seq_tokens);
+        assert_eq!(par_mask, seq_mask);
     }
 }
