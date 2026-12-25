@@ -237,10 +237,10 @@ object per reply, each on its own line. `classify-train`, `classify-predict`,
 of each object are listed in [AGENTS.md](../AGENTS.md#json-output).
 
 Every command exits with 0 on success, 1 on a runtime error (I/O, the GPU, a
-kernel out of tolerance) and 2 when the input is invalid or this machine
-cannot meet the request: a missing model or data file, a flag value out of
-range, no GPU adapter, or no configuration that fits. clap's usage errors
-also exit with 2. A training run that a first Ctrl-C stopped after saving
+kernel that does not compile or is out of tolerance) and 2 when the input is
+invalid or this machine cannot meet the request: a missing model or data file,
+a flag value out of range, no GPU adapter, or no configuration that fits.
+clap's usage errors also exit with 2. A training run that a first Ctrl-C stopped after saving
 exits with 130; with `--json` its error object also has `step`, `saved` and
 `resume`.
 

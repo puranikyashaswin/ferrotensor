@@ -478,15 +478,44 @@ fn max_abs_diff(a: &[f32], b: &[f32]) -> f32 {
     diffs.fold(0.0, f32::max)
 }
 
-/// Run matmul (odd, non-square sizes), softmax and RMSNorm on `ctx`'s GPU
-/// and compare each with a CPU reference computed in f64, then the
-/// cooperative-matrix kernels (if the device has them) with the scalar ones.
+/// Compile every core kernel of the engine, then run matmul (odd, non-square
+/// sizes), softmax and RMSNorm on `ctx`'s GPU and compare each with a CPU
+/// reference computed in f64, then the cooperative-matrix kernels (if the
+/// device has them) with the scalar ones.
+///
+/// A kernel that the device cannot compile gives a failed result named
+/// `compile <entry point>`, and its reason is logged. Nothing runs then.
 ///
 /// # Errors
 /// [`ReadbackError`] when a result cannot be read back from the GPU.
 pub async fn self_check(ctx: &WgpuContext) -> Result<Vec<CheckResult>, ReadbackError> {
-    let engine = ComputeEngine::new(ctx);
-    let mut results = Vec::new();
+    self_check_engine(ctx, &ComputeEngine::build(ctx)).await
+}
+
+/// [`self_check`] of `engine`, which has not had its first-use check.
+pub(crate) async fn self_check_engine(
+    ctx: &WgpuContext,
+    engine: &ComputeEngine,
+) -> Result<Vec<CheckResult>, ReadbackError> {
+    // Kernels compile on their first dispatch, so without this a broken one
+    // would show in the middle of a run.
+    let mut results: Vec<CheckResult> = engine
+        .compile_core_kernels(ctx)
+        .into_iter()
+        .map(|(entry_point, why)| {
+            log::error!("the kernel {entry_point} does not compile: {why}");
+            CheckResult {
+                name: format!("compile {entry_point}"),
+                max_abs_err: f32::INFINITY,
+                tolerance: 0.0,
+            }
+        })
+        .collect();
+    // The checks below dispatch kernels, and a refused one ends the process.
+    if !results.is_empty() {
+        return Ok(results);
+    }
+    engine.coop_first_use_check(ctx);
 
     // matmul with sizes that are not multiples of any tile size.
     let (m, k, n) = (37, 53, 29);
