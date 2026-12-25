@@ -389,5 +389,6 @@ The two L4 runs gave the same text, but the second decoded about 5 times
 faster. The pack order, the box and the file cache differ between them, and
 the cause is not isolated.
 
-The Mac rows come from runs of the earlier local branches this work grew
-from, not from the commit of the Linux row.
+The first two Mac rows come from runs of the earlier local branches this work
+grew from, not from the commit of the Linux rows. The three rows with macOS 27.3
+come from the work on release 0.7.6.

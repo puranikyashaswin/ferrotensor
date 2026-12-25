@@ -7,7 +7,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-## [0.7.6] - 2026-12-23
+## [0.7.6] - 2026-12-26
 
 ### Added
 - `ferrotensor generate` and `chat` take `--fast` for a `qwen4_moe` pack: a reply that does not wait for the experts that are not in memory. A layer runs the experts it wants that are in memory, adds the missing ones with at least 12% of its routing weight (`--fast-floor`) one layer late and leaves the others out; a pass of the model takes up to 4 tokens, with guesses copied from the conversation or made by the draft head of the model, and the model checks each guess. The prompt runs with all its experts. On an Apple M2 Air (8 GB, Metal, other programs open) three questions ran at 11.7 to 25.6 tok/s, against 3.1 to 6.6 tok/s for the exact model with as many experts in memory (two runs each), with a peak footprint of 4.9 GB. The replies are not those of the exact model; `docs/qwen4.md` has the measured difference, and starts from a packed model of 32.3 GB that is ready to download.
