@@ -3,6 +3,7 @@
 //! Provides Dataset trait and DataLoader for efficient training data loading.
 //! Supports SFT (response-masked) and pretraining (next-token) sample formats.
 
+use ferrotensor_backend::par::try_map;
 use ferrotensor_loader::Tokenizer;
 use serde::Deserialize;
 use std::fs;
@@ -261,11 +262,12 @@ impl TextDataset {
         }
 
         let content = fs::read_to_string(path)?;
-        let mut samples = Vec::new();
-        for (line_no, line) in content.lines().enumerate() {
-            if line.trim().is_empty() {
-                continue;
-            }
+        let lines: Vec<(usize, &str)> = content
+            .lines()
+            .enumerate()
+            .filter(|(_, line)| !line.trim().is_empty())
+            .collect();
+        let parsed = try_map(lines, |(line_no, line)| {
             let sample = serde_json::from_str::<JsonlSample>(line).map_err(|e| {
                 std::io::Error::new(
                     std::io::ErrorKind::InvalidData,
@@ -275,7 +277,7 @@ impl TextDataset {
                     ),
                 )
             })?;
-            if let Some(example) = build_sft_example(
+            build_sft_example(
                 tokenizer,
                 &sample.prompt,
                 &sample.response,
@@ -283,11 +285,9 @@ impl TextDataset {
                 use_chat_template,
                 max_len,
             )
-            .map_err(|e| std::io::Error::other(format!("line {}: {e}", line_no + 1)))?
-            {
-                samples.push(example);
-            }
-        }
+            .map_err(|e| std::io::Error::other(format!("line {}: {e}", line_no + 1)))
+        })?;
+        let samples: Vec<TrainingExample> = parsed.into_iter().flatten().collect();
         Ok(Self::owned(samples))
     }
 
@@ -305,12 +305,12 @@ impl TextDataset {
         tokenizer: &Tokenizer,
     ) -> Result<Self, std::io::Error> {
         let content = fs::read_to_string(path)?;
-        let sequences = content
+        let lines: Vec<&str> = content
             .lines()
             .filter(|line| !line.trim().is_empty())
-            .map(|line| tokenizer.encode(line))
-            .collect::<Result<_, _>>()
-            .map_err(std::io::Error::other)?;
+            .collect();
+        let sequences =
+            try_map(lines, |line| tokenizer.encode(line)).map_err(std::io::Error::other)?;
         Ok(Self::from_sequences(sequences))
     }
 
@@ -1098,9 +1098,8 @@ pub fn build_preference_pairs(
     use_chat_template: bool,
     max_len: usize,
 ) -> Result<Vec<PreferencePair>, String> {
-    let mut pairs = Vec::with_capacity(records.len());
-    for (i, r) in records.iter().enumerate() {
-        let pair = build_preference_pair(
+    let built = try_map(records.iter().enumerate().collect(), |(i, r)| {
+        build_preference_pair(
             tokenizer,
             &r.prompt,
             &r.chosen,
@@ -1109,10 +1108,9 @@ pub fn build_preference_pairs(
             use_chat_template,
             max_len,
         )
-        .map_err(|e| format!("record {}: {e}", i + 1))?;
-        pairs.extend(pair);
-    }
-    Ok(pairs)
+        .map_err(|e| format!("record {}: {e}", i + 1))
+    })?;
+    Ok(built.into_iter().flatten().collect())
 }
 
 impl Default for TextDataset {
@@ -2590,5 +2588,40 @@ mod tests {
         assert_eq!(dataset.examples().len(), 7);
         // Seven windows of 255 inputs, 255 targets and 255 mask bytes.
         assert!(dataset.held_bytes() >= before + 7 * 255 * 9);
+    }
+
+    #[test]
+    fn a_large_jsonl_file_keeps_its_order_and_names_the_first_bad_line() {
+        let tok = chatml_byte_tokenizer();
+        let mut lines: Vec<String> = (0..300)
+            .map(|i| format!(r#"{{"prompt": "p{i}", "response": "r{i}"}}"#))
+            .collect();
+        // A blank line gives no sample but still counts as a line.
+        lines.insert(1, String::new());
+
+        let path = temp_file("large", &lines.join("\n"));
+        let data = TextDataset::from_jsonl_sft(&path, &tok, true, usize::MAX).expect("load");
+        assert_eq!(data.len(), 300);
+        for i in 0..300 {
+            let want = build_sft_example(
+                &tok,
+                &format!("p{i}"),
+                &format!("r{i}"),
+                None,
+                true,
+                usize::MAX,
+            )
+            .expect("encode")
+            .expect("kept");
+            assert_eq!(data.get(i), (want.input_ids, want.target_ids), "row {i}");
+        }
+
+        lines[149] = "not json".to_string();
+        lines[249] = "not json".to_string();
+        let path = temp_file("large-bad", &lines.join("\n"));
+        let e = TextDataset::from_jsonl_sft(&path, &tok, true, usize::MAX)
+            .err()
+            .expect("two bad lines");
+        assert!(e.to_string().starts_with("line 150: "), "{e}");
     }
 }

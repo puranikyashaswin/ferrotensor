@@ -701,7 +701,11 @@ mod tests {
         for e in 0..3 {
             pool.issue((0, e));
         }
-        // No read ends before three are inside, and only one may enter.
+        // No read ends before three are inside, and only one may enter. On a
+        // busy machine the first one can come late.
+        while fake.most.load(Ordering::SeqCst) == 0 {
+            std::thread::yield_now();
+        }
         std::thread::sleep(std::time::Duration::from_millis(50));
         assert!(pool.take_any(&[(0, 0), (0, 1), (0, 2)]).is_none());
         assert_eq!(fake.most.load(Ordering::SeqCst), 1);
