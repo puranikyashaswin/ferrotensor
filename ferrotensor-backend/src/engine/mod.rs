@@ -332,6 +332,65 @@ impl LazyKernel {
         self.cell
             .get_or_init(|| Kernel::new(ctx, module, self.entry_point))
     }
+
+    /// Compiles the kernel now if no dispatch has. A refusal comes back as the
+    /// error instead of reaching the device's handler, which panics, and the
+    /// refused pipeline is not kept.
+    fn compile(&self, ctx: &WgpuContext, module: &wgpu::ShaderModule) -> Result<(), String> {
+        if self.cell.get().is_none() {
+            let kernel = ctx.catch_errors(|| Kernel::new(ctx, module, self.entry_point))?;
+            // A dispatch on another thread may have compiled it meanwhile.
+            self.cell.get_or_init(|| kernel);
+        }
+        Ok(())
+    }
+}
+
+/// Lists the engine's core kernels. The pattern names every field and has no
+/// `..`, so a new field does not compile until it is put on one side.
+macro_rules! core_kernels {
+    ($engine:expr; kernels: $($kernel:ident)*; other: $($other:ident)*) => {{
+        let ComputeEngine { $($kernel,)* $($other: _,)* } = $engine;
+        vec![$($kernel),*]
+    }};
+}
+
+impl ComputeEngine {
+    /// Every kernel of the core module.
+    fn core_kernels(&self) -> Vec<&LazyKernel> {
+        core_kernels!(self;
+            kernels:
+                matmul matmul_h matmul_q4 matmul_thin matmul_thin_h matvec matvec_h matvec_q4
+                rope rope_out emb_gather emb_scatter pack_cols rms_norm add_rms_norm rms_norm_bw
+                rms_norm_bw_weight layer_norm layer_norm_bw layer_norm_bw_affine gelu_tanh
+                gelu_tanh_bw gelu_erf gelu_erf_bw sigmoid softplus l2_norm exp_gate silu softmax
+                add mul sub add_bw sub_bw mul_bw silu_bw sgd adamw mse_loss mse_loss_bw relu
+                relu_bw softmax_bw dequant top_k argmax_rows affine_dequant conv1d conv1d_bw
+                ce_loss ce_loss_bw grad_norm silu_gate silu_gate_bw rms_residual grad_accum
+                grad_scale masked_ce sum_squares flash_attn_v2 flash_attn_decode
+                flash_attn_v2_bw_dq flash_attn_v2_bw_dkdv flash_group_sum split_reduce;
+            other:
+                module small_m small_m_max_bytes small_m_max_threads split_target
+                transposed_a_skips_thin small_m_skips decode_matvec q4_fast decode_wide
+                decode_mode decode_metal multirow multirow_mode decode_nk decode_split
+                decode_split_half kv_half embedding_half linear_attn qwen4_step q4_lanes q8
+                fused_decode qwen4_attn qwen4_idx moe moe_late moe_route coop skinny fused_ref
+                lora_group immediates stub_read stub_rw_a stub_rw_b
+        )
+    }
+
+    /// Compiles every kernel of the core module now, as its first dispatch
+    /// would, and returns the entry points the device refuses, each with why.
+    /// A dispatch of one of those ends the process.
+    pub(crate) fn compile_core_kernels(&self, ctx: &WgpuContext) -> Vec<(&'static str, String)> {
+        self.core_kernels()
+            .into_iter()
+            .filter_map(|kernel| {
+                let why = kernel.compile(ctx, &self.module).err()?;
+                Some((kernel.entry_point, why))
+            })
+            .collect()
+    }
 }
 
 /// Either an already-compiled [`Kernel`] or a [`LazyKernel`] compiled from the
@@ -692,8 +751,9 @@ impl ComputeEngine {
         engine
     }
 
-    /// The engine with its shader module validated and pipelines deferred until first use.
-    fn build(ctx: &WgpuContext) -> Self {
+    /// The engine with its shader module validated, its pipelines deferred
+    /// until first use and no check run.
+    pub(crate) fn build(ctx: &WgpuContext) -> Self {
         let immediates = ctx.uses_immediates();
         let combined_src = if immediates {
             immediate_params(&shader_source())
@@ -1157,5 +1217,83 @@ mod shader_tests {
         let heap = super::ImmediateData::from_slice(&big);
         assert!(matches!(heap, super::ImmediateData::Heap(_)));
         assert_eq!(heap.as_slice(), big.as_slice());
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::expect_used)]
+mod lazy_tests {
+    use super::{shader_source, ComputeEngine, LazyKernel};
+    use crate::{UnifiedTensor, WgpuContext};
+
+    fn gpu() -> (WgpuContext, ComputeEngine) {
+        let ctx = pollster::block_on(WgpuContext::new());
+        let engine = ComputeEngine::build(&ctx);
+        (ctx, engine)
+    }
+
+    /// What `info --check` compiles is every entry point of the core module,
+    /// so no core dispatch can reach a kernel that it left out.
+    #[test]
+    #[ignore = "needs a GPU"]
+    fn the_core_kernel_list_is_every_entry_point_of_the_source() {
+        let (ctx, engine) = gpu();
+        let module = naga::front::wgsl::parse_str(&shader_source()).expect("the core module");
+        let mut source: Vec<&str> = module.entry_points.iter().map(|e| &*e.name).collect();
+        let mut listed: Vec<&str> = engine
+            .core_kernels()
+            .iter()
+            .map(|k| k.entry_point)
+            .collect();
+        source.sort_unstable();
+        listed.sort_unstable();
+        assert_eq!(listed, source);
+        let refused = engine.compile_core_kernels(&ctx);
+        assert!(refused.is_empty(), "{refused:?}");
+    }
+
+    /// A kernel the device refuses is named, with no panic, though none of
+    /// the numeric checks dispatches it.
+    #[test]
+    #[ignore = "needs a GPU"]
+    fn self_check_names_the_kernels_that_do_not_compile() {
+        let (ctx, mut engine) = gpu();
+        engine.add = LazyKernel::new("no_such_add");
+        engine.conv1d = LazyKernel::new("no_such_conv1d");
+        let check = crate::adapters::self_check_engine(&ctx, &engine);
+        let results = pollster::block_on(check).expect("readback");
+        let got: Vec<(&str, bool)> = results
+            .iter()
+            .map(|r| (r.name.as_str(), r.passed()))
+            .collect();
+        let want = [
+            ("compile no_such_add", false),
+            ("compile no_such_conv1d", false),
+        ];
+        assert_eq!(got, want);
+    }
+
+    /// Two threads that dispatch a kernel first at the same moment both get a
+    /// working pipeline.
+    #[test]
+    #[ignore = "needs a GPU"]
+    fn two_threads_can_use_a_kernel_first_at_once() {
+        let (ctx, engine) = gpu();
+        let a = UnifiedTensor::new(&ctx, &[1.0, 2.0, 3.0, 4.0], &[4]);
+        let b = UnifiedTensor::new(&ctx, &[10.0, 20.0, 30.0, 40.0], &[4]);
+        let start = std::sync::Barrier::new(2);
+        let run = || {
+            let out = UnifiedTensor::empty(&ctx, &[4]);
+            start.wait();
+            engine.add(&ctx, &a, &b, &out);
+            out
+        };
+        let outs = std::thread::scope(|s| {
+            [s.spawn(run), s.spawn(run)].map(|t| t.join().expect("a dispatch"))
+        });
+        for out in outs {
+            let got = pollster::block_on(out.to_vec(&ctx)).expect("readback");
+            assert_eq!(got, [11.0, 22.0, 33.0, 44.0]);
+        }
     }
 }
