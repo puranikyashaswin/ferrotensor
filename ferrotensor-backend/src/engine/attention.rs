@@ -2,7 +2,7 @@
 
 use super::decode_split::DecodeShape;
 use super::flash_coop::{Rope, Shape};
-use super::{dummy_storage, grid, groups64, uniform, Arg, ComputeEngine, Params, Scratch};
+use super::{grid, groups64, uniform, Arg, ComputeEngine, Params, Scratch};
 use crate::{DType, UnifiedTensor, WgpuContext};
 use std::sync::Arc;
 
@@ -553,14 +553,7 @@ impl ComputeEngine {
             return;
         }
         let params = dims.params(ctx, opts, mask, (stats.is_some(), rope.is_some()));
-        let dummy;
-        let mask_buf: &dyn Arg = match mask {
-            Some(m) => m.buffer(),
-            None => {
-                dummy = dummy_storage(ctx);
-                &dummy
-            }
-        };
+        let mask_buf = mask.map_or_else(|| self.stub_read(ctx), UnifiedTensor::buffer);
         // One query (decoding) gets a kernel whose threads split the keys;
         // the other gives each query 8 of its 128 threads and leaves 120 idle.
         // Only the many-query kernel writes stats, so a one-query training
@@ -581,14 +574,7 @@ impl ComputeEngine {
             );
             return;
         }
-        let stats_dummy;
-        let stats_buf: &dyn Arg = match stats {
-            Some(s) => s.buffer(),
-            None => {
-                stats_dummy = dummy_storage(ctx);
-                &stats_dummy
-            }
-        };
+        let stats_buf = stats.map_or_else(|| self.stub_rw_a(ctx), UnifiedTensor::buffer);
         let shape = dims.shape();
         if self.flash_coop_routes(shape, opts, mask.is_some()) {
             self.flash_coop_forward(ctx, shape, [q, k, v, out], stats_buf, (&params, rope));
@@ -860,14 +846,7 @@ impl ComputeEngine {
             mask,
             (saved.is_some(), group == 1, rope.is_some()),
         );
-        let dummy;
-        let mask_buf: &dyn Arg = match mask {
-            Some(m) => m.buffer(),
-            None => {
-                dummy = dummy_storage(ctx);
-                &dummy
-            }
-        };
+        let mask_buf = mask.map_or_else(|| self.stub_read(ctx), UnifiedTensor::buffer);
         // Per (batch, head, query) row: [Delta, LSE].
         let scratch;
         let stats: &dyn Arg = match saved {
