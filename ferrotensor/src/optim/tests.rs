@@ -234,3 +234,17 @@ fn adamw_keeps_the_order_of_operations_bit_for_bit() {
         }
     }
 }
+
+#[test]
+fn a_refused_clip_value_leaves_the_gradient_usable() {
+    let w = Tensor::from_vec(vec![1.0], &[1], &Device::cpu());
+    w.set_grad(Some(Tensor::from_vec(vec![2.0], &[1], &Device::cpu())));
+    for clip in [-1.0, f32::NAN] {
+        let params = [w.clone()];
+        let refused = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            optim::clip_grad_value(&params, clip);
+        }));
+        assert!(refused.is_err(), "clip {clip}");
+        assert_eq!(w.grad().expect("gradient").to_vec(), [2.0]);
+    }
+}

@@ -161,7 +161,7 @@ impl Optimizer for AdamW {
                             *vv = *vv * self.beta2 + (gv * gv) * one_minus_b2;
                             let denom = (*vv * inv_bias2).sqrt() + self.eps;
                             let update = ((*mv * inv_bias1) / denom) * self.lr;
-                            *pv = if self.weight_decay != 0.0 {
+                            *pv = if decay != 1.0 {
                                 *pv * decay - update
                             } else {
                                 *pv - update
@@ -178,7 +178,7 @@ impl Optimizer for AdamW {
                     .add(&g.square().mul_scalar(one_minus_b2));
                 let denom = v.div_scalar(bias2).sqrt().add_scalar(self.eps);
                 let update = m.div_scalar(bias1).div(&denom).mul_scalar(self.lr);
-                if self.weight_decay != 0.0 {
+                if decay != 1.0 {
                     param.assign(&param.mul_scalar(decay).sub(&update));
                 } else {
                     param.assign(&param.sub(&update));

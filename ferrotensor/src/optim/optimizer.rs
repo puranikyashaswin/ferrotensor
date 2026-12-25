@@ -88,6 +88,8 @@ pub fn clip_grad_norm(params: &[Tensor], max_norm: f32) -> f32 {
     reason = "lock poisoning means another thread panicked while holding the lock"
 )]
 pub fn clip_grad_value(params: &[Tensor], clip: f32) {
+    // Checked before a gradient is locked: a panic under the lock would poison it.
+    assert!(clip >= 0.0, "clip must be 0 or more, got {clip}");
     no_grad(|| {
         for g in params.iter().filter_map(Tensor::grad) {
             if let Storage::Cpu(lock) = &*g.storage {
