@@ -103,7 +103,6 @@ pub(crate) fn unary(op: u32, x: &[f32], a: f32, b: f32) -> Vec<f32> {
         unary_op::MUL_SCALAR => x.iter().map(|&v| v * a).collect(),
         unary_op::RSUB_SCALAR => x.iter().map(|&v| a - v).collect(),
         unary_op::RECIP => x.iter().map(|&v| 1.0 / v).collect(),
-        unary_op::CLAMP => x.iter().map(|&v| v.clamp(a, b)).collect(),
         _ => x.iter().map(|&v| unary_scalar(op, v, a, b)).collect(),
     }
 }
