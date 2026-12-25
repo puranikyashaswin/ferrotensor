@@ -176,6 +176,7 @@ jobs:
           version="${GITHUB_REF_NAME#v}"
           ls -l dist
           shopt -s nullglob
-          files=(dist/ferrotensor-"$version"-*.whl dist/ferrotensor-"$version".tar.gz)
-          test "${#files[@]}" -eq 3
+          wheels=(dist/ferrotensor-"$version"-*.whl)
+          test "${#wheels[@]}" -eq 2
+          test -f "dist/ferrotensor-$version.tar.gz"
       - uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # v1.14.3
