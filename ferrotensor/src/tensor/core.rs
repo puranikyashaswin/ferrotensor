@@ -374,7 +374,10 @@ impl Tensor {
     ///
     /// Used by optimizers to update parameters without breaking the
     /// parameter's identity.
-    #[expect(clippy::expect_used, reason = "GPU storage always has a GPU context")]
+    #[expect(
+        clippy::expect_used,
+        reason = "GPU storage always has a GPU context and lock poisoning is fatal"
+    )]
     pub fn assign(&self, src: &Tensor) {
         assert_eq!(self.shape, src.shape, "assign needs matching shapes");
         let src = src.to_device(&self.device);
@@ -382,6 +385,13 @@ impl Tensor {
             (Storage::Gpu(dst), Storage::Gpu(from)) => {
                 let ctx = self.device.gpu_ctx().expect("GPU storage on a CPU device");
                 ctx.copy(from, dst, (self.numel() * 4) as u64);
+            }
+            (Storage::Cpu(dst), Storage::Cpu(from)) => {
+                if !Arc::ptr_eq(&self.storage, &src.storage) {
+                    dst.write()
+                        .expect("tensor lock poisoned")
+                        .copy_from_slice(&from.read().expect("tensor lock poisoned"));
+                }
             }
             _ => self.copy_from_slice(&src.to_vec()),
         }
