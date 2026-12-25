@@ -167,12 +167,14 @@ What the flags do:
 Type a message and press Enter. `/reset` clears the conversation and `/exit`
 ends it. The conversation can hold up to 8,192 tokens by default (`--context`).
 A message that no longer fits is refused, and the chat stays open for `/reset`.
+With `--json` the chat ends there with exit code 2.
 On the two Linux machines of the table a reply ran at 1.2 to 9.4 tok/s.
 
 ## Fast mode
 
 With a small pool, most of the time of a token goes into waiting for experts
-from the disk. `--fast` writes the reply without that wait:
+from the disk. `--fast` reads fewer of them, and reads them while other work
+runs, so that most of that wait goes away:
 
 ```bash
 ./ferrotensor chat --model qwen4/qwen4-35b-a3b-q4.ft.gguf --fast
@@ -189,9 +191,14 @@ model only.
 What happens in a reply:
 
 - A layer runs the experts that it wants and that are in memory. A missing
-  expert with at least 12% of the routing weight of its layer is read while
-  the next layer runs, and its output is added one layer late. The others are
-  left out. Adding an expert late is the expert deferral of
+  expert that matters enough is read while the next layer runs, and its output
+  is added one layer late. When the read takes longer than that work, the reply
+  waits for it. A layer reads at most 8 missing experts. The others are left
+  out. In a pass of one token, an expert matters enough with at least 12% of
+  the routing weight of its layer. In a pass of several tokens the squares of
+  its shares are added up over the tokens, those of later tokens count less,
+  and the sum must reach the square of 12%. Adding an expert late is the
+  expert deferral of
   [KTransformers](https://madsys.cs.tsinghua.edu.cn/publication/ktransformers-unleashing-the-full-potential-of-cpu/gpu-hybrid-inference-for-moe-models/SOSP25-chen.pdf);
   here the late experts come from the disk.
 - A pass of the model takes up to 4 tokens: the last one and guesses of the
@@ -241,7 +248,7 @@ matters, leave `--fast` out and run the exact model.
 
 | Setting | What it does |
 |---|---|
-| `--fast-floor SHARE` | The least routing weight for which a missing expert is read, 0.12 by default. Lower is closer to the exact model and slower. At 0.14 some replies had misspelled words. |
+| `--fast-floor SHARE` | The least share of the routing weight for which a missing expert is read in a pass of one token, 0.12 by default. Lower is closer to the exact model and slower. At 0.14 some replies had misspelled words. |
 | `--expert-slots N` | Experts per layer in memory, 32 with `--fast`. Each further one takes 71 MB. On a machine with more free memory a larger number means fewer missing experts; this has only been measured on 8 GB. |
 | `--temperature T` | 0 with `--fast`. The numbers on this page are for 0; other values were not measured. |
 | `MallocLargeCache=0` in front of the command (macOS) | Took 0.2 to 0.4 GB less memory in one run: a peak of 4.47 GB against 4.71 and 4.83 GB. The long reply ran at 22.9 tok/s with it, against 24.4 and 23.0 without. |
