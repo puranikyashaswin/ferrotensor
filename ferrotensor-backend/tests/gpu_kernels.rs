@@ -4920,6 +4920,18 @@ fn pack_columns_puts_the_sources_side_by_side_bit_for_bit() {
         g.engine.pack_columns(&g.ctx, &[&a, &half], &out).is_err(),
         "an f16 source"
     );
+    assert!(
+        g.engine.pack_columns(&g.ctx, &[&a], &a).is_err(),
+        "out is the source"
+    );
+    let limits = g.ctx.device.limits();
+    let most = limits
+        .max_storage_buffer_binding_size
+        .min(limits.max_buffer_size) as usize
+        / 4;
+    assert!(ComputeEngine::pack_columns_fits(&g.ctx, 1, most));
+    assert!(!ComputeEngine::pack_columns_fits(&g.ctx, 1, most + 1));
+    assert!(!ComputeEngine::pack_columns_fits(&g.ctx, usize::MAX, 2));
     g.engine.pack_columns(&g.ctx, &[&a, &a], &out).unwrap();
     let ra = read(&a);
     let mut want = Vec::with_capacity(16);

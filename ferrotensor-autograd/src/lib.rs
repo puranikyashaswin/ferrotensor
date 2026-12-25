@@ -1923,8 +1923,9 @@ impl Tensor {
     /// Only the dispatch count differs: one for the two ops.
     ///
     /// `a` and `b` must have one shape and be f32, and `weight` the length of
-    /// the last dimension; when they do not, the two ops run one after the
-    /// other.
+    /// the last dimension; when they do not, [`Tensor::add`] and
+    /// [`Tensor::rms_norm`] run one after the other, with what they ask of
+    /// their inputs.
     pub fn add_rms_norm(
         a: &Tensor,
         b: &Tensor,

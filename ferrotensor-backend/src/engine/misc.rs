@@ -128,6 +128,22 @@ impl ComputeEngine {
         );
     }
 
+    /// Whether a `[rows, width]` f32 matrix fits in one buffer and one storage
+    /// binding of the device, which the output of
+    /// [`pack_columns`](Self::pack_columns) needs. Its sources can fit when it
+    /// does not.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn pack_columns_fits(ctx: &WgpuContext, rows: usize, width: usize) -> bool {
+        let limits = ctx.device.limits();
+        let most = limits
+            .max_storage_buffer_binding_size
+            .min(limits.max_buffer_size);
+        rows.checked_mul(width)
+            .and_then(|n| n.checked_mul(4))
+            .is_some_and(|bytes| bytes as u64 <= most)
+    }
+
     /// Writes the `[rows, w]` f32 matrices of `sources` side by side into
     /// `out` (`[rows, w_0 + w_1 + ...]`): the matrix that
     /// [`FusedA::Sources`](crate::FusedA::Sources) reads them as in place.
@@ -136,7 +152,9 @@ impl ComputeEngine {
     ///
     /// When `sources` holds no matrix or more than four, when a source or
     /// `out` is not a 2-D f32 matrix with `out`'s row count, when a source
-    /// has no columns, or when `out`'s width is not the sum of theirs.
+    /// has no columns, when `out`'s width is not the sum of theirs, when
+    /// `out` shares its buffer with a source, or when it is larger than one
+    /// storage binding of the device.
     pub fn pack_columns(
         &self,
         ctx: &WgpuContext,
@@ -173,6 +191,14 @@ impl ComputeEngine {
             return Err(format!(
                 "pack_columns: out must be f32 [{rows}, {end}], got {:?} {:?}",
                 out.shape, out.dtype
+            ));
+        }
+        if sources.iter().any(|s| s.buffer() == out.buffer()) {
+            return Err("pack_columns: out shares its buffer with a source".into());
+        }
+        if !Self::pack_columns_fits(ctx, rows, width) {
+            return Err(format!(
+                "pack_columns: [{rows}, {width}] is larger than a storage binding of this device"
             ));
         }
         let last = ends[sources.len() - 1];
