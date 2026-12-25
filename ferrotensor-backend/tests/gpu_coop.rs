@@ -20,6 +20,7 @@ mod common;
 mod gpu_lock;
 
 use common::attention::{cpu_attention, cpu_attention_backward, cpu_attention_lse};
+use ferrotensor_backend::q4::Q4Group;
 use ferrotensor_backend::{
     AttentionOptions, ComputeEngine, CoopConfig, CoopTile, Epilogue, MatmulPath, UnifiedTensor,
     WgpuContext,
@@ -1964,6 +1965,117 @@ fn weight_gradient_on_coop_rounds_dy_to_f16_and_loses_tiny_values() {
                 want,
                 "dW[{i}, {j}] (an f32 product would give {:e} for 2e-8)",
                 k as f32 * 2e-8
+            );
+        }
+    }
+}
+
+#[test]
+#[ignore = "needs a GPU; run with --ignored --test-threads=1"]
+fn coop_q4_matches_scalar_q4_across_layouts_groups_and_shapes() {
+    let Some((_lock, g)) = coop_gpu("coop_q4_matches_scalar_q4_across_layouts_groups_and_shapes")
+    else {
+        return;
+    };
+    let shapes = [
+        (32, 64, 64),   // aligned to 8, multiples of 16
+        (37, 72, 80),   // unaligned M, K/N multiples of 8
+        (25, 45, 53),   // unaligned M, K, N (exercises scalar b loader)
+        (130, 128, 96), // multi-tile M
+    ];
+    for (seed, &(m, k, n)) in shapes.iter().enumerate() {
+        let a = f16_round(&rand_vec(m * k, 900 + seed as u64));
+        let a_t = UnifiedTensor::new(&g.ctx, &a, &[m, k]);
+        let old = rand_vec(m * n, 950 + seed as u64);
+        let ep = Epilogue {
+            alpha: 0.75,
+            beta: 0.25,
+        };
+        for &group_size in &Q4Group::SIZES {
+            let group = Q4Group::new(group_size).unwrap();
+            for transposed_b in [false, true] {
+                let b_shape = if transposed_b { [n, k] } else { [k, n] };
+                let b_f32 = rand_vec(k * n, 920 + seed as u64 + group_size as u64);
+                let b_t = UnifiedTensor::from_f32_as_q4(&g.ctx, &b_f32, &b_shape, group).unwrap();
+                let out_ref = UnifiedTensor::new(&g.ctx, &old, &[m, n]);
+                g.engine
+                    .matmul_with_path_into(
+                        &g.ctx,
+                        transposed_b,
+                        [&a_t, &b_t, &out_ref],
+                        MatmulPath::Previous,
+                        ep,
+                    )
+                    .unwrap();
+                let want: Vec<f64> = pollster::block_on(out_ref.to_vec(&g.ctx))
+                    .unwrap()
+                    .into_iter()
+                    .map(f64::from)
+                    .collect();
+
+                let out_coop = UnifiedTensor::new(&g.ctx, &old, &[m, n]);
+                g.engine
+                    .matmul_coop_into(&g.ctx, transposed_b, [&a_t, &b_t, &out_coop], ep)
+                    .unwrap();
+                let got = pollster::block_on(out_coop.to_vec(&g.ctx)).unwrap();
+                let err = max_rel_error(&got, &want);
+                assert!(
+                    err < 5e-3,
+                    "q4 G={group_size} {m}x{k}x{n} transposed_b={transposed_b}: rel err {err:e}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+#[ignore = "needs a GPU; run with --ignored --test-threads=1"]
+fn coop_q8_matches_scalar_q8_across_layouts_and_shapes() {
+    let Some((_lock, g)) = coop_gpu("coop_q8_matches_scalar_q8_across_layouts_and_shapes") else {
+        return;
+    };
+    if !g.engine.q8_available(&g.ctx) {
+        eprintln!("coop_q8: skipped, device refused q8 tile kernel");
+        return;
+    }
+    let shapes = [(32, 64, 64), (37, 72, 80), (25, 45, 53), (130, 128, 96)];
+    for (seed, &(m, k, n)) in shapes.iter().enumerate() {
+        let a = f16_round(&rand_vec(m * k, 1000 + seed as u64));
+        let a_t = UnifiedTensor::new(&g.ctx, &a, &[m, k]);
+        let old = rand_vec(m * n, 1050 + seed as u64);
+        let ep = Epilogue {
+            alpha: 0.75,
+            beta: 0.25,
+        };
+        for transposed_b in [false, true] {
+            let b_shape = if transposed_b { [n, k] } else { [k, n] };
+            let b_f32 = rand_vec(k * n, 1020 + seed as u64);
+            let b_t = UnifiedTensor::from_f32_as_q8(&g.ctx, &b_f32, &b_shape).unwrap();
+            let out_ref = UnifiedTensor::new(&g.ctx, &old, &[m, n]);
+            g.engine
+                .matmul_with_path_into(
+                    &g.ctx,
+                    transposed_b,
+                    [&a_t, &b_t, &out_ref],
+                    MatmulPath::Previous,
+                    ep,
+                )
+                .unwrap();
+            let want: Vec<f64> = pollster::block_on(out_ref.to_vec(&g.ctx))
+                .unwrap()
+                .into_iter()
+                .map(f64::from)
+                .collect();
+
+            let out_coop = UnifiedTensor::new(&g.ctx, &old, &[m, n]);
+            g.engine
+                .matmul_coop_into(&g.ctx, transposed_b, [&a_t, &b_t, &out_coop], ep)
+                .unwrap();
+            let got = pollster::block_on(out_coop.to_vec(&g.ctx)).unwrap();
+            let err = max_rel_error(&got, &want);
+            assert!(
+                err < 5e-3,
+                "q8 {m}x{k}x{n} transposed_b={transposed_b}: rel err {err:e}"
             );
         }
     }

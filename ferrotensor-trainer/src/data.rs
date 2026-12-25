@@ -573,7 +573,7 @@ pub fn render_sft_row(
     system: Option<&str>,
 ) -> Result<(Vec<u32>, Vec<u32>), String> {
     let mut response_tokens = tokenizer.encode_continuation(response)?;
-    response_tokens.push(tokenizer.eos_token_id);
+    response_tokens.push(tokenizer.chat_stop_token_id());
     Ok((tokenizer.encode_chat(system, prompt)?, response_tokens))
 }
 
@@ -1013,7 +1013,7 @@ pub fn build_preference_pair(
     let response = |text: &str| -> Result<Vec<u32>, String> {
         let mut tokens = tokenizer.encode_continuation(text)?;
         if use_chat_template {
-            tokens.push(tokenizer.eos_token_id);
+            tokens.push(tokenizer.chat_stop_token_id());
         }
         Ok(tokens)
     };
