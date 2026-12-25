@@ -202,12 +202,18 @@ Download it with `curl`, as below: macOS marks a file that a browser
 downloads, and Gatekeeper then stops the binary because it is not notarized.
 
 ```bash
-V=0.7.5; T=ferrotensor-cli-v$V-aarch64-apple-darwin
+V=0.7.6; T=ferrotensor-cli-v$V-aarch64-apple-darwin
 curl -LO https://github.com/puranikyashaswin/ferrotensor/releases/download/v$V/$T.tar.gz
 curl -LO https://github.com/puranikyashaswin/ferrotensor/releases/download/v$V/$T.tar.gz.sha256
 shasum -a 256 -c $T.tar.gz.sha256 && tar xzf $T.tar.gz
 ./$T/ferrotensor info --check
 ```
+
+A release has two more programs that need no Rust. For Linux (x86-64, glibc 2.28
+or newer, such as Ubuntu 20.04 or Debian 10) the commands are the same with
+`T=ferrotensor-cli-v$V-x86_64-unknown-linux-gnu` and `sha256sum -c`. For Windows
+(x86-64) the file is `ferrotensor-cli-v$V-x86_64-pc-windows-msvc.zip`; the
+[Qwen4 guide](docs/qwen4.md#windows) has the commands for PowerShell.
 
 If you downloaded the archive in a browser, clear the mark on the archive before
 you extract it: `xattr -d com.apple.quarantine $T.tar.gz`, then `tar xzf
@@ -477,7 +483,7 @@ Each fits a different need. How they compare as of this writing:
 |---|---|---|---|---|
 | What it is | Rust framework for training and fine-tuning on wgpu, with its own kernels | Minimalist Rust ML framework from Hugging Face | Full Rust deep-learning framework with swappable backends | Rust bindings to libtorch (PyTorch's C++ library) |
 | GPU story | wgpu: Metal, Vulkan, DX12 | NVIDIA and Apple GPUs, plus CPU | wgpu, NVIDIA, Metal, CPU and others through backends | Whatever libtorch supports, mainly NVIDIA |
-| Maturity | pre-1.0 (0.7.5) | Widely used, many reference model implementations | Widely used, training-focused, large API | Mature, full PyTorch op coverage |
+| Maturity | pre-1.0 (0.7.6) | Widely used, many reference model implementations | Widely used, training-focused, large API | Mature, full PyTorch op coverage |
 | Model zoo / ecosystem | Llama-style families: SmolLM2, TinyLlama, Qwen2 | Large | Growing | The whole PyTorch ecosystem via TorchScript/weights |
 
 Choose candle for inference of popular models, burn for a mature all-Rust

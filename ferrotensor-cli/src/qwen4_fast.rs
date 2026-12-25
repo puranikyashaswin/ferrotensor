@@ -1,5 +1,5 @@
-//! `--fast` for Qwen4 mixture-of-experts models: a reply that does not wait
-//! for the experts that are not in memory.
+//! `--fast` for Qwen4 mixture-of-experts models: a reply that reads
+//! only a few of the experts that are not in memory.
 //!
 //! - A layer runs the experts it wants that sit in a slot. The missing ones
 //!   with enough of the routing weight are read meanwhile, run on the input of
