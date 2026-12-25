@@ -1517,6 +1517,7 @@ fn write_line_ids(
     }
 }
 
+/// Flushes `writer` and syncs its file to disk.
 fn sync_writer(writer: BufWriter<File>) -> std::io::Result<()> {
     writer.into_inner().map_err(|e| e.into_error())?.sync_all()
 }
