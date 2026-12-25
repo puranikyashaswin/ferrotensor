@@ -270,6 +270,70 @@ fn load_b_f16(key: CoopKey, sb: &str) -> String {
     }
 }
 
+/// The end of an eight-wide weight load: `h0` and `h1` hold eight decoded
+/// weights as f32. They are flagged and clamped as the one-value path does, so
+/// that both report a weight beyond the f16 range, and written to `sb` at `o`.
+fn store_eight(sb: &str) -> String {
+    format!(
+        "      let lim = vec4<f32>(F16_MAX);
+      if (!(all(abs(h0) <= lim) && all(abs(h1) <= lim))) {{ overflow = true; }}
+      let g0 = vec4<f16>(clamp(h0, -lim, lim));
+      let g1 = vec4<f16>(clamp(h1, -lim, lim));
+      {sb}[o] = g0.x;
+      {sb}[o + 1u] = g0.y;
+      {sb}[o + 2u] = g0.z;
+      {sb}[o + 3u] = g0.w;
+      {sb}[o + 4u] = g1.x;
+      {sb}[o + 5u] = g1.y;
+      {sb}[o + 6u] = g1.z;
+      {sb}[o + 7u] = g1.w;
+"
+    )
+}
+
+/// Decodes the eight 4-bit codes of the word `p` with `sm = (scale, min)` and
+/// stages them. The arithmetic is f32: `code * scale` can pass the f16 range
+/// while `code * scale + min` is inside it.
+pub(super) fn stage_q4_word(sb: &str) -> String {
+    format!(
+        "      let h0 = vec4<f32>(
+        f32(p & 15u),
+        f32((p >> 4u) & 15u),
+        f32((p >> 8u) & 15u),
+        f32((p >> 12u) & 15u)
+      ) * sm.x + sm.y;
+      let h1 = vec4<f32>(
+        f32((p >> 16u) & 15u),
+        f32((p >> 20u) & 15u),
+        f32((p >> 24u) & 15u),
+        f32((p >> 28u) & 15u)
+      ) * sm.x + sm.y;
+{}",
+        store_eight(sb)
+    )
+}
+
+/// Decodes the eight 8-bit codes of the words `w0` and `w1` with their block
+/// scale `sc` and stages them.
+pub(super) fn stage_q8_words(sb: &str) -> String {
+    format!(
+        "      let h0 = vec4<f32>(
+        f32(extractBits(w0, 0u, 8u)),
+        f32(extractBits(w0, 8u, 8u)),
+        f32(extractBits(w0, 16u, 8u)),
+        f32(extractBits(w0, 24u, 8u))
+      ) * sc;
+      let h1 = vec4<f32>(
+        f32(extractBits(w1, 0u, 8u)),
+        f32(extractBits(w1, 8u, 8u)),
+        f32(extractBits(w1, 16u, 8u)),
+        f32(extractBits(w1, 24u, 8u))
+      ) * sc;
+{}",
+        store_eight(sb)
+    )
+}
+
 /// Staging a 4-bit affine `b` tile into `sb` as f16.
 ///
 /// With `b_vec8` the contiguous storage dimension (`k` when `transposed_b`,
@@ -303,31 +367,10 @@ fn load_b_q4(key: CoopKey, sb: &str) -> String {
         p = b[s >> 3u];
         sm_u = b[q4_scales + (s >> q4_lg)];
       }}
-      let sm = vec2<f16>(unpack2x16float(sm_u));
-      let sc = vec4<f16>(sm.x);
-      let mn = vec4<f16>(sm.y);
-      let h0 = vec4<f16>(
-        f16(p & 15u),
-        f16((p >> 4u) & 15u),
-        f16((p >> 8u) & 15u),
-        f16((p >> 12u) & 15u)
-      ) * sc + mn;
-      let h1 = vec4<f16>(
-        f16((p >> 16u) & 15u),
-        f16((p >> 20u) & 15u),
-        f16((p >> 24u) & 15u),
-        f16((p >> 28u) & 15u)
-      ) * sc + mn;
-      {sb}[o] = h0.x;
-      {sb}[o + 1u] = h0.y;
-      {sb}[o + 2u] = h0.z;
-      {sb}[o + 3u] = h0.w;
-      {sb}[o + 4u] = h1.x;
-      {sb}[o + 5u] = h1.y;
-      {sb}[o + 6u] = h1.z;
-      {sb}[o + 7u] = h1.w;
-    }}
-"
+      let sm = unpack2x16float(sm_u);
+{}    }}
+",
+            stage_q4_word(sb)
         )
     } else {
         let count = bk * bn / nt;
@@ -389,37 +432,17 @@ fn load_b_q8(key: CoopKey, sb: &str) -> String {
       let q = idx % {chunks}u;
 {coords}      var w0 = 0i;
       var w1 = 0i;
-      var sc_h = f16(0.0);
+      var sc = 0.0;
       if (gn < n && gk < k) {{
         let wi = s >> 2u;
         w0 = bitcast<i32>(b[wi]);
         w1 = bitcast<i32>(b[wi + 1u]);
         let blk = s >> 5u;
-        sc_h = vec2<f16>(unpack2x16float(b[q8_scales + (blk >> 1u)]))[blk & 1u];
+        sc = unpack2x16float(b[q8_scales + (blk >> 1u)])[blk & 1u];
       }}
-      let sc = vec4<f16>(sc_h);
-      let h0 = vec4<f16>(
-        f16(extractBits(w0, 0u, 8u)),
-        f16(extractBits(w0, 8u, 8u)),
-        f16(extractBits(w0, 16u, 8u)),
-        f16(extractBits(w0, 24u, 8u))
-      ) * sc;
-      let h1 = vec4<f16>(
-        f16(extractBits(w1, 0u, 8u)),
-        f16(extractBits(w1, 8u, 8u)),
-        f16(extractBits(w1, 16u, 8u)),
-        f16(extractBits(w1, 24u, 8u))
-      ) * sc;
-      {sb}[o] = h0.x;
-      {sb}[o + 1u] = h0.y;
-      {sb}[o + 2u] = h0.z;
-      {sb}[o + 3u] = h0.w;
-      {sb}[o + 4u] = h1.x;
-      {sb}[o + 5u] = h1.y;
-      {sb}[o + 6u] = h1.z;
-      {sb}[o + 7u] = h1.w;
-    }}
-"
+{}    }}
+",
+            stage_q8_words(sb)
         )
     } else {
         let count = bk * bn / nt;

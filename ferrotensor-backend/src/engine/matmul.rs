@@ -634,25 +634,26 @@ impl ComputeEngine {
             Layout::TransposedB => Some(true),
             Layout::TransposedA => None,
         };
-        // Keep the specialized few-row Q4 matvec for small plain Q4 products
-        // (such as chunked prefill up to 16 rows); larger Q4 products and all
-        // Q4 backward passes (TransposedB) use cooperative matrices when active.
-        let keep_q4_rows = b.dtype == DType::Q4
-            && matches!(layout, Layout::Plain)
-            && ep == Epilogue::STORE
-            && self.q4_rows_routes(ctx, b, (m, k), 16);
-        if !keep_q4_rows {
-            if let Some(transposed_b) = coop_layout.filter(|_| self.coop_routes(b.dtype, (m, k, n)))
-            {
-                if self.matmul_coop(
-                    ctx,
-                    (transposed_b, LoaderKind::Plain),
-                    (m, k, n),
-                    [a, b, out],
-                    ep,
-                ) {
-                    return None;
-                }
+        // A 4-bit or 8-bit weight routes here only with FERROTENSOR_COOP_QUANT=1
+        // (`coop_routes`). Then the few-row Q4 matvec still takes small plain
+        // Q4 products, such as chunked prefill of up to 16 rows.
+        let keep_q4_rows = || {
+            b.dtype == DType::Q4
+                && matches!(layout, Layout::Plain)
+                && ep == Epilogue::STORE
+                && self.q4_rows_routes(ctx, b, (m, k), 16)
+        };
+        if let Some(transposed_b) =
+            coop_layout.filter(|_| self.coop_routes(b.dtype, (m, k, n)) && !keep_q4_rows())
+        {
+            if self.matmul_coop(
+                ctx,
+                (transposed_b, LoaderKind::Plain),
+                (m, k, n),
+                [a, b, out],
+                ep,
+            ) {
+                return None;
             }
         }
         if b.dtype == DType::Q8 {

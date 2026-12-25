@@ -283,7 +283,7 @@ fn matmul_with_q4_b_matches_cpu() {
         let w_dq = q4_round(&w, k, n, Q4Group::DEFAULT);
         quant_err = quant_err.max(max_abs_diff(&w_dq, &w));
 
-        let coop_q4 = g.engine.coop_matmul_active() && m >= 2 && k >= 16 && n >= 16;
+        let coop_q4 = g.engine.coop_quant_active() && m >= 2 && k >= 16 && n >= 16;
         let (atol, rtol) = if coop_q4 { (2e-3, 2e-3) } else { (1e-4, 1e-4) };
         let y = zeros(&[m, n]);
         g.engine.matmul_q4b(&g.ctx, &upload(&x, &[m, k]), &w_q, &y);
@@ -350,7 +350,7 @@ fn matmul_with_q4_b_matches_cpu_for_every_group_size() {
             );
             let w_dq = q4_round(&w, k, n, group);
 
-            let coop_q4 = g.engine.coop_matmul_active() && m >= 2 && k >= 16 && n >= 16;
+            let coop_q4 = g.engine.coop_quant_active() && m >= 2 && k >= 16 && n >= 16;
             let (atol, rtol) = if coop_q4 { (2e-3, 2e-3) } else { (1e-4, 1e-4) };
             let y = zeros(&[m, n]);
             g.engine.matmul_q4b(&g.ctx, &upload(&x, &[m, k]), &w_q, &y);
@@ -529,7 +529,7 @@ fn few_row_q4_products_match_the_f64_reference_and_the_one_row_kernel() {
         let w_dq = q4::dequantize(&words, k, n, Q4Group::DEFAULT);
         let w_q = UnifiedTensor::from_q4_words(&g.ctx, &words, [k, n], Q4Group::DEFAULT).unwrap();
         for m in [2usize, 3, 4, 5, 8, 9, 16, 17, 20] {
-            let coop_q4 = g.engine.coop_matmul_active() && m > 16 && k >= 16 && n >= 16;
+            let coop_q4 = g.engine.coop_quant_active() && m > 16 && k >= 16 && n >= 16;
             let tol = if coop_q4 { 2e-3 } else { 1e-4 };
             let x = rand_vec(m * k, 2000 + (seed * 31 + m) as u64);
             let xt = upload(&x, &[m, k]);
@@ -809,7 +809,7 @@ fn matmul_with_b_along_k_matches_cpu_at_odd_shapes() {
         let out = zeros(&[m, n]);
         g.engine.matmul_q4b(&g.ctx, &a_up, &w_q, &out);
         let q4_dq = q4_round(&b, k, n, Q4Group::DEFAULT);
-        if g.engine.coop_matmul_active() && m >= 2 && k >= 16 && n >= 16 {
+        if g.engine.coop_quant_active() && m >= 2 && k >= 16 && n >= 16 {
             assert_close(
                 &format!("matmul_q4b {m}x{k}x{n}"),
                 &read(&out),
@@ -6124,7 +6124,7 @@ fn q8_tile_kernel_matches_f64_for_many_rows() {
             let a = rand_vec(m * k, 12_100 + 200 * seed + m as u64);
             let a_up = upload(&a, &[m, k]);
             let want = f64_matmul(&a, &seen, (m, k, n), false);
-            let coop_q8 = g.engine.coop_matmul_active() && k >= 16 && n >= 16;
+            let coop_q8 = g.engine.coop_quant_active() && k >= 16 && n >= 16;
             for path in [MatmulPath::Auto, MatmulPath::Previous] {
                 let out = zeros(&[m, n]);
                 g.engine
@@ -6198,7 +6198,7 @@ fn q8_input_gradient_matches_f64_of_the_decoded_weights() {
             let dy_up = upload(&dy, &[m, n]);
             // a is [M, N], the reduction runs over N, out is [M, K].
             let product = f64_matmul(&dy, &seen, (m, n, k), true);
-            let coop_q8 = g.engine.coop_matmul_active() && m >= 2 && k >= 16 && n >= 16;
+            let coop_q8 = g.engine.coop_quant_active() && m >= 2 && k >= 16 && n >= 16;
             // Cooperative Q8 stages f16 operands; rounding over N terms scales with sqrt(N).
             let coop_tol = (1e-4 * (n as f32).sqrt()).max(5e-3);
             for path in [MatmulPath::Auto, MatmulPath::Previous] {

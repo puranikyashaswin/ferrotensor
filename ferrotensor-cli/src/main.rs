@@ -1625,7 +1625,8 @@ async fn evaluate(
 }
 
 /// Fewest rows of a pass whose projections can run on the cooperative-matrix
-/// matmul (the backend's minimum). f16, 4-bit and 8-bit weights take that kernel.
+/// matmul (the backend's minimum). f16 weights take that kernel, and 4-bit and
+/// 8-bit ones with `FERROTENSOR_COOP_QUANT=1`.
 const COOP_MIN_ROWS: usize = ferrotensor_backend::COOP_MIN_ROWS as usize;
 
 /// Fewest rows of a pass whose attention can run on the cooperative-matrix
@@ -1636,7 +1637,8 @@ const FLASH_COOP_MIN_ROWS: usize = 32;
 /// overflow counter is worth reading. A shorter pass with f32 weights runs on
 /// the f32 kernels and needs no check or counter readback.
 fn coop_may_run(base: &Loaded, rows: usize) -> bool {
-    rows >= FLASH_COOP_MIN_ROWS || (rows >= COOP_MIN_ROWS && base.f16_weights)
+    rows >= FLASH_COOP_MIN_ROWS
+        || (rows >= COOP_MIN_ROWS && (base.f16_weights || base.engine.coop_quant_active()))
 }
 
 /// Whether a coop-fallback warning has been printed in this process.

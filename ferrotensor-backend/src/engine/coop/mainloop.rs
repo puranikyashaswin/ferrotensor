@@ -1,7 +1,7 @@
 //! The K loop: the 16x16 fragment multiplies of each staged step, and the
 //! order of loads, multiplies and barriers around them.
 
-use super::loader::{load_step, LoaderKind, WeightKind};
+use super::loader::{load_step, stage_q4_word, stage_q8_words, LoaderKind, WeightKind};
 use super::{CoopKey, Frag};
 
 /// The 16x16 fragments of one K substep `kk` from the staged tiles `sa` and
@@ -471,33 +471,12 @@ fn prefetch_store(key: CoopKey, k0: &str, (sa, sb): (&str, &str)) -> String {
             WeightKind::Q4 => s.push_str(&format!(
                 "    {{
       let p = pb{i};
-      let sm = vec2<f16>(unpack2x16float(ps{i}));
-      let sc = vec4<f16>(sm.x);
-      let mn = vec4<f16>(sm.y);
+      let sm = unpack2x16float(ps{i});
       let idx = li + {off}u;
       let o = (idx / {chunks}u) * {stride} + (idx % {chunks}u) * 8u;
-      let h0 = vec4<f16>(
-        f16(p & 15u),
-        f16((p >> 4u) & 15u),
-        f16((p >> 8u) & 15u),
-        f16((p >> 12u) & 15u)
-      ) * sc + mn;
-      let h1 = vec4<f16>(
-        f16((p >> 16u) & 15u),
-        f16((p >> 20u) & 15u),
-        f16((p >> 24u) & 15u),
-        f16((p >> 28u) & 15u)
-      ) * sc + mn;
-      {sb}[o] = h0.x;
-      {sb}[o + 1u] = h0.y;
-      {sb}[o + 2u] = h0.z;
-      {sb}[o + 3u] = h0.w;
-      {sb}[o + 4u] = h1.x;
-      {sb}[o + 5u] = h1.y;
-      {sb}[o + 6u] = h1.z;
-      {sb}[o + 7u] = h1.w;
-    }}
-"
+{}    }}
+",
+                stage_q4_word(sb)
             )),
             WeightKind::Q8 => {
                 let blk_expr = if key.transposed_b {
@@ -511,30 +490,11 @@ fn prefetch_store(key: CoopKey, k0: &str, (sa, sb): (&str, &str)) -> String {
       let w1 = bitcast<i32>(pb{i}.y);
       let idx = li + {off}u;
       let blk = {blk_expr};
-      let sc = vec4<f16>(vec2<f16>(unpack2x16float(ps{i}))[blk & 1u]);
+      let sc = unpack2x16float(ps{i})[blk & 1u];
       let o = (idx / {chunks}u) * {stride} + (idx % {chunks}u) * 8u;
-      let h0 = vec4<f16>(
-        f16(extractBits(w0, 0u, 8u)),
-        f16(extractBits(w0, 8u, 8u)),
-        f16(extractBits(w0, 16u, 8u)),
-        f16(extractBits(w0, 24u, 8u))
-      ) * sc;
-      let h1 = vec4<f16>(
-        f16(extractBits(w1, 0u, 8u)),
-        f16(extractBits(w1, 8u, 8u)),
-        f16(extractBits(w1, 16u, 8u)),
-        f16(extractBits(w1, 24u, 8u))
-      ) * sc;
-      {sb}[o] = h0.x;
-      {sb}[o + 1u] = h0.y;
-      {sb}[o + 2u] = h0.z;
-      {sb}[o + 3u] = h0.w;
-      {sb}[o + 4u] = h1.x;
-      {sb}[o + 5u] = h1.y;
-      {sb}[o + 6u] = h1.z;
-      {sb}[o + 7u] = h1.w;
-    }}
-"
+{}    }}
+",
+                    stage_q8_words(sb)
                 ));
             }
         }
