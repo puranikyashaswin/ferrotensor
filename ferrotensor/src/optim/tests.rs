@@ -174,3 +174,19 @@ fn gpu_training_matches_cpu() {
         assert!((a - b).abs() < 1e-3, "gpu {a} vs cpu {b}");
     }
 }
+
+#[test]
+fn optimizers_lock_parameter_and_gradient_in_address_order() {
+    use crate::tensor::tests::{assert_locks_in_address_order, two_by_address};
+
+    for step in [
+        |w: Tensor| optim::AdamW::new(vec![w], 0.1).step(),
+        |w: Tensor| optim::SGD::new(vec![w], 0.1).step(),
+        |w: Tensor| optim::SGD::with_momentum(vec![w], 0.1, 0.9).step(),
+    ] {
+        let (grad, param) = two_by_address();
+        param.set_grad(Some(grad.clone()));
+        let w = param.clone();
+        assert_locks_in_address_order(&param, &grad, move || step(w));
+    }
+}

@@ -2,7 +2,7 @@
 //!
 //! The [`Tensor`] struct, its storage, constructors and data access.
 
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, LockResult, RwLock};
 use wgpu::util::DeviceExt;
 use wgpu::{Buffer, BufferUsages};
 
@@ -16,6 +16,31 @@ pub(crate) enum Storage {
     Cpu(RwLock<Vec<f32>>),
     /// A GPU storage buffer of `f32`, row-major.
     Gpu(GpuBuffer),
+}
+
+/// Locks two different storage locks, the one at the lower address first.
+/// Every thread that holds two follows this order, so none can wait on another
+/// in a circle. `lock_a` and `lock_b` are `RwLock::read` or `RwLock::write`.
+#[expect(
+    clippy::expect_used,
+    reason = "lock poisoning means another thread panicked while holding the lock"
+)]
+pub(crate) fn lock_two<'a, T, A, B>(
+    a: &'a RwLock<T>,
+    lock_a: impl FnOnce(&'a RwLock<T>) -> LockResult<A>,
+    b: &'a RwLock<T>,
+    lock_b: impl FnOnce(&'a RwLock<T>) -> LockResult<B>,
+) -> (A, B) {
+    debug_assert!(!std::ptr::eq(a, b), "locking one lock twice can deadlock");
+    let lock_a = || lock_a(a).expect("tensor lock poisoned");
+    let lock_b = || lock_b(b).expect("tensor lock poisoned");
+    if std::ptr::from_ref(a) < std::ptr::from_ref(b) {
+        let a = lock_a();
+        (a, lock_b())
+    } else {
+        let b = lock_b();
+        (lock_a(), b)
+    }
 }
 
 /// Shared slot holding a tensor's accumulated gradient.
@@ -387,10 +412,10 @@ impl Tensor {
                 ctx.copy(from, dst, (self.numel() * 4) as u64);
             }
             (Storage::Cpu(dst), Storage::Cpu(from)) => {
+                // Assigning a tensor's own storage to it changes nothing.
                 if !Arc::ptr_eq(&self.storage, &src.storage) {
-                    dst.write()
-                        .expect("tensor lock poisoned")
-                        .copy_from_slice(&from.read().expect("tensor lock poisoned"));
+                    let (mut dst, from) = lock_two(dst, RwLock::write, from, RwLock::read);
+                    dst.copy_from_slice(&from);
                 }
             }
             _ => self.copy_from_slice(&src.to_vec()),

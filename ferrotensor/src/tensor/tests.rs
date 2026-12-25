@@ -1197,3 +1197,119 @@ fn raw_cpu_ops_panic_on_a_poisoned_lock() {
     poison(&x);
     let _ = x.neg();
 }
+
+/// Runs `f` on another thread and panics if it does not finish, so that a
+/// deadlock fails the test instead of hanging it.
+fn finishes(f: impl FnOnce() + Send + 'static) {
+    let (done, finished) = std::sync::mpsc::channel();
+    let _worker = std::thread::spawn(move || {
+        f();
+        done.send(())
+    });
+    finished
+        .recv_timeout(std::time::Duration::from_secs(30))
+        .expect("did not finish: a deadlock or a panic");
+}
+
+/// Checks that `op`, which locks the storages of both `x` and `y`, takes the
+/// one at the lower address first: while this thread holds that one, `op` has
+/// to wait for it without holding the other.
+pub(crate) fn assert_locks_in_address_order(
+    x: &Tensor,
+    y: &Tensor,
+    op: impl FnOnce() + Send + 'static,
+) {
+    let (super::Storage::Cpu(x), super::Storage::Cpu(y)) = (&*x.storage, &*y.storage) else {
+        panic!("expected CPU storage");
+    };
+    let (low, high) = if std::ptr::from_ref(x) < std::ptr::from_ref(y) {
+        (x, y)
+    } else {
+        (y, x)
+    };
+    let held = low.write().expect("fresh lock");
+    let worker = std::thread::spawn(op);
+    // Time for `op` to reach the lock it has to wait for.
+    std::thread::sleep(std::time::Duration::from_millis(200));
+    let high_is_free = high.try_write().is_ok();
+    drop(held);
+    worker.join().expect("op panicked");
+    assert!(high_is_free, "took the lock at the higher address first");
+}
+
+/// Two equal CPU tensors, the one with the lower storage address first.
+pub(crate) fn two_by_address() -> (Tensor, Tensor) {
+    let cpu = Device::cpu();
+    let [a, b] = [0; 2].map(|_| Tensor::from_vec(vec![1.0, 2.0], &[2], &cpu));
+    if std::sync::Arc::as_ptr(&a.storage) < std::sync::Arc::as_ptr(&b.storage) {
+        (a, b)
+    } else {
+        (b, a)
+    }
+}
+
+#[test]
+fn opposite_assigns_on_two_threads_finish() {
+    let cpu = Device::cpu();
+    let a = Tensor::from_vec(vec![1.0; 64], &[64], &cpu);
+    let b = Tensor::from_vec(vec![2.0; 64], &[64], &cpu);
+    finishes(move || {
+        let (a2, b2) = (a.clone(), b.clone());
+        let other = std::thread::spawn(move || {
+            for _ in 0..100_000 {
+                b2.assign(&a2);
+            }
+        });
+        for _ in 0..100_000 {
+            a.assign(&b);
+        }
+        other.join().expect("assign panicked");
+        assert_eq!(a.to_vec(), b.to_vec());
+    });
+}
+
+#[test]
+fn assigning_a_tensor_to_itself_keeps_its_values() {
+    let a = Tensor::from_vec(vec![1.0, 2.0], &[2], &Device::cpu());
+    finishes(move || {
+        a.assign(&a);
+        a.assign(&a.detach());
+        assert_eq!(a.to_vec(), [1.0, 2.0]);
+    });
+}
+
+#[test]
+fn ops_that_lock_two_storages_take_the_lower_address_first() {
+    let (low, high) = two_by_address();
+    let ops: [fn(&Tensor, &Tensor); 5] = [
+        |low, high| high.assign(low),
+        |low, high| low.assign(high),
+        |low, high| drop(high.add(low)),
+        |low, high| drop(Tensor::where_cond(high, low, low)),
+        |low, high| drop(Tensor::cat(&[high.clone(), low.clone()], 0)),
+    ];
+    for op in ops {
+        let (l, h) = (low.clone(), high.clone());
+        assert_locks_in_address_order(&low, &high, move || op(&l, &h));
+    }
+}
+
+#[test]
+fn cpu_ops_on_shared_storage_give_right_values() {
+    finishes(|| {
+        let cpu = Device::cpu();
+        let x = Tensor::from_vec(vec![1.0, 0.0, 1.0], &[3], &cpu);
+        let y = Tensor::from_vec(vec![7.0, 8.0, 9.0], &[3], &cpu);
+        let twice = Tensor::cat(&[x.clone(), x.clone()], 0);
+        assert_eq!(twice.to_vec(), [1.0, 0.0, 1.0, 1.0, 0.0, 1.0]);
+        let mixed = Tensor::cat(&[x.clone(), y.clone(), x.reshape(&[3])], 0);
+        assert_eq!(
+            mixed.to_vec(),
+            [1.0, 0.0, 1.0, 7.0, 8.0, 9.0, 1.0, 0.0, 1.0]
+        );
+        assert_eq!(Tensor::where_cond(&x, &x, &x).to_vec(), [1.0, 0.0, 1.0]);
+        assert_eq!(Tensor::where_cond(&x, &y, &x).to_vec(), [7.0, 0.0, 9.0]);
+        assert_eq!(Tensor::where_cond(&x, &x, &y).to_vec(), [1.0, 8.0, 1.0]);
+        assert_eq!(x.add(&x).to_vec(), [2.0, 0.0, 2.0]);
+    });
+}

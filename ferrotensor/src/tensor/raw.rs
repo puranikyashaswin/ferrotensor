@@ -6,11 +6,11 @@
 //! these and attach backward nodes.
 
 use std::ops::Deref;
-use std::sync::{Arc, RwLockReadGuard};
+use std::sync::{Arc, RwLock, RwLockReadGuard};
 use wgpu::util::DeviceExt;
 use wgpu::{Buffer, BufferUsages};
 
-use super::core::{alloc, Storage};
+use super::core::{alloc, lock_two, Storage};
 use super::cpu;
 use super::shape::{broadcast_shapes, broadcast_strides, contiguous_strides, split_at_dim};
 use super::Tensor;
@@ -52,38 +52,48 @@ fn with_host2<R>(a: &Tensor, b: &Tensor, f: impl FnOnce(&[f32], &[f32]) -> R) ->
     if Arc::ptr_eq(&a.storage, &b.storage) {
         let sa = borrow_host(a);
         f(&sa, &sa)
-    } else {
-        let sa = borrow_host(a);
-        let sb = borrow_host(b);
+    } else if let (Storage::Cpu(x), Storage::Cpu(y)) = (&*a.storage, &*b.storage) {
+        let (sa, sb) = lock_two(x, RwLock::read, y, RwLock::read);
         f(&sa, &sb)
+    } else {
+        // A GPU tensor is copied out, so at most one lock is held.
+        f(&borrow_host(a), &borrow_host(b))
     }
 }
 
-/// Borrows an arbitrary set of tensors on the host, deduplicating locks by
-/// `Storage` pointer so aliased inputs never re-lock the same `RwLock`.
+/// Borrows any number of tensors on the host. A `Storage` that several of
+/// them share is locked once, and the locks are taken in the address order of
+/// `lock_two`.
 struct HostBorrow<'a> {
-    entries: Vec<(*const Storage, HostSlice<'a>)>,
+    /// One slice per distinct storage.
+    slices: Vec<HostSlice<'a>>,
+    /// Where each tensor given to `new` is in `slices`.
+    at: Vec<usize>,
 }
 
 impl<'a> HostBorrow<'a> {
-    fn with_capacity(cap: usize) -> Self {
-        Self {
-            entries: Vec::with_capacity(cap),
+    fn new(tensors: &[&'a Tensor]) -> Self {
+        // A lock sits at a fixed place in its `Storage`, so this is the order
+        // in which `lock_two` takes locks.
+        let mut order: Vec<usize> = (0..tensors.len()).collect();
+        order.sort_by_key(|&i| Arc::as_ptr(&tensors[i].storage));
+        let mut slices = Vec::with_capacity(tensors.len());
+        let mut at = vec![0; tensors.len()];
+        let mut last = None;
+        for i in order {
+            let storage = Arc::as_ptr(&tensors[i].storage);
+            if last != Some(storage) {
+                slices.push(borrow_host(tensors[i]));
+                last = Some(storage);
+            }
+            at[i] = slices.len() - 1;
         }
+        Self { slices, at }
     }
 
-    fn insert(&mut self, t: &'a Tensor) -> usize {
-        let key = Arc::as_ptr(&t.storage);
-        if let Some(pos) = self.entries.iter().position(|(p, _)| *p == key) {
-            return pos;
-        }
-        let idx = self.entries.len();
-        self.entries.push((key, borrow_host(t)));
-        idx
-    }
-
-    fn slice(&self, idx: usize) -> &[f32] {
-        &self.entries[idx].1
+    /// The values of tensor `i` of those given to `new`.
+    fn slice(&self, i: usize) -> &[f32] {
+        &self.slices[self.at[i]]
     }
 }
 
@@ -417,16 +427,13 @@ impl Tensor {
                 cond.gpu_output(out, out_shape)
             }
             _ => {
-                let mut borrow = HostBorrow::with_capacity(3);
-                let ic = borrow.insert(cond);
-                let ia = borrow.insert(a);
-                let ib = borrow.insert(b);
+                let borrow = HostBorrow::new(&[cond, a, b]);
                 let data = cpu::where_select(
-                    borrow.slice(ic),
+                    borrow.slice(0),
                     &sc,
-                    borrow.slice(ia),
+                    borrow.slice(1),
                     &sa,
-                    borrow.slice(ib),
+                    borrow.slice(2),
                     &sb,
                     &out_shape,
                 );
@@ -788,16 +795,12 @@ impl Tensor {
                 self.gpu_output(out, self.shape.clone())
             }
             _ => {
-                let mut borrow = HostBorrow::with_capacity(4);
-                let i_self = borrow.insert(self);
-                let i_t = borrow.insert(&targets);
-                let i_lse = borrow.insert(lse);
-                let i_g = borrow.insert(grad);
+                let borrow = HostBorrow::new(&[self, &targets, lse, grad]);
                 let data = cpu::cross_entropy_grad(
-                    borrow.slice(i_self),
-                    borrow.slice(i_t),
-                    borrow.slice(i_lse),
-                    borrow.slice(i_g),
+                    borrow.slice(0),
+                    borrow.slice(1),
+                    borrow.slice(2),
+                    borrow.slice(3),
                     classes,
                 );
                 self.host_output(data, &self.shape)
@@ -899,12 +902,11 @@ impl Tensor {
                 first.gpu_output(out, out_shape)
             }
             _ => {
-                let mut borrow = HostBorrow::with_capacity(tensors.len());
-                let indices: Vec<usize> = tensors.iter().map(|t| borrow.insert(t)).collect();
+                let borrow = HostBorrow::new(&tensors.iter().collect::<Vec<_>>());
                 let parts: Vec<(&[f32], usize)> = tensors
                     .iter()
-                    .zip(indices)
-                    .map(|(t, idx)| (borrow.slice(idx), t.shape[dim] * inner))
+                    .enumerate()
+                    .map(|(i, t)| (borrow.slice(i), t.shape[dim] * inner))
                     .collect();
                 first.host_output(cpu::cat(&parts, outer), &out_shape)
             }
@@ -985,4 +987,24 @@ pub(crate) fn valid_ids(ids: &[f32], rows: usize) -> impl Iterator<Item = (usize
         .enumerate()
         .filter(move |&(_, &v)| v >= 0.0 && v < rows as f32)
         .map(|(r, &v)| (r, v as usize))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::Device;
+
+    #[test]
+    fn host_borrow_locks_a_shared_storage_once() {
+        let cpu = Device::cpu();
+        let x = Tensor::from_vec(vec![1.0, 2.0], &[2], &cpu);
+        let y = Tensor::from_vec(vec![3.0], &[1], &cpu);
+        let view = x.reshape(&[2, 1]);
+        let borrow = HostBorrow::new(&[&x, &y, &view, &x]);
+        assert_eq!(borrow.slices.len(), 2);
+        assert_eq!(borrow.slice(0), [1.0, 2.0]);
+        assert_eq!(borrow.slice(1), [3.0]);
+        assert_eq!(borrow.slice(2), [1.0, 2.0]);
+        assert_eq!(borrow.slice(3), [1.0, 2.0]);
+    }
 }

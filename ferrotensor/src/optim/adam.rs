@@ -3,10 +3,10 @@
 //! Adam with decoupled weight decay. Updates run as tensor ops on the
 //! parameters' device.
 
-use std::sync::Arc;
+use std::sync::{Arc, RwLock};
 
 use super::{clip_grad_norm, Optimizer};
-use crate::tensor::{no_grad, Storage, Tensor};
+use crate::tensor::{lock_two, no_grad, Storage, Tensor};
 
 /// AdamW optimizer - Adam with decoupled weight decay.
 ///
@@ -143,8 +143,10 @@ impl Optimizer for AdamW {
                 ) = (&*param.storage, &*g.storage, &*m.storage, &*v.storage)
                 {
                     if !Arc::ptr_eq(&param.storage, &g.storage) {
-                        let mut p_vals = p_lock.write().expect("tensor lock poisoned");
-                        let g_vals = g_lock.read().expect("tensor lock poisoned");
+                        // Other threads can hold the parameter and its
+                        // gradient. Only this optimizer holds `m` and `v`.
+                        let (mut p_vals, g_vals) =
+                            lock_two(p_lock, RwLock::write, g_lock, RwLock::read);
                         let mut m_vals = m_lock.write().expect("tensor lock poisoned");
                         let mut v_vals = v_lock.write().expect("tensor lock poisoned");
                         for (((pv, &gv), mv), vv) in p_vals

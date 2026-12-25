@@ -3,10 +3,10 @@
 //! Stochastic Gradient Descent with optional momentum, Nesterov momentum and
 //! weight decay. Updates run as tensor ops on the parameters' device.
 
-use std::sync::Arc;
+use std::sync::{Arc, RwLock};
 
 use super::Optimizer;
-use crate::tensor::{no_grad, Storage, Tensor};
+use crate::tensor::{lock_two, no_grad, Storage, Tensor};
 
 /// Stochastic Gradient Descent optimizer.
 ///
@@ -86,8 +86,10 @@ impl Optimizer for SGD {
                 if let (Storage::Cpu(p_lock), Storage::Cpu(g_lock)) = (&*param.storage, &*g.storage)
                 {
                     if !Arc::ptr_eq(&param.storage, &g.storage) {
-                        let mut p_vals = p_lock.write().expect("tensor lock poisoned");
-                        let g_vals = g_lock.read().expect("tensor lock poisoned");
+                        // Other threads can hold the parameter and its
+                        // gradient. Only this optimizer holds the velocity.
+                        let (mut p_vals, g_vals) =
+                            lock_two(p_lock, RwLock::write, g_lock, RwLock::read);
                         if self.momentum != 0.0 {
                             let is_new = velocity.is_none();
                             let v_tensor = velocity.take().unwrap_or_else(|| param.zeros_like());
