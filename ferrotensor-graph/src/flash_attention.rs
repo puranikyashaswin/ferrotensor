@@ -219,41 +219,6 @@ fn format_bytes(bytes: usize) -> String {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn test_memory_savings() {
-        let attn = FlashAttention::new(512, 8, true);
-        let savings = attn.memory_savings(2048);
-        assert!(savings.contains("x less memory"));
-        // head_dim 64: 512*64*4 = 128 KiB vs 512*512*4 = 1 MiB.
-        let attn = FlashAttention::new(512, 8, true);
-        assert_eq!(
-            attn.memory_savings(512),
-            "8.0x less memory (128.0 KiB vs 1.0 MiB per head for seq=512)"
-        );
-    }
-
-    #[test]
-    fn test_format_bytes() {
-        assert_eq!(format_bytes(0), "0 B");
-        assert_eq!(format_bytes(1023), "1023 B");
-        assert_eq!(format_bytes(1536), "1.5 KiB");
-        assert_eq!(format_bytes(3 * 1024 * 1024 * 1024), "3.0 GiB");
-    }
-
-    #[test]
-    fn test_creation() {
-        let attn = FlashAttention::new(768, 12, true);
-        assert_eq!(attn.dim, 768);
-        assert_eq!(attn.num_heads, 12);
-        assert_eq!(attn.head_dim, 64);
-        assert!(attn.causal);
-    }
-}
-
 // ============================================================================
 // GROUPED QUERY ATTENTION (GQA) - Used by Llama 3, Mistral, etc.
 // ============================================================================
@@ -748,5 +713,40 @@ impl std::fmt::Debug for SlidingWindowAttention {
             .field("window_size", &self.window_size)
             .field("causal", &self.causal)
             .finish()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_memory_savings() {
+        let attn = FlashAttention::new(512, 8, true);
+        let savings = attn.memory_savings(2048);
+        assert!(savings.contains("x less memory"));
+        // head_dim 64: 512*64*4 = 128 KiB vs 512*512*4 = 1 MiB.
+        let attn = FlashAttention::new(512, 8, true);
+        assert_eq!(
+            attn.memory_savings(512),
+            "8.0x less memory (128.0 KiB vs 1.0 MiB per head for seq=512)"
+        );
+    }
+
+    #[test]
+    fn test_format_bytes() {
+        assert_eq!(format_bytes(0), "0 B");
+        assert_eq!(format_bytes(1023), "1023 B");
+        assert_eq!(format_bytes(1536), "1.5 KiB");
+        assert_eq!(format_bytes(3 * 1024 * 1024 * 1024), "3.0 GiB");
+    }
+
+    #[test]
+    fn test_creation() {
+        let attn = FlashAttention::new(768, 12, true);
+        assert_eq!(attn.dim, 768);
+        assert_eq!(attn.num_heads, 12);
+        assert_eq!(attn.head_dim, 64);
+        assert!(attn.causal);
     }
 }
