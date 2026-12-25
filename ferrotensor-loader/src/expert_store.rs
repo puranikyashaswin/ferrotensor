@@ -25,7 +25,7 @@
 //! resize in either direction via [`PageStore::shrink_to`],
 //! [`PageStore::grow_to`], and [`PageStore::resize_to`] while preserving
 //! resident GPU contents. Growth passes the memory check of
-//! [`admission`](crate::admission) first.
+//! [`admission`] first.
 
 use crate::admission::{self, AdmissionError, MemoryProbe, Policy};
 use crate::nocache::StagingBuf;
@@ -704,7 +704,7 @@ impl<S: PageSource> PageStore<S> {
     /// while preserving all resident pages in their existing GPU slots.
     ///
     /// `probe` is the machine as it is now
-    /// ([`admission::probe`](crate::admission::probe)); for a card with its
+    /// ([`admission::probe`]); for a card with its
     /// own memory it has to carry what the card may hold.
     ///
     /// # Errors
