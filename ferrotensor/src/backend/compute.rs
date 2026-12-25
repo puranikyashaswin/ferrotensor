@@ -199,11 +199,14 @@ impl ComputeEngine {
         }
     }
 
+    #[expect(
+        clippy::panic,
+        reason = "fusion stays off and `get_pipeline` returns None when `fused` does not fit, so asking for it here is a bug in this crate"
+    )]
     fn kernel(&self, id: KernelId) -> &(ComputePipeline, BindGroupLayout) {
-        assert!(
-            id != KernelId::Fused || self.fused_fits,
-            "kernel 'fused' is not supported on this device"
-        );
+        if id == KernelId::Fused && !self.fused_fits {
+            panic!("kernel 'fused' is not supported on this device");
+        }
         self.pipelines[id as usize].get_or_init(|| {
             let name = id.name();
             let pipeline = self

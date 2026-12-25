@@ -638,28 +638,30 @@ impl GpuContext {
         let staged = &mut pending.args;
         let args_buf = &self.args;
         let mut entry = |i: usize| -> BindGroupEntry<'_> {
-            let resource = match &args[i] {
-                Arg::Buffer(buffer) => buffer.as_entire_binding(),
-                other => {
-                    let bytes: &[u8] = match other {
-                        Arg::Params(words) => bytemuck::cast_slice(words),
-                        Arg::Meta([]) => &[0; 4],
-                        Arg::Meta(words) => bytemuck::cast_slice(words),
-                        Arg::Buffer(_) => unreachable!(),
-                    };
-                    let offset = staged.len();
-                    staged.extend_from_slice(bytes);
-                    staged.resize(padded(staged.len()), 0);
-                    BindingResource::Buffer(BufferBinding {
-                        buffer: args_buf,
-                        offset: offset as u64,
-                        size: NonZeroU64::new(bytes.len() as u64),
-                    })
+            let binding = i as u32;
+            // A storage buffer is bound as it is; uniforms and meta words are
+            // staged in the argument buffer first.
+            let bytes: &[u8] = match &args[i] {
+                Arg::Buffer(buffer) => {
+                    return BindGroupEntry {
+                        binding,
+                        resource: buffer.as_entire_binding(),
+                    }
                 }
+                Arg::Params(words) => bytemuck::cast_slice(words),
+                Arg::Meta([]) => &[0; 4],
+                Arg::Meta(words) => bytemuck::cast_slice(words),
             };
+            let offset = staged.len();
+            staged.extend_from_slice(bytes);
+            staged.resize(padded(staged.len()), 0);
             BindGroupEntry {
-                binding: i as u32,
-                resource,
+                binding,
+                resource: BindingResource::Buffer(BufferBinding {
+                    buffer: args_buf,
+                    offset: offset as u64,
+                    size: NonZeroU64::new(bytes.len() as u64),
+                }),
             }
         };
         let dispatch = match args.len() {
