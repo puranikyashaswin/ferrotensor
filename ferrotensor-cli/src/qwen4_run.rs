@@ -1730,10 +1730,13 @@ pub async fn chat(mut args: crate::chat::ChatArgs, input: Qwen4Input) -> Result<
         let cached = model.position();
         // The reply needs room for one token, and the end of the turn for two.
         if cached + turn.len() + 1 + CLOSING_TOKENS > positions {
-            return Err(unmet(format!(
-                "the conversation is {cached} tokens and this message adds {}: it would pass the {positions} tokens a qwen4_moe sequence may hold; start again or send /reset",
-                turn.len()
-            )));
+            let why = no_room(cached, turn.len(), positions);
+            if args.json {
+                return Err(unmet(why));
+            }
+            // The conversation stays as it is, for a shorter message or /reset.
+            eprintln!("{why}");
+            continue;
         }
         fresh = false;
         // Until some time after this reply, the weights stay in memory.
@@ -1873,6 +1876,19 @@ pub async fn chat(mut args: crate::chat::ChatArgs, input: Qwen4Input) -> Result<
     Ok(())
 }
 
+/// What the chat says when a message of `added` tokens does not fit after a
+/// conversation of `cached`.
+fn no_room(cached: usize, added: usize, positions: usize) -> String {
+    if cached == 0 {
+        return format!(
+            "this message has {added} tokens, and a conversation may hold {positions} with its replies: send a shorter one, or start the chat with a larger --context"
+        );
+    }
+    format!(
+        "the conversation has {cached} tokens and this message adds {added}: that passes the {positions} tokens it may hold. /reset starts a new one; --context sets a larger limit when the chat starts"
+    )
+}
+
 /// The reply length of a qwen4_moe chat: the rule of every other chat path,
 /// or with `--fast` and no length of the user half of the positions.
 fn chat_reply_limit(sampling: &crate::SamplingArgs, positions: usize, fast: bool) -> usize {
@@ -1913,6 +1929,18 @@ mod tests {
         // A given length stays as it is, whatever the context.
         assert_eq!(reply_limit(&["--max-new-tokens", "150"], 200), 150);
         assert_eq!(reply_limit(&["--max-new-tokens", "9"], 200), 9);
+    }
+
+    #[test]
+    fn a_message_without_room_is_told_what_helps() {
+        let full = no_room(8000, 300, 8192);
+        for part in ["8000", "300", "8192", "/reset", "--context"] {
+            assert!(full.contains(part), "{part}: {full}");
+        }
+        // Clearing an empty conversation would not help.
+        let long = no_room(0, 9000, 8192);
+        assert!(long.contains("9000") && long.contains("--context"));
+        assert!(!long.contains("/reset"), "{long}");
     }
 
     #[test]
