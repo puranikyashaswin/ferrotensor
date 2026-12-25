@@ -597,3 +597,62 @@ fn host_time_is_zero_until_enabled_then_counts_the_host_side() {
         "host work is a part of the wall time: {on:?} in {wall:?}"
     );
 }
+
+/// Unmasked attention forward and single-query decode bind reusable stub
+/// storage buffers, so repeated dispatches on the same tensors hit the
+/// bind-group cache when immediates are active.
+#[test]
+#[ignore = "needs a GPU"]
+fn unmasked_attention_dispatches_hit_the_bind_group_cache() {
+    let ctx = pollster::block_on(WgpuContext::new());
+    if !ctx.uses_immediates() {
+        eprintln!(
+            "skipped: {} has no immediates, so attention groups are not cached",
+            ctx.adapter_info()
+        );
+        return;
+    }
+    let engine = ComputeEngine::new(&ctx);
+
+    let q_data: Vec<f32> = (0..2 * 8 * 16)
+        .map(|i| ((i % 7) as f32 - 3.0) * 0.1)
+        .collect();
+    let k_data: Vec<f32> = (0..2 * 8 * 16)
+        .map(|i| ((i % 5) as f32 - 2.0) * 0.1)
+        .collect();
+    let v_data: Vec<f32> = (0..2 * 8 * 16)
+        .map(|i| ((i % 11) as f32 - 5.0) * 0.1)
+        .collect();
+    let q = UnifiedTensor::new(&ctx, &q_data, &[1, 8, 2, 16]);
+    let k = UnifiedTensor::new(&ctx, &k_data, &[1, 8, 2, 16]);
+    let v = UnifiedTensor::new(&ctx, &v_data, &[1, 8, 2, 16]);
+    let out = UnifiedTensor::empty(&ctx, &[1, 8, 2, 16]);
+
+    let before = ctx.gpu_counters();
+    engine.flash_attention_v2(&ctx, &q, &k, &v, &out, true, 0.0, 0, None);
+    let first = read(&ctx, &out);
+    assert_eq!(bind_counts(&ctx, &before), (1, 0, 1));
+
+    let before = ctx.gpu_counters();
+    engine.flash_attention_v2(&ctx, &q, &k, &v, &out, true, 0.0, 0, None);
+    let second = read(&ctx, &out);
+    assert_eq!(
+        bind_counts(&ctx, &before),
+        (0, 1, 0),
+        "cached attention group"
+    );
+    assert_eq!(first, second);
+
+    let q1 = UnifiedTensor::new(&ctx, &q_data[..2 * 16], &[1, 1, 2, 16]);
+    let out1 = UnifiedTensor::empty(&ctx, &[1, 1, 2, 16]);
+    let before = ctx.gpu_counters();
+    engine.flash_attention_v2(&ctx, &q1, &k, &v, &out1, false, 0.0, 0, None);
+    let first_dec = read(&ctx, &out1);
+    assert_eq!(bind_counts(&ctx, &before), (1, 0, 1));
+
+    let before = ctx.gpu_counters();
+    engine.flash_attention_v2(&ctx, &q1, &k, &v, &out1, false, 0.0, 0, None);
+    let second_dec = read(&ctx, &out1);
+    assert_eq!(bind_counts(&ctx, &before), (0, 1, 0), "cached decode group");
+    assert_eq!(first_dec, second_dec);
+}

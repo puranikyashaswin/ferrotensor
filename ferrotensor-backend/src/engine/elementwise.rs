@@ -1,6 +1,6 @@
 //! Element-wise kernels: arithmetic, activations and their backward passes.
 
-use super::{groups64, uniform, ComputeEngine, Kernel};
+use super::{groups64, uniform, ComputeEngine, LazyKernel};
 use crate::{UnifiedTensor, WgpuContext};
 
 /// An exp gate whose `a_log` or `dt_bias` does not have one element per
@@ -65,7 +65,7 @@ impl ComputeEngine {
     pub(super) fn binary(
         &self,
         ctx: &WgpuContext,
-        kernel: &Kernel,
+        kernel: &LazyKernel,
         a: &UnifiedTensor,
         b: &UnifiedTensor,
         out: &UnifiedTensor,
