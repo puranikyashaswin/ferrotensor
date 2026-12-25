@@ -124,7 +124,9 @@ impl Optimizer for AdamW {
         let t = self.t as i32;
         let bias1 = 1.0 - self.beta1.powi(t);
         let bias2 = 1.0 - self.beta2.powi(t);
-        let step_size = self.lr / bias1;
+        // The CPU loop rounds as the tensor ops below do: a division by a bias
+        // is a product with its inverse, and `lr` comes last.
+        let inv_bias1 = 1.0 / bias1;
         let inv_bias2 = 1.0 / bias2;
         let one_minus_b1 = 1.0 - self.beta1;
         let one_minus_b2 = 1.0 - self.beta2;
@@ -158,7 +160,7 @@ impl Optimizer for AdamW {
                             *mv = *mv * self.beta1 + gv * one_minus_b1;
                             *vv = *vv * self.beta2 + (gv * gv) * one_minus_b2;
                             let denom = (*vv * inv_bias2).sqrt() + self.eps;
-                            let update = (*mv * step_size) / denom;
+                            let update = ((*mv * inv_bias1) / denom) * self.lr;
                             *pv = if self.weight_decay != 0.0 {
                                 *pv * decay - update
                             } else {
@@ -174,8 +176,8 @@ impl Optimizer for AdamW {
                 let v = v
                     .mul_scalar(self.beta2)
                     .add(&g.square().mul_scalar(one_minus_b2));
-                let denom = v.mul_scalar(inv_bias2).sqrt().add_scalar(self.eps);
-                let update = m.mul_scalar(step_size).div(&denom);
+                let denom = v.div_scalar(bias2).sqrt().add_scalar(self.eps);
+                let update = m.div_scalar(bias1).div(&denom).mul_scalar(self.lr);
                 if self.weight_decay != 0.0 {
                     param.assign(&param.mul_scalar(decay).sub(&update));
                 } else {
