@@ -22,17 +22,18 @@ pub(crate) enum KernelId {
     ReduceAll = 4,
     ArgReduce = 5,
     Softmax = 6,
-    Matmul = 7,
-    Permute = 8,
-    GatherRows = 9,
-    SortIds = 10,
-    ScatterRows = 11,
-    CopyBlock = 12,
-    CrossEntropyRows = 13,
-    CrossEntropyGrad = 14,
-    NllRows = 15,
-    NllGrad = 16,
-    Fused = 17,
+    SoftmaxRow = 7,
+    Matmul = 8,
+    Permute = 9,
+    GatherRows = 10,
+    SortIds = 11,
+    ScatterRows = 12,
+    CopyBlock = 13,
+    CrossEntropyRows = 14,
+    CrossEntropyGrad = 15,
+    NllRows = 16,
+    NllGrad = 17,
+    Fused = 18,
 }
 
 impl KernelId {
@@ -51,6 +52,7 @@ impl KernelId {
             "reduce_all" => Some(Self::ReduceAll),
             "arg_reduce" => Some(Self::ArgReduce),
             "softmax" => Some(Self::Softmax),
+            "softmax_row" => Some(Self::SoftmaxRow),
             "matmul" => Some(Self::Matmul),
             "permute" => Some(Self::Permute),
             "gather_rows" => Some(Self::GatherRows),
@@ -68,7 +70,7 @@ impl KernelId {
 }
 
 /// Entry points compiled from [`KERNELS_WGSL`].
-pub(crate) const KERNEL_NAMES: [&str; 18] = [
+pub(crate) const KERNEL_NAMES: [&str; 19] = [
     "unary",
     "binary",
     "where_select",
@@ -76,6 +78,7 @@ pub(crate) const KERNEL_NAMES: [&str; 18] = [
     "reduce_all",
     "arg_reduce",
     "softmax",
+    "softmax_row",
     "matmul",
     "permute",
     "gather_rows",
@@ -243,11 +246,11 @@ impl ComputeEngine {
         }
     }
 
-    /// Workgroup grid for the 16x16 tiled matmul kernel.
+    /// Workgroup grid for the 64x64 register-tiled matmul kernel.
     pub fn workgroups_matmul(rows: usize, cols: usize, batch: usize) -> (u32, u32, u32) {
         (
-            (cols as u32).div_ceil(16),
-            (rows as u32).div_ceil(16),
+            (cols as u32).div_ceil(64),
+            (rows as u32).div_ceil(64),
             batch as u32,
         )
     }
