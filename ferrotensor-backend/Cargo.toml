@@ -1,6 +1,6 @@
 [package]
 name = "ferrotensor-backend"
-version = "0.7.5"
+version = "0.7.6"
 edition = "2021"
 description = "wgpu compute backend with hand-written WGSL kernels for the Ferrotensor ML framework"
 authors.workspace = true
