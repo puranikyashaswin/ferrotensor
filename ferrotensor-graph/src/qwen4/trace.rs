@@ -403,14 +403,14 @@ impl TraceSummary {
     #[must_use]
     pub fn hit_rate(&self) -> Option<f64> {
         let picks = self.totals.hits + self.totals.misses;
-        (picks > 0).then(|| self.totals.hits as f64 / picks as f64)
+        (picks > 0).then_some(self.totals.hits as f64 / picks as f64)
     }
 
     /// Megabytes (10^6 bytes) read from the source per token.
     #[must_use]
     pub fn mb_read_per_token(&self) -> Option<f64> {
         (self.totals.tokens > 0)
-            .then(|| self.totals.ssd_bytes as f64 / 1e6 / self.totals.tokens as f64)
+            .then_some(self.totals.ssd_bytes as f64 / 1e6 / self.totals.tokens as f64)
     }
 
     /// Milliseconds per token, split into GPU wait, source reads and the rest.
