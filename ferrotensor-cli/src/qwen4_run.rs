@@ -200,7 +200,7 @@ impl TraceReport {
                 issued: t.prefetch_issued,
                 used: t.prefetch_used,
                 precision: (t.prefetch_issued > 0)
-                    .then(|| t.prefetch_used as f64 / t.prefetch_issued as f64),
+                    .then_some(t.prefetch_used as f64 / t.prefetch_issued as f64),
                 wasted_mb: mb(t.prefetch_issued.saturating_sub(t.prefetch_used) * entry_bytes),
             }),
             draft: None,
