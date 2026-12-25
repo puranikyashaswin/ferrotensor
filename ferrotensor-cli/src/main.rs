@@ -231,7 +231,7 @@ enum Command {
     /// Generate text from a prompt (top-k / top-p / temperature sampling).
     #[command(visible_alias = "infer")]
     Generate(GenerateArgs),
-    /// A multi-turn conversation with a ChatML model, one user message per
+    /// A multi-turn conversation with a chat model, one user message per
     /// line of stdin.
     Chat(chat::ChatArgs),
     /// A local HTTP server with the OpenAI chat completions API, for editors,
@@ -451,7 +451,7 @@ struct DataArgs {
     /// Use only the first N examples.
     #[arg(long)]
     max_samples: Option<usize>,
-    /// Do not wrap SFT prompts in the ChatML template.
+    /// Do not wrap SFT prompts in the tokenizer's chat template.
     #[arg(long)]
     no_chat_template: bool,
     /// For a packed `.bin` with --task pretrain: a file of one byte per token, nonzero where the
@@ -723,7 +723,7 @@ struct GenerateArgs {
     /// then loads in f32.
     #[arg(long, value_name = "FILE")]
     lora: Option<PathBuf>,
-    /// The user message (wrapped in the ChatML template unless --raw).
+    /// The user message (wrapped in the tokenizer's chat template unless --raw).
     #[arg(long, default_value = "Hello!")]
     prompt: String,
     /// Optional system message.
@@ -1868,10 +1868,7 @@ async fn generate(args: GenerateArgs) -> Result<()> {
         let ids = base.tokenizer.encode(&args.prompt)?;
         Prompt::raw(&base.tokenizer, &base.config, ids)
     } else {
-        let template = base
-            .tokenizer
-            .chat_template()
-            .unwrap_or(ferrotensor_loader::ChatTemplate::ChatMl);
+        let template = base.tokenizer.chat_template_or_chatml();
         let ids = base.tokenizer.encode_conversation_with(
             template,
             args.system.as_deref(),
@@ -2124,9 +2121,7 @@ impl Prompt {
         }
     }
 
-    /// A prompt in the ChatML template: the reply also ends at `<|im_end|>`,
-    /// which closes the assistant turn even when the config names another
-    /// EOS.
+    /// A prompt in the ChatML template, as [`Prompt::for_template`] makes it.
     #[cfg(test)]
     fn chatml(tokenizer: &Tokenizer, config: &Lfm2Config, ids: Vec<u32>) -> Self {
         Self::for_template(
@@ -2137,6 +2132,9 @@ impl Prompt {
         )
     }
 
+    /// A prompt in a chat template: the reply also ends at the template's
+    /// stop token, which closes the assistant turn even when the config names
+    /// another EOS.
     fn for_template(
         tokenizer: &Tokenizer,
         config: &Lfm2Config,
@@ -3644,10 +3642,7 @@ async fn train_with_flag(
     }
 
     if let Some(prompt) = &args.sample_prompt {
-        let template = base
-            .tokenizer
-            .chat_template()
-            .unwrap_or(ferrotensor_loader::ChatTemplate::ChatMl);
+        let template = base.tokenizer.chat_template_or_chatml();
         let ids = base
             .tokenizer
             .encode_conversation_with(template, None, &[prompt])?;

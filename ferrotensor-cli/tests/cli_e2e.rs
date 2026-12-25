@@ -2513,6 +2513,54 @@ fn serve_warns_when_it_listens_beyond_the_loopback_address() {
     assert_eq!(status, 200);
 }
 
+/// The tiny tokenizer with Mistral's `<s>` 1, `</s>` 2, `[INST]` 62 and
+/// `[/INST]` 63 as added tokens and no post-processor.
+fn write_tiny_mistral_tokenizer(dir: &Path) {
+    common::write_tiny_tokenizer(dir);
+    let path = dir.join("tokenizer.json");
+    let mut json = read_json(&path);
+    let mut added = Vec::new();
+    for (id, token) in [(1, "<s>"), (2, "</s>"), (62, "[INST]"), (63, "[/INST]")] {
+        let vocab = json["model"]["vocab"].as_object_mut().expect("vocab");
+        vocab.remove(&format!("w{id}"));
+        vocab.insert(token.to_string(), serde_json::json!(id));
+        added.push(serde_json::json!({
+            "id": id, "content": token, "single_word": false, "lstrip": false,
+            "rstrip": false, "normalized": false, "special": true
+        }));
+    }
+    json["added_tokens"] = serde_json::Value::Array(added);
+    std::fs::write(path, json.to_string()).expect("write tokenizer");
+}
+
+#[test]
+#[ignore = "needs a GPU"]
+fn serve_generate_and_chat_give_a_mistral_prompt_one_bos() {
+    let model = model_dir("serve-mistral");
+    write_tiny_mistral_tokenizer(model.path());
+    // <s> [INST] w5 w6 [/INST]
+    let generated = greedy_generate(model.path(), "w5 w6", "4", &[]);
+    assert_eq!(generated["prompt_tokens"], 5, "{generated}");
+    let replies = chat_replies(&chat(
+        model.path(),
+        &["--json", "--temperature", "0"],
+        "w5 w6\n",
+    ));
+    assert_eq!(replies[0]["prompt_tokens"], 5, "{replies:?}");
+
+    let server = Server::start(model.path(), &[]);
+    assert!(
+        server.log.contains("chat template: Mistral"),
+        "{}",
+        server.log
+    );
+    let body = chat_body(&[("user", "w5 w6")], serde_json::json!({}));
+    let (status, reply) = http_post(&server.addr, "/v1/chat/completions", &body);
+    assert_eq!(status, 200, "{reply}");
+    let reply = json_body(&reply);
+    assert_eq!(reply["usage"]["prompt_tokens"], 5, "{reply}");
+}
+
 #[test]
 #[ignore = "needs a GPU"]
 fn serve_refuses_a_tokenizer_without_chatml_tokens() {

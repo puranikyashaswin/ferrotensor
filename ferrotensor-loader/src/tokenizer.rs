@@ -11,17 +11,27 @@ use tokenizers::pre_tokenizers::byte_level::ByteLevel;
 use tokenizers::{OffsetReferential, OffsetType, PreTokenizedString, PreTokenizer as _};
 
 /// Chat prompt format detected from a tokenizer's special tokens.
+///
+/// The formatted text never holds the beginning-of-text token:
+/// [`Tokenizer::encode_templated`] adds it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ChatTemplate {
     /// `<|im_start|>{role}\n{text}<|im_end|>\n` (SmolLM2, Qwen2, Qwen3, LFM2).
     ChatMl,
-    /// `<|begin_of_text|><|start_header_id|>{role}<|end_header_id|>\n\n{text}<|eot_id|>`
-    /// (Llama 3 / 3.1 / 3.2 Instruct).
+    /// `<|start_header_id|>{role}<|end_header_id|>\n\n{text}<|eot_id|>`
+    /// (Llama 3 Instruct). The templates of 3.1 and 3.2 also always write a
+    /// system header with "Cutting Knowledge Date" and "Today Date"; this one
+    /// writes a system header only for a given system message, so the prompt
+    /// is not equal to theirs.
     Llama3,
-    /// `<|system|>\n{sys}</s>\n<|user|>\n{u}</s>\n<|assistant|>\n`
-    /// (TinyLlama-Chat, Zephyr).
+    /// `<|system|>\n{sys}</s>\n<|user|>\n{u}</s>\n<|assistant|>\n`, detected
+    /// only when `<|user|>` and `<|assistant|>` are tokens of the vocabulary.
+    /// The published TinyLlama-Chat and Zephyr tokenizers hold them as plain
+    /// text, so they are not detected.
     Zephyr,
-    /// `<s>[INST] {user} [/INST] {assistant}</s>` (Mistral Instruct).
+    /// `[INST] {user}[/INST] {assistant}</s>`, with the system text before the
+    /// last user message (Mistral Instruct v0.3, the first with an `[INST]`
+    /// token).
     Mistral,
 }
 
@@ -61,7 +71,6 @@ impl ChatTemplate {
                 prompt.push_str("<|im_start|>assistant\n");
             }
             Self::Llama3 => {
-                prompt.push_str("<|begin_of_text|>");
                 for &(role, text) in messages {
                     prompt.push_str(&format!(
                         "<|start_header_id|>{role}<|end_header_id|>\n\n{text}<|eot_id|>"
@@ -76,27 +85,20 @@ impl ChatTemplate {
                 prompt.push_str("<|assistant|>\n");
             }
             Self::Mistral => {
-                prompt.push_str("<s>");
-                let mut pending_sys = String::new();
-                for &(role, text) in messages {
+                let system: Vec<&str> = messages
+                    .iter()
+                    .filter(|(role, _)| *role == "system")
+                    .map(|&(_, text)| text)
+                    .collect();
+                let last_user = messages.iter().rposition(|&(role, _)| role == "user");
+                for (at, &(role, text)) in messages.iter().enumerate() {
                     match role {
-                        "system" => {
-                            if !pending_sys.is_empty() {
-                                pending_sys.push_str("\n\n");
-                            }
-                            pending_sys.push_str(text);
+                        "user" if Some(at) == last_user && !system.is_empty() => {
+                            let system = system.join("\n\n");
+                            prompt.push_str(&format!("[INST] {system}\n\n{text}[/INST]"));
                         }
-                        "user" => {
-                            if pending_sys.is_empty() {
-                                prompt.push_str(&format!("[INST] {text} [/INST]"));
-                            } else {
-                                prompt.push_str(&format!("[INST] {pending_sys}\n\n{text} [/INST]"));
-                                pending_sys.clear();
-                            }
-                        }
-                        "assistant" => {
-                            prompt.push_str(&format!(" {text}</s>"));
-                        }
+                        "user" => prompt.push_str(&format!("[INST] {text}[/INST]")),
+                        "assistant" => prompt.push_str(&format!(" {text}</s>")),
                         _ => {}
                     }
                 }
@@ -131,7 +133,7 @@ pub struct Tokenizer {
     pub id_to_token: HashMap<u32, String>,
     /// Beginning-of-sequence token id: the `bos_token` of the
     /// `tokenizer_config.json` beside `tokenizer.json` when it names one,
-    /// else `<|im_start|>`, else `<s>`, else 1.
+    /// else `<|im_start|>`, else `<s>`, else `<|begin_of_text|>`, else 1.
     pub bos_token_id: u32,
     /// End-of-sequence token id.
     pub eos_token_id: u32,
@@ -245,10 +247,12 @@ impl Tokenizer {
             .and_then(|token| vocab.get(token))
             .or_else(|| vocab.get("<|im_start|>"))
             .or_else(|| vocab.get("<s>"))
+            .or_else(|| vocab.get("<|begin_of_text|>"))
             .unwrap_or(&1);
         let eos_token_id = *vocab
             .get("<|im_end|>")
             .or_else(|| vocab.get("</s>"))
+            .or_else(|| vocab.get("<|eot_id|>"))
             .unwrap_or(&2);
         let pad_token_id = *vocab.get("<pad>").unwrap_or(&0);
 
@@ -279,10 +283,13 @@ impl Tokenizer {
             .and_then(|token| hf_tokenizer.token_to_id(token))
             .or_else(|| hf_tokenizer.token_to_id("<|im_start|>"))
             .or_else(|| hf_tokenizer.token_to_id("<s>"))
+            .or_else(|| hf_tokenizer.token_to_id("<|begin_of_text|>"))
             .unwrap_or(1);
         let eos_token_id = hf_tokenizer
             .token_to_id("<|im_end|>")
             .or_else(|| hf_tokenizer.token_to_id("</s>"))
+            // Llama 3 has neither, and its id 2 is a text token.
+            .or_else(|| hf_tokenizer.token_to_id("<|eot_id|>"))
             .unwrap_or(2);
         let pad_token_id = hf_tokenizer.token_to_id("<pad>").unwrap_or(0);
 
@@ -384,7 +391,8 @@ impl Tokenizer {
     }
 
     /// Detects the chat template this tokenizer's special tokens support:
-    /// ChatML, Llama 3, Zephyr/TinyLlama or Mistral, in that order.
+    /// ChatML, Llama 3, Zephyr or Mistral, in that order. A vocabulary with
+    /// `<|end|>` beside the Zephyr markers (Phi-3) is not supported.
     #[must_use]
     pub fn chat_template(&self) -> Option<ChatTemplate> {
         let has = |tok: &str| self.vocab.contains_key(tok);
@@ -393,12 +401,54 @@ impl Tokenizer {
         } else if has("<|start_header_id|>") && has("<|end_header_id|>") && has("<|eot_id|>") {
             Some(ChatTemplate::Llama3)
         } else if has("<|user|>") && has("<|assistant|>") && has("</s>") {
-            Some(ChatTemplate::Zephyr)
+            // Phi-3 has these markers too but ends its turns with `<|end|>`.
+            (!has("<|end|>")).then_some(ChatTemplate::Zephyr)
         } else if has("[INST]") && has("[/INST]") && has("<s>") && has("</s>") {
             Some(ChatTemplate::Mistral)
         } else {
             None
         }
+    }
+
+    /// The detected chat template, else ChatML, which every tokenizer without
+    /// a detected template got before templates were detected.
+    #[must_use]
+    pub fn chat_template_or_chatml(&self) -> ChatTemplate {
+        self.chat_template().unwrap_or(ChatTemplate::ChatMl)
+    }
+
+    /// The token ids of `text`, which is already formatted with `template`.
+    /// For Llama 3, Zephyr and Mistral they start with exactly one BOS: the
+    /// tokenizer's post-processor adds it, or it is put in front here.
+    ///
+    /// # Errors
+    ///
+    /// If the Hugging Face tokenizer fails to encode the text.
+    pub fn encode_templated(&self, template: ChatTemplate, text: &str) -> Result<Vec<u32>, String> {
+        let mut ids = self.encode(text)?;
+        // ChatML keeps the ids it had before.
+        if template != ChatTemplate::ChatMl && ids.first() != Some(&self.bos_token_id) {
+            ids.insert(0, self.bos_token_id);
+        }
+        Ok(ids)
+    }
+
+    /// The token ids of an assistant reply that follows a prompt of the
+    /// detected chat template (ChatML when none is detected), closed by the
+    /// stop token.
+    ///
+    /// # Errors
+    ///
+    /// If the Hugging Face tokenizer fails to encode the text.
+    pub fn encode_reply(&self, text: &str) -> Result<Vec<u32>, String> {
+        // Mistral writes a space between `[/INST]` and the reply.
+        let mut ids = if self.chat_template() == Some(ChatTemplate::Mistral) {
+            self.encode_continuation(&format!(" {text}"))?
+        } else {
+            self.encode_continuation(text)?
+        };
+        ids.push(self.chat_stop_token_id());
+        Ok(ids)
     }
 
     /// The stop token id of the detected chat template when present in the
@@ -421,7 +471,7 @@ impl Tokenizer {
         system: Option<&str>,
         turns: &[impl AsRef<str>],
     ) -> Result<Vec<u32>, String> {
-        self.encode(&template.format_conversation(system, turns))
+        self.encode_templated(template, &template.format_conversation(system, turns))
     }
 
     /// The ChatML prompt for one user turn (with an optional system turn),
@@ -445,7 +495,8 @@ impl Tokenizer {
         prompt
     }
 
-    /// Encode [`chat_prompt`](Self::chat_prompt).
+    /// Encode one user turn (with an optional system turn) as
+    /// [`encode_conversation`](Self::encode_conversation) does.
     ///
     /// # Errors
     ///
@@ -465,8 +516,7 @@ impl Tokenizer {
         system: Option<&str>,
         turns: &[impl AsRef<str>],
     ) -> Result<Vec<u32>, String> {
-        let template = self.chat_template().unwrap_or(ChatTemplate::ChatMl);
-        self.encode_conversation_with(template, system, turns)
+        self.encode_conversation_with(self.chat_template_or_chatml(), system, turns)
     }
 }
 
@@ -1939,13 +1989,129 @@ mod tests {
         Ok(())
     }
 
+    /// A byte-level tokenizer (byte `b` is id `b + 3`) with `specials` as
+    /// added tokens from id 259. `<s>` and `</s>` are added tokens too unless
+    /// `llama3`, which has neither. With `bos`, a post-processor puts it in
+    /// front, as the published Llama 3.2 and Mistral v0.3 files do.
+    fn templated(specials: &[&str], llama3: bool, bos: Option<&str>) -> Result<Tokenizer, String> {
+        let mut json = byte_level_tokenizer_json();
+        let vocab = json["model"]["vocab"]
+            .as_object_mut()
+            .ok_or("no model.vocab map")?;
+        let mut names: Vec<(u64, &str)> = (259..).zip(specials.iter().copied()).collect();
+        if llama3 {
+            for (old, new) in [("<s>", "x1"), ("</s>", "x2")] {
+                let id = vocab.remove(old).ok_or("no special token")?;
+                vocab.insert(new.to_string(), id);
+            }
+        } else {
+            names.extend([(1, "<s>"), (2, "</s>")]);
+        }
+        let mut added = Vec::new();
+        for &(id, content) in &names {
+            vocab.insert(content.to_string(), id.into());
+            added.push(serde_json::json!({
+                "id": id, "content": content, "single_word": false, "lstrip": false,
+                "rstrip": false, "normalized": false, "special": true
+            }));
+        }
+        let bos_id = bos.and_then(|token| vocab.get(token).cloned());
+        json["added_tokens"] = serde_json::Value::Array(added);
+        if let (Some(bos), Some(id)) = (bos, bos_id) {
+            let sequence = |name: &str| serde_json::json!({"Sequence": {"id": name, "type_id": 0}});
+            let special = serde_json::json!({"SpecialToken": {"id": bos, "type_id": 0}});
+            json["post_processor"] = serde_json::json!({
+                "type": "TemplateProcessing",
+                "single": [special, sequence("A")],
+                "pair": [special, sequence("A"), special, sequence("B")],
+                "special_tokens": {(bos): {"id": bos, "ids": [id], "tokens": [bos]}}
+            });
+        }
+        Tokenizer::from_json_text(Path::new("tokenizer.json"), &json.to_string(), None)
+    }
+
+    const LLAMA3_SPECIALS: [&str; 4] = [
+        "<|begin_of_text|>",
+        "<|start_header_id|>",
+        "<|end_header_id|>",
+        "<|eot_id|>",
+    ];
+
+    #[test]
+    fn a_templated_prompt_starts_with_exactly_one_bos() -> Result<(), String> {
+        let zephyr = ["<|user|>", "<|assistant|>"];
+        let mistral = ["[INST]", "[/INST]"];
+        let cases: [(&[&str], bool, &str, ChatTemplate); 3] = [
+            (
+                &LLAMA3_SPECIALS,
+                true,
+                "<|begin_of_text|>",
+                ChatTemplate::Llama3,
+            ),
+            (&zephyr, false, "<s>", ChatTemplate::Zephyr),
+            (&mistral, false, "<s>", ChatTemplate::Mistral),
+        ];
+        for (specials, llama3, bos, template) in cases {
+            for post in [Some(bos), None] {
+                let tokenizer = templated(specials, llama3, post)?;
+                assert_eq!(tokenizer.chat_template(), Some(template));
+                let ids = tokenizer.encode_conversation(Some("s"), &["u", "a", "v"])?;
+                let bos = tokenizer.vocab[bos];
+                assert_eq!(tokenizer.bos_token_id, bos, "{template:?} {post:?}");
+                assert_eq!(ids.first(), Some(&bos), "{template:?} {post:?}");
+                let count = ids.iter().filter(|&&id| id == bos).count();
+                assert_eq!(count, 1, "{template:?} {post:?}");
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_llama3_tokenizer_ends_a_turn_at_eot_not_at_a_text_token() -> Result<(), String> {
+        let tokenizer = templated(&LLAMA3_SPECIALS, true, None)?;
+        assert_eq!(tokenizer.eos_token_id, tokenizer.vocab["<|eot_id|>"]);
+        assert_eq!(
+            tokenizer.chat_stop_token_id(),
+            tokenizer.vocab["<|eot_id|>"]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn chatml_ids_are_the_ids_of_the_conversation_prompt() -> Result<(), String> {
+        let tokenizer = templated(&["<|im_start|>", "<|im_end|>"], false, Some("<s>"))?;
+        let ids = tokenizer.encode_conversation(Some("s"), &["u"])?;
+        let prompt = Tokenizer::conversation_prompt(Some("s"), &["u"]);
+        assert_eq!(ids, tokenizer.encode(&prompt)?);
+        Ok(())
+    }
+
+    #[test]
+    fn a_mistral_reply_follows_the_prompt_as_in_the_conversation() -> Result<(), String> {
+        let tokenizer = templated(&["[INST]", "[/INST]"], false, Some("<s>"))?;
+        let mut row = tokenizer.encode_conversation(None, &["u"])?;
+        row.extend(tokenizer.encode_reply("yo")?);
+        // The next prompt of a running conversation starts with these ids.
+        let next = tokenizer.encode_conversation(None, &["u", "yo", "v"])?;
+        assert_eq!(next.get(..row.len()), Some(row.as_slice()));
+        Ok(())
+    }
+
+    #[test]
+    fn phi3_markers_are_not_taken_for_zephyr() -> Result<(), String> {
+        let tokenizer = templated(&["<|user|>", "<|assistant|>", "<|end|>"], false, None)?;
+        assert_eq!(tokenizer.chat_template(), None);
+        assert_eq!(tokenizer.chat_template_or_chatml(), ChatTemplate::ChatMl);
+        Ok(())
+    }
+
     #[test]
     fn chat_template_formats_llama3_zephyr_and_mistral() {
         let llama3 =
             ChatTemplate::Llama3.format_conversation(Some("Be brief."), &["Hi", "Hey", "Bye"]);
         assert_eq!(
             llama3,
-            "<|begin_of_text|><|start_header_id|>system<|end_header_id|>\n\nBe brief.<|eot_id|>\
+            "<|start_header_id|>system<|end_header_id|>\n\nBe brief.<|eot_id|>\
              <|start_header_id|>user<|end_header_id|>\n\nHi<|eot_id|>\
              <|start_header_id|>assistant<|end_header_id|>\n\nHey<|eot_id|>\
              <|start_header_id|>user<|end_header_id|>\n\nBye<|eot_id|>\
@@ -1957,10 +2123,9 @@ mod tests {
             "<|system|>\nSys</s>\n<|user|>\nHi</s>\n<|assistant|>\n"
         );
         let mistral = ChatTemplate::Mistral.format_conversation(Some("Sys"), &["Hi", "Hey", "Bye"]);
-        assert_eq!(
-            mistral,
-            "<s>[INST] Sys\n\nHi [/INST] Hey</s>[INST] Bye [/INST]"
-        );
+        assert_eq!(mistral, "[INST] Hi[/INST] Hey</s>[INST] Sys\n\nBye[/INST]");
+        let one = ChatTemplate::Mistral.format_conversation(None, &["Hi"]);
+        assert_eq!(one, "[INST] Hi[/INST]");
         assert_eq!(ChatTemplate::Llama3.stop_token(), "<|eot_id|>");
         assert_eq!(ChatTemplate::Zephyr.stop_token(), "</s>");
         assert_eq!(ChatTemplate::Mistral.stop_token(), "</s>");

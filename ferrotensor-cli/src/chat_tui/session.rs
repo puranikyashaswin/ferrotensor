@@ -98,11 +98,7 @@ impl Lane {
                 ));
             }
         }
-        let template = self
-            .base
-            .tokenizer
-            .chat_template()
-            .unwrap_or(ferrotensor_loader::ChatTemplate::ChatMl);
+        let template = self.base.tokenizer.chat_template_or_chatml();
         let mut prompt =
             Prompt::for_template(&self.base.tokenizer, &self.base.config, template, ids);
         prompt.cancel = Some(Arc::clone(cancel));

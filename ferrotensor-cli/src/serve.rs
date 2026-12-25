@@ -148,8 +148,8 @@ impl Defaults {
 /// Runs the server until the process ends.
 ///
 /// # Errors
-/// [`Unmet`] when the address cannot be bound or the model is not a ChatML
-/// model; the usual loading errors otherwise.
+/// [`Unmet`] when the address cannot be bound or the tokenizer has no
+/// supported chat template; the usual loading errors otherwise.
 pub async fn run(args: ServeArgs) -> Result<()> {
     args.sampling.sampler()?;
     if args.sampling.max_new() == 0 {
@@ -213,6 +213,7 @@ pub async fn run(args: ServeArgs) -> Result<()> {
         model: &model,
         kv_dtype: args.kv_cache.dtype(),
         cache: None,
+        template: chat_template,
         ids: IdGenerator::new(shared.name.clone()),
         context: args.max_context,
         timeout: Duration::from_secs(args.request_timeout),
@@ -1316,6 +1317,9 @@ struct Engine<'a> {
     model: &'a Lfm2Model,
     kv_dtype: KvCacheDtype,
     cache: Option<DecodeCache>,
+    /// The chat template of the tokenizer, the one the requests are
+    /// formatted with.
+    template: ChatTemplate,
     ids: IdGenerator,
     /// The context length for a model whose config has none.
     context: usize,
@@ -1379,7 +1383,7 @@ impl Engine<'_> {
         let ids = self
             .base
             .tokenizer
-            .encode(&request.prompt)
+            .encode_templated(self.template, &request.prompt)
             .map_err(|e| ApiError::new(500, e))?;
         let limit = self
             .base
@@ -1387,13 +1391,8 @@ impl Engine<'_> {
             .max_position_embeddings
             .unwrap_or(self.context);
         let max_new = fit_reply(limit, ids.len(), request.max_tokens)?;
-        let template = self
-            .base
-            .tokenizer
-            .chat_template()
-            .unwrap_or(ChatTemplate::ChatMl);
         Ok((
-            Prompt::for_template(&self.base.tokenizer, &self.base.config, template, ids),
+            Prompt::for_template(&self.base.tokenizer, &self.base.config, self.template, ids),
             max_new,
         ))
     }
