@@ -10,6 +10,67 @@ use std::io::{BufRead, BufReader, Read};
 use std::path::Path;
 use std::sync::{Arc, OnceLock};
 
+/// Minimum items before [`par_try_map`] spawns worker threads.
+const PAR_TOKENIZE_MIN_ITEMS: usize = 128;
+
+/// Maximum worker threads for parallel dataset tokenization.
+const PAR_TOKENIZE_MAX_THREADS: usize = 16;
+
+/// Maps `work` over `items` across CPU cores while preserving both input order
+/// and the first error by input index.
+fn par_try_map<T, R, E, F>(items: &[T], work: F) -> Result<Vec<R>, E>
+where
+    T: Sync,
+    R: Send,
+    E: Send,
+    F: Fn(usize, &T) -> Result<R, E> + Sync,
+{
+    let n = items.len();
+    let threads = if n < PAR_TOKENIZE_MIN_ITEMS {
+        1
+    } else {
+        std::thread::available_parallelism()
+            .map_or(1, usize::from)
+            .min(PAR_TOKENIZE_MAX_THREADS)
+            .min(n / 32)
+            .max(1)
+    };
+    if threads <= 1 {
+        return items
+            .iter()
+            .enumerate()
+            .map(|(i, item)| work(i, item))
+            .collect();
+    }
+    let chunk_size = n.div_ceil(threads);
+    let parts: Vec<Result<Vec<R>, E>> = std::thread::scope(|scope| {
+        let mut handles = Vec::with_capacity(threads);
+        for (chunk_idx, chunk) in items.chunks(chunk_size).enumerate() {
+            let base = chunk_idx * chunk_size;
+            let work = &work;
+            handles.push(scope.spawn(move || {
+                let mut out = Vec::with_capacity(chunk.len());
+                for (offset, item) in chunk.iter().enumerate() {
+                    out.push(work(base + offset, item)?);
+                }
+                Ok(out)
+            }));
+        }
+        handles
+            .into_iter()
+            .map(|h| match h.join() {
+                Ok(res) => res,
+                Err(panic) => std::panic::resume_unwind(panic),
+            })
+            .collect()
+    });
+    let mut out = Vec::with_capacity(n);
+    for part in parts {
+        out.extend(part?);
+    }
+    Ok(out)
+}
+
 /// Trait for datasets that provide training samples
 pub trait Dataset: Send + Sync {
     /// Number of samples in the dataset
@@ -261,11 +322,12 @@ impl TextDataset {
         }
 
         let content = fs::read_to_string(path)?;
-        let mut samples = Vec::new();
-        for (line_no, line) in content.lines().enumerate() {
-            if line.trim().is_empty() {
-                continue;
-            }
+        let lines: Vec<(usize, &str)> = content
+            .lines()
+            .enumerate()
+            .filter(|(_, line)| !line.trim().is_empty())
+            .collect();
+        let parsed = par_try_map(&lines, |_, &(line_no, line)| {
             let sample = serde_json::from_str::<JsonlSample>(line).map_err(|e| {
                 std::io::Error::new(
                     std::io::ErrorKind::InvalidData,
@@ -275,7 +337,7 @@ impl TextDataset {
                     ),
                 )
             })?;
-            if let Some(example) = build_sft_example(
+            build_sft_example(
                 tokenizer,
                 &sample.prompt,
                 &sample.response,
@@ -283,11 +345,9 @@ impl TextDataset {
                 use_chat_template,
                 max_len,
             )
-            .map_err(|e| std::io::Error::other(format!("line {}: {e}", line_no + 1)))?
-            {
-                samples.push(example);
-            }
-        }
+            .map_err(|e| std::io::Error::other(format!("line {}: {e}", line_no + 1)))
+        })?;
+        let samples: Vec<TrainingExample> = parsed.into_iter().flatten().collect();
         Ok(Self::owned(samples))
     }
 
@@ -305,11 +365,11 @@ impl TextDataset {
         tokenizer: &Tokenizer,
     ) -> Result<Self, std::io::Error> {
         let content = fs::read_to_string(path)?;
-        let sequences = content
+        let lines: Vec<&str> = content
             .lines()
             .filter(|line| !line.trim().is_empty())
-            .map(|line| tokenizer.encode(line))
-            .collect::<Result<_, _>>()
+            .collect();
+        let sequences = par_try_map(&lines, |_, &line| tokenizer.encode(line))
             .map_err(std::io::Error::other)?;
         Ok(Self::from_sequences(sequences))
     }
@@ -1098,9 +1158,8 @@ pub fn build_preference_pairs(
     use_chat_template: bool,
     max_len: usize,
 ) -> Result<Vec<PreferencePair>, String> {
-    let mut pairs = Vec::with_capacity(records.len());
-    for (i, r) in records.iter().enumerate() {
-        let pair = build_preference_pair(
+    let built = par_try_map(records, |i, r| {
+        build_preference_pair(
             tokenizer,
             &r.prompt,
             &r.chosen,
@@ -1109,10 +1168,9 @@ pub fn build_preference_pairs(
             use_chat_template,
             max_len,
         )
-        .map_err(|e| format!("record {}: {e}", i + 1))?;
-        pairs.extend(pair);
-    }
-    Ok(pairs)
+        .map_err(|e| format!("record {}: {e}", i + 1))
+    })?;
+    Ok(built.into_iter().flatten().collect())
 }
 
 impl Default for TextDataset {
@@ -2590,5 +2648,25 @@ mod tests {
         assert_eq!(dataset.examples().len(), 7);
         // Seven windows of 255 inputs, 255 targets and 255 mask bytes.
         assert!(dataset.held_bytes() >= before + 7 * 255 * 9);
+    }
+
+    #[test]
+    fn par_try_map_preserves_order_and_first_error() {
+        let items: Vec<usize> = (0..512).collect();
+        let got = par_try_map(&items, |i, &v| -> Result<usize, usize> {
+            assert_eq!(i, v);
+            Ok(v * 3 + 1)
+        })
+        .unwrap();
+        let want: Vec<usize> = items.iter().map(|&v| v * 3 + 1).collect();
+        assert_eq!(got, want);
+
+        // Two errors in separate chunks must deterministically report the lower index.
+        let err = par_try_map(&items, |i, _| match i {
+            17 | 400 => Err(i),
+            _ => Ok(i),
+        })
+        .unwrap_err();
+        assert_eq!(err, 17);
     }
 }
