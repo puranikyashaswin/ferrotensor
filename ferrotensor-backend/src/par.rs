@@ -4,6 +4,7 @@
 //! and is not a public API.
 
 use std::cell::Cell;
+use std::panic::{catch_unwind, resume_unwind, AssertUnwindSafe};
 use std::sync::{Mutex, PoisonError};
 
 /// Most threads [`map`] uses, whatever the machine has.
@@ -44,12 +45,18 @@ pub fn map<T: Send, R: Send>(items: Vec<T>, work: impl Fn(T) -> R + Sync) -> Vec
 ///
 /// # Errors
 /// The error of the first item, in the order of `items`, that failed, so the
-/// answer does not depend on which thread finished first.
+/// answer does not depend on which thread finished first. A panic in `work`
+/// panics the caller only when no item before it failed, as in a plain loop.
 pub fn try_map<T: Send, R: Send, E: Send>(
     items: Vec<T>,
     work: impl Fn(T) -> Result<R, E> + Sync,
 ) -> Result<Vec<R>, E> {
-    map(items, work).into_iter().collect()
+    // After a panic the results are dropped and the panic goes on, so nothing
+    // that `work` left half done is used.
+    map(items, |item| catch_unwind(AssertUnwindSafe(|| work(item))))
+        .into_iter()
+        .map(|result| result.unwrap_or_else(|panic| resume_unwind(panic)))
+        .collect()
 }
 
 /// [`map`] with the source of the helper threads as a parameter, so that a test
@@ -109,6 +116,7 @@ fn map_with<T: Send, R: Send>(
 mod tests {
     use super::{map, map_with, try_map};
     use std::collections::HashSet;
+    use std::panic::catch_unwind;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::thread::ThreadId;
     use std::time::Duration;
@@ -165,6 +173,23 @@ mod tests {
         assert_eq!(got, Err(17));
         let all: Result<Vec<usize>, usize> = try_map(items.clone(), Ok);
         assert_eq!(all, Ok(items));
+    }
+
+    #[test]
+    fn a_panic_does_not_hide_the_error_of_an_item_before_it() {
+        let run = |bad: usize, panics: usize| {
+            catch_unwind(|| {
+                try_map((0..64).collect(), |i: usize| {
+                    assert!(i != panics, "item {i}");
+                    if i == bad {
+                        return Err(i);
+                    }
+                    Ok(i)
+                })
+            })
+        };
+        assert!(matches!(run(3, 9), Ok(Err(3))), "the error comes first");
+        assert!(run(9, 3).is_err(), "the panic comes first");
     }
 
     #[test]
