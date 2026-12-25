@@ -41,7 +41,8 @@ mod metal;
 #[cfg(not(target_vendor = "apple"))]
 #[path = "metal_none.rs"]
 mod metal;
-mod par;
+#[doc(hidden)]
+pub mod par;
 mod pin;
 /// Size-keyed reuse of GPU buffers.
 pub mod pool;

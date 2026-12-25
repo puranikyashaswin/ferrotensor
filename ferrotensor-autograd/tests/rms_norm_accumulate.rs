@@ -317,3 +317,67 @@ fn accumulating_removes_the_add_dispatch() {
         assert_eq!(separate, kernels + 1, "trained weight {train_w}: separate");
     }
 }
+
+/// `add_rms_norm` builds the graph of `add` then `rms_norm`: a loss that uses
+/// both outputs gives the same bits of values and gradients (to rounding of
+/// the order the two gradient adds run in) as the two ops, with a trained
+/// and a frozen weight, and a trained or frozen second operand.
+#[test]
+#[ignore = "needs a GPU"]
+fn the_fused_add_and_norm_matches_the_two_ops() {
+    let (ctx, engine) = setup();
+    let a = rand_vec(ROWS * HIDDEN, 31);
+    let b = rand_vec(ROWS * HIDDEN, 32);
+    let w = rand_vec(HIDDEN, 33);
+    let g = rand_vec(ROWS * HIDDEN, 34);
+    let seed = UnifiedTensor::new(&ctx, &g, &[ROWS, HIDDEN]);
+    for (train_w, train_b) in [(true, true), (false, true), (true, false)] {
+        let mut results = Vec::new();
+        for fused in [false, true] {
+            let x = leaf(&ctx, &a, &[ROWS, HIDDEN]);
+            let delta = if train_b {
+                leaf(&ctx, &b, &[ROWS, HIDDEN])
+            } else {
+                Tensor::frozen(ctx.clone(), UnifiedTensor::new(&ctx, &b, &[ROWS, HIDDEN]))
+            };
+            let data = UnifiedTensor::new(&ctx, &w, &[HIDDEN]);
+            let weight = if train_w {
+                Tensor::new(ctx.clone(), data)
+            } else {
+                Tensor::frozen(ctx.clone(), data)
+            };
+            let (h, normed) = if fused {
+                Tensor::add_rms_norm(&x, &delta, &weight, EPS, &engine)
+            } else {
+                let h = Tensor::add(&x, &delta, &engine);
+                let normed = Tensor::rms_norm(&h, &weight, EPS, &engine);
+                (h, normed)
+            };
+            // The next block's residual: h plus a scaled copy of the norm.
+            let out = Tensor::add(&h, &Tensor::scale(&normed, 2.0, &engine), &engine);
+            let (hv, nv) = (host(&ctx, &h.data), host(&ctx, &normed.data));
+            *out.grad.borrow_mut() = Some(seed.clone());
+            out.backward(&engine);
+            let wg = weight
+                .grad
+                .borrow()
+                .is_some()
+                .then(|| grad_of(&ctx, &weight));
+            let bg = delta.grad.borrow().is_some().then(|| grad_of(&ctx, &delta));
+            results.push((hv, nv, grad_of(&ctx, &x), bg, wg));
+        }
+        let label = format!("trained weight {train_w}, trained operand {train_b}");
+        let (want, got) = (&results[0], &results[1]);
+        assert_eq!(got.0, want.0, "{label}: sum");
+        assert_eq!(got.1, want.1, "{label}: norm");
+        assert_close(&format!("{label} grad_a"), &got.2, &want.2, 1e-6, 1e-6);
+        assert_eq!(got.3.is_some(), want.3.is_some(), "{label}: operand grad");
+        if let (Some(gb), Some(wb)) = (&got.3, &want.3) {
+            assert_close(&format!("{label} grad_b"), gb, wb, 1e-6, 1e-6);
+        }
+        assert_eq!(got.4.is_some(), want.4.is_some(), "{label}: weight grad");
+        if let (Some(gw), Some(ww)) = (&got.4, &want.4) {
+            assert_close(&format!("{label} grad_w"), gw, ww, 1e-5, 1e-5);
+        }
+    }
+}

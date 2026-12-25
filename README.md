@@ -240,6 +240,9 @@ software one for a machine with no GPU. NVIDIA cards use NVIDIA's own driver.
 Take Rust 1.88+ from [rustup](https://rustup.rs): the `rustc` in Ubuntu's apt
 is older. To see which Vulkan devices exist, install `vulkan-tools` and run
 `vulkaninfo --summary`; `ferrotensor info --check` then runs the kernel check.
+Under WSL2 the GPU has no Vulkan driver of its own; `ferrotensor info` says how to
+reach it through Direct3D 12 (`GALLIUM_DRIVER=d3d12`, or Mesa's Dozen Vulkan driver
+with `WGPU_ALLOW_UNDERLYING_NONCOMPLIANT_ADAPTER=1`).
 
 Checked on a fresh Ubuntu 24.04 machine (AWS c7i.xlarge, software Vulkan) on
 30 November 2026 with release 0.7.3: these packages and a rustup toolchain were

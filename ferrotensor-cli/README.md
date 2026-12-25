@@ -237,10 +237,10 @@ object per reply, each on its own line. `classify-train`, `classify-predict`,
 of each object are listed in [AGENTS.md](../AGENTS.md#json-output).
 
 Every command exits with 0 on success, 1 on a runtime error (I/O, the GPU, a
-kernel out of tolerance) and 2 when the input is invalid or this machine
-cannot meet the request: a missing model or data file, a flag value out of
-range, no GPU adapter, or no configuration that fits. clap's usage errors
-also exit with 2. A training run that a first Ctrl-C stopped after saving
+kernel that does not compile or is out of tolerance) and 2 when the input is
+invalid or this machine cannot meet the request: a missing model or data file,
+a flag value out of range, no GPU adapter, or no configuration that fits.
+clap's usage errors also exit with 2. A training run that a first Ctrl-C stopped after saving
 exits with 130; with `--json` its error object also has `step`, `saved` and
 `resume`.
 
@@ -913,10 +913,14 @@ embeddings, one of an `lm_head` tied to them and one with alpha 0 (which
 llama.cpp reads as scale 1) are refused with exit code 2: export those
 merged. `--json` prints `{"out_file", "tensors", "adapted"}`.
 
-`model_type` `llama` and `qwen2` are written, each as the llama.cpp
+`model_type` `llama`, `qwen2` and `qwen3` are written, each as the llama.cpp
 architecture of that name. A `qwen2` file also holds the query, key and value
-biases (`blk.N.attn_q.bias` and so on) and keeps the query and key rows in the
-Hugging Face order, which is the order llama.cpp rotates for `qwen2`.
+biases (`blk.N.attn_q.bias` and so on). A `qwen3` file also holds the per-head
+query and key norms (`blk.N.attn_q_norm.weight` and
+`blk.N.attn_k_norm.weight`) and no biases. Both keep the query and key rows in
+the Hugging Face order, which is the order llama.cpp rotates for `qwen2`. No
+`qwen3` file of this export has been run in llama.cpp yet: the tests read it
+back with their own parser.
 
 The tokenizer must be byte-level BPE with the pre-tokenizer of GPT-2, of
 SmolLM or of Qwen2 (llama.cpp `gpt-2`, `smollm` and `qwen2`), or SentencePiece
@@ -930,8 +934,8 @@ leaves out the leading `▁` where llama.cpp puts one, before text that starts
 with a space and, with `prepend_scheme` `first`, after a special token. An
 existing `--out`, any other
 `model_type`, a scaled `rope_scaling` or `rope_parameters` (Llama 3.1 and
-later: the training and `generate` paths run it, the GGUF file does not carry it), a sliding window (Qwen2 with `use_sliding_window`: the training and `generate` paths apply it, the GGUF file does not carry it), a `hidden_act` other than SiLU (the forward pass also runs `gelu`, `gelu_new`, `gelu_pytorch_tanh`, `gelu_fast` and `relu`; llama.cpp runs a `llama` or `qwen2` MLP with SiLU), any other bias (every bias of a `llama`
-model), a quantized base and tensors without a llama.cpp name (a fused `qkv_proj` or `gate_up_proj`, which the forward pass loads) are refused too,
+later: the training and `generate` paths run it, the GGUF file does not carry it), a sliding window (Qwen2 with `use_sliding_window`: the training and `generate` paths apply it, the GGUF file does not carry it), a `sliding_attention` entry in the `layer_types` of a `qwen3` config, a `hidden_act` other than SiLU (the forward pass also runs `gelu`, `gelu_new`, `gelu_pytorch_tanh`, `gelu_fast` and `relu`; llama.cpp runs a `llama` or `qwen2` MLP with SiLU), any other bias (every bias of a `llama`
+or `qwen3` model), a quantized base and tensors without a llama.cpp name (a fused `qkv_proj` or `gate_up_proj`, which the forward pass loads) are refused too,
 with exit code 2. The file is written to the GGUF v3 specification.
 On the A10G run of 16 November 2026, llama.cpp (commit `9fba51d`, CPU build,
 `llama-simple`) loaded the SmolLM2-1.7B file of 218 tensors, and its greedy
@@ -1047,7 +1051,8 @@ to the GPU from a fixed pool of slots per layer, with the first experts of
 each layer's order pinned, and `ferrotensor_loader::admission` sizes that
 pool from the free memory, the memory pressure and the swap, refuses a
 machine that cannot hold the smallest pool, and tells the run when to shrink
-it.
+it. The run of a Qwen4 model does not use `ExpertStore` yet: it keeps its own
+slot table.
 
 ### Run a model from the file
 

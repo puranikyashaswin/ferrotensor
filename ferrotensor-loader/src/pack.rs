@@ -710,6 +710,10 @@ impl PackFile {
                 let rows = if name == "q_proj" { q_rows } else { kv_rows };
                 optional.push((format!("{p}.self_attn.{name}.bias"), vec![rows]));
             }
+            // Qwen3 normalises each head's query and key.
+            for name in ["q_norm", "k_norm"] {
+                optional.push((format!("{p}.self_attn.{name}.weight"), vec![head_dim]));
+            }
             for (name, shape) in [
                 ("gate_proj", vec![inter, hidden]),
                 ("up_proj", vec![inter, hidden]),
