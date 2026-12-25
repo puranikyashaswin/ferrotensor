@@ -8,9 +8,11 @@
 use super::{adapter_metadata, build_model, load_base, restore_adapter, Loaded, ModelArgs, Result};
 use clap::Args;
 use ferrotensor_autograd::WarmupCosineScheduler;
+use ferrotensor_backend::par::try_map;
 use ferrotensor_backend::KernelTiming;
 use ferrotensor_graph::lfm::Lfm2Model;
 use ferrotensor_graph::ClassifierHead;
+use ferrotensor_loader::tokenizer::Tokenizer;
 use ferrotensor_trainer::checkpoint::{save_lora_checkpoint, LoraMetadata};
 use ferrotensor_trainer::classify::{
     label_ids, label_names, load_classifier_head, parse_batch_plan, parse_classify_jsonl,
@@ -158,13 +160,14 @@ fn read_records(path: &Path, require_label: bool) -> Result<Vec<ClassifyRecord>>
 /// Token ids of every text (no special tokens, no template), cut to
 /// `max_len`; also the number of texts that were cut.
 fn tokenize(
-    base: &Loaded,
+    tokenizer: &Tokenizer,
     records: &[ClassifyRecord],
     max_len: usize,
     path: &Path,
 ) -> Result<(Vec<Vec<u32>>, usize)> {
+    /// Texts one thread encodes at a time.
+    const PIECE: usize = 64;
     type TokenChunk = (Vec<Vec<u32>>, usize);
-    let tokenizer = &base.tokenizer;
     let encode_chunk =
         |offset: usize, chunk: &[ClassifyRecord]| -> std::result::Result<TokenChunk, String> {
             let mut rows = Vec::with_capacity(chunk.len());
@@ -187,31 +190,12 @@ fn tokenize(
             }
             Ok((rows, cut))
         };
-    let workers = std::thread::available_parallelism()
-        .map_or(1, usize::from)
-        .min(records.len() / 64);
-    if workers <= 1 {
-        return Ok(encode_chunk(0, records)?);
-    }
-    let chunk_size = records.len().div_ceil(workers);
-    let results: Vec<std::result::Result<TokenChunk, String>> = std::thread::scope(|scope| {
-        let mut handles = Vec::with_capacity(workers);
-        for (idx, chunk) in records.chunks(chunk_size).enumerate() {
-            let offset = idx * chunk_size;
-            handles.push(scope.spawn(move || encode_chunk(offset, chunk)));
-        }
-        handles
-            .into_iter()
-            .map(|h| match h.join() {
-                Ok(res) => res,
-                Err(panic) => std::panic::resume_unwind(panic),
-            })
-            .collect()
-    });
+    let parts = try_map(records.chunks(PIECE).enumerate().collect(), |(i, chunk)| {
+        encode_chunk(i * PIECE, chunk)
+    })?;
     let mut rows = Vec::with_capacity(records.len());
     let mut cut = 0;
-    for res in results {
-        let (part_rows, part_cut) = res?;
+    for (part_rows, part_cut) in parts {
         rows.extend(part_rows);
         cut += part_cut;
     }
@@ -389,11 +373,12 @@ pub(crate) async fn classify_train(args: ClassifyTrainArgs) -> Result<()> {
         pissa_base: None,
     };
     let model = build_up_to_deepest_tap(&mut base, &taps, &lora)?;
-    let (rows, cut) = tokenize(&base, &records, args.max_len, &args.data)?;
+    let (rows, cut) = tokenize(&base.tokenizer, &records, args.max_len, &args.data)?;
     let eval = match eval {
-        Some((path, records, ids)) => {
-            Some((tokenize(&base, &records, args.max_len, &path)?.0, ids))
-        }
+        Some((path, records, ids)) => Some((
+            tokenize(&base.tokenizer, &records, args.max_len, &path)?.0,
+            ids,
+        )),
         None => None,
     };
     let lengths: Vec<usize> = rows.iter().map(Vec::len).collect();
@@ -616,7 +601,7 @@ pub(crate) async fn classify_predict(args: ClassifyPredictArgs) -> Result<()> {
         meta.taps
     );
 
-    let (rows, cut) = tokenize(&base, &records, meta.max_len, &args.data)?;
+    let (rows, cut) = tokenize(&base.tokenizer, &records, meta.max_len, &args.data)?;
     let t = Instant::now();
     let probs = predict_rows(&base.engine, &model, &head, &rows, args.batch_size, 0)?;
     let secs = t.elapsed().as_secs_f32();
@@ -657,4 +642,51 @@ pub(crate) async fn classify_predict(args: ClassifyPredictArgs) -> Result<()> {
         );
     }
     Ok(())
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod tests {
+    use super::{tokenize, ClassifyRecord, Path, Tokenizer};
+    use ferrotensor_loader::tokenizer::byte_level_tokenizer_json;
+
+    fn record(row: usize, text: String) -> ClassifyRecord {
+        ClassifyRecord {
+            id: serde_json::json!(format!("r{row}")),
+            text,
+            label: None,
+        }
+    }
+
+    #[test]
+    fn many_records_give_what_a_serial_loop_gives() {
+        let json = byte_level_tokenizer_json().to_string();
+        let tokenizer =
+            Tokenizer::from_json_text(Path::new("t.json"), &json, None).expect("tokenizer");
+        let path = Path::new("data.jsonl");
+        // Enough for several pieces, and every fifth text is over the limit.
+        let mut records: Vec<ClassifyRecord> = (0..300)
+            .map(|i| record(i, format!("text {i}{}", " and more".repeat(i % 5 / 4 * 3))))
+            .collect();
+        let (mut want, mut want_cut) = (Vec::new(), 0);
+        for r in &records {
+            let mut ids = tokenizer.encode_continuation(&r.text).expect("encode");
+            want_cut += usize::from(ids.len() > 12);
+            ids.truncate(12);
+            want.push(ids);
+        }
+        assert_eq!(want_cut, 60);
+        let (rows, cut) = tokenize(&tokenizer, &records, 12, path).expect("tokenize");
+        assert_eq!(rows, want);
+        assert_eq!(cut, want_cut);
+
+        // Two texts without tokens, in different pieces: the first is named.
+        records[260].text.clear();
+        records[70].text.clear();
+        let e = tokenize(&tokenizer, &records, 12, path).expect_err("empty text");
+        assert_eq!(
+            e.to_string(),
+            "data.jsonl: row 70 (id \"r70\") has no tokens"
+        );
+    }
 }
