@@ -6,6 +6,9 @@
 //! demand through [`PageStore`]. [`ExpertStore`] is the [`Q4Pack`]
 //! specialization (`PageStore<Q4Pack>`).
 //!
+//! The Qwen4 model does not use the store yet: `ferrotensor-graph` keeps its
+//! own slot table and its own GPU buffers.
+//!
 //! Each bank owns `slots_per_bank` slots of one page each. [`PageStore::fetch`]
 //! takes the page ids requested for a bank and returns the slot of each: a
 //! resident page is a hit; a missing page is read from the [`PageSource`] into
@@ -21,8 +24,10 @@
 //! `s * page_bytes .. (s + 1) * page_bytes` of [`PageStore::buffer`]. Pools
 //! resize in either direction via [`PageStore::shrink_to`],
 //! [`PageStore::grow_to`], and [`PageStore::resize_to`] while preserving
-//! resident GPU contents.
+//! resident GPU contents. Growth passes the memory check of
+//! [`admission`](crate::admission) first.
 
+use crate::admission::{self, AdmissionError, MemoryProbe, Policy};
 use crate::nocache::StagingBuf;
 use crate::q4pack::{bad, Q4Pack};
 use crate::LoaderError;
@@ -450,7 +455,7 @@ impl StoreStats {
 }
 
 /// Banked GPU slot pool backed by any [`PageSource`]. See the module
-/// documentation.
+/// documentation. The Qwen4 model does not use it yet.
 #[derive(Debug)]
 pub struct PageStore<S: PageSource> {
     ctx: Arc<WgpuContext>,
@@ -483,6 +488,9 @@ impl<S: PageSource> PageStore<S> {
     ) -> Result<Self, LoaderError> {
         let geometry = source.page_geometry();
         let slots = slots_per_layer.min(geometry.pages_per_bank);
+        // Refuse impossible sizes before anything of that size is allocated.
+        let (layer_bytes, _) =
+            Self::checked_bytes(&ctx, geometry.banks, slots, geometry.page_bytes)?;
         let pinned_per_layer = pinned_per_layer.min(slots);
         let mut pinned = Vec::with_capacity(geometry.banks);
         for layer in 0..geometry.banks {
@@ -493,7 +501,6 @@ impl<S: PageSource> PageStore<S> {
         }
         let table = SlotTable::new(geometry.banks, geometry.pages_per_bank, slots, &pinned)
             .map_err(|e| bad(e.to_string()))?;
-        let layer_bytes = Self::checked_bank_bytes(&ctx, slots, geometry.page_bytes)?;
         let buffers = (0..geometry.banks)
             .map(|layer| Self::new_buffer(&ctx, layer, layer_bytes))
             .collect();
@@ -516,11 +523,16 @@ impl<S: PageSource> PageStore<S> {
         Ok(store)
     }
 
-    fn checked_bank_bytes(
+    /// The bytes of the buffer of one bank and of all `banks` of them.
+    fn checked_bytes(
         ctx: &WgpuContext,
+        banks: usize,
         slots: usize,
         page_bytes: usize,
-    ) -> Result<usize, LoaderError> {
+    ) -> Result<(usize, u64), LoaderError> {
+        if page_bytes == 0 {
+            return Err(bad("a page of the source has no bytes".into()));
+        }
         let layer_bytes = slots
             .checked_mul(page_bytes)
             .ok_or_else(|| bad("the slots of a layer are too big".into()))?;
@@ -533,7 +545,10 @@ impl<S: PageSource> PageStore<S> {
                 "{slots} slots of {page_bytes} bytes are {layer_bytes} bytes per layer, above the {allowed} bytes this GPU allows for one buffer; use fewer slots per layer"
             )));
         }
-        Ok(layer_bytes)
+        let pool_bytes = (layer_bytes as u64)
+            .checked_mul(banks as u64)
+            .ok_or_else(|| bad("the slots of all layers are too big".into()))?;
+        Ok((layer_bytes, pool_bytes))
     }
 
     fn new_buffer(ctx: &WgpuContext, layer: usize, bytes: usize) -> Buffer {
@@ -688,11 +703,21 @@ impl<S: PageSource> PageStore<S> {
     /// Expands the pool to `slots` slots per bank (capped at `pages_per_bank`)
     /// while preserving all resident pages in their existing GPU slots.
     ///
+    /// `probe` is the machine as it is now
+    /// ([`admission::probe`](crate::admission::probe)); for a card with its
+    /// own memory it has to carry what the card may hold.
+    ///
     /// # Errors
     ///
-    /// An error for zero slots or when the expanded bank buffer exceeds the
-    /// GPU's buffer size limit.
-    pub fn grow_to(&mut self, slots: usize) -> Result<(), LoaderError> {
+    /// An error for zero slots, when the expanded bank buffer exceeds the
+    /// GPU's buffer size limit, or when the memory admission check refuses
+    /// the new buffers. The pool is then as it was.
+    pub fn grow_to(
+        &mut self,
+        slots: usize,
+        probe: &MemoryProbe,
+        policy: &Policy,
+    ) -> Result<(), LoaderError> {
         let target = slots.min(self.pages_per_bank);
         let before = self.table.slots();
         if target == 0 {
@@ -701,7 +726,22 @@ impl<S: PageSource> PageStore<S> {
         if target <= before {
             return Ok(());
         }
-        Self::checked_bank_bytes(&self.ctx, target, self.entry_bytes)?;
+        let (_, wanted) =
+            Self::checked_bytes(&self.ctx, self.buffers.len(), target, self.entry_bytes)?;
+        admission::admit_growth(probe, policy, self.resident_bytes(), wanted, target).map_err(
+            |e| {
+                // The text of `TooLittleMemory` is about the start of a run.
+                let why = match e {
+                    AdmissionError::TooLittleMemory {
+                        needed, available, ..
+                    } => format!(
+                        "{target} slots per bank need {needed} bytes and {available} may be taken"
+                    ),
+                    e => e.to_string(),
+                };
+                bad(format!("the pool stays at {before} slots per bank: {why}"))
+            },
+        )?;
         self.table.grow(target).map_err(|e| bad(e.to_string()))?;
         self.reallocate_buffers(
             target,
@@ -712,18 +752,24 @@ impl<S: PageSource> PageStore<S> {
     }
 
     /// Resizes the pool in either direction (`shrink_to` when smaller,
-    /// `grow_to` when larger).
+    /// `grow_to` when larger). Only a growth looks at `probe`.
     ///
     /// # Errors
     ///
     /// Propagates errors from [`shrink_to`](Self::shrink_to) or
     /// [`grow_to`](Self::grow_to).
-    pub fn resize_to(&mut self, slots: usize, keep_free: usize) -> Result<(), LoaderError> {
+    pub fn resize_to(
+        &mut self,
+        slots: usize,
+        keep_free: usize,
+        probe: &MemoryProbe,
+        policy: &Policy,
+    ) -> Result<(), LoaderError> {
         let current = self.table.slots();
         if slots < current {
             self.shrink_to(slots, keep_free)
         } else if slots > current {
-            self.grow_to(slots)
+            self.grow_to(slots, probe, policy)
         } else {
             Ok(())
         }
@@ -751,6 +797,7 @@ impl<S: PageSource> PageStore<S> {
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
     use super::*;
+    use crate::admission::Pressure;
 
     fn slots(p: &[Placement]) -> Vec<usize> {
         p.iter().map(|p| p.slot).collect()
@@ -1027,6 +1074,131 @@ mod tests {
         bytes
     }
 
+    /// A machine whose card may hold `card` bytes.
+    fn machine(card: u64, pressure: Pressure) -> MemoryProbe {
+        MemoryProbe {
+            total_ram: 1 << 33,
+            available_ram: 1 << 32,
+            swap_used: 0,
+            pressure,
+            unified: false,
+            gpu_budget: Some(card),
+        }
+    }
+
+    #[test]
+    #[ignore = "needs a GPU"]
+    fn a_refused_growth_leaves_the_pool_as_it_was() {
+        let ctx = Arc::new(pollster::block_on(WgpuContext::new()));
+        let source = Arc::new(SyntheticSource::new(2, 8, 256));
+        let mut store = PageStore::new(ctx.clone(), source.clone(), 3, 1).unwrap();
+        assert_eq!(store.fetch(0, &[1, 2]).unwrap(), [1, 2]);
+        let stats = store.stats();
+        let pinned = source.hot_order(0).unwrap()[0];
+        let as_it_was = |store: &PageStore<SyntheticSource>| {
+            assert_eq!(store.slots_per_layer(), 3);
+            assert_eq!(store.table().pinned(0), [(pinned, 0)]);
+            assert_eq!(store.table().slot_of(0, 1), Some(1));
+            assert_eq!(store.table().slot_of(0, 2), Some(2));
+            assert_eq!(store.table().occupied(0), 3);
+            assert_eq!(store.stats(), stats);
+            for bank in 0..2 {
+                assert_eq!(store.buffer(bank).unwrap().size(), 3 * 256);
+            }
+            for (slot, page) in [(0, pinned as usize), (1, 1), (2, 2)] {
+                assert_eq!(
+                    read_gpu_slot(&ctx, store.buffer(0).unwrap(), slot, 256),
+                    source.expected_bytes(0, page)
+                );
+            }
+        };
+        let policy = Policy::default();
+
+        // The pool holds 1,536 bytes and 6 slots would need 3,072 beside it,
+        // more than a card of 4,096 bytes has left.
+        let small = machine(4096, Pressure::Normal);
+        let e = store.grow_to(6, &small, &policy).unwrap_err().to_string();
+        assert_eq!(
+            e,
+            "the pool stays at 3 slots per bank: 6 slots per bank need 3072 bytes and 2560 may be taken"
+        );
+        as_it_was(&store);
+        assert!(store.resize_to(6, 1, &small, &policy).is_err());
+        as_it_was(&store);
+
+        let critical = machine(1 << 30, Pressure::Critical);
+        let e = store
+            .grow_to(4, &critical, &policy)
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains("critical memory pressure"), "{e}");
+        as_it_was(&store);
+
+        // Zero slots.
+        assert!(store.grow_to(0, &small, &policy).is_err());
+        assert!(store.resize_to(0, 1, &small, &policy).is_err());
+        as_it_was(&store);
+        assert!(PageStore::new(ctx.clone(), source.clone(), 0, 0).is_err());
+
+        // The same card admits 5 slots, 2,560 bytes.
+        store.grow_to(5, &small, &policy).unwrap();
+        assert_eq!(store.slots_per_layer(), 5);
+        assert_eq!(store.buffer(1).unwrap().size(), 5 * 256);
+    }
+
+    /// A source with more pages than any GPU holds.
+    #[derive(Debug)]
+    struct Endless {
+        banks: usize,
+    }
+
+    impl PageSource for Endless {
+        fn page_geometry(&self) -> PageGeometry {
+            PageGeometry {
+                banks: self.banks,
+                pages_per_bank: usize::MAX,
+                page_bytes: 256,
+            }
+        }
+
+        fn hot_order(&self, _bank: usize) -> Option<&[u32]> {
+            Some(&[])
+        }
+
+        fn read_page(&self, _: usize, _: usize, _: &mut [u8]) -> Result<(), LoaderError> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    #[ignore = "needs a GPU"]
+    fn sizes_that_do_not_fit_are_errors() {
+        let ctx = Arc::new(pollster::block_on(WgpuContext::new()));
+        let one = Arc::new(Endless { banks: 1 });
+        // Slots times page bytes overflows, and 2^40 slots do not fit a buffer.
+        for (slots, why) in [(usize::MAX, "too big"), (1 << 40, "this GPU allows")] {
+            let e = PageStore::new(ctx.clone(), one.clone(), slots, 0).unwrap_err();
+            assert!(e.to_string().contains(why), "{e}");
+        }
+        let empty = Arc::new(SyntheticSource::new(1, 8, 0));
+        assert!(PageStore::new(ctx.clone(), empty, 1, 0).is_err());
+        let many = Arc::new(Endless { banks: usize::MAX });
+        let e = PageStore::new(ctx.clone(), many, 1, 0).unwrap_err();
+        assert!(e.to_string().contains("all layers are too big"), "{e}");
+
+        let mut store = PageStore::new(ctx, one, 1, 0).unwrap();
+        let policy = Policy::default();
+        let room = machine(u64::MAX, Pressure::Normal);
+        for (slots, why) in [(usize::MAX, "too big"), (1 << 40, "this GPU allows")] {
+            let e = store.grow_to(slots, &room, &policy).unwrap_err();
+            assert!(e.to_string().contains(why), "{e}");
+            let e = store.resize_to(slots, 0, &room, &policy).unwrap_err();
+            assert!(e.to_string().contains(why), "{e}");
+            assert_eq!(store.slots_per_layer(), 1);
+            assert_eq!(store.resident_bytes(), 256);
+        }
+    }
+
     #[test]
     #[ignore = "needs a GPU"]
     fn page_store_streams_grows_and_shrinks_any_page_source_on_gpu() {
@@ -1056,7 +1228,9 @@ mod tests {
         );
 
         // Grow to 5 slots: existing pages stay intact in slots 0..3 and new pages take 3..5.
-        store.resize_to(5, 1).unwrap();
+        let room = machine(1 << 30, Pressure::Normal);
+        let policy = Policy::default();
+        store.resize_to(5, 1, &room, &policy).unwrap();
         assert_eq!(store.slots_per_layer(), 5);
         assert_eq!(store.resident_bytes(), 2 * 5 * 256);
         assert_eq!(
@@ -1075,7 +1249,7 @@ mod tests {
         );
 
         // Shrink back to 2 slots: slots 0 and 1 retain exact GPU contents.
-        store.resize_to(2, 1).unwrap();
+        store.resize_to(2, 1, &room, &policy).unwrap();
         assert_eq!(store.slots_per_layer(), 2);
         assert_eq!(
             read_gpu_slot(&ctx, store.buffer(0).unwrap(), 0, 256),

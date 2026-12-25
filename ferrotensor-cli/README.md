@@ -1051,7 +1051,8 @@ to the GPU from a fixed pool of slots per layer, with the first experts of
 each layer's order pinned, and `ferrotensor_loader::admission` sizes that
 pool from the free memory, the memory pressure and the swap, refuses a
 machine that cannot hold the smallest pool, and tells the run when to shrink
-it.
+it. The run of a Qwen4 model does not use `ExpertStore` yet: it keeps its own
+slot table.
 
 ### Run a model from the file
 

@@ -268,6 +268,37 @@ fn budget(probe: &MemoryProbe, policy: &Policy) -> Result<u64, AdmissionError> {
     Ok(budget)
 }
 
+/// Whether a page pool that holds `held` bytes may be made anew with `wanted`
+/// bytes on the machine in `probe`; `slots` is the size per bank asked for.
+///
+/// # Errors
+///
+/// [`AdmissionError::CriticalPressure`] when the machine reports critical
+/// pressure, and [`AdmissionError::TooLittleMemory`] when the new pool does
+/// not fit beside the old one.
+pub(crate) fn admit_growth(
+    probe: &MemoryProbe,
+    policy: &Policy,
+    held: u64,
+    wanted: u64,
+    slots: usize,
+) -> Result<(), AdmissionError> {
+    let budget = budget(probe, policy)?;
+    // The GPU holds the old pool beside the new one until the copies have run.
+    // The free memory of the machine leaves the old pool out already.
+    let available = probe
+        .gpu_budget
+        .map_or(budget, |gpu| budget.min(gpu.saturating_sub(held)));
+    if wanted > available {
+        return Err(AdmissionError::TooLittleMemory {
+            needed: wanted,
+            available,
+            min_slots: slots,
+        });
+    }
+    Ok(())
+}
+
 /// Sizes the pool of the expert store for the machine in `probe`.
 ///
 /// The slots per layer are what is left of the budget after the dense core
@@ -799,6 +830,49 @@ mod tests {
             unified: true,
             gpu_budget: Some(8 * GIB / 10 * 6),
         }
+    }
+
+    #[test]
+    fn a_pool_grows_only_where_the_new_one_fits_beside_the_old() {
+        let policy = Policy::default();
+        let refused = |needed, available| {
+            Err(AdmissionError::TooLittleMemory {
+                needed,
+                available,
+                min_slots: 16,
+            })
+        };
+        // Shared memory: of 2 GiB free, 1 GiB is the margin of an 8 GB machine.
+        let shared = air(2 * GIB, Pressure::Normal, 0);
+        assert_eq!(admit_growth(&shared, &policy, GIB, GIB, 16), Ok(()));
+        assert_eq!(
+            admit_growth(&shared, &policy, GIB, GIB + 1, 16),
+            refused(GIB + 1, GIB)
+        );
+        // A card of 8 GiB holds the old pool and the new one at once.
+        let card = MemoryProbe {
+            unified: false,
+            gpu_budget: Some(8 * GIB),
+            ..shared
+        };
+        assert_eq!(admit_growth(&card, &policy, 3 * GIB, 5 * GIB, 16), Ok(()));
+        assert_eq!(
+            admit_growth(&card, &policy, 3 * GIB + 1, 5 * GIB, 16),
+            refused(5 * GIB, 5 * GIB - 1)
+        );
+        // With a small old pool the margin of the card still holds.
+        assert_eq!(
+            admit_growth(&card, &policy, 0, 7 * GIB + 1, 16),
+            refused(7 * GIB + 1, 7 * GIB)
+        );
+        let critical = MemoryProbe {
+            pressure: Pressure::Critical,
+            ..card
+        };
+        assert_eq!(
+            admit_growth(&critical, &policy, 0, 1, 16),
+            Err(AdmissionError::CriticalPressure)
+        );
     }
 
     /// The numbers of Qwen4-35B-A3B at g64: 40 layers of 256 experts of
