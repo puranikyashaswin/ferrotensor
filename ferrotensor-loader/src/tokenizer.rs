@@ -408,9 +408,14 @@ impl Tokenizer {
                         .is_ok_and(|ids| ids.as_slice() == [id])
                 })
         };
-        if has("<|start_header_id|>") && has("<|end_header_id|>") && has("<|eot_id|>") {
+        // `encode_templated` starts a prompt with the BOS token, so each needs one.
+        if has("<|begin_of_text|>")
+            && has("<|start_header_id|>")
+            && has("<|end_header_id|>")
+            && has("<|eot_id|>")
+        {
             Some(ChatTemplate::Llama3)
-        } else if has("<|user|>") && has("<|assistant|>") && has("</s>") {
+        } else if has("<|user|>") && has("<|assistant|>") && has("<s>") && has("</s>") {
             // Phi-3 has these markers too but ends its turns with `<|end|>`.
             (!listed("<|end|>")).then_some(ChatTemplate::Zephyr)
         } else if has("[INST]") && has("[/INST]") && has("<s>") && has("</s>") {
@@ -2160,6 +2165,14 @@ mod tests {
             Some(ChatTemplate::Mistral)
         );
         assert_eq!(detect(&[], false)?, None);
+        Ok(())
+    }
+
+    // Token id 1 stands in for a missing BOS token, and it can be a text token.
+    #[test]
+    fn llama3_markers_without_a_bos_token_select_no_template() -> Result<(), String> {
+        let tokenizer = templated(&LLAMA3_SPECIALS[1..], true, None)?;
+        assert_eq!(tokenizer.chat_template(), None);
         Ok(())
     }
 
