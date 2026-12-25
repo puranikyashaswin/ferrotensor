@@ -4850,22 +4850,24 @@ fn transposed_a_matmul_matches_f64_at_lora_gradient_shapes() {
     }
 }
 
-/// The GPU embedding lookup and its gradient against the host: rows copied
-/// exactly, zeros for ids outside the table, and each table row's gradient
-/// summed in position order, so both match bit for bit. 300 x 70 spans many
-/// workgroups, and 70 does not divide 64.
+/// `pack_columns` against the same matrices laid side by side on the host, bit
+/// for bit: the backward pass of fused projections reads the packed matrix in
+/// place of the sources, so one wrong element is a wrong gradient.
 #[test]
 #[ignore = "needs a GPU; run with --ignored --test-threads=1"]
 fn pack_columns_puts_the_sources_side_by_side_bit_for_bit() {
     let (_lock, g) = gpu();
-    // One to four sources, widths that are not multiples of 4, one row, and
-    // the widths of SmolLM2-1.7B's q, k and v with LoRA rank 8 on each.
-    let cases: [(usize, &[usize]); 5] = [
+    // One to four sources, widths that are not multiples of 4, one row, one
+    // column, and the widths of SmolLM2-1.7B's q, k and v with LoRA rank 8
+    // on each.
+    let cases: [(usize, &[usize]); 7] = [
         (1, &[3, 5]),
         (7, &[4, 1, 9]),
         (5, &[6]),
         (33, &[64, 64, 64, 24]),
         (3, &[2048, 2048, 2048, 24]),
+        (9, &[1]),
+        (65, &[1, 7, 1]),
     ];
     for (case, &(rows, widths)) in cases.iter().enumerate() {
         let data: Vec<Vec<f32>> = (0..widths.len())
@@ -4913,6 +4915,11 @@ fn pack_columns_puts_the_sources_side_by_side_bit_for_bit() {
         g.engine.pack_columns(&g.ctx, &[&a, &b], &out7).is_err(),
         "rows differ"
     );
+    let half = UnifiedTensor::from_f32_as_f16(&g.ctx, &[0.5; 8], &[2, 4]);
+    assert!(
+        g.engine.pack_columns(&g.ctx, &[&a, &half], &out).is_err(),
+        "an f16 source"
+    );
     g.engine.pack_columns(&g.ctx, &[&a, &a], &out).unwrap();
     let ra = read(&a);
     let mut want = Vec::with_capacity(16);
@@ -4923,6 +4930,10 @@ fn pack_columns_puts_the_sources_side_by_side_bit_for_bit() {
     assert_eq!(bits(&read(&out)), bits(&want), "one source twice");
 }
 
+/// The GPU embedding lookup and its gradient against the host: rows copied
+/// exactly, zeros for ids outside the table, and each table row's gradient
+/// summed in position order, so both match bit for bit. 300 x 70 spans many
+/// workgroups, and 70 does not divide 64.
 #[test]
 #[ignore = "needs a GPU; run with --ignored --test-threads=1"]
 fn embedding_gather_and_scatter_match_the_host_bit_for_bit() {
