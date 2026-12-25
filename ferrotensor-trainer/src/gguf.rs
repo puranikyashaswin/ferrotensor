@@ -758,6 +758,12 @@ fn prepare_export<'a>(
         )
         .into());
     }
+    // A Qwen3 config can name a sliding layer and set no window. `family_spec`
+    // leaves it to the model build, so ask for every layer here.
+    for layer in 0..config.num_hidden_layers {
+        spec.layer(layer)
+            .map_err(|e| format!("{}: {e}", config_path.display()))?;
+    }
     // The file carries no rotary scaling, so a scaled RoPE would load and
     // give wrong logits.
     if rope_scaling(&config)
@@ -2466,6 +2472,27 @@ mod tests {
         let tail = opened.blob("config.json").unwrap().unwrap();
         let config = ModelLoader::config_from_bytes(&pack_out, tail).unwrap();
         opened.check_config(&config).unwrap();
+        std::fs::remove_dir_all(dir).unwrap();
+
+        // A sliding layer would be written as full attention.
+        let mut sliding = qwen3_config();
+        sliding["layer_types"] = serde_json::json!(["sliding_attention"]);
+        let dir = write_model(
+            "qwen3-sliding",
+            &sliding,
+            qwen3_tensors(),
+            write_qwen2_tokenizer,
+        );
+        let out = dir.join("tiny.gguf");
+        let err = export_gguf(&dir, "tiny", None, &out, GgufPrecision::F16).unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            format!(
+                "{}: layer 0 is \"sliding_attention\"; only full attention is supported",
+                dir.join("config.json").display()
+            )
+        );
+        assert!(!out.exists());
         std::fs::remove_dir_all(dir).unwrap();
 
         // Qwen3 refuses QKV biases.
