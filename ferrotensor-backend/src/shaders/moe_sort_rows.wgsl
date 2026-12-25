@@ -80,6 +80,10 @@ fn moe_sort_rows(@builtin(local_invocation_index) lid: u32) {
     let each = mq_params[0].y;
     let slots = mq_params[0].z;
     let entries = rows * each;
+    // The kernel sets the counts to 0 itself, because the zeroing that wgpu adds can
+    // be left out (FERROTENSOR_SHADER_CHECKS=nozeroinit).
+    for (var s = lid; s < 512u; s += 256u) { atomicStore(&mq_count[s], 0u); }
+    workgroupBarrier();
     for (var i = lid; i < entries; i += 256u) { atomicAdd(&mq_count[mq_picks[2u * i]], 1u); }
     workgroupBarrier();
     if (lid == 0u) {
