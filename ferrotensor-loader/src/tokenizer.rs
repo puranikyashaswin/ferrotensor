@@ -392,17 +392,27 @@ impl Tokenizer {
 
     /// Detects the chat template this tokenizer's special tokens support:
     /// ChatML, Llama 3, Zephyr or Mistral, in that order. A vocabulary with
-    /// `<|end|>` beside the Zephyr markers (Phi-3) is not supported.
+    /// `<|end|>` beside the Zephyr markers (Phi-3) is not supported. The
+    /// markers of the last three must also encode to their own ids: a marker
+    /// that is only listed in the vocabulary would reach the model as text.
     #[must_use]
     pub fn chat_template(&self) -> Option<ChatTemplate> {
-        let has = |tok: &str| self.vocab.contains_key(tok);
-        if has("<|im_start|>") && has("<|im_end|>") {
-            Some(ChatTemplate::ChatMl)
-        } else if has("<|start_header_id|>") && has("<|end_header_id|>") && has("<|eot_id|>") {
+        let listed = |tok: &str| self.vocab.contains_key(tok);
+        if listed("<|im_start|>") && listed("<|im_end|>") {
+            return Some(ChatTemplate::ChatMl);
+        }
+        let has = |tok: &str| {
+            self.hf_tokenizer.is_some()
+                && self.vocab.get(tok).is_some_and(|&id| {
+                    self.encode_continuation(tok)
+                        .is_ok_and(|ids| ids.as_slice() == [id])
+                })
+        };
+        if has("<|start_header_id|>") && has("<|end_header_id|>") && has("<|eot_id|>") {
             Some(ChatTemplate::Llama3)
         } else if has("<|user|>") && has("<|assistant|>") && has("</s>") {
             // Phi-3 has these markers too but ends its turns with `<|end|>`.
-            (!has("<|end|>")).then_some(ChatTemplate::Zephyr)
+            (!listed("<|end|>")).then_some(ChatTemplate::Zephyr)
         } else if has("[INST]") && has("[/INST]") && has("<s>") && has("</s>") {
             Some(ChatTemplate::Mistral)
         } else {
@@ -2132,39 +2142,49 @@ mod tests {
     }
 
     #[test]
-    fn chat_template_detects_tokenizer_special_tokens() {
-        let make = |tokens: &[&str]| {
-            let mut vocab = HashMap::new();
-            let mut id_to_token = HashMap::new();
-            for (i, &t) in tokens.iter().enumerate() {
-                vocab.insert(t.to_string(), i as u32);
-                id_to_token.insert(i as u32, t.to_string());
-            }
-            Tokenizer {
-                vocab,
-                id_to_token,
-                bos_token_id: 0,
-                eos_token_id: 1,
-                pad_token_id: 0,
-                hf_tokenizer: None,
-            }
+    fn chat_template_detects_tokenizer_special_tokens() -> Result<(), String> {
+        let detect = |specials: &[&str], llama3| -> Result<_, String> {
+            Ok(templated(specials, llama3, None)?.chat_template())
         };
         assert_eq!(
-            make(&["<|im_start|>", "<|im_end|>"]).chat_template(),
+            detect(&["<|im_start|>", "<|im_end|>"], false)?,
             Some(ChatTemplate::ChatMl)
         );
+        assert_eq!(detect(&LLAMA3_SPECIALS, true)?, Some(ChatTemplate::Llama3));
         assert_eq!(
-            make(&["<|start_header_id|>", "<|end_header_id|>", "<|eot_id|>"]).chat_template(),
-            Some(ChatTemplate::Llama3)
-        );
-        assert_eq!(
-            make(&["<|user|>", "<|assistant|>", "</s>"]).chat_template(),
+            detect(&["<|user|>", "<|assistant|>"], false)?,
             Some(ChatTemplate::Zephyr)
         );
         assert_eq!(
-            make(&["<s>", "</s>", "[INST]", "[/INST]"]).chat_template(),
+            detect(&["[INST]", "[/INST]"], false)?,
             Some(ChatTemplate::Mistral)
         );
-        assert_eq!(make(&["<s>", "</s>"]).chat_template(), None);
+        assert_eq!(detect(&[], false)?, None);
+        Ok(())
+    }
+
+    // Such a marker is written as its bytes, so the template would reach the
+    // model as text and a reply would never end.
+    #[test]
+    fn markers_that_are_only_listed_in_the_vocabulary_select_no_template() -> Result<(), String> {
+        for markers in [
+            &LLAMA3_SPECIALS[..],
+            &["<|user|>", "<|assistant|>"],
+            &["[INST]", "[/INST]"],
+        ] {
+            let mut json = byte_level_tokenizer_json();
+            for (id, marker) in (259u32..).zip(markers) {
+                json["model"]["vocab"][*marker] = id.into();
+            }
+            let tokenizer =
+                Tokenizer::from_json_text(Path::new("tokenizer.json"), &json.to_string(), None)?;
+            assert_eq!(tokenizer.chat_template(), None, "{markers:?}");
+        }
+        // The plain reader splits at white space and cannot write a marker
+        // beside other text.
+        let plain = r#"{"model":{"vocab":{"<s>":1,"</s>":2,"[INST]":3,"[/INST]":4,"u":5}}}"#;
+        let tokenizer = Tokenizer::from_json_text(Path::new("tokenizer.json"), plain, None)?;
+        assert_eq!(tokenizer.chat_template(), None);
+        Ok(())
     }
 }
