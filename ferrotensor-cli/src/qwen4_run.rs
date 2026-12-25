@@ -1019,9 +1019,9 @@ impl Taps {
 pub(crate) struct Qwen4RunArgs {
     /// `generate` and `chat` with a Qwen4 mixture-of-experts model from a
     /// 4-bit pack only: write replies several times faster and less exactly.
-    /// A layer does not wait for an expert that is not in memory: it is read
-    /// while the next layer runs and added late, or left out when the router
-    /// gave it little weight. A pass of the model takes up to 4 tokens, with
+    /// A layer runs without the experts that are not in memory: up to 8 of
+    /// them are read while the next layer runs and added late, and those that
+    /// the router gave little weight are left out. A pass of the model takes up to 4 tokens, with
     /// guesses from the conversation and from the draft head of the model.
     /// The prompt runs with all its experts. Sets --hyper-q4 and
     /// --no-q8-sidecar and, where you give no value of your own,
@@ -1034,7 +1034,8 @@ pub(crate) struct Qwen4RunArgs {
     )]
     pub(crate) fast: bool,
     /// With --fast: a missing expert is read when it has at least this share
-    /// of the routing weight of its layer. Lower is closer to the exact model
+    /// of the routing weight of its layer, in a pass of one token. A pass of
+    /// several tokens adds up the squares of its shares. Lower is closer to the exact model
     /// and slower; 0 reads up to 8 for a layer.
     #[arg(
         long,

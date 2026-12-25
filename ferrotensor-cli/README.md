@@ -990,8 +990,8 @@ ferrotensor pack --model ./Qwen4-35B-A3B --out qwen4-q4.ft.gguf --hot-map hotmap
 
 A step-by-step guide for Linux, Windows and macOS, with settings for small
 GPUs and the tested machines, is in [docs/qwen4.md](../docs/qwen4.md).
-`generate` and `chat` take `--fast` for such a pack: a layer does not wait for
-an expert that is not in memory, and a pass of the model takes up to 4 tokens.
+`generate` and `chat` take `--fast` for such a pack: a layer reads only a
+few of the experts that are not in memory, and a pass of the model takes up to 4 tokens.
 The replies are not those of the exact model; the
 [guide](../docs/qwen4.md#fast-mode) has the measured speed and difference.
 
