@@ -188,6 +188,11 @@ fn try_parse_buffer_bytes(obj: &Bound<'_, PyAny>) -> PyResult<Option<(Vec<f32>, 
 
     // 1. NumPy-like arrays: `.dtype.str`, `.shape`, `.tobytes("C")`.
     if obj.hasattr("dtype")? && obj.hasattr("shape")? {
+        // A masked array takes the first argument of `tobytes` for a fill
+        // value and raises on a string, so it goes through `.tolist()`.
+        if obj.hasattr("mask")? {
+            return Ok(None);
+        }
         let Ok(shape) = obj.getattr("shape")?.extract::<Vec<usize>>() else {
             return Ok(None);
         };
@@ -200,9 +205,7 @@ fn try_parse_buffer_bytes(obj: &Bound<'_, PyAny>) -> PyResult<Option<(Vec<f32>, 
         let Some(fmt) = parse_numpy_dtype(&dtype_str) else {
             return Ok(None);
         };
-        let Ok(bytes_obj) = obj.call_method1("tobytes", ("C",)) else {
-            return Ok(None);
-        };
+        let bytes_obj = obj.call_method1("tobytes", ("C",))?;
         let Ok(py_bytes) = bytes_obj.cast::<PyBytes>() else {
             return Ok(None);
         };
@@ -223,9 +226,7 @@ fn try_parse_buffer_bytes(obj: &Bound<'_, PyAny>) -> PyResult<Option<(Vec<f32>, 
         let Some(fmt) = parse_struct_format(&fmt_str) else {
             return Ok(None);
         };
-        let Ok(bytes_obj) = obj.call_method1("tobytes", ("C",)) else {
-            return Ok(None);
-        };
+        let bytes_obj = obj.call_method1("tobytes", ("C",))?;
         let Ok(py_bytes) = bytes_obj.cast::<PyBytes>() else {
             return Ok(None);
         };
@@ -246,9 +247,7 @@ fn try_parse_buffer_bytes(obj: &Bound<'_, PyAny>) -> PyResult<Option<(Vec<f32>, 
         let Ok(len) = obj.len() else {
             return Ok(None);
         };
-        let Ok(bytes_obj) = obj.call_method0("tobytes") else {
-            return Ok(None);
-        };
+        let bytes_obj = obj.call_method0("tobytes")?;
         let Ok(py_bytes) = bytes_obj.cast::<PyBytes>() else {
             return Ok(None);
         };

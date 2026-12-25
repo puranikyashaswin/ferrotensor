@@ -1,5 +1,6 @@
 import array
 import math
+import types
 
 import pytest
 
@@ -52,6 +53,51 @@ def test_from_buffer_like_objects():
     assert ft.tensor(np.array([-5, 10], dtype=np.int64)).tolist() == [-5.0, 10.0]
     assert ft.tensor(np.array(3.25, dtype=np.float32)).shape == ()
     assert ft.tensor(np.array(3.25, dtype=np.float32)).item() == 3.25
+
+
+@pytest.mark.parametrize(
+    "attrs",
+    [
+        {"dtype": types.SimpleNamespace(str="<f4"), "shape": (2,)},
+        {"format": "f", "shape": (2,)},
+        {"typecode": "f", "__len__": lambda self: 2},
+    ],
+    ids=["numpy-like", "memoryview-like", "array-like"],
+)
+def test_from_buffer_passes_on_the_exception_of_tobytes(attrs):
+    class Broken(Exception):
+        pass
+
+    def tobytes(self, *args):
+        raise Broken("no bytes")
+
+    methods = {"tobytes": tobytes, "tolist": lambda self: [1.0, 2.0]}
+    like = type("Like", (), {**attrs, **methods})()
+    with pytest.raises(Broken, match="no bytes"):
+        ft.tensor(like)
+
+
+def test_from_buffer_reads_an_array_with_a_mask_through_tolist():
+    class Masked:
+        dtype = types.SimpleNamespace(str="<f4")
+        shape = (2,)
+        mask = False
+
+        def tobytes(self, fill_value=None, order="C"):
+            raise TypeError("Cannot set fill value of string with array of dtype float32")
+
+        def tolist(self):
+            return [1.0, 2.0]
+
+    assert ft.tensor(Masked()).tolist() == [1.0, 2.0]
+
+
+def test_from_numpy_masked_and_empty_arrays():
+    np = pytest.importorskip("numpy")
+    a = np.ma.array([1.0, 2.0], mask=[False, False], shrink=False)
+    assert ft.tensor(a).tolist() == [1.0, 2.0]
+    empty = ft.tensor(np.zeros((0, 3)))
+    assert empty.shape == (0, 3) and empty.tolist() == []
 
 
 def test_creation_functions():
