@@ -3,73 +3,13 @@
 //! Provides Dataset trait and DataLoader for efficient training data loading.
 //! Supports SFT (response-masked) and pretraining (next-token) sample formats.
 
+use ferrotensor_backend::par::try_map;
 use ferrotensor_loader::Tokenizer;
 use serde::Deserialize;
 use std::fs;
 use std::io::{BufRead, BufReader, Read};
 use std::path::Path;
 use std::sync::{Arc, OnceLock};
-
-/// Minimum items before [`par_try_map`] spawns worker threads.
-const PAR_TOKENIZE_MIN_ITEMS: usize = 128;
-
-/// Maximum worker threads for parallel dataset tokenization.
-const PAR_TOKENIZE_MAX_THREADS: usize = 16;
-
-/// Maps `work` over `items` across CPU cores while preserving both input order
-/// and the first error by input index.
-fn par_try_map<T, R, E, F>(items: &[T], work: F) -> Result<Vec<R>, E>
-where
-    T: Sync,
-    R: Send,
-    E: Send,
-    F: Fn(usize, &T) -> Result<R, E> + Sync,
-{
-    let n = items.len();
-    let threads = if n < PAR_TOKENIZE_MIN_ITEMS {
-        1
-    } else {
-        std::thread::available_parallelism()
-            .map_or(1, usize::from)
-            .min(PAR_TOKENIZE_MAX_THREADS)
-            .min(n / 32)
-            .max(1)
-    };
-    if threads <= 1 {
-        return items
-            .iter()
-            .enumerate()
-            .map(|(i, item)| work(i, item))
-            .collect();
-    }
-    let chunk_size = n.div_ceil(threads);
-    let parts: Vec<Result<Vec<R>, E>> = std::thread::scope(|scope| {
-        let mut handles = Vec::with_capacity(threads);
-        for (chunk_idx, chunk) in items.chunks(chunk_size).enumerate() {
-            let base = chunk_idx * chunk_size;
-            let work = &work;
-            handles.push(scope.spawn(move || {
-                let mut out = Vec::with_capacity(chunk.len());
-                for (offset, item) in chunk.iter().enumerate() {
-                    out.push(work(base + offset, item)?);
-                }
-                Ok(out)
-            }));
-        }
-        handles
-            .into_iter()
-            .map(|h| match h.join() {
-                Ok(res) => res,
-                Err(panic) => std::panic::resume_unwind(panic),
-            })
-            .collect()
-    });
-    let mut out = Vec::with_capacity(n);
-    for part in parts {
-        out.extend(part?);
-    }
-    Ok(out)
-}
 
 /// Trait for datasets that provide training samples
 pub trait Dataset: Send + Sync {
@@ -327,7 +267,7 @@ impl TextDataset {
             .enumerate()
             .filter(|(_, line)| !line.trim().is_empty())
             .collect();
-        let parsed = par_try_map(&lines, |_, &(line_no, line)| {
+        let parsed = try_map(lines, |(line_no, line)| {
             let sample = serde_json::from_str::<JsonlSample>(line).map_err(|e| {
                 std::io::Error::new(
                     std::io::ErrorKind::InvalidData,
@@ -369,8 +309,8 @@ impl TextDataset {
             .lines()
             .filter(|line| !line.trim().is_empty())
             .collect();
-        let sequences = par_try_map(&lines, |_, &line| tokenizer.encode(line))
-            .map_err(std::io::Error::other)?;
+        let sequences =
+            try_map(lines, |line| tokenizer.encode(line)).map_err(std::io::Error::other)?;
         Ok(Self::from_sequences(sequences))
     }
 
@@ -1158,7 +1098,7 @@ pub fn build_preference_pairs(
     use_chat_template: bool,
     max_len: usize,
 ) -> Result<Vec<PreferencePair>, String> {
-    let built = par_try_map(records, |i, r| {
+    let built = try_map(records.iter().enumerate().collect(), |(i, r)| {
         build_preference_pair(
             tokenizer,
             &r.prompt,
@@ -2651,22 +2591,37 @@ mod tests {
     }
 
     #[test]
-    fn par_try_map_preserves_order_and_first_error() {
-        let items: Vec<usize> = (0..512).collect();
-        let got = par_try_map(&items, |i, &v| -> Result<usize, usize> {
-            assert_eq!(i, v);
-            Ok(v * 3 + 1)
-        })
-        .unwrap();
-        let want: Vec<usize> = items.iter().map(|&v| v * 3 + 1).collect();
-        assert_eq!(got, want);
+    fn a_large_jsonl_file_keeps_its_order_and_names_the_first_bad_line() {
+        let tok = chatml_byte_tokenizer();
+        let mut lines: Vec<String> = (0..300)
+            .map(|i| format!(r#"{{"prompt": "p{i}", "response": "r{i}"}}"#))
+            .collect();
+        // A blank line gives no sample but still counts as a line.
+        lines.insert(1, String::new());
 
-        // Two errors in separate chunks must deterministically report the lower index.
-        let err = par_try_map(&items, |i, _| match i {
-            17 | 400 => Err(i),
-            _ => Ok(i),
-        })
-        .unwrap_err();
-        assert_eq!(err, 17);
+        let path = temp_file("large", &lines.join("\n"));
+        let data = TextDataset::from_jsonl_sft(&path, &tok, true, usize::MAX).expect("load");
+        assert_eq!(data.len(), 300);
+        for i in 0..300 {
+            let want = build_sft_example(
+                &tok,
+                &format!("p{i}"),
+                &format!("r{i}"),
+                None,
+                true,
+                usize::MAX,
+            )
+            .expect("encode")
+            .expect("kept");
+            assert_eq!(data.get(i), (want.input_ids, want.target_ids), "row {i}");
+        }
+
+        lines[149] = "not json".to_string();
+        lines[249] = "not json".to_string();
+        let path = temp_file("large-bad", &lines.join("\n"));
+        let e = TextDataset::from_jsonl_sft(&path, &tok, true, usize::MAX)
+            .err()
+            .expect("two bad lines");
+        assert!(e.to_string().starts_with("line 150: "), "{e}");
     }
 }
