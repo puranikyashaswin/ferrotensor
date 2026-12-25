@@ -8,7 +8,8 @@
 //! head) to llama.cpp's (adjacent pairs). llama.cpp rotates `qwen2` and
 //! `qwen3` in the Hugging Face layout, so those rows stay as they are;
 //! `qwen2` writes query, key and value biases next to the weights, and
-//! `qwen3` writes per-head query and key norms. Like [`merge`](crate::merge)
+//! `qwen3` writes per-head query and key norms. No `qwen3` file of this export
+//! has been run in llama.cpp yet. Like [`merge`](crate::merge)
 //! the export streams: one row of one tensor is in memory at a time, plus the
 //! adapter and the tokenizer.
 //!

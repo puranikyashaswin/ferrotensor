@@ -273,10 +273,11 @@ refusing a tokenizer without ChatML tokens or a message longer than the
 model's context; and `merge`
 refusing its input (a non-empty `--out`, a quantized base, an adapter that
 does not match the base); `export-gguf` refusing its input (an `--out` that
-exists, a `model_type` other than `llama` or `qwen2`, a config `family_spec`
+exists, a `model_type` other than `llama`, `qwen2` or `qwen3`, a config `family_spec`
 refuses such as scaled RoPE (Llama 3.1 and later: the
 model builder accepts it, the GGUF file cannot carry it), a sliding window (Qwen2
-with `use_sliding_window`: the builder runs it, the file has no window), a `hidden_act`
+with `use_sliding_window`: the builder runs it, the file has no window), a
+`sliding_attention` entry in the `layer_types` of a `qwen3` config, a `hidden_act`
 other than SiLU (`gelu`, `gelu_new`, `gelu_pytorch_tanh`, `gelu_fast` and `relu`
 run here, but llama.cpp runs SiLU; `pack` refuses it too), a bias other than the query, key and value biases of a
 `qwen2` model, a quantized base, a tokenizer that
