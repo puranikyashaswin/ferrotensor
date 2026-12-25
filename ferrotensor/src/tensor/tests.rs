@@ -1094,7 +1094,13 @@ fn tiled_matmul_matches_cpu_across_tile_boundaries_on_gpu() {
 fn softmax_row_matches_cpu_for_large_axes_on_gpu() {
     let Some(gpu) = test_gpu() else { return };
     let cpu = Device::cpu();
-    for (shape, dim) in [(vec![4, 300], 1), (vec![2, 513, 3], 1), (vec![1, 1024], 1)] {
+    for (shape, dim) in [
+        (vec![3, 64], 1),
+        (vec![64, 3], 0),
+        (vec![4, 300], 1),
+        (vec![2, 513, 3], 1),
+        (vec![1, 1024], 1),
+    ] {
         let x_cpu = seeded(&shape, 303, &cpu);
         let x_gpu = x_cpu.to_device(&gpu);
         for log in [false, true] {
@@ -1115,6 +1121,56 @@ fn softmax_row_matches_cpu_for_large_axes_on_gpu() {
                     (g - w).abs() <= tol,
                     "softmax(log={log}) {shape:?} dim={dim} idx {i}: gpu={g} cpu={w}"
                 );
+            }
+        }
+    }
+}
+
+/// Axes of 64 and more use `softmax_row`, which starts its max at -inf where
+/// the sequential `softmax` kernel starts at the first element. Run the same
+/// rows through both: a row with a NaN and a row of -inf are NaN throughout in
+/// each, and a row with one -inf matches.
+#[test]
+fn softmax_row_matches_the_sequential_kernel_on_nan_and_neg_inf_rows_on_gpu() {
+    use super::Storage;
+    use crate::backend::{ComputeEngine, KernelId};
+    use crate::device::Arg;
+
+    let Some(gpu) = test_gpu() else { return };
+    let ctx = gpu.gpu_ctx().expect("GPU device");
+    for size in [63, 64, 65, 300] {
+        let mut rng = StdRng::seed_from_u64(size as u64);
+        let mut data: Vec<f32> = (0..5 * size).map(|_| rng.gen_range(-4.0..4.0)).collect();
+        data[0] = f32::NAN; // row 0: NaN first
+        data[size + size / 2] = f32::NAN; // row 1: NaN inside
+        data[2 * size..3 * size].fill(f32::NEG_INFINITY); // row 2: all -inf
+        data[3 * size + 1] = f32::NEG_INFINITY; // row 3: one masked entry
+        let x = Tensor::from_vec(data, &[5, size], &gpu);
+        for log in [false, true] {
+            let out = Tensor::zeros(&[5, size], &gpu);
+            let (Storage::Gpu(input), Storage::Gpu(output)) = (&*x.storage, &*out.storage) else {
+                panic!("expected GPU storage");
+            };
+            let params = Arg::Params([log as u32, 5, size as u32, 1]);
+            ctx.dispatch(
+                KernelId::Softmax,
+                &[Arg::Buffer(input), Arg::Buffer(output), params],
+                ComputeEngine::workgroups_1d(5),
+            );
+            let want = out.to_vec();
+            let got = if log { x.log_softmax(1) } else { x.softmax(1) }.to_vec();
+            assert_eq!(got.len(), want.len());
+            for (i, (&g, &w)) in got.iter().zip(&want).enumerate() {
+                let at = format!("size {size} log {log} row {} col {}", i / size, i % size);
+                if i / size <= 2 {
+                    assert!(g.is_nan() && w.is_nan(), "{at}: got {g}, sequential {w}");
+                } else {
+                    let tol = 1e-4 + 1e-4 * w.abs();
+                    assert!(
+                        g == w || (g - w).abs() <= tol,
+                        "{at}: got {g}, sequential {w}"
+                    );
+                }
             }
         }
     }

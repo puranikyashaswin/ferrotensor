@@ -302,6 +302,51 @@ mod tests {
     }
 
     #[test]
+    fn kernel_ids_agree_with_names_and_from_name() {
+        use KernelId::*;
+        let table = [
+            (Unary, "unary"),
+            (Binary, "binary"),
+            (WhereSelect, "where_select"),
+            (Reduce, "reduce"),
+            (ReduceAll, "reduce_all"),
+            (ArgReduce, "arg_reduce"),
+            (Softmax, "softmax"),
+            (SoftmaxRow, "softmax_row"),
+            (Matmul, "matmul"),
+            (Permute, "permute"),
+            (GatherRows, "gather_rows"),
+            (SortIds, "sort_ids"),
+            (ScatterRows, "scatter_rows"),
+            (CopyBlock, "copy_block"),
+            (CrossEntropyRows, "cross_entropy_rows"),
+            (CrossEntropyGrad, "cross_entropy_grad"),
+            (NllRows, "nll_rows"),
+            (NllGrad, "nll_grad"),
+            (Fused, "fused"),
+        ];
+        assert_eq!(table.len(), KERNEL_NAMES.len());
+        for (idx, (id, name)) in table.into_iter().enumerate() {
+            // No wildcard: a new variant does not compile until it is listed.
+            match id {
+                Unary | Binary | WhereSelect | Reduce | ReduceAll | ArgReduce | Softmax
+                | SoftmaxRow | Matmul | Permute | GatherRows | SortIds | ScatterRows
+                | CopyBlock | CrossEntropyRows | CrossEntropyGrad | NllRows | NllGrad | Fused => {}
+            }
+            assert_eq!(id as usize, idx, "{name}");
+            assert_eq!(id.name(), name);
+            assert_eq!(KernelId::from_name(name), Some(id), "{name}");
+        }
+    }
+
+    #[test]
+    fn matmul_grid_counts_64_wide_tiles() {
+        assert_eq!(ComputeEngine::workgroups_matmul(64, 64, 1), (1, 1, 1));
+        assert_eq!(ComputeEngine::workgroups_matmul(65, 64, 1), (1, 2, 1));
+        assert_eq!(ComputeEngine::workgroups_matmul(64, 65, 3), (2, 1, 3));
+    }
+
+    #[test]
     fn workgroups_split_large_dispatches() {
         assert_eq!(ComputeEngine::workgroups_1d(0), (1, 1, 1));
         assert_eq!(ComputeEngine::workgroups_1d(256), (1, 1, 1));
