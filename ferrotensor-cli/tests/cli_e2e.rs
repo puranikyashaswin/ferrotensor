@@ -208,6 +208,37 @@ fn info_warns_about_a_driver_file_that_does_not_exist() {
     );
 }
 
+/// Under WSL (`WSL_DISTRO_NAME` set) with no hardware GPU selected, `info`
+/// says how to reach the GPU through Direct3D 12; with a hardware GPU it
+/// gives no such hint.
+#[test]
+fn info_under_wsl_gives_the_d3d12_route_without_a_gpu() {
+    let out = Command::new(env!("CARGO_BIN_EXE_ferrotensor"))
+        .args(["info", "--json"])
+        .env("WSL_DISTRO_NAME", "Test")
+        .output()
+        .expect("run the ferrotensor binary");
+    let stdout = text(&out.stdout);
+    let info: serde_json::Value =
+        serde_json::from_str(&stdout).unwrap_or_else(|e| panic!("{e}\nstdout: {stdout}"));
+    let hardware = info["adapters"]
+        .as_array()
+        .expect("adapters")
+        .iter()
+        .any(|a| a["selected"] == true && a["device_type"] != "Cpu");
+    let hints = info["hints"].as_array().expect("hints");
+    if hardware {
+        assert!(hints.is_empty(), "{info}");
+    } else {
+        assert!(
+            hints.iter().any(|h| h
+                .as_str()
+                .is_some_and(|h| h.contains("GALLIUM_DRIVER=d3d12"))),
+            "{info}"
+        );
+    }
+}
+
 /// `export-adapter` reads only `config.json`, and refuses a config the model
 /// builder refuses with exit code 2, naming the file and the field.
 #[test]

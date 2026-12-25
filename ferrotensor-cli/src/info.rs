@@ -12,9 +12,10 @@ use serde_json::{json, Value};
 /// Options for `ferrotensor info`.
 #[derive(Args, Debug)]
 pub struct InfoArgs {
-    /// Also run matmul, softmax and RMSNorm on the selected GPU and compare
-    /// them with a CPU reference, and the cooperative-matrix kernels (when
-    /// the GPU has them) with the scalar kernels.
+    /// Also compile every core kernel on the selected GPU, run matmul,
+    /// softmax and RMSNorm and compare them with a CPU reference, and the
+    /// cooperative-matrix kernels (when the GPU has them) with the scalar
+    /// kernels.
     #[arg(long)]
     pub check: bool,
     /// Print JSON (paste it into a bug report).
@@ -80,8 +81,8 @@ fn check_json(r: &CheckResult) -> Value {
 
 /// Runs `ferrotensor info` and prints the report, with the error when there
 /// is one: [`Exit::Unmet`] if no adapter is found, [`Exit::RuntimeError`]
-/// if a `--check` kernel is out of tolerance. The report goes out even then,
-/// because a bug report needs it.
+/// if a `--check` kernel does not compile or is out of tolerance. The report
+/// goes out even then, because a bug report needs it.
 pub fn run(args: InfoArgs) -> Result<Exit, Box<dyn std::error::Error>> {
     let adapters = adapters::list_adapters();
     let hidden = adapters::hidden_adapters();
@@ -118,13 +119,22 @@ pub fn run(args: InfoArgs) -> Result<Exit, Box<dyn std::error::Error>> {
     } else {
         "ok"
     };
+    // Under WSL2 the GPU has no Vulkan driver of its own; it is reached
+    // through Direct3D 12, by Mesa's OpenGL or its Dozen Vulkan driver.
+    let mut hints = Vec::new();
+    if (software || selected.is_none()) && adapters::under_wsl() {
+        hints.push(
+            "under WSL2 the GPU is reached through Direct3D 12: set GALLIUM_DRIVER=d3d12 and MESA_D3D12_DEFAULT_ADAPTER_NAME to a part of the GPU's name (for example NVIDIA) for OpenGL on it, or WGPU_ALLOW_UNDERLYING_NONCOMPLIANT_ADAPTER=1 for Mesa's Dozen Vulkan driver"
+                .to_string(),
+        );
+    }
     let failure = if adapters.is_empty() {
         Some((Exit::Unmet, "no GPU adapter found".to_string()))
     } else if let Some(failed) = failed {
         Some((
             Exit::RuntimeError,
             format!(
-                "{} is out of tolerance on this GPU; please open an issue with `ferrotensor info --check --json`",
+                "the check `{}` failed on this GPU; please open an issue with `ferrotensor info --check --json`",
                 failed.name
             ),
         ))
@@ -153,6 +163,7 @@ pub fn run(args: InfoArgs) -> Result<Exit, Box<dyn std::error::Error>> {
             "status": status,
             "hidden_adapters": hidden.iter().map(hidden_json).collect::<Vec<_>>(),
             "warnings": warnings,
+            "hints": hints,
         });
         if let Some((_, message)) = &failure {
             out["error"] = json!(message);
@@ -211,6 +222,9 @@ pub fn run(args: InfoArgs) -> Result<Exit, Box<dyn std::error::Error>> {
         }
         for w in &warnings {
             println!("warning: {w}");
+        }
+        for h in &hints {
+            println!("hint: {h}");
         }
         if let Some(checks) = &checks {
             println!("\nKernel check against a CPU reference:");

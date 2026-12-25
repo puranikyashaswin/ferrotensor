@@ -71,6 +71,43 @@ fn widened(gpu: &Gpu, model: &Lfm2Model) -> HashMap<String, Vec<u32>> {
         .collect()
 }
 
+/// `write_packable` as a Qwen3 checkpoint: the same weights, and a norm per
+/// head for the queries and the keys.
+fn write_packable_qwen3(dir: &std::path::Path) {
+    write_packable(dir);
+    let config_path = dir.join("config.json");
+    let mut config: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&config_path).expect("read config"))
+            .expect("parse config");
+    config["model_type"] = "qwen3".into();
+    std::fs::write(&config_path, config.to_string()).expect("write config");
+
+    let weights_path = dir.join("model.safetensors");
+    let file = std::fs::read(&weights_path).expect("read weights");
+    let tensors = safetensors::SafeTensors::deserialize(&file).expect("parse weights");
+    let norm: Vec<u8> = pseudo_random(HIDDEN / HEADS, 99, 1.0)
+        .iter()
+        .flat_map(|v| v.to_le_bytes())
+        .collect();
+    let mut views = tensors.tensors();
+    for layer in 0..LAYERS {
+        for name in ["q_norm", "k_norm"] {
+            let view = safetensors::tensor::TensorView::new(
+                safetensors::Dtype::F32,
+                vec![HIDDEN / HEADS],
+                &norm,
+            )
+            .expect("view");
+            views.push((
+                format!("model.layers.{layer}.self_attn.{name}.weight"),
+                view,
+            ));
+        }
+    }
+    let out = safetensors::tensor::serialize(views, &None).expect("serialize");
+    std::fs::write(&weights_path, out).expect("write weights");
+}
+
 #[test]
 fn a_pack_builds_the_same_weight_buffers_and_logits_as_its_directory() {
     if !enabled() {
@@ -78,30 +115,51 @@ fn a_pack_builds_the_same_weight_buffers_and_logits_as_its_directory() {
     }
     let dir = TempDir::new("pack-load-parity");
     write_packable(dir.path());
-    let file = dir.path().join("tiny.ft.gguf");
-    pack(dir.path(), "tiny", None, &file).expect("pack");
+    assert_pack_matches_directory(dir.path(), 9);
+}
+
+#[test]
+fn a_qwen3_pack_builds_the_head_norms_of_its_directory() {
+    if !enabled() {
+        return;
+    }
+    let dir = TempDir::new("pack-load-qwen3");
+    write_packable_qwen3(dir.path());
+    // The 9 tensors of a Llama layer and its two head norms.
+    assert_pack_matches_directory(dir.path(), 11);
+}
+
+/// Packs the model in `dir`, which has `per_layer` tensors in each layer, and
+/// compares the model built from the pack with the one built from `dir`.
+fn assert_pack_matches_directory(dir: &std::path::Path, per_layer: usize) {
+    let file = dir.join("tiny.ft.gguf");
+    pack(dir, "tiny", None, &file).expect("pack");
 
     let gpu = gpu();
     let mut from_dir = WeightsContext::new();
-    from_dir.load_model_dir(dir.path()).expect("directory");
-    let model_dir = build(&gpu, dir.path(), &from_dir);
+    from_dir.load_model_dir(dir).expect("directory");
+    let model_dir = build(&gpu, dir, &from_dir);
 
     let pack_file = PackFile::open(&file).expect("open pack");
+    let config = ModelLoader::load_config(dir.join("config.json")).expect("config");
+    pack_file
+        .check_config(&config)
+        .expect("the pack fits its config");
     let mut from_pack = WeightsContext::new();
     from_pack.load_pack(pack_file);
-    let model_pack = build(&gpu, dir.path(), &from_pack);
+    let model_pack = build(&gpu, dir, &from_pack);
 
     // Every tensor of the file was read by the build.
     let mut names: Vec<String> = from_pack.tensor_names().map(str::to_string).collect();
     names.sort_unstable();
     assert_eq!(from_pack.tensors_read(), names);
-    assert_eq!(names.len(), 2 + 9 * LAYERS);
+    assert_eq!(names.len(), 2 + per_layer * LAYERS);
 
     let want = widened(&gpu, &model_dir);
     let got = widened(&gpu, &model_pack);
     // The embedding, the final norm, the tied head (one buffer with the
-    // embedding) and 9 tensors per layer.
-    assert_eq!(want.len(), 3 + 9 * LAYERS);
+    // embedding) and `per_layer` tensors per layer.
+    assert_eq!(want.len(), 3 + per_layer * LAYERS);
     let mut keys: Vec<&String> = want.keys().collect();
     keys.sort_unstable();
     for name in keys {
