@@ -217,8 +217,8 @@ fn adamw_keeps_the_order_of_operations_bit_for_bit() {
                 Tensor::from_vec(g.clone(), &[64], &cpu)
             }));
             opt.step();
-            let bias1 = 1.0 - beta1.powi(t as i32);
-            let bias2 = 1.0 - beta2.powi(t as i32);
+            let bias1 = 1.0 - beta1.powi(t);
+            let bias2 = 1.0 - beta2.powi(t);
             for i in 0..64 {
                 m[i] = m[i] * beta1 + g[i] * (1.0 - beta1);
                 v[i] = v[i] * beta2 + (g[i] * g[i]) * (1.0 - beta2);
