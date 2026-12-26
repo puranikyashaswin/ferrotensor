@@ -108,40 +108,34 @@ impl Layout {
         has_states: bool,
         need: impl Fn(usize) -> Vec<usize>,
     ) -> Option<(Vec<usize>, usize)> {
-        if has_states && bytes.len() > 1 {
-            if let Some(max_states) = limits.max_states {
-                if max_states < 2 {
-                    return None;
-                }
-                let last = bytes.len() - 1;
-                let state_cap = max_states.min(most[last]);
-                let state_taken = (state_cap as u64).saturating_mul(bytes[last]);
-                if state_cap >= 2 && state_taken < limits.bytes {
-                    let kv_limits = CacheLimits {
-                        bytes: limits.bytes - state_taken,
-                        max_states: None,
-                        ..*limits
-                    };
-                    let kv_need = |c| {
-                        let mut n = need(c);
-                        n.pop();
-                        n
-                    };
-                    let kv_divided = Self::divide_proportional(
-                        &kv_limits,
-                        (&bytes[..last], &most[..last]),
-                        &kept[..last],
-                        &kv_need,
-                    );
-                    if let Some((mut caps, context)) = kv_divided {
-                        caps.push(state_cap);
-                        return Some((caps, context));
-                    }
+        if has_states && matches!(limits.max_states, Some(n) if n < 2) {
+            return None;
+        }
+        if let (true, Some(max_states)) = (has_states && bytes.len() > 1, limits.max_states) {
+            let last = bytes.len() - 1;
+            let state_cap = max_states.min(most[last]);
+            let state_taken = (state_cap as u64).saturating_mul(bytes[last]);
+            if state_cap >= 2 && state_taken < limits.bytes {
+                let kv_limits = CacheLimits {
+                    bytes: limits.bytes - state_taken,
+                    max_states: None,
+                    ..*limits
+                };
+                let kv_need = |c| {
+                    let mut n = need(c);
+                    n.pop();
+                    n
+                };
+                if let Some((mut caps, context)) = Self::divide_proportional(
+                    &kv_limits,
+                    (&bytes[..last], &most[..last]),
+                    &kept[..last],
+                    &kv_need,
+                ) {
+                    caps.push(state_cap);
+                    return Some((caps, context));
                 }
             }
-        }
-        if has_states && matches!(limits.max_states, Some(max_states) if max_states < 2) {
-            return None;
         }
         let (mut caps, _) = Self::divide_proportional(limits, (bytes, most), kept, &need)?;
         if has_states {

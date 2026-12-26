@@ -53,7 +53,7 @@ use ferrotensor_loader::{Lfm2Config, WeightsContext};
 use std::ops::{Range, RangeInclusive};
 use std::sync::Arc;
 
-mod qwen35;
+pub(crate) mod qwen35;
 
 pub use crate::family::Architecture;
 

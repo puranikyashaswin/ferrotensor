@@ -85,95 +85,74 @@ impl ComputeEngine {
             return Err(format!("the lookup writes f32, not {:?}", out.dtype));
         }
         let to_u32 = |n: usize| u32::try_from(n).map_err(|_| format!("{n} does not fit in a u32"));
-        match table.dtype {
-            DType::FP32 => {
-                self.embedding_gather(ctx, table, ids, out);
-                Ok(())
-            }
-            DType::FP16 => {
-                if table.shape.len() != 2 {
-                    return Err(format!(
-                        "an f16 embedding table must be 2-D, got {:?}",
-                        table.shape
-                    ));
-                }
-                let kernel = self
-                    .embedding_half_kernel(ctx)
-                    .ok_or_else(|| "this device cannot build the f16 lookup kernel".to_string())?;
-                let (vocab, hidden) = (table.shape[0], table.shape[1]);
-                let elements = out.shape.iter().product::<usize>();
-                if elements == 0 || hidden == 0 {
-                    return Ok(());
-                }
-                let words = [
-                    [to_u32(hidden)?, to_u32(vocab)?, to_u32(elements)?, 0],
-                    [0; 4],
-                ];
-                let params = uniform(ctx, bytemuck::cast_slice(&words));
-                self.run(
-                    ctx,
-                    &kernel.gather_f16,
-                    &[
-                        (0, table.buffer()),
-                        (1, ids.buffer()),
-                        (2, out.buffer()),
-                        (3, &params),
-                    ],
-                    groups64(elements),
-                );
-                Ok(())
-            }
+        if table.dtype == DType::FP32 {
+            self.embedding_gather(ctx, table, ids, out);
+            return Ok(());
+        }
+        if table.dtype == DType::Q8 {
+            return Err("the lookup does not read an 8-bit table".to_string());
+        }
+        if table.shape.len() != 2 || (table.dtype == DType::Q4 && table.q4_in_blocks()) {
+            return Err(format!(
+                "packed embedding table must be row-packed 2-D, got {:?} {:?}",
+                table.dtype, table.shape
+            ));
+        }
+        let kernels = self
+            .embedding_half_kernel(ctx)
+            .ok_or_else(|| "this device cannot build the packed lookup kernel".to_string())?;
+        let elements = out.shape.iter().product::<usize>();
+        let (kernel, vocab, hidden, extra_a, extra_b) = match table.dtype {
+            DType::FP16 => (
+                &kernels.gather_f16,
+                table.shape[0],
+                table.shape[1],
+                0u32,
+                0u32,
+            ),
             DType::Q4 => {
-                if table.q4_in_blocks() || table.shape.len() != 2 {
-                    return Err(format!(
-                        "a 4-bit embedding table must be row-packed 2-D [hidden, vocab], got {:?}",
-                        table.shape
-                    ));
-                }
-                let group = table
+                let g = table
                     .q4_group()
-                    .ok_or_else(|| "a 4-bit embedding table lacks its group size".to_string())?;
-                let kernel = self.embedding_half_kernel(ctx).ok_or_else(|| {
-                    "this device cannot build the 4-bit lookup kernel".to_string()
-                })?;
+                    .ok_or_else(|| "a 4-bit embedding table lacks its group size".to_string())?
+                    .size();
                 let (hidden, vocab) = (table.shape[0], table.shape[1]);
-                let elements = out.shape.iter().product::<usize>();
-                if elements == 0 || hidden == 0 {
-                    return Ok(());
-                }
                 let total = hidden
                     .checked_mul(vocab)
                     .ok_or_else(|| "4-bit embedding table size overflows".to_string())?;
-                let g = group.size();
-                let groups = total.div_ceil(g);
-                let nib_words = groups
+                let nib_words = total
+                    .div_ceil(g)
                     .checked_mul(g / 8)
                     .ok_or_else(|| "4-bit embedding code word count overflows".to_string())?;
-                let words = [
-                    [
-                        to_u32(hidden)?,
-                        to_u32(vocab)?,
-                        to_u32(elements)?,
-                        g.trailing_zeros(),
-                    ],
-                    [to_u32(nib_words)?, 0, 0, 0],
-                ];
-                let params = uniform(ctx, bytemuck::cast_slice(&words));
-                self.run(
-                    ctx,
-                    &kernel.gather_q4,
-                    &[
-                        (0, table.buffer()),
-                        (1, ids.buffer()),
-                        (2, out.buffer()),
-                        (3, &params),
-                    ],
-                    groups64(elements),
-                );
-                Ok(())
+                (
+                    &kernels.gather_q4,
+                    vocab,
+                    hidden,
+                    g.trailing_zeros(),
+                    to_u32(nib_words)?,
+                )
             }
-            DType::Q8 => Err("the lookup does not read an 8-bit table".to_string()),
+            _ => unreachable!(),
+        };
+        if elements == 0 || hidden == 0 {
+            return Ok(());
         }
+        let words = [
+            [to_u32(hidden)?, to_u32(vocab)?, to_u32(elements)?, extra_a],
+            [extra_b, 0, 0, 0],
+        ];
+        let params = uniform(ctx, bytemuck::cast_slice(&words));
+        self.run(
+            ctx,
+            kernel,
+            &[
+                (0, table.buffer()),
+                (1, ids.buffer()),
+                (2, out.buffer()),
+                (3, &params),
+            ],
+            groups64(elements),
+        );
+        Ok(())
     }
 }
 

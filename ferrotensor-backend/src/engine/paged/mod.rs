@@ -712,15 +712,17 @@ impl ComputeEngine {
             other => return Err(format!("the cache is {other:?}, not f32 or f16")),
         };
         let pool_pages = validate_selected_kv_shapes(&k.shape, &v.shape, kv_heads, head_dim)?;
+        let checked_len = |name: &str, t: &UnifiedTensor| {
+            t.shape
+                .iter()
+                .try_fold(1usize, |acc, &d| acc.checked_mul(d))
+                .ok_or_else(|| format!("{name} size overflows"))
+        };
         let width = heads
             .checked_mul(head_dim)
             .ok_or_else(|| "selected paged attention width overflows".to_string())?;
         for (name, t) in [("the query", q), ("the output", out)] {
-            let has = t
-                .shape
-                .iter()
-                .try_fold(1usize, |acc, &d| acc.checked_mul(d))
-                .ok_or_else(|| format!("{name} size overflows"))?;
+            let has = checked_len(name, t)?;
             if t.dtype != DType::FP32 || has != width {
                 return Err(format!(
                     "{name} must be {width} f32 values, got {has} {:?}",
@@ -728,20 +730,10 @@ impl ComputeEngine {
                 ));
             }
         }
-        let selected_len = selected
-            .shape
-            .iter()
-            .try_fold(1usize, |acc, &d| acc.checked_mul(d))
-            .ok_or_else(|| "selected size overflows".to_string())?;
-        if selected_len < count {
+        if checked_len("selected", selected)? < count {
             return Err(format!("selected holds fewer than {count} positions"));
         }
-        let pages_len = pages
-            .shape
-            .iter()
-            .try_fold(1usize, |acc, &d| acc.checked_mul(d))
-            .ok_or_else(|| "pages size overflows".to_string())?;
-        if pages_len < num_pages {
+        if checked_len("pages", pages)? < num_pages {
             return Err(format!("pages holds fewer than {num_pages} page ids"));
         }
         let group = heads / kv_heads;
@@ -775,23 +767,16 @@ impl ComputeEngine {
             [scale.to_bits(), to_u32(num_pages)?, to_u32(pool_pages)?, 0],
         ];
         let params = uniform(ctx, bytemuck::cast_slice(&words));
-        if chunks == 1 {
-            let entries: [(u32, &dyn Arg); 9] = [
-                (0, &params),
-                (1, k.buffer()),
-                (2, v.buffer()),
-                (3, q.buffer()),
-                (4, selected.buffer()),
-                (5, pages.buffer()),
-                (6, out.buffer()),
-                (7, self.stub_rw_a(ctx)),
-                (8, self.stub_rw_b(ctx)),
-            ];
-            self.run(ctx, &kernels.decode, &entries, decode_groups);
-            return Ok(());
-        }
-        let opart = UnifiedTensor::empty(ctx, &[heads, chunks, head_dim]);
-        let ml = UnifiedTensor::empty(ctx, &[heads, chunks, 2]);
+        let scratch = (chunks > 1).then(|| {
+            (
+                UnifiedTensor::empty(ctx, &[heads, chunks, head_dim]),
+                UnifiedTensor::empty(ctx, &[heads, chunks, 2]),
+            )
+        });
+        let (buf_a, buf_b) = match &scratch {
+            Some((opart, ml)) => (opart.buffer(), ml.buffer()),
+            None => (self.stub_rw_a(ctx), self.stub_rw_b(ctx)),
+        };
         let entries: [(u32, &dyn Arg); 9] = [
             (0, &params),
             (1, k.buffer()),
@@ -800,17 +785,19 @@ impl ComputeEngine {
             (4, selected.buffer()),
             (5, pages.buffer()),
             (6, out.buffer()),
-            (7, opart.buffer()),
-            (8, ml.buffer()),
+            (7, buf_a),
+            (8, buf_b),
         ];
         self.run(ctx, &kernels.decode, &entries, decode_groups);
-        let reduce: [(u32, &dyn Arg); 4] = [
-            (0, &params),
-            (6, out.buffer()),
-            (7, opart.buffer()),
-            (8, ml.buffer()),
-        ];
-        self.run(ctx, &kernels.reduce, &reduce, (heads_u32, 1, 1));
+        if let Some((opart, ml)) = &scratch {
+            let reduce: [(u32, &dyn Arg); 4] = [
+                (0, &params),
+                (6, out.buffer()),
+                (7, opart.buffer()),
+                (8, ml.buffer()),
+            ];
+            self.run(ctx, &kernels.reduce, &reduce, (heads_u32, 1, 1));
+        }
         Ok(())
     }
 
@@ -990,23 +977,18 @@ fn validate_selected_kv_shapes(
     kv_heads: usize,
     head_dim: usize,
 ) -> Result<usize, String> {
-    if k_shape.len() != 4 || v_shape.len() != 4 {
-        return Err(format!(
-            "selected paged attention expects 4-D KV shapes [pages, {kv_heads}, {PAGE}, {head_dim}], got {k_shape:?} and {v_shape:?}"
-        ));
-    }
-    let pool_pages = k_shape[0];
+    let pool_pages = k_shape.first().copied().unwrap_or(0);
     let expected = [pool_pages, kv_heads, PAGE, head_dim];
     if pool_pages == 0 || k_shape != expected || v_shape != expected {
         return Err(format!(
-            "selected paged attention expects matching non-empty KV shapes {expected:?}, got {k_shape:?} and {v_shape:?}"
+            "selected paged attention expects matching non-empty KV shapes [pages, {kv_heads}, {PAGE}, {head_dim}], got {k_shape:?} and {v_shape:?}"
         ));
     }
     Ok(pool_pages)
 }
 
 fn check_workgroups(x: u32, y: u32, z: u32, max_wg: u32) -> Result<(u32, u32, u32), String> {
-    if x > max_wg || y > max_wg || z > max_wg {
+    if x.max(y).max(z) > max_wg {
         return Err(format!(
             "selected paged attention dispatch ({x}, {y}, {z}) exceeds device limit {max_wg} workgroups per dimension"
         ));
@@ -1020,17 +1002,14 @@ fn check_selected_scratch_bytes(
     head_dim: usize,
     max_bind: u64,
 ) -> Result<(u64, u64), String> {
-    let f32_bytes = std::mem::size_of::<f32>() as u64;
-    let opart_bytes = heads
-        .checked_mul(chunks)
-        .and_then(|n| n.checked_mul(head_dim))
-        .and_then(|n| (n as u64).checked_mul(f32_bytes))
-        .ok_or_else(|| "selected paged attention temporary output size overflows".to_string())?;
-    let ml_bytes = heads
-        .checked_mul(chunks)
-        .and_then(|n| n.checked_mul(2))
-        .and_then(|n| (n as u64).checked_mul(f32_bytes))
-        .ok_or_else(|| "selected paged attention temporary stats size overflows".to_string())?;
+    let bytes = |cols: usize| {
+        heads
+            .checked_mul(chunks)
+            .and_then(|n| n.checked_mul(cols))
+            .and_then(|n| (n as u64).checked_mul(4))
+            .ok_or_else(|| "selected paged attention temporary size overflows".to_string())
+    };
+    let (opart_bytes, ml_bytes) = (bytes(head_dim)?, bytes(2)?);
     if opart_bytes > max_bind || ml_bytes > max_bind {
         return Err(format!(
             "selected paged attention temporary buffers ({opart_bytes} / {ml_bytes} bytes) exceed device binding limit ({max_bind} bytes)"

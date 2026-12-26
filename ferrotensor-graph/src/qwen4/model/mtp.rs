@@ -110,19 +110,91 @@ fn lap(sum: &mut Duration, start: Instant) {
     *sum += start.elapsed();
 }
 
-/// The weights and the KV cache of the head.
-pub(super) struct MtpHead {
+/// The weights shared by [`MtpHead`] and [`crate::qwen4::paged::Qwen4PagedModel`]'s MTP head.
+pub(in crate::qwen4) struct MtpBase {
     embed_norm: UnifiedTensor,
     hidden_norm: UnifiedTensor,
     fc_embedding: Proj,
     fc_hidden: Proj,
-    attn_hc: HyperConnection,
-    mlp_hc: HyperConnection,
-    attn: AttnLayer,
-    moe: MoeLayer,
-    mixer_hc: HyperConnection,
+    pub(in crate::qwen4) attn_hc: HyperConnection,
+    pub(in crate::qwen4) mlp_hc: HyperConnection,
+    pub(in crate::qwen4) mixer_hc: HyperConnection,
     /// `[1, streams]` ones: the coefficients that make a combine a plain add.
     ones: UnifiedTensor,
+}
+
+impl MtpBase {
+    pub(in crate::qwen4) fn load(
+        ctx: &WgpuContext,
+        src: &dyn Qwen4Source,
+        config: &Qwen4Config,
+        (f16, q4_hyper): (bool, bool),
+    ) -> Result<Self, Qwen4Error> {
+        let (hidden, streams) = (config.hidden, config.hc_streams);
+        let vec = |name: &str, len: usize| -> Result<UnifiedTensor, Qwen4Error> {
+            let w = src.tensor(name)?;
+            crate::qwen4::expect_len(name, &w, len)?;
+            Ok(vector(ctx, &w))
+        };
+        let hc = |name: &str, inject: bool| {
+            load_hc(
+                ctx,
+                src,
+                config,
+                &format!("mtp.{name}"),
+                inject,
+                (f16, q4_hyper),
+            )
+        };
+        Ok(Self {
+            embed_norm: vec("mtp.pre_fc_norm_embedding.weight", hidden)?,
+            hidden_norm: vec("mtp.pre_fc_norm_hidden.weight", streams * hidden)?,
+            fc_embedding: Proj::load(ctx, src, "mtp.fc_embedding.weight", (hidden, hidden), f16)?,
+            fc_hidden: Proj::load(ctx, src, "mtp.fc_hidden.weight", (hidden, hidden), f16)?,
+            attn_hc: hc("layers.0.attn_hyper_connection", true)?,
+            mlp_hc: hc("layers.0.mlp_hyper_connection", true)?,
+            mixer_hc: hc("hyper_connection_mixer", false)?,
+            ones: vector(ctx, &vec![1.0; streams]),
+        })
+    }
+
+    pub(in crate::qwen4) fn fuse_inputs(
+        &self,
+        ctx: &WgpuContext,
+        engine: &ComputeEngine,
+        (hidden, streams, eps): (usize, usize, f32),
+        streams_in: &UnifiedTensor,
+        embed: &UnifiedTensor,
+        rows: usize,
+    ) -> Result<UnifiedTensor, Qwen4Error> {
+        let total = hidden * streams;
+        let e_norm = UnifiedTensor::empty(ctx, &[rows, hidden]);
+        engine.group_rms_norm(ctx, embed, &self.embed_norm, &e_norm, (hidden, 1), eps)?;
+        let e = self.fc_embedding.forward_rows(ctx, engine, &e_norm, rows);
+        let n = UnifiedTensor::empty(ctx, &[rows, total]);
+        engine.group_rms_norm(ctx, streams_in, &self.hidden_norm, &n, (total, 1), eps)?;
+        let f = self.fc_hidden.forward_rows(ctx, engine, &n, rows * streams);
+        let ones = match rows {
+            1 => self.ones.clone(),
+            _ => UnifiedTensor::new(ctx, &vec![1.0; rows * streams], &[rows, streams]),
+        };
+        let x = UnifiedTensor::empty(ctx, &[rows, total]);
+        engine.hc_combine(
+            ctx,
+            (&f.reshaped(&[rows, total]), &e, &ones),
+            &x,
+            (hidden, streams),
+            1.0,
+        )?;
+        Ok(x)
+    }
+}
+
+/// The weights and the KV cache of the head.
+pub(super) struct MtpHead {
+    base: MtpBase,
+    attn: AttnLayer,
+    moe: MoeLayer,
     /// Whether every routed expert was preloaded into its own identity slot.
     all_resident: bool,
     /// What [`Qwen4Model::mtp_chain`] needs besides.
@@ -201,16 +273,20 @@ fn reader_gone<E>(_: E) -> Qwen4Error {
 /// The layout of the q4 entry of an expert of the head: that of a routed
 /// expert of the pack.
 #[derive(Clone, Copy)]
-struct ExpertEntry {
-    hidden: usize,
-    inter: usize,
-    group: usize,
+pub(in crate::qwen4) struct ExpertEntry {
+    pub(in crate::qwen4) hidden: usize,
+    pub(in crate::qwen4) inter: usize,
+    pub(in crate::qwen4) group: usize,
 }
 
 impl ExpertEntry {
     /// The entry of expert `expert`, from row ranges of the two fused
     /// matrices.
-    fn read(self, source: &dyn Qwen4Source, expert: usize) -> Result<Vec<u8>, Qwen4Error> {
+    pub(in crate::qwen4) fn read(
+        self,
+        source: &dyn Qwen4Source,
+        expert: usize,
+    ) -> Result<Vec<u8>, Qwen4Error> {
         let section = ExpertEncoding::q4_section_bytes(self.hidden, self.inter, self.group);
         let mut entry = vec![0; 3 * section];
         let parts = expert_rows(expert, self.hidden, self.inter);
@@ -284,13 +360,8 @@ impl MtpHead {
         (positions, slots, preload): (usize, usize, bool),
         (f16, q4_hyper): (bool, bool),
     ) -> Result<Self, Qwen4Error> {
-        let (hidden, streams) = (config.hidden, config.hc_streams);
+        let hidden = config.hidden;
         let src = source.as_ref();
-        let vec = |name: &str, len: usize| -> Result<UnifiedTensor, Qwen4Error> {
-            let w = src.tensor(name)?;
-            crate::qwen4::expect_len(name, &w, len)?;
-            Ok(vector(ctx, &w))
-        };
         // The group of the experts comes from the first row range.
         let probe = src
             .q4_rows(GATE_UP, 0, config.moe_inter)?
@@ -309,16 +380,6 @@ impl MtpHead {
         crate::qwen4::expect_len("mtp router", &router, config.experts * hidden)?;
         let shared_gate = src.tensor(&format!("{LAYER}.mlp.shared_expert_gate.weight"))?;
         crate::qwen4::expect_len("mtp shared_expert_gate", &shared_gate, hidden)?;
-        let hc = |name: &str, inject: bool| {
-            load_hc(
-                ctx,
-                src,
-                config,
-                &format!("mtp.{name}"),
-                inject,
-                (f16, q4_hyper),
-            )
-        };
         let entry = ExpertEntry {
             hidden,
             inter: config.moe_inter,
@@ -337,12 +398,7 @@ impl MtpHead {
             }
         }
         Ok(Self {
-            embed_norm: vec("mtp.pre_fc_norm_embedding.weight", hidden)?,
-            hidden_norm: vec("mtp.pre_fc_norm_hidden.weight", streams * hidden)?,
-            fc_embedding: Proj::load(ctx, src, "mtp.fc_embedding.weight", (hidden, hidden), f16)?,
-            fc_hidden: Proj::load(ctx, src, "mtp.fc_hidden.weight", (hidden, hidden), f16)?,
-            attn_hc: hc("layers.0.attn_hyper_connection", true)?,
-            mlp_hc: hc("layers.0.mlp_hyper_connection", true)?,
+            base: MtpBase::load(ctx, src, config, (f16, q4_hyper))?,
             attn: AttnLayer::load(ctx, src, config, LAYER, positions, f16)?,
             moe: MoeLayer {
                 router: UnifiedTensor::from_f32_as_f16(ctx, &router, &[config.experts, hidden]),
@@ -351,8 +407,6 @@ impl MtpHead {
                 shared_gate: UnifiedTensor::new(ctx, &shared_gate, &[hidden]),
                 table,
             },
-            mixer_hc: hc("hyper_connection_mixer", false)?,
-            ones: vector(ctx, &vec![1.0; streams]),
             all_resident,
             chain: None,
             entry,
@@ -375,7 +429,7 @@ impl MtpHead {
         pos: usize,
     ) -> Result<Attended, Qwen4Error> {
         let (hidden, streams, eps) = (config.hidden, config.hc_streams, config.eps);
-        let (rows, total) = (tokens.len(), hidden * streams);
+        let rows = tokens.len();
         let start = Instant::now();
         let mut embedding = Vec::with_capacity(rows * hidden);
         for &token in tokens {
@@ -383,28 +437,16 @@ impl MtpHead {
         }
         let e_in = vector(ctx, &embedding);
         lap(&mut self.times.embed, start);
-        let e_norm = UnifiedTensor::empty(ctx, &[rows, hidden]);
-        engine.group_rms_norm(ctx, &e_in, &self.embed_norm, &e_norm, (hidden, 1), eps)?;
-        let e = self.fc_embedding.forward_rows(ctx, engine, &e_norm, rows);
-        // One norm over all the values of the streams, then the same matrix on
-        // each stream.
-        let n = UnifiedTensor::empty(ctx, &[rows, total]);
-        engine.group_rms_norm(ctx, streams_in, &self.hidden_norm, &n, (total, 1), eps)?;
-        let f = self.fc_hidden.forward_rows(ctx, engine, &n, rows * streams);
-        let x = UnifiedTensor::empty(ctx, &[rows, total]);
-        let ones = match rows {
-            1 => self.ones.clone(),
-            _ => vector(ctx, &vec![1.0; rows * streams]),
-        };
-        let parts = (&f.reshaped(&[rows, total]), &e, &ones);
-        engine.hc_combine(ctx, parts, &x, (hidden, streams), 1.0)?;
+        let x =
+            self.base
+                .fuse_inputs(ctx, engine, (hidden, streams, eps), streams_in, &e_in, rows)?;
         let shape = Qwen4AttnShape {
             heads: config.heads,
             kv_heads: config.kv_heads,
             head_dim: config.head_dim,
             rot_dim: config.rot_dim,
         };
-        let mixed = self.attn_hc.mix(ctx, engine, &x)?;
+        let mixed = self.base.attn_hc.mix(ctx, engine, &x)?;
         let input = &mixed.block_input;
         let out = attention_block(ctx, engine, &self.attn, config, shape, input, pos)?;
         Ok(Attended { x, mixed, out })
@@ -435,9 +477,12 @@ impl MtpHead {
             return Ok(None);
         }
         let block = self.attn.o.forward(ctx, engine, &out);
-        let x1 = self.attn_hc.combine(ctx, engine, &x0, &block, &mixed)?;
+        let x1 = self
+            .base
+            .attn_hc
+            .combine(ctx, engine, &x0, &block, &mixed)?;
 
-        let mixed = self.mlp_hc.mix(ctx, engine, &x1)?;
+        let mixed = self.base.mlp_hc.mix(ctx, engine, &x1)?;
         let moe_out = UnifiedTensor::empty(ctx, &[1, hidden]);
         let moe = &mut self.moe;
         let block = MoeBlock {
@@ -480,9 +525,12 @@ impl MtpHead {
                 })
                 .map_err(Qwen4Error)?;
         }
-        let streams = self.mlp_hc.combine(ctx, engine, &x1, &moe_out, &mixed)?;
+        let streams = self
+            .base
+            .mlp_hc
+            .combine(ctx, engine, &x1, &moe_out, &mixed)?;
         Ok(Some(Guess {
-            input: self.mixer_hc.mix(ctx, engine, &streams)?.block_input,
+            input: self.base.mixer_hc.mix(ctx, engine, &streams)?.block_input,
             streams,
         }))
     }

@@ -433,8 +433,10 @@ impl Floor<'_> {
         }
         self.cache.finish(sequence);
         self.drafting = match self.model.drafter() {
-            Some(drafter) => Some(self.time(drafter)?),
-            None => None,
+            Some(drafter) if self.shares.conversations >= drafter.min_active_replies() => {
+                Some(self.time(drafter)?)
+            }
+            _ => None,
         };
         Ok(())
     }
@@ -473,8 +475,12 @@ impl Floor<'_> {
             self.model.clear_verification_scratch();
         }
         let (mut pass, most) = (Curve::default(), sequences.len());
+        let min_replies = drafter.min_active_replies().max(1);
         let blocks = std::iter::successors(Some(1), |n| Some(2 * n));
-        for n in blocks.take_while(|n| *n <= most) {
+        for n in blocks
+            .take_while(|n| *n <= most)
+            .filter(|n| *n >= min_replies)
+        {
             let mut one = || {
                 let mut blocks: Vec<_> = sequences[..n].iter_mut().map(|s| (s, 0)).collect();
                 self.propose_for(drafter, &mut blocks).map(|_| ())
@@ -734,6 +740,9 @@ impl Floor<'_> {
         let (Some(drafter), Some(drafting)) = (self.model.drafter(), &mut self.drafting) else {
             return Ok(proposals);
         };
+        if replies < drafter.min_active_replies() {
+            return Ok(proposals);
+        }
         let (mut who, mut blocks) = (Vec::new(), Vec::new());
         for (i, run) in running.iter_mut().enumerate() {
             if let Some(last) = run.last.filter(|_| writes(run) && run.room() > 0) {
@@ -1055,6 +1064,7 @@ mod tests {
         /// Whether it has a layer that keeps a state of the whole sequence.
         states: bool,
         head: bool,
+        min_replies: usize,
         /// The step that fails, and how.
         fault: Option<(usize, Fault)>,
         steps: Cell<usize>,
@@ -1133,6 +1143,10 @@ mod tests {
             BLOCK
         }
 
+        fn min_active_replies(&self) -> usize {
+            self.min_replies
+        }
+
         fn layers(&self) -> Range<usize> {
             0..1
         }
@@ -1205,6 +1219,7 @@ mod tests {
             ctx: ctx.clone(),
             states: false,
             head,
+            min_replies: 1,
             fault: None,
             steps: Cell::new(0),
             passes: Cell::new(0),
@@ -1310,6 +1325,7 @@ mod tests {
                 ctx: ctx.clone(),
                 states,
                 head: false,
+                min_replies: 1,
                 fault: None,
                 steps: Cell::new(0),
                 passes: Cell::new(0),
@@ -1397,6 +1413,7 @@ mod tests {
             ctx: ctx.clone(),
             states: true,
             head: false,
+            min_replies: 1,
             fault,
             steps: Cell::new(0),
             passes: Cell::new(0),
@@ -1519,5 +1536,83 @@ mod tests {
         assert!(Place::take(&taken, 3).is_some_and(|_| Place::take(&taken, 3).is_none()));
         drop(places);
         assert_eq!(taken.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    #[ignore = "needs a GPU"]
+    fn drafter_min_active_replies_skips_one_user_and_drafts_for_two() {
+        let ctx = Arc::new(pollster::block_on(WgpuContext::new()));
+        let engine = ComputeEngine::new(&ctx);
+        let run_case = |prompts: &[usize], head: bool, min_replies: usize| {
+            let model = Known {
+                ctx: ctx.clone(),
+                states: false,
+                head,
+                min_replies,
+                fault: None,
+                steps: Cell::new(0),
+                passes: Cell::new(0),
+            };
+            let mut fl = floor(&model, &ctx, &engine);
+            fl.warm_up().expect("warm_up");
+            if head {
+                let mut step = Curve::default();
+                step.add(1, 0.01);
+                step.add(512, 0.02);
+                fl.drafting = Some(Drafting::new(step, Curve::default()));
+            }
+            model.steps.set(0);
+            model.passes.set(0);
+            let (queue, asks) = mpsc::sync_channel(8);
+            let receivers: Vec<_> = prompts
+                .iter()
+                .map(|&prompt| {
+                    let (events, rx) = mpsc::channel();
+                    let asked = Asked {
+                        place: None,
+                        since: Instant::now(),
+                        ids: (0..prompt).map(|i| (i * 7 % VOCAB) as u32).collect(),
+                        turn: None,
+                        max_new: 16,
+                        sampler: Sampler::new(0.0, 0, 1.0, None),
+                        events,
+                        cancel: Arc::new(AtomicBool::new(false)),
+                    };
+                    assert!(queue.try_send(asked).is_ok());
+                    rx
+                })
+                .collect();
+            drop(queue);
+            fl.run(&asks).expect("run");
+            let outputs: Vec<Vec<u32>> = receivers
+                .into_iter()
+                .map(|rx| {
+                    rx.into_iter()
+                        .filter_map(|ev| match ev {
+                            Event::Token(id) => Some(id),
+                            Event::Failed(e) => panic!("{e:?}"),
+                            _ => None,
+                        })
+                        .collect()
+                })
+                .collect();
+            (outputs, model.passes.get())
+        };
+
+        let (one_plain, _) = run_case(&[12], false, 2);
+        let (one_draft, passes_one) = run_case(&[12], true, 2);
+        assert_eq!(one_draft, one_plain);
+        assert_eq!(
+            passes_one, 0,
+            "draft head must stay off for one active reply"
+        );
+
+        let (two_plain, _) = run_case(&[12, 18], false, 2);
+        let (two_draft, passes_two) = run_case(&[12, 18], true, 2);
+        assert_eq!(two_draft, two_plain);
+        assert!(
+            passes_two > 0,
+            "draft head should activate when two replies decode together"
+        );
     }
 }

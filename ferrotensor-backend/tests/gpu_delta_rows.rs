@@ -223,7 +223,14 @@ fn sequences_of_a_step_give_what_each_gives_alone() {
                     .delta_rule(&ctx, &rows, shape, (&qkv, &ba, &heads), &state, &core)
                     .unwrap();
                 engine
-                    .delta_norm(&ctx, &rows, shape, (&core, &z), (&norm, EPS), &out)
+                    .delta_norm(
+                        &ctx,
+                        &rows,
+                        shape,
+                        (&core, &z),
+                        (&norm, EPS, GateAct::Silu),
+                        &out,
+                    )
                     .unwrap();
             }
             let got = pollster::block_on(out.to_vec(&ctx)).unwrap();
@@ -304,7 +311,7 @@ fn sigmoid_gate_norm_and_dilated_ple_conv_rows_match_reference() {
     let w = UnifiedTensor::new(&ctx, &w_vec, &[dims.value_dim]);
     let out = UnifiedTensor::empty(&ctx, &[rows, width]);
     engine
-        .delta_norm_with(
+        .delta_norm(
             &ctx,
             &state_rows,
             (dims, 4),

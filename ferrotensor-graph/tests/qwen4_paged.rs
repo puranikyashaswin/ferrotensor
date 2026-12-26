@@ -9,7 +9,9 @@
 #![allow(clippy::expect_used, clippy::panic, clippy::unwrap_used)]
 
 use ferrotensor_backend::{ComputeEngine, DType, UnifiedTensor, WgpuContext, PAGE};
-use ferrotensor_graph::paged::{CacheLimits, Conversations, Drafter, PagedModel, Part, Wanted};
+use ferrotensor_graph::paged::{
+    CacheLimits, Conversations, Drafter, PagedModel, Part, Sequence, Wanted,
+};
 use ferrotensor_graph::qwen4::{
     reject_nan_logits, DirSource, PackSource, Qwen4Model, Qwen4Options, Qwen4PagedModel,
     Qwen4PagedOptions, Qwen4Source,
@@ -87,6 +89,65 @@ fn ref_logits(
     out
 }
 
+fn run_one(
+    engine: &ComputeEngine,
+    model: &Qwen4PagedModel,
+    cache: &mut Conversations,
+    seq: &mut Sequence,
+    ids: &[u32],
+    logits: Wanted,
+) -> Option<Vec<f32>> {
+    let mut parts = [Part {
+        sequence: seq,
+        ids,
+        logits,
+    }];
+    cache
+        .run(model, engine, &mut parts)
+        .expect("run")
+        .map(|t| model.read_logits(&t).expect("read logits"))
+}
+
+fn step_and_advance(
+    engine: &ComputeEngine,
+    model: &Qwen4PagedModel,
+    cache: &mut Conversations,
+    seq: &mut Sequence,
+    ids: &[u32],
+) -> Vec<f32> {
+    let logits = run_one(engine, model, cache, seq, ids, Wanted::Last).expect("logits");
+    cache
+        .advance_model(model, engine, seq, ids)
+        .expect("advance_model");
+    logits
+}
+
+fn check_follow(
+    engine: &ComputeEngine,
+    model: &Qwen4PagedModel,
+    cache: &mut Conversations,
+    seq: &mut Sequence,
+    follow: &[u32],
+    want: &[Vec<f32>],
+    label: &str,
+) {
+    for (k, &tok) in follow.iter().enumerate() {
+        let got = step_and_advance(engine, model, cache, seq, std::slice::from_ref(&tok));
+        let rel = max_rel_diff(&got, &want[k]);
+        assert!(rel <= 2e-5, "{label} follow={k}: rel_diff={rel:e}");
+        assert_eq!(argmax(&got), argmax(&want[k]), "{label} follow={k}: argmax");
+    }
+}
+
+fn check_logits_parity(label: &str, got: &[Vec<f32>], want: &[Vec<f32>]) {
+    assert_eq!(got.len(), want.len(), "{label}: len");
+    for (t, (g, w)) in got.iter().zip(want).enumerate() {
+        let rel = max_rel_diff(g, w);
+        assert!(rel <= 2e-5, "{label} pos={t}: rel_diff={rel:e}");
+        assert_eq!(argmax(g), argmax(w), "{label} pos={t}: argmax mismatch");
+    }
+}
+
 fn paged_logits_seq(
     engine: &ComputeEngine,
     model: &Qwen4PagedModel,
@@ -102,6 +163,7 @@ fn paged_logits_seq(
     let mut seq = begin.sequence;
     let mut out = Vec::new();
     let mut cursor = reused;
+    let vocab = model.config().vocab;
     while cursor < tokens.len() {
         let mut take = chunk.min(tokens.len() - cursor);
         if let Some(k) = keep_at {
@@ -110,20 +172,8 @@ fn paged_logits_seq(
             }
         }
         let slice = &tokens[cursor..cursor + take];
-        let mut parts = [Part {
-            sequence: &mut seq,
-            ids: slice,
-            logits: Wanted::All,
-        }];
-        let logits = cache
-            .run(model, engine, &mut parts)
-            .expect("run")
-            .expect("logits");
-        let flat = model.read_logits(&logits).expect("read logits");
-        let vocab = model.config().vocab;
-        for r in 0..slice.len() {
-            out.push(flat[r * vocab..(r + 1) * vocab].to_vec());
-        }
+        let flat = run_one(engine, model, cache, &mut seq, slice, Wanted::All).expect("logits");
+        out.extend(flat.chunks_exact(vocab).map(ToOwned::to_owned));
         cache
             .advance_model(model, engine, &mut seq, slice)
             .expect("advance_model");
@@ -169,42 +219,20 @@ fn check_single_parity(
         max_states: Some(16),
     };
 
-    // Cache off: fresh prefill (whole sequence) and single-token steps.
     for chunk in [tokens.len(), 5, 1] {
         let mut cache = Conversations::new(&paged, &engine, limits).expect("cache");
         let (got, reused) = paged_logits_seq(&engine, &paged, &mut cache, tokens, chunk, None);
         assert_eq!(reused, 0);
-        for (t, (g, w)) in got.iter().zip(&want).enumerate() {
-            let rel = max_rel_diff(g, w);
-            assert!(
-                rel <= 2e-5,
-                "{label} chunk={chunk} cache=off pos={t}: rel_diff={rel:e}"
-            );
-            assert_eq!(
-                argmax(g),
-                argmax(w),
-                "{label} chunk={chunk} cache=off pos={t}: argmax mismatch"
-            );
-        }
+        check_logits_parity(&format!("{label} chunk={chunk} cache=off"), &got, &want);
     }
 
-    // Cache on: keep prefix halfway, then resume with same prefix + tail.
     let mut cache = Conversations::new(&paged, &engine, limits).expect("cache");
     let split = 9;
-    let (_warm, reused0) = paged_logits_seq(&engine, &paged, &mut cache, &tokens[..split], 4, None);
+    let (_, reused0) = paged_logits_seq(&engine, &paged, &mut cache, &tokens[..split], 4, None);
     assert_eq!(reused0, 0);
     let (got_tail, reused1) = paged_logits_seq(&engine, &paged, &mut cache, tokens, 3, Some(split));
     assert_eq!(reused1, split);
-    for (i, g) in got_tail.iter().enumerate() {
-        let t = split + i;
-        let rel = max_rel_diff(g, &want[t]);
-        assert!(rel <= 2e-5, "{label} cache=on pos={t}: rel_diff={rel:e}");
-        assert_eq!(
-            argmax(g),
-            argmax(&want[t]),
-            "{label} cache=on pos={t}: argmax mismatch"
-        );
-    }
+    check_logits_parity(&format!("{label} cache=on"), &got_tail, &want[split..]);
     eprintln!(
         "{label}: parity passed across {} positions (<= 2e-5, cache on/off)",
         tokens.len()
@@ -296,56 +324,33 @@ fn concurrent_four_sequences_prefix_cache_and_page_boundary() {
     prompts[3].truncate(24);
     prompts[3].extend((0..6).map(|j| (90 + j) as u32));
 
-    // Independent baseline tokens (8 greedy decode steps per prompt).
+    // Independent baseline tokens (6 greedy decode steps per prompt).
     let decode_steps = 6;
     let mut solo_cache = Conversations::new(&model, &engine, limits).expect("solo cache");
     let mut solo_tokens = Vec::new();
     for prompt in &prompts {
-        let begin = solo_cache
+        let mut seq = solo_cache
             .begin(&engine, prompt, prompt.len() + decode_steps + 4)
-            .expect("solo begin");
-        let mut seq = begin.sequence;
+            .expect("solo begin")
+            .sequence;
         let rem = &prompt[seq.len()..];
-        let mut parts = [Part {
-            sequence: &mut seq,
-            ids: rem,
-            logits: Wanted::Last,
-        }];
-        let mut last = argmax(
-            &model
-                .read_logits(
-                    &solo_cache
-                        .run(&model, &engine, &mut parts)
-                        .expect("solo prefill")
-                        .expect("logits"),
-                )
-                .expect("read"),
-        ) as u32;
-        solo_cache
-            .advance_model(&model, &engine, &mut seq, rem)
-            .expect("advance");
+        let mut last = argmax(&step_and_advance(
+            &engine,
+            &model,
+            &mut solo_cache,
+            &mut seq,
+            rem,
+        )) as u32;
         let mut gen = vec![last];
         for _ in 1..decode_steps {
-            let mut parts = [Part {
-                sequence: &mut seq,
-                ids: std::slice::from_ref(&last),
-                logits: Wanted::Last,
-            }];
-            let next = argmax(
-                &model
-                    .read_logits(
-                        &solo_cache
-                            .run(&model, &engine, &mut parts)
-                            .expect("solo step")
-                            .expect("logits"),
-                    )
-                    .expect("read"),
-            ) as u32;
-            solo_cache
-                .advance_model(&model, &engine, &mut seq, std::slice::from_ref(&last))
-                .expect("advance");
-            gen.push(next);
-            last = next;
+            last = argmax(&step_and_advance(
+                &engine,
+                &model,
+                &mut solo_cache,
+                &mut seq,
+                std::slice::from_ref(&last),
+            )) as u32;
+            gen.push(last);
         }
         solo_cache.finish(seq);
         solo_tokens.push(gen);
@@ -354,21 +359,11 @@ fn concurrent_four_sequences_prefix_cache_and_page_boundary() {
     // Concurrent batch with shared exact-boundary prefix kept at T = PAGE.
     let mut batch_cache = Conversations::new(&model, &engine, limits).expect("batch cache");
     {
-        let b0 = batch_cache
+        let mut s0 = batch_cache
             .begin(&engine, &prefix, PAGE + 16)
-            .expect("prefix begin");
-        let mut s0 = b0.sequence;
-        let mut parts = [Part {
-            sequence: &mut s0,
-            ids: &prefix,
-            logits: Wanted::Last,
-        }];
-        let _ = batch_cache
-            .run(&model, &engine, &mut parts)
-            .expect("prefix run");
-        batch_cache
-            .advance_model(&model, &engine, &mut s0, &prefix)
-            .expect("prefix adv");
+            .expect("prefix begin")
+            .sequence;
+        step_and_advance(&engine, &model, &mut batch_cache, &mut s0, &prefix);
         batch_cache.keep(&engine, &s0);
         batch_cache.finish(s0);
     }
@@ -388,41 +383,45 @@ fn concurrent_four_sequences_prefix_cache_and_page_boundary() {
         seqs.push(begin.sequence);
     }
     let mut gen_lists: Vec<Vec<u32>> = vec![Vec::new(); 4];
-    let mut last_ids: Vec<Option<u32>> = vec![None; 4];
-
-    // Step 0: mixed prefill of all 4 sequences (3 short tails + 1 longer prompt).
-    {
-        let rems: Vec<&[u32]> = prompts
-            .iter()
-            .zip(&seqs)
-            .map(|(p, s)| &p[s.len()..])
-            .collect();
+    let step_batch = |cache: &mut Conversations, seqs: &mut [Sequence], slices: &[&[u32]]| {
         let mut parts: Vec<Part<'_>> = seqs
             .iter_mut()
-            .zip(&rems)
-            .map(|(seq, rem)| Part {
-                sequence: seq,
-                ids: rem,
+            .zip(slices)
+            .map(|(sequence, ids)| Part {
+                sequence,
+                ids,
                 logits: Wanted::Last,
             })
             .collect();
         let flat = model
             .read_logits(
-                &batch_cache
+                &cache
                     .run(&model, &engine, &mut parts)
-                    .expect("batch prefill")
+                    .expect("batch")
                     .expect("logits"),
             )
             .expect("read");
         let vocab = model.config().vocab;
-        for (i, rem) in rems.iter().enumerate() {
+        let mut picked = Vec::with_capacity(slices.len());
+        for (i, ids) in slices.iter().enumerate() {
             let id = argmax(&flat[i * vocab..(i + 1) * vocab]) as u32;
-            batch_cache
-                .advance_model(&model, &engine, &mut seqs[i], rem)
+            cache
+                .advance_model(&model, &engine, &mut seqs[i], ids)
                 .expect("adv");
-            gen_lists[i].push(id);
-            last_ids[i] = Some(id);
+            picked.push(id);
         }
+        picked
+    };
+
+    // Step 0: mixed prefill of all 4 sequences (3 short tails + 1 longer prompt).
+    let rems: Vec<&[u32]> = prompts
+        .iter()
+        .zip(&seqs)
+        .map(|(p, s)| &p[s.len()..])
+        .collect();
+    let mut last_ids = step_batch(&mut batch_cache, &mut seqs, &rems);
+    for (g, &id) in gen_lists.iter_mut().zip(&last_ids) {
+        g.push(id);
     }
 
     // Exercise MTP draft across the 3 sequences at T = 132 (past the exact boundary)
@@ -431,8 +430,7 @@ fn concurrent_four_sequences_prefix_cache_and_page_boundary() {
         let mut blocks: Vec<_> = seqs
             .iter_mut()
             .take(3)
-            .zip(&last_ids)
-            .map(|(s, l)| (s, l.unwrap()))
+            .zip(last_ids.iter().copied())
             .collect();
         let draft_out = batch_cache
             .draft(&model, &engine, &mut blocks)
@@ -442,32 +440,11 @@ fn concurrent_four_sequences_prefix_cache_and_page_boundary() {
 
     // Decode steps 1..decode_steps in one batch across all 4 sequences.
     for _ in 1..decode_steps {
-        let cur: Vec<u32> = last_ids.iter().map(|id| id.unwrap()).collect();
-        let mut parts: Vec<Part<'_>> = seqs
-            .iter_mut()
-            .zip(&cur)
-            .map(|(seq, id)| Part {
-                sequence: seq,
-                ids: std::slice::from_ref(id),
-                logits: Wanted::Last,
-            })
-            .collect();
-        let flat = model
-            .read_logits(
-                &batch_cache
-                    .run(&model, &engine, &mut parts)
-                    .expect("batch decode")
-                    .expect("logits"),
-            )
-            .expect("read");
-        let vocab = model.config().vocab;
-        for (i, &prev) in cur.iter().enumerate() {
-            let next = argmax(&flat[i * vocab..(i + 1) * vocab]) as u32;
-            batch_cache
-                .advance_model(&model, &engine, &mut seqs[i], std::slice::from_ref(&prev))
-                .expect("adv");
-            gen_lists[i].push(next);
-            last_ids[i] = Some(next);
+        let cur = last_ids.clone();
+        let slices: Vec<&[u32]> = cur.iter().map(std::slice::from_ref).collect();
+        last_ids = step_batch(&mut batch_cache, &mut seqs, &slices);
+        for (g, &id) in gen_lists.iter_mut().zip(&last_ids) {
+            g.push(id);
         }
     }
     for seq in seqs {
@@ -583,101 +560,66 @@ fn drafter_partial_acceptance_all_counts_and_empty_guard() {
             positions,
             &seq_tokens,
         );
-        let base_len = prefix.len();
         let mut cache = Conversations::new(&model, &engine, limits).expect("cache");
         let mut seq = cache.begin(&engine, &[0], 64).expect("begin").sequence;
-        let mut parts = [Part {
-            sequence: &mut seq,
-            ids: &prefix,
-            logits: Wanted::Last,
-        }];
-        let _ = cache.run(&model, &engine, &mut parts).expect("prefix");
-        cache
-            .advance_model(&model, &engine, &mut seq, &prefix)
-            .expect("adv prefix");
+        step_and_advance(&engine, &model, &mut cache, &mut seq, &prefix);
         // Run drafter so MTP KV and krows match real serving flow.
         let mut blocks = [(&mut seq, verify_block[0])];
-        let _ = cache
-            .draft(&model, &engine, &mut blocks)
-            .expect("draft before verify");
+        let _ = cache.draft(&model, &engine, &mut blocks).expect("draft");
         // Retry safety (T6): run Wanted::All twice before advance_model.
         for _ in 0..2 {
-            let mut parts = [Part {
-                sequence: &mut seq,
-                ids: &verify_block,
-                logits: Wanted::All,
-            }];
-            let _ = cache.run(&model, &engine, &mut parts).expect("verify");
+            let _ = run_one(
+                &engine,
+                &model,
+                &mut cache,
+                &mut seq,
+                &verify_block,
+                Wanted::All,
+            );
         }
         cache
             .advance_model(&model, &engine, &mut seq, &verify_block[..accepted])
             .expect("partial advance");
         model.clear_verification_scratch();
-
-        // Run 3 follow-up tokens and compare every logit row to Qwen4Model.
-        for (k, &tok) in follow.iter().enumerate() {
-            let mut parts = [Part {
-                sequence: &mut seq,
-                ids: std::slice::from_ref(&tok),
-                logits: Wanted::Last,
-            }];
-            let logits = cache
-                .run(&model, &engine, &mut parts)
-                .expect("follow")
-                .expect("logits");
-            let got = model.read_logits(&logits).expect("read");
-            let want = &ref_seq[base_len + accepted + k];
-            let rel = max_rel_diff(&got, want);
-            assert!(
-                rel <= 2e-5,
-                "start={base_len} accepted={accepted} follow={k}: rel_diff={rel:e}"
-            );
-            assert_eq!(argmax(&got), argmax(want));
-            cache
-                .advance_model(&model, &engine, &mut seq, std::slice::from_ref(&tok))
-                .expect("adv follow");
-        }
+        check_follow(
+            &engine,
+            &model,
+            &mut cache,
+            &mut seq,
+            &follow,
+            &ref_seq[prefix.len() + accepted..],
+            &format!("start={} accepted={accepted}", prefix.len()),
+        );
         cache.finish(seq);
     }
 
     // Verify start_pos == 0 partial acceptance against a single-seq baseline too.
     for accepted in 1..=block {
-        let mut solo_tokens = verify_block[..accepted].to_vec();
-        solo_tokens.extend_from_slice(&follow);
+        let solo_tokens = [&verify_block[..accepted], &follow[..]].concat();
         let mut cache = Conversations::new(&model, &engine, limits).expect("cache");
         let (want, _) = paged_logits_seq(&engine, &model, &mut cache, &solo_tokens, 1, None);
         let mut seq = cache.begin(&engine, &[0], 64).expect("begin").sequence;
-        let mut parts = [Part {
-            sequence: &mut seq,
-            ids: &verify_block,
-            logits: Wanted::All,
-        }];
-        let _ = cache.run(&model, &engine, &mut parts).expect("verify0");
+        let _ = run_one(
+            &engine,
+            &model,
+            &mut cache,
+            &mut seq,
+            &verify_block,
+            Wanted::All,
+        );
         cache
             .advance_model(&model, &engine, &mut seq, &verify_block[..accepted])
             .expect("partial adv0");
         model.clear_verification_scratch();
-        for (k, &tok) in follow.iter().enumerate() {
-            let mut parts = [Part {
-                sequence: &mut seq,
-                ids: std::slice::from_ref(&tok),
-                logits: Wanted::Last,
-            }];
-            let got = model
-                .read_logits(
-                    &cache
-                        .run(&model, &engine, &mut parts)
-                        .expect("follow0")
-                        .expect("logits"),
-                )
-                .expect("read");
-            let rel = max_rel_diff(&got, &want[accepted + k]);
-            assert!(rel <= 2e-5, "fresh accepted={accepted} follow={k}: {rel:e}");
-            assert_eq!(argmax(&got), argmax(&want[accepted + k]));
-            cache
-                .advance_model(&model, &engine, &mut seq, std::slice::from_ref(&tok))
-                .expect("adv0");
-        }
+        check_follow(
+            &engine,
+            &model,
+            &mut cache,
+            &mut seq,
+            &follow,
+            &want[accepted..],
+            &format!("fresh accepted={accepted}"),
+        );
         cache.finish(seq);
     }
     eprintln!("drafter partial acceptance 1..={block} (fresh + prefix + retry + len==0) passed");
@@ -722,57 +664,26 @@ fn qsa_sparse_indexer_and_partial_rollback_match_qwen4_model() {
     };
     let mut cache = Conversations::new(&model, &engine, limits).expect("cache");
     let (got, _) = paged_logits_seq(&engine, &model, &mut cache, &tokens, 5, None);
-    for (t, (g, w)) in got.iter().zip(&want).enumerate() {
-        let rel = max_rel_diff(g, w);
-        assert!(rel <= 2e-5, "QSA pos={t}: rel_diff={rel:e}");
-        assert_eq!(argmax(g), argmax(w), "QSA pos={t}: argmax mismatch");
-    }
+    check_logits_parity("QSA", &got, &want);
 
     // Verify partial acceptance crossing a 4-token QSA group boundary past dense_tokens.
-    let prefix = &tokens[..10];
-    let verify = &tokens[10..15];
-    let accepted = 3; // crosses group boundary at pos 11 -> 12
+    let (prefix, verify, accepted) = (&tokens[..10], &tokens[10..15], 3usize);
     let mut seq = cache.begin(&engine, &[0], 48).expect("begin").sequence;
-    let mut parts = [Part {
-        sequence: &mut seq,
-        ids: prefix,
-        logits: Wanted::Last,
-    }];
-    let _ = cache.run(&model, &engine, &mut parts).expect("qsa prefix");
-    cache
-        .advance_model(&model, &engine, &mut seq, prefix)
-        .expect("adv qsa prefix");
-    let mut parts = [Part {
-        sequence: &mut seq,
-        ids: verify,
-        logits: Wanted::All,
-    }];
-    let _ = cache.run(&model, &engine, &mut parts).expect("qsa verify");
+    step_and_advance(&engine, &model, &mut cache, &mut seq, prefix);
+    let _ = run_one(&engine, &model, &mut cache, &mut seq, verify, Wanted::All);
     cache
         .advance_model(&model, &engine, &mut seq, &verify[..accepted])
         .expect("qsa partial adv");
     model.clear_verification_scratch();
-    for (k, &tok) in tokens[13..18].iter().enumerate() {
-        let mut parts = [Part {
-            sequence: &mut seq,
-            ids: std::slice::from_ref(&tok),
-            logits: Wanted::Last,
-        }];
-        let g = model
-            .read_logits(
-                &cache
-                    .run(&model, &engine, &mut parts)
-                    .expect("qsa follow")
-                    .expect("logits"),
-            )
-            .expect("read");
-        let rel = max_rel_diff(&g, &want[13 + k]);
-        assert!(rel <= 2e-5, "QSA rollback follow={k}: rel_diff={rel:e}");
-        assert_eq!(argmax(&g), argmax(&want[13 + k]));
-        cache
-            .advance_model(&model, &engine, &mut seq, std::slice::from_ref(&tok))
-            .expect("adv");
-    }
+    check_follow(
+        &engine,
+        &model,
+        &mut cache,
+        &mut seq,
+        &tokens[13..18],
+        &want[13..18],
+        "QSA rollback",
+    );
     cache.finish(seq);
     eprintln!("QSA sparse indexer + partial group-boundary rollback passed");
 }
@@ -960,118 +871,59 @@ fn paged_verify_embed_and_bounds_regressions() {
     let mut cache_b = Conversations::new(&model_mtp, &engine, limits).expect("cache b");
     let mut seq_a = cache_a.begin(&engine, &[0], 64).expect("seq a").sequence;
     let mut seq_b = cache_b.begin(&engine, &[0], 64).expect("seq b").sequence;
-    let _ = cache_a
-        .run(
-            &model_mtp,
-            &engine,
-            &mut [Part {
-                sequence: &mut seq_a,
-                ids: &prefix_a,
-                logits: Wanted::Last,
-            }],
-        )
-        .expect("prefill a");
-    cache_a
-        .advance_model(&model_mtp, &engine, &mut seq_a, &prefix_a)
-        .expect("adv a");
-    let _ = cache_b
-        .run(
-            &model_mtp,
-            &engine,
-            &mut [Part {
-                sequence: &mut seq_b,
-                ids: &prefix_b,
-                logits: Wanted::Last,
-            }],
-        )
-        .expect("prefill b");
-    cache_b
-        .advance_model(&model_mtp, &engine, &mut seq_b, &prefix_b)
-        .expect("adv b");
+    step_and_advance(&engine, &model_mtp, &mut cache_a, &mut seq_a, &prefix_a);
+    step_and_advance(&engine, &model_mtp, &mut cache_b, &mut seq_b, &prefix_b);
     // Interleave Wanted::All verify steps before either commits.
-    let _ = cache_a
-        .run(
-            &model_mtp,
-            &engine,
-            &mut [Part {
-                sequence: &mut seq_a,
-                ids: &verify_a,
-                logits: Wanted::All,
-            }],
-        )
-        .expect("verify a");
-    let _ = cache_b
-        .run(
-            &model_mtp,
-            &engine,
-            &mut [Part {
-                sequence: &mut seq_b,
-                ids: &verify_b,
-                logits: Wanted::All,
-            }],
-        )
-        .expect("verify b");
+    let _ = run_one(
+        &engine,
+        &model_mtp,
+        &mut cache_a,
+        &mut seq_a,
+        &verify_a,
+        Wanted::All,
+    );
+    let _ = run_one(
+        &engine,
+        &model_mtp,
+        &mut cache_b,
+        &mut seq_b,
+        &verify_b,
+        Wanted::All,
+    );
     cache_a
         .advance_model(&model_mtp, &engine, &mut seq_a, &verify_a[..acc_a])
         .expect("partial commit a");
     cache_b
         .advance_model(&model_mtp, &engine, &mut seq_b, &verify_b[..acc_b])
         .expect("partial commit b");
-    for (k, &tok) in follow_a.iter().enumerate() {
-        let logits = cache_a
-            .run(
-                &model_mtp,
-                &engine,
-                &mut [Part {
-                    sequence: &mut seq_a,
-                    ids: std::slice::from_ref(&tok),
-                    logits: Wanted::Last,
-                }],
-            )
-            .expect("follow a")
-            .expect("logits a");
-        let got = model_mtp.read_logits(&logits).expect("read a");
-        let want = &ref_a[prefix_a.len() + acc_a + k];
-        assert!(max_rel_diff(&got, want) <= 2e-5);
-        assert_eq!(argmax(&got), argmax(want));
-        cache_a
-            .advance_model(&model_mtp, &engine, &mut seq_a, std::slice::from_ref(&tok))
-            .expect("adv follow a");
-    }
-    for (k, &tok) in follow_b.iter().enumerate() {
-        let logits = cache_b
-            .run(
-                &model_mtp,
-                &engine,
-                &mut [Part {
-                    sequence: &mut seq_b,
-                    ids: std::slice::from_ref(&tok),
-                    logits: Wanted::Last,
-                }],
-            )
-            .expect("follow b")
-            .expect("logits b");
-        let got = model_mtp.read_logits(&logits).expect("read b");
-        let want = &ref_b[prefix_b.len() + acc_b + k];
-        assert!(max_rel_diff(&got, want) <= 2e-5);
-        assert_eq!(argmax(&got), argmax(want));
-        cache_b
-            .advance_model(&model_mtp, &engine, &mut seq_b, std::slice::from_ref(&tok))
-            .expect("adv follow b");
-    }
+    check_follow(
+        &engine,
+        &model_mtp,
+        &mut cache_a,
+        &mut seq_a,
+        &follow_a,
+        &ref_a[prefix_a.len() + acc_a..],
+        "cache a",
+    );
+    check_follow(
+        &engine,
+        &model_mtp,
+        &mut cache_b,
+        &mut seq_b,
+        &follow_b,
+        &ref_b[prefix_b.len() + acc_b..],
+        "cache b",
+    );
 
     // Wanted::Last step followed by partial advance_model must fail cleanly.
-    let _ = cache_a
-        .run(
-            &model_mtp,
-            &engine,
-            &mut [Part {
-                sequence: &mut seq_a,
-                ids: &[51, 52, 53, 54, 55],
-                logits: Wanted::Last,
-            }],
-        )
-        .expect("run wanted last");
+    let _ = run_one(
+        &engine,
+        &model_mtp,
+        &mut cache_a,
+        &mut seq_a,
+        &[51, 52, 53, 54, 55],
+        Wanted::Last,
+    );
     assert!(cache_a
         .advance_model(&model_mtp, &engine, &mut seq_a, &[51, 52])
         .is_err());
@@ -1127,7 +979,6 @@ fn paged_verify_embed_and_bounds_regressions() {
         accepted: 2,
         prev_tokens: [0, 0],
         states: &[],
-        layer_aux: Vec::new(),
     };
     assert!(stub.commit_partial_states(&engine, commit).is_err());
 }

@@ -23,43 +23,7 @@ fn dr_sigmoid(x: vec4<f32>) -> vec4<f32> {
     return vec4<f32>(1.0) / (vec4<f32>(1.0) + exp(-clamp(x, vec4<f32>(-80.0), vec4<f32>(80.0))));
 }
 
-// --- 1. The causal convolution of every channel, then silu ---
-// out[t][c] = silu(sum_k w[k][c] x[t - (DR_TAPS - 1) + k][c])
-@group(0) @binding(0) var<storage, read> dc_x: array<vec4<f32>>; // [rows, channels]
-@group(0) @binding(1) var<storage, read> dc_w: array<vec4<f32>>; // [DR_TAPS, channels]
-@group(0) @binding(2) var<storage, read_write> dc_state: array<vec4<f32>>; // [places, DR_TAPS - 1, channels], the oldest input first
-@group(0) @binding(3) var<storage, read_write> dc_out: array<vec4<f32>>; // [rows, channels]
-@group(0) @binding(4) var<storage, read> dc_table: array<vec4<u32>>;
-@group(0) @binding(5) var<uniform> dc_params: vec4<u32>; // channels / 4
-
-// One workgroup per 256 channels of a sequence.
-@compute @workgroup_size(64)
-fn delta_conv(@builtin(local_invocation_index) lid: u32, @builtin(workgroup_id) wg: vec3<u32>) {
-    let channels = dc_params.x;
-    let c = wg.x * 64u + lid;
-    if (c >= channels) { return; }
-    let own = dc_table[wg.y];
-    let fresh = own.z == DR_NONE;
-    let state = select(own.z, own.w, fresh) * (DR_TAPS - 1u) * channels + c;
-    let after = own.w * (DR_TAPS - 1u) * channels + c;
-    var w: array<vec4<f32>, DR_TAPS>;
-    // The inputs that the convolution sees, the oldest first.
-    var past: array<vec4<f32>, DR_TAPS>;
-    for (var k = 0u; k < DR_TAPS; k++) { w[k] = dc_w[k * channels + c]; }
-    for (var k = 1u; k < DR_TAPS; k++) {
-        past[k] = select(dc_state[state + (k - 1u) * channels], vec4<f32>(0.0), fresh);
-    }
-    for (var t = own.x; t < own.x + own.y; t++) {
-        for (var k = 1u; k < DR_TAPS; k++) { past[k - 1u] = past[k]; }
-        past[DR_TAPS - 1u] = dc_x[t * channels + c];
-        var sum = vec4<f32>(0.0);
-        for (var k = 0u; k < DR_TAPS; k++) { sum += w[k] * past[k]; }
-        dc_out[t * channels + c] = dr_silu(sum);
-    }
-    for (var k = 1u; k < DR_TAPS; k++) { dc_state[after + (k - 1u) * channels] = past[k]; }
-}
-
-// --- 2. The gated delta rule ---
+// --- 1. The gated delta rule ---
 // Per value head and row, with the state S of shape [DR_VALUES, DR_K4 * 4], its
 // key k and query q of length 1 and its value v:
 //   S = S * exp(-a_head * softplus(a + dt_head))

@@ -182,8 +182,6 @@ pub struct PartialStateCommit<'a> {
     pub prev_tokens: [u32; 2],
     /// State tensors `[places, values]` for each [`StateShape`] layer.
     pub states: &'a [[UnifiedTensor; 2]],
-    /// Auxiliary per-page f32 tensor and physical page IDs for each [`LayerShape`] layer.
-    pub layer_aux: Vec<(Option<&'a UnifiedTensor>, Vec<u32>)>,
 }
 
 /// A head that proposes the next tokens of a sequence in one pass over a block: the
@@ -224,6 +222,11 @@ pub trait Drafter {
 
     /// The proposals of each block, at most `block() - 1`, from the values read back.
     fn choose(&self, last: &[u32], read: &[Vec<f32>]) -> Vec<Vec<Proposal>>;
+
+    /// Minimum concurrent active replies required before proposing draft tokens.
+    fn min_active_replies(&self) -> usize {
+        1
+    }
 }
 
 /// A token that a draft head proposes.
@@ -850,6 +853,34 @@ impl Conversations {
         StateRows::new(&self.cache.homes[0].ctx, &spans).map(Some)
     }
 
+    /// Builds [`PagedRows`] per layer group matching `runs`, using `make_spans` to collect
+    /// each group's [`SpanAt`] entries.
+    fn group_rows(
+        &self,
+        runs: impl Fn(usize) -> bool,
+        make_spans: impl Fn(usize, &mut Vec<u32>) -> Vec<SpanAt>,
+    ) -> Result<Vec<Option<PagedRows>>, String> {
+        self.cache
+            .layout
+            .shapes
+            .iter()
+            .enumerate()
+            .map(|(g, shape)| {
+                if !runs(g) {
+                    return Ok(None);
+                }
+                let mut pages = Vec::new();
+                let spans = make_spans(g, &mut pages);
+                if spans.is_empty() {
+                    return Ok(None);
+                }
+                let spans: Vec<_> = spans.iter().map(|s| s.span(&pages)).collect();
+                let ctx = &self.cache.homes[shape.device].ctx;
+                PagedRows::new(ctx, &spans, shape.window, (shape.heads, shape.head_dim)).map(Some)
+            })
+            .collect()
+    }
+
     /// The rows of the next tokens of `parts`, as many of each as its number says, for the
     /// groups of layers that `runs` names.
     fn rows(
@@ -858,31 +889,13 @@ impl Conversations {
         block: bool,
         runs: impl Fn(usize) -> bool,
     ) -> Result<Vec<Option<PagedRows>>, String> {
-        let one = |(g, shape): (usize, &LayerShape)| {
-            if !runs(g) {
-                return Ok(None);
-            }
-            let mut pages = Vec::new();
-            let spans: Vec<SpanAt> = parts
+        self.group_rows(runs, |g, pages| {
+            parts
                 .iter()
-                .map(|&(sequence, rows)| self.book.rows(sequence, (g, rows, block), &mut pages))
+                .map(|&(seq, rows)| self.book.rows(seq, (g, rows, block), pages))
                 .filter(|s| !s.is_empty())
-                .collect();
-            if spans.is_empty() {
-                return Ok(None);
-            }
-            let spans: Vec<_> = spans.iter().map(|s| s.span(&pages)).collect();
-            let heads = (shape.heads, shape.head_dim);
-            let ctx = &self.cache.homes[shape.device].ctx;
-            PagedRows::new(ctx, &spans, shape.window, heads).map(Some)
-        };
-        self.cache
-            .layout
-            .shapes
-            .iter()
-            .enumerate()
-            .map(one)
-            .collect()
+                .collect()
+        })
     }
 
     /// Per-depth `B`-row causal [`PagedRows`] for an autoregressive [`Drafter`].
@@ -894,34 +907,16 @@ impl Conversations {
     ) -> Result<Vec<Vec<Option<PagedRows>>>, String> {
         (0..depths)
             .map(|depth| {
-                self.cache
-                    .layout
-                    .shapes
-                    .iter()
-                    .enumerate()
-                    .map(|(g, shape)| {
-                        if !runs(g) {
-                            return Ok(None);
-                        }
-                        let mut pages = Vec::new();
-                        let spans: Vec<SpanAt> = sequences
-                            .iter()
-                            .map(|sequence| {
-                                let base = if self.cache.layout.groups[g].draft {
-                                    sequence.len() - 1
-                                } else {
-                                    sequence.len()
-                                };
-                                self.book
-                                    .rows_at(sequence, (g, base + depth, 1, false), &mut pages)
-                            })
-                            .collect();
-                        let spans: Vec<_> = spans.iter().map(|s| s.span(&pages)).collect();
-                        let heads = (shape.heads, shape.head_dim);
-                        let ctx = &self.cache.homes[shape.device].ctx;
-                        PagedRows::new(ctx, &spans, shape.window, heads).map(Some)
-                    })
-                    .collect()
+                self.group_rows(&runs, |g, pages| {
+                    let lag = usize::from(self.cache.layout.groups[g].draft);
+                    sequences
+                        .iter()
+                        .map(|seq| {
+                            self.book
+                                .rows_at(seq, (g, seq.len() - lag + depth, 1, false), pages)
+                        })
+                        .collect()
+                })
             })
             .collect()
     }
@@ -1021,21 +1016,19 @@ impl Conversations {
             if depths == 0 {
                 return Ok(Vec::new());
             }
-            let total = blocks.len();
-            let active_indices: Vec<usize> = blocks
+            let active: Vec<usize> = blocks
                 .iter()
                 .enumerate()
-                .filter(|(_, (s, _))| !s.is_empty())
-                .map(|(i, _)| i)
+                .filter_map(|(i, (s, _))| (!s.is_empty()).then_some(i))
                 .collect();
-            if active_indices.is_empty() {
+            if active.is_empty() {
                 return Ok(Vec::new());
             }
-            for &idx in &active_indices {
+            for &idx in &active {
                 self.book.extend(blocks[idx].0, depths);
             }
-            let active_last: Vec<u32> = active_indices.iter().map(|&i| blocks[i].1).collect();
-            let seqs: Vec<&Sequence> = active_indices.iter().map(|&i| &*blocks[i].0).collect();
+            let active_last: Vec<u32> = active.iter().map(|&i| blocks[i].1).collect();
+            let seqs: Vec<&Sequence> = active.iter().map(|&i| &*blocks[i].0).collect();
             let state_parts: Vec<(&Sequence, usize)> = seqs.iter().map(|&s| (s, 1)).collect();
             let states = self.state_rows(&state_parts)?;
             let draft_depths = self.draft_depth_rows(&seqs, depths, runs)?;
@@ -1053,41 +1046,42 @@ impl Conversations {
                 positions: &positions,
             };
             let active_out = no_grad(|| drafter.draft_step(engine, &active_last, step))?;
-            if active_indices.len() == total {
+            if active.len() == blocks.len() {
                 return Ok(active_out);
             }
             let ctx = &self.cache.homes[0].ctx;
-            let mut scattered = Vec::with_capacity(active_out.len());
-            for tensor in active_out {
-                if tensor.shape.len() != 2
-                    || tensor.shape[0] != active_indices.len()
-                    || tensor.dtype != DType::FP32
-                {
-                    return Err(format!(
-                        "autoregressive drafter returned unexpected tensor shape {:?} ({:?}) for {} active sequences",
-                        tensor.shape,
-                        tensor.dtype,
-                        active_indices.len()
-                    ));
-                }
-                let row_elems = tensor.shape[1];
-                let row_bytes = row_elems
-                    .checked_mul(DType::FP32.size_bytes())
-                    .ok_or_else(|| "drafter output row bytes overflow".to_string())?;
-                let full = UnifiedTensor::zeros(ctx, &[total, row_elems]);
-                for (src_row, &dst_row) in active_indices.iter().enumerate() {
-                    engine.copy_tensor_slice(
-                        ctx,
-                        &tensor,
-                        src_row * row_bytes,
-                        &full,
-                        dst_row * row_bytes,
-                        row_bytes,
-                    );
-                }
-                scattered.push(full);
-            }
-            return Ok(scattered);
+            return active_out
+                .into_iter()
+                .map(|tensor| {
+                    if tensor.shape.len() != 2
+                        || tensor.shape[0] != active.len()
+                        || tensor.dtype != DType::FP32
+                    {
+                        return Err(format!(
+                            "unexpected drafter shape {:?} ({:?}) for {} active sequences",
+                            tensor.shape,
+                            tensor.dtype,
+                            active.len()
+                        ));
+                    }
+                    let row_elems = tensor.shape[1];
+                    let row_bytes = row_elems
+                        .checked_mul(4)
+                        .ok_or_else(|| "drafter output row bytes overflow".to_string())?;
+                    let full = UnifiedTensor::zeros(ctx, &[blocks.len(), row_elems]);
+                    for (src_row, &dst_row) in active.iter().enumerate() {
+                        engine.copy_tensor_slice(
+                            ctx,
+                            &tensor,
+                            src_row * row_bytes,
+                            &full,
+                            dst_row * row_bytes,
+                            row_bytes,
+                        );
+                    }
+                    Ok(full)
+                })
+                .collect();
         }
         let last: Vec<u32> = blocks.iter().map(|(_, id)| *id).collect();
         let rows = drafter.block();
@@ -1143,18 +1137,6 @@ impl Conversations {
             let [from, to] = sequence
                 .states()
                 .ok_or_else(|| "a sequence was not begun in this cache".to_string())?;
-            let layer_aux = self
-                .cache
-                .layout
-                .layers
-                .iter()
-                .map(|&(group, column)| {
-                    let pool = self.cache.layout.groups[group].pool;
-                    let aux = self.cache.aux_pools[pool][column].as_ref();
-                    let pages = self.book.sequence_pages(sequence, group);
-                    (aux, pages)
-                })
-                .collect();
             let commit = PartialStateCommit {
                 cache_id: self.cache_id,
                 verify_gen,
@@ -1164,7 +1146,6 @@ impl Conversations {
                 accepted,
                 prev_tokens: self.prev_tokens_of(sequence),
                 states: &self.cache.states.tensors,
-                layer_aux,
             };
             no_grad(|| model.commit_partial_states(engine, commit))?;
             sequence.ran(accepted);

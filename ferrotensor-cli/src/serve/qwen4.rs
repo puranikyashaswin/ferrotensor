@@ -26,12 +26,7 @@ use crate::reply_text::stable_tail;
 use crate::{unmet, KvCacheDtype, Result};
 use ferrotensor_backend::{ComputeEngine, DType, WgpuContext};
 use ferrotensor_graph::paged::{CacheLimits, Conversations, Drafter, PagedModel};
-use ferrotensor_graph::qwen4::{
-    DirSource, PackSource, Qwen4Model, Qwen4PagedModel, Qwen4PagedOptions, Qwen4Source,
-    SidecarSource, Trace,
-};
-use ferrotensor_loader::q4pack::{Encoding, Q4Pack};
-use ferrotensor_loader::q8side::Q8Sidecar;
+use ferrotensor_graph::qwen4::{Qwen4Model, Qwen4PagedModel, Qwen4PagedOptions, Trace};
 use ferrotensor_loader::qwen4_config::Qwen4Config;
 use ferrotensor_loader::{Sampler, Tokenizer};
 use prompt_cache::{mib, system_block_end, PromptCache};
@@ -197,7 +192,7 @@ pub(super) async fn run(args: ServeArgs, input: Qwen4Input, listener: TcpListene
     let tokenizer = qwen4_run::load_tokenizer(&input)?;
     let sidecar = qwen4_run::sidecar_path(&input, &args.qwen4);
     let gpu = qwen4_run::selected_gpu_memory(&args.qwen4);
-    let want_draft = !args.no_draft && config.mtp_layers == 1;
+    let want_draft = !args.no_draft && config.mtp_layers == 1 && args.max_batch > 1;
     let paged_flags = args.prompt_cache.is_none()
         && args.qwen4.skip_experts == 0.0
         && args.qwen4.experts_per_token.is_none()
@@ -211,10 +206,23 @@ pub(super) async fn run(args: ServeArgs, input: Qwen4Input, listener: TcpListene
         sidecar.as_deref(),
         want_draft,
     )?;
+    let name = match &input {
+        Qwen4Input::Pack(path) => pack_name(path),
+        Qwen4Input::Dir(_) => model_name(&args.model.model),
+    };
+    let defaults = Defaults::from_args(
+        &args.sampling,
+        &Released::default(),
+        args.max_tokens_cap,
+        Template::Qwen4,
+    )?;
     if paged_flags && all_experts_fit_vram(fit_bytes, gpu.bytes) {
-        return run_paged(args, input, config, tokenizer, sidecar, gpu, listener).await;
+        return run_paged(
+            args, input, config, tokenizer, sidecar, gpu, listener, name, defaults,
+        )
+        .await;
     }
-    if paged_flags && !all_experts_fit_vram(fit_bytes, gpu.bytes) {
+    if paged_flags {
         let vram_desc = if gpu.assumed {
             format!(
                 "{} MiB assumed VRAM (pass --vram-mib to override)",
@@ -262,16 +270,6 @@ pub(super) async fn run(args: ServeArgs, input: Qwen4Input, listener: TcpListene
         )),
         None => None,
     };
-    let name = match &input {
-        Qwen4Input::Pack(path) => pack_name(path),
-        Qwen4Input::Dir(_) => model_name(&args.model.model),
-    };
-    let defaults = Defaults::from_args(
-        &args.sampling,
-        &Released::default(),
-        args.max_tokens_cap,
-        Template::Qwen4,
-    )?;
     let addr = listener.local_addr()?;
     let (queue, jobs) = sync_channel(QUEUE_DEPTH);
     let counter = Counter::OneByOne(queue);
@@ -316,38 +314,19 @@ fn estimate_resident_bytes(
 ) -> Result<u64> {
     match input {
         Qwen4Input::Pack(path) => {
-            let pack = Q4Pack::open(path).map_err(|e| unmet(e.to_string()))?;
-            let entry = match pack.geometry().encoding {
-                Encoding::Q4 { .. } => pack.geometry().entry_bytes as u64,
-                _ => (3 * config.moe_inter * config.hidden * 2) as u64,
-            };
-            let saved = if hyper_q4 {
-                qwen4_run::hyper_q4_saving(&pack)
-            } else {
-                0
-            };
-            let added = match sidecar {
-                Some(file) => qwen4_run::sidecar_extra_bytes(
-                    &Q8Sidecar::open(file).map_err(|e| unmet(e.to_string()))?,
-                ),
-                None => 0,
-            };
+            let (dense, entry, embed_bytes) =
+                qwen4_run::pack_weight_sizes(path, config, hyper_q4, sidecar)?;
             let routed = (config.layers as u64)
                 .saturating_mul(config.experts as u64)
                 .saturating_mul(entry);
-            // `pack.resident_bytes()` already includes non-streamed MTP draft tensors
-            // (including `mtp.layers.0.mlp.experts.*`), while `model.embed_tokens.weight`
-            // is streamed and only uploaded to GPU when MTP drafting is active.
+            // `pack.resident_bytes()` already includes non-streamed MTP draft tensors,
+            // while `model.embed_tokens.weight` is only uploaded when MTP drafting is active.
             let embed = if want_draft && config.mtp_layers == 1 {
-                pack.tensor("model.embed_tokens.weight")
-                    .map_or(0, |t| t.bytes)
+                embed_bytes
             } else {
                 0
             };
-            Ok((pack.resident_bytes().saturating_add(added))
-                .saturating_sub(saved)
-                .saturating_add(routed)
-                .saturating_add(embed))
+            Ok(dense.saturating_add(routed).saturating_add(embed))
         }
         Qwen4Input::Dir(_) => Ok(estimate_dir_resident_bytes(config, f32_weights, want_draft)),
     }
@@ -356,82 +335,55 @@ fn estimate_resident_bytes(
 /// Estimates resident GPU weight bytes for a safetensors directory checkpoint.
 fn estimate_dir_resident_bytes(config: &Qwen4Config, f32_weights: bool, want_draft: bool) -> u64 {
     const MAX_FLOAT_GPU_EMBED: u64 = 16 << 20;
-    let h = config.hidden as u64;
-    let dense_elem_bytes = if f32_weights { 4u64 } else { 2u64 };
-    let draft_layers = u64::from(want_draft && config.mtp_layers == 1);
-    let total_layers = (config.layers as u64).saturating_add(draft_layers);
-    // Routed and shared experts are always decoded into f16 slots for directory checkpoints.
-    let experts = total_layers
-        .saturating_mul(config.experts as u64)
-        .saturating_mul(
-            (config.moe_inter as u64)
-                .saturating_mul(h)
-                .saturating_mul(6),
-        );
-    let shared = total_layers.saturating_mul(
-        (config.shared_inter as u64)
-            .saturating_mul(h)
-            .saturating_mul(6),
-    );
-    let head = (config.vocab as u64)
+    let (h, b) = (config.hidden as u64, if f32_weights { 4u64 } else { 2u64 });
+    let draft = u64::from(want_draft && config.mtp_layers == 1);
+    let layers = config.layers as u64;
+    let total_layers = layers.saturating_add(draft);
+    // Routed and shared experts decode into f16 slots for directory checkpoints.
+    let expert_f16 = (config.experts as u64)
+        .saturating_mul(config.moe_inter as u64)
+        .saturating_add(config.shared_inter as u64)
         .saturating_mul(h)
-        .saturating_mul(dense_elem_bytes);
-    let dense_approx = (config.layers as u64)
-        .saturating_mul(h)
-        .saturating_mul(h)
+        .saturating_mul(6)
+        .saturating_mul(total_layers);
+    let vocab_elems = (config.vocab as u64).saturating_mul(h);
+    let dense = layers
         .saturating_mul(4)
-        .saturating_mul(dense_elem_bytes);
-    let draft_dense = if draft_layers > 0 {
-        h.saturating_mul(h)
-            .saturating_mul(6)
-            .saturating_mul(dense_elem_bytes)
-    } else {
+        .saturating_add(draft.saturating_mul(6))
+        .saturating_mul(h)
+        .saturating_mul(h)
+        .saturating_add(vocab_elems)
+        .saturating_mul(b);
+    let draft_embed = if draft == 0 {
         0
-    };
-    let draft_embed = if draft_layers > 0 {
-        let elems = (config.vocab as u64).saturating_mul(h);
-        if elems <= MAX_FLOAT_GPU_EMBED {
-            elems.saturating_mul(dense_elem_bytes)
-        } else {
-            // Draft-only Q4 table: 0.5 bytes/code plus f16 (scale, min) per 64-weight group.
-            let q4_codes = elems / 2;
-            let q4_scales = elems.div_ceil(64).saturating_mul(4);
-            q4_codes.saturating_add(q4_scales)
-        }
+    } else if vocab_elems <= MAX_FLOAT_GPU_EMBED {
+        vocab_elems.saturating_mul(b)
     } else {
-        0
+        (vocab_elems / 2).saturating_add(vocab_elems.div_ceil(64).saturating_mul(4))
     };
-    experts
-        .saturating_add(shared)
-        .saturating_add(head)
-        .saturating_add(dense_approx)
-        .saturating_add(draft_dense)
-        .saturating_add(draft_embed)
+    expert_f16.saturating_add(dense).saturating_add(draft_embed)
 }
 
 /// Minimum bytes needed for one page of every layer plus double-buffered states.
 fn min_paged_cache_bytes(model: &dyn PagedModel, dtype: DType) -> Result<u64> {
-    let shapes = model.layer_shapes().map_err(unmet)?;
-    let states = model.state_shapes();
-    let kv_min = shapes.iter().fold(0u64, |acc, s| {
-        let kv = (ferrotensor_backend::PAGE as u64)
-            .saturating_mul(s.kv_heads as u64)
-            .saturating_mul(s.head_dim as u64)
-            .saturating_mul(dtype.size_bytes() as u64)
-            .saturating_mul(2);
-        let aux = (s.page_aux_f32 as u64).saturating_mul(4);
-        acc.saturating_add(kv).saturating_add(aux)
+    let kv_min = model
+        .layer_shapes()
+        .map_err(unmet)?
+        .iter()
+        .fold(0u64, |acc, s| {
+            let kv = (ferrotensor_backend::PAGE as u64)
+                .saturating_mul(s.kv_heads as u64)
+                .saturating_mul(s.head_dim as u64)
+                .saturating_mul(dtype.size_bytes() as u64 * 2);
+            acc.saturating_add(kv)
+                .saturating_add((s.page_aux_f32 as u64).saturating_mul(4))
+        });
+    let state_min = model.state_shapes().iter().fold(0u64, |acc, s| {
+        let one = (s.values[0] as u64)
+            .saturating_add(s.values[1] as u64)
+            .saturating_mul(8);
+        acc.saturating_add(one)
     });
-    let state_min = if states.is_empty() {
-        0
-    } else {
-        states.iter().fold(0u64, |acc, s| {
-            let one = (s.values[0] as u64)
-                .saturating_add(s.values[1] as u64)
-                .saturating_mul(4);
-            acc.saturating_add(one.saturating_mul(2))
-        })
-    };
     Ok(kv_min.saturating_add(state_min))
 }
 
@@ -510,6 +462,10 @@ fn all_experts_fit_vram(weight_bytes: u64, gpu_bytes: u64) -> bool {
 }
 
 /// Runs the multi-conversation paged server for a Qwen4 model whose experts fit in VRAM.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "pre-resolved server setup from run()"
+)]
 async fn run_paged(
     args: ServeArgs,
     input: Qwen4Input,
@@ -518,6 +474,8 @@ async fn run_paged(
     sidecar: Option<std::path::PathBuf>,
     gpu: qwen4_run::GpuMemory,
     listener: TcpListener,
+    name: String,
+    defaults: Defaults,
 ) -> Result<()> {
     let positions = args.qwen4.context;
     let ctx = Arc::new(
@@ -530,28 +488,12 @@ async fn run_paged(
     );
     let engine = Arc::new(ComputeEngine::new(&ctx));
     eprintln!("device: {}", ctx.adapter_info());
-    let source: Arc<dyn Qwen4Source> = match &input {
-        Qwen4Input::Dir(dir) => Arc::new(DirSource::open(dir)?),
-        Qwen4Input::Pack(path) => Arc::new(PackSource::open(path)?),
-    };
-    let source: Arc<dyn Qwen4Source> = match &sidecar {
-        Some(path) => {
-            let with = SidecarSource::open(source, path).map_err(|e| unmet(e.to_string()))?;
-            eprintln!(
-                "q8 sidecar: {} ({} matrices at 8 bits, {} MiB)",
-                path.display(),
-                with.tensors(),
-                with.bytes() >> 20
-            );
-            Arc::new(with)
-        }
-        None => source,
-    };
+    let source = qwen4_run::open_source(&input, sidecar.as_deref())?;
     let options = Qwen4PagedOptions {
         f16_weights: !args.model.f32_weights,
         positions,
         q4_hyper: args.qwen4.hyper_q4,
-        draft: !args.no_draft,
+        draft: !args.no_draft && args.max_batch > 1,
         ..Qwen4PagedOptions::default()
     };
     let model = Qwen4PagedModel::load(ctx.clone(), &engine, config.clone(), source, options)
@@ -602,22 +544,12 @@ async fn run_paged(
         limits.bytes as f64 / (1u64 << 20) as f64,
         cache.state_places().unwrap_or(0),
         if model.has_mtp() {
-            ", MTP drafting on"
+            ", MTP drafting on (batch >= 2)"
         } else {
             ""
         }
     );
     let (stop, turn, special_tags) = resolve_qwen4_markers(&tokenizer, config.eos)?;
-    let name = match &input {
-        Qwen4Input::Pack(path) => pack_name(path),
-        Qwen4Input::Dir(_) => model_name(&args.model.model),
-    };
-    let defaults = Defaults::from_args(
-        &args.sampling,
-        &Released::default(),
-        args.max_tokens_cap,
-        Template::Qwen4,
-    )?;
     let addr = listener.local_addr()?;
     let (queue, asks) = sync_channel::<Asked>(QUEUE_DEPTH);
     let desk = Desk::new(
@@ -689,7 +621,7 @@ struct Generated {
     client_gone: bool,
 }
 
-/// Adapts Qwen4's tool-call reply parser onto the shared OpenAI reply transport.
+/// Adapts Qwen4's tool-call reply parser onto the shared HTTP chat reply transport.
 struct Output<'a> {
     transport: ReplyTransport<'a>,
     parser: ReplyParser,

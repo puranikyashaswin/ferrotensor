@@ -125,7 +125,6 @@ pub(super) struct PleConvShape {
 
 /// The kernels for one shape.
 pub(super) struct DeltaRowKernels {
-    conv: Kernel,
     rule: Kernel,
     norm: Kernel,
 }
@@ -173,8 +172,8 @@ impl DeltaShape {
     pub(super) fn source(self) -> String {
         let k4 = self.key_dim / 4;
         let shape = format!(
-            "const DR_K4: u32 = {k4}u;\nconst DR_VALUES: u32 = {}u;\nconst DR_TAPS: u32 = {}u;",
-            self.value_dim, self.taps
+            "const DR_K4: u32 = {k4}u;\nconst DR_VALUES: u32 = {}u;",
+            self.value_dim
         );
         let lines = |line: &dyn Fn(u32) -> String| {
             (0..k4).fold(String::new(), |mut all, n| {
@@ -267,7 +266,8 @@ impl ComputeEngine {
         dims: DeltaDims,
         taps: usize,
     ) -> Result<(), String> {
-        self.delta_row_kernels(ctx, dims, taps).map(|_| ())
+        self.delta_row_kernels(ctx, dims, taps)?;
+        self.ple_conv_rows_ready(ctx, taps, 1)
     }
 
     fn delta_row_kernels(
@@ -291,7 +291,6 @@ impl ComputeEngine {
                 ctx.catch_errors(|| ctx.shader_checks().module(&ctx.device, "delta_rows", src))?;
             ctx.catch_errors(|| {
                 Arc::new(DeltaRowKernels {
-                    conv: Kernel::new(ctx, &module, "delta_conv"),
                     rule: Kernel::new(ctx, &module, "delta_rule"),
                     norm: Kernel::new(ctx, &module, "delta_norm"),
                 })
@@ -365,27 +364,15 @@ impl ComputeEngine {
         state: &UnifiedTensor,
         out: &UnifiedTensor,
     ) -> Result<(), String> {
-        let channels = dims.channels();
-        holds("the convolution's input", x, rows.rows * channels)?;
-        holds("the convolution's weight", weight, taps * channels)?;
-        holds("the convolution's output", out, rows.rows * channels)?;
-        rows.reach("the convolution's state", state, (taps - 1) * channels)?;
-        let kernels = self.delta_row_kernels(ctx, dims, taps)?;
-        let params = uniform(ctx, bytemuck::cast_slice(&[to_u32(channels / 4)?, 0, 0, 0]));
-        self.run(
+        DeltaShape::of(dims, taps)?;
+        self.ple_conv_rows(
             ctx,
-            &kernels.conv,
-            &[
-                (0, x.buffer()),
-                (1, weight.buffer()),
-                (2, state.buffer()),
-                (3, out.buffer()),
-                (4, rows.table.buffer()),
-                (5, &params),
-            ],
-            (to_u32(channels.div_ceil(256))?, to_u32(rows.sequences)?, 1),
-        );
-        Ok(())
+            rows,
+            (taps, 1, dims.channels()),
+            (x, weight),
+            state,
+            out,
+        )
     }
 
     /// Multi-sequence causal dilated depthwise convolution of every channel of `x`
@@ -486,36 +473,11 @@ impl ComputeEngine {
     }
 
     /// The norm of every head of `x` (`[rows, value heads, value_dim]`) with the weights
-    /// `weight` (`[value_dim]`), times the silu of `z`: `weight x / sqrt(mean(x^2) + eps)
-    /// silu(z)`.
+    /// `weight` (`[value_dim]`), times `act(z)`: `weight x / sqrt(mean(x^2) + eps) * act(z)`.
     ///
     /// # Errors
     /// As [`delta_conv`](Self::delta_conv).
     pub fn delta_norm(
-        &self,
-        ctx: &WgpuContext,
-        rows: &StateRows,
-        (dims, taps): (DeltaDims, usize),
-        (x, z): (&UnifiedTensor, &UnifiedTensor),
-        (weight, eps): (&UnifiedTensor, f32),
-        out: &UnifiedTensor,
-    ) -> Result<(), String> {
-        self.delta_norm_with(
-            ctx,
-            rows,
-            (dims, taps),
-            (x, z),
-            (weight, eps, GateAct::Silu),
-            out,
-        )
-    }
-
-    /// [`delta_norm`](Self::delta_norm) with an explicit gate activation (`Silu` or
-    /// `Sigmoid`).
-    ///
-    /// # Errors
-    /// As [`delta_conv`](Self::delta_conv).
-    pub fn delta_norm_with(
         &self,
         ctx: &WgpuContext,
         rows: &StateRows,

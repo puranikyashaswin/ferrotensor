@@ -225,6 +225,7 @@ jobs:
         run: >
           cargo test --release -p ferrotensor-graph
           --test qwen4_layers --test qwen4_model --test qwen4_trace
+          --test qwen4_gpu_routing --test qwen4_paged
           -- --ignored --test-threads=1
           --skip chunked_prompts_past_the_dense_limit
           --skip a_saved_state_gives_the_logits_of_the_run_it_came_from

@@ -46,21 +46,16 @@ fn the_best_values_of_a_row_are_found_with_the_sum_of_the_row() {
         logits[2 * size + 1] = -900.0;
         let t = UnifiedTensor::new(&ctx, &logits, &[asks.len(), size]);
         let out = engine.top_logits(&ctx, &t, &asks, cap).unwrap();
-        let ids_buf = UnifiedTensor::empty(&ctx, &[asks.len()]);
-        engine
-            .top_logits_pick(&ctx, &out, asks.len(), &ids_buf)
-            .unwrap();
-        let picked_ids: Vec<u32> = pollster::block_on(ids_buf.to_vec(&ctx))
-            .unwrap()
-            .into_iter()
-            .map(f32::to_bits)
-            .collect();
         let raw_words = pollster::block_on(out.to_vec(&ctx)).unwrap();
         let best_rows = TopRow::parse_best(&raw_words);
         let rows = TopRow::parse(&raw_words);
         assert_eq!(rows.len(), asks.len());
-        for (picked, best) in picked_ids.iter().zip(&best_rows) {
-            assert_eq!(Some(*picked), best.map(|b| b.0), "{size}");
+        for (best, row) in best_rows.iter().zip(&rows) {
+            assert_eq!(
+                best.map(|b| (b.0, b.1)),
+                row.as_ref().map(|r| r.entries[0]),
+                "{size}"
+            );
         }
         for ((row, ask), logits) in rows.iter().zip(&asks).zip(logits.chunks(size)) {
             let row = row.as_ref().unwrap();

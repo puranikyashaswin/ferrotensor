@@ -1765,6 +1765,33 @@ fn rows_calls_give_the_one_row_calls_within_rounding() {
     }
 }
 
+fn routed_ref_row(
+    routed_pool: &RowsPool,
+    shared_pool: Option<(&RowsPool, usize, bool)>,
+    xr: &[f32],
+    row_logits: &[f32],
+    shared_gate: Option<f64>,
+    (hidden, moe_inter, shared_inter, k): (usize, usize, usize, usize),
+    (norm_topk_prob, routed_is_f16): (bool, bool),
+) -> Vec<f64> {
+    let routed = moe_route(row_logits, k, norm_topk_prob).unwrap();
+    let mut sum = vec![0.0f64; hidden];
+    for (&e, &w) in routed.experts.iter().zip(&routed.weights) {
+        let y = routed_pool.reference(e as usize, xr, hidden, moe_inter, routed_is_f16);
+        for (s, yv) in sum.iter_mut().zip(y) {
+            *s += f64::from(w) * yv;
+        }
+    }
+    if let (Some((sp, s_idx, shared_is_f16)), Some(gate_dot)) = (shared_pool, shared_gate) {
+        let sg = 1.0 / (1.0 + (-gate_dot.clamp(-40.0, 40.0)).exp());
+        let sy = sp.reference(s_idx, xr, hidden, shared_inter, shared_is_f16);
+        for (s, yv) in sum.iter_mut().zip(sy) {
+            *s += sg * yv;
+        }
+    }
+    sum
+}
+
 #[test]
 #[ignore = "needs a GPU"]
 fn moe_block_routed_rows_matches_host_routing_without_readbacks() {
@@ -1900,34 +1927,23 @@ fn moe_block_routed_rows_matches_host_routing_without_readbacks() {
 
         // Independent f64 reference from the GPU router logits and decoded expert weights.
         let mut ref_f64 = Vec::with_capacity(rows * hidden);
-        let routed_is_f16 = routed_group.is_none();
-        let shared_is_f16 = shared_group.is_none();
+        let (routed_is_f16, shared_is_f16) = (routed_group.is_none(), shared_group.is_none());
         for r in 0..rows {
             let xr = &x[r * hidden..(r + 1) * hidden];
-            let routed = moe_route(
-                &logits_host[r * experts..(r + 1) * experts],
-                k,
-                norm_topk_prob,
-            )
-            .unwrap();
-            let mut sum = vec![0.0f64; hidden];
-            for (&e, &w) in routed.experts.iter().zip(&routed.weights) {
-                let y = routed_pool.reference(e as usize, xr, hidden, moe_inter, routed_is_f16);
-                for (s, yv) in sum.iter_mut().zip(y) {
-                    *s += f64::from(w) * yv;
-                }
-            }
             let gate_dot: f64 = xr
                 .iter()
                 .zip(&shared_gate_w)
                 .map(|(&a, &b)| f64::from(a) * f64::from(b))
                 .sum();
-            let sg = 1.0 / (1.0 + (-gate_dot.clamp(-40.0, 40.0)).exp());
-            let sy = shared_pool.reference(0, xr, hidden, shared_inter, shared_is_f16);
-            for (s, yv) in sum.iter_mut().zip(sy) {
-                *s += sg * yv;
-            }
-            ref_f64.extend(sum);
+            ref_f64.extend(routed_ref_row(
+                &routed_pool,
+                Some((&shared_pool, 0, shared_is_f16)),
+                xr,
+                &logits_host[r * experts..(r + 1) * experts],
+                Some(gate_dot),
+                (hidden, moe_inter, shared_inter, k),
+                (norm_topk_prob, routed_is_f16),
+            ));
         }
 
         let largest_host = host_vals.iter().fold(0.0f64, |m, v| m.max(v.abs()));
@@ -2059,26 +2075,15 @@ fn non_finite_router_logits_propagate_nan_instead_of_zero_or_uniform() {
                 );
             }
             for good_row in [0usize, 5] {
-                let row_logits = &logits[good_row * cols..good_row * cols + experts];
-                let routed = moe_route(row_logits, k, norm_topk_prob).unwrap();
-                let xr = &x[good_row * hidden..(good_row + 1) * hidden];
-                let mut want = vec![0.0f64; hidden];
-                for (&e, &w) in routed.experts.iter().zip(&routed.weights) {
-                    let y = pool.reference(e as usize, xr, hidden, inter, true);
-                    for (s, yv) in want.iter_mut().zip(y) {
-                        *s += f64::from(w) * yv;
-                    }
-                }
-                if shared {
-                    let sg = 1.0
-                        / (1.0
-                            + (-f64::from(logits[good_row * cols + experts]).clamp(-40.0, 40.0))
-                                .exp());
-                    let sy = pool.reference(experts, xr, hidden, inter, true);
-                    for (s, yv) in want.iter_mut().zip(sy) {
-                        *s += sg * yv;
-                    }
-                }
+                let want = routed_ref_row(
+                    &pool,
+                    shared.then_some((&pool, experts, true)),
+                    &x[good_row * hidden..(good_row + 1) * hidden],
+                    &logits[good_row * cols..good_row * cols + experts],
+                    shared.then(|| f64::from(logits[good_row * cols + experts])),
+                    (hidden, inter, inter, k),
+                    (norm_topk_prob, true),
+                );
                 let slice = &got[good_row * hidden..(good_row + 1) * hidden];
                 assert!(
                     slice.iter().all(|v| v.is_finite()),

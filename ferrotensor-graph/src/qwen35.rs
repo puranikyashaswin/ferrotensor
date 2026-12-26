@@ -19,7 +19,7 @@ use crate::paged::{LayerShape, PagedModel, StateShape, StateStep, Step};
 use crate::{Attention, Linear, RMSNorm, MLP};
 use ferrotensor_autograd::Tensor;
 use ferrotensor_backend::{
-    ComputeEngine, DeltaDims, ExpertSlots, RowPicks, UnifiedTensor, WgpuContext,
+    ComputeEngine, DeltaDims, ExpertSlots, GateAct, RowPicks, UnifiedTensor, WgpuContext,
 };
 use safetensors::Dtype;
 use std::sync::Arc;
@@ -137,7 +137,7 @@ impl DeltaNet {
         let gates = (&mixed, &*ba.data, &self.heads);
         engine.delta_rule(ctx, rows, shape, gates, &state[1], &read)?;
         let out = UnifiedTensor::empty(ctx, &z.data.shape);
-        let norm = (&self.norm, self.eps);
+        let norm = (&self.norm, self.eps, GateAct::Silu);
         engine.delta_norm(ctx, rows, shape, (&read, &z.data), norm, &out)?;
         let out = Tensor::frozen(ctx.clone(), out);
         Ok(self.out_proj.forward(engine, &out))

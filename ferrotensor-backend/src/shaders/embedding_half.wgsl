@@ -10,7 +10,7 @@
 // words 0..nib_words, f16 (scale, min) pairs after nib_words).
 //
 // emb_out[p * hidden + c] = table[emb_ids[p] * hidden + c], and zero for an id
-// outside the table. The ids are `u32`s, such as the output of top_logits_pick.
+// outside the table. The ids are `u32`s, such as the output of argmax_rows.
 
 @group(0) @binding(0) var<storage, read> embh_table: array<u32>;
 @group(0) @binding(1) var<storage, read> embh_ids: array<u32>;

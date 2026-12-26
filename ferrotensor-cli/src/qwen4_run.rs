@@ -510,6 +510,61 @@ pub(crate) fn choose_slots(
     )
 }
 
+/// Returns `(dense_bytes, entry_bytes, embed_bytes)` for a Q4Pack checkpoint.
+pub(crate) fn pack_weight_sizes(
+    path: &Path,
+    config: &Qwen4Config,
+    hyper_q4: bool,
+    sidecar: Option<&Path>,
+) -> Result<(u64, u64, u64)> {
+    let pack = Q4Pack::open(path).map_err(|e| unmet(e.to_string()))?;
+    let entry = match pack.geometry().encoding {
+        Encoding::Q4 { .. } => pack.geometry().entry_bytes as u64,
+        _ => (3 * config.moe_inter * config.hidden * 2) as u64,
+    };
+    let saved = if hyper_q4 { hyper_q4_saving(&pack) } else { 0 };
+    let added = match sidecar {
+        Some(file) => {
+            sidecar_extra_bytes(&Q8Sidecar::open(file).map_err(|e| unmet(e.to_string()))?)
+        }
+        None => 0,
+    };
+    let embed = pack
+        .tensor("model.embed_tokens.weight")
+        .map_or(0, |t| t.bytes);
+    Ok((
+        pack.resident_bytes()
+            .saturating_add(added)
+            .saturating_sub(saved),
+        entry,
+        embed,
+    ))
+}
+
+/// Opens a Qwen4 weight source (directory or pack), wrapping an optional Q8 sidecar.
+pub(crate) fn open_source(
+    input: &Qwen4Input,
+    sidecar: Option<&Path>,
+) -> Result<Arc<dyn Qwen4Source>> {
+    let source: Arc<dyn Qwen4Source> = match input {
+        Qwen4Input::Dir(dir) => Arc::new(DirSource::open(dir)?),
+        Qwen4Input::Pack(path) => Arc::new(PackSource::open(path)?),
+    };
+    match sidecar {
+        Some(path) => {
+            let with = SidecarSource::open(source, path).map_err(|e| unmet(e.to_string()))?;
+            eprintln!(
+                "q8 sidecar: {} ({} matrices at 8 bits, {} MiB)",
+                path.display(),
+                with.tensors(),
+                with.bytes() >> 20
+            );
+            Ok(Arc::new(with))
+        }
+        None => Ok(source),
+    }
+}
+
 /// [`choose_slots`] for a machine that was read already: its state, and
 /// what its GPU may hold. `None` when the machine could not be read.
 fn size_pool(
@@ -547,22 +602,8 @@ fn size_pool(
     // directory's experts are f16 in the slots.
     let (dense_bytes, entry_bytes) = match input {
         Qwen4Input::Pack(path) => {
-            let pack = Q4Pack::open(path).map_err(|e| unmet(e.to_string()))?;
-            let entry = match pack.geometry().encoding {
-                Encoding::Q4 { .. } => pack.geometry().entry_bytes,
-                _ => 3 * config.moe_inter * config.hidden * 2,
-            };
-            let saved = if hyper_q4 { hyper_q4_saving(&pack) } else { 0 };
-            let added = match sidecar {
-                Some(path) => {
-                    sidecar_extra_bytes(&Q8Sidecar::open(path).map_err(|e| unmet(e.to_string()))?)
-                }
-                None => 0,
-            };
-            (
-                (pack.resident_bytes() + added).saturating_sub(saved),
-                entry as u64,
-            )
+            let (dense, entry, _) = pack_weight_sizes(path, config, hyper_q4, sidecar)?;
+            (dense, entry)
         }
         Qwen4Input::Dir(_) => (0, (3 * config.moe_inter * config.hidden * 2) as u64),
     };
@@ -1261,23 +1302,7 @@ pub(crate) async fn build_run(
             ", dense attention: no indexer".to_string()
         }
     );
-    let source: Arc<dyn Qwen4Source> = match input {
-        Qwen4Input::Dir(dir) => Arc::new(DirSource::open(dir)?),
-        Qwen4Input::Pack(path) => Arc::new(PackSource::open(path)?),
-    };
-    let source: Arc<dyn Qwen4Source> = match &sidecar {
-        Some(path) => {
-            let with = SidecarSource::open(source, path).map_err(|e| unmet(e.to_string()))?;
-            eprintln!(
-                "q8 sidecar: {} ({} matrices at 8 bits, {} MiB)",
-                path.display(),
-                with.tensors(),
-                with.bytes() >> 20
-            );
-            Arc::new(with)
-        }
-        None => source,
-    };
+    let source = open_source(input, sidecar.as_deref())?;
     let options = Qwen4Options {
         f16_weights,
         positions,

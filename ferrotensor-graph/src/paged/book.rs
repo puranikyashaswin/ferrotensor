@@ -521,12 +521,14 @@ impl PageBook {
     }
 
     /// Drops the kept state that is worth least; `false` when there is none.
+    /// Evicts superseded turns first, then single-conversation turns, and shared
+    /// branch prefixes last (oldest use first within each tier).
     fn drop_one(&mut self) -> bool {
         let worst = self
             .kept
             .iter()
             .enumerate()
-            .min_by_key(|(_, kept)| (!kept.replaced, kept.used))
+            .min_by_key(|(_, kept)| (!kept.replaced, kept.turn.is_none(), kept.used))
             .map(|(i, _)| i);
         let Some(worst) = worst else {
             return false;
@@ -558,12 +560,6 @@ impl PageBook {
                 places.push(Some(self.take(g)));
             }
         }
-    }
-
-    /// Physical page IDs currently owned by `sequence` in `group`.
-    #[must_use]
-    pub fn sequence_pages(&self, sequence: &Sequence, group: usize) -> Vec<u32> {
-        sequence.places[group].iter().flatten().copied().collect()
     }
 
     /// [`rows`](Self::rows) starting at an explicit logical `position` in `group`.
@@ -1215,5 +1211,60 @@ mod tests {
         assert_eq!(bc.copies[0].group, 0);
         check(&book, &[&bc.sequence]);
         book.finish(bc.sequence);
+    }
+
+    #[test]
+    fn shared_branch_survives_burst_of_single_turn_keeps() {
+        // 24 state places = 8 concurrent sequences * 2 + 8 kept state places.
+        let groups = [Group {
+            window: None,
+            pool: 0,
+            draft: false,
+        }];
+        let mut book = PageBook::new(&groups, &[512, 24], 640).with_states();
+        let prefix = ids(604, 1);
+
+        // Seed the shared system-prefix branch state.
+        let mut p0 = prefix.clone();
+        p0.extend(ids(20, 10_000));
+        let b0 = book.begin(&p0, 700).expect("seed");
+        let mut s0 = b0.sequence;
+        book.extend(&mut s0, 604);
+        s0.ran(604);
+        book.advance(&mut s0, &prefix);
+        let _ = book.keep_branch(&s0);
+        book.extend(&mut s0, 20);
+        s0.ran(20);
+        book.advance(&mut s0, &p0[604..]);
+        book.finish(s0);
+
+        // Run an 8-user concurrent burst that reuses the shared branch, then keeps all 8 turns.
+        let mut running = Vec::new();
+        for u in 0..8usize {
+            let mut prompt = prefix.clone();
+            prompt.extend(ids(24, 20_000 + u as u32 * 100));
+            let b = book.begin(&prompt, 700).expect("burst begin");
+            assert_eq!(b.sequence.len(), 604, "burst user {u} should hit branch");
+            running.push((b.sequence, prompt));
+        }
+        let mut finished = Vec::new();
+        for (mut seq, prompt) in running {
+            let rem = &prompt[seq.len()..];
+            book.extend(&mut seq, rem.len());
+            seq.ran(rem.len());
+            book.advance(&mut seq, rem);
+            let _ = book.keep(&seq);
+            finished.push(seq);
+        }
+        for seq in finished {
+            book.finish(seq);
+        }
+
+        // The 9th user with the same shared system prefix must still hit the kept branch.
+        let mut next = prefix.clone();
+        next.extend(ids(24, 90_000));
+        let b9 = book.begin(&next, 700).expect("after burst");
+        assert_eq!(b9.sequence.len(), 604);
+        book.finish(b9.sequence);
     }
 }

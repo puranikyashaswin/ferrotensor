@@ -9,18 +9,23 @@
 //! shared full page in place.
 
 use super::embedding::EmbeddingRows;
-use super::model::{load_expert, load_hc, reject_nan_logits, Qwen4Model};
+use super::model::{
+    load_expert, load_hc, load_indexer_weights, reject_nan_logits, MtpBase, MtpExpertEntry,
+    Qwen4Model,
+};
+use super::ngram::ple_gate_norm;
 use super::source::{Qwen4Source, SourceRows};
 use super::{expect_len, vector, HyperConnection, NgramConfig, NgramHasher, Proj, Qwen4Error};
+use crate::model_builder::qwen35::paired;
 use crate::paged::{
     Drafter, LayerShape, LayerStep, PagedModel, PartialStateCommit, Proposal, StateShape, Step,
 };
 use ferrotensor_autograd::Tensor;
 use ferrotensor_backend::q4::Q4Group;
 use ferrotensor_backend::{
-    qwen4_index_rope, ComputeEngine, DType, DeltaDims, ExpertEncoding, ExpertSlots, GateAct,
-    MoeBlock, PagedRows, PagedSpan, Qwen4IndexShape, Qwen4PagedIndexArgs, RopeFreqs, StateRows,
-    StateSpan, TopAsk, TopRow, UnifiedTensor, WgpuContext, PAGE,
+    q8, qwen4_index_rope, ComputeEngine, DType, DeltaDims, ExpertEncoding, ExpertSlots, GateAct,
+    MoeBlock, PagedRowSpan, PagedRows, PagedSpan, Qwen4IndexArgs, Qwen4IndexShape, RopeFreqs,
+    StateRows, StateSpan, TopAsk, TopRow, UnifiedTensor, WgpuContext, PAGE,
 };
 use ferrotensor_loader::qwen4_config::{Qwen4Config, Qwen4LayerKind};
 use std::collections::HashMap;
@@ -70,20 +75,9 @@ impl Default for Qwen4PagedOptions {
     }
 }
 
-/// Permutation of a head of `head_dim` whose first `rotary` entries are rotated by
-/// RoPE (pairing `i` with `rotary / 2 + i`): rotated pairs stand half a head apart,
-/// followed by unrotated entries with zero inverse frequency.
-pub(crate) fn paired(head_dim: usize, rotary: usize) -> Vec<usize> {
-    let (turned, still) = (rotary / 2, (head_dim - rotary) / 2);
-    let half = |first: usize, rest: usize| (first..first + turned).chain(rest..rest + still);
-    half(0, rotary)
-        .chain(half(turned, rotary + still))
-        .collect()
-}
-
 /// Loads rows `row_indices` of matrix `name` (`[total_rows, cols]`). When `source`
-/// stores `name` at 4 bits with `cols` divisible by the group size, rows are sliced
-/// and permuted directly on raw `q4` code and scale words without dequantizing.
+/// stores `name` at 8 bits (sidecar) or 4 bits (`cols` divisible by group size), rows
+/// are sliced and permuted directly on raw code and scale words without dequantizing.
 fn load_permuted_proj(
     ctx: &WgpuContext,
     source: &dyn Qwen4Source,
@@ -92,6 +86,51 @@ fn load_permuted_proj(
     row_indices: &[usize],
     f16: bool,
 ) -> Result<Proj, Qwen4Error> {
+    if let Some(&r) = row_indices.iter().find(|&&r| r >= total_rows) {
+        return Err(Qwen4Error(format!("{name}: row {r} out of bounds")));
+    }
+    if let Some(q) = source.q8_rows(name, 0, total_rows)? {
+        if q.rows != total_rows || q.cols != cols {
+            return Err(Qwen4Error(format!(
+                "{name}: expected {total_rows} x {cols}, sidecar holds {} x {}",
+                q.rows, q.cols
+            )));
+        }
+        let want = q8::packed_words(cols, total_rows);
+        if q.words.len() != want {
+            return Err(Qwen4Error(format!(
+                "{name}: unexpected q8 word count {} (expected {want})",
+                q.words.len()
+            )));
+        }
+        let kp = q8::padded_k(cols);
+        let (code_w, blocks) = (kp / 4, kp / q8::BLOCK);
+        let (codes, scale_words) = q.words.split_at(q8::code_words(cols, total_rows));
+        let mut words = Vec::with_capacity(q8::packed_words(cols, row_indices.len()));
+        for &r in row_indices {
+            words.extend_from_slice(&codes[r * code_w..(r + 1) * code_w]);
+        }
+        let scales: Vec<u32> = row_indices
+            .iter()
+            .flat_map(|&r| {
+                (0..blocks).map(move |b| {
+                    let idx = r * blocks + b;
+                    (scale_words[idx / 2] >> ((idx & 1) * 16)) & 0xffff
+                })
+            })
+            .collect();
+        for pair in scales.chunks(2) {
+            words.push(pair[0] | (pair.get(1).copied().unwrap_or(0) << 16));
+        }
+        words.resize(q8::packed_words(cols, row_indices.len()), 0);
+        let weight = UnifiedTensor::from_q8_words(ctx, &words, [cols, row_indices.len()])
+            .map_err(|e| Qwen4Error(format!("{name}: {e}")))?;
+        return Ok(Proj {
+            weight,
+            out_dim: row_indices.len(),
+            in_dim: cols,
+        });
+    }
     if let Some(q) = source.q4_rows(name, 0, total_rows)? {
         if q.rows != total_rows || q.cols != cols {
             return Err(Qwen4Error(format!(
@@ -100,8 +139,7 @@ fn load_permuted_proj(
             )));
         }
         if cols.is_multiple_of(q.group) && cols.is_multiple_of(8) {
-            let code_w = cols / 8;
-            let scale_w = cols / q.group;
+            let (code_w, scale_w) = (cols / 8, cols / q.group);
             let nib_words = total_rows * code_w;
             if q.words.len() != nib_words + total_rows * scale_w {
                 return Err(Qwen4Error(format!(
@@ -112,18 +150,10 @@ fn load_permuted_proj(
             let (codes, scales) = q.words.split_at(nib_words);
             let mut words = Vec::with_capacity(row_indices.len() * (code_w + scale_w));
             for &r in row_indices {
-                let start = r
-                    .checked_mul(code_w)
-                    .filter(|&s| s + code_w <= codes.len())
-                    .ok_or_else(|| Qwen4Error(format!("{name}: row {r} out of bounds")))?;
-                words.extend_from_slice(&codes[start..start + code_w]);
+                words.extend_from_slice(&codes[r * code_w..(r + 1) * code_w]);
             }
             for &r in row_indices {
-                let start = r
-                    .checked_mul(scale_w)
-                    .filter(|&s| s + scale_w <= scales.len())
-                    .ok_or_else(|| Qwen4Error(format!("{name}: row {r} out of bounds")))?;
-                words.extend_from_slice(&scales[start..start + scale_w]);
+                words.extend_from_slice(&scales[r * scale_w..(r + 1) * scale_w]);
             }
             let group = Q4Group::new(q.group).map_err(|e| Qwen4Error(format!("{name}: {e}")))?;
             let weight =
@@ -139,11 +169,7 @@ fn load_permuted_proj(
     let data = source.rows(name, 0, total_rows)?;
     let mut picked = Vec::with_capacity(row_indices.len() * cols);
     for &r in row_indices {
-        let start = r
-            .checked_mul(cols)
-            .filter(|&s| s + cols <= data.len())
-            .ok_or_else(|| Qwen4Error(format!("{name}: row {r} out of bounds")))?;
-        picked.extend_from_slice(&data[start..start + cols]);
+        picked.extend_from_slice(&data[r * cols..(r + 1) * cols]);
     }
     Proj::new(ctx, name, &picked, (row_indices.len(), cols), 1.0, f16)
 }
@@ -272,14 +298,35 @@ impl PagedDeltaNet {
         }
     }
 
-    fn weight_bytes(&self) -> u64 {
-        self.in_qkv.weight().size_in_bytes()
-            + self.in_z.weight().size_in_bytes()
-            + self.in_ba.weight().size_in_bytes()
-            + self.out_proj.weight().size_in_bytes()
-            + self.conv_weight.size_in_bytes()
-            + self.heads.size_in_bytes()
-            + self.norm.size_in_bytes()
+    fn run_rule(
+        &self,
+        ctx: &WgpuContext,
+        engine: &ComputeEngine,
+        state_rows: &StateRows,
+        state: &[UnifiedTensor; 2],
+        (qkv_in, ba): (&UnifiedTensor, &UnifiedTensor),
+    ) -> Result<UnifiedTensor, String> {
+        let rows = state_rows.len();
+        let shape = (self.dims, self.taps);
+        let conv_out = UnifiedTensor::empty(ctx, &[rows, self.dims.channels()]);
+        engine.delta_conv(
+            ctx,
+            state_rows,
+            shape,
+            (qkv_in, &self.conv_weight),
+            &state[0],
+            &conv_out,
+        )?;
+        let core = UnifiedTensor::empty(ctx, &[rows, self.dims.value_heads * self.dims.value_dim]);
+        engine.delta_rule(
+            ctx,
+            state_rows,
+            shape,
+            (&conv_out, ba, &self.heads),
+            &state[1],
+            &core,
+        )?;
+        Ok(core)
     }
 }
 
@@ -301,37 +348,17 @@ impl PagedIndexer {
         prefix: &str,
         f16: bool,
     ) -> Result<Self, Qwen4Error> {
-        let ix = config.indexer;
-        if !PAGE.is_multiple_of(ix.group) {
+        if !PAGE.is_multiple_of(config.indexer.group) {
             return Err(Qwen4Error(format!(
                 "indexer group {} does not divide page size {PAGE}",
-                ix.group
+                config.indexer.group
             )));
         }
-        let name = |n: &str| format!("{prefix}.self_attn.indexer.{n}.weight");
-        let proj = Proj::load(
-            ctx,
-            source,
-            &name("index_qk_proj"),
-            ((ix.heads + 1) * ix.head_dim, config.hidden),
-            f16,
-        )?;
-        let norm = |n: &str| -> Result<UnifiedTensor, Qwen4Error> {
-            let w = source.tensor(&name(n))?;
-            expect_len(n, &w, ix.head_dim)?;
-            Ok(UnifiedTensor::new(ctx, &w, &[ix.head_dim]))
-        };
-        let shape = Qwen4IndexShape {
-            heads: ix.heads,
-            head_dim: ix.head_dim,
-            rot_dim: config.rot_dim,
-            group: ix.group,
-            budget_groups: ix.budget / ix.group,
-        };
+        let (proj, q_norm, k_norm, shape) = load_indexer_weights(ctx, source, config, prefix, f16)?;
         Ok(Self {
             proj,
-            q_norm: norm("q_layernorm")?,
-            k_norm: norm("k_layernorm")?,
+            q_norm,
+            k_norm,
             shape,
             rope_theta: config.rope_theta,
             eps: config.eps,
@@ -369,19 +396,18 @@ impl PagedIndexer {
         let scores = UnifiedTensor::empty(ctx, &[groups.max(1)]);
         let selected = UnifiedTensor::empty(ctx, &[self.shape.selected_tokens()]);
         let kept = engine
-            .qwen4_paged_index(
+            .qwen4_index(
                 ctx,
                 self.shape,
-                &Qwen4PagedIndexArgs {
+                &Qwen4IndexArgs {
                     qk: qk_row,
                     q_norm: &self.q_norm,
                     k_norm: &self.k_norm,
                     rope: &rope,
                     q: &q,
                     krows,
-                    aux,
-                    pages_device: pages_dev,
-                    pages_host,
+                    keys: aux,
+                    pages: Some((pages_dev, pages_host)),
                     scores: &scores,
                     selected: &selected,
                     pos,
@@ -528,22 +554,6 @@ impl PagedAttn {
         }
     }
 
-    fn weight_bytes(&self) -> u64 {
-        let mut total = self.q.weight().size_in_bytes()
-            + self.gate.weight().size_in_bytes()
-            + self.k.weight().size_in_bytes()
-            + self.v.weight().size_in_bytes()
-            + self.o.weight().size_in_bytes()
-            + self.q_norm.size_in_bytes()
-            + self.k_norm.size_in_bytes();
-        if let Some(ix) = &self.indexer {
-            total += ix.proj.weight().size_in_bytes()
-                + ix.q_norm.size_in_bytes()
-                + ix.k_norm.size_in_bytes();
-        }
-        total
-    }
-
     /// Runs Q/K/V projections, per-head centered RMSNorm, partial RoPE, and paged KV
     /// store; returns `(q_rot, gate_raw)` for attention.
     fn prep_and_store(
@@ -608,7 +618,86 @@ impl PagedAttn {
         Ok((q_rot, gate_raw))
     }
 
-    /// Runs paged attention (dense up to `dense_tokens`, QSA selected past it), gates
+    /// Runs the QSA indexer over all spans of `layer_step`, invoking `on_row` for each
+    /// row's selection result.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "indexer step inputs, krows source, optional key capture, and row callback"
+    )]
+    fn run_indexer_spans(
+        &self,
+        (ctx, engine): (&WgpuContext, &ComputeEngine),
+        block_input: &UnifiedTensor,
+        layer_step: LayerStep<'_>,
+        rows: usize,
+        krows_mode: KrowsMode<'_>,
+        mut save_qsa_keys: Option<&mut Vec<(u32, UnifiedTensor)>>,
+        mut on_row: impl FnMut(
+            usize,
+            usize,
+            &PagedRowSpan,
+            &UnifiedTensor,
+            Option<(usize, UnifiedTensor)>,
+        ) -> Result<(), Qwen4Error>,
+    ) -> Result<(), Qwen4Error> {
+        let (Some(ix), Some(aux)) = (&self.indexer, layer_step.aux) else {
+            return Ok(());
+        };
+        let qk = ix.proj.forward_rows(ctx, engine, block_input, rows);
+        let qk_width = (ix.shape.heads + 1) * ix.shape.head_dim;
+        let ix_dim = ix.shape.head_dim;
+        let mut row_cursor = 0usize;
+        for (s, span) in layer_step.rows.spans().iter().enumerate() {
+            let pages_dev = UnifiedTensor::from_u32(ctx, &span.pages, &[span.pages.len().max(1)]);
+            let state_slot = match krows_mode {
+                KrowsMode::State(kctx) => {
+                    let (from, to) = kctx.places[s];
+                    let slot = KrowsSlot {
+                        tensor: kctx.aux_tensor,
+                        row_elems: kctx.aux_tensor.shape[1],
+                        offset: kctx.offset,
+                        elems: ix.krows_f32(),
+                    };
+                    if let Some(save) = save_qsa_keys.as_deref_mut() {
+                        save.push((
+                            to,
+                            extract_key_rows(
+                                ctx, engine, &qk, row_cursor, span.rows, qk_width, ix_dim,
+                            ),
+                        ));
+                    }
+                    Some((slot, to, load_krows(ctx, engine, slot, from)))
+                }
+                KrowsMode::Scratch(_) => None,
+            };
+            let krows = match (&state_slot, krows_mode) {
+                (Some((_, _, k)), _) => k,
+                (None, KrowsMode::Scratch(bufs)) => &bufs[s],
+                (None, KrowsMode::State(_)) => unreachable!(),
+            };
+            for r in 0..span.rows {
+                let row_idx = row_cursor + r;
+                let pos = span.position + r;
+                let qk_row = UnifiedTensor::empty(ctx, &[qk_width]);
+                engine.copy_from_flat(ctx, &qk, row_idx * qk_width, &qk_row);
+                let selected = ix.run_one(
+                    (ctx, engine),
+                    &qk_row,
+                    krows,
+                    aux,
+                    (&pages_dev, &span.pages),
+                    pos,
+                )?;
+                on_row(row_idx, pos, span, &pages_dev, selected)?;
+            }
+            if let Some((slot, to, ref k)) = state_slot {
+                store_krows(ctx, engine, k, slot, to);
+            }
+            row_cursor += span.rows;
+        }
+        Ok(())
+    }
+
     /// Runs paged attention (dense up to `dense_tokens`, QSA selected past it), gates
     /// with `sigmoid(gate_raw)`, and applies `o_proj`.
     fn forward(
@@ -617,163 +706,88 @@ impl PagedAttn {
         block_input: &UnifiedTensor,
         layer_step: LayerStep<'_>,
         rows: usize,
-        krows_ctx: Option<KrowsCtx<'_>>,
-        mut save_qsa_keys: Option<&mut Vec<(u32, UnifiedTensor)>>,
+        krows_mode: Option<KrowsMode<'_>>,
+        save_qsa_keys: Option<&mut Vec<(u32, UnifiedTensor)>>,
     ) -> Result<UnifiedTensor, Qwen4Error> {
         let (q_rot, gate_raw) = self.prep_and_store(ctx, engine, block_input, layer_step, rows)?;
         let width = self.heads * self.head_dim;
         let attn_out = UnifiedTensor::empty(ctx, &[rows, width]);
-        let any_select = match (&self.indexer, layer_step.aux) {
-            (Some(ix), Some(_)) => layer_step
+        let kv = (
+            &layer_step.cache.key,
+            &layer_step.cache.value,
+            self.kv_heads,
+        );
+        let any_select = match (&self.indexer, layer_step.aux, krows_mode) {
+            (Some(ix), Some(_), Some(_)) => layer_step
                 .rows
                 .spans()
                 .iter()
                 .any(|s| s.rows > 0 && ix.selects(s.position + s.rows - 1)),
             _ => false,
         };
-        if let (Some(ix), Some(aux), Some(kctx)) = (&self.indexer, layer_step.aux, krows_ctx) {
-            let qk = ix.proj.forward_rows(ctx, engine, block_input, rows);
-            let qk_width = (ix.shape.heads + 1) * ix.shape.head_dim;
-            let ix_dim = ix.shape.head_dim;
-            let slot = KrowsSlot {
-                tensor: kctx.aux_tensor,
-                row_elems: kctx.aux_tensor.shape[1],
-                offset: kctx.offset,
-                elems: ix.krows_f32(),
+        if any_select {
+            let Some(mode) = krows_mode else {
+                unreachable!()
             };
-            let mut row_cursor = 0usize;
-            if !any_select {
-                for (s, span) in layer_step.rows.spans().iter().enumerate() {
-                    let (from, to) = kctx.places[s];
-                    let krows = load_krows(ctx, engine, slot, from);
-                    let pages_dev =
-                        UnifiedTensor::from_u32(ctx, &span.pages, &[span.pages.len().max(1)]);
-                    if let Some(save) = save_qsa_keys.as_deref_mut() {
-                        save.push((
-                            to,
-                            extract_key_rows(
-                                ctx, engine, &qk, row_cursor, span.rows, qk_width, ix_dim,
-                            ),
-                        ));
-                    }
-                    for r in 0..span.rows {
-                        let qk_row = UnifiedTensor::empty(ctx, &[qk_width]);
-                        engine.copy_from_flat(ctx, &qk, (row_cursor + r) * qk_width, &qk_row);
-                        let _selected = ix.run_one(
-                            (ctx, engine),
-                            &qk_row,
-                            &krows,
-                            aux,
-                            (&pages_dev, &span.pages),
-                            span.position + r,
-                        )?;
-                    }
-                    store_krows(ctx, engine, &krows, slot, to);
-                    row_cursor += span.rows;
-                }
-                engine
-                    .paged_attention(
-                        ctx,
-                        layer_step.rows,
-                        &q_rot,
-                        (
-                            &layer_step.cache.key,
-                            &layer_step.cache.value,
-                            self.kv_heads,
-                        ),
-                        &attn_out,
-                    )
-                    .map_err(Qwen4Error)?;
-            } else {
-                for (s, span) in layer_step.rows.spans().iter().enumerate() {
-                    let (from, to) = kctx.places[s];
-                    let krows = load_krows(ctx, engine, slot, from);
-                    let pages_dev =
-                        UnifiedTensor::from_u32(ctx, &span.pages, &[span.pages.len().max(1)]);
-                    if let Some(save) = save_qsa_keys.as_deref_mut() {
-                        save.push((
-                            to,
-                            extract_key_rows(
-                                ctx, engine, &qk, row_cursor, span.rows, qk_width, ix_dim,
-                            ),
-                        ));
-                    }
-                    for r in 0..span.rows {
-                        let pos = span.position + r;
-                        let qk_row = UnifiedTensor::empty(ctx, &[qk_width]);
-                        engine.copy_from_flat(ctx, &qk, (row_cursor + r) * qk_width, &qk_row);
-                        let selected = ix.run_one(
-                            (ctx, engine),
-                            &qk_row,
-                            &krows,
-                            aux,
-                            (&pages_dev, &span.pages),
-                            pos,
-                        )?;
-                        let q_row = UnifiedTensor::empty(ctx, &[1, width]);
-                        engine.copy_from_flat(ctx, &q_rot, (row_cursor + r) * width, &q_row);
-                        let out_row = UnifiedTensor::empty(ctx, &[1, width]);
-                        match selected {
-                            Some((count, sel)) => {
-                                engine
-                                    .paged_attention_selected(
-                                        ctx,
-                                        (self.heads, self.kv_heads, self.head_dim),
-                                        (&q_row, &out_row),
-                                        (&layer_step.cache.key, &layer_step.cache.value),
-                                        (&sel, count),
-                                        (&pages_dev, span.pages.len()),
-                                    )
-                                    .map_err(Qwen4Error)?;
-                            }
-                            None => {
-                                let one = PagedRows::new(
-                                    ctx,
-                                    &[PagedSpan {
-                                        position: pos,
-                                        rows: 1,
-                                        first_page: span.first_page,
-                                        pages: &span.pages,
-                                        block: false,
-                                    }],
-                                    None,
-                                    (self.heads, self.head_dim),
-                                )
+            self.run_indexer_spans(
+                (ctx, engine),
+                block_input,
+                layer_step,
+                rows,
+                mode,
+                save_qsa_keys,
+                |row_idx, pos, span, pages_dev, selected| {
+                    let q_row = UnifiedTensor::empty(ctx, &[1, width]);
+                    engine.copy_from_flat(ctx, &q_rot, row_idx * width, &q_row);
+                    let out_row = UnifiedTensor::empty(ctx, &[1, width]);
+                    match selected {
+                        Some((count, sel)) => engine
+                            .paged_attention_selected(
+                                ctx,
+                                (self.heads, self.kv_heads, self.head_dim),
+                                (&q_row, &out_row),
+                                (kv.0, kv.1),
+                                (&sel, count),
+                                (pages_dev, span.pages.len()),
+                            )
+                            .map_err(Qwen4Error)?,
+                        None => {
+                            let one = PagedRows::new(
+                                ctx,
+                                &[PagedSpan {
+                                    position: pos,
+                                    rows: 1,
+                                    first_page: span.first_page,
+                                    pages: &span.pages,
+                                    block: false,
+                                }],
+                                None,
+                                (self.heads, self.head_dim),
+                            )
+                            .map_err(Qwen4Error)?;
+                            engine
+                                .paged_attention(ctx, &one, &q_row, kv, &out_row)
                                 .map_err(Qwen4Error)?;
-                                engine
-                                    .paged_attention(
-                                        ctx,
-                                        &one,
-                                        &q_row,
-                                        (
-                                            &layer_step.cache.key,
-                                            &layer_step.cache.value,
-                                            self.kv_heads,
-                                        ),
-                                        &out_row,
-                                    )
-                                    .map_err(Qwen4Error)?;
-                            }
                         }
-                        engine.copy_into_flat(ctx, &out_row, &attn_out, (row_cursor + r) * width);
                     }
-                    store_krows(ctx, engine, &krows, slot, to);
-                    row_cursor += span.rows;
-                }
-            }
+                    engine.copy_into_flat(ctx, &out_row, &attn_out, row_idx * width);
+                    Ok(())
+                },
+            )?;
         } else {
+            if let Some(mode) = krows_mode {
+                self.run_indexer_spans(
+                    (ctx, engine),
+                    block_input,
+                    layer_step,
+                    rows,
+                    mode,
+                    save_qsa_keys,
+                    |_, _, _, _, _| Ok(()),
+                )?;
+            }
             engine
-                .paged_attention(
-                    ctx,
-                    layer_step.rows,
-                    &q_rot,
-                    (
-                        &layer_step.cache.key,
-                        &layer_step.cache.value,
-                        self.kv_heads,
-                    ),
-                    &attn_out,
-                )
+                .paged_attention(ctx, layer_step.rows, &q_rot, kv, &attn_out)
                 .map_err(Qwen4Error)?;
         }
         let gate_sig = UnifiedTensor::empty(ctx, &[rows, width]);
@@ -791,48 +805,24 @@ impl PagedAttn {
         layer_step: LayerStep<'_>,
         rows: usize,
         kctx: KrowsCtx<'_>,
-        mut save_qsa_keys: Option<&mut Vec<(u32, UnifiedTensor)>>,
+        save_qsa_keys: Option<&mut Vec<(u32, UnifiedTensor)>>,
     ) -> Result<(), Qwen4Error> {
-        let (Some(ix), Some(aux)) = (&self.indexer, layer_step.aux) else {
-            return Ok(());
-        };
-        let qk = ix.proj.forward_rows(ctx, engine, block_input, rows);
-        let qk_width = (ix.shape.heads + 1) * ix.shape.head_dim;
-        let ix_dim = ix.shape.head_dim;
-        let slot = KrowsSlot {
-            tensor: kctx.aux_tensor,
-            row_elems: kctx.aux_tensor.shape[1],
-            offset: kctx.offset,
-            elems: ix.krows_f32(),
-        };
-        let mut row_cursor = 0usize;
-        for (s, span) in layer_step.rows.spans().iter().enumerate() {
-            let (from, to) = kctx.places[s];
-            let krows = load_krows(ctx, engine, slot, from);
-            let pages_dev = UnifiedTensor::from_u32(ctx, &span.pages, &[span.pages.len().max(1)]);
-            if let Some(save) = save_qsa_keys.as_deref_mut() {
-                save.push((
-                    to,
-                    extract_key_rows(ctx, engine, &qk, row_cursor, span.rows, qk_width, ix_dim),
-                ));
-            }
-            for r in 0..span.rows {
-                let qk_row = UnifiedTensor::empty(ctx, &[qk_width]);
-                engine.copy_from_flat(ctx, &qk, (row_cursor + r) * qk_width, &qk_row);
-                let _selected = ix.run_one(
-                    (ctx, engine),
-                    &qk_row,
-                    &krows,
-                    aux,
-                    (&pages_dev, &span.pages),
-                    span.position + r,
-                )?;
-            }
-            store_krows(ctx, engine, &krows, slot, to);
-            row_cursor += span.rows;
-        }
-        Ok(())
+        self.run_indexer_spans(
+            (ctx, engine),
+            block_input,
+            layer_step,
+            rows,
+            KrowsMode::State(kctx),
+            save_qsa_keys,
+            |_, _, _, _, _| Ok(()),
+        )
     }
+}
+
+#[derive(Clone, Copy)]
+enum KrowsMode<'a> {
+    State(KrowsCtx<'a>),
+    Scratch(&'a [UnifiedTensor]),
 }
 
 #[derive(Clone, Copy)]
@@ -983,15 +973,6 @@ impl PagedPle {
             * self.config.streams
     }
 
-    fn weight_bytes(&self) -> u64 {
-        self.key_proj.weight().size_in_bytes()
-            + self.value_proj.weight().size_in_bytes()
-            + self.norm_key.size_in_bytes()
-            + self.norm_query.size_in_bytes()
-            + self.norm_conv.size_in_bytes()
-            + self.conv_weight.size_in_bytes()
-    }
-
     fn apply(
         &self,
         ctx: &WgpuContext,
@@ -1006,7 +987,6 @@ impl PagedPle {
             hidden,
             streams,
             conv_taps,
-            eps,
             ngram_size,
             embed_dim,
             ..
@@ -1030,51 +1010,14 @@ impl PagedPle {
         let mut embedding = vec![0.0f32; total_rows * embed_dim];
         self.rows.read_rows(&all_ids, &mut embedding)?;
         let embedding = UnifiedTensor::new(ctx, &embedding, &[total_rows, embed_dim]);
-
-        let key = self
-            .key_proj
-            .forward_rows(ctx, engine, &embedding, total_rows);
-        let key_normed = UnifiedTensor::empty(ctx, &[total_rows, total]);
-        engine.group_rms_norm(
+        let (gated, gated_normed) = ple_gate_norm(
             ctx,
-            &key,
-            &self.norm_key,
-            &key_normed,
-            (hidden, streams),
-            eps,
-        )?;
-        let value = self
-            .value_proj
-            .forward_rows(ctx, engine, &embedding, total_rows);
-        let query_normed = UnifiedTensor::empty(ctx, &[total_rows, total]);
-        engine.group_rms_norm(
-            ctx,
-            hidden_streams,
-            &self.norm_query,
-            &query_normed,
-            (hidden, streams),
-            eps,
-        )?;
-        let gate = UnifiedTensor::empty(ctx, &[total_rows, streams]);
-        engine.ple_gate(
-            ctx,
-            (&key_normed, &query_normed),
-            &gate,
-            (hidden, streams),
-            (hidden as f32).sqrt(),
-        )?;
-        let gate_sig = UnifiedTensor::empty(ctx, &[total_rows, streams]);
-        engine.sigmoid(ctx, &gate, &gate_sig);
-        let gated = UnifiedTensor::empty(ctx, &[total_rows, total]);
-        engine.group_scale(ctx, (&value, &gate_sig), &gated, (hidden, streams), 1.0)?;
-        let gated_normed = UnifiedTensor::empty(ctx, &[total_rows, total]);
-        engine.group_rms_norm(
-            ctx,
-            &gated,
-            &self.norm_conv,
-            &gated_normed,
-            (hidden, streams),
-            eps,
+            engine,
+            &self.config,
+            (&self.key_proj, &self.value_proj),
+            (&self.norm_key, &self.norm_query, &self.norm_conv),
+            (&embedding, hidden_streams),
+            total_rows,
         )?;
         let conv = UnifiedTensor::empty(ctx, &[total_rows, total]);
         engine
@@ -1106,6 +1049,33 @@ struct PagedMoe {
 }
 
 impl PagedMoe {
+    fn load(
+        ctx: &WgpuContext,
+        engine: &ComputeEngine,
+        config: &Qwen4Config,
+        source: &dyn Qwen4Source,
+        prefix: &str,
+        experts: ExpertSlots,
+    ) -> Result<Self, Qwen4Error> {
+        let shared = Qwen4Model::build_shared(ctx, config, source, prefix)?;
+        let router = source.tensor(&format!("{prefix}.mlp.gate.weight"))?;
+        expect_len("router", &router, config.experts * config.hidden)?;
+        let shared_gate = source.tensor(&format!("{prefix}.mlp.shared_expert_gate.weight"))?;
+        expect_len("shared_expert_gate", &shared_gate, config.hidden)?;
+        let moe = Self {
+            router: UnifiedTensor::from_f32_as_f16(ctx, &router, &[config.experts, config.hidden]),
+            experts,
+            shared,
+            shared_gate: UnifiedTensor::new(ctx, &shared_gate, &[config.hidden]),
+            top_k: config.top_k,
+            norm_topk_prob: config.norm_topk_prob,
+        };
+        engine
+            .moe_block_routed_rows_ready(ctx, &moe.block())
+            .map_err(Qwen4Error)?;
+        Ok(moe)
+    }
+
     fn block(&self) -> MoeBlock<'_> {
         MoeBlock {
             router: &self.router,
@@ -1116,13 +1086,6 @@ impl PagedMoe {
             norm_topk_prob: self.norm_topk_prob,
             skip_beta: 0.0,
         }
-    }
-
-    fn weight_bytes(&self) -> u64 {
-        (self.experts.slots() * self.experts.slot_bytes()) as u64
-            + (self.shared.slots() * self.shared.slot_bytes()) as u64
-            + self.router.size_in_bytes()
-            + self.shared_gate.size_in_bytes()
     }
 
     fn forward(
@@ -1156,19 +1119,12 @@ struct PagedLayer {
 
 /// MTP draft head with all routed experts resident in identity slots.
 struct PagedMtp {
-    embed_norm: UnifiedTensor,
-    hidden_norm: UnifiedTensor,
-    fc_embedding: Proj,
-    fc_hidden: Proj,
-    attn_hc: HyperConnection,
-    mlp_hc: HyperConnection,
+    base: MtpBase,
     attn: PagedAttn,
     moe: PagedMoe,
-    mixer_hc: HyperConnection,
     depth: usize,
     hidden: usize,
     streams: usize,
-    eps: f32,
 }
 
 impl PagedMtp {
@@ -1182,97 +1138,16 @@ impl PagedMtp {
         const LAYER: &str = "mtp.layers.0";
         const GATE_UP: &str = "mtp.layers.0.mlp.experts.gate_up_proj";
         const DOWN: &str = "mtp.layers.0.mlp.experts.down_proj";
-        let (hidden, streams, inter) = (config.hidden, config.hc_streams, config.moe_inter);
         let f16 = options.f16_weights;
-        let vec = |name: &str, len: usize| -> Result<UnifiedTensor, Qwen4Error> {
-            let w = source.tensor(name)?;
-            expect_len(name, &w, len)?;
-            Ok(vector(ctx, &w))
-        };
-        let experts = load_fused_experts(ctx, source, config, (GATE_UP, DOWN), inter)?;
-        let shared = Qwen4Model::build_shared(ctx, config, source, LAYER)?;
-        let router = source.tensor(&format!("{LAYER}.mlp.gate.weight"))?;
-        expect_len("mtp router", &router, config.experts * hidden)?;
-        let shared_gate = source.tensor(&format!("{LAYER}.mlp.shared_expert_gate.weight"))?;
-        expect_len("mtp shared_expert_gate", &shared_gate, hidden)?;
-        let moe = PagedMoe {
-            router: UnifiedTensor::from_f32_as_f16(ctx, &router, &[config.experts, hidden]),
-            experts,
-            shared,
-            shared_gate: UnifiedTensor::new(ctx, &shared_gate, &[hidden]),
-            top_k: config.top_k,
-            norm_topk_prob: config.norm_topk_prob,
-        };
-        engine
-            .moe_block_routed_rows_ready(ctx, &moe.block())
-            .map_err(Qwen4Error)?;
-        let hc = |name: &str, inject: bool| {
-            load_hc(
-                ctx,
-                source,
-                config,
-                &format!("mtp.{name}"),
-                inject,
-                (f16, options.q4_hyper),
-            )
-        };
+        let experts = load_fused_experts(ctx, source, config, (GATE_UP, DOWN), config.moe_inter)?;
         Ok(Self {
-            embed_norm: vec("mtp.pre_fc_norm_embedding.weight", hidden)?,
-            hidden_norm: vec("mtp.pre_fc_norm_hidden.weight", streams * hidden)?,
-            fc_embedding: Proj::load(
-                ctx,
-                source,
-                "mtp.fc_embedding.weight",
-                (hidden, hidden),
-                f16,
-            )?,
-            fc_hidden: Proj::load(ctx, source, "mtp.fc_hidden.weight", (hidden, hidden), f16)?,
-            attn_hc: hc("layers.0.attn_hyper_connection", true)?,
-            mlp_hc: hc("layers.0.mlp_hyper_connection", true)?,
+            base: MtpBase::load(ctx, source, config, (f16, options.q4_hyper))?,
             attn: PagedAttn::load(ctx, source, config, LAYER, options.positions, f16)?,
-            moe,
-            mixer_hc: hc("hyper_connection_mixer", false)?,
+            moe: PagedMoe::load(ctx, engine, config, source, LAYER, experts)?,
             depth: validate_draft_depth(options.draft_depth)?,
-            hidden,
-            streams,
-            eps: config.eps,
+            hidden: config.hidden,
+            streams: config.hc_streams,
         })
-    }
-
-    fn fuse_inputs(
-        &self,
-        ctx: &WgpuContext,
-        engine: &ComputeEngine,
-        streams_in: &UnifiedTensor,
-        embed: &UnifiedTensor,
-        rows: usize,
-    ) -> Result<UnifiedTensor, Qwen4Error> {
-        let total = self.hidden * self.streams;
-        let e_norm = UnifiedTensor::empty(ctx, &[rows, self.hidden]);
-        engine.group_rms_norm(
-            ctx,
-            embed,
-            &self.embed_norm,
-            &e_norm,
-            (self.hidden, 1),
-            self.eps,
-        )?;
-        let e = self.fc_embedding.forward_rows(ctx, engine, &e_norm, rows);
-        let n = UnifiedTensor::empty(ctx, &[rows, total]);
-        engine.group_rms_norm(ctx, streams_in, &self.hidden_norm, &n, (total, 1), self.eps)?;
-        let f = self
-            .fc_hidden
-            .forward_rows(ctx, engine, &n, rows * self.streams);
-        let ones = UnifiedTensor::new(ctx, &vec![1.0; rows * self.streams], &[rows, self.streams]);
-        let x = UnifiedTensor::empty(ctx, &[rows, total]);
-        engine.hc_combine(
-            ctx,
-            (&f.reshaped(&[rows, total]), &e, &ones),
-            &x,
-            (self.hidden, self.streams),
-            1.0,
-        )?;
-        Ok(x)
     }
 }
 
@@ -1289,26 +1164,22 @@ fn load_fused_experts(
     if let Some(probe) = source.q4_rows(gate_up_name, 0, inter)? {
         let group = u32::try_from(probe.group)
             .map_err(|_| Qwen4Error(format!("q4 group {} is too large", probe.group)))?;
-        let encoding = ExpertEncoding::Q4 { group };
-        let section = ExpertEncoding::q4_section_bytes(hidden, inter, probe.group);
-        let slots = ExpertSlots::with_encoding(ctx, config.experts, hidden, inter, encoding)
-            .map_err(Qwen4Error)?;
-        let mut entry = vec![0u8; 3 * section];
-        let names = [gate_up_name, gate_up_name, down_name];
+        let slots = ExpertSlots::with_encoding(
+            ctx,
+            config.experts,
+            hidden,
+            inter,
+            ExpertEncoding::Q4 { group },
+        )
+        .map_err(Qwen4Error)?;
+        let entry = MtpExpertEntry {
+            hidden,
+            inter,
+            group: probe.group,
+        };
         for e in 0..config.experts {
-            let parts = super::model::mtp_expert_rows(e, hidden, inter);
-            for ((name, (first, count)), out) in
-                names.iter().zip(parts).zip(entry.chunks_exact_mut(section))
-            {
-                let got = source.q4_rows_into(name, first, count, out)?;
-                if got != Some(probe.group) {
-                    return Err(Qwen4Error(format!(
-                        "{name} does not share q4 group {}",
-                        probe.group
-                    )));
-                }
-            }
-            slots.write_slot_bytes(ctx, e, &entry).map_err(Qwen4Error)?;
+            let bytes = entry.read(source, e)?;
+            slots.write_slot_bytes(ctx, e, &bytes).map_err(Qwen4Error)?;
         }
         return Ok(slots);
     }
@@ -1376,6 +1247,7 @@ pub struct Qwen4PagedModel {
     /// Index in `self.layers` carrying the optional PLE layer.
     ple_layer_index: Option<usize>,
     qsa: bool,
+    weight_bytes: u64,
     verify_scratch: Mutex<HashMap<u64, VerificationScratch>>,
 }
 
@@ -1401,6 +1273,7 @@ impl Qwen4PagedModel {
         if options.draft {
             validate_draft_depth(options.draft_depth)?;
         }
+        let bytes_before = ctx.memory().live_bytes();
         let hidden = config.hidden;
         let f16 = options.f16_weights;
         let qsa = options.positions > config.dense_tokens();
@@ -1470,22 +1343,7 @@ impl Qwen4PagedModel {
             for e in 0..config.experts {
                 load_expert(&ctx, source.as_ref(), &experts, l, e, e)?;
             }
-            let shared = Qwen4Model::build_shared(&ctx, &config, source.as_ref(), &p)?;
-            let router = source.tensor(&format!("{p}.mlp.gate.weight"))?;
-            expect_len("router", &router, config.experts * hidden)?;
-            let shared_gate = source.tensor(&format!("{p}.mlp.shared_expert_gate.weight"))?;
-            expect_len("shared_expert_gate", &shared_gate, hidden)?;
-            let moe = PagedMoe {
-                router: UnifiedTensor::from_f32_as_f16(&ctx, &router, &[config.experts, hidden]),
-                experts,
-                shared,
-                shared_gate: UnifiedTensor::new(&ctx, &shared_gate, &[hidden]),
-                top_k: config.top_k,
-                norm_topk_prob: config.norm_topk_prob,
-            };
-            engine
-                .moe_block_routed_rows_ready(&ctx, &moe.block())
-                .map_err(Qwen4Error)?;
+            let moe = PagedMoe::load(&ctx, engine, &config, source.as_ref(), &p, experts)?;
             layers.push(PagedLayer {
                 ple,
                 attn_hc: load_hc(
@@ -1582,6 +1440,7 @@ impl Qwen4PagedModel {
                 offset += each;
             }
         }
+        let weight_bytes = ctx.memory().live_bytes().saturating_sub(bytes_before);
 
         Ok(Self {
             ctx,
@@ -1599,6 +1458,7 @@ impl Qwen4PagedModel {
             krows_offsets,
             ple_layer_index,
             qsa,
+            weight_bytes,
             verify_scratch: Mutex::new(HashMap::new()),
         })
     }
@@ -1626,42 +1486,10 @@ impl Qwen4PagedModel {
         Ok(values)
     }
 
-    /// Total resident GPU weight bytes across experts, dense mixers, norms,
-    /// hyper-connections, head, and optional device embeddings.
+    /// Total resident GPU weight bytes held by this model on the device.
     #[must_use]
     pub fn weight_bytes(&self) -> u64 {
-        let mut total = 0u64;
-        for layer in &self.layers {
-            total += layer.moe.weight_bytes();
-            total += layer.attn_hc.weight_bytes();
-            total += layer.mlp_hc.weight_bytes();
-            if let Some(ple) = &layer.ple {
-                total += ple.weight_bytes();
-            }
-            total += match &layer.mixer {
-                PagedMixer::Linear(gdn) => gdn.weight_bytes(),
-                PagedMixer::Attention(attn) => attn.weight_bytes(),
-            };
-        }
-        if let Some(mtp) = &self.mtp {
-            total += mtp.moe.weight_bytes();
-            total += mtp.attn_hc.weight_bytes();
-            total += mtp.mlp_hc.weight_bytes();
-            total += mtp.mixer_hc.weight_bytes();
-            total += mtp.attn.weight_bytes();
-            total += mtp.embed_norm.size_in_bytes();
-            total += mtp.hidden_norm.size_in_bytes();
-            total += mtp.fc_embedding.weight().size_in_bytes();
-            total += mtp.fc_hidden.weight().size_in_bytes();
-        }
-        total += self.mixer_hc.weight_bytes();
-        for proj in &self.head {
-            total += proj.weight().size_in_bytes();
-        }
-        if let Some(embed) = &self.gpu_embed {
-            total += embed.size_in_bytes();
-        }
-        total
+        self.weight_bytes
     }
 
     fn embed_streams(
@@ -1680,7 +1508,7 @@ impl Qwen4PagedModel {
                     .map_err(Qwen4Error)?;
                 let ones =
                     UnifiedTensor::new(&self.ctx, &vec![1.0; rows * streams], &[rows, streams]);
-                let out = UnifiedTensor::empty(&self.ctx, &[rows, rows_width(hidden, streams)]);
+                let out = UnifiedTensor::empty(&self.ctx, &[rows, hidden * streams]);
                 engine.group_scale(&self.ctx, (&emb, &ones), &out, (hidden, streams), 1.0)?;
                 Ok(out)
             }
@@ -1705,9 +1533,10 @@ impl Qwen4PagedModel {
     fn project_head(
         &self,
         engine: &ComputeEngine,
+        hc: &HyperConnection,
         streams: &UnifiedTensor,
     ) -> Result<UnifiedTensor, Qwen4Error> {
-        let mixed = self.mixer_hc.mix(&self.ctx, engine, streams)?;
+        let mixed = hc.mix(&self.ctx, engine, streams)?;
         let rows = mixed.block_input.shape[0];
         let mut parts: Vec<UnifiedTensor> = self
             .head
@@ -1761,21 +1590,7 @@ impl Qwen4PagedModel {
         let row_elems = aux_tensor.shape[1];
         let mtp_layer_idx = self.main_attn_count;
         let mtp_krows_off = self.krows_offsets.get(mtp_layer_idx).copied().unwrap_or(0);
-        let mtp_krows_elems = mtp.attn.indexer.as_ref().map_or(0, PagedIndexer::krows_f32);
         let Some(mtp_step) = step.try_layer(mtp_layer_idx) else {
-            // Only 1-token fresh spans exist: zero their reused krows slots.
-            if self.qsa && mtp_krows_elems > 0 {
-                let zeros = UnifiedTensor::zeros(&self.ctx, &[mtp_krows_elems]);
-                let slot = KrowsSlot {
-                    tensor: aux_tensor,
-                    row_elems,
-                    offset: mtp_krows_off,
-                    elems: mtp_krows_elems,
-                };
-                for span in spans {
-                    store_krows(&self.ctx, engine, &zeros, slot, span.to);
-                }
-            }
             return Ok(());
         };
 
@@ -1783,32 +1598,22 @@ impl Qwen4PagedModel {
         let mut active_places = Vec::new();
         let mut active_is_verify = Vec::new();
         let mut cursor = 0usize;
-        let mut stream_chunks: Vec<(bool, usize, usize, u32)> = Vec::new();
+        let mut stream_chunks: Vec<(Option<u32>, usize, usize)> = Vec::new();
         for (s, span) in spans.iter().enumerate() {
             let start_pos = step.positions[cursor] as usize;
             let is_verify = verify_mask.get(s).copied().unwrap_or(false);
             if start_pos == 0 {
                 if span.rows > 1 {
-                    let count = span.rows - 1;
-                    stream_chunks.push((false, cursor, count, span.to));
+                    stream_chunks.push((None, cursor, span.rows - 1));
                     mtp_tokens.extend_from_slice(&ids[cursor + 1..cursor + span.rows]);
                     active_places.push((None, span.to));
                     active_is_verify.push((is_verify, span.to));
-                } else if self.qsa && mtp_krows_elems > 0 {
-                    let zeros = UnifiedTensor::zeros(&self.ctx, &[mtp_krows_elems]);
-                    let slot = KrowsSlot {
-                        tensor: aux_tensor,
-                        row_elems,
-                        offset: mtp_krows_off,
-                        elems: mtp_krows_elems,
-                    };
-                    store_krows(&self.ctx, engine, &zeros, slot, span.to);
                 }
             } else {
                 let from = span.from.ok_or_else(|| {
                     Qwen4Error("non-empty span lacks from_place for MTP state".to_string())
                 })?;
-                stream_chunks.push((true, cursor, span.rows, from));
+                stream_chunks.push((Some(from), cursor, span.rows));
                 mtp_tokens.extend_from_slice(&ids[cursor..cursor + span.rows]);
                 active_places.push((Some(from), span.to));
                 active_is_verify.push((is_verify, span.to));
@@ -1821,64 +1626,49 @@ impl Qwen4PagedModel {
         }
         let streams_in = UnifiedTensor::empty(&self.ctx, &[mtp_rows, width]);
         let mut dst_row = 0usize;
-        for (has_from, r0, count, from_or_to) in stream_chunks {
-            if has_from {
-                let src_byte = from_or_to as usize * row_elems * 4;
+        for (from, r0, count) in stream_chunks {
+            let (first_dst, take) = if let Some(fp) = from {
                 engine.copy_tensor_slice(
                     &self.ctx,
                     aux_tensor,
-                    src_byte,
+                    fp as usize * row_elems * 4,
                     &streams_in,
                     dst_row * width * 4,
                     width * 4,
                 );
-                if count > 1 {
-                    let bytes = (count - 1) * width * 4;
-                    engine.copy_tensor_slice(
-                        &self.ctx,
-                        final_streams,
-                        r0 * width * 4,
-                        &streams_in,
-                        (dst_row + 1) * width * 4,
-                        bytes,
-                    );
-                }
+                (dst_row + 1, count - 1)
             } else {
-                let bytes = count * width * 4;
+                (dst_row, count)
+            };
+            if take > 0 {
                 engine.copy_tensor_slice(
                     &self.ctx,
                     final_streams,
                     r0 * width * 4,
                     &streams_in,
-                    dst_row * width * 4,
-                    bytes,
+                    first_dst * width * 4,
+                    take * width * 4,
                 );
             }
             dst_row += count;
         }
-        let emb = match &self.gpu_embed {
-            Some(table) => {
-                let ids_dev = UnifiedTensor::from_u32(&self.ctx, &mtp_tokens, &[mtp_rows]);
-                let out = UnifiedTensor::empty(&self.ctx, &[mtp_rows, mtp.hidden]);
-                engine
-                    .embedding_gather_table(&self.ctx, table, &ids_dev, &out)
-                    .map_err(Qwen4Error)?;
-                out
-            }
-            None => {
-                let mut buf = Vec::with_capacity(mtp_rows * mtp.hidden);
-                for &tok in &mtp_tokens {
-                    buf.extend_from_slice(&self.source.rows(
-                        "model.embed_tokens.weight",
-                        tok as usize,
-                        1,
-                    )?);
-                }
-                UnifiedTensor::new(&self.ctx, &buf, &[mtp_rows, mtp.hidden])
-            }
-        };
-        let x0 = mtp.fuse_inputs(&self.ctx, engine, &streams_in, &emb, mtp_rows)?;
-        let mixed = mtp.attn_hc.mix(&self.ctx, engine, &x0)?;
+        let table = self.gpu_embed.as_ref().ok_or_else(|| {
+            Qwen4Error("MTP requires a device-resident embedding table".to_string())
+        })?;
+        let ids_dev = UnifiedTensor::from_u32(&self.ctx, &mtp_tokens, &[mtp_rows]);
+        let emb = UnifiedTensor::empty(&self.ctx, &[mtp_rows, mtp.hidden]);
+        engine
+            .embedding_gather_table(&self.ctx, table, &ids_dev, &emb)
+            .map_err(Qwen4Error)?;
+        let x0 = mtp.base.fuse_inputs(
+            &self.ctx,
+            engine,
+            (mtp.hidden, mtp.streams, mtp.attn.eps),
+            &streams_in,
+            &emb,
+            mtp_rows,
+        )?;
+        let mixed = mtp.base.attn_hc.mix(&self.ctx, engine, &x0)?;
         mtp.attn
             .prep_and_store(&self.ctx, engine, &mixed.block_input, mtp_step, mtp_rows)?;
         if self.qsa {
@@ -1918,10 +1708,6 @@ impl Qwen4PagedModel {
     }
 }
 
-fn rows_width(hidden: usize, streams: usize) -> usize {
-    hidden * streams
-}
-
 fn validate_draft_depth(depth: usize) -> Result<usize, Qwen4Error> {
     if depth == 0 || depth > MAX_DRAFT_DEPTH {
         return Err(Qwen4Error(format!(
@@ -1937,27 +1723,28 @@ fn head_row_bytes(
     hidden: usize,
     f16: bool,
 ) -> Result<u64, Qwen4Error> {
-    if let Some(q) = source.q8_rows(head_name, 0, 1)? {
-        if q.words.is_empty() {
-            return Err(Qwen4Error(format!("{head_name}: empty q8 row")));
-        }
-        return (q.words.len() as u64)
-            .checked_mul(4)
-            .ok_or_else(|| Qwen4Error(format!("{head_name}: q8 row bytes overflow")));
-    }
-    if let Some(q) = source.q4_rows(head_name, 0, 1)? {
-        if q.words.is_empty() {
-            return Err(Qwen4Error(format!("{head_name}: empty q4 row")));
-        }
+    let words = if let Some(q) = source.q8_rows(head_name, 0, 1)? {
+        Some(q.words.len())
+    } else if let Some(q) = source.q4_rows(head_name, 0, 1)? {
         let group = Q4Group::new(q.group).map_err(|e| Qwen4Error(e.to_string()))?;
-        let words = ferrotensor_backend::q4::packed_words(hidden, 1, group);
-        return (words as u64)
+        Some(if q.words.is_empty() {
+            0
+        } else {
+            ferrotensor_backend::q4::packed_words(hidden, 1, group)
+        })
+    } else {
+        None
+    };
+    if let Some(w) = words {
+        if w == 0 {
+            return Err(Qwen4Error(format!("{head_name}: empty quantized row")));
+        }
+        return (w as u64)
             .checked_mul(4)
-            .ok_or_else(|| Qwen4Error(format!("{head_name}: q4 row bytes overflow")));
+            .ok_or_else(|| Qwen4Error(format!("{head_name}: row bytes overflow")));
     }
-    let elem_bytes = if f16 { 2u64 } else { 4u64 };
     (hidden as u64)
-        .checked_mul(elem_bytes)
+        .checked_mul(if f16 { 2 } else { 4 })
         .ok_or_else(|| Qwen4Error(format!("{head_name}: row bytes overflow")))
 }
 
@@ -1966,66 +1753,16 @@ fn head_chunk_rows(
     binding_limit: u64,
     row_bytes: u64,
 ) -> Result<usize, Qwen4Error> {
-    if row_bytes == 0 {
-        return Err(Qwen4Error(
-            "output head row size must be nonzero".to_string(),
-        ));
-    }
     let budget = (head_chunk_bytes as u64).min(binding_limit);
-    let rows = usize::try_from(budget / row_bytes).unwrap_or(usize::MAX);
+    let rows = budget
+        .checked_div(row_bytes)
+        .map_or(0, |n| usize::try_from(n).unwrap_or(usize::MAX));
     if rows == 0 {
         return Err(Qwen4Error(format!(
-            "output head row ({row_bytes} bytes) exceeds chunk budget ({budget} bytes)"
+            "output head row ({row_bytes} bytes) does not fit chunk budget ({budget} bytes)"
         )));
     }
     Ok(rows)
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum EmbedChoice {
-    Host,
-    SharedQ4,
-    DraftFloat { f16: bool },
-    DraftQ4 { group: usize },
-}
-
-fn plan_embed_stores(
-    has_raw_q4: bool,
-    (vocab, hidden): (usize, usize),
-    max_float_elems: usize,
-    need_for_mtp: bool,
-    f16: bool,
-    fp16_ready: bool,
-    q4_ready: bool,
-) -> (EmbedChoice, EmbedChoice) {
-    if has_raw_q4 && q4_ready {
-        return (EmbedChoice::SharedQ4, EmbedChoice::SharedQ4);
-    }
-    if !need_for_mtp {
-        return (EmbedChoice::Host, EmbedChoice::Host);
-    }
-    let fits_float = vocab
-        .checked_mul(hidden)
-        .is_some_and(|n| n <= max_float_elems);
-    if fits_float {
-        return (
-            EmbedChoice::Host,
-            EmbedChoice::DraftFloat {
-                f16: f16 && fp16_ready,
-            },
-        );
-    }
-    if q4_ready && [64, 32, 16].into_iter().any(|g| hidden.is_multiple_of(g)) {
-        let group = [64, 32, 16]
-            .into_iter()
-            .find(|g| hidden.is_multiple_of(*g))
-            .unwrap_or(64);
-        return (EmbedChoice::Host, EmbedChoice::DraftQ4 { group });
-    }
-    (
-        EmbedChoice::Host,
-        EmbedChoice::DraftFloat { f16: fp16_ready },
-    )
 }
 
 /// Loads target and draft embedding stores. Target uses a device table only when raw `q4`
@@ -2051,35 +1788,32 @@ fn load_embed_stores(
             return Ok((Some(table.clone()), Some(table)));
         }
     }
-    let (_, draft_choice) = plan_embed_stores(
-        false,
-        (vocab, hidden),
-        max_float_elems,
-        need_for_mtp,
-        f16,
-        fp16_ready,
-        q4_ready,
-    );
-    match draft_choice {
-        EmbedChoice::Host => Ok((None, None)),
-        EmbedChoice::DraftFloat { f16: use_f16 } => {
-            let data = source.rows("model.embed_tokens.weight", 0, vocab)?;
-            let table = if use_f16 {
-                UnifiedTensor::from_f32_as_f16(ctx, &data, &[vocab, hidden])
-            } else {
-                UnifiedTensor::new(ctx, &data, &[vocab, hidden])
-            };
-            Ok((None, Some(table)))
-        }
-        EmbedChoice::DraftQ4 { group } => {
-            let data = source.rows("model.embed_tokens.weight", 0, vocab)?;
-            let group = Q4Group::new(group).map_err(|e| Qwen4Error(e.to_string()))?;
-            let table = UnifiedTensor::from_f32_transposed_as_q4(ctx, &data, vocab, hidden, group)
-                .map_err(|e| Qwen4Error(e.to_string()))?;
-            Ok((None, Some(table)))
-        }
-        EmbedChoice::SharedQ4 => Ok((None, None)),
+    if !need_for_mtp {
+        return Ok((None, None));
     }
+    let data = source.rows("model.embed_tokens.weight", 0, vocab)?;
+    let fits_float = vocab
+        .checked_mul(hidden)
+        .is_some_and(|n| n <= max_float_elems);
+    let table = if fits_float {
+        if f16 && fp16_ready {
+            UnifiedTensor::from_f32_as_f16(ctx, &data, &[vocab, hidden])
+        } else {
+            UnifiedTensor::new(ctx, &data, &[vocab, hidden])
+        }
+    } else if let Some(group) = q4_ready
+        .then(|| [64, 32, 16].into_iter().find(|&g| hidden.is_multiple_of(g)))
+        .flatten()
+    {
+        let group = Q4Group::new(group).map_err(|e| Qwen4Error(e.to_string()))?;
+        UnifiedTensor::from_f32_transposed_as_q4(ctx, &data, vocab, hidden, group)
+            .map_err(|e| Qwen4Error(e.to_string()))?
+    } else if fp16_ready {
+        UnifiedTensor::from_f32_as_f16(ctx, &data, &[vocab, hidden])
+    } else {
+        UnifiedTensor::new(ctx, &data, &[vocab, hidden])
+    };
+    Ok((None, Some(table)))
 }
 
 fn copy_rows(
@@ -2240,22 +1974,10 @@ impl PagedModel for Qwen4PagedModel {
                         &aux_step.state[0],
                     )
                     .map_err(|e| e.0)?;
-                if let Some(sc) = scratch.as_mut() {
-                    for &(r0, rows, is_verify, to) in &span_ranges {
-                        if is_verify {
-                            if let Some(entry) = sc.sequences.get_mut(&to) {
-                                entry.ple_gated_normed = Some(copy_rows(
-                                    &self.ctx,
-                                    engine,
-                                    &gated_normed,
-                                    r0,
-                                    rows,
-                                    width,
-                                ));
-                            }
-                        }
-                    }
-                }
+                for_verify(&mut scratch, &span_ranges, |r0, rows, entry| {
+                    entry.ple_gated_normed =
+                        Some(copy_rows(&self.ctx, engine, &gated_normed, r0, rows, width));
+                });
                 x = next_x;
             }
             let mixed = layer.attn_hc.mix(&self.ctx, engine, &x).map_err(|e| e.0)?;
@@ -2272,53 +1994,39 @@ impl PagedModel for Qwen4PagedModel {
                     let ba =
                         gdn.in_ba
                             .forward_rows(&self.ctx, engine, &mixed.block_input, total_rows);
-                    if let Some(sc) = scratch.as_mut() {
-                        let channels = gdn.dims.channels();
-                        let ba_w = 2 * gdn.dims.value_heads;
-                        for &(r0, rows, is_verify, to) in &span_ranges {
-                            if is_verify {
-                                if let Some(entry) = sc.sequences.get_mut(&to) {
-                                    entry.gdn_qkv.push(copy_rows(
-                                        &self.ctx, engine, &qkv_in, r0, rows, channels,
-                                    ));
-                                    entry
-                                        .gdn_ba
-                                        .push(copy_rows(&self.ctx, engine, &ba, r0, rows, ba_w));
-                                }
-                            }
-                        }
-                    }
-                    let shape = (gdn.dims, gdn.taps);
-                    let conv_out =
-                        UnifiedTensor::empty(&self.ctx, &[total_rows, gdn.dims.channels()]);
-                    engine.delta_conv(
+                    for_verify(&mut scratch, &span_ranges, |r0, rows, entry| {
+                        entry.gdn_qkv.push(copy_rows(
+                            &self.ctx,
+                            engine,
+                            &qkv_in,
+                            r0,
+                            rows,
+                            gdn.dims.channels(),
+                        ));
+                        entry.gdn_ba.push(copy_rows(
+                            &self.ctx,
+                            engine,
+                            &ba,
+                            r0,
+                            rows,
+                            2 * gdn.dims.value_heads,
+                        ));
+                    });
+                    let core = gdn.run_rule(
                         &self.ctx,
+                        engine,
                         gdn_step.rows,
-                        shape,
-                        (&qkv_in, &gdn.conv_weight),
-                        &gdn_step.state[0],
-                        &conv_out,
-                    )?;
-                    let core = UnifiedTensor::empty(
-                        &self.ctx,
-                        &[total_rows, gdn.dims.value_heads * gdn.dims.value_dim],
-                    );
-                    engine.delta_rule(
-                        &self.ctx,
-                        gdn_step.rows,
-                        shape,
-                        (&conv_out, &ba, &gdn.heads),
-                        &gdn_step.state[1],
-                        &core,
+                        gdn_step.state,
+                        (&qkv_in, &ba),
                     )?;
                     let gated = UnifiedTensor::empty(
                         &self.ctx,
                         &[total_rows, gdn.dims.value_heads * gdn.dims.value_dim],
                     );
-                    engine.delta_norm_with(
+                    engine.delta_norm(
                         &self.ctx,
                         gdn_step.rows,
-                        shape,
+                        (gdn.dims, gdn.taps),
                         (&core, &z),
                         (&gdn.norm, gdn.eps, GateAct::Sigmoid),
                         &gated,
@@ -2331,18 +2039,18 @@ impl PagedModel for Qwen4PagedModel {
                     let krows_off = self.krows_offsets.get(attn_idx).copied().unwrap_or(0);
                     attn_idx += 1;
                     let mut saved_keys = (self.qsa && scratch.is_some()).then(Vec::new);
-                    let kctx = self.qsa.then_some(KrowsCtx {
+                    let kmode = self.qsa.then_some(KrowsMode::State(KrowsCtx {
                         aux_tensor: &aux_step.state[1],
                         offset: krows_off,
                         places: places.as_slice(),
-                    });
+                    }));
                     let out = attn
                         .forward(
                             (&self.ctx, engine),
                             &mixed.block_input,
                             layer_step,
                             total_rows,
-                            kctx,
+                            kmode,
                             saved_keys.as_mut(),
                         )
                         .map_err(|e| e.0)?;
@@ -2379,31 +2087,26 @@ impl PagedModel for Qwen4PagedModel {
         // Persist each sequence's final pre-mixer streams into aux_state[1] at offset 0.
         let aux_tensor = &aux_step.state[1];
         let row_elems = aux_tensor.shape[1];
-        for &(r0, rows, is_verify, to) in &span_ranges {
-            let last_row = r0 + rows - 1;
+        for &(r0, rows, _, to) in &span_ranges {
             engine.copy_tensor_slice(
                 &self.ctx,
                 &x,
-                last_row * width * 4,
+                (r0 + rows - 1) * width * 4,
                 aux_tensor,
                 to as usize * row_elems * 4,
                 width * 4,
             );
-            if is_verify {
-                if let Some(sc) = scratch.as_mut() {
-                    if let Some(entry) = sc.sequences.get_mut(&to) {
-                        engine.copy_tensor_slice(
-                            &self.ctx,
-                            &x,
-                            r0 * width * 4,
-                            &entry.final_streams,
-                            0,
-                            rows * width * 4,
-                        );
-                    }
-                }
-            }
         }
+        for_verify(&mut scratch, &span_ranges, |r0, rows, entry| {
+            engine.copy_tensor_slice(
+                &self.ctx,
+                &x,
+                r0 * width * 4,
+                &entry.final_streams,
+                0,
+                rows * width * 4,
+            );
+        });
 
         if let Some(mtp) = &self.mtp {
             self.fill_mtp(
@@ -2449,7 +2152,9 @@ impl PagedModel for Qwen4PagedModel {
             }
             gathered
         };
-        let logits = self.project_head(engine, &picked).map_err(|e| e.0)?;
+        let logits = self
+            .project_head(engine, &self.mixer_hc, &picked)
+            .map_err(|e| e.0)?;
         Ok(Tensor::frozen(self.ctx.clone(), logits))
     }
 
@@ -2513,27 +2218,12 @@ impl PagedModel for Qwen4PagedModel {
                     accepted,
                     2 * gdn.dims.value_heads,
                 );
-                let shape = (gdn.dims, gdn.taps);
-                let conv_out = UnifiedTensor::empty(&self.ctx, &[accepted, gdn.dims.channels()]);
-                engine.delta_conv(
+                let _ = gdn.run_rule(
                     &self.ctx,
+                    engine,
                     &sub_rows,
-                    shape,
-                    (&qkv_sub, &gdn.conv_weight),
-                    &commit.states[gdn_idx][0],
-                    &conv_out,
-                )?;
-                let core = UnifiedTensor::empty(
-                    &self.ctx,
-                    &[accepted, gdn.dims.value_heads * gdn.dims.value_dim],
-                );
-                engine.delta_rule(
-                    &self.ctx,
-                    &sub_rows,
-                    shape,
-                    (&conv_out, &ba_sub, &gdn.heads),
-                    &commit.states[gdn_idx][1],
-                    &core,
+                    &commit.states[gdn_idx],
+                    (&qkv_sub, &ba_sub),
                 )?;
                 gdn_idx += 1;
             }
@@ -2567,56 +2257,31 @@ impl PagedModel for Qwen4PagedModel {
         );
 
         if self.qsa {
-            for (a, &l) in self.attn_layer_indices.iter().enumerate() {
-                if let PagedMixer::Attention(attn) = &self.layers[l].mixer {
-                    if let (Some(ix), Some((Some(aux), pages)), Some(keys)) = (
-                        &attn.indexer,
-                        commit.layer_aux.get(a),
-                        saved.qsa_keys.get(a),
-                    ) {
-                        replay_qsa_keys(
-                            &self.ctx,
-                            engine,
-                            ix,
-                            keys,
-                            aux,
-                            pages,
-                            aux_tensor,
-                            self.krows_offsets[a],
-                            commit.from_place,
-                            commit.to_place,
-                            commit.start_pos,
-                            accepted,
-                        )?;
-                    }
-                }
-            }
-            if let Some(mtp) = &self.mtp {
-                let a = self.main_attn_count;
-                let mtp_accepted = if commit.start_pos == 0 {
-                    accepted - 1
-                } else {
-                    accepted
-                };
-                if let (Some(ix), Some((Some(aux), pages)), Some(keys)) = (
-                    &mtp.attn.indexer,
-                    commit.layer_aux.get(a),
-                    saved.qsa_keys.get(a),
-                ) {
-                    replay_qsa_keys(
+            let (group, ix_dim) = (self.config.indexer.group, self.config.indexer.head_dim);
+            let places = (commit.from_place, commit.to_place);
+            for a in 0..self.main_attn_count + usize::from(self.mtp.is_some()) {
+                if let Some(keys) = saved.qsa_keys.get(a) {
+                    let span = if a == self.main_attn_count {
+                        let mtp_acc = if commit.start_pos == 0 {
+                            accepted - 1
+                        } else {
+                            accepted
+                        };
+                        (commit.start_pos.saturating_sub(1), mtp_acc)
+                    } else {
+                        (commit.start_pos, accepted)
+                    };
+                    replay_qsa_krows(
                         &self.ctx,
                         engine,
-                        ix,
+                        group,
+                        ix_dim,
                         keys,
-                        aux,
-                        pages,
                         aux_tensor,
                         self.krows_offsets[a],
-                        commit.from_place,
-                        commit.to_place,
-                        commit.start_pos.saturating_sub(1),
-                        mtp_accepted,
-                    )?;
+                        places,
+                        span,
+                    );
                 }
             }
         }
@@ -2624,61 +2289,72 @@ impl PagedModel for Qwen4PagedModel {
     }
 }
 
+fn for_verify(
+    scratch: &mut Option<VerificationScratch>,
+    span_ranges: &[(usize, usize, bool, u32)],
+    mut f: impl FnMut(usize, usize, &mut SequenceVerifyScratch),
+) {
+    if let Some(sc) = scratch.as_mut() {
+        for &(r0, rows, is_verify, to) in span_ranges {
+            if is_verify {
+                if let Some(entry) = sc.sequences.get_mut(&to) {
+                    f(r0, rows, entry);
+                }
+            }
+        }
+    }
+}
+
+/// Restores open-group `krows` at `to` after accepting `count` tokens from `start_pos`.
+/// Completed groups before `start_pos + count` were already finalized in page `aux`
+/// during `forward_step`, and any group starting at or after it is overwritten before
+/// it is ever scored.
 #[expect(
     clippy::too_many_arguments,
-    reason = "replays open-group krows and completed QSA group keys from saved raw keys"
+    reason = "open-group krows tail slice copy from saved raw keys"
 )]
-fn replay_qsa_keys(
+fn replay_qsa_krows(
     ctx: &WgpuContext,
     engine: &ComputeEngine,
-    ix: &PagedIndexer,
+    group: usize,
+    ix_dim: usize,
     saved_keys: &UnifiedTensor,
-    aux: &UnifiedTensor,
-    pages_host: &[u32],
     aux_tensor: &UnifiedTensor,
     krows_off: usize,
-    from: Option<u32>,
-    to: u32,
-    start_pos: usize,
-    count: usize,
-) -> Result<(), String> {
+    (from, to): (Option<u32>, u32),
+    (start_pos, count): (usize, usize),
+) {
+    let end = start_pos + count;
+    let tail = end % group;
+    if tail == 0 {
+        return;
+    }
+    let open_start = end - tail;
+    let prefix_len = start_pos.saturating_sub(open_start);
+    let saved_from = open_start.saturating_sub(start_pos);
+    let saved_count = tail - prefix_len;
     let slot = KrowsSlot {
         tensor: aux_tensor,
         row_elems: aux_tensor.shape[1],
         offset: krows_off,
-        elems: ix.krows_f32(),
+        elems: group * ix_dim,
     };
-    let krows = load_krows(ctx, engine, slot, from);
-    if count > 0 {
-        let ix_dim = ix.shape.head_dim;
-        let qk_width = (ix.shape.heads + 1) * ix_dim;
-        let pages_dev = UnifiedTensor::from_u32(ctx, pages_host, &[pages_host.len().max(1)]);
-        let mut qk_host = vec![0.0f32; qk_width];
-        for r in 0..count {
-            qk_host.fill(0.0);
-            let qk_row = UnifiedTensor::new(ctx, &qk_host, &[qk_width]);
-            engine.copy_tensor_slice(
-                ctx,
-                saved_keys,
-                r * ix_dim * 4,
-                &qk_row,
-                ix.shape.heads * ix_dim * 4,
-                ix_dim * 4,
-            );
-            let _selected = ix
-                .run_one(
-                    (ctx, engine),
-                    &qk_row,
-                    &krows,
-                    aux,
-                    (&pages_dev, pages_host),
-                    start_pos + r,
-                )
-                .map_err(|e| e.0)?;
-        }
+    let krows = if prefix_len > 0 {
+        load_krows(ctx, engine, slot, from)
+    } else {
+        UnifiedTensor::empty(ctx, &[slot.elems])
+    };
+    if saved_count > 0 {
+        engine.copy_tensor_slice(
+            ctx,
+            saved_keys,
+            saved_from * ix_dim * 4,
+            &krows,
+            prefix_len * ix_dim * 4,
+            saved_count * ix_dim * 4,
+        );
     }
     store_krows(ctx, engine, &krows, slot, to);
-    Ok(())
 }
 
 impl Drafter for Qwen4PagedModel {
@@ -2698,6 +2374,13 @@ impl Drafter for Qwen4PagedModel {
 
     fn autoregressive(&self) -> bool {
         true
+    }
+
+    fn min_active_replies(&self) -> usize {
+        // Single-reply Qwen4 decode uses the fused 1-row MoE kernel; multi-row
+        // MTP verification switches to tiled multi-row MoE plus state replay,
+        // so MTP drafting stays off until at least two replies decode together.
+        2
     }
 
     fn draft_step(
@@ -2774,190 +2457,60 @@ impl Drafter for Qwen4PagedModel {
             let emb = UnifiedTensor::empty(&self.ctx, &[batch, mtp.hidden]);
             engine.embedding_gather_table(&self.ctx, gpu_embed, &ids_dev, &emb)?;
             let x0 = mtp
-                .fuse_inputs(&self.ctx, engine, &cur_streams, &emb, batch)
-                .map_err(|e| e.0)?;
-            let mixed = mtp.attn_hc.mix(&self.ctx, engine, &x0).map_err(|e| e.0)?;
-            let (q_rot, gate_raw) = mtp
-                .attn
-                .prep_and_store(&self.ctx, engine, &mixed.block_input, layer_step, batch)
-                .map_err(|e| e.0)?;
-            let attn_w = mtp.attn.heads * mtp.attn.head_dim;
-            let attn_out = UnifiedTensor::empty(&self.ctx, &[batch, attn_w]);
-            let any_select = match (&mtp.attn.indexer, layer_step.aux) {
-                (Some(ix), Some(_)) => layer_step
-                    .rows
-                    .spans()
-                    .iter()
-                    .any(|s| s.rows > 0 && ix.selects(s.position + s.rows - 1)),
-                _ => false,
-            };
-            if let (Some(ix), Some(aux)) = (&mtp.attn.indexer, layer_step.aux) {
-                let qk = ix
-                    .proj
-                    .forward_rows(&self.ctx, engine, &mixed.block_input, batch);
-                let qk_width = (ix.shape.heads + 1) * ix.shape.head_dim;
-                if !any_select {
-                    for (i, span) in layer_step.rows.spans().iter().enumerate() {
-                        let qk_row = UnifiedTensor::empty(&self.ctx, &[qk_width]);
-                        engine.copy_from_flat(&self.ctx, &qk, i * qk_width, &qk_row);
-                        let pages_dev = UnifiedTensor::from_u32(
-                            &self.ctx,
-                            &span.pages,
-                            &[span.pages.len().max(1)],
-                        );
-                        let _selected = ix
-                            .run_one(
-                                (&self.ctx, engine),
-                                &qk_row,
-                                &scratch_krows[i],
-                                aux,
-                                (&pages_dev, &span.pages),
-                                span.position,
-                            )
-                            .map_err(|e| e.0)?;
-                    }
-                    engine.paged_attention(
-                        &self.ctx,
-                        layer_step.rows,
-                        &q_rot,
-                        (
-                            &layer_step.cache.key,
-                            &layer_step.cache.value,
-                            mtp.attn.kv_heads,
-                        ),
-                        &attn_out,
-                    )?;
-                } else {
-                    for (i, span) in layer_step.rows.spans().iter().enumerate() {
-                        let qk_row = UnifiedTensor::empty(&self.ctx, &[qk_width]);
-                        engine.copy_from_flat(&self.ctx, &qk, i * qk_width, &qk_row);
-                        let pages_dev = UnifiedTensor::from_u32(
-                            &self.ctx,
-                            &span.pages,
-                            &[span.pages.len().max(1)],
-                        );
-                        let selected = ix
-                            .run_one(
-                                (&self.ctx, engine),
-                                &qk_row,
-                                &scratch_krows[i],
-                                aux,
-                                (&pages_dev, &span.pages),
-                                span.position,
-                            )
-                            .map_err(|e| e.0)?;
-                        let q_row = UnifiedTensor::empty(&self.ctx, &[1, attn_w]);
-                        engine.copy_from_flat(&self.ctx, &q_rot, i * attn_w, &q_row);
-                        let out_row = UnifiedTensor::empty(&self.ctx, &[1, attn_w]);
-                        match selected {
-                            Some((count, sel)) => {
-                                engine.paged_attention_selected(
-                                    &self.ctx,
-                                    (mtp.attn.heads, mtp.attn.kv_heads, mtp.attn.head_dim),
-                                    (&q_row, &out_row),
-                                    (&layer_step.cache.key, &layer_step.cache.value),
-                                    (&sel, count),
-                                    (&pages_dev, span.pages.len()),
-                                )?;
-                            }
-                            None => {
-                                let one = PagedRows::new(
-                                    &self.ctx,
-                                    &[PagedSpan {
-                                        position: span.position,
-                                        rows: 1,
-                                        first_page: span.first_page,
-                                        pages: &span.pages,
-                                        block: false,
-                                    }],
-                                    None,
-                                    (mtp.attn.heads, mtp.attn.head_dim),
-                                )?;
-                                engine.paged_attention(
-                                    &self.ctx,
-                                    &one,
-                                    &q_row,
-                                    (
-                                        &layer_step.cache.key,
-                                        &layer_step.cache.value,
-                                        mtp.attn.kv_heads,
-                                    ),
-                                    &out_row,
-                                )?;
-                            }
-                        }
-                        engine.copy_into_flat(&self.ctx, &out_row, &attn_out, i * attn_w);
-                    }
-                }
-            } else {
-                engine.paged_attention(
+                .base
+                .fuse_inputs(
                     &self.ctx,
-                    layer_step.rows,
-                    &q_rot,
-                    (
-                        &layer_step.cache.key,
-                        &layer_step.cache.value,
-                        mtp.attn.kv_heads,
-                    ),
-                    &attn_out,
-                )?;
-            }
-            let gate_sig = UnifiedTensor::empty(&self.ctx, &[batch, attn_w]);
-            engine.sigmoid(&self.ctx, &gate_raw, &gate_sig);
-            let gated = UnifiedTensor::empty(&self.ctx, &[batch, attn_w]);
-            engine.mul(&self.ctx, &attn_out, &gate_sig, &gated);
-            let block_out = mtp.attn.o.forward_rows(&self.ctx, engine, &gated, batch);
+                    engine,
+                    (mtp.hidden, mtp.streams, mtp.attn.eps),
+                    &cur_streams,
+                    &emb,
+                    batch,
+                )
+                .map_err(|e| e.0)?;
+            let mixed = mtp
+                .base
+                .attn_hc
+                .mix(&self.ctx, engine, &x0)
+                .map_err(|e| e.0)?;
+            let kmode = self.qsa.then_some(KrowsMode::Scratch(&scratch_krows));
+            let block_out = mtp
+                .attn
+                .forward(
+                    (&self.ctx, engine),
+                    &mixed.block_input,
+                    layer_step,
+                    batch,
+                    kmode,
+                    None,
+                )
+                .map_err(|e| e.0)?;
             let x1 = mtp
+                .base
                 .attn_hc
                 .combine(&self.ctx, engine, &x0, &block_out, &mixed)
                 .map_err(|e| e.0)?;
-            let mixed = mtp.mlp_hc.mix(&self.ctx, engine, &x1).map_err(|e| e.0)?;
+            let mixed = mtp
+                .base
+                .mlp_hc
+                .mix(&self.ctx, engine, &x1)
+                .map_err(|e| e.0)?;
             let moe_out = mtp
                 .moe
                 .forward(&self.ctx, engine, &mixed.block_input, batch, mtp.hidden)
                 .map_err(|e| e.0)?;
             let next_streams = mtp
+                .base
                 .mlp_hc
                 .combine(&self.ctx, engine, &x1, &moe_out, &mixed)
                 .map_err(|e| e.0)?;
 
-            let draft_mixed = mtp
-                .mixer_hc
-                .mix(&self.ctx, engine, &next_streams)
+            let logits = self
+                .project_head(engine, &mtp.base.mixer_hc, &next_streams)
                 .map_err(|e| e.0)?;
-            let mut parts: Vec<UnifiedTensor> = self
-                .head
-                .iter()
-                .map(|p| p.forward_rows(&self.ctx, engine, &draft_mixed.block_input, batch))
-                .collect();
-            let logits = if parts.len() == 1 {
-                parts
-                    .pop()
-                    .ok_or_else(|| "output head has no chunks".to_string())?
-            } else {
-                let vocab: usize = parts.iter().map(|p| p.shape[1]).sum();
-                let out = UnifiedTensor::empty(&self.ctx, &[batch, vocab]);
-                let mut col = 0usize;
-                for part in &parts {
-                    let pw = part.shape[1];
-                    for r in 0..batch {
-                        engine.copy_tensor_slice(
-                            &self.ctx,
-                            part,
-                            r * pw * 4,
-                            &out,
-                            (r * vocab + col) * 4,
-                            pw * 4,
-                        );
-                    }
-                    col += pw;
-                }
-                out
-            };
             let top = engine.top_logits(&self.ctx, &logits, &asks, None)?;
             if d + 1 < depths {
-                let next_ids = UnifiedTensor::from_u32(&self.ctx, &vec![0u32; batch], &[batch]);
-                engine.top_logits_pick(&self.ctx, &top, batch, &next_ids)?;
+                let next_ids = UnifiedTensor::empty(&self.ctx, &[batch]);
+                engine.argmax_rows(&self.ctx, &logits, &next_ids);
                 ids_dev = next_ids;
                 cur_streams = next_streams;
             }
@@ -2989,24 +2542,9 @@ impl Drafter for Qwen4PagedModel {
 }
 
 #[cfg(test)]
-#[allow(clippy::unwrap_used)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
-    use super::{paired, transpose_conv};
-
-    #[test]
-    fn paired_places_rotated_halves_half_a_head_apart() {
-        let order = paired(12, 4);
-        assert_eq!(order, [0, 1, 4, 5, 6, 7, 2, 3, 8, 9, 10, 11]);
-        assert_eq!((order[6], order[7]), (order[0] + 2, order[1] + 2));
-        let full = paired(256, 64);
-        assert_eq!(full.len(), 256);
-        for i in 0..32 {
-            assert_eq!(full[i + 128], full[i] + 32);
-        }
-        let mut sorted = full.clone();
-        sorted.sort_unstable();
-        assert_eq!(sorted, (0..256).collect::<Vec<_>>());
-    }
+    use super::transpose_conv;
 
     #[test]
     fn transpose_conv_reorders_channels_and_taps() {
@@ -3014,27 +2552,6 @@ mod tests {
         let got = transpose_conv(&[1.0, 2.0, 3.0, 4.0, 5.0, 6.0], 2, 3).unwrap();
         assert_eq!(got, [1.0, 4.0, 2.0, 5.0, 3.0, 6.0]);
         assert!(transpose_conv(&[1.0, 2.0], 2, 3).is_err());
-    }
-
-    #[test]
-    fn embed_store_plan_keeps_target_on_host_when_mtp_quantizes_draft() {
-        use super::{plan_embed_stores, EmbedChoice};
-        assert_eq!(
-            plan_embed_stores(false, (131_072, 2048), 16 << 20, true, false, true, true),
-            (EmbedChoice::Host, EmbedChoice::DraftQ4 { group: 64 })
-        );
-        assert_eq!(
-            plan_embed_stores(false, (1024, 64), 16 << 20, true, false, true, true),
-            (EmbedChoice::Host, EmbedChoice::DraftFloat { f16: false })
-        );
-        assert_eq!(
-            plan_embed_stores(false, (131_072, 2048), 16 << 20, false, false, true, true),
-            (EmbedChoice::Host, EmbedChoice::Host)
-        );
-        assert_eq!(
-            plan_embed_stores(true, (131_072, 2048), 16 << 20, true, true, true, true),
-            (EmbedChoice::SharedQ4, EmbedChoice::SharedQ4)
-        );
     }
 
     #[test]
@@ -3076,5 +2593,80 @@ mod tests {
             validate_draft_depth(MAX_DRAFT_DEPTH).unwrap(),
             MAX_DRAFT_DEPTH
         );
+    }
+
+    #[test]
+    #[ignore = "needs GPU"]
+    fn load_permuted_proj_keeps_q8_sidecar_rows_at_q8() {
+        use super::{load_permuted_proj, Qwen4Error, Qwen4Source};
+        use ferrotensor_backend::{q8, ComputeEngine, DType, UnifiedTensor, WgpuContext};
+        use ferrotensor_loader::q8side::Q8Rows;
+
+        struct Q8Mock {
+            rows: usize,
+            cols: usize,
+            data: Vec<f32>,
+            words: Vec<u32>,
+        }
+        impl Qwen4Source for Q8Mock {
+            fn shape(&self, _: &str) -> Option<Vec<usize>> {
+                Some(vec![self.rows, self.cols])
+            }
+            fn tensor(&self, _: &str) -> Result<Vec<f32>, Qwen4Error> {
+                Ok(self.data.clone())
+            }
+            fn rows(&self, _: &str, first: usize, count: usize) -> Result<Vec<f32>, Qwen4Error> {
+                Ok(self.data[first * self.cols..(first + count) * self.cols].to_vec())
+            }
+            fn q8_rows(
+                &self,
+                _: &str,
+                first: usize,
+                count: usize,
+            ) -> Result<Option<Q8Rows>, Qwen4Error> {
+                assert_eq!((first, count), (0, self.rows));
+                Ok(Some(Q8Rows {
+                    words: self.words.clone(),
+                    rows: self.rows,
+                    cols: self.cols,
+                }))
+            }
+            fn expert(&self, _: usize, _: usize) -> Result<(Vec<f32>, Vec<f32>), Qwen4Error> {
+                Err(Qwen4Error("unused".into()))
+            }
+        }
+
+        let ctx = pollster::block_on(WgpuContext::try_new()).expect("gpu");
+        let engine = ComputeEngine::new(&ctx);
+        for (rows, cols, order) in [
+            (4usize, 64usize, &[2usize, 0, 3, 1][..]),
+            (4, 32, &[2, 0, 1][..]),
+        ] {
+            let data: Vec<f32> = (0..rows * cols)
+                .map(|i| ((i as f32) * 0.031 - 1.5).sin())
+                .collect();
+            let words = q8::quantize_rows(&data, rows, cols).unwrap();
+            let src = Q8Mock {
+                rows,
+                cols,
+                data: data.clone(),
+                words,
+            };
+            let proj = load_permuted_proj(&ctx, &src, "q", (rows, cols), order, true).unwrap();
+            assert_eq!(proj.weight().dtype, DType::Q8);
+
+            let x_data: Vec<f32> = (0..cols).map(|i| ((i as f32) * 0.07).cos()).collect();
+            let x = UnifiedTensor::new(&ctx, &x_data, &[1, cols]);
+            let y = proj.forward_rows(&ctx, &engine, &x, 1);
+            let got = pollster::block_on(y.to_vec(&ctx)).unwrap();
+            for (out_i, &src_r) in order.iter().enumerate() {
+                let want: f32 = (0..cols).map(|c| data[src_r * cols + c] * x_data[c]).sum();
+                assert!(
+                    (got[out_i] - want).abs() < 0.05,
+                    "({rows}x{cols}) row {out_i} (src {src_r}): got {}, want {want}",
+                    got[out_i]
+                );
+            }
+        }
     }
 }

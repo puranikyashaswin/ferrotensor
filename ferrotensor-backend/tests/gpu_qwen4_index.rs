@@ -98,6 +98,7 @@ impl Indexer {
                     q: &self.q,
                     krows: &self.krows,
                     keys: &self.keys,
+                    pages: None,
                     scores: &self.scores,
                     selected: &self.selected,
                     pos,
@@ -653,7 +654,7 @@ fn a_list_the_attention_cannot_use_is_refused() {
 #[test]
 #[ignore = "needs a GPU"]
 fn paged_indexer_matches_contiguous_indexer_across_scrambled_pages() {
-    use ferrotensor_backend::{Qwen4PagedIndexArgs, PAGE};
+    use ferrotensor_backend::PAGE;
     let (_lock, g) = gpu();
     let ctx = &g.ctx;
     let shape = Qwen4IndexShape {
@@ -686,19 +687,18 @@ fn paged_indexer_matches_contiguous_indexer_across_scrambled_pages() {
         let rope_t = UnifiedTensor::new(ctx, &rope_vals, &[2, shape.rot_dim]);
         let p_cnt = g
             .engine
-            .qwen4_paged_index(
+            .qwen4_index(
                 ctx,
                 shape,
-                &Qwen4PagedIndexArgs {
+                &Qwen4IndexArgs {
                     qk: &qk_t,
                     q_norm: &contig.q_norm,
                     k_norm: &contig.k_norm,
                     rope: &rope_t,
                     q: &q_buf,
                     krows: &krows,
-                    aux: &aux,
-                    pages_device: &pages_dev,
-                    pages_host: &pages_host,
+                    keys: &aux,
+                    pages: Some((&pages_dev, &pages_host)),
                     scores: &scores_buf,
                     selected: &selected_buf,
                     pos,

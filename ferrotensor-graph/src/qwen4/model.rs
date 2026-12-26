@@ -28,7 +28,7 @@ use ferrotensor_loader::q4pack::Q4Rows;
 use ferrotensor_loader::qwen4_config::{Qwen4Config, Qwen4LayerKind};
 pub use late::LateStats;
 use late::{LateBuffers, LatePass};
-pub(super) use mtp::expert_rows as mtp_expert_rows;
+pub(super) use mtp::{ExpertEntry as MtpExpertEntry, MtpBase};
 pub use mtp::{MtpChainOptions, MtpTimes};
 use one_stop::OneStop;
 use resident::Resident;
@@ -555,6 +555,38 @@ struct IndexLayer {
     selected: UnifiedTensor,
 }
 
+/// Loads the QSA indexer projection, norm weights, and shape for layer prefix `p`.
+pub(super) fn load_indexer_weights(
+    ctx: &WgpuContext,
+    source: &dyn Qwen4Source,
+    config: &Qwen4Config,
+    p: &str,
+    f16: bool,
+) -> Result<(Proj, UnifiedTensor, UnifiedTensor, Qwen4IndexShape), Qwen4Error> {
+    let ix = config.indexer;
+    let name = |n: &str| format!("{p}.self_attn.indexer.{n}.weight");
+    let proj = Proj::load(
+        ctx,
+        source,
+        &name("index_qk_proj"),
+        ((ix.heads + 1) * ix.head_dim, config.hidden),
+        f16,
+    )?;
+    let norm = |n: &str| -> Result<UnifiedTensor, Qwen4Error> {
+        let w = source.tensor(&name(n))?;
+        super::expect_len(n, &w, ix.head_dim)?;
+        Ok(UnifiedTensor::new(ctx, &w, &[ix.head_dim]))
+    };
+    let shape = Qwen4IndexShape {
+        heads: ix.heads,
+        head_dim: ix.head_dim,
+        rot_dim: config.rot_dim,
+        group: ix.group,
+        budget_groups: ix.budget / ix.group,
+    };
+    Ok((proj, norm("q_layernorm")?, norm("k_layernorm")?, shape))
+}
+
 impl IndexLayer {
     /// Loads the indexer under the prefix `p` and its state for `positions`
     /// tokens.
@@ -566,32 +598,13 @@ impl IndexLayer {
         positions: usize,
         f16: bool,
     ) -> Result<Self, Qwen4Error> {
+        let (proj, q_norm, k_norm, shape) = load_indexer_weights(ctx, source, config, p, f16)?;
         let ix = config.indexer;
-        let name = |n: &str| format!("{p}.self_attn.indexer.{n}.weight");
-        let proj = Proj::load(
-            ctx,
-            source,
-            &name("index_qk_proj"),
-            ((ix.heads + 1) * ix.head_dim, config.hidden),
-            f16,
-        )?;
-        let norm = |n: &str| -> Result<UnifiedTensor, Qwen4Error> {
-            let w = source.tensor(&name(n))?;
-            super::expect_len(n, &w, ix.head_dim)?;
-            Ok(UnifiedTensor::new(ctx, &w, &[ix.head_dim]))
-        };
-        let shape = Qwen4IndexShape {
-            heads: ix.heads,
-            head_dim: ix.head_dim,
-            rot_dim: config.rot_dim,
-            group: ix.group,
-            budget_groups: ix.budget / ix.group,
-        };
         let groups = positions.div_ceil(ix.group);
         Ok(Self {
             proj,
-            q_norm: norm("q_layernorm")?,
-            k_norm: norm("k_layernorm")?,
+            q_norm,
+            k_norm,
             shape,
             q: UnifiedTensor::zeros(ctx, &[ix.heads * ix.head_dim]),
             krows: UnifiedTensor::zeros(ctx, &[ix.group, ix.head_dim]),
@@ -635,6 +648,7 @@ impl IndexLayer {
                     q: &self.q,
                     krows: &self.krows,
                     keys: &self.keys,
+                    pages: None,
                     scores: &self.scores,
                     selected: &self.selected,
                     pos,

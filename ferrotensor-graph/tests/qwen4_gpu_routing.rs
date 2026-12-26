@@ -99,6 +99,22 @@ fn max_rel_diff(got: &[f32], want: &[f32]) -> (f32, f32, f32) {
     (abs / largest.max(1e-12), abs, largest)
 }
 
+fn sink_trace(cfg: &Qwen4Config, ring_records: usize) -> Arc<Trace> {
+    Arc::new(
+        Trace::start(
+            TraceConfig {
+                header_json: "{}".to_string(),
+                layout: Layout::new(cfg.layers, cfg.top_k, cfg.experts),
+                ring_records,
+                sample_every: Duration::from_secs(60),
+            },
+            Box::new(std::io::sink()),
+            Box::new(|| None),
+        )
+        .expect("trace"),
+    )
+}
+
 fn check_source_parity(
     label: &str,
     dir: &Path,
@@ -246,20 +262,7 @@ fn check_source_parity(
         Qwen4Model::build(&ctx, cfg.clone(), source.clone(), host_opts).expect("build step_ref");
     let mut host_wide_ref =
         Qwen4Model::build(&ctx, cfg.clone(), source.clone(), gpu_opts).expect("build wide_ref");
-    let wide_trace = Arc::new(
-        Trace::start(
-            TraceConfig {
-                header_json: "{}".to_string(),
-                layout: Layout::new(cfg.layers, cfg.top_k, cfg.experts),
-                ring_records: 128,
-                sample_every: Duration::from_secs(60),
-            },
-            Box::new(std::io::sink()),
-            Box::new(|| None),
-        )
-        .expect("trace"),
-    );
-    host_wide_ref.set_trace(Some(wide_trace));
+    host_wide_ref.set_trace(Some(sink_trace(&cfg, 128)));
 
     let mut worst_wide_host_rel = 0.0f32;
     let mut worst_wide_step_rel = 0.0f32;
@@ -364,20 +367,7 @@ fn check_source_parity(
     // Also verify attaching a host `Trace` falls back to host routing cleanly.
     let mut traced_model =
         Qwen4Model::build(&ctx, cfg.clone(), source.clone(), gpu_opts).expect("build traced");
-    let trace_buf = Arc::new(
-        Trace::start(
-            TraceConfig {
-                header_json: "{}".to_string(),
-                layout: Layout::new(cfg.layers, cfg.top_k, cfg.experts),
-                ring_records: 64,
-                sample_every: Duration::from_secs(60),
-            },
-            Box::new(std::io::sink()),
-            Box::new(|| None),
-        )
-        .expect("trace"),
-    );
-    traced_model.set_trace(Some(trace_buf));
+    traced_model.set_trace(Some(sink_trace(&cfg, 64)));
     host_model.reset(&ctx);
     for &tok in &seq0[..4] {
         let a = traced_model.step(&ctx, &engine, tok).expect("traced step");
@@ -517,74 +507,35 @@ fn resident_mtp_head_routes_on_gpu_without_router_readbacks() {
     let cfg = load_config(&dir);
     let pack = dir.join("model.ft.gguf");
     let src: Arc<dyn Qwen4Source> = Arc::new(PackSource::open(&pack).expect("pack"));
-    let exact_chain = MtpChainOptions {
-        exact: true,
-        ..MtpChainOptions::default()
-    };
-
-    let mut gpu_model = Qwen4Model::build(
-        &ctx,
-        cfg.clone(),
-        src.clone(),
-        Qwen4Options {
-            f16_weights: false,
-            positions: 64,
-            expert_slots: 0,
-            q4_experts: true,
-            ..Qwen4Options::default()
-        },
-    )
-    .expect("gpu model");
-    gpu_model.enable_mtp(&ctx, 0, false).expect("mtp 0");
-    gpu_model
-        .enable_mtp_chain(&ctx, 250..cfg.vocab as u32, exact_chain)
-        .expect("chain 0");
-
-    let mut host_model = Qwen4Model::build(
-        &ctx,
-        cfg.clone(),
-        src.clone(),
-        Qwen4Options {
-            f16_weights: false,
-            positions: 64,
-            expert_slots: 3,
-            q4_experts: true,
-            ..Qwen4Options::default()
-        },
-    )
-    .expect("host model");
-    host_model.enable_mtp(&ctx, 3, false).expect("mtp 3");
-    host_model
-        .enable_mtp_chain(&ctx, 250..cfg.vocab as u32, exact_chain)
-        .expect("chain 3");
-
-    // Also build a resident MTP model passing explicit `slots = cfg.experts` (matching `0`).
-    let mut explicit_slots_model = Qwen4Model::build(
-        &ctx,
-        cfg.clone(),
-        src,
-        Qwen4Options {
-            f16_weights: false,
-            positions: 64,
-            expert_slots: cfg.experts,
-            q4_experts: true,
-            ..Qwen4Options::default()
-        },
-    )
-    .expect("explicit slots model");
-    explicit_slots_model
-        .enable_mtp(&ctx, cfg.experts, false)
-        .expect("mtp explicit experts");
-    explicit_slots_model
-        .enable_mtp_chain(
+    let build_mtp = |slots: usize, exact: bool| {
+        let mut m = Qwen4Model::build(
+            &ctx,
+            cfg.clone(),
+            src.clone(),
+            Qwen4Options {
+                f16_weights: false,
+                positions: 64,
+                expert_slots: slots,
+                q4_experts: true,
+                ..Qwen4Options::default()
+            },
+        )
+        .expect("model");
+        m.enable_mtp(&ctx, slots, false).expect("mtp");
+        m.enable_mtp_chain(
             &ctx,
             250..cfg.vocab as u32,
             MtpChainOptions {
-                exact: false,
+                exact,
                 ..MtpChainOptions::default()
             },
         )
-        .expect("chain resident");
+        .expect("chain");
+        m
+    };
+    let mut gpu_model = build_mtp(0, true);
+    let mut host_model = build_mtp(3, true);
+    let mut explicit_slots_model = build_mtp(cfg.experts, false);
 
     let verify_sequence = |tag: &str,
                            gpu_model: &mut Qwen4Model,

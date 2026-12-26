@@ -26,7 +26,7 @@ type Values<'a> = &'a dyn Fn(Range<usize>) -> Vec<f32>;
 /// The order of the values of a head of `head_dim` whose first `rotary` ones RoPE turns,
 /// value `i` with value `rotary / 2 + i`: those pairs first and then the others, with the
 /// two of a pair half a head apart.
-fn paired(head_dim: usize, rotary: usize) -> Vec<usize> {
+pub(crate) fn paired(head_dim: usize, rotary: usize) -> Vec<usize> {
     let (turned, still) = (rotary / 2, (head_dim - rotary) / 2);
     let half = |first: usize, rest: usize| (first..first + turned).chain(rest..rest + still);
     half(0, rotary)
