@@ -311,8 +311,9 @@ the flags ask for, `--vocab-size` without `--tokenizer bpe`, and for `bpe` a
 corpus that is not UTF-8, and a `--resume` whose saved training state
 comes from the other `--optimizer` or the other `--precision`, a `--held-out`
 that is not above 0 and below 1 or that leaves either part shorter than
-`--seq-len`, a `--resume` that does not hold out the part the first run held
-out, and `--precision f16-mixed` on a model with no trainable f32 weight to copy. clap's usage errors
+`--seq-len`, a `--resume` that drops `--held-out`, adds it, or holds out another
+number of tokens than the first run, and `--precision f16-mixed` on a model with
+no trainable f32 weight to copy. clap's usage errors
 also exit with 2, with the usage text on stderr and nothing on stdout.
 
 ## LoRA variants: rsLoRA and LoRA+
