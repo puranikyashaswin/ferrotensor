@@ -93,9 +93,15 @@ pub(crate) const KERNEL_NAMES: [&str; 19] = [
 ];
 
 /// Storage buffers the `fused` kernel binds: seven tensor slots and its
-/// program. Devices with fewer per-stage bindings do not compile it, and
-/// element-wise ops then run unfused.
+/// program. Devices that cannot bind them and its uniform do not compile it,
+/// and element-wise ops then run unfused.
 pub(crate) const FUSED_STORAGE_BINDINGS: u32 = 8;
+
+/// Whether a device with `limits` can bind the `fused` kernel.
+fn binds_fused(limits: &wgpu::Limits) -> bool {
+    limits.max_storage_buffers_per_shader_stage >= FUSED_STORAGE_BINDINGS
+        && limits.max_bindings_per_bind_group > FUSED_STORAGE_BINDINGS
+}
 
 /// Threads per workgroup of the 1-D kernels.
 const WORKGROUP_1D: u32 = 256;
@@ -125,13 +131,10 @@ impl ComputeEngine {
             label: Some("Ferrotensor Kernels"),
             source: wgpu::ShaderSource::Wgsl(Cow::Borrowed(KERNELS_WGSL)),
         });
-        let fused_fits =
-            device.limits().max_storage_buffers_per_shader_stage >= FUSED_STORAGE_BINDINGS;
-
         Self {
             device: device.clone(),
             module,
-            fused_fits,
+            fused_fits: binds_fused(&device.limits()),
             pipelines: [const { OnceLock::new() }; KERNEL_NAMES.len()],
         }
     }
@@ -299,6 +302,23 @@ mod tests {
             assert_eq!(id.name(), name);
         }
         assert_eq!(KernelId::from_name("does_not_exist"), None);
+    }
+
+    /// The fused kernel needs its 8 storage buffers and one uniform.
+    #[test]
+    fn fused_needs_eight_storage_buffers_and_nine_bindings() {
+        let limits = |storage, bindings| wgpu::Limits {
+            max_storage_buffers_per_shader_stage: storage,
+            max_bindings_per_bind_group: bindings,
+            ..wgpu::Limits::default()
+        };
+        assert!(binds_fused(&limits(8, 9)));
+        assert!(!binds_fused(&limits(7, 9)));
+        assert!(!binds_fused(&limits(8, 8)));
+        // wgpu's default limits fit it, WebGPU's downlevel ones (4 storage
+        // buffers per stage) do not.
+        assert!(binds_fused(&wgpu::Limits::default()));
+        assert!(!binds_fused(&wgpu::Limits::downlevel_defaults()));
     }
 
     #[test]

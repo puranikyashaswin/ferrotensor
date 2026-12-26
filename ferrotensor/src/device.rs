@@ -6,6 +6,7 @@
 //! device need no GPU at all, which is what the test suite and CI use.
 
 use std::collections::HashMap;
+use std::ffi::OsStr;
 use std::num::NonZeroU64;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, TryRecvError};
@@ -62,6 +63,15 @@ fn gpu_timeout() -> Option<Duration> {
     static LIMIT: std::sync::OnceLock<Option<Duration>> = std::sync::OnceLock::new();
     *LIMIT
         .get_or_init(|| gpu_timeout_from_env_value(std::env::var(GPU_TIMEOUT_ENV).ok().as_deref()))
+}
+
+/// Environment variable that turns op fusion off with `0`, `off` or `false`;
+/// unset or any other value keeps it on. Read when a GPU device is made.
+const FUSION_ENV: &str = "FERROTENSOR_FUSION";
+
+/// Whether the `value` of [`FUSION_ENV`] keeps op fusion on.
+fn fusion_from_env_value(value: Option<&str>) -> bool {
+    !matches!(value.map(str::trim), Some("0" | "off" | "false"))
 }
 
 /// Why [`wait_on_channel`] gave up.
@@ -418,7 +428,8 @@ pub(crate) struct GpuContext {
     align: usize,
     pending: Mutex<Pending>,
     pool: Arc<Mutex<BufferPool>>,
-    /// Whether element-wise ops are fused (`FERROTENSOR_FUSION=1`).
+    /// Whether element-wise ops are fused: on unless [`FUSION_ENV`] turns it
+    /// off, and only where the `fused` kernel can be bound.
     fusion: AtomicBool,
     /// Placeholders for the unused slots of a `fused` dispatch: allocated on
     /// first fused dispatch, one per slot so no buffer is bound twice as
@@ -440,6 +451,8 @@ struct Pending {
     ops: usize,
     /// Element-wise steps not yet recorded as a `fused` dispatch.
     group: Option<FusionGroup>,
+    /// Compute dispatches recorded since the device was made.
+    dispatched: u64,
 }
 
 impl GpuContext {
@@ -456,8 +469,12 @@ impl GpuContext {
             usage: BufferUsages::UNIFORM | BufferUsages::STORAGE | BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
-        let fusion =
-            engine.has("fused") && std::env::var("FERROTENSOR_FUSION").as_deref() == Ok("1");
+        let fusion = engine.has("fused")
+            && fusion_from_env_value(
+                std::env::var_os(FUSION_ENV)
+                    .as_deref()
+                    .and_then(OsStr::to_str),
+            );
         Self {
             adapter,
             device,
@@ -697,6 +714,7 @@ impl GpuContext {
             }
         };
         pending.dispatches.push(dispatch);
+        pending.dispatched += 1;
     }
 
     /// Record a copy of the first `bytes` bytes of `src` into `dst`.
@@ -807,6 +825,12 @@ enum Kind {
 /// A compute device: the CPU or a GPU.
 ///
 /// Cloning is cheap; clones refer to the same GPU context.
+///
+/// On a GPU, element-wise ops that follow one another on tensors of one size
+/// run as one dispatch (op fusion), with the same results as one dispatch per
+/// op. `FERROTENSOR_FUSION=0` (or `off`, `false`), read when the device is
+/// made, turns this off; a GPU that cannot bind the fused kernel's buffers
+/// runs every op on its own.
 ///
 /// # Example
 /// ```rust,no_run
@@ -938,6 +962,14 @@ impl Device {
         true
     }
 
+    /// Compute dispatches recorded on this device since it was made (0 on the
+    /// CPU), for benchmarks; an open fusion group counts once it is recorded,
+    /// at the latest by [`Device::synchronize`].
+    #[doc(hidden)]
+    pub fn dispatch_count(&self) -> u64 {
+        self.gpu_ctx().map_or(0, |ctx| ctx.lock().dispatched)
+    }
+
     /// True when both handles refer to the same device.
     pub fn same_as(&self, other: &Device) -> bool {
         match (&self.kind, &other.kind) {
@@ -1006,6 +1038,88 @@ mod tests {
             gpu_timeout_from_env_value(Some(" 30 ")),
             Some(Duration::from_secs(30))
         );
+    }
+
+    #[test]
+    fn fusion_env_value_keeps_fusion_on_unless_it_says_off() {
+        for off in ["0", "off", "false", " off\n"] {
+            assert!(!fusion_from_env_value(Some(off)), "{off:?}");
+        }
+        for on in [None, Some(""), Some("1"), Some("on"), Some("true")] {
+            assert!(fusion_from_env_value(on), "{on:?}");
+        }
+    }
+
+    /// A second device on the shared adapter, with nothing compiled yet and
+    /// its limits changed by `limits`. The caller holds the shared device's
+    /// lock, so GPU tests still run one at a time.
+    fn another_device(shared: &Device, limits: impl FnOnce(&mut wgpu::Limits)) -> Device {
+        let adapter = shared.gpu_ctx().expect("GPU device").adapter.clone();
+        let mut required_limits = adapter.limits();
+        limits(&mut required_limits);
+        let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+            required_limits,
+            ..Default::default()
+        }))
+        .expect("a second device");
+        Device {
+            kind: Kind::Gpu(Arc::new(GpuContext::new(adapter, device, queue))),
+        }
+    }
+
+    /// A new device fuses unless the environment says not to, and 1,000 runs
+    /// of one chain share one pipeline and dispatch once each.
+    #[test]
+    fn a_thousand_runs_of_one_chain_build_one_pipeline_on_gpu() {
+        if std::env::var("FERROTENSOR_RUN_GPU_TESTS").as_deref() != Ok("1") {
+            return;
+        }
+        let gpu = crate::tensor::tests::shared_gpu();
+        let device = another_device(&gpu, |_| {});
+        let ctx = device.gpu_ctx().expect("GPU device");
+        let off = matches!(
+            std::env::var("FERROTENSOR_FUSION").as_deref(),
+            Ok("0" | "off" | "false")
+        );
+        assert_eq!(ctx.fusion(), !off && ctx.engine.has("fused"));
+        ctx.set_fusion(true);
+        if !ctx.fusion() {
+            return;
+        }
+
+        let x = crate::Tensor::from_data(&[-1.0, 0.5, 2.0, 3.0], &[4], &device);
+        let chain = || x.mul_scalar(3.0).add_scalar(-1.0).relu().add(&x);
+        for _ in 0..1000 {
+            assert_eq!(chain().to_vec(), [-1.0, 1.0, 7.0, 11.0]);
+        }
+        assert_eq!(device.dispatch_count(), 1000);
+        assert_eq!(ctx.engine.compiled_count(), 1);
+
+        ctx.set_fusion(false);
+        assert_eq!(chain().to_vec(), [-1.0, 1.0, 7.0, 11.0]);
+        assert_eq!(device.dispatch_count(), 1004);
+    }
+
+    /// A GPU that cannot bind the `fused` kernel's buffers runs every
+    /// element-wise op on its own, never an error, even with fusion asked for.
+    #[test]
+    fn a_gpu_without_room_for_the_fused_kernel_runs_unfused_on_gpu() {
+        if std::env::var("FERROTENSOR_RUN_GPU_TESTS").as_deref() != Ok("1") {
+            return;
+        }
+        let gpu = crate::tensor::tests::shared_gpu();
+        let small = another_device(&gpu, |limits| {
+            limits.max_storage_buffers_per_shader_stage = FUSED_STORAGE_BINDINGS - 1;
+        });
+        let ctx = small.gpu_ctx().expect("GPU device");
+        ctx.set_fusion(true);
+        assert!(!ctx.fusion());
+
+        let x = crate::Tensor::from_data(&[1.0, 2.0, 3.0], &[3], &small);
+        let y = x.add(&x).mul_scalar(3.0).sub(&x);
+        assert_eq!(y.to_vec(), vec![5.0, 10.0, 15.0]);
+        assert_eq!(small.dispatch_count(), 3);
+        assert_eq!(ctx.last_fused(), None);
     }
 
     #[test]

@@ -280,8 +280,8 @@ fn where_select(@builtin(global_invocation_id) gid: vec3<u32>,
 
 // --- Fused element-wise chains ---------------------------------------------
 // A chain of same-size unary and non-broadcasting binary ops in one dispatch
-// (FERROTENSOR_FUSION=1, see docs/design/op-fusion.md). The program works on
-// seven registers per element. Each instruction is 8 words:
+// (on unless FERROTENSOR_FUSION=0, see docs/design/op-fusion.md). The program
+// works on seven registers per element. Each instruction is 8 words:
 // [kind, op, src0, src1, dst, a bits, b bits, store]. Kind 0 applies unary op
 // `op` to register src0, kind 1 binary op `op` to registers src0 and src1,
 // kind 2 loads binding slot src0. The result goes to register dst, and to
