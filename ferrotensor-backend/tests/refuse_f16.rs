@@ -361,32 +361,19 @@ fn attention_entries_refuse() {
     let (_lock, gpu) = gpu();
     let (ctx, engine) = (&gpu.ctx, &gpu.engine);
     let shape: &[usize] = &[1, 1, 2, 4];
-    let one: &[(&str, &[usize])] = &[("tensor", shape)];
-    let rope = || guard("rope");
-    each_operand_of_unit(ctx, one, rope(), |t| engine.rope(ctx, &t[0], 4, 0));
-    each_operand_of_unit(ctx, one, rope(), |t| {
-        engine.rope_theta(ctx, &t[0], 4, 0, 1e4);
-    });
-    each_operand_of_unit(ctx, one, rope(), |t| {
-        engine.rope_freqs(ctx, &t[0], 4, 0, (1e4, None));
-    });
-    each_operand_of_unit(ctx, one, rope(), |t| {
-        engine.rope_theta_inverse(ctx, &t[0], 4, 0, 1e4);
-    });
-    each_operand_of_unit(ctx, one, rope(), |t| {
-        engine.rope_freqs_inverse(ctx, &t[0], 4, 0, (1e4, None));
-    });
+    // RoPE rotates f32 or f16 tensors, one form into the same form.
+    let mixed = |_: &str| "must be all f16 or all f32".to_string();
     let pair: &[(&str, &[usize])] = &[("tensor", shape), ("out", shape)];
-    each_operand_of_unit(ctx, pair, rope(), |t| {
+    each_operand_of_unit(ctx, pair, mixed, |t| {
         engine.rope_theta_to(ctx, (&t[0], &t[1]), 4, 0, 1e4);
     });
-    each_operand_of_unit(ctx, pair, rope(), |t| {
+    each_operand_of_unit(ctx, pair, mixed, |t| {
         engine.rope_freqs_to(ctx, (&t[0], &t[1]), 4, 0, (1e4, None));
     });
-    each_operand_of_unit(ctx, pair, rope(), |t| {
+    each_operand_of_unit(ctx, pair, mixed, |t| {
         engine.rope_theta_inverse_to(ctx, (&t[0], &t[1]), 4, 0, 1e4);
     });
-    each_operand_of_unit(ctx, pair, rope(), |t| {
+    each_operand_of_unit(ctx, pair, mixed, |t| {
         engine.rope_freqs_inverse_to(ctx, (&t[0], &t[1]), 4, 0, (1e4, None));
     });
 

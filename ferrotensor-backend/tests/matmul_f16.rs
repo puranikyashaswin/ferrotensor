@@ -17,7 +17,9 @@
 #[path = "common/gpu_lock.rs"]
 mod gpu_lock;
 
-use ferrotensor_backend::{ComputeEngine, DType, Epilogue, MatmulPath, UnifiedTensor, WgpuContext};
+use ferrotensor_backend::{
+    ComputeEngine, DType, Epilogue, MatmulPath, RopeFreqs, UnifiedTensor, WgpuContext,
+};
 use half::f16;
 
 /// The unit roundoff of f32.
@@ -388,6 +390,92 @@ fn f16_multirow_matmuls_match_the_host_reference() {
                         {
                             wrong.push(format!(
                                 "{case}: element {i} is {got}, the reference {want}"
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+        assert!(
+            wrong.is_empty(),
+            "immediates {}: {} cases wrong\n{}",
+            engine.uses_immediates(),
+            wrong.len(),
+            wrong.join("\n")
+        );
+    }
+}
+
+/// The rotation of `x`, a tensor of `shape`, from position `pos`, `dir` -1
+/// for the inverse, in f64. The kernel takes its sine and cosine in f32,
+/// within 2^-11 each (WGSL), and its angle within 1e-5 at these positions,
+/// so each element may miss its reference by 1e-3 of the pair it rotates.
+fn rotated(x: &[f64], shape: &[usize], pos: usize, freqs: &[f64], dir: f64) -> Vec<(f64, f64)> {
+    let head_dim = shape[shape.len() - 1];
+    let half = head_dim / 2;
+    let total: usize = shape.iter().product();
+    // Two dimensions are [sequence, head]; more are [batch, sequence, ...].
+    let (seq, tokens) = if shape.len() == 2 {
+        (shape[0], shape[0])
+    } else {
+        (shape[1], shape[0] * shape[1])
+    };
+    let heads = total / (tokens * head_dim);
+    let mut want = vec![(0.0, 0.0); total];
+    for row in 0..total / head_dim {
+        let at = (pos + (row / heads) % seq) as f64;
+        for (d, &freq) in freqs.iter().enumerate() {
+            let (i, j) = (row * head_dim + d, row * head_dim + half + d);
+            let (sin, cos) = (dir * at * freq).sin_cos();
+            let err = 1e-3 * (x[i].abs() + x[j].abs());
+            want[i] = (x[i] * cos - x[j] * sin, err);
+            want[j] = (x[i] * sin + x[j] * cos, err);
+        }
+    }
+    want
+}
+
+/// RoPE in place and out of place, forward and inverse, with the angles from
+/// theta and from a table, on two, three and four dimensions.
+#[test]
+#[ignore = "needs a GPU; run with --ignored --test-threads=1"]
+fn f16_rope_matches_the_host_reference() {
+    let _lock = gpu_lock::lock();
+    let shapes: [&[usize]; 3] = [&[3, 8], &[2, 5, 2, 4], &[1, 4, 3, 10]];
+    for (ctx, engine) in engines() {
+        if !has_f16(&ctx) {
+            return;
+        }
+        let mut wrong = Vec::new();
+        for shape in shapes {
+            let head_dim = shape[shape.len() - 1];
+            let total = shape.iter().product();
+            let powers: Vec<f64> = (0..head_dim / 2)
+                .map(|i| 1e4f64.powf(-2.0 * i as f64 / head_dim as f64))
+                .collect();
+            let given: Vec<f32> = (0..head_dim / 2).map(|i| 0.7 / (i + 1) as f32).collect();
+            let table = RopeFreqs::new(&ctx, &given, head_dim).unwrap();
+            let given: Vec<f64> = given.iter().map(|&f| f64::from(f)).collect();
+            for (freqs, table) in [(&powers, None), (&given, Some(&table))] {
+                for (pos, dir) in [(0, 1.0), (7, 1.0), (7, -1.0)] {
+                    let data = values(total, 4);
+                    let (input, read_in) = operand(&ctx, &data, shape, DType::FP16);
+                    let want = rotated(&read_in, shape, pos, freqs, dir);
+                    let rope = (1e4, table);
+                    let out = UnifiedTensor::zeros_f16(&ctx, shape);
+                    let (same, _) = operand(&ctx, &data, shape, DType::FP16);
+                    if dir > 0.0 {
+                        engine.rope_freqs_to(&ctx, (&input, &out), head_dim, pos, rope);
+                        engine.rope_freqs(&ctx, &same, head_dim, pos, rope);
+                    } else {
+                        engine.rope_freqs_inverse_to(&ctx, (&input, &out), head_dim, pos, rope);
+                        engine.rope_freqs_inverse(&ctx, &same, head_dim, pos, rope);
+                    }
+                    for (form, got) in [("out of place", &out), ("in place", &same)] {
+                        if let Some((i, got, want)) = first_wrong(&read(&ctx, got), &want, true) {
+                            wrong.push(format!(
+                                "{shape:?} pos {pos} dir {dir} table {} {form}: element {i} is {got}, the reference {want}",
+                                table.is_some()
                             ));
                         }
                     }

@@ -42,9 +42,9 @@ fn row_max(lid: u32, v: f32) -> f32 {
 // --- 1. Matrix multiplication lives in matmul.wgsl ---
 
 // --- 2. Rotary Positional Embeddings (RoPE) ---
-@group(0) @binding(0) var<storage, read_write> rope_data: array<f32>;
+@group(0) @binding(0) var<storage, read_write> rope_data: array<ACT>;
 @group(0) @binding(1) var<storage, read> rope_inv_freq: array<f32>; // head_dim / 2 inverse frequencies, read when the table flag is set
-@group(0) @binding(2) var<uniform> rope_params: array<vec4<u32>, 2>; // [head_dim, seq, pos, heads], [theta bits, inverse, table flag, 0]
+@group(0) @binding(2) var<uniform> rope_params: array<vec4<u32>, 2>; // [head_dim, seq, pos, heads], [theta bits, inverse, table flag, element count]
 
 @compute @workgroup_size(64)
 fn rope(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>) {
@@ -73,11 +73,11 @@ fn rope(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_workgroups) 
     let sin_a = sin(angle);
     let idx1 = token_idx * head_dim + dim_idx;
     let idx2 = idx1 + half_dim;
-    if (idx1 >= arrayLength(&rope_data)) { return; }
-    let v1 = rope_data[idx1];
-    let v2 = rope_data[idx2];
-    rope_data[idx1] = v1 * cos_a - v2 * sin_a;
-    rope_data[idx2] = v1 * sin_a + v2 * cos_a;
+    if (idx1 >= act_len_or(arrayLength(&rope_data), rope_params[1].w)) { return; }
+    let v1 = act_load(rope_data[idx1]);
+    let v2 = act_load(rope_data[idx2]);
+    rope_data[idx1] = act_store(v1 * cos_a - v2 * sin_a);
+    rope_data[idx2] = act_store(v1 * sin_a + v2 * cos_a);
 }
 
 // Out of place: rotates ropo_src into ropo_dst, so an autograd op needs no
@@ -87,8 +87,8 @@ fn rope(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_workgroups) 
 // binding 1 between the two buffers wrote nothing on Metal and lost the
 // device on DX12 (WARP), while software Vulkan passed. The table of scaled
 // RoPE sits before the uniform for the same reason.
-@group(0) @binding(0) var<storage, read> ropo_src: array<f32>;
-@group(0) @binding(1) var<storage, read_write> ropo_dst: array<f32>;
+@group(0) @binding(0) var<storage, read> ropo_src: array<ACT>;
+@group(0) @binding(1) var<storage, read_write> ropo_dst: array<ACT>;
 @group(0) @binding(2) var<storage, read> ropo_inv_freq: array<f32>; // as rope_inv_freq
 @group(0) @binding(3) var<uniform> ropo_params: array<vec4<u32>, 2>; // as rope_params
 
@@ -117,11 +117,11 @@ fn rope_out(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_workgrou
     let sin_a = sin(angle);
     let idx1 = token_idx * head_dim + dim_idx;
     let idx2 = idx1 + half_dim;
-    if (idx1 >= arrayLength(&ropo_dst)) { return; }
-    let v1 = ropo_src[idx1];
-    let v2 = ropo_src[idx2];
-    ropo_dst[idx1] = v1 * cos_a - v2 * sin_a;
-    ropo_dst[idx2] = v1 * sin_a + v2 * cos_a;
+    if (idx1 >= act_len_or(arrayLength(&ropo_dst), ropo_params[1].w)) { return; }
+    let v1 = act_load(ropo_src[idx1]);
+    let v2 = act_load(ropo_src[idx2]);
+    ropo_dst[idx1] = act_store(v1 * cos_a - v2 * sin_a);
+    ropo_dst[idx2] = act_store(v1 * sin_a + v2 * cos_a);
 }
 
 // --- 3. RMSNorm ---

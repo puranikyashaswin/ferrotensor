@@ -216,8 +216,8 @@ impl ComputeEngine {
     }
 
     /// Shared body of the rotations above: in place, or into `out` when it
-    /// is given. A table in `inv_freq` replaces the angles derived from
-    /// `theta`.
+    /// is given, both f32 or both f16. A table in `inv_freq` replaces the
+    /// angles derived from `theta`.
     fn rotate(
         &self,
         ctx: &WgpuContext,
@@ -227,7 +227,7 @@ impl ComputeEngine {
         (theta, inv_freq): (f32, Option<&RopeFreqs>),
         inverse: bool,
     ) {
-        assert_no_f16("rope", [("tensor", tensor), ("out", out.unwrap_or(tensor))]);
+        let store = self.store(&[tensor, out.unwrap_or(tensor)], &[]);
         if let Some(table) = inv_freq {
             assert!(
                 table.check(head_dim).is_ok(),
@@ -253,7 +253,9 @@ impl ComputeEngine {
                 inverse as u32,
                 // Nonzero: read the inverse frequencies from the table.
                 u32::from(inv_freq.is_some()),
-                0,
+                // Where the 16-bit kernels stop: the length of a binding
+                // of halves counts the padding too.
+                total as u32,
             ]),
         );
         let pairs = tensor.shape.iter().product::<usize>() / 2;
@@ -265,14 +267,17 @@ impl ComputeEngine {
             None => self.rope_stub(ctx),
         };
         match out {
-            None => self.run(
+            None => self.run_act(
                 ctx,
+                store,
                 &self.rope,
                 &[(0, tensor.buffer()), (1, table), (2, &params)],
+                None,
                 groups64(pairs),
             ),
-            Some(out) => self.run(
+            Some(out) => self.run_act(
                 ctx,
+                store,
                 &self.rope_out,
                 &[
                     (0, tensor.buffer()),
@@ -280,6 +285,7 @@ impl ComputeEngine {
                     (2, table),
                     (3, &params),
                 ],
+                None,
                 groups64(pairs),
             ),
         }

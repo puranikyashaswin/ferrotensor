@@ -1160,6 +1160,41 @@ impl Cases<'_> {
             .collect();
         self.check("exp_gate", &out, &want, Bound::Near(&|_| 1e-7));
     }
+
+    /// RoPE in place and out of place. Each pair is within the error of the
+    /// kernel's f32 sine and cosine, 2^-11 each (WGSL), of the f64 rotation.
+    fn rotations(&mut self) {
+        // Nine tokens of three heads, from position 5.
+        const SHAPE: [usize; 4] = [1, 9, 3, 6];
+        const POS: usize = 5;
+        const THETA: f32 = 10000.0;
+        let [_, _, heads, head_dim] = SHAPE;
+        let x = values(SHAPE.iter().product(), 61);
+        let a = loaded(&x);
+        let (mut want, mut err) = (vec![0.0; a.len()], vec![0.0; a.len()]);
+        for row in 0..a.len() / head_dim {
+            let at = (POS + row / heads) as f64;
+            for d in 0..head_dim / 2 {
+                let freq = f64::from(THETA).powf(-2.0 * d as f64 / head_dim as f64);
+                let (sin, cos) = (at * freq).sin_cos();
+                let (i, j) = (row * head_dim + d, row * head_dim + head_dim / 2 + d);
+                want[i] = a[i] * cos - a[j] * sin;
+                want[j] = a[i] * sin + a[j] * cos;
+                (err[i], err[j]) = (
+                    1e-3 * (a[i].abs() + a[j].abs()),
+                    1e-3 * (a[i].abs() + a[j].abs()),
+                );
+            }
+        }
+        let tensor = self.act(&x, &SHAPE);
+        self.engine
+            .rope_theta(self.ctx, &tensor, head_dim, POS, THETA);
+        self.check("rope", &tensor, &want, Bound::Near(&|i| err[i]));
+        let (src, out) = (self.act(&x, &SHAPE), self.out(&SHAPE));
+        self.engine
+            .rope_theta_to(self.ctx, (&src, &out), head_dim, POS, THETA);
+        self.check("rope_out", &out, &want, Bound::Near(&|i| err[i]));
+    }
 }
 
 /// The entry points the 16-bit module has for activations: those of
@@ -1238,6 +1273,7 @@ fn f16_kernels_match_the_host_reference() {
         cases.embeddings();
         cases.casts();
         cases.exp_gates();
+        cases.rotations();
         assert!(engine.act16_module_built());
         assert!(
             cases.wrong.is_empty(),
