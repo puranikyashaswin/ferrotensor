@@ -123,6 +123,18 @@ pub trait AutogradNode {
     /// when an input that requires a gradient is left without any.
     fn backward(&self, grad: &UnifiedTensor, engine: &ComputeEngine) -> Vec<UnifiedTensor>;
     /// The tensors this op consumed, with every tensor it trains among them.
+    ///
+    /// Called on a [`Tensor::creator`], it returns each input with its shape,
+    /// `requires_grad`, gradient slot and creator, but with its values only
+    /// while the op's backward has a use for them. Otherwise `data` is one
+    /// uninitialised `f32` under the full shape, which no op may read. That is
+    /// so for:
+    ///
+    /// - every input of an op of this crate when none of them requires a
+    ///   gradient, from the start;
+    /// - every input but the trainable leaves once
+    ///   [`Tensor::backward_release`] has released the op;
+    /// - the output of another op that this op's backward does not read.
     fn inputs(&self) -> Vec<Tensor>;
     /// Adds this op's input gradients straight into the inputs' gradient
     /// slots and returns `true`, or returns `false` (the default) so that
@@ -169,7 +181,9 @@ pub struct Tensor {
     /// GPU context the data lives in.
     pub ctx: Arc<WgpuContext>,
     /// The op that produced this tensor (`None` for leaves). It stays set
-    /// after [`Tensor::backward_release`] has released what the op saved.
+    /// after [`Tensor::backward_release`] has released what the op saved, but
+    /// calling its [`backward`](AutogradNode::backward) by hand panics then,
+    /// and for an op of this crate also when no input requires a gradient.
     pub creator: Option<Arc<dyn AutogradNode>>,
     /// Whether backward computes a gradient for this tensor. Leaves made
     /// with [`Tensor::new`] require one; [`Tensor::frozen`] leaves (e.g.

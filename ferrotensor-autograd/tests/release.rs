@@ -12,6 +12,7 @@
 
 use std::cell::RefCell;
 use std::io::Write as _;
+use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::{Arc, OnceLock};
 
 use ferrotensor_autograd::BackwardError::GraphReleased;
@@ -354,6 +355,42 @@ fn ops_that_need_no_gradient_save_nothing() {
     // x, p, h and y, then the seed and two gradients.
     assert_eq!(run(Mode::Keep), (4 * S, 7 * S));
     assert_eq!(run(Mode::Release), (4 * S, 7 * S));
+}
+
+/// The three cases of `AutogradNode::inputs`, and an op that kept everything.
+#[test]
+#[ignore = "needs a GPU"]
+fn an_op_shows_its_inputs_without_values_it_has_no_use_for() {
+    let Gpu(_, engine) = gpu();
+    const SIDE: usize = 32;
+    let shape = [SIDE, SIDE];
+    let (x, w) = (frozen(&shape, 0.1), frozen(&shape, 0.7));
+    let p = leaf(&shape, 0.9);
+    let h = Tensor::matmul(&x, &p, engine);
+    let released = Tensor::matmul(&x, &p, engine);
+    released.backward_release(engine).expect("a fresh graph");
+
+    for (y, inputs, values, saved) in [
+        // Backward multiplies the gradient with `x`, and the leaf is there.
+        (h.clone(), [&x, &p], [N, N], true),
+        // For the gradient of `h` it needs the frozen weight only.
+        (Tensor::matmul(&h, &w, engine), [&h, &w], [1, N], true),
+        (Tensor::matmul(&x, &w, engine), [&x, &w], [1, 1], false),
+        (released, [&x, &p], [1, N], false),
+    ] {
+        let op = y.creator.expect("an op made it");
+        let shown = op.inputs();
+        assert_eq!(shown.len(), 2);
+        for ((shown, input), values) in shown.iter().zip(inputs).zip(values) {
+            assert_eq!(shown.data.shape, shape);
+            assert_eq!(shown.requires_grad, input.requires_grad);
+            assert!(Arc::ptr_eq(&shown.grad, &input.grad));
+            assert_eq!(shown.creator.is_some(), input.creator.is_some());
+            assert_eq!(bits(&shown.data).len(), values);
+        }
+        let by_hand = catch_unwind(AssertUnwindSafe(|| op.backward(&x.data, engine).len()));
+        assert_eq!(by_hand.ok(), saved.then_some(2));
+    }
 }
 
 /// A caller may ask for a gradient after the op ran without one: the op has
