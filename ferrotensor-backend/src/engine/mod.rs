@@ -1077,7 +1077,9 @@ impl ComputeEngine {
     }
 
     /// Copies `bytes` from `src` starting at byte offset `src_offset` into
-    /// `dst` starting at byte offset `dst_offset`.
+    /// `dst` starting at byte offset `dst_offset`. The offsets and `bytes` are
+    /// multiples of 4; a copy that ends an f16 `dst` may also stop half way
+    /// through a word.
     pub fn copy_tensor_slice(
         &self,
         ctx: &WgpuContext,
@@ -1090,6 +1092,16 @@ impl ComputeEngine {
         if bytes == 0 {
             return;
         }
+        // A copy moves whole words. Past the last value of `dst` there is only
+        // padding, so an odd number of halves that ends there takes two bytes
+        // of it along.
+        let end = dst_offset + bytes;
+        let padded = bytes % 4 == 2
+            && dst.dtype == crate::DType::FP16
+            && end >= 2 * dst.shape.iter().product::<usize>()
+            && (src_offset + bytes + 2) as u64 <= src.buffer().size()
+            && (end + 2) as u64 <= dst.buffer().size();
+        let bytes = if padded { bytes + 2 } else { bytes };
         ctx.record(|encoder| {
             encoder.copy_buffer_to_buffer(
                 src.buffer(),
