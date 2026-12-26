@@ -82,18 +82,21 @@ fn a_single_sequence_runs_padded_and_a_batch_runs_its_real_rows() {
         real,
         longest,
     };
-    let pass = |active, padded| Pass { active, padded };
-    assert_eq!(Pass::of(shape(1, 49, 49), true, 0), pass(64, 64));
-    assert_eq!(Pass::of(shape(2, 80, 49), true, 0), pass(80, 128));
-    assert_eq!(Pass::of(shape(3, 120, 49), true, 0), pass(120, 147));
-    assert_eq!(Pass::of(shape(3, 147, 49), true, 0), pass(147, 147));
-    assert_eq!(Pass::of(shape(3, 120, 49), false, 0), pass(147, 147));
-    assert_eq!(Pass::of(shape(3, 120, 49), true, 32), pass(120, 192));
+    assert_eq!(Pass::of(shape(1, 49, 49), true, 0), pass(1, 64, 64));
+    assert_eq!(Pass::of(shape(2, 80, 49), true, 0), pass(2, 80, 128));
+    assert_eq!(Pass::of(shape(3, 120, 49), true, 0), pass(3, 120, 147));
+    assert_eq!(Pass::of(shape(3, 147, 49), true, 0), pass(3, 147, 147));
+    assert_eq!(Pass::of(shape(3, 120, 49), false, 0), pass(3, 147, 147));
+    assert_eq!(Pass::of(shape(3, 120, 49), true, 32), pass(3, 120, 192));
     assert_eq!(Pass::of(Shape::default(), true, 0), Pass::default());
 }
 
-fn pass(active: usize, padded: usize) -> Pass {
-    Pass { active, padded }
+fn pass(rows: usize, active: usize, padded: usize) -> Pass {
+    Pass {
+        rows,
+        active,
+        padded,
+    }
 }
 
 #[test]
@@ -102,13 +105,19 @@ fn the_walk_finds_the_largest_pass_the_order_forms() {
     let order = |_: u64| -> Vec<usize> { (0..lens.len()).collect() };
     let row = |i: usize| Shape::row(lens[i]);
     let all = walk_passes(3, 1, 6, order, row, true, 1).expect("short walk");
-    assert_eq!(all, [pass(100, 100), pass(120, 200), pass(130, 300)]);
+    assert_eq!(
+        all,
+        [pass(1, 100, 100), pass(2, 120, 200), pass(3, 130, 300)]
+    );
     // Sequences after the last step do not count.
     let two = walk_passes(3, 1, 2, order, row, true, 1).expect("short walk");
-    assert_eq!(two, [pass(100, 100), pass(110, 200), pass(110, 200)]);
+    assert_eq!(
+        two,
+        [pass(1, 100, 100), pass(2, 110, 200), pass(2, 110, 200)]
+    );
     // A loader batch of two is one step of the walk.
     let pairs = walk_passes(2, 2, 6, order, row, true, 1).expect("short walk");
-    assert_eq!(pairs, [pass(120, 200), pass(140, 400)]);
+    assert_eq!(pairs, [pass(2, 120, 200), pass(4, 140, 400)]);
 }
 
 #[test]
@@ -123,7 +132,7 @@ fn a_pass_never_crosses_an_epoch() {
     };
     let row = |i: usize| Shape::row(lens[i]);
     let passes = walk_passes(2, 1, 6, order, row, true, 1).expect("short walk");
-    assert_eq!(passes, [pass(90, 90), pass(100, 180)]);
+    assert_eq!(passes, [pass(1, 90, 90), pass(2, 100, 180)]);
 }
 
 #[test]
@@ -136,7 +145,10 @@ fn a_walk_over_samples_that_never_train_ends() {
 #[test]
 fn without_the_order_the_longest_sequences_bound_the_pass() {
     let passes = longest_passes(3, 1, vec![5, 100, 7], true, 1);
-    assert_eq!(passes, [pass(100, 100), pass(107, 200), pass(112, 300)]);
+    assert_eq!(
+        passes,
+        [pass(1, 100, 100), pass(2, 107, 200), pass(3, 112, 300)]
+    );
 }
 
 #[test]

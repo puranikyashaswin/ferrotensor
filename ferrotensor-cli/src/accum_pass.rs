@@ -144,9 +144,11 @@ impl Shape {
     }
 }
 
-/// The tokens of one pass.
+/// The size of one pass.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 struct Pass {
+    /// Its sequences.
+    rows: usize,
     /// The rows the decoder blocks keep activations for.
     active: usize,
     /// Every row padded to the pass's length.
@@ -166,11 +168,16 @@ impl Pass {
         } else {
             padded
         };
-        Self { active, padded }
+        Self {
+            rows: shape.rows,
+            active,
+            padded,
+        }
     }
 
     fn largest(self, other: Self) -> Self {
         Self {
+            rows: self.rows.max(other.rows),
             active: self.active.max(other.active),
             padded: self.padded.max(other.padded),
         }
@@ -378,6 +385,8 @@ struct Estimator<'a> {
     margin: f64,
     /// The largest buffer one kernel can bind.
     binding_limit: u64,
+    /// The most workgroups one dispatch dimension may have.
+    group_limit: usize,
 }
 
 impl<'a> Estimator<'a> {
@@ -425,6 +434,9 @@ impl<'a> Estimator<'a> {
             binding_limit: limits
                 .max_storage_buffer_binding_size
                 .min(limits.max_buffer_size),
+            // Metal and DX12 allow 65535; a driver that allows more is held
+            // to the same.
+            group_limit: limits.max_compute_workgroups_per_dimension.min(65_535) as usize,
         }
     }
 
@@ -510,9 +522,27 @@ impl<'a> Estimator<'a> {
             .max(logit_rows as u64 * config.vocab_size as u64)
     }
 
+    /// Attention dispatches one workgroup per sequence and head in one
+    /// dimension: an error when a pass of `k` batches needs more than that
+    /// dimension may have. One batch per pass is what a run does anyway.
+    fn dispatch_fits(&self, worst: &[Pass], k: usize) -> std::result::Result<(), String> {
+        let (rows, heads) = (worst[k - 1].rows, self.config.num_attention_heads);
+        let groups = rows.saturating_mul(heads);
+        if k > 1 && groups > self.group_limit {
+            return Err(format!(
+                "at {k} per pass one attention dispatch takes {groups} workgroups ({rows} \
+                 sequences of {heads} heads), over the {} it may",
+                self.group_limit
+            ));
+        }
+        Ok(())
+    }
+
     /// What passes of `k` batches need, from the largest passes of the run;
-    /// an error when one of its buffers is too large to bind.
+    /// an error when the pass has a dispatch or a buffer too large for the
+    /// GPU.
     fn need(&self, worst: &[Pass], k: usize) -> std::result::Result<Need, String> {
+        self.dispatch_fits(worst, k)?;
         let accum = self.args.grad_accum;
         let (one, pass) = (worst[0], worst[k - 1]);
         let bytes = self.largest_binding(pass);
@@ -787,7 +817,17 @@ pub(crate) fn choose(run: &Run<'_>, loader: &mut DataLoader<TextDataset>) -> usi
     let worst = largest_passes(run, loader, cap);
     match args.batches_per_pass {
         PerPass::Fixed(n) => {
-            let k = n.min(cap);
+            let asked = n.min(cap);
+            let (k, why) = match estimator.dispatch_fits(&worst, asked) {
+                Ok(()) => (asked, "set with --batches-per-pass".to_string()),
+                Err(why) => {
+                    let smaller = candidates(accum, asked)
+                        .into_iter()
+                        .find(|&k| estimator.dispatch_fits(&worst, k).is_ok());
+                    let why = format!("{asked} asked with --batches-per-pass, but {why}");
+                    (smaller.unwrap_or(1), why)
+                }
+            };
             if let Some(user) = args.memory_budget_mib {
                 match estimator.need(&worst, k) {
                     Ok(need) if need.budget > user => eprintln!(
@@ -799,7 +839,7 @@ pub(crate) fn choose(run: &Run<'_>, loader: &mut DataLoader<TextDataset>) -> usi
                     Err(why) => eprintln!("warning: {why}"),
                 }
             }
-            say(k, "set with --batches-per-pass")
+            say(k, &why)
         }
         PerPass::Auto => {
             let memory = Memory::read(run, adapter.as_ref());

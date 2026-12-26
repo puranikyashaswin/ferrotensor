@@ -234,6 +234,50 @@ fn finetune_logs_the_same_losses_with_merged_passes() {
     assert_same(&one, &auto, "finetune");
 }
 
+/// 64 batches of 64 windows with 16 heads: all of them in one pass would put
+/// 4096 sequences, 65536 attention dispatch groups, over the 65535 a dimension
+/// may have. So a pass takes 32 batches, chosen or asked for.
+#[test]
+#[ignore = "needs a GPU"]
+fn pretrain_keeps_an_attention_dispatch_within_the_group_limit() {
+    let dir = common::TempDir::new("pack-dispatch");
+    let corpus = dir.path().join("corpus.txt");
+    let text: String = (0..1500)
+        .map(|i| format!("line {i}: the quick brown fox jumps over the lazy dog.\n"))
+        .collect();
+    std::fs::write(&corpus, text).expect("write corpus");
+    let args = [
+        "pretrain",
+        "--data",
+        s(&corpus),
+        "--layers",
+        "1",
+        "--hidden",
+        "64",
+        "--heads",
+        "16",
+        "--context",
+        "16",
+        "--batch-size",
+        "64",
+        "--grad-accum",
+        "64",
+        "--max-steps",
+        "2",
+        "--lr",
+        "1e-2",
+        "--warmup-steps",
+        "0",
+    ];
+    let out = |name: &str| dir.path().join(name);
+    let one = run(&args, &out("one"), &["--batches-per-pass", "1"]);
+    for (tag, extra) in [("auto", &[][..]), ("asked", &["--batches-per-pass", "64"])] {
+        let got = run(&args, &out(tag), extra);
+        assert_eq!(got.summary["batches_per_pass"], 32, "{tag}: {}", got.stderr);
+        assert_same(&one, &got, tag);
+    }
+}
+
 /// `pretrain` of a model from a small text, with and without merged passes.
 #[test]
 #[ignore = "needs a GPU"]
