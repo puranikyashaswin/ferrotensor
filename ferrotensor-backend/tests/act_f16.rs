@@ -952,6 +952,48 @@ impl Cases<'_> {
         self.check_indices("argmax_rows", &out, &want);
     }
 
+    /// `gradient_scale` in place, by a factor that takes some values out of
+    /// range and by one whose products need rounding.
+    fn scaling(&mut self) {
+        for factor in [100.0f32, 1.0 / 3.0] {
+            let data = values(N, 33);
+            let grad = self.act(&data, &[N]);
+            self.engine.gradient_scale(self.ctx, &grad, factor);
+            // A half times an f32 is exact in f64, so `stored` rounds it to
+            // f32 as the kernel does and then as its store does.
+            let want: Vec<f64> = loaded(&data)
+                .iter()
+                .map(|&x| x * f64::from(factor))
+                .collect();
+            self.check("gradient_scale", &grad, &want, Bound::Same);
+        }
+    }
+
+    /// `pack_columns` of sources with odd element counts.
+    fn packing(&mut self) {
+        const ROWS: usize = 37;
+        const WIDTHS: [usize; 3] = [3, 5, 1];
+        let data: Vec<Vec<f32>> = (34..)
+            .zip(WIDTHS)
+            .map(|(seed, width)| values(ROWS * width, seed))
+            .collect();
+        let sources: Vec<UnifiedTensor> = data
+            .iter()
+            .zip(WIDTHS)
+            .map(|(data, width)| self.act(data, &[ROWS, width]))
+            .collect();
+        let sources: Vec<&UnifiedTensor> = sources.iter().collect();
+        let out = self.out(&[ROWS, 9]);
+        self.engine.pack_columns(self.ctx, &sources, &out).unwrap();
+        let mut want = Vec::new();
+        for row in 0..ROWS {
+            for (data, width) in data.iter().zip(WIDTHS) {
+                want.extend(loaded(&data[row * width..(row + 1) * width]));
+            }
+        }
+        self.check("pack_columns", &out, &want, Bound::Same);
+    }
+
     fn exp_gates(&mut self) {
         const HEADS: usize = 5;
         const SHAPE: [usize; 2] = [207, HEADS];
@@ -1025,6 +1067,8 @@ fn f16_kernels_match_the_host_reference() {
         cases.softmax_and_losses();
         cases.convolutions();
         cases.selections();
+        cases.scaling();
+        cases.packing();
         cases.exp_gates();
         assert!(engine.act16_module_built());
         assert!(

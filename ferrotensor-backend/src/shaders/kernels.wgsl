@@ -1291,15 +1291,16 @@ fn gradient_accumulate(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(n
 }
 
 // --- 21. Scale Gradients (for gradient accumulation averaging) ---
-@group(0) @binding(0) var<storage, read_write> scale_grad: array<f32>;
-@group(0) @binding(1) var<uniform> scale_factor: f32;
+@group(0) @binding(0) var<storage, read_write> scale_grad: array<ACT>;
+// x = the bits of the f32 factor, y = the number of values in scale_grad.
+@group(0) @binding(1) var<uniform> scale_params: vec4<u32>;
 
 @compute @workgroup_size(64)
 fn gradient_scale(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>) {
     let global_id = vec3<u32>(gid.x + gid.y * nwg.x * 64u, 0u, 0u);
     let i = global_id.x;
-    if (i >= arrayLength(&scale_grad)) { return; }
-    scale_grad[i] = scale_grad[i] * scale_factor;
+    if (i >= act_len_or(arrayLength(&scale_grad), scale_params.y)) { return; }
+    scale_grad[i] = act_store(act_load(scale_grad[i]) * bitcast<f32>(scale_params.x));
 }
 // Embedding lookup, the forward of Tensor::embedding_gpu:
 // emb_out[p * hidden + c] = emb_table[emb_ids[p] * hidden + c], and zero for
@@ -1357,11 +1358,11 @@ fn embedding_scatter(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num
 // sources side by side, the matrix FusedA::Sources reads in place: column c
 // comes from the first source whose end in pc_params[1] is above c. Unused
 // source slots are bound to the first source and never read.
-@group(0) @binding(0) var<storage, read> pc_s0: array<f32>;
-@group(0) @binding(1) var<storage, read> pc_s1: array<f32>;
-@group(0) @binding(2) var<storage, read> pc_s2: array<f32>;
-@group(0) @binding(3) var<storage, read> pc_s3: array<f32>;
-@group(0) @binding(4) var<storage, read_write> pc_out: array<f32>;
+@group(0) @binding(0) var<storage, read> pc_s0: array<ACT>;
+@group(0) @binding(1) var<storage, read> pc_s1: array<ACT>;
+@group(0) @binding(2) var<storage, read> pc_s2: array<ACT>;
+@group(0) @binding(3) var<storage, read> pc_s3: array<ACT>;
+@group(0) @binding(4) var<storage, read_write> pc_out: array<ACT>;
 @group(0) @binding(5) var<uniform> pc_params: array<vec4<u32>, 2>; // [rows, width, 0, 0], the column end of each source
 
 @compute @workgroup_size(64)
@@ -1372,13 +1373,15 @@ fn pack_columns(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_work
     let r = i / width;
     let c = i % width;
     let e = pc_params[1];
+    var v: f32;
     if (c < e.x) {
-        pc_out[i] = pc_s0[r * e.x + c];
+        v = act_load(pc_s0[r * e.x + c]);
     } else if (c < e.y) {
-        pc_out[i] = pc_s1[r * (e.y - e.x) + c - e.x];
+        v = act_load(pc_s1[r * (e.y - e.x) + c - e.x]);
     } else if (c < e.z) {
-        pc_out[i] = pc_s2[r * (e.z - e.y) + c - e.y];
+        v = act_load(pc_s2[r * (e.z - e.y) + c - e.y]);
     } else {
-        pc_out[i] = pc_s3[r * (e.w - e.z) + c - e.z];
+        v = act_load(pc_s3[r * (e.w - e.z) + c - e.z]);
     }
+    pc_out[i] = act_store(v);
 }

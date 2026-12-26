@@ -152,26 +152,34 @@ impl ComputeEngine {
     #[doc(hidden)]
     #[must_use]
     pub fn pack_columns_fits(ctx: &WgpuContext, rows: usize, width: usize) -> bool {
+        Self::matrix_fits(ctx, rows, width, 4)
+    }
+
+    /// Whether `rows * width` values of `bytes` bytes each fit in one buffer
+    /// and one storage binding of the device.
+    fn matrix_fits(ctx: &WgpuContext, rows: usize, width: usize, bytes: usize) -> bool {
         let limits = ctx.device.limits();
         let most = limits
             .max_storage_buffer_binding_size
             .min(limits.max_buffer_size);
         rows.checked_mul(width)
-            .and_then(|n| n.checked_mul(4))
+            .and_then(|n| n.checked_mul(bytes))
             .is_some_and(|bytes| bytes as u64 <= most)
     }
 
-    /// Writes the `[rows, w]` f32 matrices of `sources` side by side into
-    /// `out` (`[rows, w_0 + w_1 + ...]`): the matrix that
+    /// Writes the `[rows, w]` matrices of `sources` side by side into `out`
+    /// (`[rows, w_0 + w_1 + ...]`): the matrix that
     /// [`FusedA::Sources`](crate::FusedA::Sources) reads them as in place.
+    /// The sources and `out` are all f32, or all f16 activations.
     ///
     /// # Errors
     ///
     /// When `sources` holds no matrix or more than four, when a source or
-    /// `out` is not a 2-D f32 matrix with `out`'s row count, when a source
-    /// has no columns, when `out`'s width is not the sum of theirs, when
-    /// `out` shares its buffer with a source, or when it is larger than one
-    /// storage binding of the device.
+    /// `out` is not a 2-D matrix of one of those types with `out`'s row count,
+    /// when a source has no columns, when `out`'s width is not the sum of
+    /// theirs, when `out` shares its buffer with a source, when it is larger
+    /// than one storage binding of the device, or when it is f16 and the
+    /// device has no `SHADER_F16`.
     pub fn pack_columns(
         &self,
         ctx: &WgpuContext,
@@ -190,30 +198,38 @@ impl ComputeEngine {
                 out.shape
             ));
         };
+        // The type of the sources and of `out`, its name and its size.
+        let (want, kind, bytes) = match out.dtype {
+            DType::FP16 => (DType::FP16, "f16", 2),
+            _ => (DType::FP32, "f32", 4),
+        };
         let mut ends = [0u32; 4];
         let mut end = 0usize;
         for (slot, source) in ends.iter_mut().zip(sources) {
             match source.shape.as_slice() {
-                &[r, w] if r == rows && w > 0 && source.dtype == DType::FP32 => end += w,
+                &[r, w] if r == rows && w > 0 && source.dtype == want => end += w,
                 shape => {
                     return Err(format!(
-                        "pack_columns: every source must be f32 [{rows}, w] with w > 0, got {shape:?} {:?}",
+                        "pack_columns: every source must be {kind} [{rows}, w] with w > 0, got {shape:?} {:?}",
                         source.dtype
                     ))
                 }
             }
             *slot = u32::try_from(end).map_err(|_| "pack_columns: too wide".to_string())?;
         }
-        if end != width || out.dtype != DType::FP32 {
+        if end != width || out.dtype != want {
             return Err(format!(
-                "pack_columns: out must be f32 [{rows}, {end}], got {:?} {:?}",
+                "pack_columns: out must be {kind} [{rows}, {end}], got {:?} {:?}",
                 out.shape, out.dtype
             ));
         }
+        let store = self
+            .store_of(&[out], &[])
+            .map_err(|why| format!("pack_columns: {why}"))?;
         if sources.iter().any(|s| s.buffer() == out.buffer()) {
             return Err("pack_columns: out shares its buffer with a source".into());
         }
-        if !Self::pack_columns_fits(ctx, rows, width) {
+        if !Self::matrix_fits(ctx, rows, width, bytes) {
             return Err(format!(
                 "pack_columns: [{rows}, {width}] is larger than a storage binding of this device"
             ));
@@ -241,8 +257,9 @@ impl ComputeEngine {
             ]),
         );
         let source = |i: usize| sources.get(i).copied().unwrap_or(first).buffer();
-        self.run(
+        self.run_act(
             ctx,
+            store,
             &self.pack_cols,
             &[
                 (0, source(0)),
@@ -252,6 +269,7 @@ impl ComputeEngine {
                 (4, out.buffer()),
                 (5, &params),
             ],
+            None,
             groups64(n),
         );
         Ok(())

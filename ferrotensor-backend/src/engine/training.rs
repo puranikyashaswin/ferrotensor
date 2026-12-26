@@ -415,14 +415,22 @@ impl ComputeEngine {
     }
 
     /// Gradient scaling: grad *= scale_factor
-    /// Used to average gradients after accumulation
+    /// Used to average gradients after accumulation. `grad` is an f32
+    /// gradient or the f16 gradient of an activation.
     pub fn gradient_scale(&self, ctx: &WgpuContext, grad: &UnifiedTensor, scale: f32) {
-        let params = uniform(ctx, bytemuck::cast_slice(&[scale]));
-        self.run(
+        let store = self.store(&[grad], &[]);
+        let count = grad.shape.iter().product::<usize>();
+        let params = uniform(
             ctx,
+            bytemuck::cast_slice(&[scale.to_bits(), count as u32, 0, 0]),
+        );
+        self.run_act(
+            ctx,
+            store,
             &self.grad_scale,
             &[(0, grad.buffer()), (1, &params)],
-            groups64(grad.shape.iter().product()),
+            None,
+            groups64(count),
         );
     }
 
