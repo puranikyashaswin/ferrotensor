@@ -18,6 +18,7 @@
 //! ferrotensor-cli pack --model DIR --out model.ft.gguf
 //! ```
 
+mod autotune;
 mod chat;
 mod chat_tui;
 mod classify;
@@ -55,7 +56,7 @@ use ferrotensor_backend::{
 use ferrotensor_graph::family::family_spec;
 use ferrotensor_graph::lfm::{legacy_llama_name, Lfm2Model};
 use ferrotensor_graph::model_builder::{module_matches, Lfm2ModelBuilder, LoRaConfig, Q4Selection};
-use ferrotensor_graph::{FusedMode, KVCache, KVCacheLayer, KvCacheDtype};
+use ferrotensor_graph::{FuseChoice, FusedMode, KVCache, KVCacheLayer, KvCacheDtype};
 use ferrotensor_loader::{Lfm2Config, Sampler, Tokenizer, WeightsContext};
 use ferrotensor_trainer::checkpoint::{
     apply_checkpoint, load_lora_checkpoint, read_kept_best, save_lora_checkpoint,
@@ -546,6 +547,12 @@ struct TrainArgs {
     /// command trains in f32.
     #[arg(skip)]
     precision: pretrain::Precision,
+    /// Optional fused projection override supplied by whole-plan search.
+    #[arg(skip)]
+    pub(crate) fuse_override: Option<FuseChoice>,
+    /// Optional cooperative flash-attention override supplied by whole-plan search.
+    #[arg(skip)]
+    pub(crate) flash_override: Option<tune::FlashChoice>,
     /// LoRA rank.
     #[arg(long, default_value_t = 8)]
     lora_rank: usize,
@@ -991,24 +998,24 @@ fn run(command: Command, matches: &clap::ArgMatches, json: bool) -> Result<Exit>
 // ---------------------------------------------------------------------------
 // Model loading
 
-struct Loaded {
-    ctx: Arc<WgpuContext>,
-    engine: Arc<ComputeEngine>,
-    tokenizer: Tokenizer,
-    config: Lfm2Config,
+pub(crate) struct Loaded {
+    pub(crate) ctx: Arc<WgpuContext>,
+    pub(crate) engine: Arc<ComputeEngine>,
+    pub(crate) tokenizer: Tokenizer,
+    pub(crate) config: Lfm2Config,
     /// The memory-mapped checkpoint, until `build_model` takes it.
-    weights: std::cell::Cell<Option<WeightsContext>>,
+    pub(crate) weights: std::cell::Cell<Option<WeightsContext>>,
     /// The adapter in the tail of a FerroPack file, which `eval`, `generate`
     /// and `chat` apply when no `--lora` is given.
     packed_adapter: Option<LoraCheckpoint>,
-    f16_weights: bool,
+    pub(crate) f16_weights: bool,
     /// The weights `--q4-weights` stores at 4 bits; `None` without it.
-    q4: Option<Q4Selection>,
+    pub(crate) q4: Option<Q4Selection>,
     /// Whether `--q8-weights` stores the linear weights at 8 bits.
-    q8: bool,
+    pub(crate) q8: bool,
 }
 
-async fn load_base(args: &ModelArgs, timing: KernelTiming) -> Result<Loaded> {
+pub(crate) async fn load_base(args: &ModelArgs, timing: KernelTiming) -> Result<Loaded> {
     load_base_with(args, timing, false).await
 }
 
@@ -1194,10 +1201,22 @@ fn build_model(
             "note: the file holds trained base weights, so the model loads them as f32 and --q4-weights is not applied"
         );
     }
+    build_model_from_weights(base, &weights, saved, trainable_base)
+}
+
+/// Builds a model from an open [`WeightsContext`] without consuming `base.weights`,
+/// shared by normal loading and `--autotune-plan` trials.
+pub(crate) fn build_model_from_weights(
+    base: &Loaded,
+    weights: &WeightsContext,
+    saved: Option<&LoraMetadata>,
+    trainable_base: bool,
+) -> Result<Lfm2Model> {
+    let weights_file = saved.is_some_and(|m| m.trained_modules.is_some());
     let mut builder = Lfm2ModelBuilder::new(
         base.ctx.clone(),
         base.engine.clone(),
-        &weights,
+        weights,
         base.config.clone(),
     )
     .with_trainable_base(trainable_base)
@@ -1213,8 +1232,6 @@ fn build_model(
             target_modules: meta.target_modules.clone(),
         });
     }
-    // Every build error is a checkpoint this code cannot load: a missing or
-    // misshapen weight, or a feature it does not implement.
     builder.build().map_err(|e| unmet(e.to_string()))
 }
 
@@ -2524,7 +2541,7 @@ async fn sample_last_row(
 /// Parameter name of the token embedding table.
 const EMBED_TOKENS: &str = "model.embed_tokens.weight";
 
-fn select_train_params(
+pub(crate) fn select_train_params(
     model: &Lfm2Model,
     modules: &str,
 ) -> Result<HashMap<String, ferrotensor_autograd::Tensor>> {
@@ -2662,8 +2679,134 @@ struct LossScalerRecord {
 /// Whether the batches of an SFT run are cut from examples sorted by length.
 /// Other tasks keep the plain shuffle: packed pretraining rows have one
 /// length, and a run of several processes does not shuffle.
-fn length_buckets_on(args: &TrainArgs, distributed: bool) -> bool {
+pub(crate) fn length_buckets_on(args: &TrainArgs, distributed: bool) -> bool {
     !args.no_length_buckets && args.data.task == Task::Sft && !distributed
+}
+
+/// Selects trainable parameters, freezes unselected base weights, sorts them
+/// in deterministic legacy order, and tags them in the memory tracker.
+pub(crate) fn prepare_train_params(
+    model: Lfm2Model,
+    train_modules: &str,
+    lora_on: bool,
+) -> Result<(
+    Lfm2Model,
+    HashMap<String, ferrotensor_autograd::Tensor>,
+    Vec<ferrotensor_autograd::Tensor>,
+)> {
+    let named_params = select_train_params(&model, train_modules)?;
+    let model = if lora_on {
+        model
+    } else {
+        model.with_trainable_base_weights(|name| named_params.contains_key(name))?
+    };
+    let train_params: Vec<_> = {
+        let mut names: Vec<&String> = named_params.keys().collect();
+        names.sort_by_cached_key(|n| legacy_llama_name(n).unwrap_or_else(|| n.to_string()));
+        names.into_iter().map(|n| named_params[n].clone()).collect()
+    };
+    ferrotensor_trainer::memory::tag_trainable(&train_params);
+    Ok((model, named_params, train_params))
+}
+
+/// Builds the configured optimizer (including LoRA+ scaling when requested),
+/// shared between `train_with_flag` and `--autotune-plan` trials.
+pub(crate) fn build_training_optimizer(
+    args: &TrainArgs,
+    engine: Arc<ComputeEngine>,
+    named_params: &HashMap<String, ferrotensor_autograd::Tensor>,
+    quiet: bool,
+) -> Result<Box<dyn ferrotensor_autograd::Optimizer>> {
+    if let Some(ratio) = args.lora_plus_ratio {
+        if args.optimizer != pretrain::OptimizerKind::Adamw {
+            return Err(unmet(format!(
+                "--lora-plus-ratio needs the adamw optimizer, not {}",
+                args.optimizer.state_kind()
+            )));
+        }
+        let b_params: Vec<_> = named_params
+            .iter()
+            .filter(|(name, _)| lora_variants::is_lora_b(name))
+            .map(|(_, t)| t.clone())
+            .collect();
+        if b_params.is_empty() {
+            return Err(unmet(
+                "--lora-plus-ratio is set, but no lora_B matrix is among the parameters that train \
+                 (check --lora-targets)",
+            ));
+        }
+        let mut adamw = ferrotensor_autograd::AdamW::new(engine, args.lr);
+        adamw.weight_decay = args.weight_decay;
+        adamw.beta2 = args.adam_beta2;
+        adamw.set_lr_scale(&b_params, ratio).map_err(unmet)?;
+        if !quiet {
+            eprintln!(
+                "lora+:  {} B matrices train at {ratio} x the learning rate",
+                b_params.len()
+            );
+        }
+        Ok(Box::new(adamw))
+    } else {
+        pretrain::build_optimizer(
+            args.optimizer,
+            engine,
+            args.lr,
+            args.weight_decay,
+            args.adam_beta2,
+            named_params,
+        )
+    }
+}
+
+/// Builds the SFT [`DataLoader`] with the exact shuffle, seed, and
+/// length-bucketing configuration used by training.
+pub(crate) fn build_sft_loader(
+    dataset: TextDataset,
+    batch_size: usize,
+    pad_token_id: u32,
+    args: &TrainArgs,
+    distributed: bool,
+) -> DataLoader<TextDataset> {
+    let mut loader =
+        DataLoader::new_with_pad_token(dataset, batch_size, !distributed, pad_token_id)
+            .with_seed(args.seed);
+    if length_buckets_on(args, distributed) {
+        loader = loader.with_length_buckets();
+    }
+    loader
+}
+
+/// Configures a [`Trainer`] with the scheduler, clipping, length-bucket padding,
+/// deferred loss readback, dynamic loss scaler, and dropout seed used by training.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "shared Trainer constructor ensuring exact parity between train_with_flag and autotune trials"
+)]
+pub(crate) fn configure_trainer(
+    model: Lfm2Model,
+    optimizer: Box<dyn ferrotensor_autograd::Optimizer>,
+    ctx: Arc<WgpuContext>,
+    engine: Arc<ComputeEngine>,
+    args: &TrainArgs,
+    micro_per_step: usize,
+    total_steps: usize,
+    mixed: bool,
+) -> Trainer {
+    let warmup = args.warmup_steps.min(total_steps.saturating_sub(1));
+    let scheduler = WarmupCosineScheduler::new(args.lr, args.lr * 0.1, warmup, total_steps);
+    let mut trainer = Trainer::new(model, optimizer, ctx, engine.clone())
+        .with_grad_accum_steps(micro_per_step)
+        .with_clip_grad_norm(args.grad_clip)
+        .with_lr_scheduler(Box::new(scheduler))
+        .with_deferred_loss_readback();
+    if let Some(tokens) = args.length_bucket {
+        trainer = trainer.with_length_bucket(usize::try_from(tokens).unwrap_or(usize::MAX));
+    }
+    if mixed || engine.coop_matmul_active() {
+        trainer = trainer.with_grad_scaler(GradScaler::new());
+    }
+    trainer.dropout_seed = args.seed;
+    trainer
 }
 
 /// Runs `train` and returns its summary.
@@ -2908,23 +3051,8 @@ async fn train_with_flag(
     };
     let q4_weights = q4_record(&base, &model);
     let q8_weights = q8_record(&base, &model);
-    let named_params = select_train_params(&model, &args.train_modules)?;
-    // Base weights outside the selection are frozen, so backward neither
-    // computes nor keeps a gradient the optimizer would never use.
-    let model = if lora_on {
-        model
-    } else {
-        model.with_trainable_base_weights(|name| named_params.contains_key(name))?
-    };
-    let train_params: Vec<_> = {
-        let mut names: Vec<&String> = named_params.keys().collect();
-        // Sorted by the names Llama blocks had before they took Hugging Face
-        // names, so the parameter order (and the gradient-norm sum) is the
-        // same as in earlier releases.
-        names.sort_by_cached_key(|n| legacy_llama_name(n).unwrap_or_else(|| n.to_string()));
-        names.into_iter().map(|n| named_params[n].clone()).collect()
-    };
-    ferrotensor_trainer::memory::tag_trainable(&train_params);
+    let (model, named_params, train_params) =
+        prepare_train_params(model, &args.train_modules, lora_on)?;
 
     fs::create_dir_all(&args.out)
         .map_err(|e| format!("cannot create {}: {e}", args.out.display()))?;
@@ -2973,13 +3101,19 @@ async fn train_with_flag(
         f16_tensors = Some(made);
     }
     let cached_cal = ferrotensor_backend::load_default_calibration_cache(&base.ctx);
-    tune::apply_calibrated_flash(&base.engine, cached_cal.as_ref());
+    if let Some(flash) = args.flash_override {
+        tune::apply_flash_choice(&base.engine, flash);
+    } else {
+        tune::apply_calibrated_flash(&base.engine, cached_cal.as_ref());
+    }
     if lora_on {
         // The switches are read here, once, for the whole run, honoring explicit
         // env overrides first and calibrated Probe 4 rules when unset.
         let rows = args.batch_size * args.data.seq_len;
         let gate_up_width = 2 * base.config.intermediate_size;
-        let fuse_choice = tune::default_fuse_choice(rows, gate_up_width, cached_cal.as_ref());
+        let fuse_choice = args
+            .fuse_override
+            .unwrap_or_else(|| tune::default_fuse_choice(rows, gate_up_width, cached_cal.as_ref()));
         let (qkv, gate_up) = model.enable_fused_projections_with(
             &base.engine,
             FusedMode::Auto,
@@ -2993,45 +3127,7 @@ async fn train_with_flag(
             );
         }
     }
-    let optimizer: Box<dyn ferrotensor_autograd::Optimizer> =
-        if let Some(ratio) = args.lora_plus_ratio {
-            // LoRA+ gives the B matrices their own rate, which only AdamW does.
-            if args.optimizer != pretrain::OptimizerKind::Adamw {
-                return Err(unmet(format!(
-                    "--lora-plus-ratio needs the adamw optimizer, not {}",
-                    args.optimizer.state_kind()
-                )));
-            }
-            let b_params: Vec<_> = named_params
-                .iter()
-                .filter(|(name, _)| lora_variants::is_lora_b(name))
-                .map(|(_, t)| t.clone())
-                .collect();
-            if b_params.is_empty() {
-                return Err(unmet(
-                "--lora-plus-ratio is set, but no lora_B matrix is among the parameters that train \
-                 (check --lora-targets)",
-            ));
-            }
-            let mut adamw = ferrotensor_autograd::AdamW::new(base.engine.clone(), args.lr);
-            adamw.weight_decay = args.weight_decay;
-            adamw.beta2 = args.adam_beta2;
-            adamw.set_lr_scale(&b_params, ratio).map_err(unmet)?;
-            eprintln!(
-                "lora+:  {} B matrices train at {ratio} x the learning rate",
-                b_params.len()
-            );
-            Box::new(adamw)
-        } else {
-            pretrain::build_optimizer(
-                args.optimizer,
-                base.engine.clone(),
-                args.lr,
-                args.weight_decay,
-                args.adam_beta2,
-                &named_params,
-            )?
-        };
+    let optimizer = build_training_optimizer(&args, base.engine.clone(), &named_params, false)?;
     if args.rslora {
         eprintln!(
             "rslora: scale alpha / sqrt(rank) = {} (stored alpha {})",
@@ -3039,15 +3135,16 @@ async fn train_with_flag(
             meta.alpha
         );
     }
-    let scheduler = WarmupCosineScheduler::new(args.lr, args.lr * 0.1, warmup, total_steps);
-    let mut trainer = Trainer::new(model, optimizer, base.ctx.clone(), base.engine.clone())
-        .with_grad_accum_steps(micro_per_step)
-        .with_clip_grad_norm(args.grad_clip)
-        .with_lr_scheduler(Box::new(scheduler))
-        .with_deferred_loss_readback();
-    if let Some(tokens) = args.length_bucket {
-        trainer = trainer.with_length_bucket(usize::try_from(tokens).unwrap_or(usize::MAX));
-    }
+    let mut trainer = configure_trainer(
+        model,
+        optimizer,
+        base.ctx.clone(),
+        base.engine.clone(),
+        &args,
+        micro_per_step,
+        total_steps,
+        mixed,
+    );
     if base.engine.coop_matmul_active() {
         // The matmuls round activations and gradients to f16, so small
         // gradients need the loss scaled up to stay representable.
@@ -3055,9 +3152,6 @@ async fn train_with_flag(
             "matmuls: f16 cooperative matrices ({}=0 turns them off), dynamic loss scaling on",
             ferrotensor_backend::adapters::EXPERIMENTAL_ENV
         );
-    }
-    if mixed || base.engine.coop_matmul_active() {
-        trainer = trainer.with_grad_scaler(GradScaler::new());
     }
     if distributed {
         let sync_dir = args
@@ -3293,16 +3387,13 @@ async fn train_with_flag(
     }
 
     eprintln!("  step |   loss | grad norm |       lr | tok/s | s/step");
-    let mut loader = DataLoader::new_with_pad_token(
+    let mut loader = build_sft_loader(
         dataset.clone(),
         args.batch_size,
-        !distributed,
         base.tokenizer.pad_token_id,
-    )
-    .with_seed(args.seed);
-    if length_buckets_on(&args, distributed) {
-        loader = loader.with_length_buckets();
-    }
+        &args,
+        distributed,
+    );
     let mut step = start_step;
     let skip_micro = start_step * micro_per_step;
     let mut micro_seen = 0usize;
