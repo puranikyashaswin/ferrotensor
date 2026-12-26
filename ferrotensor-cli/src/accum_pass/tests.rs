@@ -222,22 +222,45 @@ fn train_args(rest: &[&str]) -> TrainArgs {
     }
 }
 
-/// `need()` against figures worked by hand from the pass shapes of the
-/// SmolLM2-1.7B LoRA run on an L4 (`--seq-len 256 --batch-size 1
-/// --grad-accum 8 --no-length-buckets`), whose nvidia-smi peaks at 1, 2, 4
-/// and 8 batches per pass lay between the last two columns.
+/// A hand-set number of batches whose pass binds too large a buffer, or takes
+/// too many dispatch groups, is taken down to the largest that fits.
 #[test]
-fn need_is_above_the_peaks_a_card_measured_and_not_far_above() {
+fn a_hand_set_number_is_bound_and_dispatch_checked() {
     let args = train_args(&["--model", "m", "--data", "d", "--grad-accum", "8"]);
-    let config: Lfm2Config = serde_json::from_value(serde_json::json!({
+    let config = smollm2_1_7b();
+    let worst = l4_passes();
+    let mut estimator = smollm2_estimator(&args, &config);
+    assert_eq!(estimator.at_most(&worst, 8), (8, None));
+    estimator.binding_limit = estimator.largest_binding(worst[7]) - 1;
+    let (k, why) = estimator.at_most(&worst, 8);
+    assert_eq!(k, 4, "{why:?}");
+    assert!(why.is_some_and(|why| why.contains("binds at most")));
+    assert!(estimator.need(&worst, 8).is_err());
+    // 8 sequences of 32 heads take 256 dispatch groups.
+    estimator.binding_limit = u64::MAX;
+    estimator.group_limit = 255;
+    let (k, why) = estimator.at_most(&worst, 8);
+    assert_eq!(k, 4, "{why:?}");
+    assert!(why.is_some_and(|why| why.contains("workgroups")));
+    // One batch per pass is what a run does anyway.
+    estimator.binding_limit = 0;
+    assert_eq!(estimator.at_most(&worst, 1), (1, None));
+}
+
+fn smollm2_1_7b() -> Lfm2Config {
+    serde_json::from_value(serde_json::json!({
         "hidden_size": 2048, "intermediate_size": 8192, "num_attention_heads": 32,
         "num_key_value_heads": 32, "num_hidden_layers": 24, "vocab_size": 49152,
         "max_position_embeddings": 8192,
     }))
-    .expect("config");
-    let estimator = Estimator {
-        args: &args,
-        config: &config,
+    .expect("config")
+}
+
+/// The estimator of a LoRA run of SmolLM2-1.7B on an L4.
+fn smollm2_estimator<'a>(args: &'a TrainArgs, config: &'a Lfm2Config) -> Estimator<'a> {
+    Estimator {
+        args,
+        config,
         size: LlamaSize {
             layers: 24,
             hidden: 2048,
@@ -253,12 +276,28 @@ fn need_is_above_the_peaks_a_card_measured_and_not_far_above() {
         margin: 0.15,
         binding_limit: u64::MAX,
         group_limit: 65_535,
-    };
+    }
+}
+
+/// The largest passes of 1 to 8 batches of that run.
+fn l4_passes() -> [Pass; 8] {
     let one = pass(1, 224, 224);
     let two = pass(2, 319, 448);
     let four = pass(4, 542, 812);
     let eight = pass(8, 878, 1624);
-    let worst = [one, two, four, four, eight, eight, eight, eight];
+    [one, two, four, four, eight, eight, eight, eight]
+}
+
+/// `need()` against figures worked by hand from the pass shapes of the
+/// SmolLM2-1.7B LoRA run on an L4 (`--seq-len 256 --batch-size 1
+/// --grad-accum 8 --no-length-buckets`), whose nvidia-smi peaks at 1, 2, 4
+/// and 8 batches per pass lay between the last two columns.
+#[test]
+fn need_is_above_the_peaks_a_card_measured_and_not_far_above() {
+    let args = train_args(&["--model", "m", "--data", "d", "--grad-accum", "8"]);
+    let config = smollm2_1_7b();
+    let estimator = smollm2_estimator(&args, &config);
+    let worst = l4_passes();
     for (k, peak, budget, lowest, highest) in [
         (1, 7461, 8778, 5688, 6017),
         (2, 8584, 10_099, 6229, 6529),

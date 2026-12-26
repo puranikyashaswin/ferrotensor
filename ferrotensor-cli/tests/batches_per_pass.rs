@@ -244,6 +244,53 @@ fn finetune_logs_the_same_losses_with_merged_passes() {
     assert_same(&one, &auto, "finetune");
 }
 
+/// A pass of 1024 windows of 128 tokens binds more than the 128 MiB the
+/// software adapter allows, so a hand-set 8 batches per pass is taken down to
+/// what fits there, without a memory flag; a GPU that binds more takes 8.
+#[test]
+#[ignore = "needs a GPU"]
+fn pretrain_takes_a_hand_set_number_down_to_what_the_gpu_can_bind() {
+    let dir = common::TempDir::new("pack-binding");
+    let corpus = dir.path().join("corpus.txt");
+    let text: String = (0..6000)
+        .map(|i| format!("line {i}: the quick brown fox jumps over the lazy dog.\n"))
+        .collect();
+    std::fs::write(&corpus, text).expect("write corpus");
+    let args = [
+        "pretrain",
+        "--data",
+        s(&corpus),
+        "--layers",
+        "1",
+        "--hidden",
+        "16",
+        "--heads",
+        "2",
+        "--context",
+        "128",
+        "--batch-size",
+        "128",
+        "--grad-accum",
+        "8",
+        "--max-steps",
+        "1",
+        "--warmup-steps",
+        "0",
+    ];
+    let got = run(&args, &dir.path().join("out"), &["--batches-per-pass", "8"]);
+    let k = got.summary["batches_per_pass"].as_u64().unwrap_or(1);
+    let line = got
+        .stderr
+        .lines()
+        .find(|line| line.starts_with("batches per pass: "))
+        .expect("the line of the choice");
+    assert!(
+        (k == 8 && line.ends_with("(set with --batches-per-pass)"))
+            || (k < 8 && line.contains("binds at most")),
+        "{line}"
+    );
+}
+
 /// 64 batches of 64 windows with 16 heads: all of them in one pass would put
 /// 4096 sequences, 65536 attention dispatch groups, over the 65535 a dimension
 /// may have. So a pass takes 32 batches, chosen or asked for.

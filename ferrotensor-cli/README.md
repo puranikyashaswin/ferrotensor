@@ -613,7 +613,9 @@ needs more GPU memory.
 - `--batches-per-pass N` takes N, at most `--grad-accum`. `1` runs one batch
   per pass, as earlier releases did. With `--task dpo` a pass holds at most 4
   pairs, and a model that runs its sequences one at a time takes one batch.
-- A size whose attention dispatch would pass 65535 workgroups is not taken.
+- A size whose attention dispatch would pass 65535 workgroups, or that would
+  bind more than the GPU allows, is not taken. A hand-set N is lowered to the
+  largest size that fits, and the line on stderr says why.
 - If the first optimizer step in merged passes runs out of GPU memory or loses
   the device, the run starts again with one batch per pass.
 - The loss can differ from one batch per pass in the fourth significant digit:

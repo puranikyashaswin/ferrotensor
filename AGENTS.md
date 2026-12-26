@@ -121,8 +121,9 @@ its `.state.json` and `.state.safetensors` for `--resume`, `metrics.jsonl` and
 `train`, `finetune` and `pretrain` take `--batches-per-pass N` (default `auto`):
 one forward and backward pass takes N of the `--grad-accum` batches and the
 optimizer step is the same. `auto` takes the largest size whose estimated peak
-fits the free GPU memory; `1` runs one batch per pass. If the first optimizer
-step runs out of memory with more than one, the run starts again with one. The
+fits the free GPU memory; `1` runs one batch per pass. A hand-set size past a
+dispatch or binding limit of the GPU is lowered. If the first optimizer step
+runs out of memory with more than one, the run starts again with one. The
 `batches per pass:` line on stderr says what ran, and so does `batches_per_pass`
 in the JSON (left out at 1). See
 [ferrotensor-cli/README.md](ferrotensor-cli/README.md#several-batches-in-one-pass---batches-per-pass).

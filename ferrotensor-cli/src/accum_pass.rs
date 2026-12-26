@@ -545,14 +545,11 @@ impl<'a> Estimator<'a> {
         Ok(())
     }
 
-    /// What passes of `k` batches need, from the largest passes of the run;
-    /// an error when the pass has a dispatch or a buffer too large for the
-    /// GPU.
-    fn need(&self, worst: &[Pass], k: usize) -> std::result::Result<Need, String> {
+    /// An error when a pass of `k` batches has a dispatch or a buffer too
+    /// large for the GPU. One batch per pass is what a run does anyway.
+    fn fits(&self, worst: &[Pass], k: usize) -> std::result::Result<(), String> {
         self.dispatch_fits(worst, k)?;
-        let accum = self.args.grad_accum;
-        let (one, pass) = (worst[0], worst[k - 1]);
-        let bytes = self.largest_binding(pass);
+        let bytes = self.largest_binding(worst[k - 1]);
         if k > 1 && bytes > self.binding_limit {
             return Err(format!(
                 "{k} per pass need a {} MiB buffer, this GPU binds at most {} MiB",
@@ -560,6 +557,29 @@ impl<'a> Estimator<'a> {
                 self.binding_limit / MIB
             ));
         }
+        Ok(())
+    }
+
+    /// `n` batches per pass, or when such a pass does not fit the GPU, the
+    /// largest smaller count that does, with why `n` does not.
+    fn at_most(&self, worst: &[Pass], n: usize) -> (usize, Option<String>) {
+        match self.fits(worst, n) {
+            Ok(()) => (n, None),
+            Err(why) => {
+                let smaller = candidates(self.args.grad_accum, n)
+                    .into_iter()
+                    .find(|&k| self.fits(worst, k).is_ok());
+                (smaller.unwrap_or(1), Some(why))
+            }
+        }
+    }
+
+    /// What passes of `k` batches need, from the largest passes of the run;
+    /// an error when such a pass does not fit the GPU.
+    fn need(&self, worst: &[Pass], k: usize) -> std::result::Result<Need, String> {
+        self.fits(worst, k)?;
+        let accum = self.args.grad_accum;
+        let (one, pass) = (worst[0], worst[k - 1]);
         let base = self.estimate_mib(one, accum);
         let merged = self.estimate_mib(pass, accum.div_ceil(k));
         let growth = merged.saturating_sub(base) as f64 * INCREMENT_FACTOR;
@@ -828,15 +848,10 @@ pub(crate) fn choose(run: &Run<'_>, loader: &mut DataLoader<TextDataset>) -> usi
     match args.batches_per_pass {
         PerPass::Fixed(n) => {
             let asked = n.min(cap);
-            let (k, why) = match estimator.dispatch_fits(&worst, asked) {
-                Ok(()) => (asked, "set with --batches-per-pass".to_string()),
-                Err(why) => {
-                    let smaller = candidates(accum, asked)
-                        .into_iter()
-                        .find(|&k| estimator.dispatch_fits(&worst, k).is_ok());
-                    let why = format!("{asked} asked with --batches-per-pass, but {why}");
-                    (smaller.unwrap_or(1), why)
-                }
+            let (k, refused) = estimator.at_most(&worst, asked);
+            let why = match refused {
+                None => "set with --batches-per-pass".to_string(),
+                Some(refused) => format!("{asked} asked with --batches-per-pass, but {refused}"),
             };
             if let Some(user) = args.memory_budget_mib {
                 match estimator.need(&worst, k) {
