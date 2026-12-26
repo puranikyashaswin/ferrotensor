@@ -2402,6 +2402,15 @@ pub trait Optimizer: Send + Sync {
     fn step_flat(&mut self, _params: &[Tensor], _grads: &FlatGrads) -> Result<(), String> {
         Err("this optimizer has no flat step".to_string())
     }
+    /// Whether every gradient this optimizer reads goes into one of its AdamW
+    /// updates, so that a caller may run the step inside
+    /// [`with_fused_adamw`](ferrotensor_backend::with_fused_adamw) and leave
+    /// unscaling and clipping to that kernel. The default says no: the caller
+    /// unscales and clips the gradients before the step. A wrapper that reads
+    /// or changes `param.grad` must keep the default.
+    fn supports_fused_step(&self) -> bool {
+        false
+    }
     /// Set the learning rate used by the next [`step`](Optimizer::step)
     /// (for schedules). The default ignores it.
     fn set_lr(&mut self, _lr: f32) {}
@@ -2858,6 +2867,9 @@ impl Optimizer for AdamW {
     fn supports_flat_step(&self) -> bool {
         // One dispatch over all parameters uses one learning rate.
         self.lr_scales.is_empty()
+    }
+    fn supports_fused_step(&self) -> bool {
+        true
     }
     fn step_flat(&mut self, params: &[Tensor], grads: &FlatGrads) -> Result<(), String> {
         self.apply_flat_step(params, grads)
