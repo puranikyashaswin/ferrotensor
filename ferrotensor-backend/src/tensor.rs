@@ -1175,7 +1175,7 @@ fn widen_f16_words(words: &[f32], len: usize) -> Vec<f32> {
 /// # Errors
 /// [`ReadbackError`] when the mapping or the mapped range fails, or the GPU
 /// does not finish within the wait limit.
-fn map_for_read(
+pub(crate) fn map_for_read(
     context: &WgpuContext,
     slice: &wgpu::BufferSlice<'_>,
 ) -> Result<wgpu::BufferView, ReadbackError> {

@@ -18,6 +18,7 @@
 //! ferrotensor-cli pack --model DIR --out model.ft.gguf
 //! ```
 
+mod autotune;
 mod chat;
 mod chat_tui;
 mod classify;
@@ -250,6 +251,8 @@ enum Command {
     Monitor,
     /// Show the GPUs wgpu can use and, with --check, test the kernels on one.
     Info(info::InfoArgs),
+    /// Run the five hardware calibration probes and cache the measured GPU profile.
+    Tune(autotune::TuneArgs),
     /// Pick the largest LoRA batch size, sequence length and checkpointing
     /// setting expected to fit this machine's GPU memory.
     Plan(plan::PlanArgs),
@@ -543,6 +546,12 @@ struct TrainArgs {
     /// command trains in f32.
     #[arg(skip)]
     precision: pretrain::Precision,
+    /// Optional fused projection override supplied by whole-plan search.
+    #[arg(skip)]
+    pub(crate) fuse_override: Option<FuseChoice>,
+    /// Optional cooperative flash-attention row override supplied by whole-plan search.
+    #[arg(skip)]
+    pub(crate) flash_rows_override: Option<u32>,
     /// LoRA rank.
     #[arg(long, default_value_t = 8)]
     lora_rank: usize,
@@ -900,6 +909,7 @@ fn main() {
         Command::Generate(args) => args.json,
         Command::Chat(args) => args.json,
         Command::Info(args) => args.json,
+        Command::Tune(args) => args.json,
         Command::Plan(args) => args.json,
         Command::Merge(args) => args.json,
         Command::ExportGguf(args) => args.json,
@@ -963,6 +973,7 @@ fn run(command: Command, matches: &clap::ArgMatches, json: bool) -> Result<Exit>
         Command::ClassifyPredict(args) => pollster::block_on(classify::classify_predict(args))?,
         Command::Demo => ferrotensor_trainer::run_demo(ferrotensor_trainer::DemoConfig::default()),
         Command::Info(args) => return info::run(args),
+        Command::Tune(args) => return autotune::run_tune(args),
         Command::Plan(args) => {
             let given = plan::given_flags(matches.subcommand_matches("plan"));
             return plan::run(args, &given);
@@ -986,24 +997,24 @@ fn run(command: Command, matches: &clap::ArgMatches, json: bool) -> Result<Exit>
 // ---------------------------------------------------------------------------
 // Model loading
 
-struct Loaded {
-    ctx: Arc<WgpuContext>,
-    engine: Arc<ComputeEngine>,
-    tokenizer: Tokenizer,
-    config: Lfm2Config,
+pub(crate) struct Loaded {
+    pub(crate) ctx: Arc<WgpuContext>,
+    pub(crate) engine: Arc<ComputeEngine>,
+    pub(crate) tokenizer: Tokenizer,
+    pub(crate) config: Lfm2Config,
     /// The memory-mapped checkpoint, until `build_model` takes it.
-    weights: std::cell::Cell<Option<WeightsContext>>,
+    pub(crate) weights: std::cell::Cell<Option<WeightsContext>>,
     /// The adapter in the tail of a FerroPack file, which `eval`, `generate`
     /// and `chat` apply when no `--lora` is given.
     packed_adapter: Option<LoraCheckpoint>,
-    f16_weights: bool,
+    pub(crate) f16_weights: bool,
     /// The weights `--q4-weights` stores at 4 bits; `None` without it.
-    q4: Option<Q4Selection>,
+    pub(crate) q4: Option<Q4Selection>,
     /// Whether `--q8-weights` stores the linear weights at 8 bits.
-    q8: bool,
+    pub(crate) q8: bool,
 }
 
-async fn load_base(args: &ModelArgs, timing: KernelTiming) -> Result<Loaded> {
+pub(crate) async fn load_base(args: &ModelArgs, timing: KernelTiming) -> Result<Loaded> {
     load_base_with(args, timing, false).await
 }
 
@@ -1033,6 +1044,14 @@ async fn load_base_with(args: &ModelArgs, timing: KernelTiming, quiet: bool) -> 
         Device::Cpu => (ferrotensor_backend::wgpu::PowerPreference::LowPower, true),
     };
     let ctx = Arc::new(WgpuContext::try_new_with_timing(power, fallback, timing).await?);
+    let adaptive_on = std::env::var(ferrotensor_backend::ADAPTIVE_CADENCE_ENV)
+        .ok()
+        .is_some_and(|v| v.trim() == "1")
+        && std::env::var_os(ferrotensor_backend::PENDING_OPS_ENV)
+            .is_none_or(|v| v.to_string_lossy().trim().is_empty());
+    if adaptive_on {
+        ctx.enable_adaptive_cadence();
+    }
     let engine = Arc::new(ComputeEngine::new(&ctx));
     if !quiet {
         eprintln!("device: {}", ctx.adapter_info());
@@ -2519,7 +2538,7 @@ async fn sample_last_row(
 /// Parameter name of the token embedding table.
 const EMBED_TOKENS: &str = "model.embed_tokens.weight";
 
-fn select_train_params(
+pub(crate) fn select_train_params(
     model: &Lfm2Model,
     modules: &str,
 ) -> Result<HashMap<String, ferrotensor_autograd::Tensor>> {
@@ -2967,13 +2986,28 @@ async fn train_with_flag(
         );
         f16_tensors = Some(made);
     }
+    let cached_cal = ferrotensor_backend::load_default_calibration_cache(&base.ctx);
+    if let Some(flash_rows) = args.flash_rows_override {
+        base.engine.set_flash_rows(flash_rows);
+    } else if std::env::var_os(ferrotensor_backend::FLASH_ROWS_ENV)
+        .is_none_or(|v| v.to_string_lossy().trim().is_empty())
+    {
+        if let Some(cal) = &cached_cal {
+            base.engine.set_flash_rows(cal.attention_fusion.flash_rows);
+        }
+    }
     if lora_on {
-        // The switches are read here, once, for the whole run.
+        // The switches are read here, once, for the whole run, honoring explicit
+        // env overrides first and calibrated Probe 4 rules when unset.
         let rows = args.batch_size * args.data.seq_len;
+        let gate_up_width = 2 * base.config.intermediate_size;
+        let fuse_choice = args.fuse_override.unwrap_or_else(|| {
+            autotune::default_fuse_choice(rows, gate_up_width, cached_cal.as_ref())
+        });
         let (qkv, gate_up) = model.enable_fused_projections_with(
             &base.engine,
             FusedMode::Auto,
-            FuseChoice::from_env(),
+            fuse_choice,
             rows,
         )?;
         if qkv + gate_up > 0 {

@@ -30,11 +30,13 @@ pub use wgpu; // Re-export wgpu for downstream crates
 
 pub mod adapters;
 mod bind_cache;
+pub mod calibrate;
 mod clock_hold;
 mod context;
 pub mod device_profile;
 mod engine;
 mod kernel_timing;
+pub mod machine;
 pub mod memory;
 #[cfg(target_vendor = "apple")]
 mod metal;
@@ -54,9 +56,22 @@ mod slot_memory;
 mod staging;
 mod tensor;
 
+pub use calibrate::CalibrateMode;
+pub use calibrate::{
+    calibrate_hardware, default_calibration_cache_path, evaluate_tp_viability_from_us,
+    load_calibration_cache, load_default_calibration_cache, probe_attention_and_fusion,
+    probe_decode_skinny, probe_matrix_cores, probe_memory_roofline, probe_multi_card_exchange,
+    save_calibration_cache, AttentionFusionBucket, AttentionFusionCalibration, CalibrateOptions,
+    CalibrationError, CalibrationKey, CalibrationOutcome, DecodeBucketResult, DecodeKernelTiming,
+    DecodeSkinnyCalibration, HardwareCalibration, MatmulBucketResult, MatmulParityResult,
+    MatrixCoresCalibration, MemoryRoofline, MultiCardExchange, ParallelMode, TpViability,
+    CALIBRATE_CACHE_ENV, CALIBRATE_ENV, CALIBRATION_SCHEMA_VERSION, DEFAULT_EXCHANGE_ITERS,
+    EXCHANGE_12KB_ELEMS, EXCHANGE_1MB_ELEMS, EXCHANGE_WARMUP_ITERS,
+};
 pub use context::{
-    gpu_stalled, record_gpu_stall, ContextError, HeldWork, WgpuContext, GPU_TIMEOUT_ENV,
-    PASS_DISPATCHES_ENV, PENDING_OPS_ENV, UNIFORM_PARAMS_ENV, UPLOAD_RELEASE_BYTES,
+    gpu_stalled, record_gpu_stall, ContextError, HeldWork, WgpuContext, ADAPTIVE_CADENCE_ENV,
+    GPU_TIMEOUT_ENV, MAX_PENDING_OPS, PASS_DISPATCHES_ENV, PENDING_OPS_ENV, UNIFORM_PARAMS_ENV,
+    UPLOAD_RELEASE_BYTES,
 };
 pub use device_profile::{CoopGeometry, DeviceProfile};
 pub use engine::{
@@ -75,9 +90,13 @@ pub use engine::{
 #[doc(hidden)]
 pub use engine::{
     CoopConfig, CoopTile, MatmulPath, Q4FastConfig, Q4LaneConfig, SkinnyTile, SmallMLaunch,
-    SmallMTile, FLASH_COOP_ENV,
+    SmallMTile, FLASH_COOP_ENV, FLASH_ROWS_ENV,
 };
 pub use kernel_timing::{KernelTime, KernelTimes, KernelTiming, KernelTimingMode};
+pub use machine::{
+    machine_state, MachineState, PowerMode, PowerSource, SubmissionCadence, Thermal,
+    FAST_SUBMIT_THRESHOLD, INITIAL_OPS_PER_SUBMIT, SLOW_SUBMIT_THRESHOLD,
+};
 pub use memory::{MemoryCategory, MemorySnapshot, MemoryTracker};
 pub use pin::{PinHold, PinOptions, PinnedBytes, PIN_ENV};
 pub use profile::GpuCounterSnapshot;

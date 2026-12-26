@@ -1,12 +1,13 @@
 //! `ferrotensor info`: the GPUs wgpu sees, which one Ferrotensor uses, and
 //! (with `--check`) whether its kernels give correct results on it.
 
+use crate::autotune::{power_mode_json, power_source_json, thermal_json};
 use crate::Exit;
 use clap::Args;
 use ferrotensor_backend::adapters::{
     self, AdapterReport, CheckResult, CoopDefault, CoopMatrixConfig, HiddenAdapter,
 };
-use ferrotensor_backend::{KernelTimingMode, WgpuContext};
+use ferrotensor_backend::{machine_state, KernelTimingMode, WgpuContext};
 use serde_json::{json, Value};
 
 /// Options for `ferrotensor info`.
@@ -87,6 +88,7 @@ pub fn run(args: InfoArgs) -> Result<Exit, Box<dyn std::error::Error>> {
     let adapters = adapters::list_adapters();
     let hidden = adapters::hidden_adapters();
     let warnings = adapters::driver_file_warnings();
+    let machine = machine_state();
     // A plain `info` still reports without a device when one cannot be opened.
     let ctx = if adapters.iter().any(|a| a.selected) {
         match pollster::block_on(WgpuContext::try_new()) {
@@ -157,6 +159,10 @@ pub fn run(args: InfoArgs) -> Result<Exit, Box<dyn std::error::Error>> {
             "ferrotensor": env!("CARGO_PKG_VERSION"),
             "os": std::env::consts::OS,
             "arch": std::env::consts::ARCH,
+            "power_source": power_source_json(machine.power_source),
+            "power_mode": power_mode_json(machine.power_mode),
+            "thermal": thermal_json(machine.thermal),
+            "gpu_clock_mhz": machine.gpu_clock_mhz,
             "adapters": adapters.iter().map(adapter_json).collect::<Vec<_>>(),
             "coop_default": coop_default.as_str(),
             "checks": checks.as_ref().map(|c| c.iter().map(check_json).collect::<Vec<_>>()),
@@ -175,6 +181,15 @@ pub fn run(args: InfoArgs) -> Result<Exit, Box<dyn std::error::Error>> {
             env!("CARGO_PKG_VERSION"),
             std::env::consts::OS,
             std::env::consts::ARCH
+        );
+        println!(
+            "machine: power={}, mode={}, thermal={}, gpu_clock={}",
+            machine.power_source,
+            machine.power_mode,
+            machine.thermal,
+            machine
+                .gpu_clock_mhz
+                .map_or_else(|| "unavailable".to_owned(), |mhz| format!("{mhz} MHz"))
         );
         if adapters.is_empty() {
             println!("\nNo GPU adapter found. Ferrotensor's CPU device still works.");

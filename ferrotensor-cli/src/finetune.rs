@@ -1,7 +1,12 @@
 //! `ferrotensor finetune`: `train` with the memory settings `plan` picks for
 //! this machine, for each setting not given on the command line.
 
-use crate::plan::{self, BudgetArgs, Checkpointing, LengthProfile, Pinned, Precision, TrainConfig};
+use crate::autotune::{
+    search_finetune_plan, CalibrationJson, PlanSearchReport, MAX_PLAN_SEARCH_BUDGET_SECS,
+};
+use crate::plan::{
+    self, BudgetArgs, Checkpointing, LengthProfile, ModelShape, Pinned, Precision, TrainConfig,
+};
 use crate::{unmet, Result, TrainArgs, TrainSummary};
 use clap::parser::ValueSource;
 use clap::{ArgMatches, Args};
@@ -20,6 +25,15 @@ pub struct FinetuneArgs {
     /// smallest one.
     #[arg(long)]
     force: bool,
+    /// Search candidate batch size, gradient accumulation, block checkpointing,
+    /// and calibrated fusion/tile overrides with short GPU trial steps before
+    /// training, replacing the default plan only when a candidate is > 3% faster
+    /// within the memory budget.
+    #[arg(long)]
+    autotune_plan: bool,
+    /// Maximum wall-clock seconds allowed for `--autotune-plan` search (at most 300 s).
+    #[arg(long, value_name = "SECONDS", default_value_t = MAX_PLAN_SEARCH_BUDGET_SECS)]
+    autotune_budget_secs: f64,
 }
 
 /// Which planner-owned `train` flags were given on the command line.
@@ -56,6 +70,10 @@ fn pinned(args: &TrainArgs, user_set: UserSet) -> Result<Pinned> {
         batch_size: user_set
             .batch_size
             .then(|| positive(args.batch_size, "--batch-size"))
+            .transpose()?,
+        grad_accum: user_set
+            .grad_accum
+            .then(|| positive(args.grad_accum, "--grad-accum"))
             .transpose()?,
         checkpointing: args.checkpoint_blocks.then_some(Checkpointing::Blocks),
     })
@@ -125,6 +143,12 @@ struct FinetuneSummary {
     estimated_peak_mib: u64,
     /// False only when `--force` trained a configuration that does not fit.
     fits: bool,
+    /// Trial-step whole-plan search result; present only with `--autotune-plan`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    selected_plan: Option<PlanSearchReport>,
+    /// Hardware calibration used by `--autotune-plan`; present only with `--autotune-plan`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    calibration: Option<CalibrationJson>,
     #[serde(flatten)]
     train: TrainSummary,
 }
@@ -140,7 +164,18 @@ pub fn run(args: FinetuneArgs, user_set: UserSet) -> Result<()> {
         train: mut train_args,
         budget,
         force,
+        autotune_plan,
+        autotune_budget_secs,
     } = args;
+    if autotune_plan
+        && (!autotune_budget_secs.is_finite()
+            || autotune_budget_secs <= 0.0
+            || autotune_budget_secs > MAX_PLAN_SEARCH_BUDGET_SECS)
+    {
+        return Err(unmet(format!(
+            "--autotune-budget-secs must be greater than 0 and at most {MAX_PLAN_SEARCH_BUDGET_SECS}"
+        )));
+    }
     crate::keep_best::validate(
         train_args.keep_best,
         train_args.patience,
@@ -196,12 +231,13 @@ pub fn run(args: FinetuneArgs, user_set: UserSet) -> Result<()> {
             None
         }
     };
+    let pins = pinned(&train_args, user_set)?;
     let planned = plan::plan_training(
         &budget,
         &train_args.model.model,
         precision,
         train_args.lora_rank,
-        pinned(&train_args, user_set)?,
+        pins,
         lengths.as_ref(),
     )?;
     for line in &planned.lines {
@@ -214,7 +250,16 @@ pub fn run(args: FinetuneArgs, user_set: UserSet) -> Result<()> {
     ));
     eprintln!("finetune: {}", settings.join(", "));
 
-    let estimated_mib = planned.plan.estimate.peak_mib;
+    let mut chosen_config = planned.plan.config;
+    chosen_config.batch_size = train_args.batch_size;
+    chosen_config.grad_accum = train_args.grad_accum;
+    chosen_config.seq_len = train_args.data.seq_len;
+    chosen_config.checkpointing = if train_args.checkpoint_blocks {
+        Checkpointing::Blocks
+    } else {
+        Checkpointing::Off
+    };
+    let mut estimated_mib = planned.plan.estimate.peak_mib;
     if !planned.plan.fits {
         let shortfall = format!(
             "no configuration fits the {} MiB budget; the smallest needs {estimated_mib} MiB, \
@@ -227,6 +272,73 @@ pub fn run(args: FinetuneArgs, user_set: UserSet) -> Result<()> {
         eprintln!("finetune: {shortfall}; training anyway (--force)");
     }
 
+    let (selected_plan, calibration) = if autotune_plan {
+        let source = crate::model_id::open_model(&train_args.model.model)?;
+        let cfg = source.config()?;
+        let model_name = train_args.model.model.file_name().map_or_else(
+            || train_args.model.model.display().to_string(),
+            |n| n.to_string_lossy().into_owned(),
+        );
+        let shape = ModelShape::from_config(model_name, &cfg);
+        let (report, cal) = search_finetune_plan(
+            &train_args,
+            &shape,
+            &chosen_config,
+            planned.budget_mib,
+            pins,
+            lengths.as_ref(),
+            autotune_budget_secs,
+        )?;
+        // Only apply overrides when a non-default plan actually beat the baseline,
+        // and never clobber explicit `FERROTENSOR_FUSE_*` / `FERROTENSOR_FLASH_ROWS`
+        // environment settings.
+        if !report
+            .selected_plan
+            .same_execution_config(&report.default_plan)
+        {
+            let winner = &report.selected_plan;
+            train_args.batch_size = winner.batch_size;
+            train_args.grad_accum = winner.grad_accum;
+            train_args.checkpoint_blocks = winner.checkpoint_blocks;
+            let qkv_env_set = std::env::var_os(ferrotensor_graph::FUSE_QKV_ENV)
+                .is_some_and(|v| !v.to_string_lossy().trim().is_empty());
+            let gu_env_set = std::env::var_os(ferrotensor_graph::FUSE_GATEUP_ENV)
+                .is_some_and(|v| !v.to_string_lossy().trim().is_empty());
+            let flash_env_set = std::env::var_os(ferrotensor_backend::FLASH_ROWS_ENV)
+                .is_some_and(|v| !v.to_string_lossy().trim().is_empty());
+            if !qkv_env_set || !gu_env_set {
+                let mut choice = winner.fuse_choice();
+                let env_choice = ferrotensor_graph::FuseChoice::from_vars(&|name| {
+                    std::env::var_os(name).and_then(|v| v.into_string().ok())
+                });
+                if qkv_env_set {
+                    choice.qkv = env_choice.qkv;
+                }
+                if gu_env_set {
+                    choice.gate_up = env_choice.gate_up;
+                }
+                train_args.fuse_override = Some(choice);
+            }
+            if !flash_env_set {
+                train_args.flash_rows_override = Some(winner.flash_rows);
+            }
+            chosen_config.batch_size = winner.batch_size;
+            chosen_config.grad_accum = winner.grad_accum;
+            chosen_config.checkpointing = if winner.checkpoint_blocks {
+                Checkpointing::Blocks
+            } else {
+                Checkpointing::Off
+            };
+            estimated_mib = winner.estimated_peak_mib;
+        }
+        (
+            Some(report),
+            cal.as_ref().map(CalibrationJson::from_calibration),
+        )
+    } else {
+        (None, None)
+    };
+
     let json = train_args.json;
     let grad_accum = train_args.grad_accum;
     let train = pollster::block_on(crate::train(train_args))?;
@@ -238,11 +350,13 @@ pub fn run(args: FinetuneArgs, user_set: UserSet) -> Result<()> {
     );
     if json {
         crate::print_json(&FinetuneSummary {
-            chosen: plan::chosen_json(&planned.plan.config),
+            chosen: plan::chosen_json(&chosen_config),
             grad_accum,
             budget_mib: planned.budget_mib,
             estimated_peak_mib: estimated_mib,
             fits: planned.plan.fits,
+            selected_plan,
+            calibration,
             train,
         })?;
     }
@@ -397,7 +511,17 @@ mod tests {
             Pinned {
                 seq_len: NonZeroUsize::new(128),
                 batch_size: NonZeroUsize::new(2),
+                grad_accum: None,
                 checkpointing: None,
+            }
+        );
+        let (args_ga, user_set_ga) = parse(&["--grad-accum", "2"]);
+        let pins_ga = pinned(&args_ga, user_set_ga).expect("pinned grad_accum");
+        assert_eq!(
+            pins_ga,
+            Pinned {
+                grad_accum: NonZeroUsize::new(2),
+                ..Pinned::default()
             }
         );
         // SmolLM2-135M on 100,000 MiB would get seq 256 and batch 8 unpinned.
@@ -430,6 +554,8 @@ mod tests {
             budget_mib: 4096,
             estimated_peak_mib: 3000,
             fits: true,
+            selected_plan: None,
+            calibration: None,
             train: TrainSummary {
                 steps: 2,
                 first_loss: Some(4.5),

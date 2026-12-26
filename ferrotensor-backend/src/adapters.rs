@@ -378,6 +378,53 @@ pub fn list_adapters() -> Vec<AdapterReport> {
         .collect()
 }
 
+/// Counts non-CPU hardware GPU infos on `active_backend`, deduplicating by
+/// non-empty PCI bus ID so a card listed twice by the loader counts once.
+fn count_dedup_hardware_infos<'a>(
+    infos: impl IntoIterator<Item = &'a wgpu::AdapterInfo>,
+    active_backend: Option<wgpu::Backend>,
+) -> usize {
+    let mut seen_pci = std::collections::HashSet::new();
+    let mut count = 0usize;
+    for info in infos {
+        if info.device_type == wgpu::DeviceType::Cpu {
+            continue;
+        }
+        if active_backend.is_some_and(|b| info.backend != b) {
+            continue;
+        }
+        let pci = info.device_pci_bus_id.trim();
+        if pci.is_empty() || seen_pci.insert((info.backend, pci)) {
+            count += 1;
+        }
+    }
+    count
+}
+
+/// Number of non-CPU hardware GPU adapters visible to wgpu on the active
+/// backend (avoiding double-counting the same GPU across Vulkan and OpenGL or
+/// duplicate ICD entries sharing a PCI bus ID).
+#[must_use]
+pub fn count_hardware_adapters() -> usize {
+    let backends = backends();
+    let instance = instance(backends);
+    let active_backend =
+        match pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+            power_preference: wgpu::PowerPreference::HighPerformance,
+            compatible_surface: None,
+            apply_limit_buckets: false,
+            force_fallback_adapter: false,
+        })) {
+            Ok(adapter) => Some(adapter.get_info().backend),
+            Err(_) => None,
+        };
+    let infos: Vec<wgpu::AdapterInfo> = pollster::block_on(instance.enumerate_adapters(backends))
+        .iter()
+        .map(wgpu::Adapter::get_info)
+        .collect();
+    count_dedup_hardware_infos(&infos, active_backend)
+}
+
 /// An adapter wgpu does not list by default, and why.
 #[derive(Clone, Debug, PartialEq)]
 pub struct HiddenAdapter {
@@ -805,5 +852,40 @@ mod tests {
             tolerance: 1e-4,
         };
         assert!(!r.passed());
+    }
+
+    #[test]
+    fn hardware_adapter_count_deduplicates_pci_and_filters_backend_and_cpu() {
+        let mk = |backend, device_type, pci: &str| wgpu::AdapterInfo {
+            name: "GPU".to_owned(),
+            vendor: 0x10de,
+            device: 0x2bb1,
+            device_type,
+            device_pci_bus_id: pci.to_owned(),
+            driver: String::new(),
+            driver_info: String::new(),
+            backend,
+            subgroup_min_size: 32,
+            subgroup_max_size: 32,
+            transient_saves_memory: Some(false),
+            limit_bucket: None,
+        };
+        use wgpu::Backend::{Gl, Vulkan};
+        use wgpu::DeviceType::{Cpu, DiscreteGpu};
+        let infos = [
+            mk(Vulkan, DiscreteGpu, "0000:41:00.0"),
+            mk(Vulkan, DiscreteGpu, "0000:41:00.0"),
+            mk(Gl, DiscreteGpu, "0000:42:00.0"),
+            mk(Vulkan, Cpu, ""),
+        ];
+        assert_eq!(count_dedup_hardware_infos(&infos, Some(Vulkan)), 1);
+        let two = [
+            mk(Vulkan, DiscreteGpu, "0000:41:00.0"),
+            mk(Vulkan, DiscreteGpu, "0000:42:00.0"),
+            mk(Vulkan, DiscreteGpu, "0000:41:00.0"),
+        ];
+        assert_eq!(count_dedup_hardware_infos(&two, Some(Vulkan)), 2);
+        let empty_pci = [mk(Vulkan, DiscreteGpu, ""), mk(Vulkan, DiscreteGpu, "")];
+        assert_eq!(count_dedup_hardware_infos(&empty_pci, Some(Vulkan)), 2);
     }
 }

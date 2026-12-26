@@ -32,7 +32,7 @@ pub const FLASH_COOP_ENV: &str = "FERROTENSOR_FLASH_COOP";
 
 /// Environment variable that sets the rows per workgroup of the
 /// cooperative kernels: `32` or `64`; anything else picks per call.
-const FLASH_ROWS_ENV: &str = "FERROTENSOR_FLASH_ROWS";
+pub const FLASH_ROWS_ENV: &str = "FERROTENSOR_FLASH_ROWS";
 
 /// Rows per workgroup of the wide kernels.
 const WIDE: u32 = 64;
@@ -83,6 +83,25 @@ fn rows_from_env(value: Option<&str>) -> u32 {
         Some("64") => WIDE,
         _ => 0,
     }
+}
+
+/// Resolves default flash-coop rows from `FERROTENSOR_FLASH_ROWS`, falling back
+/// to calibrated `attention_fusion.flash_rows` when the env var is unset.
+pub(super) fn resolve_flash_rows(
+    env_value: Option<&str>,
+    calibration: Option<&crate::calibrate::HardwareCalibration>,
+) -> u32 {
+    if let Some(val) = env_value.map(str::trim).filter(|v| !v.is_empty()) {
+        return rows_from_env(Some(val));
+    }
+    if let Some(cal) = calibration {
+        return match cal.attention_fusion.flash_rows {
+            NARROW => NARROW,
+            WIDE => WIDE,
+            _ => 0,
+        };
+    }
+    0
 }
 
 /// Rows per workgroup for a call: `forced` (32 or 64) when set, else 32 when
@@ -183,8 +202,13 @@ pub(super) struct FlashCoop {
 }
 
 impl FlashCoop {
-    /// The switch for a device that has cooperative matrices of `frag`.
-    pub(super) fn new(frag: Frag) -> Self {
+    /// The switch for a device that has cooperative matrices of `frag`,
+    /// seeded from cached hardware calibration when `FERROTENSOR_FLASH_ROWS`
+    /// is unset.
+    pub(super) fn new(
+        frag: Frag,
+        calibration: Option<&crate::calibrate::HardwareCalibration>,
+    ) -> Self {
         let value = std::env::var(FLASH_COOP_ENV).ok();
         let rows = std::env::var(FLASH_ROWS_ENV).ok();
         Self {
@@ -193,7 +217,7 @@ impl FlashCoop {
             // The engine builds this only on a device the policy let have
             // cooperative matrices, so the kernels are on unless the variable says no.
             enabled: AtomicBool::new(enabled_by(value.as_deref(), true)),
-            rows: AtomicU32::new(rows_from_env(rows.as_deref())),
+            rows: AtomicU32::new(resolve_flash_rows(rows.as_deref(), calibration)),
             runs: (AtomicU64::new(0), AtomicU64::new(0)),
             narrow_runs: (AtomicU64::new(0), AtomicU64::new(0)),
             table: Mutex::new(None),
@@ -368,6 +392,17 @@ impl ComputeEngine {
         if let Some(f) = self.coop.as_ref().and_then(|c| c.flash.as_ref()) {
             f.enabled.store(on, Relaxed);
         }
+    }
+
+    /// Returns the raw flash-row override (`0`, `32`, or `64`) currently set
+    /// on the cooperative-matrix attention kernels.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn flash_rows_override(&self) -> u32 {
+        self.coop
+            .as_ref()
+            .and_then(|c| c.flash.as_ref())
+            .map_or(0, |f| f.rows.load(Relaxed))
     }
 
     /// Forces 32 or 64 rows per workgroup in the cooperative-matrix attention
@@ -861,5 +896,54 @@ mod tests {
         // The same call without the table gives other angles.
         let plain = rope_table((500_000.0, 7), None, 3);
         assert!(plain.iter().zip(&table).any(|(a, b)| (a - b).abs() > 0.1));
+    }
+
+    #[test]
+    fn calibrated_flash_rows_seeds_default_and_yields_to_env() {
+        use crate::calibrate::{
+            AttentionFusionCalibration, DecodeSkinnyCalibration, HardwareCalibration,
+            MatrixCoresCalibration, MemoryRoofline, CALIBRATION_SCHEMA_VERSION,
+        };
+        let cal = HardwareCalibration {
+            schema_version: CALIBRATION_SCHEMA_VERSION,
+            ferrotensor_version: env!("CARGO_PKG_VERSION").to_owned(),
+            adapter_name: "GPU".to_owned(),
+            vendor_id: 0x10de,
+            device_id: 1,
+            driver: "drv".to_owned(),
+            backend: "Vulkan".to_owned(),
+            memory_roofline: MemoryRoofline {
+                vram_gbps: 500.0,
+                l2_gbps: 1200.0,
+                reduction_gbps: 400.0,
+                reduction_gelem_per_s: 100.0,
+                subgroup_size: Some(32),
+                large_buffer_bytes: 64 << 20,
+                l2_buffer_bytes: 1 << 20,
+            },
+            matrix_cores: MatrixCoresCalibration {
+                coop_available: true,
+                peak_tflops: 50.0,
+                buckets: Vec::new(),
+            },
+            decode_skinny: DecodeSkinnyCalibration {
+                preferred_m1_f16_mode: "wide".to_owned(),
+                buckets: Vec::new(),
+            },
+            attention_fusion: AttentionFusionCalibration {
+                qkv_fuse_min_rows: Some(256),
+                gate_up_fuse_max_width_by_rows: std::collections::BTreeMap::new(),
+                flash_rows: 32,
+                flash_coop_preferred: true,
+                buckets: Vec::new(),
+            },
+            multi_card_exchange: None,
+            calibration_seconds: 1.0,
+        };
+
+        assert_eq!(super::resolve_flash_rows(None, Some(&cal)), 32);
+        assert_eq!(super::resolve_flash_rows(Some("64"), Some(&cal)), 64);
+        assert_eq!(super::resolve_flash_rows(Some("0"), Some(&cal)), 0);
+        assert_eq!(super::resolve_flash_rows(None, None), 0);
     }
 }

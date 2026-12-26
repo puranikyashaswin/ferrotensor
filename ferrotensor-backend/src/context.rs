@@ -5,6 +5,7 @@ use crate::device_profile::DeviceProfile;
 use crate::kernel_timing::{
     KernelLabel, KernelTimer, KernelTimes, KernelTiming, KernelTimingMode, PendingTimes,
 };
+use crate::machine::SubmissionCadence;
 use crate::metal::{HostMemory, Pins};
 use crate::pin::{pin_from_env_value, PinHold, PinOptions, PinnedBytes, PIN_ENV};
 use crate::pool::BufferPool;
@@ -12,9 +13,10 @@ use crate::profile::{GpuCounterSnapshot, GpuCounters};
 use crate::shader_checks::ShaderChecks;
 use crate::slot_memory::Lent;
 use crate::tensor::ReadbackError;
+use std::collections::HashSet;
 use std::fmt;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 use wgpu::util::DeviceExt;
 use wgpu::{
@@ -28,7 +30,7 @@ const TENSOR_USAGE: BufferUsages = BufferUsages::STORAGE
 
 /// Recorded GPU work is submitted once this many ops are pending, so the GPU
 /// starts on long sequences without waiting for a sync point.
-const MAX_PENDING_OPS: u32 = 128;
+pub const MAX_PENDING_OPS: u32 = 128;
 
 /// Queued dispatches are encoded into a pass once this many are waiting. On
 /// an A10G (20 Nov 2026) a step of SmolLM2-135M ran faster the longer the
@@ -39,6 +41,10 @@ const MAX_PASS_DISPATCHES: usize = 128;
 /// Environment variable that replaces `MAX_PENDING_OPS` when the context is
 /// created (a positive integer), to tune submission on a given GPU.
 pub const PENDING_OPS_ENV: &str = "FERROTENSOR_PENDING_OPS";
+
+/// Environment variable that, set to `1`, opts in to adaptive queue submission
+/// cadence when [`PENDING_OPS_ENV`] is unset.
+pub const ADAPTIVE_CADENCE_ENV: &str = "FERROTENSOR_ADAPTIVE_CADENCE";
 
 /// Environment variable that replaces `MAX_PASS_DISPATCHES` when the context
 /// is created (a positive integer).
@@ -154,6 +160,195 @@ where
     }
 }
 
+/// Returns whether an environment variable's `value` specifies a valid
+/// positive `u32` override (distinct from unset or invalid values).
+fn positive_env_override(value: Option<&str>) -> Option<u32> {
+    value
+        .and_then(|v| v.trim().parse::<u32>().ok())
+        .filter(|&n| n > 0)
+}
+
+/// Process-local counter tagging distinct adapter pairs opened by
+/// [`WgpuContext::try_open_pair`].
+static NEXT_PAIR_ID: AtomicU64 = AtomicU64::new(1);
+
+/// Lightweight metadata extracted from [`wgpu::AdapterInfo`] for deterministic
+/// peer ordering and PCI bus deduplication.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct PeerKey {
+    backend: wgpu::Backend,
+    device_type: wgpu::DeviceType,
+    vendor: u32,
+    device: u32,
+    name: String,
+    device_pci_bus_id: String,
+}
+
+impl PeerKey {
+    fn from_info(info: &wgpu::AdapterInfo) -> Self {
+        Self {
+            backend: info.backend,
+            device_type: info.device_type,
+            vendor: info.vendor,
+            device: info.device,
+            name: info.name.clone(),
+            device_pci_bus_id: info.device_pci_bus_id.clone(),
+        }
+    }
+}
+
+/// Device-class priority for peer adapter selection: discrete hardware GPUs
+/// first, then integrated, virtual, other, and software rasterisers last.
+const fn device_type_priority(device_type: wgpu::DeviceType) -> u8 {
+    match device_type {
+        wgpu::DeviceType::DiscreteGpu => 0,
+        wgpu::DeviceType::IntegratedGpu => 1,
+        wgpu::DeviceType::VirtualGpu => 2,
+        wgpu::DeviceType::Other => 3,
+        wgpu::DeviceType::Cpu => 4,
+    }
+}
+
+/// Filters, stable-sorts, and PCI-deduplicates enumerated peer adapters.
+///
+/// - Drops `Cpu` adapters whenever `!allow_software` or `primary` itself is a
+///   hardware GPU (so a hardware GPU is never paired with a CPU rasteriser).
+/// - Stable-sorts by device class priority (`DiscreteGpu` < `IntegratedGpu` <
+///   `VirtualGpu` < `Other` < `Cpu`), placing `primary` first within its class.
+/// - Deduplicates by `(backend, device_pci_bus_id)` when `device_pci_bus_id`
+///   is non-empty so duplicate Vulkan ICD entries do not expose the same card
+///   twice.
+fn order_peer_indices(peers: &[PeerKey], primary: &PeerKey, allow_software: bool) -> Vec<usize> {
+    let keep_cpu = allow_software && primary.device_type == wgpu::DeviceType::Cpu;
+    let mut indices: Vec<usize> = peers
+        .iter()
+        .enumerate()
+        .filter(|(_, p)| keep_cpu || p.device_type != wgpu::DeviceType::Cpu)
+        .map(|(i, _)| i)
+        .collect();
+
+    indices.sort_by_key(|&i| {
+        let p = &peers[i];
+        (device_type_priority(p.device_type), u8::from(p != primary))
+    });
+
+    let mut seen_pci: HashSet<(wgpu::Backend, &str)> = HashSet::new();
+    indices.retain(|&i| {
+        let p = &peers[i];
+        let pci = p.device_pci_bus_id.trim();
+        if pci.is_empty() {
+            true
+        } else {
+            seen_pci.insert((p.backend, pci))
+        }
+    });
+    indices
+}
+
+/// Returns true when `a` and `b` represent two distinct physical/enumerated
+/// adapters rather than two logical contexts opened on the same device.
+#[must_use]
+pub(crate) fn are_distinct_devices(a: &WgpuContext, b: &WgpuContext) -> bool {
+    if std::ptr::eq(a, b) {
+        return false;
+    }
+    let ia = a.adapter.get_info();
+    let ib = b.adapter.get_info();
+    let pci_a = ia.device_pci_bus_id.trim();
+    let pci_b = ib.device_pci_bus_id.trim();
+    if !pci_a.is_empty() && !pci_b.is_empty() {
+        return pci_a != pci_b || ia.backend != ib.backend;
+    }
+    if ia.backend != ib.backend
+        || ia.vendor != ib.vendor
+        || ia.device != ib.device
+        || ia.name != ib.name
+    {
+        return true;
+    }
+    match (a.peer_identity, b.peer_identity) {
+        (Some((pa, ra)), Some((pb, rb))) => pa == pb && ra != rb,
+        _ => false,
+    }
+}
+
+/// Pure cadence controller helper shared by [`WgpuContext`] and unit tests.
+struct CadenceControl {
+    max_pending_ops: Arc<AtomicU32>,
+    pinned_by_env: bool,
+    enabled: AtomicBool,
+    in_flight_submits: Arc<AtomicU32>,
+    cadence: Arc<Mutex<Option<SubmissionCadence>>>,
+}
+
+impl CadenceControl {
+    fn new(env_value: Option<&str>) -> Self {
+        let env_override = positive_env_override(env_value);
+        let initial = env_override.unwrap_or(MAX_PENDING_OPS);
+        Self {
+            max_pending_ops: Arc::new(AtomicU32::new(initial)),
+            pinned_by_env: env_override.is_some(),
+            enabled: AtomicBool::new(false),
+            in_flight_submits: Arc::new(AtomicU32::new(0)),
+            cadence: Arc::new(Mutex::new(None)),
+        }
+    }
+
+    fn enable(&self) -> bool {
+        if self.pinned_by_env {
+            return false;
+        }
+        let mut guard = self.cadence.lock().unwrap_or_else(PoisonError::into_inner);
+        if guard.is_none() {
+            let c = SubmissionCadence::with_max(MAX_PENDING_OPS);
+            self.max_pending_ops
+                .store(c.ops_per_submit(), Ordering::Release);
+            *guard = Some(c);
+            self.enabled.store(true, Ordering::Release);
+        }
+        true
+    }
+
+    fn is_enabled(&self) -> bool {
+        self.enabled.load(Ordering::Acquire)
+    }
+
+    fn current_limit(&self) -> u32 {
+        self.max_pending_ops.load(Ordering::Acquire)
+    }
+
+    fn observe_flush(&self, elapsed: Duration) -> u32 {
+        self.observe_flush_with_backlog(elapsed, 1)
+    }
+
+    fn observe_flush_with_backlog(&self, elapsed: Duration, in_flight_at_submit: u32) -> u32 {
+        if !self.is_enabled() {
+            return self.current_limit();
+        }
+        if in_flight_at_submit > 1 && elapsed > crate::machine::SLOW_SUBMIT_THRESHOLD {
+            return self.current_limit();
+        }
+        let mut guard = self.cadence.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(c) = guard.as_mut() {
+            let next = c.observe_flush(elapsed);
+            self.max_pending_ops.store(next, Ordering::Release);
+            next
+        } else {
+            self.current_limit()
+        }
+    }
+}
+
+impl fmt::Debug for CadenceControl {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("CadenceControl")
+            .field("max_pending_ops", &self.current_limit())
+            .field("pinned_by_env", &self.pinned_by_env)
+            .field("enabled", &self.is_enabled())
+            .finish()
+    }
+}
+
 /// Uploaded bytes after which [`WgpuContext::note_upload`] waits for the
 /// staging copies to finish so wgpu can free them.
 pub const UPLOAD_RELEASE_BYTES: u64 = 256 << 20;
@@ -204,10 +399,13 @@ pub struct WgpuContext {
     profile: DeviceProfile,
     /// Timestamp queries, with [`KernelTiming::On`] on an adapter that has them.
     timer: Option<KernelTimer>,
-    /// Ops recorded before a submit, from [`PENDING_OPS_ENV`].
-    max_pending_ops: u32,
+    /// Dynamic or env-pinned pending-op threshold before queue submission.
+    cadence: CadenceControl,
     /// Dispatches per compute pass, from [`PASS_DISPATCHES_ENV`].
     max_pass_dispatches: usize,
+    /// Distinct pair `(pair_id, rank)` assigned by [`try_open_pair`](Self::try_open_pair)
+    /// when two distinct enumerated adapters were opened.
+    peer_identity: Option<(u64, u8)>,
     /// Runtime checks for the built-in kernels, from
     /// [`SHADER_CHECKS_ENV`](crate::SHADER_CHECKS_ENV).
     shader_checks: ShaderChecks,
@@ -492,7 +690,95 @@ impl WgpuContext {
                 backends,
                 force_fallback_adapter,
             })?;
+        Self::try_from_adapter(instance, adapter, timing).await
+    }
 
+    /// Opens two independent GPU contexts for multi-card benchmarks and exchange
+    /// probes. When at least two distinct hardware adapters are present, opens
+    /// the first two physical adapters; otherwise opens two independent logical
+    /// devices on the selected adapter (including software fallback adapters
+    /// when `allow_software` is true).
+    ///
+    /// # Errors
+    /// [`ContextError::NoAdapter`] if no suitable adapter exists, or
+    /// [`ContextError::DeviceRefused`] if device creation fails.
+    pub async fn try_open_pair(
+        allow_software: bool,
+        timing: KernelTiming,
+    ) -> Result<(Arc<Self>, Arc<Self>), ContextError> {
+        let backends = crate::adapters::backends();
+        let probe_instance = crate::adapters::instance(backends);
+        let primary = probe_instance
+            .request_adapter(&wgpu::RequestAdapterOptions {
+                power_preference: wgpu::PowerPreference::HighPerformance,
+                force_fallback_adapter: false,
+                compatible_surface: None,
+                apply_limit_buckets: false,
+            })
+            .await
+            .map_err(|_| ContextError::NoAdapter {
+                backends,
+                force_fallback_adapter: false,
+            })?;
+        let primary_info = primary.get_info();
+        if !allow_software && primary_info.device_type == wgpu::DeviceType::Cpu {
+            return Err(ContextError::NoAdapter {
+                backends,
+                force_fallback_adapter: false,
+            });
+        }
+        // Restrict peer enumeration to the primary adapter's backend so a
+        // single GPU exposed on both Vulkan and OpenGL is not paired with its
+        // own OpenGL wrapper.
+        let same_backend = wgpu::Backends::from(primary_info.backend);
+        let enum_instance = crate::adapters::instance(same_backend);
+        let peers = enum_instance.enumerate_adapters(same_backend).await;
+        let primary_key = PeerKey::from_info(&primary_info);
+        let peer_keys: Vec<PeerKey> = peers
+            .iter()
+            .map(|a| PeerKey::from_info(&a.get_info()))
+            .collect();
+        let ordered = order_peer_indices(&peer_keys, &primary_key, allow_software);
+        if ordered.len() >= 2 {
+            let mut slots: Vec<Option<Adapter>> = peers.into_iter().map(Some).collect();
+            let first = slots.get_mut(ordered[0]).and_then(Option::take);
+            let second = slots.get_mut(ordered[1]).and_then(Option::take);
+            if let (Some(a0), Some(a1)) = (first, second) {
+                let mut ctx_a = Self::try_from_adapter(enum_instance.clone(), a0, timing).await?;
+                let mut ctx_b = Self::try_from_adapter(enum_instance.clone(), a1, timing).await?;
+                let pair_id = NEXT_PAIR_ID.fetch_add(1, Ordering::Relaxed);
+                ctx_a.peer_identity = Some((pair_id, 0));
+                ctx_b.peer_identity = Some((pair_id, 1));
+                return Ok((Arc::new(ctx_a), Arc::new(ctx_b)));
+            }
+        }
+        let ctx_a = Self::try_from_adapter(probe_instance, primary, timing).await?;
+        let second_instance = crate::adapters::instance(same_backend);
+        let secondary = second_instance
+            .request_adapter(&wgpu::RequestAdapterOptions {
+                power_preference: wgpu::PowerPreference::HighPerformance,
+                force_fallback_adapter: false,
+                compatible_surface: None,
+                apply_limit_buckets: false,
+            })
+            .await
+            .map_err(|_| ContextError::NoAdapter {
+                backends: same_backend,
+                force_fallback_adapter: false,
+            })?;
+        let ctx_b = Self::try_from_adapter(second_instance, secondary, timing).await?;
+        Ok((Arc::new(ctx_a), Arc::new(ctx_b)))
+    }
+
+    /// Opens a logical device and context on an already-enumerated `adapter`.
+    ///
+    /// # Errors
+    /// [`ContextError::DeviceRefused`] if the adapter will not create a device.
+    pub async fn try_from_adapter(
+        instance: Instance,
+        adapter: Adapter,
+        timing: KernelTiming,
+    ) -> Result<Self, ContextError> {
         // The autotuner times the dispatches it tags, so it needs timestamps
         // even when kernel timing is off.
         let tuning = crate::engine::autotune_requested(crate::adapters::coop_requested(&adapter));
@@ -528,8 +814,9 @@ impl WgpuContext {
                 .as_deref(),
         ));
         let env = |name: &str| std::env::var(name).ok();
-        let max_pending_ops =
-            limit_from_env_value(env(PENDING_OPS_ENV).as_deref(), MAX_PENDING_OPS);
+        let pending_env = env(PENDING_OPS_ENV);
+        let cadence = CadenceControl::new(pending_env.as_deref());
+        let max_pending_ops = cadence.current_limit();
         let max_pass_dispatches =
             limit_from_env_value(env(PASS_DISPATCHES_ENV).as_deref(), MAX_PASS_DISPATCHES);
         let timer = timing_mode.map(|mode| {
@@ -553,8 +840,9 @@ impl WgpuContext {
             staged: AtomicU64::new(0),
             counters: GpuCounters::default(),
             timer,
-            max_pending_ops,
+            cadence,
             max_pass_dispatches,
+            peer_identity: None,
             shader_checks: ShaderChecks::from_env(),
             gpu_timeout: gpu_timeout_from_env_value(env(GPU_TIMEOUT_ENV).as_deref()),
             gpu_stalled: AtomicBool::new(false),
@@ -734,9 +1022,37 @@ impl WgpuContext {
         self.count_op(&mut pending);
     }
 
+    /// Enables adaptive queue submission cadence via [`SubmissionCadence`],
+    /// starting at [`crate::machine::INITIAL_OPS_PER_SUBMIT`] (`4`) and dynamically adjusting
+    /// pending ops within `[4, 128]` as submissions complete.
+    ///
+    /// Returns `false` (leaving `max_pending_ops` fixed) when
+    /// [`PENDING_OPS_ENV`] was explicitly set in the environment.
+    pub fn enable_adaptive_cadence(&self) -> bool {
+        self.cadence.enable()
+    }
+
+    /// Current pending-op threshold before an automatic queue submission.
+    #[must_use]
+    pub fn max_pending_ops(&self) -> u32 {
+        self.cadence.current_limit()
+    }
+
+    /// Whether adaptive queue submission cadence is active on this context.
+    #[must_use]
+    pub fn adaptive_cadence_enabled(&self) -> bool {
+        self.cadence.is_enabled()
+    }
+
+    /// Feeds an observed flush/completion duration into the adaptive
+    /// [`SubmissionCadence`] controller and returns the updated pending-op limit.
+    pub fn observe_flush_duration(&self, elapsed: Duration) -> u32 {
+        self.cadence.observe_flush(elapsed)
+    }
+
     fn count_op(&self, pending: &mut Pending) {
         pending.ops += 1;
-        if pending.ops >= self.max_pending_ops && !pending.held {
+        if pending.ops >= self.cadence.current_limit() && !pending.held {
             self.submit(pending);
         }
     }
@@ -1044,6 +1360,7 @@ impl WgpuContext {
         if pending.held {
             return;
         }
+        let had_ops = pending.ops > 0;
         pending.ops = 0;
         let ahead = pending.ahead.take();
         let sealed = std::mem::take(&mut pending.sealed);
@@ -1057,6 +1374,10 @@ impl WgpuContext {
         if ahead.is_some() || !sealed.is_empty() || recorded.is_some() {
             let memory = self.memory();
             let serial = memory.begin_submission();
+            let track_cadence = had_ops && self.cadence.is_enabled();
+            let submitted_at = track_cadence.then(Instant::now);
+            let in_flight_slot = Arc::clone(&self.cadence.in_flight_submits);
+            let in_flight_at_submit = in_flight_slot.fetch_add(1, Ordering::AcqRel) + 1;
             // wgpu maintains the device here: it destroys buffers whose work
             // has finished and runs the callbacks of finished submissions.
             let started = self.counters.clock();
@@ -1075,8 +1396,29 @@ impl WgpuContext {
                 timer.submitted(&mut pending.times);
             }
             let tracker = memory.clone();
-            self.queue
-                .on_submitted_work_done(move || tracker.gpu_completed(serial));
+            if let Some(submitted_at) = submitted_at {
+                let cadence_slot = Arc::clone(&self.cadence.cadence);
+                let limit_slot = Arc::clone(&self.cadence.max_pending_ops);
+                self.queue.on_submitted_work_done(move || {
+                    in_flight_slot.fetch_sub(1, Ordering::AcqRel);
+                    tracker.gpu_completed(serial);
+                    // Ignore slow callbacks whose elapsed time includes queued backlog.
+                    let elapsed = submitted_at.elapsed();
+                    if in_flight_at_submit <= 1 || elapsed <= crate::machine::SLOW_SUBMIT_THRESHOLD
+                    {
+                        let mut guard = cadence_slot.lock().unwrap_or_else(PoisonError::into_inner);
+                        if let Some(c) = guard.as_mut() {
+                            let next = c.observe_flush(elapsed);
+                            limit_slot.store(next, Ordering::Release);
+                        }
+                    }
+                });
+            } else {
+                self.queue.on_submitted_work_done(move || {
+                    in_flight_slot.fetch_sub(1, Ordering::AcqRel);
+                    tracker.gpu_completed(serial);
+                });
+            }
             self.release_idle_buffers();
         }
     }
@@ -1385,5 +1727,89 @@ mod tests {
             "no software fallback adapter found for backends vulkan; check the GPU drivers, \
              or set WGPU_BACKEND to one of vulkan, metal, dx12, gl"
         );
+    }
+
+    #[test]
+    fn peer_ordering_prioritizes_discrete_gpus_dedups_pci_and_keeps_primary_first() {
+        let mk = |device_type, name: &str, pci: &str| PeerKey {
+            backend: wgpu::Backend::Vulkan,
+            device_type,
+            vendor: 0x10de,
+            device: 0x2bb1,
+            name: name.to_owned(),
+            device_pci_bus_id: pci.to_owned(),
+        };
+        let igpu = mk(
+            wgpu::DeviceType::IntegratedGpu,
+            "Intel iGPU",
+            "0000:00:02.0",
+        );
+        let gpu1 = mk(
+            wgpu::DeviceType::DiscreteGpu,
+            "NVIDIA RTX PRO 4500",
+            "0000:42:00.0",
+        );
+        let gpu0 = mk(
+            wgpu::DeviceType::DiscreteGpu,
+            "NVIDIA RTX PRO 4500",
+            "0000:41:00.0",
+        );
+        let gpu0_dup = mk(
+            wgpu::DeviceType::DiscreteGpu,
+            "NVIDIA RTX PRO 4500",
+            "0000:41:00.0",
+        );
+        let cpu = mk(wgpu::DeviceType::Cpu, "llvmpipe", "");
+
+        let peers = vec![
+            igpu.clone(),
+            gpu1.clone(),
+            gpu0.clone(),
+            gpu0_dup,
+            cpu.clone(),
+        ];
+        let ordered = order_peer_indices(&peers, &gpu0, true);
+        // Discrete primary first, then second discrete GPU, then iGPU; duplicate PCI
+        // and CPU rasteriser are both dropped when primary is a hardware GPU.
+        assert_eq!(ordered, vec![2, 1, 0]);
+
+        // Single discrete GPU + llvmpipe with allow_software=true yields only 1 peer
+        // so try_open_pair falls back to two logical contexts on the discrete GPU.
+        let one_gpu = vec![gpu0.clone(), cpu.clone()];
+        assert_eq!(order_peer_indices(&one_gpu, &gpu0, true), vec![0]);
+
+        // Software-only host with allow_software=true retains the CPU adapter.
+        let cpu_only = vec![cpu.clone()];
+        assert_eq!(order_peer_indices(&cpu_only, &cpu, true), vec![0]);
+        assert!(order_peer_indices(&cpu_only, &cpu, false).is_empty());
+    }
+
+    #[test]
+    fn adaptive_cadence_adapts_within_bounds_and_yields_to_env_override() {
+        let pinned = CadenceControl::new(Some("32"));
+        assert_eq!(pinned.current_limit(), 32);
+        assert!(!pinned.enable());
+        assert!(!pinned.is_enabled());
+        assert_eq!(pinned.observe_flush(Duration::from_millis(10)), 32);
+        assert_eq!(pinned.observe_flush(Duration::from_secs(3)), 32);
+
+        let adaptive = CadenceControl::new(None);
+        assert_eq!(adaptive.current_limit(), MAX_PENDING_OPS);
+        assert!(adaptive.enable());
+        assert!(adaptive.is_enabled());
+        assert_eq!(
+            adaptive.current_limit(),
+            crate::machine::INITIAL_OPS_PER_SUBMIT
+        );
+        assert_eq!(adaptive.observe_flush(Duration::from_millis(20)), 8);
+        assert_eq!(adaptive.observe_flush(Duration::from_millis(20)), 12);
+        // Queued backlog (`in_flight > 1`) must not shrink ops_per_submit.
+        assert_eq!(
+            adaptive.observe_flush_with_backlog(Duration::from_secs(2), 2),
+            12
+        );
+        assert_eq!(adaptive.observe_flush(Duration::from_secs(2)), 6);
+        assert_eq!(adaptive.observe_flush(Duration::from_secs(2)), 4);
+        assert_eq!(adaptive.observe_flush(Duration::from_secs(2)), 4);
     }
 }

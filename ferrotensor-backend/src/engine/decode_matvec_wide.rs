@@ -106,6 +106,61 @@ impl DecodeMode {
             Self::default_mode()
         })
     }
+
+    /// Resolves the `M=1` FP16 decode mode from environment overrides
+    /// (`FERROTENSOR_DECODE_MATVEC` or `FERROTENSOR_SKINNY_*`) and, when unset,
+    /// from the calibrated [`HardwareCalibration`](crate::calibrate::HardwareCalibration).
+    pub(super) fn from_env_and_calibration(
+        calibration: Option<&crate::calibrate::HardwareCalibration>,
+    ) -> Self {
+        let skinny_env_set = std::env::vars_os()
+            .any(|(k, v)| k.to_string_lossy().starts_with("FERROTENSOR_SKINNY_") && !v.is_empty());
+        Self::resolve_with_calibration(
+            &|name| std::env::var(name).ok(),
+            skinny_env_set,
+            calibration,
+        )
+    }
+
+    /// Pure resolver for `M=1` FP16 decode mode: explicit env overrides beat
+    /// cached calibration, which beats the built-in default.
+    pub(super) fn resolve_with_calibration(
+        get: &dyn Fn(&str) -> Option<String>,
+        skinny_env_set: bool,
+        calibration: Option<&crate::calibrate::HardwareCalibration>,
+    ) -> Self {
+        if let Some(val) = get(DECODE_MATVEC_ENV).filter(|v| !v.trim().is_empty()) {
+            return Self::parse(Some(&val)).unwrap_or_else(|message| {
+                log::warn!("{message}; the default decode matvec runs");
+                Self::default_mode()
+            });
+        }
+        if skinny_env_set {
+            if let Some(val) = get("FERROTENSOR_SKINNY_MODE").filter(|v| !v.trim().is_empty()) {
+                return Self::parse(Some(&val)).unwrap_or_else(|message| {
+                    log::warn!("{message}; the default decode matvec runs");
+                    Self::default_mode()
+                });
+            }
+            return Self::default_mode();
+        }
+        if let Some(cal) = calibration {
+            match cal.decode_skinny.preferred_m1_f16_mode.trim() {
+                "single" => return Self::Single,
+                "wide" => return Self::Wide,
+                _ => {}
+            }
+        }
+        Self::default_mode()
+    }
+
+    /// Mode name (`"wide"` or `"single"`).
+    pub(super) const fn as_str(self) -> &'static str {
+        match self {
+            Self::Single => "single",
+            Self::Wide => "wide",
+        }
+    }
 }
 
 /// The tile `Auto` gives a decode product with `n` columns and a `dtype`
@@ -292,12 +347,17 @@ impl ComputeEngine {
         if !self.decode_matvec_wide_fits() {
             return false;
         }
+        let mode = if tensors[1].dtype == DType::FP16 {
+            self.decode_mode_f16
+        } else {
+            self.decode_mode
+        };
         let metal = self
             .decode_metal
             .then(|| metal_tile(tensors[1].dtype, n))
             .flatten()
-            .filter(|_| self.decode_mode == DecodeMode::Wide);
-        let Some(tile) = metal.or_else(|| auto_tile(self.decode_mode, tensors[1].dtype, n)) else {
+            .filter(|_| mode == DecodeMode::Wide);
+        let Some(tile) = metal.or_else(|| auto_tile(mode, tensors[1].dtype, n)) else {
             return false;
         };
         self.matvec_decode_wide(ctx, (k, n), tensors, tile, ep)
@@ -600,5 +660,73 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn calibrated_m1_f16_decode_mode_seeds_default_and_yields_to_env() {
+        use crate::calibrate::{
+            AttentionFusionCalibration, DecodeSkinnyCalibration, HardwareCalibration,
+            MatrixCoresCalibration, MemoryRoofline, CALIBRATION_SCHEMA_VERSION,
+        };
+        let cal = HardwareCalibration {
+            schema_version: CALIBRATION_SCHEMA_VERSION,
+            ferrotensor_version: env!("CARGO_PKG_VERSION").to_owned(),
+            adapter_name: "GPU".to_owned(),
+            vendor_id: 0x10de,
+            device_id: 1,
+            driver: "drv".to_owned(),
+            backend: "Vulkan".to_owned(),
+            memory_roofline: MemoryRoofline {
+                vram_gbps: 500.0,
+                l2_gbps: 1200.0,
+                reduction_gbps: 400.0,
+                reduction_gelem_per_s: 100.0,
+                subgroup_size: Some(32),
+                large_buffer_bytes: 64 << 20,
+                l2_buffer_bytes: 1 << 20,
+            },
+            matrix_cores: MatrixCoresCalibration {
+                coop_available: true,
+                peak_tflops: 50.0,
+                buckets: Vec::new(),
+            },
+            decode_skinny: DecodeSkinnyCalibration {
+                preferred_m1_f16_mode: "single".to_owned(),
+                buckets: Vec::new(),
+            },
+            attention_fusion: AttentionFusionCalibration {
+                qkv_fuse_min_rows: Some(256),
+                gate_up_fuse_max_width_by_rows: std::collections::BTreeMap::new(),
+                flash_rows: 32,
+                flash_coop_preferred: true,
+                buckets: Vec::new(),
+            },
+            multi_card_exchange: None,
+            calibration_seconds: 1.0,
+        };
+
+        let none = |_: &str| None;
+        // Without env overrides, calibration selects `Single`.
+        assert_eq!(
+            DecodeMode::resolve_with_calibration(&none, false, Some(&cal)),
+            DecodeMode::Single
+        );
+        // Explicit `FERROTENSOR_DECODE_MATVEC=wide` overrides calibration.
+        let wide_env = |name: &str| {
+            if name == DECODE_MATVEC_ENV {
+                Some("wide".to_owned())
+            } else {
+                None
+            }
+        };
+        assert_eq!(
+            DecodeMode::resolve_with_calibration(&wide_env, false, Some(&cal)),
+            DecodeMode::Wide
+        );
+        // Any `FERROTENSOR_SKINNY_*` env override prevents calibration override.
+        assert_eq!(
+            DecodeMode::resolve_with_calibration(&none, true, Some(&cal)),
+            DecodeMode::Wide
+        );
     }
 }
