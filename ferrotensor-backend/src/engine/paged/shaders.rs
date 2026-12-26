@@ -106,6 +106,7 @@ impl Variant {
         .collect();
         let shape = shape.trim_end();
         include_str!("../../shaders/paged_attention.wgsl")
+            .replace("\r\n", "\n")
             .replace("%PA_SHAPE%", shape)
             .replace("%PA_KV%", loads(self.half))
             .replace("%PA_QUERIES%\n", &self.queries())

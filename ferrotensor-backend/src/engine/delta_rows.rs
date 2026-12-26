@@ -164,6 +164,7 @@ impl DeltaShape {
         });
         let store = lines(&|n| format!("        dd_state[after + {n}u] = s_{n};"));
         include_str!("../shaders/delta_rows.wgsl")
+            .replace("\r\n", "\n")
             .replace("%DR_SHAPE%", &shape)
             .replace("%DR_LOAD%\n", &load)
             .replace("%DR_SEEN%\n", &seen)

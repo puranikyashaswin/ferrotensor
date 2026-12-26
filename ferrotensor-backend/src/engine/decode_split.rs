@@ -351,6 +351,15 @@ const SUMS: &str = "\
 
 /// The WGSL of the split kernels for `v`, which is a module of its own.
 pub(super) fn source(v: Variant) -> String {
+    source_from(
+        include_str!("../shaders/flash_attention_decode_split.wgsl"),
+        v,
+    )
+}
+
+/// Renders `template` (normalising CRLF line endings from Windows checkouts)
+/// into the WGSL module of `v`.
+fn source_from(template: &str, v: Variant) -> String {
     let shape: Vec<String> = [
         ("G", v.heads),
         ("R", v.share),
@@ -374,7 +383,8 @@ pub(super) fn source(v: Variant) -> String {
             format!("{free}{}", SUMS.replace("%FIRST%", &format!("{first}u")))
         })
         .collect();
-    include_str!("../shaders/flash_attention_decode_split.wgsl")
+    template
+        .replace("\r\n", "\n")
         .replace("%FDS_SHAPE%", &shape.join("\n"))
         .replace("%FDS_KV%", if v.half { KV_F16 } else { KV_F32 })
         .replace("%FDS_SUMS%\n", &sums)
@@ -963,5 +973,22 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn split_shader_template_handles_crlf_line_endings() {
+        let crlf =
+            include_str!("../shaders/flash_attention_decode_split.wgsl").replace('\n', "\r\n");
+        let Some(v) = Variant::of((4, 2, 64), 1, false, 32_768) else {
+            panic!("variant fits 32 KiB");
+        };
+        let src = super::source_from(&crlf, v);
+        assert!(!src.contains("%FDS"), "a placeholder is left after CRLF");
+        assert!(!src.contains('\r'), "CR left in rendered WGSL");
+        validate(
+            &src,
+            "split decode attention from CRLF template",
+            naga::valid::Capabilities::empty(),
+        );
     }
 }
