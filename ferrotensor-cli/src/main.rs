@@ -3694,7 +3694,7 @@ async fn train_with_flag(
             }
             if let Some((_, kept)) = best_save {
                 eprintln!(
-                    "best:   step {}, eval loss {:.4}, saved",
+                    "best:   step {}, eval loss {:.4}, saving",
                     kept.step, kept.eval_loss
                 );
             }
