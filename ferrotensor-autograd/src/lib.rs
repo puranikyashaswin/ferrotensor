@@ -27,6 +27,8 @@ pub use fused::{
 };
 mod muon;
 pub use muon::{is_muon_param, muon_scale, Muon, MuonCheckpoint, MUON_MOMENTUM};
+mod sram_loop;
+pub use sram_loop::SramLoopOp;
 
 thread_local! {
     static GRAD_ENABLED: Cell<bool> = const { Cell::new(true) };
