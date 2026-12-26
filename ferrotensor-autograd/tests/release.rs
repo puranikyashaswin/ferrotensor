@@ -230,23 +230,78 @@ fn a_tensor_with_two_consumers_peaks_at_the_hand_computed_bytes() {
 
 #[test]
 #[ignore = "needs a GPU"]
-fn ops_that_need_no_gradient_are_released_before_the_first_gradient() {
+fn ops_that_need_no_gradient_save_nothing() {
+    let Gpu(ctx, engine) = gpu();
+    let memory = ctx.memory();
+    let run = |mode| {
+        empty_pool();
+        let base = memory.live_bytes();
+        let x = frozen(&[N], 0.1);
+        let p = leaf(&[N], 0.7);
+        // The second product reads the first one, and no backward ever will.
+        let h = Tensor::mul(&Tensor::mul(&x, &x, engine), &x, engine);
+        assert!(!h.requires_grad && h.creator.is_some());
+        let y = Tensor::mul(&h, &p, engine);
+        drop(h);
+        let before = memory.live_bytes() - base;
+        memory.reset_peak();
+        backward(&y, mode);
+        // Walks through the ops that saved nothing.
+        y.zero_grad_graph();
+        assert!(p.grad.borrow().is_none());
+        (before, memory.peak_live_bytes() - base)
+    };
+    // x, p, h and y, then the seed and two gradients.
+    assert_eq!(run(Mode::Keep), (4 * S, 7 * S));
+    assert_eq!(run(Mode::Release), (4 * S, 7 * S));
+}
+
+/// A caller may ask for a gradient after the op ran without one: the op has
+/// nothing to pass on, and the other gradients are as before.
+#[test]
+#[ignore = "needs a GPU"]
+fn a_gradient_asked_for_later_ends_at_an_op_that_saved_nothing() {
+    let Gpu(_, engine) = gpu();
+    let run = |mode, requires_grad| {
+        let x = frozen(&[N], 0.1);
+        let p = leaf(&[N], 0.7);
+        let h = Tensor {
+            requires_grad,
+            ..Tensor::mul(&x, &x, engine)
+        };
+        backward(&Tensor::mul(&h, &p, engine), mode);
+        assert!(x.grad.borrow().is_none() && h.grad.borrow().is_none());
+        grad_bits(&[p])
+    };
+    let expected = run(Mode::Keep, false);
+    assert_eq!(run(Mode::Keep, true), expected);
+    assert_eq!(run(Mode::Release, true), expected);
+}
+
+#[test]
+#[ignore = "needs a GPU"]
+fn ops_behind_a_detached_tensor_are_released_before_the_first_gradient() {
     let Gpu(ctx, engine) = gpu();
     let memory = ctx.memory();
     let peak = |mode| {
         empty_pool();
         let base = memory.live_bytes();
-        let x = frozen(&[N], 0.1);
-        let p = leaf(&[N], 0.7);
-        // The second product saves the first one: an activation no backward
-        // ever reads.
-        let h = Tensor::mul(&Tensor::mul(&x, &x, engine), &x, engine);
-        let y = Tensor::mul(&h, &p, engine);
-        assert!(!h.requires_grad && h.creator.is_some());
-        drop(h);
+        let leaves = [leaf(&[N], 0.1), leaf(&[N], 0.7)];
+        let [x, p] = &leaves;
+        let h = Tensor::mul(&Tensor::mul(x, x, engine), x, engine);
+        let detached = Tensor {
+            requires_grad: false,
+            ..h
+        };
+        let y = Tensor::mul(&detached, p, engine);
+        drop(detached);
         memory.reset_peak();
         backward(&y, mode);
-        (memory.peak_live_bytes() - base, grad_bits(&[p]))
+        assert!(x.grad.borrow().is_none());
+        (
+            memory.peak_live_bytes() - base,
+            grad_bits(std::slice::from_ref(p)),
+        )
     };
     // x, p, x * x, h, y, the seed and two gradients.
     let (kept, kept_grad) = peak(Mode::Keep);
@@ -441,6 +496,28 @@ fn a_released_graph_is_an_error_and_never_a_leaf() {
     // A new op on a released graph's output meets the same error.
     let z = Tensor::silu(&y, engine);
     assert_eq!(z.backward_release(engine), Err(GraphReleased));
+}
+
+/// The inputs of a checkpointed op do not show the weights its computation
+/// captured, so a frozen input must not make its release look harmless.
+#[test]
+#[ignore = "needs a GPU"]
+fn a_released_checkpoint_of_a_frozen_input_is_an_error() {
+    let Gpu(_, engine) = gpu();
+    let (x, p) = (frozen(&[N], 0.1), leaf(&[N], 0.7));
+    let captured = p.clone();
+    let y = checkpoint_with_params(
+        vec![x],
+        std::slice::from_ref(&p),
+        move |i, e| vec![Tensor::mul(&i[0], &captured, e)],
+        engine,
+    )
+    .pop()
+    .expect("one output");
+    y.backward_release(engine).expect("a fresh graph");
+    let once = grad_bits(std::slice::from_ref(&p));
+    assert_eq!(y.backward_release(engine), Err(GraphReleased));
+    assert_eq!(grad_bits(&[p]), once);
 }
 
 #[test]

@@ -179,7 +179,8 @@ impl Tensor {
     ///
     /// The graph owns the node from here on:
     /// [`backward_release`](Self::backward_release) drops it as soon as it has
-    /// run, and with it every tensor that only the node still held.
+    /// run, and with it every tensor that only the node still held. A node
+    /// with no input that requires a gradient never runs and is dropped here.
     pub fn with_creator(
         ctx: Arc<WgpuContext>,
         data: UnifiedTensor,
@@ -203,7 +204,15 @@ impl Tensor {
         let creator = if creator.recorded().is_some() {
             creator
         } else {
-            Arc::new(RecordedNode::new(creator, computation))
+            // Backward never runs an op whose inputs require no gradient, so
+            // nothing reads what it saved. A checkpointed op is no such op:
+            // it may train tensors its computation captured.
+            let unread = !requires_grad && computation.is_none();
+            let op = RecordedNode::new(creator, computation);
+            if unread {
+                op.release();
+            }
+            Arc::new(op)
         };
         Tensor {
             data: Arc::new(data),

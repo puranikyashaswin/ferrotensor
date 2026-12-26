@@ -117,7 +117,7 @@ pub struct RecordedNode {
     keep: Cell<bool>,
     /// The computation of a checkpointed op. It lives as long as the graph,
     /// released or not, as do the tensors it captured.
-    _replay: Option<Arc<dyn CheckpointFn>>,
+    replay: Option<Arc<dyn CheckpointFn>>,
 }
 
 enum State {
@@ -148,7 +148,7 @@ impl RecordedNode {
             serial,
             state: RefCell::new(State::Live(node)),
             keep: Cell::new(false),
-            _replay: replay,
+            replay,
         }
     }
 
@@ -161,6 +161,18 @@ impl RecordedNode {
         }
     }
 
+    /// Whether the op was released and none of its inputs requires a gradient,
+    /// so that running it backward would compute nothing. Never true for a
+    /// checkpointed op: it may train tensors its inputs do not show.
+    fn saved_nothing(&self) -> bool {
+        match &*self.state.borrow() {
+            State::Live(_) => false,
+            State::Released(inputs) => {
+                self.replay.is_none() && !inputs.iter().any(|input| input.requires_grad)
+            }
+        }
+    }
+
     fn edges(&self) -> Vec<Edge> {
         match &*self.state.borrow() {
             State::Live(node) => node.inputs().iter().map(Edge::of).collect(),
@@ -169,7 +181,7 @@ impl RecordedNode {
     }
 
     /// Drops the node with everything it saved, unless the op is kept.
-    fn release(&self) {
+    pub(crate) fn release(&self) {
         if self.keep.get() || self.live().is_none() {
             return;
         }
@@ -259,7 +271,7 @@ pub(crate) fn backward(
     let sorted = topological_order(root.clone());
     let is_released = |edge: &Edge| {
         let op = edge.creator.as_ref().and_then(|node| node.recorded());
-        op.is_some_and(|op| op.live().is_none())
+        op.is_some_and(|op| op.live().is_none() && !op.saved_nothing())
     };
     if sorted.iter().any(|e| e.requires_grad && is_released(e)) {
         return Err(GraphReleased);
@@ -281,8 +293,9 @@ pub(crate) fn backward(
         }
     };
 
-    // An op that requires no gradient never runs backward, so what it saved
-    // is free before the first gradient is allocated.
+    // An op reached only through a tensor whose `requires_grad` the caller
+    // turned off never runs backward, so what it saved is free before the
+    // first gradient is allocated. Ops that never needed one saved nothing.
     for edge in sorted.iter().filter(|edge| !edge.requires_grad) {
         if let Some(creator) = &edge.creator {
             done(creator);
@@ -308,6 +321,9 @@ pub(crate) fn backward(
             done(creator);
             continue;
         };
+        if creator.recorded().is_some_and(RecordedNode::saved_nothing) {
+            continue;
+        }
         if creator.backward_accumulate(&grad, engine) {
             done(creator);
             continue;
