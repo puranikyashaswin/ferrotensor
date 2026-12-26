@@ -8,7 +8,7 @@
 //! (act16_extra.wgsl). It is built on the first 16-bit dispatch, and only on a
 //! device with `SHADER_F16`. The `dtype` of the operands picks the module.
 
-use super::{immediate_params, uniform, Arg, ComputeEngine, Kernel, LazyKernel};
+use super::{groups64, immediate_params, uniform, Arg, ComputeEngine, Kernel, LazyKernel};
 use crate::{DType, UnifiedTensor, WgpuContext};
 use std::sync::OnceLock;
 
@@ -59,6 +59,10 @@ pub(super) struct Act16 {
     pub(super) gather_rows: LazyKernel,
     /// `embedding_scatter` into the gradient of f16 activations.
     pub(super) scatter_rows: LazyKernel,
+    /// The cast of f32 values to f16 activations.
+    to_f16: LazyKernel,
+    /// The cast of f16 activations to f32.
+    to_f32: LazyKernel,
 }
 
 impl Act16 {
@@ -68,6 +72,8 @@ impl Act16 {
             module: OnceLock::new(),
             gather_rows: LazyKernel::new("embedding_gather_act"),
             scatter_rows: LazyKernel::new("embedding_scatter_act"),
+            to_f16: LazyKernel::new("cast_f32_to_f16"),
+            to_f32: LazyKernel::new("cast_f16_to_f32"),
         }
     }
 }
@@ -177,6 +183,74 @@ impl ComputeEngine {
             entries.push((ACT_PARAMS_BINDING, count));
         }
         self.run(ctx, kernel, &entries, groups);
+    }
+
+    /// Writes into `dst`, f16 activations, the values of `src`, f32: each is
+    /// rounded to the nearest half, ties to even, and one above 65504 in size
+    /// becomes infinity with its sign.
+    ///
+    /// # Errors
+    ///
+    /// When `src` is not f32 or `dst` not f16, when they do not hold as many
+    /// values, and on a device without `SHADER_F16`. Nothing is dispatched
+    /// then.
+    pub fn cast_to_f16(
+        &self,
+        ctx: &WgpuContext,
+        src: &UnifiedTensor,
+        dst: &UnifiedTensor,
+    ) -> Result<(), String> {
+        let dtypes = [DType::FP32, DType::FP16];
+        self.cast(ctx, &self.act16.to_f16, src, dst, dtypes)
+    }
+
+    /// Writes into `dst`, f32, the values of `src`, f16 activations. Every half
+    /// is exact in f32.
+    ///
+    /// # Errors
+    ///
+    /// As [`cast_to_f16`](Self::cast_to_f16), for an f16 `src` and an f32
+    /// `dst`.
+    pub fn cast_to_f32(
+        &self,
+        ctx: &WgpuContext,
+        src: &UnifiedTensor,
+        dst: &UnifiedTensor,
+    ) -> Result<(), String> {
+        let dtypes = [DType::FP16, DType::FP32];
+        self.cast(ctx, &self.act16.to_f32, src, dst, dtypes)
+    }
+
+    /// Records the cast `kernel` from `src` to `dst`, which must have the
+    /// dtypes `want`.
+    fn cast(
+        &self,
+        ctx: &WgpuContext,
+        kernel: &LazyKernel,
+        src: &UnifiedTensor,
+        dst: &UnifiedTensor,
+        want: [DType; 2],
+    ) -> Result<(), String> {
+        let got = [src.dtype, dst.dtype];
+        if got != want {
+            return Err(format!("this cast goes {want:?} and got {got:?}"));
+        }
+        let n = src.shape.iter().product::<usize>();
+        let room = dst.shape.iter().product::<usize>();
+        if n != room {
+            return Err(format!(
+                "a cast of {n} values needs a dst of {n}, not {room}"
+            ));
+        }
+        let half = if src.dtype == DType::FP16 { src } else { dst };
+        let store = self.store_of(&[half], &[])?;
+        if n == 0 {
+            return Ok(());
+        }
+        let params = uniform(ctx, bytemuck::cast_slice(&[n as u32, 0u32, 0u32, 0u32]));
+        let entries: [(u32, &dyn Arg); 3] = [(0, src.buffer()), (1, dst.buffer()), (2, &params)];
+        self.run_act(ctx, store, kernel, &entries, None, groups64(n));
+        Ok(())
     }
 
     /// This engine as on a device without `SHADER_F16`, for tests of what a

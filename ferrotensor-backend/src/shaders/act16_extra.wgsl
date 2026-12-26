@@ -46,3 +46,27 @@ fn embedding_scatter_act(@builtin(global_invocation_id) gid: vec3<u32>, @builtin
     }
     sc_out[i] = act_store(sum);
 }
+
+// The two casts between f32 and f16 activations. The store to f16 is the
+// checked one of every kernel here; every half is exact in f32.
+@group(0) @binding(0) var<storage, read> wide_in: array<f32>;
+@group(0) @binding(1) var<storage, read_write> half_out: array<ACT>;
+@group(0) @binding(2) var<uniform> narrow_params: vec4<u32>; // values, 0, 0, 0
+
+@compute @workgroup_size(64)
+fn cast_f32_to_f16(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>) {
+    let i = gid.x + gid.y * nwg.x * 64u;
+    if (i >= narrow_params.x) { return; }
+    half_out[i] = act_store(wide_in[i]);
+}
+
+@group(0) @binding(0) var<storage, read> half_in: array<ACT>;
+@group(0) @binding(1) var<storage, read_write> wide_out: array<f32>;
+@group(0) @binding(2) var<uniform> widen_params: vec4<u32>; // values, 0, 0, 0
+
+@compute @workgroup_size(64)
+fn cast_f16_to_f32(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>) {
+    let i = gid.x + gid.y * nwg.x * 64u;
+    if (i >= widen_params.x) { return; }
+    wide_out[i] = act_load(half_in[i]);
+}

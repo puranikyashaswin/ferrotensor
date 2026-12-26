@@ -122,6 +122,54 @@ fn stored(v: f64) -> u16 {
     f16::from_f32(v).to_bits()
 }
 
+/// The inputs of the cast to f16: every half, the midpoint of every two
+/// neighbouring halves with the f32 values on both sides of it, the edges of
+/// the range, and bit patterns from all over f32 and from the range of the
+/// halves. An odd number of them.
+fn cast_inputs() -> Vec<f32> {
+    let half = |bits: u16| f16::from_bits(bits).to_f32();
+    let mut inputs: Vec<f32> = (0..=u16::MAX).map(half).collect();
+    // Below 0x7bff and 0xfbff, the largest halves, every next one is finite.
+    for bits in (0..0x7bff_u16).chain(0x8000..0xfbff) {
+        let mid = (half(bits) + half(bits + 1)) / 2.0;
+        inputs.extend([mid.next_down(), mid, mid.next_up()]);
+    }
+    let edges = [
+        65504.0,
+        65504.0_f32.next_up(),
+        65505.0,
+        65520.0_f32.next_down(),
+        65520.0,
+        65536.0,
+        1e6,
+        f32::MAX,
+        f32::INFINITY,
+        f32::MIN_POSITIVE,
+        f32::from_bits(1),
+        2.0f32.powi(-26),
+        2.0f32.powi(-25),
+        2.0f32.powi(-25).next_up(),
+        f32::NAN,
+    ];
+    inputs.extend(edges.iter().flat_map(|&v| [v, -v]));
+    let mut s = 0x9e37_79b9_7f4a_7c15_u64;
+    for _ in 0..50_000 {
+        s = s
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        inputs.push(f32::from_bits((s >> 32) as u32));
+        // A biased exponent from 100 to 143: 2^-27 to 2^16.
+        let sign = ((s >> 63) as u32) << 31;
+        let exponent = (100 + (s >> 40) as u32 % 44) << 23;
+        let mantissa = (s >> 8) as u32 & 0x007f_ffff;
+        inputs.push(f32::from_bits(sign | exponent | mantissa));
+    }
+    if inputs.len().is_multiple_of(2) {
+        inputs.push(1.0);
+    }
+    inputs
+}
+
 /// How far a stored value may be from the reference.
 #[derive(Clone, Copy)]
 enum Bound<'a> {
@@ -1051,6 +1099,45 @@ impl Cases<'_> {
         self.check("embedding_scatter_act", &table_grad, &want, Bound::Same);
     }
 
+    /// The two casts, against `half`: the store to f16 is its rounding, with
+    /// infinity for every size above 65504.
+    fn casts(&mut self) {
+        let data = cast_inputs();
+        let wide = UnifiedTensor::new(self.ctx, &data, &[data.len()]);
+        let out = self.out(&[data.len()]);
+        self.engine.cast_to_f16(self.ctx, &wide, &out).unwrap();
+        let want: Vec<f64> = data.iter().map(|&v| f64::from(v)).collect();
+        self.check("cast_f32_to_f16", &out, &want, Bound::Same);
+
+        // Every half, and an odd number of them around the largest.
+        let all: Vec<u16> = (0..=u16::MAX).collect();
+        for part in [&all[..], &all[0x7b00..0x7b00 + N]] {
+            let halves = UnifiedTensor::from_f16_bits(self.ctx, part, &[part.len()]);
+            let out = UnifiedTensor::empty(self.ctx, &[part.len()]);
+            self.engine.cast_to_f32(self.ctx, &halves, &out).unwrap();
+            let got = pollster::block_on(out.to_vec(self.ctx)).unwrap();
+            assert_eq!(got.len(), part.len());
+            // Bit for bit, so that the sign of zero counts.
+            let wrong = part
+                .iter()
+                .zip(&got)
+                .filter(|&(&bits, got)| {
+                    let want = f16::from_bits(bits).to_f32();
+                    if want.is_nan() {
+                        !got.is_nan()
+                    } else {
+                        got.to_bits() != want.to_bits()
+                    }
+                })
+                .count();
+            if wrong != 0 {
+                self.wrong
+                    .push(format!("cast_f16_to_f32: {wrong} of {} wrong", part.len()));
+            }
+        }
+        self.ran.push("cast_f16_to_f32");
+    }
+
     fn exp_gates(&mut self) {
         const HEADS: usize = 5;
         const SHAPE: [usize; 2] = [207, HEADS];
@@ -1127,6 +1214,7 @@ fn f16_kernels_match_the_host_reference() {
         cases.scaling();
         cases.packing();
         cases.embeddings();
+        cases.casts();
         cases.exp_gates();
         assert!(engine.act16_module_built());
         assert!(
@@ -1207,5 +1295,26 @@ fn a_store_out_of_range_is_infinity_and_edge_values_keep_their_bits() {
             "rms_norm NaN: {:#06x}",
             got[5]
         );
+
+        // The cast, and the cast back to f32.
+        let a = [1e6, -1e6, 65504.0, tiny, -0.0, f32::NAN];
+        let out = cases.out(&[6]);
+        engine
+            .cast_to_f16(&ctx, &UnifiedTensor::new(&ctx, &a, &[6]), &out)
+            .unwrap();
+        let got = cases.halves(&out);
+        assert_eq!(
+            got[..5],
+            [0x7c00, 0xfc00, 0x7bff, 0x0001, 0x8000],
+            "cast_f32_to_f16"
+        );
+        assert!(f16::from_bits(got[5]).is_nan(), "cast NaN: {:#06x}", got[5]);
+        let back = UnifiedTensor::empty(&ctx, &[6]);
+        engine.cast_to_f32(&ctx, &out, &back).unwrap();
+        let got = pollster::block_on(back.to_vec(&ctx)).unwrap();
+        let bits: Vec<u32> = got[..5].iter().map(|v| v.to_bits()).collect();
+        let want = [f32::INFINITY, f32::NEG_INFINITY, 65504.0, tiny, -0.0];
+        assert_eq!(bits, want.map(f32::to_bits), "cast_f16_to_f32");
+        assert!(got[5].is_nan(), "cast back NaN: {}", got[5]);
     }
 }
