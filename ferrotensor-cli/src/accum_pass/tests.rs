@@ -210,6 +210,21 @@ pub(super) fn inject_fault(ctx: &WgpuContext) {
     }
 }
 
+/// The processes of a `--world-size` run write one metrics.jsonl, so one that
+/// starts again must not cut off what the others wrote in the meantime.
+#[test]
+fn starting_again_keeps_the_rows_of_other_processes() {
+    let name = format!("ferrotensor-pack-rows-{}.jsonl", std::process::id());
+    let metrics = std::env::temp_dir().join(name);
+    for (processes, kept) in [(1, "old\n"), (2, "old\nnew\n")] {
+        std::fs::write(&metrics, "old\nnew\n").expect("write the rows");
+        cut_rows_of_failed_run(&metrics, 4, processes).expect("cut the rows");
+        let rows = std::fs::read_to_string(&metrics).expect("read the rows");
+        assert_eq!(rows, kept, "{processes} processes");
+    }
+    std::fs::remove_file(&metrics).expect("remove the rows");
+}
+
 /// The `train` arguments the command line `train` followed by `rest` gives.
 fn train_args(rest: &[&str]) -> TrainArgs {
     use clap::Parser;

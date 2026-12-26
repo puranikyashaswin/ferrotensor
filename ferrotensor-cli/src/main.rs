@@ -2694,10 +2694,7 @@ async fn train(args: TrainArgs) -> Result<TrainSummary> {
         Err(e) if e.is::<accum_pass::FirstPassFailed>() => {
             eprintln!("{e}\nstarting the run again with one batch per pass");
             // The run that starts again writes these rows anew.
-            fs::OpenOptions::new()
-                .write(true)
-                .open(&metrics)?
-                .set_len(rows)?;
+            accum_pass::cut_rows_of_failed_run(&metrics, rows, again.world_size)?;
             again.batches_per_pass = accum_pass::PerPass::AfterFailure;
             train_with_flag(again, &interrupted, false).await
         }

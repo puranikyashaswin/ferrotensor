@@ -975,6 +975,23 @@ pub(crate) fn guard_first_step<T>(
     Err(FirstPassFailed { per_pass, why }.into())
 }
 
+/// Cuts `metrics.jsonl` back to its `rows` bytes from before a run that is
+/// about to start again. Several `processes` share the file, so then nothing is
+/// cut: the others' rows stay, and an `eval before` row of the failed try.
+pub(crate) fn cut_rows_of_failed_run(
+    metrics: &Path,
+    rows: u64,
+    processes: usize,
+) -> std::io::Result<()> {
+    if processes > 1 {
+        return Ok(());
+    }
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(metrics)?
+        .set_len(rows)
+}
+
 #[cfg(test)]
 #[allow(clippy::expect_used, clippy::panic)]
 mod tests;
