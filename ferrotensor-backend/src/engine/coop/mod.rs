@@ -40,6 +40,13 @@ use std::time::Instant;
 
 mod autotune;
 mod autotune_cache;
+#[cfg(any(
+    windows,
+    target_os = "linux",
+    target_os = "android",
+    target_os = "freebsd",
+    target_os = "netbsd",
+))]
 mod bytes;
 mod codes;
 #[cfg(test)]
@@ -534,6 +541,13 @@ impl Coop {
     }
 
     /// Whether loops stand in for the cooperative matrices.
+    #[cfg(any(
+        windows,
+        target_os = "linux",
+        target_os = "android",
+        target_os = "freebsd",
+        target_os = "netbsd",
+    ))]
     fn emulated(&self) -> bool {
         #[cfg(test)]
         return self.emulated;
@@ -576,15 +590,24 @@ impl Coop {
             if self.emulated {
                 src = emulate::emulated(&src);
             }
-            let eight = matches!(
-                key.weight,
-                WeightKind::Q4Codes {
-                    rows: Rows::Eight,
-                    ..
+            #[cfg(any(
+                windows,
+                target_os = "linux",
+                target_os = "android",
+                target_os = "freebsd",
+                target_os = "netbsd",
+            ))]
+            {
+                let eight = matches!(
+                    key.weight,
+                    WeightKind::Q4Codes {
+                        rows: Rows::Eight,
+                        ..
+                    }
+                );
+                if eight && !self.emulated() {
+                    return Arc::new(bytes::kernel(ctx, &src, self.immediates));
                 }
-            );
-            if eight && !self.emulated() {
-                return Arc::new(bytes::kernel(ctx, &src, self.immediates));
             }
             let checks = if unchecked {
                 ShaderChecks {
