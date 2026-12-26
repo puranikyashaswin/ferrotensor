@@ -9,12 +9,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 - `ferrotensor train` and `finetune` take `--optimizer muon` when base weights train (`--train-modules` other than `lora`), `--optim` is another spelling of `--optimizer` on them and on `pretrain`, and `--muon-lr` (default 0.02) sets the rate of the hidden matrices. `ferrotensor_autograd` gains `MUON_LR` and `Muon::set_muon_lr`, and `ferrotensor_backend` gains `MuonKernels`.
+- `ferrotensor pretrain --no-tie-embeddings` gives the output head weights of its own, and `plan --task pretrain --no-tie-embeddings` plans that model.
+- `ferrotensor-graph`: `Linear::shared` makes a head that reads a trainable embedding table as its transpose, and `Lfm2ModelBuilder::with_shared_head` builds a model without `lm_head.weight` that way.
+- `ferrotensor-trainer` (`pretrain`): `write_random_tied_llama` and `LlamaSize::tied_parameters`.
 
 ### Changed
 - Muon steps as its author's implementation does: the orthogonalised update times `sqrt(max(1, out / in))` at Muon's own learning rate (0.02 by default), in place of `0.2 * sqrt(max(rows, cols))` at `--lr`. With `--optimizer muon`, `--lr` is now the rate of the AdamW side only, defaults to 3e-4 and must be above 0 (else exit code 2), since the matrices follow its schedule as a share of it; `Muon` refuses a step on matrices when the rate it was made with is not above 0. `muon_scale(inputs, outputs)` now returns `sqrt(max(1, outputs / inputs))`. A saved momentum resumes as before. The Muon figures in `benchmarks/RESULTS.md` were measured with the earlier step.
 - Muon takes every 2-D hidden weight with at least two rows and columns, by its shape and the parts of its name (embeddings, norms, routers, gates, heads, classifiers, convolutions and LoRA factors stay with AdamW), where it took the `model.layers.*_proj` weights only; GPT-2's `mlp.c_fc` is now included.
 - The Muon step reads nothing back from the GPU, holds its Newton-Schulz scratch only during the step, and returns an error from its AdamW side instead of dropping it.
 - `MuonCheckpoint` records `base_lr`, the rate the schedule is read against, and loading restores both rates, so a resumed `Muon` that steps before a schedule sets a rate keeps the saved share; a state without it still loads and is read against the resumed rate. The new field can break code that builds a `MuonCheckpoint` field by field.
+- `ferrotensor pretrain` ties the embedding table and the output head by default: one tensor, trained on the sum of both gradients, saved once, with `tie_word_embeddings` true in `config.json`. A model has vocabulary x width fewer parameters, and `--params` picks other shapes: at vocabulary 8192, `--params 100m` builds 11 layers where it built 10. `--resume` of an earlier run keeps its head.
+- The memory check and `plan --task pretrain` count a tied table once. At vocabulary 8192 `--params 1b --precision f16-mixed` is now estimated to need 23,375 MiB, so on a 23,028 MiB budget it is refused; with `--no-tie-embeddings` it needs 22,868 MiB as before. The refusal of a new tied `--params` run that fits with `--no-tie-embeddings` says so.
+- A checkpoint of a tied full training run holds no `lm_head.weight`. `train --resume`, `--lora` and the other commands that read it apply the table to the head.
 
 ## [0.7.6] - 2026-12-26
 
