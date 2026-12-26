@@ -1,6 +1,6 @@
 use crate::model_builder::Architecture;
 use crate::{Attention, FuseChoice, FusedMode, KVCacheLayer, Linear, RMSNorm, Tensor, MLP};
-use ferrotensor_backend::{ComputeEngine, DType, MemoryCategory, UnifiedTensor};
+use ferrotensor_backend::{segment_mask, ComputeEngine, DType, MemoryCategory, UnifiedTensor};
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -105,6 +105,9 @@ struct PackedRows {
     batch: usize,
     seq: usize,
     rows: Arc<[u32]>,
+    /// The segment table of those rows, when attention runs on them as one
+    /// sequence (see [`Lfm2Model::with_segment_attention`]).
+    segments: Option<Tensor>,
 }
 
 impl PackedRows {
@@ -124,6 +127,7 @@ impl PackedRows {
             batch: lens.len(),
             seq,
             rows: rows.into(),
+            segments: None,
         })
     }
 
@@ -283,8 +287,9 @@ impl Lfm2Block {
     /// on the right, laid out as `packed` says. Every op runs on the real
     /// rows but RoPE and flash attention, which run on the padded `[batch,
     /// seq]` layout with zeros at the pads (attention is causal, so no real
-    /// row attends to a pad; see [`Attention::forward_rows`]). `None` for a
-    /// conv block, or for rows that are not `f32`.
+    /// row attends to a pad; see [`Attention::forward_rows`]); with a segment
+    /// table attention runs on the real rows too. `None` for a conv block,
+    /// or for rows that are not `f32`.
     fn forward_packed(
         &self,
         engine: &ComputeEngine,
@@ -316,7 +321,8 @@ impl Lfm2Block {
         };
         let n = normed.unwrap_or_else(|| self.operator_norm.forward(engine, x));
         let layout = (packed.batch, packed.seq, &packed.rows[..]);
-        let delta = attn.forward_rows(engine, &n, layout, dropout_seed)?;
+        let segments = packed.segments.as_ref();
+        let delta = attn.forward_rows(engine, &n, layout, segments, dropout_seed)?;
         Some(self.mlp_residual(engine, x, &delta, next))
     }
 
@@ -545,6 +551,9 @@ pub struct Lfm2Model {
     /// Recompute each block in backward instead of keeping its activations
     /// (see [`with_block_checkpointing`](Self::with_block_checkpointing)).
     checkpoint_blocks: bool,
+    /// Attention of a packed batch runs on the real rows too (see
+    /// [`with_segment_attention`](Self::with_segment_attention)).
+    segment_attention: bool,
 }
 
 impl Lfm2Model {
@@ -572,6 +581,7 @@ impl Lfm2Model {
             embed_host: RefCell::new(None),
             architecture: Architecture::Lfm2,
             checkpoint_blocks: false,
+            segment_attention: false,
         }
     }
 
@@ -617,6 +627,26 @@ impl Lfm2Model {
     /// Whether [`with_block_checkpointing`](Self::with_block_checkpointing) is on.
     pub fn block_checkpointing(&self) -> bool {
         self.checkpoint_blocks
+    }
+
+    /// Run the passes of a packed batch
+    /// ([`forward_batch_head_rows_packed`](Self::forward_batch_head_rows_packed),
+    /// [`forward_batch_head_input_packed`](Self::forward_batch_head_input_packed))
+    /// with attention on the real rows too: the sequences lie end to end in
+    /// one row and a segment table keeps each inside itself, so no pad token
+    /// enters the blocks. Positions still start at 0 in every sequence.
+    ///
+    /// A call with a segment table takes the scalar attention kernels and the
+    /// separate q, k and v projections: the cooperative-matrix attention and
+    /// the fused q, k and v group have no segment input. Off by default.
+    pub fn with_segment_attention(mut self, on: bool) -> Self {
+        self.segment_attention = on;
+        self
+    }
+
+    /// Whether [`with_segment_attention`](Self::with_segment_attention) is on.
+    pub fn segment_attention(&self) -> bool {
+        self.segment_attention
     }
 
     /// Let `embed_tokens` receive a gradient (it is frozen otherwise, even
@@ -1296,11 +1326,17 @@ impl Lfm2Model {
         {
             return None;
         }
-        let packed = PackedRows::new(seq, lens)?;
+        let mut packed = PackedRows::new(seq, lens)?;
         let head = packed.head_rows(head_rows)?;
         let ctx = self.embed_tokens.ctx.clone();
-        let x = self.embed(engine, &ctx, rows, 0);
-        let mut x = Tensor::gather_rows(&x, &packed.rows, engine)?;
+        let mut x = if self.segment_attention {
+            let table = segment_mask(&ctx, lens);
+            packed.segments = Some(Tensor::frozen(ctx.clone(), table));
+            self.embed_real(engine, &ctx, rows, lens)
+        } else {
+            let x = self.embed(engine, &ctx, rows, 0);
+            Tensor::gather_rows(&x, &packed.rows, engine)?
+        };
         let mut normed = None;
         for (i, layer) in self.layers.iter().enumerate() {
             let seed = dropout_seed.map(|s| crate::dropout::layer_seed(s, i));
@@ -1456,6 +1492,45 @@ impl Lfm2Model {
             x = norm.forward(engine, &x);
         }
         x
+    }
+
+    /// [`embed`](Self::embed) of the first `lens[s]` tokens of every row `s`
+    /// only, end to end as `[real rows, hidden]`: each row's tokens keep the
+    /// positions from 0 that they have in their own row.
+    ///
+    /// # Panics
+    /// When a row is longer than the learned position table.
+    fn embed_real(
+        &self,
+        engine: &ComputeEngine,
+        ctx: &Arc<ferrotensor_backend::WgpuContext>,
+        rows: &[&[u32]],
+        lens: &[usize],
+    ) -> Tensor {
+        let ids: Vec<u32> = rows
+            .iter()
+            .zip(lens)
+            .flat_map(|(row, &len)| row.iter().take(len).copied())
+            .collect();
+        let mut x = self.lookup_embeddings(engine, ctx, &[&ids]);
+        if let Some(table) = &self.embed_positions {
+            let positions = table.data.shape.first().copied().unwrap_or(0);
+            let longest = lens.iter().copied().max().unwrap_or(0);
+            assert!(
+                longest <= positions,
+                "a sequence of {longest} tokens runs past the {positions} learned position embeddings of the model"
+            );
+            let places: Vec<u32> = lens
+                .iter()
+                .flat_map(|&len| (0..len).map(|p| p as u32))
+                .collect();
+            let learned = Tensor::embedding_gpu(table, &[&places], engine);
+            x = Tensor::add(&x, &learned, engine);
+        }
+        if let Some(norm) = &self.embedding_norm {
+            x = norm.forward(engine, &x);
+        }
+        Tensor::reshape_2d(&x)
     }
 
     /// Embeddings `[rows, seq, hidden]` for equally long rows of ids.

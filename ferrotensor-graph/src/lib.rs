@@ -655,15 +655,33 @@ impl Attention {
     /// causal and the padding on the right). Returns `[rows.len(), hidden]`,
     /// the padded pass's rows `rows` up to rounding; `None` when `x` and
     /// `rows` do not fit.
+    ///
+    /// With `segments` (the table of
+    /// [`segment_mask`](ferrotensor_backend::segment_mask) for the sequences
+    /// of those rows), flash attention runs on the real rows too, as one
+    /// sequence `[1, rows.len()]` in which a row attends only inside its own
+    /// sequence, so no pad is computed there. RoPE still reads each row's
+    /// position from the padded layout, where every sequence starts at
+    /// position 0. The fused q, k and v group takes no segment table, so this
+    /// runs the separate projections.
     pub(crate) fn forward_rows(
         &self,
         engine: &ComputeEngine,
         x: &Tensor,
         (batch, seq, rows): (usize, usize, &[u32]),
+        segments: Option<&Tensor>,
         dropout_seed: Option<u64>,
     ) -> Option<Tensor> {
-        if let Some(group) = self.fused_for_rank(x, 2) {
-            return self.forward_fused_rows(engine, &group, x, (batch, seq, rows), dropout_seed);
+        if segments.is_none() {
+            if let Some(group) = self.fused_for_rank(x, 2) {
+                return self.forward_fused_rows(
+                    engine,
+                    &group,
+                    x,
+                    (batch, seq, rows),
+                    dropout_seed,
+                );
+            }
         }
         let restored = self
             .unfused_qkv(&x.ctx)
@@ -683,15 +701,31 @@ impl Attention {
             Tensor::scatter_rows(t, rows, batch * seq, engine)
                 .map(|p| Tensor::unflatten_last(&p, batch, seq))
         };
-        let (q, k, v) = (padded(&q)?, padded(&k)?, padded(&v)?);
-        let (q, k) = if self.rope {
+        let rotate = |q: Tensor, k: Tensor| {
+            if !self.rope {
+                return (q, k);
+            }
             let freqs = (self.rope_theta, self.rope_inv_freq.as_ref());
             (
                 Tensor::rope_freqs(&q, self.head_dim, 0, freqs, engine),
                 Tensor::rope_freqs(&k, self.head_dim, 0, freqs, engine),
             )
-        } else {
-            (q, k)
+        };
+        // The layout attention runs on: `[batch, seq]` padded, or the real
+        // rows as one `[1, rows.len()]` sequence cut by the segment table.
+        let (q, k, v, [batch, seq]) = match segments {
+            None => {
+                let (q, k, v) = (padded(&q)?, padded(&k)?, padded(&v)?);
+                let (q, k) = rotate(q, k);
+                (q, k, v, [batch, seq])
+            }
+            Some(_) if self.rope => {
+                let (q, k) = rotate(padded(&q)?, padded(&k)?);
+                let q = Tensor::gather_rows(&q, rows, engine)?;
+                let k = Tensor::gather_rows(&k, rows, engine)?;
+                (q, k, v, [1, rows.len()])
+            }
+            Some(_) => (q, k, v, [1, rows.len()]),
         };
         let q_4d = Tensor::reshape(&q, &[batch, seq, self.n_heads, self.head_dim]);
         let k_4d = Tensor::reshape(&k, &[batch, seq, self.num_kv_heads, self.head_dim]);
@@ -704,14 +738,17 @@ impl Attention {
             &q_4d,
             &k_4d,
             &v_4d,
-            None,
+            segments,
             (true, self.window.unwrap_or(0)),
             dropout_prob,
             seed,
             engine,
         );
         let out = Tensor::reshape(&out, &[batch * seq, self.n_heads * self.head_dim]);
-        let out = Tensor::gather_rows(&out, rows, engine)?;
+        let out = match segments {
+            None => Tensor::gather_rows(&out, rows, engine)?,
+            Some(_) => out,
+        };
         Some(self.o_proj.forward(engine, &out))
     }
 

@@ -370,6 +370,190 @@ fn packed_batch_matches_the_padded_batch_on_its_real_rows() {
         .is_none());
 }
 
+/// Sequences of `lens` random tokens.
+fn random_sequences(lens: &[usize], seed: u64) -> Vec<Vec<u32>> {
+    lens.iter()
+        .zip(seed..)
+        .map(|(&len, seed)| {
+            pseudo_random(len, seed, 1.0)
+                .iter()
+                .map(|x| ((x + 1.0) * 1e4) as u32 % VOCAB as u32)
+                .collect()
+        })
+        .collect()
+}
+
+/// The logits `[real tokens, VOCAB]` of one packed pass over `sequences`,
+/// which the trainer hands over as rows padded to the longest.
+fn packed_pass(gpu: &Gpu, model: &Lfm2Model, sequences: &[Vec<u32>]) -> Tensor {
+    let longest = sequences.iter().map(Vec::len).max().expect("a sequence");
+    let lens: Vec<usize> = sequences.iter().map(Vec::len).collect();
+    let padded: Vec<Vec<u32>> = sequences
+        .iter()
+        .map(|s| {
+            let mut row = s.clone();
+            row.resize(longest, *s.last().expect("a token"));
+            row
+        })
+        .collect();
+    let rows: Vec<&[u32]> = padded.iter().map(Vec::as_slice).collect();
+    let real: Vec<u32> = lens
+        .iter()
+        .enumerate()
+        .flat_map(|(s, &len)| (0..len).map(move |p| (s * longest + p) as u32))
+        .collect();
+    let out = model
+        .forward_batch_head_rows_packed(&gpu.engine, (&rows, &lens), None, &real)
+        .expect("a padded all-attention batch packs");
+    assert_eq!(out.data.shape, vec![real.len(), VOCAB]);
+    out
+}
+
+/// Mean next-token cross-entropy of one sequence's logits, on the host.
+fn mean_cross_entropy(logits: &[f32], ids: &[u32]) -> f32 {
+    let rows = ids.len() - 1;
+    let total: f32 = logits
+        .chunks(VOCAB)
+        .zip(&ids[1..])
+        .map(|(row, &target)| {
+            let max = row.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+            let sum: f32 = row.iter().map(|x| (x - max).exp()).sum();
+            max + sum.ln() - row[target as usize]
+        })
+        .sum();
+    total / rows as f32
+}
+
+/// The tiny model with an adapter on every linear layer. With `learned` it is
+/// shaped like GPT-2 instead of Llama: positions come from a table and q and
+/// k are not rotated.
+fn adapter_model(gpu: &Gpu, dir: &TempDir, learned: bool) -> Lfm2Model {
+    let mut model = build_model(gpu, dir.path(), Some(lora_everywhere()), false);
+    // An adapter starts with a zero B, which leaves A without a gradient.
+    for (i, b) in model.lora_params().iter().enumerate().skip(1).step_by(2) {
+        let values = pseudo_random(b.data.shape.iter().product(), 500 + i as u64, 0.05);
+        b.data.write_data(&gpu.ctx, bytemuck::cast_slice(&values));
+    }
+    if !learned {
+        return model;
+    }
+    for layer in &mut model.layers {
+        if let Lfm2LayerOp::Attention(attention) = &mut layer.op {
+            attention.rope = false;
+        }
+    }
+    let values = pseudo_random(64 * HIDDEN, 99, 0.5);
+    let table = UnifiedTensor::new(&gpu.ctx, &values, &[64, HIDDEN]);
+    model.with_learned_positions(Tensor::frozen(gpu.ctx.clone(), table))
+}
+
+fn adapter_gradients(gpu: &Gpu, model: &Lfm2Model) -> Vec<Vec<f32>> {
+    model
+        .lora_params()
+        .iter()
+        .map(|p| {
+            let gradient = p.grad.borrow();
+            let gradient = gradient.as_ref().expect("a gradient on every adapter");
+            pollster::block_on(gradient.to_vec(&gpu.ctx)).expect("GPU readback")
+        })
+        .collect()
+}
+
+/// Sequences end to end in one row, attention cut by the segment table: every
+/// sequence's logits, loss and share of the gradients are those of its own
+/// unpacked pass, with RoPE and with learned positions, and with checkpointed
+/// blocks.
+#[test]
+#[ignore = "needs a GPU"]
+fn segment_attention_matches_each_sequence_alone() {
+    let sequences = random_sequences(&[17, 40, 1, 9, 33, 12], 7);
+    let tokens: usize = sequences.iter().map(Vec::len).sum();
+    // The gradient of the logits, the same numbers for both passes.
+    let seed = pseudo_random(tokens * VOCAB, 3, 0.1);
+    let dir = TempDir::new("segments");
+    write_tiny_llama(dir.path(), &tiny_llama_weights());
+    let gpu = gpu();
+    for (learned, checkpoint) in [(false, false), (false, true), (true, false)] {
+        let case = format!("learned positions {learned}, checkpointing {checkpoint}");
+        let packed_model = adapter_model(&gpu, &dir, learned)
+            .with_segment_attention(true)
+            .with_block_checkpointing(checkpoint);
+        let out = packed_pass(&gpu, &packed_model, &sequences);
+        let packed = host(&gpu, &out);
+        out.accumulate_grad(
+            &gpu.engine,
+            &UnifiedTensor::new(&gpu.ctx, &seed, &out.data.shape),
+        );
+        out.backward(&gpu.engine);
+
+        // Each sequence alone, its gradients added up over the same adapters.
+        let alone_model = adapter_model(&gpu, &dir, learned);
+        let mut start = 0;
+        for (s, ids) in sequences.iter().enumerate() {
+            let range = start * VOCAB..(start + ids.len()) * VOCAB;
+            start += ids.len();
+            let out = alone_model.forward_batch(&gpu.engine, &[ids]);
+            let alone = host(&gpu, &out);
+            out.accumulate_grad(
+                &gpu.engine,
+                &UnifiedTensor::new(&gpu.ctx, &seed[range.clone()], &out.data.shape),
+            );
+            out.backward(&gpu.engine);
+            let got = &packed[range];
+            assert_close(got, &alone, 1e-5, &format!("logits of {s}, {case}"));
+            if ids.len() > 1 {
+                let (got, want) = (
+                    mean_cross_entropy(got, ids),
+                    mean_cross_entropy(&alone, ids),
+                );
+                assert!(
+                    (got - want).abs() <= 1e-5,
+                    "loss of {s}, {case}: {got} against {want}"
+                );
+            }
+        }
+        let got = adapter_gradients(&gpu, &packed_model);
+        let want = adapter_gradients(&gpu, &alone_model);
+        assert_eq!(got.len(), want.len());
+        for (i, (got, want)) in got.iter().zip(&want).enumerate() {
+            let scale = want.iter().fold(1.0f32, |m, v| m.max(v.abs()));
+            assert_close(got, want, 1e-5 * scale, &format!("gradient {i}, {case}"));
+            assert!(want.iter().any(|v| *v != 0.0), "gradient {i} is zero");
+        }
+    }
+}
+
+/// Changing one sequence of a packed row changes no bit of any other.
+#[test]
+#[ignore = "needs a GPU"]
+fn segment_attention_keeps_sequences_apart() {
+    let lens = [17, 40, 9, 33];
+    let sequences = random_sequences(&lens, 11);
+    let (_dir, gpu, _weights, model) = setup("apart", false, false);
+    let model = model.with_segment_attention(true);
+    let before = host(&gpu, &packed_pass(&gpu, &model, &sequences));
+    let mut changed = sequences.clone();
+    for id in &mut changed[1] {
+        *id = (*id + 1) % VOCAB as u32;
+    }
+    let after = host(&gpu, &packed_pass(&gpu, &model, &changed));
+    let mut start = 0;
+    for (s, &len) in lens.iter().enumerate() {
+        let range = start * VOCAB..(start + len) * VOCAB;
+        start += len;
+        let bits = |v: &[f32]| v.iter().map(|x| x.to_bits()).collect::<Vec<_>>();
+        if s == 1 {
+            assert!(max_abs_diff(&before[range.clone()], &after[range]) > 1e-3);
+        } else {
+            assert_eq!(
+                bits(&before[range.clone()]),
+                bits(&after[range]),
+                "sequence {s} saw another sequence"
+            );
+        }
+    }
+}
+
 /// The blocks hand each other the fused residual add and norm. Block
 /// checkpointing keeps the add and the norm apart, so it is the reference:
 /// the logits have the same bits, and the adapter gradients agree, on the
