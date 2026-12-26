@@ -7,13 +7,17 @@ use crate::{DType, UnifiedTensor, WgpuContext};
 impl ComputeEngine {
     /// Writes the indices of the `k` largest values of `input`, largest first,
     /// as `u32`s into `out_idx`. Runs as one workgroup of 256 threads; meant for
-    /// sampling from one logits vector.
+    /// sampling from one logits vector. `input` is f32, or f16 activations.
     pub fn top_k(&self, ctx: &WgpuContext, input: &UnifiedTensor, out_idx: &UnifiedTensor, k: u32) {
-        let params = uniform(ctx, bytemuck::cast_slice(&[k]));
-        self.run(
+        let store = self.store(&[input], &[]);
+        let len = input.shape.iter().product::<usize>() as u32;
+        let params = uniform(ctx, bytemuck::cast_slice(&[k, len, 0, 0]));
+        self.run_act(
             ctx,
+            store,
             &self.top_k,
             &[(0, input.buffer()), (1, out_idx.buffer()), (2, &params)],
+            None,
             (1, 1, 1),
         );
     }
@@ -21,15 +25,19 @@ impl ComputeEngine {
     /// Writes, as a `u32` per row into `out_idx`, the index of the largest
     /// value in each row (last dimension) of `input`, in the order of
     /// `f32::total_cmp` with the last index winning ties, as
-    /// `ferrotensor_loader::argmax` picks a greedy token.
+    /// `ferrotensor_loader::argmax` picks a greedy token. `input` is f32, or
+    /// f16 activations, whose halves are ordered the same way.
     pub fn argmax_rows(&self, ctx: &WgpuContext, input: &UnifiedTensor, out_idx: &UnifiedTensor) {
         let len = input.shape.last().map_or(1, |&len| len.max(1));
         let rows = input.shape.iter().product::<usize>() / len;
+        let store = self.store(&[input], &[]);
         let params = uniform(ctx, bytemuck::cast_slice(&[len as u32]));
-        self.run(
+        self.run_act(
             ctx,
+            store,
             &self.argmax_rows,
             &[(0, input.buffer()), (1, out_idx.buffer()), (2, &params)],
+            None,
             grid(rows as u32),
         );
     }

@@ -304,6 +304,21 @@ impl Cases<'_> {
         }
     }
 
+    /// Checks the `u32` indices that the entry point `name` wrote.
+    fn check_indices(&mut self, name: &'static str, got: &UnifiedTensor, want: &[u32]) {
+        let got: Vec<u32> = pollster::block_on(got.to_vec(self.ctx))
+            .unwrap()
+            .iter()
+            .map(|word| word.to_bits())
+            .collect();
+        if got != want {
+            self.wrong.push(format!("{name}: {got:?} for {want:?}"));
+        }
+        if !self.ran.contains(&name) {
+            self.ran.push(name);
+        }
+    }
+
     /// Checks that two f16 outputs of `name` have the same bits.
     fn same(&mut self, name: &'static str, got: &UnifiedTensor, want: &UnifiedTensor) {
         let (got, want) = (self.halves(got), self.halves(want));
@@ -887,6 +902,56 @@ impl Cases<'_> {
         self.check_f32("conv1d_backward", &gb, &want, &near);
     }
 
+    /// `top_k` and `argmax_rows` on f16 logits, with the ties, signed zeros
+    /// and NaNs that their two orders treat differently.
+    fn selections(&mut self) {
+        const ROWS: usize = 5;
+        // Odd, so rows start in either half of a word.
+        const SIZE: usize = 517;
+        const K: usize = 9;
+
+        let data = values(SIZE, 31);
+        let x = loaded(&data);
+        let out = UnifiedTensor::empty(self.ctx, &[K]);
+        let tx = self.act(&data, &[SIZE]);
+        self.engine.top_k(self.ctx, &tx, &out, K as u32);
+        // Larger first, then the lower index; the two zeros are equal.
+        let mut order: Vec<u32> = (0..SIZE as u32).collect();
+        order.sort_by(|&a, &b| {
+            let by_value = x[b as usize].partial_cmp(&x[a as usize]).unwrap();
+            by_value.then(a.cmp(&b))
+        });
+        self.check_indices("top_k", &out, &order[..K]);
+
+        let mut halves: Vec<u16> = values(ROWS * SIZE, 32)
+            .iter()
+            .map(|&v| f16::from_f32(v).to_bits())
+            .collect();
+        // A NaN with its sign bit clear is the largest value, one with the bit
+        // set the smallest.
+        halves[SIZE + 300] = 0x7e00;
+        halves[2 * SIZE + 300] = 0xfe00;
+        // A row of negative zeros but for one positive zero, which is larger.
+        halves[3 * SIZE..4 * SIZE].fill(0x8000);
+        halves[3 * SIZE + 259] = 0x0000;
+        // A row of equal values: the last wins.
+        halves[4 * SIZE..].fill(0xbc00);
+        let logits = UnifiedTensor::from_f16_bits(self.ctx, &halves, &[ROWS, SIZE]);
+        let out = UnifiedTensor::empty(self.ctx, &[ROWS]);
+        self.engine.argmax_rows(self.ctx, &logits, &out);
+        let want: Vec<u32> = halves
+            .chunks(SIZE)
+            .map(|row| {
+                let value = |i: &usize| f16::from_bits(row[*i]);
+                let largest = (0..SIZE).max_by(|a, b| value(a).total_cmp(&value(b)));
+                largest.unwrap() as u32
+            })
+            .collect();
+        assert_eq!(want[1], 300, "the reference finds the NaN");
+        assert_eq!(want[3..], [259, SIZE as u32 - 1]);
+        self.check_indices("argmax_rows", &out, &want);
+    }
+
     fn exp_gates(&mut self) {
         const HEADS: usize = 5;
         const SHAPE: [usize; 2] = [207, HEADS];
@@ -959,6 +1024,7 @@ fn f16_kernels_match_the_host_reference() {
         cases.norm_gradients();
         cases.softmax_and_losses();
         cases.convolutions();
+        cases.selections();
         cases.exp_gates();
         assert!(engine.act16_module_built());
         assert!(

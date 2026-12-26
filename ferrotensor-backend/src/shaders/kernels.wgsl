@@ -469,9 +469,11 @@ fn dequantize(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_workgr
 }
 
 // --- 8. Top-K Sampling ---
-@group(0) @binding(0) var<storage, read> tk_input: array<f32>;
+@group(0) @binding(0) var<storage, read> tk_input: array<ACT>;
 @group(0) @binding(1) var<storage, read_write> tk_out_idx: array<u32>;
-@group(0) @binding(2) var<uniform> tk_params: u32;
+// x = k, y = the number of values in tk_input: what lies past them in its
+// buffer is not read.
+@group(0) @binding(2) var<uniform> tk_params: vec4<u32>;
 
 var<workgroup> tk_found: array<u32, 256>;
 var<workgroup> tk_val: array<f32, 256>;
@@ -482,8 +484,8 @@ fn top_k(@builtin(local_invocation_index) lid: u32) {
     // Each iteration scans tk_input across 256 threads and reduces in workgroup
     // memory, keeping the previous pick in registers/workgroup memory without
     // reading back from tk_out_idx. Order: larger value first, then lower index.
-    let k = tk_params;
-    let len = arrayLength(&tk_input);
+    let k = tk_params.x;
+    let len = tk_params.y;
     var prev_v = 0.0;
     var prev_idx = 0u;
     for (var i = 0u; i < k; i = i + 1u) {
@@ -491,7 +493,7 @@ fn top_k(@builtin(local_invocation_index) lid: u32) {
         var max_v = 0.0;
         var max_idx = 0u;
         for (var j = lid; j < len; j += ROW_WG) {
-            let v = tk_input[j];
+            let v = act_load(tk_input[j]);
             let after_prev = i == 0u || v < prev_v || (v == prev_v && j > prev_idx);
             if (after_prev && (!found || v > max_v || (v == max_v && j < max_idx))) {
                 found = true;
@@ -553,7 +555,7 @@ fn argmax_rows(@builtin(local_invocation_index) lid: u32,
     var key = 0u;
     var idx = 0u;
     for (var i = lid; i < len; i += ROW_WG) {
-        let ki = am_order_key(am_bits[base + i]);
+        let ki = act_argmax_key(base + i);
         if (ki >= key) { key = ki; idx = i; }
     }
     am_key[lid] = key;
