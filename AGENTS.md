@@ -54,7 +54,8 @@ ferrotensor pretrain --data corpus.txt --out outputs/tiny --json  # from random 
 ferrotensor pretrain --data corpus.txt --out outputs/tiny-bpe --tokenizer bpe --vocab-size 4096 --json  # BPE learned from the corpus
 ferrotensor pretrain --data corpus.txt --out outputs/m100 --params 100m --tokenizer bpe --vocab-size 8192 --json  # sizes picked for about 100M parameters
 ferrotensor pretrain --data rows.jsonl --out outputs/tiny-chat --tokenizer bpe --vocab-size 2048 --context 128 --json  # a chat model from scratch, on the rows `finetune` takes; then `chat --model outputs/tiny-chat`
-ferrotensor pretrain --data corpus.txt --out outputs/tiny-muon --optimizer muon --json  # Muon on the projection matrices, AdamW on the rest
+ferrotensor pretrain --data corpus.txt --out outputs/tiny-muon --optimizer muon --json  # Muon on the hidden matrices, AdamW on the rest
+ferrotensor train --model DIR --data train.jsonl --train-modules all --optimizer muon --json  # Muon on the hidden matrices
 ferrotensor pretrain --data corpus.txt --out outputs/tiny-mixed --precision f16-mixed --json  # f32 weights, f16 copies for the matmuls, dynamic loss scale
 ```
 
@@ -270,7 +271,9 @@ saved with another `--lora-plus-ratio`; `train` or `finetune` with
 than `lora`, `--task dpo`, `--world-size` above 1, a GPT-2 model, a target that
 reaches a tied `lm_head`, a rank above the smaller side of a targeted weight,
 or a `--resume` whose file was made with the other `--lora-init`;
-`export-adapter` of a PiSSA adapter; `generate` with a
+`--muon-lr` without `--optimizer muon` or not above 0, and `--optimizer muon`
+on a run that trains no 2-D hidden matrix (a LoRA run); `export-adapter` of a
+PiSSA adapter; `generate` with a
 prompt that encodes to no tokens or is longer than the model's context; `chat`
 refusing a tokenizer without a supported chat template or a message longer than the
 model's context; and `merge`
