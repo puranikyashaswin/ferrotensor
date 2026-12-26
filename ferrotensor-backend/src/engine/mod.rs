@@ -86,9 +86,15 @@ pub use training::{
 
 /// The full WGSL source compiled into the engine's shader module.
 fn shader_source() -> String {
-    // How kernels.wgsl stores activations in this module: as f32. The module
-    // that stores them as f16 is built by `act16`.
-    let act_src = include_str!("../shaders/act_f32.wgsl");
+    // How kernels.wgsl and the matmul shaders store activations in this
+    // module: as f32. The module that stores those of kernels.wgsl as f16 is
+    // built by `act16`.
+    let act_src = [
+        include_str!("../shaders/act_f32.wgsl"),
+        include_str!("../shaders/act_kernels_f32.wgsl"),
+        include_str!("../shaders/act_in_f32.wgsl"),
+    ]
+    .join("\n");
     let kernels_src = include_str!("../shaders/kernels.wgsl");
     // A Windows checkout with core.autocrlf has CRLF line ends, which the
     // multi-line patterns of half_b_matmul and q4_b_matmul would not match.

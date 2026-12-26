@@ -14,17 +14,17 @@
 const MV_LANES: u32 = 16u;
 const MV_SLICES: u32 = 16u;
 
-@group(0) @binding(0) var<storage, read> mv_x: array<f32>;
+@group(0) @binding(0) var<storage, read> mv_x: array<ACT_IN>;
 @group(0) @binding(1) var<storage, read> mv_w: array<f32>;
-@group(0) @binding(2) var<storage, read_write> mv_out: array<f32>;
+@group(0) @binding(2) var<storage, read_write> mv_out: array<ACT>;
 @group(0) @binding(3) var<uniform> mv_params: vec4<u32>; // K, N, alpha bits, beta bits
 
 // Stores alpha * v + beta * out[i] to out[i].
 fn mv_store(i: u32, v: f32) {
     let beta = bitcast<f32>(mv_params.w);
     var o = bitcast<f32>(mv_params.z) * v;
-    if (beta != 0.0) { o = o + beta * mv_out[i]; }
-    mv_out[i] = o;
+    if (beta != 0.0) { o = o + beta * act_load(mv_out[i]); }
+    mv_out[i] = act_store(o);
 }
 
 var<workgroup> mv_partial: array<vec2<f32>, 256>; // [MV_SLICES][MV_LANES]
@@ -48,7 +48,7 @@ fn matvec(
     var acc = vec2<f32>(0.0);
     if (col < n) {
         for (var kk = lid.y; kk < k; kk += MV_SLICES) {
-            acc = fma(vec2<f32>(mv_x[kk]), mv_load_pair(kk, col, n), acc);
+            acc = fma(vec2<f32>(act_in_load(mv_x[kk])), mv_load_pair(kk, col, n), acc);
         }
     }
     mv_partial[lid.y * MV_LANES + lid.x] = acc;

@@ -121,14 +121,21 @@ pub(super) fn tile_source() -> Result<String, String> {
     if ![B_DECL, B_LOAD, K_INNER].iter().all(|p| src.contains(p)) {
         return Err("matmul.wgsl no longer has the loader the 8-bit kernel rewrites".into());
     }
-    Ok(src
+    // matmul.wgsl reads a and writes out through the activation names, which
+    // here are f32 storage.
+    let prefix = concat!(
+        include_str!("../shaders/act_f32.wgsl"),
+        include_str!("../shaders/act_in_f32.wgsl")
+    );
+    let src = src
         .replace(B_LOAD, TILE_B_LOAD)
         .replace(
             K_INNER,
             "fn mmb_b_k_inner(mode: u32) -> bool { return mode == 0u; }",
         )
         .replace(B_DECL, "var<storage, read> mmb_b: array<u32>;")
-        .replace("matmul_blocked", "matmul_blocked_q8"))
+        .replace("matmul_blocked", "matmul_blocked_q8");
+    Ok(format!("{prefix}\n{src}"))
 }
 
 /// The split of K into ranges, as `(splits, elements per split)`, the router

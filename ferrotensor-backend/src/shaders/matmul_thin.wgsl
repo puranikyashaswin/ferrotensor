@@ -24,9 +24,9 @@ const MT_LANES: u32 = 16u;
 const MT_SLICES: u32 = 16u;
 const MT_ROWS: u32 = 8u;
 
-@group(0) @binding(0) var<storage, read> mt_t: array<f32>;
+@group(0) @binding(0) var<storage, read> mt_t: array<ACT_IN>;
 @group(0) @binding(1) var<storage, read> mt_w: array<f32>;
-@group(0) @binding(2) var<storage, read_write> mt_out: array<f32>;
+@group(0) @binding(2) var<storage, read_write> mt_out: array<ACT>;
 // [rows, K, cols, mode], [t row stride, t k stride, out row stride, out col stride],
 // [alpha, beta, 0, 0]
 @group(0) @binding(3) var<uniform> mt_params: array<vec4<u32>, 3>;
@@ -83,8 +83,8 @@ fn matmul_thin(
                 // Rows past the end repeat the last row; their sums are not stored.
                 let i = min(row0 + r, rows - 1u) * ts.x + kk * ts.y;
                 var t1 = 0.0;
-                if (k1) { t1 = mt_t[i + ts.y]; }
-                acc[r] = fma(vec2<f32>(mt_t[i]), w0, fma(vec2<f32>(t1), w1, acc[r]));
+                if (k1) { t1 = act_in_load(mt_t[i + ts.y]); }
+                acc[r] = fma(vec2<f32>(act_in_load(mt_t[i])), w0, fma(vec2<f32>(t1), w1, acc[r]));
             }
         }
     }
@@ -107,7 +107,7 @@ fn matmul_thin(
         let i = row * os.x + col * os.y;
         let beta = bitcast<f32>(mt_params[2].y);
         var o = bitcast<f32>(mt_params[2].x) * sum;
-        if (beta != 0.0) { o = o + beta * mt_out[i]; }
-        mt_out[i] = o;
+        if (beta != 0.0) { o = o + beta * act_load(mt_out[i]); }
+        mt_out[i] = act_store(o);
     }
 }

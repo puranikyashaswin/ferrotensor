@@ -1,11 +1,15 @@
 // ============================================================================
 // REGISTER-BLOCKED MATMUL
 // ============================================================================
-// out[M, N] = alpha * op(a) @ op(b) + beta * out for row-major f32 matrices,
+// out[M, N] = alpha * op(a) @ op(b) + beta * out for row-major matrices,
 // where mmb_params[0].w selects the operand layout:
 //   0: a is [M, K], b is [K, N]
 //   1: a is [M, K], b is [N, K]   (a @ b^T)
 //   2: a is [K, M], b is [K, N]   (a^T @ b)
+//
+// a is stored as ACT_IN and out as ACT (act_in_*.wgsl, act_*.wgsl); b is f32
+// here and in other formats in the variants generated from this file. Every
+// sum is f32.
 //
 // alpha and beta are the bits of mmb_params[1].xy. With beta = 0 the kernel
 // never reads out, so out may start uninitialised; with beta = 1 a gradient
@@ -29,9 +33,9 @@ const MMB_BK: u32 = 16u;
 // shared-memory banks instead of stacking them on one.
 const MMB_BS_ROW: u32 = 17u;
 
-@group(0) @binding(0) var<storage, read> mmb_a: array<f32>;
+@group(0) @binding(0) var<storage, read> mmb_a: array<ACT_IN>;
 @group(0) @binding(1) var<storage, read> mmb_b: array<f32>;
-@group(0) @binding(2) var<storage, read_write> mmb_out: array<f32>;
+@group(0) @binding(2) var<storage, read_write> mmb_out: array<ACT>;
 @group(0) @binding(3) var<uniform> mmb_params: array<vec4<u32>, 2>; // [M, K, N, mode], [alpha, beta, 0, 0]
 
 // Stores alpha * v + beta * out[i] to out[i]. The product is rounded to f32
@@ -39,8 +43,8 @@ const MMB_BS_ROW: u32 = 17u;
 fn mmb_store(i: u32, v: f32) {
     let beta = bitcast<f32>(mmb_params[1].y);
     var o = bitcast<f32>(mmb_params[1].x) * v;
-    if (beta != 0.0) { o = o + beta * mmb_out[i]; }
-    mmb_out[i] = o;
+    if (beta != 0.0) { o = o + beta * act_load(mmb_out[i]); }
+    mmb_out[i] = act_store(o);
 }
 
 var<workgroup> mmb_as4: array<vec4<f32>, 256>; // [MMB_BK][MMB_BM / 4]
@@ -48,8 +52,8 @@ var<workgroup> mmb_bs4: array<vec4<f32>, 272>; // [MMB_BK][MMB_BS_ROW], last vec
 
 fn mmb_load_a(gm: u32, gk: u32, m: u32, k: u32, mode: u32) -> f32 {
     if (gm >= m || gk >= k) { return 0.0; }
-    if (mode == 2u) { return mmb_a[gk * m + gm]; }
-    return mmb_a[gm * k + gk];
+    if (mode == 2u) { return act_in_load(mmb_a[gk * m + gm]); }
+    return act_in_load(mmb_a[gm * k + gk]);
 }
 
 fn mmb_load_b(gk: u32, gn: u32, k: u32, n: u32, mode: u32) -> f32 {

@@ -2,7 +2,8 @@
 //!
 //! kernels.wgsl is compiled twice. The core module reads and writes its
 //! activation bindings as f32 (act_f32.wgsl). The module built here reads and
-//! writes them as halves (act_f16.wgsl): a load is exact, sums and products
+//! writes them as halves (act_f16.wgsl, with act_kernels_f16.wgsl for what
+//! only kernels.wgsl needs): a load is exact, sums and products
 //! stay in f32, and every store rounds, with infinity for a value that is out
 //! of range. It also holds the entry points that exist only in 16 bits
 //! (act16_extra.wgsl). It is built on the first 16-bit dispatch, and only on a
@@ -13,7 +14,7 @@ use crate::{DType, UnifiedTensor, WgpuContext};
 use std::sync::OnceLock;
 
 /// Binding of the element count that a kernel with no parameters of its own
-/// reads in the 16-bit module (act_f16.wgsl).
+/// reads in the 16-bit module (act_kernels_f16.wgsl).
 const ACT_PARAMS_BINDING: u32 = 8;
 
 /// How a kernel stores its activations.
@@ -126,8 +127,9 @@ impl Act16 {
 /// are not in it.
 fn source(immediates: bool) -> String {
     let src = format!(
-        "{}\n{}\n{}",
+        "{}\n{}\n{}\n{}",
         include_str!("../shaders/act_f16.wgsl"),
+        include_str!("../shaders/act_kernels_f16.wgsl"),
         include_str!("../shaders/kernels.wgsl"),
         include_str!("../shaders/act16_extra.wgsl")
     );
