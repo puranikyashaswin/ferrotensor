@@ -655,7 +655,7 @@ mod tests {
 
     /// As the text checks, for the SPIR-V of a chain kernel.
     fn assert_guarded_spirv(words: &[u32], steps: usize) {
-        let mut all: Vec<Instruction> = Vec::new();
+        let mut all: Vec<Instruction<'_>> = Vec::new();
         let mut at = 5;
         while at < words.len() {
             let len = (words[at] >> 16) as usize;
