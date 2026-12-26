@@ -1737,11 +1737,8 @@ fn tensors(path: &Path) -> std::collections::BTreeMap<String, (Vec<usize>, Vec<f
         .into_iter()
         .map(|(name, view)| {
             assert_eq!(view.dtype(), safetensors::Dtype::F32, "{name}");
-            let values = view
-                .data()
-                .chunks_exact(4)
-                .map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]]))
-                .collect();
+            let words = view.data().as_chunks::<4>().0;
+            let values = words.iter().map(|&b| f32::from_le_bytes(b)).collect();
             (name, (view.shape().to_vec(), values))
         })
         .collect()
@@ -1863,12 +1860,9 @@ fn assert_matches_host(run: &Path, steps: usize, tolerance: f64, share: f64) {
         .filter_map(|line| serde_json::from_str::<Value>(line).expect("json")["lr"].as_f64())
         .collect();
     assert_eq!(lrs.len(), steps, "one logged rate a step");
-    let ids: Vec<u32> = std::fs::read(run.join("tokens.bin"))
-        .expect("tokens.bin")
-        .chunks_exact(4)
-        .take(33)
-        .map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
-        .collect();
+    let tokens = std::fs::read(run.join("tokens.bin")).expect("tokens.bin");
+    let words = tokens.as_chunks::<4>().0.iter().take(33);
+    let ids: Vec<u32> = words.map(|&b| u32::from_le_bytes(b)).collect();
 
     let want = host_reference(&run.join("init"), &ids, &lrs);
     let got = tensors(&run.join("trained_weights.safetensors"));
