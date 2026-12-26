@@ -9,7 +9,7 @@
 //
 // Generated in front of this file (engine/sram_loop.rs): H (row width, a
 // multiple of 4), H4 = H / 4, R (rows per workgroup), WG (lanes), RESIDUAL,
-// and the activation `loop_act` with its slope `loop_slope`. Lines from a
+// and the activation `loop_act` with its backward `loop_back`. Lines from a
 // `//#gated`, `//#plain` or `//#slots` marker to `//#end` are kept only for
 // the matching kernel.
 
@@ -42,10 +42,6 @@ fn sl_silu_slope(x: vec4<f32>) -> vec4<f32> {
 
 fn sl_relu(x: vec4<f32>) -> vec4<f32> {
     return max(vec4<f32>(0.0), x);
-}
-
-fn sl_relu_slope(x: vec4<f32>) -> vec4<f32> {
-    return select(vec4<f32>(0.0), vec4<f32>(1.0), x > vec4<f32>(0.0));
 }
 
 // tanh through exp: the built-in is much less accurate on some backends.

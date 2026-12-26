@@ -2,7 +2,7 @@
 // in workgroup memory (sram_loop_common.wgsl) and writes the final state
 // once.
 
-// rows, steps, eps (f32 bits), unused
+// the end of this dispatch's rows, steps, eps (f32 bits), its first chunk
 @group(0) @binding(0) var<uniform> sl_p: vec4<u32>;
 @group(0) @binding(7) var<storage, read_write> sl_out: array<vec4<f32>>;
 
@@ -12,7 +12,7 @@ fn sram_loop_forward(
     @builtin(workgroup_id) id: vec3<u32>,
     @builtin(num_workgroups) count: vec3<u32>,
 ) {
-    let first = (id.x + id.y * count.x) * R;
+    let first = (sl_p.w + id.x + id.y * count.x) * R;
     if first >= sl_p.x {
         return;
     }

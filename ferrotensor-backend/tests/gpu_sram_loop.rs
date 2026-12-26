@@ -12,7 +12,8 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use ferrotensor_backend::{
-    ComputeEngine, DType, LoopAct, LoopSpec, LoopWeights, SramLoopError, UnifiedTensor, WgpuContext,
+    ComputeEngine, DType, LoopAct, LoopGrads, LoopSpec, LoopWeights, SramLoopError, UnifiedTensor,
+    WgpuContext,
 };
 
 #[path = "common/gpu_lock.rs"]
@@ -365,6 +366,10 @@ fn gpu_backward(
     let grads = engine
         .sram_loop_backward(ctx, &t[H], cotangent, &weights(t), spec)
         .unwrap();
+    read_gradients(ctx, t, grads)
+}
+
+fn read_gradients(ctx: &WgpuContext, t: &[UnifiedTensor], grads: LoopGrads) -> Vec<Vec<f32>> {
     let mut out = vec![grads.hidden, grads.norm, grads.linear, grads.bias];
     if let Some((gate, gate_bias)) = grads.gate {
         out.extend([gate, gate_bias]);
@@ -735,6 +740,123 @@ fn the_forward_is_one_dispatch_and_a_long_backward_splits() {
             .collect();
         assert_within(NAMES[at], &whole[at], &sum, GRAD_TOL);
     }
+}
+
+/// What `f` returns, with the dispatches and submissions it made.
+fn counted<T>(ctx: &WgpuContext, f: impl FnOnce() -> T) -> (T, u64, u64) {
+    let before = ctx.gpu_counters();
+    let out = f();
+    let made = ctx.gpu_counters().since(&before);
+    (out, made.dispatches, made.submits)
+}
+
+#[test]
+#[ignore = "needs a GPU"]
+fn a_bound_on_the_work_of_a_dispatch_splits_it_without_changing_a_bit() {
+    let _guard = gpu_lock::lock();
+    let (ctx, engine) = setup();
+    // 20 rows of 1024 are 20 chunks for 7 slices, so the windows of the split
+    // backward start at many places of the slices; a row is 2 products of the
+    // matrix going forward and 7 going back, three rows a dispatch. 100 rows of
+    // 16 are 7 chunks, the last of 4 rows, one a dispatch.
+    for (rows, hidden, gated, steps, forward, backward) in [
+        (20, 1024, false, 2, 6 << 20, 21 << 20),
+        (100, 16, true, 3, 1, 1),
+    ] {
+        let case = Case::new(rows, hidden, gated, 67);
+        let spec = spec(steps, LoopAct::Silu, true);
+        let t = case.upload(&ctx);
+        let cotangent = UnifiedTensor::new(&ctx, &case.cotangent, &[rows, hidden]);
+        engine
+            .sram_loop_check(&ctx, &t[H], &weights(&t), spec, true)
+            .unwrap();
+        let what = format!("{rows} rows of {hidden}");
+        // The sums of the slices, one for each gradient of a weight.
+        let sums = if gated { 5 } else { 3 };
+
+        let out = UnifiedTensor::empty(&ctx, &t[H].shape);
+        let (_, dispatches, _) = counted(&ctx, || {
+            engine.sram_loop_forward(&ctx, &t[H], &weights(&t), spec, &out)
+        });
+        assert_eq!(dispatches, 1, "{what}: whole forward");
+        let whole = host(&ctx, &out);
+        let out = UnifiedTensor::empty(&ctx, &t[H].shape);
+        let (ran, dispatches, submits) = counted(&ctx, || {
+            engine.sram_loop_forward_split(&ctx, &t[H], &weights(&t), spec, &out, forward)
+        });
+        ran.unwrap();
+        assert_eq!(dispatches, 7, "{what}: split forward");
+        assert!(submits >= 7, "{what}: {submits} submissions going forward");
+        assert_eq!(host(&ctx, &out), whole, "{what}: forward");
+
+        let (grads, dispatches, _) = counted(&ctx, || {
+            engine.sram_loop_backward(&ctx, &t[H], &cotangent, &weights(&t), spec)
+        });
+        assert_eq!(dispatches, 1 + sums, "{what}: whole backward");
+        let whole = read_gradients(&ctx, &t, grads.unwrap());
+        let (grads, dispatches, submits) = counted(&ctx, || {
+            engine.sram_loop_backward_split(&ctx, &t[H], &cotangent, &weights(&t), spec, backward)
+        });
+        assert_eq!(dispatches, 7 + sums, "{what}: split backward");
+        assert!(submits >= 7, "{what}: {submits} submissions going back");
+        let split = read_gradients(&ctx, &t, grads.unwrap());
+        for ((split, whole), name) in split.iter().zip(&whole).zip(NAMES) {
+            assert_eq!(split, whole, "{what}: grad of {name}");
+        }
+    }
+}
+
+#[test]
+#[ignore = "needs a GPU"]
+fn a_call_above_the_bound_of_a_dispatch_takes_two() {
+    let _guard = gpu_lock::lock();
+    let (ctx, engine) = setup();
+    // Just over 2^31 weight reads in all: 8 steps forward, and one step back,
+    // which is 3 products of the matrix.
+    for (rows, steps, backward) in [(257, 8, false), (683, 1, true)] {
+        let case = Case::new(rows, 1024, false, 71);
+        let spec = spec(steps, LoopAct::Relu, false);
+        let t = case.upload(&ctx);
+        engine
+            .sram_loop_check(&ctx, &t[H], &weights(&t), spec, backward)
+            .unwrap();
+        if backward {
+            let cotangent = UnifiedTensor::new(&ctx, &case.cotangent, &[rows, 1024]);
+            let (grads, dispatches, _) = counted(&ctx, || {
+                engine.sram_loop_backward(&ctx, &t[H], &cotangent, &weights(&t), spec)
+            });
+            grads.unwrap();
+            assert_eq!(dispatches, 2 + 3, "{rows} rows back");
+        } else {
+            let out = UnifiedTensor::empty(&ctx, &t[H].shape);
+            let (ran, dispatches, _) = counted(&ctx, || {
+                engine.sram_loop_forward(&ctx, &t[H], &weights(&t), spec, &out)
+            });
+            ran.unwrap();
+            assert_eq!(dispatches, 2, "{rows} rows forward");
+        }
+        ctx.synchronize();
+    }
+}
+
+#[test]
+#[ignore = "needs a GPU"]
+fn a_loop_too_long_for_a_dispatch_is_refused_however_narrow() {
+    let _guard = gpu_lock::lock();
+    let (ctx, engine) = setup();
+    // One row of 4 reads 16 weights a step: the barriers of its steps are what
+    // takes the time.
+    let t = Case::new(1, 4, false, 73).upload(&ctx);
+    let check = |steps| {
+        let spec = spec(steps, LoopAct::Relu, false);
+        engine.sram_loop_check(&ctx, &t[H], &weights(&t), spec, false)
+    };
+    assert_eq!(check(1 << 18), Ok(()));
+    let longer = check((1 << 18) + 1);
+    assert!(
+        matches!(longer, Err(SramLoopError::Unsupported(_))),
+        "{longer:?}"
+    );
 }
 
 #[test]

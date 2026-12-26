@@ -10,6 +10,10 @@
 //! device's workgroup memory. [`ComputeEngine::sram_loop_check`] says whether
 //! the kernels run given shapes; where they do not, the same steps run as the
 //! ordinary ops.
+//!
+//! No dispatch is to run long enough for a driver's watchdog: rows beyond what
+//! one dispatch should take go to further dispatches, each submitted on its
+//! own, and a loop too long for one workgroup is refused.
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, PoisonError};
@@ -25,13 +29,26 @@ const BACKWARD: &str = include_str!("../shaders/sram_loop_backward.wgsl");
 const LANES: u32 = 64;
 /// The most states the backward keeps in workgroup memory besides h0.
 const MAX_SLOTS: u32 = 3;
-/// The most multiply-adds one workgroup runs in one dispatch, so that a long
-/// loop cannot run into a driver's watchdog.
+// The bounds on work are in multiply-adds, one for each weight a row reads.
+/// The most one workgroup does in one dispatch. A workgroup cannot be split,
+/// so a loop that needs more is refused and runs as ordinary ops.
 const MAX_GROUP_WORK: u64 = 1 << 30;
+/// The most one dispatch does; more rows go to more dispatches. Windows by
+/// default resets a device that does not yield for 2 seconds (`TdrDelay`), and
+/// a GPU that reads over 1.1 billion weights a second is done by then.
+const MAX_DISPATCH_WORK: u64 = 1 << 31;
+/// What one product of a workgroup's rows and a matrix counts as at least: the
+/// norm and the barriers of a step take time however narrow the rows are.
+const MIN_PRODUCT_WORK: u64 = 1 << 12;
 /// The most slices of the backward's partial weight gradients.
 const MAX_SLICES: u64 = 256;
 /// Bytes the slices take together, unless one slice alone is larger.
 const MAX_PART_BYTES: u64 = 32 << 20;
+/// The fewest chunks of rows a dispatch of the backward should run side by
+/// side, where there are that many. A wide row has a large slice and leaves
+/// room for few under `MAX_PART_BYTES`, so that the backward runs nearly a
+/// chunk at a time; the tape takes the ordinary ops there.
+const MIN_BACKWARD_GROUPS: u64 = 16;
 
 /// The activation of a loop step.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -49,14 +66,20 @@ pub enum LoopAct {
 }
 
 impl LoopAct {
-    /// The WGSL of the activation and of its slope at `x`.
+    /// The WGSL of the activation at `x`, and of what it passes back of
+    /// `lam`, the gradient of its output.
     fn wgsl(self) -> (&'static str, &'static str) {
         match self {
-            Self::Identity => ("x", "vec4<f32>(1.0)"),
-            Self::Relu => ("sl_relu(x)", "sl_relu_slope(x)"),
-            Self::Silu => ("sl_silu(x)", "sl_silu_slope(x)"),
-            Self::GeluTanh => ("sl_gelu_tanh(x)", "sl_gelu_tanh_slope(x)"),
-            Self::GeluErf => ("sl_gelu_erf(x)", "sl_gelu_erf_slope(x)"),
+            Self::Identity => ("x", "lam"),
+            // Nothing where the unit is off, of an infinite `lam` too, as the
+            // ordinary ReLU backward gives.
+            Self::Relu => (
+                "sl_relu(x)",
+                "select(vec4<f32>(0.0), lam, x > vec4<f32>(0.0))",
+            ),
+            Self::Silu => ("sl_silu(x)", "lam * sl_silu_slope(x)"),
+            Self::GeluTanh => ("sl_gelu_tanh(x)", "lam * sl_gelu_tanh_slope(x)"),
+            Self::GeluErf => ("sl_gelu_erf(x)", "lam * sl_gelu_erf_slope(x)"),
         }
     }
 }
@@ -273,6 +296,24 @@ fn slice_layout(h4: u32, gated: bool) -> (Vec<(u64, u64)>, u64) {
     (parts, ds + (matrices + 1) * h4)
 }
 
+/// Slices of the backward's partial gradients for `chunks` chunks of rows: one
+/// each, as far as `MAX_SLICES`, `MAX_PART_BYTES` and a binding of `binding`
+/// bytes allow, and at least one. `slice` is in vec4s.
+fn slice_count(chunks: u32, slice: u64, binding: u64) -> u64 {
+    u64::from(chunks)
+        .min(MAX_SLICES)
+        .min(MAX_PART_BYTES / (16 * slice))
+        .min(binding / (16 * slice))
+        .max(1)
+}
+
+/// Chunks of rows that `bound` multiply-adds hold, at least one.
+fn chunks_within(bound: u64, chunk_work: u64) -> u32 {
+    u32::try_from(bound / chunk_work.max(1))
+        .unwrap_or(u32::MAX)
+        .max(1)
+}
+
 /// What a kernel is compiled for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(super) struct Key {
@@ -288,12 +329,12 @@ pub(super) struct Key {
 /// and the forward or the backward, with the blocks of the other variants left
 /// out.
 fn source(key: Key) -> String {
-    let (act, slope) = key.act.wgsl();
+    let (act, back) = key.act.wgsl();
     let mut src = format!(
         "const H: u32 = {}u;\nconst H4: u32 = {}u;\nconst R: u32 = {}u;\n\
          const WG: u32 = {}u;\nconst SLOTS: u32 = {}u;\nconst RESIDUAL: bool = {};\n\
          fn loop_act(x: vec4<f32>) -> vec4<f32> {{\n    return {act};\n}}\n\
-         fn loop_slope(x: vec4<f32>) -> vec4<f32> {{\n    return {slope};\n}}\n",
+         fn loop_back(lam: vec4<f32>, x: vec4<f32>) -> vec4<f32> {{\n    return {back};\n}}\n",
         key.hidden,
         key.hidden / 4,
         key.plan.rows,
@@ -424,6 +465,7 @@ impl ComputeEngine {
         let chunk_work = u64::from(plan.rows.min(dims.rows))
             .saturating_mul(u64::from(dims.hidden) * u64::from(dims.hidden))
             .saturating_mul(1 + u64::from(dims.gated))
+            .max(MIN_PRODUCT_WORK)
             .saturating_mul(matvecs);
         if chunk_work > MAX_GROUP_WORK {
             return Err(no(format!(
@@ -487,8 +529,34 @@ impl ComputeEngine {
         Ok(())
     }
 
+    /// Whether the backward of these shapes runs side by side: a dispatch of it
+    /// takes at least 16 chunks of rows, or all of them. Where it does not, the
+    /// tape takes the ordinary ops.
+    ///
+    /// # Errors
+    ///
+    /// As [`sram_loop_check`](Self::sram_loop_check) with `train`.
+    pub fn sram_loop_backward_is_parallel(
+        &self,
+        ctx: &WgpuContext,
+        h: &UnifiedTensor,
+        weights: &LoopWeights<'_>,
+        spec: LoopSpec,
+    ) -> Result<bool, SramLoopError> {
+        let dims = dims(h, weights, spec)?;
+        let route = self.sram_loop_route(ctx, dims, spec, true)?;
+        let chunks = dims.rows.div_ceil(route.plan.rows);
+        let slice = slice_layout(dims.hidden / 4, dims.gated).1;
+        let binding = ctx.device.limits().max_storage_buffer_binding_size;
+        let bounded = chunks_within(MAX_DISPATCH_WORK, route.chunk_work);
+        let at_once = slice_count(chunks, slice, binding).min(u64::from(bounded));
+        Ok(at_once >= u64::from(chunks).min(MIN_BACKWARD_GROUPS))
+    }
+
     /// Runs `spec.steps` steps of the loop on `h [..., H]` and writes the last
-    /// state to `out`, in one dispatch.
+    /// state to `out`. That is one dispatch; rows that are more work than one
+    /// dispatch should take are split over several, each submitted on its own
+    /// unless the context holds its work.
     ///
     /// # Errors
     ///
@@ -502,6 +570,25 @@ impl ComputeEngine {
         weights: &LoopWeights<'_>,
         spec: LoopSpec,
         out: &UnifiedTensor,
+    ) -> Result<(), SramLoopError> {
+        self.sram_loop_forward_split(ctx, h, weights, spec, out, MAX_DISPATCH_WORK)
+    }
+
+    /// [`sram_loop_forward`](Self::sram_loop_forward) with `max_dispatch_work`
+    /// multiply-adds as the bound on one dispatch, for tests of where it splits.
+    ///
+    /// # Errors
+    ///
+    /// As [`sram_loop_forward`](Self::sram_loop_forward).
+    #[doc(hidden)]
+    pub fn sram_loop_forward_split(
+        &self,
+        ctx: &WgpuContext,
+        h: &UnifiedTensor,
+        weights: &LoopWeights<'_>,
+        spec: LoopSpec,
+        out: &UnifiedTensor,
+        max_dispatch_work: u64,
     ) -> Result<(), SramLoopError> {
         let dims = dims(h, weights, spec)?;
         if out.dtype != DType::FP32 || elements(out) != elements(h) {
@@ -528,17 +615,37 @@ impl ComputeEngine {
             ));
         }
         let route = self.sram_loop_route(ctx, dims, spec, false)?;
-        let params = params(ctx, &[dims.rows, spec.steps, spec.eps.to_bits(), 0]);
-        entries.push((0, &params));
-        entries.push((7, out.buffer()));
-        let groups = grid(dims.rows.div_ceil(route.plan.rows));
-        self.run(ctx, &route.kernels.main, &entries, groups);
+        let chunks = dims.rows.div_ceil(route.plan.rows);
+        let per_dispatch = chunks_within(max_dispatch_work, route.chunk_work);
+        // Split, each dispatch gets a command buffer of its own.
+        let split = chunks > per_dispatch;
+        if split {
+            ctx.flush();
+        }
+        let mut first = 0u32;
+        while first < chunks {
+            let count = per_dispatch.min(chunks - first);
+            let end = dims
+                .rows
+                .min((first + count).saturating_mul(route.plan.rows));
+            let params = params(ctx, &[end, spec.steps, spec.eps.to_bits(), first]);
+            let mut entries = entries.clone();
+            entries.push((0, &params));
+            entries.push((7, out.buffer()));
+            self.run(ctx, &route.kernels.main, &entries, grid(count));
+            if split {
+                ctx.flush();
+            }
+            first += count;
+        }
         Ok(())
     }
 
     /// The gradients of the loop for `h`, its weights and `grad_out`, the
     /// gradient of the last state. The states are recomputed in workgroup
-    /// memory, so no memory grows with the number of steps.
+    /// memory, so no memory grows with the number of steps. A call that is more
+    /// work than one dispatch should take is split as
+    /// [`sram_loop_forward`](Self::sram_loop_forward) is.
     ///
     /// # Errors
     ///
@@ -553,6 +660,26 @@ impl ComputeEngine {
         weights: &LoopWeights<'_>,
         spec: LoopSpec,
     ) -> Result<LoopGrads, SramLoopError> {
+        self.sram_loop_backward_split(ctx, h, grad_out, weights, spec, MAX_DISPATCH_WORK)
+    }
+
+    /// [`sram_loop_backward`](Self::sram_loop_backward) with
+    /// `max_dispatch_work` multiply-adds as the bound on one dispatch, for tests
+    /// of where it splits.
+    ///
+    /// # Errors
+    ///
+    /// As [`sram_loop_backward`](Self::sram_loop_backward).
+    #[doc(hidden)]
+    pub fn sram_loop_backward_split(
+        &self,
+        ctx: &WgpuContext,
+        h: &UnifiedTensor,
+        grad_out: &UnifiedTensor,
+        weights: &LoopWeights<'_>,
+        spec: LoopSpec,
+        max_dispatch_work: u64,
+    ) -> Result<LoopGrads, SramLoopError> {
         let dims = dims(h, weights, spec)?;
         if grad_out.dtype != DType::FP32 || elements(grad_out) != elements(h) {
             return Err(SramLoopError::Input(format!(
@@ -565,24 +692,27 @@ impl ComputeEngine {
             return Err(SramLoopError::Unsupported("no gradient sum kernel".into()));
         };
 
-        // One slice of partial gradients per workgroup, and as many rows of
-        // chunks in each dispatch as the work bound allows.
+        // One slice of partial gradients per workgroup. A dispatch takes a
+        // window of the chunks that keeps each workgroup, which runs its chunks
+        // one after another, and the whole of it within their bounds.
         let (parts, slice) = slice_layout(dims.hidden / 4, dims.gated);
         let chunks = dims.rows.div_ceil(route.plan.rows);
         let binding = ctx.device.limits().max_storage_buffer_binding_size;
-        let slices = u64::from(chunks)
-            .min(MAX_SLICES)
-            .min(MAX_PART_BYTES / (16 * slice))
-            .min(binding / (16 * slice))
-            .max(1);
-        let per_slice = (MAX_GROUP_WORK / route.chunk_work.max(1)).max(1);
-        let window = u32::try_from(slices.saturating_mul(per_slice)).unwrap_or(u32::MAX);
+        let slices = slice_count(chunks, slice, binding);
+        let per_slice = chunks_within(MAX_GROUP_WORK, route.chunk_work);
+        let window = u32::try_from(slices.saturating_mul(u64::from(per_slice)))
+            .unwrap_or(u32::MAX)
+            .min(chunks_within(max_dispatch_work, route.chunk_work));
         // At most 256 slices or one, so it fits.
         let slices = slices as u32;
         let part = UnifiedTensor::empty(ctx, &[(4 * slice * u64::from(slices)) as usize]);
         let empty = |t: &UnifiedTensor| UnifiedTensor::empty(ctx, &t.shape);
         let hidden = empty(h);
 
+        let split = chunks > window;
+        if split {
+            ctx.flush();
+        }
         let mut first = 0u32;
         while first < chunks {
             let end = first.saturating_add(window).min(chunks);
@@ -614,6 +744,9 @@ impl ComputeEngine {
                 entries.push((6, bias.buffer()));
             }
             self.run(ctx, &route.kernels.main, &entries, grid(slices));
+            if split {
+                ctx.flush();
+            }
             first = end;
         }
 

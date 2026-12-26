@@ -132,7 +132,7 @@ fn sl_step_back(lane: u32, at: u32, rows: u32, eps: f32) {
     // da and dg: the gradients of the two linear outputs.
     for (var e = lane; e < size; e += WG) {
         let u = sl_products(e);
-        let dz = w_lam[e] * loop_slope(sl_input(u));
+        let dz = loop_back(w_lam[e], sl_input(u));
 //#gated
         w_da[e] = dz * sl_silu(u.g);
         w_dg[e] = dz * sl_silu_slope(u.g) * u.a;
@@ -166,10 +166,12 @@ fn sl_step_back(lane: u32, at: u32, rows: u32, eps: f32) {
     }
     workgroupBarrier();
     // dh = m s dn - (m^3 / H) h sum(s h dn), plus lambda itself if residual.
+    // m^3 alone is below f32 for rows of about 4e12 and more, so each factor m
+    // goes to what it brings near 1.
     for (var e = lane; e < size; e += WG) {
         let r = e / H4;
         let m = w_m[r];
-        let dh = m * sl_s[e % H4] * w_n[e] - (m * m * m / f32(H)) * w_h[e] * w_dot[r];
+        let dh = m * sl_s[e % H4] * w_n[e] - m * (m * w_h[e]) * (m * w_dot[r]) / f32(H);
         w_lam[e] = select(dh, w_lam[e] + dh, RESIDUAL);
     }
 }
@@ -243,7 +245,11 @@ fn sram_loop_backward(
     if sl_p.clear == 1u {
         sl_zero(lane, at);
     }
-    for (var c = sl_p.chunk_first + slice_id; c < sl_p.chunk_end; c += sl_p.slices) {
+    // Chunk c goes to slice c % slices in every dispatch, so each slice adds
+    // its chunks in the same order however they are split into dispatches.
+    let ahead = sl_p.chunk_first % sl_p.slices;
+    let skip = (slice_id + sl_p.slices - ahead) % sl_p.slices;
+    for (var c = sl_p.chunk_first + skip; c < sl_p.chunk_end; c += sl_p.slices) {
         sl_chunk(lane, at, c);
     }
 }
