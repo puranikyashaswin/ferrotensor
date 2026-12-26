@@ -189,6 +189,41 @@ fn a_token_file_cannot_be_packed() {
     }
 }
 
+/// Only `--curriculum` reads `difficulty`: a file that keeps something of its
+/// own in that field trains with `--pack`, as it does with neither flag.
+#[test]
+#[ignore = "needs a GPU"]
+fn only_curriculum_reads_the_difficulty_field() {
+    let model = model_dir("seqpack-difficulty");
+    let tmp = common::TempDir::new("seqpack-difficulty-data");
+    let data = tmp.path().join("rows.jsonl");
+    std::fs::write(
+        &data,
+        "{\"prompt\": \"w4\", \"response\": \"w5 w6\", \"difficulty\": \"expert\"}\n\
+         {\"prompt\": \"w7\", \"response\": \"w8 w9\", \"difficulty\": 2.0}\n",
+    )
+    .expect("write rows");
+    let out = tmp.path().join("out");
+    let flags = [
+        "--task",
+        "sft",
+        "--no-chat-template",
+        "--max-steps",
+        "1",
+        "--json",
+    ];
+    assert_success(&train(
+        model.path(),
+        &data,
+        &out,
+        &[&flags[..], &["--pack"]].concat(),
+    ));
+    for extra in [&["--curriculum"][..], &["--pack", "--curriculum"]] {
+        let run = train(model.path(), &data, &out, &[&flags[..], extra].concat());
+        refused(&run, "difficulty must be");
+    }
+}
+
 /// `--curriculum` trains the easy rows first and the hard ones last, by their
 /// tags and not by their length.
 #[test]

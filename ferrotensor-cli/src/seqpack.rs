@@ -397,7 +397,7 @@ pub(crate) fn load(
             ))
         }
         (Task::Sft, _) => {
-            let mut examples = sft_examples(args, ext == "json", tokenizer)?;
+            let mut examples = sft_examples(args, ext == "json", options.curriculum, tokenizer)?;
             examples.truncate(keep);
             let end_token = args.no_chat_template.then_some(options.eos);
             from_examples(examples, end_token, seq, options)
@@ -488,11 +488,13 @@ struct SftRow {
     difficulty: Option<Value>,
 }
 
-/// The examples of an SFT file with their tags. A row that makes no example
+/// The examples of an SFT file with their tags, which `--curriculum` reads from
+/// `difficulty` and which are all `None` without it. A row that makes no example
 /// (its prompt is longer than `--seq-len`) is left out, as without the flags.
 fn sft_examples(
     args: &DataArgs,
     array: bool,
+    curriculum: bool,
     tokenizer: &Tokenizer,
 ) -> Result<Vec<(TrainingExample, Option<Class>)>> {
     let file = args.data.display().to_string();
@@ -524,8 +526,8 @@ fn sft_examples(
     }
     let mut tagged = Vec::with_capacity(rows.len());
     for (place, row) in rows {
-        let class = Class::of(row.difficulty.as_ref())
-            .map_err(|e| unmet(format!("{file}: {place}: {e}")))?;
+        let difficulty = row.difficulty.as_ref().filter(|_| curriculum);
+        let class = Class::of(difficulty).map_err(|e| unmet(format!("{file}: {place}: {e}")))?;
         tagged.push((place, row, class));
     }
     let (chat, seq) = (!args.no_chat_template, args.seq_len);
