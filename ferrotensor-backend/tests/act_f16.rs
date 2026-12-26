@@ -60,6 +60,38 @@ fn values(n: usize, seed: u64) -> Vec<f32> {
         .collect()
 }
 
+/// `n` [`values`] with the large ones scaled down to below 4.
+fn small(n: usize, seed: u64) -> Vec<f32> {
+    values(n, seed)
+        .into_iter()
+        .map(|v| if v.abs() > 4.0 { v / 16384.0 } else { v })
+        .collect()
+}
+
+/// `rows` rows of `size` values for a kernel that reduces over a row. The first
+/// row has all of [`values`]; the others are [`small`], because one large value
+/// in a row shrinks all its other normalised values.
+fn row_values(rows: usize, size: usize, seed: u64) -> Vec<f32> {
+    let mut v = small(rows * size, seed);
+    v[..size].copy_from_slice(&values(size, seed));
+    v
+}
+
+/// The reciprocal of the root mean square of `row`, with `eps` under the root.
+fn inverse_rms(row: &[f64], eps: f64) -> f64 {
+    1.0 / (row.iter().map(|v| v * v).sum::<f64>() / row.len() as f64 + eps).sqrt()
+}
+
+/// The mean of `row`, the reciprocal of its standard deviation with `eps` under
+/// the root, and the mean of the sizes of its elements.
+fn moments(row: &[f64], eps: f64) -> (f64, f64, f64) {
+    let n = row.len() as f64;
+    let mean = row.iter().sum::<f64>() / n;
+    let var = row.iter().map(|v| (v - mean) * (v - mean)).sum::<f64>() / n;
+    let spread = row.iter().map(|v| v.abs()).sum::<f64>() / n;
+    (mean, 1.0 / (var + eps).sqrt(), spread)
+}
+
 /// What a kernel loads from `data` stored as f16.
 fn loaded(data: &[f32]) -> Vec<f64> {
     data.iter().map(|&v| f16::from_f32(v).to_f64()).collect()
@@ -233,6 +265,41 @@ impl Cases<'_> {
         }
     }
 
+    /// Checks an f32 output of the entry point `name`: element `i` within
+    /// `abs(i)` of the reference.
+    fn check_f32(
+        &mut self,
+        name: &'static str,
+        got: &UnifiedTensor,
+        want: &[f64],
+        abs: &dyn Fn(usize) -> f64,
+    ) {
+        let got = pollster::block_on(got.to_vec(self.ctx)).unwrap();
+        assert_eq!(got.len(), want.len(), "{name}");
+        let wrong = got.iter().zip(want).enumerate().find(|&(i, (&g, &w))| {
+            let g = f64::from(g);
+            let agrees = g == w || (g - w).abs() <= abs(i) || (g.is_nan() && w.is_nan());
+            !agrees
+        });
+        if let Some((i, (g, w))) = wrong {
+            self.wrong
+                .push(format!("{name}: f32 output at {i}: {g} for {w}"));
+        }
+        if !self.ran.contains(&name) {
+            self.ran.push(name);
+        }
+    }
+
+    /// Checks that two f16 outputs of `name` have the same bits.
+    fn same(&mut self, name: &'static str, got: &UnifiedTensor, want: &UnifiedTensor) {
+        let (got, want) = (self.halves(got), self.halves(want));
+        let wrong = got.iter().zip(&want).filter(|(g, w)| g != w).count();
+        if got.len() != want.len() || wrong != 0 {
+            self.wrong
+                .push(format!("{name}: {wrong} of {} differ in bits", got.len()));
+        }
+    }
+
     fn arithmetic(&mut self) {
         let (a, b) = (values(N, 1), values(N, 2));
         let (ta, tb) = (self.act(&a, &[N]), self.act(&b, &[N]));
@@ -367,6 +434,284 @@ impl Cases<'_> {
         self.check("relu_backward", &gi, &want, Bound::Same);
     }
 
+    /// Forward norms over rows of more elements than a workgroup has lanes,
+    /// and an odd number of elements in all.
+    fn norms(&mut self) {
+        const ROWS: usize = 5;
+        const SIZE: usize = 517;
+        const SHAPE: [usize; 2] = [ROWS, SIZE];
+        const EPS: f32 = 1e-5;
+        let eps = f64::from(EPS);
+
+        let (weight, bias) = (values(SIZE, 12), values(SIZE, 13));
+        let tweight = UnifiedTensor::new(self.ctx, &weight, &[SIZE]);
+        let tbias = UnifiedTensor::new(self.ctx, &bias, &[SIZE]);
+        let x = row_values(ROWS, SIZE, 14);
+        let tx = self.act(&x, &SHAPE);
+        let x = loaded(&x);
+        // Every row divided by its root mean square and scaled by the weight.
+        let rms_normed = |x: &[f64], eps: f64| -> Vec<f64> {
+            x.chunks(SIZE)
+                .flat_map(|row| {
+                    let inv = inverse_rms(row, eps);
+                    row.iter()
+                        .zip(&weight)
+                        .map(move |(&v, &w)| v * inv * f64::from(w))
+                })
+                .collect()
+        };
+
+        let out = self.out(&SHAPE);
+        self.engine.rms_norm_eps(self.ctx, &tx, &tweight, &out, EPS);
+        self.check(
+            "rms_norm",
+            &out,
+            &rms_normed(&x, eps),
+            Bound::Near(&|_| 0.0),
+        );
+
+        let (a, b) = (small(ROWS * SIZE, 15), small(ROWS * SIZE, 16));
+        let (ta, tb) = (self.act(&a, &SHAPE), self.act(&b, &SHAPE));
+        let (sum, out) = (self.out(&SHAPE), self.out(&SHAPE));
+        self.engine
+            .add_rms_norm(self.ctx, &ta, &tb, &tweight, &sum, &out, EPS);
+        let added: Vec<f64> = loaded(&a)
+            .iter()
+            .zip(loaded(&b))
+            .map(|(a, b)| a + b)
+            .collect();
+        self.check("add_rms_norm", &sum, &added, Bound::Same);
+        // The norm is taken of the sum as it is stored.
+        let kept: Vec<f64> = added
+            .iter()
+            .map(|&v| f16::from_bits(stored(v)).to_f64())
+            .collect();
+        self.check(
+            "add_rms_norm",
+            &out,
+            &rms_normed(&kept, eps),
+            Bound::Near(&|_| 0.0),
+        );
+        // And the method promises the bits of the two kernels run one after
+        // the other.
+        let (sum_two, out_two) = (self.out(&SHAPE), self.out(&SHAPE));
+        self.engine.add(self.ctx, &ta, &tb, &sum_two);
+        self.engine
+            .rms_norm_eps(self.ctx, &sum_two, &tweight, &out_two, EPS);
+        self.same("add_rms_norm", &sum, &sum_two);
+        self.same("add_rms_norm", &out, &out_two);
+
+        let out = self.out(&SHAPE);
+        let stats = UnifiedTensor::empty(self.ctx, &[ROWS, 2]);
+        self.engine
+            .layer_norm(self.ctx, &tx, &tweight, &tbias, &out, &stats, EPS)
+            .unwrap();
+        let rows: Vec<(f64, f64, f64)> = x.chunks(SIZE).map(|row| moments(row, eps)).collect();
+        let want: Vec<f64> = (0..ROWS * SIZE)
+            .map(|i| {
+                let (mean, rstd, _) = rows[i / SIZE];
+                (x[i] - mean) * rstd * f64::from(weight[i % SIZE]) + f64::from(bias[i % SIZE])
+            })
+            .collect();
+        let near = |i: usize| {
+            let (_, rstd, spread) = rows[i / SIZE];
+            let scale = f64::from(weight[i % SIZE]).abs() * rstd;
+            scale * (x[i].abs() + spread) * 1e-5 + f64::from(bias[i % SIZE]).abs() * 1e-6
+        };
+        self.check("layer_norm", &out, &want, Bound::Near(&near));
+        let want: Vec<f64> = rows
+            .iter()
+            .flat_map(|&(mean, rstd, _)| [mean, rstd])
+            .collect();
+        let near = |i: usize| {
+            let (_, rstd, spread) = rows[i / 2];
+            if i.is_multiple_of(2) {
+                spread * 1e-5
+            } else {
+                rstd * 1e-5
+            }
+        };
+        self.check_f32("layer_norm", &stats, &want, &near);
+
+        let out = self.out(&SHAPE);
+        self.engine.l2_norm(self.ctx, &tx, &out, 1e-6);
+        let want: Vec<f64> = x
+            .chunks(SIZE)
+            .flat_map(|row| {
+                let squares: f64 = row.iter().map(|v| v * v).sum();
+                let inv = 1.0 / (squares + f64::from(1e-6_f32)).sqrt();
+                row.iter().map(move |v| v * inv)
+            })
+            .collect();
+        self.check("l2_norm", &out, &want, Bound::Near(&|_| 0.0));
+
+        // One row: the sum of the two stays in f32 and is not stored.
+        let (a, b) = (small(SIZE, 18), small(SIZE, 19));
+        let (ta, tb) = (self.act(&a, &[SIZE]), self.act(&b, &[SIZE]));
+        let out = self.out(&[SIZE]);
+        self.engine
+            .rms_norm_residual(self.ctx, &ta, &tb, &tweight, &out);
+        let added: Vec<f64> = loaded(&a)
+            .iter()
+            .zip(loaded(&b))
+            .map(|(a, b)| a + b)
+            .collect();
+        let want = rms_normed(&added, f64::from(1e-5_f32));
+        self.check("rms_norm_residual", &out, &want, Bound::Near(&|_| 0.0));
+    }
+
+    /// The backward passes of the norms, on the shape of [`norms`](Self::norms).
+    fn norm_gradients(&mut self) {
+        const ROWS: usize = 5;
+        const SIZE: usize = 517;
+        const SHAPE: [usize; 2] = [ROWS, SIZE];
+        const EPS: f32 = 1e-5;
+        let eps = f64::from(EPS);
+
+        let weight = values(SIZE, 12);
+        let tweight = UnifiedTensor::new(self.ctx, &weight, &[SIZE]);
+        let w: Vec<f64> = weight.iter().map(|&w| f64::from(w)).collect();
+        let x = row_values(ROWS, SIZE, 14);
+        let grad = row_values(ROWS, SIZE, 17);
+        let old = small(ROWS * SIZE, 20);
+        let (tx, tgrad) = (self.act(&x, &SHAPE), self.act(&grad, &SHAPE));
+        let (x, grad, old_loaded) = (loaded(&x), loaded(&grad), loaded(&old));
+
+        // Per row: 1 / rms, the coefficient of x in the gradient, and the size
+        // of the terms that cancel in it.
+        let rows: Vec<(f64, f64, f64)> = (0..ROWS)
+            .map(|r| {
+                let at = r * SIZE..(r + 1) * SIZE;
+                let inv = inverse_rms(&x[at.clone()], eps);
+                let terms: Vec<f64> = at.map(|i| grad[i] * w[i % SIZE] * x[i]).collect();
+                let cube = inv * inv * inv / SIZE as f64;
+                let coefficient = terms.iter().sum::<f64>() * cube;
+                let size = terms.iter().map(|t| t.abs()).sum::<f64>() * cube;
+                (inv, coefficient, size)
+            })
+            .collect();
+        let norm_gradient: Vec<f64> = (0..ROWS * SIZE)
+            .map(|i| {
+                let (inv, coefficient, _) = rows[i / SIZE];
+                grad[i] * w[i % SIZE] * inv - x[i] * coefficient
+            })
+            .collect();
+        let terms = |i: usize| {
+            let (inv, _, size) = rows[i / SIZE];
+            (grad[i] * w[i % SIZE] * inv).abs() + x[i].abs() * size
+        };
+
+        // beta = 0 writes the gradient, beta = 1 adds it to what is there.
+        let gx = self.out(&SHAPE);
+        let gw = UnifiedTensor::empty(self.ctx, &[SIZE]);
+        self.engine
+            .rms_norm_backward(self.ctx, &tx, &tweight, &tgrad, &gx, Some(&gw), EPS);
+        let near = |i: usize| terms(i) * 1e-5;
+        self.check("rms_norm_backward", &gx, &norm_gradient, Bound::Near(&near));
+        let column = |i: usize| -> Vec<f64> {
+            (0..ROWS)
+                .map(|r| grad[r * SIZE + i] * x[r * SIZE + i] * rows[r].0)
+                .collect()
+        };
+        let want: Vec<f64> = (0..SIZE).map(|i| column(i).iter().sum()).collect();
+        let near = |i: usize| column(i).iter().map(|v| v.abs()).sum::<f64>() * 1e-5 + 1e-7;
+        self.check_f32("rms_norm_backward_weight", &gw, &want, &near);
+
+        let gx = self.act(&old, &SHAPE);
+        self.engine
+            .rms_norm_backward_beta(self.ctx, &tx, &tweight, &tgrad, (&gx, 1.0), None, EPS);
+        let want: Vec<f64> = (0..ROWS * SIZE)
+            .map(|i| old_loaded[i] + norm_gradient[i])
+            .collect();
+        let near = |i: usize| (terms(i) + old_loaded[i].abs()) * 1e-5;
+        self.check("rms_norm_backward", &gx, &want, Bound::Near(&near));
+
+        // LayerNorm, from statistics the reference shares with the kernel.
+        let host_stats: Vec<(f32, f32)> = x
+            .chunks(SIZE)
+            .map(|row| {
+                let (mean, rstd, _) = moments(row, eps);
+                (mean as f32, rstd as f32)
+            })
+            .collect();
+        let flat: Vec<f32> = host_stats.iter().flat_map(|&(m, r)| [m, r]).collect();
+        let tstats = UnifiedTensor::new(self.ctx, &flat, &[ROWS, 2]);
+        let xhat: Vec<f64> = (0..ROWS * SIZE)
+            .map(|i| {
+                let (mean, rstd) = host_stats[i / SIZE];
+                (x[i] - f64::from(mean)) * f64::from(rstd)
+            })
+            .collect();
+        let gws: Vec<f64> = (0..ROWS * SIZE).map(|i| grad[i] * w[i % SIZE]).collect();
+        let sums: Vec<[f64; 4]> = (0..ROWS)
+            .map(|r| {
+                let at = r * SIZE..(r + 1) * SIZE;
+                let n = SIZE as f64;
+                [
+                    at.clone().map(|i| gws[i]).sum::<f64>() / n,
+                    at.clone().map(|i| gws[i] * xhat[i]).sum::<f64>() / n,
+                    at.clone().map(|i| gws[i].abs()).sum::<f64>() / n,
+                    at.map(|i| (gws[i] * xhat[i]).abs()).sum::<f64>() / n,
+                ]
+            })
+            .collect();
+        let want: Vec<f64> = (0..ROWS * SIZE)
+            .map(|i| {
+                let rstd = f64::from(host_stats[i / SIZE].1);
+                let [s1, s2, _, _] = sums[i / SIZE];
+                rstd * (gws[i] - s1 - xhat[i] * s2)
+            })
+            .collect();
+        let near = |i: usize| {
+            let rstd = f64::from(host_stats[i / SIZE].1);
+            let [_, _, a1, a2] = sums[i / SIZE];
+            rstd * (gws[i].abs() + a1 + xhat[i].abs() * a2) * 1e-5
+        };
+        let affine_w: Vec<f64> = (0..SIZE)
+            .map(|i| {
+                (0..ROWS)
+                    .map(|r| grad[r * SIZE + i] * xhat[r * SIZE + i])
+                    .sum()
+            })
+            .collect();
+        let affine_b: Vec<f64> = (0..SIZE)
+            .map(|i| (0..ROWS).map(|r| grad[r * SIZE + i]).sum())
+            .collect();
+        let near_w = |i: usize| {
+            (0..ROWS)
+                .map(|r| {
+                    let (mean, rstd) = host_stats[r];
+                    let spread = x[r * SIZE + i].abs() + f64::from(mean).abs();
+                    grad[r * SIZE + i].abs() * spread * f64::from(rstd)
+                })
+                .sum::<f64>()
+                * 1e-5
+                + 1e-7
+        };
+        let near_b = |i: usize| (0..ROWS).map(|r| grad[r * SIZE + i].abs()).sum::<f64>() * 1e-6;
+
+        for frozen_weight in [false, true] {
+            let gx = self.out(&SHAPE);
+            let gw = UnifiedTensor::empty(self.ctx, &[SIZE]);
+            let gb = UnifiedTensor::empty(self.ctx, &[SIZE]);
+            self.engine.layer_norm_backward(
+                self.ctx,
+                &tx,
+                &tweight,
+                &tgrad,
+                &tstats,
+                &gx,
+                (!frozen_weight).then_some(&gw),
+                Some(&gb),
+            );
+            self.check("layer_norm_backward", &gx, &want, Bound::Near(&near));
+            if !frozen_weight {
+                self.check_f32("layer_norm_backward_affine", &gw, &affine_w, &near_w);
+            }
+            self.check_f32("layer_norm_backward_affine", &gb, &affine_b, &near_b);
+        }
+    }
+
     fn exp_gates(&mut self) {
         const HEADS: usize = 5;
         const SHAPE: [usize; 2] = [207, HEADS];
@@ -435,6 +780,8 @@ fn f16_kernels_match_the_host_reference() {
         cases.gates();
         cases.backward_arithmetic();
         cases.activations();
+        cases.norms();
+        cases.norm_gradients();
         cases.exp_gates();
         assert!(engine.act16_module_built());
         assert!(
@@ -497,5 +844,23 @@ fn a_store_out_of_range_is_infinity_and_edge_values_keep_their_bits() {
         let got = cases.halves(&out);
         assert_eq!(got[..4], [0x7c00, 0xfc00, 0x0001, 0x8000], "mul");
         assert!(f16::from_bits(got[4]).is_nan(), "mul NaN: {:#06x}", got[4]);
+
+        // A row of ones has a root mean square of exactly 1, so RMSNorm stores
+        // the f32 weight itself.
+        let weight = [1e6, -1e6, 65504.0, tiny, -0.0, f32::NAN];
+        let tweight = UnifiedTensor::new(&ctx, &weight, &[6]);
+        let out = cases.out(&[1, 6]);
+        engine.rms_norm_eps(&ctx, &cases.act(&[1.0; 6], &[1, 6]), &tweight, &out, 0.0);
+        let got = cases.halves(&out);
+        assert_eq!(
+            got[..5],
+            [0x7c00, 0xfc00, 0x7bff, 0x0001, 0x8000],
+            "rms_norm"
+        );
+        assert!(
+            f16::from_bits(got[5]).is_nan(),
+            "rms_norm NaN: {:#06x}",
+            got[5]
+        );
     }
 }

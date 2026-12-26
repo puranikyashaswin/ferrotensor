@@ -125,9 +125,9 @@ fn rope_out(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_workgrou
 }
 
 // --- 3. RMSNorm ---
-@group(0) @binding(0) var<storage, read> rms_input: array<f32>;
+@group(0) @binding(0) var<storage, read> rms_input: array<ACT>;
 @group(0) @binding(1) var<storage, read> rms_weight: array<f32>;
-@group(0) @binding(2) var<storage, read_write> rms_out: array<f32>;
+@group(0) @binding(2) var<storage, read_write> rms_out: array<ACT>;
 @group(0) @binding(3) var<uniform> rms_params: vec4<u32>; // size, rows, eps bits, 0
 
 @compute @workgroup_size(256)
@@ -139,13 +139,13 @@ fn rms_norm(@builtin(local_invocation_index) lid: u32, @builtin(workgroup_id) wg
     let off = row * size;
     var ss = 0.0;
     for (var i = lid; i < size; i += ROW_WG) {
-        let v = rms_input[off + i];
+        let v = act_load(rms_input[off + i]);
         ss += v * v;
     }
     ss = row_sum(lid, ss);
     let inv_rms = 1.0 / sqrt(ss / f32(size) + bitcast<f32>(rms_params.z));
     for (var i = lid; i < size; i += ROW_WG) {
-        rms_out[off + i] = rms_input[off + i] * inv_rms * rms_weight[i];
+        rms_out[off + i] = act_store(act_load(rms_input[off + i]) * inv_rms * rms_weight[i]);
     }
 }
 
@@ -153,12 +153,13 @@ fn rms_norm(@builtin(local_invocation_index) lid: u32, @builtin(workgroup_id) wg
 // sum = a + b (written to arn_sum) and out = sum / rms(sum) * weight. Each lane
 // adds, squares and reduces its elements in the order of `add` followed by
 // `rms_norm`, so both outputs have the bits of the two kernels run one after
-// the other. The second pass reads back the values this lane wrote itself.
-@group(0) @binding(0) var<storage, read> arn_a: array<f32>;
-@group(0) @binding(1) var<storage, read> arn_b: array<f32>;
+// the other: the sum is squared as it is stored. The second pass reads back the
+// values this lane wrote itself.
+@group(0) @binding(0) var<storage, read> arn_a: array<ACT>;
+@group(0) @binding(1) var<storage, read> arn_b: array<ACT>;
 @group(0) @binding(2) var<storage, read> arn_weight: array<f32>;
-@group(0) @binding(3) var<storage, read_write> arn_sum: array<f32>;
-@group(0) @binding(4) var<storage, read_write> arn_out: array<f32>;
+@group(0) @binding(3) var<storage, read_write> arn_sum: array<ACT>;
+@group(0) @binding(4) var<storage, read_write> arn_out: array<ACT>;
 @group(0) @binding(5) var<uniform> arn_params: vec4<u32>; // size, rows, eps bits, 0
 
 @compute @workgroup_size(256)
@@ -170,14 +171,15 @@ fn add_rms_norm(@builtin(local_invocation_index) lid: u32, @builtin(workgroup_id
     let off = row * size;
     var ss = 0.0;
     for (var i = lid; i < size; i += ROW_WG) {
-        let v = arn_a[off + i] + arn_b[off + i];
-        arn_sum[off + i] = v;
+        let stored = act_store(act_load(arn_a[off + i]) + act_load(arn_b[off + i]));
+        arn_sum[off + i] = stored;
+        let v = act_load(stored);
         ss += v * v;
     }
     ss = row_sum(lid, ss);
     let inv_rms = 1.0 / sqrt(ss / f32(size) + bitcast<f32>(arn_params.z));
     for (var i = lid; i < size; i += ROW_WG) {
-        arn_out[off + i] = arn_sum[off + i] * inv_rms * arn_weight[i];
+        arn_out[off + i] = act_store(act_load(arn_sum[off + i]) * inv_rms * arn_weight[i]);
     }
 }
 
@@ -186,10 +188,10 @@ fn add_rms_norm(@builtin(local_invocation_index) lid: u32, @builtin(workgroup_id
 // Each row's inv is kept for rms_norm_backward_weight. With beta != 0 the result
 // is added to grad_x's earlier contents (beta * grad_x + the gradient); with
 // beta = 0 grad_x is never read.
-@group(0) @binding(0) var<storage, read> rmsb_x: array<f32>;
-@group(0) @binding(1) var<storage, read> rmsb_g: array<f32>;
+@group(0) @binding(0) var<storage, read> rmsb_x: array<ACT>;
+@group(0) @binding(1) var<storage, read> rmsb_g: array<ACT>;
 @group(0) @binding(2) var<storage, read> rmsb_w: array<f32>;
-@group(0) @binding(3) var<storage, read_write> rmsb_gx: array<f32>;
+@group(0) @binding(3) var<storage, read_write> rmsb_gx: array<ACT>;
 @group(0) @binding(4) var<storage, read_write> rmsb_inv: array<f32>;
 @group(0) @binding(5) var<uniform> rmsb_params: vec4<u32>; // size, rows, eps bits, beta bits
 
@@ -217,28 +219,28 @@ fn rms_norm_backward(@builtin(local_invocation_index) lid: u32, @builtin(workgro
     var ss = 0.0;
     var gwx = 0.0;
     for (var i = lid; i < size; i += ROW_WG) {
-        let xv = rmsb_x[off + i];
+        let xv = act_load(rmsb_x[off + i]);
         ss += xv * xv;
-        gwx += rmsb_g[off + i] * rmsb_w[i] * xv;
+        gwx += act_load(rmsb_g[off + i]) * rmsb_w[i] * xv;
     }
     let sums = norm_sum2(lid, vec2<f32>(ss, gwx));
     let inv = 1.0 / sqrt(sums.x / f32(size) + bitcast<f32>(rmsb_params.z));
     let coef = sums.y * inv * inv * inv / f32(size);
     let beta = bitcast<f32>(rmsb_params.w);
     for (var i = lid; i < size; i += ROW_WG) {
-        let gv = rmsb_g[off + i] * rmsb_w[i] * inv - rmsb_x[off + i] * coef;
+        let gv = act_load(rmsb_g[off + i]) * rmsb_w[i] * inv - act_load(rmsb_x[off + i]) * coef;
         if (beta == 0.0) {
-            rmsb_gx[off + i] = gv;
+            rmsb_gx[off + i] = act_store(gv);
         } else {
-            rmsb_gx[off + i] = beta * rmsb_gx[off + i] + gv;
+            rmsb_gx[off + i] = act_store(beta * act_load(rmsb_gx[off + i]) + gv);
         }
     }
     if (lid == 0u) { rmsb_inv[row] = inv; }
 }
 
 // grad_w[i] = sum over rows of g * x * inv, 64 features x 4 row stripes per workgroup.
-@group(0) @binding(0) var<storage, read> rmsw_x: array<f32>;
-@group(0) @binding(1) var<storage, read> rmsw_g: array<f32>;
+@group(0) @binding(0) var<storage, read> rmsw_x: array<ACT>;
+@group(0) @binding(1) var<storage, read> rmsw_g: array<ACT>;
 @group(0) @binding(2) var<storage, read> rmsw_inv: array<f32>;
 @group(0) @binding(3) var<storage, read_write> rmsw_gw: array<f32>;
 @group(0) @binding(4) var<uniform> rmsw_params: vec4<u32>; // size, rows, 0, 0
@@ -254,7 +256,7 @@ fn rms_norm_backward_weight(
     var acc = 0.0;
     if (i < size) {
         for (var r = lid.y; r < rmsw_params.y; r += 4u) {
-            acc += rmsw_g[r * size + i] * rmsw_x[r * size + i] * rmsw_inv[r];
+            acc += act_load(rmsw_g[r * size + i]) * act_load(rmsw_x[r * size + i]) * rmsw_inv[r];
         }
     }
     norm_red2[lid.y * 64u + lid.x] = vec2<f32>(acc, 0.0);
@@ -272,10 +274,10 @@ fn rms_norm_backward_weight(
 // one-pass form E[x^2] - mean^2 loses every digit of it when the mean is
 // large against the spread. Each row's mean and rstd = 1 / sqrt(var + eps) go
 // to ln_stats at [2 * row] and [2 * row + 1] for the backward kernels.
-@group(0) @binding(0) var<storage, read> ln_input: array<f32>;
+@group(0) @binding(0) var<storage, read> ln_input: array<ACT>;
 @group(0) @binding(1) var<storage, read> ln_weight: array<f32>;
 @group(0) @binding(2) var<storage, read> ln_bias: array<f32>;
-@group(0) @binding(3) var<storage, read_write> ln_out: array<f32>;
+@group(0) @binding(3) var<storage, read_write> ln_out: array<ACT>;
 @group(0) @binding(4) var<storage, read_write> ln_stats: array<f32>;
 @group(0) @binding(5) var<uniform> ln_params: vec4<u32>; // size, rows, eps bits, 0
 
@@ -288,17 +290,18 @@ fn layer_norm(@builtin(local_invocation_index) lid: u32, @builtin(workgroup_id) 
     let off = row * size;
     var total = 0.0;
     for (var i = lid; i < size; i += ROW_WG) {
-        total += ln_input[off + i];
+        total += act_load(ln_input[off + i]);
     }
     let mean = row_sum(lid, total) / f32(size);
     var sq = 0.0;
     for (var i = lid; i < size; i += ROW_WG) {
-        let d = ln_input[off + i] - mean;
+        let d = act_load(ln_input[off + i]) - mean;
         sq += d * d;
     }
     let rstd = 1.0 / sqrt(row_sum(lid, sq) / f32(size) + bitcast<f32>(ln_params.z));
     for (var i = lid; i < size; i += ROW_WG) {
-        ln_out[off + i] = (ln_input[off + i] - mean) * rstd * ln_weight[i] + ln_bias[i];
+        ln_out[off + i] =
+            act_store((act_load(ln_input[off + i]) - mean) * rstd * ln_weight[i] + ln_bias[i]);
     }
     if (lid == 0u) {
         ln_stats[2u * row] = mean;
@@ -309,11 +312,11 @@ fn layer_norm(@builtin(local_invocation_index) lid: u32, @builtin(workgroup_id) 
 // LayerNorm backward for the input, one workgroup per row. With xhat =
 // (x - mean) * rstd and gw = g * w:
 // grad_x = rstd * (gw - mean(gw) - xhat * mean(gw * xhat)).
-@group(0) @binding(0) var<storage, read> lnb_x: array<f32>;
-@group(0) @binding(1) var<storage, read> lnb_g: array<f32>;
+@group(0) @binding(0) var<storage, read> lnb_x: array<ACT>;
+@group(0) @binding(1) var<storage, read> lnb_g: array<ACT>;
 @group(0) @binding(2) var<storage, read> lnb_w: array<f32>;
 @group(0) @binding(3) var<storage, read> lnb_stats: array<f32>;
-@group(0) @binding(4) var<storage, read_write> lnb_gx: array<f32>;
+@group(0) @binding(4) var<storage, read_write> lnb_gx: array<ACT>;
 @group(0) @binding(5) var<uniform> lnb_params: vec4<u32>; // size, rows, 0, 0
 
 @compute @workgroup_size(256)
@@ -328,23 +331,23 @@ fn layer_norm_backward(@builtin(local_invocation_index) lid: u32, @builtin(workg
     var s1 = 0.0;
     var s2 = 0.0;
     for (var i = lid; i < size; i += ROW_WG) {
-        let gw = lnb_g[off + i] * lnb_w[i];
+        let gw = act_load(lnb_g[off + i]) * lnb_w[i];
         s1 += gw;
-        s2 += gw * (lnb_x[off + i] - mean) * rstd;
+        s2 += gw * (act_load(lnb_x[off + i]) - mean) * rstd;
     }
     let sums = norm_sum2(lid, vec2<f32>(s1, s2)) / f32(size);
     for (var i = lid; i < size; i += ROW_WG) {
-        let gw = lnb_g[off + i] * lnb_w[i];
-        let xhat = (lnb_x[off + i] - mean) * rstd;
-        lnb_gx[off + i] = rstd * (gw - sums.x - xhat * sums.y);
+        let gw = act_load(lnb_g[off + i]) * lnb_w[i];
+        let xhat = (act_load(lnb_x[off + i]) - mean) * rstd;
+        lnb_gx[off + i] = act_store(rstd * (gw - sums.x - xhat * sums.y));
     }
 }
 
 // grad_w[i] = sum over rows of g * xhat and grad_b[i] = sum over rows of g,
 // 64 features x 4 row stripes per workgroup. Bit 0 of params.z asks for grad_w
 // and bit 1 for grad_b; a frozen one is not read or written.
-@group(0) @binding(0) var<storage, read> lnw_x: array<f32>;
-@group(0) @binding(1) var<storage, read> lnw_g: array<f32>;
+@group(0) @binding(0) var<storage, read> lnw_x: array<ACT>;
+@group(0) @binding(1) var<storage, read> lnw_g: array<ACT>;
 @group(0) @binding(2) var<storage, read> lnw_stats: array<f32>;
 @group(0) @binding(3) var<storage, read_write> lnw_gw: array<f32>;
 @group(0) @binding(4) var<storage, read_write> lnw_gb: array<f32>;
@@ -364,9 +367,10 @@ fn layer_norm_backward_affine(
     var acc_b = 0.0;
     if (i < size) {
         for (var r = lid.y; r < lnw_params.y; r += 4u) {
-            let g = lnw_g[r * size + i];
+            let g = act_load(lnw_g[r * size + i]);
             if (want_w) {
-                acc_w += g * (lnw_x[r * size + i] - lnw_stats[2u * r]) * lnw_stats[2u * r + 1u];
+                let x = act_load(lnw_x[r * size + i]);
+                acc_w += g * (x - lnw_stats[2u * r]) * lnw_stats[2u * r + 1u];
             }
             if (want_b) {
                 acc_b += g;
@@ -749,8 +753,8 @@ fn softplus(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_workgrou
 // L2 normalisation of each row: out = x / sqrt(sum(x^2) + eps), as the
 // l2norm of the Gated DeltaNet reference (x * rsqrt(sum(x^2) + eps)). One
 // workgroup per row.
-@group(0) @binding(0) var<storage, read> l2_input: array<f32>;
-@group(0) @binding(1) var<storage, read_write> l2_out: array<f32>;
+@group(0) @binding(0) var<storage, read> l2_input: array<ACT>;
+@group(0) @binding(1) var<storage, read_write> l2_out: array<ACT>;
 @group(0) @binding(2) var<uniform> l2_params: vec4<u32>; // size, rows, eps bits, 0
 
 @compute @workgroup_size(256)
@@ -762,12 +766,12 @@ fn l2_norm(@builtin(local_invocation_index) lid: u32, @builtin(workgroup_id) wg:
     let off = row * size;
     var ss = 0.0;
     for (var i = lid; i < size; i += ROW_WG) {
-        let v = l2_input[off + i];
+        let v = act_load(l2_input[off + i]);
         ss += v * v;
     }
     let inv = 1.0 / sqrt(row_sum(lid, ss) + bitcast<f32>(l2_params.z));
     for (var i = lid; i < size; i += ROW_WG) {
-        l2_out[off + i] = l2_input[off + i] * inv;
+        l2_out[off + i] = act_store(act_load(l2_input[off + i]) * inv);
     }
 }
 
@@ -1242,10 +1246,10 @@ fn silu_gate_backward(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(nu
 // --- 19. Fused RMSNorm + Residual Add ---
 // out = RMSNorm(x + residual) * weight
 // Common in Llama attention/MLP blocks
-@group(0) @binding(0) var<storage, read> fused_rms_x: array<f32>;
-@group(0) @binding(1) var<storage, read> fused_rms_residual: array<f32>;
+@group(0) @binding(0) var<storage, read> fused_rms_x: array<ACT>;
+@group(0) @binding(1) var<storage, read> fused_rms_residual: array<ACT>;
 @group(0) @binding(2) var<storage, read> fused_rms_weight: array<f32>;
-@group(0) @binding(3) var<storage, read_write> fused_rms_out: array<f32>;
+@group(0) @binding(3) var<storage, read_write> fused_rms_out: array<ACT>;
 @group(0) @binding(4) var<uniform> fused_rms_size: u32;
 
 @compute @workgroup_size(256)
@@ -1254,15 +1258,15 @@ fn rms_norm_residual(@builtin(local_invocation_index) lid: u32) {
 
     var ss = 0.0;
     for (var i = lid; i < size; i += ROW_WG) {
-        let val = fused_rms_x[i] + fused_rms_residual[i];
+        let val = act_load(fused_rms_x[i]) + act_load(fused_rms_residual[i]);
         ss += val * val;
     }
     ss = row_sum(lid, ss);
     let inv_rms = 1.0 / sqrt(ss / f32(size) + 1e-5);
 
     for (var i = lid; i < size; i += ROW_WG) {
-        let val = fused_rms_x[i] + fused_rms_residual[i];
-        fused_rms_out[i] = val * inv_rms * fused_rms_weight[i];
+        let val = act_load(fused_rms_x[i]) + act_load(fused_rms_residual[i]);
+        fused_rms_out[i] = act_store(val * inv_rms * fused_rms_weight[i]);
     }
 }
 

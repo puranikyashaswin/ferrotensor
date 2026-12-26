@@ -39,14 +39,17 @@ impl ComputeEngine {
         if rows == 0 || size == 0 {
             return;
         }
+        let store = self.store(&[input, out], &[]);
         let params = uniform(
             ctx,
             bytemuck::cast_slice(&[size as u32, rows as u32, eps.to_bits(), 0]),
         );
-        self.run(
+        self.run_act(
             ctx,
+            store,
             &self.l2_norm,
             &[(0, input.buffer()), (1, out.buffer()), (2, &params)],
+            None,
             grid(rows as u32),
         );
     }
@@ -74,12 +77,14 @@ impl ComputeEngine {
     ) {
         let size = *input.shape.last().unwrap_or(&1);
         let rows = input.shape.iter().product::<usize>() / size;
+        let store = self.store(&[input, out], &[weight]);
         let params = uniform(
             ctx,
             bytemuck::cast_slice(&[size as u32, rows as u32, eps.to_bits(), 0]),
         );
-        self.run(
+        self.run_act(
             ctx,
+            store,
             &self.rms_norm,
             &[
                 (0, input.buffer()),
@@ -87,6 +92,7 @@ impl ComputeEngine {
                 (2, out.buffer()),
                 (3, &params),
             ],
+            None,
             grid(rows as u32),
         );
     }
@@ -116,12 +122,14 @@ impl ComputeEngine {
         if rows == 0 || size == 0 {
             return;
         }
+        let store = self.store(&[a, b, sum, out], &[weight]);
         let params = uniform(
             ctx,
             bytemuck::cast_slice(&[size as u32, rows as u32, eps.to_bits(), 0]),
         );
-        self.run(
+        self.run_act(
             ctx,
+            store,
             &self.add_rms_norm,
             &[
                 (0, a.buffer()),
@@ -131,6 +139,7 @@ impl ComputeEngine {
                 (4, out.buffer()),
                 (5, &params),
             ],
+            None,
             grid(rows as u32),
         );
     }
@@ -188,13 +197,16 @@ impl ComputeEngine {
         if rows == 0 || size == 0 {
             return;
         }
+        let f32s: Vec<&UnifiedTensor> = std::iter::once(weight).chain(grad_weight).collect();
+        let store = self.store(&[input, grad_out, grad_input], &f32s);
         let inv_rms = UnifiedTensor::empty(ctx, &[rows]);
         let params = uniform(
             ctx,
             bytemuck::cast_slice(&[size as u32, rows as u32, eps.to_bits(), beta.to_bits()]),
         );
-        self.run(
+        self.run_act(
             ctx,
+            store,
             &self.rms_norm_bw,
             &[
                 (0, input.buffer()),
@@ -204,14 +216,16 @@ impl ComputeEngine {
                 (4, inv_rms.buffer()),
                 (5, &params),
             ],
+            None,
             grid(rows as u32),
         );
         let Some(grad_weight) = grad_weight else {
             return;
         };
         let params = uniform(ctx, bytemuck::cast_slice(&[size as u32, rows as u32, 0, 0]));
-        self.run(
+        self.run_act(
             ctx,
+            store,
             &self.rms_norm_bw_weight,
             &[
                 (0, input.buffer()),
@@ -220,6 +234,7 @@ impl ComputeEngine {
                 (3, grad_weight.buffer()),
                 (4, &params),
             ],
+            None,
             groups64(size),
         );
     }
@@ -264,12 +279,14 @@ impl ComputeEngine {
         if rows == 0 || size == 0 {
             return Ok(());
         }
+        let store = self.store(&[input, out], &[weight, bias, stats]);
         let params = uniform(
             ctx,
             bytemuck::cast_slice(&[size as u32, rows as u32, eps.to_bits(), 0]),
         );
-        self.run(
+        self.run_act(
             ctx,
+            store,
             &self.layer_norm,
             &[
                 (0, input.buffer()),
@@ -279,6 +296,7 @@ impl ComputeEngine {
                 (4, stats.buffer()),
                 (5, &params),
             ],
+            None,
             grid(rows as u32),
         );
         Ok(())
@@ -312,9 +330,16 @@ impl ComputeEngine {
         if rows == 0 || size == 0 {
             return;
         }
+        let f32s: Vec<&UnifiedTensor> = [weight, stats]
+            .into_iter()
+            .chain(grad_weight)
+            .chain(grad_bias)
+            .collect();
+        let store = self.store(&[input, grad_out, grad_input], &f32s);
         let params = uniform(ctx, bytemuck::cast_slice(&[size as u32, rows as u32, 0, 0]));
-        self.run(
+        self.run_act(
             ctx,
+            store,
             &self.layer_norm_bw,
             &[
                 (0, input.buffer()),
@@ -324,6 +349,7 @@ impl ComputeEngine {
                 (4, grad_input.buffer()),
                 (5, &params),
             ],
+            None,
             grid(rows as u32),
         );
         if grad_weight.is_none() && grad_bias.is_none() {
@@ -337,8 +363,9 @@ impl ComputeEngine {
             ctx,
             bytemuck::cast_slice(&[size as u32, rows as u32, flags, 0]),
         );
-        self.run(
+        self.run_act(
             ctx,
+            store,
             &self.layer_norm_bw_affine,
             &[
                 (0, input.buffer()),
@@ -348,6 +375,7 @@ impl ComputeEngine {
                 (4, grad_bias.unwrap_or(&unused).buffer()),
                 (5, &params),
             ],
+            None,
             groups64(size),
         );
     }
@@ -362,9 +390,11 @@ impl ComputeEngine {
         out: &UnifiedTensor,
     ) {
         let size = x.shape.iter().product::<usize>() as u32;
+        let store = self.store(&[x, residual, out], &[weight]);
         let params = uniform(ctx, bytemuck::cast_slice(&[size]));
-        self.run(
+        self.run_act(
             ctx,
+            store,
             &self.rms_residual,
             &[
                 (0, x.buffer()),
@@ -373,6 +403,7 @@ impl ComputeEngine {
                 (3, out.buffer()),
                 (4, &params),
             ],
+            None,
             (1, 1, 1),
         );
     }

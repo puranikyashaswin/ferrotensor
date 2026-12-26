@@ -557,8 +557,8 @@ fn uniform_buffer(ctx: &WgpuContext, bytes: &[u8]) -> Buffer {
 /// (parameters, their gradients, statistics and losses) f32. Sums and products
 /// are done in f32; a stored value above 65504 in size becomes infinity.
 /// Operands that fit neither form, or f16 activations on a device without
-/// `SHADER_F16`, are an error where the method returns one and a panic where
-/// it does not.
+/// `SHADER_F16`, make a method panic, except one that returns its error as a
+/// message (`Result<_, String>`), which then says why.
 pub struct ComputeEngine {
     /// The parsed core WGSL module from which lazy core pipelines compile on first use.
     module: wgpu::ShaderModule,
