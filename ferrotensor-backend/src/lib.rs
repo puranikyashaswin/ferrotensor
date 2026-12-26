@@ -65,12 +65,13 @@ pub use engine::{
     Epilogue, ExpGateError, ExpertEncoding, ExpertSlots, ExpertStore, FlatLayout, FusedA, FusedOut,
     FusedSpec, GateAct, HyperKeep, HyperMixOut, HyperPending, HyperWeights, LateExpert, LateInputs,
     LayerNormError, LinearAttnError, LoraGrad, LoraMirror, LoraProj, MoeBlock, MoeRouting,
-    PendingRoutes, PlacedExperts, Q4LaneRows, QkvSplit, Qwen4AttnArgs, Qwen4AttnPath,
-    Qwen4AttnShape, Qwen4IndexArgs, Qwen4IndexShape, ResidentArgs, ResidentPicks, ResidentTable,
-    ResolveSlots, RopeFreqs, RopeTableError, RouteLog, RoutedBlock, RowBatch, RowBuffers, RowEntry,
-    TableChange, AUTOTUNE_ENV, COOP_MIN_ROWS, DELTA_CORE_ROWS, FLAT_MAX_ELEMS, HYPER_MIX_ROWS,
-    LATE_ENTRIES_MAX, LATE_PLACES_MAX, LORA_GROUP_MAX, LORA_GROUP_MAX_RANK, MASKED_CE_SKIP,
-    MAX_ROUTED_EXPERTS, QWEN4_MAX_HEAD_DIM, RESIDENT_TOP_K_MAX, SUM_SQUARES_CHUNK,
+    PendingRoutes, PlacedExperts, Q4LaneRows, Q8Noise, Q8Order, Q8Train, QkvSplit, Qwen4AttnArgs,
+    Qwen4AttnPath, Qwen4AttnShape, Qwen4IndexArgs, Qwen4IndexShape, ResidentArgs, ResidentPicks,
+    ResidentTable, ResolveSlots, RopeFreqs, RopeTableError, RouteLog, RoutedBlock, RowBatch,
+    RowBuffers, RowEntry, TableChange, AUTOTUNE_ENV, COOP_MIN_ROWS, DELTA_CORE_ROWS,
+    FLAT_MAX_ELEMS, HYPER_MIX_ROWS, LATE_ENTRIES_MAX, LATE_PLACES_MAX, LORA_GROUP_MAX,
+    LORA_GROUP_MAX_RANK, MASKED_CE_SKIP, MAX_ROUTED_EXPERTS, QWEN4_MAX_HEAD_DIM,
+    RESIDENT_TOP_K_MAX, SUM_SQUARES_CHUNK,
 };
 #[doc(hidden)]
 pub use engine::{

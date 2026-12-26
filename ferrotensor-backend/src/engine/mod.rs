@@ -37,6 +37,7 @@ mod multirow;
 mod norm;
 mod q4_lanes;
 mod q8;
+mod q8_train;
 mod quant;
 mod qwen4_attention;
 mod qwen4_index;
@@ -69,6 +70,7 @@ pub use moe_route_gpu::{
 pub use moe_rows::{RowBatch, RowEntry};
 pub use norm::LayerNormError;
 pub use q4_lanes::{Q4LaneConfig, Q4LaneRows};
+pub use q8_train::{Q8Noise, Q8Order, Q8Train};
 pub use qwen4_attention::{
     qwen4_rope_table, Qwen4AttnArgs, Qwen4AttnPath, Qwen4AttnShape, QWEN4_MAX_HEAD_DIM,
 };
