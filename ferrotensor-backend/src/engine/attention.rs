@@ -214,6 +214,74 @@ impl ComputeEngine {
         );
     }
 
+    /// [`rope_freqs_to`](Self::rope_freqs_to) for rows that a segment table
+    /// cuts into sequences (see [`segment_mask`]): each row is rotated by its
+    /// place inside its own segment, so every sequence starts at position 0.
+    /// `input` and `out` are `[rows, heads * head_dim]`, one row for each
+    /// entry of the table. `inverse` rotates back, which is the backward pass.
+    ///
+    /// # Panics
+    /// When the sizes do not fit the table, or `inv_freq` was made for another
+    /// head size.
+    pub fn rope_segments_to(
+        &self,
+        ctx: &WgpuContext,
+        (input, out): (&UnifiedTensor, &UnifiedTensor),
+        head_dim: usize,
+        segments: &UnifiedTensor,
+        (theta, inv_freq): (f32, Option<&RopeFreqs>),
+        inverse: bool,
+    ) {
+        if let Some(table) = inv_freq {
+            assert!(
+                table.check(head_dim).is_ok(),
+                "the RoPE table was made for head_dim {}, not {head_dim}",
+                table.head_dim
+            );
+        }
+        let rows = segments.shape.get(1).copied().unwrap_or(0);
+        let total: usize = input.shape.iter().product();
+        let heads = total / (rows * head_dim).max(1);
+        assert!(
+            is_segment_table(segments)
+                && rows * heads * head_dim == total
+                && out.shape.iter().product::<usize>() == total,
+            "a segment table {:?} does not fit rows {:?} and {:?} of head_dim {head_dim}",
+            segments.shape,
+            input.shape,
+            out.shape
+        );
+        let params = uniform(
+            ctx,
+            bytemuck::cast_slice(&[
+                head_dim as u32,
+                heads as u32,
+                rows as u32,
+                inverse as u32,
+                theta.to_bits(),
+                u32::from(inv_freq.is_some()),
+                0,
+                0,
+            ]),
+        );
+        let table = match inv_freq {
+            Some(f) => f.device.buffer(),
+            None => self.rope_stub(ctx),
+        };
+        self.run(
+            ctx,
+            &self.rope_segments,
+            &[
+                (0, input.buffer()),
+                (1, out.buffer()),
+                (2, table),
+                (3, segments.buffer()),
+                (4, &params),
+            ],
+            groups64(total / 2),
+        );
+    }
+
     /// Shared body of the rotations above: in place, or into `out` when it
     /// is given. A table in `inv_freq` replaces the angles derived from
     /// `theta`.

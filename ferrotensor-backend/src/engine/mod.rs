@@ -99,8 +99,9 @@ fn shader_source() -> String {
     let thin_src = &include_str!("../shaders/matmul_thin.wgsl").replace("\r\n", "\n");
     let thin_h_src = half_w_thin_matmul(thin_src);
     let split_reduce_src = include_str!("../shaders/matmul_split_reduce.wgsl");
+    let rope_segments_src = include_str!("../shaders/rope_segments.wgsl");
     format!(
-        "{kernels_src}\n{matmul_src}\n{matmul_h_src}\n{matmul_q4_src}\n{matvec_src}\n{matvec_h_src}\n{matvec_q4_src}\n{thin_src}\n{thin_h_src}\n{split_reduce_src}\n{flash_v2_src}\n{flash_v2_bw_src}"
+        "{kernels_src}\n{matmul_src}\n{matmul_h_src}\n{matmul_q4_src}\n{matvec_src}\n{matvec_h_src}\n{matvec_q4_src}\n{thin_src}\n{thin_h_src}\n{split_reduce_src}\n{flash_v2_src}\n{flash_v2_bw_src}\n{rope_segments_src}"
     )
 }
 
@@ -361,7 +362,7 @@ impl ComputeEngine {
         core_kernels!(self;
             kernels:
                 matmul matmul_h matmul_q4 matmul_thin matmul_thin_h matvec matvec_h matvec_q4
-                rope rope_out emb_gather emb_scatter pack_cols rms_norm add_rms_norm rms_norm_bw
+                rope rope_out rope_segments emb_gather emb_scatter pack_cols rms_norm add_rms_norm rms_norm_bw
                 rms_norm_bw_weight layer_norm layer_norm_bw layer_norm_bw_affine gelu_tanh
                 gelu_tanh_bw gelu_erf gelu_erf_bw sigmoid softplus l2_norm exp_gate silu softmax
                 add mul sub add_bw sub_bw mul_bw silu_bw sgd adamw mse_loss mse_loss_bw relu
@@ -552,6 +553,7 @@ pub struct ComputeEngine {
     matvec_q4: LazyKernel,
     rope: LazyKernel,
     rope_out: LazyKernel,
+    rope_segments: LazyKernel,
     emb_gather: LazyKernel,
     emb_scatter: LazyKernel,
     pack_cols: LazyKernel,
@@ -777,6 +779,7 @@ impl ComputeEngine {
             matvec_q4: LazyKernel::new("matvec_q4"),
             rope: LazyKernel::new("rope"),
             rope_out: LazyKernel::new("rope_out"),
+            rope_segments: LazyKernel::new("rope_segments"),
             emb_gather: LazyKernel::new("embedding_gather"),
             emb_scatter: LazyKernel::new("embedding_scatter"),
             pack_cols: LazyKernel::new("pack_columns"),

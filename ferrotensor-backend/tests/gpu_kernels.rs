@@ -18,7 +18,7 @@ mod gpu_lock;
 use common::attention::{causal_rule, cpu_attention, cpu_attention_backward, cpu_attention_lse};
 use ferrotensor_backend::{
     q4, q8, segment_mask, AdamParams, AttentionOptions, ComputeEngine, DType, Epilogue, MatmulPath,
-    MemoryCategory, SkinnyTile, SmallMTile, UnifiedTensor, WgpuContext, COOP_MIN_ROWS,
+    MemoryCategory, RopeFreqs, SkinnyTile, SmallMTile, UnifiedTensor, WgpuContext, COOP_MIN_ROWS,
     MASKED_CE_SKIP, SUM_SQUARES_CHUNK,
 };
 use gpu_lock::GpuLock;
@@ -2400,6 +2400,61 @@ fn rope_into_a_new_buffer_matches_in_place_and_keeps_the_input() {
             let want = cpu_rope_dir(&x, batch, seq, heads, hd, pos, dir);
             assert_close(&name, &read(&out), &want, 1e-4, 1e-4);
         }
+    }
+}
+
+#[test]
+#[ignore = "needs a GPU; run with --ignored --test-threads=1"]
+fn rope_segments_matches_each_segment_alone() {
+    let (_lock, g) = gpu();
+    let e = &g.engine;
+    let (lengths, heads, hd) = ([3usize, 1, 9, 4], 3, 32);
+    let rows: usize = lengths.iter().sum();
+    let x = rand_vec(rows * heads * hd, 15);
+    let input = upload(&x, &[rows, heads * hd]);
+    let table = segment_mask(&g.ctx, &lengths);
+    // A table of its own, so reading it is told apart from deriving theta.
+    let inv: Vec<f32> = (0..hd / 2).map(|i| 0.25 / (i + 1) as f32).collect();
+    let scaled = RopeFreqs::new(&g.ctx, &inv, hd).unwrap();
+    for (freqs, inverse) in [
+        (None, false),
+        (None, true),
+        (Some(&scaled), false),
+        (Some(&scaled), true),
+    ] {
+        let out = zeros(&[rows, heads * hd]);
+        e.rope_segments_to(
+            &g.ctx,
+            (&input, &out),
+            hd,
+            &table,
+            (10000.0, freqs),
+            inverse,
+        );
+        // The reference rotates each segment alone, from position 0.
+        let dir = if inverse { -1.0 } else { 1.0 };
+        let mut want = x.clone();
+        let mut start = 0;
+        for &len in &lengths {
+            for p in 0..len {
+                for h in 0..heads {
+                    let base = ((start + p) * heads + h) * hd;
+                    for i in 0..hd / 2 {
+                        let freq = match freqs {
+                            Some(table) => table.values()[i],
+                            None => 10000f32.powf(-2.0 * i as f32 / hd as f32),
+                        };
+                        let (sin, cos) = (dir * p as f32 * freq).sin_cos();
+                        let (a, b) = (x[base + i], x[base + i + hd / 2]);
+                        want[base + i] = a * cos - b * sin;
+                        want[base + i + hd / 2] = a * sin + b * cos;
+                    }
+                }
+            }
+            start += len;
+        }
+        let name = format!("segments, table {}, inverse {inverse}", freqs.is_some());
+        assert_close(&name, &read(&out), &want, 1e-4, 1e-4);
     }
 }
 

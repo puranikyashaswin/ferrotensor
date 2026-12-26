@@ -23,6 +23,7 @@ pub mod model_builder;
 pub mod qwen4;
 /// Host-side RoPE frequency tables.
 pub mod rope;
+mod segment_rope;
 
 pub use classifier::{mean_pool_matrix, ClassifierHead};
 pub use flash_attention::{
@@ -660,10 +661,10 @@ impl Attention {
     /// [`segment_mask`](ferrotensor_backend::segment_mask) for the sequences
     /// of those rows), flash attention runs on the real rows too, as one
     /// sequence `[1, rows.len()]` in which a row attends only inside its own
-    /// sequence, so no pad is computed there. RoPE still reads each row's
-    /// position from the padded layout, where every sequence starts at
-    /// position 0. The fused q, k and v group takes no segment table, so this
-    /// runs the separate projections.
+    /// sequence, so no pad is computed there. RoPE rotates each row by its
+    /// place in its own sequence, so every sequence starts at position 0. The
+    /// fused q, k and v group takes no segment table, so this runs the
+    /// separate projections.
     pub(crate) fn forward_rows(
         &self,
         engine: &ComputeEngine,
@@ -719,11 +720,12 @@ impl Attention {
                 let (q, k) = rotate(q, k);
                 (q, k, v, [batch, seq])
             }
-            Some(_) if self.rope => {
-                let (q, k) = rotate(padded(&q)?, padded(&k)?);
-                let q = Tensor::gather_rows(&q, rows, engine)?;
-                let k = Tensor::gather_rows(&k, rows, engine)?;
-                (q, k, v, [1, rows.len()])
+            Some(table) if self.rope => {
+                let freqs = (self.rope_theta, self.rope_inv_freq.as_ref());
+                let by_segment = |t: &Tensor| {
+                    segment_rope::rope_segments(t, self.head_dim, table, freqs, engine)
+                };
+                (by_segment(&q), by_segment(&k), v, [1, rows.len()])
             }
             Some(_) => (q, k, v, [1, rows.len()]),
         };
