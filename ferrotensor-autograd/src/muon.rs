@@ -1,22 +1,23 @@
-//! The Muon optimizer for the 2-D hidden weights of a transformer, with AdamW
-//! for every other parameter.
+//! The Muon optimizer for the 2-D hidden weights of a model, with AdamW for
+//! every other parameter.
 //!
 //! Muon (Keller Jordan, "Muon: An optimizer for hidden layers in neural
 //! networks", 2024) keeps one momentum buffer per matrix, forms the Nesterov
-//! update `u = g + mu * m`, and replaces `u` by an approximation of its
-//! nearest orthogonal matrix with five Newton-Schulz iterations before the
-//! step. The step is scaled by `0.2 * sqrt(max(rows, cols))` as in "Muon is
-//! Scalable for LLM Training" (Moonshot AI, arXiv 2502.16982), which gives
-//! the update the root-mean-square size an AdamW update has, whatever the
-//! shape, so one learning rate and one weight decay serve both optimizers.
-//! The iteration runs on the GPU in f32 with the engine's matmul kernels.
+//! update `u = g + mu * m`, divides it by its Frobenius norm and replaces it
+//! by an approximation of the nearest orthogonal matrix with five
+//! Newton-Schulz iterations. The step is the one of the author's
+//! implementation (<https://github.com/KellerJordan/Muon>, `muon.py`): a
+//! decoupled weight decay, then the result times `sqrt(max(1, out / in))` at
+//! Muon's own learning rate, 0.02 by default. A step reads nothing back from
+//! the device: the norm is computed and applied on the GPU, and the iteration
+//! runs in f32 on the engine's matmul kernels.
 
 use crate::{
     AdamW, AdamWCheckpoint, Optimizer, OptimizerCheckpoint, OptimizerLoad, OptimizerTensorState,
     Tensor,
 };
 use ferrotensor_backend::{
-    ComputeEngine, DType, Epilogue, UnifiedTensor, WgpuContext, SUM_SQUARES_CHUNK,
+    ComputeEngine, DType, Epilogue, MuonKernels, UnifiedTensor, WgpuContext,
 };
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -24,33 +25,50 @@ use std::sync::Arc;
 /// Decay of the momentum buffers of the hidden matrices.
 pub const MUON_MOMENTUM: f32 = 0.95;
 
+/// The learning rate of the hidden matrices in the author's implementation.
+pub const MUON_LR: f32 = 0.02;
+
 /// Newton-Schulz iterations per step.
 const NS_STEPS: usize = 5;
 
 /// The quintic `a*x + b*x^3 + c*x^5` of the iteration, as tuned by Keller
-/// Jordan so that singular values of 0.003 and more end near 1 after five
-/// steps (between about 0.68 and 1.16).
+/// Jordan: five steps take any singular value from 0.003 to 1 into the range
+/// 0.68 to 1.2.
 const NS_COEFFS: (f32, f32, f32) = (3.4445, -4.775, 2.0315);
 
 /// Added to the Frobenius norm before the update is divided by it.
-const NS_EPS: f64 = 1e-7;
+const NS_EPS: f32 = 1e-7;
 
-/// The root-mean-square size of an AdamW update, which Muon matches.
-const UPDATE_RMS: f32 = 0.2;
-
-/// Whether Muon updates the parameter `name` of shape `shape`: a 2-D
-/// projection weight of a decoder block (`model.layers.N.….*_proj.weight`).
-/// Embeddings, the output head, norm scales, biases and LoRA tensors stay
-/// with AdamW.
+/// Whether Muon updates the parameter `name` of shape `shape`: a 2-D weight
+/// with at least two rows and two columns that is a hidden projection, so not
+/// an embedding, a normalisation, a router gate, an output head, a LoRA factor
+/// or a depthwise convolution. The `gate_proj` of a gated MLP is a projection.
 pub fn is_muon_param(name: &str, shape: &[usize]) -> bool {
-    shape.len() == 2 && name.starts_with("model.layers.") && name.ends_with("_proj.weight")
+    let [rows, cols] = *shape else {
+        return false;
+    };
+    if rows < 2 || cols < 2 {
+        return false;
+    }
+    // The module that holds the tensor: `…self_attn.q_proj.weight` is `q_proj`.
+    let module = name.rsplit('.').nth(1).unwrap_or("");
+    let excluded_module = matches!(module, "gate" | "head" | "score" | "classifier" | "conv")
+        || module.ends_with("_gate")
+        || module.ends_with("_head")
+        || module.starts_with("conv1d");
+    !excluded_module
+        && !name.split('.').any(|part| {
+            part.contains("embed")
+                || part.contains("norm")
+                || part.contains("router")
+                || part.starts_with("lora_")
+        })
 }
 
-/// The factor on the orthogonalised update of a `rows` x `cols` matrix:
-/// `0.2 * sqrt(max(rows, cols))`. It does not depend on which side is the
-/// input, so it holds for weights stored as `[in, out]` or as `[out, in]`.
-pub fn muon_scale(rows: usize, cols: usize) -> f32 {
-    UPDATE_RMS * (rows.max(cols) as f32).sqrt()
+/// The factor on the orthogonalised update of a weight stored as `[inputs,
+/// outputs]`, as the engine stores them: `sqrt(max(1, outputs / inputs))`.
+pub fn muon_scale(inputs: usize, outputs: usize) -> f32 {
+    (outputs as f32 / inputs as f32).max(1.0).sqrt()
 }
 
 /// Serialized [`Muon`] state for resuming training.
@@ -65,10 +83,11 @@ pub struct MuonCheckpoint {
     pub adamw: AdamWCheckpoint,
 }
 
-/// Buffers for the Newton-Schulz iteration on matrices of one shape.
+/// Buffers for the Newton-Schulz iteration on one matrix, drawn from the
+/// buffer pool and returned to it when dropped.
 struct Scratch {
-    /// Whether the matrices have more rows than columns, so that the Gram
-    /// matrix is taken on the column side.
+    /// Whether the matrix has more rows than columns, so that the Gram matrix
+    /// is taken on the column side.
     tall: bool,
     /// The iterate after one step; the other copy is the input itself.
     next: UnifiedTensor,
@@ -90,20 +109,40 @@ impl Scratch {
     }
 }
 
-/// Muon on the hidden projection matrices and AdamW on everything else.
+/// The compiled norm kernels in `slot`, compiled now if it is empty.
+fn compiled<'a>(
+    slot: &'a mut Option<MuonKernels>,
+    engine: &ComputeEngine,
+    ctx: &WgpuContext,
+) -> Result<&'a MuonKernels, String> {
+    Ok(match slot {
+        Some(kernels) => kernels,
+        empty => empty.insert(MuonKernels::new(engine, ctx)?),
+    })
+}
+
+/// Muon on the hidden matrices and AdamW on everything else.
 pub struct Muon {
     adamw: AdamW,
     /// Decay of the momentum buffers.
     pub momentum: f32,
+    /// Learning rate of the hidden matrices before the schedule.
+    muon_lr: f32,
+    /// The AdamW rate given to [`new`](Self::new), against which the schedule
+    /// of [`set_lr`](Optimizer::set_lr) is read.
+    base_lr: f32,
     /// Addresses of the data of the tensors Muon updates.
     matrices: HashSet<usize>,
     buffers: HashMap<usize, UnifiedTensor>,
-    scratch: HashMap<(usize, usize), Scratch>,
+    /// Compiled on the first step.
+    kernels: Option<MuonKernels>,
 }
 
 impl Muon {
-    /// Muon for the parameters of `params` that [`is_muon_param`] selects,
-    /// and AdamW (betas 0.9 and 0.999, weight decay 0.01) for the others.
+    /// Muon for the parameters of `params` that [`is_muon_param`] selects, and
+    /// AdamW at the learning rate `lr` (betas 0.9 and 0.999, weight decay
+    /// 0.01) for the others. The matrices start at [`MUON_LR`] and take the
+    /// same weight decay.
     pub fn new(engine: Arc<ComputeEngine>, lr: f32, params: &HashMap<String, Tensor>) -> Self {
         let matrices = params
             .iter()
@@ -113,15 +152,24 @@ impl Muon {
         Self {
             adamw: AdamW::new(engine, lr),
             momentum: MUON_MOMENTUM,
+            muon_lr: MUON_LR,
+            base_lr: lr,
             matrices,
             buffers: HashMap::new(),
-            scratch: HashMap::new(),
+            kernels: None,
         }
     }
 
     /// How many parameters Muon updates.
     pub fn matrix_count(&self) -> usize {
         self.matrices.len()
+    }
+
+    /// Sets the learning rate of the hidden matrices. A schedule that changes
+    /// the AdamW rate with [`set_lr`](Optimizer::set_lr) scales it by the same
+    /// factor.
+    pub fn set_muon_lr(&mut self, lr: f32) {
+        self.muon_lr = lr;
     }
 
     /// Sets the decoupled weight decay of both optimizers.
@@ -142,8 +190,8 @@ impl Muon {
     ///
     /// # Errors
     ///
-    /// When `update` is not a non-empty 2-D f32 tensor, or the norm cannot
-    /// be read back from the device.
+    /// When `update` is not a non-empty 2-D f32 tensor, or the device refuses
+    /// the norm kernels.
     pub fn orthogonalize(
         &mut self,
         ctx: &WgpuContext,
@@ -161,21 +209,16 @@ impl Muon {
         let engine = Arc::clone(&self.adamw.engine);
         let work = UnifiedTensor::empty(ctx, &update.shape);
         engine.copy_tensor(ctx, update, &work, 0);
-        let norms = frobenius_norms(&engine, ctx, &[&work])?;
-        let norm = norms.first().copied().unwrap_or(0.0);
-        engine.gradient_scale(ctx, &work, (1.0 / (norm + NS_EPS)) as f32);
-        let scratch = self
-            .scratch
-            .entry((rows, cols))
-            .or_insert_with(|| Scratch::new(ctx, rows, cols));
-        let done = newton_schulz(&engine, ctx, &work, scratch);
+        compiled(&mut self.kernels, &engine, ctx)?.normalize(&engine, ctx, &work, NS_EPS)?;
+        let scratch = Scratch::new(ctx, rows, cols);
+        let done = newton_schulz(&engine, ctx, &work, &scratch);
         let result = UnifiedTensor::empty(ctx, &update.shape);
         engine.copy_tensor(ctx, done, &result, 0);
         Ok(result)
     }
 
-    /// One step: Muon on the matrices that hold a gradient, then AdamW on
-    /// the other parameters that do. The gradients of the matrices are
+    /// One step: Muon on the matrices that hold a gradient and AdamW on the
+    /// other parameters that do. The gradients of the matrices are
     /// overwritten with the update that went into the iteration.
     fn apply_step(&mut self, params: &[Tensor]) -> Result<(), String> {
         let mut mats: Vec<(&Tensor, UnifiedTensor)> = Vec::new();
@@ -196,11 +239,15 @@ impl Muon {
                 others.push(param.clone());
             }
         }
-        self.muon_step(&mats)?;
-        if !others.is_empty() {
-            self.adamw.step(&others);
+        // The kernels are compiled before anything changes, so that a device
+        // that refuses them leaves every parameter as it was.
+        if let Some((first, _)) = mats.first() {
+            compiled(&mut self.kernels, &self.adamw.engine, &first.ctx)?;
         }
-        Ok(())
+        if !others.is_empty() {
+            self.adamw.try_step(&others)?;
+        }
+        self.muon_step(&mats)
     }
 
     /// The Muon update of `mats`, each a matrix with its gradient.
@@ -211,81 +258,40 @@ impl Muon {
         let ctx = Arc::clone(&first.ctx);
         let engine = Arc::clone(&self.adamw.engine);
         let mu = self.momentum;
-        // m = mu * m + g, then u = g + mu * m, written over the gradient:
-        // `sgd_update` is `x -= rate * y`.
+        // The schedule's factor is the AdamW rate over the rate it started at.
+        let rate = if self.base_lr > 0.0 {
+            self.muon_lr * (self.adamw.lr / self.base_lr)
+        } else {
+            self.muon_lr
+        };
+        let weight_decay = self.adamw.weight_decay;
+        let kernels = compiled(&mut self.kernels, &engine, &ctx)?;
         for (param, grad) in mats {
-            let key = Arc::as_ptr(&param.data) as usize;
-            let buffer = self
-                .buffers
-                .entry(key)
-                .or_insert_with(|| UnifiedTensor::zeros(&param.ctx, &param.data.shape));
-            engine.gradient_scale(&ctx, buffer, mu);
-            engine.sgd_update(&ctx, buffer, grad, -1.0);
-            engine.sgd_update(&ctx, grad, buffer, -mu);
-        }
-        let updates: Vec<&UnifiedTensor> = mats.iter().map(|(_, grad)| grad).collect();
-        let norms = frobenius_norms(&engine, &ctx, &updates)?;
-        let lr = self.adamw.lr;
-        let decay = 1.0 - lr * self.adamw.weight_decay;
-        for ((param, grad), norm) in mats.iter().zip(norms) {
             let [rows, cols] = *param.data.shape.as_slice() else {
                 return Err(format!(
                     "Muon updates 2-D matrices, not shape {:?}",
                     param.data.shape
                 ));
             };
-            engine.gradient_scale(&ctx, grad, (1.0 / (norm + NS_EPS)) as f32);
-            let scratch = self
-                .scratch
-                .entry((rows, cols))
-                .or_insert_with(|| Scratch::new(&ctx, rows, cols));
-            let orthogonal = newton_schulz(&engine, &ctx, grad, scratch);
-            if self.adamw.weight_decay > 0.0 {
-                engine.gradient_scale(&ctx, &param.data, decay);
+            let buffer = self
+                .buffers
+                .entry(Arc::as_ptr(&param.data) as usize)
+                .or_insert_with(|| UnifiedTensor::zeros_on_gpu(&param.ctx, &param.data.shape));
+            // m = mu * m + g, then u = g + mu * m, written over the gradient:
+            // `sgd_update` is `x -= rate * y`.
+            engine.gradient_scale(&ctx, buffer, mu);
+            engine.sgd_update(&ctx, buffer, grad, -1.0);
+            engine.sgd_update(&ctx, grad, buffer, -mu);
+            kernels.normalize(&engine, &ctx, grad, NS_EPS)?;
+            let scratch = Scratch::new(&ctx, rows, cols);
+            let orthogonal = newton_schulz(&engine, &ctx, grad, &scratch);
+            if weight_decay > 0.0 {
+                engine.gradient_scale(&ctx, &param.data, 1.0 - rate * weight_decay);
             }
-            engine.sgd_update(&ctx, &param.data, orthogonal, lr * muon_scale(rows, cols));
+            engine.sgd_update(&ctx, &param.data, orthogonal, rate * muon_scale(rows, cols));
         }
         Ok(())
     }
-}
-
-/// The Frobenius norm of each of `tensors`: the squares are summed on the
-/// GPU in chunks, and one readback serves all of them.
-fn frobenius_norms(
-    engine: &ComputeEngine,
-    ctx: &WgpuContext,
-    tensors: &[&UnifiedTensor],
-) -> Result<Vec<f64>, String> {
-    let counts: Vec<usize> = tensors
-        .iter()
-        .map(|t| {
-            t.shape
-                .iter()
-                .product::<usize>()
-                .div_ceil(SUM_SQUARES_CHUNK)
-        })
-        .collect();
-    let total: usize = counts.iter().sum();
-    if total == 0 {
-        return Ok(vec![0.0; tensors.len()]);
-    }
-    let partials = UnifiedTensor::empty(ctx, &[total]);
-    let mut offset = 0;
-    for tensor in tensors {
-        offset += engine.sum_squares_partial(ctx, tensor, &partials, offset);
-    }
-    let sums = pollster::block_on(partials.to_vec(ctx))
-        .map_err(|e| format!("reading the update norms failed: {e}"))?;
-    let mut norms = Vec::with_capacity(counts.len());
-    let mut start = 0;
-    for count in counts {
-        let chunk = sums
-            .get(start..start + count)
-            .ok_or("the update norms came back short")?;
-        norms.push(chunk.iter().map(|&x| f64::from(x)).sum::<f64>().sqrt());
-        start += count;
-    }
-    Ok(norms)
 }
 
 /// Runs the Newton-Schulz iterations on `x`, which holds the matrix divided
@@ -475,7 +481,7 @@ mod tests {
     use super::{is_muon_param, muon_scale};
 
     #[test]
-    fn muon_takes_the_projection_matrices_of_the_blocks_only() {
+    fn muon_takes_the_hidden_matrices_only() {
         for name in [
             "model.layers.0.self_attn.q_proj.weight",
             "model.layers.3.self_attn.k_proj.weight",
@@ -484,34 +490,54 @@ mod tests {
             "model.layers.11.mlp.gate_proj.weight",
             "model.layers.11.mlp.up_proj.weight",
             "model.layers.11.mlp.down_proj.weight",
+            // The GPT-2 MLP and the projections of an LFM2 convolution block.
+            "model.layers.0.mlp.c_fc.weight",
+            "model.layers.0.mlp.c_proj.weight",
+            "model.layers.0.conv.in_proj.weight",
+            "model.layers.0.conv.out_proj.weight",
+            // No model name decides: any other hidden weight is taken too.
+            "encoder.blocks.4.ffn.w1.weight",
         ] {
             assert!(is_muon_param(name, &[64, 256]), "{name}");
         }
         for (name, shape) in [
             ("model.embed_tokens.weight", vec![259, 64]),
-            ("lm_head.weight", vec![259, 64]),
+            ("model.embed_positions.weight", vec![128, 64]),
+            ("lm_head.weight", vec![64, 259]),
+            ("score.weight", vec![64, 4]),
             ("model.norm.weight", vec![64]),
             ("model.layers.0.input_layernorm.weight", vec![64]),
             ("model.layers.0.post_attention_layernorm.weight", vec![64]),
             ("model.layers.0.self_attn.q_proj.bias", vec![64]),
             ("model.layers.0.self_attn.q_norm.weight", vec![16]),
             ("model.layers.0.self_attn.q_proj.lora_A.weight", vec![64, 8]),
+            ("model.layers.0.self_attn.q_proj.lora_B.weight", vec![8, 64]),
+            // Router gates and the depthwise filters of a convolution.
+            ("model.layers.0.mlp.gate.weight", vec![64, 8]),
+            ("model.layers.0.mlp.shared_expert_gate.weight", vec![64, 4]),
+            ("model.layers.0.mlp.expert_router.weight", vec![64, 8]),
             ("model.layers.0.conv.conv.weight", vec![64, 3]),
-            // A projection name with the wrong rank is not a matrix.
+            // A projection name with the wrong rank is not a matrix, and a
+            // single row or column is a vector.
             ("model.layers.0.self_attn.q_proj.weight", vec![64]),
+            ("model.layers.0.self_attn.q_proj.weight", vec![1, 64]),
+            ("model.layers.0.self_attn.q_proj.weight", vec![64, 1]),
         ] {
             assert!(!is_muon_param(name, &shape), "{name}");
         }
     }
 
     #[test]
-    fn the_scale_matches_the_adamw_update_size_and_ignores_the_orientation() {
-        // An update of singular values 1 has RMS 1 / sqrt(max(rows, cols));
-        // the scale turns that into 0.2.
-        for (rows, cols) in [(576usize, 1536usize), (1536, 576), (64, 64), (64, 256)] {
-            let rms = 1.0 / (rows.max(cols) as f32).sqrt();
-            assert!((muon_scale(rows, cols) * rms - 0.2).abs() < 1e-6);
-            assert_eq!(muon_scale(rows, cols), muon_scale(cols, rows));
+    fn the_shape_factor_is_the_one_of_the_reference() {
+        // `muon.py` multiplies by sqrt(max(1, out / in)) for a PyTorch weight
+        // `[out, in]`; here the stored shape is `[in, out]`.
+        for (inputs, outputs, want) in [
+            (576, 1536, (1536.0f32 / 576.0).sqrt()),
+            (1536, 576, 1.0),
+            (64, 64, 1.0),
+            (64, 256, 2.0),
+        ] {
+            assert_eq!(muon_scale(inputs, outputs), want);
         }
     }
 }
