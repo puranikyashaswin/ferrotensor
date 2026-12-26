@@ -535,18 +535,18 @@ fn resident_mtp_head_routes_on_gpu_without_router_readbacks() {
     };
     let mut gpu_model = build_mtp(0, true);
     let mut host_model = build_mtp(3, true);
-    let mut explicit_slots_model = build_mtp(cfg.experts, false);
+    let mut resident_chain_model = build_mtp(0, false);
 
     let verify_sequence = |tag: &str,
                            gpu_model: &mut Qwen4Model,
                            host_model: &mut Qwen4Model,
-                           explicit_model: &mut Qwen4Model,
+                           resident_chain: &mut Qwen4Model,
                            prompt: &[u32],
                            tail_tok: u32| {
         for pair in prompt.windows(2) {
             gpu_model.step(&ctx, &engine, pair[0]).expect("step");
             host_model.step(&ctx, &engine, pair[0]).expect("step");
-            explicit_model.step(&ctx, &engine, pair[0]).expect("step");
+            resident_chain.step(&ctx, &engine, pair[0]).expect("step");
 
             ctx.flush();
             let before = ctx.gpu_counters();
@@ -560,27 +560,27 @@ fn resident_mtp_head_routes_on_gpu_without_router_readbacks() {
             );
 
             ctx.flush();
-            let before_exp = ctx.gpu_counters();
-            let e_pick = explicit_model
+            let before_res = ctx.gpu_counters();
+            let e_pick = resident_chain
                 .mtp_next(&ctx, &engine, pair[1], true)
-                .expect("explicit slots mtp_next");
-            let rb_exp = ctx.gpu_counters().since(&before_exp).readbacks;
+                .expect("resident chain mtp_next");
+            let rb_res = ctx.gpu_counters().since(&before_res).readbacks;
             assert_eq!(
-                rb_exp, 1,
-                "{tag}: mtp_next with slots=config.experts did {rb_exp} readbacks (expected 1)"
+                rb_res, 1,
+                "{tag}: mtp_next with slots=0 resident chain did {rb_res} readbacks (expected 1)"
             );
 
             let h_pick = host_model
                 .mtp_next(&ctx, &engine, pair[1], true)
                 .expect("host mtp_next");
             assert_eq!(g_pick, h_pick, "{tag}: mtp_next mismatch");
-            assert_eq!(e_pick, h_pick, "{tag}: explicit-slots mtp_next mismatch");
+            assert_eq!(e_pick, h_pick, "{tag}: resident-chain mtp_next mismatch");
         }
 
         let last = *prompt.last().unwrap();
         gpu_model.step(&ctx, &engine, last).expect("last");
         host_model.step(&ctx, &engine, last).expect("last");
-        explicit_model.step(&ctx, &engine, last).expect("last");
+        resident_chain.step(&ctx, &engine, last).expect("last");
 
         ctx.flush();
         let before = ctx.gpu_counters();
@@ -595,9 +595,9 @@ fn resident_mtp_head_routes_on_gpu_without_router_readbacks() {
         let h_chain = host_model
             .mtp_chain(&ctx, &engine, &[tail_tok], 3)
             .expect("host chain");
-        let e_chain = explicit_model
+        let e_chain = resident_chain
             .mtp_chain(&ctx, &engine, &[tail_tok], 3)
-            .expect("explicit resident chain");
+            .expect("resident chain");
         assert_eq!(g_chain, h_chain, "{tag}: exact mtp_chain mismatch");
         assert_eq!(
             e_chain, h_chain,
@@ -610,7 +610,7 @@ fn resident_mtp_head_routes_on_gpu_without_router_readbacks() {
         "seq1_before_reset",
         &mut gpu_model,
         &mut host_model,
-        &mut explicit_slots_model,
+        &mut resident_chain_model,
         &[7u32, 19, 42, 103, 5, 88],
         11,
     );
@@ -619,12 +619,12 @@ fn resident_mtp_head_routes_on_gpu_without_router_readbacks() {
     // with zero router readbacks and preserves all-resident Chain slot mappings.
     gpu_model.reset(&ctx);
     host_model.reset(&ctx);
-    explicit_slots_model.reset(&ctx);
+    resident_chain_model.reset(&ctx);
     let second_chain = verify_sequence(
         "seq2_after_reset",
         &mut gpu_model,
         &mut host_model,
-        &mut explicit_slots_model,
+        &mut resident_chain_model,
         &[91u32, 14, 63, 205, 31],
         27,
     );

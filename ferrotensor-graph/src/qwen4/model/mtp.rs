@@ -652,12 +652,12 @@ impl Qwen4Model {
                 self.config.mtp_layers
             )));
         }
-        let slots = if slots == 0 {
+        let preload = slots == 0;
+        let slots = if preload {
             self.config.experts
         } else {
             slots.clamp(self.config.top_k, self.config.experts)
         };
-        let preload = slots == self.config.experts;
         self.mtp = Some(MtpHead::load(
             ctx,
             &self.source,
