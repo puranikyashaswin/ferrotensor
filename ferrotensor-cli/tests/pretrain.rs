@@ -6,9 +6,17 @@
 
 mod common;
 
+use ferrotensor_autograd::{Optimizer, Tensor, WarmupCosineScheduler};
+use ferrotensor_backend::{ComputeEngine, UnifiedTensor, WgpuContext};
+use ferrotensor_graph::lfm::Lfm2Model;
+use ferrotensor_graph::model_builder::Lfm2ModelBuilder;
+use ferrotensor_loader::{ModelLoader, WeightsContext};
+use ferrotensor_trainer::{Dataset, GradScaler, TextDataset, Trainer};
 use serde_json::Value;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::process::{Command, Output};
+use std::sync::Arc;
 
 fn ferrotensor(args: &[&str]) -> Output {
     Command::new(env!("CARGO_BIN_EXE_ferrotensor"))
@@ -1244,6 +1252,263 @@ fn resume_needs_the_same_optimizer() {
     assert_eq!(summary["steps"], 4);
     assert_eq!(summary["optimizer"], "muon");
     assert!(stderr.contains("continuing at step 2"), "{stderr}");
+}
+
+/// The default rates of `pretrain --optimizer muon`, and the weight decay of
+/// the run that is compared with them: large, so that a lost decay shows.
+const HOST_ADAMW_LR: f64 = 3e-4;
+const HOST_MUON_LR: f64 = 0.02;
+const HOST_DECAY: f64 = 1.0;
+
+/// Muon and AdamW in f64 on the host, as their references write them, for a
+/// trainer that hands over clipped gradients and the scheduled rate. The test
+/// names the matrices, so neither the rule nor the split comes from the code
+/// under test.
+struct HostMuon {
+    ctx: Arc<WgpuContext>,
+    /// The weights that take Muon, by the address of their data.
+    matrices: HashSet<usize>,
+    /// The AdamW rate in force.
+    lr: f32,
+    steps: i32,
+    momentum: HashMap<usize, Vec<f64>>,
+    moments: HashMap<usize, (Vec<f64>, Vec<f64>)>,
+}
+
+fn host(ctx: &Arc<WgpuContext>, tensor: &UnifiedTensor) -> Vec<f64> {
+    let values = pollster::block_on(tensor.to_vec(ctx)).expect("readback");
+    values.into_iter().map(f64::from).collect()
+}
+
+/// `a` (m x k) times `b` (k x n).
+fn host_matmul(a: &[f64], b: &[f64], (m, k, n): (usize, usize, usize)) -> Vec<f64> {
+    let mut out = vec![0.0; m * n];
+    for i in 0..m {
+        for p in 0..k {
+            for j in 0..n {
+                out[i * n + j] += a[i * k + p] * b[p * n + j];
+            }
+        }
+    }
+    out
+}
+
+/// Muon's five quintic Newton-Schulz iterations on `u` (rows x cols) divided
+/// by its norm, worked with the short side first.
+fn host_newton_schulz(u: &[f64], rows: usize, cols: usize) -> Vec<f64> {
+    let (r, c) = (rows.min(cols), rows.max(cols));
+    let at = |i: usize, j: usize| {
+        if rows > cols {
+            j * cols + i
+        } else {
+            i * cols + j
+        }
+    };
+    let norm = u.iter().map(|v| v * v).sum::<f64>().sqrt();
+    let mut x: Vec<f64> = (0..r * c)
+        .map(|k| u[at(k / c, k % c)] / (norm + 1e-7))
+        .collect();
+    for _ in 0..5 {
+        let transposed: Vec<f64> = (0..c * r).map(|k| x[(k % r) * c + k / r]).collect();
+        let gram = host_matmul(&x, &transposed, (r, c, r));
+        let squared = host_matmul(&gram, &gram, (r, r, r));
+        let poly: Vec<f64> = gram
+            .iter()
+            .zip(&squared)
+            .map(|(g, g2)| -4.775 * g + 2.0315 * g2)
+            .collect();
+        let step = host_matmul(&poly, &x, (r, r, c));
+        x = x.iter().zip(&step).map(|(x, s)| 3.4445 * x + s).collect();
+    }
+    let mut out = vec![0.0; u.len()];
+    for i in 0..r {
+        for j in 0..c {
+            out[at(i, j)] = x[i * c + j];
+        }
+    }
+    out
+}
+
+impl Optimizer for HostMuon {
+    fn step(&mut self, params: &[Tensor]) {
+        self.steps += 1;
+        let lr = f64::from(self.lr);
+        for param in params {
+            let Some(grad) = param.grad.borrow().clone() else {
+                continue;
+            };
+            let key = Arc::as_ptr(&param.data) as usize;
+            let mut w = host(&self.ctx, &param.data);
+            let g = host(&self.ctx, &grad);
+            if self.matrices.contains(&key) {
+                // Weights are [inputs, outputs]; the iteration gives the same
+                // result either way round, the shape factor does not.
+                let (rows, cols) = (param.data.shape[0], param.data.shape[1]);
+                let m = self
+                    .momentum
+                    .entry(key)
+                    .or_insert_with(|| vec![0.0; g.len()]);
+                for (m, g) in m.iter_mut().zip(&g) {
+                    *m = 0.95 * *m + 0.05 * g;
+                }
+                let nesterov: Vec<f64> = g
+                    .iter()
+                    .zip(m.iter())
+                    .map(|(g, m)| 0.05 * g + 0.95 * m)
+                    .collect();
+                let rate = HOST_MUON_LR * lr / HOST_ADAMW_LR;
+                let scaled = rate * (cols as f64 / rows as f64).max(1.0).sqrt();
+                for (w, o) in w.iter_mut().zip(host_newton_schulz(&nesterov, rows, cols)) {
+                    *w = *w * (1.0 - rate * HOST_DECAY) - scaled * o;
+                }
+            } else {
+                let decay = if param.data.shape.len() >= 2 {
+                    HOST_DECAY
+                } else {
+                    0.0
+                };
+                let (m, v) = self
+                    .moments
+                    .entry(key)
+                    .or_insert_with(|| (vec![0.0; g.len()], vec![0.0; g.len()]));
+                let c1 = 1.0 - 0.9f64.powi(self.steps);
+                let c2 = 1.0 - 0.999f64.powi(self.steps);
+                for (((w, g), m), v) in w.iter_mut().zip(&g).zip(m).zip(v) {
+                    *m = 0.9 * *m + 0.1 * g;
+                    *v = 0.999 * *v + 0.001 * g * g;
+                    *w -= lr * (*m / c1 / ((*v / c2).sqrt() + 1e-8) + decay * *w);
+                }
+            }
+            let bytes: Vec<u8> = w.iter().flat_map(|&w| (w as f32).to_le_bytes()).collect();
+            param.data.write_data(&self.ctx, &bytes);
+        }
+    }
+
+    fn zero_grad(&mut self, params: &[Tensor]) {
+        params.iter().for_each(Tensor::zero_grad);
+    }
+
+    fn set_lr(&mut self, lr: f32) {
+        self.lr = lr;
+    }
+}
+
+/// The model in `dir` in f32 with every weight trainable, as `pretrain`
+/// trains it.
+fn full_model(ctx: &Arc<WgpuContext>, engine: &Arc<ComputeEngine>, dir: &Path) -> Lfm2Model {
+    let config = ModelLoader::load_config(dir.join("config.json")).expect("config");
+    let mut weights = WeightsContext::new();
+    weights.load_model_dir(dir).expect("weights");
+    Lfm2ModelBuilder::new(ctx.clone(), engine.clone(), &weights, config)
+        .with_trainable_base(true)
+        .with_f16_weights(false)
+        .build()
+        .expect("build")
+        .with_trainable_base_weights(|_| true)
+        .expect("train every weight")
+}
+
+/// Three optimizer steps of `pretrain --optimizer muon` at its default rates
+/// against the same three steps with `HostMuon` as the optimizer. Another
+/// step size, another share of the schedule or another split between the two
+/// optimizers moves the weights.
+#[test]
+#[ignore = "needs a GPU"]
+fn pretrain_with_muon_takes_the_steps_of_the_host_reference() {
+    let dir = common::TempDir::new("pretrain-muon-reference");
+    // 46 bytes with a period of 15: three windows of 16 tokens, all alike, so
+    // the order in which the run takes them does not matter.
+    let corpus = dir.path().join("corpus.txt");
+    std::fs::write(&corpus, "abcdefghijklmno".repeat(3) + "a").expect("write corpus");
+    let model = dir.path().join("model");
+    let summary = json_of(&pretrain(
+        &corpus,
+        &model,
+        &[
+            "--optimizer",
+            "muon",
+            "--max-steps",
+            "3",
+            "--warmup-steps",
+            "0",
+            "--weight-decay",
+            "1",
+            "--batch-size",
+            "1",
+            "--grad-accum",
+            "1",
+            "--seq-len",
+            "16",
+        ],
+    ));
+    assert_eq!(summary["steps"], 3);
+
+    let ctx = Arc::new(pollster::block_on(WgpuContext::new()));
+    let engine = Arc::new(ComputeEngine::new(&ctx));
+    let windows = TextDataset::from_token_bin(model.join("tokens.bin"), 16).expect("tokens");
+    assert_eq!(windows.len(), 3);
+    let (inputs, targets) = windows.get(0);
+    for i in 1..windows.len() {
+        assert_eq!(windows.get(i), (inputs.clone(), targets.clone()));
+    }
+
+    let reference = full_model(&ctx, &engine, &model.join("init"));
+    let named = reference.named_params();
+    let mut names: Vec<&String> = named.keys().collect();
+    names.sort();
+    let params: Vec<Tensor> = names.iter().map(|&name| named[name].clone()).collect();
+    let matrices: HashSet<usize> = (0..2)
+        .flat_map(|layer| {
+            [
+                "self_attn.q_proj",
+                "self_attn.k_proj",
+                "self_attn.v_proj",
+                "self_attn.o_proj",
+                "mlp.gate_proj",
+                "mlp.up_proj",
+                "mlp.down_proj",
+            ]
+            .map(|part| format!("model.layers.{layer}.{part}.weight"))
+        })
+        .map(|name| Arc::as_ptr(&named[&name].data) as usize)
+        .collect();
+    let optimizer = HostMuon {
+        ctx: ctx.clone(),
+        matrices,
+        lr: HOST_ADAMW_LR as f32,
+        steps: 0,
+        momentum: HashMap::new(),
+        moments: HashMap::new(),
+    };
+    let schedule = WarmupCosineScheduler::new(3e-4, 3e-5, 0, 3);
+    let mut trainer = Trainer::new(reference, Box::new(optimizer), ctx.clone(), engine.clone())
+        .with_clip_grad_norm(1.0)
+        .with_lr_scheduler(Box::new(schedule));
+    if engine.coop_matmul_active() {
+        trainer = trainer.with_grad_scaler(GradScaler::new());
+    }
+    for _ in 0..3 {
+        trainer
+            .train_step(&inputs, &targets, &params)
+            .expect("reference step");
+    }
+
+    let trained = full_model(&ctx, &engine, &model).named_params();
+    assert_eq!(trained.len(), named.len());
+    for name in names {
+        let got = host(&ctx, &trained[name].data);
+        let want = host(&ctx, &named[name].data);
+        assert_eq!(got.len(), want.len(), "{name}");
+        // A NaN would drop out of the maximum below and pass.
+        assert!(got.iter().all(|v| v.is_finite()), "{name}: not finite");
+        let worst = got
+            .iter()
+            .zip(&want)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0, f64::max);
+        // A step moves a weight by some 1e-3; f32 rounding is under 1e-6.
+        assert!(worst <= 1e-5, "{name}: off by {worst:e}");
+    }
 }
 
 /// An unknown `--precision` is a usage error: exit code 2, the accepted
