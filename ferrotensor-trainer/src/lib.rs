@@ -15,7 +15,9 @@
 //! weights as a Hugging Face checkpoint, and [`classify`] fine-tunes a decoder with LoRA as a sequence
 //! classifier ([`ClassifierTrainer`]).
 
-use ferrotensor_autograd::{AutogradNode, FlatGrads, LRScheduler, Optimizer, Tensor};
+use ferrotensor_autograd::{
+    ArenaStats, AutogradNode, FlatGrads, LRScheduler, Optimizer, StaticArena, Tensor,
+};
 use ferrotensor_backend::{
     ComputeEngine, DType, MemoryCategory, UnifiedTensor, WgpuContext, MASKED_CE_SKIP,
     SUM_SQUARES_CHUNK,
@@ -159,7 +161,48 @@ pub struct Trainer {
     /// With deferred readback, the submission that ended the previous
     /// micro-batch's backward pass; the next backward waits for it.
     backward_mark: Option<u64>,
+    /// The static arena the steps run from, when
+    /// [`with_static_arena`](Self::with_static_arena) asked for one.
+    static_arena: Option<TrainerArena>,
 }
+
+/// The static arena of a [`Trainer`] and the code it is planned for.
+struct TrainerArena {
+    arena: StaticArena,
+    /// The path of the first micro-batch: the plan is of its tensors.
+    path: Option<ArenaPath>,
+    /// Whether the open step has had a micro-batch of that path.
+    used: bool,
+    /// Optimizer steps in a row without one.
+    strayed: u32,
+}
+
+impl TrainerArena {
+    fn new(ctx: &Arc<WgpuContext>) -> Self {
+        Self {
+            arena: StaticArena::new(Arc::clone(ctx)),
+            path: None,
+            used: false,
+            strayed: 0,
+        }
+    }
+}
+
+/// The code a micro-batch runs. Two paths make their tensors in other places
+/// and another order, so one plan serves one of them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ArenaPath {
+    /// One sequence.
+    Sequence,
+    /// A padded chunk of sequences.
+    Chunk,
+    /// DPO pairs.
+    Pairs,
+}
+
+/// Optimizer steps in a row on another path after which the arena starts over
+/// on that one: the run has changed for good.
+const ARENA_STRAY_STEPS: u32 = 4;
 
 /// A sequence's [`StepStats`], with its loss still on the GPU until `rows`
 /// is read.
@@ -249,6 +292,7 @@ impl Trainer {
             pending_rows: Vec::new(),
             deferred: Vec::new(),
             backward_mark: None,
+            static_arena: None,
         }
     }
 
@@ -297,6 +341,65 @@ impl Trainer {
     pub fn with_clip_grad_norm(mut self, max_norm: f32) -> Self {
         self.clip_grad_norm = Some(max_norm);
         self
+    }
+
+    /// Run the temporaries of every optimizer step from a static arena
+    /// ([`StaticArena`]): the first step is traced and planned, and the ones
+    /// after it take their tensors from the planned slabs instead of the
+    /// buffer pool. A step that needs more than the plan holds takes the rest
+    /// from the pool and is planned again when it ends. Results are the same
+    /// bit for bit.
+    ///
+    /// The plan is of the code the first micro-batch runs. A micro-batch that
+    /// runs other code, such as the one sequence left over at the end of an
+    /// epoch of batches, takes its tensors from the pool.
+    pub fn with_static_arena(mut self) -> Self {
+        self.static_arena = Some(TrainerArena::new(&self.ctx));
+        self
+    }
+
+    /// What the static arena came to, when
+    /// [`with_static_arena`](Self::with_static_arena) asked for one.
+    pub fn arena_stats(&self) -> Option<ArenaStats> {
+        self.static_arena.as_ref().map(|state| state.arena.stats())
+    }
+
+    /// Runs one micro-batch of `path` inside the arena's open step, and ends
+    /// the step when the micro-batch closed the accumulation window.
+    fn in_arena<T>(
+        &mut self,
+        path: ArenaPath,
+        work: impl FnOnce(&mut Self) -> Result<T, TrainError>,
+    ) -> Result<T, TrainError> {
+        let mut served = false;
+        if let Some(state) = &mut self.static_arena {
+            served = *state.path.get_or_insert(path) == path;
+            if served {
+                state.used = true;
+                state.arena.resume();
+            } else {
+                state.arena.leave_to_pool();
+            }
+        }
+        let done = work(self);
+        let Some(state) = &mut self.static_arena else {
+            return done;
+        };
+        if done.is_err() || self.step_in_accum != 0 {
+            if served {
+                state.arena.pause();
+            }
+            return done;
+        }
+        state.strayed = if state.used { 0 } else { state.strayed + 1 };
+        state.used = false;
+        if let Err(e) = state.arena.finish_step() {
+            log::warn!("static arena off, temporaries come from the pool: {e}");
+            self.static_arena = None;
+        } else if state.strayed >= ARENA_STRAY_STEPS {
+            self.static_arena = Some(TrainerArena::new(&self.ctx));
+        }
+        done
     }
 
     /// Accumulate gradients over `steps` sequences per optimizer step. Each
@@ -396,7 +499,9 @@ impl Trainer {
         loss_mask: Option<&[u8]>,
         train_params: &[Tensor],
     ) -> Result<StepStats, TrainError> {
-        self.train_sequence(input_ids, target_ids, loss_mask, train_params)?;
+        self.in_arena(ArenaPath::Sequence, |t| {
+            t.train_sequence(input_ids, target_ids, loss_mask, train_params)
+        })?;
         // The stats of earlier sequences still deferred stay for
         // `train_batch`; this one's are the last.
         self.read_pending_losses();
@@ -879,7 +984,9 @@ impl Trainer {
 
         if !self.model.supports_batching() || seqs.len() < 2 {
             for (input_ids, target_ids, loss_mask) in seqs {
-                self.train_sequence(input_ids, target_ids, Some(loss_mask), train_params)?;
+                self.in_arena(ArenaPath::Sequence, |t| {
+                    t.train_sequence(input_ids, target_ids, Some(loss_mask), train_params)
+                })?;
             }
             return Ok(self.take_read_stats());
         }
@@ -892,7 +999,7 @@ impl Trainer {
                 .saturating_sub(self.step_in_accum)
                 .max(1);
             let (chunk, tail) = rest.split_at(room.min(rest.len()));
-            self.train_chunk(chunk, train_params)?;
+            self.in_arena(ArenaPath::Chunk, |t| t.train_chunk(chunk, train_params))?;
             rest = tail;
         }
         Ok(self.take_read_stats())

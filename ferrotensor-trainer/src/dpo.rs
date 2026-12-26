@@ -11,7 +11,9 @@
 //! [`eval_dpo`] scores held-out pairs.
 
 use crate::data::PreferencePair;
-use crate::{memory, padded_length, refuse_q8_trainable, StepStats, TrainError, Trainer};
+use crate::{
+    memory, padded_length, refuse_q8_trainable, ArenaPath, StepStats, TrainError, Trainer,
+};
 use ferrotensor_autograd::{no_grad, without_adapters, AutogradNode, Tensor};
 use ferrotensor_backend::{
     ComputeEngine, MemoryCategory, UnifiedTensor, WgpuContext, MASKED_CE_SKIP,
@@ -698,7 +700,10 @@ impl Trainer {
                 .saturating_sub(self.step_in_accum)
                 .clamp(1, MAX_PAIRS_PER_PASS);
             let (chunk, tail) = rest.split_at(room.min(rest.len()));
-            out.extend(self.train_dpo_chunk(chunk, beta, train_params)?);
+            let stats = self.in_arena(ArenaPath::Pairs, |t| {
+                t.train_dpo_chunk(chunk, beta, train_params)
+            })?;
+            out.extend(stats);
             rest = tail;
         }
         Ok(out)
