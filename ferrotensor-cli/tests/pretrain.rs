@@ -500,7 +500,11 @@ fn plan_task_pretrain_reports_the_100m_preset_at_two_budgets() {
         assert_eq!(plan["chosen"]["seq_len"], 512);
         assert_eq!(plan["chosen"]["checkpoint_blocks"], false);
         assert_eq!(plan["grad_accum"], 1);
-        assert_eq!(plan["estimated_peak_mib"], 4744);
+        // In bytes at batch 8 of 512 tokens: 16 x 98,794,176 for weights,
+        // gradients and moments; 1.05 x 11 x 4096 x (28 x 832 + 12 x 2240)
+        // kept; 8 x 8192 x 4096 of logits; 1 per parameter of scratch. That
+        // is 4,121.5 MiB, and 512 MiB of pool on top.
+        assert_eq!(plan["estimated_peak_mib"], 4633);
         assert_eq!(plan["fits"], true);
         assert_eq!(plan["budget_mib"].to_string(), budget);
         assert_eq!(
@@ -510,6 +514,37 @@ fn plan_task_pretrain_reports_the_100m_preset_at_two_budgets() {
              --grad-accum 1 --json"
         );
     }
+}
+
+/// With `--no-tie-embeddings` the plan is the one of a model with a head of
+/// its own: 10 layers of 832, two tables, 97,248,320 parameters. 16 bytes
+/// each, 1.05 x 10 x 4096 x 50,176 kept, 8 x 8192 x 4096 of logits and 1 of
+/// scratch are 3,890.6 MiB, 4,403 with the pool.
+#[test]
+fn plan_with_no_tie_embeddings_counts_a_head_of_its_own() {
+    let out = ferrotensor(&[
+        "plan",
+        "--task",
+        "pretrain",
+        "--params",
+        "100m",
+        "--tokenizer",
+        "bpe",
+        "--vocab-size",
+        "8192",
+        "--context",
+        "512",
+        "--memory-mib",
+        "23028",
+        "--no-tie-embeddings",
+        "--json",
+    ]);
+    let plan = json_of(&out);
+    assert_eq!(plan["parameters"], 97_248_320);
+    assert_eq!(plan["shape"]["layers"], 10);
+    assert_eq!(plan["estimated_peak_mib"], 4403);
+    let command = plan["train_command"].as_str().expect("a command");
+    assert!(command.ends_with("--no-tie-embeddings --json"), "{command}");
 }
 
 /// The 1b preset takes batch 1 x accumulation 8 on 23,028 MiB when the margin
@@ -522,8 +557,12 @@ fn plan_task_pretrain_splits_the_1b_step_and_refuses_a_small_budget() {
         assert_eq!(plan["chosen"]["batch_size"], 1);
         assert_eq!(plan["grad_accum"], 8);
         assert_eq!(plan["chosen"]["checkpoint_blocks"], false);
-        assert_eq!(plan["estimated_peak_mib"], 18_759);
-        assert_eq!(plan["needed_budget_mib"], 22_957);
+        // 28 layers of 1728, 1,017,544,896 parameters, at batch 1: 16 bytes
+        // each, 1.05 x 28 x 512 x 103,680 kept, 8 x 8192 x 512 of logits and
+        // 1 of scratch are 18,017.3 MiB, 18,529 with the pool. Needed: x 1.15
+        // + 400 + a quarter of 3,881.6 MiB of gradients.
+        assert_eq!(plan["estimated_peak_mib"], 18_529);
+        assert_eq!(plan["needed_budget_mib"], 22_679);
         assert_eq!(plan["fits"], true);
     }
     let out = plan_pretrain("1b", "8192");
@@ -557,8 +596,15 @@ fn pretrain_and_plan_print_the_same_refusal_for_the_same_flags() {
         ("1b", "12000", vec![]),
         ("350m", "6000", vec![]),
         ("1b", "21000", vec!["--batch-size", "8"]),
+        (
+            "1b",
+            "21000",
+            vec!["--batch-size", "8", "--no-tie-embeddings"],
+        ),
     ] {
-        let out = dir.path().join(format!("model-{params}-{memory}"));
+        let out = dir
+            .path()
+            .join(format!("model-{params}-{memory}-{}", extra.len()));
         let mut train = vec![
             "pretrain",
             "--data",
@@ -1759,12 +1805,15 @@ fn transposed(values: &[f64], rows: usize, cols: usize) -> Vec<f64> {
 
 /// The weights `steps` AdamW steps give when the gradient of the table is the
 /// sum of what a model with a head of its own, holding the table's transpose,
-/// gives the embedding and that head. The moments and the update are computed
-/// here, in f64; only the two ordinary gradients come from the library.
+/// gives the embedding and that head. With `mixed` that model reads f16
+/// copies of its weights as `--precision f16-mixed` does, so both round the
+/// same matmul inputs. The moments and the update are computed here, in f64;
+/// only the two ordinary gradients come from the library.
 fn host_reference(
     init: &Path,
     ids: &[u32],
     lrs: &[f64],
+    mixed: bool,
 ) -> std::collections::BTreeMap<String, Vec<f64>> {
     use ferrotensor_backend::{ComputeEngine, WgpuContext};
     use std::sync::Arc;
@@ -1775,7 +1824,7 @@ fn host_reference(
         ferrotensor_loader::ModelLoader::load_config(init.join("config.json")).expect("config");
     let mut weights = ferrotensor_loader::WeightsContext::new();
     weights.load_model_dir(init).expect("weights");
-    let model = ferrotensor_graph::model_builder::Lfm2ModelBuilder::new(
+    let mut model = ferrotensor_graph::model_builder::Lfm2ModelBuilder::new(
         ctx.clone(),
         engine.clone(),
         &weights,
@@ -1786,6 +1835,9 @@ fn host_reference(
     .expect("build")
     .with_trainable_base_weights(|_| true)
     .expect("every weight trains");
+    if mixed {
+        model.enable_half_weights(&engine).expect("f16 copies");
+    }
     let params = model.named_params();
     assert!(params.contains_key(HEAD), "the reference has its own head");
     let read = |t: &ferrotensor_backend::UnifiedTensor| -> Vec<f64> {
@@ -1819,6 +1871,7 @@ fn host_reference(
             tensor.data.write_data(&ctx, &bytes);
             *tensor.grad.borrow_mut() = None;
         }
+        model.refresh_half_weights(&engine).expect("f16 copies");
         let logits = model.forward_batch(&engine, &[inputs]);
         let loss = ferrotensor_trainer::masked_cross_entropy_batch(
             &logits,
@@ -1850,10 +1903,9 @@ fn host_reference(
     values
 }
 
-/// Holds the trained weights of the tied run in `run` against
-/// [`host_reference`] stepped `steps` times at the rates the run logged: at
-/// most `share` of all weights further than `tolerance` from it.
-fn assert_matches_host(run: &Path, steps: usize, tolerance: f64, share: f64) {
+/// Holds every trained weight of the tied run in `run` within `tolerance` of
+/// [`host_reference`] stepped `steps` times at the rates the run logged.
+fn assert_matches_host(run: &Path, steps: usize, tolerance: f64, mixed: bool) {
     let lrs: Vec<f64> = std::fs::read_to_string(run.join("metrics.jsonl"))
         .expect("metrics")
         .lines()
@@ -1864,34 +1916,27 @@ fn assert_matches_host(run: &Path, steps: usize, tolerance: f64, share: f64) {
     let words = tokens.as_chunks::<4>().0.iter().take(33);
     let ids: Vec<u32> = words.map(|&b| u32::from_le_bytes(b)).collect();
 
-    let want = host_reference(&run.join("init"), &ids, &lrs);
+    let want = host_reference(&run.join("init"), &ids, &lrs, mixed);
     let got = tensors(&run.join("trained_weights.safetensors"));
     assert!(!got.contains_key(HEAD), "the table is saved once");
     assert_eq!(
         got.keys().collect::<Vec<_>>(),
         want.keys().collect::<Vec<_>>()
     );
-    let (mut far, mut all) = (0usize, 0usize);
     for (name, (_, values)) in &got {
-        let gaps = values
+        let largest = values
             .iter()
             .zip(&want[name])
-            .map(|(&g, &w)| (f64::from(g) - w).abs());
-        let here = gaps.clone().filter(|&gap| gap > tolerance).count();
-        let largest = gaps.fold(0.0f64, f64::max);
-        eprintln!("{name}: largest {largest:.2e}, {here} of {}", values.len());
-        far += here;
-        all += values.len();
+            .map(|(&g, &w)| (f64::from(g) - w).abs())
+            .fold(0.0f64, f64::max);
+        eprintln!("{name}: largest {largest:.2e}");
+        assert!(largest <= tolerance, "{name}: {largest:e} from the host");
     }
-    assert!(
-        far as f64 <= share * all as f64,
-        "{far} of {all} weights differ"
-    );
 }
 
 /// Three steps of a new `pretrain` run with `precision`, held against the
 /// host by [`assert_matches_host`].
-fn assert_steps_match_the_host(tag: &str, precision: &str, tolerance: f64, share: f64) {
+fn assert_steps_match_the_host(tag: &str, precision: &str, tolerance: f64) {
     let dir = common::TempDir::new(tag);
     let corpus = periodic_corpus(dir.path());
     let model = dir.path().join("model");
@@ -1909,7 +1954,7 @@ fn assert_steps_match_the_host(tag: &str, precision: &str, tolerance: f64, share
     );
     assert_eq!(summary["precision"], precision);
     assert_eq!(summary["steps"], 3);
-    assert_matches_host(&model, 3, tolerance, share);
+    assert_matches_host(&model, 3, tolerance, precision == "f16-mixed");
     // The table moved far more than the tolerance, so it was trained.
     let got = tensors(&model.join("trained_weights.safetensors"));
     let start = tensors(&model.join("init").join("model.safetensors"));
@@ -1929,18 +1974,19 @@ fn assert_steps_match_the_host(tag: &str, precision: &str, tolerance: f64, share
 fn tied_steps_equal_a_host_adamw_on_the_summed_gradient() {
     // A step is about the learning rate, 1e-3, in each entry: every weight
     // within 2 percent of one.
-    assert_steps_match_the_host("pretrain-tied-host", "f32", 2e-5, 0.0);
+    assert_steps_match_the_host("pretrain-tied-host", "f32", 2e-5);
 }
 
 #[test]
 #[ignore = "needs a GPU"]
 fn tied_f16_mixed_steps_follow_the_same_reference() {
-    // The matmuls round to f16, and AdamW gives a weight whose gradient is
-    // near zero a whole step whichever way the rounding leaves its sign:
-    // 0.04 percent of the table was more than 10 percent of a step off on
-    // software Vulkan. A head left out of the table's gradient, or a table
-    // stepped twice, moves nearly every row wrongly.
-    assert_steps_match_the_host("pretrain-tied-f16", "f16-mixed", 1e-4, 0.01);
+    // The reference reads f16 copies too, so both multiply the same rounded
+    // inputs and only the order of f32 sums differs: the f32 bound holds.
+    // On software Vulkan the largest gap is 1.7e-7, as in f32. Against an f32
+    // reference it was 2.00e-3, twice the rate: AdamW gives a weight with a
+    // near-zero gradient a whole step whichever way the f16 rounding leaves
+    // its sign. Not run on a cooperative-matrix GPU.
+    assert_steps_match_the_host("pretrain-tied-f16", "f16-mixed", 2e-5);
 }
 
 /// One table is saved, config.json says so, the optimizer holds one state for
@@ -2081,7 +2127,7 @@ fn a_tied_resume_continues_one_table_and_train_resume_does_too() {
     );
     assert_eq!(summary["steps"], 4);
     assert!(tied_in_config(&model), "the saved run decides the tie");
-    assert_matches_host(&model, 4, 2e-5, 0.0);
+    assert_matches_host(&model, 4, 2e-5, false);
     let resumed = tensors(&model.join("trained_weights.safetensors"));
     let trained = tensors(&by_train.join("trained_weights.safetensors"));
     assert!(trained == resumed, "train --resume: the weights differ");

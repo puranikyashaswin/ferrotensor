@@ -125,6 +125,11 @@ pub struct PlanArgs {
     /// `--task pretrain`: the optimizer.
     #[arg(long, value_enum, default_value_t = OptimizerKind::Adamw)]
     pub optimizer: OptimizerKind,
+    /// `--task pretrain`: plan an output head with a weight table of its own,
+    /// as `pretrain --no-tie-embeddings` builds it. By default the head and
+    /// the token embedding are one table.
+    #[arg(long)]
+    pub no_tie_embeddings: bool,
 }
 
 /// What `ferrotensor plan` plans.
@@ -852,7 +857,7 @@ const SFT_FLAGS: [(&str, &str); 3] = [
 ];
 
 /// Flags that only `--task pretrain` reads: the argument id and the flag.
-const PRETRAIN_FLAGS: [(&str, &str); 13] = [
+const PRETRAIN_FLAGS: [(&str, &str); 14] = [
     ("params", "--params"),
     ("layers", "--layers"),
     ("hidden", "--hidden"),
@@ -866,6 +871,7 @@ const PRETRAIN_FLAGS: [(&str, &str); 13] = [
     ("checkpoint_blocks", "--checkpoint-blocks"),
     ("precision", "--precision"),
     ("optimizer", "--optimizer"),
+    ("no_tie_embeddings", "--no-tie-embeddings"),
 ];
 
 /// The ids of the flags of `plan` that the command line gave, as opposed to
@@ -1031,6 +1037,7 @@ fn run_pretrain(
         args.mlp_hidden,
         args.context,
         vocab,
+        !args.no_tie_embeddings,
     )?;
     let seq_len = args.seq_len.map_or(args.context, NonZeroUsize::get);
     if !(2..=args.context).contains(&seq_len) {
@@ -1047,9 +1054,12 @@ fn run_pretrain(
             return Err(crate::unmet(format!("{flag} must be positive")));
         }
     }
+    let tied = !args.no_tie_embeddings;
+    let parameters = crate::pretrain::parameter_count(&size, tied);
     let margin = margin_for(adapter.as_ref());
     let setup = Setup {
         size: &size,
+        tied,
         seq_len,
         precision: args.precision,
         optimizer: args.optimizer,
@@ -1084,6 +1094,12 @@ fn run_pretrain(
          backends are not measured"
             .into(),
     );
+    if tied {
+        notes.push(
+            "those runs had an output head of their own; no run with tied embeddings was measured"
+                .into(),
+        );
+    }
     if seq_len != crate::pretrain_plan::MEASURED_SEQ_LEN {
         notes.push(format!(
             "--seq-len {seq_len} is not {}, the only length the estimate was measured at",
@@ -1116,7 +1132,7 @@ fn run_pretrain(
         out.insert("device_type".into(), json!(device_type));
         out.insert("budget_source".into(), json!(budget.source.as_str()));
         out.insert("task".into(), json!("pretrain"));
-        out.insert("parameters".into(), json!(size.parameters()));
+        out.insert("parameters".into(), json!(parameters));
         out.insert(
             "shape".into(),
             json!({
@@ -1147,7 +1163,7 @@ fn run_pretrain(
         );
         println!(
             "model     {} parameters: {} layers, hidden {}, {} heads, MLP {}, vocabulary {}",
-            crate::pretrain::with_commas(size.parameters()),
+            crate::pretrain::with_commas(parameters),
             size.layers,
             size.hidden,
             size.heads,
@@ -1207,6 +1223,9 @@ fn pretrain_command(args: &PlanArgs, plan: &PretrainPlan, seq_len: usize) -> Str
     }
     if args.optimizer != OptimizerKind::Adamw {
         command.push_str(&format!(" --optimizer {}", args.optimizer.state_kind()));
+    }
+    if args.no_tie_embeddings {
+        command.push_str(" --no-tie-embeddings");
     }
     command.push_str(" --json");
     command

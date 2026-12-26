@@ -475,13 +475,11 @@ impl Shape {
 // 8/3 of it, rounded to a multiple of 64, and the layer count (at least 2) is the one whose count
 // is nearest to `target`, the smaller on a tie. The first width whose count is within the tolerance
 // wins.
-pub(crate) fn shape_for_params(target: usize, vocab: usize) -> std::result::Result<Shape, String> {
-    shape_for(target, vocab, false)
-}
-
-/// [`shape_for_params`] for a model with a head of its own, or with tied
-/// embeddings.
-fn shape_for(target: usize, vocab: usize, tied: bool) -> std::result::Result<Shape, String> {
+pub(crate) fn shape_for(
+    target: usize,
+    vocab: usize,
+    tied: bool,
+) -> std::result::Result<Shape, String> {
     let unit = PARAMS_HEAD_SIZE as f64;
     let ideal = (target as f64 / PARAMS_WIDTH_DIVISOR).cbrt();
     let shape_at = |hidden: usize, layers: usize| Shape {
@@ -781,18 +779,26 @@ pub(crate) fn vocab_for(
 }
 
 /// The GPU memory that the weights, the gradients and the optimizer moments of `size` take, and no
-/// activation, batch or temporary buffer: a run needs at least this much.
+/// activation, batch or temporary buffer: a run needs at least this much. With `tied` the embedding
+/// table is also the output head and is held once.
 // Every value has an f32 weight and an f32 gradient (8 bytes) and AdamW's two f32 moments (8
 // bytes); Muon keeps one moment (4 bytes) for each block projection, as [`is_muon_param`] selects
 // them. `--precision f16-mixed` adds an f16 copy (2 bytes) of each block projection and of the
-// output head.
+// output head; a tied table is that head, so the copy is of the table.
 pub(crate) fn training_floor_bytes(
     size: &LlamaSize,
+    tied: bool,
     optimizer: OptimizerKind,
     precision: Precision,
 ) -> u64 {
+    let head = if tied {
+        "model.embed_tokens.weight"
+    } else {
+        "lm_head.weight"
+    };
     size.tensor_shapes()
         .iter()
+        .filter(|(name, _)| !(tied && name == "lm_head.weight"))
         .map(|(name, shape)| {
             let values = shape.iter().product::<usize>() as u64;
             let projection = is_muon_param(name, shape);
@@ -801,12 +807,11 @@ pub(crate) fn training_floor_bytes(
             } else {
                 8
             };
-            let half_copy =
-                if precision == Precision::F16Mixed && (projection || name == "lm_head.weight") {
-                    2
-                } else {
-                    0
-                };
+            let half_copy = if precision == Precision::F16Mixed && (projection || name == head) {
+                2
+            } else {
+                0
+            };
             values * (8 + moments + half_copy)
         })
         .sum()
@@ -831,7 +836,7 @@ fn check_head_size(hidden: usize, heads: usize) -> Result<()> {
 
 /// The weights of a model of `size`, the embedding table counted once when
 /// it is also the head.
-fn parameter_count(size: &LlamaSize, tied: bool) -> usize {
+pub(crate) fn parameter_count(size: &LlamaSize, tied: bool) -> usize {
     if tied {
         size.tied_parameters()
     } else {
@@ -843,7 +848,7 @@ fn parameter_count(size: &LlamaSize, tied: bool) -> usize {
 /// out of range.
 fn model_size(args: &PretrainArgs, mode: DataMode) -> Result<LlamaSize> {
     let vocab = vocab_size(args, mode)?;
-    size_of(
+    shape_of(
         args.params,
         [args.layers, args.hidden, args.heads],
         args.mlp_hidden,
@@ -854,21 +859,9 @@ fn model_size(args: &PretrainArgs, mode: DataMode) -> Result<LlamaSize> {
 }
 
 /// The model that `--params`, or `--layers`, `--hidden`, `--heads` and
-/// `--mlp-hidden`, ask for at `vocab` tokens, with tied embeddings as
-/// `pretrain` builds it by default.
+/// `--mlp-hidden`, ask for at `vocab` tokens. `--params` counts the embedding
+/// table once when `tied`, that is when it is also the head.
 pub(crate) fn shape_of(
-    params: Option<usize>,
-    dims: [usize; 3],
-    mlp_hidden: Option<usize>,
-    context: usize,
-    vocab: usize,
-) -> Result<LlamaSize> {
-    size_of(params, dims, mlp_hidden, context, vocab, true)
-}
-
-/// [`shape_of`], tied or not: `--params` counts the embedding table once when
-/// it is also the head.
-fn size_of(
     params: Option<usize>,
     [layers, hidden, heads]: [usize; 3],
     mlp_hidden: Option<usize>,
@@ -973,6 +966,7 @@ fn plan_settings(
         optimizer: args.optimizer,
         budget,
         margin: margin_for(adapter),
+        tied: !args.no_tie_embeddings,
     };
     let request = request_of(args);
     // A zero batch or accumulation is for `train` to refuse, as before; only
@@ -1118,7 +1112,10 @@ fn saved_tie(init_dir: &Path) -> Result<Option<bool>> {
     };
     let config: serde_json::Value =
         serde_json::from_str(&text).map_err(|e| format!("{}: {e}", path.display()))?;
-    Ok(config["tie_word_embeddings"].as_bool())
+    // A config without the key is untied, as every reader of it takes it.
+    Ok(Some(
+        config["tie_word_embeddings"].as_bool().unwrap_or(false),
+    ))
 }
 
 /// Runs `ferrotensor pretrain`: writes the tokenizer, `config.json` and a
@@ -1606,6 +1603,11 @@ fn sync_writer(writer: BufWriter<File>) -> std::io::Result<()> {
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
+
+    /// [`shape_for`] for a model with a head of its own.
+    fn shape_for_params(target: usize, vocab: usize) -> std::result::Result<Shape, String> {
+        shape_for(target, vocab, false)
+    }
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     #[test]
@@ -2216,7 +2218,8 @@ mod tests {
     // 995,865,408 x 16 = 15,933,846,528 bytes, which is 15,195.7 MiB and rounds up to 15,196 MiB.
     #[test]
     fn the_floor_of_the_1b_shape_is_four_f32_copies() {
-        let bytes = training_floor_bytes(&one_billion(), OptimizerKind::Adamw, Precision::F32);
+        let bytes =
+            training_floor_bytes(&one_billion(), false, OptimizerKind::Adamw, Precision::F32);
         assert_eq!(bytes, 15_933_846_528);
         assert_eq!(in_mib(bytes), 15_196);
     }
@@ -2229,7 +2232,12 @@ mod tests {
     /// 17,068.0 MiB, rounded up to 17,068.
     #[test]
     fn f16_mixed_adds_two_bytes_for_every_projection_and_the_head() {
-        let bytes = training_floor_bytes(&one_billion(), OptimizerKind::Adamw, Precision::F16Mixed);
+        let bytes = training_floor_bytes(
+            &one_billion(),
+            false,
+            OptimizerKind::Adamw,
+            Precision::F16Mixed,
+        );
         assert_eq!(bytes, 15_933_846_528 + 1_963_229_184);
         assert_eq!(in_mib(bytes), 17_068);
     }
@@ -2240,9 +2248,36 @@ mod tests {
     /// 11,609,505,792 + 454,505,472 = 12,064,011,264 bytes, 11,505.1 MiB.
     #[test]
     fn muon_needs_one_moment_less_on_the_projections() {
-        let bytes = training_floor_bytes(&one_billion(), OptimizerKind::Muon, Precision::F32);
+        let bytes =
+            training_floor_bytes(&one_billion(), false, OptimizerKind::Muon, Precision::F32);
         assert_eq!(bytes, 12_064_011_264);
         assert_eq!(in_mib(bytes), 11_506);
+    }
+
+    /// The tied 1b shape is 28 layers, 1,017,544,896 parameters. f32 AdamW:
+    /// 16 bytes each, 16,280,718,336 (15,526.5 MiB). Its block projections
+    /// are 28 x (4 x 1728^2 + 3 x 1728 x 4608) = 1,003,290,624, and the
+    /// table that is also the head 8192 x 1728 = 14,155,776. f16-mixed adds 2
+    /// bytes to both, 2,034,892,800, giving 18,315,611,136 (17,467.1 MiB).
+    /// Muon takes 4 bytes off each projection, 4,013,162,496, giving
+    /// 12,267,555,840 (11,699.2 MiB).
+    #[test]
+    fn a_tied_table_is_counted_once_and_copied_once_in_f16() {
+        let size = model_size(&parse(&params_flags("1b", &[])), DataMode::Text).expect("shape");
+        assert_eq!(parameter_count(&size, true), 1_017_544_896);
+        for (optimizer, precision, bytes, mib) in [
+            (OptimizerKind::Adamw, Precision::F32, 16_280_718_336, 15_527),
+            (
+                OptimizerKind::Adamw,
+                Precision::F16Mixed,
+                18_315_611_136,
+                17_468,
+            ),
+            (OptimizerKind::Muon, Precision::F32, 12_267_555_840, 11_700),
+        ] {
+            let floor = training_floor_bytes(&size, true, optimizer, precision);
+            assert_eq!((floor, in_mib(floor)), (bytes, mib));
+        }
     }
 
     fn user_budget(mib: u64) -> crate::plan::Budget {

@@ -553,7 +553,7 @@ budget, with no GPU run and no `--data`. It takes the shape flags of
 `pretrain` (`--params`, or `--layers`, `--hidden`, `--heads` and
 `--mlp-hidden`; `--context`, `--seq-len`, `--tokenizer`, `--vocab-size`),
 `--batch-size`, `--grad-accum`, `--checkpoint-blocks`, `--precision`,
-`--optimizer` and the budget flags of `plan`. Without `--task pretrain`,
+`--optimizer`, `--no-tie-embeddings` and the budget flags of `plan`. Without `--task pretrain`,
 `plan` is unchanged. A flag of the other task (`--model`, `--weights` and
 `--lora-rank` for pretraining; the pretraining flags above for `--task sft`)
 exits with code 2 and names the flag and the task, and a `--batch-size` or
@@ -1330,16 +1330,14 @@ needs: four f32 copies of every weight (the weight, its gradient and the two
 AdamW moments, 16 bytes per weight). `--optimizer muon` keeps one moment for
 each decoder projection, which is 12 bytes for those weights.
 `--precision f16-mixed` adds an f16 copy, 2 bytes, of each decoder
-projection and of the output head. Activations, the batch and temporary
+projection and of the output head. With tied embeddings the table is the
+head: it is counted once, and its f16 copy is the head's. Activations, the batch and temporary
 buffers come on top, so a run that passes the check can still run out of
 memory. When the count is larger than a known memory budget (a flag, the
 `nvidia-smi` total or the share of system RAM of a GPU that shares it),
 `pretrain` exits with 2 and the message names the needed MiB, the budget,
-where the budget came from and the largest `--params` preset that fits. With
-tied embeddings this check, the estimate below and the preset named in a
-refusal still count a head of vocabulary x width weights of its own, so they
-are high: by 216 MiB in the least memory of the 1b shape at vocabulary 8192.
-The budget is read as in `plan` and `finetune`:
+where the budget came from and the largest `--params` preset that fits. The
+budget is read as in `plan` and `finetune`:
 `--memory-mib`, else `--vram-mib`, else 60% of the system RAM on a GPU that
 shares it, else the `nvidia-smi` total on an NVIDIA GPU, else an assumed
 4,096 MiB. An assumed budget never refuses and never changes a run: `pretrain` keeps
@@ -1390,7 +1388,12 @@ over 512 MiB.
 The estimate is fitted to 13 runs of five shapes at 512 tokens on one NVIDIA
 A10G, ten without checkpointing for the fit and three with it as a check. On
 those runs it is at most 5% below and at most 10% above the measured peak.
-Other sequence lengths, other GPUs and Muon are not measured.
+Other sequence lengths, other GPUs and Muon are not measured. Those runs had an
+output head of their own; for tied embeddings the estimate takes the head's
+weights out, and no tied run was measured. At vocabulary 8192 the tied
+`--params 1b` shape has 28 layers to the untied shape's 27, and with
+`--precision f16-mixed` it needs a budget of 23,375 MiB, more than the 23,028
+MiB of an A10G, where the untied one needs 22,868 MiB.
 
 Measured on one NVIDIA A10G (23,028 MiB, Vulkan), 10 December 2026, corpus of
 2.1 MB, byte-level BPE of 8,192 tokens, `--context 512 --seq-len 512`, with a
