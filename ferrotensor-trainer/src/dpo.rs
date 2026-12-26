@@ -15,8 +15,8 @@
 use crate::data::PreferencePair;
 use crate::head_loss::{chunked_row_losses, head_bytes_bound, no_head_input, run_chunked_head};
 use crate::{
-    ce_loss_tensor, head_chunk_rows_within, memory, padded_length, refuse_q8_trainable, HeadRows,
-    StepStats, TrainError, Trainer, HEAD_CHUNK_MIN_BYTES,
+    ce_loss_tensor, head_chunk_rows_within, memory, padded_length, refuse_q8_trainable,
+    GpuCrossEntropy, HeadRows, StepStats, TrainError, Trainer, HEAD_CHUNK_MIN_BYTES,
 };
 use ferrotensor_autograd::{no_grad, without_adapters, AutogradNode, Tensor};
 use ferrotensor_backend::{
@@ -651,6 +651,46 @@ fn scale_rows(
     }
 }
 
+/// The largest stand-in weight of a row: no entry of `(softmax - onehot) *
+/// weight` then passes 65,504, the largest f16.
+const STAND_IN_WEIGHT_MAX: f32 = 32_768.0;
+
+/// Runs a head that does not train over the rows of one pass, before the
+/// weight of any row is known. The gradient of the hidden states is linear in
+/// the row weights, so every row takes one stand-in weight and the caller
+/// scales each sequence's rows by `weight / stand-in`.
+///
+/// The stand-in is the largest weight a row can end with, `beta * seed /
+/// pairs` (the sigmoid of the pair loss is at most 1), held at
+/// [`STAND_IN_WEIGHT_MAX`]. So the logit gradient that the head's backward
+/// gets carries the loss scale: a matmul that stores it as f16 then loses no
+/// entry that it would keep under the final weights. Returns the pass at the
+/// stand-in weight, and that weight.
+fn run_frozen_head(
+    head: &Linear,
+    hidden: &Tensor,
+    rows: &HeadRows,
+    (beta, seed, pairs): (f32, f32, usize),
+    chunk_rows: usize,
+    engine: &ComputeEngine,
+) -> Result<(GpuCrossEntropy, f32), TrainError> {
+    let largest = beta * seed / pairs.max(1) as f32;
+    // A beta of 0 gives every row the weight 0, and any stand-in serves.
+    let stand_in = if largest > 0.0 {
+        largest.min(STAND_IN_WEIGHT_MAX)
+    } else {
+        1.0
+    };
+    let ce = run_chunked_head(
+        head,
+        hidden,
+        rows.weighted(|_| stand_in),
+        chunk_rows,
+        engine,
+    )?;
+    Ok((ce, stand_in))
+}
+
 /// The stats of the pairs of `passes` (the hidden states and scored positions
 /// of each forward pass, whose sequences taken in order alternate chosen and
 /// rejected) and `d (seed * mean loss) / d hidden` of each pass. `lm_head` and
@@ -667,25 +707,26 @@ fn head_dpo_grads(
 ) -> Result<(Vec<DpoPairStats>, Vec<UnifiedTensor>), TrainError> {
     let vocab = head.out_features();
     let chunk_rows = |n: usize| head_chunk_rows_within(n, vocab, limit).unwrap_or(n);
-    // A head that does not train runs once. Its gradient to the hidden states
-    // is linear in the row weights, so it runs with weight 1 and each
-    // sequence's rows are scaled when the log-probabilities are known. A head
-    // that trains adds its own gradients as it runs, so it needs the final
-    // weights, and the log-probabilities come first.
+    // A head that does not train runs once, at a stand-in weight
+    // (`run_frozen_head`), and each sequence's rows are scaled when the
+    // log-probabilities are known. A head that trains adds its own gradients
+    // as it runs, so it needs the final weights, and the log-probabilities
+    // come first.
     let trains = head_trains(head);
-    let mut unit_grads = Vec::with_capacity(passes.len());
+    let sequences: usize = passes.iter().map(|(_, rows)| rows.ranges.len()).sum();
+    let bound = (beta, seed, sequences / 2);
+    let mut stood_in = Vec::with_capacity(passes.len());
     let mut row_losses = Vec::with_capacity(passes.len());
     for (hidden, rows) in passes {
         let n = rows.positions.len();
         if trains {
             let losses = chunked_row_losses(head, hidden, &rows.targets, chunk_rows(n), engine)?;
             row_losses.push(losses);
-            unit_grads.push(None);
+            stood_in.push(None);
         } else {
-            let unit = rows.weighted(|_| 1.0);
-            let ce = run_chunked_head(head, hidden, unit, chunk_rows(n), engine)?;
+            let (ce, stand_in) = run_frozen_head(head, hidden, rows, bound, chunk_rows(n), engine)?;
             row_losses.push(ce.row_loss);
-            unit_grads.push(Some(ce.grad));
+            stood_in.push(Some((ce.grad, stand_in)));
         }
     }
     let ctx = &head.weight.ctx;
@@ -702,16 +743,18 @@ fn head_dpo_grads(
 
     let mut first_seq = 0;
     let mut grads = Vec::with_capacity(passes.len());
-    for ((hidden, rows), unit) in passes.iter().zip(unit_grads) {
+    for ((hidden, rows), stood_in) in passes.iter().zip(stood_in) {
         // The weight of a row is `-d loss / d logp` of its sequence, as in
         // [`row_weights`], times the seed.
         let d_log_prob = &d_log_prob[first_seq..first_seq + rows.ranges.len()];
         first_seq += rows.ranges.len();
         let weight = |s: usize| -d_log_prob[s] as f32 * seed;
-        grads.push(match unit {
-            Some(grad) => {
+        grads.push(match stood_in {
+            Some((grad, stand_in)) => {
                 if hidden.requires_grad {
-                    let weights: Vec<f32> = (0..rows.ranges.len()).map(weight).collect();
+                    let weights: Vec<f32> = (0..rows.ranges.len())
+                        .map(|s| weight(s) / stand_in)
+                        .collect();
                     scale_rows(ctx, &grad, &rows.ranges, &weights, engine);
                 }
                 grad
@@ -1328,6 +1371,96 @@ mod tests {
             worst <= 1e-6 * largest,
             "{what} differs by {worst}, its largest entry is {largest}"
         );
+    }
+
+    /// `x` stored as f16 and read back, rounding to the nearest, ties to even,
+    /// with subnormals kept.
+    fn through_f16(x: f32) -> f32 {
+        let exponent = ((x.to_bits() >> 23) & 0xff) as i32 - 127;
+        let ulp = 2f32.powi(exponent.max(-14) - 10);
+        (x / ulp).round_ties_even() * ulp
+    }
+
+    /// A frozen head's backward runs before the weight of any row is known.
+    /// The logit gradient it gets must still carry the loss scale, as the
+    /// unchunked gradient did: a cooperative-matrix kernel stores it as f16,
+    /// where an entry under about 3e-8 becomes zero.
+    #[test]
+    #[ignore = "needs a GPU"]
+    fn a_frozen_head_backpropagates_at_the_scale_of_the_loss() {
+        const V: usize = 8;
+        let ctx = Arc::new(pollster::block_on(WgpuContext::new()));
+        let engine = ComputeEngine::new(&ctx);
+        // With the identity as the head, the logits are the hidden states and
+        // the gradient of the hidden states is what the head's backward got.
+        let identity: Vec<f32> = (0..V * V)
+            .map(|i| if i % (V + 1) == 0 { 1.0 } else { 0.0 })
+            .collect();
+        let identity = UnifiedTensor::new(&ctx, &identity, &[V, V]);
+        let head = Linear::new(Tensor::frozen(ctx.clone(), identity));
+        // Every row has the logits 0, -4, ..., -28: probabilities down to 7e-13.
+        let logits: Vec<f32> = (0..4 * V).map(|i| -4.0 * (i % V) as f32).collect();
+        let hidden = Tensor::new(ctx.clone(), UnifiedTensor::new(&ctx, &logits, &[4, V]));
+        // A chosen and a rejected sequence of two rows each.
+        let targets = [0u32, 3, 1, 2];
+        let rows = HeadRows::scored(&targets, &[1; 4], 2, V).expect("two sequences");
+        let z: f64 = (0..V).map(|k| (-4.0 * k as f64).exp()).sum();
+        let softmax_minus_onehot = |row: usize, k: usize| {
+            let onehot = f64::from(u8::from(k == targets[row] as usize));
+            (-4.0 * k as f64).exp() / z - onehot
+        };
+
+        for (beta, seed) in [(0.5, 4096.0), (0.1, 0.25), (0.5, 262_144.0), (0.0, 1.0)] {
+            let largest: f32 = beta * seed;
+            let scale = if largest > 0.0 {
+                largest.min(32_768.0)
+            } else {
+                1.0
+            };
+            for chunk in [1, 3, 4] {
+                let what = format!("beta {beta}, seed {seed}, chunks of {chunk}");
+                let (ce, stand_in) =
+                    run_frozen_head(&head, &hidden, &rows, (beta, seed, 1), chunk, &engine)
+                        .expect("head");
+                let got = pollster::block_on(ce.grad.to_vec(&ctx)).expect("readback");
+                let losses = pollster::block_on(ce.row_loss.to_vec(&ctx)).expect("readback");
+                let log_probs: Vec<f64> = rows
+                    .ranges
+                    .iter()
+                    .map(|r| log_prob(&losses[r.clone()]))
+                    .collect();
+                // The weights the unchunked gradient had when the head ran
+                // backward.
+                let (_, d_log_prob) =
+                    score_pairs(&log_probs, &[2, 2], &[0.0, 4.0], beta).expect("pair");
+
+                let mut lost_at_weight_1 = 0;
+                for (i, &ours) in got.iter().enumerate() {
+                    let (row, k) = (i / V, i % V);
+                    let entry = softmax_minus_onehot(row, k);
+                    let want = f64::from(scale) * entry;
+                    assert!(
+                        (f64::from(ours) - want).abs() <= 1e-4 * want.abs(),
+                        "{what}: row {row} class {k}: {ours} vs {want}"
+                    );
+                    let true_weight = -d_log_prob[row / 2] as f32 * seed;
+                    let base = true_weight * entry as f32;
+                    assert!(ours.abs() <= 65_504.0, "{what}: {ours} is past f16");
+                    if through_f16(base) != 0.0 {
+                        assert!(
+                            through_f16(ours) != 0.0,
+                            "{what}: row {row} class {k}: the unchunked gradient {base} \
+                             survives f16, ours {ours} does not"
+                        );
+                        lost_at_weight_1 += usize::from(through_f16(entry as f32) == 0.0);
+                    }
+                }
+                if seed == 4096.0 {
+                    assert!(lost_at_weight_1 > 0, "{what}: the case shows nothing");
+                }
+                assert_eq!(stand_in, scale, "{what}");
+            }
+        }
     }
 
     /// The chunked head of a DPO step gives the losses of the pairs, the
