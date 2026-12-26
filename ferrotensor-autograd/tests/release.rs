@@ -14,7 +14,10 @@ use std::cell::RefCell;
 use std::io::Write as _;
 use std::sync::{Arc, OnceLock};
 
-use ferrotensor_autograd::{checkpoint, checkpoint_with_params, AdamW, GraphReleased, Tensor};
+use ferrotensor_autograd::{
+    checkpoint, checkpoint_single, checkpoint_with_params, AdamW, CheckpointedNode, GraphReleased,
+    Tensor,
+};
 use ferrotensor_backend::{ComputeEngine, UnifiedTensor, WgpuContext};
 
 /// Elements of a tensor of the chain. Its 4,096 bytes are a size class of
@@ -184,6 +187,94 @@ fn a_chain_peaks_at_the_hand_computed_bytes() {
         }
     );
     assert_eq!(kept.peak - released.peak, (L - 1) * S);
+    assert_eq!(kept_grads, released_grads);
+}
+
+/// The chain as one checkpointed computation of `h_0`, which captures the
+/// parameters.
+#[test]
+#[ignore = "needs a GPU"]
+fn a_checkpointed_chain_peaks_at_the_hand_computed_bytes() {
+    let build = || {
+        let leaves: Vec<Tensor> = (0..=L).map(|i| leaf(&[N], 0.1 + i as f32)).collect();
+        let params = leaves[1..].to_vec();
+        let y = checkpoint_with_params(
+            vec![leaves[0].clone()],
+            &leaves[1..],
+            move |i, e| {
+                let mut h = i[0].clone();
+                for p in &params {
+                    h = Tensor::mul(&h, p, e);
+                }
+                vec![h]
+            },
+            &gpu().1,
+        )
+        .pop()
+        .expect("one output");
+        (y, leaves)
+    };
+    // Before backward: h_0, the L parameters and y. The seed and the L - 1
+    // products an op of the replay saved make 2L + 2. The replay's last op
+    // adds two gradients and gives back the product it read, since the seed
+    // is still held: 2L + 3. Every op before it adds two, 2L + 5, and gives
+    // back the gradient it was given and the product it read. A replay that
+    // kept its products until its end would peak at 3L + 4.
+    //
+    // The pass around the replay has one op, which saved no activation, so
+    // both modes are the same. Of the 3L tensors the replay drew from the
+    // pool, the gradients of the L + 1 leaves are left.
+    let expected = Pass {
+        live_before: (L + 2) * S,
+        peak: (2 * L + 5) * S,
+        live_after: (2 * L + 3) * S,
+        returned: 2 * L - 1,
+    };
+    let (kept, kept_grads) = pass(Mode::Keep, build);
+    assert_eq!(kept, expected);
+    let (released, released_grads) = pass(Mode::Release, build);
+    assert_eq!(released, expected);
+    assert_eq!(kept_grads, released_grads);
+}
+
+#[test]
+#[ignore = "needs a GPU"]
+fn a_released_checkpoint_drops_what_its_computation_captured() {
+    // y = x * t replayed, where nothing but the computation holds t = a * b.
+    let build = || {
+        let leaves: Vec<Tensor> = (0..3).map(|i| leaf(&[N], 0.3 + i as f32)).collect();
+        let t = Tensor::mul(&leaves[0], &leaves[1], &gpu().1);
+        let y = checkpoint_single(
+            leaves[2].clone(),
+            move |x, e| Tensor::mul(x, &t, e),
+            &gpu().1,
+        );
+        (y, leaves)
+    };
+    // Three leaves, t and y, then the seed. The replayed product comes and
+    // goes, and its op adds gradients for x and t: 8. The op of t adds two,
+    // 10, and gives back the gradient of t. The seed goes after the replay.
+    let (kept, kept_grads) = pass(Mode::Keep, build);
+    assert_eq!(
+        kept,
+        Pass {
+            live_before: 5 * S,
+            peak: 10 * S,
+            live_after: 8 * S,
+            returned: 2,
+        }
+    );
+    // Released, t goes with the computation.
+    let (released, released_grads) = pass(Mode::Release, build);
+    assert_eq!(
+        released,
+        Pass {
+            live_before: 5 * S,
+            peak: 10 * S,
+            live_after: 7 * S,
+            returned: 3,
+        }
+    );
     assert_eq!(kept_grads, released_grads);
 }
 
@@ -518,6 +609,115 @@ fn a_released_checkpoint_of_a_frozen_input_is_an_error() {
     let once = grad_bits(std::slice::from_ref(&p));
     assert_eq!(y.backward_release(engine), Err(GraphReleased));
     assert_eq!(grad_bits(&[p]), once);
+}
+
+/// Computations that read `t`, whose op an earlier pass released. No replay
+/// can run, and a pass has to say so before it adds a gradient.
+#[test]
+#[ignore = "needs a GPU"]
+fn a_checkpoint_that_captured_a_released_tensor_is_an_error() {
+    type Compute = fn(&Tensor, &Tensor) -> Tensor;
+    let Gpu(_, engine) = gpu();
+    let computations: [(&str, Compute); 5] = [
+        ("reads it", |x, t| {
+            let t = t.clone();
+            checkpoint_single(x.clone(), move |x, e| Tensor::mul(x, &t, e), &gpu().1)
+        }),
+        ("reads what a live op made of it", |x, t| {
+            let live = Tensor::silu(t, &gpu().1);
+            checkpoint_single(x.clone(), move |x, e| Tensor::mul(x, &live, e), &gpu().1)
+        }),
+        ("holds a checkpoint that reads it", |x, t| {
+            let t = t.clone();
+            let outer = move |x: &Tensor, e: &ComputeEngine| {
+                let t = t.clone();
+                checkpoint_single(x.clone(), move |x, e| Tensor::mul(x, &t, e), e)
+            };
+            checkpoint_single(x.clone(), outer, &gpu().1)
+        }),
+        ("reads the output of another that reads it", |x, t| {
+            let (first, second) = (t.clone(), t.clone());
+            let y = checkpoint_single(x.clone(), move |x, e| Tensor::mul(x, &first, e), &gpu().1);
+            checkpoint_single(y, move |y, e| Tensor::mul(y, &second, e), &gpu().1)
+        }),
+        ("trains nothing but it", |x, t| {
+            let x = Tensor {
+                requires_grad: false,
+                ..x.clone()
+            };
+            let captured = t.clone();
+            checkpoint_with_params(
+                vec![x],
+                std::slice::from_ref(t),
+                move |i, e| vec![Tensor::mul(&i[0], &captured, e)],
+                &gpu().1,
+            )
+            .pop()
+            .expect("one output")
+        }),
+    ];
+    for (computation, run) in computations {
+        let [w, x, early] = [0.1, 0.5, 0.9].map(|seed| leaf(&[N], seed));
+        let t = Tensor::scale(&w, 0.5, engine);
+        t.backward_release(engine).expect("a fresh graph");
+        let once = grad_bits(std::slice::from_ref(&w));
+
+        // The walk meets `early` before the checkpoint.
+        let y = Tensor::add(&run(&x, &t), &Tensor::mul(&early, &early, engine), engine);
+        assert_eq!(
+            y.backward_release(engine),
+            Err(GraphReleased),
+            "{computation}"
+        );
+        let kept = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| y.backward(engine)));
+        assert!(kept.is_err(), "{computation}: backward found no error");
+        for t in [&x, &t, &early, &y] {
+            assert!(t.grad.borrow().is_none(), "{computation}: a gradient");
+        }
+        assert_eq!(grad_bits(&[w]), once, "{computation}");
+    }
+}
+
+#[test]
+#[ignore = "needs a GPU"]
+fn a_checkpoint_output_that_reads_no_released_tensor_trains() {
+    let Gpu(_, engine) = gpu();
+    let [w, x, twin] = [0.1, 0.5, 0.5].map(|seed| leaf(&[N], seed));
+    let t = Tensor::scale(&w, 0.5, engine);
+    t.backward_release(engine).expect("a fresh graph");
+    let outputs = checkpoint(
+        vec![x.clone()],
+        move |i, e| vec![Tensor::mul(&i[0], &t, e), Tensor::silu(&i[0], e)],
+        engine,
+    );
+    assert_eq!(outputs[0].backward_release(engine), Err(GraphReleased));
+    assert_eq!(outputs[1].backward_release(engine), Ok(()));
+    Tensor::silu(&twin, engine).backward(engine);
+    assert_eq!(grad_bits(&[x]), grad_bits(&[twin]));
+}
+
+/// Nobody looked at the computation of a node made by hand, so its replay
+/// finds the released op.
+#[test]
+#[ignore = "needs a GPU"]
+fn a_replay_that_meets_a_released_op_is_an_error() {
+    let Gpu(ctx, engine) = gpu();
+    let [w, x] = [0.1, 0.5].map(|seed| leaf(&[N], seed));
+    let t = Tensor::scale(&w, 0.5, engine);
+    t.backward_release(engine).expect("a fresh graph");
+    let once = grad_bits(std::slice::from_ref(&w));
+    let data = Tensor::mul(&x, &t, engine).data.as_ref().clone();
+    let node = CheckpointedNode {
+        inputs: vec![x.clone()],
+        checkpoint_fn: Arc::new(move |i: &[Tensor], e: &ComputeEngine| {
+            vec![Tensor::mul(&i[0], &t, e)]
+        }),
+        output_index: 0,
+    };
+    let y = Tensor::with_creator(ctx.clone(), data, Arc::new(node));
+    assert_eq!(y.backward_release(engine), Err(GraphReleased));
+    assert!(x.grad.borrow().is_none(), "half a gradient");
+    assert_eq!(grad_bits(&[w]), once);
 }
 
 #[test]

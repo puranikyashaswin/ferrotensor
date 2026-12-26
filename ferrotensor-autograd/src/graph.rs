@@ -6,7 +6,7 @@
 //! knows the op's inputs (shape, gradient slot, creator) but no values: a
 //! released op never looks like a leaf.
 
-use crate::{AutogradNode, CheckpointFn, Tensor};
+use crate::{AutogradNode, Tensor};
 use ferrotensor_backend::{ComputeEngine, UnifiedTensor, WgpuContext};
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
@@ -84,6 +84,13 @@ impl Edge {
     fn slot_id(&self) -> Id {
         Arc::as_ptr(&self.grad).cast()
     }
+
+    /// Whether a walk has to send a gradient through the op that made this
+    /// tensor and cannot, because an earlier walk released the op.
+    fn is_cut(&self) -> bool {
+        let op = self.creator.as_ref().and_then(|node| node.recorded());
+        self.requires_grad && op.is_some_and(RecordedNode::is_released)
+    }
 }
 
 /// Adds `new_grad` to the gradient in `slot`, of a tensor of `shape`.
@@ -107,7 +114,7 @@ pub(crate) fn accumulate_grad(
     }
 }
 
-/// An op in the graph: its node until the walk releases it, the edges to its
+/// An op in the graph: its node until the node is dropped, the edges to its
 /// inputs from then on.
 pub struct RecordedNode {
     serial: u64,
@@ -115,14 +122,15 @@ pub struct RecordedNode {
     /// Set when a checkpointed computation captured the op's output: a replay
     /// walks through the op at a point the outer walk cannot see.
     keep: Cell<bool>,
-    /// The computation of a checkpointed op. It lives as long as the graph,
-    /// released or not, as do the tensors it captured.
-    replay: Option<Arc<dyn CheckpointFn>>,
 }
 
 enum State {
     Live(Arc<dyn AutogradNode>),
+    /// What the op saved is gone, so no walk can run it any more.
     Released(Vec<Edge>),
+    /// None of the op's inputs requires a gradient and it trains nothing
+    /// else, so no walk has to run it.
+    Unneeded(Vec<Edge>),
 }
 
 /// The error of a backward pass over an op whose saved values an earlier
@@ -142,81 +150,101 @@ impl std::fmt::Display for GraphReleased {
 impl std::error::Error for GraphReleased {}
 
 impl RecordedNode {
-    pub(crate) fn new(node: Arc<dyn AutogradNode>, replay: Option<Arc<dyn CheckpointFn>>) -> Self {
+    pub(crate) fn new(node: Arc<dyn AutogradNode>) -> Self {
         let serial = NEXT_SERIAL.with(|next| next.replace(next.get() + 1));
         Self {
             serial,
             state: RefCell::new(State::Live(node)),
             keep: Cell::new(false),
-            replay,
         }
     }
 
-    /// The op's node, unless it was released. A clone, so that nothing stays
+    /// The op's node, unless it was dropped. A clone, so that nothing stays
     /// borrowed while the node runs.
     fn live(&self) -> Option<Arc<dyn AutogradNode>> {
         match &*self.state.borrow() {
             State::Live(node) => Some(node.clone()),
-            State::Released(_) => None,
+            State::Released(_) | State::Unneeded(_) => None,
         }
     }
 
-    /// Whether the op was released and none of its inputs requires a gradient,
-    /// so that running it backward would compute nothing. Never true for a
-    /// checkpointed op: it may train tensors its inputs do not show.
-    fn saved_nothing(&self) -> bool {
-        match &*self.state.borrow() {
-            State::Live(_) => false,
-            State::Released(inputs) => {
-                self.replay.is_none() && !inputs.iter().any(|input| input.requires_grad)
-            }
-        }
+    fn is_released(&self) -> bool {
+        matches!(&*self.state.borrow(), State::Released(_))
+    }
+
+    fn is_unneeded(&self) -> bool {
+        matches!(&*self.state.borrow(), State::Unneeded(_))
     }
 
     fn edges(&self) -> Vec<Edge> {
         match &*self.state.borrow() {
             State::Live(node) => node.inputs().iter().map(Edge::of).collect(),
-            State::Released(edges) => edges.clone(),
+            State::Released(edges) | State::Unneeded(edges) => edges.clone(),
         }
     }
 
-    /// Drops the node with everything it saved, unless the op is kept.
+    /// Drops the node with everything it saved, unless the op is kept. A walk
+    /// that needs the op from now on is an error.
     pub(crate) fn release(&self) {
+        self.drop_node(State::Released);
+    }
+
+    /// Drops the node of an op that trains nothing.
+    pub(crate) fn set_unneeded(&self) {
+        self.drop_node(State::Unneeded);
+    }
+
+    fn drop_node(&self, without_node: fn(Vec<Edge>) -> State) {
         if self.keep.get() || self.live().is_none() {
             return;
         }
-        let released = State::Released(self.edges());
+        let state = without_node(self.edges());
         // The edges hold the inputs' creators, so dropping the node frees
         // buffers but no other part of the graph.
-        drop(self.state.replace(released));
+        drop(self.state.replace(state));
     }
 }
+
+/// The panic of a call that runs an op by hand after its node was dropped.
+const NODE_DROPPED: &str = "the op has nothing saved for backward: \
+     backward_release released it, or none of its inputs requires a gradient";
 
 impl AutogradNode for RecordedNode {
     /// # Panics
     ///
-    /// Panics when the op was released.
+    /// Panics when the node was dropped.
     fn backward(&self, grad: &UnifiedTensor, engine: &ComputeEngine) -> Vec<UnifiedTensor> {
         let node = self.live();
-        assert!(node.is_some(), "{GraphReleased}");
+        assert!(node.is_some(), "{NODE_DROPPED}");
         node.map_or_else(Vec::new, |node| node.backward(grad, engine))
     }
 
-    /// The op's inputs. Once the op is released, only its trainable leaves
-    /// still have values.
+    fn try_backward(
+        &self,
+        grad: &UnifiedTensor,
+        engine: &ComputeEngine,
+    ) -> Result<Vec<UnifiedTensor>, GraphReleased> {
+        let node = self.live().ok_or(GraphReleased)?;
+        node.try_backward(grad, engine)
+    }
+
+    /// The op's inputs. Once the node is dropped, only the trainable leaves
+    /// among them still have values.
     fn inputs(&self) -> Vec<Tensor> {
         match &*self.state.borrow() {
             State::Live(node) => node.inputs(),
-            State::Released(edges) => edges.iter().map(Edge::tensor).collect(),
+            State::Released(edges) | State::Unneeded(edges) => {
+                edges.iter().map(Edge::tensor).collect()
+            }
         }
     }
 
     /// # Panics
     ///
-    /// Panics when the op was released.
+    /// Panics when the node was dropped.
     fn backward_accumulate(&self, grad: &UnifiedTensor, engine: &ComputeEngine) -> bool {
         let node = self.live();
-        assert!(node.is_some(), "{GraphReleased}");
+        assert!(node.is_some(), "{NODE_DROPPED}");
         node.is_some_and(|node| node.backward_accumulate(grad, engine))
     }
 
@@ -262,18 +290,15 @@ pub(crate) fn topological_order(root: Edge) -> Vec<Edge> {
 /// # Errors
 ///
 /// Returns [`GraphReleased`], before it adds any gradient, when the graph
-/// holds a released op that requires a gradient.
+/// holds a released op that requires a gradient. When only a replay finds
+/// one, gradients may have been added already (see [`keep_captured`]).
 pub(crate) fn backward(
     root: &Edge,
     release_from: Option<u64>,
     engine: &ComputeEngine,
 ) -> Result<(), GraphReleased> {
     let sorted = topological_order(root.clone());
-    let is_released = |edge: &Edge| {
-        let op = edge.creator.as_ref().and_then(|node| node.recorded());
-        op.is_some_and(|op| op.live().is_none() && !op.saved_nothing())
-    };
-    if sorted.iter().any(|e| e.requires_grad && is_released(e)) {
+    if sorted.iter().any(Edge::is_cut) {
         return Err(GraphReleased);
     }
 
@@ -321,14 +346,14 @@ pub(crate) fn backward(
             done(creator);
             continue;
         };
-        if creator.recorded().is_some_and(RecordedNode::saved_nothing) {
+        if creator.recorded().is_some_and(RecordedNode::is_unneeded) {
             continue;
         }
         if creator.backward_accumulate(&grad, engine) {
             done(creator);
             continue;
         }
-        let input_grads = creator.backward(&grad, engine);
+        let input_grads = creator.try_backward(&grad, engine)?;
         // Before the sums below allocate, so they can reuse what is freed.
         drop(grad);
         done(creator);
@@ -341,39 +366,45 @@ pub(crate) fn backward(
     Ok(())
 }
 
-/// Keeps the values of every op that a checkpointed computation reached
-/// through a tensor it captured instead of taking it as an input.
+/// Makes the graph ready for replays of the checkpointed computation that
+/// returned `output`, and tells whether one can run.
 ///
-/// `outputs` are the tensors the computation returned and `first` the
-/// [`next_serial`] before it ran. A replay sends the gradient of a captured
-/// tensor through the ops that made it. The outer walk does not know that
-/// and may pass, and release, those ops before the replay runs.
-pub(crate) fn keep_captured(outputs: &[Tensor], inputs: &[Tensor], first: u64) {
+/// `inputs` are the computation's inputs and `first` the [`next_serial`]
+/// before it ran. A replay sends the gradient of a tensor that the computation
+/// captured, instead of taking it as an input, through the ops that made it.
+/// The outer walk does not know that and may pass those ops before the replay
+/// runs, so they are kept: no walk releases them from here on. If a walk has
+/// released one already, no replay can run, and nothing is kept.
+pub(crate) fn keep_captured(output: &Tensor, inputs: &[Tensor], first: u64) -> bool {
     let inputs: HashSet<Id> = inputs.iter().map(|t| Edge::of(t).slot_id()).collect();
     let mut captured = Vec::new();
     let mut visited = HashSet::new();
-    let mut stack: Vec<Edge> = outputs.iter().map(Edge::of).collect();
-    while let Some(edge) = stack.pop() {
+    // Each tensor, and whether the computation itself reads it.
+    let mut stack = vec![(Edge::of(output), true)];
+    while let Some((edge, inside)) = stack.pop() {
         let Some(creator) = &edge.creator else {
             continue;
         };
-        if !visited.insert(node_id(creator)) {
+        // A replay reads a fresh leaf in place of an input.
+        if inside && inputs.contains(&edge.slot_id()) {
             continue;
         }
-        if creator.recorded().is_none_or(|op| op.serial >= first) {
-            stack.extend(input_edges(creator));
-        } else if !inputs.contains(&edge.slot_id()) {
-            captured.push(edge);
+        if edge.is_cut() {
+            return false;
         }
-    }
-    visited.clear();
-    while let Some(edge) = captured.pop() {
-        let Some(creator) = &edge.creator else {
+        let op = creator.recorded();
+        // What is behind a kept op was looked at when the op was kept.
+        if op.is_some_and(|op| op.keep.get()) || !visited.insert(node_id(creator)) {
             continue;
-        };
-        let kept = creator.recorded().is_some_and(|op| op.keep.replace(true));
-        if !kept && visited.insert(node_id(creator)) {
-            captured.extend(input_edges(creator));
         }
+        let inside = inside && op.is_none_or(|op| op.serial >= first);
+        if !inside {
+            captured.push(creator.clone());
+        }
+        stack.extend(input_edges(creator).into_iter().map(|edge| (edge, inside)));
     }
+    for op in captured.iter().filter_map(|node| node.recorded()) {
+        op.keep.set(true);
+    }
+    true
 }
