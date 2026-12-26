@@ -360,7 +360,7 @@ weights as f16 by default to save memory (`--f32-weights` keeps them f32).
 | Batched GPU dispatch in the `ferrotensor` API | **Stable** | Ops submit together at each read back; `char_transformer` trains faster on the GPU than the CPU, but chains of tiny ops are still faster on the CPU ([numbers](benchmarks/RESULTS.md#ferrotensor-tensor-api-cpu-and-gpu-devices)) |
 | Python bindings (`ferrotensor-py`) | **Experimental** | Tensors, autograd, `nn`, `optim`, safetensors; wheels for macOS arm64 and Linux x86_64 on PyPI |
 | GPU report and kernel self-check (`ferrotensor info`) | **Experimental** | Lists adapters and checks matmul, softmax and RMSNorm against the CPU; passes on an Apple M2 (Metal), an NVIDIA A10G and a Tesla T4 (Vulkan; the T4 at the commit in [benchmarks/RESULTS.md](benchmarks/RESULTS.md#nvidia-gpus-through-vulkan)), and software Vulkan in CI; also passes in CI through Metal on a virtualised Apple GPU and through DX12 on the software adapter WARP. AMD and Intel GPUs, and DX12 on real hardware, are untested ([help test it](docs/testing-on-your-gpu.md)) |
-| Op fusion in the `ferrotensor` API | **Experimental** | On by default: chains of same-size element-wise ops run as one dispatch, bit-identical to unfused; `FERROTENSOR_FUSION=0` turns it off ([design](docs/design/op-fusion.md)) |
+| Op fusion in the `ferrotensor` API | **Experimental** | On by default: chains of same-size element-wise ops run as one dispatch, bit-identical to unfused in the GPU tests; `FERROTENSOR_FUSION=0` turns it off ([design](docs/design/op-fusion.md)). Large and repeated chains get a compiled kernel of their own, compared with unfused results on software Vulkan only so far |
 | Multi-GPU / distributed training | Planned | `ferrotensor-cli` has a file-based gradient sync flag (`--world-size`) that is a prototype |
 
 ## Architecture
@@ -526,7 +526,7 @@ has not been benchmarked against them. Kernel-level numbers for Ferrotensor alon
 - The GPU test suite every night on real GPUs through Vulkan (NVIDIA T4, A10G, L4 and T4G on Arm64, and AMD Radeon Pro V520) and on pull requests that change kernels, with results kept per commit
 - DX12 on real GPUs (NVIDIA T4 and AMD Radeon Pro V520)
 - The cause of the `Buffer is not mapped` failure in the full DX12 run on WARP
-- Op fusion, now on by default, measured on each of these GPUs (so far the A10G and T4, through Vulkan)
+- Op fusion measured on each of these GPUs as it is now, on by default with a compiled kernel per chain shape (the A10G and T4 figures are from before both)
 - Release benchmarks on four GPU types (A10G, L4, L40S and V520), against PyTorch + PEFT on the NVIDIA GPUs, with a matched memory comparison
 - More model families: Llama, Mistral, Qwen2, Qwen3, GPT-2, LFM2 and Qwen4 load today; OPT, GPT-NeoX and BLOOM have the LayerNorm kernels they need and no loader
 - LoRA measured on models larger than 1.7B on a 48 GB GPU

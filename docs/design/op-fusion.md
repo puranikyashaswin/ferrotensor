@@ -1,9 +1,11 @@
 # Design: fusing chains of element-wise ops (issue #19)
 
 Status: implemented and on by default. `FERROTENSOR_FUSION=0` (or `false`,
-`off`, `no`, in any case), read when a GPU device is made, turns it off. This
-is the `ferrotensor` tensor API; the `ferrotensor-graph` training path has its
-own fused block kernels and does not go through it.
+`off`, `no`, in any case), read when a GPU device is made, turns it off. A value
+that is neither one of these nor `1`, `true`, `on`, `yes` or empty is reported
+once on stderr and ignored. This is the `ferrotensor` tensor API; the
+`ferrotensor-graph` training path has its own fused block kernels and does not
+go through it.
 
 ## Problem
 
@@ -139,7 +141,7 @@ negation is itself an XOR of the sign bit: in `a * b`, negate, add `c` the two
 XORs around the negation cancel, and LLVM 18 compiles the chain to one fused
 multiply-subtract. A test reads the SPIR-V, MSL and HLSL of a chain kernel for
 the guard after every step, and others assert the bits of chain kernels against
-unfused ones.
+unfused ones. Those have run on software Vulkan (llvmpipe) only so far.
 
 ## Plan as steps
 
@@ -174,9 +176,11 @@ cargo run --release -p ferrotensor-benchmarks --bin fusion-chain
   kernels, and chains that repeat a value are checked to get none.
 - `ferrotensor/src/tensor/tests.rs`: interrupted groups, held intermediates
   that fill the binding budget, dead intermediates and pool reuse.
-- `ferrotensor/src/device.rs`: the switch, when a chain is compiled, one
-  compile for 1,000 runs of it, and a GPU with too few storage buffers.
+- `ferrotensor/src/device.rs`: the switch and its warning, when a chain is
+  compiled, one compile for 1,000 runs of it, a chain kernel that does not
+  compile, and a GPU with too few storage buffers.
 - `ferrotensor/src/backend/compute.rs`: every kernel entry point, and a chain
-  kernel of every op, translates to SPIR-V, MSL and HLSL.
+  kernel of every op, translates to SPIR-V, MSL and HLSL, and the guard of a
+  chain kernel is checked in all three.
 - The existing GPU tests run with the default, fusion on. Run them with
   `FERROTENSOR_FUSION=0` as well to cover the `unary` and `binary` kernels.
