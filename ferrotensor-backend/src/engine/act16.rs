@@ -270,6 +270,7 @@ impl ComputeEngine {
 }
 
 #[cfg(test)]
+#[allow(clippy::panic)]
 mod tests {
     use super::{choose, Store};
     use crate::DType::{self, FP16, FP32, Q4};
@@ -309,5 +310,58 @@ mod tests {
     fn a_device_without_shader_f16_refuses_f16_activations() {
         let refused = pick(&[FP16, FP16], &[], false);
         assert!(refused.is_err_and(|why| why.contains("SHADER_F16")));
+    }
+
+    /// The 16-bit module parses and validates, with its parameters in either
+    /// form, and no sum, product or function in it takes a 16-bit float: every
+    /// value is widened before any arithmetic. No GPU is needed.
+    #[test]
+    fn the_16_bit_module_validates_and_does_all_arithmetic_in_32_bits() {
+        use naga::{Expression, Handle, ScalarKind};
+        for immediates in [false, true] {
+            let src = super::source(immediates);
+            let module = match naga::front::wgsl::parse_str(&src) {
+                Ok(module) => module,
+                Err(e) => panic!("WGSL parse error:\n{}", e.emit_to_string(&src)),
+            };
+            let info = naga::valid::Validator::new(
+                naga::valid::ValidationFlags::all(),
+                naga::valid::Capabilities::all(),
+            )
+            .validate(&module)
+            .unwrap_or_else(|e| panic!("WGSL validation error:\n{e:?}"));
+            let functions = module.functions.iter().map(|(h, f)| (f, &info[h]));
+            let entries = module.entry_points.iter().enumerate();
+            let entries = entries.map(|(i, entry)| (&entry.function, info.get_entry_point(i)));
+            let mut halves = 0;
+            for (function, info) in functions.chain(entries) {
+                let narrow = |h: Handle<Expression>| {
+                    let scalar = info[h].ty.inner_with(&module.types).scalar();
+                    scalar.is_some_and(|s| s.kind == ScalarKind::Float && s.width == 2)
+                };
+                for (handle, expression) in function.expressions.iter() {
+                    halves += usize::from(narrow(handle));
+                    let operands = match *expression {
+                        Expression::Unary { expr, .. } => vec![Some(expr)],
+                        Expression::Binary { left, right, .. } => vec![Some(left), Some(right)],
+                        Expression::Math {
+                            arg,
+                            arg1,
+                            arg2,
+                            arg3,
+                            ..
+                        } => vec![Some(arg), arg1, arg2, arg3],
+                        _ => Vec::new(),
+                    };
+                    assert!(
+                        !operands.into_iter().flatten().any(narrow),
+                        "16-bit arithmetic in {:?}: {expression:?}",
+                        function.name
+                    );
+                }
+            }
+            // The walk did see the loads it lets through.
+            assert!(halves > 0);
+        }
     }
 }
