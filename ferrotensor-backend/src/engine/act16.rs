@@ -4,8 +4,9 @@
 //! activation bindings as f32 (act_f32.wgsl). The module built here reads and
 //! writes them as halves (act_f16.wgsl): a load is exact, sums and products
 //! stay in f32, and every store rounds, with infinity for a value that is out
-//! of range. It is built on the first 16-bit dispatch, and only on a device
-//! with `SHADER_F16`. The `dtype` of the operands picks the module.
+//! of range. It also holds the entry points that exist only in 16 bits
+//! (act16_extra.wgsl). It is built on the first 16-bit dispatch, and only on a
+//! device with `SHADER_F16`. The `dtype` of the operands picks the module.
 
 use super::{immediate_params, uniform, Arg, ComputeEngine, Kernel, LazyKernel};
 use crate::{DType, UnifiedTensor, WgpuContext};
@@ -54,6 +55,10 @@ pub(super) struct Act16 {
     enabled: bool,
     /// The 16-bit module, built on its first dispatch.
     module: OnceLock<wgpu::ShaderModule>,
+    /// `embedding_gather` from a table of f16 activations.
+    pub(super) gather_rows: LazyKernel,
+    /// `embedding_scatter` into the gradient of f16 activations.
+    pub(super) scatter_rows: LazyKernel,
 }
 
 impl Act16 {
@@ -61,17 +66,21 @@ impl Act16 {
         Self {
             enabled: ctx.device.features().contains(wgpu::Features::SHADER_F16),
             module: OnceLock::new(),
+            gather_rows: LazyKernel::new("embedding_gather_act"),
+            scatter_rows: LazyKernel::new("embedding_scatter_act"),
         }
     }
 }
 
-/// The WGSL of the 16-bit module: kernels.wgsl over the 16-bit storage. The
-/// matmul, attention and fused shaders are not in it.
+/// The WGSL of the 16-bit module: kernels.wgsl over the 16-bit storage, and
+/// the entry points that only it has. The matmul, attention and fused shaders
+/// are not in it.
 fn source(immediates: bool) -> String {
     let src = format!(
-        "{}\n{}",
+        "{}\n{}\n{}",
         include_str!("../shaders/act_f16.wgsl"),
-        include_str!("../shaders/kernels.wgsl")
+        include_str!("../shaders/kernels.wgsl"),
+        include_str!("../shaders/act16_extra.wgsl")
     );
     let src = if immediates {
         immediate_params(&src)

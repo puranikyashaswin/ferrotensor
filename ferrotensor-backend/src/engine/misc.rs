@@ -115,7 +115,9 @@ impl ComputeEngine {
 
     /// Writes into `out` (`[n, hidden]`) the rows of `table` (`[vocab,
     /// hidden]`) named by `ids`, `n` ids stored as `u32`s; an id outside the
-    /// table gives a row of zeros.
+    /// table gives a row of zeros. An f32 `table`, a parameter, fills an f32
+    /// or an f16 `out`; an f16 `table`, rows of activations, fills an f16
+    /// `out`.
     pub fn embedding_gather(
         &self,
         ctx: &WgpuContext,
@@ -128,19 +130,28 @@ impl ComputeEngine {
         if n == 0 || hidden == 0 {
             return;
         }
+        // A table of halves holds activations and has its own kernel; an f32
+        // one is read by the kernel of whichever module `out` picks.
+        let (kernel, store) = if table.dtype == DType::FP16 {
+            (&self.act16.gather_rows, self.store(&[table, out], &[]))
+        } else {
+            (&self.emb_gather, self.store(&[out], &[table]))
+        };
         let params = uniform(
             ctx,
-            bytemuck::cast_slice(&[hidden as u32, vocab as u32, 0, 0]),
+            bytemuck::cast_slice(&[hidden as u32, vocab as u32, n as u32, 0]),
         );
-        self.run(
+        self.run_act(
             ctx,
-            &self.emb_gather,
+            store,
+            kernel,
             &[
                 (0, table.buffer()),
                 (1, ids.buffer()),
                 (2, out.buffer()),
                 (3, &params),
             ],
+            None,
             groups64(n),
         );
     }
@@ -280,7 +291,9 @@ impl ComputeEngine {
     /// position order, of the rows of `grad` (`[n, hidden]`) whose id it is,
     /// and zero for a row no position looked up. `index` is the `u32` layout
     /// [`embedding_scatter_index`](Self::embedding_scatter_index) builds from
-    /// the ids, with `slots` unique ids.
+    /// the ids, with `slots` unique ids. An f16 `grad` adds into an f32
+    /// `table_grad`, a parameter gradient, or into an f16 one, the gradient of
+    /// activations.
     pub fn embedding_scatter(
         &self,
         ctx: &WgpuContext,
@@ -293,20 +306,31 @@ impl ComputeEngine {
         if vocab == 0 || hidden == 0 {
             return;
         }
+        let (kernel, store) = if table_grad.dtype == DType::FP16 {
+            (
+                &self.act16.scatter_rows,
+                self.store(&[grad, table_grad], &[]),
+            )
+        } else {
+            (&self.emb_scatter, self.store(&[grad], &[table_grad]))
+        };
+        let values = vocab * hidden;
         let params = uniform(
             ctx,
-            bytemuck::cast_slice(&[hidden as u32, vocab as u32, slots as u32, 0]),
+            bytemuck::cast_slice(&[hidden as u32, vocab as u32, slots as u32, values as u32]),
         );
-        self.run(
+        self.run_act(
             ctx,
-            &self.emb_scatter,
+            store,
+            kernel,
             &[
                 (0, grad.buffer()),
                 (1, index.buffer()),
                 (2, table_grad.buffer()),
                 (3, &params),
             ],
-            groups64(vocab * hidden),
+            None,
+            groups64(values),
         );
     }
 

@@ -994,6 +994,63 @@ impl Cases<'_> {
         self.check("pack_columns", &out, &want, Bound::Same);
     }
 
+    /// The embedding lookup and its gradient, with an f32 table (a parameter)
+    /// and with an f16 one (rows of activations).
+    fn embeddings(&mut self) {
+        const VOCAB: usize = 11;
+        const HIDDEN: usize = 67;
+        // 11 and 42 are outside the table; 9 rows of 67 are an odd count.
+        let ids: [u32; 9] = [3, 0, 10, 3, 11, 7, 3, 42, 0];
+        let n = ids.len();
+        let tids = UnifiedTensor::from_u32(self.ctx, &ids, &[n]);
+        let table = values(VOCAB * HIDDEN, 40);
+        // The row of `table` each id names, or zeros.
+        let gathered = |table: &[f64]| -> Vec<f64> {
+            ids.iter()
+                .flat_map(|&id| {
+                    let row = table.chunks(HIDDEN).nth(id as usize);
+                    row.map_or_else(|| vec![0.0; HIDDEN], <[f64]>::to_vec)
+                })
+                .collect()
+        };
+
+        let parameter = UnifiedTensor::new(self.ctx, &table, &[VOCAB, HIDDEN]);
+        let out = self.out(&[n, HIDDEN]);
+        self.engine
+            .embedding_gather(self.ctx, &parameter, &tids, &out);
+        let exact: Vec<f64> = table.iter().map(|&v| f64::from(v)).collect();
+        self.check("embedding_gather", &out, &gathered(&exact), Bound::Same);
+
+        let rows = self.act(&table, &[VOCAB, HIDDEN]);
+        let out = self.out(&[n, HIDDEN]);
+        self.engine.embedding_gather(self.ctx, &rows, &tids, &out);
+        let want = gathered(&loaded(&table));
+        self.check("embedding_gather_act", &out, &want, Bound::Same);
+
+        let grad = values(n * HIDDEN, 41);
+        let tgrad = self.act(&grad, &[n, HIDDEN]);
+        let (index, slots) = ComputeEngine::embedding_scatter_index(&ids, VOCAB);
+        let tindex = UnifiedTensor::from_u32(self.ctx, &index, &[index.len()]);
+        // The sums the kernels make: in f32, in position order.
+        let mut sums = vec![0.0f32; VOCAB * HIDDEN];
+        for (row, &id) in grad.chunks(HIDDEN).zip(&ids) {
+            if let Some(sum) = sums.chunks_mut(HIDDEN).nth(id as usize) {
+                for (s, &g) in sum.iter_mut().zip(row) {
+                    *s += f16::from_f32(g).to_f32();
+                }
+            }
+        }
+        let want: Vec<f64> = sums.iter().map(|&s| f64::from(s)).collect();
+        let table_grad = UnifiedTensor::empty(self.ctx, &[VOCAB, HIDDEN]);
+        self.engine
+            .embedding_scatter(self.ctx, &tgrad, &tindex, slots, &table_grad);
+        self.check_f32("embedding_scatter", &table_grad, &want, &|_| 0.0);
+        let table_grad = self.out(&[VOCAB, HIDDEN]);
+        self.engine
+            .embedding_scatter(self.ctx, &tgrad, &tindex, slots, &table_grad);
+        self.check("embedding_scatter_act", &table_grad, &want, Bound::Same);
+    }
+
     fn exp_gates(&mut self) {
         const HEADS: usize = 5;
         const SHAPE: [usize; 2] = [207, HEADS];
@@ -1069,6 +1126,7 @@ fn f16_kernels_match_the_host_reference() {
         cases.selections();
         cases.scaling();
         cases.packing();
+        cases.embeddings();
         cases.exp_gates();
         assert!(engine.act16_module_built());
         assert!(

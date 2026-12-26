@@ -1307,20 +1307,20 @@ fn gradient_scale(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_wo
 // an id outside the table, as the host lookup does.
 @group(0) @binding(0) var<storage, read> emb_table: array<f32>;
 @group(0) @binding(1) var<storage, read> emb_ids: array<u32>;
-@group(0) @binding(2) var<storage, read_write> emb_out: array<f32>;
-@group(0) @binding(3) var<uniform> emb_params: vec4<u32>; // hidden, vocab, 0, 0
+@group(0) @binding(2) var<storage, read_write> emb_out: array<ACT>;
+@group(0) @binding(3) var<uniform> emb_params: vec4<u32>; // hidden, vocab, values of emb_out, 0
 
 @compute @workgroup_size(64)
 fn embedding_gather(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>) {
     let i = gid.x + gid.y * nwg.x * 64u;
-    if (i >= arrayLength(&emb_out)) { return; }
+    if (i >= act_len_or(arrayLength(&emb_out), emb_params.z)) { return; }
     let hidden = emb_params.x;
     let id = emb_ids[i / hidden];
     if (id >= emb_params.y) {
-        emb_out[i] = 0.0;
+        emb_out[i] = act_store(0.0);
         return;
     }
-    emb_out[i] = emb_table[id * hidden + i % hidden];
+    emb_out[i] = act_store(emb_table[id * hidden + i % hidden]);
 }
 
 // Gradient of embedding_gather without atomics: one thread per table
@@ -1330,15 +1330,15 @@ fn embedding_gather(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_
 // unique id or EMBG_NONE (vocab entries), the start of each slot's positions
 // (slots + 1 entries), and the positions grouped by slot.
 const EMBG_NONE: u32 = 0xFFFFFFFFu;
-@group(0) @binding(0) var<storage, read> embg_grad: array<f32>;
+@group(0) @binding(0) var<storage, read> embg_grad: array<ACT>;
 @group(0) @binding(1) var<storage, read> embg_index: array<u32>;
 @group(0) @binding(2) var<storage, read_write> embg_out: array<f32>;
-@group(0) @binding(3) var<uniform> embg_params: vec4<u32>; // hidden, vocab, slots, 0
+@group(0) @binding(3) var<uniform> embg_params: vec4<u32>; // hidden, vocab, slots, values of embg_out
 
 @compute @workgroup_size(64)
 fn embedding_scatter(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>) {
     let i = gid.x + gid.y * nwg.x * 64u;
-    if (i >= arrayLength(&embg_out)) { return; }
+    if (i >= act_len_or(arrayLength(&embg_out), embg_params.w)) { return; }
     let hidden = embg_params.x;
     let vocab = embg_params.y;
     let slot = embg_index[i / hidden];
@@ -1348,7 +1348,7 @@ fn embedding_scatter(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num
         let positions = vocab + embg_params.z + 1u;
         let end = embg_index[vocab + slot + 1u];
         for (var k = embg_index[vocab + slot]; k < end; k = k + 1u) {
-            sum = sum + embg_grad[embg_index[positions + k] * hidden + col];
+            sum = sum + act_load(embg_grad[embg_index[positions + k] * hidden + col]);
         }
     }
     embg_out[i] = sum;
