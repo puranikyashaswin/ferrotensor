@@ -739,6 +739,8 @@ impl Attention {
             head_dim: self.head_dim,
             window: self.window,
             device: 0,
+            draft: false,
+            page_aux_f32: 0,
         }
     }
 
@@ -753,7 +755,7 @@ impl Attention {
         &self,
         engine: &ComputeEngine,
         x: &Tensor,
-        paged::LayerStep { rows, cache }: paged::LayerStep<'_>,
+        paged::LayerStep { rows, cache, .. }: paged::LayerStep<'_>,
     ) -> Tensor {
         let ctx = &x.ctx;
         let restored = self

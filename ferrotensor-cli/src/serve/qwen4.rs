@@ -10,17 +10,29 @@
 mod prompt_cache;
 mod template;
 
+use super::format::SpecialTag;
 use super::load::Released;
+use super::many::{Asked, Desk, Floor, Shares};
 use super::{
-    model_name, send_api_error, start_listener, ApiError, ApiResult, ChatRequest, Counter,
-    Defaults, IdGenerator, Job, JobSocket, ReplyIds, ReplyTransport, ServeArgs, Template,
-    CLIENT_CHECK_TOKENS, QUEUE_DEPTH,
+    max_states_for, model_name, pooled_buffer_cap, send_api_error, start_listener, ApiError,
+    ApiResult, ChatRequest, Counter, Defaults, IdGenerator, Job, JobSocket, ReplyIds,
+    ReplyTransport, ServeArgs, Template, CLIENT_CHECK_TOKENS, DRIVER_RESERVE_BYTES,
+    MIN_POOLED_BUFFERS, PROMPT_CHUNK, QUEUE_DEPTH,
 };
-use crate::qwen4_run::{self, build_run, ChatIds, Qwen4Input, Run, Watcher, CLOSING_TOKENS};
+use crate::qwen4_run::{
+    self, build_run, ChatIds, Qwen4Input, Run, SlotsArg, Watcher, CLOSING_TOKENS,
+};
 use crate::reply_text::stable_tail;
-use crate::{unmet, Result};
-use ferrotensor_backend::{ComputeEngine, WgpuContext};
-use ferrotensor_graph::qwen4::{Qwen4Model, Trace};
+use crate::{unmet, KvCacheDtype, Result};
+use ferrotensor_backend::{ComputeEngine, DType, WgpuContext};
+use ferrotensor_graph::paged::{CacheLimits, Conversations, Drafter, PagedModel};
+use ferrotensor_graph::qwen4::{
+    DirSource, PackSource, Qwen4Model, Qwen4PagedModel, Qwen4PagedOptions, Qwen4Source,
+    SidecarSource, Trace,
+};
+use ferrotensor_loader::q4pack::{Encoding, Q4Pack};
+use ferrotensor_loader::q8side::Q8Sidecar;
+use ferrotensor_loader::qwen4_config::Qwen4Config;
 use ferrotensor_loader::{Sampler, Tokenizer};
 use prompt_cache::{mib, system_block_end, PromptCache};
 use serde::Deserialize;
@@ -165,6 +177,10 @@ struct CallTags {
 
 /// Runs the server for a Qwen4 model until the process ends.
 ///
+/// Routes into the multi-conversation paged server whenever all routed experts fit
+/// in GPU VRAM and no streaming-only flag is active; otherwise falls back to the
+/// single-conversation streaming path.
+///
 /// # Errors
 /// [`crate::Unmet`] for a flag the model does not support; the usual loading errors
 /// otherwise.
@@ -172,8 +188,46 @@ pub(super) async fn run(args: ServeArgs, input: Qwen4Input, listener: TcpListene
     if args.lora.is_some() {
         return Err(unmet("--lora is not supported for qwen4_moe models"));
     }
+    if args.draft.is_some() {
+        return Err(unmet(
+            "--draft is not used for qwen4_moe models: the built-in MTP head runs automatically unless --no-draft is passed",
+        ));
+    }
     let config = qwen4_run::load_config(&input)?;
     let tokenizer = qwen4_run::load_tokenizer(&input)?;
+    let sidecar = qwen4_run::sidecar_path(&input, &args.qwen4);
+    let gpu = qwen4_run::selected_gpu_memory(&args.qwen4);
+    let want_draft = !args.no_draft && config.mtp_layers == 1;
+    let paged_flags = args.prompt_cache.is_none()
+        && args.qwen4.skip_experts == 0.0
+        && args.qwen4.experts_per_token.is_none()
+        && args.qwen4.read_ahead() == crate::ReadAheadArg::Off
+        && !matches!(args.qwen4.expert_slots, SlotsArg::Fixed(n) if n > 0 && n < config.experts);
+    let fit_bytes = estimate_resident_bytes(
+        &input,
+        &config,
+        args.qwen4.hyper_q4,
+        args.model.f32_weights,
+        sidecar.as_deref(),
+        want_draft,
+    )?;
+    if paged_flags && all_experts_fit_vram(fit_bytes, gpu.bytes) {
+        return run_paged(args, input, config, tokenizer, sidecar, gpu, listener).await;
+    }
+    if paged_flags && !all_experts_fit_vram(fit_bytes, gpu.bytes) {
+        let vram_desc = if gpu.assumed {
+            format!(
+                "{} MiB assumed VRAM (pass --vram-mib to override)",
+                gpu.bytes >> 20
+            )
+        } else {
+            format!("{} MiB reported VRAM", gpu.bytes >> 20)
+        };
+        eprintln!(
+            "qwen4 paged serve: resident weights need ~{:.1} MiB plus reserve, above {vram_desc}; falling back to single-conversation streaming",
+            fit_bytes as f64 / (1u64 << 20) as f64,
+        );
+    }
     let chat = qwen4_run::chat_ids(&tokenizer)?;
     let tags = CallTags {
         open: qwen4_run::single_token(&tokenizer, CALL_OPEN)?,
@@ -249,6 +303,351 @@ pub(super) async fn run(args: ServeArgs, input: Qwen4Input, listener: TcpListene
         .join()
         .map_err(|_| "the listener thread panicked")?;
     Ok(())
+}
+
+/// Estimates total resident GPU weight bytes for `Qwen4PagedModel` before loading.
+fn estimate_resident_bytes(
+    input: &Qwen4Input,
+    config: &Qwen4Config,
+    hyper_q4: bool,
+    f32_weights: bool,
+    sidecar: Option<&Path>,
+    want_draft: bool,
+) -> Result<u64> {
+    match input {
+        Qwen4Input::Pack(path) => {
+            let pack = Q4Pack::open(path).map_err(|e| unmet(e.to_string()))?;
+            let entry = match pack.geometry().encoding {
+                Encoding::Q4 { .. } => pack.geometry().entry_bytes as u64,
+                _ => (3 * config.moe_inter * config.hidden * 2) as u64,
+            };
+            let saved = if hyper_q4 {
+                qwen4_run::hyper_q4_saving(&pack)
+            } else {
+                0
+            };
+            let added = match sidecar {
+                Some(file) => qwen4_run::sidecar_extra_bytes(
+                    &Q8Sidecar::open(file).map_err(|e| unmet(e.to_string()))?,
+                ),
+                None => 0,
+            };
+            let routed = (config.layers as u64)
+                .saturating_mul(config.experts as u64)
+                .saturating_mul(entry);
+            // `pack.resident_bytes()` already includes non-streamed MTP draft tensors
+            // (including `mtp.layers.0.mlp.experts.*`), while `model.embed_tokens.weight`
+            // is streamed and only uploaded to GPU when MTP drafting is active.
+            let embed = if want_draft && config.mtp_layers == 1 {
+                pack.tensor("model.embed_tokens.weight")
+                    .map_or(0, |t| t.bytes)
+            } else {
+                0
+            };
+            Ok((pack.resident_bytes().saturating_add(added))
+                .saturating_sub(saved)
+                .saturating_add(routed)
+                .saturating_add(embed))
+        }
+        Qwen4Input::Dir(_) => Ok(estimate_dir_resident_bytes(config, f32_weights, want_draft)),
+    }
+}
+
+/// Estimates resident GPU weight bytes for a safetensors directory checkpoint.
+fn estimate_dir_resident_bytes(config: &Qwen4Config, f32_weights: bool, want_draft: bool) -> u64 {
+    const MAX_FLOAT_GPU_EMBED: u64 = 16 << 20;
+    let h = config.hidden as u64;
+    let dense_elem_bytes = if f32_weights { 4u64 } else { 2u64 };
+    let draft_layers = u64::from(want_draft && config.mtp_layers == 1);
+    let total_layers = (config.layers as u64).saturating_add(draft_layers);
+    // Routed and shared experts are always decoded into f16 slots for directory checkpoints.
+    let experts = total_layers
+        .saturating_mul(config.experts as u64)
+        .saturating_mul(
+            (config.moe_inter as u64)
+                .saturating_mul(h)
+                .saturating_mul(6),
+        );
+    let shared = total_layers.saturating_mul(
+        (config.shared_inter as u64)
+            .saturating_mul(h)
+            .saturating_mul(6),
+    );
+    let head = (config.vocab as u64)
+        .saturating_mul(h)
+        .saturating_mul(dense_elem_bytes);
+    let dense_approx = (config.layers as u64)
+        .saturating_mul(h)
+        .saturating_mul(h)
+        .saturating_mul(4)
+        .saturating_mul(dense_elem_bytes);
+    let draft_dense = if draft_layers > 0 {
+        h.saturating_mul(h)
+            .saturating_mul(6)
+            .saturating_mul(dense_elem_bytes)
+    } else {
+        0
+    };
+    let draft_embed = if draft_layers > 0 {
+        let elems = (config.vocab as u64).saturating_mul(h);
+        if elems <= MAX_FLOAT_GPU_EMBED {
+            elems.saturating_mul(dense_elem_bytes)
+        } else {
+            // Draft-only Q4 table: 0.5 bytes/code plus f16 (scale, min) per 64-weight group.
+            let q4_codes = elems / 2;
+            let q4_scales = elems.div_ceil(64).saturating_mul(4);
+            q4_codes.saturating_add(q4_scales)
+        }
+    } else {
+        0
+    };
+    experts
+        .saturating_add(shared)
+        .saturating_add(head)
+        .saturating_add(dense_approx)
+        .saturating_add(draft_dense)
+        .saturating_add(draft_embed)
+}
+
+/// Minimum bytes needed for one page of every layer plus double-buffered states.
+fn min_paged_cache_bytes(model: &dyn PagedModel, dtype: DType) -> Result<u64> {
+    let shapes = model.layer_shapes().map_err(unmet)?;
+    let states = model.state_shapes();
+    let kv_min = shapes.iter().fold(0u64, |acc, s| {
+        let kv = (ferrotensor_backend::PAGE as u64)
+            .saturating_mul(s.kv_heads as u64)
+            .saturating_mul(s.head_dim as u64)
+            .saturating_mul(dtype.size_bytes() as u64)
+            .saturating_mul(2);
+        let aux = (s.page_aux_f32 as u64).saturating_mul(4);
+        acc.saturating_add(kv).saturating_add(aux)
+    });
+    let state_min = if states.is_empty() {
+        0
+    } else {
+        states.iter().fold(0u64, |acc, s| {
+            let one = (s.values[0] as u64)
+                .saturating_add(s.values[1] as u64)
+                .saturating_mul(4);
+            acc.saturating_add(one.saturating_mul(2))
+        })
+    };
+    Ok(kv_min.saturating_add(state_min))
+}
+
+/// Clamps the requested paged cache budget against physical GPU capacity minus loaded
+/// weights, driver reserve, and minimum pooled scratch, ensuring room for the minimum
+/// runnable cache.
+fn clamp_cache_budget(
+    requested_bytes: u64,
+    gpu_bytes: u64,
+    weight_bytes: u64,
+    min_cache_bytes: u64,
+) -> Result<u64> {
+    let available = gpu_bytes
+        .saturating_sub(weight_bytes)
+        .saturating_sub(DRIVER_RESERVE_BYTES)
+        .saturating_sub(MIN_POOLED_BUFFERS);
+    if available == 0 || available < min_cache_bytes {
+        return Err(unmet(format!(
+            "insufficient VRAM for paged cache: weights {:.1} MiB + reserve {:.1} MiB + min pool {:.1} MiB leave {:.1} MiB on {} MiB GPU, below minimum runnable cache {:.1} MiB",
+            weight_bytes as f64 / (1u64 << 20) as f64,
+            DRIVER_RESERVE_BYTES as f64 / (1u64 << 20) as f64,
+            MIN_POOLED_BUFFERS as f64 / (1u64 << 20) as f64,
+            available as f64 / (1u64 << 20) as f64,
+            gpu_bytes >> 20,
+            min_cache_bytes as f64 / (1u64 << 20) as f64,
+        )));
+    }
+    Ok(requested_bytes.min(available))
+}
+
+/// Resolves Qwen4 stop tokens (requiring `<|im_end|>`) and optional control markers
+/// (warning on stderr if a marker cannot be represented as a single token).
+fn resolve_qwen4_markers(
+    tokenizer: &Tokenizer,
+    eos: u32,
+) -> Result<(Vec<u32>, Option<u32>, Vec<SpecialTag>)> {
+    let mut stop = vec![eos];
+    let im_end = qwen4_run::single_token(tokenizer, "<|im_end|>").map_err(|e| {
+        unmet(format!(
+            "tokenizer must encode <|im_end|> as a single stop token: {e}"
+        ))
+    })?;
+    if !stop.contains(&im_end) {
+        stop.push(im_end);
+    }
+    let turn = match qwen4_run::single_token(tokenizer, "<|im_start|>") {
+        Ok(id) => Some(id),
+        Err(e) => {
+            eprintln!("warning: qwen4 paged serve: <|im_start|> marker unavailable: {e}");
+            None
+        }
+    };
+    let mut special_tags = Vec::new();
+    for (tok, text) in [
+        (CALL_OPEN, CALL_OPEN),
+        (CALL_CLOSE, CALL_CLOSE),
+        ("<think>", "<think>"),
+        ("</think>", "</think>"),
+    ] {
+        match qwen4_run::single_token(tokenizer, tok) {
+            Ok(id) => special_tags.push(SpecialTag { id, text }),
+            Err(e) => {
+                eprintln!("warning: qwen4 paged serve: special tag {tok} unavailable: {e}");
+            }
+        }
+    }
+    Ok((stop, turn, special_tags))
+}
+
+/// Whether all resident weights fit alongside driver context and minimum pooled scratch.
+fn all_experts_fit_vram(weight_bytes: u64, gpu_bytes: u64) -> bool {
+    weight_bytes
+        .saturating_add(DRIVER_RESERVE_BYTES)
+        .saturating_add(MIN_POOLED_BUFFERS)
+        <= gpu_bytes
+}
+
+/// Runs the multi-conversation paged server for a Qwen4 model whose experts fit in VRAM.
+async fn run_paged(
+    args: ServeArgs,
+    input: Qwen4Input,
+    config: Qwen4Config,
+    tokenizer: Tokenizer,
+    sidecar: Option<std::path::PathBuf>,
+    gpu: qwen4_run::GpuMemory,
+    listener: TcpListener,
+) -> Result<()> {
+    let positions = args.qwen4.context;
+    let ctx = Arc::new(
+        WgpuContext::try_new_with_timing(
+            ferrotensor_backend::wgpu::PowerPreference::HighPerformance,
+            false,
+            ferrotensor_backend::KernelTiming::Off,
+        )
+        .await?,
+    );
+    let engine = Arc::new(ComputeEngine::new(&ctx));
+    eprintln!("device: {}", ctx.adapter_info());
+    let source: Arc<dyn Qwen4Source> = match &input {
+        Qwen4Input::Dir(dir) => Arc::new(DirSource::open(dir)?),
+        Qwen4Input::Pack(path) => Arc::new(PackSource::open(path)?),
+    };
+    let source: Arc<dyn Qwen4Source> = match &sidecar {
+        Some(path) => {
+            let with = SidecarSource::open(source, path).map_err(|e| unmet(e.to_string()))?;
+            eprintln!(
+                "q8 sidecar: {} ({} matrices at 8 bits, {} MiB)",
+                path.display(),
+                with.tensors(),
+                with.bytes() >> 20
+            );
+            Arc::new(with)
+        }
+        None => source,
+    };
+    let options = Qwen4PagedOptions {
+        f16_weights: !args.model.f32_weights,
+        positions,
+        q4_hyper: args.qwen4.hyper_q4,
+        draft: !args.no_draft,
+        ..Qwen4PagedOptions::default()
+    };
+    let model = Qwen4PagedModel::load(ctx.clone(), &engine, config.clone(), source, options)
+        .map_err(|e| unmet(e.to_string()))?;
+    let weight_bytes = model.weight_bytes();
+    if !args.cache_gb.is_finite() || args.cache_gb < 0.0 {
+        return Err(unmet(format!(
+            "--cache-gb must be a finite non-negative number, got {}",
+            args.cache_gb
+        )));
+    }
+    let dtype = match args.kv_cache.dtype() {
+        KvCacheDtype::F32 => DType::FP32,
+        KvCacheDtype::F16 => DType::FP16,
+    };
+    let requested_bytes = (args.cache_gb * 1e9) as u64;
+    let min_cache_bytes = min_paged_cache_bytes(&model, dtype)?;
+    let cache_bytes =
+        clamp_cache_budget(requested_bytes, gpu.bytes, weight_bytes, min_cache_bytes)?;
+    if cache_bytes < requested_bytes {
+        eprintln!(
+            "qwen4 paged: clamping cache budget from {:.1} MiB to {:.1} MiB to stay within {} MiB VRAM",
+            requested_bytes as f64 / (1u64 << 20) as f64,
+            cache_bytes as f64 / (1u64 << 20) as f64,
+            gpu.bytes >> 20
+        );
+    }
+    let limits = CacheLimits {
+        bytes: cache_bytes,
+        context: positions,
+        chunk: PROMPT_CHUNK.max(args.prompt_step),
+        dtype,
+        max_states: Some(max_states_for(args.max_batch, !args.no_keep)),
+    };
+    let cache = Conversations::new(&model, &engine, limits).map_err(unmet)?;
+    let block = model.drafter().map_or(0, Drafter::block);
+    let context = cache.limits().context.saturating_sub(block);
+    let pool_cap = pooled_buffer_cap(
+        (!gpu.assumed).then_some(gpu.bytes),
+        weight_bytes,
+        limits.bytes,
+    );
+    ctx.pool.set_max_pooled_bytes(pool_cap);
+    eprintln!(
+        "qwen4 paged: weights {:.1} MiB, pool cap {:.1} MiB, cache up to {:.1} MiB ({} state places), context {context} tokens{}",
+        weight_bytes as f64 / (1u64 << 20) as f64,
+        pool_cap as f64 / (1u64 << 20) as f64,
+        limits.bytes as f64 / (1u64 << 20) as f64,
+        cache.state_places().unwrap_or(0),
+        if model.has_mtp() {
+            ", MTP drafting on"
+        } else {
+            ""
+        }
+    );
+    let (stop, turn, special_tags) = resolve_qwen4_markers(&tokenizer, config.eos)?;
+    let name = match &input {
+        Qwen4Input::Pack(path) => pack_name(path),
+        Qwen4Input::Dir(_) => model_name(&args.model.model),
+    };
+    let defaults = Defaults::from_args(
+        &args.sampling,
+        &Released::default(),
+        args.max_tokens_cap,
+        Template::Qwen4,
+    )?;
+    let addr = listener.local_addr()?;
+    let (queue, asks) = sync_channel::<Asked>(QUEUE_DEPTH);
+    let desk = Desk::new(
+        queue,
+        Arc::new(tokenizer),
+        (None, None, turn),
+        context,
+        IdGenerator::new(name.clone()),
+    )
+    .with_qwen4(special_tags);
+    let mut floor = Floor {
+        model: &model,
+        ctx: &ctx,
+        engine: &engine,
+        cache,
+        stop,
+        shares: Shares {
+            conversations: args.max_batch,
+            beside_replies: args.prompt_step,
+            timeout: Duration::from_secs(args.request_timeout),
+        },
+        keep: !args.no_keep,
+        vocab: config.vocab,
+        overflows: 0,
+        drafting: None,
+    };
+    floor.warm_up()?;
+    let _acceptor = start_listener(listener, name, defaults, Counter::Many(desk))?;
+    eprintln!("listening on http://{addr}");
+    floor.run(&asks)
 }
 
 /// The loaded model and the tokens it has run.
@@ -761,5 +1160,126 @@ mod tests {
         let error = ChatRequest::parse(body, &defaults()).unwrap_err();
         assert_eq!(error.status, 400);
         assert!(error.message.contains("Unexpected message role bot"));
+    }
+
+    #[test]
+    fn vram_fit_and_pool_cap_follow_t4_and_t5_budgets() {
+        let gib = 1u64 << 30;
+        let mib = 1u64 << 20;
+        assert!(all_experts_fit_vram(20 * gib, 32 * gib));
+        assert!(!all_experts_fit_vram(20 * gib, 16 * gib));
+        assert_eq!(max_states_for(4, true), 12);
+        assert_eq!(max_states_for(32, true), 80);
+        assert_eq!(max_states_for(1, true), 5);
+        assert_eq!(max_states_for(4, false), 8);
+        // 32 GiB card, 19,531 MiB weights, 11,000 MiB cache -> 32768 - 31299 = 1469 MiB.
+        assert_eq!(
+            pooled_buffer_cap(Some(32 * gib), 19_531 * mib, 11_000 * mib),
+            1_469 * mib
+        );
+        // Unreported VRAM with large weights falls back to 1 GiB.
+        assert_eq!(pooled_buffer_cap(None, 19 * gib, 11_000 * mib), gib);
+        // Tiny weights with tight total VRAM clamp to minimum 256 MiB.
+        assert_eq!(
+            pooled_buffer_cap(Some(1024 * mib), 500 * mib, 400 * mib),
+            256 * mib
+        );
+    }
+
+    #[test]
+    fn clamp_cache_budget_prevents_32gib_overcommit_and_rejects_shortfall() {
+        let gib = 1u64 << 30;
+        let mib = 1u64 << 20;
+        let requested_16gb = 16_000_000_000u64;
+        let weights = 19_531 * mib;
+        let gpu = 32 * gib;
+        let min_cache = 200 * mib;
+        let clamped = clamp_cache_budget(requested_16gb, gpu, weights, min_cache).unwrap();
+        assert_eq!(clamped, 12_213 * mib);
+        assert!(clamped < requested_16gb);
+        assert_eq!(
+            weights + clamped + DRIVER_RESERVE_BYTES + MIN_POOLED_BUFFERS,
+            gpu
+        );
+        let pool_cap = pooled_buffer_cap(Some(gpu), weights, clamped);
+        assert!(weights + clamped + DRIVER_RESERVE_BYTES + pool_cap <= gpu);
+        // Insufficient headroom below min_cache fails cleanly.
+        assert!(clamp_cache_budget(requested_16gb, gpu, 32 * gib - 1000 * mib, min_cache).is_err());
+        assert!(clamp_cache_budget(requested_16gb, gpu, 32 * gib, 0).is_err());
+    }
+
+    #[test]
+    fn dir_estimator_accounts_for_f32_weights_draft_and_embeddings() {
+        let json = r#"{
+            "model_type": "qwen4_moe",
+            "text_config": {
+                "model_type": "qwen4_moe_text",
+                "vocab_size": 131072,
+                "hidden_size": 2048,
+                "num_hidden_layers": 2,
+                "num_attention_heads": 16,
+                "num_key_value_heads": 2,
+                "head_dim": 128,
+                "hc_count": 4,
+                "hc_lowrank": 16,
+                "linear_conv_kernel_dim": 4,
+                "linear_key_head_dim": 16,
+                "linear_num_key_heads": 2,
+                "linear_num_value_heads": 2,
+                "linear_value_head_dim": 16,
+                "moe_intermediate_size": 256,
+                "shared_expert_intermediate_size": 256,
+                "num_experts": 4,
+                "num_experts_per_tok": 2,
+                "mtp_num_hidden_layers": 1,
+                "eos_token_id": 1,
+                "rms_norm_eps": 1e-6,
+                "layer_types": ["linear_attention", "full_attention"],
+                "partial_rotary_factor": 0.25,
+                "rope_parameters": {
+                    "rope_type": "default",
+                    "rope_theta": 10000000,
+                    "partial_rotary_factor": 0.25
+                },
+                "tie_word_embeddings": false,
+                "norm_topk_prob": true,
+                "output_gate_type": "sigmoid",
+                "max_position_embeddings": 4096
+            }
+        }"#;
+        let config = Qwen4Config::from_json(json).unwrap();
+        let f16_no_draft = estimate_dir_resident_bytes(&config, false, false);
+        let f32_no_draft = estimate_dir_resident_bytes(&config, true, false);
+        // Head alone grows by 512 MiB (131072 * 2048 * 2); dense layers add 2 * 4 * 2048^2 * 2 = 64 MiB.
+        assert_eq!(f32_no_draft - f16_no_draft, (512 + 64) << 20);
+        let f32_with_draft = estimate_dir_resident_bytes(&config, true, true);
+        assert!(f32_with_draft > f32_no_draft);
+        // Draft dense adds 6 * 2048^2 * 2 = 48 MiB difference on top of routed/shared/embed.
+        let f16_with_draft = estimate_dir_resident_bytes(&config, false, true);
+        assert_eq!(f32_with_draft - f16_with_draft, (512 + 64 + 48) << 20);
+    }
+
+    #[test]
+    fn resolve_qwen4_markers_requires_single_token_im_end() {
+        let tok_json = r#"{
+            "version": "1.0",
+            "model": {"type": "WordLevel", "vocab": {"a": 0, "<|eos|>": 1}, "unk_token": "a"},
+            "added_tokens": [],
+            "pre_tokenizer": {"type": "Whitespace"}
+        }"#;
+        let tok = Tokenizer::from_json_text(Path::new("test"), tok_json, None).unwrap();
+        assert!(resolve_qwen4_markers(&tok, 1).is_err());
+
+        let tok_ok_json = r#"{
+            "version": "1.0",
+            "model": {"type": "WordLevel", "vocab": {"a": 0, "<|eos|>": 1, "<|im_end|>": 2}, "unk_token": "a"},
+            "added_tokens": [{"id": 2, "content": "<|im_end|>", "single_word": false, "lstrip": false, "rstrip": false, "normalized": false, "special": true}],
+            "pre_tokenizer": {"type": "Whitespace"}
+        }"#;
+        let tok_ok = Tokenizer::from_json_text(Path::new("test"), tok_ok_json, None).unwrap();
+        let (stop, turn, tags) = resolve_qwen4_markers(&tok_ok, 1).unwrap();
+        assert_eq!(stop, vec![1, 2]);
+        assert_eq!(turn, None);
+        assert!(tags.is_empty());
     }
 }

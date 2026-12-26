@@ -1613,6 +1613,8 @@ impl<'a> Lfm2ModelBuilder<'a> {
                 head_dim,
                 window: u32::try_from(draft.sliding_window).ok(),
                 device: 0,
+                draft: false,
+                page_aux_f32: 0,
             },
             eps: c.norm_eps,
             fc: int4(

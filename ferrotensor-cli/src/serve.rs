@@ -4,7 +4,8 @@
 //! Connection threads parse requests, make their prompts and put them on a
 //! queue. The main thread owns the model and runs all conversations together,
 //! a step at a time (see [`many`]); the connection threads write the replies.
-//! A Qwen4 model answers one request after the other (see [`qwen4`]).
+//! A Qwen4 model uses the same concurrent paged path when all routed experts fit
+//! in GPU memory, and falls back to one request at a time otherwise (see [`qwen4`]).
 //! `/health` and `/v1/models` are answered by the connection threads, so they
 //! respond while the model generates.
 
@@ -73,6 +74,9 @@ pub struct ServeArgs {
     /// checks them together, which gives the same reply in less time.
     #[arg(long, value_name = "DIR")]
     draft: Option<PathBuf>,
+    /// Disable the built-in MTP draft head when serving a Qwen4 model.
+    #[arg(long)]
+    no_draft: bool,
     /// What the products of the layers compute with. `int8` rounds what goes into each
     /// product to 8 bits, in groups of 256 values with a scale each; an NVIDIA GPU
     /// multiplies those up to twice as fast. The model's choices stay close to those
@@ -293,6 +297,7 @@ pub async fn run(args: ServeArgs) -> Result<()> {
             KvCacheDtype::F32 => DType::FP32,
             KvCacheDtype::F16 => DType::FP16,
         },
+        max_states: Some(max_states_for(args.max_batch, !args.no_keep)),
     };
     let wanted = limits.context;
     let cache = Conversations::new(served.model.as_ref(), &served.engine, limits).map_err(unmet)?;
@@ -367,6 +372,38 @@ const PROMPT_CHUNK: usize = 1024;
 /// Idle buffers that stay for the steps to come, in bytes. The rows of a step differ from
 /// one to the next, so with less some buffers would be made anew all the time.
 const KEPT_BUFFERS: u64 = 3 << 30;
+
+/// Reserved driver context memory when sizing the buffer pool cap against GPU VRAM.
+const DRIVER_RESERVE_BYTES: u64 = 768 << 20;
+
+/// Minimum buffer pool cap so multi-row step scratch stays reusable.
+const MIN_POOLED_BUFFERS: u64 = 256 << 20;
+
+/// State places reserved for `max_batch` concurrent conversations plus kept snapshots.
+pub(super) fn max_states_for(max_batch: usize, keep: bool) -> usize {
+    let kept_states = if keep { max_batch.clamp(3, 16) } else { 0 };
+    2 * max_batch + kept_states
+}
+
+/// Sizes the idle pooled buffer cap proportionally to free GPU VRAM after weights,
+/// cache budget, and driver context reserve.
+pub(super) fn pooled_buffer_cap(
+    gpu_total_bytes: Option<u64>,
+    weight_bytes: u64,
+    cache_limit_bytes: u64,
+) -> u64 {
+    match gpu_total_bytes {
+        Some(total) => total
+            .saturating_sub(
+                weight_bytes
+                    .saturating_add(cache_limit_bytes)
+                    .saturating_add(DRIVER_RESERVE_BYTES),
+            )
+            .clamp(MIN_POOLED_BUFFERS, KEPT_BUFFERS),
+        None if weight_bytes >= (18 << 30) => 1 << 30,
+        None => KEPT_BUFFERS,
+    }
+}
 
 /// Starts the thread that accepts connections and sends the chat requests to `counter`.
 fn start_listener(

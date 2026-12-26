@@ -16,7 +16,7 @@ pub use shaders::PAGE;
 use super::{grid, groups64, immediate_params, uniform, Arg, ComputeEngine, Kernel, RopeFreqs};
 use crate::{DType, UnifiedTensor, WgpuContext};
 use blocks::BlockShape;
-use shaders::{rows_source, Variant};
+use shaders::{rows_source, selected_source, Variant};
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
@@ -77,6 +77,19 @@ struct Pass {
     slots: u32,
 }
 
+/// Host metadata for one sequence span inside [`PagedRows`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PagedRowSpan {
+    /// The position of the first row in its sequence.
+    pub position: usize,
+    /// Number of rows of this sequence in the step.
+    pub rows: usize,
+    /// Logical page index of `pages[0]`.
+    pub first_page: usize,
+    /// Physical page IDs from `first_page` to the last page of this span.
+    pub pages: Vec<u32>,
+}
+
 /// What every row of a step sees of a cache in pages, on the device.
 pub struct PagedRows {
     rows: usize,
@@ -91,6 +104,8 @@ pub struct PagedRows {
     passes: Vec<Pass>,
     /// The rows and pages as the host made them.
     host: (Vec<[u32; 4]>, Vec<[u32; 4]>),
+    /// Per-sequence spans as passed to [`Self::new`].
+    spans: Vec<PagedRowSpan>,
     /// The table with the pages sorted for the two kernels, by the rows that a workgroup
     /// of paged_blocks.wgsl takes.
     sorted: Mutex<HashMap<u32, Arc<Sorted>>>,
@@ -260,6 +275,15 @@ impl PagedRows {
                 ..*pass
             })
             .collect();
+        let host_spans = spans
+            .iter()
+            .map(|s| PagedRowSpan {
+                position: s.position,
+                rows: s.rows,
+                first_page: s.first_page,
+                pages: s.pages.to_vec(),
+            })
+            .collect();
         Ok(Self {
             rows,
             heads,
@@ -269,6 +293,7 @@ impl PagedRows {
             table: UnifiedTensor::from_u32(ctx, &words, &[entries, 4]),
             passes,
             host: (table.rows, table.items),
+            spans: host_spans,
             sorted: Mutex::default(),
         })
     }
@@ -311,6 +336,12 @@ impl PagedRows {
     #[must_use]
     pub fn is_empty(&self) -> bool {
         self.rows == 0
+    }
+
+    /// Host metadata for each sequence span in row order.
+    #[must_use]
+    pub fn spans(&self) -> &[PagedRowSpan] {
+        &self.spans
     }
 
     /// Whether the cache tensors `k` and `v` of `kv_heads` heads hold every page of
@@ -359,6 +390,12 @@ struct RowKernels {
     heads: Kernel,
 }
 
+/// The kernels of `paged_selected.wgsl` for one type of cache.
+struct SelectedKernels {
+    decode: Kernel,
+    reduce: Kernel,
+}
+
 type Built<T> = Option<Arc<T>>;
 
 /// The compiled kernels of an engine; `None` is one that the device refused.
@@ -369,6 +406,8 @@ pub(super) struct PagedKernels {
     blocks: Mutex<HashMap<BlockShape, Built<Kernel>>>,
     /// For a cache in f32 and in f16.
     rows: [OnceLock<Built<RowKernels>>; 2],
+    /// For selected-key attention over an f32 or f16 paged cache.
+    selected: [OnceLock<Built<SelectedKernels>>; 2],
 }
 
 impl ComputeEngine {
@@ -456,6 +495,35 @@ impl ComputeEngine {
         built
             .as_deref()
             .ok_or_else(|| "this device cannot write a cache in pages".to_string())
+    }
+
+    fn paged_selected_kernels(
+        &self,
+        ctx: &WgpuContext,
+        half: bool,
+    ) -> Result<&SelectedKernels, String> {
+        let built = self.paged.selected[usize::from(half)].get_or_init(|| {
+            let mut src = selected_source(half);
+            if self.immediates {
+                src = immediate_params(&src);
+            }
+            ctx.catch_errors(|| {
+                ctx.shader_checks()
+                    .module(&ctx.device, "paged_selected", src)
+            })
+            .and_then(|module| {
+                ctx.catch_errors(|| SelectedKernels {
+                    decode: Kernel::new(ctx, &module, "paged_selected_decode"),
+                    reduce: Kernel::new(ctx, &module, "paged_selected_reduce"),
+                })
+            })
+            .map_err(|e| log::warn!("this device cannot attend to selected pages: {e}"))
+            .ok()
+            .map(Arc::new)
+        });
+        built
+            .as_deref()
+            .ok_or_else(|| "this device cannot attend to selected pages".to_string())
     }
 
     /// The attention kernels for `heads` query heads on `kv_heads` KV heads and the
@@ -596,6 +664,153 @@ impl ComputeEngine {
             let groups = (to_u32(heads)?, pass.rows.1, 1);
             self.run(ctx, &kernels.reduce, &reduce, groups);
         }
+        Ok(())
+    }
+
+    /// Attends a single query row `q` (`[1, heads * head_dim]`, f32) over `count`
+    /// logical positions in `selected` (`u32` buffer) mapped through `pages`
+    /// (`num_pages` physical page IDs) in `(k, v)` (`[pool_pages, kv_heads, PAGE, head_dim]`),
+    /// writing `out` (`[1, heads * head_dim]`, f32).
+    ///
+    /// # Errors
+    /// When a tensor has the wrong dtype or size, when `(heads, kv_heads, head_dim)`
+    /// is unsupported, or when this device cannot build the kernels.
+    pub fn paged_attention_selected(
+        &self,
+        ctx: &WgpuContext,
+        (heads, kv_heads, head_dim): (usize, usize, usize),
+        (q, out): (&UnifiedTensor, &UnifiedTensor),
+        (k, v): (&UnifiedTensor, &UnifiedTensor),
+        (selected, count): (&UnifiedTensor, usize),
+        (pages, num_pages): (&UnifiedTensor, usize),
+    ) -> Result<(), String> {
+        const CHUNK: usize = 128;
+        const WORKGROUP_BYTES: u32 = 8192 + 4096 + 64 + 512;
+        if heads == 0
+            || kv_heads == 0
+            || !heads.is_multiple_of(kv_heads)
+            || head_dim == 0
+            || head_dim > 256
+            || !head_dim.is_multiple_of(4)
+        {
+            return Err(format!(
+                "selected paged attention does not support ({heads}, {kv_heads}, {head_dim})"
+            ));
+        }
+        if count == 0 || num_pages == 0 {
+            return Err("selected paged attention needs at least one key and one page".to_string());
+        }
+        if CHUNK as u32 > self.small_m_max_threads || WORKGROUP_BYTES > self.small_m_max_bytes {
+            return Err(
+                "this device lacks the workgroup resources for selected paged attention"
+                    .to_string(),
+            );
+        }
+        let half = match (k.dtype, v.dtype) {
+            (DType::FP32, DType::FP32) => false,
+            (DType::FP16, DType::FP16) => true,
+            other => return Err(format!("the cache is {other:?}, not f32 or f16")),
+        };
+        let pool_pages = validate_selected_kv_shapes(&k.shape, &v.shape, kv_heads, head_dim)?;
+        let width = heads
+            .checked_mul(head_dim)
+            .ok_or_else(|| "selected paged attention width overflows".to_string())?;
+        for (name, t) in [("the query", q), ("the output", out)] {
+            let has = t
+                .shape
+                .iter()
+                .try_fold(1usize, |acc, &d| acc.checked_mul(d))
+                .ok_or_else(|| format!("{name} size overflows"))?;
+            if t.dtype != DType::FP32 || has != width {
+                return Err(format!(
+                    "{name} must be {width} f32 values, got {has} {:?}",
+                    t.dtype
+                ));
+            }
+        }
+        let selected_len = selected
+            .shape
+            .iter()
+            .try_fold(1usize, |acc, &d| acc.checked_mul(d))
+            .ok_or_else(|| "selected size overflows".to_string())?;
+        if selected_len < count {
+            return Err(format!("selected holds fewer than {count} positions"));
+        }
+        let pages_len = pages
+            .shape
+            .iter()
+            .try_fold(1usize, |acc, &d| acc.checked_mul(d))
+            .ok_or_else(|| "pages size overflows".to_string())?;
+        if pages_len < num_pages {
+            return Err(format!("pages holds fewer than {num_pages} page ids"));
+        }
+        let group = heads / kv_heads;
+        let parts = (1..=group)
+            .find(|&p| group.is_multiple_of(p) && group / p <= 8)
+            .unwrap_or(group);
+        let g_n = group / parts;
+        let chunks = count.div_ceil(CHUNK);
+        let d4 = head_dim / 4;
+        let scale = (head_dim as f32).sqrt().recip();
+        let limits = ctx.device.limits();
+        let max_wg = limits.max_compute_workgroups_per_dimension;
+        let max_bind = limits
+            .max_storage_buffer_binding_size
+            .min(limits.max_buffer_size);
+        let y_groups = kv_heads
+            .checked_mul(parts)
+            .ok_or_else(|| "selected paged attention dispatch height overflows".to_string())?;
+        let y_groups_u32 = to_u32(y_groups)?;
+        let chunks_u32 = to_u32(chunks)?;
+        let heads_u32 = to_u32(heads)?;
+        let decode_groups = check_workgroups(chunks_u32, y_groups_u32, 1, max_wg)?;
+        if chunks > 1 {
+            check_selected_scratch_bytes(heads, chunks, head_dim, max_bind)?;
+            check_workgroups(heads_u32, 1, 1, max_wg)?;
+        }
+        let kernels = self.paged_selected_kernels(ctx, half)?;
+        let words = [
+            [heads_u32, to_u32(kv_heads)?, to_u32(d4)?, to_u32(g_n)?],
+            [to_u32(parts)?, to_u32(count)?, to_u32(CHUNK)?, chunks_u32],
+            [scale.to_bits(), to_u32(num_pages)?, to_u32(pool_pages)?, 0],
+        ];
+        let params = uniform(ctx, bytemuck::cast_slice(&words));
+        if chunks == 1 {
+            let entries: [(u32, &dyn Arg); 9] = [
+                (0, &params),
+                (1, k.buffer()),
+                (2, v.buffer()),
+                (3, q.buffer()),
+                (4, selected.buffer()),
+                (5, pages.buffer()),
+                (6, out.buffer()),
+                (7, self.stub_rw_a(ctx)),
+                (8, self.stub_rw_b(ctx)),
+            ];
+            self.run(ctx, &kernels.decode, &entries, decode_groups);
+            return Ok(());
+        }
+        let opart = UnifiedTensor::empty(ctx, &[heads, chunks, head_dim]);
+        let ml = UnifiedTensor::empty(ctx, &[heads, chunks, 2]);
+        let entries: [(u32, &dyn Arg); 9] = [
+            (0, &params),
+            (1, k.buffer()),
+            (2, v.buffer()),
+            (3, q.buffer()),
+            (4, selected.buffer()),
+            (5, pages.buffer()),
+            (6, out.buffer()),
+            (7, opart.buffer()),
+            (8, ml.buffer()),
+        ];
+        self.run(ctx, &kernels.decode, &entries, decode_groups);
+        let reduce: [(u32, &dyn Arg); 4] = [
+            (0, &params),
+            (6, out.buffer()),
+            (7, opart.buffer()),
+            (8, ml.buffer()),
+        ];
+        self.run(ctx, &kernels.reduce, &reduce, (heads_u32, 1, 1));
         Ok(())
     }
 
@@ -769,10 +984,68 @@ impl ComputeEngine {
     }
 }
 
+fn validate_selected_kv_shapes(
+    k_shape: &[usize],
+    v_shape: &[usize],
+    kv_heads: usize,
+    head_dim: usize,
+) -> Result<usize, String> {
+    if k_shape.len() != 4 || v_shape.len() != 4 {
+        return Err(format!(
+            "selected paged attention expects 4-D KV shapes [pages, {kv_heads}, {PAGE}, {head_dim}], got {k_shape:?} and {v_shape:?}"
+        ));
+    }
+    let pool_pages = k_shape[0];
+    let expected = [pool_pages, kv_heads, PAGE, head_dim];
+    if pool_pages == 0 || k_shape != expected || v_shape != expected {
+        return Err(format!(
+            "selected paged attention expects matching non-empty KV shapes {expected:?}, got {k_shape:?} and {v_shape:?}"
+        ));
+    }
+    Ok(pool_pages)
+}
+
+fn check_workgroups(x: u32, y: u32, z: u32, max_wg: u32) -> Result<(u32, u32, u32), String> {
+    if x > max_wg || y > max_wg || z > max_wg {
+        return Err(format!(
+            "selected paged attention dispatch ({x}, {y}, {z}) exceeds device limit {max_wg} workgroups per dimension"
+        ));
+    }
+    Ok((x, y, z))
+}
+
+fn check_selected_scratch_bytes(
+    heads: usize,
+    chunks: usize,
+    head_dim: usize,
+    max_bind: u64,
+) -> Result<(u64, u64), String> {
+    let f32_bytes = std::mem::size_of::<f32>() as u64;
+    let opart_bytes = heads
+        .checked_mul(chunks)
+        .and_then(|n| n.checked_mul(head_dim))
+        .and_then(|n| (n as u64).checked_mul(f32_bytes))
+        .ok_or_else(|| "selected paged attention temporary output size overflows".to_string())?;
+    let ml_bytes = heads
+        .checked_mul(chunks)
+        .and_then(|n| n.checked_mul(2))
+        .and_then(|n| (n as u64).checked_mul(f32_bytes))
+        .ok_or_else(|| "selected paged attention temporary stats size overflows".to_string())?;
+    if opart_bytes > max_bind || ml_bytes > max_bind {
+        return Err(format!(
+            "selected paged attention temporary buffers ({opart_bytes} / {ml_bytes} bytes) exceed device binding limit ({max_bind} bytes)"
+        ));
+    }
+    Ok((opart_bytes, ml_bytes))
+}
+
 #[cfg(test)]
 #[allow(clippy::expect_used)]
 mod tests {
-    use super::{table, PagedSpan, Pass, PAGE};
+    use super::{
+        check_selected_scratch_bytes, check_workgroups, table, validate_selected_kv_shapes,
+        PagedSpan, Pass, PAGE,
+    };
 
     fn span(position: usize, rows: usize, first_page: usize, pages: &[u32]) -> PagedSpan<'_> {
         PagedSpan {
@@ -894,5 +1167,27 @@ mod tests {
         ] {
             assert!(table(&[spans], window, 10).is_err(), "{spans:?} {window}");
         }
+    }
+
+    #[test]
+    fn selected_attention_host_guards_reject_bad_kv_scratch_and_dispatch() {
+        assert_eq!(
+            validate_selected_kv_shapes(&[2, 1, PAGE, 4], &[2, 1, PAGE, 4], 1, 4),
+            Ok(2)
+        );
+        assert!(validate_selected_kv_shapes(&[2, 1, PAGE, 4], &[1, 1, PAGE, 4], 1, 4).is_err());
+        assert!(validate_selected_kv_shapes(&[0, 1, PAGE, 4], &[0, 1, PAGE, 4], 1, 4).is_err());
+        assert!(validate_selected_kv_shapes(&[2, 2, PAGE, 4], &[2, 2, PAGE, 4], 1, 4).is_err());
+        assert!(validate_selected_kv_shapes(&[2, 1, PAGE, 8], &[2, 1, PAGE, 8], 1, 4).is_err());
+        assert!(validate_selected_kv_shapes(&[2, 1, PAGE], &[2, 1, PAGE], 1, 4).is_err());
+
+        // 256 * 513 * 256 * 4 = 128.25 MiB exceeds a 128 MiB storage binding limit.
+        assert!(check_selected_scratch_bytes(256, 513, 256, 128 << 20).is_err());
+        assert!(check_selected_scratch_bytes(usize::MAX, 2, 4, u64::MAX).is_err());
+        assert!(check_selected_scratch_bytes(16, 4, 256, 128 << 20).is_ok());
+
+        // 65536 workgroups exceeds a 65535 per-dimension limit.
+        assert!(check_workgroups(65_536, 1, 1, 65_535).is_err());
+        assert!(check_workgroups(2, 8_192, 1, 65_535).is_ok());
     }
 }

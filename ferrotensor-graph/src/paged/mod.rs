@@ -26,7 +26,12 @@ use ferrotensor_autograd::{no_grad, Tensor};
 use ferrotensor_backend::{
     ComputeEngine, DType, PagedRows, StateRows, StateSpan, UnifiedTensor, WgpuContext, PAGE,
 };
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
+
+/// Monotonic identifier assigned to each [`Conversations`] instance so shared models
+/// never collide on transient verification scratch.
+static NEXT_CACHE_ID: AtomicU64 = AtomicU64::new(1);
 
 /// The states of whole sequences that a conversation keeps beside its running one, when
 /// the memory is divided: those at the ends of its last prompts and of its last reply.
@@ -46,6 +51,12 @@ pub struct LayerShape {
     /// Which of the model's devices ([`PagedModel::places`]) the layer is on; 0 for a
     /// model on one.
     pub device: usize,
+    /// Whether this layer belongs to an autoregressive draft head whose KV positions lag
+    /// the main sequence by 1 (`0..T.saturating_sub(1)`).
+    pub draft: bool,
+    /// Optional auxiliary `f32` values stored per 128-token page alongside K and V (such
+    /// as QSA completed group keys `[32, 128]` = `4096` `f32`s); `0` when unused.
+    pub page_aux_f32: usize,
 }
 
 /// A device and the engine on it.
@@ -58,9 +69,19 @@ pub struct Place {
 }
 
 impl LayerShape {
-    /// Bytes of a page of this layer, keys and values.
-    fn page_bytes(&self, dtype: DType) -> u64 {
+    /// Bytes of keys and values for one page of this layer.
+    fn kv_page_bytes(&self, dtype: DType) -> u64 {
         2 * (PAGE * self.kv_heads * self.head_dim * dtype.size_bytes()) as u64
+    }
+
+    /// Bytes of auxiliary per-page `f32` data for one page of this layer.
+    fn aux_page_bytes(&self) -> u64 {
+        4 * self.page_aux_f32 as u64
+    }
+
+    /// Total bytes of one page of this layer (keys, values, and optional auxiliary data).
+    fn page_bytes(&self, dtype: DType) -> u64 {
+        self.kv_page_bytes(dtype) + self.aux_page_bytes()
     }
 }
 
@@ -119,6 +140,50 @@ pub trait PagedModel {
     fn drafter(&self) -> Option<&dyn Drafter> {
         None
     }
+
+    /// Token ID used to pad [`StateSpan::prev_tokens`] before the start of a sequence.
+    fn state_pad_token(&self) -> u32 {
+        0
+    }
+
+    /// Replays state updates for `commit.accepted` accepted tokens from `from_place` into
+    /// `to_place` when a speculative verification step accepts only a prefix of its rows.
+    ///
+    /// # Errors
+    /// When the device refuses a kernel or verification scratch is missing.
+    fn commit_partial_states(
+        &self,
+        _engine: &ComputeEngine,
+        _commit: PartialStateCommit<'_>,
+    ) -> Result<(), String> {
+        Err("this model does not support partial state commits".to_string())
+    }
+
+    /// Drops any transient verification scratch stashed by the most recent step.
+    fn clear_verification_scratch(&self) {}
+}
+
+/// Context passed to [`PagedModel::commit_partial_states`] when speculative verification
+/// accepts `1 <= accepted < ran` tokens.
+pub struct PartialStateCommit<'a> {
+    /// Owning [`Conversations`] identifier used to isolate verification scratch.
+    pub cache_id: u64,
+    /// Monotonic generation token saved by the verification `run()` call.
+    pub verify_gen: u64,
+    /// State place holding the sequence's state before the verification step (`places[0]`).
+    pub from_place: Option<u32>,
+    /// State place to overwrite with the state after `accepted` tokens (`places[1]`).
+    pub to_place: u32,
+    /// Logical sequence length before the verification step.
+    pub start_pos: usize,
+    /// Number of accepted tokens (`1 <= accepted < ran`).
+    pub accepted: usize,
+    /// Last two tokens before `start_pos`, padded with [`PagedModel::state_pad_token`].
+    pub prev_tokens: [u32; 2],
+    /// State tensors `[places, values]` for each [`StateShape`] layer.
+    pub states: &'a [[UnifiedTensor; 2]],
+    /// Auxiliary per-page f32 tensor and physical page IDs for each [`LayerShape`] layer.
+    pub layer_aux: Vec<(Option<&'a UnifiedTensor>, Vec<u32>)>,
 }
 
 /// A head that proposes the next tokens of a sequence in one pass over a block: the
@@ -131,6 +196,19 @@ pub trait Drafter {
     /// The layers of the head among those of
     /// [`layer_shapes`](PagedModel::layer_shapes).
     fn layers(&self) -> std::ops::Range<usize>;
+
+    /// Whether this draft head can run beside [`StateShape`] layers via
+    /// [`PagedModel::commit_partial_states`].
+    fn supports_states(&self) -> bool {
+        false
+    }
+
+    /// Whether [`draft_step`](Self::draft_step) chains `block() - 1` sequential `B`-row
+    /// causal passes (`Step::draft_layer(layer, depth)`) instead of a single `B * block()`
+    /// parallel block.
+    fn autoregressive(&self) -> bool {
+        false
+    }
 
     /// The pass over a block for each of the tokens `last`, whose sequences hold every
     /// token before them: what [`choose`](Self::choose) needs, to be read back.
@@ -164,8 +242,16 @@ pub struct Step<'a> {
     cache: &'a PagedCache,
     /// The rows as the layers of each group see them, for the groups that run.
     groups: &'a [Option<PagedRows>],
+    /// Per-depth `B`-row causal groups for an autoregressive [`Drafter`].
+    draft_depths: &'a [Vec<Option<PagedRows>>],
     /// Which rows belong to which state, for a model whose layers keep one.
     states: Option<&'a StateRows>,
+    /// Whether each sequence span in this step is a multi-token `Wanted::All` verification.
+    verify_mask: &'a [bool],
+    /// Owning [`Conversations`] identifier for verification scratch isolation.
+    cache_id: u64,
+    /// Monotonic generation token assigned to this step when `verify_mask` has any true entry.
+    verify_gen: u64,
     /// The position of every row in its sequence.
     pub positions: &'a [u32],
 }
@@ -177,6 +263,8 @@ pub struct LayerStep<'a> {
     pub rows: &'a PagedRows,
     /// The keys and values, `[pages, kv_heads, PAGE, head_dim]`.
     pub cache: &'a KVCacheLayer,
+    /// Optional auxiliary per-page `f32` tensor, `[pages, page_aux_f32]`.
+    pub aux: Option<&'a UnifiedTensor>,
 }
 
 /// The rows of a step for a layer that keeps a state of every sequence as a whole.
@@ -192,13 +280,27 @@ impl<'a> Step<'a> {
     /// What layer `layer` of those that keep a state sees of the step.
     ///
     /// # Errors
-    /// When the step is a pass of a draft head, which has no states.
+    /// When the step is a pass of a draft head without states.
     pub fn state(&self, layer: usize) -> Result<StateStep<'a>, String> {
         let state = self.cache.states.tensors.get(layer);
         let (Some(rows), Some(state)) = (self.states, state) else {
             return Err(format!("the step has no states for layer {layer}"));
         };
         Ok(StateStep { rows, state })
+    }
+
+    /// What layer `layer` sees of the step, or `None` when the layer's group has zero
+    /// rows in this step (such as a draft group on a 1-token initial prompt).
+    #[must_use]
+    pub fn try_layer(&self, layer: usize) -> Option<LayerStep<'a>> {
+        let (group, column) = self.cache.layout.layers[layer];
+        let rows = self.groups.get(group)?.as_ref()?;
+        let pool = self.cache.layout.groups[group].pool;
+        Some(LayerStep {
+            rows,
+            cache: &self.cache.pools[pool][column],
+            aux: self.cache.aux_pools[pool][column].as_ref(),
+        })
     }
 
     /// What layer `layer` sees of the step.
@@ -208,15 +310,59 @@ impl<'a> Step<'a> {
     )]
     #[must_use]
     pub fn layer(&self, layer: usize) -> LayerStep<'a> {
-        let (group, column) = self.cache.layout.layers[layer];
-        let Some(rows) = &self.groups[group] else {
+        let Some(step) = self.try_layer(layer) else {
             panic!("the step has no rows for layer {layer}");
         };
+        step
+    }
+
+    /// Number of sequential causal depths prepared for an autoregressive [`Drafter`].
+    #[must_use]
+    pub fn draft_depths(&self) -> usize {
+        self.draft_depths.len()
+    }
+
+    /// Owning [`Conversations`] identifier for verification scratch isolation.
+    #[must_use]
+    pub fn cache_id(&self) -> u64 {
+        self.cache_id
+    }
+
+    /// Verification scratch generation assigned to this step.
+    #[must_use]
+    pub fn verify_gen(&self) -> u64 {
+        self.verify_gen
+    }
+
+    /// What `layer` sees at `depth` (`0..draft_depths()`) of an autoregressive draft pass.
+    ///
+    /// # Errors
+    /// When `depth` or `layer` has no prepared [`PagedRows`].
+    pub fn draft_layer(&self, layer: usize, depth: usize) -> Result<LayerStep<'a>, String> {
+        let &(group, column) = self
+            .cache
+            .layout
+            .layers
+            .get(layer)
+            .ok_or_else(|| format!("draft layer {layer} is out of range"))?;
+        let rows = self
+            .draft_depths
+            .get(depth)
+            .and_then(|groups| groups.get(group))
+            .and_then(Option::as_ref)
+            .ok_or_else(|| format!("draft step has no rows for layer {layer} at depth {depth}"))?;
         let pool = self.cache.layout.groups[group].pool;
-        LayerStep {
+        Ok(LayerStep {
             rows,
             cache: &self.cache.pools[pool][column],
-        }
+            aux: self.cache.aux_pools[pool][column].as_ref(),
+        })
+    }
+
+    /// One flag per sequence span in the step: `true` for multi-token `Wanted::All` spans.
+    #[must_use]
+    pub fn verify_mask(&self) -> &[bool] {
+        self.verify_mask
     }
 }
 
@@ -316,24 +462,35 @@ struct PagedCache {
     layout: Layout,
     /// The tensors of each pool, by column.
     pools: Vec<Vec<KVCacheLayer>>,
+    /// Optional auxiliary per-page `f32` tensor for each pool, by column.
+    aux_pools: Vec<Vec<Option<UnifiedTensor>>>,
     states: States,
+    pad_token: u32,
 }
 
 impl PagedCache {
     /// A cache without pages for layers of `shapes` on the devices `homes`, and layers with
     /// the states `states` on the first.
-    fn new(homes: Vec<Home>, shapes: &[LayerShape], states: Vec<StateShape>, dtype: DType) -> Self {
+    fn new(
+        homes: Vec<Home>,
+        shapes: &[LayerShape],
+        states: Vec<StateShape>,
+        dtype: DType,
+        pad_token: u32,
+    ) -> Self {
         let layout = Layout::new(shapes);
         Self {
             homes,
             dtype,
             pools: layout.pools.iter().map(|_| Vec::new()).collect(),
+            aux_pools: layout.pools.iter().map(|_| Vec::new()).collect(),
             layout,
             states: States {
                 shapes: states,
                 tensors: Vec::new(),
                 places: 0,
             },
+            pad_token,
         }
     }
 
@@ -360,7 +517,8 @@ impl PagedCache {
         });
         let most = most.min().unwrap_or(0);
         let of = |(shape, _): &(LayerShape, usize)| {
-            let page = (shape.page_bytes(self.dtype) / 2).max(1);
+            let kv_one = shape.kv_page_bytes(self.dtype) / 2;
+            let page = kv_one.max(shape.aux_page_bytes()).max(1);
             usize::try_from(most / page).unwrap_or(usize::MAX)
         };
         let states = self.has_states().then(|| self.states.most(most));
@@ -374,8 +532,12 @@ impl PagedCache {
             let (ctx, engine) = self.homes[0].on(engine);
             self.states.grow(ctx, engine, places);
         }
-        for ((pool, (shape, columns)), &pages) in
-            self.pools.iter_mut().zip(&self.layout.pools).zip(pages)
+        for (((pool, aux_pool), (shape, columns)), &pages) in self
+            .pools
+            .iter_mut()
+            .zip(&mut self.aux_pools)
+            .zip(&self.layout.pools)
+            .zip(pages)
         {
             let has = pool.first().map_or(0, |layer| layer.key.shape[0]);
             if pages <= has {
@@ -388,18 +550,31 @@ impl PagedCache {
                 let shape = [pages, shape.kv_heads, PAGE, shape.head_dim];
                 UnifiedTensor::empty_unpooled(ctx, &shape, self.dtype)
             };
+            let make_aux = || {
+                (shape.page_aux_f32 > 0).then(|| {
+                    UnifiedTensor::empty_unpooled(ctx, &[pages, shape.page_aux_f32], DType::FP32)
+                })
+            };
             for column in 0..*columns {
                 let new = KVCacheLayer {
                     key: make(),
                     value: make(),
                 };
+                let new_aux = make_aux();
                 let Some(old) = pool.get_mut(column) else {
                     pool.push(new);
+                    aux_pool.push(new_aux);
                     continue;
                 };
                 engine.copy_tensor(ctx, &old.key, &new.key, 0);
                 engine.copy_tensor(ctx, &old.value, &new.value, 0);
                 *old = new;
+                if let Some(old_aux_slot) = aux_pool.get_mut(column) {
+                    if let (Some(old_aux), Some(next_aux)) = (old_aux_slot.as_ref(), &new_aux) {
+                        engine.copy_tensor(ctx, old_aux, next_aux, 0);
+                    }
+                    *old_aux_slot = new_aux;
+                }
                 // The memory of the old tensors comes back before the next ones are made, so
                 // that the cache never takes twice its size.
                 ctx.synchronize();
@@ -413,7 +588,7 @@ impl PagedCache {
             let pool = self.layout.groups[copy.group].pool;
             let shape = &self.layout.pools[pool].0;
             let (ctx, engine) = self.homes[shape.device].on(engine);
-            let bytes = (shape.page_bytes(self.dtype) / 2) as usize;
+            let bytes = (shape.kv_page_bytes(self.dtype) / 2) as usize;
             let (from, to) = (copy.from as usize * bytes, copy.to as usize * bytes);
             for layer in &self.pools[pool] {
                 for t in [&layer.key, &layer.value] {
@@ -421,6 +596,15 @@ impl PagedCache {
                     let page = UnifiedTensor::empty(ctx, &[bytes / 4]);
                     engine.copy_tensor_slice(ctx, t, from, &page, 0, bytes);
                     engine.copy_tensor_slice(ctx, &page, 0, t, to, bytes);
+                }
+            }
+            let aux_bytes = shape.aux_page_bytes() as usize;
+            if aux_bytes > 0 {
+                let (a_from, a_to) = (copy.from as usize * aux_bytes, copy.to as usize * aux_bytes);
+                for aux in self.aux_pools[pool].iter().flatten() {
+                    let page = UnifiedTensor::empty(ctx, &[aux_bytes / 4]);
+                    engine.copy_tensor_slice(ctx, aux, a_from, &page, 0, aux_bytes);
+                    engine.copy_tensor_slice(ctx, &page, 0, aux, a_to, aux_bytes);
                 }
             }
         }
@@ -459,10 +643,15 @@ pub struct CacheLimits {
     pub chunk: usize,
     /// How keys and values are stored.
     pub dtype: DType,
+    /// Optional cap on total state places for stateful models; when set, reserves up to
+    /// this many state places first and assigns the remaining budget to KV page pools.
+    pub max_states: Option<usize>,
 }
 
 /// Many conversations with one model, whose keys and values share a cache.
 pub struct Conversations {
+    cache_id: u64,
+    next_verify_gen: u64,
     cache: PagedCache,
     book: PageBook,
     limits: CacheLimits,
@@ -494,7 +683,13 @@ impl Conversations {
                 homes.len()
             ));
         }
-        let cache = PagedCache::new(homes, &shapes, states, limits.dtype);
+        let cache = PagedCache::new(
+            homes,
+            &shapes,
+            states,
+            limits.dtype,
+            model.state_pad_token(),
+        );
         let half = match limits.dtype {
             DType::FP32 => false,
             DType::FP16 => true,
@@ -514,11 +709,19 @@ impl Conversations {
         let none = vec![0; bytes.len()];
         let mut book = PageBook::new(&cache.layout.groups, &none, limits.chunk);
         let mut kept = none;
-        if let Some(states) = kept.last_mut().filter(|_| cache.has_states()) {
+        let has_states = cache.has_states();
+        if has_states {
+            if let Some(max_states) = limits.max_states.filter(|&n| n < 2) {
+                return Err(format!(
+                    "max_states must be at least 2 for stateful models, got {max_states}"
+                ));
+            }
+        }
+        if let Some(states) = kept.last_mut().filter(|_| has_states) {
             *states = USUAL_STATES;
             book = book.with_states();
         }
-        let divided = Layout::divide(&limits, (&bytes, &most), &kept, |context| {
+        let divided = Layout::divide(&limits, (&bytes, &most), &kept, has_states, |context| {
             book.need(context)
         });
         let Some((caps, context)) = divided else {
@@ -529,6 +732,8 @@ impl Conversations {
         };
         let limits = CacheLimits { context, ..limits };
         Ok(Self {
+            cache_id: NEXT_CACHE_ID.fetch_add(1, Ordering::Relaxed),
+            next_verify_gen: 1,
             cache,
             book,
             limits,
@@ -546,6 +751,12 @@ impl Conversations {
     #[must_use]
     pub fn book(&self) -> &PageBook {
         &self.book
+    }
+
+    /// Maximum whole-sequence state places allocated within the cache budget.
+    #[must_use]
+    pub fn state_places(&self) -> Option<usize> {
+        self.book.state_pool().map(|p| self.caps[p])
     }
 
     /// Bytes the cache takes now.
@@ -604,6 +815,15 @@ impl Conversations {
         }
     }
 
+    fn prev_tokens_of(&self, sequence: &Sequence) -> [u32; 2] {
+        let pad = self.cache.pad_token;
+        match sequence.ids() {
+            [] => [pad, pad],
+            [last] => [pad, *last],
+            [.., second_last, last] => [*second_last, *last],
+        }
+    }
+
     /// Which rows of a step belong to which state, for a model whose layers keep one.
     fn state_rows(&self, parts: &[(&Sequence, usize)]) -> Result<Option<StateRows>, String> {
         if !self.cache.has_states() {
@@ -623,6 +843,7 @@ impl Conversations {
                 rows,
                 from: (!sequence.is_empty()).then_some(from),
                 to,
+                prev_tokens: self.prev_tokens_of(sequence),
             })
         };
         let spans = parts.iter().map(span).collect::<Result<Vec<_>, _>>()?;
@@ -645,7 +866,11 @@ impl Conversations {
             let spans: Vec<SpanAt> = parts
                 .iter()
                 .map(|&(sequence, rows)| self.book.rows(sequence, (g, rows, block), &mut pages))
+                .filter(|s| !s.is_empty())
                 .collect();
+            if spans.is_empty() {
+                return Ok(None);
+            }
             let spans: Vec<_> = spans.iter().map(|s| s.span(&pages)).collect();
             let heads = (shape.heads, shape.head_dim);
             let ctx = &self.cache.homes[shape.device].ctx;
@@ -660,11 +885,52 @@ impl Conversations {
             .collect()
     }
 
+    /// Per-depth `B`-row causal [`PagedRows`] for an autoregressive [`Drafter`].
+    fn draft_depth_rows(
+        &self,
+        sequences: &[&Sequence],
+        depths: usize,
+        runs: impl Fn(usize) -> bool,
+    ) -> Result<Vec<Vec<Option<PagedRows>>>, String> {
+        (0..depths)
+            .map(|depth| {
+                self.cache
+                    .layout
+                    .shapes
+                    .iter()
+                    .enumerate()
+                    .map(|(g, shape)| {
+                        if !runs(g) {
+                            return Ok(None);
+                        }
+                        let mut pages = Vec::new();
+                        let spans: Vec<SpanAt> = sequences
+                            .iter()
+                            .map(|sequence| {
+                                let base = if self.cache.layout.groups[g].draft {
+                                    sequence.len() - 1
+                                } else {
+                                    sequence.len()
+                                };
+                                self.book
+                                    .rows_at(sequence, (g, base + depth, 1, false), &mut pages)
+                            })
+                            .collect();
+                        let spans: Vec<_> = spans.iter().map(|s| s.span(&pages)).collect();
+                        let heads = (shape.heads, shape.head_dim);
+                        let ctx = &self.cache.homes[shape.device].ctx;
+                        PagedRows::new(ctx, &spans, shape.window, heads).map(Some)
+                    })
+                    .collect()
+            })
+            .collect()
+    }
+
     /// Puts the tokens of `parts` through `model` in one step, and returns the logits
     /// that the parts ask for, a row each, in order; `None` when none does. The
-    /// sequences go on with [`advance`](Self::advance); without it the same step can run
-    /// again, over the same places. Where layers keep a state of the whole sequence, a
-    /// step has to be taken as it ran.
+    /// sequences go on with [`advance`](Self::advance) or
+    /// [`advance_model`](Self::advance_model); without it the same step can run again,
+    /// over the same places.
     ///
     /// # Errors
     /// A sentence when a sequence of `parts` was not begun here, or cannot go on.
@@ -679,6 +945,21 @@ impl Conversations {
         }
         let rows: Vec<(&Sequence, usize)> =
             parts.iter().map(|p| (&*p.sequence, p.ids.len())).collect();
+        let verify_mask: Vec<bool> = parts
+            .iter()
+            .map(|p| p.logits == Wanted::All && p.ids.len() > 1)
+            .collect();
+        let has_verify = verify_mask.iter().any(|&v| v);
+        let verify_gen = if has_verify {
+            let gen = self.next_verify_gen;
+            self.next_verify_gen = self
+                .next_verify_gen
+                .checked_add(1)
+                .ok_or_else(|| "verification generation counter overflowed".to_string())?;
+            gen
+        } else {
+            0
+        };
         let groups = self.rows(&rows, false, |_| true)?;
         let states = self.state_rows(&rows)?;
         let (mut ids, mut positions, mut outputs) = (Vec::new(), Vec::new(), Vec::new());
@@ -694,13 +975,19 @@ impl Conversations {
                 Wanted::All => outputs.extend(row..end),
             }
         }
-        for part in parts.iter_mut() {
+        for (part, &is_verify) in parts.iter_mut().zip(&verify_mask) {
             part.sequence.ran(part.ids.len());
+            part.sequence
+                .set_verify_gen(is_verify.then_some(verify_gen));
         }
         let step = Step {
             cache: &self.cache,
             groups: &groups,
+            draft_depths: &[],
             states: states.as_ref(),
+            verify_mask: &verify_mask,
+            cache_id: self.cache_id,
+            verify_gen,
             positions: &positions,
         };
         let logits = no_grad(|| model.forward_step(engine, &ids, step, &outputs))?;
@@ -720,17 +1007,94 @@ impl Conversations {
         engine: &ComputeEngine,
         blocks: &mut [(&mut Sequence, u32)],
     ) -> Result<Vec<UnifiedTensor>, String> {
-        if self.cache.has_states() {
+        if self.cache.has_states() && !drafter.supports_states() {
             return Err("a draft head cannot run beside layers that keep a state".to_string());
         }
+        if blocks.is_empty() {
+            return Ok(Vec::new());
+        }
+        let layers = drafter.layers();
+        let of = &self.cache.layout.layers[layers];
+        let runs = |g| of.iter().any(|(group, _)| *group == g);
+        if drafter.autoregressive() {
+            let depths = drafter.block().saturating_sub(1);
+            if depths == 0 {
+                return Ok(Vec::new());
+            }
+            let total = blocks.len();
+            let active_indices: Vec<usize> = blocks
+                .iter()
+                .enumerate()
+                .filter(|(_, (s, _))| !s.is_empty())
+                .map(|(i, _)| i)
+                .collect();
+            if active_indices.is_empty() {
+                return Ok(Vec::new());
+            }
+            for &idx in &active_indices {
+                self.book.extend(blocks[idx].0, depths);
+            }
+            let active_last: Vec<u32> = active_indices.iter().map(|&i| blocks[i].1).collect();
+            let seqs: Vec<&Sequence> = active_indices.iter().map(|&i| &*blocks[i].0).collect();
+            let state_parts: Vec<(&Sequence, usize)> = seqs.iter().map(|&s| (s, 1)).collect();
+            let states = self.state_rows(&state_parts)?;
+            let draft_depths = self.draft_depth_rows(&seqs, depths, runs)?;
+            let positions: Vec<u32> = (0..depths)
+                .flat_map(|d| seqs.iter().map(move |s| (s.len() - 1 + d) as u32))
+                .collect();
+            let step = Step {
+                cache: &self.cache,
+                groups: &[],
+                draft_depths: &draft_depths,
+                states: states.as_ref(),
+                verify_mask: &[],
+                cache_id: self.cache_id,
+                verify_gen: 0,
+                positions: &positions,
+            };
+            let active_out = no_grad(|| drafter.draft_step(engine, &active_last, step))?;
+            if active_indices.len() == total {
+                return Ok(active_out);
+            }
+            let ctx = &self.cache.homes[0].ctx;
+            let mut scattered = Vec::with_capacity(active_out.len());
+            for tensor in active_out {
+                if tensor.shape.len() != 2
+                    || tensor.shape[0] != active_indices.len()
+                    || tensor.dtype != DType::FP32
+                {
+                    return Err(format!(
+                        "autoregressive drafter returned unexpected tensor shape {:?} ({:?}) for {} active sequences",
+                        tensor.shape,
+                        tensor.dtype,
+                        active_indices.len()
+                    ));
+                }
+                let row_elems = tensor.shape[1];
+                let row_bytes = row_elems
+                    .checked_mul(DType::FP32.size_bytes())
+                    .ok_or_else(|| "drafter output row bytes overflow".to_string())?;
+                let full = UnifiedTensor::zeros(ctx, &[total, row_elems]);
+                for (src_row, &dst_row) in active_indices.iter().enumerate() {
+                    engine.copy_tensor_slice(
+                        ctx,
+                        &tensor,
+                        src_row * row_bytes,
+                        &full,
+                        dst_row * row_bytes,
+                        row_bytes,
+                    );
+                }
+                scattered.push(full);
+            }
+            return Ok(scattered);
+        }
+        let last: Vec<u32> = blocks.iter().map(|(_, id)| *id).collect();
         let rows = drafter.block();
         for (sequence, _) in blocks.iter_mut() {
             self.book.extend(sequence, rows);
         }
         let parts: Vec<(&Sequence, usize)> = blocks.iter().map(|(s, _)| (&**s, rows)).collect();
-        let layers = drafter.layers();
-        let of = &self.cache.layout.layers[layers];
-        let runs = |g| of.iter().any(|(group, _)| *group == g);
         let groups = self.rows(&parts, true, runs)?;
         let positions: Vec<u32> = parts
             .iter()
@@ -739,17 +1103,75 @@ impl Conversations {
         let step = Step {
             cache: &self.cache,
             groups: &groups,
+            draft_depths: &[],
             states: None,
+            verify_mask: &[],
+            cache_id: self.cache_id,
+            verify_gen: 0,
             positions: &positions,
         };
-        let last: Vec<u32> = blocks.iter().map(|(_, id)| *id).collect();
         no_grad(|| drafter.draft_step(engine, &last, step))
     }
 
     /// Takes `ids`, the first tokens of a part that [`run`](Self::run) has run, into their
     /// sequence. What the step wrote for the others is written over by the next.
     pub fn advance(&mut self, sequence: &mut Sequence, ids: &[u32]) {
+        sequence.set_verify_gen(None);
         self.book.advance(sequence, ids);
+    }
+
+    /// As [`advance`](Self::advance), replaying partial state updates via
+    /// [`PagedModel::commit_partial_states`] when `sequence` is stateful and `ids` is a
+    /// strict non-empty prefix of the rows that [`run`](Self::run) just executed.
+    ///
+    /// # Errors
+    /// When the preceding step did not save replay scratch, or partial state replay fails
+    /// on the device.
+    pub fn advance_model(
+        &mut self,
+        model: &dyn PagedModel,
+        engine: &ComputeEngine,
+        sequence: &mut Sequence,
+        ids: &[u32],
+    ) -> Result<(), String> {
+        let start_pos = sequence.len();
+        let accepted = ids.len();
+        if self.cache.has_states() && accepted > 0 && start_pos + accepted < sequence.ran_end() {
+            let verify_gen = sequence.verify_gen().ok_or_else(|| {
+                "cannot commit partial state: preceding run() did not save verification scratch (requires Wanted::All with more than one token)".to_string()
+            })?;
+            let [from, to] = sequence
+                .states()
+                .ok_or_else(|| "a sequence was not begun in this cache".to_string())?;
+            let layer_aux = self
+                .cache
+                .layout
+                .layers
+                .iter()
+                .map(|&(group, column)| {
+                    let pool = self.cache.layout.groups[group].pool;
+                    let aux = self.cache.aux_pools[pool][column].as_ref();
+                    let pages = self.book.sequence_pages(sequence, group);
+                    (aux, pages)
+                })
+                .collect();
+            let commit = PartialStateCommit {
+                cache_id: self.cache_id,
+                verify_gen,
+                from_place: (start_pos > 0).then_some(from),
+                to_place: to,
+                start_pos,
+                accepted,
+                prev_tokens: self.prev_tokens_of(sequence),
+                states: &self.cache.states.tensors,
+                layer_aux,
+            };
+            no_grad(|| model.commit_partial_states(engine, commit))?;
+            sequence.ran(accepted);
+        }
+        sequence.set_verify_gen(None);
+        self.book.advance(sequence, ids);
+        Ok(())
     }
 
     /// Takes `ids` into `sequence` without running them, so that a benchmark has a long

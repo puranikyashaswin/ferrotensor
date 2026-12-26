@@ -264,6 +264,7 @@ fn main() -> Result<()> {
         context: o.positions(),
         chunk,
         dtype: ctx.profile().recommended_kv_dtype(),
+        max_states: None,
     };
     let cache = Conversations::new(model.as_ref(), engine, limits)?;
     let mut bench = Bench {

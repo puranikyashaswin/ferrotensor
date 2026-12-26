@@ -106,6 +106,7 @@ impl Variant {
         .collect();
         let shape = shape.trim_end();
         include_str!("../../shaders/paged_attention.wgsl")
+            .replace("\r\n", "\n")
             .replace("%PA_SHAPE%", shape)
             .replace("%PA_KV%", loads(self.half))
             .replace("%PA_QUERIES%\n", &self.queries())
@@ -253,20 +254,20 @@ fn pa_load_v(i: u32) -> vec4<f32> { return pa_v[i]; }
 }
 
 /// The function of kv_cache_f16.wgsl that rounds to an f16.
-fn round_f16() -> &'static str {
-    let text = include_str!("../../shaders/kv_cache_f16.wgsl");
+fn round_f16() -> String {
+    let text = include_str!("../../shaders/kv_cache_f16.wgsl").replace("\r\n", "\n");
     let start = text.find("fn kv_f16_bits_rne").unwrap_or(0);
     let end = text[start..]
         .find("\n}\n")
         .map_or(text.len(), |i| start + i + 3);
-    &text[start..end]
+    text[start..end].to_string()
 }
 
 /// The WGSL of `paged_store`, `paged_rope` and `paged_split_heads`, for a cache of
 /// f16 pairs or of f32.
 pub(super) fn rows_source(half: bool) -> String {
     let stores = if half {
-        round_f16().to_string()
+        round_f16()
             + "\
 @group(0) @binding(0) var<storage, read_write> pr_k: array<vec2<u32>>;
 @group(0) @binding(1) var<storage, read_write> pr_v: array<vec2<u32>>;
@@ -285,15 +286,43 @@ fn pr_store_k(i: u32, v: vec4<f32>) { pr_k[i] = v; }
 fn pr_store_v(i: u32, v: vec4<f32>) { pr_v[i] = v; }"
             .to_string()
     };
-    let rows = include_str!("../../shaders/paged_rows.wgsl").replace("%PR_KV%", &stores);
-    rows + "\n" + include_str!("../../shaders/paged_heads.wgsl")
+    let rows = include_str!("../../shaders/paged_rows.wgsl")
+        .replace("\r\n", "\n")
+        .replace("%PR_KV%", &stores);
+    rows + "\n" + &include_str!("../../shaders/paged_heads.wgsl").replace("\r\n", "\n")
+}
+
+/// The WGSL of `paged_selected_decode` and `paged_selected_reduce`, for an f16 or f32
+/// paged cache.
+pub(super) fn selected_source(half: bool) -> String {
+    let kv = if half {
+        "\
+@group(0) @binding(1) var<storage, read> ps_k: array<vec2<u32>>;
+@group(0) @binding(2) var<storage, read> ps_v: array<vec2<u32>>;
+fn ps_wide(w: vec2<u32>) -> vec4<f32> {
+    return vec4<f32>(unpack2x16float(w.x), unpack2x16float(w.y));
+}
+fn ps_load_k(i: u32) -> vec4<f32> { return ps_wide(ps_k[i]); }
+fn ps_load_v(i: u32) -> vec4<f32> { return ps_wide(ps_v[i]); }
+"
+    } else {
+        "\
+@group(0) @binding(1) var<storage, read> ps_k: array<vec4<f32>>;
+@group(0) @binding(2) var<storage, read> ps_v: array<vec4<f32>>;
+fn ps_load_k(i: u32) -> vec4<f32> { return ps_k[i]; }
+fn ps_load_v(i: u32) -> vec4<f32> { return ps_v[i]; }
+"
+    };
+    include_str!("../../shaders/paged_selected.wgsl")
+        .replace("\r\n", "\n")
+        .replace("%PS_KV%", kv)
 }
 
 #[cfg(test)]
 #[allow(clippy::panic)]
 mod tests {
     use super::super::super::immediate_params;
-    use super::{round_f16, rows_source, Variant};
+    use super::{round_f16, rows_source, selected_source, Variant};
 
     fn validate(what: &str, source: &str) {
         for source in [source.to_string(), immediate_params(source)] {
@@ -316,6 +345,7 @@ mod tests {
         assert!(round_f16().starts_with("fn kv_f16_bits_rne") && round_f16().ends_with("}\n"));
         for half in [false, true] {
             validate("the rows", &rows_source(half));
+            validate("the selected rows", &selected_source(half));
             // Query heads on a KV head and values of a head: Muse Glimmer 1.5, Llama
             // 3 and Qwen3, SmolLM2, multi-query attention, small test models, and Qwen3.5.
             for shape in [

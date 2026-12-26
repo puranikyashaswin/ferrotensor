@@ -211,7 +211,7 @@ impl MuseDraft {
         let one = 2 * self.attention.kv_heads * self.attention.head_dim;
         let width = one * self.layers.len();
         for l in 0..self.layers.len() {
-            let LayerStep { rows, cache } = step(l);
+            let LayerStep { rows, cache, .. } = step(l);
             let heads = self.heads(l, (l * one, width), 0);
             let places = (&cache.key, &cache.value);
             engine
@@ -298,7 +298,7 @@ impl MuseDraft {
         } = self.attention;
         let ctx = x.ctx.clone();
         for (l, layer) in self.layers.iter().enumerate() {
-            let LayerStep { rows, cache } = step(l);
+            let LayerStep { rows, cache, .. } = step(l);
             let places = (&cache.key, &cache.value);
             let normed = layer.input_norm.forward(engine, &x);
             let conv = &layer.attention_conv;

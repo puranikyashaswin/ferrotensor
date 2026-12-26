@@ -375,6 +375,7 @@ pub(super) fn source(v: Variant) -> String {
         })
         .collect();
     include_str!("../shaders/flash_attention_decode_split.wgsl")
+        .replace("\r\n", "\n")
         .replace("%FDS_SHAPE%", &shape.join("\n"))
         .replace("%FDS_KV%", if v.half { KV_F16 } else { KV_F32 })
         .replace("%FDS_SUMS%\n", &sums)

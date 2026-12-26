@@ -1,24 +1,22 @@
-//! The embedding lookup from an f16 table (see embedding_half.wgsl), and the
-//! check that a table of a given type can be gathered on the GPU.
+//! Embedding lookup from an f16 or 4-bit table (see embedding_half.wgsl), and
+//! the check that a table of a given type can be gathered on the GPU.
 
 use super::{groups64, immediate_params, uniform, ComputeEngine, Kernel};
 use crate::{DType, UnifiedTensor, WgpuContext};
 
-/// The WGSL of the f16 lookup, which is a module of its own.
+/// The WGSL of the f16 and 4-bit lookups, which is a module of its own.
 pub(super) fn source() -> String {
-    include_str!("../shaders/embedding_half.wgsl").to_string()
+    include_str!("../shaders/embedding_half.wgsl").replace("\r\n", "\n")
 }
 
-/// The f16 lookup kernel of one engine.
+/// The f16 and 4-bit lookup kernels of one engine.
 pub(super) struct EmbeddingHalfKernel {
-    gather: Kernel,
+    gather_f16: Kernel,
+    gather_q4: Kernel,
 }
 
 impl EmbeddingHalfKernel {
-    /// Compiles the kernel, or returns why the device refused it.
-    // Like the f16 cache kernels, the module is its own: a shader error costs
-    // this route and not the engine. `catch_errors` opens the scopes for both
-    // a validation and an internal (translation) error.
+    /// Compiles the kernels, or returns why the device refused them.
     fn compile(ctx: &WgpuContext, immediates: bool) -> Result<Self, String> {
         let mut src = source();
         if immediates {
@@ -29,21 +27,24 @@ impl EmbeddingHalfKernel {
                 .module(&ctx.device, "embedding_half", src)
         })?;
         ctx.catch_errors(|| Self {
-            gather: Kernel::new(ctx, &module, "embedding_gather_f16"),
+            gather_f16: Kernel::new(ctx, &module, "embedding_gather_f16"),
+            gather_q4: Kernel::new(ctx, &module, "embedding_gather_q4"),
         })
     }
 }
 
 impl ComputeEngine {
-    /// The f16 lookup kernel, compiled on the first call, or `None` when this
-    /// device cannot build it.
+    /// The lookup kernels, compiled on the first call, or `None` when this
+    /// device cannot build them.
     fn embedding_half_kernel(&self, ctx: &WgpuContext) -> Option<&EmbeddingHalfKernel> {
         self.embedding_half
             .get_or_init(
                 || match EmbeddingHalfKernel::compile(ctx, self.immediates) {
                     Ok(kernel) => Some(kernel),
                     Err(e) => {
-                        log::warn!("the f16 embedding lookup is off, the host looks rows up: {e}");
+                        log::warn!(
+                            "the packed embedding lookup is off, the host looks rows up: {e}"
+                        );
                         None
                     }
                 },
@@ -52,26 +53,27 @@ impl ComputeEngine {
     }
 
     /// Whether [`embedding_gather_table`](Self::embedding_gather_table) can
-    /// read a table stored as `dtype` on this device. Compiles the f16
-    /// kernel on the first call that asks about it.
+    /// read a table stored as `dtype` on this device. Compiles the packed
+    /// kernels on the first call that asks about them.
     pub fn embedding_gather_ready(&self, ctx: &WgpuContext, dtype: DType) -> bool {
         match dtype {
             DType::FP32 => true,
-            DType::FP16 => self.embedding_half_kernel(ctx).is_some(),
-            DType::Q4 | DType::Q8 => false,
+            DType::FP16 | DType::Q4 => self.embedding_half_kernel(ctx).is_some(),
+            DType::Q8 => false,
         }
     }
 
-    /// [`embedding_gather`](Self::embedding_gather) for a table that is f32
-    /// or f16: writes into `out` (`[n, hidden]`, f32) the rows of `table`
-    /// (`[vocab, hidden]`) named by `ids`, `n` ids stored as `u32`s. An f16
-    /// row is widened exactly. An id outside the table gives a row of zeros.
+    /// [`embedding_gather`](Self::embedding_gather) for a table that is f32,
+    /// f16 (`[vocab, hidden]`) or 4-bit (`[hidden, vocab]` logical shape,
+    /// stored in `[vocab, hidden]` row order): writes into `out`
+    /// (`[n, hidden]`, f32) the rows of `table` named by `ids`, `n` ids stored
+    /// as `u32`s. An id outside the table gives a row of zeros.
     ///
     /// # Errors
     ///
-    /// Returns an error when `table` is neither f32 nor f16, when `out` is not
-    /// f32, when a size does not fit in a `u32`, and when this device cannot
-    /// build the f16 kernel.
+    /// Returns an error when `table` has an unsupported storage layout, when
+    /// `out` is not f32, when a size does not fit in a `u32`, and when this
+    /// device cannot build the kernel.
     pub fn embedding_gather_table(
         &self,
         ctx: &WgpuContext,
@@ -82,12 +84,19 @@ impl ComputeEngine {
         if out.dtype != DType::FP32 {
             return Err(format!("the lookup writes f32, not {:?}", out.dtype));
         }
+        let to_u32 = |n: usize| u32::try_from(n).map_err(|_| format!("{n} does not fit in a u32"));
         match table.dtype {
             DType::FP32 => {
                 self.embedding_gather(ctx, table, ids, out);
                 Ok(())
             }
             DType::FP16 => {
+                if table.shape.len() != 2 {
+                    return Err(format!(
+                        "an f16 embedding table must be 2-D, got {:?}",
+                        table.shape
+                    ));
+                }
                 let kernel = self
                     .embedding_half_kernel(ctx)
                     .ok_or_else(|| "this device cannot build the f16 lookup kernel".to_string())?;
@@ -96,15 +105,14 @@ impl ComputeEngine {
                 if elements == 0 || hidden == 0 {
                     return Ok(());
                 }
-                let to_u32 =
-                    |n: usize| u32::try_from(n).map_err(|_| format!("{n} does not fit in a u32"));
-                let params = uniform(
-                    ctx,
-                    bytemuck::cast_slice(&[to_u32(hidden)?, to_u32(vocab)?, to_u32(elements)?, 0]),
-                );
+                let words = [
+                    [to_u32(hidden)?, to_u32(vocab)?, to_u32(elements)?, 0],
+                    [0; 4],
+                ];
+                let params = uniform(ctx, bytemuck::cast_slice(&words));
                 self.run(
                     ctx,
-                    &kernel.gather,
+                    &kernel.gather_f16,
                     &[
                         (0, table.buffer()),
                         (1, ids.buffer()),
@@ -115,9 +123,56 @@ impl ComputeEngine {
                 );
                 Ok(())
             }
-            DType::Q4 | DType::Q8 => {
-                Err("the lookup does not read a 4-bit or 8-bit table".to_string())
+            DType::Q4 => {
+                if table.q4_in_blocks() || table.shape.len() != 2 {
+                    return Err(format!(
+                        "a 4-bit embedding table must be row-packed 2-D [hidden, vocab], got {:?}",
+                        table.shape
+                    ));
+                }
+                let group = table
+                    .q4_group()
+                    .ok_or_else(|| "a 4-bit embedding table lacks its group size".to_string())?;
+                let kernel = self.embedding_half_kernel(ctx).ok_or_else(|| {
+                    "this device cannot build the 4-bit lookup kernel".to_string()
+                })?;
+                let (hidden, vocab) = (table.shape[0], table.shape[1]);
+                let elements = out.shape.iter().product::<usize>();
+                if elements == 0 || hidden == 0 {
+                    return Ok(());
+                }
+                let total = hidden
+                    .checked_mul(vocab)
+                    .ok_or_else(|| "4-bit embedding table size overflows".to_string())?;
+                let g = group.size();
+                let groups = total.div_ceil(g);
+                let nib_words = groups
+                    .checked_mul(g / 8)
+                    .ok_or_else(|| "4-bit embedding code word count overflows".to_string())?;
+                let words = [
+                    [
+                        to_u32(hidden)?,
+                        to_u32(vocab)?,
+                        to_u32(elements)?,
+                        g.trailing_zeros(),
+                    ],
+                    [to_u32(nib_words)?, 0, 0, 0],
+                ];
+                let params = uniform(ctx, bytemuck::cast_slice(&words));
+                self.run(
+                    ctx,
+                    &kernel.gather_q4,
+                    &[
+                        (0, table.buffer()),
+                        (1, ids.buffer()),
+                        (2, out.buffer()),
+                        (3, &params),
+                    ],
+                    groups64(elements),
+                );
+                Ok(())
             }
+            DType::Q8 => Err("the lookup does not read an 8-bit table".to_string()),
         }
     }
 }

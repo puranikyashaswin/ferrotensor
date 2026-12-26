@@ -1,13 +1,13 @@
-//! The kernels of a Gated DeltaNet layer for the rows of many sequences in one step (see
-//! delta_rows.wgsl). The states of the sequences have places in the tensors of the layer:
-//! a step reads each at one and writes what comes of it to another, so that it can run
-//! again. [`StateRows`] says which rows belong to which.
+//! The kernels of a Gated DeltaNet layer and a dilated depthwise convolution for the rows
+//! of many sequences in one step (see delta_rows.wgsl and ple_conv_rows.wgsl). The states
+//! of the sequences have places in the tensors of the layer: a step reads each at one and
+//! writes what comes of it to another, so that it can run again. [`StateRows`] says which
+//! rows belong to which.
 
 use super::muse_layer::{holds, to_u32};
-use super::{immediate_params, uniform, ComputeEngine, DeltaDims, Kernel};
+use super::{immediate_params, uniform, ComputeEngine, DeltaDims, GateAct, Kernel};
 use crate::{UnifiedTensor, WgpuContext};
 use std::collections::HashMap;
-use std::fmt::Write as _;
 use std::sync::{Arc, Mutex, PoisonError};
 
 /// The rows of one sequence in a step.
@@ -20,6 +20,9 @@ pub struct StateSpan {
     pub from: Option<u32>,
     /// The place for its state after them.
     pub to: u32,
+    /// The last two tokens of the sequence before these rows, padded with the model's
+    /// end-of-text token when fewer than two precede them.
+    pub prev_tokens: [u32; 2],
 }
 
 /// The place that no state has, fixed by the shader.
@@ -32,6 +35,7 @@ pub struct StateRows {
     sequences: usize,
     /// One more than the last place.
     places: usize,
+    spans: Vec<StateSpan>,
     table: UnifiedTensor,
 }
 
@@ -69,6 +73,7 @@ impl StateRows {
             rows,
             sequences: spans.len(),
             places: places.last().map_or(0, |&place| place as usize + 1),
+            spans: spans.to_vec(),
             table: UnifiedTensor::from_u32(ctx, &words, &[spans.len(), 4]),
         })
     }
@@ -85,6 +90,12 @@ impl StateRows {
         self.rows == 0
     }
 
+    /// The spans of the sequences in the step, in row order.
+    #[must_use]
+    pub fn spans(&self) -> &[StateSpan] {
+        &self.spans
+    }
+
     /// Whether `state`, with `each` f32 values for a place, has every place of the rows.
     fn reach(&self, name: &str, state: &UnifiedTensor, each: usize) -> Result<(), String> {
         let (has, need) = (state.shape.iter().product::<usize>(), self.places * each);
@@ -97,12 +108,19 @@ impl StateRows {
     }
 }
 
-/// The sizes that the kernels are written for.
+/// The sizes that the Gated DeltaNet kernels are written for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(super) struct DeltaShape {
     key_dim: u32,
     value_dim: u32,
     taps: u32,
+}
+
+/// The sizes that the dilated convolution kernel is written for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(super) struct PleConvShape {
+    taps: u32,
+    dilation: u32,
 }
 
 /// The kernels for one shape.
@@ -113,10 +131,21 @@ pub(super) struct DeltaRowKernels {
 }
 
 /// The kernels of an engine by their shape, or why this device refused them.
-pub(super) type BuiltDeltaRows = Mutex<HashMap<DeltaShape, Result<Arc<DeltaRowKernels>, String>>>;
+type BuiltDeltaRows = Mutex<HashMap<DeltaShape, Result<Arc<DeltaRowKernels>, String>>>;
+type BuiltPleConvRows = Mutex<HashMap<PleConvShape, Result<Arc<Kernel>, String>>>;
+
+/// Cached multi-sequence stateful kernels on [`ComputeEngine`].
+#[derive(Default)]
+pub(super) struct DeltaRowPool {
+    delta: BuiltDeltaRows,
+    ple: BuiltPleConvRows,
+}
 
 /// The most values of a key: more would not stay in the registers of a thread.
 const MAX_KEY: usize = 256;
+
+/// Largest carried history length `(taps - 1) * dilation` kept in thread registers.
+const MAX_PLE_SPAN: usize = 64;
 
 impl DeltaShape {
     fn of(dims: DeltaDims, taps: usize) -> Result<Self, String> {
@@ -149,7 +178,8 @@ impl DeltaShape {
         );
         let lines = |line: &dyn Fn(u32) -> String| {
             (0..k4).fold(String::new(), |mut all, n| {
-                let _ = writeln!(all, "{}", line(n));
+                all.push_str(&line(n));
+                all.push('\n');
                 all
             })
         };
@@ -164,12 +194,65 @@ impl DeltaShape {
         });
         let store = lines(&|n| format!("        dd_state[after + {n}u] = s_{n};"));
         include_str!("../shaders/delta_rows.wgsl")
+            .replace("\r\n", "\n")
             .replace("%DR_SHAPE%", &shape)
             .replace("%DR_LOAD%\n", &load)
             .replace("%DR_SEEN%\n", &seen)
             .replace("%DR_STEP%\n", &step)
             .replace("%DR_STORE%\n", &store)
     }
+}
+
+impl PleConvShape {
+    fn of(taps: usize, dilation: usize) -> Result<Self, String> {
+        let span = taps
+            .checked_sub(1)
+            .and_then(|t| t.checked_mul(dilation))
+            .unwrap_or(usize::MAX);
+        if taps < 2 || dilation == 0 || span > MAX_PLE_SPAN {
+            return Err(format!(
+                "no dilated convolution kernel for {taps} taps and dilation {dilation}"
+            ));
+        }
+        Ok(Self {
+            taps: to_u32(taps)?,
+            dilation: to_u32(dilation)?,
+        })
+    }
+
+    pub(super) fn source(self) -> String {
+        let span = (self.taps - 1) * self.dilation;
+        let past = span + 1;
+        let shape = format!(
+            "const PC_TAPS: u32 = {}u;\nconst PC_DILATION: u32 = {}u;\nconst PC_SPAN: u32 = {span}u;\nconst PC_PAST: u32 = {past}u;",
+            self.taps, self.dilation
+        );
+        include_str!("../shaders/ple_conv_rows.wgsl")
+            .replace("\r\n", "\n")
+            .replace("%PC_SHAPE%", &shape)
+    }
+}
+
+fn ple_conv_sizes(
+    rows: usize,
+    taps: usize,
+    dilation: usize,
+    channels: usize,
+) -> Result<(usize, usize, usize), String> {
+    let span = taps
+        .checked_sub(1)
+        .and_then(|t| t.checked_mul(dilation))
+        .ok_or_else(|| "dilated convolution span overflows".to_string())?;
+    let rows_elems = rows
+        .checked_mul(channels)
+        .ok_or_else(|| "dilated convolution row size overflows".to_string())?;
+    let weight_elems = taps
+        .checked_mul(channels)
+        .ok_or_else(|| "dilated convolution weight size overflows".to_string())?;
+    let state_elems = span
+        .checked_mul(channels)
+        .ok_or_else(|| "dilated convolution state size overflows".to_string())?;
+    Ok((rows_elems, weight_elems, state_elems))
 }
 
 impl ComputeEngine {
@@ -196,6 +279,7 @@ impl ComputeEngine {
         let shape = DeltaShape::of(dims, taps)?;
         let mut built = self
             .delta_rows
+            .delta
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
         let compile = || {
@@ -219,6 +303,50 @@ impl ComputeEngine {
             .map_err(|e| format!("this device cannot build the kernels of a delta rule: {e}"))
     }
 
+    /// Compiles the multi-sequence dilated causal convolution kernel for `(taps, dilation)`
+    /// on the first call.
+    ///
+    /// # Errors
+    /// When `(taps, dilation)` is outside the supported range or this device refuses the
+    /// shader.
+    pub fn ple_conv_rows_ready(
+        &self,
+        ctx: &WgpuContext,
+        taps: usize,
+        dilation: usize,
+    ) -> Result<(), String> {
+        self.ple_conv_kernel(ctx, taps, dilation).map(|_| ())
+    }
+
+    fn ple_conv_kernel(
+        &self,
+        ctx: &WgpuContext,
+        taps: usize,
+        dilation: usize,
+    ) -> Result<Arc<Kernel>, String> {
+        let shape = PleConvShape::of(taps, dilation)?;
+        let mut built = self
+            .delta_rows
+            .ple
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let compile = || {
+            let mut src = shape.source();
+            if self.immediates {
+                src = immediate_params(&src);
+            }
+            let module = ctx.catch_errors(|| {
+                ctx.shader_checks()
+                    .module(&ctx.device, "ple_conv_rows", src)
+            })?;
+            ctx.catch_errors(|| Arc::new(Kernel::new(ctx, &module, "ple_conv_rows")))
+        };
+        let kernel = built.entry(shape).or_insert_with(compile);
+        kernel
+            .clone()
+            .map_err(|e| format!("this device cannot build the dilated convolution kernel: {e}"))
+    }
+
     /// The causal convolution of every channel of `x` (`[rows, channels]`) over the inputs
     /// of its own sequence, then silu: `out[t][c] = silu(sum_k weight[k][c]
     /// x[t - taps + 1 + k][c])`, with `weight` of shape `[taps, channels]`. The shape of `state` is
@@ -227,7 +355,7 @@ impl ComputeEngine {
     ///
     /// # Errors
     /// When a tensor has the wrong size, and as [`delta_rows_ready`](Self::delta_rows_ready).
-    /// Nothing is recorded then. The other two calls fail for the same reasons.
+    /// Nothing is recorded then. The other calls fail for the same reasons.
     pub fn delta_conv(
         &self,
         ctx: &WgpuContext,
@@ -247,6 +375,54 @@ impl ComputeEngine {
         self.run(
             ctx,
             &kernels.conv,
+            &[
+                (0, x.buffer()),
+                (1, weight.buffer()),
+                (2, state.buffer()),
+                (3, out.buffer()),
+                (4, rows.table.buffer()),
+                (5, &params),
+            ],
+            (to_u32(channels.div_ceil(256))?, to_u32(rows.sequences)?, 1),
+        );
+        Ok(())
+    }
+
+    /// Multi-sequence causal dilated depthwise convolution of every channel of `x`
+    /// (`[rows, channels]`), then silu:
+    /// `out[t][c] = silu(sum_k weight[k][c] x[t - (taps - 1 - k) * dilation][c])`,
+    /// with `weight` of shape `[taps, channels]` and `state` of shape
+    /// `[places, (taps - 1) * dilation, channels]`.
+    ///
+    /// # Errors
+    /// When `channels` is zero or not a multiple of 4, when a tensor has the wrong size,
+    /// and as [`ple_conv_rows_ready`](Self::ple_conv_rows_ready).
+    pub fn ple_conv_rows(
+        &self,
+        ctx: &WgpuContext,
+        rows: &StateRows,
+        (taps, dilation, channels): (usize, usize, usize),
+        (x, weight): (&UnifiedTensor, &UnifiedTensor),
+        state: &UnifiedTensor,
+        out: &UnifiedTensor,
+    ) -> Result<(), String> {
+        if channels == 0 || !channels.is_multiple_of(4) {
+            return Err(format!(
+                "the dilated convolution needs channels in multiples of 4, got {channels}"
+            ));
+        }
+        let shape = PleConvShape::of(taps, dilation)?;
+        let (rows_elems, weight_elems, state_elems) =
+            ple_conv_sizes(rows.rows, taps, dilation, channels)?;
+        holds("the dilated convolution's input", x, rows_elems)?;
+        holds("the dilated convolution's weight", weight, weight_elems)?;
+        holds("the dilated convolution's output", out, rows_elems)?;
+        rows.reach("the dilated convolution's state", state, state_elems)?;
+        let kernel = self.ple_conv_kernel(ctx, shape.taps as usize, shape.dilation as usize)?;
+        let params = uniform(ctx, bytemuck::cast_slice(&[to_u32(channels / 4)?, 0, 0, 0]));
+        self.run(
+            ctx,
+            &kernel,
             &[
                 (0, x.buffer()),
                 (1, weight.buffer()),
@@ -324,6 +500,30 @@ impl ComputeEngine {
         (weight, eps): (&UnifiedTensor, f32),
         out: &UnifiedTensor,
     ) -> Result<(), String> {
+        self.delta_norm_with(
+            ctx,
+            rows,
+            (dims, taps),
+            (x, z),
+            (weight, eps, GateAct::Silu),
+            out,
+        )
+    }
+
+    /// [`delta_norm`](Self::delta_norm) with an explicit gate activation (`Silu` or
+    /// `Sigmoid`).
+    ///
+    /// # Errors
+    /// As [`delta_conv`](Self::delta_conv).
+    pub fn delta_norm_with(
+        &self,
+        ctx: &WgpuContext,
+        rows: &StateRows,
+        (dims, taps): (DeltaDims, usize),
+        (x, z): (&UnifiedTensor, &UnifiedTensor),
+        (weight, eps, act): (&UnifiedTensor, f32, GateAct),
+        out: &UnifiedTensor,
+    ) -> Result<(), String> {
         let all = rows.rows * dims.value_heads * dims.value_dim;
         holds("the norm's input", x, all)?;
         holds("the norm's gate", z, all)?;
@@ -331,7 +531,14 @@ impl ComputeEngine {
         holds("the norm's output", out, all)?;
         let kernels = self.delta_row_kernels(ctx, dims, taps)?;
         let heads = to_u32(dims.value_heads)?;
-        let params = uniform(ctx, bytemuck::cast_slice(&[heads, eps.to_bits(), 0, 0]));
+        let gate_act = match act {
+            GateAct::Silu => 0u32,
+            GateAct::Sigmoid => 1u32,
+        };
+        let params = uniform(
+            ctx,
+            bytemuck::cast_slice(&[heads, eps.to_bits(), gate_act, 0]),
+        );
         self.run(
             ctx,
             &kernels.norm,
@@ -361,6 +568,20 @@ impl DeltaDims {
 mod tests {
     use super::*;
 
+    fn validate_wgsl(src: &str) {
+        let module = match naga::front::wgsl::parse_str(src) {
+            Ok(module) => module,
+            Err(e) => panic!("{}", e.emit_to_string(src)),
+        };
+        let mut validator = naga::valid::Validator::new(
+            naga::valid::ValidationFlags::all(),
+            naga::valid::Capabilities::IMMEDIATES,
+        );
+        if let Err(e) = validator.validate(&module) {
+            panic!("{}", e.emit_to_string(src));
+        }
+    }
+
     #[test]
     fn the_kernels_are_valid_with_and_without_immediates() {
         let dims = |key_dim, value_dim| DeltaDims {
@@ -375,20 +596,34 @@ mod tests {
             };
             for src in [shape.source(), immediate_params(&shape.source())] {
                 assert!(!src.contains("%DR_"), "a placeholder is left");
-                let module = match naga::front::wgsl::parse_str(&src) {
-                    Ok(module) => module,
-                    Err(e) => panic!("{}", e.emit_to_string(&src)),
-                };
-                let mut validator = naga::valid::Validator::new(
-                    naga::valid::ValidationFlags::all(),
-                    naga::valid::Capabilities::IMMEDIATES,
-                );
-                if let Err(e) = validator.validate(&module) {
-                    panic!("{}", e.emit_to_string(&src));
-                }
+                validate_wgsl(&src);
             }
         }
         assert!(DeltaShape::of(dims(130, 128), 4).is_err());
         assert!(DeltaShape::of(dims(512, 128), 4).is_err());
+    }
+
+    #[test]
+    fn ple_conv_rows_validates_with_and_without_immediates() {
+        for (taps, dilation) in [(4, 3), (4, 1), (2, 5)] {
+            let Ok(shape) = PleConvShape::of(taps, dilation) else {
+                panic!("no shape for {taps} taps and dilation {dilation}");
+            };
+            for src in [shape.source(), immediate_params(&shape.source())] {
+                assert!(!src.contains("%PC_"), "a placeholder is left");
+                validate_wgsl(&src);
+            }
+        }
+        assert!(PleConvShape::of(1, 3).is_err());
+        assert!(PleConvShape::of(4, 0).is_err());
+        assert!(PleConvShape::of(20, 8).is_err());
+    }
+
+    #[test]
+    fn ple_conv_rejects_overflowing_dimensions_before_multiplying() {
+        let huge_taps = usize::MAX / 4 + 1;
+        assert!(PleConvShape::of(huge_taps, 1).is_err());
+        assert!(ple_conv_sizes(1, huge_taps, 1, 4).is_err());
+        assert!(ple_conv_sizes(usize::MAX / 2 + 1, 4, 3, 4).is_err());
     }
 }

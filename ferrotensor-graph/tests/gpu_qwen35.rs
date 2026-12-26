@@ -102,6 +102,7 @@ fn logits(gpu: &Gpu, model: &Qwen35Model, ids: &[u32], chunk: usize, wanted: Wan
         context: ids.len(),
         chunk,
         dtype: DType::FP32,
+        max_states: None,
     };
     let mut cache = Conversations::new(model, &gpu.engine, limits).unwrap();
     let mut sequence = cache.begin(&gpu.engine, ids, ids.len()).unwrap().sequence;

@@ -51,6 +51,7 @@ impl BlockShape {
             self.head_dim / 4
         );
         include_str!("../../shaders/paged_blocks.wgsl")
+            .replace("\r\n", "\n")
             .replace("%PB_SHAPE%", &shape)
             .replace("%PB_QUERIES%\n", &self.queries())
             .replace("%PB_SCORES%\n", &self.scores())

@@ -516,3 +516,172 @@ fn rows_that_share_pages_attend_as_they_would_one_by_one() {
         assert!(err < 2e-3, "{err}");
     }
 }
+
+#[test]
+#[ignore = "needs a GPU"]
+fn paged_attention_selected_matches_dense_paged_attention_across_chunks() {
+    let (_lock, g) = gpu();
+    let (heads, kv_heads, head_dim) = (16usize, 2usize, 256usize);
+    for half in [false, true] {
+        let shape = [5, kv_heads, PAGE, head_dim];
+        let mk = |seed| {
+            let v = values(shape.iter().product(), seed);
+            if half {
+                UnifiedTensor::from_f32_as_f16(&g.ctx, &v, &shape)
+            } else {
+                UnifiedTensor::new(&g.ctx, &v, &shape)
+            }
+        };
+        let (k, v) = (mk(91), mk(92));
+        let pages_host: [u32; 3] = [4, 1, 3];
+        let pages_dev = UnifiedTensor::from_u32(&g.ctx, &pages_host, &[pages_host.len()]);
+        let q = UnifiedTensor::new(
+            &g.ctx,
+            &values(heads * head_dim, 93),
+            &[1, heads * head_dim],
+        );
+        for pos in [60usize, 300usize] {
+            let span = PagedSpan {
+                position: pos,
+                rows: 1,
+                first_page: 0,
+                pages: &pages_host[..pos / PAGE + 1],
+                block: false,
+            };
+            let rows = PagedRows::new(&g.ctx, &[span], None, (heads, head_dim)).unwrap();
+            let dense_out = UnifiedTensor::empty(&g.ctx, &[1, heads * head_dim]);
+            g.engine
+                .paged_attention(&g.ctx, &rows, &q, (&k, &v, kv_heads), &dense_out)
+                .unwrap();
+            let all_pos: Vec<u32> = (0..=pos as u32).collect();
+            let selected = UnifiedTensor::from_u32(&g.ctx, &all_pos, &[all_pos.len()]);
+            let sel_out = UnifiedTensor::empty(&g.ctx, &[1, heads * head_dim]);
+            g.engine
+                .paged_attention_selected(
+                    &g.ctx,
+                    (heads, kv_heads, head_dim),
+                    (&q, &sel_out),
+                    (&k, &v),
+                    (&selected, all_pos.len()),
+                    (&pages_dev, pos / PAGE + 1),
+                )
+                .unwrap();
+            let (want, got) = (read(&g.ctx, &dense_out), read(&g.ctx, &sel_out));
+            let err = want
+                .iter()
+                .zip(&got)
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0f32, f32::max);
+            assert!(err < 1e-4, "half {half} pos {pos}: max diff {err}");
+        }
+    }
+}
+
+#[test]
+#[ignore = "needs a GPU"]
+fn paged_attention_selected_guards_bounds_and_extreme_scores() {
+    let (_lock, g) = gpu();
+    let (heads, kv_heads, head_dim) = (1usize, 1usize, 4usize);
+
+    // Undersized V tensor and mismatched/empty KV shapes must fail on the host.
+    let k2 = UnifiedTensor::zeros(&g.ctx, &[2, kv_heads, PAGE, head_dim]);
+    let v1 = UnifiedTensor::zeros(&g.ctx, &[1, kv_heads, PAGE, head_dim]);
+    let k0 = UnifiedTensor::zeros(&g.ctx, &[0, kv_heads, PAGE, head_dim]);
+    let q_zero = UnifiedTensor::zeros(&g.ctx, &[1, heads * head_dim]);
+    let out = UnifiedTensor::zeros(&g.ctx, &[1, heads * head_dim]);
+    let sel_128 = UnifiedTensor::from_u32(&g.ctx, &[128u32], &[1]);
+    let pages_01 = UnifiedTensor::from_u32(&g.ctx, &[0u32, 1u32], &[2]);
+    assert!(g
+        .engine
+        .paged_attention_selected(
+            &g.ctx,
+            (heads, kv_heads, head_dim),
+            (&q_zero, &out),
+            (&k2, &v1),
+            (&sel_128, 1),
+            (&pages_01, 2),
+        )
+        .is_err());
+    assert!(g
+        .engine
+        .paged_attention_selected(
+            &g.ctx,
+            (heads, kv_heads, head_dim),
+            (&q_zero, &out),
+            (&k0, &k0),
+            (&sel_128, 1),
+            (&pages_01, 1),
+        )
+        .is_err());
+
+    // Logical num_pages = 1 must never read physical page 1 even though V holds it.
+    let mut k_host = vec![0.0f32; 2 * kv_heads * PAGE * head_dim];
+    let mut v_host = vec![0.0f32; 2 * kv_heads * PAGE * head_dim];
+    k_host[0] = 1.0;
+    v_host[..4].copy_from_slice(&[1.0, 2.0, 3.0, 4.0]);
+    let p1 = PAGE * head_dim;
+    k_host[p1] = 1.0;
+    v_host[p1..p1 + 4].copy_from_slice(&[10.0, 20.0, 30.0, 40.0]);
+    let k = UnifiedTensor::new(&g.ctx, &k_host, &[2, kv_heads, PAGE, head_dim]);
+    let v = UnifiedTensor::new(&g.ctx, &v_host, &[2, kv_heads, PAGE, head_dim]);
+    let out_iso = UnifiedTensor::zeros(&g.ctx, &[1, heads * head_dim]);
+    g.engine
+        .paged_attention_selected(
+            &g.ctx,
+            (heads, kv_heads, head_dim),
+            (&q_zero, &out_iso),
+            (&k, &v),
+            (&sel_128, 1),
+            (&pages_01, 1),
+        )
+        .unwrap();
+    assert_eq!(read(&g.ctx, &out_iso), vec![0.0, 0.0, 0.0, 0.0]);
+
+    // Out-of-range physical page id must also mask cleanly without NaN or OOB access.
+    let pages_bad = UnifiedTensor::from_u32(&g.ctx, &[99u32], &[1]);
+    let sel_0 = UnifiedTensor::from_u32(&g.ctx, &[0u32], &[1]);
+    let out_bad = UnifiedTensor::zeros(&g.ctx, &[1, heads * head_dim]);
+    g.engine
+        .paged_attention_selected(
+            &g.ctx,
+            (heads, kv_heads, head_dim),
+            (&q_zero, &out_bad),
+            (&k, &v),
+            (&sel_0, 1),
+            (&pages_bad, 1),
+        )
+        .unwrap();
+    assert_eq!(read(&g.ctx, &out_bad), vec![0.0, 0.0, 0.0, 0.0]);
+
+    // Single key with score -2e30 must return exact V (not 0/0 = NaN), single-chunk
+    // and multi-chunk with an all-masked first chunk.
+    let q_neg = UnifiedTensor::new(&g.ctx, &[-4.0e30, 0.0, 0.0, 0.0], &[1, heads * head_dim]);
+    let out_one = UnifiedTensor::zeros(&g.ctx, &[1, heads * head_dim]);
+    g.engine
+        .paged_attention_selected(
+            &g.ctx,
+            (heads, kv_heads, head_dim),
+            (&q_neg, &out_one),
+            (&k, &v),
+            (&sel_0, 1),
+            (&pages_01, 1),
+        )
+        .unwrap();
+    assert_eq!(read(&g.ctx, &out_one), vec![1.0, 2.0, 3.0, 4.0]);
+
+    let mut multi_sel = vec![256u32; 129];
+    multi_sel[128] = 0;
+    let sel_multi = UnifiedTensor::from_u32(&g.ctx, &multi_sel, &[multi_sel.len()]);
+    let out_multi = UnifiedTensor::zeros(&g.ctx, &[1, heads * head_dim]);
+    g.engine
+        .paged_attention_selected(
+            &g.ctx,
+            (heads, kv_heads, head_dim),
+            (&q_neg, &out_multi),
+            (&k, &v),
+            (&sel_multi, multi_sel.len()),
+            (&pages_01, 1),
+        )
+        .unwrap();
+    assert_eq!(read(&g.ctx, &out_multi), vec![1.0, 2.0, 3.0, 4.0]);
+}

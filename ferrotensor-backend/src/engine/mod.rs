@@ -83,12 +83,12 @@ pub use moe_route_gpu::{
 pub use moe_rows::{RowBatch, RowEntry};
 pub use muse_layer::{MuseHeads, MuseRows};
 pub use norm::LayerNormError;
-pub use paged::{PagedHeads, PagedRows, PagedSpan, PAGE};
+pub use paged::{PagedHeads, PagedRowSpan, PagedRows, PagedSpan, PAGE};
 pub use q4_lanes::{Q4LaneConfig, Q4LaneRows};
 pub use qwen4_attention::{
     qwen4_rope_table, Qwen4AttnArgs, Qwen4AttnPath, Qwen4AttnShape, QWEN4_MAX_HEAD_DIM,
 };
-pub use qwen4_index::{qwen4_index_rope, Qwen4IndexArgs, Qwen4IndexShape};
+pub use qwen4_index::{qwen4_index_rope, Qwen4IndexArgs, Qwen4IndexShape, Qwen4PagedIndexArgs};
 pub use qwen4_step::{
     DeltaCore, DeltaList, HyperKeep, HyperMixOut, HyperPending, HyperWeights, DELTA_CORE_ROWS,
     HYPER_MIX_ROWS,
@@ -691,14 +691,14 @@ pub struct ComputeEngine {
     /// first use.
     deepseek_text: std::sync::OnceLock<Result<deepseek_text::DeepseekTextKernels, String>>,
     /// The kernels of a Gated DeltaNet layer for the rows of many sequences.
-    delta_rows: delta_rows::BuiltDeltaRows,
+    delta_rows: delta_rows::DeltaRowPool,
     /// The kernels that choose the experts of many rows on the device.
     moe_picks: moe::PickCell,
     /// The kernels of a key-value cache in pages.
     paged: paged::PagedKernels,
-    /// The kernel that picks the best logits of a row; `None` inside when the device
-    /// refused it.
-    top_logits: std::sync::OnceLock<Option<Kernel>>,
+    /// The kernels that pick the best logits of a row; `None` inside when the device
+    /// refused them.
+    top_logits: std::sync::OnceLock<Option<top_logits::TopLogitsKernels>>,
     /// The convolution of a draft head, or why the device refused it.
     draft_conv: std::sync::OnceLock<Result<Kernel, String>>,
     /// The pass that rounds the inputs of a product to 8 bits, by the group size of the
@@ -903,7 +903,7 @@ impl ComputeEngine {
             fused_decode: std::sync::OnceLock::new(),
             muse_layer: std::sync::OnceLock::new(),
             deepseek_text: std::sync::OnceLock::new(),
-            delta_rows: delta_rows::BuiltDeltaRows::default(),
+            delta_rows: delta_rows::DeltaRowPool::default(),
             moe_picks: moe::PickCell::new(),
             paged: paged::PagedKernels::default(),
             top_logits: std::sync::OnceLock::new(),

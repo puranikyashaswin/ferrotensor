@@ -11,7 +11,7 @@
 mod gpu_lock;
 
 use ferrotensor_backend::{
-    ComputeEngine, DeltaDims, StateRows, StateSpan, UnifiedTensor, WgpuContext,
+    ComputeEngine, DeltaDims, GateAct, StateRows, StateSpan, UnifiedTensor, WgpuContext,
 };
 
 struct Rng(u64);
@@ -193,6 +193,7 @@ fn sequences_of_a_step_give_what_each_gives_alone() {
                     rows: step[s],
                     from: (at[s] > 0).then_some(places[s][0]),
                     to: places[s][1],
+                    prev_tokens: [0; 2],
                 })
                 .collect();
             let rows = StateRows::new(&ctx, &spans).unwrap();
@@ -256,6 +257,7 @@ fn a_place_belongs_to_one_sequence() {
         rows: 1,
         from: None,
         to: place,
+        prev_tokens: [0; 2],
     };
     let after = |from: u32, to: u32| StateSpan {
         from: Some(from),
@@ -267,4 +269,153 @@ fn a_place_belongs_to_one_sequence() {
     assert_eq!(StateRows::new(&ctx, &[span(1), span(0)]).unwrap().len(), 2);
     let two = StateRows::new(&ctx, &[after(0, 1), after(3, 2)]);
     assert_eq!(two.unwrap().len(), 2);
+}
+
+#[test]
+#[ignore = "needs a GPU"]
+fn sigmoid_gate_norm_and_dilated_ple_conv_rows_match_reference() {
+    let _lock = gpu_lock::lock();
+    let ctx = pollster::block_on(WgpuContext::new());
+    let engine = ComputeEngine::new(&ctx);
+    let mut rng = Rng(99);
+    let dims = DeltaDims {
+        key_heads: 2,
+        value_heads: 4,
+        key_dim: 16,
+        value_dim: 16,
+    };
+    let rows = 5;
+    let width = dims.value_heads * dims.value_dim;
+    let x_vec = rng.vec(rows * width, 2.0);
+    let z_vec = rng.vec(rows * width, 2.5);
+    let w_vec = rng.vec(dims.value_dim, 1.0);
+    let state_rows = StateRows::new(
+        &ctx,
+        &[StateSpan {
+            rows,
+            from: None,
+            to: 0,
+            prev_tokens: [1, 1],
+        }],
+    )
+    .unwrap();
+    let x = UnifiedTensor::new(&ctx, &x_vec, &[rows, width]);
+    let z = UnifiedTensor::new(&ctx, &z_vec, &[rows, width]);
+    let w = UnifiedTensor::new(&ctx, &w_vec, &[dims.value_dim]);
+    let out = UnifiedTensor::empty(&ctx, &[rows, width]);
+    engine
+        .delta_norm_with(
+            &ctx,
+            &state_rows,
+            (dims, 4),
+            (&x, &z),
+            (&w, EPS, GateAct::Sigmoid),
+            &out,
+        )
+        .unwrap();
+    let got = pollster::block_on(out.to_vec(&ctx)).unwrap();
+    for r in 0..rows {
+        for h in 0..dims.value_heads {
+            let off = (r * dims.value_heads + h) * dims.value_dim;
+            let mean: f64 = x_vec[off..off + dims.value_dim]
+                .iter()
+                .map(|&v| f64::from(v) * f64::from(v))
+                .sum::<f64>()
+                / dims.value_dim as f64;
+            let inv = 1.0 / (mean + f64::from(EPS)).sqrt();
+            for j in 0..dims.value_dim {
+                let sig = 1.0 / (1.0 + (-f64::from(z_vec[off + j])).exp());
+                let want = f64::from(w_vec[j]) * f64::from(x_vec[off + j]) * inv * sig;
+                assert!((f64::from(got[off + j]) - want).abs() < 2e-5);
+            }
+        }
+    }
+
+    // Dilated causal convolution (taps = 4, dilation = 3) over 3 interleaved sequences.
+    let (taps, dilation, channels) = (4usize, 3usize, 512usize);
+    let span_len = (taps - 1) * dilation;
+    let conv_w = rng.vec(taps * channels, 0.7);
+    let seq_lens = [19usize, 7, 14];
+    let seq_inputs: Vec<Vec<f32>> = seq_lens
+        .iter()
+        .map(|&n| rng.vec(n * channels, 1.5))
+        .collect();
+    let want: Vec<Vec<f64>> = seq_inputs
+        .iter()
+        .zip(&seq_lens)
+        .map(|(inp, &n)| {
+            let mut ref_out = vec![0.0f64; n * channels];
+            for t in 0..n {
+                for c in 0..channels {
+                    let mut acc = 0.0f64;
+                    for k in 0..taps {
+                        let lag = (taps - 1 - k) * dilation;
+                        let val = if t >= lag {
+                            f64::from(inp[(t - lag) * channels + c])
+                        } else {
+                            0.0
+                        };
+                        acc += f64::from(conv_w[k * channels + c]) * val;
+                    }
+                    ref_out[t * channels + c] = silu(acc);
+                }
+            }
+            ref_out
+        })
+        .collect();
+    let weight = UnifiedTensor::new(&ctx, &conv_w, &[taps, channels]);
+    let state = UnifiedTensor::new(
+        &ctx,
+        &vec![9.0f32; 6 * span_len * channels],
+        &[6, span_len, channels],
+    );
+    let mut places = [[0u32, 1], [2, 3], [4, 5]];
+    let mut at = [0usize; 3];
+    for step in [[5usize, 2, 0], [1, 5, 8], [13, 0, 6]] {
+        let active: Vec<usize> = (0..3).filter(|&s| step[s] > 0).collect();
+        let spans: Vec<StateSpan> = active
+            .iter()
+            .map(|&s| StateSpan {
+                rows: step[s],
+                from: (at[s] > 0).then_some(places[s][0]),
+                to: places[s][1],
+                prev_tokens: [1, 1],
+            })
+            .collect();
+        let srows = StateRows::new(&ctx, &spans).unwrap();
+        let total_rows = srows.len();
+        let parts: Vec<_> = active
+            .iter()
+            .map(|&s| (seq_inputs[s].as_slice(), at[s], at[s] + step[s]))
+            .collect();
+        let x_step = UnifiedTensor::new(&ctx, &joined(&parts, channels), &[total_rows, channels]);
+        let out_step = UnifiedTensor::empty(&ctx, &[total_rows, channels]);
+        for _ in 0..2 {
+            engine
+                .ple_conv_rows(
+                    &ctx,
+                    &srows,
+                    (taps, dilation, channels),
+                    (&x_step, &weight),
+                    &state,
+                    &out_step,
+                )
+                .unwrap();
+        }
+        let got = pollster::block_on(out_step.to_vec(&ctx)).unwrap();
+        let mut row = 0;
+        for &s in &active {
+            for t in at[s]..at[s] + step[s] {
+                for c in 0..channels {
+                    let diff =
+                        (f64::from(got[row * channels + c]) - want[s][t * channels + c]).abs();
+                    assert!(diff < 2e-5, "seq {s} t {t} c {c}: diff {diff}");
+                }
+                row += 1;
+            }
+            at[s] += step[s];
+            places[s].reverse();
+        }
+    }
+    assert_eq!(at, seq_lens);
 }

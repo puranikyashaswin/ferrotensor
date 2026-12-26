@@ -54,7 +54,15 @@ impl Layout {
                 None => kinds.push((*shape, vec![i])),
             }
         }
-        let size = |shape: &LayerShape| (shape.kv_heads, shape.head_dim, shape.device);
+        let size = |shape: &LayerShape| {
+            (
+                shape.kv_heads,
+                shape.head_dim,
+                shape.device,
+                shape.draft,
+                shape.page_aux_f32,
+            )
+        };
         let mut layout = Self {
             groups: Vec::new(),
             shapes: Vec::new(),
@@ -79,6 +87,7 @@ impl Layout {
                 layout.groups.push(Group {
                     window: shape.window.map(|w| w as usize),
                     pool,
+                    draft: shape.draft,
                 });
                 layout.shapes.push(*shape);
             }
@@ -96,7 +105,61 @@ impl Layout {
         limits: &CacheLimits,
         (bytes, most): (&[u64], &[usize]),
         kept: &[usize],
+        has_states: bool,
         need: impl Fn(usize) -> Vec<usize>,
+    ) -> Option<(Vec<usize>, usize)> {
+        if has_states && bytes.len() > 1 {
+            if let Some(max_states) = limits.max_states {
+                if max_states < 2 {
+                    return None;
+                }
+                let last = bytes.len() - 1;
+                let state_cap = max_states.min(most[last]);
+                let state_taken = (state_cap as u64).saturating_mul(bytes[last]);
+                if state_cap >= 2 && state_taken < limits.bytes {
+                    let kv_limits = CacheLimits {
+                        bytes: limits.bytes - state_taken,
+                        max_states: None,
+                        ..*limits
+                    };
+                    let kv_need = |c| {
+                        let mut n = need(c);
+                        n.pop();
+                        n
+                    };
+                    let kv_divided = Self::divide_proportional(
+                        &kv_limits,
+                        (&bytes[..last], &most[..last]),
+                        &kept[..last],
+                        &kv_need,
+                    );
+                    if let Some((mut caps, context)) = kv_divided {
+                        caps.push(state_cap);
+                        return Some((caps, context));
+                    }
+                }
+            }
+        }
+        if has_states && matches!(limits.max_states, Some(max_states) if max_states < 2) {
+            return None;
+        }
+        let (mut caps, _) = Self::divide_proportional(limits, (bytes, most), kept, &need)?;
+        if has_states {
+            if let (Some(max_states), Some(last_cap)) = (limits.max_states, caps.last_mut()) {
+                *last_cap = (*last_cap).min(max_states);
+            }
+        }
+        let context = longest(limits.context, |context| {
+            need(context).iter().zip(&caps).all(|(n, cap)| n <= cap)
+        });
+        (context > 0).then_some((caps, context))
+    }
+
+    fn divide_proportional(
+        limits: &CacheLimits,
+        (bytes, most): (&[u64], &[usize]),
+        kept: &[usize],
+        need: &dyn Fn(usize) -> Vec<usize>,
     ) -> Option<(Vec<usize>, usize)> {
         let with_kept = |context: usize| -> Vec<usize> {
             let need = need(context);
@@ -159,6 +222,8 @@ mod tests {
             head_dim: 128,
             window,
             device: 0,
+            draft: false,
+            page_aux_f32: 0,
         }
     }
 
@@ -188,7 +253,11 @@ mod tests {
     #[test]
     fn layers_with_and_without_a_window_share_a_pool() {
         let layout = Layout::new(&muse());
-        let group = |window, pool| Group { window, pool };
+        let group = |window, pool| Group {
+            window,
+            pool,
+            draft: false,
+        };
         let local = group(Some(2048), 0);
         assert_eq!(
             layout.groups,
@@ -235,12 +304,14 @@ mod tests {
             context: 1 << 20,
             chunk: 2048,
             dtype: DType::FP16,
+            max_states: None,
         };
         let sized = PageBook::new(&layout.groups, &[0; 2], limits.chunk);
-        let (caps, context) = Layout::divide(&limits, (&bytes, &[usize::MAX; 2]), &[0; 2], |c| {
-            sized.need(c)
-        })
-        .expect("room");
+        let (caps, context) =
+            Layout::divide(&limits, (&bytes, &[usize::MAX; 2]), &[0; 2], false, |c| {
+                sized.need(c)
+            })
+            .expect("room");
         assert!(context > 400_000, "{context}");
         let taken: u64 = caps.iter().zip(&bytes).map(|(&n, b)| n as u64 * b).sum();
         assert!(
@@ -295,11 +366,12 @@ mod tests {
             context: 100_000,
             chunk: 256,
             dtype: DType::FP16,
+            max_states: None,
         };
         let page: Vec<u64> = vec![1_703_936, 2_621_440];
         let most = [usize::MAX; 2];
         let need = |c| sized.need(c);
-        let divide = |bytes| Layout::divide(&limits(bytes), (&page, &most), &[0; 2], need);
+        let divide = |bytes| Layout::divide(&limits(bytes), (&page, &most), &[0; 2], false, need);
         // A page of every group is 4 of the first pool and one of the second.
         assert_eq!(divide(9_000_000), None);
         let (caps, context) = divide(10_000_000).expect("a page");
@@ -309,7 +381,105 @@ mod tests {
             context: 300,
             ..limits(1 << 40)
         };
-        let divided = Layout::divide(&short, (&page, &most), &[0; 2], need);
+        let divided = Layout::divide(&short, (&page, &most), &[0; 2], false, need);
         assert_eq!(divided.expect("room").1, 300);
+    }
+
+    #[test]
+    fn max_states_assigns_remaining_budget_to_qwen4_kv_and_draft_pools() {
+        let main = LayerShape {
+            heads: 16,
+            kv_heads: 2,
+            head_dim: 256,
+            window: None,
+            device: 0,
+            draft: false,
+            page_aux_f32: 32 * 128,
+        };
+        let mtp = LayerShape {
+            draft: true,
+            ..main
+        };
+        let mut layers = vec![main; 10];
+        layers.push(mtp);
+        let layout = Layout::new(&layers);
+        assert_eq!(layout.groups.len(), 2);
+        assert!(!layout.groups[0].draft && layout.groups[1].draft);
+        assert_eq!(layout.pools[0].1, 10);
+        assert_eq!(layout.pools[1].1, 1);
+
+        let state_bytes = 66_213_888u64;
+        let bytes = vec![
+            main.page_bytes(DType::FP16) * 10,
+            mtp.page_bytes(DType::FP16),
+            state_bytes,
+        ];
+        assert_eq!(bytes[0] + bytes[1], 3_063_808);
+        let book = PageBook::new(&layout.groups, &[0; 3], 1024).with_states();
+        for (max_states, want_pages) in [(5, 3656), (16, 3418), (80, 2035)] {
+            let limits = CacheLimits {
+                bytes: 11_000 * (1 << 20),
+                context: 1_048_576,
+                chunk: 1024,
+                dtype: DType::FP16,
+                max_states: Some(max_states),
+            };
+            let (caps, _) =
+                Layout::divide(&limits, (&bytes, &[usize::MAX; 3]), &[0, 0, 3], true, |c| {
+                    book.need(c)
+                })
+                .expect("room");
+            assert_eq!(caps, vec![want_pages, want_pages, max_states]);
+        }
+    }
+
+    #[test]
+    fn max_states_below_two_is_rejected_for_stateful_layouts() {
+        let main = LayerShape {
+            heads: 16,
+            kv_heads: 2,
+            head_dim: 256,
+            window: None,
+            device: 0,
+            draft: false,
+            page_aux_f32: 0,
+        };
+        let layout = Layout::new(&[main]);
+        let bytes = vec![main.page_bytes(DType::FP16), 64 << 20];
+        let book = PageBook::new(&layout.groups, &[0; 2], 256).with_states();
+        for bad in [0, 1] {
+            let limits = CacheLimits {
+                bytes: 16 << 30,
+                context: 4096,
+                chunk: 256,
+                dtype: DType::FP16,
+                max_states: Some(bad),
+            };
+            assert_eq!(
+                Layout::divide(&limits, (&bytes, &[usize::MAX; 2]), &[0, 3], true, |c| {
+                    book.need(c)
+                }),
+                None,
+                "max_states={bad} must be rejected"
+            );
+        }
+        // Single-pool stateful layout path as well.
+        let single_bytes = vec![64 << 20];
+        assert_eq!(
+            Layout::divide(
+                &CacheLimits {
+                    bytes: 16 << 30,
+                    context: 4096,
+                    chunk: 256,
+                    dtype: DType::FP16,
+                    max_states: Some(1),
+                },
+                (&single_bytes, &[usize::MAX]),
+                &[3],
+                true,
+                |_| vec![2],
+            ),
+            None
+        );
     }
 }

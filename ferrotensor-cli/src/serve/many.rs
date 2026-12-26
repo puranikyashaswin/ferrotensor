@@ -11,7 +11,7 @@
 //! that starts alike.
 
 use super::drafting::{Curve, Drafted, Drafting};
-use super::format::{ChatFormat, Piece, Prompted, ReplyReader};
+use super::format::{ChatFormat, Piece, Prompted, ReplyReader, Schemas, SpecialTag};
 use super::{
     fit_reply, send_api_error, ApiError, ApiResult, ChatRequest, IdGenerator, ReplyTransport,
     CLIENT_CHECK_TOKENS, QUEUE_DEPTH, REPLY_WRITE_TIMEOUT,
@@ -117,6 +117,8 @@ pub(super) struct Desk {
     builtin: Option<ChatTemplate>,
     /// The token that starts a turn, if the model has one.
     turn: Option<u32>,
+    /// Qwen4 tagged reply marker tokens when using the Qwen4 chat template.
+    qwen4_tags: Option<Vec<SpecialTag>>,
     /// The most positions of a conversation.
     context: usize,
     ids: IdGenerator,
@@ -137,17 +139,23 @@ impl Desk {
             format,
             builtin,
             turn,
+            qwen4_tags: None,
             context,
             ids,
         }
     }
 
+    pub(super) fn with_qwen4(mut self, tags: Vec<SpecialTag>) -> Self {
+        self.qwen4_tags = Some(tags);
+        self
+    }
+
     fn encode(&self, prompt: &str) -> ApiResult<Vec<u32>> {
-        // A released template writes the first token of the prompt itself.
-        let ids = match (&self.format, self.builtin) {
-            (Some(_), _) => self.tokenizer.encode_continuation(prompt),
-            (None, Some(t)) => self.tokenizer.encode_templated(t, prompt),
-            (None, None) => self.tokenizer.encode(prompt),
+        // A released template or the Qwen4 template writes the start token itself.
+        let ids = match (&self.format, self.builtin, self.qwen4_tags.is_some()) {
+            (Some(_), _, _) | (_, _, true) => self.tokenizer.encode_continuation(prompt),
+            (None, Some(t), false) => self.tokenizer.encode_templated(t, prompt),
+            (None, None, false) => self.tokenizer.encode(prompt),
         };
         ids.map_err(|e| ApiError::new(500, e))
     }
@@ -201,9 +209,17 @@ impl Desk {
             text: request.prompt.clone(),
             schemas: request.tools.clone(),
         };
-        let reader = match &self.format {
-            Some(format) => format.reader(&prompted, &self.tokenizer),
-            None => ReplyReader::plain(&self.tokenizer),
+        let reader = match (&self.format, &self.qwen4_tags) {
+            (Some(format), _) => format.reader(&prompted, &self.tokenizer),
+            (None, Some(tags)) => {
+                let schemas = request
+                    .schemas
+                    .clone()
+                    .map(|s| Schemas::from_map(s.into_map()))
+                    .unwrap_or_default();
+                ReplyReader::tagged(&self.tokenizer, schemas, tags.clone())
+            }
+            (None, None) => ReplyReader::plain(&self.tokenizer),
         };
         let transport = ReplyTransport::open(&mut stream, request, self.ids.next());
         let written = transport.and_then(|transport| {
@@ -434,6 +450,28 @@ impl Floor<'_> {
                 Err(_) => break,
             }
         }
+        if !sequences.is_empty() {
+            let ask = TopAsk {
+                values: 1,
+                temperature: 1.0,
+            };
+            let asks = vec![ask; sequences.len()];
+            let mut parts: Vec<Part<'_>> = sequences
+                .iter_mut()
+                .map(|sequence| Part {
+                    sequence,
+                    ids: &[0],
+                    logits: Wanted::Last,
+                })
+                .collect();
+            self.forward(&mut parts, &asks)?;
+            drop(parts);
+            for sequence in &mut sequences {
+                self.cache
+                    .advance_model(self.model, self.engine, sequence, &[0])?;
+            }
+            self.model.clear_verification_scratch();
+        }
         let (mut pass, most) = (Curve::default(), sequences.len());
         let blocks = std::iter::successors(Some(1), |n| Some(2 * n));
         for n in blocks.take_while(|n| *n <= most) {
@@ -513,6 +551,7 @@ impl Floor<'_> {
     /// # Errors
     /// `error`, when the device is `lost` or does not even give back a number.
     fn give_up(&mut self, running: &mut Vec<Running>, error: &str, lost: bool) -> Result<()> {
+        self.model.clear_verification_scratch();
         let probe = || {
             let one = UnifiedTensor::from_u32(self.ctx, &[1], &[1]);
             pollster::block_on(one.to_vec(self.ctx))
@@ -666,6 +705,9 @@ impl Floor<'_> {
     ) -> Result<Vec<Vec<Proposal>>> {
         let last: Vec<u32> = blocks.iter().map(|(_, id)| *id).collect();
         let out = self.cache.draft(drafter, self.engine, blocks)?;
+        if out.is_empty() {
+            return Ok(vec![Vec::new(); last.len()]);
+        }
         let routed = self.engine.coop_matmul_active();
         let counter = self.engine.coop_overflow_counter().filter(|_| routed);
         let read: Vec<&UnifiedTensor> = out.iter().chain(counter).collect();
@@ -824,7 +866,15 @@ impl Floor<'_> {
                 }
             }
             if *wanted == Wanted::All {
-                self.cache.advance(&mut run.sequence, &ids[..new.len()]);
+                if let Err(e) = self.cache.advance_model(
+                    self.model,
+                    self.engine,
+                    &mut run.sequence,
+                    &ids[..new.len()],
+                ) {
+                    self.model.clear_verification_scratch();
+                    return Err(e.into());
+                }
                 let checked = &proposals[*i];
                 let right = new.len() - 1;
                 run.end.accepted += right;
@@ -842,6 +892,7 @@ impl Floor<'_> {
             }
             tokens.push((*i, new));
         }
+        self.model.clear_verification_scratch();
         Ok(tokens)
     }
 
@@ -905,6 +956,7 @@ impl Floor<'_> {
         if let Some(cap) = self.model.logit_cap() {
             values.iter_mut().for_each(|x| *x = cap * (*x / cap).tanh());
         }
+        ferrotensor_graph::qwen4::reject_nan_logits(&values).map_err(|e| e.0)?;
         Ok(values)
     }
 
@@ -1031,6 +1083,8 @@ mod tests {
                 head_dim: 8,
                 window: None,
                 device: 0,
+                draft: false,
+                page_aux_f32: 0,
             }])
         }
 
@@ -1121,6 +1175,7 @@ mod tests {
             context: 1000,
             chunk: 256,
             dtype: DType::FP32,
+            max_states: None,
         };
         Floor {
             model,

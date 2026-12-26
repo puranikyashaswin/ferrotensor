@@ -5063,7 +5063,8 @@ fn embedding_gather_table_reads_f16_rows_exactly_and_zeros_past_the_table() {
     };
     assert!(g.engine.embedding_gather_ready(&g.ctx, DType::FP16));
     assert!(g.engine.embedding_gather_ready(&g.ctx, DType::FP32));
-    assert!(!g.engine.embedding_gather_ready(&g.ctx, DType::Q4));
+    assert!(g.engine.embedding_gather_ready(&g.ctx, DType::Q4));
+    assert!(!g.engine.embedding_gather_ready(&g.ctx, DType::Q8));
     let out = UnifiedTensor::empty(&g.ctx, &[n, hidden]);
     g.engine
         .embedding_gather_table(&g.ctx, &half_table, &id_buf, &out)
@@ -5075,6 +5076,27 @@ fn embedding_gather_table_reads_f16_rows_exactly_and_zeros_past_the_table() {
         .embedding_gather_table(&g.ctx, &upload(&table, &[vocab, hidden]), &id_buf, &out)
         .unwrap();
     assert_eq!(bits(&read(&out)), bits(&want(&table)), "f32 table");
+
+    let q4_group = ferrotensor_backend::q4::Q4Group::DEFAULT;
+    let q4_words = ferrotensor_backend::q4::quantize_rows(&table, vocab, hidden, q4_group).unwrap();
+    let q4_table =
+        UnifiedTensor::from_q4_words(&g.ctx, &q4_words, [hidden, vocab], q4_group).unwrap();
+    let q4_deq = ferrotensor_backend::q4::dequantize(&q4_words, hidden, vocab, q4_group);
+    let mut q4_rows_major = vec![0.0f32; vocab * hidden];
+    for id in 0..vocab {
+        for c in 0..hidden {
+            q4_rows_major[id * hidden + c] = q4_deq[c * vocab + id];
+        }
+    }
+    let out = UnifiedTensor::empty(&g.ctx, &[n, hidden]);
+    g.engine
+        .embedding_gather_table(&g.ctx, &q4_table, &id_buf, &out)
+        .unwrap();
+    let got_q4 = read(&out);
+    let want_q4 = want(&q4_rows_major);
+    for (a, b) in got_q4.iter().zip(&want_q4) {
+        assert!((a - b).abs() <= 1e-6, "q4 table: {a} vs {b}");
+    }
 
     let bad_out = UnifiedTensor::zeros_f16(&g.ctx, &[n, hidden]);
     assert!(g

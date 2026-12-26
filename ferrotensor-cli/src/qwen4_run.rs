@@ -343,7 +343,7 @@ fn gpu_memory(
 }
 
 /// The memory of the selected adapter.
-fn selected_gpu_memory(flags: &Qwen4RunArgs) -> GpuMemory {
+pub(crate) fn selected_gpu_memory(flags: &Qwen4RunArgs) -> GpuMemory {
     let adapter = ferrotensor_backend::adapters::list_adapters()
         .into_iter()
         .find(|a| a.selected);
@@ -420,7 +420,7 @@ pub(crate) struct Sizing {
 /// Bytes `--hyper-q4` takes off the dense core of `pack`: the low-rank
 /// matrices of the hyper-connections go from 16 bits a value to 4.5 (a
 /// 4-bit code, and an f16 scale and minimum per 64 values).
-fn hyper_q4_saving(pack: &Q4Pack) -> u64 {
+pub(crate) fn hyper_q4_saving(pack: &Q4Pack) -> u64 {
     pack.tensor_names()
         .filter(|name| {
             name.ends_with("input_mix_weight_down.weight")
@@ -1163,7 +1163,7 @@ pub(crate) fn sidecar_path(input: &Qwen4Input, flags: &Qwen4RunArgs) -> Option<P
 /// Bytes the dense core grows by with `sidecar`: its matrices at 8.5 bits a
 /// weight in place of 4.5. A shared expert is held as f16, because the
 /// expert kernel reads 4-bit and f16 slots only.
-fn sidecar_extra_bytes(sidecar: &Q8Sidecar) -> u64 {
+pub(crate) fn sidecar_extra_bytes(sidecar: &Q8Sidecar) -> u64 {
     sidecar
         .tensor_names()
         .filter_map(|name| {

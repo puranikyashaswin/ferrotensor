@@ -273,6 +273,17 @@ impl HyperConnection {
         self.streams
     }
 
+    /// Bytes of the connection's weights on the device.
+    pub(crate) fn weight_bytes(&self) -> u64 {
+        let mut total = self.norm.size_in_bytes()
+            + self.down.weight().size_in_bytes()
+            + self.up.weight().size_in_bytes();
+        if let Some(inject) = &self.inject {
+            total += inject.weight().size_in_bytes();
+        }
+        total
+    }
+
     /// [`mix`](Self::mix) on the streams of a step, one row per token, together
     /// with the combine that waits in them. The bits of a row are those of the
     /// combine followed by the mix for that token alone.

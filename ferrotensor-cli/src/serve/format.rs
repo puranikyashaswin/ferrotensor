@@ -294,6 +294,10 @@ impl ChatFormat {
 pub(super) struct Schemas(HashMap<String, HashMap<String, String>>);
 
 impl Schemas {
+    pub(super) fn from_map(map: HashMap<String, HashMap<String, String>>) -> Self {
+        Self(map)
+    }
+
     fn from_tools(tools: &[Value]) -> Self {
         let mut functions = HashMap::new();
         for tool in tools {
@@ -393,11 +397,19 @@ impl Detokenizer {
     }
 }
 
+/// Special tag token re-inserted verbatim when the tokenizer omits it during decode.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct SpecialTag {
+    pub(super) id: u32,
+    pub(super) text: &'static str,
+}
+
 /// Splits the tokens of a reply into [`Piece`]s.
 pub(super) struct ReplyReader {
     tokenizer: Arc<Tokenizer>,
     text: Detokenizer,
     schemas: Schemas,
+    special: Vec<SpecialTag>,
     state: State,
 }
 
@@ -414,7 +426,28 @@ impl ReplyReader {
             tokenizer: Arc::clone(tokenizer),
             text: Detokenizer::default(),
             schemas: Schemas::default(),
+            special: Vec::new(),
             state: State::Plain,
+        }
+    }
+
+    /// A reader that parses `<think>` reasoning and `<tool_call>` blocks while
+    /// preserving any token IDs in `special` that the tokenizer drops on decode.
+    pub(super) fn tagged(
+        tokenizer: &Arc<Tokenizer>,
+        schemas: Schemas,
+        special: Vec<SpecialTag>,
+    ) -> Self {
+        Self {
+            tokenizer: Arc::clone(tokenizer),
+            text: Detokenizer::default(),
+            schemas,
+            special,
+            state: State::Tagged(Tagged {
+                inside: Inside::Text,
+                held: String::new(),
+                trim: true,
+            }),
         }
     }
 
@@ -426,6 +459,12 @@ impl ReplyReader {
                 Ok(plain(text))
             }
             State::Tagged(tagged) => {
+                if let Some(tag) = self.special.iter().find(|tag| tag.id == id) {
+                    let rest = self.text.finish(&self.tokenizer)?;
+                    let mut pieces = tagged.push(&rest, &self.schemas);
+                    pieces.extend(tagged.push(tag.text, &self.schemas));
+                    return Ok(pieces);
+                }
                 let text = self.text.push(&self.tokenizer, id)?;
                 Ok(tagged.push(&text, &self.schemas))
             }

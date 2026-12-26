@@ -188,6 +188,7 @@ fn check(what: &str, gpu: &Gpu, model: &dyn PagedModel, whole: Whole<'_>, vocab:
             context: 600,
             chunk,
             dtype,
+            max_states: None,
         };
         let mut cache = Conversations::new(model, &gpu.engine, limits).unwrap();
         let on = (gpu, model, &whole as Whole<'_>);
@@ -313,6 +314,7 @@ fn qwen35_side_by_side(gpu: &Gpu, dir: &Path) {
         context: 600,
         chunk: 1000,
         dtype: DType::FP32,
+        max_states: None,
     };
     let whole = |ids: &[u32]| {
         let mut cache = Conversations::new(&model, &gpu.engine, limits(64 << 20)).unwrap();
@@ -471,6 +473,7 @@ fn draft_cache(gpu: &Gpu, model: &DraftedMuse, dtype: DType) -> Conversations {
         context: 400,
         chunk: 256,
         dtype,
+        max_states: None,
     };
     Conversations::new(model, &gpu.engine, limits).unwrap()
 }

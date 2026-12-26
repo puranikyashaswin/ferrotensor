@@ -28,6 +28,7 @@ use ferrotensor_loader::q4pack::Q4Rows;
 use ferrotensor_loader::qwen4_config::{Qwen4Config, Qwen4LayerKind};
 pub use late::LateStats;
 use late::{LateBuffers, LatePass};
+pub(super) use mtp::expert_rows as mtp_expert_rows;
 pub use mtp::{MtpChainOptions, MtpTimes};
 use one_stop::OneStop;
 use resident::Resident;
@@ -128,7 +129,7 @@ impl Default for Qwen4Options {
 
 /// What loading one expert read from the source.
 #[derive(Clone, Copy, Debug, Default)]
-struct ReadCost {
+pub(super) struct ReadCost {
     /// Bytes of expert data the source gave.
     bytes: u64,
     /// Time inside the source's read (with the host decode, for a source
@@ -138,7 +139,7 @@ struct ReadCost {
 
 /// Writes expert `expert` of layer `layer` into `slot`: the entry of the pack
 /// as it is for q4 slots, else the values decoded on the host as f16.
-fn load_expert(
+pub(super) fn load_expert(
     ctx: &WgpuContext,
     source: &dyn Qwen4Source,
     slots: &ExpertSlots,
@@ -832,7 +833,7 @@ fn attention_block_noting(
 
 /// One hyper-connection of the tensors under `name`; `inject` is whether it
 /// has the combine weight (all but the final mixers).
-fn load_hc(
+pub(super) fn load_hc(
     ctx: &WgpuContext,
     source: &dyn Qwen4Source,
     config: &Qwen4Config,
@@ -908,7 +909,10 @@ impl MoeLayer {
 
 /// Rejects NaN logits already read back on the host so a NaN router logit on the
 /// GPU-routed path stops generation with an error instead of returning garbage.
-pub(super) fn reject_nan_logits(logits: &[f32]) -> Result<(), Qwen4Error> {
+///
+/// # Errors
+/// Returns a [`Qwen4Error`] when any value in `logits` is `NaN`.
+pub fn reject_nan_logits(logits: &[f32]) -> Result<(), Qwen4Error> {
     if logits.iter().any(|v| v.is_nan()) {
         return Err(Qwen4Error(
             "a router or head logit produced NaN".to_string(),
@@ -1254,7 +1258,7 @@ impl Qwen4Model {
     /// The shared expert of layer prefix `p` in one slot: the 4-bit matrices of
     /// the pack as they are when it has them (a quarter of the f16 bytes),
     /// else the values decoded as f16.
-    fn build_shared(
+    pub(super) fn build_shared(
         ctx: &WgpuContext,
         config: &Qwen4Config,
         source: &dyn Qwen4Source,

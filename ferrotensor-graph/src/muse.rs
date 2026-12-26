@@ -343,7 +343,7 @@ impl MuseBlock {
         engine: &ComputeEngine,
         joined: &MuseJoined,
         normed: &Tensor,
-        LayerStep { rows, cache }: LayerStep<'_>,
+        LayerStep { rows, cache, .. }: LayerStep<'_>,
     ) -> Tensor {
         let (ctx, attn) = (&normed.ctx, &self.attn);
         let layout = MuseRows {

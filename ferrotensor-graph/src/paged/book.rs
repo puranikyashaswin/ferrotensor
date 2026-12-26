@@ -70,9 +70,21 @@ pub struct Group {
     pub window: Option<usize>,
     /// The pool that its pages come from.
     pub pool: usize,
+    /// Whether this group lags the main sequence by 1 position (as an autoregressive
+    /// draft head whose position `p` pairs `(streams_p, token_{p+1})`).
+    pub draft: bool,
 }
 
 impl Group {
+    /// Positions filled in this group when the sequence holds `len` tokens.
+    fn filled_len(self, len: usize) -> usize {
+        if self.draft {
+            len.saturating_sub(1)
+        } else {
+            len
+        }
+    }
+
     /// The first page that a row at position `next` sees, or needs to keep.
     fn first_page(self, next: usize, slack: usize) -> usize {
         match self.window {
@@ -84,7 +96,7 @@ impl Group {
     /// The most pages a sequence of `total` positions owns that runs at most
     /// `chunk` of them in a step.
     fn most(self, total: usize, chunk: usize) -> usize {
-        let all = total.div_ceil(PAGE);
+        let all = self.filled_len(total).div_ceil(PAGE);
         match self.window {
             Some(window) => all.min((window + chunk).div_ceil(PAGE) + 1 + SLACK),
             None => all,
@@ -145,6 +157,9 @@ pub struct Sequence {
     states: Option<[u32; 2]>,
     /// The tokens that the one has gone through, and the other.
     seen: [usize; 2],
+    /// Verification scratch generation saved by the most recent `run()` when this
+    /// sequence ran with `Wanted::All` and more than one token.
+    verify_gen: Option<u64>,
     /// The pages reserved for it in each pool.
     reserved: Vec<usize>,
     /// The tokens of its prompt.
@@ -188,6 +203,21 @@ impl Sequence {
     /// Takes note that a step with `rows` more tokens has made the state after them.
     pub(super) fn ran(&mut self, rows: usize) {
         self.seen[1] = self.len() + rows;
+    }
+
+    /// Sequence length after the most recent step (`self.len() + ran_rows`).
+    pub(super) fn ran_end(&self) -> usize {
+        self.seen[1]
+    }
+
+    /// Records the verification scratch generation for the most recent step.
+    pub(super) fn set_verify_gen(&mut self, gen: Option<u64>) {
+        self.verify_gen = gen;
+    }
+
+    /// Verification scratch generation saved by the most recent step, if any.
+    pub(super) fn verify_gen(&self) -> Option<u64> {
+        self.verify_gen
     }
 
     /// The state that the last step made is that of the sequence, if it is the one after
@@ -295,6 +325,12 @@ impl PageBook {
         self
     }
 
+    /// The pool index holding whole-sequence recurrent states, if present.
+    #[must_use]
+    pub fn state_pool(&self) -> Option<usize> {
+        self.states
+    }
+
     /// The pages of each pool.
     #[must_use]
     pub fn pages(&self) -> Vec<usize> {
@@ -346,7 +382,8 @@ impl PageBook {
     fn covers(&self, kept: &Kept, prompt: &[u32]) -> (usize, bool) {
         let shared = common(&kept.ids, prompt).min(prompt.len().saturating_sub(1));
         let there = self.groups.iter().zip(&kept.places).all(|(group, places)| {
-            let pages = group.first_page(shared, 0)..shared.div_ceil(PAGE);
+            let filled = group.filled_len(shared);
+            let pages = group.first_page(filled, 0)..filled.div_ceil(PAGE);
             pages
                 .into_iter()
                 .all(|page| matches!(places.get(page), Some(Some(_))))
@@ -390,6 +427,7 @@ impl PageBook {
             places: vec![Places::new(); self.groups.len()],
             states: None,
             seen: [0; 2],
+            verify_gen: None,
             reserved: need,
             prompt: prompt.len(),
             turn: self.clock,
@@ -414,18 +452,19 @@ impl PageBook {
             let mut partial = Vec::new();
             for (g, group) in self.groups.iter().enumerate() {
                 let pool = &mut self.pools[group.pool];
-                let first = group.first_page(shared, SLACK);
+                let filled = group.filled_len(shared);
+                let first = group.first_page(filled, SLACK);
                 let from = &self.kept[i].places[g];
                 let places = &mut sequence.places[g];
-                for page in 0..shared / PAGE {
+                for page in 0..filled / PAGE {
                     let place = from.get(page).copied().flatten().filter(|_| page >= first);
                     if let Some(place) = place {
                         pool.share(place);
                     }
                     places.push(place);
                 }
-                if !shared.is_multiple_of(PAGE) {
-                    if let Some(place) = from.get(shared / PAGE).copied().flatten() {
+                if !filled.is_multiple_of(PAGE) {
+                    if let Some(place) = from.get(filled / PAGE).copied().flatten() {
                         pool.share(place);
                         partial.push((g, place));
                     }
@@ -512,25 +551,38 @@ impl PageBook {
 
     /// Gives `sequence` the pages for `rows` more tokens.
     pub fn extend(&mut self, sequence: &mut Sequence, rows: usize) {
-        let pages = (sequence.len() + rows).div_ceil(PAGE);
+        let total = sequence.len() + rows;
         for (g, places) in sequence.places.iter_mut().enumerate() {
+            let pages = self.groups[g].filled_len(total).div_ceil(PAGE);
             while places.len() < pages {
                 places.push(Some(self.take(g)));
             }
         }
     }
 
-    /// The rows of the next `rows` tokens of `sequence` in `group`, whose pages
-    /// [`extend`](Self::extend) gave it: their pages are appended to `pages`, and
-    /// the span has to be made from them with [`SpanAt::span`]. The rows of a `block`
-    /// see each other whole.
-    pub fn rows(
+    /// Physical page IDs currently owned by `sequence` in `group`.
+    #[must_use]
+    pub fn sequence_pages(&self, sequence: &Sequence, group: usize) -> Vec<u32> {
+        sequence.places[group].iter().flatten().copied().collect()
+    }
+
+    /// [`rows`](Self::rows) starting at an explicit logical `position` in `group`.
+    pub fn rows_at(
         &self,
         sequence: &Sequence,
-        (group, rows, block): (usize, usize, bool),
+        (group, position, rows, block): (usize, usize, usize, bool),
         pages: &mut Vec<u32>,
     ) -> SpanAt {
-        let position = sequence.len();
+        if rows == 0 {
+            let empty = pages.len()..pages.len();
+            return SpanAt {
+                position,
+                rows: 0,
+                first_page: 0,
+                pages: empty,
+                block,
+            };
+        }
         let first_page = self.groups[group].first_page(position, 0);
         let start = pages.len();
         let end = (position + rows).div_ceil(PAGE);
@@ -544,6 +596,28 @@ impl PageBook {
         }
     }
 
+    /// The rows of the next `rows` tokens of `sequence` in `group`, whose pages
+    /// [`extend`](Self::extend) gave it: their pages are appended to `pages`, and
+    /// the span has to be made from them with [`SpanAt::span`]. The rows of a `block`
+    /// see each other whole.
+    pub fn rows(
+        &self,
+        sequence: &Sequence,
+        (group, rows, block): (usize, usize, bool),
+        pages: &mut Vec<u32>,
+    ) -> SpanAt {
+        let (position, span_rows) = if self.groups[group].draft {
+            if sequence.is_empty() {
+                (0, rows.saturating_sub(1))
+            } else {
+                (sequence.len() - 1, rows)
+            }
+        } else {
+            (sequence.len(), rows)
+        };
+        self.rows_at(sequence, (group, position, span_rows, block), pages)
+    }
+
     /// Takes note that a step has put `ids` into the cache for `sequence`, and
     /// frees the pages that are behind the window now.
     pub fn advance(&mut self, sequence: &mut Sequence, ids: &[u32]) {
@@ -551,9 +625,8 @@ impl PageBook {
         sequence.take_state();
         for (group, places) in self.groups.iter().zip(&mut sequence.places) {
             let pool = &mut self.pools[group.pool];
-            let first = group
-                .first_page(sequence.ids.len(), SLACK)
-                .min(places.len());
+            let filled = group.filled_len(sequence.ids.len());
+            let first = group.first_page(filled, SLACK).min(places.len());
             // The pages in front of the first `Some` are behind the window already.
             for place in places[..first].iter_mut().rev() {
                 match place.take() {
@@ -656,6 +729,12 @@ pub struct SpanAt {
 }
 
 impl SpanAt {
+    /// Number of rows in this span.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.rows == 0
+    }
+
     /// The span, with its pages in `pages`.
     #[must_use]
     pub fn span<'a>(&self, pages: &'a [u32]) -> PagedSpan<'a> {
@@ -828,7 +907,11 @@ mod tests {
         pages: &[usize],
         chunk: usize,
     ) -> (PageBook, Mirror) {
-        let group = |&(window, pool): &(Option<usize>, usize)| Group { window, pool };
+        let group = |&(window, pool): &(Option<usize>, usize)| Group {
+            window,
+            pool,
+            draft: false,
+        };
         let groups: Vec<Group> = groups.iter().map(group).collect();
         let book = PageBook::new(&groups, pages, chunk);
         let held = pages.iter().map(|&n| vec![[0; PAGE]; n]).collect();
@@ -1067,5 +1150,70 @@ mod tests {
         book.grow(&[20]);
         assert!(book.begin(&ids(600, 0), 700).is_ok());
         assert_eq!(book.pages(), [20]);
+    }
+
+    #[test]
+    fn draft_group_copies_partial_page_at_exact_main_page_boundary() {
+        let groups = [
+            Group {
+                window: None,
+                pool: 0,
+                draft: false,
+            },
+            Group {
+                window: None,
+                pool: 1,
+                draft: true,
+            },
+        ];
+        let mut book = PageBook::new(&groups, &[16, 16, 8], 256).with_states();
+        let prefix = ids(PAGE, 100);
+        let b0 = book.begin(&prefix, PAGE + 10).expect("room");
+        let mut s0 = b0.sequence;
+        book.extend(&mut s0, PAGE);
+        s0.ran(PAGE);
+        book.advance(&mut s0, &prefix);
+        let _ = book.keep(&s0);
+        book.finish(s0);
+
+        // At T = 128, group 0 has filled 128 slots (whole page 0, shared in place) while
+        // group 1 (draft) has filled 127 slots (partial page 0, must be copied on write).
+        let prompt_a = [&prefix[..], &[901, 902]].concat();
+        let prompt_b = [&prefix[..], &[903, 904]].concat();
+        let ba = book.begin(&prompt_a, PAGE + 10).expect("room a");
+        let bb = book.begin(&prompt_b, PAGE + 10).expect("room b");
+        assert_eq!(ba.sequence.len(), PAGE);
+        assert_eq!(bb.sequence.len(), PAGE);
+        assert_eq!(ba.copies.len(), 1);
+        assert_eq!(bb.copies.len(), 1);
+        assert_eq!(ba.copies[0].group, 1);
+        assert_eq!(bb.copies[0].group, 1);
+        assert_ne!(ba.copies[0].to, bb.copies[0].to);
+        // Main group 0 shares page 0 without copying; draft group 1 owns distinct pages.
+        assert_eq!(ba.sequence.places[0][0], bb.sequence.places[0][0]);
+        assert_ne!(ba.sequence.places[1][0], bb.sequence.places[1][0]);
+        check(&book, &[&ba.sequence, &bb.sequence]);
+        book.finish(ba.sequence);
+        book.finish(bb.sequence);
+
+        // At T = 129, draft group 1 has filled 128 slots so page 0 is now whole and shared.
+        let p129 = ids(PAGE + 1, 100);
+        let b129 = book.begin(&p129, PAGE + 10).expect("room 129");
+        let mut s129 = b129.sequence;
+        let rem = &p129[s129.len()..];
+        book.extend(&mut s129, rem.len());
+        s129.ran(rem.len());
+        book.advance(&mut s129, rem);
+        let _ = book.keep(&s129);
+        book.finish(s129);
+
+        let next129 = [&p129[..], &[999]].concat();
+        let bc = book.begin(&next129, PAGE + 10).expect("room c");
+        assert_eq!(bc.sequence.len(), PAGE + 1);
+        // Group 0 copies partial page 1; draft group 1 has 128 slots (whole page 0) so 0 copies!
+        assert_eq!(bc.copies.len(), 1);
+        assert_eq!(bc.copies[0].group, 0);
+        check(&book, &[&bc.sequence]);
+        book.finish(bc.sequence);
     }
 }

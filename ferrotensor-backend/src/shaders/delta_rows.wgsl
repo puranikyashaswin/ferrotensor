@@ -19,6 +19,10 @@ fn dr_silu(x: vec4<f32>) -> vec4<f32> {
     return x / (vec4<f32>(1.0) + exp(-clamp(x, vec4<f32>(-80.0), vec4<f32>(80.0))));
 }
 
+fn dr_sigmoid(x: vec4<f32>) -> vec4<f32> {
+    return vec4<f32>(1.0) / (vec4<f32>(1.0) + exp(-clamp(x, vec4<f32>(-80.0), vec4<f32>(80.0))));
+}
+
 // --- 1. The causal convolution of every channel, then silu ---
 // out[t][c] = silu(sum_k w[k][c] x[t - (DR_TAPS - 1) + k][c])
 @group(0) @binding(0) var<storage, read> dc_x: array<vec4<f32>>; // [rows, channels]
@@ -147,12 +151,12 @@ fn delta_rule(@builtin(local_invocation_index) lid: u32, @builtin(workgroup_id) 
 }
 
 // --- 3. The norm of a head with its gate ---
-// out[j] = w[j] x[j] / sqrt(mean(x^2) + eps) * silu(z[j])
+// out[j] = w[j] x[j] / sqrt(mean(x^2) + eps) * gate(z[j])
 @group(0) @binding(0) var<storage, read> dn_x: array<vec4<f32>>; // [rows, value heads, DR_VALUES]
 @group(0) @binding(1) var<storage, read> dn_z: array<vec4<f32>>; // the same
 @group(0) @binding(2) var<storage, read> dn_w: array<vec4<f32>>; // [DR_VALUES]
 @group(0) @binding(3) var<storage, read_write> dn_out: array<vec4<f32>>;
-@group(0) @binding(4) var<uniform> dn_params: vec4<u32>; // value heads, bits of eps
+@group(0) @binding(4) var<uniform> dn_params: vec4<u32>; // value heads, bits of eps, gate_act (0 = silu, 1 = sigmoid), 0
 
 const DN_V4: u32 = DR_VALUES / 4u;
 var<workgroup> dn_sum: array<f32, 32>;
@@ -172,6 +176,8 @@ fn delta_norm(@builtin(local_invocation_index) lid: u32, @builtin(workgroup_id) 
     for (var i = 0u; i < 32u; i++) { all += dn_sum[i]; }
     let scale = inverseSqrt(all / f32(DR_VALUES) + bitcast<f32>(dn_params.y));
     for (var i = lid; i < DN_V4; i += 32u) {
-        dn_out[at + i] = dn_w[i] * dn_x[at + i] * scale * dr_silu(dn_z[at + i]);
+        let z = dn_z[at + i];
+        let gate = select(dr_silu(z), dr_sigmoid(z), dn_params.z != 0u);
+        dn_out[at + i] = dn_w[i] * dn_x[at + i] * scale * gate;
     }
 }

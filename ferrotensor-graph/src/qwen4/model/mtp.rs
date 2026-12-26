@@ -262,7 +262,11 @@ struct Guess {
 /// The row ranges `(first row, count)` of expert `expert` in the gate-up
 /// matrix (gate, then up) and in the down matrix: the experts are stacked
 /// along the rows of the two fused matrices.
-fn expert_rows(expert: usize, hidden: usize, inter: usize) -> [(usize, usize); 3] {
+pub(in crate::qwen4) fn expert_rows(
+    expert: usize,
+    hidden: usize,
+    inter: usize,
+) -> [(usize, usize); 3] {
     [
         (expert * 2 * inter, inter),
         (expert * 2 * inter + inter, inter),

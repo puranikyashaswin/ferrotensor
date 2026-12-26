@@ -464,6 +464,7 @@ fn layers_on_two_devices_give_the_reference() {
                     context: ids.len() + 1,
                     chunk: ids.len(),
                     dtype: DType::FP32,
+                    max_states: None,
                 };
                 let mut cache = Conversations::new(&model, &last.engine, limits).unwrap();
                 let begin = cache.begin(&last.engine, &ids, ids.len()).unwrap();
