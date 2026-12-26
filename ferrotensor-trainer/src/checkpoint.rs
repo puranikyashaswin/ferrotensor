@@ -561,9 +561,10 @@ pub struct TrainingState {
     /// written before the field existed reads as 1.
     #[serde(default = "default_lora_plus_ratio")]
     pub lora_plus_ratio: f32,
-    /// The number format of the run's forward and backward matmuls: `f32`, or
-    /// `f16-mixed` (f32 master weights, f16 weight copies). A state written
-    /// before the field existed reads as `f32`.
+    /// The number format of the run's forward and backward matmuls: `f32`,
+    /// `f16-mixed` (f32 master weights, f16 weight copies) or `q8-train` (f32
+    /// master weights, int8 weight copies; under LoRA an int8 frozen base). A
+    /// state written before the field existed reads as `f32`.
     #[serde(default = "default_precision")]
     pub precision: String,
 }
