@@ -7,8 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- `ferrotensor pretrain --no-tie-embeddings` gives the output head weights of its own, and `plan --task pretrain --no-tie-embeddings` plans that model.
+- `ferrotensor-graph`: `Linear::shared` makes a head that reads a trainable embedding table as its transpose, and `Lfm2ModelBuilder::with_shared_head` builds a model without `lm_head.weight` that way.
+- `ferrotensor-trainer` (`pretrain`): `write_random_tied_llama` and `LlamaSize::tied_parameters`.
+
 ### Changed
 - `ferrotensor`: op fusion is on by default. Element-wise ops that follow one another on tensors of one size run as one dispatch. `FERROTENSOR_FUSION=0` (or `false`, `off`, `no`, in any case), read when a GPU device is made, turns it off, and a value that is neither one of these nor `1`, `true`, `on` or `yes` is reported once on stderr. A GPU that cannot bind the 8 storage buffers of the fused kernel runs every op on its own. A chain on 65,536 elements or more, or one that runs a second time, gets a kernel of its shape, so that it is not interpreted op by op for every element, unless one of its steps reads one value twice (`x - x`, say). The GPU tests compare fused results with one dispatch per op bit for bit; with these chain kernels they have run on software Vulkan only so far. `cargo run --release -p ferrotensor-benchmarks --bin fusion-chain` times chains of 2, 4 and 6 ops with fusion off and on.
+- `ferrotensor pretrain` ties the embedding table and the output head by default: one tensor, trained on the sum of both gradients, saved once, with `tie_word_embeddings` true in `config.json`. A model has vocabulary x width fewer parameters, and `--params` picks other shapes: at vocabulary 8192, `--params 100m` builds 11 layers where it built 10. `--resume` of an earlier run keeps its head.
+- The memory check and `plan --task pretrain` count a tied table once. At vocabulary 8192 `--params 1b --precision f16-mixed` is now estimated to need 23,375 MiB, so on a 23,028 MiB budget it is refused; with `--no-tie-embeddings` it needs 22,868 MiB as before. The refusal of a new tied `--params` run that fits with `--no-tie-embeddings` says so.
+- A checkpoint of a tied full training run holds no `lm_head.weight`. `train --resume`, `--lora` and the other commands that read it apply the table to the head.
 
 ## [0.7.6] - 2026-12-26
 
