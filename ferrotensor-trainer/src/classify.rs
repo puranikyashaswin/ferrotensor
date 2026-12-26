@@ -241,7 +241,10 @@ impl ClassifierTrainer {
             &[1.0 / self.grad_accum as f32],
             &[1],
         ));
-        loss.tensor.backward(&self.engine);
+        drop(logits);
+        loss.tensor
+            .backward_release(&self.engine)
+            .map_err(|e| TrainError(e.to_string()))?;
 
         self.batches_in_window += 1;
         let update = (self.batches_in_window >= self.grad_accum).then(|| self.finish_window());

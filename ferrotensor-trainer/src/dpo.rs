@@ -769,6 +769,8 @@ impl Trainer {
                 .collect()
         };
         let loss = dpo_loss(&scored, &reference, beta, &self.engine)?;
+        drop(scored);
+        drop(logits);
 
         // dpo_loss is the mean over this chunk; the window's update is the
         // mean over grad_accum_steps pairs.
@@ -779,11 +781,10 @@ impl Trainer {
         *loss.tensor.grad.borrow_mut() = Some(UnifiedTensor::new(&self.ctx, &[seed], &[1]));
         {
             let _tag = self.ctx.memory().scope(MemoryCategory::BackwardScratch);
-            loss.tensor.backward(&self.engine);
+            loss.tensor
+                .backward_release(&self.engine)
+                .map_err(|e| TrainError(e.to_string()))?;
             memory::tag_gradients(train_params);
-            for l in &logits {
-                memory::tag_loss(l);
-            }
         }
         drop(tag);
 

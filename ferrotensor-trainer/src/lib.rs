@@ -443,7 +443,7 @@ impl Trainer {
             Some(head) => Labels::Gathered(head),
             None => Labels::Full(targets.as_slice(), mask.as_slice()),
         };
-        self.loss_and_step(&out, labels, 1, true, train_params)
+        self.loss_and_step(out, labels, 1, true, train_params)
     }
 
     /// The supervised positions of `sequences` equally long padded
@@ -553,13 +553,13 @@ impl Trainer {
     /// GPU; `empty_stats` records zero stats when no token is supervised.
     fn loss_and_step(
         &mut self,
-        out: &HeadOut,
+        out: HeadOut,
         labels: Labels<'_>,
         sequences: usize,
         empty_stats: bool,
         train_params: &[Tensor],
     ) -> Result<(), TrainError> {
-        if let HeadOut::Logits(logits) = out {
+        if let HeadOut::Logits(logits) = &out {
             memory::tag_loss(logits);
         }
         let tag = self.ctx.memory().scope(MemoryCategory::Loss);
@@ -570,7 +570,7 @@ impl Trainer {
         if let Some(scaler) = self.scaler.as_ref() {
             seed *= scaler.scale_factor();
         }
-        let ce = match (out, labels) {
+        let ce = match (&out, labels) {
             (HeadOut::Logits(logits), Labels::Full(targets, masks)) => {
                 masked_ce_on_gpu(logits, targets, masks, sequences, seed, &self.engine)
             }
@@ -624,15 +624,16 @@ impl Trainer {
                     .try_wait_for_submission(mark)
                     .map_err(|e| TrainError(e.to_string()))?;
             }
+            // No op reads the logits in backward, so with the graph as their
+            // only owner they make room for the gradients.
+            drop(out);
             let _tag = self.ctx.memory().scope(MemoryCategory::BackwardScratch);
-            loss.backward(&self.engine);
+            loss.backward_release(&self.engine)
+                .map_err(|e| TrainError(e.to_string()))?;
             if self.defer_loss_readback {
                 self.backward_mark = Some(self.ctx.submission_mark());
             }
             memory::tag_gradients(train_params);
-            if let HeadOut::Logits(logits) = out {
-                memory::tag_loss(logits);
-            }
         } else if empty_stats {
             self.deferred.push(DeferredStats {
                 stats: EMPTY_STATS,
@@ -944,7 +945,7 @@ impl Trainer {
             Some(head) => Labels::Gathered(head),
             None => Labels::Full(targets.as_slice(), masks.as_slice()),
         };
-        self.loss_and_step(&out, labels, chunk.len(), false, train_params)
+        self.loss_and_step(out, labels, chunk.len(), false, train_params)
     }
 }
 

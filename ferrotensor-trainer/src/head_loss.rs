@@ -165,7 +165,7 @@ pub(crate) fn run_chunked_head(
                 start..end,
                 (&spec.targets[start..end], &spec.weights[start..end]),
                 engine,
-            );
+            )?;
             let f32_bytes = std::mem::size_of::<f32>();
             if let Some(g) = chunk_grad {
                 engine.copy_tensor(ctx, &g, &grad, start * width * f32_bytes);
@@ -185,7 +185,8 @@ pub(crate) fn run_chunked_head(
 /// One chunk: the logits of rows `rows` of `table` (`[all rows, width]`),
 /// their loss and gradient for `(targets, weights)`, and backward through
 /// `head`. Returns the gradient of the chunk's hidden states (when
-/// `needs_grad`) and the loss of each row. The logits are dropped on return.
+/// `needs_grad`) and the loss of each row. The logits are dropped as soon as
+/// backward has passed the loss.
 fn run_chunk(
     head: &Linear,
     table: &UnifiedTensor,
@@ -193,7 +194,7 @@ fn run_chunk(
     rows: std::ops::Range<usize>,
     (targets, weights): (&[u32], &[f32]),
     engine: &ComputeEngine,
-) -> (Option<UnifiedTensor>, UnifiedTensor) {
+) -> Result<(Option<UnifiedTensor>, UnifiedTensor), TrainError> {
     let ctx = &head.weight.ctx;
     let width = table.shape.last().copied().unwrap_or(1);
     let n = rows.len();
@@ -225,9 +226,11 @@ fn run_chunk(
     // gradient as it is (the value of the seed is not read).
     let value = UnifiedTensor::new(ctx, &[0.0], &[1]);
     let loss = ce_loss_tensor(&logits, logits_grad, value, Some(1.0));
-    loss.backward(engine);
+    drop(logits);
+    loss.backward_release(engine)
+        .map_err(|e| TrainError(e.to_string()))?;
     let chunk_grad = input.grad.borrow_mut().take();
-    (chunk_grad, row_loss)
+    Ok((chunk_grad, row_loss))
 }
 
 /// Mean cross-entropy of `head` applied to `hidden` (`[.., width]`, f32)
