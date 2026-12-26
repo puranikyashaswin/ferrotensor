@@ -426,24 +426,24 @@ fn softmax(@builtin(local_invocation_index) lid: u32, @builtin(workgroup_id) wg:
     for (var i = lid; i < len; i += ROW_WG) { sm_out[off + i] = exp(sm_input[off + i] - m_global) * inv; }
 }
 // --- 6. Add & Mul ---
-@group(0) @binding(0) var<storage, read> bin_a: array<f32>;
-@group(0) @binding(1) var<storage, read> bin_b: array<f32>;
-@group(0) @binding(2) var<storage, read_write> bin_out: array<f32>;
+@group(0) @binding(0) var<storage, read> bin_a: array<ACT>;
+@group(0) @binding(1) var<storage, read> bin_b: array<ACT>;
+@group(0) @binding(2) var<storage, read_write> bin_out: array<ACT>;
 
 @compute @workgroup_size(64)
 fn add(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>) {
     let global_id = vec3<u32>(gid.x + gid.y * nwg.x * 64u, 0u, 0u);
     let i = global_id.x;
-    if (i >= arrayLength(&bin_out)) { return; }
-    bin_out[i] = bin_a[i] + bin_b[i];
+    if (i >= act_len(arrayLength(&bin_out))) { return; }
+    bin_out[i] = act_store(act_load(bin_a[i]) + act_load(bin_b[i]));
 }
 
 @compute @workgroup_size(64)
 fn mul(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>) {
     let global_id = vec3<u32>(gid.x + gid.y * nwg.x * 64u, 0u, 0u);
     let i = global_id.x;
-    if (i >= arrayLength(&bin_out)) { return; }
-    bin_out[i] = bin_a[i] * bin_b[i];
+    if (i >= act_len(arrayLength(&bin_out))) { return; }
+    bin_out[i] = act_store(act_load(bin_a[i]) * act_load(bin_b[i]));
 }
 
 // --- 7. Dequantize ---
@@ -845,8 +845,8 @@ fn adamw_update(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_work
 fn sub(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>) {
     let global_id = vec3<u32>(gid.x + gid.y * nwg.x * 64u, 0u, 0u);
     let i = global_id.x;
-    if (i >= arrayLength(&bin_out)) { return; }
-    bin_out[i] = bin_a[i] - bin_b[i];
+    if (i >= act_len(arrayLength(&bin_out))) { return; }
+    bin_out[i] = act_store(act_load(bin_a[i]) - act_load(bin_b[i]));
 }
 
 @group(0) @binding(3) var<storage, read> sub_grad_out: array<f32>;
@@ -1196,46 +1196,46 @@ fn sum_squares_partial(@builtin(local_invocation_index) lid: u32, @builtin(workg
 // --- 18. Fused SiLU-Gate (for Llama MLP) ---
 // out = SiLU(up) * gate = (up * sigmoid(up)) * gate
 // Reduces memory bandwidth by 2x compared to separate ops
-@group(0) @binding(0) var<storage, read> fused_up: array<f32>;
-@group(0) @binding(1) var<storage, read> fused_gate: array<f32>;
-@group(0) @binding(2) var<storage, read_write> fused_silu_gate_out: array<f32>;
+@group(0) @binding(0) var<storage, read> fused_up: array<ACT>;
+@group(0) @binding(1) var<storage, read> fused_gate: array<ACT>;
+@group(0) @binding(2) var<storage, read_write> fused_silu_gate_out: array<ACT>;
 
 @compute @workgroup_size(64)
 fn silu_gate_fused(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>) {
     let global_id = vec3<u32>(gid.x + gid.y * nwg.x * 64u, 0u, 0u);
     let i = global_id.x;
-    if (i >= arrayLength(&fused_silu_gate_out)) { return; }
-    let up = fused_up[i];
-    let gate = fused_gate[i];
+    if (i >= act_len(arrayLength(&fused_silu_gate_out))) { return; }
+    let up = act_load(fused_up[i]);
+    let gate = act_load(fused_gate[i]);
     let silu_up = up * (1.0 / (1.0 + exp(-up)));
-    fused_silu_gate_out[i] = silu_up * gate;
+    fused_silu_gate_out[i] = act_store(silu_up * gate);
 }
 
 // Backward for fused SiLU-Gate
-@group(0) @binding(3) var<storage, read> fused_grad_out: array<f32>;
-@group(0) @binding(4) var<storage, read_write> fused_grad_up: array<f32>;
-@group(0) @binding(5) var<storage, read_write> fused_grad_gate: array<f32>;
+@group(0) @binding(3) var<storage, read> fused_grad_out: array<ACT>;
+@group(0) @binding(4) var<storage, read_write> fused_grad_up: array<ACT>;
+@group(0) @binding(5) var<storage, read_write> fused_grad_gate: array<ACT>;
 
 @compute @workgroup_size(64)
 fn silu_gate_backward(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>) {
     let global_id = vec3<u32>(gid.x + gid.y * nwg.x * 64u, 0u, 0u);
     let i = global_id.x;
-    if (i >= arrayLength(&fused_grad_out)) { return; }
-    
-    let up = fused_up[i];
-    let gate = fused_gate[i];
-    let g = fused_grad_out[i];
-    
+    if (i >= act_len(arrayLength(&fused_grad_out))) { return; }
+
+    let up = act_load(fused_up[i]);
+    let gate = act_load(fused_gate[i]);
+    let g = act_load(fused_grad_out[i]);
+
     let s = 1.0 / (1.0 + exp(-up));
     let silu_up = up * s;
     
     // d(silu_up * gate)/d_gate = silu_up
-    fused_grad_gate[i] = g * silu_up;
-    
+    fused_grad_gate[i] = act_store(g * silu_up);
+
     // d(silu_up * gate)/d_up = gate * d(silu)/d_up
     // d(silu)/d_up = s * (1 + up*(1-s))
     let dsilu = s * (1.0 + up * (1.0 - s));
-    fused_grad_up[i] = g * gate * dsilu;
+    fused_grad_up[i] = act_store(g * gate * dsilu);
 }
 
 // --- 19. Fused RMSNorm + Residual Add ---

@@ -1,0 +1,210 @@
+//! The 16-bit form of the activation kernels.
+//!
+//! kernels.wgsl is compiled twice. The core module reads and writes its
+//! activation bindings as f32 (act_f32.wgsl). The module built here reads and
+//! writes them as halves (act_f16.wgsl): a load is exact, sums and products
+//! stay in f32, and every store rounds, with infinity for a value that is out
+//! of range. It is built on the first 16-bit dispatch, and only on a device
+//! with `SHADER_F16`. The `dtype` of the operands picks the module.
+
+use super::{immediate_params, uniform, Arg, ComputeEngine, Kernel, LazyKernel};
+use crate::{DType, UnifiedTensor, WgpuContext};
+use std::sync::OnceLock;
+
+/// Binding of the element count that a kernel with no parameters of its own
+/// reads in the 16-bit module (act_f16.wgsl).
+const ACT_PARAMS_BINDING: u32 = 8;
+
+/// How a kernel stores its activations.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Store {
+    /// As f32, in the core module.
+    F32,
+    /// As f16, in the 16-bit module.
+    F16,
+}
+
+/// The store of a kernel whose activation operands are stored as `act` and
+/// whose other float operands as `f32s`, on a device that has `SHADER_F16` or
+/// not. The error says why the operands fit neither module. Without an f16
+/// activation operand the kernel is the 32-bit one, whatever the rest are.
+fn choose(
+    mut act: impl Iterator<Item = DType> + Clone,
+    mut f32s: impl Iterator<Item = DType>,
+    has_f16: bool,
+) -> Result<Store, &'static str> {
+    if !act.clone().any(|d| d == DType::FP16) {
+        return Ok(Store::F32);
+    }
+    if !has_f16 {
+        return Err("f16 activations need a device with SHADER_F16");
+    }
+    if act.any(|d| d != DType::FP16) {
+        return Err("the activation operands of a kernel must be all f16 or all f32");
+    }
+    if f32s.any(|d| d != DType::FP32) {
+        return Err("the other operands of a kernel on f16 activations must be f32");
+    }
+    Ok(Store::F16)
+}
+
+/// What the engine keeps for f16 activations.
+pub(super) struct Act16 {
+    /// Whether the device has `SHADER_F16`.
+    enabled: bool,
+    /// The 16-bit module, built on its first dispatch.
+    module: OnceLock<wgpu::ShaderModule>,
+}
+
+impl Act16 {
+    pub(super) fn new(ctx: &WgpuContext) -> Self {
+        Self {
+            enabled: ctx.device.features().contains(wgpu::Features::SHADER_F16),
+            module: OnceLock::new(),
+        }
+    }
+}
+
+/// The WGSL of the 16-bit module: kernels.wgsl over the 16-bit storage. The
+/// matmul, attention and fused shaders are not in it.
+fn source(immediates: bool) -> String {
+    let src = format!(
+        "{}\n{}",
+        include_str!("../shaders/act_f16.wgsl"),
+        include_str!("../shaders/kernels.wgsl")
+    );
+    let src = if immediates {
+        immediate_params(&src)
+    } else {
+        src
+    };
+    // An `enable` comes before every declaration.
+    format!("enable f16;\n{src}")
+}
+
+impl LazyKernel {
+    /// The kernel of this entry point in the 16-bit module. It takes its sizes
+    /// from its parameters, so it binds whole buffers: the bytes of an odd
+    /// number of halves are no legal size for a binding.
+    fn get_f16(&self, ctx: &WgpuContext, module: &wgpu::ShaderModule) -> &Kernel {
+        self.f16.get_or_init(|| Kernel {
+            exact_sizes: false,
+            ..Kernel::new(ctx, module, self.entry_point)
+        })
+    }
+}
+
+impl ComputeEngine {
+    /// The store of a kernel with activation operands `act` and other float
+    /// operands `f32s`, or why they fit neither module.
+    pub(super) fn store_of(
+        &self,
+        act: &[&UnifiedTensor],
+        f32s: &[&UnifiedTensor],
+    ) -> Result<Store, &'static str> {
+        choose(
+            act.iter().map(|t| t.dtype),
+            f32s.iter().map(|t| t.dtype),
+            self.act16.enabled,
+        )
+    }
+
+    /// [`store_of`](Self::store_of) for a method that returns no error.
+    ///
+    /// # Panics
+    ///
+    /// When the operands fit neither module, as the engine does for operands
+    /// of the wrong shape.
+    pub(super) fn store(&self, act: &[&UnifiedTensor], f32s: &[&UnifiedTensor]) -> Store {
+        let chosen = self.store_of(act, f32s);
+        assert!(chosen.is_ok(), "{}", chosen.err().unwrap_or_default());
+        chosen.unwrap_or(Store::F32)
+    }
+
+    /// Records `kernel` of the module for `store`. A kernel with no parameters
+    /// of its own gets `count`, the number of elements it works on; the 32-bit
+    /// one reads that from the length of a binding instead.
+    pub(super) fn run_act(
+        &self,
+        ctx: &WgpuContext,
+        store: Store,
+        kernel: &LazyKernel,
+        entries: &[(u32, &dyn Arg)],
+        count: Option<usize>,
+        groups: (u32, u32, u32),
+    ) {
+        if store == Store::F32 {
+            return self.run(ctx, kernel, entries, groups);
+        }
+        let module = self.act16.module.get_or_init(|| {
+            let src = source(self.immediates);
+            ctx.shader_checks().module(&ctx.device, "Kernels f16", src)
+        });
+        let kernel = kernel.get_f16(ctx, module);
+        let count =
+            count.map(|n| uniform(ctx, bytemuck::cast_slice(&[n as u32, 0u32, 0u32, 0u32])));
+        let mut entries: Vec<(u32, &dyn Arg)> = entries.to_vec();
+        if let Some(count) = &count {
+            entries.push((ACT_PARAMS_BINDING, count));
+        }
+        self.run(ctx, kernel, &entries, groups);
+    }
+
+    /// This engine as on a device without `SHADER_F16`, for tests of what a
+    /// 16-bit request does there.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn without_shader_f16(mut self) -> Self {
+        self.act16.enabled = false;
+        self
+    }
+
+    /// Whether the 16-bit module has been built.
+    #[doc(hidden)]
+    pub fn act16_module_built(&self) -> bool {
+        self.act16.module.get().is_some()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{choose, Store};
+    use crate::DType::{self, FP16, FP32, Q4};
+
+    fn pick(act: &[DType], f32s: &[DType], has_f16: bool) -> Result<Store, &'static str> {
+        choose(act.iter().copied(), f32s.iter().copied(), has_f16)
+    }
+
+    #[test]
+    fn without_an_f16_activation_the_kernel_is_the_32_bit_one() {
+        for has_f16 in [false, true] {
+            assert_eq!(pick(&[FP32, FP32], &[], has_f16), Ok(Store::F32));
+            // As before this module existed, nothing else is looked at.
+            assert_eq!(pick(&[FP32, FP32], &[FP16, Q4], has_f16), Ok(Store::F32));
+        }
+    }
+
+    #[test]
+    fn f16_activations_with_f32_parameters_pick_the_16_bit_kernel() {
+        assert_eq!(pick(&[FP16, FP16], &[], true), Ok(Store::F16));
+        assert_eq!(pick(&[FP16], &[FP32, FP32], true), Ok(Store::F16));
+    }
+
+    #[test]
+    fn operands_that_disagree_are_refused() {
+        for (act, f32s) in [
+            (&[FP16, FP32][..], &[][..]),
+            (&[FP32, FP16], &[]),
+            (&[FP16, FP16], &[FP16]),
+            (&[FP16, FP16], &[Q4]),
+        ] {
+            assert!(pick(act, f32s, true).is_err(), "{act:?} {f32s:?}");
+        }
+    }
+
+    #[test]
+    fn a_device_without_shader_f16_refuses_f16_activations() {
+        let refused = pick(&[FP16, FP16], &[], false);
+        assert!(refused.is_err_and(|why| why.contains("SHADER_F16")));
+    }
+}

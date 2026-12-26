@@ -301,7 +301,12 @@ impl ComputeEngine {
         target: &UnifiedTensor,
         out: &UnifiedTensor,
     ) {
-        self.binary(ctx, &self.mse_loss, pred, target, out);
+        self.run(
+            ctx,
+            &self.mse_loss,
+            &[(0, pred.buffer()), (1, target.buffer()), (2, out.buffer())],
+            groups64(pred.shape.iter().product()),
+        );
     }
 
     /// Gradient of [`mse_loss`](Self::mse_loss): `grad_in = pred - target`.

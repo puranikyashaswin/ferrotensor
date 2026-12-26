@@ -70,10 +70,13 @@ impl ComputeEngine {
         b: &UnifiedTensor,
         out: &UnifiedTensor,
     ) {
-        self.run(
+        let store = self.store(&[a, b, out], &[]);
+        self.run_act(
             ctx,
+            store,
             kernel,
             &[(0, a.buffer()), (1, b.buffer()), (2, out.buffer())],
+            Some(out.shape.iter().product()),
             groups64(a.shape.iter().product()),
         );
     }
@@ -359,8 +362,10 @@ impl ComputeEngine {
         grad_up: &UnifiedTensor,
         grad_gate: &UnifiedTensor,
     ) {
-        self.run(
+        let store = self.store(&[up, gate, grad_out, grad_up, grad_gate], &[]);
+        self.run_act(
             ctx,
+            store,
             &self.silu_gate_bw,
             &[
                 (0, up.buffer()),
@@ -369,6 +374,7 @@ impl ComputeEngine {
                 (4, grad_up.buffer()),
                 (5, grad_gate.buffer()),
             ],
+            Some(grad_out.shape.iter().product()),
             groups64(up.shape.iter().product()),
         );
     }

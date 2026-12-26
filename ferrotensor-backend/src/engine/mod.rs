@@ -10,6 +10,7 @@ use std::sync::atomic::Ordering::Relaxed;
 use std::sync::{Arc, Mutex, OnceLock};
 use wgpu::{util::DeviceExt, Buffer};
 
+mod act16;
 mod attention;
 mod coop;
 mod decode_matvec;
@@ -85,6 +86,9 @@ pub use training::{
 
 /// The full WGSL source compiled into the engine's shader module.
 fn shader_source() -> String {
+    // How kernels.wgsl stores activations in this module: as f32. The module
+    // that stores them as f16 is built by `act16`.
+    let act_src = include_str!("../shaders/act_f32.wgsl");
     let kernels_src = include_str!("../shaders/kernels.wgsl");
     // A Windows checkout with core.autocrlf has CRLF line ends, which the
     // multi-line patterns of half_b_matmul and q4_b_matmul would not match.
@@ -100,7 +104,7 @@ fn shader_source() -> String {
     let thin_h_src = half_w_thin_matmul(thin_src);
     let split_reduce_src = include_str!("../shaders/matmul_split_reduce.wgsl");
     format!(
-        "{kernels_src}\n{matmul_src}\n{matmul_h_src}\n{matmul_q4_src}\n{matvec_src}\n{matvec_h_src}\n{matvec_q4_src}\n{thin_src}\n{thin_h_src}\n{split_reduce_src}\n{flash_v2_src}\n{flash_v2_bw_src}"
+        "{act_src}\n{kernels_src}\n{matmul_src}\n{matmul_h_src}\n{matmul_q4_src}\n{matvec_src}\n{matvec_h_src}\n{matvec_q4_src}\n{thin_src}\n{thin_h_src}\n{split_reduce_src}\n{flash_v2_src}\n{flash_v2_bw_src}"
     )
 }
 
@@ -318,6 +322,9 @@ impl Kernel {
 struct LazyKernel {
     entry_point: &'static str,
     cell: OnceLock<Kernel>,
+    /// The kernel of the 16-bit module (see `act16`), for the entry points
+    /// that run there.
+    f16: OnceLock<Kernel>,
 }
 
 impl LazyKernel {
@@ -325,6 +332,7 @@ impl LazyKernel {
         Self {
             entry_point,
             cell: OnceLock::new(),
+            f16: OnceLock::new(),
         }
     }
 
@@ -375,7 +383,7 @@ impl ComputeEngine {
                 decode_mode decode_metal multirow multirow_mode decode_nk decode_split
                 decode_split_half kv_half embedding_half linear_attn qwen4_step q4_lanes q8
                 fused_decode qwen4_attn qwen4_idx moe moe_late moe_route coop skinny fused_ref
-                lora_group immediates stub_read stub_rw_a stub_rw_b
+                lora_group act16 immediates stub_read stub_rw_a stub_rw_b
         )
     }
 
@@ -539,6 +547,18 @@ fn uniform_buffer(ctx: &WgpuContext, bytes: &[u8]) -> Buffer {
 /// with [`UnifiedTensor::to_vec`](crate::UnifiedTensor::to_vec)) submits it
 /// and waits for the GPU.
 /// Tensors are dense, row-major `f32` unless stated otherwise.
+///
+/// # 16-bit activations
+///
+/// The element-wise, activation, norm, softmax, loss, convolution, sampling,
+/// embedding and copying kernels also take activations and their gradients as
+/// [`DType::FP16`](crate::DType::FP16), on a device with `SHADER_F16`. All the
+/// activation operands of a call are then f16 and its other float operands
+/// (parameters, their gradients, statistics and losses) f32. Sums and products
+/// are done in f32; a stored value above 65504 in size becomes infinity.
+/// Operands that fit neither form, or f16 activations on a device without
+/// `SHADER_F16`, are an error where the method returns one and a panic where
+/// it does not.
 pub struct ComputeEngine {
     /// The parsed core WGSL module from which lazy core pipelines compile on first use.
     module: wgpu::ShaderModule,
@@ -691,6 +711,8 @@ pub struct ComputeEngine {
     /// Grouped LoRA kernels, compiled the first time a kernel, group size and
     /// rank run.
     lora_group: Mutex<HashMap<lora_group::Key, Arc<Kernel>>>,
+    /// What runs the kernels on f16 activations.
+    act16: act16::Act16,
     /// Whether the kernels read their parameters from immediates.
     immediates: bool,
     /// Reusable 4-byte storage stubs bound where a kernel declares an optional
@@ -873,6 +895,7 @@ impl ComputeEngine {
             skinny: Mutex::new(HashMap::new()),
             fused_ref: Mutex::new(HashMap::new()),
             lora_group: Mutex::new(HashMap::new()),
+            act16: act16::Act16::new(ctx),
             immediates,
             stub_read: OnceLock::new(),
             stub_rw_a: OnceLock::new(),
