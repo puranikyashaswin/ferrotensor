@@ -1,0 +1,403 @@
+//! `Tensor::backward_release` returns an activation's buffer to the pool once
+//! the backward pass has used it for the last time, and gives the gradients
+//! `Tensor::backward` gives, bit for bit.
+//!
+//! These need a real GPU, so they are `#[ignore]`d by default. Run them with:
+//!
+//! ```text
+//! cargo test -p ferrotensor-autograd --test release -- --ignored --test-threads=1
+//! ```
+
+#![allow(clippy::expect_used, clippy::arc_with_non_send_sync)]
+
+use std::cell::RefCell;
+use std::sync::{Arc, OnceLock};
+
+use ferrotensor_autograd::{checkpoint, checkpoint_with_params, AdamW, GraphReleased, Tensor};
+use ferrotensor_backend::{ComputeEngine, UnifiedTensor, WgpuContext};
+
+/// Elements of a tensor of the chain. Its 4,096 bytes are a size class of
+/// the pool, so every buffer is exactly as large as its tensor.
+const N: usize = 1024;
+const S: u64 = 4096;
+/// Products in the chain.
+const L: u64 = 5;
+
+struct Gpu(Arc<WgpuContext>, Arc<ComputeEngine>);
+
+/// One device for every run: creating several is unreliable on some drivers.
+fn gpu() -> &'static Gpu {
+    static GPU: OnceLock<Gpu> = OnceLock::new();
+    GPU.get_or_init(|| {
+        let ctx = Arc::new(pollster::block_on(WgpuContext::new()));
+        let engine = Arc::new(ComputeEngine::new(&ctx));
+        Gpu(ctx, engine)
+    })
+}
+
+/// Values that are not round numbers, so a wrong buffer shows in the bits.
+fn values(n: usize, seed: f32) -> Vec<f32> {
+    (0..n).map(|i| ((i as f32) * 0.37 + seed).sin()).collect()
+}
+
+fn leaf(shape: &[usize], seed: f32) -> Tensor {
+    let Gpu(ctx, _) = gpu();
+    let data = values(shape.iter().product(), seed);
+    Tensor::new(ctx.clone(), UnifiedTensor::new(ctx, &data, shape))
+}
+
+fn frozen(shape: &[usize], seed: f32) -> Tensor {
+    let t = leaf(shape, seed);
+    Tensor {
+        requires_grad: false,
+        ..t
+    }
+}
+
+fn bits(t: &UnifiedTensor) -> Vec<u32> {
+    let v = pollster::block_on(t.to_vec(&gpu().0)).expect("GPU readback");
+    v.iter().map(|x| x.to_bits()).collect()
+}
+
+fn grad_bits(leaves: &[Tensor]) -> Vec<Vec<u32>> {
+    leaves
+        .iter()
+        .map(|t| bits(t.grad.borrow().as_ref().expect("leaf gradient")))
+        .collect()
+}
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Mode {
+    Keep,
+    Release,
+}
+
+fn backward(t: &Tensor, mode: Mode) {
+    match mode {
+        Mode::Keep => t.backward(&gpu().1),
+        Mode::Release => t.backward_release(&gpu().1).expect("a fresh graph"),
+    }
+}
+
+fn live_buffers() -> u64 {
+    let now = gpu().0.memory().current();
+    now.categories.iter().map(|c| c.buffers).sum()
+}
+
+fn pool_requests() -> u64 {
+    let pool = &gpu().0.pool;
+    pool.buffers_created() + pool.buffers_reused()
+}
+
+/// Bytes and buffers of one backward pass.
+#[derive(Debug, PartialEq)]
+struct Pass {
+    live_before: u64,
+    peak: u64,
+    live_after: u64,
+    /// Buffers that went back to the pool.
+    returned: u64,
+}
+
+/// `h_i = h_{i-1} * p_i` for `L` products from the trainable leaf `h_0`. Each
+/// op saves `h_{i-1}` and `p_i` and makes a gradient for both.
+fn chain(mode: Mode) -> (Pass, Vec<Vec<u32>>) {
+    let Gpu(ctx, engine) = gpu();
+    let memory = ctx.memory();
+    let base = memory.live_bytes();
+    let mut leaves = vec![leaf(&[N], 0.1)];
+    let mut h = leaves[0].clone();
+    for i in 0..L {
+        let p = leaf(&[N], 1.0 + i as f32);
+        h = Tensor::mul(&h, &p, engine);
+        leaves.push(p);
+    }
+    let live_before = memory.live_bytes() - base;
+    let (buffers, requests) = (live_buffers(), pool_requests());
+    memory.reset_peak();
+    backward(&h, mode);
+    let peak = memory.peak_live_bytes() - base;
+    let live_after = memory.live_bytes() - base;
+    // Drawn from the pool or live before, and not live now. The seed of
+    // ones came and went outside the pool.
+    let returned = buffers + (pool_requests() - requests) - live_buffers();
+    let pass = Pass {
+        live_before,
+        peak,
+        live_after,
+        returned,
+    };
+    (pass, grad_bits(&leaves))
+}
+
+#[test]
+#[ignore = "needs a GPU"]
+fn a_chain_peaks_at_the_hand_computed_bytes() {
+    // Tensors of S bytes. Before backward: h_0, the L parameters and the L
+    // products, h_L being held by the caller. The seed adds one, and each op
+    // two gradients while its own output's gradient is still there.
+    let before = 2 * L + 1;
+
+    // Kept: an op leaves one tensor more than it found (the parameter's
+    // gradient; the gradient it was given goes, the one it passes on stays),
+    // so the last of the L ops peaks at `before + 1 + (L - 1) + 2`. In the
+    // end the L + 1 gradients of the leaves were added. The gradients of
+    // h_1 to h_{L-1} went back to the pool.
+    let (kept, kept_grads) = chain(Mode::Keep);
+    assert_eq!(
+        kept,
+        Pass {
+            live_before: before * S,
+            peak: (3 * L + 3) * S,
+            live_after: (3 * L + 2) * S,
+            returned: L - 1,
+        }
+    );
+
+    // Released: an op also gives back the activation it read, so every op
+    // starts from the same bytes and none peaks above the first. h_1 to
+    // h_{L-1} are gone in the end and went back to the pool too.
+    let (released, released_grads) = chain(Mode::Release);
+    assert_eq!(
+        released,
+        Pass {
+            live_before: before * S,
+            peak: (2 * L + 4) * S,
+            live_after: (2 * L + 3) * S,
+            returned: 2 * (L - 1),
+        }
+    );
+    assert_eq!(kept.peak - released.peak, (L - 1) * S);
+    assert_eq!(kept_grads, released_grads);
+}
+
+#[test]
+#[ignore = "needs a GPU"]
+fn ops_that_need_no_gradient_are_released_before_the_first_gradient() {
+    let Gpu(ctx, engine) = gpu();
+    let memory = ctx.memory();
+    let peak = |mode| {
+        let base = memory.live_bytes();
+        let x = frozen(&[N], 0.1);
+        let p = leaf(&[N], 0.7);
+        // The second product saves the first one: an activation no backward
+        // ever reads.
+        let h = Tensor::mul(&Tensor::mul(&x, &x, engine), &x, engine);
+        let y = Tensor::mul(&h, &p, engine);
+        assert!(!h.requires_grad && h.creator.is_some());
+        drop(h);
+        memory.reset_peak();
+        backward(&y, mode);
+        (memory.peak_live_bytes() - base, grad_bits(&[p]))
+    };
+    // x, p, x * x, h, y, the seed and two gradients.
+    let (kept, kept_grad) = peak(Mode::Keep);
+    assert_eq!(kept, 8 * S);
+    let (released, released_grad) = peak(Mode::Release);
+    assert_eq!(released, 7 * S);
+    assert_eq!(kept_grad, released_grad);
+}
+
+const T: usize = 6;
+const K: usize = 16;
+const R: usize = 4;
+
+/// Weights of [`layer`]: a frozen f32 weight, an adapter pair, a norm and a
+/// trainable matrix.
+struct Weights {
+    w: Tensor,
+    a: Tensor,
+    b: Tensor,
+    norm: Tensor,
+    m: Tensor,
+}
+
+fn weights() -> Weights {
+    Weights {
+        w: frozen(&[K, K], 0.7),
+        a: leaf(&[K, R], 1.3),
+        b: leaf(&[R, K], 1.9),
+        norm: leaf(&[K], 2.3),
+        m: leaf(&[K, K], 3.1),
+    }
+}
+
+impl Weights {
+    fn trainable(&self) -> Vec<Tensor> {
+        [&self.a, &self.b, &self.norm, &self.m]
+            .map(Tensor::clone)
+            .to_vec()
+    }
+}
+
+/// A layer whose activations have several consumers: `x` is read by the
+/// norm and the residual add, `gate` by the activation and the product.
+fn layer(x: &Tensor, w: &Weights) -> Tensor {
+    let Gpu(_, engine) = gpu();
+    let h = Tensor::rms_norm(x, &w.norm, 1e-5, engine);
+    let y = Tensor::matmul(&h, &w.w, engine);
+    let y = Tensor::add(
+        &y,
+        &Tensor::matmul(&Tensor::matmul(&h, &w.a, engine), &w.b, engine),
+        engine,
+    );
+    let gate = Tensor::matmul(&h, &w.m, engine);
+    let y = Tensor::add(
+        &y,
+        &Tensor::mul(&gate, &Tensor::silu(&gate, engine), engine),
+        engine,
+    );
+    Tensor::add(x, &y, engine)
+}
+
+/// Two layers, the second checkpointed: its replay is a graph of its own.
+fn model(x: &Tensor, first: &Weights, second: &Arc<Weights>) -> Tensor {
+    let Gpu(_, engine) = gpu();
+    let h = layer(x, first);
+    let replayed = second.clone();
+    checkpoint_with_params(
+        vec![h],
+        &second.trainable(),
+        move |i, _| vec![layer(&i[0], &replayed)],
+        engine,
+    )
+    .pop()
+    .expect("one output")
+}
+
+#[test]
+#[ignore = "needs a GPU"]
+fn two_adamw_steps_have_the_same_bits() {
+    let Gpu(_, engine) = gpu();
+    let run = |mode| {
+        let (first, second) = (weights(), Arc::new(weights()));
+        let mut params = first.trainable();
+        params.extend(second.trainable());
+        let mut optimizer = AdamW::new(engine.clone(), 1e-2);
+        let mut seen = Vec::new();
+        for step in 0..2 {
+            let x = leaf(&[T, K], 0.1 + step as f32);
+            let y = model(&x, &first, &second);
+            backward(&y, mode);
+            // What the caller holds keeps its values.
+            seen.push(bits(&y.data));
+            seen.extend(grad_bits(&params));
+            seen.extend(grad_bits(&[x]));
+            optimizer.step(&params);
+            for p in &params {
+                p.zero_grad();
+            }
+        }
+        seen.extend(params.iter().map(|p| bits(&p.data)));
+        seen
+    };
+    let kept = run(Mode::Keep);
+    assert!(
+        kept.iter().flatten().any(|b| f32::from_bits(*b) != 0.0),
+        "every value is zero"
+    );
+    assert_eq!(kept, run(Mode::Release));
+}
+
+#[test]
+#[ignore = "needs a GPU"]
+fn a_released_graph_is_an_error_and_never_a_leaf() {
+    let Gpu(_, engine) = gpu();
+    let (x, w) = (leaf(&[T, K], 0.1), weights());
+    let y = layer(&x, &w);
+    y.backward_release(engine).expect("a fresh graph");
+    let once = grad_bits(&w.trainable());
+
+    assert_eq!(y.backward_release(engine), Err(GraphReleased));
+    let kept = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| y.backward(engine)));
+    assert!(kept.is_err(), "backward walked a released graph");
+    assert_eq!(
+        grad_bits(&w.trainable()),
+        once,
+        "a failed pass changed a gradient"
+    );
+    assert!(y.grad.borrow().is_none(), "a failed pass left its seed");
+
+    // The ops are still there, with the shapes of their inputs.
+    let shapes: Vec<Vec<usize>> = y
+        .creator
+        .as_ref()
+        .expect("a released op is no leaf")
+        .inputs()
+        .iter()
+        .map(|t| t.data.shape.clone())
+        .collect();
+    assert_eq!(shapes, [[T, K], [T, K]]);
+    y.zero_grad_graph();
+    for t in w.trainable().iter().chain([&x]) {
+        assert!(t.grad.borrow().is_none(), "a leaf kept its gradient");
+    }
+
+    // A new op on a released graph's output meets the same error.
+    let z = Tensor::silu(&y, engine);
+    assert_eq!(z.backward_release(engine), Err(GraphReleased));
+}
+
+#[test]
+#[ignore = "needs a GPU"]
+fn two_losses_share_ops_when_the_last_pass_releases_them() {
+    let Gpu(_, engine) = gpu();
+    let run = |last| {
+        let (x, w) = (leaf(&[T, K], 0.1), weights());
+        let shared = layer(&x, &w);
+        let silu = Tensor::silu(&shared, engine);
+        let scaled = Tensor::scale(&shared, 0.5, engine);
+        silu.backward(engine);
+        let once = grad_bits(&w.trainable());
+        backward(&scaled, last);
+        let twice = grad_bits(&w.trainable());
+        assert_ne!(once, twice, "the second loss added nothing");
+        twice
+    };
+    assert_eq!(run(Mode::Keep), run(Mode::Release));
+}
+
+/// `f(h)` replayed, plus `t`, where `f` also reads `t` without declaring it.
+/// The walk passes `t`'s ops before it reaches the replay that needs them.
+#[test]
+#[ignore = "needs a GPU"]
+fn a_replay_reaches_the_ops_of_a_tensor_it_captured() {
+    let Gpu(_, engine) = gpu();
+    let run = |mode| {
+        let leaves = [leaf(&[N], 0.1), leaf(&[N], 0.9)];
+        let h = Tensor::silu(&leaves[0], engine);
+        let t = Tensor::mul(&Tensor::silu(&leaves[1], engine), &leaves[1], engine);
+        let captured = t.clone();
+        let replayed = checkpoint(
+            vec![h],
+            move |i, e| vec![Tensor::mul(&i[0], &captured, e)],
+            engine,
+        )
+        .pop()
+        .expect("one output");
+        let y = Tensor::add(&replayed, &t, engine);
+        backward(&y, mode);
+        grad_bits(&leaves)
+    };
+    assert_eq!(run(Mode::Keep), run(Mode::Release));
+}
+
+/// Two tensors with one creator and a gradient slot each: the op runs
+/// backward once per slot.
+#[test]
+#[ignore = "needs a GPU"]
+fn an_op_two_tensors_share_is_released_after_the_second() {
+    let Gpu(_, engine) = gpu();
+    let run = |mode| {
+        let x = leaf(&[N], 0.1);
+        let t = Tensor::silu(&Tensor::silu(&x, engine), engine);
+        let twin = Tensor {
+            grad: Arc::new(RefCell::new(None)),
+            ..t.clone()
+        };
+        let y = Tensor::mul(&t, &twin, engine);
+        backward(&y, mode);
+        grad_bits(&[x])
+    };
+    assert_eq!(run(Mode::Keep), run(Mode::Release));
+}
