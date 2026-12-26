@@ -168,10 +168,6 @@ fn matmul_entries_refuse() {
             splits: 2,
         },
         MatmulPath::DecodeMatvecWide { cols: 32, rows: 4 },
-        MatmulPath::MultiRow {
-            cols: Some(32),
-            rows: Some(4),
-        },
         MatmulPath::DecodeMatvecNk,
     ];
     for path in paths {

@@ -51,6 +51,17 @@ const SHAPES: [(usize, usize, usize); 7] = [
 /// neither 4 nor a tile, and more rows than one row block holds.
 const SMALL_M_SHAPES: [(usize, usize, usize); 3] = [(1, 5, 3), (17, 259, 261), (200, 300, 257)];
 
+/// `(m, k, n)` of the multi-row cases, K a multiple of 4 and N of 8 as that
+/// kernel needs: a row count for every bound it is built for, and shapes the
+/// router gives it when FERROTENSOR_MULTIROW is `on`.
+const MULTIROW_SHAPES: [(usize, usize, usize); 5] = [
+    (2, 4, 8),
+    (3, 132, 136),
+    (7, 260, 136),
+    (10, 512, 200),
+    (16, 140, 40),
+];
+
 /// An epilogue that reads the output.
 const MIXED: Epilogue = Epilogue {
     alpha: 0.5,
@@ -323,6 +334,61 @@ fn f16_small_m_matmuls_match_the_host_reference() {
                                     "{case}: element {i} is {got}, the reference {want}"
                                 ));
                             }
+                        }
+                    }
+                }
+            }
+        }
+        assert!(
+            wrong.is_empty(),
+            "immediates {}: {} cases wrong\n{}",
+            engine.uses_immediates(),
+            wrong.len(),
+            wrong.join("\n")
+        );
+    }
+}
+
+/// The multi-row matvec on every storage mix, forced with each tile width
+/// and both row steps, and as the router picks it.
+#[test]
+#[ignore = "needs a GPU; run with --ignored --test-threads=1"]
+fn f16_multirow_matmuls_match_the_host_reference() {
+    let _lock = gpu_lock::lock();
+    let paths = [(16, 4), (32, 8), (64, 8)]
+        .map(|(cols, rows)| MatmulPath::MultiRow {
+            cols: Some(cols),
+            rows: Some(rows),
+        })
+        .into_iter()
+        .chain([MatmulPath::Auto])
+        .collect::<Vec<_>>();
+    for (ctx, engine) in engines() {
+        if !has_f16(&ctx) {
+            return;
+        }
+        let mut wrong = Vec::new();
+        for (m, k, n) in MULTIROW_SHAPES {
+            for [da, db, dout] in MIXES {
+                let (a, a_read) = operand(&ctx, &values(m * k, 1), &[m, k], da);
+                let (b, b_read) = operand(&ctx, &values(k * n, 2), &[k, n], db);
+                for ep in [Epilogue::STORE, MIXED] {
+                    let (_, old) = operand(&ctx, &values(m * n, 3), &[m, n], dout);
+                    let want = reference([&a_read, &b_read, &old], (m, k, n), Layout::Plain, ep);
+                    for &path in &paths {
+                        let case = format!(
+                            "{m} x {k} x {n} a {da:?} b {db:?} out {dout:?} {ep:?} {path:?}"
+                        );
+                        let (out, _) = operand(&ctx, &values(m * n, 3), &[m, n], dout);
+                        engine
+                            .matmul_with_path_into(&ctx, false, [&a, &b, &out], path, ep)
+                            .unwrap();
+                        let got = read(&ctx, &out);
+                        if let Some((i, got, want)) = first_wrong(&got, &want, dout == DType::FP16)
+                        {
+                            wrong.push(format!(
+                                "{case}: element {i} is {got}, the reference {want}"
+                            ));
                         }
                     }
                 }

@@ -446,7 +446,10 @@ impl ComputeEngine {
         // The paths that force one of the other kernels have no 16-bit form.
         if !matches!(
             path,
-            MatmulPath::Auto | MatmulPath::Previous | MatmulPath::SmallM { .. }
+            MatmulPath::Auto
+                | MatmulPath::Previous
+                | MatmulPath::SmallM { .. }
+                | MatmulPath::MultiRow { .. }
         ) {
             no_f16("matmul_with_path", [("a", a), ("out", out)])?;
         }
@@ -657,7 +660,7 @@ impl ComputeEngine {
     /// [`small_m::routes`] takes the shape, a tile fits the device and the
     /// device does not skip that kernel (Metal), else
     /// [`matmul_previous`](Self::matmul_previous). With f16 activations (`a`
-    /// or `out`) only the last two of these run. Returns the small-M tile and
+    /// or `out`) only the last three of these run. Returns the small-M tile and
     /// split when that kernel ran.
     ///
     /// # Panics
@@ -674,8 +677,13 @@ impl ComputeEngine {
     ) -> Option<SmallMLaunch> {
         let refused = self.matmul_refusal("matmul", [a, b, out]);
         assert!(refused.is_none(), "{}", refused.unwrap_or_default());
-        // Of the routes below only small-M and the last read f16 activations.
+        // Of the routes below only the last three read f16 activations.
         if Acts::of(a, out) != Acts::F32 {
+            if matches!(layout, Layout::Plain)
+                && self.matvec_multirow_routed(ctx, (m, k, n), [a, b, out], ep)
+            {
+                return None;
+            }
             if let Some((transposed_b, tile)) = self.small_m_route(layout, b.dtype, (m, k, n)) {
                 return Some(self.matmul_small_m(
                     ctx,

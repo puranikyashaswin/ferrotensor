@@ -7,7 +7,9 @@
 // with M rows of x: a weight is read once and used for every row, so the
 // bytes read are those of one matvec however many rows there are. engine/
 // multirow.rs fills the %MARKERS%: the weight type, the row loader, the tile,
-// and the unrolled code for MR rows.
+// and the unrolled code for MR rows. x and out are activations, read as
+// ACT_IN and written as ACT (the storage is that of act_in_*.wgsl and
+// act_*.wgsl); every sum is f32.
 //
 // The workgroup is that of the wide kernel: 128 threads cover COLS output
 // columns (16, 32 or 64). A thread reads 8 consecutive columns of a row of
@@ -34,9 +36,9 @@ const MVR_ROWS: u32 = %ROWS%u;     // rows of w a thread loads per step
 const MVR_STRIDE: u32 = %STRIDE%u; // rows of w of one step of the workgroup
 const MVR_PARTS: u32 = %PARTS%u;   // 128 / COLS: partial sums per column
 
-@group(0) @binding(0) var<storage, read> mvr_x: array<vec4<f32>>;
+@group(0) @binding(0) var<storage, read> mvr_x: array<vec4<ACT_IN>>;
 @group(0) @binding(1) var<storage, read> mvd_w: array<%W_VEC4%>;
-@group(0) @binding(2) var<storage, read_write> mvr_out: array<f32>;
+@group(0) @binding(2) var<storage, read_write> mvr_out: array<ACT>;
 @group(0) @binding(3) var<uniform> mvr_params: array<vec4<u32>, 2>; // [K, N, alpha bits, beta bits], [M, 0, 0, 0]
 
 // Eight consecutive columns of one row of w.
@@ -54,13 +56,13 @@ var<workgroup> mvr_slots: array<f32, 128>;
 // Values 4 q .. 4 q + 3 of row i of x, `kv` being the vec4s of a row; zeros
 // for a row at or past `m`.
 fn mvr_x4(i: u32, q: u32, kv: u32, m: u32) -> vec4<f32> {
-    if (i < m) { return mvr_x[i * kv + q]; }
+    if (i < m) { return act_in_load4(mvr_x[i * kv + q]); }
     return vec4<f32>(0.0);
 }
 
 // Value `col` of row i of x, for the rows after the last whole step.
 fn mvr_x1(i: u32, col: u32, kv: u32, m: u32) -> f32 {
-    if (i < m) { return mvr_x[i * kv + (col >> 2u)][col & 3u]; }
+    if (i < m) { return act_in_load(mvr_x[i * kv + (col >> 2u)][col & 3u]); }
     return 0.0;
 }
 

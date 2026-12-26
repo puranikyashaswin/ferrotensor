@@ -3,8 +3,10 @@
 //! rows (see matvec_multirow.wgsl and matvec_multirow_q8.wgsl). It is the wide decode matvec
 //! ([`decode_matvec_wide`](super::decode_matvec_wide)) with `MR`
 //! accumulators of 8 columns per thread, for the prompts and chat turns of
-//! fewer rows than the small-M kernel takes.
+//! fewer rows than the small-M kernel takes. The activations are f32 or f16,
+//! and f32 only against an 8-bit weight.
 
+use super::act_family::{self, Acts};
 use super::decode_matvec::{self, ROW_F16, ROW_F32};
 use super::decode_matvec_wide::{wide_tile, Tile, THREADS, TILE_COLS};
 use super::small_m::SMALL_M_MIN_ROWS;
@@ -125,8 +127,9 @@ pub(super) fn tile_is_valid(tile: Tile) -> bool {
     tile.is_valid() && matches!(tile.rows, 4 | 8)
 }
 
-/// A compiled variant: its tile, whether the weights are f16, and its row bound.
-type Key = (Tile, bool, u32);
+/// A compiled variant: its tile, whether the weights are f16, its row bound
+/// and the storages of the activations.
+type Key = (Tile, bool, u32, Acts);
 
 /// The multi-row kernels of one engine.
 #[derive(Default)]
@@ -247,9 +250,11 @@ fn reduce(mr: u32) -> String {
         lines.push(format!("        if (col < n && {i}u < m) {{"));
         lines.push("            var o = alpha * sum;".to_string());
         lines.push(format!(
-            "            if (beta != 0.0) {{ o = o + beta * mvr_out[{i}u * n + col]; }}"
+            "            if (beta != 0.0) {{ o = o + beta * act_load(mvr_out[{i}u * n + col]); }}"
         ));
-        lines.push(format!("            mvr_out[{i}u * n + col] = o;"));
+        lines.push(format!(
+            "            mvr_out[{i}u * n + col] = act_store(o);"
+        ));
         lines.push("        }".to_string());
         lines.push("    }".to_string());
     }
@@ -257,8 +262,14 @@ fn reduce(mr: u32) -> String {
 }
 
 /// The WGSL of the multi-row kernel for `tile`, f16 (`half_w`) or f32
-/// weights and a row bound of `mr` rows.
-pub(super) fn source(tile: Tile, half_w: bool, mr: u32) -> String {
+/// weights and a row bound of `mr` rows, the activations in the storages of
+/// `acts`, and the parameters as immediates when `immediates` is set.
+pub(super) fn source(tile: Tile, half_w: bool, mr: u32, acts: Acts, immediates: bool) -> String {
+    act_family::prefixed(acts, &generate(tile, half_w, mr), immediates)
+}
+
+/// The kernel of [`source`], without the storage declarations.
+fn generate(tile: Tile, half_w: bool, mr: u32) -> String {
     TEMPLATE
         .replace("\r\n", "\n")
         .replace("%W_VEC4%", if half_w { "vec4<u32>" } else { "vec4<f32>" })
@@ -281,11 +292,9 @@ fn compile(
     tile: Tile,
     half_w: bool,
     mr: u32,
+    acts: Acts,
 ) -> Result<Kernel, String> {
-    let mut src = source(tile, half_w, mr);
-    if immediates {
-        src = immediate_params(&src);
-    }
+    let src = source(tile, half_w, mr, acts, immediates);
     let module = ctx.catch_errors(|| {
         ctx.shader_checks()
             .module(&ctx.device, "matvec_multirow", src)
@@ -300,8 +309,8 @@ impl ComputeEngine {
         THREADS <= self.small_m_max_threads && WORKGROUP_BYTES <= self.small_m_max_bytes
     }
 
-    /// The kernel for `tile`, `half_w` and `mr` rows, compiled on first use,
-    /// or `None` when this device refused it.
+    /// The kernel for `tile`, `half_w`, `mr` rows and `acts`, compiled on
+    /// first use, or `None` when this device refused it.
     // The module is its own, so a shader error on one backend costs this
     // kernel and not the engine; `catch_errors` opens the scopes wgpu needs
     // to report it instead of panicking.
@@ -311,6 +320,7 @@ impl ComputeEngine {
         tile: Tile,
         half_w: bool,
         mr: u32,
+        acts: Acts,
     ) -> Option<Arc<Kernel>> {
         let mut cache = self
             .multirow
@@ -318,9 +328,9 @@ impl ComputeEngine {
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
         cache
-            .entry((tile, half_w, mr))
+            .entry((tile, half_w, mr, acts))
             .or_insert_with(
-                || match compile(ctx, self.immediates, tile, half_w, mr) {
+                || match compile(ctx, self.immediates, tile, half_w, mr, acts) {
                     Ok(kernel) => Some(Arc::new(kernel)),
                     Err(e) => {
                         log::warn!(
@@ -337,8 +347,9 @@ impl ComputeEngine {
     /// Records `out[M, N] = alpha * a[M, K] @ w[K, N] + beta * out` (`ep`)
     /// with the multi-row kernel of `tile`, and returns whether it did;
     /// `false` records nothing.
-    // `w` is f32 or f16. The caller checks 2 <= M <= MAX_ROWS, N a multiple
-    // of 8, K a multiple of 4, `multirow_fits` and `tile_is_valid`.
+    // `a`, `w` and `out` are f32 or f16. The caller checks 2 <= M <= MAX_ROWS,
+    // N a multiple of 8, K a multiple of 4, `multirow_fits` and
+    // `tile_is_valid`, and refuses f16 on a device without SHADER_F16.
     pub(super) fn matvec_multirow(
         &self,
         ctx: &WgpuContext,
@@ -348,7 +359,8 @@ impl ComputeEngine {
         ep: Epilogue,
     ) -> bool {
         let half_w = matches!(w.dtype, DType::FP16);
-        let Some(kernel) = self.multirow_kernel(ctx, tile, half_w, bucket(m)) else {
+        let acts = Acts::of(a, out);
+        let Some(kernel) = self.multirow_kernel(ctx, tile, half_w, bucket(m), acts) else {
             return false;
         };
         let label = KernelLabel {
@@ -676,6 +688,8 @@ mod tests {
         reduce, routes, routes_q8, source, step, tail, tile_is_valid, MultirowMode, MAX_ROWS,
         MULTIROW_ENV,
     };
+    use crate::engine::act16::{wgsl_check::widens_before_arithmetic, Store};
+    use crate::engine::act_family::Acts;
     use crate::engine::decode_matvec_wide::{Tile, TILE_COLS};
     use crate::DType;
 
@@ -702,7 +716,7 @@ mod tests {
                 let tile = Tile { cols, rows };
                 for half_w in [false, true] {
                     for mr in BOUNDS {
-                        let src = source(tile, half_w, mr);
+                        let src = source(tile, half_w, mr, Acts::F32, false);
                         let what = format!("multirow {tile:?} half_w {half_w} mr {mr}");
                         assert!(
                             !MARKERS.iter().any(|marker| src.contains(marker)),
@@ -735,7 +749,7 @@ mod tests {
         ] {
             for half_w in [false, true] {
                 for mr in [2, MAX_ROWS] {
-                    let src = super::immediate_params(&source(tile, half_w, mr));
+                    let src = source(tile, half_w, mr, Acts::F32, true);
                     assert!(!src.contains("var<uniform>"));
                     assert!(src.contains("var<immediate> mvr_params: array<vec4<u32>, 2>;"));
                     let module = match naga::front::wgsl::parse_str(&src) {
@@ -759,6 +773,33 @@ mod tests {
         }
     }
 
+    /// With f16 activations every variant still validates and does all its
+    /// arithmetic in 32 bits.
+    #[test]
+    fn variants_for_f16_activations_widen_before_arithmetic() {
+        let mixes = [
+            (Store::F16, Store::F16),
+            (Store::F16, Store::F32),
+            (Store::F32, Store::F16),
+        ];
+        for cols in TILE_COLS {
+            for rows in [4, 8] {
+                for half_w in [false, true] {
+                    for mr in [2, MAX_ROWS] {
+                        for (input, output) in mixes {
+                            for immediates in [false, true] {
+                                let acts = Acts { input, output };
+                                let tile = Tile { cols, rows };
+                                let src = source(tile, half_w, mr, acts, immediates);
+                                assert_eq!(widens_before_arithmetic(&src), ["matvec_multirow"]);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     #[test]
     fn the_constants_follow_the_tile() {
         // (cols, rows, lanes, stride, parts): 128 threads, so slices = 128 / lanes.
@@ -768,7 +809,7 @@ mod tests {
             (64, 8, 8, 128, 2),
             (64, 4, 8, 64, 2),
         ] {
-            let src = source(Tile { cols, rows }, true, 4);
+            let src = source(Tile { cols, rows }, true, 4, Acts::F32, false);
             for line in [
                 format!("const MVR_COLS: u32 = {cols}u;"),
                 format!("const MVR_LANES: u32 = {lanes}u;"),
@@ -781,7 +822,7 @@ mod tests {
         }
         // The workgroup memory is the wide kernel's, whatever the row bound.
         assert_eq!(super::WORKGROUP_BYTES, 4608);
-        let src = source(Tile { cols: 64, rows: 8 }, true, MAX_ROWS);
+        let src = source(Tile { cols: 64, rows: 8 }, true, MAX_ROWS, Acts::F32, false);
         assert!(src.contains("array<f32, 1024>"));
         assert!(src.contains("array<f32, 128>"));
     }
@@ -838,7 +879,7 @@ mod tests {
                     "row {i}"
                 );
                 assert!(
-                    text.contains(&format!("mvr_out[{i}u * n + col] = o;")),
+                    text.contains(&format!("mvr_out[{i}u * n + col] = act_store(o);")),
                     "row {i}"
                 );
             }
