@@ -7,7 +7,8 @@
 // a KV cache). Key j is visible when j < seq_k, j <= i + causal_offset if
 // causal, and |i + causal_offset - j| < window if window > 0. An additive mask
 // with broadcast strides and attention dropout are also supported.
-// head_dim <= 128.
+// head_dim <= 128. q, k and v are activations read as ACT_IN and out is
+// written as ACT (act_in_*.wgsl, act_*.wgsl); every score and sum is f32.
 //
 // A workgroup covers FA_TILE_Q queries of one (batch, head) and streams K/V
 // through workgroup memory FA_TILE_K keys at a time as vec4s, keeping a
@@ -32,10 +33,10 @@ const FA_SLICES: u32 = 4u;    // vec4s of head_dim per thread: FA_MAX_D / 4 / FA
 // Scores at or below this are treated as masked out (-inf).
 const FA_MASKED: f32 = -1.0e30;
 
-@group(0) @binding(0) var<storage, read> flash_v2_q: array<f32>;
-@group(0) @binding(1) var<storage, read> flash_v2_k: array<f32>;
-@group(0) @binding(2) var<storage, read> flash_v2_v: array<f32>;
-@group(0) @binding(3) var<storage, read_write> flash_v2_out: array<f32>;
+@group(0) @binding(0) var<storage, read> flash_v2_q: array<ACT_IN>;
+@group(0) @binding(1) var<storage, read> flash_v2_k: array<ACT_IN>;
+@group(0) @binding(2) var<storage, read> flash_v2_v: array<ACT_IN>;
+@group(0) @binding(3) var<storage, read_write> flash_v2_out: array<ACT>;
 
 struct FlashV2Params {
     batch_size: u32,
@@ -128,26 +129,41 @@ fn fa_ld4(buf_sel: u32, base: u32, c4: u32, d_len: u32) -> vec4<f32> {
     let at = base + c;
     if (c + 3u < d_len) {
         if (buf_sel == 0u) {
-            return vec4<f32>(flash_v2_q[at], flash_v2_q[at + 1u], flash_v2_q[at + 2u], flash_v2_q[at + 3u]);
+            return vec4<f32>(
+                act_in_load(flash_v2_q[at]),
+                act_in_load(flash_v2_q[at + 1u]),
+                act_in_load(flash_v2_q[at + 2u]),
+                act_in_load(flash_v2_q[at + 3u]),
+            );
         }
         if (buf_sel == 1u) {
-            return vec4<f32>(flash_v2_k[at], flash_v2_k[at + 1u], flash_v2_k[at + 2u], flash_v2_k[at + 3u]);
+            return vec4<f32>(
+                act_in_load(flash_v2_k[at]),
+                act_in_load(flash_v2_k[at + 1u]),
+                act_in_load(flash_v2_k[at + 2u]),
+                act_in_load(flash_v2_k[at + 3u]),
+            );
         }
-        return vec4<f32>(flash_v2_v[at], flash_v2_v[at + 1u], flash_v2_v[at + 2u], flash_v2_v[at + 3u]);
+        return vec4<f32>(
+            act_in_load(flash_v2_v[at]),
+            act_in_load(flash_v2_v[at + 1u]),
+            act_in_load(flash_v2_v[at + 2u]),
+            act_in_load(flash_v2_v[at + 3u]),
+        );
     }
     var r = vec4<f32>(0.0);
     if (buf_sel == 0u) {
-        if (c < d_len) { r.x = flash_v2_q[at]; }
-        if (c + 1u < d_len) { r.y = flash_v2_q[at + 1u]; }
-        if (c + 2u < d_len) { r.z = flash_v2_q[at + 2u]; }
+        if (c < d_len) { r.x = act_in_load(flash_v2_q[at]); }
+        if (c + 1u < d_len) { r.y = act_in_load(flash_v2_q[at + 1u]); }
+        if (c + 2u < d_len) { r.z = act_in_load(flash_v2_q[at + 2u]); }
     } else if (buf_sel == 1u) {
-        if (c < d_len) { r.x = flash_v2_k[at]; }
-        if (c + 1u < d_len) { r.y = flash_v2_k[at + 1u]; }
-        if (c + 2u < d_len) { r.z = flash_v2_k[at + 2u]; }
+        if (c < d_len) { r.x = act_in_load(flash_v2_k[at]); }
+        if (c + 1u < d_len) { r.y = act_in_load(flash_v2_k[at + 1u]); }
+        if (c + 2u < d_len) { r.z = act_in_load(flash_v2_k[at + 2u]); }
     } else {
-        if (c < d_len) { r.x = flash_v2_v[at]; }
-        if (c + 1u < d_len) { r.y = flash_v2_v[at + 1u]; }
-        if (c + 2u < d_len) { r.z = flash_v2_v[at + 2u]; }
+        if (c < d_len) { r.x = act_in_load(flash_v2_v[at]); }
+        if (c + 1u < d_len) { r.y = act_in_load(flash_v2_v[at + 1u]); }
+        if (c + 2u < d_len) { r.z = act_in_load(flash_v2_v[at + 2u]); }
     }
     return r;
 }
@@ -287,10 +303,10 @@ fn flash_attention_v2_metal(
         for (var i = 0u; i < n_sl; i++) {
             let o = acc[i] * inv;
             let d = (lane + i * FA_TPR) * 4u;
-            flash_v2_out[q_base + d] = o.x;
-            if (d + 1u < d_len) { flash_v2_out[q_base + d + 1u] = o.y; }
-            if (d + 2u < d_len) { flash_v2_out[q_base + d + 2u] = o.z; }
-            if (d + 3u < d_len) { flash_v2_out[q_base + d + 3u] = o.w; }
+            flash_v2_out[q_base + d] = act_store(o.x);
+            if (d + 1u < d_len) { flash_v2_out[q_base + d + 1u] = act_store(o.y); }
+            if (d + 2u < d_len) { flash_v2_out[q_base + d + 2u] = act_store(o.z); }
+            if (d + 3u < d_len) { flash_v2_out[q_base + d + 3u] = act_store(o.w); }
         }
     }
 }
@@ -381,7 +397,7 @@ fn flash_attention_decode(
             let keys = min(FA_DEC_KEYS, k_end - k_start);
             for (var j = 0u; j < keys; j++) {
                 let v_row = ((batch_idx * p.seq_k + k_start + j) * p.num_kv_heads + kv_head_idx) * d_len;
-                acc = fma(fa_dec_w[j], flash_v2_v[v_row + lid], acc);
+                acc = fma(fa_dec_w[j], act_in_load(flash_v2_v[v_row + lid]), acc);
             }
         }
         m_run = m_new;
@@ -391,6 +407,6 @@ fn flash_attention_decode(
     if (lid < d_len) {
         var inv = 0.0;
         if (l_run > 0.0) { inv = 1.0 / l_run; }
-        flash_v2_out[q_base + lid] = acc * inv;
+        flash_v2_out[q_base + lid] = act_store(acc * inv);
     }
 }

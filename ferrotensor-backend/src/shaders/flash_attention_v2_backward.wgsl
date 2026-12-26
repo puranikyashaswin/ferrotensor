@@ -23,15 +23,18 @@
 // enough workgroups to fill the GPU, and the tiles take 16 KB of workgroup
 // memory, the floor every WebGPU adapter offers. Each pass uses at most 8
 // storage buffers.
+// q, k, v, out and grad_out are activations read as ACT_IN, and dQ, dK and dV
+// are stored as ACT (act_in_*.wgsl, act_*.wgsl). The statistics, the mask and
+// the partials that flash_group_sum adds up are f32, as every sum is.
 
-@group(0) @binding(0) var<storage, read> fab2_q: array<f32>;
-@group(0) @binding(1) var<storage, read> fab2_k: array<f32>;
-@group(0) @binding(2) var<storage, read> fab2_v: array<f32>;
-@group(0) @binding(3) var<storage, read> fab2_out: array<f32>;
-@group(0) @binding(4) var<storage, read> fab2_grad_out: array<f32>;
-@group(0) @binding(5) var<storage, read_write> fab2_dq: array<f32>;
-@group(0) @binding(6) var<storage, read_write> fab2_dk: array<f32>;
-@group(0) @binding(7) var<storage, read_write> fab2_dv: array<f32>;
+@group(0) @binding(0) var<storage, read> fab2_q: array<ACT_IN>;
+@group(0) @binding(1) var<storage, read> fab2_k: array<ACT_IN>;
+@group(0) @binding(2) var<storage, read> fab2_v: array<ACT_IN>;
+@group(0) @binding(3) var<storage, read> fab2_out: array<ACT_IN>;
+@group(0) @binding(4) var<storage, read> fab2_grad_out: array<ACT_IN>;
+@group(0) @binding(5) var<storage, read_write> fab2_dq: array<ACT>;
+@group(0) @binding(6) var<storage, read_write> fab2_dk: array<ACT>;
+@group(0) @binding(7) var<storage, read_write> fab2_dv: array<ACT>;
 
 struct FlashBwdParams {
     batch_size: u32,
@@ -86,12 +89,17 @@ fn fab2_ld4_q(base: u32, c4: u32) -> vec4<f32> {
     let d = fab2_params.head_dim;
     let at = base + c;
     if (c + 3u < d) {
-        return vec4<f32>(fab2_q[at], fab2_q[at + 1u], fab2_q[at + 2u], fab2_q[at + 3u]);
+        return vec4<f32>(
+            act_in_load(fab2_q[at]),
+            act_in_load(fab2_q[at + 1u]),
+            act_in_load(fab2_q[at + 2u]),
+            act_in_load(fab2_q[at + 3u]),
+        );
     }
     var r = vec4<f32>(0.0);
-    if (c < d) { r.x = fab2_q[at]; }
-    if (c + 1u < d) { r.y = fab2_q[at + 1u]; }
-    if (c + 2u < d) { r.z = fab2_q[at + 2u]; }
+    if (c < d) { r.x = act_in_load(fab2_q[at]); }
+    if (c + 1u < d) { r.y = act_in_load(fab2_q[at + 1u]); }
+    if (c + 2u < d) { r.z = act_in_load(fab2_q[at + 2u]); }
     return r;
 }
 
@@ -100,12 +108,17 @@ fn fab2_ld4_k(base: u32, c4: u32) -> vec4<f32> {
     let d = fab2_params.head_dim;
     let at = base + c;
     if (c + 3u < d) {
-        return vec4<f32>(fab2_k[at], fab2_k[at + 1u], fab2_k[at + 2u], fab2_k[at + 3u]);
+        return vec4<f32>(
+            act_in_load(fab2_k[at]),
+            act_in_load(fab2_k[at + 1u]),
+            act_in_load(fab2_k[at + 2u]),
+            act_in_load(fab2_k[at + 3u]),
+        );
     }
     var r = vec4<f32>(0.0);
-    if (c < d) { r.x = fab2_k[at]; }
-    if (c + 1u < d) { r.y = fab2_k[at + 1u]; }
-    if (c + 2u < d) { r.z = fab2_k[at + 2u]; }
+    if (c < d) { r.x = act_in_load(fab2_k[at]); }
+    if (c + 1u < d) { r.y = act_in_load(fab2_k[at + 1u]); }
+    if (c + 2u < d) { r.z = act_in_load(fab2_k[at + 2u]); }
     return r;
 }
 
@@ -114,12 +127,17 @@ fn fab2_ld4_v(base: u32, c4: u32) -> vec4<f32> {
     let d = fab2_params.head_dim;
     let at = base + c;
     if (c + 3u < d) {
-        return vec4<f32>(fab2_v[at], fab2_v[at + 1u], fab2_v[at + 2u], fab2_v[at + 3u]);
+        return vec4<f32>(
+            act_in_load(fab2_v[at]),
+            act_in_load(fab2_v[at + 1u]),
+            act_in_load(fab2_v[at + 2u]),
+            act_in_load(fab2_v[at + 3u]),
+        );
     }
     var r = vec4<f32>(0.0);
-    if (c < d) { r.x = fab2_v[at]; }
-    if (c + 1u < d) { r.y = fab2_v[at + 1u]; }
-    if (c + 2u < d) { r.z = fab2_v[at + 2u]; }
+    if (c < d) { r.x = act_in_load(fab2_v[at]); }
+    if (c + 1u < d) { r.y = act_in_load(fab2_v[at + 1u]); }
+    if (c + 2u < d) { r.z = act_in_load(fab2_v[at + 2u]); }
     return r;
 }
 
@@ -128,12 +146,17 @@ fn fab2_ld4_o(base: u32, c4: u32) -> vec4<f32> {
     let d = fab2_params.head_dim;
     let at = base + c;
     if (c + 3u < d) {
-        return vec4<f32>(fab2_out[at], fab2_out[at + 1u], fab2_out[at + 2u], fab2_out[at + 3u]);
+        return vec4<f32>(
+            act_in_load(fab2_out[at]),
+            act_in_load(fab2_out[at + 1u]),
+            act_in_load(fab2_out[at + 2u]),
+            act_in_load(fab2_out[at + 3u]),
+        );
     }
     var r = vec4<f32>(0.0);
-    if (c < d) { r.x = fab2_out[at]; }
-    if (c + 1u < d) { r.y = fab2_out[at + 1u]; }
-    if (c + 2u < d) { r.z = fab2_out[at + 2u]; }
+    if (c < d) { r.x = act_in_load(fab2_out[at]); }
+    if (c + 1u < d) { r.y = act_in_load(fab2_out[at + 1u]); }
+    if (c + 2u < d) { r.z = act_in_load(fab2_out[at + 2u]); }
     return r;
 }
 
@@ -142,12 +165,17 @@ fn fab2_ld4_do(base: u32, c4: u32) -> vec4<f32> {
     let d = fab2_params.head_dim;
     let at = base + c;
     if (c + 3u < d) {
-        return vec4<f32>(fab2_grad_out[at], fab2_grad_out[at + 1u], fab2_grad_out[at + 2u], fab2_grad_out[at + 3u]);
+        return vec4<f32>(
+            act_in_load(fab2_grad_out[at]),
+            act_in_load(fab2_grad_out[at + 1u]),
+            act_in_load(fab2_grad_out[at + 2u]),
+            act_in_load(fab2_grad_out[at + 3u]),
+        );
     }
     var r = vec4<f32>(0.0);
-    if (c < d) { r.x = fab2_grad_out[at]; }
-    if (c + 1u < d) { r.y = fab2_grad_out[at + 1u]; }
-    if (c + 2u < d) { r.z = fab2_grad_out[at + 2u]; }
+    if (c < d) { r.x = act_in_load(fab2_grad_out[at]); }
+    if (c + 1u < d) { r.y = act_in_load(fab2_grad_out[at + 1u]); }
+    if (c + 2u < d) { r.z = act_in_load(fab2_grad_out[at + 2u]); }
     return r;
 }
 
@@ -369,10 +397,10 @@ fn flash_bwd_dq(@builtin(local_invocation_index) lid: u32, @builtin(workgroup_id
         for (var i = 0u; i < n_sl; i++) {
             let d = (lane + i * FAB_TPR) * 4u;
             let v = dq_acc[i];
-            fab2_dq[q_off + d] = v.x;
-            if (d + 1u < p.head_dim) { fab2_dq[q_off + d + 1u] = v.y; }
-            if (d + 2u < p.head_dim) { fab2_dq[q_off + d + 2u] = v.z; }
-            if (d + 3u < p.head_dim) { fab2_dq[q_off + d + 3u] = v.w; }
+            fab2_dq[q_off + d] = act_store(v.x);
+            if (d + 1u < p.head_dim) { fab2_dq[q_off + d + 1u] = act_store(v.y); }
+            if (d + 2u < p.head_dim) { fab2_dq[q_off + d + 2u] = act_store(v.z); }
+            if (d + 3u < p.head_dim) { fab2_dq[q_off + d + 3u] = act_store(v.w); }
         }
     }
 }
@@ -491,11 +519,11 @@ fn flash_bwd_dk_dv(@builtin(local_invocation_index) lid: u32, @builtin(workgroup
             let d = (lane + i * FAB_TPR) * 4u;
             let gk = dk_acc[i];
             let gv = dv_acc[i];
-            fab2_dk[out_off + d] = gk.x;
-            fab2_dv[out_off + d] = gv.x;
-            if (d + 1u < p.head_dim) { fab2_dk[out_off + d + 1u] = gk.y; fab2_dv[out_off + d + 1u] = gv.y; }
-            if (d + 2u < p.head_dim) { fab2_dk[out_off + d + 2u] = gk.z; fab2_dv[out_off + d + 2u] = gv.z; }
-            if (d + 3u < p.head_dim) { fab2_dk[out_off + d + 3u] = gk.w; fab2_dv[out_off + d + 3u] = gv.w; }
+            fab2_dk[out_off + d] = act_store(gk.x);
+            fab2_dv[out_off + d] = act_store(gv.x);
+            if (d + 1u < p.head_dim) { fab2_dk[out_off + d + 1u] = act_store(gk.y); fab2_dv[out_off + d + 1u] = act_store(gv.y); }
+            if (d + 2u < p.head_dim) { fab2_dk[out_off + d + 2u] = act_store(gk.z); fab2_dv[out_off + d + 2u] = act_store(gv.z); }
+            if (d + 3u < p.head_dim) { fab2_dk[out_off + d + 3u] = act_store(gk.w); fab2_dv[out_off + d + 3u] = act_store(gv.w); }
         }
     }
 }
@@ -523,6 +551,6 @@ fn flash_group_sum(
         sk += fab2_dkp[o];
         sv += fab2_dvp[o];
     }
-    fab2_dk[i] = sk;
-    fab2_dv[i] = sv;
+    fab2_dk[i] = act_store(sk);
+    fab2_dv[i] = act_store(sv);
 }

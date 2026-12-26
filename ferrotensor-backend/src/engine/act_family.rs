@@ -1,4 +1,4 @@
-//! The matmul kernels for f16 activations.
+//! The matmul and attention kernels for f16 activations.
 //!
 //! The core module holds these kernels with f32 activations. Their shaders
 //! name the storage of an activation they only read (`ACT_IN`) apart from
@@ -124,7 +124,7 @@ impl ComputeEngine {
         let module = self.act_family.modules[slot].get_or_init(|| {
             let src = source(acts, self.immediates);
             ctx.shader_checks()
-                .module(&ctx.device, "Matmul kernels f16", src)
+                .module(&ctx.device, "Matmul and attention kernels f16", src)
         });
         let mut kernels = self
             .act_family
@@ -144,7 +144,7 @@ mod tests {
     use crate::engine::act16::{wgsl_check::widens_before_arithmetic, Store};
 
     /// Each mix with f16 parses and validates, with its parameters in either
-    /// form, holds the matmul entry points and widens every 16-bit value
+    /// form, holds the matmul and attention entry points and widens every 16-bit value
     /// before any arithmetic. No GPU is needed.
     #[test]
     fn every_mix_validates_and_does_all_arithmetic_in_32_bits() {
@@ -162,6 +162,11 @@ mod tests {
                     assert_eq!(
                         entries,
                         [
+                            "flash_attention_decode",
+                            "flash_attention_v2_metal",
+                            "flash_bwd_dk_dv",
+                            "flash_bwd_dq",
+                            "flash_group_sum",
                             "matmul_blocked",
                             "matmul_blocked_h",
                             "matmul_split_reduce",

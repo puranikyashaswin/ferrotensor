@@ -87,9 +87,9 @@ pub use training::{
 
 /// The full WGSL source compiled into the engine's shader module.
 fn shader_source() -> String {
-    // How kernels.wgsl and the matmul shaders store activations in this
-    // module: as f32. The module that stores those of kernels.wgsl as f16 is
-    // built by `act16`.
+    // How kernels.wgsl and the shaders of `family_source` store activations
+    // in this module: as f32. The module that stores those of kernels.wgsl as
+    // f16 is built by `act16`.
     let act_src = [
         include_str!("../shaders/act_f32.wgsl"),
         include_str!("../shaders/act_kernels_f32.wgsl"),
@@ -100,11 +100,7 @@ fn shader_source() -> String {
     let family_src = family_source();
     let matmul_q4_src = q4_b_matmul(&matmul_wgsl());
     let matvec_q4_src = include_str!("../shaders/matvec_q4.wgsl");
-    let flash_v2_src = include_str!("../shaders/flash_attention_v2.wgsl");
-    let flash_v2_bw_src = include_str!("../shaders/flash_attention_v2_backward.wgsl");
-    format!(
-        "{act_src}\n{kernels_src}\n{family_src}\n{matmul_q4_src}\n{matvec_q4_src}\n{flash_v2_src}\n{flash_v2_bw_src}"
-    )
+    format!("{act_src}\n{kernels_src}\n{family_src}\n{matmul_q4_src}\n{matvec_q4_src}")
 }
 
 /// matmul.wgsl with LF line ends.
@@ -114,7 +110,8 @@ fn matmul_wgsl() -> String {
     include_str!("../shaders/matmul.wgsl").replace("\r\n", "\n")
 }
 
-/// The matmul shaders that exist for every storage of their activations.
+/// The matmul and attention shaders that exist for every storage of their
+/// activations.
 // The core module holds them for f32 and `act_family` builds them for the
 // mixes with f16. The line ends matter for the same reason as in
 // `matmul_wgsl`.
@@ -130,6 +127,8 @@ fn family_source() -> String {
         &thin_src,
         &half_w_thin_matmul(&thin_src),
         include_str!("../shaders/matmul_split_reduce.wgsl"),
+        include_str!("../shaders/flash_attention_v2.wgsl"),
+        include_str!("../shaders/flash_attention_v2_backward.wgsl"),
     ]
     .join("\n")
 }

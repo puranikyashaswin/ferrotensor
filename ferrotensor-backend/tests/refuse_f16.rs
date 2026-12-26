@@ -377,41 +377,36 @@ fn attention_entries_refuse() {
         engine.rope_freqs_inverse_to(ctx, (&t[0], &t[1]), 4, 0, (1e4, None));
     });
 
-    // k and v in f16 together are the f16 KV cache, so they come one by one.
+    // Attention reads q, k and v all f16 or all f32 and writes either, so q
+    // alone in f16 is refused.
+    let mixes =
+        |_: &str| "the activation operands of a kernel must be all f16 or all f32".to_string();
     let forward: &[(&str, &[usize])] = &[("q", shape), ("out", shape)];
     let (k, v) = (f32s(ctx, shape), f32s(ctx, shape));
     let opts = AttentionOptions::default();
     let stats = f32s(ctx, &[16]);
-    let flash = || guard("flash_attention");
-    // The two-dimensional entries take [seq_len, head_dim] tensors.
+    let (q, out) = (f16s(ctx, shape), f32s(ctx, shape));
+    // The two-dimensional entry takes [seq_len, head_dim] tensors.
     let flat: &[usize] = &[2, 4];
     let (k2, v2) = (f32s(ctx, flat), f32s(ctx, flat));
-    let flat_forward: &[(&str, &[usize])] = &[("q", flat), ("out", flat)];
-    each_operand_of_unit(ctx, flat_forward, flash(), |t| {
-        engine.flash_attention(ctx, &t[0], &k2, &v2, &t[1], true);
-    });
-    each_operand_of_unit(ctx, forward, flash(), |t| {
-        engine.flash_attention_v2(ctx, &t[0], &k, &v, &t[1], true, 0.0, 0, None);
-    });
-    each_operand_of_unit(ctx, forward, flash(), |t| {
-        engine.flash_attention_v2_with(ctx, &t[0], &k, &v, &t[1], &opts, None);
-    });
-    each_operand_of_unit(ctx, forward, flash(), |t| {
-        engine.flash_attention_v2_with_stats(ctx, &t[0], &k, &v, &t[1], &stats, &opts, None);
-    });
-    each_operand_of_unit(ctx, forward, flash(), |t| {
-        engine.flash_attention_v2_rope_with_stats(
-            ctx,
-            &t[0],
-            &k,
-            &v,
-            &t[1],
-            None,
-            &opts,
-            (1e4, 0, None),
-        );
-    });
-    let (q, out) = (f32s(ctx, shape), f32s(ctx, shape));
+    let (q2, out2) = (f16s(ctx, flat), f32s(ctx, flat));
+    for message in [
+        panic_of(|| engine.flash_attention(ctx, &q2, &k2, &v2, &out2, true)),
+        panic_of(|| engine.flash_attention_v2(ctx, &q, &k, &v, &out, true, 0.0, 0, None)),
+        panic_of(|| engine.flash_attention_v2_with(ctx, &q, &k, &v, &out, &opts, None)),
+        panic_of(|| {
+            engine.flash_attention_v2_with_stats(ctx, &q, &k, &v, &out, &stats, &opts, None);
+        }),
+        panic_of(|| {
+            let rope = (1e4, 0, None);
+            engine.flash_attention_v2_rope_with_stats(ctx, &q, &k, &v, &out, None, &opts, rope);
+        }),
+    ] {
+        assert_says(&message, &mixes(""));
+    }
+    // k and v in f16 beside an f32 q are the f16 KV cache, so they come one by
+    // one.
+    let (q, q2) = (f32s(ctx, shape), f32s(ctx, flat));
     let half = f16s(ctx, &[16]);
     assert_says(
         &panic_of(|| {
@@ -426,7 +421,6 @@ fn attention_entries_refuse() {
         "flash_attention: mask is f16",
     );
     let half_side = f16s(ctx, flat);
-    let (q2, out2) = (f32s(ctx, flat), f32s(ctx, flat));
     for (k, v) in [(&half_side, &v2), (&k2, &half_side)] {
         assert_says(
             &panic_of(|| engine.flash_attention(ctx, &q2, k, v, &out2, true)),
@@ -434,6 +428,8 @@ fn attention_entries_refuse() {
         );
     }
 
+    // The backward pass reads five tensors and writes three gradients, each set
+    // of one dtype, so any one of them alone in f16 is refused.
     let backward: &[(&str, &[usize])] = &[
         ("q", shape),
         ("k", shape),
@@ -444,30 +440,29 @@ fn attention_entries_refuse() {
         ("grad_k", shape),
         ("grad_v", shape),
     ];
-    let back = || guard("flash_attention_backward");
     let flat_backward: Vec<(&str, &[usize])> =
         backward.iter().map(|&(name, _)| (name, flat)).collect();
-    each_operand_of_unit(ctx, &flat_backward, back(), |t| {
+    each_operand_of_unit(ctx, &flat_backward, mixes, |t| {
         engine.flash_attention_backward(
             ctx, &t[0], &t[1], &t[2], &t[3], &t[4], &t[5], &t[6], &t[7], true,
         );
     });
-    each_operand_of_unit(ctx, backward, back(), |t| {
+    each_operand_of_unit(ctx, backward, mixes, |t| {
         engine.flash_attention_v2_backward(
             ctx, &t[0], &t[1], &t[2], &t[3], &t[4], &t[5], &t[6], &t[7], true,
         );
     });
-    each_operand_of_unit(ctx, backward, back(), |t| {
+    each_operand_of_unit(ctx, backward, mixes, |t| {
         engine.flash_attention_v2_backward_with(
             ctx, &t[0], &t[1], &t[2], &t[3], &t[4], &t[5], &t[6], &t[7], &opts, None,
         );
     });
-    each_operand_of_unit(ctx, backward, back(), |t| {
+    each_operand_of_unit(ctx, backward, mixes, |t| {
         engine.flash_attention_v2_backward_with_stats(
             ctx, &t[0], &t[1], &t[2], &t[3], &t[4], &t[5], &t[6], &t[7], &stats, &opts, None,
         );
     });
-    each_operand_of_unit(ctx, backward, back(), |t| {
+    each_operand_of_unit(ctx, backward, mixes, |t| {
         engine.flash_attention_v2_rope_backward_with_stats(
             ctx,
             &t[0],
@@ -507,6 +502,16 @@ fn attention_entries_refuse() {
             );
         }),
         "flash_attention_backward: mask is f16",
+    );
+
+    // On a device without SHADER_F16 attention on f16 refuses too.
+    let narrow = ComputeEngine::new(ctx).without_shader_f16();
+    let h: Vec<UnifiedTensor> = (0..4).map(|_| f16s(ctx, shape)).collect();
+    assert_says(
+        &panic_of(|| {
+            narrow.flash_attention_v2_with(ctx, &h[0], &h[1], &h[2], &h[3], &opts, None);
+        }),
+        "f16 activations need a device with SHADER_F16",
     );
 
     each_operand(ctx, forward, guard("flash_attention_decode_split"), |t| {

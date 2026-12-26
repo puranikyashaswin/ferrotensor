@@ -1,6 +1,7 @@
 //! Rotary embeddings and fused (flash) attention.
 
-use super::act16::assert_no_f16;
+use super::act16::{assert_no_f16, Store};
+use super::act_family::Acts;
 use super::decode_split::DecodeShape;
 use super::flash_coop::{Rope, Shape};
 use super::{grid, groups64, uniform, Arg, ComputeEngine, Params, Scratch};
@@ -423,7 +424,7 @@ impl ComputeEngine {
     }
 
     /// Attention over a key-value cache kept in f16 (see
-    /// [`kv_store_f16`](Self::kv_store_f16)); `q` and `out` are f32.
+    /// [`kv_store_f16`](Self::kv_store_f16)); `q` is f32.
     // The split decode kernel reads the f16 cache as it is. Every other call
     // (many queries, a mask, saved statistics, dropout, a device that cannot
     // build the kernel) widens the rows it can see to f32 and runs the f32
@@ -451,6 +452,7 @@ impl ComputeEngine {
             && mask.is_none()
             && rope.is_none()
             && opts.dropout_prob <= 0.0
+            && out.dtype == DType::FP32
             && self.flash_decode_split(
                 ctx,
                 DecodeShape {
@@ -511,18 +513,24 @@ impl ComputeEngine {
         mask: Option<&UnifiedTensor>,
         rope: Option<Rope<'_>>,
     ) {
-        // f16 k and v are a KV cache, widened below; q and out are activations.
+        // f16 k and v beside an f32 q are a KV cache, widened below. In every
+        // other call q, k, v and out are activations: the three that are read
+        // are all f16 or all f32, and out is either.
         assert_no_f16(
             "flash_attention",
-            [("q", q), ("out", out)]
+            stats
+                .map(|t| ("stats", t))
                 .into_iter()
-                .chain(stats.map(|t| ("stats", t)))
                 .chain(mask.map(|t| ("mask", t))),
         );
-        if k.dtype == DType::FP16 || v.dtype == DType::FP16 {
+        if q.dtype != DType::FP16 && (k.dtype == DType::FP16 || v.dtype == DType::FP16) {
             self.attention_over_f16_cache(ctx, [q, k, v, out], stats, opts, (mask, rope));
             return;
         }
+        let acts = Acts {
+            input: self.store(&[q, k, v], &[]),
+            output: self.store(&[out], &[]),
+        };
         let dims = AttentionDims::new(q, k);
         if let Some(table) = rope.and_then(|r| r.inv_freq) {
             assert!(
@@ -536,9 +544,9 @@ impl ComputeEngine {
             dims.check_stats(s);
         }
         if let Some(r) = rope {
-            if !self.flash_coop_routes(dims.shape(), opts, mask.is_some()) {
-                // Only the cooperative kernels rotate in place of the load:
-                // the others get rotated copies.
+            if acts != Acts::F32 || !self.flash_coop_routes(dims.shape(), opts, mask.is_some()) {
+                // Only the cooperative kernels, which read f32, rotate in place
+                // of the load: the others get rotated copies.
                 let (q_rot, k_rot) = self.rotated_copies(ctx, q, k, r);
                 self.attention_forward(ctx, &q_rot, &k_rot, v, out, stats, opts, mask, None);
                 return;
@@ -546,8 +554,9 @@ impl ComputeEngine {
         }
         // One query against a cache, with no mask, dropout, stats or rotation,
         // runs split over the keys when the split kernels can take it; the
-        // kernels below stay for everything else.
+        // kernels below stay for everything else, f16 activations included.
         if dims.seq_q == 1
+            && acts == Acts::F32
             && stats.is_none()
             && mask.is_none()
             && rope.is_none()
@@ -575,9 +584,10 @@ impl ComputeEngine {
         // Only the many-query kernel writes stats, so a one-query training
         // call takes it and decoding is unchanged.
         if dims.seq_q == 1 && stats.is_none() {
+            let decode = self.family_kernel(ctx, acts, &self.flash_attn_decode);
             self.run(
                 ctx,
-                &self.flash_attn_decode,
+                &decode,
                 &[
                     (0, q.buffer()),
                     (1, k.buffer()),
@@ -592,13 +602,14 @@ impl ComputeEngine {
         }
         let stats_buf = stats.map_or_else(|| self.stub_rw_a(ctx), UnifiedTensor::buffer);
         let shape = dims.shape();
-        if self.flash_coop_routes(shape, opts, mask.is_some()) {
+        if acts == Acts::F32 && self.flash_coop_routes(shape, opts, mask.is_some()) {
             self.flash_coop_forward(ctx, shape, [q, k, v, out], stats_buf, (&params, rope));
             return;
         }
+        let forward = self.family_kernel(ctx, acts, &self.flash_attn_v2);
         self.run(
             ctx,
-            &self.flash_attn_v2,
+            &forward,
             &[
                 (0, q.buffer()),
                 (1, k.buffer()),
@@ -818,20 +829,17 @@ impl ComputeEngine {
     ) {
         assert_no_f16(
             "flash_attention_backward",
-            [
-                ("q", q),
-                ("k", k),
-                ("v", v),
-                ("out", out),
-                ("grad_out", grad_out),
-                ("grad_q", grad_q),
-                ("grad_k", grad_k),
-                ("grad_v", grad_v),
-            ]
-            .into_iter()
-            .chain(saved.map(|t| ("stats", t)))
-            .chain(mask.map(|t| ("mask", t))),
+            saved
+                .map(|t| ("stats", t))
+                .into_iter()
+                .chain(mask.map(|t| ("mask", t))),
         );
+        // The five tensors read are all f16 or all f32, and so are the three
+        // gradients written.
+        let acts = Acts {
+            input: self.store(&[q, k, v, out, grad_out], &[]),
+            output: self.store(&[grad_q, grad_k, grad_v], &[]),
+        };
         let dims = AttentionDims::new(q, k);
         if let Some(table) = rope.and_then(|r| r.inv_freq) {
             assert!(
@@ -844,9 +852,11 @@ impl ComputeEngine {
         if let Some(s) = saved {
             dims.check_stats(s);
         }
-        // The cooperative kernels need the saved log-sum-exp.
+        // The cooperative kernels need the saved log-sum-exp, and read f32.
         let shape = dims.shape();
-        let coop = saved.is_some() && self.flash_coop_routes(shape, opts, mask.is_some());
+        let coop = acts == Acts::F32
+            && saved.is_some()
+            && self.flash_coop_routes(shape, opts, mask.is_some());
         if let Some(r) = rope {
             if !coop {
                 // The other kernels see rotated copies, and what they write
@@ -905,9 +915,10 @@ impl ComputeEngine {
                 (stats, &params, rope),
             );
         } else {
+            let dq = self.family_kernel(ctx, acts, &self.flash_attn_v2_bw_dq);
             self.run(
                 ctx,
-                &self.flash_attn_v2_bw_dq,
+                &dq,
                 &[
                     (0, q.buffer()),
                     (1, k.buffer()),
@@ -924,7 +935,16 @@ impl ComputeEngine {
         }
         let dkdv_grid = (1, dims.seq_k.div_ceil(ATTENTION_ROWS), b * h);
         // dK and dV go to `grads`: the gradients themselves, or the
-        // per-query-head partials.
+        // per-query-head partials, which are f32 whatever the gradients are.
+        let partial_acts = if group == 1 {
+            acts
+        } else {
+            Acts {
+                output: Store::F32,
+                ..acts
+            }
+        };
+        let dkdv_kernel = self.family_kernel(ctx, partial_acts, &self.flash_attn_v2_bw_dkdv);
         let dkdv = |grads: (&dyn Arg, &dyn Arg)| {
             if coop {
                 self.flash_coop_dkdv(
@@ -938,7 +958,7 @@ impl ComputeEngine {
             }
             self.run(
                 ctx,
-                &self.flash_attn_v2_bw_dkdv,
+                &dkdv_kernel,
                 &[
                     (0, q.buffer()),
                     (1, k.buffer()),
@@ -976,9 +996,10 @@ impl ComputeEngine {
         );
         dkdv((&dk_part, &dv_part));
         let elements = b * dims.seq_k * dims.kv_heads * dims.head_dim;
+        let sum = self.family_kernel(ctx, acts, &self.flash_group_sum);
         self.run(
             ctx,
-            &self.flash_group_sum,
+            &sum,
             &[
                 (6, grad_k.buffer()),
                 (7, grad_v.buffer()),
