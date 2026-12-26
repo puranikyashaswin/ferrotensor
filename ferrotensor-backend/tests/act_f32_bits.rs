@@ -1,7 +1,9 @@
 //! The f32 kernels keep their output bits.
 //!
 //! Every entry point of `kernels.wgsl` that also has a 16-bit form runs on
-//! fixed inputs, and the bits it writes are hashed. The hashes in
+//! fixed inputs, and so do the matmul, flash attention, LoRA group and RoPE
+//! kernels that take 16-bit activations, with the forms derived from them
+//! (f16, 4-bit and 8-bit weights). The bits each writes are hashed. The hashes in
 //! `data/act_f32_bits.txt` were captured before the shaders took a storage
 //! type, on the adapter named in the first line of that file. The bits of
 //! `exp`, `tanh` and the like differ by driver, so the hashes are compared on
@@ -16,12 +18,16 @@
 #[path = "common/gpu_lock.rs"]
 mod gpu_lock;
 
-use ferrotensor_backend::{ComputeEngine, UnifiedTensor, WgpuContext, MASKED_CE_SKIP};
+use ferrotensor_backend::q4::Q4Group;
+use ferrotensor_backend::{
+    AttentionOptions, ComputeEngine, Epilogue, LoraGrad, LoraMirror, LoraProj, MatmulPath,
+    RopeFreqs, UnifiedTensor, WgpuContext, MASKED_CE_SKIP,
+};
 
 const CAPTURE: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/data/act_f32_bits.txt");
 
-/// The entry points this file covers.
-const ENTRY_POINTS: usize = 43;
+/// The cases this file runs: one per kernel, or per route through it.
+const CASES: usize = 80;
 
 /// Elements of an element-wise case: several workgroups of 64 and a tail.
 const N: usize = 1031;
@@ -55,6 +61,18 @@ fn plain(n: usize, seed: u64) -> Vec<f32> {
         .collect()
 }
 
+/// [`plain`] with every seventh value replaced by one of [`EDGES`] that keeps
+/// a product finite (all but the last two), for kernels that multiply.
+fn moderate(n: usize, seed: u64) -> Vec<f32> {
+    let mut values = plain(n, seed);
+    for (i, value) in values.iter_mut().enumerate() {
+        if i % 7 == 3 {
+            *value = EDGES[(i / 7 + seed as usize) % (EDGES.len() - 2)];
+        }
+    }
+    values
+}
+
 /// [`plain`] with every seventh value replaced by one of [`EDGES`].
 fn edged(n: usize, seed: u64) -> Vec<f32> {
     let mut values = plain(n, seed);
@@ -64,6 +82,19 @@ fn edged(n: usize, seed: u64) -> Vec<f32> {
         }
     }
     values
+}
+
+/// One LoRA projection for each `b`, with the activation and scale beside it.
+fn projections<'a>(
+    b: &'a [UnifiedTensor],
+    act: &'a [UnifiedTensor],
+    scales: [f32; 3],
+) -> Vec<LoraProj<'a>> {
+    b.iter()
+        .zip(act)
+        .zip(scales)
+        .map(|((b, act), scale)| LoraProj { b, act, scale })
+        .collect()
 }
 
 struct Run<'a> {
@@ -331,6 +362,290 @@ impl Run<'_> {
         engine.pack_columns(ctx, &[&s0, &s1, &s2], &out).unwrap();
         self.record("pack_columns", &[&out]);
     }
+
+    /// Records `a @ b`, or `a @ b^T`, run through the forced `path`.
+    fn forced(
+        &mut self,
+        name: &'static str,
+        transposed_b: bool,
+        (a, b): (&UnifiedTensor, &UnifiedTensor),
+        path: MatmulPath,
+    ) {
+        let n = b.shape[usize::from(!transposed_b)];
+        let out = self.z(&[a.shape[0], n]);
+        self.engine
+            .matmul_with_path(self.ctx, transposed_b, a, b, &out, path)
+            .unwrap();
+        self.record(name, &[&out]);
+    }
+
+    fn matmuls(&mut self) {
+        let (ctx, engine) = (self.ctx, self.engine);
+        let tile = MatmulPath::Previous;
+        let (m, k, n) = (70, 91, 73);
+        let a = self.t(&moderate(m * k, 51), &[m, k]);
+        let b = self.t(&moderate(k * n, 52), &[k, n]);
+        let bt = self.t(&moderate(n * k, 53), &[n, k]);
+        self.forced("matmul_blocked", false, (&a, &b), tile);
+        self.forced("matmul_blocked_bt", true, (&a, &bt), tile);
+        let at = self.t(&moderate(k * m, 54), &[k, m]);
+        let out = self.z(&[m, n]);
+        engine.matmul_at(ctx, &at, &b, &out);
+        self.record("matmul_blocked_at", &[&out]);
+        let out = self.t(&plain(m * n, 55), &[m, n]);
+        let ep = Epilogue {
+            alpha: 0.75,
+            beta: -0.5,
+        };
+        engine
+            .matmul_with_path_into(ctx, false, [&a, &b, &out], tile, ep)
+            .unwrap();
+        self.record("matmul_blocked_epilogue", &[&out]);
+        let bh = UnifiedTensor::from_f32_as_f16(ctx, &moderate(k * n, 52), &[k, n]);
+        let bth = UnifiedTensor::from_f32_as_f16(ctx, &moderate(n * k, 53), &[n, k]);
+        self.forced("matmul_blocked_h", false, (&a, &bh), tile);
+        self.forced("matmul_blocked_h_bt", true, (&a, &bth), tile);
+        let b4 = UnifiedTensor::from_f32_as_q4(ctx, &plain(k * n, 56), &[k, n], Q4Group::DEFAULT)
+            .unwrap();
+        let b8 = UnifiedTensor::from_f32_as_q8(ctx, &plain(k * n, 57), &[k, n]).unwrap();
+        self.forced("matmul_blocked_q4", false, (&a, &b4), tile);
+        self.forced("matmul_blocked_q8", false, (&a, &b8), tile);
+
+        // A side of at most 64 goes to the thin kernel.
+        let thin = 5;
+        let few = self.t(&moderate(thin * k, 58), &[thin, k]);
+        let narrow = self.t(&moderate(k * thin, 59), &[k, thin]);
+        self.forced("matmul_thin_a", false, (&few, &b), tile);
+        self.forced("matmul_thin_b", false, (&a, &narrow), tile);
+        self.forced("matmul_thin_bt", true, (&few, &bt), tile);
+        self.forced("matmul_thin_h", false, (&few, &bh), tile);
+
+        let wide = 263;
+        let row = self.t(&moderate(k, 60), &[1, k]);
+        let w = self.t(&moderate(k * wide, 61), &[k, wide]);
+        let wh = UnifiedTensor::from_f32_as_f16(ctx, &moderate(k * wide, 61), &[k, wide]);
+        self.forced("matvec", false, (&row, &w), tile);
+        self.forced("matvec_h", false, (&row, &wh), tile);
+
+        let (m, k, n) = (17, 259, 261);
+        let small = |split| MatmulPath::SmallM {
+            tile: None,
+            split: Some(split),
+        };
+        let a = self.t(&moderate(m * k, 62), &[m, k]);
+        let b = self.t(&moderate(k * n, 63), &[k, n]);
+        let bt = self.t(&moderate(n * k, 64), &[n, k]);
+        let bh = UnifiedTensor::from_f32_as_f16(ctx, &moderate(k * n, 63), &[k, n]);
+        let b8 = UnifiedTensor::from_f32_as_q8(ctx, &plain(k * n, 65), &[k, n]).unwrap();
+        self.forced("matmul_small_m", false, (&a, &b), small(1));
+        self.forced("matmul_small_m_bt", true, (&a, &bt), small(1));
+        self.forced("matmul_small_m_h", false, (&a, &bh), small(1));
+        self.forced("matmul_small_m_q8", false, (&a, &b8), small(1));
+        self.forced("matmul_split_reduce", false, (&a, &b), small(3));
+
+        let (m, k, n) = (5, 92, 264);
+        let multirow = MatmulPath::MultiRow {
+            cols: None,
+            rows: None,
+        };
+        let a = self.t(&moderate(m * k, 66), &[m, k]);
+        let w = self.t(&moderate(k * n, 67), &[k, n]);
+        let wh = UnifiedTensor::from_f32_as_f16(ctx, &moderate(k * n, 67), &[k, n]);
+        self.forced("matvec_multirow", false, (&a, &w), multirow);
+        self.forced("matvec_multirow_h", false, (&a, &wh), multirow);
+    }
+
+    fn attention(&mut self) {
+        let (ctx, engine) = (self.ctx, self.engine);
+        // An odd head size, so a row ends inside a vec4, and two query heads
+        // per key head.
+        let (batch, seq, heads, kv, d) = (2, 19, 4, 2, 13);
+        let q_shape = [batch, seq, heads, d];
+        let kv_shape = [batch, seq, kv, d];
+        let q = self.t(&plain(batch * seq * heads * d, 111), &q_shape);
+        let k = self.t(&plain(batch * seq * kv * d, 112), &kv_shape);
+        let v = self.t(&plain(batch * seq * kv * d, 113), &kv_shape);
+        let go = self.t(&plain(batch * seq * heads * d, 117), &q_shape);
+        let causal = AttentionOptions {
+            causal: true,
+            ..AttentionOptions::default()
+        };
+        let out = self.z(&q_shape);
+        let stats = self.z(&[batch, heads, seq, 2]);
+        engine.flash_attention_v2_with_stats(ctx, &q, &k, &v, &out, &stats, &causal, None);
+        self.record("flash_attention_v2", &[&out, &stats]);
+        let (gq, gk, gv) = (self.z(&q_shape), self.z(&kv_shape), self.z(&kv_shape));
+        engine.flash_attention_v2_backward_with(
+            ctx, &q, &k, &v, &out, &go, &gq, &gk, &gv, &causal, None,
+        );
+        self.record("flash_backward_grouped", &[&gq, &gk, &gv]);
+
+        let masked = AttentionOptions {
+            causal: true,
+            window: 7,
+            dropout_prob: 0.2,
+            seed: 9,
+            ..AttentionOptions::default()
+        };
+        let mask = self.t(&plain(batch * seq * seq, 114), &[batch, 1, seq, seq]);
+        let out = self.z(&q_shape);
+        engine.flash_attention_v2_with(ctx, &q, &k, &v, &out, &masked, Some(&mask));
+        self.record("flash_attention_v2_mask", &[&out]);
+        let (gq, gk, gv) = (self.z(&q_shape), self.z(&kv_shape), self.z(&kv_shape));
+        engine.flash_attention_v2_backward_with(
+            ctx,
+            &q,
+            &k,
+            &v,
+            &out,
+            &go,
+            &gq,
+            &gk,
+            &gv,
+            &masked,
+            Some(&mask),
+        );
+        self.record("flash_backward_masked", &[&gq, &gk, &gv]);
+
+        // One query with a mask takes the one-query kernel.
+        let q1 = self.t(&plain(batch * heads * d, 115), &[batch, 1, heads, d]);
+        let out = self.z(&[batch, 1, heads, d]);
+        let mask = self.t(&plain(seq, 116), &[1, 1, 1, seq]);
+        let last = AttentionOptions {
+            causal: true,
+            causal_offset: seq as u32 - 1,
+            ..AttentionOptions::default()
+        };
+        engine.flash_attention_v2_with(ctx, &q1, &k, &v, &out, &last, Some(&mask));
+        self.record("flash_attention_decode", &[&out]);
+
+        // One query head per key head, so dK and dV are written directly, from
+        // the statistics the forward pass saved.
+        let q = self.t(&plain(batch * seq * kv * d, 118), &kv_shape);
+        let go = self.t(&plain(batch * seq * kv * d, 119), &kv_shape);
+        let out = self.z(&kv_shape);
+        let stats = self.z(&[batch, kv, seq, 2]);
+        engine.flash_attention_v2_with_stats(ctx, &q, &k, &v, &out, &stats, &causal, None);
+        let (gq, gk, gv) = (self.z(&kv_shape), self.z(&kv_shape), self.z(&kv_shape));
+        engine.flash_attention_v2_backward_with_stats(
+            ctx, &q, &k, &v, &out, &go, &gq, &gk, &gv, &stats, &causal, None,
+        );
+        self.record("flash_backward_direct", &[&gq, &gk, &gv]);
+
+        let d = 16;
+        let q_shape = [batch, seq, heads, d];
+        let kv_shape = [batch, seq, kv, d];
+        let q = self.t(&plain(batch * seq * heads * d, 120), &q_shape);
+        let k = self.t(&plain(batch * seq * kv * d, 121), &kv_shape);
+        let v = self.t(&plain(batch * seq * kv * d, 122), &kv_shape);
+        let go = self.t(&plain(batch * seq * heads * d, 123), &q_shape);
+        let rope = (10000.0, 2, None);
+        let out = self.z(&q_shape);
+        let stats = self.z(&[batch, heads, seq, 2]);
+        engine.flash_attention_v2_rope_with_stats(
+            ctx,
+            &q,
+            &k,
+            &v,
+            &out,
+            Some(&stats),
+            &causal,
+            rope,
+        );
+        let (gq, gk, gv) = (self.z(&q_shape), self.z(&kv_shape), self.z(&kv_shape));
+        engine.flash_attention_v2_rope_backward_with_stats(
+            ctx,
+            &q,
+            &k,
+            &v,
+            &out,
+            &go,
+            [&gq, &gk, &gv],
+            &stats,
+            &causal,
+            rope,
+        );
+        self.record("flash_attention_rope", &[&out, &gq, &gk, &gv]);
+    }
+
+    fn lora_group(&mut self) {
+        let (ctx, engine) = (self.ctx, self.engine);
+        let (m, rank, k, ld) = (137, 6, 41, 19);
+        let ns = [67, 33, 129];
+        let scales = [0.5, -1.25, 2.0];
+        assert!(engine.lora_group_reduces(rank), "no reduce kernel here");
+        let group = |seed: u64, shape: &dyn Fn(usize) -> [usize; 2]| -> Vec<UnifiedTensor> {
+            (0..ns.len())
+                .map(|p| {
+                    let [rows, cols] = shape(p);
+                    UnifiedTensor::new(ctx, &moderate(rows * cols, seed + p as u64), &[rows, cols])
+                })
+                .collect()
+        };
+        let b = group(72, &|p| [rank, ns[p]]);
+        let y = group(75, &|p| [m, ns[p]]);
+        let dy = group(78, &|p| [m, ns[p]]);
+        let u = self.t(&moderate(m * ld, 71), &[m, ld]);
+        engine
+            .lora_ub_grouped(ctx, &u, &projections(&b, &y, scales))
+            .unwrap();
+        self.record("lora_ub", &[&y[0], &y[1], &y[2]]);
+        let du = self.t(&moderate(m * ld, 81), &[m, ld]);
+        engine
+            .lora_du_grouped(ctx, &du, &projections(&b, &dy, scales))
+            .unwrap();
+        self.record("lora_du", &[&du]);
+        let x = self.t(&moderate(m * k, 82), &[m, k]);
+        for (name, beta) in [("lora_grads", 0.0), ("lora_grads_accumulate", 1.0)] {
+            let ga = group(83, &|_| [k, rank]);
+            let gb = group(86, &|p| [rank, ns[p]]);
+            let grads: Vec<LoraGrad<'_>> = (0..ns.len())
+                .map(|p| LoraGrad {
+                    dy: &dy[p],
+                    grad_a: &ga[p],
+                    grad_b: &gb[p],
+                    scale: scales[p],
+                })
+                .collect();
+            engine
+                .lora_grads_grouped(ctx, [&x, &u, &du], &grads, beta)
+                .unwrap();
+            self.record(name, &[&ga[0], &gb[0], &ga[1], &gb[1], &ga[2], &gb[2]]);
+        }
+        let (rows, ld) = (37, 14);
+        let a = group(89, &|_| [rows, rank]);
+        let dst = UnifiedTensor::from_f32_as_f16(ctx, &vec![0.0; rows * ld], &[rows, ld]);
+        let mirrors = [
+            LoraMirror { a: &a[0], col0: 0 },
+            LoraMirror {
+                a: &a[1],
+                col0: rank,
+            },
+        ];
+        engine.lora_mirror_f16(ctx, &dst, &mirrors).unwrap();
+        self.record("lora_mirror_f16", &[&dst]);
+    }
+
+    fn rope(&mut self) {
+        let (ctx, engine) = (self.ctx, self.engine);
+        let shape = [2, 19, 4, 16];
+        let n = shape.iter().product();
+        let x = self.t(&moderate(n, 101), &shape);
+        let out = self.z(&shape);
+        engine.rope_theta_to(ctx, (&x, &out), 16, 3, 10000.0);
+        self.record("rope_out", &[&out]);
+        let t = self.t(&moderate(n, 102), &shape);
+        engine.rope(ctx, &t, 16, 3);
+        self.record("rope", &[&t]);
+        let table =
+            RopeFreqs::new(ctx, &[1.0, 0.5, 0.25, 0.1, 0.05, 0.01, 1e-3, 1e-4], 16).unwrap();
+        let t = self.t(&moderate(n, 103), &shape);
+        engine.rope_freqs(ctx, &t, 16, 5, (10000.0, Some(&table)));
+        self.record("rope_table", &[&t]);
+        let out = self.z(&shape);
+        engine.rope_freqs_inverse_to(ctx, (&x, &out), 16, 5, (10000.0, Some(&table)));
+        self.record("rope_inverse_out", &[&out]);
+    }
 }
 
 fn run_all(ctx: &WgpuContext, engine: &ComputeEngine) -> Vec<(&'static str, u64)> {
@@ -344,6 +659,10 @@ fn run_all(ctx: &WgpuContext, engine: &ComputeEngine) -> Vec<(&'static str, u64)
     run.norms();
     run.convolution_and_losses();
     run.selection_and_tables();
+    run.matmuls();
+    run.attention();
+    run.lora_group();
+    run.rope();
     run.hashes
 }
 
@@ -358,8 +677,8 @@ fn f32_output_bits_match_the_capture() {
     let mut names: Vec<&str> = hashes.iter().map(|&(name, _)| name).collect();
     names.sort_unstable();
     names.dedup();
-    assert_eq!(names.len(), ENTRY_POINTS, "one case per entry point");
-    assert_eq!(hashes.len(), ENTRY_POINTS, "one case per entry point");
+    assert_eq!(names.len(), CASES, "every case has its own name");
+    assert_eq!(hashes.len(), CASES, "every case ran once");
     assert_eq!(hashes, run_all(&ctx, &engine), "two runs disagree");
 
     let info = ctx.adapter.get_info();
@@ -383,7 +702,7 @@ fn f32_output_bits_match_the_capture() {
         return;
     }
     let before: Vec<&str> = lines.collect();
-    assert_eq!(before.len(), now.len(), "entry points in the capture");
+    assert_eq!(before.len(), now.len(), "cases in the capture");
     let changed: Vec<String> = before
         .iter()
         .zip(&now)
@@ -391,5 +710,5 @@ fn f32_output_bits_match_the_capture() {
         .map(|(before, now)| format!("{before} -> {now}"))
         .collect();
     assert!(changed.is_empty(), "f32 output bits changed: {changed:#?}");
-    println!("{} entry points have the captured bits", now.len());
+    println!("{} cases have the captured bits", now.len());
 }
