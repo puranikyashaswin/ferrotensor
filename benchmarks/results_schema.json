@@ -1,0 +1,633 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "benchmarks/results_schema.json",
+  "title": "Ferrotensor Benchmark Results",
+  "description": "Schema for recorded Ferrotensor and comparison benchmark runs. Application-level checks additionally enforce unique JSON object members, unique identity.record_id values, calendar-valid UTC identity.date timestamps, strict lexical integer serialization (rejecting floats such as 1.0 and booleans), finite IEEE 754 binary64 representability, startup_seconds <= total_seconds, proof.run_index <= proof.run_count, run-series consistency across proof.series_id, and defense-in-depth privacy scanning.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema_version", "records"],
+  "properties": {
+    "schema_version": {
+      "type": "integer",
+      "const": 1,
+      "description": "Schema format version. Currently 1."
+    },
+    "records": {
+      "type": "array",
+      "description": "Ordered list of benchmark run records.",
+      "items": {
+        "$ref": "#/$defs/record"
+      }
+    }
+  },
+  "$defs": {
+    "nonEmptyString": {
+      "type": "string",
+      "minLength": 1,
+      "pattern": "[^\\s\\u001c-\\u001f\\u0085\\ufeff]"
+    },
+    "nullableNonEmptyString": {
+      "type": ["string", "null"],
+      "minLength": 1,
+      "pattern": "[^\\s\\u001c-\\u001f\\u0085\\ufeff]"
+    },
+    "nonNegativeNumber": {
+      "type": "number",
+      "minimum": 0
+    },
+    "positiveNumber": {
+      "type": "number",
+      "exclusiveMinimum": 0
+    },
+    "record": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "identity",
+        "machine",
+        "path",
+        "state",
+        "job",
+        "result",
+        "proof"
+      ],
+      "properties": {
+        "identity": {
+          "$ref": "#/$defs/identity"
+        },
+        "machine": {
+          "$ref": "#/$defs/machine"
+        },
+        "path": {
+          "$ref": "#/$defs/path"
+        },
+        "state": {
+          "$ref": "#/$defs/state"
+        },
+        "job": {
+          "$ref": "#/$defs/job"
+        },
+        "result": {
+          "$ref": "#/$defs/result"
+        },
+        "proof": {
+          "$ref": "#/$defs/proof"
+        }
+      },
+      "allOf": [
+        {
+          "if": {
+            "properties": {
+              "identity": {
+                "properties": {
+                  "workload_id": {
+                    "enum": ["S1", "S2", "S4"]
+                  }
+                },
+                "required": ["workload_id"]
+              },
+              "result": {
+                "properties": {
+                  "status": {
+                    "const": "ok"
+                  }
+                },
+                "required": ["status"]
+              }
+            },
+            "required": ["identity", "result"]
+          },
+          "then": {
+            "properties": {
+              "result": {
+                "properties": {
+                  "held_out_loss": {
+                    "$ref": "#/$defs/nonNegativeNumber"
+                  }
+                }
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "identity": {
+                "properties": {
+                  "workload_id": {
+                    "enum": ["S1", "S2", "S3", "S4", "eval"]
+                  }
+                },
+                "required": ["workload_id"]
+              }
+            },
+            "required": ["identity"]
+          },
+          "then": {
+            "properties": {
+              "job": {
+                "properties": {
+                  "model_id": { "$ref": "#/$defs/nonEmptyString" },
+                  "model_revision": { "$ref": "#/$defs/nonEmptyString" },
+                  "seed": { "type": "integer", "minimum": 0 },
+                  "seq_len": { "type": "integer", "minimum": 1 },
+                  "batch_size": { "type": "integer", "minimum": 1 }
+                }
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "identity": {
+                "properties": {
+                  "workload_id": {
+                    "enum": ["S1", "S2", "S4", "eval", "data"]
+                  }
+                },
+                "required": ["workload_id"]
+              }
+            },
+            "required": ["identity"]
+          },
+          "then": {
+            "properties": {
+              "job": {
+                "properties": {
+                  "data_id": { "$ref": "#/$defs/nonEmptyString" },
+                  "data_revision": { "$ref": "#/$defs/nonEmptyString" }
+                }
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "identity": {
+                "properties": {
+                  "workload_id": {
+                    "enum": ["S1", "S2", "S4"]
+                  }
+                },
+                "required": ["workload_id"]
+              }
+            },
+            "required": ["identity"]
+          },
+          "then": {
+            "properties": {
+              "job": {
+                "properties": {
+                  "grad_accum": { "type": "integer", "minimum": 1 },
+                  "steps": { "type": "integer", "minimum": 1 }
+                }
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "identity": {
+                "properties": {
+                  "workload_id": {
+                    "enum": ["S1", "S2", "S3", "S4", "eval", "kernel"]
+                  }
+                },
+                "required": ["workload_id"]
+              }
+            },
+            "required": ["identity"]
+          },
+          "then": {
+            "properties": {
+              "job": {
+                "properties": {
+                  "base_precision": { "$ref": "#/$defs/nonEmptyString" }
+                }
+              }
+            }
+          }
+        }
+      ]
+    },
+    "identity": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "record_id",
+        "date",
+        "workload_id",
+        "tool",
+        "tool_version"
+      ],
+      "properties": {
+        "record_id": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$",
+          "description": "Unique identifier for this benchmark record (matched against the whole string with no trailing newline)."
+        },
+        "date": {
+          "type": "string",
+          "format": "date-time",
+          "pattern": "^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}(\\.\\d+)?(Z|\\+00:00)$",
+          "description": "ISO-8601 UTC timestamp when the run completed."
+        },
+        "workload_id": {
+          "type": "string",
+          "enum": ["S1", "S2", "S3", "S4", "kernel", "data", "eval"],
+          "description": "Standard workload category."
+        },
+        "tool": {
+          "$ref": "#/$defs/nonEmptyString",
+          "description": "Framework or binary measured (for example ferrotensor, pytorch-peft, unsloth)."
+        },
+        "tool_version": {
+          "$ref": "#/$defs/nonEmptyString",
+          "description": "Exact version or commit of the measured tool."
+        }
+      }
+    },
+    "machine": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "gpu_name",
+        "gpu_memory_mib",
+        "driver_version",
+        "os_kernel",
+        "cpu",
+        "ram_mib"
+      ],
+      "properties": {
+        "gpu_name": {
+          "$ref": "#/$defs/nonEmptyString",
+          "description": "GPU or accelerator model name."
+        },
+        "gpu_memory_mib": {
+          "$ref": "#/$defs/nonNegativeNumber",
+          "description": "Total GPU memory in MiB (0 for CPU-only runs)."
+        },
+        "driver_version": {
+          "$ref": "#/$defs/nonEmptyString",
+          "description": "GPU driver or graphics stack version."
+        },
+        "os_kernel": {
+          "$ref": "#/$defs/nonEmptyString",
+          "description": "Operating system and kernel release string."
+        },
+        "cpu": {
+          "$ref": "#/$defs/nonEmptyString",
+          "description": "Host CPU model string."
+        },
+        "ram_mib": {
+          "$ref": "#/$defs/positiveNumber",
+          "description": "Total host system memory in MiB."
+        }
+      }
+    },
+    "path": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "backend",
+        "adapter_type",
+        "coop_matrix",
+        "env_switches"
+      ],
+      "properties": {
+        "backend": {
+          "type": "string",
+          "enum": ["vulkan", "metal", "dx12", "cuda", "cpu"],
+          "description": "Execution backend."
+        },
+        "adapter_type": {
+          "type": "string",
+          "enum": ["real", "software"],
+          "description": "Whether the selected adapter is physical hardware or a software driver."
+        },
+        "coop_matrix": {
+          "type": "boolean",
+          "description": "Whether cooperative-matrix kernels were active."
+        },
+        "env_switches": {
+          "type": "object",
+          "description": "Allowlisted, sanitized environment variable overrides affecting execution.",
+          "propertyNames": {
+            "pattern": "[^\\s\\u001c-\\u001f\\u0085\\ufeff]"
+          },
+          "additionalProperties": false,
+          "patternProperties": {
+            "^VK_ICD_FILENAMES$": {
+              "type": "string",
+              "pattern": "^(?:[Pp][Rr][Ee][Ss][Ee][Nn][Tt]|[Ss][Ee][Tt]|[Uu][Nn][Ss][Ee][Tt]|[Tt][Rr][Uu][Ee]|[Ff][Aa][Ll][Ss][Ee]|0|1|[Nn][Vv][Ii][Dd][Ii][Aa]|[Mm][Ee][Ss][Aa]|[Ll][Vv][Pp]|[Rr][Aa][Dd][Vv]|[Aa][Nn][Vv]|[Ll][Aa][Vv][Aa][Pp][Ii][Pp][Ee]|[Ss][Ww][Ii][Ff][Tt][Ss][Hh][Aa][Dd][Ee][Rr]|[Mm][Oo][Ll][Tt][Ee][Nn][Vv][Kk]|[Kk][Oo][Ss][Mm][Ii][Cc][Kk][Rr][Ii][Ss][Pp])$",
+              "description": "Boolean presence flag or non-path driver label (filesystem paths are disallowed)."
+            },
+            "^(?:CUDA|HIP|ROCR)_VISIBLE_DEVICES$": {
+              "type": "string",
+              "pattern": "^(?:|none|-1|[0-9]{1,3}(?:,[0-9]{1,3})*)$"
+            },
+            "^TOKENIZERS_PARALLELISM$": {
+              "type": "string",
+              "pattern": "^(?:[Tt][Rr][Uu][Ee]|[Ff][Aa][Ll][Ss][Ee]|0|1|[Yy][Ee][Ss]|[Nn][Oo]|[Oo][Nn]|[Oo][Ff][Ff])$"
+            },
+            "^(?:OMP|MKL)_NUM_THREADS$": {
+              "type": "string",
+              "pattern": "^[1-9][0-9]{0,4}$"
+            },
+            "^TORCH_COMPILE_BACKEND$": {
+              "type": "string",
+              "pattern": "^[A-Za-z0-9_.-]{1,64}$"
+            },
+            "^TORCH_LOGS$": {
+              "type": "string",
+              "pattern": "^[+-]?[A-Za-z0-9_]+(?:,[+-]?[A-Za-z0-9_]+)*$"
+            },
+            "^PYTORCH_CUDA_ALLOC_CONF$": {
+              "type": "string",
+              "pattern": "^[A-Za-z0-9_]+:[A-Za-z0-9_.-]+(?:,[A-Za-z0-9_]+:[A-Za-z0-9_.-]+)*$"
+            },
+            "^MESA_VK_DEVICE_SELECT$": {
+              "type": "string",
+              "pattern": "^(?:list|[0-9a-fA-F:]+!?)$"
+            },
+            "^DRI_PRIME$": {
+              "type": "string",
+              "pattern": "^(?:[0-9]{1,3}|[0-9a-fA-F]{4}:[0-9a-fA-F]{4}|pci-[0-9a-fA-F_]+!?)$"
+            },
+            "^(?!.*(?:TOKEN|SECRET|PASSWORD|PASSWD|API_KEY|ACCESS_KEY|PRIVATE_KEY|CREDENTIAL|AUTH|COOKIE|PROXY|HOST|HOME|USER|LOGNAME|SSH_))(?:FERROTENSOR|WGPU|VLLM|LLAMA|UNSLOTH|TRITON)_[A-Z0-9_]{1,64}$": {
+              "type": "string",
+              "pattern": "^[A-Za-z0-9_.,:+-]{1,128}$"
+            }
+          }
+        }
+      }
+    },
+    "state": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "power_source",
+        "power_mode",
+        "thermal_start",
+        "thermal_end",
+        "other_gpu_load"
+      ],
+      "properties": {
+        "power_source": {
+          "type": "string",
+          "enum": ["mains", "battery", "unknown"]
+        },
+        "power_mode": {
+          "type": "string",
+          "enum": ["normal", "low", "unknown"]
+        },
+        "thermal_start": {
+          "type": "string",
+          "enum": ["nominal", "fair", "serious", "critical", "unknown"]
+        },
+        "thermal_end": {
+          "type": "string",
+          "enum": ["nominal", "fair", "serious", "critical", "unknown"]
+        },
+        "other_gpu_load": {
+          "$ref": "#/$defs/nonEmptyString",
+          "description": "Description of any concurrent GPU workload during measurement."
+        }
+      }
+    },
+    "job": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "model_id",
+        "model_revision",
+        "data_id",
+        "data_revision",
+        "seed",
+        "seq_len",
+        "batch_size",
+        "grad_accum",
+        "steps",
+        "lora_rank",
+        "lora_targets",
+        "base_precision"
+      ],
+      "properties": {
+        "model_id": {
+          "$ref": "#/$defs/nullableNonEmptyString",
+          "description": "Model identifier (for example HuggingFaceTB/SmolLM2-135M), or null for non-model workloads."
+        },
+        "model_revision": {
+          "$ref": "#/$defs/nullableNonEmptyString",
+          "description": "Pinned commit hash or revision of the model, or null for non-model workloads."
+        },
+        "data_id": {
+          "$ref": "#/$defs/nullableNonEmptyString",
+          "description": "Dataset identifier, or null for non-data workloads."
+        },
+        "data_revision": {
+          "$ref": "#/$defs/nullableNonEmptyString",
+          "description": "Dataset commit hash or manifest SHA-256, or null for non-data workloads."
+        },
+        "seed": {
+          "type": ["integer", "null"],
+          "minimum": 0,
+          "description": "Random seed used for training or sampling."
+        },
+        "seq_len": {
+          "type": ["integer", "null"],
+          "minimum": 1,
+          "description": "Maximum sequence length in tokens."
+        },
+        "batch_size": {
+          "type": ["integer", "null"],
+          "minimum": 1,
+          "description": "Micro-batch size."
+        },
+        "grad_accum": {
+          "type": ["integer", "null"],
+          "minimum": 1,
+          "description": "Gradient accumulation steps."
+        },
+        "steps": {
+          "type": ["integer", "null"],
+          "minimum": 0,
+          "description": "Optimizer steps or measured iterations."
+        },
+        "lora_rank": {
+          "type": ["integer", "null"],
+          "minimum": 0,
+          "description": "LoRA rank (0 or null when LoRA is not used)."
+        },
+        "lora_targets": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/nonEmptyString"
+          },
+          "description": "Adapted projection names (non-empty if and only if lora_rank > 0)."
+        },
+        "base_precision": {
+          "$ref": "#/$defs/nullableNonEmptyString",
+          "description": "Precision of base weights (for example f32, f16, bf16, q4, nf4)."
+        }
+      },
+      "allOf": [
+        {
+          "if": {
+            "properties": {
+              "lora_rank": { "type": "integer", "minimum": 1 }
+            },
+            "required": ["lora_rank"]
+          },
+          "then": {
+            "properties": {
+              "lora_targets": { "minItems": 1 }
+            }
+          },
+          "else": {
+            "properties": {
+              "lora_targets": { "maxItems": 0 }
+            }
+          }
+        }
+      ]
+    },
+    "result": {
+      "type": "object",
+      "description": "Measured outcomes for one run. Application-level validation additionally enforces startup_seconds <= total_seconds whenever both are finite numbers.",
+      "additionalProperties": false,
+      "required": [
+        "startup_seconds",
+        "steady_rate",
+        "steady_unit",
+        "total_seconds",
+        "peak_mib",
+        "peak_mib_method",
+        "held_out_loss",
+        "status",
+        "error_message"
+      ],
+      "properties": {
+        "startup_seconds": {
+          "type": ["number", "null"],
+          "minimum": 0,
+          "description": "Seconds before steady-state measurement begins."
+        },
+        "steady_rate": {
+          "type": ["number", "null"],
+          "exclusiveMinimum": 0,
+          "description": "Steady-state rate in steady_unit."
+        },
+        "steady_unit": {
+          "type": "string",
+          "enum": ["s/step", "tok/s", "s"],
+          "description": "Unit for steady_rate."
+        },
+        "total_seconds": {
+          "type": ["number", "null"],
+          "minimum": 0,
+          "description": "Total wall-clock seconds for the run."
+        },
+        "peak_mib": {
+          "type": ["number", "null"],
+          "minimum": 0,
+          "description": "Peak memory reported in MiB."
+        },
+        "peak_mib_method": {
+          "$ref": "#/$defs/nullableNonEmptyString",
+          "description": "How peak_mib was measured (required non-empty whenever peak_mib is non-null or status is ok)."
+        },
+        "held_out_loss": {
+          "type": ["number", "null"],
+          "minimum": 0,
+          "description": "Mean token cross-entropy loss on the held-out split, or null for non-training runs."
+        },
+        "status": {
+          "type": "string",
+          "enum": ["ok", "failed", "oom"],
+          "description": "Run outcome."
+        },
+        "error_message": {
+          "$ref": "#/$defs/nullableNonEmptyString",
+          "description": "Null when status is ok; non-empty error summary when status is failed or oom."
+        }
+      },
+      "allOf": [
+        {
+          "if": {
+            "properties": { "status": { "const": "ok" } },
+            "required": ["status"]
+          },
+          "then": {
+            "properties": {
+              "startup_seconds": { "$ref": "#/$defs/nonNegativeNumber" },
+              "steady_rate": { "$ref": "#/$defs/positiveNumber" },
+              "total_seconds": { "$ref": "#/$defs/positiveNumber" },
+              "peak_mib": { "$ref": "#/$defs/nonNegativeNumber" },
+              "peak_mib_method": { "$ref": "#/$defs/nonEmptyString" },
+              "error_message": { "type": "null" }
+            }
+          },
+          "else": {
+            "properties": {
+              "error_message": { "$ref": "#/$defs/nonEmptyString" }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "peak_mib": { "type": "number" }
+            },
+            "required": ["peak_mib"]
+          },
+          "then": {
+            "properties": {
+              "peak_mib_method": { "$ref": "#/$defs/nonEmptyString" }
+            }
+          }
+        }
+      ]
+    },
+    "proof": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "command",
+        "series_id",
+        "run_index",
+        "run_count",
+        "raw_log"
+      ],
+      "properties": {
+        "command": {
+          "$ref": "#/$defs/nonEmptyString",
+          "description": "Sanitized command line executed for this run."
+        },
+        "series_id": {
+          "$ref": "#/$defs/nonEmptyString",
+          "description": "Identifier grouping repeated runs of the same benchmark configuration into one series."
+        },
+        "run_index": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 1000,
+          "description": "1-based index of this repeat within the run series."
+        },
+        "run_count": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 1000,
+          "description": "Total number of repeats in the run series."
+        },
+        "raw_log": {
+          "$ref": "#/$defs/nonEmptyString",
+          "description": "Relative path or digest referencing the raw log artifact."
+        }
+      }
+    }
+  }
+}

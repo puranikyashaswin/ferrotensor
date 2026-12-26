@@ -1,0 +1,93 @@
+{
+  "schema_version": 1,
+  "rivals": {
+    "unsloth": {
+      "version": "2026.12.16",
+      "kind": "python",
+      "requirements_file": "unsloth.txt",
+      "workloads": ["S1", "S2", "S4"],
+      "packages": {
+        "unsloth": "==2026.12.16",
+        "unsloth_zoo": "==2026.12.13",
+        "torch": "==2.14.1",
+        "transformers": "==5.18.0",
+        "datasets": "==4.8.5",
+        "trl": "==1.20.0",
+        "bitsandbytes": "==0.51.0",
+        "accelerate": "==1.16.0"
+      }
+    },
+    "pytorch-peft": {
+      "version": "2.16.0+peft-0.22.0",
+      "kind": "python",
+      "requirements_file": "pytorch_peft.txt",
+      "workloads": ["S1", "S2", "S4"],
+      "packages": {
+        "torch": "==2.16.0",
+        "transformers": "==5.27.1",
+        "peft": "==0.22.0",
+        "datasets": "==5.2.0",
+        "trl": "==1.20.0",
+        "accelerate": "==1.16.0",
+        "bitsandbytes": "==0.51.0"
+      }
+    },
+    "lm-eval": {
+      "version": "0.4.13",
+      "kind": "python",
+      "requirements_file": "lm_eval.txt",
+      "workloads": ["eval"],
+      "packages": {
+        "lm-eval": "==0.4.13"
+      }
+    },
+    "datatrove": {
+      "version": "0.11.0",
+      "kind": "python",
+      "requirements_file": "datatrove.txt",
+      "workloads": ["data"],
+      "packages": {
+        "datatrove": "==0.11.0"
+      }
+    },
+    "llama.cpp": {
+      "version": "v1.2.0",
+      "commit": "7b923e60af99239b876f33c192b736623ab573cf",
+      "kind": "binary",
+      "workloads": ["S3"]
+    },
+    "mlx-lm": {
+      "version": "0.32.2",
+      "kind": "python",
+      "requirements_file": "../../scripts/bench_mac_requirements.txt",
+      "workloads": ["S1", "S2", "S3"],
+      "packages": {
+        "mlx-lm[train]": "==0.32.2",
+        "torch": "==2.15.0",
+        "peft": "==0.21.2",
+        "transformers": "==5.25.0",
+        "datasets": "==5.2.0"
+      }
+    },
+    "ollama": {
+      "version": "0.40.26",
+      "commit": "e26e8ad74e547a85e3c723c7410cee2ffe87cedf",
+      "kind": "binary",
+      "workloads": ["S3"]
+    },
+    "vllm": {
+      "version": "0.36.0",
+      "kind": "python",
+      "requirements_file": "vllm.txt",
+      "workloads": ["S3"],
+      "packages": {
+        "vllm": "==0.36.0"
+      }
+    },
+    "qvac-fabric": {
+      "version": "b9257",
+      "kind": "binary",
+      "workloads": ["S3"]
+    }
+  }
+}
