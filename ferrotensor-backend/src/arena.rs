@@ -47,7 +47,7 @@
 //! overlaps in time: at the lowest offset that holds it, or in the smallest gap
 //! that holds it. Items that are not shareable go first, at the bottom. The
 //! pass with the fewest slabs, then the fewest bytes, is kept; a tie goes to the
-//! earlier ordering.
+//! earlier ordering. A pass whose search runs too long is left out, see below.
 //!
 //! Sizes are padded to the alignment floor.
 //! [`ArenaReport::lower_bound_bytes`] is the most padded bytes in use at one
@@ -55,12 +55,24 @@
 //!
 //! # Cost
 //!
-//! With `n` items, a pass keeps the ranges taken so far in a segment tree over
-//! the birth times, as merged runs. Placing an item walks the runs of
-//! `O(log n)` nodes up to the offset it gets. A pass is about `O(n log² n)`
-//! while the runs stay few, as they do when a plan is dense, and
-//! `O(n² log n)` at worst.
+//! The passes run side by side on the cores of the machine. With `n` items in
+//! `s` slabs, the pass in order of birth keeps one list of the free ranges, as
+//! the items it has to avoid are those in use at the birth: `O(n (log n + s))`,
+//! plus the gaps an alignment above the floor makes it pass over.
+//!
+//! The other passes place items out of the order of time. They keep the ranges
+//! taken so far in a segment tree over the birth times, as merged runs in
+//! chunks. A search starts above the bytes that are taken all through the
+//! lifetime, walks the sets of its `O(log n)` nodes together and passes over the
+//! chunks that have no room. That is close to `O(n log² n)` while few ranges have
+//! room in one set and none in another, as in the steps of a model, and
+//! `O(n² log n)` at worst. So each of these passes has a budget of sets, chunks
+//! and runs it may look at. A pass that goes over it is given up and named in
+//! [`ArenaReport::given_up`], and the plan is the best of the others; the pass in
+//! order of birth always finishes.
 
+use std::cmp::Reverse;
+use std::collections::{BTreeMap, BTreeSet, BinaryHeap};
 use std::fmt;
 
 /// The alignment floor of [`ArenaLimits::new`], in bytes. It is the largest
@@ -233,8 +245,13 @@ pub struct ArenaReport {
     pub utilization: f64,
     /// The ordering whose plan was kept.
     pub ordering: ArenaOrdering,
-    /// What every ordering gave, in [`ArenaOrdering::ALL`] order.
+    /// What every ordering that finished gave, in [`ArenaOrdering::ALL`] order.
     pub candidates: Vec<ArenaCandidate>,
+    /// Orderings that were given up because their search went over its budget,
+    /// which bounds the time of a plan: see the module documentation. A step of
+    /// 100,000 buffers of a deep transformer in one slab stays within it.
+    /// [`ArenaOrdering::BirthTightest`] is never given up.
+    pub given_up: Vec<ArenaOrdering>,
 }
 
 impl fmt::Display for ArenaReport {
@@ -265,6 +282,9 @@ impl fmt::Display for ArenaReport {
                     ""
                 },
             )?;
+        }
+        for ordering in &self.given_up {
+            write!(f, "\n  {ordering:<33} given up: over the search budget")?;
         }
         Ok(())
     }
@@ -357,18 +377,39 @@ impl std::error::Error for ArenaError {}
 /// [`ArenaError`] when an alignment is not a power of two, an item dies before
 /// its birth or does not fit in a slab, or a total of bytes overflows.
 pub fn plan_arena(items: &[ArenaItem], limits: &ArenaLimits) -> Result<ArenaPlan, ArenaError> {
+    plan_within(items, limits, SEARCH_BUDGET)
+}
+
+/// [`plan_arena`] with the search budget of one pass.
+fn plan_within(
+    items: &[ArenaItem],
+    limits: &ArenaLimits,
+    budget: u64,
+) -> Result<ArenaPlan, ArenaError> {
     let step = Step::new(items, limits)?;
     let (lower_bound_bytes, min_slabs) = step.bounds()?;
 
-    let mut kept = step.pass(ArenaOrdering::ALL[0])?;
-    let mut candidates = vec![kept.candidate(lower_bound_bytes)];
-    for &ordering in &ArenaOrdering::ALL[1..] {
-        let pass = step.pass(ordering)?;
-        candidates.push(pass.candidate(lower_bound_bytes));
-        if (pass.slab_bytes.len(), pass.total) < (kept.slab_bytes.len(), kept.total) {
-            kept = pass;
-        }
-    }
+    let passes = crate::par::try_map(ArenaOrdering::ALL.to_vec(), |ordering| {
+        step.pass(ordering, budget)
+    })?;
+    let given_up = ArenaOrdering::ALL
+        .into_iter()
+        .zip(&passes)
+        .filter(|(_, pass)| pass.is_none())
+        .map(|(ordering, _)| ordering)
+        .collect();
+    let candidates = passes
+        .iter()
+        .flatten()
+        .map(|pass| pass.candidate(lower_bound_bytes))
+        .collect();
+    // The first of the smallest. The pass by birth has no budget, so there is
+    // always one.
+    let kept = passes
+        .into_iter()
+        .flatten()
+        .min_by_key(|pass| (pass.slab_bytes.len(), pass.total))
+        .ok_or(ArenaError::Overflow)?;
 
     let report = ArenaReport {
         items: items.len(),
@@ -380,6 +421,7 @@ pub fn plan_arena(items: &[ArenaItem], limits: &ArenaLimits) -> Result<ArenaPlan
         utilization: ratio(lower_bound_bytes, kept.total),
         ordering: kept.ordering,
         candidates,
+        given_up,
     };
     let placements = items
         .iter()
@@ -538,41 +580,91 @@ impl<'a> Step<'a> {
         Ok((peak, min_slabs))
     }
 
-    /// Places every item in the order of `ordering`.
-    fn pass(&self, ordering: ArenaOrdering) -> Result<Pass, ArenaError> {
+    /// Places every item in the order of `ordering`. `None` if the search passed
+    /// `budget` and the ordering was given up.
+    fn pass(&self, ordering: ArenaOrdering, budget: u64) -> Result<Option<Pass>, ArenaError> {
         let mut order: Vec<usize> = (0..self.jobs.len())
             .filter(|&i| self.jobs[i].size > 0)
             .collect();
         order.sort_unstable_by_key(|&i| ordering.key(&self.items[i], self.jobs[i].size, i));
 
-        let mut tree = Tree::new(self.ticks);
+        // All slabs lie one after the other in one address space.
+        let addresses = match ordering {
+            ArenaOrdering::BirthTightest => self.place_by_birth(&order).map(Some),
+            _ => self.place_in_tree(&order, ordering.gap(), budget),
+        }
+        .ok_or(ArenaError::Overflow)?;
+        let Some(addresses) = addresses else {
+            return Ok(None);
+        };
         let mut spots = vec![(0, 0); self.jobs.len()];
         let mut slab_bytes = vec![0u64; usize::from(!self.jobs.is_empty())];
-        for i in order {
-            let job = self.jobs[i];
-            // All slabs lie one after the other in one address space.
-            let address = tree
-                .place(&job, self.capacity, ordering.gap())
-                .ok_or(ArenaError::Overflow)?;
+        for (i, address) in order.into_iter().zip(addresses) {
             let slab =
                 usize::try_from(address / self.capacity).map_err(|_| ArenaError::Overflow)?;
             let offset = address % self.capacity;
             if slab >= slab_bytes.len() {
                 slab_bytes.resize(slab + 1, 0);
             }
-            slab_bytes[slab] = slab_bytes[slab].max(offset + job.size);
+            slab_bytes[slab] = slab_bytes[slab].max(offset + self.jobs[i].size);
             spots[i] = (slab, offset);
         }
         let total = slab_bytes
             .iter()
             .try_fold(0u64, |sum, &bytes| sum.checked_add(bytes))
             .ok_or(ArenaError::Overflow)?;
-        Ok(Pass {
+        Ok(Some(Pass {
             ordering,
             spots,
             slab_bytes,
             total,
-        })
+        }))
+    }
+
+    /// The address of each item of `order`. `None` past 64 bits, `Some(None)`
+    /// once the searches have looked at more than `budget` sets and runs.
+    fn place_in_tree(&self, order: &[usize], gap: Gap, budget: u64) -> Option<Option<Vec<u64>>> {
+        let mut tree = Tree::new(self.ticks);
+        for (at, &i) in order.iter().enumerate() {
+            tree.note_reads(&self.jobs[i], at);
+        }
+        let mut addresses = Vec::with_capacity(order.len());
+        for (at, &i) in order.iter().enumerate() {
+            addresses.push(tree.place(&self.jobs[i], at, self.capacity, gap)?);
+            if tree.work > budget {
+                return Some(None);
+            }
+        }
+        Some(Some(addresses))
+    }
+
+    /// [`Step::place_in_tree`] with the smallest gap, for items in order of
+    /// birth, those that are not shareable first. What such an item may not use
+    /// is what is in use at its birth, so one list of free ranges is enough.
+    fn place_by_birth(&self, order: &[usize]) -> Option<Vec<u64>> {
+        let mut free = FreeList::new(self.capacity);
+        // The items that will die: (death, address, size), the next one on top.
+        let mut live = BinaryHeap::new();
+        order
+            .iter()
+            .map(|&i| {
+                let (item, job) = (&self.items[i], self.jobs[i]);
+                if item.shareable {
+                    while let Some(&Reverse((death, address, size))) = live.peek() {
+                        if death >= item.birth {
+                            break;
+                        }
+                        live.pop();
+                        free.give(address, size);
+                    }
+                }
+                let address = free.take(job.size, job.align)?;
+                if item.shareable {
+                    live.push(Reverse((item.death, address, job.size)));
+                }
+                Some(address)
+            })
+            .collect()
     }
 }
 
@@ -596,21 +688,133 @@ impl Pass {
     }
 }
 
+/// The most a pass other than the one by birth may search before it is given up,
+/// counted in sets, chunks and runs looked at, so that the time of a plan has a
+/// bound whatever the items look like.
+const SEARCH_BUDGET: u64 = 125_000_000;
+
+/// Half the most runs one chunk of [`Runs`] holds.
+const CHUNK: usize = 64;
+
 /// Taken byte ranges `start..end`, sorted, neither overlapping nor touching.
+/// They are kept in chunks, so that an insert moves the runs of one chunk and a
+/// search passes over a chunk that has no room.
 #[derive(Debug, Clone, Default)]
-struct Runs(Vec<(u64, u64)>);
+struct Runs(Vec<Chunk>);
+
+/// Some runs that follow each other, at least one.
+#[derive(Debug, Clone)]
+struct Chunk {
+    runs: Vec<(u64, u64)>,
+    /// The widest free range between two of its runs.
+    room: u64,
+}
+
+impl Chunk {
+    /// Where its first run starts.
+    fn start(&self) -> u64 {
+        self.runs.first().map_or(u64::MAX, |run| run.0)
+    }
+
+    /// Where its last run ends.
+    fn end(&self) -> u64 {
+        self.runs.last().map_or(0, |run| run.1)
+    }
+}
 
 impl Runs {
     /// Adds `start..end`, joining every run it overlaps or touches.
     fn add(&mut self, start: u64, end: u64) {
-        let first = self.0.partition_point(|run| run.1 < start);
-        let past = first + self.0[first..].partition_point(|run| run.0 <= end);
-        if first == past {
-            self.0.insert(first, (start, end));
-        } else {
-            self.0[first] = (start.min(self.0[first].0), end.max(self.0[past - 1].1));
-            self.0.drain(first + 1..past);
+        // Most ranges go on top of all the runs, which needs no search.
+        let above = self.0.len();
+        let Some(chunk) = self.0.last_mut() else {
+            self.0.push(Chunk {
+                runs: vec![(start, end)],
+                room: 0,
+            });
+            return;
+        };
+        if let Some(top) = chunk.runs.last_mut() {
+            if top.1 == start {
+                top.1 = end;
+                return;
+            }
+            if top.1 < start {
+                chunk.room = chunk.room.max(start - top.1);
+                chunk.runs.push((start, end));
+                self.settle(above - 1);
+                return;
+            }
         }
+        // The chunks `first..past` hold every run it overlaps or touches. The
+        // top run ends above `start`, so there is such a `first`.
+        let first = self.0.partition_point(|chunk| chunk.end() < start);
+        let past = first + self.0[first..].partition_point(|chunk| chunk.start() <= end);
+        let joined = past > first + 1;
+        if joined {
+            let runs: Vec<_> = self
+                .0
+                .drain(first + 1..past)
+                .flat_map(|chunk| chunk.runs)
+                .collect();
+            self.0[first].runs.extend(runs);
+        }
+        let Chunk { runs, room } = &mut self.0[first];
+        let from = runs.partition_point(|run| run.1 < start);
+        let to = from + runs[from..].partition_point(|run| run.0 <= end);
+        // Whether a free range as wide as the widest one goes or gets smaller.
+        let lost = runs[from.saturating_sub(1)..runs.len().min(to + 1)]
+            .windows(2)
+            .any(|pair| pair[1].0 - pair[0].1 == *room);
+        if from == to {
+            runs.insert(from, (start, end));
+        } else {
+            runs[from] = (start.min(runs[from].0), end.max(runs[to - 1].1));
+            runs.drain(from + 1..to);
+        }
+        if joined || lost {
+            self.measure(first);
+        } else {
+            // Else only the ranges on the two sides of the run can be wider.
+            for pair in runs[from.saturating_sub(1)..runs.len().min(from + 2)].windows(2) {
+                *room = (*room).max(pair[1].0 - pair[0].1);
+            }
+        }
+        self.settle(first);
+    }
+
+    /// After a change of chunk `index`: joins the next one to it when both are
+    /// small and cuts it when it is too long.
+    fn settle(&mut self, mut index: usize) {
+        let len = self.0[index].runs.len();
+        if self
+            .0
+            .get(index + 1)
+            .is_some_and(|next| len + next.runs.len() <= CHUNK)
+        {
+            let next = self.0.remove(index + 1);
+            let chunk = &mut self.0[index];
+            chunk.room = chunk.room.max(next.room).max(next.start() - chunk.end());
+            chunk.runs.extend(next.runs);
+        }
+        while self.0[index].runs.len() > 2 * CHUNK {
+            let runs = self.0[index].runs.split_off(CHUNK);
+            self.0.insert(index + 1, Chunk { runs, room: 0 });
+            self.measure(index);
+            index += 1;
+            self.measure(index);
+        }
+    }
+
+    /// Sets the room of chunk `index` from its runs.
+    fn measure(&mut self, index: usize) {
+        let chunk = &mut self.0[index];
+        chunk.room = chunk
+            .runs
+            .windows(2)
+            .map(|pair| pair[1].0 - pair[0].1)
+            .max()
+            .unwrap_or(0);
     }
 }
 
@@ -623,9 +827,16 @@ struct Tree {
     leaves: usize,
     whole: Vec<Runs>,
     part: Vec<Runs>,
+    /// The place in the order of the last item to read each of those sets: no
+    /// set has to grow after that.
+    whole_read: Vec<usize>,
+    part_read: Vec<usize>,
     /// The nodes of the lifetime at hand, and the nodes above them.
     inside: Vec<usize>,
     above: Vec<usize>,
+    floors: Floors,
+    /// Sets, chunks and runs the searches have looked at.
+    work: u64,
 }
 
 impl Tree {
@@ -635,8 +846,12 @@ impl Tree {
             leaves,
             whole: vec![Runs::default(); 2 * leaves],
             part: vec![Runs::default(); 2 * leaves],
+            whole_read: vec![0; 2 * leaves],
+            part_read: vec![0; 2 * leaves],
             inside: Vec::new(),
             above: Vec::new(),
+            floors: Floors::new(ticks),
+            work: 0,
         }
     }
 
@@ -680,53 +895,208 @@ impl Tree {
         }
     }
 
-    /// Finds the address of a new item, takes it and returns it.
-    fn place(&mut self, job: &Job, capacity: u64, gap: Gap) -> Option<u64> {
+    /// Notes the sets that the item at `at` in the order will read. Every item
+    /// is noted, in order, before the first is placed.
+    fn note_reads(&mut self, job: &Job, at: usize) {
         self.split(job.first, job.last);
+        for &node in &self.inside {
+            self.part_read[node] = at;
+        }
+        for &node in &self.above {
+            self.whole_read[node] = at;
+        }
+    }
+
+    /// Finds the address of the item at `at` in the order, takes it and returns
+    /// it.
+    fn place(&mut self, job: &Job, at: usize, capacity: u64, gap: Gap) -> Option<u64> {
+        self.split(job.first, job.last);
+        // No byte below this one is free for the whole lifetime.
+        let floor = self.floors.highest(job.first, job.last);
         let mut probes: Vec<Probe<'_>> = self
             .inside
             .iter()
             .map(|&node| &self.part[node])
             .chain(self.above.iter().map(|&node| &self.whole[node]))
             .filter(|runs| !runs.0.is_empty())
-            .map(|runs| Probe {
-                runs: &runs.0,
-                next: 0,
-            })
+            .map(|runs| Probe::new(runs, floor))
             .collect();
-        let address = choose(&mut probes, job, capacity, gap)?;
+        let address = choose(&mut probes, floor, job, capacity, gap, &mut self.work)?;
         let end = address + job.size;
         for &node in &self.inside {
-            self.whole[node].add(address, end);
-            self.part[node].add(address, end);
+            if self.whole_read[node] > at {
+                self.whole[node].add(address, end);
+            }
+            if self.part_read[node] > at {
+                self.part[node].add(address, end);
+            }
         }
         for &node in &self.above {
-            self.part[node].add(address, end);
+            if self.part_read[node] > at {
+                self.part[node].add(address, end);
+            }
         }
+        self.floors.raise(job.first, job.last, address, end);
         Some(address)
+    }
+}
+
+/// The most nodes of [`Floors`] one item may change.
+const RAISE_NODES: u32 = 256;
+
+/// For every tick an address below which all bytes are taken at that tick, so
+/// that a search can begin at the highest of those of a lifetime. A segment tree
+/// over the ticks.
+struct Floors {
+    leaves: usize,
+    /// The lowest and the highest floor among the ticks of each node. Where the
+    /// two are equal, the nodes below are not kept up to date.
+    range: Vec<(u64, u64)>,
+}
+
+impl Floors {
+    fn new(ticks: usize) -> Self {
+        let leaves = ticks.next_power_of_two();
+        Self {
+            leaves,
+            range: vec![(0, 0); 2 * leaves],
+        }
+    }
+
+    /// The highest floor among the ticks `first..=last`.
+    fn highest(&self, first: usize, last: usize) -> u64 {
+        self.highest_in(1, (0, self.leaves - 1), (first, last))
+    }
+
+    fn highest_in(&self, node: usize, span: (usize, usize), ticks: (usize, usize)) -> u64 {
+        if ticks.1 < span.0 || span.1 < ticks.0 {
+            return 0;
+        }
+        let (low, high) = self.range[node];
+        if low == high || (ticks.0 <= span.0 && span.1 <= ticks.1) {
+            return high;
+        }
+        let mid = span.0.midpoint(span.1);
+        self.highest_in(2 * node, (span.0, mid), ticks)
+            .max(self.highest_in(2 * node + 1, (mid + 1, span.1), ticks))
+    }
+
+    /// Sets the floor to `end` at each tick of `first..=last` where it lies in
+    /// `start..end`, as the bytes up to `end` are taken there from now on. After
+    /// [`RAISE_NODES`] nodes it leaves the rest, as a floor that stays low is
+    /// still a floor.
+    fn raise(&mut self, first: usize, last: usize, start: u64, end: u64) {
+        let mut nodes = RAISE_NODES;
+        let span = (0, self.leaves - 1);
+        self.raise_in(1, span, (first, last), (start, end), &mut nodes);
+    }
+
+    fn raise_in(
+        &mut self,
+        node: usize,
+        span: (usize, usize),
+        ticks: (usize, usize),
+        bytes: (u64, u64),
+        nodes: &mut u32,
+    ) {
+        let (low, high) = self.range[node];
+        let apart = ticks.1 < span.0 || span.1 < ticks.0;
+        if apart || high < bytes.0 || low >= bytes.1 || *nodes == 0 {
+            return;
+        }
+        *nodes -= 1;
+        let inside = ticks.0 <= span.0 && span.1 <= ticks.1;
+        if inside && low >= bytes.0 && high < bytes.1 {
+            self.range[node] = (bytes.1, bytes.1);
+            return;
+        }
+        // A leaf has left by one of the two returns.
+        if low == high {
+            self.range[2 * node] = (low, high);
+            self.range[2 * node + 1] = (low, high);
+        }
+        let mid = span.0.midpoint(span.1);
+        self.raise_in(2 * node, (span.0, mid), ticks, bytes, nodes);
+        self.raise_in(2 * node + 1, (mid + 1, span.1), ticks, bytes, nodes);
+        let (left, right) = (self.range[2 * node], self.range[2 * node + 1]);
+        self.range[node] = (left.0.min(right.0), left.1.max(right.1));
     }
 }
 
 /// One set of runs being walked upwards.
 struct Probe<'a> {
-    runs: &'a [(u64, u64)],
-    next: usize,
+    chunks: &'a [Chunk],
+    chunk: usize,
+    run: usize,
 }
 
-/// The first range at or after `from` that no set covers: its start and the
-/// address of the next taken byte, `u64::MAX` when there is none.
-fn free_range(probes: &mut [Probe<'_>], from: u64) -> (u64, u64) {
+impl<'a> Probe<'a> {
+    /// At the first run of `runs` that ends above `from`.
+    fn new(runs: &'a Runs, from: u64) -> Self {
+        let chunk = runs.0.partition_point(|chunk| chunk.end() <= from);
+        let run = runs
+            .0
+            .get(chunk)
+            .map_or(0, |chunk| chunk.runs.partition_point(|run| run.1 <= from));
+        Self {
+            chunks: &runs.0,
+            chunk,
+            run,
+        }
+    }
+
+    /// The lowest address from `from` on with `size` free bytes above it in this
+    /// set, leaving the probe on the first run past it. `from` may not fall from
+    /// one call to the next.
+    fn fit(&mut self, from: u64, size: u64, work: &mut u64) -> u64 {
+        let mut at = from;
+        *work += 1;
+        while let Some(chunk) = self.chunks.get(self.chunk) {
+            *work += 1;
+            if chunk.end() > at {
+                if chunk
+                    .start()
+                    .checked_sub(at)
+                    .is_some_and(|room| room >= size)
+                {
+                    break;
+                }
+                if chunk.room >= size {
+                    while let Some(&(start, end)) = chunk.runs.get(self.run) {
+                        if start.checked_sub(at).is_some_and(|room| room >= size) {
+                            return at;
+                        }
+                        at = at.max(end);
+                        self.run += 1;
+                        *work += 1;
+                    }
+                } else {
+                    at = chunk.end();
+                }
+            }
+            self.chunk += 1;
+            self.run = 0;
+        }
+        at
+    }
+
+    /// Where the run it is on starts, `u64::MAX` past the last one.
+    fn next_start(&self) -> u64 {
+        self.chunks
+            .get(self.chunk)
+            .and_then(|chunk| chunk.runs.get(self.run))
+            .map_or(u64::MAX, |run| run.0)
+    }
+}
+
+/// The first range from `from` on that has `size` bytes no set covers: its
+/// start and the address of the next taken byte, `u64::MAX` when there is none.
+fn free_range(probes: &mut [Probe<'_>], from: u64, size: u64, work: &mut u64) -> (u64, u64) {
     let mut start = from;
     loop {
         let before = start;
         for probe in probes.iter_mut() {
-            while let Some(&(run_start, run_end)) = probe.runs.get(probe.next) {
-                if run_start > start {
-                    break;
-                }
-                start = start.max(run_end);
-                probe.next += 1;
-            }
+            start = probe.fit(start, size, work);
         }
         if start == before {
             break;
@@ -734,8 +1104,7 @@ fn free_range(probes: &mut [Probe<'_>], from: u64) -> (u64, u64) {
     }
     let end = probes
         .iter()
-        .filter_map(|probe| probe.runs.get(probe.next))
-        .map(|run| run.0)
+        .map(Probe::next_start)
         .min()
         .unwrap_or(u64::MAX);
     (start, end)
@@ -763,14 +1132,20 @@ fn slab_parts(start: u64, end: u64, capacity: u64) -> [Option<(u64, u64)>; 3] {
 
 /// The address an item takes: `job.size` free bytes within one slab, at an
 /// offset in the slab that has the item's alignment.
-fn choose(probes: &mut [Probe<'_>], job: &Job, capacity: u64, gap: Gap) -> Option<u64> {
-    let mut from = 0;
+fn choose(
+    probes: &mut [Probe<'_>],
+    mut from: u64,
+    job: &Job,
+    capacity: u64,
+    gap: Gap,
+    work: &mut u64,
+) -> Option<u64> {
     // Length and address of the smallest gap so far that holds the item.
     let mut smallest: Option<(u64, u64)> = None;
     // The lowest free top of a slab that holds it.
     let mut top = None;
     loop {
-        let (start, end) = free_range(probes, from);
+        let (start, end) = free_range(probes, from, job.size, work);
         for (low, high) in slab_parts(start, end, capacity).into_iter().flatten() {
             let slab = low - low % capacity;
             let Some(offset) = (low - slab).checked_next_multiple_of(job.align) else {
@@ -801,4 +1176,143 @@ fn choose(probes: &mut [Probe<'_>], job: &Job, capacity: u64, gap: Gap) -> Optio
         from = end;
     }
     smallest.map(|(_, address)| address).or(top)
+}
+
+/// The free ranges of the slabs for the pass in order of birth.
+struct FreeList {
+    capacity: u64,
+    /// Every free range, address to length. None crosses a slab end.
+    ranges: BTreeMap<u64, u64>,
+    /// Those with something above them in their slab, as (length, address).
+    gaps: BTreeSet<(u64, u64)>,
+    /// The free tops of the slabs, by address.
+    tops: BTreeSet<u64>,
+    /// Slabs in use.
+    slabs: u64,
+}
+
+impl FreeList {
+    fn new(capacity: u64) -> Self {
+        Self {
+            capacity,
+            ranges: BTreeMap::new(),
+            gaps: BTreeSet::new(),
+            tops: BTreeSet::new(),
+            slabs: 0,
+        }
+    }
+
+    fn insert(&mut self, address: u64, length: u64) {
+        self.ranges.insert(address, length);
+        if address % self.capacity + length == self.capacity {
+            self.tops.insert(address);
+        } else {
+            self.gaps.insert((length, address));
+        }
+    }
+
+    fn remove(&mut self, address: u64) -> Option<u64> {
+        let length = self.ranges.remove(&address)?;
+        if !self.tops.remove(&address) {
+            self.gaps.remove(&(length, address));
+        }
+        Some(length)
+    }
+
+    /// Takes `size` bytes at an offset aligned to `align`: in the smallest gap
+    /// that holds them, else at the lowest top, else in a new slab. `None` when
+    /// that slab would end past 64 bits.
+    fn take(&mut self, size: u64, align: u64) -> Option<u64> {
+        let capacity = self.capacity;
+        // The address the bytes get in the free range at `address`, if any.
+        let within = |address: u64, length: u64| {
+            let offset = address % capacity;
+            let aligned = offset.checked_next_multiple_of(align)?;
+            let last = aligned.checked_add(size)?;
+            (last <= offset + length).then_some((address, length, address - offset + aligned))
+        };
+        let found = self
+            .gaps
+            .range((size, 0)..)
+            .find_map(|&(length, address)| within(address, length))
+            .or_else(|| {
+                self.tops
+                    .iter()
+                    .find_map(|&address| within(address, capacity - address % capacity))
+            });
+        let (address, length, taken) = match found {
+            Some(found) => found,
+            None => {
+                let address = self.slabs.checked_mul(capacity)?;
+                address.checked_add(capacity)?;
+                self.slabs += 1;
+                (address, capacity, address)
+            }
+        };
+        self.remove(address);
+        if taken > address {
+            self.insert(address, taken - address);
+        }
+        if address + length > taken + size {
+            self.insert(taken + size, address + length - (taken + size));
+        }
+        Some(taken)
+    }
+
+    /// Frees `size` bytes at `address`, joining the free ranges next to them in
+    /// the same slab.
+    fn give(&mut self, mut address: u64, size: u64) {
+        let mut length = size;
+        let below = self.ranges.range(..address).next_back();
+        if let Some((&start, &below)) = below {
+            if start + below == address && start / self.capacity == address / self.capacity {
+                self.remove(start);
+                address = start;
+                length += below;
+            }
+        }
+        let above = address + length;
+        if !above.is_multiple_of(self.capacity) {
+            if let Some(above) = self.remove(above) {
+                length += above;
+            }
+        }
+        self.insert(address, length);
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::{plan_within, ArenaItem, ArenaLimits, ArenaOrdering};
+
+    /// A search over its budget leaves the plan to the pass by birth.
+    #[test]
+    fn a_search_over_budget_is_given_up() {
+        let item = |id, birth, death, bytes| ArenaItem {
+            id,
+            birth,
+            death,
+            bytes,
+            align: 1,
+            shareable: true,
+        };
+        // Two that are in use together, then one that takes the bytes of both.
+        let items = [item(0, 0, 1, 256), item(1, 1, 1, 256), item(2, 2, 2, 512)];
+        let limits = ArenaLimits::new(1 << 20);
+        let plan = plan_within(&items, &limits, 0).unwrap();
+        assert_eq!(
+            plan.report.given_up,
+            [
+                ArenaOrdering::SizeLowest,
+                ArenaOrdering::SizeTightest,
+                ArenaOrdering::LifetimeSizeLowest,
+            ]
+        );
+        assert_eq!(plan.report.ordering, ArenaOrdering::BirthTightest);
+        assert_eq!(plan.report.candidates.len(), 1);
+        let offsets: Vec<u64> = plan.placements.iter().map(|p| p.offset).collect();
+        assert_eq!(offsets, [0, 256, 0]);
+        assert_eq!(plan.slab_bytes, [512]);
+    }
 }

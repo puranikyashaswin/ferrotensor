@@ -8,6 +8,13 @@
 //! ```text
 //! cargo test -p ferrotensor-backend --test arena_pack -- --nocapture
 //! ```
+//!
+//! The timing of plans of 100,000 items is `#[ignore]`d, as it means nothing
+//! without optimisation:
+//!
+//! ```text
+//! cargo test --release -p ferrotensor-backend --test arena_pack -- --ignored --nocapture
+//! ```
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use ferrotensor_backend::{
@@ -173,7 +180,12 @@ fn check(items: &[ArenaItem], limits: &ArenaLimits, plan: &ArenaPlan) -> Result<
         .iter()
         .map(|c| (c.slabs, c.arena_bytes))
         .min();
-    if report.candidates.len() != ArenaOrdering::ALL.len()
+    // Every ordering finished or was given up, and the one by birth finished.
+    let mut named: Vec<ArenaOrdering> = report.candidates.iter().map(|c| c.ordering).collect();
+    named.extend(&report.given_up);
+    if named.len() != ArenaOrdering::ALL.len()
+        || ArenaOrdering::ALL.iter().any(|o| !named.contains(o))
+        || report.given_up.contains(&ArenaOrdering::BirthTightest)
         || (kept.slabs, kept.arena_bytes) != (report.slabs, total)
         || best != Some((report.slabs, total))
     {
@@ -1180,5 +1192,44 @@ fn unstructured_items_still_pack_validly() {
         let items = noise(&mut rng, 2000, 500, 1 << 22);
         let plan = plan_in(&items, BIG);
         println!("unstructured, seed {seed}:\n{}\n", plan.report);
+    }
+}
+
+/// A step of 100,000 buffers, made of a deep transformer.
+fn deep_step() -> Vec<ArenaItem> {
+    let mut model = models()[0];
+    model.layers = 2000;
+    let mut items = model.step(1);
+    assert!(items.len() >= 100_000, "{}", items.len());
+    items.truncate(100_000);
+    items
+}
+
+#[test]
+#[ignore = "timing: run in release with -- --ignored"]
+fn a_hundred_thousand_items_plan_in_two_seconds() {
+    let mut rng = Rng::new(7);
+    let unstructured = noise(&mut rng, 100_000, 200_000, 1 << 20);
+    // The last says whether no ordering may be given up.
+    let cases = [
+        ("deep transformer, one slab", deep_step(), BIG, true),
+        ("deep transformer, 2 GiB slabs", deep_step(), 1 << 31, false),
+        ("unstructured", unstructured, BIG, false),
+    ];
+    for (name, items, max, all_finish) in cases {
+        assert_eq!(items.len(), 100_000);
+        let limits = ArenaLimits::new(max);
+        let start = std::time::Instant::now();
+        let plan = plan_arena(&items, &limits).unwrap();
+        let took = start.elapsed();
+        println!(
+            "{name}: {} items in {:.3} s\n{}\n",
+            items.len(),
+            took.as_secs_f64(),
+            plan.report
+        );
+        check(&items, &limits, &plan).unwrap();
+        assert!(!all_finish || plan.report.given_up.is_empty(), "{name}");
+        assert!(took.as_secs_f64() < 2.0, "{name} took {took:?}");
     }
 }
