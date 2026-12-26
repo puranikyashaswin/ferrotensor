@@ -1520,37 +1520,55 @@ fn full_model(ctx: &Arc<WgpuContext>, engine: &Arc<ComputeEngine>, dir: &Path) -
 /// Three optimizer steps of `pretrain --optimizer muon` at its default rates
 /// against the same three steps with `HostMuon` as the optimizer. Another
 /// step size, another share of the schedule or another split between the two
-/// optimizers moves the weights.
+/// optimizers moves the weights. The embedding table is tied to the head (the
+/// default), and stays one of AdamW's.
 #[test]
 #[ignore = "needs a GPU"]
 fn pretrain_with_muon_takes_the_steps_of_the_host_reference() {
-    let dir = common::TempDir::new("pretrain-muon-reference");
+    assert_muon_steps_match_the_host("pretrain-muon-reference", true);
+}
+
+/// The same with `--no-tie-embeddings`, where the head is a tensor of its own.
+#[test]
+#[ignore = "needs a GPU"]
+fn untied_pretrain_with_muon_takes_the_steps_of_the_host_reference() {
+    assert_muon_steps_match_the_host("pretrain-muon-reference-untied", false);
+}
+
+fn assert_muon_steps_match_the_host(run_name: &str, tied: bool) {
+    let dir = common::TempDir::new(run_name);
     // 46 bytes with a period of 15: three windows of 16 tokens, all alike, so
     // the order in which the run takes them does not matter.
     let corpus = dir.path().join("corpus.txt");
     std::fs::write(&corpus, "abcdefghijklmno".repeat(3) + "a").expect("write corpus");
     let model = dir.path().join("model");
-    let summary = json_of(&pretrain(
-        &corpus,
-        &model,
-        &[
-            "--optimizer",
-            "muon",
-            "--max-steps",
-            "3",
-            "--warmup-steps",
-            "0",
-            "--weight-decay",
-            "1",
-            "--batch-size",
-            "1",
-            "--grad-accum",
-            "1",
-            "--seq-len",
-            "16",
-        ],
-    ));
-    assert_eq!(summary["steps"], 3);
+    let mut flags = vec![
+        "--optimizer",
+        "muon",
+        "--max-steps",
+        "3",
+        "--warmup-steps",
+        "0",
+        "--weight-decay",
+        "1",
+        "--batch-size",
+        "1",
+        "--grad-accum",
+        "1",
+        "--seq-len",
+        "16",
+    ];
+    if !tied {
+        flags.push("--no-tie-embeddings");
+    }
+    let run = pretrain(&corpus, &model, &flags);
+    assert_eq!(json_of(&run)["steps"], 3);
+    // AdamW keeps the table, the five norm scales and, untied, the head.
+    let split = format!(
+        "optimizer: muon on 14 projection matrices, adamw on {} other tensors",
+        if tied { 6 } else { 7 }
+    );
+    assert!(text(&run.stderr).contains(&split), "{}", text(&run.stderr));
 
     let ctx = Arc::new(pollster::block_on(WgpuContext::new()));
     let engine = Arc::new(ComputeEngine::new(&ctx));
@@ -1563,6 +1581,8 @@ fn pretrain_with_muon_takes_the_steps_of_the_host_reference() {
 
     let reference = full_model(&ctx, &engine, &model.join("init"));
     let named = reference.named_params();
+    assert_eq!(named.contains_key("lm_head.weight"), !tied);
+    let initial_table = host(&ctx, &named["model.embed_tokens.weight"].data);
     let mut names: Vec<&String> = named.keys().collect();
     names.sort();
     let params: Vec<Tensor> = names.iter().map(|&name| named[name].clone()).collect();
@@ -1604,6 +1624,12 @@ fn pretrain_with_muon_takes_the_steps_of_the_host_reference() {
 
     let trained = full_model(&ctx, &engine, &model).named_params();
     assert_eq!(trained.len(), named.len());
+    // The table trains: a step of AdamW moves an element by about its rate.
+    let table = host(&ctx, &trained["model.embed_tokens.weight"].data);
+    assert!(table
+        .iter()
+        .zip(&initial_table)
+        .any(|(a, b)| (a - b).abs() > 1e-4));
     for name in names {
         let got = host(&ctx, &trained[name].data);
         let want = host(&ctx, &named[name].data);
