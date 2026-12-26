@@ -1,0 +1,755 @@
+//! The 8-bit training copy of a weight (`Q8Train`) against a host reference
+//! with the same generator and rounding, written independently of the shaders:
+//! 64-bit products for Philox, a search over f16 values for the block scale
+//! and f64 arithmetic for the rounding and the products.
+//!
+//! The GPU tests are `#[ignore]`d by default:
+//!
+//! ```text
+//! cargo test -p ferrotensor-backend --test gpu_q8_train -- --include-ignored --test-threads=1
+//! ```
+#![allow(clippy::unwrap_used, clippy::panic)]
+
+#[path = "common/gpu_lock.rs"]
+mod gpu_lock;
+
+use ferrotensor_backend::{
+    q8, ComputeEngine, Epilogue, Q8Noise, Q8Order, Q8Train, UnifiedTensor, WgpuContext,
+};
+use gpu_lock::GpuLock;
+use std::sync::OnceLock;
+
+struct Gpu {
+    ctx: WgpuContext,
+    engine: ComputeEngine,
+    q8: Q8Train,
+}
+
+fn gpu() -> (GpuLock, &'static Gpu) {
+    let lock = gpu_lock::lock();
+    static GPU: OnceLock<Gpu> = OnceLock::new();
+    let gpu = GPU.get_or_init(|| {
+        let ctx = pollster::block_on(WgpuContext::new());
+        let engine = ComputeEngine::new(&ctx);
+        let q8 = Q8Train::new(&ctx, &engine).unwrap();
+        eprintln!("q8-train tests on {}", ctx.adapter_info());
+        Gpu { ctx, engine, q8 }
+    });
+    (lock, gpu)
+}
+
+const NOISE: Q8Noise = Q8Noise {
+    seed: 0x0123_4567_89AB_CDEF,
+    step: 41,
+    stream: 6,
+};
+
+// ---------------------------------------------------------------- reference
+
+/// Philox4x32-10 (Salmon et al., SC 2011).
+fn philox(counter: [u32; 4], key: [u32; 2]) -> [u32; 4] {
+    let (mut c, mut k) = (counter, key);
+    for _ in 0..10 {
+        let p0 = u64::from(0xD251_1F53_u32) * u64::from(c[0]);
+        let p1 = u64::from(0xCD9E_8D57_u32) * u64::from(c[2]);
+        c = [
+            (p1 >> 32) as u32 ^ c[1] ^ k[0],
+            p1 as u32,
+            (p0 >> 32) as u32 ^ c[3] ^ k[1],
+            p0 as u32,
+        ];
+        k = [
+            k[0].wrapping_add(0x9E37_79B9),
+            k[1].wrapping_add(0xBB67_AE85),
+        ];
+    }
+    c
+}
+
+/// The uniform 16-bit number of the weight from input `row` to output `col`.
+fn draw(noise: Q8Noise, row: usize, col: usize) -> u32 {
+    let out = philox(
+        [(row / 8) as u32, col as u32, noise.step, noise.stream],
+        [noise.seed as u32, (noise.seed >> 32) as u32],
+    );
+    (out[(row % 8) / 2] >> (16 * (row % 2))) & 0xffff
+}
+
+fn f16_value(bits: u16) -> f64 {
+    let exponent = i32::from(bits >> 10) & 31;
+    let mantissa = f64::from(bits & 1023);
+    if exponent == 0 {
+        mantissa * 2f64.powi(-24)
+    } else {
+        (1024.0 + mantissa) * 2f64.powi(exponent - 25)
+    }
+}
+
+/// The smallest f16 with `127 * f16 >= amax`, found by value; NaN for a
+/// non-finite `amax`, the largest f16 when none is large enough.
+fn scale_bits(amax: f32) -> u16 {
+    if !amax.is_finite() {
+        return 0x7e00;
+    }
+    let (mut lo, mut hi) = (0u16, 0x7bff_u16);
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2;
+        if f16_value(mid) * 127.0 >= f64::from(amax) {
+            hi = mid;
+        } else {
+            lo = mid + 1;
+        }
+    }
+    lo
+}
+
+/// The stochastically rounded code of `v`: all products here are exact in f64.
+fn code(v: f32, scale: u16, uniform: u32) -> i8 {
+    if scale == 0 || scale >= 0x7c00 {
+        return 0;
+    }
+    let scale = f16_value(scale);
+    let a = f64::from(v.abs());
+    let magnitude = if a >= 127.0 * scale {
+        127
+    } else {
+        // x = floor(a / scale * 2^16), corrected for the rounded division.
+        let target = a * 65536.0;
+        let mut x = (target / scale).floor();
+        while x * scale > target {
+            x -= 1.0;
+        }
+        while (x + 1.0) * scale <= target {
+            x += 1.0;
+        }
+        let x = x as u32;
+        (x >> 16) + u32::from(uniform < (x & 0xffff))
+    };
+    let magnitude = i8::try_from(magnitude).unwrap();
+    if v.is_sign_negative() {
+        -magnitude
+    } else {
+        magnitude
+    }
+}
+
+/// The words of the copy of the logical `[k, n]` row-major weight `w`.
+fn host_words(w: &[f32], k: usize, n: usize, noise: Q8Noise) -> Vec<u32> {
+    let blocks = k.div_ceil(32);
+    let mut words = vec![0u32; q8::packed_words(k, n)];
+    for col in 0..n {
+        for b in 0..blocks {
+            let value = |i: usize| {
+                let row = b * 32 + i;
+                if row < k {
+                    w[row * n + col]
+                } else {
+                    0.0
+                }
+            };
+            let amax = (0..32)
+                .map(|i| value(i).to_bits() & 0x7fff_ffff)
+                .max()
+                .unwrap();
+            let scale = scale_bits(f32::from_bits(amax));
+            let block = col * blocks + b;
+            for i in 0..32 {
+                let c = code(value(i), scale, draw(noise, b * 32 + i, col));
+                words[8 * block + i / 4] |= u32::from(c as u8) << (8 * (i % 4));
+            }
+            words[n * blocks * 8 + block / 2] |= u32::from(scale) << (16 * (block % 2));
+        }
+    }
+    words
+}
+
+/// The weights the words hold, as f64 `[k, n]`.
+fn host_decode(words: &[u32], k: usize, n: usize) -> Vec<f64> {
+    let blocks = k.div_ceil(32);
+    let mut out = vec![0.0; k * n];
+    for col in 0..n {
+        for row in 0..k {
+            let block = col * blocks + row / 32;
+            let i = row % 32;
+            let c = (words[8 * block + i / 4] >> (8 * (i % 4))) as u8 as i8;
+            let scale = (words[n * blocks * 8 + block / 2] >> (16 * (block % 2))) as u16;
+            out[row * n + col] = f64::from(c) * f16_value(scale);
+        }
+    }
+    out
+}
+
+// ------------------------------------------------------------------ helpers
+
+/// Deterministic values in [-1, 1).
+fn values(len: usize, seed: u64) -> Vec<f32> {
+    let mut x = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
+    (0..len)
+        .map(|_| {
+            x = x
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            (x >> 40) as f32 / 8_388_608.0 - 1.0
+        })
+        .collect()
+}
+
+/// A `[k, n]` weight whose blocks are of every kind: ordinary, all zero, with
+/// the smallest f16 scale, subnormal f32, beyond the largest scale, large,
+/// with one value, on the code grid, small, and with a subnormal f16 scale.
+fn edge_weight(k: usize, n: usize) -> Vec<f32> {
+    let mut w = values(k * n, 7);
+    for (i, v) in w.iter_mut().enumerate() {
+        let (row, col) = (i / n, i % n);
+        match (col + 3 * (row / 32)) % 10 {
+            1 => *v = 0.0,
+            2 => *v *= 1e-6,
+            3 => *v *= 1e-41,
+            4 => *v *= 1e30,
+            5 => *v *= 5e4,
+            6 if row % 32 != 0 => *v = -0.0,
+            // Multiples of 0.5 up to 63.5: codes with no rounding at all.
+            7 => {
+                *v = if row % 32 == 0 {
+                    63.5
+                } else {
+                    (*v * 127.0).round() * 0.5
+                }
+            }
+            8 => *v *= 0.02,
+            9 => *v *= 1e-3,
+            _ => {}
+        }
+    }
+    w
+}
+
+fn transpose(w: &[f32], rows: usize, cols: usize) -> Vec<f32> {
+    (0..cols)
+        .flat_map(|c| (0..rows).map(move |r| w[r * cols + c]))
+        .collect()
+}
+
+fn tensor(g: &Gpu, data: &[f32], rows: usize, cols: usize) -> UnifiedTensor {
+    UnifiedTensor::new(&g.ctx, data, &[rows, cols])
+}
+
+/// The f32 master of the logical `[k, n]` weight `w`, stored as `order` says.
+fn master(g: &Gpu, w: &[f32], k: usize, n: usize, order: Q8Order) -> UnifiedTensor {
+    match order {
+        Q8Order::InputsFirst => tensor(g, w, k, n),
+        Q8Order::OutputsFirst => tensor(g, &transpose(w, k, n), n, k),
+    }
+}
+
+fn read(g: &Gpu, t: &UnifiedTensor) -> Vec<f32> {
+    pollster::block_on(t.to_vec(&g.ctx)).unwrap()
+}
+
+fn read_words(g: &Gpu, t: &UnifiedTensor) -> Vec<u32> {
+    read(g, t).iter().map(|v| v.to_bits()).collect()
+}
+
+/// The GPU's copy of `w`.
+fn quantized(g: &Gpu, w: &[f32], k: usize, n: usize, noise: Q8Noise) -> UnifiedTensor {
+    let copy = Q8Train::empty_copy(&g.ctx, k, n).unwrap();
+    let m = master(g, w, k, n, Q8Order::InputsFirst);
+    g.q8.quantize(&g.ctx, &g.engine, &m, &copy, Q8Order::InputsFirst, noise)
+        .unwrap();
+    copy
+}
+
+/// `got[i]` is within `terms + 16` f32 rounding steps of `want[i]`, relative
+/// to the sum of the magnitudes of its terms. `terms` is the longest chain of
+/// additions of the kernel: the forward sums a block of at most 32 products
+/// and then one value per block, the input gradient one product per output
+/// column.
+fn assert_close(got: &[f32], want: &[(f64, f64)], terms: usize, what: &str) {
+    assert_eq!(got.len(), want.len(), "{what}");
+    let step = (terms + 16) as f64 * f64::from(f32::EPSILON);
+    for (i, (&got, &(want, magnitude))) in got.iter().zip(want).enumerate() {
+        let bound = step * magnitude + 1e-30;
+        assert!(
+            (f64::from(got) - want).abs() <= bound,
+            "{what}: element {i} is {got}, expected {want} within {bound}"
+        );
+    }
+}
+
+/// `alpha * a @ b + beta * old` in f64 for `a[m, k]`, `b[k, n]`, each element
+/// with the sum of the magnitudes of its terms.
+fn product(
+    a: &[f64],
+    b: &[f64],
+    [m, k, n]: [usize; 3],
+    ep: Epilogue,
+    old: &[f32],
+) -> Vec<(f64, f64)> {
+    let (alpha, beta) = (f64::from(ep.alpha), f64::from(ep.beta));
+    (0..m * n)
+        .map(|i| {
+            let (row, col) = (i / n, i % n);
+            let (mut sum, mut magnitude) = (0.0, 0.0);
+            for j in 0..k {
+                let term = alpha * a[row * k + j] * b[j * n + col];
+                sum += term;
+                magnitude += term.abs();
+            }
+            if beta != 0.0 {
+                sum += beta * f64::from(old[i]);
+                magnitude += (beta * f64::from(old[i])).abs();
+            }
+            (sum, magnitude)
+        })
+        .collect()
+}
+
+fn wide(v: &[f32]) -> Vec<f64> {
+    v.iter().map(|&x| f64::from(x)).collect()
+}
+
+fn transpose64(w: &[f64], rows: usize, cols: usize) -> Vec<f64> {
+    (0..cols)
+        .flat_map(|c| (0..rows).map(move |r| w[r * cols + c]))
+        .collect()
+}
+
+/// `[m, k, n]`: single elements, one block, a block plus one, sizes that are
+/// multiples of nothing, several tiles, and a few thousand columns each way.
+const SHAPES: [[usize; 3]; 8] = [
+    [1, 1, 1],
+    [1, 32, 1],
+    [3, 33, 2],
+    [4, 5, 7],
+    [65, 31, 66],
+    [67, 97, 129],
+    [5, 33, 4101],
+    [130, 2051, 3],
+];
+
+// -------------------------------------------------------------------- tests
+
+/// Random123's known answers for philox4x32 with 10 rounds: the reference
+/// used below is the published generator.
+#[test]
+fn the_reference_generator_gives_the_published_answers() {
+    assert_eq!(
+        philox([0; 4], [0; 2]),
+        [0x6627_e8d5, 0xe169_c58d, 0xbc57_ac4c, 0x9b00_dbd8]
+    );
+    assert_eq!(
+        philox([u32::MAX; 4], [u32::MAX; 2]),
+        [0x408f_276d, 0x41c8_3b0e, 0xa20b_c7c6, 0x6d54_51fd]
+    );
+    assert_eq!(
+        philox(
+            [0x243f_6a88, 0x85a3_08d3, 0x1319_8a2e, 0x0370_7344],
+            [0xa409_3822, 0x299f_31d0]
+        ),
+        [0xd16c_fe09, 0x94fd_cceb, 0x5001_e420, 0x2412_6ea1]
+    );
+}
+
+#[test]
+#[ignore = "needs a GPU; run with --include-ignored --test-threads=1"]
+fn quantize_equals_the_reference_word_for_word() {
+    let (_lock, g) = gpu();
+    let shapes = [
+        (1, 1),
+        (32, 1),
+        (33, 3),
+        (31, 65),
+        (64, 64),
+        (97, 129),
+        (5, 4101),
+        (2051, 11),
+    ];
+    for (k, n) in shapes {
+        let w = edge_weight(k, n);
+        let want = host_words(&w, k, n, NOISE);
+        for order in [Q8Order::InputsFirst, Q8Order::OutputsFirst] {
+            let copy = Q8Train::empty_copy(&g.ctx, k, n).unwrap();
+            let m = master(g, &w, k, n, order);
+            g.q8.quantize(&g.ctx, &g.engine, &m, &copy, order, NOISE)
+                .unwrap();
+            let got = read_words(g, &copy);
+            assert_eq!(got.len(), want.len(), "[{k}, {n}] {order:?}");
+            let first = got.iter().zip(&want).position(|(a, b)| a != b);
+            assert_eq!(
+                first.map(|i| (i, got[i], want[i])),
+                None,
+                "[{k}, {n}] {order:?}: first wrong word (index, got, want)"
+            );
+        }
+    }
+}
+
+/// A redraw overwrites every code and scale of the copy, and each part of the
+/// noise changes it.
+#[test]
+#[ignore = "needs a GPU; run with --include-ignored --test-threads=1"]
+fn a_redraw_overwrites_the_copy_and_follows_the_noise() {
+    let (_lock, g) = gpu();
+    let (k, n) = (97, 5);
+    let w = values(k * n, 3);
+    let copy = quantized(g, &values(k * n, 4), k, n, NOISE);
+    let m = master(g, &w, k, n, Q8Order::InputsFirst);
+    let mut seen = Vec::new();
+    for noise in [
+        NOISE,
+        Q8Noise { step: 42, ..NOISE },
+        Q8Noise { stream: 7, ..NOISE },
+        Q8Noise {
+            seed: NOISE.seed ^ 1,
+            ..NOISE
+        },
+        Q8Noise {
+            seed: NOISE.seed ^ (1 << 32),
+            ..NOISE
+        },
+    ] {
+        g.q8.quantize(&g.ctx, &g.engine, &m, &copy, Q8Order::InputsFirst, noise)
+            .unwrap();
+        let got = read_words(g, &copy);
+        assert_eq!(got, host_words(&w, k, n, noise), "{noise:?}");
+        assert!(!seen.contains(&got), "{noise:?} repeats an earlier draw");
+        seen.push(got);
+    }
+}
+
+#[test]
+#[ignore = "needs a GPU; run with --include-ignored --test-threads=1"]
+fn dequantize_is_exact() {
+    let (_lock, g) = gpu();
+    for (k, n) in [(1, 1), (32, 2), (33, 3), (97, 129), (5, 4101), (2051, 11)] {
+        let w = edge_weight(k, n);
+        let copy = quantized(g, &w, k, n, NOISE);
+        let want: Vec<f32> = host_decode(&host_words(&w, k, n, NOISE), k, n)
+            .iter()
+            .map(|&v| v as f32)
+            .collect();
+        for order in [Q8Order::InputsFirst, Q8Order::OutputsFirst] {
+            let (rows, cols) = match order {
+                Q8Order::InputsFirst => (k, n),
+                Q8Order::OutputsFirst => (n, k),
+            };
+            let out = tensor(g, &vec![f32::NAN; k * n], rows, cols);
+            g.q8.dequantize(&g.ctx, &g.engine, &copy, &out, order)
+                .unwrap();
+            let mut got = read(g, &out);
+            if order == Q8Order::OutputsFirst {
+                got = transpose(&got, n, k);
+            }
+            assert_eq!(got, want, "[{k}, {n}] {order:?}");
+        }
+        // The grid blocks of the edge weight come back unchanged.
+        for (i, (&v, &q)) in w.iter().zip(&want).enumerate() {
+            let (row, col) = (i / n, i % n);
+            if (col + 3 * (row / 32)) % 10 == 7 {
+                assert_eq!(v, q, "[{k}, {n}] element {i}");
+            }
+        }
+    }
+}
+
+#[test]
+#[ignore = "needs a GPU; run with --include-ignored --test-threads=1"]
+fn products_match_the_dequantized_weight() {
+    let (_lock, g) = gpu();
+    for [m, k, n] in SHAPES {
+        let w = values(k * n, 11);
+        let copy = quantized(g, &w, k, n, NOISE);
+        let wq = host_decode(&host_words(&w, k, n, NOISE), k, n);
+        let a = values(m * k, 12);
+        let grad = values(m * n, 13);
+        let a_gpu = tensor(g, &a, m, k);
+        let grad_gpu = tensor(g, &grad, m, n);
+        // Store over NaN (out must not be read), then accumulate.
+        for ep in [
+            Epilogue::STORE,
+            Epilogue {
+                alpha: -1.5,
+                beta: 0.25,
+            },
+        ] {
+            let what = format!("[{m}, {k}, {n}] {ep:?}");
+            let fill = |len| {
+                if ep.beta == 0.0 {
+                    vec![f32::NAN; len]
+                } else {
+                    values(len, 14)
+                }
+            };
+
+            let old = fill(m * n);
+            let out = tensor(g, &old, m, n);
+            g.q8.matmul(&g.ctx, &g.engine, &a_gpu, &copy, &out, ep)
+                .unwrap();
+            let want = product(&wide(&a), &wq, [m, k, n], ep, &old);
+            assert_close(
+                &read(g, &out),
+                &want,
+                k.min(32) + k.div_ceil(32),
+                &format!("forward {what}"),
+            );
+
+            let old = fill(m * k);
+            let out = tensor(g, &old, m, k);
+            g.q8.input_grad(&g.ctx, &g.engine, &grad_gpu, &copy, &out, ep)
+                .unwrap();
+            let wt = transpose64(&wq, k, n);
+            let want = product(&wide(&grad), &wt, [m, n, k], ep, &old);
+            assert_close(&read(g, &out), &want, n, &format!("input grad {what}"));
+        }
+    }
+}
+
+/// The copy is in the format of `q8`, so the kernels for frozen 8-bit weights
+/// read it too.
+#[test]
+#[ignore = "needs a GPU; run with --include-ignored --test-threads=1"]
+fn the_frozen_weight_kernels_read_the_copy() {
+    let (_lock, g) = gpu();
+    if !g.engine.q8_available(&g.ctx) {
+        eprintln!("skipped: the device does not run the frozen 8-bit kernels");
+        return;
+    }
+    let [m, k, n] = [65, 97, 66];
+    let w = values(k * n, 21);
+    let copy = quantized(g, &w, k, n, NOISE);
+    let wq = host_decode(&host_words(&w, k, n, NOISE), k, n);
+    let a = values(m * k, 22);
+    let grad = values(m * n, 23);
+
+    let out = UnifiedTensor::empty(&g.ctx, &[m, n]);
+    g.engine
+        .matmul_into(&g.ctx, &tensor(g, &a, m, k), &copy, &out, Epilogue::STORE);
+    let want = product(&wide(&a), &wq, [m, k, n], Epilogue::STORE, &[]);
+    assert_close(&read(g, &out), &want, k, "frozen forward");
+
+    let out = UnifiedTensor::empty(&g.ctx, &[m, k]);
+    g.engine
+        .matmul_bt_q8b(&g.ctx, &tensor(g, &grad, m, n), &copy, &out);
+    let wt = transpose64(&wq, k, n);
+    let want = product(&wide(&grad), &wt, [m, n, k], Epilogue::STORE, &[]);
+    assert_close(&read(g, &out), &want, n, "frozen input grad");
+}
+
+/// Central differences of `L = sum(out * g)` through the forward that the copy
+/// computes (inputs) and through the f32 product with the dequantized weight
+/// (weights, which pass straight through to the master).
+#[test]
+#[ignore = "needs a GPU; run with --include-ignored --test-threads=1"]
+fn gradients_match_finite_differences() {
+    let (_lock, g) = gpu();
+    let [m, k, n] = [3, 33, 5];
+    let h = 0.5f32;
+    let copy = quantized(g, &values(k * n, 31), k, n, NOISE);
+    let a = values(m * k, 32);
+    let grad = values(m * n, 33);
+    let a_gpu = tensor(g, &a, m, k);
+    let grad_gpu = tensor(g, &grad, m, n);
+    let close = |analytic: f32, difference: f64, what: String| {
+        assert!(
+            (f64::from(analytic) - difference).abs() <= 1e-4 * (1.0 + difference.abs()),
+            "{what}: {analytic}, finite difference {difference}"
+        );
+    };
+
+    // Inputs: row 2 * e + s of `moved` is row e / k of a with element e % k
+    // moved by +h (s = 0) or -h (s = 1).
+    let rows = 2 * m * k;
+    let mut moved = vec![0.0; rows * k];
+    for (r, row) in moved.chunks_mut(k).enumerate() {
+        let e = r / 2;
+        row.copy_from_slice(&a[(e / k) * k..(e / k + 1) * k]);
+        row[e % k] += if r % 2 == 0 { h } else { -h };
+    }
+    let out = UnifiedTensor::empty(&g.ctx, &[rows, n]);
+    let moved = tensor(g, &moved, rows, k);
+    g.q8.matmul(&g.ctx, &g.engine, &moved, &copy, &out, Epilogue::STORE)
+        .unwrap();
+    let out = read(g, &out);
+    let da = UnifiedTensor::empty(&g.ctx, &[m, k]);
+    g.q8.input_grad(&g.ctx, &g.engine, &grad_gpu, &copy, &da, Epilogue::STORE)
+        .unwrap();
+    for (e, &analytic) in read(g, &da).iter().enumerate() {
+        let loss = |r: usize| -> f64 {
+            (0..n)
+                .map(|j| f64::from(out[r * n + j]) * f64::from(grad[(e / k) * n + j]))
+                .sum()
+        };
+        let difference = (loss(2 * e) - loss(2 * e + 1)) / f64::from(2.0 * h);
+        close(analytic, difference, format!("input grad {e}"));
+    }
+
+    // Weights: column 2 * e + s of `moved` is column e % n of the dequantized
+    // weight with input e / n moved by +h or -h.
+    let dequantized = UnifiedTensor::empty(&g.ctx, &[k, n]);
+    g.q8.dequantize(&g.ctx, &g.engine, &copy, &dequantized, Q8Order::InputsFirst)
+        .unwrap();
+    let wq = read(g, &dequantized);
+    let cols = 2 * k * n;
+    let mut moved = vec![0.0; k * cols];
+    for c in 0..cols {
+        let e = c / 2;
+        for row in 0..k {
+            moved[row * cols + c] = wq[row * n + e % n];
+        }
+        moved[(e / n) * cols + c] += if c % 2 == 0 { h } else { -h };
+    }
+    let out = UnifiedTensor::empty(&g.ctx, &[m, cols]);
+    g.engine.matmul_into(
+        &g.ctx,
+        &a_gpu,
+        &tensor(g, &moved, k, cols),
+        &out,
+        Epilogue::STORE,
+    );
+    let out = read(g, &out);
+    for order in [Q8Order::InputsFirst, Q8Order::OutputsFirst] {
+        let shape = match order {
+            Q8Order::InputsFirst => [k, n],
+            Q8Order::OutputsFirst => [n, k],
+        };
+        let dw = UnifiedTensor::empty(&g.ctx, &shape);
+        g.q8.weight_grad(
+            &g.ctx,
+            &g.engine,
+            &a_gpu,
+            &grad_gpu,
+            &dw,
+            order,
+            Epilogue::STORE,
+        )
+        .unwrap();
+        let mut dw = read(g, &dw);
+        if order == Q8Order::OutputsFirst {
+            dw = transpose(&dw, n, k);
+        }
+        for (e, &analytic) in dw.iter().enumerate() {
+            let loss = |c: usize| -> f64 {
+                (0..m)
+                    .map(|i| f64::from(out[i * cols + c]) * f64::from(grad[i * n + e % n]))
+                    .sum()
+            };
+            let difference = (loss(2 * e) - loss(2 * e + 1)) / f64::from(2.0 * h);
+            close(analytic, difference, format!("weight grad {order:?} {e}"));
+        }
+    }
+}
+
+/// Each weight is drawn 65536 times (4096 equal columns, 16 steps). One draw
+/// has a standard deviation of at most half a scale, so the mean has at most
+/// scale / 512, and the rounding's own bias is below scale * 2^-16. The bound
+/// is six deviations plus that bias; rounding to nearest misses by up to half
+/// a scale.
+#[test]
+#[ignore = "needs a GPU; run with --include-ignored --test-threads=1"]
+fn the_mean_of_many_draws_is_the_value() {
+    let (_lock, g) = gpu();
+    let (k, n, steps) = (32, 4096, 16);
+    let mut column = values(k, 41);
+    column[0] = 1.0; // fixes the block's scale
+    let w: Vec<f32> = column.iter().flat_map(|&v| vec![v; n]).collect();
+    let copy = Q8Train::empty_copy(&g.ctx, k, n).unwrap();
+    let m = master(g, &w, k, n, Q8Order::InputsFirst);
+    let mut sums = vec![0.0f64; k];
+    for step in 0..steps {
+        let noise = Q8Noise { step, ..NOISE };
+        g.q8.quantize(&g.ctx, &g.engine, &m, &copy, Q8Order::InputsFirst, noise)
+            .unwrap();
+        let drawn = host_decode(&read_words(g, &copy), k, n);
+        for (sum, row) in sums.iter_mut().zip(drawn.chunks(n)) {
+            *sum += row.iter().sum::<f64>();
+        }
+    }
+    let scale = f16_value(scale_bits(1.0));
+    let bound = scale * (6.0 / 512.0 + 2f64.powi(-16));
+    for (i, (sum, &v)) in sums.iter().zip(&column).enumerate() {
+        let mean = sum / (n * steps as usize) as f64;
+        assert!(
+            (mean - f64::from(v)).abs() <= bound,
+            "weight {i}: mean {mean}, value {v}, bound {bound}"
+        );
+    }
+}
+
+/// All-zero, tiny and huge weights give finite copies and products; a
+/// non-finite weight marks its own block with a NaN scale and no other.
+#[test]
+#[ignore = "needs a GPU; run with --include-ignored --test-threads=1"]
+fn zero_tiny_huge_and_non_finite_weights() {
+    let (_lock, g) = gpu();
+    let (m, k, n) = (3, 40, 5);
+    let columns = [0.0, f32::from_bits(1), 1e-30, f32::MAX, 0.5];
+    let w: Vec<f32> = (0..k * n)
+        .map(|i| columns[i % n] * if (i / n) % 2 == 0 { 1.0 } else { -1.0 })
+        .collect();
+    let copy = quantized(g, &w, k, n, NOISE);
+    assert_eq!(read_words(g, &copy), host_words(&w, k, n, NOISE));
+    let a: Vec<f32> = values(m * k, 51).iter().map(|v| v * 1e20).collect();
+    let out = UnifiedTensor::empty(&g.ctx, &[m, n]);
+    g.q8.matmul(
+        &g.ctx,
+        &g.engine,
+        &tensor(g, &a, m, k),
+        &copy,
+        &out,
+        Epilogue::STORE,
+    )
+    .unwrap();
+    let out = read(g, &out);
+    assert!(out.iter().all(|v| v.is_finite()), "{out:?}");
+    assert!(out.iter().step_by(n).all(|&v| v == 0.0), "{out:?}");
+    let grad = values(m * n, 52);
+    let da = UnifiedTensor::empty(&g.ctx, &[m, k]);
+    g.q8.input_grad(
+        &g.ctx,
+        &g.engine,
+        &tensor(g, &grad, m, n),
+        &copy,
+        &da,
+        Epilogue::STORE,
+    )
+    .unwrap();
+    assert!(read(g, &da).iter().all(|v| v.is_finite()));
+
+    let mut w = values(k * n, 53);
+    w[n + 1] = f32::NAN;
+    w[35 * n + 2] = f32::NEG_INFINITY;
+    let copy = quantized(g, &w, k, n, NOISE);
+    let words = read_words(g, &copy);
+    assert_eq!(words, host_words(&w, k, n, NOISE));
+    // Two blocks per column; column 1 block 0 and column 2 block 1 are marked.
+    let scales: Vec<u32> = (0..2 * n)
+        .map(|b| (words[n * 16 + b / 2] >> (16 * (b % 2))) & 0xffff)
+        .collect();
+    let marked: Vec<usize> = (0..2 * n).filter(|&b| scales[b] == 0x7e00).collect();
+    assert_eq!(marked, [2, 5], "{scales:?}");
+}
+
+#[test]
+#[ignore = "needs a GPU; run with --include-ignored --test-threads=1"]
+fn wrong_shapes_are_errors() {
+    let (_lock, g) = gpu();
+    let (k, n) = (3, 5);
+    let copy = Q8Train::empty_copy(&g.ctx, k, n).unwrap();
+    let w = tensor(g, &vec![0.0; k * n], k, n);
+    let flipped = tensor(g, &vec![0.0; k * n], n, k);
+    let quantize =
+        |master, copy, order| g.q8.quantize(&g.ctx, &g.engine, master, copy, order, NOISE);
+    assert!(quantize(&flipped, &copy, Q8Order::InputsFirst).is_err());
+    assert!(quantize(&w, &copy, Q8Order::OutputsFirst).is_err());
+    assert!(quantize(&w, &w, Q8Order::InputsFirst).is_err());
+    let a = tensor(g, &vec![0.0; 2 * n], 2, n);
+    let out = tensor(g, &vec![0.0; 2 * n], 2, n);
+    assert!(g
+        .q8
+        .matmul(&g.ctx, &g.engine, &a, &copy, &out, Epilogue::STORE)
+        .is_err());
+    assert!(g
+        .q8
+        .input_grad(&g.ctx, &g.engine, &out, &copy, &a, Epilogue::STORE)
+        .is_err());
+}
