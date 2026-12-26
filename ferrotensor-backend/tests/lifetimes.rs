@@ -21,6 +21,10 @@ fn the_log_of_pool_buffers_matches_hand_computed_sizes() {
     let unpooled = mem.live_bytes();
     let src = UnifiedTensor::new(&ctx, &[1.0; 1024], &[1024]);
     let unpooled = unpooled + src.size_in_bytes();
+    // The pool let these 20,000 bytes go before the recording, so they are in
+    // no number below.
+    drop(UnifiedTensor::empty(&ctx, &[5000]));
+    ctx.pool.clear();
     // 1,200 bytes in a 1,280-byte buffer, alive throughout.
     let outlives = UnifiedTensor::empty(&ctx, &[300]);
     let earlier = UnifiedTensor::empty(&ctx, &[1024]);

@@ -214,9 +214,15 @@ pub struct Position {
 /// One tensor buffer in a [`LifetimeLog`].
 ///
 /// Only the ops from `birth.op` up to but not including `death.op` can touch
-/// the buffer. So for the GPU two buffers can share memory exactly when the
-/// `death.op` of one is at most the `birth.op` of the other. A buffer whose
-/// two ops are equal was in no op.
+/// the buffer. So for the GPU two `pooled` buffers can share memory exactly
+/// when the `death.op` of one is at most the `birth.op` of the other. A buffer
+/// whose two ops are equal was in no op.
+///
+/// A buffer that is not `pooled` can share memory with no other: the host may
+/// fill it as soon as it is made, and the GPU may not have run the ops before
+/// `birth.op` by then. Nor can one that is written in front of work held back
+/// by [`WgpuContext::hold`](crate::WgpuContext::hold): such a write is not
+/// counted as an op.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BufferLife {
     /// When a tensor got the buffer; `None` when that was before the
@@ -545,6 +551,10 @@ impl MemoryTracker {
     /// (costs a lock per buffer until
     /// [`take_lifetimes`](Self::take_lifetimes)). A recording already running
     /// is discarded.
+    ///
+    /// While none runs, this costs a relaxed load per buffer made or dropped
+    /// and per op, and a relaxed addition per buffer the pool makes or lets
+    /// go, since a recording starts from the bytes the pool holds.
     ///
     /// Record one training step, from before its forward pass to after the
     /// optimizer, to see what a fixed memory plan for that step must hold.
