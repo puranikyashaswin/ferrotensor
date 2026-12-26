@@ -7,7 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- `ferrotensor pretrain --no-tie-embeddings` gives the output head weights of its own, and `plan --task pretrain --no-tie-embeddings` plans that model.
+- `ferrotensor-graph`: `Linear::shared` makes a head that reads a trainable embedding table as its transpose, and `Lfm2ModelBuilder::with_shared_head` builds a model without `lm_head.weight` that way.
+- `ferrotensor-trainer` (`pretrain`): `write_random_tied_llama` and `LlamaSize::tied_parameters`.
+
 ### Changed
+- `ferrotensor pretrain` ties the embedding table and the output head by default: one tensor, trained on the sum of both gradients, saved once, with `tie_word_embeddings` true in `config.json`. A model has vocabulary x width fewer parameters, and `--params` picks other shapes: at vocabulary 8192, `--params 100m` builds 11 layers where it built 10. `--resume` of an earlier run keeps its head.
+- The memory check and `plan --task pretrain` count a tied table once. At vocabulary 8192 `--params 1b --precision f16-mixed` is now estimated to need 23,375 MiB, so on a 23,028 MiB budget it is refused; with `--no-tie-embeddings` it needs 22,868 MiB as before. The refusal of a new tied `--params` run that fits with `--no-tie-embeddings` says so.
+- A checkpoint of a tied full training run holds no `lm_head.weight`. `train --resume`, `--lora` and the other commands that read it apply the table to the head.
 - `ferrotensor-backend`: less GPU memory is held beside the tensors. The buffer pool keeps at most 128 MiB of idle buffers once the GPU has finished with them, where it kept 512 MiB, and a context asks the GPU allocator for small blocks (wgpu's `MemoryUsage` hint). Measured with the two together on one NVIDIA L4, Vulkan, in LoRA training: the `nvidia-smi` peak went from 5,966 MiB to 5,446 MiB for SmolLM2-1.7B and from 2,843 MiB to 2,229 MiB for Qwen2.5-0.5B, and the step time did not go up. On its own, the hint also made a run reach its first step up to 0.3 s later there. Training that updates every weight, DX12 and Metal (which takes no hint) have not been measured. `BufferPool::set_max_pooled_bytes` sets another cap, and `FERROTENSOR_MEMORY_HINT=performance` asks for wgpu's large blocks.
 
 ## [0.7.6] - 2026-12-26

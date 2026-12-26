@@ -676,9 +676,9 @@ impl Lfm2Model {
         mut self,
         trains: impl Fn(&str) -> bool,
     ) -> Result<Self, String> {
-        // A tied head shares the embedding table's buffer, which would make
-        // the two train together: the head gets a copy of its own first,
-        // when either of them is selected.
+        // A frozen tied head shares the embedding table's buffer, which would
+        // make the two train together: the head gets a copy of its own first,
+        // when either of them is selected. A head built shared stays.
         if trains("lm_head.weight") || trains("model.embed_tokens.weight") {
             self.untie_head()?;
         }
@@ -764,12 +764,17 @@ impl Lfm2Model {
     /// built with a trainable or quantized head has one. The head of a frozen
     /// f16 tied model reads the embedding table instead, and the steps that
     /// train or replace the head's weight need it as its own tensor. A head
-    /// that is not tied is left as it is.
+    /// that is not tied is left as it is, and so is a head that shares the
+    /// table's gradient ([`Linear::shared`]): it is meant to train as one
+    /// tensor with the table.
     ///
     /// # Errors
     /// When the head's table cannot be read back from the GPU.
     pub fn untie_head(&mut self) -> Result<(), String> {
-        if !self.lm_head.transposed {
+        // A frozen tied head has a gradient slot of its own, so only a
+        // shared head matches the table's.
+        let shared = Arc::ptr_eq(&self.lm_head.weight.grad, &self.embed_tokens.grad);
+        if !self.lm_head.transposed || shared {
             return Ok(());
         }
         let ctx = self.embed_tokens.ctx.clone();
