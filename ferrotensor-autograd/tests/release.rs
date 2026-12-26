@@ -839,6 +839,32 @@ fn a_replay_reaches_the_ops_of_a_tensor_it_captured() {
     assert_eq!(run(Mode::Keep), run(Mode::Release));
 }
 
+/// `d * w * h` replayed, where `d` is an input, `h` is captured, and `d` is a
+/// detached copy of `h`. The replay sends a gradient to `h` alone.
+#[test]
+#[ignore = "needs a GPU"]
+fn a_replay_reaches_the_ops_of_a_tensor_whose_detached_copy_is_an_input() {
+    let Gpu(_, engine) = gpu();
+    let run = |mode| {
+        let leaves = [leaf(&[N], 0.1), leaf(&[N], 0.9)];
+        let [x, w] = &leaves;
+        let h = Tensor::silu(&Tensor::silu(x, engine), engine);
+        let square = Tensor::mul(&h, &h, engine);
+        let y = checkpoint(
+            vec![detached(&h), w.clone()],
+            move |i, e| vec![Tensor::mul(&Tensor::mul(&i[0], &i[1], e), &h, e)],
+            engine,
+        )
+        .pop()
+        .expect("one output");
+        backward(&y, mode);
+        let grads = grad_bits(&leaves);
+        assert_eq!(grads[1], bits(&square.data), "{mode:?}");
+        grads
+    };
+    assert_eq!(run(Mode::Keep), run(Mode::Release));
+}
+
 /// Two tensors with one creator and a gradient slot each: the op runs
 /// backward once per slot.
 #[test]

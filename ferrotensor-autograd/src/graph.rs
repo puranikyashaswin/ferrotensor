@@ -416,7 +416,9 @@ pub(crate) fn backward(
 /// released one already, no replay can run, and nothing is kept. Ops behind a
 /// tensor that requires no gradient get none from a replay either.
 pub(crate) fn keep_captured(output: &Tensor, inputs: &[Tensor], first: u64) -> bool {
-    let inputs: HashSet<Id> = inputs.iter().map(|t| Edge::of(t).slot_id()).collect();
+    // One that requires no gradient can be a detached copy of a captured tensor.
+    let trained = inputs.iter().filter(|t| t.requires_grad);
+    let inputs: HashSet<Id> = trained.map(|t| Edge::of(t).slot_id()).collect();
     let mut captured = Vec::new();
     let mut visited = HashSet::new();
     // Each tensor, and whether the computation itself reads it.
