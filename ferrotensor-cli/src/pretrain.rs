@@ -977,7 +977,10 @@ fn plan_settings(
         budget,
         margin: margin_for(adapter),
         tied: !args.no_tie_embeddings,
-        head_bytes: crate::head_memory_bytes(args.head_memory_mib),
+        head_bytes: crate::plan::head_bytes_on(
+            adapter,
+            crate::head_memory_bytes(args.head_memory_mib),
+        ),
         // A resume keeps the saved run's embeddings, so it is offered no switch.
         params: args.params.filter(|_| !args.resume),
     };
@@ -2326,6 +2329,42 @@ mod tests {
         let args = parse(flags);
         let size = model_size(&args, DataMode::Text).expect("shape");
         plan_settings(&args, &size, 512, None, budget)
+    }
+
+    /// The trainer lowers `--head-memory-mib` to two of the largest buffers
+    /// the device binds, and the planner counts the lowered bound.
+    #[test]
+    fn the_planner_counts_the_head_bound_the_device_binds() {
+        let adapter = AdapterReport {
+            name: "test".into(),
+            vendor: "0x10de".into(),
+            device_type: "DiscreteGpu".into(),
+            backend: "Vulkan".into(),
+            driver: String::new(),
+            max_buffer_size: 1 << 30,
+            max_storage_buffer_binding_size: 1 << 27,
+            max_compute_invocations_per_workgroup: 256,
+            max_compute_workgroup_storage_size: 16384,
+            shader_f16: false,
+            kernel_timing: None,
+            cooperative_matrix: Vec::new(),
+            selected: true,
+        };
+        let peak = |head_memory_mib: &str| {
+            let mut flags = params_flags("350m", &["--head-memory-mib", head_memory_mib]);
+            // At 32,768 classes two bindings, 256 MiB, hold 1,024 of the
+            // 4,096 rows of a micro-batch.
+            let vocab = flags.iter().position(|&f| f == "8192").expect("vocab");
+            flags[vocab] = "32768";
+            let args = parse(&flags);
+            let size = model_size(&args, DataMode::Text).expect("shape");
+            let budget = user_budget(24_000);
+            let settings =
+                plan_settings(&args, &size, 512, Some(&adapter), &budget).expect("it fits");
+            settings.summary.expect("a plan").estimated_peak_mib
+        };
+        assert!(peak("128") < peak("256"), "the estimate counts the bound");
+        assert_eq!(peak("4096"), peak("256"));
     }
 
     /// Tied, the default, `--params` picks one block more at 1b and at 2b than

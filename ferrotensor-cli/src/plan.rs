@@ -975,10 +975,17 @@ pub fn plan_training(
     dir: &Path,
     precision: Precision,
     lora_rank: usize,
-    pinned: Pinned,
+    mut pinned: Pinned,
     lengths: Option<&LengthProfile>,
 ) -> Result<TrainingPlan, Box<dyn std::error::Error>> {
     let (adapter, budget) = machine_budget(flags)?;
+    // The run trains on this GPU, where the trainer caps the head bound.
+    pinned.head_bytes = Some(head_bytes_on(
+        adapter.as_ref(),
+        pinned
+            .head_bytes
+            .unwrap_or(ferrotensor_trainer::HEAD_CHUNK_MIN_BYTES),
+    ));
     let (plan, mut report) = plan_model(dir, budget.mib, precision, lora_rank, pinned, lengths)?;
     push_common_notes(&mut report.notes, &budget);
     Ok(TrainingPlan {
@@ -987,6 +994,13 @@ pub fn plan_training(
         needed_budget_mib: ((plan.estimate.peak_mib as f64 / (1.0 - SAFETY_MARGIN)).ceil() as u64)
             .max(plan.longest_peak_mib),
         lines: human_lines(adapter.as_ref(), &budget, &report),
+    })
+}
+
+/// The head memory bound `limit` as the trainer applies it on `adapter`.
+pub(crate) fn head_bytes_on(adapter: Option<&AdapterReport>, limit: u64) -> u64 {
+    adapter.map_or(limit, |a| {
+        ferrotensor_trainer::head_bytes_within_binding(limit, a.max_storage_buffer_binding_size)
     })
 }
 
@@ -2005,6 +2019,46 @@ mod tests {
             memory_mib,
             vram_mib,
         }
+    }
+
+    /// `finetune` runs on this machine, so its plan counts the head bound as
+    /// the trainer applies it here: at most two of the largest buffers the
+    /// device binds.
+    #[test]
+    #[ignore = "needs a GPU"]
+    fn plan_training_counts_the_head_bound_the_device_binds() {
+        let bindable = adapters::list_adapters()
+            .into_iter()
+            .find(|a| a.selected)
+            .expect("an adapter")
+            .max_storage_buffer_binding_size;
+        let dir =
+            std::env::temp_dir().join(format!("ferrotensor-plan-head-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("create dir");
+        std::fs::write(
+            dir.join("config.json"),
+            r#"{"architectures":["LlamaForCausalLM"],"model_type":"llama","hidden_size":576,"intermediate_size":1536,"num_hidden_layers":30,"num_attention_heads":9,"num_key_value_heads":3,"vocab_size":151936,"max_position_embeddings":8192,"tie_word_embeddings":true}"#,
+        )
+        .expect("write config");
+        // 8 x 2,048 rows of 151,936 classes need 18.5 GiB whole, more than
+        // two bindings of any device.
+        let peak = |head_bytes: u64| {
+            let pinned = Pinned {
+                seq_len: NonZeroUsize::new(2048),
+                batch_size: NonZeroUsize::new(8),
+                head_bytes: Some(head_bytes),
+                ..Pinned::default()
+            };
+            let budget = args(Some(24_000), None);
+            plan_training(&budget, &dir, Precision::F16, 8, pinned, None)
+                .expect("a plan")
+                .plan
+                .estimate
+                .peak_mib
+        };
+        let two_bindings = bindable.saturating_mul(2);
+        assert_eq!(peak(u64::MAX), peak(two_bindings));
+        std::fs::remove_dir_all(&dir).expect("clean up");
     }
 
     fn adapter(vendor: &str, device_type: &str) -> AdapterReport {

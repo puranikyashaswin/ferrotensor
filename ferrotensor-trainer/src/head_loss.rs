@@ -89,9 +89,14 @@ pub fn max_whole_head_rows_within(vocab: usize, limit: u64) -> usize {
 
 /// `limit`, lowered when the device cannot bind a logits buffer that large.
 pub(crate) fn head_bytes_bound(ctx: &WgpuContext, limit: u64) -> u64 {
-    // The logits and their gradient are a buffer each.
-    let bindable = ctx.device.limits().max_storage_buffer_binding_size;
-    limit.min(bindable.saturating_mul(2))
+    head_bytes_within_binding(limit, ctx.device.limits().max_storage_buffer_binding_size)
+}
+
+/// The head memory bound `limit` as the trainer applies it on a device that
+/// binds at most `max_binding` bytes of one storage buffer. The logits and
+/// their gradient are a buffer each, so no more than twice that is used.
+pub fn head_bytes_within_binding(limit: u64, max_binding: u64) -> u64 {
+    limit.min(max_binding.saturating_mul(2))
 }
 
 /// The error for a model that cannot give the hidden states `lm_head` takes.
