@@ -1464,16 +1464,11 @@ fn odd_counts_go_through_add_copy_and_readback() {
     }
 }
 
-/// `to_vec` copies `size_in_bytes`, which for a tensor sized to an odd number
-/// of halves is no whole number of words, and wgpu refuses the copy. The
-/// rounding belongs in `tensor.rs`. Until then this fails.
+/// A tensor sized to an odd number of halves has no whole number of words,
+/// which a readback copies.
 #[test]
-#[ignore = "needs a GPU; fails until to_vec copies whole words (tensor.rs), so skipped without FERROTENSOR_ODD_F16_READBACK"]
+#[ignore = "needs a GPU; run with --ignored --test-threads=1"]
 fn a_bare_f16_tensor_of_an_odd_count_reads_back() {
-    if std::env::var_os("FERROTENSOR_ODD_F16_READBACK").is_none() {
-        eprintln!("skipped: set FERROTENSOR_ODD_F16_READBACK to run this known failure");
-        return;
-    }
     let _lock = gpu_lock::lock();
     for (ctx, engine) in engines() {
         if !has_f16(&ctx) {
@@ -1510,13 +1505,94 @@ fn fill_with_poison(ctx: &WgpuContext, tensor: &UnifiedTensor, data: &[u8], pois
     ctx.queue.write_buffer(tensor.buffer(), 0, &bytes);
 }
 
-/// The last word of the buffer of `tensor`.
-fn last_word(ctx: &WgpuContext, engine: &ComputeEngine, tensor: &UnifiedTensor) -> u32 {
+/// The words of the whole buffer of `tensor`.
+fn buffer_words(ctx: &WgpuContext, engine: &ComputeEngine, tensor: &UnifiedTensor) -> Vec<u32> {
     let size = tensor.buffer().size() as usize;
     let all = UnifiedTensor::empty(ctx, &[size / 4]);
     engine.copy_tensor_slice(ctx, tensor, 0, &all, 0, size);
     let words = pollster::block_on(all.to_vec(ctx)).unwrap();
-    words.last().unwrap().to_bits()
+    words.iter().map(|word| word.to_bits()).collect()
+}
+
+/// The last word of the buffer of `tensor`.
+fn last_word(ctx: &WgpuContext, engine: &ComputeEngine, tensor: &UnifiedTensor) -> u32 {
+    *buffer_words(ctx, engine, tensor).last().unwrap()
+}
+
+/// Every readback of a tensor that ends half way through a word returns its
+/// values and a zero in the unused half, where a reused buffer holds old
+/// bytes, and a tensor of no values reads back as nothing. No kernel but a copy
+/// runs, so this needs no 16-bit shader floats.
+#[test]
+#[ignore = "needs a GPU; run with --ignored --test-threads=1"]
+fn readbacks_never_return_padding() {
+    let _lock = gpu_lock::lock();
+    let bits = |words: &[f32]| -> Vec<u32> { words.iter().map(|w| w.to_bits()).collect() };
+    let packed = |halves: &[u16]| -> Vec<u32> {
+        halves
+            .chunks(2)
+            .map(|pair| u32::from(pair[0]) | u32::from(pair.get(1).copied().unwrap_or(0)) << 16)
+            .collect()
+    };
+    for (ctx, engine) in engines() {
+        // Odd counts in pooled buffers, with infinity from their end on.
+        let tensors: Vec<(UnifiedTensor, Vec<u16>)> = [1, 3, 5, 257]
+            .iter()
+            .map(|&n| {
+                let halves: Vec<u16> = (0..n)
+                    .map(|i| f16::from_f32(i as f32 + 0.5).to_bits())
+                    .collect();
+                let tensor = UnifiedTensor::empty_with_dtype(&ctx, &[n], DType::FP16);
+                let data = bytemuck::cast_slice(&halves);
+                fill_with_poison(&ctx, &tensor, data, &0x7c00u16.to_le_bytes());
+                // The poison shares the word of the last value.
+                assert_eq!(buffer_words(&ctx, &engine, &tensor)[n / 2] >> 16, 0x7c00);
+                (tensor, halves)
+            })
+            .collect();
+        for (tensor, halves) in &tensors {
+            let (n, want) = (halves.len(), packed(halves));
+            let back = pollster::block_on(tensor.to_vec(&ctx)).unwrap();
+            assert_eq!(bits(&back), want, "to_vec of {n}");
+            let started = tensor.start_readback(&ctx).finish(&ctx).unwrap();
+            assert_eq!(bits(&started), want, "start_readback of {n}");
+            let widened = pollster::block_on(tensor.to_vec_widened(&ctx)).unwrap();
+            let values: Vec<f32> = halves.iter().map(|&h| f16::from_bits(h).to_f32()).collect();
+            assert_eq!(widened, values, "to_vec_widened of {n}");
+            let parts = [(tensor, usize::MAX)];
+            let raw = UnifiedTensor::read_many_prefixes(&ctx, &parts);
+            let raw = pollster::block_on(raw).unwrap();
+            assert_eq!(raw, [bytemuck::cast_slice::<u16, u8>(halves)], "{n} raw");
+        }
+
+        let empties = [
+            UnifiedTensor::new(&ctx, &[], &[0]),
+            UnifiedTensor::empty(&ctx, &[0]),
+            UnifiedTensor::empty_with_dtype(&ctx, &[0], DType::FP16),
+            UnifiedTensor::zeros_f16(&ctx, &[0]),
+        ];
+        for (i, empty) in empties.iter().enumerate() {
+            let back = pollster::block_on(empty.to_vec(&ctx)).unwrap();
+            assert_eq!(back, [0.0; 0], "to_vec of empty tensor {i}");
+            let started = empty.start_readback(&ctx).finish(&ctx).unwrap();
+            assert_eq!(started, [0.0; 0], "start_readback of empty tensor {i}");
+            let widened = pollster::block_on(empty.to_vec_widened(&ctx)).unwrap();
+            assert_eq!(widened, [0.0; 0], "to_vec_widened of empty tensor {i}");
+        }
+
+        // Together in one readback, with tensors of no values in between.
+        let parts: Vec<&UnifiedTensor> = tensors
+            .iter()
+            .flat_map(|(tensor, _)| [tensor, &empties[3]])
+            .collect();
+        let got = pollster::block_on(UnifiedTensor::read_many(&ctx, &parts)).unwrap();
+        let want: Vec<Vec<u32>> = tensors
+            .iter()
+            .flat_map(|(_, halves)| [packed(halves), Vec::new()])
+            .collect();
+        let got: Vec<Vec<u32>> = got.iter().map(|words| bits(words)).collect();
+        assert_eq!(got, want, "read_many");
+    }
 }
 
 /// Rows of negative logits, with the padding after them poisoned with values

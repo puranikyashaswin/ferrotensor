@@ -66,16 +66,16 @@ impl std::error::Error for ReadbackError {
 
 /// Element type of a tensor buffer.
 ///
-/// Arithmetic is f32. [`DType::FP16`] is only a storage format for frozen
-/// weights (see [`UnifiedTensor::from_f32_as_f16`]); there is no f16
-/// activation, gradient or mixed-precision training path.
+/// Arithmetic is f32. [`DType::FP16`] is a storage format, for frozen weights
+/// (see [`UnifiedTensor::from_f32_as_f16`]) and for the activations and
+/// activation gradients of the kernels that take them.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum DType {
     /// 32-bit float (the default).
     #[default]
     FP32,
-    /// 16-bit float storage, two values per 32-bit word. Only the `*_f16b`
-    /// matmuls read it, and they accumulate in f32.
+    /// 16-bit float storage, two values per 32-bit word. Kernels that take it
+    /// add in f32.
     FP16,
     /// 4-bit affine codes with per-group f16 scale and minimum (see
     /// [`crate::q4`]); built only with [`UnifiedTensor::from_f32_as_q4`].
@@ -717,14 +717,26 @@ impl UnifiedTensor {
         Arc::strong_count(&self.data) == 1
     }
 
-    /// Copies the tensor back to the CPU, waiting for queued GPU work.
+    /// The bytes a readback copies: whole 32-bit words, which the buffer of a
+    /// tensor always holds. A tensor of an odd number of f16 values ends half
+    /// way through one.
+    fn readback_size(&self) -> u64 {
+        self.size_in_bytes().next_multiple_of(4)
+    }
+
+    /// Copies the tensor back to the CPU, waiting for queued GPU work. A
+    /// [`DType::FP16`] tensor comes back as its words, two values each, with
+    /// zero in the half that an odd count leaves unused.
     ///
     /// # Errors
     /// [`ReadbackError`] when wgpu cannot map the staging buffer, which
     /// happens when the GPU device was lost.
     pub async fn to_vec(&self, context: &WgpuContext) -> Result<Vec<f32>, ReadbackError> {
         let start = Instant::now();
-        let size = self.size_in_bytes();
+        let size = self.readback_size();
+        if size == 0 {
+            return Ok(Vec::new());
+        }
         context.counters.readbacks.fetch_add(1, Ordering::Relaxed);
         context
             .counters
@@ -746,7 +758,7 @@ impl UnifiedTensor {
 
         let slice = staging.slice(..);
         let data = map_for_read(context, &slice)?;
-        let res = bytemuck::cast_slice(&data).to_vec();
+        let res = readback_words(&data, self.dtype, self.shape.iter().product());
         drop(data);
         staging.unmap();
         GpuCounters::add_elapsed(&context.counters.readback_nanos, start);
@@ -794,19 +806,21 @@ impl UnifiedTensor {
     /// before this call and not for any recorded after it. Counts as one
     /// readback, like [`to_vec`](Self::to_vec).
     pub fn start_readback(&self, context: &WgpuContext) -> PendingReadback {
-        let size = self.size_in_bytes();
+        let size = self.readback_size();
         context.counters.readbacks.fetch_add(1, Ordering::Relaxed);
         context
             .counters
             .readback_bytes
             .fetch_add(size, Ordering::Relaxed);
+        // A buffer of no bytes cannot be mapped.
+        let room = size.max(4);
         let staging = context.device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("Staging"),
-            size,
+            size: room,
             usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
-        let counted = context.memory().allocate_raw(MemoryCategory::Staging, size);
+        let counted = context.memory().allocate_raw(MemoryCategory::Staging, room);
         context.record(|encoder| {
             encoder.copy_buffer_to_buffer(&self.data.buffer, 0, &staging, 0, size);
         });
@@ -815,6 +829,9 @@ impl UnifiedTensor {
         PendingReadback {
             staging,
             state,
+            bytes: size as usize,
+            dtype: self.dtype,
+            values: self.shape.iter().product(),
             _counted: counted,
         }
     }
@@ -845,7 +862,7 @@ impl UnifiedTensor {
         tensors: &[&UnifiedTensor],
     ) -> Result<Vec<Vec<f32>>, ReadbackError> {
         let start = Instant::now();
-        let sizes: Vec<u64> = tensors.iter().map(|t| t.size_in_bytes()).collect();
+        let sizes: Vec<u64> = tensors.iter().map(|t| t.readback_size()).collect();
         let size: u64 = sizes.iter().sum();
         if size == 0 {
             return Ok(tensors.iter().map(|_| Vec::new()).collect());
@@ -875,13 +892,16 @@ impl UnifiedTensor {
 
         let slice = staging.slice(..);
         let data = map_for_read(context, &slice)?;
-        let all: &[f32] = bytemuck::cast_slice(&data);
         let mut res = Vec::with_capacity(tensors.len());
         let mut at = 0;
-        for &bytes in &sizes {
-            let len = (bytes / 4) as usize;
-            res.push(all[at..at + len].to_vec());
-            at += len;
+        for (t, &bytes) in tensors.iter().zip(&sizes) {
+            let end = at + bytes as usize;
+            res.push(readback_words(
+                &data[at..end],
+                t.dtype,
+                t.shape.iter().product(),
+            ));
+            at = end;
         }
         drop(data);
         staging.unmap();
@@ -903,14 +923,12 @@ impl UnifiedTensor {
     ) -> Result<Vec<Vec<u8>>, ReadbackError> {
         let start = Instant::now();
         // WebGPU requires 4-byte copy sizes and offsets; copy the rounded prefix
-        // (buffers are always at least 4-byte aligned) and return the exact slice.
+        // (buffers always hold whole words) and return the exact slice.
         let plan: Vec<(usize, u64)> = parts
             .iter()
             .map(|(t, want)| {
-                let buf_size = t.size_in_bytes();
-                let clamped = (*want as u64).min(buf_size);
-                let copy_len = clamped.next_multiple_of(4).min(buf_size);
-                (clamped as usize, copy_len)
+                let clamped = (*want as u64).min(t.size_in_bytes());
+                (clamped as usize, clamped.next_multiple_of(4))
             })
             .collect();
         let total: u64 = plan.iter().map(|&(_, copy_len)| copy_len).sum();
@@ -1169,6 +1187,22 @@ fn widen_f16_words(words: &[f32], len: usize) -> Vec<f32> {
     out
 }
 
+/// The words of a readback of a tensor of `values` values of `dtype`, holding
+/// nothing but values: in [`DType::FP16`] the words past them go, and the half
+/// of the last word that an odd count leaves unused, where a reused buffer
+/// holds old bytes, is zeroed.
+fn readback_words(bytes: &[u8], dtype: DType, values: usize) -> Vec<f32> {
+    let mut words: Vec<f32> = bytemuck::cast_slice(bytes).to_vec();
+    if dtype == DType::FP16 {
+        words.truncate(values.div_ceil(2));
+        let halves: &mut [u8] = bytemuck::cast_slice_mut(&mut words);
+        if let Some(unused) = halves.get_mut(values * 2..) {
+            unused.fill(0);
+        }
+    }
+    words
+}
+
 /// Maps `slice` of a `MAP_READ` staging buffer and returns its bytes,
 /// polling the device until wgpu reports the mapping.
 ///
@@ -1225,6 +1259,11 @@ fn request_map(context: &WgpuContext, slice: &wgpu::BufferSlice<'_>) -> Arc<Atom
 pub struct PendingReadback {
     staging: Buffer,
     state: Arc<AtomicU8>,
+    /// What [`finish`](Self::finish) returns: the bytes copied and the tensor's
+    /// type and count.
+    bytes: usize,
+    dtype: DType,
+    values: usize,
     _counted: Allocation,
 }
 
@@ -1255,7 +1294,7 @@ impl PendingReadback {
         }
         let slice = self.staging.slice(..);
         let data = slice.get_mapped_range().map_err(ReadbackError::Range)?;
-        let res = bytemuck::cast_slice(&data).to_vec();
+        let res = readback_words(&data[..self.bytes], self.dtype, self.values);
         drop(data);
         self.staging.unmap();
         GpuCounters::add_elapsed(&context.counters.readback_nanos, start);
