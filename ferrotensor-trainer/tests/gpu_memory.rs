@@ -14,10 +14,13 @@
 mod common;
 
 use common::*;
+use ferrotensor_autograd::Tensor;
 use ferrotensor_backend::memory::{wgpu_buffer_size, MemorySnapshot};
 use ferrotensor_backend::pool::DEFAULT_MAX_POOLED_BYTES;
 use ferrotensor_backend::{FlatLayout, MemoryCategory, UnifiedTensor};
+use ferrotensor_graph::ClassifierHead;
 use ferrotensor_trainer::memory::{tag_trainable, MemoryRecorder};
+use ferrotensor_trainer::{ClassifierTrainer, PreferencePair, TrainError};
 use std::io::Write as _;
 
 /// Bytes wgpu allocates for `n` values stored as f32.
@@ -271,6 +274,92 @@ fn memory_report_adds_up_and_does_not_change_training() {
         bits(&losses_off),
         "the memory report changed the loss"
     );
+}
+
+/// Runs one pass of an accumulation window, first putting the given tensor in
+/// the place of a weight.
+type Pass<'a> = Box<dyn FnMut(Option<Tensor>) -> Result<(), TrainError> + 'a>;
+
+/// A weight that ops made once, before the window, trains what it was made
+/// from like one made anew for each pass, bit for bit.
+#[test]
+#[ignore = "needs a GPU"]
+fn a_weight_made_once_trains_through_every_pass_of_a_window() {
+    let dir = TempDir::new("made-weight");
+    write_tiny_llama(dir.path());
+    let gpu = gpu();
+    let model = || build_model(&gpu, dir.path());
+    let seq = pattern_sequence();
+    let (input, target) = (&seq[..seq.len() - 1], &seq[1..]);
+    let pairs = &[
+        PreferencePair::from_tokens(&seq[..8], &seq[8..14], &seq[14..22], 64)
+            .expect("both sides fit"),
+    ];
+
+    let supervised = || -> Pass<'_> {
+        let mut trainer = trainer(&gpu, model(), 0.0).with_grad_accum_steps(3);
+        let (_, params) = sorted_lora_params(&trainer.model);
+        Box::new(move |made| {
+            if let Some(weight) = made {
+                trainer.model.layers[0].operator_norm.weight = weight;
+            }
+            trainer.train_step(input, target, &params).map(drop)
+        })
+    };
+    let preference = || -> Pass<'_> {
+        let mut trainer = trainer(&gpu, model(), 0.0).with_grad_accum_steps(3);
+        let (_, params) = sorted_lora_params(&trainer.model);
+        Box::new(move |made| {
+            if let Some(weight) = made {
+                trainer.model.layers[0].operator_norm.weight = weight;
+            }
+            trainer.train_dpo(pairs, 0.1, &params).map(drop)
+        })
+    };
+    let classifier = |in_head: bool| -> Pass<'_> {
+        let (ctx, engine) = (gpu.ctx.clone(), gpu.engine.clone());
+        let head = ClassifierHead::new_seeded(ctx.clone(), HIDDEN, 2, &[1, 2], 7);
+        let mut trainer =
+            ClassifierTrainer::new(model(), head, ctx, engine, 0.0, 0.0).with_grad_accum(3);
+        Box::new(move |made| {
+            let place = if in_head {
+                &mut trainer.head.norms[0]
+            } else {
+                &mut trainer.model.layers[0].operator_norm.weight
+            };
+            if let Some(weight) = made {
+                *place = weight;
+            }
+            trainer.train_batch(&[input], &[1]).map(drop)
+        })
+    };
+
+    // Two passes of the three, so that no optimizer step clears the gradient.
+    let gradient = |name: &str, mut pass: Pass<'_>, anew: bool| -> Vec<u32> {
+        let ones = UnifiedTensor::new(&gpu.ctx, &[1.0; HIDDEN], &[HIDDEN]);
+        let leaf = Tensor::new(gpu.ctx.clone(), ones);
+        let make = || Tensor::silu(&leaf, &gpu.engine);
+        for (number, made) in [(1, Some(make())), (2, anew.then(make))] {
+            let ran = pass(made);
+            assert!(ran.is_ok(), "{name}, pass {number}: {ran:?}");
+        }
+        let grad = leaf.grad.borrow().clone().expect("a gradient");
+        let grad = pollster::block_on(grad.to_vec(&gpu.ctx)).expect("GPU readback");
+        let largest = grad.iter().fold(0.0f32, |m, g| m.max(g.abs()));
+        assert!(largest > 1e-4, "{name}: {largest}");
+        grad.iter().map(|g| g.to_bits()).collect()
+    };
+    let compare = |name: &str, [once, anew]: [Pass<'_>; 2]| {
+        assert_eq!(
+            gradient(name, once, false),
+            gradient(name, anew, true),
+            "{name}"
+        );
+    };
+    compare("supervised", [supervised(), supervised()]);
+    compare("preference", [preference(), preference()]);
+    compare("classifier", [classifier(false), classifier(false)]);
+    compare("classifier head", [classifier(true), classifier(true)]);
 }
 
 #[test]

@@ -219,6 +219,27 @@ pub(crate) fn refuse_q8_trainable<'a>(
     Ok(())
 }
 
+/// Runs backward from the `loss` of a pass over `weights`, and releases the
+/// graph on the way unless ops made one of the weights.
+///
+/// # Errors
+///
+/// If the pass needs an op that was released before.
+pub(crate) fn backward_pass(
+    loss: &Tensor,
+    weights: &[Tensor],
+    engine: &ComputeEngine,
+) -> Result<(), TrainError> {
+    // Those ops belong to the caller, and the next pass of the accumulation
+    // window needs them too.
+    if weights.iter().any(|weight| weight.creator.is_some()) {
+        loss.backward(engine);
+        return Ok(());
+    }
+    loss.backward_release(engine)
+        .map_err(|e| TrainError(e.to_string()))
+}
+
 impl Trainer {
     /// A trainer with no clipping, accumulation, scaler or schedule.
     pub fn new(
@@ -628,8 +649,7 @@ impl Trainer {
             // only owner they make room for the gradients.
             drop(out);
             let _tag = self.ctx.memory().scope(MemoryCategory::BackwardScratch);
-            loss.backward_release(&self.engine)
-                .map_err(|e| TrainError(e.to_string()))?;
+            backward_pass(&loss, &self.model.params(), &self.engine)?;
             if self.defer_loss_readback {
                 self.backward_mark = Some(self.ctx.submission_mark());
             }
