@@ -17,7 +17,7 @@
 #[path = "common/gpu_lock.rs"]
 mod gpu_lock;
 
-use ferrotensor_backend::{ComputeEngine, DType, Epilogue, UnifiedTensor, WgpuContext};
+use ferrotensor_backend::{ComputeEngine, DType, Epilogue, MatmulPath, UnifiedTensor, WgpuContext};
 use half::f16;
 
 /// The unit roundoff of f32.
@@ -46,6 +46,16 @@ const SHAPES: [(usize, usize, usize); 7] = [
     (129, 77, 65),
     (200, 77, 5),
 ];
+
+/// `(m, k, n)` of the small-M cases: one row, sizes that are multiples of
+/// neither 4 nor a tile, and more rows than one row block holds.
+const SMALL_M_SHAPES: [(usize, usize, usize); 3] = [(1, 5, 3), (17, 259, 261), (200, 300, 257)];
+
+/// An epilogue that reads the output.
+const MIXED: Epilogue = Epilogue {
+    alpha: 0.5,
+    beta: -1.25,
+};
 
 /// Which operand of a product is transposed.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -244,16 +254,76 @@ fn f16_matmuls_match_the_host_reference() {
         if !has_f16(&ctx) {
             return;
         }
-        let mixed = Epilogue {
-            alpha: 0.5,
-            beta: -1.25,
-        };
         let mut wrong = Vec::new();
         for shape in SHAPES {
             for layout in [Layout::Plain, Layout::TransposedB, Layout::TransposedA] {
                 for dtypes in MIXES {
-                    for ep in [Epilogue::STORE, mixed] {
+                    for ep in [Epilogue::STORE, MIXED] {
                         wrong.extend(check_case(&ctx, &engine, shape, layout, dtypes, ep));
+                    }
+                }
+            }
+        }
+        assert!(
+            wrong.is_empty(),
+            "immediates {}: {} cases wrong\n{}",
+            engine.uses_immediates(),
+            wrong.len(),
+            wrong.join("\n")
+        );
+    }
+}
+
+/// The small-M kernel on every storage mix, forced with K whole and split,
+/// and as the router picks it where it takes the shape.
+#[test]
+#[ignore = "needs a GPU; run with --ignored --test-threads=1"]
+fn f16_small_m_matmuls_match_the_host_reference() {
+    let _lock = gpu_lock::lock();
+    for (ctx, engine) in engines() {
+        if !has_f16(&ctx) {
+            return;
+        }
+        // The router leaves the small-M kernel out on Metal.
+        let routed = ctx.adapter.get_info().backend != wgpu::Backend::Metal;
+        let mut wrong = Vec::new();
+        for (m, k, n) in SMALL_M_SHAPES {
+            for layout in [Layout::Plain, Layout::TransposedB] {
+                let transposed_b = layout == Layout::TransposedB;
+                let b_shape = if transposed_b { [n, k] } else { [k, n] };
+                for [da, db, dout] in MIXES {
+                    let (a, a_read) = operand(&ctx, &values(m * k, 1), &[m, k], da);
+                    let (b, b_read) = operand(&ctx, &values(k * n, 2), &b_shape, db);
+                    for ep in [Epilogue::STORE, MIXED] {
+                        let (_, old) = operand(&ctx, &values(m * n, 3), &[m, n], dout);
+                        let want = reference([&a_read, &b_read, &old], (m, k, n), layout, ep);
+                        let mut paths = vec![(Some(1), None), (Some(3), None)];
+                        if routed && k >= 256 {
+                            paths.push((None, Some(MatmulPath::Auto)));
+                        }
+                        for (split, auto) in paths {
+                            let path = auto.unwrap_or(MatmulPath::SmallM { tile: None, split });
+                            let case = format!(
+                                "{m} x {k} x {n} {layout:?} a {da:?} b {db:?} out {dout:?} {ep:?} {path:?}"
+                            );
+                            let (out, _) = operand(&ctx, &values(m * n, 3), &[m, n], dout);
+                            let launch = engine
+                                .matmul_with_path_into(&ctx, transposed_b, [&a, &b, &out], path, ep)
+                                .unwrap()
+                                .unwrap_or_else(|| panic!("{case}: another kernel ran"));
+                            // K of 5 is one slice whatever is asked for.
+                            if let Some(split) = split {
+                                assert_eq!(launch.split, if k < 64 { 1 } else { split }, "{case}");
+                            }
+                            let got = read(&ctx, &out);
+                            if let Some((i, got, want)) =
+                                first_wrong(&got, &want, dout == DType::FP16)
+                            {
+                                wrong.push(format!(
+                                    "{case}: element {i} is {got}, the reference {want}"
+                                ));
+                            }
+                        }
                     }
                 }
             }
@@ -305,13 +375,14 @@ fn the_sum_of_an_f16_matmul_is_kept_in_f32() {
 }
 
 /// A sum past 65504 is stored as an infinity of its sign, and one at 65504
-/// stays finite, in tiles, the thin kernel and the matvec.
+/// stays finite, in tiles, the thin kernel, the matvec and the small-M kernel
+/// with its reduction.
 #[test]
 #[ignore = "needs a GPU; run with --ignored --test-threads=1"]
 fn an_f16_product_past_the_largest_half_is_stored_as_infinity() {
     let _lock = gpu_lock::lock();
-    // Every row of a is (2047, 1); column j of b is one of these pairs, so
-    // every element of that column is 2047 * p + q.
+    // Every row of a is (2047, 1) and zeros; column j of b starts with one of
+    // these pairs, so every element of that column is 2047 * p + q.
     let columns: [(f32, f32, u16); 7] = [
         (32.0, 0.0, 0x7bff),   // 65504, the largest half
         (32.0, 1.0, 0x7c00),   // 65505
@@ -321,7 +392,7 @@ fn an_f16_product_past_the_largest_half_is_stored_as_infinity() {
         (-64.0, 0.0, 0xfc00),  // -131008
         (1.0, 0.0, 0x67ff),    // 2047
     ];
-    let n = 70;
+    let (k, n) = (128, 70);
     for (ctx, engine) in engines() {
         if !has_f16(&ctx) {
             return;
@@ -334,21 +405,36 @@ fn an_f16_product_past_the_largest_half_is_stored_as_infinity() {
                 [DType::FP32, DType::FP16],
                 [DType::FP32, DType::FP32],
             ] {
-                let a: Vec<f32> = [2047.0, 1.0].repeat(m);
-                let b: Vec<f32> = (0..n)
-                    .map(|j| columns[j % columns.len()].0)
-                    .chain((0..n).map(|j| columns[j % columns.len()].1))
-                    .collect();
-                let (a, _) = operand(&ctx, &a, &[m, 2], da);
-                let (b, _) = operand(&ctx, &b, &[2, n], db);
-                let out = UnifiedTensor::zeros_f16(&ctx, &[m, n]);
-                engine.matmul(&ctx, &a, &b, &out);
-                assert_eq!(
-                    halves(&ctx, &out),
-                    want.repeat(m),
-                    "m {m} a {da:?} b {db:?} immediates {}",
-                    engine.uses_immediates()
-                );
+                let mut a = vec![0.0; m * k];
+                for row in a.chunks_mut(k) {
+                    row[0] = 2047.0;
+                    row[1] = 1.0;
+                }
+                let mut b = vec![0.0; k * n];
+                for j in 0..n {
+                    b[j] = columns[j % columns.len()].0;
+                    b[n + j] = columns[j % columns.len()].1;
+                }
+                let (a, _) = operand(&ctx, &a, &[m, k], da);
+                let (b, _) = operand(&ctx, &b, &[k, n], db);
+                // As the router picks, then the small-M kernel with one
+                // slice and with two, whose reduction stores.
+                for split in [None, Some(1), Some(2)] {
+                    let path = split.map_or(MatmulPath::Auto, |s| MatmulPath::SmallM {
+                        tile: None,
+                        split: Some(s),
+                    });
+                    let out = UnifiedTensor::zeros_f16(&ctx, &[m, n]);
+                    engine
+                        .matmul_with_path(&ctx, false, &a, &b, &out, path)
+                        .unwrap();
+                    assert_eq!(
+                        halves(&ctx, &out),
+                        want.repeat(m),
+                        "m {m} a {da:?} b {db:?} {path:?} immediates {}",
+                        engine.uses_immediates()
+                    );
+                }
             }
         }
     }

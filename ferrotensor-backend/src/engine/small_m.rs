@@ -1,7 +1,9 @@
 //! The small-M matmul: a weight-stationary, split-K kernel for products with
 //! few rows against a wide and deep weight (see matmul_small_m.wgsl).
 
-use super::{grid, immediate_params, uniform, ComputeEngine, Epilogue, Kernel};
+use super::act16::Store;
+use super::act_family::{self, Acts};
+use super::{grid, uniform, ComputeEngine, Epilogue, Kernel};
 use crate::kernel_timing::KernelLabel;
 use crate::{DType, UnifiedTensor, WgpuContext};
 use std::sync::{Arc, PoisonError};
@@ -165,12 +167,14 @@ impl BFormat {
     }
 }
 
-/// A compiled small-M kernel: its tile, `b`'s layout and `b`'s storage.
+/// A compiled small-M kernel: its tile, `b`'s layout and storage, and the
+/// storages of the activations.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(super) struct SmallMKey {
     tile: SmallMTile,
     transposed_b: bool,
     format: BFormat,
+    acts: Acts,
 }
 
 /// Whether the router sends `out[M, N] = a[M, K] @ op(b)` with a `dtype`
@@ -304,10 +308,23 @@ fn per_unit(count: u32, threads: u32, body: impl Fn(u32) -> String) -> String {
 }
 
 /// The WGSL of the small-M kernel for `tile`, with `b` stored `[N, K]`
-/// (`transposed_b`) or `[K, N]`, in the storage `format`. The register tile,
-/// staging and stores are unrolled here, since a loop over a local array may
-/// not stay in registers.
-pub(super) fn source(tile: SmallMTile, transposed_b: bool, format: BFormat) -> String {
+/// (`transposed_b`) or `[K, N]`, in the storage `format`, the activations in
+/// those of `acts`, and the parameters as immediates when `immediates` is set.
+pub(super) fn source(
+    tile: SmallMTile,
+    transposed_b: bool,
+    format: BFormat,
+    acts: Acts,
+    immediates: bool,
+) -> String {
+    let kernel = generate(tile, transposed_b, format);
+    act_family::prefixed(acts, &kernel, immediates)
+}
+
+/// The kernel of [`source`], without the storage declarations. The register
+/// tile, staging and stores are unrolled here, since a loop over a local
+/// array may not stay in registers.
+fn generate(tile: SmallMTile, transposed_b: bool, format: BFormat) -> String {
     let SmallMTile { tm, tn, tx, ty, bk } = tile;
     let threads = tile.threads();
     let (k4, ks) = (bk / 4, bk / 4 + 1);
@@ -500,10 +517,13 @@ impl ComputeEngine {
     fn small_m_kernel(&self, ctx: &WgpuContext, key: SmallMKey) -> Arc<Kernel> {
         let mut cache = self.small_m.lock().unwrap_or_else(PoisonError::into_inner);
         Arc::clone(cache.entry(key).or_insert_with(|| {
-            let mut src = source(key.tile, key.transposed_b, key.format);
-            if self.immediates {
-                src = immediate_params(&src);
-            }
+            let src = source(
+                key.tile,
+                key.transposed_b,
+                key.format,
+                key.acts,
+                self.immediates,
+            );
             let module = ctx
                 .shader_checks()
                 .module(&ctx.device, "matmul_small_m", src);
@@ -528,19 +548,27 @@ impl ComputeEngine {
         ep: Epilogue,
     ) -> SmallMLaunch {
         let format = BFormat::of(b.dtype);
+        let acts = Acts::of(a, out);
+        let (rows, cols) = (m.div_ceil(tile.bm()), n.div_ceil(tile.bn()));
+        let wanted = split
+            .unwrap_or_else(|| split_count(rows * cols, k, tile.bk, self.split_target))
+            .min(MAX_GROUPS);
+        let (split, k_per_split) = split_k(k, tile.bk, wanted);
+        // With more than one slice the kernel writes partial sums, which are
+        // f32 whatever the storage of `out`, and the reduction writes `out`.
+        let stored = if split == 1 { acts.output } else { Store::F32 };
         let kernel = self.small_m_kernel(
             ctx,
             SmallMKey {
                 tile,
                 transposed_b,
                 format,
+                acts: Acts {
+                    output: stored,
+                    ..acts
+                },
             },
         );
-        let (rows, cols) = (m.div_ceil(tile.bm()), n.div_ceil(tile.bn()));
-        let wanted = split
-            .unwrap_or_else(|| split_count(rows * cols, k, tile.bk, self.split_target))
-            .min(MAX_GROUPS);
-        let (split, k_per_split) = split_k(k, tile.bk, wanted);
         let label = KernelLabel {
             entry: match format {
                 BFormat::F32 => "matmul_small_m",
@@ -598,9 +626,13 @@ impl ComputeEngine {
                 ctx,
                 bytemuck::cast_slice(&[len, split, ep.alpha.to_bits(), ep.beta.to_bits()]),
             );
+            let reduced = Acts {
+                input: Store::F32,
+                output: acts.output,
+            };
             self.run(
                 ctx,
-                &self.split_reduce,
+                &self.family_kernel(ctx, reduced, &self.split_reduce),
                 &[(0, parts.buffer()), (1, out.buffer()), (2, &params)],
                 grid(len.div_ceil(256)),
             );
@@ -621,6 +653,8 @@ impl ComputeEngine {
 #[allow(clippy::panic)]
 mod tests {
     use super::{routes, source, split_count, split_k, split_target, BFormat, SmallMTile};
+    use crate::engine::act16::{wgsl_check::widens_before_arithmetic, Store};
+    use crate::engine::act_family::Acts;
     use crate::DType;
     use std::collections::HashSet;
 
@@ -765,9 +799,37 @@ mod tests {
             for transposed_b in [true, false] {
                 for format in [BFormat::F16, BFormat::F32, BFormat::Q8] {
                     validate(
-                        &source(t, transposed_b, format),
+                        &source(t, transposed_b, format, Acts::F32, false),
                         &format!("{t:?} transposed_b {transposed_b} {format:?}"),
                     );
+                }
+            }
+        }
+    }
+
+    /// With f16 activations, which no 8-bit weight takes, the kernels still
+    /// validate and do all their arithmetic in 32 bits.
+    #[test]
+    fn kernels_for_f16_activations_widen_before_arithmetic() {
+        let mixes = [
+            (Store::F16, Store::F16),
+            (Store::F16, Store::F32),
+            (Store::F32, Store::F16),
+        ];
+        for t in [
+            tile(8, 4, 16, 8, 32),
+            tile(3, 8, 8, 5, 16),
+            tile(1, 4, 1, 1, 4),
+        ] {
+            for transposed_b in [true, false] {
+                for format in [BFormat::F16, BFormat::F32] {
+                    for (input, output) in mixes {
+                        for immediates in [false, true] {
+                            let acts = Acts { input, output };
+                            let src = source(t, transposed_b, format, acts, immediates);
+                            assert_eq!(widens_before_arithmetic(&src), ["matmul_small_m"]);
+                        }
+                    }
                 }
             }
         }

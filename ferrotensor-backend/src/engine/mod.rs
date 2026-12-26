@@ -1189,11 +1189,13 @@ mod shader_tests {
         };
         let sources = [
             super::immediate_params(&super::shader_source()),
-            super::immediate_params(&super::small_m::source(
+            super::small_m::source(
                 tile,
                 true,
                 super::small_m::BFormat::F16,
-            )),
+                super::act_family::Acts::F32,
+                true,
+            ),
         ];
         for src in &sources {
             assert!(!src.contains("var<uniform>"));

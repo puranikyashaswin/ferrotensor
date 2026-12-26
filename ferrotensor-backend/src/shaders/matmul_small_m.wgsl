@@ -9,6 +9,8 @@
 // b is f32, f16 pairs packed into u32 words, or the 8-bit blocks of q8.rs
 // (int8 codes four to a word, then the f16 scales). A row of b is stored
 // BSTRIDE elements apart: the row length, or for 8-bit that rounded up to 32.
+// a and out are activations, read as ACT_IN and written as ACT (the storage
+// is that of act_in_*.wgsl and act_*.wgsl); every sum is f32.
 //
 // Workgroup (x, y, z) covers rows x * BM.., columns y * BN.. and the z-th
 // slice of K (params.w elements of K each). One row block holds every row of
@@ -47,17 +49,17 @@ const SKM_N4: u32 = %N4%u;
 const SKM_A_HALF: u32 = %A_HALF%u;
 const SKM_B_HALF: u32 = %B_HALF%u;
 
-@group(0) @binding(0) var<storage, read> skm_a: array<f32>;
+@group(0) @binding(0) var<storage, read> skm_a: array<ACT_IN>;
 @group(0) @binding(1) var<storage, read> skm_b: array<%B_ELEM%>;
-@group(0) @binding(2) var<storage, read_write> skm_out: array<f32>;
+@group(0) @binding(2) var<storage, read_write> skm_out: array<ACT>;
 @group(0) @binding(3) var<uniform> skm_params: array<vec4<u32>, 2>; // [M, K, N, K per slice], [alpha, beta, first scale word of an 8-bit b, 0]
 
 // Stores alpha * v + beta * out[i] to out[i].
 fn skm_store(i: u32, v: f32) {
     let beta = bitcast<f32>(skm_params[1].y);
     var o = bitcast<f32>(skm_params[1].x) * v;
-    if (beta != 0.0) { o = o + beta * skm_out[i]; }
-    skm_out[i] = o;
+    if (beta != 0.0) { o = o + beta * act_load(skm_out[i]); }
+    skm_out[i] = act_store(o);
 }
 
 var<workgroup> skm_as: array<vec4<f32>, %A_LEN%>;
@@ -72,12 +74,17 @@ fn skm_valid(len: u32, at: u32) -> u32 {
 // Elements i..i+3 of a; those from `valid` on are 0.
 fn skm_a4(i: u32, valid: u32) -> vec4<f32> {
     if (valid >= 4u) {
-        return vec4<f32>(skm_a[i], skm_a[i + 1u], skm_a[i + 2u], skm_a[i + 3u]);
+        return vec4<f32>(
+            act_in_load(skm_a[i]),
+            act_in_load(skm_a[i + 1u]),
+            act_in_load(skm_a[i + 2u]),
+            act_in_load(skm_a[i + 3u]),
+        );
     }
     var v = vec4<f32>(0.0);
-    if (valid > 0u) { v.x = skm_a[i]; }
-    if (valid > 1u) { v.y = skm_a[i + 1u]; }
-    if (valid > 2u) { v.z = skm_a[i + 2u]; }
+    if (valid > 0u) { v.x = act_in_load(skm_a[i]); }
+    if (valid > 1u) { v.y = act_in_load(skm_a[i + 1u]); }
+    if (valid > 2u) { v.z = act_in_load(skm_a[i + 2u]); }
     return v;
 }
 

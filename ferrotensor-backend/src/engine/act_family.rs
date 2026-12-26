@@ -5,7 +5,8 @@
 //! that of one they store (`ACT`), so a mix with f16 in it is the same source
 //! under another act_in_*.wgsl and act_*.wgsl. Each mix is its own module,
 //! built on its first dispatch. A weight is not an activation: its format
-//! picks the entry point, in every module alike.
+//! picks the entry point, in every module alike. The small-M kernels, one
+//! module per tile, take the same prefixes.
 
 use super::act16::Store;
 use super::{family_source, immediate_params, ComputeEngine, Kernel, KernelSource, LazyKernel};
@@ -80,6 +81,12 @@ impl KernelSource for FamilyKernel<'_> {
 
 /// The WGSL of the module for `acts`, a mix with f16 in it.
 fn source(acts: Acts, immediates: bool) -> String {
+    prefixed(acts, &family_source(), immediates)
+}
+
+/// `kernels` behind the declarations of the storages of `acts`, with their
+/// parameters as immediates when `immediates` is set.
+pub(super) fn prefixed(acts: Acts, kernels: &str, immediates: bool) -> String {
     let stored = match acts.output {
         Store::F32 => include_str!("../shaders/act_f32.wgsl"),
         Store::F16 => include_str!("../shaders/act_f16.wgsl"),
@@ -88,14 +95,18 @@ fn source(acts: Acts, immediates: bool) -> String {
         Store::F32 => include_str!("../shaders/act_in_f32.wgsl"),
         Store::F16 => include_str!("../shaders/act_in_f16.wgsl"),
     };
-    let src = format!("{stored}\n{read}\n{}", family_source());
+    let src = format!("{stored}\n{read}\n{kernels}");
     let src = if immediates {
         immediate_params(&src)
     } else {
         src
     };
     // An `enable` comes before every declaration.
-    format!("enable f16;\n{src}")
+    if acts == Acts::F32 {
+        src
+    } else {
+        format!("enable f16;\n{src}")
+    }
 }
 
 impl ComputeEngine {

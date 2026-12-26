@@ -162,10 +162,6 @@ fn matmul_entries_refuse() {
 
     // A forced path whose kernel has no 16-bit form.
     let paths = [
-        MatmulPath::SmallM {
-            tile: None,
-            split: None,
-        },
         MatmulPath::DecodeMatvec { subgroup: false },
         MatmulPath::DecodeMatvecSplit {
             subgroup: false,
