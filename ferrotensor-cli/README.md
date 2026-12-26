@@ -409,6 +409,10 @@ ferrotensor finetune --model ./data/models/SmolLM2-360M --data train.jsonl --seq
 - When no configuration fits, it prints the estimate and the budget that
   would fit, exits with code 2 and does not train. `--force` trains anyway
   with the smallest configuration.
+- `--autotune-plan` runs short GPU trial steps across memory-fitting
+  `(batch_size, grad_accum, checkpoint_blocks)` plans on identical sequence
+  draws (within `--autotune-budget-secs`, up to 300 s) and replaces the
+  default plan when a candidate is more than 3% faster within budget.
 - After training it prints the estimated peak, the measured peak of the
   GPU buffers Ferrotensor tracks (without the driver context), and the
   difference in percent.
