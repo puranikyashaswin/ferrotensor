@@ -96,7 +96,8 @@ impl Q8Train {
     }
 
     /// Redraws `copy`, a `[k, n]` tensor from [`empty_copy`](Self::empty_copy),
-    /// from the f32 `master` stored as `order` says.
+    /// from the f32 `master` stored as `order` says, by stochastic rounding
+    /// with `noise`.
     ///
     /// # Errors
     ///
@@ -110,18 +111,50 @@ impl Q8Train {
         order: Q8Order,
         noise: Q8Noise,
     ) -> Result<(), String> {
+        self.dispatch_quantize(ctx, engine, master, copy, order, Some(noise))
+    }
+
+    /// [`quantize`](Self::quantize) rounding to nearest, ties away from zero:
+    /// the same scales, and codes that the master alone fixes.
+    ///
+    /// # Errors
+    ///
+    /// As [`quantize`](Self::quantize).
+    pub fn quantize_nearest(
+        &self,
+        ctx: &WgpuContext,
+        engine: &ComputeEngine,
+        master: &UnifiedTensor,
+        copy: &UnifiedTensor,
+        order: Q8Order,
+    ) -> Result<(), String> {
+        self.dispatch_quantize(ctx, engine, master, copy, order, None)
+    }
+
+    /// Without `noise` the codes are rounded to nearest.
+    fn dispatch_quantize(
+        &self,
+        ctx: &WgpuContext,
+        engine: &ComputeEngine,
+        master: &UnifiedTensor,
+        copy: &UnifiedTensor,
+        order: Q8Order,
+        noise: Option<Q8Noise>,
+    ) -> Result<(), String> {
         let (k, n) = copy_shape(copy)?;
         expect_f32("master", master, order.master_shape(k, n))?;
         let groups = (workgroups(n, 64)?, workgroups(k, 32)?, 1);
+        let nearest = u32::from(noise.is_none());
+        let (seed, step, stream) = noise.map_or((0, 0, 0), |x| (x.seed, x.step, x.stream));
         let params = [
             k as u32,
             n as u32,
             u32::from(order == Q8Order::OutputsFirst),
-            0,
-            noise.seed as u32,
-            (noise.seed >> 32) as u32,
-            noise.step,
-            noise.stream,
+            nearest,
+            seed as u32,
+            (seed >> 32) as u32,
+            step,
+            stream,
         ];
         let params = uniform(ctx, bytemuck::cast_slice(&params));
         engine.run(

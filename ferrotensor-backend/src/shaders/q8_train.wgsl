@@ -16,13 +16,18 @@
 // as easy as 1, 2, 3", 2011) with key = the seed and counter = (k / 8, n,
 // step, stream): weight (k, n) takes half k % 2 of output word (k % 8) / 2.
 //
+// Rounding to nearest, ties away from zero, is the same rounding with every
+// random number at one half: the magnitude goes up when the fraction is at
+// least a half. Evaluation reads such a copy, which the weights alone fix.
+//
 // Both entry points: thread c of workgroup (x, y) owns block y (the 32 inputs
 // from 32 * y on) of output column 64 * x + c. No two threads write one code
 // word; two blocks share a scale word, so each sets its own half atomically.
 // Neighbouring threads read neighbouring columns, so the loads of a [k, n]
 // master are contiguous across a subgroup.
 //
-// q8t_params: [k, n, master is [n, k], 0], [seed low, seed high, step, stream]
+// q8t_params: [k, n, master is [n, k], round to nearest],
+//             [seed low, seed high, step, stream]
 
 const PHILOX_M0: u32 = 0xD2511F53u;
 const PHILOX_M1: u32 = 0xCD9E8D57u;
@@ -144,6 +149,7 @@ fn q8t_quantize(
     let k = q8t_params[0].x;
     let n = q8t_params[0].y;
     let n_major = q8t_params[0].z != 0u;
+    let nearest = q8t_params[0].w != 0u;
     let col = wg.x * 64u + lidx;
     if (col >= n) { return; }
     let block = wg.y;
@@ -166,10 +172,10 @@ fn q8t_quantize(
     let scale = q8t_scale_bits(amax);
     let blocks = (k + 31u) >> 5u; // blocks per column
     let b = col * blocks + block;
-    var random = vec4<u32>(0u);
+    var random = vec4<u32>(0x7fff7fffu); // one half, for rounding to nearest
     for (var w = 0u; w < 8u; w++) {
         // 128 random bits serve 8 weights, two code words.
-        if ((w & 1u) == 0u) {
+        if (!nearest && (w & 1u) == 0u) {
             random = q8t_philox(
                 vec4<u32>(block * 4u + w / 2u, col, q8t_params[1].z, q8t_params[1].w),
                 q8t_params[1].xy,

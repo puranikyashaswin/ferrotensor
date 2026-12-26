@@ -1190,7 +1190,10 @@ the end of the text, writes it to `held_out.bin` (chat rows: the mask to
 before training, every `--eval-every N` steps (0, the default: not during
 training) and at the end, over at most `--eval-samples` windows (default 64)
 of `--seq-len` tokens, as `eval_loss` in `metrics.jsonl` and as
-`eval_loss_before` and `eval_loss_after` in `--json`. A resume needs the same
+`eval_loss_before` and `eval_loss_after` in `--json`. Under
+`--precision q8-train` that loss is the one of the int8 copies, rounded to
+nearest, and the loss of the f32 masters is reported next to it (see
+[Int8 weights](#int8-weights---precision-q8-train)). A resume needs the same
 value and the same `--data`.
 `--json` prints every `train` key plus `parameters`, `vocab_size`,
 `tokenizer` (`"byte"` or `"bpe"`), `optimizer` (`"adamw"` or `"muon"`),
@@ -1456,6 +1459,19 @@ repeats an unbroken one bit for bit. The weight gradient is the f32 product of
 the f32 input and dY, and lands on the master (straight-through). The
 embedding lookup, the norm scales, the biases, the activations, the gradients
 and the optimizer state stay f32. There is no loss scaling.
+
+A held-out evaluation (`--held-out`, `--eval-data`) scores the weights the run
+trains with: the copies are redrawn from the masters as they are then, rounded
+to nearest and not stochastically, so the loss depends on the weights alone and
+repeats bit for bit on the same GPU. The next training step draws the copies it
+would have drawn, so evaluating more or less often does not change the run. The
+saved checkpoint holds the f32 masters, so their loss on the same data is
+reported too: after `f32 masters:` on the printed line, as
+`eval_loss_f32_masters` in `metrics.jsonl`, and as
+`eval_loss_before_f32_masters` and `eval_loss_after_f32_masters` in `--json`.
+`eval` does not round weights this way, so `eval --f32-weights` of the saved
+model gives the f32 figure, not the int8 one. A LoRA run has one figure: its
+evaluation reads the frozen int8 base and the f32 adapters, as training does.
 
 `pretrain` takes it, and so does `train` or `finetune` of any model. A LoRA
 run keeps the frozen base in int8, rounded to nearest once, and trains f32

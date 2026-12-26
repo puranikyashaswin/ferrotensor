@@ -135,6 +135,16 @@ fn code(v: f32, scale: u16, uniform: u32) -> i8 {
 
 /// The words of the copy of the logical `[k, n]` row-major weight `w`.
 fn host_words(w: &[f32], k: usize, n: usize, noise: Q8Noise) -> Vec<u32> {
+    host_words_with(w, k, n, |row, col| draw(noise, row, col))
+}
+
+/// [`host_words`] with the uniform 16-bit number of each weight from `uniform`.
+fn host_words_with(
+    w: &[f32],
+    k: usize,
+    n: usize,
+    uniform: impl Fn(usize, usize) -> u32,
+) -> Vec<u32> {
     let blocks = k.div_ceil(32);
     let mut words = vec![0u32; q8::packed_words(k, n)];
     for col in 0..n {
@@ -154,7 +164,7 @@ fn host_words(w: &[f32], k: usize, n: usize, noise: Q8Noise) -> Vec<u32> {
             let scale = scale_bits(f32::from_bits(amax));
             let block = col * blocks + b;
             for i in 0..32 {
-                let c = code(value(i), scale, draw(noise, b * 32 + i, col));
+                let c = code(value(i), scale, uniform(b * 32 + i, col));
                 words[8 * block + i / 4] |= u32::from(c as u8) << (8 * (i % 4));
             }
             words[n * blocks * 8 + block / 2] |= u32::from(scale) << (16 * (block % 2));
@@ -392,6 +402,33 @@ fn quantize_equals_the_reference_word_for_word() {
             );
         }
     }
+}
+
+/// Rounding to nearest, ties away from zero, is the reference with every
+/// uniform number at one half, the same after a stochastic draw.
+#[test]
+#[ignore = "needs a GPU; run with --include-ignored --test-threads=1"]
+fn quantize_nearest_equals_the_reference_word_for_word() {
+    let (_lock, g) = gpu();
+    for (k, n) in [(1, 1), (33, 3), (64, 64), (97, 129), (5, 4101), (2051, 11)] {
+        let w = edge_weight(k, n);
+        let want = host_words_with(&w, k, n, |_, _| 0x7fff);
+        for order in [Q8Order::InputsFirst, Q8Order::OutputsFirst] {
+            let copy = quantized(g, &values(k * n, 4), k, n, NOISE);
+            let m = master(g, &w, k, n, order);
+            g.q8.quantize_nearest(&g.ctx, &g.engine, &m, &copy, order)
+                .unwrap();
+            assert_eq!(read_words(g, &copy), want, "[{k}, {n}] {order:?}");
+        }
+    }
+    // Ties away from zero: with a scale of 1, a half rounds up in magnitude.
+    let ties = [127.0, 0.5, -0.5, 1.5, -1.5, 2.5, 0.49999997, -126.5];
+    let copy = Q8Train::empty_copy(&g.ctx, ties.len(), 1).unwrap();
+    let m = master(g, &ties, ties.len(), 1, Q8Order::InputsFirst);
+    g.q8.quantize_nearest(&g.ctx, &g.engine, &m, &copy, Q8Order::InputsFirst)
+        .unwrap();
+    let decoded = host_decode(&read_words(g, &copy), ties.len(), 1);
+    assert_eq!(decoded, [127.0, 1.0, -1.0, 2.0, -2.0, 3.0, 0.0, -127.0]);
 }
 
 /// A redraw overwrites every code and scale of the copy, and each part of the

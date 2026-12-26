@@ -1633,6 +1633,60 @@ async fn evaluate(
     Ok((loss, tokens))
 }
 
+/// A held-out evaluation of a training run. Under `--precision q8-train` the
+/// loss is that of the int8 copies the run reads, rounded to nearest, and
+/// `f32_masters` that of the weights a checkpoint holds.
+#[derive(Clone, Copy)]
+struct HeldOut {
+    loss: f32,
+    tokens: usize,
+    f32_masters: Option<f32>,
+}
+
+impl HeldOut {
+    /// What follows the loss on the printed line: the second loss, if any.
+    fn masters_note(&self) -> String {
+        self.f32_masters.map_or_else(String::new, |loss| {
+            format!("; f32 masters: loss {loss:.4} ppl {:.3}", loss.exp())
+        })
+    }
+
+    /// The row of the evaluation at `step` in metrics.jsonl.
+    fn row(&self, step: usize) -> serde_json::Value {
+        let mut row = serde_json::json!({"step": step, "eval_loss": self.loss});
+        if let Some(loss) = self.f32_masters {
+            row["eval_loss_f32_masters"] = loss.into();
+        }
+        row
+    }
+}
+
+/// [`evaluate`] of the weights `trainer` trains with.
+async fn evaluate_held_out(
+    base: &Loaded,
+    trainer: &Trainer,
+    train_params: &[ferrotensor_autograd::Tensor],
+    ds: &TextDataset,
+    limit: usize,
+) -> Result<HeldOut> {
+    let int8 = trainer.int8_eval_scope(train_params)?;
+    let (loss, tokens) = evaluate(base, &trainer.model, ds, limit).await?;
+    let f32_masters = match int8 {
+        Some(scope) => {
+            drop(scope);
+            // A kernel that failed read an f32 weight: not the int8 loss.
+            trainer.check_int8()?;
+            Some(evaluate(base, &trainer.model, ds, limit).await?.0)
+        }
+        None => None,
+    };
+    Ok(HeldOut {
+        loss,
+        tokens,
+        f32_masters,
+    })
+}
+
 /// Fewest rows of a pass whose projections can run on the cooperative-matrix
 /// matmul (the backend's minimum). f16 weights take that kernel, and 4-bit and
 /// 8-bit ones with `FERROTENSOR_COOP_QUANT=1`.
@@ -2589,8 +2643,16 @@ struct TrainSummary {
     steps: usize,
     first_loss: Option<f32>,
     final_loss: f32,
+    /// The held-out loss. Under `--precision q8-train` it is that of the
+    /// int8 copies the run reads, rounded to nearest.
     eval_loss_before: Option<f32>,
     eval_loss_after: Option<f32>,
+    /// The same losses of the f32 masters, which the checkpoint holds; left
+    /// out unless `--precision q8-train` trained base weights.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    eval_loss_before_f32_masters: Option<f32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    eval_loss_after_f32_masters: Option<f32>,
     /// Peak of the GPU buffers Ferrotensor tracks, without the driver context.
     measured_peak_mib: u64,
     seconds: f32,
@@ -3277,19 +3339,21 @@ async fn train_with_flag(
         .append(true)
         .open(&metrics_path)?;
 
+    let mut eval_loss_before_f32_masters = None;
     let eval_loss_before = match (&eval_ds, &eval_pairs) {
         (Some(ds), _) => {
-            let (loss, tokens) = evaluate(&base, &trainer.model, ds, args.eval_samples).await?;
+            let eval =
+                evaluate_held_out(&base, &trainer, &train_params, ds, args.eval_samples).await?;
             eprintln!(
-                "eval before: loss {loss:.4} ppl {:.3} ({tokens} tokens)",
-                loss.exp()
+                "eval before: loss {:.4} ppl {:.3} ({} tokens){}",
+                eval.loss,
+                eval.loss.exp(),
+                eval.tokens,
+                eval.masters_note()
             );
-            writeln!(
-                metrics,
-                "{}",
-                serde_json::json!({"step": start_step, "eval_loss": loss})
-            )?;
-            Some(loss)
+            writeln!(metrics, "{}", eval.row(start_step))?;
+            eval_loss_before_f32_masters = eval.f32_masters;
+            Some(eval.loss)
         }
         (None, Some(held_out)) => Some(dpo_eval_line(
             &base,
@@ -3414,7 +3478,7 @@ async fn train_with_flag(
     } else {
         &adapter_path
     };
-    let mut last_eval: Option<(usize, f32)> = None;
+    let mut last_eval: Option<(usize, f32, Option<f32>)> = None;
     let mut stopped_early = false;
     let mut first_loss: Option<f32> = None;
     let mut last_loss = f32::NAN;
@@ -3525,15 +3589,22 @@ async fn train_with_flag(
                         && step.is_multiple_of(args.eval_every)
                         && step < total_steps
                     {
-                        let (loss, _) =
-                            evaluate(&base, &trainer.model, ds, args.eval_samples).await?;
-                        eprintln!("eval @ {step}: loss {loss:.4} ppl {:.3}", loss.exp());
-                        writeln!(
-                            metrics,
-                            "{}",
-                            serde_json::json!({"step": step, "eval_loss": loss})
-                        )?;
-                        eval_now = Some(loss);
+                        let eval = evaluate_held_out(
+                            &base,
+                            &trainer,
+                            &train_params,
+                            ds,
+                            args.eval_samples,
+                        )
+                        .await?;
+                        eprintln!(
+                            "eval @ {step}: loss {:.4} ppl {:.3}{}",
+                            eval.loss,
+                            eval.loss.exp(),
+                            eval.masters_note()
+                        );
+                        writeln!(metrics, "{}", eval.row(step))?;
+                        eval_now = Some((eval.loss, eval.f32_masters));
                     }
                 }
                 if let Some(held_out) = &eval_pairs {
@@ -3541,7 +3612,7 @@ async fn train_with_flag(
                         && step.is_multiple_of(args.eval_every)
                         && step < total_steps
                     {
-                        eval_now = Some(dpo_eval_line(
+                        let loss = dpo_eval_line(
                             &base,
                             &trainer.model,
                             held_out,
@@ -3550,11 +3621,12 @@ async fn train_with_flag(
                             step,
                             &format!("@ {step}"),
                             &mut metrics,
-                        )?);
+                        )?;
+                        eval_now = Some((loss, None));
                     }
                 }
-                if let (Some(tracker), Some(loss)) = (keep.as_mut(), eval_now) {
-                    last_eval = Some((step, loss));
+                if let (Some(tracker), Some((loss, masters))) = (keep.as_mut(), eval_now) {
+                    last_eval = Some((step, loss, masters));
                     if tracker.observe(step, loss) {
                         save(
                             &trainer,
@@ -3630,12 +3702,13 @@ async fn train_with_flag(
     // when no evaluation gave a finite loss.
     let mut kept_eval_after = None;
     if let Some(tracker) = keep.as_mut() {
-        let loss = match last_eval {
-            Some((at, loss)) if at == step => Some(loss),
+        let after = match last_eval {
+            Some((at, loss, masters)) if at == step => (Some(loss), masters),
             _ => {
-                let loss = eval_after(
+                let after = eval_after(
                     &base,
-                    &trainer.model,
+                    &trainer,
+                    &train_params,
                     (&eval_ds, &eval_pairs),
                     dpo_beta,
                     args.eval_samples,
@@ -3643,7 +3716,7 @@ async fn train_with_flag(
                     &mut metrics,
                 )
                 .await?;
-                if let Some(loss) = loss {
+                if let Some(loss) = after.0 {
                     if tracker.observe(step, loss) {
                         save(
                             &trainer,
@@ -3658,7 +3731,7 @@ async fn train_with_flag(
                         )?;
                     }
                 }
-                loss
+                after
             }
         };
         if tracker.best().is_none() {
@@ -3676,7 +3749,7 @@ async fn train_with_flag(
         if is_root {
             training_state(step, best).save(args.out.join("training_state.json"))?;
         }
-        kept_eval_after = Some(loss);
+        kept_eval_after = Some(after);
     } else {
         save(&trainer, step, best, &adapter_path, None, None)?;
     }
@@ -3697,12 +3770,13 @@ async fn train_with_flag(
         eprintln!("metrics: {}", metrics_path.display());
     }
 
-    let eval_loss_after = match kept_eval_after {
-        Some(loss) => loss,
+    let (eval_loss_after, eval_loss_after_f32_masters) = match kept_eval_after {
+        Some(after) => after,
         None => {
             eval_after(
                 &base,
-                &trainer.model,
+                &trainer,
+                &train_params,
                 (&eval_ds, &eval_pairs),
                 dpo_beta,
                 args.eval_samples,
@@ -3806,6 +3880,8 @@ async fn train_with_flag(
         final_loss: last_loss,
         eval_loss_before,
         eval_loss_after,
+        eval_loss_before_f32_masters,
+        eval_loss_after_f32_masters,
         measured_peak_mib: peak_bytes.div_ceil(MIB),
         seconds: elapsed.as_secs_f32(),
         out_dir: args.out,
@@ -3822,34 +3898,41 @@ async fn train_with_flag(
 }
 
 /// The held-out loss after the last step, printed and logged to
-/// metrics.jsonl: `None` without `--eval-data`.
+/// metrics.jsonl, and under q8-train that of the f32 masters. Both are `None`
+/// without `--eval-data`.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "two call sites, each passing plain values of the run"
+)]
 async fn eval_after(
     base: &Loaded,
-    model: &Lfm2Model,
+    trainer: &Trainer,
+    train_params: &[ferrotensor_autograd::Tensor],
     held_out: (&Option<TextDataset>, &Option<Vec<PreferencePair>>),
     dpo_beta: f32,
     limit: usize,
     step: usize,
     metrics: &mut fs::File,
-) -> Result<Option<f32>> {
+) -> Result<(Option<f32>, Option<f32>)> {
     match held_out {
         (Some(ds), _) => {
-            let (loss, tokens) = evaluate(base, model, ds, limit).await?;
+            let eval = evaluate_held_out(base, trainer, train_params, ds, limit).await?;
             eprintln!(
-                "eval after: loss {loss:.4} ppl {:.3} ({tokens} tokens)",
-                loss.exp()
+                "eval after: loss {:.4} ppl {:.3} ({} tokens){}",
+                eval.loss,
+                eval.loss.exp(),
+                eval.tokens,
+                eval.masters_note()
             );
-            writeln!(
-                metrics,
-                "{}",
-                serde_json::json!({"step": step, "eval_loss": loss})
-            )?;
-            Ok(Some(loss))
+            writeln!(metrics, "{}", eval.row(step))?;
+            Ok((Some(eval.loss), eval.f32_masters))
         }
-        (None, Some(pairs)) => Ok(Some(dpo_eval_line(
-            base, model, pairs, dpo_beta, limit, step, "after", metrics,
-        )?)),
-        (None, None) => Ok(None),
+        (None, Some(pairs)) => {
+            let model = &trainer.model;
+            let loss = dpo_eval_line(base, model, pairs, dpo_beta, limit, step, "after", metrics)?;
+            Ok((Some(loss), None))
+        }
+        (None, None) => Ok((None, None)),
     }
 }
 
@@ -4652,6 +4735,8 @@ mod tests {
             final_loss: f32::NAN,
             eval_loss_before: None,
             eval_loss_after: Some(3.25),
+            eval_loss_before_f32_masters: None,
+            eval_loss_after_f32_masters: None,
             measured_peak_mib: 1400,
             seconds: 1.5,
             out_dir: PathBuf::from("runs/a"),
@@ -4734,6 +4819,19 @@ mod tests {
             )
         );
         assert_eq!(json["steps"], 2, "the other keys keep their place: {json}");
+        let int8 = TrainSummary {
+            eval_loss_before_f32_masters: Some(4.5),
+            eval_loss_after_f32_masters: Some(3.5),
+            ..kept
+        };
+        let json = serde_json::to_value(&int8).unwrap();
+        assert_eq!(
+            (
+                &json["eval_loss_before_f32_masters"],
+                &json["eval_loss_after_f32_masters"]
+            ),
+            (&serde_json::json!(4.5), &serde_json::json!(3.5))
+        );
     }
 
     #[test]

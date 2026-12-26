@@ -408,6 +408,38 @@ impl Trainer {
             .map_err(|e| TrainError(format!("q8-train: {e}")))
     }
 
+    /// The scope an evaluation of the weights the run trains with runs in:
+    /// inside it the trained weights are read as int8 copies of their
+    /// masters as they are now, rounded to nearest. `None` without int8
+    /// weights. A product that fails reads its f32 weight instead, so call
+    /// [`check_int8`](Self::check_int8) before using the result.
+    ///
+    /// # Errors
+    ///
+    /// When a copy cannot be redrawn.
+    pub fn int8_eval_scope(
+        &self,
+        train_params: &[Tensor],
+    ) -> Result<Option<Int8Scope>, TrainError> {
+        self.int8
+            .as_ref()
+            .map(|weights| weights.enter_nearest(&self.ctx, &self.engine, train_params))
+            .transpose()
+            .map_err(|e| TrainError(format!("q8-train: {e}")))
+    }
+
+    /// The first int8 kernel failure since the last check.
+    ///
+    /// # Errors
+    ///
+    /// That failure.
+    pub fn check_int8(&self) -> Result<(), TrainError> {
+        match self.int8.as_ref().and_then(|weights| weights.take_error()) {
+            Some(e) => Err(TrainError(format!("q8-train: {e}"))),
+            None => Ok(()),
+        }
+    }
+
     /// Train on one sequence with every target supervised.
     pub fn train_step(
         &mut self,
@@ -788,9 +820,7 @@ impl Trainer {
         stats: &mut StepStats,
     ) -> Result<(), TrainError> {
         // A failed int8 kernel left a gradient that must not be applied.
-        if let Some(e) = self.int8.as_ref().and_then(|weights| weights.take_error()) {
-            return Err(TrainError(format!("q8-train: {e}")));
-        }
+        self.check_int8()?;
         let mut grads: Vec<UnifiedTensor> = train_params
             .iter()
             .filter_map(|p| p.grad.borrow().clone())

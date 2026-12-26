@@ -439,6 +439,8 @@ mod tests {
                 final_loss: 4.25,
                 eval_loss_before: None,
                 eval_loss_after: None,
+                eval_loss_before_f32_masters: None,
+                eval_loss_after_f32_masters: None,
                 measured_peak_mib: 2900,
                 seconds: 1.5,
                 out_dir: "runs/a".into(),

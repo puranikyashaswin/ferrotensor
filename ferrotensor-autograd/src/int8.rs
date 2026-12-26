@@ -3,12 +3,13 @@
 //! The f32 weights stay the masters: the optimizer, the checkpoints and every
 //! gradient are f32. [`Int8Weights`] keeps an int8 copy of each trained weight
 //! matrix and redraws it by stochastic rounding at each optimizer step
-//! ([`Q8Train`]). While an [`Int8Scope`] lives, [`Tensor::matmul`] and
-//! [`Tensor::matmul_bt`] read that copy in the forward pass and in the input
-//! gradient. The weight gradient is the f32 product of the input and the
-//! output gradient, passed straight through to the master. Activations,
-//! gradients, looked-up tables (embeddings), norms, biases and adapters stay
-//! f32.
+//! ([`Q8Train`]); for evaluation it rounds to nearest instead
+//! ([`Int8Weights::enter_nearest`]). While an [`Int8Scope`] lives,
+//! [`Tensor::matmul`] and [`Tensor::matmul_bt`] read that copy in the forward
+//! pass and in the input gradient. The weight gradient is the f32 product of
+//! the input and the output gradient, passed straight through to the master.
+//! Activations, gradients, looked-up tables (embeddings), norms, biases and
+//! adapters stay f32.
 
 use crate::{AutogradNode, Tensor};
 use ferrotensor_backend::{
@@ -32,10 +33,20 @@ pub struct Int8Weights {
     state: Mutex<State>,
 }
 
+/// How the codes of the copies are rounded.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+enum Rounding {
+    /// To nearest, as evaluation reads them.
+    #[default]
+    Nearest,
+    /// Stochastically, with the noise of this optimizer step.
+    Step(u64),
+}
+
 #[derive(Default)]
 struct State {
-    /// The optimizer step the copies are drawn for.
-    step: u64,
+    /// How the copies are rounded now.
+    rounding: Rounding,
     /// The trained matrices: buffer address to position among the trained
     /// parameters, which names the weight's rounding noise.
     trained: HashMap<usize, u32>,
@@ -114,6 +125,33 @@ impl Int8Weights {
         trained: &[Tensor],
         step: u64,
     ) -> Result<Int8Scope, String> {
+        self.activate(ctx, engine, trained, Rounding::Step(step))
+    }
+
+    /// [`enter`](Self::enter) for evaluation: the copies are redrawn from the
+    /// masters as they are now, rounded to nearest, so the weights alone fix
+    /// what is read. The next `enter` draws its step's copies again. Not to be
+    /// called while another scope lives, which would read these copies.
+    ///
+    /// # Errors
+    ///
+    /// As [`enter`](Self::enter).
+    pub fn enter_nearest(
+        self: &Arc<Self>,
+        ctx: &WgpuContext,
+        engine: &ComputeEngine,
+        trained: &[Tensor],
+    ) -> Result<Int8Scope, String> {
+        self.activate(ctx, engine, trained, Rounding::Nearest)
+    }
+
+    fn activate(
+        self: &Arc<Self>,
+        ctx: &WgpuContext,
+        engine: &ComputeEngine,
+        trained: &[Tensor],
+        rounding: Rounding,
+    ) -> Result<Int8Scope, String> {
         {
             let mut state = self.state();
             state.trained = trained
@@ -122,11 +160,15 @@ impl Int8Weights {
                 .filter(|(_, p)| p.data.dtype == DType::FP32 && p.data.shape.len() == 2)
                 .map(|(position, p)| (address(&p.data), position as u32))
                 .collect();
-            if state.step != step {
+            // Nothing tells whether the masters moved since they were last
+            // rounded to nearest, so that rounding is drawn every time.
+            if rounding == Rounding::Nearest || state.rounding != rounding {
+                // A draw that fails half way leaves no step to be current.
+                state.rounding = Rounding::Nearest;
                 for (&stream, copy) in &state.copies {
-                    self.draw(ctx, engine, copy, step, stream)?;
+                    self.draw(ctx, engine, copy, rounding, stream)?;
                 }
-                state.step = step;
+                state.rounding = rounding;
             }
         }
         Ok(Int8Scope {
@@ -179,16 +221,24 @@ impl Int8Weights {
         ctx: &WgpuContext,
         engine: &ComputeEngine,
         copy: &Int8Copy,
-        step: u64,
+        rounding: Rounding,
         stream: u32,
     ) -> Result<(), String> {
-        let noise = Q8Noise {
-            seed: self.seed,
-            step: step as u32,
-            stream,
-        };
-        self.kernels
-            .quantize(ctx, engine, &copy.master, &copy.codes, copy.order, noise)
+        let (master, codes, order) = (&copy.master, &copy.codes, copy.order);
+        match rounding {
+            Rounding::Nearest => self
+                .kernels
+                .quantize_nearest(ctx, engine, master, codes, order),
+            Rounding::Step(step) => {
+                let noise = Q8Noise {
+                    seed: self.seed,
+                    step: step as u32,
+                    stream,
+                };
+                self.kernels
+                    .quantize(ctx, engine, master, codes, order, noise)
+            }
+        }
     }
 
     /// The int8 copy of `weight` as a product reads it, made on its first
@@ -226,7 +276,7 @@ impl Int8Weights {
             codes: Arc::clone(&codes),
             order,
         };
-        self.draw(ctx, engine, &copy, state.step, stream)?;
+        self.draw(ctx, engine, &copy, state.rounding, stream)?;
         state.copies.insert(stream, copy);
         Ok(Some(codes))
     }

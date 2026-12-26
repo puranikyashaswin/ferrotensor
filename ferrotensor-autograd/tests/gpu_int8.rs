@@ -287,6 +287,51 @@ fn copies_repeat_for_a_seed_and_step_and_change_with_either() {
     assert_ne!(drawn(&other, 0), first, "another seed");
 }
 
+/// Rounding to nearest reads the masters as they are then, whatever the seed
+/// and however often; the next step's scope reads that step's copies again,
+/// also when the step number is the one before.
+#[test]
+#[ignore = "needs a GPU"]
+fn nearest_copies_follow_the_masters_and_leave_the_steps_alone() {
+    let (ctx, engine) = gpu();
+    let net = Net::new();
+    let trained = [&net.w1, &net.w2, &net.e];
+    let drawn = |int8: &Arc<Int8Weights>, step: Option<u64>| -> Vec<f32> {
+        let weights = net.weights();
+        let _scope = match step {
+            Some(step) => int8.enter(ctx, engine, &weights, step),
+            None => int8.enter_nearest(ctx, engine, &weights),
+        }
+        .expect("enter");
+        let _ = net.forward();
+        trained.iter().flat_map(|w| dequantized(int8, w)).collect()
+    };
+    let run = Int8Weights::new(ctx, engine, 11).expect("kernels");
+    let step = drawn(&run, Some(0));
+    let nearest = drawn(&run, None);
+    assert_ne!(nearest, step, "to nearest is not the step's rounding");
+    assert_eq!(drawn(&run, Some(0)), step, "step 0 again");
+
+    // Another seed, and no step before it: the same copies.
+    let other = Int8Weights::new(ctx, engine, 12).expect("kernels");
+    assert_eq!(drawn(&other, None), nearest, "the seed plays no part");
+    assert_ne!(drawn(&other, Some(0)), step, "another seed's step");
+
+    // The masters move between two nearest roundings, with no step between;
+    // the second one follows them.
+    assert_eq!(drawn(&run, None), nearest, "to nearest again");
+    let halved: Vec<u8> = host(&net.w1.data)
+        .iter()
+        .flat_map(|v| (v * 0.5).to_le_bytes())
+        .collect();
+    net.w1.data.write_data(ctx, &halved);
+    let after = drawn(&run, None);
+    let w1 = K * H;
+    assert_ne!(after[..w1], nearest[..w1], "w1 was rounded again");
+    assert_eq!(after[w1..], nearest[w1..], "the others did not move");
+    assert_eq!(run.take_error(), None);
+}
+
 /// Only the matrices named at `enter` are read as int8, and only while the
 /// scope lives.
 #[test]
