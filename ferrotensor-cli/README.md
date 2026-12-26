@@ -553,7 +553,7 @@ budget, with no GPU run and no `--data`. It takes the shape flags of
 `pretrain` (`--params`, or `--layers`, `--hidden`, `--heads` and
 `--mlp-hidden`; `--context`, `--seq-len`, `--tokenizer`, `--vocab-size`),
 `--batch-size`, `--grad-accum`, `--checkpoint-blocks`, `--precision`,
-`--optimizer` and the budget flags of `plan`. Without `--task pretrain`,
+`--optimizer`, `--no-tie-embeddings` and the budget flags of `plan`. Without `--task pretrain`,
 `plan` is unchanged. A flag of the other task (`--model`, `--weights` and
 `--lora-rank` for pretraining; the pretraining flags above for `--task sft`)
 exits with code 2 and names the flag and the task, and a `--batch-size` or
@@ -1117,7 +1117,7 @@ disagree with the `config.json` in the tail.
 `pretrain` trains a small Llama-style model from random weights on a text
 file, with a byte-level tokenizer or a BPE tokenizer learned from the same
 file, and leaves a model directory that `generate --raw` loads. It
-is meant for learning and experiments: f32 weights, untied embeddings,
+is meant for learning and experiments: f32 weights, tied embeddings,
 training defaults that are conservative and not tuned, and no claim about
 speed or about quality beyond the CI test and the measured runs below.
 
@@ -1156,13 +1156,17 @@ In order, it
    drawn from a normal distribution with standard deviation 0.02 by a
    generator seeded with `--seed`, so a seed always gives the same model.
    The head size `--hidden / --heads` must be even and at most 128. The
-   defaults give 1,116,032 parameters. `--params SIZE` replaces those four
+   embedding table is also the output head: it is trained as one tensor on
+   the sum of both gradients and saved once, and `config.json` says
+   `tie_word_embeddings`. `--no-tie-embeddings` gives the head weights of
+   its own, as earlier versions did. The defaults give 1,082,880 parameters
+   (1,116,032 with `--no-tie-embeddings`). `--params SIZE` replaces those four
    flags: it takes `100m`, `1b`, `350M`, `1.5b` or a whole number (`k`, `m`
    and `b` in either case), from 1 million to 2 billion, and conflicts with
    `--layers`, `--hidden`, `--heads` and `--mlp-hidden`; another value, or
-   a conflict, exits with 2. The count includes the embedding and the output
-   head, 2 x vocabulary x width weights (untied, as for `init/`), so the
-   vocabulary changes the shape. The widths are the multiples of 64 from 128
+   a conflict, exits with 2. The count includes the embedding table, vocabulary
+   x width weights, once (twice with `--no-tie-embeddings`), so the vocabulary
+   changes the shape. The widths are the multiples of 64 from 128
    to 2048, tried from the one nearest to the cube root of SIZE / 0.1875
    outwards. At each width the head size is 64, the MLP is 8/3 of the width
    rounded to a multiple of 64, and the layer count (at least 2) is the one
@@ -1171,7 +1175,7 @@ In order, it
    with 2 and the message names the nearest count and the smallest count
    that can be built at that vocabulary; a smaller `--vocab-size` lowers it.
    Before training it prints one line,
-   for example `97,248,320 parameters: 10 layers, hidden 832, 13 heads, MLP 2240`
+   for example `98,794,176 parameters: 11 layers, hidden 832, 13 heads, MLP 2240`
    for `--params 100m --vocab-size 8192`;
 3. writes `--data` as token ids in `tokens.bin` (little-endian u32,
    newlines kept, the file read once; the BPE tokenizer encodes it line by
@@ -1184,6 +1188,10 @@ In order, it
 5. writes the trained weights as `model.safetensors`, linears transposed
    back to `[out, in]`. `trained_weights.safetensors` and the training state
    stay in `--out` for `--resume`.
+
+`--resume` keeps the embeddings of the run it continues tied or not, as its
+`config.json` says, whatever `--no-tie-embeddings` asks for; a run made before
+they were tied goes on with a head of its own.
 
 `--resume` continues a run in the same `--out` from its
 `trained_weights.safetensors` and training state; pass the flags of the
@@ -1295,8 +1303,21 @@ reading and counting 105.2 s, learning the merges 3.1 s, encoding 177.8 s,
 
 ### Which `--params` presets have run
 
-Only the 100m preset has run. The shapes are the ones `--params` picks at
-vocabulary 8192, with the parameter counts the model builder gives.
+Only `100m` has run, with each head. The run with a head of its own was made
+before embeddings were tied; `--no-tie-embeddings` picks its shape. The shapes
+are the ones `--params` picks at vocabulary 8192.
+
+Default (tied):
+
+| `--params` | Shape | Parameters | Run |
+|---|---|---:|---|
+| 10m | 4 layers, hidden 384, 6 heads, MLP 1024 | 10,227,072 | not yet run |
+| 100m | 11 layers, hidden 832, 13 heads, MLP 2240 | 98,794,176 | 20 steps on one NVIDIA L4 (23,034 MiB, Vulkan): f32, batch size 8, sequence length 512, a 22 MB text file with `--tokenizer bpe --vocab-size 8192`; measured peak 4,369 MiB, loss 9.16 to 5.90 |
+| 350m | 19 layers, hidden 1216, 19 heads, MLP 3264 | 348,621,120 | not yet run |
+| 1b | 28 layers, hidden 1728, 27 heads, MLP 4608 | 1,017,544,896 | not yet run |
+| 2b | 40 layers, hidden 2048, 32 heads, MLP 5440 | 2,024,966,144 | not yet run |
+
+With `--no-tie-embeddings`:
 
 | `--params` | Shape | Parameters | Run |
 |---|---|---:|---|
@@ -1306,7 +1327,7 @@ vocabulary 8192, with the parameter counts the model builder gives.
 | 1b | 27 layers, hidden 1728, 27 heads, MLP 4608 | 995,865,408 | not yet run |
 | 2b | 39 layers, hidden 2048, 32 heads, MLP 5440 | 1,991,538,688 | not yet run; refused on a 24 GB card (see below) |
 
-Two shapes near the 350m and 1b sizes ran on one A10G of an AWS g5.4xlarge, in
+Two shapes near the 350m and 1b sizes, each with a head of its own, ran on one A10G of an AWS g5.4xlarge, in
 f32 at sequence length 512 for 50 steps on the same kind of text file. They are
 not the presets. A shape of 369,685,440 parameters (32 layers, hidden 960,
 batch size 4) had a measured peak of 10,652 MiB. A shape of 1,031,700,672
@@ -1315,6 +1336,10 @@ size 1. At batch size 2 it stopped after 24 steps with a wgpu Out of Memory
 panic and exit code 101; with `--checkpoint-blocks` batch size 2 ran, with a
 measured peak of 17,946 MiB.
 
+A tied shape that is not a preset (10 layers, hidden 832, vocabulary 16,384,
+97,248,320 parameters) ran 300 steps at sequence length 256 on the L4, with
+measured peaks of 3,024 MiB in f32 and 3,273 MiB with `--precision f16-mixed`.
+
 ### The memory check
 
 Before it reads `--data`, `pretrain` counts the least GPU memory the model
@@ -1322,12 +1347,14 @@ needs: four f32 copies of every weight (the weight, its gradient and the two
 AdamW moments, 16 bytes per weight). `--optimizer muon` keeps one moment for
 each decoder projection, which is 12 bytes for those weights.
 `--precision f16-mixed` adds an f16 copy, 2 bytes, of each decoder
-projection and of the output head. Activations, the batch and temporary
+projection and of the output head. With tied embeddings the table is the
+head: it is counted once, and its f16 copy is the head's. Activations, the batch and temporary
 buffers come on top, so a run that passes the check can still run out of
 memory. When the count is larger than a known memory budget (a flag, the
 `nvidia-smi` total or the share of system RAM of a GPU that shares it),
 `pretrain` exits with 2 and the message names the needed MiB, the budget,
-where the budget came from and the largest `--params` preset that fits. The budget is read as in `plan` and `finetune`:
+where the budget came from and the largest `--params` preset that fits. The
+budget is read as in `plan` and `finetune`:
 `--memory-mib`, else `--vram-mib`, else 60% of the system RAM on a GPU that
 shares it, else the `nvidia-smi` total on an NVIDIA GPU, else an assumed
 4,096 MiB. An assumed budget never refuses and never changes a run: `pretrain` keeps
@@ -1369,7 +1396,9 @@ over 512 MiB.
   the largest `--params` preset that fits, and a shorter `--seq-len` when one
   fits. When a given `--batch-size` or `--grad-accum` is the reason, because
   the run fits without it, the message names the flag and the settings that
-  fit. `plan --task pretrain` prints the same text. `--force` trains the
+  fit. When a new run is tied and the same `--params` fits with
+  `--no-tie-embeddings`, the message says so, with the count and the budget it
+  needs. `plan --task pretrain` prints the same text. `--force` trains the
   smallest configuration anyway.
 - One stderr line says what was chosen, and after the run another line gives
   the estimated and the measured peak. With `--json` the object gains
@@ -1378,10 +1407,18 @@ over 512 MiB.
 The estimate is fitted to 13 runs of five shapes at 512 tokens on one NVIDIA
 A10G, ten without checkpointing for the fit and three with it as a check. On
 those runs it is at most 5% below and at most 10% above the measured peak.
-Other sequence lengths, other GPUs and Muon are not measured.
+Other sequence lengths, other GPUs and Muon are not in the fit. Those runs had
+an output head of their own; for tied embeddings the estimate takes the head's
+weights out. No tied run is in the fit; one was checked against it, the tied
+`100m` preset in f32 on an NVIDIA L4, where the estimate was 6.0% above the
+measured peak. At vocabulary 8192 the tied
+`--params 1b` shape has 28 layers to the untied shape's 27, and with
+`--precision f16-mixed` it needs a budget of 23,375 MiB, more than the 23,028
+MiB of an A10G, where the untied one needs 22,868 MiB.
 
 Measured on one NVIDIA A10G (23,028 MiB, Vulkan), 10 December 2026, corpus of
-2.1 MB, byte-level BPE of 8,192 tokens, `--context 512 --seq-len 512`:
+2.1 MB, byte-level BPE of 8,192 tokens, `--context 512 --seq-len 512`, with a
+head of its own (add `--no-tie-embeddings` to repeat a row):
 
 | Command | Result |
 |---|---|
@@ -1407,7 +1444,9 @@ any adapter that offers 16x16 f16 matrices with 32-wide subgroups, DX12
 included, runs it as well; Metal uses 8x8 matrices, so it stays f32. After every
 optimizer step the copies are written again from the masters on the GPU, and
 a resume or a weight load does the same. Products and sums in every matmul,
-attention and norm are f32. The embedding, the norm scales and the
+attention and norm are f32. With tied embeddings the head's copy is a copy of
+the embedding table, written again after every step like the others; the
+lookup reads the f32 table. The norm scales and the
 activations stay f32, so the activation memory does not shrink.
 
 The loss scaler (`GradScaler`) runs with the loss scaled by 65536: the loss
@@ -1450,7 +1489,8 @@ memory or the loss curve against `f32` on a real GPU.
 `--optimizer adamw` (the default) updates every weight with AdamW.
 `--optimizer muon` updates the 2-D projection weights of the decoder blocks
 (`q_proj`, `k_proj`, `v_proj`, `o_proj`, `gate_proj`, `up_proj` and
-`down_proj`) with Muon, and the embedding, the output head and the norm
+`down_proj`) with Muon, and the embedding table, the output head (the same
+tensor when tied) and the norm
 scales with AdamW (which does not decay the norm scales). The rule is the one in Keller Jordan's post
 ["Muon: An optimizer for hidden layers in neural networks"](https://kellerjordan.github.io/posts/muon/)
 (2024), with the step size of Moonshot AI's
@@ -1486,18 +1526,18 @@ tokenizer and the batches come on top). GPU memory is the f32 weights, their gra
 and the optimizer state plus activations: with AdamW two moments (16 bytes
 per parameter in all); with `--optimizer muon` the hidden matrices keep one
 momentum buffer and Newton-Schulz scratch instead. `plan` does
-not cover `pretrain`. Not included: tied embeddings and
-document boundaries (the corpus is one stream).
+not cover `pretrain`. Not included: document boundaries (the corpus is one
+stream).
 
-The CI test trains a tiny model (2 layers, hidden 64, 4 heads, context 64,
-164,544 parameters) on one sentence repeated 100 times, on software Vulkan
+The CI test trains a tiny tied model (2 layers, hidden 64, 4 heads, context 64,
+147,968 parameters) on one sentence repeated 100 times, on software Vulkan
 (llvmpipe): with `--lr 3e-3`, `--warmup-steps 20` and 150 steps the logged
-training loss fell from 3.91 at step 25 to 0.0114 at step 150 (uniform
-guessing is ln 259 = 5.56), and greedy `generate --raw` continues "the quick
-brown" with " fox jumps". This shows the path learns; it says nothing about
-quality on real text. The exported directory gives the same eval loss as
-the trained weights it came from, and loads in Transformers with the same
-loss within 1e-3.
+training loss was 4.06 at step 25 and 0.0149 at step 150 (uniform guessing is
+ln 259 = 5.56), and greedy `generate --raw` continued "the quick brown" with
+" fox jumps". This shows the path learns; it says nothing about quality on real
+text. The exported directory gives the same eval loss as the trained weights it
+came from. CI also checks that a `pretrain` export loads in Transformers with
+the loss `eval` reports, within 1e-3.
 
 On one NVIDIA A10G (16 November 2026, byte-level tokenizer, a 1 MB English text
 file built from the Alpaca training examples) the defaults (1,116,032
