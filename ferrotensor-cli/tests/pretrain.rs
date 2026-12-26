@@ -6,6 +6,7 @@
 
 mod common;
 
+use ferrotensor_loader::tokenizer::Tokenizer;
 use serde_json::Value;
 use std::path::Path;
 use std::process::{Command, Output};
@@ -1789,4 +1790,118 @@ fn held_out_splits_chat_rows_and_their_loss_mask_alike() {
     assert_eq!(mask.len(), tokens.len() / 4);
     assert_eq!(read(&split, "loss_mask.bin"), mask[..kept_tokens]);
     assert_eq!(read(&split, "held_out_mask.bin"), mask[kept_tokens..]);
+}
+
+/// The tokens of the model's BPE vocabulary that join a z and a q.
+fn merged_z_and_q(model: &Path) -> Vec<String> {
+    let tokenizer: Value =
+        serde_json::from_slice(&std::fs::read(model.join("tokenizer.json")).expect("tokenizer"))
+            .expect("tokenizer JSON");
+    let vocab = tokenizer["model"]["vocab"]
+        .as_object()
+        .expect("model.vocab");
+    vocab
+        .keys()
+        .filter(|token| token.contains("zq") || token.contains("qz"))
+        .cloned()
+        .collect()
+}
+
+/// The ids `tokens.bin` holds for `part` of a corpus, encoded a line at a
+/// time with the tokenizer of the model in `model`.
+fn encoded(model: &Path, part: &str) -> Vec<u8> {
+    let tokenizer = Tokenizer::from_file(model.join("tokenizer.json")).expect("tokenizer");
+    part.split_inclusive('\n')
+        .flat_map(|line| tokenizer.encode_continuation(line).expect("encode"))
+        .flat_map(u32::to_le_bytes)
+        .collect()
+}
+
+/// Under `--held-out`, BPE learns from the text that trains only: a pair that
+/// appears only in the held-out tail is never merged, the split falls where
+/// the last part of the text starts, and a resume splits in the same place.
+#[test]
+#[ignore = "needs a GPU"]
+fn held_out_text_does_not_teach_the_bpe_tokenizer() {
+    let dir = common::TempDir::new("pretrain-held-out-bpe");
+    let corpus = dir.path().join("corpus.txt");
+    let head = "my sister likes warm bread in winter.\n\
+                we walked along the river after lunch.\n\
+                bright stars filled the clear night sky.\n\
+                the cat sat on the mat with a hat.\n"
+        .repeat(15);
+    // Shorter than the held-out tenth, and the most frequent pair by far.
+    let tail = "zqzqzqzqzqzqzqzqzqzqzqzqzqzqzqzqzq\n".repeat(5);
+    let all = head + &tail;
+    assert!(tail.len() < held(all.len(), 0.1));
+    std::fs::write(&corpus, &all).expect("write corpus");
+    let model = dir.path().join("model");
+    let flags = [
+        "--tokenizer",
+        "bpe",
+        "--vocab-size",
+        "288",
+        "--held-out",
+        "0.1",
+    ];
+    let mut first = vec!["--max-steps", "1"];
+    first.extend_from_slice(&flags);
+    json_of(&pretrain(&corpus, &model, &first));
+    let merged = merged_z_and_q(&model);
+    assert!(
+        merged.is_empty(),
+        "learned from the held-out tail: {merged:?}"
+    );
+    let (kept, held_out) = all.split_at(all.len() - held(all.len(), 0.1));
+    let file = |name: &str| std::fs::read(model.join(name)).expect("split file");
+    assert_eq!(file("tokens.bin"), encoded(&model, kept));
+    assert_eq!(file("held_out.bin"), encoded(&model, held_out));
+
+    let mut resume = vec!["--max-steps", "2", "--resume"];
+    resume.extend_from_slice(&flags);
+    assert_eq!(json_of(&pretrain(&corpus, &model, &resume))["steps"], 2);
+    assert_eq!(file("tokens.bin"), encoded(&model, kept));
+    assert_eq!(file("held_out.bin"), encoded(&model, held_out));
+}
+
+/// With chat rows the held-out part under BPE is whole rows, and their text
+/// teaches the tokenizer nothing.
+#[test]
+#[ignore = "needs a GPU"]
+fn held_out_rows_do_not_teach_the_bpe_tokenizer() {
+    let dir = common::TempDir::new("pretrain-held-out-bpe-rows");
+    let rows = dir.path().join("rows.jsonl");
+    let odd = format!(
+        "{{\"prompt\": \"hi\", \"response\": \"{}\"}}\n",
+        "zq".repeat(100)
+    );
+    // The two odd rows are under a quarter of the text and the last of it.
+    std::fs::write(&rows, chat_rows(50) + &odd.repeat(2)).expect("write rows");
+    let model = dir.path().join("model");
+    json_of(&pretrain(
+        &rows,
+        &model,
+        &[
+            "--max-steps",
+            "1",
+            "--tokenizer",
+            "bpe",
+            "--vocab-size",
+            "280",
+            "--held-out",
+            "0.25",
+        ],
+    ));
+    let merged = merged_z_and_q(&model);
+    assert!(
+        merged.is_empty(),
+        "learned from the held-out rows: {merged:?}"
+    );
+    let file = |name: &str| std::fs::read(model.join(name)).expect("split file");
+    // The held-out part starts with a row: <|im_start|> is the second id
+    // from the end of the vocabulary.
+    let held_out = file("held_out.bin");
+    assert_eq!(held_out[..4], (280u32 - 2).to_le_bytes());
+    assert_eq!(file("held_out_mask.bin").len(), held_out.len() / 4);
+    assert_eq!(file("loss_mask.bin").len(), file("tokens.bin").len() / 4);
 }

@@ -1186,7 +1186,11 @@ refused. A run that stops early (Ctrl-C, a crash) leaves no
 step.
 `--held-out FRACTION` (above 0, below 1) takes that part of the tokens from
 the end of the text, writes it to `held_out.bin` (chat rows: the mask to
-`held_out_mask.bin`) and keeps it out of training. The loss on it is reported
+`held_out_mask.bin`) and keeps it out of training. With `--tokenizer bpe` the
+split is made before the tokenizer is learned, so it learns from the training
+part only: the part held out is then the last `FRACTION` of the text's bytes,
+or for chat rows the last whole rows that hold at least that part of the rows'
+text. The loss on it is reported
 before training, every `--eval-every N` steps (0, the default: not during
 training) and at the end, over at most `--eval-samples` windows (default 64)
 of `--seq-len` tokens, as `eval_loss` in `metrics.jsonl` and as

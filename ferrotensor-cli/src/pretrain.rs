@@ -349,7 +349,9 @@ pub struct PretrainArgs {
     precision: Precision,
     /// Keep this fraction of the text (above 0, below 1), taken from its end,
     /// out of training, and report the loss on it before training, every
-    /// --eval-every steps and at the end. --resume needs the same value.
+    /// --eval-every steps and at the end. With --tokenizer bpe the split is
+    /// made in the text (chat rows: between rows), so the tokenizer learns
+    /// from the training part only. --resume needs the same value.
     #[arg(long, value_name = "FRACTION", allow_negative_numbers = true)]
     held_out: Option<f32>,
     /// Report the held-out loss every N optimizer steps too (0: only before
@@ -1158,8 +1160,8 @@ pub async fn run(mut args: PretrainArgs) -> Result<()> {
     if let Some(note) = plain_text_note(&args.data, mode) {
         eprintln!("{note}");
     }
-    tokenize_corpus(&args, &size)?;
-    hold_out(&args, seq_len)?;
+    let split = tokenize_corpus(&args, &size)?;
+    hold_out(&args, seq_len, split)?;
 
     let summary = train(train_args(&args, seq_len, &settings)).await.map_err(
         |e| -> Box<dyn std::error::Error> {
@@ -1215,7 +1217,11 @@ pub async fn run(mut args: PretrainArgs) -> Result<()> {
 /// resuming (a resume checks the saved tokenizer against the flags instead),
 /// and encodes the corpus into `tokens.bin`; chat rows also write
 /// `loss_mask.bin`.
-fn tokenize_corpus(args: &PretrainArgs, size: &LlamaSize) -> Result<()> {
+///
+/// Under `--held-out` BPE learns from the part that trains only, so the split
+/// is found in the text; the return value is then the number of tokens before
+/// the held-out part.
+fn tokenize_corpus(args: &PretrainArgs, size: &LlamaSize) -> Result<Option<u64>> {
     if mode_of(args)? == DataMode::Rows {
         return tokenize_rows(args, size);
     }
@@ -1233,16 +1239,26 @@ fn tokenize_corpus(args: &PretrainArgs, size: &LlamaSize) -> Result<()> {
             ))
         })?),
     };
+    // Where the held-out part of the text starts, for BPE to stop before it.
+    let cut = bpe_text
+        .zip(args.held_out)
+        .map(|(text, fraction)| held_out_start(text, fraction));
     if !args.resume {
         let tokenizer = match bpe_text {
             None => byte_level_tokenizer_json(),
             Some(text) => {
-                let learned = train_byte_level_bpe(text, size.vocab)
+                let training = &text[..cut.unwrap_or(text.len())];
+                let learned = train_byte_level_bpe(training, size.vocab)
                     .map_err(|e| unmet(format!("--vocab-size {}: {e}", size.vocab)))?;
                 eprintln!(
-                    "bpe:    {} tokens learned from {}",
+                    "bpe:    {} tokens learned from {}{}",
                     size.vocab,
-                    args.data.display()
+                    args.data.display(),
+                    if cut.is_some() {
+                        ", without its held-out part"
+                    } else {
+                        ""
+                    }
                 );
                 learned
             }
@@ -1261,6 +1277,7 @@ fn tokenize_corpus(args: &PretrainArgs, size: &LlamaSize) -> Result<()> {
     }
 
     let tokens_path = args.out.join("tokens.bin");
+    let mut split = None;
     let token_count = match bpe_text {
         None => {
             let mut file = BufWriter::new(File::create(&tokens_path)?);
@@ -1276,9 +1293,12 @@ fn tokenize_corpus(args: &PretrainArgs, size: &LlamaSize) -> Result<()> {
         }
         Some(text) => {
             let mut file = BufWriter::new(File::create(&tokens_path)?);
-            let count =
-                write_line_ids(&mut file, text, |line| tokenizer.encode_continuation(line))?;
+            let (training, held) = text.split_at(cut.unwrap_or(text.len()));
+            let encode = |line: &str| tokenizer.encode_continuation(line);
+            let before = write_line_ids(&mut file, training, encode)?;
+            let count = before + write_line_ids(&mut file, held, encode)?;
             sync_writer(file)?;
+            split = cut.map(|_| before as u64);
             count
         }
     };
@@ -1288,19 +1308,57 @@ fn tokenize_corpus(args: &PretrainArgs, size: &LlamaSize) -> Result<()> {
         args.data.display(),
         tokens_path.display()
     );
-    Ok(())
+    Ok(split)
+}
+
+/// Where the last `fraction` of `text`, in bytes, starts, moved back to a
+/// character boundary.
+fn held_out_start(text: &str, fraction: f32) -> usize {
+    let held = (text.len() as f64 * f64::from(fraction)) as usize;
+    let mut start = text.len().saturating_sub(held);
+    while !text.is_char_boundary(start) {
+        start -= 1;
+    }
+    start
+}
+
+/// How many rows of `data` train when BPE and `--held-out` split them: all but
+/// the last ones, which together hold at least the last `fraction` of the
+/// rows' text.
+fn training_rows(
+    data: &Path,
+    json_array: bool,
+    fraction: f32,
+) -> std::result::Result<usize, DataFileError> {
+    let mut sizes = Vec::new();
+    for_each_chat_row(data, json_array, |row| {
+        let size: usize = row.turns().iter().map(|(_, text)| text.len()).sum();
+        sizes.push(size as u64);
+        Ok(())
+    })?;
+    let total: u64 = sizes.iter().sum();
+    let training = total - (total as f64 * f64::from(fraction)) as u64;
+    let mut before = 0;
+    Ok(sizes
+        .iter()
+        .take_while(|&&size| {
+            before += size;
+            before <= training
+        })
+        .count())
 }
 
 /// Under `--held-out`, moves the last part of the tokens [`tokenize_corpus`]
 /// wrote (and of their mask, for chat rows) into the files evaluation reads,
-/// so training never sees it.
+/// so training never sees it. `split` is the number of tokens that train when
+/// the tokenizer's own split decided it.
 ///
 /// # Errors
 ///
 /// An exit-code-2 error when either part is shorter than one window of
 /// `seq_len` tokens, or when a resume does not hold out what the first run
 /// did.
-fn hold_out(args: &PretrainArgs, seq_len: usize) -> Result<()> {
+fn hold_out(args: &PretrainArgs, seq_len: usize, split: Option<u64>) -> Result<()> {
     let held_path = args.out.join(HELD_OUT_FILE);
     let Some(fraction) = args.held_out else {
         if args.resume && held_path.exists() {
@@ -1313,7 +1371,10 @@ fn hold_out(args: &PretrainArgs, seq_len: usize) -> Result<()> {
     };
     let tokens_path = args.out.join("tokens.bin");
     let total = fs::metadata(&tokens_path)?.len() / 4;
-    let held = (total as f64 * f64::from(fraction)) as u64;
+    let held = split.map_or_else(
+        || (total as f64 * f64::from(fraction)) as u64,
+        |training| total - training,
+    );
     let kept = total - held;
     if held.min(kept) < seq_len as u64 {
         return Err(unmet(format!(
@@ -1368,21 +1429,31 @@ fn count_row_words(corpus: &mut BpeCorpus, row: &ChatRow) -> std::result::Result
 // merges, once to render them), so a `.jsonl` file is never held in memory. A `.json` array is
 // different: it is read whole, on both passes. Naming the line of a row that does not encode
 // reads the file once more.
-fn tokenize_rows(args: &PretrainArgs, size: &LlamaSize) -> Result<()> {
+fn tokenize_rows(args: &PretrainArgs, size: &LlamaSize) -> Result<Option<u64>> {
     let json_array = args
         .data
         .extension()
         .and_then(|e| e.to_str())
         .is_some_and(|e| e.eq_ignore_ascii_case("json"));
     let read_error = |e: DataFileError| data_failure(&args.data, e);
+    // Under --held-out BPE learns from the rows that train, and the held-out
+    // part is the whole rows after them.
+    let training = match args.held_out {
+        Some(fraction) if args.tokenizer == TokenizerKind::Bpe => {
+            Some(training_rows(&args.data, json_array, fraction).map_err(read_error)?)
+        }
+        _ => None,
+    };
     if !args.resume {
         let learn = args.tokenizer == TokenizerKind::Bpe;
         let mut corpus = BpeCorpus::default();
         let started = Instant::now();
+        let mut at = 0;
         let rows = for_each_chat_row(&args.data, json_array, |row| {
-            if learn {
+            if learn && training.is_none_or(|training| at < training) {
                 count_row_words(&mut corpus, &row)?;
             }
+            at += 1;
             Ok(())
         })
         .map_err(read_error)?;
@@ -1411,7 +1482,8 @@ fn tokenize_rows(args: &PretrainArgs, size: &LlamaSize) -> Result<()> {
                 ))
             })?;
             eprintln!(
-                "bpe:    {merged} tokens learned from the text of {rows} rows, plus the 2 ChatML tokens, in {:.1}s",
+                "bpe:    {merged} tokens learned from the text of {} rows, plus the 2 ChatML tokens, in {:.1}s",
+                training.unwrap_or(rows),
                 started.elapsed().as_secs_f64()
             );
             learned
@@ -1437,6 +1509,8 @@ fn tokenize_rows(args: &PretrainArgs, size: &LlamaSize) -> Result<()> {
     let mut token_file = BufWriter::new(File::create(&tokens_path)?);
     let mut mask_file = BufWriter::new(File::create(&mask_path)?);
     let (mut total, mut supervised) = (0usize, 0usize);
+    // The tokens before the first held-out row.
+    let mut split = None;
     let started = Instant::now();
     const ROW_BATCH: usize = 512;
     let mut batch: Vec<ChatRow> = Vec::with_capacity(ROW_BATCH);
@@ -1450,7 +1524,10 @@ fn tokenize_rows(args: &PretrainArgs, size: &LlamaSize) -> Result<()> {
             Ok((tokens, mask))
         })
         .map_err(|(at, e)| row_error(&args.data, json_array, written + at, e))?;
-        for (tokens, mask) in &encoded {
+        for (row, (tokens, mask)) in (written..).zip(&encoded) {
+            if training == Some(row) {
+                split = Some(total as u64);
+            }
             write_u32_le(&mut token_file, tokens)?;
             mask_file.write_all(mask)?;
             total += tokens.len();
@@ -1495,7 +1572,8 @@ fn tokenize_rows(args: &PretrainArgs, size: &LlamaSize) -> Result<()> {
         mask_path.display(),
         started.elapsed().as_secs_f64(),
     );
-    Ok(())
+    // With no row after them, every token trains.
+    Ok(training.map(|_| split.unwrap_or(total as u64)))
 }
 
 /// Writes `tokenizer` into `--out` and [`INIT_DIR`], and a random model of
