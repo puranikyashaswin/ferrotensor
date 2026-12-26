@@ -8,7 +8,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- `ferrotensor pretrain --no-tie-embeddings` gives the output head weights of its own, and `plan --task pretrain --no-tie-embeddings` plans that model.
+- `ferrotensor-graph`: `Linear::shared` makes a head that reads a trainable embedding table as its transpose, and `Lfm2ModelBuilder::with_shared_head` builds a model without `lm_head.weight` that way.
+- `ferrotensor-trainer` (`pretrain`): `write_random_tied_llama` and `LlamaSize::tied_parameters`.
 - `ferrotensor-backend` and `ferrotensor-autograd`: a persistent loop that runs K steps of RMSNorm, a linear or gated update, an activation and an optional residual on a state inside one kernel and writes the last state once (`ComputeEngine::sram_loop_check`, `sram_loop_forward`, `sram_loop_backward` and `sram_loop_backward_is_parallel`, `Tensor::sram_loop`, with `LoopSpec`, `LoopWeights`, `LoopGrads`, `LoopAct` and `SramLoopError`). The backward recomputes the states, so its memory does not grow with K. A row has a multiple of 4 values and must fit in workgroup memory; a call with many rows is split over several dispatches. On the tape, a call the kernels do not take, or whose backward would run only a few rows at a time, runs as the ordinary ops. `bench_sram_loop` in `benchmarks/` times the loop against K separate dispatches and against the ordinary ops.
+
+### Changed
+- `ferrotensor pretrain` ties the embedding table and the output head by default: one tensor, trained on the sum of both gradients, saved once, with `tie_word_embeddings` true in `config.json`. A model has vocabulary x width fewer parameters, and `--params` picks other shapes: at vocabulary 8192, `--params 100m` builds 11 layers where it built 10. `--resume` of an earlier run keeps its head.
+- The memory check and `plan --task pretrain` count a tied table once. At vocabulary 8192 `--params 1b --precision f16-mixed` is now estimated to need 23,375 MiB, so on a 23,028 MiB budget it is refused; with `--no-tie-embeddings` it needs 22,868 MiB as before. The refusal of a new tied `--params` run that fits with `--no-tie-embeddings` says so.
+- A checkpoint of a tied full training run holds no `lm_head.weight`. `train --resume`, `--lora` and the other commands that read it apply the table to the head.
 
 ## [0.7.6] - 2026-12-26
 
