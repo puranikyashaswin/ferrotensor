@@ -30,6 +30,7 @@ pub mod checkpoint;
 pub mod classify;
 pub mod data;
 pub mod demo;
+pub mod digest;
 pub mod distributed;
 pub mod dpo;
 pub mod gguf;

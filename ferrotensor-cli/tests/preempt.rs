@@ -578,3 +578,35 @@ fn a_checkpoint_without_a_position_still_resumes() {
     let summary: serde_json::Value = serde_json::from_str(&done.stdout).expect("summary");
     assert_eq!(summary["steps"], 60);
 }
+
+/// Another run's adapter and `.state.json` beside the state file of this one,
+/// whose save did not replace them: the resume says so, exits 2 and changes
+/// nothing.
+#[test]
+#[ignore = "needs a GPU"]
+fn a_resume_beside_files_of_another_run_changes_nothing() {
+    let fixture = Fixture::new("preempt-foreign");
+    let saved_by = |out: &str, step: usize| {
+        let stopped = preempt(&refs(&fixture.args("train", out, &[])), step, &["TERM"]);
+        stopped["saved"].as_str().expect("the file").to_string()
+    };
+    let saved = saved_by("ours", 2);
+    let other = saved_by("theirs", 4);
+    let state = format!("{saved}.state.json");
+    std::fs::copy(&other, &saved).expect("copy the adapter");
+    std::fs::copy(format!("{other}.state.json"), &state).expect("copy the record");
+    let files = || [&saved, &state].map(|path| std::fs::read(path).expect("a file"));
+    let before = files();
+
+    let mut resumed = fixture.args("train", "ours", &[]);
+    resumed.extend(["--resume".to_string(), saved.clone()]);
+    let done = Running::start(&refs(&resumed)).finish();
+    assert_eq!(done.status.code(), Some(2), "{}", done.stderr);
+    let report: serde_json::Value = serde_json::from_str(&done.stdout)
+        .unwrap_or_else(|e| panic!("{e}: {}\n{}", done.stdout, done.stderr));
+    let error = report["error"].as_str().expect("the error");
+    let named = format!("does not match {saved} and {state}. Nothing was changed.");
+    assert!(error.contains(&named), "{error}");
+    assert!(error.contains(&format!("move {state} away")), "{error}");
+    assert_eq!(files(), before);
+}

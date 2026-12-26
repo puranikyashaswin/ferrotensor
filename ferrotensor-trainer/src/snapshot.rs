@@ -9,10 +9,12 @@
 //! accumulation window (`g/`) and, in its header, the rest. Its rename is the
 //! commit. The adapter and `.state.json` files are written after it, and
 //! [`finish_interrupted_save`] rewrites them from it when the process was
-//! killed in between.
+//! killed in between. The header records what the save found at those two
+//! paths, so that files put there later are not taken for leftovers of a kill.
 
 use std::collections::HashMap;
 use std::error::Error;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::thread::JoinHandle;
 
@@ -25,6 +27,7 @@ use crate::checkpoint::{
     write_adapter, write_json, write_safetensors, HostTensors, KeepBestState, KeptBest,
     LoraMetadata, TrainingCheckpoint, TrainingState,
 };
+use crate::digest::Digest;
 use crate::scaler::GradScalerCheckpoint;
 use crate::stall::StallCounts;
 use crate::{mean_loss, DeferredStats, StepStats, TrainError, Trainer};
@@ -33,14 +36,21 @@ use crate::{mean_loss, DeferredStats, StepStats, TrainError, Trainer};
 const HEADER_KEY: &str = "ferrotensor_snapshot";
 /// The version of [`Header`] this build writes and reads.
 const VERSION: u32 = 1;
+/// The metadata key of the adapter file that names the save which wrote it.
+const SAVE_ID_KEY: &str = "ferrotensor_save_id";
 
 /// What the state file records besides its tensors.
 #[derive(Serialize, Deserialize)]
 struct Header {
     version: u32,
-    /// Also written into `.state.json`, so a resume can tell whether the
-    /// files are of one save.
+    /// Also written into `.state.json` and the adapter, so a resume can tell
+    /// whether the files are of one save.
     save_id: String,
+    /// What this save found at the adapter and `.state.json` paths (see
+    /// [`adapter_identity`] and [`record_identity`]). A resume completes the
+    /// save only over these.
+    replaced_adapter: Option<String>,
+    replaced_state: Option<String>,
     /// The `.state.json` record, without moment values.
     checkpoint: TrainingCheckpoint,
     trainer: TrainerState,
@@ -297,8 +307,8 @@ impl Trainer {
 }
 
 /// Writes `snapshot` to the files of `target`. From the moment the state file
-/// is renamed into place, a resume gets this checkpoint, whatever happens to
-/// the files written after it.
+/// is renamed into place, a resume gets this checkpoint, also when the process
+/// is killed before the files after it are written.
 ///
 /// # Errors
 /// A file that cannot be written.
@@ -313,9 +323,14 @@ pub fn write_checkpoint(snapshot: &Snapshot, target: &CheckpointTarget) -> Resul
 
 fn write_files(snapshot: &Snapshot, target: &CheckpointTarget) -> Result<(), Box<dyn Error>> {
     let since_1970 = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?;
+    let save_id = format!("{}-{}", since_1970.as_nanos(), std::process::id());
+    let mut adapter = target.metadata.to_map();
+    adapter.insert(SAVE_ID_KEY.to_string(), save_id.clone());
     let header = Header {
         version: VERSION,
-        save_id: format!("{}-{}", since_1970.as_nanos(), std::process::id()),
+        save_id,
+        replaced_adapter: adapter_identity(&target.adapter)?,
+        replaced_state: record_identity(&target.state)?,
         checkpoint: TrainingCheckpoint {
             training_state: target.training_state.clone(),
             optimizer_state: snapshot.optimizer.as_ref().map(light_state),
@@ -324,7 +339,7 @@ fn write_files(snapshot: &Snapshot, target: &CheckpointTarget) -> Result<(), Box
         },
         trainer: snapshot.trainer.clone(),
         position: target.position.clone(),
-        adapter: target.metadata.to_map(),
+        adapter,
         kept: target.kept.map(|k| (k.step, k.eval_loss.to_bits())),
     };
     write_state_file(&moments_path(&target.state), &header, snapshot)?;
@@ -434,54 +449,119 @@ fn read_state_file(path: &Path) -> Result<Option<StateFile>, Box<dyn Error>> {
     }))
 }
 
-/// The id and step of a `.state.json` file. A file written by an older release
-/// has no id.
-struct Stamp {
-    save_id: Option<String>,
-    step: u64,
+/// How a save that wrote `save_id` is recorded.
+fn save_identity(save_id: &str) -> String {
+    format!("save:{save_id}")
 }
 
-/// The [`Stamp`] of the file at `path`, `None` when it does not exist.
-fn read_stamp(path: &Path) -> Result<Option<Stamp>, Box<dyn Error>> {
+/// How a file without a save id is recorded: an older release wrote it, or the
+/// start of a PiSSA run.
+fn bytes_identity(bytes: &[u8]) -> String {
+    let mut digest = Digest::default();
+    digest.write(bytes);
+    format!("bytes:{:016x}", digest.finish())
+}
+
+/// What the adapter file at `path` is: the save that wrote it, else its bytes,
+/// and `None` when there is no file. A save id is read from the header alone,
+/// so that a save does not read the tensors it is about to replace.
+fn adapter_identity(path: &Path) -> std::io::Result<Option<String>> {
     if !path.is_file() {
         return Ok(None);
     }
-    let json: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(path)?)?;
-    Ok(Some(Stamp {
-        save_id: json["save_id"].as_str().map(str::to_string),
-        step: json["training_state"]["step"].as_u64().unwrap_or(0),
-    }))
+    let mut file = std::fs::File::open(path)?;
+    let length = file.metadata()?.len();
+    if length >= 8 {
+        let mut size = [0; 8];
+        file.read_exact(&mut size)?;
+        let size = u64::from_le_bytes(size);
+        if size <= length - 8 {
+            let mut header = Vec::new();
+            file.take(size).read_to_end(&mut header)?;
+            if let Ok(header) = serde_json::from_slice::<serde_json::Value>(&header) {
+                if let Some(id) = header["__metadata__"][SAVE_ID_KEY].as_str() {
+                    return Ok(Some(save_identity(id)));
+                }
+            }
+        }
+    }
+    Ok(Some(bytes_identity(&std::fs::read(path)?)))
+}
+
+/// What the `.state.json` file at `path` is, as [`adapter_identity`].
+fn record_identity(path: &Path) -> std::io::Result<Option<String>> {
+    if !path.is_file() {
+        return Ok(None);
+    }
+    let bytes = std::fs::read(path)?;
+    // A file that is not JSON was written by no save: its bytes identify it.
+    if let Ok(record) = serde_json::from_slice::<serde_json::Value>(&bytes) {
+        if let Some(id) = record["save_id"].as_str() {
+            return Ok(Some(save_identity(id)));
+        }
+    }
+    Ok(Some(bytes_identity(&bytes)))
+}
+
+/// What [`finish_interrupted_save`] found beside a state file.
+#[derive(Debug, PartialEq, Eq)]
+pub enum SaveState {
+    /// The files are of one save, or no state file records one.
+    Whole,
+    /// A save was cut short; the adapter and `.state.json` were written from
+    /// the state file.
+    Completed,
+    /// The adapter or `.state.json` is neither what the save of the state file
+    /// replaced nor what it wrote. Nothing was changed. The text names them.
+    Mismatched(String),
 }
 
 /// Completes a save that was killed after its state file was renamed into
 /// place, by rewriting the adapter and `.state.json` from that file. Call it
-/// before reading either. Returns whether it had to.
+/// before reading either. A file that the save did not leave there, or that it
+/// did not replace, is never written over.
 ///
 /// # Errors
 /// A state file or `.state.json` that cannot be read, or a failed write.
-pub fn finish_interrupted_save(adapter: &Path, state: &Path) -> Result<bool, String> {
-    let run = || -> Result<bool, Box<dyn Error>> {
+pub fn finish_interrupted_save(adapter: &Path, state: &Path) -> Result<SaveState, String> {
+    let run = || -> Result<SaveState, Box<dyn Error>> {
         let file = moments_path(state);
         if !file.is_file() {
-            return Ok(false);
+            return Ok(SaveState::Whole);
         }
         let Some(StateFile {
             header, weights, ..
         }) = read_state_file(&file)?
         else {
-            return Ok(false);
+            return Ok(SaveState::Whole);
         };
-        match read_stamp(state)? {
-            Some(Stamp {
-                save_id: Some(id), ..
-            }) if id == header.save_id => return Ok(false),
-            // Written by an older release from a later step than this state
-            // file: a later save, not a half-finished one.
-            Some(Stamp {
-                save_id: None,
-                step,
-            }) if step > header.checkpoint.training_state.step as u64 => return Ok(false),
-            _ => {}
+        let written = Some(save_identity(&header.save_id));
+        let record = record_identity(state)?;
+        if record == written {
+            return Ok(SaveState::Whole);
+        }
+        // A kill leaves each file as the save found it or as it wrote it.
+        let found = adapter_identity(adapter)?;
+        let adapter_other = found != header.replaced_adapter && found != written;
+        let state_other = record != header.replaced_state;
+        let other: Vec<String> = [
+            (adapter, adapter_other, found.is_none()),
+            (state, state_other, record.is_none()),
+        ]
+        .into_iter()
+        .filter(|(_, other, _)| *other)
+        .map(|(path, _, missing)| {
+            let note = if missing { " (missing)" } else { "" };
+            format!("{}{note}", path.display())
+        })
+        .collect();
+        if !other.is_empty() {
+            return Ok(SaveState::Mismatched(format!(
+                "{} holds the save of step {}, which does not match {}",
+                file.display(),
+                header.checkpoint.training_state.step,
+                other.join(" and ")
+            )));
         }
         write_adapter(
             adapter,
@@ -490,7 +570,7 @@ pub fn finish_interrupted_save(adapter: &Path, state: &Path) -> Result<bool, Str
             header.kept(),
         )?;
         write_state_json(state, &header)?;
-        Ok(true)
+        Ok(SaveState::Completed)
     };
     run().map_err(|e| format!("cannot complete the save of {}: {e}", adapter.display()))
 }
@@ -513,10 +593,7 @@ pub fn read_state(state: &Path) -> Result<Option<SavedRun>, String> {
         else {
             return Ok(None);
         };
-        let same_save = matches!(
-            read_stamp(state)?,
-            Some(Stamp { save_id: Some(id), .. }) if id == header.save_id
-        );
+        let same_save = record_identity(state)? == Some(save_identity(&header.save_id));
         Ok(same_save.then_some(SavedRun {
             trainer: header.trainer,
             gradients,
@@ -704,84 +781,160 @@ mod tests {
         assert_eq!(run.position, target.position);
         let progress = TrainingState::load(dir.0.join("training_state.json")).unwrap();
         assert_eq!(progress.step, 4);
-        assert!(!finish_interrupted_save(&target.adapter, &target.state).unwrap());
+        assert_eq!(finish(&target), SaveState::Whole);
 
         // The layout of 0.7.6: moments without a header, `.state.json` without
         // an id. It has no saved run, and nothing is rewritten.
         loaded.save(&target.state).unwrap();
         assert!(read_state(&target.state).unwrap().is_none());
-        assert!(!finish_interrupted_save(&target.adapter, &target.state).unwrap());
+        assert_eq!(finish(&target), SaveState::Whole);
         let again = TrainingCheckpoint::load(&target.state).unwrap();
         assert_eq!(json(&again.optimizer_state), json(&written.optimizer));
     }
 
+    fn finish(target: &CheckpointTarget) -> SaveState {
+        finish_interrupted_save(&target.adapter, &target.state).unwrap()
+    }
+
+    fn read(path: &Path) -> Vec<u8> {
+        std::fs::read(path).unwrap()
+    }
+
     /// The state file is renamed into place first. A kill after that rename
-    /// leaves the adapter and `.state.json` of the save before, or neither.
+    /// leaves the adapter and `.state.json` of the save before, a kill after
+    /// the adapter's rename leaves `.state.json` alone behind, and a kill of
+    /// the first save of a run leaves neither file.
     #[test]
     fn a_save_cut_short_after_the_state_file_is_completed() {
         let dir = Dir::new("cut");
-        let newer = Dir::new("cut-newer");
-        let old = target(&dir.0, 4, None);
-        write_checkpoint(&snapshot(1.5, 4), &old).unwrap();
-        let next = snapshot(2.5, 5);
         let kept = KeptBest {
             step: 5,
             eval_loss: 0.25,
         };
-        let new = target(&newer.0, 5, Some(kept));
+        let old = target(&dir.0, 4, None);
+        let new = target(&dir.0, 5, Some(kept));
+        let next = snapshot(2.5, 5);
+        let completed = || {
+            assert!(
+                read_state(&new.state).unwrap().is_none(),
+                "the .state.json is of another save"
+            );
+            assert_eq!(finish(&new), SaveState::Completed);
+            let adapter = load_lora_checkpoint(&new.adapter).unwrap();
+            assert_eq!(adapter.tensors, next.weights);
+            assert_eq!(read_kept_best(&new.adapter).unwrap(), Some(kept));
+            let loaded = TrainingCheckpoint::load(&new.state).unwrap();
+            assert_eq!(loaded.training_state.step, 5);
+            assert_eq!(json(&loaded.optimizer_state), json(&next.optimizer));
+            let run = read_state(&new.state).unwrap().expect("a saved run");
+            assert_eq!(run.trainer, next.trainer);
+            assert_eq!(finish(&new), SaveState::Whole, "once is enough");
+        };
+        for cut in [
+            &[new.adapter.as_path(), new.state.as_path()][..],
+            &[new.state.as_path()],
+        ] {
+            write_checkpoint(&snapshot(1.5, 4), &old).unwrap();
+            let before: Vec<Vec<u8>> = cut.iter().map(|path| read(path)).collect();
+            write_checkpoint(&next, &new).unwrap();
+            for (path, bytes) in cut.iter().zip(before) {
+                std::fs::write(path, bytes).unwrap();
+            }
+            completed();
+        }
+
+        for path in [&new.adapter, &new.state, &moments_path(&new.state)] {
+            std::fs::remove_file(path).unwrap();
+        }
         write_checkpoint(&next, &new).unwrap();
-        std::fs::copy(moments_path(&new.state), moments_path(&old.state)).unwrap();
-
-        assert!(
-            read_state(&old.state).unwrap().is_none(),
-            "the .state.json is of another save"
-        );
-        assert!(finish_interrupted_save(&old.adapter, &old.state).unwrap());
-        let adapter = load_lora_checkpoint(&old.adapter).unwrap();
-        assert_eq!(adapter.tensors, next.weights);
-        assert_eq!(read_kept_best(&old.adapter).unwrap(), Some(kept));
-        let loaded = TrainingCheckpoint::load(&old.state).unwrap();
-        assert_eq!(loaded.training_state.step, 5);
-        assert_eq!(json(&loaded.optimizer_state), json(&next.optimizer));
-        let run = read_state(&old.state).unwrap().expect("a saved run");
-        assert_eq!(run.trainer, next.trainer);
-        assert!(
-            !finish_interrupted_save(&old.adapter, &old.state).unwrap(),
-            "once is enough"
-        );
-
-        // The first save of a run, cut at the same place.
-        std::fs::remove_file(&old.adapter).unwrap();
-        std::fs::remove_file(&old.state).unwrap();
-        assert!(finish_interrupted_save(&old.adapter, &old.state).unwrap());
-        assert_eq!(
-            load_lora_checkpoint(&old.adapter).unwrap().tensors,
-            next.weights
-        );
+        std::fs::remove_file(&new.adapter).unwrap();
+        std::fs::remove_file(&new.state).unwrap();
+        completed();
     }
 
-    /// A `.state.json` without an id was written by 0.7.6 or earlier: at a
-    /// later step it is a save of its own and stays, at an earlier one the
-    /// state file is newer.
+    /// Files of 0.7.6 have no save id and are told apart by their bytes: the
+    /// save that was replacing them completes over them, and over no others.
     #[test]
-    fn a_later_save_of_an_older_release_is_left_alone() {
+    fn files_of_an_older_release_are_replaced_only_by_the_save_that_found_them() {
         let dir = Dir::new("older");
-        let target = target(&dir.0, 4, None);
-        write_checkpoint(&snapshot(1.5, 4), &target).unwrap();
-        let mut legacy: serde_json::Value =
-            serde_json::from_str(&std::fs::read_to_string(&target.state).unwrap()).unwrap();
-        assert!(legacy.as_object_mut().unwrap().remove("save_id").is_some());
+        let old = target(&dir.0, 4, None);
+        let written = snapshot(1.5, 4);
+        write_checkpoint(&written, &old).unwrap();
+        // The layout of 0.7.6, with no id in any file.
+        TrainingCheckpoint::load(&old.state)
+            .unwrap()
+            .save(&old.state)
+            .unwrap();
+        let metadata = Some(old.metadata.to_map());
+        write_adapter(&old.adapter, &written.weights, metadata, None).unwrap();
+        let before = [read(&old.adapter), read(&old.state)];
 
-        legacy["training_state"]["step"] = 6.into();
-        std::fs::write(&target.state, legacy.to_string()).unwrap();
-        assert!(!finish_interrupted_save(&target.adapter, &target.state).unwrap());
-        assert!(read_state(&target.state).unwrap().is_none());
+        let new = target(&dir.0, 5, None);
+        let next = snapshot(2.5, 5);
+        write_checkpoint(&next, &new).unwrap();
+        std::fs::write(&new.adapter, &before[0]).unwrap();
+        std::fs::write(&new.state, &before[1]).unwrap();
+        assert_eq!(finish(&new), SaveState::Completed);
+        assert_eq!(
+            load_lora_checkpoint(&new.adapter).unwrap().tensors,
+            next.weights
+        );
+        let loaded = TrainingCheckpoint::load(&new.state).unwrap();
+        assert_eq!(loaded.training_state.step, 5);
 
-        legacy["training_state"]["step"] = 2.into();
-        std::fs::write(&target.state, legacy.to_string()).unwrap();
-        assert!(finish_interrupted_save(&target.adapter, &target.state).unwrap());
-        let loaded = TrainingCheckpoint::load(&target.state).unwrap();
-        assert_eq!(loaded.training_state.step, 4);
+        // A later step of another 0.7.6 run, put beside the next save.
+        write_checkpoint(&snapshot(3.5, 6), &target(&dir.0, 6, None)).unwrap();
+        let mut record: serde_json::Value = serde_json::from_slice(&before[1]).unwrap();
+        record["training_state"]["step"] = 9.into();
+        std::fs::write(&new.state, record.to_string()).unwrap();
+        assert!(matches!(finish(&new), SaveState::Mismatched(_)));
+        assert_eq!(read(&new.state), record.to_string().into_bytes());
+        assert!(read_state(&new.state).unwrap().is_none());
+    }
+
+    /// Another run's adapter and `.state.json` put beside the state file of
+    /// this run are not what that save replaced, so they stay; the same for a
+    /// file that was removed.
+    #[test]
+    fn files_that_the_state_file_did_not_replace_are_left_alone() {
+        let dir = Dir::new("foreign");
+        let other = Dir::new("foreign-other");
+        let ours = target(&dir.0, 5, None);
+        let theirs = target(&other.0, 9, None);
+        write_checkpoint(&snapshot(3.5, 9), &theirs).unwrap();
+        let two_saves = || {
+            write_checkpoint(&snapshot(1.5, 4), &target(&dir.0, 4, None)).unwrap();
+            let before = [read(&ours.adapter), read(&ours.state)];
+            write_checkpoint(&snapshot(2.5, 5), &ours).unwrap();
+            before
+        };
+        let left_alone = |named: &str| {
+            let files =
+                || [&ours.adapter, &ours.state].map(|path| path.is_file().then(|| read(path)));
+            let before = files();
+            let found = format!(
+                "{} holds the save of step 5, which does not match {named}",
+                moments_path(&ours.state).display()
+            );
+            assert_eq!(finish(&ours), SaveState::Mismatched(found));
+            assert_eq!(files(), before);
+        };
+        let (adapter, state) = (ours.adapter.display(), ours.state.display());
+
+        two_saves();
+        std::fs::copy(&theirs.adapter, &ours.adapter).unwrap();
+        std::fs::copy(&theirs.state, &ours.state).unwrap();
+        left_alone(&format!("{adapter} and {state}"));
+
+        // A save that was cut short, and then another adapter put in its place.
+        let before = two_saves();
+        std::fs::write(&ours.state, &before[1]).unwrap();
+        std::fs::copy(&theirs.adapter, &ours.adapter).unwrap();
+        left_alone(&adapter.to_string());
+
+        two_saves();
+        std::fs::remove_file(&ours.state).unwrap();
+        left_alone(&format!("{state} (missing)"));
     }
 
     /// A kill during a write leaves a partial `.tmp` file beside the last
@@ -801,7 +954,7 @@ mod tests {
         for name in tmp {
             std::fs::write(dir.0.join(name), b"half a file").unwrap();
         }
-        assert!(!finish_interrupted_save(&target.adapter, &target.state).unwrap());
+        assert_eq!(finish(&target), SaveState::Whole);
         assert_eq!(
             load_lora_checkpoint(&target.adapter).unwrap().tensors,
             written.weights

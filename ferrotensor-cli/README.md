@@ -434,8 +434,11 @@ synced and renamed. `<adapter>.state.safetensors` is renamed first and holds
 the whole checkpoint (weights, optimizer moments, the gradients of an open
 accumulation window and the position in the data), so a kill during a write
 leaves the checkpoint before it, and `--resume` rewrites the adapter from the
-state file when a kill came between the renames. The weights are therefore on
-disk twice.
+state file when a kill came between the renames. It rewrites only the files
+that save was replacing. When it finds others beside the state file (another
+run's, or an older adapter copied back), it changes nothing and names them:
+with a `.state.json` among them it exits with code 2, and without one it goes on
+from the weights in the adapter alone. The weights are therefore on disk twice.
 
 - SIGTERM or SIGUSR1 (Unix: what a preempted SLURM job or cloud spot instance
   gets) finishes the micro-batch that is running, saves, prints one line with

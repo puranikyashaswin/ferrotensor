@@ -9,7 +9,7 @@ use std::sync::Arc;
 
 use ferrotensor_autograd::Tensor;
 use ferrotensor_trainer::snapshot::{
-    finish_interrupted_save, write_checkpoint, CheckpointTarget, CheckpointWriter,
+    finish_interrupted_save, write_checkpoint, CheckpointTarget, CheckpointWriter, SaveState,
 };
 use ferrotensor_trainer::{DpoStats, Trainer};
 use serde::{Deserialize, Serialize};
@@ -241,16 +241,33 @@ impl Position {
 }
 
 /// Completes a save of `adapter` that a kill cut short, before anything reads
-/// it.
+/// it. Files that the save of the state file did not leave there are kept.
 ///
 /// # Errors
-/// A state file that cannot be read, or a failed write.
-pub(crate) fn finish_save(adapter: &Path) -> Result<(), String> {
-    if finish_interrupted_save(adapter, &crate::state_path_for(adapter))? {
-        eprintln!(
+/// A state file that cannot be read, a failed write, or a `.state.json` that
+/// does not belong to the state file, whose optimizer state the run would load.
+pub(crate) fn finish_save(adapter: &Path) -> Result<(), Box<dyn std::error::Error>> {
+    let state = crate::state_path_for(adapter);
+    match finish_interrupted_save(adapter, &state)? {
+        SaveState::Whole => {}
+        SaveState::Completed => eprintln!(
             "resume: the last save of {} was cut short; completed it",
             adapter.display()
-        );
+        ),
+        SaveState::Mismatched(found) if state.is_file() => {
+            return Err(crate::unmet(format!(
+                "cannot resume {}: {found}. Nothing was changed. Copy the adapter, .state.json \
+                 and .state.safetensors of one save together, or move {} away to resume from the \
+                 adapter's weights alone",
+                adapter.display(),
+                state.display()
+            )));
+        }
+        SaveState::Mismatched(found) => eprintln!(
+            "warning: {found}. Nothing was changed, and the run resumes from the weights in {} \
+             alone",
+            adapter.display()
+        ),
     }
     Ok(())
 }
@@ -567,13 +584,14 @@ mod tests {
         ([tensors(&adapter), tensors(&state)], record)
     }
 
-    /// Trains `extra` once without a stop, and once in three runs: stopped
+    /// Trains `extra` once without a stop, and once in four runs: stopped
     /// after four micro-batches, then stopped while the write of a
-    /// `--save-every` checkpoint is still running, then to the end. Before the
-    /// last run the adapter and `.state.json` are put back to the first save,
-    /// as a kill right after the rename of the state file leaves them. The
-    /// three runs must log the lines of the one run and end with its files.
-    /// `stops` are the (step, sequences, window) of the two stops.
+    /// `--save-every` checkpoint is still running, then stopped one
+    /// micro-batch later with one save, then to the end. Before the last run
+    /// the adapter and `.state.json` are put back to what that one save found,
+    /// as a kill right after the rename of its state file leaves them. The
+    /// four runs must log the lines of the one run and end with its files.
+    /// `stops` are the (step, sequences, window) of the first two stops.
     fn assert_stopped_runs_match_one_run(
         fixture: &Fixture,
         extra: &[&str],
@@ -590,13 +608,6 @@ mod tests {
         let stop = train(&args, &first).expect("the first stop");
         assert_eq!((stop.step, stop.sequences, stop.window), stops[0]);
         let saved = stop.saved.display().to_string();
-        let kept: Vec<(PathBuf, Vec<u8>)> = [stop.saved.clone(), state_path_for(&stop.saved)]
-            .into_iter()
-            .map(|path| {
-                let bytes = std::fs::read(&path).unwrap();
-                (path, bytes)
-            })
-            .collect();
 
         let mut args = args;
         args.extend(["--resume".to_string(), saved]);
@@ -616,7 +627,23 @@ mod tests {
             "the stop must come while a write is running"
         );
 
-        for (path, bytes) in kept {
+        let before: Vec<(PathBuf, Vec<u8>)> = [stop.saved.clone(), state_path_for(&stop.saved)]
+            .into_iter()
+            .map(|path| {
+                let bytes = std::fs::read(&path).unwrap();
+                (path, bytes)
+            })
+            .collect();
+        let mut once = args.clone();
+        if let Some(at) = once.iter().position(|a| a == "--save-every") {
+            once.drain(at..at + 2);
+        }
+        let third = Preemption {
+            after_micro_batches: Some(1),
+            ..Preemption::default()
+        };
+        train(&once, &third).expect("the third stop");
+        for (path, bytes) in before {
             std::fs::write(path, bytes).unwrap();
         }
         assert!(train(&args, &Preemption::default()).is_none());
