@@ -1764,3 +1764,376 @@ fn rows_calls_give_the_one_row_calls_within_rounding() {
         assert!(max_err(&plain, &want_plain) < 1e-4, "H={hidden} plain");
     }
 }
+
+#[test]
+#[ignore = "needs a GPU"]
+fn moe_block_routed_rows_matches_host_routing_without_readbacks() {
+    let (_lock, g) = gpu();
+    // (hidden, moe_inter, shared_inter, experts, top_k, rows, routed_group, shared_group, norm_topk, f16_router)
+    let cases = [
+        (64, 32, 32, 16, 4, 1, None, None, true, false),
+        (64, 32, 96, 16, 4, 1, None, None, false, true),
+        (128, 64, 128, 32, 8, 1, Some(64), Some(64), true, true),
+        (128, 128, 64, 32, 8, 1, Some(64), None, false, false),
+        (64, 32, 64, 24, 4, 2, None, None, true, false),
+        (64, 48, 32, 24, 4, 7, None, None, false, true),
+        (128, 64, 128, 256, 8, 37, Some(64), Some(64), true, true),
+        (128, 128, 64, 64, 8, 37, Some(64), Some(64), false, false),
+        (64, 32, 64, 32, 4, 520, Some(16), None, true, false),
+    ];
+    let mut worst_rel_host = 0.0f64;
+    let mut worst_rel_f64 = 0.0f64;
+    for (
+        case_idx,
+        (
+            hidden,
+            moe_inter,
+            shared_inter,
+            experts,
+            k,
+            rows,
+            routed_group,
+            shared_group,
+            norm_topk_prob,
+            f16_router,
+        ),
+    ) in cases.into_iter().enumerate()
+    {
+        let mut rng = Rng(4_000 + case_idx as u64);
+        let routed_enc = routed_group.map_or(ExpertEncoding::F16, |gr| ExpertEncoding::Q4 {
+            group: gr as u32,
+        });
+        let shared_enc = shared_group.map_or(ExpertEncoding::F16, |gr| ExpertEncoding::Q4 {
+            group: gr as u32,
+        });
+        let routed_pool = RowsPool::new(&mut rng, experts, hidden, moe_inter, routed_group);
+        let shared_pool = RowsPool::new(&mut rng, 1, hidden, shared_inter, shared_group);
+        let routed_slots =
+            ExpertSlots::with_encoding(&g.ctx, experts, hidden, moe_inter, routed_enc).unwrap();
+        for e in 0..experts {
+            routed_pool.write(g, &routed_slots, e, e);
+        }
+        let shared_slots =
+            ExpertSlots::with_encoding(&g.ctx, 1, hidden, shared_inter, shared_enc).unwrap();
+        shared_pool.write(g, &shared_slots, 0, 0);
+
+        let mut router_w = rng.vec(experts * hidden, 0.5);
+        // Tie two experts' router rows so deterministic lower-index tie-breaking is exercised.
+        if experts > 5 {
+            let row2 = router_w[2 * hidden..3 * hidden].to_vec();
+            router_w[5 * hidden..6 * hidden].copy_from_slice(&row2);
+        }
+        let router = if f16_router {
+            UnifiedTensor::from_f32_as_f16(&g.ctx, &router_w, &[experts, hidden])
+        } else {
+            UnifiedTensor::new(&g.ctx, &router_w, &[experts, hidden])
+        };
+        let shared_gate_w = rng.vec(hidden, 0.5);
+        let shared_gate = UnifiedTensor::new(&g.ctx, &shared_gate_w, &[hidden]);
+        let x = rng.vec(rows * hidden, 1.0);
+        let xt = UnifiedTensor::new(&g.ctx, &x, &[rows, hidden]);
+
+        let block = MoeBlock {
+            router: &router,
+            experts: &routed_slots,
+            shared: &shared_slots,
+            shared_gate: &shared_gate,
+            top_k: k,
+            norm_topk_prob,
+            skip_beta: 0.0,
+        };
+        g.engine
+            .moe_block_routed_rows_ready(&g.ctx, &block)
+            .unwrap();
+
+        let out_gpu = UnifiedTensor::zeros(&g.ctx, &[rows, hidden]);
+        // Flush uploads before counting readbacks of the MoE block itself.
+        g.ctx.flush();
+        let before = g.ctx.gpu_counters();
+        g.engine
+            .moe_block_routed_rows(&g.ctx, &block, &xt, &out_gpu)
+            .unwrap();
+        let readbacks = g.ctx.gpu_counters().since(&before).readbacks;
+        assert_eq!(
+            readbacks, 0,
+            "case {case_idx}: moe_block_routed_rows performed {readbacks} readbacks"
+        );
+        let got = read(g, &out_gpu);
+
+        // Host-routed GPU reference: 1-row uses moe_block_forward, multi-row uses RowBatch + moe_experts_rows.
+        let out_host = UnifiedTensor::zeros(&g.ctx, &[rows, hidden]);
+        let logits_t = g.engine.moe_router_logits(&g.ctx, &router, &xt).unwrap();
+        let logits_host = read(g, &logits_t);
+        if rows == 1 {
+            g.engine
+                .moe_block_forward(&g.ctx, &block, &xt, &out_host, &mut |ids| Ok(ids.to_vec()))
+                .unwrap();
+        } else {
+            let mut picks = Vec::with_capacity(rows);
+            let mut weights = Vec::with_capacity(rows);
+            for r in 0..rows {
+                let routed = moe_route(
+                    &logits_host[r * experts..(r + 1) * experts],
+                    k,
+                    norm_topk_prob,
+                )
+                .unwrap();
+                picks.push(routed.experts);
+                weights.push(routed.weights);
+            }
+            for r in 0..rows {
+                g.engine
+                    .moe_shared_expert(&g.ctx, &shared_slots, &shared_gate, &xt, r, &out_host)
+                    .unwrap();
+            }
+            let waves = waves_of(experts, experts);
+            let batch = batch_of(&picks, &weights, &waves);
+            let bufs = buffers_of(g, &routed_slots, &batch);
+            g.engine
+                .moe_experts_rows(&g.ctx, &routed_slots, &xt, &batch, &bufs, 0)
+                .unwrap();
+            g.engine
+                .moe_combine_rows(&g.ctx, &routed_slots, &batch, &bufs, &out_host, true)
+                .unwrap();
+        }
+        let host_vals: Vec<f64> = read(g, &out_host).into_iter().map(f64::from).collect();
+
+        // Independent f64 reference from the GPU router logits and decoded expert weights.
+        let mut ref_f64 = Vec::with_capacity(rows * hidden);
+        let routed_is_f16 = routed_group.is_none();
+        let shared_is_f16 = shared_group.is_none();
+        for r in 0..rows {
+            let xr = &x[r * hidden..(r + 1) * hidden];
+            let routed = moe_route(
+                &logits_host[r * experts..(r + 1) * experts],
+                k,
+                norm_topk_prob,
+            )
+            .unwrap();
+            let mut sum = vec![0.0f64; hidden];
+            for (&e, &w) in routed.experts.iter().zip(&routed.weights) {
+                let y = routed_pool.reference(e as usize, xr, hidden, moe_inter, routed_is_f16);
+                for (s, yv) in sum.iter_mut().zip(y) {
+                    *s += f64::from(w) * yv;
+                }
+            }
+            let gate_dot: f64 = xr
+                .iter()
+                .zip(&shared_gate_w)
+                .map(|(&a, &b)| f64::from(a) * f64::from(b))
+                .sum();
+            let sg = 1.0 / (1.0 + (-gate_dot.clamp(-40.0, 40.0)).exp());
+            let sy = shared_pool.reference(0, xr, hidden, shared_inter, shared_is_f16);
+            for (s, yv) in sum.iter_mut().zip(sy) {
+                *s += sg * yv;
+            }
+            ref_f64.extend(sum);
+        }
+
+        let largest_host = host_vals.iter().fold(0.0f64, |m, v| m.max(v.abs()));
+        let rel_host = max_err(&got, &host_vals) / largest_host;
+        let largest_f64 = ref_f64.iter().fold(0.0f64, |m, v| m.max(v.abs()));
+        let rel_f64 = max_err(&got, &ref_f64) / largest_f64;
+        worst_rel_host = worst_rel_host.max(rel_host);
+        worst_rel_f64 = worst_rel_f64.max(rel_f64);
+        eprintln!(
+            "case {case_idx} (rows={rows}, H={hidden}, I={moe_inter}/{shared_inter}, E={experts}, k={k}, norm={norm_topk_prob}, q4={routed_group:?}/{shared_group:?}, f16_router={f16_router}): rel_host={rel_host:.3e}, rel_f64={rel_f64:.3e}"
+        );
+        assert!(
+            rel_host <= 1e-6,
+            "case {case_idx}: GPU vs host-routed relative diff {rel_host:e} > 1e-6"
+        );
+        assert!(
+            rel_f64 <= 1e-6,
+            "case {case_idx}: GPU vs f64 relative diff {rel_f64:e} > 1e-6"
+        );
+    }
+    eprintln!(
+        "moe_block_routed_rows summary: max rel_host={worst_rel_host:.3e}, max rel_f64={worst_rel_f64:.3e}"
+    );
+
+    // Readiness checks reject unsupported settings without recording work.
+    let s4 = ExpertSlots::new(&g.ctx, 4, 64, 32).unwrap();
+    let s1 = ExpertSlots::new(&g.ctx, 1, 64, 32).unwrap();
+    let s_bad_h = ExpertSlots::new(&g.ctx, 1, 32, 32).unwrap();
+    let router = UnifiedTensor::zeros(&g.ctx, &[4, 64]);
+    let sg = UnifiedTensor::zeros(&g.ctx, &[64]);
+    let skip_block = MoeBlock {
+        router: &router,
+        experts: &s4,
+        shared: &s1,
+        shared_gate: &sg,
+        top_k: 2,
+        norm_topk_prob: true,
+        skip_beta: 0.1,
+    };
+    assert!(g
+        .engine
+        .moe_block_routed_rows_ready(&g.ctx, &skip_block)
+        .is_err());
+    let bad_shared = MoeBlock {
+        shared: &s_bad_h,
+        skip_beta: 0.0,
+        ..skip_block
+    };
+    assert!(g
+        .engine
+        .moe_block_routed_rows_ready(&g.ctx, &bad_shared)
+        .is_err());
+}
+
+#[test]
+#[ignore = "needs a GPU"]
+fn non_finite_router_logits_propagate_nan_instead_of_zero_or_uniform() {
+    let (_lock, g) = gpu();
+    let (hidden, inter, experts, k) = (64, 32, 16, 4);
+    let mut rng = Rng(9_421);
+    let pool = RowsPool::new(&mut rng, experts + 1, hidden, inter, None);
+    let routed_slots = ExpertSlots::new(&g.ctx, experts, hidden, inter).unwrap();
+    let with_shared_slots = ExpertSlots::new(&g.ctx, experts + 1, hidden, inter).unwrap();
+    for e in 0..experts {
+        pool.write(g, &routed_slots, e, e);
+        pool.write(g, &with_shared_slots, e, e);
+    }
+    pool.write(g, &with_shared_slots, experts, experts);
+    let shared_slots = ExpertSlots::new(&g.ctx, 1, hidden, inter).unwrap();
+    pool.write(g, &shared_slots, 0, experts);
+
+    // 1. Multi-row `moe_routed_rows_with`:
+    //    row 0: finite logits (valid)
+    //    row 1: positive quiet NaN (0x7fc0_0000) -> all NaN
+    //    row 2: negative quiet NaN (0xffc0_0000) -> all NaN
+    //    row 3: all -inf -> all NaN (never uniform 1/top_k)
+    //    row 4: one +inf -> all NaN
+    //    row 5: finite logits with one -inf masked expert -> valid finite output
+    let rows = 6;
+    let x = rng.vec(rows * hidden, 1.0);
+    let xt = UnifiedTensor::new(&g.ctx, &x, &[rows, hidden]);
+    for norm_topk_prob in [true, false] {
+        for shared in [false, true] {
+            let slots = if shared {
+                &with_shared_slots
+            } else {
+                &routed_slots
+            };
+            let picks = RowPicks {
+                experts,
+                top_k: k,
+                shared,
+            };
+            let cols = experts + usize::from(shared);
+            let mut logits = rng.vec(rows * cols, 2.0);
+            // Row 1: positive quiet NaN at expert 3.
+            logits[cols + 3] = f32::from_bits(0x7fc0_0000);
+            // Row 2: negative quiet NaN at expert 0 (whose sign bit is 1).
+            logits[2 * cols] = f32::from_bits(0xffc0_0000);
+            // Row 3: all routed logits are -inf.
+            for e in 0..experts {
+                logits[3 * cols + e] = f32::NEG_INFINITY;
+            }
+            // Row 4: one +inf at expert 7.
+            logits[4 * cols + 7] = f32::INFINITY;
+            // Row 5: one -inf masked expert alongside finite logits.
+            logits[5 * cols + 2] = f32::NEG_INFINITY;
+
+            let logits_t = UnifiedTensor::new(&g.ctx, &logits, &[rows, cols]);
+            let out = UnifiedTensor::zeros(&g.ctx, &[rows, hidden]);
+            g.engine
+                .moe_routed_rows_with(
+                    &g.ctx,
+                    slots,
+                    picks,
+                    (norm_topk_prob, false),
+                    (&logits_t, &xt),
+                    &out,
+                )
+                .unwrap();
+            let got = read(g, &out);
+
+            for bad_row in [1usize, 2, 3, 4] {
+                let slice = &got[bad_row * hidden..(bad_row + 1) * hidden];
+                assert!(
+                    slice.iter().all(|v| v.is_nan()),
+                    "row {bad_row} (norm={norm_topk_prob}, shared={shared}) did not propagate NaN: {:?}",
+                    &slice[..4]
+                );
+            }
+            for good_row in [0usize, 5] {
+                let row_logits = &logits[good_row * cols..good_row * cols + experts];
+                let routed = moe_route(row_logits, k, norm_topk_prob).unwrap();
+                let xr = &x[good_row * hidden..(good_row + 1) * hidden];
+                let mut want = vec![0.0f64; hidden];
+                for (&e, &w) in routed.experts.iter().zip(&routed.weights) {
+                    let y = pool.reference(e as usize, xr, hidden, inter, true);
+                    for (s, yv) in want.iter_mut().zip(y) {
+                        *s += f64::from(w) * yv;
+                    }
+                }
+                if shared {
+                    let sg = 1.0
+                        / (1.0
+                            + (-f64::from(logits[good_row * cols + experts]).clamp(-40.0, 40.0))
+                                .exp());
+                    let sy = pool.reference(experts, xr, hidden, inter, true);
+                    for (s, yv) in want.iter_mut().zip(sy) {
+                        *s += sg * yv;
+                    }
+                }
+                let slice = &got[good_row * hidden..(good_row + 1) * hidden];
+                assert!(
+                    slice.iter().all(|v| v.is_finite()),
+                    "good row {good_row} poisoned by neighboring NaN rows"
+                );
+                let largest = want.iter().fold(0.0f64, |m, v| m.max(v.abs()));
+                let rel = max_err(slice, &want) / largest;
+                assert!(rel < 3e-6, "good row {good_row}: rel {rel:e}");
+            }
+        }
+    }
+
+    // 2. Full `moe_block_routed_rows` on both 1-row (`moe_pick_one`) and multi-row (`moe_pick_rows`):
+    //    verify both a NaN router row and an all-`-inf` router matrix propagate NaN outputs.
+    let shared_gate = UnifiedTensor::new(&g.ctx, &rng.vec(hidden, 0.2), &[hidden]);
+    let mut nan_router_w = rng.vec(experts * hidden, 0.5);
+    nan_router_w[5 * hidden] = f32::NAN;
+    let nan_router = UnifiedTensor::new(&g.ctx, &nan_router_w, &[experts, hidden]);
+    let neg_inf_router = UnifiedTensor::new(
+        &g.ctx,
+        &vec![f32::NEG_INFINITY; experts * hidden],
+        &[experts, hidden],
+    );
+
+    for n_rows in [1usize, 3] {
+        // Strictly positive inputs ensure `(-inf) * x_i` sums to `-inf` without `(-inf) * 0.0`.
+        let pos_x: Vec<f32> = (0..n_rows * hidden)
+            .map(|i| 0.25 + ((i % 17) as f32) * 0.05)
+            .collect();
+        let pos_xt = UnifiedTensor::new(&g.ctx, &pos_x, &[n_rows, hidden]);
+        for norm_topk_prob in [true, false] {
+            for (label, router) in [
+                ("nan_router", &nan_router),
+                ("all_neg_inf", &neg_inf_router),
+            ] {
+                let block = MoeBlock {
+                    router,
+                    experts: &routed_slots,
+                    shared: &shared_slots,
+                    shared_gate: &shared_gate,
+                    top_k: k,
+                    norm_topk_prob,
+                    skip_beta: 0.0,
+                };
+                let out = UnifiedTensor::zeros(&g.ctx, &[n_rows, hidden]);
+                g.engine
+                    .moe_block_routed_rows(&g.ctx, &block, &pos_xt, &out)
+                    .unwrap();
+                let got = read(g, &out);
+                assert!(
+                    got.iter().all(|v| v.is_nan()),
+                    "{label} (rows={n_rows}, norm={norm_topk_prob}) failed to propagate NaN: {:?}",
+                    &got[..4]
+                );
+            }
+        }
+    }
+}

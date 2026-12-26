@@ -11,7 +11,8 @@ use super::{
     StepTally, TokenEvent,
 };
 use ferrotensor_backend::{
-    moe_route_skipping, ComputeEngine, RowBatch, RowBuffers, RowEntry, UnifiedTensor, WgpuContext,
+    moe_route_skipping, ComputeEngine, MoeBlock, RowBatch, RowBuffers, RowEntry, UnifiedTensor,
+    WgpuContext,
 };
 use std::collections::HashMap;
 use std::time::Instant;
@@ -316,13 +317,19 @@ impl ChunkMoe<'_> {
         // The reads of the first wave start before the shared expert is
         // recorded, so the reader threads work from the first moment.
         self.issue(waves.first());
-        // The shared expert is added to zeros: `0 + shared` has the bits of
-        // `shared`, which the one-token path writes first.
         let out = UnifiedTensor::zeros(ctx, &[rows, hidden]);
-        for t in 0..rows {
+        if rows > 1 {
             engine
-                .moe_shared_expert(ctx, &moe.shared, &moe.shared_gate, &x, t, &out)
+                .moe_shared_rows(ctx, &moe.shared, &moe.shared_gate, &x, &out)
                 .map_err(Qwen4Error)?;
+        } else {
+            // The shared expert is added to zeros: `0 + shared` has the bits of
+            // `shared`, which the one-token path writes first.
+            for t in 0..rows {
+                engine
+                    .moe_shared_expert(ctx, &moe.shared, &moe.shared_gate, &x, t, &out)
+                    .map_err(Qwen4Error)?;
+            }
         }
         for (w, wave) in waves.iter().enumerate() {
             // The reads of the next wave land while this one runs. No more
@@ -491,21 +498,23 @@ impl Qwen4Model {
             head_dim: self.config.head_dim,
             rot_dim: self.config.rot_dim,
         };
-        // The buffers of the batched expert calls, made at the first chunk
-        // and again only for a larger one.
-        let entries = rows * self.route_k.max(top_k);
-        if self
-            .row_buffers
-            .as_ref()
-            .is_none_or(|(have, _)| *have < rows)
-        {
-            let made = RowBuffers::with_capacity(ctx, &self.layers[0].moe.experts, rows, entries)
-                .map_err(Qwen4Error)?;
-            self.row_buffers = Some((rows, made));
+        let all_gpu = self.all_layers_gpu_routed(ctx, engine);
+        // The buffers of the batched expert calls, made at the first host-routed
+        // chunk and again only for a larger one.
+        if !all_gpu {
+            let entries = rows * self.route_k.max(top_k);
+            if self
+                .row_buffers
+                .as_ref()
+                .is_none_or(|(have, _)| *have < rows)
+            {
+                let made =
+                    RowBuffers::with_capacity(ctx, &self.layers[0].moe.experts, rows, entries)
+                        .map_err(Qwen4Error)?;
+                self.row_buffers = Some((rows, made));
+            }
         }
-        let Some((_, buffers)) = self.row_buffers.as_ref() else {
-            return Err(Qwen4Error("the row buffers are missing".to_string()));
-        };
+        let gpu_route = self.exact_gpu_routing();
         for l in 0..layers {
             let layer = &mut self.layers[l];
             if let Some(ple) = &mut layer.ple {
@@ -539,38 +548,68 @@ impl Qwen4Model {
                 x = row_of(ctx, engine, &x, rows - 1, total);
             }
             let mixed = layer.mlp_hc.mix(ctx, engine, &x)?;
-            let chunk = ChunkMoe {
-                config: &self.config,
-                source: self.source.as_ref(),
-                pool: self.read_ahead.as_ref(),
-                layer: l,
-                route_k: self.route_k,
-                skip_beta: self.skip_experts,
-                buffers,
-            };
-            let (moe_out, picks) = chunk.forward(
-                ctx,
-                engine,
-                &mut layer.moe,
-                &mixed.block_input,
-                &mut tally,
-                self.resident.as_mut(),
-            )?;
-            self.layer_tokens += picks.len() as u64;
-            if trace.is_some() {
-                for (t, token_picks) in picks.iter().enumerate() {
-                    // As in a step: the unused entries of a token that
-                    // skipped experts repeat its last pick.
-                    let mut last = 0;
-                    let at = (t * layers + l) * top_k;
-                    for (i, id) in routes[at..at + top_k].iter_mut().enumerate() {
-                        if let Some(&pick) = token_picks.get(i) {
-                            last = u16::try_from(pick).unwrap_or(u16::MAX);
+            let moe_out = if gpu_route
+                && layer
+                    .moe
+                    .can_route_on_gpu(ctx, engine, &self.config, self.route_k)
+            {
+                let moe_rows = mixed.block_input.shape.iter().product::<usize>() / hidden;
+                let out = UnifiedTensor::empty(ctx, &[moe_rows, hidden]);
+                let moe = &mut layer.moe;
+                let block = MoeBlock {
+                    router: &moe.router,
+                    experts: &moe.experts,
+                    shared: &moe.shared,
+                    shared_gate: &moe.shared_gate,
+                    top_k: self.route_k,
+                    norm_topk_prob: self.config.norm_topk_prob,
+                    skip_beta: 0.0,
+                };
+                engine
+                    .moe_block_routed_rows(ctx, &block, &mixed.block_input, &out)
+                    .map_err(Qwen4Error)?;
+                moe.table.hits += (moe_rows * top_k) as u64;
+                moe.table.tick += moe_rows as u64;
+                self.layer_tokens += moe_rows as u64;
+                out
+            } else {
+                let Some((_, buffers)) = self.row_buffers.as_ref() else {
+                    return Err(Qwen4Error("the row buffers are missing".to_string()));
+                };
+                let chunk = ChunkMoe {
+                    config: &self.config,
+                    source: self.source.as_ref(),
+                    pool: self.read_ahead.as_ref(),
+                    layer: l,
+                    route_k: self.route_k,
+                    skip_beta: self.skip_experts,
+                    buffers,
+                };
+                let (moe_out, picks) = chunk.forward(
+                    ctx,
+                    engine,
+                    &mut layer.moe,
+                    &mixed.block_input,
+                    &mut tally,
+                    self.resident.as_mut(),
+                )?;
+                self.layer_tokens += picks.len() as u64;
+                if trace.is_some() {
+                    for (t, token_picks) in picks.iter().enumerate() {
+                        // As in a step: the unused entries of a token that
+                        // skipped experts repeat its last pick.
+                        let mut last = 0;
+                        let at = (t * layers + l) * top_k;
+                        for (i, id) in routes[at..at + top_k].iter_mut().enumerate() {
+                            if let Some(&pick) = token_picks.get(i) {
+                                last = u16::try_from(pick).unwrap_or(u16::MAX);
+                            }
+                            *id = last;
                         }
-                        *id = last;
                     }
                 }
-            }
+                moe_out
+            };
             x = layer.mlp_hc.combine(ctx, engine, &x, &moe_out, &mixed)?;
         }
         if let Some(mtp) = self.mtp.as_mut() {
@@ -581,13 +620,15 @@ impl Qwen4Model {
         if head {
             let x = row_of(ctx, engine, &x, rows - 1, total);
             let last = self.mixer_hc.mix(ctx, engine, &x)?;
-            logits.reserve(vocab);
-            for (proj, _) in &self.head {
-                let part = proj.forward(ctx, engine, &last.block_input);
-                logits.extend(
-                    pollster::block_on(part.to_vec(ctx)).map_err(|e| Qwen4Error(e.to_string()))?,
-                );
-            }
+            let parts: Vec<UnifiedTensor> = self
+                .head
+                .iter()
+                .map(|(proj, _)| proj.forward(ctx, engine, &last.block_input))
+                .collect();
+            let refs: Vec<&UnifiedTensor> = parts.iter().collect();
+            logits = pollster::block_on(UnifiedTensor::to_vec_joined(ctx, &refs))
+                .map_err(|e| Qwen4Error(e.to_string()))?;
+            super::reject_nan_logits(&logits)?;
         } else {
             // No readback ends this chunk, so its kernels are handed to the
             // GPU here and run while the host prepares the next one.

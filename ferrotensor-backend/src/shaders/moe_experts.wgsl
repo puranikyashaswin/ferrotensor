@@ -282,12 +282,16 @@ fn moe_down_q4(
 }
 
 @compute @workgroup_size(128, 1, 1)
-fn moe_scalar_gate(@builtin(local_invocation_index) lid: u32) {
+fn moe_scalar_gate(
+    @builtin(local_invocation_index) lid: u32,
+    @builtin(workgroup_id) wg: vec3<u32>,
+) {
     let p = mo_params;
     let h4 = p.hidden / 4u;
+    let base = p.x_off / 4u + wg.y * h4;
     var sum = 0.0;
     for (var c = lid; c < h4; c += 128u) {
-        sum += dot(mo_x[p.x_off / 4u + c], mo_sg[c]);
+        sum += dot(mo_x[base + c], mo_sg[c]);
     }
     mo_gred[lid] = sum;
     workgroupBarrier();
@@ -296,7 +300,7 @@ fn moe_scalar_gate(@builtin(local_invocation_index) lid: u32) {
         workgroupBarrier();
     }
     if (lid == 0u) {
-        mo_gate_out[0] = 1.0 / (1.0 + exp(-clamp(mo_gred[0], -40.0, 40.0)));
+        mo_gate_out[wg.y] = 1.0 / (1.0 + exp(-clamp(mo_gred[0], -40.0, 40.0)));
     }
 }
 
@@ -360,11 +364,11 @@ fn moe_gate_up_rows(
     let lane = lid % MO_LANES;
     let i = wg.x * MO_ROWS + lid / MO_LANES;
     let tile = (p.tile0 + wg.y) * 3u;
-    let slot_base = mo_tab[tile] * (3u * p.inter * h4);
-    let start = mo_tab[tile + 1u];
     let n = mo_tab[tile + 2u];
     // The same for all threads, so none waits at a barrier alone.
     if (n == 0u) { return; }
+    let slot_base = mo_tab[tile] * (3u * p.inter * h4);
+    let start = mo_tab[tile + 1u];
     var xo: array<u32, MO_R>;
     for (var r = 0u; r < MO_R; r++) {
         xo[r] = mo_tab[p.table_off + start + min(r, n - 1u)] * h4;
@@ -421,10 +425,10 @@ fn moe_down_rows(
     let lane = lid % MO_LANES;
     let o = wg.x * MO_ROWS + lid / MO_LANES;
     let tile = (p.tile0 + wg.y) * 3u;
-    let start = mo_tab[tile + 1u];
     let n = mo_tab[tile + 2u];
     // The same for all threads, so none waits at a barrier alone.
     if (n == 0u) { return; }
+    let start = mo_tab[tile + 1u];
     var sum: array<f32, MO_R>;
     if (o < p.hidden) {
         // The down matrix follows the 2 * inter rows of gate_up.
@@ -461,11 +465,11 @@ fn moe_gate_up_q4_rows(
     let lane = lid % MO_LANES;
     let i = wg.x * MO_ROWS + lid / MO_LANES;
     let tile = (p.tile0 + wg.y) * 3u;
-    let base = mo_tab[tile] * p.slot_words;
-    let start = mo_tab[tile + 1u];
     let n = mo_tab[tile + 2u];
     // The same for all threads, so none waits at a barrier alone.
     if (n == 0u) { return; }
+    let base = mo_tab[tile] * p.slot_words;
+    let start = mo_tab[tile + 1u];
     // Code words of a row, and of a whole section (where its scales start).
     let row_words = p.hidden / 8u;
     let codes = p.inter * row_words;
@@ -542,11 +546,11 @@ fn moe_down_q4_rows(
     let lane = lid % MO_LANES;
     let o = wg.x * MO_ROWS + lid / MO_LANES;
     let tile = (p.tile0 + wg.y) * 3u;
-    let base = mo_tab[tile] * p.slot_words + p.down_words;
-    let start = mo_tab[tile + 1u];
     let n = mo_tab[tile + 2u];
     // The same for all threads, so none waits at a barrier alone.
     if (n == 0u) { return; }
+    let base = mo_tab[tile] * p.slot_words + p.down_words;
+    let start = mo_tab[tile + 1u];
     let row_words = p.inter / 8u;
     let codes = p.hidden * row_words;
     var sum: array<f32, MO_R>;

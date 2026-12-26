@@ -123,6 +123,8 @@ pub(super) struct MtpHead {
     mixer_hc: HyperConnection,
     /// `[1, streams]` ones: the coefficients that make a combine a plain add.
     ones: UnifiedTensor,
+    /// Whether every routed expert was preloaded into its own identity slot.
+    all_resident: bool,
     /// What [`Qwen4Model::mtp_chain`] needs besides.
     chain: Option<Chain>,
     entry: ExpertEntry,
@@ -269,12 +271,13 @@ fn expert_rows(expert: usize, hidden: usize, inter: usize) -> [(usize, usize); 3
 }
 
 impl MtpHead {
-    /// Loads the head from `source` with `slots` expert slots.
+    /// Loads the head from `source` with `slots` expert slots (preloading all
+    /// `config.experts` in identity order when `preload` is set).
     fn load(
         ctx: &WgpuContext,
         source: &Arc<dyn Qwen4Source>,
         config: &Qwen4Config,
-        (positions, slots): (usize, usize),
+        (positions, slots, preload): (usize, usize, bool),
         (f16, q4_hyper): (bool, bool),
     ) -> Result<Self, Qwen4Error> {
         let (hidden, streams) = (config.hidden, config.hc_streams);
@@ -312,6 +315,23 @@ impl MtpHead {
                 (f16, q4_hyper),
             )
         };
+        let entry = ExpertEntry {
+            hidden,
+            inter: config.moe_inter,
+            group: probe.group,
+        };
+        let all_resident = preload && slots == config.experts;
+        let mut table = SlotTable::new(slots);
+        if all_resident {
+            for e in 0..config.experts {
+                let bytes = entry.read(src, e)?;
+                experts
+                    .write_slot_bytes(ctx, e, &bytes)
+                    .map_err(Qwen4Error)?;
+                table.expert_of[e] = Some(e as u32);
+                table.slot_of.insert(e as u32, e);
+            }
+        }
         Ok(Self {
             embed_norm: vec("mtp.pre_fc_norm_embedding.weight", hidden)?,
             hidden_norm: vec("mtp.pre_fc_norm_hidden.weight", streams * hidden)?,
@@ -325,16 +345,13 @@ impl MtpHead {
                 experts,
                 shared: Qwen4Model::build_shared(ctx, config, src, LAYER)?,
                 shared_gate: UnifiedTensor::new(ctx, &shared_gate, &[hidden]),
-                table: SlotTable::new(slots),
+                table,
             },
             mixer_hc: hc("hyper_connection_mixer", false)?,
             ones: vector(ctx, &vec![1.0; streams]),
+            all_resident,
             chain: None,
-            entry: ExpertEntry {
-                hidden,
-                inter: config.moe_inter,
-                group: probe.group,
-            },
+            entry,
             waiting: None,
             times: MtpTimes::default(),
         })
@@ -439,6 +456,12 @@ impl MtpHead {
             engine
                 .moe_block_forward_resident(ctx, &block, &mixed.block_input, &moe_out, &args)
                 .map_err(Qwen4Error)?;
+        } else if moe.can_route_on_gpu(ctx, engine, config, config.top_k) {
+            engine
+                .moe_block_routed_rows(ctx, &block, &mixed.block_input, &moe_out)
+                .map_err(Qwen4Error)?;
+            moe.table.hits += config.top_k as u64;
+            moe.table.tick += 1;
         } else {
             let table = &mut moe.table;
             let (slots, entry) = (&moe.experts, self.entry);
@@ -461,13 +484,16 @@ impl MtpHead {
     }
 
     /// Starts a new sequence. Its guesses depend on nothing that ran before:
-    /// the scores and the slots of a chain are empty, as in a new head.
+    /// the scores of a chain are empty, and so are its slots unless every
+    /// expert stays resident in its own slot.
     pub(super) fn forget(&mut self) {
         self.waiting = None;
         if let Some(chain) = self.chain.as_mut() {
             chain.wanted = Wanted::new(chain.options.half_life);
             chain.stale += std::mem::take(&mut chain.coming);
-            self.moe.table.fill(&[]);
+            if !self.all_resident {
+                self.moe.table.fill(&[]);
+            }
         }
     }
 
@@ -503,8 +529,9 @@ impl MtpHead {
     fn land(&mut self, ctx: &WgpuContext) -> Result<(), Qwen4Error> {
         let chain = self.chain.as_mut().ok_or_else(no_chain)?;
         while chain.stale > 0 {
-            drop(chain.reader.done.recv().map_err(reader_gone)?);
+            let (_, entry) = chain.reader.done.recv().map_err(reader_gone)?;
             chain.stale -= 1;
+            let _stale_bytes = entry?;
         }
         while chain.coming > 0 {
             let start = Instant::now();
@@ -573,12 +600,17 @@ impl Qwen4Model {
                 self.config.mtp_layers
             )));
         }
-        let slots = slots.clamp(self.config.top_k, self.config.experts);
+        let slots = if slots == 0 {
+            self.config.experts
+        } else {
+            slots.clamp(self.config.top_k, self.config.experts)
+        };
+        let preload = slots == self.config.experts;
         self.mtp = Some(MtpHead::load(
             ctx,
             &self.source,
             &self.config,
-            (self.positions, slots),
+            (self.positions, slots, preload),
             (self.f16_weights, q4_hyper),
         )?);
         Ok(())
@@ -768,6 +800,7 @@ impl Qwen4Model {
             } else {
                 chain.log.read_with(ctx, 1, &parts).map_err(Qwen4Error)?
             };
+            super::reject_nan_logits(&values)?;
             let best = argmax(&values) as usize;
             token = match special {
                 Some((first, _)) if best >= shared => first + (best - shared) as u32,
@@ -888,6 +921,7 @@ impl Qwen4Model {
             let part = proj.forward(ctx, engine, &input);
             let values =
                 pollster::block_on(part.to_vec(ctx)).map_err(|e| Qwen4Error(e.to_string()))?;
+            super::reject_nan_logits(&values)?;
             for (i, &v) in values.iter().enumerate() {
                 if v > best.1 {
                     best = (base + u32::try_from(i).unwrap_or(u32::MAX), v);

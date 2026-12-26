@@ -437,6 +437,16 @@ impl SlotTable {
         }
     }
 
+    /// Whether every expert in `0..experts` sits in the slot of its own index.
+    pub(super) fn is_all_resident(&self, experts: usize) -> bool {
+        self.expert_of.len() == experts
+            && self
+                .expert_of
+                .iter()
+                .enumerate()
+                .all(|(s, &e)| e == Some(s as u32))
+    }
+
     /// The slot of each of `picks`, and the (slot, expert) pairs to load. A
     /// slot that one of `picks` holds is never chosen for another.
     fn place(&mut self, picks: &[u32]) -> Result<Placement, Qwen4Error> {
@@ -861,6 +871,52 @@ struct MoeLayer {
     table: SlotTable,
 }
 
+impl MoeLayer {
+    /// Whether all routed experts of this layer sit in their identity slots
+    /// and `engine` can run [`ComputeEngine::moe_block_routed_rows`] on `ctx`.
+    pub(super) fn can_route_on_gpu(
+        &self,
+        ctx: &WgpuContext,
+        engine: &ComputeEngine,
+        config: &Qwen4Config,
+        top_k: usize,
+    ) -> bool {
+        if !self.table.is_all_resident(config.experts) {
+            return false;
+        }
+        let block = MoeBlock {
+            router: &self.router,
+            experts: &self.experts,
+            shared: &self.shared,
+            shared_gate: &self.shared_gate,
+            top_k,
+            norm_topk_prob: config.norm_topk_prob,
+            skip_beta: 0.0,
+        };
+        match engine.moe_block_routed_rows_ready(ctx, &block) {
+            Ok(()) => true,
+            Err(reason) => {
+                static LOGGED: std::sync::Once = std::sync::Once::new();
+                LOGGED.call_once(|| {
+                    log::warn!("falling back to host MoE routing: {reason}");
+                });
+                false
+            }
+        }
+    }
+}
+
+/// Rejects NaN logits already read back on the host so a NaN router logit on the
+/// GPU-routed path stops generation with an error instead of returning garbage.
+pub(super) fn reject_nan_logits(logits: &[f32]) -> Result<(), Qwen4Error> {
+    if logits.iter().any(|v| v.is_nan()) {
+        return Err(Qwen4Error(
+            "a router or head logit produced NaN".to_string(),
+        ));
+    }
+    Ok(())
+}
+
 struct Layer {
     ple: Option<NgramPle>,
     attn_hc: HyperConnection,
@@ -897,6 +953,8 @@ pub struct Qwen4Model {
     one_stop: Option<OneStop>,
     /// The skip threshold of [`Qwen4Options::skip_experts`].
     skip_experts: f32,
+    /// Whether [`Qwen4Options::experts_per_token`] left the model's `top_k` unchanged.
+    exact_top_k: bool,
     /// Routed experts kept per token and layer, from
     /// [`Qwen4Options::experts_per_token`] (the model's `top_k` when unset).
     route_k: usize,
@@ -1177,6 +1235,7 @@ impl Qwen4Model {
             one_stop: None,
             embeddings: EmbeddingRows::default(),
             skip_experts: options.skip_experts,
+            exact_top_k: options.experts_per_token.is_none(),
             route_k,
             layer_tokens: 0,
             route,
@@ -1557,6 +1616,25 @@ impl Qwen4Model {
         }
     }
 
+    /// Whether exact full routing on the device applies to layers whose experts
+    /// are all resident in identity slot order.
+    pub(super) fn exact_gpu_routing(&self) -> bool {
+        self.skip_experts == 0.0
+            && self.exact_top_k
+            && self.resident.is_none()
+            && self.trace.is_none()
+    }
+
+    /// Whether every layer has all its routed experts resident in identity order
+    /// and exact full routing on the device is active and supported by `ctx`.
+    pub(super) fn all_layers_gpu_routed(&self, ctx: &WgpuContext, engine: &ComputeEngine) -> bool {
+        self.exact_gpu_routing()
+            && self.layers.iter().all(|l| {
+                l.moe
+                    .can_route_on_gpu(ctx, engine, &self.config, self.route_k)
+            })
+    }
+
     /// [`step_inner`](Self::step_inner) for a token that fits.
     fn run_token(
         &mut self,
@@ -1588,6 +1666,7 @@ impl Qwen4Model {
         // head and the trace: the sequence state is complete after its mixer.
         let tail = head || self.mtp.is_some() || trace.is_some();
         let last_layer = self.layers.len().saturating_sub(1);
+        let gpu_route = self.exact_gpu_routing();
         let mut resident = self.resident.as_mut();
         let options = resident.as_deref().and_then(Resident::active_options);
         let mut late = match (options, resident.as_deref_mut(), &self.read_ahead) {
@@ -1649,6 +1728,26 @@ impl Qwen4Model {
                 late.routed(ctx, &router, resident, &mut self.layers, &mut tally)?;
                 let moe = moe_block(&self.layers[l], routing);
                 gpu.run_routed(ctx, engine, &moe, (l, l), (input, &moe_out), &routed)?;
+            } else if gpu_route
+                && self.layers[l]
+                    .moe
+                    .can_route_on_gpu(ctx, engine, &self.config, self.route_k)
+            {
+                let moe = &mut self.layers[l].moe;
+                let block = MoeBlock {
+                    router: &moe.router,
+                    experts: &moe.experts,
+                    shared: &moe.shared,
+                    shared_gate: &moe.shared_gate,
+                    top_k: self.route_k,
+                    norm_topk_prob: norm,
+                    skip_beta: 0.0,
+                };
+                engine
+                    .moe_block_routed_rows(ctx, &block, &mixed.block_input, &moe_out)
+                    .map_err(Qwen4Error)?;
+                moe.table.hits += top_k as u64;
+                moe.table.tick += 1;
             } else {
                 let (done, ahead) = self.layers.split_at_mut(l + 1);
                 let moe = &mut done[l].moe;
@@ -1744,6 +1843,7 @@ impl Qwen4Model {
             let parts: Vec<&UnifiedTensor> = parts.iter().collect();
             logits = pollster::block_on(UnifiedTensor::to_vec_joined(ctx, &parts))
                 .map_err(|e| Qwen4Error(e.to_string()))?;
+            reject_nan_logits(&logits)?;
         } else {
             // No readback ends this token, so its kernels are handed to the
             // GPU here and run while the host prepares the next one.
@@ -1995,5 +2095,11 @@ mod tests {
         let mut odd = mats.to_vec();
         odd[2].group = 32;
         assert!(shared_q4_entry(&odd, 64, 64, "l").is_err());
+    }
+
+    #[test]
+    fn reject_nan_logits_accepts_finite_and_refuses_nan() {
+        assert!(super::reject_nan_logits(&[-1.5, 0.0, 4.25]).is_ok());
+        assert!(super::reject_nan_logits(&[1.0, f32::NAN, 2.0]).is_err());
     }
 }
