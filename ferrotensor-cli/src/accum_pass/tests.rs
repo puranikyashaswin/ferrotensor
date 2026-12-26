@@ -181,6 +181,72 @@ fn candidates_are_the_fewest_batches_for_each_count_of_passes() {
     assert!(candidates(1, 1).is_empty());
 }
 
+/// The `train` arguments the command line `train` followed by `rest` gives.
+fn train_args(rest: &[&str]) -> TrainArgs {
+    use clap::Parser;
+    let line = ["ferrotensor", "train"].iter().chain(rest).copied();
+    match crate::Cli::try_parse_from(line) {
+        Ok(crate::Cli {
+            command: crate::Command::Train(args),
+        }) => *args,
+        other => panic!("not a train command: {other:?}"),
+    }
+}
+
+/// `need()` against figures worked by hand from the pass shapes of the
+/// SmolLM2-1.7B LoRA run on an L4 (`--seq-len 256 --batch-size 1
+/// --grad-accum 8 --no-length-buckets`), whose nvidia-smi peaks at 1, 2, 4
+/// and 8 batches per pass lay between the last two columns.
+#[test]
+fn need_is_above_the_peaks_a_card_measured_and_not_far_above() {
+    let args = train_args(&["--model", "m", "--data", "d", "--grad-accum", "8"]);
+    let config: Lfm2Config = serde_json::from_value(serde_json::json!({
+        "hidden_size": 2048, "intermediate_size": 8192, "num_attention_heads": 32,
+        "num_key_value_heads": 32, "num_hidden_layers": 24, "vocab_size": 49152,
+        "max_position_embeddings": 8192,
+    }))
+    .expect("config");
+    let estimator = Estimator {
+        args: &args,
+        config: &config,
+        size: LlamaSize {
+            layers: 24,
+            hidden: 2048,
+            heads: 32,
+            mlp_hidden: 8192,
+            context: 8192,
+            vocab: 49_152,
+        },
+        lora: true,
+        precision: plan::Precision::F16,
+        adapter_mib: 48,
+        extra_values: 0,
+        margin: 0.15,
+        binding_limit: u64::MAX,
+        group_limit: 65_535,
+    };
+    let one = pass(1, 224, 224);
+    let two = pass(2, 319, 448);
+    let four = pass(4, 542, 812);
+    let eight = pass(8, 878, 1624);
+    let worst = [one, two, four, four, eight, eight, eight, eight];
+    for (k, peak, budget, lowest, highest) in [
+        (1, 7461, 8778, 5688, 6017),
+        (2, 8584, 10_099, 6229, 6529),
+        (4, 10_571, 12_437, 7464, 7540),
+        (8, 12_517, 14_726, 10_024, 10_418),
+    ] {
+        let need = estimator.need(&worst, k).expect("a need");
+        assert_eq!(need, Need { peak, budget }, "{k} per pass");
+        // At least 1.2 times the highest peak measured, at most 1.45 times
+        // the lowest.
+        assert!(
+            need.peak * 10 >= highest * 12 && need.peak * 20 <= lowest * 29,
+            "{k} per pass: {need:?}"
+        );
+    }
+}
+
 /// Need grows with the batches per pass; 2 fit under 6000 MiB, 4 under
 /// 9000.
 fn made_up(k: usize) -> std::result::Result<Need, String> {
@@ -360,14 +426,19 @@ mod gpu {
 
     /// A random two-block byte-level model with its tokenizer.
     fn model_dir(tag: &str) -> PathBuf {
+        model_dir_of(tag, 32)
+    }
+
+    /// [`model_dir`] at hidden width `hidden`.
+    fn model_dir_of(tag: &str, hidden: usize) -> PathBuf {
         let dir =
             std::env::temp_dir().join(format!("ferrotensor-pack-{tag}-{}", std::process::id()));
         std::fs::create_dir_all(&dir).expect("model directory");
         let size = LlamaSize {
             layers: 2,
-            hidden: 32,
+            hidden,
             heads: 4,
-            mlp_hidden: 64,
+            mlp_hidden: 2 * hidden,
             context: 128,
             vocab: BYTE_LEVEL_VOCAB_SIZE,
         };
@@ -980,6 +1051,50 @@ mod gpu {
             let merged = run_dpo(&base, &dir, k);
             assert_eq!(merged.passes, passes, "passes at {k} pairs per pass");
             assert_same(&one, &merged, &format!("dpo, {k} pairs per pass"));
+        }
+        std::fs::remove_dir_all(&dir).expect("remove the model");
+    }
+
+    #[test]
+    #[ignore = "needs a GPU"]
+    fn a_memory_budget_holds_the_batches_per_pass_below_the_accumulation() {
+        // Wide enough that the sizes of pass need different figures.
+        let dir = model_dir_of("budget", 256);
+        let base = base(&dir, false);
+        let (model, names, params) = trainable(&base, &dir, LORA);
+        let (trainer, _) = trainer(&base, model, &names, LORA, false);
+        let params: HashMap<String, Tensor> = names.into_iter().zip(params).collect();
+        let dataset = corpus();
+        let loader = || DataLoader::new_with_pad_token(corpus(), 1, true, 0).with_seed(7);
+        let mut args = train_args(&["--model", "m", "--data", "d", "--grad-accum", "8"]);
+        let (two, four, eight) = {
+            let run = Run {
+                args: &args,
+                base: &base,
+                trainer: &trainer,
+                params: &params,
+                dataset: &dataset,
+                pairs: &[],
+                total_steps: 3,
+            };
+            let estimator = Estimator::new(&run, adapter_report(&base.ctx).as_ref());
+            let worst = largest_passes(&run, &mut loader(), 8);
+            let budget = |k| estimator.need(&worst, k).expect("a need").budget;
+            (budget(2), budget(4), budget(8))
+        };
+        assert!(two <= four && four < eight, "{two} {four} {eight}");
+        for (budget, want) in [(two - 1, 1), (four, 4), (eight, 8)] {
+            args.memory_budget_mib = Some(budget);
+            let run = Run {
+                args: &args,
+                base: &base,
+                trainer: &trainer,
+                params: &params,
+                dataset: &dataset,
+                pairs: &[],
+                total_steps: 3,
+            };
+            assert_eq!(choose(&run, &mut loader()), want, "{budget} MiB");
         }
         std::fs::remove_dir_all(&dir).expect("remove the model");
     }

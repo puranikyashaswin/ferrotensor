@@ -30,11 +30,12 @@ use std::path::Path;
 
 const MIB: u64 = 1024 * 1024;
 
-/// How much more the measured memory of a larger pass grew than the planner
-/// counts: SmolLM2-1.7B on an L4 grew about 14 MiB per token added to a pass,
-/// the planner counts about 10. One measurement, so it is applied to the
-/// growth over a one-batch pass only, on top of the planner's margin.
-const INCREMENT_FACTOR: f64 = 1.25;
+/// The share of the planner's growth from a one-batch pass to a larger one
+/// that the card needs. On an L4, SmolLM2-1.7B's measured peak grew by 0.34
+/// to 0.67 of what the planner counts at 2, 4 and 8 batches per pass (0.81
+/// with cooperative matrices off, over 3 steps). With 0.7 every one of those
+/// peaks is at least 1.2 times under the estimate, before the margin.
+const INCREMENT_FACTOR: f64 = 0.7;
 
 /// Sequences (pairs for DPO) the walk over the data order looks at before it
 /// gives up and bounds the pass from the longest sequences alone.
