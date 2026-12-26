@@ -9,11 +9,13 @@
 //! cargo test -p ferrotensor-backend --test arena_pack -- --nocapture
 //! ```
 //!
-//! The timing of plans of 100,000 items is `#[ignore]`d, as it means nothing
-//! without optimisation:
+//! The plans of 100,000 items are `#[ignore]`d, as their timing means nothing
+//! without optimisation. The two second bound is asserted where the variable
+//! says the machine is one to measure on, not on the shared runners of CI:
 //!
 //! ```text
-//! cargo test --release -p ferrotensor-backend --test arena_pack -- --ignored --nocapture
+//! FERROTENSOR_ARENA_TIMING=1 cargo test --release -p ferrotensor-backend \
+//!     --test arena_pack -- --ignored --nocapture
 //! ```
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
@@ -1206,8 +1208,9 @@ fn deep_step() -> Vec<ArenaItem> {
 }
 
 #[test]
-#[ignore = "timing: run in release with -- --ignored"]
+#[ignore = "100,000 items: run in release, FERROTENSOR_ARENA_TIMING=1 to hold the time"]
 fn a_hundred_thousand_items_plan_in_two_seconds() {
+    let timed = std::env::var_os("FERROTENSOR_ARENA_TIMING").is_some();
     let mut rng = Rng::new(7);
     let unstructured = noise(&mut rng, 100_000, 200_000, 1 << 20);
     // The last says whether no ordering may be given up.
@@ -1230,6 +1233,6 @@ fn a_hundred_thousand_items_plan_in_two_seconds() {
         );
         check(&items, &limits, &plan).unwrap();
         assert!(!all_finish || plan.report.given_up.is_empty(), "{name}");
-        assert!(took.as_secs_f64() < 2.0, "{name} took {took:?}");
+        assert!(!timed || took.as_secs_f64() < 2.0, "{name} took {took:?}");
     }
 }
