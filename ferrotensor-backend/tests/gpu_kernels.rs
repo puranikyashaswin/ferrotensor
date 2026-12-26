@@ -283,7 +283,7 @@ fn matmul_with_q4_b_matches_cpu() {
         let w_dq = q4_round(&w, k, n, Q4Group::DEFAULT);
         quant_err = quant_err.max(max_abs_diff(&w_dq, &w));
 
-        let coop_q4 = g.engine.coop_matmul_active() && m >= 2 && k >= 16 && n >= 16;
+        let coop_q4 = g.engine.coop_quant_active() && m >= 2 && k >= 16 && n >= 16;
         let (atol, rtol) = if coop_q4 { (2e-3, 2e-3) } else { (1e-4, 1e-4) };
         let y = zeros(&[m, n]);
         g.engine.matmul_q4b(&g.ctx, &upload(&x, &[m, k]), &w_q, &y);
@@ -350,7 +350,7 @@ fn matmul_with_q4_b_matches_cpu_for_every_group_size() {
             );
             let w_dq = q4_round(&w, k, n, group);
 
-            let coop_q4 = g.engine.coop_matmul_active() && m >= 2 && k >= 16 && n >= 16;
+            let coop_q4 = g.engine.coop_quant_active() && m >= 2 && k >= 16 && n >= 16;
             let (atol, rtol) = if coop_q4 { (2e-3, 2e-3) } else { (1e-4, 1e-4) };
             let y = zeros(&[m, n]);
             g.engine.matmul_q4b(&g.ctx, &upload(&x, &[m, k]), &w_q, &y);
@@ -550,7 +550,7 @@ fn few_row_q4_products_match_the_f64_reference_and_the_one_row_kernel() {
         let w_dq = q4::dequantize(&words, k, n, Q4Group::DEFAULT);
         let w_q = UnifiedTensor::from_q4_words(&g.ctx, &words, [k, n], Q4Group::DEFAULT).unwrap();
         for m in [2usize, 3, 4, 5, 8, 9, 16, 17, 20] {
-            let coop_q4 = g.engine.coop_matmul_active() && m >= coop_from && k >= 16 && n >= 16;
+            let coop_q4 = g.engine.coop_quant_active() && m >= coop_from && k >= 16 && n >= 16;
             let tol = if coop_q4 { 2e-3 } else { 1e-4 };
             let x = rand_vec(m * k, 2000 + (seed * 31 + m) as u64);
             let xt = upload(&x, &[m, k]);
@@ -830,7 +830,7 @@ fn matmul_with_b_along_k_matches_cpu_at_odd_shapes() {
         let out = zeros(&[m, n]);
         g.engine.matmul_q4b(&g.ctx, &a_up, &w_q, &out);
         let q4_dq = q4_round(&b, k, n, Q4Group::DEFAULT);
-        if g.engine.coop_matmul_active() && m >= 2 && k >= 16 && n >= 16 {
+        if g.engine.coop_quant_active() && m >= 2 && k >= 16 && n >= 16 {
             assert_close(
                 &format!("matmul_q4b {m}x{k}x{n}"),
                 &read(&out),
@@ -1534,6 +1534,86 @@ fn rms_norm_matches_cpu() {
     );
     let want = cpu_rms_norm(&x, &w, len, 1e-2);
     assert_close("rms_norm_eps", &read(&out), &want, 1e-5, 1e-4);
+}
+
+/// `add_rms_norm` against an f64 reference and against `add` followed by
+/// `rms_norm_eps`: odd and wide row lengths, one row, seven rows, 256 rows,
+/// two values of eps. The sum is the f32 sum, and both outputs have the same
+/// bits as the two separate kernels.
+#[test]
+#[ignore = "needs a GPU; run with --ignored --test-threads=1"]
+fn add_rms_norm_matches_f64_and_the_two_kernels() {
+    let (_lock, g) = gpu();
+    let cases = [
+        (1, 1, 1e-5),
+        (1, 37, 1e-5),
+        (7, 63, 1e-5),
+        (7, 255, 1e-2),
+        (256, 257, 1e-5),
+        (256, 576, 1e-5),
+        (3, 1000, 1e-5),
+        (2, 4100, 1e-2),
+    ];
+    for (n, &(rows, len, eps)) in cases.iter().enumerate() {
+        let a = rand_vec(rows * len, 100 + n as u64);
+        let b = rand_vec(rows * len, 200 + n as u64);
+        let w = rand_vec(len, 300 + n as u64);
+        let (au, bu, wu) = (
+            upload(&a, &[rows, len]),
+            upload(&b, &[rows, len]),
+            upload(&w, &[len]),
+        );
+        let sum = zeros(&[rows, len]);
+        let out = zeros(&[rows, len]);
+        g.engine
+            .add_rms_norm(&g.ctx, &au, &bu, &wu, &sum, &out, eps);
+        let (got_sum, got_out) = (read(&sum), read(&out));
+
+        let want_sum: Vec<f32> = a.iter().zip(&b).map(|(x, y)| x + y).collect();
+        assert_eq!(got_sum, want_sum, "sum {rows}x{len}");
+        let mut want = Vec::new();
+        for row in want_sum.chunks(len) {
+            let ss: f64 = row.iter().map(|v| f64::from(*v) * f64::from(*v)).sum();
+            let inv = 1.0 / (ss / len as f64 + f64::from(eps)).sqrt();
+            want.extend(
+                row.iter()
+                    .zip(&w)
+                    .map(|(v, wi)| (f64::from(*v) * inv * f64::from(*wi)) as f32),
+            );
+        }
+        assert_close(
+            &format!("add_rms_norm {rows}x{len}"),
+            &got_out,
+            &want,
+            1e-5,
+            1e-4,
+        );
+
+        let h = zeros(&[rows, len]);
+        let normed = zeros(&[rows, len]);
+        g.engine.add(&g.ctx, &au, &bu, &h);
+        g.engine.rms_norm_eps(&g.ctx, &h, &wu, &normed, eps);
+        assert_eq!(got_sum, read(&h), "bits of the sum {rows}x{len}");
+        assert_eq!(got_out, read(&normed), "bits of the norm {rows}x{len}");
+    }
+    // Worked by hand: a = [1, 2], b = [2, 2], sum [3, 4], eps 0, weight [1, 2].
+    // inv = 1 / sqrt(12.5), so the output is [3, 8] * 0.2828427.
+    let (au, bu, wu) = (
+        upload(&[1.0, 2.0], &[1, 2]),
+        upload(&[2.0, 2.0], &[1, 2]),
+        upload(&[1.0, 2.0], &[2]),
+    );
+    let (sum, out) = (zeros(&[1, 2]), zeros(&[1, 2]));
+    g.engine
+        .add_rms_norm(&g.ctx, &au, &bu, &wu, &sum, &out, 0.0);
+    assert_eq!(read(&sum), vec![3.0, 4.0]);
+    assert_close(
+        "worked row",
+        &read(&out),
+        &[0.848_528, 2.262_742],
+        1e-5,
+        1e-5,
+    );
 }
 
 /// Gradients of RMSNorm over rows of `len`: `(grad_x, grad_w)`.
@@ -4808,6 +4888,98 @@ fn transposed_a_matmul_matches_f64_at_lora_gradient_shapes() {
     }
 }
 
+/// `pack_columns` against the same matrices laid side by side on the host, bit
+/// for bit: the backward pass of fused projections reads the packed matrix in
+/// place of the sources, so one wrong element is a wrong gradient.
+#[test]
+#[ignore = "needs a GPU; run with --ignored --test-threads=1"]
+fn pack_columns_puts_the_sources_side_by_side_bit_for_bit() {
+    let (_lock, g) = gpu();
+    // One to four sources, widths that are not multiples of 4, one row, one
+    // column, and the widths of SmolLM2-1.7B's q, k and v with LoRA rank 8
+    // on each.
+    let cases: [(usize, &[usize]); 7] = [
+        (1, &[3, 5]),
+        (7, &[4, 1, 9]),
+        (5, &[6]),
+        (33, &[64, 64, 64, 24]),
+        (3, &[2048, 2048, 2048, 24]),
+        (9, &[1]),
+        (65, &[1, 7, 1]),
+    ];
+    for (case, &(rows, widths)) in cases.iter().enumerate() {
+        let data: Vec<Vec<f32>> = (0..widths.len())
+            .map(|s| rand_vec(rows * widths[s], 60 + 4 * case as u64 + s as u64))
+            .collect();
+        let sources: Vec<UnifiedTensor> = data
+            .iter()
+            .zip(widths)
+            .map(|(d, &w)| upload(d, &[rows, w]))
+            .collect();
+        let refs: Vec<&UnifiedTensor> = sources.iter().collect();
+        let width = widths.iter().sum();
+        let out = UnifiedTensor::empty(&g.ctx, &[rows, width]);
+        g.engine.pack_columns(&g.ctx, &refs, &out).unwrap();
+        let mut want = Vec::with_capacity(rows * width);
+        for r in 0..rows {
+            for (d, &w) in data.iter().zip(widths) {
+                want.extend_from_slice(&d[r * w..(r + 1) * w]);
+            }
+        }
+        assert_eq!(
+            bits(&read(&out)),
+            bits(&want),
+            "rows {rows}, widths {widths:?}"
+        );
+    }
+    let a = upload(&rand_vec(8, 80), &[2, 4]);
+    let b = upload(&rand_vec(9, 81), &[3, 3]);
+    let out = UnifiedTensor::empty(&g.ctx, &[2, 8]);
+    let none: [&UnifiedTensor; 0] = [];
+    assert!(
+        g.engine.pack_columns(&g.ctx, &none, &out).is_err(),
+        "no source"
+    );
+    assert!(
+        g.engine.pack_columns(&g.ctx, &[&a; 5], &out).is_err(),
+        "five sources"
+    );
+    assert!(
+        g.engine.pack_columns(&g.ctx, &[&a], &out).is_err(),
+        "width not the sum"
+    );
+    let out7 = UnifiedTensor::empty(&g.ctx, &[2, 7]);
+    assert!(
+        g.engine.pack_columns(&g.ctx, &[&a, &b], &out7).is_err(),
+        "rows differ"
+    );
+    let half = UnifiedTensor::from_f32_as_f16(&g.ctx, &[0.5; 8], &[2, 4]);
+    assert!(
+        g.engine.pack_columns(&g.ctx, &[&a, &half], &out).is_err(),
+        "an f16 source"
+    );
+    assert!(
+        g.engine.pack_columns(&g.ctx, &[&a], &a).is_err(),
+        "out is the source"
+    );
+    let limits = g.ctx.device.limits();
+    let most = limits
+        .max_storage_buffer_binding_size
+        .min(limits.max_buffer_size) as usize
+        / 4;
+    assert!(ComputeEngine::pack_columns_fits(&g.ctx, 1, most));
+    assert!(!ComputeEngine::pack_columns_fits(&g.ctx, 1, most + 1));
+    assert!(!ComputeEngine::pack_columns_fits(&g.ctx, usize::MAX, 2));
+    g.engine.pack_columns(&g.ctx, &[&a, &a], &out).unwrap();
+    let ra = read(&a);
+    let mut want = Vec::with_capacity(16);
+    for row in [&ra[..4], &ra[4..]] {
+        want.extend_from_slice(row);
+        want.extend_from_slice(row);
+    }
+    assert_eq!(bits(&read(&out)), bits(&want), "one source twice");
+}
+
 /// The GPU embedding lookup and its gradient against the host: rows copied
 /// exactly, zeros for ids outside the table, and each table row's gradient
 /// summed in position order, so both match bit for bit. 300 x 70 spans many
@@ -6138,7 +6310,7 @@ fn q8_tile_kernel_matches_f64_for_many_rows() {
             let a = rand_vec(m * k, 12_100 + 200 * seed + m as u64);
             let a_up = upload(&a, &[m, k]);
             let want = f64_matmul(&a, &seen, (m, k, n), false);
-            let coop_q8 = g.engine.coop_matmul_active() && k >= 16 && n >= 16;
+            let coop_q8 = g.engine.coop_quant_active() && k >= 16 && n >= 16;
             for path in [MatmulPath::Auto, MatmulPath::Previous] {
                 let out = zeros(&[m, n]);
                 g.engine
@@ -6212,7 +6384,7 @@ fn q8_input_gradient_matches_f64_of_the_decoded_weights() {
             let dy_up = upload(&dy, &[m, n]);
             // a is [M, N], the reduction runs over N, out is [M, K].
             let product = f64_matmul(&dy, &seen, (m, n, k), true);
-            let coop_q8 = g.engine.coop_matmul_active() && m >= 2 && k >= 16 && n >= 16;
+            let coop_q8 = g.engine.coop_quant_active() && m >= 2 && k >= 16 && n >= 16;
             // Cooperative Q8 stages f16 operands; rounding over N terms scales with sqrt(N).
             let coop_tol = (1e-4 * (n as f32).sqrt()).max(5e-3);
             for path in [MatmulPath::Auto, MatmulPath::Previous] {

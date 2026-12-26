@@ -15,6 +15,7 @@ use clap::{Args, ValueEnum};
 use ferrotensor_backend::DType;
 use ferrotensor_graph::paged::{CacheLimits, Conversations, Drafter};
 use ferrotensor_graph::KvCacheDtype;
+use ferrotensor_loader::ChatTemplate;
 use format::{ChatFormat, Schemas};
 use many::{Asked, Desk, Floor, Shares};
 use serde_json::{json, Map, Value};
@@ -174,8 +175,8 @@ struct ServeSampling {
 /// How the messages of a request become a prompt.
 #[derive(Debug, Clone)]
 enum Template {
-    /// ChatML, for a model without a chat template.
-    ChatMl,
+    /// Auto-detected chat template (ChatML, Llama 3, Zephyr or Mistral).
+    Chat(ChatTemplate),
     /// The chat template of Qwen4, with tools.
     Qwen4,
     /// The template the model is released with.
@@ -252,7 +253,7 @@ pub async fn run(args: ServeArgs) -> Result<()> {
         &args.sampling,
         &nothing,
         args.max_tokens_cap,
-        Template::ChatMl,
+        Template::Chat(ChatTemplate::ChatMl),
     )?;
     if args.qwen4.fast {
         return Err(unmet(
@@ -307,9 +308,13 @@ pub async fn run(args: ServeArgs) -> Result<()> {
             String::new()
         }
     );
-    let template = match &served.format {
-        Some(format) => Template::Model(Arc::new(format.clone())),
-        None => Template::ChatMl,
+    let template = match (&served.format, served.builtin) {
+        (Some(format), _) => Template::Model(Arc::new(format.clone())),
+        (None, Some(t)) => {
+            eprintln!("chat template: {}", t.name());
+            Template::Chat(t)
+        }
+        (None, None) => Template::Chat(ChatTemplate::ChatMl),
     };
     let defaults = Defaults::from_args(
         &args.sampling,
@@ -322,7 +327,7 @@ pub async fn run(args: ServeArgs) -> Result<()> {
     let desk = Desk::new(
         queue,
         Arc::clone(&served.tokenizer),
-        (served.format.clone(), served.turn),
+        (served.format.clone(), served.builtin, served.turn),
         context,
         IdGenerator::new(name.clone()),
     );
@@ -743,10 +748,10 @@ fn message_text(content: Option<&Value>, index: usize) -> ApiResult<String> {
     }
 }
 
-/// The conversation in the ChatML template, ending with the open assistant
+/// The conversation formatted with `template`, ending with the open assistant
 /// turn.
-fn chatml_prompt(messages: &[Value]) -> ApiResult<String> {
-    let mut prompt = String::new();
+fn format_chat_prompt(template: ChatTemplate, messages: &[Value]) -> ApiResult<String> {
+    let mut pairs: Vec<(&str, String)> = Vec::with_capacity(messages.len());
     let mut last_role = "";
     for (index, message) in messages.iter().enumerate() {
         let Some(message) = message.as_object() else {
@@ -770,7 +775,7 @@ fn chatml_prompt(messages: &[Value]) -> ApiResult<String> {
             }
         };
         let text = message_text(message.get("content"), index)?;
-        prompt.push_str(&format!("<|im_start|>{role}\n{text}<|im_end|>\n"));
+        pairs.push((role, text));
         last_role = role;
     }
     if last_role != "user" {
@@ -778,8 +783,8 @@ fn chatml_prompt(messages: &[Value]) -> ApiResult<String> {
             "the last message must have the role user",
         ));
     }
-    prompt.push_str("<|im_start|>assistant\n");
-    Ok(prompt)
+    let refs: Vec<(&str, &str)> = pairs.iter().map(|(r, t)| (*r, t.as_str())).collect();
+    Ok(template.format_messages(&refs))
 }
 
 /// The stop strings of a request: one string or up to four; empty ones are
@@ -822,7 +827,7 @@ impl ChatRequest {
             .ok_or_else(|| ApiError::invalid("messages must be a non-empty array"))?;
         let (mut tools, mut schemas) = (Schemas::default(), None);
         let prompt = match &defaults.template {
-            Template::ChatMl => chatml_prompt(messages)?,
+            Template::Chat(t) => format_chat_prompt(*t, messages)?,
             Template::Qwen4 => {
                 let (prompt, types) = qwen4::prompt(body)?;
                 schemas = Some(types);
@@ -1520,7 +1525,13 @@ mod tests {
 
     fn from_args(args: &ServeArgs, released: &load::Released) -> Defaults {
         let cap = args.max_tokens_cap;
-        Defaults::from_args(&args.sampling, released, cap, Template::ChatMl).expect("settings")
+        Defaults::from_args(
+            &args.sampling,
+            released,
+            cap,
+            Template::Chat(ChatTemplate::ChatMl),
+        )
+        .expect("settings")
     }
 
     /// The numbers of the settings: the tokens of a reply and their cap, the
@@ -1538,7 +1549,7 @@ mod tests {
             top_k: 50,
             top_p: 0.9,
             seed: None,
-            template: Template::ChatMl,
+            template: Template::Chat(ChatTemplate::ChatMl),
         }
     }
 
@@ -1591,7 +1602,12 @@ mod tests {
         assert_eq!(numbers(&settings), (4096, 4096, 0.5, 0, 0.95, None));
         for flag in ["--temperature=-1", "--top-p=0", "--max-new-tokens=0"] {
             let args = serve_args(&[flag]);
-            let refused = Defaults::from_args(&args.sampling, &released, 9, Template::ChatMl);
+            let refused = Defaults::from_args(
+                &args.sampling,
+                &released,
+                9,
+                Template::Chat(ChatTemplate::ChatMl),
+            );
             assert!(refused.is_err(), "{flag}");
         }
     }

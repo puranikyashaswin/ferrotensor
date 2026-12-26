@@ -96,10 +96,10 @@ pub(super) fn q4_helpers(key: CoopKey) -> String {
     };
     format!(
         "{scales}// The four low codes of `codes` under the scale and minimum `sm`, decoded in
-// f32 and rounded once to f16.
-fn q4_halves(codes: u32, sm: vec2<f32>) -> vec4<f16> {{
+// f32 before the f16 overflow check and rounding.
+fn q4_f32s(codes: u32, sm: vec2<f32>) -> vec4<f32> {{
   let q = vec4<f32>(vec4<u32>(codes) & vec4<u32>(0xFu, 0xF0u, 0xF00u, 0xF000u));
-  return vec4<f16>(q * (sm.x * vec4<f32>(1.0, 0.0625, 0.00390625, 0.000244140625)) + sm.y);
+  return q * (sm.x * vec4<f32>(1.0, 0.0625, 0.00390625, 0.000244140625)) + sm.y;
 }}
 "
     )
@@ -165,25 +165,50 @@ pub(super) fn q4_load(words: u8, (codes, scale): (&str, &str)) -> String {
 }
 
 /// Decodes the codes `codes` under the scale word `scale` into `sb` from offset
-/// `o`, in address order so that the driver can merge the f16 stores.
+/// `o`, flagging and clamping values beyond the f16 range, in address order so
+/// that the driver can merge the f16 stores.
 pub(super) fn q4_store(words: u8, (codes, scale): (&str, &str), sb: &str) -> String {
-    let mut out = format!("      let sm = unpack2x16float({scale});\n");
+    let mut out =
+        format!("      let sm = unpack2x16float({scale});\n      let lim = vec4<f32>(F16_MAX);\n");
     for word in 0..usize::from(words) {
         let codes = if words == 1 {
             codes.to_string()
         } else {
             format!("{codes}.{}", ["x", "y", "z", "w"][word])
         };
-        for (half, shift) in ["", " >> 16u"].iter().enumerate() {
-            let name = format!("h{word}_{half}");
-            out.push_str(&format!(
-                "      let {name} = q4_halves({codes}{shift}, sm);\n"
-            ));
-            for (i, lane) in ["x", "y", "z", "w"].iter().enumerate() {
-                let at = 8 * word + 4 * half + i;
-                out.push_str(&format!("      {sb}[o + {at}u] = {name}.{lane};\n"));
+        let base = 8 * word;
+        let at = |i: usize| {
+            let off = base + i;
+            if off == 0 {
+                "o".to_string()
+            } else {
+                format!("o + {off}u")
             }
-        }
+        };
+        out.push_str(&format!(
+            "      let h0_{word} = q4_f32s({codes}, sm);
+      let h1_{word} = q4_f32s({codes} >> 16u, sm);
+      if (!(all(abs(h0_{word}) <= lim) && all(abs(h1_{word}) <= lim))) {{ overflow = true; }}
+      let g0_{word} = vec4<f16>(clamp(h0_{word}, -lim, lim));
+      let g1_{word} = vec4<f16>(clamp(h1_{word}, -lim, lim));
+      {sb}[{}] = g0_{word}.x;
+      {sb}[{}] = g0_{word}.y;
+      {sb}[{}] = g0_{word}.z;
+      {sb}[{}] = g0_{word}.w;
+      {sb}[{}] = g1_{word}.x;
+      {sb}[{}] = g1_{word}.y;
+      {sb}[{}] = g1_{word}.z;
+      {sb}[{}] = g1_{word}.w;
+",
+            at(0),
+            at(1),
+            at(2),
+            at(3),
+            at(4),
+            at(5),
+            at(6),
+            at(7),
+        ));
     }
     out
 }
@@ -415,6 +440,48 @@ fn load_b_f16(key: CoopKey, sb: &str) -> String {
     }
 }
 
+/// The end of an eight-wide weight load: `h0` and `h1` hold eight decoded
+/// weights as f32. They are flagged and clamped as the one-value path does, so
+/// that both report a weight beyond the f16 range, and written to `sb` at `o`.
+fn store_eight(sb: &str) -> String {
+    format!(
+        "      let lim = vec4<f32>(F16_MAX);
+      if (!(all(abs(h0) <= lim) && all(abs(h1) <= lim))) {{ overflow = true; }}
+      let g0 = vec4<f16>(clamp(h0, -lim, lim));
+      let g1 = vec4<f16>(clamp(h1, -lim, lim));
+      {sb}[o] = g0.x;
+      {sb}[o + 1u] = g0.y;
+      {sb}[o + 2u] = g0.z;
+      {sb}[o + 3u] = g0.w;
+      {sb}[o + 4u] = g1.x;
+      {sb}[o + 5u] = g1.y;
+      {sb}[o + 6u] = g1.z;
+      {sb}[o + 7u] = g1.w;
+"
+    )
+}
+
+/// Decodes the eight 8-bit codes of the words `w0` and `w1` with their block
+/// scale `sc` and stages them.
+pub(super) fn stage_q8_words(sb: &str) -> String {
+    format!(
+        "      let h0 = vec4<f32>(
+        f32(extractBits(w0, 0u, 8u)),
+        f32(extractBits(w0, 8u, 8u)),
+        f32(extractBits(w0, 16u, 8u)),
+        f32(extractBits(w0, 24u, 8u))
+      ) * sc;
+      let h1 = vec4<f32>(
+        f32(extractBits(w1, 0u, 8u)),
+        f32(extractBits(w1, 8u, 8u)),
+        f32(extractBits(w1, 16u, 8u)),
+        f32(extractBits(w1, 24u, 8u))
+      ) * sc;
+{}",
+        store_eight(sb)
+    )
+}
+
 /// Staging a 4-bit affine `b` tile into `sb`, each weight decoded in f32 and
 /// rounded once to f16.
 ///
@@ -497,37 +564,17 @@ fn load_b_q8(key: CoopKey, sb: &str) -> String {
       let q = idx % {chunks}u;
 {coords}      var w0 = 0i;
       var w1 = 0i;
-      var sc_h = f16(0.0);
+      var sc = 0.0;
       if (gn < n && gk < k) {{
         let wi = s >> 2u;
         w0 = bitcast<i32>(b[wi]);
         w1 = bitcast<i32>(b[wi + 1u]);
         let blk = s >> 5u;
-        sc_h = vec2<f16>(unpack2x16float(b[q8_scales + (blk >> 1u)]))[blk & 1u];
+        sc = unpack2x16float(b[q8_scales + (blk >> 1u)])[blk & 1u];
       }}
-      let sc = vec4<f16>(sc_h);
-      let h0 = vec4<f16>(
-        f16(extractBits(w0, 0u, 8u)),
-        f16(extractBits(w0, 8u, 8u)),
-        f16(extractBits(w0, 16u, 8u)),
-        f16(extractBits(w0, 24u, 8u))
-      ) * sc;
-      let h1 = vec4<f16>(
-        f16(extractBits(w1, 0u, 8u)),
-        f16(extractBits(w1, 8u, 8u)),
-        f16(extractBits(w1, 16u, 8u)),
-        f16(extractBits(w1, 24u, 8u))
-      ) * sc;
-      {sb}[o] = h0.x;
-      {sb}[o + 1u] = h0.y;
-      {sb}[o + 2u] = h0.z;
-      {sb}[o + 3u] = h0.w;
-      {sb}[o + 4u] = h1.x;
-      {sb}[o + 5u] = h1.y;
-      {sb}[o + 6u] = h1.z;
-      {sb}[o + 7u] = h1.w;
-    }}
-"
+{}    }}
+",
+            stage_q8_words(sb)
         )
     } else {
         let count = bk * bn / nt;

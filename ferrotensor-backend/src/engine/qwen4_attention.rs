@@ -10,7 +10,7 @@
 //! own and is built on first use, so a device that refuses it costs this layer
 //! only.
 
-use super::{dummy_storage, immediate_params, uniform, ComputeEngine, Kernel};
+use super::{immediate_params, uniform, ComputeEngine, Kernel};
 use crate::{DType, UnifiedTensor, WgpuContext};
 use std::sync::OnceLock;
 
@@ -347,14 +347,13 @@ impl ComputeEngine {
             let p = params(0, 1, chunks)?;
             let kv_groups = (chunks, to_u32(kv_heads)?, 1);
             // The list of keys; a kernel that reads none still needs a buffer.
-            let no_list = dummy_storage(ctx);
-            let list: &dyn super::Arg = match selected {
+            let list = match selected {
                 Some((tensor, _)) => tensor.buffer(),
-                None => &no_list,
+                None => self.stub_read(ctx),
             };
             if chunks == 1 {
                 // The kernel writes the output itself; the partial buffers are unused.
-                let (opart, ml) = (dummy_storage(ctx), dummy_storage(ctx));
+                let (opart, ml) = (self.stub_rw_a(ctx), self.stub_rw_b(ctx));
                 self.run(
                     ctx,
                     &kernels.decode,
@@ -365,8 +364,8 @@ impl ComputeEngine {
                         (8, args.v_cache.buffer()),
                         (9, gate.buffer()),
                         (10, args.out.buffer()),
-                        (11, &opart),
-                        (12, &ml),
+                        (11, opart),
+                        (12, ml),
                         (14, list),
                     ],
                     kv_groups,

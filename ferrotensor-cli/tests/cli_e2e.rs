@@ -208,6 +208,37 @@ fn info_warns_about_a_driver_file_that_does_not_exist() {
     );
 }
 
+/// Under WSL (`WSL_DISTRO_NAME` set) with no hardware GPU selected, `info`
+/// says how to reach the GPU through Direct3D 12; with a hardware GPU it
+/// gives no such hint.
+#[test]
+fn info_under_wsl_gives_the_d3d12_route_without_a_gpu() {
+    let out = Command::new(env!("CARGO_BIN_EXE_ferrotensor"))
+        .args(["info", "--json"])
+        .env("WSL_DISTRO_NAME", "Test")
+        .output()
+        .expect("run the ferrotensor binary");
+    let stdout = text(&out.stdout);
+    let info: serde_json::Value =
+        serde_json::from_str(&stdout).unwrap_or_else(|e| panic!("{e}\nstdout: {stdout}"));
+    let hardware = info["adapters"]
+        .as_array()
+        .expect("adapters")
+        .iter()
+        .any(|a| a["selected"] == true && a["device_type"] != "Cpu");
+    let hints = info["hints"].as_array().expect("hints");
+    if hardware {
+        assert!(hints.is_empty(), "{info}");
+    } else {
+        assert!(
+            hints.iter().any(|h| h
+                .as_str()
+                .is_some_and(|h| h.contains("GALLIUM_DRIVER=d3d12"))),
+            "{info}"
+        );
+    }
+}
+
 /// `export-adapter` reads only `config.json`, and refuses a config the model
 /// builder refuses with exit code 2, naming the file and the field.
 #[test]
@@ -2124,7 +2155,10 @@ fn chat_refuses_a_tokenizer_without_chatml_tokens() {
     let run = ferrotensor_with_input(&["chat", "--model", s(model.path())], "");
     let stderr = text(&run.stderr);
     assert_eq!(run.status.code(), Some(2), "stderr: {stderr}");
-    assert!(stderr.contains("ChatML models only"), "stderr: {stderr}");
+    assert!(
+        stderr.contains("no supported chat template"),
+        "stderr: {stderr}"
+    );
     assert!(stderr.contains("generate --raw"), "stderr: {stderr}");
 }
 
@@ -2545,6 +2579,54 @@ fn serve_warns_when_it_listens_beyond_the_loopback_address() {
     assert_eq!(status, 200);
 }
 
+/// The tiny tokenizer with Mistral's `<s>` 1, `</s>` 2, `[INST]` 62 and
+/// `[/INST]` 63 as added tokens and no post-processor.
+fn write_tiny_mistral_tokenizer(dir: &Path) {
+    common::write_tiny_tokenizer(dir);
+    let path = dir.join("tokenizer.json");
+    let mut json = read_json(&path);
+    let mut added = Vec::new();
+    for (id, token) in [(1, "<s>"), (2, "</s>"), (62, "[INST]"), (63, "[/INST]")] {
+        let vocab = json["model"]["vocab"].as_object_mut().expect("vocab");
+        vocab.remove(&format!("w{id}"));
+        vocab.insert(token.to_string(), serde_json::json!(id));
+        added.push(serde_json::json!({
+            "id": id, "content": token, "single_word": false, "lstrip": false,
+            "rstrip": false, "normalized": false, "special": true
+        }));
+    }
+    json["added_tokens"] = serde_json::Value::Array(added);
+    std::fs::write(path, json.to_string()).expect("write tokenizer");
+}
+
+#[test]
+#[ignore = "needs a GPU"]
+fn serve_generate_and_chat_give_a_mistral_prompt_one_bos() {
+    let model = model_dir("serve-mistral");
+    write_tiny_mistral_tokenizer(model.path());
+    // <s> [INST] w5 w6 [/INST]
+    let generated = greedy_generate(model.path(), "w5 w6", "4", &[]);
+    assert_eq!(generated["prompt_tokens"], 5, "{generated}");
+    let replies = chat_replies(&chat(
+        model.path(),
+        &["--json", "--temperature", "0"],
+        "w5 w6\n",
+    ));
+    assert_eq!(replies[0]["prompt_tokens"], 5, "{replies:?}");
+
+    let server = Server::start(model.path(), &[]);
+    assert!(
+        server.log.contains("chat template: Mistral"),
+        "{}",
+        server.log
+    );
+    let body = chat_body(&[("user", "w5 w6")], serde_json::json!({}));
+    let (status, reply) = http_post(&server.addr, "/v1/chat/completions", &body);
+    assert_eq!(status, 200, "{reply}");
+    let reply = json_body(&reply);
+    assert_eq!(reply["usage"]["prompt_tokens"], 5, "{reply}");
+}
+
 #[test]
 #[ignore = "needs a GPU"]
 fn serve_refuses_a_tokenizer_without_chatml_tokens() {
@@ -2552,7 +2634,10 @@ fn serve_refuses_a_tokenizer_without_chatml_tokens() {
     let run = ferrotensor(&["serve", "--model", s(model.path()), "--port", "0"]);
     let stderr = text(&run.stderr);
     assert_eq!(run.status.code(), Some(2), "stderr: {stderr}");
-    assert!(stderr.contains("no chat template"), "stderr: {stderr}");
+    assert!(
+        stderr.contains("no supported chat template"),
+        "stderr: {stderr}"
+    );
 }
 
 #[test]

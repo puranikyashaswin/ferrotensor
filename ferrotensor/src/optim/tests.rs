@@ -174,3 +174,77 @@ fn gpu_training_matches_cpu() {
         assert!((a - b).abs() < 1e-3, "gpu {a} vs cpu {b}");
     }
 }
+
+#[test]
+fn optimizers_lock_parameter_and_gradient_in_address_order() {
+    use crate::tensor::tests::{assert_locks_in_address_order, two_by_address};
+
+    for step in [
+        |w: Tensor| optim::AdamW::new(vec![w], 0.1).step(),
+        |w: Tensor| optim::SGD::new(vec![w], 0.1).step(),
+        |w: Tensor| optim::SGD::with_momentum(vec![w], 0.1, 0.9).step(),
+    ] {
+        let (grad, param) = two_by_address();
+        param.set_grad(Some(grad.clone()));
+        let w = param.clone();
+        assert_locks_in_address_order(&param, &grad, move || step(w));
+    }
+}
+
+/// The update is `((m / bias1) / (sqrt(v / bias2) + eps)) * lr`, bit for bit,
+/// with each division by a bias done as `div_scalar` does it. A gradient that
+/// shares the parameter's storage takes the tensor-op path, any other the CPU
+/// loop.
+#[test]
+fn adamw_keeps_the_order_of_operations_bit_for_bit() {
+    let cpu = Device::cpu();
+    let (lr, beta1, beta2, eps) = (0.01f32, 0.9f32, 0.999f32, 1e-8f32);
+    let bits = |x: &[f32]| x.iter().map(|x| x.to_bits()).collect::<Vec<_>>();
+    for (wd, shared) in [(0.0f32, false), (0.1, false), (0.0, true), (0.1, true)] {
+        let mut p: Vec<f32> = (0..64).map(|i| (i as f32 * 0.37).sin() * 3.0).collect();
+        let (mut m, mut v) = (vec![0.0f32; 64], vec![0.0f32; 64]);
+        let w = Tensor::from_vec(p.clone(), &[64], &cpu);
+        let mut opt = optim::AdamW::new(vec![w.clone()], lr).weight_decay(wd);
+        for t in 1..=5 {
+            let g: Vec<f32> = if shared {
+                p.clone()
+            } else {
+                (0..64).map(|i| ((i * t) as f32 * 0.11).cos()).collect()
+            };
+            w.set_grad(Some(if shared {
+                w.detach()
+            } else {
+                Tensor::from_vec(g.clone(), &[64], &cpu)
+            }));
+            opt.step();
+            let bias1 = 1.0 - beta1.powi(t);
+            let bias2 = 1.0 - beta2.powi(t);
+            for i in 0..64 {
+                m[i] = m[i] * beta1 + g[i] * (1.0 - beta1);
+                v[i] = v[i] * beta2 + (g[i] * g[i]) * (1.0 - beta2);
+                let denom = (v[i] * (1.0 / bias2)).sqrt() + eps;
+                let update = ((m[i] * (1.0 / bias1)) / denom) * lr;
+                p[i] = p[i] * (1.0 - lr * wd) - update;
+            }
+            assert_eq!(
+                bits(&w.to_vec()),
+                bits(&p),
+                "step {t}, weight decay {wd}, shared {shared}"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_refused_clip_value_leaves_the_gradient_usable() {
+    let w = Tensor::from_vec(vec![1.0], &[1], &Device::cpu());
+    w.set_grad(Some(Tensor::from_vec(vec![2.0], &[1], &Device::cpu())));
+    for clip in [-1.0, f32::NAN] {
+        let params = [w.clone()];
+        let refused = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            optim::clip_grad_value(&params, clip);
+        }));
+        assert!(refused.is_err(), "clip {clip}");
+        assert_eq!(w.grad().expect("gradient").to_vec(), [2.0]);
+    }
+}

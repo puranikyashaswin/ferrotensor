@@ -42,7 +42,8 @@ mod metal;
 #[path = "metal_none.rs"]
 mod metal;
 pub mod mxfp;
-mod par;
+#[doc(hidden)]
+pub mod par;
 mod pin;
 /// Size-keyed reuse of GPU buffers.
 pub mod pool;

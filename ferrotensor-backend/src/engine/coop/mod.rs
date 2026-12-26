@@ -82,6 +82,41 @@ pub use tiles::{CoopConfig, CoopTile};
 /// November 2026).
 pub const MIN_ROWS: u32 = 2;
 
+/// Environment variable that sends products against 4-bit and 8-bit weights
+/// to the cooperative-matrix kernels too: `1` turns it on, anything else leaves
+/// it off (the default). Read once, when the engine is built.
+///
+/// Off, such a product runs on the kernels that decode the weight in f32. On,
+/// an output differs from the exact product by the rounding below.
+///
+/// - A weight is decoded in f32 (`code * scale + min`, or `code * scale` for
+///   8 bits) and rounded to f16 when it is staged. `a` is rounded to f16.
+/// - The cooperative matrices accumulate in f32. A product of two f16 values
+///   is exact in f32. The K terms are added in f32 in the order the hardware
+///   picks (with K split, the partial sums are added afterwards), then `alpha`
+///   and `beta` apply in f32. An output is within
+///   `gamma * (|alpha| * sum |a_k * w_k| + |beta * old|)` of the exact result
+///   on the rounded inputs, with `gamma = (K + 2) u / (1 - (K + 2) u)` and
+///   `u = 2^-24`. This assumes that the f16 conversions round to nearest
+///   (WGSL leaves the direction open) and that the hardware adds with at least
+///   f32 precision.
+/// - A decoded weight or a value of `a` beyond 65504 (or NaN) is clamped, the
+///   first element of its workgroup's output tile is set to NaN, and it is
+///   counted in [`ComputeEngine::coop_f16_overflows`].
+const COOP_QUANT_ENV: &str = "FERROTENSOR_COOP_QUANT";
+
+/// Whether a value of [`COOP_QUANT_ENV`] (`None`: unset) turns it on.
+fn coop_quant_from_env(value: Option<&str>) -> bool {
+    value.map(str::trim) == Some("1")
+}
+
+/// Whether the router takes a product to the kernel on a device that runs it:
+/// the shape suits it, and a 4-bit or 8-bit weight also needs `quant`, the
+/// [`COOP_QUANT_ENV`] switch.
+fn weight_routes(quant: bool, dtype: DType, dims: (u32, u32, u32)) -> bool {
+    shape_routes(dtype, dims) && (quant || !matches!(dtype, DType::Q4 | DType::Q8))
+}
+
 /// Whether the shape of a product suits the kernel, apart from whether the
 /// device runs it: an f16, 4-bit or 8-bit weight, at least [`MIN_ROWS`] rows,
 /// and 16 or more for K and N.
@@ -204,6 +239,8 @@ pub(super) struct Coop {
     forced: bool,
     /// Whether the first-use check failed, here or in an earlier run.
     refused: AtomicBool,
+    /// Whether 4-bit and 8-bit weights route here ([`COOP_QUANT_ENV`]).
+    quant: bool,
     /// Workgroups a grid aims for, as for the small-M kernel.
     target: u32,
     /// Whether the `TUNED` table of `plan` applies: it was measured on a discrete GPU.
@@ -349,6 +386,7 @@ impl Coop {
             routed: AtomicBool::new(true),
             forced,
             refused: AtomicBool::new(false),
+            quant: coop_quant_from_env(std::env::var(COOP_QUANT_ENV).ok().as_deref()),
             target,
             tuned: profile.is_discrete(),
             max_bytes: profile.max_workgroup_storage_bytes,
@@ -577,6 +615,7 @@ impl Coop {
                 pipeline,
                 layout,
                 entry_point: "matmul_coop",
+                exact_sizes: false,
             })
         }))
     }
@@ -596,6 +635,14 @@ impl ComputeEngine {
     #[must_use]
     pub fn coop_matmul_active(&self) -> bool {
         self.coop.as_ref().is_some_and(|c| c.routed.load(Relaxed))
+    }
+
+    /// Whether products against 4-bit and 8-bit weights run on cooperative
+    /// matrices too: they are active and `FERROTENSOR_COOP_QUANT=1` was set.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn coop_quant_active(&self) -> bool {
+        self.coop_matmul_active() && self.coop.as_ref().is_some_and(|c| c.quant)
     }
 
     /// Whether [`matmul_at_mixed_into`](Self::matmul_at_mixed_into) runs on the cooperative-matrix
@@ -697,18 +744,31 @@ impl ComputeEngine {
     /// Whether [`matmul_run`](Self::matmul_run) sends an `m x k x n` product
     /// against a `dtype` weight to the cooperative-matrix kernel.
     pub(super) fn coop_routes(&self, dtype: DType, (m, k, n): (u32, u32, u32)) -> bool {
+        self.coop_matmul_active()
+            && weight_routes(
+                self.coop.as_ref().is_some_and(|c| c.quant),
+                dtype,
+                (m, k, n),
+            )
+    }
+
+    /// As [`coop_routes`](Self::coop_routes) for an opt-in inference weight layout
+    /// (blocked 4-bit weights or 8-bit inputs), which uses cooperative matrices
+    /// whenever they are active without `FERROTENSOR_COOP_QUANT`.
+    pub(super) fn coop_routes_optin(&self, dtype: DType, (m, k, n): (u32, u32, u32)) -> bool {
         self.coop_matmul_active() && shape_routes(dtype, (m, k, n))
     }
 
     /// Runs `out = alpha * a[M, K] @ op(b) + beta * out` (`ep`) on the
     /// cooperative-matrix kernel, with f16 `b` stored `[N, K]`
     /// (`transposed_b`) or `[K, N]`, whether or not the router would send
-    /// the product there.
+    /// the product there. A 4-bit or 8-bit `b` runs here too, without
+    /// `FERROTENSOR_COOP_QUANT`, with the rounding described there.
     ///
     /// # Errors
     ///
     /// Returns an error when the device has no cooperative matrices, `b` is
-    /// not f16, the shapes do not match or no tile fits the device.
+    /// not f16, Q4 or Q8, the shapes do not match or no tile fits the device.
     #[doc(hidden)]
     pub fn matmul_coop_into(
         &self,
@@ -816,7 +876,7 @@ impl ComputeEngine {
         let Some(coop) = self.coop.as_ref() else {
             return false;
         };
-        if !coop.bytes || !self.coop_routes(tensors[1].dtype, dims) {
+        if !coop.bytes || !self.coop_routes_optin(tensors[1].dtype, dims) {
             return false;
         }
         let group = tensors[1].q4_group().map_or(0, |g| g.size() as u32);
@@ -1982,6 +2042,139 @@ mod tests {
                         );
                         if let Err(e) = validator.validate(&module) {
                             panic!("{key:?} {frag:?} imm:\n{}", e.emit_to_string(&imm));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn the_quant_switch_is_on_only_for_1() {
+        assert!(super::coop_quant_from_env(Some("1")));
+        for value in [
+            None,
+            Some(""),
+            Some("0"),
+            Some("yes"),
+            Some("11"),
+            Some("on"),
+        ] {
+            assert!(!super::coop_quant_from_env(value), "{value:?}");
+        }
+    }
+
+    #[test]
+    fn without_the_switch_no_4_or_8_bit_product_routes() {
+        for m in [1, 2, 16, 17, 512] {
+            for k in [8, 64, 2048] {
+                for n in [8, 64, 8192] {
+                    let dims = (m, k, n);
+                    for dtype in [DType::Q4, DType::Q8] {
+                        assert!(!super::weight_routes(false, dtype, dims), "{dims:?}");
+                        assert_eq!(
+                            super::weight_routes(true, dtype, dims),
+                            shape_routes(dtype, dims)
+                        );
+                    }
+                    for dtype in [DType::FP16, DType::FP32] {
+                        for quant in [false, true] {
+                            assert_eq!(
+                                super::weight_routes(quant, dtype, dims),
+                                shape_routes(dtype, dims),
+                                "{dtype:?} {dims:?} {quant}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn every_4_and_8_bit_load_reports_a_weight_beyond_f16() {
+        for weight in [
+            WeightKind::Q4 { words: 1 },
+            WeightKind::Q4 { words: 2 },
+            WeightKind::Q4 { words: 4 },
+            WeightKind::Q8,
+        ] {
+            for tile in CoopTile::every() {
+                let words = match weight {
+                    WeightKind::Q4 { words } => u32::from(words),
+                    _ => 1,
+                };
+                if !(tile.bn * tile.bk / tile.threads()).is_multiple_of(8 * words) {
+                    continue;
+                }
+                for transposed_b in [false, true] {
+                    for b_vec8 in [false, true] {
+                        let mut tile = tile;
+                        // Without `b_vec8` these weights take the plain loop.
+                        tile.prefetch &= b_vec8;
+                        let key = CoopKey {
+                            tile,
+                            transposed_b,
+                            a_vec4: b_vec8,
+                            b_vec8,
+                            weight,
+                            loader: LoaderKind::Plain,
+                            epilogue: EpilogueKind::AlphaBeta,
+                            grouped: false,
+                        };
+                        let src = source_with(key, Frag::Sixteen);
+                        if b_vec8 {
+                            let stores = src.matches("[o + 7u] =").count() * words as usize;
+                            let checks = src.matches("<= lim))) { overflow = true; }").count();
+                            assert!(stores > 0, "{key:?}");
+                            assert_eq!(checks, stores, "{key:?}");
+                        } else {
+                            let f16 = CoopKey {
+                                weight: WeightKind::F16,
+                                ..key
+                            };
+                            let flags = |src: &str| src.matches("overflow = true").count();
+                            assert!(
+                                flags(&src) > flags(&source_with(f16, Frag::Sixteen)),
+                                "{key:?}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // The eight-wide Q4 loads read one scale and minimum for the eight codes
+    // of a word, so the word must lie in one group.
+    #[test]
+    fn eight_q4_codes_of_a_load_never_cross_a_group() {
+        for tile in CoopTile::every() {
+            for sb_t in [false, true] {
+                for len in 16..=520u32 {
+                    let (k, n) = if sb_t { (len, 64) } else { (64, len) };
+                    let key = super::coop_key(
+                        tile,
+                        (WeightKind::Q4 { words: 1 }, 64, super::Rows::Half, false),
+                        (sb_t, LoaderKind::Plain),
+                        (k, n),
+                    );
+                    if !key.b_vec8 {
+                        continue;
+                    }
+                    // A load starts at `row * len + k0 + q * 8` (or `n0`),
+                    // where k0 counts steps of BK and n0 tiles of BN.
+                    assert!(tile.bk.is_multiple_of(8) && tile.bn.is_multiple_of(8));
+                    for split in 1..5 {
+                        assert!(super::split_k(k, tile.bk, split).1.is_multiple_of(8));
+                    }
+                    for group in crate::q4::Q4Group::SIZES {
+                        let lg = group.trailing_zeros();
+                        for row in 0..3 {
+                            for col in (0..len).step_by(8) {
+                                let s = row * len + col;
+                                assert_eq!(s >> lg, (s + 7) >> lg, "{len} {group} {row} {col}");
+                            }
                         }
                     }
                 }

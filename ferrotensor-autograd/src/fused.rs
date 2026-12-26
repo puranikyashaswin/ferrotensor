@@ -365,11 +365,28 @@ impl FusedProjections {
         if let Some(x_tensor) = x_grad {
             let mut sources: Vec<&UnifiedTensor> = dys.to_vec();
             sources.extend(du.as_ref());
+            // The cooperative kernel reads one matrix at its best tile but the
+            // sources in place at 23 to 25 TFLOPS whatever the tile (H100 NVL);
+            // the copy costs far less than the difference. No other kernel was
+            // measured to gain by it, so they read the sources in place, and so
+            // does a product whose copy would not fit in one binding.
+            let width = sources.iter().filter_map(|t| t.shape.get(1)).sum();
+            let product = (m, width, self.input_size());
+            let packs = engine.matmul_fused_takes_coop(product, true)
+                && ComputeEngine::pack_columns_fits(ctx, m, width);
+            let packed = packs.then(|| {
+                let packed = UnifiedTensor::empty(ctx, &[m, width]);
+                must(engine.pack_columns(ctx, &sources, &packed));
+                packed
+            });
             x_tensor.accumulate_grad_with(engine, |out, epilogue| {
+                let a = packed
+                    .as_ref()
+                    .map_or(FusedA::Sources(&sources), FusedA::Plain);
                 must(engine.matmul_fused_into(
                     ctx,
                     &FusedSpec {
-                        a: FusedA::Sources(&sources),
+                        a,
                         b: &self.weight,
                         transposed_b: true,
                         out: FusedOut::AlphaBeta { out, epilogue },

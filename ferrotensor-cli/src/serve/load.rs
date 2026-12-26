@@ -12,11 +12,11 @@ use ferrotensor_graph::model_builder::Lfm2ModelBuilder;
 use ferrotensor_graph::muse_draft::DraftedMuse;
 use ferrotensor_graph::muse_stages::MuseStages;
 use ferrotensor_graph::paged::{PagedModel, Place};
-use ferrotensor_loader::chat_template::ChatTemplate;
+use ferrotensor_loader::chat_template::ChatTemplate as JinjaTemplate;
 use ferrotensor_loader::draft_config::load_draft_config;
 use ferrotensor_loader::muse_config::load_muse_config;
 use ferrotensor_loader::qwen35_config::{load_qwen35_config, QWEN35_MODEL_TYPES};
-use ferrotensor_loader::{Lfm2Config, Tokenizer, WeightsContext};
+use ferrotensor_loader::{ChatTemplate, Lfm2Config, Tokenizer, WeightsContext};
 use serde::Deserialize;
 use std::path::Path;
 use std::sync::Arc;
@@ -27,8 +27,10 @@ pub(super) struct Served {
     pub(super) ctx: Arc<WgpuContext>,
     pub(super) engine: Arc<ComputeEngine>,
     pub(super) tokenizer: Arc<Tokenizer>,
-    /// The chat format, or `None` for plain ChatML.
+    /// The released chat format, or `None` when using a built-in tokenizer template.
     pub(super) format: Option<ChatFormat>,
+    /// The auto-detected tokenizer chat template when `format` is `None`.
+    pub(super) builtin: Option<ChatTemplate>,
     /// The ids that end a reply.
     pub(super) stop: Vec<u32>,
     /// The id that starts a turn, if the model has one.
@@ -97,16 +99,19 @@ pub(super) async fn load(args: &ServeArgs) -> Result<Served> {
         _ => load_llama(args).await?,
     };
     let (released, template) = match dir.as_deref().filter(|dir| dir.is_dir()) {
-        Some(dir) => (Released::of(dir)?, ChatTemplate::from_dir(dir)?),
+        Some(dir) => (Released::of(dir)?, JinjaTemplate::from_dir(dir)?),
         None => (Released::default(), None),
     };
     let token = |token: &str| tokenizer.vocab.get(token).copied();
     let source = dir.as_deref().map(template_source).unwrap_or_default();
     let format = template.map(|t| ChatFormat::new(t, &source, &tokenizer));
-    let chatml = token("<|im_start|>").and(token("<|im_end|>"));
-    if format.is_none() && chatml.is_none() {
+    let builtin = format
+        .is_none()
+        .then(|| tokenizer.chat_template())
+        .flatten();
+    if format.is_none() && builtin.is_none() {
         return Err(unmet(
-            "the model has no chat template (chat_template.jinja, or one in tokenizer_config.json) and its tokenizer has no <|im_start|> and <|im_end|> tokens for ChatML",
+            "the model has no chat template (chat_template.jinja, or one in tokenizer_config.json) and serve found no supported chat template (ChatML, Llama 3, Zephyr or Mistral) in the tokenizer",
         ));
     }
     let mut stop = config.eos_token_ids.clone();
@@ -116,8 +121,11 @@ pub(super) async fn load(args: &ServeArgs) -> Result<Served> {
         None => {}
     }
     stop.extend(token("<|endoftext|>"));
-    // It closes a turn of ChatML even when the config names another token.
-    stop.extend(chatml.filter(|_| format.is_none() || source.contains("<|im_end|>")));
+    if let Some(builtin) = builtin {
+        stop.extend(token(builtin.stop_token()));
+    } else if source.contains("<|im_end|>") {
+        stop.extend(token("<|im_end|>"));
+    }
     let turn = token("<|im_start|>");
     // The tokenizer only guesses its end token, by the usual names or as id 2.
     if stop.is_empty() {
@@ -131,6 +139,7 @@ pub(super) async fn load(args: &ServeArgs) -> Result<Served> {
         engine,
         tokenizer: Arc::new(tokenizer),
         format,
+        builtin,
         stop,
         turn,
         config,

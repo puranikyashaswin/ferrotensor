@@ -265,7 +265,7 @@ fn compare_with_dequantised(tag: &str, rows: &[Vec<u32>], lora: bool) {
     }
     let q = logits(&gpu, &m_q8, rows);
     let r = logits(&gpu, &m_ref, rows);
-    let (rel, abs) = if gpu.engine.coop_matmul_active() {
+    let (rel, abs) = if gpu.engine.coop_quant_active() {
         (1e-2, 1e-2)
     } else {
         (1e-3, 1e-4)
@@ -428,7 +428,7 @@ fn q8_kv_cache_generation_matches_dequantised_f32() {
     let prompt = &pattern_sequence()[..5];
     let (tq, lq) = generate(&gpu, &m_q8, prompt, 10);
     let (tr, lr) = generate(&gpu, &m_ref, prompt, 10);
-    let (rel, abs) = if gpu.engine.coop_matmul_active() {
+    let (rel, abs) = if gpu.engine.coop_quant_active() {
         (1e-2, 1e-2)
     } else {
         (1e-3, 1e-4)
@@ -600,7 +600,7 @@ fn compare_training_pass(tag: &str, rows: &[Vec<u32>], targets: &[Vec<u32>]) {
     }
     let q = pass(&gpu, &m_q8, rows, targets);
     let r = pass(&gpu, &m_ref, rows, targets);
-    let (logit_rel, logit_abs, loss_rel, grad_rel, grad_abs) = if gpu.engine.coop_matmul_active() {
+    let (logit_rel, logit_abs, loss_rel, grad_rel, grad_abs) = if gpu.engine.coop_quant_active() {
         (1e-2, 1e-2, 2e-3, 2e-2, 5e-3)
     } else {
         (1e-3, 1e-4, 1e-4, 1e-3, 1e-5)

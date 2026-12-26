@@ -13,6 +13,7 @@
 //! a seeded generator, so a run is reproducible.
 
 use crate::checkpoint::LoraCheckpoint;
+use ferrotensor_backend::par::try_map;
 use ferrotensor_graph::family::{family_spec, Architecture};
 use ferrotensor_loader::{Lfm2Config, WeightsContext};
 use std::collections::HashMap;
@@ -73,37 +74,129 @@ impl Rng {
     }
 }
 
+/// A dot product with four running sums, which the compiler can keep in vector
+/// registers. The order of the additions is fixed, so a run repeats bit for
+/// bit.
 fn dot(a: &[f64], b: &[f64]) -> f64 {
-    a.iter().zip(b).map(|(x, y)| x * y).sum()
+    let (mut s0, mut s1, mut s2, mut s3) = (0.0, 0.0, 0.0, 0.0);
+    let (ac, ar) = a.as_chunks::<4>();
+    let (bc, br) = b.as_chunks::<4>();
+    for (x, y) in ac.iter().zip(bc) {
+        s0 += x[0] * y[0];
+        s1 += x[1] * y[1];
+        s2 += x[2] * y[2];
+        s3 += x[3] * y[3];
+    }
+    let mut s = (s0 + s1) + (s2 + s3);
+    for (&x, &y) in ar.iter().zip(br) {
+        s += x * y;
+    }
+    s
+}
+
+/// Number of worker threads for `times` / `times_transposed` over `k` sketch
+/// vectors of a `rows x cols` matrix, capped by the partitioned `axis`.
+fn svd_threads(rows: usize, cols: usize, k: usize, axis: usize) -> usize {
+    const PAR_WORK_THRESHOLD: usize = 1 << 17;
+    let work = rows.saturating_mul(cols).saturating_mul(k);
+    if work < PAR_WORK_THRESHOLD || axis < 2 {
+        return 1;
+    }
+    std::thread::available_parallelism()
+        .map(usize::from)
+        .unwrap_or(1)
+        .min(axis)
+        .max(1)
+}
+
+/// Runs `work` and turns a panic in it into an error, so that a failed thread
+/// ends the run with a message.
+fn caught<T>(work: impl FnOnce() -> Result<T, String>) -> Result<T, String> {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(work))
+        .unwrap_or_else(|_| Err("a thread of the PiSSA factorization panicked".to_string()))
 }
 
 /// `y_j = M x_j` for each vector `x_j` (`cols` long) of `x`; the `y_j`
 /// (`rows` long) are returned one after the other.
-fn times(m: &[f64], rows: usize, cols: usize, x: &[f64]) -> Vec<f64> {
+fn times(m: &[f64], rows: usize, cols: usize, x: &[f64]) -> Result<Vec<f64>, String> {
     let k = x.len() / cols;
     let mut y = vec![0.0; k * rows];
-    for (i, row) in m.chunks_exact(cols).enumerate() {
-        for (j, xj) in x.chunks_exact(cols).enumerate() {
-            y[j * rows + i] = dot(row, xj);
+    let threads = svd_threads(rows, cols, k, rows);
+    if threads <= 1 {
+        for (i, row) in m.chunks_exact(cols).enumerate() {
+            for (j, xj) in x.chunks_exact(cols).enumerate() {
+                y[j * rows + i] = dot(row, xj);
+            }
+        }
+        return Ok(y);
+    }
+    // Partition `rows` so each thread reads its own disjoint slice of `M` once
+    // without streaming the full matrix on every core.
+    let chunk_r = rows.div_ceil(threads);
+    let pieces: Vec<(usize, &[f64])> = m.chunks(chunk_r * cols).enumerate().collect();
+    let partials = try_map(pieces, |(t, m_chunk)| {
+        caught(|| {
+            let nr = m_chunk.len() / cols;
+            let mut local = vec![0.0; k * nr];
+            for (li, row) in m_chunk.chunks_exact(cols).enumerate() {
+                for (j, xj) in x.chunks_exact(cols).enumerate() {
+                    local[j * nr + li] = dot(row, xj);
+                }
+            }
+            Ok((t * chunk_r, nr, local))
+        })
+    })?;
+    for (r0, nr, local) in partials {
+        for j in 0..k {
+            y[j * rows + r0..j * rows + r0 + nr].copy_from_slice(&local[j * nr..(j + 1) * nr]);
         }
     }
-    y
+    Ok(y)
 }
 
 /// `z_j = M^T q_j` for each vector `q_j` (`rows` long) of `q`; the `z_j`
 /// (`cols` long) are returned one after the other.
-fn times_transposed(m: &[f64], rows: usize, cols: usize, q: &[f64]) -> Vec<f64> {
+fn times_transposed(m: &[f64], rows: usize, cols: usize, q: &[f64]) -> Result<Vec<f64>, String> {
     let k = q.len() / rows;
     let mut z = vec![0.0; k * cols];
-    for (i, row) in m.chunks_exact(cols).enumerate() {
-        for (j, zj) in z.chunks_exact_mut(cols).enumerate() {
-            let c = q[j * rows + i];
-            for (zv, mv) in zj.iter_mut().zip(row) {
-                *zv += c * mv;
+    let threads = svd_threads(rows, cols, k, cols);
+    if threads <= 1 {
+        for (i, row) in m.chunks_exact(cols).enumerate() {
+            for (j, zj) in z.chunks_exact_mut(cols).enumerate() {
+                let c = q[j * rows + i];
+                for (zv, mv) in zj.iter_mut().zip(row) {
+                    *zv += c * mv;
+                }
             }
         }
+        return Ok(z);
     }
-    z
+    // Partition `cols` so each thread reads a disjoint column strip of `M` and
+    // accumulates into a compact cache-resident `[k, nc]` block in exact row order.
+    let chunk_c = cols.div_ceil(threads);
+    let strips: Vec<usize> = (0..cols).step_by(chunk_c).collect();
+    let partials = try_map(strips, |c0| {
+        caught(|| {
+            let nc = chunk_c.min(cols - c0);
+            let mut local = vec![0.0; k * nc];
+            for (i, row) in m.chunks_exact(cols).enumerate() {
+                let m_slice = &row[c0..c0 + nc];
+                for (j, zj) in local.chunks_exact_mut(nc).enumerate() {
+                    let c = q[j * rows + i];
+                    for (zv, mv) in zj.iter_mut().zip(m_slice) {
+                        *zv += c * mv;
+                    }
+                }
+            }
+            Ok((c0, nc, local))
+        })
+    })?;
+    for (c0, nc, local) in partials {
+        for j in 0..k {
+            z[j * cols + c0..j * cols + c0 + nc].copy_from_slice(&local[j * nc..(j + 1) * nc]);
+        }
+    }
+    Ok(z)
 }
 
 /// Makes the vectors of `v` (each `n` long, one after the other) orthonormal
@@ -205,8 +298,8 @@ fn jacobi_eigen(g: &[f64], k: usize) -> Result<(Vec<f64>, Vec<f64>), String> {
 ///
 /// # Errors
 /// When the matrix is empty, `m` does not hold `rows * cols` values, `rank` is
-/// zero or above the smaller side of the matrix, a value is not finite, or the
-/// eigen-solve does not converge.
+/// zero or above the smaller side of the matrix, a value is not finite, a
+/// thread fails, or the eigen-solve does not converge.
 pub fn randomized_svd(
     m: &[f64],
     rows: usize,
@@ -233,20 +326,25 @@ pub fn randomized_svd(
     let k = (rank + OVERSAMPLE).min(smaller);
     let mut rng = Rng(seed);
     let sketch: Vec<f64> = (0..k * cols).map(|_| rng.normal()).collect();
-    let mut q = times(m, rows, cols, &sketch);
+    let mut q = times(m, rows, cols, &sketch)?;
     orthonormalize(&mut q, rows);
     for _ in 0..POWER_ITERATIONS {
-        let mut z = times_transposed(m, rows, cols, &q);
+        let mut z = times_transposed(m, rows, cols, &q)?;
         orthonormalize(&mut z, cols);
-        q = times(m, rows, cols, &z);
+        q = times(m, rows, cols, &z)?;
         orthonormalize(&mut q, rows);
     }
     // B = Q^T M has `k` rows of `cols` values, and M is close to Q B.
-    let b = times_transposed(m, rows, cols, &q);
+    let b = times_transposed(m, rows, cols, &q)?;
     let mut gram = vec![0.0; k * k];
-    for (i, bi) in b.chunks_exact(cols).enumerate() {
-        for (j, bj) in b.chunks_exact(cols).enumerate() {
-            gram[i * k + j] = dot(bi, bj);
+    for i in 0..k {
+        let bi = &b[i * cols..(i + 1) * cols];
+        gram[i * k + i] = dot(bi, bi);
+        for j in i + 1..k {
+            let bj = &b[j * cols..(j + 1) * cols];
+            let v = dot(bi, bj);
+            gram[i * k + j] = v;
+            gram[j * k + i] = v;
         }
     }
     let (eigenvalues, vectors) = jacobi_eigen(&gram, k)?;
@@ -554,34 +652,13 @@ fn write_residual(
             }
             inputs.push(w);
         }
-        let done: Vec<Result<Factored, String>> = std::thread::scope(|scope| {
-            let handles: Vec<_> = batch
-                .iter()
-                .zip(&inputs)
-                .map(|(module, w)| {
-                    scope.spawn(move || {
-                        factor(
-                            w,
-                            module.rows,
-                            module.cols,
-                            rank,
-                            scale,
-                            seed_for(&module.name),
-                        )
-                    })
-                })
-                .collect();
-            handles
-                .into_iter()
-                .map(|handle| {
-                    handle.join().unwrap_or_else(|_| {
-                        Err("a thread of the PiSSA factorization panicked".to_string())
-                    })
-                })
-                .collect()
-        });
-        for (module, result) in batch.iter().zip(done) {
-            let factored = result.map_err(|e| format!("{}.weight: {e}", module.name))?;
+        // The products inside `factor` stay on these threads.
+        let done = try_map(batch.iter().zip(&inputs).collect(), |(module, w)| {
+            let seed = seed_for(&module.name);
+            caught(|| factor(w, module.rows, module.cols, rank, scale, seed))
+                .map_err(|e| format!("{}.weight: {e}", module.name))
+        })?;
+        for (module, factored) in batch.iter().zip(done) {
             out.write_all(&factored.residual).map_err(io)?;
             tensors.insert(
                 format!("{}.lora_A.weight", module.name),
@@ -1177,5 +1254,118 @@ mod tests {
         }));
         let e = check_family(&gpt2).expect_err("gpt2");
         assert!(e.contains("GPT-2"), "{e}");
+    }
+
+    #[test]
+    fn parallel_times_and_times_transposed_match_sequential_bit_for_bit() {
+        // work = 128 * 96 * 16 = 196_608 >= PAR_WORK_THRESHOLD (131_072).
+        let (rows, cols, k) = (128, 96, 16);
+        let mut rng = Rng(42);
+        let m: Vec<f64> = (0..rows * cols).map(|_| rng.normal()).collect();
+        let x: Vec<f64> = (0..k * cols).map(|_| rng.normal()).collect();
+        let q: Vec<f64> = (0..k * rows).map(|_| rng.normal()).collect();
+
+        let got_y = super::times(&m, rows, cols, &x).expect("times");
+        let mut want_y = vec![0.0; k * rows];
+        for (i, row) in m.chunks_exact(cols).enumerate() {
+            for (j, xj) in x.chunks_exact(cols).enumerate() {
+                want_y[j * rows + i] = super::dot(row, xj);
+            }
+        }
+        assert_eq!(got_y, want_y);
+
+        let got_z = super::times_transposed(&m, rows, cols, &q).expect("times_transposed");
+        let mut want_z = vec![0.0; k * cols];
+        for (i, row) in m.chunks_exact(cols).enumerate() {
+            for (j, zj) in want_z.chunks_exact_mut(cols).enumerate() {
+                let c = q[j * rows + i];
+                for (zv, mv) in zj.iter_mut().zip(row) {
+                    *zv += c * mv;
+                }
+            }
+        }
+        assert_eq!(got_z, want_z);
+    }
+
+    #[test]
+    fn parallel_times_handles_non_multiple_of_four_dimensions() {
+        // Odd dimensions exercise the 4-way dot tail loop and uneven row/col splits.
+        let (rows, cols, k) = (131, 99, 13);
+        let mut rng = Rng(77);
+        let m: Vec<f64> = (0..rows * cols).map(|_| rng.normal()).collect();
+        let x: Vec<f64> = (0..k * cols).map(|_| rng.normal()).collect();
+        let q: Vec<f64> = (0..k * rows).map(|_| rng.normal()).collect();
+
+        let got_y = super::times(&m, rows, cols, &x).expect("times");
+        let mut want_y = vec![0.0; k * rows];
+        for (i, row) in m.chunks_exact(cols).enumerate() {
+            for (j, xj) in x.chunks_exact(cols).enumerate() {
+                want_y[j * rows + i] = super::dot(row, xj);
+            }
+        }
+        assert_eq!(got_y, want_y);
+
+        let got_z = super::times_transposed(&m, rows, cols, &q).expect("times_transposed");
+        let mut want_z = vec![0.0; k * cols];
+        for (i, row) in m.chunks_exact(cols).enumerate() {
+            for (j, zj) in want_z.chunks_exact_mut(cols).enumerate() {
+                let c = q[j * rows + i];
+                for (zv, mv) in zj.iter_mut().zip(row) {
+                    *zv += c * mv;
+                }
+            }
+        }
+        assert_eq!(got_z, want_z);
+    }
+
+    /// From 131,072 multiplications up the products run on several threads.
+    /// They are checked against plain serial f64 sums, and the SVD made with
+    /// them against a spectrum that is known without any solver.
+    #[test]
+    fn the_threaded_products_agree_with_serial_f64_sums() {
+        let (rows, cols, rank) = (300, 200, 8);
+        let k = rank + OVERSAMPLE;
+        assert!(rows * cols * k >= 1 << 17);
+        let sv: Vec<f64> = (0..24).map(|i| 50.0 * 0.5f64.powi(i)).collect();
+        let m = with_spectrum(rows, cols, &sv, 11);
+        let mut rng = Rng(3);
+
+        let x: Vec<f64> = (0..k * cols).map(|_| rng.normal()).collect();
+        let y = times(&m, rows, cols, &x).expect("times");
+        for (j, xj) in x.chunks_exact(cols).enumerate() {
+            for (i, row) in m.chunks_exact(cols).enumerate() {
+                let want: f64 = row.iter().zip(xj).map(|(a, b)| a * b).sum();
+                let size: f64 = row.iter().zip(xj).map(|(a, b)| (a * b).abs()).sum();
+                assert!((y[j * rows + i] - want).abs() <= 1e-13 * size);
+            }
+        }
+
+        // Each value is added up in row order, so these sums are the same bits.
+        let q: Vec<f64> = (0..k * rows).map(|_| rng.normal()).collect();
+        let z = times_transposed(&m, rows, cols, &q).expect("times_transposed");
+        for (j, zj) in z.chunks_exact(cols).enumerate() {
+            for (c, &got) in zj.iter().enumerate() {
+                let want: f64 = (0..rows).map(|i| q[j * rows + i] * m[i * cols + c]).sum();
+                assert_eq!(got, want);
+            }
+        }
+
+        let svd = randomized_svd(&m, rows, cols, rank, 5).expect("svd");
+        assert!(largest_relative_error(&svd, &sv) < 1e-10);
+        let (got, best) = (residual(&m, &svd), tail(&sv, rank));
+        assert!(got <= best * (1.0 + 1e-8), "{got} above the tail {best}");
+    }
+
+    #[test]
+    fn a_product_thread_that_fails_is_an_error() {
+        if std::thread::available_parallelism().map_or(1, usize::from) < 2 {
+            return;
+        }
+        let (rows, cols, k) = (128, 96, 16);
+        // One row more than `q` has values for, so each thread reads past it.
+        let m = vec![1.0; (rows + 1) * cols];
+        let q = vec![1.0; k * rows];
+        let e = times_transposed(&m, rows, cols, &q).expect_err("no values for the last row");
+        assert!(e.contains("panicked"), "{e}");
     }
 }

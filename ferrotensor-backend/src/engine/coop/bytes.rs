@@ -317,6 +317,7 @@ pub(super) fn kernel(ctx: &WgpuContext, source: &str, immediates: bool) -> Kerne
         pipeline: std::sync::Arc::new(pipeline),
         layout,
         entry_point: "matmul_coop",
+        exact_sizes: false,
     }
 }
 

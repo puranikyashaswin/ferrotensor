@@ -258,7 +258,8 @@ fn max_abs_diff(x: &[f32], y: &[f32]) -> f32 {
 }
 
 /// Asserts the 4-bit pass equals the dequantised-f32 pass to f32
-/// tolerance (or f16 cooperative-matrix tolerance when `coop` is active)
+/// tolerance (or f16 cooperative-matrix tolerance when `coop`, the
+/// `FERROTENSOR_COOP_QUANT` kernels, is on)
 /// and prints the largest differences.
 fn assert_matches(label: &str, q: &Pass, r: &Pass, coop: bool) {
     let (logit_rel, logit_abs, loss_rel, grad_rel, grad_abs) = if coop {
@@ -343,7 +344,7 @@ fn compare_with_dequantised(tag: &str, rows: &[Vec<u32>], targets: &[Vec<u32>]) 
     }
     let q = pass(&gpu, &m_q4, rows, targets);
     let r = pass(&gpu, &m_ref, rows, targets);
-    assert_matches(tag, &q, &r, gpu.engine.coop_matmul_active());
+    assert_matches(tag, &q, &r, gpu.engine.coop_quant_active());
     let o = pass(&gpu, &m_orig, rows, targets);
     report(&format!(
         "{tag}: quantisation effect (not a check): loss 4-bit {} vs original f32 weights {} (diff {:+.3e}, {:+.3}%), max |logit diff| {:.3e}",
@@ -505,7 +506,7 @@ fn q4_selection_matches_dequantising_exactly_those_weights() {
         "attn and head at 4 bits, groups of 16",
         &q,
         &r,
-        gpu.engine.coop_matmul_active(),
+        gpu.engine.coop_quant_active(),
     );
 }
 
@@ -675,7 +676,7 @@ fn q4_kv_cache_generation_matches_dequantised_f32() {
     let prompt = &pattern_sequence()[..5];
     let (tq, lq) = generate(&gpu, &m_q4, prompt, 10);
     let (tr, lr) = generate(&gpu, &m_ref, prompt, 10);
-    let (rel, abs) = if gpu.engine.coop_matmul_active() {
+    let (rel, abs) = if gpu.engine.coop_quant_active() {
         (1e-2, 1e-2)
     } else {
         (1e-3, 1e-4)
