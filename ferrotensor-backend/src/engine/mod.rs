@@ -749,24 +749,24 @@ impl ComputeEngine {
             ctx.device
                 .create_buffer_init(&wgpu::util::BufferInitDescriptor {
                     label: Some(label),
-                    contents: &[0u8; 4],
+                    contents: &[0u8; 16],
                     usage: wgpu::BufferUsages::STORAGE,
                 })
         })
     }
 
-    /// Reusable 4-byte read-only storage stub for optional inputs (RoPE table,
+    /// Reusable 16-byte read-only storage stub for optional inputs (RoPE table,
     /// attention mask, sparse index list).
     fn stub_read(&self, ctx: &WgpuContext) -> &Buffer {
         Self::stub_buffer(&self.stub_read, ctx, "Stub Read Storage")
     }
 
-    /// Reusable 4-byte storage stub for the first unused read-write output.
+    /// Reusable 16-byte storage stub for the first unused read-write output.
     fn stub_rw_a(&self, ctx: &WgpuContext) -> &Buffer {
         Self::stub_buffer(&self.stub_rw_a, ctx, "Stub RW Storage A")
     }
 
-    /// Reusable 4-byte storage stub for a second unused read-write output in
+    /// Reusable 16-byte storage stub for a second unused read-write output in
     /// the same dispatch as [`stub_rw_a`](Self::stub_rw_a).
     fn stub_rw_b(&self, ctx: &WgpuContext) -> &Buffer {
         Self::stub_buffer(&self.stub_rw_b, ctx, "Stub RW Storage B")

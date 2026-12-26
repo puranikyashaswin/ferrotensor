@@ -165,6 +165,7 @@ impl Coop {
         }
         let mut coop = Self::with(ctx, 160, Frag::Sixteen, false);
         coop.emulated = true;
+        coop.quant = true;
         // The attention kernels have no emulation.
         coop.flash = None;
         coop.f16_sums = true;

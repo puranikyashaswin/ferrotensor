@@ -3,9 +3,7 @@
 //! into chunks of keys that run as separate workgroups, then combined by a
 //! second pass (see flash_attention_decode_split.wgsl).
 
-use super::{
-    dummy_storage_of, immediate_params, uniform, Arg, AttentionOptions, ComputeEngine, Kernel,
-};
+use super::{immediate_params, uniform, Arg, AttentionOptions, ComputeEngine, Kernel};
 use crate::{DType, UnifiedTensor, WgpuContext};
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, PoisonError};
@@ -559,7 +557,7 @@ impl ComputeEngine {
         };
         if plan.chunks == 1 {
             // The kernel writes the output itself; the partial buffers are unused.
-            split(&dummy_storage_of(ctx, 16), &dummy_storage_of(ctx, 16));
+            split(self.stub_rw_a(ctx), self.stub_rw_b(ctx));
             return;
         }
         let rows = count as usize * shape.heads as usize * plan.chunks as usize;
