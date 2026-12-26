@@ -62,11 +62,13 @@ Ops are fused where dispatches are queued, not in the tensor graph.
    `MAX_PENDING_OPS` ops.
 3. The `fused` kernel interprets the program from a storage buffer: for each
    element it runs the instructions in order on registers. No shader is
-   generated, so one pipeline serves every chain.
-4. The kernel binds the seven slots and the program: eight storage buffers,
-   wgpu's default limit, and a uniform. On a device that allows fewer, fusion
-   stays off and every op is dispatched on its own.
-5. A group of one op has nothing to share, so it is dispatched to `unary` or
+   generated for it, so one pipeline serves every chain.
+4. A chain over 65,536 elements or more, or one that runs a second time, gets a
+   kernel of its shape (see "A kernel per chain shape").
+5. Both bind the seven slots and the program: eight storage buffers, wgpu's
+   default limit, and a uniform. On a device that allows fewer, fusion stays
+   off and every op is dispatched on its own.
+6. A group of one op has nothing to share, so it is dispatched to `unary` or
    `binary` as with fusion off.
 
 This saves the dispatches and bind groups of all but one op of a group, and
@@ -94,6 +96,24 @@ is neither written nor bound:
   is one group that loads `x` and stores only its result.
 - A group whose results are all dropped records no dispatch.
 
+### A kernel per chain shape
+
+Interpreting costs work for every element and instruction. On a software GPU
+(llvmpipe) the `fused` kernel ran chains of 2 to 6 ops on a million elements
+or more 1.3 to 2.2 times as long as one dispatch per op. There the `switch` on
+an op code read at run time is the larger part of every element-wise kernel.
+
+A chain kernel (`ferrotensor/src/backend/chain.rs`) is the program written out
+as straight-line WGSL over the same bindings, calling the same `unary_apply`
+and `binary_apply` with literal op codes, so that the compiler keeps only the
+cases in use. The scalars stay in the program buffer: chains that differ only
+in their scalars share a kernel.
+
+A compile costs more than a small chain saves once. So a chain over fewer than
+65,536 elements runs on `fused` the first time and is compiled when its shape
+comes back. A device keeps at most 256 chain kernels, and `fused` runs the
+shapes beyond that, or one whose kernel does not compile.
+
 ## Bit-exactness
 
 WGSL has no way to forbid FMA contraction. Values pass from step to step in
@@ -104,6 +124,12 @@ kernels. A compiler could still treat one of those formulas (`gelu`, say)
 differently in the two kernels; the tests assert fused and unfused bits for
 every op, so such a backend fails them.
 
+A chain kernel does have the steps as straight-line code. Each result there
+goes through an XOR with a uniform that is always 0: the bits do not change,
+and a compiler that cannot know the uniform's value has to keep each step's
+rounded result. The tests assert the bits of chain kernels against unfused
+ones for every op.
+
 ## Plan as steps
 
 | # | Step | Outcome |
@@ -113,11 +139,12 @@ every op, so such a backend fails them.
 | 3 | Measure the MLP step and `char_transformer` | The MLP step went from 0.855 to 0.673 ms (A10G) and from 0.929 to 0.752 ms (T4). `char_transformer` is not timed |
 | 4 | Hardware report on an NVIDIA GPU through Vulkan | Done in the same runs: 229 GPU tests passed with fusion on and off |
 | 5 | Turn fusion on by default | Done |
+| 6 | A kernel per chain shape | Done. Timed on llvmpipe only |
 
-Not timed: Metal and DX12 on real hardware, `char_transformer`, and short
-chains on large tensors, where the interpreter's work per element weighs
-against the memory traffic it saves. The `fusion-chain` benchmark measures
-chains of 2, 4 and 6 ops with fusion off and on:
+The runs in steps 2 to 4 are from before the chain kernels. Not in
+`benchmarks/RESULTS.md` yet: Metal and DX12 on real hardware,
+`char_transformer`, and chain kernels on a real GPU. The `fusion-chain`
+benchmark measures chains of 2, 4 and 6 ops with fusion off and on:
 
 ```sh
 cargo run --release -p ferrotensor-benchmarks --bin fusion-chain
@@ -127,15 +154,16 @@ cargo run --release -p ferrotensor-benchmarks --bin fusion-chain
 
 - `ferrotensor/src/tensor/fusion_tests.rs`: every unary and binary op at every
   position of chains of 2 to 6, fused bits against unfused and against plain
-  Rust `f32` arithmetic; special values; sizes from one element to more than
-  one row of workgroups, and empty shapes; broadcasts, views, in-place writes,
-  reads and drops inside a chain; random chains; gradients against the unfused
-  path and against finite differences; `no_grad`; several threads.
+  Rust `f32` arithmetic; every op through a chain kernel; a multiply and an add
+  that must round one at a time; special values; sizes from one element to more
+  than one row of workgroups, and empty shapes; broadcasts, views, in-place
+  writes, reads and drops inside a chain; random chains; gradients against the
+  unfused path and against finite differences; `no_grad`; several threads.
 - `ferrotensor/src/tensor/tests.rs`: interrupted groups, held intermediates
   that fill the binding budget, dead intermediates and pool reuse.
-- `ferrotensor/src/device.rs`: the switch, one pipeline for 1,000 runs of a
-  chain, and a GPU with too few storage buffers.
-- `ferrotensor/src/backend/compute.rs`: every kernel entry point translates to
-  SPIR-V, MSL and HLSL.
+- `ferrotensor/src/device.rs`: the switch, when a chain is compiled, one
+  compile for 1,000 runs of it, and a GPU with too few storage buffers.
+- `ferrotensor/src/backend/compute.rs`: every kernel entry point, and a chain
+  kernel of every op, translates to SPIR-V, MSL and HLSL.
 - The existing GPU tests run with the default, fusion on. Run them with
   `FERROTENSOR_FUSION=0` as well to cover the `unary` and `binary` kernels.

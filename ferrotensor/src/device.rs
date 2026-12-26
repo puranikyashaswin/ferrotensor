@@ -8,6 +8,8 @@
 use std::collections::HashMap;
 use std::ffi::OsStr;
 use std::num::NonZeroU64;
+#[cfg(test)]
+use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, TryRecvError};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
@@ -17,7 +19,9 @@ use wgpu::{
     Device as WgpuDevice, Queue,
 };
 
-use crate::backend::{ComputeEngine, Dispatch, KernelId, FUSED_STORAGE_BINDINGS};
+use crate::backend::{
+    ComputeEngine, Dispatch, Kernel, KernelId, FUSED_LOAD, FUSED_STORAGE_BINDINGS, NO_STORE,
+};
 use crate::tensor::Storage;
 
 /// Ops recorded before the pending commands are submitted anyway, so the GPU
@@ -135,12 +139,12 @@ const FUSED_SLOTS: usize = (FUSED_STORAGE_BINDINGS - 1) as usize;
 /// has a binding slot, so there are as many registers as slots.
 const FUSED_REGS: usize = FUSED_SLOTS;
 
-/// Kind of a `fused` instruction that loads an input into a register (0 and 1
-/// are the unary and binary steps).
-const FUSED_LOAD: u32 = 2;
-
-/// Last word of a `fused` instruction whose result is not stored.
-const NO_STORE: u32 = u32::MAX;
+/// A fused chain over at least this many elements gets a kernel of its shape
+/// on its first run, a smaller one on its second (see [`ComputeEngine::chain`]).
+/// Where the two costs met on llvmpipe: a compile takes about 3.5 ms per
+/// instruction, and `fused` about 50 ns more per element and instruction than
+/// a chain kernel.
+const CHAIN_NOW_ELEMENTS: usize = 1 << 16;
 
 /// One element-wise op for [`GpuContext::elementwise`].
 pub(crate) struct ElementwiseStep {
@@ -466,6 +470,9 @@ pub(crate) struct GpuContext {
     /// The last `fused` dispatch recorded.
     #[cfg(test)]
     last_fused: Mutex<Option<GroupSummary>>,
+    /// Fused dispatches recorded with a kernel of their chain's shape.
+    #[cfg(test)]
+    chain_runs: AtomicUsize,
 }
 
 /// Work recorded since the last submission.
@@ -516,6 +523,8 @@ impl GpuContext {
             fused_dummies: OnceLock::new(),
             #[cfg(test)]
             last_fused: Mutex::default(),
+            #[cfg(test)]
+            chain_runs: AtomicUsize::new(0),
         }
     }
 
@@ -557,6 +566,7 @@ impl GpuContext {
             return;
         };
         let workgroups = ComputeEngine::workgroups_1d(n);
+        let large = n >= CHAIN_NOW_ELEMENTS;
         let n = n as u32;
         if let Some((step, [x, y])) = lone_step(&program) {
             let (kind, op, a, b) = (step[0], step[1], step[5], step[6]);
@@ -564,12 +574,14 @@ impl GpuContext {
             let out = Arg::Buffer(group_buffer(&slots[step[7] as usize]));
             if kind == 0 {
                 let params = Arg::Params([op, n, a, b]);
-                self.stage(pending, KernelId::Unary, &[x, out, params], workgroups);
+                let kernel = self.engine.kernel(KernelId::Unary);
+                self.stage(pending, kernel, &[x, out, params], workgroups);
             } else {
                 // One axis of `n` elements with stride 1 on both sides.
                 let y = Arg::Buffer(group_buffer(&slots[y]));
                 let args = [x, y, out, Arg::Params([op, n, 1, 0]), Arg::Meta(&[n, 1, 1])];
-                self.stage(pending, KernelId::Binary, &args, workgroups);
+                let kernel = self.engine.kernel(KernelId::Binary);
+                self.stage(pending, kernel, &args, workgroups);
             }
             return;
         }
@@ -596,7 +608,22 @@ impl GpuContext {
                 Arg::Params([n, (program.len() / 8) as u32, 0, 0])
             }
         });
-        self.stage(pending, KernelId::Fused, &args, workgroups);
+        // A kernel of the chain's shape binds the same arguments as `fused`.
+        let chain = self.engine.chain(&program, large);
+        #[cfg(test)]
+        if chain.is_some() {
+            self.chain_runs.fetch_add(1, Ordering::Relaxed);
+        }
+        let kernel = chain
+            .as_deref()
+            .unwrap_or_else(|| self.engine.kernel(KernelId::Fused));
+        self.stage(pending, kernel, &args, workgroups);
+    }
+
+    /// Fused dispatches recorded so far with a chain's own kernel.
+    #[cfg(test)]
+    pub(crate) fn chain_runs(&self) -> usize {
+        self.chain_runs.load(Ordering::Relaxed)
     }
 
     /// The last `fused` dispatch recorded since the previous call.
@@ -659,7 +686,7 @@ impl GpuContext {
     pub(crate) fn dispatch(&self, kernel: KernelId, args: &[Arg<'_>], workgroups: (u32, u32, u32)) {
         let mut pending = self.lock();
         self.close_group(&mut pending);
-        self.stage(&mut pending, kernel, args, workgroups);
+        self.stage(&mut pending, self.engine.kernel(kernel), args, workgroups);
         self.count_op(&mut pending);
     }
 
@@ -667,7 +694,7 @@ impl GpuContext {
     fn stage(
         &self,
         pending: &mut Pending,
-        kernel: KernelId,
+        kernel: &Kernel,
         args: &[Arg<'_>],
         workgroups: (u32, u32, u32),
     ) {
@@ -1132,9 +1159,10 @@ mod tests {
     }
 
     /// A new device fuses unless the environment says not to, and 1,000 runs
-    /// of one chain share one pipeline and dispatch once each.
+    /// of one chain dispatch once each and compile its kernel once, on the
+    /// second run.
     #[test]
-    fn a_thousand_runs_of_one_chain_build_one_pipeline_on_gpu() {
+    fn a_thousand_runs_of_one_chain_compile_it_once_on_gpu() {
         if std::env::var("FERROTENSOR_RUN_GPU_TESTS").as_deref() != Ok("1") {
             return;
         }
@@ -1151,16 +1179,33 @@ mod tests {
         }
 
         let x = crate::Tensor::from_data(&[-1.0, 0.5, 2.0, 3.0], &[4], &device);
-        let chain = || x.mul_scalar(3.0).add_scalar(-1.0).relu().add(&x);
-        for _ in 0..1000 {
-            assert_eq!(chain().to_vec(), [-1.0, 1.0, 7.0, 11.0]);
+        let chain = |k: f32| x.mul_scalar(k).add_scalar(-1.0).relu().add(&x);
+        // `fused` runs a small chain the first time.
+        assert_eq!(chain(3.0).to_vec(), [-1.0, 1.0, 7.0, 11.0]);
+        assert_eq!(ctx.engine.compiled_chains(), 0);
+        for _ in 1..1000 {
+            assert_eq!(chain(3.0).to_vec(), [-1.0, 1.0, 7.0, 11.0]);
         }
         assert_eq!(device.dispatch_count(), 1000);
-        assert_eq!(ctx.engine.compiled_count(), 1);
+        assert_eq!(
+            (ctx.engine.compiled_count(), ctx.engine.compiled_chains()),
+            (1, 1)
+        );
+        assert_eq!(ctx.chain_runs(), 999);
+        // The scalars are not part of the shape: one kernel serves them all.
+        assert_eq!(chain(5.0).to_vec(), [-1.0, 2.0, 11.0, 17.0]);
+        assert_eq!(ctx.engine.compiled_chains(), 1);
+
+        // A large chain gets its kernel on its first run.
+        let n = CHAIN_NOW_ELEMENTS;
+        let large = crate::Tensor::from_data(&vec![2.0; n], &[n], &device);
+        assert_eq!(large.neg().add_scalar(0.5).to_vec(), vec![-1.5; n]);
+        assert_eq!(ctx.engine.compiled_chains(), 2);
+        assert_eq!(ctx.chain_runs(), 1001);
 
         ctx.set_fusion(false);
-        assert_eq!(chain().to_vec(), [-1.0, 1.0, 7.0, 11.0]);
-        assert_eq!(device.dispatch_count(), 1004);
+        assert_eq!(chain(3.0).to_vec(), [-1.0, 1.0, 7.0, 11.0]);
+        assert_eq!(device.dispatch_count(), 1006);
     }
 
     /// A group of one op has nothing to merge: it runs through `unary` or

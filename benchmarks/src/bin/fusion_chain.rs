@@ -68,13 +68,15 @@ fn measure() {
             let y = chain(&x, len);
             gpu.synchronize();
             let dispatches = gpu.dispatch_count() - start;
-            let sum = checksum(&y.to_vec());
+            drop(y);
             let median = time(|| {
                 // Held until the wait: an unused result is never computed.
                 let y = chain(&x, len);
                 gpu.synchronize();
                 drop(y);
             });
+            // Taken last: a repeated chain runs its own kernel, as timed above.
+            let sum = checksum(&chain(&x, len).to_vec());
             println!("{n} {len} {dispatches} {} {sum:016x}", median.as_nanos());
         }
     }

@@ -461,6 +461,113 @@ fn fused_chains_match_unfused_on_special_values_on_gpu() {
 }
 
 // ============================================================================
+// CHAIN KERNELS
+// ============================================================================
+
+/// `run` with fusion off, then twice with it on, so that the second fused run
+/// has the kernel of its chain's shape. Both must give the same bits.
+fn chain_kernel_against_unfused(
+    name: &str,
+    gpu: &FusedGpu,
+    run: impl Fn() -> Vec<Vec<f32>>,
+) -> Vec<Vec<f32>> {
+    gpu.set(false);
+    let off = run();
+    gpu.set(true);
+    run();
+    let ctx = gpu.gpu_ctx().expect("GPU device");
+    let before = ctx.chain_runs();
+    let on = run();
+    assert_eq!(ctx.chain_runs() - before, 1, "{name}: chain kernel runs");
+    for (i, (on, off)) in on.iter().zip(&off).enumerate() {
+        assert_bits(&format!("{name}, result {i}"), on, off);
+    }
+    on
+}
+
+#[test]
+fn chain_kernels_match_unfused_for_every_op_on_gpu() {
+    let Some(gpu) = FusedGpu::new() else { return };
+    // Every pair of specials, then ordinary positive values.
+    let pairs = SPECIALS.len() * SPECIALS.len();
+    let mut a: Vec<f32> = SPECIALS.iter().flat_map(|&v| [v; SPECIALS.len()]).collect();
+    let mut b: Vec<f32> = (0..SPECIALS.len()).flat_map(|_| SPECIALS).collect();
+    a.extend(positive(113, 8));
+    b.extend(positive(113, 9));
+    let x = Tensor::from_data(&a, &[a.len()], &gpu);
+    let y = Tensor::from_data(&b, &[b.len()], &gpu);
+
+    // Four results held at once: one dispatch stores them all.
+    for ops in UNARY.chunks(4) {
+        let name = format!("unary ops from {}", ops[0].0);
+        let got = chain_kernel_against_unfused(&name, &gpu, || {
+            let held: Vec<Tensor> = ops
+                .iter()
+                .map(|&(op, p, q, _)| x.unary_raw(op, p, q))
+                .collect();
+            held.iter().map(Tensor::to_vec).collect()
+        });
+        for (&(op, p, q, exact), got) in ops.iter().zip(&got) {
+            let name = format!("unary op {op}");
+            let want: Vec<f32> = a.iter().map(|&v| reference_unary(op, v, p, q)).collect();
+            if exact {
+                for i in (0..a.len()).filter(|&i| plain(a[i]) && plain(want[i])) {
+                    assert_exact(&format!("{name}, value {i}"), &[got[i]], &[want[i]]);
+                }
+            } else {
+                assert_close(&name, &got[pairs..], &want[pairs..]);
+            }
+        }
+    }
+    for ops in BINARY.chunks(4) {
+        let name = format!("binary ops from {}", ops[0]);
+        let got = chain_kernel_against_unfused(&name, &gpu, || {
+            let held: Vec<Tensor> = ops.iter().map(|&op| x.binary_raw(&y, op)).collect();
+            held.iter().map(Tensor::to_vec).collect()
+        });
+        for (&op, got) in ops.iter().zip(&got) {
+            let name = format!("binary op {op}");
+            let want: Vec<f32> = a
+                .iter()
+                .zip(&b)
+                .map(|(&v, &w)| reference_binary(op, v, w))
+                .collect();
+            if op == binary_op::DIV {
+                assert_close(&name, &got[pairs..], &want[pairs..]);
+            } else {
+                for i in (0..a.len()).filter(|&i| plain(a[i]) && plain(b[i]) && plain(want[i])) {
+                    assert_exact(&format!("{name}, value {i}"), &[got[i]], &[want[i]]);
+                }
+            }
+        }
+    }
+}
+
+/// A chain kernel has its steps as straight-line code, where a compiler may
+/// merge a multiply and an add into one with a single rounding.
+#[test]
+fn chain_kernels_round_each_step_on_its_own_on_gpu() {
+    let Some(gpu) = FusedGpu::new() else { return };
+    // (1 + 2^-12)^2 rounds to 1 + 2^-11, so taking that off again leaves 0.
+    // A fused multiply-add keeps the 2^-24 the rounding drops.
+    let factor = 1.0 + f32::EPSILON * 2048.0;
+    let square = 1.0 + f32::EPSILON * 4096.0;
+    let x = Tensor::from_data(&[factor; 300], &[300], &gpu);
+    let c = Tensor::from_data(&[square; 300], &[300], &gpu);
+    let got = chain_kernel_against_unfused("multiply, then add", &gpu, || {
+        let held = [
+            x.mul_scalar(factor).add_scalar(-square),
+            x.mul(&x).sub(&c),
+            c.sub(&x.mul(&x)),
+        ];
+        held.iter().map(Tensor::to_vec).collect()
+    });
+    for (i, got) in got.iter().enumerate() {
+        assert_exact(&format!("result {i}"), got, &[0.0; 300]);
+    }
+}
+
+// ============================================================================
 // SIZES, SHAPES AND WHAT SITS BETWEEN THE OPS
 // ============================================================================
 

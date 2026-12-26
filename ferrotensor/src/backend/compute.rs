@@ -1,15 +1,18 @@
 //! Compute Engine - GPU Kernel Dispatch
 //!
-//! Compiles each WGSL kernel lazily on first use and dispatches them.
+//! Compiles each WGSL kernel lazily on first use and dispatches them. A fused
+//! chain that is large or comes back gets a kernel of its shape
+//! ([`super::chain`]).
 
 use std::borrow::Cow;
-use std::sync::OnceLock;
+use std::collections::{HashMap, HashSet};
+use std::sync::{Arc, Mutex, OnceLock};
 use wgpu::{
     BindGroup, BindGroupEntry, BindGroupLayout, CommandEncoder, ComputePipeline, Device,
-    ShaderModule,
+    PipelineLayout, ShaderModule,
 };
 
-use super::KERNELS_WGSL;
+use super::{chain, KERNELS_WGSL};
 
 /// Entry points compiled from [`KERNELS_WGSL`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -108,9 +111,29 @@ const WORKGROUP_1D: u32 = 256;
 /// Largest workgroup count allowed in one grid dimension.
 const MAX_GROUPS_PER_DIM: u32 = 65_535;
 
+/// Most chain shapes that get a kernel of their own; the `fused` kernel runs
+/// the chains of any further shape, so the cache cannot grow without bound.
+const MAX_CHAINS: usize = 256;
+
+/// Chain shapes ([`chain::shape`]) met so far.
+#[derive(Default)]
+struct Chains {
+    /// Run once by `fused`, and not compiled yet.
+    seen: HashSet<Vec<u32>>,
+    /// Their kernels, `None` where one did not compile.
+    compiled: HashMap<Vec<u32>, Option<Arc<Kernel>>>,
+}
+
+/// A compiled pipeline with the layout of its bind group.
+pub(crate) struct Kernel {
+    pipeline: ComputePipeline,
+    layout: BindGroupLayout,
+    label: &'static str,
+}
+
 /// A kernel dispatch waiting to be encoded.
 pub(crate) struct Dispatch {
-    kernel: KernelId,
+    pipeline: ComputePipeline,
     bind_group: BindGroup,
     workgroups: (u32, u32, u32),
 }
@@ -121,7 +144,10 @@ pub struct ComputeEngine {
     device: Device,
     module: ShaderModule,
     fused_fits: bool,
-    pipelines: [OnceLock<(ComputePipeline, BindGroupLayout)>; KERNEL_NAMES.len()],
+    pipelines: [OnceLock<Kernel>; KERNEL_NAMES.len()],
+    chains: Mutex<Chains>,
+    /// Layouts shared by every chain kernel: all the bindings of `fused`.
+    chain_layout: OnceLock<(BindGroupLayout, PipelineLayout)>,
 }
 
 impl ComputeEngine {
@@ -136,6 +162,8 @@ impl ComputeEngine {
             module,
             fused_fits: binds_fused(&device.limits()),
             pipelines: [const { OnceLock::new() }; KERNEL_NAMES.len()],
+            chains: Mutex::default(),
+            chain_layout: OnceLock::new(),
         }
     }
 
@@ -156,7 +184,7 @@ impl ComputeEngine {
         if id == KernelId::Fused && !self.fused_fits {
             return None;
         }
-        Some(&self.kernel(id).0)
+        Some(&self.kernel(id).pipeline)
     }
 
     /// A dispatch of `kernel` over `workgroups`, with `entries` bound in
@@ -164,18 +192,17 @@ impl ComputeEngine {
     pub(crate) fn dispatch(
         &self,
         device: &Device,
-        kernel: KernelId,
+        kernel: &Kernel,
         entries: &[BindGroupEntry<'_>],
         workgroups: (u32, u32, u32),
     ) -> Dispatch {
-        let (_, layout) = self.kernel(kernel);
         let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some(kernel.name()),
-            layout,
+            label: Some(kernel.label),
+            layout: &kernel.layout,
             entries,
         });
         Dispatch {
-            kernel,
+            pipeline: kernel.pipeline.clone(),
             bind_group,
             workgroups,
         }
@@ -192,9 +219,9 @@ impl ComputeEngine {
         });
         let mut current = None;
         for d in dispatches {
-            if current != Some(d.kernel) {
-                pass.set_pipeline(&self.kernel(d.kernel).0);
-                current = Some(d.kernel);
+            if current != Some(&d.pipeline) {
+                pass.set_pipeline(&d.pipeline);
+                current = Some(&d.pipeline);
             }
             pass.set_bind_group(0, &d.bind_group, &[]);
             let (x, y, z) = d.workgroups;
@@ -206,7 +233,7 @@ impl ComputeEngine {
         clippy::panic,
         reason = "fusion stays off and `get_pipeline` returns None when `fused` does not fit, so asking for it here is a bug in this crate"
     )]
-    fn kernel(&self, id: KernelId) -> &(ComputePipeline, BindGroupLayout) {
+    pub(crate) fn kernel(&self, id: KernelId) -> &Kernel {
         if id == KernelId::Fused && !self.fused_fits {
             panic!("kernel 'fused' is not supported on this device");
         }
@@ -223,7 +250,89 @@ impl ComputeEngine {
                     cache: None,
                 });
             let layout = pipeline.get_bind_group_layout(0);
-            (pipeline, layout)
+            Kernel {
+                pipeline,
+                layout,
+                label: name,
+            }
+        })
+    }
+
+    /// The kernel of the shape of `program`, a program of the `fused` kernel.
+    /// It is compiled when the shape runs a second time, or at once with
+    /// `compile_now`, so that a small chain that runs once costs no compile.
+    /// `None` means `fused` runs the chain: on a first run, when the kernel
+    /// did not compile, or when [`MAX_CHAINS`] shapes have one already.
+    #[expect(
+        clippy::expect_used,
+        reason = "lock poisoning means another thread panicked while holding the lock"
+    )]
+    pub(crate) fn chain(&self, program: &[u32], compile_now: bool) -> Option<Arc<Kernel>> {
+        let shape = chain::shape(program);
+        let mut chains = self.chains.lock().expect("chain cache lock poisoned");
+        if let Some(kernel) = chains.compiled.get(&shape) {
+            return kernel.clone();
+        }
+        if chains.compiled.len() >= MAX_CHAINS {
+            return None;
+        }
+        if !chains.seen.remove(&shape) && !compile_now {
+            // Forget old first runs rather than grow without bound.
+            if chains.seen.len() >= MAX_CHAINS {
+                chains.seen.clear();
+            }
+            chains.seen.insert(shape);
+            return None;
+        }
+        let kernel = self.compile_chain(&shape).map(Arc::new);
+        chains.compiled.insert(shape, kernel.clone());
+        kernel
+    }
+
+    /// Number of chain kernels compiled so far.
+    #[cfg(test)]
+    pub(crate) fn compiled_chains(&self) -> usize {
+        self.chains
+            .lock()
+            .map_or(0, |c| c.compiled.values().flatten().count())
+    }
+
+    /// Compile the chain kernel of `shape`. An error scope keeps a driver
+    /// that rejects it from ending the process.
+    fn compile_chain(&self, shape: &[u32]) -> Option<Kernel> {
+        let (layout, pipeline_layout) =
+            self.chain_layout.get_or_init(|| chain_layout(&self.device));
+        let internal = self.device.push_error_scope(wgpu::ErrorFilter::Internal);
+        let validation = self.device.push_error_scope(wgpu::ErrorFilter::Validation);
+        let module = self
+            .device
+            .create_shader_module(wgpu::ShaderModuleDescriptor {
+                label: Some("Ferrotensor chain"),
+                source: wgpu::ShaderSource::Wgsl(Cow::Owned(chain::source(shape))),
+            });
+        let pipeline = self
+            .device
+            .create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+                label: Some("chain"),
+                layout: Some(pipeline_layout),
+                module: &module,
+                entry_point: Some("chain"),
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+                cache: None,
+            });
+        // wgpu requires the innermost scope to be popped first.
+        let validation = pollster::block_on(validation.pop());
+        let internal = pollster::block_on(internal.pop());
+        if let Some(error) = validation.or(internal) {
+            eprintln!(
+                "ferrotensor: a chain kernel did not compile, so `fused` runs its chain: {error}"
+            );
+            return None;
+        }
+        Some(Kernel {
+            pipeline,
+            layout: layout.clone(),
+            label: "chain",
         })
     }
 
@@ -262,6 +371,41 @@ impl ComputeEngine {
     }
 }
 
+/// The bindings of `fused`: seven tensor slots, the program and the uniform.
+/// A layout derived from one chain kernel would leave out what that chain
+/// does not use.
+fn chain_layout(device: &Device) -> (BindGroupLayout, PipelineLayout) {
+    let entries: [_; FUSED_STORAGE_BINDINGS as usize + 1] = std::array::from_fn(|i| {
+        let binding = i as u32;
+        let ty = match binding {
+            FUSED_STORAGE_BINDINGS => wgpu::BufferBindingType::Uniform,
+            _ => wgpu::BufferBindingType::Storage {
+                read_only: binding == FUSED_STORAGE_BINDINGS - 1,
+            },
+        };
+        wgpu::BindGroupLayoutEntry {
+            binding,
+            visibility: wgpu::ShaderStages::COMPUTE,
+            ty: wgpu::BindingType::Buffer {
+                ty,
+                has_dynamic_offset: false,
+                min_binding_size: None,
+            },
+            count: None,
+        }
+    });
+    let bind_group = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+        label: Some("chain"),
+        entries: &entries,
+    });
+    let pipeline = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+        label: Some("chain"),
+        bind_group_layouts: &[Some(&bind_group)],
+        immediate_size: 0,
+    });
+    (bind_group, pipeline)
+}
+
 impl std::fmt::Debug for ComputeEngine {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let available = KERNEL_NAMES.len() - usize::from(!self.fused_fits);
@@ -277,6 +421,7 @@ impl std::fmt::Debug for ComputeEngine {
 #[allow(clippy::panic)]
 mod tests {
     use super::*;
+    use crate::backend::{binary_op, unary_op};
 
     /// Parse and validate the WGSL with naga: catches shader errors on
     /// machines (and CI runners) without a GPU.
@@ -304,62 +449,119 @@ mod tests {
         assert_eq!(KernelId::from_name("does_not_exist"), None);
     }
 
-    /// Translate every entry point the way wgpu does for each backend, one
-    /// at a time: SPIR-V (Vulkan), MSL (Metal) and HLSL (DX12), so Metal and
-    /// DX12 are checked on machines without them. The Metal and DXC/FXC
-    /// compilers themselves run only in CI on those systems.
-    #[test]
-    fn kernels_translate_for_vulkan_metal_and_dx12() {
-        use naga::back::{hlsl, msl, spv};
-
-        let module = naga::front::wgsl::parse_str(KERNELS_WGSL).unwrap_or_else(|e| panic!("{e}"));
+    /// Parse and validate `source` with naga.
+    fn validated(source: &str) -> (naga::Module, naga::valid::ModuleInfo) {
+        let module = naga::front::wgsl::parse_str(source)
+            .unwrap_or_else(|e| panic!("{}", e.emit_to_string(source)));
         let info = naga::valid::Validator::new(
             naga::valid::ValidationFlags::all(),
             naga::valid::Capabilities::empty(),
         )
         .validate(&module)
         .unwrap_or_else(|e| panic!("{e:?}"));
+        (module, info)
+    }
 
+    /// Translate the entry point `name` the way wgpu does for each backend:
+    /// SPIR-V (Vulkan), MSL (Metal) and HLSL (DX12).
+    fn translate(module: &naga::Module, info: &naga::valid::ModuleInfo, name: &str) {
+        use naga::back::{hlsl, msl, spv};
+
+        let stage = naga::ShaderStage::Compute;
+
+        let pipeline = spv::PipelineOptions {
+            shader_stage: stage,
+            entry_point: name.into(),
+        };
+        let words = spv::write_vec(module, info, &spv::Options::default(), Some(&pipeline))
+            .unwrap_or_else(|e| panic!("{name} to SPIR-V: {e}"));
+        assert_eq!(words[0], 0x0723_0203, "{name}: SPIR-V magic number");
+
+        let options = msl::Options {
+            lang_version: (2, 4),
+            ..Default::default()
+        };
+        let pipeline = msl::PipelineOptions {
+            entry_point: Some((stage, name.into())),
+            ..Default::default()
+        };
+        let (source, translation) = msl::write_string(module, info, &options, &pipeline)
+            .unwrap_or_else(|e| panic!("{name} to MSL: {e}"));
+        let entry = match translation.entry_point_names.first() {
+            Some(Ok(entry)) => entry,
+            other => panic!("{name} to MSL: {other:?}"),
+        };
+        assert!(source.contains(&format!("kernel void {entry}(")), "{name}");
+
+        let pipeline = hlsl::PipelineOptions {
+            entry_point: Some((stage, name.into())),
+        };
+        let mut source = String::new();
+        let reflection = hlsl::Writer::new(&mut source, &hlsl::Options::default(), &pipeline)
+            .write(module, info, None)
+            .unwrap_or_else(|e| panic!("{name} to HLSL: {e}"));
+        let entry = match reflection.entry_point_names.first() {
+            Some(Ok(entry)) => entry,
+            other => panic!("{name} to HLSL: {other:?}"),
+        };
+        assert!(source.contains(&format!("void {entry}(")), "{name}");
+    }
+
+    /// Translate every entry point, one at a time, so Metal and DX12 are
+    /// checked on machines without them. The Metal and DXC/FXC compilers
+    /// themselves run only in CI on those systems.
+    #[test]
+    fn kernels_translate_for_vulkan_metal_and_dx12() {
+        let (module, info) = validated(KERNELS_WGSL);
         for name in KERNEL_NAMES {
-            let stage = naga::ShaderStage::Compute;
-
-            let pipeline = spv::PipelineOptions {
-                shader_stage: stage,
-                entry_point: name.into(),
-            };
-            let words = spv::write_vec(&module, &info, &spv::Options::default(), Some(&pipeline))
-                .unwrap_or_else(|e| panic!("{name} to SPIR-V: {e}"));
-            assert_eq!(words[0], 0x0723_0203, "{name}: SPIR-V magic number");
-
-            let options = msl::Options {
-                lang_version: (2, 4),
-                ..Default::default()
-            };
-            let pipeline = msl::PipelineOptions {
-                entry_point: Some((stage, name.into())),
-                ..Default::default()
-            };
-            let (source, translation) = msl::write_string(&module, &info, &options, &pipeline)
-                .unwrap_or_else(|e| panic!("{name} to MSL: {e}"));
-            let entry = match translation.entry_point_names.first() {
-                Some(Ok(entry)) => entry,
-                other => panic!("{name} to MSL: {other:?}"),
-            };
-            assert!(source.contains(&format!("kernel void {entry}(")), "{name}");
-
-            let pipeline = hlsl::PipelineOptions {
-                entry_point: Some((stage, name.into())),
-            };
-            let mut source = String::new();
-            let reflection = hlsl::Writer::new(&mut source, &hlsl::Options::default(), &pipeline)
-                .write(&module, &info, None)
-                .unwrap_or_else(|e| panic!("{name} to HLSL: {e}"));
-            let entry = match reflection.entry_point_names.first() {
-                Some(Ok(entry)) => entry,
-                other => panic!("{name} to HLSL: {other:?}"),
-            };
-            assert!(source.contains(&format!("void {entry}(")), "{name}");
+            translate(&module, &info, name);
         }
+    }
+
+    /// A program of the `fused` kernel that loads two inputs and applies
+    /// every op to them, with the scalars `a` and `b` in its unary ops.
+    fn every_op_program(a: f32, b: f32) -> Vec<u32> {
+        let load = |slot| [chain::FUSED_LOAD, 0, slot, 0, slot, 0, 0, chain::NO_STORE];
+        let mut program = [load(0), load(1)].concat();
+        for op in 0..=unary_op::LEAKY_RELU_GRAD {
+            program.extend([0, op, 0, 0, 0, a.to_bits(), b.to_bits(), chain::NO_STORE]);
+        }
+        for op in 0..=binary_op::LE {
+            program.extend([1, op, 0, 1, 0, 0, 0, chain::NO_STORE]);
+        }
+        program.extend([0, unary_op::NEG, 0, 0, 2, 0, 0, 2]);
+        program
+    }
+
+    #[test]
+    fn a_chain_kernel_of_every_op_translates_for_vulkan_metal_and_dx12() {
+        let shape = chain::shape(&every_op_program(1.5, -0.5));
+        // The scalars stay in the program buffer: they are not in the shape.
+        assert_eq!(shape, chain::shape(&every_op_program(0.25, 2.0)));
+        let (module, info) = validated(&chain::source(&shape));
+        translate(&module, &info, "chain");
+    }
+
+    /// Each step reads the latest value of its registers.
+    #[test]
+    fn a_chain_kernel_reads_the_value_each_register_holds() {
+        let load = |slot, reg| [chain::FUSED_LOAD, 0, slot, 0, reg, 0, 0, chain::NO_STORE];
+        let program = [
+            load(0, 0),
+            [0, unary_op::ADD_SCALAR, 0, 0, 1, 7, 8, chain::NO_STORE],
+            load(1, 0),
+            [1, binary_op::SUB, 0, 1, 1, 0, 0, 2],
+        ]
+        .concat();
+        let source = chain::source(&chain::shape(&program));
+        let body = "    let v0 = fb0[i];
+    let v1 = uncontracted(unary_apply(10u, v0, bitcast<f32>(fused_prog[13u]), bitcast<f32>(fused_prog[14u])));
+    let v2 = fb1[i];
+    let v3 = uncontracted(binary_apply(1u, v2, v1));
+    fb2[i] = v3;
+}
+";
+        assert!(source.ends_with(body), "{}", &source[KERNELS_WGSL.len()..]);
     }
 
     /// The fused kernel needs its 8 storage buffers and one uniform.

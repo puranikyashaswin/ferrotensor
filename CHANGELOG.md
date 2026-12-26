@@ -8,7 +8,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Changed
-- `ferrotensor`: op fusion is on by default. Element-wise ops that follow one another on tensors of one size run as one dispatch, with the same results as one dispatch per op. `FERROTENSOR_FUSION=0` (or `false`, `off`, `no`, in any case), read when a GPU device is made, turns it off, and a GPU that cannot bind the 8 storage buffers of the fused kernel runs every op on its own. `cargo run --release -p ferrotensor-benchmarks --bin fusion-chain` times chains of 2, 4 and 6 ops with fusion off and on.
+- `ferrotensor`: op fusion is on by default. Element-wise ops that follow one another on tensors of one size run as one dispatch, with the same results as one dispatch per op. `FERROTENSOR_FUSION=0` (or `false`, `off`, `no`, in any case), read when a GPU device is made, turns it off, and a GPU that cannot bind the 8 storage buffers of the fused kernel runs every op on its own. A chain on 65,536 elements or more, or one that runs a second time, gets a kernel of its shape, so that it is not interpreted op by op for every element. `cargo run --release -p ferrotensor-benchmarks --bin fusion-chain` times chains of 2, 4 and 6 ops with fusion off and on.
 
 ## [0.7.6] - 2026-12-26
 
