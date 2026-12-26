@@ -85,6 +85,11 @@ pub struct MuonCheckpoint {
     /// State of the AdamW that updates every other parameter; it also
     /// holds the learning rate, the weight decay and the step count.
     pub adamw: AdamWCheckpoint,
+    /// The rate that the AdamW rate is read against as the schedule's share.
+    /// A state saved without it is read against the rate of the [`Muon`]
+    /// that loads it.
+    #[serde(default)]
+    pub base_lr: Option<f32>,
 }
 
 /// Buffers for the Newton-Schulz iteration on one matrix, drawn from the
@@ -132,8 +137,11 @@ pub struct Muon {
     pub momentum: f32,
     /// Learning rate of the hidden matrices before the schedule.
     muon_lr: f32,
-    /// The AdamW rate given to [`new`](Self::new), against which the schedule
-    /// of [`set_lr`](Optimizer::set_lr) is read.
+    /// The AdamW rate given to [`new`](Self::new), on which the schedule of
+    /// [`set_lr`](Optimizer::set_lr) is built.
+    own_base_lr: f32,
+    /// The rate the AdamW rate in force is read against: `own_base_lr`, or
+    /// that of a loaded state until the schedule sets a rate.
     base_lr: f32,
     /// Addresses of the data of the tensors Muon updates.
     matrices: HashSet<usize>,
@@ -158,6 +166,7 @@ impl Muon {
             adamw: AdamW::new(engine, lr),
             momentum: MUON_MOMENTUM,
             muon_lr: MUON_LR,
+            own_base_lr: lr,
             base_lr: lr,
             matrices,
             buffers: HashMap::new(),
@@ -367,6 +376,9 @@ impl Optimizer for Muon {
 
     fn set_lr(&mut self, lr: f32) {
         self.adamw.lr = lr;
+        // The caller's schedule is built on the rate given to `new`, not on
+        // that of a state it loaded.
+        self.base_lr = self.own_base_lr;
     }
 
     /// Serialize the momentum buffers and the AdamW state by parameter name.
@@ -409,6 +421,7 @@ impl Optimizer for Muon {
             momentum: self.momentum,
             buffers,
             adamw,
+            base_lr: Some(self.base_lr),
         }))
     }
 
@@ -470,8 +483,14 @@ impl Optimizer for Muon {
             &OptimizerCheckpoint::AdamW(saved.adamw.clone()),
         )?;
         self.momentum = saved.momentum;
-        self.buffers.clear();
         let matched = found.len();
+        // The two rates are restored together. AdamW takes its rate back only
+        // when one of its own parameters matched, and with matrices only none does.
+        if matched + rest.matched > 0 {
+            self.adamw.lr = saved.adamw.lr;
+            self.base_lr = saved.base_lr.unwrap_or(self.own_base_lr);
+        }
+        self.buffers.clear();
         for (tensor, buffer) in found {
             self.buffers.insert(
                 Arc::as_ptr(&tensor.data) as usize,

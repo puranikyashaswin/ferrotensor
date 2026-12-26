@@ -726,6 +726,56 @@ fn a_zero_rate_is_a_zero_step_and_a_zero_base_rate_is_refused() {
     }
 }
 
+/// A saved state holds the AdamW rate and the rate it is read against, so a
+/// Muon made with another rate continues the saved run bit for bit. A rate
+/// that its own schedule sets afterwards is read against its own rate.
+#[test]
+#[ignore = "needs a GPU"]
+fn a_saved_state_keeps_the_share_of_the_two_rates() {
+    let rig = rig();
+    let init = initial_weights();
+    let all = layout();
+    // With a norm and an embedding beside the matrices AdamW restores its rate
+    // itself; with matrices only it has nothing to restore.
+    for count in [all.len(), 3] {
+        let part = &all[..count];
+        // A run at half of its rate, saved after one step and taken one further.
+        let (run, named) = make_params(&rig, part, &init);
+        let mut muon = new_muon(&rig, &named);
+        muon.set_lr(ADAM_LR * 0.5);
+        step(&rig, &mut muon, &run, 1);
+        let state = muon.save_state(&rig.ctx, &named).expect("state");
+        let after_one = weights_of(&rig, &run);
+        step(&rig, &mut muon, &run, 2);
+        let after_two = weights_of(&rig, &run);
+
+        // Step 2 by a Muon made with four times the rate, the saved state loaded.
+        let resume = |new_rate: Option<f32>| {
+            let (params, named) = make_params(&rig, part, &after_one);
+            let mut muon = Muon::new(Arc::clone(&rig.engine), ADAM_LR * 4.0, &named);
+            muon.set_muon_lr(HIDDEN_LR);
+            muon.set_weight_decay(WD);
+            let load = muon.load_state(&rig.ctx, &named, &state).expect("load");
+            assert!(load.is_complete(), "{load:?}");
+            if let Some(rate) = new_rate {
+                muon.set_lr(rate);
+            }
+            step(&rig, &mut muon, &params, 2);
+            weights_of(&rig, &params)
+        };
+
+        for (i, (got, want)) in resume(None).iter().zip(&after_two).enumerate() {
+            assert_eq!(bits(got), bits(want), "{count} tensors: {}", part[i].0);
+        }
+        // Half of its own rate: the matrices move as in the saved run, which
+        // was at half of its rate too.
+        let scheduled = resume(Some(ADAM_LR * 2.0));
+        for (i, (got, want)) in scheduled.iter().zip(&after_two).enumerate().take(3) {
+            assert_eq!(bits(got), bits(want), "{count} tensors: {}", part[i].0);
+        }
+    }
+}
+
 #[test]
 #[ignore = "needs a GPU"]
 fn state_of_the_other_optimizer_or_the_wrong_shape_is_refused() {

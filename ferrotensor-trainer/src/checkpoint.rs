@@ -822,6 +822,7 @@ fn light_state(state: &OptimizerCheckpoint) -> OptimizerCheckpoint {
             momentum: muon.momentum,
             buffers: shapes_only(&muon.buffers),
             adamw: light_adam(&muon.adamw),
+            base_lr: muon.base_lr,
         }),
     }
 }
@@ -1313,8 +1314,33 @@ mod tests {
                 ("layers.0.k_proj.weight".to_string(), buffer(-0.125)),
             ]),
             adamw,
+            base_lr: Some(3e-4),
         }));
         ckpt
+    }
+
+    #[test]
+    fn a_muon_state_saved_without_a_base_rate_still_loads() {
+        let path = temp_path("muon_without_base_lr");
+        muon_checkpoint_at(4, 400).save(&path).expect("save");
+        let json = std::fs::read_to_string(&path).expect("read json");
+        let mut value: serde_json::Value = serde_json::from_str(&json).expect("parse");
+        let removed = value["optimizer_state"]["Muon"]
+            .as_object_mut()
+            .expect("a Muon state")
+            .remove("base_lr");
+        assert!(removed.is_some(), "base_lr is saved");
+        std::fs::write(&path, value.to_string()).expect("write json");
+        let loaded = TrainingCheckpoint::load(&path).expect("load");
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(moments_path(&path));
+
+        let Some(OptimizerCheckpoint::Muon(state)) = &loaded.optimizer_state else {
+            panic!("a Muon state came back as another optimizer's");
+        };
+        assert_eq!(state.base_lr, None);
+        assert_eq!(state.momentum, 0.95);
+        assert_eq!(state.buffers.len(), 2);
     }
 
     #[test]
@@ -1335,6 +1361,7 @@ mod tests {
             panic!("a Muon state came back as another optimizer's");
         };
         assert_eq!(b.momentum, 0.95);
+        assert_eq!(b.base_lr, Some(3e-4));
         assert_eq!(b.adamw.t, 9.0);
         let bits = |v: &[f32]| v.iter().map(|x| x.to_bits()).collect::<Vec<_>>();
         for (orig, back) in [
