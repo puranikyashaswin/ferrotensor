@@ -135,5 +135,7 @@ cargo run --release -p ferrotensor-benchmarks --bin fusion-chain
   that fill the binding budget, dead intermediates and pool reuse.
 - `ferrotensor/src/device.rs`: the switch, one pipeline for 1,000 runs of a
   chain, and a GPU with too few storage buffers.
+- `ferrotensor/src/backend/compute.rs`: every kernel entry point translates to
+  SPIR-V, MSL and HLSL.
 - The existing GPU tests run with the default, fusion on. Run them with
   `FERROTENSOR_FUSION=0` as well to cover the `unary` and `binary` kernels.

@@ -304,6 +304,64 @@ mod tests {
         assert_eq!(KernelId::from_name("does_not_exist"), None);
     }
 
+    /// Translate every entry point the way wgpu does for each backend, one
+    /// at a time: SPIR-V (Vulkan), MSL (Metal) and HLSL (DX12), so Metal and
+    /// DX12 are checked on machines without them. The Metal and DXC/FXC
+    /// compilers themselves run only in CI on those systems.
+    #[test]
+    fn kernels_translate_for_vulkan_metal_and_dx12() {
+        use naga::back::{hlsl, msl, spv};
+
+        let module = naga::front::wgsl::parse_str(KERNELS_WGSL).unwrap_or_else(|e| panic!("{e}"));
+        let info = naga::valid::Validator::new(
+            naga::valid::ValidationFlags::all(),
+            naga::valid::Capabilities::empty(),
+        )
+        .validate(&module)
+        .unwrap_or_else(|e| panic!("{e:?}"));
+
+        for name in KERNEL_NAMES {
+            let stage = naga::ShaderStage::Compute;
+
+            let pipeline = spv::PipelineOptions {
+                shader_stage: stage,
+                entry_point: name.into(),
+            };
+            let words = spv::write_vec(&module, &info, &spv::Options::default(), Some(&pipeline))
+                .unwrap_or_else(|e| panic!("{name} to SPIR-V: {e}"));
+            assert_eq!(words[0], 0x0723_0203, "{name}: SPIR-V magic number");
+
+            let options = msl::Options {
+                lang_version: (2, 4),
+                ..Default::default()
+            };
+            let pipeline = msl::PipelineOptions {
+                entry_point: Some((stage, name.into())),
+                ..Default::default()
+            };
+            let (source, translation) = msl::write_string(&module, &info, &options, &pipeline)
+                .unwrap_or_else(|e| panic!("{name} to MSL: {e}"));
+            let entry = match translation.entry_point_names.first() {
+                Some(Ok(entry)) => entry,
+                other => panic!("{name} to MSL: {other:?}"),
+            };
+            assert!(source.contains(&format!("kernel void {entry}(")), "{name}");
+
+            let pipeline = hlsl::PipelineOptions {
+                entry_point: Some((stage, name.into())),
+            };
+            let mut source = String::new();
+            let reflection = hlsl::Writer::new(&mut source, &hlsl::Options::default(), &pipeline)
+                .write(&module, &info, None)
+                .unwrap_or_else(|e| panic!("{name} to HLSL: {e}"));
+            let entry = match reflection.entry_point_names.first() {
+                Some(Ok(entry)) => entry,
+                other => panic!("{name} to HLSL: {other:?}"),
+            };
+            assert!(source.contains(&format!("void {entry}(")), "{name}");
+        }
+    }
+
     /// The fused kernel needs its 8 storage buffers and one uniform.
     #[test]
     fn fused_needs_eight_storage_buffers_and_nine_bindings() {
