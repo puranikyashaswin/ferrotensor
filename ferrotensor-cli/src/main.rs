@@ -468,6 +468,10 @@ struct DataArgs {
 struct TrainArgs {
     #[command(flatten)]
     model: ModelArgs,
+    /// Set by `pretrain`; `train` has no flag for it. The head of a model with
+    /// no `lm_head.weight` trains as one tensor with the embedding table.
+    #[arg(skip)]
+    shared_head: bool,
     #[command(flatten)]
     kv_cache: KvCacheArgs,
     #[command(flatten)]
@@ -1160,6 +1164,17 @@ fn build_model(
     saved: Option<&LoraMetadata>,
     trainable_base: bool,
 ) -> Result<Lfm2Model> {
+    build_model_sharing(base, saved, trainable_base, false)
+}
+
+/// [`build_model`], with `shared_head` as in
+/// [`Lfm2ModelBuilder::with_shared_head`].
+fn build_model_sharing(
+    base: &Loaded,
+    saved: Option<&LoraMetadata>,
+    trainable_base: bool,
+    shared_head: bool,
+) -> Result<Lfm2Model> {
     // Taken, so the checkpoint is unmapped when the model is built: the
     // model holds its own copies of the weights, and nothing reads the file
     // afterwards.
@@ -1196,6 +1211,7 @@ fn build_model(
         base.config.clone(),
     )
     .with_trainable_base(trainable_base)
+    .with_shared_head(shared_head)
     .with_f16_weights(base.f16_weights && !weights_file);
     if let Some(q4) = base.q4.clone().filter(|_| !weights_file) {
         builder = builder.with_q4_selection(q4);
@@ -1256,6 +1272,41 @@ fn restorable_params(
     }
 }
 
+/// Whether `ckpt` holds trained base weights whose embedding table was also
+/// the output head, as `pretrain` ties them: a `full` run that saved no
+/// `lm_head.weight`. Training a downloaded tied model gives the head a tensor
+/// of its own first, so the `full` file of such a run has one.
+fn saved_with_shared_head(ckpt: &LoraCheckpoint) -> bool {
+    ckpt.metadata
+        .as_ref()
+        .and_then(|m| m.trained_modules.as_deref())
+        == Some("full")
+        && ckpt.tensors.contains_key(EMBED_TOKENS)
+        && !ckpt.tensors.contains_key(LM_HEAD)
+}
+
+/// The `lm_head.weight` (`[hidden, vocab]`) of a file that
+/// [`saved_with_shared_head`]: the transpose of its embedding table.
+fn head_from_table(ckpt: &LoraCheckpoint) -> Result<LoraCheckpoint> {
+    let (shape, table) = ckpt
+        .tensors
+        .get(EMBED_TOKENS)
+        .ok_or("the checkpoint has no embedding table")?;
+    let &[vocab, hidden] = shape.as_slice() else {
+        return Err(format!("{EMBED_TOKENS} must be 2-D, got {shape:?}").into());
+    };
+    let mut head = vec![0.0; table.len()];
+    for (row, values) in table.chunks_exact(hidden).enumerate() {
+        for (column, &value) in values.iter().enumerate() {
+            head[column * vocab + row] = value;
+        }
+    }
+    Ok(LoraCheckpoint {
+        tensors: HashMap::from([(LM_HEAD.to_string(), (vec![hidden, vocab], head))]),
+        metadata: None,
+    })
+}
+
 /// Load `path` and copy it into the model: its LoRA tensors, or the trained
 /// base weights the file holds.
 fn restore_adapter(base: &Loaded, model: &Lfm2Model, path: &Path) -> Result<usize> {
@@ -1270,9 +1321,18 @@ fn restore_checkpoint(
     path: &Path,
 ) -> Result<usize> {
     ensure_not_empty(ckpt, path)?;
-    let params = restorable_params(model, ckpt.metadata.as_ref())?;
-    let restored = apply_checkpoint(&base.ctx, ckpt, &params)
+    let mut params = restorable_params(model, ckpt.metadata.as_ref())?;
+    // A file of a shared head holds the table once, so a model with a head of
+    // its own takes that head from the table.
+    let own_head = saved_with_shared_head(ckpt)
+        .then(|| params.remove_entry(LM_HEAD))
+        .flatten();
+    let mut restored = apply_checkpoint(&base.ctx, ckpt, &params)
         .map_err(|e| format!("{}: {e}", path.display()))?;
+    if let Some(head) = own_head {
+        restored += apply_checkpoint(&base.ctx, &head_from_table(ckpt)?, &HashMap::from([head]))
+            .map_err(|e| format!("{}: {e}", path.display()))?;
+    }
     if params.contains_key(EMBED_TOKENS) {
         // The lookup of a frozen table reads a host copy made at build time.
         model.clear_host_embeddings();
@@ -2519,6 +2579,9 @@ async fn sample_last_row(
 /// Parameter name of the token embedding table.
 const EMBED_TOKENS: &str = "model.embed_tokens.weight";
 
+/// Parameter name of the output head's weight.
+const LM_HEAD: &str = "lm_head.weight";
+
 fn select_train_params(
     model: &Lfm2Model,
     modules: &str,
@@ -2871,7 +2934,11 @@ async fn train_with_flag(
     });
     let model = {
         let _tag = base.ctx.memory().scope(MemoryCategory::BaseWeights);
-        let built = build_model(&base, lora_on.then_some(&meta), !lora_on).and_then(|model| {
+        // A resumed run keeps the one table it was trained with.
+        let shared_head = !lora_on
+            && (args.shared_head || resume_file.as_ref().is_some_and(saved_with_shared_head));
+        let saved = lora_on.then_some(&meta);
+        let built = build_model_sharing(&base, saved, !lora_on, shared_head).and_then(|model| {
             if let (Some(tensors), Some(residual)) = (pissa_init.take(), &residual_path) {
                 let init = LoraCheckpoint {
                     tensors,
