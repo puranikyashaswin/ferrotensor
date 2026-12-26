@@ -468,7 +468,7 @@ That is one GPU and one run.
 
 `pretrain` trains a small model from random weights on a text file, with a
 byte-level tokenizer or (`--tokenizer bpe --vocab-size N`) a BPE tokenizer
-learned from the same file, for learning and experiments (f32, untied
+learned from the same file, for learning and experiments (f32, tied
 embeddings, defaults not tuned), and leaves a model directory that
 `generate` loads
 ([CLI docs](ferrotensor-cli/README.md#train-from-scratch-pretrain)):

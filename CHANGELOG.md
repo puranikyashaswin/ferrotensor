@@ -8,10 +8,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- `ferrotensor pretrain --no-tie-embeddings` gives the output head weights of its own, and `plan --task pretrain --no-tie-embeddings` plans that model.
+- `ferrotensor-graph`: `Linear::shared` makes a head that reads a trainable embedding table as its transpose, and `Lfm2ModelBuilder::with_shared_head` builds a model without `lm_head.weight` that way.
+- `ferrotensor-trainer` (`pretrain`): `write_random_tied_llama` and `LlamaSize::tied_parameters`.
 - `train`, `finetune` and `pretrain` save and exit with code 0 on SIGTERM or SIGUSR1 (Unix), after the micro-batch that is running; with `--json` stdout carries `{"preempted", "step", "saved", "resume"}`. With `--world-size` above 1 the signals keep their default action.
 - `--resume` continues bit for bit with the same data and flags on the same machine: the checkpoint now holds the position in the data, the gradients of an open accumulation window, the log window, the loss scaler and the stall counters, so the next steps log the losses and train the weights of a run that never stopped.
 
 ### Changed
+- `ferrotensor pretrain` ties the embedding table and the output head by default: one tensor, trained on the sum of both gradients, saved once, with `tie_word_embeddings` true in `config.json`. A model has vocabulary x width fewer parameters, and `--params` picks other shapes: at vocabulary 8192, `--params 100m` builds 11 layers where it built 10. `--resume` of an earlier run keeps its head.
+- The memory check and `plan --task pretrain` count a tied table once. At vocabulary 8192 `--params 1b --precision f16-mixed` is now estimated to need 23,375 MiB, so on a 23,028 MiB budget it is refused; with `--no-tie-embeddings` it needs 22,868 MiB as before. The refusal of a new tied `--params` run that fits with `--no-tie-embeddings` says so.
+- A checkpoint of a tied full training run holds no `lm_head.weight`. `train --resume`, `--lora` and the other commands that read it apply the table to the head.
 - Checkpoints are written on a second thread while training goes on, one write at a time; each file is written under a temporary name, synced and renamed. `<adapter>.state.safetensors` holds the whole checkpoint and is renamed first, so a kill during a write leaves the checkpoint before it; the weights are on disk twice. A checkpoint from 0.7.6 or earlier resumes as before, with a warning that the continuation is not bit for bit.
 
 ## [0.7.6] - 2026-12-26
