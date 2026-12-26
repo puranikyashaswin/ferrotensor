@@ -1,0 +1,9 @@
+# Isolated environment pins for PyTorch + PEFT LoRA benchmarks.
+# Install into a dedicated virtual environment separate from Unsloth.
+torch==2.16.0
+transformers==5.27.1
+peft==0.22.0
+datasets==5.2.0
+trl==1.20.0
+accelerate==1.16.0
+bitsandbytes==0.51.0

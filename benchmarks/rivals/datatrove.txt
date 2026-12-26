@@ -1,0 +1,2 @@
+# Isolated environment pin for datatrove data pipeline benchmarks.
+datatrove==0.11.0
