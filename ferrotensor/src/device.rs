@@ -1235,6 +1235,42 @@ mod tests {
         assert_eq!(device.dispatch_count(), 1006);
     }
 
+    /// A chain whose kernel does not compile runs on `fused`, without a
+    /// second try, and chains of other shapes still get their kernels.
+    #[test]
+    fn a_chain_kernel_that_does_not_compile_leaves_its_chain_to_fused_on_gpu() {
+        if std::env::var("FERROTENSOR_RUN_GPU_TESTS").as_deref() != Ok("1") {
+            return;
+        }
+        let gpu = crate::tensor::tests::shared_gpu();
+        let device = another_device(&gpu, |_| {});
+        let ctx = device.gpu_ctx().expect("GPU device");
+        ctx.set_fusion(true);
+        if !ctx.fusion() {
+            return;
+        }
+
+        // Large enough for a kernel on the first run.
+        let n = CHAIN_NOW_ELEMENTS;
+        let values: Vec<f32> = (0..n).map(|i| (i % 7) as f32 - 3.0).collect();
+        let want: Vec<f32> = values.iter().map(|v| (v * 3.0 + 1.0).max(0.0)).collect();
+        let x = crate::Tensor::from_data(&values, &[n], &device);
+        let chain = || x.mul_scalar(3.0).add_scalar(1.0).relu().to_vec();
+        ctx.set_fusion(false);
+        assert_eq!(chain(), want);
+        ctx.set_fusion(true);
+
+        ctx.engine.spoil_chains(true);
+        assert_eq!(chain(), want);
+        ctx.engine.spoil_chains(false);
+        assert_eq!(chain(), want);
+        assert_eq!((ctx.engine.compiled_chains(), ctx.chain_runs()), (0, 0));
+
+        let negated: Vec<f32> = values.iter().map(|v| 0.5 - v).collect();
+        assert_eq!(x.neg().add_scalar(0.5).to_vec(), negated);
+        assert_eq!((ctx.engine.compiled_chains(), ctx.chain_runs()), (1, 1));
+    }
+
     /// A group of one op has nothing to merge: it runs through `unary` or
     /// `binary`, as with fusion off.
     #[test]

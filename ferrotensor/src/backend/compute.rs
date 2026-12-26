@@ -148,6 +148,10 @@ pub struct ComputeEngine {
     chains: Mutex<Chains>,
     /// Layouts shared by every chain kernel: all the bindings of `fused`.
     chain_layout: OnceLock<(BindGroupLayout, PipelineLayout)>,
+    /// Whether the chain kernels compiled from now on get a source no backend
+    /// takes, to test what happens then.
+    #[cfg(test)]
+    spoil_chains: std::sync::atomic::AtomicBool,
 }
 
 impl ComputeEngine {
@@ -164,6 +168,8 @@ impl ComputeEngine {
             pipelines: [const { OnceLock::new() }; KERNEL_NAMES.len()],
             chains: Mutex::default(),
             chain_layout: OnceLock::new(),
+            #[cfg(test)]
+            spoil_chains: std::sync::atomic::AtomicBool::new(false),
         }
     }
 
@@ -298,6 +304,13 @@ impl ComputeEngine {
         }
     }
 
+    /// Make the chain kernels compiled from now on fail to compile, or not.
+    #[cfg(test)]
+    pub(crate) fn spoil_chains(&self, on: bool) {
+        self.spoil_chains
+            .store(on, std::sync::atomic::Ordering::Relaxed);
+    }
+
     /// Number of chain kernels compiled so far.
     #[cfg(test)]
     pub(crate) fn compiled_chains(&self) -> usize {
@@ -313,11 +326,18 @@ impl ComputeEngine {
             self.chain_layout.get_or_init(|| chain_layout(&self.device));
         let internal = self.device.push_error_scope(wgpu::ErrorFilter::Internal);
         let validation = self.device.push_error_scope(wgpu::ErrorFilter::Validation);
+        let source = chain::source(shape);
+        #[cfg(test)]
+        let source = if self.spoil_chains.load(std::sync::atomic::Ordering::Relaxed) {
+            source + "fn spoilt() -> f32 { return 1u; }\n"
+        } else {
+            source
+        };
         let module = self
             .device
             .create_shader_module(wgpu::ShaderModuleDescriptor {
                 label: Some("Ferrotensor chain"),
-                source: wgpu::ShaderSource::Wgsl(Cow::Owned(chain::source(shape))),
+                source: wgpu::ShaderSource::Wgsl(Cow::Owned(source)),
             });
         let pipeline = self
             .device
