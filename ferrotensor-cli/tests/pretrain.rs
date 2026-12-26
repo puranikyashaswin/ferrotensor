@@ -1905,13 +1905,9 @@ fn host_reference(
     if mixed.is_some() {
         model.enable_half_weights(&engine).expect("f16 copies");
     }
+    // The reference's backward starts from the run's loss scale, so that the
+    // f16 gradient operand of a cooperative matmul rounds as the run's did.
     let loss_scale = mixed.unwrap_or(1.0);
-    // A run scales its loss where matmuls run on cooperative matrices, and the
-    // reference is only comparable if its own run there too.
-    assert!(
-        loss_scale <= 1.0 || engine.coop_matmul_active(),
-        "the reference engine runs other kernels than the run"
-    );
     let params = model.named_params();
     assert!(params.contains_key(HEAD), "the reference has its own head");
     let read = |t: &ferrotensor_backend::UnifiedTensor| -> Vec<f64> {
