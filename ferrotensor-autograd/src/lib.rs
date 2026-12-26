@@ -25,6 +25,8 @@ mod fused;
 pub use fused::{
     AttentionGeometry, FusedAttentionNode, FusedGateUpNode, FusedLora, FusedProjections,
 };
+mod lifetime;
+pub use lifetime::{lifetimes, ArenaStats, Lifetime, StaticArena, StepPlan, MAX_REPLANS};
 mod muon;
 pub use muon::{is_muon_param, muon_scale, Muon, MuonCheckpoint, MUON_MOMENTUM};
 
