@@ -169,7 +169,8 @@ jobs:
         env:
           FERROTENSOR_BIN: ${{ github.workspace }}/target/release/ferrotensor
           FERROTENSOR_REQUIRE_CLI_PARITY: "1"
-        run: "$RUNNER_TEMP/peft-venv/bin/python" benchmarks/workloads/test_workloads.py
+        run: |
+          "$RUNNER_TEMP/peft-venv/bin/python" benchmarks/workloads/test_workloads.py
       - name: Autograd finite-difference checks
         run: cargo test --release -p ferrotensor-autograd --test grad_check -- --test-threads=1
       - name: Tensor API GPU parity
