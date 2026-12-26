@@ -408,9 +408,9 @@ fn pretrain_args(data: &str, out: &Path, extra: &[&str]) -> Vec<String> {
     args
 }
 
-/// `pretrain` with f32 weights, with f16 copies and a loss scaler, and with
-/// Muon: stopped twice, it ends with the weights, the moments and the model of
-/// one run.
+/// `pretrain` with tied embeddings, the default, with f32 weights, with f16
+/// copies and a loss scaler, and with Muon: stopped twice, it ends with the
+/// losses, the weights, the moments and the model of one run.
 #[test]
 #[ignore = "needs a GPU"]
 fn preempted_pretrain_runs_end_like_one_run() {
@@ -454,6 +454,10 @@ fn preempted_pretrain_runs_end_like_one_run() {
         assert_eq!(expected.len(), 60);
         assert_eq!(rows(&parts), expected, "{run}");
         let file = "trained_weights.safetensors";
+        // One table is the embedding and the head, so no head is saved.
+        let saved = tensors(&parts.join(file));
+        assert!(saved.contains_key("model.embed_tokens.weight"), "{run}");
+        assert!(!saved.contains_key("lm_head.weight"), "{run}");
         assert_eq!(checkpoint(&parts, file), checkpoint(&whole, file), "{run}");
         assert_eq!(
             tensors(&parts.join("model.safetensors")),
