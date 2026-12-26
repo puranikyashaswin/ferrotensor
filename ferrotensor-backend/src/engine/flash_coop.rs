@@ -88,6 +88,8 @@ fn rows_from_env(value: Option<&str>) -> u32 {
 /// Resolves whether cooperative flash attention is enabled from environment
 /// variables (`FERROTENSOR_FLASH_COOP`, `FERROTENSOR_FLASH_ROWS`) and cached
 /// hardware calibration. Explicit environment settings always beat calibration.
+/// `flash_coop_preferred == None` means cooperative flash attention was not
+/// available/timed when calibrating and preserves `default_on`.
 pub(super) fn resolve_flash_coop_enabled(
     env_coop: Option<&str>,
     env_rows: Option<&str>,
@@ -101,29 +103,11 @@ pub(super) fn resolve_flash_coop_enabled(
         return default_on;
     }
     if let Some(cal) = calibration {
-        return default_on && cal.attention_fusion.flash_coop_preferred;
+        if cal.attention_fusion.flash_coop_preferred == Some(false) {
+            return false;
+        }
     }
     default_on
-}
-
-/// Resolves default flash-coop rows from `FERROTENSOR_FLASH_ROWS`, falling back
-/// to calibrated `attention_fusion.flash_rows` when the env var is unset and
-/// cooperative flash attention is preferred.
-pub(super) fn resolve_flash_rows(
-    env_value: Option<&str>,
-    calibration: Option<&crate::calibrate::HardwareCalibration>,
-) -> u32 {
-    if let Some(val) = env_value.map(str::trim).filter(|v| !v.is_empty()) {
-        return rows_from_env(Some(val));
-    }
-    if let Some(cal) = calibration.filter(|c| c.attention_fusion.flash_coop_preferred) {
-        return match cal.attention_fusion.flash_rows {
-            NARROW => NARROW,
-            WIDE => WIDE,
-            _ => 0,
-        };
-    }
-    0
 }
 
 /// Rows per workgroup for a call: `forced` (32 or 64) when set, else 32 when
@@ -214,6 +198,8 @@ pub(super) struct FlashCoop {
     enabled: AtomicBool,
     /// Rows per workgroup forced by the environment or a test; 0 picks per call.
     rows: AtomicU32,
+    /// Shape-scoped Probe 4 calibration consulted only when `rows == 0`.
+    calibrated: Mutex<Option<crate::calibrate::AttentionFusionCalibration>>,
     /// Calls routed to the forward kernel and to the backward pair so far.
     runs: (AtomicU64, AtomicU64),
     /// Calls that ran on 32-row kernels, forward then backward.
@@ -244,7 +230,8 @@ impl FlashCoop {
                 true,
                 calibration,
             )),
-            rows: AtomicU32::new(resolve_flash_rows(rows.as_deref(), calibration)),
+            rows: AtomicU32::new(rows_from_env(rows.as_deref())),
+            calibrated: Mutex::new(calibration.map(|c| c.attention_fusion.clone())),
             runs: (AtomicU64::new(0), AtomicU64::new(0)),
             narrow_runs: (AtomicU64::new(0), AtomicU64::new(0)),
             table: Mutex::new(None),
@@ -257,7 +244,23 @@ impl FlashCoop {
         if self.frag == Frag::Eight {
             return NARROW;
         }
-        rows_for(self.rows.load(Relaxed), shape)
+        let forced = self.rows.load(Relaxed);
+        if forced == NARROW || forced == WIDE {
+            return forced;
+        }
+        if let Some(af) = self
+            .calibrated
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .as_ref()
+        {
+            if let Some(cal_rows) =
+                af.recommended_flash_rows(shape.batch, shape.heads, shape.seq_q, shape.seq_k)
+            {
+                return cal_rows;
+            }
+        }
+        rows_for(0, shape)
     }
 
     /// The shader module for `rows` rows, built for `ctx` on first use.
@@ -412,13 +415,51 @@ impl ComputeEngine {
             .is_some_and(|f| f.enabled.load(Relaxed))
     }
 
-    /// Turns the cooperative-matrix attention kernels on or off, overriding
-    /// [`FLASH_COOP_ENV`]; a no-op on a device without them.
-    #[doc(hidden)]
-    pub fn set_flash_coop(&self, on: bool) {
+    /// Turns the cooperative-matrix attention kernels on or off for the
+    /// self-check itself (`info --check`), bypassing the refusal latch.
+    pub(super) fn set_flash_coop_unchecked(&self, on: bool) {
         if let Some(f) = self.coop.as_ref().and_then(|c| c.flash.as_ref()) {
             f.enabled.store(on, Relaxed);
         }
+    }
+
+    /// Turns the cooperative-matrix attention kernels on or off, overriding
+    /// [`FLASH_COOP_ENV`]; a no-op on a device without them, and refused
+    /// kernels cannot be switched back on.
+    #[doc(hidden)]
+    pub fn set_flash_coop(&self, on: bool) {
+        let allowed = on && !self.coop_refused();
+        if let Some(f) = self.coop.as_ref().and_then(|c| c.flash.as_ref()) {
+            f.enabled.store(allowed, Relaxed);
+        }
+    }
+
+    /// Sets the shape-scoped calibrated attention policy consulted when
+    /// `FERROTENSOR_FLASH_ROWS` is unset; a no-op on a device without
+    /// cooperative flash attention.
+    #[doc(hidden)]
+    pub fn set_calibrated_attention(
+        &self,
+        cal: Option<&crate::calibrate::AttentionFusionCalibration>,
+    ) {
+        if let Some(f) = self.coop.as_ref().and_then(|c| c.flash.as_ref()) {
+            *f.calibrated.lock().unwrap_or_else(PoisonError::into_inner) = cal.cloned();
+        }
+    }
+
+    /// Returns a clone of the current shape-scoped calibrated attention policy.
+    pub(crate) fn calibrated_attention(
+        &self,
+    ) -> Option<crate::calibrate::AttentionFusionCalibration> {
+        self.coop
+            .as_ref()
+            .and_then(|c| c.flash.as_ref())
+            .and_then(|f| {
+                f.calibrated
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .clone()
+            })
     }
 
     /// Returns the raw flash-row override (`0`, `32`, or `64`) currently set
@@ -928,20 +969,38 @@ mod tests {
     #[test]
     fn calibrated_flash_rows_seeds_default_and_yields_to_env() {
         let mut cal = crate::calibrate::HardwareCalibration::test_stub();
-        cal.attention_fusion.flash_rows = 32;
-        cal.attention_fusion.flash_coop_preferred = true;
-
-        assert_eq!(super::resolve_flash_rows(None, Some(&cal)), 32);
-        assert_eq!(super::resolve_flash_rows(Some("64"), Some(&cal)), 64);
-        assert_eq!(super::resolve_flash_rows(Some("0"), Some(&cal)), 0);
-        assert_eq!(super::resolve_flash_rows(None, None), 0);
+        cal.attention_fusion = crate::calibrate::finalize_attention_fusion_for_test(vec![
+            crate::calibrate::AttentionFusionBucket {
+                rows: 512,
+                attn_heads: 32,
+                flash_standard_us: 200.0,
+                flash_coop_32_us: Some(40.0),
+                flash_coop_64_us: Some(60.0),
+                winning_flash_rows: 0,
+                qkv_fused_us: 80.0,
+                qkv_separate_us: 90.0,
+                qkv_fused_wins: false,
+                gate_up_narrow: (3072, 100.0, 110.0),
+                gate_up_wide: (8192, 200.0, 220.0),
+                gate_up_xwide: None,
+                gate_up_max_fuse_width: 0,
+                flash_spoilt: false,
+                qkv_spoilt: false,
+                gate_up_spoilt_widths: Vec::new(),
+            },
+        ]);
+        let flash = super::FlashCoop::new(super::Frag::Sixteen, Some(&cal));
+        assert_eq!(flash.rows.load(super::Relaxed), 0);
+        assert_eq!(flash.rows(shape(1, 32, 512)), 32);
+        flash.rows.store(64, super::Relaxed);
+        assert_eq!(flash.rows(shape(1, 32, 512)), 64);
     }
 
     #[test]
     fn standard_attention_winner_disables_flash_coop() {
         let mut cal = crate::calibrate::HardwareCalibration::test_stub();
         cal.attention_fusion.flash_rows = 0;
-        cal.attention_fusion.flash_coop_preferred = false;
+        cal.attention_fusion.flash_coop_preferred = Some(false);
 
         assert!(
             !super::resolve_flash_coop_enabled(None, None, true, Some(&cal)),
@@ -959,6 +1018,82 @@ mod tests {
             true,
             Some(&cal)
         ));
-        assert_eq!(super::resolve_flash_rows(None, Some(&cal)), 0);
+        let flash = super::FlashCoop::new(super::Frag::Sixteen, Some(&cal));
+        assert_eq!(flash.rows.load(super::Relaxed), 0);
+    }
+
+    #[test]
+    fn not_available_flash_coop_preserves_default_on_instead_of_standard_wins() {
+        let mut cal = crate::calibrate::HardwareCalibration::test_stub();
+        let buckets = [256u32, 512, 1024]
+            .into_iter()
+            .map(|rows| crate::calibrate::AttentionFusionBucket {
+                rows,
+                attn_heads: 32,
+                flash_standard_us: 100.0,
+                flash_coop_32_us: None,
+                flash_coop_64_us: None,
+                winning_flash_rows: 0,
+                qkv_fused_us: 80.0,
+                qkv_separate_us: 90.0,
+                qkv_fused_wins: false,
+                gate_up_narrow: (3072, 100.0, 110.0),
+                gate_up_wide: (8192, 200.0, 220.0),
+                gate_up_xwide: None,
+                gate_up_max_fuse_width: 0,
+                flash_spoilt: false,
+                qkv_spoilt: false,
+                gate_up_spoilt_widths: Vec::new(),
+            })
+            .collect();
+        cal.attention_fusion = crate::calibrate::finalize_attention_fusion_for_test(buckets);
+        assert!(
+            super::resolve_flash_coop_enabled(None, None, true, Some(&cal)),
+            "untimed/unavailable flash_coop must not disable cooperative attention in later runs"
+        );
+    }
+
+    #[test]
+    fn calibrated_flash_rows_applies_only_to_timed_shape_regime() {
+        let mk = |rows, c32, c64| crate::calibrate::AttentionFusionBucket {
+            rows,
+            attn_heads: 32,
+            flash_standard_us: 200.0,
+            flash_coop_32_us: Some(c32),
+            flash_coop_64_us: Some(c64),
+            winning_flash_rows: 0,
+            qkv_fused_us: 80.0,
+            qkv_separate_us: 90.0,
+            qkv_fused_wins: false,
+            gate_up_narrow: (3072, 100.0, 110.0),
+            gate_up_wide: (8192, 200.0, 220.0),
+            gate_up_xwide: None,
+            gate_up_max_fuse_width: 0,
+            flash_spoilt: false,
+            qkv_spoilt: false,
+            gate_up_spoilt_widths: Vec::new(),
+        };
+
+        // 64 wins at 128, 256, 512 workgroups: SmolLM2-135M batch 1 (36 groups) must keep 32.
+        let mut cal64 = crate::calibrate::HardwareCalibration::test_stub();
+        cal64.attention_fusion = crate::calibrate::finalize_attention_fusion_for_test(vec![
+            mk(256, 60.0, 50.0),
+            mk(512, 120.0, 95.0),
+            mk(1024, 240.0, 180.0),
+        ]);
+        let f64 = super::FlashCoop::new(super::Frag::Sixteen, Some(&cal64));
+        assert_eq!(f64.rows(shape(1, 32, 256)), 64);
+        assert_eq!(f64.rows(shape(1, 9, 256)), 32);
+
+        // 32 wins at 128, 256, 512 workgroups: untimed large grids (4096 groups) must keep 64.
+        let mut cal32 = crate::calibrate::HardwareCalibration::test_stub();
+        cal32.attention_fusion = crate::calibrate::finalize_attention_fusion_for_test(vec![
+            mk(256, 40.0, 50.0),
+            mk(512, 80.0, 95.0),
+            mk(1024, 160.0, 180.0),
+        ]);
+        let f32_flash = super::FlashCoop::new(super::Frag::Sixteen, Some(&cal32));
+        assert_eq!(f32_flash.rows(shape(1, 32, 512)), 32);
+        assert_eq!(f32_flash.rows(shape(8, 32, 1024)), 64);
     }
 }

@@ -4,7 +4,9 @@
 use crate::{unmet, Exit, Result, MIB};
 use clap::Args;
 use ferrotensor_backend::adapters;
-use ferrotensor_backend::calibrate::{calibrate_hardware, CalibrateOptions, HardwareCalibration};
+use ferrotensor_backend::calibrate::{
+    calibrate_hardware, AttentionFusionCalibration, CalibrateOptions, HardwareCalibration,
+};
 use ferrotensor_backend::machine::{machine_state, MachineState, PowerMode, PowerSource, Thermal};
 use ferrotensor_backend::{
     ComputeEngine, KernelTiming, WgpuContext, FLASH_COOP_ENV, FLASH_ROWS_ENV,
@@ -34,11 +36,15 @@ pub struct TuneArgs {
     pub cache: Option<PathBuf>,
 }
 
-/// Resolved flash-attention setting honoring env overrides first, calibration second.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// Resolved flash-attention setting honoring self-check first, env overrides
+/// second, and shape-scoped calibration third.
+#[derive(Clone, Debug, PartialEq)]
 pub(crate) struct FlashChoice {
     pub(crate) coop: bool,
+    /// Explicit row override from `FERROTENSOR_FLASH_ROWS` only (`0` = per-call/calibrated).
     pub(crate) rows: u32,
+    /// Shape-scoped calibration applied when `rows == 0` and `coop` is active.
+    pub(crate) calibrated: Option<AttentionFusionCalibration>,
 }
 
 pub(crate) fn power_source_json(s: PowerSource) -> Value {
@@ -191,8 +197,17 @@ pub(crate) fn default_fuse_choice(
 #[must_use]
 pub(crate) fn resolve_default_flash_choice(
     get_env: &dyn Fn(&str) -> Option<String>,
+    default_on: bool,
+    coop_refused: bool,
     calibration: Option<&HardwareCalibration>,
 ) -> FlashChoice {
+    if coop_refused {
+        return FlashChoice {
+            coop: false,
+            rows: 0,
+            calibrated: None,
+        };
+    }
     let env_coop = get_env(FLASH_COOP_ENV)
         .map(|v| v.trim().to_owned())
         .filter(|v| !v.is_empty());
@@ -202,8 +217,11 @@ pub(crate) fn resolve_default_flash_choice(
     let coop = match env_coop.as_deref() {
         Some("0") => false,
         Some("1") => true,
-        _ if matches!(env_rows.as_deref(), Some("32" | "64")) => true,
-        _ => calibration.is_none_or(|c| c.attention_fusion.flash_coop_preferred),
+        _ if matches!(env_rows.as_deref(), Some("32" | "64")) => default_on,
+        _ => match calibration.and_then(|c| c.attention_fusion.flash_coop_preferred) {
+            Some(false) => false,
+            Some(true) | None => default_on,
+        },
     };
     let rows = if !coop {
         0
@@ -214,26 +232,44 @@ pub(crate) fn resolve_default_flash_choice(
             _ => 0,
         }
     } else {
-        match calibration.map_or(0, |c| c.attention_fusion.flash_rows) {
-            32 => 32,
-            64 => 64,
-            _ => 0,
-        }
+        0
     };
-    FlashChoice { coop, rows }
+    let calibrated = coop
+        .then(|| calibration.map(|c| c.attention_fusion.clone()))
+        .flatten();
+    FlashChoice {
+        coop,
+        rows,
+        calibrated,
+    }
 }
 
-pub(crate) fn apply_flash_choice(engine: &ComputeEngine, choice: FlashChoice) {
+pub(crate) fn apply_flash_choice(engine: &ComputeEngine, choice: &FlashChoice) {
+    if engine.coop_refused() {
+        engine.set_calibrated_attention(None);
+        engine.set_flash_coop(false);
+        engine.set_flash_rows(0);
+        return;
+    }
+    engine.set_calibrated_attention(choice.calibrated.as_ref());
     engine.set_flash_coop(choice.coop);
     engine.set_flash_rows(choice.rows);
 }
 
 pub(crate) fn apply_calibrated_flash(engine: &ComputeEngine, cal: Option<&HardwareCalibration>) {
+    if engine.coop_refused() {
+        engine.set_calibrated_attention(None);
+        engine.set_flash_coop(false);
+        engine.set_flash_rows(0);
+        return;
+    }
     if cal.is_some()
         || env_is_set(&env_lookup, FLASH_COOP_ENV)
         || env_is_set(&env_lookup, FLASH_ROWS_ENV)
     {
-        apply_flash_choice(engine, resolve_default_flash_choice(&env_lookup, cal));
+        let choice =
+            resolve_default_flash_choice(&env_lookup, engine.flash_coop_available(), false, cal);
+        apply_flash_choice(engine, &choice);
     }
 }
 
@@ -296,6 +332,25 @@ pub fn run_tune(args: TuneArgs) -> Result<Exit> {
         );
     }
     Ok(Exit::Success)
+}
+
+fn format_flash_label(af: &AttentionFusionCalibration) -> String {
+    match af.flash_coop_preferred {
+        None => "not available".into(),
+        Some(false) => "standard".into(),
+        Some(true) if af.flash_rows == 0 => "auto (32/64)".into(),
+        Some(true) => format!("{} (timed shapes; auto elsewhere)", af.flash_rows),
+    }
+}
+
+fn format_qkv_min_label(af: &AttentionFusionCalibration) -> String {
+    if let Some(rows) = af.qkv_fuse_min_rows {
+        format!("{rows} rows")
+    } else if af.qkv_all_separate_wins() {
+        "off".into()
+    } else {
+        "auto (tie)".into()
+    }
 }
 
 fn print_tune_summary(
@@ -368,23 +423,20 @@ fn print_tune_summary(
     }
 
     let af = &cal.attention_fusion;
-    let flash_label = if !af.flash_coop_preferred {
-        "standard".into()
-    } else if af.flash_rows == 0 {
-        "auto (32/64)".into()
-    } else {
-        af.flash_rows.to_string()
+    let flash_label = format_flash_label(af);
+    let coop_pref = match af.flash_coop_preferred {
+        Some(true) => "true",
+        Some(false) => "false",
+        None => "not available",
     };
-    let qkv_min = af
-        .qkv_fuse_min_rows
-        .map_or_else(|| "off".into(), |rows| format!("{rows} rows"));
+    let qkv_min = format_qkv_min_label(af);
     let gu: Vec<_> = af
         .gate_up_fuse_max_width_by_rows
         .iter()
         .map(|(rows, w)| format!("M={rows}:max_w={w}"))
         .collect();
-    println!("\nProbe 4: Attention & Projection Fusion\n  flash_rows:     {flash_label} (coop preferred: {})\n  qkv_fuse_min:   {qkv_min}\n  gate_up_max_w:  {}",
-        af.flash_coop_preferred, gu.join(", "));
+    println!("\nProbe 4: Attention & Projection Fusion\n  flash_rows:     {flash_label} (coop preferred: {coop_pref})\n  qkv_fuse_min:   {qkv_min}\n  gate_up_max_w:  {}",
+        gu.join(", "));
 }
 
 #[cfg(test)]
@@ -432,7 +484,7 @@ pub(crate) mod tests {
                 qkv_fuse_min_rows: Some(256),
                 gate_up_fuse_max_width_by_rows: gu,
                 flash_rows: 32,
-                flash_coop_preferred: true,
+                flash_coop_preferred: Some(true),
                 buckets: Vec::new(),
             },
             calibration_seconds: 1.0,
@@ -468,24 +520,37 @@ pub(crate) mod tests {
             }
         );
         assert_eq!(
-            resolve_default_flash_choice(&none, Some(&cal)),
+            resolve_default_flash_choice(&none, true, false, Some(&cal)),
             FlashChoice {
                 coop: true,
-                rows: 32
+                rows: 0,
+                calibrated: Some(cal.attention_fusion.clone()),
             }
         );
 
         let mut std_cal = cal.clone();
-        std_cal.attention_fusion.flash_coop_preferred = false;
+        std_cal.attention_fusion.flash_coop_preferred = Some(false);
         std_cal.attention_fusion.flash_rows = 0;
         assert_eq!(
-            resolve_default_flash_choice(&none, Some(&std_cal)),
+            resolve_default_flash_choice(&none, true, false, Some(&std_cal)),
             FlashChoice {
                 coop: false,
-                rows: 0
+                rows: 0,
+                calibrated: None,
             }
         );
 
+        // "Not available" (None) preserves default_on instead of acting like "standard wins".
+        let mut na_cal = cal.clone();
+        na_cal.attention_fusion.flash_coop_preferred = None;
+        na_cal.attention_fusion.flash_rows = 0;
+        assert!(resolve_default_flash_choice(&none, true, false, Some(&na_cal)).coop);
+        assert_eq!(
+            format_flash_label(&na_cal.attention_fusion),
+            "not available"
+        );
+
+        // Self-check refusal overrules calibration and explicit env overrides alike.
         let env = |name: &str| match name {
             FUSE_QKV_ENV => Some("off".into()),
             FUSE_GATEUP_ENV => Some("on".into()),
@@ -494,6 +559,14 @@ pub(crate) mod tests {
             _ => None,
         };
         assert_eq!(
+            resolve_default_flash_choice(&env, true, true, Some(&cal)),
+            FlashChoice {
+                coop: false,
+                rows: 0,
+                calibrated: None,
+            }
+        );
+        assert_eq!(
             resolve_default_fuse_choice(&env, 512, 16384, Some(&std_cal)),
             FuseChoice {
                 qkv: FuseSwitch::Off,
@@ -501,10 +574,11 @@ pub(crate) mod tests {
             }
         );
         assert_eq!(
-            resolve_default_flash_choice(&env, Some(&std_cal)),
+            resolve_default_flash_choice(&env, true, false, Some(&std_cal)),
             FlashChoice {
                 coop: true,
-                rows: 64
+                rows: 64,
+                calibrated: Some(std_cal.attention_fusion.clone()),
             }
         );
     }
@@ -531,6 +605,7 @@ pub(crate) mod tests {
             qkv_spoilt: false,
             gate_up_spoilt_widths: Vec::new(),
         }];
+        assert_eq!(format_qkv_min_label(&cal.attention_fusion), "auto (tie)");
         assert_eq!(
             resolve_default_fuse_choice(&|_| None, 256, 3072, Some(&cal)),
             FuseChoice::AUTO
@@ -545,6 +620,7 @@ pub(crate) mod tests {
         );
         cal.attention_fusion.buckets[0].qkv_fused_us = 110.0;
         cal.attention_fusion.buckets[0].qkv_separate_us = 100.0;
+        assert_eq!(format_qkv_min_label(&cal.attention_fusion), "off");
         assert_eq!(
             resolve_default_fuse_choice(&|_| None, 256, 3072, Some(&cal)).qkv,
             FuseSwitch::Off

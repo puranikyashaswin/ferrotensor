@@ -414,6 +414,13 @@ ferrotensor finetune --model ./data/models/SmolLM2-360M --data train.jsonl --seq
   difference in percent.
 - `--lite` is refused; it sets memory flags itself.
 
+On one A10G (16 November 2026, 30 steps, no memory flags) it chose 8 × 1 for
+SmolLM2-135M and 360M, and 4 × 2 for SmolLM2-1.7B, which peaked at 15,064 MiB;
+a budget of 3,000 MiB on SmolLM2-1.7B was refused with exit code 2. A 250-step
+run of the one-command path on SmolLM2-1.7B (`--lr 5e-4 --warmup-steps 20`)
+took the held-out loss from 2.6474 to 1.0612. The full table is in
+[benchmarks/RESULTS.md](../benchmarks/RESULTS.md#real-hardware-run-16-november-2026).
+
 ## Calibrate to this GPU: `tune`
 
 `ferrotensor tune` runs four compute probes (memory roofline, verified
@@ -429,13 +436,6 @@ fusion) and caches the result in `calibrate.txt` beside `autotune.txt`
   over cached calibration.
 - `ferrotensor info` and `ferrotensor info --json` also report host
   `power_source`, `power_mode`, `thermal`, and `gpu_clock_mhz`.
-
-On one A10G (16 November 2026, 30 steps, no memory flags) it chose 8 × 1 for
-SmolLM2-135M and 360M, and 4 × 2 for SmolLM2-1.7B, which peaked at 15,064 MiB;
-a budget of 3,000 MiB on SmolLM2-1.7B was refused with exit code 2. A 250-step
-run of the one-command path on SmolLM2-1.7B (`--lr 5e-4 --warmup-steps 20`)
-took the held-out loss from 2.6474 to 1.0612. The full table is in
-[benchmarks/RESULTS.md](../benchmarks/RESULTS.md#real-hardware-run-16-november-2026).
 
 ## Keep the best adapter: `--keep-best` and `--patience`
 

@@ -322,11 +322,10 @@ fn resolve_linux_gpu_clock(
     sysfs: impl FnOnce() -> Option<u32>,
 ) -> Option<u32> {
     if has_nvidia {
-        if let Some(mhz) = nvidia() {
-            return Some(mhz);
-        }
+        nvidia()
+    } else {
+        sysfs()
     }
-    sysfs()
 }
 
 #[cfg(any(target_os = "macos", test))]
@@ -478,6 +477,7 @@ mod linux {
     }
 
     pub(super) fn read_sysfs_gpu_clock_mhz(drm_root: &Path) -> Option<u32> {
+        let mut found = None;
         for entry in dir_entries(drm_root)? {
             let name = entry.file_name();
             let s = name.to_string_lossy();
@@ -485,22 +485,32 @@ mod linux {
                 continue;
             }
             let dir = entry.path();
+            let mut card_mhz = None;
             for rel in ["gt_cur_freq_mhz", "gt/gt0/rps_cur_freq_mhz"] {
                 if let Some(mhz) = read_trimmed(&dir.join(rel)).and_then(|t| parse_mhz_value(&t)) {
-                    return Some(mhz);
+                    card_mhz = Some(mhz);
+                    break;
                 }
             }
-            if let Some(hwmons) = dir_entries(&dir.join("device/hwmon")) {
-                for hw in hwmons {
-                    if let Some(mhz) = read_trimmed(&hw.path().join("freq1_input"))
-                        .and_then(|t| parse_hz_to_mhz(&t))
-                    {
-                        return Some(mhz);
+            if card_mhz.is_none() {
+                if let Some(hwmons) = dir_entries(&dir.join("device/hwmon")) {
+                    for hw in hwmons {
+                        if let Some(mhz) = read_trimmed(&hw.path().join("freq1_input"))
+                            .and_then(|t| parse_hz_to_mhz(&t))
+                        {
+                            card_mhz = Some(mhz);
+                            break;
+                        }
                     }
                 }
             }
+            if let Some(mhz) = card_mhz {
+                if found.replace(mhz).is_some() {
+                    return None;
+                }
+            }
         }
-        None
+        found
     }
 }
 
@@ -580,10 +590,7 @@ mod tests {
             resolve_linux_gpu_clock(false, || Some(2520), || Some(1350)),
             Some(1350)
         );
-        assert_eq!(
-            resolve_linux_gpu_clock(true, || None, || Some(1350)),
-            Some(1350)
-        );
+        assert_eq!(resolve_linux_gpu_clock(true, || None, || Some(1350)), None);
     }
 
     #[test]
@@ -656,6 +663,11 @@ mod tests {
             std::fs::create_dir_all(&card).expect("card dir");
             std::fs::write(card.join("gt_cur_freq_mhz"), "1350\n").expect("freq");
             assert_eq!(linux::read_sysfs_gpu_clock_mhz(&dir), Some(1350));
+
+            let card1 = dir.join("card1");
+            std::fs::create_dir_all(&card1).expect("card1 dir");
+            std::fs::write(card1.join("gt_cur_freq_mhz"), "2100\n").expect("freq1");
+            assert_eq!(linux::read_sysfs_gpu_clock_mhz(&dir), None);
 
             let zone = dir.join("thermal_zone0");
             std::fs::create_dir_all(&zone).expect("zone dir");

@@ -54,7 +54,7 @@ impl CalibrateMode {
 }
 
 /// Schema version of [`HardwareCalibration`]; incompatible cache files are ignored.
-pub const CALIBRATION_SCHEMA_VERSION: u32 = 4;
+pub const CALIBRATION_SCHEMA_VERSION: u32 = 5;
 /// Number of rotated round-robin rounds used by comparative probe timings.
 pub const INTERLEAVED_ROUNDS: usize = 7;
 /// Representative row buckets timed by Probe 2 (matrix cores).
@@ -324,13 +324,93 @@ pub struct AttentionFusionCalibration {
     pub qkv_fuse_min_rows: Option<u32>,
     /// Maximum GateUp summed width where fusion beat separate by `> 3%`, keyed by row bucket.
     pub gate_up_fuse_max_width_by_rows: BTreeMap<u32, u32>,
-    /// Forced flash-coop row size (`32` or `64`), or `0` (per-call auto when `flash_coop_preferred`
-    /// is true; standard scalar flash when `flash_coop_preferred` is false).
+    /// Forced flash-coop row size summary (`32` or `64`) for timed shapes, or
+    /// `0` when per-call auto or standard scalar flash applies.
     pub flash_rows: u32,
-    /// Whether cooperative flash attention beat standard flash attention overall.
-    pub flash_coop_preferred: bool,
+    /// Three-state cooperative flash preference: `None` when cooperative flash
+    /// attention was not available or not timed (or all buckets spoilt),
+    /// `Some(true)` when cooperative flash beat standard overall, and
+    /// `Some(false)` when cooperative flash was timed and standard won or tied.
+    pub flash_coop_preferred: Option<bool>,
     /// Per-bucket detailed timing breakdown.
     pub buckets: Vec<AttentionFusionBucket>,
+}
+
+impl AttentionFusionCalibration {
+    /// True when every QKV bucket is non-spoilt and separate projections beat
+    /// fused QKV by more than 3% (as opposed to ties or spoilt timings, where
+    /// training keeps the built-in `Auto` default).
+    #[must_use]
+    pub fn qkv_all_separate_wins(&self) -> bool {
+        !self.buckets.is_empty()
+            && self.buckets.iter().all(|b| {
+                !b.qkv_spoilt && compare_fusion(b.qkv_fused_us, b.qkv_separate_us) == Some(false)
+            })
+    }
+
+    /// Returns a calibrated flash-coop row size (`32` or `64`) only when
+    /// `(batch, heads, seq_q, seq_k)` falls within the shape regime timed by
+    /// Probe 4; returns `None` outside timed shapes so the built-in rule decides.
+    #[must_use]
+    pub fn recommended_flash_rows(
+        &self,
+        batch: u32,
+        heads: u32,
+        seq_q: u32,
+        seq_k: u32,
+    ) -> Option<u32> {
+        if self.flash_coop_preferred != Some(true)
+            || seq_q != seq_k
+            || seq_q < 32
+            || batch == 0
+            || heads == 0
+        {
+            return None;
+        }
+        if self
+            .buckets
+            .iter()
+            .any(|b| !b.flash_spoilt && b.flash_coop_32_us.is_some() && b.winning_flash_rows == 32)
+            && self.buckets.iter().all(|b| b.flash_coop_64_us.is_none())
+        {
+            return Some(32);
+        }
+        let timed: Vec<(u32, u64, u32)> = self
+            .buckets
+            .iter()
+            .filter(|b| {
+                !b.flash_spoilt
+                    && b.flash_coop_32_us.is_some()
+                    && b.flash_coop_64_us.is_some()
+                    && matches!(b.winning_flash_rows, 32 | 64)
+            })
+            .map(|b| {
+                let b_groups = u64::from(b.rows.div_ceil(64)) * u64::from(b.attn_heads.max(1));
+                (b.rows, b_groups, b.winning_flash_rows)
+            })
+            .collect();
+        if timed.is_empty() {
+            return None;
+        }
+        let groups = u64::from(batch) * u64::from(heads) * u64::from(seq_q.div_ceil(64));
+        let min_groups = timed.iter().map(|&(_, g, _)| g).min()?;
+        let max_groups = timed.iter().map(|&(_, g, _)| g).max()?;
+        let min_seq = timed.iter().map(|&(r, _, _)| r).min()?;
+        let max_seq = timed.iter().map(|&(r, _, _)| r).max()?;
+        if groups < min_groups
+            || groups > max_groups.saturating_mul(3) / 2
+            || seq_q < min_seq / 2
+            || seq_q > max_seq.saturating_mul(3) / 2
+        {
+            return None;
+        }
+        timed
+            .iter()
+            .min_by_key(|&&(b_rows, b_groups, _)| {
+                (groups.abs_diff(b_groups), seq_q.abs_diff(b_rows))
+            })
+            .map(|&(_, _, win)| win)
+    }
 }
 
 /// Complete versioned hardware calibration snapshot cached on disk.
@@ -408,7 +488,7 @@ impl HardwareCalibration {
                 qkv_fuse_min_rows: Some(256),
                 gate_up_fuse_max_width_by_rows: BTreeMap::new(),
                 flash_rows: 0,
-                flash_coop_preferred: true,
+                flash_coop_preferred: Some(true),
                 buckets: Vec::new(),
             },
             calibration_seconds: 1.0,
@@ -433,6 +513,20 @@ impl HardwareCalibration {
         self.schema_version == CALIBRATION_SCHEMA_VERSION
             && self.ferrotensor_version == env!("CARGO_PKG_VERSION")
             && self.cache_key() == *key
+    }
+
+    /// Returns calibrated flash-coop rows (`32` or `64`) only on shapes within
+    /// Probe 4's timed regime, or `None` so the built-in rule decides.
+    #[must_use]
+    pub fn recommended_flash_rows(
+        &self,
+        batch: u32,
+        heads: u32,
+        seq_q: u32,
+        seq_k: u32,
+    ) -> Option<u32> {
+        self.attention_fusion
+            .recommended_flash_rows(batch, heads, seq_q, seq_k)
     }
 
     /// Returns whether calibrated rules recommend fusing QKV at `rows`, or `None`
@@ -1567,6 +1661,12 @@ impl MatmulCandidate {
     }
 }
 
+/// Whether a calibration probe may time cooperative-matrix kernels: the device
+/// must expose them and the first-use self-check must not have refused them.
+fn probe_allows_coop(available: bool, refused: bool) -> bool {
+    available && !refused
+}
+
 fn build_matrix_candidates(
     ctx: &WgpuContext,
     engine: &ComputeEngine,
@@ -1575,7 +1675,7 @@ fn build_matrix_candidates(
 ) -> Vec<MatmulCandidate> {
     let mut out = Vec::new();
     let profile = ctx.profile();
-    if engine.coop_matmul_available() {
+    if probe_allows_coop(engine.coop_matmul_available(), engine.coop_refused()) {
         let mut tiles: Vec<CoopTile> = CoopTile::ALL
             .into_iter()
             .chain(CoopTile::PIPELINED)
@@ -1700,7 +1800,7 @@ pub fn probe_matrix_cores(
     let software = ctx.profile().is_software();
     let (k, n): (u32, u32) = if software { (128, 128) } else { (1024, 1024) };
     let iters: usize = if software { 2 } else { 4 };
-    let coop_available = engine.coop_matmul_available();
+    let coop_available = probe_allows_coop(engine.coop_matmul_available(), engine.coop_refused());
 
     let mut b_host = selfcheck::values((k * n) as usize, 202);
     UnifiedTensor::round_through_f16(&mut b_host);
@@ -2099,6 +2199,13 @@ pub fn probe_decode_skinny(
 // Probe 4: Attention (Flash-Coop 32 vs 64 vs standard) and QKV / GateUp fusion
 // ---------------------------------------------------------------------------
 
+#[cfg(test)]
+pub(crate) fn finalize_attention_fusion_for_test(
+    buckets: Vec<AttentionFusionBucket>,
+) -> AttentionFusionCalibration {
+    finalize_attention_fusion(buckets)
+}
+
 fn finalize_attention_fusion(
     mut buckets: Vec<AttentionFusionBucket>,
 ) -> AttentionFusionCalibration {
@@ -2119,7 +2226,8 @@ fn finalize_attention_fusion(
             }
         }
         b.winning_flash_rows = win_rows;
-        if !b.flash_spoilt {
+        let coop_timed = b.flash_coop_32_us.is_some() || b.flash_coop_64_us.is_some();
+        if !b.flash_spoilt && coop_timed {
             let filled = u64::from(b.rows.div_ceil(64)) * u64::from(b.attn_heads.max(1))
                 >= FLASH_FILL_GROUPS;
             match (win_rows, filled) {
@@ -2166,8 +2274,12 @@ fn finalize_attention_fusion(
             gate_up_fuse_max_width_by_rows.insert(b.rows, max_w);
         }
     }
-    let flash_coop_preferred = votes_coop > votes_std;
-    let flash_rows = if !flash_coop_preferred {
+    let flash_coop_preferred = if votes_coop + votes_std == 0 {
+        None
+    } else {
+        Some(votes_coop > votes_std)
+    };
+    let flash_rows = if flash_coop_preferred != Some(true) {
         0
     } else if filled_32 > filled_64 {
         32
@@ -2338,9 +2450,15 @@ fn alloc_gate_up_weights(
     )
 }
 
-struct FlashCoopGuard<'a>(&'a ComputeEngine, bool, u32);
+struct FlashCoopGuard<'a>(
+    &'a ComputeEngine,
+    bool,
+    u32,
+    Option<AttentionFusionCalibration>,
+);
 impl Drop for FlashCoopGuard<'_> {
     fn drop(&mut self) {
+        self.0.set_calibrated_attention(self.3.as_ref());
         self.0.set_flash_rows(self.2);
         self.0.set_flash_coop(self.1);
     }
@@ -2379,10 +2497,12 @@ pub fn probe_attention_and_fusion(
         engine,
         engine.flash_coop_active(),
         engine.flash_rows_override(),
+        engine.calibrated_attention(),
     );
+    engine.set_calibrated_attention(None);
 
     let mut flash_modes = vec![0u32];
-    if engine.flash_coop_available() {
+    if probe_allows_coop(engine.flash_coop_available(), engine.coop_refused()) {
         flash_modes.push(32);
         if engine.flash_coop_fragment() == 16 {
             flash_modes.push(64);
@@ -2411,6 +2531,29 @@ pub fn probe_attention_and_fusion(
         }
         engine.flash_attention_v2(ctx, q, k, v, out, true, 0.0, 0, None);
     };
+
+    // Verify each cooperative flash candidate against scalar flash on the
+    // smallest bucket before timing, dropping any candidate that fails parity.
+    if flash_modes.len() > 1 {
+        run_flash(0, 0);
+        let ref_out = pollster::block_on(flash_bufs[0].3.to_vec(ctx))?;
+        let mut verified_modes = vec![0u32];
+        for &m in flash_modes.iter().skip(1) {
+            let before_runs = engine.flash_coop_runs().0;
+            run_flash(0, m);
+            let routed = engine.flash_coop_runs().0 > before_runs;
+            let got = pollster::block_on(flash_bufs[0].3.to_vec(ctx))?;
+            let (err, _) = selfcheck::compare(&got, &ref_out);
+            if routed && err.is_finite() && err <= selfcheck::FLASH_TOLERANCE {
+                verified_modes.push(m);
+            } else {
+                log::warn!(
+                    "calibration Probe 4 rejected flash_coop {m}-row kernel (routed={routed}, err={err})"
+                );
+            }
+        }
+        flash_modes = verified_modes;
+    }
 
     let mut flash_times = vec![vec![[0.0f64]; rows_list.len()]; flash_modes.len()];
     for bi in 0..rows_list.len() {
@@ -2864,27 +3007,48 @@ mod tests {
                 .map(|r| mk(r, 8, 120.0, 40.0, 50.0))
                 .collect(),
         );
-        assert!((af_under.flash_coop_preferred, af_under.flash_rows) == (true, 0));
+        assert!((af_under.flash_coop_preferred, af_under.flash_rows) == (Some(true), 0));
         let af_split = finalize_attention_fusion(vec![
             mk(256, 32, 120.0, 40.0, 50.0),
             mk(512, 32, 240.0, 95.0, 80.0),
             mk(1024, 32, 480.0, 190.0, 160.0),
         ]);
-        assert!((af_split.flash_coop_preferred, af_split.flash_rows) == (true, 0));
+        assert!((af_split.flash_coop_preferred, af_split.flash_rows) == (Some(true), 0));
+        assert_eq!(af_split.recommended_flash_rows(1, 32, 256, 256), Some(32));
+        assert_eq!(af_split.recommended_flash_rows(1, 32, 512, 512), Some(64));
+        assert_eq!(af_split.recommended_flash_rows(1, 9, 256, 256), None);
+        assert_eq!(af_split.recommended_flash_rows(8, 32, 1024, 1024), None);
+        assert_eq!(af_split.recommended_flash_rows(1, 32, 256, 512), None);
         let af_32 = finalize_attention_fusion(
             [256, 512, 1024]
                 .into_iter()
                 .map(|r| mk(r, 32, 120.0, 40.0, 50.0))
                 .collect(),
         );
-        assert!((af_32.flash_coop_preferred, af_32.flash_rows) == (true, 32));
+        assert!((af_32.flash_coop_preferred, af_32.flash_rows) == (Some(true), 32));
         let af_std = finalize_attention_fusion(
             [256, 512, 1024]
                 .into_iter()
                 .map(|r| mk(r, 32, 30.0, 40.0, 50.0))
                 .collect(),
         );
-        assert!((af_std.flash_coop_preferred, af_std.flash_rows) == (false, 0));
+        assert!((af_std.flash_coop_preferred, af_std.flash_rows) == (Some(false), 0));
+        assert_eq!(af_std.recommended_flash_rows(1, 32, 256, 256), None);
+
+        // Not available (neither 32 nor 64 timed) stays None, distinct from Some(false).
+        let mut na_buckets: Vec<_> = [256, 512, 1024]
+            .into_iter()
+            .map(|r| mk(r, 32, 120.0, 40.0, 50.0))
+            .collect();
+        for b in &mut na_buckets {
+            b.flash_coop_32_us = None;
+            b.flash_coop_64_us = None;
+        }
+        let af_na = finalize_attention_fusion(na_buckets);
+        assert!((af_na.flash_coop_preferred, af_na.flash_rows) == (None, 0));
+        assert!(!probe_allows_coop(true, true));
+        assert!(probe_allows_coop(true, false));
+        assert!(!probe_allows_coop(false, false));
     }
 
     #[test]

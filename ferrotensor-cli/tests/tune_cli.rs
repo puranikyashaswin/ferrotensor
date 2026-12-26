@@ -126,7 +126,14 @@ fn tune_json_emits_four_probes_caches_and_guards_software_adapter() {
     let p4 = &report["attention_fusion"];
     assert!(p4["gate_up_fuse_max_width_by_rows"].is_object(), "{p4}");
     assert!(p4["flash_rows"].is_u64(), "{p4}");
-    assert!(p4["flash_coop_preferred"].is_boolean(), "{p4}");
+    if report["matrix_cores"]["coop_available"] == false {
+        assert!(p4["flash_coop_preferred"].is_null(), "{p4}");
+    } else {
+        assert!(
+            p4["flash_coop_preferred"].is_null() || p4["flash_coop_preferred"].is_boolean(),
+            "{p4}"
+        );
+    }
 
     let cached = parse_stdout_json(&ferrotensor(
         &["tune", "--allow-software", "--cache", cache_str, "--json"],

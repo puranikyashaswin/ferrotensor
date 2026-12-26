@@ -652,12 +652,21 @@ impl ComputeEngine {
         self.coop_matmul_active() && self.coop.as_ref().is_some_and(|c| c.frag == Frag::Sixteen)
     }
 
+    /// Whether the first-use self-check refused the cooperative-matrix kernels
+    /// on this engine (never true when `FERROTENSOR_EXPERIMENTAL=1` forces them).
+    #[must_use]
+    pub fn coop_refused(&self) -> bool {
+        self.coop.as_ref().is_some_and(|c| c.refused.load(Relaxed))
+    }
+
     /// Turns the routing of matmuls to the cooperative-matrix kernels on or
-    /// off, overriding the policy; a no-op on a device without them.
+    /// off, overriding the policy; a no-op on a device without them, and
+    /// refused kernels cannot be switched back on.
     #[doc(hidden)]
     pub fn set_coop_routed(&self, on: bool) {
         if let Some(coop) = self.coop.as_ref() {
-            coop.routed.store(on, Relaxed);
+            coop.routed
+                .store(on && !coop.refused.load(Relaxed), Relaxed);
         }
     }
 
