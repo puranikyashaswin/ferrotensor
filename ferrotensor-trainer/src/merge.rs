@@ -25,6 +25,41 @@ use std::path::{Path, PathBuf};
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
+/// Validates the `model_type` field of a parsed `config.json` value.
+///
+/// Returns `Ok(Some(assumed))` when `model_type` is absent or `null`
+/// (`"lfm2"` when `layer_types` is a non-empty array, else `"llama"`), or
+/// `Ok(None)` when `model_type` is a supported string.
+///
+/// # Errors
+/// Returns an error naming `config_path` when `model_type` is neither a string
+/// nor null/absent, or when its string value is not in
+/// [`ferrotensor_graph::family::SUPPORTED_MODEL_TYPES`].
+pub fn validate_config_model_type(
+    config: &serde_json::Value,
+    config_path: &Path,
+) -> Result<Option<&'static str>> {
+    match config.get("model_type") {
+        None | Some(serde_json::Value::Null) => {
+            let has_layer_types = config
+                .get("layer_types")
+                .and_then(serde_json::Value::as_array)
+                .is_some_and(|layers| !layers.is_empty());
+            Ok(Some(if has_layer_types { "lfm2" } else { "llama" }))
+        }
+        Some(serde_json::Value::String(raw)) => {
+            ferrotensor_graph::family::validate_model_type(raw)
+                .map_err(|e| format!("{}: {e}", config_path.display()))?;
+            Ok(None)
+        }
+        Some(other) => Err(format!(
+            "{}: model_type must be a string, got {other}",
+            config_path.display()
+        )
+        .into()),
+    }
+}
+
 /// Name of the weights file [`merge_adapter`] writes.
 pub const MERGED_WEIGHTS_FILE: &str = "model.safetensors";
 
@@ -491,6 +526,7 @@ pub fn merge_adapter(
             .into());
         }
     }
+    validate_config_model_type(&config, &config_path)?;
 
     let mut weights = WeightsContext::new();
     weights.load_model_dir(model_dir)?;

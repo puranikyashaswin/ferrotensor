@@ -107,12 +107,14 @@ fn apply_plan(args: &mut TrainArgs, user_set: UserSet, config: &TrainConfig) -> 
 ///
 /// # Errors
 ///
-/// When the model has no readable tokenizer or the dataset does not load.
-fn measure_lengths(args: &TrainArgs) -> Result<Option<LengthProfile>> {
-    let source = crate::model_id::open_model(&args.model.model)?;
-    let tokenizer = source.tokenizer()?;
-    let config = source.config()?;
-    let dataset = crate::load_dataset(&args.data, &tokenizer, &config)?;
+/// When the checkpoint has no readable tokenizer or the dataset does not load.
+fn measure_lengths(
+    args: &TrainArgs,
+    ckpt: &plan::ValidatedCheckpoint,
+) -> Result<Option<LengthProfile>> {
+    let tokenizer = ckpt.source.tokenizer()?;
+    let dataset =
+        crate::load_dataset_with_family(&args.data, &tokenizer, &ckpt.config, &ckpt.family)?;
     Ok(LengthProfile::new(dataset.input_lengths()))
 }
 
@@ -184,10 +186,12 @@ pub fn run(args: FinetuneArgs, user_set: UserSet) -> Result<()> {
         (_, _, true) => (Precision::F32, "user"),
         _ => (Precision::F16, "default"),
     };
+    let validated = plan::load_validated_checkpoint(&train_args.model.model)?;
+    crate::note_assumed_model_type(&validated.family, false);
     // Training pads each micro-batch to its longest sequence, so the memory
     // follows the data, not --seq-len. A dataset that cannot be read here is
     // reported by `train` below; the plan then assumes full-length rows.
-    let lengths = match measure_lengths(&train_args) {
+    let lengths = match measure_lengths(&train_args, &validated) {
         Ok(profile) => profile,
         Err(e) => {
             eprintln!(
@@ -196,9 +200,10 @@ pub fn run(args: FinetuneArgs, user_set: UserSet) -> Result<()> {
             None
         }
     };
-    let planned = plan::plan_training(
+    let planned = plan::plan_training_validated(
         &budget,
         &train_args.model.model,
+        &validated,
         precision,
         train_args.lora_rank,
         pinned(&train_args, user_set)?,
@@ -229,7 +234,7 @@ pub fn run(args: FinetuneArgs, user_set: UserSet) -> Result<()> {
 
     let json = train_args.json;
     let grad_accum = train_args.grad_accum;
-    let train = pollster::block_on(crate::train(train_args))?;
+    let train = pollster::block_on(crate::train_without_family_note(train_args))?;
     let measured_mib = train.measured_peak_mib;
     eprintln!(
         "memory: estimated peak {estimated_mib} MiB, measured {measured_mib} MiB ({:+.1}%); \

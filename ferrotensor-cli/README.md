@@ -117,6 +117,12 @@ On Ubuntu, get `hf` with `sudo apt-get install -y pipx`, then
 - An id that is not cached exits with 2 and names the cache directory and the
   fetch command, `hf download org/name` (`huggingface-cli download org/name`
   on older installs). Ferrotensor never runs it and never downloads.
+- A `config.json` whose `model_type` is not in the supported list (`gpt2`,
+  `lfm2`, `llama`, `mistral`, `phi3`, `qwen2`, `qwen3`, plus `qwen4_moe` on its
+  own path) or is not a string exits with 2 before weights load, naming the
+  rejected value and the supported list. A config that omits `model_type` keeps
+  loading (`lfm2` when `layer_types` is non-empty, otherwise `llama`) with one
+  stderr note (suppressed in the full-screen `chat` UI).
 - After a LoRA `train` or `finetune`, stderr ends with a `next:` block: the
   `chat` and `merge` commands for this run, with `--model` as given.
 

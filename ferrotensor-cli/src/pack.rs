@@ -47,6 +47,12 @@ pub fn run(args: PackArgs, json: bool) -> Result<()> {
     if is_qwen4_model(&model_dir) {
         return run_qwen4(&args, &model_dir, json);
     }
+    let config_path = model_dir.join("config.json");
+    let config = ferrotensor_loader::ModelLoader::load_config(&config_path)
+        .map_err(|e| unmet(format!("cannot read {}: {e}", config_path.display())))?;
+    let spec = ferrotensor_graph::family::family_spec(&config)
+        .map_err(|e| unmet(format!("{}: {e}", config_path.display())))?;
+    crate::note_assumed_model_type(&spec, false);
     if args.hot_map.is_some() {
         return Err(unmet(
             "--hot-map is for Qwen4 mixture-of-experts models; this model has no experts to order",
