@@ -4,7 +4,7 @@
 //! [`flash_attention`].
 
 use crate::family::Act;
-use ferrotensor_autograd::{adapters_enabled, Tensor};
+use ferrotensor_autograd::{adapters_enabled, AutogradNode, Tensor};
 use ferrotensor_backend::{ComputeEngine, DType, Epilogue, RopeFreqs, UnifiedTensor, WgpuContext};
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -126,8 +126,9 @@ pub struct Linear {
     /// optimizer updates. Clones of the layer share its buffer.
     pub half: Option<UnifiedTensor>,
     /// Whether `weight` is stored `[out, in]`, as the embedding table a tied
-    /// `lm_head` reads, instead of `[in, out]`. Only [`Linear::tied`] sets
-    /// it. Read the sizes through [`in_features`](Self::in_features) and
+    /// `lm_head` reads, instead of `[in, out]`. Only [`Linear::tied`] and
+    /// [`Linear::shared`] set it. Read the sizes through
+    /// [`in_features`](Self::in_features) and
     /// [`out_features`](Self::out_features), which know the layout.
     pub transposed: bool,
 }
@@ -147,8 +148,11 @@ impl Linear {
                 Tensor::lora_matmul(x, &self.weight, (&lora.a, &lora.b), scale, engine)
             }
             // The head of a tied model reads the embedding table as it is
-            // stored. `tied` makes it with no adapter or f16 copy.
-            None if self.transposed => Tensor::matmul_bt(x, &self.weight, engine),
+            // stored. Only a table that trains gets an f16 copy.
+            None if self.transposed => match &self.half {
+                Some(half) => matmul_bt_half(x, &self.weight, half, engine),
+                None => Tensor::matmul_bt(x, &self.weight, engine),
+            },
             None => match &self.half {
                 Some(half) => Tensor::matmul_half(x, &self.weight, half, engine),
                 None => Tensor::matmul(x, &self.weight, engine),
@@ -263,6 +267,30 @@ impl Linear {
         })
     }
 
+    /// A head that trains as one tensor with the embedding `table`
+    /// (`[vocab, hidden]`, f32): `weight` is a clone of it, so the lookup and
+    /// the head add into one gradient slot and one optimizer step moves both.
+    /// The layer lists no parameter of its own, because the table's owner
+    /// lists it. Whoever changes `requires_grad` of the table has to change
+    /// it on `weight` too.
+    ///
+    /// Returns `None` unless `table` is a 2-D f32 tensor.
+    pub fn shared(table: &Tensor) -> Option<Self> {
+        if table.data.dtype != DType::FP32 || table.data.shape.len() != 2 {
+            return None;
+        }
+        Some(Self {
+            transposed: true,
+            ..Self::new(table.clone())
+        })
+    }
+
+    /// Whether `weight` is another layer's trainable table, as
+    /// [`shared`](Self::shared) makes it. A frozen tied head is always f16.
+    fn borrows_table(&self) -> bool {
+        self.transposed && self.weight.data.dtype == DType::FP32
+    }
+
     /// The width of the input: `weight` rows, or its columns when
     /// [`transposed`](Self::transposed).
     pub fn in_features(&self) -> usize {
@@ -309,9 +337,13 @@ impl Linear {
         }
     }
 
-    /// Trainable tensors (weight, bias, then any LoRA adapters).
+    /// Trainable tensors (weight, bias, then any LoRA adapters), without
+    /// the weight of a [`shared`](Self::shared) head.
     pub fn params(&self) -> Vec<Tensor> {
-        let mut p = vec![self.weight.clone()];
+        let mut p = Vec::new();
+        if !self.borrows_table() {
+            p.push(self.weight.clone());
+        }
         p.extend(self.bias.clone());
         if let Some(lora) = &self.lora {
             p.extend(lora.params());
@@ -322,7 +354,9 @@ impl Linear {
     /// Parameters keyed by Hugging Face-style names under `prefix`.
     pub fn named_params(&self, prefix: &str) -> HashMap<String, Tensor> {
         let mut map = HashMap::new();
-        map.insert(format!("{}.weight", prefix), self.weight.clone());
+        if !self.borrows_table() {
+            map.insert(format!("{}.weight", prefix), self.weight.clone());
+        }
         if let Some(bias) = &self.bias {
             map.insert(format!("{prefix}.bias"), bias.clone());
         }
@@ -389,6 +423,79 @@ impl Embedding {
         let mut map = HashMap::new();
         map.insert(format!("{}.weight", prefix), self.weight.clone());
         map
+    }
+}
+
+/// `x @ half(table)^T` for a [`Linear::shared`] head under mixed precision:
+/// forward and the input gradient read the f16 copy `half`, and the gradient
+/// of the f32 `table` is the f32 product `grad^T @ x`, in the table's own
+/// `[vocab, hidden]` layout.
+#[expect(
+    clippy::arc_with_non_send_sync,
+    reason = "tensors are single-threaded handles (the autograd crate allows the same)"
+)]
+fn matmul_bt_half(
+    x: &Tensor,
+    table: &Tensor,
+    half: &UnifiedTensor,
+    engine: &ComputeEngine,
+) -> Tensor {
+    let out = UnifiedTensor::empty(&x.ctx, &[x.data.shape[0], half.shape[0]]);
+    engine.matmul_bt_f16b(&x.ctx, &x.data, half, &out);
+    let node = Arc::new(MatMulBtHalfNode {
+        x: x.clone(),
+        table: table.clone(),
+        half: half.clone(),
+    });
+    Tensor::with_creator(x.ctx.clone(), out, node)
+}
+
+/// Backward node of [`matmul_bt_half`].
+struct MatMulBtHalfNode {
+    x: Tensor,
+    table: Tensor,
+    half: UnifiedTensor,
+}
+
+impl AutogradNode for MatMulBtHalfNode {
+    fn inputs(&self) -> Vec<Tensor> {
+        vec![self.x.clone(), self.table.clone()]
+    }
+
+    fn backward(&self, grad: &UnifiedTensor, engine: &ComputeEngine) -> Vec<UnifiedTensor> {
+        // An input that needs no gradient gets a placeholder that backward
+        // never reads.
+        let ctx = &self.x.ctx;
+        let grad_x = if self.x.requires_grad {
+            let g = UnifiedTensor::empty(ctx, &self.x.data.shape);
+            engine.matmul_f16b(ctx, grad, &self.half, &g);
+            g
+        } else {
+            UnifiedTensor::empty(ctx, &[1])
+        };
+        let grad_table = if self.table.requires_grad {
+            let g = UnifiedTensor::empty(ctx, &self.table.data.shape);
+            engine.matmul_at(ctx, grad, &self.x.data, &g);
+            g
+        } else {
+            UnifiedTensor::empty(ctx, &[1])
+        };
+        vec![grad_x, grad_table]
+    }
+
+    fn backward_accumulate(&self, grad: &UnifiedTensor, engine: &ComputeEngine) -> bool {
+        let ctx = &self.x.ctx;
+        if self.x.requires_grad {
+            self.x.accumulate_grad_with(engine, |out, ep| {
+                engine.matmul_into(ctx, grad, &self.half, out, ep);
+            });
+        }
+        if self.table.requires_grad {
+            self.table.accumulate_grad_with(engine, |out, ep| {
+                engine.matmul_at_into(ctx, grad, &self.x.data, out, ep);
+            });
+        }
+        true
     }
 }
 

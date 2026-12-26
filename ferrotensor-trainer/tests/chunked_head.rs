@@ -48,6 +48,9 @@ enum Head {
     /// A trainable weight and bias, no adapter: the head whose gradients
     /// have a short closed form (see [`host_gradients`]).
     WeightAndBias,
+    /// The head of a tied model that trains: the `[CLASSES, WIDTH]` table
+    /// itself, read transposed.
+    Shared,
 }
 
 /// The head and the hidden states it projects: `[SEQUENCES, SEQ_LEN, WIDTH]`.
@@ -72,6 +75,8 @@ impl Case {
                 head.bias = Some(leaf(gpu, &pseudo_random(CLASSES, 3, 0.2), &[CLASSES], true));
                 head
             }
+            Head::Shared => Linear::shared(&leaf(gpu, &weight, &[CLASSES, WIDTH], true))
+                .expect("a 2-D f32 table"),
             Head::Everything => {
                 let mut head = Linear::new(leaf(gpu, &weight, &[WIDTH, CLASSES], true));
                 head.bias = Some(leaf(gpu, &pseudo_random(CLASSES, 3, 0.2), &[CLASSES], true));
@@ -226,7 +231,7 @@ fn assert_same(got: &Outcome, want: &Outcome, what: &str) {
 fn chunked_head_matches_the_whole_head() {
     let gpu = gpu();
     let mask = mixed_mask();
-    for kind in [Head::Everything, Head::FrozenWeight] {
+    for kind in [Head::Everything, Head::FrozenWeight, Head::Shared] {
         let whole = run(&gpu, kind, &mask, None);
         let chunked = run(&gpu, kind, &mask, Some(8));
         assert_same(&chunked, &whole, "chunks of 8");
@@ -421,7 +426,7 @@ fn chunked_gradients_match_a_host_computation() {
 #[ignore = "needs a GPU"]
 fn chunked_eval_loss_equals_the_whole_one() {
     let gpu = gpu();
-    for kind in [Head::Everything, Head::FrozenWeight] {
+    for kind in [Head::Everything, Head::FrozenWeight, Head::Shared] {
         let case = Case::new(&gpu, kind);
         let mask = mixed_mask();
         let logits = ferrotensor_autograd::no_grad(|| case.head.forward(&gpu.engine, &case.hidden));
