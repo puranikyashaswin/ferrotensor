@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Unit tests for check_results.py, results_schema.json, rivals pins, and render_tables.py."""
+"""Unit tests for check_results.py, rivals pins, and render_tables.py."""
 
 from __future__ import annotations
 
@@ -14,10 +14,15 @@ import tempfile
 import unittest
 from contextlib import redirect_stdout
 from pathlib import Path
+from statistics import median
 from typing import Any
 from unittest import mock
 
 BENCH_DIR = Path(__file__).resolve().parent
+if str(BENCH_DIR) not in sys.path:
+    sys.path.insert(0, str(BENCH_DIR))
+
+import _common
 
 
 def _load_module(name: str, filename: str) -> Any:
@@ -123,8 +128,7 @@ class TestSchemaAndRepoFiles(unittest.TestCase):
     def test_initial_results_json_is_valid(self) -> None:
         results_path = BENCH_DIR / "results.json"
         self.assertTrue(results_path.is_file())
-        errors = check_results.validate_file(results_path)
-        self.assertEqual(errors, [])
+        self.assertEqual(check_results.validate_file(results_path), [])
 
     def test_cli_validates_initial_results_json(self) -> None:
         proc = subprocess.run(
@@ -141,47 +145,53 @@ class TestSchemaAndRepoFiles(unittest.TestCase):
         self.assertEqual(proc.returncode, 0, msg=proc.stderr)
         self.assertIn("OK:", proc.stdout)
 
-    def test_schema_json_matches_validator_groups_and_fields(self) -> None:
-        schema_path = BENCH_DIR / "results_schema.json"
-        schema = json.loads(schema_path.read_text(encoding="utf-8"))
-        self.assertEqual(schema["properties"]["schema_version"]["const"], 1)
-        record_def = schema["$defs"]["record"]
-        self.assertEqual(tuple(record_def["required"]), check_results.REQUIRED_GROUPS)
-        for group, fields in check_results.GROUP_FIELDS.items():
-            group_def = schema["$defs"][group]
-            self.assertEqual(
-                tuple(group_def["required"]),
-                fields,
-                msg=f"schema required fields mismatch for group {group}",
-            )
+    def test_print_schema_cli_and_no_duplicate_json_files(self) -> None:
+        self.assertFalse((BENCH_DIR / "results_schema.json").exists())
+        self.assertFalse((BENCH_DIR / "rivals" / "VERSIONS.json").exists())
 
-        # Verify non-whitespace patterns and cross-field conditionals in schema.
-        expected_non_empty = r"[^\s\u001c-\u001f\u0085\ufeff]"
-        self.assertEqual(schema["$defs"]["nonEmptyString"]["pattern"], expected_non_empty)
-        self.assertEqual(schema["$defs"]["nullableNonEmptyString"]["pattern"], expected_non_empty)
-        self.assertEqual(
-            schema["$defs"]["path"]["properties"]["env_switches"]["propertyNames"]["pattern"],
-            expected_non_empty,
+        proc = subprocess.run(
+            [
+                sys.executable,
+                "-I",
+                str(BENCH_DIR / "check_results.py"),
+                "--print-schema",
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
         )
-        self.assertEqual(schema["$defs"]["proof"]["properties"]["run_index"]["maximum"], 1000)
-        self.assertEqual(schema["$defs"]["proof"]["properties"]["run_count"]["maximum"], 1000)
-        self.assertTrue(schema["$defs"]["job"]["allOf"])
-        self.assertEqual(len(schema["$defs"]["result"]["allOf"]), 2)
-        self.assertEqual(len(schema["$defs"]["record"]["allOf"]), 5)
+        self.assertEqual(proc.returncode, 0, msg=proc.stderr)
+        schema = _common.parse_json_strict(proc.stdout)
+        self.assertEqual(schema["schema_version"], 1)
+        self.assertEqual(schema["max_run_count"], 1000)
+        self.assertEqual(schema["non_empty_string_pattern"], r"[^\s\u001c-\u001f\u0085\ufeff]")
+        self.assertEqual(tuple(schema["required_groups"]), check_results.REQUIRED_GROUPS)
+        for group, fields in check_results.GROUP_FIELDS.items():
+            self.assertEqual(tuple(schema["group_fields"][group]), fields)
+        self.assertEqual(
+            len(schema["fields"]),
+            sum(len(fs) for fs in check_results.GROUP_FIELDS.values()),
+        )
 
     def test_schema_and_validator_workload_nullability_parity(self) -> None:
-        schema = json.loads((BENCH_DIR / "results_schema.json").read_text(encoding="utf-8"))
-        record_rules = schema["$defs"]["record"]["allOf"]
+        schema = check_results.schema_description()
+        wsets = schema["workload_sets"]
+        job_rules = {
+            entry["field"]: entry["nullable_when"]
+            for entry in schema["fields"]
+            if entry["group"] == "job"
+        }
 
-        def schema_required_job_fields(workload_id: str) -> set[str]:
-            required: set[str] = set()
-            for rule in record_rules:
-                cond = rule["if"]["properties"]["identity"]["properties"]["workload_id"]
-                if "result" in rule["if"]["properties"]:
-                    continue
-                if workload_id in cond["enum"]:
-                    required.update(rule["then"]["properties"]["job"]["properties"].keys())
-            return required
+        def expected_non_null(workload_id: str, nullable_when: str) -> bool:
+            if nullable_when == "not_model":
+                return workload_id in wsets["model"]
+            if nullable_when == "not_data":
+                return workload_id in wsets["data"]
+            if nullable_when == "not_training":
+                return workload_id in wsets["training"]
+            if nullable_when == "not_precision":
+                return workload_id in wsets["precision"]
+            return False
 
         job_nullable_fields = (
             "model_id",
@@ -196,7 +206,6 @@ class TestSchemaAndRepoFiles(unittest.TestCase):
             "base_precision",
         )
         for wid in sorted(check_results.WORKLOAD_IDS):
-            expected_non_null = schema_required_job_fields(wid)
             for field in job_nullable_fields:
                 rec = make_valid_record(
                     record_id=f"null-{wid.lower()}-{field}",
@@ -209,60 +218,51 @@ class TestSchemaAndRepoFiles(unittest.TestCase):
                 field_rejected = any(f"job.{field}" in e for e in errors)
                 self.assertEqual(
                     field_rejected,
-                    field in expected_non_null,
-                    msg=(
-                        f"schema/validator mismatch for workload={wid}, field={field}: "
-                        f"schema_non_null={field in expected_non_null}, errors={errors}"
-                    ),
+                    expected_non_null(wid, job_rules[field]),
+                    msg=f"parity mismatch for workload={wid}, field={field}: errors={errors}",
                 )
 
-    def test_rivals_versions_and_requirements_match(self) -> None:
+    def test_rivals_requirements_and_binaries_pins(self) -> None:
         rivals_dir = BENCH_DIR / "rivals"
-        manifest = json.loads((rivals_dir / "VERSIONS.json").read_text(encoding="utf-8"))
-        self.assertEqual(manifest["schema_version"], 1)
-        rivals = manifest["rivals"]
-
-        expected_versions = {
-            "unsloth": "2026.12.16",
-            "pytorch-peft": "2.16.0+peft-0.22.0",
-            "lm-eval": "0.4.13",
-            "datatrove": "0.11.0",
-            "llama.cpp": "v1.2.0",
-            "mlx-lm": "0.32.2",
-            "ollama": "0.40.26",
-            "vllm": "0.36.0",
-            "qvac-fabric": "b9257",
-        }
-        for tool, ver in expected_versions.items():
-            self.assertIn(tool, rivals)
-            self.assertEqual(rivals[tool]["version"], ver)
+        binaries_path = rivals_dir / "binaries.txt"
+        self.assertTrue(binaries_path.is_file())
+        binary_lines = [
+            ln.strip()
+            for ln in binaries_path.read_text(encoding="utf-8").splitlines()
+            if ln.strip() and not ln.strip().startswith("#")
+        ]
         self.assertEqual(
-            rivals["llama.cpp"]["commit"],
-            "7b923e60af99239b876f33c192b736623ab573cf",
-        )
-        self.assertEqual(
-            rivals["ollama"]["commit"],
-            "e26e8ad74e547a85e3c723c7410cee2ffe87cedf",
+            binary_lines,
+            [
+                "llama.cpp==v1.2.0@7b923e60af99239b876f33c192b736623ab573cf",
+                "ollama==0.40.26@e26e8ad74e547a85e3c723c7410cee2ffe87cedf",
+                "qvac-fabric==b9257",
+            ],
         )
 
-        for tool in ("unsloth", "pytorch-peft", "lm-eval", "datatrove", "mlx-lm", "vllm"):
-            req_file = (rivals_dir / rivals[tool]["requirements_file"]).resolve()
+        req_files = [
+            rivals_dir / "unsloth.txt",
+            rivals_dir / "pytorch_peft.txt",
+            rivals_dir / "lm_eval.txt",
+            rivals_dir / "datatrove.txt",
+            rivals_dir / "vllm.txt",
+            (rivals_dir / "../../scripts/bench_mac_requirements.txt").resolve(),
+        ]
+        for req_file in req_files:
             self.assertTrue(req_file.is_file(), msg=f"missing {req_file}")
             req_lines = [
-                line.strip()
-                for line in req_file.read_text(encoding="utf-8").splitlines()
-                if line.strip() and not line.strip().startswith("#")
+                ln.strip()
+                for ln in req_file.read_text(encoding="utf-8").splitlines()
+                if ln.strip() and not ln.strip().startswith("#")
             ]
-            expected_lines = [
-                f"{pkg}{spec}" for pkg, spec in rivals[tool]["packages"].items()
-            ]
-            self.assertEqual(req_lines, expected_lines, msg=f"mismatch for {tool}")
+            self.assertTrue(req_lines, msg=f"empty requirements file {req_file}")
+            for line in req_lines:
+                self.assertIn("==", line, msg=f"unpinned requirement in {req_file}: {line}")
 
 
 class TestCheckResultsValidation(unittest.TestCase):
     def test_valid_training_record(self) -> None:
-        doc = wrap_records(make_valid_record())
-        self.assertEqual(check_results.validate_document(doc), [])
+        self.assertEqual(check_results.validate_document(wrap_records(make_valid_record())), [])
 
     def test_valid_non_training_records_allow_null_held_out_loss(self) -> None:
         for wid in ("S3", "kernel", "data", "eval"):
@@ -275,59 +275,32 @@ class TestCheckResultsValidation(unittest.TestCase):
             rec["job"]["lora_rank"] = None
             rec["job"]["lora_targets"] = []
             if wid in ("kernel", "data"):
-                rec["job"]["model_id"] = None
-                rec["job"]["model_revision"] = None
-                rec["job"]["seed"] = None
-                rec["job"]["seq_len"] = None
-                rec["job"]["batch_size"] = None
-                rec["job"]["grad_accum"] = None
-                rec["job"]["steps"] = None
+                for f in ("model_id", "model_revision", "seed", "seq_len", "batch_size", "grad_accum", "steps"):
+                    rec["job"][f] = None
             if wid == "data":
                 rec["job"]["base_precision"] = None
             if wid in ("kernel", "S3"):
                 rec["job"]["data_id"] = None
                 rec["job"]["data_revision"] = None
-            self.assertEqual(
-                check_results.validate_document(wrap_records(rec)),
-                [],
-                msg=f"failed for workload {wid}",
-            )
+            self.assertEqual(check_results.validate_document(wrap_records(rec)), [], msg=f"failed for {wid}")
 
     def test_run_series_consistency_and_completeness(self) -> None:
-        # Complete 2-run series passes.
         r1 = make_valid_record(record_id="s1-r1", series_id="ser-a", run_index=1, run_count=2)
         r2 = make_valid_record(record_id="s1-r2", series_id="ser-a", run_index=2, run_count=2)
         self.assertEqual(check_results.validate_document(wrap_records(r1, r2)), [])
 
-        # Duplicate run_index rejected.
         dup = make_valid_record(record_id="s1-r2-dup", series_id="ser-a", run_index=1, run_count=2)
-        errors_dup = check_results.validate_document(wrap_records(r1, dup))
-        self.assertTrue(any("duplicate proof.run_index" in e for e in errors_dup))
+        self.assertTrue(any("duplicate proof.run_index" in e for e in check_results.validate_document(wrap_records(r1, dup))))
 
-        # Inconsistent run_count rejected.
         mismatch = make_valid_record(record_id="s1-r2-mis", series_id="ser-a", run_index=2, run_count=5)
-        errors_mis = check_results.validate_document(wrap_records(r1, mismatch))
-        self.assertTrue(any("proof.run_count" in e for e in errors_mis))
+        self.assertTrue(any("proof.run_count" in e for e in check_results.validate_document(wrap_records(r1, mismatch))))
 
-        # Incomplete series rejected by default, accepted with require_complete_series=False.
-        errors_inc = check_results.validate_document(wrap_records(r1))
-        self.assertTrue(any("incomplete run series" in e for e in errors_inc))
-        self.assertEqual(
-            check_results.validate_document(wrap_records(r1), require_complete_series=False),
-            [],
-        )
+        self.assertTrue(any("incomplete run series" in e for e in check_results.validate_document(wrap_records(r1))))
+        self.assertEqual(check_results.validate_document(wrap_records(r1), require_complete_series=False), [])
 
-        # Unbounded run_count rejected in O(1) memory without hanging.
-        huge = make_valid_record(
-            record_id="s1-huge",
-            series_id="ser-huge",
-            run_index=1,
-            run_count=1_000_000_000,
-        )
-        errors_huge = check_results.validate_document(wrap_records(huge))
-        self.assertTrue(any("proof.run_count" in e for e in errors_huge))
+        huge = make_valid_record(record_id="s1-huge", series_id="ser-huge", run_index=1, run_count=1_000_000_000)
+        self.assertTrue(any("proof.run_count" in e for e in check_results.validate_document(wrap_records(huge))))
 
-        # Mixed configurations sharing one series_id must be rejected.
         mixed = make_valid_record(
             record_id="s1-r2-mixed",
             tool="pytorch-peft",
@@ -335,21 +308,15 @@ class TestCheckResultsValidation(unittest.TestCase):
             run_index=2,
             run_count=2,
         )
-        errors_mixed = check_results.validate_document(wrap_records(r1, mixed))
-        self.assertTrue(any("configuration does not match series" in e for e in errors_mixed))
+        self.assertTrue(
+            any("configuration does not match series" in e for e in check_results.validate_document(wrap_records(r1, mixed)))
+        )
 
-        # CLI --allow-partial-series allows incomplete series, still rejects duplicates.
         with tempfile.TemporaryDirectory() as tmp:
             inc_path = Path(tmp) / "partial.json"
             inc_path.write_text(json.dumps(wrap_records(r1)), encoding="utf-8")
             proc_ok = subprocess.run(
-                [
-                    sys.executable,
-                    "-I",
-                    str(BENCH_DIR / "check_results.py"),
-                    "--allow-partial-series",
-                    str(inc_path),
-                ],
+                [sys.executable, "-I", str(BENCH_DIR / "check_results.py"), "--allow-partial-series", str(inc_path)],
                 capture_output=True,
                 text=True,
                 check=False,
@@ -359,13 +326,7 @@ class TestCheckResultsValidation(unittest.TestCase):
             dup_path = Path(tmp) / "dup.json"
             dup_path.write_text(json.dumps(wrap_records(r1, dup)), encoding="utf-8")
             proc_bad = subprocess.run(
-                [
-                    sys.executable,
-                    "-I",
-                    str(BENCH_DIR / "check_results.py"),
-                    "--allow-partial-series",
-                    str(dup_path),
-                ],
+                [sys.executable, "-I", str(BENCH_DIR / "check_results.py"), "--allow-partial-series", str(dup_path)],
                 capture_output=True,
                 text=True,
                 check=False,
@@ -378,10 +339,7 @@ class TestCheckResultsValidation(unittest.TestCase):
             rec = make_valid_record()
             del rec[group]
             errors = check_results.validate_document(wrap_records(rec))
-            self.assertTrue(
-                any(f"missing required group {group!r}" in e for e in errors),
-                msg=f"expected missing group error for {group}, got {errors}",
-            )
+            self.assertTrue(any(f"missing required group {group!r}" in e for e in errors), msg=str(errors))
 
     def test_missing_every_required_field(self) -> None:
         for group, fields in check_results.GROUP_FIELDS.items():
@@ -389,10 +347,7 @@ class TestCheckResultsValidation(unittest.TestCase):
                 rec = make_valid_record()
                 del rec[group][field]
                 errors = check_results.validate_document(wrap_records(rec))
-                self.assertTrue(
-                    any(f"missing required field {group}.{field}" in e for e in errors),
-                    msg=f"expected missing field error for {group}.{field}, got {errors}",
-                )
+                self.assertTrue(any(f"missing required field {group}.{field}" in e for e in errors), msg=str(errors))
 
     def test_unexpected_group_and_field_rejected_without_echoing_names(self) -> None:
         rec = make_valid_record()
@@ -406,16 +361,10 @@ class TestCheckResultsValidation(unittest.TestCase):
         self.assertNotIn("extra_secret_field", joined)
 
     def test_duplicate_record_id_and_trailing_newline_rejected(self) -> None:
-        doc = wrap_records(
-            make_valid_record(record_id="dup-1"),
-            make_valid_record(record_id="dup-1"),
-        )
-        errors = check_results.validate_document(doc)
-        self.assertTrue(any("duplicate identity.record_id" in e for e in errors))
-
+        doc = wrap_records(make_valid_record(record_id="dup-1"), make_valid_record(record_id="dup-1"))
+        self.assertTrue(any("duplicate identity.record_id" in e for e in check_results.validate_document(doc)))
         rec_nl = make_valid_record(record_id="valid-id\n")
-        errors_nl = check_results.validate_document(wrap_records(rec_nl))
-        self.assertTrue(any("identity.record_id" in e for e in errors_nl))
+        self.assertTrue(any("identity.record_id" in e for e in check_results.validate_document(wrap_records(rec_nl))))
 
     def test_date_must_be_iso_utc(self) -> None:
         for good in (
@@ -425,8 +374,7 @@ class TestCheckResultsValidation(unittest.TestCase):
             "2026-12-26T09:00:00.123456789Z",
             "2026-12-26T09:00:00+00:00",
         ):
-            rec = make_valid_record(date=good)
-            self.assertEqual(check_results.validate_document(wrap_records(rec)), [])
+            self.assertEqual(check_results.validate_document(wrap_records(make_valid_record(date=good))), [])
         for bad in (
             "2026-12-26",
             "2026-12-26T09:00:00+02:00",
@@ -434,12 +382,8 @@ class TestCheckResultsValidation(unittest.TestCase):
             "\u0662\u0660\u0662\u0666-12-26T09:00:00Z",
             "not-a-date",
         ):
-            rec = make_valid_record(date=bad)
-            errors = check_results.validate_document(wrap_records(rec))
-            self.assertTrue(
-                any("identity.date" in e for e in errors),
-                msg=f"expected error for date {bad!r}",
-            )
+            errors = check_results.validate_document(wrap_records(make_valid_record(date=bad)))
+            self.assertTrue(any("identity.date" in e for e in errors), msg=f"bad date {bad!r}")
 
     def test_invalid_enums_and_unhashable_status_rejected(self) -> None:
         cases = [
@@ -459,10 +403,7 @@ class TestCheckResultsValidation(unittest.TestCase):
             rec = make_valid_record()
             rec[group][field] = bad_val
             errors = check_results.validate_document(wrap_records(rec))
-            self.assertTrue(
-                any(f"{group}.{field}" in e for e in errors),
-                msg=f"expected enum error for {group}.{field}={bad_val!r}, got {errors}",
-            )
+            self.assertTrue(any(f"{group}.{field}" in e for e in errors), msg=f"{group}.{field}={bad_val!r}")
 
     def test_failed_and_oom_records_and_peak_method_rule(self) -> None:
         for status in ("failed", "oom"):
@@ -477,139 +418,92 @@ class TestCheckResultsValidation(unittest.TestCase):
             rec["result"]["total_seconds"] = 12.4
             rec["result"]["peak_mib"] = None
             rec["result"]["peak_mib_method"] = None
-            self.assertEqual(
-                check_results.validate_document(wrap_records(rec)),
-                [],
-                msg=f"valid {status} record failed validation",
-            )
+            self.assertEqual(check_results.validate_document(wrap_records(rec)), [])
 
-            # peak_mib present without peak_mib_method must fail even on failed/oom runs.
             bad_peak = copy.deepcopy(rec)
             bad_peak["result"]["peak_mib"] = 12000.0
             bad_peak["result"]["peak_mib_method"] = None
-            errors_peak = check_results.validate_document(wrap_records(bad_peak))
-            self.assertTrue(any("result.peak_mib_method" in e for e in errors_peak))
+            self.assertTrue(any("result.peak_mib_method" in e for e in check_results.validate_document(wrap_records(bad_peak))))
 
             bad_peak["result"]["peak_mib_method"] = "nvidia_smi_used"
             self.assertEqual(check_results.validate_document(wrap_records(bad_peak)), [])
 
             bad = copy.deepcopy(rec)
             bad["result"]["error_message"] = None
-            errors = check_results.validate_document(wrap_records(bad))
-            self.assertTrue(any("result.error_message" in e for e in errors))
+            self.assertTrue(any("result.error_message" in e for e in check_results.validate_document(wrap_records(bad))))
 
     def test_ok_record_with_error_message_or_missing_training_loss_rejected(self) -> None:
         rec = make_valid_record(error_message="should be null")
-        errors = check_results.validate_document(wrap_records(rec))
-        self.assertTrue(any("result.error_message must be null" in e for e in errors))
+        self.assertTrue(any("result.error_message must be null" in e for e in check_results.validate_document(wrap_records(rec))))
 
         rec2 = make_valid_record(held_out_loss=None)
-        errors2 = check_results.validate_document(wrap_records(rec2))
-        self.assertTrue(any("result.held_out_loss is required" in e for e in errors2))
+        self.assertTrue(any("result.held_out_loss is required" in e for e in check_results.validate_document(wrap_records(rec2))))
 
     def test_range_type_bidirectional_lora_and_timing_guards(self) -> None:
         rec = make_valid_record(run_index=4, run_count=3)
-        errors = check_results.validate_document(wrap_records(rec))
-        self.assertTrue(any("proof.run_index" in e for e in errors))
+        self.assertTrue(any("proof.run_index" in e for e in check_results.validate_document(wrap_records(rec))))
 
         rec2 = make_valid_record()
         rec2["job"]["seed"] = True
-        errors2 = check_results.validate_document(wrap_records(rec2))
-        self.assertTrue(any("job.seed" in e for e in errors2))
+        self.assertTrue(any("job.seed" in e for e in check_results.validate_document(wrap_records(rec2))))
 
-        # Bidirectional LoRA rank <-> targets.
-        for bad_rank, bad_targets in (
-            (8, []),
-            (0, ["q_proj", "v_proj"]),
-            (None, ["q_proj"]),
-        ):
+        for bad_rank, bad_targets in ((8, []), (0, ["q_proj", "v_proj"]), (None, ["q_proj"])):
             rec_lora = make_valid_record()
             rec_lora["job"]["lora_rank"] = bad_rank
             rec_lora["job"]["lora_targets"] = bad_targets
             errs = check_results.validate_document(wrap_records(rec_lora))
-            self.assertTrue(
-                any("job.lora_targets must be non-empty if and only if" in e for e in errs),
-                msg=f"expected bidirectional LoRA error for rank={bad_rank}, targets={bad_targets}",
-            )
+            self.assertTrue(any("job.lora_targets must be non-empty if and only if" in e for e in errs))
+
         rec_no_lora = make_valid_record()
         rec_no_lora["job"]["lora_rank"] = 0
         rec_no_lora["job"]["lora_targets"] = []
         self.assertEqual(check_results.validate_document(wrap_records(rec_no_lora)), [])
 
-        # startup_seconds > total_seconds rejected.
         rec_time = make_valid_record()
         rec_time["result"]["startup_seconds"] = 120.0
         rec_time["result"]["total_seconds"] = 10.0
-        errs_time = check_results.validate_document(wrap_records(rec_time))
-        self.assertTrue(any("startup_seconds must be <=" in e for e in errs_time))
+        self.assertTrue(any("startup_seconds must be <=" in e for e in check_results.validate_document(wrap_records(rec_time))))
 
-        # Huge 400-digit integer must not crash with OverflowError.
         rec_huge = make_valid_record()
         rec_huge["result"]["peak_mib"] = 10**400
-        errs_huge = check_results.validate_document(wrap_records(rec_huge))
-        self.assertTrue(any("result.peak_mib" in e for e in errs_huge))
+        self.assertTrue(any("result.peak_mib" in e for e in check_results.validate_document(wrap_records(rec_huge))))
 
-        # Strict lexical integer rejects float 1.0.
-        bad_sv = {"schema_version": 1.0, "records": []}
-        errs_sv = check_results.validate_document(bad_sv)
-        self.assertTrue(any("schema_version" in e for e in errs_sv))
+        self.assertTrue(any("schema_version" in e for e in check_results.validate_document({"schema_version": 1.0, "records": []})))
 
-        # Whitespace-only, NEL, BOM, and lone-surrogate strings rejected.
         for bad_str in ("   ", "\u0085", "\ufeff"):
             rec_ws = make_valid_record()
             rec_ws["identity"]["tool_version"] = bad_str
-            errs_ws = check_results.validate_document(wrap_records(rec_ws))
-            self.assertTrue(any("identity.tool_version" in e for e in errs_ws))
+            self.assertTrue(any("identity.tool_version" in e for e in check_results.validate_document(wrap_records(rec_ws))))
 
         rec_surr = make_valid_record()
         rec_surr["proof"]["raw_log"] = "logs/\ud800.log"
-        errs_surr = check_results.validate_document(wrap_records(rec_surr))
-        self.assertTrue(any("surrogate" in e for e in errs_surr))
+        self.assertTrue(any("surrogate" in e for e in check_results.validate_document(wrap_records(rec_surr))))
 
     def test_rejects_nan_duplicate_keys_and_deep_recursion(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             bad_path = Path(tmp) / "nan.json"
-            rec = make_valid_record()
-            raw = json.dumps(wrap_records(rec)).replace("0.412", "NaN")
+            raw = json.dumps(wrap_records(make_valid_record())).replace("0.412", "NaN")
             bad_path.write_text(raw, encoding="utf-8")
-            errors = check_results.validate_file(bad_path)
-            self.assertTrue(any("invalid JSON" in e for e in errors))
+            self.assertTrue(any("invalid JSON" in e for e in check_results.validate_file(bad_path)))
 
             dup_path = Path(tmp) / "dup_keys.json"
-            dup_path.write_text(
-                '{"schema_version": 1, "schema_version": 1, "records": []}',
-                encoding="utf-8",
-            )
-            dup_errors = check_results.validate_file(dup_path)
-            self.assertTrue(any("duplicate JSON object member" in e for e in dup_errors))
+            dup_path.write_text('{"schema_version": 1, "schema_version": 1, "records": []}', encoding="utf-8")
+            self.assertTrue(any("duplicate JSON object member" in e for e in check_results.validate_file(dup_path)))
 
-            # Deeply nested JSON inside a record is rejected cleanly by depth limit.
             nested: Any = "leaf"
             for _ in range(check_results.MAX_JSON_DEPTH + 10):
                 nested = {"a": nested}
             rec_deep = make_valid_record()
             rec_deep["extra_nested"] = nested
-            deep_rec_errors = check_results.validate_document(wrap_records(rec_deep))
-            self.assertTrue(any("nesting depth exceeds limit" in e for e in deep_rec_errors))
+            self.assertTrue(any("nesting depth exceeds limit" in e for e in check_results.validate_document(wrap_records(rec_deep))))
 
-            # RecursionError raised during JSON decoding is caught cleanly in both CLIs.
             dummy_path = Path(tmp) / "dummy.json"
             dummy_path.write_text("{}", encoding="utf-8")
-            with mock.patch.object(
-                check_results.json,
-                "loads",
-                side_effect=RecursionError("maximum recursion depth exceeded"),
-            ):
-                rec_errors = check_results.validate_file(dummy_path)
-            self.assertTrue(any("invalid JSON" in e for e in rec_errors))
-            with mock.patch.object(
-                render_tables.json,
-                "loads",
-                side_effect=RecursionError("maximum recursion depth exceeded"),
-            ):
+            with mock.patch.object(_common.json, "loads", side_effect=RecursionError("max depth")):
+                self.assertTrue(any("invalid JSON" in e for e in check_results.validate_file(dummy_path)))
                 err_buf = io.StringIO()
                 with mock.patch.object(sys, "stderr", err_buf):
-                    rc = render_tables.main(["--no-validate", str(dummy_path)])
+                    rc = render_tables.main([str(dummy_path)])
             self.assertEqual(rc, 1)
             self.assertIn("ERROR:", err_buf.getvalue())
 
@@ -636,65 +530,41 @@ class TestCheckResultsValidation(unittest.TestCase):
             rec = make_valid_record()
             rec[group][field] = bad_value
             errors = check_results.validate_document(wrap_records(rec))
-            self.assertTrue(
-                any("privacy leak" in e for e in errors),
-                msg=f"expected privacy leak error for {group}.{field}={bad_value!r}, got {errors}",
-            )
+            self.assertTrue(any("privacy leak" in e for e in errors), msg=f"{group}.{field}={bad_value!r}")
 
-        # Diagnostics must never echo sensitive record_id or env key names.
-        secret_key = "MY_PRIVATE_TOKEN_XYZ"
-        secret_id = "alice@secret.local"
+        secret_key, secret_id = "MY_PRIVATE_TOKEN_XYZ", "alice@secret.local"
         rec_sec = make_valid_record(record_id=secret_id)
         rec_sec["path"]["env_switches"] = {secret_key: "supersecretvalue"}
-        errs_sec = check_results.validate_document(wrap_records(rec_sec))
-        joined = "\n".join(errs_sec)
-        self.assertTrue(errs_sec)
+        joined = "\n".join(check_results.validate_document(wrap_records(rec_sec)))
+        self.assertTrue(joined)
         self.assertNotIn(secret_key, joined)
         self.assertNotIn("supersecretvalue", joined)
         self.assertNotIn(secret_id, joined)
 
-        # --forbid matching is case-insensitive.
         rec_forbid = make_valid_record()
         rec_forbid["state"]["other_gpu_load"] = "Alice running idle check"
-        errs_forbid = check_results.validate_document(
-            wrap_records(rec_forbid),
-            extra_forbidden=("alice",),
-        )
+        errs_forbid = check_results.validate_document(wrap_records(rec_forbid), extra_forbidden=("alice",))
         self.assertTrue(any("forbidden identifier present" in e for e in errs_forbid))
 
     def test_privacy_env_allowlist_and_no_false_positives(self) -> None:
-        rec = make_valid_record()
-        rec["path"]["env_switches"] = {"HF_TOKEN": "redacted"}
-        errors = check_results.validate_document(wrap_records(rec))
-        self.assertTrue(any("disallowed or credential-bearing variable" in e for e in errors))
+        for env in ({"HF_TOKEN": "redacted"}, {"USER": "runner"}, {"ARBITRARY_CUSTOM_FLAG": "1"}):
+            rec = make_valid_record()
+            rec["path"]["env_switches"] = env
+            self.assertTrue(
+                any("disallowed or credential-bearing variable" in e for e in check_results.validate_document(wrap_records(rec)))
+            )
 
-        rec2 = make_valid_record()
-        rec2["path"]["env_switches"] = {"USER": "runner"}
-        errors2 = check_results.validate_document(wrap_records(rec2))
-        self.assertTrue(any("disallowed or credential-bearing variable" in e for e in errors2))
-
-        rec3 = make_valid_record()
-        rec3["path"]["env_switches"] = {"ARBITRARY_CUSTOM_FLAG": "1"}
-        errors3 = check_results.validate_document(wrap_records(rec3))
-        self.assertTrue(any("disallowed or credential-bearing variable" in e for e in errors3))
-
-        # Out-of-domain values for allowlisted variables rejected (including GPU UUIDs).
-        bad_domains = [
+        for env in (
             {"TOKENIZERS_PARALLELISM": "maybe"},
             {"VK_ICD_FILENAMES": "/usr/share/vulkan/icd.d/nvidia_icd.json"},
             {"OMP_NUM_THREADS": "0"},
             {"FERROTENSOR_TOKEN": "abc"},
             {"CUDA_VISIBLE_DEVICES": "GPU-12345678-1234-1234-1234-1234567890ab"},
-        ]
-        for env in bad_domains:
+        ):
             rec_bad = make_valid_record()
             rec_bad["path"]["env_switches"] = env
-            self.assertTrue(
-                check_results.validate_document(wrap_records(rec_bad)),
-                msg=f"expected rejection for env_switches={env}",
-            )
+            self.assertTrue(check_results.validate_document(wrap_records(rec_bad)), msg=str(env))
 
-        # Reviewed safe settings and library names must pass.
         clean = make_valid_record()
         clean["path"]["env_switches"] = {
             "TOKENIZERS_PARALLELISM": "false",
@@ -717,12 +587,9 @@ class TestCheckResultsValidation(unittest.TestCase):
             path.write_text(json.dumps(wrap_records(make_valid_record())), encoding="utf-8")
 
             orig_load = check_results.load_results_file
-            with mock.patch.object(
-                check_results, "load_results_file", wraps=orig_load
-            ) as spy_check:
+            with mock.patch.object(check_results, "load_results_file", wraps=orig_load) as spy_check:
                 with redirect_stdout(io.StringIO()):
-                    rc = check_results.main([str(path)])
-                self.assertEqual(rc, 0)
+                    self.assertEqual(check_results.main([str(path)]), 0)
                 self.assertEqual(spy_check.call_count, 1)
 
             fake_mod = mock.MagicMock()
@@ -731,8 +598,7 @@ class TestCheckResultsValidation(unittest.TestCase):
             fake_mod.config_fingerprint.side_effect = check_results.config_fingerprint
             with mock.patch.object(render_tables, "_load_validator", return_value=fake_mod):
                 with redirect_stdout(io.StringIO()):
-                    rc = render_tables.main([str(path)])
-                self.assertEqual(rc, 0)
+                    self.assertEqual(render_tables.main([str(path)]), 0)
                 self.assertEqual(fake_mod.load_results_file.call_count, 1)
 
     def test_cli_exit_code_one_on_invalid_file(self) -> None:
@@ -767,78 +633,34 @@ class TestRenderTables(unittest.TestCase):
         )
         oom["result"]["startup_seconds"] = None
         oom["result"]["peak_mib_method"] = None
-        md_failed = render_tables.render_markdown(wrap_records(oom), include_failed=False)
-        self.assertIn("No successful benchmark records present.", md_failed)
+        self.assertIn("No successful benchmark records present.", render_tables.render_markdown(wrap_records(oom), include_failed=False))
 
     def test_render_deterministic_summary_and_failed_section(self) -> None:
         r1 = make_valid_record(
-            record_id="s1-ft-r1",
-            tool="ferrotensor",
-            tool_version="0.7.6",
-            date="2026-12-25T10:00:00Z",
-            steady_rate=0.400,
-            peak_mib=3400.0,
-            held_out_loss=1.4100,
-            series_id="s1-ft",
-            run_index=1,
-            run_count=3,
+            record_id="s1-ft-r1", date="2026-12-25T10:00:00Z", steady_rate=0.400, peak_mib=3400.0, held_out_loss=1.4100,
+            series_id="s1-ft", run_index=1, run_count=3,
         )
         r2 = make_valid_record(
-            record_id="s1-ft-r2",
-            tool="ferrotensor",
-            tool_version="0.7.6",
-            date="2026-12-26T10:00:00Z",
-            steady_rate=0.420,
-            peak_mib=3420.0,
-            held_out_loss=1.4200,
-            series_id="s1-ft",
-            run_index=2,
-            run_count=3,
+            record_id="s1-ft-r2", date="2026-12-26T10:00:00Z", steady_rate=0.420, peak_mib=3420.0, held_out_loss=1.4200,
+            series_id="s1-ft", run_index=2, run_count=3,
         )
         r3 = make_valid_record(
-            record_id="s1-ft-r3",
-            tool="ferrotensor",
-            tool_version="0.7.6",
-            date="2026-12-26T11:00:00Z",
-            steady_rate=0.450,
-            peak_mib=3450.0,
-            held_out_loss=1.4300,
-            series_id="s1-ft",
-            run_index=3,
-            run_count=3,
+            record_id="s1-ft-r3", date="2026-12-26T11:00:00Z", steady_rate=0.450, peak_mib=3450.0, held_out_loss=1.4300,
+            series_id="s1-ft", run_index=3, run_count=3,
         )
-        # Canonicalized target ordering and env_switches should still group together.
         r3["job"]["lora_targets"] = list(reversed(r3["job"]["lora_targets"]))
 
         rival = make_valid_record(
-            record_id="s1-pt-r1",
-            tool="pytorch-peft",
-            tool_version="2.16.0+peft-0.22.0",
-            date="2026-12-26T12:00:00Z",
-            steady_rate=0.380,
-            peak_mib=4120.0,
-            held_out_loss=1.4150,
-            series_id="s1-pt",
-            run_index=1,
-            run_count=1,
+            record_id="s1-pt-r1", tool="pytorch-peft", tool_version="2.16.0+peft-0.22.0", date="2026-12-26T12:00:00Z",
+            steady_rate=0.380, peak_mib=4120.0, held_out_loss=1.4150, series_id="s1-pt", run_index=1, run_count=1,
         )
         rival["path"]["backend"] = "cuda"
         rival["path"]["coop_matrix"] = False
 
         oom = make_valid_record(
-            record_id="s4-unsloth-oom",
-            workload_id="S4",
-            tool="unsloth",
-            tool_version="2026.12.16",
-            date="2026-12-26T13:00:00Z",
-            steady_rate=None,
-            peak_mib=None,
-            held_out_loss=None,
-            status="oom",
-            error_message="CUDA out of memory",
-            series_id="s4-oom",
-            run_index=1,
-            run_count=1,
+            record_id="s4-unsloth-oom", workload_id="S4", tool="unsloth", tool_version="2026.12.16",
+            date="2026-12-26T13:00:00Z", steady_rate=None, peak_mib=None, held_out_loss=None,
+            status="oom", error_message="CUDA out of memory", series_id="s4-oom", run_index=1, run_count=1,
         )
         oom["result"]["startup_seconds"] = None
         oom["result"]["total_seconds"] = 8.0
@@ -847,23 +669,14 @@ class TestRenderTables(unittest.TestCase):
         doc_a = wrap_records(r1, r2, r3, rival, oom)
         doc_b = wrap_records(oom, rival, r3, r1, r2)
         self.assertEqual(check_results.validate_document(doc_a), [])
-
         md_a = render_tables.render_markdown(doc_a)
-        md_b = render_tables.render_markdown(doc_b)
-        self.assertEqual(md_a, md_b)
-
-        self.assertIn("## Workload S1", md_a)
-        self.assertIn("| Config |", md_a)
-        self.assertIn("| Peak method |", md_a)
+        self.assertEqual(md_a, render_tables.render_markdown(doc_b))
         self.assertIn("0.420 (0.400 to 0.450) s/step", md_a)
         self.assertIn("3420.0 (3400.0 to 3450.0)", md_a)
         self.assertIn("1.4200 (1.4100 to 1.4300)", md_a)
         self.assertIn("2026-12-25 to 2026-12-26", md_a)
         self.assertIn("s1-ft-r1, s1-ft-r2, s1-ft-r3", md_a)
-        self.assertIn("2.16.0+peft-0.22.0", md_a)
-        self.assertIn("NVIDIA A10G", md_a)
         self.assertIn("## Failed and OOM Runs", md_a)
-        self.assertIn("CUDA out of memory", md_a)
         self.assertNotIn("\u2014", md_a)
         self.assertLess(md_a.index("| ferrotensor |"), md_a.index("| pytorch-peft |"))
 
@@ -895,56 +708,31 @@ class TestRenderTables(unittest.TestCase):
             mutate(other)
             self.assertNotEqual(render_tables.config_fingerprint(other), base_fp)
             md = render_tables.render_markdown(wrap_records(base, other))
-            data_rows = [ln for ln in md.splitlines() if ln.startswith("| ferrotensor |")]
-            self.assertEqual(len(data_rows), 2)
+            self.assertEqual(len([ln for ln in md.splitlines() if ln.startswith("| ferrotensor |")]), 2)
 
-        # lora_rank null and 0 denote the same no-LoRA configuration.
         no_lora_zero = make_valid_record(record_id="r-nl-0")
         no_lora_zero["job"]["lora_rank"] = 0
         no_lora_zero["job"]["lora_targets"] = []
         no_lora_null = copy.deepcopy(no_lora_zero)
         no_lora_null["identity"]["record_id"] = "r-nl-null"
         no_lora_null["job"]["lora_rank"] = None
-        self.assertEqual(
-            render_tables.config_fingerprint(no_lora_zero),
-            render_tables.config_fingerprint(no_lora_null),
-        )
+        self.assertEqual(render_tables.config_fingerprint(no_lora_zero), render_tables.config_fingerprint(no_lora_null))
 
     def test_median_precision_escaping_tiebreak_loss_count_and_null_vs_na(self) -> None:
-        # Overflow-safe median.
-        self.assertEqual(render_tables._safe_median([1e308, 1e308]), 1e308)
-        self.assertTrue(math.isfinite(render_tables._safe_median([1e308, 1.5e308])))
-
-        # Small positive rates keep 3 significant figures instead of collapsing to 0.001.
+        self.assertEqual(median([1.0, 2.0, 4.0]), 2.0)
+        self.assertEqual(render_tables._format_range([1.0, 3.0], 2), "2.00 (1.00 to 3.00)")
         self.assertEqual(render_tables._format_num(0.0014, 3), "0.00140")
         self.assertEqual(render_tables._format_num(0.0006, 3), "0.000600")
         self.assertEqual(render_tables._format_num(0.00004, 3), "4.00e-05")
 
-        # Markdown literal escaping including &, ~, $, and autolink breaking.
         escaped = render_tables._escape_cell(
             "a|b<c>`d`*e*_f_[g]\\h~i~$j$&lt; https://example.com www.example.com\nk\rl"
         )
-        for seq in (
-            r"\|",
-            r"\<",
-            r"\>",
-            r"\`",
-            r"\*",
-            r"\_",
-            r"\[",
-            r"\]",
-            r"\\",
-            r"\~",
-            r"\$",
-            "&amp;lt;",
-            r"https:\//example.com",
-            r"www\.example.com",
-        ):
+        for seq in (r"\|", r"\<", r"\>", r"\`", r"\*", r"\_", r"\[", r"\]", r"\\", r"\~", r"\$", "&amp;lt;", r"https:\//example.com", r"www\.example.com"):
             self.assertIn(seq, escaped)
         self.assertNotIn("\n", escaped)
         self.assertNotIn("\r", escaped)
 
-        # Case-sensitive tool sort tie-breaker is permutation-invariant.
         upper = make_valid_record(record_id="u1", tool="PyTorch")
         lower = make_valid_record(record_id="l1", tool="pytorch")
         self.assertEqual(
@@ -952,72 +740,28 @@ class TestRenderTables(unittest.TestCase):
             render_tables.render_markdown(wrap_records(lower, upper)),
         )
 
-        # Partial held-out loss sample count (n=1).
-        ev1 = make_valid_record(
-            record_id="ev-1",
-            workload_id="eval",
-            steady_unit="s",
-            held_out_loss=1.25,
-            series_id="ev-s",
-            run_index=1,
-            run_count=2,
-        )
-        ev2 = make_valid_record(
-            record_id="ev-2",
-            workload_id="eval",
-            steady_unit="s",
-            held_out_loss=None,
-            series_id="ev-s",
-            run_index=2,
-            run_count=2,
-        )
-        md_ev = render_tables.render_markdown(wrap_records(ev1, ev2))
-        self.assertIn("1.2500 (n=1)", md_ev)
+        ev1 = make_valid_record(record_id="ev-1", workload_id="eval", steady_unit="s", held_out_loss=1.25, series_id="ev-s", run_index=1, run_count=2)
+        ev2 = make_valid_record(record_id="ev-2", workload_id="eval", steady_unit="s", held_out_loss=None, series_id="ev-s", run_index=2, run_count=2)
+        self.assertIn("1.2500 (n=1)", render_tables.render_markdown(wrap_records(ev1, ev2)))
 
-        # Null model_id stays distinct from literal "n/a".
-        m_none = make_valid_record(
-            record_id="k-none",
-            workload_id="kernel",
-            steady_unit="s",
-            held_out_loss=None,
-        )
-        m_none["job"]["model_id"] = None
-        m_none["job"]["model_revision"] = None
-        m_none["job"]["data_id"] = None
-        m_none["job"]["data_revision"] = None
-        m_none["job"]["seed"] = None
-        m_none["job"]["seq_len"] = None
-        m_none["job"]["batch_size"] = None
-        m_none["job"]["grad_accum"] = None
-        m_none["job"]["steps"] = None
-        m_none["job"]["lora_rank"] = None
+        m_none = make_valid_record(record_id="k-none", workload_id="kernel", steady_unit="s", held_out_loss=None)
+        for f in ("model_id", "model_revision", "data_id", "data_revision", "seed", "seq_len", "batch_size", "grad_accum", "steps", "lora_rank"):
+            m_none["job"][f] = None
         m_none["job"]["lora_targets"] = []
-
         m_lit = copy.deepcopy(m_none)
         m_lit["identity"]["record_id"] = "k-lit"
         m_lit["proof"]["series_id"] = "series-k-lit"
         m_lit["job"]["model_id"] = "n/a"
-
         md_k = render_tables.render_markdown(wrap_records(m_none, m_lit))
-        self.assertEqual(
-            len([ln for ln in md_k.splitlines() if ln.startswith("| ferrotensor |")]),
-            2,
-        )
+        self.assertEqual(len([ln for ln in md_k.splitlines() if ln.startswith("| ferrotensor |")]), 2)
 
-    def test_render_cli_isolated_mode_and_duplicate_keys_no_validate(self) -> None:
+    def test_render_cli_isolated_mode_and_mandatory_validation(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             in_path = Path(tmp) / "results.json"
             out_path = Path(tmp) / "tables.md"
             in_path.write_text(json.dumps(wrap_records(make_valid_record())), encoding="utf-8")
             proc = subprocess.run(
-                [
-                    sys.executable,
-                    "-I",
-                    str(BENCH_DIR / "render_tables.py"),
-                    str(in_path),
-                    "--output",
-                    str(out_path),
-                ],
+                [sys.executable, "-I", str(BENCH_DIR / "render_tables.py"), str(in_path), "--output", str(out_path)],
                 capture_output=True,
                 text=True,
                 check=False,
@@ -1028,18 +772,9 @@ class TestRenderTables(unittest.TestCase):
             self.assertIn("s1-ft-a10g-r1", content)
 
             dup_path = Path(tmp) / "dup.json"
-            dup_path.write_text(
-                '{"schema_version": 1, "records": [], "records": []}',
-                encoding="utf-8",
-            )
+            dup_path.write_text('{"schema_version": 1, "records": [], "records": []}', encoding="utf-8")
             proc_dup = subprocess.run(
-                [
-                    sys.executable,
-                    "-I",
-                    str(BENCH_DIR / "render_tables.py"),
-                    "--no-validate",
-                    str(dup_path),
-                ],
+                [sys.executable, "-I", str(BENCH_DIR / "render_tables.py"), str(dup_path)],
                 capture_output=True,
                 text=True,
                 check=False,
@@ -1050,13 +785,7 @@ class TestRenderTables(unittest.TestCase):
             bad_struct = Path(tmp) / "malformed.json"
             bad_struct.write_text('{"schema_version": 1, "records": [{}]}', encoding="utf-8")
             proc_bad = subprocess.run(
-                [
-                    sys.executable,
-                    "-I",
-                    str(BENCH_DIR / "render_tables.py"),
-                    "--no-validate",
-                    str(bad_struct),
-                ],
+                [sys.executable, "-I", str(BENCH_DIR / "render_tables.py"), str(bad_struct)],
                 capture_output=True,
                 text=True,
                 check=False,

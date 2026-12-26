@@ -1,21 +1,19 @@
 #!/usr/bin/env python3
-"""Validate benchmark result files against benchmarks/results_schema.json.
+"""Validate benchmark result files against declarative field and privacy rules.
 
-Checks structure, required groups and fields, strict lexical integer
-serialization (rejecting booleans and floats such as 1.0), finite IEEE 754
-binary64 numeric values, enumerations, numeric ranges, cross-field invariants
-(including bidirectional LoRA metadata, startup_seconds <= total_seconds, and
-peak_mib_method whenever peak_mib is present), run-series consistency across
-proof.series_id, duplicate JSON object members, allowlisted environment
-switches, and defense-in-depth privacy hygiene without echoing raw identifiers,
-keys, or offending strings in diagnostics.
+Checks structure, required groups and fields, strict integer serialization,
+finite IEEE 754 binary64 numbers, enumerations, numeric ranges, cross-field
+invariants, run-series consistency across proof.series_id, duplicate JSON
+object members, allowlisted environment switches, and privacy hygiene without
+echoing raw identifiers, keys, or offending strings in diagnostics.
 
 Runs with Python 3 standard library only:
 
     python3 -I benchmarks/check_results.py benchmarks/results.json
+    python3 -I benchmarks/check_results.py --print-schema
 
 Exit codes:
-    0  every input file is valid
+    0  every input file is valid (or schema printed)
     1  one or more validation or parse errors were found
 """
 
@@ -25,60 +23,23 @@ import argparse
 import datetime
 import hashlib
 import json
-import math
 import re
 import sys
 from pathlib import Path
 from typing import Any
 
+_BENCH_DIR = str(Path(__file__).resolve().parent)
+if _BENCH_DIR not in sys.path:
+    sys.path.insert(0, _BENCH_DIR)
+
+import _common
+from _common import NON_EMPTY_STR_RE, is_finite_number, is_int, is_non_empty_str
+
 SCHEMA_VERSION = 1
 MAX_RUN_COUNT = 1000
 MAX_JSON_DEPTH = 64
 
-REQUIRED_GROUPS = (
-    "identity",
-    "machine",
-    "path",
-    "state",
-    "job",
-    "result",
-    "proof",
-)
-
-GROUP_FIELDS: dict[str, tuple[str, ...]] = {
-    "identity": ("record_id", "date", "workload_id", "tool", "tool_version"),
-    "machine": ("gpu_name", "gpu_memory_mib", "driver_version", "os_kernel", "cpu", "ram_mib"),
-    "path": ("backend", "adapter_type", "coop_matrix", "env_switches"),
-    "state": ("power_source", "power_mode", "thermal_start", "thermal_end", "other_gpu_load"),
-    "job": (
-        "model_id",
-        "model_revision",
-        "data_id",
-        "data_revision",
-        "seed",
-        "seq_len",
-        "batch_size",
-        "grad_accum",
-        "steps",
-        "lora_rank",
-        "lora_targets",
-        "base_precision",
-    ),
-    "result": (
-        "startup_seconds",
-        "steady_rate",
-        "steady_unit",
-        "total_seconds",
-        "peak_mib",
-        "peak_mib_method",
-        "held_out_loss",
-        "status",
-        "error_message",
-    ),
-    "proof": ("command", "series_id", "run_index", "run_count", "raw_log"),
-}
-
-KNOWN_SCHEMA_KEYS = frozenset(REQUIRED_GROUPS) | frozenset().union(*GROUP_FIELDS.values())
+REQUIRED_GROUPS = ("identity", "machine", "path", "state", "job", "result", "proof")
 
 WORKLOAD_IDS = frozenset({"S1", "S2", "S3", "S4", "kernel", "data", "eval"})
 TRAINING_WORKLOADS = frozenset({"S1", "S2", "S4"})
@@ -93,18 +54,68 @@ THERMAL_STATES = frozenset({"nominal", "fair", "serious", "critical", "unknown"}
 STEADY_UNITS = frozenset({"s/step", "tok/s", "s"})
 STATUSES = frozenset({"ok", "failed", "oom"})
 
-NON_EMPTY_STR_RE = re.compile(r"[^\s\u001c-\u001f\u0085\ufeff]")
 RECORD_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$", re.ASCII)
 ISO_UTC_RE = re.compile(
     r"^(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2})(?:\.(\d+))?(?:Z|\+00:00)$",
     re.ASCII,
 )
 
-# Exact-match allowlisted environment variables and their permitted value domains.
-_DEVICE_LIST_RE = re.compile(
-    r"^(?:|none|-1|[0-9]{1,3}(?:,[0-9]{1,3})*)$",
-    re.ASCII,
+# Declarative field rules: (group, field, kind, param, nullable_when).
+FIELD_RULES: tuple[tuple[str, str, str, Any, str], ...] = (
+    ("identity", "record_id", "record_id", RECORD_ID_RE.pattern, "never"),
+    ("identity", "date", "iso_utc", None, "never"),
+    ("identity", "workload_id", "enum", WORKLOAD_IDS, "never"),
+    ("identity", "tool", "str", None, "never"),
+    ("identity", "tool_version", "str", None, "never"),
+    ("machine", "gpu_name", "str", None, "never"),
+    ("machine", "gpu_memory_mib", "num_ge", 0, "never"),
+    ("machine", "driver_version", "str", None, "never"),
+    ("machine", "os_kernel", "str", None, "never"),
+    ("machine", "cpu", "str", None, "never"),
+    ("machine", "ram_mib", "num_gt", 0, "never"),
+    ("path", "backend", "enum", BACKENDS, "never"),
+    ("path", "adapter_type", "enum", ADAPTER_TYPES, "never"),
+    ("path", "coop_matrix", "bool", None, "never"),
+    ("path", "env_switches", "env_map", None, "never"),
+    ("state", "power_source", "enum", POWER_SOURCES, "never"),
+    ("state", "power_mode", "enum", POWER_MODES, "never"),
+    ("state", "thermal_start", "enum", THERMAL_STATES, "never"),
+    ("state", "thermal_end", "enum", THERMAL_STATES, "never"),
+    ("state", "other_gpu_load", "str", None, "never"),
+    ("job", "model_id", "str", None, "not_model"),
+    ("job", "model_revision", "str", None, "not_model"),
+    ("job", "data_id", "str", None, "not_data"),
+    ("job", "data_revision", "str", None, "not_data"),
+    ("job", "seed", "int_min", 0, "not_model"),
+    ("job", "seq_len", "int_min", 1, "not_model"),
+    ("job", "batch_size", "int_min", 1, "not_model"),
+    ("job", "grad_accum", "int_min", 1, "not_training"),
+    ("job", "steps", "steps_min", 0, "not_training"),
+    ("job", "lora_rank", "int_min", 0, "always"),
+    ("job", "lora_targets", "str_list", None, "never"),
+    ("job", "base_precision", "str", None, "not_precision"),
+    ("result", "startup_seconds", "num_ge", 0, "not_ok"),
+    ("result", "steady_rate", "num_gt", 0, "not_ok"),
+    ("result", "steady_unit", "enum", STEADY_UNITS, "never"),
+    ("result", "total_seconds", "total_seconds", 0, "not_ok"),
+    ("result", "peak_mib", "num_ge", 0, "not_ok"),
+    ("result", "peak_mib_method", "str", None, "not_ok"),
+    ("result", "held_out_loss", "num_ge", 0, "not_ok_training"),
+    ("result", "status", "enum", STATUSES, "never"),
+    ("result", "error_message", "str", None, "always"),
+    ("proof", "command", "str", None, "never"),
+    ("proof", "series_id", "str", None, "never"),
+    ("proof", "run_index", "int_range", (1, MAX_RUN_COUNT), "never"),
+    ("proof", "run_count", "int_range", (1, MAX_RUN_COUNT), "never"),
+    ("proof", "raw_log", "str", None, "never"),
 )
+
+GROUP_FIELDS: dict[str, tuple[str, ...]] = {
+    group: tuple(field for grp, field, *_ in FIELD_RULES if grp == group)
+    for group in REQUIRED_GROUPS
+}
+
+_DEVICE_LIST_RE = re.compile(r"^(?:|none|-1|[0-9]{1,3}(?:,[0-9]{1,3})*)$", re.ASCII)
 _BOOL_FLAG_RE = re.compile(
     r"^(?:[Tt][Rr][Uu][Ee]|[Ff][Aa][Ll][Ss][Ee]|0|1|[Yy][Ee][Ss]|[Nn][Oo]|[Oo][Nn]|[Oo][Ff][Ff])$"
 )
@@ -142,172 +153,38 @@ ALLOWED_PREFIX_ENV_RE = re.compile(
 )
 ALLOWED_PREFIX_ENV_VALUE_RE = re.compile(r"^[A-Za-z0-9_.,:+-]{1,128}$")
 
-FORBIDDEN_ENV_KEY_TOKENS = (
-    "TOKEN",
-    "SECRET",
-    "PASSWORD",
-    "PASSWD",
-    "API_KEY",
-    "ACCESS_KEY",
-    "PRIVATE_KEY",
-    "CREDENTIAL",
-    "AUTH",
-    "COOKIE",
-    "PROXY",
-    "HOST",
-    "HOME",
-    "USER",
-    "LOGNAME",
-    "SSH_",
+_CREDENTIAL_KEY_ALT = (
+    "TOKEN|SECRETS?|PASSWORD|PASSWD|API[_-]KEY|ACCESS[_-]KEY|"
+    "PRIVATE[_-]KEY|CREDENTIALS?|AUTH|COOKIES?"
 )
 
-_CREDENTIAL_KEY_TOKENS = (
-    "TOKEN",
-    "SECRETS?",
-    "PASSWORD",
-    "PASSWD",
-    "API[_-]KEY",
-    "ACCESS[_-]KEY",
-    "PRIVATE[_-]KEY",
-    "CREDENTIALS?",
-    "AUTH",
-    "COOKIES?",
-)
-_CREDENTIAL_KEY_ALT = "|".join(_CREDENTIAL_KEY_TOKENS)
-
-# Defense-in-depth privacy patterns scanned across every string value and
-# non-schema key inside every record.
 PRIVACY_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
-    (
-        "Hugging Face token",
-        re.compile(r"(?<![A-Za-z0-9_])hf_[A-Za-z0-9]{20,}"),
-    ),
-    (
-        "secret key token",
-        re.compile(r"(?<![A-Za-z0-9])sk-[A-Za-z0-9_-]{4,}"),
-    ),
-    (
-        "GitHub token",
-        re.compile(r"(?<![A-Za-z0-9_])(?:gh[pousr]_[A-Za-z0-9_]{4,}|github_pat_[A-Za-z0-9_]{4,})"),
-    ),
-    (
-        "AWS access key",
-        re.compile(r"(?<![A-Za-z0-9])(?:AKIA[0-9A-Z]{4,}|ASIA[0-9A-Z]{16})"),
-    ),
-    (
-        "API key or Slack token",
-        re.compile(r"(?<![A-Za-z0-9_])(?:AIza[0-9A-Za-z_-]{10,}|xox[baprs]-[A-Za-z0-9-]{6,})"),
-    ),
-    (
-        "Bearer credential",
-        re.compile(r"\bBearer\s+[A-Za-z0-9._~+/=-]{8,}", re.IGNORECASE),
-    ),
-    (
-        "private key header",
-        re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY-----"),
-    ),
+    ("Hugging Face token", re.compile(r"(?<![A-Za-z0-9_])hf_[A-Za-z0-9]{20,}")),
+    ("secret key token", re.compile(r"(?<![A-Za-z0-9])sk-[A-Za-z0-9_-]{4,}")),
+    ("GitHub token", re.compile(r"(?<![A-Za-z0-9_])(?:gh[pousr]_[A-Za-z0-9_]{4,}|github_pat_[A-Za-z0-9_]{4,})")),
+    ("AWS access key", re.compile(r"(?<![A-Za-z0-9])(?:AKIA[0-9A-Z]{4,}|ASIA[0-9A-Z]{16})")),
+    ("API key or Slack token", re.compile(r"(?<![A-Za-z0-9_])(?:AIza[0-9A-Za-z_-]{10,}|xox[baprs]-[A-Za-z0-9-]{6,})")),
+    ("Bearer credential", re.compile(r"\bBearer\s+[A-Za-z0-9._~+/=-]{8,}", re.IGNORECASE)),
+    ("private key header", re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY-----")),
     (
         "credential assignment",
         re.compile(
-            r"(?:^|[\s,;\"'])(?:"
-            r"(?:-{1,2})?(?:[A-Z0-9_-]*[_-])?"
-            r"(?:" + _CREDENTIAL_KEY_ALT + r")(?:[_-][A-Z0-9_-]*)?\s*=\s*\S+"
-            r"|"
-            r"-{1,2}(?:[A-Z0-9_-]*[_-])?"
-            r"(?:" + _CREDENTIAL_KEY_ALT + r")"
-            r"(?:[_-](?:KEY|ID|VALUE|TOKEN|SECRET|HEADER|FILE))?\s+\S+"
-            r")",
+            r"(?:^|[\s,;\"'])(?:(?:-{1,2})?(?:[A-Z0-9_-]*[_-])?(?:" + _CREDENTIAL_KEY_ALT
+            + r")(?:[_-][A-Z0-9_-]*)?\s*=\s*\S+|-?(?:-[A-Z0-9_-]*[_-])?(?:" + _CREDENTIAL_KEY_ALT
+            + r")(?:[_-](?:KEY|ID|VALUE|TOKEN|SECRET|HEADER|FILE))?\s+\S+)",
             re.IGNORECASE | re.ASCII,
         ),
     ),
-    (
-        "URL credentials",
-        re.compile(r"[A-Za-z][A-Za-z0-9+.-]*://[^/\s:@]+:[^/\s@]+@"),
-    ),
-    (
-        "Linux home path",
-        re.compile(r"(?<![A-Za-z0-9_])/(?:home|root|var/home)/"),
-    ),
-    (
-        "macOS home path",
-        re.compile(r"(?<![A-Za-z0-9_])/Users/"),
-    ),
-    (
-        "Windows home path",
-        re.compile(r"[A-Za-z]:[\\/]Users[\\/]", re.IGNORECASE),
-    ),
-    (
-        "email or user@host identifier",
-        re.compile(r"(?<![A-Za-z0-9._%+-])[A-Za-z0-9._%+-]+@[A-Za-z][A-Za-z0-9.-]*"),
-    ),
-    (
-        "local or internal hostname",
-        re.compile(
-            r"\b[A-Za-z0-9][A-Za-z0-9-]*\.(?:local|lan|internal|home\.arpa|corp|compute\.internal)\b",
-            re.IGNORECASE,
-        ),
-    ),
-    (
-        "cloud or OS default hostname",
-        re.compile(
-            r"(?<![A-Za-z0-9_-])(?:ip-\d{1,3}-\d{1,3}-\d{1,3}-\d{1,3}|"
-            r"ec2-\d{1,3}-\d{1,3}-\d{1,3}-\d{1,3}|"
-            r"DESKTOP-[A-Z0-9]{6,}|LAPTOP-[A-Z0-9]{6,}|WIN-[A-Z0-9]{8,})\b",
-            re.ASCII,
-        ),
-    ),
-    (
-        "private IPv4 address",
-        re.compile(
-            r"(?<![0-9.])(?:10(?:\.\d{1,3}){3}|"
-            r"192\.168(?:\.\d{1,3}){2}|"
-            r"172\.(?:1[6-9]|2\d|3[01])(?:\.\d{1,3}){2}|"
-            r"100\.(?:6[4-9]|[7-9]\d|1[01]\d|12[0-7])(?:\.\d{1,3}){2})(?![0-9.])",
-            re.ASCII,
-        ),
-    ),
-    (
-        "host or user environment assignment",
-        re.compile(
-            r"(?:^|[\s,;\"'])(?:USER|USERNAME|LOGNAME|HOSTNAME|COMPUTERNAME|"
-            r"HOME|USERPROFILE|HOMEPATH)\s*=\s*\S+"
-        ),
-    ),
+    ("URL credentials", re.compile(r"[A-Za-z][A-Za-z0-9+.-]*://[^/\s:@]+:[^/\s@]+@")),
+    ("Linux home path", re.compile(r"(?<![A-Za-z0-9_])/(?:home|root|var/home)/")),
+    ("macOS home path", re.compile(r"(?<![A-Za-z0-9_])/Users/")),
+    ("Windows home path", re.compile(r"[A-Za-z]:[\\/]Users[\\/]", re.IGNORECASE)),
+    ("email or user@host identifier", re.compile(r"(?<![A-Za-z0-9._%+-])[A-Za-z0-9._%+-]+@[A-Za-z][A-Za-z0-9.-]*")),
+    ("local or internal hostname", re.compile(r"\b[A-Za-z0-9][A-Za-z0-9-]*\.(?:local|lan|internal|home\.arpa|corp|compute\.internal)\b", re.IGNORECASE)),
+    ("cloud or OS default hostname", re.compile(r"(?<![A-Za-z0-9_-])(?:(?:ip|ec2)(?:-\d{1,3}){4}|(?:DESKTOP|LAPTOP)-[A-Z0-9]{6,}|WIN-[A-Z0-9]{8,})\b", re.ASCII)),
+    ("private IPv4 address", re.compile(r"(?<![0-9.])(?:10(?:\.\d{1,3}){3}|192\.168(?:\.\d{1,3}){2}|172\.(?:1[6-9]|2\d|3[01])(?:\.\d{1,3}){2}|100\.(?:6[4-9]|[7-9]\d|1[01]\d|12[0-7])(?:\.\d{1,3}){2})(?![0-9.])", re.ASCII)),
+    ("host or user environment assignment", re.compile(r"(?:^|[\s,;\"'])(?:USER|USERNAME|LOGNAME|HOSTNAME|COMPUTERNAME|HOME|USERPROFILE|HOMEPATH)\s*=\s*\S+")),
 )
-
-FORBIDDEN_ENV_IDENTITY_KEYS = frozenset(
-    {
-        "USER",
-        "USERNAME",
-        "LOGNAME",
-        "HOME",
-        "HOMEPATH",
-        "USERPROFILE",
-        "HOST",
-        "HOSTNAME",
-        "COMPUTERNAME",
-        "SSH_CLIENT",
-        "SSH_CONNECTION",
-        "SSH_TTY",
-    }
-)
-
-
-def _is_int(value: Any) -> bool:
-    return isinstance(value, int) and not isinstance(value, bool)
-
-
-def _is_finite_number(value: Any) -> bool:
-    if isinstance(value, bool) or not isinstance(value, (int, float)):
-        return False
-    try:
-        return math.isfinite(value)
-    except OverflowError:
-        return False
-
-
-def _is_non_empty_str(value: Any) -> bool:
-    return isinstance(value, str) and NON_EMPTY_STR_RE.search(value) is not None
 
 
 def _valid_iso_utc(value: Any) -> bool:
@@ -317,11 +194,7 @@ def _valid_iso_utc(value: Any) -> bool:
     if match is None:
         return False
     base, frac = match.group(1), match.group(2)
-    if frac is not None:
-        frac6 = (frac + "000000")[:6]
-        normalized = f"{base}.{frac6}+00:00"
-    else:
-        normalized = f"{base}+00:00"
+    normalized = f"{base}.{(frac + '000000')[:6]}+00:00" if frac is not None else f"{base}+00:00"
     try:
         dt = datetime.datetime.fromisoformat(normalized)
     except ValueError:
@@ -329,77 +202,83 @@ def _valid_iso_utc(value: Any) -> bool:
     return dt.utcoffset() == datetime.timedelta(0)
 
 
-def config_fingerprint(
-    rec: dict[str, Any],
-    *,
-    include_peak_method: bool = True,
-) -> tuple[str, str]:
-    """Return `(sha256_hex, canonical_json)` for all controlled benchmark fields."""
-    ident = rec["identity"]
-    mach = rec["machine"]
-    path = rec["path"]
-    state = rec["state"]
-    job = rec["job"]
-    res = rec["result"]
+def schema_description() -> dict[str, Any]:
+    """Return a JSON-serializable view of the declarative benchmark record rules."""
+    fields_out: list[dict[str, Any]] = []
+    for group, field, kind, param, nullable_when in FIELD_RULES:
+        entry: dict[str, Any] = {
+            "group": group,
+            "field": field,
+            "kind": kind,
+            "nullable_when": nullable_when,
+        }
+        if isinstance(param, frozenset):
+            entry["values"] = sorted(param)
+        elif isinstance(param, tuple):
+            entry["range"] = list(param)
+        elif param is not None:
+            entry["param"] = param
+        fields_out.append(entry)
 
+    return {
+        "schema_version": SCHEMA_VERSION,
+        "max_run_count": MAX_RUN_COUNT,
+        "non_empty_string_pattern": NON_EMPTY_STR_RE.pattern,
+        "required_groups": list(REQUIRED_GROUPS),
+        "group_fields": {g: list(fs) for g, fs in GROUP_FIELDS.items()},
+        "workload_sets": {
+            "all": sorted(WORKLOAD_IDS),
+            "training": sorted(TRAINING_WORKLOADS),
+            "model": sorted(MODEL_WORKLOADS),
+            "data": sorted(DATA_WORKLOADS),
+            "precision": sorted(PRECISION_WORKLOADS),
+        },
+        "fields": fields_out,
+        "cross_field_rules": [
+            "identity.record_id must be unique across all records",
+            "job.lora_targets must be non-empty if and only if job.lora_rank > 0",
+            "result.startup_seconds must be <= result.total_seconds when both are present",
+            "result.peak_mib_method must be a non-empty string whenever result.peak_mib is present",
+            "result.error_message must be null when result.status is 'ok'",
+            "result.error_message must be a non-empty string when result.status is 'failed' or 'oom'",
+            "proof.run_index must be <= proof.run_count",
+            "proof.series_id runs must match run_count, configuration fingerprint, and unique run_index",
+        ],
+        "allowed_exact_env_vars": sorted(ALLOWED_EXACT_ENV_VARS),
+        "allowed_prefix_env_pattern": ALLOWED_PREFIX_ENV_RE.pattern,
+    }
+
+
+def config_fingerprint(rec: dict[str, Any], *, include_peak_method: bool = True) -> tuple[str, str]:
+    """Return `(sha256_hex, canonical_json)` for all controlled benchmark fields."""
+    ident, mach, path, state, job, res = (rec[g] for g in ("identity", "machine", "path", "state", "job", "result"))
     canonical_obj: dict[str, Any] = {
-        "workload_id": ident["workload_id"],
-        "gpu_name": mach["gpu_name"],
-        "gpu_memory_mib": float(mach["gpu_memory_mib"]),
-        "driver_version": mach["driver_version"],
-        "os_kernel": mach["os_kernel"],
-        "cpu": mach["cpu"],
-        "ram_mib": float(mach["ram_mib"]),
-        "backend": path["backend"],
-        "adapter_type": path["adapter_type"],
-        "coop_matrix": bool(path["coop_matrix"]),
+        "workload_id": ident["workload_id"], "tool": ident["tool"], "tool_version": ident["tool_version"],
+        "gpu_name": mach["gpu_name"], "gpu_memory_mib": float(mach["gpu_memory_mib"]),
+        "driver_version": mach["driver_version"], "os_kernel": mach["os_kernel"],
+        "cpu": mach["cpu"], "ram_mib": float(mach["ram_mib"]),
+        "backend": path["backend"], "adapter_type": path["adapter_type"], "coop_matrix": bool(path["coop_matrix"]),
         "env_switches": sorted([k, v] for k, v in path["env_switches"].items()),
-        "power_source": state["power_source"],
-        "power_mode": state["power_mode"],
-        "other_gpu_load": state["other_gpu_load"],
-        "model_id": job["model_id"],
-        "model_revision": job["model_revision"],
-        "data_id": job["data_id"],
-        "data_revision": job["data_revision"],
-        "seed": job["seed"],
-        "seq_len": job["seq_len"],
-        "batch_size": job["batch_size"],
-        "grad_accum": job["grad_accum"],
-        "steps": job["steps"],
-        "lora_rank": job["lora_rank"] or 0,
-        "lora_targets": sorted(job["lora_targets"]),
-        "base_precision": job["base_precision"],
-        "tool": ident["tool"],
-        "tool_version": ident["tool_version"],
+        "power_source": state["power_source"], "power_mode": state["power_mode"], "other_gpu_load": state["other_gpu_load"],
+        "model_id": job["model_id"], "model_revision": job["model_revision"],
+        "data_id": job["data_id"], "data_revision": job["data_revision"],
+        "seed": job["seed"], "seq_len": job["seq_len"], "batch_size": job["batch_size"],
+        "grad_accum": job["grad_accum"], "steps": job["steps"], "lora_rank": job["lora_rank"] or 0,
+        "lora_targets": sorted(job["lora_targets"]), "base_precision": job["base_precision"],
         "steady_unit": res["steady_unit"],
     }
     if include_peak_method:
         canonical_obj["peak_mib_method"] = res["peak_mib_method"]
-    canonical_json = json.dumps(
-        canonical_obj,
-        sort_keys=True,
-        separators=(",", ":"),
-        ensure_ascii=True,
-        allow_nan=False,
-    )
-    digest = hashlib.sha256(canonical_json.encode("utf-8")).hexdigest()
-    return digest, canonical_json
+    canonical_json = json.dumps(canonical_obj, sort_keys=True, separators=(",", ":"), ensure_ascii=True, allow_nan=False)
+    return hashlib.sha256(canonical_json.encode("utf-8")).hexdigest(), canonical_json
 
 
 def _validate_env_switch(key: str, value: str) -> str | None:
-    """Validate an env_switches entry against the allowlist; return error reason or None."""
-    if not _is_non_empty_str(key):
+    if not is_non_empty_str(key):
         return "disallowed or empty variable name"
     exact_re = ALLOWED_EXACT_ENV_VARS.get(key)
     if exact_re is not None:
-        if not exact_re.fullmatch(value):
-            return "value does not match allowed domain"
-        return None
-    upper = key.upper()
-    if upper in FORBIDDEN_ENV_IDENTITY_KEYS or any(
-        tok in upper for tok in FORBIDDEN_ENV_KEY_TOKENS
-    ):
-        return "disallowed or credential-bearing variable"
+        return None if exact_re.fullmatch(value) else "value does not match allowed domain"
     if not ALLOWED_PREFIX_ENV_RE.fullmatch(key):
         return "disallowed or credential-bearing variable"
     if not ALLOWED_PREFIX_ENV_VALUE_RE.fullmatch(value):
@@ -436,13 +315,7 @@ def _check_privacy(
         return
     if isinstance(obj, list):
         for idx, item in enumerate(obj):
-            _check_privacy(
-                item,
-                f"{location}[{idx}]",
-                errors,
-                extra_forbidden,
-                depth=depth + 1,
-            )
+            _check_privacy(item, f"{location}[{idx}]", errors, extra_forbidden, depth=depth + 1)
         return
     if isinstance(obj, dict):
         for entry_idx, (key, val) in enumerate(obj.items()):
@@ -474,12 +347,7 @@ def _check_privacy(
             )
 
 
-def _check_group_keys(
-    group: Any,
-    group_name: str,
-    prefix: str,
-    errors: list[str],
-) -> bool:
+def _check_group_keys(group: Any, group_name: str, prefix: str, errors: list[str]) -> bool:
     if not isinstance(group, dict):
         errors.append(f"{prefix}: {group_name} must be an object")
         return False
@@ -492,6 +360,97 @@ def _check_group_keys(
         if key not in expected_set:
             errors.append(f"{prefix}: unexpected field in {group_name} at entry {entry_idx}")
     return len(missing) == 0
+
+
+def _validate_field_value(
+    prefix: str,
+    group: str,
+    field: str,
+    kind: str,
+    param: Any,
+    nullable_when: str,
+    val: Any,
+    *,
+    is_training: bool,
+    is_ok: bool,
+    is_failed: bool,
+    workload_id: str | None,
+    allow_null: bool,
+    errors: list[str],
+) -> None:
+    if group == "result" and field == "error_message":
+        if is_ok or is_failed:
+            return
+        if val is not None and not is_non_empty_str(val):
+            errors.append(f"{prefix}: result.error_message must be null or a non-empty string")
+        return
+
+    if val is None:
+        if allow_null:
+            return
+        if group == "result" and field == "held_out_loss":
+            errors.append(
+                f"{prefix}: result.held_out_loss is required for training workload {workload_id}"
+            )
+            return
+    if kind == "record_id":
+        if not isinstance(val, str) or not RECORD_ID_RE.fullmatch(val):
+            errors.append(f"{prefix}: identity.record_id must match {RECORD_ID_RE.pattern}")
+    elif kind == "iso_utc":
+        if not _valid_iso_utc(val):
+            errors.append(
+                f"{prefix}: {group}.{field} must be an ISO-8601 UTC timestamp "
+                "(for example 2026-12-26T09:00:00Z)"
+            )
+    elif kind == "enum":
+        if not isinstance(val, str) or val not in param:
+            errors.append(f"{prefix}: {group}.{field} must be one of {sorted(param)}")
+    elif kind == "str":
+        if not is_non_empty_str(val):
+            errors.append(f"{prefix}: {group}.{field} must be a non-empty string")
+    elif kind == "bool":
+        if not isinstance(val, bool):
+            errors.append(f"{prefix}: {group}.{field} must be a boolean")
+    elif kind == "str_list":
+        if not isinstance(val, list) or not all(is_non_empty_str(t) for t in val):
+            errors.append(f"{prefix}: {group}.{field} must be a list of non-empty strings")
+    elif kind == "env_map":
+        if not isinstance(val, dict):
+            errors.append(f"{prefix}: {group}.{field} must be an object")
+            return
+        for entry_idx, (k, v) in enumerate(val.items()):
+            if not isinstance(k, str):
+                errors.append(f"{prefix}.path.env_switches[entry {entry_idx}]: variable name must be a string")
+            elif not isinstance(v, str):
+                errors.append(f"{prefix}.path.env_switches[entry {entry_idx}]: value must be a string")
+            else:
+                reason = _validate_env_switch(k, v)
+                if reason is not None:
+                    errors.append(f"{prefix}.path.env_switches[entry {entry_idx}]: {reason}")
+    elif kind == "int_min":
+        if not is_int(val) or val < param:
+            tail = " or null" if nullable_when == "always" else ""
+            errors.append(f"{prefix}: {group}.{field} must be an integer >= {param}{tail}")
+    elif kind == "steps_min":
+        min_steps = 1 if is_training else 0
+        if not is_int(val) or val < min_steps:
+            errors.append(f"{prefix}: {group}.{field} must be an integer >= {min_steps}")
+    elif kind == "int_range":
+        lo, hi = param
+        if not is_int(val) or val < lo or val > hi:
+            errors.append(f"{prefix}: {group}.{field} must be an integer between {lo} and {hi}")
+    elif kind == "num_ge":
+        if not is_finite_number(val) or val < param:
+            tail = " or null" if nullable_when == "not_ok_training" else ""
+            errors.append(f"{prefix}: {group}.{field} must be a finite number >= {param}{tail}")
+    elif kind == "num_gt":
+        if not is_finite_number(val) or val <= param:
+            errors.append(f"{prefix}: {group}.{field} must be a finite number > {param}")
+    elif kind == "total_seconds":
+        bad = (not is_finite_number(val)) or (is_ok and val <= 0) or val < 0
+        if bad:
+            bound = "> 0" if is_ok else ">= 0"
+            errors.append(f"{prefix}: {group}.{field} must be a finite number {bound}")
 
 
 def validate_record(
@@ -514,289 +473,106 @@ def validate_record(
         if key not in required_set:
             errors.append(f"{prefix}: unexpected top-level group at entry {entry_idx}")
 
-    workload_id: str | None = None
-    series_entry: tuple[str, int, int] | None = None
+    valid_groups: dict[str, dict[str, Any]] = {}
+    for g in REQUIRED_GROUPS:
+        if g in record and _check_group_keys(record[g], g, prefix, errors):
+            valid_groups[g] = record[g]
 
-    # 1. identity
-    if "identity" in record and _check_group_keys(record["identity"], "identity", prefix, errors):
-        ident = record["identity"]
+    ident = valid_groups.get("identity")
+    raw_wid = ident["workload_id"] if ident is not None else None
+    workload_id = raw_wid if isinstance(raw_wid, str) and raw_wid in WORKLOAD_IDS else None
+
+    res = valid_groups.get("result")
+    raw_status = res["status"] if res is not None else None
+    valid_status = isinstance(raw_status, str) and raw_status in STATUSES
+    is_ok = valid_status and raw_status == "ok"
+    is_failed = valid_status and raw_status in {"failed", "oom"}
+    is_training = workload_id in TRAINING_WORKLOADS
+
+    null_allowed = {
+        "never": False,
+        "always": True,
+        "not_model": workload_id not in MODEL_WORKLOADS,
+        "not_data": workload_id not in DATA_WORKLOADS,
+        "not_training": not is_training,
+        "not_precision": workload_id not in PRECISION_WORKLOADS,
+        "not_ok": not is_ok,
+        "not_ok_training": not (is_ok and is_training),
+    }
+
+    for group, field, kind, param, nullable_when in FIELD_RULES:
+        if group not in valid_groups:
+            continue
+        _validate_field_value(
+            prefix,
+            group,
+            field,
+            kind,
+            param,
+            nullable_when,
+            valid_groups[group][field],
+            is_training=is_training,
+            is_ok=is_ok,
+            is_failed=is_failed,
+            workload_id=workload_id,
+            allow_null=null_allowed[nullable_when],
+            errors=errors,
+        )
+
+    # Cross-field checks.
+    if ident is not None:
         rid = ident["record_id"]
-        if not isinstance(rid, str) or not RECORD_ID_RE.fullmatch(rid):
-            errors.append(
-                f"{prefix}: identity.record_id must match {RECORD_ID_RE.pattern}"
-            )
-        elif rid in seen_ids:
-            errors.append(
-                f"{prefix}: duplicate identity.record_id (first seen at record[{seen_ids[rid]}])"
-            )
-        else:
-            seen_ids[rid] = index
-
-        if not _valid_iso_utc(ident["date"]):
-            errors.append(
-                f"{prefix}: identity.date must be an ISO-8601 UTC timestamp "
-                "(for example 2026-12-26T09:00:00Z)"
-            )
-
-        wid = ident["workload_id"]
-        if not isinstance(wid, str) or wid not in WORKLOAD_IDS:
-            errors.append(
-                f"{prefix}: identity.workload_id must be one of {sorted(WORKLOAD_IDS)}"
-            )
-        else:
-            workload_id = wid
-
-        for field in ("tool", "tool_version"):
-            if not _is_non_empty_str(ident[field]):
-                errors.append(f"{prefix}: identity.{field} must be a non-empty string")
-
-    # 2. machine
-    if "machine" in record and _check_group_keys(record["machine"], "machine", prefix, errors):
-        mach = record["machine"]
-        for field in ("gpu_name", "driver_version", "os_kernel", "cpu"):
-            if not _is_non_empty_str(mach[field]):
-                errors.append(f"{prefix}: machine.{field} must be a non-empty string")
-        if not _is_finite_number(mach["gpu_memory_mib"]) or mach["gpu_memory_mib"] < 0:
-            errors.append(f"{prefix}: machine.gpu_memory_mib must be a finite number >= 0")
-        if not _is_finite_number(mach["ram_mib"]) or mach["ram_mib"] <= 0:
-            errors.append(f"{prefix}: machine.ram_mib must be a finite number > 0")
-
-    # 3. path
-    if "path" in record and _check_group_keys(record["path"], "path", prefix, errors):
-        path = record["path"]
-        if not isinstance(path["backend"], str) or path["backend"] not in BACKENDS:
-            errors.append(f"{prefix}: path.backend must be one of {sorted(BACKENDS)}")
-        if not isinstance(path["adapter_type"], str) or path["adapter_type"] not in ADAPTER_TYPES:
-            errors.append(
-                f"{prefix}: path.adapter_type must be one of {sorted(ADAPTER_TYPES)}"
-            )
-        if not isinstance(path["coop_matrix"], bool):
-            errors.append(f"{prefix}: path.coop_matrix must be a boolean")
-        env = path["env_switches"]
-        if not isinstance(env, dict):
-            errors.append(f"{prefix}: path.env_switches must be an object")
-        else:
-            for entry_idx, (k, v) in enumerate(env.items()):
-                if not isinstance(k, str):
-                    errors.append(
-                        f"{prefix}.path.env_switches[entry {entry_idx}]: variable name must be a string"
-                    )
-                    continue
-                if not isinstance(v, str):
-                    errors.append(
-                        f"{prefix}.path.env_switches[entry {entry_idx}]: value must be a string"
-                    )
-                    continue
-                reason = _validate_env_switch(k, v)
-                if reason is not None:
-                    errors.append(f"{prefix}.path.env_switches[entry {entry_idx}]: {reason}")
-
-    # 4. state
-    if "state" in record and _check_group_keys(record["state"], "state", prefix, errors):
-        st = record["state"]
-        if not isinstance(st["power_source"], str) or st["power_source"] not in POWER_SOURCES:
-            errors.append(
-                f"{prefix}: state.power_source must be one of {sorted(POWER_SOURCES)}"
-            )
-        if not isinstance(st["power_mode"], str) or st["power_mode"] not in POWER_MODES:
-            errors.append(
-                f"{prefix}: state.power_mode must be one of {sorted(POWER_MODES)}"
-            )
-        for field in ("thermal_start", "thermal_end"):
-            if not isinstance(st[field], str) or st[field] not in THERMAL_STATES:
+        if isinstance(rid, str) and RECORD_ID_RE.fullmatch(rid):
+            if rid in seen_ids:
                 errors.append(
-                    f"{prefix}: state.{field} must be one of {sorted(THERMAL_STATES)}"
+                    f"{prefix}: duplicate identity.record_id (first seen at record[{seen_ids[rid]}])"
                 )
-        if not _is_non_empty_str(st["other_gpu_load"]):
-            errors.append(f"{prefix}: state.other_gpu_load must be a non-empty string")
+            else:
+                seen_ids[rid] = index
 
-    # 5. job
-    if "job" in record and _check_group_keys(record["job"], "job", prefix, errors):
-        job = record["job"]
-        is_training = workload_id in TRAINING_WORKLOADS
-        require_model = workload_id in MODEL_WORKLOADS
-        require_data = workload_id in DATA_WORKLOADS
-        require_precision = workload_id in PRECISION_WORKLOADS
-
-        for field in ("model_id", "model_revision"):
-            val = job[field]
-            if val is None:
-                if require_model:
-                    errors.append(f"{prefix}: job.{field} must be a non-empty string")
-            elif not _is_non_empty_str(val):
-                errors.append(f"{prefix}: job.{field} must be a non-empty string")
-
-        for field in ("data_id", "data_revision"):
-            val = job[field]
-            if val is None:
-                if require_data:
-                    errors.append(f"{prefix}: job.{field} must be a non-empty string")
-            elif not _is_non_empty_str(val):
-                errors.append(f"{prefix}: job.{field} must be a non-empty string")
-
-        seed = job["seed"]
-        if seed is None:
-            if require_model:
-                errors.append(f"{prefix}: job.seed must be an integer >= 0")
-        elif not _is_int(seed) or seed < 0:
-            errors.append(f"{prefix}: job.seed must be an integer >= 0")
-
-        for field in ("seq_len", "batch_size"):
-            val = job[field]
-            if val is None:
-                if require_model:
-                    errors.append(f"{prefix}: job.{field} must be an integer >= 1")
-            elif not _is_int(val) or val < 1:
-                errors.append(f"{prefix}: job.{field} must be an integer >= 1")
-
-        grad_accum = job["grad_accum"]
-        if grad_accum is None:
-            if is_training:
-                errors.append(f"{prefix}: job.grad_accum must be an integer >= 1")
-        elif not _is_int(grad_accum) or grad_accum < 1:
-            errors.append(f"{prefix}: job.grad_accum must be an integer >= 1")
-
-        steps = job["steps"]
-        if steps is None:
-            if is_training:
-                errors.append(f"{prefix}: job.steps must be an integer >= 1")
-        elif not _is_int(steps) or (is_training and steps < 1) or steps < 0:
-            min_steps = 1 if is_training else 0
-            errors.append(f"{prefix}: job.steps must be an integer >= {min_steps}")
-
-        lora_rank = job["lora_rank"]
-        valid_rank = lora_rank is None or (_is_int(lora_rank) and lora_rank >= 0)
-        if not valid_rank:
-            errors.append(f"{prefix}: job.lora_rank must be an integer >= 0 or null")
-
-        targets = job["lora_targets"]
-        valid_targets = isinstance(targets, list) and all(_is_non_empty_str(t) for t in targets)
-        if not valid_targets:
-            errors.append(f"{prefix}: job.lora_targets must be a list of non-empty strings")
-        elif valid_rank:
-            lora_enabled = _is_int(lora_rank) and lora_rank > 0
-            if lora_enabled != bool(targets):
+    job = valid_groups.get("job")
+    if job is not None:
+        lora_rank, targets = job["lora_rank"], job["lora_targets"]
+        valid_rank = lora_rank is None or (is_int(lora_rank) and lora_rank >= 0)
+        valid_targets = isinstance(targets, list) and all(is_non_empty_str(t) for t in targets)
+        if valid_rank and valid_targets:
+            if (is_int(lora_rank) and lora_rank > 0) != bool(targets):
                 errors.append(
                     f"{prefix}: job.lora_targets must be non-empty if and only if job.lora_rank > 0"
                 )
 
-        base_prec = job["base_precision"]
-        if base_prec is None:
-            if require_precision:
-                errors.append(f"{prefix}: job.base_precision must be a non-empty string")
-        elif not _is_non_empty_str(base_prec):
-            errors.append(f"{prefix}: job.base_precision must be a non-empty string")
-
-    # 6. result
-    if "result" in record and _check_group_keys(record["result"], "result", prefix, errors):
-        res = record["result"]
-        status = res["status"]
-        valid_status = isinstance(status, str) and status in STATUSES
-        if not valid_status:
-            errors.append(f"{prefix}: result.status must be one of {sorted(STATUSES)}")
-        if not isinstance(res["steady_unit"], str) or res["steady_unit"] not in STEADY_UNITS:
-            errors.append(
-                f"{prefix}: result.steady_unit must be one of {sorted(STEADY_UNITS)}"
-            )
-
-        is_ok = valid_status and status == "ok"
-        is_failed = valid_status and status in {"failed", "oom"}
-
-        startup = res["startup_seconds"]
-        if startup is None:
-            if is_ok:
-                errors.append(f"{prefix}: result.startup_seconds must be a finite number >= 0")
-        elif not _is_finite_number(startup) or startup < 0:
-            errors.append(f"{prefix}: result.startup_seconds must be a finite number >= 0")
-
-        steady = res["steady_rate"]
-        if steady is None:
-            if is_ok:
-                errors.append(f"{prefix}: result.steady_rate must be a finite number > 0")
-        elif not _is_finite_number(steady) or steady <= 0:
-            errors.append(f"{prefix}: result.steady_rate must be a finite number > 0")
-
-        total = res["total_seconds"]
-        if total is None:
-            if is_ok:
-                errors.append(f"{prefix}: result.total_seconds must be a finite number > 0")
-        elif not _is_finite_number(total) or (is_ok and total <= 0) or total < 0:
-            bound = "> 0" if is_ok else ">= 0"
-            errors.append(f"{prefix}: result.total_seconds must be a finite number {bound}")
-
-        if (
-            _is_finite_number(startup)
-            and _is_finite_number(total)
-            and startup > total
-        ):
-            errors.append(
-                f"{prefix}: result.startup_seconds must be <= result.total_seconds"
-            )
-
-        peak = res["peak_mib"]
-        if peak is None:
-            if is_ok:
-                errors.append(f"{prefix}: result.peak_mib must be a finite number >= 0")
-        elif not _is_finite_number(peak) or peak < 0:
-            errors.append(f"{prefix}: result.peak_mib must be a finite number >= 0")
-
-        peak_method = res["peak_mib_method"]
-        if peak_method is None:
-            if is_ok or peak is not None:
-                errors.append(f"{prefix}: result.peak_mib_method must be a non-empty string")
-        elif not _is_non_empty_str(peak_method):
+    if res is not None:
+        startup, total = res["startup_seconds"], res["total_seconds"]
+        if is_finite_number(startup) and is_finite_number(total) and startup > total:
+            errors.append(f"{prefix}: result.startup_seconds must be <= result.total_seconds")
+        if not is_ok and res["peak_mib"] is not None and res["peak_mib_method"] is None:
             errors.append(f"{prefix}: result.peak_mib_method must be a non-empty string")
-
-        held_out = res["held_out_loss"]
-        if held_out is None:
-            if is_ok and workload_id in TRAINING_WORKLOADS:
-                errors.append(
-                    f"{prefix}: result.held_out_loss is required for training workload {workload_id}"
-                )
-        elif not _is_finite_number(held_out) or held_out < 0:
-            errors.append(f"{prefix}: result.held_out_loss must be a finite number >= 0 or null")
-
         err_msg = res["error_message"]
         if is_ok and err_msg is not None:
             errors.append(f"{prefix}: result.error_message must be null when status is 'ok'")
-        elif is_failed and not _is_non_empty_str(err_msg):
+        elif is_failed and not is_non_empty_str(err_msg):
             errors.append(
-                f"{prefix}: result.error_message must be a non-empty string when status is {status!r}"
+                f"{prefix}: result.error_message must be a non-empty string when status is {raw_status!r}"
             )
-        elif err_msg is not None and not _is_non_empty_str(err_msg):
-            errors.append(f"{prefix}: result.error_message must be null or a non-empty string")
 
-    # 7. proof
-    if "proof" in record and _check_group_keys(record["proof"], "proof", prefix, errors):
-        proof = record["proof"]
-        for field in ("command", "series_id", "raw_log"):
-            if not _is_non_empty_str(proof[field]):
-                errors.append(f"{prefix}: proof.{field} must be a non-empty string")
-        run_index = proof["run_index"]
-        run_count = proof["run_count"]
-        if not _is_int(run_index) or run_index < 1 or run_index > MAX_RUN_COUNT:
-            errors.append(
-                f"{prefix}: proof.run_index must be an integer between 1 and {MAX_RUN_COUNT}"
-            )
-        if not _is_int(run_count) or run_count < 1 or run_count > MAX_RUN_COUNT:
-            errors.append(
-                f"{prefix}: proof.run_count must be an integer between 1 and {MAX_RUN_COUNT}"
-            )
-        if _is_int(run_index) and _is_int(run_count) and run_index > run_count:
+    series_entry: tuple[str, int, int] | None = None
+    proof = valid_groups.get("proof")
+    if proof is not None:
+        run_index, run_count = proof["run_index"], proof["run_count"]
+        if is_int(run_index) and is_int(run_count) and run_index > run_count:
             errors.append(
                 f"{prefix}: proof.run_index ({run_index}) must be <= proof.run_count ({run_count})"
             )
         if (
-            _is_non_empty_str(proof["series_id"])
-            and _is_int(run_index)
+            is_non_empty_str(proof["series_id"])
+            and is_int(run_index)
             and 1 <= run_index <= MAX_RUN_COUNT
-            and _is_int(run_count)
+            and is_int(run_count)
             and 1 <= run_count <= MAX_RUN_COUNT
             and run_index <= run_count
         ):
             series_entry = (proof["series_id"], run_index, run_count)
 
-    # Defense-in-depth privacy scan across the entire record.
     _check_privacy(
         record,
         prefix,
@@ -805,7 +581,6 @@ def validate_record(
         allowed_keys=frozenset(REQUIRED_GROUPS),
         nested_allowed_keys={g: frozenset(fs) for g, fs in GROUP_FIELDS.items()},
     )
-
     return errors, series_entry
 
 
@@ -829,7 +604,7 @@ def validate_document(
 
     if "schema_version" in data:
         sv = data["schema_version"]
-        if not _is_int(sv) or sv != SCHEMA_VERSION:
+        if not is_int(sv) or sv != SCHEMA_VERSION:
             errors.append(
                 f"schema_version must be integer {SCHEMA_VERSION}, got {type(sv).__name__}"
             )
@@ -848,9 +623,11 @@ def validate_document(
                 errors.extend(rec_errors)
                 if series_entry is not None:
                     series_id, run_index, run_count = series_entry
-                    series_fp: tuple[str, str] | None = None
-                    if not rec_errors:
-                        series_fp = config_fingerprint(rec, include_peak_method=False)
+                    series_fp = (
+                        config_fingerprint(rec, include_peak_method=False)
+                        if not rec_errors
+                        else None
+                    )
                     info = series_state.get(series_id)
                     if info is None:
                         series_state[series_id] = {
@@ -898,27 +675,9 @@ def validate_document(
     return errors
 
 
-def _unique_object(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
-    result: dict[str, Any] = {}
-    for key, value in pairs:
-        if key in result:
-            raise ValueError("duplicate JSON object member")
-        result[key] = value
-    return result
-
-
-def _reject_json_constant(token: str) -> Any:
-    raise ValueError(f"non-standard JSON numeric constant {token!r} is not allowed")
-
-
 def load_results_file(path: Path) -> Any:
     """Parse a JSON file strictly, rejecting duplicate members and NaN/Infinity."""
-    text = path.read_text(encoding="utf-8")
-    return json.loads(
-        text,
-        parse_constant=_reject_json_constant,
-        object_pairs_hook=_unique_object,
-    )
+    return _common.load_json_file(path)
 
 
 def validate_file(
@@ -946,37 +705,21 @@ def validate_file(
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     default_path = Path(__file__).resolve().parent / "results.json"
-    parser = argparse.ArgumentParser(
-        description="Validate benchmark results JSON files against the schema and privacy rules."
-    )
-    parser.add_argument(
-        "files",
-        nargs="*",
-        default=[str(default_path)],
-        help="results JSON file(s) to check (default: benchmarks/results.json)",
-    )
-    parser.add_argument(
-        "--forbid",
-        action="append",
-        default=[],
-        metavar="TEXT",
-        help="additional literal identifier to reject anywhere in a record (repeatable)",
-    )
-    parser.add_argument(
-        "--allow-partial-series",
-        action="store_true",
-        help="allow incomplete proof.series_id run coverage (duplicates and count mismatches still fail)",
-    )
-    parser.add_argument(
-        "--quiet",
-        action="store_true",
-        help="suppress ok status output on stdout",
-    )
+    parser = argparse.ArgumentParser(description="Validate benchmark results JSON files against declarative rules.")
+    parser.add_argument("files", nargs="*", default=[str(default_path)], help="results JSON file(s) to check")
+    parser.add_argument("--forbid", action="append", default=[], metavar="TEXT", help="literal identifier to reject")
+    parser.add_argument("--allow-partial-series", action="store_true", help="allow incomplete proof.series_id coverage")
+    parser.add_argument("--print-schema", action="store_true", help="print declarative schema rules as JSON and exit")
+    parser.add_argument("--quiet", action="store_true", help="suppress ok status output on stdout")
     return parser.parse_args(argv)
 
 
 def main(argv: list[str] | None = None) -> int:
     args = parse_args(argv)
+    if args.print_schema:
+        print(json.dumps(schema_description(), indent=2, ensure_ascii=True, allow_nan=False))
+        return 0
+
     extra_forbidden = tuple(s for s in args.forbid if s)
     require_complete = not args.allow_partial_series
     all_errors: list[str] = []
