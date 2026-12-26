@@ -11,9 +11,10 @@ use crate::WgpuContext;
 use std::collections::BTreeMap;
 
 /// Environment variable read when a context is created, for the size of the
-/// allocator's blocks: `performance`, `memory-usage`, or `MIN-MAX` in MiB
-/// (the first block and the largest one). wgpu keeps a size within 4 to 256
-/// MiB, and halves it for memory the host can see.
+/// allocator's blocks: `memory-usage` (the default: 8 to 64 MiB),
+/// `performance` (128 to 256 MiB), or `MIN-MAX` in MiB (the first block and
+/// the largest one). wgpu keeps a size within 4 to 256 MiB, and halves it for
+/// memory the host can see.
 pub const MEMORY_HINT_ENV: &str = "FERROTENSOR_MEMORY_HINT";
 
 /// Most blocks [`AllocatorView::largest_blocks`] lists.
@@ -26,8 +27,13 @@ const MIB: u64 = 1 << 20;
 
 /// The memory hint for a [`MEMORY_HINT_ENV`] value; unset, empty or invalid
 /// keeps the default.
+///
+/// The default is small blocks. The engine's pool keeps buffers for reuse, so
+/// a training step asks the allocator for next to nothing after its first
+/// step, while the unfilled end of a large block stays reserved for the whole
+/// run.
 fn memory_hint_from_env_value(value: Option<&str>) -> wgpu::MemoryHints {
-    let default = wgpu::MemoryHints::Performance;
+    let default = wgpu::MemoryHints::MemoryUsage;
     let Some(text) = value.map(str::trim).filter(|v| !v.is_empty()) else {
         return default;
     };
@@ -257,7 +263,7 @@ mod tests {
         use wgpu::MemoryHints;
         let hint = memory_hint_from_env_value;
         for unset in [None, Some(""), Some("  "), Some("fast"), Some("64-8")] {
-            assert!(matches!(hint(unset), MemoryHints::Performance), "{unset:?}");
+            assert!(matches!(hint(unset), MemoryHints::MemoryUsage), "{unset:?}");
         }
         assert!(matches!(
             hint(Some("performance")),
