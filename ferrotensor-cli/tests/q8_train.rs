@@ -632,8 +632,8 @@ fn q8_train_refuses_preference_pairs_and_other_weight_formats() {
 
 /// 250 steps in q8-train and in f16-mixed from the same seed on the same
 /// text: every logged loss is a number, both learn, and the held-out losses
-/// are printed side by side. The int8 copies take under a third of their f32
-/// masters.
+/// (of the f16 copies and of the int8 copies) lie within 0.02 of each other.
+/// The int8 copies take under a third of their f32 masters.
 #[test]
 #[ignore = "needs a GPU"]
 fn q8_train_learns_like_f16_mixed_on_a_held_out_text() {
@@ -675,7 +675,7 @@ fn q8_train_learns_like_f16_mixed_on_a_held_out_text() {
     }
     let difference = held[1] - held[0];
     eprintln!("held-out loss after 250 steps, q8-train minus f16-mixed: {difference:+.4}");
-    assert!(difference.abs() < 0.1, "{difference}");
+    assert!(difference.abs() <= 0.02, "{difference}");
 }
 
 /// A q8-train run stopped by Ctrl-C and resumed ends with the very weights of
