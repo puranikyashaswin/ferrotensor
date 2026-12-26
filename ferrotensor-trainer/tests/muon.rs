@@ -18,6 +18,7 @@ use ferrotensor_autograd::{is_muon_param, AdamW, Muon, Optimizer, Tensor};
 use ferrotensor_backend::MemoryCategory;
 use ferrotensor_graph::lfm::Lfm2Model;
 use ferrotensor_graph::model_builder::Lfm2ModelBuilder;
+use ferrotensor_graph::ClassifierHead;
 use ferrotensor_loader::{ModelLoader, WeightsContext};
 use ferrotensor_trainer::Trainer;
 use std::collections::{BTreeSet, HashMap};
@@ -115,6 +116,24 @@ fn routing_of_a_small_transformer_with_a_tied_and_an_untied_head() {
         "self_attn.k_norm",
     ];
     assert_routing(&gpu, untied.path(), &kept_on_adamw(&qwen_norms));
+}
+
+/// The heads of a [`ClassifierHead`] are `[hidden, classes]` matrices, and
+/// their names say they are output heads further up than the last module.
+#[test]
+#[ignore = "needs a GPU"]
+fn every_tensor_of_a_classifier_head_stays_with_adamw() {
+    let gpu = gpu();
+    let head = ClassifierHead::new_seeded(gpu.ctx.clone(), 64, 4, &[1, 5], 7);
+    let named = head.named_params();
+    assert_eq!(named.len(), 4, "a norm and a head for each of two taps");
+    for (name, tensor) in &named {
+        assert!(!is_muon_param(name, &tensor.data.shape), "{name}");
+    }
+    assert_eq!(
+        Muon::new(gpu.engine.clone(), 1e-3, &named).matrix_count(),
+        0
+    );
 }
 
 /// Bytes of optimizer state that one training step leaves, with every base

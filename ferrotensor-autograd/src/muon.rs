@@ -50,15 +50,19 @@ pub fn is_muon_param(name: &str, shape: &[usize]) -> bool {
     if rows < 2 || cols < 2 {
         return false;
     }
-    // The module that holds the tensor: `…self_attn.q_proj.weight` is `q_proj`.
+    // A convolution is told by the module that holds the tensor only: the
+    // projections beside its filters (LFM2's `conv.in_proj`) are hidden
+    // matrices.
     let module = name.rsplit('.').nth(1).unwrap_or("");
-    let excluded_module = matches!(module, "gate" | "head" | "score" | "classifier" | "conv")
-        || module.ends_with("_gate")
-        || module.ends_with("_head")
-        || module.starts_with("conv1d");
-    !excluded_module
+    let convolution = module == "conv" || module.starts_with("conv1d");
+    // Every other kind is told by any part of the name: the module that holds
+    // the weight of `classifier.heads.5.weight` is only its number.
+    !convolution
         && !name.split('.').any(|part| {
-            part.contains("embed")
+            matches!(part, "gate" | "head" | "score" | "classifier")
+                || part.ends_with("_gate")
+                || part.ends_with("_head")
+                || part.contains("embed")
                 || part.contains("norm")
                 || part.contains("router")
                 || part.starts_with("lora_")
@@ -495,10 +499,25 @@ mod tests {
             "model.layers.0.mlp.c_proj.weight",
             "model.layers.0.conv.in_proj.weight",
             "model.layers.0.conv.out_proj.weight",
+            // The gates of expert MLPs are projections, not router gates.
+            "model.layers.0.mlp.experts.3.gate_proj.weight",
+            "model.layers.0.mlp.shared_expert.gate_proj.weight",
             // No model name decides: any other hidden weight is taken too.
             "encoder.blocks.4.ffn.w1.weight",
         ] {
             assert!(is_muon_param(name, &[64, 256]), "{name}");
+        }
+        // Output heads and router gates say what they are further up than the
+        // module that holds the tensor: the heads of `ClassifierHead`, and any
+        // head or gate that is built of layers.
+        for name in [
+            "classifier.heads.5.weight",
+            "classifier.dense.weight",
+            "score.dense.weight",
+            "qa_head.dense.weight",
+            "model.layers.0.mlp.expert_gate.proj.weight",
+        ] {
+            assert!(!is_muon_param(name, &[64, 8]), "{name}");
         }
         for (name, shape) in [
             ("model.embed_tokens.weight", vec![259, 64]),
