@@ -459,7 +459,7 @@ mod gpu {
     use ferrotensor_graph::lfm::Lfm2Model;
     use ferrotensor_loader::tokenizer::{byte_level_tokenizer_json, BYTE_LEVEL_VOCAB_SIZE};
     use ferrotensor_loader::WeightsContext;
-    use ferrotensor_trainer::checkpoint::LoraMetadata;
+    use ferrotensor_trainer::checkpoint::{LoraMetadata, TrainingState};
     use ferrotensor_trainer::pretrain::write_random_llama;
     use ferrotensor_trainer::TrainingExample;
     use std::collections::BTreeMap;
@@ -1186,6 +1186,7 @@ mod gpu {
         let mut args = train_args(&["--model", "m", "--data", "d", "--grad-accum", "8"]);
         let (two, four, eight) = {
             let run = Run {
+                resumed: None,
                 args: &args,
                 base: &base,
                 trainer: &trainer,
@@ -1203,6 +1204,7 @@ mod gpu {
         for (budget, want) in [(two - 1, 1), (four, 4), (eight, 8)] {
             args.memory_budget_mib = Some(budget);
             let run = Run {
+                resumed: None,
                 args: &args,
                 base: &base,
                 trainer: &trainer,
@@ -1236,24 +1238,37 @@ mod gpu {
         (header, bytes[8 + len..].to_vec())
     }
 
-    /// Two steps of `train` on the model and data of `dir`, into `dir/name`.
-    fn train_tiny(dir: &Path, name: &str, per_pass: &str) -> Trained {
-        let out = dir.join(name);
+    /// 8 examples of unlike length for `train` in `dir`.
+    fn write_tiny_data(dir: &Path) {
+        let data: String = (0..8)
+            .map(|i| {
+                let response = "ab ".repeat(1 + i * 3 % 5);
+                format!("{{\"prompt\": \"line {i}:\", \"response\": \"{response}\"}}\n")
+            })
+            .collect();
+        std::fs::write(dir.join("train.jsonl"), data).expect("data");
+    }
+
+    /// The `train` line for `steps` steps on the model and data of `dir` into
+    /// `out`, 4 batches per step.
+    fn tiny_line(dir: &Path, out: &Path, per_pass: &str, steps: &str) -> Vec<String> {
         let text = |path: &Path| path.to_str().expect("utf-8 path").to_string();
-        let line = [
+        [
             "--model",
             &text(dir),
             "--data",
             &text(&dir.join("train.jsonl")),
             "--eval-data",
             &text(&dir.join("train.jsonl")),
+            "--eval-every",
+            "1",
             "--out",
-            &text(&out),
+            &text(out),
             "--no-chat-template",
             "--grad-accum",
             "4",
             "--max-steps",
-            "2",
+            steps,
             "--warmup-steps",
             "0",
             "--lr",
@@ -1262,8 +1277,17 @@ mod gpu {
             "1",
             "--batches-per-pass",
             per_pass,
-        ];
-        let summary = pollster::block_on(crate::train(train_args(&line))).expect("train");
+        ]
+        .map(String::from)
+        .to_vec()
+    }
+
+    fn refs(line: &[String]) -> Vec<&str> {
+        line.iter().map(String::as_str).collect()
+    }
+
+    /// What the run into `out` wrote.
+    fn trained(out: &Path, per_pass: Option<usize>) -> Trained {
         let rows = std::fs::read_to_string(out.join("metrics.jsonl"))
             .expect("metrics.jsonl")
             .lines()
@@ -1275,24 +1299,78 @@ mod gpu {
             .collect();
         let (header, weights) = safetensors_parts(&out.join("lora_adapters.safetensors"));
         Trained {
-            per_pass: summary.batches_per_pass,
+            per_pass,
             rows,
             header,
             weights,
         }
     }
 
+    /// Two steps of `train` on the model and data of `dir`, into `dir/name`.
+    fn train_tiny(dir: &Path, name: &str, per_pass: &str) -> Trained {
+        let out = dir.join(name);
+        let line = tiny_line(dir, &out, per_pass, "2");
+        let summary = pollster::block_on(crate::train(train_args(&refs(&line)))).expect("train");
+        trained(&out, summary.batches_per_pass)
+    }
+
+    /// A run stopped after its first step and resumed takes the batches per
+    /// pass its checkpoint records, not what it would choose, and repeats the
+    /// run that was not stopped bit for bit.
+    #[test]
+    #[ignore = "needs a GPU"]
+    fn a_resumed_run_repeats_the_one_it_continues_at_the_recorded_batches_per_pass() {
+        let dir = model_dir("resume");
+        write_tiny_data(&dir);
+        let run = |out: &Path, per_pass: &str, more: &[&str]| {
+            let mut line = tiny_line(&dir, out, per_pass, "3");
+            line.extend(more.iter().map(|s| s.to_string()));
+            train_args(&refs(&line))
+        };
+        let whole = dir.join("whole");
+        let summary = pollster::block_on(crate::train(run(&whole, "2", &[]))).expect("train");
+        let whole = trained(&whole, summary.batches_per_pass);
+        assert_eq!(whole.per_pass, Some(2));
+
+        // The flag is set, so this run stops after its first step.
+        let out = dir.join("stopped");
+        let flag = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let error = pollster::block_on(crate::train_with_flag(run(&out, "2", &[]), &flag, false))
+            .expect_err("stopped");
+        assert!(
+            error.downcast_ref::<crate::Interrupted>().is_some(),
+            "{error}"
+        );
+        let state = TrainingState::load(out.join("training_state.json")).expect("state");
+        assert_eq!((state.step, state.batches_per_pass), (1, Some(2)));
+
+        // Left to choose, a run of this size takes all 4 batches in a pass.
+        assert_eq!(train_tiny(&dir, "chosen", "auto").per_pass, Some(4));
+        let adapter = out.join("lora_adapters.safetensors");
+        let adapter = adapter.to_str().expect("utf-8 path");
+        let resume = run(&out, "auto", &["--resume", adapter]);
+        let summary = pollster::block_on(crate::train(resume)).expect("resumed");
+        let resumed = trained(&out, summary.batches_per_pass);
+        assert_eq!(resumed.per_pass, Some(2));
+        let later = |run: &Trained| -> Vec<_> {
+            run.rows
+                .iter()
+                .filter(|row| row.0.is_some_and(|step| step > 1))
+                .cloned()
+                .collect()
+        };
+        assert_eq!(later(&resumed).len(), 4, "{:?}", resumed.rows);
+        assert_eq!(later(&resumed), later(&whole));
+        assert_eq!(resumed.header, whole.header);
+        assert!(resumed.weights == whole.weights, "the adapters differ");
+        std::fs::remove_dir_all(&dir).expect("remove the model");
+    }
+
     #[test]
     #[ignore = "needs a GPU"]
     fn a_first_merged_step_that_fails_for_memory_runs_again_with_one_batch_per_pass() {
         let dir = model_dir("fallback");
-        let data: String = (0..8)
-            .map(|i| {
-                let response = "ab ".repeat(1 + i * 3 % 5);
-                format!("{{\"prompt\": \"line {i}:\", \"response\": \"{response}\"}}\n")
-            })
-            .collect();
-        std::fs::write(dir.join("train.jsonl"), data).expect("data");
+        write_tiny_data(&dir);
         let one = train_tiny(&dir, "one", "1");
         assert_eq!(one.per_pass, None);
         assert_eq!(train_tiny(&dir, "merged", "4").per_pass, Some(4));

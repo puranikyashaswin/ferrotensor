@@ -525,10 +525,11 @@ struct TrainArgs {
     /// Batches per optimizer step.
     #[arg(long, default_value_t = 4)]
     grad_accum: usize,
-    /// Batches one forward and backward pass takes, at most --grad-accum. The
-    /// optimizer step is the same; its fewer passes need more GPU memory. auto
-    /// takes what the free memory holds (on finetune, within --memory-mib or
-    /// --vram-mib too), chosen before the first step; 1 turns this off.
+    /// Batches one forward and backward pass takes, at most --grad-accum. An
+    /// optimizer step takes the same sequences; its fewer passes need more GPU
+    /// memory. auto takes what the free memory holds (on finetune, within
+    /// --memory-mib or --vram-mib too), chosen before the first step, and on
+    /// --resume what the resumed run took; 1 turns this off.
     #[arg(long, value_name = "N", default_value = "auto", value_parser = accum_pass::parse_per_pass)]
     batches_per_pass: accum_pass::PerPass,
     /// `--memory-mib` or `--vram-mib` of `finetune` and `pretrain`.
@@ -3096,6 +3097,8 @@ async fn train_with_flag(
     let mut start_step = 0usize;
     // What --keep-best had found when the resumed checkpoint was written.
     let mut resumed_keep: Option<KeepBestState> = None;
+    // The batches per pass of the resumed run, which this one takes too.
+    let mut resumed_per_pass: Option<usize> = None;
     if let (Some(resume), Some(file)) = (&args.resume, &resume_file) {
         ensure_not_empty(file, resume)?;
         check_resume_file(file.metadata.as_ref(), &args.train_modules)
@@ -3168,6 +3171,7 @@ async fn train_with_flag(
                 scaler.load_checkpoint(saved);
             }
             resumed_keep = ckpt.keep_best;
+            resumed_per_pass = Some(ckpt.training_state.batches_per_pass.unwrap_or(1));
             start_step = ckpt.training_state.step;
             args.seed = ckpt.training_state.seed;
             trainer.set_optimizer_steps(start_step);
@@ -3251,6 +3255,8 @@ async fn train_with_flag(
         (None, None) => None,
     };
 
+    // Set once the passes are chosen, so that every checkpoint records them.
+    let recorded_per_pass = std::cell::Cell::new(None);
     // The progress record `monitor` follows, and the first part of a checkpoint.
     let training_state = |step: usize, best: Option<f32>| TrainingState {
         step,
@@ -3270,6 +3276,7 @@ async fn train_with_flag(
         q4_weights: q4_weights.clone(),
         lora_plus_ratio: args.lora_plus_ratio.unwrap_or(1.0),
         precision: args.precision.as_str().to_string(),
+        batches_per_pass: recorded_per_pass.get(),
     };
     // Writes the adapter (or trained weights) to `adapter` with its state
     // files, and the progress record. `adapter` is the adapter path, or with
@@ -3328,6 +3335,7 @@ async fn train_with_flag(
     }
     let per_pass = accum_pass::choose(
         &accum_pass::Run {
+            resumed: resumed_per_pass,
             args: &args,
             base: &base,
             trainer: &trainer,
@@ -3338,6 +3346,7 @@ async fn train_with_flag(
         },
         &mut loader,
     );
+    recorded_per_pass.set((per_pass > 1).then_some(per_pass));
     let mut step = start_step;
     let skip_micro = start_step * micro_per_step;
     let mut micro_seen = 0usize;

@@ -566,6 +566,11 @@ pub struct TrainingState {
     /// before the field existed reads as `f32`.
     #[serde(default = "default_precision")]
     pub precision: String,
+    /// The loader batches each forward and backward pass took
+    /// (`--batches-per-pass`); absent when one. A resume takes the same number,
+    /// so it repeats the run.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub batches_per_pass: Option<usize>,
 }
 
 /// Which frozen base weights a run stored at 4 bits, so it can be repeated.
@@ -614,6 +619,7 @@ impl TrainingState {
             q4_weights: None,
             lora_plus_ratio: 1.0,
             precision: default_precision(),
+            batches_per_pass: None,
         }
     }
 

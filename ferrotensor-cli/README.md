@@ -616,6 +616,9 @@ needs more GPU memory.
 - A size whose attention dispatch would pass 65535 workgroups, or that would
   bind more than the GPU allows, is not taken. A hand-set N is lowered to the
   largest size that fits, and the line on stderr says why.
+- With `--resume`, `auto` takes the number the resumed run took, which its
+  `training_state.json` records as `batches_per_pass` (absent means one), so
+  the resumed run repeats the run it continues.
 - If the first optimizer step in merged passes runs out of GPU memory or loses
   the device, the run starts again with one batch per pass.
 - The loss can differ from one batch per pass in the fourth significant digit:

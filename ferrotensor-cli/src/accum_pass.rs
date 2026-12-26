@@ -8,7 +8,8 @@
 //! attention dropout draws other masks, with the same probability.
 //!
 //! `k` is chosen once, before the first step, from the planner's memory bound
-//! at the largest pass the run's own data order can form.
+//! at the largest pass the run's own data order can form. A checkpoint records
+//! it, and a resumed run takes it, so it repeats the run it continues.
 
 use crate::dpo::Micro;
 use crate::plan::{self, BudgetArgs, BudgetSource, Checkpointing, ModelShape, TrainConfig};
@@ -299,6 +300,8 @@ fn pair_row(pair: &PreferencePair) -> Shape {
 
 /// What the choice reads of a run.
 pub(crate) struct Run<'a> {
+    /// The batches per pass of the run this one resumes from.
+    pub(crate) resumed: Option<usize>,
     pub(crate) args: &'a TrainArgs,
     pub(crate) base: &'a Loaded,
     pub(crate) trainer: &'a Trainer,
@@ -822,17 +825,28 @@ pub(crate) fn choose(run: &Run<'_>, loader: &mut DataLoader<TextDataset>) -> usi
     if accum <= 1 {
         return 1;
     }
-    let say = |k: usize, why: &str| {
-        eprintln!("batches per pass: {k} ({why})");
-        k
+    let say = |k: usize, why: &str| eprintln!("batches per pass: {k} ({why})");
+    // A number that is not this run's to choose: asked for, or taken by the
+    // run it resumes, which it then repeats. With it, why it is taken and what
+    // to call it when it does not fit.
+    let set = match args.batches_per_pass {
+        PerPass::Fixed(n) => Some((
+            n,
+            "set with --batches-per-pass",
+            "asked with --batches-per-pass",
+        )),
+        PerPass::AfterFailure => Some((1, "the first step with more failed", "")),
+        PerPass::Auto => run
+            .resumed
+            .map(|n| (n, "as the resumed run took", "taken by the resumed run")),
     };
-    match args.batches_per_pass {
-        PerPass::Fixed(1) => return say(1, "set with --batches-per-pass"),
-        PerPass::AfterFailure => return say(1, "the first step with more failed"),
-        _ => {}
+    if let Some((1, why, _)) = set {
+        say(1, why);
+        return 1;
     }
     if !run.trainer.model.supports_batching() {
-        return say(1, "this model runs its sequences one at a time");
+        say(1, "this model runs its sequences one at a time");
+        return 1;
     }
     let cap = if args.data.task == Task::Dpo {
         accum.min((MAX_PAIRS_PER_PASS / args.batch_size.max(1)).max(1))
@@ -840,19 +854,20 @@ pub(crate) fn choose(run: &Run<'_>, loader: &mut DataLoader<TextDataset>) -> usi
         accum
     };
     if cap == 1 {
-        return say(1, "a DPO pass takes at most 4 pairs");
+        say(1, "a DPO pass takes at most 4 pairs");
+        return 1;
     }
     let adapter = adapter_report(&run.base.ctx);
     let estimator = Estimator::new(run, adapter.as_ref());
     let worst = largest_passes(run, loader, cap);
-    match args.batches_per_pass {
-        PerPass::Fixed(n) => {
-            let asked = n.min(cap);
-            let (k, refused) = estimator.at_most(&worst, asked);
-            let why = match refused {
-                None => "set with --batches-per-pass".to_string(),
-                Some(refused) => format!("{asked} asked with --batches-per-pass, but {refused}"),
-            };
+    match set {
+        Some((n, why, name)) => {
+            let n = n.min(cap);
+            let (k, refused) = estimator.at_most(&worst, n);
+            match refused {
+                None => say(k, why),
+                Some(refused) => say(k, &format!("{n} {name}, but {refused}")),
+            }
             if let Some(user) = args.memory_budget_mib {
                 match estimator.need(&worst, k) {
                     Ok(need) if need.budget > user => eprintln!(
@@ -864,13 +879,14 @@ pub(crate) fn choose(run: &Run<'_>, loader: &mut DataLoader<TextDataset>) -> usi
                     Err(why) => eprintln!("warning: {why}"),
                 }
             }
-            say(k, &why)
+            k
         }
-        _ => {
+        None => {
             let memory = Memory::read(run, adapter.as_ref());
             let need = |k| estimator.need(&worst, k);
             let (k, why) = pick(&candidates(accum, cap), memory.allowed(), need);
-            say(k, &why)
+            say(k, &why);
+            k
         }
     }
 }
