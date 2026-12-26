@@ -735,6 +735,7 @@ impl WgpuContext {
     }
 
     fn count_op(&self, pending: &mut Pending) {
+        self.memory().note_op();
         pending.ops += 1;
         if pending.ops >= self.max_pending_ops && !pending.held {
             self.submit(pending);

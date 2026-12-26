@@ -44,7 +44,7 @@
 use crate::DType;
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering::Relaxed};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 /// What a GPU buffer is used for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -198,20 +198,33 @@ impl MemorySnapshot {
     }
 }
 
+/// A moment of a recording, in the order the host went through it. Positions
+/// compare in that order.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub struct Position {
+    /// Ops (kernel dispatches, copies and clears) recorded before this moment
+    /// since the recording began, which is the index of the next one. The GPU
+    /// runs ops in this order.
+    pub op: u64,
+    /// Tensor buffers handed out or given back before this moment. No two
+    /// births or deaths have the same.
+    pub event: u64,
+}
+
 /// One tensor buffer in a [`LifetimeLog`].
 ///
-/// Birth and death are places in one sequence, which counts every tensor
-/// buffer handed out or given back since the recording began, from 0. The host
-/// records GPU work in that same order, so two buffers can share memory
-/// exactly when one died before the other was born.
+/// Only the ops from `birth.op` up to but not including `death.op` can touch
+/// the buffer. So for the GPU two buffers can share memory exactly when the
+/// `death.op` of one is at most the `birth.op` of the other. A buffer whose
+/// two ops are equal was in no op.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BufferLife {
     /// When a tensor got the buffer; `None` when that was before the
     /// recording.
-    pub birth: Option<u64>,
+    pub birth: Option<Position>,
     /// When the last reference to the tensor's data dropped; `None` when it
     /// was still alive at the end of the recording.
-    pub death: Option<u64>,
+    pub death: Option<Position>,
     /// Bytes the tensor asked for (after wgpu's rounding).
     pub requested_bytes: u64,
     /// Bytes of the buffer that served it: more than it asked for when the
@@ -246,7 +259,7 @@ struct Recording {
     /// The registry id of the first buffer born during the recording.
     first_id: u64,
     /// Births and deaths so far.
-    clock: u64,
+    events: u64,
     /// Buffers born during the recording; the one with id `i` is at
     /// `i - first_id`.
     born: Vec<BufferLife>,
@@ -258,10 +271,11 @@ struct Recording {
 }
 
 impl Recording {
-    fn tick(&mut self) -> u64 {
-        let now = self.clock;
-        self.clock += 1;
-        now
+    /// The position of a birth or death after `op` ops.
+    fn place(&mut self, op: u64) -> Position {
+        let event = self.events;
+        self.events += 1;
+        Position { op, event }
     }
 
     /// The entry of buffer `id`, unless it was born before the recording.
@@ -272,8 +286,8 @@ impl Recording {
 
     /// Buffer `id` was born: ids are issued one by one under the lock that
     /// guards the recording, so it is the next in `born`.
-    fn birth(&mut self, category: u8, requested: u64, served: u64, pooled: bool) {
-        let birth = self.tick();
+    fn birth(&mut self, op: u64, category: u8, requested: u64, served: u64, pooled: bool) {
+        let birth = self.place(op);
         self.born.push(BufferLife {
             birth: Some(birth),
             death: None,
@@ -284,8 +298,8 @@ impl Recording {
         });
     }
 
-    fn death(&mut self, a: &Allocation) {
-        let death = Some(self.tick());
+    fn death(&mut self, op: u64, a: &Allocation) {
+        let death = Some(self.place(op));
         if let Some(life) = self.born_mut(a.id) {
             life.death = death;
         } else {
@@ -305,7 +319,7 @@ impl Recording {
         let mut buffers = self.earlier;
         buffers.extend(self.born);
 
-        // Bytes that come and go at each place of the sequence.
+        // Bytes that come and go at each position.
         let mut changes = BTreeMap::new();
         let mut live = 0;
         for life in pooled(&buffers) {
@@ -387,6 +401,8 @@ pub struct MemoryTracker {
     detailed: AtomicBool,
     /// Whether the registry holds a recording.
     recording_lifetimes: AtomicBool,
+    /// Ops since that recording began.
+    ops: AtomicU64,
     registry: Mutex<Registry>,
 }
 
@@ -409,6 +425,7 @@ impl Default for MemoryTracker {
             completed: AtomicU64::new(0),
             detailed: AtomicBool::new(false),
             recording_lifetimes: AtomicBool::new(false),
+            ops: AtomicU64::new(0),
             registry: Mutex::new(Registry::default()),
         }
     }
@@ -531,41 +548,47 @@ impl MemoryTracker {
     ///
     /// Record one training step, from before its forward pass to after the
     /// optimizer, to see what a fixed memory plan for that step must hold.
-    #[expect(
-        clippy::unwrap_used,
-        reason = "lock poisoning means another thread panicked while holding the lock"
-    )]
     pub fn record_lifetimes(&self) {
-        let mut reg = self.registry.lock().unwrap();
+        let mut reg = self.registry();
         let total = self.pool_total.load(Relaxed);
         reg.recording = Some(Recording {
             first_id: reg.next_id + 1,
-            clock: 0,
+            events: 0,
             born: Vec::new(),
             earlier: Vec::new(),
             in_use_at_start: total.saturating_sub(self.pool_idle_bytes()),
             peak_held: total,
         });
+        self.ops.store(0, Relaxed);
         self.recording_lifetimes.store(true, Relaxed);
     }
 
     /// Stop recording and return what was recorded; `None` when
     /// [`record_lifetimes`](Self::record_lifetimes) was not called.
-    #[expect(
-        clippy::unwrap_used,
-        reason = "lock poisoning means another thread panicked while holding the lock"
-    )]
     pub fn take_lifetimes(&self) -> Option<LifetimeLog> {
         let recording = {
-            let mut reg = self.registry.lock().unwrap();
+            let mut reg = self.registry();
             self.recording_lifetimes.store(false, Relaxed);
             reg.recording.take()
         };
         recording.map(Recording::finish)
     }
 
+    /// The registry, also after another thread panicked while holding it: its
+    /// counts are then still the best there are.
+    fn registry(&self) -> MutexGuard<'_, Registry> {
+        self.registry.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
     fn is_recording_lifetimes(&self) -> bool {
         self.recording_lifetimes.load(Relaxed)
+    }
+
+    /// The context recorded an op.
+    pub(crate) fn note_op(&self) {
+        if self.is_recording_lifetimes() {
+            self.ops.fetch_add(1, Relaxed);
+        }
     }
 
     /// Bytes of the live tensors' buffers, pool slack included.
@@ -783,7 +806,8 @@ impl MemoryTracker {
             reg.next_id += 1;
             id = reg.next_id;
             if let Some(recording) = reg.recording.as_mut() {
-                recording.birth(category, allocated, physical, !awaits_gpu);
+                let op = self.ops.load(Relaxed);
+                recording.birth(op, category, allocated, physical, !awaits_gpu);
             }
             if detailed {
                 reg.live.insert(
@@ -941,7 +965,7 @@ impl MemoryTracker {
             let mut reg = self.registry.lock().unwrap();
             reg.live.remove(&a.id);
             if let Some(recording) = reg.recording.as_mut() {
-                recording.death(a);
+                recording.death(self.ops.load(Relaxed), a);
             }
         }
         if a.awaits_gpu {
@@ -1006,14 +1030,10 @@ impl MemoryTracker {
     }
 
     /// The pool made a buffer of `size` bytes.
-    #[expect(
-        clippy::unwrap_used,
-        reason = "lock poisoning means another thread panicked while holding the lock"
-    )]
     pub(crate) fn pool_created(&self, size: u64) {
         let total = self.pool_total.fetch_add(size, Relaxed) + size;
         if self.is_recording_lifetimes() {
-            if let Some(recording) = self.registry.lock().unwrap().recording.as_mut() {
+            if let Some(recording) = self.registry().recording.as_mut() {
                 recording.peak_held = recording.peak_held.max(total);
             }
         }
@@ -1405,21 +1425,26 @@ mod tests {
         t.pool_created(1024);
         t.pool_put(1024);
 
+        t.note_op();
         t.record_lifetimes();
         // 0: a 1,000-byte tensor takes the idle 1,024-byte buffer.
         t.pool_take(1024);
         let a = t.allocate(DType::FP32, &[250], 1000, 1000, 1024, false);
+        t.note_op();
         // 1: an upload the pool knows nothing of.
         let upload = t.allocate(DType::FP32, &[16], 64, 64, 64, true);
         // 2: the earlier buffer dies, and the pool lets it go.
         drop(earlier);
         t.pool_let_go(256);
+        t.note_op();
         // 3: a new buffer, born under a scope.
         t.pool_created(2048);
         let g = {
             let _scope = t.scope(MemoryCategory::Gradients);
             t.allocate(DType::FP32, &[500], 2000, 2000, 2048, false)
         };
+        t.note_op();
+        t.note_op();
         // 4 and 5: `a` dies as optimizer state and its buffer serves again.
         a.set_category(MemoryCategory::OptimizerState);
         drop(a);
@@ -1427,14 +1452,17 @@ mod tests {
         t.pool_take(1024);
         let b = t.allocate(DType::FP32, &[256], 1024, 1024, 1024, false);
         b.set_category(MemoryCategory::Loss);
+        t.note_op();
         // 6: the gradient dies.
         drop(g);
         t.pool_put(2048);
         let log = t.take_lifetimes().expect("a recording");
 
+        // `(op, event)`.
+        let at = |place: Option<(u64, u64)>| place.map(|(op, event)| Position { op, event });
         let life = |birth, death, requested_bytes, served_bytes, category, pooled| BufferLife {
-            birth,
-            death,
+            birth: at(birth),
+            death: at(death),
             requested_bytes,
             served_bytes,
             category,
@@ -1445,11 +1473,11 @@ mod tests {
             log,
             LifetimeLog {
                 buffers: vec![
-                    life(None, Some(2), 240, 256, Activations, true),
-                    life(Some(0), Some(4), 1000, 1024, OptimizerState, true),
-                    life(Some(1), None, 64, 64, Other, false),
-                    life(Some(3), Some(6), 2000, 2048, Gradients, true),
-                    life(Some(5), None, 1024, 1024, Loss, true),
+                    life(None, Some((1, 2)), 240, 256, Activations, true),
+                    life(Some((0, 0)), Some((4, 4)), 1000, 1024, OptimizerState, true),
+                    life(Some((1, 1)), None, 64, 64, Other, false),
+                    life(Some((2, 3)), Some((5, 6)), 2000, 2048, Gradients, true),
+                    life(Some((4, 5)), None, 1024, 1024, Loss, true),
                 ],
                 // The gradient and `b`; before that 1,240 and then 3,000.
                 peak_requested_bytes: 2000 + 1024,
@@ -1465,10 +1493,15 @@ mod tests {
         assert_eq!(t.live_bytes(), 1024);
 
         // `b` was born during the first recording, so before the second.
+        t.note_op();
         t.record_lifetimes();
+        t.note_op();
         drop(b);
         let log = t.take_lifetimes().expect("a recording");
-        assert_eq!(log.buffers, [life(None, Some(0), 1024, 1024, Loss, true)]);
+        assert_eq!(
+            log.buffers,
+            [life(None, Some((1, 0)), 1024, 1024, Loss, true)]
+        );
         assert_eq!(log.peak_requested_bytes, 1024);
     }
 

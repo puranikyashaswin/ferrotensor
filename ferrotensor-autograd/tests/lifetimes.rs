@@ -13,7 +13,7 @@
 use std::sync::{Arc, OnceLock};
 
 use ferrotensor_autograd::{checkpoint_with_params, AdamW, Tensor};
-use ferrotensor_backend::memory::LifetimeLog;
+use ferrotensor_backend::memory::{LifetimeLog, Position};
 use ferrotensor_backend::{ComputeEngine, UnifiedTensor, WgpuContext};
 
 const T: usize = 37;
@@ -87,15 +87,16 @@ impl Model {
 
 /// The highest and the last sum of served bytes, from `live` at the start.
 fn replay(log: &LifetimeLog, mut live: u64) -> (u64, u64) {
-    let mut events: Vec<(u64, bool, u64)> = Vec::new();
+    let mut events: Vec<(Position, bool, u64)> = Vec::new();
     for b in &log.buffers {
         events.extend(b.birth.map(|at| (at, true, b.served_bytes)));
         events.extend(b.death.map(|at| (at, false, b.served_bytes)));
     }
-    events.sort_unstable();
-    let places: Vec<u64> = events.iter().map(|e| e.0).collect();
+    events.sort_unstable_by_key(|e| e.0.event);
+    let places: Vec<u64> = events.iter().map(|e| e.0.event).collect();
     let all: Vec<u64> = (0..events.len() as u64).collect();
     assert_eq!(places, all, "one birth or death per place, none missing");
+    assert!(events.is_sorted_by_key(|e| e.0.op), "ops only go up");
     let mut peak = live;
     for (_, born, bytes) in events {
         live = if born { live + bytes } else { live - bytes };
@@ -114,9 +115,18 @@ fn a_recorded_step_replays_to_the_tracked_peak() {
     for step in 0..2 {
         mem.reset_peak();
         let live = mem.live_bytes();
+        let before = ctx.gpu_counters().dispatches;
         mem.record_lifetimes();
         model.step();
+        // The last to be born, after every op of the step.
+        drop(UnifiedTensor::empty(ctx, &[1]));
         let log = mem.take_lifetimes().expect("a recording");
+        let kernels = ctx.gpu_counters().dispatches - before;
+        let last = log.buffers.last().and_then(|b| b.birth).expect("a birth");
+        // The input of each block is a leaf where its backward runs, and the
+        // sum that ends the block copies the gradient of a leaf.
+        let copies = 2;
+        assert_eq!(last.op, kernels + copies, "step {step}");
         assert_eq!(
             replay(&log, live),
             (mem.peak_live_bytes(), mem.live_bytes()),

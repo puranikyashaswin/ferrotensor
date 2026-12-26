@@ -9,7 +9,7 @@
 //! ```
 #![allow(clippy::expect_used)]
 
-use ferrotensor_backend::memory::{BufferLife, LifetimeLog};
+use ferrotensor_backend::memory::{BufferLife, LifetimeLog, Position};
 use ferrotensor_backend::{ComputeEngine, MemoryCategory, UnifiedTensor, WgpuContext};
 
 #[test]
@@ -32,6 +32,8 @@ fn the_log_of_pool_buffers_matches_hand_computed_sizes() {
     drop(earlier);
     // 4,100 bytes do not fit the idle 4,096: a new buffer of 4,608.
     let b = UnifiedTensor::empty(&ctx, &[1025]);
+    engine.silu(&ctx, &src, &a);
+    engine.copy_tensor(&ctx, &src, &a, 0);
     drop(a);
     // 4,000 bytes are served by an idle 4,096.
     let c = {
@@ -40,9 +42,11 @@ fn the_log_of_pool_buffers_matches_hand_computed_sizes() {
     };
     let log = mem.take_lifetimes().expect("a recording");
 
+    // `(op, event)`: one op before `b` was born, a kernel and a copy after it.
+    let at = |place: Option<(u64, u64)>| place.map(|(op, event)| Position { op, event });
     let life = |birth, death, requested_bytes, served_bytes, category| BufferLife {
-        birth,
-        death,
+        birth: at(birth),
+        death: at(death),
         requested_bytes,
         served_bytes,
         category,
@@ -53,10 +57,10 @@ fn the_log_of_pool_buffers_matches_hand_computed_sizes() {
         log,
         LifetimeLog {
             buffers: vec![
-                life(None, Some(1), 4096, 4096, other),
-                life(Some(0), Some(3), 4096, 4096, other),
-                life(Some(2), None, 4100, 4608, other),
-                life(Some(4), None, 4000, 4096, MemoryCategory::Gradients),
+                life(None, Some((1, 1)), 4096, 4096, other),
+                life(Some((0, 0)), Some((3, 3)), 4096, 4096, other),
+                life(Some((1, 2)), None, 4100, 4608, other),
+                life(Some((3, 4)), None, 4000, 4096, MemoryCategory::Gradients),
             ],
             // `a` and `b`.
             peak_requested_bytes: 4096 + 4100,
