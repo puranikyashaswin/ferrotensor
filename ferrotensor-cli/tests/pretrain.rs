@@ -393,6 +393,35 @@ fn an_unknown_optimizer_exits_with_2() {
     );
 }
 
+/// `--muon-lr` needs `--optimizer muon` (spelled `--optim` too) and a rate
+/// above 0; anything else exits with 2 before anything is written.
+#[test]
+fn a_muon_lr_without_muon_or_not_above_zero_exits_with_2() {
+    let dir = common::TempDir::new("pretrain-muon-lr");
+    let corpus = dir.path().join("corpus.txt");
+    std::fs::write(&corpus, SENTENCE.repeat(4)).expect("write corpus");
+    let out = dir.path().join("model");
+    // One step, so that a lost refusal fails here and does not train for long.
+    let alone = pretrain(&corpus, &out, &["--max-steps", "1", "--muon-lr", "0.02"]);
+    assert_eq!(alone.status.code(), Some(2), "{}", text(&alone.stderr));
+    let error = json_error(&alone);
+    assert!(
+        error.contains("--muon-lr needs --optimizer muon"),
+        "{error}"
+    );
+    for value in ["0", "-0.5", "NaN", "inf"] {
+        let extra = ["--max-steps", "1", "--optim", "muon", "--muon-lr", value];
+        let run = pretrain(&corpus, &out, &extra);
+        assert_eq!(run.status.code(), Some(2), "{value}: {}", text(&run.stderr));
+        let error = json_error(&run);
+        assert!(
+            error.contains("--muon-lr must be above 0"),
+            "{value}: {error}"
+        );
+    }
+    assert!(!out.exists(), "nothing is written for invalid input");
+}
+
 /// The 350m shape has 5,472 MiB of weights and optimizer state, so a budget of
 /// 6,000 MiB passes the floor check, and no micro-batch fits it: the plan
 /// refuses with exit code 2 and says what would fit.
@@ -1268,11 +1297,159 @@ fn pretrain_with_muon_and_f16_mixed_lowers_the_loss() {
     let summary = json_of(&run);
     assert_eq!(summary["optimizer"], "muon");
     assert_eq!(summary["precision"], "f16-mixed");
+    assert_eq!(summary["f16_tensors"], 15);
     let first = summary["first_loss"].as_f64().expect("first loss");
     let last = summary["final_loss"].as_f64().expect("final loss");
     eprintln!("muon f16-mixed loss: first logged {first:.4}, final {last:.4}");
     assert!(first > 1.0, "first logged loss {first}");
     assert!(last < 0.5 * first, "first {first}, final {last}");
+}
+
+/// 250 Muon steps in each precision: every step's loss and every saved weight
+/// is finite.
+#[test]
+#[ignore = "needs a GPU"]
+fn pretrain_with_muon_stays_finite_for_250_steps_in_f32_and_f16_mixed() {
+    let dir = common::TempDir::new("pretrain-muon-finite");
+    let corpus = dir.path().join("corpus.txt");
+    std::fs::write(&corpus, SENTENCE.repeat(100)).expect("write corpus");
+    for precision in ["f32", "f16-mixed"] {
+        let model = dir.path().join(precision);
+        let summary = json_of(&pretrain(
+            &corpus,
+            &model,
+            &[
+                "--optimizer",
+                "muon",
+                "--precision",
+                precision,
+                "--max-steps",
+                "250",
+                "--warmup-steps",
+                "20",
+                "--lr",
+                "3e-3",
+                "--log-every",
+                "1",
+            ],
+        ));
+        assert_eq!(summary["optimizer"], "muon", "{precision}");
+        // Under f16-mixed the matmuls did read f16 copies of the weights.
+        let copies = summary["f16_tensors"].as_u64();
+        assert_eq!(
+            copies,
+            (precision == "f16-mixed").then_some(15),
+            "{precision}"
+        );
+        let metrics = std::fs::read_to_string(model.join("metrics.jsonl")).expect("metrics");
+        let losses: Vec<Option<f64>> = metrics
+            .lines()
+            .map(|line| {
+                let row: Value = serde_json::from_str(line).expect("a metrics row");
+                // JSON has no NaN or infinity: such a loss is written null.
+                row["loss"].as_f64()
+            })
+            .collect();
+        assert_eq!(losses.len(), 250, "{precision}");
+        assert!(
+            losses.iter().all(|l| l.is_some_and(f64::is_finite)),
+            "{precision}: {losses:?}"
+        );
+        // The loss scaler skips a step whose gradient is not finite, which the
+        // losses and weights would not show. Only its first fit may skip.
+        if precision == "f16-mixed" {
+            let skipped = summary["loss_scaler"]["skipped_steps"].as_u64();
+            assert!(
+                skipped.is_some_and(|n| n <= 10),
+                "{}",
+                summary["loss_scaler"]
+            );
+        }
+        let bytes = std::fs::read(model.join("model.safetensors")).expect("weights");
+        let weights = safetensors::SafeTensors::deserialize(&bytes).expect("safetensors");
+        for (name, view) in weights.tensors() {
+            assert_eq!(view.dtype(), safetensors::Dtype::F32, "{name}");
+            assert!(
+                view.data()
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .all(|b| f32::from_le_bytes(*b).is_finite()),
+                "{precision}: {name} holds a value that is not finite"
+            );
+        }
+        eprintln!(
+            "muon {precision}: loss {:?} after 250 steps, loss scaler {}",
+            losses.last(),
+            summary["loss_scaler"]
+        );
+    }
+}
+
+/// `train` and `finetune` with `--optim muon` on a model that `pretrain` wrote.
+/// The LoRA factors stay with AdamW, so a LoRA run has no matrix for Muon and
+/// is refused; with --train-modules all the projections step with Muon at its
+/// default rate and the rest with AdamW at the reference's 3e-4.
+#[test]
+#[ignore = "needs a GPU"]
+fn train_and_finetune_with_muon_take_the_projections_and_refuse_a_lora_run() {
+    let dir = common::TempDir::new("train-muon");
+    let corpus = dir.path().join("corpus.txt");
+    std::fs::write(&corpus, SENTENCE.repeat(100)).expect("write corpus");
+    let model = dir.path().join("model");
+    json_of(&pretrain(
+        &corpus,
+        &model,
+        &["--max-steps", "2", "--warmup-steps", "1"],
+    ));
+    let data = dir.path().join("sft.jsonl");
+    let row = "{\"prompt\": \"the quick\", \"response\": \" brown fox\"}\n";
+    std::fs::write(&data, row.repeat(4)).expect("write data");
+    let train = |command: &str, out: &Path, extra: &[&str]| {
+        let mut args = vec![
+            command,
+            "--model",
+            s(&model),
+            "--data",
+            s(&data),
+            "--out",
+            s(out),
+            "--no-chat-template",
+            "--optim",
+            "muon",
+            "--seq-len",
+            "64",
+            "--max-steps",
+            "3",
+            "--json",
+        ];
+        args.extend_from_slice(extra);
+        ferrotensor(&args)
+    };
+
+    for command in ["train", "finetune"] {
+        let lora = train(command, &dir.path().join(format!("{command}-lora")), &[]);
+        assert_eq!(lora.status.code(), Some(2), "{}", text(&lora.stderr));
+        let error = json_error(&lora);
+        assert!(error.contains("--train-modules all"), "{command}: {error}");
+
+        let out = dir.path().join(format!("{command}-all"));
+        let run = train(command, &out, &["--train-modules", "all"]);
+        let stderr = text(&run.stderr);
+        let summary = json_of(&run);
+        // 14 projections in 2 blocks; the output head, two norms per block and
+        // the final norm stay with AdamW. `all` leaves the embedding frozen.
+        assert!(
+            stderr.contains(
+                "optimizer: muon on 14 projection matrices, adamw on 6 other tensors \
+                 (muon lr 0.02, adamw lr 0.0003)"
+            ),
+            "{command}: {stderr}"
+        );
+        let last = summary["final_loss"].as_f64().expect("final loss");
+        assert!(last.is_finite(), "{command}: {summary}");
+        assert!(out.join("trained_weights.safetensors").is_file());
+    }
 }
 
 /// A resume keeps the precision of the first run: the other one is refused

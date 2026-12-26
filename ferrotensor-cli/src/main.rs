@@ -498,8 +498,13 @@ struct TrainArgs {
     /// folder); an adapter without them starts that record empty and says so.
     #[arg(long, value_name = "FILE")]
     resume: Option<PathBuf>,
-    /// Peak learning rate.
-    #[arg(long, default_value_t = 2e-4)]
+    /// Peak learning rate. With --optimizer muon it is that of the AdamW side,
+    /// and its default is then 3e-4.
+    #[arg(
+        long,
+        default_value_t = 2e-4,
+        default_value_if("optimizer", "muon", pretrain::MUON_ADAMW_LR)
+    )]
     lr: f32,
     /// Linear warmup steps before cosine decay to lr/10.
     #[arg(long, default_value_t = 10)]
@@ -536,9 +541,23 @@ struct TrainArgs {
     /// takes the value saved with the optimizer state.
     #[arg(long, default_value_t = pretrain::DEFAULT_ADAM_BETA2, allow_negative_numbers = true)]
     adam_beta2: f32,
-    /// The optimizer; `pretrain` sets it, every other command uses AdamW.
-    #[arg(skip)]
+    /// Optimizer of the trainable weights. `muon` updates the 2-D hidden
+    /// matrices with Muon at --muon-lr and every other parameter with AdamW at
+    /// --lr. A LoRA run has no such matrix (its factors stay with AdamW), so
+    /// `muon` needs --train-modules other than lora, such as all. --resume
+    /// needs the optimizer of the first run.
+    #[arg(
+        long,
+        value_enum,
+        default_value_t = pretrain::OptimizerKind::Adamw,
+        visible_alias = "optim"
+    )]
     optimizer: pretrain::OptimizerKind,
+    /// Learning rate of the hidden matrices with --optimizer muon [default:
+    /// 0.02, that of Muon's reference]. It follows the schedule of --lr. It is
+    /// not saved: pass it again with --resume.
+    #[arg(long, allow_negative_numbers = true)]
+    muon_lr: Option<f32>,
     /// The number format of the matmuls; `pretrain` sets it, every other
     /// command trains in f32.
     #[arg(skip)]
@@ -2702,6 +2721,7 @@ async fn train_with_flag(
         ));
     }
     pretrain::check_adam_beta2(args.adam_beta2)?;
+    pretrain::check_muon_lr(args.optimizer, args.muon_lr)?;
     lora_variants::validate(
         args.rslora,
         args.lora_plus_ratio,
@@ -3017,6 +3037,7 @@ async fn train_with_flag(
                 args.optimizer,
                 base.engine.clone(),
                 args.lr,
+                args.muon_lr,
                 args.weight_decay,
                 args.adam_beta2,
                 &named_params,

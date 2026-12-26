@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- `ferrotensor train` and `finetune` take `--optimizer muon` when base weights train (`--train-modules` other than `lora`), `--optim` is another spelling of `--optimizer` on them and on `pretrain`, and `--muon-lr` (default 0.02) sets the rate of the hidden matrices. `ferrotensor_autograd` gains `MUON_LR` and `Muon::set_muon_lr`, and `ferrotensor_backend` gains `MuonKernels`.
+
+### Changed
+- Muon steps as its author's implementation does: the orthogonalised update times `sqrt(max(1, out / in))` at Muon's own learning rate (0.02 by default), in place of `0.2 * sqrt(max(rows, cols))` at `--lr`. With `--optimizer muon`, `--lr` is now the rate of the AdamW side only and defaults to 3e-4. `muon_scale(inputs, outputs)` now returns `sqrt(max(1, outputs / inputs))`. A saved momentum resumes as before. The Muon figures in `benchmarks/RESULTS.md` were measured with the earlier step.
+- Muon takes every 2-D hidden weight with at least two rows and columns, by its shape and the parts of its name (embeddings, norms, routers, gates, heads, classifiers, convolutions and LoRA factors stay with AdamW), where it took the `model.layers.*_proj` weights only; GPT-2's `mlp.c_fc` is now included.
+- The Muon step reads nothing back from the GPU, holds its Newton-Schulz scratch only during the step, and returns an error from its AdamW side instead of dropping it.
+
 ## [0.7.6] - 2026-12-26
 
 ### Added

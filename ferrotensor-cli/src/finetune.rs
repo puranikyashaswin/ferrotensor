@@ -161,6 +161,7 @@ pub fn run(args: FinetuneArgs, user_set: UserSet) -> Result<()> {
         ));
     }
     crate::pretrain::check_adam_beta2(train_args.adam_beta2)?;
+    crate::pretrain::check_muon_lr(train_args.optimizer, train_args.muon_lr)?;
     crate::lora_variants::validate(
         train_args.rslora,
         train_args.lora_plus_ratio,
