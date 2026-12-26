@@ -358,6 +358,16 @@ pub struct PretrainArgs {
     /// turns it on.
     #[arg(long)]
     checkpoint_blocks: bool,
+    /// Most GPU memory for the logits of lm_head and their gradient. A
+    /// micro-batch that needs more runs the head and the loss in chunks, with
+    /// the same loss and gradients.
+    #[arg(
+        long,
+        value_name = "MIB",
+        default_value_t = crate::DEFAULT_HEAD_MEMORY_MIB,
+        value_parser = clap::value_parser!(u64).range(1..)
+    )]
+    head_memory_mib: u64,
     #[command(flatten)]
     budget: BudgetArgs,
     /// Train although the weights, gradients and optimizer state of the model
@@ -967,6 +977,7 @@ fn plan_settings(
         budget,
         margin: margin_for(adapter),
         tied: !args.no_tie_embeddings,
+        head_bytes: crate::head_memory_bytes(args.head_memory_mib),
         // A resume keeps the saved run's embeddings, so it is offered no switch.
         params: args.params.filter(|_| !args.resume),
     };
@@ -1071,6 +1082,7 @@ fn train_args(args: &PretrainArgs, seq_len: usize, settings: &Settings) -> Train
         sample_prompt: None,
         lite: false,
         checkpoint_blocks: settings.checkpoint_blocks,
+        head_memory_mib: args.head_memory_mib,
         length_bucket: None,
         world_size: 1,
         rank: 0,

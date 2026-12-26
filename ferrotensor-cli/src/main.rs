@@ -64,8 +64,8 @@ use ferrotensor_trainer::checkpoint::{
 use ferrotensor_trainer::peft::{export_peft_adapter, is_peft_adapter_dir, load_peft_adapter};
 use ferrotensor_trainer::pissa;
 use ferrotensor_trainer::{
-    build_sft_example, chunked_head_loss, head_chunk_rows, masked_cross_entropy_from_logits,
-    DataLoader, Dataset, FileGradSyncConfig, GradScaler, PreferencePair, TextDataset, Trainer,
+    build_sft_example, supervised_head_loss, DataLoader, Dataset, FileGradSyncConfig, GradScaler,
+    PreferencePair, TextDataset, Trainer, HEAD_CHUNK_MIN_BYTES,
 };
 use model_id::{open_model, resolve_model};
 use speculate::{decode_speculative, Drafter, NgramDrafter, Plan, SpeculateArgs};
@@ -636,6 +636,16 @@ struct TrainArgs {
     /// measured runs.
     #[arg(long)]
     checkpoint_blocks: bool,
+    /// Most GPU memory for the logits of lm_head and their gradient. A
+    /// micro-batch that needs more runs the head and the loss in chunks, with
+    /// the same loss and gradients. It also bounds the --eval-data loss.
+    #[arg(
+        long,
+        value_name = "MIB",
+        default_value_t = DEFAULT_HEAD_MEMORY_MIB,
+        value_parser = clap::value_parser!(u64).range(1..)
+    )]
+    head_memory_mib: u64,
     /// Pad each micro-batch to a multiple of this many tokens (the padding is
     /// left out of the loss) [default: 32 for a micro-batch of up to two
     /// sequences, the longest sequence for a larger one].
@@ -990,6 +1000,14 @@ fn run(command: Command, matches: &clap::ArgMatches, json: bool) -> Result<Exit>
 // ---------------------------------------------------------------------------
 // Model loading
 
+/// The default of `--head-memory-mib`.
+const DEFAULT_HEAD_MEMORY_MIB: u64 = HEAD_CHUNK_MIN_BYTES >> 20;
+
+/// `--head-memory-mib` in bytes.
+fn head_memory_bytes(mib: u64) -> u64 {
+    mib.saturating_mul(1 << 20)
+}
+
 struct Loaded {
     ctx: Arc<WgpuContext>,
     engine: Arc<ComputeEngine>,
@@ -1005,6 +1023,9 @@ struct Loaded {
     q4: Option<Q4Selection>,
     /// Whether `--q8-weights` stores the linear weights at 8 bits.
     q8: bool,
+    /// Most bytes for the logits of `lm_head` and their gradient in a loss
+    /// that is only measured.
+    head_memory: u64,
 }
 
 async fn load_base(args: &ModelArgs, timing: KernelTiming) -> Result<Loaded> {
@@ -1076,6 +1097,7 @@ async fn load_base_with(args: &ModelArgs, timing: KernelTiming, quiet: bool) -> 
         f16_weights: !args.f32_weights,
         q4,
         q8: args.q8_weights,
+        head_memory: HEAD_CHUNK_MIN_BYTES,
     })
 }
 
@@ -1784,32 +1806,17 @@ async fn score_example(
     model: &Lfm2Model,
     ex: &ferrotensor_trainer::TrainingExample,
 ) -> Result<Option<(f32, usize)>> {
-    // As in training, a head whose logits and gradient would pass 1 GiB
-    // runs over row chunks, so a long example over a large vocabulary
-    // neither fills the GPU nor reads all its logits to the host.
-    let chunk_rows = head_chunk_rows(ex.input_ids.len(), base.config.vocab_size)
-        .filter(|_| model.supports_head_input());
-    Ok(if let Some(chunk_rows) = chunk_rows {
-        let hidden = no_grad(|| model.forward_head_input(&base.engine, &ex.input_ids, None, None))
-            .ok_or("the model gave no hidden states for the chunked evaluation")?;
-        chunked_head_loss(
-            &model.lm_head,
-            &hidden,
-            &ex.target_ids,
-            &ex.loss_mask,
-            chunk_rows,
-            &base.engine,
-        )?
-    } else {
-        let logits = no_grad(|| model.forward(&base.engine, &ex.input_ids, 0, None, None));
-        let host = logits.data.to_vec(&base.ctx).await?;
-        masked_cross_entropy_from_logits(
-            &host,
-            base.config.vocab_size,
-            &ex.target_ids,
-            &ex.loss_mask,
-        )
-    })
+    // As in training, only the supervised positions reach the head, in chunks
+    // within the head memory bound, so no example holds its whole logits on
+    // the GPU or reads them to the host.
+    Ok(supervised_head_loss(
+        model,
+        &base.engine,
+        &ex.input_ids,
+        &ex.target_ids,
+        &ex.loss_mask,
+        base.head_memory,
+    )?)
 }
 
 /// Scores held-out preference pairs during `train --task dpo`, prints the
@@ -2821,7 +2828,8 @@ async fn train_with_flag(
         (None, None)
     };
 
-    let base = load_base(&args.model, profile_report::kernel_timing(args.profile)).await?;
+    let mut base = load_base(&args.model, profile_report::kernel_timing(args.profile)).await?;
+    base.head_memory = head_memory_bytes(args.head_memory_mib);
     let (mut dataset, pairs, eval_ds, eval_pairs) = if dpo_task {
         let pairs = match &dpo_records {
             Some(records) => dpo::build_pairs(records, &args.data, &base.tokenizer, &base.config)?,
@@ -3101,6 +3109,7 @@ async fn train_with_flag(
         .with_grad_accum_steps(micro_per_step)
         .with_clip_grad_norm(args.grad_clip)
         .with_lr_scheduler(Box::new(scheduler))
+        .with_head_memory_limit(base.head_memory)
         .with_deferred_loss_readback();
     if let Some(tokens) = args.length_bucket {
         trainer = trainer.with_length_bucket(usize::try_from(tokens).unwrap_or(usize::MAX));

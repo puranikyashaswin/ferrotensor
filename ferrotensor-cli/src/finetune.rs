@@ -58,6 +58,8 @@ fn pinned(args: &TrainArgs, user_set: UserSet) -> Result<Pinned> {
             .then(|| positive(args.batch_size, "--batch-size"))
             .transpose()?,
         checkpointing: args.checkpoint_blocks.then_some(Checkpointing::Blocks),
+        head_bytes: (args.head_memory_mib != crate::DEFAULT_HEAD_MEMORY_MIB)
+            .then(|| crate::head_memory_bytes(args.head_memory_mib)),
     })
 }
 
@@ -290,6 +292,7 @@ mod tests {
             lora_rank: 8,
             precision: Precision::F16,
             checkpointing,
+            head_bytes: ferrotensor_trainer::HEAD_CHUNK_MIN_BYTES,
         }
     }
 
@@ -398,8 +401,13 @@ mod tests {
                 seq_len: NonZeroUsize::new(128),
                 batch_size: NonZeroUsize::new(2),
                 checkpointing: None,
+                head_bytes: None,
             }
         );
+        // A head bound of the user's own reaches the estimate.
+        let (args, user_set) = parse(&["--head-memory-mib", "64"]);
+        let bound = pinned(&args, user_set).expect("pinned").head_bytes;
+        assert_eq!(bound, Some(64 << 20));
         // SmolLM2-135M on 100,000 MiB would get seq 256 and batch 8 unpinned.
         let shape = plan::ModelShape::documented()[0].clone();
         let chosen = plan::choose(&shape, 100_000, Precision::F16, 8, pins).config;

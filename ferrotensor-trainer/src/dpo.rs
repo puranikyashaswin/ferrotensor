@@ -8,23 +8,31 @@
 //! `-log sigmoid(beta * ((pi_chosen - ref_chosen) - (pi_rejected - ref_rejected)))`,
 //! averaged over the pairs. [`Trainer::train_dpo`] runs it with the
 //! trainer's accumulation, clipping, schedule and optimizer, and
-//! [`eval_dpo`] scores held-out pairs.
+//! [`eval_dpo`] scores held-out pairs. Both run `lm_head` on the response
+//! positions alone, over chunks of rows whose logits and gradient stay within
+//! the head memory bound (see [`Trainer::with_head_memory_limit`]).
 
 use crate::data::PreferencePair;
-use crate::{memory, padded_length, refuse_q8_trainable, StepStats, TrainError, Trainer};
+use crate::head_loss::{chunked_row_losses, head_bytes_bound, no_head_input, run_chunked_head};
+use crate::{
+    ce_loss_tensor, head_chunk_rows_within, memory, padded_length, refuse_q8_trainable, HeadRows,
+    StepStats, TrainError, Trainer, HEAD_CHUNK_MIN_BYTES,
+};
 use ferrotensor_autograd::{no_grad, without_adapters, AutogradNode, Tensor};
 use ferrotensor_backend::{
     ComputeEngine, MemoryCategory, UnifiedTensor, WgpuContext, MASKED_CE_SKIP,
 };
 use ferrotensor_graph::lfm::Lfm2Model;
+use ferrotensor_graph::Linear;
+use std::ops::Range;
 use std::sync::Arc;
 
 /// The DPO temperature used when none is given.
 pub const DEFAULT_BETA: f32 = 0.1;
 
 /// The most pairs that run through the model in one forward pass: each pair
-/// is two sequences with full logits, so a longer accumulation window is
-/// split into passes of this many pairs.
+/// is two sequences whose activations are kept for backward, so a longer
+/// accumulation window is split into passes of this many pairs.
 pub const MAX_PAIRS_PER_PASS: usize = 4;
 
 /// Policy logits of one forward pass, with the targets and loss mask of
@@ -170,13 +178,16 @@ pub fn sequence_log_probs(
 ///
 /// `rows` must be equally long; `target_ids` and `loss_mask` hold one entry
 /// per row position, rows one after another. An all-attention model runs
-/// them as one batch, other models one at a time.
+/// them as one batch, other models one at a time. Only the scored positions
+/// reach `lm_head`, over chunks of rows whose logits and gradient stay within
+/// `head_memory_limit` bytes.
 fn log_probs_of_rows(
     model: &Lfm2Model,
     engine: &ComputeEngine,
     rows: &[&[u32]],
     target_ids: &[u32],
     loss_mask: &[u8],
+    head_memory_limit: u64,
 ) -> Result<Vec<(f64, usize)>, TrainError> {
     let seq_len = rows.first().map_or(0, |r| r.len());
     if seq_len == 0
@@ -188,27 +199,69 @@ fn log_probs_of_rows(
             "the rows to score are empty, differ in length or do not match their targets".into(),
         ));
     }
-    if rows.len() > 1 && model.supports_batching() {
-        let logits = model.forward_batch(engine, rows);
-        return sequence_log_probs(&logits, target_ids, loss_mask, rows.len(), engine);
-    }
+    let per_pass = if rows.len() > 1 && model.supports_batching() {
+        rows.len()
+    } else {
+        1
+    };
+    let vocab = model.lm_head.out_features();
     let mut out = Vec::with_capacity(rows.len());
-    for (i, row) in rows.iter().enumerate() {
-        let span = i * seq_len..(i + 1) * seq_len;
-        let logits = model.forward(engine, row, 0, None, None);
-        out.extend(sequence_log_probs(
-            &logits,
+    for (i, pass) in rows.chunks(per_pass).enumerate() {
+        let span = i * per_pass * seq_len..(i * per_pass + pass.len()) * seq_len;
+        let scored = HeadRows::scored(
             &target_ids[span.clone()],
             &loss_mask[span],
-            1,
-            engine,
-        )?);
+            pass.len(),
+            vocab,
+        )
+        .ok_or_else(no_response)?;
+        let n = scored.positions.len();
+        if n == 0 {
+            out.extend(pass.iter().map(|_| (0.0, 0)));
+            continue;
+        }
+        let hidden = scored_hidden(model, engine, pass, None, &scored.positions)?;
+        let limit = head_bytes_bound(&hidden.ctx, head_memory_limit);
+        let chunk_rows = head_chunk_rows_within(n, vocab, limit).unwrap_or(n);
+        let row_loss =
+            chunked_row_losses(&model.lm_head, &hidden, &scored.targets, chunk_rows, engine)?;
+        let losses = pollster::block_on(row_loss.to_vec(&hidden.ctx))
+            .map_err(|e| TrainError(format!("reading the log-probabilities failed: {e:?}")))?;
+        out.extend(
+            scored
+                .ranges
+                .iter()
+                .map(|r| (log_prob(&losses[r.clone()]), r.len())),
+        );
     }
     Ok(out)
 }
 
+/// The hidden states `lm_head` takes for the scored `positions` of one forward
+/// pass over `rows`: one sequence, or a batch.
+fn scored_hidden(
+    model: &Lfm2Model,
+    engine: &ComputeEngine,
+    rows: &[&[u32]],
+    dropout_seed: Option<u64>,
+    positions: &[u32],
+) -> Result<Tensor, TrainError> {
+    match rows {
+        [row] => model.forward_head_input(engine, row, dropout_seed, Some(positions)),
+        _ => model.forward_batch_head_input(engine, rows, dropout_seed, Some(positions)),
+    }
+    .ok_or_else(no_head_input)
+}
+
+/// A sequence's log-probability from the losses of its scored rows.
+fn log_prob(losses: &[f32]) -> f64 {
+    -losses.iter().map(|&l| f64::from(l)).sum::<f64>()
+}
+
 /// Log-probability of each of `rows` under the reference model: `model`
-/// with its LoRA adapters switched off, run without recording a graph.
+/// with its LoRA adapters switched off, run without recording a graph. The
+/// logits of the head are formed in chunks under the default bound,
+/// [`HEAD_CHUNK_MIN_BYTES`].
 ///
 /// `rows` must be equally long; `target_ids` and `loss_mask` hold one entry
 /// per row position, rows one after another.
@@ -223,7 +276,37 @@ pub fn reference_log_probs(
     target_ids: &[u32],
     loss_mask: &[u8],
 ) -> Result<Vec<(f64, usize)>, TrainError> {
-    no_grad(|| without_adapters(|| log_probs_of_rows(model, engine, rows, target_ids, loss_mask)))
+    reference_within(
+        model,
+        engine,
+        rows,
+        target_ids,
+        loss_mask,
+        HEAD_CHUNK_MIN_BYTES,
+    )
+}
+
+/// [`reference_log_probs`] under the head memory bound `head_memory_limit`.
+fn reference_within(
+    model: &Lfm2Model,
+    engine: &ComputeEngine,
+    rows: &[&[u32]],
+    target_ids: &[u32],
+    loss_mask: &[u8],
+    head_memory_limit: u64,
+) -> Result<Vec<(f64, usize)>, TrainError> {
+    no_grad(|| {
+        without_adapters(|| {
+            log_probs_of_rows(
+                model,
+                engine,
+                rows,
+                target_ids,
+                loss_mask,
+                head_memory_limit,
+            )
+        })
+    })
 }
 
 /// Log-probability of each of `rows` under the policy: `model` with its
@@ -240,7 +323,16 @@ pub fn policy_log_probs(
     target_ids: &[u32],
     loss_mask: &[u8],
 ) -> Result<Vec<(f64, usize)>, TrainError> {
-    no_grad(|| log_probs_of_rows(model, engine, rows, target_ids, loss_mask))
+    no_grad(|| {
+        log_probs_of_rows(
+            model,
+            engine,
+            rows,
+            target_ids,
+            loss_mask,
+            HEAD_CHUNK_MIN_BYTES,
+        )
+    })
 }
 
 /// The DPO loss of one pair from its four sequence log-probabilities.
@@ -420,45 +512,8 @@ pub fn dpo_loss(
                 .map(|seq| -seq.iter().map(|&l| l as f64).sum::<f64>()),
         );
     }
-    let sequences = log_probs.len();
-    if sequences == 0 || !sequences.is_multiple_of(2) {
-        return Err(TrainError(format!(
-            "{sequences} sequences do not make up preference pairs"
-        )));
-    }
-    if reference.len() != sequences {
-        return Err(TrainError(format!(
-            "{} reference log-probabilities for {sequences} sequences",
-            reference.len()
-        )));
-    }
-    if tokens.contains(&0) {
-        return Err(TrainError(
-            "a preference pair has no response token to score".into(),
-        ));
-    }
-
-    let pairs = sequences / 2;
-    let beta = beta as f64;
-    let mut stats = Vec::with_capacity(pairs);
-    // d loss / d logp of each sequence, for the mean over pairs.
-    let mut d_log_prob = Vec::with_capacity(sequences);
-    for i in 0..pairs {
-        let (c, r) = (2 * i, 2 * i + 1);
-        let loss = pair_loss(
-            (log_probs[c], log_probs[r]),
-            (reference[c], reference[r]),
-            beta,
-        );
-        d_log_prob.push(loss.grad_chosen / pairs as f64);
-        d_log_prob.push(-loss.grad_chosen / pairs as f64);
-        stats.push(DpoPairStats {
-            loss,
-            policy_chosen: log_probs[c],
-            policy_rejected: log_probs[r],
-            tokens: tokens[c] + tokens[r],
-        });
-    }
+    let (stats, d_log_prob) = score_pairs(&log_probs, &tokens, reference, beta)?;
+    let pairs = stats.len();
 
     let mut first_seq = 0;
     let mut grads = Vec::with_capacity(passes.len());
@@ -490,6 +545,185 @@ pub fn dpo_loss(
         value,
         pairs: stats,
     })
+}
+
+/// The stats of each pair from the log-probabilities of the sequences (chosen
+/// and rejected alternating) under the policy and the reference, and
+/// `d (mean loss) / d logp` of each sequence. `tokens` are the scored
+/// positions of each sequence.
+fn score_pairs(
+    log_probs: &[f64],
+    tokens: &[usize],
+    reference: &[f64],
+    beta: f32,
+) -> Result<(Vec<DpoPairStats>, Vec<f64>), TrainError> {
+    let sequences = log_probs.len();
+    if sequences == 0 || !sequences.is_multiple_of(2) {
+        return Err(TrainError(format!(
+            "{sequences} sequences do not make up preference pairs"
+        )));
+    }
+    if reference.len() != sequences {
+        return Err(TrainError(format!(
+            "{} reference log-probabilities for {sequences} sequences",
+            reference.len()
+        )));
+    }
+    if tokens.contains(&0) {
+        return Err(no_response());
+    }
+
+    let pairs = sequences / 2;
+    let beta = beta as f64;
+    let mut stats = Vec::with_capacity(pairs);
+    // d loss / d logp of each sequence, for the mean over pairs.
+    let mut d_log_prob = Vec::with_capacity(sequences);
+    for i in 0..pairs {
+        let (c, r) = (2 * i, 2 * i + 1);
+        let loss = pair_loss(
+            (log_probs[c], log_probs[r]),
+            (reference[c], reference[r]),
+            beta,
+        );
+        d_log_prob.push(loss.grad_chosen / pairs as f64);
+        d_log_prob.push(-loss.grad_chosen / pairs as f64);
+        stats.push(DpoPairStats {
+            loss,
+            policy_chosen: log_probs[c],
+            policy_rejected: log_probs[r],
+            tokens: tokens[c] + tokens[r],
+        });
+    }
+    Ok((stats, d_log_prob))
+}
+
+/// The scored positions of each forward pass over `per_pass` sequences of
+/// `seq_len` tokens, or the error for a sequence that has none.
+fn scored_passes(
+    targets: &[u32],
+    masks: &[u8],
+    seq_len: usize,
+    per_pass: usize,
+    vocab: usize,
+) -> Result<Vec<HeadRows>, TrainError> {
+    if seq_len == 0 {
+        return Err(no_response());
+    }
+    let span = per_pass.max(1) * seq_len;
+    targets
+        .chunks(span)
+        .zip(masks.chunks(span))
+        .map(|(t, m)| {
+            HeadRows::scored(t, m, t.len() / seq_len, vocab)
+                .filter(|h| h.ranges.iter().all(|r| !r.is_empty()))
+                .ok_or_else(no_response)
+        })
+        .collect()
+}
+
+/// Whether any tensor of `head` takes a gradient.
+fn head_trains(head: &Linear) -> bool {
+    head.weight.requires_grad
+        || head.bias.as_ref().is_some_and(|b| b.requires_grad)
+        || head
+            .lora
+            .as_ref()
+            .is_some_and(|l| l.a.requires_grad || l.b.requires_grad)
+}
+
+/// Multiplies the rows of each of `ranges` of `grad` (`[rows, width]`) by its
+/// weight, in place.
+fn scale_rows(
+    ctx: &WgpuContext,
+    grad: &UnifiedTensor,
+    ranges: &[Range<usize>],
+    weights: &[f32],
+    engine: &ComputeEngine,
+) {
+    let width = grad.shape.last().copied().unwrap_or(1);
+    let row_bytes = width * std::mem::size_of::<f32>();
+    for (range, &weight) in ranges.iter().zip(weights) {
+        let rows = UnifiedTensor::empty(ctx, &[range.len(), width]);
+        let (at, bytes) = (range.start * row_bytes, range.len() * row_bytes);
+        engine.copy_tensor_slice(ctx, grad, at, &rows, 0, bytes);
+        engine.gradient_scale(ctx, &rows, weight);
+        engine.copy_tensor_slice(ctx, &rows, 0, grad, at, bytes);
+    }
+}
+
+/// The stats of the pairs of `passes` (the hidden states and scored positions
+/// of each forward pass, whose sequences taken in order alternate chosen and
+/// rejected) and `d (seed * mean loss) / d hidden` of each pass. `lm_head` and
+/// the loss run over chunks of rows whose logits and gradient stay within
+/// `limit` bytes, and the gradients of a head that trains are added here.
+fn head_dpo_grads(
+    head: &Linear,
+    passes: &[(Tensor, HeadRows)],
+    reference: &[f64],
+    beta: f32,
+    seed: f32,
+    limit: u64,
+    engine: &ComputeEngine,
+) -> Result<(Vec<DpoPairStats>, Vec<UnifiedTensor>), TrainError> {
+    let vocab = head.out_features();
+    let chunk_rows = |n: usize| head_chunk_rows_within(n, vocab, limit).unwrap_or(n);
+    // A head that does not train runs once. Its gradient to the hidden states
+    // is linear in the row weights, so it runs with weight 1 and each
+    // sequence's rows are scaled when the log-probabilities are known. A head
+    // that trains adds its own gradients as it runs, so it needs the final
+    // weights, and the log-probabilities come first.
+    let trains = head_trains(head);
+    let mut unit_grads = Vec::with_capacity(passes.len());
+    let mut row_losses = Vec::with_capacity(passes.len());
+    for (hidden, rows) in passes {
+        let n = rows.positions.len();
+        if trains {
+            let losses = chunked_row_losses(head, hidden, &rows.targets, chunk_rows(n), engine)?;
+            row_losses.push(losses);
+            unit_grads.push(None);
+        } else {
+            let unit = rows.weighted(|_| 1.0);
+            let ce = run_chunked_head(head, hidden, unit, chunk_rows(n), engine)?;
+            row_losses.push(ce.row_loss);
+            unit_grads.push(Some(ce.grad));
+        }
+    }
+    let ctx = &head.weight.ctx;
+    let refs: Vec<&UnifiedTensor> = row_losses.iter().collect();
+    let losses = pollster::block_on(UnifiedTensor::read_many(ctx, &refs))
+        .map_err(|e| TrainError(format!("reading the log-probabilities failed: {e:?}")))?;
+    let mut log_probs = Vec::new();
+    let mut tokens = Vec::new();
+    for ((_, rows), losses) in passes.iter().zip(&losses) {
+        log_probs.extend(rows.ranges.iter().map(|r| log_prob(&losses[r.clone()])));
+        tokens.extend(rows.ranges.iter().map(|r| r.len()));
+    }
+    let (pairs, d_log_prob) = score_pairs(&log_probs, &tokens, reference, beta)?;
+
+    let mut first_seq = 0;
+    let mut grads = Vec::with_capacity(passes.len());
+    for ((hidden, rows), unit) in passes.iter().zip(unit_grads) {
+        // The weight of a row is `-d loss / d logp` of its sequence, as in
+        // [`row_weights`], times the seed.
+        let d_log_prob = &d_log_prob[first_seq..first_seq + rows.ranges.len()];
+        first_seq += rows.ranges.len();
+        let weight = |s: usize| -d_log_prob[s] as f32 * seed;
+        grads.push(match unit {
+            Some(grad) => {
+                if hidden.requires_grad {
+                    let weights: Vec<f32> = (0..rows.ranges.len()).map(weight).collect();
+                    scale_rows(ctx, &grad, &rows.ranges, &weights, engine);
+                }
+                grad
+            }
+            None => {
+                let n = rows.positions.len();
+                let spec = rows.weighted(weight);
+                run_chunked_head(head, hidden, spec, chunk_rows(n), engine)?.grad
+            }
+        });
+    }
+    Ok((pairs, grads))
 }
 
 /// Result of one preference pair in [`Trainer::train_dpo`] or [`eval_dpo`].
@@ -639,12 +873,40 @@ pub fn eval_dpo(
     length_bucket: usize,
     pairs_per_pass: usize,
 ) -> Result<Vec<DpoStats>, TrainError> {
+    eval_dpo_within(
+        model,
+        engine,
+        pairs,
+        beta,
+        length_bucket,
+        pairs_per_pass,
+        HEAD_CHUNK_MIN_BYTES,
+    )
+}
+
+/// [`eval_dpo`] with the logits of `lm_head` and their gradient bounded to
+/// `head_memory_limit` bytes (see [`Trainer::with_head_memory_limit`]).
+///
+/// # Errors
+///
+/// As [`eval_dpo`].
+pub fn eval_dpo_within(
+    model: &Lfm2Model,
+    engine: &ComputeEngine,
+    pairs: &[PreferencePair],
+    beta: f32,
+    length_bucket: usize,
+    pairs_per_pass: usize,
+    head_memory_limit: u64,
+) -> Result<Vec<DpoStats>, TrainError> {
     let mut out = Vec::with_capacity(pairs.len());
     for chunk in pairs.chunks(pairs_per_pass.max(1)) {
         let padded = PaddedPairs::new(chunk, length_bucket);
         let rows = padded.rows();
-        let reference = reference_log_probs(model, engine, &rows, &padded.targets, &padded.masks)?;
-        let policy = policy_log_probs(model, engine, &rows, &padded.targets, &padded.masks)?;
+        let (targets, masks) = (&padded.targets, &padded.masks);
+        let reference = reference_within(model, engine, &rows, targets, masks, head_memory_limit)?;
+        let policy =
+            no_grad(|| log_probs_of_rows(model, engine, &rows, targets, masks, head_memory_limit))?;
         for (p, r) in policy.chunks(2).zip(reference.chunks(2)) {
             let (Some(pc), Some(pr), Some(rc), Some(rr)) =
                 (p.first(), p.get(1), r.first(), r.get(1))
@@ -712,82 +974,74 @@ impl Trainer {
     ) -> Result<Vec<DpoStats>, TrainError> {
         let padded = PaddedPairs::new(chunk, self.length_bucket);
         let rows = padded.rows();
-        let (targets, masks, padded_len) = (&padded.targets, &padded.masks, padded.padded_len);
+        let (targets, masks) = (&padded.targets, &padded.masks);
+        let per_pass = if rows.len() > 1 && self.model.supports_batching() {
+            rows.len()
+        } else {
+            1
+        };
+        // The head and the loss run on the response positions alone.
+        let vocab = self.model.lm_head.out_features();
+        let scored = scored_passes(targets, masks, padded.padded_len, per_pass, vocab)?;
 
         let reference: Vec<f64> = {
             let _tag = self.ctx.memory().scope(MemoryCategory::Activations);
-            reference_log_probs(&self.model, &self.engine, &rows, targets, masks)?
-                .into_iter()
-                .map(|(log_prob, _)| log_prob)
-                .collect()
+            reference_within(
+                &self.model,
+                &self.engine,
+                &rows,
+                targets,
+                masks,
+                self.head_memory_limit,
+            )?
+            .into_iter()
+            .map(|(log_prob, _)| log_prob)
+            .collect()
         };
 
         let dropout_seed = Some(self.attention_dropout_seed());
-        let batched = rows.len() > 1 && self.model.supports_batching();
-        let logits: Vec<Tensor> = {
+        let passes: Vec<(Tensor, HeadRows)> = {
             let _tag = self.ctx.memory().scope(MemoryCategory::Activations);
-            if batched {
-                vec![self
-                    .model
-                    .forward_batch_with_dropout(&self.engine, &rows, dropout_seed)]
-            } else {
-                rows.iter()
-                    .map(|row| {
-                        self.model.forward_with_dropout(
-                            &self.engine,
-                            row,
-                            0,
-                            None,
-                            None,
-                            dropout_seed,
-                        )
-                    })
-                    .collect()
-            }
-        };
-        for l in &logits {
-            memory::tag_loss(l);
-        }
-        let tag = self.ctx.memory().scope(MemoryCategory::Loss);
-        let scored: Vec<ScoredRows<'_>> = if batched {
-            vec![ScoredRows {
-                logits: &logits[0],
-                target_ids: targets,
-                loss_mask: masks,
-                sequences: rows.len(),
-            }]
-        } else {
-            logits
-                .iter()
-                .enumerate()
-                .map(|(i, l)| ScoredRows {
-                    logits: l,
-                    target_ids: &targets[i * padded_len..(i + 1) * padded_len],
-                    loss_mask: &masks[i * padded_len..(i + 1) * padded_len],
-                    sequences: 1,
+            rows.chunks(per_pass)
+                .zip(scored)
+                .map(|(pass, s)| {
+                    let hidden =
+                        scored_hidden(&self.model, &self.engine, pass, dropout_seed, &s.positions)?;
+                    Ok((hidden, s))
                 })
-                .collect()
+                .collect::<Result<_, TrainError>>()?
         };
-        let loss = dpo_loss(&scored, &reference, beta, &self.engine)?;
 
-        // dpo_loss is the mean over this chunk; the window's update is the
+        // The loss is the mean over this chunk; the window's update is the
         // mean over grad_accum_steps pairs.
         let mut seed = chunk.len() as f32 / self.grad_accum_steps as f32;
         if let Some(scaler) = self.scaler.as_ref() {
             seed *= scaler.scale_factor();
         }
-        *loss.tensor.grad.borrow_mut() = Some(UnifiedTensor::new(&self.ctx, &[seed], &[1]));
+        let tag = self.ctx.memory().scope(MemoryCategory::Loss);
+        let limit = head_bytes_bound(&self.ctx, self.head_memory_limit);
+        let (pairs, grads) = head_dpo_grads(
+            &self.model.lm_head,
+            &passes,
+            &reference,
+            beta,
+            seed,
+            limit,
+            &self.engine,
+        )?;
         {
             let _tag = self.ctx.memory().scope(MemoryCategory::BackwardScratch);
-            loss.tensor.backward(&self.engine);
-            memory::tag_gradients(train_params);
-            for l in &logits {
-                memory::tag_loss(l);
+            for ((hidden, _), grad) in passes.iter().zip(grads) {
+                // The gradient already carries the seed, and nothing reads the
+                // value of the loss node.
+                let value = UnifiedTensor::new(&self.ctx, &[0.0], &[1]);
+                ce_loss_tensor(hidden, grad, value, Some(1.0)).backward(&self.engine);
             }
+            memory::tag_gradients(train_params);
         }
         drop(tag);
 
-        let mut out: Vec<DpoStats> = loss.pairs.iter().map(DpoStats::from_pair).collect();
+        let mut out: Vec<DpoStats> = pairs.iter().map(DpoStats::from_pair).collect();
 
         self.step_in_accum += chunk.len();
         if self.step_in_accum >= self.grad_accum_steps {
@@ -1009,5 +1263,181 @@ mod tests {
         assert!((m.rewards_rejected - 0.5).abs() < 1e-12, "{m:?}");
         assert!((m.loss - 0.5).abs() < 1e-12, "{m:?}");
         assert!(DpoMeans::of(&[]).is_none());
+    }
+
+    const WIDTH: usize = 16;
+    const CLASSES: usize = 50;
+    const SEQ_LEN: usize = 13;
+
+    /// Deterministic values in `[-1, 1)`.
+    fn values(n: usize, seed: usize) -> Vec<f32> {
+        (0..n)
+            .map(|i| ((i * 7919 + seed * 104_729) % 2003) as f32 / 1001.5 - 1.0)
+            .collect()
+    }
+
+    /// A frozen head, or a trained one with a bias and a LoRA adapter.
+    fn test_head(ctx: &Arc<WgpuContext>, trains: bool) -> Linear {
+        let leaf = |data: Vec<f32>, shape: &[usize]| {
+            let data = UnifiedTensor::new(ctx, &data, shape);
+            if trains {
+                Tensor::new(ctx.clone(), data)
+            } else {
+                Tensor::frozen(ctx.clone(), data)
+            }
+        };
+        let mut head = Linear::new(leaf(values(WIDTH * CLASSES, 1), &[WIDTH, CLASSES]));
+        if trains {
+            head.bias = Some(leaf(values(CLASSES, 2), &[CLASSES]));
+            head.lora = Some(ferrotensor_graph::LoRAAdapter {
+                a: leaf(values(WIDTH * 4, 3), &[WIDTH, 4]),
+                b: leaf(values(4 * CLASSES, 4), &[4, CLASSES]),
+                alpha: 8.0,
+                rank: 4,
+            });
+        }
+        head
+    }
+
+    fn grads_of(ctx: &Arc<WgpuContext>, head: &Linear) -> Vec<Vec<f32>> {
+        let mut tensors = vec![head.weight.clone()];
+        tensors.extend(head.bias.clone());
+        if let Some(lora) = &head.lora {
+            tensors.extend([lora.a.clone(), lora.b.clone()]);
+        }
+        tensors
+            .iter()
+            .filter_map(|t| {
+                let grad = t.grad.borrow();
+                grad.as_ref()
+                    .map(|g| pollster::block_on(g.to_vec(ctx)).expect("readback"))
+            })
+            .collect()
+    }
+
+    /// `got` is `seed * whole` to within 1e-6 of its largest entry.
+    fn assert_seeded(got: &[f32], whole: &[f32], seed: f32, what: &str) {
+        assert_eq!(got.len(), whole.len(), "{what}: size");
+        let largest = whole.iter().fold(0.0f32, |m, &w| m.max((seed * w).abs()));
+        let worst = got
+            .iter()
+            .zip(whole)
+            .fold(0.0f32, |m, (&g, &w)| m.max((g - seed * w).abs()));
+        assert!(largest > 0.0, "{what} is all zero");
+        assert!(
+            worst <= 1e-6 * largest,
+            "{what} differs by {worst}, its largest entry is {largest}"
+        );
+    }
+
+    /// The chunked head of a DPO step gives the losses of the pairs, the
+    /// gradient of the hidden states and those of a head that trains, as the
+    /// whole logits of every position give them: for chunks of one row, of 7
+    /// and of all of them, with a frozen head (one run over the chunks) and
+    /// with one that trains (two).
+    #[test]
+    #[ignore = "needs a GPU"]
+    fn chunked_dpo_grads_equal_those_of_the_whole_logits() {
+        // Two passes of a chosen and a rejected sequence each, the sequences
+        // scored from these tokens on.
+        const FROM: [usize; 4] = [4, 9, 0, 12];
+        let ctx = Arc::new(pollster::block_on(WgpuContext::new()));
+        let engine = ComputeEngine::new(&ctx);
+        let hidden = values(4 * SEQ_LEN * WIDTH, 5);
+        let targets: Vec<u32> = (0..4 * SEQ_LEN)
+            .map(|i| ((i * 7 + 3) % CLASSES) as u32)
+            .collect();
+        let mask: Vec<u8> = (0..4 * SEQ_LEN)
+            .map(|i| u8::from(i % SEQ_LEN >= FROM[i / SEQ_LEN]))
+            .collect();
+        let reference = [-30.0, -41.0, -55.0, -4.5];
+        let (beta, seed) = (0.5, 0.5);
+        let span = |pass: usize| pass * 2 * SEQ_LEN..(pass + 1) * 2 * SEQ_LEN;
+        let leaf = |data: Vec<f32>| {
+            let rows = data.len() / WIDTH;
+            Tensor::new(ctx.clone(), UnifiedTensor::new(&ctx, &data, &[rows, WIDTH]))
+        };
+        let grad = |t: &Tensor| {
+            let grad = t.grad.borrow();
+            let grad = grad.as_ref().expect("a gradient");
+            pollster::block_on(grad.to_vec(&ctx)).expect("readback")
+        };
+
+        for trains in [false, true] {
+            let head = test_head(&ctx, trains);
+            let full: Vec<Tensor> = (0..2)
+                .map(|p| leaf(hidden[span(p).start * WIDTH..span(p).end * WIDTH].to_vec()))
+                .collect();
+            let logits: Vec<Tensor> = full.iter().map(|h| head.forward(&engine, h)).collect();
+            let rows: Vec<ScoredRows<'_>> = logits
+                .iter()
+                .enumerate()
+                .map(|(p, logits)| ScoredRows {
+                    logits,
+                    target_ids: &targets[span(p)],
+                    loss_mask: &mask[span(p)],
+                    sequences: 2,
+                })
+                .collect();
+            let whole = dpo_loss(&rows, &reference, beta, &engine).expect("loss");
+            whole.tensor.backward(&engine);
+            let whole_head = grads_of(&ctx, &head);
+            assert_eq!(whole_head.len(), if trains { 4 } else { 0 });
+
+            for chunk in [1, 7, 2 * SEQ_LEN] {
+                let head = test_head(&ctx, trains);
+                let passes: Vec<(Tensor, HeadRows)> = (0..2)
+                    .map(|p| {
+                        let scored =
+                            HeadRows::scored(&targets[span(p)], &mask[span(p)], 2, CLASSES)
+                                .expect("two sequences");
+                        let gathered = scored
+                            .positions
+                            .iter()
+                            .flat_map(|&i| {
+                                let at = (span(p).start + i as usize) * WIDTH;
+                                hidden[at..at + WIDTH].to_vec()
+                            })
+                            .collect();
+                        (leaf(gathered), scored)
+                    })
+                    .collect();
+                let limit = (chunk * CLASSES) as u64 * crate::HEAD_LOGIT_BYTES_PER_VALUE;
+                let (pairs, grads) =
+                    head_dpo_grads(&head, &passes, &reference, beta, seed, limit, &engine)
+                        .expect("gradients");
+                let what = format!("head trains: {trains}, chunks of {chunk}");
+
+                assert_eq!(pairs.len(), whole.pairs.len(), "{what}");
+                for (got, want) in pairs.iter().zip(&whole.pairs) {
+                    assert_eq!(got.tokens, want.tokens, "{what}");
+                    assert!(
+                        (got.loss.loss - want.loss.loss).abs() <= 1e-6 * want.loss.loss,
+                        "{what}: loss {} vs {}",
+                        got.loss.loss,
+                        want.loss.loss
+                    );
+                }
+                for (p, ((_, scored), got)) in passes.iter().zip(&grads).enumerate() {
+                    let got = pollster::block_on(got.to_vec(&ctx)).expect("readback");
+                    let whole = grad(&full[p]);
+                    // A position without a loss has no gradient.
+                    let mut at_scored = Vec::new();
+                    for (row, chunk) in whole.chunks(WIDTH).enumerate() {
+                        if scored.positions.contains(&(row as u32)) {
+                            at_scored.extend_from_slice(chunk);
+                        } else {
+                            assert!(chunk.iter().all(|&g| g == 0.0), "{what}: row {row}");
+                        }
+                    }
+                    assert_seeded(&got, &at_scored, seed, &format!("{what}: hidden {p}"));
+                }
+                let got_head = grads_of(&ctx, &head);
+                assert_eq!(got_head.len(), whole_head.len(), "{what}");
+                for (i, (got, whole)) in got_head.iter().zip(&whole_head).enumerate() {
+                    assert_seeded(got, whole, seed, &format!("{what}: head tensor {i}"));
+                }
+            }
+        }
     }
 }

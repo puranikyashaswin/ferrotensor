@@ -16,7 +16,7 @@ use crate::pretrain::{
 };
 use ferrotensor_backend::adapters::AdapterReport;
 use ferrotensor_trainer::pretrain::LlamaSize;
-use ferrotensor_trainer::{max_whole_head_rows, HEAD_LOGIT_BYTES_PER_VALUE};
+use ferrotensor_trainer::{max_whole_head_rows_within, HEAD_LOGIT_BYTES_PER_VALUE};
 
 const MIB: f64 = 1024.0 * 1024.0;
 const MIB_BYTES: u64 = 1024 * 1024;
@@ -69,9 +69,14 @@ const PRESETS: [(&str, usize); 5] = [
 // Weights, gradients and optimizer state are [`training_floor_bytes`]. Activations kept for
 // backward are `layers x tokens x (28 h + 12 f)` bytes (`tokens = batch x seq`), or with
 // `checkpoint` the input of every block plus one block: `tokens x (4 layers h + 28 h + 12 f)`.
-// The logits and their gradient are 8 bytes per value over at most the rows the head forms
-// whole. The pool adds its idle cap and each parameter [`PER_PARAM_BYTES`].
-pub(crate) fn estimate_pretrain(
+// The logits and their gradient are 8 bytes per value over at most the rows that
+// `head_bytes` holds (`--head-memory-mib`). The pool adds its idle cap and each parameter
+// [`PER_PARAM_BYTES`].
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the model and the settings of one run, each a plain value"
+)]
+pub(crate) fn estimate_pretrain_within(
     size: &LlamaSize,
     tied: bool,
     batch: usize,
@@ -79,6 +84,7 @@ pub(crate) fn estimate_pretrain(
     precision: Precision,
     optimizer: OptimizerKind,
     checkpoint: bool,
+    head_bytes: u64,
 ) -> u64 {
     let (layers, h, f) = (
         size.layers as f64,
@@ -92,7 +98,7 @@ pub(crate) fn estimate_pretrain(
     } else {
         layers * tokens * per_block
     };
-    let rows = (batch * seq).min(max_whole_head_rows(size.vocab)) as f64;
+    let rows = (batch * seq).min(max_whole_head_rows_within(size.vocab, head_bytes)) as f64;
     let logits = HEAD_LOGIT_BYTES_PER_VALUE as f64 * size.vocab as f64 * rows;
     let fixed = training_floor_bytes(size, tied, optimizer, precision) as f64;
     let scratch = PER_PARAM_BYTES * parameter_count(size, tied) as f64;
@@ -147,6 +153,8 @@ pub(crate) struct PretrainRun<'a> {
     pub(crate) seq_len: usize,
     pub(crate) precision: Precision,
     pub(crate) optimizer: OptimizerKind,
+    /// Most bytes for the logits of lm_head and their gradient.
+    pub(crate) head_bytes: u64,
     /// Sequences per optimizer step: micro-batch times accumulation.
     pub(crate) sequences_per_step: usize,
     pub(crate) budget_mib: u64,
@@ -199,7 +207,7 @@ pub(crate) fn plan_pretrain(run: &PretrainRun<'_>) -> PretrainPlan {
         &[false, true]
     };
     let plan_of = |batch: usize, checkpoint: bool| {
-        let estimate = estimate_pretrain(
+        let estimate = estimate_pretrain_within(
             run.size,
             run.tied,
             batch,
@@ -207,6 +215,7 @@ pub(crate) fn plan_pretrain(run: &PretrainRun<'_>) -> PretrainPlan {
             run.precision,
             run.optimizer,
             checkpoint,
+            run.head_bytes,
         );
         let needed = needed_budget_mib(estimate, run.size, run.tied, run.margin);
         PretrainPlan {
@@ -238,7 +247,7 @@ pub(crate) fn largest_fitting_preset(run: &PretrainRun<'_>) -> Option<(&'static 
             return None;
         };
         let size = shape.size(run.size.context, run.size.vocab);
-        let estimate = estimate_pretrain(
+        let estimate = estimate_pretrain_within(
             &size,
             run.tied,
             1,
@@ -246,6 +255,7 @@ pub(crate) fn largest_fitting_preset(run: &PretrainRun<'_>) -> Option<(&'static 
             run.precision,
             run.optimizer,
             true,
+            run.head_bytes,
         );
         (needed_budget_mib(estimate, &size, run.tied, run.margin) <= run.budget_mib)
             .then(|| (name, parameter_count(&size, run.tied)))
@@ -257,7 +267,7 @@ pub(crate) fn largest_fitting_preset(run: &PretrainRun<'_>) -> Option<(&'static 
 pub(crate) fn largest_fitting_seq_len(run: &PretrainRun<'_>, plan: &PretrainPlan) -> Option<usize> {
     let mut seq = run.seq_len / 2;
     while seq >= MIN_SEQ_LEN {
-        let estimate = estimate_pretrain(
+        let estimate = estimate_pretrain_within(
             run.size,
             run.tied,
             plan.batch_size,
@@ -265,6 +275,7 @@ pub(crate) fn largest_fitting_seq_len(run: &PretrainRun<'_>, plan: &PretrainPlan
             run.precision,
             run.optimizer,
             plan.checkpoint_blocks,
+            run.head_bytes,
         );
         if needed_budget_mib(estimate, run.size, run.tied, run.margin) <= run.budget_mib {
             return Some(seq);
@@ -465,6 +476,8 @@ pub(crate) struct Setup<'a> {
     pub(crate) optimizer: OptimizerKind,
     pub(crate) budget: &'a Budget,
     pub(crate) margin: f64,
+    /// Most bytes for the logits of lm_head and their gradient.
+    pub(crate) head_bytes: u64,
 }
 
 impl<'a> Setup<'a> {
@@ -480,6 +493,7 @@ impl<'a> Setup<'a> {
             seq_len: self.seq_len,
             precision: self.precision,
             optimizer: self.optimizer,
+            head_bytes: self.head_bytes,
             sequences_per_step: request.batch_size.max(1) * request.grad_accum.max(1),
             budget_mib: self.budget.mib,
             margin: self.margin,
@@ -551,7 +565,7 @@ impl<'a> Setup<'a> {
     /// The request as it is, with the estimate and the budget it needs.
     fn asked_plan(&self, request: &Request) -> PretrainPlan {
         let batch = request.batch_size.max(1);
-        let estimate = estimate_pretrain(
+        let estimate = estimate_pretrain_within(
             self.size,
             self.tied,
             batch,
@@ -559,6 +573,7 @@ impl<'a> Setup<'a> {
             self.precision,
             self.optimizer,
             request.checkpoint_blocks,
+            self.head_bytes,
         );
         let needed = needed_budget_mib(estimate, self.size, self.tied, self.margin);
         PretrainPlan {
@@ -578,7 +593,7 @@ impl<'a> Setup<'a> {
 
     /// The budget in MiB that the request as given needs.
     pub(crate) fn needed_for(&self, request: &Request) -> u64 {
-        let estimate = estimate_pretrain(
+        let estimate = estimate_pretrain_within(
             self.size,
             self.tied,
             request.batch_size.max(1),
@@ -586,6 +601,7 @@ impl<'a> Setup<'a> {
             self.precision,
             self.optimizer,
             request.checkpoint_blocks,
+            self.head_bytes,
         );
         needed_budget_mib(estimate, self.size, self.tied, self.margin)
     }
@@ -661,6 +677,34 @@ pub(crate) fn settings_line(
 #[allow(clippy::panic, clippy::expect_used)]
 mod tests {
     use super::*;
+    use ferrotensor_trainer::HEAD_CHUNK_MIN_BYTES;
+
+    /// The head bound of the measured runs, which formed up to 1 GiB of
+    /// logits and gradient whole.
+    const MEASURED_HEAD_BYTES: u64 = 1 << 30;
+
+    /// [`estimate_pretrain_within`] the bound of the measured runs, which the
+    /// peaks and the design table below were taken at.
+    fn estimate_pretrain(
+        size: &LlamaSize,
+        tied: bool,
+        batch: usize,
+        seq: usize,
+        precision: Precision,
+        optimizer: OptimizerKind,
+        checkpoint: bool,
+    ) -> u64 {
+        estimate_pretrain_within(
+            size,
+            tied,
+            batch,
+            seq,
+            precision,
+            optimizer,
+            checkpoint,
+            MEASURED_HEAD_BYTES,
+        )
+    }
 
     /// A shape of the measured runs: 8,192 tokens, 512 positions, kv heads as
     /// many as query heads (the only model `pretrain` builds).
@@ -854,15 +898,27 @@ mod tests {
 
     #[test]
     fn the_logits_stop_growing_at_the_rows_the_head_forms_whole() {
-        // 8 x 8192 x 16,384 rows = 1 GiB: past 32 sequences of 512 tokens
-        // the head works in chunks and the logits no longer grow.
-        let at = |batch| estimate_pretrain(&e(), false, batch, 512, F32, Adamw, true);
-        let step_32_to_64 = at(64) - at(32);
+        // 8 x 8192 x 2,048 rows = 128 MiB, the default bound: past 4
+        // sequences of 512 tokens the head works in chunks and the logits no
+        // longer grow.
+        let at = |batch| {
+            estimate_pretrain_within(
+                &e(),
+                false,
+                batch,
+                512,
+                F32,
+                Adamw,
+                true,
+                HEAD_CHUNK_MIN_BYTES,
+            )
+        };
+        let step_4_to_8 = at(8) - at(4);
         let kept_per_sequence = 512.0 * (4.0 * 10.0 * 832.0 + 28.0 * 832.0 + 12.0 * 2240.0) * 1.05;
-        let expected = (32.0 * kept_per_sequence / MIB).round() as u64;
+        let expected = (4.0 * kept_per_sequence / MIB).round() as u64;
         assert!(
-            step_32_to_64.abs_diff(expected) <= 1,
-            "{step_32_to_64} {expected}"
+            step_4_to_8.abs_diff(expected) <= 1,
+            "{step_4_to_8} {expected}"
         );
     }
 
@@ -874,6 +930,7 @@ mod tests {
             seq_len: 512,
             precision,
             optimizer: Adamw,
+            head_bytes: MEASURED_HEAD_BYTES,
             sequences_per_step: 8,
             budget_mib,
             margin: MARGIN,
@@ -1204,6 +1261,7 @@ mod tests {
             margin: MARGIN,
             tied: false,
             params: None,
+            head_bytes: MEASURED_HEAD_BYTES,
         }
     }
 

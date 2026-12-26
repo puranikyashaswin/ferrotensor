@@ -1,0 +1,251 @@
+//! No training or evaluation path holds the logits of all its rows: with a
+//! 4 MiB bound on the head, the peak of live GPU memory stays below the size
+//! of those logits, and no buffer at the peak has more rows over the
+//! vocabulary than one chunk. The same run with no bound does form them, so
+//! the memory report sees them when they are there.
+//!
+//! The GPU tests are `#[ignore]`d by default. Run them with:
+//!
+//! ```text
+//! cargo test -p ferrotensor-trainer --test head_memory -- --ignored --test-threads=1
+//! ```
+
+#![allow(clippy::expect_used)]
+
+mod common;
+
+use common::*;
+use ferrotensor_backend::MemorySnapshot;
+use ferrotensor_graph::lfm::Lfm2Model;
+use ferrotensor_graph::model_builder::Lfm2ModelBuilder;
+use ferrotensor_loader::{ModelLoader, WeightsContext};
+use ferrotensor_trainer::data::{Batch, PreferencePair, TrainingExample};
+use ferrotensor_trainer::dpo::eval_dpo_within;
+use ferrotensor_trainer::pretrain::{write_random_llama, LlamaSize};
+use ferrotensor_trainer::supervised_head_loss;
+use std::path::Path;
+
+/// A vocabulary far wider than the model, so that the logits dwarf every
+/// other buffer.
+const WIDE: usize = 65_536;
+const NARROW: usize = 8;
+const BOUND: u64 = 4 << 20;
+/// Rows of one chunk under [`BOUND`]: the logits and their gradient take 8
+/// bytes a value.
+const CHUNK: usize = BOUND as usize / (WIDE * 8);
+const SEQUENCES: usize = 4;
+const LEN: usize = 64;
+
+#[derive(Clone, Copy, Debug)]
+enum Command {
+    Pretrain,
+    Finetune,
+    Dpo,
+    EvalDpo,
+    EvalLoss,
+}
+
+impl Command {
+    /// The rows the head scores at once without the bound: every position of
+    /// the batch for pretraining, the response halves for finetuning, DPO and
+    /// the evaluation loss.
+    fn rows(self) -> usize {
+        match self {
+            Self::Pretrain => SEQUENCES * LEN,
+            Self::Finetune | Self::Dpo | Self::EvalDpo | Self::EvalLoss => SEQUENCES * LEN / 2,
+        }
+    }
+}
+
+/// Every weight trainable for pretraining; else LoRA over f16 weights.
+fn load(gpu: &Gpu, dir: &Path, command: Command) -> Lfm2Model {
+    let config = ModelLoader::load_config(dir.join("config.json")).expect("config");
+    let mut weights = WeightsContext::new();
+    weights.load_model_dir(dir).expect("weights");
+    let builder = Lfm2ModelBuilder::new(gpu.ctx.clone(), gpu.engine.clone(), &weights, config);
+    match command {
+        Command::Pretrain => builder
+            .with_trainable_base(true)
+            .build()
+            .expect("build")
+            .with_trainable_base_weights(|_| true)
+            .expect("all weights train"),
+        _ => builder
+            .with_lora(lora_config())
+            .with_f16_weights(true)
+            .build()
+            .expect("build"),
+    }
+}
+
+fn tokens(n: usize, seed: usize) -> Vec<u32> {
+    (0..n)
+        .map(|i| ((i * 7919 + seed * 104_729 + 11) % WIDE) as u32)
+        .collect()
+}
+
+/// `len` tokens whose second half carries the loss.
+fn example(len: usize, seed: usize) -> TrainingExample {
+    let mut loss_mask = vec![0u8; len];
+    loss_mask[len / 2..].fill(1);
+    TrainingExample {
+        input_ids: tokens(len, seed),
+        target_ids: tokens(len, seed + 100),
+        loss_mask,
+    }
+}
+
+/// Four sequences; pretraining scores every position, finetuning the second
+/// half of each.
+fn batch(command: Command) -> Batch {
+    let examples: Vec<TrainingExample> = (0..SEQUENCES).map(|s| example(LEN, s)).collect();
+    let inputs: Vec<Vec<u32>> = examples.iter().map(|e| e.input_ids.clone()).collect();
+    let targets: Vec<Vec<u32>> = examples.iter().map(|e| e.target_ids.clone()).collect();
+    let loss_masks = examples
+        .into_iter()
+        .map(|e| match command {
+            Command::Pretrain => vec![1; LEN],
+            _ => e.loss_mask,
+        })
+        .collect();
+    Batch {
+        input_ids: inputs.clone(),
+        target_ids: targets.clone(),
+        padded_input_ids: inputs,
+        padded_target_ids: targets,
+        attention_mask: vec![vec![1; LEN]; SEQUENCES],
+        loss_masks,
+        batch_size: SEQUENCES,
+        max_seq_len: LEN,
+    }
+}
+
+fn pairs() -> Vec<PreferencePair> {
+    (0..SEQUENCES / 2)
+        .map(|p| PreferencePair {
+            chosen: example(LEN, 2 * p),
+            rejected: example(LEN, 2 * p + 1),
+        })
+        .collect()
+}
+
+/// The memory report at the peak of one run of `command` with the logits of
+/// the head and their gradient bounded to `limit` bytes.
+fn peak_of(command: Command, limit: u64) -> MemorySnapshot {
+    let dir = TempDir::new("head-memory");
+    let size = LlamaSize {
+        layers: 1,
+        hidden: NARROW,
+        heads: 2,
+        mlp_hidden: 16,
+        context: 256,
+        vocab: WIDE,
+    };
+    write_random_llama(dir.path(), &size, 7).expect("model");
+    let gpu = gpu();
+    let memory = gpu.ctx.memory();
+    // Tracking has to be on before the buffers are made to list them.
+    memory.set_detailed(true);
+    let model = load(&gpu, dir.path(), command);
+    match command {
+        Command::Pretrain | Command::Finetune => {
+            let params = match command {
+                Command::Pretrain => model.params(),
+                _ => model.lora_params(),
+            };
+            let mut trainer = trainer(&gpu, model, 1e-3)
+                .with_grad_accum_steps(SEQUENCES)
+                .with_head_memory_limit(limit);
+            memory.reset_peak();
+            trainer
+                .train_batch(&batch(command), &params)
+                .expect("train");
+        }
+        Command::Dpo => {
+            let params = model.lora_params();
+            let mut trainer = trainer(&gpu, model, 1e-3)
+                .with_grad_accum_steps(SEQUENCES)
+                .with_head_memory_limit(limit);
+            memory.reset_peak();
+            trainer.train_dpo(&pairs(), 0.1, &params).expect("dpo");
+        }
+        Command::EvalDpo => {
+            memory.reset_peak();
+            eval_dpo_within(&model, &gpu.engine, &pairs(), 0.1, 0, 4, limit).expect("eval dpo");
+        }
+        Command::EvalLoss => {
+            // One sequence, as `ferrotensor eval` scores it.
+            let e = example(SEQUENCES * LEN, 9);
+            memory.reset_peak();
+            supervised_head_loss(
+                &model,
+                &gpu.engine,
+                &e.input_ids,
+                &e.target_ids,
+                &e.loss_mask,
+                limit,
+            )
+            .expect("loss")
+            .expect("supervised positions");
+        }
+    }
+    gpu.ctx.synchronize();
+    memory.peak().expect("detailed tracking is on")
+}
+
+fn holds_one_chunk_of_logits(command: Command) {
+    let logits = (command.rows() * WIDE * 4) as u64;
+    let unbounded = peak_of(command, u64::MAX);
+    assert!(
+        unbounded.live_bytes >= logits,
+        "{command:?} with no bound: the peak of {} bytes is below the {logits} of its logits",
+        unbounded.live_bytes
+    );
+    let bounded = peak_of(command, BOUND);
+    assert!(
+        bounded.live_bytes < logits,
+        "{command:?}: the peak of {} bytes reaches the {logits} of all the logits",
+        bounded.live_bytes
+    );
+    for b in &bounded.largest {
+        // The head weight is `[NARROW, WIDE]`, no larger than a chunk.
+        if b.shape.last() == Some(&WIDE) {
+            let rows = b.shape.iter().product::<usize>() / WIDE;
+            assert!(
+                rows <= CHUNK.max(NARROW),
+                "{command:?}: a buffer of shape {:?} is live at the peak",
+                b.shape
+            );
+        }
+    }
+}
+
+#[test]
+#[ignore = "needs a GPU"]
+fn pretraining_holds_one_chunk_of_logits() {
+    holds_one_chunk_of_logits(Command::Pretrain);
+}
+
+#[test]
+#[ignore = "needs a GPU"]
+fn finetuning_holds_one_chunk_of_logits() {
+    holds_one_chunk_of_logits(Command::Finetune);
+}
+
+#[test]
+#[ignore = "needs a GPU"]
+fn dpo_holds_one_chunk_of_logits() {
+    holds_one_chunk_of_logits(Command::Dpo);
+}
+
+#[test]
+#[ignore = "needs a GPU"]
+fn dpo_evaluation_holds_one_chunk_of_logits() {
+    holds_one_chunk_of_logits(Command::EvalDpo);
+}
+
+#[test]
+#[ignore = "needs a GPU"]
+fn the_evaluation_loss_holds_one_chunk_of_logits() {
+    holds_one_chunk_of_logits(Command::EvalLoss);
+}

@@ -485,7 +485,7 @@ fn plan_pretrain(params: &str, memory_mib: &str) -> Output {
 
 /// `plan --task pretrain` reports what `pretrain` would choose, without a GPU
 /// run. The 100m preset with tied embeddings is 11 layers of 832, one more
-/// than without, and its estimate at batch 8 is 4,633 MiB.
+/// than without, and its estimate at batch 8 is 4,505 MiB.
 #[test]
 fn plan_task_pretrain_reports_the_100m_preset_at_two_budgets() {
     for budget in ["23028", "8192"] {
@@ -502,9 +502,10 @@ fn plan_task_pretrain_reports_the_100m_preset_at_two_budgets() {
         assert_eq!(plan["grad_accum"], 1);
         // In bytes at batch 8 of 512 tokens: 16 x 98,794,176 for weights,
         // gradients and moments; 1.05 x 11 x 4096 x (28 x 832 + 12 x 2240)
-        // kept; 8 x 8192 x 4096 of logits; 1 per parameter of scratch. That
-        // is 4,121.5 MiB, and 512 MiB of pool on top.
-        assert_eq!(plan["estimated_peak_mib"], 4633);
+        // kept; 8 x 8192 x 2048 of logits, the rows the head memory bound
+        // holds of the 4,096; 1 per parameter of scratch. That is 3,993.5
+        // MiB, and 512 MiB of pool on top.
+        assert_eq!(plan["estimated_peak_mib"], 4505);
         assert_eq!(plan["fits"], true);
         assert_eq!(plan["budget_mib"].to_string(), budget);
         assert_eq!(
@@ -518,8 +519,8 @@ fn plan_task_pretrain_reports_the_100m_preset_at_two_budgets() {
 
 /// With `--no-tie-embeddings` the plan is the one of a model with a head of
 /// its own: 10 layers of 832, two tables, 97,248,320 parameters. 16 bytes
-/// each, 1.05 x 10 x 4096 x 50,176 kept, 8 x 8192 x 4096 of logits and 1 of
-/// scratch are 3,890.6 MiB, 4,403 with the pool.
+/// each, 1.05 x 10 x 4096 x 50,176 kept, 8 x 8192 x 2048 of logits and 1 of
+/// scratch are 3,762.6 MiB, 4,275 with the pool.
 #[test]
 fn plan_with_no_tie_embeddings_counts_a_head_of_its_own() {
     let out = ferrotensor(&[
@@ -542,7 +543,7 @@ fn plan_with_no_tie_embeddings_counts_a_head_of_its_own() {
     let plan = json_of(&out);
     assert_eq!(plan["parameters"], 97_248_320);
     assert_eq!(plan["shape"]["layers"], 10);
-    assert_eq!(plan["estimated_peak_mib"], 4403);
+    assert_eq!(plan["estimated_peak_mib"], 4275);
     let command = plan["train_command"].as_str().expect("a command");
     assert!(command.ends_with("--no-tie-embeddings --json"), "{command}");
 }

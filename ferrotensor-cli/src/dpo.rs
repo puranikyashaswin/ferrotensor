@@ -10,7 +10,7 @@ use ferrotensor_loader::{Lfm2Config, Tokenizer};
 use ferrotensor_trainer::data::{
     build_preference_pairs, read_preference_records, shuffled_indices, PreferenceRecord,
 };
-use ferrotensor_trainer::dpo::{eval_dpo, MAX_PAIRS_PER_PASS};
+use ferrotensor_trainer::dpo::{eval_dpo_within, MAX_PAIRS_PER_PASS};
 use ferrotensor_trainer::{Batch, DpoMeans, DpoStats, PreferencePair, StepStats};
 use std::time::Instant;
 
@@ -209,7 +209,15 @@ pub fn eval_means(
     limit: usize,
 ) -> Result<(DpoMeans, usize)> {
     let pairs = &pairs[..limit.min(pairs.len())];
-    let stats = eval_dpo(model, &base.engine, pairs, beta, 0, MAX_PAIRS_PER_PASS)?;
+    let stats = eval_dpo_within(
+        model,
+        &base.engine,
+        pairs,
+        beta,
+        0,
+        MAX_PAIRS_PER_PASS,
+        base.head_memory,
+    )?;
     let tokens = stats.iter().map(|s| s.tokens).sum();
     let means = DpoMeans::of(&stats).ok_or_else(|| unmet("no preference pairs to evaluate"))?;
     Ok((means, tokens))
