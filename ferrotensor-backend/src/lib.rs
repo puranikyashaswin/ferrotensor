@@ -77,6 +77,7 @@ pub use engine::{
     CoopConfig, CoopTile, MatmulPath, Q4FastConfig, Q4LaneConfig, SkinnyTile, SmallMLaunch,
     SmallMTile, FLASH_COOP_ENV,
 };
+pub use engine::{LoopAct, LoopGrads, LoopSpec, LoopWeights, SramLoopError};
 pub use kernel_timing::{KernelTime, KernelTimes, KernelTiming, KernelTimingMode};
 pub use memory::{MemoryCategory, MemorySnapshot, MemoryTracker};
 pub use pin::{PinHold, PinOptions, PinnedBytes, PIN_ENV};

@@ -1,0 +1,789 @@
+//! The persistent loop: K steps of norm, linear or gated update and
+//! activation on a hidden state, run in workgroup memory by one kernel, and
+//! its backward, whose memory does not grow with K.
+//!
+//! One step, for each row of H values, with `m = 1 / sqrt(mean(h^2) + eps)`:
+//! `n = m h s`, `a = n W + b`, then `u = a` or, gated, `silu(n Wg + bg) a`,
+//! and `h' = act(u)` or, residual, `h' = h + act(u)`.
+//!
+//! A workgroup owns a few whole rows, so the width H is bounded by the
+//! device's workgroup memory. [`ComputeEngine::sram_loop_check`] says whether
+//! the kernels run given shapes; where they do not, the same steps run as the
+//! ordinary ops.
+
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex, PoisonError};
+
+use super::{grid, uniform_buffer, Arg, ComputeEngine, Kernel, Scratch};
+use crate::{DType, UnifiedTensor, WgpuContext};
+
+const COMMON: &str = include_str!("../shaders/sram_loop_common.wgsl");
+const FORWARD: &str = include_str!("../shaders/sram_loop_forward.wgsl");
+const BACKWARD: &str = include_str!("../shaders/sram_loop_backward.wgsl");
+
+/// Lanes asked of a workgroup; a device that allows fewer gives fewer.
+const LANES: u32 = 64;
+/// The most states the backward keeps in workgroup memory besides h0.
+const MAX_SLOTS: u32 = 3;
+/// The most multiply-adds one workgroup runs in one dispatch, so that a long
+/// loop cannot run into a driver's watchdog.
+const MAX_GROUP_WORK: u64 = 1 << 30;
+/// The most slices of the backward's partial weight gradients.
+const MAX_SLICES: u64 = 256;
+/// Bytes the slices take together, unless one slice alone is larger.
+const MAX_PART_BYTES: u64 = 32 << 20;
+
+/// The activation of a loop step.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum LoopAct {
+    /// `x`.
+    Identity,
+    /// `max(x, 0)`.
+    Relu,
+    /// `x sigmoid(x)`.
+    Silu,
+    /// GELU in its tanh approximation.
+    GeluTanh,
+    /// GELU of the error function.
+    GeluErf,
+}
+
+impl LoopAct {
+    /// The WGSL of the activation and of its slope at `x`.
+    fn wgsl(self) -> (&'static str, &'static str) {
+        match self {
+            Self::Identity => ("x", "vec4<f32>(1.0)"),
+            Self::Relu => ("sl_relu(x)", "sl_relu_slope(x)"),
+            Self::Silu => ("sl_silu(x)", "sl_silu_slope(x)"),
+            Self::GeluTanh => ("sl_gelu_tanh(x)", "sl_gelu_tanh_slope(x)"),
+            Self::GeluErf => ("sl_gelu_erf(x)", "sl_gelu_erf_slope(x)"),
+        }
+    }
+}
+
+/// How the loop steps.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct LoopSpec {
+    /// K, at least 1.
+    pub steps: u32,
+    /// Added to each row's mean square before the root in its norm.
+    pub eps: f32,
+    /// The activation of the update.
+    pub act: LoopAct,
+    /// Each step adds its activation to the state instead of replacing it.
+    pub residual: bool,
+}
+
+/// The weights every step of the loop shares, all f32.
+#[derive(Debug, Clone, Copy)]
+pub struct LoopWeights<'a> {
+    /// RMSNorm scale `[H]`.
+    pub norm: &'a UnifiedTensor,
+    /// Update matrix `[H, H]`: the update starts from `n @ linear + bias`.
+    pub linear: &'a UnifiedTensor,
+    /// `[H]`.
+    pub bias: &'a UnifiedTensor,
+    /// Gate matrix `[H, H]` and bias `[H]`: the update is then
+    /// `silu(n @ gate + gate_bias) * (n @ linear + bias)`.
+    pub gate: Option<(&'a UnifiedTensor, &'a UnifiedTensor)>,
+}
+
+/// The gradients [`ComputeEngine::sram_loop_backward`] returns, each in the
+/// shape of the tensor it belongs to.
+#[derive(Debug, Clone)]
+pub struct LoopGrads {
+    /// Of the input state h.
+    pub hidden: UnifiedTensor,
+    /// Of the norm scale.
+    pub norm: UnifiedTensor,
+    /// Of the update matrix.
+    pub linear: UnifiedTensor,
+    /// Of the bias.
+    pub bias: UnifiedTensor,
+    /// Of the gate matrix and bias.
+    pub gate: Option<(UnifiedTensor, UnifiedTensor)>,
+}
+
+/// Why a loop call did not run as a kernel.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SramLoopError {
+    /// The arguments are wrong: a shape, a type or the spec.
+    Input(String),
+    /// The arguments are right, but the kernels cannot run them on this
+    /// device; the ordinary ops can.
+    Unsupported(String),
+}
+
+impl std::fmt::Display for SramLoopError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Input(why) => write!(f, "sram_loop: {why}"),
+            Self::Unsupported(why) => write!(f, "sram_loop: no kernel for this call: {why}"),
+        }
+    }
+}
+
+impl std::error::Error for SramLoopError {}
+
+/// Rows M, width H and the gate of a call.
+#[derive(Debug, Clone, Copy)]
+struct Dims {
+    rows: u32,
+    hidden: u32,
+    gated: bool,
+}
+
+fn elements(t: &UnifiedTensor) -> usize {
+    t.shape.iter().product()
+}
+
+/// Checks every shape and type of a call.
+fn dims(
+    h: &UnifiedTensor,
+    weights: &LoopWeights<'_>,
+    spec: LoopSpec,
+) -> Result<Dims, SramLoopError> {
+    let wrong = |why: String| Err(SramLoopError::Input(why));
+    if spec.steps == 0 {
+        return wrong("steps must be at least 1".into());
+    }
+    let hidden = h.shape.last().copied().unwrap_or(0);
+    let len = elements(h);
+    if hidden == 0 || len == 0 {
+        return wrong(format!("h needs rows of values, has shape {:?}", h.shape));
+    }
+    let gate = weights.gate.map(|(matrix, _)| matrix);
+    let gate_bias = weights.gate.map(|(_, bias)| bias);
+    let tensors = [
+        ("h", Some(h)),
+        ("norm", Some(weights.norm)),
+        ("linear", Some(weights.linear)),
+        ("bias", Some(weights.bias)),
+        ("gate", gate),
+        ("gate bias", gate_bias),
+    ];
+    for (name, t) in tensors {
+        if let Some(t) = t.filter(|t| t.dtype != DType::FP32) {
+            return wrong(format!("{name} is {:?}, the loop takes f32", t.dtype));
+        }
+    }
+    for (name, t) in [("linear", Some(weights.linear)), ("gate", gate)] {
+        if let Some(t) = t.filter(|t| t.shape != [hidden, hidden]) {
+            return wrong(format!(
+                "{name} has shape {:?}, needs [{hidden}, {hidden}]",
+                t.shape
+            ));
+        }
+    }
+    for (name, t) in [
+        ("norm", Some(weights.norm)),
+        ("bias", Some(weights.bias)),
+        ("gate bias", gate_bias),
+    ] {
+        if let Some(t) = t.filter(|t| elements(t) != hidden) {
+            return wrong(format!("{name} has {} values, needs {hidden}", elements(t)));
+        }
+    }
+    match (u32::try_from(len / hidden), u32::try_from(hidden)) {
+        (Ok(rows), Ok(hidden)) => Ok(Dims {
+            rows,
+            hidden,
+            gated: gate.is_some(),
+        }),
+        _ => wrong(format!("shape {:?} is too large", h.shape)),
+    }
+}
+
+/// How the workgroups of one kernel split a loop.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+struct Plan {
+    lanes: u32,
+    /// Rows one workgroup owns.
+    rows: u32,
+    /// States the backward keeps besides h0; 0 for the forward.
+    slots: u32,
+}
+
+/// Bytes the kernel's workgroup arrays take, counted as the workgroup storage
+/// limit counts them.
+fn workgroup_bytes(plan: Plan, h4: u32, gated: bool, backward: bool) -> u64 {
+    let rows = u64::from(plan.rows);
+    let array = 16 * rows * u64::from(h4);
+    let scalars = (4 * rows).div_ceil(16) * 16;
+    if backward {
+        // w_ck, w_h, w_n, w_lam, w_da, (w_dg), w_m, w_dot
+        array * (u64::from(plan.slots) + 4 + u64::from(gated)) + 2 * scalars
+    } else {
+        // w_h, w_n, w_m
+        2 * array + scalars
+    }
+}
+
+/// The plan for rows of `4 * h4` values, or `None` when one row does not fit.
+/// A workgroup owns enough rows to give every lane work, as far as they fit,
+/// and the backward then keeps as many states as still fit.
+fn plan(h4: u32, max_lanes: u32, max_bytes: u32, gated: bool, backward: bool) -> Option<Plan> {
+    let lanes = max_lanes.clamp(1, LANES);
+    let fits = |rows, slots| {
+        let plan = Plan { lanes, rows, slots };
+        workgroup_bytes(plan, h4, gated, backward) <= u64::from(max_bytes)
+    };
+    let wanted = lanes.div_ceil(h4.max(1));
+    let rows = (1..=wanted).rev().find(|&rows| fits(rows, 0))?;
+    let slots = if backward {
+        (0..=MAX_SLOTS).rev().find(|&slots| fits(rows, slots))?
+    } else {
+        0
+    };
+    Some(Plan { lanes, rows, slots })
+}
+
+/// Matrix-vector products one row costs the backward with a kept state every
+/// `stride` steps: three per step, plus the forward steps that fill and replay
+/// the kept states.
+fn backward_matvecs(steps: u32, stride: u32) -> u64 {
+    let (k, s) = (u64::from(steps), u64::from(stride.max(1)));
+    let (full, rest) = (k / s, k % s);
+    let kept = k.saturating_sub(1) / s * s;
+    let replayed = full
+        .saturating_mul(s * (s - 1) / 2)
+        .saturating_add(rest * rest.saturating_sub(1) / 2);
+    (3 * k).saturating_add(kept).saturating_add(replayed)
+}
+
+/// Where dW, (dWg,) ds, db and (dbg) sit in a slice of the backward's partial
+/// sums, as `(offset, length)`, and the slice's length, all in vec4s. The same
+/// layout as `sram_loop_backward.wgsl`.
+fn slice_layout(h4: u32, gated: bool) -> (Vec<(u64, u64)>, u64) {
+    let h4 = u64::from(h4);
+    let square = 4 * h4 * h4;
+    let matrices = 1 + u64::from(gated);
+    let ds = matrices * square;
+    let db = ds + h4;
+    let dbg = db + h4;
+    let mut parts = vec![(0, square)];
+    if gated {
+        parts.push((square, square));
+    }
+    parts.push((ds, h4));
+    parts.push((db, h4));
+    if gated {
+        parts.push((dbg, h4));
+    }
+    (parts, ds + (matrices + 1) * h4)
+}
+
+/// What a kernel is compiled for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(super) struct Key {
+    backward: bool,
+    hidden: u32,
+    plan: Plan,
+    gated: bool,
+    act: LoopAct,
+    residual: bool,
+}
+
+/// The WGSL module of `key`: its sizes and activation, then the shared step
+/// and the forward or the backward, with the blocks of the other variants left
+/// out.
+fn source(key: Key) -> String {
+    let (act, slope) = key.act.wgsl();
+    let mut src = format!(
+        "const H: u32 = {}u;\nconst H4: u32 = {}u;\nconst R: u32 = {}u;\n\
+         const WG: u32 = {}u;\nconst SLOTS: u32 = {}u;\nconst RESIDUAL: bool = {};\n\
+         fn loop_act(x: vec4<f32>) -> vec4<f32> {{\n    return {act};\n}}\n\
+         fn loop_slope(x: vec4<f32>) -> vec4<f32> {{\n    return {slope};\n}}\n",
+        key.hidden,
+        key.hidden / 4,
+        key.plan.rows,
+        key.plan.lanes,
+        key.plan.slots,
+        key.residual,
+    );
+    let body = if key.backward { BACKWARD } else { FORWARD };
+    for part in [COMMON, body] {
+        let mut keep = true;
+        for line in part.lines() {
+            match line.trim() {
+                "//#gated" => keep = key.gated,
+                "//#plain" => keep = !key.gated,
+                "//#slots" => keep = key.plan.slots > 0,
+                "//#end" => keep = true,
+                _ if keep => {
+                    src.push_str(line);
+                    src.push('\n');
+                }
+                _ => {}
+            }
+        }
+    }
+    src
+}
+
+/// The pipelines of one key: the loop, and the backward's sum of its slices.
+pub(super) struct Kernels {
+    main: Kernel,
+    reduce: Option<Kernel>,
+}
+
+/// The kernels of one engine, compiled on first use; a refusal is kept too.
+pub(super) type Cache = Mutex<HashMap<Key, Result<Arc<Kernels>, String>>>;
+
+fn compile(ctx: &WgpuContext, key: Key) -> Result<Kernels, String> {
+    let src = source(key);
+    let entry = if key.backward {
+        "sram_loop_backward"
+    } else {
+        "sram_loop_forward"
+    };
+    let module = ctx.catch_errors(|| ctx.shader_checks().module(&ctx.device, entry, src))?;
+    ctx.catch_errors(|| Kernels {
+        main: Kernel::new(ctx, &module, entry),
+        reduce: key
+            .backward
+            .then(|| Kernel::new(ctx, &module, "sram_loop_reduce")),
+    })
+}
+
+/// The parameters of one dispatch, in a uniform buffer on every device. With
+/// immediates, llvmpipe (Mesa 25.2.8, LLVM 20.1.2, aarch64) crashed in the
+/// code it compiled for some of these kernels, at rows of 48 values and more;
+/// with a uniform buffer the same kernels run.
+fn params(ctx: &WgpuContext, words: &[u32]) -> Scratch {
+    Scratch(uniform_buffer(ctx, bytemuck::cast_slice(words)))
+}
+
+/// How one direction of a call runs.
+struct Route {
+    plan: Plan,
+    kernels: Arc<Kernels>,
+    /// Steps between the states the backward keeps; K for the forward.
+    stride: u32,
+    /// Multiply-adds a workgroup runs for its rows.
+    chunk_work: u64,
+}
+
+impl ComputeEngine {
+    fn sram_loop_kernels(&self, ctx: &WgpuContext, key: Key) -> Result<Arc<Kernels>, String> {
+        self.sram_loop
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .entry(key)
+            .or_insert_with(|| {
+                compile(ctx, key)
+                    .map(Arc::new)
+                    .inspect_err(|e| log::warn!("sram_loop: the device refused a kernel: {e}"))
+            })
+            .clone()
+    }
+
+    /// The plan and kernels of one direction, or why it cannot run.
+    fn sram_loop_route(
+        &self,
+        ctx: &WgpuContext,
+        dims: Dims,
+        spec: LoopSpec,
+        backward: bool,
+    ) -> Result<Route, SramLoopError> {
+        let no = |why: String| {
+            log::debug!("sram_loop: no kernel: {why}");
+            SramLoopError::Unsupported(why)
+        };
+        if !dims.hidden.is_multiple_of(4) {
+            return Err(no(format!("{} is not a multiple of 4", dims.hidden)));
+        }
+        let h4 = dims.hidden / 4;
+        let limits = ctx.device.limits();
+        let buffers = if backward { 7 } else { 5 } + 2 * u32::from(dims.gated);
+        if buffers > limits.max_storage_buffers_per_shader_stage {
+            return Err(no(format!(
+                "needs {buffers} storage buffers per stage, this device allows {}",
+                limits.max_storage_buffers_per_shader_stage
+            )));
+        }
+        let profile = ctx.profile();
+        let Some(plan) = plan(
+            h4,
+            profile.max_workgroup_threads,
+            profile.max_workgroup_storage_bytes,
+            dims.gated,
+            backward,
+        ) else {
+            return Err(no(format!(
+                "a row of {} values does not fit {} bytes of workgroup memory",
+                dims.hidden, profile.max_workgroup_storage_bytes
+            )));
+        };
+        let (stride, matvecs) = if backward {
+            let stride = spec.steps.div_ceil(plan.slots + 1);
+            (stride, backward_matvecs(spec.steps, stride))
+        } else {
+            (spec.steps, u64::from(spec.steps))
+        };
+        let chunk_work = u64::from(plan.rows.min(dims.rows))
+            .saturating_mul(u64::from(dims.hidden) * u64::from(dims.hidden))
+            .saturating_mul(1 + u64::from(dims.gated))
+            .saturating_mul(matvecs);
+        if chunk_work > MAX_GROUP_WORK {
+            return Err(no(format!(
+                "{} steps of {} values are too much work for one dispatch",
+                spec.steps, dims.hidden
+            )));
+        }
+        if backward {
+            let bytes = 16 * slice_layout(h4, dims.gated).1;
+            if bytes
+                > limits
+                    .max_storage_buffer_binding_size
+                    .min(limits.max_buffer_size)
+            {
+                return Err(no(format!(
+                    "a {bytes}-byte gradient slice is larger than a binding may be"
+                )));
+            }
+        }
+        let key = Key {
+            backward,
+            hidden: dims.hidden,
+            plan,
+            gated: dims.gated,
+            act: spec.act,
+            residual: spec.residual,
+        };
+        let kernels = self.sram_loop_kernels(ctx, key).map_err(no)?;
+        Ok(Route {
+            plan,
+            kernels,
+            stride,
+            chunk_work,
+        })
+    }
+
+    /// Checks that [`sram_loop_forward`](Self::sram_loop_forward), and with
+    /// `train` also [`sram_loop_backward`](Self::sram_loop_backward), can run
+    /// these shapes on this device, compiling the kernels they need.
+    ///
+    /// # Errors
+    ///
+    /// [`SramLoopError::Input`] for shapes, types or a spec the loop does not
+    /// take. [`SramLoopError::Unsupported`] when only the kernels cannot run
+    /// them: rows too wide for the workgroup memory or not a multiple of 4,
+    /// too few storage buffers per stage, a loop too long for one dispatch, or
+    /// a kernel the device refuses.
+    pub fn sram_loop_check(
+        &self,
+        ctx: &WgpuContext,
+        h: &UnifiedTensor,
+        weights: &LoopWeights<'_>,
+        spec: LoopSpec,
+        train: bool,
+    ) -> Result<(), SramLoopError> {
+        let dims = dims(h, weights, spec)?;
+        self.sram_loop_route(ctx, dims, spec, false)?;
+        if train {
+            self.sram_loop_route(ctx, dims, spec, true)?;
+        }
+        Ok(())
+    }
+
+    /// Runs `spec.steps` steps of the loop on `h [..., H]` and writes the last
+    /// state to `out`, in one dispatch.
+    ///
+    /// # Errors
+    ///
+    /// As [`sram_loop_check`](Self::sram_loop_check), and
+    /// [`SramLoopError::Input`] when `out` is not f32 of `h`'s size or shares
+    /// a buffer with an input. Nothing is recorded then.
+    pub fn sram_loop_forward(
+        &self,
+        ctx: &WgpuContext,
+        h: &UnifiedTensor,
+        weights: &LoopWeights<'_>,
+        spec: LoopSpec,
+        out: &UnifiedTensor,
+    ) -> Result<(), SramLoopError> {
+        let dims = dims(h, weights, spec)?;
+        if out.dtype != DType::FP32 || elements(out) != elements(h) {
+            return Err(SramLoopError::Input(format!(
+                "out must be f32 of shape {:?}, is {:?} {:?}",
+                h.shape, out.dtype, out.shape
+            )));
+        }
+        let mut entries: Vec<(u32, &dyn Arg)> = vec![
+            (1, h.buffer()),
+            (2, weights.norm.buffer()),
+            (3, weights.linear.buffer()),
+            (4, weights.bias.buffer()),
+        ];
+        let mut read = vec![h, weights.norm, weights.linear, weights.bias];
+        if let Some((matrix, bias)) = weights.gate {
+            entries.push((5, matrix.buffer()));
+            entries.push((6, bias.buffer()));
+            read.extend([matrix, bias]);
+        }
+        if read.iter().any(|t| t.buffer() == out.buffer()) {
+            return Err(SramLoopError::Input(
+                "out shares a buffer with an input".into(),
+            ));
+        }
+        let route = self.sram_loop_route(ctx, dims, spec, false)?;
+        let params = params(ctx, &[dims.rows, spec.steps, spec.eps.to_bits(), 0]);
+        entries.push((0, &params));
+        entries.push((7, out.buffer()));
+        let groups = grid(dims.rows.div_ceil(route.plan.rows));
+        self.run(ctx, &route.kernels.main, &entries, groups);
+        Ok(())
+    }
+
+    /// The gradients of the loop for `h`, its weights and `grad_out`, the
+    /// gradient of the last state. The states are recomputed in workgroup
+    /// memory, so no memory grows with the number of steps.
+    ///
+    /// # Errors
+    ///
+    /// As [`sram_loop_check`](Self::sram_loop_check) with `train`, and
+    /// [`SramLoopError::Input`] when `grad_out` is not f32 of `h`'s size.
+    /// Nothing is recorded then.
+    pub fn sram_loop_backward(
+        &self,
+        ctx: &WgpuContext,
+        h: &UnifiedTensor,
+        grad_out: &UnifiedTensor,
+        weights: &LoopWeights<'_>,
+        spec: LoopSpec,
+    ) -> Result<LoopGrads, SramLoopError> {
+        let dims = dims(h, weights, spec)?;
+        if grad_out.dtype != DType::FP32 || elements(grad_out) != elements(h) {
+            return Err(SramLoopError::Input(format!(
+                "grad_out must be f32 of shape {:?}, is {:?} {:?}",
+                h.shape, grad_out.dtype, grad_out.shape
+            )));
+        }
+        let route = self.sram_loop_route(ctx, dims, spec, true)?;
+        let Some(reduce) = &route.kernels.reduce else {
+            return Err(SramLoopError::Unsupported("no gradient sum kernel".into()));
+        };
+
+        // One slice of partial gradients per workgroup, and as many rows of
+        // chunks in each dispatch as the work bound allows.
+        let (parts, slice) = slice_layout(dims.hidden / 4, dims.gated);
+        let chunks = dims.rows.div_ceil(route.plan.rows);
+        let binding = ctx.device.limits().max_storage_buffer_binding_size;
+        let slices = u64::from(chunks)
+            .min(MAX_SLICES)
+            .min(MAX_PART_BYTES / (16 * slice))
+            .min(binding / (16 * slice))
+            .max(1);
+        let per_slice = (MAX_GROUP_WORK / route.chunk_work.max(1)).max(1);
+        let window = u32::try_from(slices.saturating_mul(per_slice)).unwrap_or(u32::MAX);
+        // At most 256 slices or one, so it fits.
+        let slices = slices as u32;
+        let part = UnifiedTensor::empty(ctx, &[(4 * slice * u64::from(slices)) as usize]);
+        let empty = |t: &UnifiedTensor| UnifiedTensor::empty(ctx, &t.shape);
+        let hidden = empty(h);
+
+        let mut first = 0u32;
+        while first < chunks {
+            let end = first.saturating_add(window).min(chunks);
+            let params = params(
+                ctx,
+                &[
+                    dims.rows,
+                    spec.steps,
+                    spec.eps.to_bits(),
+                    route.stride,
+                    slices,
+                    first,
+                    end,
+                    u32::from(first == 0),
+                ],
+            );
+            let mut entries: Vec<(u32, &dyn Arg)> = vec![
+                (0, &params),
+                (1, h.buffer()),
+                (2, weights.norm.buffer()),
+                (3, weights.linear.buffer()),
+                (4, weights.bias.buffer()),
+                (7, grad_out.buffer()),
+                (8, hidden.buffer()),
+                (9, part.buffer()),
+            ];
+            if let Some((matrix, bias)) = weights.gate {
+                entries.push((5, matrix.buffer()));
+                entries.push((6, bias.buffer()));
+            }
+            self.run(ctx, &route.kernels.main, &entries, grid(slices));
+            first = end;
+        }
+
+        let linear = empty(weights.linear);
+        let gate = weights.gate.map(|(matrix, _)| empty(matrix));
+        let norm = empty(weights.norm);
+        let bias = empty(weights.bias);
+        let gate_bias = weights.gate.map(|(_, bias)| empty(bias));
+        // In the order of `slice_layout`.
+        let sums = [
+            Some(&linear),
+            gate.as_ref(),
+            Some(&norm),
+            Some(&bias),
+            gate_bias.as_ref(),
+        ];
+        for (sum, &(offset, len)) in sums.into_iter().flatten().zip(&parts) {
+            // Each is at most one slice, whose bytes fit a binding.
+            let params = params(ctx, &[offset as u32, len as u32, slices, slice as u32]);
+            let entries: [(u32, &dyn Arg); 3] =
+                [(0, &params), (1, part.buffer()), (2, sum.buffer())];
+            let groups = grid((len as u32).div_ceil(route.plan.lanes));
+            self.run(ctx, reduce, &entries, groups);
+        }
+        Ok(LoopGrads {
+            hidden,
+            norm,
+            linear,
+            bias,
+            gate: gate.zip(gate_bias),
+        })
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::panic)]
+mod tests {
+    use super::{
+        backward_matvecs, plan, slice_layout, source, workgroup_bytes, Key, LoopAct, Plan,
+    };
+
+    const ACTS: [LoopAct; 5] = [
+        LoopAct::Identity,
+        LoopAct::Relu,
+        LoopAct::Silu,
+        LoopAct::GeluTanh,
+        LoopAct::GeluErf,
+    ];
+
+    /// One key per variant the templates have, for a few shapes.
+    fn keys() -> Vec<Key> {
+        let mut keys = Vec::new();
+        for (hidden, rows, slots) in [(4, 64, 3), (8, 1, 0), (64, 4, 1), (1024, 1, 3)] {
+            for backward in [false, true] {
+                for gated in [false, true] {
+                    for act in ACTS {
+                        for residual in [false, true] {
+                            let slots = if backward { slots } else { 0 };
+                            let plan = Plan {
+                                lanes: 64,
+                                rows,
+                                slots,
+                            };
+                            keys.push(Key {
+                                backward,
+                                hidden,
+                                plan,
+                                gated,
+                                act,
+                                residual,
+                            });
+                        }
+                    }
+                }
+            }
+        }
+        keys
+    }
+
+    fn validate(key: Key, src: &str, caps: naga::valid::Capabilities) -> naga::Module {
+        let module = match naga::front::wgsl::parse_str(src) {
+            Ok(module) => module,
+            Err(e) => panic!("{key:?}: WGSL parse error:\n{}", e.emit_to_string(src)),
+        };
+        let mut validator = naga::valid::Validator::new(naga::valid::ValidationFlags::all(), caps);
+        if let Err(e) = validator.validate(&module) {
+            panic!("{key:?}: WGSL validation error:\n{}", e.emit_to_string(src));
+        }
+        module
+    }
+
+    fn constant(module: &naga::Module, name: &str) -> u64 {
+        let found = module
+            .constants
+            .iter()
+            .find(|(_, c)| c.name.as_deref() == Some(name));
+        match found.map(|(_, c)| &module.global_expressions[c.init]) {
+            Some(naga::Expression::Literal(naga::Literal::U32(v))) => u64::from(*v),
+            other => panic!("{name}: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn every_kernel_validates_and_takes_the_planned_workgroup_memory() {
+        for key in keys() {
+            let src = source(key);
+            // No marker line survives, a misspelt one included.
+            let marker = src.lines().any(|l| l.trim_start().starts_with("//#"));
+            assert!(!marker, "{key:?}");
+            let module = validate(key, &src, naga::valid::Capabilities::empty());
+            let bytes: u64 = module
+                .global_variables
+                .iter()
+                .filter(|(_, v)| v.space == naga::AddressSpace::WorkGroup)
+                .map(|(_, v)| {
+                    let size = module.types[v.ty].inner.size(module.to_ctx());
+                    u64::from(size.div_ceil(16) * 16)
+                })
+                .sum();
+            let h4 = key.hidden / 4;
+            let planned = workgroup_bytes(key.plan, h4, key.gated, key.backward);
+            assert_eq!(bytes, planned, "{key:?}");
+            if key.backward {
+                let (parts, slice) = slice_layout(h4, key.gated);
+                assert_eq!(constant(&module, "SLICE"), slice, "{key:?}");
+                let ds = parts[parts.len() - if key.gated { 3 } else { 2 }].0;
+                assert_eq!(constant(&module, "AT_DS"), ds, "{key:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_row_fits_up_to_the_workgroup_limit() {
+        // (bytes, gated, backward, the widest row)
+        for (bytes, gated, backward, widest) in [
+            (32_768, false, false, 4092),
+            (32_768, true, false, 4092),
+            (16_384, false, false, 2044),
+            (32_768, false, true, 2044),
+            (32_768, true, true, 1636),
+            (16_384, false, true, 1020),
+            (16_384, true, true, 816),
+        ] {
+            let fits = |hidden: u32| plan(hidden / 4, 256, bytes, gated, backward);
+            let at = fits(widest).map(|p| (p.rows, p.lanes));
+            assert_eq!(at, Some((1, 64)), "{bytes} {gated} {backward}");
+            assert_eq!(fits(widest + 4), None, "{bytes} {gated} {backward}");
+        }
+    }
+
+    #[test]
+    fn narrow_rows_share_a_workgroup_and_keep_states() {
+        let plan_of = |h4, backward| plan(h4, 256, 32_768, true, backward);
+        let at = |lanes, rows, slots| Some(Plan { lanes, rows, slots });
+        assert_eq!(plan_of(1, false), at(64, 64, 0));
+        assert_eq!(plan_of(2, true), at(64, 32, 3));
+        assert_eq!(plan_of(16, true), at(64, 4, 3));
+        // 16 * 409 * 5 bytes leave no room for a kept state.
+        assert_eq!(plan_of(409, true), at(64, 1, 0));
+        assert_eq!(plan(16, 16, 32_768, false, false), at(16, 1, 0));
+    }
+
+    #[test]
+    fn backward_cost_counts_the_replayed_steps() {
+        assert_eq!(backward_matvecs(1, 1), 3);
+        // Four kept states 0, 2, 4, 6: 24 + 6 to fill them + 4 replays.
+        assert_eq!(backward_matvecs(8, 2), 34);
+        // Only h0: 24 + 0 + (0 + 1 + ... + 7) replays.
+        assert_eq!(backward_matvecs(8, 8), 52);
+        // Kept 0, 3, 6 of 7 steps: 21 + 6 + (3 + 3 + 0).
+        assert_eq!(backward_matvecs(7, 3), 33);
+    }
+}

@@ -1,0 +1,276 @@
+// The backward persistent loop, with memory constant in K. No state is stored
+// per step: h0 comes from storage, up to SLOTS later states are kept in
+// workgroup memory, and the rest are recomputed with the forward's own step
+// (sram_loop_common.wgsl). For k = K - 1 down to 0 a workgroup rebuilds h_k,
+// takes the local gradients of step k, adds the weight gradients into its own
+// slice of sl_part and passes lambda, the gradient of the state, back.
+// `sram_loop_reduce` then adds the slices into the weight gradients.
+
+struct SlLoop {
+    rows: u32,
+    steps: u32,
+    eps: f32,
+    stride: u32,      // steps between the kept states
+    slices: u32,      // workgroups of the dispatch, one slice of sl_part each
+    chunk_first: u32, // this dispatch runs the chunks [chunk_first, chunk_end)
+    chunk_end: u32,
+    clear: u32,       // 1 in the first dispatch, where the slices start empty
+}
+@group(0) @binding(0) var<uniform> sl_p: SlLoop;
+@group(0) @binding(7) var<storage, read> sl_dy: array<vec4<f32>>;
+@group(0) @binding(8) var<storage, read_write> sl_dh: array<vec4<f32>>;
+@group(0) @binding(9) var<storage, read_write> sl_part: array<vec4<f32>>;
+
+//#slots
+var<workgroup> w_ck: array<vec4<f32>, SLOTS * R * H4>;
+//#end
+var<workgroup> w_lam: array<vec4<f32>, R * H4>;
+var<workgroup> w_da: array<vec4<f32>, R * H4>;
+//#gated
+var<workgroup> w_dg: array<vec4<f32>, R * H4>;
+//#end
+var<workgroup> w_dot: array<f32, R>;
+
+// A slice of sl_part, in vec4s: dW, (dWg,) ds, db, (dbg). The host splits it
+// the same way for sram_loop_reduce.
+const AT_DWG: u32 = H * H4;
+//#gated
+const AT_DS: u32 = 2u * H * H4;
+//#end
+//#plain
+const AT_DS: u32 = H * H4;
+//#end
+const AT_DB: u32 = AT_DS + H4;
+const AT_DBG: u32 = AT_DB + H4;
+//#gated
+const SLICE: u32 = AT_DBG + H4;
+//#end
+//#plain
+const SLICE: u32 = AT_DB + H4;
+//#end
+
+// Zeroes this workgroup's slice, each element by the lane that adds to it.
+fn sl_zero(lane: u32, at: u32) {
+    for (var q = lane; q < H * H4; q += WG) {
+        sl_part[at + q] = vec4<f32>(0.0);
+//#gated
+        sl_part[at + AT_DWG + q] = vec4<f32>(0.0);
+//#end
+    }
+    for (var j = lane; j < H4; j += WG) {
+        sl_part[at + AT_DS + j] = vec4<f32>(0.0);
+        sl_part[at + AT_DB + j] = vec4<f32>(0.0);
+//#gated
+        sl_part[at + AT_DBG + j] = vec4<f32>(0.0);
+//#end
+    }
+}
+
+// Adds this step into the slice: dW[i, j] += sum over rows of n[r, i] da[r, j]
+// and db[j] += sum over rows of da[r, j], and the same for the gate.
+fn sl_sums(lane: u32, at: u32, rows: u32) {
+    for (var q = lane; q < H * H4; q += WG) {
+        let i = q / H4;
+        let j = q % H4;
+        var dw = vec4<f32>(0.0);
+//#gated
+        var dwg = vec4<f32>(0.0);
+//#end
+        for (var r = 0u; r < rows; r++) {
+            let n = w_n[r * H4 + i / 4u][i % 4u];
+            dw += n * w_da[r * H4 + j];
+//#gated
+            dwg += n * w_dg[r * H4 + j];
+//#end
+        }
+        sl_part[at + q] += dw;
+//#gated
+        sl_part[at + AT_DWG + q] += dwg;
+//#end
+    }
+    for (var j = lane; j < H4; j += WG) {
+        var db = vec4<f32>(0.0);
+//#gated
+        var dbg = vec4<f32>(0.0);
+//#end
+        for (var r = 0u; r < rows; r++) {
+            db += w_da[r * H4 + j];
+//#gated
+            dbg += w_dg[r * H4 + j];
+//#end
+        }
+        sl_part[at + AT_DB + j] += db;
+//#gated
+        sl_part[at + AT_DBG + j] += dbg;
+//#end
+    }
+}
+
+// Element e of dn = da W^T (+ dg Wg^T): four columns i of one row.
+fn sl_pull(e: u32) -> vec4<f32> {
+    let row = (e / H4) * H4;
+    let i = (e % H4) * 4u;
+    var dn = vec4<f32>(0.0);
+    for (var j = 0u; j < H4; j++) {
+        let at = i * H4 + j;
+        let da = w_da[row + j];
+        dn += vec4<f32>(dot(sl_w[at], da), dot(sl_w[at + H4], da), dot(sl_w[at + 2u * H4], da), dot(sl_w[at + 3u * H4], da));
+//#gated
+        let dg = w_dg[row + j];
+        dn += vec4<f32>(dot(sl_gw[at], dg), dot(sl_gw[at + H4], dg), dot(sl_gw[at + 2u * H4], dg), dot(sl_gw[at + 3u * H4], dg));
+//#end
+    }
+    return dn;
+}
+
+// The backward of one step, whose input state is in w_h: lambda (w_lam) goes
+// from the gradient of its output to the gradient of its input, and the
+// weight gradients join the slice.
+fn sl_step_back(lane: u32, at: u32, rows: u32, eps: f32) {
+    let size = rows * H4;
+    sl_norm(lane, rows, eps);
+    // da and dg: the gradients of the two linear outputs.
+    for (var e = lane; e < size; e += WG) {
+        let u = sl_products(e);
+        let dz = w_lam[e] * loop_slope(sl_input(u));
+//#gated
+        w_da[e] = dz * sl_silu(u.g);
+        w_dg[e] = dz * sl_silu_slope(u.g) * u.a;
+//#end
+//#plain
+        w_da[e] = dz;
+//#end
+    }
+    workgroupBarrier();
+    sl_sums(lane, at, rows);
+    workgroupBarrier();
+    // dn takes over w_n: the normed rows are not needed again.
+    for (var e = lane; e < size; e += WG) {
+        w_n[e] = sl_pull(e);
+    }
+    workgroupBarrier();
+    // ds[j] += sum over rows of m h dn, and each row's sum of s h dn.
+    for (var j = lane; j < H4; j += WG) {
+        var ds = vec4<f32>(0.0);
+        for (var r = 0u; r < rows; r++) {
+            ds += w_m[r] * w_h[r * H4 + j] * w_n[r * H4 + j];
+        }
+        sl_part[at + AT_DS + j] += ds;
+    }
+    if lane < rows {
+        var shdn = 0.0;
+        for (var j = 0u; j < H4; j++) {
+            shdn += dot(sl_s[j] * w_h[lane * H4 + j], w_n[lane * H4 + j]);
+        }
+        w_dot[lane] = shdn;
+    }
+    workgroupBarrier();
+    // dh = m s dn - (m^3 / H) h sum(s h dn), plus lambda itself if residual.
+    for (var e = lane; e < size; e += WG) {
+        let r = e / H4;
+        let m = w_m[r];
+        let dh = m * sl_s[e % H4] * w_n[e] - (m * m * m / f32(H)) * w_h[e] * w_dot[r];
+        w_lam[e] = select(dh, w_lam[e] + dh, RESIDUAL);
+    }
+}
+
+// Puts the kept state of `slot` (the input of step slot * stride) into w_h.
+fn sl_reload(lane: u32, size: u32, base: u32, slot: u32) {
+//#slots
+    if slot > 0u {
+        for (var e = lane; e < size; e += WG) {
+            w_h[e] = w_ck[(slot - 1u) * R * H4 + e];
+        }
+        return;
+    }
+//#end
+    for (var e = lane; e < size; e += WG) {
+        w_h[e] = sl_h[base + e];
+    }
+}
+
+// Back-propagates the rows of one chunk into this workgroup's slice.
+fn sl_chunk(lane: u32, at: u32, chunk: u32) {
+    let first = chunk * R;
+    let rows = min(R, sl_p.rows - first);
+    let size = rows * H4;
+    let base = first * H4;
+    let eps = sl_p.eps;
+    let stride = sl_p.stride;
+    for (var e = lane; e < size; e += WG) {
+        w_lam[e] = sl_dy[base + e];
+    }
+//#slots
+    // Keeps the inputs of steps stride, 2 stride, ... below K.
+    sl_reload(lane, size, base, 0u);
+    workgroupBarrier();
+    let kept = (sl_p.steps - 1u) / stride;
+    for (var s = 0u; s < kept; s++) {
+        for (var t = 0u; t < stride; t++) {
+            sl_step(lane, rows, eps);
+        }
+        for (var e = lane; e < size; e += WG) {
+            w_ck[s * R * H4 + e] = w_h[e];
+        }
+    }
+//#end
+    for (var i = 0u; i < sl_p.steps; i++) {
+        let k = sl_p.steps - 1u - i;
+        let slot = k / stride;
+        sl_reload(lane, size, base, slot);
+        workgroupBarrier();
+        for (var t = slot * stride; t < k; t++) {
+            sl_step(lane, rows, eps);
+        }
+        sl_step_back(lane, at, rows, eps);
+    }
+    for (var e = lane; e < size; e += WG) {
+        sl_dh[base + e] = w_lam[e];
+    }
+}
+
+@compute @workgroup_size(WG)
+fn sram_loop_backward(
+    @builtin(local_invocation_index) lane: u32,
+    @builtin(workgroup_id) id: vec3<u32>,
+    @builtin(num_workgroups) count: vec3<u32>,
+) {
+    let slice_id = id.x + id.y * count.x;
+    if slice_id >= sl_p.slices {
+        return;
+    }
+    let at = slice_id * SLICE;
+    if sl_p.clear == 1u {
+        sl_zero(lane, at);
+    }
+    for (var c = sl_p.chunk_first + slice_id; c < sl_p.chunk_end; c += sl_p.slices) {
+        sl_chunk(lane, at, c);
+    }
+}
+
+struct SlSum {
+    offset: u32, // of one gradient inside a slice, in vec4s
+    len: u32,    // of that gradient
+    slices: u32,
+    pitch: u32,  // vec4s per slice
+}
+@group(0) @binding(0) var<uniform> sl_r: SlSum;
+@group(0) @binding(1) var<storage, read> sl_sum_in: array<vec4<f32>>;
+@group(0) @binding(2) var<storage, read_write> sl_sum_out: array<vec4<f32>>;
+
+// Adds one gradient's slices.
+@compute @workgroup_size(WG)
+fn sram_loop_reduce(
+    @builtin(global_invocation_id) gid: vec3<u32>,
+    @builtin(num_workgroups) count: vec3<u32>,
+) {
+    let q = gid.x + gid.y * count.x * WG;
+    if q >= sl_r.len {
+        return;
+    }
+    var acc = vec4<f32>(0.0);
+    for (var s = 0u; s < sl_r.slices; s++) {
+        acc += sl_sum_in[s * sl_r.pitch + sl_r.offset + q];
+    }
+    sl_sum_out[q] = acc;
+}
