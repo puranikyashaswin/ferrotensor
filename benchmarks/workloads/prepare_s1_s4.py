@@ -221,38 +221,64 @@ def _carry_over_workloads(
     seed: int,
     input_sha256: str,
 ) -> dict[str, Any]:
-    """Preserve untouched workload entries from an existing compatible manifest."""
+    """Preserve untouched workload entries from an existing compatible manifest, or refuse silent drops."""
     manifest_path = out_dir / "manifest.json"
     if not manifest_path.is_file():
         return {}
+    is_subset = set(specs) < set(DEFAULT_SPECS)
     try:
         existing = _common.load_json_file(manifest_path)
-    except (OSError, ValueError):
+    except (OSError, ValueError) as exc:
+        if is_subset:
+            raise ValueError(
+                f"cannot update subset {sorted(specs)} in {out_dir}: existing manifest.json is unreadable ({exc})"
+            ) from exc
         return {}
-    if not isinstance(existing, dict) or existing.get("seed") != seed:
-        return {}
-    src = existing.get("source")
-    if not isinstance(src, dict) or src.get("input_sha256") != input_sha256:
-        return {}
-    prev_workloads = existing.get("workloads")
-    if not isinstance(prev_workloads, dict):
+    if not isinstance(existing, dict) or not isinstance(existing.get("workloads"), dict):
+        if is_subset:
+            raise ValueError(
+                f"cannot update subset {sorted(specs)} in {out_dir}: existing manifest.json has invalid structure"
+            )
         return {}
 
+    prev_workloads = existing["workloads"]
+    untouched = sorted(wid for wid in prev_workloads if wid not in specs)
+    if not untouched:
+        return {}
+
+    prev_seed = existing.get("seed")
+    if prev_seed != seed:
+        raise ValueError(
+            f"cannot update subset {sorted(specs)} with seed {seed}: existing manifest in {out_dir} "
+            f"tracks {untouched} built with seed {prev_seed}; pass --seed {prev_seed}, regenerate all "
+            f"tracked workloads, or write to a separate --out directory"
+        )
+    src = existing.get("source")
+    if not isinstance(src, dict) or src.get("input_sha256") != input_sha256:
+        raise ValueError(
+            f"cannot update subset {sorted(specs)} with a different input file: existing manifest in "
+            f"{out_dir} tracks {untouched} built from another input; reuse the original --input, "
+            f"regenerate all tracked workloads, or write to a separate --out directory"
+        )
+
     kept: dict[str, Any] = {}
-    for wid, entry in prev_workloads.items():
-        if wid in specs or wid not in DEFAULT_SPECS or not isinstance(entry, dict):
-            continue
-        tr = entry.get("train")
-        ho = entry.get("heldout")
-        if (
-            isinstance(tr, dict)
+    for wid in untouched:
+        entry = prev_workloads[wid]
+        tr = entry.get("train") if isinstance(entry, dict) else None
+        ho = entry.get("heldout") if isinstance(entry, dict) else None
+        if not (
+            wid in DEFAULT_SPECS
+            and isinstance(tr, dict)
             and isinstance(ho, dict)
             and is_non_empty_str(tr.get("path"))
             and is_non_empty_str(ho.get("path"))
             and (out_dir / tr["path"]).is_file()
             and (out_dir / ho["path"]).is_file()
         ):
-            kept[wid] = entry
+            raise ValueError(
+                f"cannot preserve untouched workload {wid!r} from {manifest_path}: entry or split files are missing"
+            )
+        kept[wid] = entry
     return kept
 
 

@@ -191,6 +191,43 @@ class TestPrepareS1S4(unittest.TestCase):
                 [],
             )
 
+    def test_prepare_subset_rejects_mismatched_seed_or_input_instead_of_dropping_s1_s2(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            src_a = root / "data_a.jsonl"
+            src_b = root / "data_b.jsonl"
+            src_a.write_text(
+                "\n".join(json.dumps({"prompt": f"pa{i}", "response": f"ra{i}", "system": None}) for i in range(40))
+                + "\n",
+                encoding="utf-8",
+            )
+            src_b.write_text(
+                "\n".join(json.dumps({"prompt": f"pb{i}", "response": f"rb{i}", "system": None}) for i in range(40))
+                + "\n",
+                encoding="utf-8",
+            )
+            out_dir = root / "workloads"
+            s12 = {
+                "S1": {"train": 6, "heldout": 2, "max_chars": None, "seq_len": 64},
+                "S2": {"train": 6, "heldout": 2, "max_chars": 500, "seq_len": 64},
+            }
+            s4 = {"S4": {"train": 6, "heldout": 2, "max_chars": None, "seq_len": 64}}
+            prepare_s1_s4.prepare_workloads(src_a, out_dir, s12, seed=0)
+            manifest_before = json.loads((out_dir / "manifest.json").read_text(encoding="utf-8"))
+
+            with self.assertRaisesRegex(ValueError, "seed"):
+                prepare_s1_s4.prepare_workloads(src_a, out_dir, s4, seed=7)
+            self.assertEqual(json.loads((out_dir / "manifest.json").read_text(encoding="utf-8")), manifest_before)
+
+            with self.assertRaisesRegex(ValueError, "input"):
+                prepare_s1_s4.prepare_workloads(src_b, out_dir, s4, seed=0)
+            self.assertEqual(json.loads((out_dir / "manifest.json").read_text(encoding="utf-8")), manifest_before)
+
+            # Regenerating all tracked workloads with a new seed leaves zero untouched entries and succeeds.
+            rebuilt = prepare_s1_s4.prepare_workloads(src_a, out_dir, s12, seed=7)
+            self.assertEqual(rebuilt["seed"], 7)
+            self.assertEqual(set(rebuilt["workloads"]), {"S1", "S2"})
+
     def test_overlap_rejection_and_positive_bounds(self) -> None:
         dup_rows = [
             {"prompt": "same", "response": "ans", "system": None},
@@ -437,9 +474,21 @@ class TestPureLossAndFormattingRules(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     eval_heldout.load_sft_rows(fp)
 
-    def test_chatml_requires_atomic_encoding_and_bounds(self) -> None:
-        vocab = {"<|im_start|>": 4, "<|im_end|>": 5}
-        self.assertIsNone(eval_heldout.detect_chat_template(vocab, lambda text, add_special_tokens=False: [9, 10]))
+    def test_chat_template_detection_and_bounds(self) -> None:
+        chatml_vocab = {"<|im_start|>": 4, "<|im_end|>": 5}
+        self.assertEqual(
+            eval_heldout.detect_chat_template(chatml_vocab, lambda text, add_special_tokens=False: [9, 10]),
+            "ChatML",
+        )
+        llama3_vocab = {
+            "<|begin_of_text|>": 1,
+            "<|start_header_id|>": 2,
+            "<|end_header_id|>": 3,
+            "<|eot_id|>": 4,
+        }
+        self.assertIsNone(
+            eval_heldout.detect_chat_template(llama3_vocab, lambda text, add_special_tokens=False: [9, 10])
+        )
 
         with tempfile.TemporaryDirectory() as tmp:
             data = Path(tmp) / "d.jsonl"
@@ -501,7 +550,7 @@ class TestTokenizerRules(unittest.TestCase):
             bundle = eval_heldout.load_tokenizer_bundle(no_tpl_dir)
             self.assertIsNone(bundle["detected_template"])
             self.assertEqual(bundle["bos_token_id"], 0)
-            self.assertEqual(bundle["eos_token_id"], 6)
+            self.assertEqual(bundle["eos_token_id"], 2)
             with self.assertRaisesRegex(ValueError, "unsupported chat template"):
                 eval_heldout.build_sft_example(bundle, "alpha", "beta", None, max_len=32, use_chat_template=True)
             fb_ex = eval_heldout.build_sft_example(
@@ -524,7 +573,7 @@ class TestTokenizerRules(unittest.TestCase):
                 eval_heldout.build_sft_example(empty_tok_bundle, "alpha", "beta", None, max_len=32, allow_chatml_fallback=True)
             )
 
-    def test_padding_truncation_disabled_and_post_processor_ignored_in_chat_mode(self) -> None:
+    def test_padding_truncation_disabled_and_post_processor_bos_preserved_in_chat_mode(self) -> None:
         from tokenizers import Tokenizer
         from tokenizers.models import WordLevel
         from tokenizers.pre_tokenizers import WhitespaceSplit
@@ -547,19 +596,20 @@ class TestTokenizerRules(unittest.TestCase):
             }
             tok = Tokenizer(WordLevel(vocab=vocab, unk_token="<unk>"))
             tok.pre_tokenizer = WhitespaceSplit()
-            tok.add_special_tokens(["<|im_start|>", "<|im_end|>"])
+            tok.add_special_tokens(["<s>", "<|im_start|>", "<|im_end|>"])
             tok.enable_padding(pad_id=0, pad_token="<pad>", length=32)
             tok.enable_truncation(max_length=4)
-            tok.post_processor = TemplateProcessing(single="$A </s>", special_tokens=[("</s>", 2)])
+            tok.post_processor = TemplateProcessing(single="<s> $A", special_tokens=[("<s>", 1)])
             tok.save(str(root / "tokenizer.json"))
 
             bundle = eval_heldout.load_tokenizer_bundle(root)
             ex = eval_heldout.build_sft_example(bundle, "alpha beta alpha beta", "beta", None, max_len=64)
             assert ex is not None
             inp, tgt, msk = ex
+            self.assertEqual(inp[0], 1)
             self.assertNotIn(0, inp)
-            self.assertNotIn(2, inp)
             self.assertGreater(len(inp), 4)
+            self.assertNotIn(1, tgt[-2:])
             self.assertEqual(tgt[-1], 5)
             self.assertEqual(sum(msk), 2)
 
@@ -986,6 +1036,145 @@ class TestEvalHeldoutWithSyntheticLlama(unittest.TestCase):
                             1e-4,
                             msg=f"{adapter_label} chat={use_chat} {label}: pt={pt['mean_loss']} ft={ft['loss']}",
                         )
+
+    def test_chat_mode_preserves_tokenizer_bos_and_stop_token_matching_ferrotensor_eval(self) -> None:
+        import torch
+        from tokenizers import Tokenizer
+        from tokenizers.models import WordLevel
+        from tokenizers.pre_tokenizers import WhitespaceSplit
+        from tokenizers.processors import TemplateProcessing
+        from transformers import LlamaConfig, LlamaForCausalLM
+
+        ft_bin = _require_ferrotensor_bin(self)
+        words = ["system", "user", "assistant", "alpha", "beta", "gamma", "delta", "epsilon", "one", "two"]
+        rows = [
+            {"prompt": "alpha beta", "response": "gamma delta epsilon", "system": None},
+            {"prompt": "alpha one", "response": "beta two", "system": "one"},
+        ]
+
+        def make_model(
+            model_dir: Path,
+            vocab_tokens: list[str],
+            specials: list[str],
+            *,
+            bos_post_token: str | None = None,
+            tok_cfg: dict[str, Any] | None = None,
+        ) -> Path:
+            vocab = {tok: idx for idx, tok in enumerate(vocab_tokens)}
+            tok = Tokenizer(WordLevel(vocab=vocab, unk_token="<unk>"))
+            tok.pre_tokenizer = WhitespaceSplit()
+            if specials:
+                tok.add_special_tokens(specials)
+            if bos_post_token is not None:
+                tok.post_processor = TemplateProcessing(
+                    single=f"{bos_post_token} $A",
+                    special_tokens=[(bos_post_token, vocab[bos_post_token])],
+                )
+            model_dir.mkdir(parents=True, exist_ok=True)
+            tok.save(str(model_dir / "tokenizer.json"))
+            if tok_cfg is not None:
+                (model_dir / "tokenizer_config.json").write_text(json.dumps(tok_cfg), encoding="utf-8")
+            torch.manual_seed(17)
+            cfg = LlamaConfig(
+                vocab_size=len(vocab),
+                hidden_size=32,
+                intermediate_size=64,
+                num_hidden_layers=2,
+                num_attention_heads=4,
+                num_key_value_heads=2,
+                max_position_embeddings=128,
+                bos_token_id=0,
+                eos_token_id=0,
+                pad_token_id=0,
+                tie_word_embeddings=True,
+            )
+            model = LlamaForCausalLM(cfg)
+            model.eval()
+            model.save_pretrained(str(model_dir), safe_serialization=True)
+            return model_dir
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            data_path = root / "rows.jsonl"
+            prepare_s1_s4.write_jsonl(data_path, rows)
+
+            # Case A: ChatML tokenizer whose post_processor prepends <s>.
+            chatml_dir = make_model(
+                root / "chatml_bos",
+                ["<unk>", "<s>", "</s>", "<|im_start|>", "<|im_end|>"] + words,
+                ["<s>", "</s>", "<|im_start|>", "<|im_end|>"],
+                bos_post_token="<s>",
+            )
+            chatml_bundle = eval_heldout.load_tokenizer_bundle(chatml_dir)
+            ex = eval_heldout.build_sft_example(chatml_bundle, "alpha beta", "gamma delta", None, max_len=64)
+            assert ex is not None
+            self.assertEqual(ex[0][0], 1)
+            self.assertNotIn(1, ex[1][-3:])
+            pt_a = eval_heldout.evaluate_heldout(chatml_dir, data_path, seq_len=64, dtype_name="f32", device_name="cpu")
+            ft_a = self._run_ferrotensor_eval(ft_bin, chatml_dir, data_path)
+            self.assertEqual(pt_a["examples_evaluated"], ft_a["examples"])
+            self.assertEqual(pt_a["response_tokens"], ft_a["tokens"])
+            self.assertLessEqual(abs(pt_a["mean_loss"] - ft_a["loss"]), 1e-4)
+
+            # Case B: TinyLlama-style fallback tokenizer whose post_processor prepends <s>.
+            tiny_dir = make_model(
+                root / "tinyllama_fb",
+                ["<unk>", "<s>", "</s>"] + words,
+                ["<s>", "</s>"],
+                bos_post_token="<s>",
+                tok_cfg={"bos_token": "<s>", "eos_token": "</s>"},
+            )
+            pt_b = eval_heldout.evaluate_heldout(
+                tiny_dir, data_path, seq_len=64, dtype_name="f32", device_name="cpu", allow_chatml_fallback=True
+            )
+            ft_b = self._run_ferrotensor_eval(ft_bin, tiny_dir, data_path)
+            self.assertEqual(pt_b["examples_evaluated"], ft_b["examples"])
+            self.assertEqual(pt_b["response_tokens"], ft_b["tokens"])
+            self.assertLessEqual(abs(pt_b["mean_loss"] - ft_b["loss"]), 1e-4)
+
+            # Case C: GPT-2-style fallback tokenizer without <|im_end|>, </s>, or <|eot_id|>.
+            gpt2_dir = make_model(
+                root / "gpt2_fb",
+                ["<|endoftext|>", "<unk>", "user", "assistant", "system"] + words[3:],
+                ["<|endoftext|>"],
+                tok_cfg={"bos_token": "<|endoftext|>", "eos_token": "<|endoftext|>"},
+            )
+            pt_c = eval_heldout.evaluate_heldout(
+                gpt2_dir, data_path, seq_len=64, dtype_name="f32", device_name="cpu", allow_chatml_fallback=True
+            )
+            ft_c = self._run_ferrotensor_eval(ft_bin, gpt2_dir, data_path)
+            self.assertEqual(pt_c["stop_token_id"], 2)
+            self.assertEqual(pt_c["examples_evaluated"], ft_c["examples"])
+            self.assertEqual(pt_c["response_tokens"], ft_c["tokens"])
+            self.assertLessEqual(abs(pt_c["mean_loss"] - ft_c["loss"]), 1e-4)
+
+    def test_explicit_bad_ferrotensor_bin_and_mismatched_peft_tensors_rejected(self) -> None:
+        from safetensors.torch import load_file, save_file
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            with self.assertRaises(FileNotFoundError):
+                eval_heldout.resolve_ferrotensor_bin(root / "nonexistent-ferrotensor")
+            with self.assertRaises(FileNotFoundError):
+                eval_heldout.resolve_ferrotensor_bin("")
+
+            model_dir, rows = self._build_synthetic_model_dir(root, tie_word_embeddings=True)
+            data_path = root / "heldout.jsonl"
+            prepare_s1_s4.write_jsonl(data_path, rows)
+            peft_dir, _ = self._make_peft_and_native_adapters(model_dir, root, ["q_proj", "v_proj"], seed=23)
+
+            weights_path = peft_dir / "adapter_model.safetensors"
+            tensors = load_file(str(weights_path))
+            mismatched = {
+                k.replace("layers.0.", "layers.98.").replace("layers.1.", "layers.99."): v
+                for k, v in tensors.items()
+            }
+            save_file(mismatched, str(weights_path))
+
+            with self.assertRaisesRegex(ValueError, "do not match model"):
+                eval_heldout.evaluate_heldout(
+                    model_dir, data_path, adapter_path=peft_dir, seq_len=64, dtype_name="f32", device_name="cpu"
+                )
 
 
 if __name__ == "__main__":

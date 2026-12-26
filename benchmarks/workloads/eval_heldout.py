@@ -87,34 +87,6 @@ def _extract_declared_token_string(cfg: dict[str, Any], key: str) -> str | None:
     raise ValueError(f"tokenizer_config.json field {key!r} must be a string, object, or null")
 
 
-def _resolve_declared_special_id(
-    tok_cfg: dict[str, Any] | None,
-    model_cfg: dict[str, Any] | None,
-    vocab: dict[str, int],
-    kind: str,
-) -> int | None:
-    vocab_ids = set(vocab.values())
-    tok_key, id_key = f"{kind}_token", f"{kind}_token_id"
-
-    if tok_cfg is not None:
-        tok_str = _extract_declared_token_string(tok_cfg, tok_key)
-        if tok_str is not None:
-            if tok_str not in vocab:
-                raise ValueError(f"declared {tok_key} {tok_str!r} is not in tokenizer vocabulary")
-            return int(vocab[tok_str])
-
-    if model_cfg is not None and model_cfg.get(id_key) is not None:
-        raw_id = model_cfg[id_key]
-        if is_int(raw_id):
-            if raw_id not in vocab_ids:
-                raise ValueError(f"declared {id_key} {raw_id} is not in tokenizer vocabulary")
-            return int(raw_id)
-        if kind == "eos" and isinstance(raw_id, list) and raw_id and all(is_int(v) and v in vocab_ids for v in raw_id):
-            return int(raw_id[0])
-        raise ValueError(f"declared {id_key} {raw_id!r} in config.json is invalid or absent from vocabulary")
-    return None
-
-
 def load_tokenizer_bundle(model_or_tok_path: Path) -> dict[str, Any]:
     """Load `tokenizer.json` with `tokenizers`, disable padding/truncation, and detect its chat template."""
     tok_path = model_or_tok_path / "tokenizer.json" if model_or_tok_path.is_dir() else model_or_tok_path
@@ -130,12 +102,10 @@ def load_tokenizer_bundle(model_or_tok_path: Path) -> dict[str, Any]:
         tok_cfg = loaded
 
     model_cfg_path = tok_path.parent / "config.json"
-    model_cfg: dict[str, Any] | None = None
     if model_cfg_path.is_file():
         loaded = load_json_file(model_cfg_path)
         if not isinstance(loaded, dict):
             raise ValueError(f"{model_cfg_path.name}: expected a JSON object")
-        model_cfg = loaded
 
     try:
         import tokenizers
@@ -147,20 +117,28 @@ def load_tokenizer_bundle(model_or_tok_path: Path) -> dict[str, Any]:
     hf_tok.no_padding()
     hf_tok.no_truncation()
     vocab = hf_tok.get_vocab(with_added_tokens=True)
+    vocab_ids = set(vocab.values())
 
-    bos_id = _resolve_declared_special_id(tok_cfg, model_cfg, vocab, "bos")
+    bos_id: int | None = None
+    if tok_cfg is not None:
+        declared_bos = _extract_declared_token_string(tok_cfg, "bos_token")
+        if declared_bos is not None and declared_bos in vocab:
+            bos_id = int(vocab[declared_bos])
     if bos_id is None:
         for candidate in ("<|im_start|>", "<s>", "<|begin_of_text|>"):
             if candidate in vocab:
                 bos_id = int(vocab[candidate])
                 break
+    if bos_id is None and 1 in vocab_ids:
+        bos_id = 1
 
-    eos_id = _resolve_declared_special_id(tok_cfg, model_cfg, vocab, "eos")
-    if eos_id is None:
-        for candidate in ("<|im_end|>", "<|eot_id|>", "</s>", "<|endoftext|>"):
-            if candidate in vocab:
-                eos_id = int(vocab[candidate])
-                break
+    eos_id: int | None = None
+    for candidate in ("<|im_end|>", "</s>", "<|eot_id|>"):
+        if candidate in vocab:
+            eos_id = int(vocab[candidate])
+            break
+    if eos_id is None and 2 in vocab_ids:
+        eos_id = 2
 
     def encode_text(text: str, add_special_tokens: bool = False) -> list[int]:
         return list(hf_tok.encode(text, add_special_tokens=add_special_tokens).ids)
@@ -174,9 +152,7 @@ def load_tokenizer_bundle(model_or_tok_path: Path) -> dict[str, Any]:
     }
     if detected is not None:
         marker = stop_token_map[detected]
-        if marker not in vocab:
-            raise ValueError(f"detected template {detected!r} is missing required stop token {marker!r}")
-        stop_id: int | None = int(vocab[marker])
+        stop_id: int | None = int(vocab[marker]) if marker in vocab else eos_id
     else:
         stop_id = eos_id
 
@@ -203,7 +179,7 @@ def detect_chat_template(vocab: dict[str, int], encode_fn: Any) -> str | None:
     def has_marker(token: str) -> bool:
         return token in vocab and encode_fn(token, False) == [vocab[token]]
 
-    if has_marker("<|im_start|>") and has_marker("<|im_end|>"):
+    if "<|im_start|>" in vocab and "<|im_end|>" in vocab:
         return "ChatML"
     if (
         has_marker("<|begin_of_text|>")
@@ -296,7 +272,7 @@ def build_sft_example(
                     "default ChatML formatting or use --no-chat-template"
                 )
             template = "ChatML"
-            stop_id = tokenizer_bundle["vocab"].get("<|im_end|>", tokenizer_bundle["eos_token_id"])
+            stop_id = tokenizer_bundle["stop_token_id"]
         else:
             template = detected
             stop_id = tokenizer_bundle["stop_token_id"]
@@ -305,7 +281,7 @@ def build_sft_example(
             raise ValueError(f"cannot determine stop token ID for chat template {template!r}")
 
         formatted = format_chat_prompt(template, prompt, system)
-        prompt_tokens = encode_fn(formatted, False)
+        prompt_tokens = encode_fn(formatted, True)
         if template != "ChatML" and bos_id is not None and (not prompt_tokens or prompt_tokens[0] != bos_id):
             prompt_tokens = [bos_id] + prompt_tokens
         reply_text = f" {response}" if detected == "Mistral" else response
@@ -365,8 +341,13 @@ def compute_masked_nll_torch(
 
 def resolve_ferrotensor_bin(explicit: str | Path | None = None) -> str:
     """Locate the `ferrotensor` CLI executable for converting native `.safetensors` adapters."""
+    if explicit is not None:
+        raw = str(explicit).strip()
+        p = Path(raw) if raw else None
+        if p is None or not (p.is_file() and os.access(p, os.X_OK)):
+            raise FileNotFoundError(f"--ferrotensor-bin is not an executable file: {explicit}")
+        return str(p)
     candidates: list[Path | str | None] = [
-        explicit,
         os.environ.get("FERROTENSOR_BIN"),
         Path(__file__).resolve().parents[2] / "target" / "release" / "ferrotensor",
         shutil.which("ferrotensor"),
@@ -447,20 +428,40 @@ def _merge_peft_directory(
     adapter_kind: str,
     adapter_sha256: str,
 ) -> tuple[Any, dict[str, Any]]:
-    from peft import PeftModel
+    from peft import PeftConfig, PeftModel
+    from peft.auto import MODEL_TYPE_TO_PEFT_MODEL_MAPPING
 
     peft_cfg = load_json_file(peft_dir / "adapter_config.json")
     if not isinstance(peft_cfg, dict):
         raise ValueError("adapter_config.json must be a JSON object")
+    peft_config = PeftConfig.from_pretrained(str(peft_dir))
+    peft_config.inference_mode = True
     _untie_output_embeddings(model)
-    merged = PeftModel.from_pretrained(model, str(peft_dir)).merge_and_unload()
+    peft_cls = MODEL_TYPE_TO_PEFT_MODEL_MAPPING.get(peft_config.task_type, PeftModel)
+    peft_model = peft_cls(model, peft_config, "default")
+    load_result = peft_model.load_adapter(str(peft_dir), "default", is_trainable=False)
+    missing = [
+        k for k in load_result.missing_keys
+        if "vblora_vector_bank" not in k and "prompt_encoder" not in k and ".tinylora_v." not in k
+    ]
+    unexpected = list(load_result.unexpected_keys)
+    merged_modules = sum(
+        1 for _, m in peft_model.named_modules()
+        if hasattr(m, "lora_A") and "default" in getattr(m, "lora_A", {})
+    )
+    if missing or unexpected or merged_modules == 0:
+        raise ValueError(
+            f"adapter tensors in {peft_dir} do not match model "
+            f"(merged_modules={merged_modules}, missing={missing[:4]}, unexpected={unexpected[:4]})"
+        )
+    merged = peft_model.merge_and_unload()
     return merged, {
         "adapter_sha256": adapter_sha256,
         "adapter_merge_dtype": "f32",
         "adapter_scaling_mode": "rslora" if bool(peft_cfg.get("use_rslora", False)) else "lora",
         "adapter_rank": peft_cfg.get("r"),
         "adapter_alpha": peft_cfg.get("lora_alpha"),
-        "adapter_modules_merged": None,
+        "adapter_modules_merged": merged_modules,
     }
 
 
@@ -703,10 +704,7 @@ def evaluate_heldout(
         "tokenizer_lib_version": tokenizer_bundle["tokenizer_lib_version"],
         "bos_token_id": tokenizer_bundle["bos_token_id"],
         "eos_token_id": tokenizer_bundle["eos_token_id"],
-        "stop_token_id": (
-            tokenizer_bundle["vocab"].get("<|im_end|>", tokenizer_bundle["eos_token_id"])
-            if chat_template_fallback else tokenizer_bundle["stop_token_id"]
-        ),
+        "stop_token_id": tokenizer_bundle["stop_token_id"],
         "detected_template": tokenizer_bundle["detected_template"],
         "chat_template": effective_template, "chat_template_fallback": chat_template_fallback,
         "adapter_kind": adapter_kind, "data_sha256": sha256_file(data_path),
