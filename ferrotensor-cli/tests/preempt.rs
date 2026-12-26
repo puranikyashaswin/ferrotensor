@@ -79,10 +79,7 @@ impl Running {
     /// Reads up to the log line of `step` or of a later one.
     fn wait_for_step(&mut self, step: usize) {
         while let Some(line) = self.line() {
-            let logged = line
-                .split_once('|')
-                .and_then(|(head, _)| head.trim().parse::<usize>().ok());
-            if logged.is_some_and(|logged| logged >= step) {
+            if logged_step(&line).is_some_and(|logged| logged >= step) {
                 return;
             }
         }
@@ -114,6 +111,19 @@ impl Running {
             stderr: self.stderr,
         }
     }
+}
+
+/// The step of a line of the training log.
+fn logged_step(line: &str) -> Option<usize> {
+    let (head, _) = line.split_once('|')?;
+    head.trim().parse().ok()
+}
+
+/// A resume that does not take up the position skips the data of the trained
+/// steps instead, which can give the same numbers, so its warning fails a test
+/// by itself.
+fn assert_position_taken_up(done: &Finished) {
+    assert!(!done.stderr.contains("has no position"), "{}", done.stderr);
 }
 
 /// A run that nothing stops.
@@ -150,6 +160,7 @@ fn preempt(args: &[&str], step: usize, signals: &[&str]) -> serde_json::Value {
         "{}",
         done.stderr
     );
+    assert_position_taken_up(&done);
     stopped
 }
 
@@ -206,7 +217,7 @@ fn checkpoint(out: &Path, file: &str) -> ([Tensors; 2], serde_json::Value) {
 }
 
 /// The tiny llama with attention dropout, so that every loss depends on the
-/// step counters, and 121 tokens: eight examples of 16.
+/// step counters, and 481 tokens: 32 examples of 16.
 struct Fixture {
     dir: TempDir,
 }
@@ -224,7 +235,7 @@ impl Fixture {
                 .expect("config JSON");
         json["attention_dropout"] = 0.2.into();
         std::fs::write(&config, json.to_string()).expect("write config");
-        write_token_bin(&dir.path().join("tokens.bin"), 121);
+        write_token_bin(&dir.path().join("tokens.bin"), 481);
         Self { dir }
     }
 
@@ -232,8 +243,10 @@ impl Fixture {
         text(&self.dir.path().join(name)).to_string()
     }
 
-    /// `command` on the model and the tokens, into `out`: batches of 3, 3
-    /// and 2 sequences in windows of 6, one log line per step.
+    /// `command` on the model and the tokens, into `out`, one log line per
+    /// step. A step takes 11 sequences and an epoch has batches of 11, 11 and
+    /// 10, so from step 3 to step 31 no step ends where a batch does, and a
+    /// resume that skips data in place of the position trains other weights.
     fn args(&self, command: &str, out: &str, extra: &[&str]) -> Vec<String> {
         let mut args: Vec<String> = [
             command,
@@ -242,9 +255,9 @@ impl Fixture {
             "--seq-len",
             "16",
             "--batch-size",
-            "3",
+            "11",
             "--grad-accum",
-            "2",
+            "1",
             "--log-every",
             "1",
             "--warmup-steps",
@@ -303,8 +316,9 @@ fn a_preempted_and_an_interrupted_train_run_end_like_one_run() {
         "{}",
         done.stderr
     );
+    assert_position_taken_up(&done);
 
-    run_to_the_end(&refs(&resumed));
+    assert_position_taken_up(&run_to_the_end(&refs(&resumed)));
     let (whole, parts) = (
         fixture.dir.path().join("whole"),
         fixture.dir.path().join("parts"),
@@ -323,14 +337,17 @@ fn a_preempted_finetune_run_ends_like_one_run() {
     let fixture = Fixture::new("preempt-finetune");
     let extra = ["--lora-rank", "4", "--memory-mib", "100000"];
     let whole = fixture.args("finetune", "whole", &extra);
-    run_to_the_end(&refs(&whole));
+    let summary = run_to_the_end(&refs(&whole)).stdout;
+    let summary: serde_json::Value = serde_json::from_str(&summary).expect("summary");
+    assert_eq!(summary["chosen"]["batch_size"], 11, "{summary}");
+    assert_eq!(summary["grad_accum"], 1, "{summary}");
 
     let parts = fixture.args("finetune", "parts", &extra);
     let stopped = preempt(&refs(&parts), 4, &["USR1"]);
     let saved = stopped["saved"].as_str().expect("the file").to_string();
     let mut resumed = parts.clone();
     resumed.extend(["--resume".to_string(), saved]);
-    run_to_the_end(&refs(&resumed));
+    assert_position_taken_up(&run_to_the_end(&refs(&resumed)));
 
     let (whole, parts) = (
         fixture.dir.path().join("whole"),
@@ -343,9 +360,10 @@ fn a_preempted_finetune_run_ends_like_one_run() {
     assert_eq!(checkpoint(&parts, file), checkpoint(&whole, file));
 }
 
-/// A text corpus of short lines that differ from each other.
+/// A text corpus of short lines that differ from each other: about 30 examples
+/// of 16, so an epoch ends in a batch short of 11.
 fn corpus(dir: &Path) -> String {
-    let lines: String = (0..60)
+    let lines: String = (0..16)
         .map(|i| {
             format!(
                 "line {i}: the {} fox {} {}.\n",
@@ -369,9 +387,9 @@ fn pretrain_args(data: &str, out: &Path, extra: &[&str]) -> Vec<String> {
         "--context",
         "16",
         "--batch-size",
-        "3",
+        "11",
         "--grad-accum",
-        "2",
+        "1",
         "--log-every",
         "1",
         "--warmup-steps",
@@ -430,7 +448,7 @@ fn preempted_pretrain_runs_end_like_one_run() {
         let mut resumed = args.clone();
         resumed.push("--resume".to_string());
         preempt(&refs(&resumed), step + 5, &["USR1"]);
-        run_to_the_end(&refs(&resumed));
+        assert_position_taken_up(&run_to_the_end(&refs(&resumed)));
 
         let expected = rows(&whole);
         assert_eq!(expected.len(), 60);
@@ -492,11 +510,13 @@ fn a_kill_during_a_write_leaves_the_checkpoint_before() {
     let state_json = parts.join("trained_weights.safetensors.state.json");
     let pipe = parts.join("trained_weights.safetensors.state.safetensors.tmp");
     let mut running = Running::start(&refs(&args));
-    // The first save is done once `.state.json` is there. The pipe cannot be
-    // made while a write holds the name, so it is tried after every line.
+    // The pipe cannot be made while a write holds the name, so it is tried
+    // after every line. From the line of step 5 on, the checkpoint before is one
+    // of step 4 or later, where a resume that skipped data would not be exact.
     loop {
-        running.line().expect("the run goes on");
-        if state_json.exists()
+        let line = running.line().expect("the run goes on");
+        if logged_step(&line).is_some_and(|step| step >= 5)
+            && state_json.exists()
             && Command::new("mkfifo")
                 .arg(&pipe)
                 .stderr(Stdio::null())
@@ -525,7 +545,7 @@ fn a_kill_during_a_write_leaves_the_checkpoint_before() {
 
     let saved = TrainingCheckpoint::load(&state_json).expect("the checkpoint before");
     let step = saved.training_state.step;
-    assert!((1..55).contains(&step), "step {step}");
+    assert!((4..55).contains(&step), "step {step}");
     let state = parts.join("trained_weights.safetensors.state.safetensors");
     let size = std::fs::metadata(&state).expect("state file").len();
     assert!(
@@ -538,7 +558,7 @@ fn a_kill_during_a_write_leaves_the_checkpoint_before() {
     std::fs::remove_file(parts.join("metrics.jsonl")).expect("remove the log");
     let mut resumed = args.clone();
     resumed.push("--resume".to_string());
-    run_to_the_end(&refs(&resumed));
+    assert_position_taken_up(&run_to_the_end(&refs(&resumed)));
 
     assert_eq!(rows(&parts), rows(&whole)[step..]);
     let file = "trained_weights.safetensors";
