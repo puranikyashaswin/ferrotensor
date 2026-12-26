@@ -141,7 +141,9 @@ fn memory_report_adds_up_and_does_not_change_training() {
     let mut trainer_on = trainer(&gpu_on, model, 1e-2);
     let mut losses_on = Vec::new();
     for step in 1..=2 {
+        gpu_on.ctx.memory().record_lifetimes();
         let stats = trainer_on.train_step(input, target, &params).expect("step");
+        let log = gpu_on.ctx.memory().take_lifetimes().expect("a recording");
         assert!(stats.optimizer_step);
         losses_on.push(stats.loss);
         let r = recorder.record(format!("optimizer step {step}")).clone();
@@ -169,12 +171,51 @@ fn memory_report_adds_up_and_does_not_change_training() {
         assert!(r.overall_peak_total_bytes >= r.peak_total_bytes);
         assert_eq!(r.live.awaiting_gpu_bytes, 0, "record waits for the GPU");
         assert_eq!(r.pool_cap_bytes, DEFAULT_MAX_POOLED_BYTES);
-        // The peak of this toy model falls in the optimizer step, where the
-        // padded gradient and weight buffers are live with the moments, after
-        // the backward scratch is gone, so scratch is not checked here.
-        for c in [MemoryCategory::Activations, MemoryCategory::Loss] {
-            assert!(r.peak.category(c).allocated_bytes > 0, "{c:?} at the peak");
+        // The peak of this toy model falls in the optimizer step. Backward
+        // released the graph on its way there, so nothing of the forward and
+        // backward pass is left but the adapters' gradients.
+        let counter = counter_bytes(&gpu_on);
+        for category in MemoryCategory::ALL {
+            let expected = match category {
+                MemoryCategory::BaseWeights => (base, 9 * LAYERS + 2),
+                MemoryCategory::Trainable | MemoryCategory::Gradients => (lora, params.len()),
+                // Beside the moments the packed gradients and the new
+                // weights, in the same padded layout.
+                MemoryCategory::OptimizerState => (2 * moments, 4),
+                MemoryCategory::Other => (counter, usize::from(counter > 0)),
+                MemoryCategory::Activations
+                | MemoryCategory::BackwardScratch
+                | MemoryCategory::Loss
+                | MemoryCategory::Staging => (0, 0),
+            };
+            let at_peak = r.peak.category(category);
+            assert_eq!(
+                (at_peak.allocated_bytes, at_peak.buffers as usize),
+                expected,
+                "{category:?} at the peak of step {step}"
+            );
         }
+        // The peak would look the same if the graph were dropped as a whole
+        // after backward. Released, the logits and their gradient are gone
+        // before the first gradient of an adapter is there.
+        let of = |category| log.buffers.iter().filter(move |b| b.category == category);
+        for category in [MemoryCategory::Activations, MemoryCategory::BackwardScratch] {
+            assert!(of(category).next().is_some(), "{category:?} in no buffer");
+        }
+        let logits: Vec<u64> = of(MemoryCategory::Loss)
+            .filter(|b| b.requested_bytes == f32_bytes(input.len() * VOCAB))
+            .map(|b| b.death.expect("a logits buffer outlived the step").event)
+            .collect();
+        assert_eq!(logits.len(), 2, "the logits and their gradient");
+        let first_gradient = of(MemoryCategory::Gradients)
+            .filter_map(|b| b.birth.map(|birth| birth.event))
+            .min()
+            .expect("adapter gradients");
+        assert!(
+            logits.iter().all(|&death| death < first_gradient),
+            "the logits, dropped at {logits:?}, outlived the birth of a gradient at \
+             {first_gradient}"
+        );
         // Between steps only the weights, adapters and the two flat AdamW
         // moment buffers stay live.
         let live = &r.live;
