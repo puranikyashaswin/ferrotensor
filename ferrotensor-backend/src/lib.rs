@@ -65,7 +65,7 @@ pub use engine::{
     Epilogue, ExpGateError, ExpertEncoding, ExpertSlots, ExpertStore, FlatLayout, FusedA, FusedOut,
     FusedSpec, GateAct, HyperKeep, HyperMixOut, HyperPending, HyperWeights, LateExpert, LateInputs,
     LayerNormError, LinearAttnError, LoraGrad, LoraMirror, LoraProj, MoeBlock, MoeRouting,
-    PendingRoutes, PlacedExperts, Q4LaneRows, QkvSplit, Qwen4AttnArgs, Qwen4AttnPath,
+    MuonKernels, PendingRoutes, PlacedExperts, Q4LaneRows, QkvSplit, Qwen4AttnArgs, Qwen4AttnPath,
     Qwen4AttnShape, Qwen4IndexArgs, Qwen4IndexShape, ResidentArgs, ResidentPicks, ResidentTable,
     ResolveSlots, RopeFreqs, RopeTableError, RouteLog, RoutedBlock, RowBatch, RowBuffers, RowEntry,
     TableChange, AUTOTUNE_ENV, COOP_MIN_ROWS, DELTA_CORE_ROWS, FLAT_MAX_ELEMS, HYPER_MIX_ROWS,
