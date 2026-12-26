@@ -41,6 +41,7 @@ mod qwen4_drafts;
 mod qwen4_fast;
 mod qwen4_run;
 mod reply_text;
+mod seqpack;
 mod serve;
 mod speculate;
 
@@ -54,7 +55,7 @@ use ferrotensor_backend::{
 use ferrotensor_graph::family::family_spec;
 use ferrotensor_graph::lfm::{legacy_llama_name, Lfm2Model};
 use ferrotensor_graph::model_builder::{module_matches, Lfm2ModelBuilder, LoRaConfig, Q4Selection};
-use ferrotensor_graph::{FuseChoice, FusedMode, KVCache, KVCacheLayer, KvCacheDtype};
+use ferrotensor_graph::{FuseChoice, FuseSwitch, FusedMode, KVCache, KVCacheLayer, KvCacheDtype};
 use ferrotensor_loader::{Lfm2Config, Sampler, Tokenizer, WeightsContext};
 use ferrotensor_trainer::checkpoint::{
     apply_checkpoint, load_lora_checkpoint, read_kept_best, save_lora_checkpoint,
@@ -462,6 +463,10 @@ struct DataArgs {
     /// held to the reference.
     #[arg(long, default_value_t = ferrotensor_trainer::dpo::DEFAULT_BETA, value_name = "BETA")]
     dpo_beta: f32,
+    /// The row index `pretrain` writes next to its tokens, which says where
+    /// each row ends for --pack and --curriculum.
+    #[arg(skip)]
+    rows: Option<PathBuf>,
 }
 
 #[derive(Args, Debug)]
@@ -521,6 +526,22 @@ struct TrainArgs {
     /// batch has little padding. This flag keeps the plain shuffle instead.
     #[arg(long)]
     no_length_buckets: bool,
+    /// Pack whole examples end to end into windows of --seq-len tokens, with
+    /// an end token between two. An example attends to itself alone and starts
+    /// at position 0, so its logits and loss are those of running it alone,
+    /// and no pad is computed. A micro batch is then --batch-size windows and
+    /// an optimizer step the examples of --batch-size x --grad-accum windows,
+    /// each with the same weight. Works with --task sft, with pretrain text
+    /// and with the rows of `pretrain`; not with --world-size above 1. A
+    /// resume must pass the same flag.
+    #[arg(long)]
+    pack: bool,
+    /// Train from easy to hard: by the `difficulty` field of a row ("easy",
+    /// "medium", "hard" or 1, 2, 3) where it has one, by token count where it
+    /// has none. File order holds inside a class, the same every epoch, so a
+    /// resume with the same flag goes on where the run stopped.
+    #[arg(long)]
+    curriculum: bool,
     /// Batches per optimizer step.
     #[arg(long, default_value_t = 4)]
     grad_accum: usize,
@@ -1469,11 +1490,9 @@ fn export_adapter(args: ExportAdapterArgs) -> Result<()> {
 // ---------------------------------------------------------------------------
 // Data
 
-fn load_dataset(
-    args: &DataArgs,
-    tokenizer: &Tokenizer,
-    config: &Lfm2Config,
-) -> Result<TextDataset> {
+/// The checks every reader of `--data` starts with, and its extension in
+/// lower case.
+fn check_data_args(args: &DataArgs, config: &Lfm2Config) -> Result<String> {
     let path = &args.data;
     if !path.is_file() {
         return Err(unmet(format!(
@@ -1498,6 +1517,16 @@ fn load_dataset(
             "--loss-mask goes with --task pretrain and a packed .bin --data",
         ));
     }
+    Ok(ext)
+}
+
+fn load_dataset(
+    args: &DataArgs,
+    tokenizer: &Tokenizer,
+    config: &Lfm2Config,
+) -> Result<TextDataset> {
+    let ext = check_data_args(args, config)?;
+    let path = &args.data;
     let chat = !args.no_chat_template;
     let seq = args.seq_len;
     let ds = match (args.task, ext.as_str()) {
@@ -2658,7 +2687,13 @@ struct LossScalerRecord {
 /// Other tasks keep the plain shuffle: packed pretraining rows have one
 /// length, and a run of several processes does not shuffle.
 fn length_buckets_on(args: &TrainArgs, distributed: bool) -> bool {
-    !args.no_length_buckets && args.data.task == Task::Sft && !distributed
+    // --curriculum keeps the order of the data set, --pack lays its own
+    // batches.
+    !args.no_length_buckets
+        && !args.curriculum
+        && !args.pack
+        && args.data.task == Task::Sft
+        && !distributed
 }
 
 /// Runs `train` and returns its summary.
@@ -2728,6 +2763,13 @@ async fn train_with_flag(
     if distributed && args.resume.is_some() {
         return Err(unmet("--resume is not supported with --world-size > 1 yet"));
     }
+    // Ranks would take steps of unlike numbers of examples.
+    if distributed && args.pack {
+        return Err(unmet("--pack does not run with --world-size > 1 yet"));
+    }
+    if args.data.task == Task::Dpo && (args.pack || args.curriculum) {
+        return Err(unmet("--pack and --curriculum do not go with --task dpo"));
+    }
     let is_root = args.rank == 0;
 
     // Preference files are read before the model loads, so a bad file or an
@@ -2759,6 +2801,8 @@ async fn train_with_flag(
     };
 
     let base = load_base(&args.model, profile_report::kernel_timing(args.profile)).await?;
+    // With --pack, how the examples are laid into windows and steps.
+    let mut packing = None;
     let (mut dataset, pairs, eval_ds, eval_pairs) = if dpo_task {
         let pairs = match &dpo_records {
             Some(records) => dpo::build_pairs(records, &args.data, &base.tokenizer, &base.config)?,
@@ -2782,7 +2826,23 @@ async fn train_with_flag(
         };
         (TextDataset::new(), pairs, None, eval_pairs)
     } else {
-        let dataset = load_dataset(&args.data, &base.tokenizer, &base.config)?;
+        let dataset = if args.pack || args.curriculum {
+            let ext = check_data_args(&args.data, &base.config)?;
+            let options = seqpack::Options {
+                pack: args.pack,
+                curriculum: args.curriculum,
+                seed: args.seed,
+                batch_size: args.batch_size,
+                grad_accum: args.grad_accum,
+                pad: base.tokenizer.pad_token_id,
+                eos: base.tokenizer.eos_token_id,
+            };
+            let (dataset, laid) = seqpack::load(&args.data, &ext, &options, &base.tokenizer)?;
+            packing = laid;
+            dataset
+        } else {
+            load_dataset(&args.data, &base.tokenizer, &base.config)?
+        };
         let eval_ds = match &args.eval_data {
             Some(path) => {
                 let mut eval_args = args.data.clone();
@@ -2939,15 +2999,35 @@ async fn train_with_flag(
         dataset = dataset.select(&idx);
     }
 
+    // With --pack these count windows, and the trainer counts the examples of
+    // one step at a time.
     let micro_per_step = args.batch_size * args.grad_accum;
-    let steps_per_epoch = examples.div_ceil(micro_per_step).max(1);
+    let steps_per_epoch = match &packing {
+        Some(p) => p.steps_in(0),
+        None => examples.div_ceil(micro_per_step),
+    }
+    .max(1);
     let total_steps = args
         .max_steps
-        .unwrap_or(steps_per_epoch * args.epochs.max(1))
+        .unwrap_or_else(|| match &packing {
+            // Each epoch shuffles anew, so it may fill its windows differently.
+            Some(p) => (0..args.epochs.max(1) as u64).map(|e| p.steps_in(e)).sum(),
+            None => steps_per_epoch * args.epochs.max(1),
+        })
         .max(1);
     let warmup = args.warmup_steps.min(total_steps.saturating_sub(1));
 
-    let mut model = model.with_block_checkpointing(args.checkpoint_blocks);
+    let mut model = model
+        .with_block_checkpointing(args.checkpoint_blocks)
+        .with_segment_attention(packing.is_some());
+    if let Some(p) = &packing {
+        eprintln!("pack:   {}", p.summary());
+        if !model.supports_batching() {
+            eprintln!(
+                "pack:   this model runs one sequence at a time, so --pack only changes which examples make a step"
+            );
+        }
+    }
     if args.checkpoint_blocks {
         eprintln!("block checkpointing: on");
     }
@@ -2970,12 +3050,13 @@ async fn train_with_flag(
     if lora_on {
         // The switches are read here, once, for the whole run.
         let rows = args.batch_size * args.data.seq_len;
-        let (qkv, gate_up) = model.enable_fused_projections_with(
-            &base.engine,
-            FusedMode::Auto,
-            FuseChoice::from_env(),
-            rows,
-        )?;
+        let mut fuse = FuseChoice::from_env();
+        // The fused q, k and v group takes no segment table.
+        if packing.is_some() {
+            fuse.qkv = FuseSwitch::Off;
+        }
+        let (qkv, gate_up) =
+            model.enable_fused_projections_with(&base.engine, FusedMode::Auto, fuse, rows)?;
         if qkv + gate_up > 0 {
             eprintln!(
                 "fused projections: {} groups (q/k/v {qkv}, gate/up {gate_up})",
@@ -3176,13 +3257,18 @@ async fn train_with_flag(
         args.data.seq_len
     );
     eprintln!(
-        "train:  {} ({} trainable params), lr {} warmup {} cosine, {} steps x {} sequences",
+        "train:  {} ({} trainable params), lr {} warmup {} cosine, {} steps x {} {}",
         args.train_modules,
         param_count(&named_params),
         args.lr,
         warmup,
         total_steps,
-        micro_per_step
+        micro_per_step,
+        if packing.is_some() {
+            "windows"
+        } else {
+            "sequences"
+        }
     );
 
     let metrics_path = args.out.join("metrics.jsonl");
@@ -3283,10 +3369,11 @@ async fn train_with_flag(
     }
 
     eprintln!("  step |   loss | grad norm |       lr | tok/s | s/step");
+    // --curriculum keeps the order of the data set.
     let mut loader = DataLoader::new_with_pad_token(
         dataset.clone(),
         args.batch_size,
-        !distributed,
+        !distributed && !args.curriculum,
         base.tokenizer.pad_token_id,
     )
     .with_seed(args.seed);
@@ -3296,7 +3383,10 @@ async fn train_with_flag(
     let mut step = start_step;
     let skip_micro = start_step * micro_per_step;
     let mut micro_seen = 0usize;
+    // Steps of the packed order begun so far, those a resume passes included.
+    let mut packed_steps = 0usize;
     let (mut win_loss, mut win_tok, mut win_seq) = (0.0f64, 0usize, 0usize);
+    let mut win_steps = 0usize;
     let mut win_start = Instant::now();
     let run_start = Instant::now();
     let mut best: Option<f32> = None;
@@ -3351,25 +3441,46 @@ async fn train_with_flag(
         loader.set_epoch(epoch as u64);
         loader.reset();
         let mut any = false;
-        let micro_batches: Box<dyn Iterator<Item = dpo::Micro> + '_> = if dpo_task {
+        // A packed micro batch that begins a step comes with the number of
+        // examples in that step.
+        type Micros<'a> = Box<dyn Iterator<Item = (Option<usize>, dpo::Micro)> + 'a>;
+        let micro_batches: Micros<'_> = if dpo_task {
             Box::new(
                 dpo::epoch_batches(&pairs, args.batch_size, args.seed, epoch as u64)
-                    .map(dpo::Micro::Pairs),
+                    .map(|chunk| (None, dpo::Micro::Pairs(chunk))),
+            )
+        } else if let Some(p) = &packing {
+            Box::new(
+                p.micro_batches(&dataset, epoch as u64)
+                    .map(|(first, b)| (first, dpo::Micro::Text(Box::new(b)))),
             )
         } else {
-            Box::new((&mut loader).map(|b| dpo::Micro::Text(Box::new(b))))
+            Box::new((&mut loader).map(|b| (None, dpo::Micro::Text(Box::new(b)))))
         };
-        for micro in micro_batches {
+        for (step_examples, micro) in micro_batches {
             any = true;
-            let size = match &micro {
-                dpo::Micro::Text(batch) => batch.batch_size,
-                dpo::Micro::Pairs(chunk) => chunk.len(),
-            };
-            if micro_seen < skip_micro {
+            if packing.is_some() {
+                // A resume passes over whole packed steps.
+                packed_steps += usize::from(step_examples.is_some());
+                if packed_steps <= start_step {
+                    continue;
+                }
+                // Every example of the step weighs the same, and the last one
+                // ends the step.
+                if let Some(examples) = step_examples {
+                    trainer.grad_accum_steps = examples;
+                }
+            } else {
+                let size = match &micro {
+                    dpo::Micro::Text(batch) => batch.batch_size,
+                    dpo::Micro::Pairs(chunk) => chunk.len(),
+                };
+                if micro_seen < skip_micro {
+                    micro_seen += size;
+                    continue;
+                }
                 micro_seen += size;
-                continue;
             }
-            micro_seen += size;
             let stats = match micro {
                 dpo::Micro::Text(batch) => trainer.train_batch(&batch, &train_params)?,
                 dpo::Micro::Pairs(chunk) => {
@@ -3394,6 +3505,7 @@ async fn train_with_flag(
                     continue;
                 }
                 step += 1;
+                win_steps += 1;
                 if let Some(p) = profile.as_mut() {
                     p.after_step();
                 }
@@ -3407,7 +3519,11 @@ async fn train_with_flag(
                         None => (win_loss / win_tok.max(1) as f64) as f32,
                     };
                     let secs = win_start.elapsed().as_secs_f32();
-                    let steps_in_win = win_seq as f32 / micro_per_step as f32;
+                    let steps_in_win = if packing.is_some() {
+                        win_steps as f32
+                    } else {
+                        win_seq as f32 / micro_per_step as f32
+                    };
                     eprintln!(
                         "{step:6} | {loss:6.4} | {last_norm:9.3} | {last_lr:8.2e} | {:5.0} | {:6.2}",
                         win_tok as f32 / secs.max(1e-6),
@@ -3430,7 +3546,7 @@ async fn train_with_flag(
                     first_loss.get_or_insert(loss);
                     last_loss = loss;
                     best = Some(best.map_or(loss, |b: f32| b.min(loss)));
-                    (win_loss, win_tok, win_seq) = (0.0, 0, 0);
+                    (win_loss, win_tok, win_seq, win_steps) = (0.0, 0, 0, 0);
                     win_start = Instant::now();
                 }
                 let mut eval_now = None;
@@ -4428,6 +4544,7 @@ mod tests {
             no_chat_template: false,
             loss_mask: None,
             dpo_beta: ferrotensor_trainer::dpo::DEFAULT_BETA,
+            rows: None,
         }
     }
 

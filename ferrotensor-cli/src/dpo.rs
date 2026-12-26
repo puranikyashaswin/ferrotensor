@@ -290,6 +290,7 @@ mod tests {
             no_chat_template: false,
             loss_mask: None,
             dpo_beta: beta,
+            rows: None,
         }
     }
 

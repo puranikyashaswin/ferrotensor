@@ -1,0 +1,413 @@
+//! `--pack` and `--curriculum` of `train`, `finetune` and `pretrain`: what they
+//! refuse on the host, and on the GPU the order and the steps they train.
+//!
+//! The GPU tests are `#[ignore]`d by default. Run them with:
+//!
+//! ```text
+//! cargo test -p ferrotensor-cli --test seqpack -- --ignored --test-threads=1
+//! ```
+
+#![allow(clippy::expect_used, clippy::panic)]
+
+mod common;
+
+use std::path::Path;
+use std::process::{Command, Output};
+
+fn ferrotensor(args: &[&str]) -> Output {
+    Command::new(env!("CARGO_BIN_EXE_ferrotensor"))
+        .args(args)
+        .output()
+        .expect("run the ferrotensor binary")
+}
+
+fn text(bytes: &[u8]) -> String {
+    String::from_utf8_lossy(bytes).into_owned()
+}
+
+fn s(p: &Path) -> &str {
+    p.to_str().expect("utf-8 path")
+}
+
+fn model_dir(tag: &str) -> common::TempDir {
+    let dir = common::TempDir::new(tag);
+    common::write_tiny_llama(dir.path());
+    common::write_tiny_tokenizer(dir.path());
+    dir
+}
+
+/// Run `train --lora-rank 4` on `data` with one window of `--seq-len 16` a
+/// step, unless `extra` sets `--grad-accum`, and a log line a step.
+fn train(model: &Path, data: &Path, out: &Path, extra: &[&str]) -> Output {
+    let mut args = vec![
+        "train",
+        "--model",
+        s(model),
+        "--data",
+        s(data),
+        "--out",
+        s(out),
+        "--seq-len",
+        "16",
+        "--batch-size",
+        "1",
+        "--log-every",
+        "1",
+        "--lora-rank",
+        "4",
+    ];
+    if !extra.contains(&"--grad-accum") {
+        args.extend(["--grad-accum", "1"]);
+    }
+    args.extend_from_slice(extra);
+    ferrotensor(&args)
+}
+
+fn assert_success(out: &Output) {
+    assert!(
+        out.status.success(),
+        "stdout: {}\nstderr: {}",
+        text(&out.stdout),
+        text(&out.stderr)
+    );
+}
+
+/// The supervised tokens of every step in `metrics.jsonl`, by step number.
+fn tokens_by_step(out: &Path) -> Vec<(u64, u64)> {
+    let metrics = std::fs::read_to_string(out.join("metrics.jsonl")).expect("metrics");
+    metrics
+        .lines()
+        .map(|line| {
+            let row: serde_json::Value = serde_json::from_str(line).expect("metrics line");
+            assert!(row["loss"].as_f64().is_some_and(f64::is_finite), "{line}");
+            (
+                row["step"].as_u64().expect("step"),
+                row["tokens"].as_u64().expect("tokens"),
+            )
+        })
+        .collect()
+}
+
+/// SFT rows, two of each difficulty, in mixed order. The response of an easy
+/// row is the longest, so an order by length would run the other way.
+fn write_tagged_rows(path: &Path) {
+    let rows = [
+        ("w4 w5", "w6 w7", "\"hard\""),
+        ("w8 w9", "w10 w11 w12 w13 w14 w15", "\"easy\""),
+        ("w16 w17", "w18 w19 w20 w21", "\"medium\""),
+        ("w22 w23", "w24 w25", "3"),
+        ("w26 w27", "w28 w29 w30 w31 w32 w33", "1"),
+        ("w34 w35", "w36 w37 w38 w39", "\"Medium\""),
+    ];
+    let lines: String = rows
+        .iter()
+        .map(|(prompt, response, difficulty)| {
+            format!(
+                "{{\"prompt\": \"{prompt}\", \"response\": \"{response}\", \"difficulty\": {difficulty}}}\n"
+            )
+        })
+        .collect();
+    std::fs::write(path, lines).expect("write rows");
+}
+
+fn refused(out: &Output, message: &str) {
+    let stdout = text(&out.stdout);
+    assert_eq!(out.status.code(), Some(2), "stdout: {stdout}");
+    assert!(stdout.contains(message), "{stdout}");
+    assert!(!text(&out.stderr).contains("panicked"));
+}
+
+/// The runs that have no examples to order or no way to pack them exit with 2
+/// before a GPU is needed.
+#[test]
+fn pack_and_curriculum_are_refused_where_they_do_not_apply() {
+    let model = model_dir("seqpack-refusals");
+    let tmp = common::TempDir::new("seqpack-refusals-data");
+    let data = tmp.path().join("corpus.txt");
+    std::fs::write(&data, "w5 w6 w7\n").expect("write text");
+    let out = tmp.path().join("out");
+    for flag in ["--pack", "--curriculum"] {
+        let run = train(
+            model.path(),
+            &data,
+            &out,
+            &["--task", "dpo", flag, "--json"],
+        );
+        refused(&run, "--pack and --curriculum do not go with --task dpo");
+        let run = ferrotensor(&[
+            "pretrain",
+            "--data",
+            s(&data),
+            "--out",
+            s(&out),
+            "--layers",
+            "2",
+            "--hidden",
+            "64",
+            "--heads",
+            "4",
+            "--context",
+            "64",
+            flag,
+            "--json",
+        ]);
+        refused(&run, "--pack and --curriculum need rows in --data");
+    }
+    let ranks = [
+        "--task",
+        "pretrain",
+        "--pack",
+        "--world-size",
+        "2",
+        "--rank",
+        "0",
+        "--json",
+    ];
+    // The refusal comes before the model is read, so this directory holds none:
+    // a run that got past it fails on that instead of waiting for rank 1.
+    let run = train(tmp.path(), &data, &out, &ranks);
+    refused(&run, "--pack does not run with --world-size > 1");
+}
+
+/// A token file does not say where an example ends.
+#[test]
+#[ignore = "needs a GPU"]
+fn a_token_file_cannot_be_packed() {
+    let model = model_dir("seqpack-bin");
+    let tmp = common::TempDir::new("seqpack-bin-data");
+    let data = tmp.path().join("tokens.bin");
+    common::write_token_bin(&data, 64);
+    for flag in ["--pack", "--curriculum"] {
+        let run = train(
+            model.path(),
+            &data,
+            &tmp.path().join("out"),
+            &["--task", "pretrain", flag, "--json"],
+        );
+        refused(&run, "need to know where one example ends");
+    }
+}
+
+/// `--curriculum` trains the easy rows first and the hard ones last, by their
+/// tags and not by their length.
+#[test]
+#[ignore = "needs a GPU"]
+fn curriculum_trains_easy_rows_before_hard_ones() {
+    let model = model_dir("seqpack-curriculum");
+    let tmp = common::TempDir::new("seqpack-curriculum-data");
+    let data = tmp.path().join("rows.jsonl");
+    write_tagged_rows(&data);
+    let out = tmp.path().join("out");
+    let run = train(
+        model.path(),
+        &data,
+        &out,
+        &[
+            "--task",
+            "sft",
+            "--no-chat-template",
+            "--curriculum",
+            "--max-steps",
+            "6",
+        ],
+    );
+    assert_success(&run);
+    let stderr = text(&run.stderr);
+    assert!(
+        stderr.contains("curriculum: 2 easy, 2 medium, 2 hard examples (6 by their difficulty"),
+        "{stderr}"
+    );
+    let steps: Vec<u64> = tokens_by_step(&out).iter().map(|&(_, t)| t).collect();
+    assert_eq!(steps, [6, 6, 4, 4, 2, 2]);
+}
+
+/// With `--pack` a window holds rows of one class only: the two easy rows fill
+/// the first, the two medium ones the second, the two hard ones the third.
+#[test]
+#[ignore = "needs a GPU"]
+fn packed_curriculum_windows_hold_one_class() {
+    let model = model_dir("seqpack-windows");
+    let tmp = common::TempDir::new("seqpack-windows-data");
+    let data = tmp.path().join("rows.jsonl");
+    write_tagged_rows(&data);
+    let out = tmp.path().join("out");
+    let run = train(
+        model.path(),
+        &data,
+        &out,
+        &[
+            "--task",
+            "sft",
+            "--no-chat-template",
+            "--pack",
+            "--curriculum",
+            "--max-steps",
+            "3",
+        ],
+    );
+    assert_success(&run);
+    let stderr = text(&run.stderr);
+    assert!(
+        stderr.contains("pack:   6 examples in 3 windows of 16 tokens"),
+        "{stderr}"
+    );
+    let steps: Vec<u64> = tokens_by_step(&out).iter().map(|&(_, t)| t).collect();
+    assert_eq!(steps, [12, 8, 4]);
+}
+
+/// The loss of a packed step is the loss of its examples run alone: in the
+/// first step both runs hold the two easy rows. The packed one also gives
+/// attention a segment table, so it computes no pad: only then does RoPE run
+/// on the real rows, in a kernel of its own.
+#[test]
+#[ignore = "needs a GPU"]
+fn a_packed_step_has_the_loss_of_its_examples_run_alone() {
+    let model = model_dir("seqpack-loss");
+    let tmp = common::TempDir::new("seqpack-loss-data");
+    let data = tmp.path().join("rows.jsonl");
+    write_tagged_rows(&data);
+    // The loss of the step, and whether it rotated by segment (`None` on an
+    // adapter without timestamp queries, which lists no kernels).
+    let first_step = |out: &str, extra: &[&str]| {
+        let out = tmp.path().join(out);
+        let flags = [
+            "--task",
+            "sft",
+            "--no-chat-template",
+            "--curriculum",
+            "--max-steps",
+            "1",
+            "--profile",
+        ];
+        assert_success(&train(
+            model.path(),
+            &data,
+            &out,
+            &[&flags[..], extra].concat(),
+        ));
+        let read = |name: &str| std::fs::read_to_string(out.join(name)).expect(name);
+        let row: serde_json::Value =
+            serde_json::from_str(read("metrics.jsonl").trim()).expect("one row");
+        assert_eq!(row["tokens"], 12, "{row}");
+        let report: serde_json::Value =
+            serde_json::from_str(&read("profile.json")).expect("profile");
+        let by_segment = (!report["kernel_timing"].is_null()).then(|| {
+            let kernels = report["kernels"].as_array().expect("kernels");
+            kernels.iter().any(|k| k["name"] == "rope_segments")
+        });
+        (row["loss"].as_f64().expect("loss"), by_segment)
+    };
+    let (alone, alone_by_segment) = first_step("alone", &["--grad-accum", "2"]);
+    let (packed, packed_by_segment) = first_step("packed", &["--pack"]);
+    assert!(
+        (alone - packed).abs() < 1e-5,
+        "alone {alone}, packed {packed}"
+    );
+    assert_ne!(alone_by_segment, Some(true));
+    assert_ne!(packed_by_segment, Some(false));
+}
+
+/// A resumed `--pack` run goes on at the window where the first one stopped,
+/// across the end of an epoch too.
+#[test]
+#[ignore = "needs a GPU"]
+fn a_resumed_packed_run_trains_the_same_windows() {
+    let model = model_dir("seqpack-resume");
+    let tmp = common::TempDir::new("seqpack-resume-data");
+    let data = tmp.path().join("documents.txt");
+    // 12 documents of 3 to 13 words.
+    let lines: String = (0..12)
+        .map(|i| {
+            let words: Vec<String> = (0..3 + (i * 5) % 11)
+                .map(|w| format!("w{}", 4 + (i + w) % 60))
+                .collect();
+            words.join(" ") + "\n"
+        })
+        .collect();
+    std::fs::write(&data, lines).expect("write documents");
+
+    let flags = ["--task", "pretrain", "--pack", "--max-steps"];
+    let straight = tmp.path().join("straight");
+    assert_success(&train(
+        model.path(),
+        &data,
+        &straight,
+        &[&flags[..], &["9"]].concat(),
+    ));
+    let straight = tokens_by_step(&straight);
+    assert_eq!(straight.len(), 9);
+    assert!(
+        straight.iter().any(|&(_, t)| t != straight[0].1),
+        "every step is alike, the test cannot tell windows apart: {straight:?}"
+    );
+
+    let resumed = tmp.path().join("resumed");
+    assert_success(&train(
+        model.path(),
+        &data,
+        &resumed,
+        &[&flags[..], &["7"]].concat(),
+    ));
+    let adapter = resumed.join("lora_adapters.safetensors");
+    let run = train(
+        model.path(),
+        &data,
+        &resumed,
+        &[&flags[..], &["9", "--resume", s(&adapter)]].concat(),
+    );
+    assert_success(&run);
+    assert_eq!(tokens_by_step(&resumed), straight);
+}
+
+/// `pretrain` keeps where its rows end and what their difficulty is, and
+/// trains them packed, easy to hard.
+#[test]
+#[ignore = "needs a GPU"]
+fn pretrain_rows_keep_their_bounds_and_difficulty() {
+    let tmp = common::TempDir::new("seqpack-pretrain");
+    let data = tmp.path().join("rows.jsonl");
+    write_tagged_rows(&data);
+    let out = tmp.path().join("out");
+    let run = ferrotensor(&[
+        "pretrain",
+        "--data",
+        s(&data),
+        "--out",
+        s(&out),
+        "--layers",
+        "2",
+        "--hidden",
+        "64",
+        "--heads",
+        "4",
+        "--context",
+        "128",
+        "--batch-size",
+        "1",
+        "--grad-accum",
+        "1",
+        "--max-steps",
+        "2",
+        "--pack",
+        "--curriculum",
+    ]);
+    assert_success(&run);
+    let stderr = text(&run.stderr);
+    assert!(
+        stderr.contains("curriculum: 2 easy, 2 medium, 2 hard examples"),
+        "{stderr}"
+    );
+    assert!(stderr.contains("pack:   6 examples in "), "{stderr}");
+    // A u32 token count and the class of every row, in file order.
+    let index = std::fs::read(out.join("rows.bin")).expect("row index");
+    let (rows, rest) = index.as_chunks::<5>();
+    assert!(rest.is_empty(), "{} bytes left over", rest.len());
+    let codes: Vec<u8> = rows.iter().map(|row| row[4]).collect();
+    assert_eq!(codes, [3, 1, 2, 3, 1, 2]);
+    let total: u64 = rows
+        .iter()
+        .map(|&[a, b, c, d, _]| u64::from(u32::from_le_bytes([a, b, c, d])))
+        .sum();
+    let tokens = std::fs::metadata(out.join("tokens.bin")).expect("tokens");
+    assert_eq!(total * 4, tokens.len());
+}

@@ -7,6 +7,7 @@
 
 use crate::plan::{Budget, BudgetArgs};
 use crate::pretrain_plan::{margin_for, settings_line, Decision, PlanSummary, Request, Setup};
+use crate::seqpack::{row_difficulties, write_row, ROWS_FILE};
 use crate::{
     print_json, train, unmet, DataArgs, Device, Interrupted, KvCacheArgs, ModelArgs, Q4Args,
     Result, Task, TrainArgs, TrainSummary,
@@ -240,6 +241,19 @@ pub struct PretrainArgs {
     /// into the training windows.
     #[arg(long, value_enum)]
     loss_on: Option<LossOn>,
+    /// Chat rows only: pack whole rows end to end into the training windows,
+    /// no row cut apart from one longer than a window, as `train --pack`: a
+    /// row attends to itself alone and starts at position 0. Without it the
+    /// rows run on across window edges and attend to the rows before them.
+    /// --resume needs the same flag.
+    #[arg(long)]
+    pack: bool,
+    /// Chat rows only: train from easy to hard, by the `difficulty` field of
+    /// a row ("easy", "medium", "hard" or 1, 2, 3) where it has one and by its
+    /// token count where it has none, in file order inside a class. --resume
+    /// needs the same flag.
+    #[arg(long)]
+    curriculum: bool,
     /// Model directory to write: config.json, tokenizer.json, tokens.bin,
     /// the initial model in init/ and the training state, and
     /// model.safetensors when training ends.
@@ -997,6 +1011,7 @@ fn train_args(args: &PretrainArgs, seq_len: usize, settings: &Settings) -> Train
             no_chat_template: true,
             loss_mask: (args.mode == Some(DataMode::Rows)).then(|| args.out.join(LOSS_MASK_FILE)),
             dpo_beta: ferrotensor_trainer::dpo::DEFAULT_BETA,
+            rows: (args.mode == Some(DataMode::Rows)).then(|| args.out.join(ROWS_FILE)),
         },
         out: args.out.clone(),
         save_lora: None,
@@ -1009,6 +1024,8 @@ fn train_args(args: &PretrainArgs, seq_len: usize, settings: &Settings) -> Train
         max_steps: Some(args.max_steps),
         batch_size: settings.batch_size,
         no_length_buckets: true,
+        pack: args.pack,
+        curriculum: args.curriculum,
         grad_accum: settings.grad_accum,
         grad_clip: args.grad_clip,
         weight_decay: args.weight_decay,
@@ -1114,6 +1131,12 @@ pub async fn run(mut args: PretrainArgs) -> Result<()> {
     if args.loss_on.is_some() && mode != DataMode::Rows {
         return Err(unmet(
             "--loss-on needs rows in --data: a .jsonl file or a .json array whose first record is an object with \"prompt\" or \"messages\"",
+        ));
+    }
+    // A plain text corpus is one stream, with no example to keep whole.
+    if (args.pack || args.curriculum) && mode != DataMode::Rows {
+        return Err(unmet(
+            "--pack and --curriculum need rows in --data: a .jsonl file or a .json array whose first record is an object with \"prompt\" or \"messages\"",
         ));
     }
     if let Some(note) = plain_text_note(&args.data, mode) {
@@ -1339,6 +1362,15 @@ fn tokenize_rows(args: &PretrainArgs, size: &LlamaSize) -> Result<()> {
     let mask_path = args.out.join(LOSS_MASK_FILE);
     let mut token_file = BufWriter::new(File::create(&tokens_path)?);
     let mut mask_file = BufWriter::new(File::create(&mask_path)?);
+    // --pack and --curriculum need to know where each row ends.
+    let mut rows_file = (args.pack || args.curriculum)
+        .then(|| File::create(args.out.join(ROWS_FILE)).map(BufWriter::new))
+        .transpose()?;
+    let tags = if args.curriculum {
+        row_difficulties(&args.data, json_array)?
+    } else {
+        Vec::new()
+    };
     let (mut total, mut supervised) = (0usize, 0usize);
     let started = Instant::now();
     const ROW_BATCH: usize = 512;
@@ -1353,9 +1385,12 @@ fn tokenize_rows(args: &PretrainArgs, size: &LlamaSize) -> Result<()> {
             Ok((tokens, mask))
         })
         .map_err(|(at, e)| row_error(&args.data, json_array, written + at, e))?;
-        for (tokens, mask) in &encoded {
+        for (at, (tokens, mask)) in (written..).zip(&encoded) {
             write_u32_le(&mut token_file, tokens)?;
             mask_file.write_all(mask)?;
+            if let Some(file) = rows_file.as_mut() {
+                write_row(file, tokens.len(), tags.get(at).copied().flatten())?;
+            }
             total += tokens.len();
             supervised += mask.iter().filter(|&&m| m == 1).count();
         }
@@ -1384,6 +1419,9 @@ fn tokenize_rows(args: &PretrainArgs, size: &LlamaSize) -> Result<()> {
     let rows = read.map_err(read_error)?;
     sync_writer(token_file)?;
     sync_writer(mask_file)?;
+    if let Some(file) = rows_file {
+        sync_writer(file)?;
+    }
     if rows == 0 {
         return Err(unmet(format!("{} holds no rows", args.data.display())));
     }

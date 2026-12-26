@@ -103,12 +103,16 @@ fn apply_plan(args: &mut TrainArgs, user_set: UserSet, config: &TrainConfig) -> 
 }
 
 /// Token counts of the examples `train` will load, for the memory estimate;
-/// `None` when the data is empty.
+/// `None` when the data is empty, and with `--pack`, whose windows are filled
+/// towards `--seq-len` whatever the examples' lengths.
 ///
 /// # Errors
 ///
 /// When the model has no readable tokenizer or the dataset does not load.
 fn measure_lengths(args: &TrainArgs) -> Result<Option<LengthProfile>> {
+    if args.pack {
+        return Ok(None);
+    }
     let source = crate::model_id::open_model(&args.model.model)?;
     let tokenizer = source.tokenizer()?;
     let config = source.config()?;
@@ -291,6 +295,13 @@ mod tests {
             precision: Precision::F16,
             checkpointing,
         }
+    }
+
+    #[test]
+    fn a_packed_run_is_planned_for_full_rows() {
+        // Neither `m` nor `d.jsonl` exists: with --pack neither is read.
+        assert_eq!(measure_lengths(&parse(&["--pack"]).0).ok(), Some(None));
+        assert!(measure_lengths(&parse(&[]).0).is_err());
     }
 
     #[test]
