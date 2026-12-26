@@ -17,15 +17,27 @@
 //! second the backward; its `both` column is the time of the ops forward and
 //! back over that of the loop forward and back.
 //!
+//! The third table is the tape: `Tensor::sram_loop` against the same K steps
+//! written as ordinary ops on the tape, forward only inside `no_grad`, and
+//! forward plus backward into the six inputs. `forward runs` and `training
+//! runs` say what the tape takes, `kernels` or `ops`, as
+//! `ComputeEngine::sram_loop_takes_kernels` answers. Where it takes the ops,
+//! both times are of the ordinary ops and should be close.
+//!
 //! A time is the median wall time per call over batches that each end in a
 //! wait for the GPU, after warm-up calls. The last column is the largest
-//! difference of the `loop` result from the other two, relative to the value
-//! or absolute below 1. `--quick` times a few single calls, to check that the
-//! results agree on a software GPU, whose times mean nothing.
+//! difference between the results of a row, relative to the value or absolute
+//! below 1.
+//!
+//! `--widths a,b,c` runs those widths, multiples of 4, instead of 64, 256 and
+//! 1024. `--quick` times a few single calls, to check that the results agree on
+//! a software GPU, whose times mean nothing.
 
 use std::error::Error;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use ferrotensor_autograd::{no_grad, Tensor};
 use ferrotensor_backend::{
     ComputeEngine, LoopAct, LoopGrads, LoopSpec, LoopWeights, UnifiedTensor, WgpuContext,
 };
@@ -43,7 +55,7 @@ const TOL: f32 = 1e-3;
 type Forward = (bool, Option<[Duration; 2]>);
 
 struct Bench {
-    ctx: WgpuContext,
+    ctx: Arc<WgpuContext>,
     engine: ComputeEngine,
     quick: bool,
 }
@@ -310,6 +322,23 @@ fn states(
     Ok(all)
 }
 
+/// The inputs of one loop as leaves of the tape: h, s, W, b, Wg and bg.
+fn leaves(ctx: &Arc<WgpuContext>, inputs: &Inputs) -> [Tensor; 6] {
+    let [norm, linear, bias, gate, gate_bias] = &inputs.weights;
+    [&inputs.h, norm, linear, bias, gate, gate_bias].map(|t| Tensor::new(ctx.clone(), t.clone()))
+}
+
+/// The gradient of every leaf.
+fn gradients(leaves: &[Tensor; 6]) -> Result<Vec<UnifiedTensor>, Box<dyn Error>> {
+    leaves
+        .iter()
+        .map(|leaf| {
+            let grad = leaf.grad.borrow().clone();
+            grad.ok_or_else(|| "a leaf with no gradient".into())
+        })
+        .collect()
+}
+
 /// K calls of one step of the loop's backward over `states`, with the weight
 /// gradients added up.
 fn single_back(
@@ -501,14 +530,146 @@ impl Bench {
         );
         Ok((diff <= TOL, row))
     }
+
+    /// `spec.steps` steps through `Tensor::sram_loop`.
+    fn tape_loop(&self, leaves: &[Tensor; 6], spec: LoopSpec) -> Result<Tensor, Box<dyn Error>> {
+        let [h, norm, linear, bias, gate, gate_bias] = leaves;
+        let gate = Some((gate, gate_bias));
+        Ok(Tensor::sram_loop(
+            h,
+            norm,
+            linear,
+            bias,
+            gate,
+            spec,
+            &self.engine,
+        )?)
+    }
+
+    /// The same steps as ordinary ops on the tape, built as `Tensor::sram_loop`
+    /// builds them where it takes the ops.
+    fn tape_ops(&self, leaves: &[Tensor; 6], [rows, width]: [usize; 2], steps: u32) -> Tensor {
+        let engine = &self.engine;
+        let [h, norm, linear, bias, gate, gate_bias] = leaves;
+        let ones = UnifiedTensor::new(&self.ctx, &vec![1.0; rows], &[rows, 1]);
+        let ones = Tensor::frozen(self.ctx.clone(), ones);
+        // A bias in every row: the matmul by ones also sums its gradient.
+        let repeat = |bias: &Tensor| {
+            let row = Tensor::reshape(bias, &[1, width]);
+            Tensor::matmul(&ones, &row, engine)
+        };
+        let (bias, gate_bias) = (repeat(bias), repeat(gate_bias));
+        let affine = |n: &Tensor, weight: &Tensor, bias: &Tensor| {
+            Tensor::add(&Tensor::matmul(n, weight, engine), bias, engine)
+        };
+        let mut x = h.clone();
+        for _ in 0..steps {
+            let n = Tensor::rms_norm(&x, norm, EPS, engine);
+            let u = affine(&n, linear, &bias);
+            let u = Tensor::silu_gate_fused(&affine(&n, gate, &gate_bias), &u, engine);
+            x = Tensor::add(&x, &Tensor::silu(&u, engine), engine);
+        }
+        x
+    }
+
+    /// One forward and its backward from `cotangent` into cleared leaves.
+    fn train(
+        &self,
+        leaves: &[Tensor; 6],
+        cotangent: &UnifiedTensor,
+        forward: impl FnOnce() -> Result<Tensor, Box<dyn Error>>,
+    ) -> Result<Tensor, Box<dyn Error>> {
+        leaves.iter().for_each(Tensor::zero_grad);
+        let out = forward()?;
+        *out.grad.borrow_mut() = Some(cotangent.clone());
+        out.backward(&self.engine);
+        Ok(out)
+    }
+
+    /// Prints one row of the tape table and returns whether the results of the
+    /// tape and of the ops agree.
+    fn tape(&self, inputs: &Inputs, steps: u32) -> Result<bool, Box<dyn Error>> {
+        let (ctx, engine, spec) = (&self.ctx, &self.engine, spec(steps));
+        let (rows, width) = (inputs.rows, inputs.width);
+        let (shape, cotangent) = ([rows, width], &inputs.cotangent);
+        let leaves = leaves(ctx, inputs);
+        let runs = |train| -> Result<&'static str, Box<dyn Error>> {
+            let weights = inputs.weights();
+            let kernels = engine.sram_loop_takes_kernels(ctx, &inputs.h, &weights, spec, train)?;
+            Ok(if kernels { "kernels" } else { "ops" })
+        };
+
+        let tape_time = self.time(|| {
+            no_grad(|| self.tape_loop(&leaves, spec))?;
+            Ok(())
+        })?;
+        let ops_time = self.time(|| {
+            no_grad(|| self.tape_ops(&leaves, shape, steps));
+            Ok(())
+        })?;
+        let tape_train = self.time(|| {
+            self.train(&leaves, cotangent, || self.tape_loop(&leaves, spec))?;
+            Ok(())
+        })?;
+        let ops_train = self.time(|| {
+            self.train(&leaves, cotangent, || {
+                Ok(self.tape_ops(&leaves, shape, steps))
+            })?;
+            Ok(())
+        })?;
+
+        let tape = no_grad(|| self.tape_loop(&leaves, spec))?;
+        let ops = no_grad(|| self.tape_ops(&leaves, shape, steps));
+        let mut diff = self.differ(&tape.data, &ops.data, 0.0)?;
+        let tape = self.train(&leaves, cotangent, || self.tape_loop(&leaves, spec))?;
+        let tape_grads = gradients(&leaves)?;
+        let ops = self.train(&leaves, cotangent, || {
+            Ok(self.tape_ops(&leaves, shape, steps))
+        })?;
+        diff = self.differ(&tape.data, &ops.data, diff)?;
+        for (tape, ops) in tape_grads.iter().zip(&gradients(&leaves)?) {
+            diff = self.differ(tape, ops, diff)?;
+        }
+
+        println!(
+            "| {width} | {rows} | {steps} | {} | {:.4} | {:.4} | {:.2}x | {} | {:.4} | {:.4} \
+             | {:.2}x | {diff:.1e} |",
+            runs(false)?,
+            ms(tape_time),
+            ms(ops_time),
+            ops_time.as_secs_f64() / tape_time.as_secs_f64(),
+            runs(true)?,
+            ms(tape_train),
+            ms(ops_train),
+            ops_train.as_secs_f64() / tape_train.as_secs_f64(),
+        );
+        Ok(diff <= TOL)
+    }
 }
 
 fn ms(d: Duration) -> f64 {
     d.as_secs_f64() * 1e3
 }
 
+/// The widths of `--widths a,b,c`, or `WIDTHS`.
+fn parse_widths(mut args: impl Iterator<Item = String>) -> Result<Vec<usize>, Box<dyn Error>> {
+    if !args.any(|a| a == "--widths") {
+        return Ok(WIDTHS.to_vec());
+    }
+    let list = args
+        .next()
+        .ok_or("--widths needs a list such as 64,96,128")?;
+    list.split(',')
+        .map(|w| match w.parse::<usize>() {
+            Ok(width) if width > 0 && width.is_multiple_of(4) => Ok(width),
+            _ => Err(format!("--widths: {w:?} is not a multiple of 4 above 0").into()),
+        })
+        .collect()
+}
+
 fn main() -> Result<(), Box<dyn Error>> {
-    let ctx = pollster::block_on(WgpuContext::new());
+    let widths = parse_widths(std::env::args())?;
+    let ctx = Arc::new(pollster::block_on(WgpuContext::new()));
     let engine = ComputeEngine::new(&ctx);
     let quick = std::env::args().any(|a| a == "--quick");
     println!("GPU: {}", ctx.adapter_info());
@@ -521,7 +682,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     let bench = Bench { ctx, engine, quick };
     let mut agree = true;
     let mut back = Vec::new();
-    for width in WIDTHS {
+    for &width in &widths {
         for rows in ROWS {
             let inputs = Inputs::new(&bench.ctx, rows, width);
             for steps in STEPS {
@@ -542,6 +703,19 @@ fn main() -> Result<(), Box<dyn Error>> {
     println!("|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|");
     for row in back {
         println!("{row}");
+    }
+    println!(
+        "\n| width | rows | K | forward runs | tape ms | ops ms | ops / tape \
+         | training runs | tape both ms | ops both ms | both: ops / tape | max diff |"
+    );
+    println!("|---:|---:|---:|:---|---:|---:|---:|:---|---:|---:|---:|---:|");
+    for &width in &widths {
+        for rows in ROWS {
+            let inputs = Inputs::new(&bench.ctx, rows, width);
+            for steps in STEPS {
+                agree &= bench.tape(&inputs, steps)?;
+            }
+        }
     }
     if !agree {
         return Err(format!("the results differ by more than {TOL:e}").into());
