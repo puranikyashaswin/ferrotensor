@@ -7,6 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- `ferrotensor-autograd`: `Tensor::backward_release` is `backward` for the last pass over a graph. What an op saved for backward goes back to the buffer pool once that op has run, and the gradients have the same bits. It returns the new `BackwardError`: `GraphReleased` when the pass needs an op that an earlier `backward_release` released, and `GradientCount` when an op returns more gradients than it has inputs, or none for an input that requires one. `Tensor::backward` keeps the graph, as before, and panics where the pass needs a released op.
+- `ferrotensor-backend`: `MemoryTracker::record_lifetimes` and `take_lifetimes` list every tensor buffer made or dropped between the two calls (`memory::BufferLife`) with the bytes asked for, the bytes of the buffer that served them, the category, and the birth and death as a `memory::Position`: the number of ops and of buffer births and deaths before it. The `memory::LifetimeLog` also has the peak of the bytes asked for and of the bytes the pool held.
+
+### Changed
+- `ferrotensor-trainer`: a training step (supervised, classifier and DPO) drops the logits before backward and releases the graph of the model during it. In an adapter step of 8 Llama layers (hidden size 576, vocabulary 49,152, rank 8, batch 1, 256 tokens, random weights) the memory the step adds at its peak falls from 159.7 to 153.6 MB, and with block checkpointing from 118.7 to 106.0 MB (tracked bytes, software Vulkan on an 8-core x86 machine). The losses and the trained adapters have the same bits.
+- `ferrotensor-autograd`: `Tensor::backward` also holds less memory. The gradient an op was given goes back to the buffer pool before the gradients of its inputs are summed, the replay of a checkpointed computation releases its own graph on the way, and an op of the crate saves nothing when none of its inputs requires a gradient. On such an op `Tensor::creator` still lists the inputs, but without their values, and calling its `backward` by hand panics.
+- `ferrotensor-autograd`: `Tensor::backward` panics when an op returns no gradient for an input that requires one and nothing else gave that input one. Before, the input was left without a gradient and nothing said so. This concerns ops written outside the crate, such as one that lists a mask made with `Tensor::new`: `Tensor::frozen` makes a tensor that needs no gradient. A gradient that has no input is dropped, as before.
+
 ## [0.7.6] - 2026-12-26
 
 ### Added
