@@ -14,9 +14,9 @@ use std::cell::RefCell;
 use std::io::Write as _;
 use std::sync::{Arc, OnceLock};
 
+use ferrotensor_autograd::BackwardError::GraphReleased;
 use ferrotensor_autograd::{
-    checkpoint, checkpoint_single, checkpoint_with_params, AdamW, CheckpointedNode, GraphReleased,
-    Tensor,
+    checkpoint, checkpoint_single, checkpoint_with_params, AdamW, CheckpointedNode, Tensor,
 };
 use ferrotensor_backend::{ComputeEngine, UnifiedTensor, WgpuContext};
 

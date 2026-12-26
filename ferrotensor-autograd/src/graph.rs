@@ -132,21 +132,42 @@ enum State {
     Unneeded(Vec<Edge>),
 }
 
-/// The error of a backward pass over an op whose saved values an earlier
-/// [`Tensor::backward_release`] released.
+/// Why a backward pass stopped.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct GraphReleased;
+#[non_exhaustive]
+pub enum BackwardError {
+    /// The pass needs an op whose saved values an earlier
+    /// [`Tensor::backward_release`] released.
+    GraphReleased,
+    /// An op returned more gradients than it has inputs, or none for an input
+    /// that requires one (see [`AutogradNode::backward`]).
+    GradientCount {
+        /// How many gradients the op returned.
+        gradients: usize,
+        /// How many inputs the op has.
+        inputs: usize,
+    },
+}
 
-impl std::fmt::Display for GraphReleased {
+impl std::fmt::Display for BackwardError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(
-            "backward reached an op whose saved values an earlier backward_release released; \
-             use Tensor::backward for every pass over a graph but the last",
-        )
+        match self {
+            Self::GraphReleased => f.write_str(
+                "backward reached an op whose saved values an earlier backward_release released; \
+                 use Tensor::backward for every pass over a graph but the last",
+            ),
+            Self::GradientCount { gradients, inputs } => write!(
+                f,
+                "an op returned {gradients} gradient(s) for {inputs} input(s): \
+                 AutogradNode::backward has to return one for each input that requires a \
+                 gradient (Tensor::frozen makes one that does not), and AutogradNode::inputs \
+                 has to list every tensor the op trains"
+            ),
+        }
     }
 }
 
-impl std::error::Error for GraphReleased {}
+impl std::error::Error for BackwardError {}
 
 impl RecordedNode {
     pub(crate) fn new(node: Arc<dyn AutogradNode>) -> Self {
@@ -212,19 +233,25 @@ impl AutogradNode for RecordedNode {
     /// # Panics
     ///
     /// Panics when the node was dropped.
+    #[expect(
+        clippy::panic,
+        reason = "documented panic; a pass over the graph calls try_backward"
+    )]
     fn backward(&self, grad: &UnifiedTensor, engine: &ComputeEngine) -> Vec<UnifiedTensor> {
-        let node = self.live();
-        assert!(node.is_some(), "{NODE_DROPPED}");
-        node.map_or_else(Vec::new, |node| node.backward(grad, engine))
+        let Some(node) = self.live() else {
+            panic!("{NODE_DROPPED}");
+        };
+        node.backward(grad, engine)
     }
 
     fn try_backward(
         &self,
         grad: &UnifiedTensor,
+        strict: bool,
         engine: &ComputeEngine,
-    ) -> Result<Vec<UnifiedTensor>, GraphReleased> {
-        let node = self.live().ok_or(GraphReleased)?;
-        node.try_backward(grad, engine)
+    ) -> Result<Vec<UnifiedTensor>, BackwardError> {
+        let node = self.live().ok_or(BackwardError::GraphReleased)?;
+        node.try_backward(grad, strict, engine)
     }
 
     /// The op's inputs. Once the node is dropped, only the trainable leaves
@@ -238,8 +265,8 @@ impl AutogradNode for RecordedNode {
         }
     }
 
-    /// `false` once the node is dropped, which [`backward`](Self::backward)
-    /// then reports.
+    /// `false` once the node is dropped, which
+    /// [`try_backward`](Self::try_backward) then reports.
     fn backward_accumulate(&self, grad: &UnifiedTensor, engine: &ComputeEngine) -> bool {
         self.live()
             .is_some_and(|node| node.backward_accumulate(grad, engine))
@@ -308,27 +335,28 @@ fn needs_released(mut from: Vec<Edge>) -> bool {
 ///
 /// # Errors
 ///
-/// Returns [`GraphReleased`], before it adds any gradient, when a gradient
-/// has to pass a released op. When only a replay finds one (see
+/// Returns [`BackwardError::GraphReleased`], before it adds any gradient, when
+/// a gradient has to pass a released op. When only a replay finds one (see
 /// [`keep_captured`]), or an op adds a gradient to one itself, gradients may
 /// have been added already.
 ///
-/// # Panics
-///
-/// Panics when an op returns a gradient without an input to give it to, or
-/// none for an input that requires one.
+/// Returns [`BackwardError::GradientCount`] when an op returns no gradient for
+/// an input that requires one and the input has none from elsewhere either.
+/// With `strict` it has to return each of them itself, and no more gradients
+/// than it has inputs.
 pub(crate) fn backward(
     root: &Edge,
     release_from: Option<u64>,
+    strict: bool,
     engine: &ComputeEngine,
-) -> Result<(), GraphReleased> {
+) -> Result<(), BackwardError> {
     let sorted = topological_order(root.clone());
     if sorted.iter().any(Edge::is_released) {
         // A walk starts at the root and wherever a gradient was set before.
         let has_grad = |edge: &&Edge| edge.grad.borrow().is_some();
         let starts = sorted.iter().filter(has_grad).chain([root]).cloned();
         if needs_released(starts.collect()) {
-            return Err(GraphReleased);
+            return Err(BackwardError::GraphReleased);
         }
     }
 
@@ -383,23 +411,28 @@ pub(crate) fn backward(
             done(creator);
             continue;
         }
-        let input_grads = creator.try_backward(&grad, engine)?;
+        let input_grads = creator.try_backward(&grad, strict, engine)?;
         // Before the sums below allocate, so they can reuse what is freed.
         drop(grad);
         done(creator);
-        let inputs = input_edges(creator);
-        let without_grad = inputs.get(input_grads.len()..);
-        assert!(
-            without_grad.is_some_and(|rest| !rest.iter().any(|input| input.requires_grad)),
-            "an op returned {} gradients for {} inputs: AutogradNode::inputs has to list every \
-             tensor the op trains, and AutogradNode::backward to return a gradient for each",
-            input_grads.len(),
-            inputs.len(),
-        );
+        let (gradients, inputs) = (input_grads.len(), input_edges(creator));
+        let miscount = BackwardError::GradientCount {
+            gradients,
+            inputs: inputs.len(),
+        };
+        let rest = inputs.iter().skip(gradients);
+        let left_out: Vec<&Edge> = rest.filter(|input| input.requires_grad).collect();
+        if strict && (gradients > inputs.len() || !left_out.is_empty()) {
+            return Err(miscount);
+        }
         for (input, input_grad) in inputs.iter().zip(input_grads) {
             if input.requires_grad {
                 input.accumulate_grad(engine, &input_grad);
             }
+        }
+        // An op may have added such a gradient itself: only the slot shows it.
+        if left_out.iter().any(|input| input.grad.borrow().is_none()) {
+            return Err(miscount);
         }
     }
     Ok(())

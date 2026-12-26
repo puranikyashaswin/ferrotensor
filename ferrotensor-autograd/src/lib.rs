@@ -22,7 +22,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 mod graph;
-pub use graph::GraphReleased;
+pub use graph::BackwardError;
 use graph::{Edge, RecordedNode};
 mod fused;
 pub use fused::{
@@ -117,8 +117,10 @@ pub trait AutogradNode {
     /// one of an input that requires no gradient is never read, so a
     /// placeholder of any size will do.
     ///
-    /// [`Tensor::backward`] panics when a gradient has no input, or an input
-    /// that requires a gradient gets none.
+    /// [`Tensor::backward_release`] returns an error when there are more
+    /// gradients than inputs, or none for an input that requires one.
+    /// [`Tensor::backward`] drops a gradient that has no input, and panics
+    /// when an input that requires a gradient is left without any.
     fn backward(&self, grad: &UnifiedTensor, engine: &ComputeEngine) -> Vec<UnifiedTensor>;
     /// The tensors this op consumed, with every tensor it trains among them.
     fn inputs(&self) -> Vec<Tensor>;
@@ -134,13 +136,15 @@ pub trait AutogradNode {
         false
     }
     /// [`backward`](AutogradNode::backward) for a node that replays a
-    /// computation, which may reach an op that was released.
+    /// computation, whose pass can end in an error. With `strict` it is the
+    /// pass of [`Tensor::backward_release`].
     #[doc(hidden)]
     fn try_backward(
         &self,
         grad: &UnifiedTensor,
+        _strict: bool,
         engine: &ComputeEngine,
-    ) -> Result<Vec<UnifiedTensor>, GraphReleased> {
+    ) -> Result<Vec<UnifiedTensor>, BackwardError> {
         Ok(self.backward(grad, engine))
     }
     /// The graph's record of this op. [`Tensor::with_creator`] makes it; no
@@ -294,13 +298,22 @@ impl Tensor {
     ///
     /// # Panics
     ///
-    /// Panics when this pass needs an op that an earlier
-    /// [`backward_release`](Self::backward_release) released, and when an op
-    /// breaks the contract of [`AutogradNode::backward`].
+    /// Panics in two cases, where a gradient would otherwise be missing without
+    /// a word:
+    ///
+    /// - The pass needs an op that an earlier
+    ///   [`backward_release`](Self::backward_release) released.
+    /// - An op returns no gradient for an input that requires one, and nothing
+    ///   else gave that input one either.
     #[track_caller]
+    #[expect(
+        clippy::panic,
+        reason = "documented panic; backward_release returns the error"
+    )]
     pub fn backward(&self, engine: &ComputeEngine) {
-        let walked = graph::backward(&Edge::of(self), None, engine);
-        assert!(walked.is_ok(), "{GraphReleased}");
+        if let Err(error) = graph::backward(&Edge::of(self), None, false, engine) {
+            panic!("{error}");
+        }
     }
 
     /// [`backward`](Self::backward) for the last pass over a graph: every op
@@ -325,18 +338,18 @@ impl Tensor {
     ///
     /// # Errors
     ///
-    /// Returns [`GraphReleased`] when this pass needs an op that an earlier
-    /// call released, in this graph or behind a tensor that a checkpointed
-    /// computation captured. No gradient has changed then. Two cases show only
-    /// during the pass and leave the gradients incomplete: a computation that
-    /// reads other tensors on a replay than it read at first, and an op that
-    /// adds a gradient to a released tensor itself.
+    /// Returns [`BackwardError::GraphReleased`] when this pass needs an op that
+    /// an earlier call released, in this graph or behind a tensor that a
+    /// checkpointed computation captured. No gradient has changed then. Two
+    /// cases show only during the pass and leave the gradients incomplete: a
+    /// computation that reads other tensors on a replay than it read at first,
+    /// and an op that adds a gradient to a released tensor itself.
     ///
-    /// # Panics
-    ///
-    /// Panics when an op breaks the contract of [`AutogradNode::backward`].
-    pub fn backward_release(&self, engine: &ComputeEngine) -> Result<(), GraphReleased> {
-        graph::backward(&Edge::of(self), Some(0), engine)
+    /// Returns [`BackwardError::GradientCount`] when an op returns more
+    /// gradients than it has inputs, or none for an input that requires one.
+    /// The pass ends at that op, so the gradients are incomplete.
+    pub fn backward_release(&self, engine: &ComputeEngine) -> Result<(), BackwardError> {
+        graph::backward(&Edge::of(self), Some(0), true, engine)
     }
 
     /// Add `new_grad` to this tensor's gradient.
@@ -1450,19 +1463,24 @@ impl AutogradNode for CheckpointedNode {
     ///
     /// # Panics
     ///
-    /// Panics when the replay reaches an op that a
-    /// [`Tensor::backward_release`] released.
+    /// Panics when the replay does; see [`Tensor::backward`].
+    #[expect(
+        clippy::panic,
+        reason = "documented panic; a pass over the graph calls try_backward"
+    )]
     fn backward(&self, grad: &UnifiedTensor, engine: &ComputeEngine) -> Vec<UnifiedTensor> {
-        let grads = self.try_backward(grad, engine);
-        assert!(grads.is_ok(), "{GraphReleased}");
-        grads.unwrap_or_default()
+        match self.try_backward(grad, false, engine) {
+            Ok(grads) => grads,
+            Err(error) => panic!("{error}"),
+        }
     }
 
     fn try_backward(
         &self,
         grad: &UnifiedTensor,
+        strict: bool,
         engine: &ComputeEngine,
-    ) -> Result<Vec<UnifiedTensor>, GraphReleased> {
+    ) -> Result<Vec<UnifiedTensor>, BackwardError> {
         // Replay the forward pass from fresh leaves that share the input
         // data, backpropagate through the recomputed graph, and read the
         // gradients that reach the leaves.
@@ -1493,7 +1511,7 @@ impl AutogradNode for CheckpointedNode {
             Edge::of(&outputs[self.output_index])
         };
         output.accumulate_grad(engine, grad);
-        graph::backward(&output, Some(first), engine)?;
+        graph::backward(&output, Some(first), strict, engine)?;
         let grads = leaves
             .iter()
             .map(|leaf| {
