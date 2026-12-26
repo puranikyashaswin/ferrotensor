@@ -7,6 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+- `ferrotensor-backend`: less GPU memory is held beside the tensors. The buffer pool keeps at most 128 MiB of idle buffers once the GPU has finished with them, where it kept 512 MiB, and a context asks the GPU allocator for small blocks (wgpu's `MemoryUsage` hint). Measured with the two together on one NVIDIA L4, Vulkan, in LoRA training: the `nvidia-smi` peak went from 5,966 MiB to 5,446 MiB for SmolLM2-1.7B and from 2,843 MiB to 2,229 MiB for Qwen2.5-0.5B, and the step time did not go up. On its own, the hint also made a run reach its first step up to 0.3 s later there. Training that updates every weight, DX12 and Metal (which takes no hint) have not been measured. `BufferPool::set_max_pooled_bytes` sets another cap, and `FERROTENSOR_MEMORY_HINT=performance` asks for wgpu's large blocks.
+
 ## [0.7.6] - 2026-12-26
 
 ### Added
