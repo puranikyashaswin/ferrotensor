@@ -65,13 +65,15 @@ fn gpu_timeout() -> Option<Duration> {
         .get_or_init(|| gpu_timeout_from_env_value(std::env::var(GPU_TIMEOUT_ENV).ok().as_deref()))
 }
 
-/// Environment variable that turns op fusion off with `0`, `off` or `false`;
-/// unset or any other value keeps it on. Read when a GPU device is made.
+/// Environment variable that turns op fusion off with `0`, `false`, `off` or
+/// `no`, in any case; unset or any other value keeps it on. Read when a GPU
+/// device is made.
 const FUSION_ENV: &str = "FERROTENSOR_FUSION";
 
 /// Whether the `value` of [`FUSION_ENV`] keeps op fusion on.
 fn fusion_from_env_value(value: Option<&str>) -> bool {
-    !matches!(value.map(str::trim), Some("0" | "off" | "false"))
+    let value = value.map(|v| v.trim().to_ascii_lowercase());
+    !matches!(value.as_deref(), Some("0" | "false" | "off" | "no"))
 }
 
 /// Why [`wait_on_channel`] gave up.
@@ -863,9 +865,9 @@ enum Kind {
 ///
 /// On a GPU, element-wise ops that follow one another on tensors of one size
 /// run as one dispatch (op fusion), with the same results as one dispatch per
-/// op. `FERROTENSOR_FUSION=0` (or `off`, `false`), read when the device is
-/// made, turns this off; a GPU that cannot bind the fused kernel's buffers
-/// runs every op on its own.
+/// op. `FERROTENSOR_FUSION=0` (or `false`, `off`, `no`, in any case), read
+/// when the device is made, turns this off; a GPU that cannot bind the fused
+/// kernel's buffers runs every op on its own.
 ///
 /// # Example
 /// ```rust,no_run
@@ -1075,13 +1077,40 @@ mod tests {
         );
     }
 
-    #[test]
-    fn fusion_env_value_keeps_fusion_on_unless_it_says_off() {
-        for off in ["0", "off", "false", " off\n"] {
-            assert!(!fusion_from_env_value(Some(off)), "{off:?}");
+    /// Every spelling of one off value turns fusion off.
+    fn assert_turns_fusion_off(spellings: &[&str]) {
+        for value in spellings {
+            assert!(!fusion_from_env_value(Some(value)), "{value:?}");
         }
-        for on in [None, Some(""), Some("1"), Some("on"), Some("true")] {
-            assert!(fusion_from_env_value(on), "{on:?}");
+    }
+
+    #[test]
+    fn fusion_env_value_0_turns_fusion_off() {
+        assert_turns_fusion_off(&["0", " 0\n"]);
+    }
+
+    #[test]
+    fn fusion_env_value_false_turns_fusion_off() {
+        assert_turns_fusion_off(&["false", "False", "FALSE", " false "]);
+    }
+
+    #[test]
+    fn fusion_env_value_off_turns_fusion_off() {
+        assert_turns_fusion_off(&["off", "Off", "OFF", " off\n"]);
+    }
+
+    #[test]
+    fn fusion_env_value_no_turns_fusion_off() {
+        assert_turns_fusion_off(&["no", "No", "NO", "\tno "]);
+    }
+
+    #[test]
+    fn other_fusion_env_values_keep_fusion_on() {
+        assert!(fusion_from_env_value(None), "unset");
+        for value in [
+            "", " ", "1", "on", "true", "yes", "00", "0.0", "none", "n", "offf", "disabled",
+        ] {
+            assert!(fusion_from_env_value(Some(value)), "{value:?}");
         }
     }
 
@@ -1112,10 +1141,9 @@ mod tests {
         let gpu = crate::tensor::tests::shared_gpu();
         let device = another_device(&gpu, |_| {});
         let ctx = device.gpu_ctx().expect("GPU device");
-        let off = matches!(
-            std::env::var("FERROTENSOR_FUSION").as_deref(),
-            Ok("0" | "off" | "false")
-        );
+        let off = std::env::var("FERROTENSOR_FUSION").is_ok_and(|value| {
+            ["0", "false", "off", "no"].contains(&value.trim().to_ascii_lowercase().as_str())
+        });
         assert_eq!(ctx.fusion(), !off && ctx.engine.has("fused"));
         ctx.set_fusion(true);
         if !ctx.fusion() {

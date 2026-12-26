@@ -1,9 +1,9 @@
 # Design: fusing chains of element-wise ops (issue #19)
 
-Status: implemented and on by default. `FERROTENSOR_FUSION=0` (or `off`,
-`false`), read when a GPU device is made, turns it off. This is the
-`ferrotensor` tensor API; the `ferrotensor-graph` training path has its own
-fused block kernels and does not go through it.
+Status: implemented and on by default. `FERROTENSOR_FUSION=0` (or `false`,
+`off`, `no`, in any case), read when a GPU device is made, turns it off. This
+is the `ferrotensor` tensor API; the `ferrotensor-graph` training path has its
+own fused block kernels and does not go through it.
 
 ## Problem
 
