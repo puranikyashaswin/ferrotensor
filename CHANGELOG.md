@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- `ferrotensor-backend`: the kernels of `ComputeEngine` for element-wise arithmetic, activation functions, the norms, softmax, the losses, 1-D convolution, top-k, argmax, gradient scaling, column packing and embedding lookup take 16-bit activations (`DType::FP16`) on GPUs with shader f16. All arithmetic is in 32 bits. A value above 65504 in size is stored as infinity and a NaN stays a NaN. `ComputeEngine::cast_to_f16` and `cast_to_f32` convert between the two. A call without shader f16, or with `f16` and `f32` activations mixed, is refused. Rotary embeddings still take 32-bit values only. Tested on software Vulkan.
+
+### Fixed
+- `ferrotensor-backend`: `copy_tensor` and `copy_tensor_slice` no longer fail when an odd number of `f16` values ends the destination.
+
 ## [0.7.6] - 2026-12-26
 
 ### Added
