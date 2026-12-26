@@ -10,6 +10,10 @@
 // Parameters, as array<vec4<u32>, 3> unless said otherwise:
 //   [0] = (rows, ..), [1] = (cols of projection 0, 1, 2, 0),
 //   [2] = (scale bits of projection 0, 1, 2, 0).
+//
+// x, u, du, dy and y are activations: those a kernel only reads are ACT_IN,
+// those it writes ACT (act_in_*.wgsl, act_*.wgsl). B, the gradients and the
+// partial sums are f32, and so is every sum.
 
 //#kernel ub
 // Y_g += s_g * U[:, g * RANK ..][rows, RANK] @ B_g[RANK, n_g], for every row
@@ -30,10 +34,10 @@ fn lora_ub(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index
     if (col < n) {
       var acc = 0.0;
       for (var j = 0u; j < RANK; j += 1u) {
-        acc = fma(u[row * ld + $gu * RANK + j], b$g[j * n + col], acc);
+        acc = fma(act_in_load(u[row * ld + $gu * RANK + j]), b$g[j * n + col], acc);
       }
       let i = row * n + col;
-      y$g[i] = y$g[i] + bitcast<f32>(params[2][$gu]) * acc;
+      y$g[i] = act_store(act_load(y$g[i]) + bitcast<f32>(params[2][$gu]) * acc);
     }
   }
 //#end
@@ -61,7 +65,7 @@ fn lora_du(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index
   if (g == $gu) {
     let n = params[1][$gu];
     for (var c = lane; c < n; c += 64u) {
-      let v = dy$g[row * n + c];
+      let v = act_in_load(dy$g[row * n + c]);
       for (var j = 0u; j < RANK; j += 1u) {
         acc[j] = fma(v, b$g[j * n + c], acc[j]);
       }
@@ -80,7 +84,8 @@ fn lora_du(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index
   }
   let out_row = wg.y * 4u + r;
   if (lane < RANK && out_row < m) {
-    du[out_row * ld + g * RANK + lane] = bitcast<f32>(params[2][g]) * red[lane * 256u + r * 64u];
+    du[out_row * ld + g * RANK + lane] =
+      act_store(bitcast<f32>(params[2][g]) * red[lane * 256u + r * 64u]);
   }
 }
 
@@ -125,9 +130,9 @@ fn lora_grads(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_in
     // Columns past the end read the last one; their sums are not stored.
     let cc = min(c0, k - 1u);
     for (var r = r0 + lane; r < r1; r += 8u) {
-      let p = x[r * k + cc];
+      let p = act_in_load(x[r * k + cc]);
       for (var j = 0u; j < RANK; j += 1u) {
-        acc[j] = fma(p, du[r * ld + $gu * RANK + j], acc[j]);
+        acc[j] = fma(p, act_in_load(du[r * ld + $gu * RANK + j]), acc[j]);
       }
     }
   }
@@ -135,9 +140,9 @@ fn lora_grads(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_in
     let n = params[1][$gu];
     let cc = min(c0, n - 1u);
     for (var r = r0 + lane; r < r1; r += 8u) {
-      let p = dy$g[r * n + cc];
+      let p = act_in_load(dy$g[r * n + cc]);
       for (var j = 0u; j < RANK; j += 1u) {
-        acc[j] = fma(p, u[r * ld + $gu * RANK + j], acc[j]);
+        acc[j] = fma(p, act_in_load(u[r * ld + $gu * RANK + j]), acc[j]);
       }
     }
   }

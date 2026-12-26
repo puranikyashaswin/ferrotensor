@@ -603,45 +603,81 @@ fn lora_group_entries_refuse() {
     let square: &[usize] = &[2, 2];
     let wide: &[usize] = &[2, 4];
 
-    let ub: &[(&str, &[usize])] = &[
-        ("the U side matrix", square),
-        ("B", wide),
-        ("the activation", wide),
-    ];
-    let lora = |kernel: &'static str| move |name: &str| format!("{kernel}: {name} must be");
-    each_operand(ctx, ub, lora("lora_ub_grouped"), |t| {
-        let proj = LoraProj {
-            b: &t[1],
-            act: &t[2],
+    // The adapter weights and their gradients are f32 alone.
+    let (u, y) = (f32s(ctx, square), f32s(ctx, wide));
+    let half = f16s(ctx, wide);
+    let proj = LoraProj {
+        b: &half,
+        act: &y,
+        scale: 1.0,
+    };
+    assert_says(
+        &refusal(|| engine.lora_ub_grouped(ctx, &u, &[proj])),
+        "lora_ub_grouped: B must be a non-empty 2-D f32 tensor",
+    );
+    assert_says(
+        &refusal(|| engine.lora_du_grouped(ctx, &u, &[proj])),
+        "lora_du_grouped: B must be a non-empty 2-D f32 tensor",
+    );
+    let grads: &[(&str, &[usize])] = &[("grad_A", &[4, 2]), ("B", wide)];
+    let must = |name: &str| format!("lora_grads_grouped: {name} must be");
+    each_operand(ctx, grads, must, |t| {
+        let proj = LoraGrad {
+            dy: &y,
+            grad_a: &t[0],
+            grad_b: &t[1],
             scale: 1.0,
         };
-        engine.lora_ub_grouped(ctx, &t[0], &[proj])
+        engine.lora_grads_grouped(ctx, [&y, &u, &u], &[proj], 0.0)
     });
-    each_operand(ctx, ub, lora("lora_du_grouped"), |t| {
-        let proj = LoraProj {
-            b: &t[1],
-            act: &t[2],
-            scale: 1.0,
-        };
-        engine.lora_du_grouped(ctx, &t[0], &[proj])
-    });
-    let grads: &[(&str, &[usize])] = &[
-        ("x", wide),
-        ("the U side matrix", square),
-        ("dU", square),
-        ("the activation", wide),
-        ("grad_A", &[4, 2]),
-        ("B", wide),
-    ];
-    each_operand(ctx, grads, lora("lora_grads_grouped"), |t| {
+
+    // The activations of one set are all f16 or all f32: the outputs of the
+    // forward kernel, the inputs of the dU kernel and everything the gradient
+    // kernel reads.
+    let mixed = |_: &str| "the activation operands of a kernel must be all f16 or all f32".into();
+    let mixes: fn(&str) -> String = mixed;
+    let b = f32s(ctx, wide);
+    let pair: &[(&str, &[usize])] = &[("y0", wide), ("y1", wide)];
+    let u4 = f32s(ctx, &[2, 4]);
+    for du in [false, true] {
+        each_operand(ctx, pair, mixes, |t| {
+            let projs = [0, 1].map(|g| LoraProj {
+                b: &b,
+                act: &t[g],
+                scale: 1.0,
+            });
+            if du {
+                engine.lora_du_grouped(ctx, &u4, &projs)
+            } else {
+                engine.lora_ub_grouped(ctx, &u4, &projs)
+            }
+        });
+    }
+    let read: &[(&str, &[usize])] = &[("x", wide), ("u", square), ("du", square), ("dy", wide)];
+    let (ga, gb) = (f32s(ctx, &[4, 2]), f32s(ctx, wide));
+    each_operand(ctx, read, mixes, |t| {
         let proj = LoraGrad {
             dy: &t[3],
-            grad_a: &t[4],
-            grad_b: &t[5],
+            grad_a: &ga,
+            grad_b: &gb,
             scale: 1.0,
         };
         engine.lora_grads_grouped(ctx, [&t[0], &t[1], &t[2]], &[proj], 0.0)
     });
+
+    // On a device without SHADER_F16 the f16 activations are refused.
+    let narrow = ComputeEngine::new(ctx).without_shader_f16();
+    let (u, y) = (f16s(ctx, square), f16s(ctx, wide));
+    let proj = LoraProj {
+        b: &b,
+        act: &y,
+        scale: 1.0,
+    };
+    assert_says(
+        &refusal(|| narrow.lora_ub_grouped(ctx, &u, &[proj])),
+        "lora_ub_grouped: f16 activations need a device with SHADER_F16",
+    );
+
     let dst = f16s(ctx, square);
     let a = f16s(ctx, square);
     assert_says(

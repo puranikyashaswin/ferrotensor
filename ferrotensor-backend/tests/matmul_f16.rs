@@ -18,8 +18,8 @@
 mod gpu_lock;
 
 use ferrotensor_backend::{
-    AttentionOptions, ComputeEngine, DType, Epilogue, MatmulPath, RopeFreqs, UnifiedTensor,
-    WgpuContext,
+    AttentionOptions, ComputeEngine, DType, Epilogue, LoraGrad, LoraProj, MatmulPath, RopeFreqs,
+    UnifiedTensor, WgpuContext,
 };
 use half::f16;
 
@@ -933,4 +933,198 @@ fn f16_attention_with_rope_rotates_into_copies() {
     for (fused, manual) in [(&dq, &by_hand_q), (&dk, &by_hand_k), (&dv, &plain_v)] {
         assert_eq!(halves(&ctx, fused), halves(&ctx, manual));
     }
+}
+
+/// The rank of the grouped LoRA cases.
+const RANK: usize = 4;
+
+/// The row length of `U` and `dU`: two ranks and one column left alone.
+const LD: usize = 2 * RANK + 1;
+
+/// `(rows, columns of x, columns of the two projections)` of the grouped LoRA
+/// cases: one row, and more rows than a tile of the gradient kernel with a
+/// projection wider than a workgroup.
+const LORA: [(usize, usize, [usize; 2]); 2] = [(1, 3, [1, 5]), (70, 13, [5, 67])];
+
+/// The scales of the two projections.
+const SCALES: [f32; 2] = [0.5, -1.5];
+
+/// `sum` and the sum of the sizes of the terms of `a[i] * b[i]`.
+fn products(terms: impl Iterator<Item = (f64, f64)>) -> (f64, f64) {
+    terms.fold((0.0, 0.0), |(sum, size), (a, b)| {
+        (sum + a * b, size + (a * b).abs())
+    })
+}
+
+/// Runs `lora_ub_grouped` and `lora_du_grouped` with `u` or `dY` in `input`
+/// and the written matrix in `output`, and returns what is wrong.
+fn check_lora_products(
+    ctx: &WgpuContext,
+    engine: &ComputeEngine,
+    (m, n): (usize, [usize; 2]),
+    [input, output]: [DType; 2],
+) -> Vec<String> {
+    let mut wrong = Vec::new();
+    let b: [(UnifiedTensor, Vec<f64>); 2] = [0, 1].map(|g| {
+        operand(
+            ctx,
+            &values(RANK * n[g], 10 + g as u64),
+            &[RANK, n[g]],
+            DType::FP32,
+        )
+    });
+    let mut check = |what: &str, tensor: &UnifiedTensor, want: &[(f64, f64)]| {
+        if let Some((i, got, want)) = first_wrong(&read(ctx, tensor), want, output == DType::FP16) {
+            wrong.push(format!(
+                "{m} rows, {n:?} columns, {input:?} to {output:?}, {what}: \
+                 element {i} is {got}, the reference {want}"
+            ));
+        }
+    };
+
+    // Y_g += s_g * U_g @ B_g.
+    let (u, u_read) = operand(ctx, &values(m * LD, 12), &[m, LD], input);
+    let y: [(UnifiedTensor, Vec<f64>); 2] =
+        [0, 1].map(|g| operand(ctx, &values(m * n[g], 13 + g as u64), &[m, n[g]], output));
+    let projs = [0, 1].map(|g| LoraProj {
+        b: &b[g].0,
+        act: &y[g].0,
+        scale: SCALES[g],
+    });
+    engine.lora_ub_grouped(ctx, &u, &projs).unwrap();
+    for g in 0..2 {
+        let scale = f64::from(SCALES[g]);
+        let mut want = Vec::with_capacity(m * n[g]);
+        for i in 0..m {
+            for c in 0..n[g] {
+                let (sum, size) = products(
+                    (0..RANK).map(|j| (u_read[i * LD + g * RANK + j], b[g].1[j * n[g] + c])),
+                );
+                let old = y[g].1[i * n[g] + c];
+                let err = (RANK + 4) as f64 * U32 * (old.abs() + scale.abs() * size);
+                want.push((old + scale * sum, err));
+            }
+        }
+        check(&format!("Y{g}"), &y[g].0, &want);
+    }
+
+    if !engine.lora_group_reduces(RANK) {
+        return wrong;
+    }
+    // dU_g = s_g * dY_g @ B_g^T, the last column of dU left alone.
+    let dy: [(UnifiedTensor, Vec<f64>); 2] =
+        [0, 1].map(|g| operand(ctx, &values(m * n[g], 15 + g as u64), &[m, n[g]], input));
+    let (du, du_read) = operand(ctx, &values(m * LD, 17), &[m, LD], output);
+    let projs = [0, 1].map(|g| LoraProj {
+        b: &b[g].0,
+        act: &dy[g].0,
+        scale: SCALES[g],
+    });
+    engine.lora_du_grouped(ctx, &du, &projs).unwrap();
+    let mut want: Vec<(f64, f64)> = du_read.iter().map(|&v| (v, 0.0)).collect();
+    for g in 0..2 {
+        let scale = f64::from(SCALES[g]);
+        for i in 0..m {
+            for j in 0..RANK {
+                let (sum, size) =
+                    products((0..n[g]).map(|c| (dy[g].1[i * n[g] + c], b[g].1[j * n[g] + c])));
+                let err = (n[g] + 4) as f64 * U32 * scale.abs() * size;
+                want[i * LD + g * RANK + j] = (scale * sum, err);
+            }
+        }
+    }
+    check("dU", &du, &want);
+    wrong
+}
+
+/// Runs `lora_grads_grouped` with its activations in f16 and returns what is
+/// wrong.
+fn check_lora_grads(
+    ctx: &WgpuContext,
+    engine: &ComputeEngine,
+    (m, k, n): (usize, usize, [usize; 2]),
+) -> Vec<String> {
+    const BETA: f32 = 0.5;
+    let half = |len: usize, seed: u64, shape: &[usize]| {
+        operand(ctx, &values(len, seed), shape, DType::FP16)
+    };
+    let full = |len: usize, seed: u64, shape: &[usize]| {
+        operand(ctx, &values(len, seed), shape, DType::FP32)
+    };
+    let (x, x_read) = half(m * k, 20, &[m, k]);
+    let (u, u_read) = half(m * LD, 21, &[m, LD]);
+    let (du, du_read) = half(m * LD, 22, &[m, LD]);
+    let dy = [0, 1].map(|g| half(m * n[g], 23 + g as u64, &[m, n[g]]));
+    let ga = [0, 1].map(|g| full(k * RANK, 25 + g as u64, &[k, RANK]));
+    let gb = [0, 1].map(|g| full(RANK * n[g], 27 + g as u64, &[RANK, n[g]]));
+    let projs = [0, 1].map(|g| LoraGrad {
+        dy: &dy[g].0,
+        grad_a: &ga[g].0,
+        grad_b: &gb[g].0,
+        scale: SCALES[g],
+    });
+    engine
+        .lora_grads_grouped(ctx, [&x, &u, &du], &projs, BETA)
+        .unwrap();
+    let beta = f64::from(BETA);
+    let mut wrong = Vec::new();
+    let mut check = |what: String, tensor: &UnifiedTensor, want: &[(f64, f64)]| {
+        if let Some((i, got, want)) = first_wrong(&read(ctx, tensor), want, false) {
+            wrong.push(format!(
+                "{m} rows, {what}: element {i} is {got}, the reference {want}"
+            ));
+        }
+    };
+    for g in 0..2 {
+        let scale = f64::from(SCALES[g]);
+        let terms = (m + 16) as f64 * U32;
+        let mut want = Vec::with_capacity(k * RANK);
+        for c in 0..k {
+            for j in 0..RANK {
+                let (sum, size) =
+                    products((0..m).map(|i| (x_read[i * k + c], du_read[i * LD + g * RANK + j])));
+                let old = beta * ga[g].1[c * RANK + j];
+                want.push((old + sum, terms * (old.abs() + size)));
+            }
+        }
+        check(format!("grad_A{g}"), &ga[g].0, &want);
+        let mut want = Vec::with_capacity(RANK * n[g]);
+        for j in 0..RANK {
+            for c in 0..n[g] {
+                let (sum, size) = products(
+                    (0..m).map(|i| (u_read[i * LD + g * RANK + j], dy[g].1[i * n[g] + c])),
+                );
+                let old = beta * gb[g].1[j * n[g] + c];
+                want.push((old + scale * sum, terms * (old.abs() + scale.abs() * size)));
+            }
+        }
+        check(format!("grad_B{g}"), &gb[g].0, &want);
+    }
+    wrong
+}
+
+/// The grouped LoRA kernels on f16 activations against the reference.
+#[test]
+#[ignore = "needs a GPU; run with --ignored --test-threads=1"]
+fn f16_lora_group_matches_the_host_reference() {
+    let _lock = gpu_lock::lock();
+    let mut wrong = Vec::new();
+    for (ctx, engine) in engines() {
+        if !has_f16(&ctx) {
+            return;
+        }
+        for (m, k, n) in LORA {
+            for mix in [
+                [DType::FP16, DType::FP16],
+                [DType::FP16, DType::FP32],
+                [DType::FP32, DType::FP16],
+            ] {
+                wrong.extend(check_lora_products(&ctx, &engine, (m, n), mix));
+            }
+            if engine.lora_group_reduces(RANK) {
+                wrong.extend(check_lora_grads(&ctx, &engine, (m, k, n)));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }

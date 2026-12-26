@@ -21,10 +21,14 @@
 //!   step, adapter load and resume, or the copy goes stale.
 //!
 //! Projection `g` owns columns `g * rank .. (g + 1) * rank` of `U` and `dU`.
+//! The activations (`x`, `U`, `dU`, `Y` and `dY`) may be f32 or f16; the
+//! adapter weights and their gradients are f32.
 //! The kernels come from the template `shaders/lora_group.wgsl`, one module
 //! per kernel, group size and rank, compiled the first time they run.
 
-use super::{immediate_params, uniform, Arg, ComputeEngine, Kernel};
+use super::act16::Store;
+use super::act_family::{prefixed, Acts};
+use super::{uniform, Arg, ComputeEngine, Kernel};
 use crate::{DType, UnifiedTensor, WgpuContext};
 use std::sync::{Arc, PoisonError};
 use wgpu::Buffer;
@@ -57,7 +61,7 @@ const GRADS_MAX_TILES: u32 = 64;
 pub struct LoraProj<'a> {
     /// `B`, f32 `[rank, n]`.
     pub b: &'a UnifiedTensor,
-    /// The projection's output `Y` (`m * n` f32, updated) for
+    /// The projection's output `Y` (`m * n` f32 or f16, updated) for
     /// `lora_ub_grouped`, its output gradient `dY` (read) for
     /// `lora_du_grouped`.
     pub act: &'a UnifiedTensor,
@@ -68,7 +72,7 @@ pub struct LoraProj<'a> {
 /// A projection of [`ComputeEngine::lora_grads_grouped`].
 #[derive(Clone, Copy)]
 pub struct LoraGrad<'a> {
-    /// The output gradient `dY`, `m * n` f32.
+    /// The output gradient `dY`, `m * n` f32 or f16.
     pub dy: &'a UnifiedTensor,
     /// `grad_A`, f32 with `k * rank` elements, laid out `[k, rank]`.
     pub grad_a: &'a UnifiedTensor,
@@ -120,13 +124,14 @@ impl Kind {
     }
 }
 
-/// A compiled grouped kernel: the kernel, its group size and the rank it
-/// was generated for.
+/// A compiled grouped kernel: the kernel, its group size, the rank it was
+/// generated for and how it stores activations.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(super) struct Key {
     kind: Kind,
     count: u32,
     rank: u32,
+    acts: Acts,
 }
 
 /// A storage binding of a generated kernel.
@@ -151,20 +156,20 @@ fn slots(key: Key) -> Vec<Slot> {
     let mut s = Vec::new();
     match key.kind {
         Kind::Ub => {
-            s.push(slot("u".into(), "read", "f32"));
-            s.extend(per("y", "read_write", "f32"));
+            s.push(slot("u".into(), "read", "ACT_IN"));
+            s.extend(per("y", "read_write", "ACT"));
             s.extend(per("b", "read", "f32"));
         }
         Kind::Du => {
-            s.push(slot("du".into(), "read_write", "f32"));
-            s.extend(per("dy", "read", "f32"));
+            s.push(slot("du".into(), "read_write", "ACT"));
+            s.extend(per("dy", "read", "ACT_IN"));
             s.extend(per("b", "read", "f32"));
         }
         Kind::Grads => {
-            s.push(slot("x".into(), "read", "f32"));
-            s.push(slot("u".into(), "read", "f32"));
-            s.push(slot("du".into(), "read", "f32"));
-            s.extend(per("dy", "read", "f32"));
+            s.push(slot("x".into(), "read", "ACT_IN"));
+            s.push(slot("u".into(), "read", "ACT_IN"));
+            s.push(slot("du".into(), "read", "ACT_IN"));
+            s.extend(per("dy", "read", "ACT_IN"));
             s.push(slot("part".into(), "read_write", "f32"));
         }
         Kind::GradsReduce => {
@@ -213,13 +218,14 @@ fn expand(body: &str, count: u32) -> String {
     out
 }
 
-/// The WGSL of the kernel for `key`, entry point [`Kind::entry`].
+/// The WGSL of the kernel for `key`, entry point [`Kind::entry`], with its
+/// parameters as immediates when `immediates` is set.
 ///
 /// # Errors
 ///
 /// Returns an error when the template has no section for the kernel, or for
 /// a mirror kernel with an odd rank, which cannot copy whole words.
-pub(super) fn source(key: Key) -> Result<String, String> {
+pub(super) fn source(key: Key, immediates: bool) -> Result<String, String> {
     if key.kind == Kind::Mirror && !key.rank.is_multiple_of(2) {
         return Err(format!("lora_mirror needs an even rank, got {}", key.rank));
     }
@@ -250,21 +256,50 @@ pub(super) fn source(key: Key) -> Result<String, String> {
         "@group(0) @binding({}) var<uniform> params: array<vec4<u32>, {params_len}>;\n",
         slots.len()
     );
-    Ok(format!(
+    let kernel = format!(
         "const RANK: u32 = {rank}u;\nconst RED_LEN: u32 = {red}u;\n{decls}\n{body}",
         rank = key.rank,
         red = key.rank * THREADS,
         body = expand(body, key.count),
-    ))
+    );
+    Ok(prefixed(key.acts, &kernel, immediates))
+}
+
+/// What a tensor of the grouped kernels may be stored as: an activation as
+/// f32 or f16, a weight or a gradient as f32.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Stored {
+    Activation,
+    F32,
+}
+
+impl Stored {
+    fn allows(self, dtype: DType) -> bool {
+        dtype == DType::FP32 || (self == Self::Activation && dtype == DType::FP16)
+    }
+
+    fn name(self) -> &'static str {
+        match self {
+            Self::Activation => "f32 or f16",
+            Self::F32 => "f32",
+        }
+    }
 }
 
 /// A matrix tensor's `(rows, columns)`.
-fn matrix(what: &str, name: &str, t: &UnifiedTensor) -> Result<(usize, usize), String> {
-    match (t.dtype, t.shape.as_slice()) {
-        (DType::FP32, &[r, c]) if r > 0 && c > 0 => Ok((r, c)),
+fn matrix(
+    what: &str,
+    name: &str,
+    t: &UnifiedTensor,
+    stored: Stored,
+) -> Result<(usize, usize), String> {
+    match t.shape.as_slice() {
+        &[r, c] if r > 0 && c > 0 && stored.allows(t.dtype) => Ok((r, c)),
         _ => Err(format!(
-            "{what}: {name} must be a non-empty 2-D f32 tensor, got {:?} {:?}",
-            t.dtype, t.shape
+            "{what}: {name} must be a non-empty 2-D {} tensor, got {:?} {:?}",
+            stored.name(),
+            t.dtype,
+            t.shape
         )),
     }
 }
@@ -273,13 +308,21 @@ fn to_u32(what: &str, name: &str, v: usize) -> Result<u32, String> {
     u32::try_from(v).map_err(|_| format!("{what}: {name} = {v} does not fit 32 bits"))
 }
 
-/// An f32 tensor of `want` elements.
-fn sized(what: &str, name: &str, t: &UnifiedTensor, want: usize) -> Result<(), String> {
+/// A tensor of `want` elements.
+fn sized(
+    what: &str,
+    name: &str,
+    t: &UnifiedTensor,
+    want: usize,
+    stored: Stored,
+) -> Result<(), String> {
     let have: usize = t.shape.iter().product();
-    if t.dtype != DType::FP32 || have != want {
+    if !stored.allows(t.dtype) || have != want {
         return Err(format!(
-            "{what}: {name} must be f32 with {want} elements, got {:?} {:?}",
-            t.dtype, t.shape
+            "{what}: {name} must be {} with {want} elements, got {:?} {:?}",
+            stored.name(),
+            t.dtype,
+            t.shape
         ));
     }
     Ok(())
@@ -298,7 +341,7 @@ struct Dims {
 
 impl Dims {
     /// Reads and checks the shapes of `side` (`U` or `dU`, `[m, ld]`) and of
-    /// each projection's `B` (`[rank, n]`) and activation (`m * n` f32).
+    /// each projection's `B` (`[rank, n]`) and activation (`m * n`).
     fn new(
         what: &str,
         side: &UnifiedTensor,
@@ -310,17 +353,17 @@ impl Dims {
                 "{what}: {count} projections, want 1 to {LORA_GROUP_MAX}"
             ));
         }
-        let (m, ld) = matrix(what, "the U side matrix", side)?;
+        let (m, ld) = matrix(what, "the U side matrix", side, Stored::Activation)?;
         let mut rank = 0;
         let mut ns = [0u32; LORA_GROUP_MAX];
         for (g, (b, act)) in projs.iter().enumerate() {
-            let (r, n) = matrix(what, "B", b)?;
+            let (r, n) = matrix(what, "B", b, Stored::F32)?;
             if g == 0 {
                 rank = r;
             } else if r != rank {
                 return Err(format!("{what}: ranks {rank} and {r} in one group"));
             }
-            sized(what, "the activation", act, m * n)?;
+            sized(what, "the activation", act, m * n, Stored::Activation)?;
             ns[g] = to_u32(what, "n", n)?;
             to_u32(what, "m * n", m * n)?;
         }
@@ -378,10 +421,7 @@ impl ComputeEngine {
         if let Some(kernel) = cache.get(&key) {
             return Ok(Arc::clone(kernel));
         }
-        let mut src = source(key)?;
-        if self.immediates {
-            src = immediate_params(&src);
-        }
+        let src = source(key, self.immediates)?;
         let entry = key.kind.entry();
         let module = ctx.shader_checks().module(&ctx.device, entry, src);
         let kernel = Arc::new(Kernel::new(ctx, &module, entry));
@@ -435,9 +475,17 @@ impl ComputeEngine {
         Ok(())
     }
 
+    /// The storage of activations a kernel reads or writes together: all f32
+    /// or all f16.
+    fn lora_store(&self, what: &str, act: &[&UnifiedTensor]) -> Result<Store, String> {
+        self.store_of(act, &[])
+            .map_err(|why| format!("{what}: {why}"))
+    }
+
     /// Adds `s_g * U_g @ B_g` to each projection's output `Y_g` in one
     /// dispatch: `Y_g[i, c] += s_g * sum_j u[i, g * rank + j] * B_g[j, c]`.
-    /// `u` is f32 `[m, ld]` with `ld >= projs.len() * rank`.
+    /// `u` is `[m, ld]` with `ld >= projs.len() * rank`, f32 or f16, and so
+    /// is each `Y_g`, all of them alike.
     ///
     /// # Errors
     ///
@@ -454,10 +502,15 @@ impl ComputeEngine {
         let what = "lora_ub_grouped";
         let pairs: Vec<_> = projs.iter().map(|p| (p.b, p.act)).collect();
         let d = Dims::new(what, u, &pairs)?;
+        let outputs: Vec<_> = projs.iter().map(|p| p.act).collect();
         let key = Key {
             kind: Kind::Ub,
             count: projs.len() as u32,
             rank: d.rank,
+            acts: Acts {
+                input: self.lora_store(what, &[u])?,
+                output: self.lora_store(what, &outputs)?,
+            },
         };
         let mut buffers: Vec<&Buffer> = vec![u.buffer()];
         buffers.extend(projs.iter().map(|p| p.act.buffer()));
@@ -470,8 +523,9 @@ impl ComputeEngine {
 
     /// Writes `dU_g = s_g * dY_g @ B_g^T` for each projection into `du`, in
     /// one dispatch: `du[i, g * rank + j] = s_g * sum_c dY_g[i, c] * B_g[j, c]`.
-    /// `du` is f32 `[m, ld]` with `ld >= projs.len() * rank`; its other
-    /// columns are left alone. `projs[g].act` is `dY_g`.
+    /// `du` is `[m, ld]` with `ld >= projs.len() * rank`, f32 or f16; its
+    /// other columns are left alone. `projs[g].act` is `dY_g`, f32 or f16,
+    /// all of them alike.
     ///
     /// # Errors
     ///
@@ -485,10 +539,15 @@ impl ComputeEngine {
         let what = "lora_du_grouped";
         let pairs: Vec<_> = projs.iter().map(|p| (p.b, p.act)).collect();
         let d = Dims::new(what, du, &pairs)?;
+        let inputs: Vec<_> = projs.iter().map(|p| p.act).collect();
         let key = Key {
             kind: Kind::Du,
             count: projs.len() as u32,
             rank: d.rank,
+            acts: Acts {
+                input: self.lora_store(what, &inputs)?,
+                output: self.lora_store(what, &[du])?,
+            },
         };
         let mut buffers: Vec<&Buffer> = vec![du.buffer()];
         buffers.extend(projs.iter().map(|p| p.act.buffer()));
@@ -504,7 +563,8 @@ impl ComputeEngine {
     /// `grad_B_g = beta * grad_B_g + s_g * U_g^T @ dY_g`, where `U_g` and
     /// `dU_g` are columns `g * rank ..` of `u` and `du`. A `beta` of 0
     /// overwrites the gradients without reading them, 1 accumulates.
-    /// `x` is f32 `[m, k]`, `u` and `du` f32 `[m, ld]`.
+    /// `x` is `[m, k]`, `u` and `du` `[m, ld]`; with each `dY_g` they are all
+    /// f32 or all f16. The gradients are f32.
     ///
     /// Two dispatches: the first sums tiles of [`GRADS_TILE_ROWS`] rows in
     /// separate workgroups into f32 partial sums, the second adds the tiles
@@ -526,15 +586,15 @@ impl ComputeEngine {
         // The `b` of Dims is only read for its shape: grad_B is [rank, n].
         let pairs: Vec<_> = projs.iter().map(|p| (p.grad_b, p.dy)).collect();
         let d = Dims::new(what, u, &pairs)?;
-        let (xm, k) = matrix(what, "x", x)?;
+        let (xm, k) = matrix(what, "x", x, Stored::Activation)?;
         if xm != d.m as usize {
             return Err(format!("{what}: x has {xm} rows, u has {}", d.m));
         }
-        sized(what, "dU", du, (d.m * d.ld) as usize)?;
+        sized(what, "dU", du, (d.m * d.ld) as usize, Stored::Activation)?;
         let k32 = to_u32(what, "k", k)?;
         to_u32(what, "m * k", xm * k)?;
         for p in projs {
-            sized(what, "grad_A", p.grad_a, k * d.rank as usize)?;
+            sized(what, "grad_A", p.grad_a, k * d.rank as usize, Stored::F32)?;
         }
         let count = projs.len();
         // The tasks in kernel order: grad_A of projection 0, grad_B of
@@ -569,10 +629,18 @@ impl ComputeEngine {
         ]
         .concat();
         let cols = k32.max(d.max_n());
+        let read: Vec<_> = [x, u, du]
+            .into_iter()
+            .chain(projs.iter().map(|p| p.dy))
+            .collect();
         let key = Key {
             kind: Kind::Grads,
             count: count as u32,
             rank: d.rank,
+            acts: Acts {
+                input: self.lora_store(what, &read)?,
+                output: Store::F32,
+            },
         };
         let mut buffers: Vec<&Buffer> = vec![x.buffer(), u.buffer(), du.buffer()];
         buffers.extend(projs.iter().map(|p| p.dy.buffer()));
@@ -586,6 +654,7 @@ impl ComputeEngine {
         )?;
         let key = Key {
             kind: Kind::GradsReduce,
+            acts: Acts::F32,
             ..key
         };
         let mut buffers: Vec<&Buffer> = vec![part.buffer()];
@@ -652,7 +721,7 @@ impl ComputeEngine {
         if dst.size_in_bytes() < (rows * ld * 2) as u64 {
             return Err(format!("{what}: dst holds fewer than {rows} x {ld} halves"));
         }
-        let (_, rank) = matrix(what, "A", srcs[0].a)?;
+        let (_, rank) = matrix(what, "A", srcs[0].a, Stored::F32)?;
         if rank > LORA_GROUP_MAX_RANK || !rank.is_multiple_of(2) || !ld.is_multiple_of(2) {
             return Err(format!(
                 "{what}: rank {rank} and row length {ld} must be even, the rank at most {LORA_GROUP_MAX_RANK}"
@@ -661,7 +730,7 @@ impl ComputeEngine {
         let mut col0s = [0u32; 4];
         let mut spans = Vec::new();
         for (g, s) in srcs.iter().enumerate() {
-            let (r, c) = matrix(what, "A", s.a)?;
+            let (r, c) = matrix(what, "A", s.a, Stored::F32)?;
             if (r, c) != (rows, rank) {
                 return Err(format!(
                     "{what}: A is {r} x {c}, want {rows} x {rank} like the first"
@@ -685,6 +754,7 @@ impl ComputeEngine {
             kind: Kind::Mirror,
             count: count as u32,
             rank: to_u32(what, "rank", rank)?,
+            acts: Acts::F32,
         };
         let words = to_u32(what, "rows * rank / 2", rows * rank / 2)?;
         to_u32(what, "rows * ld", rows * ld)?;
@@ -714,7 +784,24 @@ impl ComputeEngine {
 #[allow(clippy::panic)]
 mod tests {
     use super::{expand, slots, source, Key, Kind, LORA_GROUP_MAX, LORA_GROUP_MAX_RANK};
-    use crate::engine::{immediate_params, IMMEDIATE_BYTES};
+    use crate::engine::act16::{wgsl_check::widens_before_arithmetic, Store};
+    use crate::engine::act_family::Acts;
+    use crate::engine::IMMEDIATE_BYTES;
+
+    /// The mixes of activation storages a kernel is built for.
+    fn mixes(kind: Kind) -> Vec<Acts> {
+        let acts = |input, output| Acts { input, output };
+        match kind {
+            Kind::Ub | Kind::Du => vec![
+                Acts::F32,
+                acts(Store::F16, Store::F16),
+                acts(Store::F16, Store::F32),
+                acts(Store::F32, Store::F16),
+            ],
+            Kind::Grads => vec![Acts::F32, acts(Store::F16, Store::F32)],
+            Kind::GradsReduce | Kind::Mirror => vec![Acts::F32],
+        }
+    }
 
     fn keys() -> Vec<Key> {
         let mut keys = Vec::new();
@@ -727,12 +814,20 @@ mod tests {
         ] {
             for count in 1..=LORA_GROUP_MAX as u32 {
                 for rank in [1, 2, 3, 4, 8, 12, LORA_GROUP_MAX_RANK as u32] {
-                    let key = Key { kind, count, rank };
-                    // The mirror copies whole words: an odd rank has no kernel.
-                    if kind == Kind::Mirror && !rank.is_multiple_of(2) {
-                        assert!(source(key).is_err(), "{key:?}");
-                    } else {
-                        keys.push(key);
+                    for acts in mixes(kind) {
+                        let key = Key {
+                            kind,
+                            count,
+                            rank,
+                            acts,
+                        };
+                        // The mirror copies whole words: an odd rank has no
+                        // kernel.
+                        if kind == Kind::Mirror && !rank.is_multiple_of(2) {
+                            assert!(source(key, false).is_err(), "{key:?}");
+                        } else {
+                            keys.push(key);
+                        }
                     }
                 }
             }
@@ -754,7 +849,7 @@ mod tests {
     #[test]
     fn every_kernel_validates() {
         for key in keys() {
-            let src = match source(key) {
+            let src = match source(key, false) {
                 Ok(src) => src,
                 Err(e) => panic!("{key:?}: {e}"),
             };
@@ -763,16 +858,21 @@ mod tests {
             validate(
                 key,
                 &src,
-                naga::valid::Capabilities::SHADER_FLOAT16_IN_FLOAT32,
+                naga::valid::Capabilities::SHADER_FLOAT16
+                    | naga::valid::Capabilities::SHADER_FLOAT16_IN_FLOAT32,
             );
+            if key.acts != Acts::F32 {
+                let entries = widens_before_arithmetic(&src);
+                assert_eq!(entries, [key.kind.entry()], "{key:?}");
+            }
         }
     }
 
     #[test]
     fn every_kernel_validates_with_immediates() {
         for key in keys() {
-            let src = match source(key) {
-                Ok(src) => immediate_params(&src),
+            let src = match source(key, true) {
+                Ok(src) => src,
                 Err(e) => panic!("{key:?}: {e}"),
             };
             assert!(!src.contains("var<uniform>"), "{key:?}");
@@ -788,7 +888,8 @@ mod tests {
             validate(
                 key,
                 &src,
-                naga::valid::Capabilities::SHADER_FLOAT16_IN_FLOAT32
+                naga::valid::Capabilities::SHADER_FLOAT16
+                    | naga::valid::Capabilities::SHADER_FLOAT16_IN_FLOAT32
                     | naga::valid::Capabilities::IMMEDIATES,
             );
         }
@@ -804,6 +905,7 @@ mod tests {
                     kind,
                     count,
                     rank: 8,
+                    acts: Acts::F32,
                 })
                 .len() as u32
             };
@@ -817,6 +919,7 @@ mod tests {
             kind: Kind::Grads,
             count: 2,
             rank: 8,
+            acts: Acts::F32,
         })
         .into_iter()
         .map(|s| s.name)
