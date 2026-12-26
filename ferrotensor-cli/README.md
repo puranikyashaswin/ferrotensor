@@ -1306,19 +1306,19 @@ reading and counting 105.2 s, learning the merges 3.1 s, encoding 177.8 s,
 
 ### Which `--params` presets have run
 
-No tied shape, the default, has run on a GPU card. The one preset run was made
-with a head of its own, before embeddings were tied; `--no-tie-embeddings`
-picks its shape. The shapes are the ones `--params` picks at vocabulary 8192.
+Only `100m` has run, with each head. The run with a head of its own was made
+before embeddings were tied; `--no-tie-embeddings` picks its shape. The shapes
+are the ones `--params` picks at vocabulary 8192.
 
 Default (tied):
 
-| `--params` | Shape | Parameters |
-|---|---|---:|
-| 10m | 4 layers, hidden 384, 6 heads, MLP 1024 | 10,227,072 |
-| 100m | 11 layers, hidden 832, 13 heads, MLP 2240 | 98,794,176 |
-| 350m | 19 layers, hidden 1216, 19 heads, MLP 3264 | 348,621,120 |
-| 1b | 28 layers, hidden 1728, 27 heads, MLP 4608 | 1,017,544,896 |
-| 2b | 40 layers, hidden 2048, 32 heads, MLP 5440 | 2,024,966,144 |
+| `--params` | Shape | Parameters | Run |
+|---|---|---:|---|
+| 10m | 4 layers, hidden 384, 6 heads, MLP 1024 | 10,227,072 | not yet run |
+| 100m | 11 layers, hidden 832, 13 heads, MLP 2240 | 98,794,176 | 20 steps on one NVIDIA L4 (23,034 MiB, Vulkan): f32, batch size 8, sequence length 512, a 22 MB text file with `--tokenizer bpe --vocab-size 8192`; measured peak 4,369 MiB, loss 9.16 to 5.90 |
+| 350m | 19 layers, hidden 1216, 19 heads, MLP 3264 | 348,621,120 | not yet run |
+| 1b | 28 layers, hidden 1728, 27 heads, MLP 4608 | 1,017,544,896 | not yet run |
+| 2b | 40 layers, hidden 2048, 32 heads, MLP 5440 | 2,024,966,144 | not yet run |
 
 With `--no-tie-embeddings`:
 
@@ -1338,6 +1338,10 @@ parameters (28 layers, hidden 1728) had a measured peak of 18,749 MiB at batch
 size 1. At batch size 2 it stopped after 24 steps with a wgpu Out of Memory
 panic and exit code 101; with `--checkpoint-blocks` batch size 2 ran, with a
 measured peak of 17,946 MiB.
+
+A tied shape that is not a preset (10 layers, hidden 832, vocabulary 16,384,
+97,248,320 parameters) ran 300 steps at sequence length 256 on the L4, with
+measured peaks of 3,024 MiB in f32 and 3,273 MiB with `--precision f16-mixed`.
 
 ### The memory check
 
@@ -1406,9 +1410,11 @@ over 512 MiB.
 The estimate is fitted to 13 runs of five shapes at 512 tokens on one NVIDIA
 A10G, ten without checkpointing for the fit and three with it as a check. On
 those runs it is at most 5% below and at most 10% above the measured peak.
-Other sequence lengths, other GPUs and Muon are not measured. Those runs had an
-output head of their own; for tied embeddings the estimate takes the head's
-weights out, and no tied run was measured. At vocabulary 8192 the tied
+Other sequence lengths, other GPUs and Muon are not in the fit. Those runs had
+an output head of their own; for tied embeddings the estimate takes the head's
+weights out. No tied run is in the fit; one was checked against it, the tied
+`100m` preset in f32 on an NVIDIA L4, where the estimate was 6.0% above the
+measured peak. At vocabulary 8192 the tied
 `--params 1b` shape has 28 layers to the untied shape's 27, and with
 `--precision f16-mixed` it needs a budget of 23,375 MiB, more than the 23,028
 MiB of an A10G, where the untied one needs 22,868 MiB.

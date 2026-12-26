@@ -1121,7 +1121,7 @@ fn run_pretrain(
     );
     if tied {
         notes.push(
-            "those runs had an output head of their own; no run with tied embeddings was measured"
+            "those runs had an output head of their own; the fit holds no run with tied embeddings"
                 .into(),
         );
     }

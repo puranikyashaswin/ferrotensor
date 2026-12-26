@@ -1868,16 +1868,18 @@ fn transposed(values: &[f64], rows: usize, cols: usize) -> Vec<f64> {
 /// The weights `steps` AdamW steps give when the gradient of the table is the
 /// sum of what a model with a head of its own, holding the table's transpose,
 /// gives the embedding and that head. With `mixed` that model reads f16
-/// copies of its weights as `--precision f16-mixed` does, so both round the
-/// same matmul inputs. `decay` is the decoupled weight decay of every weight
-/// of two or more dimensions, `table_decay` that of the table. The moments and
-/// the update are computed here, in f64; only the two ordinary gradients come
-/// from the library.
+/// copies of its weights as `--precision f16-mixed` does, and its backward
+/// pass starts from the loss scale `mixed` holds (the run's, 1 for a run
+/// without a scaler), so both round the same matmul inputs: an f16 operand of
+/// an unscaled gradient loses most of its bits. `decay` is the decoupled
+/// weight decay of every weight of two or more dimensions, `table_decay` that
+/// of the table. The moments and the update are computed here, in f64; only
+/// the two ordinary gradients come from the library.
 fn host_reference(
     init: &Path,
     ids: &[u32],
     lrs: &[f64],
-    mixed: bool,
+    mixed: Option<f32>,
     decay: f64,
     table_decay: f64,
 ) -> std::collections::BTreeMap<String, Vec<f64>> {
@@ -1901,9 +1903,12 @@ fn host_reference(
     .expect("build")
     .with_trainable_base_weights(|_| true)
     .expect("every weight trains");
-    if mixed {
+    if mixed.is_some() {
         model.enable_half_weights(&engine).expect("f16 copies");
     }
+    // The reference's backward starts from the run's loss scale, so that the
+    // f16 gradient operand of a cooperative matmul rounds as the run's did.
+    let loss_scale = mixed.unwrap_or(1.0);
     let params = model.named_params();
     assert!(params.contains_key(HEAD), "the reference has its own head");
     let read = |t: &ferrotensor_backend::UnifiedTensor| -> Vec<f64> {
@@ -1947,8 +1952,12 @@ fn host_reference(
             &engine,
         )
         .expect("loss");
-        loss.tensor.backward(&engine);
-        let grad = |name: &str| read(params[name].grad.borrow().as_ref().expect("a gradient"));
+        ferrotensor_autograd::Tensor::scale(&loss.tensor, loss_scale, &engine).backward(&engine);
+        let grad = |name: &str| -> Vec<f64> {
+            let scaled = read(params[name].grad.borrow().as_ref().expect("a gradient"));
+            let scale = f64::from(loss_scale);
+            scaled.into_iter().map(|g| g / scale).collect()
+        };
         let from_head = transposed(&grad(HEAD), hidden, vocab);
         let t = step as i32 + 1;
         for (name, value) in &mut values {
@@ -2002,7 +2011,7 @@ fn largest_gap(got: &[f32], want: &[f64]) -> f64 {
 
 /// Holds every trained weight of the tied run in `run` within `tolerance` of
 /// [`host_reference`] stepped `steps` times at the rates the run logged.
-fn assert_matches_host(run: &Path, steps: usize, tolerance: f64, mixed: bool) {
+fn assert_matches_host(run: &Path, steps: usize, tolerance: f64, mixed: Option<f32>) {
     let (lrs, ids) = rates_and_window(run, steps);
     let want = host_reference(&run.join("init"), &ids, &lrs, mixed, 0.0, 0.0);
     assert_weights_match(run, &want, tolerance);
@@ -2048,7 +2057,11 @@ fn assert_steps_match_the_host(tag: &str, precision: &str, tolerance: f64) {
     );
     assert_eq!(summary["precision"], precision);
     assert_eq!(summary["steps"], 3);
-    assert_matches_host(&model, 3, tolerance, precision == "f16-mixed");
+    let scaler = &summary["loss_scaler"];
+    assert_eq!(scaler["skipped_steps"].as_u64().unwrap_or(0), 0, "{scaler}");
+    let scale = scaler["scale"].as_f64().unwrap_or(1.0) as f32;
+    let mixed = (precision == "f16-mixed").then_some(scale);
+    assert_matches_host(&model, 3, tolerance, mixed);
     // The table moved far more than the tolerance, so it was trained.
     let got = tensors(&model.join("trained_weights.safetensors"));
     let start = tensors(&model.join("init").join("model.safetensors"));
@@ -2100,11 +2113,11 @@ fn weight_decay_is_taken_off_the_shared_table_once() {
     json_of(&pretrain(&corpus, &model, &flags));
     let (lrs, ids) = rates_and_window(&model, 3);
     let init = model.join("init");
-    let once = host_reference(&init, &ids, &lrs, false, 100.0, 100.0);
+    let once = host_reference(&init, &ids, &lrs, None, 100.0, 100.0);
     assert_weights_match(&model, &once, 2e-5);
     // Decayed once for each use, the table would lose twice as much. The run
     // is far from that.
-    let twice = host_reference(&init, &ids, &lrs, false, 100.0, 200.0);
+    let twice = host_reference(&init, &ids, &lrs, None, 100.0, 200.0);
     let got = tensors(&model.join("trained_weights.safetensors"));
     let gap = largest_gap(&got[TABLE].1, &twice[TABLE]);
     eprintln!("the table against twice the decay: {gap:.2e}");
@@ -2303,7 +2316,7 @@ fn a_tied_resume_continues_one_table_and_train_resume_does_too() {
     );
     assert_eq!(summary["steps"], 4);
     assert!(tied_in_config(&model), "the saved run decides the tie");
-    assert_matches_host(&model, 4, 2e-5, false);
+    assert_matches_host(&model, 4, 2e-5, None);
     let resumed = tensors(&model.join("trained_weights.safetensors"));
     let trained = tensors(&by_train.join("trained_weights.safetensors"));
     assert!(trained == resumed, "train --resume: the weights differ");
