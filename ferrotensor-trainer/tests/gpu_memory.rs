@@ -362,6 +362,37 @@ fn a_weight_made_once_trains_through_every_pass_of_a_window() {
     compare("classifier head", [classifier(true), classifier(true)]);
 }
 
+/// A pass over a detached copy of a made weight leaves the ops behind it to
+/// their owner, who gets silu'(1) from backward through them.
+#[test]
+#[ignore = "needs a GPU"]
+fn a_pass_releases_no_op_behind_a_detached_weight() {
+    let dir = TempDir::new("detached-weight");
+    write_tiny_llama(dir.path());
+    let gpu = gpu();
+    let mut trainer = trainer(&gpu, build_model(&gpu, dir.path()), 0.0);
+    let (_, params) = sorted_lora_params(&trainer.model);
+    let ones = UnifiedTensor::new(&gpu.ctx, &[1.0; HIDDEN], &[HIDDEN]);
+    let leaf = Tensor::new(gpu.ctx.clone(), ones);
+    let made = Tensor::silu(&leaf, &gpu.engine);
+    trainer.model.layers[0].operator_norm.weight = Tensor {
+        requires_grad: false,
+        ..made.clone()
+    };
+    let seq = pattern_sequence();
+    trainer
+        .train_step(&seq[..seq.len() - 1], &seq[1..], &params)
+        .expect("a pass");
+    assert!(leaf.grad.borrow().is_none(), "the pass trained the leaf");
+    made.backward(&gpu.engine);
+    let grad = leaf.grad.borrow().clone().expect("a gradient");
+    let grad = pollster::block_on(grad.to_vec(&gpu.ctx)).expect("GPU readback");
+    assert!(
+        grad.iter().all(|g| (g - 0.927_670_5).abs() < 1e-5),
+        "{grad:?}"
+    );
+}
+
 #[test]
 #[ignore = "needs a GPU"]
 fn dropped_buffers_await_the_gpu_until_synchronize() {
