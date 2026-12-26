@@ -100,7 +100,7 @@ is neither written nor bound:
 
 Interpreting costs work for every element and instruction. On a software GPU
 (llvmpipe) the `fused` kernel ran chains of 2 to 6 ops on a million elements
-or more 1.3 to 2.2 times as long as one dispatch per op. There the `switch` on
+or more 1.3 to 2.4 times as long as one dispatch per op. There the `switch` on
 an op code read at run time is the larger part of every element-wise kernel.
 
 A chain kernel (`ferrotensor/src/backend/chain.rs`) is the program written out
