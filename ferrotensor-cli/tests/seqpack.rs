@@ -37,7 +37,8 @@ fn model_dir(tag: &str) -> common::TempDir {
 }
 
 /// Run `train --lora-rank 4` on `data` with one window of `--seq-len 16` a
-/// step, unless `extra` sets `--grad-accum`, and a log line a step.
+/// step, unless `extra` sets `--batch-size` or `--grad-accum`, and a log line a
+/// step.
 fn train(model: &Path, data: &Path, out: &Path, extra: &[&str]) -> Output {
     let mut args = vec![
         "train",
@@ -49,15 +50,15 @@ fn train(model: &Path, data: &Path, out: &Path, extra: &[&str]) -> Output {
         s(out),
         "--seq-len",
         "16",
-        "--batch-size",
-        "1",
         "--log-every",
         "1",
         "--lora-rank",
         "4",
     ];
-    if !extra.contains(&"--grad-accum") {
-        args.extend(["--grad-accum", "1"]);
+    for flag in ["--batch-size", "--grad-accum"] {
+        if !extra.contains(&flag) {
+            args.extend([flag, "1"]);
+        }
     }
     args.extend_from_slice(extra);
     ferrotensor(&args)
@@ -305,6 +306,69 @@ fn a_packed_step_has_the_loss_of_its_examples_run_alone() {
     );
     assert_ne!(alone_by_segment, Some(true));
     assert_ne!(packed_by_segment, Some(false));
+}
+
+/// A packed micro-batch whose logits are more than one binding holds goes over
+/// them in chunks, with the loss and gradient norm of its examples run alone.
+/// The 24 windows hold all 30 examples, over 168 supervised rows, and with a
+/// 200,000-word head 168 rows are already more than the 128 MiB a binding
+/// holds on llvmpipe, the software GPU.
+#[test]
+#[ignore = "needs a GPU"]
+fn a_packed_micro_batch_bigger_than_one_binding_runs_in_chunks() {
+    let model = common::TempDir::new("seqpack-chunk");
+    common::write_tiny_llama_with_vocab(model.path(), 200_000);
+    common::write_tiny_tokenizer(model.path());
+    let tmp = common::TempDir::new("seqpack-chunk-data");
+    let data = tmp.path().join("rows.jsonl");
+    // Responses of 5 and 11 words in turn, so a window holds one long example
+    // or two short ones.
+    let lines: String = (0..30)
+        .map(|i| {
+            let response: Vec<String> = (0..if i % 2 == 0 { 5 } else { 11 })
+                .map(|w| format!("w{}", 5 + (i + w) % 59))
+                .collect();
+            format!(
+                "{{\"prompt\": \"w4\", \"response\": \"{}\"}}\n",
+                response.join(" ")
+            )
+        })
+        .collect();
+    std::fs::write(&data, lines).expect("write rows");
+
+    let step = |out: &str, extra: &[&str]| {
+        let out = tmp.path().join(out);
+        let flags = ["--task", "sft", "--no-chat-template", "--max-steps", "1"];
+        assert_success(&train(
+            model.path(),
+            &data,
+            &out,
+            &[&flags[..], extra].concat(),
+        ));
+        let row: serde_json::Value = serde_json::from_str(
+            std::fs::read_to_string(out.join("metrics.jsonl"))
+                .expect("metrics")
+                .trim(),
+        )
+        .expect("one row");
+        (
+            row["tokens"].as_u64().expect("tokens"),
+            row["loss"].as_f64().expect("loss"),
+            row["grad_norm"].as_f64().expect("grad norm"),
+        )
+    };
+    let (alone_tokens, alone_loss, alone_norm) = step("alone", &["--grad-accum", "30"]);
+    let (tokens, loss, norm) = step("packed", &["--pack", "--batch-size", "24"]);
+    assert_eq!(tokens, alone_tokens);
+    assert!(tokens > 168, "{tokens} supervised rows");
+    assert!(
+        (alone_loss - loss).abs() < 1e-5,
+        "loss: alone {alone_loss}, packed {loss}"
+    );
+    assert!(
+        (alone_norm - norm).abs() <= 1e-4 * alone_norm,
+        "gradient norm: alone {alone_norm}, packed {norm}"
+    );
 }
 
 /// A resumed `--pack` run goes on at the window where the first one stopped,

@@ -15,7 +15,7 @@ use ferrotensor_backend::par::try_map;
 use ferrotensor_loader::Tokenizer;
 use ferrotensor_trainer::data::{shuffled_indices, skip_byte_order_mark};
 use ferrotensor_trainer::{
-    build_sft_example, Batch, DataLoader, Dataset, TextDataset, TrainingExample,
+    build_sft_example, Batch, DataLoader, Dataset, TextDataset, TrainingExample, HEAD_CHUNK_ROWS,
 };
 use serde::Deserialize;
 use serde_json::Value;
@@ -345,6 +345,19 @@ impl Packing {
             windows.len().div_ceil(self.windows_per_step()),
         )
     }
+}
+
+/// Rows per chunk of the LM head for a `--pack` run whose micro-batches hold up
+/// to `positions` positions, or `None` when the trainer's own rule will do.
+///
+/// Packed windows are full, so a micro-batch holds many more supervised rows
+/// than a padded one, and the `rows x vocab` f32 logits of all of them are one
+/// buffer that has to fit one storage binding of the device (`binding` bytes).
+/// The buffer pool rounds a size up by as much as an eighth.
+pub(crate) fn pack_head_chunk_rows(positions: usize, vocab: usize, binding: u64) -> Option<usize> {
+    let row_bytes = (vocab as u64).saturating_mul(4).max(1);
+    let fit = usize::try_from(binding / 9 * 8 / row_bytes).unwrap_or(usize::MAX);
+    (positions > fit).then(|| fit.clamp(1, HEAD_CHUNK_ROWS))
 }
 
 /// What a run with `--pack` or `--curriculum` asks of the data.
@@ -952,5 +965,33 @@ mod tests {
         assert_eq!(rows[0].class, Some(Class::Hard));
         assert_eq!(rows[1].class, None);
         assert!(split_rows(&document.tokens[..11], &mask[..11], &index).is_err());
+    }
+
+    #[test]
+    fn the_head_chunk_of_a_packed_run_fits_one_binding() {
+        const MIB: u64 = 1 << 20;
+        // 8 windows of 256 over SmolLM2's vocabulary with 128 MiB bindings:
+        // 606 rows fit with the pool's eighth, and the trainer's chunk is 512.
+        assert_eq!(pack_head_chunk_rows(606, 49_152, 128 * MIB), None);
+        assert_eq!(pack_head_chunk_rows(607, 49_152, 128 * MIB), Some(512));
+        assert_eq!(pack_head_chunk_rows(2048, 49_152, 128 * MIB), Some(512));
+        // Rows of 1 MiB: 113 of them fit.
+        assert_eq!(pack_head_chunk_rows(2048, 262_144, 128 * MIB), Some(113));
+        // Logits that fit one binding leave the choice to the trainer.
+        assert_eq!(pack_head_chunk_rows(2048, 49_152, 2048 * MIB), None);
+        // A row that does not fit still gives a chunk of one.
+        assert_eq!(pack_head_chunk_rows(2, 1 << 20, MIB), Some(1));
+        // Every chunk, rounded up by an eighth, is within the binding.
+        for vocab in [32_000usize, 49_152, 128_256, 262_144] {
+            for binding in [128 * MIB, 256 * MIB, 1024 * MIB] {
+                if let Some(rows) = pack_head_chunk_rows(1 << 24, vocab, binding) {
+                    let bytes = rows as u64 * vocab as u64 * 4;
+                    assert!(
+                        bytes * 9 / 8 <= binding,
+                        "{vocab} {binding}: {rows} rows are {bytes} bytes"
+                    );
+                }
+            }
+        }
     }
 }

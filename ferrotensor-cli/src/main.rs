@@ -3119,6 +3119,22 @@ async fn train_with_flag(
     if let Some(tokens) = args.length_bucket {
         trainer = trainer.with_length_bucket(usize::try_from(tokens).unwrap_or(usize::MAX));
     }
+    if packing.is_some() {
+        // Packed windows are full, so the logits of a micro-batch can be more
+        // than one binding of the device holds.
+        let limits = base.ctx.device.limits();
+        let binding = limits
+            .max_storage_buffer_binding_size
+            .min(limits.max_buffer_size);
+        let vocab = trainer.model.lm_head.out_features();
+        let positions = args.batch_size * args.data.seq_len;
+        if let Some(rows) = seqpack::pack_head_chunk_rows(positions, vocab, binding) {
+            eprintln!(
+                "pack:   lm_head over {rows} rows at a time, so its logits fit one binding of this device"
+            );
+            trainer = trainer.with_head_chunk_rows(rows);
+        }
+    }
     if base.engine.coop_matmul_active() {
         // The matmuls round activations and gradients to f16, so small
         // gradients need the loss scaled up to stay representable.

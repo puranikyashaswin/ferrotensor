@@ -631,6 +631,9 @@ the tokenizer's end token where no template closes it
 - A packed window runs on the scalar attention kernels and on separate q, k
   and v projections: the cooperative-matrix attention and the fused q, k and
   v group take no segment table.
+- A packed micro-batch holds more supervised rows than a padded one. Where
+  their logits would not fit one storage binding of the device, the LM head
+  runs over chunks of rows, with the same loss and gradients.
 - Conv models (LFM2) train one sequence at a time. For them `--pack` only
   changes which examples make a step.
 - `finetune --pack` plans the memory for full windows.

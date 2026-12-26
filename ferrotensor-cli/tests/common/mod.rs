@@ -70,6 +70,17 @@ pub fn write_tiny_llama(dir: &Path) {
 /// 65,504 sends the activations that feed the projections out of the f16
 /// range, which the cooperative-matrix kernels cannot hold.
 pub fn write_tiny_llama_with_norm(dir: &Path, norm: f32) {
+    write_llama(dir, norm, VOCAB);
+}
+
+/// [`write_tiny_llama`] with `vocab` rows in the tied embedding table, so that
+/// the logits of its head are large. The ids the tiny tokenizer gives stay
+/// below `VOCAB`.
+pub fn write_tiny_llama_with_vocab(dir: &Path, vocab: usize) {
+    write_llama(dir, 1.0, vocab);
+}
+
+fn write_llama(dir: &Path, norm: f32, vocab: usize) {
     let config = serde_json::json!({
         "model_type": "llama",
         "hidden_size": HIDDEN,
@@ -77,7 +88,7 @@ pub fn write_tiny_llama_with_norm(dir: &Path, norm: f32) {
         "num_attention_heads": HEADS,
         "num_key_value_heads": KV_HEADS,
         "num_hidden_layers": LAYERS,
-        "vocab_size": VOCAB,
+        "vocab_size": vocab,
         "rms_norm_eps": 1e-5,
         "rope_theta": 10000.0,
         "tie_word_embeddings": true,
@@ -98,7 +109,7 @@ pub fn write_tiny_llama_with_norm(dir: &Path, norm: f32) {
         };
         tensors.push((name.to_string(), shape, values));
     };
-    add("model.embed_tokens.weight", vec![VOCAB, HIDDEN], 0.5);
+    add("model.embed_tokens.weight", vec![vocab, HIDDEN], 0.5);
     for l in 0..LAYERS {
         let p = format!("model.layers.{l}");
         add(
