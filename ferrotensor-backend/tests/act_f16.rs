@@ -78,11 +78,14 @@ fn stored(v: f64) -> u16 {
 
 /// How far a stored value may be from the reference.
 #[derive(Clone, Copy)]
-enum Bound {
+enum Bound<'a> {
     /// The same bits.
     Same,
-    /// At most one unit of f16 apart, or within `abs` of the f64 value.
-    Near { abs: f64 },
+    /// The same number: WGSL leaves open which zero `max` returns.
+    Value,
+    /// At most one unit of f16 apart, or, for element `i`, within `abs(i)` of
+    /// the f64 value: the term for cancellation in the kernel's f32 arithmetic.
+    Near(&'a dyn Fn(usize) -> f64),
 }
 
 /// The position of a half in the order of the finite halves and infinities.
@@ -95,20 +98,84 @@ fn place(bits: u16) -> i32 {
     }
 }
 
-fn agrees(got: u16, want: f64, bound: Bound) -> bool {
+/// Whether element `i`, stored as `got`, agrees with the f64 value `want`.
+fn agrees(i: usize, got: u16, want: f64, bound: Bound<'_>) -> bool {
     let exact = stored(want);
     if f16::from_bits(exact).is_nan() {
         return f16::from_bits(got).is_nan();
     }
+    let value = f16::from_bits(got);
     match bound {
         Bound::Same => got == exact,
-        Bound::Near { abs } => {
-            let value = f16::from_bits(got);
+        Bound::Value => value == f16::from_bits(exact),
+        Bound::Near(abs) => {
             !value.is_nan()
-                && ((place(got) - place(exact)).abs() <= 1 || (value.to_f64() - want).abs() <= abs)
+                && ((place(got) - place(exact)).abs() <= 1
+                    || (value.to_f64() - want).abs() <= abs(i))
         }
     }
 }
+
+fn sigmoid(x: f64) -> f64 {
+    1.0 / (1.0 + (-x).exp())
+}
+
+fn softplus(x: f64) -> f64 {
+    x.max(0.0) + (-x.abs()).exp().ln_1p()
+}
+
+/// `erf` by its series near zero and its continued fraction further out, as in
+/// gpu_kernels.rs.
+fn erf(x: f64) -> f64 {
+    let ax = x.abs();
+    let value = if ax < 2.5 {
+        let mut term = ax;
+        let mut sum = ax;
+        for n in 1..80 {
+            term *= -ax * ax / n as f64;
+            sum += term / (2 * n + 1) as f64;
+        }
+        2.0 / std::f64::consts::PI.sqrt() * sum
+    } else {
+        let mut t = ax;
+        for k in (1..=120).rev() {
+            t = ax + (k as f64 / 2.0) / t;
+        }
+        1.0 - (-ax * ax).exp() / (std::f64::consts::PI.sqrt() * t)
+    };
+    value.copysign(x)
+}
+
+/// sqrt(2 / pi) (x + 0.044715 x^3), the argument of the tanh form of GELU.
+fn gelu_tanh_argument(x: f64) -> f64 {
+    (2.0 / std::f64::consts::PI).sqrt() * (x + 0.044715 * x * x * x)
+}
+
+fn gelu_tanh(x: f64) -> f64 {
+    0.5 * x * (1.0 + gelu_tanh_argument(x).tanh())
+}
+
+fn gelu_tanh_slope(x: f64) -> f64 {
+    let t = gelu_tanh_argument(x).tanh();
+    let du = (2.0 / std::f64::consts::PI).sqrt() * (1.0 + 3.0 * 0.044715 * x * x);
+    0.5 * (1.0 + t) + 0.5 * x * (1.0 - t * t) * du
+}
+
+fn gelu_erf(x: f64) -> f64 {
+    0.5 * x * (1.0 + erf(x / std::f64::consts::SQRT_2))
+}
+
+fn gelu_erf_slope(x: f64) -> f64 {
+    let density = (-0.5 * x * x).exp() / (2.0 * std::f64::consts::PI).sqrt();
+    0.5 * (1.0 + erf(x / std::f64::consts::SQRT_2)) + x * density
+}
+
+type Unary = fn(&ComputeEngine, &WgpuContext, &UnifiedTensor, &UnifiedTensor);
+type UnaryBackward =
+    fn(&ComputeEngine, &WgpuContext, &UnifiedTensor, &UnifiedTensor, &UnifiedTensor);
+/// An element-wise entry point, the method that dispatches it and the f64 form
+/// of what it computes.
+type Form<K> = (&'static str, K, fn(f64) -> f64);
 
 struct Cases<'a> {
     ctx: &'a WgpuContext,
@@ -144,14 +211,14 @@ impl Cases<'_> {
     }
 
     /// Checks the f16 output `got` of the entry point `name`.
-    fn check(&mut self, name: &'static str, got: &UnifiedTensor, want: &[f64], bound: Bound) {
+    fn check(&mut self, name: &'static str, got: &UnifiedTensor, want: &[f64], bound: Bound<'_>) {
         let got = self.halves(got);
         assert_eq!(got.len(), want.len(), "{name}");
         let wrong = got
             .iter()
             .zip(want)
             .enumerate()
-            .filter(|(_, (&g, &w))| !agrees(g, w, bound))
+            .filter(|&(i, (&g, &w))| !agrees(i, g, w, bound))
             .collect::<Vec<_>>();
         if let Some(&(i, (&g, &w))) = wrong.first() {
             self.wrong.push(format!(
@@ -193,13 +260,11 @@ impl Cases<'_> {
             self.act(&grad, &[N]),
         );
         let (up, gate, grad) = (loaded(&up), loaded(&gate), loaded(&grad));
-        let sigmoid = |x: f64| 1.0 / (1.0 + (-x).exp());
-        let near = Bound::Near { abs: 1e-6 };
 
         let out = self.out(&[N]);
         self.engine.silu_gate_fused(self.ctx, &tu, &tg, &out);
         let want: Vec<f64> = (0..N).map(|i| up[i] * sigmoid(up[i]) * gate[i]).collect();
-        self.check("silu_gate_fused", &out, &want, near);
+        self.check("silu_gate_fused", &out, &want, Bound::Near(&|_| 1e-6));
 
         let (gu, gg) = (self.out(&[N]), self.out(&[N]));
         self.engine
@@ -211,8 +276,118 @@ impl Cases<'_> {
             })
             .collect();
         let want_gate: Vec<f64> = (0..N).map(|i| grad[i] * (up[i] * sigmoid(up[i]))).collect();
-        self.check("silu_gate_backward", &gu, &want_up, near);
-        self.check("silu_gate_backward", &gg, &want_gate, near);
+        let near = |i: usize| (grad[i] * gate[i]).abs() * 2e-6 + 1e-6;
+        self.check("silu_gate_backward", &gu, &want_up, Bound::Near(&near));
+        let near = |i: usize| grad[i].abs() * 2e-6 + 1e-6;
+        self.check("silu_gate_backward", &gg, &want_gate, Bound::Near(&near));
+    }
+
+    fn backward_arithmetic(&mut self) {
+        let (grad, a, b) = (values(N, 6), values(N, 7), values(N, 8));
+        let (tgrad, ta, tb) = (
+            self.act(&grad, &[N]),
+            self.act(&a, &[N]),
+            self.act(&b, &[N]),
+        );
+        let (grad, a, b) = (loaded(&grad), loaded(&a), loaded(&b));
+
+        let (ga, gb) = (self.out(&[N]), self.out(&[N]));
+        self.engine.add_backward(self.ctx, &tgrad, &ga, &gb);
+        self.check("add_backward", &ga, &grad, Bound::Same);
+        self.check("add_backward", &gb, &grad, Bound::Same);
+
+        let (ga, gb) = (self.out(&[N]), self.out(&[N]));
+        self.engine.sub_backward(self.ctx, &tgrad, &ga, &gb);
+        let negated: Vec<f64> = grad.iter().map(|&g| -g).collect();
+        self.check("sub_backward", &ga, &grad, Bound::Same);
+        self.check("sub_backward", &gb, &negated, Bound::Same);
+
+        let (ga, gb) = (self.out(&[N]), self.out(&[N]));
+        self.engine
+            .mul_backward(self.ctx, &tgrad, &ta, &tb, &ga, &gb);
+        let times = |x: &[f64]| -> Vec<f64> { grad.iter().zip(x).map(|(g, x)| g * x).collect() };
+        self.check("mul_backward", &ga, &times(&b), Bound::Same);
+        self.check("mul_backward", &gb, &times(&a), Bound::Same);
+    }
+
+    fn activations(&mut self) {
+        let (x, grad) = (values(N, 9), values(N, 10));
+        let (tx, tgrad) = (self.act(&x, &[N]), self.act(&grad, &[N]));
+        let (x, grad) = (loaded(&x), loaded(&grad));
+        let relu = |x: f64| if x > 0.0 { x } else { 0.0 };
+
+        let forward: [Form<Unary>; 5] = [
+            ("silu", ComputeEngine::silu, |x| x * sigmoid(x)),
+            ("sigmoid", ComputeEngine::sigmoid, sigmoid),
+            ("softplus", ComputeEngine::softplus, softplus),
+            ("gelu_tanh", ComputeEngine::gelu_tanh, gelu_tanh),
+            ("gelu_erf", ComputeEngine::gelu_erf, gelu_erf),
+        ];
+        for (name, kernel, value) in forward {
+            let out = self.out(&[N]);
+            kernel(self.engine, self.ctx, &tx, &out);
+            let want: Vec<f64> = x.iter().map(|&x| value(x)).collect();
+            self.check(name, &out, &want, Bound::Near(&|_| 1e-6));
+        }
+        let out = self.out(&[N]);
+        self.engine.relu(self.ctx, &tx, &out);
+        let want: Vec<f64> = x.iter().map(|&x| relu(x)).collect();
+        self.check("relu", &out, &want, Bound::Value);
+
+        // The slope is formed in f32, where 1 - t * t and 1 + x * (1 - s)
+        // cancel; the term grows with the incoming gradient that scales it.
+        let near = |i: usize| grad[i].abs() * 2e-6 + 1e-7;
+        let backward: [Form<UnaryBackward>; 3] = [
+            ("silu_backward_real", ComputeEngine::silu_backward, |x| {
+                let s = sigmoid(x);
+                s * (1.0 + x * (1.0 - s))
+            }),
+            (
+                "gelu_tanh_backward",
+                ComputeEngine::gelu_tanh_backward,
+                gelu_tanh_slope,
+            ),
+            (
+                "gelu_erf_backward",
+                ComputeEngine::gelu_erf_backward,
+                gelu_erf_slope,
+            ),
+        ];
+        for (name, kernel, slope) in backward {
+            let gi = self.out(&[N]);
+            kernel(self.engine, self.ctx, &tgrad, &tx, &gi);
+            let want: Vec<f64> = (0..N).map(|i| grad[i] * slope(x[i])).collect();
+            self.check(name, &gi, &want, Bound::Near(&near));
+        }
+        let gi = self.out(&[N]);
+        self.engine.relu_backward(self.ctx, &tgrad, &tx, &gi);
+        let want: Vec<f64> = (0..N)
+            .map(|i| if x[i] > 0.0 { grad[i] } else { 0.0 })
+            .collect();
+        self.check("relu_backward", &gi, &want, Bound::Same);
+    }
+
+    fn exp_gates(&mut self) {
+        const HEADS: usize = 5;
+        const SHAPE: [usize; 2] = [207, HEADS];
+        let a = values(SHAPE[0] * HEADS, 11);
+        let a_log = [-1.0f32, -0.25, 0.0, 0.5, 1.0];
+        let dt_bias = [-3.0f32, -0.5, 0.0, 0.75, 4.0];
+        let (ta, out) = (self.act(&a, &SHAPE), self.out(&SHAPE));
+        let ta_log = UnifiedTensor::new(self.ctx, &a_log, &[HEADS]);
+        let tdt_bias = UnifiedTensor::new(self.ctx, &dt_bias, &[HEADS]);
+        self.engine
+            .exp_gate(self.ctx, &ta, &ta_log, &tdt_bias, &out)
+            .unwrap();
+        let want: Vec<f64> = loaded(&a)
+            .iter()
+            .enumerate()
+            .map(|(i, a)| {
+                let h = i % HEADS;
+                (-f64::from(a_log[h]).exp() * softplus(a + f64::from(dt_bias[h]))).exp()
+            })
+            .collect();
+        self.check("exp_gate", &out, &want, Bound::Near(&|_| 1e-7));
     }
 }
 
@@ -258,6 +433,9 @@ fn f16_kernels_match_the_host_reference() {
         };
         cases.arithmetic();
         cases.gates();
+        cases.backward_arithmetic();
+        cases.activations();
+        cases.exp_gates();
         assert!(engine.act16_module_built());
         assert!(
             cases.wrong.is_empty(),

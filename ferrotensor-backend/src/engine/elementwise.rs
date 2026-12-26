@@ -70,14 +70,48 @@ impl ComputeEngine {
         b: &UnifiedTensor,
         out: &UnifiedTensor,
     ) {
-        let store = self.store(&[a, b, out], &[]);
-        self.run_act(
+        self.run_activations(
             ctx,
-            store,
             kernel,
-            &[(0, a.buffer()), (1, b.buffer()), (2, out.buffer())],
-            Some(out.shape.iter().product()),
+            [(0, a), (1, b), (2, out)],
+            out,
             groups64(a.shape.iter().product()),
+        );
+    }
+
+    /// An element-wise kernel from `input` (binding 0) to `out` (binding 1).
+    fn unary(
+        &self,
+        ctx: &WgpuContext,
+        kernel: &LazyKernel,
+        input: &UnifiedTensor,
+        out: &UnifiedTensor,
+    ) {
+        self.run_activations(
+            ctx,
+            kernel,
+            [(0, input), (1, out)],
+            out,
+            groups64(input.shape.iter().product()),
+        );
+    }
+
+    /// The backward pass of one: `grad_in` (binding 5) from `grad_out` (3) and
+    /// `input` (4).
+    fn unary_backward(
+        &self,
+        ctx: &WgpuContext,
+        kernel: &LazyKernel,
+        grad_out: &UnifiedTensor,
+        input: &UnifiedTensor,
+        grad_in: &UnifiedTensor,
+    ) {
+        self.run_activations(
+            ctx,
+            kernel,
+            [(3, grad_out), (4, input), (5, grad_in)],
+            grad_out,
+            groups64(grad_out.shape.iter().product()),
         );
     }
 
@@ -89,14 +123,11 @@ impl ComputeEngine {
         grad_a: &UnifiedTensor,
         grad_b: &UnifiedTensor,
     ) {
-        self.run(
+        self.run_activations(
             ctx,
             &self.add_bw,
-            &[
-                (3, grad_out.buffer()),
-                (4, grad_a.buffer()),
-                (5, grad_b.buffer()),
-            ],
+            [(3, grad_out), (4, grad_a), (5, grad_b)],
+            grad_out,
             groups64(grad_out.shape.iter().product()),
         );
     }
@@ -109,14 +140,11 @@ impl ComputeEngine {
         grad_a: &UnifiedTensor,
         grad_b: &UnifiedTensor,
     ) {
-        self.run(
+        self.run_activations(
             ctx,
             &self.sub_bw,
-            &[
-                (3, grad_out.buffer()),
-                (4, grad_a.buffer()),
-                (5, grad_b.buffer()),
-            ],
+            [(3, grad_out), (4, grad_a), (5, grad_b)],
+            grad_out,
             groups64(grad_out.shape.iter().product()),
         );
     }
@@ -131,28 +159,18 @@ impl ComputeEngine {
         grad_a: &UnifiedTensor,
         grad_b: &UnifiedTensor,
     ) {
-        self.run(
+        self.run_activations(
             ctx,
             &self.mul_bw,
-            &[
-                (3, grad_out.buffer()),
-                (4, a.buffer()),
-                (5, b.buffer()),
-                (6, grad_a.buffer()),
-                (7, grad_b.buffer()),
-            ],
+            [(3, grad_out), (4, a), (5, b), (6, grad_a), (7, grad_b)],
+            grad_out,
             groups64(grad_out.shape.iter().product()),
         );
     }
 
     /// `out = x * sigmoid(x)`, element-wise.
     pub fn silu(&self, ctx: &WgpuContext, input: &UnifiedTensor, out: &UnifiedTensor) {
-        self.run(
-            ctx,
-            &self.silu,
-            &[(0, input.buffer()), (1, out.buffer())],
-            groups64(input.shape.iter().product()),
-        );
+        self.unary(ctx, &self.silu, input, out);
     }
 
     /// Gradient of SiLU: `grad_in = grad_out * s * (1 + x * (1 - s))` with
@@ -164,27 +182,13 @@ impl ComputeEngine {
         input: &UnifiedTensor,
         grad_in: &UnifiedTensor,
     ) {
-        self.run(
-            ctx,
-            &self.silu_bw,
-            &[
-                (3, grad_out.buffer()),
-                (4, input.buffer()),
-                (5, grad_in.buffer()),
-            ],
-            groups64(grad_out.shape.iter().product()),
-        );
+        self.unary_backward(ctx, &self.silu_bw, grad_out, input, grad_in);
     }
 
     /// `out = 0.5 x (1 + tanh(sqrt(2/pi) (x + 0.044715 x^3)))`, element-wise:
     /// GELU in the tanh form of GPT-2 (`gelu_new`), BLOOM and Gemma.
     pub fn gelu_tanh(&self, ctx: &WgpuContext, input: &UnifiedTensor, out: &UnifiedTensor) {
-        self.run(
-            ctx,
-            &self.gelu_tanh,
-            &[(0, input.buffer()), (1, out.buffer())],
-            groups64(input.shape.iter().product()),
-        );
+        self.unary(ctx, &self.gelu_tanh, input, out);
     }
 
     /// Gradient of [`gelu_tanh`](Self::gelu_tanh): `grad_out` times the
@@ -196,16 +200,7 @@ impl ComputeEngine {
         input: &UnifiedTensor,
         grad_in: &UnifiedTensor,
     ) {
-        self.run(
-            ctx,
-            &self.gelu_tanh_bw,
-            &[
-                (3, grad_out.buffer()),
-                (4, input.buffer()),
-                (5, grad_in.buffer()),
-            ],
-            groups64(grad_out.shape.iter().product()),
-        );
+        self.unary_backward(ctx, &self.gelu_tanh_bw, grad_out, input, grad_in);
     }
 
     /// `out = x * Phi(x)` with `Phi` the standard normal CDF, element-wise:
@@ -214,12 +209,7 @@ impl ComputeEngine {
     /// The kernel has no `erf` to call; it uses the approximation of
     /// Abramowitz and Stegun 7.1.26, with an absolute error of at most 1.5e-7.
     pub fn gelu_erf(&self, ctx: &WgpuContext, input: &UnifiedTensor, out: &UnifiedTensor) {
-        self.run(
-            ctx,
-            &self.gelu_erf,
-            &[(0, input.buffer()), (1, out.buffer())],
-            groups64(input.shape.iter().product()),
-        );
+        self.unary(ctx, &self.gelu_erf, input, out);
     }
 
     /// Gradient of [`gelu_erf`](Self::gelu_erf): `grad_out * (Phi(x) + x * phi(x))`
@@ -231,38 +221,19 @@ impl ComputeEngine {
         input: &UnifiedTensor,
         grad_in: &UnifiedTensor,
     ) {
-        self.run(
-            ctx,
-            &self.gelu_erf_bw,
-            &[
-                (3, grad_out.buffer()),
-                (4, input.buffer()),
-                (5, grad_in.buffer()),
-            ],
-            groups64(grad_out.shape.iter().product()),
-        );
+        self.unary_backward(ctx, &self.gelu_erf_bw, grad_out, input, grad_in);
     }
 
     /// `out = 1 / (1 + e^-x)`, element-wise.
     pub fn sigmoid(&self, ctx: &WgpuContext, input: &UnifiedTensor, out: &UnifiedTensor) {
-        self.run(
-            ctx,
-            &self.sigmoid,
-            &[(0, input.buffer()), (1, out.buffer())],
-            groups64(input.shape.iter().product()),
-        );
+        self.unary(ctx, &self.sigmoid, input, out);
     }
 
     /// `out = ln(1 + e^x)`, element-wise, with no overflow for large `x` and
     /// full relative precision for a large negative `x`, where the result is
     /// close to `e^x`.
     pub fn softplus(&self, ctx: &WgpuContext, input: &UnifiedTensor, out: &UnifiedTensor) {
-        self.run(
-            ctx,
-            &self.softplus,
-            &[(0, input.buffer()), (1, out.buffer())],
-            groups64(input.shape.iter().product()),
-        );
+        self.unary(ctx, &self.softplus, input, out);
     }
 
     /// The decay of Gated DeltaNet:
@@ -271,9 +242,15 @@ impl ComputeEngine {
     /// `a_log` and `dt_bias` hold `heads` elements. The result lies in
     /// `[0, 1]`, and a large step makes it 0.
     ///
+    /// `a` and `out` may be f16 activations; `a_log` and `dt_bias` are f32.
+    ///
     /// # Errors
     /// Returns an [`ExpGateError`] when `a_log` or `dt_bias` does not hold
     /// `heads` elements; nothing is dispatched then.
+    ///
+    /// # Panics
+    /// When the dtypes of the operands fit neither the 32-bit nor the 16-bit
+    /// kernel.
     pub fn exp_gate(
         &self,
         ctx: &WgpuContext,
@@ -294,9 +271,12 @@ impl ComputeEngine {
                 dt_bias_len,
             });
         }
-        let params = uniform(ctx, bytemuck::cast_slice(&[heads as u32, 0, 0, 0]));
-        self.run(
+        let store = self.store(&[a, out], &[a_log, dt_bias]);
+        let count = out.shape.iter().product::<usize>() as u32;
+        let params = uniform(ctx, bytemuck::cast_slice(&[heads as u32, count, 0, 0]));
+        self.run_act(
             ctx,
+            store,
             &self.exp_gate,
             &[
                 (0, a.buffer()),
@@ -305,6 +285,7 @@ impl ComputeEngine {
                 (3, out.buffer()),
                 (4, &params),
             ],
+            None,
             groups64(a.shape.iter().product()),
         );
         Ok(())
@@ -312,12 +293,7 @@ impl ComputeEngine {
 
     /// `out = max(x, 0)`, element-wise.
     pub fn relu(&self, ctx: &WgpuContext, input: &UnifiedTensor, out: &UnifiedTensor) {
-        self.run(
-            ctx,
-            &self.relu,
-            &[(0, input.buffer()), (1, out.buffer())],
-            groups64(input.shape.iter().product()),
-        );
+        self.unary(ctx, &self.relu, input, out);
     }
 
     /// Gradient of ReLU: `grad_out` where `input > 0`, else 0.
@@ -328,16 +304,7 @@ impl ComputeEngine {
         input: &UnifiedTensor,
         grad_in: &UnifiedTensor,
     ) {
-        self.run(
-            ctx,
-            &self.relu_bw,
-            &[
-                (3, grad_out.buffer()),
-                (4, input.buffer()),
-                (5, grad_in.buffer()),
-            ],
-            groups64(grad_out.shape.iter().product()),
-        );
+        self.unary_backward(ctx, &self.relu_bw, grad_out, input, grad_in);
     }
 
     /// Fused SiLU-Gate: out = SiLU(up) * gate
@@ -362,19 +329,17 @@ impl ComputeEngine {
         grad_up: &UnifiedTensor,
         grad_gate: &UnifiedTensor,
     ) {
-        let store = self.store(&[up, gate, grad_out, grad_up, grad_gate], &[]);
-        self.run_act(
+        self.run_activations(
             ctx,
-            store,
             &self.silu_gate_bw,
-            &[
-                (0, up.buffer()),
-                (1, gate.buffer()),
-                (3, grad_out.buffer()),
-                (4, grad_up.buffer()),
-                (5, grad_gate.buffer()),
+            [
+                (0, up),
+                (1, gate),
+                (3, grad_out),
+                (4, grad_up),
+                (5, grad_gate),
             ],
-            Some(grad_out.shape.iter().product()),
+            grad_out,
             groups64(up.shape.iter().product()),
         );
     }

@@ -121,6 +121,26 @@ impl ComputeEngine {
         chosen.unwrap_or(Store::F32)
     }
 
+    /// Records a kernel whose float operands are all activations, each at its
+    /// binding, and that works on as many elements as `counted` holds.
+    ///
+    /// # Panics
+    ///
+    /// As [`store`](Self::store).
+    pub(super) fn run_activations<const K: usize>(
+        &self,
+        ctx: &WgpuContext,
+        kernel: &LazyKernel,
+        operands: [(u32, &UnifiedTensor); K],
+        counted: &UnifiedTensor,
+        groups: (u32, u32, u32),
+    ) {
+        let store = self.store(&operands.map(|(_, tensor)| tensor), &[]);
+        let entries = operands.map(|(binding, tensor)| (binding, tensor.buffer() as &dyn Arg));
+        let count = counted.shape.iter().product();
+        self.run_act(ctx, store, kernel, &entries, Some(count), groups);
+    }
+
     /// Records `kernel` of the module for `store`. A kernel with no parameters
     /// of its own gets `count`, the number of elements it works on; the 32-bit
     /// one reads that from the length of a binding instead.

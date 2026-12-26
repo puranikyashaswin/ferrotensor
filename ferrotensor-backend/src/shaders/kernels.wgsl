@@ -386,15 +386,15 @@ fn layer_norm_backward_affine(
 }
 
 // --- 4. SiLU ---
-@group(0) @binding(0) var<storage, read> silu_input: array<f32>;
-@group(0) @binding(1) var<storage, read_write> silu_out: array<f32>;
+@group(0) @binding(0) var<storage, read> silu_input: array<ACT>;
+@group(0) @binding(1) var<storage, read_write> silu_out: array<ACT>;
 @compute @workgroup_size(64)
 fn silu(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>) {
     let global_id = vec3<u32>(gid.x + gid.y * nwg.x * 64u, 0u, 0u);
     let i = global_id.x;
-    if (i >= arrayLength(&silu_out)) { return; }
-    let x = silu_input[i];
-    silu_out[i] = x * (1.0 / (1.0 + exp(-x)));
+    if (i >= act_len(arrayLength(&silu_out))) { return; }
+    let x = act_load(silu_input[i]);
+    silu_out[i] = act_store(x * (1.0 / (1.0 + exp(-x))));
 }
 
 // --- 5. Softmax ---
@@ -568,45 +568,45 @@ fn argmax_rows(@builtin(local_invocation_index) lid: u32,
 }
 
 // --- 9. Backward Kernels (Clean: No Accumulation) ---
-@group(0) @binding(3) var<storage, read> add_grad_out: array<f32>;
-@group(0) @binding(4) var<storage, read_write> add_grad_a: array<f32>;
-@group(0) @binding(5) var<storage, read_write> add_grad_b: array<f32>;
+@group(0) @binding(3) var<storage, read> add_grad_out: array<ACT>;
+@group(0) @binding(4) var<storage, read_write> add_grad_a: array<ACT>;
+@group(0) @binding(5) var<storage, read_write> add_grad_b: array<ACT>;
 @compute @workgroup_size(64)
 fn add_backward(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>) {
     let global_id = vec3<u32>(gid.x + gid.y * nwg.x * 64u, 0u, 0u);
     let i = global_id.x;
-    if (i >= arrayLength(&add_grad_out)) { return; }
-    let g = add_grad_out[i];
-    add_grad_a[i] = g;
-    add_grad_b[i] = g;
+    if (i >= act_len(arrayLength(&add_grad_out))) { return; }
+    let g = act_load(add_grad_out[i]);
+    add_grad_a[i] = act_store(g);
+    add_grad_b[i] = act_store(g);
 }
 
-@group(0) @binding(3) var<storage, read> mul_grad_out: array<f32>;
-@group(0) @binding(4) var<storage, read> mul_in_a: array<f32>;
-@group(0) @binding(5) var<storage, read> mul_in_b: array<f32>;
-@group(0) @binding(6) var<storage, read_write> mul_grad_a: array<f32>;
-@group(0) @binding(7) var<storage, read_write> mul_grad_b: array<f32>;
+@group(0) @binding(3) var<storage, read> mul_grad_out: array<ACT>;
+@group(0) @binding(4) var<storage, read> mul_in_a: array<ACT>;
+@group(0) @binding(5) var<storage, read> mul_in_b: array<ACT>;
+@group(0) @binding(6) var<storage, read_write> mul_grad_a: array<ACT>;
+@group(0) @binding(7) var<storage, read_write> mul_grad_b: array<ACT>;
 @compute @workgroup_size(64)
 fn mul_backward(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>) {
     let global_id = vec3<u32>(gid.x + gid.y * nwg.x * 64u, 0u, 0u);
     let i = global_id.x;
-    if (i >= arrayLength(&mul_grad_out)) { return; }
-    let g = mul_grad_out[i];
-    mul_grad_a[i] = g * mul_in_b[i];
-    mul_grad_b[i] = g * mul_in_a[i];
+    if (i >= act_len(arrayLength(&mul_grad_out))) { return; }
+    let g = act_load(mul_grad_out[i]);
+    mul_grad_a[i] = act_store(g * act_load(mul_in_b[i]));
+    mul_grad_b[i] = act_store(g * act_load(mul_in_a[i]));
 }
 
-@group(0) @binding(3) var<storage, read> silu_bk_grad_out: array<f32>;
-@group(0) @binding(4) var<storage, read> silu_bk_input: array<f32>;
-@group(0) @binding(5) var<storage, read_write> silu_bk_grad_in: array<f32>;
+@group(0) @binding(3) var<storage, read> silu_bk_grad_out: array<ACT>;
+@group(0) @binding(4) var<storage, read> silu_bk_input: array<ACT>;
+@group(0) @binding(5) var<storage, read_write> silu_bk_grad_in: array<ACT>;
 @compute @workgroup_size(64)
 fn silu_backward_real(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>) {
     let global_id = vec3<u32>(gid.x + gid.y * nwg.x * 64u, 0u, 0u);
     let i = global_id.x;
-    if (i >= arrayLength(&silu_bk_grad_out)) { return; }
-    let x = silu_bk_input[i];
+    if (i >= act_len(arrayLength(&silu_bk_grad_out))) { return; }
+    let x = act_load(silu_bk_input[i]);
     let s = 1.0 / (1.0 + exp(-x));
-    silu_bk_grad_in[i] = silu_bk_grad_out[i] * s * (1.0 + x * (1.0 - s));
+    silu_bk_grad_in[i] = act_store(act_load(silu_bk_grad_out[i]) * s * (1.0 + x * (1.0 - s)));
 }
 
 // --- 4b. GELU ---
@@ -656,46 +656,47 @@ fn gelu_phi(x: f32) -> f32 {
     return select(tail, 1.0 - tail, x >= 0.0);
 }
 
-@group(0) @binding(0) var<storage, read> gelu_tanh_input: array<f32>;
-@group(0) @binding(1) var<storage, read_write> gelu_tanh_out: array<f32>;
+@group(0) @binding(0) var<storage, read> gelu_tanh_input: array<ACT>;
+@group(0) @binding(1) var<storage, read_write> gelu_tanh_out: array<ACT>;
 @compute @workgroup_size(64)
 fn gelu_tanh(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>) {
     let i = gid.x + gid.y * nwg.x * 64u;
-    if (i >= arrayLength(&gelu_tanh_out)) { return; }
-    gelu_tanh_out[i] = gelu_tanh_value(gelu_tanh_input[i]);
+    if (i >= act_len(arrayLength(&gelu_tanh_out))) { return; }
+    gelu_tanh_out[i] = act_store(gelu_tanh_value(act_load(gelu_tanh_input[i])));
 }
 
-@group(0) @binding(3) var<storage, read> gelu_tanh_bk_grad_out: array<f32>;
-@group(0) @binding(4) var<storage, read> gelu_tanh_bk_input: array<f32>;
-@group(0) @binding(5) var<storage, read_write> gelu_tanh_bk_grad_in: array<f32>;
+@group(0) @binding(3) var<storage, read> gelu_tanh_bk_grad_out: array<ACT>;
+@group(0) @binding(4) var<storage, read> gelu_tanh_bk_input: array<ACT>;
+@group(0) @binding(5) var<storage, read_write> gelu_tanh_bk_grad_in: array<ACT>;
 @compute @workgroup_size(64)
 fn gelu_tanh_backward(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>) {
     let i = gid.x + gid.y * nwg.x * 64u;
-    if (i >= arrayLength(&gelu_tanh_bk_grad_out)) { return; }
-    gelu_tanh_bk_grad_in[i] = gelu_tanh_bk_grad_out[i] * gelu_tanh_slope(gelu_tanh_bk_input[i]);
+    if (i >= act_len(arrayLength(&gelu_tanh_bk_grad_out))) { return; }
+    let g = act_load(gelu_tanh_bk_grad_out[i]);
+    gelu_tanh_bk_grad_in[i] = act_store(g * gelu_tanh_slope(act_load(gelu_tanh_bk_input[i])));
 }
 
-@group(0) @binding(0) var<storage, read> gelu_erf_input: array<f32>;
-@group(0) @binding(1) var<storage, read_write> gelu_erf_out: array<f32>;
+@group(0) @binding(0) var<storage, read> gelu_erf_input: array<ACT>;
+@group(0) @binding(1) var<storage, read_write> gelu_erf_out: array<ACT>;
 @compute @workgroup_size(64)
 fn gelu_erf(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>) {
     let i = gid.x + gid.y * nwg.x * 64u;
-    if (i >= arrayLength(&gelu_erf_out)) { return; }
-    let x = gelu_erf_input[i];
-    gelu_erf_out[i] = x * gelu_phi(x);
+    if (i >= act_len(arrayLength(&gelu_erf_out))) { return; }
+    let x = act_load(gelu_erf_input[i]);
+    gelu_erf_out[i] = act_store(x * gelu_phi(x));
 }
 
 // d/dx x Phi(x) = Phi(x) + x phi(x), phi the standard normal density.
-@group(0) @binding(3) var<storage, read> gelu_erf_bk_grad_out: array<f32>;
-@group(0) @binding(4) var<storage, read> gelu_erf_bk_input: array<f32>;
-@group(0) @binding(5) var<storage, read_write> gelu_erf_bk_grad_in: array<f32>;
+@group(0) @binding(3) var<storage, read> gelu_erf_bk_grad_out: array<ACT>;
+@group(0) @binding(4) var<storage, read> gelu_erf_bk_input: array<ACT>;
+@group(0) @binding(5) var<storage, read_write> gelu_erf_bk_grad_in: array<ACT>;
 @compute @workgroup_size(64)
 fn gelu_erf_backward(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>) {
     let i = gid.x + gid.y * nwg.x * 64u;
-    if (i >= arrayLength(&gelu_erf_bk_grad_out)) { return; }
-    let x = gelu_erf_bk_input[i];
+    if (i >= act_len(arrayLength(&gelu_erf_bk_grad_out))) { return; }
+    let x = act_load(gelu_erf_bk_input[i]);
     let pdf = 0.3989422804014327 * exp(-0.5 * x * x);
-    gelu_erf_bk_grad_in[i] = gelu_erf_bk_grad_out[i] * (gelu_phi(x) + x * pdf);
+    gelu_erf_bk_grad_in[i] = act_store(act_load(gelu_erf_bk_grad_out[i]) * (gelu_phi(x) + x * pdf));
 }
 
 // --- 9b. Gates and norms of linear attention (Qwen3-Next and Qwen4 style) ---
@@ -727,22 +728,22 @@ fn softplus_value(x: f32) -> f32 {
     return max(x, 0.0) + 2.0 * s * p;
 }
 
-@group(0) @binding(0) var<storage, read> sigmoid_input: array<f32>;
-@group(0) @binding(1) var<storage, read_write> sigmoid_out: array<f32>;
+@group(0) @binding(0) var<storage, read> sigmoid_input: array<ACT>;
+@group(0) @binding(1) var<storage, read_write> sigmoid_out: array<ACT>;
 @compute @workgroup_size(64)
 fn sigmoid(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>) {
     let i = gid.x + gid.y * nwg.x * 64u;
-    if (i >= arrayLength(&sigmoid_out)) { return; }
-    sigmoid_out[i] = sigmoid_value(sigmoid_input[i]);
+    if (i >= act_len(arrayLength(&sigmoid_out))) { return; }
+    sigmoid_out[i] = act_store(sigmoid_value(act_load(sigmoid_input[i])));
 }
 
-@group(0) @binding(0) var<storage, read> softplus_input: array<f32>;
-@group(0) @binding(1) var<storage, read_write> softplus_out: array<f32>;
+@group(0) @binding(0) var<storage, read> softplus_input: array<ACT>;
+@group(0) @binding(1) var<storage, read_write> softplus_out: array<ACT>;
 @compute @workgroup_size(64)
 fn softplus(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>) {
     let i = gid.x + gid.y * nwg.x * 64u;
-    if (i >= arrayLength(&softplus_out)) { return; }
-    softplus_out[i] = softplus_value(softplus_input[i]);
+    if (i >= act_len(arrayLength(&softplus_out))) { return; }
+    softplus_out[i] = act_store(softplus_value(act_load(softplus_input[i])));
 }
 
 // L2 normalisation of each row: out = x / sqrt(sum(x^2) + eps), as the
@@ -773,18 +774,18 @@ fn l2_norm(@builtin(local_invocation_index) lid: u32, @builtin(workgroup_id) wg:
 // Exp gate: the per-head decay of Gated DeltaNet,
 // out = exp(-exp(a_log[h]) * softplus(a + dt_bias[h])) with h = i % heads, the
 // last index of `a`. The value is in (0, 1]; a large step size gives 0.
-@group(0) @binding(0) var<storage, read> gate_a: array<f32>;
+@group(0) @binding(0) var<storage, read> gate_a: array<ACT>;
 @group(0) @binding(1) var<storage, read> gate_a_log: array<f32>;
 @group(0) @binding(2) var<storage, read> gate_dt_bias: array<f32>;
-@group(0) @binding(3) var<storage, read_write> gate_out: array<f32>;
-@group(0) @binding(4) var<uniform> gate_params: vec4<u32>; // heads, 0, 0, 0
+@group(0) @binding(3) var<storage, read_write> gate_out: array<ACT>;
+@group(0) @binding(4) var<uniform> gate_params: vec4<u32>; // heads, count, 0, 0
 @compute @workgroup_size(64)
 fn exp_gate(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>) {
     let i = gid.x + gid.y * nwg.x * 64u;
-    if (i >= arrayLength(&gate_out)) { return; }
+    if (i >= act_len_or(arrayLength(&gate_out), gate_params.y)) { return; }
     let h = i % gate_params.x;
-    let step = softplus_value(gate_a[i] + gate_dt_bias[h]);
-    gate_out[i] = exp(-exp(gate_a_log[h]) * step);
+    let step = softplus_value(act_load(gate_a[i]) + gate_dt_bias[h]);
+    gate_out[i] = act_store(exp(-exp(gate_a_log[h]) * step));
 }
 
 // --- 10. Optimizer Kernels ---
@@ -849,17 +850,17 @@ fn sub(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_workgroups) n
     bin_out[i] = act_store(act_load(bin_a[i]) - act_load(bin_b[i]));
 }
 
-@group(0) @binding(3) var<storage, read> sub_grad_out: array<f32>;
-@group(0) @binding(4) var<storage, read_write> sub_grad_a: array<f32>;
-@group(0) @binding(5) var<storage, read_write> sub_grad_b: array<f32>;
+@group(0) @binding(3) var<storage, read> sub_grad_out: array<ACT>;
+@group(0) @binding(4) var<storage, read_write> sub_grad_a: array<ACT>;
+@group(0) @binding(5) var<storage, read_write> sub_grad_b: array<ACT>;
 @compute @workgroup_size(64)
 fn sub_backward(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>) {
     let global_id = vec3<u32>(gid.x + gid.y * nwg.x * 64u, 0u, 0u);
     let i = global_id.x;
-    if (i >= arrayLength(&sub_grad_out)) { return; }
-    let g = sub_grad_out[i];
-    sub_grad_a[i] = g;
-    sub_grad_b[i] = -g;
+    if (i >= act_len(arrayLength(&sub_grad_out))) { return; }
+    let g = act_load(sub_grad_out[i]);
+    sub_grad_a[i] = act_store(g);
+    sub_grad_b[i] = act_store(-g);
 }
 
 // --- 11. Loss Kernels ---
@@ -885,28 +886,28 @@ fn mse_loss_backward(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num
 }
 
 // --- 12. Relu ---
-@group(0) @binding(0) var<storage, read> relu_input_f: array<f32>;
-@group(0) @binding(1) var<storage, read_write> relu_out_f: array<f32>;
+@group(0) @binding(0) var<storage, read> relu_input_f: array<ACT>;
+@group(0) @binding(1) var<storage, read_write> relu_out_f: array<ACT>;
 @compute @workgroup_size(64)
 fn relu(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>) {
     let global_id = vec3<u32>(gid.x + gid.y * nwg.x * 64u, 0u, 0u);
     let i = global_id.x;
-    if (i >= arrayLength(&relu_out_f)) { return; }
-    relu_out_f[i] = max(0.0, relu_input_f[i]);
+    if (i >= act_len(arrayLength(&relu_out_f))) { return; }
+    relu_out_f[i] = act_store(max(0.0, act_load(relu_input_f[i])));
 }
 
-@group(0) @binding(3) var<storage, read> relu_grad_out: array<f32>;
-@group(0) @binding(4) var<storage, read> relu_in: array<f32>;
-@group(0) @binding(5) var<storage, read_write> relu_grad_in: array<f32>;
+@group(0) @binding(3) var<storage, read> relu_grad_out: array<ACT>;
+@group(0) @binding(4) var<storage, read> relu_in: array<ACT>;
+@group(0) @binding(5) var<storage, read_write> relu_grad_in: array<ACT>;
 @compute @workgroup_size(64)
 fn relu_backward(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>) {
     let global_id = vec3<u32>(gid.x + gid.y * nwg.x * 64u, 0u, 0u);
     let i = global_id.x;
-    if (i >= arrayLength(&relu_grad_out)) { return; }
-    if (relu_in[i] > 0.0) {
-        relu_grad_in[i] = relu_grad_out[i];
+    if (i >= act_len(arrayLength(&relu_grad_out))) { return; }
+    if (act_load(relu_in[i]) > 0.0) {
+        relu_grad_in[i] = act_store(act_load(relu_grad_out[i]));
     } else {
-        relu_grad_in[i] = 0.0;
+        relu_grad_in[i] = act_store(0.0);
     }
 }
 
