@@ -282,7 +282,8 @@ impl ComputeEngine {
         let bytes = |values: usize| (values * 4) as u64;
         ctx.record(|encoder| {
             for range in ranges {
-                encoder.copy_buffer_to_buffer(
+                ctx.encode_copy(
+                    encoder,
                     range.from.buffer(),
                     bytes(range.from_at),
                     range.to.buffer(),

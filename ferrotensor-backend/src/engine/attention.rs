@@ -852,15 +852,9 @@ impl ComputeEngine {
         let stats: &dyn Arg = match saved {
             Some(s) => s.buffer(),
             None => {
-                let buffer = ctx.device.create_buffer(&wgpu::BufferDescriptor {
-                    label: Some("Flash Bwd Stats"),
-                    size: (dims.batch * dims.heads * dims.seq_q).max(1) as u64 * 8,
-                    usage: wgpu::BufferUsages::STORAGE,
-                    mapped_at_creation: false,
-                });
+                let size = (dims.batch * dims.heads * dims.seq_q).max(1) as u64 * 8;
                 // Dropped at the end of this function, before the dispatches run.
-                ctx.memory().count_dispatch_buffer(buffer.size());
-                scratch = Scratch(buffer);
+                scratch = Scratch::new(ctx, "Flash Bwd Stats", size);
                 &scratch
             }
         };
@@ -928,16 +922,7 @@ impl ComputeEngine {
         // Per-query-head partials, [batch, seq_k, num_heads, head_dim], made for
         // this call like the stats scratch above.
         let partial_size = (b * dims.seq_k * h * dims.head_dim).max(1) as u64 * 4;
-        let partial = |label: &'static str| {
-            let buffer = ctx.device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some(label),
-                size: partial_size,
-                usage: wgpu::BufferUsages::STORAGE,
-                mapped_at_creation: false,
-            });
-            ctx.memory().count_dispatch_buffer(buffer.size());
-            Scratch(buffer)
-        };
+        let partial = |label: &'static str| Scratch::new(ctx, label, partial_size);
         let (dk_part, dv_part) = (
             partial("Flash Bwd dK Partial"),
             partial("Flash Bwd dV Partial"),

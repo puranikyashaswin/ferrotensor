@@ -270,7 +270,7 @@ impl RouteLog {
             let mut at = 0;
             let mut copy = |from: &UnifiedTensor, from_at: usize, size: u64| {
                 let (from, to) = (from.buffer(), joined.buffer());
-                encoder.copy_buffer_to_buffer(from, 4 * from_at as u64, to, at, size);
+                ctx.encode_copy(encoder, from, 4 * from_at as u64, to, at, size);
                 at += size;
             };
             for other in others {

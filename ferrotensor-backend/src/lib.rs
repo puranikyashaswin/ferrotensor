@@ -30,6 +30,8 @@ pub use wgpu; // Re-export wgpu for downstream crates
 
 pub mod adapters;
 pub mod arena;
+mod arena_exec;
+mod arena_slabs;
 mod bind_cache;
 mod clock_hold;
 mod context;
@@ -59,6 +61,10 @@ pub use arena::{
     plan_arena, ArenaCandidate, ArenaError, ArenaItem, ArenaLimits, ArenaOrdering, ArenaPlacement,
     ArenaPlan, ArenaReport, ARENA_ALIGNMENT,
 };
+pub use arena_exec::{
+    AllocSite, ArenaCounters, ArenaLayout, LayoutSlot, SlabRange, StepTrace, TraceNode,
+};
+pub use arena_slabs::{plan_arena_apart, SlabPlan};
 pub use context::{
     gpu_stalled, record_gpu_stall, ContextError, HeldWork, WgpuContext, GPU_TIMEOUT_ENV,
     PASS_DISPATCHES_ENV, PENDING_OPS_ENV, UNIFORM_PARAMS_ENV, UPLOAD_RELEASE_BYTES,

@@ -176,7 +176,7 @@ impl WgpuContext {
         self.stage(bytes, |staged, size| {
             let mut submits = 0;
             self.record(|encoder| {
-                encoder.copy_buffer_to_buffer(staged, 0, target, offset, size);
+                self.encode_copy(encoder, staged, 0, target, offset, size);
                 submits = self.submit_count();
             });
             Ok(submits)
@@ -198,7 +198,7 @@ impl WgpuContext {
             let mut submits = 0;
             self.record_ahead(|encoder| {
                 for &(target, offset) in targets {
-                    encoder.copy_buffer_to_buffer(staged, 0, target, offset, size);
+                    self.encode_copy(encoder, staged, 0, target, offset, size);
                 }
                 submits = self.submit_count();
             })?;

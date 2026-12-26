@@ -619,7 +619,8 @@ impl ExpertSlots {
                 run as u64 * bytes,
             );
             ctx.record(|encoder| {
-                encoder.copy_buffer_to_buffer(
+                ctx.encode_copy(
+                    encoder,
                     self.weights.buffer(),
                     from,
                     new.weights.buffer(),
@@ -795,7 +796,7 @@ impl ExpertSlots {
         let (at, to) = (from_slot as u64 * bytes, slot as u64 * bytes);
         ctx.record(|encoder| {
             let (from, buffer) = (from.weights.buffer(), self.weights.buffer());
-            encoder.copy_buffer_to_buffer(from, at, buffer, to, bytes);
+            ctx.encode_copy(encoder, from, at, buffer, to, bytes);
         });
         Ok(())
     }
@@ -1049,8 +1050,8 @@ fn read_together(
     let (bytes_a, bytes_b) = (a.size_in_bytes(), b.size_in_bytes());
     let joined = UnifiedTensor::empty(ctx, &[((bytes_a + bytes_b) / 4) as usize]);
     ctx.record(|encoder| {
-        encoder.copy_buffer_to_buffer(a.buffer(), 0, joined.buffer(), 0, bytes_a);
-        encoder.copy_buffer_to_buffer(b.buffer(), 0, joined.buffer(), bytes_a, bytes_b);
+        ctx.encode_copy(encoder, a.buffer(), 0, joined.buffer(), 0, bytes_a);
+        ctx.encode_copy(encoder, b.buffer(), 0, joined.buffer(), bytes_a, bytes_b);
     });
     let mut values = pollster::block_on(joined.to_vec(ctx)).map_err(|e| e.to_string())?;
     let second = values.split_off((bytes_a / 4) as usize);

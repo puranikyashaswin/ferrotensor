@@ -1,5 +1,6 @@
 //! GPU device setup.
 
+use crate::arena_exec::Arena;
 use crate::clock_hold::{hold_from_env_value, ClockHold, CLOCK_HOLD_ENV};
 use crate::device_profile::DeviceProfile;
 use crate::kernel_timing::{
@@ -192,6 +193,9 @@ pub struct WgpuContext {
     pub queue: Arc<Queue>,
     /// Pool that [`UnifiedTensor::empty`](crate::UnifiedTensor::empty) draws from.
     pub pool: Arc<BufferPool>,
+    /// The planned slabs of training temporaries; idle until a step is opened
+    /// with [`arena_resume`](Self::arena_resume).
+    pub(crate) arena: Arc<Arena>,
     pending: Mutex<Pending>,
     /// Staging buffers for [`upload_staged`](Self::upload_staged).
     pub(crate) staging: Mutex<crate::staging::Staging>,
@@ -549,6 +553,7 @@ impl WgpuContext {
             device: Arc::new(device),
             queue: Arc::new(queue),
             pool,
+            arena: Arc::default(),
             pending: Mutex::new(Pending::default()),
             staged: AtomicU64::new(0),
             counters: GpuCounters::default(),
@@ -715,7 +720,7 @@ impl WgpuContext {
             return;
         }
         self.record(|encoder| {
-            encoder.copy_buffer_to_buffer(src, src_offset, dst, dst_offset, size);
+            self.encode_copy(encoder, src, src_offset, dst, dst_offset, size);
         });
     }
 

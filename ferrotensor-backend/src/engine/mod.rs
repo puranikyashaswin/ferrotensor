@@ -1,9 +1,10 @@
 //! The compute engine: compiles the WGSL kernels and dispatches them.
 
+use crate::arena_exec::{AllocSite, ArenaTicket, Rebound, Target};
 use crate::context::{Dispatch, ImmediateData};
 use crate::kernel_timing::KernelLabel;
 use crate::profile::GpuCounters;
-use crate::{UnifiedTensor, WgpuContext};
+use crate::{DType, UnifiedTensor, WgpuContext};
 use std::cell::OnceCell;
 use std::collections::HashMap;
 use std::sync::atomic::Ordering::Relaxed;
@@ -418,16 +419,23 @@ impl KernelSource for Arc<Kernel> {
 }
 
 /// Builds one `wgpu::BindGroupEntry` from a binding index, buffer and bound
-/// byte length (0 binds the whole buffer).
+/// byte length (0 binds the whole buffer). With a `place` in the arena the
+/// range of the slab is bound instead, the whole place for length 0.
 fn bind_group_entry<'a>(
     (binding, buffer, size): (u32, &'a Buffer, u64),
+    place: Option<&'a Target>,
 ) -> wgpu::BindGroupEntry<'a> {
+    let (buffer, offset, size) = match place {
+        Some(to) if size == 0 => (&to.buffer, to.offset, to.capacity),
+        Some(to) => (&to.buffer, to.offset, size),
+        None => (buffer, 0, size),
+    };
     wgpu::BindGroupEntry {
         binding,
         resource: match wgpu::BufferSize::new(size) {
             Some(size) => wgpu::BindingResource::Buffer(wgpu::BufferBinding {
                 buffer,
-                offset: 0,
+                offset,
                 size: Some(size),
             }),
             None => buffer.as_entire_binding(),
@@ -490,11 +498,42 @@ enum ArgRef<'a> {
 
 /// A buffer made for one call and dropped after it. A dispatch that binds
 /// one does not cache its bind group, which could never be used again.
-struct Scratch(Buffer);
+struct Scratch {
+    buffer: Arc<Buffer>,
+    /// Ends the scratch's lifetime in the arena's step when dropped.
+    _ticket: Option<ArenaTicket>,
+}
+
+impl Scratch {
+    /// `size` bytes for the dispatches of this call: a place of the arena when
+    /// the open step has one, else a new buffer.
+    #[track_caller]
+    fn new(ctx: &WgpuContext, label: &str, size: u64) -> Self {
+        let site = AllocSite::here(DType::FP32, 1);
+        if let Some((buffer, ticket)) = ctx.arena.serve(site, size) {
+            return Self {
+                buffer,
+                _ticket: Some(ticket),
+            };
+        }
+        let buffer = Arc::new(ctx.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some(label),
+            size,
+            usage: wgpu::BufferUsages::STORAGE,
+            mapped_at_creation: false,
+        }));
+        ctx.memory().count_dispatch_buffer(buffer.size());
+        let ticket = ctx.arena.trace(&buffer, site, size);
+        Self {
+            buffer,
+            _ticket: ticket,
+        }
+    }
+}
 
 impl Arg for Scratch {
     fn arg(&self) -> ArgRef<'_> {
-        ArgRef::Scratch(&self.0)
+        ArgRef::Scratch(&self.buffer)
     }
 }
 
@@ -968,7 +1007,9 @@ impl ComputeEngine {
             // size the buffer is reused for.
             let (buffer, size) = match arg.arg() {
                 ArgRef::Buffer(buffer) if exact_sizes => {
-                    (buffer, ctx.pool.bound_size(buffer).unwrap_or(0))
+                    let bytes = ctx.arena.tensor_bytes(buffer);
+                    let bytes = bytes.or_else(|| ctx.pool.bound_size(buffer));
+                    (buffer, bytes.unwrap_or(0))
                 }
                 ArgRef::Buffer(buffer) => (buffer, 0),
                 ArgRef::Params(params) if self.immediates => {
@@ -981,7 +1022,8 @@ impl ComputeEngine {
                 }
                 ArgRef::Scratch(buffer) => {
                     cacheable = false;
-                    (buffer, 0)
+                    // In the arena only its own bytes of the slab are bound.
+                    (buffer, ctx.arena.tensor_bytes(buffer).unwrap_or(0))
                 }
             };
             if let Some(buf) = stack_bound.as_mut().filter(|_| use_stack) {
@@ -995,12 +1037,22 @@ impl ComputeEngine {
             Some(buf) => &buf[..stack_len],
             None => &heap_bound,
         };
+        // A temporary in the arena is bound as its range of a slab.
+        let data = immediates.as_ref().map(ImmediateData::as_slice);
+        let rebound = ctx.arena_bind(&kernel.pipeline, &kernel.layout, bound, data);
+        if rebound.as_ref().is_some_and(Rebound::moved) {
+            cacheable = false;
+        }
+        let places: &[Option<Target>] = rebound.as_ref().map_or(&[], |r| &r.targets);
+        let place = |i: usize| places.get(i).and_then(Option::as_ref);
         let create = || {
             ctx.counters.bind_groups.fetch_add(1, Relaxed);
             if let Some(first) = bound.first() {
                 if bound.len() <= MAX_STACK_BINDINGS {
                     let entries: [wgpu::BindGroupEntry<'_>; MAX_STACK_BINDINGS] =
-                        std::array::from_fn(|i| bind_group_entry(*bound.get(i).unwrap_or(first)));
+                        std::array::from_fn(|i| {
+                            bind_group_entry(*bound.get(i).unwrap_or(first), place(i))
+                        });
                     return ctx.device.create_bind_group(&wgpu::BindGroupDescriptor {
                         label: None,
                         layout: &kernel.layout,
@@ -1008,8 +1060,11 @@ impl ComputeEngine {
                     });
                 }
             }
-            let entries: Vec<wgpu::BindGroupEntry<'_>> =
-                bound.iter().copied().map(bind_group_entry).collect();
+            let entries: Vec<wgpu::BindGroupEntry<'_>> = bound
+                .iter()
+                .enumerate()
+                .map(|(i, &entry)| bind_group_entry(entry, place(i)))
+                .collect();
             ctx.device.create_bind_group(&wgpu::BindGroupDescriptor {
                 label: None,
                 layout: &kernel.layout,
@@ -1041,6 +1096,9 @@ impl ComputeEngine {
             tune,
             immediates,
         });
+        if let Some(rebound) = rebound {
+            ctx.arena_unbind(rebound);
+        }
     }
 
     /// Copies all of `src` into `dst`, starting at byte offset `dst_offset`.
@@ -1069,7 +1127,8 @@ impl ComputeEngine {
             return;
         }
         ctx.record(|encoder| {
-            encoder.copy_buffer_to_buffer(
+            ctx.encode_copy(
+                encoder,
                 src.buffer(),
                 src_offset as u64,
                 dst.buffer(),

@@ -1,7 +1,8 @@
 //! GPU-resident tensors.
 
+use crate::arena_exec::{AllocSite, ArenaTicket};
 use crate::bind_cache::BindGroupCache;
-use crate::memory::{Allocation, MemoryCategory};
+use crate::memory::{wgpu_buffer_size, Allocation, MemoryCategory};
 use crate::metal::{HostMemory, Pins};
 use crate::pool::BufferPool;
 use crate::profile::GpuCounters;
@@ -9,6 +10,7 @@ use crate::q4::{Q4Error, Q4Group};
 use crate::q8::Q8Error;
 use crate::slot_memory::Lent;
 use crate::{SlotMemory, WgpuContext};
+use std::borrow::Cow;
 use std::fmt;
 use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::Arc;
@@ -138,9 +140,14 @@ struct TensorData {
     pins: Option<Arc<Pins>>,
     /// The buffer's memory, where the host can write it.
     host: Option<Arc<HostMemory>>,
+    /// Ends the temporary's lifetime in the arena's step when dropped.
+    arena: Option<ArenaTicket>,
 }
 
 impl TensorData {
+    /// Data in a buffer of its own or of the pool, traced as a temporary when
+    /// a step of the arena is open.
+    #[track_caller]
     fn new(
         context: &WgpuContext,
         buffer: Arc<Buffer>,
@@ -168,6 +175,8 @@ impl TensorData {
             buffer.size(),
             pool.is_none(),
         );
+        let site = AllocSite::here(dtype, shape.len());
+        let arena = context.arena.trace(&buffer, site, size_in_bytes);
         Self {
             buffer,
             size_in_bytes,
@@ -176,7 +185,49 @@ impl TensorData {
             bind_groups: Arc::clone(context.pool.bind_groups()),
             pins: context.pool.pins().get().cloned(),
             host: None,
+            arena,
         }
+    }
+
+    /// Data served from the arena: `stand_in` stands for a range of a slab,
+    /// which the tracker counts once, as a whole.
+    fn served(
+        context: &WgpuContext,
+        (stand_in, ticket): (Arc<Buffer>, ArenaTicket),
+        size_in_bytes: u64,
+    ) -> Self {
+        Self {
+            buffer: stand_in,
+            size_in_bytes,
+            pool: None,
+            memory: None,
+            bind_groups: Arc::clone(context.pool.bind_groups()),
+            pins: None,
+            host: None,
+            arena: Some(ticket),
+        }
+    }
+
+    /// `bytes` uploaded into a place of the arena, when the open step has one
+    /// for the next temporary of `site`. The upload joins the recorded work,
+    /// so it is not made into held work.
+    fn served_upload(context: &WgpuContext, site: AllocSite, bytes: &[u8]) -> Option<Self> {
+        if !context.arena.capturing() || context.is_held() {
+            return None;
+        }
+        let served = context.arena.serve(site, bytes.len() as u64)?;
+        let data = Self::served(context, served, bytes.len() as u64);
+        // A copy moves whole 32-bit words.
+        let words = wgpu_buffer_size(bytes.len() as u64) as usize;
+        let padded = if words == bytes.len() {
+            Cow::Borrowed(bytes)
+        } else {
+            let mut padded = bytes.to_vec();
+            padded.resize(words, 0);
+            Cow::Owned(padded)
+        };
+        context.upload_staged(&data.buffer, 0, &padded).ok()?;
+        Some(data)
     }
 }
 
@@ -187,6 +238,8 @@ impl Drop for TensorData {
         drop(self.memory.take());
         match &self.pool {
             Some(pool) => pool.return_buffer(self.buffer.size(), self.buffer.clone()),
+            // A stand-in keeps its bind groups for the next step.
+            None if self.arena.as_ref().is_some_and(ArenaTicket::served) => {}
             None => {
                 self.bind_groups.evict(&self.buffer);
                 if let Some(pins) = &self.pins {
@@ -231,54 +284,79 @@ impl UnifiedTensor {
         // A queue write runs before commands not yet submitted, so submit
         // them first: ops recorded earlier must see the old contents.
         context.flush();
-        context.queue.write_buffer(self.buffer(), 0, data);
+        match context.arena.target(self.buffer()) {
+            Some(to) => context.queue.write_buffer(&to.buffer, to.offset, data),
+            None => context.queue.write_buffer(self.buffer(), 0, data),
+        }
         context.note_upload(data.len() as u64);
     }
 }
 
 impl UnifiedTensor {
     /// Uploads `data` as an `f32` tensor of the given shape.
+    #[track_caller]
     pub fn new(context: &WgpuContext, data: &[f32], shape: &[usize]) -> Self {
-        let size_in_bytes = (data.len() * 4) as u64;
-        let buffer = context.filled_buffer("Tensor", bytemuck::cast_slice(data));
-        context.note_upload(size_in_bytes);
+        Self::upload(
+            context,
+            bytemuck::cast_slice(data),
+            shape,
+            DType::FP32,
+            "Tensor",
+        )
+    }
+
+    /// `bytes` in a tensor of their own, or in the arena during a step.
+    #[track_caller]
+    fn upload(
+        context: &WgpuContext,
+        bytes: &[u8],
+        shape: &[usize],
+        dtype: DType,
+        label: &str,
+    ) -> Self {
+        let site = AllocSite::here(dtype, shape.len());
+        // Not a closure: the site of the traced buffer must be the caller's too.
+        let data = match TensorData::served_upload(context, site, bytes) {
+            Some(data) => data,
+            None => {
+                let buffer = context.filled_buffer(label, bytes);
+                context.note_upload(bytes.len() as u64);
+                let size = bytes.len() as u64;
+                TensorData::new(context, Arc::new(buffer), size, None, shape, dtype)
+            }
+        };
         Self {
-            data: Arc::new(TensorData::new(
-                context,
-                Arc::new(buffer),
-                size_in_bytes,
-                None,
-                shape,
-                DType::FP32,
-            )),
+            data: Arc::new(data),
             shape: shape.to_vec(),
-            dtype: DType::FP32,
+            dtype,
             q4_group: None,
         }
     }
 
     /// An uninitialised `f32` tensor drawn from the context's buffer pool.
+    #[track_caller]
     pub fn empty(context: &WgpuContext, shape: &[usize]) -> Self {
         Self::empty_with_dtype(context, shape, DType::FP32)
     }
 
     /// An uninitialised tensor of `dtype` drawn from the buffer pool.
+    #[track_caller]
     pub fn empty_with_dtype(context: &WgpuContext, shape: &[usize], dtype: DType) -> Self {
         assert!(
             dtype != DType::Q4 && dtype != DType::Q8,
             "empty_with_dtype: Q4 and Q8 tensors are built with from_f32_as_q4 and from_f32_as_q8"
         );
         let size_in_bytes = (shape.iter().product::<usize>() * dtype.size_bytes()) as u64;
-        let buffer = context.pool.get(&context.device, size_in_bytes);
+        let site = AllocSite::here(dtype, shape.len());
+        let data = if let Some(served) = context.arena.serve(site, size_in_bytes) {
+            TensorData::served(context, served, size_in_bytes)
+        } else {
+            let buffer = context.pool.get(&context.device, size_in_bytes);
+            let pool = Some(context.pool.clone());
+            TensorData::new(context, buffer, size_in_bytes, pool, shape, dtype)
+        };
         Self {
-            data: Arc::new(TensorData::new(
-                context,
-                buffer,
-                size_in_bytes,
-                Some(context.pool.clone()),
-                shape,
-                dtype,
-            )),
+            data: Arc::new(data),
             shape: shape.to_vec(),
             dtype,
             q4_group: None,
@@ -288,22 +366,26 @@ impl UnifiedTensor {
     /// An uninitialised tensor of `dtype` in a buffer of its own, outside the
     /// buffer pool: dropping the tensor frees the memory once the GPU has run
     /// the work recorded before the drop.
+    #[track_caller]
     pub fn empty_unpooled(context: &WgpuContext, shape: &[usize], dtype: DType) -> Self {
         assert!(
             dtype != DType::Q4 && dtype != DType::Q8,
             "empty_unpooled: Q4 and Q8 tensors are built with from_f32_as_q4 and from_f32_as_q8"
         );
         let size_in_bytes = (shape.iter().product::<usize>() * dtype.size_bytes()) as u64;
-        let buffer = context.zeroed_buffer("Unpooled Tensor", size_in_bytes);
+        let site = AllocSite::here(dtype, shape.len());
+        let data = if let Some(served) = context.arena.serve(site, size_in_bytes) {
+            let data = TensorData::served(context, served, size_in_bytes);
+            // A new buffer holds zeros; a place in the arena does not.
+            let words = wgpu_buffer_size(size_in_bytes);
+            context.record(|encoder| context.encode_clear(encoder, &data.buffer, 0, words));
+            data
+        } else {
+            let buffer = context.zeroed_buffer("Unpooled Tensor", size_in_bytes);
+            TensorData::new(context, Arc::new(buffer), size_in_bytes, None, shape, dtype)
+        };
         Self {
-            data: Arc::new(TensorData::new(
-                context,
-                Arc::new(buffer),
-                size_in_bytes,
-                None,
-                shape,
-                dtype,
-            )),
+            data: Arc::new(data),
             shape: shape.to_vec(),
             dtype,
             q4_group: None,
@@ -314,6 +396,7 @@ impl UnifiedTensor {
     /// [`empty_unpooled`](Self::empty_unpooled), whose memory the host can
     /// write directly on a GPU that shares it: see
     /// [`slot_memory`](Self::slot_memory).
+    #[track_caller]
     pub fn empty_shared(context: &WgpuContext, shape: &[usize], dtype: DType) -> Self {
         assert!(
             dtype != DType::Q4 && dtype != DType::Q8,
@@ -357,6 +440,7 @@ impl UnifiedTensor {
     }
 
     /// A zero-filled `f32` tensor.
+    #[track_caller]
     pub fn zeros(context: &WgpuContext, shape: &[usize]) -> Self {
         let size = shape.iter().product::<usize>();
         let data = vec![0.0f32; size];
@@ -365,6 +449,7 @@ impl UnifiedTensor {
 
     /// A zero-filled `f16` tensor: two values per 32-bit word, so an odd
     /// count gets one word of padding.
+    #[track_caller]
     pub fn zeros_f16(context: &WgpuContext, shape: &[usize]) -> Self {
         let words = shape.iter().product::<usize>().div_ceil(2).max(1);
         Self::from_bytes_with_dtype(context, &vec![0u8; words * 4], shape, DType::FP16)
@@ -374,43 +459,31 @@ impl UnifiedTensor {
     ///
     /// Unlike [`zeros`](Self::zeros) it uploads nothing from the host, so a
     /// large scratch buffer made every step costs no upload bandwidth.
+    #[track_caller]
     pub fn zeros_on_gpu(context: &WgpuContext, shape: &[usize]) -> Self {
         let tensor = Self::empty(context, shape);
         let size = tensor.size_in_bytes();
         if size > 0 {
-            context.record(|encoder| encoder.clear_buffer(tensor.buffer(), 0, Some(size)));
+            context.record(|encoder| context.encode_clear(encoder, tensor.buffer(), 0, size));
         }
         tensor
     }
 
     /// Uploads raw bytes as an `f32`-typed tensor (e.g. packed quantised data).
+    #[track_caller]
     pub fn from_bytes(context: &WgpuContext, data: &[u8], shape: &[usize]) -> Self {
         Self::from_bytes_with_dtype(context, data, shape, DType::FP32)
     }
 
     /// Uploads raw bytes as a tensor of `dtype`.
+    #[track_caller]
     pub fn from_bytes_with_dtype(
         context: &WgpuContext,
         data: &[u8],
         shape: &[usize],
         dtype: DType,
     ) -> Self {
-        let size_in_bytes = data.len() as u64;
-        let buffer = context.filled_buffer("Byte Tensor", data);
-        context.note_upload(size_in_bytes);
-        Self {
-            data: Arc::new(TensorData::new(
-                context,
-                Arc::new(buffer),
-                size_in_bytes,
-                None,
-                shape,
-                dtype,
-            )),
-            shape: shape.to_vec(),
-            dtype,
-            q4_group: None,
-        }
+        Self::upload(context, data, shape, dtype, "Byte Tensor")
     }
 
     /// Rounds each value to the nearest f16 and widens it back, the rounding
@@ -423,6 +496,7 @@ impl UnifiedTensor {
 
     /// Uploads `u32` values as an `f32`-typed raw tensor (e.g. token ids or
     /// scatter indices), avoiding a temporary byte copy on little-endian hosts.
+    #[track_caller]
     pub fn from_u32(context: &WgpuContext, data: &[u32], shape: &[usize]) -> Self {
         #[cfg(target_endian = "little")]
         {
@@ -441,6 +515,7 @@ impl UnifiedTensor {
     /// Uploads raw IEEE 754 f16 bit patterns as an [`DType::FP16`] tensor,
     /// padded to a whole 32-bit word (at least 4 bytes). Avoids an extra byte
     /// copy on little-endian hosts when the count is non-zero and even.
+    #[track_caller]
     pub fn from_f16_bits(context: &WgpuContext, halves: &[u16], shape: &[usize]) -> Self {
         #[cfg(target_endian = "little")]
         if !halves.is_empty() && halves.len().is_multiple_of(2) {
@@ -463,6 +538,7 @@ impl UnifiedTensor {
     /// (the first in the low half), as an [`DType::FP16`] tensor of `shape`.
     /// Half the memory of [`new`](Self::new); read it with the `*_f16b`
     /// matmuls, not [`to_vec`](Self::to_vec), which reads f32.
+    #[track_caller]
     pub fn from_f32_as_f16(context: &WgpuContext, data: &[f32], shape: &[usize]) -> Self {
         let bytes = f32_to_f16_bytes(data);
         Self::from_bytes_with_dtype(context, &bytes, shape, DType::FP16)
@@ -478,6 +554,7 @@ impl UnifiedTensor {
     ///
     /// If `bytes` does not hold exactly two bytes for each element of
     /// `shape`; nothing is uploaded then.
+    #[track_caller]
     pub fn from_f16_bytes(
         context: &WgpuContext,
         bytes: &[u8],
@@ -680,6 +757,7 @@ impl UnifiedTensor {
     }
 
     /// Create an empty FP16 tensor. No code in this workspace calls it.
+    #[track_caller]
     pub fn empty_fp16(context: &WgpuContext, shape: &[usize]) -> Self {
         Self::empty_with_dtype(context, shape, DType::FP16)
     }
@@ -740,7 +818,7 @@ impl UnifiedTensor {
         // the next wait polls the device and wgpu destroys it.
         let _counted = context.memory().allocate_raw(MemoryCategory::Staging, size);
         context.record(|encoder| {
-            encoder.copy_buffer_to_buffer(&self.data.buffer, 0, &staging, 0, size);
+            context.encode_copy(encoder, &self.data.buffer, 0, &staging, 0, size);
         });
         context.flush();
 
@@ -780,7 +858,7 @@ impl UnifiedTensor {
             let mut at = 0;
             for part in parts {
                 let size = part.size_in_bytes();
-                encoder.copy_buffer_to_buffer(&part.data.buffer, 0, &joined.data.buffer, at, size);
+                context.encode_copy(encoder, &part.data.buffer, 0, &joined.data.buffer, at, size);
                 at += size;
             }
         });
@@ -808,7 +886,7 @@ impl UnifiedTensor {
         });
         let counted = context.memory().allocate_raw(MemoryCategory::Staging, size);
         context.record(|encoder| {
-            encoder.copy_buffer_to_buffer(&self.data.buffer, 0, &staging, 0, size);
+            context.encode_copy(encoder, &self.data.buffer, 0, &staging, 0, size);
         });
         context.flush();
         let state = request_map(context, &staging.slice(..));
@@ -866,7 +944,7 @@ impl UnifiedTensor {
             let mut offset = 0;
             for (t, &bytes) in tensors.iter().zip(&sizes) {
                 if bytes > 0 {
-                    encoder.copy_buffer_to_buffer(&t.data.buffer, 0, &staging, offset, bytes);
+                    context.encode_copy(encoder, &t.data.buffer, 0, &staging, offset, bytes);
                 }
                 offset += bytes;
             }
@@ -935,7 +1013,7 @@ impl UnifiedTensor {
             let mut offset = 0u64;
             for ((t, _), &(_, copy_len)) in parts.iter().zip(&plan) {
                 if copy_len > 0 {
-                    encoder.copy_buffer_to_buffer(&t.data.buffer, 0, &staging, offset, copy_len);
+                    context.encode_copy(encoder, &t.data.buffer, 0, &staging, offset, copy_len);
                 }
                 offset += copy_len;
             }
@@ -972,6 +1050,7 @@ impl UnifiedTensor {
     /// [`DType::Q8`] (build those with
     /// [`from_f32_transposed_as_q4`](Self::from_f32_transposed_as_q4) and
     /// [`from_f32_transposed_as_q8`](Self::from_f32_transposed_as_q8)).
+    #[track_caller]
     pub fn from_f32_transposed(
         context: &WgpuContext,
         data: &[f32],
@@ -1001,6 +1080,7 @@ impl UnifiedTensor {
     /// [`from_bytes_with_dtype`](Self::from_bytes_with_dtype) uses: its
     /// size is rounded up to whole 32-bit words, at least one, with zeros
     /// after the data, and a zero-byte tensor gets an empty, unmapped buffer.
+    #[track_caller]
     fn from_fill(
         context: &WgpuContext,
         size_in_bytes: usize,
