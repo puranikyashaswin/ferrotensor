@@ -34,6 +34,11 @@ name = "matmul-tune"
 path = "src/bin/matmul_tune.rs"
 bench = false
 
+[[bin]]
+name = "bench_sram_loop"
+path = "src/bin/bench_sram_loop.rs"
+bench = false
+
 [[bench]]
 name = "gpu"
 path = "benches/gpu.rs"
