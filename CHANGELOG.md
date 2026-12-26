@@ -7,6 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- `ferrotensor train`, `finetune` and `pretrain` take `--fused-optim` and `--no-fused-optim`. The fused AdamW step is one dispatch per trained tensor: it reads the gradient, applies the `--grad-clip` factor and updates the weight and both moments in place, with no packed copy of the gradients or of the weights. It is the default when `--grad-accum` is 1, and its weights are those of the standard step up to rounding. `--optimizer muon` keeps its own step. New: `ferrotensor_backend::with_fused_adamw`, `ComputeEngine::adamw_fused_step`, `Trainer::{with_fused_optim, uses_fused_optim}` and `Optimizer::supports_fused_step`. No run on a real GPU has measured the speed or the memory yet.
+
 ## [0.7.6] - 2026-12-26
 
 ### Added
