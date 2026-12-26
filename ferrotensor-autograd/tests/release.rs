@@ -11,6 +11,7 @@
 #![allow(clippy::expect_used, clippy::arc_with_non_send_sync)]
 
 use std::cell::RefCell;
+use std::io::Write as _;
 use std::sync::{Arc, OnceLock};
 
 use ferrotensor_autograd::{checkpoint, checkpoint_with_params, AdamW, GraphReleased, Tensor};
@@ -79,6 +80,14 @@ fn backward(t: &Tensor, mode: Mode) {
     }
 }
 
+/// Drops what earlier tests left in the pool: an idle buffer may serve a
+/// tensor half its size, and its extra bytes would count.
+fn empty_pool() {
+    let Gpu(ctx, _) = gpu();
+    ctx.synchronize();
+    ctx.pool.clear();
+}
+
 fn live_buffers() -> u64 {
     let now = gpu().0.memory().current();
     now.categories.iter().map(|c| c.buffers).sum()
@@ -104,6 +113,7 @@ struct Pass {
 fn chain(mode: Mode) -> (Pass, Vec<Vec<u32>>) {
     let Gpu(ctx, engine) = gpu();
     let memory = ctx.memory();
+    empty_pool();
     let base = memory.live_bytes();
     let mut leaves = vec![leaf(&[N], 0.1)];
     let mut h = leaves[0].clone();
@@ -177,6 +187,7 @@ fn ops_that_need_no_gradient_are_released_before_the_first_gradient() {
     let Gpu(ctx, engine) = gpu();
     let memory = ctx.memory();
     let peak = |mode| {
+        empty_pool();
         let base = memory.live_bytes();
         let x = frozen(&[N], 0.1);
         let p = leaf(&[N], 0.7);
@@ -297,6 +308,53 @@ fn two_adamw_steps_have_the_same_bits() {
         "every value is zero"
     );
     assert_eq!(kept, run(Mode::Release));
+}
+
+/// Eight layers over 512 positions, so that activations are nearly all of the
+/// memory: 32 KiB each, against 1 KiB for the largest weight.
+#[test]
+#[ignore = "needs a GPU"]
+fn a_deep_model_peaks_lower() {
+    let Gpu(ctx, engine) = gpu();
+    let memory = ctx.memory();
+    let layers: Vec<Weights> = (0..8).map(|_| weights()).collect();
+    let params: Vec<Tensor> = layers.iter().flat_map(Weights::trainable).collect();
+    let run = |mode| {
+        empty_pool();
+        let base = memory.live_bytes();
+        let mut h = leaf(&[512, K], 0.1);
+        for w in &layers {
+            h = layer(&h, w);
+        }
+        let y = Tensor::scale(&h, 0.5, engine);
+        drop(h);
+        let forward = memory.live_bytes() - base;
+        let (buffers, requests) = (live_buffers(), pool_requests());
+        memory.reset_peak();
+        backward(&y, mode);
+        let peak = memory.peak_live_bytes() - base;
+        let held = memory.peak_held_bytes() - base;
+        let returned = buffers + (pool_requests() - requests) - live_buffers();
+        let seen = (bits(&y.data), grad_bits(&params));
+        for p in &params {
+            p.zero_grad();
+        }
+        let _ = writeln!(
+            std::io::stderr(),
+            "{mode:?}: {forward} bytes live after the forward pass, backward peaks at {peak} \
+             live and {held} held, {returned} buffers returned during it",
+        );
+        (peak, held, returned, seen)
+    };
+    let (kept_peak, kept_held, kept_returned, kept) = run(Mode::Keep);
+    let (peak, held, returned, released) = run(Mode::Release);
+    assert_eq!(kept, released);
+    assert!(peak < kept_peak, "{peak} live, {kept_peak} when kept");
+    assert!(held < kept_held, "{held} held, {kept_held} when kept");
+    assert!(
+        returned > kept_returned,
+        "{returned} against {kept_returned}"
+    );
 }
 
 #[test]
