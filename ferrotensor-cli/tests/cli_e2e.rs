@@ -412,6 +412,49 @@ fn eval_reports_a_finite_loss_with_the_adapter() {
     );
     let perplexity = json["perplexity"].as_f64().expect("perplexity");
     assert!((perplexity - json_loss.exp()).abs() < 1e-3, "{json}");
+
+    // The bound changes how much of the logits is alive at once, not the loss.
+    let run = ferrotensor(&[
+        "eval",
+        "--model",
+        s(model.path()),
+        "--data",
+        s(&data),
+        "--task",
+        "pretrain",
+        "--seq-len",
+        "16",
+        "--lora",
+        s(&adapter),
+        "--head-memory-mib",
+        "1",
+        "--json",
+    ]);
+    assert_success(&run);
+    let bounded: serde_json::Value = serde_json::from_str(&text(&run.stdout)).expect("eval json");
+    let bounded = bounded["loss"].as_f64().expect("loss");
+    assert!(
+        (bounded - json_loss).abs() < 1e-4,
+        "{bounded} vs {json_loss}"
+    );
+}
+
+/// `eval` takes `--head-memory-mib` as the training commands do, and refuses
+/// a bound of 0 before the model loads.
+#[test]
+fn eval_refuses_a_head_memory_bound_of_0() {
+    let out = ferrotensor(&[
+        "eval",
+        "--model",
+        "m",
+        "--data",
+        "d",
+        "--head-memory-mib",
+        "0",
+    ]);
+    assert_eq!(out.status.code(), Some(2));
+    let stderr = text(&out.stderr);
+    assert!(stderr.contains("0 is not in 1.."), "{stderr}");
 }
 
 #[test]

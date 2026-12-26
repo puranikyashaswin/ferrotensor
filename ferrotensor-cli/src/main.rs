@@ -692,6 +692,16 @@ struct EvalArgs {
     /// also works; the model then loads in f32.
     #[arg(long, value_name = "FILE")]
     lora: Option<PathBuf>,
+    /// Most GPU memory for the logits of lm_head, counted with a gradient of
+    /// their size as in training. An example that needs more runs the head and
+    /// the loss in chunks, with the same loss.
+    #[arg(
+        long,
+        value_name = "MIB",
+        default_value_t = DEFAULT_HEAD_MEMORY_MIB,
+        value_parser = clap::value_parser!(u64).range(1..)
+    )]
+    head_memory_mib: u64,
     /// Print the result as one JSON object.
     #[arg(long)]
     json: bool,
@@ -1859,7 +1869,8 @@ async fn eval(args: EvalArgs) -> Result<()> {
     let preferences = (args.data.task == Task::Dpo)
         .then(|| dpo::read_records(&args.data))
         .transpose()?;
-    let base = load_base(&args.model, KernelTiming::Off).await?;
+    let mut base = load_base(&args.model, KernelTiming::Off).await?;
+    base.head_memory = head_memory_bytes(args.head_memory_mib);
     if let Some(records) = &preferences {
         return dpo::eval(&args, &base, records);
     }

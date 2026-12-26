@@ -632,7 +632,7 @@ rounded down to a multiple of 64, because a matmul computes 64 rows of output
 at a time: 320 rows at 49,152 classes, and 110 at 151,936. Positions without
 a loss, the prompt of an example and the padding, do not reach the head at
 all. The loss and the gradients are those of the whole computation.
-The flag also bounds the `--eval-data` loss; `eval` uses the default. A larger
+The flag also bounds the `--eval-data` loss, and `eval` takes it too. A larger
 value means fewer, larger chunks and more memory. A value above what the GPU
 can bind is lowered to it.
 
