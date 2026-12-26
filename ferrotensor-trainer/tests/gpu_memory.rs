@@ -97,6 +97,18 @@ fn print(text: &str) {
 #[test]
 #[ignore = "needs a GPU"]
 fn memory_report_adds_up_and_does_not_change_training() {
+    check_memory_report(false);
+}
+
+#[test]
+#[ignore = "needs a GPU"]
+fn memory_report_adds_up_with_the_fused_step() {
+    check_memory_report(true);
+}
+
+/// Trains two steps with the report on and two with it off, with the standard
+/// or the fused optimizer step.
+fn check_memory_report(fused: bool) {
     let dir = TempDir::new("memory");
     write_tiny_llama(dir.path());
     let seq = pattern_sequence();
@@ -129,16 +141,20 @@ fn memory_report_adds_up_and_does_not_change_training() {
     );
     assert!(!load.peak.largest.is_empty());
 
-    // The AdamW moments live in two flat buffers with every tensor padded to
-    // a chunk boundary (see `FlatLayout`), so they are larger than the
-    // adapters; the 16 toy tensors are far smaller than a chunk.
+    // The standard step keeps the AdamW moments in two flat buffers with every
+    // tensor padded to a chunk boundary (see `FlatLayout`), so they are larger
+    // than the adapters; the 16 toy tensors are far smaller than a chunk. The
+    // fused step keeps two buffers of each tensor's own size.
     let sizes: Vec<usize> = params
         .iter()
         .map(|p| p.data.shape.iter().product())
         .collect();
-    let layout = FlatLayout::new(&sizes).expect("fits one buffer");
-    let moments = 2 * f32_bytes(layout.total());
-    let mut trainer_on = trainer(&gpu_on, model, 1e-2);
+    let moments = if fused {
+        2 * sizes.iter().map(|&n| f32_bytes(n)).sum::<u64>()
+    } else {
+        2 * f32_bytes(FlatLayout::new(&sizes).expect("fits one buffer").total())
+    };
+    let mut trainer_on = trainer(&gpu_on, model, 1e-2).with_fused_optim(fused);
     let mut losses_on = Vec::new();
     for step in 1..=2 {
         let stats = trainer_on.train_step(input, target, &params).expect("step");
@@ -169,14 +185,14 @@ fn memory_report_adds_up_and_does_not_change_training() {
         assert!(r.overall_peak_total_bytes >= r.peak_total_bytes);
         assert_eq!(r.live.awaiting_gpu_bytes, 0, "record waits for the GPU");
         assert_eq!(r.pool_cap_bytes, DEFAULT_MAX_POOLED_BYTES);
-        // The peak of this toy model falls in the optimizer step, where the
-        // padded gradient and weight buffers are live with the moments, after
-        // the backward scratch is gone, so scratch is not checked here.
+        // The peak of this toy model can fall in the optimizer step, after the
+        // backward scratch is gone (the standard step has its padded gradient
+        // and weight buffers live there), so scratch is not checked here.
         for c in [MemoryCategory::Activations, MemoryCategory::Loss] {
             assert!(r.peak.category(c).allocated_bytes > 0, "{c:?} at the peak");
         }
-        // Between steps only the weights, adapters and the two flat AdamW
-        // moment buffers stay live.
+        // Between steps only the weights, adapters and the AdamW moments stay
+        // live.
         let live = &r.live;
         assert_eq!(
             live.category(MemoryCategory::BaseWeights).allocated_bytes,
@@ -213,7 +229,7 @@ fn memory_report_adds_up_and_does_not_change_training() {
     let gpu_off = gpu();
     let model = build_model_with(&gpu_off, dir.path(), true);
     let (_, params) = sorted_lora_params(&model);
-    let mut trainer_off = trainer(&gpu_off, model, 1e-2);
+    let mut trainer_off = trainer(&gpu_off, model, 1e-2).with_fused_optim(fused);
     assert!(!gpu_off.ctx.memory().is_detailed());
     let losses_off: Vec<f32> = (0..2)
         .map(|_| {

@@ -17,8 +17,8 @@
 
 use ferrotensor_autograd::{AutogradNode, FlatGrads, LRScheduler, Optimizer, Tensor};
 use ferrotensor_backend::{
-    ComputeEngine, DType, MemoryCategory, UnifiedTensor, WgpuContext, MASKED_CE_SKIP,
-    SUM_SQUARES_CHUNK,
+    with_fused_adamw, ComputeEngine, DType, MemoryCategory, UnifiedTensor, WgpuContext,
+    MASKED_CE_SKIP, SUM_SQUARES_CHUNK,
 };
 use ferrotensor_graph::lfm::Lfm2Model;
 use std::sync::Arc;
@@ -159,6 +159,12 @@ pub struct Trainer {
     /// With deferred readback, the submission that ended the previous
     /// micro-batch's backward pass; the next backward waits for it.
     backward_mark: Option<u64>,
+    /// The choice of [`with_fused_optim`](Self::with_fused_optim); `None`
+    /// follows the accumulation window.
+    fused_optim: Option<bool>,
+    /// Whether the last fused step took every update of the optimizer; `None`
+    /// before the first one.
+    adamw_takes_all: Option<bool>,
 }
 
 /// A sequence's [`StepStats`], with its loss still on the GPU until `rows`
@@ -243,6 +249,8 @@ impl Trainer {
             head_chunk_rows: None,
             dropout_seed: 0,
             defer_loss_readback: false,
+            fused_optim: None,
+            adamw_takes_all: None,
             optimizer_step_count: 0,
             stall_guard: StallGuard::default(),
             skipped_in_a_row: 0,
@@ -305,6 +313,24 @@ impl Trainer {
     pub fn with_grad_accum_steps(mut self, steps: usize) -> Self {
         self.grad_accum_steps = steps.max(1);
         self
+    }
+
+    /// Choose whether AdamW updates run as the fused step
+    /// ([`with_fused_adamw`]): one dispatch per parameter tensor, which
+    /// unscales and clips the gradient as it reads it, with no packed copy of
+    /// the gradients or weights, and the gradients released after the step.
+    /// The default is on when [`grad_accum_steps`](Self::grad_accum_steps)
+    /// is 1. An optimizer with updates of its own takes the standard step
+    /// after its first one.
+    pub fn with_fused_optim(mut self, on: bool) -> Self {
+        self.fused_optim = Some(on);
+        self
+    }
+
+    /// Whether the optimizer step runs as the fused step (see
+    /// [`with_fused_optim`](Self::with_fused_optim)).
+    pub fn uses_fused_optim(&self) -> bool {
+        self.fused_optim.unwrap_or(self.grad_accum_steps == 1)
     }
 
     /// Scale the loss before backward and skip steps whose gradients overflow.
@@ -743,6 +769,30 @@ impl Trainer {
         }
     }
 
+    /// Steps the optimizer with its AdamW updates done by the fused kernel,
+    /// which multiplies each of the `gradients` gradients by `scale`, then
+    /// releases them.
+    fn step_fused(
+        &mut self,
+        train_params: &[Tensor],
+        scale: f32,
+        gradients: usize,
+    ) -> Result<(), TrainError> {
+        let (stepped, taken) = with_fused_adamw(scale, || self.optimizer.try_step(train_params));
+        stepped.map_err(TrainError)?;
+        let all = taken == gradients;
+        self.adamw_takes_all = Some(all);
+        // Only an optimizer replaced since the last step gets here.
+        if !all && scale != 1.0 {
+            return Err(TrainError(format!(
+                "the optimizer sent {taken} of {gradients} gradients through the fused AdamW \
+                 step, so the gradient scale of {scale} did not reach the others"
+            )));
+        }
+        release_updated_gradients(train_params);
+        Ok(())
+    }
+
     /// Sync, unscale, clip and apply the accumulated gradients.
     fn apply_gradients(
         &mut self,
@@ -769,9 +819,18 @@ impl Trainer {
             }
         }
 
+        // The fused step reads each gradient where it lies, so it needs no
+        // packed copy. An optimizer that did not send every update through it
+        // takes the standard step from then on.
+        let fused = self.uses_fused_optim() && self.adamw_takes_all != Some(false);
+
         // One readback serves the scaler and the clip: the scaled norm tells
         // whether anything overflowed, and the norm over S is the true norm.
-        let packed = self.pack_flat_grads(&grads);
+        let packed = if fused {
+            None
+        } else {
+            self.pack_flat_grads(&grads)
+        };
         let scaled_norm = match &packed {
             Some(packed) => flat_grad_norm(packed, &self.ctx, &self.engine),
             None => global_grad_norm(&grads, &self.ctx, &self.engine),
@@ -797,7 +856,10 @@ impl Trainer {
             _ => 1.0,
         };
         let factor = unscale * clip;
-        if factor != 1.0 {
+        // The fused kernel applies the factor as it reads each gradient, once
+        // a first step has shown that it takes every update of this optimizer.
+        let in_kernel = fused && self.adamw_takes_all == Some(true);
+        if factor != 1.0 && !in_kernel {
             match &packed {
                 Some(packed) => {
                     self.engine
@@ -820,12 +882,21 @@ impl Trainer {
             stats.lr = Some(lr);
         }
         {
-            let _tag = self.ctx.memory().scope(MemoryCategory::OptimizerState);
-            let stepped = match &packed {
-                Some(packed) => self.optimizer.step_flat(train_params, packed),
-                None => self.optimizer.try_step(train_params),
-            };
-            stepped.map_err(TrainError)?;
+            let ctx = Arc::clone(&self.ctx);
+            let _tag = ctx.memory().scope(MemoryCategory::OptimizerState);
+            if fused {
+                let gradients = grads.len();
+                // The step releases them; these clones would keep them alive.
+                drop(grads);
+                let scale = if in_kernel { factor } else { 1.0 };
+                self.step_fused(train_params, scale, gradients)?;
+            } else {
+                let stepped = match &packed {
+                    Some(packed) => self.optimizer.step_flat(train_params, packed),
+                    None => self.optimizer.try_step(train_params),
+                };
+                stepped.map_err(TrainError)?;
+            }
         }
         // A fused projection reads an f16 copy of each LoRA `A`; it must
         // follow the step. A model without fused groups does nothing here.
@@ -945,6 +1016,15 @@ impl Trainer {
             None => Labels::Full(targets.as_slice(), masks.as_slice()),
         };
         self.loss_and_step(&out, labels, chunk.len(), false, train_params)
+    }
+}
+
+/// Releases the gradients of an optimizer step whose updates have all been
+/// recorded. The one place the fused step frees them: a release per parameter,
+/// as each update is recorded, replaces this call.
+fn release_updated_gradients(train_params: &[Tensor]) {
+    for param in train_params {
+        param.zero_grad();
     }
 }
 
