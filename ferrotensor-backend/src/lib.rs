@@ -59,6 +59,7 @@ pub use context::{
     PASS_DISPATCHES_ENV, PENDING_OPS_ENV, UNIFORM_PARAMS_ENV, UPLOAD_RELEASE_BYTES,
 };
 pub use device_profile::{CoopGeometry, DeviceProfile};
+pub use engine::with_fused_adamw;
 pub use engine::{
     moe_route, moe_route_skipping, qwen4_index_rope, qwen4_rope_table, AdamParams,
     AttentionOptions, AutotuneReport, ComputeEngine, CopyRange, DeltaCore, DeltaDims, DeltaList,
