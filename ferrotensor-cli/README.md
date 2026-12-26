@@ -596,8 +596,60 @@ and pads little. MLX-LM batches the same way (`iterate_batches` in
   `plan` already sizes its estimate on the longest batch.
 - `--no-length-buckets` brings back the plain shuffle of every earlier
   release. `pretrain`, `--task pretrain` and `--task dpo` always use it, and
-  so does a run of several processes (`--world-size` above 1).
+  so does a run of several processes (`--world-size` above 1). `--pack` and
+  `--curriculum` turn the length buckets off.
 - `eval` scores one example at a time and has no padding to save.
+
+## Packing and curriculum: `--pack`, `--curriculum`
+
+`train`, `finetune` and `pretrain` take both, and both are off by default.
+
+```bash
+ferrotensor finetune --model ./data/models/SmolLM2-135M --data train.jsonl --pack
+ferrotensor finetune --model ./data/models/SmolLM2-135M --data train.jsonl --curriculum
+```
+
+`--pack` lays whole examples end to end into windows of `--seq-len` tokens.
+The model runs a window as one sequence in which every example attends to
+itself alone and starts at position 0, so no pad token is computed and every
+example keeps its own mean loss over its supervised tokens. One boundary
+token stands between two examples: the end token of the one before it, or
+the tokenizer's end token where no template closes it
+(`--no-chat-template`, plain text). It is never a target.
+
+- The oldest example that is not placed yet opens a window, and the 64 after
+  it are tried for the room that is left. Every example is in exactly one
+  window of an epoch. The run seed and the epoch set the order (the
+  curriculum does with `--curriculum`), so a rerun and a `--resume` with the
+  same flags see the same windows.
+- `--batch-size` and `--grad-accum` count windows, so an optimizer step holds
+  more examples than without `--pack`. Each example weighs the same in its
+  step. `--max-steps`, warmup and `--resume` count those steps.
+- A `pack:` line on stderr says how many windows the first epoch has and how
+  full they are. A window that no further example fits is left short, not
+  padded.
+- A packed window runs on the scalar attention kernels and on separate q, k
+  and v projections: the cooperative-matrix attention and the fused q, k and
+  v group take no segment table.
+- Conv models (LFM2) train one sequence at a time. For them `--pack` only
+  changes which examples make a step.
+- `finetune --pack` plans the memory for full windows.
+- `--pack` does not run with `--world-size` above 1.
+
+`--curriculum` orders the data from easy to hard. A row's `difficulty` field
+(`"easy"`, `"medium"`, `"hard"` or 1, 2, 3) is used when it has one; the rows
+without one are ranked by token count and cut into three equal parts. All
+easy rows come first, then the medium ones, then the hard ones, in file order
+inside a class, and each epoch runs that order again. With `--pack` no window
+holds two classes. A `curriculum:` line counts the classes.
+
+Neither flag goes with `--task dpo`, and neither takes a token file (`.bin`),
+which does not say where an example ends. Plain text for
+`train --task pretrain` takes one document a line. `pretrain` needs rows
+(`.json` or `.jsonl` with the keys of
+[the chat rows](#a-chat-model-from-scratch-chat-rows)) in `--data` for either
+flag, and then writes `rows.bin` next to its tokens with the length and
+difficulty of every row.
 
 ## Less GPU memory: `--checkpoint-blocks`
 

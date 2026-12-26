@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- `ferrotensor train`, `finetune` and `pretrain` take `--pack`: whole examples lie end to end in windows of `--seq-len` tokens, with one boundary token between two, and the model runs a window as one sequence in which each example attends only to itself and starts at position 0. No pad token is computed and every example keeps its own loss. It is off by default, and with it `--batch-size` and `--grad-accum` count windows. Conv models (LFM2) keep training one sequence at a time. It does not run with `--task dpo`, with `--world-size` above 1, or on a token file without the row index that `pretrain` writes.
+- `--curriculum` on the same three commands: easy rows first, then medium, then hard, by a `difficulty` field (`"easy"`, `"medium"`, `"hard"` or 1, 2, 3) where a row has one and by token count where it has none.
+- `ferrotensor-backend`: `segment_mask` builds a segment table, which flash attention takes as its mask so that packed sequences stay apart, and `ComputeEngine::rope_segments_to` rotates each row by its place in its own segment.
+- `ferrotensor-graph`: `Lfm2Model::with_segment_attention` runs the sequences of a packed batch as one row, and `segment_attention` reads the setting.
+
 ## [0.7.6] - 2026-12-26
 
 ### Added

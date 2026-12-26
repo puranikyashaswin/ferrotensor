@@ -452,6 +452,11 @@ block checkpointing that fit this machine's GPU memory, prints that plan,
 then trains. `train` sets nothing for you; use it to choose every setting
 by hand.
 
+`--pack` puts several short examples into one window of `--seq-len` tokens,
+each attending only to itself, and `--curriculum` trains easy rows before
+hard ones. Both are off by default
+([CLI docs](ferrotensor-cli/README.md#packing-and-curriculum---pack---curriculum)).
+
 For scripts and coding agents, `plan`, `finetune`, `train`, `pretrain`, `merge`,
 `export-gguf`, `pack`, `eval`, `generate`, `q4-report` and `info` take `--json` and print one JSON object (`chat` prints
 one per reply), and exit codes are the same across commands;
