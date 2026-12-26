@@ -1868,13 +1868,17 @@ fn transposed(values: &[f64], rows: usize, cols: usize) -> Vec<f64> {
 /// sum of what a model with a head of its own, holding the table's transpose,
 /// gives the embedding and that head. With `mixed` that model reads f16
 /// copies of its weights as `--precision f16-mixed` does, so both round the
-/// same matmul inputs. The moments and the update are computed here, in f64;
-/// only the two ordinary gradients come from the library.
+/// same matmul inputs. `decay` is the decoupled weight decay of every weight
+/// of two or more dimensions, `table_decay` that of the table. The moments and
+/// the update are computed here, in f64; only the two ordinary gradients come
+/// from the library.
 fn host_reference(
     init: &Path,
     ids: &[u32],
     lrs: &[f64],
     mixed: bool,
+    decay: f64,
+    table_decay: f64,
 ) -> std::collections::BTreeMap<String, Vec<f64>> {
     use ferrotensor_backend::{ComputeEngine, WgpuContext};
     use std::sync::Arc;
@@ -1952,21 +1956,27 @@ fn host_reference(
                 g.iter_mut().zip(&from_head).for_each(|(g, h)| *g += h);
             }
             let (m, v) = moments.get_mut(name).expect("moments");
+            let wd = if name == TABLE {
+                table_decay
+            } else if params[name].data.shape.len() >= 2 {
+                decay
+            } else {
+                0.0
+            };
             for i in 0..value.len() {
                 m[i] = beta1 * m[i] + (1.0 - beta1) * g[i];
                 v[i] = beta2 * v[i] + (1.0 - beta2) * g[i] * g[i];
                 let m_hat = m[i] / (1.0 - beta1.powi(t));
                 let v_hat = v[i] / (1.0 - beta2.powi(t));
-                value[i] -= lr * m_hat / (v_hat.sqrt() + eps);
+                value[i] -= lr * (m_hat / (v_hat.sqrt() + eps) + wd * value[i]);
             }
         }
     }
     values
 }
 
-/// Holds every trained weight of the tied run in `run` within `tolerance` of
-/// [`host_reference`] stepped `steps` times at the rates the run logged.
-fn assert_matches_host(run: &Path, steps: usize, tolerance: f64, mixed: bool) {
+/// The rates `run` logged, one a step, and the 33 token ids of its window.
+fn rates_and_window(run: &Path, steps: usize) -> (Vec<f64>, Vec<u32>) {
     let lrs: Vec<f64> = std::fs::read_to_string(run.join("metrics.jsonl"))
         .expect("metrics")
         .lines()
@@ -1975,9 +1985,35 @@ fn assert_matches_host(run: &Path, steps: usize, tolerance: f64, mixed: bool) {
     assert_eq!(lrs.len(), steps, "one logged rate a step");
     let tokens = std::fs::read(run.join("tokens.bin")).expect("tokens.bin");
     let words = tokens.as_chunks::<4>().0.iter().take(33);
-    let ids: Vec<u32> = words.map(|&b| u32::from_le_bytes(b)).collect();
+    let ids = words.map(|&b| u32::from_le_bytes(b)).collect();
+    (lrs, ids)
+}
 
-    let want = host_reference(&run.join("init"), &ids, &lrs, mixed);
+/// The largest difference between the weights `got` and the host's `want`.
+fn largest_gap(got: &[f32], want: &[f64]) -> f64 {
+    assert_eq!(got.len(), want.len());
+    let gaps = got
+        .iter()
+        .zip(want)
+        .map(|(&g, &w)| (f64::from(g) - w).abs());
+    gaps.fold(0.0, f64::max)
+}
+
+/// Holds every trained weight of the tied run in `run` within `tolerance` of
+/// [`host_reference`] stepped `steps` times at the rates the run logged.
+fn assert_matches_host(run: &Path, steps: usize, tolerance: f64, mixed: bool) {
+    let (lrs, ids) = rates_and_window(run, steps);
+    let want = host_reference(&run.join("init"), &ids, &lrs, mixed, 0.0, 0.0);
+    assert_weights_match(run, &want, tolerance);
+}
+
+/// Holds every trained weight of the tied run in `run` within `tolerance` of
+/// `want`.
+fn assert_weights_match(
+    run: &Path,
+    want: &std::collections::BTreeMap<String, Vec<f64>>,
+    tolerance: f64,
+) {
     let got = tensors(&run.join("trained_weights.safetensors"));
     assert!(!got.contains_key(HEAD), "the table is saved once");
     assert_eq!(
@@ -1985,11 +2021,7 @@ fn assert_matches_host(run: &Path, steps: usize, tolerance: f64, mixed: bool) {
         want.keys().collect::<Vec<_>>()
     );
     for (name, (_, values)) in &got {
-        let largest = values
-            .iter()
-            .zip(&want[name])
-            .map(|(&g, &w)| (f64::from(g) - w).abs())
-            .fold(0.0f64, f64::max);
+        let largest = largest_gap(values, &want[name]);
         eprintln!("{name}: largest {largest:.2e}");
         assert!(largest <= tolerance, "{name}: {largest:e} from the host");
     }
@@ -2048,6 +2080,88 @@ fn tied_f16_mixed_steps_follow_the_same_reference() {
     // near-zero gradient a whole step whichever way the f16 rounding leaves
     // its sign. Not run on a cooperative-matrix GPU.
     assert_steps_match_the_host("pretrain-tied-f16", "f16-mixed", 2e-5);
+}
+
+/// The shared table is one tensor with one optimizer entry, so weight decay is
+/// taken off it once a step although the step reads it twice. Norm scales are
+/// not decayed.
+#[test]
+#[ignore = "needs a GPU"]
+fn weight_decay_is_taken_off_the_shared_table_once() {
+    let dir = common::TempDir::new("pretrain-tied-decay");
+    let corpus = periodic_corpus(dir.path());
+    let model = dir.path().join("model");
+    // At the rate of 1e-3 a decay of 100 takes a tenth off a weight each step.
+    let mut flags = ONE_WINDOW.to_vec();
+    let at = flags.iter().position(|&flag| flag == "--weight-decay");
+    flags[at.expect("ONE_WINDOW sets it") + 1] = "100";
+    flags.extend(["--max-steps", "3", "--warmup-steps", "1"]);
+    json_of(&pretrain(&corpus, &model, &flags));
+    let (lrs, ids) = rates_and_window(&model, 3);
+    let init = model.join("init");
+    let once = host_reference(&init, &ids, &lrs, false, 100.0, 100.0);
+    assert_weights_match(&model, &once, 2e-5);
+    // Decayed once for each use, the table would lose twice as much. The run
+    // is far from that.
+    let twice = host_reference(&init, &ids, &lrs, false, 100.0, 200.0);
+    let got = tensors(&model.join("trained_weights.safetensors"));
+    let gap = largest_gap(&got[TABLE].1, &twice[TABLE]);
+    eprintln!("the table against twice the decay: {gap:.2e}");
+    assert!(gap > 1e-3, "{gap:e}");
+}
+
+/// With `--no-tie-embeddings` a run is the one made before embeddings were
+/// tied: the same parameters and, step by step, the same loss.
+#[test]
+#[ignore = "needs a GPU"]
+fn without_tying_the_losses_are_those_of_before_the_tie() {
+    // The f32 losses of `pretrain` before the tie (commit 7d64d14a) for these
+    // flags on this text, on software Vulkan; its f16-mixed losses were within
+    // 3e-5 of them. The bound leaves room for the rounding of another GPU. The
+    // tied model is 0.02 off at the first step.
+    const BEFORE: [f64; 12] = [
+        5.542270, 5.405980, 5.222467, 5.049682, 4.907119, 4.779501, 4.699929, 4.627304, 4.570971,
+        4.530491, 4.513420, 4.488089,
+    ];
+    let dir = common::TempDir::new("pretrain-as-before-the-tie");
+    let corpus = dir.path().join("corpus.txt");
+    std::fs::write(&corpus, SENTENCE.repeat(100)).expect("write corpus");
+    for precision in ["f32", "f16-mixed"] {
+        let model = dir.path().join(precision);
+        let flags = [
+            "--no-tie-embeddings",
+            "--precision",
+            precision,
+            "--max-steps",
+            "12",
+            "--warmup-steps",
+            "2",
+            "--log-every",
+            "1",
+            "--batch-size",
+            "4",
+            "--seed",
+            "7",
+        ];
+        let summary = json_of(&pretrain(&corpus, &model, &flags));
+        assert_eq!(
+            summary["parameters"],
+            2 * 259 * 64 + 2 * (4 * 64 * 64 + 3 * 256 * 64 + 2 * 64) + 64
+        );
+        let losses: Vec<f64> = std::fs::read_to_string(model.join("metrics.jsonl"))
+            .expect("metrics")
+            .lines()
+            .filter_map(|line| serde_json::from_str::<Value>(line).expect("json")["loss"].as_f64())
+            .collect();
+        assert_eq!(losses.len(), BEFORE.len());
+        for (step, (got, want)) in losses.iter().zip(BEFORE).enumerate() {
+            assert!(
+                (got - want).abs() <= 1e-3,
+                "{precision}, step {}: {got} against {want}",
+                step + 1
+            );
+        }
+    }
 }
 
 /// One table is saved, config.json says so, the optimizer holds one state for
