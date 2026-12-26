@@ -26,7 +26,9 @@ use ferrotensor_trainer::data::{
     BYTE_ORDER_MARK,
 };
 use ferrotensor_trainer::merge::MERGED_WEIGHTS_FILE;
-use ferrotensor_trainer::pretrain::{write_hf_weights, write_random_llama, LlamaSize};
+use ferrotensor_trainer::pretrain::{
+    write_hf_weights, write_random_llama, write_random_tied_llama, LlamaSize,
+};
 use std::collections::HashMap;
 use std::fs::{self, File};
 use std::io::{BufRead as _, BufReader, BufWriter, Write as _};
@@ -256,7 +258,8 @@ pub struct PretrainArgs {
     /// --layers, --hidden, --heads and --mlp-hidden for the vocabulary (head
     /// size 64, MLP 8/3 of the width, the layer count that lands closest) and
     /// prints the result; conflicts with those four flags. The count includes
-    /// the embedding and the head and is kept within 5 percent of SIZE; when
+    /// the embedding table (and the head's own with --no-tie-embeddings) and
+    /// is kept within 5 percent of SIZE; when
     /// the vocabulary makes that impossible the run exits with 2 and the
     /// message names the smallest count, which a smaller --vocab-size lowers.
     #[arg(
@@ -266,6 +269,13 @@ pub struct PretrainArgs {
         conflicts_with_all = ["layers", "hidden", "heads", "mlp_hidden"]
     )]
     params: Option<usize>,
+    /// Give the output head a weight table of its own. By default the head
+    /// and the token embedding are one table: it trains on the sum of both
+    /// gradients, takes one optimizer state, is saved once, and config.json
+    /// says `tie_word_embeddings`. --resume keeps what the run it continues
+    /// was started with.
+    #[arg(long)]
+    no_tie_embeddings: bool,
     /// Decoder blocks.
     #[arg(long, default_value_t = 4)]
     layers: usize,
@@ -459,12 +469,19 @@ impl Shape {
 /// between two layer counts of the narrowest widths. The message names the
 /// nearest count and the smallest count that can be built.
 // The count is [`LlamaSize::parameters`], which holds the embedding and the output head (2 x vocab
-// x hidden) before any layer. The widths are the multiples of 64 from 128 to 2048, tried from the
+// x hidden) before any layer; with tied embeddings it is [`LlamaSize::tied_parameters`], which
+// holds one table. The widths are the multiples of 64 from 128 to 2048, tried from the
 // one nearest to cbrt(target / 0.1875) outwards (the smaller on a tie). At each width the MLP is
 // 8/3 of it, rounded to a multiple of 64, and the layer count (at least 2) is the one whose count
 // is nearest to `target`, the smaller on a tie. The first width whose count is within the tolerance
 // wins.
 pub(crate) fn shape_for_params(target: usize, vocab: usize) -> std::result::Result<Shape, String> {
+    shape_for(target, vocab, false)
+}
+
+/// [`shape_for_params`] for a model with a head of its own, or with tied
+/// embeddings.
+fn shape_for(target: usize, vocab: usize, tied: bool) -> std::result::Result<Shape, String> {
     let unit = PARAMS_HEAD_SIZE as f64;
     let ideal = (target as f64 / PARAMS_WIDTH_DIVISOR).cbrt();
     let shape_at = |hidden: usize, layers: usize| Shape {
@@ -473,7 +490,7 @@ pub(crate) fn shape_for_params(target: usize, vocab: usize) -> std::result::Resu
         heads: hidden / PARAMS_HEAD_SIZE,
         mlp_hidden: ((hidden as f64 * 8.0 / 3.0 / unit).round() as usize) * PARAMS_HEAD_SIZE,
     };
-    let count = |shape: Shape| shape.size(1, vocab).parameters();
+    let count = |shape: Shape| parameter_count(&shape.size(1, vocab), tied);
     let mut widths: Vec<usize> = PARAMS_HIDDEN_RANGE.step_by(PARAMS_HEAD_SIZE).collect();
     widths.sort_by(|a, b| {
         let distance = |w: &usize| (*w as f64 - ideal).abs();
@@ -812,33 +829,58 @@ fn check_head_size(hidden: usize, heads: usize) -> Result<()> {
     Ok(())
 }
 
+/// The weights of a model of `size`, the embedding table counted once when
+/// it is also the head.
+fn parameter_count(size: &LlamaSize, tied: bool) -> usize {
+    if tied {
+        size.tied_parameters()
+    } else {
+        size.parameters()
+    }
+}
+
 /// The model `args` asks for with `--data` read in `mode`, or the flag that is
 /// out of range.
 fn model_size(args: &PretrainArgs, mode: DataMode) -> Result<LlamaSize> {
     let vocab = vocab_size(args, mode)?;
-    shape_of(
+    size_of(
         args.params,
         [args.layers, args.hidden, args.heads],
         args.mlp_hidden,
         args.context,
         vocab,
+        !args.no_tie_embeddings,
     )
 }
 
 /// The model that `--params`, or `--layers`, `--hidden`, `--heads` and
-/// `--mlp-hidden`, ask for at `vocab` tokens.
+/// `--mlp-hidden`, ask for at `vocab` tokens, with tied embeddings as
+/// `pretrain` builds it by default.
 pub(crate) fn shape_of(
+    params: Option<usize>,
+    dims: [usize; 3],
+    mlp_hidden: Option<usize>,
+    context: usize,
+    vocab: usize,
+) -> Result<LlamaSize> {
+    size_of(params, dims, mlp_hidden, context, vocab, true)
+}
+
+/// [`shape_of`], tied or not: `--params` counts the embedding table once when
+/// it is also the head.
+fn size_of(
     params: Option<usize>,
     [layers, hidden, heads]: [usize; 3],
     mlp_hidden: Option<usize>,
     context: usize,
     vocab: usize,
+    tied: bool,
 ) -> Result<LlamaSize> {
     if let Some(target) = params {
         if context == 0 {
             return Err(unmet("--context must be positive"));
         }
-        let shape = shape_for_params(target, vocab).map_err(unmet)?;
+        let shape = shape_for(target, vocab, tied).map_err(unmet)?;
         check_head_size(shape.hidden, shape.heads)?;
         return Ok(shape.size(context, vocab));
     }
@@ -1040,6 +1082,8 @@ fn train_args(args: &PretrainArgs, seq_len: usize, settings: &Settings) -> Train
         memory_report: None,
         profile: false,
         json: args.json,
+        // The builder shares the head only when `init/` holds none.
+        shared_head: true,
     }
 }
 
@@ -1060,11 +1104,41 @@ fn check_memory(args: &PretrainArgs, size: &LlamaSize, seq_len: usize) -> Result
     }
 }
 
+/// Whether the run whose first model is in `init_dir` ties its embeddings;
+/// `None` when there is no `config.json` to say.
+///
+/// # Errors
+/// When `config.json` is there and cannot be read or parsed.
+fn saved_tie(init_dir: &Path) -> Result<Option<bool>> {
+    let path = init_dir.join("config.json");
+    let text = match fs::read_to_string(&path) {
+        Ok(text) => text,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(format!("cannot read {}: {e}", path.display()).into()),
+    };
+    let config: serde_json::Value =
+        serde_json::from_str(&text).map_err(|e| format!("{}: {e}", path.display()))?;
+    Ok(config["tie_word_embeddings"].as_bool())
+}
+
 /// Runs `ferrotensor pretrain`: writes the tokenizer, `config.json` and a
 /// random model in [`INIT_DIR`] (unless resuming), encodes the corpus,
 /// trains, and exports the trained weights as `model.safetensors`.
 pub async fn run(mut args: PretrainArgs) -> Result<()> {
     check_adam_beta2(args.adam_beta2)?;
+    // A resume keeps the tie of the run it continues, which also decides what
+    // `--params` builds.
+    if args.resume {
+        if let Some(tied) = saved_tie(&args.out.join(INIT_DIR))? {
+            if tied == args.no_tie_embeddings {
+                eprintln!(
+                    "note: --resume keeps the saved run's embeddings, which are {}",
+                    if tied { "tied" } else { "not tied" }
+                );
+            }
+            args.no_tie_embeddings = !tied;
+        }
+    }
     // Everything up to the memory decision comes from the flags alone.
     let flag_size = model_size(&args, DataMode::Text)?;
     let seq_len = args.seq_len.unwrap_or(args.context);
@@ -1104,7 +1178,7 @@ pub async fn run(mut args: PretrainArgs) -> Result<()> {
     if args.params.is_some() {
         eprintln!(
             "{} parameters: {} layers, hidden {}, {} heads, MLP {}",
-            with_commas(size.parameters()),
+            with_commas(parameter_count(&size, !args.no_tie_embeddings)),
             size.layers,
             size.hidden,
             size.heads,
@@ -1411,17 +1485,23 @@ fn write_initial_model(args: &PretrainArgs, size: &LlamaSize, tokenizer: &str) -
     for dir in [&args.out, &init_dir] {
         fs::write(dir.join("tokenizer.json"), tokenizer)?;
     }
-    write_random_llama(&init_dir, size, args.seed)?;
+    let tied = !args.no_tie_embeddings;
+    if tied {
+        write_random_tied_llama(&init_dir, size, args.seed)?;
+    } else {
+        write_random_llama(&init_dir, size, args.seed)?;
+    }
     fs::copy(init_dir.join("config.json"), args.out.join("config.json"))?;
     eprintln!(
-        "init:   {} parameters ({} layers, hidden {}, {} heads, mlp {}, context {}, vocab {}), seed {}",
-        size.parameters(),
+        "init:   {} parameters ({} layers, hidden {}, {} heads, mlp {}, context {}, vocab {}{}), seed {}",
+        with_commas(parameter_count(size, tied)),
         size.layers,
         size.hidden,
         size.heads,
         size.mlp_hidden,
         size.context,
         size.vocab,
+        if tied { ", tied embeddings" } else { "" },
         args.seed
     );
     Ok(())
@@ -2199,11 +2279,29 @@ mod tests {
         plan_settings(&args, &size, 512, None, budget)
     }
 
+    /// Tied, the default, `--params` picks one block more at 1b and at 2b than
+    /// with a head of its own. 1b: 28 x (4 x 1728^2 + 3 x 1728 x 4608 + 2 x
+    /// 1728) + 8192 x 1728 + 1728. 2b: 40 x (4 x 2048^2 + 3 x 2048 x 5440 + 2 x
+    /// 2048) + 8192 x 2048 + 2048.
+    #[test]
+    fn a_params_size_counts_the_tied_table_once() {
+        for (params, layers, parameters) in [("1b", 28, 1_017_544_896), ("2b", 40, 2_024_966_144)] {
+            let tied = parse(&params_flags(params, &[]));
+            let size = model_size(&tied, DataMode::Text).expect("shape");
+            assert_eq!(size.layers, layers, "{params}");
+            assert_eq!(parameter_count(&size, true), parameters, "{params}");
+            let untied = parse(&params_flags(params, &["--no-tie-embeddings"]));
+            let size = model_size(&untied, DataMode::Text).expect("shape");
+            assert_eq!(size.layers, layers - 1, "{params}");
+        }
+    }
+
     /// The 2b shape at vocabulary 8192 has 1,991,538,688 parameters: 31,864,619,008
     /// bytes, 30,388.5 MiB, against a budget of 24,000.
     #[test]
     fn a_floor_over_the_budget_is_refused_with_the_need_the_budget_its_source_and_a_shape() {
-        let error = settings_for(&params_flags("2b", &[]), &user_budget(24_000))
+        let flags = params_flags("2b", &["--no-tie-embeddings"]);
+        let error = settings_for(&flags, &user_budget(24_000))
             .expect_err("30,389 MiB does not fit 24,000 MiB")
             .to_string();
         for part in [
@@ -2221,7 +2319,7 @@ mod tests {
     #[test]
     fn a_floor_over_the_budget_and_a_zero_batch_still_refuse_the_floor_first() {
         let error = settings_for(
-            &params_flags("2b", &["--batch-size", "0"]),
+            &params_flags("2b", &["--no-tie-embeddings", "--batch-size", "0"]),
             &user_budget(24_000),
         )
         .expect_err("the floor does not fit")
@@ -2231,15 +2329,16 @@ mod tests {
 
     #[test]
     fn a_floor_under_the_budget_passes_and_force_passes_a_refusal() {
-        let fits = settings_for(&params_flags("1b", &[]), &user_budget(24_000)).expect("fits");
+        let untied = params_flags("1b", &["--no-tie-embeddings"]);
+        let fits = settings_for(&untied, &user_budget(24_000)).expect("fits");
         // No adapter here, so the wider margin of an unmeasured backend: the
         // run fits with checkpointing and the whole batch.
         assert_eq!(
             (fits.batch_size, fits.grad_accum, fits.checkpoint_blocks),
             (8, 1, true)
         );
-        let forced = settings_for(&params_flags("2b", &["--force"]), &user_budget(24_000))
-            .expect("--force goes on");
+        let flags = params_flags("2b", &["--no-tie-embeddings", "--force"]);
+        let forced = settings_for(&flags, &user_budget(24_000)).expect("--force goes on");
         assert_eq!(
             (
                 forced.batch_size,

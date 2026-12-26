@@ -484,23 +484,23 @@ fn plan_pretrain(params: &str, memory_mib: &str) -> Output {
 }
 
 /// `plan --task pretrain` reports what `pretrain` would choose, without a GPU
-/// run. The 100m preset is the measured shape E: 10 layers of 832, whose
-/// estimate at batch 8 is 4,403 MiB.
+/// run. The 100m preset with tied embeddings is 11 layers of 832, one more
+/// than without, whose estimate at batch 8 is 4,744 MiB.
 #[test]
 fn plan_task_pretrain_reports_the_100m_preset_at_two_budgets() {
     for budget in ["23028", "8192"] {
         let out = plan_pretrain("100m", budget);
         let plan = json_of(&out);
         assert_eq!(plan["task"], "pretrain");
-        assert_eq!(plan["parameters"], 97_248_320);
-        assert_eq!(plan["shape"]["layers"], 10);
+        assert_eq!(plan["parameters"], 98_794_176);
+        assert_eq!(plan["shape"]["layers"], 11);
         assert_eq!(plan["shape"]["hidden"], 832);
         assert_eq!(plan["shape"]["mlp_hidden"], 2240);
         assert_eq!(plan["chosen"]["batch_size"], 8);
         assert_eq!(plan["chosen"]["seq_len"], 512);
         assert_eq!(plan["chosen"]["checkpoint_blocks"], false);
         assert_eq!(plan["grad_accum"], 1);
-        assert_eq!(plan["estimated_peak_mib"], 4403);
+        assert_eq!(plan["estimated_peak_mib"], 4744);
         assert_eq!(plan["fits"], true);
         assert_eq!(plan["budget_mib"].to_string(), budget);
         assert_eq!(
@@ -522,8 +522,8 @@ fn plan_task_pretrain_splits_the_1b_step_and_refuses_a_small_budget() {
         assert_eq!(plan["chosen"]["batch_size"], 1);
         assert_eq!(plan["grad_accum"], 8);
         assert_eq!(plan["chosen"]["checkpoint_blocks"], false);
-        assert_eq!(plan["estimated_peak_mib"], 18_125);
-        assert_eq!(plan["needed_budget_mib"], 22_194);
+        assert_eq!(plan["estimated_peak_mib"], 18_759);
+        assert_eq!(plan["needed_budget_mib"], 22_957);
         assert_eq!(plan["fits"], true);
     }
     let out = plan_pretrain("1b", "8192");
@@ -811,11 +811,11 @@ fn pretrain_learns_a_repeated_sentence_and_the_directory_reloads() {
             "25",
         ],
     ));
-    // 259 x 64 twice; per block four 64 x 64, three 256 x 64 and two norms
-    // of 64; the final norm.
+    // 259 x 64 once, the embedding being the head; per block four 64 x 64,
+    // three 256 x 64 and two norms of 64; the final norm.
     assert_eq!(
         summary["parameters"],
-        2 * 259 * 64 + 2 * (4 * 64 * 64 + 3 * 256 * 64 + 2 * 64) + 64
+        259 * 64 + 2 * (4 * 64 * 64 + 3 * 256 * 64 + 2 * 64) + 64
     );
     assert_eq!(summary["vocab_size"], 259);
     assert_eq!(summary["tokenizer"], "byte");
@@ -1120,10 +1120,10 @@ fn pretrain_with_muon_lowers_the_loss() {
     let summary = json_of(&run);
     assert_eq!(summary["optimizer"], "muon");
     // Per block the four attention and three MLP projections are matrices:
-    // 2 blocks give 14. The embedding, the output head, two norms per block
-    // and the final norm stay with AdamW: 7 tensors.
+    // 2 blocks give 14. The embedding table (also the head), two norms per
+    // block and the final norm stay with AdamW: 6 tensors.
     assert!(
-        stderr.contains("optimizer: muon on 14 projection matrices, adamw on 7 other tensors"),
+        stderr.contains("optimizer: muon on 14 projection matrices, adamw on 6 other tensors"),
         "{stderr}"
     );
     let first = summary["first_loss"].as_f64().expect("first loss");
@@ -1684,4 +1684,432 @@ fn pretrain_on_conversation_rows_trains_every_assistant_turn() {
     let replies = chat_replies(&model, "hi\nwho are you?\n");
     eprintln!("conversation replies: {replies:?}");
     assert_eq!(replies, ["hello there", "i am ferro"]);
+}
+
+// Tied embeddings, the default: one table is the token embedding and the head.
+
+/// Every window of 33 tokens taken at a stride of 32 from this text is the
+/// same, so the order of the data does not change a step.
+const PERIODIC: &str = "abcd";
+const TABLE: &str = "model.embed_tokens.weight";
+const HEAD: &str = "lm_head.weight";
+
+/// A run whose steps a host can follow: one window a step, no clipping.
+const ONE_WINDOW: &[&str] = &[
+    "--seq-len",
+    "33",
+    "--batch-size",
+    "1",
+    "--grad-accum",
+    "1",
+    "--grad-clip",
+    "1e9",
+    "--lr",
+    "1e-3",
+    "--weight-decay",
+    "0",
+    "--adam-beta2",
+    "0.999",
+    "--log-every",
+    "1",
+    "--seed",
+    "3",
+];
+
+fn periodic_corpus(dir: &Path) -> std::path::PathBuf {
+    let corpus = dir.join("corpus.txt");
+    std::fs::write(&corpus, PERIODIC.repeat(200)).expect("write corpus");
+    corpus
+}
+
+/// A `pretrain` run with [`ONE_WINDOW`] and `extra`, which must succeed.
+fn one_window_run(corpus: &Path, out: &Path, extra: &[&str]) -> Value {
+    let mut flags = ONE_WINDOW.to_vec();
+    flags.extend_from_slice(extra);
+    json_of(&pretrain(corpus, out, &flags))
+}
+
+fn tensors(path: &Path) -> std::collections::BTreeMap<String, (Vec<usize>, Vec<f32>)> {
+    let bytes = std::fs::read(path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+    safetensors::SafeTensors::deserialize(&bytes)
+        .expect("safetensors")
+        .tensors()
+        .into_iter()
+        .map(|(name, view)| {
+            assert_eq!(view.dtype(), safetensors::Dtype::F32, "{name}");
+            let values = view
+                .data()
+                .chunks_exact(4)
+                .map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+                .collect();
+            (name, (view.shape().to_vec(), values))
+        })
+        .collect()
+}
+
+fn tied_in_config(dir: &Path) -> bool {
+    let text = std::fs::read_to_string(dir.join("config.json")).expect("config");
+    let config: Value = serde_json::from_str(&text).expect("json");
+    config["tie_word_embeddings"].as_bool().expect("the flag")
+}
+
+fn transposed(values: &[f64], rows: usize, cols: usize) -> Vec<f64> {
+    assert_eq!(values.len(), rows * cols);
+    (0..cols)
+        .flat_map(|c| (0..rows).map(move |r| values[r * cols + c]))
+        .collect()
+}
+
+/// The weights `steps` AdamW steps give when the gradient of the table is the
+/// sum of what a model with a head of its own, holding the table's transpose,
+/// gives the embedding and that head. The moments and the update are computed
+/// here, in f64; only the two ordinary gradients come from the library.
+fn host_reference(
+    init: &Path,
+    ids: &[u32],
+    lrs: &[f64],
+) -> std::collections::BTreeMap<String, Vec<f64>> {
+    use ferrotensor_backend::{ComputeEngine, WgpuContext};
+    use std::sync::Arc;
+
+    let ctx = Arc::new(pollster::block_on(WgpuContext::new()));
+    let engine = Arc::new(ComputeEngine::new(&ctx));
+    let config =
+        ferrotensor_loader::ModelLoader::load_config(init.join("config.json")).expect("config");
+    let mut weights = ferrotensor_loader::WeightsContext::new();
+    weights.load_model_dir(init).expect("weights");
+    let model = ferrotensor_graph::model_builder::Lfm2ModelBuilder::new(
+        ctx.clone(),
+        engine.clone(),
+        &weights,
+        config,
+    )
+    .with_trainable_base(true)
+    .build()
+    .expect("build")
+    .with_trainable_base_weights(|_| true)
+    .expect("every weight trains");
+    let params = model.named_params();
+    assert!(params.contains_key(HEAD), "the reference has its own head");
+    let read = |t: &ferrotensor_backend::UnifiedTensor| -> Vec<f64> {
+        pollster::block_on(t.to_vec(&ctx))
+            .expect("readback")
+            .into_iter()
+            .map(f64::from)
+            .collect()
+    };
+    let shape = params[TABLE].data.shape.clone();
+    let (vocab, hidden) = (shape[0], shape[1]);
+    let mut values: std::collections::BTreeMap<String, Vec<f64>> = params
+        .iter()
+        .filter(|(name, _)| name.as_str() != HEAD)
+        .map(|(name, t)| (name.clone(), read(&t.data)))
+        .collect();
+    let mut moments: std::collections::BTreeMap<String, (Vec<f64>, Vec<f64>)> = values
+        .iter()
+        .map(|(name, v)| (name.clone(), (vec![0.0; v.len()], vec![0.0; v.len()])))
+        .collect();
+    let (inputs, targets) = (&ids[..ids.len() - 1], &ids[1..]);
+    let (beta1, beta2, eps) = (0.9f64, 0.999f64, 1e-8f64);
+    for (step, &lr) in lrs.iter().enumerate() {
+        for (name, tensor) in &params {
+            let now = if name == HEAD {
+                transposed(&values[TABLE], vocab, hidden)
+            } else {
+                values[name].clone()
+            };
+            let bytes: Vec<u8> = now.iter().flat_map(|&v| (v as f32).to_le_bytes()).collect();
+            tensor.data.write_data(&ctx, &bytes);
+            *tensor.grad.borrow_mut() = None;
+        }
+        let logits = model.forward_batch(&engine, &[inputs]);
+        let loss = ferrotensor_trainer::masked_cross_entropy_batch(
+            &logits,
+            targets,
+            &vec![1; targets.len()],
+            1,
+            &engine,
+        )
+        .expect("loss");
+        loss.tensor.backward(&engine);
+        let grad = |name: &str| read(params[name].grad.borrow().as_ref().expect("a gradient"));
+        let from_head = transposed(&grad(HEAD), hidden, vocab);
+        let t = step as i32 + 1;
+        for (name, value) in &mut values {
+            let mut g = grad(name);
+            if name == TABLE {
+                g.iter_mut().zip(&from_head).for_each(|(g, h)| *g += h);
+            }
+            let (m, v) = moments.get_mut(name).expect("moments");
+            for i in 0..value.len() {
+                m[i] = beta1 * m[i] + (1.0 - beta1) * g[i];
+                v[i] = beta2 * v[i] + (1.0 - beta2) * g[i] * g[i];
+                let m_hat = m[i] / (1.0 - beta1.powi(t));
+                let v_hat = v[i] / (1.0 - beta2.powi(t));
+                value[i] -= lr * m_hat / (v_hat.sqrt() + eps);
+            }
+        }
+    }
+    values
+}
+
+/// Holds the trained weights of the tied run in `run` against
+/// [`host_reference`] stepped `steps` times at the rates the run logged: at
+/// most `share` of all weights further than `tolerance` from it.
+fn assert_matches_host(run: &Path, steps: usize, tolerance: f64, share: f64) {
+    let lrs: Vec<f64> = std::fs::read_to_string(run.join("metrics.jsonl"))
+        .expect("metrics")
+        .lines()
+        .filter_map(|line| serde_json::from_str::<Value>(line).expect("json")["lr"].as_f64())
+        .collect();
+    assert_eq!(lrs.len(), steps, "one logged rate a step");
+    let ids: Vec<u32> = std::fs::read(run.join("tokens.bin"))
+        .expect("tokens.bin")
+        .chunks_exact(4)
+        .take(33)
+        .map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+        .collect();
+
+    let want = host_reference(&run.join("init"), &ids, &lrs);
+    let got = tensors(&run.join("trained_weights.safetensors"));
+    assert!(!got.contains_key(HEAD), "the table is saved once");
+    assert_eq!(
+        got.keys().collect::<Vec<_>>(),
+        want.keys().collect::<Vec<_>>()
+    );
+    let (mut far, mut all) = (0usize, 0usize);
+    for (name, (_, values)) in &got {
+        let gaps = values
+            .iter()
+            .zip(&want[name])
+            .map(|(&g, &w)| (f64::from(g) - w).abs());
+        let here = gaps.clone().filter(|&gap| gap > tolerance).count();
+        let largest = gaps.fold(0.0f64, f64::max);
+        eprintln!("{name}: largest {largest:.2e}, {here} of {}", values.len());
+        far += here;
+        all += values.len();
+    }
+    assert!(
+        far as f64 <= share * all as f64,
+        "{far} of {all} weights differ"
+    );
+}
+
+/// Three steps of a new `pretrain` run with `precision`, held against the
+/// host by [`assert_matches_host`].
+fn assert_steps_match_the_host(tag: &str, precision: &str, tolerance: f64, share: f64) {
+    let dir = common::TempDir::new(tag);
+    let corpus = periodic_corpus(dir.path());
+    let model = dir.path().join("model");
+    let summary = one_window_run(
+        &corpus,
+        &model,
+        &[
+            "--precision",
+            precision,
+            "--max-steps",
+            "3",
+            "--warmup-steps",
+            "1",
+        ],
+    );
+    assert_eq!(summary["precision"], precision);
+    assert_eq!(summary["steps"], 3);
+    assert_matches_host(&model, 3, tolerance, share);
+    // The table moved far more than the tolerance, so it was trained.
+    let got = tensors(&model.join("trained_weights.safetensors"));
+    let start = tensors(&model.join("init").join("model.safetensors"));
+    let moved = got[TABLE]
+        .1
+        .iter()
+        .zip(&start[TABLE].1)
+        .fold(0.0f32, |m, (a, b)| m.max((a - b).abs()));
+    assert!(
+        moved > 1e-3 && f64::from(moved) > 5.0 * tolerance,
+        "moved {moved}"
+    );
+}
+
+#[test]
+#[ignore = "needs a GPU"]
+fn tied_steps_equal_a_host_adamw_on_the_summed_gradient() {
+    // A step is about the learning rate, 1e-3, in each entry: every weight
+    // within 2 percent of one.
+    assert_steps_match_the_host("pretrain-tied-host", "f32", 2e-5, 0.0);
+}
+
+#[test]
+#[ignore = "needs a GPU"]
+fn tied_f16_mixed_steps_follow_the_same_reference() {
+    // The matmuls round to f16, and AdamW gives a weight whose gradient is
+    // near zero a whole step whichever way the rounding leaves its sign:
+    // 0.04 percent of the table was more than 10 percent of a step off on
+    // software Vulkan. A head left out of the table's gradient, or a table
+    // stepped twice, moves nearly every row wrongly.
+    assert_steps_match_the_host("pretrain-tied-f16", "f16-mixed", 1e-4, 0.01);
+}
+
+/// One table is saved, config.json says so, the optimizer holds one state for
+/// it, and the exported directory gives the loss of the trained weights.
+#[test]
+#[ignore = "needs a GPU"]
+fn a_tied_run_saves_one_table_and_one_optimizer_state_for_it() {
+    let dir = common::TempDir::new("pretrain-tied-files");
+    let corpus = periodic_corpus(dir.path());
+    let model = dir.path().join("model");
+    let summary = one_window_run(&corpus, &model, &["--max-steps", "3"]);
+    let untied = dir.path().join("untied");
+    let other = one_window_run(
+        &corpus,
+        &untied,
+        &["--max-steps", "3", "--no-tie-embeddings"],
+    );
+    let blocks = 2 * (4 * 64 * 64 + 3 * 256 * 64 + 2 * 64) + 64;
+    assert_eq!(summary["parameters"], 259 * 64 + blocks);
+    assert_eq!(other["parameters"], 2 * 259 * 64 + blocks);
+
+    for (run, tied) in [(&model, true), (&untied, false)] {
+        for place in [run.clone(), run.join("init")] {
+            assert_eq!(tied_in_config(&place), tied, "{}", place.display());
+            let saved = tensors(&place.join("model.safetensors"));
+            assert_eq!(saved.contains_key(HEAD), !tied, "{}", place.display());
+            assert_eq!(saved[TABLE].0, [259, 64]);
+        }
+        let trained = tensors(&run.join("trained_weights.safetensors"));
+        assert_eq!(trained.contains_key(HEAD), !tied);
+        // The exported file holds the table as trained.
+        assert_eq!(
+            tensors(&run.join("model.safetensors"))[TABLE],
+            trained[TABLE]
+        );
+        let bytes = std::fs::read(run.join("trained_weights.safetensors.state.safetensors"))
+            .expect("optimizer moments");
+        let moments = safetensors::SafeTensors::deserialize(&bytes).expect("safetensors");
+        let names: Vec<&str> = moments.names().into_iter().map(String::as_str).collect();
+        // Two moments for each saved tensor.
+        assert_eq!(names.len(), 2 * trained.len());
+        assert_eq!(names.iter().filter(|n| n.ends_with(TABLE)).count(), 2);
+        assert_eq!(
+            names.iter().filter(|n| n.ends_with(HEAD)).count(),
+            if tied { 0 } else { 2 }
+        );
+
+        let tokens = run.join("tokens.bin");
+        let eval = |at: &Path, extra: &[&str]| {
+            let mut args = vec![
+                "eval",
+                "--model",
+                s(at),
+                "--data",
+                s(&tokens),
+                "--task",
+                "pretrain",
+                "--seq-len",
+                "33",
+                "--max-samples",
+                "4",
+                "--f32-weights",
+                "--json",
+            ];
+            args.extend_from_slice(extra);
+            json_of(&ferrotensor(&args))["loss"]
+                .as_f64()
+                .expect("eval loss")
+        };
+        let exported = eval(run, &[]);
+        let weights = run.join("trained_weights.safetensors");
+        // Onto the first model, so that a weight left unrestored shows.
+        let restored = eval(&run.join("init"), &["--lora", s(&weights)]);
+        assert!(
+            (exported - restored).abs() < 1e-5,
+            "tied {tied}: exported {exported}, restored {restored}"
+        );
+        assert!((exported - eval(&run.join("init"), &[])).abs() > 1e-3);
+    }
+}
+
+/// A resume keeps the tie of the run it continues, whatever the flag says. A
+/// tied resume ends where a host AdamW that never stopped does, so the table's
+/// moments and the step count came back with it; `train --resume` of the same
+/// checkpoint gives the same weights.
+#[test]
+#[ignore = "needs a GPU"]
+fn a_tied_resume_continues_one_table_and_train_resume_does_too() {
+    let dir = common::TempDir::new("pretrain-tied-resume");
+    let corpus = periodic_corpus(dir.path());
+    let model = dir.path().join("model");
+    let flags = |max: &'static str| ["--warmup-steps", "1", "--max-steps", max];
+    one_window_run(&corpus, &model, &flags("2"));
+
+    let by_train = dir.path().join("by-train");
+    let out = ferrotensor(&[
+        "train",
+        "--model",
+        s(&model.join("init")),
+        "--data",
+        s(&model.join("tokens.bin")),
+        "--task",
+        "pretrain",
+        "--train-modules",
+        "full",
+        "--f32-weights",
+        "--resume",
+        s(&model.join("trained_weights.safetensors")),
+        "--out",
+        s(&by_train),
+        "--seq-len",
+        "33",
+        "--batch-size",
+        "1",
+        "--grad-accum",
+        "1",
+        "--grad-clip",
+        "1e9",
+        "--lr",
+        "1e-3",
+        "--weight-decay",
+        "0",
+        "--adam-beta2",
+        "0.999",
+        "--seed",
+        "3",
+        "--warmup-steps",
+        "1",
+        "--max-steps",
+        "4",
+    ]);
+    assert!(out.status.success(), "{}", text(&out.stderr));
+
+    let summary = one_window_run(
+        &corpus,
+        &model,
+        &[&flags("4")[..], &["--resume", "--no-tie-embeddings"]].concat(),
+    );
+    assert_eq!(summary["steps"], 4);
+    assert!(tied_in_config(&model), "the saved run decides the tie");
+    assert_matches_host(&model, 4, 2e-5, 0.0);
+    let resumed = tensors(&model.join("trained_weights.safetensors"));
+    let trained = tensors(&by_train.join("trained_weights.safetensors"));
+    assert!(trained == resumed, "train --resume: the weights differ");
+}
+
+/// A run saved with a head of its own, as every run before the tie was, goes
+/// on with one when resumed without `--no-tie-embeddings`.
+#[test]
+#[ignore = "needs a GPU"]
+fn an_untied_run_resumes_untied_without_the_flag() {
+    let dir = common::TempDir::new("pretrain-untied-resume");
+    let corpus = periodic_corpus(dir.path());
+    let model = dir.path().join("model");
+    one_window_run(
+        &corpus,
+        &model,
+        &["--max-steps", "2", "--no-tie-embeddings"],
+    );
+    let summary = one_window_run(&corpus, &model, &["--max-steps", "4", "--resume"]);
+    assert_eq!(summary["steps"], 4);
+    assert!(!tied_in_config(&model));
+    let trained = tensors(&model.join("trained_weights.safetensors"));
+    assert!(trained.contains_key(HEAD));
+    assert!(trained[HEAD] != trained[TABLE]);
 }
