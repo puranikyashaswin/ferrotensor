@@ -1685,3 +1685,108 @@ fn pretrain_on_conversation_rows_trains_every_assistant_turn() {
     eprintln!("conversation replies: {replies:?}");
     assert_eq!(replies, ["hello there", "i am ferro"]);
 }
+
+/// The ids the byte tokenizer gives `bytes`, as `tokens.bin` holds them.
+fn byte_ids(bytes: &[u8]) -> Vec<u8> {
+    bytes
+        .iter()
+        .flat_map(|&byte| (u32::from(byte) + 3).to_le_bytes())
+        .collect()
+}
+
+/// What `--held-out fraction` keeps from training, out of `total` tokens or
+/// bytes.
+fn held(total: usize, fraction: f32) -> usize {
+    (total as f64 * f64::from(fraction)) as usize
+}
+
+/// `--held-out` moves the last part of the tokens into `held_out.bin` and out
+/// of `tokens.bin`, and a resume must name the same part.
+#[test]
+#[ignore = "needs a GPU"]
+fn held_out_takes_the_tail_out_of_training_and_a_resume_must_name_it() {
+    let dir = common::TempDir::new("pretrain-held-out");
+    let corpus = dir.path().join("corpus.txt");
+    let lines: String = (0..200)
+        .map(|i| format!("line number {i} of the corpus.\n"))
+        .collect();
+    std::fs::write(&corpus, &lines).expect("write corpus");
+    let (head, tail) = lines
+        .as_bytes()
+        .split_at(lines.len() - held(lines.len(), 0.1));
+    let model = dir.path().join("model");
+    let file = |name: &str| std::fs::read(model.join(name)).expect("split file");
+    json_of(&pretrain(
+        &corpus,
+        &model,
+        &["--max-steps", "1", "--held-out", "0.1"],
+    ));
+    assert_eq!(file("tokens.bin"), byte_ids(head), "training gets the head");
+    assert_eq!(file("held_out.bin"), byte_ids(tail));
+
+    for (extra, message) in [
+        (&[][..], "kept out of training"),
+        (&["--held-out", "0.2"][..], "did not hold out these"),
+    ] {
+        let mut args = vec!["--max-steps", "2", "--resume"];
+        args.extend_from_slice(extra);
+        let run = pretrain(&corpus, &model, &args);
+        assert_eq!(run.status.code(), Some(2), "{}", text(&run.stderr));
+        assert!(json_error(&run).contains(message), "{}", text(&run.stdout));
+        assert_eq!(file("held_out.bin"), byte_ids(tail));
+    }
+    let resumed = pretrain(
+        &corpus,
+        &model,
+        &["--max-steps", "2", "--held-out", "0.1", "--resume"],
+    );
+    assert_eq!(json_of(&resumed)["steps"], 2);
+    assert_eq!(file("tokens.bin"), byte_ids(head));
+    assert_eq!(file("held_out.bin"), byte_ids(tail));
+
+    // A run that held nothing out cannot start to on resume.
+    let whole = dir.path().join("whole");
+    json_of(&pretrain(&corpus, &whole, &["--max-steps", "1"]));
+    let run = pretrain(
+        &corpus,
+        &whole,
+        &["--max-steps", "2", "--held-out", "0.1", "--resume"],
+    );
+    assert_eq!(run.status.code(), Some(2), "{}", text(&run.stderr));
+    assert!(
+        json_error(&run).contains("did not hold out these"),
+        "{}",
+        text(&run.stdout)
+    );
+}
+
+/// Chat rows lose the same tail from the tokens and from the loss mask.
+#[test]
+#[ignore = "needs a GPU"]
+fn held_out_splits_chat_rows_and_their_loss_mask_alike() {
+    let dir = common::TempDir::new("pretrain-held-out-rows");
+    let rows = dir.path().join("rows.jsonl");
+    std::fs::write(&rows, chat_rows(50)).expect("write rows");
+    let whole = dir.path().join("whole");
+    json_of(&pretrain(&rows, &whole, &["--max-steps", "1"]));
+    let split = dir.path().join("split");
+    json_of(&pretrain(
+        &rows,
+        &split,
+        &["--max-steps", "1", "--held-out", "0.25"],
+    ));
+    let read = |dir: &Path, name: &str| std::fs::read(dir.join(name)).expect("split file");
+    let tokens = read(&whole, "tokens.bin");
+    let held_tokens = held(tokens.len() / 4, 0.25);
+    let kept_tokens = tokens.len() / 4 - held_tokens;
+    assert_eq!(
+        read(&split, "tokens.bin"),
+        tokens[..4 * kept_tokens],
+        "training gets the head"
+    );
+    assert_eq!(read(&split, "held_out.bin"), tokens[4 * kept_tokens..]);
+    let mask = read(&whole, "loss_mask.bin");
+    assert_eq!(mask.len(), tokens.len() / 4);
+    assert_eq!(read(&split, "loss_mask.bin"), mask[..kept_tokens]);
+    assert_eq!(read(&split, "held_out_mask.bin"), mask[kept_tokens..]);
+}
