@@ -205,7 +205,7 @@ fn check_f16_range(
     }
 }
 
-/// Write the Llama or Qwen2 model in `model_dir` to the new FerroPack file
+/// Write the Llama, Qwen2 or Qwen3 model in `model_dir` to the new FerroPack file
 /// `out`, named `name`: the GGUF part [`export_gguf`](super::export_gguf)
 /// writes, 16 KiB aligned, then the tail. With `adapter`, its tensors go in
 /// the tail unmerged, so llama.cpp runs the base model.

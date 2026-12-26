@@ -14,6 +14,7 @@ use crate::{
 use clap::{Args, ValueEnum};
 use ferrotensor_autograd::{is_muon_param, AdamW, Muon, Optimizer, Tensor};
 use ferrotensor_backend::adapters::AdapterReport;
+use ferrotensor_backend::par::try_map;
 use ferrotensor_backend::ComputeEngine;
 use ferrotensor_loader::tokenizer::{
     byte_level_tokenizer_json, train_byte_level_bpe, with_chatml_tokens, BpeCorpus, Tokenizer,
@@ -1221,21 +1222,27 @@ fn tokenize_corpus(args: &PretrainArgs, size: &LlamaSize) -> Result<()> {
     }
 
     let tokens_path = args.out.join("tokens.bin");
-    // Lines are encoded one at a time, as the BPE tokenizer learned them.
-    let ids: Box<dyn Iterator<Item = std::result::Result<u32, String>> + '_> = match bpe_text {
-        None => Box::new(
-            corpus
-                .iter()
-                .map(|&byte| Ok::<_, String>(u32::from(byte) + BYTE_LEVEL_FIRST_BYTE_ID)),
-        ),
-        Some(text) => Box::new(text.split_inclusive('\n').flat_map(|line| {
-            match tokenizer.encode_continuation(line) {
-                Ok(ids) => ids.into_iter().map(Ok).collect(),
-                Err(e) => vec![Err(e)],
+    let token_count = match bpe_text {
+        None => {
+            let mut file = BufWriter::new(File::create(&tokens_path)?);
+            let mut buf = [0u32; 1024];
+            for chunk in corpus.chunks(buf.len()) {
+                for (dst, &byte) in buf.iter_mut().zip(chunk) {
+                    *dst = u32::from(byte) + BYTE_LEVEL_FIRST_BYTE_ID;
+                }
+                write_u32_le(&mut file, &buf[..chunk.len()])?;
             }
-        })),
+            sync_writer(file)?;
+            corpus.len()
+        }
+        Some(text) => {
+            let mut file = BufWriter::new(File::create(&tokens_path)?);
+            let count =
+                write_line_ids(&mut file, text, |line| tokenizer.encode_continuation(line))?;
+            sync_writer(file)?;
+            count
+        }
     };
-    let token_count = write_tokens(ids, &tokens_path)?;
     eprintln!(
         "tokens: {token_count} from {} bytes of {} -> {}",
         corpus.len(),
@@ -1263,7 +1270,8 @@ fn count_row_words(corpus: &mut BpeCorpus, row: &ChatRow) -> std::result::Result
 /// `tokens.bin` and their loss mask to `loss_mask.bin`.
 // The file is read a line at a time, twice at most (once to check the rows and learn the BPE
 // merges, once to render them), so a `.jsonl` file is never held in memory. A `.json` array is
-// different: it is read whole, on both passes.
+// different: it is read whole, on both passes. Naming the line of a row that does not encode
+// reads the file once more.
 fn tokenize_rows(args: &PretrainArgs, size: &LlamaSize) -> Result<()> {
     let json_array = args
         .data
@@ -1332,25 +1340,49 @@ fn tokenize_rows(args: &PretrainArgs, size: &LlamaSize) -> Result<()> {
     let mask_path = args.out.join(LOSS_MASK_FILE);
     let mut token_file = BufWriter::new(File::create(&tokens_path)?);
     let mut mask_file = BufWriter::new(File::create(&mask_path)?);
-    let (mut tokens, mut mask) = (Vec::new(), Vec::new());
     let (mut total, mut supervised) = (0usize, 0usize);
     let started = Instant::now();
-    let write_error = |e: std::io::Error| e.to_string();
-    let rows = for_each_chat_row(&args.data, json_array, |row| {
-        tokens.clear();
-        mask.clear();
-        append_chat_row(&tokenizer, &row, loss.into(), &mut tokens, &mut mask)?;
-        for id in &tokens {
-            token_file
-                .write_all(&id.to_le_bytes())
-                .map_err(write_error)?;
+    const ROW_BATCH: usize = 512;
+    let mut batch: Vec<ChatRow> = Vec::with_capacity(ROW_BATCH);
+    // Rows written so far: the place in the file of the first row of `batch`.
+    let mut written = 0;
+    let mut flush = |batch: &mut Vec<ChatRow>| -> Result<()> {
+        let encoded = try_map(batch.iter().enumerate().collect(), |(at, row)| {
+            let (mut tokens, mut mask) = (Vec::new(), Vec::new());
+            append_chat_row(&tokenizer, row, loss.into(), &mut tokens, &mut mask)
+                .map_err(|e| (at, e))?;
+            Ok((tokens, mask))
+        })
+        .map_err(|(at, e)| row_error(&args.data, json_array, written + at, e))?;
+        for (tokens, mask) in &encoded {
+            write_u32_le(&mut token_file, tokens)?;
+            mask_file.write_all(mask)?;
+            total += tokens.len();
+            supervised += mask.iter().filter(|&&m| m == 1).count();
         }
-        mask_file.write_all(&mask).map_err(write_error)?;
-        total += tokens.len();
-        supervised += mask.iter().filter(|&&m| m == 1).count();
+        written += batch.len();
+        batch.clear();
         Ok(())
-    })
-    .map_err(read_error)?;
+    };
+    // The error of a batch is kept here: the reader would put the line of the
+    // last row it gave in front of it.
+    let mut failed = None;
+    let read = for_each_chat_row(&args.data, json_array, |row| {
+        batch.push(row);
+        if batch.len() >= ROW_BATCH {
+            if let Err(e) = flush(&mut batch) {
+                failed = Some(e);
+                return Err("stop".to_string());
+            }
+        }
+        Ok(())
+    });
+    if let Some(e) = failed {
+        return Err(e);
+    }
+    // The rows still held come before whatever stopped the reader.
+    flush(&mut batch)?;
+    let rows = read.map_err(read_error)?;
     sync_writer(token_file)?;
     sync_writer(mask_file)?;
     if rows == 0 {
@@ -1396,20 +1428,94 @@ fn write_initial_model(args: &PretrainArgs, size: &LlamaSize, tokenizer: &str) -
     Ok(())
 }
 
-/// Writes `ids` to `path` as packed little-endian `u32`, returning how many;
-/// stops at the first id that is an encoding error.
-fn write_tokens(
-    ids: impl Iterator<Item = std::result::Result<u32, String>>,
-    path: &Path,
-) -> Result<usize> {
-    let mut tokens = BufWriter::new(File::create(path)?);
-    let mut count = 0;
-    for id in ids {
-        tokens.write_all(&id?.to_le_bytes())?;
-        count += 1;
+/// Writes `ids` as packed little-endian `u32` values in 4 KB chunks.
+fn write_u32_le(writer: &mut impl std::io::Write, ids: &[u32]) -> std::io::Result<()> {
+    let mut buf = [0u8; 4096];
+    for chunk in ids.chunks(buf.len() / 4) {
+        for (dst, &id) in buf.as_chunks_mut::<4>().0.iter_mut().zip(chunk) {
+            *dst = id.to_le_bytes();
+        }
+        writer.write_all(&buf[..chunk.len() * 4])?;
     }
-    sync_writer(tokens)?;
-    Ok(count)
+    Ok(())
+}
+
+/// The error for the chat row at place `at` (from 0) of the file at `path`,
+/// which did not encode. Reads the file again, so that the line or the row is
+/// named as for the reader's own errors.
+fn row_error(
+    path: &Path,
+    json_array: bool,
+    at: usize,
+    message: String,
+) -> Box<dyn std::error::Error> {
+    let mut place = 0;
+    let read = for_each_chat_row(path, json_array, |_| {
+        if place == at {
+            return Err(message.clone());
+        }
+        place += 1;
+        Ok(())
+    });
+    match read {
+        Err(e) => data_failure(path, e),
+        // The file lost the row since it was read.
+        Ok(_) => unmet(format!("{}: {message}", path.display())),
+    }
+}
+
+/// Bytes of text one thread encodes at a time.
+const PIECE_BYTES: usize = 16 * 1024;
+
+/// Pieces whose ids are held before they are written.
+const PIECE_BATCH: usize = 64;
+
+/// `text` cut into pieces of whole lines, each of [`PIECE_BYTES`] or more but
+/// the last.
+fn line_pieces(text: &str) -> impl Iterator<Item = &str> {
+    let mut rest = text;
+    std::iter::from_fn(move || {
+        if rest.is_empty() {
+            return None;
+        }
+        let from = PIECE_BYTES.min(rest.len()) - 1;
+        let end = rest.as_bytes()[from..]
+            .iter()
+            .position(|&byte| byte == b'\n')
+            .map_or(rest.len(), |at| from + at + 1);
+        let (piece, tail) = rest.split_at(end);
+        rest = tail;
+        Some(piece)
+    })
+}
+
+/// Encodes `text` a line at a time, as the BPE tokenizer learned it, across the
+/// cores, and writes the ids to `writer` in the order of the lines. Returns how
+/// many there were. Only the ids of a few pieces are held at once.
+fn write_line_ids(
+    writer: &mut impl std::io::Write,
+    text: &str,
+    encode: impl Fn(&str) -> std::result::Result<Vec<u32>, String> + Sync,
+) -> Result<usize> {
+    let mut pieces = line_pieces(text);
+    let mut count = 0;
+    loop {
+        let batch: Vec<&str> = pieces.by_ref().take(PIECE_BATCH).collect();
+        if batch.is_empty() {
+            return Ok(count);
+        }
+        let encoded = try_map(batch, |piece| {
+            let mut ids = Vec::new();
+            for line in piece.split_inclusive('\n') {
+                ids.extend(encode(line)?);
+            }
+            Ok::<_, String>(ids)
+        })?;
+        for ids in &encoded {
+            write_u32_le(writer, ids)?;
+            count += ids.len();
+        }
+    }
 }
 
 /// Flushes `writer` and syncs its file to disk.
@@ -1421,6 +1527,7 @@ fn sync_writer(writer: BufWriter<File>) -> std::io::Result<()> {
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
     #[test]
     fn precision_names_match_the_flag_and_the_saved_state() {
@@ -2471,6 +2578,144 @@ mod tests {
             read_ids(&args.out.join("tokens.bin")),
             [94, 37, 107, 104, 111, 111, 114, 37, 96]
         );
+        fs::remove_dir_all(&dir).expect("clean up");
+    }
+
+    /// Keeps what is written and how many lines were encoded at the first write.
+    struct Written<'a> {
+        bytes: Vec<u8>,
+        encoded: &'a AtomicUsize,
+        at_first_write: Option<usize>,
+    }
+
+    impl std::io::Write for Written<'_> {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.at_first_write
+                .get_or_insert(self.encoded.load(Ordering::Relaxed));
+            self.bytes.extend_from_slice(buf);
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn plain_text_is_written_before_all_of_it_is_encoded() {
+        // Four batches of lines that hold their own number.
+        let lines = 4 * PIECE_BATCH * PIECE_BYTES / 8;
+        let text: String = (0..lines).map(|i| format!("{i:07}\n")).collect();
+        let encoded = AtomicUsize::new(0);
+        let mut out = Written {
+            bytes: Vec::new(),
+            encoded: &encoded,
+            at_first_write: None,
+        };
+        let count = write_line_ids(&mut out, &text, |line| {
+            encoded.fetch_add(1, Ordering::Relaxed);
+            let number = line.strip_suffix('\n').ok_or("not one line")?;
+            Ok(vec![number
+                .parse()
+                .map_err(|e| format!("{line:?}: {e}"))?])
+        })
+        .expect("encode and write");
+        assert_eq!(count, lines);
+        assert!(
+            out.at_first_write.is_some_and(|n| n <= lines / 4),
+            "{:?} of {lines} lines were encoded before the first write",
+            out.at_first_write
+        );
+        let ids: Vec<u8> = (0..lines as u32).flat_map(u32::to_le_bytes).collect();
+        assert!(
+            out.bytes == ids,
+            "the ids are not in the order of the lines"
+        );
+    }
+
+    /// The byte-level chat tokenizer with the line break left out of its
+    /// vocabulary. It drops line breaks, so a `messages` row, which needs one
+    /// after `<|im_end|>`, does not encode and a `prompt` row does.
+    fn tokenizer_without_line_breaks() -> String {
+        let mut json = with_chatml_tokens(byte_level_tokenizer_json()).expect("chatml");
+        let vocab = json["model"]["vocab"].as_object_mut().expect("vocab");
+        let id = vocab.remove("\u{10a}").expect("the line break");
+        vocab.insert("\u{2603}".to_string(), id);
+        json.to_string()
+    }
+
+    const PROMPT_ROW: &str = r#"{"prompt": "a", "response": "b"}"#;
+    const MESSAGES_ROW: &str = r#"{"messages": [{"role": "user", "content": "a"}, {"role": "assistant", "content": "b"}]}"#;
+
+    /// The error of tokenizing `data` with the tokenizer above already saved.
+    fn resumed_error(tag: &str, name: &str, data: &str) -> String {
+        let (dir, flags) = workdir(tag, name, data);
+        let flags: Vec<&str> = flags
+            .iter()
+            .map(String::as_str)
+            .chain(["--resume"])
+            .collect();
+        let args = parse(&flags);
+        fs::create_dir_all(&args.out).expect("create out");
+        fs::write(
+            args.out.join("tokenizer.json"),
+            tokenizer_without_line_breaks(),
+        )
+        .expect("write tokenizer");
+        let size = model_size(&args, mode_of(&args).expect("mode")).expect("size");
+        let error = tokenize_corpus(&args, &size).expect_err("a row must fail");
+        fs::remove_dir_all(&dir).expect("clean up");
+        error.to_string()
+    }
+
+    #[test]
+    fn a_row_that_does_not_encode_is_named_by_its_line() {
+        // A blank line before every row: row `i`, from 0, is on line `2 i + 2`.
+        // Row 9 goes out with the first batch of 512, row 599 with the last.
+        for bad in [9, 599] {
+            let data: String = (0..700)
+                .map(|i| if i == bad { MESSAGES_ROW } else { PROMPT_ROW })
+                .map(|row| format!("\n{row}\n"))
+                .collect();
+            let e = resumed_error(&format!("bad-line-{bad}"), "rows.jsonl", &data);
+            let want = format!(
+                "rows.jsonl: line {}: the tokenizer does not turn",
+                2 * bad + 2
+            );
+            assert!(e.contains(&want), "{e}");
+        }
+        let mut rows = vec![PROMPT_ROW; 700];
+        rows[599] = MESSAGES_ROW;
+        let e = resumed_error("bad-row", "rows.json", &format!("[{}]", rows.join(",")));
+        assert!(e.contains("rows.json: row 600: the tokenizer"), "{e}");
+    }
+
+    #[test]
+    fn the_first_bad_line_is_reported_whatever_is_wrong_with_it() {
+        // Line 2 does not encode and line 4 does not parse.
+        let data = format!("{PROMPT_ROW}\n{MESSAGES_ROW}\n{PROMPT_ROW}\nnot json\n");
+        let e = resumed_error("encode-then-parse", "rows.jsonl", &data);
+        assert!(e.contains("line 2: the tokenizer does not turn"), "{e}");
+        let data = format!("{PROMPT_ROW}\nnot json\n{MESSAGES_ROW}\n");
+        let e = resumed_error("parse-then-encode", "rows.jsonl", &data);
+        assert!(e.contains("line 2: ") && !e.contains("tokenizer"), "{e}");
+    }
+
+    #[test]
+    fn rows_of_several_batches_are_written_in_the_order_of_the_file() {
+        let data: String = (0..1100)
+            .map(|i| format!("{{\"prompt\": \"q{i}\", \"response\": \"r{i}\"}}\n"))
+            .collect();
+        let (dir, flags) = workdir("row-order", "rows.jsonl", &data);
+        let (args, _) = run_tokenize(&flags, &[]);
+        let tokenizer = Tokenizer::from_file(args.out.join("tokenizer.json")).expect("load");
+        let (mut tokens, mut mask) = (Vec::new(), Vec::new());
+        for_each_chat_row(&args.data, false, |row| {
+            append_chat_row(&tokenizer, &row, ChatLoss::Response, &mut tokens, &mut mask)
+        })
+        .expect("render");
+        assert_eq!(read_ids(&args.out.join("tokens.bin")), tokens);
+        assert_eq!(fs::read(args.out.join(LOSS_MASK_FILE)).expect("mask"), mask);
         fs::remove_dir_all(&dir).expect("clean up");
     }
 }

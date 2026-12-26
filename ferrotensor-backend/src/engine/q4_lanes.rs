@@ -282,6 +282,7 @@ fn unzeroed(ctx: &WgpuContext, module: &wgpu::ShaderModule, entry_point: &'stati
         pipeline,
         layout,
         entry_point,
+        exact_sizes: super::needs_exact_size(entry_point),
     }
 }
 

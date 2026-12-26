@@ -24,7 +24,7 @@ use ferrotensor_backend::{
 use ferrotensor_graph::paged::{
     CacheLimits, Conversations, Drafter, PagedModel, Part, Proposal, Refused, Sequence, Wanted,
 };
-use ferrotensor_loader::{Sampler, Tokenizer};
+use ferrotensor_loader::{ChatTemplate, Sampler, Tokenizer};
 use std::collections::VecDeque;
 use std::io;
 use std::net::TcpStream;
@@ -111,8 +111,10 @@ pub(super) struct Desk {
     /// The requests that wait, in the queue or with the model.
     waiting: Arc<AtomicUsize>,
     tokenizer: Arc<Tokenizer>,
-    /// The chat format of the model, or `None` for plain ChatML.
+    /// The released chat format of the model, or `None` when using a built-in template.
     format: Option<ChatFormat>,
+    /// The auto-detected tokenizer template when `format` is `None`.
+    builtin: Option<ChatTemplate>,
     /// The token that starts a turn, if the model has one.
     turn: Option<u32>,
     /// The most positions of a conversation.
@@ -124,7 +126,7 @@ impl Desk {
     pub(super) fn new(
         queue: SyncSender<Asked>,
         tokenizer: Arc<Tokenizer>,
-        (format, turn): (Option<ChatFormat>, Option<u32>),
+        (format, builtin, turn): (Option<ChatFormat>, Option<ChatTemplate>, Option<u32>),
         context: usize,
         ids: IdGenerator,
     ) -> Self {
@@ -133,6 +135,7 @@ impl Desk {
             waiting: Arc::default(),
             tokenizer,
             format,
+            builtin,
             turn,
             context,
             ids,
@@ -140,10 +143,11 @@ impl Desk {
     }
 
     fn encode(&self, prompt: &str) -> ApiResult<Vec<u32>> {
-        // A template writes the first token of the prompt itself.
-        let ids = match self.format {
-            Some(_) => self.tokenizer.encode_continuation(prompt),
-            None => self.tokenizer.encode(prompt),
+        // A released template writes the first token of the prompt itself.
+        let ids = match (&self.format, self.builtin) {
+            (Some(_), _) => self.tokenizer.encode_continuation(prompt),
+            (None, Some(t)) => self.tokenizer.encode_templated(t, prompt),
+            (None, None) => self.tokenizer.encode(prompt),
         };
         ids.map_err(|e| ApiError::new(500, e))
     }

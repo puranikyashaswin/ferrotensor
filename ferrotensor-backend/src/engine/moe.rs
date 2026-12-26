@@ -113,6 +113,7 @@ fn kernel_without_zeroing(
         pipeline,
         layout,
         entry_point,
+        exact_sizes: super::needs_exact_size(entry_point),
     }
 }
 

@@ -2,7 +2,8 @@
 //! order of loads, multiplies and barriers around them.
 
 use super::loader::{
-    load_step, q4_coords, q4_load, q4_store, q4_type, LoaderKind, WeightKind, Q4_PREAMBLE,
+    load_step, q4_coords, q4_load, q4_store, q4_type, stage_q8_words, LoaderKind, WeightKind,
+    Q4_PREAMBLE,
 };
 use super::{CoopKey, Frag};
 
@@ -477,30 +478,11 @@ fn prefetch_store(key: CoopKey, k0: &str, (sa, sb): (&str, &str)) -> String {
       let w1 = bitcast<i32>(pb{i}.y);
       let idx = li + {off}u;
       let blk = {blk_expr};
-      let sc = vec4<f16>(vec2<f16>(unpack2x16float(ps{i}))[blk & 1u]);
+      let sc = unpack2x16float(ps{i})[blk & 1u];
       let o = (idx / {chunks}u) * {stride} + (idx % {chunks}u) * 8u;
-      let h0 = vec4<f16>(
-        f16(extractBits(w0, 0u, 8u)),
-        f16(extractBits(w0, 8u, 8u)),
-        f16(extractBits(w0, 16u, 8u)),
-        f16(extractBits(w0, 24u, 8u))
-      ) * sc;
-      let h1 = vec4<f16>(
-        f16(extractBits(w1, 0u, 8u)),
-        f16(extractBits(w1, 8u, 8u)),
-        f16(extractBits(w1, 16u, 8u)),
-        f16(extractBits(w1, 24u, 8u))
-      ) * sc;
-      {sb}[o] = h0.x;
-      {sb}[o + 1u] = h0.y;
-      {sb}[o + 2u] = h0.z;
-      {sb}[o + 3u] = h0.w;
-      {sb}[o + 4u] = h1.x;
-      {sb}[o + 5u] = h1.y;
-      {sb}[o + 6u] = h1.z;
-      {sb}[o + 7u] = h1.w;
-    }}
-"
+{}    }}
+",
+                    stage_q8_words(sb)
                 ));
             }
         }

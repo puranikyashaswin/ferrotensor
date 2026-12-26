@@ -1059,3 +1059,257 @@ fn fused_gradients_match_unfused_on_gpu() {
         out
     });
 }
+
+#[test]
+fn tiled_matmul_matches_cpu_across_tile_boundaries_on_gpu() {
+    let Some(gpu) = test_gpu() else { return };
+    let cpu = Device::cpu();
+    for (a_shape, b_shape) in [
+        (vec![1, 1], vec![1, 1]),
+        (vec![17, 31], vec![31, 53]),
+        (vec![64, 64], vec![64, 64]),
+        (vec![73, 19], vec![19, 131]),
+        (vec![3, 67, 29], vec![3, 29, 71]),
+        (vec![3, 67, 29], vec![29, 71]),
+    ] {
+        let a_cpu = seeded(&a_shape, 101, &cpu);
+        let b_cpu = seeded(&b_shape, 202, &cpu);
+        let want = a_cpu.matmul(&b_cpu).to_vec();
+        let got = a_cpu
+            .to_device(&gpu)
+            .matmul(&b_cpu.to_device(&gpu))
+            .to_vec();
+        assert_eq!(got.len(), want.len());
+        for (i, (&g, &w)) in got.iter().zip(&want).enumerate() {
+            let tol = 1e-4 + 1e-4 * w.abs();
+            assert!(
+                (g - w).abs() <= tol,
+                "matmul {a_shape:?}x{b_shape:?} idx {i}: gpu={g} cpu={w}"
+            );
+        }
+    }
+}
+
+#[test]
+fn softmax_row_matches_cpu_for_large_axes_on_gpu() {
+    let Some(gpu) = test_gpu() else { return };
+    let cpu = Device::cpu();
+    for (shape, dim) in [
+        (vec![3, 64], 1),
+        (vec![64, 3], 0),
+        (vec![4, 300], 1),
+        (vec![2, 513, 3], 1),
+        (vec![1, 1024], 1),
+    ] {
+        let x_cpu = seeded(&shape, 303, &cpu);
+        let x_gpu = x_cpu.to_device(&gpu);
+        for log in [false, true] {
+            let want = if log {
+                x_cpu.log_softmax(dim).to_vec()
+            } else {
+                x_cpu.softmax(dim).to_vec()
+            };
+            let got = if log {
+                x_gpu.log_softmax(dim).to_vec()
+            } else {
+                x_gpu.softmax(dim).to_vec()
+            };
+            assert_eq!(got.len(), want.len());
+            for (i, (&g, &w)) in got.iter().zip(&want).enumerate() {
+                let tol = 1e-4 + 1e-4 * w.abs();
+                assert!(
+                    (g - w).abs() <= tol,
+                    "softmax(log={log}) {shape:?} dim={dim} idx {i}: gpu={g} cpu={w}"
+                );
+            }
+        }
+    }
+}
+
+/// Axes of 64 and more use `softmax_row`, which starts its max at -inf where
+/// the sequential `softmax` kernel starts at the first element. Run the same
+/// rows through both: a row with a NaN and a row of -inf are NaN throughout in
+/// each, and a row with one -inf matches.
+#[test]
+fn softmax_row_matches_the_sequential_kernel_on_nan_and_neg_inf_rows_on_gpu() {
+    use super::Storage;
+    use crate::backend::{ComputeEngine, KernelId};
+    use crate::device::Arg;
+
+    let Some(gpu) = test_gpu() else { return };
+    let ctx = gpu.gpu_ctx().expect("GPU device");
+    for size in [63, 64, 65, 300] {
+        let mut rng = StdRng::seed_from_u64(size as u64);
+        let mut data: Vec<f32> = (0..5 * size).map(|_| rng.gen_range(-4.0..4.0)).collect();
+        data[0] = f32::NAN; // row 0: NaN first
+        data[size + size / 2] = f32::NAN; // row 1: NaN inside
+        data[2 * size..3 * size].fill(f32::NEG_INFINITY); // row 2: all -inf
+        data[3 * size + 1] = f32::NEG_INFINITY; // row 3: one masked entry
+        let x = Tensor::from_vec(data, &[5, size], &gpu);
+        for log in [false, true] {
+            let out = Tensor::zeros(&[5, size], &gpu);
+            let (Storage::Gpu(input), Storage::Gpu(output)) = (&*x.storage, &*out.storage) else {
+                panic!("expected GPU storage");
+            };
+            let params = Arg::Params([log as u32, 5, size as u32, 1]);
+            ctx.dispatch(
+                KernelId::Softmax,
+                &[Arg::Buffer(input), Arg::Buffer(output), params],
+                ComputeEngine::workgroups_1d(5),
+            );
+            let want = out.to_vec();
+            let got = if log { x.log_softmax(1) } else { x.softmax(1) }.to_vec();
+            assert_eq!(got.len(), want.len());
+            for (i, (&g, &w)) in got.iter().zip(&want).enumerate() {
+                let at = format!("size {size} log {log} row {} col {}", i / size, i % size);
+                if i / size <= 2 {
+                    assert!(g.is_nan() && w.is_nan(), "{at}: got {g}, sequential {w}");
+                } else {
+                    let tol = 1e-4 + 1e-4 * w.abs();
+                    assert!(
+                        g == w || (g - w).abs() <= tol,
+                        "{at}: got {g}, sequential {w}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+/// Panics on another thread while it holds the write lock of `x`.
+fn poison(x: &Tensor) {
+    let x = x.clone();
+    let holder = std::thread::spawn(move || {
+        let super::Storage::Cpu(lock) = &*x.storage else {
+            return;
+        };
+        let _guard = lock.write().expect("fresh lock");
+        panic!("poison the lock");
+    });
+    assert!(holder.join().is_err(), "the lock was not poisoned");
+}
+
+/// The raw CPU ops treat a poisoned lock as `to_vec` does.
+#[test]
+#[should_panic(expected = "tensor lock poisoned")]
+fn raw_cpu_ops_panic_on_a_poisoned_lock() {
+    let x = Tensor::from_vec(vec![1.0, 2.0], &[2], &Device::cpu());
+    poison(&x);
+    let _ = x.neg();
+}
+
+/// Runs `f` on another thread and panics if it does not finish, so that a
+/// deadlock fails the test instead of hanging it.
+fn finishes(f: impl FnOnce() + Send + 'static) {
+    let (done, finished) = std::sync::mpsc::channel();
+    let _worker = std::thread::spawn(move || {
+        f();
+        done.send(())
+    });
+    finished
+        .recv_timeout(std::time::Duration::from_secs(30))
+        .expect("did not finish: a deadlock or a panic");
+}
+
+/// Checks that `op`, which locks the storages of both `x` and `y`, takes the
+/// one at the lower address first: while this thread holds that one, `op` has
+/// to wait for it without holding the other.
+pub(crate) fn assert_locks_in_address_order(
+    x: &Tensor,
+    y: &Tensor,
+    op: impl FnOnce() + Send + 'static,
+) {
+    let (super::Storage::Cpu(x), super::Storage::Cpu(y)) = (&*x.storage, &*y.storage) else {
+        panic!("expected CPU storage");
+    };
+    let (low, high) = if std::ptr::from_ref(x) < std::ptr::from_ref(y) {
+        (x, y)
+    } else {
+        (y, x)
+    };
+    let held = low.write().expect("fresh lock");
+    let worker = std::thread::spawn(op);
+    // Time for `op` to reach the lock it has to wait for.
+    std::thread::sleep(std::time::Duration::from_millis(200));
+    let high_is_free = high.try_write().is_ok();
+    drop(held);
+    worker.join().expect("op panicked");
+    assert!(high_is_free, "took the lock at the higher address first");
+}
+
+/// Two equal CPU tensors, the one with the lower storage address first.
+pub(crate) fn two_by_address() -> (Tensor, Tensor) {
+    let cpu = Device::cpu();
+    let [a, b] = [0; 2].map(|_| Tensor::from_vec(vec![1.0, 2.0], &[2], &cpu));
+    if std::sync::Arc::as_ptr(&a.storage) < std::sync::Arc::as_ptr(&b.storage) {
+        (a, b)
+    } else {
+        (b, a)
+    }
+}
+
+#[test]
+fn opposite_assigns_on_two_threads_finish() {
+    let cpu = Device::cpu();
+    let a = Tensor::from_vec(vec![1.0; 64], &[64], &cpu);
+    let b = Tensor::from_vec(vec![2.0; 64], &[64], &cpu);
+    finishes(move || {
+        let (a2, b2) = (a.clone(), b.clone());
+        let other = std::thread::spawn(move || {
+            for _ in 0..100_000 {
+                b2.assign(&a2);
+            }
+        });
+        for _ in 0..100_000 {
+            a.assign(&b);
+        }
+        other.join().expect("assign panicked");
+        assert_eq!(a.to_vec(), b.to_vec());
+    });
+}
+
+#[test]
+fn assigning_a_tensor_to_itself_keeps_its_values() {
+    let a = Tensor::from_vec(vec![1.0, 2.0], &[2], &Device::cpu());
+    finishes(move || {
+        a.assign(&a);
+        a.assign(&a.detach());
+        assert_eq!(a.to_vec(), [1.0, 2.0]);
+    });
+}
+
+#[test]
+fn ops_that_lock_two_storages_take_the_lower_address_first() {
+    let (low, high) = two_by_address();
+    let ops: [fn(&Tensor, &Tensor); 5] = [
+        |low, high| high.assign(low),
+        |low, high| low.assign(high),
+        |low, high| drop(high.add(low)),
+        |low, high| drop(Tensor::where_cond(high, low, low)),
+        |low, high| drop(Tensor::cat(&[high.clone(), low.clone()], 0)),
+    ];
+    for op in ops {
+        let (l, h) = (low.clone(), high.clone());
+        assert_locks_in_address_order(&low, &high, move || op(&l, &h));
+    }
+}
+
+#[test]
+fn cpu_ops_on_shared_storage_give_right_values() {
+    finishes(|| {
+        let cpu = Device::cpu();
+        let x = Tensor::from_vec(vec![1.0, 0.0, 1.0], &[3], &cpu);
+        let y = Tensor::from_vec(vec![7.0, 8.0, 9.0], &[3], &cpu);
+        let twice = Tensor::cat(&[x.clone(), x.clone()], 0);
+        assert_eq!(twice.to_vec(), [1.0, 0.0, 1.0, 1.0, 0.0, 1.0]);
+        let mixed = Tensor::cat(&[x.clone(), y.clone(), x.reshape(&[3])], 0);
+        assert_eq!(
+            mixed.to_vec(),
+            [1.0, 0.0, 1.0, 7.0, 8.0, 9.0, 1.0, 0.0, 1.0]
+        );
+        assert_eq!(Tensor::where_cond(&x, &x, &x).to_vec(), [1.0, 0.0, 1.0]);
+        assert_eq!(Tensor::where_cond(&x, &y, &x).to_vec(), [7.0, 0.0, 9.0]);
+        assert_eq!(Tensor::where_cond(&x, &x, &y).to_vec(), [1.0, 8.0, 1.0]);
+        assert_eq!(x.add(&x).to_vec(), [2.0, 0.0, 2.0]);
+    });
+}

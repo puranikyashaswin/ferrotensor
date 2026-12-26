@@ -1330,6 +1330,26 @@ mod tests {
         assert_eq!(pick.config, A);
     }
 
+    // A file written before the key had a weight kind names f16 products, so
+    // they keep their choices and 4-bit and 8-bit products do not take them.
+    #[test]
+    fn a_cache_line_without_a_weight_kind_is_an_f16_product() {
+        let line = "layout=a@bT;variant=Plain/AlphaBeta;m=256;n=2048;k=2048";
+        let text = format!("{HEADER}\n{line}\t{};split=1;us=1.000\n", D.tile.name());
+        let entries = super::super::autotune_cache::parse(&text, HEADER).expect("parses");
+        let mut t = tuner(entries, DEFAULT_BUDGET);
+        assert_eq!(t.pick(key(), 256, A, &any, &Vec::new).config.tile, D.tile);
+        for weight in [WeightKind::Q4 { words: 1 }, WeightKind::Q8] {
+            let quant = TuneKey::with_weight(true, weight, KEY, (256, 2048, 2048));
+            assert_ne!(quant.line_key(), line);
+            assert_eq!(
+                t.pick(quant, 256, A, &any, &Vec::new).config,
+                A,
+                "{weight:?}"
+            );
+        }
+    }
+
     #[test]
     fn rows_share_a_key_within_their_bucket() {
         let bucket = |m| TuneKey::new(false, KEY, (m, 576, 576)).m_bucket();

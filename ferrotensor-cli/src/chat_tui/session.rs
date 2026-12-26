@@ -98,7 +98,9 @@ impl Lane {
                 ));
             }
         }
-        let mut prompt = Prompt::chatml(&self.base.tokenizer, &self.base.config, ids);
+        let template = self.base.tokenizer.chat_template_or_chatml();
+        let mut prompt =
+            Prompt::for_template(&self.base.tokenizer, &self.base.config, template, ids);
         prompt.cancel = Some(Arc::clone(cancel));
         if self.cache.is_none() {
             self.cache = DecodeCache::new(

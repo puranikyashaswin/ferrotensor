@@ -269,7 +269,7 @@ impl ComputeEngine {
     /// verdict for this adapter, driver and version, or run the check and
     /// store it, and on a failure keep the cooperative kernels off with one
     /// warning. Does nothing when `FERROTENSOR_EXPERIMENTAL=1` forces them.
-    pub(in crate::engine) fn coop_first_use_check(&self, ctx: &WgpuContext) {
+    pub(crate) fn coop_first_use_check(&self, ctx: &WgpuContext) {
         let Some(coop) = self.coop.as_ref().filter(|c| !c.forced) else {
             return;
         };

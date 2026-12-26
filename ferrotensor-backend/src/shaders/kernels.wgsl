@@ -149,6 +149,38 @@ fn rms_norm(@builtin(local_invocation_index) lid: u32, @builtin(workgroup_id) wg
     }
 }
 
+// Residual add and RMSNorm in one pass, one workgroup per row:
+// sum = a + b (written to arn_sum) and out = sum / rms(sum) * weight. Each lane
+// adds, squares and reduces its elements in the order of `add` followed by
+// `rms_norm`, so both outputs have the bits of the two kernels run one after
+// the other. The second pass reads back the values this lane wrote itself.
+@group(0) @binding(0) var<storage, read> arn_a: array<f32>;
+@group(0) @binding(1) var<storage, read> arn_b: array<f32>;
+@group(0) @binding(2) var<storage, read> arn_weight: array<f32>;
+@group(0) @binding(3) var<storage, read_write> arn_sum: array<f32>;
+@group(0) @binding(4) var<storage, read_write> arn_out: array<f32>;
+@group(0) @binding(5) var<uniform> arn_params: vec4<u32>; // size, rows, eps bits, 0
+
+@compute @workgroup_size(256)
+fn add_rms_norm(@builtin(local_invocation_index) lid: u32, @builtin(workgroup_id) wg: vec3<u32>,
+                @builtin(num_workgroups) nwg: vec3<u32>) {
+    let row = row_index(wg, nwg);
+    let size = arn_params.x;
+    if (row >= arn_params.y) { return; } // uniform: whole workgroup exits
+    let off = row * size;
+    var ss = 0.0;
+    for (var i = lid; i < size; i += ROW_WG) {
+        let v = arn_a[off + i] + arn_b[off + i];
+        arn_sum[off + i] = v;
+        ss += v * v;
+    }
+    ss = row_sum(lid, ss);
+    let inv_rms = 1.0 / sqrt(ss / f32(size) + bitcast<f32>(arn_params.z));
+    for (var i = lid; i < size; i += ROW_WG) {
+        arn_out[off + i] = arn_sum[off + i] * inv_rms * arn_weight[i];
+    }
+}
+
 // RMSNorm backward, one workgroup per row. With inv = 1 / rms(x):
 // grad_x = g * w * inv - x * inv^3 * sum(g * w * x) / size.
 // Each row's inv is kept for rms_norm_backward_weight. With beta != 0 the result
@@ -1321,4 +1353,34 @@ fn embedding_scatter(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num
         }
     }
     embg_out[i] = sum;
+}
+
+// The [rows, width] matrix whose columns are those of up to four [rows, w]
+// sources side by side, the matrix FusedA::Sources reads in place: column c
+// comes from the first source whose end in pc_params[1] is above c. Unused
+// source slots are bound to the first source and never read.
+@group(0) @binding(0) var<storage, read> pc_s0: array<f32>;
+@group(0) @binding(1) var<storage, read> pc_s1: array<f32>;
+@group(0) @binding(2) var<storage, read> pc_s2: array<f32>;
+@group(0) @binding(3) var<storage, read> pc_s3: array<f32>;
+@group(0) @binding(4) var<storage, read_write> pc_out: array<f32>;
+@group(0) @binding(5) var<uniform> pc_params: array<vec4<u32>, 2>; // [rows, width, 0, 0], the column end of each source
+
+@compute @workgroup_size(64)
+fn pack_columns(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>) {
+    let i = gid.x + gid.y * nwg.x * 64u;
+    let width = pc_params[0].y;
+    if (i >= pc_params[0].x * width) { return; }
+    let r = i / width;
+    let c = i % width;
+    let e = pc_params[1];
+    if (c < e.x) {
+        pc_out[i] = pc_s0[r * e.x + c];
+    } else if (c < e.y) {
+        pc_out[i] = pc_s1[r * (e.y - e.x) + c - e.x];
+    } else if (c < e.z) {
+        pc_out[i] = pc_s2[r * (e.z - e.y) + c - e.y];
+    } else {
+        pc_out[i] = pc_s3[r * (e.w - e.z) + c - e.z];
+    }
 }

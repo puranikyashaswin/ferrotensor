@@ -15,8 +15,10 @@
 use std::cell::Cell;
 use std::sync::Arc;
 
-use ferrotensor_autograd::{AutogradNode, Tensor};
-use ferrotensor_backend::{ComputeEngine, UnifiedTensor, WgpuContext};
+use ferrotensor_autograd::{AutogradNode, FusedProjections, Tensor};
+use ferrotensor_backend::{
+    ComputeEngine, Epilogue, FusedA, FusedOut, FusedSpec, UnifiedTensor, WgpuContext,
+};
 
 fn setup() -> (Arc<WgpuContext>, ComputeEngine) {
     let ctx = Arc::new(pollster::block_on(WgpuContext::new()));
@@ -429,4 +431,99 @@ fn add_hands_on_its_gradient_and_a_shared_slot_is_copied_before_a_write() {
     assert_eq!(bits(&host(&ctx, &seed)), bits(&g));
     let doubled: Vec<f64> = g.iter().map(|&v| 2.0 * f64::from(v)).collect();
     assert_close("scaled a", &grad_of(&ctx, &a), &doubled);
+}
+
+/// A fused gate and up against the product that reads their two output
+/// gradients in place, with the same bits on the plain kernels. Only the
+/// cooperative-matrix kernel gets the gradients packed into one matrix first,
+/// which is one dispatch more.
+#[test]
+#[ignore = "needs a GPU"]
+fn a_fused_group_packs_its_output_gradients_only_for_the_cooperative_kernel() {
+    let (ctx, engine) = setup();
+    // Multiples of 1/64 are exact in f16.
+    let weight = |seed| {
+        let w: Vec<f32> = rand_vec(IN * OUT, seed)
+            .iter()
+            .map(|v| (v * 64.0).round() / 64.0)
+            .collect();
+        let data = UnifiedTensor::from_f32_as_f16(&ctx, &w, &[IN, OUT]);
+        Tensor::frozen(ctx.clone(), data)
+    };
+    let (gate_w, up_w) = (weight(2), weight(3));
+    let proj = Arc::new(
+        FusedProjections::new(&ctx, &engine, &[&gate_w, &up_w], None).expect("a fused gate and up"),
+    );
+    let halves = proj.weight_halves(&ctx).expect("readback");
+    let both = UnifiedTensor::from_f16_bits(&ctx, &halves, &[IN, 2 * OUT]);
+    let x_host = rand_vec(ROWS * IN, 1);
+    let seed_host = rand_vec(ROWS * OUT, 8);
+
+    // Plain kernels, then the cooperative ones where the device has them.
+    for routed in [false, true] {
+        engine.set_coop_routed(routed);
+        let takes = engine.matmul_fused_takes_coop((ROWS, 2 * OUT, IN), true);
+        assert!(
+            routed || !takes,
+            "the plain path takes no cooperative kernel"
+        );
+
+        let x = Tensor::new(ctx.clone(), UnifiedTensor::new(&ctx, &x_host, &[ROWS, IN]));
+        let y = Tensor::fused_gate_up_silu(&x, &proj, &engine);
+        let seed = UnifiedTensor::new(&ctx, &seed_host, &[ROWS, OUT]);
+        *y.grad.borrow_mut() = Some(seed.clone());
+        let before = ctx.gpu_counters();
+        y.backward(&engine);
+        let ran = ctx.gpu_counters().since(&before).dispatches;
+
+        // The same backward pass with the two gradients read in place.
+        let empty = |width| UnifiedTensor::empty(&ctx, &[ROWS, width]);
+        let (gate, up) = (empty(OUT), empty(OUT));
+        let (d_gate, d_up) = (empty(OUT), empty(OUT));
+        let want = empty(IN);
+        let forward = FusedSpec {
+            a: FusedA::Plain(&x.data),
+            b: &both,
+            transposed_b: false,
+            out: FusedOut::Split {
+                outs: &[&gate, &up],
+                bias: None,
+                alpha: 1.0,
+            },
+        };
+        engine
+            .matmul_fused_into(&ctx, &forward)
+            .expect("gate and up");
+        let before = ctx.gpu_counters();
+        engine.silu_gate_backward(&ctx, &gate, &up, &seed, &d_gate, &d_up);
+        let backward = FusedSpec {
+            a: FusedA::Sources(&[&d_gate, &d_up]),
+            b: &both,
+            transposed_b: true,
+            out: FusedOut::AlphaBeta {
+                out: &want,
+                epilogue: Epilogue::STORE,
+            },
+        };
+        engine
+            .matmul_fused_into(&ctx, &backward)
+            .expect("the input gradient");
+        let in_place = ctx.gpu_counters().since(&before).dispatches;
+
+        assert_eq!(
+            ran,
+            in_place + u64::from(takes),
+            "dispatches of the backward pass, routed {routed}"
+        );
+        let (got, want) = (grad_of(&ctx, &x), host(&ctx, &want));
+        if takes {
+            assert_close("the input gradient, packed", &got, &f64s(&want));
+        } else {
+            assert_eq!(
+                bits(&got),
+                bits(&want),
+                "the input gradient, routed {routed}"
+            );
+        }
+    }
 }

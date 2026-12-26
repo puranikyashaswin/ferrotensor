@@ -70,9 +70,12 @@ copy. `pack`, `export-gguf`, `merge`, `q4-report` and `pretrain` need a director
 and exit with code 2 for a GGUF file; a pack that is hostile or does not match its
 `config.json` also exits with 2.
 
-`chat` needs a ChatML model such as SmolLM2 (the tokenizers of TinyLlama and
-Llama 3 lack the tokens; train a Llama 3 model with `--no-chat-template`);
-`generate --raw` works with any model.
+`chat` needs a tokenizer with a chat template it knows: ChatML (SmolLM2, Qwen2),
+Llama 3, Mistral with `[INST]` tokens (v0.3), or `<|user|>`, `<|assistant|>` and
+`</s>` when the markers are tokens (the published TinyLlama and Zephyr
+tokenizers hold them as plain text and are not detected). `finetune`, `train`,
+`eval`, `generate` and `serve` format with the same template, and with ChatML
+when none is detected. `generate --raw` works with any model.
 
 In a terminal (stdin and stdout both terminals, no `--json`, no `--plain`) `chat`
 opens a full-screen chat (Enter sends, Esc twice stops a reply, `/` or Ctrl-P lists
@@ -85,7 +88,7 @@ model's positions, whichever is fewer, in every mode but `--fast`, where it is h
 next to it. `--fast` is for a `qwen4_moe` pack in `generate` and `chat`: it writes
 replies faster and less exactly, and `docs/qwen4.md` has the measured difference.
 
-`serve` loads one ChatML model once and answers the OpenAI chat completions
+`serve` loads one model with such a chat template once and answers the OpenAI chat completions
 API with the standard library only: `POST /v1/chat/completions` (`messages`,
 `max_tokens`, `temperature`, `top_p`, `top_k`, `stop`, `seed`, `stream`; a
 stream is server-sent events that end with `data: [DONE]`), `GET /v1/models`
@@ -132,8 +135,8 @@ See
 
 - SFT (default `--task sft`): `.jsonl`, one `{"prompt": ..., "response": ...}`
   object per line with an optional `"system"`, or a `.json` array of them.
-  Loss is on response tokens only; prompts are wrapped in ChatML unless
-  `--no-chat-template`.
+  Loss is on response tokens only; prompts are wrapped in the tokenizer's chat
+  template (ChatML when none is detected) unless `--no-chat-template`.
 - Pretraining (`--task pretrain`): `.txt` lines, a `.json` array of strings or
   token ids, or packed little-endian `u32` tokens in `.bin`. A `.bin` may come
   with a loss mask, one byte per token, through `--loss-mask FILE`: only the
@@ -142,7 +145,7 @@ See
   the SFT format above, or `{"messages": [{"role": "system" | "user" |
   "assistant", "content": ...}, ...]}` with an optional system message first,
   then user and assistant turns in turn, ending with an assistant turn. Each row
-  is rendered as `finetune` and `chat` render it, ChatML around every message,
+  is rendered as `finetune` and `chat` render a ChatML model, ChatML around every message,
   and the rows are packed one after the other. The tokenizer holds
   `<|im_start|>` and `<|im_end|>` as its last two ids. `pretrain` writes the
   loss mask as `loss_mask.bin` next to `tokens.bin`: the default
@@ -159,8 +162,8 @@ See
   start of the file is skipped.
 - Preferences (`--task dpo`, with `train` and `eval`): `.jsonl`, one
   `{"prompt": ..., "chosen": ..., "rejected": ...}` object per line with an
-  optional `"system"`, or a `.json` array of them. Wrapped in ChatML as for
-  SFT unless `--no-chat-template`. `--dpo-beta` (default 0.1) is the
+  optional `"system"`, or a `.json` array of them. Wrapped in the chat template
+  as for SFT unless `--no-chat-template`. `--dpo-beta` (default 0.1) is the
   temperature of the loss. DPO trains LoRA adapters only: the reference is the
   frozen base with the adapter off, so no second copy of the weights is kept.
   `--batch-size` counts pairs; a forward pass holds at most 4 pairs, and a
@@ -186,7 +189,7 @@ is `null`. On an error stdout carries `{"error": "<message>"}` instead.
 | `export-gguf` | `out_file`, `tensors` (tensors in the GGUF file), `merged` (tensors with the `--lora` adapter added; 0 without it); with `--adapter-only`, `adapted` (the weights the adapter changes, each written as a `lora_a` and a `lora_b` tensor) in place of `merged` |
 | `pack` | `out_file`, `gguf_tensors` (tensors in the GGUF part), `tail_tensors` (own copies and adapter tensors in the tail), `tail_bytes`, `file_bytes` |
 | `pretrain` | every `train` key, then, when a memory budget is known, `chosen` (`batch_size`, `seq_len`, `precision`, `checkpoint_blocks`), `grad_accum`, `budget_mib`, `estimated_peak_mib` (the plan's estimate of the peak, to compare with `measured_peak_mib`) and `fits`; then `parameters`, `vocab_size` (259 for the byte-level tokenizer, `--vocab-size` for BPE), `tokenizer` (`"byte"` or `"bpe"`), `loss_on` (`"response"` or `"all"` for chat rows; absent for text) and `optimizer` (`"adamw"` or `"muon"`), `precision` (`"f32"` or `"f16-mixed"`), `shape` (`layers`, `hidden`, `heads`, `mlp_hidden`, `context` of the model built; `--params SIZE` picks the first four, otherwise `--layers`, `--hidden`, `--heads` and `--mlp-hidden` set them) and, with `--precision f16-mixed` only, `f16_tensors` (the weights that have an f16 copy); `loss_scaler` (`scale`, `skipped_steps`, `f16_overflows`) is present when a loss scaler ran |
-| `info` | `ferrotensor`, `os`, `arch`, `adapters` (one object per GPU, `selected` marks the one used, `kernel_timing` the mode `--profile` would time kernels in, or null, `cooperative_matrix` the cooperative-matrix shapes it offers: `m`, `n`, `k`, `ab_type`, `cr_type`, `saturating_accumulation`; the device asks for them by default only on a Vulkan NVIDIA GPU, and on any GPU with `FERROTENSOR_EXPERIMENTAL=1`), `coop_default` (`"on"`, `"off"`, `"forced"` or `"refused by self-check"`: whether the cooperative-matrix kernels run on the selected GPU), `checks` (null without `--check`; with it, one entry per kernel check, the cooperative-matrix ones included), `status` (`"ok"`, `"software_adapter"` when the selected adapter has device type `Cpu`, with `--allow-software` too, `"check_failed"`, `"no_adapter_selected"` or `"no_adapter"`), `hidden_adapters` (the adapters that wgpu found and left out: `name`, `backend`, `device_type`, `reason`), `warnings` (one string for each path in a driver-file variable of the Vulkan loader that does not exist), and `error` only on failure |
+| `info` | `ferrotensor`, `os`, `arch`, `adapters` (one object per GPU, `selected` marks the one used, `kernel_timing` the mode `--profile` would time kernels in, or null, `cooperative_matrix` the cooperative-matrix shapes it offers: `m`, `n`, `k`, `ab_type`, `cr_type`, `saturating_accumulation`; the device asks for them by default only on a Vulkan NVIDIA GPU, and on any GPU with `FERROTENSOR_EXPERIMENTAL=1`), `coop_default` (`"on"`, `"off"`, `"forced"` or `"refused by self-check"`: whether the cooperative-matrix kernels run on the selected GPU), `checks` (null without `--check`; with it, one entry per kernel check, the cooperative-matrix ones included, or, when a core kernel does not compile, only one entry `compile <entry point>` per such kernel), `status` (`"ok"`, `"software_adapter"` when the selected adapter has device type `Cpu`, with `--allow-software` too, `"check_failed"`, `"no_adapter_selected"` or `"no_adapter"`), `hidden_adapters` (the adapters that wgpu found and left out: `name`, `backend`, `device_type`, `reason`), `warnings` (one string for each path in a driver-file variable of the Vulkan loader that does not exist), `hints` (under WSL, when the selected adapter has device type `Cpu` or none was selected, one string naming the two routes to the GPU through Direct3D 12; empty otherwise), and `error` only on failure |
 | `q4-report` | `model`, `group`, `tensors` (one object per 2-D weight, by name: `name`, `shape` as stored, `relative_error`, `max_abs_error`, `groups`, `outlier_groups`, `outlier_fraction`) |
 
 `chat` is the one command that prints more than one object: it reads one
@@ -224,7 +227,7 @@ no `--json`.
 | Code | Meaning | What to do |
 |---|---|---|
 | 0 | Success | Read the JSON on stdout. |
-| 1 | Runtime error: I/O, the GPU, a kernel out of tolerance, or a wait for the GPU that ran past `FERROTENSOR_GPU_TIMEOUT_SECS`; or `train`, `finetune` or `pretrain` stopped because 32 optimizer steps in a row were skipped (non-finite gradients) or had a non-finite loss | Read `error`; retrying with the same input gives the same result, except after a timeout: check the driver (`nvidia-smi`, `dmesg`), or raise the limit (whole seconds, default 600, `0` for none). For a stopped run, lower `--lr`, set `--grad-clip`, or check the data for huge values. No adapter is saved. |
+| 1 | Runtime error: I/O, the GPU, a kernel that does not compile or is out of tolerance, or a wait for the GPU that ran past `FERROTENSOR_GPU_TIMEOUT_SECS`; or `train`, `finetune` or `pretrain` stopped because 32 optimizer steps in a row were skipped (non-finite gradients) or had a non-finite loss | Read `error`; retrying with the same input gives the same result, except after a timeout: check the driver (`nvidia-smi`, `dmesg`), or raise the limit (whole seconds, default 600, `0` for none). For a stopped run, lower `--lr`, set `--grad-clip`, or check the data for huge values. No adapter is saved. |
 | 2 | The request cannot be met on this machine, or the input is invalid | Change the request: fix the path or flag named in `error`; when nothing fits, use a smaller model, `--q4-weights`, or `--force` to try the smallest configuration. |
 | 101 | A panic, with no JSON on stdout | wgpu panics when the GPU device is lost, most often because it ran out of memory (stderr then ends with a hint). Lower `--batch-size` or `--seq-len`, or use `finetune`. |
 | 130 | `train`, `finetune` or `pretrain` got a first Ctrl-C (SIGINT), finished the current optimizer step and saved the adapter and its state; `error` is `interrupted at step N`, with `step`, `saved` and `resume` (stderr names the step and the flag to pass). A second Ctrl-C ends the process at once, with code 130 and nothing more saved. | Continue with `--resume FILE`, the saved adapter (for `pretrain`, `pretrain --resume` with the same flags). |
@@ -246,7 +249,7 @@ id that is not in the Hugging Face cache or whose snapshot has no `config.json` 
 `hf download <id>`); a flag
 value out of range; `serve` finding its address in use or not bindable (the
 message names it, and the model is not loaded) or a model whose tokenizer has no
-ChatML tokens; `--task dpo` with `finetune` (the planner does not count
+supported chat template; `--task dpo` with `finetune` (the planner does not count
 two sequences per pair or the reference pass yet; use `train`), with
 `--train-modules` other than `lora`, with `--world-size` above 1, with a
 `--dpo-beta` that is not a positive number, with a `.txt` or `.bin` file, with
@@ -269,14 +272,15 @@ reaches a tied `lm_head`, a rank above the smaller side of a targeted weight,
 or a `--resume` whose file was made with the other `--lora-init`;
 `export-adapter` of a PiSSA adapter; `generate` with a
 prompt that encodes to no tokens or is longer than the model's context; `chat`
-refusing a tokenizer without ChatML tokens or a message longer than the
+refusing a tokenizer without a supported chat template or a message longer than the
 model's context; and `merge`
 refusing its input (a non-empty `--out`, a quantized base, an adapter that
 does not match the base); `export-gguf` refusing its input (an `--out` that
-exists, a `model_type` other than `llama` or `qwen2`, a config `family_spec`
+exists, a `model_type` other than `llama`, `qwen2` or `qwen3`, a config `family_spec`
 refuses such as scaled RoPE (Llama 3.1 and later: the
 model builder accepts it, the GGUF file cannot carry it), a sliding window (Qwen2
-with `use_sliding_window`: the builder runs it, the file has no window), a `hidden_act`
+with `use_sliding_window`: the builder runs it, the file has no window), a
+`sliding_attention` entry in the `layer_types` of a `qwen3` config, a `hidden_act`
 other than SiLU (`gelu`, `gelu_new`, `gelu_pytorch_tanh`, `gelu_fast` and `relu`
 run here, but llama.cpp runs SiLU; `pack` refuses it too), a bias other than the query, key and value biases of a
 `qwen2` model, a quantized base, a tokenizer that
@@ -446,7 +450,7 @@ different text and build) gave 2.6474 with f16 and 3.7470 with 4-bit
 ([A10G run](benchmarks/RESULTS.md#4-bit-weights-the-gap-is-there-before-training)).
 Use 4-bit only when nothing else fits. `--q4-modules KEYS`, `--q4-skip KEYS`
 (keys as `--train-modules`, plus `layers.N` and `layers.A-B`) and
-`--q4-group 16|32|64|128|256` exist to study where that loss comes from, and
+`--q4-group 16|32|64|128` exist to study where that loss comes from, and
 `ferrotensor q4-report --model DIR --json` measures the 4-bit error of every
 weight matrix on the host, without a GPU. See
 [ferrotensor-cli/README.md](ferrotensor-cli/README.md#finding-where-the-4-bit-loss-comes-from).
@@ -508,6 +512,17 @@ kernels off with one warning on stderr, and later runs on that driver skip them
 without a recheck. `ferrotensor info --json` reports `coop_default` (`on`,
 `off`, `forced`, or `refused by self-check`), and `info --check` runs the same
 checks and reports each one.
+
+Matmuls against 4-bit and 8-bit base weights have cooperative-matrix kernels
+too, off by default: `FERROTENSOR_COOP_QUANT=1`, read once when the engine is
+built, sends them there where those kernels run; any other value counts as
+off. Off, they run on the kernels that decode the weight in f32. On, the
+weight is decoded in f32 and rounded to f16, the input is rounded to f16 and
+the sums are f32; a value past the f16 range is clamped, counted as above and
+marks its output tile with a NaN. The doc comment of `COOP_QUANT_ENV` in
+`ferrotensor-backend/src/engine/coop/mod.rs` states the error bound that
+`tests/gpu_coop.rs` checks. Those tests skip on an adapter without the
+matrices.
 
 The tile and K split of each of those matmuls come from static rules that were
 measured on one GPU. `FERROTENSOR_AUTOTUNE=1` times candidates instead, inside

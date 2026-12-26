@@ -524,8 +524,8 @@ training normally (losses 1.4960 and 1.6540).
   `silu`, `swish`, `gelu`, `gelu_new`, `gelu_pytorch_tanh`, `gelu_fast` or `relu`, linear, dynamic, yarn or longrope scaling, `use_sliding_window: true`
   on a model other than Mistral, Phi-3 or Qwen2) are refused with exit code 2. Mistral,
   Phi-3 and Qwen2 sliding-window attention is supported: a token attends to the last
-  `sliding_window` tokens, in training, `generate` and `chat`. Llama 3 tokenizers have no ChatML tokens, so
-  train with `--no-chat-template`; `chat` refuses them.
+  `sliding_window` tokens, in training, `generate` and `chat`. Llama 3 tokenizers get the Llama 3 chat template in
+  training, `generate` and `chat`.
   Qwen3-style attention (per-head
   RMSNorm of queries and keys before RoPE, `q_norm`/`k_norm`) is implemented
   and checked on a small synthetic model against a CPU reference of the

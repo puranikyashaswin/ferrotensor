@@ -3,9 +3,7 @@
 //! into chunks of keys that run as separate workgroups, then combined by a
 //! second pass (see flash_attention_decode_split.wgsl).
 
-use super::{
-    dummy_storage_of, immediate_params, uniform, Arg, AttentionOptions, ComputeEngine, Kernel,
-};
+use super::{immediate_params, uniform, Arg, AttentionOptions, ComputeEngine, Kernel};
 use crate::{DType, UnifiedTensor, WgpuContext};
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, PoisonError};
@@ -559,7 +557,7 @@ impl ComputeEngine {
         };
         if plan.chunks == 1 {
             // The kernel writes the output itself; the partial buffers are unused.
-            split(&dummy_storage_of(ctx, 16), &dummy_storage_of(ctx, 16));
+            split(self.stub_rw_a(ctx), self.stub_rw_b(ctx));
             return;
         }
         let rows = count as usize * shape.heads as usize * plan.chunks as usize;
@@ -853,8 +851,36 @@ mod tests {
         };
         let mut validator =
             naga::valid::Validator::new(naga::valid::ValidationFlags::all(), capabilities);
-        if let Err(e) = validator.validate(&module) {
-            panic!("{what}: WGSL validation error:\n{}", e.emit_to_string(src));
+        let info = match validator.validate(&module) {
+            Ok(info) => info,
+            Err(e) => panic!("{what}: WGSL validation error:\n{}", e.emit_to_string(src)),
+        };
+        // HLSL (DXC/FXC) rejects bitwise &, |, ^ on bool, which naga emits verbatim.
+        let check_fn = |func: &naga::Function, f_info: &naga::valid::FunctionInfo| {
+            for (_, expr) in func.expressions.iter() {
+                if let naga::Expression::Binary {
+                    op:
+                        naga::BinaryOperator::And
+                        | naga::BinaryOperator::InclusiveOr
+                        | naga::BinaryOperator::ExclusiveOr,
+                    left,
+                    ..
+                } = *expr
+                {
+                    let inner = f_info[left].ty.inner_with(&module.types);
+                    assert_ne!(
+                        inner.scalar_kind(),
+                        Some(naga::ScalarKind::Bool),
+                        "{what}: bitwise operator on bool fails HLSL/DXC compilation"
+                    );
+                }
+            }
+        };
+        for (handle, func) in module.functions.iter() {
+            check_fn(func, &info[handle]);
+        }
+        for (idx, ep) in module.entry_points.iter().enumerate() {
+            check_fn(&ep.function, info.get_entry_point(idx));
         }
     }
 

@@ -88,6 +88,16 @@ fn cases() -> Vec<Case> {
             vec![input(&[2, 6], 5), input(&[6], 6)],
             |x, e| Tensor::rms_norm(&x[0], &x[1], 0.1, e),
         ),
+        // Both outputs feed the loss, so the sum's gradient is the direct
+        // one plus the one through the norm.
+        case(
+            "add_rms_norm",
+            vec![input(&[2, 6], 5), input(&[2, 6], 8), input(&[6], 6)],
+            |x, e| {
+                let (h, normed) = Tensor::add_rms_norm(&x[0], &x[1], &x[2], 0.1, e);
+                Tensor::mul(&h, &normed, e)
+            },
+        ),
         case(
             "layer_norm",
             vec![input(&[2, 6], 5), input(&[6], 6), input(&[6], 7)],

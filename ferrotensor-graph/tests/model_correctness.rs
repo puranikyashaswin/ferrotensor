@@ -370,6 +370,65 @@ fn packed_batch_matches_the_padded_batch_on_its_real_rows() {
         .is_none());
 }
 
+/// The blocks hand each other the fused residual add and norm. Block
+/// checkpointing keeps the add and the norm apart, so it is the reference:
+/// the logits have the same bits, and the adapter gradients agree, on the
+/// padded batch and on the packed one.
+#[test]
+#[ignore = "needs a GPU"]
+fn chained_residual_norms_match_the_separate_ops() {
+    let first: [u32; 8] = IDS;
+    let second: [u32; 8] = [30, 2, 19, 7, 26, 26, 26, 26];
+    let rows = [&first[..], &second[..]];
+    let lens = [8, 5];
+    let head: Vec<u32> = (0..13).collect();
+    let run = |checkpoint: bool, packed: bool| {
+        let dir = TempDir::new("chained");
+        write_tiny_llama(dir.path(), &tiny_llama_weights());
+        let gpu = gpu();
+        let model = build_model(&gpu, dir.path(), Some(lora_everywhere()), false)
+            .with_block_checkpointing(checkpoint);
+        let out = if packed {
+            model
+                .forward_batch_head_rows_packed(&gpu.engine, (&rows, &lens), None, &head)
+                .expect("a padded all-attention batch packs")
+        } else {
+            model.forward_batch_head_rows(&gpu.engine, &rows, None, &head)
+        };
+        let logits = host(&gpu, &out);
+        let seed: Vec<f32> = (0..logits.len())
+            .map(|i| ((i % 7) as f32 - 3.0) * 0.01)
+            .collect();
+        out.accumulate_grad(
+            &gpu.engine,
+            &UnifiedTensor::new(&gpu.ctx, &seed, &out.data.shape),
+        );
+        out.backward(&gpu.engine);
+        let grads: Vec<Vec<f32>> = model
+            .lora_params()
+            .iter()
+            .map(|p| match p.grad.borrow().as_ref() {
+                Some(g) => pollster::block_on(g.to_vec(&gpu.ctx)).expect("GPU readback"),
+                None => Vec::new(),
+            })
+            .collect();
+        (logits, grads)
+    };
+    for packed in [false, true] {
+        let (want, want_grads) = run(true, packed);
+        let (got, got_grads) = run(false, packed);
+        let bits = |v: &[f32]| v.iter().map(|x| x.to_bits()).collect::<Vec<_>>();
+        assert_eq!(bits(&got), bits(&want), "logits, packed {packed}");
+        assert_eq!(got_grads.len(), want_grads.len());
+        let mut nonzero = 0;
+        for (i, (g, w)) in got_grads.iter().zip(&want_grads).enumerate() {
+            assert_close(g, w, 1e-6, &format!("adapter grad {i}, packed {packed}"));
+            nonzero += usize::from(g.iter().any(|v| *v != 0.0));
+        }
+        assert!(nonzero > 0, "every adapter gradient is zero");
+    }
+}
+
 #[test]
 #[ignore = "needs a GPU"]
 fn kv_cache_decoding_matches_the_full_forward() {

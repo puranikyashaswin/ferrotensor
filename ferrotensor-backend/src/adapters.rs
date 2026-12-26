@@ -340,11 +340,34 @@ pub fn backends() -> wgpu::Backends {
     wgpu::Backends::from_env().unwrap_or(wgpu::Backends::all())
 }
 
+/// The instance flags: wgpu's defaults for this build, then its `WGPU_*`
+/// flag variables, so `WGPU_ALLOW_UNDERLYING_NONCOMPLIANT_ADAPTER=1` lists a
+/// non-conformant Vulkan driver such as Mesa's Dozen under WSL2.
+pub fn instance_flags() -> wgpu::InstanceFlags {
+    wgpu::InstanceFlags::from_build_config().with_env()
+}
+
+/// Whether this process runs under WSL: `WSL_DISTRO_NAME` is set, as WSL
+/// does in every session, or the kernel release names Microsoft.
+pub fn under_wsl() -> bool {
+    std::env::var_os("WSL_DISTRO_NAME").is_some()
+        || std::fs::read_to_string("/proc/sys/kernel/osrelease")
+            .is_ok_and(|release| is_wsl_release(&release))
+}
+
+/// Whether a kernel release string is WSL's, such as
+/// `6.6.87.2-microsoft-standard-WSL2`.
+fn is_wsl_release(release: &str) -> bool {
+    let release = release.to_ascii_lowercase();
+    release.contains("microsoft") || release.contains("wsl")
+}
+
 /// A wgpu instance on `backends`, with the backend options (such as the DX12
 /// shader compiler, `WGPU_DX12_COMPILER`) read from the environment.
 pub fn instance(backends: wgpu::Backends) -> wgpu::Instance {
     let mut desc = wgpu::InstanceDescriptor::new_without_display_handle();
     desc.backends = backends;
+    desc.flags = instance_flags();
     desc.backend_options = wgpu::BackendOptions::from_env_or_default();
     wgpu::Instance::new(desc)
 }
@@ -400,7 +423,7 @@ pub fn hidden_adapters() -> Vec<HiddenAdapter> {
     let mut desc = wgpu::InstanceDescriptor::new_without_display_handle();
     desc.backends = backends;
     desc.backend_options = wgpu::BackendOptions::from_env_or_default();
-    desc.flags |= wgpu::InstanceFlags::ALLOW_UNDERLYING_NONCOMPLIANT_ADAPTER;
+    desc.flags = instance_flags() | wgpu::InstanceFlags::ALLOW_UNDERLYING_NONCOMPLIANT_ADAPTER;
     pollster::block_on(wgpu::Instance::new(desc).enumerate_adapters(backends))
         .iter()
         .map(wgpu::Adapter::get_info)
@@ -416,7 +439,8 @@ pub fn hidden_adapters() -> Vec<HiddenAdapter> {
             name: info.name,
             backend: format!("{:?}", info.backend),
             device_type: format!("{:?}", info.device_type),
-            reason: "not a conformant Vulkan driver, which wgpu does not list".to_string(),
+            reason: "not a conformant Vulkan driver, which wgpu lists only with WGPU_ALLOW_UNDERLYING_NONCOMPLIANT_ADAPTER=1"
+                .to_string(),
         })
         .chain(unopened(&system_gpus(), &shown, unopened_reason(chosen)))
         .collect()
@@ -573,15 +597,44 @@ fn max_abs_diff(a: &[f32], b: &[f32]) -> f32 {
     diffs.fold(0.0, f32::max)
 }
 
-/// Run matmul (odd, non-square sizes), softmax and RMSNorm on `ctx`'s GPU
-/// and compare each with a CPU reference computed in f64, then the
-/// cooperative-matrix kernels (if the device has them) with the scalar ones.
+/// Compile every core kernel of the engine, then run matmul (odd, non-square
+/// sizes), softmax and RMSNorm on `ctx`'s GPU and compare each with a CPU
+/// reference computed in f64, then the cooperative-matrix kernels (if the
+/// device has them) with the scalar ones.
+///
+/// A kernel that the device cannot compile gives a failed result named
+/// `compile <entry point>`, and its reason is logged. Nothing runs then.
 ///
 /// # Errors
 /// [`ReadbackError`] when a result cannot be read back from the GPU.
 pub async fn self_check(ctx: &WgpuContext) -> Result<Vec<CheckResult>, ReadbackError> {
-    let engine = ComputeEngine::new(ctx);
-    let mut results = Vec::new();
+    self_check_engine(ctx, &ComputeEngine::build(ctx)).await
+}
+
+/// [`self_check`] of `engine`, which has not had its first-use check.
+pub(crate) async fn self_check_engine(
+    ctx: &WgpuContext,
+    engine: &ComputeEngine,
+) -> Result<Vec<CheckResult>, ReadbackError> {
+    // Kernels compile on their first dispatch, so without this a broken one
+    // would show in the middle of a run.
+    let mut results: Vec<CheckResult> = engine
+        .compile_core_kernels(ctx)
+        .into_iter()
+        .map(|(entry_point, why)| {
+            log::error!("the kernel {entry_point} does not compile: {why}");
+            CheckResult {
+                name: format!("compile {entry_point}"),
+                max_abs_err: f32::INFINITY,
+                tolerance: 0.0,
+            }
+        })
+        .collect();
+    // The checks below dispatch kernels, and a refused one ends the process.
+    if !results.is_empty() {
+        return Ok(results);
+    }
+    engine.coop_first_use_check(ctx);
 
     // matmul with sizes that are not multiples of any tile size.
     let (m, k, n) = (37, 53, 29);
@@ -678,6 +731,14 @@ pub fn coop_default(ctx: &WgpuContext) -> CoopDefault {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_wsl_kernel_release_is_recognised() {
+        assert!(is_wsl_release("6.18.40.1-microsoft-standard-WSL2\n"));
+        assert!(is_wsl_release("4.4.0-19041-Microsoft"));
+        assert!(!is_wsl_release("6.8.0-1018-aws"));
+        assert!(!is_wsl_release("24.6.0"));
+    }
+
     #[test]
     fn a_driver_file_that_does_not_exist_gets_a_warning() {
         let sep = if cfg!(windows) { ";" } else { ":" };

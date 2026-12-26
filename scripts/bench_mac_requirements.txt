@@ -5,5 +5,5 @@
 mlx-lm[train]==0.32.2
 torch==2.15.0
 peft==0.21.2
-transformers==5.22.2
+transformers==5.25.0
 datasets==5.2.0

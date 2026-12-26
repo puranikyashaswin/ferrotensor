@@ -5,7 +5,7 @@ use super::matvec_q4_fast::apple_subgroups;
 use super::skinny::SkinnyTile;
 use super::small_m::{self, SmallMLaunch, SmallMTile};
 use super::{decode_matvec, decode_matvec_nk, decode_matvec_wide};
-use super::{grid, uniform, ComputeEngine, Kernel};
+use super::{grid, uniform, ComputeEngine, LazyKernel};
 use crate::kernel_timing::KernelLabel;
 use crate::{DType, UnifiedTensor, WgpuContext};
 
@@ -648,7 +648,7 @@ impl ComputeEngine {
                 matches!(layout, Layout::Plain),
                 "a weight in blocks is read as `a @ b` only"
             );
-            if !self.coop_routes(b.dtype, (m, k, n))
+            if !self.coop_routes_optin(b.dtype, (m, k, n))
                 || !self.matmul_coop(ctx, (false, LoaderKind::Plain), (m, k, n), [a, b, out], ep)
             {
                 self.matvec_q4_blocks(ctx, (m, k, n), [a, b, out], ep);
@@ -660,25 +660,26 @@ impl ComputeEngine {
             Layout::TransposedB => Some(true),
             Layout::TransposedA => None,
         };
-        // Keep the specialized few-row Q4 matvec for the plain Q4 products of few
-        // rows it takes (see `q4_rows_routes`); larger Q4 products and all Q4
-        // backward passes (TransposedB) use cooperative matrices when active.
-        let keep_q4_rows = b.dtype == DType::Q4
-            && matches!(layout, Layout::Plain)
-            && ep == Epilogue::STORE
-            && self.q4_rows_routes(ctx, b, (m, k));
-        if !keep_q4_rows {
-            if let Some(transposed_b) = coop_layout.filter(|_| self.coop_routes(b.dtype, (m, k, n)))
-            {
-                if self.matmul_coop(
-                    ctx,
-                    (transposed_b, LoaderKind::Plain),
-                    (m, k, n),
-                    [a, b, out],
-                    ep,
-                ) {
-                    return None;
-                }
+        // A 4-bit or 8-bit weight routes here only with FERROTENSOR_COOP_QUANT=1
+        // (`coop_routes`). Then the few-row Q4 matvec still takes small plain
+        // Q4 products, such as chunked prefill (see `q4_rows_routes`).
+        let keep_q4_rows = || {
+            b.dtype == DType::Q4
+                && matches!(layout, Layout::Plain)
+                && ep == Epilogue::STORE
+                && self.q4_rows_routes(ctx, b, (m, k))
+        };
+        if let Some(transposed_b) =
+            coop_layout.filter(|_| self.coop_routes(b.dtype, (m, k, n)) && !keep_q4_rows())
+        {
+            if self.matmul_coop(
+                ctx,
+                (transposed_b, LoaderKind::Plain),
+                (m, k, n),
+                [a, b, out],
+                ep,
+            ) {
+                return None;
             }
         }
         if b.dtype == DType::Q8 {
@@ -938,7 +939,7 @@ impl ComputeEngine {
 /// The kernel timing label of a matmul: its layout and a size class, since
 /// decode rows (`m <= 4`), LoRA-rank shapes and large products run
 /// differently.
-fn matmul_label(kernel: &Kernel, layout: Layout, m: u32, k: u32, n: u32) -> KernelLabel {
+fn matmul_label(kernel: &LazyKernel, layout: Layout, m: u32, k: u32, n: u32) -> KernelLabel {
     let size_class = if m <= 4 {
         "m<=4"
     } else if m.min(k).min(n) <= 64 {
