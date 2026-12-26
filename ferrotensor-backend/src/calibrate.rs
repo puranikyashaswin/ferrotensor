@@ -54,7 +54,7 @@ impl CalibrateMode {
 }
 
 /// Schema version of [`HardwareCalibration`]; incompatible cache files are ignored.
-pub const CALIBRATION_SCHEMA_VERSION: u32 = 5;
+pub const CALIBRATION_SCHEMA_VERSION: u32 = 6;
 /// Number of rotated round-robin rounds used by comparative probe timings.
 pub const INTERLEAVED_ROUNDS: usize = 7;
 /// Representative row buckets timed by Probe 2 (matrix cores).
@@ -317,6 +317,36 @@ pub struct AttentionFusionBucket {
     pub gate_up_spoilt_widths: Vec<u32>,
 }
 
+/// Outcome of checking one cooperative flash-attention row size against scalar
+/// flash attention in Probe 4.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FlashCoopCheck {
+    /// The kernel did not route (`routed == false`): stays "not measured".
+    NotMeasured,
+    /// The kernel ran and matched scalar flash attention within [`selfcheck::FLASH_TOLERANCE`].
+    Verified,
+    /// The kernel ran and produced wrong values (non-finite or above tolerance).
+    FoundWrong,
+}
+
+/// Classifies one cooperative flash-attention parity check against scalar flash.
+#[must_use]
+pub fn check_flash_coop_output(
+    routed: bool,
+    got: &[f32],
+    ref_out: &[f32],
+) -> (FlashCoopCheck, f32) {
+    if !routed {
+        return (FlashCoopCheck::NotMeasured, 0.0);
+    }
+    let (err, _) = selfcheck::compare(got, ref_out);
+    if err.is_finite() && err <= selfcheck::FLASH_TOLERANCE {
+        (FlashCoopCheck::Verified, err)
+    } else {
+        (FlashCoopCheck::FoundWrong, err)
+    }
+}
+
 /// Probe 4 output: attention row size and row-dependent projection fusion rules.
 #[derive(Clone, Debug, PartialEq)]
 pub struct AttentionFusionCalibration {
@@ -330,13 +360,35 @@ pub struct AttentionFusionCalibration {
     /// Three-state cooperative flash preference: `None` when cooperative flash
     /// attention was not available or not timed (or all buckets spoilt),
     /// `Some(true)` when cooperative flash beat standard overall, and
-    /// `Some(false)` when cooperative flash was timed and standard won or tied.
+    /// `Some(false)` when cooperative flash was timed and standard won or tied
+    /// (or every cooperative flash row size was found wrong).
     pub flash_coop_preferred: Option<bool>,
+    /// Cooperative flash row sizes (`32` and/or `64`) that ran in Probe 4 and
+    /// failed parity ("found wrong", distinct from "not measured").
+    pub flash_coop_wrong_rows: Vec<u32>,
     /// Per-bucket detailed timing breakdown.
     pub buckets: Vec<AttentionFusionBucket>,
 }
 
 impl AttentionFusionCalibration {
+    /// True when Probe 4 ran cooperative flash with `rows` (`32` or `64`) and
+    /// found its output wrong.
+    #[must_use]
+    pub fn is_flash_row_wrong(&self, rows: u32) -> bool {
+        self.flash_coop_wrong_rows.contains(&rows)
+    }
+
+    /// True when every cooperative flash row size supported by `fragment` (`8`
+    /// supports only `32`; `16` supports `32` and `64`) was found wrong.
+    #[must_use]
+    pub fn all_flash_coop_wrong_for_fragment(&self, fragment: u32) -> bool {
+        if fragment == 8 {
+            self.is_flash_row_wrong(32)
+        } else {
+            self.is_flash_row_wrong(32) && self.is_flash_row_wrong(64)
+        }
+    }
+
     /// True when every QKV bucket is non-spoilt and separate projections beat
     /// fused QKV by more than 3% (as opposed to ties or spoilt timings, where
     /// training keeps the built-in `Auto` default).
@@ -348,9 +400,28 @@ impl AttentionFusionCalibration {
             })
     }
 
-    /// Returns a calibrated flash-coop row size (`32` or `64`) only when
-    /// `(batch, heads, seq_q, seq_k)` falls within the shape regime timed by
-    /// Probe 4; returns `None` outside timed shapes so the built-in rule decides.
+    /// True when bucket `rows` has no spoilt GateUp widths and separate
+    /// projections beat fused GateUp by more than 3% at every measured width.
+    #[must_use]
+    pub fn gate_up_all_separate_wins(&self, rows: u32) -> bool {
+        let Some(b) = self.buckets.iter().find(|b| b.rows == rows) else {
+            return false;
+        };
+        b.gate_up_spoilt_widths.is_empty()
+            && [
+                Some(b.gate_up_narrow),
+                Some(b.gate_up_wide),
+                b.gate_up_xwide,
+            ]
+            .into_iter()
+            .flatten()
+            .all(|(_, f, s)| compare_fusion(f, s) == Some(false))
+    }
+
+    /// Returns a calibrated flash-coop row size (`32` or `64`): when one row
+    /// size was found wrong in Probe 4, forces the other valid size across all
+    /// shapes; otherwise returns a calibrated size only when `(batch, heads,
+    /// seq_q, seq_k)` falls within the shape regime timed by Probe 4.
     #[must_use]
     pub fn recommended_flash_rows(
         &self,
@@ -359,6 +430,17 @@ impl AttentionFusionCalibration {
         seq_q: u32,
         seq_k: u32,
     ) -> Option<u32> {
+        let w32 = self.is_flash_row_wrong(32);
+        let w64 = self.is_flash_row_wrong(64);
+        if w32 && w64 {
+            return None;
+        }
+        if w32 {
+            return (self.flash_coop_preferred != Some(false)).then_some(64);
+        }
+        if w64 {
+            return (self.flash_coop_preferred != Some(false)).then_some(32);
+        }
         if self.flash_coop_preferred != Some(true)
             || seq_q != seq_k
             || seq_q < 32
@@ -489,6 +571,7 @@ impl HardwareCalibration {
                 gate_up_fuse_max_width_by_rows: BTreeMap::new(),
                 flash_rows: 0,
                 flash_coop_preferred: Some(true),
+                flash_coop_wrong_rows: Vec::new(),
                 buckets: Vec::new(),
             },
             calibration_seconds: 1.0,
@@ -868,7 +951,8 @@ fn render_calibration_cache(cal: &HardwareCalibration) -> String {
         .kv("gelem", &r.reduction_gelem_per_s)
         .kv("sg", &r.subgroup_size)
         .kv("large", &r.large_buffer_bytes)
-        .kv("l2b", &r.l2_buffer_bytes);
+        .kv("l2b", &r.l2_buffer_bytes)
+        .kv("fwrong", &cal.attention_fusion.flash_coop_wrong_rows);
     out.push('\n');
     for b in &cal.matrix_cores.buckets {
         RecWriter::begin(&mut out, "matrix")
@@ -953,7 +1037,7 @@ fn parse_calibration_cache(
         hdr.get("schema")?,
     );
 
-    let mut meta_roof: Option<(bool, f64, MemoryRoofline)> = None;
+    let mut meta_roof: Option<(bool, f64, MemoryRoofline, Vec<u32>)> = None;
     let mut raw_matrix = Vec::new();
     let mut raw_decode: Vec<((u32, u32, u32), Vec<DecodeKernelTiming>)> = Vec::new();
     let mut raw_fusion = Vec::new();
@@ -972,6 +1056,10 @@ fn parse_calibration_cache(
                 if meta_roof.is_some() {
                     return Err(corrupt(ln, "duplicate roofline"));
                 }
+                let fwrong: Vec<u32> = r.get("fwrong")?;
+                if fwrong.iter().any(|&rows| rows != 32 && rows != 64) {
+                    return Err(corrupt(ln, "invalid flash_coop_wrong_rows"));
+                }
                 meta_roof = Some((
                     r.get("coop")?,
                     r.get("secs")?,
@@ -984,6 +1072,7 @@ fn parse_calibration_cache(
                         large_buffer_bytes: r.get("large")?,
                         l2_buffer_bytes: r.get("l2b")?,
                     },
+                    fwrong,
                 ));
             }
             "matrix" => {
@@ -1054,11 +1143,11 @@ fn parse_calibration_cache(
         }
     }
 
-    let (coop_available, calibration_seconds, memory_roofline) =
+    let (coop_available, calibration_seconds, memory_roofline, flash_wrong) =
         meta_roof.ok_or_else(|| corrupt(1, "missing roofline"))?;
     let matrix_cores = finalize_matrix_cores(coop_available, memory_roofline.vram_gbps, raw_matrix);
     let decode_skinny = finalize_decode_skinny(backend == "Metal", raw_decode)?;
-    let attention_fusion = finalize_attention_fusion(raw_fusion);
+    let attention_fusion = finalize_attention_fusion_with_wrong(raw_fusion, flash_wrong);
 
     Ok(HardwareCalibration {
         schema_version,
@@ -2199,22 +2288,28 @@ pub fn probe_decode_skinny(
 // Probe 4: Attention (Flash-Coop 32 vs 64 vs standard) and QKV / GateUp fusion
 // ---------------------------------------------------------------------------
 
-#[cfg(test)]
-pub(crate) fn finalize_attention_fusion_for_test(
-    buckets: Vec<AttentionFusionBucket>,
-) -> AttentionFusionCalibration {
-    finalize_attention_fusion(buckets)
-}
-
-fn finalize_attention_fusion(
+#[doc(hidden)]
+pub fn finalize_attention_fusion_with_wrong(
     mut buckets: Vec<AttentionFusionBucket>,
+    mut flash_coop_wrong_rows: Vec<u32>,
 ) -> AttentionFusionCalibration {
+    flash_coop_wrong_rows.retain(|&r| r == 32 || r == 64);
+    flash_coop_wrong_rows.sort_unstable();
+    flash_coop_wrong_rows.dedup();
+    let w32 = flash_coop_wrong_rows.contains(&32);
+    let w64 = flash_coop_wrong_rows.contains(&64);
     let mut gate_up_fuse_max_width_by_rows = BTreeMap::new();
     let mut qkv_fuse_min_rows = None;
     let (mut votes_std, mut votes_coop, mut under_32, mut under_64, mut filled_32, mut filled_64) =
         (0, 0, 0, 0, 0, 0);
 
     for b in &mut buckets {
+        if w32 {
+            b.flash_coop_32_us = None;
+        }
+        if w64 {
+            b.flash_coop_64_us = None;
+        }
         b.gate_up_spoilt_widths.sort_unstable();
         b.gate_up_spoilt_widths.dedup();
         let mut best_us = b.flash_standard_us;
@@ -2274,12 +2369,20 @@ fn finalize_attention_fusion(
             gate_up_fuse_max_width_by_rows.insert(b.rows, max_w);
         }
     }
-    let flash_coop_preferred = if votes_coop + votes_std == 0 {
+    let flash_coop_preferred = if w32 && w64 {
+        Some(false)
+    } else if votes_coop + votes_std == 0 {
         None
     } else {
         Some(votes_coop > votes_std)
     };
-    let flash_rows = if flash_coop_preferred != Some(true) {
+    let flash_rows = if flash_coop_preferred == Some(false) || (w32 && w64) {
+        0
+    } else if w32 {
+        64
+    } else if w64 {
+        32
+    } else if flash_coop_preferred != Some(true) {
         0
     } else if filled_32 > filled_64 {
         32
@@ -2293,8 +2396,21 @@ fn finalize_attention_fusion(
         gate_up_fuse_max_width_by_rows,
         flash_rows,
         flash_coop_preferred,
+        flash_coop_wrong_rows,
         buckets,
     }
+}
+
+#[cfg(test)]
+pub(crate) fn finalize_attention_fusion_for_test(
+    buckets: Vec<AttentionFusionBucket>,
+) -> AttentionFusionCalibration {
+    finalize_attention_fusion(buckets)
+}
+
+#[cfg(test)]
+fn finalize_attention_fusion(buckets: Vec<AttentionFusionBucket>) -> AttentionFusionCalibration {
+    finalize_attention_fusion_with_wrong(buckets, Vec::new())
 }
 
 struct GateUpWork {
@@ -2533,7 +2649,9 @@ pub fn probe_attention_and_fusion(
     };
 
     // Verify each cooperative flash candidate against scalar flash on the
-    // smallest bucket before timing, dropping any candidate that fails parity.
+    // smallest bucket before timing, recording any candidate that ran and
+    // produced wrong values as "found wrong" (distinct from "not measured").
+    let mut flash_wrong_rows = Vec::new();
     if flash_modes.len() > 1 {
         run_flash(0, 0);
         let ref_out = pollster::block_on(flash_bufs[0].3.to_vec(ctx))?;
@@ -2543,13 +2661,19 @@ pub fn probe_attention_and_fusion(
             run_flash(0, m);
             let routed = engine.flash_coop_runs().0 > before_runs;
             let got = pollster::block_on(flash_bufs[0].3.to_vec(ctx))?;
-            let (err, _) = selfcheck::compare(&got, &ref_out);
-            if routed && err.is_finite() && err <= selfcheck::FLASH_TOLERANCE {
-                verified_modes.push(m);
-            } else {
-                log::warn!(
-                    "calibration Probe 4 rejected flash_coop {m}-row kernel (routed={routed}, err={err})"
-                );
+            match check_flash_coop_output(routed, &got, &ref_out) {
+                (FlashCoopCheck::Verified, _) => verified_modes.push(m),
+                (FlashCoopCheck::FoundWrong, err) => {
+                    flash_wrong_rows.push(m);
+                    log::warn!(
+                        "calibration Probe 4 found flash_coop {m}-row kernel wrong (err={err})"
+                    );
+                }
+                (FlashCoopCheck::NotMeasured, _) => {
+                    log::warn!(
+                        "calibration Probe 4 skipped flash_coop {m}-row kernel (routed=false)"
+                    );
+                }
             }
         }
         flash_modes = verified_modes;
@@ -2724,7 +2848,10 @@ pub fn probe_attention_and_fusion(
             }
         }
     }
-    Ok(finalize_attention_fusion(buckets))
+    Ok(finalize_attention_fusion_with_wrong(
+        buckets,
+        flash_wrong_rows,
+    ))
 }
 
 #[cfg(test)]
@@ -3049,6 +3176,108 @@ mod tests {
         assert!(!probe_allows_coop(true, true));
         assert!(probe_allows_coop(true, false));
         assert!(!probe_allows_coop(false, false));
+    }
+
+    #[test]
+    fn found_wrong_flash_coop_sizes_persist_through_cache_and_stay_distinct_from_not_measured() {
+        let ref_out = [1.0f32, -0.5, 0.25, 0.75];
+        let wrong_out = [1.0f32, 5.0, 0.25, 0.75];
+        assert_eq!(
+            check_flash_coop_output(true, &ref_out, &ref_out).0,
+            FlashCoopCheck::Verified
+        );
+        assert_eq!(
+            check_flash_coop_output(true, &wrong_out, &ref_out).0,
+            FlashCoopCheck::FoundWrong
+        );
+        assert_eq!(
+            check_flash_coop_output(false, &wrong_out, &ref_out).0,
+            FlashCoopCheck::NotMeasured
+        );
+
+        let key = CalibrationKey {
+            adapter_name: "Test GPU".into(),
+            vendor_id: 0x10de,
+            device_id: 1,
+            driver: "drv 1.0".into(),
+            backend: "Vulkan".into(),
+        };
+        let mk_bucket = |rows, c32, c64| AttentionFusionBucket {
+            rows,
+            attn_heads: 32,
+            flash_standard_us: 120.0,
+            flash_coop_32_us: c32,
+            flash_coop_64_us: c64,
+            winning_flash_rows: 0,
+            qkv_fused_us: 80.0,
+            qkv_separate_us: 95.0,
+            qkv_fused_wins: false,
+            gate_up_narrow: (3072, 100.0, 120.0),
+            gate_up_wide: (8192, 200.0, 220.0),
+            gate_up_xwide: None,
+            gate_up_max_fuse_width: 0,
+            flash_spoilt: false,
+            qkv_spoilt: false,
+            gate_up_spoilt_widths: Vec::new(),
+        };
+        let roundtrip = |wrong: Vec<u32>, c32: Option<f64>, c64: Option<f64>, tag: &str| {
+            let mut cal = sample_calibration(&key);
+            cal.attention_fusion = finalize_attention_fusion_with_wrong(
+                [256, 512, 1024]
+                    .into_iter()
+                    .map(|r| mk_bucket(r, c32, c64))
+                    .collect(),
+                wrong,
+            );
+            let path = std::env::temp_dir().join(format!(
+                "ferrotensor-cal-wrong-{tag}-{}.txt",
+                std::process::id()
+            ));
+            save_calibration_cache(&path, &cal).expect("save calibration");
+            let loaded = load_calibration_cache(&path, &key).expect("reload calibration");
+            let _ = std::fs::remove_file(&path);
+            loaded
+        };
+
+        // Only 32 wrong, 64 valid and fastest: never 32 on any shape.
+        let cal_w32 = roundtrip(vec![32], None, Some(50.0), "w32");
+        assert_eq!(cal_w32.attention_fusion.flash_coop_wrong_rows, vec![32]);
+        assert_eq!(cal_w32.attention_fusion.flash_coop_preferred, Some(true));
+        assert_eq!(cal_w32.recommended_flash_rows(1, 4, 64, 64), Some(64));
+        assert_eq!(cal_w32.recommended_flash_rows(8, 32, 1024, 1024), Some(64));
+        assert_eq!(cal_w32.recommended_flash_rows(1, 32, 256, 512), Some(64));
+        assert!(cal_w32
+            .attention_fusion
+            .all_flash_coop_wrong_for_fragment(8));
+        assert!(!cal_w32
+            .attention_fusion
+            .all_flash_coop_wrong_for_fragment(16));
+
+        // Only 64 wrong, 32 valid and fastest: never 64 on any shape.
+        let cal_w64 = roundtrip(vec![64], Some(45.0), None, "w64");
+        assert_eq!(cal_w64.attention_fusion.flash_coop_wrong_rows, vec![64]);
+        assert_eq!(cal_w64.attention_fusion.flash_coop_preferred, Some(true));
+        assert_eq!(cal_w64.recommended_flash_rows(1, 4, 64, 64), Some(32));
+        assert_eq!(cal_w64.recommended_flash_rows(8, 32, 1024, 1024), Some(32));
+        assert_eq!(cal_w64.recommended_flash_rows(1, 32, 256, 512), Some(32));
+
+        // Both 32 and 64 wrong: standard kernel (Some(false)), not "not measured" (None).
+        let cal_both = roundtrip(vec![32, 64], None, None, "both");
+        assert_eq!(
+            cal_both.attention_fusion.flash_coop_wrong_rows,
+            vec![32, 64]
+        );
+        assert_eq!(cal_both.attention_fusion.flash_coop_preferred, Some(false));
+        assert_eq!(cal_both.attention_fusion.flash_rows, 0);
+        assert_eq!(cal_both.recommended_flash_rows(1, 32, 256, 256), None);
+        assert!(cal_both
+            .attention_fusion
+            .all_flash_coop_wrong_for_fragment(16));
+
+        // Neither ran (routed = false without wrong values): stays "not measured".
+        let cal_nm = roundtrip(Vec::new(), None, None, "nm");
+        assert!(cal_nm.attention_fusion.flash_coop_wrong_rows.is_empty());
+        assert_eq!(cal_nm.attention_fusion.flash_coop_preferred, None);
     }
 
     #[test]

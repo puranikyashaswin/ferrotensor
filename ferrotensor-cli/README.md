@@ -434,10 +434,13 @@ fusion) and caches the result in `calibrate.txt` beside `autotune.txt`
 `--retune` to re-measure, `--json` for structured output, and
 `--allow-software` on a software Vulkan adapter.
 
-- `FERROTENSOR_CALIBRATE=0` disables loading cached calibration everywhere;
-  `FERROTENSOR_CALIBRATE=1` also seeds cooperative matmuls without
-  `FERROTENSOR_AUTOTUNE`. Explicit kernel environment variables always win
-  over cached calibration.
+- `FERROTENSOR_CALIBRATE=0` disables loading cached calibration in training and
+  inference commands, while `ferrotensor tune` still reads its stored result
+  unless `--retune` is passed. `finetune --autotune-plan` runs the `tune`
+  measurements first when no cache exists and stores them for later runs
+  (skipped when `FERROTENSOR_CALIBRATE=0`). `FERROTENSOR_CALIBRATE=1` also
+  seeds cooperative matmuls without `FERROTENSOR_AUTOTUNE`, and explicit kernel
+  environment variables always win over cached calibration.
 - `ferrotensor info` and `ferrotensor info --json` also report host
   `power_source`, `power_mode`, `thermal`, and `gpu_clock_mhz`.
 
