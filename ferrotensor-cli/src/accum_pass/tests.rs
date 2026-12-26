@@ -1,0 +1,974 @@
+use super::*;
+
+fn text(micro: Micro) -> Batch {
+    match micro {
+        Micro::Text(batch) => *batch,
+        Micro::Pairs(_) => panic!("not a text batch"),
+    }
+}
+
+/// A dataset of sequences with `lens` tokens, supervised on all but the
+/// first one.
+fn dataset(lens: &[usize]) -> TextDataset {
+    let mut data = TextDataset::new();
+    for (s, &len) in (0u32..).zip(lens) {
+        let ids: Vec<u32> = (0..len as u32).map(|i| 100 * s + i + 1).collect();
+        data.add_sample(ids.clone(), ids);
+    }
+    data
+}
+
+fn batches(lens: &[usize], batch: usize) -> impl Iterator<Item = Micro> {
+    DataLoader::new_with_pad_token(dataset(lens), batch, false, 9).map(|b| Micro::Text(Box::new(b)))
+}
+
+#[test]
+fn gathered_batches_equal_one_loader_batch_of_their_sequences() {
+    let lens = [3, 7, 2, 5, 9, 4, 6];
+    for (batch, per_pass) in [(1, 4), (1, 2), (2, 2), (1, 7), (2, 4)] {
+        let mut rest = batches(&lens, batch);
+        let mut reference = batches(&lens, batch * per_pass);
+        let mut passes = 0;
+        while let Some(first) = rest.next() {
+            let got = text(gather(first, &mut rest, per_pass, usize::MAX, 9).expect("same kind"));
+            let want = text(reference.next().expect("as many passes"));
+            assert_eq!(got.input_ids, want.input_ids, "{batch} {per_pass}");
+            assert_eq!(got.target_ids, want.target_ids);
+            assert_eq!(got.padded_input_ids, want.padded_input_ids);
+            assert_eq!(got.padded_target_ids, want.padded_target_ids);
+            assert_eq!(got.attention_mask, want.attention_mask);
+            assert_eq!(got.loss_masks, want.loss_masks);
+            assert_eq!(got.batch_size, want.batch_size);
+            assert_eq!(got.max_seq_len, want.max_seq_len);
+            passes += 1;
+        }
+        assert!(reference.next().is_none(), "{batch} {per_pass}");
+        // The last, shorter pass is there: nothing is dropped.
+        assert_eq!(passes, lens.len().div_ceil(batch * per_pass));
+    }
+}
+
+#[test]
+fn a_pass_stops_at_the_sequences_left_before_the_step() {
+    let mut rest = batches(&[3; 8], 1);
+    let first = rest.next().expect("batches");
+    let pass = text(gather(first, &mut rest, 4, 3, 9).expect("same kind"));
+    assert_eq!(pass.batch_size, 3);
+    assert_eq!(rest.count(), 5, "the rest stays for the next step");
+}
+
+#[test]
+fn text_and_pairs_do_not_join() {
+    let first = batches(&[3], 1).next().expect("one");
+    let mut rest = std::iter::once(Micro::Pairs(Vec::new()));
+    assert!(gather(first, &mut rest, 2, 8, 0).is_err());
+}
+
+#[test]
+fn per_pass_is_auto_or_a_count() {
+    assert_eq!(parse_per_pass("auto"), Ok(PerPass::Auto));
+    assert_eq!(parse_per_pass("AUTO"), Ok(PerPass::Auto));
+    assert_eq!(parse_per_pass("1"), Ok(PerPass::Fixed(1)));
+    assert_eq!(parse_per_pass("8"), Ok(PerPass::Fixed(8)));
+    assert!(parse_per_pass("0").is_err());
+    assert!(parse_per_pass("-2").is_err());
+    assert!(parse_per_pass("two").is_err());
+}
+
+#[test]
+fn a_single_sequence_runs_padded_and_a_batch_runs_its_real_rows() {
+    let shape = |rows, real, longest| Shape {
+        rows,
+        real,
+        longest,
+    };
+    let pass = |active, padded| Pass { active, padded };
+    assert_eq!(Pass::of(shape(1, 49, 49), true, 0), pass(64, 64));
+    assert_eq!(Pass::of(shape(2, 80, 49), true, 0), pass(80, 128));
+    assert_eq!(Pass::of(shape(3, 120, 49), true, 0), pass(120, 147));
+    assert_eq!(Pass::of(shape(3, 147, 49), true, 0), pass(147, 147));
+    assert_eq!(Pass::of(shape(3, 120, 49), false, 0), pass(147, 147));
+    assert_eq!(Pass::of(shape(3, 120, 49), true, 32), pass(120, 192));
+    assert_eq!(Pass::of(Shape::default(), true, 0), Pass::default());
+}
+
+fn pass(active: usize, padded: usize) -> Pass {
+    Pass { active, padded }
+}
+
+#[test]
+fn the_walk_finds_the_largest_pass_the_order_forms() {
+    let lens = [10, 100, 10, 10, 60, 60];
+    let order = |_: u64| -> Vec<usize> { (0..lens.len()).collect() };
+    let row = |i: usize| Shape::row(lens[i]);
+    let all = walk_passes(3, 1, 6, order, row, true, 1).expect("short walk");
+    assert_eq!(all, [pass(100, 100), pass(120, 200), pass(130, 300)]);
+    // Sequences after the last step do not count.
+    let two = walk_passes(3, 1, 2, order, row, true, 1).expect("short walk");
+    assert_eq!(two, [pass(100, 100), pass(110, 200), pass(110, 200)]);
+    // A loader batch of two is one step of the walk.
+    let pairs = walk_passes(2, 2, 6, order, row, true, 1).expect("short walk");
+    assert_eq!(pairs, [pass(120, 200), pass(140, 400)]);
+}
+
+#[test]
+fn a_pass_never_crosses_an_epoch() {
+    let lens = [10, 10, 90];
+    let order = |epoch: u64| {
+        if epoch == 0 {
+            vec![0, 1, 2]
+        } else {
+            vec![2, 0, 1]
+        }
+    };
+    let row = |i: usize| Shape::row(lens[i]);
+    let passes = walk_passes(2, 1, 6, order, row, true, 1).expect("short walk");
+    assert_eq!(passes, [pass(90, 90), pass(100, 180)]);
+}
+
+#[test]
+fn a_walk_over_samples_that_never_train_ends() {
+    let order = |_: u64| vec![0, 1];
+    let passes = walk_passes(2, 1, 4, order, |_| Shape::default(), true, 0);
+    assert_eq!(passes, Some(vec![Pass::default(); 2]));
+}
+
+#[test]
+fn without_the_order_the_longest_sequences_bound_the_pass() {
+    let passes = longest_passes(3, 1, vec![5, 100, 7], true, 1);
+    assert_eq!(passes, [pass(100, 100), pass(107, 200), pass(112, 300)]);
+}
+
+#[test]
+fn rows_leave_out_what_the_trainer_skips() {
+    let mut data = dataset(&[1, 4]);
+    data.add_example(ferrotensor_trainer::TrainingExample {
+        input_ids: vec![1, 2, 3],
+        target_ids: vec![2, 3, 4],
+        loss_mask: vec![0, 0, 0],
+    });
+    assert_eq!(text_row(&data, 0), Shape::default(), "one token");
+    assert_eq!(text_row(&data, 1), Shape::row(4));
+    assert_eq!(text_row(&data, 2), Shape::default(), "nothing supervised");
+    let pair = PreferencePair::from_tokens(&[1, 2], &[3, 4, 5], &[6], 16).expect("fits");
+    let shape = pair_row(&pair);
+    assert_eq!(shape.rows, 2);
+    assert_eq!(
+        shape.real,
+        pair.chosen.input_ids.len() + pair.rejected.input_ids.len()
+    );
+}
+
+#[test]
+fn candidates_are_the_fewest_batches_for_each_count_of_passes() {
+    assert_eq!(candidates(8, 8), [8, 4, 3, 2]);
+    assert_eq!(candidates(8, 4), [4, 3, 2]);
+    assert_eq!(candidates(7, 7), [7, 4, 3, 2]);
+    assert_eq!(candidates(6, 4), [3, 2]);
+    assert_eq!(candidates(2, 2), [2]);
+    assert!(candidates(1, 1).is_empty());
+}
+
+/// Need grows with the batches per pass; 2 fit under 6000 MiB, 4 under
+/// 9000.
+fn made_up(k: usize) -> std::result::Result<Need, String> {
+    let budget = 4000 + 1000 * k as u64;
+    Ok(Need {
+        peak: budget - 500,
+        budget,
+    })
+}
+
+#[test]
+fn the_largest_count_that_fits_is_taken() {
+    let (k, why) = pick(&[8, 4, 3, 2], Ok((9000, "free")), made_up);
+    assert_eq!(k, 4, "{why}");
+    assert!(
+        why.contains("7500 MiB") && why.contains("9000 MiB free"),
+        "{why}"
+    );
+    assert_eq!(pick(&[8, 4, 3, 2], Ok((12_000, "free")), made_up).0, 8);
+    assert_eq!(pick(&[8, 4, 3, 2], Ok((7999, "free")), made_up).0, 3);
+}
+
+#[test]
+fn when_nothing_fits_the_pass_stays_one_batch() {
+    let (k, why) = pick(&[8, 4, 3, 2], Ok((5000, "free")), made_up);
+    assert_eq!(k, 1);
+    assert_eq!(
+        why,
+        "2 per pass would need 6000 MiB with the margin, 5000 MiB free"
+    );
+    let unbound = |_| Err("too large a buffer".to_string());
+    assert_eq!(
+        pick(&[2], Ok((1 << 40, "free")), unbound),
+        (1, "too large a buffer".to_string())
+    );
+}
+
+#[test]
+fn without_a_reading_of_free_memory_the_pass_stays_one_batch() {
+    let (k, why) = pick(&[8, 2], Err("no driver".into()), made_up);
+    assert_eq!(k, 1);
+    assert!(
+        why.contains("no driver") && why.contains("--batches-per-pass"),
+        "{why}"
+    );
+}
+
+fn memory(user: Option<u64>, device: Option<u64>, free: Option<u64>) -> Memory {
+    Memory {
+        user,
+        device,
+        free: free.ok_or_else(|| "no reading".to_string()),
+        held: 1000,
+    }
+}
+
+#[test]
+fn a_budget_given_bounds_the_free_memory_and_the_reverse() {
+    let allowed = |m: Memory| m.allowed().expect("a figure").0;
+    // A budget below what is there holds; above it, what is there does.
+    assert_eq!(
+        allowed(memory(Some(8000), Some(23_000), Some(20_000))),
+        8000
+    );
+    assert_eq!(allowed(memory(Some(30_000), None, Some(20_000))), 21_000);
+    assert_eq!(allowed(memory(Some(8000), None, None)), 8000);
+    // Without one: free plus held, and never more than the device's.
+    assert_eq!(allowed(memory(None, Some(23_000), Some(20_000))), 21_000);
+    assert_eq!(allowed(memory(None, Some(16_000), Some(20_000))), 16_000);
+    assert_eq!(allowed(memory(None, None, Some(20_000))), 21_000);
+    assert_eq!(
+        memory(None, Some(16_000), None).allowed(),
+        Err("no reading".into())
+    );
+    // A budget set lowers what is picked.
+    let pick_with = |m: Memory| pick(&[8, 4, 2], m.allowed(), made_up).0;
+    assert_eq!(pick_with(memory(None, None, Some(20_000))), 8);
+    assert_eq!(pick_with(memory(Some(9000), None, Some(20_000))), 4);
+    assert_eq!(pick_with(memory(Some(4000), None, Some(20_000))), 1);
+}
+
+/// An integrated GPU's small share beside a card: the card at the adapter's bus
+/// id is read, and the smallest of them when the id is unknown.
+#[test]
+fn the_driver_reading_is_of_the_card_the_run_uses() {
+    let cards = std::env::temp_dir().join(format!("ft-pack-drm-{}", std::process::id()));
+    for (card, slot, total, used) in [
+        ("card0", "0000:0b:00.0", 512, 100),
+        ("card1", "0000:03:00.0", 16384, 384),
+    ] {
+        let device = cards.join(card).join("device");
+        std::fs::create_dir_all(&device).expect("a card directory");
+        for (name, text) in [
+            ("uevent", format!("DRIVER=amdgpu\nPCI_SLOT_NAME={slot}\n")),
+            ("mem_info_vram_total", format!("{}\n", total * MIB)),
+            ("mem_info_vram_used", format!("{}\n", used * MIB)),
+        ] {
+            std::fs::write(device.join(name), text).expect("a sysfs file");
+        }
+    }
+    let read = |bus_id| driver_free_mib(&cards, bus_id);
+    assert_eq!(read("0000:03:00.0"), Ok(16000));
+    assert_eq!(read("0000:0B:00.0"), Ok(412));
+    assert_eq!(read(""), Ok(412));
+    assert_eq!(read("0000:07:00.0"), Ok(412));
+    std::fs::remove_dir_all(&cards).expect("remove the cards");
+    assert!(driver_free_mib(&cards, "").is_err());
+}
+
+#[test]
+fn free_memory_is_read_from_meminfo_and_vm_stat() {
+    let meminfo = "MemTotal:       16384000 kB\nMemFree:  100 kB\nMemAvailable:    2048000 kB\n";
+    assert_eq!(parse_meminfo_available_mib(meminfo), Ok(2000));
+    assert!(parse_meminfo_available_mib("MemTotal: 1 kB\n").is_err());
+    let vm_stat = "Mach Virtual Memory Statistics: (page size of 16384 bytes)\n\
+                   Pages free:                               6400.\n\
+                   Pages active:                           999999.\n\
+                   Pages inactive:                          12800.\n\
+                   Pages speculative:                        6400.\n";
+    assert_eq!(parse_vm_stat_free_mib(vm_stat), Ok(400));
+    assert!(parse_vm_stat_free_mib("Pages free: 1.\n").is_err());
+}
+
+/// A run that takes several batches per pass does what a run with one does.
+/// The reference is the run with one, which `gather` leaves as it is: one
+/// sequence at a time through the trainer's unpacked path.
+mod gpu {
+    use super::*;
+    use crate::{build_model, load_base, select_train_params, Device, ModelArgs, Q4Args};
+    use ferrotensor_autograd::{AdamW, Optimizer};
+    use ferrotensor_backend::KernelTiming;
+    use ferrotensor_graph::lfm::Lfm2Model;
+    use ferrotensor_loader::tokenizer::{byte_level_tokenizer_json, BYTE_LEVEL_VOCAB_SIZE};
+    use ferrotensor_loader::WeightsContext;
+    use ferrotensor_trainer::checkpoint::LoraMetadata;
+    use ferrotensor_trainer::pretrain::write_random_llama;
+    use ferrotensor_trainer::TrainingExample;
+    use std::collections::BTreeMap;
+    use std::path::{Path, PathBuf};
+    use std::sync::{Arc, Mutex};
+
+    /// Largest relative difference of a loss, gradient or weight. What is left
+    /// below it is f32 rounding: a pass adds the terms of a gradient in one
+    /// sum where separate passes add one sum per sequence.
+    const TOLERANCE: f64 = 1e-5;
+
+    /// The optimizer of a run.
+    #[derive(Clone, Copy)]
+    struct Step {
+        lr: f32,
+        eps: f32,
+    }
+
+    /// AdamW as `train` runs it. It divides each element of a gradient by that
+    /// element's own size, so the rounding of a near-zero element can move its
+    /// weight by far more than 1e-5.
+    const ADAMW: Step = Step {
+        lr: 1e-2,
+        eps: 1e-8,
+    };
+
+    /// AdamW with an eps of 1: the update changes by about `lr` times what the
+    /// gradient changes by, so the weights show the gradients' own differences.
+    const PROPORTIONAL: Step = Step { lr: 0.5, eps: 1.0 };
+
+    type Tensors = BTreeMap<String, Vec<f32>>;
+
+    /// What one optimizer step saw and left.
+    struct Recorded {
+        grads: Tensors,
+        weights: Tensors,
+    }
+
+    fn read(ctx: &Arc<WgpuContext>, tensor: &ferrotensor_backend::UnifiedTensor) -> Vec<f32> {
+        pollster::block_on(tensor.to_vec(ctx)).expect("GPU readback")
+    }
+
+    /// A random two-block byte-level model with its tokenizer.
+    fn model_dir(tag: &str) -> PathBuf {
+        let dir =
+            std::env::temp_dir().join(format!("ferrotensor-pack-{tag}-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("model directory");
+        let size = LlamaSize {
+            layers: 2,
+            hidden: 32,
+            heads: 4,
+            mlp_hidden: 64,
+            context: 128,
+            vocab: BYTE_LEVEL_VOCAB_SIZE,
+        };
+        write_random_llama(&dir, &size, 3).expect("model");
+        let tokenizer = byte_level_tokenizer_json().to_string();
+        std::fs::write(dir.join("tokenizer.json"), tokenizer).expect("tokenizer");
+        dir
+    }
+
+    fn base(dir: &Path, f32_weights: bool) -> Loaded {
+        let args = ModelArgs {
+            model: dir.to_path_buf(),
+            device: Device::Auto,
+            f32_weights,
+            f16_weights: false,
+            q4_weights: false,
+            q8_weights: false,
+            q4: Q4Args::default(),
+        };
+        pollster::block_on(load_base(&args, KernelTiming::Off)).expect("base model")
+    }
+
+    #[derive(Clone, Copy)]
+    struct Setup {
+        /// `--train-modules`.
+        modules: &'static str,
+        accum: usize,
+        batch: usize,
+        length_buckets: bool,
+        /// `--length-bucket`, 0 without it.
+        padding: usize,
+        pad_token: u32,
+        clip: Option<f32>,
+        checkpoint: bool,
+        step: Step,
+    }
+
+    const LORA: Setup = Setup {
+        modules: "lora",
+        accum: 8,
+        batch: 1,
+        length_buckets: false,
+        padding: 0,
+        pad_token: 0,
+        clip: None,
+        checkpoint: false,
+        step: PROPORTIONAL,
+    };
+
+    const FULL: Setup = Setup {
+        modules: "full",
+        ..LORA
+    };
+
+    /// The model of `dir` as `train` builds it, and the tensors it trains in
+    /// name order.
+    fn trainable(base: &Loaded, dir: &Path, setup: Setup) -> (Lfm2Model, Vec<String>, Vec<Tensor>) {
+        let mut weights = WeightsContext::new();
+        weights.load_model_dir(dir).expect("weights");
+        base.weights.set(Some(weights));
+        let lora = setup.modules == "lora";
+        let meta = LoraMetadata {
+            rank: 4,
+            alpha: 8.0,
+            target_modules: ["q_proj", "k_proj", "v_proj", "o_proj"]
+                .map(String::from)
+                .to_vec(),
+            trained_modules: None,
+            pissa_base: None,
+        };
+        let model = build_model(base, lora.then_some(&meta), !lora).expect("model");
+        let named = select_train_params(&model, setup.modules).expect("parameters");
+        let model = if lora {
+            model
+        } else {
+            model
+                .with_trainable_base_weights(|name| named.contains_key(name))
+                .expect("trainable weights")
+        };
+        let model = model.with_block_checkpointing(setup.checkpoint);
+        let mut names: Vec<String> = named.keys().cloned().collect();
+        names.sort();
+        let params = names.iter().map(|n| named[n].clone()).collect();
+        (model, names, params)
+    }
+
+    fn tensors(ctx: &Arc<WgpuContext>, names: &[String], params: &[Tensor]) -> Tensors {
+        names
+            .iter()
+            .zip(params)
+            .map(|(name, p)| (name.clone(), read(ctx, &p.data)))
+            .collect()
+    }
+
+    /// AdamW that keeps what it is given and what it leaves.
+    struct Recording {
+        inner: AdamW,
+        names: Vec<String>,
+        ctx: Arc<WgpuContext>,
+        log: Arc<Mutex<Vec<Recorded>>>,
+    }
+
+    impl Optimizer for Recording {
+        fn step(&mut self, params: &[Tensor]) {
+            let grads = self
+                .names
+                .iter()
+                .zip(params)
+                .map(|(name, p)| {
+                    let grad = p
+                        .grad
+                        .borrow()
+                        .clone()
+                        .expect("every tensor has a gradient");
+                    (name.clone(), read(&self.ctx, &grad))
+                })
+                .collect();
+            self.inner.step(params);
+            let weights = tensors(&self.ctx, &self.names, params);
+            let step = Recorded { grads, weights };
+            self.log.lock().expect("log").push(step);
+        }
+
+        fn zero_grad(&mut self, params: &[Tensor]) {
+            self.inner.zero_grad(params);
+        }
+
+        fn set_lr(&mut self, lr: f32) {
+            self.inner.set_lr(lr);
+        }
+    }
+
+    /// 24 sequences of 2 to 33 tokens. Some are supervised on their second
+    /// half only, some on their last token only.
+    fn corpus() -> TextDataset {
+        const LENS: [usize; 24] = [
+            9, 23, 4, 31, 16, 7, 28, 12, 3, 19, 26, 5, 14, 33, 8, 21, 11, 30, 6, 17, 24, 2, 13, 27,
+        ];
+        let mut data = TextDataset::new();
+        for (s, len) in LENS.into_iter().enumerate() {
+            let ids: Vec<u32> = (0..=len)
+                .map(|i| ((s * 31 + i * 7 + 5) % 256) as u32)
+                .collect();
+            let mut loss_mask = vec![1u8; len];
+            if s % 3 == 0 {
+                loss_mask[..len / 2].fill(0);
+            }
+            if s % 5 == 2 {
+                loss_mask[..len - 1].fill(0);
+            }
+            data.add_example(TrainingExample {
+                input_ids: ids[..len].to_vec(),
+                target_ids: ids[1..].to_vec(),
+                loss_mask,
+            });
+        }
+        data
+    }
+
+    #[derive(Default)]
+    struct Outcome {
+        /// The loss of each optimizer step as `train` logs it.
+        steps: Vec<f64>,
+        /// Each sequence's loss (each pair's for DPO), in training order.
+        losses: Vec<f32>,
+        /// The chosen and rejected rewards of each DPO pair.
+        rewards: Vec<f32>,
+        /// The gradient norm of each step.
+        norms: Vec<f32>,
+        /// The optimizer steps, when recorded.
+        recorded: Vec<Recorded>,
+        passes: usize,
+        /// Dispatches of each optimizer step.
+        dispatches: Vec<u64>,
+    }
+
+    fn trainer(
+        base: &Loaded,
+        model: Lfm2Model,
+        names: &[String],
+        setup: Setup,
+        record: bool,
+    ) -> (Trainer, Arc<Mutex<Vec<Recorded>>>) {
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let mut adamw = AdamW::new(base.engine.clone(), setup.step.lr);
+        adamw.eps = setup.step.eps;
+        let optimizer: Box<dyn Optimizer> = if record {
+            Box::new(Recording {
+                inner: adamw,
+                names: names.to_vec(),
+                ctx: base.ctx.clone(),
+                log: log.clone(),
+            })
+        } else {
+            Box::new(adamw)
+        };
+        let mut trainer = Trainer::new(model, optimizer, base.ctx.clone(), base.engine.clone())
+            .with_grad_accum_steps(setup.batch * setup.accum)
+            .with_length_bucket(setup.padding)
+            .with_deferred_loss_readback();
+        if let Some(clip) = setup.clip {
+            trainer = trainer.with_clip_grad_norm(clip);
+        }
+        (trainer, log)
+    }
+
+    /// Trains one pass over the corpus, rounded up to whole optimizer steps,
+    /// as `train` does with `per_pass` batches per pass.
+    fn run(base: &Loaded, dir: &Path, setup: Setup, per_pass: usize, record: bool) -> Outcome {
+        let (model, names, params) = trainable(base, dir, setup);
+        let (mut trainer, log) = trainer(base, model, &names, setup, record);
+        let data = corpus();
+        let steps = data.len().div_ceil(setup.batch * setup.accum);
+        let mut loader =
+            DataLoader::new_with_pad_token(data, setup.batch, true, setup.pad_token).with_seed(7);
+        if setup.length_buckets {
+            loader = loader.with_length_buckets();
+        }
+        let mut out = Outcome::default();
+        let (mut loss, mut tokens) = (0.0f64, 0usize);
+        let mut before = base.ctx.gpu_counters();
+        'run: for epoch in 0.. {
+            loader.set_epoch(epoch);
+            loader.reset();
+            let mut batches = (&mut loader).map(|b| Micro::Text(Box::new(b)));
+            while let Some(first) = batches.next() {
+                let room = trainer.sequences_to_next_step();
+                let pass = gather(first, &mut batches, per_pass, room, setup.pad_token)
+                    .expect("same kind");
+                out.passes += 1;
+                for s in trainer.train_batch(&text(pass), &params).expect("train") {
+                    out.losses.push(s.loss);
+                    loss += f64::from(s.loss) * s.tokens as f64;
+                    tokens += s.tokens;
+                    if s.optimizer_step {
+                        out.steps.push(loss / tokens.max(1) as f64);
+                        out.norms.push(s.grad_norm.expect("a norm"));
+                        (loss, tokens) = (0.0, 0);
+                        let now = base.ctx.gpu_counters();
+                        out.dispatches.push(now.since(&before).dispatches);
+                        before = now;
+                        if out.steps.len() == steps {
+                            break 'run;
+                        }
+                    }
+                }
+            }
+        }
+        out.recorded = std::mem::take(&mut *log.lock().expect("log"));
+        out
+    }
+
+    /// The largest difference between `got` and `want`, relative to the
+    /// largest value of `want`.
+    fn relative(want: &[f32], got: &[f32]) -> f64 {
+        assert_eq!(want.len(), got.len());
+        let scale = want.iter().fold(0.0f64, |m, &w| m.max(f64::from(w).abs()));
+        let difference = want.iter().zip(got).fold(0.0f64, |m, (&w, &g)| {
+            m.max((f64::from(w) - f64::from(g)).abs())
+        });
+        if scale == 0.0 {
+            difference
+        } else {
+            difference / scale
+        }
+    }
+
+    /// The largest [`relative`] difference over the tensors, which must be
+    /// within [`TOLERANCE`].
+    fn worst_tensor(want: &Tensors, got: &Tensors, what: &str) -> f64 {
+        assert_eq!(want.len(), got.len(), "{what}: tensors");
+        want.iter().fold(0.0, |worst: f64, (name, w)| {
+            let d = relative(w, &got[name]);
+            assert!(d <= TOLERANCE, "{what} of {name}: {d:e}");
+            worst.max(d)
+        })
+    }
+
+    /// The same losses: of each step and of each sequence.
+    fn assert_same_losses(want: &Outcome, got: &Outcome, what: &str) -> f64 {
+        assert_eq!(want.steps.len(), got.steps.len(), "{what}: steps");
+        assert_eq!(want.losses.len(), got.losses.len(), "{what}: sequences");
+        let mut worst = 0.0f64;
+        for (step, (&w, &g)) in want.steps.iter().zip(&got.steps).enumerate() {
+            let d = (w - g).abs() / w.abs();
+            assert!(d <= TOLERANCE, "{what}: loss of step {step}: {g} for {w}");
+            worst = worst.max(d);
+        }
+        for (i, (&w, &g)) in want.losses.iter().zip(&got.losses).enumerate() {
+            let d = relative(&[w], &[g]);
+            assert!(d <= TOLERANCE, "{what}: loss of sequence {i}: {g} for {w}");
+            worst = worst.max(d);
+        }
+        worst
+    }
+
+    /// Asserts that `got` did what `want` did, within [`TOLERANCE`].
+    fn assert_same(want: &Outcome, got: &Outcome, what: &str) {
+        let loss = assert_same_losses(want, got, what);
+        // A reward is the difference of two log-probabilities, each larger
+        // than 1 here, so it is held to 1e-5 of 1 and not of itself.
+        assert_eq!(want.rewards.len(), got.rewards.len(), "{what}: rewards");
+        for (i, (&w, &g)) in want.rewards.iter().zip(&got.rewards).enumerate() {
+            let d = (f64::from(w) - f64::from(g)).abs();
+            assert!(d <= TOLERANCE, "{what}: reward {i}: {g} for {w}");
+        }
+        for (step, (&w, &g)) in want.norms.iter().zip(&got.norms).enumerate() {
+            let d = relative(&[w], &[g]);
+            assert!(
+                d <= TOLERANCE,
+                "{what}: gradient norm of step {step}: {g} for {w}"
+            );
+        }
+        assert_eq!(want.recorded.len(), got.recorded.len(), "{what}: recorded");
+        let (mut gradient, mut weight) = (0.0f64, 0.0f64);
+        for (step, (w, g)) in want.recorded.iter().zip(&got.recorded).enumerate() {
+            let what = format!("{what}: step {step}, gradient");
+            gradient = gradient.max(worst_tensor(&w.grads, &g.grads, &what));
+            let what = what.replace("gradient", "weight");
+            weight = weight.max(worst_tensor(&w.weights, &g.weights, &what));
+        }
+        eprintln!(
+            "{what}: {} passes for {}; largest relative differences: loss {loss:.1e}, gradient \
+             {gradient:.1e}, weight {weight:.1e}",
+            got.passes, want.passes
+        );
+    }
+
+    /// A run whose weights did not move would compare nothing.
+    fn assert_weights_moved(run: &Outcome) {
+        let (first, last) = (&run.recorded[0], run.recorded.last().expect("a step"));
+        let moved = first
+            .weights
+            .iter()
+            .any(|(name, w)| relative(w, &last.weights[name]) > 1e-2);
+        assert!(moved, "the later steps move the weights");
+    }
+
+    /// Runs `setup` with one batch per pass and with each of `per_pass`, and
+    /// asserts they did the same in the given count of passes.
+    fn assert_parity(name: &str, f32_weights: bool, setup: Setup, per_pass: &[(usize, usize)]) {
+        let dir = model_dir(name);
+        let base = base(&dir, f32_weights);
+        let one = run(&base, &dir, setup, 1, true);
+        assert_eq!(one.recorded.len(), one.steps.len(), "every step recorded");
+        assert_weights_moved(&one);
+        for &(k, passes) in per_pass {
+            let merged = run(&base, &dir, setup, k, true);
+            assert_eq!(merged.passes, passes, "{name}: passes at {k} per pass");
+            assert_same(&one, &merged, &format!("{name}, {k} batches per pass"));
+        }
+        std::fs::remove_dir_all(&dir).expect("remove the model");
+    }
+
+    #[test]
+    #[ignore = "needs a GPU"]
+    fn lora_training_is_the_same_with_2_4_and_8_batches_per_pass() {
+        assert_parity("lora", true, LORA, &[(2, 12), (4, 6), (8, 3)]);
+    }
+
+    #[test]
+    #[ignore = "needs a GPU"]
+    fn full_parameter_training_is_the_same_with_2_4_and_8_batches_per_pass() {
+        assert_parity("full", true, FULL, &[(2, 12), (4, 6), (8, 3)]);
+    }
+
+    #[test]
+    #[ignore = "needs a GPU"]
+    fn lora_on_f16_frozen_weights_is_the_same_with_8_batches_per_pass() {
+        assert_parity("f16", false, LORA, &[(8, 3)]);
+    }
+
+    #[test]
+    #[ignore = "needs a GPU"]
+    fn an_accumulation_that_the_pass_does_not_divide_keeps_every_sequence() {
+        // 24 sequences make three and a half steps of 7: the last step takes
+        // the sequences left of the first epoch and four of the second.
+        let setup = Setup { accum: 7, ..LORA };
+        // A step takes 4 passes at 2, 2 at 4 and 1 at 7; a pass also ends
+        // with its epoch, which the last step crosses.
+        assert_parity("seven", true, setup, &[(2, 16), (4, 8), (7, 5)]);
+    }
+
+    #[test]
+    #[ignore = "needs a GPU"]
+    fn batches_of_2_with_length_buckets_clipping_and_checkpointing_are_the_same() {
+        let batched = Setup {
+            accum: 4,
+            batch: 2,
+            length_buckets: true,
+            padding: 16,
+            ..LORA
+        };
+        // 3 batches of 2 reach 6 of 8 sequences, the fourth ends the step.
+        assert_parity("batched", true, batched, &[(3, 6), (4, 3)]);
+        let clipped = Setup {
+            clip: Some(0.05),
+            ..LORA
+        };
+        assert_parity("clipped", true, clipped, &[(4, 6)]);
+        let checkpointed = Setup {
+            checkpoint: true,
+            ..LORA
+        };
+        assert_parity("checkpointed", true, checkpointed, &[(4, 6)]);
+    }
+
+    /// With the optimizer `train` runs, the losses stay within the tolerance
+    /// over all steps, and so does the first step's gradient. Later weights
+    /// differ by more (printed), which [`ADAMW`] explains.
+    #[test]
+    #[ignore = "needs a GPU"]
+    fn adamw_keeps_the_losses_and_the_first_gradient() {
+        for (name, setup) in [("adamw-lora", LORA), ("adamw-full", FULL)] {
+            let dir = model_dir(name);
+            let base = base(&dir, true);
+            let setup = Setup {
+                step: ADAMW,
+                ..setup
+            };
+            let one = run(&base, &dir, setup, 1, true);
+            let eight = run(&base, &dir, setup, 8, true);
+            let loss = assert_same_losses(&one, &eight, name);
+            let gradient = worst_tensor(&one.recorded[0].grads, &eight.recorded[0].grads, name);
+            let weight = one
+                .recorded
+                .iter()
+                .zip(&eight.recorded)
+                .fold(0.0f64, |m, (w, g)| {
+                    w.weights
+                        .iter()
+                        .fold(m, |m, (tensor, w)| m.max(relative(w, &g.weights[tensor])))
+                });
+            eprintln!(
+                "{name}: loss {loss:.1e}, first gradient {gradient:.1e}, weight {weight:.1e}"
+            );
+            std::fs::remove_dir_all(&dir).expect("remove the model");
+        }
+    }
+
+    /// A pass of `k` batches of one is the loader's batch of `k`, bit for bit.
+    #[test]
+    #[ignore = "needs a GPU"]
+    fn merged_batches_are_bit_for_bit_the_loaders_batch() {
+        let dir = model_dir("loader-batch");
+        let base = base(&dir, true);
+        let merged = run(&base, &dir, LORA, 8, true);
+        let batch = Setup {
+            accum: 1,
+            batch: 8,
+            ..LORA
+        };
+        let loader = run(&base, &dir, batch, 1, true);
+        assert_eq!(merged.losses, loader.losses);
+        assert_eq!(merged.recorded.len(), loader.recorded.len());
+        for (a, b) in merged.recorded.iter().zip(&loader.recorded) {
+            assert_eq!(a.grads, b.grads);
+            assert_eq!(a.weights, b.weights);
+        }
+        std::fs::remove_dir_all(&dir).expect("remove the model");
+    }
+
+    #[test]
+    #[ignore = "needs a GPU"]
+    fn what_a_padded_position_holds_changes_nothing() {
+        let dir = model_dir("padding");
+        let base = base(&dir, true);
+        let other = Setup {
+            pad_token: 200,
+            ..LORA
+        };
+        let a = run(&base, &dir, LORA, 8, true);
+        let b = run(&base, &dir, other, 8, true);
+        assert_eq!(a.losses, b.losses);
+        for (a, b) in a.recorded.iter().zip(&b.recorded) {
+            assert_eq!(a.grads, b.grads);
+            assert_eq!(a.weights, b.weights);
+        }
+        std::fs::remove_dir_all(&dir).expect("remove the model");
+    }
+
+    /// The logits of a sequence's own positions do not depend on what shares
+    /// its batch or on the padding after it, on f32 and on f16 frozen weights.
+    #[test]
+    #[ignore = "needs a GPU"]
+    fn a_sequence_has_the_same_logits_alone_and_inside_a_padded_batch() {
+        let sequences: Vec<Vec<u32>> = [9u32, 2, 33, 17]
+            .iter()
+            .map(|&len| (0..len).map(|i| (len * 31 + i * 7) % 256).collect())
+            .collect();
+        for f32_weights in [true, false] {
+            let dir = model_dir(if f32_weights {
+                "alone-f32"
+            } else {
+                "alone-f16"
+            });
+            let base = base(&dir, f32_weights);
+            let (model, _, _) = trainable(&base, &dir, LORA);
+            let mut worst = 0.0f64;
+            for pad in [0u32, 200] {
+                let padded: Vec<Vec<u32>> = sequences
+                    .iter()
+                    .map(|s| {
+                        let mut row = s.clone();
+                        row.resize(33, pad);
+                        row
+                    })
+                    .collect();
+                let rows: Vec<&[u32]> = padded.iter().map(Vec::as_slice).collect();
+                let together = model.forward_batch_with_dropout(&base.engine, &rows, None);
+                let together = read(&base.ctx, &together.data);
+                let row = together.len() / sequences.len();
+                for (s, got) in sequences.iter().zip(together.chunks(row)) {
+                    let alone = model.forward(&base.engine, s, 0, None, None);
+                    let alone = read(&base.ctx, &alone.data);
+                    let d = relative(&alone, &got[..alone.len()]);
+                    assert!(d <= TOLERANCE, "{} tokens, pad {pad}: {d:e}", s.len());
+                    worst = worst.max(d);
+                }
+            }
+            eprintln!("logits alone and in a padded batch, f32 weights {f32_weights}: {worst:.1e}");
+            std::fs::remove_dir_all(&dir).expect("remove the model");
+        }
+    }
+
+    #[test]
+    #[ignore = "needs a GPU"]
+    fn a_step_takes_fewer_dispatches_with_more_batches_per_pass() {
+        let dir = model_dir("dispatches");
+        let base = base(&dir, true);
+        let steps: Vec<Vec<u64>> = [1, 2, 4, 8]
+            .into_iter()
+            .map(|k| run(&base, &dir, LORA, k, false).dispatches)
+            .collect();
+        eprintln!("dispatches per step at 1, 2, 4 and 8 batches per pass: {steps:?}");
+        for (fewer, more) in steps.iter().zip(&steps[1..]) {
+            assert!(
+                fewer.iter().zip(more).all(|(a, b)| b < a),
+                "fewer with more per pass: {steps:?}"
+            );
+        }
+        let (one, eight) = (&steps[0], &steps[3]);
+        assert!(
+            one.iter().zip(eight).all(|(a, b)| b * 4 < *a),
+            "8 per pass take under a quarter: {steps:?}"
+        );
+        // The exact counts, where the kernels do not depend on the hardware.
+        if format!("{:?}", base.ctx.adapter.get_info().device_type) == "Cpu" {
+            let counts = [858, 482, 242, 122].map(|n| vec![n; 3]);
+            assert_eq!(steps, counts);
+        }
+        std::fs::remove_dir_all(&dir).expect("remove the model");
+    }
+
+    /// 16 preference pairs whose prompts and responses differ in length.
+    fn pairs() -> Vec<PreferencePair> {
+        (0..16u32)
+            .map(|p| {
+                let tokens = |len: u32, salt: u32| -> Vec<u32> {
+                    (0..len).map(|i| (p * 29 + salt + i * 11) % 256).collect()
+                };
+                let prompt = tokens(2 + p * 5 % 11, 3);
+                let chosen = tokens(1 + p * 7 % 9, 97);
+                let rejected = tokens(1 + p * 3 % 13, 151);
+                PreferencePair::from_tokens(&prompt, &chosen, &rejected, 64).expect("fits")
+            })
+            .collect()
+    }
+
+    /// Two epochs of DPO over [`pairs`] with `per_pass` pairs per pass.
+    fn run_dpo(base: &Loaded, dir: &Path, per_pass: usize) -> Outcome {
+        let (model, names, params) = trainable(base, dir, LORA);
+        let (mut trainer, log) = trainer(base, model, &names, LORA, true);
+        let pairs = pairs();
+        let mut out = Outcome::default();
+        for epoch in 0..2 {
+            let mut batches = crate::dpo::epoch_batches(&pairs, 1, 7, epoch).map(Micro::Pairs);
+            while let Some(first) = batches.next() {
+                let room = trainer.sequences_to_next_step();
+                let pass = gather(first, &mut batches, per_pass, room, 0).expect("same kind");
+                let Micro::Pairs(chunk) = pass else {
+                    panic!("not pairs")
+                };
+                out.passes += 1;
+                for s in trainer.train_dpo(&chunk, 0.5, &params).expect("train") {
+                    out.losses.push(s.loss);
+                    out.rewards.extend([s.chosen_reward, s.rejected_reward]);
+                    if let Some(norm) = s.grad_norm {
+                        out.steps.push(f64::from(s.loss));
+                        out.norms.push(norm);
+                    }
+                }
+            }
+        }
+        out.recorded = std::mem::take(&mut *log.lock().expect("log"));
+        out
+    }
+
+    #[test]
+    #[ignore = "needs a GPU"]
+    fn dpo_training_is_the_same_with_2_and_4_pairs_per_pass() {
+        let dir = model_dir("dpo");
+        let base = base(&dir, true);
+        let one = run_dpo(&base, &dir, 1);
+        assert_eq!((one.passes, one.steps.len()), (32, 4));
+        assert_weights_moved(&one);
+        // The adapters move the policy off the reference after the first step.
+        assert!(one.rewards.iter().skip(8 * 2).any(|&r| r != 0.0));
+        for (k, passes) in [(2, 16), (4, 8)] {
+            let merged = run_dpo(&base, &dir, k);
+            assert_eq!(merged.passes, passes, "passes at {k} pairs per pass");
+            assert_same(&one, &merged, &format!("dpo, {k} pairs per pass"));
+        }
+        std::fs::remove_dir_all(&dir).expect("remove the model");
+    }
+}

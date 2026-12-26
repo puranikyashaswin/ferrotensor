@@ -18,6 +18,7 @@
 //! ferrotensor-cli pack --model DIR --out model.ft.gguf
 //! ```
 
+mod accum_pass;
 mod chat;
 mod chat_tui;
 mod classify;
@@ -524,6 +525,15 @@ struct TrainArgs {
     /// Batches per optimizer step.
     #[arg(long, default_value_t = 4)]
     grad_accum: usize,
+    /// Batches one forward and backward pass takes, at most --grad-accum. The
+    /// optimizer step is the same; its fewer passes need more GPU memory. auto
+    /// takes what the free memory holds (on finetune, within --memory-mib or
+    /// --vram-mib too), chosen before the first step; 1 turns this off.
+    #[arg(long, value_name = "N", default_value = "auto", value_parser = accum_pass::parse_per_pass)]
+    batches_per_pass: accum_pass::PerPass,
+    /// `--memory-mib` or `--vram-mib` of `finetune` and `pretrain`.
+    #[arg(skip)]
+    memory_budget_mib: Option<u64>,
     /// Clip the global gradient norm.
     #[arg(long, default_value_t = 1.0)]
     grad_clip: f32,
@@ -2595,6 +2605,9 @@ struct TrainSummary {
     /// turned it on for this run.
     #[serde(skip_serializing_if = "Option::is_none")]
     autotune: Option<AutotuneRecord>,
+    /// The batches each forward and backward pass took; left out at 1.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    batches_per_pass: Option<usize>,
     /// The reward means of the last logged window of `--task dpo`; left out
     /// for other tasks.
     #[serde(flatten)]
@@ -3293,6 +3306,18 @@ async fn train_with_flag(
     if length_buckets_on(&args, distributed) {
         loader = loader.with_length_buckets();
     }
+    let per_pass = accum_pass::choose(
+        &accum_pass::Run {
+            args: &args,
+            base: &base,
+            trainer: &trainer,
+            params: &named_params,
+            dataset: &dataset,
+            pairs: &pairs,
+            total_steps,
+        },
+        &mut loader,
+    );
     let mut step = start_step;
     let skip_micro = start_step * micro_per_step;
     let mut micro_seen = 0usize;
@@ -3351,7 +3376,7 @@ async fn train_with_flag(
         loader.set_epoch(epoch as u64);
         loader.reset();
         let mut any = false;
-        let micro_batches: Box<dyn Iterator<Item = dpo::Micro> + '_> = if dpo_task {
+        let mut micro_batches: Box<dyn Iterator<Item = dpo::Micro> + '_> = if dpo_task {
             Box::new(
                 dpo::epoch_batches(&pairs, args.batch_size, args.seed, epoch as u64)
                     .map(dpo::Micro::Pairs),
@@ -3359,7 +3384,7 @@ async fn train_with_flag(
         } else {
             Box::new((&mut loader).map(|b| dpo::Micro::Text(Box::new(b))))
         };
-        for micro in micro_batches {
+        while let Some(micro) = micro_batches.next() {
             any = true;
             let size = match &micro {
                 dpo::Micro::Text(batch) => batch.batch_size,
@@ -3370,6 +3395,13 @@ async fn train_with_flag(
                 continue;
             }
             micro_seen += size;
+            let micro = accum_pass::gather(
+                micro,
+                &mut micro_batches,
+                per_pass,
+                trainer.sequences_to_next_step(),
+                base.tokenizer.pad_token_id,
+            )?;
             let stats = match micro {
                 dpo::Micro::Text(batch) => trainer.train_batch(&batch, &train_params)?,
                 dpo::Micro::Pairs(chunk) => {
@@ -3714,6 +3746,7 @@ async fn train_with_flag(
         loss_scaler,
         f16_tensors,
         autotune,
+        batches_per_pass: (per_pass > 1).then_some(per_pass),
         dpo: last_dpo,
         keep_best: keep.as_ref().map(|t| t.record(stopped_early)),
     })
@@ -4559,6 +4592,7 @@ mod tests {
             loss_scaler: None,
             f16_tensors: None,
             autotune: None,
+            batches_per_pass: None,
             dpo: None,
             keep_best: None,
         };

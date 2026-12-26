@@ -34,7 +34,7 @@ const UNCOUNTED_PER_KV_WIDTH: f64 = 13.0;
 /// longest sequence, so consecutive passes ask for buffers of different
 /// sizes, and nothing waits for the GPU between them; the peak keeps
 /// growing for more than 30 steps. Fitted to the 250-step peaks.
-const ACCUMULATION_OVERLAP: f64 = 0.20;
+pub(crate) const ACCUMULATION_OVERLAP: f64 = 0.20;
 /// The logits and their gradient, both f32 and vocab-sized per token.
 const LOGIT_FLOATS_PER_VOCAB: f64 = 2.0;
 /// Fraction of the budget a plan leaves free; above the estimator's largest

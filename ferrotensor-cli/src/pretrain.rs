@@ -302,6 +302,11 @@ pub struct PretrainArgs {
     /// Batches per optimizer step [default: 1].
     #[arg(long)]
     grad_accum: Option<usize>,
+    /// Batches one forward and backward pass takes, at most --grad-accum, as
+    /// in `train`. auto takes what the free memory (and --memory-mib or
+    /// --vram-mib) holds; 1 turns this off.
+    #[arg(long, value_name = "N", default_value = "auto", value_parser = crate::accum_pass::parse_per_pass)]
+    batches_per_pass: crate::accum_pass::PerPass,
     /// Clip the global gradient norm.
     #[arg(long, default_value_t = 1.0)]
     grad_clip: f32,
@@ -1010,6 +1015,8 @@ fn train_args(args: &PretrainArgs, seq_len: usize, settings: &Settings) -> Train
         batch_size: settings.batch_size,
         no_length_buckets: true,
         grad_accum: settings.grad_accum,
+        batches_per_pass: args.batches_per_pass,
+        memory_budget_mib: args.budget.memory_mib.or(args.budget.vram_mib),
         grad_clip: args.grad_clip,
         weight_decay: args.weight_decay,
         adam_beta2: args.adam_beta2,
@@ -1138,6 +1145,9 @@ pub async fn run(mut args: PretrainArgs) -> Result<()> {
             "memory: {}",
             memory_line(plan.estimated_peak_mib, summary.measured_peak_mib)
         );
+        if let Some(k) = summary.batches_per_pass {
+            eprintln!("memory: that estimate is for one batch per pass; this run took {k}");
+        }
     }
     let trained = load_lora_checkpoint(&trained_path)?;
     let parameters = trained
