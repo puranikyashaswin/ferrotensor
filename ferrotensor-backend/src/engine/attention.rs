@@ -217,8 +217,10 @@ impl ComputeEngine {
     /// [`rope_freqs_to`](Self::rope_freqs_to) for rows that a segment table
     /// cuts into sequences (see [`segment_mask`]): each row is rotated by its
     /// place inside its own segment, so every sequence starts at position 0.
-    /// `input` and `out` are `[rows, heads * head_dim]`, one row for each
-    /// entry of the table. `inverse` rotates back, which is the backward pass.
+    /// `input` and `out` hold one row of `heads * head_dim` for each entry of
+    /// the `[batch, positions, 2]` table, batch row after batch row, and `heads`
+    /// comes from the last dimension of `input`. `inverse` rotates back, which
+    /// is the backward pass.
     ///
     /// # Panics
     /// When the sizes do not fit the table, or `inv_freq` was made for another
@@ -239,12 +241,16 @@ impl ComputeEngine {
                 table.head_dim
             );
         }
-        let rows = segments.shape.get(1).copied().unwrap_or(0);
+        // Segment bounds count from the start of their batch row.
+        let positions = segments.shape.get(1).copied().unwrap_or(0);
+        let rows = segments.shape.first().copied().unwrap_or(0) * positions;
+        let width = input.shape.last().copied().unwrap_or(0);
+        let heads = width / head_dim.max(1);
         let total: usize = input.shape.iter().product();
-        let heads = total / (rows * head_dim).max(1);
         assert!(
             is_segment_table(segments)
-                && rows * heads * head_dim == total
+                && heads * head_dim == width
+                && rows * width == total
                 && out.shape.iter().product::<usize>() == total,
             "a segment table {:?} does not fit rows {:?} and {:?} of head_dim {head_dim}",
             segments.shape,
@@ -260,7 +266,7 @@ impl ComputeEngine {
                 inverse as u32,
                 theta.to_bits(),
                 u32::from(inv_freq.is_some()),
-                0,
+                positions as u32,
                 0,
             ]),
         );

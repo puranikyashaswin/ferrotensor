@@ -2458,6 +2458,55 @@ fn rope_segments_matches_each_segment_alone() {
     }
 }
 
+#[test]
+#[ignore = "needs a GPU; run with --ignored --test-threads=1"]
+fn rope_segments_reads_every_row_of_a_table() {
+    let (_lock, g) = gpu();
+    // A `[2, 9, 2]` table: two batch rows, each cut into its own segments.
+    let rows = [vec![3usize, 2, 4], vec![5, 4]];
+    let (heads, hd, positions) = (2, 32, 9);
+    let table: Vec<f32> = rows
+        .iter()
+        .flat_map(|lengths| read(&segment_mask(&g.ctx, lengths)))
+        .collect();
+    let table = upload(&table, &[rows.len(), positions, 2]);
+    let shape = [rows.len(), positions, heads * hd];
+    let x = rand_vec(rows.len() * positions * heads * hd, 16);
+    let input = upload(&x, &shape);
+    for inverse in [false, true] {
+        let out = zeros(&shape);
+        g.engine
+            .rope_segments_to(&g.ctx, (&input, &out), hd, &table, (10000.0, None), inverse);
+        // The reference rotates each segment alone, from position 0.
+        let dir = if inverse { -1.0 } else { 1.0 };
+        let mut want: Vec<f32> = Vec::new();
+        for &len in rows.iter().flatten() {
+            let segment = &x[want.len()..want.len() + len * heads * hd];
+            want.extend(cpu_rope_dir(segment, 1, len, heads, hd, 0, dir));
+        }
+        let name = format!("two rows, inverse {inverse}");
+        assert_close(&name, &read(&out), &want, 1e-4, 1e-4);
+    }
+}
+
+#[test]
+#[ignore = "needs a GPU; run with --ignored --test-threads=1"]
+#[should_panic(expected = "does not fit")]
+fn rope_segments_refuses_an_input_shorter_than_its_table() {
+    let (_lock, g) = gpu();
+    // Two batch rows in the table and one in the input.
+    let (heads, hd, positions) = (2, 32, 9);
+    let table = zeros(&[2, positions, 2]);
+    let input = upload(
+        &rand_vec(positions * heads * hd, 17),
+        &[positions, heads * hd],
+    );
+    let out = zeros(&[positions, heads * hd]);
+    let io = (&input, &out);
+    g.engine
+        .rope_segments_to(&g.ctx, io, hd, &table, (10000.0, None), false);
+}
+
 // ---------------------------------------------------------------------------
 // Attention
 // ---------------------------------------------------------------------------
