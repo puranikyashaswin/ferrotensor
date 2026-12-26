@@ -3,7 +3,7 @@
 //! all rows. The input is rounded to 11 bits, so the error is near 6e-4 of the
 //! output's root mean square; the f32 kernels are near 1e-6.
 
-use super::matvec_q4_fast::{apple_subgroups, routes};
+use super::matvec_q4_fast::{apple_subgroups, Measured};
 use super::{immediate_params, uniform, ComputeEngine, Kernel};
 use crate::kernel_timing::KernelLabel;
 use crate::shader_checks::ShaderChecks;
@@ -301,7 +301,7 @@ impl ComputeEngine {
         let fits = (1..=MAX_ROWS).contains(&m)
             && a.dtype == DType::FP32
             && out.dtype == DType::FP32
-            && routes(b.dtype, b.q4_group().map(|g| g.size()), k)
+            && Measured::Apple.routes(b.dtype, b.q4_group().map(|g| g.size()), k)
             && apple_subgroups(ctx)
             && ctx.device.features().contains(wgpu::Features::SHADER_F16);
         fits.then_some(config)

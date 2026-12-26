@@ -11,6 +11,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 pub mod classifier;
+pub mod deepseek;
 pub mod dropout;
 pub mod family;
 pub mod flash_attention;
@@ -19,6 +20,11 @@ pub mod fused_decode;
 /// LFM2 (Liquid foundation model) blocks.
 pub mod lfm;
 pub mod model_builder;
+pub mod muse;
+pub mod muse_draft;
+pub mod muse_stages;
+pub mod paged;
+pub mod qwen35;
 /// Qwen4 layers: Gated DeltaNet, hyper-connections and the n-gram embedding.
 pub mod qwen4;
 /// Host-side RoPE frequency tables.
@@ -497,6 +503,13 @@ pub struct Attention {
     /// The fused q, k and v group of a training run, empty unless
     /// [`Lfm2Model::enable_fused_projections`] gave the layer one.
     pub fused: FusedSlot,
+    /// Gated attention (Muse Glimmer): the attention output is multiplied,
+    /// element by element, by `sigmoid(out_gate(x))` before the output
+    /// projection, `x` being the attention's input. `None` for every other
+    /// family. For inference: the gate's weights get no gradient, and the
+    /// fused, packed-row and residual-folding paths are not taken for a gated
+    /// layer.
+    pub out_gate: Option<Linear>,
 }
 
 /// Applies `norm` to each `head_dim`-wide head vector of `x`
@@ -575,7 +588,7 @@ impl Attention {
         mask: Option<&UnifiedTensor>,
         dropout_seed: Option<u64>,
     ) -> Tensor {
-        if cache.is_none() && mask.is_none() {
+        if cache.is_none() && mask.is_none() && self.out_gate.is_none() {
             if let Some(group) = self.fused_for(x) {
                 return self.forward_fused(engine, &group, x, pos, dropout_seed);
             }
@@ -584,7 +597,7 @@ impl Attention {
             // Decoding with frozen weights: one matvec for q, k and v, and the
             // split folded into the rotation.
             if let Some(attended) = self.decode_attention(engine, x, pos, (c, mask)) {
-                return self.o_proj.forward(engine, &attended);
+                return self.project_out(engine, x, &attended);
             }
         }
         // A layer whose weights moved into a fused group gets them back here.
@@ -639,7 +652,7 @@ impl Attention {
                 engine,
             );
             let out = Tensor::reshape(&out, &[batch, seq_len, self.n_heads * self.head_dim]);
-            return self.o_proj.forward(engine, &out);
+            return self.project_out(engine, x, &out);
         };
 
         self.attend_cached(engine, x, [&*q.data, &*k.data, &*v.data], (pos, c, mask))
@@ -662,6 +675,9 @@ impl Attention {
         (batch, seq, rows): (usize, usize, &[u32]),
         dropout_seed: Option<u64>,
     ) -> Option<Tensor> {
+        if self.out_gate.is_some() {
+            return None;
+        }
         if let Some(group) = self.fused_for_rank(x, 2) {
             return self.forward_fused_rows(engine, &group, x, (batch, seq, rows), dropout_seed);
         }
@@ -715,6 +731,72 @@ impl Attention {
         Some(self.o_proj.forward(engine, &out))
     }
 
+    /// What the layer needs from a cache in pages.
+    pub(crate) fn shape(&self) -> paged::LayerShape {
+        paged::LayerShape {
+            heads: self.n_heads,
+            kv_heads: self.num_kv_heads,
+            head_dim: self.head_dim,
+            window: self.window,
+            device: 0,
+        }
+    }
+
+    /// Attention of the rows `x` (`[1, rows, hidden]`) of a step over a cache in
+    /// pages, whose keys and values join the cache first. For inference: the result
+    /// carries no gradient, and there is no dropout.
+    #[expect(
+        clippy::panic,
+        reason = "the cache is made for the model's layers, and the forward pass returns no Result"
+    )]
+    pub(crate) fn forward_paged(
+        &self,
+        engine: &ComputeEngine,
+        x: &Tensor,
+        paged::LayerStep { rows, cache }: paged::LayerStep<'_>,
+    ) -> Tensor {
+        let ctx = &x.ctx;
+        let restored = self
+            .unfused_qkv(ctx)
+            .or_else(|| self.decode_unfused_qkv(ctx));
+        let [q_proj, k_proj, v_proj] = match &restored {
+            Some([q, k, v]) => [q, k, v],
+            None => [&self.q_proj, &self.k_proj, &self.v_proj],
+        };
+        let q = per_head_norm(
+            self.q_norm.as_ref(),
+            engine,
+            q_proj.forward(engine, x),
+            self.head_dim,
+        );
+        let k = per_head_norm(
+            self.k_norm.as_ref(),
+            engine,
+            k_proj.forward(engine, x),
+            self.head_dim,
+        );
+        let v = v_proj.forward(engine, x);
+        let turned = |t: Tensor| {
+            if !self.rope {
+                return t;
+            }
+            let out = UnifiedTensor::empty(ctx, &t.data.shape);
+            let freqs = (self.rope_theta, self.rope_inv_freq.as_ref());
+            engine
+                .paged_rope(ctx, rows, (&t.data, &out), freqs)
+                .unwrap_or_else(|e| panic!("the rotation of a step's rows: {e}"));
+            Tensor::frozen(ctx.clone(), out)
+        };
+        let (q, k) = (turned(q), turned(k));
+        let layer = (&cache.key, &cache.value, self.num_kv_heads);
+        let out = UnifiedTensor::empty(ctx, &q.data.shape);
+        engine
+            .paged_store(ctx, rows, (&k.data, &v.data), layer)
+            .and_then(|()| engine.paged_attention(ctx, rows, &q.data, layer, &out))
+            .unwrap_or_else(|e| panic!("the attention over pages: {e}"));
+        self.project_out(engine, x, &Tensor::frozen(ctx.clone(), out))
+    }
+
     /// Attention of the rotated `q` and the new `k` and `v` (`[batch, seq,
     /// width]`) against the KV cache, after writing `k` and `v` at `pos`, and
     /// the output projection of the result.
@@ -726,7 +808,20 @@ impl Attention {
         (pos, c, mask): (usize, &KVCacheLayer, Option<&UnifiedTensor>),
     ) -> Tensor {
         let attended = self.attend_written(engine, x, [q, k, v], (pos, c, mask));
-        self.o_proj.forward(engine, &attended)
+        self.project_out(engine, x, &attended)
+    }
+
+    /// The output projection of `attended` (`[.., n_heads * head_dim]`),
+    /// multiplied first by `sigmoid(out_gate(x))` when the layer is gated.
+    fn project_out(&self, engine: &ComputeEngine, x: &Tensor, attended: &Tensor) -> Tensor {
+        let Some(gate) = &self.out_gate else {
+            return self.o_proj.forward(engine, attended);
+        };
+        let g = gate.forward(engine, x);
+        let s = UnifiedTensor::empty(&g.ctx, &g.data.shape);
+        engine.sigmoid(&g.ctx, &g.data, &s);
+        let gated = Tensor::mul(attended, &Tensor::frozen(g.ctx.clone(), s), engine);
+        self.o_proj.forward(engine, &gated)
     }
 
     /// [`attend_cached`](Self::attend_cached) up to the output projection: the
@@ -830,7 +925,11 @@ impl Attention {
     ) -> Tensor {
         if let (true, Some(c)) = (in_place, cache) {
             let one_token = matches!(normed.data.shape.as_slice(), [1, 1, _]);
-            if one_token && self.fused.decode.residual_fold() && self.o_proj.can_accumulate() {
+            if one_token
+                && self.out_gate.is_none()
+                && self.fused.decode.residual_fold()
+                && self.o_proj.can_accumulate()
+            {
                 if let Some(attended) = self.decode_attention(engine, normed, pos, (c, mask)) {
                     self.o_proj
                         .accumulate_decode(engine, &attended, &residual.data);

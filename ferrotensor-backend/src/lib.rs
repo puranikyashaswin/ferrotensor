@@ -41,6 +41,7 @@ mod metal;
 #[cfg(not(target_vendor = "apple"))]
 #[path = "metal_none.rs"]
 mod metal;
+pub mod mxfp;
 #[doc(hidden)]
 pub mod par;
 mod pin;
@@ -60,17 +61,21 @@ pub use context::{
 };
 pub use device_profile::{CoopGeometry, DeviceProfile};
 pub use engine::{
-    moe_route, moe_route_skipping, qwen4_index_rope, qwen4_rope_table, AdamParams,
-    AttentionOptions, AutotuneReport, ComputeEngine, CopyRange, DeltaCore, DeltaDims, DeltaList,
-    Epilogue, ExpGateError, ExpertEncoding, ExpertSlots, ExpertStore, FlatLayout, FusedA, FusedOut,
+    moe_route, moe_route_skipping, moe_route_sqrt_softplus, qwen4_index_rope, qwen4_rope_table,
+    AdamParams, AttentionOptions, AutotuneReport, ComputeEngine, CopyRange, DeepseekRounding,
+    DeepseekStream, DeepseekVectors, DeltaCore, DeltaDims, DeltaList, DraftConvArgs, Epilogue,
+    ExpGateError, ExpertEncoding, ExpertSlots, ExpertStore, FlatLayout, FusedA, FusedOut,
     FusedSpec, GateAct, HyperKeep, HyperMixOut, HyperPending, HyperWeights, LateExpert, LateInputs,
     LayerNormError, LinearAttnError, LoraGrad, LoraMirror, LoraProj, MoeBlock, MoeRouting,
-    PendingRoutes, PlacedExperts, Q4LaneRows, QkvSplit, Qwen4AttnArgs, Qwen4AttnPath,
-    Qwen4AttnShape, Qwen4IndexArgs, Qwen4IndexShape, ResidentArgs, ResidentPicks, ResidentTable,
-    ResolveSlots, RopeFreqs, RopeTableError, RouteLog, RoutedBlock, RowBatch, RowBuffers, RowEntry,
-    TableChange, AUTOTUNE_ENV, COOP_MIN_ROWS, DELTA_CORE_ROWS, FLAT_MAX_ELEMS, HYPER_MIX_ROWS,
-    LATE_ENTRIES_MAX, LATE_PLACES_MAX, LORA_GROUP_MAX, LORA_GROUP_MAX_RANK, MASKED_CE_SKIP,
-    MAX_ROUTED_EXPERTS, QWEN4_MAX_HEAD_DIM, RESIDENT_TOP_K_MAX, SUM_SQUARES_CHUNK,
+    MuseHeads, MuseRows, PagedHeads, PagedRows, PagedSpan, PendingRoutes, PlacedExperts,
+    Q4LaneRows, QkvSplit, Qwen4AttnArgs, Qwen4AttnPath, Qwen4AttnShape, Qwen4IndexArgs,
+    Qwen4IndexShape, ResidentArgs, ResidentPicks, ResidentTable, ResolveSlots, RopeFreqs,
+    RopeTableError, RouteLog, RoutedBlock, RowBatch, RowBuffers, RowEntry, RowPicks, StateRows,
+    StateSpan, TableChange, TopAsk, TopRow, AUTOTUNE_ENV, COOP_MIN_ROWS, DEEPSEEK_COPIES,
+    DEEPSEEK_IN_STORE, DEEPSEEK_MIXES, DEEPSEEK_NO_POSITION, DEEPSEEK_PLACES, DELTA_CORE_ROWS,
+    FLAT_MAX_ELEMS, HYPER_MIX_ROWS, LATE_ENTRIES_MAX, LATE_PLACES_MAX, LORA_GROUP_MAX,
+    LORA_GROUP_MAX_RANK, MASKED_CE_SKIP, MAX_ROUTED_EXPERTS, PAGE, QWEN4_MAX_HEAD_DIM,
+    RESIDENT_TOP_K_MAX, SUM_SQUARES_CHUNK,
 };
 #[doc(hidden)]
 pub use engine::{

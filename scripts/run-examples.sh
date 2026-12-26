@@ -54,6 +54,9 @@ EXAMPLES=(
   "gpu|fused_op|ferrotensor-backend|fused_op||"
   "gpu|ops_test|ferrotensor-backend|ops_test||"
   "gpu|matmul_bench (quick)|ferrotensor-backend|matmul_bench||--quick"
+  "gpu|attention_bench (quick)|ferrotensor-backend|attention_bench||--quick"
+  "gpu|matmul_bench (4-bit, quick)|ferrotensor-backend|matmul_bench||--q4 --quick"
+  "gpu|matmul_bench (4-bit blocks, quick)|ferrotensor-backend|matmul_bench||--q4-blocks --quick"
   # Without cooperative matrices it says so and exits 0.
   "gpu|fused_bench (quick)|ferrotensor-backend|fused_bench||--quick"
   "gpu|flash_attention|ferrotensor-graph|flash_attention||"
@@ -68,6 +71,8 @@ EXAMPLES=(
 # Examples that are not run, with the reason. Format: "crate/example|reason".
 SKIPPED=(
   "ferrotensor-monitor/tui_demo|interactive terminal UI"
+  "ferrotensor-graph/muse_generate|needs a Muse Glimmer 1.5 checkpoint"
+  "ferrotensor-graph/many_sequences|needs the directory of a model"
 )
 
 # Crates whose examples are not checked here. The trainer examples run in the

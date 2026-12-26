@@ -364,6 +364,13 @@ pub enum ContextError {
         /// Whether only the software fallback adapter was asked for.
         force_fallback_adapter: bool,
     },
+    /// There is no adapter with the number asked for.
+    NoSuchAdapter {
+        /// The number, counted from 0.
+        number: usize,
+        /// How many adapters there are.
+        found: usize,
+    },
     /// The adapter was found but refused to create a device.
     DeviceRefused {
         /// Adapter name reported by the driver.
@@ -396,6 +403,13 @@ impl fmt::Display for ContextError {
                     names.join(", ")
                 )
             }
+            Self::NoSuchAdapter { number, found } => {
+                write!(
+                    f,
+                    "there is no GPU adapter {number}: {found} found, counted from 0 as \
+                     `ferrotensor info` lists them"
+                )
+            }
             Self::DeviceRefused { adapter, source } => {
                 write!(
                     f,
@@ -409,7 +423,7 @@ impl fmt::Display for ContextError {
 impl std::error::Error for ContextError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
-            Self::NoAdapter { .. } => None,
+            Self::NoAdapter { .. } | Self::NoSuchAdapter { .. } => None,
             Self::DeviceRefused { source, .. } => Some(source),
         }
     }
@@ -492,7 +506,34 @@ impl WgpuContext {
                 backends,
                 force_fallback_adapter,
             })?;
+        Self::open(instance, adapter, timing).await
+    }
 
+    /// Opens the adapter that has the place `number`, counted from 0, in
+    /// [`list_adapters`](crate::adapters::list_adapters). A program that runs on several
+    /// GPUs opens a context for each; a buffer of one cannot be used on another.
+    ///
+    /// # Errors
+    /// [`ContextError::NoSuchAdapter`] if the list is shorter, and
+    /// [`ContextError::DeviceRefused`] if the adapter will not create a device.
+    pub async fn try_new_at(number: usize, timing: KernelTiming) -> Result<Self, ContextError> {
+        let backends = crate::adapters::backends();
+        let instance = crate::adapters::instance(backends);
+        let mut adapters = instance.enumerate_adapters(backends).await;
+        if number >= adapters.len() {
+            let found = adapters.len();
+            return Err(ContextError::NoSuchAdapter { number, found });
+        }
+        let adapter = adapters.swap_remove(number);
+        Self::open(instance, adapter, timing).await
+    }
+
+    /// A device on `adapter`.
+    async fn open(
+        instance: wgpu::Instance,
+        adapter: wgpu::Adapter,
+        timing: KernelTiming,
+    ) -> Result<Self, ContextError> {
         // The autotuner times the dispatches it tags, so it needs timestamps
         // even when kernel timing is off.
         let tuning = crate::engine::autotune_requested(crate::adapters::coop_requested(&adapter));
@@ -1153,19 +1194,22 @@ impl WgpuContext {
     ///
     /// # Errors
     ///
-    /// The message of the validation or internal error that `build` raised.
+    /// The message of the validation, internal or memory error that `build` raised.
     // A backend that cannot translate a shader (MSL, HLSL, SPIR-V) reports an
     // internal error; a failed check of a module or pipeline is a validation
-    // error. wgpu panics on an error that no scope catches, so a kernel built
-    // at run time needs both scopes to fall back instead of ending the process.
-    pub(crate) fn catch_errors<T>(&self, build: impl FnOnce() -> T) -> Result<T, String> {
+    // error, and a buffer that does not fit is one of memory. wgpu panics on an
+    // error that no scope catches, so a kernel built at run time needs the scopes
+    // to fall back, and a server to go on, instead of ending the process.
+    pub fn catch_errors<T>(&self, build: impl FnOnce() -> T) -> Result<T, String> {
+        let memory = self.device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
         let internal = self.device.push_error_scope(wgpu::ErrorFilter::Internal);
         let validation = self.device.push_error_scope(wgpu::ErrorFilter::Validation);
         let value = build();
         // wgpu requires the innermost scope to be popped first.
         let validation_error = pollster::block_on(validation.pop());
         let internal_error = pollster::block_on(internal.pop());
-        match validation_error.or(internal_error) {
+        let memory_error = pollster::block_on(memory.pop());
+        match memory_error.or(validation_error).or(internal_error) {
             Some(e) => Err(e.to_string()),
             None => Ok(value),
         }

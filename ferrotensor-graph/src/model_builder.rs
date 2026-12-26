@@ -38,14 +38,22 @@
 //! rejected.
 
 use crate::family::{family_spec, FamilySpec, LayerKind, NormKind, Positions};
+use crate::fused::placeholder;
 use crate::lfm::{Lfm2Block, Lfm2Conv, Lfm2LayerOp, Lfm2Model};
-use crate::{Attention, FusedSlot, Linear, LoRAAdapter, RMSNorm, MLP};
+use crate::muse::{MuseBlock, MuseEmbedding, MuseJoined, MuseModel, INT4_GROUP};
+use crate::muse_draft::{DraftBlock, DraftConv, DraftSelector, MuseDraft};
+use crate::paged::LayerShape;
+use crate::{Attention, Embedding, FusedSlot, Linear, LoRAAdapter, RMSNorm, MLP};
 use ferrotensor_autograd::Tensor;
 use ferrotensor_backend::q4::Q4Group;
 use ferrotensor_backend::{ComputeEngine, DType, RopeFreqs, UnifiedTensor, WgpuContext};
+use ferrotensor_loader::draft_config::DraftConfig;
+use ferrotensor_loader::muse_config::MuseTextConfig;
 use ferrotensor_loader::{Lfm2Config, WeightsContext};
-use std::ops::RangeInclusive;
+use std::ops::{Range, RangeInclusive};
 use std::sync::Arc;
+
+mod qwen35;
 
 pub use crate::family::Architecture;
 
@@ -55,7 +63,7 @@ pub use crate::family::Architecture;
 /// `key` is case-insensitive: `all` is every weight but the token
 /// embedding, `full` every weight, `embed` (or `embedding`) the token
 /// embedding and the learned position embedding of GPT-2, `attn` (or `attention`) the attention or LFM2 attention
-/// blocks, `mlp` the MLPs (`mlp` in Llama blocks, `feed_forward` in LFM2),
+/// blocks and the Gated DeltaNets of Qwen3.5, `mlp` the MLPs (`mlp` in Llama blocks, `feed_forward` in LFM2),
 /// `head` the `lm_head`, `layers.N` the blocks of layer `N` and
 /// `layers.A-B` those of layers `A` to `B` inclusive. Any other key matches
 /// the names that contain it, such as `q_proj` or `norm`.
@@ -68,7 +76,7 @@ pub fn module_matches(key: &str, name: &str) -> bool {
         "all" => return !name.contains("embed_tokens"),
         "full" => return true,
         "embed" | "embedding" => &["embed_tokens", "embed_positions"],
-        "attn" | "attention" => &["self_attn"],
+        "attn" | "attention" => &["self_attn", "linear_attn"],
         "mlp" => &[".mlp.", ".feed_forward."],
         "head" => &["lm_head"],
         other => return name.contains(other),
@@ -163,6 +171,18 @@ impl std::error::Error for BuildError {}
 
 type Result<T> = std::result::Result<T, BuildError>;
 
+/// How [`Lfm2ModelBuilder::build_muse_with`] stores Muse's INT4 weights.
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MuseLayout {
+    /// Most bytes of one weight: a larger output head is stored in parts, and
+    /// projections that would exceed it together stay apart.
+    pub max_binding: usize,
+    /// Whether the projections of a layer that read the same input are stored
+    /// as one weight (see [`MuseJoined`]).
+    pub joined: bool,
+}
+
 /// Builds an [`Lfm2Model`] from loaded weights.
 pub struct Lfm2ModelBuilder<'a> {
     ctx: Arc<WgpuContext>,
@@ -175,6 +195,7 @@ pub struct Lfm2ModelBuilder<'a> {
     f16_weights: bool,
     q4: Option<Q4Selection>,
     q8: bool,
+    int8_activations: bool,
 }
 
 impl<'a> Lfm2ModelBuilder<'a> {
@@ -195,7 +216,18 @@ impl<'a> Lfm2ModelBuilder<'a> {
             f16_weights: false,
             q4: None,
             q8: false,
+            int8_activations: false,
         }
+    }
+
+    /// Round what goes into the products with the INT4 weights of Muse Glimmer 1.5's
+    /// layers to 8 bits, in groups of 256 values with a scale each
+    /// ([`UnifiedTensor::with_inputs_in_8_bits`]). Tensor cores multiply such numbers at
+    /// twice the rate of f16; the logits move a little. The output head keeps its
+    /// inputs as they are. Off by default.
+    pub fn with_int8_activations(mut self, int8: bool) -> Self {
+        self.int8_activations = int8;
+        self
     }
 
     /// Attach LoRA adapters to the projections named in `lora_config`.
@@ -839,6 +871,7 @@ impl<'a> Lfm2ModelBuilder<'a> {
             window: spec.window(layer_idx),
             rope: true,
             fused: FusedSlot::default(),
+            out_gate: None,
         })
     }
 
@@ -965,6 +998,7 @@ impl<'a> Lfm2ModelBuilder<'a> {
             window: None,
             rope: false,
             fused: FusedSlot::default(),
+            out_gate: None,
         };
 
         let [_, up, down] = names.mlp_proj;
@@ -1071,6 +1105,548 @@ impl<'a> Lfm2ModelBuilder<'a> {
             ffn_norm: self.build_rms_norm(&format!("{prefix}.{}", names.ffn_norm))?,
             mlp: self.build_mlp(spec, &format!("{prefix}.{}", names.mlp), seed)?,
         })
+    }
+
+    /// The raw bytes and shape of `name`, which must be stored as `dtype`.
+    fn muse_bytes(&self, name: &str, dtype: safetensors::Dtype) -> Result<(Vec<u8>, Vec<usize>)> {
+        let info = self
+            .weights
+            .get_tensor_metadata(name)
+            .map_err(|e| BuildError(format!("{name}: {e}")))?;
+        if info.dtype != dtype {
+            return Err(BuildError(format!(
+                "{name} is {:?}, expected {dtype:?}",
+                info.dtype
+            )));
+        }
+        let mut out = (Vec::new(), Vec::new());
+        self.weights
+            .read_bytes(name, |b, shape| out = (b.to_vec(), shape.to_vec()))
+            .map_err(|e| BuildError(format!("{name}: {e}")))?;
+        Ok(out)
+    }
+
+    /// The INT4 parts of `prefix` in Meta's build, if it has them: codes
+    /// `[n, k / 2]` (U8), scales and zero points `[n, k / 256]` (F16), with
+    /// `k` and `n`.
+    #[allow(clippy::type_complexity)]
+    fn muse_int4(&self, prefix: &str) -> Result<Option<(Vec<u8>, Vec<u8>, Vec<u8>, usize, usize)>> {
+        let packed = format!("{prefix}.weight_packed");
+        if !self.has(&packed)? {
+            return Ok(None);
+        }
+        let (codes, shape) = self.muse_bytes(&packed, safetensors::Dtype::U8)?;
+        let f16 = safetensors::Dtype::F16;
+        let (scales, s_shape) = self.muse_bytes(&format!("{prefix}.weight_scale"), f16)?;
+        let (offsets, o_shape) = self.muse_bytes(&format!("{prefix}.weight_offset"), f16)?;
+        let [n, half_k] = shape[..] else {
+            return Err(BuildError(format!(
+                "{packed} has shape {shape:?}, expected [n, k / 2]"
+            )));
+        };
+        let k = half_k * 2;
+        if s_shape != [n, k / INT4_GROUP] || o_shape != s_shape || !k.is_multiple_of(INT4_GROUP) {
+            return Err(BuildError(format!(
+                "{prefix}: scales {s_shape:?} and zero points {o_shape:?} do not fit codes {shape:?} in groups of {INT4_GROUP}"
+            )));
+        }
+        Ok(Some((codes, scales, offsets, k, n)))
+    }
+
+    /// A Muse linear: Meta's INT4 codes kept as they are when `prefix` has
+    /// them (see [`ferrotensor_backend::q4::pack_fractional`]), else the usual
+    /// float weight.
+    fn muse_linear(&self, prefix: &str, module_name: &str, seed: u64) -> Result<Linear> {
+        let Some((codes, scales, offsets, k, n)) = self.muse_int4(prefix)? else {
+            return self.build_linear(prefix, module_name, seed);
+        };
+        let group = Q4Group::new(INT4_GROUP).map_err(|e| BuildError(e.to_string()))?;
+        let words =
+            ferrotensor_backend::q4::pack_fractional_bytes(&codes, &scales, &offsets, k, n, group)
+                .map_err(|e| BuildError(format!("{prefix}: {e}")))?;
+        let weight = self
+            .q4_weight(&words, [k, n], group)
+            .map_err(|e| BuildError(format!("{prefix}: {e}")))?;
+        Ok(Linear::new(self.wrap(self.with_activations(weight))))
+    }
+
+    /// The packed 4-bit weight `words`, in blocks where the device reads those faster.
+    fn q4_weight(
+        &self,
+        words: &[u32],
+        [k, n]: [usize; 2],
+        group: Q4Group,
+    ) -> std::result::Result<UnifiedTensor, ferrotensor_backend::q4::Q4Error> {
+        let fits = ferrotensor_backend::q4::fits_blocks(k, n, group);
+        if fits && self.engine.q4_in_blocks_ready() {
+            UnifiedTensor::from_q4_words_in_blocks(&self.ctx, words, [k, n], group)
+        } else {
+            UnifiedTensor::from_q4_words(&self.ctx, words, [k, n], group)
+        }
+    }
+
+    /// A 4-bit weight of a layer, with its inputs in 8 bits when
+    /// [`with_int8_activations`](Self::with_int8_activations) says so.
+    fn with_activations(&self, weight: UnifiedTensor) -> UnifiedTensor {
+        if self.int8_activations {
+            weight.with_inputs_in_8_bits()
+        } else {
+            weight
+        }
+    }
+
+    /// The INT4 weights of `prefixes`, which share their input, as one weight
+    /// with the output columns in that order; `None` when one of them is not
+    /// INT4 or the whole takes more than `max_binding` bytes.
+    fn muse_joined(&self, prefixes: &[String], max_binding: usize) -> Result<Option<Linear>> {
+        let failed = |e: String| BuildError(format!("{}: {e}", prefixes.join(", ")));
+        let group = Q4Group::new(INT4_GROUP).map_err(|e| failed(e.to_string()))?;
+        let (mut codes, mut scales, mut offsets) = (Vec::new(), Vec::new(), Vec::new());
+        let (mut inputs, mut outputs) = (0, 0);
+        for prefix in prefixes {
+            let Some((c, s, o, k, n)) = self.muse_int4(prefix)? else {
+                return Ok(None);
+            };
+            if outputs > 0 && k != inputs {
+                return Err(failed(format!("{prefix} takes {k} inputs, not {inputs}")));
+            }
+            (inputs, outputs) = (k, outputs + n);
+            if ferrotensor_backend::q4::packed_words(inputs, outputs, group) * 4 > max_binding {
+                return Ok(None);
+            }
+            codes.extend(c);
+            scales.extend(s);
+            offsets.extend(o);
+        }
+        let words = ferrotensor_backend::q4::pack_fractional_bytes(
+            &codes, &scales, &offsets, inputs, outputs, group,
+        )
+        .map_err(|e| failed(e.to_string()))?;
+        let weight = self
+            .q4_weight(&words, [inputs, outputs], group)
+            .map_err(|e| failed(e.to_string()))?;
+        Ok(Some(Linear::new(self.wrap(self.with_activations(weight)))))
+    }
+
+    /// Muse's output head: Meta's INT4 head in parts of whole rows of at most
+    /// `max_binding` bytes each (one part when it fits), or the float head.
+    fn muse_head(&self, max_binding: usize) -> Result<Vec<Linear>> {
+        let Some((codes, scales, offsets, k, n)) = self.muse_int4("lm_head")? else {
+            return Ok(vec![self.build_linear("lm_head", "lm_head", 1 << 20)?]);
+        };
+        let failed = |e: String| BuildError(format!("lm_head: {e}"));
+        let group = Q4Group::new(INT4_GROUP).map_err(|e| failed(e.to_string()))?;
+        let row_bytes = ferrotensor_backend::q4::packed_words(k, 1, group) * 4;
+        let rows = (max_binding / row_bytes).clamp(1, n.max(1));
+        (0..n)
+            .step_by(rows)
+            .map(|first| {
+                let count = rows.min(n - first);
+                let part = |all: &[u8]| {
+                    let row = all.len() / n;
+                    all[first * row..(first + count) * row].to_vec()
+                };
+                let words = ferrotensor_backend::q4::pack_fractional_bytes(
+                    &part(&codes),
+                    &part(&scales),
+                    &part(&offsets),
+                    k,
+                    count,
+                    group,
+                )
+                .map_err(|e| failed(e.to_string()))?;
+                let weight = self
+                    .q4_weight(&words, [k, count], group)
+                    .map_err(|e| failed(e.to_string()))?;
+                Ok(Linear::new(self.wrap(weight)))
+            })
+            .collect()
+    }
+
+    /// Muse's embedding table: Meta's INT4 table on the host when the
+    /// checkpoint has one, else the float table.
+    fn muse_embedding(&self, prefix: &str) -> Result<MuseEmbedding> {
+        let Some((codes, scales, offsets, hidden, _vocab)) = self.muse_int4(prefix)? else {
+            let (table, _) = self.load_embeddings(prefix)?;
+            return Ok(MuseEmbedding::Dense(Embedding::new(table)));
+        };
+        let f32s = |b: &[u8]| -> Vec<f32> {
+            let (pairs, _) = b.as_chunks::<2>();
+            pairs
+                .iter()
+                .map(|p| half::f16::from_le_bytes(*p).to_f32())
+                .collect()
+        };
+        Ok(MuseEmbedding::Int4 {
+            ctx: self.ctx.clone(),
+            codes,
+            scales: f32s(&scales),
+            offsets: f32s(&offsets),
+            hidden,
+        })
+    }
+
+    /// Muse Glimmer 1.5's text model from a released checkpoint, tensors
+    /// under `model.language_model.` and `lm_head`, for inference (see
+    /// [`crate::muse`]). `muse` holds the fields only Muse has, from
+    /// [`load_muse_config`](ferrotensor_loader::muse_config::load_muse_config).
+    ///
+    /// # Errors
+    ///
+    /// When a tensor is missing or has the wrong shape, or a head is wider
+    /// than the attention kernel's 128.
+    pub fn build_muse(self, muse: &MuseTextConfig) -> Result<MuseModel> {
+        let limit = self.ctx.profile().max_storage_binding_size;
+        let layout = MuseLayout {
+            max_binding: usize::try_from(limit).unwrap_or(usize::MAX),
+            joined: true,
+        };
+        self.build_muse_with(muse, layout)
+    }
+
+    /// [`build_muse`](Self::build_muse) with the INT4 weights stored as
+    /// `layout` says, as on a device with that binding limit.
+    #[doc(hidden)]
+    pub fn build_muse_with(self, muse: &MuseTextConfig, layout: MuseLayout) -> Result<MuseModel> {
+        let all = 0..self.config.num_hidden_layers;
+        self.build_muse_layers(muse, layout, all)
+    }
+
+    /// The layers `layers` of [`build_muse`](Self::build_muse)'s model, for a device that
+    /// holds a part of it (see [`crate::muse_stages`]): the embedding comes with the first
+    /// layer, the final norm and the output head come with the last. A placeholder stands
+    /// for what the part lacks.
+    ///
+    /// # Errors
+    ///
+    /// As [`build_muse`](Self::build_muse), and when the model has no such layers.
+    pub fn build_muse_part(self, muse: &MuseTextConfig, layers: Range<usize>) -> Result<MuseModel> {
+        if layers.is_empty() || layers.end > self.config.num_hidden_layers {
+            return Err(BuildError(format!(
+                "a model of {} layers has no layers {layers:?}",
+                self.config.num_hidden_layers
+            )));
+        }
+        let limit = self.ctx.profile().max_storage_binding_size;
+        let layout = MuseLayout {
+            max_binding: usize::try_from(limit).unwrap_or(usize::MAX),
+            joined: true,
+        };
+        self.build_muse_layers(muse, layout, layers)
+    }
+
+    fn build_muse_layers(
+        self,
+        muse: &MuseTextConfig,
+        layout: MuseLayout,
+        which: Range<usize>,
+    ) -> Result<MuseModel> {
+        let c = &self.config;
+        let (hidden, n_heads) = (c.hidden_size, c.num_attention_heads);
+        let num_kv_heads = c.num_key_value_heads.unwrap_or(n_heads);
+        let head_dim = c.head_dim.unwrap_or(hidden / n_heads.max(1));
+        if head_dim > 128
+            || !head_dim.is_multiple_of(2)
+            || !n_heads.is_multiple_of(num_kv_heads.max(1))
+        {
+            return Err(BuildError(format!(
+                "Muse attention of {n_heads} heads, {num_kv_heads} key-value heads of {head_dim} is not supported"
+            )));
+        }
+        let p = "model.language_model";
+        let filled =
+            |value: f32, n: usize| self.wrap(UnifiedTensor::new(&self.ctx, &vec![value; n], &[n]));
+        let centered = |name: &str, eps: f32| -> Result<RMSNorm> {
+            let (w, shape) = self.read(name)?;
+            if shape != [hidden] {
+                return Err(BuildError(format!(
+                    "{name} has shape {shape:?}, expected [{hidden}]"
+                )));
+            }
+            let one_plus: Vec<f32> = w.iter().map(|v| 1.0 + v).collect();
+            Ok(RMSNorm::new(
+                self.wrap(UnifiedTensor::new(&self.ctx, &one_plus, &[hidden])),
+                eps,
+            ))
+        };
+        let embed = if which.start == 0 {
+            self.muse_embedding(&format!("{p}.embed_tokens"))?
+        } else {
+            MuseEmbedding::Dense(Embedding::new(placeholder(&self.ctx)))
+        };
+        let ends = which.end == c.num_hidden_layers;
+        let mut layers = Vec::with_capacity(which.len());
+        for l in which {
+            let lp = format!("{p}.layers.{l}");
+            let seed = l as u64 * 16;
+            let linear =
+                |name: &str, k: u64| self.muse_linear(&format!("{lp}.{name}"), name, seed + k);
+            let join = |names: &[&str]| {
+                let prefixes: Vec<String> = names.iter().map(|n| format!("{lp}.{n}")).collect();
+                self.muse_joined(&prefixes, layout.max_binding)
+            };
+            // The kernels that split the joined rows take whole vec4s.
+            let fits = head_dim.is_multiple_of(4) && self.engine.muse_layer_ready(&self.ctx);
+            let qkvg = if layout.joined && fits {
+                join(&[
+                    "self_attn.q_proj",
+                    "self_attn.k_proj",
+                    "self_attn.v_proj",
+                    "self_attn.gate_proj",
+                ])?
+            } else {
+                None
+            };
+            let gate_up = if qkvg.is_some() && self.engine.fused_decode_ready(&self.ctx) {
+                join(&["mlp.gate_proj", "mlp.up_proj"])?
+            } else {
+                None
+            };
+            // A projection inside a joined weight keeps no copy of its own.
+            let unless = |joined: bool, name: &str, k: u64| {
+                if joined {
+                    return Ok(Linear::new(placeholder(&self.ctx)));
+                }
+                linear(name, k)
+            };
+            let (in_qkvg, in_gate_up) = (qkvg.is_some(), gate_up.is_some());
+            let theta = muse.layer_rope_theta[l];
+            let sliding = muse.layer_types[l] == "sliding_attention";
+            let window = if sliding { muse.sliding_window } else { None };
+            let attn = Attention {
+                q_proj: unless(in_qkvg, "self_attn.q_proj", 0)?,
+                k_proj: unless(in_qkvg, "self_attn.k_proj", 1)?,
+                v_proj: unless(in_qkvg, "self_attn.v_proj", 2)?,
+                o_proj: linear("self_attn.o_proj", 3)?,
+                n_heads,
+                head_dim,
+                num_kv_heads,
+                dropout_prob: 0.0,
+                rope_theta: if theta > 0.0 { theta as f32 } else { 10_000.0 },
+                rope_inv_freq: None,
+                q_norm: Some(RMSNorm::new(
+                    filled(muse.qk_scale_factor, head_dim),
+                    muse.rms_norm_eps,
+                )),
+                k_norm: Some(RMSNorm::new(filled(1.0, head_dim), muse.rms_norm_eps)),
+                window: window.map(|w| u32::try_from(w).unwrap_or(u32::MAX)),
+                rope: theta > 0.0,
+                fused: FusedSlot::default(),
+                out_gate: Some(unless(in_qkvg, "self_attn.gate_proj", 4)?),
+            };
+            let mlp = MLP {
+                gate_proj: Some(unless(in_gate_up, "mlp.gate_proj", 5)?),
+                up_proj: unless(in_gate_up, "mlp.up_proj", 6)?,
+                down_proj: linear("mlp.down_proj", 7)?,
+                act: crate::family::Act::Silu,
+                fused: FusedSlot::default(),
+            };
+            layers.push(MuseBlock {
+                input_norm: centered(&format!("{lp}.input_layernorm.weight"), muse.rms_norm_eps)?,
+                attn,
+                post_attn_norm: centered(
+                    &format!("{lp}.post_attention_layernorm.weight"),
+                    muse.post_norm_eps,
+                )?,
+                pre_ff_norm: centered(
+                    &format!("{lp}.pre_feedforward_layernorm.weight"),
+                    muse.rms_norm_eps,
+                )?,
+                mlp,
+                post_ff_norm: centered(
+                    &format!("{lp}.post_feedforward_layernorm.weight"),
+                    muse.post_norm_eps,
+                )?,
+                joined: qkvg.map(|qkvg| MuseJoined {
+                    qkvg,
+                    gate_up,
+                    q_scale: muse.qk_scale_factor,
+                    norms: UnifiedTensor::new(
+                        &self.ctx,
+                        &[vec![muse.qk_scale_factor; head_dim], vec![1.0; head_dim]].concat(),
+                        &[2, head_dim],
+                    ),
+                    eps: muse.rms_norm_eps,
+                }),
+            });
+        }
+        Ok(MuseModel {
+            embed_tokens: embed,
+            embed_norm: RMSNorm::new(filled(1.0, hidden), muse.rms_norm_eps),
+            layers,
+            norm: RMSNorm::new(
+                if ends {
+                    self.load_raw_tensor(&format!("{p}.norm.weight"))?
+                } else {
+                    filled(1.0, hidden)
+                },
+                muse.rms_norm_eps,
+            ),
+            lm_head: if ends {
+                self.muse_head(layout.max_binding)?
+            } else {
+                Vec::new()
+            },
+            output_multiplier: muse.output_multiplier,
+            logit_cap: muse.final_logit_softcapping,
+        })
+    }
+
+    /// The draft head of Muse Glimmer 1.5 from its INT4 checkpoint, for inference
+    /// (see [`crate::muse_draft`]). `draft` holds the fields only a draft head has,
+    /// from [`load_draft_config`](ferrotensor_loader::draft_config::load_draft_config).
+    ///
+    /// # Errors
+    ///
+    /// When a tensor is missing or has the wrong shape, when a projection is not
+    /// INT4, and when the checkpoint holds a tensor the head does not read, such as
+    /// an embedding or an output head of its own.
+    pub fn build_muse_draft(self, draft: &DraftConfig) -> Result<MuseDraft> {
+        let c = &self.config;
+        let (hidden, inter) = (c.hidden_size, c.intermediate_size);
+        let head_dim = c.head_dim.unwrap_or(hidden / c.num_attention_heads.max(1));
+        let (q, kv) = (
+            c.num_attention_heads * head_dim,
+            c.num_key_value_heads.unwrap_or(c.num_attention_heads) * head_dim,
+        );
+        let sized = |name: &str, got: &[usize], want: &[usize]| {
+            if got == want {
+                return Ok(());
+            }
+            Err(BuildError(format!(
+                "{name} has shape {got:?}, expected {want:?}"
+            )))
+        };
+        let limit = self.ctx.profile().max_storage_binding_size;
+        let limit = usize::try_from(limit).unwrap_or(usize::MAX);
+        // The INT4 weights `names` as one, `[inputs, outputs]` in all.
+        let int4 = |names: &[String], want: [usize; 2]| -> Result<Linear> {
+            let name = names.join(", ");
+            let weight = self.muse_joined(names, limit)?.ok_or_else(|| {
+                BuildError(format!(
+                    "{name}: not INT4, or more than the {limit} bytes this device binds at once"
+                ))
+            })?;
+            sized(&name, &weight.weight.data.shape, &want)?;
+            Ok(weight)
+        };
+        let norm = |name: String, n: usize| -> Result<RMSNorm> {
+            let weight = self.load_raw_tensor(&name)?;
+            sized(&name, &weight.data.shape, &[n])?;
+            Ok(RMSNorm::new(weight, c.norm_eps))
+        };
+        let linear = |prefix: String, want: [usize; 2]| -> Result<Linear> {
+            let linear = self.build_linear(&prefix, &prefix, 0)?;
+            sized(&prefix, &linear.weight.data.shape, &want)?;
+            Ok(linear)
+        };
+        let conv = |prefix: String| -> Result<DraftConv> {
+            let name = format!("{prefix}.base_kernel");
+            let (base, shape) = self.read(&name)?;
+            sized(&name, &shape, &[2, 2, hidden])?;
+            Ok(DraftConv {
+                base: UnifiedTensor::new(&self.ctx, &base, &shape),
+                share: linear(
+                    format!("{prefix}.kernel_projection"),
+                    [hidden, 4 * (hidden / draft.conv_group_size)],
+                )?,
+            })
+        };
+        let table = |name: &str| -> Result<Vec<half::bf16>> {
+            let name = format!("candidate_selector.{name}");
+            let (values, shape) = self.read(&name)?;
+            sized(&name, &shape, &[c.vocab_size, draft.selector_rank])?;
+            Ok(values.into_iter().map(half::bf16::from_f32).collect())
+        };
+        // The weights of the norms of a layer's query and key heads, one after the other.
+        let head_norms = |at: &str| -> Result<UnifiedTensor> {
+            let mut both = Vec::with_capacity(2 * head_dim);
+            for name in ["q_norm", "k_norm"] {
+                let name = format!("{at}.self_attn.{name}.weight");
+                let (values, shape) = self.read(&name)?;
+                sized(&name, &shape, &[head_dim])?;
+                both.extend(values);
+            }
+            Ok(UnifiedTensor::new(&self.ctx, &both, &[2, head_dim]))
+        };
+        let of = |l: usize, names: &[&str]| -> Vec<String> {
+            names.iter().map(|n| format!("layers.{l}.{n}")).collect()
+        };
+        let mut layers = Vec::with_capacity(c.num_hidden_layers);
+        for l in 0..c.num_hidden_layers {
+            let at = format!("layers.{l}");
+            layers.push(DraftBlock {
+                input_norm: norm(format!("{at}.input_layernorm.weight"), hidden)?,
+                attention_conv: conv(format!("{at}.attention_conv"))?,
+                qkv: int4(
+                    &of(
+                        l,
+                        &["self_attn.q_proj", "self_attn.k_proj", "self_attn.v_proj"],
+                    ),
+                    [hidden, q + 2 * kv],
+                )?,
+                head_norms: head_norms(&at)?,
+                o_proj: int4(&of(l, &["self_attn.o_proj"]), [q, hidden])?,
+                post_norm: norm(format!("{at}.post_attention_layernorm.weight"), hidden)?,
+                mlp_conv: conv(format!("{at}.mlp_conv"))?,
+                gate_up: match self.muse_joined(&of(l, &["mlp.gate_proj", "mlp.up_proj"]), limit)? {
+                    Some(both) => {
+                        sized(&at, &both.weight.data.shape, &[hidden, 2 * inter])?;
+                        vec![both]
+                    }
+                    None => vec![
+                        int4(&of(l, &["mlp.gate_proj"]), [hidden, inter])?,
+                        int4(&of(l, &["mlp.up_proj"]), [hidden, inter])?,
+                    ],
+                },
+                down_proj: int4(&of(l, &["mlp.down_proj"]), [inter, hidden])?,
+            });
+        }
+        let context_kv: Vec<String> = (0..c.num_hidden_layers)
+            .flat_map(|l| of(l, &["self_attn.k_proj", "self_attn.v_proj"]))
+            .collect();
+        let head = MuseDraft {
+            config: draft.clone(),
+            attention: LayerShape {
+                heads: q / head_dim,
+                kv_heads: kv / head_dim,
+                head_dim,
+                window: u32::try_from(draft.sliding_window).ok(),
+                device: 0,
+            },
+            eps: c.norm_eps,
+            fc: int4(
+                &["fc".to_string()],
+                [draft.target_layer_ids.len() * hidden, hidden],
+            )?,
+            context_norm: norm("hidden_norm.weight".into(), hidden)?,
+            context_kv: int4(&context_kv, [hidden, 2 * kv * c.num_hidden_layers])?,
+            layers,
+            norm: norm("norm.weight".into(), hidden)?,
+            selector: DraftSelector {
+                hidden: linear(
+                    "candidate_selector.hidden_projection".into(),
+                    [hidden, draft.selector_rank],
+                )?,
+                previous: table("predecessor_codebook")?,
+                next: table("successor_codebook")?,
+            },
+        };
+        let read: std::collections::HashSet<String> =
+            self.weights.tensors_read().into_iter().collect();
+        let mut unread: Vec<&str> = self
+            .weights
+            .tensor_names()
+            .filter(|name| !read.contains(*name))
+            .collect();
+        unread.sort_unstable();
+        if !unread.is_empty() {
+            return Err(BuildError(format!(
+                "the draft head does not read {}",
+                unread.join(", ")
+            )));
+        }
+        Ok(head)
     }
 
     /// Build the complete model, or explain which weight or setting is

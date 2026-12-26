@@ -420,10 +420,10 @@ fn q4_weights_take_four_and_a_half_bits_each() {
 #[ignore = "needs a GPU; run with --ignored --test-threads=1"]
 fn fast_q4_matvec_matches_the_f64_reference_of_the_decoded_weights() {
     // Every variant of the fast 4-bit matvec against an f64 product with the
-    // host-decoded weights. The shapes cover one group per column (64, 3), a K
-    // that is not a whole step of the widest variant (1088, 2112), an N that
-    // is not a multiple of the columns of a workgroup, and the model's
-    // projections.
+    // host-decoded weights, for every group size it takes that divides K. The
+    // shapes cover one group per column (64, 3 and 256, 3), a K that is not a
+    // whole step of the widest variant (1088, 2112, 6656), an N that is not a
+    // multiple of the columns of a workgroup, and the model's projections.
     let (_lock, g) = gpu();
     let subgroup_options: &[bool] = if g.engine.q4_fast_subgroups(&g.ctx) {
         &[false, true]
@@ -433,12 +433,14 @@ fn fast_q4_matvec_matches_the_f64_reference_of_the_decoded_weights() {
     let (mut worst, mut routed) = (0f64, 0f64);
     for (seed, &(k, n)) in [
         (64, 3),
+        (256, 3),
         (128, 33),
         (1088, 37),
         (2112, 130),
         (2048, 512),
         (512, 2048),
         (8192, 100),
+        (6656, 130),
         (2048, 8192),
     ]
     .iter()
@@ -449,54 +451,65 @@ fn fast_q4_matvec_matches_the_f64_reference_of_the_decoded_weights() {
             .iter()
             .map(|v| v * 0.1 + 0.03)
             .collect();
-        let words = q4::quantize(&w, k, n, Q4Group::DEFAULT).unwrap();
-        let w_dq = q4::dequantize(&words, k, n, Q4Group::DEFAULT);
-        let w_q = UnifiedTensor::from_q4_words(&g.ctx, &words, [k, n], Q4Group::DEFAULT).unwrap();
         let xt = upload(&x, &[1, k]);
-        let want: Vec<f64> = (0..n)
-            .map(|c| {
-                (0..k)
-                    .map(|i| f64::from(x[i]) * f64::from(w_dq[i * n + c]))
-                    .sum()
-            })
-            .collect();
-        // The variant the router picks.
-        let y = zeros(&[1, n]);
-        g.engine.matmul_q4b(&g.ctx, &xt, &w_q, &y);
-        for (c, (&gv, &wv)) in read(&y).iter().zip(&want).enumerate() {
-            let err = (f64::from(gv) - wv).abs();
-            routed = routed.max(err);
-            assert!(
-                err <= 1e-4 + 1e-4 * wv.abs(),
-                "routed {k}x{n} column {c}: got {gv}, want {wv}"
-            );
-        }
-        for &subgroup in subgroup_options {
-            for (rows, simdgroups, blocks) in [
-                (4, 2, 1),
-                (4, 2, 2),
-                (8, 2, 1),
-                (2, 4, 1),
-                (1, 1, 1),
-                (4, 4, 4),
-            ] {
-                let config = ferrotensor_backend::Q4FastConfig {
-                    rows,
-                    simdgroups,
-                    blocks,
-                    subgroup,
-                };
-                let y = zeros(&[1, n]);
-                g.engine
-                    .matvec_q4_fast_with(&g.ctx, config, (k as u32, n as u32), [&xt, &w_q, &y]);
-                let got = read(&y);
-                for (c, (&gv, &wv)) in got.iter().zip(&want).enumerate() {
-                    let err = (f64::from(gv) - wv).abs();
-                    worst = worst.max(err);
-                    assert!(
-                        err <= 1e-4 + 1e-4 * wv.abs(),
-                        "{config:?} {k}x{n} column {c}: got {gv}, want {wv}"
+        for size in [32usize, 64, 128, 256] {
+            if !k.is_multiple_of(size) {
+                continue;
+            }
+            let group = Q4Group::new(size).unwrap();
+            let words = q4::quantize(&w, k, n, group).unwrap();
+            let w_dq = q4::dequantize(&words, k, n, group);
+            let w_q = UnifiedTensor::from_q4_words(&g.ctx, &words, [k, n], group).unwrap();
+            let want: Vec<f64> = (0..n)
+                .map(|c| {
+                    (0..k)
+                        .map(|i| f64::from(x[i]) * f64::from(w_dq[i * n + c]))
+                        .sum()
+                })
+                .collect();
+            // The variant the router picks.
+            let y = zeros(&[1, n]);
+            g.engine.matmul_q4b(&g.ctx, &xt, &w_q, &y);
+            for (c, (&gv, &wv)) in read(&y).iter().zip(&want).enumerate() {
+                let err = (f64::from(gv) - wv).abs();
+                routed = routed.max(err);
+                assert!(
+                    err <= 1e-4 + 1e-4 * wv.abs(),
+                    "routed {k}x{n} column {c}: got {gv}, want {wv}"
+                );
+            }
+            for &subgroup in subgroup_options {
+                for (rows, simdgroups, blocks) in [
+                    (4, 2, 1),
+                    (4, 2, 2),
+                    (8, 2, 1),
+                    (2, 4, 1),
+                    (1, 1, 1),
+                    (4, 4, 4),
+                ] {
+                    let config = ferrotensor_backend::Q4FastConfig {
+                        rows,
+                        simdgroups,
+                        blocks,
+                        subgroup,
+                        group: size as u32,
+                    };
+                    let y = zeros(&[1, n]);
+                    g.engine.matvec_q4_fast_with(
+                        &g.ctx,
+                        config,
+                        (k as u32, n as u32),
+                        [&xt, &w_q, &y],
                     );
+                    let got = read(&y);
+                    for (c, (&gv, &wv)) in got.iter().zip(&want).enumerate() {
+                        let err = (f64::from(gv) - wv).abs();
+                        worst = worst.max(err);
+                        assert!(
+                            err <= 1e-4 + 1e-4 * wv.abs(),
+                            "{config:?} {k}x{n} column {c}: got {gv}, want {wv}"
+                        );
+                    }
                 }
             }
         }
@@ -515,7 +528,15 @@ fn few_row_q4_products_match_the_f64_reference_and_the_one_row_kernel() {
     // one-row kernel, which adds the same sums in the same order: the two
     // differ by the rounding of the compiler's fused multiply-adds only.
     let (_lock, g) = gpu();
-    let apple = g.ctx.adapter.get_info().name.starts_with("Apple");
+    let info = g.ctx.adapter.get_info();
+    let apple = info.name.starts_with("Apple");
+    // The rows from which cooperative matrices, which round to f16, run the
+    // product where the device has them.
+    let coop_from = match info.vendor {
+        _ if apple => 17,
+        0x10de => 4,
+        _ => 2,
+    };
     let mut worst = 0f64;
     for (seed, &(k, n)) in [(64, 3), (1088, 37), (2048, 512), (512, 2048), (2048, 8192)]
         .iter()
@@ -529,7 +550,7 @@ fn few_row_q4_products_match_the_f64_reference_and_the_one_row_kernel() {
         let w_dq = q4::dequantize(&words, k, n, Q4Group::DEFAULT);
         let w_q = UnifiedTensor::from_q4_words(&g.ctx, &words, [k, n], Q4Group::DEFAULT).unwrap();
         for m in [2usize, 3, 4, 5, 8, 9, 16, 17, 20] {
-            let coop_q4 = g.engine.coop_quant_active() && m > 16 && k >= 16 && n >= 16;
+            let coop_q4 = g.engine.coop_quant_active() && m >= coop_from && k >= 16 && n >= 16;
             let tol = if coop_q4 { 2e-3 } else { 1e-4 };
             let x = rand_vec(m * k, 2000 + (seed * 31 + m) as u64);
             let xt = upload(&x, &[m, k]);
@@ -5212,7 +5233,12 @@ fn run_decode(c: Decode, chunk: Option<u32>, seed: u64) -> (Vec<f32>, Vec<f32>) 
     match chunk {
         Some(chunk) => assert!(
             g.engine
-                .flash_attention_decode_split(&g.ctx, [&tq, &tk, &tv, &out], &opts, chunk)
+                .flash_attention_decode_split(
+                    &g.ctx,
+                    [&tq, &tk, &tv, &out],
+                    &opts,
+                    (chunk, u32::MAX, 1)
+                )
                 .unwrap(),
             "the split kernels refused {c:?} at chunk {chunk}"
         ),
@@ -5238,14 +5264,18 @@ const SPLIT_RTOL: f32 = 1e-3;
 #[ignore = "needs a GPU; run with --ignored --test-threads=1"]
 fn split_decode_attention_matches_f64_at_the_model_shapes() {
     let _lock = gpu_lock::lock();
-    // GQA ratios 1, 3, 7 and 4: a 4/4 head layout, SmolLM2-135M (9/3),
-    // Qwen2.5-0.5B (14/2) and Llama-3.2-1B (32/8); head sizes 64 and 128;
+    // GQA ratios 1, 3, 7, 4 and 16: a 4/4 head layout, SmolLM2-135M (9/3),
+    // Qwen2.5-0.5B (14/2), Llama-3.2-1B (32/8) and Muse Glimmer 1.5 (32/2,
+    // whose 16 heads take two workgroups); head sizes 64 and 128;
     // key counts around the chunk sizes and the long prompts of the A10G run.
     for (i, n) in [1, 127, 128, 129, 255, 256, 257, 1557, 4096]
         .into_iter()
         .enumerate()
     {
-        for (j, heads) in [(4, 4), (9, 3), (14, 2), (32, 8)].into_iter().enumerate() {
+        for (j, heads) in [(4, 4), (9, 3), (14, 2), (32, 8), (32, 2)]
+            .into_iter()
+            .enumerate()
+        {
             for head_dim in [64, 128] {
                 let c = Decode::causal(n, heads, head_dim);
                 let seed = 9000 + (100 * i + 10 * j + head_dim / 64) as u64;
@@ -5277,7 +5307,7 @@ fn split_decode_attention_keeps_the_window() {
     // above): a one-key window, one inside a chunk, and ones that span chunks.
     for (i, n) in [129, 257, 1557].into_iter().enumerate() {
         for window in [1, 100, 256] {
-            for (heads, head_dim) in [((9, 3), 64), ((4, 4), 128)] {
+            for (heads, head_dim) in [((9, 3), 64), ((4, 4), 128), ((32, 2), 128)] {
                 let c = Decode::causal(n, heads, head_dim).windowed(window);
                 let seed = 9500 + (10 * i + window % 7) as u64;
                 let (got, want) = run_decode(c, None, seed);
@@ -5347,6 +5377,9 @@ fn split_decode_attention_is_exact_at_every_chunk_boundary() {
         (1, (4, 4), 128),
         (1, (8, 1), 64),
         (2, (14, 2), 64),
+        // Parts of 8 heads, with a batch of 2, and of 3 heads.
+        (2, (32, 2), 128),
+        (1, (9, 1), 64),
     ];
     for chunk in [16u32, 48, 128] {
         for (i, n) in [1, 15, 16, 17, 47, 48, 49, 127, 128, 129, 300]
@@ -5376,10 +5409,9 @@ fn split_decode_attention_is_exact_at_every_chunk_boundary() {
 #[ignore = "needs a GPU; run with --ignored --test-threads=1"]
 fn split_decode_attention_refuses_what_it_cannot_run_and_the_router_falls_back() {
     let (_lock, g) = gpu();
-    // 16 query heads on one KV head, a head size off 4 and a chunk over 128 are
-    // outside the kernels; the call records nothing and says so.
+    // A head size off 4 and a chunk over 128 are outside the kernels; the call
+    // records nothing and says so.
     let refused = [
-        (Decode::causal(40, (16, 1), 64), 64),
         (Decode::causal(40, (2, 2), 6), 64),
         (Decode::causal(40, (2, 2), 64), 129),
     ];
@@ -5398,7 +5430,12 @@ fn split_decode_attention_refuses_what_it_cannot_run_and_the_router_falls_back()
         };
         assert!(
             !g.engine
-                .flash_attention_decode_split(&g.ctx, [&tq, &tk, &tk, &out], &opts, chunk)
+                .flash_attention_decode_split(
+                    &g.ctx,
+                    [&tq, &tk, &tk, &out],
+                    &opts,
+                    (chunk, u32::MAX, 1)
+                )
                 .unwrap(),
             "{c:?} chunk {chunk} should be refused"
         );
@@ -5422,7 +5459,7 @@ fn split_decode_attention_entry_point_rejects_bad_inputs() {
     let opts = AttentionOptions::default();
     let call = |v: &UnifiedTensor, out: &UnifiedTensor, opts: &AttentionOptions| {
         g.engine
-            .flash_attention_decode_split(&g.ctx, [&q, &k, v, out], opts, 32)
+            .flash_attention_decode_split(&g.ctx, [&q, &k, v, out], opts, (32, u32::MAX, 1))
     };
     assert_eq!(call(&k, &out, &opts), Ok(true));
     // A value tensor and an output of the wrong shape, and dropout.
@@ -5435,13 +5472,147 @@ fn split_decode_attention_entry_point_rejects_bad_inputs() {
         ..opts
     };
     assert!(call(&k, &out, &dropout).is_err());
-    // A query of more than one row is not decoding.
+    // Two rows without causality, and two of which the second is past the cache.
     let q2 = upload(&rand_vec(2 * h * d, 9903), &[1, 2, h, d]);
     let out2 = zeros(&[1, 2, h, d]);
-    assert!(g
-        .engine
-        .flash_attention_decode_split(&g.ctx, [&q2, &k, &k, &out2], &opts, 32)
-        .is_err());
+    let two = |causal: bool, pos: usize| {
+        let opts = AttentionOptions {
+            causal,
+            causal_offset: pos as u32,
+            ..opts
+        };
+        g.engine.flash_attention_decode_split(
+            &g.ctx,
+            [&q2, &k, &k, &out2],
+            &opts,
+            (32, u32::MAX, 1),
+        )
+    };
+    assert_eq!(two(true, n - 2), Ok(true));
+    assert_eq!(two(true, n - 1), Ok(false));
+    assert_eq!(two(false, 0), Ok(false));
+}
+
+#[test]
+#[ignore = "needs a GPU; run with --ignored --test-threads=1"]
+fn split_decode_attention_reads_a_block_of_rows_like_one_row_at_a_time() {
+    let (_lock, g) = gpu();
+    // Muse Glimmer 1.5's heads and SmolLM2-135M's, blocks of 2 to 31 rows, and
+    // windows that are never full, full from the first row, and that fill inside
+    // the block (at row 12 of positions 88 to 104); 88 + 16 rows also cross a
+    // chunk boundary at 96 keys.
+    let cases = [
+        (1, 16, (32, 2), 128, 88, 0),
+        (1, 16, (32, 2), 128, 88, 100),
+        (1, 16, (32, 2), 128, 88, 20),
+        (1, 2, (32, 2), 128, 2300, 2048),
+        (2, 5, (9, 3), 64, 0, 0),
+        (2, 31, (9, 3), 64, 110, 120),
+        // A prompt from position 0, whose first rows see one chunk of keys.
+        (1, 150, (32, 2), 128, 0, 0),
+        (1, 150, (32, 2), 128, 0, 130),
+        // Heads of 64, so that eight of them for four rows fit 32 KB, over a
+        // window that fills inside a workgroup's rows and one that is full, and
+        // one that is narrower than the rows of a workgroup.
+        (1, 18, (16, 2), 64, 120, 130),
+        (1, 16, (16, 2), 64, 300, 257),
+        (1, 11, (16, 2), 64, 40, 3),
+        (2, 8, (9, 3), 64, 200, 128),
+    ];
+    let mut shared = 0;
+    for (i, (b, rows, (h, hkv), d, pos, window)) in cases.into_iter().enumerate() {
+        let seed = 13_000 + 10 * i as u64;
+        let sk = pos + rows + 7;
+        let q: Vec<f32> = rand_vec(b * rows * h * d, seed)
+            .iter()
+            .map(|x| 4.0 * x)
+            .collect();
+        let k = rand_vec(b * sk * hkv * d, seed + 1);
+        let v = rand_vec(b * sk * hkv * d, seed + 2);
+        // The reference, one row of the block at a time.
+        let reference = |k: &[f32], v: &[f32]| -> Vec<f32> {
+            let mut want = vec![0.0; b * rows * h * d];
+            for r in 0..rows {
+                let row = |b: usize| ((b * rows + r) * h * d, (b * rows + r + 1) * h * d);
+                let qr: Vec<f32> = (0..b)
+                    .flat_map(|b| q[row(b).0..row(b).1].to_vec())
+                    .collect();
+                let at = pos + r;
+                let got = decode_reference((&qr, k, v), (b, sk, h, hkv, d), |j| {
+                    j <= at && (window == 0 || at - j < window)
+                });
+                for (b, part) in got.chunks(h * d).enumerate() {
+                    want[row(b).0..row(b).1].copy_from_slice(part);
+                }
+            }
+            want
+        };
+        let shape = [b, sk, hkv, d];
+        let tq = upload(&q, &[b, rows, h, d]);
+        let opts = AttentionOptions {
+            causal: true,
+            causal_offset: pos as u32,
+            window: window as u32,
+            ..AttentionOptions::default()
+        };
+        for half in [false, true] {
+            let (tk, tv, want) = if half {
+                (
+                    UnifiedTensor::from_f32_as_f16(&g.ctx, &k, &shape),
+                    UnifiedTensor::from_f32_as_f16(&g.ctx, &v, &shape),
+                    reference(&round_f16(&k), &round_f16(&v)),
+                )
+            } else {
+                (upload(&k, &shape), upload(&v, &shape), reference(&k, &v))
+            };
+            // The router's choice, and chunks of 32 and 128 keys with all rows
+            // in one pass or 7 of them, which splits a batch of 5 or 31 rows,
+            // and with 1 to 8 rows a workgroup.
+            let all = u32::MAX;
+            let forced = [
+                (32, 7, 1),
+                (128, 7, 1),
+                (128, all, 1),
+                (128, all, 2),
+                (32, 7, 4),
+                (128, all, 4),
+                (128, all, 8),
+            ];
+            for forced in std::iter::once(None).chain(forced.map(Some)) {
+                let out = zeros(&[b, rows, h, d]);
+                match forced {
+                    Some((chunk, pass, share)) => {
+                        let ran = g
+                            .engine
+                            .flash_attention_decode_split(
+                                &g.ctx,
+                                [&tq, &tk, &tv, &out],
+                                &opts,
+                                (chunk, pass, share),
+                            )
+                            .unwrap();
+                        // Rows of two batches, more than 32 vectors, or more memory
+                        // than the device has.
+                        assert!(ran || share > 1, "case {i}: {forced:?} is refused");
+                        shared += usize::from(ran && share > 1);
+                        if !ran {
+                            continue;
+                        }
+                    }
+                    None => g
+                        .engine
+                        .flash_attention_v2_with(&g.ctx, &tq, &tk, &tv, &out, &opts, None),
+                }
+                let name = format!("case {i}, f16 cache {half}, chunk, pass, share {forced:?}");
+                assert_close(&name, &read(&out), &want, SPLIT_ATOL, SPLIT_RTOL);
+            }
+        }
+    }
+    let _ = writeln!(
+        std::io::stderr(),
+        "{shared} runs gave a workgroup several rows"
+    );
+    assert!(shared >= 30, "only {shared}");
 }
 
 // ---------------------------------------------------------------------------
@@ -5496,7 +5667,12 @@ fn run_decode_f16(c: Decode, chunk: Option<u32>, seed: u64) -> (Vec<f32>, Vec<f3
     match chunk {
         Some(chunk) => assert!(
             g.engine
-                .flash_attention_decode_split(&g.ctx, [&tq, &tk, &tv, &out], &opts, chunk)
+                .flash_attention_decode_split(
+                    &g.ctx,
+                    [&tq, &tk, &tv, &out],
+                    &opts,
+                    (chunk, u32::MAX, 1)
+                )
                 .unwrap(),
             "the split kernels refused {c:?} over an f16 cache at chunk {chunk}"
         ),
@@ -5606,13 +5782,16 @@ fn split_decode_attention_over_an_f16_cache_keeps_the_window() {
 fn split_decode_attention_over_an_f16_cache_is_exact_at_every_chunk_boundary() {
     let _lock = gpu_lock::lock();
     // Chunk sizes 16, 48 and 128 with key counts one either side of each
-    // boundary. The layouts cover GQA ratios 3, 1, 8 and 7 (with a batch of 2,
-    // so the batch stride of the f16 cache is checked).
+    // boundary. The layouts cover GQA ratios 3, 1, 8, 7 and 16 (with a batch of
+    // 2, so the batch stride of the f16 cache is checked) and 9.
     let layouts = [
         (1, (9, 3), 64),
         (1, (4, 4), 128),
         (1, (8, 1), 64),
         (2, (14, 2), 64),
+        // Parts of 8 heads, with a batch of 2, and of 3 heads.
+        (2, (32, 2), 128),
+        (1, (9, 1), 64),
     ];
     for chunk in [16u32, 48, 128] {
         for (i, n) in [1, 15, 16, 17, 47, 48, 49, 127, 128, 129, 300]
@@ -5635,11 +5814,10 @@ fn split_decode_attention_over_an_f16_cache_is_exact_at_every_chunk_boundary() {
 #[ignore = "needs a GPU; run with --ignored --test-threads=1"]
 fn split_decode_attention_refuses_an_f16_cache_it_cannot_read() {
     let (_lock, g) = gpu();
-    // 16 query heads on one KV head, a head size off 4 and a chunk over 128
-    // are outside the kernels. The call records nothing and says so, and the
-    // router widens the cache and runs the earlier kernel instead.
+    // A head size off 4 and a chunk over 128 are outside the kernels. The call
+    // records nothing and says so, and the router widens the cache and runs
+    // the earlier kernel instead.
     let refused = [
-        (Decode::causal(40, (16, 1), 64), 64),
         (Decode::causal(40, (2, 2), 6), 64),
         (Decode::causal(40, (2, 2), 64), 129),
     ];
@@ -5661,8 +5839,12 @@ fn split_decode_attention_refuses_an_f16_cache_it_cannot_read() {
             ..AttentionOptions::default()
         };
         assert_eq!(
-            g.engine
-                .flash_attention_decode_split(&g.ctx, [&tq, &tk, &tv, &out], &opts, chunk),
+            g.engine.flash_attention_decode_split(
+                &g.ctx,
+                [&tq, &tk, &tv, &out],
+                &opts,
+                (chunk, u32::MAX, 1)
+            ),
             Ok(false),
             "{c:?} chunk {chunk} should be refused"
         );
@@ -5700,15 +5882,19 @@ fn split_decode_attention_refuses_an_f16_cache_it_cannot_read() {
         ..AttentionOptions::default()
     };
     assert_eq!(
-        g.engine
-            .flash_attention_decode_split(&g.ctx, [&tq, &tk, &tv, &out], &opts, 32),
+        g.engine.flash_attention_decode_split(
+            &g.ctx,
+            [&tq, &tk, &tv, &out],
+            &opts,
+            (32, u32::MAX, 1)
+        ),
         Ok(false)
     );
 }
 
 /// One attention call over an f16 cache that the split kernel does not take:
-/// `sq` queries from position `pos` (many queries, a mask, a window or a
-/// shape the kernel refuses).
+/// `sq` queries from position `pos` (more queries than it is sent, a mask, a
+/// missing causality or a shape the kernel refuses).
 #[derive(Clone, Copy, Debug)]
 struct Widened {
     sq: usize,
@@ -5727,8 +5913,8 @@ struct Widened {
 fn attention_over_an_f16_cache_widens_what_the_split_kernel_does_not_take() {
     let (_lock, g) = gpu();
     let base = Widened {
-        sq: 5,
-        cache: 40,
+        sq: 40,
+        cache: 70,
         heads: 9,
         kv_heads: 3,
         head_dim: 64,

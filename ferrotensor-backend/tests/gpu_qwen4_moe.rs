@@ -20,9 +20,9 @@ mod gpu_lock;
 mod st;
 
 use ferrotensor_backend::{
-    moe_route_skipping, ComputeEngine, ExpertEncoding, ExpertSlots, ExpertStore, LateExpert,
-    LateInputs, MoeBlock, PlacedExperts, RowBatch, RowBuffers, RowEntry, UnifiedTensor,
-    WgpuContext,
+    moe_route, moe_route_skipping, ComputeEngine, ExpertEncoding, ExpertSlots, ExpertStore,
+    LateExpert, LateInputs, MoeBlock, PlacedExperts, RowBatch, RowBuffers, RowEntry, RowPicks,
+    UnifiedTensor, WgpuContext,
 };
 use gpu_lock::GpuLock;
 use std::sync::OnceLock;
@@ -1516,6 +1516,145 @@ fn waves_of(experts: usize, slots: usize) -> Vec<Vec<(u32, u32)>> {
                 .collect()
         })
         .collect()
+}
+
+#[test]
+#[ignore = "needs a GPU"]
+fn rows_routed_on_the_device_get_what_the_host_routes() {
+    let (_lock, g) = gpu();
+    // (hidden, inter, experts, k, rows, group): a few rows, more than are sorted together,
+    // and all rows with the same experts.
+    let cases = [
+        (64, 32, 256, 8, 3, None, false),
+        (64, 32, 40, 8, 700, None, false),
+        (128, 64, 20, 4, 50, Some(64), false),
+        (128, 64, 256, 8, 37, Some(64), true),
+    ];
+    for (hidden, inter, experts, k, rows, group, alike) in cases {
+        let f16 = group.is_none();
+        let encoding = group.map_or(ExpertEncoding::F16, |group| ExpertEncoding::Q4 {
+            group: group as u32,
+        });
+        let mut rng = Rng(3 + rows as u64);
+        // The shared expert is one more, in the last slot.
+        let pool = RowsPool::new(&mut rng, experts + 1, hidden, inter, group);
+        let slots =
+            ExpertSlots::with_encoding(&g.ctx, experts + 1, hidden, inter, encoding).unwrap();
+        for e in 0..=experts {
+            pool.write(g, &slots, e, e);
+        }
+        let x = rng.vec(rows * hidden, 1.0);
+        let mut logits = rng.vec(rows * (experts + 1), 4.0);
+        if alike {
+            let first = logits[..=experts].to_vec();
+            logits
+                .chunks_mut(experts + 1)
+                .for_each(|row| row.copy_from_slice(&first));
+        }
+        // Equal logits go to the lower expert first.
+        logits[5] = logits[2];
+        for shared in [true, false] {
+            let picks = RowPicks {
+                experts,
+                top_k: k,
+                shared,
+            };
+            let each = experts + usize::from(shared);
+            let given: Vec<f32> = logits
+                .chunks(experts + 1)
+                .flat_map(|row| row[..each].to_vec())
+                .collect();
+            let given = UnifiedTensor::new(&g.ctx, &given, &[rows, each]);
+            let xt = UnifiedTensor::new(&g.ctx, &x, &[rows, hidden]);
+            let out = UnifiedTensor::zeros(&g.ctx, &[rows, hidden]);
+            g.engine
+                .moe_routed_rows(&g.ctx, &slots, picks, (&given, &xt), &out)
+                .unwrap();
+            let got = read(g, &out);
+            let mut want = Vec::with_capacity(rows * hidden);
+            for (row, x) in logits.chunks(experts + 1).zip(x.chunks(hidden)) {
+                let routed = moe_route(&row[..experts], k, true).unwrap();
+                let mut sum = vec![0.0f64; hidden];
+                let mut add = |e: usize, weight: f64| {
+                    for (s, y) in sum.iter_mut().zip(pool.reference(e, x, hidden, inter, f16)) {
+                        *s += weight * y;
+                    }
+                };
+                for (&e, &weight) in routed.experts.iter().zip(&routed.weights) {
+                    add(e as usize, f64::from(weight));
+                }
+                if shared {
+                    add(experts, 1.0 / (1.0 + (-f64::from(row[experts])).exp()));
+                }
+                want.extend(sum);
+            }
+            let largest = want.iter().fold(0.0f64, |m, v| m.max(v.abs()));
+            let far = max_err(&got, &want) / largest;
+            eprintln!("{rows} rows, {k} of {experts}, shared {shared}, {group:?}: {far:.2e}");
+            assert!(far < 3e-6, "{rows} rows, {k} of {experts}: {far}");
+        }
+    }
+    let slots = ExpertSlots::new(&g.ctx, 4, 64, 32).unwrap();
+    for (experts, top_k) in [(4, 5), (5, 2), (4, 0), (300, 8)] {
+        let picks = RowPicks {
+            experts,
+            top_k,
+            shared: false,
+        };
+        assert!(g
+            .engine
+            .moe_routed_rows_ready(&g.ctx, &slots, picks)
+            .is_err());
+    }
+}
+
+#[test]
+#[ignore = "needs a GPU"]
+fn rows_calls_keep_the_limit_on_the_activations() {
+    let (_lock, g) = gpu();
+    let (hidden, inter, experts, k, rows) = (256, 128, 4, 2, 6);
+    for group in [None, Some(64)] {
+        let encoding = group.map_or(ExpertEncoding::F16, |group| ExpertEncoding::Q4 {
+            group: group as u32,
+        });
+        let mut rng = Rng(77);
+        let pool = RowsPool::new(&mut rng, experts, hidden, inter, group);
+        let x = UnifiedTensor::new(&g.ctx, &rng.vec(rows * hidden, 4.0), &[rows, hidden]);
+        let (picks, weights) = random_picks(&mut rng, rows, experts, k);
+        let batch = batch_of(&picks, &weights, &waves_of(experts, experts));
+        let [free, limited] = [0.0, 0.25].map(|limit| {
+            let slots = ExpertSlots::with_encoding(&g.ctx, experts, hidden, inter, encoding)
+                .and_then(|slots| slots.with_swiglu_limit(limit))
+                .unwrap();
+            for e in 0..experts {
+                pool.write(g, &slots, e, e);
+            }
+            let one = UnifiedTensor::zeros(&g.ctx, &[rows, hidden]);
+            for r in 0..rows {
+                let wt = UnifiedTensor::new(&g.ctx, &weights[r], &[weights[r].len()]);
+                g.engine
+                    .moe_experts(&g.ctx, &slots, &x, r, &picks[r], &wt, &one, false)
+                    .unwrap();
+            }
+            let bufs = buffers_of(g, &slots, &batch);
+            g.engine
+                .moe_experts_rows(&g.ctx, &slots, &x, &batch, &bufs, 0)
+                .unwrap();
+            let got = UnifiedTensor::zeros(&g.ctx, &[rows, hidden]);
+            g.engine
+                .moe_combine_rows(&g.ctx, &slots, &batch, &bufs, &got, false)
+                .unwrap();
+            let one: Vec<f64> = read(g, &one).into_iter().map(f64::from).collect();
+            let far = max_err(&read(g, &got), &one);
+            assert!(far < 1e-5, "limit {limit}: {far} from the one-row calls");
+            one
+        });
+        let moved = free
+            .iter()
+            .zip(&limited)
+            .fold(0.0f64, |m, (a, b)| m.max((a - b).abs()));
+        assert!(moved > 1e-2, "the limit changes nothing here: {moved}");
+    }
 }
 
 #[test]

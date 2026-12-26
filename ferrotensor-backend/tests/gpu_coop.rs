@@ -2090,6 +2090,139 @@ fn coop_q4_matches_the_f16_reference_across_layouts_groups_and_shapes() {
     }
 }
 
+/// The contract of the cooperative product against a 4-bit weight: `a` and every
+/// decoded weight rounded once to f16, summed in f32. So it is within the
+/// rounding of those sums of the f64 product of the f16-rounded operands, on
+/// every tile, with K whole and split.
+#[test]
+#[ignore = "needs a GPU; run with --ignored --test-threads=1"]
+fn coop_q4_is_the_product_of_the_f16_rounded_operands_on_every_tile() {
+    let Some((_lock, g)) =
+        coop_gpu("coop_q4_is_the_product_of_the_f16_rounded_operands_on_every_tile")
+    else {
+        return;
+    };
+    // Groups of 256, as in Muse Glimmer 1.5's INT4 build, and of 32; rows and
+    // columns off every tile.
+    let (m, n) = (37, 300);
+    let mut worst = 0f64;
+    let mut ran = 0;
+    for (seed, (size, k)) in [(256usize, 1536usize), (32, 1504)].into_iter().enumerate() {
+        let group = Q4Group::new(size).unwrap();
+        let a = rand_vec(m * k, 1100 + seed as u64);
+        let w: Vec<f32> = rand_vec(k * n, 1110 + seed as u64)
+            .iter()
+            .map(|v| v * 0.1 + 0.02)
+            .collect();
+        let words = q4::quantize(&w, k, n, group).unwrap();
+        let w16 = f16_round(&q4::dequantize(&words, k, n, group));
+        let want = cpu_matmul(&f16_round(&a), &w16, (m, k, n));
+        let a_t = UnifiedTensor::new(&g.ctx, &a, &[m, k]);
+        let w_t = UnifiedTensor::from_q4_words(&g.ctx, &words, [k, n], group).unwrap();
+        for tile in CoopTile::every() {
+            for split in [1, 3, 8] {
+                let out = UnifiedTensor::zeros(&g.ctx, &[m, n]);
+                let config = Some(CoopConfig { tile, split });
+                let tensors = [&a_t, &w_t, &out];
+                // A tile past this device's workgroup memory.
+                if g.engine
+                    .matmul_coop_config_into(&g.ctx, false, tensors, config, Epilogue::STORE)
+                    .is_err()
+                {
+                    continue;
+                }
+                let got = pollster::block_on(out.to_vec(&g.ctx)).unwrap();
+                let err = max_rel_error(&got, &want);
+                let name = tile.name();
+                assert!(err < 1e-5, "{name} split {split} G={size}: {err:e}");
+                worst = worst.max(err);
+                ran += 1;
+            }
+        }
+    }
+    eprintln!("{ran} configurations: within {worst:.2e} of the f16-rounded product");
+    assert!(ran > 100, "only {ran} configurations fit");
+}
+
+/// The contract of the tiles that multiply the codes of a 4-bit weight: `a`
+/// rounded once to f16 and the weight not at all, summed in f16 within a group of
+/// codes and in f32 over the groups.
+#[test]
+#[ignore = "needs a GPU; run with --ignored --test-threads=1"]
+fn coop_q4_codes_give_the_product_of_the_rounded_input_and_the_exact_weight() {
+    let test = "coop_q4_codes_give_the_product_of_the_rounded_input_and_the_exact_weight";
+    let Some((_lock, g)) = coop_gpu(test) else {
+        return;
+    };
+    if !g.engine.coop_codes_available() {
+        eprintln!(
+            "{test}: skipped, {} has no 16x16 cooperative matrices with f16 accumulation",
+            g.ctx.adapter_info()
+        );
+        return;
+    }
+    let mut worst = 0f64;
+    let mut ran = 0;
+    // A block of 16 tokens and rows off every tile; groups of 256, as in Muse
+    // Glimmer 1.5's INT4 build, of 128 and of one step.
+    for (seed, (size, k, m, n)) in [
+        (256usize, 2560usize, 16usize, 300usize),
+        (256, 1536, 37, 1000),
+        (128, 1024, 5, 64),
+        (64, 1536, 16, 130),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let group = Q4Group::new(size).unwrap();
+        let mut a = rand_vec(m * k, 1200 + seed as u64);
+        if seed == 1 {
+            // Rows of very different sizes, some past the range of f16.
+            for (row, values) in a.chunks_mut(k).enumerate() {
+                let by = 10f32.powi(row as i32 % 12 - 5);
+                values.iter_mut().for_each(|v| *v *= by);
+            }
+        }
+        let w: Vec<f32> = rand_vec(k * n, 1210 + seed as u64)
+            .iter()
+            .map(|v| v * 0.1 + 0.02)
+            .collect();
+        let words = q4::quantize(&w, k, n, group).unwrap();
+        let exact = q4::dequantize(&words, k, n, group);
+        let want = cpu_matmul(&a, &exact, (m, k, n));
+        let a_t = UnifiedTensor::new(&g.ctx, &a, &[m, k]);
+        let w_t = UnifiedTensor::from_q4_words(&g.ctx, &words, [k, n], group).unwrap();
+        for tile in CoopTile::CODES {
+            for split in [1, 3, 8] {
+                let out = UnifiedTensor::zeros(&g.ctx, &[m, n]);
+                let config = Some(CoopConfig { tile, split });
+                let tensors = [&a_t, &w_t, &out];
+                // Groups that are not whole steps of the tile, or its memory.
+                if g.engine
+                    .matmul_coop_config_into(&g.ctx, false, tensors, config, Epilogue::STORE)
+                    .is_err()
+                {
+                    continue;
+                }
+                let got = pollster::block_on(out.to_vec(&g.ctx)).unwrap();
+                let name = tile.name();
+                // Each row against its own largest value.
+                for (got, want) in got.chunks(n).zip(want.chunks(n)) {
+                    let err = max_rel_error(got, want);
+                    assert!(
+                        err < 2e-3,
+                        "{name} split {split} {m}x{k}x{n} G={size}: {err:e}"
+                    );
+                    worst = worst.max(err);
+                }
+                ran += 1;
+            }
+        }
+    }
+    eprintln!("{ran} configurations: within {worst:.2e} of the product");
+    assert!(ran > 80, "only {ran} configurations fit");
+}
+
 #[test]
 #[ignore = "needs a GPU; run with --ignored --test-threads=1"]
 fn coop_q8_matches_the_f16_reference_across_layouts_and_shapes() {
@@ -2125,6 +2258,137 @@ fn coop_q8_matches_the_f16_reference_across_layouts_and_shapes() {
                 &pollster::block_on(out.to_vec(&g.ctx)).unwrap(),
                 &f16_contract(&a, &w, &old, (m, k, n), ep),
             );
+        }
+    }
+}
+
+/// A weight that takes its inputs in 8 bits gives the product of the rounded inputs and
+/// the exact weight, for any number of rows and on every kernel: matrices of bytes where
+/// the device has them, and the kernels for one row and for f32 after a pass that rounds.
+#[test]
+#[ignore = "needs a GPU; run with --ignored --test-threads=1"]
+fn a_weight_with_inputs_in_8_bits_gives_one_product_on_every_kernel() {
+    let (_lock, g) = gpu();
+    let (k, n) = (1536, 640);
+    let mut worst = 0f64;
+    let mut tiles = 0;
+    for size in [64, 256] {
+        let group = Q4Group::new(size).unwrap();
+        let w = rand_vec(k * n, 1310);
+        let words = q4::quantize(&w, k, n, group).unwrap();
+        let exact = q4::dequantize(&words, k, n, group);
+        let w_t = UnifiedTensor::from_q4_words(&g.ctx, &words, [k, n], group)
+            .unwrap()
+            .with_inputs_in_8_bits();
+        for m in [1, 2, 7, 16, 17, 32, 33, 64, 65, 200, 300] {
+            // Values that no two ways to compute their 8-bit form in f32 round apart:
+            // whole numbers of 127ths of the largest one of their group, plus at most
+            // 0.4 of one. The groups are of very different sizes.
+            let mut a = rand_vec(m * k, 1320 + m as u64);
+            let mut rounded = vec![0f32; m * k];
+            for (at, (a, rounded)) in a.chunks_mut(size).zip(rounded.chunks_mut(size)).enumerate() {
+                let most = (0.5 + 0.49 * a[0].abs()) * 10f32.powi(at as i32 % 12 - 5);
+                (a[0], rounded[0]) = (-most, -most);
+                for (a, rounded) in a.iter_mut().zip(rounded).skip(1) {
+                    let whole = (*a * 126.0).round();
+                    *rounded = whole * most / 127.0;
+                    *a = (whole + 0.4 * (*a * 9999.0).fract()) * most / 127.0;
+                }
+            }
+            let want = cpu_matmul(&rounded, &exact, (m, k, n));
+            let a_t = UnifiedTensor::new(&g.ctx, &a, &[m, k]);
+            let mut check = |out: &UnifiedTensor, what: &str| {
+                let got = pollster::block_on(out.to_vec(&g.ctx)).unwrap();
+                for (got, want) in got.chunks(n).zip(want.chunks(n)) {
+                    let err = max_rel_error(got, want);
+                    assert!(err < 1e-5, "{what}, {m} rows, G={size}: {err:e}");
+                    worst = worst.max(err);
+                }
+            };
+            let out = UnifiedTensor::zeros(&g.ctx, &[m, n]);
+            g.engine
+                .matmul_into(&g.ctx, &a_t, &w_t, &out, Epilogue::STORE);
+            check(&out, "as routed");
+            if ![16, 65].contains(&m) {
+                continue;
+            }
+            for tile in CoopTile::CODES {
+                for split in [1, 3] {
+                    let config = Some(CoopConfig { tile, split });
+                    let tensors = [&a_t, &w_t, &out];
+                    let ran = g.engine.matmul_coop_config_into(
+                        &g.ctx,
+                        false,
+                        tensors,
+                        config,
+                        Epilogue::STORE,
+                    );
+                    if ran.is_ok() {
+                        check(&out, &tile.name());
+                        tiles += 1;
+                    }
+                }
+            }
+        }
+    }
+    eprintln!("within {worst:.2e} of the product, {tiles} times on matrices of bytes");
+}
+
+/// A weight in blocks gives the product of the same weight in rows, for one row and for
+/// many, with the inputs as they are and in 8 bits, stored into the output and added to it.
+#[test]
+#[ignore = "needs a GPU; run with --ignored --test-threads=1"]
+fn a_weight_in_blocks_gives_the_product_of_the_weight() {
+    let (_lock, g) = gpu();
+    for (size, k, n) in [(64, 1536, 640), (256, 1280, 192), (128, 256, 64)] {
+        let group = Q4Group::new(size).unwrap();
+        let w = rand_vec(k * n, 1410);
+        let words = q4::quantize(&w, k, n, group).unwrap();
+        let exact = q4::dequantize(&words, k, n, group);
+        let w_t = UnifiedTensor::from_q4_words_in_blocks(&g.ctx, &words, [k, n], group).unwrap();
+        assert!(w_t.q4_in_blocks());
+        for m in [1, 2, 5, 16, 40, 130] {
+            let a = rand_vec(m * k, 1420 + m as u64);
+            let old = rand_vec(m * n, 1430);
+            let a_t = UnifiedTensor::new(&g.ctx, &a, &[m, k]);
+            let product = cpu_matmul(&a, &exact, (m, k, n));
+            for ep in [
+                Epilogue::STORE,
+                Epilogue {
+                    alpha: 0.5,
+                    beta: 2.0,
+                },
+            ] {
+                let want: Vec<f64> = product
+                    .iter()
+                    .zip(&old)
+                    .map(|(p, o)| f64::from(ep.alpha) * p + f64::from(ep.beta) * f64::from(*o))
+                    .collect();
+                let out = UnifiedTensor::new(&g.ctx, &old, &[m, n]);
+                g.engine.matmul_into(&g.ctx, &a_t, &w_t, &out, ep);
+                let got = pollster::block_on(out.to_vec(&g.ctx)).unwrap();
+                let err = max_rel_error(&got, &want);
+                // One row is summed in f32, more of them on matrices of f16 where the
+                // device has those.
+                let limit = if m == 1 || !g.engine.coop_matmul_active() {
+                    2e-6
+                } else {
+                    2e-3
+                };
+                assert!(err < limit, "{m} x {k} x {n}, G={size}, {ep:?}: {err:e}");
+            }
+            // In 8 bits every path gives the product of a weight in rows, to the last bits.
+            let rows = UnifiedTensor::from_q4_words(&g.ctx, &words, [k, n], group).unwrap();
+            let run = |w: UnifiedTensor| {
+                let out = UnifiedTensor::zeros(&g.ctx, &[m, n]);
+                let w = w.with_inputs_in_8_bits();
+                g.engine
+                    .matmul_into(&g.ctx, &a_t, &w, &out, Epilogue::STORE);
+                pollster::block_on(out.to_vec(&g.ctx)).unwrap()
+            };
+            let want: Vec<f64> = run(rows).into_iter().map(f64::from).collect();
+            let err = max_rel_error(&run(w_t.clone()), &want);
+            assert!(err < 2e-6, "{m} x {k} x {n}, G={size}, in 8 bits: {err:e}");
         }
     }
 }

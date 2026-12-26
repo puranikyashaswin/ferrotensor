@@ -183,7 +183,7 @@ pub fn coop_default_allowed(
         })
     };
     match backend {
-        wgpu::Backend::Vulkan => vendor == 0x10de && subgroup_sizes == (32, 32) && has(16),
+        wgpu::Backend::Vulkan => vendor == NVIDIA && subgroup_sizes == (32, 32) && has(16),
         wgpu::Backend::Metal => name.starts_with("Apple") && has(8),
         _ => false,
     }
@@ -210,12 +210,12 @@ pub(crate) fn coop_requested(adapter: &wgpu::Adapter) -> bool {
 }
 
 /// The optional features [`WgpuContext`] asks for when `adapter` has them:
-/// `f16` in shaders, immediates when they hold the largest kernel
+/// `f16` and 16-bit integers in shaders, immediates when they hold the largest kernel
 /// parameters (not on DX12), subgroup operations on an adapter whose
 /// subgroups all have one size, and cooperative matrices when the
 /// [`CoopPolicy`] wants them on this adapter. None of them is required.
 pub fn optional_features(adapter: &wgpu::Adapter) -> wgpu::Features {
-    let mut wanted = wgpu::Features::SHADER_F16;
+    let mut wanted = wgpu::Features::SHADER_F16 | wgpu::Features::SHADER_I16;
     // naga's HLSL writer cannot yet translate an immediate that is not a
     // struct (gfx-rs/wgpu#5683), and most kernel parameters are vectors or
     // arrays, so DX12 keeps uniform buffers.
@@ -236,9 +236,23 @@ pub fn optional_features(adapter: &wgpu::Adapter) -> wgpu::Features {
     }
     if coop_requested(adapter) {
         wanted |= wgpu::Features::EXPERIMENTAL_COOPERATIVE_MATRIX;
+        // Kernels on matrices of bytes, which WGSL has no name for, reach the driver as
+        // SPIR-V.
+        if has_matrices_of_bytes(info.backend, info.vendor) {
+            wanted |= wgpu::Features::PASSTHROUGH_SHADERS;
+        }
     }
     adapter.features() & wanted
 }
+
+/// Whether a GPU that has cooperative matrices of f16 under `backend` has those of signed
+/// bytes too, 32 wide, with sums in `i32`: NVIDIA's Vulkan driver.
+pub(crate) fn has_matrices_of_bytes(backend: wgpu::Backend, vendor: u32) -> bool {
+    backend == wgpu::Backend::Vulkan && vendor == NVIDIA
+}
+
+/// The PCI vendor id of NVIDIA.
+const NVIDIA: u32 = 0x10de;
 
 /// The token wgpu needs before a device may enable an experimental feature
 /// in `features`; disabled when there is none.
@@ -276,7 +290,7 @@ fn enable_experimental_features() -> wgpu::ExperimentalFeatures {
 pub fn vendor_name(id: u32) -> String {
     match id {
         0x1002 | 0x1022 => "AMD".into(),
-        0x10de => "NVIDIA".into(),
+        NVIDIA => "NVIDIA".into(),
         0x8086 => "Intel".into(),
         0x106b => "Apple".into(),
         0x5143 => "Qualcomm".into(),
@@ -383,7 +397,8 @@ pub fn list_adapters() -> Vec<AdapterReport> {
 pub struct HiddenAdapter {
     /// Adapter name reported by the driver.
     pub name: String,
-    /// Graphics API, as in [`AdapterReport::backend`].
+    /// Graphics API, as in [`AdapterReport::backend`], or `"Dxgi"` for a GPU
+    /// that only Windows' own list has.
     pub backend: String,
     /// Device type, as in [`AdapterReport::device_type`].
     pub device_type: String,
@@ -394,8 +409,11 @@ pub struct HiddenAdapter {
 /// The adapters wgpu hides from [`list_adapters`] on this machine: the
 /// Vulkan devices whose driver reports conformance version 0, such as Mesa's
 /// Dozen (Vulkan over Direct3D 12 under WSL2), which wgpu lists only when the
-/// instance allows non-conformant adapters, and says so only in its debug log.
+/// instance allows non-conformant adapters, and says so only in its debug log;
+/// and on Windows the GPUs that the system lists and no backend in use could
+/// open, as with a damaged driver.
 pub fn hidden_adapters() -> Vec<HiddenAdapter> {
+    let chosen = wgpu::Backends::from_env().is_some();
     let backends = backends();
     let shown: Vec<wgpu::AdapterInfo> =
         pollster::block_on(instance(backends).enumerate_adapters(backends))
@@ -424,7 +442,84 @@ pub fn hidden_adapters() -> Vec<HiddenAdapter> {
             reason: "not a conformant Vulkan driver, which wgpu lists only with WGPU_ALLOW_UNDERLYING_NONCOMPLIANT_ADAPTER=1"
                 .to_string(),
         })
+        .chain(unopened(&system_gpus(), &shown, unopened_reason(chosen)))
         .collect()
+}
+
+/// Why [`unopened`] names a GPU. When `WGPU_BACKEND` has `chosen` the backends,
+/// one that it leaves out may still open the GPU.
+fn unopened_reason(chosen: bool) -> &'static str {
+    if chosen {
+        "Windows lists this GPU, but no backend in WGPU_BACKEND could open it; try without WGPU_BACKEND"
+    } else {
+        "Windows lists this GPU, but no backend could open it; reinstalling its driver may help"
+    }
+}
+
+/// The GPUs of `system` that are not in `shown`, the ones wgpu opened. A name
+/// counts too, because OpenGL gives no device id.
+fn unopened(
+    system: &[wgpu::AdapterInfo],
+    shown: &[wgpu::AdapterInfo],
+    reason: &str,
+) -> Vec<HiddenAdapter> {
+    system
+        .iter()
+        .filter(|gpu| {
+            !shown.iter().any(|s| {
+                (s.vendor, s.device) == (gpu.vendor, gpu.device) || s.name.contains(&gpu.name)
+            })
+        })
+        .map(|gpu| HiddenAdapter {
+            name: gpu.name.clone(),
+            backend: "Dxgi".to_string(),
+            device_type: format!("{:?}", gpu.device_type),
+            reason: reason.to_string(),
+        })
+        .collect()
+}
+
+/// The GPUs in Windows' own list (DXGI), without Microsoft's software
+/// rasteriser.
+#[cfg(windows)]
+#[expect(
+    unsafe_code,
+    reason = "wgpu gives DXGI's list only through `as_hal`; see the SAFETY notes"
+)]
+fn system_gpus() -> Vec<wgpu::AdapterInfo> {
+    const MICROSOFT: u32 = 0x1414;
+    let mut gpus = Vec::new();
+    let instance = instance(wgpu::Backends::DX12);
+    // SAFETY: nothing here destroys the instance or keeps it past the guard.
+    let Some(dx12) = (unsafe { instance.as_hal::<wgpu::hal::api::Dx12>() }) else {
+        return gpus;
+    };
+    let mut number = 0;
+    // The number after the last adapter gives an error, which ends the list.
+    // SAFETY: both calls only read, and `instance` holds the factory.
+    while let Ok(desc) = unsafe {
+        dx12.raw_factory4()
+            .EnumAdapters1(number)
+            .and_then(|adapter| adapter.GetDesc1())
+    } {
+        number += 1;
+        if desc.VendorId != MICROSOFT {
+            let name = desc.Description.iter().copied().take_while(|&c| c != 0);
+            gpus.push(wgpu::AdapterInfo {
+                name: String::from_utf16_lossy(&name.collect::<Vec<u16>>()),
+                vendor: desc.VendorId,
+                device: desc.DeviceId,
+                ..wgpu::AdapterInfo::new(wgpu::DeviceType::Other, wgpu::Backend::Dx12)
+            });
+        }
+    }
+    gpus
+}
+
+/// Only Windows has a list of its own to compare with.
+#[cfg(not(windows))]
+fn system_gpus() -> Vec<wgpu::AdapterInfo> {
+    Vec::new()
 }
 
 /// The Vulkan loader's variables that name driver files.
@@ -659,6 +754,48 @@ mod tests {
             ["VK_DRIVER_FILES names /missing/b.json, which does not exist"]
         );
         assert!(driver_file_warnings_in(&values[1..], |_| false).is_empty());
+    }
+
+    /// A laptop like that of issue #336, with a damaged NVIDIA driver: Windows
+    /// lists both of its GPUs, and wgpu opens one, over three backends.
+    #[test]
+    fn a_gpu_that_only_windows_lists_is_named() {
+        use wgpu::Backend::{Dx12, Gl, Vulkan};
+        const RTX: &str = "NVIDIA GeForce RTX 3050 Laptop GPU";
+        const UHD: &str = "Intel(R) UHD Graphics";
+        let adapter = |backend, name: &str, vendor, device| wgpu::AdapterInfo {
+            name: name.to_string(),
+            vendor,
+            device,
+            ..wgpu::AdapterInfo::new(wgpu::DeviceType::Other, backend)
+        };
+        let system = [
+            adapter(Dx12, UHD, 0x8086, 0x9a60),
+            adapter(Dx12, RTX, NVIDIA, 0x25a2),
+        ];
+        let mut shown = vec![
+            adapter(Vulkan, UHD, 0x8086, 0x9a60),
+            adapter(Dx12, UHD, 0x8086, 0x9a60),
+            adapter(Dx12, "Microsoft Basic Render Driver", 0x1414, 0x8c),
+            adapter(Gl, UHD, 0x8086, 0),
+        ];
+        let missing = [HiddenAdapter {
+            name: RTX.to_string(),
+            backend: "Dxgi".to_string(),
+            device_type: "Other".to_string(),
+            reason: "why".to_string(),
+        }];
+        assert_eq!(unopened(&system, &shown, "why"), missing);
+        // Without its Vulkan and Direct3D 12 entries the first is still known
+        // by the name OpenGL gives.
+        assert_eq!(unopened(&system, &shown[3..], "why"), missing);
+        assert_eq!(unopened(&system, &[], "why").len(), 2);
+        // With its driver mended, one backend is enough.
+        shown.push(adapter(Vulkan, RTX, NVIDIA, 0x25a2));
+        assert!(unopened(&system, &shown, "why").is_empty());
+        // The driver is to blame only when every backend has tried.
+        assert!(unopened_reason(true).contains("without WGPU_BACKEND"));
+        assert!(unopened_reason(false).contains("its driver"));
     }
 
     use super::*;
