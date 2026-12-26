@@ -1510,15 +1510,15 @@ momentum buffer and Newton-Schulz scratch instead. `plan` does
 not cover `pretrain`. Not included: document boundaries (the corpus is one
 stream).
 
-The CI test trains a tiny model (2 layers, hidden 64, 4 heads, context 64,
-164,544 parameters with a head of its own, as measured here) on one sentence repeated 100 times, on software Vulkan
+The CI test trains a tiny tied model (2 layers, hidden 64, 4 heads, context 64,
+147,968 parameters) on one sentence repeated 100 times, on software Vulkan
 (llvmpipe): with `--lr 3e-3`, `--warmup-steps 20` and 150 steps the logged
-training loss fell from 3.91 at step 25 to 0.0114 at step 150 (uniform
-guessing is ln 259 = 5.56), and greedy `generate --raw` continues "the quick
-brown" with " fox jumps". This shows the path learns; it says nothing about
-quality on real text. The exported directory gives the same eval loss as
-the trained weights it came from, and loads in Transformers with the same
-loss within 1e-3.
+training loss was 4.06 at step 25 and 0.0149 at step 150 (uniform guessing is
+ln 259 = 5.56), and greedy `generate --raw` continued "the quick brown" with
+" fox jumps". This shows the path learns; it says nothing about quality on real
+text. The exported directory gives the same eval loss as the trained weights it
+came from. CI also checks that a `pretrain` export loads in Transformers with
+the loss `eval` reports, within 1e-3.
 
 On one NVIDIA A10G (16 November 2026, byte-level tokenizer, a 1 MB English text
 file built from the Alpaca training examples) the defaults (1,116,032

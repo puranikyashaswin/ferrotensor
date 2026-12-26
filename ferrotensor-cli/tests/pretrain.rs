@@ -485,7 +485,7 @@ fn plan_pretrain(params: &str, memory_mib: &str) -> Output {
 
 /// `plan --task pretrain` reports what `pretrain` would choose, without a GPU
 /// run. The 100m preset with tied embeddings is 11 layers of 832, one more
-/// than without, whose estimate at batch 8 is 4,744 MiB.
+/// than without, and its estimate at batch 8 is 4,633 MiB.
 #[test]
 fn plan_task_pretrain_reports_the_100m_preset_at_two_budgets() {
     for budget in ["23028", "8192"] {
@@ -938,9 +938,9 @@ fn pretrain_learns_a_repeated_sentence_and_the_directory_reloads() {
     let last = summary["final_loss"].as_f64().expect("final loss");
     eprintln!("pretrain loss: first logged {first:.4}, final {last:.4}");
     // Uniform guessing over 259 tokens costs ln 259 = 5.56. This test on
-    // software Vulkan logged 3.91 at step 25, 0.041 at step 75 and 0.0114 at
-    // step 150; the bound, 2% of ln 259 (0.111), leaves about a tenfold
-    // margin and still fails a model that has not memorised the sentence.
+    // software Vulkan logged 4.06 at step 25 and 0.0149 at step 150; the
+    // bound, 2% of ln 259 (0.111), leaves about a sevenfold margin and still
+    // fails a model that has not memorised the sentence.
     assert!(first > 1.0, "first logged loss {first}");
     assert!(last < 0.02 * 259f64.ln(), "final loss {last}");
     for file in [

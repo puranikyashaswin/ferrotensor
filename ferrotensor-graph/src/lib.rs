@@ -430,8 +430,10 @@ impl Embedding {
 /// forward and the input gradient read the f16 copy `half`, and the gradient
 /// of the f32 `table` is `grad^T @ x`, in the table's own `[vocab, hidden]`
 /// layout. It runs on the kernel of an ordinary linear's weight gradient with
-/// the operands swapped (no transpose): the f16 operand of the cooperative
-/// route is then `x`, and on other routes the product is f32.
+/// the operands swapped (no transpose). On the cooperative route both
+/// operands are rounded to f16, as for a head of its own: `x` is copied to
+/// f16 and the staging loader casts the logit gradient. On other routes the
+/// product is f32.
 #[expect(
     clippy::arc_with_non_send_sync,
     reason = "tensors are single-threaded handles (the autograd crate allows the same)"

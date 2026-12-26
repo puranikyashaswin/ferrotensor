@@ -292,12 +292,14 @@ the export, and it refuses a PiSSA adapter, an adapter of the embeddings or
 of an `lm_head` tied to them, and alpha 0, which llama.cpp reads as scale
 1); and `pretrain` refusing a `--params` outside 1m to 2b or given with
 `--layers`, `--hidden`, `--heads` or `--mlp-hidden`, or one that no shape reaches
-within 5 percent at the `--vocab-size` (the embedding and the head alone can be
-above it; `error` names the nearest and the smallest count), a model whose weights,
+within 5 percent at the `--vocab-size` (the embedding table alone, or with
+`--no-tie-embeddings` the two tables, can be above it; `error` names the nearest
+and the smallest count), a model whose weights,
 gradients and optimizer state alone are larger than a known memory budget, or for
 which no micro-batch, accumulation and checkpointing fit it (a flag, the NVIDIA query
 or the system RAM share of a GPU that shares it; `error` names what would fit: a
-smaller `--params` or `--seq-len`; an assumed budget keeps the asked settings and prints a note;
+smaller `--params` or `--seq-len`, or `--no-tie-embeddings` when only the tied
+model of that `--params` does not fit; an assumed budget keeps the asked settings and prints a note;
 `--force` trains anyway), a model size the kernels
 cannot run (`--hidden` not a multiple of `--heads`, an odd head size or one
 above 128), a `--seq-len` above `--context`, an `--out` that already holds
