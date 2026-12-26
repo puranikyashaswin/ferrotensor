@@ -465,7 +465,7 @@ struct DataArgs {
     dpo_beta: f32,
 }
 
-#[derive(Args, Debug)]
+#[derive(Args, Debug, Clone)]
 struct TrainArgs {
     #[command(flatten)]
     model: ModelArgs,
@@ -852,7 +852,10 @@ kernels this run may have used.";
 /// Whether a panic message means the GPU device was lost or ran out of memory.
 fn looks_like_gpu_memory_loss(message: &str) -> bool {
     let m = message.to_ascii_lowercase();
-    m.contains("device is lost") || m.contains("out of memory") || m.contains("outofmemory")
+    m.contains("device is lost")
+        || m.contains("device lost")
+        || m.contains("out of memory")
+        || m.contains("outofmemory")
 }
 
 /// The error printed, with exit code 1, when a wait for the GPU ran past its
@@ -2674,10 +2677,26 @@ fn length_buckets_on(args: &TrainArgs, distributed: bool) -> bool {
     !args.no_length_buckets && args.data.task == Task::Sft && !distributed
 }
 
-/// Runs `train` and returns its summary.
+/// Runs `train` and returns its summary. A run whose first step in merged
+/// passes fails for want of GPU memory starts again with one batch per pass.
 async fn train(args: TrainArgs) -> Result<TrainSummary> {
     let interrupted = Arc::new(std::sync::atomic::AtomicBool::new(false));
-    train_with_flag(args, &interrupted, true).await
+    let metrics = args.out.join("metrics.jsonl");
+    let rows = fs::metadata(&metrics).map_or(0, |m| m.len());
+    let mut again = args.clone();
+    match train_with_flag(args, &interrupted, true).await {
+        Err(e) if e.is::<accum_pass::FirstPassFailed>() => {
+            eprintln!("{e}\nstarting the run again with one batch per pass");
+            // The run that starts again writes these rows anew.
+            fs::OpenOptions::new()
+                .write(true)
+                .open(&metrics)?
+                .set_len(rows)?;
+            again.batches_per_pass = accum_pass::PerPass::AfterFailure;
+            train_with_flag(again, &interrupted, false).await
+        }
+        outcome => outcome,
+    }
 }
 
 /// [`train`] with the flag its loop reads after every optimizer step: when it
@@ -3402,16 +3421,21 @@ async fn train_with_flag(
                 trainer.sequences_to_next_step(),
                 base.tokenizer.pad_token_id,
             )?;
-            let stats = match micro {
-                dpo::Micro::Text(batch) => trainer.train_batch(&batch, &train_params)?,
-                dpo::Micro::Pairs(chunk) => {
-                    let stats = trainer.train_dpo(&chunk, dpo_beta, &train_params)?;
-                    for s in &stats {
-                        dpo_window.push(*s);
+            // The first step in merged passes is the one that shows whether
+            // they fit; a failure for want of memory starts the run again.
+            let merged = (per_pass > 1 && step == start_step && !distributed).then_some(per_pass);
+            let stats = accum_pass::guard_first_step(&base.ctx, merged, || {
+                Ok(match micro {
+                    dpo::Micro::Text(batch) => trainer.train_batch(&batch, &train_params)?,
+                    dpo::Micro::Pairs(chunk) => {
+                        let stats = trainer.train_dpo(&chunk, dpo_beta, &train_params)?;
+                        for s in &stats {
+                            dpo_window.push(*s);
+                        }
+                        stats.iter().map(dpo::step_stats).collect()
                     }
-                    stats.iter().map(dpo::step_stats).collect()
-                }
-            };
+                })
+            })?;
             for s in stats {
                 win_loss += s.loss as f64 * s.tokens as f64;
                 win_tok += s.tokens;
@@ -3802,6 +3826,9 @@ mod tests {
         ));
         assert!(looks_like_gpu_memory_loss(
             "Not enough memory left: OutOfMemory"
+        ));
+        assert!(looks_like_gpu_memory_loss(
+            "GPU device lost during readback: Map(BufferAsyncError)"
         ));
         assert!(!looks_like_gpu_memory_loss("expected train"));
     }

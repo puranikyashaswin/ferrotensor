@@ -181,6 +181,35 @@ fn candidates_are_the_fewest_batches_for_each_count_of_passes() {
     assert!(candidates(1, 1).is_empty());
 }
 
+/// A failure a test asks for in the next guarded pass of its thread.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) enum Fault {
+    /// What wgpu panics with when an allocation fails.
+    OutOfMemory,
+    /// The device is gone and wgpu has told its callback, as when a driver
+    /// drops it: the work of the pass and its readbacks fail.
+    DeviceLost,
+    /// A panic that has nothing to do with memory.
+    Unrelated,
+}
+
+thread_local! {
+    pub(super) static FAULT: std::cell::Cell<Option<Fault>> =
+        const { std::cell::Cell::new(None) };
+}
+
+pub(super) fn inject_fault(ctx: &WgpuContext) {
+    match FAULT.take() {
+        Some(Fault::OutOfMemory) => panic!("wgpu error: Out of Memory"),
+        Some(Fault::DeviceLost) => {
+            ctx.device.destroy();
+            let _ = ctx.device.poll(ferrotensor_backend::wgpu::PollType::Poll);
+        }
+        Some(Fault::Unrelated) => panic!("index out of bounds"),
+        None => {}
+    }
+}
+
 /// The `train` arguments the command line `train` followed by `rest` gives.
 fn train_args(rest: &[&str]) -> TrainArgs {
     use clap::Parser;
@@ -1096,6 +1125,102 @@ mod gpu {
             };
             assert_eq!(choose(&run, &mut loader()), want, "{budget} MiB");
         }
+        std::fs::remove_dir_all(&dir).expect("remove the model");
+    }
+
+    /// What a `train` run wrote: its batches per pass, the step, loss and
+    /// held-out loss of each metrics row, and the header and weights of the
+    /// adapter file.
+    #[derive(Debug, PartialEq)]
+    struct Trained {
+        per_pass: Option<usize>,
+        rows: Vec<(Option<u64>, Option<f64>, Option<f64>)>,
+        header: serde_json::Value,
+        weights: Vec<u8>,
+    }
+
+    /// The header and the data of a safetensors file. The header lists its
+    /// metadata in no fixed order, so two files compare as parsed JSON.
+    fn safetensors_parts(path: &Path) -> (serde_json::Value, Vec<u8>) {
+        let bytes = std::fs::read(path).expect("a safetensors file");
+        let len = u64::from_le_bytes(bytes[..8].try_into().expect("8 bytes")) as usize;
+        let header = serde_json::from_slice(&bytes[8..8 + len]).expect("a JSON header");
+        (header, bytes[8 + len..].to_vec())
+    }
+
+    /// Two steps of `train` on the model and data of `dir`, into `dir/name`.
+    fn train_tiny(dir: &Path, name: &str, per_pass: &str) -> Trained {
+        let out = dir.join(name);
+        let text = |path: &Path| path.to_str().expect("utf-8 path").to_string();
+        let line = [
+            "--model",
+            &text(dir),
+            "--data",
+            &text(&dir.join("train.jsonl")),
+            "--eval-data",
+            &text(&dir.join("train.jsonl")),
+            "--out",
+            &text(&out),
+            "--no-chat-template",
+            "--grad-accum",
+            "4",
+            "--max-steps",
+            "2",
+            "--warmup-steps",
+            "0",
+            "--lr",
+            "1e-2",
+            "--log-every",
+            "1",
+            "--batches-per-pass",
+            per_pass,
+        ];
+        let summary = pollster::block_on(crate::train(train_args(&line))).expect("train");
+        let rows = std::fs::read_to_string(out.join("metrics.jsonl"))
+            .expect("metrics.jsonl")
+            .lines()
+            .map(|line| {
+                let row: serde_json::Value = serde_json::from_str(line).expect("a JSON row");
+                let loss = row["loss"].as_f64();
+                (row["step"].as_u64(), loss, row["eval_loss"].as_f64())
+            })
+            .collect();
+        let (header, weights) = safetensors_parts(&out.join("lora_adapters.safetensors"));
+        Trained {
+            per_pass: summary.batches_per_pass,
+            rows,
+            header,
+            weights,
+        }
+    }
+
+    #[test]
+    #[ignore = "needs a GPU"]
+    fn a_first_merged_step_that_fails_for_memory_runs_again_with_one_batch_per_pass() {
+        let dir = model_dir("fallback");
+        let data: String = (0..8)
+            .map(|i| {
+                let response = "ab ".repeat(1 + i * 3 % 5);
+                format!("{{\"prompt\": \"line {i}:\", \"response\": \"{response}\"}}\n")
+            })
+            .collect();
+        std::fs::write(dir.join("train.jsonl"), data).expect("data");
+        let one = train_tiny(&dir, "one", "1");
+        assert_eq!(one.per_pass, None);
+        assert_eq!(train_tiny(&dir, "merged", "4").per_pass, Some(4));
+
+        for fault in [Fault::OutOfMemory, Fault::DeviceLost] {
+            FAULT.set(Some(fault));
+            let again = train_tiny(&dir, &format!("{fault:?}"), "4");
+            assert_eq!(FAULT.get(), None, "the merged pass ran");
+            // The same rows and weights, bit for bit, as without merged passes.
+            assert_eq!(again, one, "{fault:?}");
+        }
+
+        // Another failure is not taken for one of memory.
+        FAULT.set(Some(Fault::Unrelated));
+        let unrelated = std::panic::catch_unwind(|| train_tiny(&dir, "unrelated", "4"));
+        assert!(unrelated.is_err());
         std::fs::remove_dir_all(&dir).expect("remove the model");
     }
 }

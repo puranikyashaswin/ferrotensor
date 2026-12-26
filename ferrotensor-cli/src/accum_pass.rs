@@ -26,7 +26,10 @@ use ferrotensor_trainer::{
     Trainer,
 };
 use std::collections::{HashMap, VecDeque};
+use std::panic::{catch_unwind, resume_unwind, AssertUnwindSafe};
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 
 const MIB: u64 = 1024 * 1024;
 
@@ -48,6 +51,9 @@ pub(crate) enum PerPass {
     Auto,
     /// This many, at most `--grad-accum`.
     Fixed(usize),
+    /// One, in a run that starts again because its first step with more
+    /// failed; no command line gives it.
+    AfterFailure,
 }
 
 /// `auto` or a whole number above 0.
@@ -799,8 +805,10 @@ pub(crate) fn choose(run: &Run<'_>, loader: &mut DataLoader<TextDataset>) -> usi
         eprintln!("batches per pass: {k} ({why})");
         k
     };
-    if args.batches_per_pass == PerPass::Fixed(1) {
-        return say(1, "set with --batches-per-pass");
+    match args.batches_per_pass {
+        PerPass::Fixed(1) => return say(1, "set with --batches-per-pass"),
+        PerPass::AfterFailure => return say(1, "the first step with more failed"),
+        _ => {}
     }
     if !run.trainer.model.supports_batching() {
         return say(1, "this model runs its sequences one at a time");
@@ -842,13 +850,81 @@ pub(crate) fn choose(run: &Run<'_>, loader: &mut DataLoader<TextDataset>) -> usi
             }
             say(k, &why)
         }
-        PerPass::Auto => {
+        _ => {
             let memory = Memory::read(run, adapter.as_ref());
             let need = |k| estimator.need(&worst, k);
             let (k, why) = pick(&candidates(accum, cap), memory.allowed(), need);
             say(k, &why)
         }
     }
+}
+
+/// A first optimizer step in merged passes that the GPU could not run: an
+/// allocation failed or the device was lost. The run can start again with one
+/// batch per pass, which needs the memory a run needed without merging.
+#[derive(Debug)]
+pub(crate) struct FirstPassFailed {
+    per_pass: usize,
+    why: String,
+}
+
+impl std::fmt::Display for FirstPassFailed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let Self { per_pass, why } = self;
+        write!(
+            f,
+            "the first step with {per_pass} batches per pass failed: {why}"
+        )
+    }
+}
+
+impl std::error::Error for FirstPassFailed {}
+
+/// Runs `pass`, one pass of the run's first optimizer step. With merged passes
+/// (`per_pass`), a failure for want of GPU memory or a lost device comes back
+/// as [`FirstPassFailed`]. Any other failure, and a stalled GPU, goes on as it
+/// would.
+pub(crate) fn guard_first_step<T>(
+    ctx: &WgpuContext,
+    per_pass: Option<usize>,
+    pass: impl FnOnce() -> Result<T>,
+) -> Result<T> {
+    let Some(per_pass) = per_pass else {
+        return pass();
+    };
+    // wgpu reports a lost device to this callback and not as an error.
+    let lost = Arc::new(AtomicBool::new(false));
+    let flag = Arc::clone(&lost);
+    ctx.device
+        .set_device_lost_callback(move |_, _| flag.store(true, Ordering::SeqCst));
+    let stalled = ferrotensor_backend::gpu_stalled();
+    let outcome = catch_unwind(AssertUnwindSafe(|| {
+        #[cfg(test)]
+        tests::inject_fault(ctx);
+        pass()
+    }));
+    let lost = || lost.load(Ordering::SeqCst);
+    let memory = |message: &str| lost() || crate::looks_like_gpu_memory_loss(message);
+    let device_lost = || "the GPU device was lost".to_string();
+    let why = match outcome {
+        Ok(Ok(value)) if !lost() => return Ok(value),
+        Ok(Ok(_)) => device_lost(),
+        Ok(Err(e)) if memory(&e.to_string()) => e.to_string(),
+        Ok(Err(e)) => return Err(e),
+        Err(payload) => {
+            let message = crate::panic_message(&*payload);
+            if (!stalled && ferrotensor_backend::gpu_stalled()) || !memory(message) {
+                resume_unwind(payload);
+            }
+            // After a loss wgpu panics over whatever it could not make.
+            if lost() {
+                device_lost()
+            } else {
+                message.trim().to_string()
+            }
+        }
+    };
+    Err(FirstPassFailed { per_pass, why }.into())
 }
 
 #[cfg(test)]
