@@ -645,7 +645,8 @@ mod tests {
             count(&src, "coopMultiplyAdd("),
             "one loop for each multiply-add"
         );
-        for same in ["workgroupBarrier()", "q4_halves(", "b_scales[", "sb0[o"] {
+        for same in ["workgroupBarrier()", "q4_f32s(", "b_scales[", "sb0[o"] {
+            assert!(count(&src, same) > 0, "expected {same} in source");
             assert_eq!(count(&out, same), count(&src, same), "{same}");
         }
     }

@@ -121,9 +121,10 @@ pub(super) async fn load(args: &ServeArgs) -> Result<Served> {
         None => {}
     }
     stop.extend(token("<|endoftext|>"));
-    if let Some(builtin) = builtin {
+    if let Some(builtin) = builtin.or_else(|| tokenizer.chat_template()) {
         stop.extend(token(builtin.stop_token()));
-    } else if source.contains("<|im_end|>") {
+    }
+    if source.contains("<|im_end|>") {
         stop.extend(token("<|im_end|>"));
     }
     let turn = token("<|im_start|>");

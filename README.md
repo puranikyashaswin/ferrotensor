@@ -28,7 +28,7 @@ Python at runtime: `cargo build` is the whole toolchain.
   Apple GPUs have run it; [one AMD GPU passed `info --check`, and Intel is not yet tested on real hardware](#tested-on).
 
 - [Results](#results-on-three-machines) · [The commands](#the-commands) · [Tested on](#tested-on) · [Install](#install) · [Quickstart](#quickstart) · [Python](#python) · [Features](#feature-matrix) · [Architecture](#architecture) · [How it compares with candle, burn and tch-rs](#how-it-compares-with-candle-burn-and-tch-rs) · [Roadmap](#roadmap)
-- Docs: [how-to guide](https://ferrotensor.dev/guide/) · [architecture](docs/architecture.md) · [writing a kernel](docs/writing-a-kernel.md) · [use cases](docs/use-cases.md) · [CLI reference](ferrotensor-cli/README.md) · [LoRA SFT walkthrough](docs/examples/lora-sft.md) · [adapters in PyTorch (PEFT)](docs/examples/peft-export.md) · [benchmarks](benchmarks/RESULTS.md) · [testing on your GPU](docs/testing-on-your-gpu.md) · [Mac benchmark harness](docs/benchmarks-mac.md) · [API docs](https://docs.rs/ferrotensor)
+- Docs: [how-to guide](https://ferrotensor.dev/guide/) · [model support](docs/new-models.md) · [architecture](docs/architecture.md) · [writing a kernel](docs/writing-a-kernel.md) · [use cases](docs/use-cases.md) · [CLI reference](ferrotensor-cli/README.md) · [LoRA SFT walkthrough](docs/examples/lora-sft.md) · [adapters in PyTorch (PEFT)](docs/examples/peft-export.md) · [benchmarks](benchmarks/RESULTS.md) · [testing on your GPU](docs/testing-on-your-gpu.md) · [Mac benchmark harness](docs/benchmarks-mac.md) · [API docs](https://docs.rs/ferrotensor)
 
 
 ## Results on three machines

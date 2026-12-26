@@ -546,7 +546,7 @@ impl ComputeEngine {
         (m, k): (u32, u32),
     ) -> bool {
         let nvidia = Measured::of(ctx.profile()) == Some(Measured::Nvidia);
-        let most = if nvidia && self.coop_matmul_active() {
+        let most = if nvidia && self.coop_quant_active() {
             ROUTED_ROWS_BESIDE_COOP
         } else {
             ROUTED_ROWS

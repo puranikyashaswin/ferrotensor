@@ -1696,7 +1696,9 @@ chunk with the token counts before `[DONE]`.
 | `GET /health` | `{"status": "ok"}`, also while a reply is being generated. |
 
 A request takes `messages` (`content` is a string or an array of `text` parts; the
-last message must not be the assistant's), `tools`, `tool_choice` (`auto` or `none`),
+last message must not be the assistant's, and on the built-in template fallback it must
+be a `user` message with no `tool` role), `tools` (when the model has a chat template),
+`tool_choice` (`auto` or `none`),
 `max_tokens` or `max_completion_tokens`, `temperature` (0 to 2), `top_p` (0 to 1),
 `seed`, `stop` (a string or up to four strings), `stream`, `stream_options` and
 `reasoning_effort`. `top_k` and `chat_template_kwargs`, an object with more variables
@@ -1778,8 +1780,8 @@ closes (`Connection: close`).
 The server has no authentication. It listens on `127.0.0.1` unless `--host`
 says otherwise, and with any other address it prints a warning to stderr:
 everyone who can reach the port can use the model. `--port 0` picks a free
-port. A port that is already in use exits with code 2 before the model loads,
-as does a model without a supported chat template.
+port. A port that is already in use exits with code 2 before the model loads.
+A model without a supported chat template also exits with code 2.
 The model flags work as in `chat`. The text model of Muse Glimmer 1.5 is served
 as it is released, in BF16 or in Meta's INT4 build, without them; a Qwen4 model
 answers one request after the other (see [the guide](../docs/qwen4.md)).
