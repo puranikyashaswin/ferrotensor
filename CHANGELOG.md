@@ -8,10 +8,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- `ferrotensor pretrain --no-tie-embeddings` gives the output head weights of its own, and `plan --task pretrain --no-tie-embeddings` plans that model.
+- `ferrotensor-graph`: `Linear::shared` makes a head that reads a trainable embedding table as its transpose, and `Lfm2ModelBuilder::with_shared_head` builds a model without `lm_head.weight` that way.
+- `ferrotensor-trainer` (`pretrain`): `write_random_tied_llama` and `LlamaSize::tied_parameters`.
 - `ferrotensor train`, `finetune` and `pretrain` take `--pack`: whole examples lie end to end in windows of `--seq-len` tokens, with one boundary token between two, and the model runs a window as one sequence in which each example attends only to itself and starts at position 0. No pad token is computed and every example keeps its own loss. It is off by default, and with it `--batch-size` and `--grad-accum` count windows. Conv models (LFM2) keep training one sequence at a time. It does not run with `--task dpo`, with `--world-size` above 1, or on a token file without the row index that `pretrain` writes.
 - `--curriculum` on the same three commands: easy rows first, then medium, then hard, by a `difficulty` field (`"easy"`, `"medium"`, `"hard"` or 1, 2, 3) where a row has one and by token count where it has none.
 - `ferrotensor-backend`: `segment_mask` builds a segment table, which flash attention takes as its mask so that packed sequences stay apart, and `ComputeEngine::rope_segments_to` rotates each row by its place in its own segment.
 - `ferrotensor-graph`: `Lfm2Model::with_segment_attention` runs the sequences of a packed batch as one row, and `segment_attention` reads the setting.
+
+### Changed
+- `ferrotensor pretrain` ties the embedding table and the output head by default: one tensor, trained on the sum of both gradients, saved once, with `tie_word_embeddings` true in `config.json`. A model has vocabulary x width fewer parameters, and `--params` picks other shapes: at vocabulary 8192, `--params 100m` builds 11 layers where it built 10. `--resume` of an earlier run keeps its head.
+- The memory check and `plan --task pretrain` count a tied table once. At vocabulary 8192 `--params 1b --precision f16-mixed` is now estimated to need 23,375 MiB, so on a 23,028 MiB budget it is refused; with `--no-tie-embeddings` it needs 22,868 MiB as before. The refusal of a new tied `--params` run that fits with `--no-tie-embeddings` says so.
+- A checkpoint of a tied full training run holds no `lm_head.weight`. `train --resume`, `--lora` and the other commands that read it apply the table to the head.
 
 ## [0.7.6] - 2026-12-26
 
