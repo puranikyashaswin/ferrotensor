@@ -776,6 +776,57 @@ fn a_saved_state_keeps_the_share_of_the_two_rates() {
     }
 }
 
+/// One grid row holds 65,535 workgroups of 64. A matrix of more elements
+/// needs a second one in every elementwise kernel of the step, and an element
+/// that a kernel misses, or visits twice, stands out against the reference.
+#[test]
+#[ignore = "needs a GPU"]
+fn a_matrix_past_one_dispatch_row_steps_as_the_reference() {
+    const SHAPE: (usize, usize) = (16, 262_200);
+    let rig = rig();
+    let elements = SHAPE.0 * SHAPE.1;
+    assert!(elements > 65_535 * 64);
+    let name = "model.layers.0.mlp.up_proj.weight".to_string();
+    let init = rand_vec(elements, 900, 1.0);
+    let (params, named) = make_params(
+        &rig,
+        &[(name, vec![SHAPE.0, SHAPE.1])],
+        std::slice::from_ref(&init),
+    );
+    let mut muon = new_muon(&rig, &named);
+    assert_eq!(muon.matrix_count(), 1);
+
+    let mut want = to_f64(&init);
+    let mut momentum = vec![0.0; elements];
+    for n in 1..=2 {
+        let grad = rand_vec(elements, 900 + n, 0.5);
+        set_grads(&rig, &params, std::slice::from_ref(&grad));
+        muon.try_step(&params).expect("step");
+        muon_ref_step(
+            &mut want,
+            &mut momentum,
+            &to_f64(&grad),
+            SHAPE,
+            f64::from(HIDDEN_LR),
+            f64::from(WD),
+        );
+    }
+
+    // Two steps move a weight by up to 0.02 and the decay alone by up to
+    // 0.01, so 1e-4 leaves room for the f32 sums over 262,200 terms only.
+    let got = read(&rig, &params[0].data);
+    // A NaN would drop out of the maximum below and pass.
+    assert!(got.iter().all(|v| v.is_finite()), "a weight is not finite");
+    let (at, worst) = got
+        .iter()
+        .zip(&want)
+        .map(|(&got, want)| (f64::from(got) - want).abs())
+        .enumerate()
+        .fold((0, 0.0), |a, b| if b.1 > a.1 { b } else { a });
+    eprintln!("{elements} elements: largest difference {worst:.2e} at {at}");
+    assert!(worst <= 1e-4, "element {at} is off by {worst:e}");
+}
+
 #[test]
 #[ignore = "needs a GPU"]
 fn state_of_the_other_optimizer_or_the_wrong_shape_is_refused() {
