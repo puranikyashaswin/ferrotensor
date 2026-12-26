@@ -7,6 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- `ferrotensor-backend` and `ferrotensor-autograd`: a persistent loop that runs K steps of RMSNorm, a linear or gated update, an activation and an optional residual on a state inside one kernel and writes the last state once (`ComputeEngine::sram_loop_check`, `sram_loop_forward`, `sram_loop_backward` and `sram_loop_backward_is_parallel`, `Tensor::sram_loop`, with `LoopSpec`, `LoopWeights`, `LoopGrads`, `LoopAct` and `SramLoopError`). The backward recomputes the states, so its memory does not grow with K. A row has a multiple of 4 values and must fit in workgroup memory; a call with many rows is split over several dispatches. On the tape, a call the kernels do not take, or whose backward would run only a few rows at a time, runs as the ordinary ops. `bench_sram_loop` in `benchmarks/` times the loop against K separate dispatches and against the ordinary ops.
+
 ## [0.7.6] - 2026-12-26
 
 ### Added
