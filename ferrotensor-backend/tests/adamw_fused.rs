@@ -1,7 +1,8 @@
 //! The fused AdamW step against an f64 AdamW written here, and against the two
 //! kernels it replaces (gradient scaling, then `adamw_update`).
 //!
-//! Needs a GPU, so `#[ignore]`d by default:
+//! Needs a GPU, so `#[ignore]`d by default, but for the check of the arithmetic
+//! of the second moment at the end:
 //!
 //! ```text
 //! cargo test -p ferrotensor-backend --test adamw_fused -- --ignored --test-threads=1
@@ -409,4 +410,60 @@ fn tensors_that_do_not_fit_are_refused() {
 
     assert_eq!(gpu.ctx.gpu_counters().since(&before).dispatches, 0);
     assert_eq!(gpu.read(&weight), weights(8));
+}
+
+/// Metal compiles shaders with fast math, and the values it gave are those of
+/// `v * beta2 + (1.0 - beta2) * g * g` rewritten as
+/// `g * g + beta2 * (v - g * g)` with two fused multiply-adds. At the second
+/// step that difference rounds at the size of `g * g`, while the result is
+/// about 0.002 of it. The kernels take `1 - beta2` from the host, so the
+/// compiler cannot know that it and `beta2` sum to one. Both forms run here in
+/// f32. This checks the arithmetic, not the kernels: only a run on Metal does
+/// that.
+#[test]
+fn the_second_moment_needs_its_complement_from_the_host() {
+    let s = NO_DECAY;
+    let complement = 1.0 - s.beta2;
+    let plain = |v: f32, g: f32| v * s.beta2 + complement * g * g;
+    // The same sum with one product or the other fused into the addition.
+    let fused_left = |v: f32, g: f32| v.mul_add(s.beta2, complement * g * g);
+    let fused_right = |v: f32, g: f32| (complement * g).mul_add(g, v * s.beta2);
+    let rewritten = |v: f32, g: f32| (-g).mul_add(g, v).mul_add(s.beta2, g * g);
+    let forms: [&dyn Fn(f32, f32) -> f32; 4] = [&plain, &fused_left, &fused_right, &rewritten];
+
+    // Elements, gradient magnitude and scale of the five GPU tests that failed
+    // on Metal, then the element of `v` and its value where the job printed one.
+    for (len, magnitude, scale, printed) in [
+        (54, 1e15, 1.0, Some((1, 9.12053e26))),
+        (54, 1e-10, 1.0, Some((0, 6.622116e-24))),
+        (143, 1.0, 1.0, None),
+        (17, 1.0, 1.0, None),
+        (40, 1.0, 0.25, None),
+        (40, 1.0, 3.0, None),
+    ] {
+        let mut want = Reference::new(&weights(len));
+        let mut got = vec![[0.0f32; 4]; len];
+        for step in 1..=10 {
+            let grad = gradient(len, step, magnitude);
+            want.step(0, &grad, scale, s, step);
+            for (v, &grad) in got.iter_mut().zip(&grad) {
+                for (v, form) in v.iter_mut().zip(forms) {
+                    *v = form(*v, grad * scale);
+                }
+            }
+            let holds = |form: usize| {
+                got.iter()
+                    .zip(&want.v)
+                    .all(|(v, &want)| (f64::from(v[form]) - want).abs() <= TOLERANCE * want)
+            };
+            let case = format!("step {step}, {len} elements of {magnitude:e} times {scale}");
+            assert!(holds(0) && holds(1) && holds(2), "{case}");
+            if step == 2 {
+                assert!(!holds(3), "{case}: the rewritten form kept its digits");
+                if let Some((element, metal)) = printed {
+                    assert_eq!(got[element][3], metal, "{case}");
+                }
+            }
+        }
+    }
 }
