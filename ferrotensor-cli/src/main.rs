@@ -844,7 +844,8 @@ impl SamplingArgs {
 /// which panics inside wgpu with no mention of memory.
 const GPU_MEMORY_HINT: &str =
     "\nhint: the GPU device was lost, most often because it ran out of memory. \
-Try a smaller --batch-size (with a larger --grad-accum for the same sequences per step), \
+When training, try --batches-per-pass 1 first: one batch per pass needs the least memory. \
+Then a smaller --batch-size (with a larger --grad-accum for the same sequences per step), \
 a shorter --seq-len, or --lite; keep the default f16 base weights (no --f32-weights). \
 If memory is not the cause, FERROTENSOR_EXPERIMENTAL=0 turns off the f16 cooperative-matrix \
 kernels this run may have used.";
