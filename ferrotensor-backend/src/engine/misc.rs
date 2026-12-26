@@ -2,12 +2,12 @@
 //! lookup with its gradient.
 
 use super::{grid, groups64, uniform, ComputeEngine};
-use crate::{UnifiedTensor, WgpuContext};
+use crate::{DType, UnifiedTensor, WgpuContext};
 
 impl ComputeEngine {
     /// Writes the indices of the `k` largest values of `input`, largest first,
-    /// as `u32`s into `out_idx`. Runs on a single GPU thread; meant for sampling
-    /// from one logits vector.
+    /// as `u32`s into `out_idx`. Runs as one workgroup of 256 threads; meant for
+    /// sampling from one logits vector.
     pub fn top_k(&self, ctx: &WgpuContext, input: &UnifiedTensor, out_idx: &UnifiedTensor, k: u32) {
         let params = uniform(ctx, bytemuck::cast_slice(&[k]));
         self.run(
@@ -92,7 +92,7 @@ impl ComputeEngine {
                 (5, grad_bias.buffer()),
                 (6, &params),
             ],
-            groups64(dim),
+            grid(dim as u32),
         );
     }
 
@@ -126,6 +126,118 @@ impl ComputeEngine {
             ],
             groups64(n),
         );
+    }
+
+    /// Whether a `[rows, width]` f32 matrix fits in one buffer and one storage
+    /// binding of the device, which the output of
+    /// [`pack_columns`](Self::pack_columns) needs. Its sources can fit when it
+    /// does not.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn pack_columns_fits(ctx: &WgpuContext, rows: usize, width: usize) -> bool {
+        let limits = ctx.device.limits();
+        let most = limits
+            .max_storage_buffer_binding_size
+            .min(limits.max_buffer_size);
+        rows.checked_mul(width)
+            .and_then(|n| n.checked_mul(4))
+            .is_some_and(|bytes| bytes as u64 <= most)
+    }
+
+    /// Writes the `[rows, w]` f32 matrices of `sources` side by side into
+    /// `out` (`[rows, w_0 + w_1 + ...]`): the matrix that
+    /// [`FusedA::Sources`](crate::FusedA::Sources) reads them as in place.
+    ///
+    /// # Errors
+    ///
+    /// When `sources` holds no matrix or more than four, when a source or
+    /// `out` is not a 2-D f32 matrix with `out`'s row count, when a source
+    /// has no columns, when `out`'s width is not the sum of theirs, when
+    /// `out` shares its buffer with a source, or when it is larger than one
+    /// storage binding of the device.
+    pub fn pack_columns(
+        &self,
+        ctx: &WgpuContext,
+        sources: &[&UnifiedTensor],
+        out: &UnifiedTensor,
+    ) -> Result<(), String> {
+        let (Some(&first), true) = (sources.first(), sources.len() <= 4) else {
+            return Err(format!(
+                "pack_columns takes 1 to 4 sources, got {}",
+                sources.len()
+            ));
+        };
+        let &[rows, width] = out.shape.as_slice() else {
+            return Err(format!(
+                "pack_columns: out must be 2-D, got {:?}",
+                out.shape
+            ));
+        };
+        let mut ends = [0u32; 4];
+        let mut end = 0usize;
+        for (slot, source) in ends.iter_mut().zip(sources) {
+            match source.shape.as_slice() {
+                &[r, w] if r == rows && w > 0 && source.dtype == DType::FP32 => end += w,
+                shape => {
+                    return Err(format!(
+                        "pack_columns: every source must be f32 [{rows}, w] with w > 0, got {shape:?} {:?}",
+                        source.dtype
+                    ))
+                }
+            }
+            *slot = u32::try_from(end).map_err(|_| "pack_columns: too wide".to_string())?;
+        }
+        if end != width || out.dtype != DType::FP32 {
+            return Err(format!(
+                "pack_columns: out must be f32 [{rows}, {end}], got {:?} {:?}",
+                out.shape, out.dtype
+            ));
+        }
+        if sources.iter().any(|s| s.buffer() == out.buffer()) {
+            return Err("pack_columns: out shares its buffer with a source".into());
+        }
+        if !Self::pack_columns_fits(ctx, rows, width) {
+            return Err(format!(
+                "pack_columns: [{rows}, {width}] is larger than a storage binding of this device"
+            ));
+        }
+        let last = ends[sources.len() - 1];
+        for slot in ends.iter_mut().skip(sources.len()) {
+            *slot = last;
+        }
+        let n = rows * width;
+        let count = u32::try_from(n).map_err(|_| "pack_columns: too many elements".to_string())?;
+        if count == 0 {
+            return Ok(());
+        }
+        let params = uniform(
+            ctx,
+            bytemuck::cast_slice(&[
+                rows as u32,
+                width as u32,
+                0,
+                0,
+                ends[0],
+                ends[1],
+                ends[2],
+                ends[3],
+            ]),
+        );
+        let source = |i: usize| sources.get(i).copied().unwrap_or(first).buffer();
+        self.run(
+            ctx,
+            &self.pack_cols,
+            &[
+                (0, source(0)),
+                (1, source(1)),
+                (2, source(2)),
+                (3, source(3)),
+                (4, out.buffer()),
+                (5, &params),
+            ],
+            groups64(n),
+        );
+        Ok(())
     }
 
     /// Writes into `table_grad` (`[vocab, hidden]`) the gradient of

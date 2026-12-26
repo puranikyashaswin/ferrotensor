@@ -109,7 +109,7 @@ jobs:
           toolchain: stable
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
       - name: Adapter and kernel self-check
-        run: cargo run --release -p ferrotensor-cli -- info --check
+        run: cargo run --release -p ferrotensor-cli -- info --check --allow-software
       - name: Trainer examples (tiny model, no download)
         run: |
           cargo run --release -p ferrotensor-trainer --example lora_finetune_tiny
@@ -169,7 +169,7 @@ jobs:
       - name: Examples (GPU)
         run: scripts/run-examples.sh --gpu
       - name: Hardware report (quick)
-        run: scripts/hardware-report.sh --quick
+        run: scripts/hardware-report.sh --quick --allow-software
       - uses: actions/upload-artifact@b4b15b8c7c6ac21ea08fcf65892d2ee8f75cf882 # v4.4.3
         with:
           name: hardware-report-lavapipe
@@ -232,6 +232,67 @@ jobs:
         run: cargo test --release -p ferrotensor-cli --test qwen4_generate -- --ignored --test-threads=1
       - name: Qwen4 pack and sidecar
         run: cargo test --release -p ferrotensor-trainer --lib gguf::qwen4 -- --test-threads=1
+
+  gpu-qwen4-fast:
+    name: Qwen4 fast mode tests (software Vulkan)
+    # `--fast` and the parts below it, on the tiny checkpoint of the job above
+    # and on the same one with a draft head, which
+    # scripts/gen_qwen4_draft_fixture.py adds (FERROTENSOR_QWEN4_DRAFT_FIXTURE).
+    # A job of its own, so that both stay within their time.
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    env:
+      WGPU_BACKEND: vulkan
+      FERROTENSOR_RUN_GPU_TESTS: "1"
+      FERROTENSOR_QWEN4_TINY_FIXTURE: ${{ github.workspace }}/qwen4-tiny
+      FERROTENSOR_QWEN4_TINY_MODEL: ${{ github.workspace }}/qwen4-tiny
+      FERROTENSOR_QWEN4_TINY_PACK: ${{ github.workspace }}/qwen4-tiny.ft.gguf
+      FERROTENSOR_QWEN4_DRAFT_FIXTURE: ${{ github.workspace }}/qwen4-tiny-draft
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+      - name: Runner image id
+        id: image
+        run: echo "id=${ImageOS}-${ImageVersion}" >> "$GITHUB_OUTPUT"
+      - name: Cache lavapipe packages
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: ~/.cache/lavapipe-debs
+          key: lavapipe-debs-v1-${{ steps.image.outputs.id }}
+      - name: Install Mesa lavapipe
+        run: scripts/ci/install-lavapipe.sh "$HOME/.cache/lavapipe-debs"
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # stable
+        with:
+          toolchain: stable
+      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+      - name: Tiny Qwen4 checkpoints and their packs
+        run: |
+          venv="$RUNNER_TEMP/qwen4-venv"
+          python3 -m venv "$venv"
+          "$venv/bin/pip" install -q --index-url https://download.pytorch.org/whl/cpu torch==2.14.1
+          "$venv/bin/pip" install -q transformers==5.26.0
+          "$venv/bin/python" -I scripts/gen_qwen4_fixture.py "$FERROTENSOR_QWEN4_TINY_FIXTURE"
+          cargo run --release -p ferrotensor-cli -- pack \
+            --model "$FERROTENSOR_QWEN4_TINY_FIXTURE" --out "$FERROTENSOR_QWEN4_TINY_PACK"
+          "$venv/bin/python" -I scripts/gen_qwen4_draft_fixture.py \
+            "$FERROTENSOR_QWEN4_TINY_FIXTURE" "$FERROTENSOR_QWEN4_DRAFT_FIXTURE"
+          cargo run --release -p ferrotensor-cli -- pack \
+            --model "$FERROTENSOR_QWEN4_DRAFT_FIXTURE" \
+            --out "$FERROTENSOR_QWEN4_DRAFT_FIXTURE/model.ft.gguf"
+      - name: Kernels of the fast mode
+        run: >
+          cargo test --release -p ferrotensor-backend
+          --test gpu_qwen4_step --test gpu_moe_route --test gpu_slot_memory
+          -- --ignored --test-threads=1
+      - name: Resident routing, late experts and passes of several tokens
+        run: >
+          cargo test --release -p ferrotensor-graph
+          --test qwen4_expert_fetch --test qwen4_decode_counts
+          --test qwen4_resident --test qwen4_late --test qwen4_wide
+          -- --ignored --test-threads=1
+      - name: Guesses of the next tokens
+        run: cargo test --release -p ferrotensor-cli --bin ferrotensor qwen4_drafts -- --ignored --test-threads=1
+      - name: generate --fast
+        run: cargo test --release -p ferrotensor-cli --test qwen4_fast -- --ignored --test-threads=1
 
   gpu-other-backends:
     name: GPU tests (${{ matrix.name }})
@@ -299,7 +360,7 @@ jobs:
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
       # The JSON names the adapter, backend and device type that ran the tests.
       - name: Adapter and kernel self-check
-        run: cargo run --release -p ferrotensor-cli -- info --check --json
+        run: cargo run --release -p ferrotensor-cli -- info --check --json --allow-software
       # Runs even when the self-check fails, and --no-fail-fast goes on past
       # a failing test binary, so every failing test on a backend shows.
       # On WARP, with DXC, a test of a large kernel took far longer than on
@@ -324,12 +385,15 @@ jobs:
       # steps, which check forward values and gradients against the CPU, the
       # job took 36 minutes. The PyTorch gradient parity binary alone took 7
       # more. The GPU counter and kernel timing tests are small and run here
-      # too.
+      # too, and so do the tests of the Qwen4 kernels (3 min).
       - name: GPU kernels (DX12 pull-request subset)
         if: ${{ !cancelled() && env.FULL_SUITE != 'true' }}
         run: |
           echo "pull request on DX12: running the subset; the full suite runs on main and develop, weekly and by workflow_dispatch"
-          cargo test --release -p ferrotensor-backend --test gpu_kernels --test gpu_counters --no-fail-fast -- --ignored --test-threads=1
+          cargo test --release -p ferrotensor-backend --test gpu_kernels --test gpu_counters \
+            --test gpu_moe_route --test gpu_q4_lanes --test gpu_qwen4_attention --test gpu_qwen4_index \
+            --test gpu_qwen4_moe --test gpu_qwen4_step --test gpu_slot_memory \
+            --no-fail-fast -- --ignored --test-threads=1
       # The same kernels with the zeroing of workgroup memory on, which is how
       # a DX12 user builds them. Each pipeline costs minutes on WARP, so one
       # test runs: one product per kernel (matrix-vector, thin, 64x64 tiles,

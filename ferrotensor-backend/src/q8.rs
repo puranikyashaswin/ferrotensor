@@ -197,29 +197,104 @@ pub fn quantize(data: &[f32], k: usize, n: usize) -> Result<Vec<u32>, Q8Error> {
     }
     let per_col = kp / BLOCK;
     let scale_base = code_words(k, n);
-    // One pass over the rows for the block maxima, one for the codes, both
-    // in memory order.
-    let mut amax = vec![0.0f32; per_col * n];
-    for (i, row) in data.chunks_exact(n).enumerate() {
-        for (col, &v) in row.iter().enumerate() {
-            let m = &mut amax[col * per_col + i / BLOCK];
-            *m = m.max(v.abs());
-        }
+    let words_per_col = kp / 4;
+    let mut scale_bits = vec![0u16; per_col * n];
+    let cols_per_chunk = (CHUNK_ELEMENTS / k).max(1);
+    let items: Vec<_> = (0..n)
+        .step_by(cols_per_chunk)
+        .zip(words[..scale_base].chunks_mut(cols_per_chunk * words_per_col))
+        .zip(scale_bits.chunks_mut(cols_per_chunk * per_col))
+        .map(|((col0, codes), scales)| (col0, (col0 + cols_per_chunk).min(n), codes, scales))
+        .collect();
+    let results = crate::par::map(items, |(col0, col1, codes, scales)| {
+        quantize_transposed_cols(data, k, n, col0, col1, codes, scales)
+    });
+    for result in results {
+        result?;
     }
-    let mut scales = Vec::with_capacity(amax.len());
-    for (b, &m) in amax.iter().enumerate() {
-        let scale = block_scale(b, m)?;
-        words[scale_base + b / 2] |= u32::from(scale.to_bits()) << (16 * (b % 2));
-        scales.push(scale.to_f32());
-    }
-    for (i, row) in data.chunks_exact(n).enumerate() {
-        for (col, &v) in row.iter().enumerate() {
-            let s = col * kp + i;
-            let c = code(v, scales[col * per_col + i / BLOCK]);
-            words[s / 4] |= ((c as u32) & 0xff) << (8 * (s % 4));
-        }
+    for (b, &bits) in scale_bits.iter().enumerate() {
+        words[scale_base + b / 2] |= u32::from(bits) << (16 * (b % 2));
     }
     Ok(words)
+}
+
+/// Transposes columns `col0..col1` of row-major `[k, n]` `data` in 32-column
+/// cache-local tiles and quantises their blocks without strided page writes.
+fn quantize_transposed_cols(
+    data: &[f32],
+    k: usize,
+    n: usize,
+    col0: usize,
+    col1: usize,
+    codes: &mut [u32],
+    scales: &mut [u16],
+) -> Result<(), Q8Error> {
+    const TILE: usize = 32;
+    let kp = padded_k(k);
+    let per_col = kp / BLOCK;
+    let words_per_col = kp / 4;
+    let mut band = vec![0.0f32; TILE.min(col1 - col0) * k];
+    let mut c = col0;
+    while c < col1 {
+        let cols = TILE.min(col1 - c);
+        let mut r0 = 0;
+        while r0 < k {
+            let rows = TILE.min(k - r0);
+            for r in 0..rows {
+                let src = &data[(r0 + r) * n + c..(r0 + r) * n + c + cols];
+                for (dc, &v) in src.iter().enumerate() {
+                    band[dc * k + r0 + r] = v;
+                }
+            }
+            r0 += rows;
+        }
+        let rel = c - col0;
+        let band_codes = &mut codes[rel * words_per_col..(rel + cols) * words_per_col];
+        let band_scales = &mut scales[rel * per_col..(rel + cols) * per_col];
+        quantize_storage_rows(&band[..cols * k], k, c, band_codes, band_scales)?;
+        c += cols;
+    }
+    Ok(())
+}
+
+/// Quantises contiguous storage-order rows (`cols` inputs per row, starting at
+/// row `first_row`) into `codes` and `scales`. Assumes `src` is already finite.
+fn quantize_storage_rows(
+    src: &[f32],
+    cols: usize,
+    first_row: usize,
+    codes: &mut [u32],
+    scales: &mut [u16],
+) -> Result<(), Q8Error> {
+    let per_row = padded_k(cols) / BLOCK;
+    let words_per_row = padded_k(cols) / 4;
+    for (r, ((row, row_codes), row_scales)) in src
+        .chunks_exact(cols)
+        .zip(codes.chunks_exact_mut(words_per_row))
+        .zip(scales.chunks_exact_mut(per_row))
+        .enumerate()
+    {
+        let (blocks_codes, _) = row_codes.as_chunks_mut::<{ BLOCK / 4 }>();
+        for (blk, (values, (block_codes, scale_bits))) in row
+            .chunks(BLOCK)
+            .zip(blocks_codes.iter_mut().zip(row_scales))
+            .enumerate()
+        {
+            let amax = values.iter().fold(0.0f32, |m, v| m.max(v.abs()));
+            let scale = block_scale((first_row + r) * per_row + blk, amax)?;
+            *scale_bits = scale.to_bits();
+            let scale = scale.to_f32();
+            // The padding after the last input of a row keeps code 0.
+            let mut bytes = [0u8; BLOCK];
+            for (byte, &v) in bytes.iter_mut().zip(values) {
+                *byte = (code(v, scale) & 0xff) as u8;
+            }
+            for (word, quad) in block_codes.iter_mut().zip(bytes.as_chunks::<4>().0) {
+                *word = u32::from_le_bytes(*quad);
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Source elements one piece of [`quantize_rows`] work covers: enough to
@@ -303,35 +378,7 @@ fn quantize_chunk(
             value: src[i],
         });
     }
-    let per_row = padded_k(cols) / BLOCK;
-    let words_per_row = padded_k(cols) / 4;
-    for (r, ((row, row_codes), row_scales)) in src
-        .chunks_exact(cols)
-        .zip(codes.chunks_exact_mut(words_per_row))
-        .zip(scales.chunks_exact_mut(per_row))
-        .enumerate()
-    {
-        let (blocks_codes, _) = row_codes.as_chunks_mut::<{ BLOCK / 4 }>();
-        for (blk, (values, (block_codes, scale_bits))) in row
-            .chunks(BLOCK)
-            .zip(blocks_codes.iter_mut().zip(row_scales))
-            .enumerate()
-        {
-            let amax = values.iter().fold(0.0f32, |m, v| m.max(v.abs()));
-            let scale = block_scale((first_row + r) * per_row + blk, amax)?;
-            *scale_bits = scale.to_bits();
-            let scale = scale.to_f32();
-            // The padding after the last input of a row keeps code 0.
-            let mut bytes = [0u8; BLOCK];
-            for (byte, &v) in bytes.iter_mut().zip(values) {
-                *byte = (code(v, scale) & 0xff) as u8;
-            }
-            for (word, quad) in block_codes.iter_mut().zip(bytes.as_chunks::<4>().0) {
-                *word = u32::from_le_bytes(*quad);
-            }
-        }
-    }
-    Ok(())
+    quantize_storage_rows(src, cols, first_row, codes, scales)
 }
 
 /// Decode the output of [`quantize`] back to row-major `[k, n]` f32.
@@ -342,19 +389,67 @@ pub fn dequantize(words: &[u32], k: usize, n: usize) -> Vec<f32> {
         packed_words(k, n),
         "q8::dequantize: wrong number of words for {k} x {n}"
     );
+    let mut out = vec![0.0f32; k * n];
+    if k == 0 || n == 0 {
+        return out;
+    }
+    const TILE: usize = 32;
     let kp = padded_k(k);
     let per_col = kp / BLOCK;
+    let words_per_col = kp / 4;
     let scale_base = code_words(k, n);
-    let mut out = vec![0.0f32; k * n];
-    for col in 0..n {
-        for i in 0..k {
-            let s = col * kp + i;
-            let q = ((words[s / 4] >> (8 * (s % 4))) & 0xff) as u8 as i8;
-            let b = col * per_col + i / BLOCK;
-            let scale = half::f16::from_bits((words[scale_base + b / 2] >> (16 * (b % 2))) as u16);
-            out[i * n + col] = f32::from(q) * scale.to_f32();
+    let rows_per_chunk = (CHUNK_ELEMENTS / n.max(1))
+        .max(BLOCK)
+        .next_multiple_of(BLOCK);
+    let items: Vec<_> = (0..k)
+        .step_by(rows_per_chunk)
+        .zip(out.chunks_mut(rows_per_chunk * n))
+        .collect();
+    crate::par::map(items, |(r0, out_chunk)| {
+        let rows = out_chunk.len() / n;
+        let mut tile = vec![0.0f32; TILE.min(n) * rows];
+        let mut col0 = 0;
+        while col0 < n {
+            let cols = TILE.min(n - col0);
+            for dc in 0..cols {
+                let col = col0 + dc;
+                let dst = &mut tile[dc * rows..(dc + 1) * rows];
+                let mut r = 0usize;
+                while r < rows {
+                    let b = col * per_col + (r0 + r) / BLOCK;
+                    let scale =
+                        half::f16::from_bits((words[scale_base + b / 2] >> (16 * (b % 2))) as u16)
+                            .to_f32();
+                    let blk_end = (r + BLOCK).min(rows);
+                    let mut idx = r;
+                    while idx + 4 <= blk_end {
+                        let w = words[col * words_per_col + (r0 + idx) / 4];
+                        let [b0, b1, b2, b3] = w.to_le_bytes();
+                        dst[idx] = f32::from(b0 as i8) * scale;
+                        dst[idx + 1] = f32::from(b1 as i8) * scale;
+                        dst[idx + 2] = f32::from(b2 as i8) * scale;
+                        dst[idx + 3] = f32::from(b3 as i8) * scale;
+                        idx += 4;
+                    }
+                    if idx < blk_end {
+                        let w = words[col * words_per_col + (r0 + idx) / 4];
+                        let bytes = w.to_le_bytes();
+                        for (lane, &byte) in bytes[..(blk_end - idx)].iter().enumerate() {
+                            dst[idx + lane] = f32::from(byte as i8) * scale;
+                        }
+                    }
+                    r = blk_end;
+                }
+            }
+            for r in 0..rows {
+                let dst_row = &mut out_chunk[r * n + col0..r * n + col0 + cols];
+                for (dc, slot) in dst_row.iter_mut().enumerate() {
+                    *slot = tile[dc * rows + r];
+                }
+            }
+            col0 += cols;
         }
-    }
+    });
     out
 }
 

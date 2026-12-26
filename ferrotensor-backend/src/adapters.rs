@@ -326,11 +326,34 @@ pub fn backends() -> wgpu::Backends {
     wgpu::Backends::from_env().unwrap_or(wgpu::Backends::all())
 }
 
+/// The instance flags: wgpu's defaults for this build, then its `WGPU_*`
+/// flag variables, so `WGPU_ALLOW_UNDERLYING_NONCOMPLIANT_ADAPTER=1` lists a
+/// non-conformant Vulkan driver such as Mesa's Dozen under WSL2.
+pub fn instance_flags() -> wgpu::InstanceFlags {
+    wgpu::InstanceFlags::from_build_config().with_env()
+}
+
+/// Whether this process runs under WSL: `WSL_DISTRO_NAME` is set, as WSL
+/// does in every session, or the kernel release names Microsoft.
+pub fn under_wsl() -> bool {
+    std::env::var_os("WSL_DISTRO_NAME").is_some()
+        || std::fs::read_to_string("/proc/sys/kernel/osrelease")
+            .is_ok_and(|release| is_wsl_release(&release))
+}
+
+/// Whether a kernel release string is WSL's, such as
+/// `6.6.87.2-microsoft-standard-WSL2`.
+fn is_wsl_release(release: &str) -> bool {
+    let release = release.to_ascii_lowercase();
+    release.contains("microsoft") || release.contains("wsl")
+}
+
 /// A wgpu instance on `backends`, with the backend options (such as the DX12
 /// shader compiler, `WGPU_DX12_COMPILER`) read from the environment.
 pub fn instance(backends: wgpu::Backends) -> wgpu::Instance {
     let mut desc = wgpu::InstanceDescriptor::new_without_display_handle();
     desc.backends = backends;
+    desc.flags = instance_flags();
     desc.backend_options = wgpu::BackendOptions::from_env_or_default();
     wgpu::Instance::new(desc)
 }
@@ -353,6 +376,90 @@ pub fn list_adapters() -> Vec<AdapterReport> {
         .iter()
         .map(|a| report(a, chosen.as_ref()))
         .collect()
+}
+
+/// An adapter wgpu does not list by default, and why.
+#[derive(Clone, Debug, PartialEq)]
+pub struct HiddenAdapter {
+    /// Adapter name reported by the driver.
+    pub name: String,
+    /// Graphics API, as in [`AdapterReport::backend`].
+    pub backend: String,
+    /// Device type, as in [`AdapterReport::device_type`].
+    pub device_type: String,
+    /// Why wgpu leaves it out.
+    pub reason: String,
+}
+
+/// The adapters wgpu hides from [`list_adapters`] on this machine: the
+/// Vulkan devices whose driver reports conformance version 0, such as Mesa's
+/// Dozen (Vulkan over Direct3D 12 under WSL2), which wgpu lists only when the
+/// instance allows non-conformant adapters, and says so only in its debug log.
+pub fn hidden_adapters() -> Vec<HiddenAdapter> {
+    let backends = backends();
+    let shown: Vec<wgpu::AdapterInfo> =
+        pollster::block_on(instance(backends).enumerate_adapters(backends))
+            .iter()
+            .map(wgpu::Adapter::get_info)
+            .collect();
+    let mut desc = wgpu::InstanceDescriptor::new_without_display_handle();
+    desc.backends = backends;
+    desc.backend_options = wgpu::BackendOptions::from_env_or_default();
+    desc.flags = instance_flags() | wgpu::InstanceFlags::ALLOW_UNDERLYING_NONCOMPLIANT_ADAPTER;
+    pollster::block_on(wgpu::Instance::new(desc).enumerate_adapters(backends))
+        .iter()
+        .map(wgpu::Adapter::get_info)
+        .filter(|info| {
+            !shown.iter().any(|s| {
+                s.backend == info.backend
+                    && s.vendor == info.vendor
+                    && s.device == info.device
+                    && s.name == info.name
+            })
+        })
+        .map(|info| HiddenAdapter {
+            name: info.name,
+            backend: format!("{:?}", info.backend),
+            device_type: format!("{:?}", info.device_type),
+            reason: "not a conformant Vulkan driver, which wgpu lists only with WGPU_ALLOW_UNDERLYING_NONCOMPLIANT_ADAPTER=1"
+                .to_string(),
+        })
+        .collect()
+}
+
+/// The Vulkan loader's variables that name driver files.
+const DRIVER_FILE_VARS: [&str; 3] = ["VK_DRIVER_FILES", "VK_ICD_FILENAMES", "VK_ADD_DRIVER_FILES"];
+
+/// A warning for each path in the Vulkan loader's driver-file variables
+/// that does not exist. The loader skips such a path without a word, and
+/// wgpu then picks whatever adapter is left, often a software one.
+pub fn driver_file_warnings() -> Vec<String> {
+    let values: Vec<(&str, Option<String>)> = DRIVER_FILE_VARS
+        .iter()
+        .map(|&var| {
+            let value = std::env::var_os(var).map(|v| v.to_string_lossy().into_owned());
+            (var, value)
+        })
+        .collect();
+    driver_file_warnings_in(&values, |path| std::path::Path::new(path).exists())
+}
+
+/// [`driver_file_warnings`] over given variable values, with `exists`
+/// telling which paths exist.
+fn driver_file_warnings_in(
+    values: &[(&str, Option<String>)],
+    exists: impl Fn(&str) -> bool,
+) -> Vec<String> {
+    let separator = if cfg!(windows) { ';' } else { ':' };
+    let mut warnings = Vec::new();
+    for (var, value) in values {
+        for path in value.iter().flat_map(|v| v.split(separator)) {
+            if !path.is_empty() && !exists(path) {
+                warnings.push(format!("{var} names {path}, which does not exist"));
+            }
+        }
+    }
+    warnings
 }
 
 /// Result of one kernel compared against a CPU reference.
@@ -395,15 +502,44 @@ fn max_abs_diff(a: &[f32], b: &[f32]) -> f32 {
     diffs.fold(0.0, f32::max)
 }
 
-/// Run matmul (odd, non-square sizes), softmax and RMSNorm on `ctx`'s GPU
-/// and compare each with a CPU reference computed in f64, then the
-/// cooperative-matrix kernels (if the device has them) with the scalar ones.
+/// Compile every core kernel of the engine, then run matmul (odd, non-square
+/// sizes), softmax and RMSNorm on `ctx`'s GPU and compare each with a CPU
+/// reference computed in f64, then the cooperative-matrix kernels (if the
+/// device has them) with the scalar ones.
+///
+/// A kernel that the device cannot compile gives a failed result named
+/// `compile <entry point>`, and its reason is logged. Nothing runs then.
 ///
 /// # Errors
 /// [`ReadbackError`] when a result cannot be read back from the GPU.
 pub async fn self_check(ctx: &WgpuContext) -> Result<Vec<CheckResult>, ReadbackError> {
-    let engine = ComputeEngine::new(ctx);
-    let mut results = Vec::new();
+    self_check_engine(ctx, &ComputeEngine::build(ctx)).await
+}
+
+/// [`self_check`] of `engine`, which has not had its first-use check.
+pub(crate) async fn self_check_engine(
+    ctx: &WgpuContext,
+    engine: &ComputeEngine,
+) -> Result<Vec<CheckResult>, ReadbackError> {
+    // Kernels compile on their first dispatch, so without this a broken one
+    // would show in the middle of a run.
+    let mut results: Vec<CheckResult> = engine
+        .compile_core_kernels(ctx)
+        .into_iter()
+        .map(|(entry_point, why)| {
+            log::error!("the kernel {entry_point} does not compile: {why}");
+            CheckResult {
+                name: format!("compile {entry_point}"),
+                max_abs_err: f32::INFINITY,
+                tolerance: 0.0,
+            }
+        })
+        .collect();
+    // The checks below dispatch kernels, and a refused one ends the process.
+    if !results.is_empty() {
+        return Ok(results);
+    }
+    engine.coop_first_use_check(ctx);
 
     // matmul with sizes that are not multiples of any tile size.
     let (m, k, n) = (37, 53, 29);
@@ -500,6 +636,31 @@ pub fn coop_default(ctx: &WgpuContext) -> CoopDefault {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_wsl_kernel_release_is_recognised() {
+        assert!(is_wsl_release("6.18.40.1-microsoft-standard-WSL2\n"));
+        assert!(is_wsl_release("4.4.0-19041-Microsoft"));
+        assert!(!is_wsl_release("6.8.0-1018-aws"));
+        assert!(!is_wsl_release("24.6.0"));
+    }
+
+    #[test]
+    fn a_driver_file_that_does_not_exist_gets_a_warning() {
+        let sep = if cfg!(windows) { ";" } else { ":" };
+        let both = format!("/there/a.json{sep}/missing/b.json");
+        let values = [
+            ("VK_DRIVER_FILES", Some(both.as_str().to_string())),
+            ("VK_ICD_FILENAMES", None),
+            ("VK_ADD_DRIVER_FILES", Some(String::new())),
+        ];
+        let warnings = driver_file_warnings_in(&values, |path| path.starts_with("/there"));
+        assert_eq!(
+            warnings,
+            ["VK_DRIVER_FILES names /missing/b.json, which does not exist"]
+        );
+        assert!(driver_file_warnings_in(&values[1..], |_| false).is_empty());
+    }
+
     use super::*;
 
     #[test]

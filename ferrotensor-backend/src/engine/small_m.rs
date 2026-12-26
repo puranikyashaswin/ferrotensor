@@ -188,12 +188,9 @@ pub(super) fn routes(dtype: DType, (m, k, n): (u32, u32, u32)) -> bool {
 /// one workgroup per compute unit on GPUs of up to 80 units (the A10G has
 /// 72, the T4 40); an integrated GPU has fewer units; on a CPU adapter a
 /// split only adds work.
+#[cfg(test)]
 pub(super) fn split_target(device_type: wgpu::DeviceType) -> u32 {
-    match device_type {
-        wgpu::DeviceType::DiscreteGpu => 160,
-        wgpu::DeviceType::IntegratedGpu => 48,
-        _ => 8,
-    }
+    crate::DeviceProfile::fill_target_for_device_type(device_type)
 }
 
 /// How many slices to split K = `k` into for a grid of `groups` workgroups:

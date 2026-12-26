@@ -645,6 +645,76 @@ impl Attention {
         self.attend_cached(engine, x, [&*q.data, &*k.data, &*v.data], (pos, c, mask))
     }
 
+    /// [`forward_with_dropout`](Self::forward_with_dropout) at position 0,
+    /// without a cache or mask, of a batch padded on the right, from its real
+    /// rows `x` (`[rows.len(), hidden]`) only: `rows` are their places among
+    /// the `batch * seq` padded rows, ascending. The q, k, v and output
+    /// projections, their adapters and any per-head norms run on the real
+    /// rows; RoPE and flash attention run on the padded `[batch, seq]` layout
+    /// with zeros at the pads, which no real row attends to (the attention is
+    /// causal and the padding on the right). Returns `[rows.len(), hidden]`,
+    /// the padded pass's rows `rows` up to rounding; `None` when `x` and
+    /// `rows` do not fit.
+    pub(crate) fn forward_rows(
+        &self,
+        engine: &ComputeEngine,
+        x: &Tensor,
+        (batch, seq, rows): (usize, usize, &[u32]),
+        dropout_seed: Option<u64>,
+    ) -> Option<Tensor> {
+        if let Some(group) = self.fused_for_rank(x, 2) {
+            return self.forward_fused_rows(engine, &group, x, (batch, seq, rows), dropout_seed);
+        }
+        let restored = self
+            .unfused_qkv(&x.ctx)
+            .or_else(|| self.decode_unfused_qkv(&x.ctx));
+        let [q_proj, k_proj, v_proj] = match &restored {
+            Some([q, k, v]) => [q, k, v],
+            None => [&self.q_proj, &self.k_proj, &self.v_proj],
+        };
+        let q = q_proj.forward(engine, x);
+        let k = k_proj.forward(engine, x);
+        let v = v_proj.forward(engine, x);
+        let q = per_head_norm(self.q_norm.as_ref(), engine, q, self.head_dim);
+        let k = per_head_norm(self.k_norm.as_ref(), engine, k, self.head_dim);
+
+        // To the padded layout, where RoPE reads each row's position.
+        let padded = |t: &Tensor| {
+            Tensor::scatter_rows(t, rows, batch * seq, engine)
+                .map(|p| Tensor::unflatten_last(&p, batch, seq))
+        };
+        let (q, k, v) = (padded(&q)?, padded(&k)?, padded(&v)?);
+        let (q, k) = if self.rope {
+            let freqs = (self.rope_theta, self.rope_inv_freq.as_ref());
+            (
+                Tensor::rope_freqs(&q, self.head_dim, 0, freqs, engine),
+                Tensor::rope_freqs(&k, self.head_dim, 0, freqs, engine),
+            )
+        } else {
+            (q, k)
+        };
+        let q_4d = Tensor::reshape(&q, &[batch, seq, self.n_heads, self.head_dim]);
+        let k_4d = Tensor::reshape(&k, &[batch, seq, self.num_kv_heads, self.head_dim]);
+        let v_4d = Tensor::reshape(&v, &[batch, seq, self.num_kv_heads, self.head_dim]);
+        let (dropout_prob, seed) = match dropout_seed {
+            Some(seed) => (self.dropout_prob, seed),
+            None => (0.0, 0),
+        };
+        let out = Tensor::flash_attention_windowed(
+            &q_4d,
+            &k_4d,
+            &v_4d,
+            None,
+            (true, self.window.unwrap_or(0)),
+            dropout_prob,
+            seed,
+            engine,
+        );
+        let out = Tensor::reshape(&out, &[batch * seq, self.n_heads * self.head_dim]);
+        let out = Tensor::gather_rows(&out, rows, engine)?;
+        Some(self.o_proj.forward(engine, &out))
+    }
+
     /// Attention of the rotated `q` and the new `k` and `v` (`[batch, seq,
     /// width]`) against the KV cache, after writing `k` and `v` at `pos`, and
     /// the output projection of the result.
@@ -823,17 +893,18 @@ impl Attention {
 /// (GPT-2), `down(act(up(x)))`.
 #[derive(Clone)]
 pub struct MLP {
-    /// Gate projection (passed through SiLU); `None` for a plain MLP.
+    /// Gate projection; `None` for a plain MLP.
     pub gate_proj: Option<Linear>,
     /// Up projection.
     pub up_proj: Linear,
     /// Down projection back to the hidden size.
     pub down_proj: Linear,
-    /// The activation of a plain MLP; a gated MLP always gates with SiLU.
+    /// The activation of both plain and gated MLPs (SiLU for SwiGLU, GELU for
+    /// GeGLU, ReLU for ReGLU).
     pub act: Act,
     /// The fused gate and up group of a training run, empty unless
     /// [`Lfm2Model::enable_fused_projections`] gave the layer one. A plain
-    /// MLP never has one.
+    /// MLP or non-SiLU gated MLP never has one.
     pub fused: FusedSlot,
 }
 
@@ -845,12 +916,14 @@ impl MLP {
             let hidden = self.act.apply(engine, &hidden);
             return self.down_proj.forward(engine, &hidden);
         };
-        if let Some(group) = self.fused_for(input) {
-            let fused = Tensor::fused_gate_up_silu(input, &group, engine);
-            return self.down_proj.forward(engine, &fused);
-        }
-        if let Some(out) = self.forward_decode_fused(engine, input) {
-            return out;
+        if self.act == Act::Silu {
+            if let Some(group) = self.fused_for(input) {
+                let fused = Tensor::fused_gate_up_silu(input, &group, engine);
+                return self.down_proj.forward(engine, &fused);
+            }
+            if let Some(out) = self.forward_decode_fused(engine, input) {
+                return out;
+            }
         }
         let restored = self
             .unfused_gate_up(&input.ctx)
@@ -861,8 +934,14 @@ impl MLP {
         };
         let up = up_proj.forward(engine, input);
         let gate = gate_proj.forward(engine, input);
-        // silu_gate_fused(a, b) = silu(a) * b; SwiGLU applies SiLU to the gate.
-        let fused = Tensor::silu_gate_fused(&gate, &up, engine);
+        let fused = if self.act == Act::Silu {
+            // silu_gate_fused(a, b) = silu(a) * b; SwiGLU applies SiLU to the gate.
+            Tensor::silu_gate_fused(&gate, &up, engine)
+        } else {
+            // Generalized gated MLP (GeGLU / ReGLU): act(gate) * up.
+            let activated = self.act.apply(engine, &gate);
+            Tensor::mul(&activated, &up, engine)
+        };
         self.down_proj.forward(engine, &fused)
     }
 

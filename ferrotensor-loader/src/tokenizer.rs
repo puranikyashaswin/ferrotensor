@@ -10,6 +10,120 @@ use std::sync::Arc;
 use tokenizers::pre_tokenizers::byte_level::ByteLevel;
 use tokenizers::{OffsetReferential, OffsetType, PreTokenizedString, PreTokenizer as _};
 
+/// Chat prompt format detected from a tokenizer's special tokens.
+///
+/// The formatted text never holds the beginning-of-text token:
+/// [`Tokenizer::encode_templated`] adds it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ChatTemplate {
+    /// `<|im_start|>{role}\n{text}<|im_end|>\n` (SmolLM2, Qwen2, Qwen3, LFM2).
+    ChatMl,
+    /// `<|start_header_id|>{role}<|end_header_id|>\n\n{text}<|eot_id|>`
+    /// (Llama 3 Instruct). The templates of 3.1 and 3.2 also always write a
+    /// system header with "Cutting Knowledge Date" and "Today Date"; this one
+    /// writes a system header only for a given system message, so the prompt
+    /// is not equal to theirs.
+    Llama3,
+    /// `<|system|>\n{sys}</s>\n<|user|>\n{u}</s>\n<|assistant|>\n`, detected
+    /// only when `<|user|>` and `<|assistant|>` are tokens of the vocabulary.
+    /// The published TinyLlama-Chat and Zephyr tokenizers hold them as plain
+    /// text, so they are not detected.
+    Zephyr,
+    /// `[INST] {user}[/INST] {assistant}</s>`, with the system text before the
+    /// last user message (Mistral Instruct v0.3, the first with an `[INST]`
+    /// token).
+    Mistral,
+}
+
+impl ChatTemplate {
+    /// Human-readable template name.
+    #[must_use]
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::ChatMl => "ChatML",
+            Self::Llama3 => "Llama 3",
+            Self::Zephyr => "Zephyr",
+            Self::Mistral => "Mistral",
+        }
+    }
+
+    /// Special token that ends an assistant turn in this template.
+    #[must_use]
+    pub const fn stop_token(self) -> &'static str {
+        match self {
+            Self::ChatMl => "<|im_end|>",
+            Self::Llama3 => "<|eot_id|>",
+            Self::Zephyr | Self::Mistral => "</s>",
+        }
+    }
+
+    /// Formats `(role, text)` messages (`"system"`, `"user"`, `"assistant"`)
+    /// ending with the open assistant header so the model continues as the
+    /// assistant.
+    #[must_use]
+    pub fn format_messages(self, messages: &[(&str, &str)]) -> String {
+        let mut prompt = String::new();
+        match self {
+            Self::ChatMl => {
+                for &(role, text) in messages {
+                    prompt.push_str(&format!("<|im_start|>{role}\n{text}<|im_end|>\n"));
+                }
+                prompt.push_str("<|im_start|>assistant\n");
+            }
+            Self::Llama3 => {
+                for &(role, text) in messages {
+                    prompt.push_str(&format!(
+                        "<|start_header_id|>{role}<|end_header_id|>\n\n{text}<|eot_id|>"
+                    ));
+                }
+                prompt.push_str("<|start_header_id|>assistant<|end_header_id|>\n\n");
+            }
+            Self::Zephyr => {
+                for &(role, text) in messages {
+                    prompt.push_str(&format!("<|{role}|>\n{text}</s>\n"));
+                }
+                prompt.push_str("<|assistant|>\n");
+            }
+            Self::Mistral => {
+                let system: Vec<&str> = messages
+                    .iter()
+                    .filter(|(role, _)| *role == "system")
+                    .map(|&(_, text)| text)
+                    .collect();
+                let last_user = messages.iter().rposition(|&(role, _)| role == "user");
+                for (at, &(role, text)) in messages.iter().enumerate() {
+                    match role {
+                        "user" if Some(at) == last_user && !system.is_empty() => {
+                            let system = system.join("\n\n");
+                            prompt.push_str(&format!("[INST] {system}\n\n{text}[/INST]"));
+                        }
+                        "user" => prompt.push_str(&format!("[INST] {text}[/INST]")),
+                        "assistant" => prompt.push_str(&format!(" {text}</s>")),
+                        _ => {}
+                    }
+                }
+            }
+        }
+        prompt
+    }
+
+    /// Formats an optional system turn and alternating user/assistant turns
+    /// (user first) ending with the open assistant header.
+    #[must_use]
+    pub fn format_conversation(self, system: Option<&str>, turns: &[impl AsRef<str>]) -> String {
+        let mut msgs: Vec<(&str, &str)> =
+            Vec::with_capacity(turns.len() + usize::from(system.is_some()));
+        if let Some(sys) = system {
+            msgs.push(("system", sys));
+        }
+        for (i, turn) in turns.iter().enumerate() {
+            let role = if i % 2 == 0 { "user" } else { "assistant" };
+            msgs.push((role, turn.as_ref()));
+        }
+        self.format_messages(&msgs)
+    }
+}
+
 /// Wraps a Hugging Face `tokenizer.json` with special-token ids.
 #[derive(Debug, Clone)]
 pub struct Tokenizer {
@@ -19,7 +133,7 @@ pub struct Tokenizer {
     pub id_to_token: HashMap<u32, String>,
     /// Beginning-of-sequence token id: the `bos_token` of the
     /// `tokenizer_config.json` beside `tokenizer.json` when it names one,
-    /// else `<|im_start|>`, else `<s>`, else 1.
+    /// else `<|im_start|>`, else `<s>`, else `<|begin_of_text|>`, else 1.
     pub bos_token_id: u32,
     /// End-of-sequence token id.
     pub eos_token_id: u32,
@@ -133,10 +247,12 @@ impl Tokenizer {
             .and_then(|token| vocab.get(token))
             .or_else(|| vocab.get("<|im_start|>"))
             .or_else(|| vocab.get("<s>"))
+            .or_else(|| vocab.get("<|begin_of_text|>"))
             .unwrap_or(&1);
         let eos_token_id = *vocab
             .get("<|im_end|>")
             .or_else(|| vocab.get("</s>"))
+            .or_else(|| vocab.get("<|eot_id|>"))
             .unwrap_or(&2);
         let pad_token_id = *vocab.get("<pad>").unwrap_or(&0);
 
@@ -167,10 +283,13 @@ impl Tokenizer {
             .and_then(|token| hf_tokenizer.token_to_id(token))
             .or_else(|| hf_tokenizer.token_to_id("<|im_start|>"))
             .or_else(|| hf_tokenizer.token_to_id("<s>"))
+            .or_else(|| hf_tokenizer.token_to_id("<|begin_of_text|>"))
             .unwrap_or(1);
         let eos_token_id = hf_tokenizer
             .token_to_id("<|im_end|>")
             .or_else(|| hf_tokenizer.token_to_id("</s>"))
+            // Llama 3 has neither, and its id 2 is a text token.
+            .or_else(|| hf_tokenizer.token_to_id("<|eot_id|>"))
             .unwrap_or(2);
         let pad_token_id = hf_tokenizer.token_to_id("<pad>").unwrap_or(0);
 
@@ -271,6 +390,105 @@ impl Tokenizer {
         Ok(result)
     }
 
+    /// Detects the chat template this tokenizer's special tokens support:
+    /// ChatML, Llama 3, Zephyr or Mistral, in that order. A vocabulary with
+    /// `<|end|>` beside the Zephyr markers (Phi-3) is not supported. The
+    /// markers of the last three must also encode to their own ids: a marker
+    /// that is only listed in the vocabulary would reach the model as text.
+    #[must_use]
+    pub fn chat_template(&self) -> Option<ChatTemplate> {
+        let listed = |tok: &str| self.vocab.contains_key(tok);
+        if listed("<|im_start|>") && listed("<|im_end|>") {
+            return Some(ChatTemplate::ChatMl);
+        }
+        let has = |tok: &str| {
+            self.hf_tokenizer.is_some()
+                && self.vocab.get(tok).is_some_and(|&id| {
+                    self.encode_continuation(tok)
+                        .is_ok_and(|ids| ids.as_slice() == [id])
+                })
+        };
+        // `encode_templated` starts a prompt with the BOS token, so each needs one.
+        if has("<|begin_of_text|>")
+            && has("<|start_header_id|>")
+            && has("<|end_header_id|>")
+            && has("<|eot_id|>")
+        {
+            Some(ChatTemplate::Llama3)
+        } else if has("<|user|>") && has("<|assistant|>") && has("<s>") && has("</s>") {
+            // Phi-3 has these markers too but ends its turns with `<|end|>`.
+            (!listed("<|end|>")).then_some(ChatTemplate::Zephyr)
+        } else if has("[INST]") && has("[/INST]") && has("<s>") && has("</s>") {
+            Some(ChatTemplate::Mistral)
+        } else {
+            None
+        }
+    }
+
+    /// The detected chat template, else ChatML, which every tokenizer without
+    /// a detected template got before templates were detected.
+    #[must_use]
+    pub fn chat_template_or_chatml(&self) -> ChatTemplate {
+        self.chat_template().unwrap_or(ChatTemplate::ChatMl)
+    }
+
+    /// The token ids of `text`, which is already formatted with `template`.
+    /// For Llama 3, Zephyr and Mistral they start with exactly one BOS: the
+    /// tokenizer's post-processor adds it, or it is put in front here.
+    ///
+    /// # Errors
+    ///
+    /// If the Hugging Face tokenizer fails to encode the text.
+    pub fn encode_templated(&self, template: ChatTemplate, text: &str) -> Result<Vec<u32>, String> {
+        let mut ids = self.encode(text)?;
+        // ChatML keeps the ids it had before.
+        if template != ChatTemplate::ChatMl && ids.first() != Some(&self.bos_token_id) {
+            ids.insert(0, self.bos_token_id);
+        }
+        Ok(ids)
+    }
+
+    /// The token ids of an assistant reply that follows a prompt of the
+    /// detected chat template (ChatML when none is detected), closed by the
+    /// stop token.
+    ///
+    /// # Errors
+    ///
+    /// If the Hugging Face tokenizer fails to encode the text.
+    pub fn encode_reply(&self, text: &str) -> Result<Vec<u32>, String> {
+        // Mistral writes a space between `[/INST]` and the reply.
+        let mut ids = if self.chat_template() == Some(ChatTemplate::Mistral) {
+            self.encode_continuation(&format!(" {text}"))?
+        } else {
+            self.encode_continuation(text)?
+        };
+        ids.push(self.chat_stop_token_id());
+        Ok(ids)
+    }
+
+    /// The stop token id of the detected chat template when present in the
+    /// vocabulary, falling back to `eos_token_id`.
+    #[must_use]
+    pub fn chat_stop_token_id(&self) -> u32 {
+        self.chat_template()
+            .and_then(|t| self.vocab.get(t.stop_token()).copied())
+            .unwrap_or(self.eos_token_id)
+    }
+
+    /// Encode a conversation formatted with `template`.
+    ///
+    /// # Errors
+    ///
+    /// If the Hugging Face tokenizer fails to encode the prompt.
+    pub fn encode_conversation_with(
+        &self,
+        template: ChatTemplate,
+        system: Option<&str>,
+        turns: &[impl AsRef<str>],
+    ) -> Result<Vec<u32>, String> {
+        self.encode_templated(template, &template.format_conversation(system, turns))
+    }
+
     /// The ChatML prompt for one user turn (with an optional system turn),
     /// ending with the assistant header so the model continues as the
     /// assistant: `<|im_start|>user\n{user}<|im_end|>\n<|im_start|>assistant\n`.
@@ -292,7 +510,8 @@ impl Tokenizer {
         prompt
     }
 
-    /// Encode [`chat_prompt`](Self::chat_prompt).
+    /// Encode one user turn (with an optional system turn) as
+    /// [`encode_conversation`](Self::encode_conversation) does.
     ///
     /// # Errors
     ///
@@ -301,7 +520,8 @@ impl Tokenizer {
         self.encode_conversation(system, &[user])
     }
 
-    /// Encode [`conversation_prompt`](Self::conversation_prompt).
+    /// Encode a conversation with the tokenizer's detected chat template
+    /// (falling back to ChatML when none is detected).
     ///
     /// # Errors
     ///
@@ -311,7 +531,7 @@ impl Tokenizer {
         system: Option<&str>,
         turns: &[impl AsRef<str>],
     ) -> Result<Vec<u32>, String> {
-        self.encode(&Self::conversation_prompt(system, turns))
+        self.encode_conversation_with(self.chat_template_or_chatml(), system, turns)
     }
 }
 
@@ -721,59 +941,136 @@ impl Sampler {
         if logits.is_empty() {
             return 0;
         }
-        if self.is_greedy() {
+        // A row of only NaN has nothing to draw from.
+        if self.is_greedy() || logits.iter().all(|v| v.is_nan()) {
             return argmax(logits);
         }
+        let u = self.rng.gen::<f32>();
+        self.token_at(logits, u)
+    }
 
-        // Candidates sorted by logit, highest first; NaNs sort last.
-        let mut order: Vec<usize> = (0..logits.len()).collect();
-        order.sort_unstable_by(|&a, &b| logits[b].total_cmp(&logits[a]));
-        if self.top_k > 0 {
-            order.truncate(self.top_k);
-        }
-
-        let max = logits[order[0]];
-        let mut probs: Vec<f32> = order
-            .iter()
-            .map(|&i| ((logits[i] - max) / self.temperature).exp())
-            .collect();
-        let total: f32 = probs.iter().sum();
-        probs.iter_mut().for_each(|p| *p /= total);
-
-        if self.top_p < 1.0 {
-            let mut cumsum = 0.0;
-            let mut keep = probs.len();
-            for (i, p) in probs.iter().enumerate() {
-                cumsum += p;
-                if cumsum >= self.top_p {
-                    keep = i + 1;
-                    break;
+    /// The token that the draw `u`, in `[0, 1)`, picks from a row that holds a
+    /// number.
+    fn token_at(&self, logits: &[f32], u: f32) -> u32 {
+        let k = match self.top_k {
+            0 => logits.len(),
+            k => k.min(logits.len()),
+        };
+        // A long list has to be sorted, and most of a vocabulary weighs too
+        // little to change an f32 sum. So try the part that can change it first.
+        if k > ONE_PASS_TOP_K {
+            let head = head_len(logits, self.temperature);
+            if head < k {
+                let order = largest(logits, head);
+                let (token, holds) = draw(logits, &order, self.temperature, self.top_p, u);
+                if holds {
+                    return token;
                 }
             }
-            order.truncate(keep);
-            probs.truncate(keep);
         }
-
-        let total: f32 = probs.iter().sum();
-        let mut r = self.rng.gen::<f32>() * total;
-        for (&idx, &p) in order.iter().zip(&probs) {
-            if r < p {
-                return idx as u32;
-            }
-            r -= p;
-        }
-        order[order.len() - 1] as u32
+        draw(logits, &largest(logits, k), self.temperature, self.top_p, u).0
     }
 }
 
-/// Index of the largest logit (NaN-safe).
+/// How many logits weigh enough next to the largest, whose weight is 1, to
+/// change an f32 sum; at least 1. Each of the others weighs less than
+/// `exp(-18)`, under half of the last bit of any sum from 0.5 up.
+fn head_len(logits: &[f32], temperature: f32) -> usize {
+    let max = logits.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+    let floor = max - 18.0 * temperature;
+    logits.iter().filter(|&&v| v >= floor).count().max(1)
+}
+
+/// Draws with `u`, in `[0, 1)`, from the softmax of the logits listed in
+/// `order`, largest first, cut to the nucleus `top_p`.
+///
+/// The flag says that a longer list would give the same token: the nucleus or
+/// the draw ended inside this one. It holds when what is left off is what
+/// [`head_len`] leaves off.
+fn draw(logits: &[f32], order: &[usize], temperature: f32, top_p: f32, u: f32) -> (u32, bool) {
+    let max = logits[order[0]];
+    let mut probs: Vec<f32> = order
+        .iter()
+        .map(|&i| ((logits[i] - max) / temperature).exp())
+        .collect();
+    let total: f32 = probs.iter().sum();
+    probs.iter_mut().for_each(|p| *p /= total);
+
+    let mut nucleus_ended = false;
+    if top_p < 1.0 {
+        let mut cumsum = 0.0;
+        let mut keep = probs.len();
+        for (i, p) in probs.iter().enumerate() {
+            cumsum += p;
+            if cumsum >= top_p {
+                keep = i + 1;
+                nucleus_ended = true;
+                break;
+            }
+        }
+        probs.truncate(keep);
+    }
+
+    let total: f32 = probs.iter().sum();
+    let mut r = u * total;
+    for (&idx, &p) in order.iter().zip(&probs) {
+        if r < p {
+            return (idx as u32, true);
+        }
+        r -= p;
+    }
+    (order[probs.len() - 1] as u32, nucleus_ended)
+}
+
+/// Up to this `k` [`largest`] keeps its list in order while it reads the row
+/// once; a longer list costs less to pick out first and sort afterwards.
+const ONE_PASS_TOP_K: usize = 256;
+
+/// The indices of the `k` largest logits, largest first; `k` is not 0. Of equal
+/// logits the lower index comes first. NaNs are left out.
+fn largest(logits: &[f32], k: usize) -> Vec<usize> {
+    if k > ONE_PASS_TOP_K {
+        let order = |&a: &usize, &b: &usize| logits[b].total_cmp(&logits[a]).then(a.cmp(&b));
+        let mut best: Vec<usize> = (0..logits.len()).filter(|&i| !logits[i].is_nan()).collect();
+        if k < best.len() {
+            best.select_nth_unstable_by(k, order);
+            best.truncate(k);
+        }
+        best.sort_unstable_by(order);
+        return best;
+    }
+    let mut best: Vec<usize> = Vec::with_capacity(k.min(logits.len()) + 1);
+    let mut least = f32::NEG_INFINITY;
+    for (i, &value) in logits.iter().enumerate() {
+        let full = best.len() == k;
+        if value.is_nan() || (full && value <= least) {
+            continue;
+        }
+        let at = best.partition_point(|&j| logits[j] >= value);
+        best.insert(at, i);
+        best.truncate(k);
+        if best.len() == k {
+            least = logits[best[k - 1]];
+        }
+    }
+    best
+}
+
+/// Index of the largest logit (NaN-safe); the last of equal ones.
+///
+/// Two passes over integers in the order of [`f32::total_cmp`], each a loop
+/// that compiles to vector instructions: a row has 248,320 logits here, and
+/// the token waits for this.
 pub fn argmax(logits: &[f32]) -> u32 {
+    let key = |v: &f32| {
+        let bits = v.to_bits() as i32;
+        bits ^ (((bits >> 31) as u32) >> 1) as i32
+    };
+    let max = logits.iter().map(key).fold(i32::MIN, i32::max);
     logits
         .iter()
-        .enumerate()
-        .max_by(|a, b| a.1.total_cmp(b.1))
-        .map(|(i, _)| i as u32)
-        .unwrap_or(0)
+        .rposition(|v| key(v) == max)
+        .map_or(0, |i| i as u32)
 }
 
 #[cfg(test)]
@@ -791,6 +1088,39 @@ mod tests {
     fn argmax_returns_the_last_of_equal_maxima() {
         assert_eq!(argmax(&[1.0, 3.0, 2.0, 3.0, 0.0]), 3);
         assert_eq!(argmax(&[-0.0, 0.0, -0.0]), 1);
+    }
+
+    #[test]
+    fn argmax_orders_all_values_as_total_cmp_does() {
+        let special = [
+            f32::NAN,
+            -f32::NAN,
+            f32::INFINITY,
+            f32::NEG_INFINITY,
+            0.0,
+            -0.0,
+            f32::MIN_POSITIVE / 2.0,
+            -f32::MIN_POSITIVE / 2.0,
+            1.0,
+            -1.0,
+        ];
+        let mut state = 1u32;
+        let mut next = || {
+            state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            state >> 8
+        };
+        for _ in 0..2000 {
+            let len = next() as usize % 70;
+            let row: Vec<f32> = (0..len)
+                .map(|_| special[next() as usize % special.len()])
+                .collect();
+            let expected = row
+                .iter()
+                .enumerate()
+                .max_by(|a, b| a.1.total_cmp(b.1))
+                .map_or(0, |(i, _)| i as u32);
+            assert_eq!(argmax(&row), expected, "{row:?}");
+        }
     }
 
     #[test]
@@ -813,6 +1143,36 @@ mod tests {
     }
 
     #[test]
+    fn largest_equals_the_head_of_a_full_sort() {
+        use rand::{Rng, SeedableRng};
+        for seed in 0..200 {
+            let mut rng = rand::rngs::StdRng::seed_from_u64(seed);
+            // Few distinct values, so that ties are common.
+            let logits: Vec<f32> = (0..700)
+                .map(|_| (rng.gen_range(-60..60) as f32) * 0.25)
+                .collect();
+            let mut sorted: Vec<usize> = (0..logits.len()).collect();
+            sorted.sort_by(|&a, &b| logits[b].total_cmp(&logits[a]));
+            for k in [1, 2, 20, 256, 257, 699, 700] {
+                assert_eq!(largest(&logits, k), sorted[..k], "seed {seed}, k {k}");
+            }
+        }
+    }
+
+    #[test]
+    fn largest_leaves_nan_out_and_takes_what_there_is() {
+        let nan = f32::NAN;
+        assert_eq!(largest(&[nan, 1.0, -nan, 3.0], 3), [3, 1]);
+        assert_eq!(largest(&[f32::NEG_INFINITY, 0.0], 5), [1, 0]);
+        assert!(largest(&[nan, nan], 2).is_empty());
+        let mut s = Sampler::new(1.0, 2, 1.0, Some(5));
+        assert!(s.sample(&[nan, nan]) < 2);
+        for _ in 0..50 {
+            assert_ne!(s.sample(&[nan, 1.0, 2.0]), 0);
+        }
+    }
+
+    #[test]
     fn top_p_keeps_only_the_nucleus() {
         // Token 0 holds almost all of the mass, so top_p=0.5 keeps only it.
         let mut s = Sampler::new(1.0, 0, 0.5, Some(9));
@@ -829,6 +1189,259 @@ mod tests {
         let xs: Vec<u32> = (0..32).map(|_| a.sample(&logits)).collect();
         let ys: Vec<u32> = (0..32).map(|_| b.sample(&logits)).collect();
         assert_eq!(xs, ys);
+    }
+
+    #[test]
+    fn sampler_top_k_and_top_p_match_exact_support_and_skip_nans() {
+        // Large-vocab top-k, on both sides of `ONE_PASS_TOP_K`, and top-p.
+        let mut logits = vec![-10.0f32; 2048];
+        logits[77] = 8.0;
+        logits[1500] = 7.5;
+        logits[3] = 7.0;
+        logits[999] = f32::NAN;
+
+        let mut sk = Sampler::new(1.0, 2, 1.0, Some(11));
+        for _ in 0..100 {
+            let t = sk.sample(&logits);
+            assert!(t == 77 || t == 1500, "top_k=2 picked {t}");
+        }
+
+        let mut sk_big = Sampler::new(1.0, 600, 0.9, Some(12));
+        for _ in 0..100 {
+            let t = sk_big.sample(&logits);
+            assert!(
+                t == 77 || t == 1500 || t == 3,
+                "top_k=600 top_p=0.9 picked {t}"
+            );
+        }
+
+        let mut sp = Sampler::new(0.7, 0, 0.9, Some(13));
+        for _ in 0..100 {
+            let t = sp.sample(&logits);
+            assert!(t == 77 || t == 1500 || t == 3, "top_p=0.9 picked {t}");
+        }
+
+        // Degenerate top_p very close to 1 over uniform logits still covers full support.
+        let uniform = vec![0.0f32; 64];
+        let mut sp_near_one = Sampler::new(1.0, 0, 0.999_999, Some(14));
+        for _ in 0..50 {
+            let t = sp_near_one.sample(&uniform);
+            assert!((t as usize) < uniform.len());
+        }
+
+        // Pure temperature path skips NaN and stays in bounds.
+        let mut stemp = Sampler::new(0.5, 0, 1.0, Some(15));
+        for _ in 0..100 {
+            let t = stemp.sample(&logits);
+            assert_ne!(t, 999);
+            assert!((t as usize) < logits.len());
+        }
+    }
+
+    /// `Sampler::sample` as develop had it before `largest` took over every
+    /// `top_k`, word for word, to hold the seeded tokens against. The generator
+    /// is a type parameter so that a test can choose the draw.
+    struct Develop<R> {
+        temperature: f32,
+        top_k: usize,
+        top_p: f32,
+        rng: R,
+    }
+
+    impl<R: rand::Rng> Develop<R> {
+        fn sample(&mut self, logits: &[f32]) -> u32 {
+            if logits.is_empty() {
+                return 0;
+            }
+            if self.temperature <= 0.0 || self.top_k == 1 {
+                return argmax(logits);
+            }
+
+            // Candidates, highest logit first.
+            let mut order = if (1..=256).contains(&self.top_k) {
+                develop_largest(logits, self.top_k)
+            } else {
+                let mut all: Vec<usize> = (0..logits.len()).collect();
+                all.sort_unstable_by(|&a, &b| logits[b].total_cmp(&logits[a]));
+                if self.top_k > 0 {
+                    all.truncate(self.top_k);
+                }
+                all
+            };
+            if order.is_empty() {
+                // Every logit is NaN.
+                return argmax(logits);
+            }
+
+            let max = logits[order[0]];
+            let mut probs: Vec<f32> = order
+                .iter()
+                .map(|&i| ((logits[i] - max) / self.temperature).exp())
+                .collect();
+            let total: f32 = probs.iter().sum();
+            probs.iter_mut().for_each(|p| *p /= total);
+
+            if self.top_p < 1.0 {
+                let mut cumsum = 0.0;
+                let mut keep = probs.len();
+                for (i, p) in probs.iter().enumerate() {
+                    cumsum += p;
+                    if cumsum >= self.top_p {
+                        keep = i + 1;
+                        break;
+                    }
+                }
+                order.truncate(keep);
+                probs.truncate(keep);
+            }
+
+            let total: f32 = probs.iter().sum();
+            let mut r = self.rng.gen::<f32>() * total;
+            for (&idx, &p) in order.iter().zip(&probs) {
+                if r < p {
+                    return idx as u32;
+                }
+                r -= p;
+            }
+            order[order.len() - 1] as u32
+        }
+    }
+
+    /// Develop's `largest`, word for word.
+    fn develop_largest(logits: &[f32], k: usize) -> Vec<usize> {
+        let mut best: Vec<usize> = Vec::with_capacity(k.min(logits.len()) + 1);
+        let mut least = f32::NEG_INFINITY;
+        for (i, &value) in logits.iter().enumerate() {
+            let full = best.len() == k;
+            if value.is_nan() || (full && value <= least) {
+                continue;
+            }
+            let at = best.partition_point(|&j| logits[j] >= value);
+            best.insert(at, i);
+            best.truncate(k);
+            if best.len() == k {
+                least = logits[best[k - 1]];
+            }
+        }
+        best
+    }
+
+    /// Rows of three shapes with no two logits equal, in a random order: a long
+    /// tail, three tokens far above the rest, and a nearly flat row.
+    fn sampler_rows(len: usize, rng: &mut rand::rngs::StdRng) -> [Vec<f32>; 3] {
+        use rand::seq::SliceRandom;
+        let mut row = |logit: &dyn Fn(usize) -> f32| {
+            let mut logits: Vec<f32> = (0..len).map(logit).collect();
+            logits.shuffle(rng);
+            logits
+        };
+        [
+            row(&|rank| 30.0 - 0.07 * rank as f32),
+            row(&|rank| match rank {
+                0..3 => 30.0 - rank as f32,
+                _ => -0.001 * rank as f32,
+            }),
+            row(&|rank| 0.001 * rank as f32),
+        ]
+    }
+
+    #[test]
+    fn seeded_tokens_are_those_of_develop() {
+        use rand::rngs::StdRng;
+        use rand::seq::SliceRandom;
+        use rand::SeedableRng;
+        const LEN: usize = 1000;
+        for seed in 0..16 {
+            let mut rng = StdRng::seed_from_u64(1000 + seed);
+            for (shape, row) in sampler_rows(LEN, &mut rng).into_iter().enumerate() {
+                // The same row with NaNs of both signs and -inf dropped in.
+                let mut broken = row.clone();
+                let mut at: Vec<usize> = (0..LEN).collect();
+                at.shuffle(&mut rng);
+                for (n, &i) in at[..30].iter().enumerate() {
+                    broken[i] = [f32::NAN, -f32::NAN, f32::NEG_INFINITY][n % 3];
+                }
+                let numbers: Vec<usize> = (0..LEN).filter(|&i| !broken[i].is_nan()).collect();
+                let without_nan: Vec<f32> = numbers.iter().map(|&i| broken[i]).collect();
+
+                for temperature in [0.7, 1.0, 5.0] {
+                    for top_k in [0, 1, 40, 256, 257, LEN] {
+                        for top_p in [0.1, 0.9, 1.0] {
+                            let case = format!(
+                                "seed {seed}, row {shape}, t {temperature}, k {top_k}, p {top_p}"
+                            );
+                            let new = || Sampler::new(temperature, top_k, top_p, Some(seed));
+                            let old = || Develop {
+                                temperature,
+                                top_k,
+                                top_p,
+                                rng: StdRng::seed_from_u64(seed),
+                            };
+
+                            let (mut a, mut b) = (new(), old());
+                            for turn in 0..8 {
+                                assert_eq!(a.sample(&row), b.sample(&row), "{case}, turn {turn}");
+                            }
+
+                            // For these `top_k` develop sorted the whole row, which
+                            // ranks a NaN above or below every number. It is left
+                            // out now.
+                            let sorted = top_k == 0 || top_k > 256;
+                            let (mut a, mut b) = (new(), old());
+                            for turn in 0..8 {
+                                let expected = if sorted {
+                                    numbers[b.sample(&without_nan) as usize] as u32
+                                } else {
+                                    b.sample(&broken)
+                                };
+                                assert_eq!(a.sample(&broken), expected, "{case}, turn {turn}, NaN");
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_draw_past_the_head_takes_the_whole_list() {
+        use rand::rngs::mock::StepRng;
+        use rand::rngs::StdRng;
+        use rand::seq::SliceRandom;
+        use rand::{Rng, SeedableRng};
+        // The largest draw below 1, which this generator gives, and a `top_p`
+        // as close to 1.
+        let last = 1.0 - f32::EPSILON / 2.0;
+        let fixed = || StepRng::new(u64::MAX, 0);
+        assert_eq!(fixed().gen::<f32>(), last);
+
+        let mut past_the_head = 0;
+        for seed in 0..32 {
+            let step = 0.05 + 0.002 * seed as f32;
+            let mut row: Vec<f32> = (0..1000).map(|rank| 30.0 - step * rank as f32).collect();
+            row.shuffle(&mut StdRng::seed_from_u64(seed));
+            let head = head_len(&row, 1.0);
+            assert!(head < row.len(), "seed {seed}");
+
+            for top_p in [last, 1.0] {
+                if !draw(&row, &largest(&row, head), 1.0, top_p, last).1 {
+                    past_the_head += 1;
+                }
+                let sampler = Sampler::new(1.0, 0, top_p, Some(seed));
+                let mut develop = Develop {
+                    temperature: 1.0,
+                    top_k: 0,
+                    top_p,
+                    rng: fixed(),
+                };
+                assert_eq!(
+                    sampler.token_at(&row, last),
+                    develop.sample(&row),
+                    "seed {seed}, top_p {top_p}"
+                );
+            }
+        }
+        assert!(past_the_head > 0, "no draw went past the head");
     }
 
     #[test]
@@ -1388,6 +2001,203 @@ mod tests {
             .err()
             .ok_or("a second call fails")?;
         assert!(error.contains("already has"), "{error}");
+        Ok(())
+    }
+
+    /// A byte-level tokenizer (byte `b` is id `b + 3`) with `specials` as
+    /// added tokens from id 259. `<s>` and `</s>` are added tokens too unless
+    /// `llama3`, which has neither. With `bos`, a post-processor puts it in
+    /// front, as the published Llama 3.2 and Mistral v0.3 files do.
+    fn templated(specials: &[&str], llama3: bool, bos: Option<&str>) -> Result<Tokenizer, String> {
+        let mut json = byte_level_tokenizer_json();
+        let vocab = json["model"]["vocab"]
+            .as_object_mut()
+            .ok_or("no model.vocab map")?;
+        let mut names: Vec<(u64, &str)> = (259..).zip(specials.iter().copied()).collect();
+        if llama3 {
+            for (old, new) in [("<s>", "x1"), ("</s>", "x2")] {
+                let id = vocab.remove(old).ok_or("no special token")?;
+                vocab.insert(new.to_string(), id);
+            }
+        } else {
+            names.extend([(1, "<s>"), (2, "</s>")]);
+        }
+        let mut added = Vec::new();
+        for &(id, content) in &names {
+            vocab.insert(content.to_string(), id.into());
+            added.push(serde_json::json!({
+                "id": id, "content": content, "single_word": false, "lstrip": false,
+                "rstrip": false, "normalized": false, "special": true
+            }));
+        }
+        let bos_id = bos.and_then(|token| vocab.get(token).cloned());
+        json["added_tokens"] = serde_json::Value::Array(added);
+        if let (Some(bos), Some(id)) = (bos, bos_id) {
+            let sequence = |name: &str| serde_json::json!({"Sequence": {"id": name, "type_id": 0}});
+            let special = serde_json::json!({"SpecialToken": {"id": bos, "type_id": 0}});
+            json["post_processor"] = serde_json::json!({
+                "type": "TemplateProcessing",
+                "single": [special, sequence("A")],
+                "pair": [special, sequence("A"), special, sequence("B")],
+                "special_tokens": {(bos): {"id": bos, "ids": [id], "tokens": [bos]}}
+            });
+        }
+        Tokenizer::from_json_text(Path::new("tokenizer.json"), &json.to_string(), None)
+    }
+
+    const LLAMA3_SPECIALS: [&str; 4] = [
+        "<|begin_of_text|>",
+        "<|start_header_id|>",
+        "<|end_header_id|>",
+        "<|eot_id|>",
+    ];
+
+    #[test]
+    fn a_templated_prompt_starts_with_exactly_one_bos() -> Result<(), String> {
+        let zephyr = ["<|user|>", "<|assistant|>"];
+        let mistral = ["[INST]", "[/INST]"];
+        let cases: [(&[&str], bool, &str, ChatTemplate); 3] = [
+            (
+                &LLAMA3_SPECIALS,
+                true,
+                "<|begin_of_text|>",
+                ChatTemplate::Llama3,
+            ),
+            (&zephyr, false, "<s>", ChatTemplate::Zephyr),
+            (&mistral, false, "<s>", ChatTemplate::Mistral),
+        ];
+        for (specials, llama3, bos, template) in cases {
+            for post in [Some(bos), None] {
+                let tokenizer = templated(specials, llama3, post)?;
+                assert_eq!(tokenizer.chat_template(), Some(template));
+                let ids = tokenizer.encode_conversation(Some("s"), &["u", "a", "v"])?;
+                let bos = tokenizer.vocab[bos];
+                assert_eq!(tokenizer.bos_token_id, bos, "{template:?} {post:?}");
+                assert_eq!(ids.first(), Some(&bos), "{template:?} {post:?}");
+                let count = ids.iter().filter(|&&id| id == bos).count();
+                assert_eq!(count, 1, "{template:?} {post:?}");
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_llama3_tokenizer_ends_a_turn_at_eot_not_at_a_text_token() -> Result<(), String> {
+        let tokenizer = templated(&LLAMA3_SPECIALS, true, None)?;
+        assert_eq!(tokenizer.eos_token_id, tokenizer.vocab["<|eot_id|>"]);
+        assert_eq!(
+            tokenizer.chat_stop_token_id(),
+            tokenizer.vocab["<|eot_id|>"]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn chatml_ids_are_the_ids_of_the_conversation_prompt() -> Result<(), String> {
+        let tokenizer = templated(&["<|im_start|>", "<|im_end|>"], false, Some("<s>"))?;
+        let ids = tokenizer.encode_conversation(Some("s"), &["u"])?;
+        let prompt = Tokenizer::conversation_prompt(Some("s"), &["u"]);
+        assert_eq!(ids, tokenizer.encode(&prompt)?);
+        Ok(())
+    }
+
+    #[test]
+    fn a_mistral_reply_follows_the_prompt_as_in_the_conversation() -> Result<(), String> {
+        let tokenizer = templated(&["[INST]", "[/INST]"], false, Some("<s>"))?;
+        let mut row = tokenizer.encode_conversation(None, &["u"])?;
+        row.extend(tokenizer.encode_reply("yo")?);
+        // The next prompt of a running conversation starts with these ids.
+        let next = tokenizer.encode_conversation(None, &["u", "yo", "v"])?;
+        assert_eq!(next.get(..row.len()), Some(row.as_slice()));
+        Ok(())
+    }
+
+    #[test]
+    fn phi3_markers_are_not_taken_for_zephyr() -> Result<(), String> {
+        let tokenizer = templated(&["<|user|>", "<|assistant|>", "<|end|>"], false, None)?;
+        assert_eq!(tokenizer.chat_template(), None);
+        assert_eq!(tokenizer.chat_template_or_chatml(), ChatTemplate::ChatMl);
+        Ok(())
+    }
+
+    #[test]
+    fn chat_template_formats_llama3_zephyr_and_mistral() {
+        let llama3 =
+            ChatTemplate::Llama3.format_conversation(Some("Be brief."), &["Hi", "Hey", "Bye"]);
+        assert_eq!(
+            llama3,
+            "<|start_header_id|>system<|end_header_id|>\n\nBe brief.<|eot_id|>\
+             <|start_header_id|>user<|end_header_id|>\n\nHi<|eot_id|>\
+             <|start_header_id|>assistant<|end_header_id|>\n\nHey<|eot_id|>\
+             <|start_header_id|>user<|end_header_id|>\n\nBye<|eot_id|>\
+             <|start_header_id|>assistant<|end_header_id|>\n\n"
+        );
+        let zephyr = ChatTemplate::Zephyr.format_conversation(Some("Sys"), &["Hi"]);
+        assert_eq!(
+            zephyr,
+            "<|system|>\nSys</s>\n<|user|>\nHi</s>\n<|assistant|>\n"
+        );
+        let mistral = ChatTemplate::Mistral.format_conversation(Some("Sys"), &["Hi", "Hey", "Bye"]);
+        assert_eq!(mistral, "[INST] Hi[/INST] Hey</s>[INST] Sys\n\nBye[/INST]");
+        let one = ChatTemplate::Mistral.format_conversation(None, &["Hi"]);
+        assert_eq!(one, "[INST] Hi[/INST]");
+        assert_eq!(ChatTemplate::Llama3.stop_token(), "<|eot_id|>");
+        assert_eq!(ChatTemplate::Zephyr.stop_token(), "</s>");
+        assert_eq!(ChatTemplate::Mistral.stop_token(), "</s>");
+    }
+
+    #[test]
+    fn chat_template_detects_tokenizer_special_tokens() -> Result<(), String> {
+        let detect = |specials: &[&str], llama3| -> Result<_, String> {
+            Ok(templated(specials, llama3, None)?.chat_template())
+        };
+        assert_eq!(
+            detect(&["<|im_start|>", "<|im_end|>"], false)?,
+            Some(ChatTemplate::ChatMl)
+        );
+        assert_eq!(detect(&LLAMA3_SPECIALS, true)?, Some(ChatTemplate::Llama3));
+        assert_eq!(
+            detect(&["<|user|>", "<|assistant|>"], false)?,
+            Some(ChatTemplate::Zephyr)
+        );
+        assert_eq!(
+            detect(&["[INST]", "[/INST]"], false)?,
+            Some(ChatTemplate::Mistral)
+        );
+        assert_eq!(detect(&[], false)?, None);
+        Ok(())
+    }
+
+    // Token id 1 stands in for a missing BOS token, and it can be a text token.
+    #[test]
+    fn llama3_markers_without_a_bos_token_select_no_template() -> Result<(), String> {
+        let tokenizer = templated(&LLAMA3_SPECIALS[1..], true, None)?;
+        assert_eq!(tokenizer.chat_template(), None);
+        Ok(())
+    }
+
+    // Such a marker is written as its bytes, so the template would reach the
+    // model as text and a reply would never end.
+    #[test]
+    fn markers_that_are_only_listed_in_the_vocabulary_select_no_template() -> Result<(), String> {
+        for markers in [
+            &LLAMA3_SPECIALS[..],
+            &["<|user|>", "<|assistant|>"],
+            &["[INST]", "[/INST]"],
+        ] {
+            let mut json = byte_level_tokenizer_json();
+            for (id, marker) in (259u32..).zip(markers) {
+                json["model"]["vocab"][*marker] = id.into();
+            }
+            let tokenizer =
+                Tokenizer::from_json_text(Path::new("tokenizer.json"), &json.to_string(), None)?;
+            assert_eq!(tokenizer.chat_template(), None, "{markers:?}");
+        }
+        // The plain reader splits at white space and cannot write a marker
+        // beside other text.
+        let plain = r#"{"model":{"vocab":{"<s>":1,"</s>":2,"[INST]":3,"[/INST]":4,"u":5}}}"#;
+        let tokenizer = Tokenizer::from_json_text(Path::new("tokenizer.json"), plain, None)?;
+        assert_eq!(tokenizer.chat_template(), None);
         Ok(())
     }
 }

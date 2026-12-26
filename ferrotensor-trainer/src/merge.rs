@@ -80,41 +80,85 @@ impl Float {
     }
 
     pub(crate) fn decode(self, bytes: &[u8], values: &mut [f32]) {
+        use half::slice::HalfFloatSliceExt;
+        const STRIP: usize = 1024;
         match self {
             Self::F32 => {
+                #[cfg(target_endian = "little")]
+                if let Ok(src) = bytemuck::try_cast_slice::<u8, f32>(bytes) {
+                    let n = values.len().min(src.len());
+                    values[..n].copy_from_slice(&src[..n]);
+                    return;
+                }
                 for (v, c) in values.iter_mut().zip(bytes.as_chunks::<4>().0) {
                     *v = f32::from_le_bytes(*c);
                 }
             }
             Self::F16 => {
-                for (v, c) in values.iter_mut().zip(bytes.as_chunks::<2>().0) {
-                    *v = half::f16::from_le_bytes(*c).to_f32();
+                let mut buf = [half::f16::ZERO; STRIP];
+                for (dst, raw) in values.chunks_mut(STRIP).zip(bytes.chunks(STRIP * 2)) {
+                    let pairs = raw.as_chunks::<2>().0;
+                    let n = dst.len().min(pairs.len());
+                    let h = &mut buf[..n];
+                    for (slot, pair) in h.iter_mut().zip(&pairs[..n]) {
+                        *slot = half::f16::from_le_bytes(*pair);
+                    }
+                    h.convert_to_f32_slice(&mut dst[..n]);
                 }
             }
             Self::Bf16 => {
-                for (v, c) in values.iter_mut().zip(bytes.as_chunks::<2>().0) {
-                    *v = half::bf16::from_le_bytes(*c).to_f32();
+                let mut buf = [half::bf16::ZERO; STRIP];
+                for (dst, raw) in values.chunks_mut(STRIP).zip(bytes.chunks(STRIP * 2)) {
+                    let pairs = raw.as_chunks::<2>().0;
+                    let n = dst.len().min(pairs.len());
+                    let h = &mut buf[..n];
+                    for (slot, pair) in h.iter_mut().zip(&pairs[..n]) {
+                        *slot = half::bf16::from_le_bytes(*pair);
+                    }
+                    h.convert_to_f32_slice(&mut dst[..n]);
                 }
             }
         }
     }
 
     pub(crate) fn encode(self, values: &[f32], bytes: &mut Vec<u8>) {
+        use half::slice::HalfFloatSliceExt;
+        const STRIP: usize = 1024;
         match self {
-            Self::F32 => bytes.extend(values.iter().flat_map(|v| v.to_le_bytes())),
+            Self::F32 => {
+                #[cfg(target_endian = "little")]
+                {
+                    bytes.extend_from_slice(bytemuck::cast_slice(values));
+                }
+                #[cfg(not(target_endian = "little"))]
+                {
+                    bytes.reserve(values.len() * 4);
+                    for &v in values {
+                        bytes.extend_from_slice(&v.to_le_bytes());
+                    }
+                }
+            }
             Self::F16 => {
-                bytes.extend(
-                    values
-                        .iter()
-                        .flat_map(|v| half::f16::from_f32(*v).to_le_bytes()),
-                );
+                bytes.reserve(values.len() * 2);
+                let mut buf = [half::f16::ZERO; STRIP];
+                for src in values.chunks(STRIP) {
+                    let h = &mut buf[..src.len()];
+                    h.convert_from_f32_slice(src);
+                    for &val in h.iter() {
+                        bytes.extend_from_slice(&val.to_le_bytes());
+                    }
+                }
             }
             Self::Bf16 => {
-                bytes.extend(
-                    values
-                        .iter()
-                        .flat_map(|v| half::bf16::from_f32(*v).to_le_bytes()),
-                );
+                bytes.reserve(values.len() * 2);
+                let mut buf = [half::bf16::ZERO; STRIP];
+                for src in values.chunks(STRIP) {
+                    let h = &mut buf[..src.len()];
+                    h.convert_from_f32_slice(src);
+                    for &val in h.iter() {
+                        bytes.extend_from_slice(&val.to_le_bytes());
+                    }
+                }
             }
         }
     }
@@ -659,6 +703,53 @@ mod tests {
             let mut value = [0.0];
             Float::F16.decode(&out, &mut value);
             assert_eq!(value[0], expected, "delta {delta}");
+        }
+    }
+
+    #[test]
+    fn batched_encode_and_decode_match_scalar_across_strip_and_unaligned_slices() {
+        let values: Vec<f32> = (0..2_503)
+            .map(|i| ((i as f32) * 0.0137 - 17.5).sin() * 12.25)
+            .collect();
+        for float in [Float::F32, Float::F16, Float::Bf16] {
+            let mut got_bytes = Vec::new();
+            float.encode(&values, &mut got_bytes);
+            let want_bytes: Vec<u8> = match float {
+                Float::F32 => values.iter().flat_map(|v| v.to_le_bytes()).collect(),
+                Float::F16 => values
+                    .iter()
+                    .flat_map(|v| half::f16::from_f32(*v).to_le_bytes())
+                    .collect(),
+                Float::Bf16 => values
+                    .iter()
+                    .flat_map(|v| half::bf16::from_f32(*v).to_le_bytes())
+                    .collect(),
+            };
+            assert_eq!(got_bytes, want_bytes, "encode {float:?}");
+
+            // Aligned decode.
+            let mut decoded = vec![0.0f32; values.len()];
+            float.decode(&got_bytes, &mut decoded);
+            // Unaligned decode (1-byte shifted slice).
+            let mut shifted = Vec::with_capacity(got_bytes.len() + 1);
+            shifted.push(0xAA);
+            shifted.extend_from_slice(&got_bytes);
+            let mut decoded_unaligned = vec![0.0f32; values.len()];
+            float.decode(&shifted[1..], &mut decoded_unaligned);
+            assert_eq!(decoded, decoded_unaligned, "unaligned decode {float:?}");
+
+            let want_vals: Vec<f32> = match float {
+                Float::F32 => values.clone(),
+                Float::F16 => values
+                    .iter()
+                    .map(|v| half::f16::from_f32(*v).to_f32())
+                    .collect(),
+                Float::Bf16 => values
+                    .iter()
+                    .map(|v| half::bf16::from_f32(*v).to_f32())
+                    .collect(),
+            };
+            assert_eq!(decoded, want_vals, "decode {float:?}");
         }
     }
 }

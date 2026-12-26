@@ -4,6 +4,7 @@
 //! ground truth the GPU results are tested against.
 
 use crate::backend::{binary_op, reduce_op, unary_op};
+use std::sync::{Mutex, PoisonError};
 
 fn sigmoid(x: f32) -> f32 {
     1.0 / (1.0 + (-x).exp())
@@ -91,7 +92,19 @@ pub(crate) fn unary_scalar(op: u32, x: f32, a: f32, b: f32) -> f32 {
 
 /// The `unary` kernel.
 pub(crate) fn unary(op: u32, x: &[f32], a: f32, b: f32) -> Vec<f32> {
-    x.iter().map(|&v| unary_scalar(op, v, a, b)).collect()
+    match op {
+        unary_op::RELU => x.iter().map(|&v| v.max(0.0)).collect(),
+        unary_op::SILU => x.iter().map(|&v| v * sigmoid(v)).collect(),
+        unary_op::NEG => x.iter().map(|&v| -v).collect(),
+        unary_op::ABS => x.iter().map(|&v| v.abs()).collect(),
+        unary_op::SQRT => x.iter().map(|&v| v.sqrt()).collect(),
+        unary_op::SQUARE => x.iter().map(|&v| v * v).collect(),
+        unary_op::ADD_SCALAR => x.iter().map(|&v| v + a).collect(),
+        unary_op::MUL_SCALAR => x.iter().map(|&v| v * a).collect(),
+        unary_op::RSUB_SCALAR => x.iter().map(|&v| a - v).collect(),
+        unary_op::RECIP => x.iter().map(|&v| 1.0 / v).collect(),
+        _ => x.iter().map(|&v| unary_scalar(op, v, a, b)).collect(),
+    }
 }
 
 /// One element of the `binary` kernel.
@@ -113,6 +126,17 @@ pub(crate) fn binary_scalar(op: u32, x: f32, y: f32) -> f32 {
     }
 }
 
+fn is_contiguous(shape: &[usize], strides: &[usize]) -> bool {
+    let mut expected = 1usize;
+    for (&dim, &stride) in shape.iter().rev().zip(strides.iter().rev()) {
+        if dim > 1 && stride != expected {
+            return false;
+        }
+        expected *= dim;
+    }
+    true
+}
+
 /// The broadcasting `binary` kernel.
 pub(crate) fn binary(
     op: u32,
@@ -123,6 +147,25 @@ pub(crate) fn binary(
     out_shape: &[usize],
 ) -> Vec<f32> {
     let n: usize = out_shape.iter().product();
+    if a.len() == n
+        && b.len() == n
+        && is_contiguous(out_shape, a_strides)
+        && is_contiguous(out_shape, b_strides)
+    {
+        return match op {
+            binary_op::ADD => a.iter().zip(b).map(|(&x, &y)| x + y).collect(),
+            binary_op::SUB => a.iter().zip(b).map(|(&x, &y)| x - y).collect(),
+            binary_op::MUL => a.iter().zip(b).map(|(&x, &y)| x * y).collect(),
+            binary_op::DIV => a.iter().zip(b).map(|(&x, &y)| x / y).collect(),
+            binary_op::MAX => a.iter().zip(b).map(|(&x, &y)| x.max(y)).collect(),
+            binary_op::MIN => a.iter().zip(b).map(|(&x, &y)| x.min(y)).collect(),
+            _ => a
+                .iter()
+                .zip(b)
+                .map(|(&x, &y)| binary_scalar(op, x, y))
+                .collect(),
+        };
+    }
     let ndim = out_shape.len();
     let mut out = Vec::with_capacity(n);
     let mut index = vec![0usize; ndim];
@@ -246,6 +289,34 @@ pub(crate) fn arg_reduce(
 /// The `softmax` kernel (or log-softmax) over a `[outer, dim, inner]` view.
 pub(crate) fn softmax(x: &[f32], outer: usize, dim: usize, inner: usize, log: bool) -> Vec<f32> {
     let mut out = vec![0.0; x.len()];
+    if dim == 0 || x.is_empty() {
+        return out;
+    }
+    if inner == 1 {
+        for (src, dst) in x.chunks_exact(dim).zip(out.chunks_exact_mut(dim)) {
+            let m = src.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+            if log {
+                let s: f32 = src.iter().map(|&v| (v - m).exp()).sum();
+                let log_s = s.ln();
+                for (o, &v) in dst.iter_mut().zip(src) {
+                    *o = (v - m) - log_s;
+                }
+            } else {
+                let mut s = 0.0f32;
+                for (o, &v) in dst.iter_mut().zip(src) {
+                    let e = (v - m).exp();
+                    *o = e;
+                    s += e;
+                }
+                // Divided, not multiplied by 1 / s: `e^z / s` is what the
+                // GPU kernel computes, to the last bit.
+                for o in dst.iter_mut() {
+                    *o /= s;
+                }
+            }
+        }
+        return out;
+    }
     for o in 0..outer {
         for k in 0..inner {
             let base = o * dim * inner + k;
@@ -253,15 +324,147 @@ pub(crate) fn softmax(x: &[f32], outer: usize, dim: usize, inner: usize, log: bo
             let m = (0..dim)
                 .map(|j| x[idx(j)])
                 .fold(f32::NEG_INFINITY, f32::max);
-            let s: f32 = (0..dim).map(|j| (x[idx(j)] - m).exp()).sum();
-            let log_s = s.ln();
-            for j in 0..dim {
-                let z = x[idx(j)] - m;
-                out[idx(j)] = if log { z - log_s } else { z.exp() / s };
+            if log {
+                let s: f32 = (0..dim).map(|j| (x[idx(j)] - m).exp()).sum();
+                let log_s = s.ln();
+                for j in 0..dim {
+                    out[idx(j)] = (x[idx(j)] - m) - log_s;
+                }
+            } else {
+                let mut s = 0.0f32;
+                for j in 0..dim {
+                    let e = (x[idx(j)] - m).exp();
+                    out[idx(j)] = e;
+                    s += e;
+                }
+                for j in 0..dim {
+                    out[idx(j)] /= s;
+                }
             }
         }
     }
     out
+}
+
+/// Computes `out_rows = a_rows @ b` for a contiguous slice of rows `[rows, k]`
+/// times `[k, n]`, using a 4x8 register-blocked microkernel over stack-packed
+/// `[KB, 8]` strips of `b` while keeping the exact `p = 0..k` summation order.
+fn matmul_rows(a_rows: &[f32], b: &[f32], out_rows: &mut [f32], k: usize, n: usize) {
+    const KB: usize = 64;
+    if n == 0 || k == 0 {
+        return;
+    }
+    let rows = out_rows.len() / n;
+    let mut b_pack = [0.0f32; KB * 8];
+    let mut j0 = 0;
+    while j0 + 8 <= n {
+        let mut p0 = 0;
+        while p0 < k {
+            let p1 = (p0 + KB).min(k);
+            let klen = p1 - p0;
+            for dp in 0..klen {
+                b_pack[dp * 8..dp * 8 + 8]
+                    .copy_from_slice(&b[(p0 + dp) * n + j0..(p0 + dp) * n + j0 + 8]);
+            }
+            let mut i = 0;
+            while i + 4 <= rows {
+                let a4 = &a_rows[i * k..(i + 4) * k];
+                let out4 = &mut out_rows[i * n..(i + 4) * n];
+                let (r0, rest) = out4.split_at_mut(n);
+                let (r1, rest) = rest.split_at_mut(n);
+                let (r2, r3) = rest.split_at_mut(n);
+                let mut c0 = [0.0f32; 8];
+                let mut c1 = [0.0f32; 8];
+                let mut c2 = [0.0f32; 8];
+                let mut c3 = [0.0f32; 8];
+                c0.copy_from_slice(&r0[j0..j0 + 8]);
+                c1.copy_from_slice(&r1[j0..j0 + 8]);
+                c2.copy_from_slice(&r2[j0..j0 + 8]);
+                c3.copy_from_slice(&r3[j0..j0 + 8]);
+                for dp in 0..klen {
+                    let p = p0 + dp;
+                    let a0 = a4[p];
+                    let a1 = a4[k + p];
+                    let a2 = a4[2 * k + p];
+                    let a3 = a4[3 * k + p];
+                    let bs = &b_pack[dp * 8..dp * 8 + 8];
+                    for l in 0..8 {
+                        let bv = bs[l];
+                        c0[l] += a0 * bv;
+                        c1[l] += a1 * bv;
+                        c2[l] += a2 * bv;
+                        c3[l] += a3 * bv;
+                    }
+                }
+                r0[j0..j0 + 8].copy_from_slice(&c0);
+                r1[j0..j0 + 8].copy_from_slice(&c1);
+                r2[j0..j0 + 8].copy_from_slice(&c2);
+                r3[j0..j0 + 8].copy_from_slice(&c3);
+                i += 4;
+            }
+            while i < rows {
+                let a_row = &a_rows[i * k..(i + 1) * k];
+                let o_strip = &mut out_rows[i * n + j0..i * n + j0 + 8];
+                let mut c = [0.0f32; 8];
+                c.copy_from_slice(o_strip);
+                for dp in 0..klen {
+                    let av = a_row[p0 + dp];
+                    let bs = &b_pack[dp * 8..dp * 8 + 8];
+                    for l in 0..8 {
+                        c[l] += av * bs[l];
+                    }
+                }
+                o_strip.copy_from_slice(&c);
+                i += 1;
+            }
+            p0 = p1;
+        }
+        j0 += 8;
+    }
+    if j0 < n {
+        for i in 0..rows {
+            let a_row = &a_rows[i * k..(i + 1) * k];
+            let o_row = &mut out_rows[i * n + j0..(i + 1) * n];
+            for (p, &av) in a_row.iter().enumerate() {
+                let b_row = &b[p * n + j0..(p + 1) * n];
+                for (o, &bv) in o_row.iter_mut().zip(b_row) {
+                    *o += av * bv;
+                }
+            }
+        }
+    }
+}
+
+/// Calls `work` on every item: on this thread and on one helper for each item
+/// after the first. The items of a helper that the operating system refuses
+/// run on the threads there are, this one included.
+// `par::map` of `ferrotensor-backend` does the same. This crate depends on no
+// other crate of the workspace.
+fn on_threads<T: Send>(
+    items: impl ExactSizeIterator<Item = T> + Send,
+    work: impl Fn(T) + Sync,
+    thread: impl Fn() -> std::io::Result<std::thread::Builder>,
+) {
+    let helpers = items.len().saturating_sub(1);
+    let queue = Mutex::new(items);
+    let drain = || loop {
+        // A statement of its own, so that the lock is free while the work runs.
+        // The queue is only read under it, so a poisoned lock is still sound.
+        let next = queue.lock().unwrap_or_else(PoisonError::into_inner).next();
+        let Some(item) = next else {
+            return;
+        };
+        work(item);
+    };
+    std::thread::scope(|scope| {
+        for _ in 0..helpers {
+            let spawned = thread().and_then(|builder| builder.spawn_scoped(scope, drain));
+            if spawned.is_err() {
+                break;
+            }
+        }
+        drain();
+    });
 }
 
 /// The batched `matmul` kernel: `batch` products of `[m, k] @ [k, n]`.
@@ -280,21 +483,64 @@ pub(crate) fn matmul(
     b_batched: bool,
 ) -> Vec<f32> {
     let mut out = vec![0.0; batch * m * n];
-    for bi in 0..batch {
-        let a_off = if a_batched { bi * m * k } else { 0 };
-        let b_off = if b_batched { bi * k * n } else { 0 };
-        let o_off = bi * m * n;
-        for i in 0..m {
-            let row = &mut out[o_off + i * n..o_off + (i + 1) * n];
-            for p in 0..k {
-                let av = a[a_off + i * k + p];
-                let b_row = &b[b_off + p * n..b_off + (p + 1) * n];
-                for (o, &bv) in row.iter_mut().zip(b_row) {
-                    *o += av * bv;
-                }
-            }
-        }
+    if batch == 0 || m == 0 || k == 0 || n == 0 {
+        return out;
     }
+    let total_rows = batch * m;
+    let work = total_rows.saturating_mul(k).saturating_mul(n);
+    let threads = if work >= 8_000_000 && total_rows >= 8 {
+        std::thread::available_parallelism()
+            .map(usize::from)
+            .unwrap_or(1)
+            .min(total_rows / 4)
+            .max(1)
+    } else {
+        1
+    };
+
+    if threads <= 1 {
+        for bi in 0..batch {
+            let a_off = if a_batched { bi * m * k } else { 0 };
+            let b_off = if b_batched { bi * k * n } else { 0 };
+            let o_off = bi * m * n;
+            matmul_rows(
+                &a[a_off..a_off + m * k],
+                &b[b_off..b_off + k * n],
+                &mut out[o_off..o_off + m * n],
+                k,
+                n,
+            );
+        }
+        return out;
+    }
+
+    let chunk_rows = total_rows.div_ceil(threads);
+    let rows_of_chunk = |(t, out_chunk): (usize, &mut [f32])| {
+        let start_row = t * chunk_rows;
+        let num_rows = out_chunk.len() / n;
+        let mut done = 0;
+        while done < num_rows {
+            let global_row = start_row + done;
+            let bi = global_row / m;
+            let local_row = global_row % m;
+            let take = (m - local_row).min(num_rows - done);
+            let a_off = (if a_batched { bi * m } else { 0 } + local_row) * k;
+            let b_off = if b_batched { bi * k * n } else { 0 };
+            matmul_rows(
+                &a[a_off..a_off + take * k],
+                &b[b_off..b_off + k * n],
+                &mut out_chunk[done * n..(done + take) * n],
+                k,
+                n,
+            );
+            done += take;
+        }
+    };
+    on_threads(
+        out.chunks_mut(chunk_rows * n).enumerate(),
+        rows_of_chunk,
+        || Ok(std::thread::Builder::new()),
+    );
     out
 }
 
@@ -528,5 +774,137 @@ mod tests {
             reduce(reduce_op::MAX, &x, 2, 2, 2),
             vec![3.0, 4.0, 7.0, 8.0]
         );
+    }
+
+    #[test]
+    fn blocked_and_parallel_matmul_matches_naive_bit_for_bit() {
+        // Exercises 4x8 register microkernel, KB=64 B packing, remainder rows/cols,
+        // and multi-threaded batch/row splitting (work > 8_000_000).
+        let (batch, m, k, n) = (3usize, 41usize, 130usize, 523usize);
+        for (a_batched, b_batched) in [(false, false), (true, false), (false, true), (true, true)] {
+            let a_len = if a_batched { batch * m * k } else { m * k };
+            let b_len = if b_batched { batch * k * n } else { k * n };
+            let a: Vec<f32> = (0..a_len)
+                .map(|i| ((i * 17 % 97) as f32 - 48.0) * 0.05)
+                .collect();
+            let b: Vec<f32> = (0..b_len)
+                .map(|i| ((i * 31 % 89) as f32 - 44.0) * 0.05)
+                .collect();
+            let got = matmul(&a, &b, m, k, n, batch, a_batched, b_batched);
+            let want = naive_matmul(&a, &b, m, k, n, batch, a_batched, b_batched);
+            assert_eq!(got, want, "a_batched={a_batched} b_batched={b_batched}");
+        }
+    }
+
+    /// The plain loop, one row of `a` at a time.
+    #[expect(clippy::too_many_arguments, reason = "the arguments of `matmul`")]
+    fn naive_matmul(
+        a: &[f32],
+        b: &[f32],
+        m: usize,
+        k: usize,
+        n: usize,
+        batch: usize,
+        a_batched: bool,
+        b_batched: bool,
+    ) -> Vec<f32> {
+        let mut out = vec![0.0f32; batch * m * n];
+        for bi in 0..batch {
+            let a_off = if a_batched { bi * m * k } else { 0 };
+            let b_off = if b_batched { bi * k * n } else { 0 };
+            let o_off = bi * m * n;
+            for i in 0..m {
+                for p in 0..k {
+                    let av = a[a_off + i * k + p];
+                    for j in 0..n {
+                        out[o_off + i * n + j] += av * b[b_off + p * n + j];
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    /// The bits of `values`, with every NaN made the same: Rust does not fix
+    /// the bits of a NaN that arithmetic makes.
+    fn bits(values: &[f32]) -> Vec<u32> {
+        let one_nan = |v: f32| if v.is_nan() { f32::NAN } else { v };
+        values.iter().map(|&v| one_nan(v).to_bits()).collect()
+    }
+
+    fn uneven(len: usize) -> Vec<f32> {
+        (0..len)
+            .map(|i| ((i * 7919 % 1009) as f32 - 504.0) * 0.0137)
+            .collect()
+    }
+
+    #[test]
+    fn softmax_gives_the_bits_of_the_serial_formula() {
+        // `e^z / s`, one element at a time, as the GPU kernel has it.
+        let serial = |x: &[f32], outer: usize, dim: usize, inner: usize, log: bool| {
+            let mut out = vec![0.0; x.len()];
+            for o in 0..outer {
+                for k in 0..inner {
+                    let idx = |j: usize| o * dim * inner + j * inner + k;
+                    let m = (0..dim)
+                        .map(|j| x[idx(j)])
+                        .fold(f32::NEG_INFINITY, f32::max);
+                    let s: f32 = (0..dim).map(|j| (x[idx(j)] - m).exp()).sum();
+                    let log_s = s.ln();
+                    for j in 0..dim {
+                        let z = x[idx(j)] - m;
+                        out[idx(j)] = if log { z - log_s } else { z.exp() / s };
+                    }
+                }
+            }
+            out
+        };
+        for (outer, dim, inner) in [(6, 97, 1), (6, 41, 5)] {
+            let mut x = uneven(outer * dim * inner);
+            let at = |o: usize, j: usize| (o * dim + j) * inner;
+            x[at(1, 3)] = f32::NAN;
+            x[at(2, 5)] = f32::INFINITY;
+            x[at(3, 7)] = f32::NEG_INFINITY;
+            for j in 0..dim {
+                x[at(4, j)] = f32::NEG_INFINITY;
+            }
+            for log in [false, true] {
+                assert_eq!(
+                    bits(&softmax(&x, outer, dim, inner, log)),
+                    bits(&serial(&x, outer, dim, inner, log)),
+                    "inner={inner} log={log}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn matmul_keeps_the_bits_of_nan_and_inf_rows_on_both_sides_of_the_threshold() {
+        for (batch, m, k, n) in [(2usize, 9usize, 70usize, 13usize), (3, 41, 130, 523)] {
+            let mut a = uneven(batch * m * k);
+            let mut b = uneven(k * n);
+            a[k + 3] = f32::NAN;
+            a[2 * k + 5] = f32::INFINITY;
+            a[3 * k + 9] = f32::NEG_INFINITY;
+            // Zero times infinity, which a skipped zero would not give.
+            a[4 * k + 7] = 0.0;
+            b[7 * n + 2] = f32::INFINITY;
+            assert_eq!(
+                bits(&matmul(&a, &b, m, k, n, batch, true, false)),
+                bits(&naive_matmul(&a, &b, m, k, n, batch, true, false)),
+                "m={m} k={k} n={n}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_refused_thread_leaves_no_chunk_out() {
+        let mut out = vec![0usize; 10];
+        on_threads(
+            out.chunks_mut(3).enumerate(),
+            |(t, chunk): (usize, &mut [usize])| chunk.fill(t + 1),
+            || Err(std::io::Error::other("refused")),
+        );
+        assert_eq!(out, [1, 1, 1, 2, 2, 2, 3, 3, 3, 4]);
     }
 }

@@ -1,10 +1,11 @@
 //! Matrix multiplication kernels.
 
 use super::coop::LoaderKind;
+use super::matvec_q4_fast::apple_subgroups;
 use super::skinny::SkinnyTile;
 use super::small_m::{self, SmallMLaunch, SmallMTile};
 use super::{decode_matvec, decode_matvec_nk, decode_matvec_wide};
-use super::{grid, uniform, ComputeEngine, Kernel};
+use super::{grid, uniform, ComputeEngine, LazyKernel};
 use crate::kernel_timing::KernelLabel;
 use crate::{DType, UnifiedTensor, WgpuContext};
 
@@ -611,7 +612,9 @@ impl ComputeEngine {
     /// [`decode_matvec_wide::auto_tile`] when the grid is large enough, which
     /// is the default, else the single pass, and always the single pass when
     /// `FERROTENSOR_DECODE_MATVEC=single` was set at engine creation; see
-    /// [`decode_matvec::auto_split`]), the multi-row matvec for 2 to 15 rows
+    /// [`decode_matvec::auto_split`]), the lane kernel for 2 to 4 rows against
+    /// a 4-bit weight inside a [`q4_lane_rows`](Self::q4_lane_rows) on an Apple
+    /// GPU (see q4_lanes.rs), the multi-row matvec for 2 to 15 rows
     /// against such a weight when `FERROTENSOR_MULTIROW` is `on` (off by
     /// default; see `multirow::routes`), the small-M kernel when
     /// [`small_m::routes`] takes the shape, a tile fits the device and the
@@ -626,20 +629,23 @@ impl ComputeEngine {
         [a, b, out]: [&UnifiedTensor; 3],
         ep: Epilogue,
     ) -> Option<SmallMLaunch> {
-        if b.dtype == DType::Q8 {
-            assert!(
-                !matches!(layout, Layout::TransposedA),
-                "a Q8 weight is read as `a @ b` or `a @ b^T` only"
-            );
-            let transposed_b = matches!(layout, Layout::TransposedB);
-            return self.matmul_q8(ctx, transposed_b, (m, k, n), [a, b, out], ep);
-        }
         let coop_layout = match layout {
             Layout::Plain => Some(false),
             Layout::TransposedB => Some(true),
             Layout::TransposedA => None,
         };
-        if let Some(transposed_b) = coop_layout.filter(|_| self.coop_routes(b.dtype, (m, k, n))) {
+        // A 4-bit or 8-bit weight routes here only with FERROTENSOR_COOP_QUANT=1
+        // (`coop_routes`). Then the few-row Q4 matvec still takes small plain
+        // Q4 products, such as chunked prefill of up to 16 rows.
+        let keep_q4_rows = || {
+            b.dtype == DType::Q4
+                && matches!(layout, Layout::Plain)
+                && ep == Epilogue::STORE
+                && self.q4_rows_routes(ctx, b, (m, k), 16)
+        };
+        if let Some(transposed_b) =
+            coop_layout.filter(|_| self.coop_routes(b.dtype, (m, k, n)) && !keep_q4_rows())
+        {
             if self.matmul_coop(
                 ctx,
                 (transposed_b, LoaderKind::Plain),
@@ -649,6 +655,14 @@ impl ComputeEngine {
             ) {
                 return None;
             }
+        }
+        if b.dtype == DType::Q8 {
+            assert!(
+                !matches!(layout, Layout::TransposedA),
+                "a Q8 weight is read as `a @ b` or `a @ b^T` only"
+            );
+            let transposed_b = matches!(layout, Layout::TransposedB);
+            return self.matmul_q8(ctx, transposed_b, (m, k, n), [a, b, out], ep);
         }
         if let Some((transposed_b, tile)) = self.skinny_route(layout, b.dtype, (m, n)) {
             self.matmul_skinny(ctx, transposed_b, (m, k, n), [a, b, out], tile, ep);
@@ -677,6 +691,12 @@ impl ComputeEngine {
             let subgroup = self.decode_matvec_subgroup_size();
             self.matvec_decode_routed(ctx, (k, n), [a, b, out], subgroup, ep);
             return None;
+        }
+        if matches!(layout, Layout::Plain) && ep == Epilogue::STORE {
+            if let Some(config) = self.q4_lanes_routes(ctx, (m, k, n), [a, b, out]) {
+                self.matmul_q4_lanes(ctx, config, (m, k, n), [a, b, out]);
+                return None;
+            }
         }
         if matches!(layout, Layout::Plain)
             && ep == Epilogue::STORE
@@ -848,6 +868,10 @@ impl ComputeEngine {
         ep: Epilogue,
     ) {
         if self.q4_fast_routes(ctx, b, k) && ep == Epilogue::STORE {
+            if apple_subgroups(ctx) {
+                self.matvec_q4_open(ctx, (k, n), [a, b, out]);
+                return;
+            }
             let config = self.q4_fast_config(ctx, n);
             self.matvec_q4_fast_with(ctx, config, (k, n), [a, b, out]);
             return;
@@ -888,7 +912,7 @@ impl ComputeEngine {
 /// The kernel timing label of a matmul: its layout and a size class, since
 /// decode rows (`m <= 4`), LoRA-rank shapes and large products run
 /// differently.
-fn matmul_label(kernel: &Kernel, layout: Layout, m: u32, k: u32, n: u32) -> KernelLabel {
+fn matmul_label(kernel: &LazyKernel, layout: Layout, m: u32, k: u32, n: u32) -> KernelLabel {
     let size_class = if m <= 4 {
         "m<=4"
     } else if m.min(k).min(n) <= 64 {

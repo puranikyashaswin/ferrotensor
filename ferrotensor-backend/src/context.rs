@@ -1,17 +1,30 @@
 //! GPU device setup.
 
+use crate::clock_hold::{hold_from_env_value, ClockHold, CLOCK_HOLD_ENV};
+use crate::device_profile::DeviceProfile;
 use crate::kernel_timing::{
     KernelLabel, KernelTimer, KernelTimes, KernelTiming, KernelTimingMode, PendingTimes,
 };
+use crate::metal::{HostMemory, Pins};
+use crate::pin::{pin_from_env_value, PinHold, PinOptions, PinnedBytes, PIN_ENV};
 use crate::pool::BufferPool;
 use crate::profile::{GpuCounterSnapshot, GpuCounters};
 use crate::shader_checks::ShaderChecks;
+use crate::slot_memory::Lent;
 use crate::tensor::ReadbackError;
 use std::fmt;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
-use wgpu::{Adapter, BindGroup, CommandEncoder, ComputePipeline, Device, Instance, Queue};
+use wgpu::util::DeviceExt;
+use wgpu::{
+    Adapter, BindGroup, BufferUsages, CommandEncoder, ComputePipeline, Device, Instance, Queue,
+};
+
+/// How the buffer of a tensor may be used.
+const TENSOR_USAGE: BufferUsages = BufferUsages::STORAGE
+    .union(BufferUsages::COPY_DST)
+    .union(BufferUsages::COPY_SRC);
 
 /// Recorded GPU work is submitted once this many ops are pending, so the GPU
 /// starts on long sequences without waiting for a sync point.
@@ -187,6 +200,8 @@ pub struct WgpuContext {
     pub(crate) counters: GpuCounters,
     /// Whether kernel parameters go through immediates.
     immediates: bool,
+    /// Immutable hardware capabilities and routing policy of this adapter.
+    profile: DeviceProfile,
     /// Timestamp queries, with [`KernelTiming::On`] on an adapter that has them.
     timer: Option<KernelTimer>,
     /// Ops recorded before a submit, from [`PENDING_OPS_ENV`].
@@ -201,8 +216,9 @@ pub struct WgpuContext {
     /// Set when a wait on this context ran past `gpu_timeout`; see [`wait_until`].
     gpu_stalled: AtomicBool,
     /// The spin on a second device that keeps the GPU's clock up between
-    /// submissions, with [`CLOCK_HOLD_ENV`](crate::clock_hold::CLOCK_HOLD_ENV).
-    clock_hold: Option<crate::clock_hold::ClockHold>,
+    /// submissions, from [`CLOCK_HOLD_ENV`] or
+    /// [`hold_gpu_clock`](Self::hold_gpu_clock).
+    clock_hold: OnceLock<ClockHold>,
 }
 
 /// Recorded work not yet submitted: the encoder, and the dispatches not yet
@@ -213,6 +229,46 @@ struct Pending {
     dispatches: Vec<Dispatch>,
     ops: u32,
     times: PendingTimes,
+    /// While a [`HeldWork`] lives: nothing is submitted.
+    held: bool,
+    /// The copies that the submission of the held work carries in front of it.
+    ahead: Option<CommandEncoder>,
+    /// Held work that is ready for the queue, oldest first.
+    sealed: Vec<wgpu::CommandBuffer>,
+    /// The memory that the host still fills and the held work reads.
+    filling: Vec<Lent>,
+}
+
+/// Keeps the work recorded since [`WgpuContext::hold`] from the GPU until it is
+/// dropped; the next submission after that carries it.
+///
+/// The drop waits until every [`SlotMemory`](crate::SlotMemory) is dropped
+/// whose slot the held work reads. So the thread that drops it may own none of
+/// those.
+#[must_use = "the work is held until this is dropped"]
+pub struct HeldWork<'a> {
+    ctx: &'a WgpuContext,
+}
+
+impl Drop for HeldWork<'_> {
+    fn drop(&mut self) {
+        loop {
+            let mut pending = self
+                .ctx
+                .pending
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            pending.filling.retain(Lent::is_alive);
+            if pending.filling.is_empty() {
+                pending.held = false;
+                return;
+            }
+            drop(pending);
+            // Whoever fills it is a read away from done, and a caller that
+            // knows of the reads has waited for them.
+            std::thread::sleep(Duration::from_micros(50));
+        }
+    }
 }
 
 impl std::fmt::Debug for Pending {
@@ -221,6 +277,41 @@ impl std::fmt::Debug for Pending {
             .field("ops", &self.ops)
             .field("dispatches", &self.dispatches.len())
             .finish()
+    }
+}
+
+/// Kernel parameter bytes carried by a dispatch when immediates are active.
+///
+/// Every kernel's parameters fit within `IMMEDIATE_BYTES` (80 bytes), so the
+/// common path copies on the stack with no heap allocation.
+#[derive(Clone)]
+pub(crate) enum ImmediateData {
+    Inline {
+        bytes: [u8; crate::engine::IMMEDIATE_BYTES as usize],
+        len: u8,
+    },
+    Heap(Vec<u8>),
+}
+
+impl ImmediateData {
+    pub(crate) fn from_slice(src: &[u8]) -> Self {
+        if src.len() <= crate::engine::IMMEDIATE_BYTES as usize {
+            let mut bytes = [0u8; crate::engine::IMMEDIATE_BYTES as usize];
+            bytes[..src.len()].copy_from_slice(src);
+            Self::Inline {
+                bytes,
+                len: src.len() as u8,
+            }
+        } else {
+            Self::Heap(src.to_vec())
+        }
+    }
+
+    pub(crate) fn as_slice(&self) -> &[u8] {
+        match self {
+            Self::Inline { bytes, len } => &bytes[..usize::from(*len)],
+            Self::Heap(v) => v.as_slice(),
+        }
     }
 }
 
@@ -234,7 +325,7 @@ pub(crate) struct Dispatch {
     /// read back for the tuner (see `engine::coop::autotune`).
     pub(crate) tune: Option<u64>,
     /// The kernel's parameters, when they go through immediates.
-    pub(crate) immediates: Option<Vec<u8>>,
+    pub(crate) immediates: Option<ImmediateData>,
 }
 
 impl Dispatch {
@@ -243,10 +334,22 @@ impl Dispatch {
     pub(crate) fn encode(&self, pass: &mut wgpu::ComputePass<'_>) {
         pass.set_bind_group(0, &self.bind_group, &[]);
         if let Some(bytes) = &self.immediates {
-            pass.set_immediates(0, bytes);
+            pass.set_immediates(0, bytes.as_slice());
         }
         let (x, y, z) = self.groups;
         pass.dispatch_workgroups(x, y, z);
+    }
+}
+
+/// Starts the clock hold of `cell`, or logs why there is none.
+async fn start_clock_hold(cell: &OnceLock<ClockHold>, adapter: &wgpu::Adapter) {
+    match ClockHold::start(adapter).await {
+        Ok(hold) => {
+            if cell.set(hold).is_err() {
+                log::debug!("another thread started the GPU clock hold first");
+            }
+        }
+        Err(e) => log::warn!("the GPU clock hold is off: {e}"),
     }
 }
 
@@ -418,11 +521,7 @@ impl WgpuContext {
                 adapter: adapter.get_info().name,
                 source,
             })?;
-        let pool = Arc::new(BufferPool::new(
-            wgpu::BufferUsages::STORAGE
-                | wgpu::BufferUsages::COPY_DST
-                | wgpu::BufferUsages::COPY_SRC,
-        ));
+        let pool = Arc::new(BufferPool::new(TENSOR_USAGE));
         pool.set_overflow(crate::pool::pool_overflow_from_env_value(
             std::env::var(crate::pool::POOL_OVERFLOW_ENV)
                 .ok()
@@ -439,20 +538,12 @@ impl WgpuContext {
         let immediates = device.features().contains(wgpu::Features::IMMEDIATES)
             && device.limits().max_immediate_size >= crate::engine::IMMEDIATE_BYTES
             && !env(UNIFORM_PARAMS_ENV).is_some_and(|v| v.trim() == "1");
-        let clock_hold = if crate::clock_hold::hold_from_env_value(
-            env(crate::clock_hold::CLOCK_HOLD_ENV).as_deref(),
-        ) {
-            match crate::clock_hold::ClockHold::start(&adapter).await {
-                Ok(hold) => Some(hold),
-                Err(e) => {
-                    log::warn!("the GPU clock hold is off: {e}");
-                    None
-                }
-            }
-        } else {
-            None
-        };
-        Ok(Self {
+        let profile = DeviceProfile::from_adapter_and_device(&adapter, &device, immediates);
+        let clock_hold = OnceLock::new();
+        if hold_from_env_value(env(CLOCK_HOLD_ENV).as_deref()) == Some(true) {
+            start_clock_hold(&clock_hold, &adapter).await;
+        }
+        let context = Self {
             instance,
             adapter,
             device: Arc::new(device),
@@ -469,8 +560,116 @@ impl WgpuContext {
             gpu_stalled: AtomicBool::new(false),
             staging: Mutex::default(),
             immediates,
+            profile,
             clock_hold,
-        })
+        };
+        if pin_from_env_value(env(PIN_ENV).as_deref()) == Some(true) {
+            context.pin_buffers(PinOptions::default());
+        }
+        Ok(context)
+    }
+
+    /// Keeps the large GPU buffers made from now on in memory while a
+    /// [`hold_pins`](Self::hold_pins) lives, so that macOS does not compress
+    /// the weights of a model between its passes. Call it before the model is
+    /// loaded. Returns whether the context pins; it does not on GPUs other than
+    /// Apple's, before macOS 15, and with [`PIN_ENV`](crate::PIN_ENV) at `0`.
+    /// A second call changes nothing.
+    pub fn pin_buffers(&self, options: PinOptions) -> bool {
+        let env = std::env::var(PIN_ENV).ok();
+        if pin_from_env_value(env.as_deref()) == Some(false) {
+            return false;
+        }
+        let pins = self.pool.pins();
+        if pins.get().is_none() {
+            if let Some(new) = Pins::new(&self.device, &self.queue, options) {
+                if pins.set(Arc::new(new)).is_err() {
+                    log::debug!("another thread pinned the buffers first");
+                }
+            }
+        }
+        pins.get().is_some()
+    }
+
+    /// Keeps the GPU awake between the submissions of this context from now on,
+    /// so that it does not lower its clock while the host waits: a thread sends
+    /// tiny kernels to a second device of the same adapter, and parks shortly
+    /// after the last submission. No result changes. Returns whether the hold
+    /// runs; it does not when the adapter refuses the second device, and with
+    /// `FERROTENSOR_GPU_CLOCK_HOLD` at `0`. That variable at `1` starts it with
+    /// the context. A second call changes nothing.
+    pub fn hold_gpu_clock(&self) -> bool {
+        let env = std::env::var(CLOCK_HOLD_ENV).ok();
+        if hold_from_env_value(env.as_deref()) == Some(false) {
+            return false;
+        }
+        if self.clock_hold.get().is_none() {
+            pollster::block_on(start_clock_hold(&self.clock_hold, &self.adapter));
+        }
+        self.clock_hold.get().is_some_and(ClockHold::runs)
+    }
+
+    /// Asks macOS to keep the pinned buffers in memory, those made later
+    /// included, until [`PinOptions::idle`] after the last hold is dropped.
+    /// Take one for a run or a reply. Does nothing without
+    /// [`pin_buffers`](Self::pin_buffers).
+    pub fn hold_pins(&self) -> PinHold {
+        PinHold::new(self.pool.pins().get())
+    }
+
+    /// What the context pins; zeros without [`pin_buffers`](Self::pin_buffers).
+    pub fn pinned_bytes(&self) -> PinnedBytes {
+        let pins = self.pool.pins().get();
+        pins.map(|pins| pins.bytes()).unwrap_or_default()
+    }
+
+    /// A storage buffer with `contents` and zeros up to a whole word.
+    pub(crate) fn filled_buffer(&self, label: &str, contents: &[u8]) -> wgpu::Buffer {
+        let pins = self.pool.pins().get();
+        pins.and_then(|pins| pins.filled(label, contents, TENSOR_USAGE))
+            .unwrap_or_else(|| {
+                self.device
+                    .create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                        label: Some(label),
+                        contents,
+                        usage: TENSOR_USAGE,
+                    })
+            })
+    }
+
+    /// A storage buffer of zeros that the host can write directly, and its
+    /// memory; `None` where the GPU has memory of its own.
+    pub(crate) fn shared_buffer(
+        &self,
+        label: &str,
+        bytes: u64,
+    ) -> Option<(wgpu::Buffer, Arc<HostMemory>)> {
+        let size = crate::memory::wgpu_buffer_size(bytes);
+        let (buffer, memory) = HostMemory::buffer(&self.device, label, size, TENSOR_USAGE)?;
+        if let Some(pins) = self.pool.pins().get() {
+            pins.adopt(&buffer, &memory);
+        }
+        Some((buffer, memory))
+    }
+
+    /// A storage buffer of zeros for a tensor of `bytes` bytes.
+    pub(crate) fn zeroed_buffer(&self, label: &str, bytes: u64) -> wgpu::Buffer {
+        let size = crate::memory::wgpu_buffer_size(bytes);
+        let pins = self.pool.pins().get();
+        pins.and_then(|pins| pins.zeroed(label, size, TENSOR_USAGE))
+            .unwrap_or_else(|| {
+                self.device.create_buffer(&wgpu::BufferDescriptor {
+                    label: Some(label),
+                    size,
+                    usage: TENSOR_USAGE,
+                    mapped_at_creation: false,
+                })
+            })
+    }
+
+    /// Hardware capability and dispatch-policy profile of the active GPU.
+    pub fn profile(&self) -> &DeviceProfile {
+        &self.profile
     }
 
     /// Whether [`ComputeEngine`](crate::ComputeEngine) passes kernel
@@ -502,6 +701,24 @@ impl WgpuContext {
         self.count_op(&mut pending);
     }
 
+    /// Enqueues a GPU-side copy of `size` bytes from `src` at `src_offset`
+    /// into `dst` at `dst_offset` (all 4-byte aligned), without a host sync.
+    pub fn copy_buffer_range(
+        &self,
+        src: &wgpu::Buffer,
+        src_offset: u64,
+        dst: &wgpu::Buffer,
+        dst_offset: u64,
+        size: u64,
+    ) {
+        if size == 0 {
+            return;
+        }
+        self.record(|encoder| {
+            encoder.copy_buffer_to_buffer(src, src_offset, dst, dst_offset, size);
+        });
+    }
+
     /// Records a kernel dispatch into the open compute pass; it runs after
     /// everything recorded before it. Submits once enough ops are pending.
     #[expect(
@@ -519,7 +736,7 @@ impl WgpuContext {
 
     fn count_op(&self, pending: &mut Pending) {
         pending.ops += 1;
-        if pending.ops >= self.max_pending_ops {
+        if pending.ops >= self.max_pending_ops && !pending.held {
             self.submit(pending);
         }
     }
@@ -572,6 +789,92 @@ impl WgpuContext {
         GpuCounters::add_since(&self.counters.encode_nanos, started);
         dispatches.clear();
         encoder
+    }
+
+    /// Command buffers submitted so far, as in
+    /// [`gpu_counters`](Self::gpu_counters).
+    pub(crate) fn submit_count(&self) -> u64 {
+        self.counters.submits.load(Ordering::Acquire)
+    }
+
+    /// Submits the work recorded so far and holds back what is recorded from
+    /// now on until the result is dropped, so that the host can record kernels
+    /// before the bytes that they read are there:
+    /// [`ExpertSlots::write_ahead`](crate::ExpertSlots::write_ahead) puts those
+    /// in front of the held work, whenever they come. Until then nothing is
+    /// submitted, also not by a full recording or a [`flush`](Self::flush),
+    /// and a readback or an upload into the recorded work fails.
+    ///
+    /// # Errors
+    /// Returns an error while another hold lives.
+    pub fn hold(&self) -> Result<HeldWork<'_>, String> {
+        let mut pending = self
+            .pending
+            .lock()
+            .map_err(|_| "the recorded work is poisoned".to_string())?;
+        if pending.held {
+            return Err("the recorded work is held already".to_string());
+        }
+        self.submit(&mut pending);
+        pending.held = true;
+        Ok(HeldWork { ctx: self })
+    }
+
+    /// Records copies that run after the work submitted so far and before the
+    /// held work.
+    pub(crate) fn record_ahead(&self, f: impl FnOnce(&mut CommandEncoder)) -> Result<(), String> {
+        let mut pending = self
+            .pending
+            .lock()
+            .map_err(|_| "the recorded work is poisoned".to_string())?;
+        if !pending.held {
+            // The work recorded before the hold would see the copies too.
+            return Err("a copy ahead of the recorded work needs a hold".to_string());
+        }
+        f(pending.ahead.get_or_insert_with(|| {
+            self.device
+                .create_command_encoder(&wgpu::CommandEncoderDescriptor::default())
+        }));
+        Ok(())
+    }
+
+    /// Encodes the held work recorded so far, so that nothing but its
+    /// submission is left when the hold ends: a kernel costs the host most of
+    /// its time when the encoder is finished. For a host that has to wait
+    /// anyway. Does nothing without a hold, and with kernel timing, whose
+    /// slots belong to one submission.
+    #[expect(
+        clippy::unwrap_used,
+        reason = "lock poisoning means another thread panicked while holding the lock"
+    )]
+    pub fn seal(&self) {
+        let mut pending = self.pending.lock().unwrap();
+        if !pending.held || self.timer.is_some() {
+            return;
+        }
+        if !pending.dispatches.is_empty() {
+            self.encoder(&mut pending);
+        }
+        if let Some(encoder) = pending.encoder.take() {
+            pending.sealed.push(encoder.finish());
+        }
+    }
+
+    /// Makes the hold wait until the host is done with `lent`, which the
+    /// recorded work reads. `false` when no work is held.
+    pub(crate) fn hold_for(&self, lent: Vec<Lent>) -> bool {
+        self.pending.lock().is_ok_and(|mut pending| {
+            pending.filling.extend(lent);
+            if !pending.held {
+                pending.filling.clear();
+            }
+            pending.held
+        })
+    }
+
+    /// Whether the recorded work is held; see [`hold`](Self::hold).
+    pub(crate) fn is_held(&self) -> bool {
+        self.pending.lock().is_ok_and(|pending| pending.held)
     }
 
     /// Submits all recorded work to the queue. Reads and writes through
@@ -738,23 +1041,34 @@ impl WgpuContext {
     }
 
     fn submit(&self, pending: &mut Pending) {
+        if pending.held {
+            return;
+        }
         pending.ops = 0;
+        let ahead = pending.ahead.take();
+        let sealed = std::mem::take(&mut pending.sealed);
         if !pending.dispatches.is_empty() {
             self.encoder(pending);
         }
-        if let Some(mut encoder) = pending.encoder.take() {
-            if let Some(timer) = &self.timer {
-                timer.resolve(&mut encoder, &pending.times);
-            }
+        let mut recorded = pending.encoder.take();
+        if let (Some(encoder), Some(timer)) = (&mut recorded, &self.timer) {
+            timer.resolve(encoder, &pending.times);
+        }
+        if ahead.is_some() || !sealed.is_empty() || recorded.is_some() {
             let memory = self.memory();
             let serial = memory.begin_submission();
-            self.counters.submits.fetch_add(1, Ordering::Relaxed);
             // wgpu maintains the device here: it destroys buffers whose work
             // has finished and runs the callbacks of finished submissions.
             let started = self.counters.clock();
-            self.queue.submit(Some(encoder.finish()));
+            let ahead = ahead.map(CommandEncoder::finish);
+            let recorded = recorded.map(CommandEncoder::finish);
+            self.queue
+                .submit(ahead.into_iter().chain(sealed).chain(recorded));
+            // Not before: a staging buffer whose copy counts as submitted is
+            // mapped again by another thread.
+            self.counters.submits.fetch_add(1, Ordering::Release);
             GpuCounters::add_since(&self.counters.submit_nanos, started);
-            if let Some(hold) = &self.clock_hold {
+            if let Some(hold) = self.clock_hold.get() {
                 hold.touch();
             }
             if let Some(timer) = &self.timer {
@@ -785,7 +1099,7 @@ impl WgpuContext {
     /// [`ReadbackError::Poll`] when wgpu reports a poll error. `PollType::Poll`
     /// neither waits nor names a submission, so the two `PollError`s (a wait
     /// timeout, a wrong submission index) are not expected.
-    fn poll(&self) -> Result<(), ReadbackError> {
+    pub(crate) fn poll(&self) -> Result<(), ReadbackError> {
         self.counters.device_polls.fetch_add(1, Ordering::Relaxed);
         let started = self.counters.clock();
         let result = self

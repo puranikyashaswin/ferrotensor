@@ -9,8 +9,8 @@ abstract: >-
   It runs LoRA fine-tuning of Llama-style language
   models from 135M to 1.7B parameters. Its LoRA loss and gradients are checked
   against PyTorch autograd in CI, and it writes adapters in the PEFT format.
-  It has been tested on an NVIDIA A10G, an Apple M2 and software Vulkan;
-  other GPUs are untested.
+  It has been tested on an NVIDIA A10G, an NVIDIA Tesla T4, an Apple M2 and
+  software Vulkan.
 authors:
   - given-names: Yashaswin Sharma
     family-names: Puranik
@@ -20,8 +20,8 @@ url: "https://ferrotensor.dev"
 license:
   - MIT
   - Apache-2.0
-version: 0.7.5
-date-released: 2026-12-11
+version: 0.7.6
+date-released: 2026-12-26
 keywords:
   - rust
   - webgpu

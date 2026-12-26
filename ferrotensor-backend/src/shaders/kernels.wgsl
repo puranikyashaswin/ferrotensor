@@ -149,6 +149,38 @@ fn rms_norm(@builtin(local_invocation_index) lid: u32, @builtin(workgroup_id) wg
     }
 }
 
+// Residual add and RMSNorm in one pass, one workgroup per row:
+// sum = a + b (written to arn_sum) and out = sum / rms(sum) * weight. Each lane
+// adds, squares and reduces its elements in the order of `add` followed by
+// `rms_norm`, so both outputs have the bits of the two kernels run one after
+// the other. The second pass reads back the values this lane wrote itself.
+@group(0) @binding(0) var<storage, read> arn_a: array<f32>;
+@group(0) @binding(1) var<storage, read> arn_b: array<f32>;
+@group(0) @binding(2) var<storage, read> arn_weight: array<f32>;
+@group(0) @binding(3) var<storage, read_write> arn_sum: array<f32>;
+@group(0) @binding(4) var<storage, read_write> arn_out: array<f32>;
+@group(0) @binding(5) var<uniform> arn_params: vec4<u32>; // size, rows, eps bits, 0
+
+@compute @workgroup_size(256)
+fn add_rms_norm(@builtin(local_invocation_index) lid: u32, @builtin(workgroup_id) wg: vec3<u32>,
+                @builtin(num_workgroups) nwg: vec3<u32>) {
+    let row = row_index(wg, nwg);
+    let size = arn_params.x;
+    if (row >= arn_params.y) { return; } // uniform: whole workgroup exits
+    let off = row * size;
+    var ss = 0.0;
+    for (var i = lid; i < size; i += ROW_WG) {
+        let v = arn_a[off + i] + arn_b[off + i];
+        arn_sum[off + i] = v;
+        ss += v * v;
+    }
+    ss = row_sum(lid, ss);
+    let inv_rms = 1.0 / sqrt(ss / f32(size) + bitcast<f32>(arn_params.z));
+    for (var i = lid; i < size; i += ROW_WG) {
+        arn_out[off + i] = arn_sum[off + i] * inv_rms * arn_weight[i];
+    }
+}
+
 // RMSNorm backward, one workgroup per row. With inv = 1 / rms(x):
 // grad_x = g * w * inv - x * inv^3 * sum(g * w * x) / size.
 // Each row's inv is kept for rms_norm_backward_weight. With beta != 0 the result
@@ -160,6 +192,20 @@ fn rms_norm(@builtin(local_invocation_index) lid: u32, @builtin(workgroup_id) wg
 @group(0) @binding(3) var<storage, read_write> rmsb_gx: array<f32>;
 @group(0) @binding(4) var<storage, read_write> rmsb_inv: array<f32>;
 @group(0) @binding(5) var<uniform> rmsb_params: vec4<u32>; // size, rows, eps bits, beta bits
+
+var<workgroup> norm_red2: array<vec2<f32>, 256>;
+
+fn norm_sum2(lid: u32, v: vec2<f32>) -> vec2<f32> {
+    norm_red2[lid] = v;
+    workgroupBarrier();
+    for (var s = ROW_WG / 2u; s > 0u; s = s >> 1u) {
+        if (lid < s) { norm_red2[lid] += norm_red2[lid + s]; }
+        workgroupBarrier();
+    }
+    let r = norm_red2[0];
+    workgroupBarrier();
+    return r;
+}
 
 @compute @workgroup_size(256)
 fn rms_norm_backward(@builtin(local_invocation_index) lid: u32, @builtin(workgroup_id) wg: vec3<u32>,
@@ -175,10 +221,9 @@ fn rms_norm_backward(@builtin(local_invocation_index) lid: u32, @builtin(workgro
         ss += xv * xv;
         gwx += rmsb_g[off + i] * rmsb_w[i] * xv;
     }
-    ss = row_sum(lid, ss);
-    gwx = row_sum(lid, gwx);
-    let inv = 1.0 / sqrt(ss / f32(size) + bitcast<f32>(rmsb_params.z));
-    let coef = gwx * inv * inv * inv / f32(size);
+    let sums = norm_sum2(lid, vec2<f32>(ss, gwx));
+    let inv = 1.0 / sqrt(sums.x / f32(size) + bitcast<f32>(rmsb_params.z));
+    let coef = sums.y * inv * inv * inv / f32(size);
     let beta = bitcast<f32>(rmsb_params.w);
     for (var i = lid; i < size; i += ROW_WG) {
         let gv = rmsb_g[off + i] * rmsb_w[i] * inv - rmsb_x[off + i] * coef;
@@ -191,23 +236,35 @@ fn rms_norm_backward(@builtin(local_invocation_index) lid: u32, @builtin(workgro
     if (lid == 0u) { rmsb_inv[row] = inv; }
 }
 
-// grad_w[i] = sum over rows of g * x * inv, one thread per feature.
+// grad_w[i] = sum over rows of g * x * inv, 64 features x 4 row stripes per workgroup.
 @group(0) @binding(0) var<storage, read> rmsw_x: array<f32>;
 @group(0) @binding(1) var<storage, read> rmsw_g: array<f32>;
 @group(0) @binding(2) var<storage, read> rmsw_inv: array<f32>;
 @group(0) @binding(3) var<storage, read_write> rmsw_gw: array<f32>;
 @group(0) @binding(4) var<uniform> rmsw_params: vec4<u32>; // size, rows, 0, 0
 
-@compute @workgroup_size(64)
-fn rms_norm_backward_weight(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>) {
-    let i = gid.x + gid.y * nwg.x * 64u;
+@compute @workgroup_size(64, 4, 1)
+fn rms_norm_backward_weight(
+    @builtin(local_invocation_id) lid: vec3<u32>,
+    @builtin(workgroup_id) wg: vec3<u32>,
+    @builtin(num_workgroups) nwg: vec3<u32>,
+) {
+    let i = wg.x * 64u + lid.x + wg.y * nwg.x * 64u;
     let size = rmsw_params.x;
-    if (i >= size) { return; }
     var acc = 0.0;
-    for (var r = 0u; r < rmsw_params.y; r += 1u) {
-        acc += rmsw_g[r * size + i] * rmsw_x[r * size + i] * rmsw_inv[r];
+    if (i < size) {
+        for (var r = lid.y; r < rmsw_params.y; r += 4u) {
+            acc += rmsw_g[r * size + i] * rmsw_x[r * size + i] * rmsw_inv[r];
+        }
     }
-    rmsw_gw[i] = acc;
+    norm_red2[lid.y * 64u + lid.x] = vec2<f32>(acc, 0.0);
+    workgroupBarrier();
+    if (lid.y == 0u && i < size) {
+        rmsw_gw[i] = norm_red2[lid.x].x
+            + norm_red2[64u + lid.x].x
+            + norm_red2[128u + lid.x].x
+            + norm_red2[192u + lid.x].x;
+    }
 }
 // --- 3b. LayerNorm ---
 // y = (x - mean) * rstd * w + b over each row, one workgroup per row. The
@@ -275,18 +332,17 @@ fn layer_norm_backward(@builtin(local_invocation_index) lid: u32, @builtin(workg
         s1 += gw;
         s2 += gw * (lnb_x[off + i] - mean) * rstd;
     }
-    s1 = row_sum(lid, s1) / f32(size);
-    s2 = row_sum(lid, s2) / f32(size);
+    let sums = norm_sum2(lid, vec2<f32>(s1, s2)) / f32(size);
     for (var i = lid; i < size; i += ROW_WG) {
         let gw = lnb_g[off + i] * lnb_w[i];
         let xhat = (lnb_x[off + i] - mean) * rstd;
-        lnb_gx[off + i] = rstd * (gw - s1 - xhat * s2);
+        lnb_gx[off + i] = rstd * (gw - sums.x - xhat * sums.y);
     }
 }
 
 // grad_w[i] = sum over rows of g * xhat and grad_b[i] = sum over rows of g,
-// one thread per feature. Bit 0 of params.z asks for grad_w and bit 1 for
-// grad_b; a frozen one is not written.
+// 64 features x 4 row stripes per workgroup. Bit 0 of params.z asks for grad_w
+// and bit 1 for grad_b; a frozen one is not read or written.
 @group(0) @binding(0) var<storage, read> lnw_x: array<f32>;
 @group(0) @binding(1) var<storage, read> lnw_g: array<f32>;
 @group(0) @binding(2) var<storage, read> lnw_stats: array<f32>;
@@ -294,20 +350,39 @@ fn layer_norm_backward(@builtin(local_invocation_index) lid: u32, @builtin(workg
 @group(0) @binding(4) var<storage, read_write> lnw_gb: array<f32>;
 @group(0) @binding(5) var<uniform> lnw_params: vec4<u32>; // size, rows, flags, 0
 
-@compute @workgroup_size(64)
-fn layer_norm_backward_affine(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>) {
-    let i = gid.x + gid.y * nwg.x * 64u;
+@compute @workgroup_size(64, 4, 1)
+fn layer_norm_backward_affine(
+    @builtin(local_invocation_id) lid: vec3<u32>,
+    @builtin(workgroup_id) wg: vec3<u32>,
+    @builtin(num_workgroups) nwg: vec3<u32>,
+) {
+    let i = wg.x * 64u + lid.x + wg.y * nwg.x * 64u;
     let size = lnw_params.x;
-    if (i >= size) { return; }
+    let want_w = (lnw_params.z & 1u) != 0u;
+    let want_b = (lnw_params.z & 2u) != 0u;
     var acc_w = 0.0;
     var acc_b = 0.0;
-    for (var r = 0u; r < lnw_params.y; r += 1u) {
-        let g = lnw_g[r * size + i];
-        acc_w += g * (lnw_x[r * size + i] - lnw_stats[2u * r]) * lnw_stats[2u * r + 1u];
-        acc_b += g;
+    if (i < size) {
+        for (var r = lid.y; r < lnw_params.y; r += 4u) {
+            let g = lnw_g[r * size + i];
+            if (want_w) {
+                acc_w += g * (lnw_x[r * size + i] - lnw_stats[2u * r]) * lnw_stats[2u * r + 1u];
+            }
+            if (want_b) {
+                acc_b += g;
+            }
+        }
     }
-    if ((lnw_params.z & 1u) != 0u) { lnw_gw[i] = acc_w; }
-    if ((lnw_params.z & 2u) != 0u) { lnw_gb[i] = acc_b; }
+    norm_red2[lid.y * 64u + lid.x] = vec2<f32>(acc_w, acc_b);
+    workgroupBarrier();
+    if (lid.y == 0u && i < size) {
+        let total = norm_red2[lid.x]
+            + norm_red2[64u + lid.x]
+            + norm_red2[128u + lid.x]
+            + norm_red2[192u + lid.x];
+        if (want_w) { lnw_gw[i] = total.x; }
+        if (want_b) { lnw_gb[i] = total.y; }
+    }
 }
 
 // --- 4. SiLU ---
@@ -334,13 +409,21 @@ fn softmax(@builtin(local_invocation_index) lid: u32, @builtin(workgroup_id) wg:
     let len = sm_params.x;
     if (row >= sm_params.y) { return; } // uniform: whole workgroup exits
     let off = row * len;
-    var mx = -3.0e38;
-    for (var i = lid; i < len; i += ROW_WG) { mx = max(mx, sm_input[off + i]); }
-    mx = row_max(lid, mx);
+    var mx = -3.4e38;
     var sum = 0.0;
-    for (var i = lid; i < len; i += ROW_WG) { sum += exp(sm_input[off + i] - mx); }
-    let inv = 1.0 / row_sum(lid, sum);
-    for (var i = lid; i < len; i += ROW_WG) { sm_out[off + i] = exp(sm_input[off + i] - mx) * inv; }
+    for (var i = lid; i < len; i += ROW_WG) {
+        let x = sm_input[off + i];
+        if (x > mx) {
+            sum = sum * exp(mx - x) + 1.0;
+            mx = x;
+        } else {
+            sum += exp(x - mx);
+        }
+    }
+    let m_global = row_max(lid, mx);
+    let scaled_sum = sum * exp(mx - m_global);
+    let inv = 1.0 / row_sum(lid, scaled_sum);
+    for (var i = lid; i < len; i += ROW_WG) { sm_out[off + i] = exp(sm_input[off + i] - m_global) * inv; }
 }
 // --- 6. Add & Mul ---
 @group(0) @binding(0) var<storage, read> bin_a: array<f32>;
@@ -384,12 +467,15 @@ fn dequantize(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_workgr
 @group(0) @binding(1) var<storage, read_write> tk_out_idx: array<u32>;
 @group(0) @binding(2) var<uniform> tk_params: u32;
 
-@compute @workgroup_size(1)
-fn top_k(@builtin(global_invocation_id) global_id: vec3<u32>) {
-    // The previous pick is kept in registers, not read back from tk_out_idx:
-    // reading back the indices this invocation had just written gave the top
-    // index twice on Metal (Apple's paravirtual GPU in CI). Order: larger
-    // value first, then lower index.
+var<workgroup> tk_found: array<u32, 256>;
+var<workgroup> tk_val: array<f32, 256>;
+var<workgroup> tk_idx: array<u32, 256>;
+
+@compute @workgroup_size(256)
+fn top_k(@builtin(local_invocation_index) lid: u32) {
+    // Each iteration scans tk_input across 256 threads and reduces in workgroup
+    // memory, keeping the previous pick in registers/workgroup memory without
+    // reading back from tk_out_idx. Order: larger value first, then lower index.
     let k = tk_params;
     let len = arrayLength(&tk_input);
     var prev_v = 0.0;
@@ -398,14 +484,37 @@ fn top_k(@builtin(global_invocation_id) global_id: vec3<u32>) {
         var found = false;
         var max_v = 0.0;
         var max_idx = 0u;
-        for (var j = 0u; j < len; j = j + 1u) {
+        for (var j = lid; j < len; j += ROW_WG) {
             let v = tk_input[j];
             let after_prev = i == 0u || v < prev_v || (v == prev_v && j > prev_idx);
-            if (after_prev && (!found || v > max_v)) { found = true; max_v = v; max_idx = j; }
+            if (after_prev && (!found || v > max_v || (v == max_v && j < max_idx))) {
+                found = true;
+                max_v = v;
+                max_idx = j;
+            }
         }
-        tk_out_idx[i] = max_idx;
-        prev_v = max_v;
-        prev_idx = max_idx;
+        tk_found[lid] = select(0u, 1u, found);
+        tk_val[lid] = max_v;
+        tk_idx[lid] = max_idx;
+        workgroupBarrier();
+        for (var s = 128u; s > 0u; s >>= 1u) {
+            if (lid < s && tk_found[lid + s] != 0u) {
+                let rv = tk_val[lid + s];
+                let ri = tk_idx[lid + s];
+                if (tk_found[lid] == 0u || rv > tk_val[lid] || (rv == tk_val[lid] && ri < tk_idx[lid])) {
+                    tk_found[lid] = 1u;
+                    tk_val[lid] = rv;
+                    tk_idx[lid] = ri;
+                }
+            }
+            workgroupBarrier();
+        }
+        if (lid == 0u) {
+            tk_out_idx[i] = tk_idx[0];
+        }
+        prev_v = tk_val[0];
+        prev_idx = tk_idx[0];
+        workgroupBarrier();
     }
 }
 
@@ -699,10 +808,14 @@ struct AdamParams {
     beta2: f32,
     eps: f32,
     weight_decay: f32,
-    t: f32,
+    inv_bc1: f32,
+    inv_bc2: f32,
     // The elements the dispatch updates: start <= i < end.
     start: u32,
     end: u32,
+    _pad0: u32,
+    _pad1: u32,
+    _pad2: u32,
 };
 @group(0) @binding(5) var<uniform> adam_params: AdamParams;
 
@@ -711,17 +824,17 @@ fn adamw_update(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_work
     let global_id = vec3<u32>(gid.x + gid.y * nwg.x * 64u, 0u, 0u);
     let i = adam_params.start + global_id.x;
     if (i >= adam_params.end || i >= arrayLength(&opt_weight)) { return; }
-    
+
     let g = opt_grad[i];
     let m = adam_m[i] * adam_params.beta1 + (1.0 - adam_params.beta1) * g;
     let v = adam_v[i] * adam_params.beta2 + (1.0 - adam_params.beta2) * g * g;
-    
+
     adam_m[i] = m;
     adam_v[i] = v;
-    
-    let m_hat = m / (1.0 - pow(adam_params.beta1, adam_params.t));
-    let v_hat = v / (1.0 - pow(adam_params.beta2, adam_params.t));
-    
+
+    let m_hat = m * adam_params.inv_bc1;
+    let v_hat = v * adam_params.inv_bc2;
+
     // AdamW: weight decay applied directly to weight
     var w = opt_weight[i];
     w = w - adam_params.lr * (m_hat / (sqrt(v_hat) + adam_params.eps) + adam_params.weight_decay * w);
@@ -876,7 +989,8 @@ fn conv1d(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_workgroups
     conv_out[idx] = res;
 }
 
-// Conv1D backward, one thread per channel (not tuned). With
+// Conv1D backward, one 256-thread workgroup per channel so loads/stores along
+// seq_len are coalesced and parallelized. With
 // out[d, s] = b[d] + sum_k w[d, k] * x[d, s + k - 1]:
 // gx[d, s] = sum_k g[d, s + 1 - k] * w[d, k],
 // gw[d, k] = sum_s g[d, s] * x[d, s + k - 1], gb[d] = sum_s g[d, s].
@@ -888,34 +1002,46 @@ fn conv1d(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_workgroups
 @group(0) @binding(5) var<storage, read_write> convb_gb: array<f32>;
 @group(0) @binding(6) var<uniform> convb_p: ConvParams;
 
-@compute @workgroup_size(64)
-fn conv1d_backward(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>) {
-    let d = gid.x + gid.y * nwg.x * 64u;
-    if (d >= convb_p.dim) { return; }
+@compute @workgroup_size(256)
+fn conv1d_backward(@builtin(local_invocation_index) lid: u32, @builtin(workgroup_id) wg: vec3<u32>,
+                   @builtin(num_workgroups) nwg: vec3<u32>) {
+    let d = row_index(wg, nwg);
+    if (d >= convb_p.dim) { return; } // uniform: whole workgroup exits
     let len = convb_p.seq_len;
     let off = d * len;
-    var gw = array<f32, 3>(0.0, 0.0, 0.0);
+    let w_off = d * 3u;
+    let w0 = convb_w[w_off];
+    let w1 = convb_w[w_off + 1u];
+    let w2 = convb_w[w_off + 2u];
+    var gw0 = 0.0;
+    var gw1 = 0.0;
+    var gw2 = 0.0;
     var gb = 0.0;
-    for (var s = 0u; s < len; s = s + 1u) {
+    for (var s = lid; s < len; s += ROW_WG) {
         let g = convb_g[off + s];
-        gb = gb + g;
-        var gx = 0.0;
-        for (var k = 0u; k < 3u; k = k + 1u) {
-            let i = s + k;
-            if (i >= 1u && i - 1u < len) {
-                gw[k] = gw[k] + g * convb_x[off + i - 1u];
-            }
-            let j = s + 1u;
-            if (j >= k && j - k < len) {
-                gx = gx + convb_g[off + j - k] * convb_w[d * 3u + k];
-            }
+        gb += g;
+        var gx = g * w1;
+        gw1 += g * convb_x[off + s];
+        if (s > 0u) {
+            gw0 += g * convb_x[off + s - 1u];
+            gx += convb_g[off + s - 1u] * w2;
+        }
+        if (s + 1u < len) {
+            gw2 += g * convb_x[off + s + 1u];
+            gx += convb_g[off + s + 1u] * w0;
         }
         convb_gx[off + s] = gx;
     }
-    for (var k = 0u; k < 3u; k = k + 1u) {
-        convb_gw[d * 3u + k] = gw[k];
+    let total_gw0 = row_sum(lid, gw0);
+    let total_gw1 = row_sum(lid, gw1);
+    let total_gw2 = row_sum(lid, gw2);
+    let total_gb = row_sum(lid, gb);
+    if (lid == 0u) {
+        convb_gw[w_off] = total_gw0;
+        convb_gw[w_off + 1u] = total_gw1;
+        convb_gw[w_off + 2u] = total_gw2;
+        convb_gb[d] = total_gb;
     }
-    convb_gb[d] = gb;
 }
 
 // --- 15. Cross-Entropy Loss (for LLM Training) ---
@@ -926,62 +1052,57 @@ fn conv1d_backward(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_w
 @group(0) @binding(1) var<storage, read_write> ce_loss_out: array<f32>; // single element
 @group(0) @binding(2) var<uniform> ce_params: vec4<u32>; // [target_idx, vocab_size, 0, 0]
 
-@compute @workgroup_size(1)
-fn cross_entropy_loss(@builtin(global_invocation_id) global_id: vec3<u32>) {
+@compute @workgroup_size(256)
+fn cross_entropy_loss(@builtin(local_invocation_index) lid: u32) {
     let target_idx = ce_params.x;
     let vocab_size = ce_params.y;
-    
-    // Stable softmax: subtract max
-    var max_val = -1e9;
-    for (var i = 0u; i < vocab_size; i = i + 1u) {
+
+    var max_val = -3.4e38;
+    for (var i = lid; i < vocab_size; i += ROW_WG) {
         max_val = max(max_val, ce_logits[i]);
     }
-    
+    max_val = row_max(lid, max_val);
+
     var sum_exp = 0.0;
-    for (var i = 0u; i < vocab_size; i = i + 1u) {
-        sum_exp = sum_exp + exp(ce_logits[i] - max_val);
+    for (var i = lid; i < vocab_size; i += ROW_WG) {
+        sum_exp += exp(ce_logits[i] - max_val);
     }
-    
-    // log_softmax[target_idx] = logits[target_idx] - max - log(sum_exp)
-    let log_softmax_target = ce_logits[target_idx] - max_val - log(sum_exp);
-    
-    // Loss = -log_softmax[target_idx]
-    ce_loss_out[0] = -log_softmax_target;
+    sum_exp = row_sum(lid, sum_exp);
+
+    if (lid == 0u) {
+        let log_softmax_target = ce_logits[target_idx] - max_val - log(sum_exp);
+        ce_loss_out[0] = -log_softmax_target;
+    }
 }
 
 // Backward: gradient = softmax(logits) - one_hot(target)
-// This is the elegant combined gradient for softmax + cross-entropy
+// Single 256-thread workgroup reduction: O(vocab_size / 256) per thread.
 @group(0) @binding(0) var<storage, read> ce_bw_logits: array<f32>;
 @group(0) @binding(1) var<storage, read_write> ce_bw_grad: array<f32>;
 @group(0) @binding(2) var<uniform> ce_bw_params: vec4<u32>; // [target_idx, vocab_size, 0, 0]
 
-@compute @workgroup_size(64)
-fn cross_entropy_backward(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>) {
-    let global_id = vec3<u32>(gid.x + gid.y * nwg.x * 64u, 0u, 0u);
-    let idx = global_id.x;
+@compute @workgroup_size(256)
+fn cross_entropy_backward(@builtin(local_invocation_index) lid: u32) {
     let target_idx = ce_bw_params.x;
     let vocab_size = ce_bw_params.y;
-    
-    if (idx >= vocab_size) { return; }
-    
-    // First compute softmax (need max for stability)
-    var max_val = -1e9;
-    for (var i = 0u; i < vocab_size; i = i + 1u) {
+
+    var max_val = -3.4e38;
+    for (var i = lid; i < vocab_size; i += ROW_WG) {
         max_val = max(max_val, ce_bw_logits[i]);
     }
-    
+    max_val = row_max(lid, max_val);
+
     var sum_exp = 0.0;
-    for (var i = 0u; i < vocab_size; i = i + 1u) {
-        sum_exp = sum_exp + exp(ce_bw_logits[i] - max_val);
+    for (var i = lid; i < vocab_size; i += ROW_WG) {
+        sum_exp += exp(ce_bw_logits[i] - max_val);
     }
-    
-    let softmax_val = exp(ce_bw_logits[idx] - max_val) / sum_exp;
-    
-    // gradient = softmax - one_hot(target_idx)
-    if (idx == target_idx) {
-        ce_bw_grad[idx] = softmax_val - 1.0;
-    } else {
-        ce_bw_grad[idx] = softmax_val;
+    sum_exp = row_sum(lid, sum_exp);
+    let log_z = max_val + log(sum_exp);
+
+    for (var i = lid; i < vocab_size; i += ROW_WG) {
+        var gv = exp(ce_bw_logits[i] - log_z);
+        if (i == target_idx) { gv -= 1.0; }
+        ce_bw_grad[i] = gv;
     }
 }
 
@@ -997,18 +1118,6 @@ fn gradient_norm_squared(@builtin(global_invocation_id) gid: vec3<u32>, @builtin
     if (idx >= arrayLength(&gnorm_in)) { return; }
     let val = gnorm_in[idx];
     gnorm_out[idx] = val * val;
-}
-
-// --- 17. Gradient Clipping (scale if norm > max_norm) ---
-@group(0) @binding(0) var<storage, read_write> gclip_grad: array<f32>;
-@group(0) @binding(1) var<uniform> gclip_scale: f32; // min(1.0, max_norm / actual_norm)
-
-@compute @workgroup_size(64)
-fn clip_grad_by_norm(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>) {
-    let global_id = vec3<u32>(gid.x + gid.y * nwg.x * 64u, 0u, 0u);
-    let idx = global_id.x;
-    if (idx >= arrayLength(&gclip_grad)) { return; }
-    gclip_grad[idx] = gclip_grad[idx] * gclip_scale;
 }
 
 // Masked cross-entropy over [rows, vocab] logits, one workgroup per row.
@@ -1037,12 +1146,20 @@ fn masked_cross_entropy(@builtin(local_invocation_index) lid: u32, @builtin(work
         return;
     }
     var m = -3.4e38;
-    for (var i = lid; i < vocab; i += ROW_WG) { m = max(m, mce_logits[off + i]); }
-    m = row_max(lid, m);
     var se = 0.0;
-    for (var i = lid; i < vocab; i += ROW_WG) { se += exp(mce_logits[off + i] - m); }
-    se = row_sum(lid, se);
-    let log_z = m + log(se);
+    for (var i = lid; i < vocab; i += ROW_WG) {
+        let x = mce_logits[off + i];
+        if (x > m) {
+            se = se * exp(m - x) + 1.0;
+            m = x;
+        } else {
+            se += exp(x - m);
+        }
+    }
+    let m_global = row_max(lid, m);
+    let scaled_se = se * exp(m - m_global);
+    let se_global = row_sum(lid, scaled_se);
+    let log_z = m_global + log(se_global);
     let inv = mce_weights[row];
     for (var i = lid; i < vocab; i += ROW_WG) {
         var gv = exp(mce_logits[off + i] - log_z) * inv;
@@ -1130,23 +1247,21 @@ fn silu_gate_backward(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(nu
 @group(0) @binding(3) var<storage, read_write> fused_rms_out: array<f32>;
 @group(0) @binding(4) var<uniform> fused_rms_size: u32;
 
-@compute @workgroup_size(1)
-fn rms_norm_residual(@builtin(global_invocation_id) global_id: vec3<u32>) {
+@compute @workgroup_size(256)
+fn rms_norm_residual(@builtin(local_invocation_index) lid: u32) {
     let size = fused_rms_size;
-    
-    // First add residual and compute RMS
+
     var ss = 0.0;
-    for (var i = 0u; i < size; i = i + 1u) {
+    for (var i = lid; i < size; i += ROW_WG) {
         let val = fused_rms_x[i] + fused_rms_residual[i];
-        fused_rms_out[i] = val; // temp store sum
-        ss = ss + val * val;
+        ss += val * val;
     }
-    
-    ss = ss / f32(size);
-    let inv_rms = 1.0 / sqrt(ss + 1e-5);
-    
-    for (var i = 0u; i < size; i = i + 1u) {
-        fused_rms_out[i] = fused_rms_out[i] * inv_rms * fused_rms_weight[i];
+    ss = row_sum(lid, ss);
+    let inv_rms = 1.0 / sqrt(ss / f32(size) + 1e-5);
+
+    for (var i = lid; i < size; i += ROW_WG) {
+        let val = fused_rms_x[i] + fused_rms_residual[i];
+        fused_rms_out[i] = val * inv_rms * fused_rms_weight[i];
     }
 }
 
@@ -1175,89 +1290,6 @@ fn gradient_scale(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_wo
     if (i >= arrayLength(&scale_grad)) { return; }
     scale_grad[i] = scale_grad[i] * scale_factor;
 }
-// ============================================================================
-// F32 <-> F16 CAST KERNELS (NOT USED)
-//
-// Nothing calls fp32_to_fp16 or fp16_to_fp32: the engine builds no pipeline
-// for either. f16 weights are rounded and packed on the CPU by
-// UnifiedTensor::from_f32_as_f16 and read by matmul_blocked_h. These kernels
-// are not part of any mixed-precision training path; there is none.
-// ============================================================================
-
-// --- 22. FP32 to FP16 Cast ---
-@group(0) @binding(0) var<storage, read> cast_fp32_in: array<f32>;
-@group(0) @binding(1) var<storage, read_write> cast_fp16_out: array<u32>;
-
-fn f32_to_f16_bits(val: f32) -> u32 {
-    let bits = bitcast<u32>(val);
-    let sign = (bits >> 16u) & 0x8000u;
-    let exp = (bits >> 23u) & 0xFFu;
-    let mant = bits & 0x7FFFFFu;
-    
-    if (exp == 0u) { return sign; }
-    if (exp == 255u) {
-        if (mant != 0u) { return sign | 0x7E00u; }
-        return sign | 0x7C00u;
-    }
-    
-    let new_exp = i32(exp) - 127 + 15;
-    if (new_exp >= 31) { return sign | 0x7C00u; }
-    if (new_exp <= 0) { return sign; }
-    
-    return sign | (u32(new_exp) << 10u) | (mant >> 13u);
-}
-
-@compute @workgroup_size(64)
-fn fp32_to_fp16(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>) {
-    let global_id = vec3<u32>(gid.x + gid.y * nwg.x * 64u, 0u, 0u);
-    let i = global_id.x;
-    if (i >= arrayLength(&cast_fp16_out)) { return; }
-    
-    let pair_idx = i * 2u;
-    let in_len = arrayLength(&cast_fp32_in);
-    var lo: u32 = 0u;
-    var hi: u32 = 0u;
-    
-    if (pair_idx < in_len) { lo = f32_to_f16_bits(cast_fp32_in[pair_idx]); }
-    if (pair_idx + 1u < in_len) { hi = f32_to_f16_bits(cast_fp32_in[pair_idx + 1u]); }
-    
-    cast_fp16_out[i] = lo | (hi << 16u);
-}
-
-// --- 23. FP16 to FP32 Cast ---
-@group(0) @binding(0) var<storage, read> cast_fp16_in: array<u32>;
-@group(0) @binding(1) var<storage, read_write> cast_fp32_out: array<f32>;
-
-fn f16_bits_to_f32(bits: u32) -> f32 {
-    let sign = (bits & 0x8000u) << 16u;
-    let exp = (bits >> 10u) & 0x1Fu;
-    let mant = bits & 0x3FFu;
-    
-    if (exp == 0u) { return bitcast<f32>(sign); }
-    if (exp == 31u) {
-        if (mant != 0u) { return bitcast<f32>(sign | 0x7FC00000u); }
-        return bitcast<f32>(sign | 0x7F800000u);
-    }
-    
-    return bitcast<f32>(sign | ((exp + 127u - 15u) << 23u) | (mant << 13u));
-}
-
-@compute @workgroup_size(64)
-fn fp16_to_fp32(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>) {
-    let global_id = vec3<u32>(gid.x + gid.y * nwg.x * 64u, 0u, 0u);
-    let i = global_id.x;
-    if (i >= arrayLength(&cast_fp32_out)) { return; }
-    
-    let pair_idx = i / 2u;
-    let is_hi = (i % 2u) == 1u;
-    let packed = cast_fp16_in[pair_idx];
-    var bits: u32;
-    if (is_hi) { bits = (packed >> 16u) & 0xFFFFu; }
-    else { bits = packed & 0xFFFFu; }
-    
-    cast_fp32_out[i] = f16_bits_to_f32(bits);
-}
-
 // Embedding lookup, the forward of Tensor::embedding_gpu:
 // emb_out[p * hidden + c] = emb_table[emb_ids[p] * hidden + c], and zero for
 // an id outside the table, as the host lookup does.
@@ -1308,4 +1340,34 @@ fn embedding_scatter(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num
         }
     }
     embg_out[i] = sum;
+}
+
+// The [rows, width] matrix whose columns are those of up to four [rows, w]
+// sources side by side, the matrix FusedA::Sources reads in place: column c
+// comes from the first source whose end in pc_params[1] is above c. Unused
+// source slots are bound to the first source and never read.
+@group(0) @binding(0) var<storage, read> pc_s0: array<f32>;
+@group(0) @binding(1) var<storage, read> pc_s1: array<f32>;
+@group(0) @binding(2) var<storage, read> pc_s2: array<f32>;
+@group(0) @binding(3) var<storage, read> pc_s3: array<f32>;
+@group(0) @binding(4) var<storage, read_write> pc_out: array<f32>;
+@group(0) @binding(5) var<uniform> pc_params: array<vec4<u32>, 2>; // [rows, width, 0, 0], the column end of each source
+
+@compute @workgroup_size(64)
+fn pack_columns(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>) {
+    let i = gid.x + gid.y * nwg.x * 64u;
+    let width = pc_params[0].y;
+    if (i >= pc_params[0].x * width) { return; }
+    let r = i / width;
+    let c = i % width;
+    let e = pc_params[1];
+    if (c < e.x) {
+        pc_out[i] = pc_s0[r * e.x + c];
+    } else if (c < e.y) {
+        pc_out[i] = pc_s1[r * (e.y - e.x) + c - e.x];
+    } else if (c < e.z) {
+        pc_out[i] = pc_s2[r * (e.z - e.y) + c - e.y];
+    } else {
+        pc_out[i] = pc_s3[r * (e.w - e.z) + c - e.z];
+    }
 }

@@ -390,7 +390,7 @@ impl App {
     /// Average tokens per second over all replies.
     pub fn average_tokens_per_second(&self) -> Option<f32> {
         (self.decode_steps > 0 && self.decode_seconds > 0.0)
-            .then(|| self.decode_steps as f32 / self.decode_seconds)
+            .then_some(self.decode_steps as f32 / self.decode_seconds)
     }
 
     /// Takes a key press.

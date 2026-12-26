@@ -14,6 +14,22 @@ pub const SUM_SQUARES_CHUNK: usize = 4096;
 /// `f32`, under wgpu's default 128 MiB limit on one storage binding.
 pub const FLAT_MAX_ELEMS: usize = 1 << 24;
 
+/// A run of `f32` values that [`ComputeEngine::copy_ranges`] copies between
+/// two tensors. Places and lengths count values.
+#[derive(Clone, Copy)]
+pub struct CopyRange<'a> {
+    /// Where the values come from.
+    pub from: &'a UnifiedTensor,
+    /// The first value read.
+    pub from_at: usize,
+    /// Where they go.
+    pub to: &'a UnifiedTensor,
+    /// The first value written.
+    pub to_at: usize,
+    /// How many there are.
+    pub values: usize,
+}
+
 /// Where each of a list of `f32` tensors starts in one flat buffer.
 ///
 /// Every tensor starts on a [`SUM_SQUARES_CHUNK`] boundary and the gap after
@@ -96,8 +112,8 @@ fn kernel_word(what: &str, x: usize) -> Result<u32, String> {
     })
 }
 
-/// The WGSL uniform of the AdamW kernel: [`AdamParams`] with its padding
-/// replaced by the element range.
+/// The WGSL uniform of the AdamW kernel: hyper-parameters with host-precomputed
+/// bias-correction reciprocals and the element range.
 #[repr(C)]
 #[derive(Copy, Clone, bytemuck::Pod, bytemuck::Zeroable)]
 struct AdamKernelParams {
@@ -106,9 +122,19 @@ struct AdamKernelParams {
     beta2: f32,
     eps: f32,
     weight_decay: f32,
-    t: f32,
+    inv_bc1: f32,
+    inv_bc2: f32,
     start: u32,
     end: u32,
+    _pad: [u32; 3],
+}
+
+/// Host-precomputed AdamW bias-correction reciprocals `1 / (1 - beta^t)` in f64.
+fn bias_correction_reciprocals(beta1: f32, beta2: f32, t: f32) -> (f32, f32) {
+    let step = f64::from(t);
+    let inv_bc1 = (1.0 / (1.0 - f64::from(beta1).powf(step))) as f32;
+    let inv_bc2 = (1.0 / (1.0 - f64::from(beta2).powf(step))) as f32;
+    (inv_bc1, inv_bc2)
 }
 
 impl ComputeEngine {
@@ -191,15 +217,18 @@ impl ComputeEngine {
         bounds: (u32, u32),
         elements: usize,
     ) {
+        let (inv_bc1, inv_bc2) = bias_correction_reciprocals(params.beta1, params.beta2, params.t);
         let kernel_params = AdamKernelParams {
             lr: params.lr,
             beta1: params.beta1,
             beta2: params.beta2,
             eps: params.eps,
             weight_decay: params.weight_decay,
-            t: params.t,
+            inv_bc1,
+            inv_bc2,
             start: bounds.0,
             end: bounds.1,
+            _pad: [0; 3],
         };
         let params_buf = uniform(ctx, bytemuck::bytes_of(&kernel_params));
         self.run(
@@ -236,14 +265,31 @@ impl ComputeEngine {
         offset: usize,
         dst: &UnifiedTensor,
     ) {
+        self.copy_tensor_slice(ctx, flat, offset * 4, dst, 0, dst.size_in_bytes() as usize);
+    }
+
+    /// Copies all of `ranges`, in order. They share one stretch of copies: a
+    /// copy between two kernels ends their compute pass, so many of them cost
+    /// more than the bytes they move.
+    ///
+    /// # Panics
+    /// When a range passes the end of one of its tensors, or both are the same
+    /// buffer.
+    pub fn copy_ranges(&self, ctx: &WgpuContext, ranges: &[CopyRange<'_>]) {
+        if ranges.is_empty() {
+            return;
+        }
+        let bytes = |values: usize| (values * 4) as u64;
         ctx.record(|encoder| {
-            encoder.copy_buffer_to_buffer(
-                flat.buffer(),
-                (offset * 4) as u64,
-                dst.buffer(),
-                0,
-                dst.size_in_bytes(),
-            );
+            for range in ranges {
+                encoder.copy_buffer_to_buffer(
+                    range.from.buffer(),
+                    bytes(range.from_at),
+                    range.to.buffer(),
+                    bytes(range.to_at),
+                    bytes(range.values),
+                );
+            }
         });
     }
 
@@ -310,7 +356,7 @@ impl ComputeEngine {
             ctx,
             &self.ce_loss_bw,
             &[(0, logits.buffer()), (1, grad_out.buffer()), (2, &params)],
-            groups64(vocab_size as usize),
+            (1, 1, 1),
         );
     }
 
@@ -331,13 +377,7 @@ impl ComputeEngine {
 
     /// Clip gradients by scaling: grad *= min(1.0, max_norm / actual_norm)
     pub fn clip_grad_by_norm(&self, ctx: &WgpuContext, grad: &UnifiedTensor, scale: f32) {
-        let params = uniform(ctx, bytemuck::cast_slice(&[scale]));
-        self.run(
-            ctx,
-            &self.grad_clip,
-            &[(0, grad.buffer()), (1, &params)],
-            groups64(grad.shape.iter().product()),
-        );
+        self.gradient_scale(ctx, grad, scale);
     }
 
     /// Gradient accumulation: accum_grad += new_grad
@@ -458,7 +498,25 @@ impl ComputeEngine {
 #[cfg(test)]
 #[allow(clippy::expect_used)]
 mod tests {
-    use super::{kernel_word, FlatLayout, FLAT_MAX_ELEMS, SUM_SQUARES_CHUNK};
+    use super::{
+        bias_correction_reciprocals, kernel_word, FlatLayout, FLAT_MAX_ELEMS, SUM_SQUARES_CHUNK,
+    };
+
+    #[test]
+    fn bias_correction_reciprocals_match_f64_formula() {
+        for &(b1, b2, t) in &[
+            (0.9f32, 0.999f32, 1.0f32),
+            (0.9, 0.999, 10.0),
+            (0.9, 0.999, 1000.0),
+            (0.9, 0.999, 100_000.0),
+        ] {
+            let (ib1, ib2) = bias_correction_reciprocals(b1, b2, t);
+            let want1 = (1.0 / (1.0 - f64::from(b1).powf(f64::from(t)))) as f32;
+            let want2 = (1.0 / (1.0 - f64::from(b2).powf(f64::from(t)))) as f32;
+            assert_eq!(ib1, want1);
+            assert_eq!(ib2, want2);
+        }
+    }
 
     #[test]
     fn kernel_word_refuses_an_index_that_does_not_fit_a_u32() {

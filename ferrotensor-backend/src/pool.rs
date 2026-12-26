@@ -1,8 +1,9 @@
 use crate::bind_cache::BindGroupCache;
 use crate::memory::{wgpu_buffer_size, MemoryTracker};
+use crate::metal::Pins;
 use std::collections::{BTreeMap, HashMap, VecDeque};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::Relaxed};
+use std::sync::{Arc, Mutex, OnceLock};
 use wgpu::{Buffer, BufferDescriptor, BufferUsages, Device};
 
 /// Default cap on the bytes a pool keeps for reuse (512 MiB).
@@ -39,10 +40,19 @@ const CLASS_STEPS_LOG2: u32 = 3;
 /// because the idle pool then grew.
 const MAX_REUSE_RATIO: u64 = 2;
 
+/// Buffers at or above this size class (4 MiB) cap reuse slack at +25%
+/// (two size classes above `class`) so a long batch's activation or logit
+/// buffer is not pinned to a much smaller tensor under length grouping.
+const TIGHT_REUSE_BYTES: u64 = 4 * 1024 * 1024;
+
 /// The largest idle buffer, in bytes, that may serve a request of size class
 /// `class` when none of the class itself is idle.
 fn max_reuse_size(class: u64) -> u64 {
-    class.saturating_mul(MAX_REUSE_RATIO)
+    if class >= TIGHT_REUSE_BYTES {
+        class.saturating_add(class / 4)
+    } else {
+        class.saturating_mul(MAX_REUSE_RATIO)
+    }
 }
 
 /// The size in bytes of the buffer a request of `requested` bytes is served
@@ -99,6 +109,8 @@ pub struct BufferPool {
     /// Bind groups of the context's dispatches; the pool evicts the buffers
     /// it lets go.
     bind_groups: Arc<BindGroupCache>,
+    /// Makes the large buffers when the context pins them.
+    pins: OnceLock<Arc<Pins>>,
     created: AtomicU64,
     reused: AtomicU64,
     /// Whether `create_nanos` runs (host timing for `--profile`).
@@ -108,6 +120,9 @@ pub struct BufferPool {
     /// Buffers in use that are larger than the tensor they hold, with the
     /// tensor's bytes after wgpu's rounding.
     bound: Mutex<HashMap<Buffer, u64>>,
+    /// Number of entries in `bound`; lets `bound_size` and `forget_bound`
+    /// avoid locking when no oversized buffer is live.
+    bound_count: AtomicUsize,
 }
 
 struct PoolState {
@@ -233,11 +248,13 @@ impl BufferPool {
             usage,
             tracker: Arc::new(MemoryTracker::new()),
             bind_groups: Arc::new(BindGroupCache::default()),
+            pins: OnceLock::new(),
             created: AtomicU64::new(0),
             reused: AtomicU64::new(0),
             time_creates: AtomicBool::new(false),
             create_nanos: AtomicU64::new(0),
             bound: Mutex::new(HashMap::new()),
+            bound_count: AtomicUsize::new(0),
         }
     }
 
@@ -252,9 +269,22 @@ impl BufferPool {
         &self.bind_groups
     }
 
+    /// The pins of the context that owns this pool, once it has them.
+    pub(crate) fn pins(&self) -> &OnceLock<Arc<Pins>> {
+        &self.pins
+    }
+
+    /// Takes `buffer`, about to be dropped, out of the bind groups and pins.
+    fn let_go(&self, buffer: &Buffer) {
+        self.bind_groups.evict(buffer);
+        if let Some(pins) = self.pins.get() {
+            pins.forget(buffer);
+        }
+    }
+
     fn release_all(&self, state: &mut PoolState) {
         for (size, buffer) in state.lists.drain() {
-            self.bind_groups.evict(&buffer);
+            self.let_go(&buffer);
             self.tracker.pool_take(size);
             self.tracker.gpu_dropped(size);
         }
@@ -381,11 +411,18 @@ impl BufferPool {
             .time_creates
             .load(Relaxed)
             .then(std::time::Instant::now);
-        let buffer = Arc::new(device.create_buffer(&BufferDescriptor {
-            label: Some("Pooled Buffer"),
-            size: created,
-            usage: self.usage,
-            mapped_at_creation: false,
+        let label = "Pooled Buffer";
+        let pinned = self
+            .pins
+            .get()
+            .and_then(|pins| pins.zeroed(label, created, self.usage));
+        let buffer = Arc::new(pinned.unwrap_or_else(|| {
+            device.create_buffer(&BufferDescriptor {
+                label: Some(label),
+                size: created,
+                usage: self.usage,
+                mapped_at_creation: false,
+            })
         }));
         if let Some(started) = started {
             let nanos = u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX);
@@ -403,7 +440,10 @@ impl BufferPool {
     )]
     fn note_bound(&self, buffer: &Buffer, size: u64) {
         if buffer.size() != size {
-            self.bound.lock().unwrap().insert(buffer.clone(), size);
+            let mut bound = self.bound.lock().unwrap();
+            if bound.insert(buffer.clone(), size).is_none() {
+                self.bound_count.fetch_add(1, Relaxed);
+            }
         }
     }
 
@@ -414,6 +454,9 @@ impl BufferPool {
         reason = "lock poisoning means another thread panicked while holding the lock"
     )]
     pub(crate) fn bound_size(&self, buffer: &Buffer) -> Option<u64> {
+        if self.bound_count.load(Relaxed) == 0 {
+            return None;
+        }
         self.bound.lock().unwrap().get(buffer).copied()
     }
 
@@ -423,7 +466,13 @@ impl BufferPool {
         reason = "lock poisoning means another thread panicked while holding the lock"
     )]
     fn forget_bound(&self, buffer: &Buffer) {
-        self.bound.lock().unwrap().remove(buffer);
+        if self.bound_count.load(Relaxed) == 0 {
+            return;
+        }
+        let mut bound = self.bound.lock().unwrap();
+        if bound.remove(buffer).is_some() {
+            self.bound_count.fetch_sub(1, Relaxed);
+        }
     }
 
     /// Returns `buffer` (of `size` bytes, its own size) to the pool for reuse.
@@ -437,7 +486,7 @@ impl BufferPool {
         if !state.overflow && state.lists.pooled_bytes + size > state.max_pooled_bytes {
             // Dropping the last reference releases the GPU memory once the
             // work using it has finished and the device is polled.
-            self.bind_groups.evict(&buffer);
+            self.let_go(&buffer);
             self.tracker.gpu_dropped(size);
             return;
         }
@@ -462,7 +511,7 @@ impl BufferPool {
             state.lists.trim(max, self.tracker.completed_serial())
         };
         for (size, buffer) in &dropped {
-            self.bind_groups.evict(buffer);
+            self.let_go(buffer);
             self.tracker.pool_take(*size);
         }
         dropped.len()
@@ -603,9 +652,10 @@ mod tests {
     fn a_request_is_served_by_at_most_twice_its_class() {
         assert_eq!(max_reuse_size(4096), 8192);
         assert_eq!(max_reuse_size(u64::MAX), u64::MAX, "no overflow");
-        // The activation of a longer micro-batch finds the idle buffer of a
-        // shorter one in range, a buffer three times the class does not.
+        // Small activations (< 4 MiB) reuse up to twice their class; a buffer
+        // three times the class does not fit.
         let request = size_class(1000 * 576 * 4);
+        assert!(request < TIGHT_REUSE_BYTES);
         let mut l = FreeLists::default();
         l.put(request * 3, 1, "three times");
         assert_eq!(l.take_up_to(request, max_reuse_size(request)), None);
@@ -613,6 +663,16 @@ mod tests {
         assert_eq!(
             l.take_up_to(request, max_reuse_size(request)),
             Some((request * 2, "twice"))
+        );
+        // Large activations (>= 4 MiB) cap slack at +25%.
+        let big = size_class(16 * 1024 * 1024);
+        assert_eq!(max_reuse_size(big), big + big / 4);
+        l.put(big * 2, 1, "double big");
+        assert_eq!(l.take_up_to(big, max_reuse_size(big)), None);
+        l.put(big + big / 4, 1, "quarter big");
+        assert_eq!(
+            l.take_up_to(big, max_reuse_size(big)),
+            Some((big + big / 4, "quarter big"))
         );
     }
 

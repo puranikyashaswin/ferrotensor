@@ -1,6 +1,6 @@
 [package]
 name = "ferrotensor-backend"
-version = "0.7.5"
+version = "0.7.6"
 edition = "2021"
 description = "wgpu compute backend with hand-written WGSL kernels for the Ferrotensor ML framework"
 authors.workspace = true
@@ -20,6 +20,10 @@ pollster = "0.3"
 log = "0.4"
 bytemuck = { version = "1.14", features = ["derive"] }
 
+
+[target.'cfg(target_vendor = "apple")'.dependencies]
+objc2 = "0.6"
+objc2-metal = { version = "0.3.2", default-features = false, features = ["std", "MTLAllocation", "MTLBuffer", "MTLCommandQueue", "MTLDevice", "MTLResidencySet", "MTLResource"] }
 
 [dev-dependencies]
 # The examples log through env_logger; the library only uses `log`.

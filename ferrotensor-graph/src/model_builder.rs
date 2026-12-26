@@ -443,7 +443,7 @@ impl<'a> Lfm2ModelBuilder<'a> {
         let has_lora = self.lora_config.as_ref().is_some_and(|cfg| {
             cfg.target_modules
                 .iter()
-                .any(|m| "lm_head".contains(m.as_str()))
+                .any(|m| lora_target_matches(m, "lm_head"))
         });
         if self.trainable_base
             || self.linear_dtype() != DType::FP16
@@ -515,7 +515,7 @@ impl<'a> Lfm2ModelBuilder<'a> {
             if lora_cfg
                 .target_modules
                 .iter()
-                .any(|m| module_name.contains(m.as_str()))
+                .any(|m| lora_target_matches(m, module_name))
             {
                 let shape = &linear.weight.data.shape;
                 let lora = LoRAAdapter::new_seeded(
@@ -601,11 +601,161 @@ impl<'a> Lfm2ModelBuilder<'a> {
         Ok(Some(norm))
     }
 
+    /// Builds a [`Linear`] from a row-major PyTorch `[rows, cols]` slice
+    /// (transposed on upload to `[cols, rows]`) and optional `[rows]` bias.
+    #[allow(clippy::too_many_arguments)]
+    fn build_linear_from_rows(
+        &self,
+        weight_name: &str,
+        data: &[f32],
+        rows: usize,
+        cols: usize,
+        bias: Option<&[f32]>,
+        module_name: &str,
+        seed: u64,
+    ) -> Result<Linear> {
+        let weight = self.wrap(self.upload_linear_transposed(weight_name, data, rows, cols)?);
+        let linear = self.maybe_add_lora(Linear::new(weight), module_name, seed);
+        let bias = bias.map(|b| self.wrap(UnifiedTensor::new(&self.ctx, b, &[rows])));
+        Ok(Linear { bias, ..linear })
+    }
+
+    /// Reads an optional 1-D `{prefix}.bias` tensor and validates its length.
+    fn read_optional_bias(&self, prefix: &str, expected: usize) -> Result<Option<Vec<f32>>> {
+        let bias_name = format!("{prefix}.bias");
+        if !self.has(&bias_name)? {
+            return Ok(None);
+        }
+        let (bias, shape) = self.read(&bias_name)?;
+        if shape != [expected] {
+            return Err(BuildError(format!(
+                "{bias_name} has shape {shape:?}, expected [{expected}]"
+            )));
+        }
+        Ok(Some(bias))
+    }
+
+    /// Loads a fused `gate_up_proj` (`[2 * inter, in]`, gate first then up, as
+    /// in Phi-3/Phi-4) and splits it into separate gate and up [`Linear`]s.
+    fn build_fused_gate_up(
+        &self,
+        prefix: &str,
+        [gate, up]: [&str; 2],
+        seed: u64,
+    ) -> Result<(Linear, Linear)> {
+        let fused_prefix = format!("{prefix}.gate_up_proj");
+        self.reject_pre_quantized(&fused_prefix)?;
+        let weight_name = format!("{fused_prefix}.weight");
+        let (data, shape) = self.read(&weight_name)?;
+        let [rows, cols] = shape[..] else {
+            return Err(BuildError(format!(
+                "{weight_name} must be 2-D, got {shape:?}"
+            )));
+        };
+        if rows == 0 || !rows.is_multiple_of(2) {
+            return Err(BuildError(format!(
+                "{weight_name} has {rows} rows, expected a positive even count (2 * intermediate_size)"
+            )));
+        }
+        let inter = rows / 2;
+        let bias = self.read_optional_bias(&fused_prefix, rows)?;
+        let half_elems = inter * cols;
+        let gate_proj = self.build_linear_from_rows(
+            &format!("{prefix}.{gate}.weight"),
+            &data[..half_elems],
+            inter,
+            cols,
+            bias.as_deref().map(|b| &b[..inter]),
+            &format!("gate_up_proj.{gate}"),
+            seed,
+        )?;
+        let up_proj = self.build_linear_from_rows(
+            &format!("{prefix}.{up}.weight"),
+            &data[half_elems..],
+            inter,
+            cols,
+            bias.as_deref().map(|b| &b[inter..]),
+            &format!("gate_up_proj.{up}"),
+            seed,
+        )?;
+        Ok((gate_proj, up_proj))
+    }
+
+    /// Loads a fused `qkv_proj` (`[q_out + 2 * kv_out, in]`, Q then K then V,
+    /// as in Phi-3/Phi-4) and splits it into separate Q, K and V [`Linear`]s.
+    fn build_fused_qkv(
+        &self,
+        prefix: &str,
+        [q_name, k_name, v_name]: [&str; 3],
+        q_out: usize,
+        kv_out: usize,
+        seed: u64,
+    ) -> Result<[Linear; 3]> {
+        let fused_prefix = format!("{prefix}.qkv_proj");
+        self.reject_pre_quantized(&fused_prefix)?;
+        let weight_name = format!("{fused_prefix}.weight");
+        let (data, shape) = self.read(&weight_name)?;
+        let total_out = q_out + 2 * kv_out;
+        let [rows, cols] = shape[..] else {
+            return Err(BuildError(format!(
+                "{weight_name} must be 2-D, got {shape:?}"
+            )));
+        };
+        if rows != total_out {
+            return Err(BuildError(format!(
+                "{weight_name} has {rows} rows, expected {total_out} (q={q_out} + k={kv_out} + v={kv_out})"
+            )));
+        }
+        let bias = self.read_optional_bias(&fused_prefix, total_out)?;
+        let q_end = q_out * cols;
+        let k_end = (q_out + kv_out) * cols;
+        let q_proj = self.build_linear_from_rows(
+            &format!("{prefix}.{q_name}.weight"),
+            &data[..q_end],
+            q_out,
+            cols,
+            bias.as_deref().map(|b| &b[..q_out]),
+            &format!("qkv_proj.{q_name}"),
+            seed,
+        )?;
+        let k_proj = self.build_linear_from_rows(
+            &format!("{prefix}.{k_name}.weight"),
+            &data[q_end..k_end],
+            kv_out,
+            cols,
+            bias.as_deref().map(|b| &b[q_out..q_out + kv_out]),
+            &format!("qkv_proj.{k_name}"),
+            seed,
+        )?;
+        let v_proj = self.build_linear_from_rows(
+            &format!("{prefix}.{v_name}.weight"),
+            &data[k_end..],
+            kv_out,
+            cols,
+            bias.as_deref().map(|b| &b[q_out + kv_out..]),
+            &format!("qkv_proj.{v_name}"),
+            seed,
+        )?;
+        Ok([q_proj, k_proj, v_proj])
+    }
+
     fn build_mlp(&self, spec: &FamilySpec, prefix: &str, seed: u64) -> Result<MLP> {
         let [gate, up, down] = spec.names.mlp_proj;
+        let (gate_proj, up_proj) = if self.has(&format!("{prefix}.{gate}.weight"))? {
+            (
+                self.build_linear(&format!("{prefix}.{gate}"), gate, seed)?,
+                self.build_linear(&format!("{prefix}.{up}"), up, seed)?,
+            )
+        } else if self.has(&format!("{prefix}.gate_up_proj.weight"))? {
+            self.build_fused_gate_up(prefix, [gate, up], seed)?
+        } else {
+            return Err(BuildError(format!(
+                "missing MLP projections: neither {prefix}.{gate}.weight nor {prefix}.gate_up_proj.weight found"
+            )));
+        };
         Ok(MLP {
-            gate_proj: Some(self.build_linear(&format!("{prefix}.{gate}"), gate, seed)?),
-            up_proj: self.build_linear(&format!("{prefix}.{up}"), up, seed)?,
+            gate_proj: Some(gate_proj),
+            up_proj,
             down_proj: self.build_linear(&format!("{prefix}.{down}"), down, seed)?,
             act: spec.act,
             fused: FusedSlot::default(),
@@ -653,10 +803,30 @@ impl<'a> Lfm2ModelBuilder<'a> {
             .transpose()
             .map_err(|e| BuildError(e.to_string()))?;
 
+        let [q_proj, k_proj, v_proj] = if self.has(&format!("{prefix}.{q_name}.weight"))? {
+            [
+                self.build_linear(&format!("{prefix}.{q_name}"), q_name, seed)?,
+                self.build_linear(&format!("{prefix}.{k_name}"), k_name, seed)?,
+                self.build_linear(&format!("{prefix}.{v_name}"), v_name, seed)?,
+            ]
+        } else if self.has(&format!("{prefix}.qkv_proj.weight"))? {
+            self.build_fused_qkv(
+                prefix,
+                [q_name, k_name, v_name],
+                n_heads * head_dim,
+                num_kv_heads * head_dim,
+                seed,
+            )?
+        } else {
+            return Err(BuildError(format!(
+                "missing attention projections: neither {prefix}.{q_name}.weight nor {prefix}.qkv_proj.weight found"
+            )));
+        };
+
         Ok(Attention {
-            q_proj: self.build_linear(&format!("{prefix}.{q_name}"), q_name, seed)?,
-            k_proj: self.build_linear(&format!("{prefix}.{k_name}"), k_name, seed)?,
-            v_proj: self.build_linear(&format!("{prefix}.{v_name}"), v_name, seed)?,
+            q_proj,
+            k_proj,
+            v_proj,
             o_proj: self.build_linear(&format!("{prefix}.{o_name}"), o_name, seed)?,
             n_heads,
             head_dim,
@@ -1081,6 +1251,21 @@ pub fn load_lfm2_model(
     builder.build().map_err(|e| e.to_string())
 }
 
+/// Whether the LoRA target `target` selects the module `module_name`.
+///
+/// A target is a substring of the module name, except for a part cut out of a
+/// fused weight (`qkv_proj.k_proj`, `gate_up_proj.up_proj`), which a target
+/// selects only by the whole fused name or as a substring of its own name,
+/// because `v_proj` is inside `qkv_proj` and `up_proj` inside `gate_up_proj`.
+fn lora_target_matches(target: &str, module_name: &str) -> bool {
+    match module_name.split_once('.') {
+        Some((fused @ ("qkv_proj" | "gate_up_proj"), own)) => {
+            target == fused || own.contains(target)
+        }
+        _ => module_name.contains(target),
+    }
+}
+
 /// The generator seed of the adapter on `module_name` in the layer with seed
 /// `layer_seed` (`layer_idx + 1`; `0` for `lm_head`).
 ///
@@ -1107,7 +1292,9 @@ fn lora_seed(layer_seed: u64, module_name: &str) -> u64 {
 #[cfg(test)]
 #[allow(clippy::expect_used)]
 mod tests {
-    use super::{lora_seed, module_matches, split_columns, Q4Group, Q4Selection};
+    use super::{
+        lora_seed, lora_target_matches, module_matches, split_columns, Q4Group, Q4Selection,
+    };
 
     #[test]
     fn lora_seed_is_pinned() {
@@ -1116,6 +1303,87 @@ mod tests {
         assert_eq!(lora_seed(1, "o_proj"), 0xfabf_d797_7f14_3d7c);
         assert_eq!(lora_seed(2, "q_proj"), 0x4bae_9242_648e_2fc1);
         assert_eq!(lora_seed(0, "lm_head"), 0x6d1a_1dff_acc3_0def);
+    }
+
+    /// The modules of `names` that `targets` select.
+    fn lora_selected<'a>(targets: &[&str], names: &[&'a str]) -> Vec<&'a str> {
+        names
+            .iter()
+            .copied()
+            .filter(|name| targets.iter().any(|t| lora_target_matches(t, name)))
+            .collect()
+    }
+
+    #[test]
+    fn lora_targets_pick_exactly_q_and_v_on_both_layouts() {
+        // The names the builder passes: a fused qkv_proj is cut into
+        // `qkv_proj.<own name>`, and a split checkpoint uses the own names.
+        let fused = [
+            "qkv_proj.q_proj",
+            "qkv_proj.k_proj",
+            "qkv_proj.v_proj",
+            "o_proj",
+            "gate_up_proj.gate_proj",
+            "gate_up_proj.up_proj",
+            "down_proj",
+            "lm_head",
+        ];
+        let split = [
+            "q_proj",
+            "k_proj",
+            "v_proj",
+            "o_proj",
+            "gate_proj",
+            "up_proj",
+            "down_proj",
+            "lm_head",
+        ];
+        assert_eq!(
+            lora_selected(&["q_proj", "v_proj"], &fused),
+            ["qkv_proj.q_proj", "qkv_proj.v_proj"]
+        );
+        assert_eq!(
+            lora_selected(&["q_proj", "v_proj"], &split),
+            ["q_proj", "v_proj"]
+        );
+        assert_eq!(
+            lora_selected(&["up_proj"], &fused),
+            ["gate_up_proj.up_proj"]
+        );
+        assert_eq!(lora_selected(&["up_proj"], &split), ["up_proj"]);
+    }
+
+    #[test]
+    fn lora_target_names_the_fused_weight_whole_or_a_part_of_it() {
+        let fused = [
+            "qkv_proj.q_proj",
+            "qkv_proj.k_proj",
+            "qkv_proj.v_proj",
+            "gate_up_proj.gate_proj",
+            "gate_up_proj.up_proj",
+        ];
+        assert_eq!(lora_selected(&["qkv_proj"], &fused), &fused[..3]);
+        assert_eq!(lora_selected(&["gate_up_proj"], &fused), &fused[3..]);
+        // A shorter piece of the fused name selects nothing in it.
+        assert!(lora_selected(&["kv_proj", "qkv"], &fused).is_empty());
+        // GPT-2 names carry a dot too, and are matched by substring as before.
+        let gpt2 = [
+            "c_attn.q_proj",
+            "c_attn.k_proj",
+            "c_attn.v_proj",
+            "attn.c_proj",
+            "mlp.c_fc",
+            "mlp.c_proj",
+        ];
+        assert_eq!(lora_selected(&["attn.c_proj"], &gpt2), ["attn.c_proj"]);
+        assert_eq!(lora_selected(&["mlp.c_fc"], &gpt2), ["mlp.c_fc"]);
+        assert_eq!(lora_selected(&["mlp.c_proj"], &gpt2), ["mlp.c_proj"]);
+        assert_eq!(lora_selected(&["c_attn"], &gpt2), &gpt2[..3]);
+        assert_eq!(lora_selected(&["v_proj"], &gpt2), ["c_attn.v_proj"]);
+        // Substring targets of a split name keep working, as on develop.
+        assert!(lora_target_matches("proj", "q_proj"));
+        assert!(lora_target_matches("head", "lm_head"));
+        assert!(!lora_target_matches("q_proj", "k_proj"));
     }
 
     #[test]

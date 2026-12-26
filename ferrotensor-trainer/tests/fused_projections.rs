@@ -80,8 +80,13 @@ fn loss_and_grads(gpu: &Gpu, model: &Lfm2Model) -> (f32, Vec<(String, Vec<f32>)>
     let loss = ferrotensor_trainer::masked_cross_entropy(&logits, target, &mask, &gpu.engine)
         .expect("loss");
     loss.tensor.backward(&gpu.engine);
+    (loss.value, lora_grads(gpu, model))
+}
+
+/// The gradient of every LoRA tensor of `model`, by name.
+fn lora_grads(gpu: &Gpu, model: &Lfm2Model) -> Vec<(String, Vec<f32>)> {
     let (names, params) = sorted_lora_params(model);
-    let grads = names
+    names
         .into_iter()
         .zip(params)
         .map(|(name, t)| {
@@ -92,8 +97,64 @@ fn loss_and_grads(gpu: &Gpu, model: &Lfm2Model) -> (f32, Vec<(String, Vec<f32>)>
             let values = pollster::block_on(g.to_vec(&gpu.ctx)).expect("GPU readback");
             (name, values)
         })
-        .collect();
-    (loss.value, grads)
+        .collect()
+}
+
+/// The loss and every LoRA gradient of one batch through the padded pass
+/// (`forward_batch_head_rows`) or the packed one: two sequences of 12 and 7
+/// tokens, the second padded on the right with its last id as the trainer
+/// pads, and the next token as the target at every real position.
+fn batch_loss_and_grads(
+    gpu: &Gpu,
+    model: &Lfm2Model,
+    packed: bool,
+) -> (f32, Vec<(String, Vec<f32>)>) {
+    let seq = pattern_sequence();
+    let first = seq[..12].to_vec();
+    let mut second = seq[5..12].to_vec();
+    second.resize(12, seq[11]);
+    let rows = [&first[..], &second[..]];
+    let lens = [12, 7];
+    let head: Vec<u32> = (0..19).collect();
+    let targets: Vec<u32> = seq[1..13].iter().chain(&seq[6..13]).copied().collect();
+    let logits = if packed {
+        model
+            .forward_batch_head_rows_packed(&gpu.engine, (&rows, &lens), None, &head)
+            .expect("a padded batch packs")
+    } else {
+        model.forward_batch_head_rows(&gpu.engine, &rows, None, &head)
+    };
+    let mask = vec![1u8; head.len()];
+    let loss = ferrotensor_trainer::masked_cross_entropy(&logits, &targets, &mask, &gpu.engine)
+        .expect("loss");
+    loss.tensor.backward(&gpu.engine);
+    (loss.value, lora_grads(gpu, model))
+}
+
+/// Two models from `make` with the same non-zero adapters: the packed batch
+/// gives the padded batch's loss and LoRA gradients. Only the row counts of
+/// the products differ, which may change how their sums are blocked.
+fn assert_packed_trains_like_padded(gpu: &Gpu, what: &str, make: impl Fn() -> Lfm2Model) {
+    let padded = make();
+    let packed = make();
+    set_lora_b(gpu, &padded);
+    set_lora_b(gpu, &packed);
+    let (loss_padded, grads_padded) = batch_loss_and_grads(gpu, &padded, false);
+    let (loss_packed, grads_packed) = batch_loss_and_grads(gpu, &packed, true);
+    assert!(
+        (loss_packed - loss_padded).abs() <= 1e-5 * loss_padded.abs(),
+        "{what}: loss {loss_packed} packed vs {loss_padded} padded"
+    );
+    assert_eq!(grads_packed.len(), grads_padded.len(), "{what}");
+    for ((name, a), (_, b)) in grads_padded.iter().zip(&grads_packed) {
+        let largest = a.iter().fold(0f32, |m, v| m.max(v.abs()));
+        let diff = a.iter().zip(b).fold(0f32, |m, (x, y)| m.max((x - y).abs()));
+        assert!(largest > 0.0, "{what}: {name} has a zero gradient");
+        assert!(
+            diff <= 1e-4 * largest,
+            "{what}: {name} differs by {diff} (largest {largest})"
+        );
+    }
 }
 
 /// Every fused group of `model` with the adapters' `A` tensors it mirrors.
@@ -226,6 +287,30 @@ fn fused_projections_train_like_the_unfused_layers() {
     }
     let (bad, total) = mirror_mismatches(&gpu, &trainer_on.model);
     assert_eq!((bad, total), (0, LAYERS * 5), "mirrors after six steps");
+}
+
+#[test]
+#[ignore = "needs a GPU"]
+fn a_packed_batch_trains_like_the_padded_batch() {
+    let dir = TempDir::new("packed-train");
+    write_tiny_llama(dir.path());
+    let qwen3 = TempDir::new("packed-train-qwen3");
+    write_tiny_qwen3(qwen3.path());
+    let gpu = gpu();
+    let fused = || {
+        let mut model = build(&gpu, dir.path());
+        model
+            .enable_fused_projections(&gpu.engine, FusedMode::Force)
+            .expect("enable");
+        model
+    };
+    assert_packed_trains_like_padded(&gpu, "fused", fused);
+    assert_packed_trains_like_padded(&gpu, "fused, block checkpointing", || {
+        fused().with_block_checkpointing(true)
+    });
+    assert_packed_trains_like_padded(&gpu, "unfused", || build(&gpu, dir.path()));
+    // Per-head q and k norms keep a layer off the fused path.
+    assert_packed_trains_like_padded(&gpu, "Qwen3 norms", || build_model(&gpu, qwen3.path()));
 }
 
 #[test]

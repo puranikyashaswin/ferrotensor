@@ -1,5 +1,5 @@
-//! `ferrotensor chat`: a multi-turn ChatML conversation with a model, one
-//! user message per line of stdin.
+//! `ferrotensor chat`: a multi-turn conversation with a model in its chat
+//! template, one user message per line of stdin.
 
 use crate::{
     build_with_adapter, chat_tui, fuse_for_decode, generate_tokens, load_base, qwen4_run,
@@ -57,19 +57,19 @@ pub async fn run(args: ChatArgs) -> Result<()> {
     if let Some(input) = qwen4_run::detect(&args.model.model) {
         return qwen4_run::chat(args, input).await;
     }
-    if args.qwen4.read_ahead != ReadAheadArg::Off {
+    if args.qwen4.read_ahead() != ReadAheadArg::Off {
         return Err(unmet("--read-ahead is for qwen4_moe models only"));
+    }
+    if args.qwen4.fast {
+        return Err(unmet("--fast is for qwen4_moe models only"));
     }
     let base = load_base(&args.model, KernelTiming::Off).await?;
     let tokenizer = &base.tokenizer;
-    if !["<|im_start|>", "<|im_end|>"]
-        .iter()
-        .all(|token| tokenizer.vocab.contains_key(*token))
-    {
+    let Some(template) = tokenizer.chat_template() else {
         return Err(unmet(
-            "chat supports ChatML models only for now: the tokenizer has no <|im_start|> and <|im_end|> tokens; use generate --raw",
+            "chat found no supported chat template (ChatML, Llama 3, Zephyr or Mistral) in the tokenizer; use generate --raw",
         ));
-    }
+    };
     let mut model = build_with_adapter(&base, args.lora.as_deref())?;
     fuse_for_decode(&base, &mut model)?;
     let mut sampler = args.sampling.sampler()?;
@@ -117,7 +117,7 @@ pub async fn run(args: ChatArgs) -> Result<()> {
             }
             said_dropped = true;
         }
-        let prompt = Prompt::chatml(&base.tokenizer, &base.config, prompt_ids);
+        let prompt = Prompt::for_template(&base.tokenizer, &base.config, template, prompt_ids);
         if args.rerun_conversation || cache.is_none() {
             cache = DecodeCache::new(
                 &base,
@@ -205,19 +205,23 @@ fn drop_oldest_exchanges(
     turns: &mut Vec<String>,
     budget: usize,
 ) -> Result<Option<()>> {
-    // Encodings of growing prefixes give the token count of the system turn
-    // and of each exchange; special tokens split ChatML turns, so the counts
-    // add up.
+    // Encodings of growing prefixes give the token count of each exchange;
+    // special tokens split turns, so the counts add up. They leave the system
+    // message out, whose own count comes from the new message alone: Mistral
+    // writes it before the last user turn, so it would move between prefixes.
+    let count = |system: Option<&str>, turns: &[String]| {
+        tokenizer
+            .encode_conversation(system, turns)
+            .map(|ids| ids.len())
+    };
     let ends = (0..turns.len()).step_by(2).chain([turns.len()]);
     let lens: Vec<usize> = ends
-        .map(|end| {
-            tokenizer
-                .encode_conversation(system, &turns[..end])
-                .map(|ids| ids.len())
-        })
+        .map(|end| count(None, &turns[..end]))
         .collect::<std::result::Result<_, _>>()?;
     let exchanges: Vec<usize> = lens.windows(2).map(|w| w[1].saturating_sub(w[0])).collect();
-    let Some(drop) = exchanges_to_drop(lens[0], &exchanges, budget) else {
+    let newest = &turns[turns.len().saturating_sub(1)..];
+    let system_len = count(system, newest)?.saturating_sub(count(None, newest)?);
+    let Some(drop) = exchanges_to_drop(lens[0] + system_len, &exchanges, budget) else {
         return Ok(None);
     };
     turns.drain(..2 * drop);
@@ -279,6 +283,37 @@ mod tests {
         Ok(())
     }
 
+    /// A byte-level tokenizer with Mistral's `<s>`, `</s>`, `[INST]` and
+    /// `[/INST]` as added tokens.
+    fn mistral_tokenizer() -> Result<Tokenizer> {
+        let mut json = ferrotensor_loader::tokenizer::byte_level_tokenizer_json();
+        let mut added = Vec::new();
+        for (id, content) in [(1, "<s>"), (2, "</s>"), (259, "[INST]"), (260, "[/INST]")] {
+            json["model"]["vocab"][content] = id.into();
+            added.push(serde_json::json!({
+                "id": id, "content": content, "single_word": false, "lstrip": false,
+                "rstrip": false, "normalized": false, "special": true
+            }));
+        }
+        json["added_tokens"] = serde_json::Value::Array(added);
+        let origin = std::path::Path::new("tokenizer.json");
+        Ok(Tokenizer::from_json_text(origin, &json.to_string(), None)?)
+    }
+
+    #[test]
+    fn a_mistral_system_message_stays_counted_after_a_drop() -> Result<()> {
+        let tokenizer = mistral_tokenizer()?;
+        let system = Some("answer in one word");
+        let all: Vec<String> = ["a one", "b", "c two", "d", "e"].map(String::from).into();
+        // One token less than the conversation without its first exchange.
+        let budget = tokenizer.encode_conversation(system, &all[2..])?.len() - 1;
+        let mut turns = all.clone();
+        drop_oldest_exchanges(&tokenizer, system, &mut turns, budget)?.ok_or("nothing fits")?;
+        assert_eq!(turns, all[4..]);
+        assert!(tokenizer.encode_conversation(system, &turns)?.len() <= budget);
+        Ok(())
+    }
+
     #[test]
     fn keeps_every_exchange_that_fits() {
         assert_eq!(exchanges_to_drop(10, &[30, 30, 20], 100), Some(0));
@@ -323,10 +358,10 @@ mod tests {
             "--seed",
             "3",
         ];
-        let defaults = (None, 0.7, 50, 0.9, None);
+        let defaults = (None, None, 50, 0.9, None);
         for command in ["generate", "chat"] {
             for (flags, want) in [
-                (&set[..], (Some(9), 0.5, 7, 0.8, Some(3))),
+                (&set[..], (Some(9), Some(0.5), 7, 0.8, Some(3))),
                 (&[][..], defaults),
             ] {
                 let args = ["ferrotensor", command, "--model", "m"].into_iter();

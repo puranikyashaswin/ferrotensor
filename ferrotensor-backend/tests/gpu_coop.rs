@@ -20,6 +20,8 @@ mod common;
 mod gpu_lock;
 
 use common::attention::{cpu_attention, cpu_attention_backward, cpu_attention_lse};
+use ferrotensor_backend::q4::{self, Q4Group};
+use ferrotensor_backend::q8;
 use ferrotensor_backend::{
     AttentionOptions, ComputeEngine, CoopConfig, CoopTile, Epilogue, MatmulPath, UnifiedTensor,
     WgpuContext,
@@ -1964,6 +1966,164 @@ fn weight_gradient_on_coop_rounds_dy_to_f16_and_loses_tiny_values() {
                 want,
                 "dW[{i}, {j}] (an f32 product would give {:e} for 2e-8)",
                 k as f32 * 2e-8
+            );
+        }
+    }
+}
+
+/// `alpha * a[M, K] @ w[K, N] + beta * old` in f64 from `a` and `w` rounded to
+/// f16 as the kernel stages them, and for each output the bound of the f32
+/// sums and epilogue that `FERROTENSOR_COOP_QUANT` documents.
+fn f16_contract(
+    a: &[f32],
+    w: &[f32],
+    old: &[f32],
+    dims: (usize, usize, usize),
+    ep: Epilogue,
+) -> (Vec<f64>, Vec<f64>) {
+    let (a, w) = (f16_round(a), f16_round(w));
+    let abs = |x: &[f32]| x.iter().map(|v| v.abs()).collect::<Vec<_>>();
+    let sums = cpu_matmul(&a, &w, dims);
+    let sizes = cpu_matmul(&abs(&a), &abs(&w), dims);
+    let steps = (dims.1 + 2) as f64 * (-24f64).exp2();
+    let gamma = steps / (1.0 - steps);
+    let (alpha, beta) = (f64::from(ep.alpha), f64::from(ep.beta));
+    let want = sums
+        .iter()
+        .zip(old)
+        .map(|(&sum, &o)| alpha * sum + beta * f64::from(o))
+        .collect();
+    let bound = sizes
+        .iter()
+        .zip(old)
+        .map(|(&size, &o)| gamma * (alpha.abs() * size + (beta * f64::from(o)).abs()))
+        .collect();
+    (want, bound)
+}
+
+fn assert_within_contract(label: &str, got: &[f32], (want, bound): &(Vec<f64>, Vec<f64>)) {
+    assert_eq!(got.len(), want.len(), "{label}");
+    for (i, ((&g, &w), &b)) in got.iter().zip(want).zip(bound).enumerate() {
+        assert!(
+            (f64::from(g) - w).abs() <= b,
+            "{label} element {i}: got {g}, want {w} within {b:e}"
+        );
+    }
+}
+
+/// The shapes of the 4-bit and 8-bit kernel tests.
+const QUANT_SHAPES: [(usize, usize, usize); 4] = [
+    (32, 64, 64),   // aligned to 8, multiples of 16
+    (37, 72, 80),   // unaligned M, K and N multiples of 8
+    (25, 45, 53),   // unaligned M, K, N (the one-value loader)
+    (130, 128, 96), // several tiles of rows
+];
+
+// The bound must be tight enough to tell the rounded weight from the weight
+// the f32 kernels use, or the kernel tests below would prove less than they
+// say.
+#[test]
+fn the_f16_reference_differs_from_the_unrounded_one() {
+    let (m, k, n) = QUANT_SHAPES[0];
+    let a = f16_round(&rand_vec(m * k, 900));
+    let old = vec![0.0; m * n];
+    let data = rand_vec(k * n, 920);
+    let q4_words = q4::quantize(&data, k, n, Q4Group::DEFAULT).unwrap();
+    let q8_words = q8::quantize(&data, k, n).unwrap();
+    for w in [
+        q4::dequantize(&q4_words, k, n, Q4Group::DEFAULT),
+        q8::dequantize(&q8_words, k, n),
+    ] {
+        let (want, bound) = f16_contract(&a, &w, &old, (m, k, n), Epilogue::STORE);
+        let unrounded = cpu_matmul(&a, &w, (m, k, n));
+        assert!(want
+            .iter()
+            .zip(&unrounded)
+            .zip(&bound)
+            .any(|((x, y), b)| (x - y).abs() > *b));
+    }
+}
+
+#[test]
+#[ignore = "needs a GPU; run with --ignored --test-threads=1"]
+fn coop_q4_matches_the_f16_reference_across_layouts_groups_and_shapes() {
+    let Some((_lock, g)) =
+        coop_gpu("coop_q4_matches_the_f16_reference_across_layouts_groups_and_shapes")
+    else {
+        return;
+    };
+    let ep = Epilogue {
+        alpha: 0.75,
+        beta: 0.25,
+    };
+    for (seed, &(m, k, n)) in QUANT_SHAPES.iter().enumerate() {
+        let a = f16_round(&rand_vec(m * k, 900 + seed as u64));
+        let a_t = UnifiedTensor::new(&g.ctx, &a, &[m, k]);
+        let old = rand_vec(m * n, 950 + seed as u64);
+        for &group_size in &Q4Group::SIZES {
+            let group = Q4Group::new(group_size).unwrap();
+            for transposed_b in [false, true] {
+                // The stored weight is `[rows, cols]`; the product reads it
+                // or its transpose as `[K, N]`.
+                let (rows, cols) = if transposed_b { (n, k) } else { (k, n) };
+                let data = rand_vec(k * n, 920 + seed as u64 + group_size as u64);
+                let words = q4::quantize(&data, rows, cols, group).unwrap();
+                let b_t =
+                    UnifiedTensor::from_q4_words(&g.ctx, &words, [rows, cols], group).unwrap();
+                let stored = q4::dequantize(&words, rows, cols, group);
+                let w = if transposed_b {
+                    transpose(&stored, rows, cols)
+                } else {
+                    stored
+                };
+                let out = UnifiedTensor::new(&g.ctx, &old, &[m, n]);
+                g.engine
+                    .matmul_coop_into(&g.ctx, transposed_b, [&a_t, &b_t, &out], ep)
+                    .unwrap();
+                assert_within_contract(
+                    &format!("q4 G={group_size} {m}x{k}x{n} transposed_b={transposed_b}"),
+                    &pollster::block_on(out.to_vec(&g.ctx)).unwrap(),
+                    &f16_contract(&a, &w, &old, (m, k, n), ep),
+                );
+            }
+        }
+    }
+}
+
+#[test]
+#[ignore = "needs a GPU; run with --ignored --test-threads=1"]
+fn coop_q8_matches_the_f16_reference_across_layouts_and_shapes() {
+    let Some((_lock, g)) = coop_gpu("coop_q8_matches_the_f16_reference_across_layouts_and_shapes")
+    else {
+        return;
+    };
+    let ep = Epilogue {
+        alpha: 0.75,
+        beta: 0.25,
+    };
+    for (seed, &(m, k, n)) in QUANT_SHAPES.iter().enumerate() {
+        let a = f16_round(&rand_vec(m * k, 1000 + seed as u64));
+        let a_t = UnifiedTensor::new(&g.ctx, &a, &[m, k]);
+        let old = rand_vec(m * n, 1050 + seed as u64);
+        for transposed_b in [false, true] {
+            let (rows, cols) = if transposed_b { (n, k) } else { (k, n) };
+            let data = rand_vec(k * n, 1020 + seed as u64);
+            let words = q8::quantize(&data, rows, cols).unwrap();
+            let b_t = UnifiedTensor::from_q8_words(&g.ctx, &words, [rows, cols]).unwrap();
+            let stored = q8::dequantize(&words, rows, cols);
+            let w = if transposed_b {
+                transpose(&stored, rows, cols)
+            } else {
+                stored
+            };
+            let out = UnifiedTensor::new(&g.ctx, &old, &[m, n]);
+            g.engine
+                .matmul_coop_into(&g.ctx, transposed_b, [&a_t, &b_t, &out], ep)
+                .unwrap();
+            assert_within_contract(
+                &format!("q8 {m}x{k}x{n} transposed_b={transposed_b}"),
+                &pollster::block_on(out.to_vec(&g.ctx)).unwrap(),
+                &f16_contract(&a, &w, &old, (m, k, n), ep),
             );
         }
     }

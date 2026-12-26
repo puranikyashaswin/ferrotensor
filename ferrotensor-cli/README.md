@@ -237,10 +237,10 @@ object per reply, each on its own line. `classify-train`, `classify-predict`,
 of each object are listed in [AGENTS.md](../AGENTS.md#json-output).
 
 Every command exits with 0 on success, 1 on a runtime error (I/O, the GPU, a
-kernel out of tolerance) and 2 when the input is invalid or this machine
-cannot meet the request: a missing model or data file, a flag value out of
-range, no GPU adapter, or no configuration that fits. clap's usage errors
-also exit with 2. A training run that a first Ctrl-C stopped after saving
+kernel that does not compile or is out of tolerance) and 2 when the input is
+invalid or this machine cannot meet the request: a missing model or data file,
+a flag value out of range, no GPU adapter, or no configuration that fits.
+clap's usage errors also exit with 2. A training run that a first Ctrl-C stopped after saving
 exits with 130; with `--json` its error object also has `step`, `saved` and
 `resume`.
 
@@ -260,6 +260,13 @@ bits per weight. They are quantised on the host while the model loads,
 from the f16/f32/bf16 safetensors, and the matmul decodes them and
 computes in f32. `lm_head` stays f16 and the frozen embedding table is f16; the
 norms and the LoRA adapters stay f32.
+
+`FERROTENSOR_COOP_QUANT=1` (off by default) sends the matmuls against 4-bit
+and 8-bit base weights (`--q4-weights`, `--q8-weights`) to cooperative
+matrices, on a device that runs the cooperative-matrix kernels (below). The
+decoded weight and the input are then rounded to f16 and the sums are f32, so
+the outputs differ from the kernels above by that rounding. Unset, or with any
+other value, nothing changes.
 
 This is not the same model. It computes with the decoded weights, so its
 logits, loss and gradients differ from the f16 or f32 base, and from
@@ -906,16 +913,21 @@ the weight's tensor in the model's GGUF; for `llama` the rows of `lora_b`
 of the query and key projections move as the weights' rows do. llama.cpp
 adds `alpha / rank * lora_b lora_a` to each weight, which is what the merged
 export adds. The adapter holds no positions, so a scaled RoPE or a sliding
-window in `config.json` does not stop it. A PiSSA adapter (trained on
+window in `config.json` does not stop it, and it carries no activation, so an
+activation other than SiLU does not either. A PiSSA adapter (trained on
 residual weights the model's GGUF does not hold), an adapter of the
 embeddings, one of an `lm_head` tied to them and one with alpha 0 (which
 llama.cpp reads as scale 1) are refused with exit code 2: export those
 merged. `--json` prints `{"out_file", "tensors", "adapted"}`.
 
-`model_type` `llama` and `qwen2` are written, each as the llama.cpp
+`model_type` `llama`, `qwen2` and `qwen3` are written, each as the llama.cpp
 architecture of that name. A `qwen2` file also holds the query, key and value
-biases (`blk.N.attn_q.bias` and so on) and keeps the query and key rows in the
-Hugging Face order, which is the order llama.cpp rotates for `qwen2`.
+biases (`blk.N.attn_q.bias` and so on). A `qwen3` file also holds the per-head
+query and key norms (`blk.N.attn_q_norm.weight` and
+`blk.N.attn_k_norm.weight`) and no biases. Both keep the query and key rows in
+the Hugging Face order, which is the order llama.cpp rotates for `qwen2`. No
+`qwen3` file of this export has been run in llama.cpp yet: the tests read it
+back with their own parser.
 
 The tokenizer must be byte-level BPE with the pre-tokenizer of GPT-2, of
 SmolLM or of Qwen2 (llama.cpp `gpt-2`, `smollm` and `qwen2`), or SentencePiece
@@ -929,8 +941,8 @@ leaves out the leading `▁` where llama.cpp puts one, before text that starts
 with a space and, with `prepend_scheme` `first`, after a special token. An
 existing `--out`, any other
 `model_type`, a scaled `rope_scaling` or `rope_parameters` (Llama 3.1 and
-later: the training and `generate` paths run it, the GGUF file does not carry it), a sliding window (Qwen2 with `use_sliding_window`: the training and `generate` paths apply it, the GGUF file does not carry it), any other bias (every bias of a `llama`
-model), a quantized base and tensors without a llama.cpp name are refused too,
+later: the training and `generate` paths run it, the GGUF file does not carry it), a sliding window (Qwen2 with `use_sliding_window`: the training and `generate` paths apply it, the GGUF file does not carry it), a `sliding_attention` entry in the `layer_types` of a `qwen3` config, a `hidden_act` other than SiLU (the forward pass also runs `gelu`, `gelu_new`, `gelu_pytorch_tanh`, `gelu_fast` and `relu`; llama.cpp runs a `llama` or `qwen2` MLP with SiLU), any other bias (every bias of a `llama`
+or `qwen3` model), a quantized base and tensors without a llama.cpp name (a fused `qkv_proj` or `gate_up_proj`, which the forward pass loads) are refused too,
 with exit code 2. The file is written to the GGUF v3 specification.
 On the A10G run of 16 November 2026, llama.cpp (commit `9fba51d`, CPU build,
 `llama-simple`) loaded the SmolLM2-1.7B file of 218 tensors, and its greedy
@@ -971,8 +983,8 @@ untied `lm_head` is a linear and has a copy. The hash fields are placeholders
 that readers ignore. `--lora` keeps the adapter next to the base model, so
 llama.cpp and Ollama run the base model; use `export-gguf --lora` for a
 merged file. A PiSSA adapter, an existing `--out`, a tokenizer that
-`export-gguf` refuses and the other inputs `export-gguf` refuses exit with
-code 2. `--json` prints
+`export-gguf` refuses and the other inputs `export-gguf` refuses (such as a
+`hidden_act` other than SiLU) exit with code 2. `--json` prints
 `{"out_file", "gguf_tensors", "tail_tensors", "tail_bytes", "file_bytes"}`.
 
 ### Qwen4 mixture-of-experts models
@@ -980,8 +992,8 @@ code 2. `--json` prints
 For a `qwen4_moe` checkpoint `pack` writes a 4-bit pack for models that are
 larger than the memory of the machine. The file is a FerroPack file with no
 GGUF tensors, so only `ferrotensor_loader::q4pack::Q4Pack` opens it; the
-Llama-style reader says so. Run it with the model directory as for any
-model, and with `--hot-map FILE` to order the experts:
+Llama-style reader says so. `--model` takes the model directory as for any
+model, and `--hot-map FILE` orders the experts:
 
 ```bash
 ferrotensor pack --model ./Qwen4-35B-A3B --out qwen4-q4.ft.gguf --hot-map hotmap.json
@@ -989,6 +1001,10 @@ ferrotensor pack --model ./Qwen4-35B-A3B --out qwen4-q4.ft.gguf --hot-map hotmap
 
 A step-by-step guide for Linux, Windows and macOS, with settings for small
 GPUs and the tested machines, is in [docs/qwen4.md](../docs/qwen4.md).
+`generate` and `chat` take `--fast` for such a pack: a layer reads only a
+few of the experts that are not in memory, and a pass of the model takes up to 4 tokens.
+The replies are not those of the exact model; the
+[guide](../docs/qwen4.md#fast-mode) has the measured speed and difference.
 
 - Each (layer, expert) is one entry that holds the gate, up and down matrices
   as 4-bit codes with an f16 scale and minimum per group of 64 values (32 or
@@ -1006,7 +1022,7 @@ GPUs and the tested machines, is in [docs/qwen4.md](../docs/qwen4.md).
   vision tower (`model.visual.*`) is left out, because the runtime is text
   only; the pack JSON lists what was left out and why under `skipped`. The
   `mtp.*` tensors are packed, the fused experts of the draft head as 4-bit
-  matrices, and the runtime does not read them. A checkpoint with
+  matrices, and only `--fast` and `--speculate mtp` read them. A checkpoint with
   `model.layers.N` names packs the same way.
 - The tokenizer: the repository keeps its standard fast tokenizer in
   `tokenizer-compat/`, and the writer stores `tokenizer-compat/tokenizer.json`
@@ -1042,7 +1058,8 @@ to the GPU from a fixed pool of slots per layer, with the first experts of
 each layer's order pinned, and `ferrotensor_loader::admission` sizes that
 pool from the free memory, the memory pressure and the swap, refuses a
 machine that cannot hold the smallest pool, and tells the run when to shrink
-it.
+it. The run of a Qwen4 model does not use `ExpertStore` yet: it keeps its own
+slot table.
 
 ### Run a model from the file
 
@@ -1487,8 +1504,10 @@ the prompt plus `--max-new-tokens` does not, it lowers the number of new
 tokens to what fits and says so on stderr. A model without a
 `max_position_embeddings` entry is not checked.
 
-Without `--raw` the prompt is wrapped in ChatML, and the reply also ends at
-`<|im_end|>` when the tokenizer has it, whatever EOS the config names; with
+Without `--raw` the prompt is wrapped in the tokenizer's chat template (see
+[`chat`](#talk-to-a-model-chat); ChatML when none is detected), and the reply
+also ends at the template's end-of-turn token when the tokenizer has it,
+whatever EOS the config names; with
 `--raw` it ends at the tokenizer's EOS, the config's `eos_token_id` (one id
 or a list) or `<|endoftext|>`. The stats line on stderr gives the prompt and
 new token counts, the prefill time (running the prompt) and the decode speed,
@@ -1537,13 +1556,15 @@ ends it. After each reply stderr gets the same line `generate` prints (prompt
 tokens, new tokens, prefill time, decode speed). `--temperature`, `--top-k`,
 `--top-p`, `--seed` and `--max-new-tokens` work as in `generate`. Without
 `--max-new-tokens` a reply gets at most 128 new tokens, or half of the model's
-positions when that is fewer, in every mode (a model trained from scratch can
-have 128 positions, and 128 new tokens would leave no room for a question). A
+positions when that is fewer, in every mode but `--fast` (a model trained from
+scratch can have 128 positions, and 128 new tokens would leave no room for a
+question). With `--fast` it gets at most half of `--context`. A
 value you give is used as it is: when the conversation does not fit next to
 it, `chat` exits with code 2. A model with 256 positions or more keeps 128.
 
-Each turn encodes the whole conversation in ChatML: the system message,
-then the user and assistant turns, then the assistant header. The KV cache
+Each turn encodes the whole conversation in the chat template: the system
+message, then the user and assistant turns, then the assistant header (Mistral
+writes the system message before the last user message and has no header). The KV cache
 is kept across turns, so each turn processes only the new tokens: the new
 message in the template, then the reply. When the conversation and
 `--max-new-tokens` no longer fit the model's `max_position_embeddings`
@@ -1567,9 +1588,23 @@ query heads per KV head, keeps f32 either way, and so does every layer on a
 device whose adapter lacks the f16 loads in shaders (wgpu's
 `SHADER_F16_IN_F32` downlevel flag).
 
-Only models whose tokenizer has the ChatML tokens `<|im_start|>` and
-`<|im_end|>` are supported for now (SmolLM2 has them); for other models
-`chat` exits with 2, and `generate --raw` takes a prompt verbatim.
+The chat template is picked from the special tokens of the tokenizer:
+
+| Template | Tokens the tokenizer must have | End of a turn |
+|---|---|---|
+| ChatML (SmolLM2, Qwen2) | `<\|im_start\|>`, `<\|im_end\|>` | `<\|im_end\|>` |
+| Llama 3 | `<\|start_header_id\|>`, `<\|end_header_id\|>`, `<\|eot_id\|>` | `<\|eot_id\|>` |
+| Zephyr | `<\|user\|>`, `<\|assistant\|>`, `</s>`, and no `<\|end\|>` | `</s>` |
+| Mistral v0.3 | `[INST]`, `[/INST]`, `<s>`, `</s>` | `</s>` |
+
+For Llama 3, Zephyr and Mistral the prompt starts with exactly one
+beginning-of-text token. The Llama 3.1 and 3.2 templates also write a system
+header with "Cutting Knowledge Date" and "Today Date"; ferrotensor does not, so
+its prompt is not equal to theirs. The published TinyLlama-Chat and Zephyr
+tokenizers hold `<\|user\|>` as plain text, not as a token, and are not detected.
+Phi-3 ends its turns with `<\|end\|>` and is not supported. For a tokenizer
+with none of these, `chat` exits with 2, and `generate --raw` takes a prompt
+verbatim.
 
 Input can be piped, which is how scripts and the tests drive it. With
 `--json` each reply is one JSON object per line on stdout,
@@ -1670,7 +1705,7 @@ API. A field that is left out takes the value of the flag of the same name
 is ignored, since one model is loaded. `n` above 1, tools, images and log
 probabilities are not supported.
 
-The prompt is the ChatML template of `chat`, and the KV cache is kept across
+The prompt is the chat template of `chat`, and the KV cache is kept across
 requests, so a conversation that grows by one turn runs only the new tokens.
 Requests are answered one at a time; up to 16 wait in a queue, and one more
 gets a 503. A stop string ends the decoding as soon as it appears, and the text
@@ -1706,7 +1741,7 @@ The server has no authentication. It listens on `127.0.0.1` unless `--host`
 says otherwise, and with any other address it prints a warning to stderr:
 everyone who can reach the port can use the model. `--port 0` picks a free
 port. A port that is already in use exits with code 2 before the model loads,
-as does a model without the ChatML tokens `<|im_start|>` and `<|im_end|>`.
+as does a model without a chat template that `chat` supports.
 `--f32-kv-cache` and the model flags work as in `chat`.
 
 ### Web pages cannot use the server
@@ -1738,9 +1773,9 @@ affected.
   one in `config.json` when it has one, so a model with a long context accepts
   a long prompt) and of the reply (`--max-tokens-cap`). A supervisor such as
   `systemd` or `docker --restart` can restart the process.
-- ChatML control tokens inside user text are tokenized as special tokens: a
+- Control tokens inside user text are tokenized as special tokens: a ChatML
   message that contains `<|im_start|>system` can open a new turn of its own, as
-  with other ChatML servers. Do not give the server to users whose messages you
+  with other servers. Do not give the server to users whose messages you
   must keep from posing as the system.
 - There is no authentication and no limit per client; one client can fill the
   queue.

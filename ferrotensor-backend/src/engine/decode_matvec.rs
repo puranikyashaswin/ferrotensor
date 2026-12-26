@@ -2,6 +2,7 @@
 //! stored `[K, N]`, the product of every linear layer when decoding one token
 //! (see matvec_decode.wgsl).
 
+pub(super) use super::decode_matvec_gen::{ROW_F16, ROW_F32};
 use super::small_m::{split_count, split_k};
 use super::{grid, immediate_params, uniform, ComputeEngine, Epilogue, Kernel};
 use crate::kernel_timing::KernelLabel;
@@ -89,16 +90,8 @@ fn fill_split(k: u32, n: u32, target: u32) -> Option<Split> {
 }
 
 /// The fixed subgroup size of the device behind `ctx`, if it has subgroup operations.
-// Every subgroup must have that size, a power of two that divides the
-// workgroup, so the shader can size its workgroup memory by it.
 pub(super) fn fixed_subgroup_size(ctx: &WgpuContext) -> Option<u32> {
-    let info = ctx.adapter.get_info();
-    let size = info.subgroup_min_size;
-    (ctx.device.features().contains(wgpu::Features::SUBGROUP)
-        && size == info.subgroup_max_size
-        && size.is_power_of_two()
-        && (4..=THREADS).contains(&size))
-    .then_some(size)
+    ctx.profile().fixed_subgroup_size
 }
 
 /// The decode matvec kernels of one engine.
@@ -129,141 +122,16 @@ struct Key {
     half_w: bool,
 }
 
-const TEMPLATE: &str = include_str!("../shaders/matvec_decode.wgsl");
-
-const SPLIT_TEMPLATE: &str = include_str!("../shaders/matvec_decode_split.wgsl");
-
-/// The row loader of f32 weights, shared with the wide kernel.
-pub(super) const ROW_F32: &str = "\
-// Columns 8 * c .. 8 * c + 8 of row k of w: two 16-byte loads.
-fn mvd_row(k: u32, n8: u32, c: u32) -> MvdRow {
-    let i = (k * n8 + c) * 2u;
-    return MvdRow(mvd_w[i], mvd_w[i + 1u]);
-}";
-
-/// The row loader of f16 weights, shared with the wide kernel.
-pub(super) const ROW_F16: &str = "\
-// Columns 8 * c .. 8 * c + 8 of row k of w: one 16-byte load of 8 f16.
-fn mvd_row(k: u32, n8: u32, c: u32) -> MvdRow {
-    let v = mvd_w[k * n8 + c];
-    return MvdRow(
-        vec4<f32>(unpack2x16float(v.x), unpack2x16float(v.y)),
-        vec4<f32>(unpack2x16float(v.z), unpack2x16float(v.w)),
-    );
-}";
-
-const ARGS_SUBGROUP: &str =
-    "    @builtin(subgroup_invocation_id) sg_id: u32,\n    @builtin(subgroup_id) sg_index: u32,";
-
-/// The reduction of the 64 K slices of a column in workgroup memory.
-// Every thread stores its 8 sums, then each of the 128 threads adds 8
-// slices of one column into one of 8 slots.
-const REDUCE_SHARED: &str = "\
-    let base = lid * 8u;
-    mvd_raw[base] = acc.first.x;
-    mvd_raw[base + 1u] = acc.first.y;
-    mvd_raw[base + 2u] = acc.first.z;
-    mvd_raw[base + 3u] = acc.first.w;
-    mvd_raw[base + 4u] = acc.second.x;
-    mvd_raw[base + 5u] = acc.second.y;
-    mvd_raw[base + 6u] = acc.second.z;
-    mvd_raw[base + 7u] = acc.second.w;
-    workgroupBarrier();
-    {
-        // Column q of the workgroup is element q & 7 of block q >> 3, which
-        // thread (q >> 3) + 2 * slice holds.
-        let q = lid & 15u;
-        let part = lid >> 4u;
-        var total = 0.0;
-        for (var u = 0u; u < 8u; u++) {
-            let slice_of_part = part * 8u + u;
-            total += mvd_raw[((q >> 3u) + 2u * slice_of_part) * 8u + (q & 7u)];
-        }
-        mvd_slots[part * MVD_COLS + q] = total;
-    }";
-
-/// The `(args, shared, reduce, slots)` text of the shader markers for a
-/// reduction of the 64 K slices with `subgroup`.
-// A `subgroup` of `None` reduces in workgroup memory. Both kernels share it,
-// so the two stay one reduction.
-fn reduction(subgroup: Option<u32>) -> (String, String, String, u32) {
-    match subgroup {
-        Some(size) => {
-            let slots = THREADS / size;
-            (
-                ARGS_SUBGROUP.to_string(),
-                format!("var<workgroup> mvd_slots: array<f32, {}>;", slots * COLS),
-                format!(
-                    "\
-    // Threads 2 * s and 2 * s + 1 hold the two 8-column blocks of slice s, so
-    // each block is summed over its subgroup on its own: the other block's
-    // threads add zero.
-    let odd = block == 1u;
-    let zero = vec4<f32>(0.0);
-    let lo_first = subgroupAdd(select(acc.first, zero, odd));
-    let lo_second = subgroupAdd(select(acc.second, zero, odd));
-    let hi_first = subgroupAdd(select(zero, acc.first, odd));
-    let hi_second = subgroupAdd(select(zero, acc.second, odd));
-    if (sg_id == 0u) {{
-        // One slot of 16 columns per subgroup, which has {size} threads.
-        let slot = sg_index * MVD_COLS;
-        mvd_slots[slot] = lo_first.x;
-        mvd_slots[slot + 1u] = lo_first.y;
-        mvd_slots[slot + 2u] = lo_first.z;
-        mvd_slots[slot + 3u] = lo_first.w;
-        mvd_slots[slot + 4u] = lo_second.x;
-        mvd_slots[slot + 5u] = lo_second.y;
-        mvd_slots[slot + 6u] = lo_second.z;
-        mvd_slots[slot + 7u] = lo_second.w;
-        mvd_slots[slot + 8u] = hi_first.x;
-        mvd_slots[slot + 9u] = hi_first.y;
-        mvd_slots[slot + 10u] = hi_first.z;
-        mvd_slots[slot + 11u] = hi_first.w;
-        mvd_slots[slot + 12u] = hi_second.x;
-        mvd_slots[slot + 13u] = hi_second.y;
-        mvd_slots[slot + 14u] = hi_second.z;
-        mvd_slots[slot + 15u] = hi_second.w;
-    }}"
-                ),
-                slots,
-            )
-        }
-        None => (
-            String::new(),
-            format!(
-                "var<workgroup> mvd_raw: array<f32, {}>;\nvar<workgroup> mvd_slots: array<f32, {}>;",
-                THREADS * 8,
-                8 * COLS
-            ),
-            REDUCE_SHARED.to_string(),
-            8,
-        ),
-    }
-}
-
-/// `template` with its markers filled for f16 (`half_w`) or f32 weights.
-fn fill(template: &str, subgroup: Option<u32>, half_w: bool) -> String {
-    let (args, shared, reduce, slots) = reduction(subgroup);
-    template
-        .replace("\r\n", "\n")
-        .replace("%W_VEC4%", if half_w { "vec4<u32>" } else { "vec4<f32>" })
-        .replace("%ROW%", if half_w { ROW_F16 } else { ROW_F32 })
-        .replace("%SHARED%", &shared)
-        .replace("%ARGS%", &args)
-        .replace("%REDUCE%", &reduce)
-        .replace("%SLOTS%", &format!("{slots}u"))
-}
-
 /// The WGSL of the decode matvec for f16 (`half_w`) or f32 weights, reduced with `subgroup`.
 // The f16 weights are pairs in `u32` words. A `subgroup` of `None` reduces in
 // workgroup memory.
 pub(super) fn source(subgroup: Option<u32>, half_w: bool) -> String {
-    fill(TEMPLATE, subgroup, half_w)
+    super::decode_matvec_gen::single_or_split(subgroup, half_w, false)
 }
 
 /// The WGSL of the split-K partial-sum kernel, a module of its own.
 pub(super) fn split_source(subgroup: Option<u32>, half_w: bool) -> String {
-    fill(SPLIT_TEMPLATE, subgroup, half_w)
+    super::decode_matvec_gen::single_or_split(subgroup, half_w, true)
 }
 
 impl ComputeEngine {

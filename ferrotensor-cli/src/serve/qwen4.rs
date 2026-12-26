@@ -11,24 +11,24 @@ mod prompt_cache;
 mod template;
 
 use super::{
-    chunk_json, client_left, error_json, finish_reason, finish_stream, model_name, send_api_error,
-    send_json, start_listener, usage_json, write_done, write_event, ApiError, ApiResult,
-    ChatRequest, Defaults, Job, ReplyIds, ServeArgs, StopFilter, Template, REPLY_WRITE_TIMEOUT,
+    model_name, send_api_error, start_listener, ApiError, ApiResult, ChatRequest, Defaults,
+    IdGenerator, Job, JobSocket, ReplyIds, ReplyTransport, ServeArgs, Template,
+    CLIENT_CHECK_TOKENS,
 };
 use crate::qwen4_run::{self, build_run, ChatIds, Qwen4Input, Run, Watcher, CLOSING_TOKENS};
-use crate::{http, unmet, Result, Unmet};
+use crate::reply_text::stable_tail;
+use crate::{unmet, Result};
 use ferrotensor_backend::{ComputeEngine, WgpuContext};
 use ferrotensor_graph::qwen4::{Qwen4Model, Trace};
 use ferrotensor_loader::{Sampler, Tokenizer};
 use prompt_cache::{mib, system_block_end, PromptCache};
 use serde::Deserialize;
-use serde_json::{json, Value};
-use std::io::{self, Write};
-use std::net::{Shutdown, TcpListener, TcpStream};
+use std::io;
+use std::net::{TcpListener, TcpStream};
 use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
-use template::{Json, Piece, ReplyParser, ToolCall, CALL_CLOSE, CALL_OPEN};
+use template::{Json, Piece, ReplyParser, CALL_CLOSE, CALL_OPEN};
 
 pub(super) use template::Schemas;
 
@@ -123,19 +123,6 @@ fn plan_reuse(history: &[u32], ids: &[u32]) -> Reuse {
     }
 }
 
-/// The part of `text` after the first `emitted` bytes that is safe to send.
-///
-/// A character cut in the middle decodes to U+FFFD until its last byte
-/// arrives, so a replacement character at the end is held back.
-fn stable_tail(text: &str, emitted: usize) -> Option<&str> {
-    let stable = text.trim_end_matches('\u{FFFD}');
-    if stable.len() > emitted && stable.is_char_boundary(emitted) {
-        Some(&stable[emitted..])
-    } else {
-        None
-    }
-}
-
 /// Checks that a prompt of `prompt_len` tokens leaves room in a sequence of
 /// `positions` for one reply token and the end of its turn.
 ///
@@ -177,7 +164,7 @@ struct CallTags {
 /// Runs the server for a Qwen4 model until the process ends.
 ///
 /// # Errors
-/// [`Unmet`] for a flag the model does not support; the usual loading errors
+/// [`crate::Unmet`] for a flag the model does not support; the usual loading errors
 /// otherwise.
 pub(super) async fn run(args: ServeArgs, input: Qwen4Input, listener: TcpListener) -> Result<()> {
     if args.lora.is_some() {
@@ -239,14 +226,12 @@ pub(super) async fn run(args: ServeArgs, input: Qwen4Input, listener: TcpListene
         tags,
         eos: config.eos,
         positions,
-        prefill_chunk: args.qwen4.prefill_chunk,
+        prefill_chunk: args.qwen4.prefill_chunk(),
         history: Vec::new(),
         owes_closing: false,
         cache,
         cache_min: args.prompt_cache_min_tokens,
-        name: shared.name.clone(),
-        started: super::unix_now(),
-        counter: 0,
+        ids: IdGenerator::new(shared.name.clone()),
         timeout: Duration::from_secs(args.request_timeout),
     };
     while let Ok(job) = jobs.recv() {
@@ -282,9 +267,7 @@ struct Backend {
     cache: Option<PromptCache>,
     /// The shortest system message (in tokens) worth a file.
     cache_min: usize,
-    name: String,
-    started: u64,
-    counter: u64,
+    ids: IdGenerator,
     timeout: Duration,
 }
 
@@ -299,31 +282,26 @@ struct Generated {
     client_gone: bool,
 }
 
-/// Everything a reply writes to its connection.
+/// Adapts Qwen4's tool-call reply parser onto the shared OpenAI reply transport.
 struct Output<'a> {
-    stream: &'a mut TcpStream,
-    request: &'a ChatRequest,
-    ids: &'a ReplyIds,
+    transport: ReplyTransport<'a>,
     parser: ReplyParser,
-    filter: StopFilter,
-    /// The content of a reply that is not streamed.
-    text: String,
-    calls: Vec<(String, ToolCall)>,
-    write_error: Option<io::Error>,
 }
 
 impl<'a> Output<'a> {
-    fn new(stream: &'a mut TcpStream, request: &'a ChatRequest, ids: &'a ReplyIds) -> Self {
-        Self {
-            stream,
-            request,
-            ids,
+    fn open(
+        stream: &'a mut TcpStream,
+        request: &'a ChatRequest,
+        ids: ReplyIds,
+    ) -> io::Result<Self> {
+        Ok(Self {
+            transport: ReplyTransport::open(stream, request, ids)?,
             parser: ReplyParser::new(request.schemas.clone().unwrap_or_default()),
-            filter: StopFilter::new(&request.stop),
-            text: String::new(),
-            calls: Vec::new(),
-            write_error: None,
-        }
+        })
+    }
+
+    fn request(&self) -> &ChatRequest {
+        self.transport.request
     }
 
     /// Takes the next text of the reply.
@@ -336,132 +314,41 @@ impl<'a> Output<'a> {
         for piece in pieces {
             match piece {
                 Piece::Text(text) => {
-                    let sendable = self.filter.push(&text);
-                    self.content(&sendable);
+                    self.transport.push_text(&text);
                 }
-                // Nothing after a stop string reaches the client.
-                Piece::Call(_) if self.filter.stopped => {}
-                Piece::Call(call) => self.call(call),
+                Piece::Call(call) => {
+                    self.transport.push_tool_call(call.name, call.arguments);
+                }
             }
         }
     }
 
-    fn send(&mut self, event: &Value) {
-        if self.write_error.is_none() {
-            if let Err(e) = write_event(self.stream, event) {
-                self.write_error = Some(e);
-            }
-        }
-    }
-
-    fn content(&mut self, text: &str) {
-        if text.is_empty() {
-            return;
-        }
-        if self.request.stream {
-            self.send(&chunk_json(self.ids, &json!({"content": text}), None));
-        } else {
-            self.text.push_str(text);
-        }
-    }
-
-    fn call(&mut self, call: ToolCall) {
-        let index = self.calls.len();
-        let id = format!("{}_{index}", self.ids.id.replacen("chatcmpl-", "call_", 1));
-        if self.request.stream {
-            // One delta holds the name and all arguments, which clients
-            // accept: the arguments are known whole when the call closes.
-            let delta = json!({"tool_calls": [{
-                "index": index,
-                "id": id,
-                "type": "function",
-                "function": {"name": call.name, "arguments": call.arguments},
-            }]});
-            self.send(&chunk_json(self.ids, &delta, None));
-        }
-        self.calls.push((id, call));
-    }
-
-    /// Whether a stop string ended the reply.
     fn stopped(&self) -> bool {
-        self.filter.stopped
+        self.transport.stopped()
     }
 
-    /// Whether the client has gone: a write failed, or for a reply that is
-    /// not streamed the connection closed.
-    fn gone(&mut self) -> bool {
-        if self.write_error.is_some() {
-            return true;
-        }
-        !self.request.stream && client_left(self.stream)
+    fn has_write_error(&self) -> bool {
+        self.transport.has_write_error()
     }
 
-    /// Writes an SSE comment while the prompt runs; for a reply that is not
-    /// streamed there is nothing to send.
+    fn gone(&self) -> bool {
+        self.transport.client_gone()
+    }
+
     fn keep_alive(&mut self) {
-        if self.request.stream && self.write_error.is_none() {
-            let sent = self
-                .stream
-                .write_all(b": running the prompt\n\n")
-                .and_then(|()| self.stream.flush());
-            if let Err(e) = sent {
-                self.write_error = Some(e);
-            }
-        }
+        self.transport.keep_alive();
+    }
+
+    fn fail(self, err: &(dyn std::error::Error + 'static)) -> io::Result<()> {
+        self.transport.fail(err, false, true)
     }
 
     /// Ends the reply: what the parser held back, the finish reason, usage.
     fn finish(mut self, run: &Generated, max_new: usize) -> io::Result<()> {
         let pieces = self.parser.finish();
         self.deliver(pieces);
-        let tail = self.filter.finish();
-        if let Some(e) = self.write_error.take() {
-            return Err(e);
-        }
-        let reason = if self.calls.is_empty() {
-            finish_reason(
-                self.filter.stopped,
-                run.timed_out,
-                run.reply_tokens,
-                max_new,
-            )
-        } else {
-            "tool_calls"
-        };
-        if self.request.stream {
-            let usage = self
-                .request
-                .include_usage
-                .then_some((run.prompt_tokens, run.reply_tokens));
-            return finish_stream(self.stream, self.ids, &tail, reason, usage);
-        }
-        self.text.push_str(&tail);
-        let mut message = json!({"role": "assistant", "content": self.text});
-        if !self.calls.is_empty() {
-            if self.text.is_empty() {
-                message["content"] = Value::Null;
-            }
-            message["tool_calls"] = self
-                .calls
-                .iter()
-                .map(|(id, call)| {
-                    json!({
-                        "id": id,
-                        "type": "function",
-                        "function": {"name": call.name, "arguments": call.arguments},
-                    })
-                })
-                .collect();
-        }
-        let body = json!({
-            "id": self.ids.id,
-            "object": "chat.completion",
-            "created": self.ids.created,
-            "model": self.ids.model,
-            "choices": [{"index": 0, "message": message, "finish_reason": reason}],
-            "usage": usage_json(run.prompt_tokens, run.reply_tokens),
-        });
-        send_json(self.stream, 200, &[], &body)
+        self.transport
+            .finish(run.timed_out, run.prompt_tokens, run.reply_tokens, max_new)
     }
 }
 
@@ -469,31 +356,12 @@ impl Backend {
     /// Answers one request on its connection, closes the connection, then
     /// runs the closing tokens of the reply into the model state.
     fn answer(&mut self, job: Job) {
-        let Job {
-            request,
-            mut stream,
-        } = job;
-        if client_left(&stream) {
-            log::debug!("the client left before its request started");
-        } else if let Err(e) = stream.set_write_timeout(Some(REPLY_WRITE_TIMEOUT)) {
-            log::debug!("cannot set the write timeout: {e}");
-        } else if let Err(e) = self.reply(&request, &mut stream) {
-            log::debug!("the client did not take the reply: {e}");
-        }
-        if let Err(e) = stream.shutdown(Shutdown::Both) {
-            log::debug!("cannot close the connection: {e}");
+        if let Some(mut socket) = JobSocket::accept(job.stream) {
+            if let Err(e) = self.reply(&job.request, socket.stream_mut()) {
+                log::debug!("the client did not take the reply: {e}");
+            }
         }
         self.close_turn();
-    }
-
-    fn next_ids(&mut self) -> ReplyIds {
-        let n = self.counter;
-        self.counter += 1;
-        ReplyIds {
-            id: format!("chatcmpl-{:x}-{n}", self.started),
-            created: super::unix_now(),
-            model: self.name.clone(),
-        }
     }
 
     /// The model state after an error: empty.
@@ -626,7 +494,7 @@ impl Backend {
         deadline: Option<Instant>,
         out: &mut Output<'_>,
     ) -> Result<Generated> {
-        let request = out.request;
+        let request = out.request();
         let mut sampler = Sampler::new(
             request.temperature,
             request.top_k,
@@ -649,7 +517,7 @@ impl Backend {
                 0
             }
         };
-        let boundary = self.cache_boundary(out.request, ids);
+        let boundary = self.cache_boundary(out.request(), ids);
         if let (0, Some(end)) = (from, boundary) {
             from = self.load_prefix(&ids[..end]);
         }
@@ -737,7 +605,7 @@ impl Backend {
                 cancelled = true;
             } else if deadline.is_some_and(|at| Instant::now() >= at) {
                 run.timed_out = true;
-            } else if out.write_error.is_some()
+            } else if out.has_write_error()
                 || (reply.len().is_multiple_of(CLIENT_CHECK_TOKENS) && out.gone())
             {
                 run.client_gone = true;
@@ -770,29 +638,13 @@ impl Backend {
         // At least one token: `encode` kept room for it.
         let room = self.positions - ids.len() - CLOSING_TOKENS;
         let max_new = request.max_tokens.min(room);
-        let reply_ids = self.next_ids();
-        if request.stream {
-            http::write_event_stream_head(stream)?;
-            let role = json!({"role": "assistant", "content": ""});
-            write_event(stream, &chunk_json(&reply_ids, &role, None))?;
-        }
         let deadline = Instant::now().checked_add(self.timeout);
-        let mut out = Output::new(stream, request, &reply_ids);
+        let mut out = Output::open(stream, request, self.ids.next())?;
         let run = match self.generate(&ids, max_new, deadline, &mut out) {
             Ok(run) => run,
             Err(e) => {
                 self.reset_state();
-                if let Some(io_error) = out.write_error.take() {
-                    return Err(io_error);
-                }
-                let status = if e.is::<Unmet>() { 400 } else { 500 };
-                let error = ApiError::new(status, e.to_string());
-                eprintln!("request failed: {error:?}");
-                if request.stream {
-                    write_event(out.stream, &error_json(&error))?;
-                    return write_done(out.stream);
-                }
-                return send_api_error(out.stream, &error);
+                return out.fail(e.as_ref());
             }
         };
         let tokens_per_second = (run.reply_tokens > 0)
@@ -815,10 +667,6 @@ impl Backend {
     }
 }
 
-/// Reply tokens between two looks at the connection of a reply that is not
-/// streamed.
-const CLIENT_CHECK_TOKENS: usize = 16;
-
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
@@ -834,16 +682,6 @@ mod tests {
             seed: None,
             template: Template::Qwen4,
         }
-    }
-
-    #[test]
-    fn a_character_cut_in_the_middle_is_held_back() {
-        // "ab" and the first byte of an emoji decode to "ab" and U+FFFD.
-        assert_eq!(stable_tail("ab\u{FFFD}", 0), Some("ab"));
-        assert_eq!(stable_tail("ab\u{FFFD}", 2), None);
-        // The finished emoji follows once its last byte has arrived.
-        assert_eq!(stable_tail("ab\u{1F44B}", 2), Some("\u{1F44B}"));
-        assert_eq!(stable_tail("ab", 2), None);
     }
 
     #[test]

@@ -29,12 +29,6 @@ pub struct FlashAttention {
     num_heads: usize,
     head_dim: usize,
     causal: bool,
-    #[allow(dead_code)]
-    scale: f32,
-
-    // Optional: Use optimized multi-head kernel
-    #[allow(dead_code)]
-    use_multi_head_kernel: bool,
 }
 
 /// KV-Cache for efficient autoregressive generation
@@ -58,14 +52,11 @@ impl FlashAttention {
     /// * `causal` - Whether to apply causal masking (for autoregressive models)
     pub fn new(dim: usize, num_heads: usize, causal: bool) -> Self {
         let head_dim = dim / num_heads;
-        let scale = 1.0 / (head_dim as f32).sqrt();
         Self {
             dim,
             num_heads,
             head_dim,
             causal,
-            scale,
-            use_multi_head_kernel: num_heads > 1,
         }
     }
 
@@ -228,41 +219,6 @@ fn format_bytes(bytes: usize) -> String {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn test_memory_savings() {
-        let attn = FlashAttention::new(512, 8, true);
-        let savings = attn.memory_savings(2048);
-        assert!(savings.contains("x less memory"));
-        // head_dim 64: 512*64*4 = 128 KiB vs 512*512*4 = 1 MiB.
-        let attn = FlashAttention::new(512, 8, true);
-        assert_eq!(
-            attn.memory_savings(512),
-            "8.0x less memory (128.0 KiB vs 1.0 MiB per head for seq=512)"
-        );
-    }
-
-    #[test]
-    fn test_format_bytes() {
-        assert_eq!(format_bytes(0), "0 B");
-        assert_eq!(format_bytes(1023), "1023 B");
-        assert_eq!(format_bytes(1536), "1.5 KiB");
-        assert_eq!(format_bytes(3 * 1024 * 1024 * 1024), "3.0 GiB");
-    }
-
-    #[test]
-    fn test_creation() {
-        let attn = FlashAttention::new(768, 12, true);
-        assert_eq!(attn.dim, 768);
-        assert_eq!(attn.num_heads, 12);
-        assert_eq!(attn.head_dim, 64);
-        assert!(attn.causal);
-    }
-}
-
 // ============================================================================
 // GROUPED QUERY ATTENTION (GQA) - Used by Llama 3, Mistral, etc.
 // ============================================================================
@@ -291,6 +247,7 @@ mod tests {
 /// let gqa = GroupedQueryAttention::new(4096, 32, 8, true, 0.0);
 /// let output = gqa.forward(&q, &k, &v, None, &ctx, &engine);
 /// ```
+#[non_exhaustive]
 pub struct GroupedQueryAttention {
     /// Total hidden dimension
     pub dim: usize,
@@ -304,9 +261,6 @@ pub struct GroupedQueryAttention {
     pub num_groups: usize,
     /// Whether to use causal masking
     pub causal: bool,
-    /// Scaling factor for attention scores
-    #[allow(dead_code)]
-    scale: f32,
     /// Dropout probability (0.0 = no dropout)
     pub dropout_prob: f32,
     /// Dropout seed (default 0). The mask is a pure function of the seed,
@@ -345,7 +299,6 @@ impl GroupedQueryAttention {
 
         let head_dim = dim / num_heads;
         let num_groups = num_heads / num_kv_heads;
-        let scale = 1.0 / (head_dim as f32).sqrt();
 
         Self {
             dim,
@@ -354,7 +307,6 @@ impl GroupedQueryAttention {
             head_dim,
             num_groups,
             causal,
-            scale,
             dropout_prob,
             seed: 0,
             window: 0,
@@ -604,6 +556,7 @@ impl MultiQueryAttention {
 /// let swa = SlidingWindowAttention::new(768, 12, 4096, true);
 /// let output = swa.forward(&q, &k, &v, &ctx, &engine);
 /// ```
+#[non_exhaustive]
 pub struct SlidingWindowAttention {
     /// Total hidden dimension
     pub dim: usize,
@@ -615,8 +568,6 @@ pub struct SlidingWindowAttention {
     pub window_size: usize,
     /// Whether to use causal masking
     pub causal: bool,
-    #[allow(dead_code)]
-    scale: f32,
 }
 
 impl SlidingWindowAttention {
@@ -629,7 +580,6 @@ impl SlidingWindowAttention {
     /// * `causal` - Whether to apply causal masking
     pub fn new(dim: usize, num_heads: usize, window_size: usize, causal: bool) -> Self {
         let head_dim = dim / num_heads;
-        let scale = 1.0 / (head_dim as f32).sqrt();
 
         Self {
             dim,
@@ -637,7 +587,6 @@ impl SlidingWindowAttention {
             head_dim,
             window_size,
             causal,
-            scale,
         }
     }
 
@@ -764,5 +713,40 @@ impl std::fmt::Debug for SlidingWindowAttention {
             .field("window_size", &self.window_size)
             .field("causal", &self.causal)
             .finish()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_memory_savings() {
+        let attn = FlashAttention::new(512, 8, true);
+        let savings = attn.memory_savings(2048);
+        assert!(savings.contains("x less memory"));
+        // head_dim 64: 512*64*4 = 128 KiB vs 512*512*4 = 1 MiB.
+        let attn = FlashAttention::new(512, 8, true);
+        assert_eq!(
+            attn.memory_savings(512),
+            "8.0x less memory (128.0 KiB vs 1.0 MiB per head for seq=512)"
+        );
+    }
+
+    #[test]
+    fn test_format_bytes() {
+        assert_eq!(format_bytes(0), "0 B");
+        assert_eq!(format_bytes(1023), "1023 B");
+        assert_eq!(format_bytes(1536), "1.5 KiB");
+        assert_eq!(format_bytes(3 * 1024 * 1024 * 1024), "3.0 GiB");
+    }
+
+    #[test]
+    fn test_creation() {
+        let attn = FlashAttention::new(768, 12, true);
+        assert_eq!(attn.dim, 768);
+        assert_eq!(attn.num_heads, 12);
+        assert_eq!(attn.head_dim, 64);
+        assert!(attn.causal);
     }
 }

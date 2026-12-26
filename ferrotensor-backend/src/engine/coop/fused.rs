@@ -12,7 +12,7 @@ use super::super::matmul_fused::Resolved;
 use super::super::{grid, immediate_params, uniform, ComputeEngine, Kernel};
 use super::{
     epilogue, grid_fits, grouped_raster, loader, split_k, Coop, CoopConfig, CoopKey, EpilogueKind,
-    LoaderKind,
+    LoaderKind, WeightKind,
 };
 use crate::kernel_timing::KernelLabel;
 use crate::{UnifiedTensor, WgpuContext};
@@ -129,6 +129,29 @@ impl Coop {
 }
 
 impl ComputeEngine {
+    /// Whether [`matmul_fused_into`](Self::matmul_fused_into) runs an
+    /// `m x k x n` product on the cooperative-matrix kernel. A caller that
+    /// prepares an operand for that kernel alone asks first.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn matmul_fused_takes_coop(
+        &self,
+        (m, k, n): (usize, usize, usize),
+        transposed_b: bool,
+    ) -> bool {
+        let Some(coop) = self.coop.as_ref() else {
+            return false;
+        };
+        let (Ok(m), Ok(k), Ok(n)) = (u32::try_from(m), u32::try_from(k), u32::try_from(n)) else {
+            return false;
+        };
+        let fits = |t| coop.fits(t, transposed_b);
+        self.coop_matmul_active()
+            && coop
+                .planned_fused((m, k, n), transposed_b, fits)
+                .is_some_and(|c| grid_fits(c.tile, m, n, split_k(k, c.tile.bk, c.split).0))
+    }
+
     /// Records the fused product `r` on the cooperative-matrix kernel with the
     /// configuration the fused router picks, or the autotuner's.
     ///
@@ -213,6 +236,7 @@ impl ComputeEngine {
             transposed_b,
             a_vec4: r.a_vec4,
             b_vec8: b_row.is_multiple_of(8),
+            weight: WeightKind::F16,
             loader: r.loader,
             epilogue,
             grouped: grouped_raster(r.loader, transposed_b, tile, n),
@@ -302,7 +326,9 @@ impl ComputeEngine {
 #[cfg(test)]
 #[allow(clippy::expect_used, clippy::panic)]
 mod tests {
-    use super::super::{immediate_source, source, CoopKey, CoopTile, EpilogueKind, LoaderKind};
+    use super::super::{
+        immediate_source, source, CoopKey, CoopTile, EpilogueKind, LoaderKind, WeightKind,
+    };
     use super::{reduce_source, reference_source};
 
     /// Every loader and epilogue, including each count of sources and
@@ -351,6 +377,7 @@ mod tests {
                             transposed_b,
                             a_vec4,
                             b_vec8: true,
+                            weight: WeightKind::F16,
                             loader,
                             epilogue,
                             grouped: false,
@@ -461,6 +488,7 @@ mod tests {
             transposed_b: false,
             a_vec4: false,
             b_vec8: true,
+            weight: WeightKind::F16,
             loader,
             epilogue,
             grouped: false,

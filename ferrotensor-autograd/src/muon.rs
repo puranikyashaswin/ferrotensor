@@ -366,21 +366,29 @@ impl Optimizer for Muon {
         let OptimizerCheckpoint::AdamW(adamw) = self.adamw.save_state(ctx, named_params)? else {
             return None;
         };
-        let mut buffers = HashMap::new();
+        let mut entries: Vec<(&str, &UnifiedTensor)> = Vec::new();
         for (name, tensor) in named_params {
             let key = Arc::as_ptr(&tensor.data) as usize;
             if let Some(buffer) = self.buffers.get(&key) {
-                let data = pollster::block_on(buffer.to_vec(ctx))
-                    .expect("GPU device lost during readback");
-                buffers.insert(
-                    name.clone(),
+                entries.push((name.as_str(), buffer));
+            }
+        }
+        let tensors: Vec<&UnifiedTensor> = entries.iter().map(|&(_, b)| b).collect();
+        let datas = pollster::block_on(UnifiedTensor::read_many(ctx, &tensors))
+            .expect("GPU device lost during readback");
+        let buffers = entries
+            .into_iter()
+            .zip(datas)
+            .map(|((name, buffer), data)| {
+                (
+                    name.to_owned(),
                     OptimizerTensorState {
                         shape: buffer.shape.clone(),
                         data,
                     },
-                );
-            }
-        }
+                )
+            })
+            .collect();
         Some(OptimizerCheckpoint::Muon(MuonCheckpoint {
             momentum: self.momentum,
             buffers,

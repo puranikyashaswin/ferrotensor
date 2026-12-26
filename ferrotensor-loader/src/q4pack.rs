@@ -422,14 +422,62 @@ fn read_at(file: &File, buf: &mut [u8], offset: u64) -> std::io::Result<usize> {
     }
 }
 
+/// Decodes little-endian `u32` bytes into `dst`, using a direct slice copy on
+/// aligned little-endian inputs.
+fn extend_u32_le(dst: &mut Vec<u32>, bytes: &[u8]) {
+    #[cfg(target_endian = "little")]
+    if let Ok(slice) = bytemuck::try_cast_slice::<u8, u32>(bytes) {
+        dst.extend_from_slice(slice);
+        return;
+    }
+    dst.extend(
+        bytes
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|w| u32::from_le_bytes(*w)),
+    );
+}
+
 /// The values of storage elements `0..elems` of a q4 run: `codes` holds 8
 /// codes per little-endian word, `scales` one word per `group` elements (the
 /// f16 scale in the low half, the minimum in the high half). The arithmetic
 /// is that of `ferrotensor_backend::q4::dequantize`.
 pub fn dequantize_run(codes: &[u8], scales: &[u8], group: usize, elems: usize) -> Vec<f32> {
     let mut out = Vec::with_capacity(elems);
+    if elems == 0 {
+        return out;
+    }
     let words = codes.as_chunks::<4>().0;
     let scale_words = scales.as_chunks::<4>().0;
+    if group > 0 && group.is_multiple_of(8) {
+        let mut s = 0usize;
+        let mut g = 0usize;
+        while s < elems {
+            let sm = scale_words.get(g).map_or(0, |w| u32::from_le_bytes(*w));
+            let scale = half::f16::from_bits(sm as u16).to_f32();
+            let min = half::f16::from_bits((sm >> 16) as u16).to_f32();
+            let group_end = (s + group).min(elems);
+            while s + 8 <= group_end {
+                let word = words.get(s / 8).map_or(0, |w| u32::from_le_bytes(*w));
+                for lane in 0..8u32 {
+                    let q = (word >> (4 * lane)) & 15;
+                    out.push((q as f32) * scale + min);
+                }
+                s += 8;
+            }
+            if s < group_end {
+                let word = words.get(s / 8).map_or(0, |w| u32::from_le_bytes(*w));
+                for lane in 0..(group_end - s) as u32 {
+                    let q = (word >> (4 * lane)) & 15;
+                    out.push((q as f32) * scale + min);
+                }
+                s = group_end;
+            }
+            g += 1;
+        }
+        return out;
+    }
     for s in 0..elems {
         let word = words.get(s / 8).map_or(0, |w| u32::from_le_bytes(*w));
         let q = (word >> (4 * (s % 8))) & 15;
@@ -446,6 +494,8 @@ pub fn dequantize_run(codes: &[u8], scales: &[u8], group: usize, elems: usize) -
 /// Decodes `bytes`, a whole `[rows, cols]` matrix in `encoding`, to f32,
 /// row-major. An integer matrix is widened to f32.
 pub fn decode_matrix(encoding: Encoding, bytes: &[u8], rows: usize, cols: usize) -> Vec<f32> {
+    use half::slice::HalfFloatSliceExt;
+    const STRIP: usize = 1024;
     let numel = rows * cols;
     match encoding {
         Encoding::Q4 { group } => {
@@ -453,24 +503,43 @@ pub fn decode_matrix(encoding: Encoding, bytes: &[u8], rows: usize, cols: usize)
             let (codes, scales) = bytes.split_at(nib.min(bytes.len()));
             dequantize_run(codes, scales, group, numel)
         }
-        Encoding::F16 => bytes
-            .as_chunks::<2>()
-            .0
-            .iter()
-            .map(|c| half::f16::from_le_bytes(*c).to_f32())
-            .collect(),
-        Encoding::F32 => bytes
-            .as_chunks::<4>()
-            .0
-            .iter()
-            .map(|c| f32::from_le_bytes(*c))
-            .collect(),
-        Encoding::I64 => bytes
-            .as_chunks::<8>()
-            .0
-            .iter()
-            .map(|c| i64::from_le_bytes(*c) as f32)
-            .collect(),
+        Encoding::F16 => {
+            let pairs = bytes.as_chunks::<2>().0;
+            let mut out = vec![0.0f32; pairs.len()];
+            let mut buf = [half::f16::ZERO; STRIP];
+            for (src, dst) in pairs.chunks(STRIP).zip(out.chunks_mut(STRIP)) {
+                let h = &mut buf[..src.len()];
+                for (slot, pair) in h.iter_mut().zip(src) {
+                    *slot = half::f16::from_le_bytes(*pair);
+                }
+                h.convert_to_f32_slice(dst);
+            }
+            out
+        }
+        Encoding::F32 => {
+            #[cfg(target_endian = "little")]
+            if let Ok(slice) = bytemuck::try_cast_slice::<u8, f32>(bytes) {
+                return slice.to_vec();
+            }
+            bytes
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|c| f32::from_le_bytes(*c))
+                .collect()
+        }
+        Encoding::I64 => {
+            #[cfg(target_endian = "little")]
+            if let Ok(slice) = bytemuck::try_cast_slice::<u8, i64>(bytes) {
+                return slice.iter().map(|&v| v as f32).collect();
+            }
+            bytes
+                .as_chunks::<8>()
+                .0
+                .iter()
+                .map(|c| i64::from_le_bytes(*c) as f32)
+                .collect()
+        }
     }
 }
 
@@ -644,13 +713,9 @@ impl Q4Pack {
             let codes = &bytes[first * cols / 8 * 4..(first + count) * cols / 8 * 4];
             let scales = &bytes[nib_bytes + first * cols / group * 4
                 ..nib_bytes + (first + count) * cols / group * 4];
-            let words = codes
-                .as_chunks::<4>()
-                .0
-                .iter()
-                .chain(scales.as_chunks::<4>().0)
-                .map(|w| u32::from_le_bytes(*w))
-                .collect();
+            let mut words = Vec::with_capacity((codes.len() + scales.len()) / 4);
+            extend_u32_le(&mut words, codes);
+            extend_u32_le(&mut words, scales);
             Ok(Some(Q4Rows {
                 words,
                 rows: count,
@@ -658,6 +723,53 @@ impl Q4Pack {
                 group,
             }))
         })?
+    }
+
+    /// The bytes of [`read_q4_rows`](Self::read_q4_rows) at the start of
+    /// `buf`, the rest of it zero, with two `pread`s on the handle of the
+    /// experts and not through the map: for a small part of a large matrix
+    /// that is read while a token waits. `None` when the tensor is not a 4-bit
+    /// matrix, else its group.
+    ///
+    /// # Errors
+    ///
+    /// As [`read_q4_rows`](Self::read_q4_rows), or [`LoaderError::Pack`] for a
+    /// `buf` that is too short.
+    pub fn read_q4_rows_into(
+        &self,
+        name: &str,
+        first: usize,
+        count: usize,
+        buf: &mut [u8],
+    ) -> Result<Option<usize>, LoaderError> {
+        let entry = self.entry(name)?;
+        let Encoding::Q4 { group } = entry.encoding else {
+            return Ok(None);
+        };
+        let (rows, cols) = entry.stored_matrix()?;
+        // `matrix_bytes` was checked at open: the group divides `cols`.
+        let (code_bytes, scale_bytes) = (cols / 8 * 4, cols / group * 4);
+        if first.checked_add(count).is_none_or(|end| end > rows)
+            || count * (code_bytes + scale_bytes) > buf.len()
+        {
+            return Err(bad(format!(
+                "rows {first}+{count} of the {rows} rows of {name} into {} bytes",
+                buf.len()
+            )));
+        }
+        let (codes, rest) = buf.split_at_mut(count * code_bytes);
+        let (scales, rest) = rest.split_at_mut(count * scale_bytes);
+        rest.fill(0);
+        let scales_at = rows * code_bytes + first * scale_bytes;
+        for (part, at) in [(codes, first * code_bytes), (scales, scales_at)] {
+            read_exact_at(&self.expert_file, part, entry.offset + at as u64).map_err(|e| {
+                LoaderError::Io(std::io::Error::new(
+                    e.kind(),
+                    format!("{}: {name}: {e}", self.path.display()),
+                ))
+            })?;
+        }
+        Ok(Some(group))
     }
 
     /// The values of an `i64` tensor.
@@ -670,6 +782,10 @@ impl Q4Pack {
         self.read_raw(name, |bytes, entry| {
             if entry.encoding != Encoding::I64 {
                 return Err(bad(format!("{name} is not an i64 tensor")));
+            }
+            #[cfg(target_endian = "little")]
+            if let Ok(slice) = bytemuck::try_cast_slice::<u8, i64>(bytes) {
+                return Ok(slice.to_vec());
             }
             Ok(bytes
                 .as_chunks::<8>()
@@ -770,9 +886,6 @@ impl Q4Pack {
         expert: usize,
         staging: &mut StagingBuf,
     ) -> Result<(), LoaderError> {
-        let offset = self
-            .expert_offset(layer, expert)
-            .ok_or_else(|| bad(format!("the pack has no expert {expert} in layer {layer}")))?;
         let entry = self.experts.geometry.entry_bytes;
         if staging.entry_bytes() != entry {
             return Err(bad(format!(
@@ -780,6 +893,45 @@ impl Q4Pack {
                 staging.entry_bytes()
             )));
         }
+        self.read_around_cache(layer, expert, staging.region_mut())
+    }
+
+    /// [`read_expert_staged`](Self::read_expert_staged) into memory of the
+    /// caller, as long as the entry. The read goes around the page cache only
+    /// when `buf` is aligned to a page and a whole number of pages long.
+    ///
+    /// # Errors
+    ///
+    /// As [`read_expert`](Self::read_expert). After an error `buf` holds any
+    /// bytes.
+    pub fn read_expert_into(
+        &self,
+        layer: usize,
+        expert: usize,
+        buf: &mut [u8],
+    ) -> Result<(), LoaderError> {
+        let entry = self.experts.geometry.entry_bytes;
+        if buf.len() != entry {
+            return Err(bad(format!(
+                "an expert entry is {entry} bytes, the buffer {}",
+                buf.len()
+            )));
+        }
+        self.read_around_cache(layer, expert, buf)
+    }
+
+    /// Reads the entry of an expert to the start of `region`, which is at
+    /// least as long, through the handle that skips the page cache.
+    fn read_around_cache(
+        &self,
+        layer: usize,
+        expert: usize,
+        region: &mut [u8],
+    ) -> Result<(), LoaderError> {
+        let offset = self
+            .expert_offset(layer, expert)
+            .ok_or_else(|| bad(format!("the pack has no expert {expert} in layer {layer}")))?;
+        let entry = self.experts.geometry.entry_bytes;
         let io = |e: std::io::Error| {
             LoaderError::Io(std::io::Error::new(
                 e.kind(),
@@ -791,7 +943,6 @@ impl Q4Pack {
         };
         // The rounded length can pass the end of the file for the last
         // entry: read what is there and ask for the entry's own bytes only.
-        let region = staging.region_mut();
         let mut done = 0usize;
         while done < entry {
             let n = read_at(&self.expert_file, &mut region[done..], offset + done as u64)
@@ -1160,12 +1311,50 @@ mod tests {
     }
 
     #[test]
+    fn dequantize_run_matches_scalar_reference_for_partial_groups() {
+        let scalar_ref = |codes: &[u8], scales: &[u8], group: usize, elems: usize| -> Vec<f32> {
+            let words = codes.as_chunks::<4>().0;
+            let scale_words = scales.as_chunks::<4>().0;
+            let mut out = Vec::with_capacity(elems);
+            for s in 0..elems {
+                let word = words.get(s / 8).map_or(0, |w| u32::from_le_bytes(*w));
+                let q = (word >> (4 * (s % 8))) & 15;
+                let sm = scale_words
+                    .get(s / group)
+                    .map_or(0, |w| u32::from_le_bytes(*w));
+                let scale = half::f16::from_bits(sm as u16).to_f32();
+                let min = half::f16::from_bits((sm >> 16) as u16).to_f32();
+                out.push((q as f32) * scale + min);
+            }
+            out
+        };
+        let words = quantize_rows(&values(4 * 64), 4, 64, Q4Group::new(16).unwrap()).unwrap();
+        let bytes: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+        let (codes, scales) = bytes.split_at(4 * 64 / 8 * 4);
+        for group in [16, 32, 64] {
+            for elems in [0, 1, 7, 8, 13, 16, 31, 64, 131, 256] {
+                let got = dequantize_run(codes, scales, group, elems);
+                let want = scalar_ref(codes, scales, group, elems);
+                assert_eq!(got, want, "group={group}, elems={elems}");
+            }
+        }
+    }
+
+    #[test]
     fn plain_encodings_decode_exactly() {
         let f16: Vec<u8> = [1.5f32, -2.0, 0.25]
             .iter()
             .flat_map(|v| half::f16::from_f32(*v).to_le_bytes())
             .collect();
         assert_eq!(decode_matrix(Encoding::F16, &f16, 1, 3), [1.5, -2.0, 0.25]);
+        let mut unaligned_f32 = vec![0u8; 1];
+        for v in [0.1f32, -7.0] {
+            unaligned_f32.extend_from_slice(&v.to_le_bytes());
+        }
+        assert_eq!(
+            decode_matrix(Encoding::F32, &unaligned_f32[1..], 2, 1),
+            [0.1, -7.0]
+        );
         let f32s: Vec<u8> = [0.1f32, -7.0]
             .iter()
             .flat_map(|v| v.to_le_bytes())
@@ -1173,6 +1362,14 @@ mod tests {
         assert_eq!(decode_matrix(Encoding::F32, &f32s, 2, 1), [0.1, -7.0]);
         let ints: Vec<u8> = [5i64, -3].iter().flat_map(|v| v.to_le_bytes()).collect();
         assert_eq!(decode_matrix(Encoding::I64, &ints, 1, 2), [5.0, -3.0]);
+        let mut unaligned_i64 = vec![0u8; 1];
+        for v in [5i64, -3] {
+            unaligned_i64.extend_from_slice(&v.to_le_bytes());
+        }
+        assert_eq!(
+            decode_matrix(Encoding::I64, &unaligned_i64[1..], 1, 2),
+            [5.0, -3.0]
+        );
     }
 
     /// The matrices of an entry start on 256 bytes and the entry ends on 256.

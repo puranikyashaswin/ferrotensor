@@ -1,15 +1,14 @@
-//! The 4-bit matvec for groups of 64, one simdgroup per few columns (see
-//! matvec_q4_fast.wgsl): the product of every 4-bit linear layer when
-//! decoding one token.
+//! The 4-bit matvec for groups of 64, one simdgroup per few columns: the
+//! product of every 4-bit linear layer when decoding one token or a few rows.
 
 use super::{grid, immediate_params, uniform, ComputeEngine, Kernel};
 use crate::kernel_timing::KernelLabel;
 use crate::{DType, UnifiedTensor, WgpuContext};
 use std::collections::HashMap;
+use std::fmt::Write as _;
 use std::sync::{Arc, Mutex, PoisonError};
 
-const TEMPLATE: &str = include_str!("../shaders/matvec_q4_fast.wgsl");
-const ROWS_TEMPLATE: &str = include_str!("../shaders/matvec_q4_rows.wgsl");
+const OPEN_TEMPLATE: &str = include_str!("../shaders/matvec_q4_open.wgsl");
 
 /// The most rows one dispatch of the few-row kernel takes: its sums stay in
 /// registers, `rows * columns per simdgroup` of them per thread.
@@ -43,6 +42,8 @@ pub(super) struct Q4Fast {
     kernels: Mutex<HashMap<Q4FastConfig, Arc<Kernel>>>,
     /// The few-row variants, by config and number of rows.
     row_kernels: Mutex<HashMap<(Q4FastConfig, u32), Arc<Kernel>>>,
+    /// The written-out variants, by columns per simdgroup.
+    open_kernels: Mutex<HashMap<u32, Arc<Kernel>>>,
 }
 
 impl Q4Fast {
@@ -50,6 +51,7 @@ impl Q4Fast {
         Self {
             kernels: Mutex::new(HashMap::new()),
             row_kernels: Mutex::new(HashMap::new()),
+            open_kernels: Mutex::new(HashMap::new()),
         }
     }
 }
@@ -59,29 +61,124 @@ pub(super) fn routes(dtype: DType, group: Option<usize>, k: u32) -> bool {
     dtype == DType::Q4 && group == Some(64) && k.is_multiple_of(64)
 }
 
-/// The WGSL of the variant `c`.
-pub(super) fn source(c: Q4FastConfig) -> String {
-    let (args, shared, reduce) = if c.subgroup {
-        (
-            "    @builtin(subgroup_invocation_id) sg_id: u32,".to_string(),
-            String::new(),
-            "\
+/// Emits the shared bindings, 32-nibble block dot helper, and reduction for
+/// both single-row (`rows_m == None`) and few-row (`rows_m == Some(m)`) 4-bit
+/// matvec kernels.
+fn emit_q4_wgsl(c: Q4FastConfig, rows_m: Option<u32>) -> String {
+    let entry = if rows_m.is_some() {
+        "matvec_q4_rows"
+    } else {
+        "matvec_q4_fast"
+    };
+    let rows = c.rows;
+    let sg = c.simdgroups;
+    let threads = sg * LANES;
+    let mut w = String::with_capacity(2048);
+    let _ = write!(
+        w,
+        "\
+const MQF_R: u32 = {rows}u;
+const MQF_SG: u32 = {sg}u;
+"
+    );
+    match rows_m {
+        Some(m) => {
+            let _ = writeln!(w, "const MQF_M: u32 = {m}u;");
+        }
+        None => {
+            let _ = writeln!(w, "const MQF_NV: u32 = {}u;", c.blocks);
+        }
+    }
+    w.push_str(
+        "\
+@group(0) @binding(0) var<storage, read> mqf_x: array<vec4<f32>>;
+@group(0) @binding(1) var<storage, read> mqf_w: array<vec4<u32>>;
+@group(0) @binding(2) var<storage, read_write> mqf_out: array<f32>;
+@group(0) @binding(3) var<uniform> mqf_params: vec4<u32>;
+@group(0) @binding(4) var<storage, read> mqf_s: array<u32>;
+",
+    );
+    if !c.subgroup {
+        let _ = writeln!(w, "var<workgroup> mqf_red: array<f32, {}>;", sg * rows * 33);
+    }
+    w.push_str(
+        "\
+fn mqf_block(w: vec4<u32>, xs: array<vec4<f32>, 8>) -> f32 {
+    let m = vec4<u32>(0xFu, 0xF0u, 0xF00u, 0xF000u);
+    var s = dot(vec4<f32>(vec4<u32>(w.x) & m), xs[0]) + dot(vec4<f32>(vec4<u32>(w.x >> 16u) & m), xs[1]);
+    s += dot(vec4<f32>(vec4<u32>(w.y) & m), xs[2]) + dot(vec4<f32>(vec4<u32>(w.y >> 16u) & m), xs[3]);
+    s += dot(vec4<f32>(vec4<u32>(w.z) & m), xs[4]) + dot(vec4<f32>(vec4<u32>(w.z >> 16u) & m), xs[5]);
+    s += dot(vec4<f32>(vec4<u32>(w.w) & m), xs[6]) + dot(vec4<f32>(vec4<u32>(w.w >> 16u) & m), xs[7]);
+    return s;
+}
+",
+    );
+    let sg_arg = if c.subgroup {
+        "    @builtin(subgroup_invocation_id) sg_id: u32,\n"
+    } else {
+        ""
+    };
+    let _ = write!(
+        w,
+        "\
+@compute @workgroup_size({threads}, 1, 1)
+fn {entry}(
+    @builtin(local_invocation_index) lid: u32,
+    @builtin(workgroup_id) wg: vec3<u32>,
+    @builtin(num_workgroups) nwg: vec3<u32>,
+{sg_arg}) {{
+    let k = mqf_params.x;
+    let n = mqf_params.y;
+    let lane = lid & 31u;
+    let sg = lid >> 5u;
+    let col0 = ((wg.x + wg.y * nwg.x) * MQF_SG + sg) * MQF_R;
+    let scales = (k * n) >> 3u;
+"
+    );
+    match rows_m {
+        None => {
+            w.push_str(
+                "\
+    var acc: array<f32, MQF_R>;
+    for (var r = 0u; r < MQF_R; r++) { acc[r] = 0.0; }
+    let step = 32u * 32u * MQF_NV;
+    for (var base = 0u; base < k; base += step) {
+        for (var v = 0u; v < MQF_NV; v++) {
+            let i = base + (v * 32u + lane) * 32u;
+            if (i < k) {
+                var xs: array<vec4<f32>, 8>;
+                var xsum = 0.0;
+                for (var e = 0u; e < 8u; e++) {
+                    let x = mqf_x[(i >> 2u) + e];
+                    xsum += x.x + x.y + x.z + x.w;
+                    xs[e] = x * vec4<f32>(1.0, 0.0625, 0.00390625, 0.000244140625);
+                }
+                for (var r = 0u; r < MQF_R; r++) {
+                    let c = min(col0 + r, n - 1u);
+                    let at = c * k + i;
+                    let w = mqf_w[at >> 5u];
+                    let sm = unpack2x16float(mqf_s[scales + (at >> 6u)]);
+                    acc[r] += sm.x * mqf_block(w, xs) + sm.y * xsum;
+                }
+            }
+        }
+    }
+",
+            );
+            if c.subgroup {
+                w.push_str(
+                    "\
     for (var r = 0u; r < MQF_R; r++) {
         let s = subgroupAdd(acc[r]);
         if (sg_id == 0u && col0 + r < n) {
             mqf_out[col0 + r] = s;
         }
-    }"
-            .to_string(),
-        )
-    } else {
-        (
-            String::new(),
-            format!(
-                "var<workgroup> mqf_red: array<f32, {}>;",
-                c.simdgroups * c.rows * 33
-            ),
-            "\
+    }
+",
+                );
+            } else {
+                w.push_str(
+                    "\
     for (var r = 0u; r < MQF_R; r++) {
         mqf_red[(sg * MQF_R + r) * 33u + lane] = acc[r];
     }
@@ -92,74 +189,149 @@ pub(super) fn source(c: Q4FastConfig) -> String {
             sum += mqf_red[(sg * MQF_R + lane) * 33u + t];
         }
         mqf_out[col0 + lane] = sum;
-    }"
-            .to_string(),
-        )
-    };
-    TEMPLATE
+    }
+",
+                );
+            }
+        }
+        Some(m) => {
+            let acc_len = m * rows;
+            let _ = write!(
+                w,
+                "\
+    let row0 = mqf_params.z;
+    var acc: array<f32, {acc_len}>;
+    for (var r = 0u; r < {acc_len}u; r++) {{ acc[r] = 0.0; }}
+    for (var base = 0u; base < k; base += 1024u) {{
+        let i = base + lane * 32u;
+        if (i < k) {{
+            var wv: array<vec4<u32>, MQF_R>;
+            var sm: array<vec2<f32>, MQF_R>;
+            for (var r = 0u; r < MQF_R; r++) {{
+                let c = min(col0 + r, n - 1u);
+                let at = c * k + i;
+                wv[r] = mqf_w[at >> 5u];
+                sm[r] = unpack2x16float(mqf_s[scales + (at >> 6u)]);
+            }}
+            for (var m = 0u; m < MQF_M; m++) {{
+                var xs: array<vec4<f32>, 8>;
+                var xsum = 0.0;
+                let xat = ((row0 + m) * k + i) >> 2u;
+                for (var e = 0u; e < 8u; e++) {{
+                    let x = mqf_x[xat + e];
+                    xsum += x.x + x.y + x.z + x.w;
+                    xs[e] = x * vec4<f32>(1.0, 0.0625, 0.00390625, 0.000244140625);
+                }}
+                for (var r = 0u; r < MQF_R; r++) {{
+                    acc[m * MQF_R + r] += sm[r].x * mqf_block(wv[r], xs) + sm[r].y * xsum;
+                }}
+            }}
+        }}
+    }}
+"
+            );
+            if c.subgroup {
+                w.push_str(
+                    "\
+    for (var m = 0u; m < MQF_M; m++) {
+        for (var r = 0u; r < MQF_R; r++) {
+            let s = subgroupAdd(acc[m * MQF_R + r]);
+            if (sg_id == 0u && col0 + r < n) {
+                mqf_out[(row0 + m) * n + col0 + r] = s;
+            }
+        }
+    }
+",
+                );
+            } else {
+                w.push_str(
+                    "\
+    for (var m = 0u; m < MQF_M; m++) {
+        for (var r = 0u; r < MQF_R; r++) {
+            mqf_red[(sg * MQF_R + r) * 33u + lane] = acc[m * MQF_R + r];
+        }
+        workgroupBarrier();
+        if (lane < MQF_R && col0 + lane < n) {
+            var sum = 0.0;
+            for (var t = 0u; t < 32u; t++) {
+                sum += mqf_red[(sg * MQF_R + lane) * 33u + t];
+            }
+            mqf_out[(row0 + m) * n + col0 + lane] = sum;
+        }
+        workgroupBarrier();
+    }
+",
+                );
+            }
+        }
+    }
+    w.push_str("}\n");
+    w
+}
+
+/// The WGSL of the single-row variant `c`.
+pub(super) fn source(c: Q4FastConfig) -> String {
+    emit_q4_wgsl(c, None)
+}
+
+/// Simdgroups of one workgroup of the written-out variants.
+const OPEN_SIMDGROUPS: u32 = 2;
+
+/// The WGSL of matvec_q4_open.wgsl for `r` columns per simdgroup.
+fn open_source(r: u32) -> String {
+    let (mut sums, mut input, mut columns, mut reduce) =
+        (String::new(), String::new(), String::new(), String::new());
+    for e in 0..4 {
+        let (l, h) = (2 * e, 2 * e + 1);
+        input += &format!(
+            "        let l{e} = mqo_x[b + {l}u]; let h{e} = mqo_x[b + {h}u];\n        \
+             let e{e} = vec4<f32>(l{e}.xz, h{e}.xz); let d{e} = vec4<f32>(l{e}.yw, h{e}.yw);\n"
+        );
+    }
+    input += "        let xs = dot(e0 + d0 + e1 + d1 + e2 + d2 + e3 + d3, vec4<f32>(1.0));";
+    for c in 0..r {
+        sums += &format!("    var a{c} = 0.0;\n");
+        columns += &format!(
+            "        {{\n            let at = min(col0 + {c}u, n - 1u) * k + i;\n            \
+             let g = mqo_w[at >> 5u];\n            \
+             let sm = unpack2x16float(mqo_s[scales + (at >> 6u)]);\n            \
+             let lo = g & vec4<u32>(0x0F0F0F0Fu);\n            \
+             let hi = (g >> vec4<u32>(4u)) & vec4<u32>(0x0F0F0F0Fu);\n            \
+             var s = 0.0;\n"
+        );
+        for (e, z) in ["x", "y", "z", "w"].iter().enumerate() {
+            columns += &format!(
+                "            s += dot(vec4<f32>(unpack4xU8(lo.{z})), e{e}) + dot(vec4<f32>(unpack4xU8(hi.{z})), d{e});\n"
+            );
+        }
+        columns += &format!("            a{c} += sm.x * s + sm.y * xs;\n        }}\n");
+        reduce += &format!(
+            "    {{ let s = subgroupAdd(a{c}); if (sg_id == 0u && col0 + {c}u < n) {{ mqo_out[col0 + {c}u] = s; }} }}\n"
+        );
+    }
+    OPEN_TEMPLATE
         .replace("\r\n", "\n")
-        .replace("%R%", &c.rows.to_string())
-        .replace("%SG%", &c.simdgroups.to_string())
-        .replace("%NV%", &c.blocks.to_string())
-        .replace("%THREADS%", &(c.simdgroups * LANES).to_string())
-        .replace("%ARGS%", &args)
-        .replace("%SHARED%", &shared)
+        .replace("%THREADS%", &(OPEN_SIMDGROUPS * LANES).to_string())
+        .replace("%SG%", &OPEN_SIMDGROUPS.to_string())
+        .replace("%R%", &r.to_string())
+        .replace("%SUMS%", &sums)
+        .replace("%INPUT%", &input)
+        .replace("%COLUMNS%", &columns)
         .replace("%REDUCE%", &reduce)
 }
 
 /// The WGSL of the few-row variant of `c` for `m` rows.
 pub(super) fn rows_source(c: Q4FastConfig, m: u32) -> String {
-    let acc = m * c.rows;
-    let (args, shared, reduce) = if c.subgroup {
-        (
-            "    @builtin(subgroup_invocation_id) sg_id: u32,".to_string(),
-            String::new(),
-            "\
-    for (var m = 0u; m < MQR_M; m++) {
-        for (var r = 0u; r < MQR_R; r++) {
-            let s = subgroupAdd(acc[m * MQR_R + r]);
-            if (sg_id == 0u && col0 + r < n) {
-                mqr_out[(row0 + m) * n + col0 + r] = s;
-            }
-        }
-    }"
-            .to_string(),
-        )
-    } else {
-        (
-            String::new(),
-            format!(
-                "var<workgroup> mqr_red: array<f32, {}>;",
-                c.simdgroups * c.rows * 33
-            ),
-            "\
-    for (var m = 0u; m < MQR_M; m++) {
-        for (var r = 0u; r < MQR_R; r++) {
-            mqr_red[(sg * MQR_R + r) * 33u + lane] = acc[m * MQR_R + r];
-        }
-        workgroupBarrier();
-        if (lane < MQR_R && col0 + lane < n) {
-            var sum = 0.0;
-            for (var t = 0u; t < 32u; t++) {
-                sum += mqr_red[(sg * MQR_R + lane) * 33u + t];
-            }
-            mqr_out[(row0 + m) * n + col0 + lane] = sum;
-        }
-        workgroupBarrier();
-    }"
-            .to_string(),
-        )
-    };
-    ROWS_TEMPLATE
-        .replace("\r\n", "\n")
-        .replace("%R%", &c.rows.to_string())
-        .replace("%SG%", &c.simdgroups.to_string())
-        .replace("%M%", &m.to_string())
-        .replace("%ACC%", &acc.to_string())
-        .replace("%THREADS%", &(c.simdgroups * LANES).to_string())
-        .replace("%ARGS%", &args)
-        .replace("%SHARED%", &shared)
-        .replace("%REDUCE%", &reduce)
+    emit_q4_wgsl(c, Some(m))
+}
+
+/// Whether the kernels written for simdgroups of 32 threads run on this device:
+/// Metal on an Apple GPU, the only one they are measured on.
+pub(super) fn apple_subgroups(ctx: &WgpuContext) -> bool {
+    let info = ctx.adapter.get_info();
+    ctx.device.features().contains(wgpu::Features::SUBGROUP)
+        && info.backend == wgpu::Backend::Metal
+        && info.name.starts_with("Apple")
 }
 
 impl ComputeEngine {
@@ -181,7 +353,13 @@ impl ComputeEngine {
         Q4FastConfig {
             rows: if subgroup || n < 4096 { 4 } else { 8 },
             simdgroups: 2,
-            blocks: 1,
+            // A narrow output (< 4096 columns) has too few workgroups to fill
+            // the GPU, so one thread takes two 16-byte blocks of K per step:
+            // measured on an Apple M2 (18 December 2026) at 2048x2048,
+            // 100.7 us gpu / 88.8 us wall with one block against 44.1 us gpu /
+            // 38.7 us wall with two. Wide outputs do not gain (2048x8192:
+            // 137.0 against 129.3 us), so they keep one block.
+            blocks: if subgroup && n < 4096 { 2 } else { 1 },
             subgroup,
         }
     }
@@ -210,6 +388,56 @@ impl ComputeEngine {
                 .module(&ctx.device, "matvec_q4_fast", src);
             Arc::new(Kernel::new(ctx, &module, "matvec_q4_fast"))
         }))
+    }
+
+    /// Records the product of [`matvec_q4_fast_with`](Self::matvec_q4_fast_with)
+    /// through matvec_q4_open.wgsl. The caller checks [`routes`] and
+    /// [`apple_subgroups`].
+    // Measured on an Apple M2 (22 December 2026) over the products of a token
+    // of Qwen4-35B-A3B: 1.1 to 1.4 ms less per token than matvec_q4_fast.wgsl.
+    pub(super) fn matvec_q4_open(
+        &self,
+        ctx: &WgpuContext,
+        (k, n): (u32, u32),
+        [a, b, out]: [&UnifiedTensor; 3],
+    ) {
+        let columns = if n > 8192 { 2 } else { 4 };
+        let kernel = {
+            let mut cache = self
+                .q4_fast
+                .open_kernels
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            Arc::clone(cache.entry(columns).or_insert_with(|| {
+                let mut src = open_source(columns);
+                if self.immediates {
+                    src = immediate_params(&src);
+                }
+                let module = ctx
+                    .shader_checks()
+                    .module(&ctx.device, "matvec_q4_open", src);
+                Arc::new(Kernel::new(ctx, &module, "matvec_q4_open"))
+            }))
+        };
+        let params = uniform(ctx, bytemuck::cast_slice(&[k, n, 0, 0]));
+        let label = KernelLabel {
+            entry: kernel.entry_point,
+            layout: "a@b",
+            size_class: "m<=4",
+        };
+        self.run_labeled(
+            ctx,
+            &kernel,
+            label,
+            &[
+                (0, a.buffer()),
+                (1, b.buffer()),
+                (2, out.buffer()),
+                (3, &params),
+                (4, b.buffer()),
+            ],
+            grid(n.div_ceil(columns * OPEN_SIMDGROUPS)),
+        );
     }
 
     /// Records `out[1, N] = a[1, K] @ b[K, N]` for a 4-bit `b` with groups of
@@ -312,6 +540,66 @@ impl ComputeEngine {
                 grid(n.div_ceil(config.columns_per_group())),
             );
             row0 += take;
+        }
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::expect_used, clippy::panic)]
+mod tests {
+    use super::*;
+    use wgpu::naga;
+
+    fn validate(src: &str, subgroup: bool) {
+        let module = naga::front::wgsl::parse_str(src).expect("WGSL parse");
+        let mut caps = naga::valid::Capabilities::IMMEDIATES
+            | naga::valid::Capabilities::SHADER_FLOAT16_IN_FLOAT32;
+        if subgroup {
+            caps |= naga::valid::Capabilities::SUBGROUP;
+        }
+        naga::valid::Validator::new(naga::valid::ValidationFlags::all(), caps)
+            .validate(&module)
+            .expect("WGSL validate");
+    }
+
+    #[test]
+    fn single_and_few_row_variants_validate_in_uniform_and_immediates_forms() {
+        for subgroup in [false, true] {
+            for rows in [4, 8] {
+                let c = Q4FastConfig {
+                    rows,
+                    simdgroups: 2,
+                    blocks: 1,
+                    subgroup,
+                };
+                let single = source(c);
+                validate(&single, subgroup);
+                validate(&immediate_params(&single), subgroup);
+                for m in [2, 4, MAX_ROWS] {
+                    let multi = rows_source(c, m);
+                    validate(&multi, subgroup);
+                    validate(&immediate_params(&multi), subgroup);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn the_written_out_shader_validates() {
+        for columns in [2, 4] {
+            let src = open_source(columns);
+            for src in [immediate_params(&src), src] {
+                let module = naga::front::wgsl::parse_str(&src)
+                    .unwrap_or_else(|e| panic!("{}", e.emit_to_string(&src)));
+                naga::valid::Validator::new(
+                    naga::valid::ValidationFlags::all(),
+                    naga::valid::Capabilities::all(),
+                )
+                .subgroup_stages(naga::valid::ShaderStages::COMPUTE)
+                .subgroup_operations(naga::valid::SubgroupOperationSet::all())
+                .validate(&module)
+                .unwrap_or_else(|e| panic!("{}", e.emit_to_string(&src)));
+            }
         }
     }
 }

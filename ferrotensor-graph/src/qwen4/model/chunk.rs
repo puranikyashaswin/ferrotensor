@@ -3,12 +3,16 @@
 //! expert by expert, so that each expert the chunk picks is read once however
 //! many of its tokens pick it.
 
+use super::super::read_ahead::buffer;
+use super::resident::Resident;
 use super::{
     attention_block, elapsed_ns, load_expert, row_of, vector, ExpertSlots, Key, Mixer, MoeLayer,
     Qwen4AttnShape, Qwen4Config, Qwen4Error, Qwen4Model, Qwen4Source, ReadAhead, SlotTable,
     StepTally, TokenEvent,
 };
-use ferrotensor_backend::{moe_route_skipping, ComputeEngine, UnifiedTensor, WgpuContext};
+use ferrotensor_backend::{
+    moe_route_skipping, ComputeEngine, RowBatch, RowBuffers, RowEntry, UnifiedTensor, WgpuContext,
+};
 use std::collections::HashMap;
 use std::time::Instant;
 
@@ -31,6 +35,29 @@ pub(super) struct Wave {
     pub(super) loads: Vec<(usize, u32)>,
     /// The picks of each token that the wave runs, in the order of the tokens.
     pub(super) calls: Vec<WaveCall>,
+}
+
+/// Rows of a chunk that one workgroup of the batched expert calls reads an
+/// expert's weights for: 4, the better of the two tiles in the benchmark of
+/// the kernels.
+const ROW_TILE: usize = 4;
+
+impl Wave {
+    /// The picks of the wave as the entries of a [`RowBatch`]: one per
+    /// (token, pick) of its calls, in the order of the calls.
+    pub(super) fn entries(&self) -> Vec<RowEntry> {
+        let mut entries = Vec::new();
+        for call in &self.calls {
+            for (&pick, &slot) in call.picks.iter().zip(&call.slots) {
+                entries.push(RowEntry {
+                    row: u32::try_from(call.token).unwrap_or(u32::MAX),
+                    pick: u32::try_from(pick).unwrap_or(u32::MAX),
+                    slot,
+                });
+            }
+        }
+        entries
+    }
 }
 
 impl SlotTable {
@@ -166,6 +193,8 @@ struct ChunkMoe<'a> {
     layer: usize,
     route_k: usize,
     skip_beta: f32,
+    /// The buffers of the batched expert calls, shared by every layer.
+    buffers: &'a RowBuffers,
 }
 
 impl ChunkMoe<'_> {
@@ -211,7 +240,7 @@ impl ChunkMoe<'_> {
             let landed = pool.wait_any(&remaining)?;
             tally.read_ns += elapsed_ns(waited);
             remaining.retain(|k| *k != landed.key);
-            let entry = landed.result.map_err(Qwen4Error)?;
+            let entry = buffer(landed.result)?;
             let slot = loads
                 .iter()
                 .find(|l| l.1 == landed.key.1)
@@ -241,6 +270,7 @@ impl ChunkMoe<'_> {
         moe: &mut MoeLayer,
         x: &UnifiedTensor,
         tally: &mut StepTally,
+        mut resident: Option<&mut Resident>,
     ) -> Result<(UnifiedTensor, Vec<Vec<u32>>), Qwen4Error> {
         let hidden = self.config.hidden;
         let experts = self.config.experts;
@@ -261,6 +291,9 @@ impl ChunkMoe<'_> {
                 self.skip_beta,
             )
             .map_err(Qwen4Error)?;
+            if let Some(resident) = resident.as_deref_mut() {
+                resident.observe(self.layer, &routing);
+            }
             picks.push(routing.experts);
             weights.push(routing.weights);
         }
@@ -268,6 +301,18 @@ impl ChunkMoe<'_> {
         let waves = moe.table.plan_chunk(&picks)?;
         tally.hits += u32::try_from(moe.table.hits - hits).unwrap_or(u32::MAX);
         tally.misses += u32::try_from(moe.table.misses - misses).unwrap_or(u32::MAX);
+        // One batch for the layer: the table of every wave, written once.
+        // The routed experts of all rows then take two dispatches a wave and
+        // one combine after the last. A single row keeps the calls of the
+        // one-token path, so that it has the bits of a step.
+        let batch = if rows > 1 {
+            let entries: Vec<Vec<RowEntry>> = waves.iter().map(Wave::entries).collect();
+            let batch = RowBatch::from_entries(ROW_TILE, &weights, &entries).map_err(Qwen4Error)?;
+            self.buffers.fill(ctx, &batch).map_err(Qwen4Error)?;
+            Some(batch)
+        } else {
+            None
+        };
         // The reads of the first wave start before the shared expert is
         // recorded, so the reader threads work from the first moment.
         self.issue(waves.first());
@@ -285,22 +330,36 @@ impl ChunkMoe<'_> {
             // on the host stay within two pools.
             self.issue(waves.get(w + 1));
             self.load(ctx, &moe.experts, &wave.loads, tally)?;
-            for call in &wave.calls {
-                let part: Vec<f32> = call.picks.iter().map(|&j| weights[call.token][j]).collect();
-                let part = UnifiedTensor::new(ctx, &part, &[part.len()]);
-                engine
-                    .moe_experts(
-                        ctx,
-                        &moe.experts,
-                        &x,
-                        call.token,
-                        &call.slots,
-                        &part,
-                        &out,
-                        true,
-                    )
-                    .map_err(Qwen4Error)?;
+            if let Some(batch) = &batch {
+                if !wave.calls.is_empty() {
+                    engine
+                        .moe_experts_rows(ctx, &moe.experts, &x, batch, self.buffers, w)
+                        .map_err(Qwen4Error)?;
+                }
+            } else {
+                for call in &wave.calls {
+                    let part: Vec<f32> =
+                        call.picks.iter().map(|&j| weights[call.token][j]).collect();
+                    let part = UnifiedTensor::new(ctx, &part, &[part.len()]);
+                    engine
+                        .moe_experts(
+                            ctx,
+                            &moe.experts,
+                            &x,
+                            call.token,
+                            &call.slots,
+                            &part,
+                            &out,
+                            true,
+                        )
+                        .map_err(Qwen4Error)?;
+                }
             }
+        }
+        if let Some(batch) = &batch {
+            engine
+                .moe_combine_rows(ctx, &moe.experts, batch, self.buffers, &out, true)
+                .map_err(Qwen4Error)?;
         }
         if let Some(pool) = self.pool {
             // What a guess of an earlier token read for this layer and the
@@ -319,8 +378,8 @@ impl Qwen4Model {
     ///
     /// # Errors
     /// As [`step`](Self::step), when `tokens` is empty, and when the draft
-    /// head is on with a `chunk` above 1: it needs the streams of every
-    /// position.
+    /// head is on and [`mtp_fill`](Self::mtp_fill) did not follow the chunk
+    /// before: with the head, a call takes one chunk at most.
     pub fn prefill_chunked(
         &mut self,
         ctx: &WgpuContext,
@@ -381,11 +440,11 @@ impl Qwen4Model {
             top_k,
             ..
         } = self.config;
+        self.no_open_pass()?;
         let rows = tokens.len();
-        if self.mtp.is_some() {
+        if self.mtp.as_ref().is_some_and(|head| head.waiting.is_some()) {
             return Err(Qwen4Error(
-                "the draft head needs the streams of every position: run the prompt token by token"
-                    .to_string(),
+                "the draft head has not taken in the chunk before: call mtp_fill".to_string(),
             ));
         }
         if let Some(&token) = tokens.iter().find(|&&t| t as usize >= vocab) {
@@ -432,6 +491,21 @@ impl Qwen4Model {
             head_dim: self.config.head_dim,
             rot_dim: self.config.rot_dim,
         };
+        // The buffers of the batched expert calls, made at the first chunk
+        // and again only for a larger one.
+        let entries = rows * self.route_k.max(top_k);
+        if self
+            .row_buffers
+            .as_ref()
+            .is_none_or(|(have, _)| *have < rows)
+        {
+            let made = RowBuffers::with_capacity(ctx, &self.layers[0].moe.experts, rows, entries)
+                .map_err(Qwen4Error)?;
+            self.row_buffers = Some((rows, made));
+        }
+        let Some((_, buffers)) = self.row_buffers.as_ref() else {
+            return Err(Qwen4Error("the row buffers are missing".to_string()));
+        };
         for l in 0..layers {
             let layer = &mut self.layers[l];
             if let Some(ple) = &mut layer.ple {
@@ -455,8 +529,8 @@ impl Qwen4Model {
             };
             // The expert block of the last layer feeds only the head, and
             // the head reads only the last token (a trace wants the picks
-            // of every token).
-            let tail = l + 1 == layers && trace.is_none();
+            // of every token, the draft head the streams).
+            let tail = l + 1 == layers && trace.is_none() && self.mtp.is_none();
             if tail && !head {
                 break;
             }
@@ -472,9 +546,16 @@ impl Qwen4Model {
                 layer: l,
                 route_k: self.route_k,
                 skip_beta: self.skip_experts,
+                buffers,
             };
-            let (moe_out, picks) =
-                chunk.forward(ctx, engine, &mut layer.moe, &mixed.block_input, &mut tally)?;
+            let (moe_out, picks) = chunk.forward(
+                ctx,
+                engine,
+                &mut layer.moe,
+                &mixed.block_input,
+                &mut tally,
+                self.resident.as_mut(),
+            )?;
             self.layer_tokens += picks.len() as u64;
             if trace.is_some() {
                 for (t, token_picks) in picks.iter().enumerate() {
@@ -491,6 +572,10 @@ impl Qwen4Model {
                 }
             }
             x = layer.mlp_hc.combine(ctx, engine, &x, &moe_out, &mixed)?;
+        }
+        if let Some(mtp) = self.mtp.as_mut() {
+            mtp.waiting = Some((pos, x.clone()));
+            self.last_streams = Some(row_of(ctx, engine, &x, rows - 1, total));
         }
         let mut logits = Vec::new();
         if head {
@@ -602,6 +687,63 @@ mod tests {
         let (served, after) = replay(&before, &waves, &picks);
         let all: Vec<(usize, usize)> = (0..5).flat_map(|t| [(t, 0), (t, 1)]).collect();
         assert_eq!(served, all);
+        // The batch of the layer: every (row, pick) is in the entries of
+        // exactly one wave, and the slot of an entry holds its expert then.
+        let entries: Vec<Vec<RowEntry>> = waves.iter().map(Wave::entries).collect();
+        let mut seen: Vec<(u32, u32)> = entries.iter().flatten().map(|e| (e.row, e.pick)).collect();
+        seen.sort_unstable();
+        let every: Vec<(u32, u32)> = (0..5).flat_map(|t| [(t, 0), (t, 1)]).collect();
+        assert_eq!(seen, every);
+        let mut slots = before.clone();
+        for (wave, entries) in waves.iter().zip(&entries) {
+            for &(slot, expert) in &wave.loads {
+                slots[slot] = Some(expert);
+            }
+            for e in entries {
+                assert_eq!(
+                    slots[e.slot as usize],
+                    Some(picks[e.row as usize][e.pick as usize])
+                );
+            }
+        }
+        // The entries are numbered by wave, slot, row, pick. A row's entries
+        // are added in today's order: wave after wave, and inside a wave in
+        // the order of its picks.
+        let weights: Vec<Vec<f32>> = (0..5)
+            .map(|t| (0..2).map(|j| (t * 10 + j) as f32 + 0.5).collect())
+            .collect();
+        let batch = RowBatch::from_entries(ROW_TILE, &weights, &entries).unwrap();
+        assert_eq!((batch.rows(), batch.entries(), batch.waves()), (5, 10, 2));
+        let mut number: HashMap<(usize, u32, u32), u32> = HashMap::new();
+        let mut next = 0;
+        for (w, wave) in entries.iter().enumerate() {
+            let mut sorted: Vec<&RowEntry> = wave.iter().collect();
+            sorted.sort_unstable_by_key(|e| (e.slot, e.row, e.pick));
+            for e in sorted {
+                number.insert((w, e.row, e.pick), next);
+                next += 1;
+            }
+        }
+        for t in 0..5usize {
+            let mut today = Vec::new();
+            for (w, wave) in waves.iter().enumerate() {
+                for call in wave.calls.iter().filter(|c| c.token == t) {
+                    for &j in &call.picks {
+                        today.push(number[&(w, t as u32, j as u32)]);
+                    }
+                }
+            }
+            assert_eq!(batch.row_entries(t), today.as_slice(), "row {t}");
+            for &e in &today {
+                assert_eq!(batch.entry_row(e as usize), Some(t as u32));
+            }
+        }
+        for (&(_, row, pick), &e) in &number {
+            assert_eq!(
+                batch.weights()[e as usize],
+                weights[row as usize][pick as usize]
+            );
+        }
         // 10 picks, 5 loads.
         assert_eq!(table.misses - misses, 5);
         assert_eq!(table.hits - hits, 5);

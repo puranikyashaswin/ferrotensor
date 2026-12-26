@@ -283,11 +283,13 @@ fn matmul_with_q4_b_matches_cpu() {
         let w_dq = q4_round(&w, k, n, Q4Group::DEFAULT);
         quant_err = quant_err.max(max_abs_diff(&w_dq, &w));
 
+        let coop_q4 = g.engine.coop_quant_active() && m >= 2 && k >= 16 && n >= 16;
+        let (atol, rtol) = if coop_q4 { (2e-3, 2e-3) } else { (1e-4, 1e-4) };
         let y = zeros(&[m, n]);
         g.engine.matmul_q4b(&g.ctx, &upload(&x, &[m, k]), &w_q, &y);
         let want = cpu_matmul(&x, &w_dq, m, k, n);
         let got = read(&y);
-        assert_close(&format!("matmul_q4b {m}x{k}x{n}"), &got, &want, 1e-4, 1e-4);
+        assert_close(&format!("matmul_q4b {m}x{k}x{n}"), &got, &want, atol, rtol);
         fwd_diff = fwd_diff.max(max_abs_diff(&got, &want));
         quant_effect = quant_effect.max(max_abs_diff(&got, &cpu_matmul(&x, &w, m, k, n)));
 
@@ -301,8 +303,8 @@ fn matmul_with_q4_b_matches_cpu() {
             &format!("matmul_bt_q4b {m}x{n}x{k}"),
             &got,
             &want,
-            1e-4,
-            1e-4,
+            atol,
+            rtol,
         );
         bwd_diff = bwd_diff.max(max_abs_diff(&got, &want));
     }
@@ -348,14 +350,16 @@ fn matmul_with_q4_b_matches_cpu_for_every_group_size() {
             );
             let w_dq = q4_round(&w, k, n, group);
 
+            let coop_q4 = g.engine.coop_quant_active() && m >= 2 && k >= 16 && n >= 16;
+            let (atol, rtol) = if coop_q4 { (2e-3, 2e-3) } else { (1e-4, 1e-4) };
             let y = zeros(&[m, n]);
             g.engine.matmul_q4b(&g.ctx, &upload(&x, &[m, k]), &w_q, &y);
             assert_close(
                 &format!("matmul_q4b G={size} {m}x{k}x{n}"),
                 &read(&y),
                 &cpu_matmul(&x, &w_dq, m, k, n),
-                1e-4,
-                1e-4,
+                atol,
+                rtol,
             );
 
             let dy = rand_vec(m * n, 1700 + seed as u64);
@@ -366,8 +370,8 @@ fn matmul_with_q4_b_matches_cpu_for_every_group_size() {
                 &format!("matmul_bt_q4b G={size} {m}x{n}x{k}"),
                 &read(&dx),
                 &cpu_matmul(&dy, &transpose(&w_dq, k, n), m, n, k),
-                1e-4,
-                1e-4,
+                atol,
+                rtol,
             );
         }
     }
@@ -426,7 +430,7 @@ fn fast_q4_matvec_matches_the_f64_reference_of_the_decoded_weights() {
     } else {
         &[false]
     };
-    let mut worst = 0f64;
+    let (mut worst, mut routed) = (0f64, 0f64);
     for (seed, &(k, n)) in [
         (64, 3),
         (128, 33),
@@ -456,6 +460,17 @@ fn fast_q4_matvec_matches_the_f64_reference_of_the_decoded_weights() {
                     .sum()
             })
             .collect();
+        // The variant the router picks.
+        let y = zeros(&[1, n]);
+        g.engine.matmul_q4b(&g.ctx, &xt, &w_q, &y);
+        for (c, (&gv, &wv)) in read(&y).iter().zip(&want).enumerate() {
+            let err = (f64::from(gv) - wv).abs();
+            routed = routed.max(err);
+            assert!(
+                err <= 1e-4 + 1e-4 * wv.abs(),
+                "routed {k}x{n} column {c}: got {gv}, want {wv}"
+            );
+        }
         for &subgroup in subgroup_options {
             for (rows, simdgroups, blocks) in [
                 (4, 2, 1),
@@ -488,7 +503,7 @@ fn fast_q4_matvec_matches_the_f64_reference_of_the_decoded_weights() {
     }
     let _ = writeln!(
         std::io::stderr(),
-        "fast q4 matvec vs f64 reference of the decoded weights: max |diff| {worst:.3e} (tolerance 1e-4 + 1e-4 |want|)"
+        "fast q4 matvec vs f64 reference of the decoded weights: max |diff| {worst:.3e}, routed {routed:.3e} (tolerance 1e-4 + 1e-4 |want|)"
     );
 }
 
@@ -514,6 +529,8 @@ fn few_row_q4_products_match_the_f64_reference_and_the_one_row_kernel() {
         let w_dq = q4::dequantize(&words, k, n, Q4Group::DEFAULT);
         let w_q = UnifiedTensor::from_q4_words(&g.ctx, &words, [k, n], Q4Group::DEFAULT).unwrap();
         for m in [2usize, 3, 4, 5, 8, 9, 16, 17, 20] {
+            let coop_q4 = g.engine.coop_quant_active() && m > 16 && k >= 16 && n >= 16;
+            let tol = if coop_q4 { 2e-3 } else { 1e-4 };
             let x = rand_vec(m * k, 2000 + (seed * 31 + m) as u64);
             let xt = upload(&x, &[m, k]);
             let y = zeros(&[m, n]);
@@ -532,10 +549,10 @@ fn few_row_q4_products_match_the_f64_reference_and_the_one_row_kernel() {
                     let err = (f64::from(gv) - want).abs();
                     worst = worst.max(err);
                     assert!(
-                        err <= 1e-4 + 1e-4 * want.abs(),
+                        err <= tol + tol * want.abs(),
                         "{m}x{k}x{n} row {r} column {c}: got {gv}, want {want}"
                     );
-                    if apple && k % 64 == 0 {
+                    if apple && k % 64 == 0 && !coop_q4 {
                         let diff = (gv - one[c]).abs();
                         assert!(
                             diff <= 1e-5 + 1e-5 * one[c].abs(),
@@ -791,7 +808,18 @@ fn matmul_with_b_along_k_matches_cpu_at_odd_shapes() {
         let w_q = UnifiedTensor::from_f32_as_q4(&g.ctx, &b, &[k, n], Q4Group::DEFAULT).unwrap();
         let out = zeros(&[m, n]);
         g.engine.matmul_q4b(&g.ctx, &a_up, &w_q, &out);
-        check("matmul_q4b", &out, &q4_round(&b, k, n, Q4Group::DEFAULT));
+        let q4_dq = q4_round(&b, k, n, Q4Group::DEFAULT);
+        if g.engine.coop_quant_active() && m >= 2 && k >= 16 && n >= 16 {
+            assert_close(
+                &format!("matmul_q4b {m}x{k}x{n}"),
+                &read(&out),
+                &cpu_matmul(&a, &q4_dq, m, k, n),
+                2e-3,
+                2e-3,
+            );
+        } else {
+            check("matmul_q4b", &out, &q4_dq);
+        }
     }
 }
 
@@ -1487,6 +1515,86 @@ fn rms_norm_matches_cpu() {
     assert_close("rms_norm_eps", &read(&out), &want, 1e-5, 1e-4);
 }
 
+/// `add_rms_norm` against an f64 reference and against `add` followed by
+/// `rms_norm_eps`: odd and wide row lengths, one row, seven rows, 256 rows,
+/// two values of eps. The sum is the f32 sum, and both outputs have the same
+/// bits as the two separate kernels.
+#[test]
+#[ignore = "needs a GPU; run with --ignored --test-threads=1"]
+fn add_rms_norm_matches_f64_and_the_two_kernels() {
+    let (_lock, g) = gpu();
+    let cases = [
+        (1, 1, 1e-5),
+        (1, 37, 1e-5),
+        (7, 63, 1e-5),
+        (7, 255, 1e-2),
+        (256, 257, 1e-5),
+        (256, 576, 1e-5),
+        (3, 1000, 1e-5),
+        (2, 4100, 1e-2),
+    ];
+    for (n, &(rows, len, eps)) in cases.iter().enumerate() {
+        let a = rand_vec(rows * len, 100 + n as u64);
+        let b = rand_vec(rows * len, 200 + n as u64);
+        let w = rand_vec(len, 300 + n as u64);
+        let (au, bu, wu) = (
+            upload(&a, &[rows, len]),
+            upload(&b, &[rows, len]),
+            upload(&w, &[len]),
+        );
+        let sum = zeros(&[rows, len]);
+        let out = zeros(&[rows, len]);
+        g.engine
+            .add_rms_norm(&g.ctx, &au, &bu, &wu, &sum, &out, eps);
+        let (got_sum, got_out) = (read(&sum), read(&out));
+
+        let want_sum: Vec<f32> = a.iter().zip(&b).map(|(x, y)| x + y).collect();
+        assert_eq!(got_sum, want_sum, "sum {rows}x{len}");
+        let mut want = Vec::new();
+        for row in want_sum.chunks(len) {
+            let ss: f64 = row.iter().map(|v| f64::from(*v) * f64::from(*v)).sum();
+            let inv = 1.0 / (ss / len as f64 + f64::from(eps)).sqrt();
+            want.extend(
+                row.iter()
+                    .zip(&w)
+                    .map(|(v, wi)| (f64::from(*v) * inv * f64::from(*wi)) as f32),
+            );
+        }
+        assert_close(
+            &format!("add_rms_norm {rows}x{len}"),
+            &got_out,
+            &want,
+            1e-5,
+            1e-4,
+        );
+
+        let h = zeros(&[rows, len]);
+        let normed = zeros(&[rows, len]);
+        g.engine.add(&g.ctx, &au, &bu, &h);
+        g.engine.rms_norm_eps(&g.ctx, &h, &wu, &normed, eps);
+        assert_eq!(got_sum, read(&h), "bits of the sum {rows}x{len}");
+        assert_eq!(got_out, read(&normed), "bits of the norm {rows}x{len}");
+    }
+    // Worked by hand: a = [1, 2], b = [2, 2], sum [3, 4], eps 0, weight [1, 2].
+    // inv = 1 / sqrt(12.5), so the output is [3, 8] * 0.2828427.
+    let (au, bu, wu) = (
+        upload(&[1.0, 2.0], &[1, 2]),
+        upload(&[2.0, 2.0], &[1, 2]),
+        upload(&[1.0, 2.0], &[2]),
+    );
+    let (sum, out) = (zeros(&[1, 2]), zeros(&[1, 2]));
+    g.engine
+        .add_rms_norm(&g.ctx, &au, &bu, &wu, &sum, &out, 0.0);
+    assert_eq!(read(&sum), vec![3.0, 4.0]);
+    assert_close(
+        "worked row",
+        &read(&out),
+        &[0.848_528, 2.262_742],
+        1e-5,
+        1e-5,
+    );
+}
+
 /// Gradients of RMSNorm over rows of `len`: `(grad_x, grad_w)`.
 fn cpu_rms_norm_backward(
     x: &[f32],
@@ -2104,6 +2212,47 @@ fn masked_cross_entropy_weighted_scales_each_row() {
     }
     assert_close("weighted loss", &read(&loss), &want_loss, 1e-4, 1e-4);
     assert_close("weighted grad", &read(&grad), &want_grad, 1e-6, 1e-3);
+}
+
+#[test]
+#[ignore = "needs a GPU; run with --ignored --test-threads=1"]
+fn online_softmax_and_masked_ce_propagate_nan() {
+    let (_lock, g) = gpu();
+    // Width > 256 so thread 0 visits both a NaN at index 0 and a finite value at index 256.
+    let (rows, vocab) = (2, 300);
+    let mut logits = vec![0.5f32; rows * vocab];
+    logits[0] = f32::NAN;
+    for v in &mut logits[vocab..2 * vocab] {
+        *v = f32::NAN;
+    }
+    let logits_gpu = upload(&logits, &[rows, vocab]);
+
+    let sm_out = zeros(&[rows, vocab]);
+    g.engine.softmax(&g.ctx, &logits_gpu, &sm_out);
+    let sm = read(&sm_out);
+    assert!(
+        sm.iter().all(|v| v.is_nan()),
+        "a NaN logit must poison every softmax output in its row"
+    );
+
+    let targets: Vec<u32> = vec![1, 1];
+    let weights: Vec<f32> = vec![1.0, 1.0];
+    let target_buf = UnifiedTensor::from_bytes(&g.ctx, bytemuck::cast_slice(&targets), &[rows]);
+    let grad = zeros(&[rows, vocab]);
+    let loss = zeros(&[rows]);
+    g.engine.masked_cross_entropy_weighted(
+        &g.ctx,
+        &logits_gpu,
+        &target_buf,
+        &upload(&weights, &[rows]),
+        &grad,
+        &loss,
+    );
+    let losses = read(&loss);
+    assert!(
+        losses.iter().all(|v| !v.is_finite()),
+        "a NaN logit must yield a non-finite cross-entropy loss even when the target logit is finite: {losses:?}"
+    );
 }
 
 #[test]
@@ -2800,7 +2949,7 @@ fn affine_dequantize_large_uses_2d_dispatch() {
 #[ignore = "needs a GPU; run with --ignored --test-threads=1"]
 fn cross_entropy_matches_cpu() {
     let (_lock, g) = gpu();
-    for &(vocab, target) in &[(1usize, 0u32), (10, 3), (5000, 4321)] {
+    for &(vocab, target) in &[(1usize, 0u32), (10, 3), (5000, 4321), (32_768, 17_001)] {
         let logits: Vec<f32> = rand_vec(vocab, vocab as u64)
             .iter()
             .map(|v| v * 5.0)
@@ -2832,6 +2981,17 @@ fn top_k_matches_cpu() {
     let mut idx: Vec<u32> = (0..500).collect();
     idx.sort_by(|a, b| x[*b as usize].total_cmp(&x[*a as usize]));
     assert_eq!(got, idx[..k].to_vec());
+
+    // Tied maxima resolve to lower index first across workgroup threads.
+    let mut tied = vec![-1.0f32; 600];
+    for &pos in &[7usize, 263, 519, 42] {
+        tied[pos] = 5.0;
+    }
+    tied[300] = 9.0;
+    let out_tied = zeros(&[5]);
+    g.engine.top_k(&g.ctx, &upload(&tied, &[600]), &out_tied, 5);
+    let got_tied: Vec<u32> = read(&out_tied).iter().map(|v| v.to_bits()).collect();
+    assert_eq!(got_tied, vec![300, 7, 42, 263, 519]);
 }
 
 #[test]
@@ -2865,6 +3025,59 @@ fn conv1d_matches_cpu() {
         }
     }
     assert_close("conv1d", &read(&out), &want, 1e-5, 1e-5);
+}
+
+#[test]
+#[ignore = "needs a GPU; run with --ignored --test-threads=1"]
+fn conv1d_backward_matches_cpu() {
+    let (_lock, g) = gpu();
+    for (dim, seq, seed) in [(4usize, 1usize, 901u64), (6, 21, 902), (8, 531, 903)] {
+        let x = rand_vec(dim * seq, seed);
+        let w = rand_vec(dim * 3, seed + 10);
+        let go = rand_vec(dim * seq, seed + 20);
+        let gx = zeros(&[dim, seq]);
+        let gw = zeros(&[dim, 3]);
+        let gb = zeros(&[dim]);
+        g.engine.conv1d_backward(
+            &g.ctx,
+            &upload(&x, &[dim, seq]),
+            &upload(&w, &[dim, 3]),
+            &upload(&go, &[dim, seq]),
+            &gx,
+            &gw,
+            &gb,
+        );
+        let mut want_gx = vec![0.0f32; dim * seq];
+        let mut want_gw = vec![0.0f32; dim * 3];
+        let mut want_gb = vec![0.0f32; dim];
+        for d in 0..dim {
+            let mut b_acc = 0.0f64;
+            let mut w_acc = [0.0f64; 3];
+            for s in 0..seq {
+                let gv = go[d * seq + s] as f64;
+                b_acc += gv;
+                let mut x_acc = 0.0f64;
+                for kk in 0..3 {
+                    let i = s as isize + kk as isize - 1;
+                    if i >= 0 && (i as usize) < seq {
+                        w_acc[kk] += gv * x[d * seq + i as usize] as f64;
+                    }
+                    let j = s as isize + 1 - kk as isize;
+                    if j >= 0 && (j as usize) < seq {
+                        x_acc += go[d * seq + j as usize] as f64 * w[d * 3 + kk] as f64;
+                    }
+                }
+                want_gx[d * seq + s] = x_acc as f32;
+            }
+            for kk in 0..3 {
+                want_gw[d * 3 + kk] = w_acc[kk] as f32;
+            }
+            want_gb[d] = b_acc as f32;
+        }
+        assert_close("conv1d_bw gx", &read(&gx), &want_gx, 1e-4, 1e-4);
+        assert_close("conv1d_bw gw", &read(&gw), &want_gw, 1e-4, 1e-4);
+        assert_close("conv1d_bw gb", &read(&gb), &want_gb, 1e-4, 1e-4);
+    }
 }
 
 #[test]
@@ -2907,6 +3120,23 @@ fn optimizers_match_cpu() {
     assert_close("adamw m", &read(&tm), &wm, 1e-6, 1e-5);
     assert_close("adamw v", &read(&tv), &wv, 1e-6, 1e-5);
     assert_close("adamw w", &read(&tw), &ww, 1e-5, 1e-4);
+
+    // Large step count t where bias correction approaches 1.0 in f64.
+    let p_late = AdamParams { t: 10_000.0, ..p };
+    let (tw2, tm2, tv2) = (upload(&w, &[n]), upload(&m0, &[n]), upload(&v0, &[n]));
+    g.engine
+        .adamw_update(&g.ctx, &tw2, &upload(&grad, &[n]), &tm2, &tv2, &p_late);
+    let ib1 = (1.0 / (1.0 - f64::from(p_late.beta1).powf(f64::from(p_late.t)))) as f32;
+    let ib2 = (1.0 / (1.0 - f64::from(p_late.beta2).powf(f64::from(p_late.t)))) as f32;
+    let mut ww2 = vec![0.0; n];
+    for i in 0..n {
+        let m = p_late.beta1 * m0[i] + (1.0 - p_late.beta1) * grad[i];
+        let v = p_late.beta2 * v0[i] + (1.0 - p_late.beta2) * grad[i] * grad[i];
+        let mh = m * ib1;
+        let vh = v * ib2;
+        ww2[i] = w[i] - p_late.lr * (mh / (vh.sqrt() + p_late.eps) + p_late.weight_decay * w[i]);
+    }
+    assert_close("adamw late w", &read(&tw2), &ww2, 1e-5, 1e-4);
 }
 
 /// A range whose end does not fit the kernel's 32-bit index is an error, and
@@ -2981,6 +3211,22 @@ fn gradient_utilities_match_cpu() {
     let mut want = vec![0.0; n];
     want.extend_from_slice(&a);
     assert_close("copy_tensor", &read(&dst), &want, 0.0, 0.0);
+
+    let slice_dst = zeros(&[n]);
+    let src_t = upload(&a, &[n]);
+    g.engine
+        .copy_tensor_slice(&g.ctx, &src_t, 5 * 4, &slice_dst, 2 * 4, 12 * 4);
+    g.engine
+        .copy_tensor_slice(&g.ctx, &src_t, 0, &slice_dst, 0, 0);
+    let mut want_slice = vec![0.0; n];
+    want_slice[2..14].copy_from_slice(&a[5..17]);
+    assert_close(
+        "copy_tensor_slice",
+        &read(&slice_dst),
+        &want_slice,
+        0.0,
+        0.0,
+    );
 }
 
 /// CPU copy of the WGSL `hash3` used for attention dropout.
@@ -4621,6 +4867,98 @@ fn transposed_a_matmul_matches_f64_at_lora_gradient_shapes() {
     }
 }
 
+/// `pack_columns` against the same matrices laid side by side on the host, bit
+/// for bit: the backward pass of fused projections reads the packed matrix in
+/// place of the sources, so one wrong element is a wrong gradient.
+#[test]
+#[ignore = "needs a GPU; run with --ignored --test-threads=1"]
+fn pack_columns_puts_the_sources_side_by_side_bit_for_bit() {
+    let (_lock, g) = gpu();
+    // One to four sources, widths that are not multiples of 4, one row, one
+    // column, and the widths of SmolLM2-1.7B's q, k and v with LoRA rank 8
+    // on each.
+    let cases: [(usize, &[usize]); 7] = [
+        (1, &[3, 5]),
+        (7, &[4, 1, 9]),
+        (5, &[6]),
+        (33, &[64, 64, 64, 24]),
+        (3, &[2048, 2048, 2048, 24]),
+        (9, &[1]),
+        (65, &[1, 7, 1]),
+    ];
+    for (case, &(rows, widths)) in cases.iter().enumerate() {
+        let data: Vec<Vec<f32>> = (0..widths.len())
+            .map(|s| rand_vec(rows * widths[s], 60 + 4 * case as u64 + s as u64))
+            .collect();
+        let sources: Vec<UnifiedTensor> = data
+            .iter()
+            .zip(widths)
+            .map(|(d, &w)| upload(d, &[rows, w]))
+            .collect();
+        let refs: Vec<&UnifiedTensor> = sources.iter().collect();
+        let width = widths.iter().sum();
+        let out = UnifiedTensor::empty(&g.ctx, &[rows, width]);
+        g.engine.pack_columns(&g.ctx, &refs, &out).unwrap();
+        let mut want = Vec::with_capacity(rows * width);
+        for r in 0..rows {
+            for (d, &w) in data.iter().zip(widths) {
+                want.extend_from_slice(&d[r * w..(r + 1) * w]);
+            }
+        }
+        assert_eq!(
+            bits(&read(&out)),
+            bits(&want),
+            "rows {rows}, widths {widths:?}"
+        );
+    }
+    let a = upload(&rand_vec(8, 80), &[2, 4]);
+    let b = upload(&rand_vec(9, 81), &[3, 3]);
+    let out = UnifiedTensor::empty(&g.ctx, &[2, 8]);
+    let none: [&UnifiedTensor; 0] = [];
+    assert!(
+        g.engine.pack_columns(&g.ctx, &none, &out).is_err(),
+        "no source"
+    );
+    assert!(
+        g.engine.pack_columns(&g.ctx, &[&a; 5], &out).is_err(),
+        "five sources"
+    );
+    assert!(
+        g.engine.pack_columns(&g.ctx, &[&a], &out).is_err(),
+        "width not the sum"
+    );
+    let out7 = UnifiedTensor::empty(&g.ctx, &[2, 7]);
+    assert!(
+        g.engine.pack_columns(&g.ctx, &[&a, &b], &out7).is_err(),
+        "rows differ"
+    );
+    let half = UnifiedTensor::from_f32_as_f16(&g.ctx, &[0.5; 8], &[2, 4]);
+    assert!(
+        g.engine.pack_columns(&g.ctx, &[&a, &half], &out).is_err(),
+        "an f16 source"
+    );
+    assert!(
+        g.engine.pack_columns(&g.ctx, &[&a], &a).is_err(),
+        "out is the source"
+    );
+    let limits = g.ctx.device.limits();
+    let most = limits
+        .max_storage_buffer_binding_size
+        .min(limits.max_buffer_size) as usize
+        / 4;
+    assert!(ComputeEngine::pack_columns_fits(&g.ctx, 1, most));
+    assert!(!ComputeEngine::pack_columns_fits(&g.ctx, 1, most + 1));
+    assert!(!ComputeEngine::pack_columns_fits(&g.ctx, usize::MAX, 2));
+    g.engine.pack_columns(&g.ctx, &[&a, &a], &out).unwrap();
+    let ra = read(&a);
+    let mut want = Vec::with_capacity(16);
+    for row in [&ra[..4], &ra[4..]] {
+        want.extend_from_slice(row);
+        want.extend_from_slice(row);
+    }
+    assert_eq!(bits(&read(&out)), bits(&want), "one source twice");
+}
+
 /// The GPU embedding lookup and its gradient against the host: rows copied
 /// exactly, zeros for ids outside the table, and each table row's gradient
 /// summed in position order, so both match bit for bit. 300 x 70 spans many
@@ -5786,28 +6124,35 @@ fn q8_tile_kernel_matches_f64_for_many_rows() {
             let a = rand_vec(m * k, 12_100 + 200 * seed + m as u64);
             let a_up = upload(&a, &[m, k]);
             let want = f64_matmul(&a, &seen, (m, k, n), false);
+            let coop_q8 = g.engine.coop_quant_active() && k >= 16 && n >= 16;
             for path in [MatmulPath::Auto, MatmulPath::Previous] {
                 let out = zeros(&[m, n]);
                 g.engine
                     .matmul_with_path(&g.ctx, false, &a_up, &b, &out, path)
                     .unwrap();
+                let (atol, rtol) = if coop_q8 && matches!(path, MatmulPath::Auto) {
+                    (3e-3, 3e-3)
+                } else {
+                    (2e-4, 1e-4)
+                };
                 assert_close(
                     &format!("q8 {m}x{k}x{n} {path:?}"),
                     &read(&out),
                     &want,
-                    2e-4,
-                    1e-4,
+                    atol,
+                    rtol,
                 );
             }
             // The public wrapper takes the same route as Auto.
             let out = zeros(&[m, n]);
             g.engine.matmul_q8b(&g.ctx, &a_up, &b, &out);
+            let (atol, rtol) = if coop_q8 { (3e-3, 3e-3) } else { (2e-4, 1e-4) };
             assert_close(
                 &format!("matmul_q8b {m}x{k}x{n}"),
                 &read(&out),
                 &want,
-                2e-4,
-                1e-4,
+                atol,
+                rtol,
             );
         }
     }
@@ -5853,6 +6198,9 @@ fn q8_input_gradient_matches_f64_of_the_decoded_weights() {
             let dy_up = upload(&dy, &[m, n]);
             // a is [M, N], the reduction runs over N, out is [M, K].
             let product = f64_matmul(&dy, &seen, (m, n, k), true);
+            let coop_q8 = g.engine.coop_quant_active() && m >= 2 && k >= 16 && n >= 16;
+            // Cooperative Q8 stages f16 operands; rounding over N terms scales with sqrt(N).
+            let coop_tol = (1e-4 * (n as f32).sqrt()).max(5e-3);
             for path in [MatmulPath::Auto, MatmulPath::Previous] {
                 let out = upload(&vec![f32::NAN; m * k], &[m, k]);
                 let launch = g
@@ -5862,23 +6210,33 @@ fn q8_input_gradient_matches_f64_of_the_decoded_weights() {
                 if path == MatmulPath::Previous {
                     assert_eq!(launch, None, "{name}: the tile kernel is no small-M launch");
                 }
+                let (atol, rtol) = if coop_q8 && matches!(path, MatmulPath::Auto) {
+                    (coop_tol, 5e-3)
+                } else {
+                    (2e-4, 1e-4)
+                };
                 assert_close(
                     &format!("q8 dX {name} {m}x{n}x{k} {path:?}"),
                     &read(&out),
                     &product,
-                    2e-4,
-                    1e-4,
+                    atol,
+                    rtol,
                 );
             }
             // The public wrapper takes the same route as Auto.
             let out = upload(&vec![f32::NAN; m * k], &[m, k]);
             g.engine.matmul_bt_q8b(&g.ctx, &dy_up, &b, &out);
+            let (atol, rtol) = if coop_q8 {
+                (coop_tol, 5e-3)
+            } else {
+                (2e-4, 1e-4)
+            };
             assert_close(
                 &format!("matmul_bt_q8b {name} {m}x{n}x{k}"),
                 &read(&out),
                 &product,
-                2e-4,
-                1e-4,
+                atol,
+                rtol,
             );
             // The accumulate and blend epilogues: the autograd graph
             // accumulates the gradients of a tensor used twice this way.
@@ -5895,8 +6253,8 @@ fn q8_input_gradient_matches_f64_of_the_decoded_weights() {
                     &format!("matmul_bt_into {label} {name} {m}x{n}x{k}"),
                     &read(&out),
                     &want,
-                    2e-4,
-                    1e-4,
+                    atol,
+                    rtol,
                 );
             }
         }

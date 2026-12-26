@@ -145,6 +145,100 @@ fn json_errors_are_one_object_on_stdout() {
     }
 }
 
+/// `info --check` exits with 2 and status `software_adapter` when the adapter
+/// it would use is a software rasteriser, and runs the check with
+/// `--allow-software`; on a hardware GPU it passes with status `ok`. Under
+/// lavapipe, as in CI, the first case holds.
+#[test]
+#[ignore = "needs a GPU"]
+fn info_check_refuses_a_software_adapter_unless_allowed() {
+    let out = ferrotensor(&["info", "--check", "--json"]);
+    let stdout = text(&out.stdout);
+    let info: serde_json::Value =
+        serde_json::from_str(&stdout).unwrap_or_else(|e| panic!("{e}\nstdout: {stdout}"));
+    let selected = info["adapters"]
+        .as_array()
+        .expect("adapters")
+        .iter()
+        .find(|a| a["selected"] == true)
+        .expect("a selected adapter");
+    assert!(info["hidden_adapters"].is_array(), "{info}");
+    assert!(info["warnings"].is_array(), "{info}");
+    if selected["device_type"] != "Cpu" {
+        assert_eq!(out.status.code(), Some(0), "{info}");
+        assert_eq!(info["status"], "ok", "{info}");
+        return;
+    }
+    assert_eq!(out.status.code(), Some(2), "{info}");
+    assert_eq!(info["status"], "software_adapter", "{info}");
+    let error = info["error"].as_str().expect("an error");
+    assert!(error.contains("--allow-software"), "{error}");
+    let allowed = ferrotensor(&["info", "--check", "--json", "--allow-software"]);
+    let again: serde_json::Value =
+        serde_json::from_str(&text(&allowed.stdout)).expect("the JSON report");
+    assert_eq!(allowed.status.code(), Some(0), "{again}");
+    assert_eq!(again["status"], "software_adapter", "{again}");
+    let checks = again["checks"].as_array().expect("checks");
+    assert!(
+        !checks.is_empty() && checks.iter().all(|c| c["passed"] == true),
+        "{again}"
+    );
+}
+
+/// A Vulkan driver file that does not exist is named in `info`'s warnings:
+/// the loader skips it without a word.
+#[test]
+fn info_warns_about_a_driver_file_that_does_not_exist() {
+    let tmp = common::TempDir::new("missing-icd");
+    let missing = tmp.path().join("radeon_icd.x86_64.json");
+    let out = Command::new(env!("CARGO_BIN_EXE_ferrotensor"))
+        .args(["info", "--json"])
+        .env("VK_DRIVER_FILES", &missing)
+        .output()
+        .expect("run the ferrotensor binary");
+    let stdout = text(&out.stdout);
+    let info: serde_json::Value =
+        serde_json::from_str(&stdout).unwrap_or_else(|e| panic!("{e}\nstdout: {stdout}"));
+    let warnings = info["warnings"].as_array().expect("warnings");
+    assert!(
+        warnings
+            .iter()
+            .any(|w| w.as_str().is_some_and(|w| w.contains(s(&missing)))),
+        "{info}"
+    );
+}
+
+/// Under WSL (`WSL_DISTRO_NAME` set) with no hardware GPU selected, `info`
+/// says how to reach the GPU through Direct3D 12; with a hardware GPU it
+/// gives no such hint.
+#[test]
+fn info_under_wsl_gives_the_d3d12_route_without_a_gpu() {
+    let out = Command::new(env!("CARGO_BIN_EXE_ferrotensor"))
+        .args(["info", "--json"])
+        .env("WSL_DISTRO_NAME", "Test")
+        .output()
+        .expect("run the ferrotensor binary");
+    let stdout = text(&out.stdout);
+    let info: serde_json::Value =
+        serde_json::from_str(&stdout).unwrap_or_else(|e| panic!("{e}\nstdout: {stdout}"));
+    let hardware = info["adapters"]
+        .as_array()
+        .expect("adapters")
+        .iter()
+        .any(|a| a["selected"] == true && a["device_type"] != "Cpu");
+    let hints = info["hints"].as_array().expect("hints");
+    if hardware {
+        assert!(hints.is_empty(), "{info}");
+    } else {
+        assert!(
+            hints.iter().any(|h| h
+                .as_str()
+                .is_some_and(|h| h.contains("GALLIUM_DRIVER=d3d12"))),
+            "{info}"
+        );
+    }
+}
+
 /// `export-adapter` reads only `config.json`, and refuses a config the model
 /// builder refuses with exit code 2, naming the file and the field.
 #[test]
@@ -152,7 +246,7 @@ fn export_adapter_refuses_an_unsupported_config_with_2() {
     let model = model_dir("unsupported-act-export");
     let config_path = model.path().join("config.json");
     let mut config = read_json(&config_path);
-    config["hidden_act"] = serde_json::json!("gelu");
+    config["hidden_act"] = serde_json::json!("quick_gelu");
     std::fs::write(&config_path, config.to_string()).expect("write config");
     let out = model.path().join("peft");
     let run = ferrotensor(&[
@@ -168,7 +262,7 @@ fn export_adapter_refuses_an_unsupported_config_with_2() {
     assert_eq!(run.status.code(), Some(2), "stderr: {stderr}");
     assert!(stderr.contains("config.json"), "{stderr}");
     assert!(
-        stderr.contains("hidden_act \"gelu\" is not supported"),
+        stderr.contains("hidden_act \"quick_gelu\" is not supported"),
         "{stderr}"
     );
     assert!(!out.exists(), "nothing is written");
@@ -181,7 +275,7 @@ fn unsupported_config_feature_exits_with_2() {
     let model = model_dir("unsupported-act");
     let config_path = model.path().join("config.json");
     let mut config = read_json(&config_path);
-    config["hidden_act"] = serde_json::json!("gelu");
+    config["hidden_act"] = serde_json::json!("quick_gelu");
     std::fs::write(&config_path, config.to_string()).expect("write config");
     let dir = s(model.path());
     for args in [
@@ -197,7 +291,7 @@ fn unsupported_config_feature_exits_with_2() {
         let json: serde_json::Value = serde_json::from_str(&stdout).expect("error json");
         let error = json["error"].as_str().expect("error string");
         assert!(
-            error.contains("hidden_act \"gelu\" is not supported"),
+            error.contains("hidden_act \"quick_gelu\" is not supported"),
             "{args:?}: {error}"
         );
     }
@@ -2061,7 +2155,10 @@ fn chat_refuses_a_tokenizer_without_chatml_tokens() {
     let run = ferrotensor_with_input(&["chat", "--model", s(model.path())], "");
     let stderr = text(&run.stderr);
     assert_eq!(run.status.code(), Some(2), "stderr: {stderr}");
-    assert!(stderr.contains("ChatML models only"), "stderr: {stderr}");
+    assert!(
+        stderr.contains("no supported chat template"),
+        "stderr: {stderr}"
+    );
     assert!(stderr.contains("generate --raw"), "stderr: {stderr}");
 }
 
@@ -2416,6 +2513,54 @@ fn serve_warns_when_it_listens_beyond_the_loopback_address() {
     assert_eq!(status, 200);
 }
 
+/// The tiny tokenizer with Mistral's `<s>` 1, `</s>` 2, `[INST]` 62 and
+/// `[/INST]` 63 as added tokens and no post-processor.
+fn write_tiny_mistral_tokenizer(dir: &Path) {
+    common::write_tiny_tokenizer(dir);
+    let path = dir.join("tokenizer.json");
+    let mut json = read_json(&path);
+    let mut added = Vec::new();
+    for (id, token) in [(1, "<s>"), (2, "</s>"), (62, "[INST]"), (63, "[/INST]")] {
+        let vocab = json["model"]["vocab"].as_object_mut().expect("vocab");
+        vocab.remove(&format!("w{id}"));
+        vocab.insert(token.to_string(), serde_json::json!(id));
+        added.push(serde_json::json!({
+            "id": id, "content": token, "single_word": false, "lstrip": false,
+            "rstrip": false, "normalized": false, "special": true
+        }));
+    }
+    json["added_tokens"] = serde_json::Value::Array(added);
+    std::fs::write(path, json.to_string()).expect("write tokenizer");
+}
+
+#[test]
+#[ignore = "needs a GPU"]
+fn serve_generate_and_chat_give_a_mistral_prompt_one_bos() {
+    let model = model_dir("serve-mistral");
+    write_tiny_mistral_tokenizer(model.path());
+    // <s> [INST] w5 w6 [/INST]
+    let generated = greedy_generate(model.path(), "w5 w6", "4", &[]);
+    assert_eq!(generated["prompt_tokens"], 5, "{generated}");
+    let replies = chat_replies(&chat(
+        model.path(),
+        &["--json", "--temperature", "0"],
+        "w5 w6\n",
+    ));
+    assert_eq!(replies[0]["prompt_tokens"], 5, "{replies:?}");
+
+    let server = Server::start(model.path(), &[]);
+    assert!(
+        server.log.contains("chat template: Mistral"),
+        "{}",
+        server.log
+    );
+    let body = chat_body(&[("user", "w5 w6")], serde_json::json!({}));
+    let (status, reply) = http_post(&server.addr, "/v1/chat/completions", &body);
+    assert_eq!(status, 200, "{reply}");
+    let reply = json_body(&reply);
+    assert_eq!(reply["usage"]["prompt_tokens"], 5, "{reply}");
+}
+
 #[test]
 #[ignore = "needs a GPU"]
 fn serve_refuses_a_tokenizer_without_chatml_tokens() {
@@ -2423,7 +2568,10 @@ fn serve_refuses_a_tokenizer_without_chatml_tokens() {
     let run = ferrotensor(&["serve", "--model", s(model.path()), "--port", "0"]);
     let stderr = text(&run.stderr);
     assert_eq!(run.status.code(), Some(2), "stderr: {stderr}");
-    assert!(stderr.contains("ChatML models only"), "stderr: {stderr}");
+    assert!(
+        stderr.contains("no supported chat template"),
+        "stderr: {stderr}"
+    );
 }
 
 #[test]

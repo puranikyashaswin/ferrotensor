@@ -628,3 +628,69 @@ fn bad_arguments_are_errors_not_an_empty_step() {
     assert!(matches!(loss(&mask, SEQUENCES, 8), Ok(true)));
     assert!(matches!(loss(&[0; ROWS], SEQUENCES, 8), Ok(false)));
 }
+
+#[test]
+#[ignore = "needs a GPU"]
+fn masked_cross_entropy_unit_and_scaled_backward_match() {
+    let gpu = gpu();
+    let raw = pseudo_random(ROWS * CLASSES, 42, 1.0);
+    let zeros = vec![0.0f32; ROWS * CLASSES];
+    let mask = mixed_mask();
+    let tgt = targets();
+
+    // Unit-seed backward on a non-leaf logits tensor (exercises the zero-copy path).
+    let leaf_unit = leaf(&gpu, &raw, &[SEQUENCES, SEQ_LEN, CLASSES], true);
+    let logits_unit = Tensor::add(
+        &leaf_unit,
+        &leaf(&gpu, &zeros, &[SEQUENCES, SEQ_LEN, CLASSES], false),
+        &gpu.engine,
+    );
+    let loss_unit = masked_cross_entropy_batch(&logits_unit, &tgt, &mask, SEQUENCES, &gpu.engine)
+        .expect("supervised tokens");
+    loss_unit.tensor.backward(&gpu.engine);
+    let grad_unit = pollster::block_on(
+        leaf_unit
+            .grad
+            .borrow()
+            .as_ref()
+            .expect("unit grad")
+            .to_vec(&gpu.ctx),
+    )
+    .expect("readback");
+
+    // Non-unit upstream seed (loss * 2.5): exercises the scaled copy path.
+    let leaf_scaled = leaf(&gpu, &raw, &[SEQUENCES, SEQ_LEN, CLASSES], true);
+    let logits_scaled = Tensor::add(
+        &leaf_scaled,
+        &leaf(&gpu, &zeros, &[SEQUENCES, SEQ_LEN, CLASSES], false),
+        &gpu.engine,
+    );
+    let loss_scaled =
+        masked_cross_entropy_batch(&logits_scaled, &tgt, &mask, SEQUENCES, &gpu.engine)
+            .expect("supervised tokens");
+    let scaled = Tensor::mul(
+        &loss_scaled.tensor,
+        &leaf(&gpu, &[2.5], &[1], false),
+        &gpu.engine,
+    );
+    scaled.backward(&gpu.engine);
+    let grad_scaled = pollster::block_on(
+        leaf_scaled
+            .grad
+            .borrow()
+            .as_ref()
+            .expect("scaled grad")
+            .to_vec(&gpu.ctx),
+    )
+    .expect("readback");
+
+    assert_eq!(grad_unit.len(), grad_scaled.len());
+    for (i, (&u, &s)) in grad_unit.iter().zip(&grad_scaled).enumerate() {
+        let diff = (s - u * 2.5).abs();
+        assert!(
+            diff < 1e-6,
+            "element {i}: scaled={s} vs 2.5*unit={} (diff={diff})",
+            u * 2.5
+        );
+    }
+}

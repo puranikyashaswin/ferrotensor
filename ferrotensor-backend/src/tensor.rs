@@ -2,16 +2,18 @@
 
 use crate::bind_cache::BindGroupCache;
 use crate::memory::{Allocation, MemoryCategory};
+use crate::metal::{HostMemory, Pins};
 use crate::pool::BufferPool;
 use crate::profile::GpuCounters;
 use crate::q4::{Q4Error, Q4Group};
 use crate::q8::Q8Error;
-use crate::WgpuContext;
+use crate::slot_memory::Lent;
+use crate::{SlotMemory, WgpuContext};
 use std::fmt;
 use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::Arc;
 use std::time::Instant;
-use wgpu::{util::DeviceExt, Buffer};
+use wgpu::Buffer;
 
 /// Why a readback ([`UnifiedTensor::to_vec`], [`UnifiedTensor::read_many`])
 /// or another wait for the GPU returned no result: wgpu could not map the
@@ -132,6 +134,10 @@ struct TensorData {
     memory: Option<Allocation>,
     /// Evicts the buffer when the tensor owns it and drops it.
     bind_groups: Arc<BindGroupCache>,
+    /// Lets go of the buffer when the tensor owns it and drops it.
+    pins: Option<Arc<Pins>>,
+    /// The buffer's memory, where the host can write it.
+    host: Option<Arc<HostMemory>>,
 }
 
 impl TensorData {
@@ -168,6 +174,8 @@ impl TensorData {
             pool,
             memory: Some(memory),
             bind_groups: Arc::clone(context.pool.bind_groups()),
+            pins: context.pool.pins().get().cloned(),
+            host: None,
         }
     }
 }
@@ -179,7 +187,12 @@ impl Drop for TensorData {
         drop(self.memory.take());
         match &self.pool {
             Some(pool) => pool.return_buffer(self.buffer.size(), self.buffer.clone()),
-            None => self.bind_groups.evict(&self.buffer),
+            None => {
+                self.bind_groups.evict(&self.buffer);
+                if let Some(pins) = &self.pins {
+                    pins.forget(&self.buffer);
+                }
+            }
         }
     }
 }
@@ -212,7 +225,8 @@ impl UnifiedTensor {
         }
     }
 
-    /// Uploads `data` to the start of the buffer, after all recorded work.
+    /// Uploads `data` to the start of the buffer, after all recorded work but
+    /// before the work that a [`hold`](WgpuContext::hold) keeps back.
     pub fn write_data(&self, context: &WgpuContext, data: &[u8]) {
         // A queue write runs before commands not yet submitted, so submit
         // them first: ops recorded earlier must see the old contents.
@@ -226,15 +240,7 @@ impl UnifiedTensor {
     /// Uploads `data` as an `f32` tensor of the given shape.
     pub fn new(context: &WgpuContext, data: &[f32], shape: &[usize]) -> Self {
         let size_in_bytes = (data.len() * 4) as u64;
-        let buffer = context
-            .device
-            .create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                label: Some("Tensor"),
-                contents: bytemuck::cast_slice(data),
-                usage: wgpu::BufferUsages::STORAGE
-                    | wgpu::BufferUsages::COPY_DST
-                    | wgpu::BufferUsages::COPY_SRC,
-            });
+        let buffer = context.filled_buffer("Tensor", bytemuck::cast_slice(data));
         context.note_upload(size_in_bytes);
         Self {
             data: Arc::new(TensorData::new(
@@ -288,14 +294,7 @@ impl UnifiedTensor {
             "empty_unpooled: Q4 and Q8 tensors are built with from_f32_as_q4 and from_f32_as_q8"
         );
         let size_in_bytes = (shape.iter().product::<usize>() * dtype.size_bytes()) as u64;
-        let buffer = context.device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("Unpooled Tensor"),
-            size: crate::memory::wgpu_buffer_size(size_in_bytes),
-            usage: wgpu::BufferUsages::STORAGE
-                | wgpu::BufferUsages::COPY_DST
-                | wgpu::BufferUsages::COPY_SRC,
-            mapped_at_creation: false,
-        });
+        let buffer = context.zeroed_buffer("Unpooled Tensor", size_in_bytes);
         Self {
             data: Arc::new(TensorData::new(
                 context,
@@ -309,6 +308,52 @@ impl UnifiedTensor {
             dtype,
             q4_group: None,
         }
+    }
+
+    /// A tensor of zeros of `dtype` in a buffer of its own, as
+    /// [`empty_unpooled`](Self::empty_unpooled), whose memory the host can
+    /// write directly on a GPU that shares it: see
+    /// [`slot_memory`](Self::slot_memory).
+    pub fn empty_shared(context: &WgpuContext, shape: &[usize], dtype: DType) -> Self {
+        assert!(
+            dtype != DType::Q4 && dtype != DType::Q8,
+            "empty_shared: Q4 and Q8 tensors are built with from_f32_as_q4 and from_f32_as_q8"
+        );
+        let size_in_bytes = (shape.iter().product::<usize>() * dtype.size_bytes()) as u64;
+        let Some((buffer, host)) = context.shared_buffer("Shared Tensor", size_in_bytes) else {
+            return Self::empty_unpooled(context, shape, dtype);
+        };
+        let buffer = Arc::new(buffer);
+        let mut data = TensorData::new(context, buffer, size_in_bytes, None, shape, dtype);
+        data.host = Some(host);
+        Self {
+            data: Arc::new(data),
+            shape: shape.to_vec(),
+            dtype,
+            q4_group: None,
+        }
+    }
+
+    /// `len` bytes of the tensor from byte `offset` on, to be written by the
+    /// host without a copy. `None` when the tensor was not made with
+    /// [`empty_shared`](Self::empty_shared), the GPU does not share its memory
+    /// with the host, the part is empty or passes the end, or another
+    /// [`SlotMemory`] that overlaps it is alive.
+    ///
+    /// No recorded or running work may use these bytes until it is dropped.
+    /// Nothing checks that here, unlike for
+    /// [`ExpertSlots::slot_memory`](crate::ExpertSlots::slot_memory).
+    pub fn slot_memory(&self, offset: usize, len: usize) -> Option<SlotMemory> {
+        let host = self.data.host.as_ref()?;
+        host.range(offset, len).map(SlotMemory::new)
+    }
+
+    /// The `len` bytes from byte `offset` on while a [`SlotMemory`] that
+    /// overlaps them is alive.
+    pub(crate) fn lent(&self, offset: usize, len: usize) -> Option<Lent> {
+        let host = self.data.host.as_ref()?;
+        let lent = Lent::new(Arc::clone(host), offset, len);
+        lent.is_alive().then_some(lent)
     }
 
     /// A zero-filled `f32` tensor.
@@ -351,15 +396,7 @@ impl UnifiedTensor {
         dtype: DType,
     ) -> Self {
         let size_in_bytes = data.len() as u64;
-        let buffer = context
-            .device
-            .create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                label: Some("Byte Tensor"),
-                contents: data,
-                usage: wgpu::BufferUsages::STORAGE
-                    | wgpu::BufferUsages::COPY_DST
-                    | wgpu::BufferUsages::COPY_SRC,
-            });
+        let buffer = context.filled_buffer("Byte Tensor", data);
         context.note_upload(size_in_bytes);
         Self {
             data: Arc::new(TensorData::new(
@@ -384,17 +421,50 @@ impl UnifiedTensor {
         }
     }
 
+    /// Uploads `u32` values as an `f32`-typed raw tensor (e.g. token ids or
+    /// scatter indices), avoiding a temporary byte copy on little-endian hosts.
+    pub fn from_u32(context: &WgpuContext, data: &[u32], shape: &[usize]) -> Self {
+        #[cfg(target_endian = "little")]
+        {
+            Self::from_bytes(context, bytemuck::cast_slice(data), shape)
+        }
+        #[cfg(not(target_endian = "little"))]
+        {
+            let mut bytes = Vec::with_capacity(data.len() * 4);
+            for &v in data {
+                bytes.extend_from_slice(&v.to_le_bytes());
+            }
+            Self::from_bytes(context, &bytes, shape)
+        }
+    }
+
+    /// Uploads raw IEEE 754 f16 bit patterns as an [`DType::FP16`] tensor,
+    /// padded to a whole 32-bit word (at least 4 bytes). Avoids an extra byte
+    /// copy on little-endian hosts when the count is non-zero and even.
+    pub fn from_f16_bits(context: &WgpuContext, halves: &[u16], shape: &[usize]) -> Self {
+        #[cfg(target_endian = "little")]
+        if !halves.is_empty() && halves.len().is_multiple_of(2) {
+            return Self::from_bytes_with_dtype(
+                context,
+                bytemuck::cast_slice(halves),
+                shape,
+                DType::FP16,
+            );
+        }
+        let mut bytes = Vec::with_capacity((halves.len() * 2).next_multiple_of(4).max(4));
+        for &h in halves {
+            bytes.extend_from_slice(&h.to_le_bytes());
+        }
+        bytes.resize(bytes.len().next_multiple_of(4).max(4), 0);
+        Self::from_bytes_with_dtype(context, &bytes, shape, DType::FP16)
+    }
+
     /// Uploads `data` rounded to f16, two values packed per 32-bit word
     /// (the first in the low half), as an [`DType::FP16`] tensor of `shape`.
     /// Half the memory of [`new`](Self::new); read it with the `*_f16b`
     /// matmuls, not [`to_vec`](Self::to_vec), which reads f32.
     pub fn from_f32_as_f16(context: &WgpuContext, data: &[f32], shape: &[usize]) -> Self {
-        let mut bytes: Vec<u8> = data
-            .iter()
-            .flat_map(|&v| half::f16::from_f32(v).to_le_bytes())
-            .collect();
-        // Storage bindings are whole 32-bit words.
-        bytes.resize(bytes.len().next_multiple_of(4).max(4), 0);
+        let bytes = f32_to_f16_bytes(data);
         Self::from_bytes_with_dtype(context, &bytes, shape, DType::FP16)
     }
 
@@ -683,6 +753,40 @@ impl UnifiedTensor {
         Ok(res)
     }
 
+    /// Copies several `f32` tensors back to the CPU as one run of values, in
+    /// order, with one readback: the parts are joined on the GPU and the host
+    /// waits once. The values equal those of one [`to_vec`](Self::to_vec) per
+    /// part, put end to end.
+    ///
+    /// # Panics
+    /// When a part is not [`DType::FP32`].
+    ///
+    /// # Errors
+    /// As [`to_vec`](Self::to_vec).
+    pub async fn to_vec_joined(
+        context: &WgpuContext,
+        parts: &[&UnifiedTensor],
+    ) -> Result<Vec<f32>, ReadbackError> {
+        assert!(
+            parts.iter().all(|part| part.dtype == DType::FP32),
+            "to_vec_joined joins f32 tensors"
+        );
+        if let [only] = parts {
+            return only.to_vec(context).await;
+        }
+        let total: u64 = parts.iter().map(|part| part.size_in_bytes()).sum();
+        let joined = UnifiedTensor::empty(context, &[(total / 4) as usize]);
+        context.record(|encoder| {
+            let mut at = 0;
+            for part in parts {
+                let size = part.size_in_bytes();
+                encoder.copy_buffer_to_buffer(&part.data.buffer, 0, &joined.data.buffer, at, size);
+                at += size;
+            }
+        });
+        joined.to_vec(context).await
+    }
+
     /// Starts the copy of the tensor back to the CPU and returns without
     /// waiting for it: the copy is queued behind the work recorded so far,
     /// that work is submitted, and work recorded afterwards runs after the
@@ -707,7 +811,7 @@ impl UnifiedTensor {
             encoder.copy_buffer_to_buffer(&self.data.buffer, 0, &staging, 0, size);
         });
         context.flush();
-        let state = request_map(&staging.slice(..));
+        let state = request_map(context, &staging.slice(..));
         PendingReadback {
             staging,
             state,
@@ -784,6 +888,73 @@ impl UnifiedTensor {
         GpuCounters::add_elapsed(&context.counters.readback_nanos, start);
         Ok(res)
     }
+
+    /// Reads the leading `bytes` raw bytes of each `(tensor, bytes)` pair in
+    /// `parts` back to the host with one copy into one staging buffer, so the
+    /// queue drains once and unused buffer tails are not transferred.
+    ///
+    /// Each length is clamped to the tensor's byte size.
+    ///
+    /// # Errors
+    /// As [`to_vec`](Self::to_vec).
+    pub async fn read_many_prefixes(
+        context: &WgpuContext,
+        parts: &[(&UnifiedTensor, usize)],
+    ) -> Result<Vec<Vec<u8>>, ReadbackError> {
+        let start = Instant::now();
+        // WebGPU requires 4-byte copy sizes and offsets; copy the rounded prefix
+        // (buffers are always at least 4-byte aligned) and return the exact slice.
+        let plan: Vec<(usize, u64)> = parts
+            .iter()
+            .map(|(t, want)| {
+                let buf_size = t.size_in_bytes();
+                let clamped = (*want as u64).min(buf_size);
+                let copy_len = clamped.next_multiple_of(4).min(buf_size);
+                (clamped as usize, copy_len)
+            })
+            .collect();
+        let total: u64 = plan.iter().map(|&(_, copy_len)| copy_len).sum();
+        if total == 0 {
+            return Ok(parts.iter().map(|_| Vec::new()).collect());
+        }
+        context.counters.readbacks.fetch_add(1, Ordering::Relaxed);
+        context
+            .counters
+            .readback_bytes
+            .fetch_add(total, Ordering::Relaxed);
+        let staging = context.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("StagingPrefix"),
+            size: total,
+            usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let _counted = context
+            .memory()
+            .allocate_raw(MemoryCategory::Staging, total);
+        context.record(|encoder| {
+            let mut offset = 0u64;
+            for ((t, _), &(_, copy_len)) in parts.iter().zip(&plan) {
+                if copy_len > 0 {
+                    encoder.copy_buffer_to_buffer(&t.data.buffer, 0, &staging, offset, copy_len);
+                }
+                offset += copy_len;
+            }
+        });
+        context.flush();
+
+        let slice = staging.slice(..);
+        let data = map_for_read(context, &slice)?;
+        let mut res = Vec::with_capacity(parts.len());
+        let mut at = 0usize;
+        for &(clamped, copy_len) in &plan {
+            res.push(data[at..at + clamped].to_vec());
+            at += copy_len as usize;
+        }
+        drop(data);
+        staging.unmap();
+        GpuCounters::add_elapsed(&context.counters.readback_nanos, start);
+        Ok(res)
+    }
 }
 
 impl UnifiedTensor {
@@ -841,15 +1012,7 @@ impl UnifiedTensor {
         // memory that `create_buffer_init` then copies in.
         let mut host = vec![0u8; size_in_bytes];
         fill(&mut host);
-        let buffer = context
-            .device
-            .create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                label: Some("Byte Tensor"),
-                contents: &host,
-                usage: wgpu::BufferUsages::STORAGE
-                    | wgpu::BufferUsages::COPY_DST
-                    | wgpu::BufferUsages::COPY_SRC,
-            });
+        let buffer = context.filled_buffer("Byte Tensor", &host);
         context.note_upload(size_in_bytes as u64);
         Self {
             data: Arc::new(TensorData::new(
@@ -939,21 +1102,71 @@ fn write_transposed(src: &[f32], rows: usize, cols: usize, dtype: DType, out: &m
     });
 }
 
+/// Converts `data` to little-endian IEEE 754 f16 bytes padded to whole 32-bit
+/// words (at least 4 bytes), using batched SIMD conversion and multiple cores
+/// for large tensors.
+fn f32_to_f16_bytes(data: &[f32]) -> Vec<u8> {
+    use half::slice::HalfFloatSliceExt;
+    const CHUNK: usize = 1 << 16;
+    const STRIP: usize = 1024;
+    let total_bytes = (data.len() * 2).next_multiple_of(4).max(4);
+    let mut bytes = vec![0u8; total_bytes];
+    let payload = &mut bytes[..data.len() * 2];
+    let convert = |(src, dst): (&[f32], &mut [u8])| {
+        let mut halves = [half::f16::ZERO; STRIP];
+        for (s_chunk, d_chunk) in src.chunks(STRIP).zip(dst.chunks_mut(STRIP * 2)) {
+            let h = &mut halves[..s_chunk.len()];
+            h.convert_from_f32_slice(s_chunk);
+            for (pair, &val) in d_chunk.as_chunks_mut::<2>().0.iter_mut().zip(h.iter()) {
+                *pair = val.to_le_bytes();
+            }
+        }
+    };
+    if data.len() >= CHUNK * 2 {
+        let items: Vec<(&[f32], &mut [u8])> = data
+            .chunks(CHUNK)
+            .zip(payload.chunks_mut(CHUNK * 2))
+            .collect();
+        crate::par::map(items, convert);
+    } else {
+        convert((data, payload));
+    }
+    bytes
+}
+
 /// The first `len` half-precision values packed two to a word in `words`
 /// (the first in the low half), widened to f32. The words are the bits of a
 /// readback, so each one is taken by its bit pattern.
 fn widen_f16_words(words: &[f32], len: usize) -> Vec<f32> {
-    let bytes: Vec<u8> = words
-        .iter()
-        .flat_map(|word| word.to_bits().to_le_bytes())
-        .collect();
-    bytes
-        .as_chunks::<2>()
-        .0
-        .iter()
-        .take(len)
-        .map(|pair| half::f16::from_bits(u16::from_le_bytes(*pair)).to_f32())
-        .collect()
+    use half::slice::HalfFloatSliceExt;
+    const STRIP: usize = 1024;
+    let count = len.min(words.len().saturating_mul(2));
+    let mut out = vec![0.0f32; count];
+    #[cfg(target_endian = "little")]
+    {
+        let raw_u16 = &bytemuck::cast_slice::<f32, u16>(words)[..count];
+        let mut halves = [half::f16::ZERO; STRIP];
+        for (src, dst) in raw_u16.chunks(STRIP).zip(out.chunks_mut(STRIP)) {
+            let h = &mut halves[..src.len()];
+            for (slot, &bits) in h.iter_mut().zip(src.iter()) {
+                *slot = half::f16::from_bits(bits);
+            }
+            h.convert_to_f32_slice(dst);
+        }
+    }
+    #[cfg(not(target_endian = "little"))]
+    {
+        for (i, dst) in out.iter_mut().enumerate() {
+            let w = words[i / 2].to_bits();
+            let bits = if i % 2 == 0 {
+                (w & 0xffff) as u16
+            } else {
+                (w >> 16) as u16
+            };
+            *dst = half::f16::from_bits(bits).to_f32();
+        }
+    }
+    out
 }
 
 /// Maps `slice` of a `MAP_READ` staging buffer and returns its bytes,
@@ -966,7 +1179,7 @@ fn map_for_read(
     context: &WgpuContext,
     slice: &wgpu::BufferSlice<'_>,
 ) -> Result<wgpu::BufferView, ReadbackError> {
-    let state = request_map(slice);
+    let state = request_map(context, slice);
     context.poll_until(|| state.load(Ordering::Acquire) != 0)?;
     if state.load(Ordering::Acquire) == MAP_FAILED {
         return Err(ReadbackError::Map(wgpu::BufferAsyncError));
@@ -982,8 +1195,14 @@ const MAP_FAILED: u8 = 2;
 /// Asks wgpu to map `slice` for reading and returns the state the request
 /// reaches: 0 while it is pending, then [`MAP_MAPPED`] or [`MAP_FAILED`]. The
 /// state changes only while the device is polled, after the submission that
-/// writes the buffer has finished.
-fn request_map(slice: &wgpu::BufferSlice<'_>) -> Arc<AtomicU8> {
+/// writes the buffer has finished. It is [`MAP_FAILED`] from the start while
+/// the recorded work is held.
+fn request_map(context: &WgpuContext, slice: &wgpu::BufferSlice<'_>) -> Arc<AtomicU8> {
+    if context.is_held() {
+        // The copy is in work that is not submitted, so the mapping would
+        // succeed at once and show a buffer that nothing was written to.
+        return Arc::new(AtomicU8::new(MAP_FAILED));
+    }
     let state = Arc::new(AtomicU8::new(0));
     let flag = state.clone();
     slice.map_async(wgpu::MapMode::Read, move |result| {
@@ -1010,6 +1229,16 @@ pub struct PendingReadback {
 }
 
 impl PendingReadback {
+    /// Whether the copy has finished, or failed, without waiting for it: polls
+    /// the device once.
+    ///
+    /// # Errors
+    /// [`ReadbackError::Poll`] when wgpu fails to poll the device.
+    pub fn is_ready(&self, context: &WgpuContext) -> Result<bool, ReadbackError> {
+        context.poll()?;
+        Ok(self.state.load(Ordering::Acquire) != 0)
+    }
+
     /// Waits for the copy to finish and returns the values of the tensor as
     /// they were when the copy ran.
     ///
@@ -1235,6 +1464,20 @@ mod tests {
     }
 
     #[test]
+    fn f32_to_f16_bytes_matches_sequential_for_small_odd_and_parallel_sizes() {
+        for len in [0usize, 1, 3, 64, 150_003] {
+            let src = pseudo_random_bits(len, len as u64 + 7);
+            let got = super::f32_to_f16_bytes(&src);
+            let mut want: Vec<u8> = src
+                .iter()
+                .flat_map(|&v| half::f16::from_f32(v).to_le_bytes())
+                .collect();
+            want.resize(want.len().next_multiple_of(4).max(4), 0);
+            assert_eq!(got, want, "len={len}");
+        }
+    }
+
+    #[test]
     fn transpose_puts_columns_first() {
         let src = [1.0, 2.0, 3.0, 4.0, 5.0, 6.0];
         let out = new_transposed_bytes(&src, 2, 3, DType::FP32);
@@ -1245,5 +1488,30 @@ mod tests {
             .map(|c| f32::from_ne_bytes(*c))
             .collect();
         assert_eq!(values, vec![1.0, 4.0, 2.0, 5.0, 3.0, 6.0]);
+    }
+
+    #[test]
+    #[ignore = "needs a GPU"]
+    #[allow(clippy::unwrap_used)]
+    fn read_many_prefixes_clamps_and_aligns_each_tensor() {
+        let ctx = pollster::block_on(crate::WgpuContext::new());
+        let a_vals = [1.0f32, -2.5, 3.25, 4.0];
+        let b_vals = [10.0f32, 20.0, 30.0];
+        let a = super::UnifiedTensor::new(&ctx, &a_vals, &[4]);
+        let b = super::UnifiedTensor::new(&ctx, &b_vals, &[3]);
+        let out = pollster::block_on(super::UnifiedTensor::read_many_prefixes(
+            &ctx,
+            &[(&a, 0), (&a, 6), (&b, 8), (&b, usize::MAX)],
+        ))
+        .unwrap();
+        let a_bytes: &[u8] = bytemuck::cast_slice(&a_vals);
+        let b_bytes: &[u8] = bytemuck::cast_slice(&b_vals);
+        assert!(out[0].is_empty());
+        assert_eq!(out[1], &a_bytes[..6]);
+        assert_eq!(out[2], &b_bytes[..8]);
+        assert_eq!(out[3], b_bytes);
+        let empty =
+            pollster::block_on(super::UnifiedTensor::read_many_prefixes(&ctx, &[])).unwrap();
+        assert!(empty.is_empty());
     }
 }

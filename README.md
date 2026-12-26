@@ -78,7 +78,7 @@ is in the [CLI README](ferrotensor-cli/README.md).
 | 1 | `ferrotensor info --check` | Lists the GPUs wgpu can use and runs the matmul, softmax and RMSNorm kernels on one against a CPU reference |
 | 2 | `ferrotensor plan --model DIR` | Estimates peak GPU memory and picks the batch size, sequence length and checkpointing that fit this machine |
 | 3 | `ferrotensor finetune --model DIR --data train.jsonl --out outputs/run` | Runs LoRA fine-tuning with the settings `plan` chose and writes `lora_adapters.safetensors` |
-| 4 | `ferrotensor chat --model DIR --lora outputs/run/lora_adapters.safetensors` | Talks to the result, one message per line (ChatML models such as SmolLM2) |
+| 4 | `ferrotensor chat --model DIR --lora outputs/run/lora_adapters.safetensors` | Talks to the result, one message per line (ChatML, Llama 3 and Mistral v0.3 models) |
 | 5 | `ferrotensor merge --model DIR --lora outputs/run/lora_adapters.safetensors --out outputs/merged` | Folds the adapter into the base weights and writes a standalone model directory; `export-adapter` writes a PEFT adapter for PyTorch instead |
 | 6 | `ferrotensor export-gguf --model outputs/merged --out model.gguf` | Writes the model as one GGUF v3 file (f16, or `--f32`) for llama.cpp and Ollama; `--lora` adds an adapter while writing. Written to the GGUF v3 specification; llama.cpp loaded the SmolLM2-1.7B file on one A10G run and matched Ferrotensor's greedy completion of one prompt, two tokens ([results](benchmarks/RESULTS.md#real-hardware-run-16-november-2026)) |
 | 7 | `ferrotensor pretrain --data corpus.txt --out outputs/tiny` | Trains a small model from random weights with a byte-level tokenizer, or with `--tokenizer bpe` a BPE one learned from the corpus, for learning and experiments; `generate --raw` loads the result |
@@ -202,12 +202,18 @@ Download it with `curl`, as below: macOS marks a file that a browser
 downloads, and Gatekeeper then stops the binary because it is not notarized.
 
 ```bash
-V=0.7.5; T=ferrotensor-cli-v$V-aarch64-apple-darwin
+V=0.7.6; T=ferrotensor-cli-v$V-aarch64-apple-darwin
 curl -LO https://github.com/puranikyashaswin/ferrotensor/releases/download/v$V/$T.tar.gz
 curl -LO https://github.com/puranikyashaswin/ferrotensor/releases/download/v$V/$T.tar.gz.sha256
 shasum -a 256 -c $T.tar.gz.sha256 && tar xzf $T.tar.gz
 ./$T/ferrotensor info --check
 ```
+
+A release has two more programs that need no Rust. For Linux (x86-64, glibc 2.28
+or newer, such as Ubuntu 20.04 or Debian 10) the commands are the same with
+`T=ferrotensor-cli-v$V-x86_64-unknown-linux-gnu` and `sha256sum -c`. For Windows
+(x86-64) the file is `ferrotensor-cli-v$V-x86_64-pc-windows-msvc.zip`; the
+[Qwen4 guide](docs/qwen4.md#windows) has the commands for PowerShell.
 
 If you downloaded the archive in a browser, clear the mark on the archive before
 you extract it: `xattr -d com.apple.quarantine $T.tar.gz`, then `tar xzf
@@ -215,7 +221,9 @@ $T.tar.gz` into a new folder.
 
 To check your GPU in one command, `ferrotensor info --check` lists the adapters
 wgpu can see and runs the matmul, softmax and RMSNorm kernels against a CPU
-reference ([details](docs/testing-on-your-gpu.md)).
+reference ([details](docs/testing-on-your-gpu.md)). It exits with code 2 when the
+adapter it would use is a software rasteriser (llvmpipe, lavapipe or WARP) and
+says so; `--allow-software` runs the check there too.
 
 ### On Linux
 
@@ -232,6 +240,9 @@ software one for a machine with no GPU. NVIDIA cards use NVIDIA's own driver.
 Take Rust 1.88+ from [rustup](https://rustup.rs): the `rustc` in Ubuntu's apt
 is older. To see which Vulkan devices exist, install `vulkan-tools` and run
 `vulkaninfo --summary`; `ferrotensor info --check` then runs the kernel check.
+Under WSL2 the GPU has no Vulkan driver of its own; `ferrotensor info` says how to
+reach it through Direct3D 12 (`GALLIUM_DRIVER=d3d12`, or Mesa's Dozen Vulkan driver
+with `WGPU_ALLOW_UNDERLYING_NONCOMPLIANT_ADAPTER=1`).
 
 Checked on a fresh Ubuntu 24.04 machine (AWS c7i.xlarge, software Vulkan) on
 30 November 2026 with release 0.7.3: these packages and a rustup toolchain were
@@ -338,7 +349,7 @@ weights as f16 by default to save memory (`--f32-weights` keeps them f32).
 | `DataLoader` | **Stable** | Batching, seeded shuffling, optional prefetching on a background thread (`epoch_prefetched`) |
 | Reproducible randomness | **Stable** | `manual_seed` (Rust and Python) seeds random tensors, layer initialisation and dropout |
 | LoRA fine-tuning of Llama-style models (`ferrotensor-cli`) | **Experimental** | Measured with SmolLM2-135M, 360M and 1.7B on an NVIDIA A10G (24 GB), Qwen2.5-0.5B-Instruct on the A10G (one 30-step run), and SmolLM2-135M on an Apple M2 (8 GB) with a 0.4 build; see the [LoRA walkthrough](docs/examples/lora-sft.md). Larger models are untested |
-| Llama / LFM2-style blocks (`ferrotensor-graph`) | **Experimental** | Attention with RoPE, SwiGLU MLP, RMSNorm, KV cache. Qwen2 checkpoints (biased query, key and value projections, tied embeddings) load: a tiny random `Qwen2ForCausalLM` gives the logits and LoRA gradients of Hugging Face transformers in CI; the real Qwen2.5-0.5B-Instruct checkpoint loads on an A10G (held-out loss 1.3359, and greedy `generate` answers "The capital of France is Paris."; one run, [results](benchmarks/RESULTS.md#real-hardware-run-16-november-2026)). Llama 3 RoPE scaling (`rope_type: "llama3"`) is supported: on an NVIDIA A10G (24 GB), Llama-3.2-1B (the `unsloth/Llama-3.2-1B` mirror) gives f32 logits within 4.4e-5 (largest absolute difference over 8 prompts) of transformers 5.23.0 in float32, and a 250-step `finetune --no-chat-template` (batch 1 x 8, sequence length 256, rank 8) took the held-out loss from 1.8367 to 1.3300, against 1.3221 for the PyTorch + PEFT twin (one run each). Llama 3 tokenizers have no ChatML tokens, so `chat` refuses them. Qwen3-style per-head q/k norms are implemented and checked on a small synthetic model against a CPU reference; real Qwen3 checkpoints are not measured yet |
+| Llama / LFM2-style blocks (`ferrotensor-graph`) | **Experimental** | Attention with RoPE, SwiGLU MLP, RMSNorm, KV cache. Qwen2 checkpoints (biased query, key and value projections, tied embeddings) load: a tiny random `Qwen2ForCausalLM` gives the logits and LoRA gradients of Hugging Face transformers in CI; the real Qwen2.5-0.5B-Instruct checkpoint loads on an A10G (held-out loss 1.3359, and greedy `generate` answers "The capital of France is Paris."; one run, [results](benchmarks/RESULTS.md#real-hardware-run-16-november-2026)). Llama 3 RoPE scaling (`rope_type: "llama3"`) is supported: on an NVIDIA A10G (24 GB), Llama-3.2-1B (the `unsloth/Llama-3.2-1B` mirror) gives f32 logits within 4.4e-5 (largest absolute difference over 8 prompts) of transformers 5.23.0 in float32, and a 250-step `finetune --no-chat-template` (batch 1 x 8, sequence length 256, rank 8) took the held-out loss from 1.8367 to 1.3300, against 1.3221 for the PyTorch + PEFT twin (one run each). Llama 3 tokenizers get the Llama 3 chat template (without the date lines that the 3.1 and 3.2 templates add to the system header). Qwen3-style per-head q/k norms are implemented and checked on a small synthetic model against a CPU reference; real Qwen3 checkpoints are not measured yet |
 | Flash attention kernels (`ferrotensor-backend`) | **Experimental** | Forward v2 and a backward kernel; see the `flash_attention_*` cases in `ferrotensor-autograd/tests/grad_check.rs` |
 | Checkpoint/resume (`ferrotensor-trainer`) | **Experimental** | |
 | Loss scaler (`GradScaler` in `ferrotensor-trainer`) | **Experimental** | `Trainer::with_grad_scaler` attaches it; `pretrain --precision f16-mixed` turns it on. Gradients are f32, so there is no f16 underflow for it to guard against; it skips a step whose gradients overflow |
@@ -431,8 +442,10 @@ pipx install "huggingface_hub[cli]"
 pipx ensurepath
 ```
 
-`chat` needs a tokenizer with the ChatML tokens for now (SmolLM2 has them,
-TinyLlama and Llama 3 do not); `generate --raw` works with any model.
+`chat` needs a tokenizer with a chat template it knows: ChatML (SmolLM2 has it),
+Llama 3, Mistral v0.3, or `<|user|>` and `<|assistant|>` markers that are tokens
+(in the published TinyLlama tokenizer they are not); `generate --raw` works with
+any model.
 
 `finetune` picks the batch size, sequence length, gradient accumulation and
 block checkpointing that fit this machine's GPU memory, prints that plan,
@@ -474,7 +487,7 @@ Each fits a different need. How they compare as of this writing:
 |---|---|---|---|---|
 | What it is | Rust framework for training and fine-tuning on wgpu, with its own kernels | Minimalist Rust ML framework from Hugging Face | Full Rust deep-learning framework with swappable backends | Rust bindings to libtorch (PyTorch's C++ library) |
 | GPU story | wgpu: Metal, Vulkan, DX12 | NVIDIA and Apple GPUs, plus CPU | wgpu, NVIDIA, Metal, CPU and others through backends | Whatever libtorch supports, mainly NVIDIA |
-| Maturity | pre-1.0 (0.7.5) | Widely used, many reference model implementations | Widely used, training-focused, large API | Mature, full PyTorch op coverage |
+| Maturity | pre-1.0 (0.7.6) | Widely used, many reference model implementations | Widely used, training-focused, large API | Mature, full PyTorch op coverage |
 | Model zoo / ecosystem | Llama-style families: SmolLM2, TinyLlama, Qwen2 | Large | Growing | The whole PyTorch ecosystem via TorchScript/weights |
 
 Choose candle for inference of popular models, burn for a mature all-Rust
@@ -503,7 +516,7 @@ has not been benchmarked against them. Kernel-level numbers for Ferrotensor alon
 - Gradient parity with PyTorch autograd in CI, PEFT adapter export
 - Lower GPU memory for LoRA: gradients released early, freed buffers reused, `--checkpoint-blocks`
 - More model families: GPT-2 (LayerNorm, learned positions) and Llama 3 RoPE scaling load, with parity tests against tiny checkpoints from Hugging Face `transformers` (`ferrotensor-trainer/tests/family_parity.rs`), and Qwen3 attention (a norm on each query and key head) is in the model builder, checked on a synthetic model against a CPU reference (real checkpoints are not measured)
-- Qwen4-35B-A3B on a machine with less memory than the model: `ferrotensor pack` writes a 4-bit FerroPack file, and `generate --raw`, `chat` and `serve` run it from a small pool of experts on the GPU ([guide](docs/qwen4.md))
+- Qwen4-35B-A3B on a machine with less memory than the model: `ferrotensor pack` writes a 4-bit FerroPack file ([ready to download](https://huggingface.co/puranikyashaswinsharma/qwen4-35b-a3b-ferrotensor-q4), 32.3 GB), and `generate --raw`, `chat` and `serve` run it from a small pool of experts on the GPU ([guide](docs/qwen4.md)); `chat --fast` replies 3 to 5 times as fast on an 8 GB Mac and less exactly ([measured](docs/qwen4.md#fast-mode))
 - `ferrotensor serve`, a local OpenAI-style chat completions server, and `ferrotensor pack`, a model (with an adapter, if given) as one FerroPack file that `plan`, `finetune`, `train`, `eval`, `generate`, `chat` and `serve` take as `--model` ([CLI README](ferrotensor-cli/README.md))
 - 8-bit frozen base weights (`--q8-weights`, measured in [benchmarks/RESULTS.md](benchmarks/RESULTS.md)) and an experimental 4-bit option (`--q4-weights`, which still fails its quality gate)
 - Parallel-reduction row kernels: softmax, RMSNorm and LayerNorm reduce each row in one 256-thread workgroup ([timings](benchmarks/RESULTS.md))
