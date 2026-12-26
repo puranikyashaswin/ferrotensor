@@ -18,7 +18,7 @@
 
 use crate::checkpoint::LoraCheckpoint;
 use crate::merge::{adapters_by_target, write_through_temp_file, Float, LowRank};
-use ferrotensor_graph::family::{family_spec, Act};
+use ferrotensor_graph::family::{family_spec, validate_model_type, Act};
 use ferrotensor_graph::rope::rope_scaling;
 use ferrotensor_loader::{Lfm2Config, ModelLoader, WeightsContext};
 use serde_json::Value as Json;
@@ -731,6 +731,9 @@ fn prepare_export<'a>(
 ) -> Result<PreparedExport<'a>> {
     let config_path = model_dir.join("config.json");
     let config = ModelLoader::load_config(&config_path)?;
+    if let Some(raw) = config.model_type.as_deref() {
+        validate_model_type(raw).map_err(|e| format!("{}: {e}", config_path.display()))?;
+    }
     let arch = Arch::of(config.model_type.as_deref()).ok_or_else(|| {
         format!(
             "{} has model_type {}; export-gguf writes llama, qwen2 and qwen3 models only",
@@ -980,6 +983,9 @@ pub fn export_gguf_adapter(
     }
     let config_path = model_dir.join("config.json");
     let config = ModelLoader::load_config(&config_path)?;
+    if let Some(raw) = config.model_type.as_deref() {
+        validate_model_type(raw).map_err(|e| format!("{}: {e}", config_path.display()))?;
+    }
     let arch = Arch::of(config.model_type.as_deref()).ok_or_else(|| {
         format!(
             "{} has model_type {}; export-gguf writes llama, qwen2 and qwen3 models only",

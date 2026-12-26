@@ -2,10 +2,12 @@
 //! expected to fit this machine's GPU memory, from a first-principles
 //! estimate calibrated on measured peaks.
 
+use crate::model_id::ModelSource;
 use crate::Exit;
 use clap::parser::ValueSource;
 use clap::{ArgMatches, Args, ValueEnum};
 use ferrotensor_backend::adapters::{self, AdapterReport};
+use ferrotensor_graph::family::{family_spec, Architecture, FamilySpec};
 use ferrotensor_loader::Lfm2Config;
 use serde_json::{json, Map, Value};
 use std::num::NonZeroUsize;
@@ -902,17 +904,37 @@ fn check_task_flags(task: Task, given: &[String]) -> Result<(), Box<dyn std::err
 
 pub fn run(args: PlanArgs, given: &[String]) -> Result<Exit, Box<dyn std::error::Error>> {
     check_task_flags(args.task, given)?;
-    let (adapter, budget) = machine_budget(&args.budget)?;
     if args.task == Task::Pretrain {
+        let (adapter, budget) = machine_budget(&args.budget)?;
         return run_pretrain(&args, adapter, budget);
     }
+    let validated = args
+        .model
+        .as_deref()
+        .map(load_validated_checkpoint)
+        .transpose()?;
+    if let Some(ckpt) = &validated {
+        crate::note_assumed_model_type(&ckpt.family, false);
+    }
+    let (adapter, budget) = machine_budget(&args.budget)?;
     let pinned = Pinned {
         seq_len: args.seq_len,
         ..Pinned::default()
     };
-    let mut report = match &args.model {
-        Some(dir) => plan_model(dir, budget.mib, args.weights, args.lora_rank, pinned, None)?.1,
-        None => plan_documented(&args, budget.mib, pinned),
+    let mut report = match (&args.model, validated) {
+        (Some(dir), Some(ckpt)) => {
+            plan_model(
+                dir,
+                &ckpt,
+                budget.mib,
+                args.weights,
+                args.lora_rank,
+                pinned,
+                None,
+            )
+            .1
+        }
+        _ => plan_documented(&args, budget.mib, pinned),
     };
     push_common_notes(&mut report.notes, &budget);
 
@@ -947,24 +969,49 @@ pub struct TrainingPlan {
     pub lines: Vec<String>,
 }
 
-/// Plans training the model in `dir` at `precision` and `lora_rank`,
-/// keeping the `pinned` values, with memory estimated for the rows `lengths`
-/// says the data pads to (`--seq-len` rows when it is `None`).
+/// A checkpoint source whose `config.json` has been parsed and accepted by
+/// [`family_spec`].
+pub(crate) struct ValidatedCheckpoint {
+    pub(crate) source: ModelSource,
+    pub(crate) config: Lfm2Config,
+    pub(crate) family: FamilySpec,
+}
+
+/// Opens `dir`, parses `config.json`, and validates its architecture before
+/// reading any weight files or inspecting GPU adapters.
+pub(crate) fn load_validated_checkpoint(
+    dir: &Path,
+) -> Result<ValidatedCheckpoint, Box<dyn std::error::Error>> {
+    let source = crate::model_id::open_model(dir)?;
+    let config = source.config()?;
+    let family = family_spec(&config)
+        .map_err(|e| crate::unmet(format!("{}: {e}", source.config_label().display())))?;
+    Ok(ValidatedCheckpoint {
+        source,
+        config,
+        family,
+    })
+}
+
+/// Plans training for a previously validated checkpoint at `precision` and
+/// `lora_rank`, keeping the `pinned` values, with memory estimated for the
+/// rows `lengths` says the data pads to (`--seq-len` rows when it is `None`).
 ///
 /// # Errors
 ///
-/// When no GPU adapter is found and no budget is given, or `dir` has no
-/// readable config.json.
-pub fn plan_training(
+/// When no GPU adapter is found and no budget is given.
+pub(crate) fn plan_training_validated(
     flags: &BudgetArgs,
     dir: &Path,
+    ckpt: &ValidatedCheckpoint,
     precision: Precision,
     lora_rank: usize,
     pinned: Pinned,
     lengths: Option<&LengthProfile>,
 ) -> Result<TrainingPlan, Box<dyn std::error::Error>> {
     let (adapter, budget) = machine_budget(flags)?;
-    let (plan, mut report) = plan_model(dir, budget.mib, precision, lora_rank, pinned, lengths)?;
+    let (plan, mut report) =
+        plan_model(dir, ckpt, budget.mib, precision, lora_rank, pinned, lengths);
     push_common_notes(&mut report.notes, &budget);
     Ok(TrainingPlan {
         plan,
@@ -1238,20 +1285,20 @@ fn human_lines(adapter: Option<&AdapterReport>, budget: &Budget, report: &Report
 
 fn plan_model(
     dir: &Path,
+    ckpt: &ValidatedCheckpoint,
     budget_mib: u64,
     precision: Precision,
     lora_rank: usize,
     pinned: Pinned,
     lengths: Option<&LengthProfile>,
-) -> Result<(Plan, Report), Box<dyn std::error::Error>> {
-    let config = crate::model_id::open_model(dir)?.config()?;
+) -> (Plan, Report) {
     let model_arg = dir.display().to_string();
-    let shape = ModelShape::from_config(model_arg.clone(), &config);
+    let shape = ModelShape::from_config(model_arg.clone(), &ckpt.config);
     let plan = choose_for(&shape, budget_mib, precision, lora_rank, pinned, lengths);
     let mut notes: Vec<String> = short_seq_note(&shape.name, plan.config.seq_len)
         .into_iter()
         .collect();
-    if !config.layer_types.is_empty() || config.model_type.as_deref() == Some("lfm2") {
+    if ckpt.family.architecture == Architecture::Lfm2 {
         notes.push("LFM2 blocks are estimated as Llama blocks; not calibrated".into());
     }
     if let Some(profile) = lengths.filter(|_| plan.config.padded_len < plan.config.seq_len) {
@@ -1336,7 +1383,7 @@ fn plan_model(
         lines,
         notes,
     };
-    Ok((plan, report))
+    (plan, report)
 }
 
 fn plan_documented(args: &PlanArgs, budget_mib: u64, pinned: Pinned) -> Report {

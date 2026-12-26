@@ -776,8 +776,9 @@ fn q4_with_trainable_base_is_an_error() {
         .build()
         .err()
         .expect("4-bit with a trainable base must fail");
-    assert!(err.0.contains("cannot train"), "{err}");
-    assert!(err.0.contains("4-bit"), "{err}");
+    let msg = err.to_string();
+    assert!(msg.contains("cannot train"), "{err}");
+    assert!(msg.contains("4-bit"), "{err}");
 }
 
 #[test]
@@ -802,8 +803,9 @@ fn pre_quantized_checkpoints_are_rejected() {
             .build()
             .err()
             .expect("a .scales tensor must be rejected");
-        assert!(err.0.contains("pre-quantized"), "{err}");
-        assert!(err.0.contains("q_proj"), "{err}");
+        let msg = err.to_string();
+        assert!(msg.contains("pre-quantized"), "{err}");
+        assert!(msg.contains("q_proj"), "{err}");
     }
 }
 

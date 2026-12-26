@@ -51,9 +51,11 @@ use ferrotensor_backend::{
     ComputeEngine, ContextError, DType, KernelTiming, MemoryCategory, PendingReadback,
     UnifiedTensor, WgpuContext,
 };
-use ferrotensor_graph::family::family_spec;
+use ferrotensor_graph::family::{family_spec, FamilySpec};
 use ferrotensor_graph::lfm::{legacy_llama_name, Lfm2Model};
-use ferrotensor_graph::model_builder::{module_matches, Lfm2ModelBuilder, LoRaConfig, Q4Selection};
+use ferrotensor_graph::model_builder::{
+    module_matches, BuildError, Lfm2ModelBuilder, LoRaConfig, Q4Selection,
+};
 use ferrotensor_graph::{FuseChoice, FusedMode, KVCache, KVCacheLayer, KvCacheDtype};
 use ferrotensor_loader::{Lfm2Config, Sampler, Tokenizer, WeightsContext};
 use ferrotensor_trainer::checkpoint::{
@@ -103,9 +105,13 @@ impl Exit {
             error.downcast_ref::<ContextError>(),
             Some(ContextError::NoAdapter { .. })
         );
+        let unsupported_model_type = matches!(
+            error.downcast_ref::<BuildError>(),
+            Some(BuildError::UnsupportedModelType { .. })
+        );
         if error.is::<Interrupted>() {
             Self::Interrupted
-        } else if no_adapter || error.is::<Unmet>() {
+        } else if no_adapter || error.is::<Unmet>() || unsupported_model_type {
             Self::Unmet
         } else {
             Self::RuntimeError
@@ -991,6 +997,7 @@ struct Loaded {
     engine: Arc<ComputeEngine>,
     tokenizer: Tokenizer,
     config: Lfm2Config,
+    family: FamilySpec,
     /// The memory-mapped checkpoint, until `build_model` takes it.
     weights: std::cell::Cell<Option<WeightsContext>>,
     /// The adapter in the tail of a FerroPack file, which `eval`, `generate`
@@ -1003,6 +1010,30 @@ struct Loaded {
     q8: bool,
 }
 
+/// Writes one stderr note when `assumed` is `Some` and `quiet` is false.
+pub(crate) fn emit_assumed_model_type(assumed: Option<&'static str>, quiet: bool) {
+    if !quiet {
+        if let Some(kind) = assumed {
+            eprintln!("note: config.json has no model_type; assuming {kind}");
+        }
+    }
+}
+
+/// Writes one stderr note when `spec` assumed a fallback `model_type` and
+/// `quiet` is false.
+pub(crate) fn note_assumed_model_type(spec: &FamilySpec, quiet: bool) {
+    emit_assumed_model_type(spec.assumed_model_type, quiet);
+}
+
+/// Opens `--model`, parses `config.json`, and checks `model_type` via
+/// [`family_spec`] before reading datasets.
+fn preflight_model_family(args: &ModelArgs) -> Result<()> {
+    let source = open_model(&args.model)?;
+    let config = source.config()?;
+    family_spec(&config).map_err(|e| unmet(format!("{}: {e}", source.config_label().display())))?;
+    Ok(())
+}
+
 async fn load_base(args: &ModelArgs, timing: KernelTiming) -> Result<Loaded> {
     load_base_with(args, timing, false).await
 }
@@ -1010,9 +1041,22 @@ async fn load_base(args: &ModelArgs, timing: KernelTiming) -> Result<Loaded> {
 /// [`load_base`]; with `quiet` it prints nothing to stderr, for a load while a
 /// full-screen chat owns the terminal.
 async fn load_base_with(args: &ModelArgs, timing: KernelTiming, quiet: bool) -> Result<Loaded> {
+    load_base_opts(args, timing, quiet, !quiet).await
+}
+
+/// [`load_base_with`], with separate control over the omitted-`model_type`
+/// stderr note so `finetune` does not emit it twice when calling `train`.
+async fn load_base_opts(
+    args: &ModelArgs,
+    timing: KernelTiming,
+    quiet: bool,
+    note_model_type: bool,
+) -> Result<Loaded> {
     let source = open_model(&args.model)?;
     let config = source.config()?;
-    family_spec(&config).map_err(|e| unmet(format!("{}: {e}", source.config_label().display())))?;
+    let family = family_spec(&config)
+        .map_err(|e| unmet(format!("{}: {e}", source.config_label().display())))?;
+    note_assumed_model_type(&family, quiet || !note_model_type);
     let tokenizer = source.tokenizer()?;
     // The adapter in the tail of a pack, read before the pack moves into the
     // weights.
@@ -1067,6 +1111,7 @@ async fn load_base_with(args: &ModelArgs, timing: KernelTiming, quiet: bool) -> 
         engine,
         tokenizer,
         config,
+        family,
         weights: std::cell::Cell::new(Some(weights)),
         packed_adapter,
         f16_weights: !args.f32_weights,
@@ -1422,7 +1467,9 @@ fn export_adapter(args: ExportAdapterArgs) -> Result<()> {
     let config = source.config()?;
     // The refusal is the builder's, so the exit code is 2 as for every other
     // command; `export_peft_adapter` repeats it for library callers.
-    family_spec(&config).map_err(|e| unmet(format!("{}: {e}", source.config_label().display())))?;
+    let family = family_spec(&config)
+        .map_err(|e| unmet(format!("{}: {e}", source.config_label().display())))?;
+    note_assumed_model_type(&family, false);
     let ckpt = load_lora_checkpoint(&args.lora)?;
     if let Some(modules) = ckpt
         .metadata
@@ -1469,10 +1516,21 @@ fn export_adapter(args: ExportAdapterArgs) -> Result<()> {
 // ---------------------------------------------------------------------------
 // Data
 
+#[cfg(test)]
 fn load_dataset(
     args: &DataArgs,
     tokenizer: &Tokenizer,
     config: &Lfm2Config,
+) -> Result<TextDataset> {
+    let family = family_spec(config).map_err(|e| unmet(e.to_string()))?;
+    load_dataset_with_family(args, tokenizer, config, &family)
+}
+
+fn load_dataset_with_family(
+    args: &DataArgs,
+    tokenizer: &Tokenizer,
+    config: &Lfm2Config,
+    family: &FamilySpec,
 ) -> Result<TextDataset> {
     let path = &args.data;
     if !path.is_file() {
@@ -1484,9 +1542,9 @@ fn load_dataset(
     if args.seq_len < 2 {
         return Err(unmet("--seq-len must be at least 2"));
     }
-    // A model with learned positions (GPT-2) cannot run past its table.
-    family_spec(config)
-        .and_then(|spec| spec.check_positions(config, args.seq_len, "--seq-len"))
+    // A checkpoint with learned positions (GPT-2) cannot run past its table.
+    family
+        .check_positions(config, args.seq_len, "--seq-len")
         .map_err(|e| unmet(e.to_string()))?;
     let ext = path
         .extension()
@@ -1789,14 +1847,17 @@ fn dpo_eval_line(
 async fn eval(args: EvalArgs) -> Result<()> {
     // A preference file is read before the model loads, so a bad one fails
     // without a GPU.
-    let preferences = (args.data.task == Task::Dpo)
-        .then(|| dpo::read_records(&args.data))
-        .transpose()?;
+    let preferences = if args.data.task == Task::Dpo {
+        preflight_model_family(&args.model)?;
+        Some(dpo::read_records(&args.data)?)
+    } else {
+        None
+    };
     let base = load_base(&args.model, KernelTiming::Off).await?;
     if let Some(records) = &preferences {
         return dpo::eval(&args, &base, records);
     }
-    let ds = load_dataset(&args.data, &base.tokenizer, &base.config)?;
+    let ds = load_dataset_with_family(&args.data, &base.tokenizer, &base.config, &base.family)?;
     let model = build_with_adapter(&base, args.lora.as_deref())?;
     let t = Instant::now();
     let (loss, tokens, f16_overflows) = evaluate_counted(&base, &model, &ds, usize::MAX).await?;
@@ -2664,17 +2725,34 @@ fn length_buckets_on(args: &TrainArgs, distributed: bool) -> bool {
 /// Runs `train` and returns its summary.
 async fn train(args: TrainArgs) -> Result<TrainSummary> {
     let interrupted = Arc::new(std::sync::atomic::AtomicBool::new(false));
-    train_with_flag(args, &interrupted, true).await
+    train_with_options(args, &interrupted, true, true).await
+}
+
+/// Runs `train` after the caller (`finetune`) has already emitted any
+/// omitted-`model_type` note.
+pub(crate) async fn train_without_family_note(args: TrainArgs) -> Result<TrainSummary> {
+    let interrupted = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    train_with_options(args, &interrupted, true, false).await
 }
 
 /// [`train`] with the flag its loop reads after every optimizer step: when it
 /// is set, the loop saves as `--save-every` does and ends with
 /// [`Interrupted`]. `catch_sigint` makes a SIGINT set it, once the model is
 /// loaded and the loop is about to start.
+#[cfg(test)]
 async fn train_with_flag(
+    args: TrainArgs,
+    interrupted: &Arc<std::sync::atomic::AtomicBool>,
+    catch_sigint: bool,
+) -> Result<TrainSummary> {
+    train_with_options(args, interrupted, catch_sigint, true).await
+}
+
+async fn train_with_options(
     mut args: TrainArgs,
     interrupted: &Arc<std::sync::atomic::AtomicBool>,
     catch_sigint: bool,
+    note_model_type: bool,
 ) -> Result<TrainSummary> {
     if args.lite {
         // Explicit flags win; only defaults are replaced.
@@ -2744,6 +2822,7 @@ async fn train_with_flag(
             args.train_modules.eq_ignore_ascii_case("lora"),
             args.world_size,
         )?;
+        preflight_model_family(&args.model)?;
         let eval_records = match &args.eval_data {
             Some(path) => {
                 let mut eval_args = args.data.clone();
@@ -2758,10 +2837,22 @@ async fn train_with_flag(
         (None, None)
     };
 
-    let base = load_base(&args.model, profile_report::kernel_timing(args.profile)).await?;
+    let base = load_base_opts(
+        &args.model,
+        profile_report::kernel_timing(args.profile),
+        false,
+        note_model_type,
+    )
+    .await?;
     let (mut dataset, pairs, eval_ds, eval_pairs) = if dpo_task {
         let pairs = match &dpo_records {
-            Some(records) => dpo::build_pairs(records, &args.data, &base.tokenizer, &base.config)?,
+            Some(records) => dpo::build_pairs(
+                records,
+                &args.data,
+                &base.tokenizer,
+                &base.config,
+                &base.family,
+            )?,
             None => Vec::new(),
         };
         let eval_pairs = match &dpo_eval_records {
@@ -2776,19 +2867,26 @@ async fn train_with_flag(
                     &eval_args,
                     &base.tokenizer,
                     &base.config,
+                    &base.family,
                 )?)
             }
             None => None,
         };
         (TextDataset::new(), pairs, None, eval_pairs)
     } else {
-        let dataset = load_dataset(&args.data, &base.tokenizer, &base.config)?;
+        let dataset =
+            load_dataset_with_family(&args.data, &base.tokenizer, &base.config, &base.family)?;
         let eval_ds = match &args.eval_data {
             Some(path) => {
                 let mut eval_args = args.data.clone();
                 eval_args.data = path.clone();
                 eval_args.max_samples = Some(args.eval_samples);
-                Some(load_dataset(&eval_args, &base.tokenizer, &base.config)?)
+                Some(load_dataset_with_family(
+                    &eval_args,
+                    &base.tokenizer,
+                    &base.config,
+                    &base.family,
+                )?)
             }
             None => None,
         };
@@ -4399,6 +4497,10 @@ mod tests {
             force_fallback_adapter: false,
         });
         assert_eq!(Exit::for_error(no_adapter.as_ref()), Exit::Unmet);
+        let unsupported: Box<dyn std::error::Error> = Box::new(BuildError::UnsupportedModelType {
+            model_type: "made_up_type".to_string(),
+        });
+        assert_eq!(Exit::for_error(unsupported.as_ref()), Exit::Unmet);
     }
 
     /// What `load_dataset` needs to read an SFT file: the byte-level
