@@ -32,6 +32,7 @@ use ferrotensor_backend::{q8, DType};
 use ferrotensor_graph::lfm::{Lfm2LayerOp, Lfm2Model};
 use ferrotensor_graph::model_builder::Lfm2ModelBuilder;
 use ferrotensor_loader::{ModelLoader, WeightsContext};
+use ferrotensor_trainer::Batch;
 use std::collections::HashMap;
 use std::io::Write as _;
 use std::path::Path;
@@ -751,6 +752,24 @@ fn trainer_refuses_an_8_bit_weight_among_the_parameters() {
     let err = trainer
         .train_step(&seq[..8], &seq[1..9], &params)
         .expect_err("an 8-bit weight among the parameters must fail");
+    assert!(err.to_string().contains("8-bit"), "{err}");
+
+    // A batch of several sequences takes another path, checked the same way:
+    // merged passes of one-sequence batches take it too.
+    let rows = vec![seq[..8].to_vec(), seq[1..9].to_vec()];
+    let batch = Batch {
+        input_ids: rows.clone(),
+        target_ids: rows.clone(),
+        padded_input_ids: rows.clone(),
+        padded_target_ids: rows,
+        attention_mask: vec![vec![1; 8]; 2],
+        loss_masks: vec![vec![1; 8]; 2],
+        batch_size: 2,
+        max_seq_len: 8,
+    };
+    let err = trainer
+        .train_batch(&batch, &params)
+        .expect_err("nor in a batch of two");
     assert!(err.to_string().contains("8-bit"), "{err}");
     let plain = build(&gpu, dir.path(), false, true);
     assert!(!plain.has_q8_weights());

@@ -1300,6 +1300,12 @@ impl<D: Dataset> DataLoader<D> {
         self.indices.len().div_ceil(self.batch_size)
     }
 
+    /// The dataset indices of the current epoch, in the order its batches
+    /// take them.
+    pub fn order(&self) -> &[usize] {
+        &self.indices
+    }
+
     /// Total number of samples
     pub fn len(&self) -> usize {
         self.indices.len()

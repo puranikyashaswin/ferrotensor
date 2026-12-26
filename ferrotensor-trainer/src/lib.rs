@@ -360,6 +360,14 @@ impl Trainer {
         self.optimizer_step_count
     }
 
+    /// Sequences (pairs for DPO) still to train before the next optimizer
+    /// step, at least 1.
+    pub fn sequences_to_next_step(&self) -> usize {
+        self.grad_accum_steps
+            .saturating_sub(self.step_in_accum)
+            .max(1)
+    }
+
     /// Restore the optimizer-step counter (and advance the LR schedule to
     /// match) when resuming from a checkpoint.
     pub fn set_optimizer_steps(&mut self, steps: usize) {
@@ -856,6 +864,7 @@ impl Trainer {
         batch: &Batch,
         train_params: &[Tensor],
     ) -> Result<Vec<StepStats>, TrainError> {
+        refuse_q8_trainable(train_params)?;
         let mut seqs: Vec<(&[u32], &[u32], &[u8])> = Vec::with_capacity(batch.batch_size);
         for (((input_ids, target_ids), attn), loss_mask) in batch
             .padded_input_ids
