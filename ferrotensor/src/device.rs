@@ -6,13 +6,12 @@
 //! device need no GPU at all, which is what the test suite and CI use.
 
 use std::collections::HashMap;
-use std::ffi::OsStr;
 use std::num::NonZeroU64;
 #[cfg(test)]
 use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, TryRecvError};
-use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
+use std::sync::{Arc, Mutex, MutexGuard, Once, OnceLock};
 use std::time::{Duration, Instant};
 use wgpu::{
     Adapter, BindGroupEntry, BindingResource, Buffer, BufferBinding, BufferUsages, CommandEncoder,
@@ -70,14 +69,29 @@ fn gpu_timeout() -> Option<Duration> {
 }
 
 /// Environment variable that turns op fusion off with `0`, `false`, `off` or
-/// `no`, in any case; unset or any other value keeps it on. Read when a GPU
-/// device is made.
+/// `no`, in any case; unset or any other value keeps it on. A value that is
+/// neither empty nor one of those or `1`, `true`, `on` or `yes` is reported
+/// once on stderr. Read when a GPU device is made.
 const FUSION_ENV: &str = "FERROTENSOR_FUSION";
 
 /// Whether the `value` of [`FUSION_ENV`] keeps op fusion on.
 fn fusion_from_env_value(value: Option<&str>) -> bool {
     let value = value.map(|v| v.trim().to_ascii_lowercase());
     !matches!(value.as_deref(), Some("0" | "false" | "off" | "no"))
+}
+
+/// What to say about a `value` of [`FUSION_ENV`] that is not empty and is
+/// neither an off value nor an on value.
+fn fusion_env_warning(value: Option<&str>) -> Option<String> {
+    let value = value?.trim();
+    let known = ["", "0", "false", "off", "no", "1", "true", "on", "yes"];
+    if known.iter().any(|k| value.eq_ignore_ascii_case(k)) {
+        return None;
+    }
+    Some(format!(
+        "{FUSION_ENV}={value:?} is not a known value and is ignored. In any case, \
+         0, false, off or no turn op fusion off, and 1, true, on or yes keep it on."
+    ))
 }
 
 /// Why [`wait_on_channel`] gave up.
@@ -509,12 +523,12 @@ impl GpuContext {
             usage: BufferUsages::UNIFORM | BufferUsages::STORAGE | BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
-        let fusion = engine.has("fused")
-            && fusion_from_env_value(
-                std::env::var_os(FUSION_ENV)
-                    .as_deref()
-                    .and_then(OsStr::to_str),
-            );
+        let switch = std::env::var_os(FUSION_ENV).map(|v| v.to_string_lossy().into_owned());
+        if let Some(warning) = fusion_env_warning(switch.as_deref()) {
+            static WARNED: Once = Once::new();
+            WARNED.call_once(|| eprintln!("ferrotensor: {warning}"));
+        }
+        let fusion = engine.has("fused") && fusion_from_env_value(switch.as_deref());
         Self {
             adapter,
             device,
@@ -1166,6 +1180,63 @@ mod tests {
         ] {
             assert!(fusion_from_env_value(Some(value)), "{value:?}");
         }
+    }
+
+    #[test]
+    fn unknown_fusion_env_values_are_named_with_the_accepted_ones() {
+        for value in ["disabled", "none", "00", "0.0", "n", "offf", "2", " maybe "] {
+            let warning = fusion_env_warning(Some(value)).expect(value);
+            for part in [
+                FUSION_ENV,
+                value.trim(),
+                "0, false, off or no",
+                "1, true, on or yes",
+            ] {
+                assert!(warning.contains(part), "{value:?}: {warning}");
+            }
+        }
+        for value in [
+            "", "  ", "0", "False", " off\n", "NO", "1", "true", "On", "yes",
+        ] {
+            assert_eq!(fusion_env_warning(Some(value)), None, "{value:?}");
+        }
+        assert_eq!(fusion_env_warning(None), None, "unset");
+    }
+
+    /// The warning reaches stderr, once however many GPU devices the process
+    /// makes. The test runs itself again with an unknown value.
+    #[test]
+    fn an_unknown_fusion_env_value_warns_once_on_gpu() {
+        if std::env::var("FERROTENSOR_RUN_GPU_TESTS").as_deref() != Ok("1") {
+            return;
+        }
+        const CHILD: &str = "FERROTENSOR_TEST_FUSION_CHILD";
+        if std::env::var_os(CHILD).is_some() {
+            let gpu = crate::tensor::tests::shared_gpu();
+            for _ in 0..2 {
+                assert!(another_device(&gpu, |_| {}).gpu_ctx().is_some());
+            }
+            return;
+        }
+        let this = std::env::current_exe().expect("this test binary");
+        let output = std::process::Command::new(this)
+            .args([
+                "--exact",
+                "device::tests::an_unknown_fusion_env_value_warns_once_on_gpu",
+                "--test-threads=1",
+                "--nocapture",
+            ])
+            .env(CHILD, "1")
+            .env(FUSION_ENV, "disabled")
+            .output()
+            .expect("run this test again");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(output.status.success(), "{stderr}");
+        let warnings = stderr
+            .lines()
+            .filter(|line| line.starts_with("ferrotensor: FERROTENSOR_FUSION="))
+            .count();
+        assert_eq!(warnings, 1, "{stderr}");
     }
 
     /// A second device on the shared adapter, with nothing compiled yet and
