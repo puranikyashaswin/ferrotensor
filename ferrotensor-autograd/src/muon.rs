@@ -146,7 +146,8 @@ impl Muon {
     /// Muon for the parameters of `params` that [`is_muon_param`] selects, and
     /// AdamW at the learning rate `lr` (betas 0.9 and 0.999, weight decay
     /// 0.01) for the others. The matrices start at [`MUON_LR`] and take the
-    /// same weight decay.
+    /// same weight decay; their rate follows the schedule as a share of `lr`,
+    /// so a step that has matrices to update refuses an `lr` that is not above 0.
     pub fn new(engine: Arc<ComputeEngine>, lr: f32, params: &HashMap<String, Tensor>) -> Self {
         let matrices = params
             .iter()
@@ -243,9 +244,17 @@ impl Muon {
                 others.push(param.clone());
             }
         }
-        // The kernels are compiled before anything changes, so that a device
-        // that refuses them leaves every parameter as it was.
+        // The rate is checked and the kernels are compiled before anything
+        // changes, so that a refused step leaves every parameter as it was.
         if let Some((first, _)) = mats.first() {
+            let has_share = self.base_lr > 0.0 && self.base_lr.is_finite();
+            if !has_share {
+                return Err(format!(
+                    "the matrices follow the schedule as a share of the learning rate \
+                     Muon was made with, which is {} and not above 0",
+                    self.base_lr
+                ));
+            }
             compiled(&mut self.kernels, &self.adamw.engine, &first.ctx)?;
         }
         if !others.is_empty() {
@@ -262,12 +271,9 @@ impl Muon {
         let ctx = Arc::clone(&first.ctx);
         let engine = Arc::clone(&self.adamw.engine);
         let mu = self.momentum;
-        // The schedule's factor is the AdamW rate over the rate it started at.
-        let rate = if self.base_lr > 0.0 {
-            self.muon_lr * (self.adamw.lr / self.base_lr)
-        } else {
-            self.muon_lr
-        };
+        // The schedule's factor is the AdamW rate over the rate it started at,
+        // which `apply_step` has checked.
+        let rate = self.muon_lr * (self.adamw.lr / self.base_lr);
         let weight_decay = self.adamw.weight_decay;
         let kernels = compiled(&mut self.kernels, &engine, &ctx)?;
         for (param, grad) in mats {

@@ -2721,7 +2721,7 @@ async fn train_with_flag(
         ));
     }
     pretrain::check_adam_beta2(args.adam_beta2)?;
-    pretrain::check_muon_lr(args.optimizer, args.muon_lr)?;
+    pretrain::check_muon_lr(args.optimizer, args.muon_lr, args.lr)?;
     lora_variants::validate(
         args.rslora,
         args.lora_plus_ratio,

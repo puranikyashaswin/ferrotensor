@@ -1468,7 +1468,8 @@ The step is that of Keller Jordan's implementation,
 
 `rate` is `--muon-lr`, 0.02 by default as in the reference. With `--optimizer
 muon`, `--lr` is the rate of the AdamW side and defaults to 3e-4; the schedule
-scales both rates by the same factor. 0.02 is the reference's rate for training
+scales both rates by the same factor, which is read against `--lr`, so `--lr`
+must be above 0 (else exit code 2). 0.02 is the reference's rate for training
 from random weights. Both rates matter: compare a few values of `--muon-lr` and
 `--lr` on a held-out set, above all when fine-tuning trained weights. The
 momentum, the iteration count and the coefficients are fixed. The run prints how

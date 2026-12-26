@@ -691,6 +691,41 @@ fn a_saved_state_continues_the_run_bit_for_bit() {
     assert_eq!(ea.adamw.t, eb.adamw.t);
 }
 
+/// Muon reads the schedule's share as the AdamW rate over the rate it was made
+/// with. A rate of 0 from the schedule is a zero step; without a positive
+/// rate to be made with there is no share to read, and a step refuses before
+/// anything changes.
+#[test]
+#[ignore = "needs a GPU"]
+fn a_zero_rate_is_a_zero_step_and_a_zero_base_rate_is_refused() {
+    let rig = rig();
+    let init = initial_weights();
+    let unchanged = |params: &[Tensor], what: &str| {
+        for (w, want) in weights_of(&rig, params).iter().zip(&init) {
+            assert_eq!(bits(w), bits(want), "{what}");
+        }
+    };
+
+    let (params, named) = make_params(&rig, &layout(), &init);
+    let mut muon = new_muon(&rig, &named);
+    muon.set_lr(0.0);
+    step(&rig, &mut muon, &params, 1);
+    unchanged(&params, "a schedule at 0");
+
+    for base in [0.0, -1e-3, f32::NAN, f32::INFINITY] {
+        let (params, named) = make_params(&rig, &layout(), &init);
+        let mut muon = Muon::new(Arc::clone(&rig.engine), base, &named);
+        // A rate set later does not make up for the one that is missing.
+        muon.set_lr(ADAM_LR);
+        set_grads(&rig, &params, &gradients(1));
+        let err = muon
+            .try_step(&params)
+            .expect_err("a step without a base rate");
+        assert!(err.contains("learning rate"), "{base}: {err}");
+        unchanged(&params, &format!("made with {base}"));
+    }
+}
+
 #[test]
 #[ignore = "needs a GPU"]
 fn state_of_the_other_optimizer_or_the_wrong_shape_is_refused() {

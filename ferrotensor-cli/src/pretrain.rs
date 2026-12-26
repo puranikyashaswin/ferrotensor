@@ -150,18 +150,26 @@ pub(crate) const DEFAULT_ADAM_BETA2: f32 = 0.999;
 /// Muon leaves to AdamW in Muon's reference implementation.
 pub(crate) const MUON_ADAMW_LR: &str = "3e-4";
 
-/// Refuses a `--muon-lr` that is not a positive number, or one without
-/// `--optimizer muon`.
+/// Refuses a `--muon-lr` that is not a positive number or comes without
+/// `--optimizer muon`, and with it an `--lr` that is not a positive number:
+/// the matrices follow the schedule of `--lr` as a share of it.
 ///
 /// # Errors
 ///
 /// An exit-code-2 error.
-pub(crate) fn check_muon_lr(kind: OptimizerKind, muon_lr: Option<f32>) -> Result<()> {
-    match muon_lr {
-        None => Ok(()),
-        Some(_) if kind != OptimizerKind::Muon => Err(unmet("--muon-lr needs --optimizer muon")),
-        Some(rate) if rate > 0.0 && rate.is_finite() => Ok(()),
-        Some(rate) => Err(unmet(format!("--muon-lr must be above 0, got {rate}"))),
+pub(crate) fn check_muon_lr(kind: OptimizerKind, muon_lr: Option<f32>, lr: f32) -> Result<()> {
+    let positive = |rate: f32| rate > 0.0 && rate.is_finite();
+    match (kind == OptimizerKind::Muon, muon_lr) {
+        (false, None) => Ok(()),
+        (false, Some(_)) => Err(unmet("--muon-lr needs --optimizer muon")),
+        (true, Some(rate)) if !positive(rate) => {
+            Err(unmet(format!("--muon-lr must be above 0, got {rate}")))
+        }
+        (true, _) if !positive(lr) => Err(unmet(format!(
+            "--optimizer muon needs --lr above 0, got {lr}: it is the AdamW rate, and \
+             the matrices follow its schedule at --muon-lr"
+        ))),
+        (true, _) => Ok(()),
     }
 }
 
@@ -1105,7 +1113,7 @@ fn check_memory(args: &PretrainArgs, size: &LlamaSize, seq_len: usize) -> Result
 /// trains, and exports the trained weights as `model.safetensors`.
 pub async fn run(mut args: PretrainArgs) -> Result<()> {
     check_adam_beta2(args.adam_beta2)?;
-    check_muon_lr(args.optimizer, args.muon_lr)?;
+    check_muon_lr(args.optimizer, args.muon_lr, args.lr)?;
     // Everything up to the memory decision comes from the flags alone.
     let flag_size = model_size(&args, DataMode::Text)?;
     let seq_len = args.seq_len.unwrap_or(args.context);
@@ -1617,6 +1625,19 @@ mod tests {
             );
         }
         assert_eq!(DEFAULT_ADAM_BETA2, 0.999);
+    }
+
+    #[test]
+    fn a_learning_rate_of_zero_is_refused_with_muon_only() {
+        assert!(check_muon_lr(OptimizerKind::Adamw, None, 0.0).is_ok());
+        assert!(check_muon_lr(OptimizerKind::Muon, None, 3e-4).is_ok());
+        assert!(check_muon_lr(OptimizerKind::Muon, Some(0.02), 3e-4).is_ok());
+        for bad in [0.0, -3e-4, f32::NAN, f32::INFINITY] {
+            assert!(
+                check_muon_lr(OptimizerKind::Muon, None, bad).is_err(),
+                "{bad}"
+            );
+        }
     }
 
     /// `shape_for_params` at vocabulary 8192, with the shape and the count worked out by hand.

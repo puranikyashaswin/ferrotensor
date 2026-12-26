@@ -422,6 +422,50 @@ fn a_muon_lr_without_muon_or_not_above_zero_exits_with_2() {
     assert!(!out.exists(), "nothing is written for invalid input");
 }
 
+/// With `--optimizer muon`, `--lr` is the AdamW rate and the rate against which
+/// the schedule of `--muon-lr` is read, so it must be above 0: anything else
+/// exits with 2 before anything is read or written.
+#[test]
+fn muon_with_an_lr_not_above_zero_exits_with_2() {
+    let dir = common::TempDir::new("pretrain-muon-zero-lr");
+    let corpus = dir.path().join("corpus.txt");
+    std::fs::write(&corpus, SENTENCE.repeat(4)).expect("write corpus");
+    let out = dir.path().join("model");
+    let refused = |run: Output, what: &str| {
+        assert_eq!(run.status.code(), Some(2), "{what}: {}", text(&run.stderr));
+        let error = json_error(&run);
+        assert!(
+            error.contains("--lr") && error.contains("--muon-lr") && error.contains("above 0"),
+            "{what}: {error}"
+        );
+    };
+    for value in ["0", "-0.5", "NaN", "inf"] {
+        let lr = format!("--lr={value}");
+        // One step, so that a lost refusal fails here and does not train for long.
+        let extra = ["--max-steps", "1", "--optimizer", "muon", &lr];
+        refused(pretrain(&corpus, &out, &extra), value);
+    }
+    // `train` and `finetune` refuse it before they look for the model.
+    let missing = dir.path().join("no-model");
+    for command in ["train", "finetune"] {
+        let run = ferrotensor(&[
+            command,
+            "--model",
+            s(&missing),
+            "--data",
+            s(&corpus),
+            "--train-modules",
+            "all",
+            "--optimizer",
+            "muon",
+            "--lr=0",
+            "--json",
+        ]);
+        refused(run, command);
+    }
+    assert!(!out.exists(), "nothing is written for invalid input");
+}
+
 /// The 350m shape has 5,472 MiB of weights and optimizer state, so a budget of
 /// 6,000 MiB passes the floor check, and no micro-batch fits it: the plan
 /// refuses with exit code 2 and says what would fit.
