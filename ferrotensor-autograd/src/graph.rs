@@ -292,6 +292,11 @@ pub(crate) fn topological_order(root: Edge) -> Vec<Edge> {
 /// Returns [`GraphReleased`], before it adds any gradient, when the graph
 /// holds a released op that requires a gradient. When only a replay finds
 /// one, gradients may have been added already (see [`keep_captured`]).
+///
+/// # Panics
+///
+/// Panics when an op returns a gradient without an input to give it to, or
+/// none for an input that requires one.
 pub(crate) fn backward(
     root: &Edge,
     release_from: Option<u64>,
@@ -357,7 +362,16 @@ pub(crate) fn backward(
         // Before the sums below allocate, so they can reuse what is freed.
         drop(grad);
         done(creator);
-        for (input, input_grad) in input_edges(creator).iter().zip(input_grads) {
+        let inputs = input_edges(creator);
+        let without_grad = inputs.get(input_grads.len()..);
+        assert!(
+            without_grad.is_some_and(|rest| !rest.iter().any(|input| input.requires_grad)),
+            "an op returned {} gradients for {} inputs: AutogradNode::inputs has to list every \
+             tensor the op trains, and AutogradNode::backward to return a gradient for each",
+            input_grads.len(),
+            inputs.len(),
+        );
+        for (input, input_grad) in inputs.iter().zip(input_grads) {
             if input.requires_grad {
                 input.accumulate_grad(engine, &input_grad);
             }

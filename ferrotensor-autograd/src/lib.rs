@@ -98,10 +98,29 @@ pub fn no_grad<R>(f: impl FnOnce() -> R) -> R {
 }
 
 /// A recorded op: maps the output gradient to one gradient per input.
+///
+/// # Every tensor the op trains is an input
+///
+/// [`inputs`](AutogradNode::inputs) is all the graph knows about an op. The
+/// output requires a gradient, and the op runs backward, only when a tensor
+/// listed there requires one. A trainable tensor the op reads but does not
+/// list gets no gradient from [`Tensor::backward`], hands none on to the op
+/// that made it, and is not cleared by [`Tensor::zero_grad_graph`].
+///
+/// An op that cannot list a tensor it trains has to add that gradient itself,
+/// with [`Tensor::accumulate_grad`], and `requires_grad` of its output has to
+/// be set by hand for the op to run whatever its inputs require.
+/// [`checkpoint_with_params`] does both for the weights a computation
+/// captured.
 pub trait AutogradNode {
-    /// Gradients for each of [`inputs`](AutogradNode::inputs), in order.
+    /// Gradients for each of [`inputs`](AutogradNode::inputs), in order. The
+    /// one of an input that requires no gradient is never read, so a
+    /// placeholder of any size will do.
+    ///
+    /// [`Tensor::backward`] panics when a gradient has no input, or an input
+    /// that requires a gradient gets none.
     fn backward(&self, grad: &UnifiedTensor, engine: &ComputeEngine) -> Vec<UnifiedTensor>;
-    /// The tensors this op consumed.
+    /// The tensors this op consumed, with every tensor it trains among them.
     fn inputs(&self) -> Vec<Tensor>;
     /// Adds this op's input gradients straight into the inputs' gradient
     /// slots and returns `true`, or returns `false` (the default) so that
@@ -189,7 +208,8 @@ impl Tensor {
     ///
     /// The graph owns the node from here on:
     /// [`backward_release`](Self::backward_release) drops it as soon as it has
-    /// run, and with it every tensor that only the node still held.
+    /// run, and with it every tensor that only the node still held. What an op
+    /// of your own owes the graph is described at [`AutogradNode`].
     pub fn with_creator(
         ctx: Arc<WgpuContext>,
         data: UnifiedTensor,
@@ -275,7 +295,8 @@ impl Tensor {
     /// # Panics
     ///
     /// Panics when this pass needs an op that an earlier
-    /// [`backward_release`](Self::backward_release) released.
+    /// [`backward_release`](Self::backward_release) released, and when an op
+    /// breaks the contract of [`AutogradNode::backward`].
     #[track_caller]
     pub fn backward(&self, engine: &ComputeEngine) {
         let walked = graph::backward(&Edge::of(self), None, engine);
@@ -305,6 +326,10 @@ impl Tensor {
     /// computation captured. No gradient has changed then. Only a computation
     /// that reads other tensors on a replay than it read at first can meet
     /// such an op after gradients were added: they are incomplete then.
+    ///
+    /// # Panics
+    ///
+    /// Panics when an op breaks the contract of [`AutogradNode::backward`].
     pub fn backward_release(&self, engine: &ComputeEngine) -> Result<(), GraphReleased> {
         graph::backward(&Edge::of(self), Some(0), engine)
     }
