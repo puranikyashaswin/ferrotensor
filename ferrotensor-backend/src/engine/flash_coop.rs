@@ -87,15 +87,26 @@ fn rows_from_env(value: Option<&str>) -> u32 {
 
 /// Resolves whether cooperative flash attention is enabled from environment
 /// variables (`FERROTENSOR_FLASH_COOP`, `FERROTENSOR_FLASH_ROWS`) and cached
-/// hardware calibration. Explicit environment settings always beat calibration.
-/// `flash_coop_preferred == None` means cooperative flash attention was not
-/// available/timed when calibrating and preserves `default_on`.
-pub(super) fn resolve_flash_coop_enabled(
+/// hardware calibration. Sizes marked "found wrong" by Probe 4 stay off even
+/// when env vars are set; otherwise explicit environment settings beat
+/// calibration. `flash_coop_preferred == None` means cooperative flash
+/// attention was not available/timed when calibrating and preserves `default_on`.
+pub(super) fn resolve_flash_coop_enabled_for_frag(
     env_coop: Option<&str>,
     env_rows: Option<&str>,
     default_on: bool,
+    frag: Frag,
     calibration: Option<&crate::calibrate::HardwareCalibration>,
 ) -> bool {
+    let frag_side = if frag == Frag::Eight { 8 } else { 16 };
+    if let Some(cal) = calibration {
+        if cal
+            .attention_fusion
+            .all_flash_coop_wrong_for_fragment(frag_side)
+        {
+            return false;
+        }
+    }
     if let Some(val) = env_coop.map(str::trim).filter(|v| !v.is_empty()) {
         return enabled_by(Some(val), default_on);
     }
@@ -108,6 +119,16 @@ pub(super) fn resolve_flash_coop_enabled(
         }
     }
     default_on
+}
+
+#[cfg(test)]
+pub(super) fn resolve_flash_coop_enabled(
+    env_coop: Option<&str>,
+    env_rows: Option<&str>,
+    default_on: bool,
+    calibration: Option<&crate::calibrate::HardwareCalibration>,
+) -> bool {
+    resolve_flash_coop_enabled_for_frag(env_coop, env_rows, default_on, Frag::Sixteen, calibration)
 }
 
 /// Rows per workgroup for a call: `forced` (32 or 64) when set, else 32 when
@@ -224,10 +245,11 @@ impl FlashCoop {
             kernels: [Kernels::new(), Kernels::new()],
             // The engine builds this only on a device the policy let have
             // cooperative matrices, so the kernels are on unless the variable says no.
-            enabled: AtomicBool::new(resolve_flash_coop_enabled(
+            enabled: AtomicBool::new(resolve_flash_coop_enabled_for_frag(
                 value.as_deref(),
                 rows.as_deref(),
                 true,
+                frag,
                 calibration,
             )),
             rows: AtomicU32::new(rows_from_env(rows.as_deref())),
@@ -239,21 +261,39 @@ impl FlashCoop {
         }
     }
 
+    /// Whether every cooperative flash row size on this fragment was found wrong.
+    fn all_wrong_in_calibration(&self) -> bool {
+        let frag_side = if self.frag == Frag::Eight { 8 } else { 16 };
+        self.calibrated
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .as_ref()
+            .is_some_and(|af| af.all_flash_coop_wrong_for_fragment(frag_side))
+    }
+
     /// The rows per workgroup this call runs with.
     fn rows(&self, shape: Shape) -> u32 {
         if self.frag == Frag::Eight {
             return NARROW;
         }
+        let cal = self
+            .calibrated
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        if let Some(af) = cal.as_ref() {
+            if af.is_flash_row_wrong(NARROW) && !af.is_flash_row_wrong(WIDE) {
+                return WIDE;
+            }
+            if af.is_flash_row_wrong(WIDE) && !af.is_flash_row_wrong(NARROW) {
+                return NARROW;
+            }
+        }
         let forced = self.rows.load(Relaxed);
         if forced == NARROW || forced == WIDE {
             return forced;
         }
-        if let Some(af) = self
-            .calibrated
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .as_ref()
-        {
+        if let Some(af) = cal.as_ref() {
             if let Some(cal_rows) =
                 af.recommended_flash_rows(shape.batch, shape.heads, shape.seq_q, shape.seq_k)
             {
@@ -518,6 +558,9 @@ impl ComputeEngine {
         let Some(flash) = self.coop.as_ref().and_then(|c| c.flash.as_ref()) else {
             return false;
         };
+        if flash.all_wrong_in_calibration() {
+            return false;
+        }
         let rows = flash.rows(shape);
         flash.enabled.load(Relaxed)
             && shape.head_dim == HEAD_DIM
@@ -1095,5 +1138,92 @@ mod tests {
         let f32_flash = super::FlashCoop::new(super::Frag::Sixteen, Some(&cal32));
         assert_eq!(f32_flash.rows(shape(1, 32, 512)), 32);
         assert_eq!(f32_flash.rows(shape(8, 32, 1024)), 64);
+    }
+
+    #[test]
+    fn found_wrong_flash_coop_sizes_stay_off_for_every_shape_in_flash_coop() {
+        let mk = |rows, c32, c64| crate::calibrate::AttentionFusionBucket {
+            rows,
+            attn_heads: 32,
+            flash_standard_us: 200.0,
+            flash_coop_32_us: c32,
+            flash_coop_64_us: c64,
+            winning_flash_rows: 0,
+            qkv_fused_us: 80.0,
+            qkv_separate_us: 90.0,
+            qkv_fused_wins: false,
+            gate_up_narrow: (3072, 100.0, 110.0),
+            gate_up_wide: (8192, 200.0, 220.0),
+            gate_up_xwide: None,
+            gate_up_max_fuse_width: 0,
+            flash_spoilt: false,
+            qkv_spoilt: false,
+            gate_up_spoilt_widths: Vec::new(),
+        };
+
+        // Only 32 wrong, 64 fastest: never pick 32 even on tiny (<160 group) shapes or forced 32;
+        // on Frag::Eight (which only has 32), disable coop completely.
+        let mut cal_w32 = crate::calibrate::HardwareCalibration::test_stub();
+        cal_w32.attention_fusion = crate::calibrate::finalize_attention_fusion_with_wrong(
+            vec![mk(256, None, Some(50.0)), mk(512, None, Some(95.0))],
+            vec![32],
+        );
+        assert!(super::resolve_flash_coop_enabled_for_frag(
+            None,
+            None,
+            true,
+            super::Frag::Sixteen,
+            Some(&cal_w32)
+        ));
+        assert!(!super::resolve_flash_coop_enabled_for_frag(
+            None,
+            None,
+            true,
+            super::Frag::Eight,
+            Some(&cal_w32)
+        ));
+        let f_w32 = super::FlashCoop::new(super::Frag::Sixteen, Some(&cal_w32));
+        assert_eq!(f_w32.rows(shape(1, 4, 64)), 64);
+        assert_eq!(f_w32.rows(shape(1, 9, 256)), 64);
+        assert_eq!(f_w32.rows(shape(8, 32, 1024)), 64);
+        f_w32.rows.store(32, super::Relaxed);
+        assert_eq!(f_w32.rows(shape(1, 9, 256)), 64);
+        let f_w32_apple = super::FlashCoop::new(super::Frag::Eight, Some(&cal_w32));
+        assert!(!f_w32_apple.enabled.load(super::Relaxed));
+        assert!(f_w32_apple.all_wrong_in_calibration());
+
+        // Only 64 wrong, 32 fastest: never pick 64 even on huge grids or forced 64.
+        let mut cal_w64 = crate::calibrate::HardwareCalibration::test_stub();
+        cal_w64.attention_fusion = crate::calibrate::finalize_attention_fusion_with_wrong(
+            vec![mk(256, Some(40.0), None), mk(512, Some(80.0), None)],
+            vec![64],
+        );
+        let f_w64 = super::FlashCoop::new(super::Frag::Sixteen, Some(&cal_w64));
+        assert_eq!(f_w64.rows(shape(1, 9, 256)), 32);
+        assert_eq!(f_w64.rows(shape(8, 32, 1024)), 32);
+        f_w64.rows.store(64, super::Relaxed);
+        assert_eq!(f_w64.rows(shape(8, 32, 1024)), 32);
+
+        // Both 32 and 64 wrong: standard kernel even if env asks for coop.
+        let mut cal_both = crate::calibrate::HardwareCalibration::test_stub();
+        cal_both.attention_fusion = crate::calibrate::finalize_attention_fusion_with_wrong(
+            vec![mk(256, None, None), mk(512, None, None)],
+            vec![32, 64],
+        );
+        assert!(!super::resolve_flash_coop_enabled(
+            None,
+            None,
+            true,
+            Some(&cal_both)
+        ));
+        assert!(!super::resolve_flash_coop_enabled(
+            Some("1"),
+            None,
+            true,
+            Some(&cal_both)
+        ));
+        let f_both = super::FlashCoop::new(super::Frag::Sixteen, Some(&cal_both));
+        assert!(!f_both.enabled.load(super::Relaxed));
+        assert!(f_both.all_wrong_in_calibration());
     }
 }

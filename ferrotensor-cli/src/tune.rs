@@ -123,6 +123,7 @@ pub(crate) fn calibration_json(cal: &HardwareCalibration) -> Value {
             "qkv_fuse_min_rows": af.qkv_fuse_min_rows,
             "gate_up_fuse_max_width_by_rows": af.gate_up_fuse_max_width_by_rows,
             "flash_rows": af.flash_rows, "flash_coop_preferred": af.flash_coop_preferred,
+            "flash_coop_wrong_rows": af.flash_coop_wrong_rows,
             "buckets": af.buckets.iter().map(|b| {
                 let mut obj = json!({
                     "rows": b.rows, "attn_heads": b.attn_heads, "flash_standard_us": b.flash_standard_us,
@@ -201,7 +202,11 @@ pub(crate) fn resolve_default_flash_choice(
     coop_refused: bool,
     calibration: Option<&HardwareCalibration>,
 ) -> FlashChoice {
-    if coop_refused {
+    if coop_refused
+        || calibration.is_some_and(|c| {
+            c.attention_fusion.is_flash_row_wrong(32) && c.attention_fusion.is_flash_row_wrong(64)
+        })
+    {
         return FlashChoice {
             coop: false,
             rows: 0,
@@ -227,8 +232,8 @@ pub(crate) fn resolve_default_flash_choice(
         0
     } else if let Some(val) = env_rows.as_deref() {
         match val {
-            "32" => 32,
-            "64" => 64,
+            "32" if !calibration.is_some_and(|c| c.attention_fusion.is_flash_row_wrong(32)) => 32,
+            "64" if !calibration.is_some_and(|c| c.attention_fusion.is_flash_row_wrong(64)) => 64,
             _ => 0,
         }
     } else {
@@ -245,7 +250,13 @@ pub(crate) fn resolve_default_flash_choice(
 }
 
 pub(crate) fn apply_flash_choice(engine: &ComputeEngine, choice: &FlashChoice) {
-    if engine.coop_refused() {
+    let frag = engine.flash_coop_fragment();
+    if engine.coop_refused()
+        || choice
+            .calibrated
+            .as_ref()
+            .is_some_and(|af| af.all_flash_coop_wrong_for_fragment(frag))
+    {
         engine.set_calibrated_attention(None);
         engine.set_flash_coop(false);
         engine.set_flash_rows(0);
@@ -335,9 +346,16 @@ pub fn run_tune(args: TuneArgs) -> Result<Exit> {
 }
 
 fn format_flash_label(af: &AttentionFusionCalibration) -> String {
+    let w32 = af.is_flash_row_wrong(32);
+    let w64 = af.is_flash_row_wrong(64);
+    if w32 && w64 {
+        return "standard (found wrong)".into();
+    }
     match af.flash_coop_preferred {
-        None => "not available".into(),
         Some(false) => "standard".into(),
+        Some(true) | None if w32 => "64 (32 found wrong)".into(),
+        Some(true) | None if w64 => "32 (64 found wrong)".into(),
+        None => "not available".into(),
         Some(true) if af.flash_rows == 0 => "auto (32/64)".into(),
         Some(true) => format!("{} (timed shapes; auto elsewhere)", af.flash_rows),
     }
@@ -430,13 +448,39 @@ fn print_tune_summary(
         None => "not available",
     };
     let qkv_min = format_qkv_min_label(af);
-    let gu: Vec<_> = af
-        .gate_up_fuse_max_width_by_rows
-        .iter()
-        .map(|(rows, w)| format!("M={rows}:max_w={w}"))
-        .collect();
+    let gu = format_gate_up_labels(af);
     println!("\nProbe 4: Attention & Projection Fusion\n  flash_rows:     {flash_label} (coop preferred: {coop_pref})\n  qkv_fuse_min:   {qkv_min}\n  gate_up_max_w:  {}",
         gu.join(", "));
+}
+
+fn format_gate_up_labels(af: &AttentionFusionCalibration) -> Vec<String> {
+    if af.buckets.is_empty() {
+        return af
+            .gate_up_fuse_max_width_by_rows
+            .iter()
+            .map(|(rows, &w)| {
+                if w > 0 {
+                    format!("M={rows}:max_w={w}")
+                } else {
+                    format!("M={rows}:off")
+                }
+            })
+            .collect();
+    }
+    af.buckets
+        .iter()
+        .map(|b| {
+            if b.gate_up_max_fuse_width > 0 {
+                format!("M={}:max_w={}", b.rows, b.gate_up_max_fuse_width)
+            } else if af.gate_up_all_separate_wins(b.rows) {
+                format!("M={}:off", b.rows)
+            } else if !b.gate_up_spoilt_widths.is_empty() {
+                format!("M={}:auto", b.rows)
+            } else {
+                format!("M={}:auto (tie)", b.rows)
+            }
+        })
+        .collect()
 }
 
 #[cfg(test)]
@@ -485,6 +529,7 @@ pub(crate) mod tests {
                 gate_up_fuse_max_width_by_rows: gu,
                 flash_rows: 32,
                 flash_coop_preferred: Some(true),
+                flash_coop_wrong_rows: Vec::new(),
                 buckets: Vec::new(),
             },
             calibration_seconds: 1.0,
@@ -624,6 +669,113 @@ pub(crate) mod tests {
         assert_eq!(
             resolve_default_fuse_choice(&|_| None, 256, 3072, Some(&cal)).qkv,
             FuseSwitch::Off
+        );
+        cal.attention_fusion.gate_up_fuse_max_width_by_rows.clear();
+        cal.attention_fusion
+            .gate_up_fuse_max_width_by_rows
+            .insert(256, 0);
+        assert_eq!(
+            format_gate_up_labels(&cal.attention_fusion),
+            vec!["M=256:auto (tie)"]
+        );
+        // When separate beats fused at every width, print off instead of auto.
+        cal.attention_fusion.buckets[0].gate_up_narrow = (3072, 120.0, 100.0);
+        cal.attention_fusion.buckets[0].gate_up_wide = (8192, 240.0, 200.0);
+        cal.attention_fusion.buckets[0].gate_up_xwide = Some((16384, 600.0, 500.0));
+        assert_eq!(
+            format_gate_up_labels(&cal.attention_fusion),
+            vec!["M=256:off"]
+        );
+    }
+
+    #[test]
+    fn found_wrong_flash_coop_sizes_control_training_choice_and_tune_label() {
+        use ferrotensor_backend::calibrate::{
+            check_flash_coop_output, finalize_attention_fusion_with_wrong, FlashCoopCheck,
+        };
+        let ref_out = [1.0f32, -0.5, 0.25, 0.75];
+        let bad_out = [1.0f32, 2.5, 0.25, 0.75];
+        let none = |_: &str| None;
+        let mk_bucket = |c32, c64| AttentionFusionBucket {
+            rows: 256,
+            attn_heads: 32,
+            flash_standard_us: 120.0,
+            flash_coop_32_us: c32,
+            flash_coop_64_us: c64,
+            winning_flash_rows: 0,
+            qkv_fused_us: 80.0,
+            qkv_separate_us: 95.0,
+            qkv_fused_wins: false,
+            gate_up_narrow: (3072, 100.0, 120.0),
+            gate_up_wide: (8192, 200.0, 220.0),
+            gate_up_xwide: None,
+            gate_up_max_fuse_width: 0,
+            flash_spoilt: false,
+            qkv_spoilt: false,
+            gate_up_spoilt_widths: Vec::new(),
+        };
+
+        let eval = |r32: (bool, &[f32]), r64: (bool, &[f32])| {
+            let mut wrong = Vec::new();
+            let (c32, _) = check_flash_coop_output(r32.0, r32.1, &ref_out);
+            let (c64, _) = check_flash_coop_output(r64.0, r64.1, &ref_out);
+            if c32 == FlashCoopCheck::FoundWrong {
+                wrong.push(32);
+            }
+            if c64 == FlashCoopCheck::FoundWrong {
+                wrong.push(64);
+            }
+            let mut cal = test_calibration();
+            cal.attention_fusion = finalize_attention_fusion_with_wrong(
+                vec![mk_bucket(
+                    (c32 == FlashCoopCheck::Verified).then_some(45.0),
+                    (c64 == FlashCoopCheck::Verified).then_some(50.0),
+                )],
+                wrong,
+            );
+            cal
+        };
+
+        // 1) Only 32 wrong: training chooses 64 even on small shapes (< 160 groups).
+        let cal_w32 = eval((true, &bad_out), (true, &ref_out));
+        let ch_w32 = resolve_default_flash_choice(&none, true, false, Some(&cal_w32));
+        assert!(ch_w32.coop);
+        let af_w32 = ch_w32.calibrated.as_ref().expect("calibrated");
+        assert_eq!(af_w32.recommended_flash_rows(1, 4, 64, 64), Some(64));
+        assert_eq!(af_w32.recommended_flash_rows(8, 32, 1024, 1024), Some(64));
+        assert_eq!(format_flash_label(af_w32), "64 (32 found wrong)");
+        assert_eq!(
+            calibration_json(&cal_w32)["attention_fusion"]["flash_coop_wrong_rows"],
+            json!([32])
+        );
+
+        // 2) Only 64 wrong: training chooses 32 even on large shapes.
+        let cal_w64 = eval((true, &ref_out), (true, &bad_out));
+        let ch_w64 = resolve_default_flash_choice(&none, true, false, Some(&cal_w64));
+        assert!(ch_w64.coop);
+        let af_w64 = ch_w64.calibrated.as_ref().expect("calibrated");
+        assert_eq!(af_w64.recommended_flash_rows(1, 4, 64, 64), Some(32));
+        assert_eq!(af_w64.recommended_flash_rows(8, 32, 1024, 1024), Some(32));
+        assert_eq!(format_flash_label(af_w64), "32 (64 found wrong)");
+
+        // 3) Both sizes wrong: training uses standard kernel (coop = false).
+        let cal_both = eval((true, &bad_out), (true, &bad_out));
+        let ch_both = resolve_default_flash_choice(&none, true, false, Some(&cal_both));
+        assert!(!ch_both.coop);
+        assert_eq!(ch_both.rows, 0);
+        assert!(ch_both.calibrated.is_none());
+        assert_eq!(
+            format_flash_label(&cal_both.attention_fusion),
+            "standard (found wrong)"
+        );
+
+        // 4) Neither routed (routed = false): stays "not measured" and preserves default_on.
+        let cal_nm = eval((false, &bad_out), (false, &bad_out));
+        let ch_nm = resolve_default_flash_choice(&none, true, false, Some(&cal_nm));
+        assert!(ch_nm.coop);
+        assert_eq!(
+            format_flash_label(&cal_nm.attention_fusion),
+            "not available"
         );
     }
 
