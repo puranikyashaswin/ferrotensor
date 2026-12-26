@@ -172,6 +172,7 @@ pub struct Lfm2ModelBuilder<'a> {
     config: Lfm2Config,
     lora_config: Option<LoRaConfig>,
     trainable_base: bool,
+    shared_head: bool,
     f16_weights: bool,
     q4: Option<Q4Selection>,
     q8: bool,
@@ -192,6 +193,7 @@ impl<'a> Lfm2ModelBuilder<'a> {
             config,
             lora_config: None,
             trainable_base: false,
+            shared_head: false,
             f16_weights: false,
             q4: None,
             q8: false,
@@ -354,6 +356,38 @@ impl<'a> Lfm2ModelBuilder<'a> {
     pub fn with_trainable_base(mut self, trainable: bool) -> Self {
         self.trainable_base = trainable;
         self
+    }
+
+    /// For a checkpoint with no `lm_head.weight`, make the head one tensor
+    /// with the f32 embedding table ([`Linear::shared`]), so that the two
+    /// train together and the table is held once. Off by default: a tied
+    /// head then is, or becomes for training, a copy of its own.
+    pub fn with_shared_head(mut self, shared: bool) -> Self {
+        self.shared_head = shared;
+        self
+    }
+
+    /// The head that shares the table `embed`, when
+    /// [`with_shared_head`](Self::with_shared_head) asks for it; `None` when a
+    /// LoRA adapter or a quantized setting takes the head, or the table is not
+    /// f32.
+    fn borrowed_head(&self, embed: &Tensor) -> Option<Linear> {
+        let &[vocab, hidden] = embed.data.shape.as_slice() else {
+            return None;
+        };
+        let has_lora = self.lora_config.as_ref().is_some_and(|cfg| {
+            cfg.target_modules
+                .iter()
+                .any(|m| lora_target_matches(m, "lm_head"))
+        });
+        if !self.shared_head
+            || has_lora
+            || self.q8_for(&[hidden, vocab])
+            || self.q4_for("lm_head.weight", &[hidden, vocab]).is_some()
+        {
+            return None;
+        }
+        Linear::shared(embed)
     }
 
     fn wrap(&self, data: UnifiedTensor) -> Tensor {
@@ -1146,6 +1180,8 @@ impl<'a> Lfm2ModelBuilder<'a> {
 
         let lm_head = if self.has("lm_head.weight")? {
             self.build_linear("lm_head", "lm_head", 0)?
+        } else if let Some(head) = self.borrowed_head(&embed_tokens) {
+            head
         } else if let Some(head) = self.tied_head(&embed_tokens, embed_table.as_ref()) {
             // Tied embeddings with a frozen f16 table: the head reads the
             // table as it is stored, so there is no second copy on the GPU.
