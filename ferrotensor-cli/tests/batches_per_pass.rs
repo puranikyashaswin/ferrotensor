@@ -58,8 +58,18 @@ fn run(args: &[&str], out: &Path, extra: &[&str]) -> Run {
     }
 }
 
-/// The same steps with losses within 1e-5 of each other, relative.
+/// The same steps with losses within 1e-5 of each other, relative, or within
+/// 5e-4 with cooperative matrices: on an L4, SmolLM2-1.7B's loss with 8 batches
+/// per pass stayed within 3.8e-4 of one per pass over 60 steps (step 1:
+/// 0.8341301679611206 against 0.8342909812927246), and within 2.9e-7 with them
+/// off (0.8341430425643921 against 0.834142804145813).
 fn assert_same(want: &Run, got: &Run, what: &str) {
+    // The binary says when its matmuls run on cooperative matrices.
+    let bound = if got.stderr.contains("matmuls: f16 cooperative matrices") {
+        5e-4
+    } else {
+        1e-5
+    };
     for (kind, want, got) in [
         ("loss", &want.losses, &got.losses),
         ("eval loss", &want.eval_losses, &got.eval_losses),
@@ -68,7 +78,7 @@ fn assert_same(want: &Run, got: &Run, what: &str) {
         for (&(step, w), &(other, g)) in want.iter().zip(got) {
             assert_eq!(step, other, "{what}: {kind}");
             assert!(
-                (w - g).abs() <= 1e-5 * w.abs(),
+                (w - g).abs() <= bound * w.abs(),
                 "{what}: {kind} at step {step}: {g} for {w}"
             );
         }

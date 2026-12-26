@@ -417,10 +417,32 @@ mod gpu {
     use std::path::{Path, PathBuf};
     use std::sync::{Arc, Mutex};
 
-    /// Largest relative difference of a loss, gradient or weight. What is left
-    /// below it is f32 rounding: a pass adds the terms of a gradient in one
-    /// sum where separate passes add one sum per sequence.
+    /// Largest relative difference of a loss, gradient or weight on the plain
+    /// kernels. What is left below it is f32 rounding: a pass adds the terms of
+    /// a gradient in one sum where separate passes add one sum per sequence.
     const TOLERANCE: f64 = 1e-5;
+
+    /// The bound of a loss with cooperative matrices, whose kernels round
+    /// activations to f16 and pick their tiles by the rows of a pass.
+    /// SmolLM2-1.7B on an L4, 8 batches per pass against 1: step-1 loss
+    /// 0.8341301679611206 against 0.8342909812927246 (1.9e-4 apart, relative),
+    /// within 3.8e-4 over 60 steps. With cooperative matrices off:
+    /// 0.8341430425643921 against 0.834142804145813 (2.9e-7).
+    const COOP_LOSS_TOLERANCE: f64 = 5e-4;
+
+    /// The bound of a gradient, weight or logit with cooperative matrices, from
+    /// the same runs: the gradient norm was within 0.32 percent over 60 steps.
+    /// The card did not measure them tensor by tensor.
+    const COOP_TOLERANCE: f64 = 5e-3;
+
+    /// The bounds of a loss and of everything else, on the kernels that run.
+    fn bounds(coop: bool) -> (f64, f64) {
+        if coop {
+            (COOP_LOSS_TOLERANCE, COOP_TOLERANCE)
+        } else {
+            (TOLERANCE, TOLERANCE)
+        }
+    }
 
     /// The optimizer of a run.
     #[derive(Clone, Copy)]
@@ -642,6 +664,8 @@ mod gpu {
         passes: usize,
         /// Dispatches of each optimizer step.
         dispatches: Vec<u64>,
+        /// Whether matmuls ran on cooperative matrices.
+        coop: bool,
     }
 
     fn trainer(
@@ -686,7 +710,10 @@ mod gpu {
         if setup.length_buckets {
             loader = loader.with_length_buckets();
         }
-        let mut out = Outcome::default();
+        let mut out = Outcome {
+            coop: base.engine.coop_matmul_active(),
+            ..Outcome::default()
+        };
         let (mut loss, mut tokens) = (0.0f64, 0usize);
         let mut before = base.ctx.gpu_counters();
         'run: for epoch in 0.. {
@@ -736,12 +763,12 @@ mod gpu {
     }
 
     /// The largest [`relative`] difference over the tensors, which must be
-    /// within [`TOLERANCE`].
-    fn worst_tensor(want: &Tensors, got: &Tensors, what: &str) -> f64 {
+    /// within `limit`.
+    fn worst_tensor(want: &Tensors, got: &Tensors, limit: f64, what: &str) -> f64 {
         assert_eq!(want.len(), got.len(), "{what}: tensors");
         want.iter().fold(0.0, |worst: f64, (name, w)| {
             let d = relative(w, &got[name]);
-            assert!(d <= TOLERANCE, "{what} of {name}: {d:e}");
+            assert!(d <= limit, "{what} of {name}: {d:e}");
             worst.max(d)
         })
     }
@@ -750,34 +777,36 @@ mod gpu {
     fn assert_same_losses(want: &Outcome, got: &Outcome, what: &str) -> f64 {
         assert_eq!(want.steps.len(), got.steps.len(), "{what}: steps");
         assert_eq!(want.losses.len(), got.losses.len(), "{what}: sequences");
+        let (limit, _) = bounds(got.coop);
         let mut worst = 0.0f64;
         for (step, (&w, &g)) in want.steps.iter().zip(&got.steps).enumerate() {
             let d = (w - g).abs() / w.abs();
-            assert!(d <= TOLERANCE, "{what}: loss of step {step}: {g} for {w}");
+            assert!(d <= limit, "{what}: loss of step {step}: {g} for {w}");
             worst = worst.max(d);
         }
         for (i, (&w, &g)) in want.losses.iter().zip(&got.losses).enumerate() {
             let d = relative(&[w], &[g]);
-            assert!(d <= TOLERANCE, "{what}: loss of sequence {i}: {g} for {w}");
+            assert!(d <= limit, "{what}: loss of sequence {i}: {g} for {w}");
             worst = worst.max(d);
         }
         worst
     }
 
-    /// Asserts that `got` did what `want` did, within [`TOLERANCE`].
+    /// Asserts that `got` did what `want` did, within [`bounds`].
     fn assert_same(want: &Outcome, got: &Outcome, what: &str) {
         let loss = assert_same_losses(want, got, what);
+        let (_, limit) = bounds(got.coop);
         // A reward is the difference of two log-probabilities, each larger
-        // than 1 here, so it is held to 1e-5 of 1 and not of itself.
+        // than 1 here, so it is held to the bound of 1 and not of itself.
         assert_eq!(want.rewards.len(), got.rewards.len(), "{what}: rewards");
         for (i, (&w, &g)) in want.rewards.iter().zip(&got.rewards).enumerate() {
             let d = (f64::from(w) - f64::from(g)).abs();
-            assert!(d <= TOLERANCE, "{what}: reward {i}: {g} for {w}");
+            assert!(d <= limit, "{what}: reward {i}: {g} for {w}");
         }
         for (step, (&w, &g)) in want.norms.iter().zip(&got.norms).enumerate() {
             let d = relative(&[w], &[g]);
             assert!(
-                d <= TOLERANCE,
+                d <= limit,
                 "{what}: gradient norm of step {step}: {g} for {w}"
             );
         }
@@ -785,9 +814,9 @@ mod gpu {
         let (mut gradient, mut weight) = (0.0f64, 0.0f64);
         for (step, (w, g)) in want.recorded.iter().zip(&got.recorded).enumerate() {
             let what = format!("{what}: step {step}, gradient");
-            gradient = gradient.max(worst_tensor(&w.grads, &g.grads, &what));
+            gradient = gradient.max(worst_tensor(&w.grads, &g.grads, limit, &what));
             let what = what.replace("gradient", "weight");
-            weight = weight.max(worst_tensor(&w.weights, &g.weights, &what));
+            weight = weight.max(worst_tensor(&w.weights, &g.weights, limit, &what));
         }
         eprintln!(
             "{what}: {} passes for {}; largest relative differences: loss {loss:.1e}, gradient \
@@ -891,7 +920,13 @@ mod gpu {
             let one = run(&base, &dir, setup, 1, true);
             let eight = run(&base, &dir, setup, 8, true);
             let loss = assert_same_losses(&one, &eight, name);
-            let gradient = worst_tensor(&one.recorded[0].grads, &eight.recorded[0].grads, name);
+            let (_, limit) = bounds(eight.coop);
+            let gradient = worst_tensor(
+                &one.recorded[0].grads,
+                &eight.recorded[0].grads,
+                limit,
+                name,
+            );
             let weight = one
                 .recorded
                 .iter()
@@ -966,6 +1001,7 @@ mod gpu {
             });
             let base = base(&dir, f32_weights);
             let (model, _, _) = trainable(&base, &dir, LORA);
+            let (_, limit) = bounds(base.engine.coop_matmul_active());
             let mut worst = 0.0f64;
             for pad in [0u32, 200] {
                 let padded: Vec<Vec<u32>> = sequences
@@ -984,7 +1020,7 @@ mod gpu {
                     let alone = model.forward(&base.engine, s, 0, None, None);
                     let alone = read(&base.ctx, &alone.data);
                     let d = relative(&alone, &got[..alone.len()]);
-                    assert!(d <= TOLERANCE, "{} tokens, pad {pad}: {d:e}", s.len());
+                    assert!(d <= limit, "{} tokens, pad {pad}: {d:e}", s.len());
                     worst = worst.max(d);
                 }
             }
@@ -1042,7 +1078,10 @@ mod gpu {
         let (model, names, params) = trainable(base, dir, LORA);
         let (mut trainer, log) = trainer(base, model, &names, LORA, true);
         let pairs = pairs();
-        let mut out = Outcome::default();
+        let mut out = Outcome {
+            coop: base.engine.coop_matmul_active(),
+            ..Outcome::default()
+        };
         for epoch in 0..2 {
             let mut batches = crate::dpo::epoch_batches(&pairs, 1, 7, epoch).map(Micro::Pairs);
             while let Some(first) = batches.next() {
