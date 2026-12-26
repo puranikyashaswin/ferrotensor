@@ -114,7 +114,7 @@ fn kernel_word(what: &str, x: usize) -> Result<u32, String> {
 }
 
 /// The WGSL uniform of the AdamW kernel: hyper-parameters with host-precomputed
-/// bias-correction reciprocals and the element range.
+/// bias-correction reciprocals, the element range and `1 - beta`.
 #[repr(C)]
 #[derive(Copy, Clone, bytemuck::Pod, bytemuck::Zeroable)]
 struct AdamKernelParams {
@@ -127,7 +127,9 @@ struct AdamKernelParams {
     inv_bc2: f32,
     start: u32,
     end: u32,
-    _pad: [u32; 3],
+    one_minus_beta1: f32,
+    one_minus_beta2: f32,
+    _pad: u32,
 }
 
 /// Host-precomputed AdamW bias-correction reciprocals `1 / (1 - beta^t)` in f64.
@@ -235,7 +237,9 @@ impl ComputeEngine {
             inv_bc2,
             start: bounds.0,
             end: bounds.1,
-            _pad: [0; 3],
+            one_minus_beta1: 1.0 - params.beta1,
+            one_minus_beta2: 1.0 - params.beta2,
+            _pad: 0,
         };
         let params_buf = uniform(ctx, bytemuck::bytes_of(&kernel_params));
         self.run(
