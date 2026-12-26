@@ -168,6 +168,17 @@ See
   frozen base with the adapter off, so no second copy of the weights is kept.
   `--batch-size` counts pairs; a forward pass holds at most 4 pairs, and a
   larger batch runs in several passes.
+- `--pack` and `--curriculum` (`train`, `finetune` and `pretrain`, both off by
+  default) need data that says where an example ends: SFT rows, `.txt` lines or
+  a `.json` array of strings with `--task pretrain`, or chat rows for
+  `pretrain`, which then also writes `rows.bin`, the length and difficulty of
+  every row, next to `tokens.bin`. `--pack` lays whole examples end to end in
+  windows of `--seq-len` tokens, each attending only to itself, and
+  `--batch-size` and `--grad-accum` then count windows. `--curriculum` trains
+  easy rows first, then medium, then hard, by a row's optional `"difficulty"`
+  (`"easy"`, `"medium"`, `"hard"` or 1, 2, 3); rows without one are cut into
+  three equal parts by token count. Without `--curriculum` the field is not
+  read.
 
 ## JSON output
 
@@ -254,6 +265,11 @@ two sequences per pair or the reference pass yet; use `train`), with
 `--train-modules` other than `lora`, with `--world-size` above 1, with a
 `--dpo-beta` that is not a positive number, with a `.txt` or `.bin` file, with
 a record that lacks `prompt`, `chosen` or `rejected`, or with no usable pair;
+`--pack` or `--curriculum` with `--task dpo`, with a `.bin` token file or a
+`.json` array of token ids (neither says where an example ends), or with
+`pretrain` on a `--data` that holds no chat rows; `--pack` with `--world-size`
+above 1; `--curriculum` with a `difficulty` other than `easy`, `medium`, `hard`
+(in any case), 1, 2 or 3;
 a `--q4-modules` / `--q4-skip` selection that matches no
 weight; `--q8-weights` with a file of trained base weights or with `--task dpo`;
 a dataset with no usable examples or with a line that does not parse (`error` names the line); no GPU adapter;
