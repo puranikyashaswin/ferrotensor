@@ -166,8 +166,16 @@ fn fab2_visible(qi: u32, kj: u32) -> bool {
 
 fn fab2_mask_at(b: u32, h: u32, qi: u32, kj: u32) -> f32 {
     let p = fab2_params;
-    if (p.has_mask == 0u) { return 0.0; }
+    if (p.has_mask != 1u) { return 0.0; }
     return fab2_mask[b * p.mask_stride_b + h * p.mask_stride_h + qi * p.mask_stride_q + kj * p.mask_stride_k];
+}
+
+// fa_segment over this pass's mask binding.
+fn fab2_segment(b: u32, pos: u32) -> vec2<u32> {
+    let p = fab2_params;
+    if (p.has_mask != 2u) { return vec2<u32>(0u, p.seq_k); }
+    let at = (b * p.seq_k + pos) * 2u;
+    return vec2<u32>(u32(fab2_mask[at]), u32(fab2_mask[at + 1u]));
 }
 
 fn fab2_q_off(b: u32, qi: u32, h: u32) -> u32 {
@@ -284,7 +292,15 @@ fn flash_bwd_dq(@builtin(local_invocation_index) lid: u32, @builtin(workgroup_id
     workgroupBarrier();
     let delta = fab2_row_sum(0u, row_first).x;
     workgroupBarrier();
-    let range = fab2_key_range(q0, min(q0 + FAB_ROWS, p.seq_q) - 1u);
+    let q1 = min(q0 + FAB_ROWS, p.seq_q) - 1u;
+    var range = fab2_key_range(q0, q1);
+    if (p.has_mask == 2u) {
+        // As in the forward pass: consecutive queries, segments in order.
+        range.x = max(range.x, fab2_segment(b, q0 + p.causal_offset).x);
+        range.y = min(range.y, fab2_segment(b, q1 + p.causal_offset).y);
+    }
+    var seg = vec2<u32>(0u, p.seq_k);
+    if (valid) { seg = fab2_segment(b, qi + p.causal_offset); }
 
     // A fully masked row has no probability mass; make every P_ij zero.
     var lse = 3.0e38;
@@ -299,7 +315,7 @@ fn flash_bwd_dq(@builtin(local_invocation_index) lid: u32, @builtin(workgroup_id
             workgroupBarrier();
             if (valid) {
                 for (var j = 0u; j < FAB_TILE; j++) {
-                    if (!fab2_visible(qi, k0 + j)) { continue; }
+                    if (!fab2_visible(qi, k0 + j) || !fa_in_segment(seg, k0 + j)) { continue; }
                     var dot4 = vec4<f32>(0.0);
                     for (var i = 0u; i < n_sl; i++) {
                         dot4 = fma(q_reg[i], fab2_t0[j * FAB_D4 + lane + i * FAB_TPR], dot4);
@@ -311,7 +327,7 @@ fn flash_bwd_dq(@builtin(local_invocation_index) lid: u32, @builtin(workgroup_id
             if (valid) {
                 for (var j = 0u; j < FAB_TILE; j++) {
                     let kj = k0 + j;
-                    if (!fab2_visible(qi, kj)) { continue; }
+                    if (!fab2_visible(qi, kj) || !fa_in_segment(seg, kj)) { continue; }
                     let s = fab2_row_sum(j, row_first).x + fab2_mask_at(b, h, qi, kj);
                     if (s > FAB_MASKED) {
                         let m_new = max(m, s);
@@ -331,7 +347,7 @@ fn flash_bwd_dq(@builtin(local_invocation_index) lid: u32, @builtin(workgroup_id
         workgroupBarrier();
         if (valid) {
             for (var j = 0u; j < FAB_TILE; j++) {
-                if (!fab2_visible(qi, k0 + j)) { continue; }
+                if (!fab2_visible(qi, k0 + j) || !fa_in_segment(seg, k0 + j)) { continue; }
                 var dot4 = vec4<f32>(0.0);
                 var dov4 = vec4<f32>(0.0);
                 for (var i = 0u; i < n_sl; i++) {
@@ -349,7 +365,7 @@ fn flash_bwd_dq(@builtin(local_invocation_index) lid: u32, @builtin(workgroup_id
         if (valid) {
             for (var j = 0u; j < FAB_TILE; j++) {
                 let kj = k0 + j;
-                if (!fab2_visible(qi, kj)) { continue; }
+                if (!fab2_visible(qi, kj) || !fa_in_segment(seg, kj)) { continue; }
                 let sums = fab2_row_sum(j, row_first);
                 let s = sums.x + fab2_mask_at(b, h, qi, kj);
                 if (s <= FAB_MASKED) { continue; }
@@ -430,6 +446,15 @@ fn flash_bwd_dk_dv(@builtin(local_invocation_index) lid: u32, @builtin(workgroup
             q_begin = max(q_begin, k0 + 1u - p.window - p.causal_offset);
         }
     }
+    // Segments: a query sees key kj exactly when it lies in kj's segment.
+    var seg = vec2<u32>(0u, p.seq_k);
+    if (valid) { seg = fab2_segment(b, kj); }
+    if (p.has_mask == 2u) {
+        let lo = fab2_segment(b, k0).x;
+        let hi = fab2_segment(b, k1).y;
+        q_begin = max(q_begin, max(lo, p.causal_offset) - p.causal_offset);
+        q_end = min(q_end, max(hi, p.causal_offset) - p.causal_offset);
+    }
 
     for (var qt = q_begin; qt < q_end; qt += FAB_TILE) {
         // Stage Q (fab2_t0) and dO (fab2_t1) rows [qt, qt + FAB_TILE).
@@ -449,7 +474,7 @@ fn flash_bwd_dk_dv(@builtin(local_invocation_index) lid: u32, @builtin(workgroup
         workgroupBarrier();
         if (valid) {
             for (var j = 0u; j < FAB_TILE; j++) {
-                if (!fab2_visible(qt + j, kj)) { continue; }
+                if (!fab2_visible(qt + j, kj) || !fa_in_segment(seg, qt + j + p.causal_offset)) { continue; }
                 var dot4 = vec4<f32>(0.0);
                 var dov4 = vec4<f32>(0.0);
                 for (var i = 0u; i < n_sl; i++) {
@@ -467,7 +492,7 @@ fn flash_bwd_dk_dv(@builtin(local_invocation_index) lid: u32, @builtin(workgroup
         if (valid) {
             for (var j = 0u; j < FAB_TILE; j++) {
                 let qi = qt + j;
-                if (!fab2_visible(qi, kj)) { continue; }
+                if (!fab2_visible(qi, kj) || !fa_in_segment(seg, qi + p.causal_offset)) { continue; }
                 let sums = fab2_row_sum(j, row_first);
                 let s = sums.x + fab2_mask_at(b, h, qi, kj);
                 if (s <= FAB_MASKED) { continue; }

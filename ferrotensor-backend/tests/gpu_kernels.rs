@@ -17,7 +17,7 @@ mod gpu_lock;
 
 use common::attention::{causal_rule, cpu_attention, cpu_attention_backward, cpu_attention_lse};
 use ferrotensor_backend::{
-    q4, q8, AdamParams, AttentionOptions, ComputeEngine, DType, Epilogue, MatmulPath,
+    q4, q8, segment_mask, AdamParams, AttentionOptions, ComputeEngine, DType, Epilogue, MatmulPath,
     MemoryCategory, SkinnyTile, SmallMTile, UnifiedTensor, WgpuContext, COOP_MIN_ROWS,
     MASKED_CE_SKIP, SUM_SQUARES_CHUNK,
 };
@@ -3445,6 +3445,149 @@ fn flash_attention_v2_mask_and_dropout_forward_backward_match_cpu() {
     assert_close("dropout dq", &read(&gq), &dq, 1e-4, 1e-3);
     assert_close("dropout dk", &read(&gk), &dk, 1e-4, 1e-3);
     assert_close("dropout dv", &read(&gv), &dv, 1e-4, 1e-3);
+}
+
+#[test]
+#[ignore = "needs a GPU; run with --ignored --test-threads=1"]
+fn flash_attention_v2_segments_match_cpu() {
+    let (_lock, g) = gpu();
+    // Two rows of 64 positions, each a few sequences end to end: some cross
+    // the kernels' 8-key tiles and 16-row workgroups, one is a single token.
+    let rows = [[5usize, 17, 1, 30, 11], [23, 3, 9, 14, 15]];
+    let (b, s, d) = (2, 64, 32);
+    // The segment (begin, end) of every position of both rows.
+    let bounds: Vec<(usize, usize)> = rows
+        .iter()
+        .flat_map(|lens| {
+            let mut at = 0;
+            lens.iter().flat_map(move |&len| {
+                let segment = (at, at + len);
+                at += len;
+                std::iter::repeat_n(segment, len)
+            })
+        })
+        .collect();
+    let table: Vec<f32> = bounds
+        .iter()
+        .flat_map(|&(begin, end)| [begin as f32, end as f32])
+        .collect();
+    let segments = upload(&table, &[b, s, 2]);
+    // (heads, kv heads, causal, window, causal offset); seq_q is what is left
+    // of the row past the offset, down to the one query of a decode step.
+    let cases = [
+        (4, 2, true, 0, 0),
+        (4, 4, false, 0, 0),
+        (4, 2, true, 10, 0),
+        (4, 2, true, 0, 40),
+        (4, 2, true, 0, 63),
+    ];
+    for (h, hkv, causal, window, offset) in cases {
+        let sq = s - offset;
+        let dims = (b, sq, s, h, hkv, d);
+        let q = rand_vec(b * sq * h * d, 52);
+        let k = rand_vec(b * s * hkv * d, 53);
+        let v = rand_vec(b * s * hkv * d, 54);
+        let dout = rand_vec(b * sq * h * d, 55);
+        // The reference hides by an infinite mask what a query must not see.
+        let hidden: Vec<f32> = (0..b * h * sq * s)
+            .map(|x| {
+                let (bi, i, j) = (x / (h * sq * s), x / s % sq, x % s);
+                let qa = i + offset;
+                let (begin, end) = bounds[bi * s + qa];
+                let seen = (begin..end).contains(&j)
+                    && (!causal || j <= qa)
+                    && (window == 0 || qa.abs_diff(j) < window);
+                if seen {
+                    0.0
+                } else {
+                    f32::NEG_INFINITY
+                }
+            })
+            .collect();
+        let (want, probs) = cpu_attention(&q, &k, &v, Some(&hidden), dims, |_, _| true);
+        let (want_dq, want_dk, want_dv) = cpu_attention_backward(&q, &k, &v, &dout, &probs, dims);
+        let want_lse = cpu_attention_lse(&q, &k, Some(&hidden), dims, |_, _| true);
+
+        let opts = AttentionOptions {
+            causal,
+            causal_offset: offset as u32,
+            window: window as u32,
+            ..AttentionOptions::default()
+        };
+        let name = format!("h{h}/{hkv} causal={causal} window={window} offset={offset}");
+        let (tq, tk, tv) = (
+            upload(&q, &[b, sq, h, d]),
+            upload(&k, &[b, s, hkv, d]),
+            upload(&v, &[b, s, hkv, d]),
+        );
+        let plain = zeros(&[b, sq, h, d]);
+        g.engine
+            .flash_attention_v2_with(&g.ctx, &tq, &tk, &tv, &plain, &opts, Some(&segments));
+        assert_close(&format!("fwd {name}"), &read(&plain), &want, 1e-5, 1e-3);
+        let (tout, stats) = (zeros(&[b, sq, h, d]), zeros(&[b * h * sq, 2]));
+        g.engine.flash_attention_v2_with_stats(
+            &g.ctx,
+            &tq,
+            &tk,
+            &tv,
+            &tout,
+            &stats,
+            &opts,
+            Some(&segments),
+        );
+        assert_close(&format!("out {name}"), &read(&tout), &want, 1e-5, 1e-3);
+        // Element `2 * row + 1` of the stats is the row's log-sum-exp.
+        let lse: Vec<f32> = read(&stats).into_iter().skip(1).step_by(2).collect();
+        assert_close(&format!("lse {name}"), &lse, &want_lse, 1e-4, 1e-4);
+
+        // Backward without the saved log-sum-exp, then with it.
+        for saved in [false, true] {
+            let (gq, gk, gv) = (
+                zeros(&[b, sq, h, d]),
+                zeros(&[b, s, hkv, d]),
+                zeros(&[b, s, hkv, d]),
+            );
+            let tdout = upload(&dout, &[b, sq, h, d]);
+            if saved {
+                g.engine.flash_attention_v2_backward_with_stats(
+                    &g.ctx,
+                    &tq,
+                    &tk,
+                    &tv,
+                    &tout,
+                    &tdout,
+                    &gq,
+                    &gk,
+                    &gv,
+                    &stats,
+                    &opts,
+                    Some(&segments),
+                );
+            } else {
+                g.engine.flash_attention_v2_backward_with(
+                    &g.ctx,
+                    &tq,
+                    &tk,
+                    &tv,
+                    &tout,
+                    &tdout,
+                    &gq,
+                    &gk,
+                    &gv,
+                    &opts,
+                    Some(&segments),
+                );
+            }
+            let name = format!("{name} saved={saved}");
+            assert_close(&format!("dq {name}"), &read(&gq), &want_dq, 1e-4, 1e-3);
+            assert_close(&format!("dk {name}"), &read(&gk), &want_dk, 1e-4, 1e-3);
+            assert_close(&format!("dv {name}"), &read(&gv), &want_dv, 1e-4, 1e-3);
+        }
+    }
+    // The engine's helper builds the same table for one row.
+    let one = segment_mask(&g.ctx, &rows[0]);
+    assert_eq!(one.shape, [1, s, 2]);
+    assert_eq!(read(&one), table[..s * 2]);
 }
 
 #[test]

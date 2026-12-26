@@ -9,6 +9,10 @@
 // with broadcast strides and attention dropout are also supported.
 // head_dim <= 128.
 //
+// With has_mask == 2 the mask binding holds a segment table instead, (begin,
+// end) of the segment of every key position, [batch, seq_k, 2], and a query
+// attends only inside its own segment (several sequences packed into one row).
+//
 // A workgroup covers FA_TILE_Q queries of one (batch, head) and streams K/V
 // through workgroup memory FA_TILE_K keys at a time as vec4s, keeping a
 // running max / sum (online softmax) so the full score matrix is never
@@ -115,6 +119,18 @@ fn fa_visible(p: FlashV2Params, q_idx: u32, kp: u32) -> bool {
     return true;
 }
 
+// The segment [begin, end) holding position `pos` of batch row `b`; the whole
+// row without a segment table.
+fn fa_segment(p: FlashV2Params, b: u32, pos: u32) -> vec2<u32> {
+    if (p.has_mask != 2u) { return vec2<u32>(0u, p.seq_k); }
+    let at = (b * p.seq_k + pos) * 2u;
+    return vec2<u32>(u32(flash_v2_mask[at]), u32(flash_v2_mask[at + 1u]));
+}
+
+fn fa_in_segment(seg: vec2<u32>, pos: u32) -> bool {
+    return pos >= seg.x && pos < seg.y;
+}
+
 // K/V tiles as vec4s: [FA_TILE_K][FA_MAX_D / 4].
 var<workgroup> fa_k_tile: array<vec4<f32>, 256>;
 var<workgroup> fa_v_tile: array<vec4<f32>, 256>;
@@ -198,6 +214,14 @@ fn flash_attention_v2_metal(
         if (q_first_abs + 1u > p.window) { k_begin = q_first_abs + 1u - p.window; }
         if (p.causal == 0u) { k_end = min(k_end, q_last_abs + p.window); }
     }
+    if (p.has_mask == 2u) {
+        // The workgroup's queries are consecutive, so none sees a key before
+        // the first one's segment or past the last one's.
+        k_begin = max(k_begin, fa_segment(p, batch_idx, q_first_abs).x);
+        k_end = min(k_end, fa_segment(p, batch_idx, q_last_abs).y);
+    }
+    var seg = vec2<u32>(0u, p.seq_k);
+    if (valid) { seg = fa_segment(p, batch_idx, q_idx + p.causal_offset); }
 
     let bh = batch_idx * p.num_heads + head_idx;
     let mask_base = batch_idx * p.mask_stride_b + head_idx * p.mask_stride_h + q_idx * p.mask_stride_q;
@@ -224,7 +248,7 @@ fn flash_attention_v2_metal(
         // row past seq_q or a masked key skips them.
         if (valid) {
             for (var j = 0u; j < FA_TILE_K; j++) {
-                if (!fa_visible(p, q_idx, k_start + j)) { continue; }
+                if (!fa_visible(p, q_idx, k_start + j) || !fa_in_segment(seg, k_start + j)) { continue; }
                 var dot4 = vec4<f32>(0.0);
                 for (var i = 0u; i < n_sl; i++) {
                     dot4 = fma(q_reg[i], fa_k_tile[j * (FA_MAX_D / 4u) + lane + i * FA_TPR], dot4);
@@ -242,7 +266,7 @@ fn flash_attention_v2_metal(
             for (var j = 0u; j < FA_TILE_K; j++) {
                 let kp = k_start + j;
                 var sc = FA_MASKED;
-                if (fa_visible(p, q_idx, kp)) {
+                if (fa_visible(p, q_idx, kp) && fa_in_segment(seg, kp)) {
                     sc = 0.0;
                     for (var t = 0u; t < FA_TPR; t++) { sc += fa_part[j * FA_THREADS + row_first + t]; }
                     if (p.has_mask == 1u) {

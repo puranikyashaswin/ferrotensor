@@ -45,7 +45,7 @@ mod skinny;
 mod small_m;
 mod training;
 
-pub use attention::{AttentionOptions, RopeFreqs, RopeTableError};
+pub use attention::{segment_mask, AttentionOptions, RopeFreqs, RopeTableError};
 pub(crate) use coop::{autotune_requested, coop_check_failed};
 pub use coop::{AutotuneReport, CoopConfig, CoopTile, AUTOTUNE_ENV, MIN_ROWS as COOP_MIN_ROWS};
 pub use elementwise::ExpGateError;

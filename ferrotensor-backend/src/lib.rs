@@ -60,7 +60,7 @@ pub use context::{
 };
 pub use device_profile::{CoopGeometry, DeviceProfile};
 pub use engine::{
-    moe_route, moe_route_skipping, qwen4_index_rope, qwen4_rope_table, AdamParams,
+    moe_route, moe_route_skipping, qwen4_index_rope, qwen4_rope_table, segment_mask, AdamParams,
     AttentionOptions, AutotuneReport, ComputeEngine, CopyRange, DeltaCore, DeltaDims, DeltaList,
     Epilogue, ExpGateError, ExpertEncoding, ExpertSlots, ExpertStore, FlatLayout, FusedA, FusedOut,
     FusedSpec, GateAct, HyperKeep, HyperMixOut, HyperPending, HyperWeights, LateExpert, LateInputs,

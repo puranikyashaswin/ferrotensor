@@ -308,7 +308,7 @@ impl ComputeEngine {
     /// * `causal` - key `j` is visible to query `i` only when `j <= i`
     /// * `dropout_prob`, `seed` - attention dropout; pass `0.0` to disable
     /// * `mask` - additive mask `[batch, heads, seq_q, seq_k]`, where size-1
-    ///   dimensions broadcast
+    ///   dimensions broadcast, or a segment table from [`segment_mask`]
     ///
     /// `head_dim` must be at most 128. See
     /// [`flash_attention_v2_with`](Self::flash_attention_v2_with) for
@@ -558,7 +558,8 @@ impl ComputeEngine {
         // the other gives each query 8 of its 128 threads and leaves 120 idle.
         // Only the many-query kernel writes stats, so a one-query training
         // call takes it and decoding is unchanged.
-        if dims.seq_q == 1 && stats.is_none() {
+        // The one-query kernel reads no segment table.
+        if dims.seq_q == 1 && stats.is_none() && !mask.is_some_and(is_segment_table) {
             self.run(
                 ctx,
                 &self.flash_attn_decode,
@@ -1045,6 +1046,28 @@ impl AttentionDims {
         1.0 / (self.head_dim as f32).sqrt()
     }
 
+    /// Panics unless a segment table has one pair per key position and every
+    /// query has a position in it, which the kernels index without a check.
+    fn check_segments(&self, mask: Option<&UnifiedTensor>, opts: &AttentionOptions) {
+        let Some(table) = mask.filter(|m| is_segment_table(m)) else {
+            return;
+        };
+        let expected = [self.batch as usize, self.seq_k as usize, 2];
+        assert!(
+            table.dtype == DType::FP32 && table.shape == expected,
+            "a segment table for these keys must be f32 {expected:?}, got {:?} {:?}",
+            table.dtype,
+            table.shape
+        );
+        assert!(
+            u64::from(opts.causal_offset) + u64::from(self.seq_q) <= u64::from(self.seq_k),
+            "queries at {}..+{} go past the {} positions of the segment table",
+            opts.causal_offset,
+            self.seq_q,
+            self.seq_k
+        );
+    }
+
     /// Uniform for the forward kernel (`FlashV2Params`).
     fn params(
         &self,
@@ -1053,6 +1076,7 @@ impl AttentionDims {
         mask: Option<&UnifiedTensor>,
         (write_stats, rope): (bool, bool),
     ) -> Params {
+        self.check_segments(mask, opts);
         let (has_mask, s) = mask_strides(mask);
         let params: [u32; 20] = [
             self.batch,
@@ -1087,6 +1111,7 @@ impl AttentionDims {
         mask: Option<&UnifiedTensor>,
         (lse_saved, dkv_direct, rope): (bool, bool, bool),
     ) -> Params {
+        self.check_segments(mask, opts);
         let (has_mask, s) = mask_strides(mask);
         let params: [u32; 20] = [
             self.batch,
@@ -1136,12 +1161,50 @@ pub struct AttentionOptions {
     pub seed: u64,
 }
 
-/// Broadcast strides `[b, h, q, k]` for an additive attention mask of shape
+/// The attention mask that packs several sequences into one row: each position
+/// attends only inside its own segment, with causal masking and the window
+/// still applying on top. `lengths` are the consecutive segments of the row,
+/// whose sum is its number of positions, at most 2^24.
+///
+/// The result is a `[1, positions, 2]` table holding each position's segment
+/// start and end. Pass it as the `mask` of an attention call, forward and
+/// backward; a `[batch, seq_k, 2]` table built the same way serves several
+/// rows. It is not an additive mask and takes none with it. Positions for RoPE
+/// or a position table are the caller's to restart in each segment.
+pub fn segment_mask(ctx: &WgpuContext, lengths: &[usize]) -> UnifiedTensor {
+    let positions: usize = lengths.iter().sum();
+    assert!(
+        positions <= 1 << 24,
+        "a segment table holds positions as f32, exact up to 2^24, got {positions}"
+    );
+    let mut table = Vec::with_capacity(positions * 2);
+    let mut start = 0;
+    for &len in lengths {
+        let end = start + len;
+        for _ in 0..len {
+            table.extend_from_slice(&[start as f32, end as f32]);
+        }
+        start = end;
+    }
+    UnifiedTensor::new(ctx, &table, &[1, positions, 2])
+}
+
+/// Whether `mask` is a segment table (see [`segment_mask`]), told from an
+/// additive mask by its three dimensions, the last of size 2.
+fn is_segment_table(mask: &UnifiedTensor) -> bool {
+    mask.shape.len() == 3 && mask.shape[2] == 2
+}
+
+/// The kind of `mask` for the kernels (0 none, 1 additive, 2 segment table)
+/// and the broadcast strides `[b, h, q, k]` of an additive mask of shape
 /// `[batch, heads, seq_q, seq_k]`; size-1 dimensions get stride 0.
 fn mask_strides(mask: Option<&UnifiedTensor>) -> (u32, [u32; 4]) {
     let Some(m) = mask else {
         return (0, [0; 4]);
     };
+    if is_segment_table(m) {
+        return (2, [0; 4]);
+    }
     let shape = &m.shape;
     if shape.len() != 4 {
         return (1, [0; 4]);
