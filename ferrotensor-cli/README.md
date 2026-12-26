@@ -621,6 +621,38 @@ held-out loss were identical with the flag on and off. The unit tests in
 relative 1e-5) and the gradients (to 1e-6 plus a relative 1e-4) with and
 without checkpointing.
 
+## Reused buffers for a step: `--static-arena`
+
+`train`, `finetune` and `pretrain` record when each temporary tensor of the
+first optimizer step is made and dropped, and from the second step on serve
+the temporaries from a few buffers planned for them (the slabs of one arena),
+so while the shapes stay the same a step takes no new buffers for them. This
+is on by default; `--no-static-arena` takes every temporary from the buffer
+pool.
+
+The loss and the trained weights are the same bit for bit with it on and off.
+
+- A step that needs more than the plan holds (a longer sequence, a larger
+  batch) takes the rest from the buffer pool, and the arena is planned again
+  with the larger sizes. Shorter steps fit as they are. A run plans again at
+  most 64 times.
+- Work that takes another path through the trainer than the first
+  micro-batch did, such as one sequence left over from a batch at the end of
+  an epoch, uses the pool. After four optimizer steps in a row without the
+  first path, the arena starts over.
+- A run prints one line at its end: the arena's size, how full it is at the
+  plan's peak, the buffers taken outside it after step 1, the replans and the
+  micro-batches left to the pool. `--memory-report` also prints the line after
+  each reported step and adds `static_arena` to `memory_report.json`. The
+  report counts the slabs in its `activations` row, gradients and scratch
+  tensors held in them included.
+- Model weights, optimizer state, uniforms and staging buffers are not in the
+  arena. `classify-train` does not use it.
+
+Its effect on peak GPU memory and on speed has not been measured on a
+graphics card. The estimates of `plan` and `pretrain` were fitted to runs
+without it.
+
 ## Where GPU memory goes: `--memory-report`
 
 `train --memory-report` prints a table of GPU memory by category after the

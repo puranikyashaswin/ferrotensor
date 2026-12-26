@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- `ferrotensor train`, `finetune` and `pretrain` take the temporary tensors of each optimizer step from a static arena, on by default (`--no-static-arena` turns it off). The first step is traced, a planner places its temporaries in a few slabs at 256-byte alignment, and while the shapes stay the same no buffer is made for them after that step. The loss and the trained weights are the same bit for bit with it on and off. A step that needs more takes the rest from the buffer pool and is planned again. A run prints the arena's size, how full it is and the buffers taken outside it, and `--memory-report` records the same. Its effect on peak GPU memory and speed has not been measured on a graphics card.
+- `ferrotensor-backend`, `ferrotensor-autograd` and `ferrotensor-trainer`: the offline planners (`plan_arena`, `plan_arena_apart`), `StaticArena` with the lifetimes of a traced step, and `Trainer::with_static_arena`.
+
 ## [0.7.6] - 2026-12-26
 
 ### Added
