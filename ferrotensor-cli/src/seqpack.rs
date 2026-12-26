@@ -674,25 +674,39 @@ fn split_rows(
         .collect())
 }
 
-/// A document as examples of at most `seq` inputs each. Two pieces share one
-/// token, so every token but the first is a target once; a piece with no
-/// supervised target is left out.
+/// A document as examples of at most `seq` inputs each (`seq` of 2 or more).
+/// Two pieces share one token, so every token but the first is a target once; a
+/// piece with no supervised target is left out.
+///
+/// The trainer skips a row of one input, so a piece of one input gets a second
+/// whose target does not count: it starts one token earlier, or, for a document
+/// of two tokens, ends with its last token once more.
 fn pieces(document: &Document, seq: usize) -> impl Iterator<Item = TrainingExample> + '_ {
     let tokens = &document.tokens;
+    let counts = |i: usize| document.mask.as_ref().is_none_or(|mask| mask[i] != 0);
     (0..tokens.len().saturating_sub(1))
         .step_by(seq.max(1))
         .filter_map(move |start| {
             let end = (start + seq.max(1) + 1).min(tokens.len());
-            let loss_mask: Vec<u8> = match &document.mask {
-                None => vec![1; end - start - 1],
-                Some(mask) => mask[start + 1..end]
-                    .iter()
-                    .map(|&m| u8::from(m != 0))
-                    .collect(),
+            let from = if end == start + 2 {
+                start.saturating_sub(1)
+            } else {
+                start
             };
-            loss_mask.contains(&1).then(|| TrainingExample {
-                input_ids: tokens[start..end - 1].to_vec(),
-                target_ids: tokens[start + 1..end].to_vec(),
+            let mut input_ids = tokens[from..end - 1].to_vec();
+            let mut target_ids = tokens[from + 1..end].to_vec();
+            // The targets up to `start` belong to the piece before.
+            let mut loss_mask: Vec<u8> = (from + 1..end)
+                .map(|i| u8::from(i > start && counts(i)))
+                .collect();
+            if input_ids.len() == 1 {
+                input_ids.push(tokens[end - 1]);
+                target_ids.push(tokens[end - 1]);
+                loss_mask.push(0);
+            }
+            loss_mask.contains(&1).then_some(TrainingExample {
+                input_ids,
+                target_ids,
                 loss_mask,
             })
         })
@@ -936,6 +950,73 @@ mod tests {
         ] {
             assert!(bad.unwrap_err().starts_with("difficulty must be"));
         }
+    }
+
+    /// The targets the trainer learns from `rows`: those the loss mask keeps in
+    /// rows of two inputs or more (it skips the others).
+    fn trained(rows: impl IntoIterator<Item = TrainingExample>) -> Vec<u32> {
+        rows.into_iter()
+            .filter(|row| row.input_ids.len() >= 2)
+            .flat_map(|row| row.target_ids.into_iter().zip(row.loss_mask))
+            .filter_map(|(target, m)| (m != 0).then_some(target))
+            .collect()
+    }
+
+    /// [`trained`] over the windows the loader makes of `documents` without
+    /// `--pack`.
+    fn trained_plain(documents: &[Vec<u32>], seq: usize) -> Vec<u32> {
+        let data = TextDataset::pack_sequences(documents.to_vec(), seq);
+        trained((0..data.len()).map(|i| data.example(i)))
+    }
+
+    /// [`trained`] over one epoch of `documents` with `--pack`, sorted.
+    fn trained_packed(documents: &[Vec<u32>], seq: usize) -> Vec<u32> {
+        let examples = documents
+            .iter()
+            .flat_map(|tokens| {
+                let document = Document {
+                    tokens: tokens.clone(),
+                    mask: None,
+                    class: None,
+                };
+                pieces(&document, seq)
+                    .map(|example| (example, None))
+                    .collect::<Vec<_>>()
+            })
+            .collect();
+        let (data, packing) = from_examples(examples, Some(1), seq, &options(1, 1));
+        let mut targets = Vec::new();
+        for (_, batch) in packing.unwrap().micro_batches(&data, 0) {
+            let rows = batch.input_ids.into_iter();
+            let rows = rows.zip(batch.target_ids).zip(batch.loss_masks);
+            targets.extend(trained(rows.map(|((input_ids, target_ids), loss_mask)| {
+                TrainingExample {
+                    input_ids,
+                    target_ids,
+                    loss_mask,
+                }
+            })));
+        }
+        targets.sort_unstable();
+        targets
+    }
+
+    #[test]
+    fn packed_documents_train_every_target_the_plain_windows_do() {
+        let seq = 4;
+        // One document, however it falls on `seq`: every token but the first
+        // is a target once, and the plain windows train no more than that.
+        for n in 2..=3 * seq + 3 {
+            let document = [(100..100 + n as u32).collect::<Vec<_>>()];
+            let packed = trained_packed(&document, seq);
+            assert_eq!(packed, document[0][1..], "{n} tokens");
+            assert!(packed.len() >= trained_plain(&document, seq).len());
+        }
+        // Several documents in one plain window: packing leaves out the first
+        // token of each later one, which only the document before predicts.
+        let documents = [vec![10, 11], vec![20, 21, 22], vec![30, 31]];
+        assert_eq!(trained_plain(&documents, 16), [11, 20, 21, 22, 30, 31]);
+        assert_eq!(trained_packed(&documents, 16), [11, 21, 22, 31]);
     }
 
     #[test]
