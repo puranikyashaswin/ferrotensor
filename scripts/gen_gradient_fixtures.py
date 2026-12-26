@@ -37,9 +37,10 @@ are. It needs a GPU that torch can use. It runs the same batches, and one of
 four sequences (`batch4`), as a PyTorch AMP training step does: float32 master
 weights, forward and loss under `torch.autocast(dtype=torch.float16)`, the
 loss scaled by `torch.amp.GradScaler` and the gradients unscaled again. It
-asserts that they agree with gradients computed without a scaler. It also runs
-one batch whose float16 activations overflow, and asserts that its gradients
-are not finite and that GradScaler skips the step and halves the scale.
+asserts that gradients computed without a scaler are within two float16 steps
+of them. It also runs one batch whose float16 activations overflow, and
+asserts that its gradients are not finite and that GradScaler skips the step
+and halves the scale.
     expected_amp.safetensors  `logits.<case>` and `grad.<case>.<name>` as above,
                               float32 (the logits are exact float16 values);
                               for `batch4`, which has no float32 fixture above,
@@ -348,10 +349,12 @@ BACKOFF = 0.5
 # Relative differences are taken where |f32| is above this, as `diff` in
 # ferrotensor-trainer/tests/gradient_parity.rs takes them.
 REL_FLOOR = 1e-3
-# Gradients computed without a scaler and gradients scaled and unscaled again
-# can differ only where a value is subnormal in float16.
-DIRECT_ATOL = 1e-5
-DIRECT_RTOL = 1e-3
+# Without a scaler, small values of the float16 backward pass fall below float16's
+# normal range and lose bits; a power-of-two scale changes nothing else. So the
+# gradients without a scaler are near the unscaled ones, not equal to them: each
+# tensor has to agree within this fraction of its largest gradient, two float16
+# steps.
+DIRECT_BOUND = 2.0 ** -9
 
 ROW2 = [9, 4, 22, 13, 31, 6, 18, 27]
 ROW3 = [24, 10, 0, 15, 3, 28, 12, 21]
@@ -555,7 +558,7 @@ def main_amp():
 
     tensors = {}
     cases_json = {}
-    direct_max = 0.0
+    direct_abs, direct_rel = 0.0, 0.0
     for case, spec in AMP_CASES.items():
         f32_logits, f32_loss, f32_grads = f32_reference(weights, adapters, spec)
         f32 = {"logits": host(f32_logits),
@@ -580,10 +583,12 @@ def main_amp():
             direct = direct_gradients(weights, adapters, spec, device)
         assert logits.dtype == torch.float16, f"{case}: the logits are {logits.dtype}"
         for n, g in grads.items():
-            assert g.abs().max() > 0, f"{case}: zero gradient for {n}"
-            assert torch.allclose(direct[n], g, rtol=DIRECT_RTOL, atol=DIRECT_ATOL), \
-                f"{case}: {n}: gradients with and without the scaler differ"
-            direct_max = max(direct_max, (direct[n] - g).abs().max().item())
+            size = g.abs().max().item()
+            assert size > 0, f"{case}: zero gradient for {n}"
+            gap = (direct[n] - g).abs().max().item()
+            assert gap <= DIRECT_BOUND * size, \
+                f"{case}: {n}: gradients with and without the scaler differ by {gap:.3e}"
+            direct_abs, direct_rel = max(direct_abs, gap), max(direct_rel, gap / size)
 
         amp = {"logits": host(logits),
                **{n: host(ferrotensor_layout(n, grads[n])) for n in sorted(grads)}}
@@ -629,7 +634,8 @@ def main_amp():
         print(f"{kind:14s} max abs {worst['max_abs']:.3e} ({worst['max_abs_at']})  "
               f"max rel {worst['max_rel']:.3e} ({worst['max_rel_at']})")
     print(f"largest gradient difference from f32: abs {largest['max_abs']:.3e}, "
-          f"rel {largest['max_rel']:.3e}; with and without the scaler: abs {direct_max:.3e}")
+          f"rel {largest['max_rel']:.3e}; with and without the scaler: abs {direct_abs:.3e}, "
+          f"of the tensor's largest {direct_rel:.3e}")
 
     path = OUT / "expected_amp.safetensors"
     save_file(tensors, path)
@@ -642,7 +648,8 @@ def main_amp():
         "lora_rank": RANK,
         "lora_alpha": ALPHA,
         "grad_scaler": {"init_scale": INIT_SCALE, "backoff_factor": BACKOFF},
-        "with_and_without_scaler": {"atol": DIRECT_ATOL, "rtol": DIRECT_RTOL, "max_abs": direct_max},
+        "with_and_without_scaler": {"bound_of_tensor_max": DIRECT_BOUND, "max_abs": direct_abs,
+                                    "max_of_tensor_max": direct_rel},
         "rel_floor": REL_FLOOR,
         "largest_gradient_difference": largest,
         "differences_by_class": classes,
