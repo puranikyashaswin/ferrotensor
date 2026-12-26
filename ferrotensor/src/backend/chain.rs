@@ -20,13 +20,17 @@ pub(crate) const FUSED_LOAD: u32 = 2;
 pub(crate) const NO_STORE: u32 = u32::MAX;
 
 /// Start of the chain entry point. Each result goes through `uncontracted`,
-/// an XOR with the uniform `fused_p.zero`: the value is unchanged, but the
-/// compiler does not know that, so it cannot turn `x * y + z` into one fused
-/// multiply-add or reorder ops across steps. Each step then rounds as one
+/// which adds the uniform `fused_p.zero` to its bits: the value is unchanged,
+/// but the compiler does not know that, so it cannot turn `x * y + z` into one
+/// fused multiply-add or reorder ops across steps. Each step then rounds as one
 /// dispatch per op does.
+///
+/// The add must not be an XOR. A negation is an XOR of the sign bit, so the
+/// XORs of the steps on its two sides cancel, and LLVM then turns
+/// `-(x * y) + z` into one fused multiply-subtract.
 const CHAIN_HEAD: &str = "
 fn uncontracted(v: f32) -> f32 {
-    return bitcast<f32>(bitcast<u32>(v) ^ fused_p.zero);
+    return bitcast<f32>(bitcast<u32>(v) + fused_p.zero);
 }
 
 @compute @workgroup_size(256)

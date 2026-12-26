@@ -291,7 +291,7 @@ fn where_select(@builtin(global_invocation_id) gid: vec3<u32>,
 struct FusedParams {
     n: u32,
     steps: u32,
-    zero: u32, // Always 0; the chain kernels XOR with it (chain.rs).
+    zero: u32, // Always 0; the chain kernels add it (chain.rs).
     _pad: u32,
 };
 

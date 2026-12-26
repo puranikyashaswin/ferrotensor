@@ -595,6 +595,16 @@ fn chain_kernels_round_each_step_on_its_own_on_gpu() {
     for (i, got) in got.iter().enumerate() {
         assert_exact(&format!("result {i}"), got, &[0.0; 300]);
     }
+    // And through a negation, which flips a bit between the two steps.
+    let got = chain_kernel_against_unfused("multiply, negate, then add", &gpu, || {
+        let product_from = x.mul(&y).neg().add(&c);
+        let scaled_from = x.mul_scalar(factor).neg().add_scalar(square);
+        let held = [product_from, scaled_from];
+        held.iter().map(Tensor::to_vec).collect()
+    });
+    for (i, got) in got.iter().enumerate() {
+        assert_exact(&format!("negated result {i}"), got, &[0.0; 300]);
+    }
 }
 
 type PairChain = fn(&Tensor, &Tensor) -> Tensor;

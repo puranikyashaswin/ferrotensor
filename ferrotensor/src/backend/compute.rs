@@ -473,7 +473,11 @@ mod tests {
 
     /// Translate the entry point `name` the way wgpu does for each backend:
     /// SPIR-V (Vulkan), MSL (Metal) and HLSL (DX12).
-    fn translate(module: &naga::Module, info: &naga::valid::ModuleInfo, name: &str) {
+    fn translate(
+        module: &naga::Module,
+        info: &naga::valid::ModuleInfo,
+        name: &str,
+    ) -> (Vec<u32>, String, String) {
         use naga::back::{hlsl, msl, spv};
 
         let stage = naga::ShaderStage::Compute;
@@ -482,7 +486,9 @@ mod tests {
             shader_stage: stage,
             entry_point: name.into(),
         };
-        let words = spv::write_vec(module, info, &spv::Options::default(), Some(&pipeline))
+        let mut options = spv::Options::default();
+        options.flags |= spv::WriterFlags::DEBUG;
+        let words = spv::write_vec(module, info, &options, Some(&pipeline))
             .unwrap_or_else(|e| panic!("{name} to SPIR-V: {e}"));
         assert_eq!(words[0], 0x0723_0203, "{name}: SPIR-V magic number");
 
@@ -494,26 +500,27 @@ mod tests {
             entry_point: Some((stage, name.into())),
             ..Default::default()
         };
-        let (source, translation) = msl::write_string(module, info, &options, &pipeline)
+        let (msl, translation) = msl::write_string(module, info, &options, &pipeline)
             .unwrap_or_else(|e| panic!("{name} to MSL: {e}"));
         let entry = match translation.entry_point_names.first() {
             Some(Ok(entry)) => entry,
             other => panic!("{name} to MSL: {other:?}"),
         };
-        assert!(source.contains(&format!("kernel void {entry}(")), "{name}");
+        assert!(msl.contains(&format!("kernel void {entry}(")), "{name}");
 
         let pipeline = hlsl::PipelineOptions {
             entry_point: Some((stage, name.into())),
         };
-        let mut source = String::new();
-        let reflection = hlsl::Writer::new(&mut source, &hlsl::Options::default(), &pipeline)
+        let mut hlsl = String::new();
+        let reflection = hlsl::Writer::new(&mut hlsl, &hlsl::Options::default(), &pipeline)
             .write(module, info, None)
             .unwrap_or_else(|e| panic!("{name} to HLSL: {e}"));
         let entry = match reflection.entry_point_names.first() {
             Some(Ok(entry)) => entry,
             other => panic!("{name} to HLSL: {other:?}"),
         };
-        assert!(source.contains(&format!("void {entry}(")), "{name}");
+        assert!(hlsl.contains(&format!("void {entry}(")), "{name}");
+        (words, msl, hlsl)
     }
 
     /// Translate every entry point, one at a time, so Metal and DX12 are
@@ -549,6 +556,161 @@ mod tests {
         assert_eq!(shape, chain::shape(&every_op_program(0.25, 2.0)));
         let (module, info) = validated(&chain::source(&shape));
         translate(&module, &info, "chain");
+    }
+
+    /// The text of the function of `source` that starts with `head`.
+    fn function<'a>(source: &'a str, head: &str) -> &'a str {
+        let from = source.find(head).unwrap_or_else(|| panic!("no {head}"));
+        let len = source[from..]
+            .find("\n}")
+            .unwrap_or_else(|| panic!("no end of {head}"));
+        &source[from..from + len]
+    }
+
+    /// Each step of a chain kernel goes through the guard on every backend: a
+    /// compiler that cannot know the uniform it adds cannot contract two steps
+    /// into a fused multiply-add. The guard is an integer add because an XOR
+    /// guard comes off: a negation is an XOR of the sign bit, so the guards on
+    /// its two sides cancel.
+    #[test]
+    fn a_chain_kernel_guards_every_step_on_all_three_backends() {
+        let load = |slot| [chain::FUSED_LOAD, 0, slot, 0, slot, 0, 0, chain::NO_STORE];
+        let step = |kind, op, x, y, dst| [kind, op, x, y, dst, 0, 0, chain::NO_STORE];
+        // A product that reaches a sum through a negation, and a scaled value
+        // that reaches a difference.
+        let steps = [
+            step(1, binary_op::MUL, 0, 1, 3),
+            step(0, unary_op::NEG, 3, 0, 4),
+            step(1, binary_op::ADD, 4, 2, 5),
+            step(0, unary_op::MUL_SCALAR, 5, 0, 6),
+            [1, binary_op::SUB, 6, 2, 3, 0, 0, 3],
+        ];
+        let program = [[load(0), load(1), load(2)].concat(), steps.concat()].concat();
+        let (module, info) = validated(&chain::source(&chain::shape(&program)));
+        let (words, msl, hlsl) = translate(&module, &info, "chain");
+
+        // The text, the sum in the guard, the head of the entry point, and
+        // what follows the argument of a call of the guard.
+        for (text, sum, entry, after) in [
+            (&msl, "as_type<uint>(v_) + _e", "kernel void chain(", ','),
+            (&hlsl, "asuint(v_) + _e", "void chain(", ')'),
+        ] {
+            // Without the digits that number naga's names.
+            let guard: String = function(text, "float uncontracted(")
+                .chars()
+                .filter(|c| !c.is_ascii_digit())
+                .collect();
+            assert!(guard.contains("uint _e = fused_p.zero;"), "{guard}");
+            assert!(guard.contains(sum), "{guard}");
+            let body = function(text, entry);
+            let results: Vec<&str> = body
+                .lines()
+                .filter(|l| l.contains("= unary_apply(") || l.contains("= binary_apply("))
+                .filter_map(|l| l.split(" =").next()?.split_whitespace().last())
+                .collect();
+            assert_eq!(results.len(), steps.len(), "{body}");
+            for result in results {
+                let mentions = body
+                    .split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+                    .filter(|&word| word == result)
+                    .count();
+                assert_eq!(mentions, 2, "{result} in {body}");
+                let guarded = format!("uncontracted({result}{after}");
+                assert!(body.contains(&guarded), "{result} in {body}");
+            }
+        }
+        assert_guarded_spirv(&words, steps.len());
+    }
+
+    /// A SPIR-V instruction: its opcode and operands.
+    type Instruction<'a> = (u32, &'a [u32]);
+
+    /// The instruction that gives the value `id`: a constant, variable, load,
+    /// access chain, bitcast or integer add.
+    fn made_by<'a>(all: &[Instruction<'a>], id: u32) -> Instruction<'a> {
+        *all.iter()
+            .find(|(op, args)| matches!(op, 43 | 59 | 61 | 65 | 124 | 128) && args[1] == id)
+            .unwrap_or_else(|| panic!("nothing makes %{id}"))
+    }
+
+    /// As the text checks, for the SPIR-V of a chain kernel.
+    fn assert_guarded_spirv(words: &[u32], steps: usize) {
+        let mut all: Vec<Instruction> = Vec::new();
+        let mut at = 5;
+        while at < words.len() {
+            let len = (words[at] >> 16) as usize;
+            all.push((words[at] & 0xffff, &words[at + 1..at + len]));
+            at += len;
+        }
+        // OpName: the id of a function, by its name.
+        let named = |name: &str| {
+            let spelled = |words: &[u32]| {
+                let bytes = words.iter().flat_map(|w| w.to_le_bytes());
+                bytes.take_while(|&b| b != 0).eq(name.bytes())
+            };
+            all.iter()
+                .find(|(op, args)| *op == 5 && spelled(&args[1..]))
+                .unwrap_or_else(|| panic!("no {name}"))
+                .1[0]
+        };
+        // From OpFunction to OpFunctionEnd.
+        let body = |id: u32| {
+            let from = all.iter().position(|(op, args)| *op == 54 && args[1] == id);
+            let from = from.unwrap_or_else(|| panic!("no function %{id}"));
+            let len = all[from..].iter().position(|(op, _)| *op == 56);
+            &all[from..from + len.unwrap_or_else(|| panic!("open function %{id}"))]
+        };
+        let guard = named("uncontracted");
+        let only = |opcode: u32| {
+            let found = body(guard).iter().find(|(op, _)| *op == opcode);
+            found
+                .unwrap_or_else(|| panic!("no op {opcode} in the guard"))
+                .1
+        };
+        // It returns bitcast(bitcast(parameter) + load(fused_p.zero)).
+        let parameter = only(55)[1];
+        let (op, cast) = made_by(&all, only(254)[0]);
+        assert_eq!(op, 124, "the guard does not return a bitcast");
+        let (op, sum) = made_by(&all, cast[2]);
+        assert_eq!(op, 128, "the guard is not an integer add");
+        let (mut bits, mut zero) = (made_by(&all, sum[2]), made_by(&all, sum[3]));
+        if bits.0 == 61 {
+            std::mem::swap(&mut bits, &mut zero);
+        }
+        assert_eq!((bits.0, bits.1[2]), (124, parameter));
+        assert_eq!(zero.0, 61, "the guard does not load what it adds");
+        // The load is from member 2 of the uniform (storage class 2).
+        let (op, member) = made_by(&all, zero.1[2]);
+        assert_eq!(op, 65);
+        assert_eq!(made_by(&all, member[member.len() - 1]).1[2], 2);
+        let mut root = made_by(&all, member[2]);
+        while root.0 == 65 {
+            root = made_by(&all, root.1[2]);
+        }
+        assert_eq!((root.0, root.1[2]), (59, 2));
+
+        let chain = body(named("chain"));
+        let applies = [named("unary_apply"), named("binary_apply")];
+        let results: Vec<u32> = chain
+            .iter()
+            .filter(|(op, args)| *op == 57 && applies.contains(&args[2]))
+            .map(|(_, args)| args[1])
+            .collect();
+        assert_eq!(results.len(), steps);
+        for result in results {
+            let mentions = chain
+                .iter()
+                .flat_map(|(_, args)| args.iter())
+                .filter(|&&word| word == result)
+                .count();
+            assert_eq!(mentions, 2, "%{result}");
+            assert!(
+                chain
+                    .iter()
+                    .any(|(op, args)| *op == 57 && args[2] == guard && args[3] == result),
+                "%{result} does not go to the guard"
+            );
+        }
     }
 
     /// Each step reads the latest value of its registers.

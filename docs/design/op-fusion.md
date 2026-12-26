@@ -132,10 +132,14 @@ differently in the two kernels; the tests assert fused and unfused bits for
 every op, so such a backend fails them.
 
 A chain kernel does have the steps as straight-line code. Each result there
-goes through an XOR with a uniform that is always 0: the bits do not change,
-and a compiler that cannot know the uniform's value has to keep each step's
-rounded result. The tests assert the bits of chain kernels against unfused
-ones for every op.
+has a uniform that is always 0 added to its bits, as an integer: the bits do
+not change, and a compiler that cannot know the uniform's value has to keep
+each step's rounded result. An XOR with the uniform is not enough, because a
+negation is itself an XOR of the sign bit: in `a * b`, negate, add `c` the two
+XORs around the negation cancel, and LLVM 18 compiles the chain to one fused
+multiply-subtract. A test reads the SPIR-V, MSL and HLSL of a chain kernel for
+the guard after every step, and others assert the bits of chain kernels against
+unfused ones.
 
 ## Plan as steps
 
