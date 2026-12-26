@@ -314,6 +314,7 @@ pub(crate) fn backward(
         }
         let input_grads = creator.backward(&grad, engine);
         // Before the sums below allocate, so they can reuse what is freed.
+        drop(grad);
         done(creator);
         for (input, input_grad) in input_edges(creator).iter().zip(input_grads) {
             if input.requires_grad {

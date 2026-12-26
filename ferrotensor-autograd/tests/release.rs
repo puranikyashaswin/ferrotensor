@@ -108,24 +108,17 @@ struct Pass {
     returned: u64,
 }
 
-/// `h_i = h_{i-1} * p_i` for `L` products from the trainable leaf `h_0`. Each
-/// op saves `h_{i-1}` and `p_i` and makes a gradient for both.
-fn chain(mode: Mode) -> (Pass, Vec<Vec<u32>>) {
-    let Gpu(ctx, engine) = gpu();
-    let memory = ctx.memory();
+/// Measures one backward pass from the tensor `build` returns, next to the
+/// leaves it was computed from, and reads the gradients of those.
+fn pass(mode: Mode, build: impl Fn() -> (Tensor, Vec<Tensor>)) -> (Pass, Vec<Vec<u32>>) {
+    let memory = gpu().0.memory();
     empty_pool();
     let base = memory.live_bytes();
-    let mut leaves = vec![leaf(&[N], 0.1)];
-    let mut h = leaves[0].clone();
-    for i in 0..L {
-        let p = leaf(&[N], 1.0 + i as f32);
-        h = Tensor::mul(&h, &p, engine);
-        leaves.push(p);
-    }
+    let (y, leaves) = build();
     let live_before = memory.live_bytes() - base;
     let (buffers, requests) = (live_buffers(), pool_requests());
     memory.reset_peak();
-    backward(&h, mode);
+    backward(&y, mode);
     let peak = memory.peak_live_bytes() - base;
     let live_after = memory.live_bytes() - base;
     // Drawn from the pool or live before, and not live now. The seed of
@@ -138,6 +131,19 @@ fn chain(mode: Mode) -> (Pass, Vec<Vec<u32>>) {
         returned,
     };
     (pass, grad_bits(&leaves))
+}
+
+/// `h_i = h_{i-1} * p_i` for `L` products from the trainable leaf `h_0`. Each
+/// op saves `h_{i-1}` and `p_i` and makes a gradient for both.
+fn chain() -> (Tensor, Vec<Tensor>) {
+    let mut leaves = vec![leaf(&[N], 0.1)];
+    let mut h = leaves[0].clone();
+    for i in 0..L {
+        let p = leaf(&[N], 1.0 + i as f32);
+        h = Tensor::mul(&h, &p, &gpu().1);
+        leaves.push(p);
+    }
+    (h, leaves)
 }
 
 #[test]
@@ -153,7 +159,7 @@ fn a_chain_peaks_at_the_hand_computed_bytes() {
     // so the last of the L ops peaks at `before + 1 + (L - 1) + 2`. In the
     // end the L + 1 gradients of the leaves were added. The gradients of
     // h_1 to h_{L-1} went back to the pool.
-    let (kept, kept_grads) = chain(Mode::Keep);
+    let (kept, kept_grads) = pass(Mode::Keep, chain);
     assert_eq!(
         kept,
         Pass {
@@ -167,7 +173,7 @@ fn a_chain_peaks_at_the_hand_computed_bytes() {
     // Released: an op also gives back the activation it read, so every op
     // starts from the same bytes and none peaks above the first. h_1 to
     // h_{L-1} are gone in the end and went back to the pool too.
-    let (released, released_grads) = chain(Mode::Release);
+    let (released, released_grads) = pass(Mode::Release, chain);
     assert_eq!(
         released,
         Pass {
@@ -178,6 +184,47 @@ fn a_chain_peaks_at_the_hand_computed_bytes() {
         }
     );
     assert_eq!(kept.peak - released.peak, (L - 1) * S);
+    assert_eq!(kept_grads, released_grads);
+}
+
+#[test]
+#[ignore = "needs a GPU"]
+fn a_tensor_with_two_consumers_peaks_at_the_hand_computed_bytes() {
+    // y = (h * q) * h with h = x * p: the gradient of h is a sum.
+    let build = || {
+        let leaves: Vec<Tensor> = (0..3).map(|i| leaf(&[N], 0.3 + i as f32)).collect();
+        let [x, p, q] = [&leaves[0], &leaves[1], &leaves[2]];
+        let h = Tensor::mul(x, p, &gpu().1);
+        let y = Tensor::mul(&Tensor::mul(&h, q, &gpu().1), &h, &gpu().1);
+        (y, leaves)
+    };
+    // Three leaves and three products, then the seed. The last product
+    // leaves a gradient for `h * q` and one for h: 8 tensors. The next one
+    // adds two, 10, and gives back the gradient it was given before the sum
+    // for h is allocated, so the sum makes it 10 again and not 11. After the
+    // sum the two terms go, 8, and the first product adds two: 10.
+    let (kept, kept_grads) = pass(Mode::Keep, build);
+    assert_eq!(
+        kept,
+        Pass {
+            live_before: 6 * S,
+            peak: 10 * S,
+            live_after: 9 * S,
+            returned: 4,
+        }
+    );
+    // Released, `h * q` goes with the last product and h with the one before
+    // it, when both of its consumers are done.
+    let (released, released_grads) = pass(Mode::Release, build);
+    assert_eq!(
+        released,
+        Pass {
+            live_before: 6 * S,
+            peak: 9 * S,
+            live_after: 7 * S,
+            returned: 6,
+        }
+    );
     assert_eq!(kept_grads, released_grads);
 }
 
