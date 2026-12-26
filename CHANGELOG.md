@@ -7,6 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- `ferrotensor train`, `finetune` and `pretrain` take `--batches-per-pass N`: one forward and backward pass takes N of the `--grad-accum` batches, and the optimizer step is the same. `auto`, the default, takes the largest size whose estimated peak fits the free GPU memory, and `1` runs one batch per pass as before. If the first optimizer step runs out of memory with more than one, the run starts again with one. The loss can differ from one batch per pass in the fourth significant digit. On an NVIDIA L4 (Vulkan) a LoRA run of SmolLM2-1.7B with batch 1 × accum 8 took 0.173 to 0.174 s a step with 8 batches per pass against 0.441 to 0.447 s with one, at 10,024 to 10,280 MiB against 5,693 to 5,811 MiB.
+
 ## [0.7.6] - 2026-12-26
 
 ### Added

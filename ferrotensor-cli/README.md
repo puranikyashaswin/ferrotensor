@@ -599,6 +599,35 @@ and pads little. MLX-LM batches the same way (`iterate_batches` in
   so does a run of several processes (`--world-size` above 1).
 - `eval` scores one example at a time and has no padding to save.
 
+## Several batches in one pass: `--batches-per-pass`
+
+`train`, `finetune` and `pretrain` can run one forward and backward pass over
+several of the `--grad-accum` batches. An optimizer step takes the same
+sequences and gives the same gradient in fewer passes, so it is faster and
+needs more GPU memory.
+
+- `auto`, the default, chooses before the first step: the largest size whose
+  estimated peak, with its margin, fits the free GPU memory, and
+  `--memory-mib` or `--vram-mib` where given. When free memory cannot be read
+  and no budget is given, it takes one batch per pass.
+- `--batches-per-pass N` takes N, at most `--grad-accum`. `1` runs one batch
+  per pass, as earlier releases did. With `--task dpo` a pass holds at most 4
+  pairs, and a model that runs its sequences one at a time takes one batch.
+- A size whose attention dispatch would pass 65535 workgroups is not taken.
+- If the first optimizer step in merged passes runs out of GPU memory or loses
+  the device, the run starts again with one batch per pass.
+- The loss can differ from one batch per pass in the fourth significant digit:
+  the kernels round in another order, and cooperative matrices round
+  activations to f16.
+- A `batches per pass:` line on stderr says what was chosen and why, and the
+  `--json` summary has `batches_per_pass` when a pass took more than one.
+
+On an NVIDIA L4 (Vulkan, cooperative matrices), a LoRA run of SmolLM2-1.7B
+with batch 1 × accum 8, sequence length 256, no length buckets and 60 steps
+took 0.173 to 0.174 s a step with 8 batches per pass against 0.441 to 0.447 s
+with one, at a peak of 10,024 to 10,280 MiB (`nvidia-smi`) against 5,693 to
+5,811 MiB.
+
 ## Less GPU memory: `--checkpoint-blocks`
 
 `train --checkpoint-blocks` (off by default) keeps only each decoder
