@@ -428,8 +428,10 @@ impl Embedding {
 
 /// `x @ half(table)^T` for a [`Linear::shared`] head under mixed precision:
 /// forward and the input gradient read the f16 copy `half`, and the gradient
-/// of the f32 `table` is the f32 product `grad^T @ x`, in the table's own
-/// `[vocab, hidden]` layout.
+/// of the f32 `table` is `grad^T @ x`, in the table's own `[vocab, hidden]`
+/// layout. It runs on the kernel of an ordinary linear's weight gradient with
+/// the operands swapped (no transpose): the f16 operand of the cooperative
+/// route is then `x`, and on other routes the product is f32.
 #[expect(
     clippy::arc_with_non_send_sync,
     reason = "tensors are single-threaded handles (the autograd crate allows the same)"
@@ -475,7 +477,7 @@ impl AutogradNode for MatMulBtHalfNode {
         };
         let grad_table = if self.table.requires_grad {
             let g = UnifiedTensor::empty(ctx, &self.table.data.shape);
-            engine.matmul_at(ctx, grad, &self.x.data, &g);
+            engine.matmul_at_mixed_into(ctx, grad, &self.x.data, &g, Epilogue::STORE);
             g
         } else {
             UnifiedTensor::empty(ctx, &[1])
@@ -492,7 +494,7 @@ impl AutogradNode for MatMulBtHalfNode {
         }
         if self.table.requires_grad {
             self.table.accumulate_grad_with(engine, |out, ep| {
-                engine.matmul_at_into(ctx, grad, &self.x.data, out, ep);
+                engine.matmul_at_mixed_into(ctx, grad, &self.x.data, out, ep);
             });
         }
         true

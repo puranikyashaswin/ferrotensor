@@ -71,6 +71,14 @@ fn coefficients() -> Vec<f32> {
         .collect()
 }
 
+/// Coefficients f16 holds exactly, so a route that rounds an operand to f16
+/// still gives the f64 answer.
+fn exact_coefficients() -> Vec<f32> {
+    (0..ROWS * VOCAB)
+        .map(|i| ((i * 5 + 1) % 7) as f32 * 0.25 - 0.75)
+        .collect()
+}
+
 /// Row-major `[m, k] x [k, n]` in f64.
 fn matmul(a: &[f64], b: &[f64], m: usize, k: usize, n: usize) -> Vec<f64> {
     let mut out = vec![0.0; m * n];
@@ -225,8 +233,8 @@ fn a_shared_head_with_an_f16_copy_reads_it_and_sends_the_gradient_to_the_table()
         &matmul(&wide(&x_values), &half_t, ROWS, HIDDEN, VOCAB),
         "logits",
     );
-    let c = wide(&coefficients());
-    let seed = leaf(&gpu, &coefficients(), &[ROWS, VOCAB], false);
+    let c = wide(&exact_coefficients());
+    let seed = leaf(&gpu, &exact_coefficients(), &[ROWS, VOCAB], false);
     Tensor::mul(&logits, &seed, &gpu.engine).backward(&gpu.engine);
     assert_close(
         &grad(&gpu, &x),
@@ -244,4 +252,55 @@ fn a_shared_head_with_an_f16_copy_reads_it_and_sends_the_gradient_to_the_table()
         ),
         "table gradient",
     );
+}
+
+/// The node's `backward`, which a graph uses when the node does not add into
+/// the slots itself: it returns both gradients and writes neither slot. An
+/// input that needs none gets a one-element placeholder.
+#[test]
+#[ignore = "needs a GPU"]
+fn the_half_node_backward_returns_the_gradients_and_accumulates_nothing() {
+    let gpu = gpu();
+    let values: Vec<f32> = (0..VOCAB * HIDDEN)
+        .map(|i| 1.0 + (i % 8) as f32 * 0.125)
+        .collect();
+    let x_values: Vec<f32> = (0..ROWS * HIDDEN).map(|i| 0.5 + i as f32 * 0.25).collect();
+    let table = leaf(&gpu, &values, &[VOCAB, HIDDEN], true);
+    let mut head = Linear::shared(&table).expect("a 2-D f32 table");
+    let half = UnifiedTensor::zeros_f16(&gpu.ctx, &[VOCAB, HIDDEN]);
+    gpu.engine
+        .kv_store_f16(&gpu.ctx, &table.data, &half, 0)
+        .expect("the f16 store kernel");
+    head.half = Some(half);
+
+    let c = wide(&exact_coefficients());
+    let seed = leaf(&gpu, &exact_coefficients(), &[ROWS, VOCAB], false);
+    for x_trains in [true, false] {
+        let x = leaf(&gpu, &x_values, &[ROWS, HIDDEN], x_trains);
+        let logits = head.forward(&gpu.engine, &x);
+        let node = logits.creator.clone().expect("the node of the head");
+        let grads = node.backward(&seed.data, &gpu.engine);
+        assert_eq!(grads.len(), 2);
+        assert!(x.grad.borrow().is_none() && table.grad.borrow().is_none());
+        if x_trains {
+            assert_close(
+                &read(&gpu, &grads[0]),
+                &matmul(&c, &wide(&values), ROWS, VOCAB, HIDDEN),
+                "input gradient",
+            );
+        } else {
+            assert_eq!(grads[0].shape, [1]);
+        }
+        assert_close(
+            &read(&gpu, &grads[1]),
+            &matmul(
+                &transpose(&c, ROWS, VOCAB),
+                &wide(&x_values),
+                VOCAB,
+                ROWS,
+                HIDDEN,
+            ),
+            "table gradient",
+        );
+    }
 }
