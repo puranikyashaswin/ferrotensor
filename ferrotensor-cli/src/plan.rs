@@ -483,6 +483,8 @@ pub struct Pinned {
     pub seq_len: Option<NonZeroUsize>,
     /// Sequences per forward pass [tried: 8, 4, 2, 1].
     pub batch_size: Option<NonZeroUsize>,
+    /// Gradient accumulation passes per optimizer step [default: `grad_accum_for(batch_size)`].
+    pub grad_accum: Option<NonZeroUsize>,
     /// Block checkpointing [tried: off, then on].
     pub checkpointing: Option<Checkpointing>,
 }
@@ -551,7 +553,9 @@ pub fn choose_for(
     let plan_for = |checkpointing, batch_size, seq_len| {
         let config = TrainConfig {
             batch_size,
-            grad_accum: grad_accum_for(batch_size),
+            grad_accum: pinned
+                .grad_accum
+                .map_or_else(|| grad_accum_for(batch_size), NonZeroUsize::get),
             seq_len,
             padded_len: lengths.map_or(seq_len, |profile| profile.planning_len(seq_len)),
             lora_rank,

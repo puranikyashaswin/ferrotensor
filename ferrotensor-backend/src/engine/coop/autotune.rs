@@ -285,7 +285,7 @@ impl TuneKey {
     }
 
     /// The key as the cache file writes it.
-    fn line_key(&self) -> String {
+    pub(super) fn line_key(&self) -> String {
         let weight = match self.weight {
             WeightKind::F16 => "",
             WeightKind::Q4 => ";weight=q4",
