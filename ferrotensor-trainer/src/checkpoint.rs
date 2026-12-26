@@ -341,17 +341,32 @@ pub(crate) fn write_safetensors(
 /// Replaces `path` with what `write` puts into `tmp`. The bytes are on disk
 /// before the rename and the rename before the return, so a process that is
 /// killed, or a machine that loses power, leaves the old file or the new one.
+/// A write that fails removes `tmp`.
 pub(crate) fn write_atomically(
     path: &Path,
     tmp: &Path,
     write: impl FnOnce(&Path) -> Result<(), Box<dyn std::error::Error>>,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    write(tmp)?;
-    std::fs::OpenOptions::new()
-        .write(true)
-        .open(tmp)?
-        .sync_all()?;
-    std::fs::rename(tmp, path)?;
+    let replace = || -> Result<(), Box<dyn std::error::Error>> {
+        write(tmp)?;
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(tmp)?
+            .sync_all()?;
+        std::fs::rename(tmp, path)?;
+        Ok(())
+    };
+    if let Err(e) = replace() {
+        // Part of a file is of no use, and on a full disk it holds the room
+        // the next save needs.
+        match std::fs::remove_file(tmp) {
+            Err(left) if left.kind() != std::io::ErrorKind::NotFound => {
+                log::warn!("cannot remove {}: {left}", tmp.display());
+            }
+            _ => {}
+        }
+        return Err(e);
+    }
     sync_directory_of(path);
     Ok(())
 }
@@ -1008,8 +1023,9 @@ fn read_moments(
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
     use super::{
-        load_lora_checkpoint, moments_path, read_kept_best, KeepBestState, KeptBest, LoraMetadata,
-        Q4Record, TrainingCheckpoint, TrainingState, KEPT_LOSS_KEY, KEPT_STEP_KEY,
+        load_lora_checkpoint, moments_path, read_kept_best, write_atomically, KeepBestState,
+        KeptBest, LoraMetadata, Q4Record, TrainingCheckpoint, TrainingState, KEPT_LOSS_KEY,
+        KEPT_STEP_KEY,
     };
     use crate::scaler::GradScalerCheckpoint;
     use ferrotensor_autograd::{
@@ -1396,6 +1412,31 @@ mod tests {
             adamw,
         }));
         ckpt
+    }
+
+    /// A write that fails, or a rename that does, leaves the file as it was and
+    /// no partial `.tmp` beside it.
+    #[test]
+    fn a_write_that_fails_leaves_no_partial_file() {
+        let path = temp_path("failed_write");
+        let tmp = path.with_extension("json.tmp");
+        std::fs::write(&path, b"the file before").expect("write");
+
+        let full = write_atomically(&path, &tmp, |tmp| {
+            std::fs::write(tmp, b"half a fi")?;
+            Err("no space left on device".into())
+        });
+        assert_eq!(full.unwrap_err().to_string(), "no space left on device");
+        assert!(!tmp.exists());
+        assert_eq!(std::fs::read(&path).expect("read"), b"the file before");
+
+        // A file cannot be renamed over a directory.
+        std::fs::remove_file(&path).expect("remove");
+        std::fs::create_dir(&path).expect("directory");
+        let written = write_atomically(&path, &tmp, |tmp| Ok(std::fs::write(tmp, b"all of it")?));
+        assert!(written.is_err());
+        assert!(!tmp.exists());
+        std::fs::remove_dir(&path).expect("remove the directory");
     }
 
     #[test]
