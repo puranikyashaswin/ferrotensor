@@ -96,12 +96,11 @@ var<workgroup> fds_red: array<f32, 128>;
 var<workgroup> fds_m: array<f32, max(FDS_V, 8u)>;
 var<workgroup> fds_l: array<f32, max(FDS_V, 8u)>;
 
-// The first key that row `row` of a batch sees. `&` and `select` keep the flow
-// uniform.
+// The first key that row `row` of a batch sees. `select` keeps the flow uniform.
 fn fds_begin(row: u32) -> u32 {
     let p = fds_params;
     let k_end = p.k_end + row;
-    let full = (p.window > 0u) & (k_end > p.window);
+    let full = (p.window > 0u) && (k_end > p.window);
     return select(select(0u, k_end - p.window, full), p.k_begin, p.rows == 1u);
 }
 
@@ -163,7 +162,7 @@ fn flash_attention_decode_split(
         let at = chunk_start + lid;
         for (var r = 0u; r < FDS_R; r++) {
             let row = row0 + r;
-            let seen = (r < rows) & (at >= fds_begin(row)) & (at < p.k_end + row);
+            let seen = (r < rows) && (at >= fds_begin(row)) && (at < p.k_end + row);
             for (var g = 0u; g < FDS_G; g++) {
                 let v = r * FDS_G + g;
                 fds_sc[v * FDS_MAX_C + lid] = select(FDS_NEG, dots[v], seen);

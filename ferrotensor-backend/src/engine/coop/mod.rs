@@ -746,6 +746,14 @@ impl ComputeEngine {
             .is_some_and(|c| c.frag == Frag::Sixteen && c.f16_sums)
     }
 
+    /// Whether this device has the 16x16 f16-accumulating cooperative matrices
+    /// that multiply 4-bit weight codes directly.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn coop_codes_available(&self) -> bool {
+        self.coop_multiplies_codes()
+    }
+
     /// Whether the cooperative matrices are those of 16x16 that a kernel of
     /// [`coop_text`](Self::coop_text) needs.
     pub(super) fn coop_sixteen(&self) -> bool {

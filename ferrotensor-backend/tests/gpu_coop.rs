@@ -2150,11 +2150,17 @@ fn coop_q4_is_the_product_of_the_f16_rounded_operands_on_every_tile() {
 #[test]
 #[ignore = "needs a GPU; run with --ignored --test-threads=1"]
 fn coop_q4_codes_give_the_product_of_the_rounded_input_and_the_exact_weight() {
-    let Some((_lock, g)) =
-        coop_gpu("coop_q4_codes_give_the_product_of_the_rounded_input_and_the_exact_weight")
-    else {
+    let test = "coop_q4_codes_give_the_product_of_the_rounded_input_and_the_exact_weight";
+    let Some((_lock, g)) = coop_gpu(test) else {
         return;
     };
+    if !g.engine.coop_codes_available() {
+        eprintln!(
+            "{test}: skipped, {} has no 16x16 cooperative matrices with f16 accumulation",
+            g.ctx.adapter_info()
+        );
+        return;
+    }
     let mut worst = 0f64;
     let mut ran = 0;
     // A block of 16 tokens and rows off every tile; groups of 256, as in Muse
