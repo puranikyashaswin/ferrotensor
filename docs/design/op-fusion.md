@@ -66,6 +66,8 @@ Ops are fused where dispatches are queued, not in the tensor graph.
 4. The kernel binds the seven slots and the program: eight storage buffers,
    wgpu's default limit, and a uniform. On a device that allows fewer, fusion
    stays off and every op is dispatched on its own.
+5. A group of one op has nothing to share, so it is dispatched to `unary` or
+   `binary` as with fusion off.
 
 This saves the dispatches and bind groups of all but one op of a group, and
 the reads of intermediates (each value stays in a register for the next step).
@@ -112,10 +114,10 @@ every op, so such a backend fails them.
 | 4 | Hardware report on an NVIDIA GPU through Vulkan | Done in the same runs: 229 GPU tests passed with fusion on and off |
 | 5 | Turn fusion on by default | Done |
 
-Not timed: Metal and DX12 on real hardware, `char_transformer`, and a lone
-element-wise op, which now runs through the `fused` kernel rather than `unary`
-or `binary`. The `fusion-chain` benchmark measures chains of 1, 2, 4 and 6 ops
-with fusion off and on:
+Not timed: Metal and DX12 on real hardware, `char_transformer`, and short
+chains on large tensors, where the interpreter's work per element weighs
+against the memory traffic it saves. The `fusion-chain` benchmark measures
+chains of 2, 4 and 6 ops with fusion off and on:
 
 ```sh
 cargo run --release -p ferrotensor-benchmarks --bin fusion-chain
