@@ -109,6 +109,13 @@ and `binary_apply` with literal op codes, so that the compiler keeps only the
 cases in use. The scalars stay in the program buffer: chains that differ only
 in their scalars share a kernel.
 
+A chain in which a step reads one value twice (`x - x`, `x / x`, or
+`x.relu() - x.relu()`, where two steps compute the same thing) never gets a
+kernel. Written out, such a step is `op(v, v)`, which a compiler with fast math
+may fold although `v` is infinite or NaN: llvmpipe's gave 0 for `x - x` over
+infinities, where one dispatch per op gives NaN. `fused` picks its registers at
+run time, so nothing there can be folded.
+
 A compile costs more than a small chain saves once. So a chain over fewer than
 65,536 elements runs on `fused` the first time and is compiled when its shape
 comes back. A device keeps at most 256 chain kernels, and `fused` runs the
@@ -158,7 +165,9 @@ cargo run --release -p ferrotensor-benchmarks --bin fusion-chain
   that must round one at a time; special values; sizes from one element to more
   than one row of workgroups, and empty shapes; broadcasts, views, in-place
   writes, reads and drops inside a chain; random chains; gradients against the
-  unfused path and against finite differences; `no_grad`; several threads.
+  unfused path and against finite differences; `no_grad`; several threads. The
+  special values and the random chains also run large enough for chain
+  kernels, and chains that repeat a value are checked to get none.
 - `ferrotensor/src/tensor/tests.rs`: interrupted groups, held intermediates
   that fill the binding budget, dead intermediates and pool reuse.
 - `ferrotensor/src/device.rs`: the switch, when a chain is compiled, one

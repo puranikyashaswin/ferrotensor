@@ -14,7 +14,7 @@ use rand::{Rng, SeedableRng};
 
 use super::tests::{shared_gpu, SharedGpu};
 use crate::backend::{binary_op, unary_op};
-use crate::device::GroupSummary;
+use crate::device::{GroupSummary, CHAIN_NOW_ELEMENTS};
 use crate::{no_grad, Device, Tensor};
 
 // ============================================================================
@@ -408,6 +408,17 @@ const SPECIALS: [f32; 20] = [
     -100.0,
 ];
 
+/// Every pair of specials, `tiles` times over.
+fn special_pairs(tiles: usize) -> (Vec<f32>, Vec<f32>) {
+    let a: Vec<f32> = SPECIALS.iter().flat_map(|&v| [v; SPECIALS.len()]).collect();
+    let b: Vec<f32> = (0..SPECIALS.len()).flat_map(|_| SPECIALS).collect();
+    (a.repeat(tiles), b.repeat(tiles))
+}
+
+/// Copies of [`special_pairs`] that reach the size where a chain gets its
+/// kernel on its first run.
+const LARGE_TILES: usize = CHAIN_NOW_ELEMENTS.div_ceil(SPECIALS.len() * SPECIALS.len());
+
 /// WGSL lets a GPU assume there is no NaN or infinity and flush denormals to
 /// zero, so only zero and normal values have a result Rust can predict.
 fn plain(v: f32) -> bool {
@@ -417,9 +428,7 @@ fn plain(v: f32) -> bool {
 #[test]
 fn fused_chains_match_unfused_on_special_values_on_gpu() {
     let Some(gpu) = FusedGpu::new() else { return };
-    // Every pair of specials.
-    let a: Vec<f32> = SPECIALS.iter().flat_map(|&v| [v; SPECIALS.len()]).collect();
-    let b: Vec<f32> = (0..SPECIALS.len()).flat_map(|_| SPECIALS).collect();
+    let (a, b) = special_pairs(1);
     let x = Tensor::from_data(&a, &[a.len()], &gpu);
     let y = Tensor::from_data(&b, &[b.len()], &gpu);
     // Exact ops on plain inputs with plain results must give Rust's value.
@@ -458,6 +467,23 @@ fn fused_chains_match_unfused_on_special_values_on_gpu() {
             against_rust(&name, &on, &|i| reference_binary(op, a[i], b[i]));
         }
     }
+
+    // The same chains over enough elements for their own kernels.
+    let (a, b) = special_pairs(LARGE_TILES);
+    let x = Tensor::from_data(&a, &[a.len()], &gpu);
+    let y = Tensor::from_data(&b, &[b.len()], &gpu);
+    for (op, p, q, _) in UNARY {
+        chain_kernel_against_unfused(&format!("unary op {op} on many specials"), &gpu, || {
+            let out = x.mul_scalar(1.0).unary_raw(op, p, q).mul_scalar(1.0);
+            vec![out.to_vec()]
+        });
+    }
+    for op in BINARY {
+        chain_kernel_against_unfused(&format!("binary op {op} on many specials"), &gpu, || {
+            let out = x.mul_scalar(1.0).binary_raw(&y, op).mul_scalar(1.0);
+            vec![out.to_vec()]
+        });
+    }
 }
 
 // ============================================================================
@@ -465,7 +491,7 @@ fn fused_chains_match_unfused_on_special_values_on_gpu() {
 // ============================================================================
 
 /// `run` with fusion off, then twice with it on, so that the second fused run
-/// has the kernel of its chain's shape. Both must give the same bits.
+/// has the kernel of its chain's shape. All must give the same bits.
 fn chain_kernel_against_unfused(
     name: &str,
     gpu: &FusedGpu,
@@ -474,12 +500,13 @@ fn chain_kernel_against_unfused(
     gpu.set(false);
     let off = run();
     gpu.set(true);
-    run();
+    let first = run();
     let ctx = gpu.gpu_ctx().expect("GPU device");
     let before = ctx.chain_runs();
     let on = run();
     assert_eq!(ctx.chain_runs() - before, 1, "{name}: chain kernel runs");
-    for (i, (on, off)) in on.iter().zip(&off).enumerate() {
+    for (i, ((first, on), off)) in first.iter().zip(&on).zip(&off).enumerate() {
+        assert_bits(&format!("{name}, first run, result {i}"), first, off);
         assert_bits(&format!("{name}, result {i}"), on, off);
     }
     on
@@ -553,17 +580,78 @@ fn chain_kernels_round_each_step_on_its_own_on_gpu() {
     let factor = 1.0 + f32::EPSILON * 2048.0;
     let square = 1.0 + f32::EPSILON * 4096.0;
     let x = Tensor::from_data(&[factor; 300], &[300], &gpu);
+    // Its own tensor: a chain that reads one value twice gets no kernel.
+    let y = Tensor::from_data(&[factor; 300], &[300], &gpu);
     let c = Tensor::from_data(&[square; 300], &[300], &gpu);
     let got = chain_kernel_against_unfused("multiply, then add", &gpu, || {
-        let held = [
-            x.mul_scalar(factor).add_scalar(-square),
-            x.mul(&x).sub(&c),
-            c.sub(&x.mul(&x)),
-        ];
+        // One `let` each: a chain's temporaries drop at its end, which frees
+        // their registers, so that all three chains share one kernel.
+        let scaled = x.mul_scalar(factor).add_scalar(-square);
+        let product_less = x.mul(&y).sub(&c);
+        let less_product = c.sub(&x.mul(&y));
+        let held = [scaled, product_less, less_product];
         held.iter().map(Tensor::to_vec).collect()
     });
     for (i, got) in got.iter().enumerate() {
         assert_exact(&format!("result {i}"), got, &[0.0; 300]);
+    }
+}
+
+type PairChain = fn(&Tensor, &Tensor) -> Tensor;
+
+/// A chain kernel writes a step that reads one value twice as `op(v, v)`,
+/// which a compiler with fast math may fold (`v - v` to 0, `v / v` to 1,
+/// `v == v` to 1) although `v` may be infinite or NaN, and two identical steps
+/// are one value to it too. Such a chain stays on `fused`, which picks its
+/// operands by register numbers known only at run time.
+#[test]
+fn chains_that_repeat_a_value_stay_on_fused_and_match_unfused_on_gpu() {
+    let Some(gpu) = FusedGpu::new() else { return };
+    // NaN, both infinities and zeros, subnormals and the largest finite values
+    // among them, over enough elements for a kernel on the first run.
+    let (a, b) = special_pairs(LARGE_TILES);
+    let x = Tensor::from_data(&a, &[a.len()], &gpu);
+    let y = Tensor::from_data(&b, &[b.len()], &gpu);
+    let ctx = gpu.gpu_ctx().expect("GPU device");
+    let check = |name: &str, chain: &dyn Fn() -> Tensor| {
+        gpu.set(false);
+        let off = chain().to_vec();
+        gpu.set(true);
+        for run in 1..=2 {
+            let (kernels, repeats) = (ctx.chain_runs(), ctx.repeat_runs());
+            let on = chain().to_vec();
+            assert_bits(&format!("{name}, run {run}"), &on, &off);
+            assert_eq!(ctx.chain_runs(), kernels, "{name}: a chain kernel ran");
+            assert_eq!(ctx.repeat_runs() - repeats, 1, "{name}: fused dispatches");
+        }
+    };
+    // `x - x`, `x / x`, `x == x` and every other binary op on one value.
+    for op in BINARY {
+        check(&format!("binary op {op} of x and x"), &|| {
+            x.binary_raw(&x, op).mul_scalar(1.0)
+        });
+        check(&format!("binary op {op} of one result twice"), &|| {
+            let v = x.mul_scalar(1.0);
+            v.binary_raw(&v, op)
+        });
+    }
+    let chains: [(&str, PairChain); 5] = [
+        ("relu(x) - relu(x)", |x, _| x.relu().sub(&x.relu())),
+        ("-relu(x) / -relu(x)", |x, _| {
+            x.relu().neg().div(&x.relu().neg())
+        }),
+        ("(x + y) - (y + x)", |x, y| x.add(y).sub(&y.add(x))),
+        ("(x < y) - (y > x)", |x, y| {
+            x.binary_raw(y, binary_op::LT)
+                .sub(&y.binary_raw(x, binary_op::GT))
+        }),
+        ("(x <= y) - (y >= x)", |x, y| {
+            x.binary_raw(y, binary_op::LE)
+                .sub(&y.binary_raw(x, binary_op::GE))
+        }),
+    ];
+    for (name, chain) in chains {
+        check(name, &|| chain(&x, &y));
     }
 }
 
@@ -814,12 +902,16 @@ impl RandomChain {
     }
 
     /// What `device` reads, with the index of each value: the peeked ones in
-    /// step order, then the kept ones.
-    fn run(&self, device: &Device) -> Vec<(usize, Vec<f32>)> {
+    /// step order, then the kept ones. Each input is `tiles` copies of itself,
+    /// so each value is too.
+    fn run(&self, device: &Device, tiles: usize) -> Vec<(usize, Vec<f32>)> {
         let mut values: Vec<Option<Tensor>> = self
             .inputs
             .iter()
-            .map(|data| Some(Tensor::from_data(data, &[Self::LEN], device)))
+            .map(|data| {
+                let data = data.repeat(tiles);
+                Some(Tensor::from_data(&data, &[data.len()], device))
+            })
             .collect();
         let mut read = Vec::new();
         for (s, step) in self.steps.iter().enumerate() {
@@ -859,7 +951,7 @@ fn random_exact_chains_match_rust_arithmetic_on_gpu() {
             continue;
         };
         cases += 1;
-        let (off, on) = gpu.off_and_on(|d| chain.run(d));
+        let (off, on) = gpu.off_and_on(|d| chain.run(d, 1));
         assert_eq!(off.len(), on.len());
         for ((v, on), (_, off)) in on.iter().zip(&off) {
             let name = format!("random chain {cases}, value {v}");
@@ -867,6 +959,48 @@ fn random_exact_chains_match_rust_arithmetic_on_gpu() {
             assert_exact(&name, on, &want[*v]);
         }
     }
+}
+
+/// The same chains over enough elements for chain kernels: each fused dispatch
+/// then has its own kernel from its first run, unless a value repeats in it.
+#[test]
+fn random_exact_chains_with_chain_kernels_match_unfused_on_gpu() {
+    let Some(gpu) = FusedGpu::new() else { return };
+    let ctx = gpu.gpu_ctx().expect("GPU device");
+    let tiles = CHAIN_NOW_ELEMENTS.div_ceil(RandomChain::LEN);
+    let mut rng = StdRng::seed_from_u64(5);
+    let mut cases = 0;
+    let before = (ctx.chain_runs(), ctx.repeat_runs());
+    while cases < 300 {
+        let chain = RandomChain::new(&mut rng);
+        let Some(want) = chain.reference() else {
+            continue;
+        };
+        cases += 1;
+        // A device stops compiling at its cap of chain shapes.
+        ctx.engine.forget_chains();
+        gpu.set(false);
+        let off = chain.run(&gpu, tiles);
+        gpu.set(true);
+        for run in 1..=2 {
+            let (fused, kernels, repeats) = (ctx.fused_runs(), ctx.chain_runs(), ctx.repeat_runs());
+            let on = chain.run(&gpu, tiles);
+            assert_eq!(
+                ctx.fused_runs() - fused,
+                (ctx.chain_runs() - kernels) + (ctx.repeat_runs() - repeats),
+                "random chain {cases}, run {run}: a dispatch without its kernel"
+            );
+            assert_eq!(off.len(), on.len());
+            for ((v, on), (_, off)) in on.iter().zip(&off) {
+                let name = format!("large random chain {cases}, run {run}, value {v}");
+                assert_bits(&name, on, off);
+                assert_exact(&name, on, &want[*v].repeat(tiles));
+            }
+        }
+    }
+    // Both kinds of chain were met.
+    assert!(ctx.chain_runs() > before.0, "no chain kernel ran");
+    assert!(ctx.repeat_runs() > before.1, "no chain repeated a value");
 }
 
 // ============================================================================

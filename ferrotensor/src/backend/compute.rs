@@ -261,8 +261,9 @@ impl ComputeEngine {
     /// The kernel of the shape of `program`, a program of the `fused` kernel.
     /// It is compiled when the shape runs a second time, or at once with
     /// `compile_now`, so that a small chain that runs once costs no compile.
-    /// `None` means `fused` runs the chain: on a first run, when the kernel
-    /// did not compile, or when [`MAX_CHAINS`] shapes have one already.
+    /// `None` means `fused` runs the chain: on a first run, when a value
+    /// repeats in it (see [`chain::repeats_a_value`]), when the kernel did not
+    /// compile, or when [`MAX_CHAINS`] shapes have one already.
     #[expect(
         clippy::expect_used,
         reason = "lock poisoning means another thread panicked while holding the lock"
@@ -273,7 +274,7 @@ impl ComputeEngine {
         if let Some(kernel) = chains.compiled.get(&shape) {
             return kernel.clone();
         }
-        if chains.compiled.len() >= MAX_CHAINS {
+        if chains.compiled.len() >= MAX_CHAINS || chain::repeats_a_value(&shape) {
             return None;
         }
         if !chains.seen.remove(&shape) && !compile_now {
@@ -287,6 +288,14 @@ impl ComputeEngine {
         let kernel = self.compile_chain(&shape).map(Arc::new);
         chains.compiled.insert(shape, kernel.clone());
         kernel
+    }
+
+    /// Drop every chain kernel and first run seen, as on a new device.
+    #[cfg(test)]
+    pub(crate) fn forget_chains(&self) {
+        if let Ok(mut chains) = self.chains.lock() {
+            *chains = Chains::default();
+        }
     }
 
     /// Number of chain kernels compiled so far.

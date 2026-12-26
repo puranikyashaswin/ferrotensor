@@ -7,6 +7,8 @@ mod chain;
 mod compute;
 mod kernels;
 
+#[cfg(test)]
+pub(crate) use chain::repeats_a_value;
 pub(crate) use chain::{FUSED_LOAD, NO_STORE};
 pub use compute::ComputeEngine;
 pub(crate) use compute::{Dispatch, Kernel, KernelId, FUSED_STORAGE_BINDINGS};

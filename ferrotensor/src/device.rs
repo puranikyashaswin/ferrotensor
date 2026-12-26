@@ -144,7 +144,7 @@ const FUSED_REGS: usize = FUSED_SLOTS;
 /// Where the two costs met on llvmpipe: a compile takes about 3.5 ms per
 /// instruction, and `fused` about 50 ns more per element and instruction than
 /// a chain kernel.
-const CHAIN_NOW_ELEMENTS: usize = 1 << 16;
+pub(crate) const CHAIN_NOW_ELEMENTS: usize = 1 << 16;
 
 /// One element-wise op for [`GpuContext::elementwise`].
 pub(crate) struct ElementwiseStep {
@@ -470,9 +470,14 @@ pub(crate) struct GpuContext {
     /// The last `fused` dispatch recorded.
     #[cfg(test)]
     last_fused: Mutex<Option<GroupSummary>>,
-    /// Fused dispatches recorded with a kernel of their chain's shape.
+    /// Fused dispatches recorded, those with a kernel of their chain's shape,
+    /// and those that get none because a value repeats in them.
+    #[cfg(test)]
+    fused_runs: AtomicUsize,
     #[cfg(test)]
     chain_runs: AtomicUsize,
+    #[cfg(test)]
+    repeat_runs: AtomicUsize,
 }
 
 /// Work recorded since the last submission.
@@ -524,7 +529,11 @@ impl GpuContext {
             #[cfg(test)]
             last_fused: Mutex::default(),
             #[cfg(test)]
+            fused_runs: AtomicUsize::new(0),
+            #[cfg(test)]
             chain_runs: AtomicUsize::new(0),
+            #[cfg(test)]
+            repeat_runs: AtomicUsize::new(0),
         }
     }
 
@@ -611,8 +620,13 @@ impl GpuContext {
         // A kernel of the chain's shape binds the same arguments as `fused`.
         let chain = self.engine.chain(&program, large);
         #[cfg(test)]
-        if chain.is_some() {
-            self.chain_runs.fetch_add(1, Ordering::Relaxed);
+        {
+            self.fused_runs.fetch_add(1, Ordering::Relaxed);
+            if chain.is_some() {
+                self.chain_runs.fetch_add(1, Ordering::Relaxed);
+            } else if crate::backend::repeats_a_value(&program) {
+                self.repeat_runs.fetch_add(1, Ordering::Relaxed);
+            }
         }
         let kernel = chain
             .as_deref()
@@ -620,10 +634,23 @@ impl GpuContext {
         self.stage(pending, kernel, &args, workgroups);
     }
 
+    /// Fused dispatches recorded so far.
+    #[cfg(test)]
+    pub(crate) fn fused_runs(&self) -> usize {
+        self.fused_runs.load(Ordering::Relaxed)
+    }
+
     /// Fused dispatches recorded so far with a chain's own kernel.
     #[cfg(test)]
     pub(crate) fn chain_runs(&self) -> usize {
         self.chain_runs.load(Ordering::Relaxed)
+    }
+
+    /// Fused dispatches recorded so far that have no kernel of their own
+    /// because a value repeats in them.
+    #[cfg(test)]
+    pub(crate) fn repeat_runs(&self) -> usize {
+        self.repeat_runs.load(Ordering::Relaxed)
     }
 
     /// The last `fused` dispatch recorded since the previous call.
