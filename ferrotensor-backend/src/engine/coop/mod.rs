@@ -267,7 +267,7 @@ fn calibrated_coop_buckets(
 ) -> BTreeMap<u32, CoopConfig> {
     let mut out = BTreeMap::new();
     for b in &calibration.matrix_cores.buckets {
-        if !b.verified {
+        if !b.verified || b.spoilt {
             continue;
         }
         if let Some(tile) = CoopTile::by_name(&b.winning_kernel) {
@@ -2070,6 +2070,7 @@ mod tests {
                         candidates_pruned: 0,
                         max_abs_err: 1e-5,
                         verified: true,
+                        spoilt: false,
                     },
                     MatmulBucketResult {
                         m_bucket: 512,
@@ -2084,6 +2085,22 @@ mod tests {
                         candidates_pruned: 0,
                         max_abs_err: 1.0,
                         verified: false,
+                        spoilt: false,
+                    },
+                    MatmulBucketResult {
+                        m_bucket: 1024,
+                        k: 1024,
+                        n: 1024,
+                        winning_kernel: autotune_tile.name(),
+                        winning_split: 1,
+                        time_us: 32.0,
+                        achieved_tflops: 55.0,
+                        sol_lower_bound_us: 18.0,
+                        candidates_timed: 3,
+                        candidates_pruned: 0,
+                        max_abs_err: 1e-5,
+                        verified: true,
+                        spoilt: true,
                     },
                 ],
             },

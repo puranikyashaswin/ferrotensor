@@ -58,15 +58,17 @@ mod tensor;
 
 pub use calibrate::CalibrateMode;
 pub use calibrate::{
-    calibrate_hardware, default_calibration_cache_path, evaluate_tp_viability_from_us,
-    load_calibration_cache, load_default_calibration_cache, probe_attention_and_fusion,
-    probe_decode_skinny, probe_matrix_cores, probe_memory_roofline, probe_multi_card_exchange,
-    save_calibration_cache, AttentionFusionBucket, AttentionFusionCalibration, CalibrateOptions,
-    CalibrationError, CalibrationKey, CalibrationOutcome, DecodeBucketResult, DecodeKernelTiming,
-    DecodeSkinnyCalibration, HardwareCalibration, MatmulBucketResult, MatmulParityResult,
-    MatrixCoresCalibration, MemoryRoofline, MultiCardExchange, ParallelMode, TpViability,
-    CALIBRATE_CACHE_ENV, CALIBRATE_ENV, CALIBRATION_SCHEMA_VERSION, DEFAULT_EXCHANGE_ITERS,
-    EXCHANGE_12KB_ELEMS, EXCHANGE_1MB_ELEMS, EXCHANGE_WARMUP_ITERS,
+    calibrate_hardware, default_calibration_cache_path, detect_spoilt_buckets,
+    evaluate_tp_viability_from_us, load_calibration_cache, load_default_calibration_cache,
+    probe_attention_and_fusion, probe_decode_skinny, probe_matrix_cores, probe_memory_roofline,
+    probe_multi_card_exchange, probe_multi_card_exchange_with_mode, save_calibration_cache,
+    select_interleaved_medians, AttentionFusionBucket, AttentionFusionCalibration,
+    CalibrateOptions, CalibrationError, CalibrationKey, CalibrationOutcome, DecodeBucketResult,
+    DecodeKernelTiming, DecodeSkinnyCalibration, HardwareCalibration, MatmulBucketResult,
+    MatmulParityResult, MatrixCoresCalibration, MemoryRoofline, MultiCardExchange, ParallelMode,
+    TpViability, CALIBRATE_CACHE_ENV, CALIBRATE_ENV, CALIBRATION_SCHEMA_VERSION,
+    DEFAULT_EXCHANGE_ITERS, EXCHANGE_12KB_ELEMS, EXCHANGE_1MB_ELEMS, EXCHANGE_WARMUP_ITERS,
+    INTERLEAVED_ROUNDS,
 };
 pub use context::{
     gpu_stalled, record_gpu_stall, ContextError, HeldWork, WgpuContext, ADAPTIVE_CADENCE_ENV,

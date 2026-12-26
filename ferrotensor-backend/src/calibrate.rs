@@ -64,7 +64,12 @@ impl CalibrateMode {
 }
 
 /// Schema version of [`HardwareCalibration`]; incompatible cache files are ignored.
-pub const CALIBRATION_SCHEMA_VERSION: u32 = 2;
+pub const CALIBRATION_SCHEMA_VERSION: u32 = 3;
+
+/// Number of rotated round-robin rounds used by comparative probe timings
+/// (`>= 5`; `7` ensures any 5-call slow spell hits each candidate at most `3/7`
+/// times even for 2-candidate QKV/GateUp pairs under `(round + i) % n` rotation).
+pub const INTERLEAVED_ROUNDS: usize = 7;
 
 /// Default measured end-to-end inter-card exchange iterations for Probe 5.
 pub const DEFAULT_EXCHANGE_ITERS: usize = 1000;
@@ -280,6 +285,9 @@ pub struct MatmulBucketResult {
     pub max_abs_err: f64,
     /// Whether the admitted winner passed the `1e-3 + 1e-4 * |want|` parity gate.
     pub verified: bool,
+    /// True when the winning kernel/split stayed non-monotonic across row sizes
+    /// after re-measurement.
+    pub spoilt: bool,
 }
 
 /// Probe 2 output: matrix-core winners across representative row buckets.
@@ -304,6 +312,8 @@ pub struct DecodeKernelTiming {
     pub time_us: f64,
     /// Effective memory bandwidth in GB/s.
     pub effective_gbps: f64,
+    /// True when this mode stayed non-monotonic across batch sizes after re-measurement.
+    pub spoilt: bool,
 }
 
 /// Probe 3 winner for one `(M, K, N)` decode shape bucket.
@@ -363,6 +373,12 @@ pub struct AttentionFusionBucket {
     pub gate_up_xwide: Option<(u32, f64, f64)>,
     /// Maximum GateUp summed width at which fusion beat separate at this row count (`0` when separate won all).
     pub gate_up_max_fuse_width: u32,
+    /// True when any flash-attention mode at this row count stayed non-monotonic after re-measurement.
+    pub flash_spoilt: bool,
+    /// True when QKV fused or separate timing at this row count stayed non-monotonic after re-measurement.
+    pub qkv_spoilt: bool,
+    /// GateUp summed widths whose timings at this row count stayed non-monotonic after re-measurement.
+    pub gate_up_spoilt_widths: Vec<u32>,
 }
 
 /// Probe 4 output: attention row size and row-dependent projection fusion rules.
@@ -460,10 +476,19 @@ pub struct MultiCardExchange {
     pub exchange_1mb_p95_us: f64,
     /// Maximum 1 MB end-to-end inter-card latency in microseconds.
     pub exchange_1mb_max_us: f64,
-    /// Sustained 1 MB end-to-end inter-card bandwidth in GB/s (computed from median latency).
+    /// Sustained 1 MB end-to-end inter-card bandwidth in GB/s (computed from median latency;
+    /// counts both directions in bidirectional mode).
     pub exchange_1mb_gbps: f64,
-    /// Whether the final Card B output matched the exact host reference for both payloads.
+    /// Whether the final verified output matched the exact host reference for both payloads
+    /// (both Card A and Card B in bidirectional mode).
     pub verified: bool,
+    /// True when measured in simultaneous bidirectional `A <-> B` mode.
+    pub bidirectional: bool,
+    /// True when both adapters expose `wgpu::Features::MAPPABLE_PRIMARY_BUFFERS`.
+    pub mappable_primary_buffers: bool,
+    /// Median non-blocking `PollType::Poll` spin-wait duration in microseconds during
+    /// bidirectional readback mapping (`None` in unidirectional mode).
+    pub spin_poll_us: Option<f64>,
 }
 
 impl MultiCardExchange {
@@ -634,38 +659,12 @@ impl HardwareCalibration {
             && self.cache_key() == *key
     }
 
-    /// Returns whether calibrated rules recommend fusing QKV at `rows`.
+    /// Returns whether calibrated rules recommend fusing QKV at `rows`, or
+    /// `None` when the matching bucket is spoilt or no rule applies.
     /// Checks exact measured buckets first, and reuses the `256`-row bucket
     /// for smaller row counts so default fusion is preserved below 256 rows.
     #[must_use]
-    pub fn recommends_fuse_qkv(&self, rows: u32) -> bool {
-        if let Some(b) = self
-            .attention_fusion
-            .buckets
-            .iter()
-            .find(|b| b.rows == rows)
-        {
-            return b.qkv_fused_wins;
-        }
-        if rows < FUSION_ROW_BUCKETS[0] {
-            if let Some(b) = self
-                .attention_fusion
-                .buckets
-                .iter()
-                .find(|b| b.rows == FUSION_ROW_BUCKETS[0])
-            {
-                return b.qkv_fused_wins;
-            }
-        }
-        self.attention_fusion
-            .qkv_fuse_min_rows
-            .is_some_and(|min_rows| rows >= min_rows)
-    }
-
-    /// Returns whether calibrated rules recommend fusing GateUp of summed width
-    /// `width` at `rows`, preferring exact measured widths in the matching bucket.
-    #[must_use]
-    pub fn recommends_fuse_gate_up(&self, rows: u32, width: u32) -> bool {
+    pub fn recommends_fuse_qkv(&self, rows: u32) -> Option<bool> {
         let bucket = nearest_fusion_bucket(rows);
         if let Some(b) = self
             .attention_fusion
@@ -673,6 +672,29 @@ impl HardwareCalibration {
             .iter()
             .find(|b| b.rows == bucket)
         {
+            return (!b.qkv_spoilt).then_some(b.qkv_fused_wins);
+        }
+        self.attention_fusion
+            .qkv_fuse_min_rows
+            .map(|min_rows| rows >= min_rows)
+    }
+
+    /// Returns whether calibrated rules recommend fusing GateUp of summed width
+    /// `width` at `rows`, preferring exact non-spoilt measured widths in the
+    /// matching bucket and returning `None` when the width or bucket is spoilt
+    /// and omitted from `gate_up_fuse_max_width_by_rows`.
+    #[must_use]
+    pub fn recommends_fuse_gate_up(&self, rows: u32, width: u32) -> Option<bool> {
+        let bucket = nearest_fusion_bucket(rows);
+        if let Some(b) = self
+            .attention_fusion
+            .buckets
+            .iter()
+            .find(|b| b.rows == bucket)
+        {
+            if b.gate_up_spoilt_widths.contains(&width) {
+                return None;
+            }
             for (w, fused, separate) in [
                 Some(b.gate_up_narrow),
                 Some(b.gate_up_wide),
@@ -682,7 +704,7 @@ impl HardwareCalibration {
             .flatten()
             {
                 if w == width {
-                    return fusion_beats_separate(fused, separate);
+                    return Some(fusion_beats_separate(fused, separate));
                 }
             }
         }
@@ -690,7 +712,7 @@ impl HardwareCalibration {
             .gate_up_fuse_max_width_by_rows
             .get(&bucket)
             .copied()
-            .is_some_and(|max_width| max_width > 0 && width <= max_width)
+            .map(|max_width| max_width > 0 && width <= max_width)
     }
 }
 
@@ -714,6 +736,9 @@ pub struct CalibrateOptions {
     pub cache_path: Option<PathBuf>,
     /// Measured exchange iterations for Probe 5 (default [`DEFAULT_EXCHANGE_ITERS`]).
     pub exchange_iters: usize,
+    /// Run Probe 5 in simultaneous bidirectional `A <-> B` mode without
+    /// trailing per-round `try_synchronize()` calls.
+    pub bidirectional_exchange: bool,
 }
 
 impl Default for CalibrateOptions {
@@ -722,6 +747,7 @@ impl Default for CalibrateOptions {
             retune: false,
             cache_path: None,
             exchange_iters: DEFAULT_EXCHANGE_ITERS,
+            bidirectional_exchange: false,
         }
     }
 }
@@ -805,6 +831,18 @@ fn fmt_opt_u32(val: Option<u32>) -> String {
     }
 }
 
+/// Formats a list of `u32` widths as comma-separated decimals or `"none"`.
+fn fmt_u32_list(vals: &[u32]) -> String {
+    if vals.is_empty() {
+        "none".to_owned()
+    } else {
+        vals.iter()
+            .map(u32::to_string)
+            .collect::<Vec<_>>()
+            .join(",")
+    }
+}
+
 /// Renders `cal` into deterministic plain-text tagged `key=value` lines
 /// following the same line-oriented structure as `autotune_cache.rs`.
 fn render_calibration_cache(cal: &HardwareCalibration) -> String {
@@ -839,7 +877,7 @@ fn render_calibration_cache(cal: &HardwareCalibration) -> String {
     ));
     for b in &mc.buckets {
         out.push_str(&format!(
-            "matrix_bucket\tm={};k={};n={};kernel={};split={};time_us={:?};tflops={:?};sol_us={:?};timed={};pruned={};err={:?};verified={}\n",
+            "matrix_bucket\tm={};k={};n={};kernel={};split={};time_us={:?};tflops={:?};sol_us={:?};timed={};pruned={};err={:?};verified={};spoilt={}\n",
             b.m_bucket,
             b.k,
             b.n,
@@ -852,6 +890,7 @@ fn render_calibration_cache(cal: &HardwareCalibration) -> String {
             b.candidates_pruned,
             b.max_abs_err,
             b.verified,
+            b.spoilt,
         ));
     }
 
@@ -873,12 +912,13 @@ fn render_calibration_cache(cal: &HardwareCalibration) -> String {
         ));
         for c in &b.candidates {
             out.push_str(&format!(
-                "decode_cand\tm={};mode={};dtype={};time_us={:?};gbps={:?}\n",
+                "decode_cand\tm={};mode={};dtype={};time_us={:?};gbps={:?};spoilt={}\n",
                 b.m,
                 sanitize_field(&c.mode),
                 sanitize_field(&c.dtype),
                 c.time_us,
                 c.effective_gbps,
+                c.spoilt,
             ));
         }
     }
@@ -899,7 +939,7 @@ fn render_calibration_cache(cal: &HardwareCalibration) -> String {
             None => ("none".to_owned(), "none".to_owned(), "none".to_owned()),
         };
         out.push_str(&format!(
-            "fusion_bucket\trows={};std_us={:?};c32_us={};c64_us={};win_rows={};qkv_f_us={:?};qkv_s_us={:?};qkv_wins={};gun_w={};gun_f={:?};gun_s={:?};guw_w={};guw_f={:?};guw_s={:?};guw2_w={};guw2_f={};guw2_s={};gu_max_w={}\n",
+            "fusion_bucket\trows={};std_us={:?};c32_us={};c64_us={};win_rows={};qkv_f_us={:?};qkv_s_us={:?};qkv_wins={};gun_w={};gun_f={:?};gun_s={:?};guw_w={};guw_f={:?};guw_s={:?};guw2_w={};guw2_f={};guw2_s={};gu_max_w={};flash_spoilt={};qkv_spoilt={};gu_spoilt={}\n",
             b.rows,
             b.flash_standard_us,
             fmt_opt_f64(b.flash_coop_32_us),
@@ -918,12 +958,15 @@ fn render_calibration_cache(cal: &HardwareCalibration) -> String {
             xw_f,
             xw_s,
             b.gate_up_max_fuse_width,
+            b.flash_spoilt,
+            b.qkv_spoilt,
+            fmt_u32_list(&b.gate_up_spoilt_widths),
         ));
     }
 
     if let Some(ex) = &cal.multi_card_exchange {
         out.push_str(&format!(
-            "multi_card\tcard_a={};card_b={};distinct_devices={};iters={};warmup={};m12k_med={:?};m12k_min={:?};m12k_p95={:?};m12k_max={:?};m1m_med={:?};m1m_min={:?};m1m_p95={:?};m1m_max={:?};m1m_gbps={:?};verified={}\n",
+            "multi_card\tcard_a={};card_b={};distinct_devices={};iters={};warmup={};m12k_med={:?};m12k_min={:?};m12k_p95={:?};m12k_max={:?};m1m_med={:?};m1m_min={:?};m1m_p95={:?};m1m_max={:?};m1m_gbps={:?};verified={};bidirectional={};mappable_primary={};spin_poll_us={}\n",
             ex.card_a,
             ex.card_b,
             ex.distinct_devices,
@@ -939,6 +982,9 @@ fn render_calibration_cache(cal: &HardwareCalibration) -> String {
             ex.exchange_1mb_max_us,
             ex.exchange_1mb_gbps,
             ex.verified,
+            ex.bidirectional,
+            ex.mappable_primary_buffers,
+            fmt_opt_f64(ex.spin_poll_us),
         ));
     }
 
@@ -1111,7 +1157,12 @@ fn req_opt_f64(
                 line,
                 reason: "invalid optional f64 value",
             })?;
-        if !val.is_finite() || val <= 0.0 {
+        let invalid = if key == "spin_poll_us" {
+            !val.is_finite() || val < 0.0
+        } else {
+            !val.is_finite() || val <= 0.0
+        };
+        if invalid {
             return Err(CalibrationError::CorruptCache {
                 path: path.to_path_buf(),
                 line,
@@ -1120,6 +1171,39 @@ fn req_opt_f64(
         }
         Ok(Some(val))
     }
+}
+
+fn req_u32_list(
+    fields: &BTreeMap<&str, &str>,
+    key: &str,
+    path: &Path,
+    line: usize,
+) -> Result<Vec<u32>, CalibrationError> {
+    let raw = req_str(fields, key, path, line)?;
+    if raw == "none" {
+        return Ok(Vec::new());
+    }
+    let mut vals = Vec::new();
+    let mut prev: Option<u32> = None;
+    for part in raw.split(',') {
+        let v = part
+            .parse::<u32>()
+            .map_err(|_| CalibrationError::CorruptCache {
+                path: path.to_path_buf(),
+                line,
+                reason: "invalid u32 list entry",
+            })?;
+        if prev.is_some_and(|p| v <= p) {
+            return Err(CalibrationError::CorruptCache {
+                path: path.to_path_buf(),
+                line,
+                reason: "unsorted or duplicate spoilt width",
+            });
+        }
+        prev = Some(v);
+        vals.push(v);
+    }
+    Ok(vals)
 }
 
 /// Parses a plain-text tagged calibration cache file into [`HardwareCalibration`].
@@ -1222,6 +1306,7 @@ fn parse_calibration_cache(
                     candidates_pruned: req_usize(&f, "pruned", path, line_no)?,
                     max_abs_err: req_f64(&f, "err", path, line_no)?,
                     verified: req_bool(&f, "verified", path, line_no)?,
+                    spoilt: req_bool(&f, "spoilt", path, line_no)?,
                 });
             }
             "decode_skinny" => {
@@ -1256,6 +1341,7 @@ fn parse_calibration_cache(
                     dtype: req_str(&f, "dtype", path, line_no)?.to_owned(),
                     time_us: req_f64(&f, "time_us", path, line_no)?,
                     effective_gbps: req_f64(&f, "gbps", path, line_no)?,
+                    spoilt: req_bool(&f, "spoilt", path, line_no)?,
                 });
             }
             "attention_fusion" => {
@@ -1291,6 +1377,21 @@ fn parse_calibration_cache(
                 };
                 let rows = req_u32(&f, "rows", path, line_no)?;
                 let gate_up_max_fuse_width = req_u32(&f, "gu_max_w", path, line_no)?;
+                let flash_spoilt = req_bool(&f, "flash_spoilt", path, line_no)?;
+                let qkv_spoilt = req_bool(&f, "qkv_spoilt", path, line_no)?;
+                let gate_up_spoilt_widths = req_u32_list(&f, "gu_spoilt", path, line_no)?;
+                let gun_w = req_u32(&f, "gun_w", path, line_no)?;
+                let guw_w = req_u32(&f, "guw_w", path, line_no)?;
+                if gate_up_spoilt_widths
+                    .iter()
+                    .any(|&w| w != gun_w && w != guw_w && Some(w) != xw_w)
+                {
+                    return Err(CalibrationError::CorruptCache {
+                        path: path.to_path_buf(),
+                        line: line_no,
+                        reason: "spoilt width does not match measured widths",
+                    });
+                }
                 fusion_buckets.push(AttentionFusionBucket {
                     rows,
                     flash_standard_us: req_f64(&f, "std_us", path, line_no)?,
@@ -1301,17 +1402,20 @@ fn parse_calibration_cache(
                     qkv_separate_us: req_f64(&f, "qkv_s_us", path, line_no)?,
                     qkv_fused_wins: req_bool(&f, "qkv_wins", path, line_no)?,
                     gate_up_narrow: (
-                        req_u32(&f, "gun_w", path, line_no)?,
+                        gun_w,
                         req_f64(&f, "gun_f", path, line_no)?,
                         req_f64(&f, "gun_s", path, line_no)?,
                     ),
                     gate_up_wide: (
-                        req_u32(&f, "guw_w", path, line_no)?,
+                        guw_w,
                         req_f64(&f, "guw_f", path, line_no)?,
                         req_f64(&f, "guw_s", path, line_no)?,
                     ),
                     gate_up_xwide,
                     gate_up_max_fuse_width,
+                    flash_spoilt,
+                    qkv_spoilt,
+                    gate_up_spoilt_widths,
                 });
             }
             "multi_card" => {
@@ -1331,6 +1435,9 @@ fn parse_calibration_cache(
                     exchange_1mb_max_us: req_f64(&f, "m1m_max", path, line_no)?,
                     exchange_1mb_gbps: req_f64(&f, "m1m_gbps", path, line_no)?,
                     verified: req_bool(&f, "verified", path, line_no)?,
+                    bidirectional: req_bool(&f, "bidirectional", path, line_no)?,
+                    mappable_primary_buffers: req_bool(&f, "mappable_primary", path, line_no)?,
+                    spin_poll_us: req_opt_f64(&f, "spin_poll_us", path, line_no)?,
                 });
             }
             _ => {
@@ -1362,14 +1469,35 @@ fn parse_calibration_cache(
     if !fusion_buckets.iter().map(|b| b.rows).eq(FUSION_ROW_BUCKETS) {
         return Err(missing("missing, duplicate, or unordered fusion buckets"));
     }
-    if !gate_up_rules.keys().copied().eq(FUSION_ROW_BUCKETS) {
-        return Err(missing("invalid GateUp rule coverage"));
-    }
-    if fusion_buckets
-        .iter()
-        .any(|b| gate_up_rules.get(&b.rows) != Some(&b.gate_up_max_fuse_width))
+    if gate_up_rules
+        .keys()
+        .any(|r| !FUSION_ROW_BUCKETS.contains(r))
     {
-        return Err(missing("GateUp rule disagrees with fusion bucket"));
+        return Err(missing("unknown GateUp rule row bucket"));
+    }
+    for b in &fusion_buckets {
+        match gate_up_rules.get(&b.rows) {
+            Some(&rule_w) => {
+                if !b.gate_up_spoilt_widths.is_empty() || rule_w != b.gate_up_max_fuse_width {
+                    return Err(missing("GateUp rule disagrees with fusion bucket"));
+                }
+            }
+            None => {
+                if b.gate_up_spoilt_widths.is_empty() {
+                    return Err(missing("missing GateUp rule for clean fusion bucket"));
+                }
+            }
+        }
+    }
+    if let Some(Some(min_rows)) = qkv_fuse_min_rows {
+        if !fusion_buckets
+            .iter()
+            .any(|b| b.rows == min_rows && !b.qkv_spoilt && b.qkv_fused_wins)
+        {
+            return Err(missing(
+                "qkv_fuse_min_rows references invalid or spoilt bucket",
+            ));
+        }
     }
     if matrix_buckets.iter().any(|b| {
         !b.verified
@@ -1613,6 +1741,7 @@ pub fn calibrate_hardware(
                                     && ex.card_a == expected_card_a
                                     && ex.card_b == expected_card_b
                                     && ex.distinct_devices == expected_distinct
+                                    && ex.bidirectional == options.bidirectional_exchange
                                     && ex.iterations >= options.exchange_iters
                                     && ex.warmup_iterations == EXCHANGE_WARMUP_ITERS
                             });
@@ -1625,8 +1754,12 @@ pub fn calibrate_hardware(
                         }
                         // Probes 1 to 4 were cached; run Probe 5 for this peer and update cache.
                         let started = Instant::now();
-                        let exchange =
-                            probe_multi_card_exchange(rank_a, peer, options.exchange_iters)?;
+                        let exchange = probe_multi_card_exchange_with_mode(
+                            rank_a,
+                            peer,
+                            options.exchange_iters,
+                            options.bidirectional_exchange,
+                        )?;
                         cached.multi_card_exchange = Some(exchange);
                         cached.calibration_seconds += started.elapsed().as_secs_f64();
                         persist_cache(path, &cached, explicit_cache)?;
@@ -1647,10 +1780,11 @@ pub fn calibrate_hardware(
     let decode_skinny = probe_decode_skinny(ctx, engine)?;
     let attention_fusion = probe_attention_and_fusion(ctx, engine)?;
     let multi_card_exchange = match rank_b {
-        Some(peer) => Some(probe_multi_card_exchange(
+        Some(peer) => Some(probe_multi_card_exchange_with_mode(
             rank_a,
             peer,
             options.exchange_iters,
+            options.bidirectional_exchange,
         )?),
         None => None,
     };
@@ -1700,6 +1834,174 @@ fn persist_cache(
 // ---------------------------------------------------------------------------
 // Shared timing and deterministic host helpers
 // ---------------------------------------------------------------------------
+
+/// Runs `rounds` interleaved round-robin passes over `num_candidates`
+/// timings, visiting candidates in rotated order `(round + i) % num_candidates`
+/// each round, and returns the median timing per candidate.
+///
+/// # Errors
+/// Returns [`CalibrationError::InvalidInput`] if `rounds == 0`, propagates any
+/// error from `time_one`, or returns [`CalibrationError::Kernel`] on non-finite
+/// or non-positive samples.
+pub fn select_interleaved_medians(
+    num_candidates: usize,
+    rounds: usize,
+    mut time_one: impl FnMut(usize) -> Result<f64, CalibrationError>,
+) -> Result<Vec<f64>, CalibrationError> {
+    if rounds == 0 {
+        return Err(CalibrationError::InvalidInput(
+            "interleaved rounds must be positive".into(),
+        ));
+    }
+    if num_candidates == 0 {
+        return Ok(Vec::new());
+    }
+    let mut samples = vec![Vec::with_capacity(rounds); num_candidates];
+    for round in 0..rounds {
+        for i in 0..num_candidates {
+            let idx = (round + i) % num_candidates;
+            let us = time_one(idx)?;
+            if !us.is_finite() || us <= 0.0 {
+                return Err(CalibrationError::Kernel(
+                    "invalid interleaved timing measurement".into(),
+                ));
+            }
+            samples[idx].push(us);
+        }
+    }
+    let mut medians = Vec::with_capacity(num_candidates);
+    for cand_samples in &samples {
+        let (_, median, _, _) = latency_stats(cand_samples).ok_or_else(|| {
+            CalibrationError::Kernel("failed to compute interleaved median".into())
+        })?;
+        medians.push(median);
+    }
+    Ok(medians)
+}
+
+/// Times `num_candidates` closures over [`INTERLEAVED_ROUNDS`] rotated
+/// round-robin turns (`(round + i) % n`), executing `iters` dispatches per
+/// turn, and returns the median time per dispatch in microseconds for each
+/// candidate.
+fn measure_interleaved_us(
+    ctx: &WgpuContext,
+    num_candidates: usize,
+    iters: usize,
+    mut run_one: impl FnMut(usize) -> Result<(), CalibrationError>,
+) -> Result<Vec<f64>, CalibrationError> {
+    select_interleaved_medians(num_candidates, INTERLEAVED_ROUNDS, |idx| {
+        let secs = measure_gpu_seconds(ctx, || {
+            for _ in 0..iters {
+                run_one(idx)?;
+            }
+            Ok(())
+        })?;
+        Ok((secs / iters as f64) * 1e6)
+    })
+}
+
+/// Checks monotone non-decreasing timings across strictly ascending row sizes.
+///
+/// Given `(size, median_us)` pairs sorted in ascending `size` order (e.g.
+/// `[(256, t256), (512, t512), (1024, t1024)]`), returns every smaller `size`
+/// whose median time is strictly greater than the median time of the next
+/// larger size (`t_small > t_large`).
+#[must_use]
+pub fn detect_spoilt_buckets(series: &[(u32, f64)]) -> Vec<u32> {
+    let mut spoilt = Vec::new();
+    for pair in series.windows(2) {
+        let (m_small, t_small) = pair[0];
+        let (m_large, t_large) = pair[1];
+        if m_small < m_large && t_small.is_finite() && t_large.is_finite() && t_small > t_large {
+            spoilt.push(m_small);
+        }
+    }
+    spoilt
+}
+
+/// Checks monotonicity across ascending `rows` (largest pair downward),
+/// re-measuring any violating `(small_idx, ref_idx)` pair once via
+/// `remeasure_pair`. Persistently violating buckets are flagged `true` and
+/// skipped as reference points for smaller buckets.
+fn resolve_spoilt_series(
+    rows: &[u32],
+    timings: &mut [f64],
+    mut remeasure_pair: impl FnMut(usize, usize) -> Result<(f64, f64), CalibrationError>,
+) -> Result<(Vec<bool>, usize), CalibrationError> {
+    let n = rows.len();
+    let mut spoilt = vec![false; n];
+    let mut remeasures = 0usize;
+    if n < 2 {
+        return Ok((spoilt, remeasures));
+    }
+    let mut ref_idx = n - 1;
+    for small_idx in (0..n - 1).rev() {
+        if !detect_spoilt_buckets(&[
+            (rows[small_idx], timings[small_idx]),
+            (rows[ref_idx], timings[ref_idx]),
+        ])
+        .is_empty()
+        {
+            remeasures += 1;
+            let (fresh_small, fresh_large) = remeasure_pair(small_idx, ref_idx)?;
+            timings[small_idx] = timings[small_idx].min(fresh_small);
+            timings[ref_idx] = timings[ref_idx].min(fresh_large);
+            if !detect_spoilt_buckets(&[
+                (rows[small_idx], timings[small_idx]),
+                (rows[ref_idx], timings[ref_idx]),
+            ])
+            .is_empty()
+            {
+                spoilt[small_idx] = true;
+                continue;
+            }
+        }
+        ref_idx = small_idx;
+    }
+    Ok((spoilt, remeasures))
+}
+
+/// Pairwise variant of [`resolve_spoilt_series`] for `(fused_us, separate_us)`
+/// timing pairs: a bucket is spoilt if either its fused or separate median
+/// strictly exceeds the next larger non-spoilt bucket's corresponding median.
+fn resolve_spoilt_pairs(
+    rows: &[u32],
+    timings: &mut [(f64, f64)],
+    mut remeasure_pair: impl FnMut(usize, usize) -> Result<((f64, f64), (f64, f64)), CalibrationError>,
+) -> Result<(Vec<bool>, usize), CalibrationError> {
+    let n = rows.len();
+    let mut spoilt = vec![false; n];
+    let mut remeasures = 0usize;
+    if n < 2 {
+        return Ok((spoilt, remeasures));
+    }
+    let mut ref_idx = n - 1;
+    for small_idx in (0..n - 1).rev() {
+        let pair_spoilt = |s: (f64, f64), l: (f64, f64)| {
+            !detect_spoilt_buckets(&[(rows[small_idx], s.0), (rows[ref_idx], l.0)]).is_empty()
+                || !detect_spoilt_buckets(&[(rows[small_idx], s.1), (rows[ref_idx], l.1)])
+                    .is_empty()
+        };
+        if pair_spoilt(timings[small_idx], timings[ref_idx]) {
+            remeasures += 1;
+            let (fresh_small, fresh_large) = remeasure_pair(small_idx, ref_idx)?;
+            timings[small_idx] = (
+                timings[small_idx].0.min(fresh_small.0),
+                timings[small_idx].1.min(fresh_small.1),
+            );
+            timings[ref_idx] = (
+                timings[ref_idx].0.min(fresh_large.0),
+                timings[ref_idx].1.min(fresh_large.1),
+            );
+            if pair_spoilt(timings[small_idx], timings[ref_idx]) {
+                spoilt[small_idx] = true;
+                continue;
+            }
+        }
+        ref_idx = small_idx;
+    }
+    Ok((spoilt, remeasures))
+}
 
 /// Measures elapsed synchronized wall seconds for GPU work encoded by `f`
 /// so all candidates in a bucket share one clock source.
@@ -2293,9 +2595,11 @@ fn build_matrix_candidates(
 }
 
 /// Probe 2: pre-warms matmul candidates, times all usable tiles and K-splits
-/// across `[64, 256, 512, 1024]`, records the diagnostic streaming-bandwidth
-/// traffic estimate, and verifies every winner on a fresh NaN-poisoned buffer
-/// against an exact `f64` host matmul within `1e-3 + 1e-4 * |want|`.
+/// across `[64, 256, 512, 1024]` using rotated interleaved turns, re-measures
+/// any non-monotonic `(kernel, split)` pairs across row sizes, records the
+/// diagnostic streaming-bandwidth traffic estimate, and verifies every winner
+/// on a fresh NaN-poisoned buffer against an exact `f64` host matmul within
+/// `1e-3 + 1e-4 * |want|`.
 ///
 /// # Errors
 /// Returns [`CalibrationError`] if no candidate passes `f64` parity verification
@@ -2305,6 +2609,16 @@ pub fn probe_matrix_cores(
     engine: &ComputeEngine,
     roofline: &MemoryRoofline,
 ) -> Result<MatrixCoresCalibration, CalibrationError> {
+    struct MatrixBucketState {
+        m: u32,
+        a_host: Vec<f32>,
+        a_tensor: UnifiedTensor,
+        out_tensor: UnifiedTensor,
+        usable: Vec<MatmulCandidate>,
+        times_us: Vec<f64>,
+        spoilt_flags: Vec<bool>,
+    }
+
     let software = ctx.profile().is_software();
     let (k, n): (u32, u32) = if software { (128, 128) } else { (1024, 1024) };
     let timing_iters: usize = if software { 2 } else { 4 };
@@ -2314,9 +2628,7 @@ pub fn probe_matrix_cores(
     UnifiedTensor::round_through_f16(&mut b_host);
     let b_tensor = UnifiedTensor::from_f32_as_f16(ctx, &b_host, &[k as usize, n as usize]);
 
-    let mut buckets = Vec::with_capacity(MATRIX_CORE_ROW_BUCKETS.len());
-    let mut peak_tflops = 0.0f64;
-
+    let mut states = Vec::with_capacity(MATRIX_CORE_ROW_BUCKETS.len());
     for (bucket_idx, &m) in MATRIX_CORE_ROW_BUCKETS.iter().enumerate() {
         let mut a_host = deterministic_vec((m * k) as usize, 100 + bucket_idx as u64);
         UnifiedTensor::round_through_f16(&mut a_host);
@@ -2347,30 +2659,91 @@ pub fn probe_matrix_cores(
             )));
         }
 
-        let base_sol_us = sol_matmul_lower_bound_us(m, k, n, 1, roofline.vram_gbps);
-        let mut timed_results: Vec<(usize, f64)> = Vec::new();
-        let pruned_count = 0usize;
+        let times_us = measure_interleaved_us(ctx, usable.len(), timing_iters, |idx| {
+            usable[idx]
+                .dispatch(ctx, engine, &a_tensor, &b_tensor, &out_tensor)
+                .map_err(CalibrationError::Kernel)
+        })?;
+        let spoilt_flags = vec![false; usable.len()];
+        states.push(MatrixBucketState {
+            m,
+            a_host,
+            a_tensor,
+            out_tensor,
+            usable,
+            times_us,
+            spoilt_flags,
+        });
+    }
 
-        for (idx, cand) in usable.iter().enumerate() {
-            let secs = measure_gpu_seconds(ctx, || {
-                for _ in 0..timing_iters {
-                    cand.dispatch(ctx, engine, &a_tensor, &b_tensor, &out_tensor)
-                        .map_err(CalibrationError::Kernel)?;
-                }
-                Ok(())
-            })?;
-            let per_iter_us = (secs / timing_iters as f64) * 1e6;
-            timed_results.push((idx, per_iter_us));
+    // Cross-size monotonicity check across M = 64 < 256 < 512 < 1024 for each (kernel, split).
+    let mut keys: Vec<(String, u32)> = Vec::new();
+    for state in &states {
+        for cand in &state.usable {
+            let key = (cand.name().to_owned(), cand.split());
+            if !keys.contains(&key) {
+                keys.push(key);
+            }
         }
+    }
+    for (name, split) in &keys {
+        let present: Vec<(usize, usize)> = states
+            .iter()
+            .enumerate()
+            .filter_map(|(bi, st)| {
+                st.usable
+                    .iter()
+                    .position(|c| c.name() == name.as_str() && c.split() == *split)
+                    .map(|ci| (bi, ci))
+            })
+            .collect();
+        if present.len() < 2 {
+            continue;
+        }
+        let rows: Vec<u32> = present.iter().map(|&(bi, _)| states[bi].m).collect();
+        let mut series: Vec<f64> = present
+            .iter()
+            .map(|&(bi, ci)| states[bi].times_us[ci])
+            .collect();
+        let (spoilt, _) = resolve_spoilt_series(&rows, &mut series, |s, l| {
+            let (bs, cs) = present[s];
+            let (bl, cl) = present[l];
+            let pair = measure_interleaved_us(ctx, 2, timing_iters, |idx| {
+                let (bi, ci) = if idx == 0 { (bs, cs) } else { (bl, cl) };
+                let st = &states[bi];
+                st.usable[ci]
+                    .dispatch(ctx, engine, &st.a_tensor, &b_tensor, &st.out_tensor)
+                    .map_err(CalibrationError::Kernel)
+            })?;
+            Ok((pair[0], pair[1]))
+        })?;
+        for ((&(bi, ci), &t), &sp) in present.iter().zip(&series).zip(&spoilt) {
+            states[bi].times_us[ci] = t;
+            states[bi].spoilt_flags[ci] = sp;
+        }
+    }
 
-        timed_results.sort_by(|a, b| a.1.total_cmp(&b.1));
+    let mut buckets = Vec::with_capacity(states.len());
+    let mut peak_tflops = 0.0f64;
 
-        // Verify candidates in fastest-first order into a fresh NaN-poisoned output.
+    for state in states {
+        let base_sol_us = sol_matmul_lower_bound_us(state.m, k, n, 1, roofline.vram_gbps);
+        let mut order: Vec<(usize, f64, bool)> = state
+            .times_us
+            .iter()
+            .copied()
+            .zip(state.spoilt_flags.iter().copied())
+            .enumerate()
+            .map(|(idx, (t, sp))| (idx, t, sp))
+            .collect();
+        // Prefer non-spoilt candidates in fastest-first order.
+        order.sort_by(|a, b| a.2.cmp(&b.2).then_with(|| a.1.total_cmp(&b.1)));
+
         let mut admitted: Option<MatmulBucketResult> = None;
-        for (idx, time_us) in &timed_results {
-            let cand = &usable[*idx];
-            let out_tensor = poisoned_output(ctx, m, n)?;
-            if let Err(why) = cand.dispatch(ctx, engine, &a_tensor, &b_tensor, &out_tensor) {
+        for (idx, time_us, spoilt) in &order {
+            let cand = &state.usable[*idx];
+            let out_tensor = poisoned_output(ctx, state.m, n)?;
+            if let Err(why) = cand.dispatch(ctx, engine, &state.a_tensor, &b_tensor, &out_tensor) {
                 log::warn!(
                     "matrix core candidate {} split {} failed verification dispatch: {why}",
                     cand.name(),
@@ -2381,19 +2754,19 @@ pub fn probe_matrix_cores(
             let got = pollster::block_on(out_tensor.to_vec(ctx))?;
             let parity = verify_matmul_f64(
                 &got,
-                &a_host,
+                &state.a_host,
                 &b_host,
-                (m as usize, k as usize, n as usize),
+                (state.m as usize, k as usize, n as usize),
                 false,
             );
             if parity.passed {
-                let flops = 2.0 * f64::from(m) * f64::from(k) * f64::from(n);
+                let flops = 2.0 * f64::from(state.m) * f64::from(k) * f64::from(n);
                 let tflops = flops / (*time_us * 1e6);
                 if tflops > peak_tflops {
                     peak_tflops = tflops;
                 }
                 admitted = Some(MatmulBucketResult {
-                    m_bucket: m,
+                    m_bucket: state.m,
                     k,
                     n,
                     winning_kernel: cand.name().to_owned(),
@@ -2401,17 +2774,19 @@ pub fn probe_matrix_cores(
                     time_us: *time_us,
                     achieved_tflops: tflops,
                     sol_lower_bound_us: base_sol_us,
-                    candidates_timed: timed_results.len(),
-                    candidates_pruned: pruned_count,
+                    candidates_timed: order.len(),
+                    candidates_pruned: 0,
                     max_abs_err: parity.max_abs_err,
                     verified: true,
+                    spoilt: *spoilt,
                 });
                 break;
             }
             log::warn!(
-                "rejecting matmul candidate {} split {} at M={m}: max_abs_err {:.3e} > tol {:.3e}",
+                "rejecting matmul candidate {} split {} at M={}: max_abs_err {:.3e} > tol {:.3e}",
                 cand.name(),
                 cand.split(),
+                state.m,
                 parity.max_abs_err,
                 parity.worst_allowed_err
             );
@@ -2419,7 +2794,8 @@ pub fn probe_matrix_cores(
 
         let winner = admitted.ok_or_else(|| {
             CalibrationError::VerificationFailed(format!(
-                "no matmul candidate passed f64 parity gate at M={m}"
+                "no matmul candidate passed f64 parity gate at M={}",
+                state.m
             ))
         })?;
         buckets.push(winner);
@@ -2456,9 +2832,10 @@ fn check_decode_output(
 }
 
 /// Probe 3: times single-token and small-batch (`M = 1, 4, 16`) matvec kernels
-/// (`wide` vs `single` vs `q8`/`q4` where available), verifies each candidate
-/// into a fresh NaN-poisoned output buffer, and records winning decode modes
-/// and effective GB/s per shape bucket.
+/// (`wide` vs `single` vs `q8`/`q4` where available) using rotated interleaved
+/// turns, checks monotonicity across `M = 1 < 4 < 16` with single re-measurement,
+/// verifies each candidate into a fresh NaN-poisoned output buffer, and records
+/// winning decode modes and effective GB/s per shape bucket.
 ///
 /// # Errors
 /// Returns [`CalibrationError`] on GPU execution, verification, or quantization failure.
@@ -2466,6 +2843,30 @@ pub fn probe_decode_skinny(
     ctx: &WgpuContext,
     engine: &ComputeEngine,
 ) -> Result<DecodeSkinnyCalibration, CalibrationError> {
+    #[derive(Clone, Copy)]
+    enum DecodeKind {
+        F16(MatmulPath),
+        Q8,
+        Q4,
+    }
+
+    struct DecodeCandState {
+        mode: String,
+        dtype: String,
+        kind: DecodeKind,
+        out: UnifiedTensor,
+        bytes: f64,
+        time_us: f64,
+        effective_gbps: f64,
+        spoilt: bool,
+    }
+
+    struct DecodeBucketState {
+        m: u32,
+        a: UnifiedTensor,
+        cands: Vec<DecodeCandState>,
+    }
+
     let software = ctx.profile().is_software();
     let (k, n): (u32, u32) = if software { (256, 512) } else { (2048, 4096) };
     let iters: usize = if software { 3 } else { 12 };
@@ -2485,149 +2886,239 @@ pub fn probe_decode_skinny(
         None
     };
 
-    let mut buckets = Vec::with_capacity(3);
-    let mut preferred_m1_f16_mode = "single".to_owned();
+    let dispatch_decode = |kind: DecodeKind,
+                           a: &UnifiedTensor,
+                           out: &UnifiedTensor|
+     -> Result<(), CalibrationError> {
+        match kind {
+            DecodeKind::F16(path) => engine
+                .matmul_with_path(ctx, false, a, &w_f16, out, path)
+                .map(|_| ())
+                .map_err(CalibrationError::Kernel),
+            DecodeKind::Q8 => {
+                let q8_tensor = w_q8
+                    .as_ref()
+                    .ok_or_else(|| CalibrationError::Kernel("q8 tensor unavailable".into()))?;
+                engine.matmul_q8b(ctx, a, q8_tensor, out);
+                Ok(())
+            }
+            DecodeKind::Q4 => {
+                engine.matmul_q4b(ctx, a, &w_q4, out);
+                Ok(())
+            }
+        }
+    };
 
+    let mut states = Vec::with_capacity(3);
     for &m in &[1u32, 4, 16] {
         let a_host = deterministic_vec((m * k) as usize, 600 + u64::from(m));
         let a = UnifiedTensor::new(ctx, &a_host, &[m as usize, k as usize]);
 
-        let mut candidates = Vec::new();
-
-        // Helper closure to warm up, time, and verify one candidate on a fresh poisoned output.
-        let mut try_f16_path = |mode: &str, path: MatmulPath| -> Result<(), CalibrationError> {
-            let out = UnifiedTensor::empty(ctx, &[m as usize, n as usize]);
-            match engine.matmul_with_path(ctx, false, &a, &w_f16, &out, path) {
-                Ok(_) => {}
-                Err(why) => {
-                    log::trace!("probe_decode_skinny skipping {mode} at M={m}: {why}");
-                    return Ok(());
-                }
-            }
-            ctx.try_synchronize()?;
-            let secs = measure_gpu_seconds(ctx, || {
-                for _ in 0..iters {
-                    engine
-                        .matmul_with_path(ctx, false, &a, &w_f16, &out, path)
-                        .map_err(CalibrationError::Kernel)?;
-                }
-                Ok(())
-            })?;
-            let verify_out = poisoned_output(ctx, m, n)?;
-            engine
-                .matmul_with_path(ctx, false, &a, &w_f16, &verify_out, path)
-                .map_err(CalibrationError::Kernel)?;
-            check_decode_output(ctx, &verify_out, m, n)?;
-            let time_us = (secs / iters as f64) * 1e6;
-            let bytes =
-                (u64::from(m * k) * 4 + w_f16.size_in_bytes() + u64::from(m * n) * 4) as f64;
-            let effective_gbps = (bytes * (iters as f64)) / (secs * 1e9);
-            candidates.push(DecodeKernelTiming {
-                mode: mode.to_owned(),
-                dtype: "f16".to_owned(),
-                time_us,
-                effective_gbps,
-            });
-            Ok(())
-        };
-
+        let mut specs: Vec<(&str, &str, DecodeKind, u64)> = Vec::new();
         if m == 1 {
-            try_f16_path("wide", MatmulPath::DecodeMatvecWide { cols: 64, rows: 8 })?;
-            try_f16_path(
+            specs.push((
+                "wide",
+                "f16",
+                DecodeKind::F16(MatmulPath::DecodeMatvecWide { cols: 64, rows: 8 }),
+                w_f16.size_in_bytes(),
+            ));
+            specs.push((
                 "wide_32",
-                MatmulPath::DecodeMatvecWide { cols: 32, rows: 8 },
-            )?;
-            try_f16_path("single", MatmulPath::DecodeMatvec { subgroup: false })?;
+                "f16",
+                DecodeKind::F16(MatmulPath::DecodeMatvecWide { cols: 32, rows: 8 }),
+                w_f16.size_in_bytes(),
+            ));
+            specs.push((
+                "single",
+                "f16",
+                DecodeKind::F16(MatmulPath::DecodeMatvec { subgroup: false }),
+                w_f16.size_in_bytes(),
+            ));
             if ctx.profile().fixed_subgroup_size.is_some() {
-                try_f16_path(
+                specs.push((
                     "single_subgroup",
-                    MatmulPath::DecodeMatvec { subgroup: true },
-                )?;
+                    "f16",
+                    DecodeKind::F16(MatmulPath::DecodeMatvec { subgroup: true }),
+                    w_f16.size_in_bytes(),
+                ));
             }
         } else if m == 4 {
-            try_f16_path(
+            specs.push((
                 "multirow",
-                MatmulPath::MultiRow {
+                "f16",
+                DecodeKind::F16(MatmulPath::MultiRow {
                     cols: None,
                     rows: None,
-                },
-            )?;
-            try_f16_path("auto_f16", MatmulPath::Auto)?;
-            try_f16_path("previous_f16", MatmulPath::Previous)?;
+                }),
+                w_f16.size_in_bytes(),
+            ));
+            specs.push((
+                "auto_f16",
+                "f16",
+                DecodeKind::F16(MatmulPath::Auto),
+                w_f16.size_in_bytes(),
+            ));
+            specs.push((
+                "previous_f16",
+                "f16",
+                DecodeKind::F16(MatmulPath::Previous),
+                w_f16.size_in_bytes(),
+            ));
         } else {
-            try_f16_path(
+            specs.push((
                 "small_m",
-                MatmulPath::SmallM {
+                "f16",
+                DecodeKind::F16(MatmulPath::SmallM {
                     tile: None,
                     split: None,
-                },
-            )?;
-            try_f16_path("auto_f16", MatmulPath::Auto)?;
-            try_f16_path("previous_f16", MatmulPath::Previous)?;
+                }),
+                w_f16.size_in_bytes(),
+            ));
+            specs.push((
+                "auto_f16",
+                "f16",
+                DecodeKind::F16(MatmulPath::Auto),
+                w_f16.size_in_bytes(),
+            ));
+            specs.push((
+                "previous_f16",
+                "f16",
+                DecodeKind::F16(MatmulPath::Previous),
+                w_f16.size_in_bytes(),
+            ));
         }
-
-        // Q8 decode timing when supported on this device.
         if let Some(q8_tensor) = &w_q8 {
+            specs.push(("q8", "q8", DecodeKind::Q8, q8_tensor.size_in_bytes()));
+        }
+        specs.push(("q4", "q4", DecodeKind::Q4, w_q4.size_in_bytes()));
+
+        let mut cands = Vec::with_capacity(specs.len());
+        for (mode, dtype, kind, weight_bytes) in specs {
             let out = UnifiedTensor::empty(ctx, &[m as usize, n as usize]);
-            engine.matmul_q8b(ctx, &a, q8_tensor, &out);
-            ctx.try_synchronize()?;
-            let secs = measure_gpu_seconds(ctx, || {
-                for _ in 0..iters {
-                    engine.matmul_q8b(ctx, &a, q8_tensor, &out);
+            if let Err(err) = dispatch_decode(kind, &a, &out) {
+                if matches!(kind, DecodeKind::F16(_)) {
+                    log::trace!("probe_decode_skinny skipping {mode} at M={m}: {err}");
+                    continue;
                 }
-                Ok(())
-            })?;
+                return Err(err);
+            }
             let verify_out = poisoned_output(ctx, m, n)?;
-            engine.matmul_q8b(ctx, &a, q8_tensor, &verify_out);
+            dispatch_decode(kind, &a, &verify_out)?;
             check_decode_output(ctx, &verify_out, m, n)?;
-            let time_us = (secs / iters as f64) * 1e6;
-            let bytes =
-                (u64::from(m * k) * 4 + q8_tensor.size_in_bytes() + u64::from(m * n) * 4) as f64;
-            let effective_gbps = (bytes * (iters as f64)) / (secs * 1e9);
-            candidates.push(DecodeKernelTiming {
-                mode: "q8".to_owned(),
-                dtype: "q8".to_owned(),
-                time_us,
-                effective_gbps,
+            let bytes = (u64::from(m * k) * 4 + weight_bytes + u64::from(m * n) * 4) as f64;
+            cands.push(DecodeCandState {
+                mode: mode.to_owned(),
+                dtype: dtype.to_owned(),
+                kind,
+                out,
+                bytes,
+                time_us: 0.0,
+                effective_gbps: 0.0,
+                spoilt: false,
             });
         }
-
-        // Q4 decode timing.
-        let q4_out = UnifiedTensor::empty(ctx, &[m as usize, n as usize]);
-        engine.matmul_q4b(ctx, &a, &w_q4, &q4_out);
         ctx.try_synchronize()?;
-        let q4_secs = measure_gpu_seconds(ctx, || {
-            for _ in 0..iters {
-                engine.matmul_q4b(ctx, &a, &w_q4, &q4_out);
-            }
-            Ok(())
-        })?;
-        let verify_q4 = poisoned_output(ctx, m, n)?;
-        engine.matmul_q4b(ctx, &a, &w_q4, &verify_q4);
-        check_decode_output(ctx, &verify_q4, m, n)?;
-        let q4_time_us = (q4_secs / iters as f64) * 1e6;
-        let q4_bytes = (u64::from(m * k) * 4 + w_q4.size_in_bytes() + u64::from(m * n) * 4) as f64;
-        let q4_gbps = (q4_bytes * (iters as f64)) / (q4_secs * 1e9);
-        candidates.push(DecodeKernelTiming {
-            mode: "q4".to_owned(),
-            dtype: "q4".to_owned(),
-            time_us: q4_time_us,
-            effective_gbps: q4_gbps,
-        });
 
+        if cands.is_empty() {
+            return Err(CalibrationError::Kernel(format!(
+                "no decode candidate ran at M={m}"
+            )));
+        }
+
+        let times = measure_interleaved_us(ctx, cands.len(), iters, |idx| {
+            dispatch_decode(cands[idx].kind, &a, &cands[idx].out)
+        })?;
+        for (cand, time_us) in cands.iter_mut().zip(times) {
+            cand.time_us = time_us;
+            cand.effective_gbps = cand.bytes / (time_us * 1e-6 * 1e9);
+        }
+
+        states.push(DecodeBucketState { m, a, cands });
+    }
+
+    // Cross-size monotonicity check across M = 1 < 4 < 16 for matching modes.
+    let mut modes: Vec<String> = Vec::new();
+    for st in &states {
+        for c in &st.cands {
+            if !modes.contains(&c.mode) {
+                modes.push(c.mode.clone());
+            }
+        }
+    }
+    for mode in &modes {
+        let present: Vec<(usize, usize)> = states
+            .iter()
+            .enumerate()
+            .filter_map(|(bi, st)| {
+                st.cands
+                    .iter()
+                    .position(|c| c.mode == mode.as_str())
+                    .map(|ci| (bi, ci))
+            })
+            .collect();
+        if present.len() < 2 {
+            continue;
+        }
+        let rows: Vec<u32> = present.iter().map(|&(bi, _)| states[bi].m).collect();
+        let mut series: Vec<f64> = present
+            .iter()
+            .map(|&(bi, ci)| states[bi].cands[ci].time_us)
+            .collect();
+        let (spoilt, _) = resolve_spoilt_series(&rows, &mut series, |s, l| {
+            let (bs, cs) = present[s];
+            let (bl, cl) = present[l];
+            let pair = measure_interleaved_us(ctx, 2, iters, |idx| {
+                let (bi, ci) = if idx == 0 { (bs, cs) } else { (bl, cl) };
+                let st = &states[bi];
+                dispatch_decode(st.cands[ci].kind, &st.a, &st.cands[ci].out)
+            })?;
+            Ok((pair[0], pair[1]))
+        })?;
+        for ((&(bi, ci), &t), &sp) in present.iter().zip(&series).zip(&spoilt) {
+            let cand = &mut states[bi].cands[ci];
+            cand.time_us = t;
+            cand.effective_gbps = cand.bytes / (t * 1e-6 * 1e9);
+            cand.spoilt = sp;
+        }
+    }
+
+    let mut buckets = Vec::with_capacity(states.len());
+    let mut preferred_m1_f16_mode = "single".to_owned();
+    for st in states {
+        let candidates: Vec<DecodeKernelTiming> = st
+            .cands
+            .into_iter()
+            .map(|c| DecodeKernelTiming {
+                mode: c.mode,
+                dtype: c.dtype,
+                time_us: c.time_us,
+                effective_gbps: c.effective_gbps,
+                spoilt: c.spoilt,
+            })
+            .collect();
         let best = candidates
             .iter()
-            .min_by(|x, y| x.time_us.total_cmp(&y.time_us))
-            .ok_or_else(|| CalibrationError::Kernel(format!("no decode candidate ran at M={m}")))?;
+            .min_by(|x, y| {
+                x.spoilt
+                    .cmp(&y.spoilt)
+                    .then_with(|| x.time_us.total_cmp(&y.time_us))
+            })
+            .ok_or_else(|| {
+                CalibrationError::Kernel(format!("no decode candidate ran at M={}", st.m))
+            })?;
         let best_f16 = candidates
             .iter()
             .filter(|c| c.dtype == "f16")
-            .min_by(|x, y| x.time_us.total_cmp(&y.time_us))
+            .min_by(|x, y| {
+                x.spoilt
+                    .cmp(&y.spoilt)
+                    .then_with(|| x.time_us.total_cmp(&y.time_us))
+            })
             .ok_or_else(|| {
-                CalibrationError::Kernel(format!("no usable f16 decode candidate at M={m}"))
+                CalibrationError::Kernel(format!("no usable f16 decode candidate at M={}", st.m))
             })?;
 
-        if m == 1 {
+        if st.m == 1 {
             preferred_m1_f16_mode = if best_f16.mode.starts_with("wide") {
                 "wide".to_owned()
             } else {
@@ -2636,7 +3127,7 @@ pub fn probe_decode_skinny(
         }
 
         buckets.push(DecodeBucketResult {
-            m,
+            m: st.m,
             k,
             n,
             winning_mode: best.mode.clone(),
@@ -2664,113 +3155,275 @@ fn fusion_beats_separate(fused_us: f64, separate_us: f64) -> bool {
     fused_us.is_finite() && separate_us.is_finite() && fused_us * FUSION_WIN_MARGIN < separate_us
 }
 
-fn median_of_three_us(
-    ctx: &WgpuContext,
-    iters: usize,
-    mut run: impl FnMut() -> Result<(), CalibrationError>,
-) -> Result<f64, CalibrationError> {
-    let mut samples = [0.0f64; 3];
-    for slot in &mut samples {
-        let secs = measure_gpu_seconds(ctx, || {
-            for _ in 0..iters {
-                run()?;
+/// Computes derived Probe 4 summary fields from finalized per-bucket timings.
+///
+/// Buckets flagged `flash_spoilt` are excluded from global `flash_rows` voting,
+/// buckets flagged `qkv_spoilt` are excluded from `qkv_fuse_min_rows` (and have
+/// `qkv_fused_wins` cleared), and any bucket with a non-empty
+/// `gate_up_spoilt_widths` list is omitted from `gate_up_fuse_max_width_by_rows`.
+fn finalize_attention_fusion(
+    mut buckets: Vec<AttentionFusionBucket>,
+) -> AttentionFusionCalibration {
+    let mut gate_up_fuse_max_width_by_rows = BTreeMap::new();
+    let mut qkv_fuse_min_rows: Option<u32> = None;
+    let mut votes_32 = 0usize;
+    let mut votes_64 = 0usize;
+    let mut votes_std = 0usize;
+
+    for bucket in &mut buckets {
+        bucket.gate_up_spoilt_widths.sort_unstable();
+        bucket.gate_up_spoilt_widths.dedup();
+
+        let mut best_flash_us = bucket.flash_standard_us;
+        let mut winning_flash_rows = 0u32;
+        if let Some(t32) = bucket.flash_coop_32_us {
+            if t32 < best_flash_us {
+                best_flash_us = t32;
+                winning_flash_rows = 32;
             }
-            Ok(())
-        })?;
-        *slot = (secs / iters as f64) * 1e6;
+        }
+        if let Some(t64) = bucket.flash_coop_64_us {
+            if t64 < best_flash_us {
+                winning_flash_rows = 64;
+            }
+        }
+        bucket.winning_flash_rows = winning_flash_rows;
+        if !bucket.flash_spoilt {
+            match winning_flash_rows {
+                32 => votes_32 += 1,
+                64 => votes_64 += 1,
+                _ => votes_std += 1,
+            }
+        }
+
+        if bucket.qkv_spoilt {
+            bucket.qkv_fused_wins = false;
+        } else {
+            bucket.qkv_fused_wins =
+                fusion_beats_separate(bucket.qkv_fused_us, bucket.qkv_separate_us);
+            if bucket.qkv_fused_wins && qkv_fuse_min_rows.is_none() {
+                qkv_fuse_min_rows = Some(bucket.rows);
+            }
+        }
+
+        // Do not stop at the first loss so non-monotonic widths are evaluated fully.
+        let mut max_w = 0u32;
+        for &(w, fused_us, sep_us) in [
+            Some(bucket.gate_up_narrow),
+            Some(bucket.gate_up_wide),
+            bucket.gate_up_xwide,
+        ]
+        .iter()
+        .flatten()
+        {
+            if !bucket.gate_up_spoilt_widths.contains(&w) && fusion_beats_separate(fused_us, sep_us)
+            {
+                max_w = w;
+            }
+        }
+        bucket.gate_up_max_fuse_width = max_w;
+        if bucket.gate_up_spoilt_widths.is_empty() {
+            gate_up_fuse_max_width_by_rows.insert(bucket.rows, max_w);
+        }
     }
-    samples.sort_by(f64::total_cmp);
-    Ok(samples[1])
+
+    let flash_rows = if votes_64 >= votes_32 && votes_64 > votes_std {
+        64
+    } else if votes_32 > votes_std {
+        32
+    } else {
+        0
+    };
+
+    AttentionFusionCalibration {
+        qkv_fuse_min_rows,
+        gate_up_fuse_max_width_by_rows,
+        flash_rows,
+        flash_coop_preferred: flash_rows > 0,
+        buckets,
+    }
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "times one GateUp width across separate and fused forward+backward passes"
-)]
-fn time_gate_up_width(
-    ctx: &WgpuContext,
-    engine: &ComputeEngine,
-    x: &UnifiedTensor,
-    rows_usize: usize,
-    hidden: usize,
-    inter: usize,
-    iters: usize,
-    wg: &UnifiedTensor,
-    wu: &UnifiedTensor,
-    wgu: &UnifiedTensor,
-) -> Result<(u32, f64, f64), CalibrationError> {
-    let width = 2 * inter;
-    let g_out = UnifiedTensor::empty(ctx, &[rows_usize, inter]);
-    let u_out = UnifiedTensor::empty(ctx, &[rows_usize, inter]);
-    let act_out = UnifiedTensor::empty(ctx, &[rows_usize, inter]);
-    let d_act = non_zero_gpu_tensor(ctx, &[rows_usize, inter], 850 + inter as u64, 0.25);
-    let dg = UnifiedTensor::empty(ctx, &[rows_usize, inter]);
-    let du = UnifiedTensor::empty(ctx, &[rows_usize, inter]);
-    let dx_sep = UnifiedTensor::empty(ctx, &[rows_usize, hidden]);
-    let dx_fused = UnifiedTensor::empty(ctx, &[rows_usize, hidden]);
+struct GateUpWork {
+    g_out: UnifiedTensor,
+    u_out: UnifiedTensor,
+    act_out: UnifiedTensor,
+    d_act: UnifiedTensor,
+    dg: UnifiedTensor,
+    du: UnifiedTensor,
+    dx_sep: UnifiedTensor,
+    dx_fused: UnifiedTensor,
+    packed_dgu: Option<UnifiedTensor>,
+}
 
-    let run_separate = || {
-        engine.matmul_f16b(ctx, x, wg, &g_out);
-        engine.matmul_f16b(ctx, x, wu, &u_out);
-        engine.silu_gate_fused(ctx, &g_out, &u_out, &act_out);
-        engine.silu_gate_backward(ctx, &g_out, &u_out, &d_act, &dg, &du);
-        engine.matmul_bt_f16b(ctx, &dg, wg, &dx_sep);
-        engine.matmul_bt_into(ctx, &du, wu, &dx_sep, Epilogue::ACCUMULATE);
-    };
-    run_separate();
-    ctx.try_synchronize()?;
-    let sep_us = median_of_three_us(ctx, iters, || {
-        run_separate();
-        Ok(())
-    })?;
+impl GateUpWork {
+    fn new(
+        ctx: &WgpuContext,
+        engine: &ComputeEngine,
+        rows_usize: usize,
+        hidden: usize,
+        inter: usize,
+    ) -> Self {
+        let width = 2 * inter;
+        let packs = engine.matmul_fused_takes_coop((rows_usize, width, hidden), true)
+            && ComputeEngine::pack_columns_fits(ctx, rows_usize, width);
+        Self {
+            g_out: UnifiedTensor::empty(ctx, &[rows_usize, inter]),
+            u_out: UnifiedTensor::empty(ctx, &[rows_usize, inter]),
+            act_out: UnifiedTensor::empty(ctx, &[rows_usize, inter]),
+            d_act: non_zero_gpu_tensor(ctx, &[rows_usize, inter], 850 + inter as u64, 0.25),
+            dg: UnifiedTensor::empty(ctx, &[rows_usize, inter]),
+            du: UnifiedTensor::empty(ctx, &[rows_usize, inter]),
+            dx_sep: UnifiedTensor::empty(ctx, &[rows_usize, hidden]),
+            dx_fused: UnifiedTensor::empty(ctx, &[rows_usize, hidden]),
+            packed_dgu: packs.then(|| UnifiedTensor::empty(ctx, &[rows_usize, width])),
+        }
+    }
 
-    let outs = [&g_out, &u_out];
-    let fwd_gu = FusedSpec {
-        a: FusedA::Plain(x),
-        b: wgu,
-        transposed_b: false,
-        out: FusedOut::Split {
-            outs: &outs,
-            bias: None,
-            alpha: 1.0,
-        },
-    };
-    let sources = [&dg, &du];
-    let packs = engine.matmul_fused_takes_coop((rows_usize, width, hidden), true)
-        && ComputeEngine::pack_columns_fits(ctx, rows_usize, width);
-    let packed_dgu = packs.then(|| UnifiedTensor::empty(ctx, &[rows_usize, width]));
+    fn run_separate(
+        &self,
+        ctx: &WgpuContext,
+        engine: &ComputeEngine,
+        x: &UnifiedTensor,
+        wg: &UnifiedTensor,
+        wu: &UnifiedTensor,
+    ) {
+        engine.matmul_f16b(ctx, x, wg, &self.g_out);
+        engine.matmul_f16b(ctx, x, wu, &self.u_out);
+        engine.silu_gate_fused(ctx, &self.g_out, &self.u_out, &self.act_out);
+        engine.silu_gate_backward(
+            ctx,
+            &self.g_out,
+            &self.u_out,
+            &self.d_act,
+            &self.dg,
+            &self.du,
+        );
+        engine.matmul_bt_f16b(ctx, &self.dg, wg, &self.dx_sep);
+        engine.matmul_bt_into(ctx, &self.du, wu, &self.dx_sep, Epilogue::ACCUMULATE);
+    }
 
-    let run_fused = || -> Result<(), CalibrationError> {
+    fn run_fused(
+        &self,
+        ctx: &WgpuContext,
+        engine: &ComputeEngine,
+        x: &UnifiedTensor,
+        wgu: &UnifiedTensor,
+    ) -> Result<(), CalibrationError> {
+        let outs = [&self.g_out, &self.u_out];
+        let fwd_gu = FusedSpec {
+            a: FusedA::Plain(x),
+            b: wgu,
+            transposed_b: false,
+            out: FusedOut::Split {
+                outs: &outs,
+                bias: None,
+                alpha: 1.0,
+            },
+        };
         engine
             .matmul_fused_into(ctx, &fwd_gu)
             .map_err(CalibrationError::Kernel)?;
-        engine.silu_gate_fused(ctx, &g_out, &u_out, &act_out);
-        engine.silu_gate_backward(ctx, &g_out, &u_out, &d_act, &dg, &du);
-        if let Some(packed) = &packed_dgu {
+        engine.silu_gate_fused(ctx, &self.g_out, &self.u_out, &self.act_out);
+        engine.silu_gate_backward(
+            ctx,
+            &self.g_out,
+            &self.u_out,
+            &self.d_act,
+            &self.dg,
+            &self.du,
+        );
+        let sources = [&self.dg, &self.du];
+        if let Some(packed) = &self.packed_dgu {
             engine
                 .pack_columns(ctx, &sources, packed)
                 .map_err(CalibrationError::Kernel)?;
         }
         let bwd_gu = FusedSpec {
-            a: packed_dgu
+            a: self
+                .packed_dgu
                 .as_ref()
                 .map_or(FusedA::Sources(&sources), FusedA::Plain),
             b: wgu,
             transposed_b: true,
             out: FusedOut::AlphaBeta {
-                out: &dx_fused,
+                out: &self.dx_fused,
                 epilogue: Epilogue::STORE,
             },
         };
         engine
             .matmul_fused_into(ctx, &bwd_gu)
             .map_err(CalibrationError::Kernel)
-    };
+    }
+}
 
-    run_fused()?;
-    ctx.try_synchronize()?;
-    let fused_us = median_of_three_us(ctx, iters, run_fused)?;
-    Ok((width as u32, fused_us, sep_us))
+type GateUpSeriesResult = (Vec<(u32, f64, f64)>, Vec<bool>);
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "times one GateUp width across all row buckets with interleaved turns and spoilt re-measurement"
+)]
+fn measure_gate_up_width_series(
+    ctx: &WgpuContext,
+    engine: &ComputeEngine,
+    rows_list: &[u32],
+    xs: &[UnifiedTensor],
+    hidden: usize,
+    inter: usize,
+    iters: usize,
+    wg: &UnifiedTensor,
+    wu: &UnifiedTensor,
+    wgu: &UnifiedTensor,
+) -> Result<GateUpSeriesResult, CalibrationError> {
+    let width = (2 * inter) as u32;
+    let mut pairs = Vec::with_capacity(rows_list.len());
+    for (&rows, x) in rows_list.iter().zip(xs) {
+        let work = GateUpWork::new(ctx, engine, rows as usize, hidden, inter);
+        work.run_separate(ctx, engine, x, wg, wu);
+        work.run_fused(ctx, engine, x, wgu)?;
+        ctx.try_synchronize()?;
+        let medians = measure_interleaved_us(ctx, 2, iters, |idx| {
+            if idx == 0 {
+                work.run_separate(ctx, engine, x, wg, wu);
+                Ok(())
+            } else {
+                work.run_fused(ctx, engine, x, wgu)
+            }
+        })?;
+        // `(fused_us, separate_us)`
+        pairs.push((medians[1], medians[0]));
+    }
+
+    let (spoilt, _) = resolve_spoilt_pairs(rows_list, &mut pairs, |small_idx, large_idx| {
+        let ws = GateUpWork::new(ctx, engine, rows_list[small_idx] as usize, hidden, inter);
+        let wl = GateUpWork::new(ctx, engine, rows_list[large_idx] as usize, hidden, inter);
+        let xs_s = &xs[small_idx];
+        let xs_l = &xs[large_idx];
+        ws.run_separate(ctx, engine, xs_s, wg, wu);
+        ws.run_fused(ctx, engine, xs_s, wgu)?;
+        wl.run_separate(ctx, engine, xs_l, wg, wu);
+        wl.run_fused(ctx, engine, xs_l, wgu)?;
+        ctx.try_synchronize()?;
+        let medians = measure_interleaved_us(ctx, 4, iters, |idx| match idx {
+            0 => {
+                ws.run_separate(ctx, engine, xs_s, wg, wu);
+                Ok(())
+            }
+            1 => ws.run_fused(ctx, engine, xs_s, wgu),
+            2 => {
+                wl.run_separate(ctx, engine, xs_l, wg, wu);
+                Ok(())
+            }
+            _ => wl.run_fused(ctx, engine, xs_l, wgu),
+        })?;
+        Ok(((medians[1], medians[0]), (medians[3], medians[2])))
+    })?;
+
+    let results = pairs
+        .into_iter()
+        .map(|(fused_us, sep_us)| (width, fused_us, sep_us))
+        .collect();
+    Ok((results, spoilt))
 }
 
 /// RAII guard restoring [`ComputeEngine`]'s flash-coop switch and raw row override.
@@ -2788,8 +3441,10 @@ impl Drop for FlashCoopGuard<'_> {
 }
 
 /// Probe 4: times Flash-Coop (`32` vs `64` rows) vs standard flash attention
-/// and fused vs separate `QKV` and `GateUp` projections across `[256, 512, 1024]`,
-/// recording row-dependent fusion rules (median of 3 samples, 3% margin).
+/// and fused vs separate `QKV` and `GateUp` projections across `[256, 512, 1024]`
+/// using rotated interleaved turns (`INTERLEAVED_ROUNDS`), checks cross-size
+/// monotonicity with single pair re-measurement, and omits persistently spoilt
+/// buckets from cached fusion overrides (3% margin).
 ///
 /// # Errors
 /// Returns [`CalibrationError`] on GPU execution or kernel dispatch failure.
@@ -2819,7 +3474,131 @@ pub fn probe_attention_and_fusion(
         && ctx.profile().max_storage_binding_size >= xwide_needed * 2
         && ctx.profile().max_buffer_size >= xwide_needed * 4;
 
-    // Shared f16 projection weights reused across the three row buckets.
+    let rows_list = &FUSION_ROW_BUCKETS;
+    let _guard = FlashCoopGuard {
+        engine,
+        was_active: engine.flash_coop_active(),
+        was_rows: engine.flash_rows_override(),
+    };
+
+    // 1. Attention: standard vs Flash-Coop 32 vs Flash-Coop 64 (interleaved per bucket).
+    let has_c32 = engine.flash_coop_available();
+    let has_c64 = has_c32 && engine.flash_coop_fragment() == 16;
+    let flash_bufs: Vec<(UnifiedTensor, UnifiedTensor, UnifiedTensor, UnifiedTensor)> = rows_list
+        .iter()
+        .map(|&rows| {
+            let rows_usize = rows as usize;
+            let attn_shape = [1, rows_usize, attn_heads, head_dim];
+            let attn_elems = rows_usize * attn_heads * head_dim;
+            let q = UnifiedTensor::new(ctx, &deterministic_vec(attn_elems, 801), &attn_shape);
+            let k = UnifiedTensor::new(ctx, &deterministic_vec(attn_elems, 802), &attn_shape);
+            let v = UnifiedTensor::new(ctx, &deterministic_vec(attn_elems, 803), &attn_shape);
+            let attn_out = UnifiedTensor::empty(ctx, &attn_shape);
+            (q, k, v, attn_out)
+        })
+        .collect();
+
+    let run_flash_mode = |bi: usize, mode_rows: u32| {
+        let (q, k, v, attn_out) = &flash_bufs[bi];
+        if mode_rows == 0 {
+            engine.set_flash_coop(false);
+        } else {
+            engine.set_flash_coop(true);
+            engine.set_flash_rows(mode_rows);
+        }
+        engine.flash_attention_v2(ctx, q, k, v, attn_out, true, 0.0, 0, None);
+    };
+
+    let mut flash_modes = vec![0u32];
+    if has_c32 {
+        flash_modes.push(32);
+    }
+    if has_c64 {
+        flash_modes.push(64);
+    }
+
+    let mut flash_std = vec![0.0f64; rows_list.len()];
+    let mut flash_c32: Vec<Option<f64>> = vec![None; rows_list.len()];
+    let mut flash_c64: Vec<Option<f64>> = vec![None; rows_list.len()];
+    let mut flash_spoilt = vec![false; rows_list.len()];
+
+    for bi in 0..rows_list.len() {
+        for &mode_rows in &flash_modes {
+            run_flash_mode(bi, mode_rows);
+        }
+        ctx.try_synchronize()?;
+        let medians = measure_interleaved_us(ctx, flash_modes.len(), iters, |idx| {
+            run_flash_mode(bi, flash_modes[idx]);
+            Ok(())
+        })?;
+        for (&mode_rows, &us) in flash_modes.iter().zip(&medians) {
+            match mode_rows {
+                0 => flash_std[bi] = us,
+                32 => flash_c32[bi] = Some(us),
+                64 => flash_c64[bi] = Some(us),
+                _ => {}
+            }
+        }
+    }
+
+    // Cross-size monotonicity check for each flash mode across 256 < 512 < 1024.
+    let (sp_std, _) = resolve_spoilt_series(rows_list, &mut flash_std, |s, l| {
+        let pair = measure_interleaved_us(ctx, 2, iters, |idx| {
+            run_flash_mode(if idx == 0 { s } else { l }, 0);
+            Ok(())
+        })?;
+        Ok((pair[0], pair[1]))
+    })?;
+    for (dst, sp) in flash_spoilt.iter_mut().zip(sp_std) {
+        *dst |= sp;
+    }
+    if has_c32 {
+        let mut series: Vec<f64> = flash_c32.iter().map(|v| v.unwrap_or(0.0)).collect();
+        let (sp_c32, _) = resolve_spoilt_series(rows_list, &mut series, |s, l| {
+            let pair = measure_interleaved_us(ctx, 2, iters, |idx| {
+                run_flash_mode(if idx == 0 { s } else { l }, 32);
+                Ok(())
+            })?;
+            Ok((pair[0], pair[1]))
+        })?;
+        for (slot, us) in flash_c32.iter_mut().zip(series) {
+            *slot = Some(us);
+        }
+        for (dst, sp) in flash_spoilt.iter_mut().zip(sp_c32) {
+            *dst |= sp;
+        }
+    }
+    if has_c64 {
+        let mut series: Vec<f64> = flash_c64.iter().map(|v| v.unwrap_or(0.0)).collect();
+        let (sp_c64, _) = resolve_spoilt_series(rows_list, &mut series, |s, l| {
+            let pair = measure_interleaved_us(ctx, 2, iters, |idx| {
+                run_flash_mode(if idx == 0 { s } else { l }, 64);
+                Ok(())
+            })?;
+            Ok((pair[0], pair[1]))
+        })?;
+        for (slot, us) in flash_c64.iter_mut().zip(series) {
+            *slot = Some(us);
+        }
+        for (dst, sp) in flash_spoilt.iter_mut().zip(sp_c64) {
+            *dst |= sp;
+        }
+    }
+    drop(flash_bufs);
+
+    // Shared activations `x` across the three row buckets.
+    let xs: Vec<UnifiedTensor> = rows_list
+        .iter()
+        .map(|&rows| {
+            UnifiedTensor::new(
+                ctx,
+                &deterministic_vec((rows as usize) * hidden, 810 + u64::from(rows)),
+                &[rows as usize, hidden],
+            )
+        })
+        .collect();
+
+    // 2. QKV: interleaved fused Split vs 3 separate projections + monotonicity check.
     let w_q = UnifiedTensor::from_f32_as_f16(
         ctx,
         &deterministic_vec(hidden * q_dim, 701),
@@ -2841,6 +3620,79 @@ pub fn probe_attention_and_fusion(
         &[hidden, qkv_width],
     );
 
+    let qkv_outs: Vec<(UnifiedTensor, UnifiedTensor, UnifiedTensor)> = rows_list
+        .iter()
+        .map(|&rows| {
+            let r = rows as usize;
+            (
+                UnifiedTensor::empty(ctx, &[r, q_dim]),
+                UnifiedTensor::empty(ctx, &[r, kv_dim]),
+                UnifiedTensor::empty(ctx, &[r, kv_dim]),
+            )
+        })
+        .collect();
+
+    let run_qkv_sep = |bi: usize| {
+        let (q_out, k_out, v_out) = &qkv_outs[bi];
+        engine.matmul_f16b(ctx, &xs[bi], &w_q, q_out);
+        engine.matmul_f16b(ctx, &xs[bi], &w_k, k_out);
+        engine.matmul_f16b(ctx, &xs[bi], &w_v, v_out);
+    };
+    let run_qkv_fused = |bi: usize| -> Result<(), CalibrationError> {
+        let (q_out, k_out, v_out) = &qkv_outs[bi];
+        let outs = [q_out, k_out, v_out];
+        let spec = FusedSpec {
+            a: FusedA::Plain(&xs[bi]),
+            b: &w_qkv,
+            transposed_b: false,
+            out: FusedOut::Split {
+                outs: &outs,
+                bias: None,
+                alpha: 1.0,
+            },
+        };
+        engine
+            .matmul_fused_into(ctx, &spec)
+            .map_err(CalibrationError::Kernel)
+    };
+
+    let mut qkv_pairs = Vec::with_capacity(rows_list.len());
+    for bi in 0..rows_list.len() {
+        run_qkv_sep(bi);
+        run_qkv_fused(bi)?;
+        ctx.try_synchronize()?;
+        let medians = measure_interleaved_us(ctx, 2, iters, |idx| {
+            if idx == 0 {
+                run_qkv_sep(bi);
+                Ok(())
+            } else {
+                run_qkv_fused(bi)
+            }
+        })?;
+        qkv_pairs.push((medians[1], medians[0]));
+    }
+    let (qkv_spoilt, _) = resolve_spoilt_pairs(rows_list, &mut qkv_pairs, |s, l| {
+        let medians = measure_interleaved_us(ctx, 4, iters, |idx| match idx {
+            0 => {
+                run_qkv_sep(s);
+                Ok(())
+            }
+            1 => run_qkv_fused(s),
+            2 => {
+                run_qkv_sep(l);
+                Ok(())
+            }
+            _ => run_qkv_fused(l),
+        })?;
+        Ok(((medians[1], medians[0]), (medians[3], medians[2])))
+    })?;
+    drop(qkv_outs);
+    drop(w_q);
+    drop(w_k);
+    drop(w_v);
+    drop(w_qkv);
+
+    // 3. GateUp narrow and wide widths across the three row buckets.
     let w_gn = UnifiedTensor::from_f32_as_f16(
         ctx,
         &deterministic_vec(hidden * gu_narrow_inter, 711),
@@ -2856,6 +3708,21 @@ pub fn probe_attention_and_fusion(
         &deterministic_vec(hidden * (2 * gu_narrow_inter), 713),
         &[hidden, 2 * gu_narrow_inter],
     );
+    let (narrow_res, narrow_spoilt) = measure_gate_up_width_series(
+        ctx,
+        engine,
+        rows_list,
+        &xs,
+        hidden,
+        gu_narrow_inter,
+        iters,
+        &w_gn,
+        &w_un,
+        &w_gun,
+    )?;
+    drop(w_gn);
+    drop(w_un);
+    drop(w_gun);
 
     let w_gw = UnifiedTensor::from_f32_as_f16(
         ctx,
@@ -2872,189 +3739,50 @@ pub fn probe_attention_and_fusion(
         &deterministic_vec(hidden * (2 * gu_wide_inter), 723),
         &[hidden, 2 * gu_wide_inter],
     );
-
-    let _guard = FlashCoopGuard {
+    let (wide_res, wide_spoilt) = measure_gate_up_width_series(
+        ctx,
         engine,
-        was_active: engine.flash_coop_active(),
-        was_rows: engine.flash_rows_override(),
-    };
-
-    let mut buckets = Vec::with_capacity(FUSION_ROW_BUCKETS.len());
-    let mut gate_up_fuse_max_width_by_rows = BTreeMap::new();
-    let mut qkv_fuse_min_rows: Option<u32> = None;
-    let mut votes_32 = 0usize;
-    let mut votes_64 = 0usize;
-    let mut votes_std = 0usize;
-
-    for &rows in &FUSION_ROW_BUCKETS {
-        let rows_usize = rows as usize;
-
-        // 1. Attention: standard vs Flash-Coop 32 vs Flash-Coop 64.
-        let attn_shape = [1, rows_usize, attn_heads, head_dim];
-        let attn_elems = rows_usize * attn_heads * head_dim;
-        let q = UnifiedTensor::new(ctx, &deterministic_vec(attn_elems, 801), &attn_shape);
-        let k = UnifiedTensor::new(ctx, &deterministic_vec(attn_elems, 802), &attn_shape);
-        let v = UnifiedTensor::new(ctx, &deterministic_vec(attn_elems, 803), &attn_shape);
-        let attn_out = UnifiedTensor::empty(ctx, &attn_shape);
-
-        engine.set_flash_coop(false);
-        engine.flash_attention_v2(ctx, &q, &k, &v, &attn_out, true, 0.0, 0, None);
-        ctx.try_synchronize()?;
-        let flash_std_secs = measure_gpu_seconds(ctx, || {
-            for _ in 0..iters {
-                engine.flash_attention_v2(ctx, &q, &k, &v, &attn_out, true, 0.0, 0, None);
-            }
-            Ok(())
-        })?;
-        let flash_standard_us = (flash_std_secs / iters as f64) * 1e6;
-
-        let mut flash_coop_32_us = None;
-        let mut flash_coop_64_us = None;
-        if engine.flash_coop_available() {
-            engine.set_flash_coop(true);
-            engine.set_flash_rows(32);
-            engine.flash_attention_v2(ctx, &q, &k, &v, &attn_out, true, 0.0, 0, None);
-            ctx.try_synchronize()?;
-            let secs_32 = measure_gpu_seconds(ctx, || {
-                for _ in 0..iters {
-                    engine.flash_attention_v2(ctx, &q, &k, &v, &attn_out, true, 0.0, 0, None);
-                }
-                Ok(())
-            })?;
-            flash_coop_32_us = Some((secs_32 / iters as f64) * 1e6);
-
-            if engine.flash_coop_fragment() == 16 {
-                engine.set_flash_rows(64);
-                engine.flash_attention_v2(ctx, &q, &k, &v, &attn_out, true, 0.0, 0, None);
-                ctx.try_synchronize()?;
-                let secs_64 = measure_gpu_seconds(ctx, || {
-                    for _ in 0..iters {
-                        engine.flash_attention_v2(ctx, &q, &k, &v, &attn_out, true, 0.0, 0, None);
-                    }
-                    Ok(())
-                })?;
-                flash_coop_64_us = Some((secs_64 / iters as f64) * 1e6);
-            }
-        }
-
-        let mut best_flash_us = flash_standard_us;
-        let mut winning_flash_rows = 0u32;
-        if let Some(t32) = flash_coop_32_us {
-            if t32 < best_flash_us {
-                best_flash_us = t32;
-                winning_flash_rows = 32;
-            }
-        }
-        if let Some(t64) = flash_coop_64_us {
-            if t64 < best_flash_us {
-                winning_flash_rows = 64;
-            }
-        }
-        match winning_flash_rows {
-            32 => votes_32 += 1,
-            64 => votes_64 += 1,
-            _ => votes_std += 1,
-        }
-
-        // 2. QKV: fused Split vs 3 separate projections (median of 3, 3% margin).
-        let x = UnifiedTensor::new(
-            ctx,
-            &deterministic_vec(rows_usize * hidden, 810 + u64::from(rows)),
-            &[rows_usize, hidden],
-        );
-        let q_out = UnifiedTensor::empty(ctx, &[rows_usize, q_dim]);
-        let k_out = UnifiedTensor::empty(ctx, &[rows_usize, kv_dim]);
-        let v_out = UnifiedTensor::empty(ctx, &[rows_usize, kv_dim]);
-
-        engine.matmul_f16b(ctx, &x, &w_q, &q_out);
-        engine.matmul_f16b(ctx, &x, &w_k, &k_out);
-        engine.matmul_f16b(ctx, &x, &w_v, &v_out);
-        ctx.try_synchronize()?;
-        let qkv_separate_us = median_of_three_us(ctx, iters, || {
-            engine.matmul_f16b(ctx, &x, &w_q, &q_out);
-            engine.matmul_f16b(ctx, &x, &w_k, &k_out);
-            engine.matmul_f16b(ctx, &x, &w_v, &v_out);
-            Ok(())
-        })?;
-
-        let qkv_outs = [&q_out, &k_out, &v_out];
-        let qkv_spec = FusedSpec {
-            a: FusedA::Plain(&x),
-            b: &w_qkv,
-            transposed_b: false,
-            out: FusedOut::Split {
-                outs: &qkv_outs,
-                bias: None,
-                alpha: 1.0,
-            },
-        };
-        engine
-            .matmul_fused_into(ctx, &qkv_spec)
-            .map_err(CalibrationError::Kernel)?;
-        ctx.try_synchronize()?;
-        let qkv_fused_us = median_of_three_us(ctx, iters, || {
-            engine
-                .matmul_fused_into(ctx, &qkv_spec)
-                .map_err(CalibrationError::Kernel)
-        })?;
-        let qkv_fused_wins = fusion_beats_separate(qkv_fused_us, qkv_separate_us);
-        if qkv_fused_wins && qkv_fuse_min_rows.is_none() {
-            qkv_fuse_min_rows = Some(rows);
-        }
-
-        // 3. GateUp narrow and wide widths across the three row buckets.
-        let gate_up_narrow = time_gate_up_width(
-            ctx,
-            engine,
-            &x,
-            rows_usize,
-            hidden,
-            gu_narrow_inter,
-            iters,
-            &w_gn,
-            &w_un,
-            &w_gun,
-        )?;
-        let gate_up_wide = time_gate_up_width(
-            ctx,
-            engine,
-            &x,
-            rows_usize,
-            hidden,
-            gu_wide_inter,
-            iters,
-            &w_gw,
-            &w_uw,
-            &w_guw,
-        )?;
-
-        buckets.push(AttentionFusionBucket {
-            rows,
-            flash_standard_us,
-            flash_coop_32_us,
-            flash_coop_64_us,
-            winning_flash_rows,
-            qkv_fused_us,
-            qkv_separate_us,
-            qkv_fused_wins,
-            gate_up_narrow,
-            gate_up_wide,
-            gate_up_xwide: None,
-            gate_up_max_fuse_width: 0,
-        });
-    }
-
-    // Release earlier projection buffers before allocating extra-wide weights.
-    drop(w_q);
-    drop(w_k);
-    drop(w_v);
-    drop(w_qkv);
-    drop(w_gn);
-    drop(w_un);
-    drop(w_gun);
+        rows_list,
+        &xs,
+        hidden,
+        gu_wide_inter,
+        iters,
+        &w_gw,
+        &w_uw,
+        &w_guw,
+    )?;
     drop(w_gw);
     drop(w_uw);
     drop(w_guw);
+
+    let mut buckets: Vec<AttentionFusionBucket> = (0..rows_list.len())
+        .map(|bi| {
+            let mut spoilt_widths = Vec::new();
+            if narrow_spoilt[bi] {
+                spoilt_widths.push(narrow_res[bi].0);
+            }
+            if wide_spoilt[bi] {
+                spoilt_widths.push(wide_res[bi].0);
+            }
+            AttentionFusionBucket {
+                rows: rows_list[bi],
+                flash_standard_us: flash_std[bi],
+                flash_coop_32_us: flash_c32[bi],
+                flash_coop_64_us: flash_c64[bi],
+                winning_flash_rows: 0,
+                qkv_fused_us: qkv_pairs[bi].0,
+                qkv_separate_us: qkv_pairs[bi].1,
+                qkv_fused_wins: false,
+                gate_up_narrow: narrow_res[bi],
+                gate_up_wide: wide_res[bi],
+                gate_up_xwide: None,
+                gate_up_max_fuse_width: 0,
+                flash_spoilt: flash_spoilt[bi],
+                qkv_spoilt: qkv_spoilt[bi],
+                gate_up_spoilt_widths: spoilt_widths,
+            }
+        })
+        .collect();
 
     if run_xwide {
         let xwide_alloc = ctx.catch_errors(|| {
@@ -3077,33 +3805,28 @@ pub fn probe_attention_and_fusion(
         });
         match xwide_alloc {
             Ok((w_gxw, w_uxw, w_guxw)) => {
-                for bucket in &mut buckets {
-                    let rows_usize = bucket.rows as usize;
-                    let x = UnifiedTensor::new(
-                        ctx,
-                        &deterministic_vec(rows_usize * hidden, 810 + u64::from(bucket.rows)),
-                        &[rows_usize, hidden],
-                    );
-                    match time_gate_up_width(
-                        ctx,
-                        engine,
-                        &x,
-                        rows_usize,
-                        hidden,
-                        gu_xwide_inter,
-                        iters,
-                        &w_gxw,
-                        &w_uxw,
-                        &w_guxw,
-                    ) {
-                        Ok(res) => bucket.gate_up_xwide = Some(res),
-                        Err(err) => {
-                            log::warn!(
-                                "skipping extra-wide GateUp probe at rows={}: {err}",
-                                bucket.rows
-                            );
-                            bucket.gate_up_xwide = None;
+                match measure_gate_up_width_series(
+                    ctx,
+                    engine,
+                    rows_list,
+                    &xs,
+                    hidden,
+                    gu_xwide_inter,
+                    iters,
+                    &w_gxw,
+                    &w_uxw,
+                    &w_guxw,
+                ) {
+                    Ok((xw_res, xw_spoilt)) => {
+                        for ((bucket, res), sp) in buckets.iter_mut().zip(xw_res).zip(xw_spoilt) {
+                            bucket.gate_up_xwide = Some(res);
+                            if sp {
+                                bucket.gate_up_spoilt_widths.push(res.0);
+                            }
                         }
+                    }
+                    Err(err) => {
+                        log::warn!("skipping extra-wide GateUp probe: {err}");
                     }
                 }
             }
@@ -3113,40 +3836,7 @@ pub fn probe_attention_and_fusion(
         }
     }
 
-    // Do not stop at the first loss so non-monotonic widths are evaluated fully.
-    for bucket in &mut buckets {
-        let mut max_w = 0u32;
-        for &(w, fused_us, sep_us) in [
-            Some(bucket.gate_up_narrow),
-            Some(bucket.gate_up_wide),
-            bucket.gate_up_xwide,
-        ]
-        .iter()
-        .flatten()
-        {
-            if fusion_beats_separate(fused_us, sep_us) {
-                max_w = w;
-            }
-        }
-        bucket.gate_up_max_fuse_width = max_w;
-        gate_up_fuse_max_width_by_rows.insert(bucket.rows, max_w);
-    }
-
-    let flash_rows = if votes_64 >= votes_32 && votes_64 > votes_std {
-        64
-    } else if votes_32 > votes_std {
-        32
-    } else {
-        0
-    };
-
-    Ok(AttentionFusionCalibration {
-        qkv_fuse_min_rows,
-        gate_up_fuse_max_width_by_rows,
-        flash_rows,
-        flash_coop_preferred: flash_rows > 0,
-        buckets,
-    })
+    Ok(finalize_attention_fusion(buckets))
 }
 
 // ---------------------------------------------------------------------------
@@ -3281,6 +3971,214 @@ fn run_exchange_payload(
     Ok(stats)
 }
 
+/// Maps two `MAP_READ` slices concurrently using non-blocking `PollType::Poll`
+/// spin polling on both contexts, returning both views and the elapsed spin
+/// duration in microseconds.
+fn map_pair_for_read<'a, 'b>(
+    ctx_a: &WgpuContext,
+    slice_a: &'a wgpu::BufferSlice<'a>,
+    ctx_b: &WgpuContext,
+    slice_b: &'b wgpu::BufferSlice<'b>,
+) -> Result<(wgpu::BufferView, wgpu::BufferView, f64), ReadbackError> {
+    use std::sync::atomic::Ordering;
+
+    let state_a = crate::tensor::request_map(ctx_a, slice_a);
+    let state_b = crate::tensor::request_map(ctx_b, slice_b);
+    let spin_us = ctx_a.spin_poll_pair_until_us(
+        ctx_b,
+        || state_a.load(Ordering::Acquire) != 0,
+        || state_b.load(Ordering::Acquire) != 0,
+    )?;
+    if state_a.load(Ordering::Acquire) == crate::tensor::MAP_FAILED
+        || state_b.load(Ordering::Acquire) == crate::tensor::MAP_FAILED
+    {
+        return Err(ReadbackError::Map(wgpu::BufferAsyncError));
+    }
+    let view_a = slice_a.get_mapped_range().map_err(ReadbackError::Range)?;
+    let view_b = slice_b.get_mapped_range().map_err(ReadbackError::Range)?;
+    Ok((view_a, view_b, spin_us))
+}
+
+/// Runs one payload size (`elems` `f32` values) in simultaneous bidirectional
+/// `A <-> B` mode without a trailing `try_synchronize()` inside the timed loop,
+/// syncing once at the end and verifying exact numerical parity on both cards.
+fn run_exchange_payload_bidirectional(
+    (ctx_a, engine_a): (&Arc<WgpuContext>, &Arc<ComputeEngine>),
+    (ctx_b, engine_b): (&Arc<WgpuContext>, &Arc<ComputeEngine>),
+    elems: usize,
+    iterations: usize,
+) -> Result<(f64, f64, f64, f64, f64), CalibrationError> {
+    let bytes = (elems * 4) as u64;
+    // Distinct exact dyadic inputs per direction so accidental self-loops or swaps fail parity.
+    let x0_a: Vec<f32> = (0..elems)
+        .map(|i| (((i % 256) as f32) - 128.0) / 256.0)
+        .collect();
+    let delta_a: Vec<f32> = (0..elems)
+        .map(|i| ((((i * 7 + 3) % 16) as f32) - 8.0) / 1024.0)
+        .collect();
+    let bias_a: Vec<f32> = (0..elems)
+        .map(|i| ((((i * 11 + 1) % 32) as f32) - 16.0) / 1024.0)
+        .collect();
+
+    let x0_b: Vec<f32> = (0..elems)
+        .map(|i| ((((i * 3 + 17) % 256) as f32) - 128.0) / 256.0)
+        .collect();
+    let delta_b: Vec<f32> = (0..elems)
+        .map(|i| ((((i * 5 + 9) % 16) as f32) - 8.0) / 1024.0)
+        .collect();
+    let bias_b: Vec<f32> = (0..elems)
+        .map(|i| ((((i * 13 + 5) % 32) as f32) - 16.0) / 1024.0)
+        .collect();
+
+    let total_rounds = EXCHANGE_WARMUP_ITERS + iterations;
+    let a_buf0 = UnifiedTensor::new(ctx_a, &x0_a, &[elems]);
+    let a_buf1 = UnifiedTensor::empty(ctx_a, &[elems]);
+    let a_delta = UnifiedTensor::new(ctx_a, &delta_a, &[elems]);
+    let a_x0 =
+        (total_rounds > EXCHANGE_RESET_PERIOD).then(|| UnifiedTensor::new(ctx_a, &x0_a, &[elems]));
+    let readback_a = ctx_a.device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("probe5_bidir_readback_a"),
+        size: bytes,
+        usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    });
+    let a_recv = UnifiedTensor::empty(ctx_a, &[elems]);
+    let a_bias = UnifiedTensor::new(ctx_a, &bias_a, &[elems]);
+    let a_out = UnifiedTensor::empty(ctx_a, &[elems]);
+
+    let b_buf0 = UnifiedTensor::new(ctx_b, &x0_b, &[elems]);
+    let b_buf1 = UnifiedTensor::empty(ctx_b, &[elems]);
+    let b_delta = UnifiedTensor::new(ctx_b, &delta_b, &[elems]);
+    let b_x0 =
+        (total_rounds > EXCHANGE_RESET_PERIOD).then(|| UnifiedTensor::new(ctx_b, &x0_b, &[elems]));
+    let readback_b = ctx_b.device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("probe5_bidir_readback_b"),
+        size: bytes,
+        usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    });
+    let b_recv = UnifiedTensor::empty(ctx_b, &[elems]);
+    let b_bias = UnifiedTensor::new(ctx_b, &bias_b, &[elems]);
+    let b_out = UnifiedTensor::empty(ctx_b, &[elems]);
+
+    ctx_a.try_synchronize()?;
+    ctx_b.try_synchronize()?;
+
+    let mut samples_us = Vec::with_capacity(iterations);
+    let mut spin_samples_us = Vec::with_capacity(iterations);
+
+    for round in 0..total_rounds {
+        let (a_curr, a_next) = if round.is_multiple_of(2) {
+            (&a_buf0, &a_buf1)
+        } else {
+            (&a_buf1, &a_buf0)
+        };
+        let (b_curr, b_next) = if round.is_multiple_of(2) {
+            (&b_buf0, &b_buf1)
+        } else {
+            (&b_buf1, &b_buf0)
+        };
+
+        let round_start = Instant::now();
+
+        // 1. Producer kernels + copy to persistent readback buffers on both cards simultaneously.
+        engine_a.add(ctx_a, a_curr, &a_delta, a_next);
+        ctx_a.record(|encoder| {
+            encoder.copy_buffer_to_buffer(a_next.buffer(), 0, &readback_a, 0, bytes);
+        });
+        ctx_a.flush();
+
+        engine_b.add(ctx_b, b_curr, &b_delta, b_next);
+        ctx_b.record(|encoder| {
+            encoder.copy_buffer_to_buffer(b_next.buffer(), 0, &readback_b, 0, bytes);
+        });
+        ctx_b.flush();
+
+        // 2. Simultaneously map both readback buffers via short non-blocking spin poll.
+        let slice_a = readback_a.slice(..);
+        let slice_b = readback_b.slice(..);
+        let (view_a, view_b, spin_us) = map_pair_for_read(ctx_a, &slice_a, ctx_b, &slice_b)?;
+
+        // 3. Cross-upload A -> B and B -> A via persistent upload staging.
+        ctx_b
+            .upload_staged(b_recv.buffer(), 0, &view_a)
+            .map_err(CalibrationError::Kernel)?;
+        ctx_a
+            .upload_staged(a_recv.buffer(), 0, &view_b)
+            .map_err(CalibrationError::Kernel)?;
+        drop(view_a);
+        drop(view_b);
+        readback_a.unmap();
+        readback_b.unmap();
+
+        // 4. Dependent consumer kernels on both cards without a trailing `try_synchronize()`.
+        engine_a.add(ctx_a, &a_recv, &a_bias, &a_out);
+        engine_b.add(ctx_b, &b_recv, &b_bias, &b_out);
+        ctx_a.flush();
+        ctx_b.flush();
+
+        let elapsed_us = round_start.elapsed().as_secs_f64() * 1e6;
+        if round >= EXCHANGE_WARMUP_ITERS {
+            samples_us.push(elapsed_us);
+            spin_samples_us.push(spin_us);
+        }
+
+        if round + 1 < total_rounds && (round + 1).is_multiple_of(EXCHANGE_RESET_PERIOD) {
+            if let (Some(ax0), Some(bx0)) = (&a_x0, &b_x0) {
+                ctx_a.copy_buffer_range(ax0.buffer(), 0, a_next.buffer(), 0, bytes);
+                ctx_b.copy_buffer_range(bx0.buffer(), 0, b_next.buffer(), 0, bytes);
+                ctx_a.try_synchronize()?;
+                ctx_b.try_synchronize()?;
+            }
+        }
+    }
+
+    // Sync once at the end of the bidirectional batch before verifying both outputs.
+    ctx_a.try_synchronize()?;
+    ctx_b.try_synchronize()?;
+
+    let got_a = pollster::block_on(a_out.to_vec(ctx_a))?;
+    let got_b = pollster::block_on(b_out.to_vec(ctx_b))?;
+    if got_a.len() != elems || got_b.len() != elems {
+        return Err(CalibrationError::VerificationFailed(format!(
+            "probe 5 bidirectional output lengths ({}, {}) != expected {elems}",
+            got_a.len(),
+            got_b.len()
+        )));
+    }
+    let rounds_f = exchange_effective_rounds(total_rounds) as f64;
+    for i in 0..elems {
+        let want_a = f64::from(x0_b[i]) + rounds_f * f64::from(delta_b[i]) + f64::from(bias_a[i]);
+        let ga = got_a[i];
+        let err_a = (f64::from(ga) - want_a).abs();
+        if !ga.is_finite() || err_a > 1e-4 {
+            return Err(CalibrationError::VerificationFailed(format!(
+                "probe 5 bidirectional payload {elems} Card A mismatch at index {i}: got {ga}, want {want_a} (err {err_a:.3e})"
+            )));
+        }
+        let want_b = f64::from(x0_a[i]) + rounds_f * f64::from(delta_a[i]) + f64::from(bias_b[i]);
+        let gb = got_b[i];
+        let err_b = (f64::from(gb) - want_b).abs();
+        if !gb.is_finite() || err_b > 1e-4 {
+            return Err(CalibrationError::VerificationFailed(format!(
+                "probe 5 bidirectional payload {elems} Card B mismatch at index {i}: got {gb}, want {want_b} (err {err_b:.3e})"
+            )));
+        }
+    }
+
+    let (min, med, p95, max) = latency_stats(&samples_us).ok_or_else(|| {
+        CalibrationError::VerificationFailed(
+            "probe 5 bidirectional produced invalid latency samples".to_owned(),
+        )
+    })?;
+    let (_, spin_med, _, _) = latency_stats(&spin_samples_us).ok_or_else(|| {
+        CalibrationError::VerificationFailed(
+            "probe 5 bidirectional produced invalid spin-poll samples".to_owned(),
+        )
+    })?;
+    Ok((min, med, p95, max, spin_med))
+}
+
 /// Probe 5: measures end-to-end inter-card sequential exchange latency across
 /// two independent GPU contexts for both `12 KB` (`3,072` `f32`) and `1 MB`
 /// (`262,144` `f32`) payloads, verifying Card B's consumer output against an
@@ -3295,19 +4193,67 @@ pub fn probe_multi_card_exchange(
     rank_b: (&Arc<WgpuContext>, &Arc<ComputeEngine>),
     iterations: usize,
 ) -> Result<MultiCardExchange, CalibrationError> {
+    probe_multi_card_exchange_with_mode(rank_a, rank_b, iterations, false)
+}
+
+/// Probe 5 with selectable sequential (`bidirectional = false`) or simultaneous
+/// bidirectional `A <-> B` (`bidirectional = true`) exchange mode.
+///
+/// Bidirectional mode runs both directions simultaneously without a trailing
+/// per-round `try_synchronize()`, spin-polls both `MAP_READ` buffers via
+/// `PollType::Poll`, reports `MAPPABLE_PRIMARY_BUFFERS` exposure on the
+/// adapters, and verifies both Card A and Card B outputs after syncing once.
+///
+/// # Errors
+/// Returns [`CalibrationError::InvalidInput`] when `iterations == 0`,
+/// [`CalibrationError::VerificationFailed`] on any numerical mismatch, or
+/// [`CalibrationError::Readback`] / [`CalibrationError::Kernel`] on GPU failure.
+pub fn probe_multi_card_exchange_with_mode(
+    rank_a: (&Arc<WgpuContext>, &Arc<ComputeEngine>),
+    rank_b: (&Arc<WgpuContext>, &Arc<ComputeEngine>),
+    iterations: usize,
+    bidirectional: bool,
+) -> Result<MultiCardExchange, CalibrationError> {
     if iterations == 0 {
         return Err(CalibrationError::InvalidInput(
             "exchange iterations must be at least 1".to_owned(),
         ));
     }
 
-    let (min_12k, med_12k, p95_12k, max_12k) =
-        run_exchange_payload(rank_a, rank_b, EXCHANGE_12KB_ELEMS, iterations)?;
-    let (min_1m, med_1m, p95_1m, max_1m) =
-        run_exchange_payload(rank_a, rank_b, EXCHANGE_1MB_ELEMS, iterations)?;
+    let mappable_primary_buffers = rank_a
+        .0
+        .adapter
+        .features()
+        .contains(wgpu::Features::MAPPABLE_PRIMARY_BUFFERS)
+        && rank_b
+            .0
+            .adapter
+            .features()
+            .contains(wgpu::Features::MAPPABLE_PRIMARY_BUFFERS);
 
-    let bytes_1m = (EXCHANGE_1MB_ELEMS * 4) as f64;
-    let exchange_1mb_gbps = bytes_1m / (med_1m * 1e-6 * 1e9);
+    let (
+        (min_12k, med_12k, p95_12k, max_12k),
+        (min_1m, med_1m, p95_1m, max_1m),
+        spin_poll_us,
+        bytes_per_round_1m,
+    ) = if bidirectional {
+        let (min_12k, med_12k, p95_12k, max_12k, spin_12k) =
+            run_exchange_payload_bidirectional(rank_a, rank_b, EXCHANGE_12KB_ELEMS, iterations)?;
+        let (min_1m, med_1m, p95_1m, max_1m, spin_1m) =
+            run_exchange_payload_bidirectional(rank_a, rank_b, EXCHANGE_1MB_ELEMS, iterations)?;
+        (
+            (min_12k, med_12k, p95_12k, max_12k),
+            (min_1m, med_1m, p95_1m, max_1m),
+            Some(spin_12k.midpoint(spin_1m)),
+            (EXCHANGE_1MB_ELEMS * 4 * 2) as f64,
+        )
+    } else {
+        let s12 = run_exchange_payload(rank_a, rank_b, EXCHANGE_12KB_ELEMS, iterations)?;
+        let s1m = run_exchange_payload(rank_a, rank_b, EXCHANGE_1MB_ELEMS, iterations)?;
+        (s12, s1m, None, (EXCHANGE_1MB_ELEMS * 4) as f64)
+    };
+
+    let exchange_1mb_gbps = bytes_per_round_1m / (med_1m * 1e-6 * 1e9);
 
     Ok(MultiCardExchange {
         card_a: card_label(rank_a.0),
@@ -3325,6 +4271,9 @@ pub fn probe_multi_card_exchange(
         exchange_1mb_max_us: max_1m,
         exchange_1mb_gbps,
         verified: true,
+        bidirectional,
+        mappable_primary_buffers,
+        spin_poll_us,
     })
 }
 
@@ -3353,6 +4302,7 @@ mod tests {
                 candidates_pruned: 0,
                 max_abs_err: 2.5e-5,
                 verified: true,
+                spoilt: false,
             })
             .collect();
         let decode_buckets = [1u32, 4, 16]
@@ -3370,6 +4320,7 @@ mod tests {
                     dtype: "f16".to_owned(),
                     time_us: 32.3,
                     effective_gbps: 520.0,
+                    spoilt: false,
                 }],
             })
             .collect();
@@ -3388,6 +4339,9 @@ mod tests {
                 gate_up_wide: (8192, 260.0, if max_w >= 8192 { 275.0 } else { 250.0 }),
                 gate_up_xwide: Some((16384, 590.0, 540.0)),
                 gate_up_max_fuse_width: max_w,
+                flash_spoilt: false,
+                qkv_spoilt: false,
+                gate_up_spoilt_widths: Vec::new(),
             })
             .collect();
         HardwareCalibration {
@@ -3441,6 +4395,9 @@ mod tests {
                 exchange_1mb_max_us: 450.25,
                 exchange_1mb_gbps: 3.2755,
                 verified: true,
+                bidirectional: false,
+                mappable_primary_buffers: false,
+                spin_poll_us: None,
             }),
             calibration_seconds: 3.4,
         }
@@ -3632,7 +4589,7 @@ mod tests {
         assert!(parse_calibration_cache(&path, &bad_order).is_err());
 
         // Corrupt line yields CalibrationError::CorruptCache and load returns None.
-        std::fs::write(&path, "adapter=X;vendor=1;device=2;driver=D;backend=Vulkan;ferrotensor=0.7.6;schema=2\nunknown_tag\tfoo=bar\nend\n")
+        std::fs::write(&path, "adapter=X;vendor=1;device=2;driver=D;backend=Vulkan;ferrotensor=0.7.6;schema=3\nunknown_tag\tfoo=bar\nend\n")
             .expect("write corrupt cache");
         let err = parse_calibration_cache(&path, &std::fs::read_to_string(&path).expect("read"))
             .expect_err("reject corrupt cache");
@@ -3641,6 +4598,42 @@ mod tests {
             CalibrationError::CorruptCache { line: 2, .. }
         ));
         assert_eq!(load_calibration_cache(&path, &key), None);
+
+        // Bidirectional exchange fields round-trip cleanly.
+        let mut bidir = cal.clone();
+        if let Some(ex) = bidir.multi_card_exchange.as_mut() {
+            ex.bidirectional = true;
+            ex.mappable_primary_buffers = true;
+            ex.spin_poll_us = Some(4.25);
+        }
+        save_calibration_cache(&path, &bidir).expect("save bidirectional cache");
+        assert_eq!(load_calibration_cache(&path, &key), Some(bidir));
+
+        // Schema v3 rejects spoilt bucket with a lingering gu_rule or qkv_min reference.
+        let mut spoilt_cal = cal.clone();
+        spoilt_cal.attention_fusion.buckets[1].gate_up_spoilt_widths = vec![8192];
+        spoilt_cal.attention_fusion.buckets[1].gate_up_max_fuse_width = 3072;
+        spoilt_cal
+            .attention_fusion
+            .gate_up_fuse_max_width_by_rows
+            .remove(&512);
+        save_calibration_cache(&path, &spoilt_cal).expect("save spoilt cache");
+        assert_eq!(
+            load_calibration_cache(&path, &key),
+            Some(spoilt_cal.clone())
+        );
+        let bad_gu_rule = format!(
+            "{}gu_rule\trows=512;max_w=3072\nend\n",
+            render_calibration_cache(&spoilt_cal)
+                .strip_suffix("end\n")
+                .expect("end marker")
+        );
+        assert!(parse_calibration_cache(&path, &bad_gu_rule).is_err());
+
+        let mut bad_qkv_min = cal.clone();
+        bad_qkv_min.attention_fusion.buckets[0].qkv_spoilt = true;
+        bad_qkv_min.attention_fusion.qkv_fuse_min_rows = Some(256);
+        assert!(parse_calibration_cache(&path, &render_calibration_cache(&bad_qkv_min)).is_err());
 
         std::fs::remove_dir_all(&dir).expect("clean up cache test dir");
     }
@@ -3661,13 +4654,179 @@ mod tests {
         cal.attention_fusion.buckets[1].gate_up_narrow = (3072, 120.0, 110.0);
         cal.attention_fusion.buckets[1].gate_up_wide = (8192, 200.0, 220.0);
         // Exact measured QKV buckets win, and rows < 256 reuse the 256 bucket.
-        assert!(cal.recommends_fuse_qkv(128));
-        assert!(cal.recommends_fuse_qkv(256));
-        assert!(!cal.recommends_fuse_qkv(512));
-        assert!(cal.recommends_fuse_qkv(1024));
+        assert_eq!(cal.recommends_fuse_qkv(128), Some(true));
+        assert_eq!(cal.recommends_fuse_qkv(256), Some(true));
+        assert_eq!(cal.recommends_fuse_qkv(512), Some(false));
+        assert_eq!(cal.recommends_fuse_qkv(1024), Some(true));
         // Non-monotonic GateUp widths follow the measured bucket directly.
-        assert!(!cal.recommends_fuse_gate_up(512, 3072));
-        assert!(cal.recommends_fuse_gate_up(512, 8192));
+        assert_eq!(cal.recommends_fuse_gate_up(512, 3072), Some(false));
+        assert_eq!(cal.recommends_fuse_gate_up(512, 8192), Some(true));
+    }
+
+    #[test]
+    fn interleaved_medians_survive_five_call_slow_spell_across_all_positions() {
+        // 1. With 5 rounds and 3 candidates, a 5-call slow spell in the middle
+        //    (calls 5..10) leaves the true winner (index 1, 80 us) unpoisoned.
+        let true_3 = [100.0, 80.0, 120.0];
+        let mut call_no = 0usize;
+        let mut order = Vec::with_capacity(true_3.len() * 5);
+        let med5 = select_interleaved_medians(true_3.len(), 5, |idx| {
+            order.push(idx);
+            let in_spell = (5..10).contains(&call_no);
+            call_no += 1;
+            Ok(if in_spell {
+                true_3[idx] * 10.0
+            } else {
+                true_3[idx]
+            })
+        })
+        .expect("5-round interleaved medians");
+        assert_eq!(order[0..3], [0, 1, 2]);
+        assert_eq!(order[3..6], [1, 2, 0]);
+        assert_eq!(order[6..9], [2, 0, 1]);
+        assert_eq!(med5[1], 80.0);
+        let winner5 = med5
+            .iter()
+            .enumerate()
+            .min_by(|a, b| a.1.total_cmp(b.1))
+            .expect("winner")
+            .0;
+        assert_eq!(winner5, 1);
+
+        // 2. With INTERLEAVED_ROUNDS (7), EVERY 5-call slow spell at ANY start
+        //    position leaves ALL medians exact for both n=2 (QKV/GateUp) and n=3 (Flash).
+        for true_us in [&[100.0, 80.0][..], &[100.0, 80.0, 120.0][..]] {
+            let total_calls = true_us.len() * INTERLEAVED_ROUNDS;
+            for spell_start in 0..=(total_calls - 5) {
+                let mut call_no = 0usize;
+                let medians =
+                    select_interleaved_medians(true_us.len(), INTERLEAVED_ROUNDS, |idx| {
+                        let in_spell = (spell_start..spell_start + 5).contains(&call_no);
+                        call_no += 1;
+                        Ok(if in_spell {
+                            true_us[idx] * 10.0
+                        } else {
+                            true_us[idx]
+                        })
+                    })
+                    .expect("interleaved medians");
+                assert_eq!(
+                    medians,
+                    true_us,
+                    "n={}, spell_start={spell_start}",
+                    true_us.len()
+                );
+                let winner = medians
+                    .iter()
+                    .enumerate()
+                    .min_by(|a, b| a.1.total_cmp(b.1))
+                    .expect("winner")
+                    .0;
+                assert_eq!(winner, 1, "n={}, spell_start={spell_start}", true_us.len());
+            }
+        }
+    }
+
+    #[test]
+    fn spoilt_512_bucket_recovers_on_remeasurement() {
+        let rows = [256u32, 512, 1024];
+        // Synthetic monotonicity inversion: rows=512 timing exceeds rows=1024.
+        let mut pairs = vec![(500.0, 520.0), (6_467.9, 4_255.7), (1_155.5, 1_101.9)];
+        assert_eq!(
+            detect_spoilt_buckets(&[(256, pairs[0].0), (512, pairs[1].0), (1024, pairs[2].0)]),
+            vec![512]
+        );
+        let (spoilt, remeasures) =
+            resolve_spoilt_pairs(&rows, &mut pairs, |small_idx, large_idx| {
+                assert_eq!((rows[small_idx], rows[large_idx]), (512, 1024));
+                // Recovers on re-measurement.
+                Ok(((700.0, 760.0), (1_150.0, 1_100.0)))
+            })
+            .expect("resolve spoilt pairs");
+        assert_eq!(remeasures, 1);
+        assert_eq!(spoilt, vec![false, false, false]);
+        assert_eq!(pairs[1], (700.0, 760.0));
+        assert_eq!(pairs[2], (1_150.0, 1_100.0));
+
+        let key = CalibrationKey {
+            adapter_name: "GPU|0".to_owned(),
+            vendor_id: 0x10de,
+            device_id: 1,
+            driver: "drv|1".to_owned(),
+            backend: "Vulkan".to_owned(),
+        };
+        let mut base = sample_calibration(&key);
+        base.attention_fusion.buckets[1].gate_up_wide = (8192, pairs[1].0, pairs[1].1);
+        base.attention_fusion.buckets[2].gate_up_wide = (8192, pairs[2].0, pairs[2].1);
+        let finalized = finalize_attention_fusion(base.attention_fusion.buckets);
+        assert_eq!(
+            finalized.gate_up_fuse_max_width_by_rows.get(&512),
+            Some(&8192)
+        );
+    }
+
+    #[test]
+    fn persistently_spoilt_512_bucket_is_omitted_from_cache_and_recommendations() {
+        let rows = [256u32, 512, 1024];
+        let mut pairs = vec![(500.0, 520.0), (6_467.9, 4_255.7), (1_155.5, 1_101.9)];
+        let (spoilt, remeasures) =
+            resolve_spoilt_pairs(&rows, &mut pairs, |small_idx, large_idx| {
+                assert_eq!((rows[small_idx], rows[large_idx]), (512, 1024));
+                // Remains spoilt even after re-measurement.
+                Ok(((5_900.0, 3_900.0), (1_150.0, 1_100.0)))
+            })
+            .expect("resolve spoilt pairs");
+        assert_eq!(remeasures, 1);
+        assert_eq!(spoilt, vec![false, true, false]);
+
+        let key = CalibrationKey {
+            adapter_name: "GPU|0".to_owned(),
+            vendor_id: 0x10de,
+            device_id: 1,
+            driver: "drv|1".to_owned(),
+            backend: "Vulkan".to_owned(),
+        };
+        let mut cal = sample_calibration(&key);
+        cal.attention_fusion.buckets[1].gate_up_wide = (8192, pairs[1].0, pairs[1].1);
+        cal.attention_fusion.buckets[1].gate_up_spoilt_widths = vec![8192];
+        cal.attention_fusion.buckets[2].gate_up_wide = (8192, pairs[2].0, pairs[2].1);
+        // Also verify persistently spoilt QKV at rows=256 is excluded from qkv_fuse_min_rows.
+        cal.attention_fusion.buckets[0].qkv_spoilt = true;
+        cal.attention_fusion = finalize_attention_fusion(cal.attention_fusion.buckets);
+
+        assert!(!cal
+            .attention_fusion
+            .gate_up_fuse_max_width_by_rows
+            .contains_key(&512));
+        assert_eq!(
+            cal.attention_fusion
+                .gate_up_fuse_max_width_by_rows
+                .get(&256),
+            Some(&8192)
+        );
+        assert_eq!(cal.recommends_fuse_gate_up(512, 8192), None);
+        assert_eq!(cal.recommends_fuse_gate_up(512, 4096), None);
+        assert_eq!(cal.recommends_fuse_gate_up(512, 3072), Some(true));
+        assert_eq!(cal.attention_fusion.qkv_fuse_min_rows, Some(512));
+        assert_eq!(cal.recommends_fuse_qkv(256), None);
+        assert_eq!(cal.recommends_fuse_qkv(128), None);
+
+        let dir = std::env::temp_dir().join(format!(
+            "ferrotensor-calibrate-spoilt-{}",
+            std::process::id()
+        ));
+        let path = dir.join("calibrate.txt");
+        save_calibration_cache(&path, &cal).expect("save spoilt calibration");
+        let text = std::fs::read_to_string(&path).expect("read cache text");
+        assert!(!text.contains("gu_rule\trows=512;"), "{text}");
+        let loaded = load_calibration_cache(&path, &key).expect("reload spoilt calibration");
+        assert_eq!(loaded, cal);
+        assert!(!loaded
+            .attention_fusion
+            .gate_up_fuse_max_width_by_rows
+            .contains_key(&512));
+        assert_eq!(loaded.recommends_fuse_gate_up(512, 8192), None);
+        std::fs::remove_dir_all(&dir).expect("clean up spoilt cache test dir");
     }
 
     #[test]
@@ -3758,6 +4917,9 @@ mod tests {
             exchange_1mb_max_us: 450.0,
             exchange_1mb_gbps: 3.28,
             verified: true,
+            bidirectional: false,
+            mappable_primary_buffers: false,
+            spin_poll_us: None,
         };
         let glm_pcie = pcie_exchange.evaluate_tp_viability(106, 20.0, 2);
         assert!(!glm_pcie.tp_viable);
@@ -3839,6 +5001,9 @@ mod tests {
             exchange_1mb_max_us: 10.0,
             exchange_1mb_gbps: 100.0,
             verified: true,
+            bidirectional: false,
+            mappable_primary_buffers: false,
+            spin_poll_us: None,
         };
         let res = non_distinct.evaluate_tp_viability(40, 10.0, 2);
         assert!(!res.tp_viable);

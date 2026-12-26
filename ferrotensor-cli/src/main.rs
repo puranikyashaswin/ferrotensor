@@ -2676,8 +2676,59 @@ struct LossScalerRecord {
 /// Whether the batches of an SFT run are cut from examples sorted by length.
 /// Other tasks keep the plain shuffle: packed pretraining rows have one
 /// length, and a run of several processes does not shuffle.
-fn length_buckets_on(args: &TrainArgs, distributed: bool) -> bool {
+pub(crate) fn length_buckets_on(args: &TrainArgs, distributed: bool) -> bool {
     !args.no_length_buckets && args.data.task == Task::Sft && !distributed
+}
+
+/// Builds the SFT [`DataLoader`] with the exact shuffle, seed, and
+/// length-bucketing configuration used by training.
+pub(crate) fn build_sft_loader(
+    dataset: TextDataset,
+    batch_size: usize,
+    pad_token_id: u32,
+    args: &TrainArgs,
+    distributed: bool,
+) -> DataLoader<TextDataset> {
+    let mut loader =
+        DataLoader::new_with_pad_token(dataset, batch_size, !distributed, pad_token_id)
+            .with_seed(args.seed);
+    if length_buckets_on(args, distributed) {
+        loader = loader.with_length_buckets();
+    }
+    loader
+}
+
+/// Configures a [`Trainer`] with the scheduler, clipping, length-bucket padding,
+/// deferred loss readback, dynamic loss scaler, and dropout seed used by training.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "shared Trainer constructor ensuring exact parity between train_with_flag and autotune trials"
+)]
+pub(crate) fn configure_trainer(
+    model: Lfm2Model,
+    optimizer: Box<dyn ferrotensor_autograd::Optimizer>,
+    ctx: Arc<WgpuContext>,
+    engine: Arc<ComputeEngine>,
+    args: &TrainArgs,
+    micro_per_step: usize,
+    total_steps: usize,
+    mixed: bool,
+) -> Trainer {
+    let warmup = args.warmup_steps.min(total_steps.saturating_sub(1));
+    let scheduler = WarmupCosineScheduler::new(args.lr, args.lr * 0.1, warmup, total_steps);
+    let mut trainer = Trainer::new(model, optimizer, ctx, engine.clone())
+        .with_grad_accum_steps(micro_per_step)
+        .with_clip_grad_norm(args.grad_clip)
+        .with_lr_scheduler(Box::new(scheduler))
+        .with_deferred_loss_readback();
+    if let Some(tokens) = args.length_bucket {
+        trainer = trainer.with_length_bucket(usize::try_from(tokens).unwrap_or(usize::MAX));
+    }
+    if mixed || engine.coop_matmul_active() {
+        trainer = trainer.with_grad_scaler(GradScaler::new());
+    }
+    trainer.dropout_seed = args.seed;
+    trainer
 }
 
 /// Runs `train` and returns its summary.
@@ -3063,15 +3114,16 @@ async fn train_with_flag(
             meta.alpha
         );
     }
-    let scheduler = WarmupCosineScheduler::new(args.lr, args.lr * 0.1, warmup, total_steps);
-    let mut trainer = Trainer::new(model, optimizer, base.ctx.clone(), base.engine.clone())
-        .with_grad_accum_steps(micro_per_step)
-        .with_clip_grad_norm(args.grad_clip)
-        .with_lr_scheduler(Box::new(scheduler))
-        .with_deferred_loss_readback();
-    if let Some(tokens) = args.length_bucket {
-        trainer = trainer.with_length_bucket(usize::try_from(tokens).unwrap_or(usize::MAX));
-    }
+    let mut trainer = configure_trainer(
+        model,
+        optimizer,
+        base.ctx.clone(),
+        base.engine.clone(),
+        &args,
+        micro_per_step,
+        total_steps,
+        mixed,
+    );
     if base.engine.coop_matmul_active() {
         // The matmuls round activations and gradients to f16, so small
         // gradients need the loss scaled up to stay representable.
@@ -3079,9 +3131,6 @@ async fn train_with_flag(
             "matmuls: f16 cooperative matrices ({}=0 turns them off), dynamic loss scaling on",
             ferrotensor_backend::adapters::EXPERIMENTAL_ENV
         );
-    }
-    if mixed || base.engine.coop_matmul_active() {
-        trainer = trainer.with_grad_scaler(GradScaler::new());
     }
     if distributed {
         let sync_dir = args
@@ -3317,16 +3366,13 @@ async fn train_with_flag(
     }
 
     eprintln!("  step |   loss | grad norm |       lr | tok/s | s/step");
-    let mut loader = DataLoader::new_with_pad_token(
+    let mut loader = build_sft_loader(
         dataset.clone(),
         args.batch_size,
-        !distributed,
         base.tokenizer.pad_token_id,
-    )
-    .with_seed(args.seed);
-    if length_buckets_on(&args, distributed) {
-        loader = loader.with_length_buckets();
-    }
+        &args,
+        distributed,
+    );
     let mut step = start_step;
     let skip_micro = start_step * micro_per_step;
     let mut micro_seen = 0usize;

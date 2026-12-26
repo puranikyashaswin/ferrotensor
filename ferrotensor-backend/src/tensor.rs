@@ -1190,14 +1190,14 @@ pub(crate) fn map_for_read(
 /// [`request_map`] state once the mapping succeeded.
 const MAP_MAPPED: u8 = 1;
 /// [`request_map`] state once the mapping failed.
-const MAP_FAILED: u8 = 2;
+pub(crate) const MAP_FAILED: u8 = 2;
 
 /// Asks wgpu to map `slice` for reading and returns the state the request
 /// reaches: 0 while it is pending, then [`MAP_MAPPED`] or [`MAP_FAILED`]. The
 /// state changes only while the device is polled, after the submission that
 /// writes the buffer has finished. It is [`MAP_FAILED`] from the start while
 /// the recorded work is held.
-fn request_map(context: &WgpuContext, slice: &wgpu::BufferSlice<'_>) -> Arc<AtomicU8> {
+pub(crate) fn request_map(context: &WgpuContext, slice: &wgpu::BufferSlice<'_>) -> Arc<AtomicU8> {
     if context.is_held() {
         // The copy is in work that is not submitted, so the mapping would
         // succeed at once and show a buffer that nothing was written to.

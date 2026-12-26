@@ -247,6 +247,8 @@ fn tune_multi_card_json_emits_all_five_probes_and_caches_result() {
     // Probe 5: multi_card_exchange + tp_viability.
     let p5 = &report["multi_card_exchange"];
     assert_eq!(p5["verified"], true, "{p5}");
+    assert_eq!(p5["bidirectional"], false, "{p5}");
+    assert!(p5["mappable_primary_buffers"].is_boolean(), "{p5}");
     assert!(
         p5["distinct_devices"].is_boolean(),
         "missing distinct_devices boolean: {p5}"
@@ -276,8 +278,39 @@ fn tune_multi_card_json_emits_all_five_probes_and_caches_result() {
         );
     }
 
-    // Second run without --retune serves Probe 5 from cache only when distinct
-    // PCI-identified devices matched; single-card or software hosts re-measure Probe 5.
+    // Opt-in bidirectional exchange re-measures Probe 5 with KernelTiming::Off
+    // and reports spin_poll_us + mappable_primary_buffers.
+    let bidir_out = ferrotensor(
+        &[
+            "tune",
+            "--allow-software",
+            "--multi-card",
+            "--bidirectional",
+            "--exchange-iters",
+            "20",
+            "--cache",
+            cache_str,
+            "--json",
+        ],
+        &[],
+    );
+    let bidir_report = parse_stdout_json(&bidir_out);
+    assert_eq!(bidir_report["from_cache"], false, "{bidir_report}");
+    let bp5 = &bidir_report["multi_card_exchange"];
+    assert_eq!(bp5["verified"], true, "{bp5}");
+    assert_eq!(bp5["bidirectional"], true, "{bp5}");
+    assert!(bp5["mappable_primary_buffers"].is_boolean(), "{bp5}");
+    assert!(
+        bp5["spin_poll_us"].as_f64().is_some_and(|v| v >= 0.0),
+        "missing spin_poll_us: {bp5}"
+    );
+    assert!(
+        bp5["exchange_1mb_gbps"].as_f64().unwrap_or(0.0) > 0.0,
+        "{bp5}"
+    );
+
+    // Second unidirectional run without --retune serves Probe 5 from cache only when
+    // distinct PCI-identified devices matched; single-card or software hosts re-measure Probe 5.
     let cached_out = ferrotensor(
         &[
             "tune",
@@ -298,13 +331,31 @@ fn tune_multi_card_json_emits_all_five_probes_and_caches_result() {
         assert_eq!(cached_report["from_cache"], false, "{cached_report}");
     }
 
-    // Without `--multi-card` on a single-GPU / software host, `tune --json`
-    // omits `multi_card_exchange` and `tp_viability` even when cached on disk.
+    // Without `--multi-card` on a single-GPU / software host, `--bidirectional`
+    // is rejected with exit code 2, and plain `tune --json` omits Probe 5.
     let info = parse_stdout_json(&ferrotensor(&["info", "--json"], &[]));
     let hw_gpus = info["adapters"].as_array().map_or(0, |arr| {
         arr.iter().filter(|a| a["device_type"] != "Cpu").count()
     });
     if hw_gpus < 2 {
+        let bad_bidir = ferrotensor(
+            &[
+                "tune",
+                "--allow-software",
+                "--bidirectional",
+                "--cache",
+                cache_str,
+                "--json",
+            ],
+            &[],
+        );
+        let err = parse_error_json(&bad_bidir, 2);
+        assert!(
+            err["error"]
+                .as_str()
+                .is_some_and(|s| s.contains("--bidirectional")),
+            "{err}"
+        );
         let single_out = ferrotensor(
             &["tune", "--allow-software", "--cache", cache_str, "--json"],
             &[],
@@ -337,8 +388,8 @@ fn finetune_autotune_plan_runs_on_tiny_model_and_records_selected_plan() {
     let cache_path = tmp.path().join("calibrate.txt");
     let cache_env = [("FERROTENSOR_CALIBRATE_CACHE", s(&cache_path))];
 
-    // Run 1: multi-step run (20 steps) so the trial-step searcher actually runs
-    // candidate trials and records the chosen plan in JSON output.
+    // Run 1: multi-step run (30 steps) so the trial-step searcher actually runs
+    // candidate trials (1 warmup + 2 timed steps each) and records the chosen plan.
     let out_search = tmp.path().join("run-search");
     let res = ferrotensor(
         &[
@@ -356,7 +407,7 @@ fn finetune_autotune_plan_runs_on_tiny_model_and_records_selected_plan() {
             "--lora-rank",
             "4",
             "--max-steps",
-            "20",
+            "30",
             "--log-every",
             "5",
             "--autotune-plan",
@@ -367,7 +418,7 @@ fn finetune_autotune_plan_runs_on_tiny_model_and_records_selected_plan() {
         &cache_env,
     );
     let json = parse_stdout_json(&res);
-    assert_eq!(json["steps"], 20, "{json}");
+    assert_eq!(json["steps"], 30, "{json}");
     assert!(json["chosen"].is_object(), "{json}");
     assert!(json["calibration"].is_object(), "{json}");
     let sp = &json["selected_plan"];

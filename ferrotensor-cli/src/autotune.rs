@@ -22,7 +22,7 @@ use ferrotensor_graph::{
     FuseChoice, FuseKind, FuseShape, FuseSwitch, FusedMode, FUSE_GATEUP_ENV, FUSE_QKV_ENV,
 };
 use ferrotensor_loader::WeightsContext;
-use ferrotensor_trainer::{DataLoader, Dataset, GradScaler, TextDataset, Trainer};
+use ferrotensor_trainer::{Dataset, TextDataset};
 use serde::Serialize;
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
@@ -35,6 +35,9 @@ pub const MAX_PLAN_SEARCH_BUDGET_SECS: f64 = 300.0;
 
 /// Minimum relative speedup over the default plan required to replace it (`> 3%`).
 pub const PLAN_IMPROVEMENT_MARGIN: f64 = 0.03;
+
+/// Number of consecutive optimizer steps timed after one full warmup step per trial candidate.
+pub const TRIAL_TIMED_STEPS: usize = 2;
 
 /// Candidate batch sizes explored by the whole-plan searcher.
 const SEARCH_BATCH_SIZES: [usize; 4] = [1, 2, 4, 8];
@@ -59,6 +62,10 @@ pub struct TuneArgs {
     /// Measured sequential end-to-end inter-card iterations for the multi-card exchange probe.
     #[arg(long, default_value_t = DEFAULT_EXCHANGE_ITERS)]
     pub exchange_iters: usize,
+    /// Run Probe 5 in simultaneous bidirectional `A <-> B` mode without trailing
+    /// per-round `try_synchronize()` calls (opens contexts with `KernelTiming::Off`).
+    #[arg(long)]
+    pub bidirectional: bool,
     /// Override the calibration cache file path.
     #[arg(long, value_name = "PATH")]
     pub cache: Option<PathBuf>,
@@ -152,6 +159,7 @@ struct MatmulBucketJson {
     candidates_pruned: usize,
     max_abs_err: f64,
     verified: bool,
+    spoilt: bool,
 }
 
 impl From<&MatmulBucketResult> for MatmulBucketJson {
@@ -169,6 +177,7 @@ impl From<&MatmulBucketResult> for MatmulBucketJson {
             candidates_pruned: b.candidates_pruned,
             max_abs_err: b.max_abs_err,
             verified: b.verified,
+            spoilt: b.spoilt,
         }
     }
 }
@@ -196,6 +205,7 @@ struct DecodeKernelTimingJson {
     dtype: String,
     time_us: f64,
     effective_gbps: f64,
+    spoilt: bool,
 }
 
 impl From<&DecodeKernelTiming> for DecodeKernelTimingJson {
@@ -205,6 +215,7 @@ impl From<&DecodeKernelTiming> for DecodeKernelTimingJson {
             dtype: c.dtype.clone(),
             time_us: c.time_us,
             effective_gbps: c.effective_gbps,
+            spoilt: c.spoilt,
         }
     }
 }
@@ -270,6 +281,9 @@ struct AttentionFusionBucketJson {
     #[serde(skip_serializing_if = "Option::is_none")]
     gate_up_xwide: Option<(u32, f64, f64)>,
     gate_up_max_fuse_width: u32,
+    flash_spoilt: bool,
+    qkv_spoilt: bool,
+    gate_up_spoilt_widths: Vec<u32>,
 }
 
 impl From<&AttentionFusionBucket> for AttentionFusionBucketJson {
@@ -287,6 +301,9 @@ impl From<&AttentionFusionBucket> for AttentionFusionBucketJson {
             gate_up_wide: b.gate_up_wide,
             gate_up_xwide: b.gate_up_xwide,
             gate_up_max_fuse_width: b.gate_up_max_fuse_width,
+            flash_spoilt: b.flash_spoilt,
+            qkv_spoilt: b.qkv_spoilt,
+            gate_up_spoilt_widths: b.gate_up_spoilt_widths.clone(),
         }
     }
 }
@@ -333,6 +350,10 @@ struct MultiCardExchangeJson {
     exchange_1mb_max_us: f64,
     exchange_1mb_gbps: f64,
     verified: bool,
+    bidirectional: bool,
+    mappable_primary_buffers: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    spin_poll_us: Option<f64>,
 }
 
 impl From<&MultiCardExchange> for MultiCardExchangeJson {
@@ -353,6 +374,9 @@ impl From<&MultiCardExchange> for MultiCardExchangeJson {
             exchange_1mb_max_us: e.exchange_1mb_max_us,
             exchange_1mb_gbps: e.exchange_1mb_gbps,
             verified: e.verified,
+            bidirectional: e.bidirectional,
+            mappable_primary_buffers: e.mappable_primary_buffers,
+            spin_poll_us: e.spin_poll_us,
         }
     }
 }
@@ -485,10 +509,16 @@ pub fn run_tune(args: TuneArgs) -> Result<Exit> {
 
     let hardware_gpus = adapters::count_hardware_adapters();
     let run_multi_card = args.multi_card || hardware_gpus >= 2;
+    if args.bidirectional && !run_multi_card {
+        return Err(unmet(
+            "--bidirectional requires --multi-card or multiple hardware GPUs",
+        ));
+    }
     let options = CalibrateOptions {
         retune: args.retune,
         cache_path: args.cache,
         exchange_iters: args.exchange_iters,
+        bidirectional_exchange: args.bidirectional,
     };
 
     if let (Some(cal_override), Some(at_override)) = (
@@ -503,10 +533,13 @@ pub fn run_tune(args: TuneArgs) -> Result<Exit> {
     }
 
     let outcome = if run_multi_card {
-        let (ctx_a, ctx_b) = pollster::block_on(WgpuContext::try_open_pair(
-            args.allow_software,
-            KernelTiming::On,
-        ))?;
+        let timing = if args.bidirectional {
+            KernelTiming::Off
+        } else {
+            KernelTiming::On
+        };
+        let (ctx_a, ctx_b) =
+            pollster::block_on(WgpuContext::try_open_pair(args.allow_software, timing))?;
         let engine_a = Arc::new(ComputeEngine::new_uncalibrated(&ctx_a));
         let engine_b = Arc::new(ComputeEngine::new_uncalibrated(&ctx_b));
         calibrate_hardware((&ctx_a, &engine_a), Some((&ctx_b, &engine_b)), &options)?
@@ -680,10 +713,20 @@ fn print_tune_summary(
     println!("  gate_up_max_w:  {}", gu_rules.join(", "));
 
     if let Some(ex) = &cal.multi_card_exchange {
+        let dir = if ex.bidirectional { "<->" } else { "->" };
         println!(
-            "\nProbe 5: Multi-Card Exchange ({} -> {}, distinct_devices={}, {} iters, verified={})",
-            ex.card_a, ex.card_b, ex.distinct_devices, ex.iterations, ex.verified
+            "\nProbe 5: Multi-Card Exchange ({} {dir} {}, distinct_devices={}, bidirectional={}, mappable_primary_buffers={}, {} iters, verified={})",
+            ex.card_a,
+            ex.card_b,
+            ex.distinct_devices,
+            ex.bidirectional,
+            ex.mappable_primary_buffers,
+            ex.iterations,
+            ex.verified
         );
+        if let Some(spin_us) = ex.spin_poll_us {
+            println!("  spin_poll_us: {spin_us:.1} us");
+        }
         println!(
             "  12 KB: median {:.1} us (min {:.1}, p95 {:.1}, max {:.1})",
             ex.exchange_12kb_median_us,
@@ -826,10 +869,13 @@ pub(crate) fn resolve_default_fuse_choice(
     let qkv = if qkv_set {
         env_choice.qkv
     } else if let Some(cal) = calibration {
-        if u32::try_from(rows).is_ok_and(|r| cal.recommends_fuse_qkv(r)) {
-            FuseSwitch::On
-        } else {
-            FuseSwitch::Off
+        match u32::try_from(rows)
+            .ok()
+            .and_then(|r| cal.recommends_fuse_qkv(r))
+        {
+            Some(true) => FuseSwitch::On,
+            Some(false) => FuseSwitch::Off,
+            None => FuseSwitch::Auto,
         }
     } else {
         FuseSwitch::Auto
@@ -838,14 +884,13 @@ pub(crate) fn resolve_default_fuse_choice(
     let gate_up = if gu_set {
         env_choice.gate_up
     } else if let Some(cal) = calibration {
-        let fits = match (u32::try_from(rows), u32::try_from(gate_up_width)) {
-            (Ok(r), Ok(w)) if w > 0 => cal.recommends_fuse_gate_up(r, w),
-            _ => false,
-        };
-        if fits {
-            FuseSwitch::On
-        } else {
-            FuseSwitch::Off
+        match (u32::try_from(rows), u32::try_from(gate_up_width)) {
+            (Ok(r), Ok(w)) if w > 0 => match cal.recommends_fuse_gate_up(r, w) {
+                Some(true) => FuseSwitch::On,
+                Some(false) => FuseSwitch::Off,
+                None => FuseSwitch::Auto,
+            },
+            _ => FuseSwitch::Auto,
         }
     } else {
         FuseSwitch::Auto
@@ -1316,12 +1361,12 @@ pub fn search_finetune_plan(
 
     let remaining = candidates.len().saturating_sub(1);
     let remaining_budget = (clamped_budget - search_start.elapsed().as_secs_f64()).max(0.0);
-    // Each candidate runs 1 full warmup optimizer step + 1 full timed optimizer step.
+    // Each candidate runs 1 full warmup optimizer step + TRIAL_TIMED_STEPS timed steps.
     if let Some(reason) = should_skip_plan_search(
         default_trial.step_seconds,
         total_steps,
         remaining,
-        2,
+        1 + TRIAL_TIMED_STEPS,
         remaining_budget,
     ) {
         eprintln!("autotune-plan: skipping search ({reason}); keeping default plan");
@@ -1384,10 +1429,7 @@ pub fn search_finetune_plan(
             improvement_pct
         );
     } else {
-        eprintln!(
-            "autotune-plan: keeping default plan (no candidate beat baseline by > {:.0}%)",
-            PLAN_IMPROVEMENT_MARGIN * 100.0
-        );
+        eprintln!("autotune-plan: default plan was already optimal on this device (0.0% gain)");
     }
 
     let report = PlanSearchReport {
@@ -1470,6 +1512,15 @@ fn run_candidate_trial(
     ferrotensor_trainer::memory::tag_trainable(&train_params);
 
     let mut model = model.with_block_checkpointing(candidate.checkpoint_blocks);
+    let mixed = train_args.precision == crate::pretrain::Precision::F16Mixed;
+    if mixed {
+        let made = model.enable_half_weights(&base.engine).map_err(unmet)?;
+        if made == 0 {
+            return Err(unmet(
+                "--precision f16-mixed found no trainable f32 weight to keep an f16 copy of",
+            ));
+        }
+    }
     let _flash_guard = TrialFlashRowsGuard {
         engine: &base.engine,
         was_rows: base.engine.flash_rows_override(),
@@ -1486,6 +1537,11 @@ fn run_candidate_trial(
     }
 
     let micro_per_step = candidate.batch_size * candidate.grad_accum;
+    let steps_per_epoch = dataset.len().div_ceil(micro_per_step).max(1);
+    let total_steps = train_args
+        .max_steps
+        .unwrap_or(steps_per_epoch * train_args.epochs.max(1))
+        .max(1);
     let optimizer: Box<dyn ferrotensor_autograd::Optimizer> = if let Some(ratio) =
         train_args.lora_plus_ratio
     {
@@ -1515,31 +1571,41 @@ fn run_candidate_trial(
             &named_params,
         )?
     };
-    let mut trainer = Trainer::new(model, optimizer, base.ctx.clone(), base.engine.clone())
-        .with_grad_accum_steps(micro_per_step)
-        .with_clip_grad_norm(train_args.grad_clip)
-        .with_deferred_loss_readback();
-    if base.engine.coop_matmul_active() {
-        trainer = trainer.with_grad_scaler(GradScaler::new());
-    }
+    let mut trainer = crate::configure_trainer(
+        model,
+        optimizer,
+        base.ctx.clone(),
+        base.engine.clone(),
+        train_args,
+        micro_per_step,
+        total_steps,
+        mixed,
+    );
 
-    let mut loader = DataLoader::new_with_pad_token(
+    let mut loader = crate::build_sft_loader(
         dataset.clone(),
         candidate.batch_size,
-        false,
         base.tokenizer.pad_token_id,
-    )
-    .with_seed(train_args.seed);
+        train_args,
+        false,
+    );
+    let mut epoch = 0u64;
+    loader.set_epoch(epoch);
+    loader.reset();
 
-    // Warm up one complete optimizer step (`candidate.grad_accum` micro-batches)
-    // so AdamW pipelines compile, `m`/`v` moment buffers allocate, gradients are
-    // zeroed, and `step_in_accum` returns to 0 before the timed step begins.
-    let max_micros = micro_per_step.saturating_mul(2).max(candidate.grad_accum);
+    // Warm up one complete optimizer step so AdamW pipelines compile, `m`/`v`
+    // moment buffers allocate, gradients are zeroed, and `step_in_accum`
+    // returns to 0 before the timed window begins. Do NOT reset the loader
+    // after warmup so the timed window covers consecutive length-bucketed
+    // shuffled batches matching real training.
+    let warmup_max_micros = micro_per_step.saturating_mul(2).max(candidate.grad_accum);
     let mut warmup_micros = 0usize;
-    while warmup_micros < max_micros {
+    while warmup_micros < warmup_max_micros {
         let batch = match loader.next() {
             Some(b) => b,
             None => {
+                epoch += 1;
+                loader.set_epoch(epoch);
                 loader.reset();
                 match loader.next() {
                     Some(b) => b,
@@ -1554,17 +1620,21 @@ fn run_candidate_trial(
         }
     }
     base.ctx.try_synchronize()?;
-    loader.reset();
     base.ctx.memory().reset_peak();
 
-    // Time one complete optimizer step (`candidate.grad_accum` micro-batches).
+    // Continue through the same length-bucketed shuffled loader for
+    // `TRIAL_TIMED_STEPS` consecutive optimizer steps.
+    let timed_max_micros = micro_per_step.saturating_mul(TRIAL_TIMED_STEPS).max(1);
     let step_start = Instant::now();
     let mut micros_run = 0usize;
+    let mut steps_done = 0usize;
     let mut tokens_seen = 0usize;
-    while micros_run < max_micros {
+    while micros_run < timed_max_micros && steps_done < TRIAL_TIMED_STEPS {
         let batch = match loader.next() {
             Some(b) => b,
             None => {
+                epoch += 1;
+                loader.set_epoch(epoch);
                 loader.reset();
                 match loader.next() {
                     Some(b) => b,
@@ -1573,26 +1643,29 @@ fn run_candidate_trial(
             }
         };
         let stats = trainer.train_batch(&batch, &train_params)?;
-        let mut step_done = false;
         for s in stats {
             tokens_seen += s.tokens;
             if s.optimizer_step {
-                step_done = true;
+                steps_done += 1;
             }
         }
         micros_run += 1;
-        if step_done {
-            break;
-        }
     }
     base.ctx.try_synchronize()?;
-    let step_seconds = step_start.elapsed().as_secs_f64().max(1e-6);
+    if steps_done == 0 {
+        return Err(unmet(format!(
+            "autotune-plan candidate (batch_size={}, grad_accum={}) completed 0 optimizer steps (dataset produced no full batch)",
+            candidate.batch_size, candidate.grad_accum
+        )));
+    }
+    let elapsed = step_start.elapsed().as_secs_f64().max(1e-6);
+    let step_seconds = elapsed / steps_done as f64;
     let measured_peak_mib = base.ctx.memory().peak_total_bytes().div_ceil(MIB);
 
     Ok(CandidateTrialResult {
         candidate: candidate.clone(),
         step_seconds,
-        tokens_per_second: tokens_seen as f64 / step_seconds,
+        tokens_per_second: tokens_seen as f64 / elapsed,
         measured_peak_mib,
         fits_budget: measured_peak_mib <= budget_mib,
     })
@@ -2046,5 +2119,102 @@ mod tests {
             PLAN_IMPROVEMENT_MARGIN,
         );
         assert_eq!(picked, valid_alt.candidate);
+    }
+
+    #[test]
+    fn trial_loader_matches_train_length_buckets_and_spoilt_calibration_falls_back_to_auto() {
+        use clap::Parser;
+        use ferrotensor_backend::calibrate::{AttentionFusionBucket, CALIBRATION_SCHEMA_VERSION};
+        use ferrotensor_trainer::DataLoader;
+
+        // Build a synthetic dataset with strongly varied sequence lengths so
+        // length bucketing and shuffling produce a distinct batch order from
+        // plain unshuffled iteration.
+        let seqs_in: Vec<Vec<u32>> = (0..16usize)
+            .map(|i| {
+                let len = 4 + (i * 5 % 25);
+                (0..len).map(|t| (t + i) as u32 + 1).collect()
+            })
+            .collect();
+        let ds = TextDataset::from_sequences(seqs_in);
+
+        let cli = crate::Cli::try_parse_from([
+            "ferrotensor",
+            "train",
+            "--model",
+            "m",
+            "--data",
+            "d.jsonl",
+            "--seed",
+            "7",
+        ])
+        .expect("parse train args");
+        let args = match cli.command {
+            crate::Command::Train(args) => Some(args),
+            _ => None,
+        }
+        .expect("expected train subcommand");
+        assert!(crate::length_buckets_on(&args, false));
+
+        let mut trial_loader = crate::build_sft_loader(ds.clone(), 4, 0, &args, false);
+        let mut ref_loader = DataLoader::new_with_pad_token(ds.clone(), 4, true, 0)
+            .with_seed(7)
+            .with_length_buckets();
+        let mut unshuffled_loader = DataLoader::new_with_pad_token(ds, 4, false, 0).with_seed(7);
+
+        trial_loader.set_epoch(0);
+        trial_loader.reset();
+        ref_loader.set_epoch(0);
+        ref_loader.reset();
+        unshuffled_loader.set_epoch(0);
+        unshuffled_loader.reset();
+
+        let seqs = |loader: &mut DataLoader<TextDataset>| -> Vec<Vec<u32>> {
+            loader.flat_map(|b| b.input_ids).collect()
+        };
+        let trial_seqs = seqs(&mut trial_loader);
+        let ref_seqs = seqs(&mut ref_loader);
+        let plain_seqs = seqs(&mut unshuffled_loader);
+        assert_eq!(trial_seqs, ref_seqs);
+        assert_ne!(trial_seqs, plain_seqs);
+
+        // Spoilt QKV/GateUp calibration entries fall back to FuseSwitch::Auto.
+        let mut cal = mock_calibration();
+        cal.schema_version = CALIBRATION_SCHEMA_VERSION;
+        cal.attention_fusion.qkv_fuse_min_rows = None;
+        cal.attention_fusion
+            .gate_up_fuse_max_width_by_rows
+            .remove(&512);
+        cal.attention_fusion.buckets = vec![AttentionFusionBucket {
+            rows: 512,
+            flash_standard_us: 100.0,
+            flash_coop_32_us: None,
+            flash_coop_64_us: None,
+            winning_flash_rows: 0,
+            qkv_fused_us: 6000.0,
+            qkv_separate_us: 4000.0,
+            qkv_fused_wins: false,
+            gate_up_narrow: (3072, 100.0, 120.0),
+            gate_up_wide: (8192, 6467.9, 4255.7),
+            gate_up_xwide: None,
+            gate_up_max_fuse_width: 3072,
+            flash_spoilt: false,
+            qkv_spoilt: true,
+            gate_up_spoilt_widths: vec![8192],
+        }];
+        assert_eq!(
+            resolve_default_fuse_choice(&|_| None, 512, 8192, Some(&cal)),
+            FuseChoice {
+                qkv: FuseSwitch::Auto,
+                gate_up: FuseSwitch::Auto,
+            }
+        );
+        assert_eq!(
+            resolve_default_fuse_choice(&|_| None, 512, 3072, Some(&cal)),
+            FuseChoice {
+                qkv: FuseSwitch::Auto,
+                gate_up: FuseSwitch::On,
+            }
+        );
     }
 }

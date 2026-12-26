@@ -1315,6 +1315,79 @@ impl WgpuContext {
         result
     }
 
+    /// Spin-polls both `self` and `other` with non-blocking `PollType::Poll`
+    /// until `done_a()` and `done_b()` are both true, honoring either context's
+    /// GPU wait timeout and returning elapsed spin time in microseconds.
+    ///
+    /// # Errors
+    /// [`ReadbackError::Stalled`] if either context already stalled or wait
+    /// time exceeds the tighter timeout; [`ReadbackError::Poll`] on poll error.
+    pub(crate) fn spin_poll_pair_until_us(
+        &self,
+        other: &Self,
+        done_a: impl Fn() -> bool,
+        done_b: impl Fn() -> bool,
+    ) -> Result<f64, ReadbackError> {
+        if self.gpu_stalled.load(Ordering::Acquire) || other.gpu_stalled.load(Ordering::Acquire) {
+            return Err(ReadbackError::Stalled {
+                waited: Duration::ZERO,
+            });
+        }
+        let timeout = match (self.gpu_timeout, other.gpu_timeout) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        };
+        let started = Instant::now();
+        let mut polls = 0u32;
+        let result = loop {
+            let mut ready_a = done_a();
+            let mut ready_b = done_b();
+            if ready_a && ready_b {
+                break Ok(started.elapsed().as_secs_f64() * 1e6);
+            }
+            if !ready_a {
+                if let Err(err) = self.poll() {
+                    break Err(err);
+                }
+                ready_a = done_a();
+            }
+            if !ready_b {
+                if let Err(err) = other.poll() {
+                    break Err(err);
+                }
+                ready_b = done_b();
+            }
+            if ready_a && ready_b {
+                break Ok(started.elapsed().as_secs_f64() * 1e6);
+            }
+            if let Some(limit) = timeout {
+                let waited = started.elapsed();
+                if waited >= limit {
+                    if !ready_a {
+                        self.gpu_stalled.store(true, Ordering::Release);
+                    }
+                    if !ready_b {
+                        other.gpu_stalled.store(true, Ordering::Release);
+                    }
+                    record_gpu_stall();
+                    log::error!("bidirectional GPU spin-poll gave up after {waited:?}");
+                    break Err(ReadbackError::Stalled { waited });
+                }
+            }
+            polls = polls.saturating_add(1);
+            if polls < 256 {
+                std::hint::spin_loop();
+            } else if polls < 1024 {
+                std::thread::yield_now();
+            } else {
+                std::thread::sleep(Duration::from_micros(50));
+            }
+        };
+        GpuCounters::add_elapsed(&self.counters.gpu_wait_nanos, started);
+        GpuCounters::add_elapsed(&other.counters.gpu_wait_nanos, started);
+        result
+    }
+
     /// Submits the recorded work and returns the number of the last
     /// submission, to pass to [`wait_for_submission`](Self::wait_for_submission).
     pub fn submission_mark(&self) -> u64 {

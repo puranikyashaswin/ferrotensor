@@ -14,9 +14,10 @@ mod gpu_lock;
 
 use ferrotensor_backend::calibrate::{
     calibrate_hardware, load_calibration_cache, probe_attention_and_fusion, probe_decode_skinny,
-    probe_matrix_cores, probe_memory_roofline, probe_multi_card_exchange, save_calibration_cache,
-    CalibrateOptions, CalibrationKey, ParallelMode, CALIBRATION_SCHEMA_VERSION,
-    DEFAULT_EXCHANGE_ITERS, FUSION_ROW_BUCKETS, MATRIX_CORE_ROW_BUCKETS,
+    probe_matrix_cores, probe_memory_roofline, probe_multi_card_exchange,
+    probe_multi_card_exchange_with_mode, save_calibration_cache, CalibrateOptions, CalibrationKey,
+    ParallelMode, CALIBRATION_SCHEMA_VERSION, DEFAULT_EXCHANGE_ITERS, FUSION_ROW_BUCKETS,
+    MATRIX_CORE_ROW_BUCKETS,
 };
 use ferrotensor_backend::{ComputeEngine, KernelTiming, WgpuContext};
 use std::path::PathBuf;
@@ -96,13 +97,20 @@ fn probes_one_through_four_verify_bandwidth_f64_parity_and_cache_roundtrip() {
     assert_eq!(engine.flash_rows_override(), prev_flash_rows);
     engine.set_flash_rows(0);
     assert_eq!(fusion.buckets.len(), FUSION_ROW_BUCKETS.len());
-    assert_eq!(
-        fusion.gate_up_fuse_max_width_by_rows.len(),
-        FUSION_ROW_BUCKETS.len()
+    assert!(
+        fusion.gate_up_fuse_max_width_by_rows.len() <= FUSION_ROW_BUCKETS.len(),
+        "{fusion:?}"
     );
     for bucket in &fusion.buckets {
         assert!(bucket.flash_standard_us > 0.0);
         assert!(bucket.qkv_fused_us > 0.0 && bucket.qkv_separate_us > 0.0);
+        assert_eq!(
+            fusion
+                .gate_up_fuse_max_width_by_rows
+                .contains_key(&bucket.rows),
+            bucket.gate_up_spoilt_widths.is_empty(),
+            "spoilt bucket inclusion mismatch: {bucket:?}"
+        );
     }
 
     // Full calibrate_hardware + cache save/load round-trip.
@@ -111,6 +119,7 @@ fn probes_one_through_four_verify_bandwidth_f64_parity_and_cache_roundtrip() {
         retune: true,
         cache_path: Some(cache_path.clone()),
         exchange_iters: 10,
+        bidirectional_exchange: false,
     };
     let first = calibrate_hardware((&ctx, &engine), None, &options).expect("calibrate first run");
     assert!(!first.from_cache);
@@ -169,6 +178,7 @@ fn probes_one_through_four_verify_bandwidth_f64_parity_and_cache_roundtrip() {
             retune: false,
             cache_path: Some(cache_path.clone()),
             exchange_iters: 10,
+            bidirectional_exchange: false,
         },
     )
     .expect("calibrate cached run");
@@ -227,8 +237,42 @@ fn probe_five_multi_card_exchange_verifies_payloads_stats_and_tp_viability() {
     )
     .expect("probe 5 exchange (1000 iters)");
     assert!(full.verified);
+    assert!(!full.bidirectional);
+    assert_eq!(full.spin_poll_us, None);
     assert_eq!(full.iterations, DEFAULT_EXCHANGE_ITERS);
     assert!(full.exchange_12kb_median_us > 0.0);
     assert!(full.exchange_1mb_median_us > 0.0);
     assert!(full.exchange_1mb_gbps > 0.0);
+}
+
+#[test]
+#[ignore = "needs a GPU or lavapipe; run with --ignored --test-threads=1"]
+fn probe_five_bidirectional_exchange_verifies_both_cards() {
+    let _lock = gpu_lock::lock();
+    let (ctx_a, ctx_b) = pollster::block_on(WgpuContext::try_open_pair(true, KernelTiming::Off))
+        .expect("open pair of independent GPU devices with KernelTiming::Off");
+    let engine_a = Arc::new(ComputeEngine::new(&ctx_a));
+    let engine_b = Arc::new(ComputeEngine::new(&ctx_b));
+
+    let exchange =
+        probe_multi_card_exchange_with_mode((&ctx_a, &engine_a), (&ctx_b, &engine_b), 20, true)
+            .expect("probe 5 bidirectional exchange (20 iters)");
+    assert!(exchange.verified);
+    assert!(exchange.bidirectional);
+    assert_eq!(exchange.iterations, 20);
+    assert!(
+        exchange
+            .spin_poll_us
+            .is_some_and(|v| v.is_finite() && v >= 0.0),
+        "expected valid spin_poll_us: {exchange:?}"
+    );
+    assert!(exchange.exchange_12kb_min_us > 0.0);
+    assert!(exchange.exchange_12kb_min_us <= exchange.exchange_12kb_median_us);
+    assert!(exchange.exchange_12kb_median_us <= exchange.exchange_12kb_p95_us);
+    assert!(exchange.exchange_12kb_p95_us <= exchange.exchange_12kb_max_us);
+    assert!(exchange.exchange_1mb_min_us > 0.0);
+    assert!(exchange.exchange_1mb_min_us <= exchange.exchange_1mb_median_us);
+    assert!(exchange.exchange_1mb_median_us <= exchange.exchange_1mb_p95_us);
+    assert!(exchange.exchange_1mb_p95_us <= exchange.exchange_1mb_max_us);
+    assert!(exchange.exchange_1mb_gbps.is_finite() && exchange.exchange_1mb_gbps > 0.0);
 }
