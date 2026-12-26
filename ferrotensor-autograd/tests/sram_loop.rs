@@ -14,7 +14,7 @@ use std::sync::Arc;
 
 use ferrotensor_autograd::{no_grad, Tensor};
 use ferrotensor_backend::{
-    ComputeEngine, LoopAct, LoopSpec, SramLoopError, UnifiedTensor, WgpuContext,
+    ComputeEngine, LoopAct, LoopSpec, LoopWeights, SramLoopError, UnifiedTensor, WgpuContext,
 };
 
 /// Largest difference from the ops, relative to the value or absolute below 1.
@@ -451,8 +451,8 @@ fn the_tape_takes_the_loop_only_where_its_backward_runs_side_by_side() {
     }
 }
 
-/// Gated rows too wide for the backward kernel but not for the forward one:
-/// training takes the ops in both directions.
+/// Gated rows too wide for the backward kernel but not for the forward one, on
+/// whatever device this is: training takes the ops in both directions.
 #[test]
 #[ignore = "needs a GPU"]
 fn a_backward_no_kernel_takes_runs_both_ways_as_ops() {
@@ -463,12 +463,10 @@ fn a_backward_no_kernel_takes_runs_both_ways_as_ops() {
         act: LoopAct::Silu,
         residual: true,
     };
-    // A device with half the workgroup memory takes half the width.
-    let width = if ctx.profile().max_workgroup_storage_bytes >= 32768 {
-        2048
-    } else {
-        1024
-    };
+    // A gated row of H values takes 8 H + 16 bytes of workgroup memory going
+    // forward and 20 H + 32 going back: the first width past the backward.
+    let bytes = ctx.profile().max_workgroup_storage_bytes as usize;
+    let width = 4 * ((bytes - 32) / 80 + 1);
     let h = Tensor::new(ctx.clone(), tensor(&ctx, &[1, width], 0));
     // Scaled so that sums of `width` products stay near 1.
     let w: Vec<Tensor> = weights(&ctx, width, true)
@@ -482,6 +480,19 @@ fn a_backward_no_kernel_takes_runs_both_ways_as_ops() {
             leaf(&ctx, &data, &w.data.shape)
         })
         .collect();
+    let lw = LoopWeights {
+        norm: &w[0].data,
+        linear: &w[1].data,
+        bias: &w[2].data,
+        gate: Some((&w[3].data, &w[4].data)),
+    };
+    let forward = engine.sram_loop_check(&ctx, &h.data, &lw, spec, false);
+    assert_eq!(forward, Ok(()), "width {width}");
+    let backward = engine.sram_loop_check(&ctx, &h.data, &lw, spec, true);
+    assert!(
+        matches!(backward, Err(SramLoopError::Unsupported(_))),
+        "width {width}: {backward:?}"
+    );
 
     let before = ctx.gpu_counters();
     no_grad(|| run(&h, &w, spec, &engine));
