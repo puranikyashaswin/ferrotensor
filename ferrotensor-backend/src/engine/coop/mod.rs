@@ -27,6 +27,7 @@
 //! candidates where they run, when `FERROTENSOR_AUTOTUNE=1`. This file holds
 //! the kernel template, the cache of compiled kernels and the engine methods.
 
+use super::act16::no_f16;
 use super::{grid, immediate_params, uniform, ComputeEngine, Epilogue, Kernel};
 use crate::kernel_timing::KernelLabel;
 use crate::shader_checks::ShaderChecks;
@@ -643,6 +644,7 @@ impl ComputeEngine {
         config: Option<CoopConfig>,
         ep: Epilogue,
     ) -> Result<CoopConfig, String> {
+        no_f16("matmul_coop_into", [("a", a), ("out", out)])?;
         let Some(coop) = self.coop.as_ref() else {
             return Err("matmul_coop_into: this device has no f16 cooperative matrices".into());
         };
@@ -811,7 +813,9 @@ impl ComputeEngine {
         ep: Epilogue,
     ) -> Option<()> {
         let coop = self.coop.as_ref()?;
-        if !self.coop_weight_gradient_active() || x.dtype != DType::FP32 || dy.dtype != DType::FP32
+        // An f16 output goes to `matmul_at_into`, which refuses it.
+        if !self.coop_weight_gradient_active()
+            || [x, dy, out].iter().any(|t| t.dtype != DType::FP32)
         {
             return None;
         }

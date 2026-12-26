@@ -10,6 +10,7 @@
 //! missing experts into slots in the callback. The module is its own and is
 //! built on first use.
 
+use super::act16::no_f16;
 use super::moe_rows::{RowBatch, ROW_TILE};
 use super::{immediate_params, uniform, ComputeEngine, Kernel, Params};
 use crate::q4::Q4Group;
@@ -1803,6 +1804,8 @@ impl ComputeEngine {
         out: &UnifiedTensor,
         accumulate: bool,
     ) -> Result<(), String> {
+        // The gate reads `x` before the experts check it.
+        no_f16("moe_shared_expert", [("x", x), ("out", out)])?;
         let h = shared.hidden;
         check_shared_gate(shared, shared_gate)?;
         let kernels = self.moe_kernels_checked(ctx)?;
@@ -1938,6 +1941,8 @@ impl ComputeEngine {
         if x.dtype != DType::FP32 || x.shape.iter().product::<usize>() != n * h {
             return Err(format!("x must be f32 [n, {h}], not {:?}", x.shape));
         }
+        // Before the router runs: `out` is otherwise looked at only per token.
+        no_f16("moe_block_forward", [("out", out)])?;
         let x2 = x.reshaped(&[n, h]);
         let router_logits = self.moe_router_logits(ctx, block.router, &x2)?;
         // One readback per layer: a tensor that the store queued before the

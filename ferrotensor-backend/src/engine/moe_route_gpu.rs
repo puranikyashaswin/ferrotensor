@@ -10,6 +10,7 @@
 //! one readback. Between two tokens the host loads experts that were missing
 //! and changes the table.
 
+use super::act16::no_f16;
 use super::moe::{MoeBlock, MoeRouting};
 use super::{immediate_params, uniform, ComputeEngine, Kernel};
 use crate::{DType, PendingReadback, UnifiedTensor, WgpuContext};
@@ -564,6 +565,9 @@ impl ComputeEngine {
         out: &UnifiedTensor,
         args: &ResidentArgs<'_>,
     ) -> Result<UnifiedTensor, String> {
+        // Before the routes are recorded: `out` is otherwise looked at only
+        // by the second half.
+        no_f16("moe_block_forward_resident", [("out", out)])?;
         let routed = self.moe_block_route_resident(ctx, block, x, args)?;
         self.moe_block_run_routed(ctx, block, x, out, args, &routed)?;
         Ok(routed.logits)

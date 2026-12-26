@@ -33,6 +33,7 @@
 //! them in order and then runs the epilogue once, so a column split, a
 //! residual, a bias or an accumulate never sees a partial sum.
 
+use super::act16::no_f16;
 use super::coop::{self, EpilogueKind, LoaderKind, MAX_SEGMENTS, MAX_SOURCES, SOURCE_BINDING};
 use super::{grid, immediate_params, uniform, Arg, ComputeEngine, Epilogue, Kernel, Params};
 use crate::{DType, UnifiedTensor, WgpuContext};
@@ -418,6 +419,15 @@ fn resolve<'a>(spec: &FusedSpec<'a>) -> Result<Resolved<'a>, String> {
             (EpilogueKind::SwiGluBackward, d_gu)
         }
     };
+    // b is f16 by rule; everything else is read and written as f32.
+    no_f16(
+        "matmul_fused",
+        std::iter::once(a0)
+            .chain(a_more.iter().copied())
+            .map(|t| ("a", t))
+            .chain(writes.iter().map(|&t| ("an output", t)))
+            .chain(extras.iter().map(|&(_, t)| ("an epilogue operand", t))),
+    )?;
     // A buffer bound read-only and writable in one dispatch is a wgpu
     // validation error, and two outputs on one buffer would overwrite each
     // other.

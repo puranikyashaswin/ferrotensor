@@ -1,6 +1,7 @@
 //! The 4-bit matvec for groups of 64, one simdgroup per few columns: the
 //! product of every 4-bit linear layer when decoding one token or a few rows.
 
+use super::act16::assert_no_f16;
 use super::{grid, immediate_params, uniform, ComputeEngine, Kernel};
 use crate::kernel_timing::KernelLabel;
 use crate::{DType, UnifiedTensor, WgpuContext};
@@ -451,6 +452,7 @@ impl ComputeEngine {
         (k, n): (u32, u32),
         [a, b, out]: [&UnifiedTensor; 3],
     ) {
+        assert_no_f16("matvec_q4_fast", [("a", a), ("out", out)]);
         let kernel = self.q4_fast_kernel(ctx, c);
         let params = uniform(ctx, bytemuck::cast_slice(&[k, n, 0, 0]));
         let label = KernelLabel {

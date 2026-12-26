@@ -1,5 +1,6 @@
 //! Matrix multiplication kernels.
 
+use super::act16::{assert_no_f16, no_f16};
 use super::coop::LoaderKind;
 use super::matvec_q4_fast::apple_subgroups;
 use super::skinny::SkinnyTile;
@@ -430,6 +431,7 @@ impl ComputeEngine {
         path: MatmulPath,
         ep: Epilogue,
     ) -> Result<Option<SmallMLaunch>, String> {
+        no_f16("matmul_with_path", [("a", a), ("out", out)])?;
         let ([m, k], [b0, b1]) = (a.shape.as_slice(), b.shape.as_slice()) else {
             return Err(format!(
                 "matmul_with_path: a and b must be 2-D, got {:?} and {:?}",
@@ -629,6 +631,7 @@ impl ComputeEngine {
         [a, b, out]: [&UnifiedTensor; 3],
         ep: Epilogue,
     ) -> Option<SmallMLaunch> {
+        assert_no_f16("matmul", [("a", a), ("out", out)]);
         let coop_layout = match layout {
             Layout::Plain => Some(false),
             Layout::TransposedB => Some(true),

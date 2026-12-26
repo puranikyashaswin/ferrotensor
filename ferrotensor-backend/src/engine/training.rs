@@ -1,5 +1,6 @@
 //! Losses, optimisers and gradient utilities.
 
+use super::act16::{assert_no_f16, no_f16};
 use super::{grid, groups64, uniform, ComputeEngine};
 use crate::{UnifiedTensor, WgpuContext};
 
@@ -146,6 +147,7 @@ impl ComputeEngine {
         grad: &UnifiedTensor,
         lr: f32,
     ) {
+        assert_no_f16("sgd_update", [("weight", weight), ("grad", grad)]);
         let lr_buf = uniform(ctx, bytemuck::cast_slice(&[lr]));
         self.run(
             ctx,
@@ -198,6 +200,10 @@ impl ComputeEngine {
         params: &AdamParams,
         range: std::ops::Range<usize>,
     ) -> Result<(), String> {
+        no_f16(
+            "adamw_update_range",
+            [("weight", weight), ("grad", grad), ("m", m), ("v", v)],
+        )?;
         let bounds = (
             kernel_word("start", range.start)?,
             kernel_word("end", range.end)?,
@@ -217,6 +223,10 @@ impl ComputeEngine {
         bounds: (u32, u32),
         elements: usize,
     ) {
+        assert_no_f16(
+            "adamw_update",
+            [("weight", weight), ("grad", grad), ("m", m), ("v", v)],
+        );
         let (inv_bc1, inv_bc2) = bias_correction_reciprocals(params.beta1, params.beta2, params.t);
         let kernel_params = AdamKernelParams {
             lr: params.lr,
@@ -253,6 +263,7 @@ impl ComputeEngine {
         flat: &UnifiedTensor,
         offset: usize,
     ) {
+        assert_no_f16("copy_into_flat", [("src", src), ("flat", flat)]);
         self.copy_tensor(ctx, src, flat, offset * 4);
     }
 
@@ -265,6 +276,7 @@ impl ComputeEngine {
         offset: usize,
         dst: &UnifiedTensor,
     ) {
+        assert_no_f16("copy_from_flat", [("flat", flat), ("dst", dst)]);
         self.copy_tensor_slice(ctx, flat, offset * 4, dst, 0, dst.size_in_bytes() as usize);
     }
 
@@ -279,6 +291,10 @@ impl ComputeEngine {
         if ranges.is_empty() {
             return;
         }
+        assert_no_f16(
+            "copy_ranges",
+            ranges.iter().flat_map(|r| [("from", r.from), ("to", r.to)]),
+        );
         let bytes = |values: usize| (values * 4) as u64;
         ctx.record(|encoder| {
             for range in ranges {
@@ -385,6 +401,7 @@ impl ComputeEngine {
         input: &UnifiedTensor,
         out: &UnifiedTensor,
     ) {
+        assert_no_f16("gradient_norm_squared", [("input", input), ("out", out)]);
         self.run(
             ctx,
             &self.grad_norm,
@@ -406,6 +423,10 @@ impl ComputeEngine {
         accum_grad: &UnifiedTensor,
         new_grad: &UnifiedTensor,
     ) {
+        assert_no_f16(
+            "gradient_accumulate",
+            [("accum_grad", accum_grad), ("new_grad", new_grad)],
+        );
         self.run(
             ctx,
             &self.grad_accum,
@@ -508,6 +529,7 @@ impl ComputeEngine {
         out: &UnifiedTensor,
         offset: usize,
     ) -> usize {
+        assert_no_f16("sum_squares_partial", [("input", input), ("out", out)]);
         let n = input.shape.iter().product::<usize>();
         let chunks = n.div_ceil(SUM_SQUARES_CHUNK);
         if chunks == 0 {

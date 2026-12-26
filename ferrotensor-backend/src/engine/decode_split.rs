@@ -3,6 +3,7 @@
 //! workgroups, then combined by a second pass (see
 //! flash_attention_decode_split.wgsl).
 
+use super::act16::no_f16;
 use super::{immediate_params, uniform, Arg, AttentionOptions, ComputeEngine, Kernel};
 use crate::{DType, UnifiedTensor, WgpuContext};
 
@@ -337,6 +338,7 @@ impl ComputeEngine {
         opts: &AttentionOptions,
         chunk: u32,
     ) -> Result<bool, String> {
+        no_f16("flash_attention_decode_split", [("q", q), ("out", out)])?;
         let [batch, 1, heads, head_dim] = q.shape[..] else {
             return Err(format!(
                 "q must be [batch, 1, heads, head_dim], not {:?}",

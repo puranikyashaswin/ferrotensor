@@ -3,6 +3,7 @@
 //! all rows. The input is rounded to 11 bits, so the error is near 6e-4 of the
 //! output's root mean square; the f32 kernels are near 1e-6.
 
+use super::act16::assert_no_f16;
 use super::matvec_q4_fast::{apple_subgroups, routes};
 use super::{immediate_params, uniform, ComputeEngine, Kernel};
 use crate::kernel_timing::KernelLabel;
@@ -442,6 +443,7 @@ impl ComputeEngine {
         (m, k, n): (u32, u32, u32),
         [a, b, out]: [&UnifiedTensor; 3],
     ) {
+        assert_no_f16("matmul_q4_lanes", [("a", a), ("out", out)]);
         let input = self.q4_lanes_prepare(ctx, a, (m, k));
         self.q4_lanes_product(ctx, c, &input, n, [b, out]);
     }

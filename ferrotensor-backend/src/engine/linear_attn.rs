@@ -2,6 +2,7 @@
 //! n-gram embedding layer (see linear_attn.wgsl). Each method runs one token,
 //! or the tokens of a prompt chunk when its tensors hold several rows.
 
+use super::act16::no_f16;
 use super::{groups64, immediate_params, uniform, ComputeEngine, Kernel};
 use crate::{UnifiedTensor, WgpuContext};
 
@@ -87,7 +88,13 @@ fn len(t: &UnifiedTensor) -> usize {
     t.shape.iter().product()
 }
 
+/// Refuses an f16 operand: every binding of this module is f32.
+fn read_as_f32(name: &str, t: &UnifiedTensor) -> Result<(), LinearAttnError> {
+    no_f16("linear_attn", [(name, t)]).map_err(LinearAttnError)
+}
+
 fn need(name: &str, t: &UnifiedTensor, expected: usize) -> Result<(), LinearAttnError> {
+    read_as_f32(name, t)?;
     if len(t) == expected {
         Ok(())
     } else {
@@ -100,6 +107,7 @@ fn need(name: &str, t: &UnifiedTensor, expected: usize) -> Result<(), LinearAttn
 
 /// The rows `t` holds when one row is `row` values: the tokens of a call.
 fn rows_of(name: &str, t: &UnifiedTensor, row: usize) -> Result<usize, LinearAttnError> {
+    read_as_f32(name, t)?;
     if row > 0 && len(t) >= row && len(t).is_multiple_of(row) {
         Ok(len(t) / row)
     } else {
@@ -213,6 +221,7 @@ impl ComputeEngine {
             )));
         }
         let split = len(lo) / rows;
+        read_as_f32("lo", lo)?;
         need("hi", hi, rows * (channels - split))?;
         let kernels = self.linear_attn_kernels(ctx)?;
         let params = uniform(
@@ -362,6 +371,7 @@ impl ComputeEngine {
         (size, eps): (usize, f32),
         act: GateAct,
     ) -> Result<(), LinearAttnError> {
+        read_as_f32("x", x)?;
         if size == 0 || !len(x).is_multiple_of(size) {
             return Err(LinearAttnError(format!(
                 "x has {} elements, not a multiple of the row size {size}",
@@ -421,6 +431,7 @@ impl ComputeEngine {
         (size, groups): (usize, usize),
         eps: f32,
     ) -> Result<(), LinearAttnError> {
+        read_as_f32("x", x)?;
         if size == 0 || groups == 0 || !len(x).is_multiple_of(size) {
             return Err(LinearAttnError(format!(
                 "x has {} elements, not a multiple of the row size {size}",

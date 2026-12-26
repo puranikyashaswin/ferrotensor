@@ -1,5 +1,6 @@
 //! Rotary embeddings and fused (flash) attention.
 
+use super::act16::assert_no_f16;
 use super::decode_split::DecodeShape;
 use super::flash_coop::{Rope, Shape};
 use super::{grid, groups64, uniform, Arg, ComputeEngine, Params, Scratch};
@@ -226,6 +227,7 @@ impl ComputeEngine {
         (theta, inv_freq): (f32, Option<&RopeFreqs>),
         inverse: bool,
     ) {
+        assert_no_f16("rope", [("tensor", tensor), ("out", out.unwrap_or(tensor))]);
         if let Some(table) = inv_freq {
             assert!(
                 table.check(head_dim).is_ok(),
@@ -503,6 +505,14 @@ impl ComputeEngine {
         mask: Option<&UnifiedTensor>,
         rope: Option<Rope<'_>>,
     ) {
+        // f16 k and v are a KV cache, widened below; q and out are activations.
+        assert_no_f16(
+            "flash_attention",
+            [("q", q), ("out", out)]
+                .into_iter()
+                .chain(stats.map(|t| ("stats", t)))
+                .chain(mask.map(|t| ("mask", t))),
+        );
         if k.dtype == DType::FP16 || v.dtype == DType::FP16 {
             self.attention_over_f16_cache(ctx, [q, k, v, out], stats, opts, (mask, rope));
             return;
@@ -800,6 +810,22 @@ impl ComputeEngine {
         mask: Option<&UnifiedTensor>,
         rope: Option<Rope<'_>>,
     ) {
+        assert_no_f16(
+            "flash_attention_backward",
+            [
+                ("q", q),
+                ("k", k),
+                ("v", v),
+                ("out", out),
+                ("grad_out", grad_out),
+                ("grad_q", grad_q),
+                ("grad_k", grad_k),
+                ("grad_v", grad_v),
+            ]
+            .into_iter()
+            .chain(saved.map(|t| ("stats", t)))
+            .chain(mask.map(|t| ("mask", t))),
+        );
         let dims = AttentionDims::new(q, k);
         if let Some(table) = rope.and_then(|r| r.inv_freq) {
             assert!(

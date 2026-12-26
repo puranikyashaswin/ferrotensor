@@ -7,6 +7,7 @@
 //! each has a `routes` question; everything else runs the kernels of
 //! linear_attn.wgsl, whose results differ by rounding only.
 
+use super::act16::no_f16;
 use super::matvec_q4_fast::apple_subgroups;
 use super::{immediate_params, uniform, Arg, ComputeEngine, Kernel};
 use crate::{DType, DeltaDims, LinearAttnError, UnifiedTensor, WgpuContext};
@@ -522,6 +523,14 @@ impl ComputeEngine {
         keep: Option<HyperKeep<'_>>,
     ) -> Result<HyperMixOut, LinearAttnError> {
         let rows = streams.shape.iter().product::<usize>() / TOTAL;
+        // Before the device question, so f16 streams get the same answer on
+        // every device.
+        let activations = std::iter::once(("streams", streams)).chain(
+            pending
+                .iter()
+                .flat_map(|p| [("block", p.block), ("coef", p.coef)]),
+        );
+        no_f16("hyper_mix", activations).map_err(LinearAttnError)?;
         if !self.hyper_mix_routes(ctx, w) || rows == 0 || rows > HYPER_MIX_ROWS {
             return Err(LinearAttnError(format!(
                 "these weights or {rows} rows are not for the Qwen4 hyper-connection kernels"

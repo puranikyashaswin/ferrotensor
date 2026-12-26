@@ -49,6 +49,49 @@ fn choose(
     Ok(Store::F16)
 }
 
+fn f16_operand<'n, 'a>(
+    operands: impl IntoIterator<Item = (&'n str, &'a UnifiedTensor)>,
+) -> Option<&'n str> {
+    operands
+        .into_iter()
+        .find(|(_, t)| t.dtype == DType::FP16)
+        .map(|(name, _)| name)
+}
+
+fn refusal(kernel: &str, name: &str) -> String {
+    format!("{kernel}: {name} is f16, and this kernel has no 16-bit form")
+}
+
+/// Refuses the first f16 tensor of `operands` for `kernel`, which has no
+/// 16-bit form and would read the halves as f32.
+///
+/// # Errors
+///
+/// Names the kernel and the operand.
+pub(super) fn no_f16<'n, 'a>(
+    kernel: &str,
+    operands: impl IntoIterator<Item = (&'n str, &'a UnifiedTensor)>,
+) -> Result<(), String> {
+    f16_operand(operands).map_or(Ok(()), |name| Err(refusal(kernel, name)))
+}
+
+/// [`no_f16`] for a method that returns no error.
+///
+/// # Panics
+///
+/// When one of `operands` is f16, before anything is recorded.
+pub(super) fn assert_no_f16<'n, 'a>(
+    kernel: &str,
+    operands: impl IntoIterator<Item = (&'n str, &'a UnifiedTensor)>,
+) {
+    let found = f16_operand(operands);
+    assert!(
+        found.is_none(),
+        "{}",
+        found.map_or_else(String::new, |name| refusal(kernel, name))
+    );
+}
+
 /// What the engine keeps for f16 activations.
 pub(super) struct Act16 {
     /// Whether the device has `SHADER_F16`.

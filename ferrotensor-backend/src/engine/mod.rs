@@ -1066,6 +1066,10 @@ impl ComputeEngine {
     }
 
     /// Copies all of `src` into `dst`, starting at byte offset `dst_offset`.
+    ///
+    /// # Panics
+    ///
+    /// When one of `src` and `dst` is f16 and the other is not.
     pub fn copy_tensor(
         &self,
         ctx: &WgpuContext,
@@ -1073,6 +1077,13 @@ impl ComputeEngine {
         dst: &UnifiedTensor,
         dst_offset: usize,
     ) {
+        // A mixed copy would leave halves for the next kernel to read as f32,
+        // or the reverse. `copy_tensor_slice` moves bytes as they are.
+        assert_eq!(
+            src.dtype == crate::DType::FP16,
+            dst.dtype == crate::DType::FP16,
+            "copy_tensor: src and dst must both be f16 or neither"
+        );
         self.copy_tensor_slice(ctx, src, 0, dst, dst_offset, src.size_in_bytes() as usize);
     }
 

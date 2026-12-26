@@ -1,5 +1,6 @@
 //! Dequantisation kernels.
 
+use super::act16::assert_no_f16;
 use super::{groups64, ComputeEngine};
 use crate::{UnifiedTensor, WgpuContext};
 
@@ -7,6 +8,7 @@ impl ComputeEngine {
     /// Unpacks bytes to floats: element `i` of `out` is byte `i` of `input`
     /// (read as packed `u32`s) converted to `f32`, without scaling.
     pub fn dequantize(&self, ctx: &WgpuContext, input: &UnifiedTensor, out: &UnifiedTensor) {
+        assert_no_f16("dequantize", [("input", input), ("out", out)]);
         let words = input.shape.iter().product::<usize>().div_ceil(4);
         self.run(
             ctx,
@@ -26,6 +28,7 @@ impl ComputeEngine {
         biases: &wgpu::Buffer,
         out: &UnifiedTensor,
     ) {
+        assert_no_f16("affine_dequantize", [("out", out)]);
         self.run(
             ctx,
             &self.affine_dequant,

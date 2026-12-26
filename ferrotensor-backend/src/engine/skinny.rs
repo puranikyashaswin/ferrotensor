@@ -11,6 +11,7 @@
 //! workgroup memory adds the lanes' sums in a fixed order. One pass, no
 //! second reduction dispatch, and the same bits on every run.
 
+use super::act16::no_f16;
 use super::{immediate_params, uniform, ComputeEngine, Epilogue, Kernel};
 use crate::kernel_timing::KernelLabel;
 use crate::{DType, UnifiedTensor, WgpuContext};
@@ -320,6 +321,7 @@ impl ComputeEngine {
         tile: Option<SkinnyTile>,
         ep: Epilogue,
     ) -> Result<SkinnyTile, String> {
+        no_f16("matmul_skinny_into", [("a", a), ("out", out)])?;
         if b.dtype != DType::FP32 {
             return Err("matmul_skinny_into: b must be f32".into());
         }
