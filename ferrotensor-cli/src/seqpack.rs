@@ -1065,6 +1065,17 @@ mod tests {
         assert_eq!(pieces[1].loss_mask, [1, 0, 0, 0]);
         assert_eq!(pieces[2].loss_mask, [1, 1, 1]);
 
+        // A tail of one input starts one token earlier, its first target masked.
+        let short = Document {
+            tokens: (0..10).collect(),
+            mask: None,
+            class: None,
+        };
+        let tail = super::pieces(&short, 4).last().unwrap();
+        assert_eq!(tail.input_ids, [7, 8]);
+        assert_eq!(tail.target_ids, [8, 9]);
+        assert_eq!(tail.loss_mask, [0, 1]);
+
         // Rows are cut at the lengths the index lists; a wrong total is told.
         let mut index = Vec::new();
         for (len, code) in [(3u32, 3u8), (9, 0)] {
