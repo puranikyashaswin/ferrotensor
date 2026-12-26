@@ -59,6 +59,11 @@ impl Window {
         self.0.push(stats);
     }
 
+    /// The pairs pushed since the last [`take`](Self::take).
+    pub fn pairs(&self) -> &[DpoStats] {
+        &self.0
+    }
+
     /// The means over the pairs pushed since the last call, or `None` when
     /// there are none. Empties the window.
     pub fn take(&mut self) -> Option<DpoMeans> {

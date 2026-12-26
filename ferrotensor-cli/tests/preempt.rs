@@ -1,0 +1,580 @@
+//! The preemption gate: the built `ferrotensor` binary is stopped by real
+//! signals in the middle of a run, resumed, and compared with a run that was
+//! never stopped: the same log lines and the same files, bit for bit.
+
+#![cfg(unix)]
+#![allow(clippy::expect_used, clippy::panic)]
+
+mod common;
+
+use std::collections::BTreeMap;
+use std::io::{BufRead, BufReader, Read};
+use std::os::unix::process::ExitStatusExt;
+use std::path::Path;
+use std::process::{Child, Command, ExitStatus, Stdio};
+use std::sync::mpsc::{channel, Receiver, RecvTimeoutError};
+use std::time::Duration;
+
+use common::{write_tiny_llama, write_tiny_tokenizer, write_token_bin, TempDir};
+use ferrotensor_trainer::checkpoint::TrainingCheckpoint;
+
+/// Longer than any step or model load here; a run that says nothing for this
+/// long hangs.
+const SILENCE: Duration = Duration::from_secs(300);
+
+/// A running `ferrotensor`, whose stderr arrives line by line.
+struct Running {
+    child: Child,
+    lines: Receiver<String>,
+    stderr: String,
+}
+
+struct Finished {
+    status: ExitStatus,
+    stdout: String,
+    stderr: String,
+}
+
+impl Running {
+    fn start(args: &[&str]) -> Self {
+        let mut child = Command::new(env!("CARGO_BIN_EXE_ferrotensor"))
+            .args(args)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("start ferrotensor");
+        let stderr = child.stderr.take().expect("stderr");
+        let (send, lines) = channel();
+        std::thread::spawn(move || {
+            for line in BufReader::new(stderr).lines() {
+                let line = line.expect("stderr is text");
+                if send.send(line).is_err() {
+                    break;
+                }
+            }
+        });
+        Self {
+            child,
+            lines,
+            stderr: String::new(),
+        }
+    }
+
+    /// The next line of stderr, or `None` once the process has closed it.
+    fn line(&mut self) -> Option<String> {
+        match self.lines.recv_timeout(SILENCE) {
+            Ok(line) => {
+                self.stderr.push_str(&line);
+                self.stderr.push('\n');
+                Some(line)
+            }
+            Err(RecvTimeoutError::Disconnected) => None,
+            Err(RecvTimeoutError::Timeout) => {
+                self.child.kill().expect("kill");
+                panic!("ferrotensor said nothing for {SILENCE:?}:\n{}", self.stderr)
+            }
+        }
+    }
+
+    /// Reads up to the log line of `step` or of a later one.
+    fn wait_for_step(&mut self, step: usize) {
+        while let Some(line) = self.line() {
+            let logged = line
+                .split_once('|')
+                .and_then(|(head, _)| head.trim().parse::<usize>().ok());
+            if logged.is_some_and(|logged| logged >= step) {
+                return;
+            }
+        }
+        panic!("the run ended before step {step}:\n{}", self.stderr);
+    }
+
+    /// Sends `signal` to the process; false when it has already ended.
+    fn signal(&self, signal: &str) -> bool {
+        Command::new("kill")
+            .arg(format!("-{signal}"))
+            .arg(self.child.id().to_string())
+            .status()
+            .expect("run kill")
+            .success()
+    }
+
+    fn finish(mut self) -> Finished {
+        while self.line().is_some() {}
+        let mut stdout = String::new();
+        self.child
+            .stdout
+            .take()
+            .expect("stdout")
+            .read_to_string(&mut stdout)
+            .expect("read stdout");
+        Finished {
+            status: self.child.wait().expect("wait"),
+            stdout,
+            stderr: self.stderr,
+        }
+    }
+}
+
+/// A run that nothing stops.
+fn run_to_the_end(args: &[&str]) -> Finished {
+    let done = Running::start(args).finish();
+    assert_eq!(done.status.code(), Some(0), "{}", done.stderr);
+    done
+}
+
+/// Starts `args`, sends `signals` once the log line of `step` is out, and
+/// checks the exit status 0 and the object of a preempted run, which it
+/// returns.
+fn preempt(args: &[&str], step: usize, signals: &[&str]) -> serde_json::Value {
+    let mut running = Running::start(args);
+    running.wait_for_step(step);
+    let (first, more) = signals.split_first().expect("a signal");
+    assert!(running.signal(first), "kill -{first}");
+    for signal in more {
+        // The process may be gone by now, which is as good.
+        running.signal(signal);
+    }
+    let done = running.finish();
+    assert_eq!(done.status.code(), Some(0), "{}", done.stderr);
+    let stopped: serde_json::Value = serde_json::from_str(&done.stdout)
+        .unwrap_or_else(|e| panic!("{e}: {}\n{}", done.stdout, done.stderr));
+    let name = stopped["preempted"].as_str().expect("the signal");
+    assert!(
+        signals.iter().any(|s| format!("SIG{s}") == name),
+        "{stopped}"
+    );
+    assert!(
+        done.stderr
+            .contains(&format!("preempted ({name}) at step ")),
+        "{}",
+        done.stderr
+    );
+    stopped
+}
+
+fn text(path: &Path) -> &str {
+    path.to_str().expect("a UTF-8 path")
+}
+
+/// The training lines of `metrics.jsonl` in `out`, without their timings.
+fn rows(out: &Path) -> Vec<serde_json::Value> {
+    std::fs::read_to_string(out.join("metrics.jsonl"))
+        .expect("metrics.jsonl")
+        .lines()
+        .filter_map(|line| {
+            let mut row: serde_json::Value = serde_json::from_str(line).expect("a JSON line");
+            let object = row.as_object_mut().expect("an object");
+            object.remove("seconds");
+            object.remove("elapsed");
+            object.contains_key("loss").then_some(row)
+        })
+        .collect()
+}
+
+type Tensors = BTreeMap<String, (Vec<usize>, Vec<u8>)>;
+
+fn tensors(path: &Path) -> Tensors {
+    let bytes = std::fs::read(path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+    safetensors::SafeTensors::deserialize(&bytes)
+        .expect("safetensors")
+        .tensors()
+        .into_iter()
+        .map(|(name, view)| (name, (view.shape().to_vec(), view.data().to_vec())))
+        .collect()
+}
+
+/// The tensors of the checkpoint `file` in `out` and of its state file, and
+/// its `.state.json` without the id of the save.
+fn checkpoint(out: &Path, file: &str) -> ([Tensors; 2], serde_json::Value) {
+    let record = std::fs::read_to_string(out.join(format!("{file}.state.json")));
+    let mut record: serde_json::Value =
+        serde_json::from_str(&record.expect("state.json")).expect("JSON");
+    let id = record.as_object_mut().and_then(|r| r.remove("save_id"));
+    assert!(id.is_some(), "{record}");
+    // `pretrain` trains a model and tokens that it writes into the output
+    // directory, so their paths differ between the two runs.
+    record["training_state"]["model_path"].take();
+    record["training_state"]["dataset_path"].take();
+    (
+        [
+            tensors(&out.join(file)),
+            tensors(&out.join(format!("{file}.state.safetensors"))),
+        ],
+        record,
+    )
+}
+
+/// The tiny llama with attention dropout, so that every loss depends on the
+/// step counters, and 121 tokens: eight examples of 16.
+struct Fixture {
+    dir: TempDir,
+}
+
+impl Fixture {
+    fn new(tag: &str) -> Self {
+        let dir = TempDir::new(tag);
+        let model = dir.path().join("model");
+        std::fs::create_dir_all(&model).expect("model dir");
+        write_tiny_llama(&model);
+        write_tiny_tokenizer(&model);
+        let config = model.join("config.json");
+        let mut json: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&config).expect("config"))
+                .expect("config JSON");
+        json["attention_dropout"] = 0.2.into();
+        std::fs::write(&config, json.to_string()).expect("write config");
+        write_token_bin(&dir.path().join("tokens.bin"), 121);
+        Self { dir }
+    }
+
+    fn path(&self, name: &str) -> String {
+        text(&self.dir.path().join(name)).to_string()
+    }
+
+    /// `command` on the model and the tokens, into `out`: batches of 3, 3
+    /// and 2 sequences in windows of 6, one log line per step.
+    fn args(&self, command: &str, out: &str, extra: &[&str]) -> Vec<String> {
+        let mut args: Vec<String> = [
+            command,
+            "--task",
+            "pretrain",
+            "--seq-len",
+            "16",
+            "--batch-size",
+            "3",
+            "--grad-accum",
+            "2",
+            "--log-every",
+            "1",
+            "--warmup-steps",
+            "2",
+            "--lr",
+            "1e-2",
+            "--max-steps",
+            "60",
+            "--json",
+        ]
+        .map(String::from)
+        .to_vec();
+        args.extend([
+            "--model".to_string(),
+            self.path("model"),
+            "--data".to_string(),
+            self.path("tokens.bin"),
+            "--out".to_string(),
+            self.path(out),
+        ]);
+        args.extend(extra.iter().map(|a| a.to_string()));
+        args
+    }
+}
+
+fn refs(args: &[String]) -> Vec<&str> {
+    args.iter().map(String::as_str).collect()
+}
+
+/// SIGTERM, more signals while the checkpoint is being written, a resume that
+/// Ctrl-C (SIGINT) stops, and a resume to the end.
+#[test]
+#[ignore = "needs a GPU"]
+fn a_preempted_and_an_interrupted_train_run_end_like_one_run() {
+    let fixture = Fixture::new("preempt-train");
+    let whole = fixture.args("train", "whole", &[]);
+    run_to_the_end(&refs(&whole));
+
+    let parts = fixture.args("train", "parts", &[]);
+    let stopped = preempt(&refs(&parts), 4, &["TERM", "TERM", "USR1"]);
+    let step = stopped["step"].as_u64().expect("a step") as usize;
+    assert!((4..50).contains(&step), "{stopped}");
+    let saved = stopped["saved"].as_str().expect("the file").to_string();
+    assert!(saved.ends_with("lora_adapters.safetensors"), "{saved}");
+    assert_eq!(stopped["resume"], format!("--resume {saved}"));
+
+    let mut resumed = parts.clone();
+    resumed.extend(["--resume".to_string(), saved]);
+    let mut running = Running::start(&refs(&resumed));
+    running.wait_for_step(step + 3);
+    assert!(running.signal("INT"));
+    let done = running.finish();
+    assert_eq!(done.status.code(), Some(130), "{}", done.stderr);
+    assert!(
+        done.stderr.contains("interrupted at step"),
+        "{}",
+        done.stderr
+    );
+
+    run_to_the_end(&refs(&resumed));
+    let (whole, parts) = (
+        fixture.dir.path().join("whole"),
+        fixture.dir.path().join("parts"),
+    );
+    let expected = rows(&whole);
+    assert_eq!(expected.len(), 60);
+    assert_eq!(rows(&parts), expected);
+    let file = "lora_adapters.safetensors";
+    assert_eq!(checkpoint(&parts, file), checkpoint(&whole, file));
+}
+
+/// `finetune` plans its settings and then trains like `train`.
+#[test]
+#[ignore = "needs a GPU"]
+fn a_preempted_finetune_run_ends_like_one_run() {
+    let fixture = Fixture::new("preempt-finetune");
+    let extra = ["--lora-rank", "4", "--memory-mib", "100000"];
+    let whole = fixture.args("finetune", "whole", &extra);
+    run_to_the_end(&refs(&whole));
+
+    let parts = fixture.args("finetune", "parts", &extra);
+    let stopped = preempt(&refs(&parts), 4, &["USR1"]);
+    let saved = stopped["saved"].as_str().expect("the file").to_string();
+    let mut resumed = parts.clone();
+    resumed.extend(["--resume".to_string(), saved]);
+    run_to_the_end(&refs(&resumed));
+
+    let (whole, parts) = (
+        fixture.dir.path().join("whole"),
+        fixture.dir.path().join("parts"),
+    );
+    let expected = rows(&whole);
+    assert_eq!(expected.len(), 60);
+    assert_eq!(rows(&parts), expected);
+    let file = "lora_adapters.safetensors";
+    assert_eq!(checkpoint(&parts, file), checkpoint(&whole, file));
+}
+
+/// A text corpus of short lines that differ from each other.
+fn corpus(dir: &Path) -> String {
+    let lines: String = (0..60)
+        .map(|i| {
+            format!(
+                "line {i}: the {} fox {} {}.\n",
+                ["red", "grey", "quick"][i % 3],
+                i * i,
+                i * 7
+            )
+        })
+        .collect();
+    let path = dir.join("corpus.txt");
+    std::fs::write(&path, lines).expect("write corpus");
+    text(&path).to_string()
+}
+
+/// `pretrain` of a new model into `out`.
+fn pretrain_args(data: &str, out: &Path, extra: &[&str]) -> Vec<String> {
+    let mut args: Vec<String> = [
+        "pretrain",
+        "--heads",
+        "2",
+        "--context",
+        "16",
+        "--batch-size",
+        "3",
+        "--grad-accum",
+        "2",
+        "--log-every",
+        "1",
+        "--warmup-steps",
+        "2",
+        "--lr",
+        "1e-2",
+        "--json",
+        "--data",
+        data,
+        "--out",
+        text(out),
+    ]
+    .map(String::from)
+    .to_vec();
+    args.extend(extra.iter().map(|a| a.to_string()));
+    args
+}
+
+/// `pretrain` with f32 weights, with f16 copies and a loss scaler, and with
+/// Muon: stopped twice, it ends with the weights, the moments and the model of
+/// one run.
+#[test]
+#[ignore = "needs a GPU"]
+fn preempted_pretrain_runs_end_like_one_run() {
+    let dir = TempDir::new("preempt-pretrain");
+    let data = corpus(dir.path());
+    for (precision, optimizer) in [("f32", "adamw"), ("f16-mixed", "adamw"), ("f32", "muon")] {
+        let extra = [
+            "--layers",
+            "1",
+            "--hidden",
+            "16",
+            "--max-steps",
+            "60",
+            "--precision",
+            precision,
+            "--optimizer",
+            optimizer,
+        ];
+        let run = format!("{precision}-{optimizer}");
+        let whole = dir.path().join(format!("whole-{run}"));
+        let summary = run_to_the_end(&refs(&pretrain_args(&data, &whole, &extra))).stdout;
+        let summary: serde_json::Value = serde_json::from_str(&summary).expect("summary");
+        assert_eq!(summary["precision"], precision, "{summary}");
+        assert_eq!(summary["optimizer"], optimizer, "{summary}");
+
+        let parts = dir.path().join(format!("parts-{run}"));
+        let args = pretrain_args(&data, &parts, &extra);
+        let stopped = preempt(&refs(&args), 4, &["TERM"]);
+        assert_eq!(stopped["resume"], "pretrain --resume with the same flags");
+        assert!(
+            !parts.join("model.safetensors").exists(),
+            "a preempted run does not export"
+        );
+        let step = stopped["step"].as_u64().expect("a step") as usize;
+        let mut resumed = args.clone();
+        resumed.push("--resume".to_string());
+        preempt(&refs(&resumed), step + 5, &["USR1"]);
+        run_to_the_end(&refs(&resumed));
+
+        let expected = rows(&whole);
+        assert_eq!(expected.len(), 60);
+        assert_eq!(rows(&parts), expected, "{run}");
+        let file = "trained_weights.safetensors";
+        assert_eq!(checkpoint(&parts, file), checkpoint(&whole, file), "{run}");
+        assert_eq!(
+            tensors(&parts.join("model.safetensors")),
+            tensors(&whole.join("model.safetensors")),
+            "{run}"
+        );
+    }
+}
+
+/// A checkpoint that cannot be written ends the run with exit status 1 and an
+/// error that names it.
+#[test]
+#[ignore = "needs a GPU"]
+fn a_checkpoint_that_cannot_be_written_fails_the_run() {
+    let fixture = Fixture::new("preempt-write-error");
+    // The state file is written under this name first; a directory of the
+    // name makes that write fail.
+    let blocked = "out/lora_adapters.safetensors.state.safetensors.tmp";
+    std::fs::create_dir_all(fixture.dir.path().join(blocked)).expect("a directory in the way");
+    let args = fixture.args("train", "out", &["--save-every", "5"]);
+    let done = Running::start(&refs(&args)).finish();
+    assert_eq!(done.status.code(), Some(1), "{}", done.stderr);
+    let report: serde_json::Value = serde_json::from_str(&done.stdout)
+        .unwrap_or_else(|e| panic!("{e}: {}\n{}", done.stdout, done.stderr));
+    let error = report["error"].as_str().expect("the error");
+    assert!(error.contains("cannot save the checkpoint"), "{error}");
+    assert!(error.contains("lora_adapters.safetensors"), "{error}");
+    assert!(rows(&fixture.dir.path().join("out")).len() < 60);
+}
+
+/// SIGKILL while the writer thread is inside a write: the checkpoint before
+/// stays whole and resumes. A named pipe stands where the writer puts its
+/// temporary file, so the write stops after the pipe's buffer and stays there.
+#[test]
+#[ignore = "needs a GPU"]
+fn a_kill_during_a_write_leaves_the_checkpoint_before() {
+    let dir = TempDir::new("preempt-kill");
+    let data = corpus(dir.path());
+    let extra = [
+        "--layers",
+        "1",
+        "--hidden",
+        "64",
+        "--max-steps",
+        "60",
+        "--save-every",
+        "1",
+    ];
+    let whole = dir.path().join("whole");
+    run_to_the_end(&refs(&pretrain_args(&data, &whole, &extra)));
+
+    let parts = dir.path().join("parts");
+    let args = pretrain_args(&data, &parts, &extra);
+    let state_json = parts.join("trained_weights.safetensors.state.json");
+    let pipe = parts.join("trained_weights.safetensors.state.safetensors.tmp");
+    let mut running = Running::start(&refs(&args));
+    // The first save is done once `.state.json` is there. The pipe cannot be
+    // made while a write holds the name, so it is tried after every line.
+    loop {
+        running.line().expect("the run goes on");
+        if state_json.exists()
+            && Command::new("mkfifo")
+                .arg(&pipe)
+                .stderr(Stdio::null())
+                .status()
+                .expect("run mkfifo")
+                .success()
+        {
+            break;
+        }
+    }
+    // Opening the read end returns once the writer has opened the other one.
+    let (send, started) = channel();
+    let reader = pipe.clone();
+    std::thread::spawn(move || {
+        let mut file = std::fs::File::open(reader).expect("open the pipe");
+        let mut byte = [0u8];
+        file.read_exact(&mut byte).expect("the first byte");
+        // The read end stays open, so the writer is not told of an error.
+        send.send(file).expect("hand over the pipe");
+    });
+    let read_end = started.recv_timeout(SILENCE).expect("the next save starts");
+    running.child.kill().expect("SIGKILL");
+    let done = running.finish();
+    assert_eq!(done.status.signal(), Some(9), "{}", done.stderr);
+    drop(read_end);
+
+    let saved = TrainingCheckpoint::load(&state_json).expect("the checkpoint before");
+    let step = saved.training_state.step;
+    assert!((1..55).contains(&step), "step {step}");
+    let state = parts.join("trained_weights.safetensors.state.safetensors");
+    let size = std::fs::metadata(&state).expect("state file").len();
+    assert!(
+        size > 1 << 16,
+        "a write of {size} bytes does not fill a pipe"
+    );
+
+    std::fs::remove_file(&pipe).expect("remove the pipe");
+    // The log of the killed run holds lines past its checkpoint.
+    std::fs::remove_file(parts.join("metrics.jsonl")).expect("remove the log");
+    let mut resumed = args.clone();
+    resumed.push("--resume".to_string());
+    run_to_the_end(&refs(&resumed));
+
+    assert_eq!(rows(&parts), rows(&whole)[step..]);
+    let file = "trained_weights.safetensors";
+    assert_eq!(checkpoint(&parts, file), checkpoint(&whole, file));
+}
+
+/// The layout of 0.7.6, moments and `.state.json` without the position,
+/// resumes with a warning that the data position is rebuilt by skipping.
+#[test]
+#[ignore = "needs a GPU"]
+fn a_checkpoint_without_a_position_still_resumes() {
+    let fixture = Fixture::new("preempt-old");
+    let args = fixture.args("train", "out", &[]);
+    let stopped = preempt(&refs(&args), 4, &["TERM"]);
+    let step = stopped["step"].as_u64().expect("a step");
+    let saved = stopped["saved"].as_str().expect("the file").to_string();
+
+    let state = format!("{saved}.state.json");
+    TrainingCheckpoint::load(&state)
+        .expect("load")
+        .save(&state)
+        .expect("save in the old layout");
+    let mut resumed = args.clone();
+    resumed.extend(["--resume".to_string(), saved]);
+    let done = run_to_the_end(&refs(&resumed));
+    assert!(
+        done.stderr.contains("has no position in the data"),
+        "{}",
+        done.stderr
+    );
+    assert!(
+        done.stderr
+            .contains(&format!("continuing at step {step}\n")),
+        "{}",
+        done.stderr
+    );
+    let summary: serde_json::Value = serde_json::from_str(&done.stdout).expect("summary");
+    assert_eq!(summary["steps"], 60);
+}
