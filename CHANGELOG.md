@@ -18,6 +18,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - The memory check and `plan --task pretrain` count a tied table once. At vocabulary 8192 `--params 1b --precision f16-mixed` is now estimated to need 23,375 MiB, so on a 23,028 MiB budget it is refused; with `--no-tie-embeddings` it needs 22,868 MiB as before. The refusal of a new tied `--params` run that fits with `--no-tie-embeddings` says so.
 - A checkpoint of a tied full training run holds no `lm_head.weight`. `train --resume`, `--lora` and the other commands that read it apply the table to the head.
 
+### Fixed
+- `ferrotensor-backend`: both AdamW shaders take `1 - beta1` and `1 - beta2` from the host. With the subtraction in the shader, Metal's fast math can rewrite a moment update into a form that loses about three digits of the second moment (seen on Metal in the fused step; the standard step had the same expression).
+
 ## [0.7.6] - 2026-12-26
 
 ### Added
