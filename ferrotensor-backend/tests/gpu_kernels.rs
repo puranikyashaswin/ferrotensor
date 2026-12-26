@@ -4642,9 +4642,7 @@ fn cpu_epilogue(
         .collect()
 }
 
-#[test]
-#[ignore = "needs a GPU; run with --ignored --test-threads=1"]
-fn matmul_epilogue_matches_cpu_on_every_path() {
+fn check_matmul_epilogue_on_every_path(f16_weights: bool) {
     let (_lock, g) = gpu();
     // One shape per kernel: one row (the matrix-vector kernel for a@b, the
     // thin kernel for a@bT), a thin a, a thin b (64x64 tiles with an f16 b),
@@ -4672,6 +4670,7 @@ fn matmul_epilogue_matches_cpu_on_every_path() {
             beta: 0.25,
         },
     ];
+    let dtype = if f16_weights { "f16" } else { "f32" };
     for (seed, (name, (m, k, n), path)) in cases.into_iter().enumerate() {
         let seed = 9000 + 10 * seed as u64;
         let a = rand_vec(m * k, seed);
@@ -4689,54 +4688,62 @@ fn matmul_epilogue_matches_cpu_on_every_path() {
             } else {
                 (b.clone(), [k, n])
             };
-            let weights = [
-                ("f32", upload(&b_stored, &shape)),
-                (
-                    "f16",
-                    UnifiedTensor::from_f32_as_f16(&g.ctx, &b_stored, &shape),
-                ),
-            ];
-            for (dtype, b_up) in &weights {
-                let run = |ep: Epilogue, out: &UnifiedTensor| {
-                    g.engine
-                        .matmul_with_path_into(&g.ctx, transposed_b, [&a_up, b_up, out], path, ep)
-                        .unwrap();
+            let b_up = if f16_weights {
+                UnifiedTensor::from_f32_as_f16(&g.ctx, &b_stored, &shape)
+            } else {
+                upload(&b_stored, &shape)
+            };
+            let run = |ep: Epilogue, out: &UnifiedTensor| {
+                g.engine
+                    .matmul_with_path_into(&g.ctx, transposed_b, [&a_up, &b_up, out], path, ep)
+                    .unwrap();
+            };
+            let product = zeros(&[m, n]);
+            run(Epilogue::STORE, &product);
+            let product = read(&product);
+            for ep in epilogues {
+                let label = format!("{name} {dtype} transposed_b {transposed_b} {ep:?}");
+                // An out of NaN shows that beta = 0 never reads it.
+                let start = if ep.beta == 0.0 {
+                    vec![f32::NAN; m * n]
+                } else {
+                    init.clone()
                 };
-                let product = zeros(&[m, n]);
-                run(Epilogue::STORE, &product);
-                let product = read(&product);
-                for ep in epilogues {
-                    let label = format!("{name} {dtype} transposed_b {transposed_b} {ep:?}");
-                    // An out of NaN shows that beta = 0 never reads it.
-                    let start = if ep.beta == 0.0 {
-                        vec![f32::NAN; m * n]
-                    } else {
-                        init.clone()
-                    };
-                    let out = upload(&start, &[m, n]);
-                    run(ep, &out);
-                    let got = read(&out);
-                    let want = cpu_epilogue(&a, &b_stored, &init, (m, k, n), transposed_b, ep);
-                    assert_close(&label, &got, &want, 1e-4, 1e-4);
-                    // The product is rounded before the epilogue, so scaling
-                    // or adding the stored product gives the same bits.
-                    let from_product: Vec<f32> = product
-                        .iter()
-                        .zip(&init)
-                        .map(|(p, i)| {
-                            let v = ep.alpha * p;
-                            if ep.beta == 0.0 {
-                                v
-                            } else {
-                                v + ep.beta * i
-                            }
-                        })
-                        .collect();
-                    assert_eq!(bits(&got), bits(&from_product), "{label}");
-                }
+                let out = upload(&start, &[m, n]);
+                run(ep, &out);
+                let got = read(&out);
+                let want = cpu_epilogue(&a, &b_stored, &init, (m, k, n), transposed_b, ep);
+                assert_close(&label, &got, &want, 1e-4, 1e-4);
+                // The product is rounded before the epilogue, so scaling
+                // or adding the stored product gives the same bits.
+                let from_product: Vec<f32> = product
+                    .iter()
+                    .zip(&init)
+                    .map(|(p, i)| {
+                        let v = ep.alpha * p;
+                        if ep.beta == 0.0 {
+                            v
+                        } else {
+                            v + ep.beta * i
+                        }
+                    })
+                    .collect();
+                assert_eq!(bits(&got), bits(&from_product), "{label}");
             }
         }
     }
+}
+
+#[test]
+#[ignore = "needs a GPU; run with --ignored --test-threads=1"]
+fn matmul_epilogue_matches_cpu_on_every_path_f32() {
+    check_matmul_epilogue_on_every_path(false);
+}
+
+#[test]
+#[ignore = "needs a GPU; run with --ignored --test-threads=1"]
+fn matmul_epilogue_matches_cpu_on_every_path_f16() {
+    check_matmul_epilogue_on_every_path(true);
 }
 
 #[test]
