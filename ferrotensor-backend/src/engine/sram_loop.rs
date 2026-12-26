@@ -8,14 +8,16 @@
 //!
 //! A workgroup owns a few whole rows, so the width H is bounded by the
 //! device's workgroup memory. [`ComputeEngine::sram_loop_check`] says whether
-//! the kernels run given shapes; where they do not, the same steps run as the
-//! ordinary ops.
+//! the kernels run given shapes. Running them is not always the faster way:
+//! [`ComputeEngine::sram_loop_takes_kernels`] says where the tape takes them,
+//! and everywhere else it runs the same steps as the ordinary ops.
 //!
 //! No dispatch is to run long enough for a driver's watchdog: rows beyond what
 //! one dispatch should take go to further dispatches, each submitted on its
 //! own, and a loop too long for one workgroup is refused.
 
 use std::collections::HashMap;
+use std::ops::RangeInclusive;
 use std::sync::{Arc, Mutex, PoisonError};
 
 use super::{grid, uniform_buffer, Arg, ComputeEngine, Kernel, Scratch};
@@ -47,8 +49,21 @@ const MAX_PART_BYTES: u64 = 32 << 20;
 /// The fewest chunks of rows a dispatch of the backward should run side by
 /// side, where there are that many. A wide row has a large slice and leaves
 /// room for few under `MAX_PART_BYTES`, so that the backward runs nearly a
-/// chunk at a time; the tape takes the ordinary ops there.
+/// chunk at a time.
 const MIN_BACKWARD_GROUPS: u64 = 16;
+// The shapes the tape runs as kernels, from the only GPU that was timed: an
+// NVIDIA L4 (Vulkan), a gated SiLU step, the kernels called directly against
+// the ordinary ones. Metal and DX12 are not timed.
+/// The widest row. At 64 values a row the kernels were faster than the
+/// ordinary ones and at 256 slower; no other width up to 256 is measured.
+const TAPE_MAX_WIDTH: u32 = 64;
+/// The most rows: the L4 was timed with 1 and 64.
+const TAPE_MAX_ROWS: u32 = 64;
+/// The steps. At 64 values one step was slower (forward and backward together
+/// 0.60 to 0.64 times as fast as the ordinary kernels) and 4 and 8 were faster
+/// (1.26 to 1.55 times). 2 and 3 are not measured, and neither is more than 8,
+/// where the backward replays ever more states.
+const TAPE_STEPS: RangeInclusive<u32> = 4..=8;
 
 /// The activation of a loop step.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -296,6 +311,12 @@ fn slice_layout(h4: u32, gated: bool) -> (Vec<(u64, u64)>, u64) {
     (parts, ds + (matrices + 1) * h4)
 }
 
+/// Whether `rows` rows of `hidden` values run for `steps` steps are within the
+/// shapes the tape takes as kernels.
+fn measured_faster(hidden: u32, rows: u32, steps: u32) -> bool {
+    hidden <= TAPE_MAX_WIDTH && rows <= TAPE_MAX_ROWS && TAPE_STEPS.contains(&steps)
+}
+
 /// Slices of the backward's partial gradients for `chunks` chunks of rows: one
 /// each, as far as `MAX_SLICES`, `MAX_PART_BYTES` and a binding of `binding`
 /// bytes allow, and at least one. `slice` is in vec4s.
@@ -529,9 +550,39 @@ impl ComputeEngine {
         Ok(())
     }
 
+    /// Whether the tape runs this call as kernels: they can run it, with the
+    /// backward too when `train`, as
+    /// [`sram_loop_check`](Self::sram_loop_check) says, and its shape is within
+    /// the bounds set by timings on an NVIDIA L4 (Vulkan): rows of at most 64
+    /// values, at most 64 rows and 4 to 8 steps. Where this is false,
+    /// `Tensor::sram_loop` runs the same steps as the ordinary ops.
+    ///
+    /// # Errors
+    ///
+    /// [`SramLoopError::Input`] for shapes, types or a spec the loop does not
+    /// take.
+    pub fn sram_loop_takes_kernels(
+        &self,
+        ctx: &WgpuContext,
+        h: &UnifiedTensor,
+        weights: &LoopWeights<'_>,
+        spec: LoopSpec,
+        train: bool,
+    ) -> Result<bool, SramLoopError> {
+        // Shapes first: a wrong one is an error at any size.
+        let dims = dims(h, weights, spec)?;
+        if !measured_faster(dims.hidden, dims.rows, spec.steps) {
+            return Ok(false);
+        }
+        match self.sram_loop_check(ctx, h, weights, spec, train) {
+            Ok(()) => Ok(true),
+            Err(SramLoopError::Unsupported(_)) => Ok(false),
+            Err(wrong) => Err(wrong),
+        }
+    }
+
     /// Whether the backward of these shapes runs side by side: a dispatch of it
-    /// takes at least 16 chunks of rows, or all of them. Where it does not, the
-    /// tape takes the ordinary ops.
+    /// takes at least 16 chunks of rows, or all of them.
     ///
     /// # Errors
     ///
@@ -557,6 +608,13 @@ impl ComputeEngine {
     /// state to `out`. That is one dispatch; rows that are more work than one
     /// dispatch should take are split over several, each submitted on its own
     /// unless the context holds its work.
+    ///
+    /// Above 64 values a row this is slower than the ordinary kernels, and at
+    /// one step it is no faster than they are. On an NVIDIA L4 (Vulkan), with a
+    /// gated step, K = 8 and 1 and 64 rows, it ran 3.64 and 4.51 times as fast
+    /// as they did at 64 values, 0.63 and 0.92 times at 256 and 0.08 and 0.27
+    /// times at 1024. At K = 1 and 64 values it ran 0.98 and 0.93 times as
+    /// fast. Metal and DX12 are not measured.
     ///
     /// # Errors
     ///
@@ -646,6 +704,13 @@ impl ComputeEngine {
     /// memory, so no memory grows with the number of steps. A call that is more
     /// work than one dispatch should take is split as
     /// [`sram_loop_forward`](Self::sram_loop_forward) is.
+    ///
+    /// Above 64 values a row this is slower than the ordinary kernels, and at
+    /// one step it is slower at 64 too. On an NVIDIA L4 (Vulkan), with a gated
+    /// step, K = 8 and 1 and 64 rows, it ran 0.99 and 1.14 times as fast as
+    /// they did at 64 values, 0.26 and 0.15 times at 256 and 0.03 and 0.003
+    /// times at 1024. At K = 1 and 64 values it ran 0.53 and 0.48 times as
+    /// fast. Metal and DX12 are not measured.
     ///
     /// # Errors
     ///
@@ -785,7 +850,8 @@ impl ComputeEngine {
 #[allow(clippy::panic)]
 mod tests {
     use super::{
-        backward_matvecs, plan, slice_layout, source, workgroup_bytes, Key, LoopAct, Plan,
+        backward_matvecs, measured_faster, plan, slice_layout, source, workgroup_bytes, Key,
+        LoopAct, Plan,
     };
 
     const ACTS: [LoopAct; 5] = [
@@ -875,6 +941,25 @@ mod tests {
                 let ds = parts[parts.len() - if key.gated { 3 } else { 2 }].0;
                 assert_eq!(constant(&module, "AT_DS"), ds, "{key:?}");
             }
+        }
+    }
+
+    #[test]
+    fn the_tape_takes_kernels_only_within_the_measured_shapes() {
+        // (width, rows, steps, taken)
+        for (hidden, rows, steps, taken) in [
+            (4, 1, 4, true),
+            (64, 1, 8, true),
+            (64, 64, 4, true),
+            (68, 1, 4, false),
+            (256, 1, 8, false),
+            (64, 65, 4, false),
+            (64, 64, 1, false),
+            (64, 64, 3, false),
+            (64, 64, 9, false),
+        ] {
+            let what = format!("width {hidden}, {rows} rows, K={steps}");
+            assert_eq!(measured_faster(hidden, rows, steps), taken, "{what}");
         }
     }
 

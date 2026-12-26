@@ -861,6 +861,21 @@ fn a_loop_too_long_for_a_dispatch_is_refused_however_narrow() {
 
 #[test]
 #[ignore = "needs a GPU"]
+fn a_backward_of_wide_rows_in_a_large_batch_is_not_side_by_side() {
+    let _guard = gpu_lock::lock();
+    let (ctx, engine) = setup();
+    // Gated rows of 768 have slices of 4.5 MB, seven of them under the cap of
+    // 32 MiB: 64 rows run seven at a time, 4 rows all at once.
+    for (rows, hidden, parallel) in [(64, 16, true), (64, 768, false), (4, 768, true)] {
+        let t = Case::new(rows, hidden, true, 79).upload(&ctx);
+        let spec = spec(2, LoopAct::Silu, true);
+        let got = engine.sram_loop_backward_is_parallel(&ctx, &t[H], &weights(&t), spec);
+        assert_eq!(got, Ok(parallel), "{rows} rows of {hidden}");
+    }
+}
+
+#[test]
+#[ignore = "needs a GPU"]
 fn calls_the_kernels_do_not_take_are_refused() {
     let _guard = gpu_lock::lock();
     let (ctx, engine) = setup();

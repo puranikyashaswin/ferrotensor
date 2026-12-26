@@ -1,7 +1,6 @@
 //! The persistent loop on the tape: [`Tensor::sram_loop`] runs K steps of a
-//! norm, linear or gated update and activation in one kernel, or as the
-//! ordinary ops where no kernel can run the shapes or its backward would run
-//! them a few rows at a time.
+//! norm, linear or gated update and activation in one kernel where that was
+//! measured faster, and as the ordinary ops everywhere else.
 
 use std::sync::Arc;
 
@@ -51,13 +50,20 @@ impl Tensor {
     /// or `h + act(u)` when residual. All steps share the weights, and the
     /// result has the shape of `h`.
     ///
-    /// Where the device can hold a row in workgroup memory
-    /// ([`ComputeEngine::sram_loop_check`]), one kernel runs every step forward
-    /// and one runs the backward, both in memory that does not grow with the
-    /// steps. Elsewhere the same steps run as the ordinary ops, which keep
-    /// every state. So does a call that records a backward the kernel would not
-    /// run side by side
-    /// ([`ComputeEngine::sram_loop_backward_is_parallel`]).
+    /// The kernels run the steps only for shapes where they were measured
+    /// faster, as [`ComputeEngine::sram_loop_takes_kernels`] says: rows of at
+    /// most 64 values, at most 64 rows and 4 to 8 steps, on a device that can
+    /// run them.
+    /// One kernel then runs every step forward and one the backward, both in
+    /// memory that does not grow with the steps. Every other call runs the same
+    /// steps as the ordinary ops, which keep every state.
+    ///
+    /// The bounds come from an NVIDIA L4 (Vulkan) with a gated SiLU step,
+    /// timing the [`ComputeEngine`] calls against the ordinary kernels at 1 and
+    /// 64 rows. At K = 8 and 64 values a row, forward and backward together ran
+    /// 1.30 and 1.55 times as fast as those. They were slower at 256 values
+    /// (0.32 and 0.22 times) and at 1024 (0.04 times, 1 row), and at 64 values
+    /// with one step (0.64 and 0.60 times). Metal and DX12 are not measured.
     ///
     /// # Errors
     ///
@@ -78,21 +84,8 @@ impl Tensor {
         }
         let train = grad_enabled() && inputs.iter().any(|t| t.requires_grad);
         let weights = weights(&inputs);
-        let kernel = engine
-            .sram_loop_check(&h.ctx, &h.data, &weights, spec, train)
-            .and_then(|()| {
-                if train {
-                    engine.sram_loop_backward_is_parallel(&h.ctx, &h.data, &weights, spec)
-                } else {
-                    Ok(true)
-                }
-            });
-        match kernel {
-            Ok(true) => {}
-            Ok(false) | Err(SramLoopError::Unsupported(_)) => {
-                return Ok(chain(&inputs, spec, engine))
-            }
-            Err(wrong) => return Err(wrong),
+        if !engine.sram_loop_takes_kernels(&h.ctx, &h.data, &weights, spec, train)? {
+            return Ok(chain(&inputs, spec, engine));
         }
         let out = UnifiedTensor::empty(&h.ctx, &h.data.shape);
         engine.sram_loop_forward(&h.ctx, &h.data, &weights, spec, &out)?;

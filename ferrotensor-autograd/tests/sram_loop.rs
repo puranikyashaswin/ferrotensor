@@ -1,6 +1,7 @@
 //! [`Tensor::sram_loop`] on the tape: the kernel path and the ordinary-op
 //! fallback give the values and gradients of the same steps, the tape takes
-//! the loop only where it can win, and every gradient reaches its own tensor.
+//! the kernels only where they were measured faster, and every gradient
+//! reaches its own tensor.
 //!
 //! These need a GPU, so they are `#[ignore]`d by default. Run them with:
 //!
@@ -56,6 +57,16 @@ fn weights(ctx: &Arc<WgpuContext>, width: usize, gated: bool) -> Vec<Tensor> {
         .enumerate()
         .map(|(at, shape)| Tensor::new(ctx.clone(), tensor(ctx, shape, at + 2)))
         .collect()
+}
+
+/// The weights of a gated loop as the engine takes them.
+fn loop_weights(w: &[Tensor]) -> LoopWeights<'_> {
+    LoopWeights {
+        norm: &w[0].data,
+        linear: &w[1].data,
+        bias: &w[2].data,
+        gate: Some((&w[3].data, &w[4].data)),
+    }
 }
 
 fn run(h: &Tensor, w: &[Tensor], spec: LoopSpec, engine: &ComputeEngine) -> Tensor {
@@ -218,6 +229,27 @@ fn assert_gradients(inputs: &[&Tensor], cotangent: &[f64], spec: LoopSpec) {
     }
 }
 
+/// The gradients of `inputs` against central differences of the reference, one
+/// for each tensor: along the signs of its gradient, where no two of its errors
+/// cancel. For tensors too large to check element by element.
+#[track_caller]
+fn assert_gradients_along_signs(inputs: &[&Tensor], cotangent: &[f64], spec: LoopSpec) {
+    let mut p: Vec<Vec<f64>> = inputs.iter().map(|t| host(t)).collect();
+    for (at, input) in inputs.iter().enumerate() {
+        let got: Vec<f64> = gradient(input).into_iter().map(f64::from).collect();
+        let signs: Vec<f64> = got
+            .iter()
+            .map(|g| if *g == 0.0 { 0.0 } else { g.signum() })
+            .collect();
+        let got: f64 = got.iter().zip(&signs).map(|(g, s)| g * s).sum();
+        let want = derivative(&mut p, at, &signs, cotangent, spec);
+        assert!(
+            want > 0.0 && (got - want).abs() <= 1e-4 * want,
+            "grad of input {at}: {got} along its signs, the reference {want}"
+        );
+    }
+}
+
 /// One dispatch forward, a state of three dimensions and a graph in front of
 /// the loop: the gradients reach the weights and the leaves behind `h`.
 #[test]
@@ -264,7 +296,7 @@ fn the_kernel_path_matches_the_ops() {
 fn a_width_no_kernel_takes_runs_as_ops() {
     let (ctx, engine) = setup();
     let spec = LoopSpec {
-        steps: 3,
+        steps: 4,
         eps: 1e-5,
         act: LoopAct::Silu,
         residual: false,
@@ -291,7 +323,7 @@ fn a_width_no_kernel_takes_runs_as_ops() {
 fn frozen_weights_and_no_grad() {
     let (ctx, engine) = setup();
     let spec = LoopSpec {
-        steps: 2,
+        steps: 4,
         eps: 1e-5,
         act: LoopAct::Relu,
         residual: true,
@@ -302,7 +334,9 @@ fn frozen_weights_and_no_grad() {
         .map(|w| Tensor::frozen(ctx.clone(), (*w.data).clone()))
         .collect();
 
+    let before = ctx.gpu_counters();
     let out = run(&h, &frozen, spec, &engine);
+    assert_eq!(ctx.gpu_counters().since(&before).dispatches, 1);
     assert!(out.requires_grad && out.creator.is_some());
     back(&out, &engine);
     let cotangent: Vec<f64> = values(16, 11).into_iter().map(f64::from).collect();
@@ -318,7 +352,9 @@ fn frozen_weights_and_no_grad() {
     assert!(frozen.iter().all(|w| w.grad.borrow().is_none()));
 
     let trainable = weights(&ctx, 8, true);
+    let before = ctx.gpu_counters();
     let off = no_grad(|| run(&h, &trainable, spec, &engine));
+    assert_eq!(ctx.gpu_counters().since(&before).dispatches, 1);
     assert!(!off.requires_grad && off.creator.is_none());
     let want = reference(&p, spec).into_iter().map(|x| x as f32);
     assert_close("no_grad", &read(&ctx, &off.data), &want.collect::<Vec<_>>());
@@ -332,7 +368,7 @@ fn an_infinite_gradient_on_an_inactive_relu_is_dropped_as_by_the_ops() {
     const H: usize = 8;
     let (ctx, engine) = setup();
     let spec = LoopSpec {
-        steps: 2,
+        steps: 4,
         eps: 1e-5,
         act: LoopAct::Relu,
         residual: false,
@@ -385,7 +421,7 @@ fn rows_too_large_to_cube_keep_the_projection_of_the_norm() {
     const H: usize = 8;
     let (ctx, engine) = setup();
     let spec = LoopSpec {
-        steps: 2,
+        steps: 4,
         eps: 1e-5,
         act: LoopAct::Silu,
         residual: false,
@@ -416,49 +452,96 @@ fn rows_too_large_to_cube_keep_the_projection_of_the_norm() {
     }
 }
 
-/// The tape runs the loop where its backward has its rows side by side, and
-/// the ops where it would take many rows a few at a time. Without a backward
-/// the loop runs in both.
+/// The tape runs the kernels only where measurement found them faster: rows of
+/// at most 64 values, at most 64 rows and 4 to 8 steps. Past any of these the
+/// same steps run as the ordinary ops, forward only and when recording.
 #[test]
 #[ignore = "needs a GPU"]
-fn the_tape_takes_the_loop_only_where_its_backward_runs_side_by_side() {
+fn the_tape_takes_the_kernels_only_where_they_were_measured_faster() {
+    let (ctx, engine) = setup();
+    // (rows, width, steps, whether the tape takes the kernels)
+    let cases = [
+        (1, 16, 4, true),
+        (64, 64, 4, true),
+        (64, 64, 8, true),
+        (2, 68, 4, false),
+        (65, 64, 4, false),
+        (2, 64, 3, false),
+        (2, 64, 9, false),
+    ];
+    for (rows, width, steps, kernels) in cases {
+        let spec = LoopSpec {
+            steps,
+            eps: 1e-5,
+            act: LoopAct::Silu,
+            residual: true,
+        };
+        let h = Tensor::new(ctx.clone(), tensor(&ctx, &[rows, width], 0));
+        let w = weights(&ctx, width, true);
+        let want = no_grad(|| as_ops(&h, &w, spec, &engine));
+        let want = read(&ctx, &want.data);
+        for train in [false, true] {
+            let what = format!("{rows} rows of {width}, K={steps}, train {train}");
+            let rule =
+                engine.sram_loop_takes_kernels(&ctx, &h.data, &loop_weights(&w), spec, train);
+            assert_eq!(rule, Ok(kernels), "{what}");
+            let before = ctx.gpu_counters();
+            let out = if train {
+                run(&h, &w, spec, &engine)
+            } else {
+                no_grad(|| run(&h, &w, spec, &engine))
+            };
+            let dispatches = ctx.gpu_counters().since(&before).dispatches;
+            assert_eq!(dispatches == 1, kernels, "{what}: {dispatches} dispatches");
+            assert_eq!(out.creator.is_some(), train, "{what}");
+            assert_close(&what, &read(&ctx, &out.data), &want);
+        }
+    }
+}
+
+/// A row wider than the tape takes runs as the ordinary ops, forward only and
+/// when recording, with the values and gradients of the reference.
+#[test]
+#[ignore = "needs a GPU"]
+fn a_row_wider_than_the_tape_takes_runs_as_ops() {
     let (ctx, engine) = setup();
     let spec = LoopSpec {
-        steps: 2,
+        steps: 4,
         eps: 1e-5,
         act: LoopAct::Silu,
         residual: true,
     };
-    // (rows, width, whether training takes the loop). Gated rows of 768 have
-    // slices of 4.5 MB, seven of them under the cap of 32 MiB.
-    let shapes = [(64, 16, true), (64, 768, false), (4, 768, true)];
-    for (rows, width, kernel) in shapes {
-        let h = Tensor::new(ctx.clone(), tensor(&ctx, &[rows, width], 0));
-        let w = weights(&ctx, width, true);
-        let dispatches = |train: bool| {
-            let before = ctx.gpu_counters();
-            if train {
-                run(&h, &w, spec, &engine);
-            } else {
-                no_grad(|| run(&h, &w, spec, &engine));
-            }
-            ctx.gpu_counters().since(&before).dispatches
-        };
-        let what = format!("{rows} rows of {width}");
-        assert_eq!(dispatches(false), 1, "{what}, forward only");
-        let training = dispatches(true);
-        assert_eq!(training == 1, kernel, "{what}: {training} dispatches");
-    }
+    let h = Tensor::new(ctx.clone(), tensor(&ctx, &[3, 68], 0));
+    let w = weights(&ctx, 68, true);
+    let want = reference(&host_inputs(&h, &w), spec);
+    let want: Vec<f32> = want.into_iter().map(|x| x as f32).collect();
+
+    let off = no_grad(|| {
+        let before = ctx.gpu_counters();
+        let off = run(&h, &w, spec, &engine);
+        assert!(ctx.gpu_counters().since(&before).dispatches > 1, "forward");
+        off
+    });
+    assert_close("forward only", &read(&ctx, &off.data), &want);
+
+    let before = ctx.gpu_counters();
+    let out = run(&h, &w, spec, &engine);
+    assert!(ctx.gpu_counters().since(&before).dispatches > 1, "training");
+    assert_close("training", &read(&ctx, &out.data), &want);
+    back(&out, &engine);
+    let cotangent: Vec<f64> = values(3 * 68, 11).into_iter().map(f64::from).collect();
+    let inputs: Vec<&Tensor> = std::iter::once(&h).chain(&w).collect();
+    assert_gradients_along_signs(&inputs, &cotangent, spec);
 }
 
 /// Gated rows too wide for the backward kernel but not for the forward one, on
-/// whatever device this is: training takes the ops in both directions.
+/// whatever device this is: the tape takes the ops in both directions.
 #[test]
 #[ignore = "needs a GPU"]
 fn a_backward_no_kernel_takes_runs_both_ways_as_ops() {
     let (ctx, engine) = setup();
     let spec = LoopSpec {
-        steps: 2,
+        steps: 4,
         eps: 1e-5,
         act: LoopAct::Silu,
         residual: true,
@@ -480,12 +563,7 @@ fn a_backward_no_kernel_takes_runs_both_ways_as_ops() {
             leaf(&ctx, &data, &w.data.shape)
         })
         .collect();
-    let lw = LoopWeights {
-        norm: &w[0].data,
-        linear: &w[1].data,
-        bias: &w[2].data,
-        gate: Some((&w[3].data, &w[4].data)),
-    };
+    let lw = loop_weights(&w);
     let forward = engine.sram_loop_check(&ctx, &h.data, &lw, spec, false);
     assert_eq!(forward, Ok(()), "width {width}");
     let backward = engine.sram_loop_check(&ctx, &h.data, &lw, spec, true);
@@ -496,37 +574,19 @@ fn a_backward_no_kernel_takes_runs_both_ways_as_ops() {
 
     let before = ctx.gpu_counters();
     no_grad(|| run(&h, &w, spec, &engine));
-    assert_eq!(
-        ctx.gpu_counters().since(&before).dispatches,
-        1,
-        "forward only"
-    );
+    assert!(ctx.gpu_counters().since(&before).dispatches > 1, "forward");
     let before = ctx.gpu_counters();
     let out = run(&h, &w, spec, &engine);
     assert!(ctx.gpu_counters().since(&before).dispatches > 1, "training");
 
-    let mut p = host_inputs(&h, &w);
-    let want = reference(&p, spec).into_iter().map(|x| x as f32);
-    assert_close("out", &read(&ctx, &out.data), &want.collect::<Vec<_>>());
+    let want = reference(&host_inputs(&h, &w), spec);
+    let want: Vec<f32> = want.into_iter().map(|x| x as f32).collect();
+    assert_close("out", &read(&ctx, &out.data), &want);
 
     back(&out, &engine);
     let cotangent: Vec<f64> = values(width, 11).into_iter().map(f64::from).collect();
     let inputs: Vec<&Tensor> = std::iter::once(&h).chain(&w).collect();
-    // Millions of elements, so each tensor is checked along the signs of its
-    // gradient, where no two of its errors cancel.
-    for (at, input) in inputs.iter().enumerate() {
-        let got: Vec<f64> = gradient(input).into_iter().map(f64::from).collect();
-        let signs: Vec<f64> = got
-            .iter()
-            .map(|g| if *g == 0.0 { 0.0 } else { g.signum() })
-            .collect();
-        let got: f64 = got.iter().zip(&signs).map(|(g, s)| g * s).sum();
-        let want = derivative(&mut p, at, &signs, &cotangent, spec);
-        assert!(
-            want > 0.0 && (got - want).abs() <= 1e-4 * want,
-            "grad of input {at}: {got} along its signs, the reference {want}"
-        );
-    }
+    assert_gradients_along_signs(&inputs, &cotangent, spec);
 }
 
 #[test]
@@ -549,5 +609,14 @@ fn wrong_inputs_are_errors() {
     assert!(
         matches!(refused, Err(SramLoopError::Input(_))),
         "a bias of 5"
+    );
+
+    // Past the widest row the tape takes, the ops run it: after the checks.
+    let h = Tensor::new(ctx.clone(), tensor(&ctx, &[2, 128], 0));
+    let w = weights(&ctx, 128, false);
+    let refused = Tensor::sram_loop(&h, &w[0], &w[1], &short, None, spec(4), &engine);
+    assert!(
+        matches!(refused, Err(SramLoopError::Input(_))),
+        "a bias of 5 for rows of 128"
     );
 }
