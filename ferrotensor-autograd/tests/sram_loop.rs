@@ -1,6 +1,6 @@
 //! [`Tensor::sram_loop`] on the tape: the kernel path and the ordinary-op
-//! fallback give the values and gradients of the same steps written as ops,
-//! and every gradient reaches its own tensor.
+//! fallback give the values and gradients of the same steps, the tape takes
+//! the loop only where it can win, and every gradient reaches its own tensor.
 //!
 //! These need a GPU, so they are `#[ignore]`d by default. Run them with:
 //!
@@ -35,6 +35,10 @@ fn values(len: usize, seed: usize) -> Vec<f32> {
 
 fn tensor(ctx: &WgpuContext, shape: &[usize], seed: usize) -> UnifiedTensor {
     UnifiedTensor::new(ctx, &values(shape.iter().product(), seed), shape)
+}
+
+fn leaf(ctx: &Arc<WgpuContext>, data: &[f32], shape: &[usize]) -> Tensor {
+    Tensor::new(ctx.clone(), UnifiedTensor::new(ctx, data, shape))
 }
 
 /// s, W, b and, gated, Wg and bg of width `width`, as new leaves.
@@ -120,6 +124,100 @@ fn assert_close(what: &str, got: &[f32], want: &[f32]) {
     }
 }
 
+// The f64 reference of the fallback's tests: the loop row by row on the host.
+
+fn host(t: &Tensor) -> Vec<f64> {
+    read(&t.ctx, &t.data).into_iter().map(f64::from).collect()
+}
+
+/// h, s, W, b and, gated, Wg and bg as the host sees them.
+fn host_inputs(h: &Tensor, w: &[Tensor]) -> Vec<Vec<f64>> {
+    std::iter::once(h).chain(w).map(host).collect()
+}
+
+/// The loop's last states for the inputs `p`, with ReLU or SiLU.
+fn reference(p: &[Vec<f64>], spec: LoopSpec) -> Vec<f64> {
+    assert!(matches!(spec.act, LoopAct::Relu | LoopAct::Silu));
+    let silu = |x: f64| x / (1.0 + (-x).exp());
+    let width = p[3].len();
+    let linear = |n: &[f64], w: &[f64], b: &[f64]| {
+        let mut out = b.to_vec();
+        for (&n, row) in n.iter().zip(w.chunks_exact(width)) {
+            out.iter_mut().zip(row).for_each(|(out, w)| *out += n * w);
+        }
+        out
+    };
+    p[0].chunks_exact(width)
+        .flat_map(|row| {
+            let mut h = row.to_vec();
+            for _ in 0..spec.steps {
+                let mean = h.iter().map(|x| x * x).sum::<f64>() / width as f64;
+                let m = 1.0 / (mean + f64::from(spec.eps)).sqrt();
+                let n: Vec<f64> = h.iter().zip(&p[1]).map(|(h, s)| h * m * s).collect();
+                let mut u = linear(&n, &p[2], &p[3]);
+                if p.len() > 4 {
+                    let g = linear(&n, &p[4], &p[5]);
+                    u.iter_mut().zip(g).for_each(|(u, g)| *u *= silu(g));
+                }
+                for (h, u) in h.iter_mut().zip(u) {
+                    let v = if spec.act == LoopAct::Relu {
+                        u.max(0.0)
+                    } else {
+                        silu(u)
+                    };
+                    *h = v + if spec.residual { *h } else { 0.0 };
+                }
+            }
+            h
+        })
+        .collect()
+}
+
+/// `sum(cotangent * out)` of the reference.
+fn loss(p: &[Vec<f64>], cotangent: &[f64], spec: LoopSpec) -> f64 {
+    let out = reference(p, spec);
+    out.iter().zip(cotangent).map(|(o, c)| o * c).sum()
+}
+
+/// The central difference of the reference's loss along `direction` in the
+/// tensor `at`.
+fn derivative(
+    p: &mut [Vec<f64>],
+    at: usize,
+    direction: &[f64],
+    cotangent: &[f64],
+    spec: LoopSpec,
+) -> f64 {
+    const STEP: f64 = 1e-7;
+    let value = p[at].clone();
+    let mut moved = |sign: f64| {
+        for ((x, v), d) in p[at].iter_mut().zip(&value).zip(direction) {
+            *x = v + sign * STEP * d;
+        }
+        loss(p, cotangent, spec)
+    };
+    let difference = (moved(1.0) - moved(-1.0)) / (2.0 * STEP);
+    p[at] = value;
+    difference
+}
+
+/// Every gradient of `inputs` against central differences of the reference,
+/// element by element.
+#[track_caller]
+fn assert_gradients(inputs: &[&Tensor], cotangent: &[f64], spec: LoopSpec) {
+    let mut p: Vec<Vec<f64>> = inputs.iter().map(|t| host(t)).collect();
+    for (at, input) in inputs.iter().enumerate() {
+        let want: Vec<f32> = (0..p[at].len())
+            .map(|i| {
+                let mut unit = vec![0.0; p[at].len()];
+                unit[i] = 1.0;
+                derivative(&mut p, at, &unit, cotangent, spec) as f32
+            })
+            .collect();
+        assert_close(&format!("grad of input {at}"), &gradient(input), &want);
+    }
+}
+
 /// One dispatch forward, a state of three dimensions and a graph in front of
 /// the loop: the gradients reach the weights and the leaves behind `h`.
 #[test]
@@ -159,7 +257,8 @@ fn the_kernel_path_matches_the_ops() {
     }
 }
 
-/// A width no kernel takes runs as ordinary ops, with the same results.
+/// A width no kernel takes runs as ordinary ops, with the values and
+/// gradients of the reference.
 #[test]
 #[ignore = "needs a GPU"]
 fn a_width_no_kernel_takes_runs_as_ops() {
@@ -170,26 +269,20 @@ fn a_width_no_kernel_takes_runs_as_ops() {
         act: LoopAct::Silu,
         residual: false,
     };
-    let inputs = || {
-        let h = Tensor::new(ctx.clone(), tensor(&ctx, &[3, 6], 0));
-        (h, weights(&ctx, 6, false))
-    };
-
-    let (h, w) = inputs();
+    let h = Tensor::new(ctx.clone(), tensor(&ctx, &[3, 6], 0));
+    let w = weights(&ctx, 6, true);
     let before = ctx.gpu_counters();
     let out = run(&h, &w, spec, &engine);
     assert!(ctx.gpu_counters().since(&before).dispatches > 1);
 
-    let (h_ops, w_ops) = inputs();
-    let want = as_ops(&h_ops, &w_ops, spec, &engine);
-    assert_close("out", &read(&ctx, &out.data), &read(&ctx, &want.data));
+    let want = reference(&host_inputs(&h, &w), spec);
+    let want: Vec<f32> = want.into_iter().map(|x| x as f32).collect();
+    assert_close("out", &read(&ctx, &out.data), &want);
 
     back(&out, &engine);
-    back(&want, &engine);
-    assert_close("h", &gradient(&h), &gradient(&h_ops));
-    for ((got, want), name) in w.iter().zip(&w_ops).zip(["norm", "linear", "bias"]) {
-        assert_close(name, &gradient(got), &gradient(want));
-    }
+    let cotangent: Vec<f64> = values(18, 11).into_iter().map(f64::from).collect();
+    let inputs: Vec<&Tensor> = std::iter::once(&h).chain(&w).collect();
+    assert_gradients(&inputs, &cotangent, spec);
 }
 
 /// Frozen weights get no gradient, and under [`no_grad`] nothing is recorded.
@@ -212,13 +305,217 @@ fn frozen_weights_and_no_grad() {
     let out = run(&h, &frozen, spec, &engine);
     assert!(out.requires_grad && out.creator.is_some());
     back(&out, &engine);
-    assert!(gradient(&h).iter().any(|&g| g != 0.0));
+    let cotangent: Vec<f64> = values(16, 11).into_iter().map(f64::from).collect();
+    let mut p = host_inputs(&h, &frozen);
+    let want: Vec<f32> = (0..16)
+        .map(|i| {
+            let mut unit = vec![0.0; 16];
+            unit[i] = 1.0;
+            derivative(&mut p, 0, &unit, &cotangent, spec) as f32
+        })
+        .collect();
+    assert_close("grad of h", &gradient(&h), &want);
     assert!(frozen.iter().all(|w| w.grad.borrow().is_none()));
 
     let trainable = weights(&ctx, 8, true);
     let off = no_grad(|| run(&h, &trainable, spec, &engine));
     assert!(!off.requires_grad && off.creator.is_none());
-    assert_close("no_grad", &read(&ctx, &off.data), &read(&ctx, &out.data));
+    let want = reference(&p, spec).into_iter().map(|x| x as f32);
+    assert_close("no_grad", &read(&ctx, &off.data), &want.collect::<Vec<_>>());
+}
+
+/// Gradients of the loop and of the ops for a gradient of the last state that
+/// is infinite where the ReLU of the last step is off: the ops drop it.
+#[test]
+#[ignore = "needs a GPU"]
+fn an_infinite_gradient_on_an_inactive_relu_is_dropped_as_by_the_ops() {
+    const H: usize = 8;
+    let (ctx, engine) = setup();
+    let spec = LoopSpec {
+        steps: 2,
+        eps: 1e-5,
+        act: LoopAct::Relu,
+        residual: false,
+    };
+    // Unit 1 is off in every step: its update stays near -100, and the gate
+    // near 100 keeps the product negative.
+    let (mut bias, mut gate_bias) = (values(H, 4), values(H, 6));
+    (bias[1], gate_bias[1]) = (-100.0, 100.0);
+    let mut cotangent = values(2 * H, 11);
+    cotangent[1] = f32::INFINITY;
+    for gated in [false, true] {
+        let inputs = || {
+            let h = Tensor::new(ctx.clone(), tensor(&ctx, &[2, H], 0));
+            let mut w = weights(&ctx, H, gated);
+            w[2] = leaf(&ctx, &bias, &[H]);
+            if gated {
+                w[4] = leaf(&ctx, &gate_bias, &[H]);
+            }
+            (h, w)
+        };
+        let back = |out: &Tensor| {
+            *out.grad.borrow_mut() = Some(UnifiedTensor::new(&ctx, &cotangent, &[2, H]));
+            out.backward(&engine);
+        };
+
+        let (h, w) = inputs();
+        let before = ctx.gpu_counters();
+        let out = run(&h, &w, spec, &engine);
+        assert_eq!(ctx.gpu_counters().since(&before).dispatches, 1);
+        let (h_ops, w_ops) = inputs();
+        let want = as_ops(&h_ops, &w_ops, spec, &engine);
+        assert_eq!(read(&ctx, &out.data)[1], 0.0, "unit 1 is off");
+
+        back(&out);
+        back(&want);
+        let what = |name: &str| format!("gated {gated}: {name}");
+        assert_close(&what("h"), &gradient(&h), &gradient(&h_ops));
+        let names = ["norm", "linear", "bias", "gate", "gate bias"];
+        for ((got, want), name) in w.iter().zip(&w_ops).zip(names) {
+            assert_close(&what(name), &gradient(got), &gradient(want));
+        }
+    }
+}
+
+/// Rows of about 1e16: the cube of the norm's factor is below the smallest
+/// f32, and the gradient of h must still take off its projection on h.
+#[test]
+#[ignore = "needs a GPU"]
+fn rows_too_large_to_cube_keep_the_projection_of_the_norm() {
+    const H: usize = 8;
+    let (ctx, engine) = setup();
+    let spec = LoopSpec {
+        steps: 2,
+        eps: 1e-5,
+        act: LoopAct::Silu,
+        residual: false,
+    };
+    let large: Vec<f32> = values(2 * H, 0).into_iter().map(|x| x * 2e16).collect();
+    for gated in [false, true] {
+        let inputs = || (leaf(&ctx, &large, &[2, H]), weights(&ctx, H, gated));
+        let (h, w) = inputs();
+        let before = ctx.gpu_counters();
+        let out = run(&h, &w, spec, &engine);
+        assert_eq!(ctx.gpu_counters().since(&before).dispatches, 1);
+        let (h_ops, w_ops) = inputs();
+        let want = as_ops(&h_ops, &w_ops, spec, &engine);
+        assert_close("out", &read(&ctx, &out.data), &read(&ctx, &want.data));
+
+        back(&out, &engine);
+        back(&want, &engine);
+        // The gradient of h is about 1e-16: compare against its own size.
+        let (got, want) = (gradient(&h), gradient(&h_ops));
+        let size = want.iter().fold(0.0f32, |size, w| size.max(w.abs()));
+        assert!(size > 0.0 && size < 1e-12, "gated {gated}: size {size}");
+        for (i, (g, w)) in got.iter().zip(&want).enumerate() {
+            assert!(
+                (g - w).abs() <= TOL * size,
+                "gated {gated}: grad of h element {i}: {g} is not {w}"
+            );
+        }
+    }
+}
+
+/// The tape runs the loop where its backward has its rows side by side, and
+/// the ops where it would take many rows a few at a time. Without a backward
+/// the loop runs in both.
+#[test]
+#[ignore = "needs a GPU"]
+fn the_tape_takes_the_loop_only_where_its_backward_runs_side_by_side() {
+    let (ctx, engine) = setup();
+    let spec = LoopSpec {
+        steps: 2,
+        eps: 1e-5,
+        act: LoopAct::Silu,
+        residual: true,
+    };
+    // (rows, width, whether training takes the loop). Gated rows of 768 have
+    // slices of 4.5 MB, seven of them under the cap of 32 MiB.
+    let shapes = [(64, 16, true), (64, 768, false), (4, 768, true)];
+    for (rows, width, kernel) in shapes {
+        let h = Tensor::new(ctx.clone(), tensor(&ctx, &[rows, width], 0));
+        let w = weights(&ctx, width, true);
+        let dispatches = |train: bool| {
+            let before = ctx.gpu_counters();
+            if train {
+                run(&h, &w, spec, &engine);
+            } else {
+                no_grad(|| run(&h, &w, spec, &engine));
+            }
+            ctx.gpu_counters().since(&before).dispatches
+        };
+        let what = format!("{rows} rows of {width}");
+        assert_eq!(dispatches(false), 1, "{what}, forward only");
+        let training = dispatches(true);
+        assert_eq!(training == 1, kernel, "{what}: {training} dispatches");
+    }
+}
+
+/// Gated rows too wide for the backward kernel but not for the forward one:
+/// training takes the ops in both directions.
+#[test]
+#[ignore = "needs a GPU"]
+fn a_backward_no_kernel_takes_runs_both_ways_as_ops() {
+    let (ctx, engine) = setup();
+    let spec = LoopSpec {
+        steps: 2,
+        eps: 1e-5,
+        act: LoopAct::Silu,
+        residual: true,
+    };
+    // A device with half the workgroup memory takes half the width.
+    let width = if ctx.profile().max_workgroup_storage_bytes >= 32768 {
+        2048
+    } else {
+        1024
+    };
+    let h = Tensor::new(ctx.clone(), tensor(&ctx, &[1, width], 0));
+    // Scaled so that sums of `width` products stay near 1.
+    let w: Vec<Tensor> = weights(&ctx, width, true)
+        .iter()
+        .map(|w| {
+            let mut data = read(&ctx, &w.data);
+            if w.data.shape.len() == 2 {
+                let scale = 4.0 / (width as f32).sqrt();
+                data.iter_mut().for_each(|x| *x *= scale);
+            }
+            leaf(&ctx, &data, &w.data.shape)
+        })
+        .collect();
+
+    let before = ctx.gpu_counters();
+    no_grad(|| run(&h, &w, spec, &engine));
+    assert_eq!(
+        ctx.gpu_counters().since(&before).dispatches,
+        1,
+        "forward only"
+    );
+    let before = ctx.gpu_counters();
+    let out = run(&h, &w, spec, &engine);
+    assert!(ctx.gpu_counters().since(&before).dispatches > 1, "training");
+
+    let mut p = host_inputs(&h, &w);
+    let want = reference(&p, spec).into_iter().map(|x| x as f32);
+    assert_close("out", &read(&ctx, &out.data), &want.collect::<Vec<_>>());
+
+    back(&out, &engine);
+    let cotangent: Vec<f64> = values(width, 11).into_iter().map(f64::from).collect();
+    let inputs: Vec<&Tensor> = std::iter::once(&h).chain(&w).collect();
+    // Millions of elements, so each tensor is checked along the signs of its
+    // gradient, where no two of its errors cancel.
+    for (at, input) in inputs.iter().enumerate() {
+        let got: Vec<f64> = gradient(input).into_iter().map(f64::from).collect();
+        let signs: Vec<f64> = got
+            .iter()
+            .map(|g| if *g == 0.0 { 0.0 } else { g.signum() })
+            .collect();
+        let got: f64 = got.iter().zip(&signs).map(|(g, s)| g * s).sum();
+        let want = derivative(&mut p, at, &signs, &cotangent, spec);
+        assert!(
+            want > 0.0 && (got - want).abs() <= 1e-4 * want,
+            "grad of input {at}: {got} along its signs, the reference {want}"
+        );
+    }
 }
 
 #[test]

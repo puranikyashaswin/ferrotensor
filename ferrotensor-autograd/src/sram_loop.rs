@@ -1,6 +1,7 @@
 //! The persistent loop on the tape: [`Tensor::sram_loop`] runs K steps of a
 //! norm, linear or gated update and activation in one kernel, or as the
-//! ordinary ops where no kernel can run the shapes.
+//! ordinary ops where no kernel can run the shapes or its backward would run
+//! them a few rows at a time.
 
 use std::sync::Arc;
 
@@ -51,10 +52,12 @@ impl Tensor {
     /// result has the shape of `h`.
     ///
     /// Where the device can hold a row in workgroup memory
-    /// ([`ComputeEngine::sram_loop_check`]), one kernel runs every step and
-    /// one records the backward, both in memory that does not grow with the
+    /// ([`ComputeEngine::sram_loop_check`]), one kernel runs every step forward
+    /// and one runs the backward, both in memory that does not grow with the
     /// steps. Elsewhere the same steps run as the ordinary ops, which keep
-    /// every state.
+    /// every state. So does a call that records a backward the kernel would not
+    /// run side by side
+    /// ([`ComputeEngine::sram_loop_backward_is_parallel`]).
     ///
     /// # Errors
     ///
@@ -75,9 +78,20 @@ impl Tensor {
         }
         let train = grad_enabled() && inputs.iter().any(|t| t.requires_grad);
         let weights = weights(&inputs);
-        match engine.sram_loop_check(&h.ctx, &h.data, &weights, spec, train) {
-            Ok(()) => {}
-            Err(SramLoopError::Unsupported(_)) => return Ok(chain(&inputs, spec, engine)),
+        let kernel = engine
+            .sram_loop_check(&h.ctx, &h.data, &weights, spec, train)
+            .and_then(|()| {
+                if train {
+                    engine.sram_loop_backward_is_parallel(&h.ctx, &h.data, &weights, spec)
+                } else {
+                    Ok(true)
+                }
+            });
+        match kernel {
+            Ok(true) => {}
+            Ok(false) | Err(SramLoopError::Unsupported(_)) => {
+                return Ok(chain(&inputs, spec, engine))
+            }
             Err(wrong) => return Err(wrong),
         }
         let out = UnifiedTensor::empty(&h.ctx, &h.data.shape);
