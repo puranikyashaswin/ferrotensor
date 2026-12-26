@@ -27,6 +27,8 @@ pub use fused::{
 };
 mod muon;
 pub use muon::{is_muon_param, muon_scale, Muon, MuonCheckpoint, MUON_MOMENTUM};
+mod int8;
+pub use int8::{Int8Report, Int8Scope, Int8Weights};
 
 thread_local! {
     static GRAD_ENABLED: Cell<bool> = const { Cell::new(true) };
@@ -1606,6 +1608,10 @@ impl Tensor {
     /// If `b` is f16, 4-bit or 8-bit and requires a gradient: such weights
     /// are never trainable.
     pub fn matmul(a: &Tensor, b: &Tensor, engine: &ComputeEngine) -> Tensor {
+        // Inside an int8 training scope a trained weight is read from its copy.
+        if let Some(out) = int8::matmul(a, b, engine) {
+            return out;
+        }
         let out_shape = vec![a.data.shape[0], b.data.shape[1]];
         let out_data = UnifiedTensor::empty(&a.ctx, &out_shape);
         match b.data.dtype {
@@ -1656,6 +1662,9 @@ impl Tensor {
         reason = "documented precondition of an op that returns Tensor"
     )]
     pub fn matmul_bt(a: &Tensor, b: &Tensor, engine: &ComputeEngine) -> Tensor {
+        if let Some(out) = int8::matmul_bt(a, b, engine) {
+            return out;
+        }
         let out_shape = vec![a.data.shape[0], b.data.shape[0]];
         let out_data = UnifiedTensor::empty(&a.ctx, &out_shape);
         match b.data.dtype {

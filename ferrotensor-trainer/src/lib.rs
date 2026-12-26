@@ -16,6 +16,7 @@
 //! classifier ([`ClassifierTrainer`]).
 
 use ferrotensor_autograd::{AutogradNode, FlatGrads, LRScheduler, Optimizer, Tensor};
+use ferrotensor_autograd::{Int8Report, Int8Scope, Int8Weights};
 use ferrotensor_backend::{
     ComputeEngine, DType, MemoryCategory, UnifiedTensor, WgpuContext, MASKED_CE_SKIP,
     SUM_SQUARES_CHUNK,
@@ -159,6 +160,9 @@ pub struct Trainer {
     /// With deferred readback, the submission that ended the previous
     /// micro-batch's backward pass; the next backward waits for it.
     backward_mark: Option<u64>,
+    /// Int8 copies of the trained weights that the forward and backward read;
+    /// see [`enable_int8_weights`](Self::enable_int8_weights).
+    int8: Option<Arc<Int8Weights>>,
 }
 
 /// A sequence's [`StepStats`], with its loss still on the GPU until `rows`
@@ -249,6 +253,7 @@ impl Trainer {
             pending_rows: Vec::new(),
             deferred: Vec::new(),
             backward_mark: None,
+            int8: None,
         }
     }
 
@@ -371,6 +376,38 @@ impl Trainer {
         self.optimizer_step_count = steps;
     }
 
+    /// Train with int8 weights. Every optimizer step redraws an int8 copy of
+    /// each trained weight matrix from its f32 master by stochastic rounding,
+    /// the forward and backward read the copy, and the gradient goes to the
+    /// master (see [`Int8Weights`]). `seed` and the optimizer step fix the
+    /// rounding, so keep the seed across a resume.
+    ///
+    /// # Errors
+    ///
+    /// When the device refuses a kernel.
+    pub fn enable_int8_weights(&mut self, seed: u64) -> Result<(), TrainError> {
+        let weights = Int8Weights::new(&self.ctx, &self.engine, seed)
+            .map_err(|e| TrainError(format!("q8-train: {e}")))?;
+        self.int8 = Some(weights);
+        Ok(())
+    }
+
+    /// The number and size of the int8 copies; `None` without int8 weights.
+    pub fn int8_report(&self) -> Option<Int8Report> {
+        self.int8.as_ref().map(|weights| weights.report())
+    }
+
+    /// The scope a forward and backward run in: inside it the trained
+    /// weights are read as int8. `None` without int8 weights.
+    fn int8_scope(&self, train_params: &[Tensor]) -> Result<Option<Int8Scope>, TrainError> {
+        let step = self.optimizer_step_count as u64;
+        self.int8
+            .as_ref()
+            .map(|weights| weights.enter(&self.ctx, &self.engine, train_params, step))
+            .transpose()
+            .map_err(|e| TrainError(format!("q8-train: {e}")))
+    }
+
     /// Train on one sequence with every target supervised.
     pub fn train_step(
         &mut self,
@@ -413,6 +450,7 @@ impl Trainer {
         train_params: &[Tensor],
     ) -> Result<(), TrainError> {
         refuse_q8_trainable(train_params)?;
+        let _int8 = self.int8_scope(train_params)?;
         let len = input_ids.len().min(target_ids.len());
         let padded_len = padded_length(len, 1, self.length_bucket);
         let mut inputs = input_ids[..len].to_vec();
@@ -749,6 +787,10 @@ impl Trainer {
         train_params: &[Tensor],
         stats: &mut StepStats,
     ) -> Result<(), TrainError> {
+        // A failed int8 kernel left a gradient that must not be applied.
+        if let Some(e) = self.int8.as_ref().and_then(|weights| weights.take_error()) {
+            return Err(TrainError(format!("q8-train: {e}")));
+        }
         let mut grads: Vec<UnifiedTensor> = train_params
             .iter()
             .filter_map(|p| p.grad.borrow().clone())
@@ -906,6 +948,7 @@ impl Trainer {
         chunk: &[(&[u32], &[u32], &[u8])],
         train_params: &[Tensor],
     ) -> Result<(), TrainError> {
+        let _int8 = self.int8_scope(train_params)?;
         let longest = chunk
             .iter()
             .map(|s| s.0.len().min(s.1.len()))

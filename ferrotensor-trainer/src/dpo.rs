@@ -681,7 +681,8 @@ impl Trainer {
     /// # Errors
     ///
     /// If a pair has no response token to score, an 8-bit weight is among
-    /// `train_params`, or the optimizer step fails (gradient sync).
+    /// `train_params`, int8 weights are on, or the optimizer step fails
+    /// (gradient sync).
     pub fn train_dpo(
         &mut self,
         pairs: &[PreferencePair],
@@ -689,6 +690,11 @@ impl Trainer {
         train_params: &[Tensor],
     ) -> Result<Vec<DpoStats>, TrainError> {
         refuse_q8_trainable(train_params)?;
+        if self.int8_report().is_some() {
+            return Err(TrainError(
+                "q8-train does not train preference pairs".into(),
+            ));
+        }
         let mut out = Vec::with_capacity(pairs.len());
         let mut rest = pairs;
         while !rest.is_empty() {
