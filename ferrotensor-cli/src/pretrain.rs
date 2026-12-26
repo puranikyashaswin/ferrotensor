@@ -2394,12 +2394,11 @@ mod tests {
         }
     }
 
-    /// The 350m shape at vocabulary 8192 has 358,582,592 parameters: 5,737,321,472
-    /// bytes, 5,471.5 MiB, over the assumed 4,096 MiB of a discrete GPU whose
-    /// memory wgpu does not report.
-    /// The 350m shape at vocabulary 8192 has 358,582,592 parameters: 5,737,321,472
-    /// bytes, 5,471.5 MiB, over the assumed 4,096 MiB of a discrete GPU whose
-    /// memory wgpu does not report.
+    /// The 350m shape at vocabulary 8192, tied, is 19 layers of 1216 (MLP 3264):
+    /// 19 x (4 x 1216^2 + 3 x 1216 x 3264 + 2 x 1216) + 8192 x 1216 + 1216 =
+    /// 348,621,120 parameters, 16 bytes each, 5,577,937,920 bytes, 5,319.5 MiB.
+    /// That is over the assumed 4,096 MiB of a discrete GPU whose memory wgpu
+    /// does not report.
     #[test]
     fn an_assumed_budget_never_refuses_the_floor() {
         let budget = budget_of(4096, crate::plan::BudgetSource::Assumed);
@@ -2472,9 +2471,9 @@ mod tests {
             crate::plan::BudgetSource::User,
         ] {
             let error = settings_for(&params_flags("350m", &[]), &budget_of(4096, source))
-                .expect_err("5,472 MiB does not fit a known 4,096 MiB")
+                .expect_err("5,320 MiB does not fit a known 4,096 MiB")
                 .to_string();
-            assert!(error.contains("5,472 MiB"), "{error}");
+            assert!(error.contains("5,320 MiB"), "{error}");
             assert!(error.contains("4,096 MiB"), "{error}");
         }
     }

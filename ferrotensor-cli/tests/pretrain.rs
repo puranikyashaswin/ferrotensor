@@ -393,7 +393,7 @@ fn an_unknown_optimizer_exits_with_2() {
     );
 }
 
-/// The 350m shape has 5,472 MiB of weights and optimizer state, so a budget of
+/// The 350m shape has 5,320 MiB of weights and optimizer state, so a budget of
 /// 6,000 MiB passes the floor check, and no micro-batch fits it: the plan
 /// refuses with exit code 2 and says what would fit.
 #[test]
