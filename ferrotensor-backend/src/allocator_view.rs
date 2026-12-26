@@ -28,10 +28,12 @@ const MIB: u64 = 1 << 20;
 /// The memory hint for a [`MEMORY_HINT_ENV`] value; unset, empty or invalid
 /// keeps the default.
 ///
-/// The default is small blocks. The engine's pool keeps buffers for reuse, so
-/// a training step asks the allocator for next to nothing after its first
-/// step, while the unfilled end of a large block stays reserved for the whole
-/// run.
+/// The default is small blocks, since the unfilled end of a large block stays
+/// reserved for the whole run. On one NVIDIA L4 (Vulkan) small blocks lowered
+/// the peak of full-weight training, and in LoRA training of SmolLM2-1.7B the
+/// lower pool cap ([`crate::pool::DEFAULT_MAX_POOLED_BYTES`]) paid only with
+/// them. The price in the LoRA runs: more blocks made during the steps, with
+/// no difference in step time, and up to 0.3 s more before the first step.
 fn memory_hint_from_env_value(value: Option<&str>) -> wgpu::MemoryHints {
     let default = wgpu::MemoryHints::MemoryUsage;
     let Some(text) = value.map(str::trim).filter(|v| !v.is_empty()) else {

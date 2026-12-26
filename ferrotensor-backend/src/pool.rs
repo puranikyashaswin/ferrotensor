@@ -10,10 +10,13 @@ use wgpu::{Buffer, BufferDescriptor, BufferUsages, Device};
 /// model and GPU. [`BufferPool::set_max_pooled_bytes`] gives a pool another
 /// cap; no environment variable or command-line flag does.
 ///
-/// With the small-block memory hint, on one NVIDIA L4 (Vulkan), LoRA training
-/// of SmolLM2-1.7B and Qwen2.5-0.5B held less GPU memory at this cap than at
-/// 512 MiB, with no difference in step time beyond the spread between runs.
-/// Training that updates every weight was not measured.
+/// Measured on one NVIDIA L4 (Vulkan) with the small-block memory hint: LoRA
+/// training of SmolLM2-1.7B and Qwen2.5-0.5B held less GPU memory at this cap
+/// than at 512 MiB, with no difference in step time beyond the spread between
+/// runs. Training that updates every weight (15 and 100 million parameters)
+/// peaked at the same level at either cap: its saving comes from the hint.
+/// Generation was not run with the hint at 512 MiB, so the share of this cap
+/// there is not known.
 pub const DEFAULT_MAX_POOLED_BYTES: u64 = 128 * 1024 * 1024;
 
 /// Environment variable read when a [`WgpuContext`](crate::WgpuContext) is
