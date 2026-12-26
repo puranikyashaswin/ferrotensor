@@ -194,6 +194,16 @@ fn values(len: usize, seed: u64) -> Vec<f32> {
         .collect()
 }
 
+/// A `[k, n]` weight whose neighbouring blocks differ in magnitude by at least
+/// a factor of two, so that a block read with another block's scale is far off.
+fn graded_weight(k: usize, n: usize, seed: u64) -> Vec<f32> {
+    let mut w = values(k * n, seed);
+    for (i, v) in w.iter_mut().enumerate() {
+        *v *= 0.25 * f32::from(1u8 << ((i % n + i / n / 32) % 5));
+    }
+    w
+}
+
 /// A `[k, n]` weight whose blocks are of every kind: ordinary, all zero, with
 /// the smallest f16 scale, subnormal f32, beyond the largest scale, large,
 /// with one value, on the code grid, small, and with a subnormal f16 scale.
@@ -457,7 +467,7 @@ fn dequantize_is_exact() {
 fn products_match_the_dequantized_weight() {
     let (_lock, g) = gpu();
     for [m, k, n] in SHAPES {
-        let w = values(k * n, 11);
+        let w = graded_weight(k, n, 11);
         let copy = quantized(g, &w, k, n, NOISE);
         let wq = host_decode(&host_words(&w, k, n, NOISE), k, n);
         let a = values(m * k, 12);
@@ -515,7 +525,7 @@ fn the_frozen_weight_kernels_read_the_copy() {
         return;
     }
     let [m, k, n] = [65, 97, 66];
-    let w = values(k * n, 21);
+    let w = graded_weight(k, n, 21);
     let copy = quantized(g, &w, k, n, NOISE);
     let wq = host_decode(&host_words(&w, k, n, NOISE), k, n);
     let a = values(m * k, 22);
