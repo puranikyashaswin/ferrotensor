@@ -12,6 +12,12 @@
 //! weights are the Rust fixture's and that its logits equal the CPU
 //! reference there, so the PyTorch side is tied to an independent forward.
 //!
+//! `python scripts/gen_gradient_fixtures.py --amp` (it needs a GPU) writes the
+//! same batches as PyTorch AMP computes them in float16, to
+//! `expected_amp.safetensors` and `cases_amp.json` in that folder, which
+//! `amp_gradient_fixtures.rs` in ferrotensor-graph checks. No test here
+//! compares Ferrotensor with them yet.
+//!
 //! These need a GPU, so they are `#[ignore]`d by default. Run them with:
 //!
 //! ```text
