@@ -16,7 +16,7 @@
 #[path = "common/gpu_lock.rs"]
 mod gpu_lock;
 
-use ferrotensor_backend::{ComputeEngine, UnifiedTensor, WgpuContext};
+use ferrotensor_backend::{ComputeEngine, UnifiedTensor, WgpuContext, MASKED_CE_SKIP};
 use half::f16;
 
 /// Elements of an element-wise case: several workgroups of 64 and a tail, and
@@ -90,6 +90,20 @@ fn moments(row: &[f64], eps: f64) -> (f64, f64, f64) {
     let var = row.iter().map(|v| (v - mean) * (v - mean)).sum::<f64>() / n;
     let spread = row.iter().map(|v| v.abs()).sum::<f64>() / n;
     (mean, 1.0 / (var + eps).sqrt(), spread)
+}
+
+/// The softmax of `row`.
+fn softmax(row: &[f64]) -> Vec<f64> {
+    let max = row.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+    let parts: Vec<f64> = row.iter().map(|v| (v - max).exp()).collect();
+    let sum: f64 = parts.iter().sum();
+    parts.iter().map(|p| p / sum).collect()
+}
+
+/// The logarithm of the sum of the exponentials of `row`.
+fn log_sum_exp(row: &[f64]) -> f64 {
+    let max = row.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+    max + row.iter().map(|v| (v - max).exp()).sum::<f64>().ln()
 }
 
 /// What a kernel loads from `data` stored as f16.
@@ -712,6 +726,103 @@ impl Cases<'_> {
         }
     }
 
+    /// Softmax over rows, and the losses. What goes in and the gradients are
+    /// activations; the losses themselves stay f32.
+    fn softmax_and_losses(&mut self) {
+        const ROWS: usize = 5;
+        const SIZE: usize = 517;
+        const SHAPE: [usize; 2] = [ROWS, SIZE];
+
+        let x = row_values(ROWS, SIZE, 21);
+        let tx = self.act(&x, &SHAPE);
+        let probabilities: Vec<f64> = loaded(&x).chunks(SIZE).flat_map(softmax).collect();
+        let out = self.out(&SHAPE);
+        self.engine.softmax(self.ctx, &tx, &out);
+        self.check("softmax", &out, &probabilities, Bound::Near(&|_| 0.0));
+
+        let grad = small(ROWS * SIZE, 22);
+        let p: Vec<f32> = probabilities.iter().map(|&p| p as f32).collect();
+        let (tgrad, tp) = (self.act(&grad, &SHAPE), self.act(&p, &SHAPE));
+        let (grad, p) = (loaded(&grad), loaded(&p));
+        // Per row: the dot product and the size of its terms.
+        let dots: Vec<(f64, f64)> = (0..ROWS)
+            .map(|r| {
+                let terms = (r * SIZE..(r + 1) * SIZE).map(|i| grad[i] * p[i]);
+                (terms.clone().sum(), terms.map(f64::abs).sum())
+            })
+            .collect();
+        let gi = self.out(&SHAPE);
+        self.engine.softmax_backward(self.ctx, &tgrad, &tp, &gi);
+        let want: Vec<f64> = (0..ROWS * SIZE)
+            .map(|i| p[i] * (grad[i] - dots[i / SIZE].0))
+            .collect();
+        let near = |i: usize| p[i].abs() * (grad[i].abs() + dots[i / SIZE].1) * 1e-5;
+        self.check("softmax_backward", &gi, &want, Bound::Near(&near));
+
+        let (pred, target) = (values(N, 23), values(N, 24));
+        let (tpred, ttarget) = (self.act(&pred, &[N]), self.act(&target, &[N]));
+        let diff: Vec<f64> = loaded(&pred)
+            .iter()
+            .zip(loaded(&target))
+            .map(|(p, t)| p - t)
+            .collect();
+        let losses = UnifiedTensor::empty(self.ctx, &[N]);
+        self.engine.mse_loss(self.ctx, &tpred, &ttarget, &losses);
+        let want: Vec<f64> = diff.iter().map(|d| 0.5 * d * d).collect();
+        self.check_f32("mse_loss", &losses, &want, &|i| want[i] * 1e-6);
+        let gi = self.out(&[N]);
+        self.engine
+            .mse_loss_backward(self.ctx, &tpred, &ttarget, &gi);
+        self.check("mse_loss_backward", &gi, &diff, Bound::Same);
+
+        // One vector of logits, the target in the second stride of the lanes.
+        const TARGET: usize = 300;
+        let logits = small(SIZE, 25);
+        let tlogits = self.act(&logits, &[SIZE]);
+        let logits = loaded(&logits);
+        let loss = UnifiedTensor::empty(self.ctx, &[1]);
+        self.engine
+            .cross_entropy_loss(self.ctx, &tlogits, TARGET as u32, &loss);
+        let want = log_sum_exp(&logits) - logits[TARGET];
+        self.check_f32("cross_entropy_loss", &loss, &[want], &|_| 1e-5);
+        let gi = self.out(&[SIZE]);
+        self.engine
+            .cross_entropy_backward(self.ctx, &tlogits, TARGET as u32, &gi);
+        let mut want = softmax(&logits);
+        want[TARGET] -= 1.0;
+        self.check("cross_entropy_backward", &gi, &want, Bound::Near(&|_| 1e-6));
+
+        // Rows of logits, two of them outside the loss.
+        let targets = [3, MASKED_CE_SKIP, 516, 260, MASKED_CE_SKIP];
+        let weights = [0.5f32, 1.0, 0.25, 2.0, 1.0];
+        let logits = small(ROWS * SIZE, 26);
+        let tlogits = self.act(&logits, &SHAPE);
+        let logits = loaded(&logits);
+        let ids: Vec<f32> = targets.iter().map(|&t| f32::from_bits(t)).collect();
+        let tids = UnifiedTensor::new(self.ctx, &ids, &[ROWS]);
+        let tweights = UnifiedTensor::new(self.ctx, &weights, &[ROWS]);
+        let gi = self.out(&SHAPE);
+        let losses = UnifiedTensor::empty(self.ctx, &[ROWS]);
+        self.engine
+            .masked_cross_entropy_weighted(self.ctx, &tlogits, &tids, &tweights, &gi, &losses);
+        let mut grads = vec![0.0; ROWS * SIZE];
+        let mut row_losses = [0.0; ROWS];
+        for (r, (row, &target)) in logits.chunks(SIZE).zip(&targets).enumerate() {
+            if target == MASKED_CE_SKIP {
+                continue;
+            }
+            let target = target as usize;
+            row_losses[r] = log_sum_exp(row) - row[target];
+            let mut p = softmax(row);
+            p[target] -= 1.0;
+            for (g, p) in grads[r * SIZE..(r + 1) * SIZE].iter_mut().zip(p) {
+                *g = p * f64::from(weights[r]);
+            }
+        }
+        self.check("masked_cross_entropy", &gi, &grads, Bound::Near(&|_| 1e-6));
+        self.check_f32("masked_cross_entropy", &losses, &row_losses, &|_| 1e-5);
+    }
+
     fn exp_gates(&mut self) {
         const HEADS: usize = 5;
         const SHAPE: [usize; 2] = [207, HEADS];
@@ -782,6 +893,7 @@ fn f16_kernels_match_the_host_reference() {
         cases.activations();
         cases.norms();
         cases.norm_gradients();
+        cases.softmax_and_losses();
         cases.exp_gates();
         assert!(engine.act16_module_built());
         assert!(

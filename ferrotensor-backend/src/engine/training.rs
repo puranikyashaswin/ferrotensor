@@ -301,10 +301,13 @@ impl ComputeEngine {
         target: &UnifiedTensor,
         out: &UnifiedTensor,
     ) {
-        self.run(
+        let store = self.store(&[pred, target], &[out]);
+        self.run_act(
             ctx,
+            store,
             &self.mse_loss,
             &[(0, pred.buffer()), (1, target.buffer()), (2, out.buffer())],
+            Some(out.shape.iter().product()),
             groups64(pred.shape.iter().product()),
         );
     }
@@ -317,15 +320,19 @@ impl ComputeEngine {
         target: &UnifiedTensor,
         grad_in: &UnifiedTensor,
     ) {
-        self.run(
+        let store = self.store(&[pred, target, grad_in], &[]);
+        let count = pred.shape.iter().product();
+        self.run_act(
             ctx,
+            store,
             &self.mse_loss_bw,
             &[
                 (0, pred.buffer()),
                 (1, target.buffer()),
                 (3, grad_in.buffer()),
             ],
-            groups64(pred.shape.iter().product()),
+            Some(count),
+            groups64(count),
         );
     }
 
@@ -338,11 +345,14 @@ impl ComputeEngine {
         loss_out: &UnifiedTensor,
     ) {
         let vocab_size = logits.shape.iter().product::<usize>() as u32;
+        let store = self.store(&[logits], &[loss_out]);
         let params = uniform(ctx, bytemuck::cast_slice(&[target, vocab_size, 0, 0]));
-        self.run(
+        self.run_act(
             ctx,
+            store,
             &self.ce_loss,
             &[(0, logits.buffer()), (1, loss_out.buffer()), (2, &params)],
+            None,
             (1, 1, 1),
         );
     }
@@ -356,11 +366,14 @@ impl ComputeEngine {
         grad_out: &UnifiedTensor,
     ) {
         let vocab_size = logits.shape.iter().product::<usize>() as u32;
+        let store = self.store(&[logits, grad_out], &[]);
         let params = uniform(ctx, bytemuck::cast_slice(&[target, vocab_size, 0, 0]));
-        self.run(
+        self.run_act(
             ctx,
+            store,
             &self.ce_loss_bw,
             &[(0, logits.buffer()), (1, grad_out.buffer()), (2, &params)],
+            None,
             (1, 1, 1),
         );
     }
@@ -455,12 +468,14 @@ impl ComputeEngine {
         if rows == 0 || vocab == 0 {
             return;
         }
+        let store = self.store(&[logits, grad], &[weights, row_loss]);
         let params = uniform(
             ctx,
             bytemuck::cast_slice(&[vocab as u32, rows as u32, 0, 0]),
         );
-        self.run(
+        self.run_act(
             ctx,
+            store,
             &self.masked_ce,
             &[
                 (0, logits.buffer()),
@@ -470,6 +485,7 @@ impl ComputeEngine {
                 (4, &params),
                 (5, weights.buffer()),
             ],
+            None,
             grid(rows as u32),
         );
     }

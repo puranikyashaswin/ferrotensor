@@ -402,8 +402,8 @@ fn silu(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_workgroups) 
 }
 
 // --- 5. Softmax ---
-@group(0) @binding(0) var<storage, read> sm_input: array<f32>;
-@group(0) @binding(1) var<storage, read_write> sm_out: array<f32>;
+@group(0) @binding(0) var<storage, read> sm_input: array<ACT>;
+@group(0) @binding(1) var<storage, read_write> sm_out: array<ACT>;
 @group(0) @binding(2) var<uniform> sm_params: vec2<u32>;
 
 @compute @workgroup_size(256)
@@ -416,7 +416,7 @@ fn softmax(@builtin(local_invocation_index) lid: u32, @builtin(workgroup_id) wg:
     var mx = -3.4e38;
     var sum = 0.0;
     for (var i = lid; i < len; i += ROW_WG) {
-        let x = sm_input[off + i];
+        let x = act_load(sm_input[off + i]);
         if (x > mx) {
             sum = sum * exp(mx - x) + 1.0;
             mx = x;
@@ -427,7 +427,9 @@ fn softmax(@builtin(local_invocation_index) lid: u32, @builtin(workgroup_id) wg:
     let m_global = row_max(lid, mx);
     let scaled_sum = sum * exp(mx - m_global);
     let inv = 1.0 / row_sum(lid, scaled_sum);
-    for (var i = lid; i < len; i += ROW_WG) { sm_out[off + i] = exp(sm_input[off + i] - m_global) * inv; }
+    for (var i = lid; i < len; i += ROW_WG) {
+        sm_out[off + i] = act_store(exp(act_load(sm_input[off + i]) - m_global) * inv);
+    }
 }
 // --- 6. Add & Mul ---
 @group(0) @binding(0) var<storage, read> bin_a: array<ACT>;
@@ -868,25 +870,25 @@ fn sub_backward(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_work
 }
 
 // --- 11. Loss Kernels ---
-@group(0) @binding(0) var<storage, read> mse_pred: array<f32>;
-@group(0) @binding(1) var<storage, read> mse_target: array<f32>;
+@group(0) @binding(0) var<storage, read> mse_pred: array<ACT>;
+@group(0) @binding(1) var<storage, read> mse_target: array<ACT>;
 @group(0) @binding(2) var<storage, read_write> mse_out: array<f32>;
 @compute @workgroup_size(64)
 fn mse_loss(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>) {
     let global_id = vec3<u32>(gid.x + gid.y * nwg.x * 64u, 0u, 0u);
     let i = global_id.x;
-    if (i >= arrayLength(&mse_out)) { return; }
-    let diff = mse_pred[i] - mse_target[i];
+    if (i >= act_len(arrayLength(&mse_out))) { return; }
+    let diff = act_load(mse_pred[i]) - act_load(mse_target[i]);
     mse_out[i] = 0.5 * diff * diff;
 }
 
-@group(0) @binding(3) var<storage, read_write> mse_grad_in: array<f32>;
+@group(0) @binding(3) var<storage, read_write> mse_grad_in: array<ACT>;
 @compute @workgroup_size(64)
 fn mse_loss_backward(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>) {
     let global_id = vec3<u32>(gid.x + gid.y * nwg.x * 64u, 0u, 0u);
     let i = global_id.x;
-    if (i >= arrayLength(&mse_pred)) { return; }
-    mse_grad_in[i] = mse_pred[i] - mse_target[i];
+    if (i >= act_len(arrayLength(&mse_pred))) { return; }
+    mse_grad_in[i] = act_store(act_load(mse_pred[i]) - act_load(mse_target[i]));
 }
 
 // --- 12. Relu ---
@@ -915,9 +917,9 @@ fn relu_backward(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_wor
     }
 }
 
-@group(0) @binding(3) var<storage, read> sm_grad_out: array<f32>;
-@group(0) @binding(4) var<storage, read> sm_final_out: array<f32>;
-@group(0) @binding(5) var<storage, read_write> sm_grad_in: array<f32>;
+@group(0) @binding(3) var<storage, read> sm_grad_out: array<ACT>;
+@group(0) @binding(4) var<storage, read> sm_final_out: array<ACT>;
+@group(0) @binding(5) var<storage, read_write> sm_grad_in: array<ACT>;
 // sm_size is at binding 2
 @compute @workgroup_size(256)
 fn softmax_backward(@builtin(local_invocation_index) lid: u32, @builtin(workgroup_id) wg: vec3<u32>,
@@ -927,11 +929,13 @@ fn softmax_backward(@builtin(local_invocation_index) lid: u32, @builtin(workgrou
     if (row >= sm_params.y) { return; } // uniform: whole workgroup exits
     let off = row * len;
     var dot = 0.0;
-    for (var i = lid; i < len; i += ROW_WG) { dot += sm_grad_out[off + i] * sm_final_out[off + i]; }
+    for (var i = lid; i < len; i += ROW_WG) {
+        dot += act_load(sm_grad_out[off + i]) * act_load(sm_final_out[off + i]);
+    }
     dot = row_sum(lid, dot);
     for (var i = lid; i < len; i += ROW_WG) {
-        let sv = sm_final_out[off + i];
-        sm_grad_in[off + i] = sv * (sm_grad_out[off + i] - dot);
+        let sv = act_load(sm_final_out[off + i]);
+        sm_grad_in[off + i] = act_store(sv * (act_load(sm_grad_out[off + i]) - dot));
     }
 }
 // --- 13. Affine Dequantize (8-bit) ---
@@ -1053,7 +1057,7 @@ fn conv1d_backward(@builtin(local_invocation_index) lid: u32, @builtin(workgroup
 // Forward: CE(logits, target) = -log(softmax(logits)[target])
 // Inputs: logits[vocab_size], target (single u32 index)
 // Output: scalar loss
-@group(0) @binding(0) var<storage, read> ce_logits: array<f32>;
+@group(0) @binding(0) var<storage, read> ce_logits: array<ACT>;
 @group(0) @binding(1) var<storage, read_write> ce_loss_out: array<f32>; // single element
 @group(0) @binding(2) var<uniform> ce_params: vec4<u32>; // [target_idx, vocab_size, 0, 0]
 
@@ -1064,26 +1068,26 @@ fn cross_entropy_loss(@builtin(local_invocation_index) lid: u32) {
 
     var max_val = -3.4e38;
     for (var i = lid; i < vocab_size; i += ROW_WG) {
-        max_val = max(max_val, ce_logits[i]);
+        max_val = max(max_val, act_load(ce_logits[i]));
     }
     max_val = row_max(lid, max_val);
 
     var sum_exp = 0.0;
     for (var i = lid; i < vocab_size; i += ROW_WG) {
-        sum_exp += exp(ce_logits[i] - max_val);
+        sum_exp += exp(act_load(ce_logits[i]) - max_val);
     }
     sum_exp = row_sum(lid, sum_exp);
 
     if (lid == 0u) {
-        let log_softmax_target = ce_logits[target_idx] - max_val - log(sum_exp);
+        let log_softmax_target = act_load(ce_logits[target_idx]) - max_val - log(sum_exp);
         ce_loss_out[0] = -log_softmax_target;
     }
 }
 
 // Backward: gradient = softmax(logits) - one_hot(target)
 // Single 256-thread workgroup reduction: O(vocab_size / 256) per thread.
-@group(0) @binding(0) var<storage, read> ce_bw_logits: array<f32>;
-@group(0) @binding(1) var<storage, read_write> ce_bw_grad: array<f32>;
+@group(0) @binding(0) var<storage, read> ce_bw_logits: array<ACT>;
+@group(0) @binding(1) var<storage, read_write> ce_bw_grad: array<ACT>;
 @group(0) @binding(2) var<uniform> ce_bw_params: vec4<u32>; // [target_idx, vocab_size, 0, 0]
 
 @compute @workgroup_size(256)
@@ -1093,21 +1097,21 @@ fn cross_entropy_backward(@builtin(local_invocation_index) lid: u32) {
 
     var max_val = -3.4e38;
     for (var i = lid; i < vocab_size; i += ROW_WG) {
-        max_val = max(max_val, ce_bw_logits[i]);
+        max_val = max(max_val, act_load(ce_bw_logits[i]));
     }
     max_val = row_max(lid, max_val);
 
     var sum_exp = 0.0;
     for (var i = lid; i < vocab_size; i += ROW_WG) {
-        sum_exp += exp(ce_bw_logits[i] - max_val);
+        sum_exp += exp(act_load(ce_bw_logits[i]) - max_val);
     }
     sum_exp = row_sum(lid, sum_exp);
     let log_z = max_val + log(sum_exp);
 
     for (var i = lid; i < vocab_size; i += ROW_WG) {
-        var gv = exp(ce_bw_logits[i] - log_z);
+        var gv = exp(act_load(ce_bw_logits[i]) - log_z);
         if (i == target_idx) { gv -= 1.0; }
-        ce_bw_grad[i] = gv;
+        ce_bw_grad[i] = act_store(gv);
     }
 }
 
@@ -1130,9 +1134,9 @@ fn gradient_norm_squared(@builtin(global_invocation_id) gid: vec3<u32>, @builtin
 // Writes the row's loss (log-sum-exp minus the target logit; 0 when skipped)
 // and its gradient (softmax - onehot) * mce_weights[row].
 const MCE_SKIP: u32 = 0xffffffffu;
-@group(0) @binding(0) var<storage, read> mce_logits: array<f32>;
+@group(0) @binding(0) var<storage, read> mce_logits: array<ACT>;
 @group(0) @binding(1) var<storage, read> mce_targets: array<u32>;
-@group(0) @binding(2) var<storage, read_write> mce_grad: array<f32>;
+@group(0) @binding(2) var<storage, read_write> mce_grad: array<ACT>;
 @group(0) @binding(3) var<storage, read_write> mce_loss: array<f32>;
 @group(0) @binding(4) var<uniform> mce_params: vec4<u32>; // vocab, rows, 0, 0
 @group(0) @binding(5) var<storage, read> mce_weights: array<f32>;
@@ -1146,14 +1150,14 @@ fn masked_cross_entropy(@builtin(local_invocation_index) lid: u32, @builtin(work
     let off = row * vocab;
     let tgt = mce_targets[row];
     if (tgt == MCE_SKIP) { // uniform: one target per row
-        for (var i = lid; i < vocab; i += ROW_WG) { mce_grad[off + i] = 0.0; }
+        for (var i = lid; i < vocab; i += ROW_WG) { mce_grad[off + i] = act_store(0.0); }
         if (lid == 0u) { mce_loss[row] = 0.0; }
         return;
     }
     var m = -3.4e38;
     var se = 0.0;
     for (var i = lid; i < vocab; i += ROW_WG) {
-        let x = mce_logits[off + i];
+        let x = act_load(mce_logits[off + i]);
         if (x > m) {
             se = se * exp(m - x) + 1.0;
             m = x;
@@ -1167,11 +1171,11 @@ fn masked_cross_entropy(@builtin(local_invocation_index) lid: u32, @builtin(work
     let log_z = m_global + log(se_global);
     let inv = mce_weights[row];
     for (var i = lid; i < vocab; i += ROW_WG) {
-        var gv = exp(mce_logits[off + i] - log_z) * inv;
+        var gv = exp(act_load(mce_logits[off + i]) - log_z) * inv;
         if (i == tgt) { gv -= inv; }
-        mce_grad[off + i] = gv;
+        mce_grad[off + i] = act_store(gv);
     }
-    if (lid == 0u) { mce_loss[row] = log_z - mce_logits[off + tgt]; }
+    if (lid == 0u) { mce_loss[row] = log_z - act_load(mce_logits[off + tgt]); }
 }
 
 // Sum of squares of sq_in in chunks of SQ_CHUNK elements, one workgroup per

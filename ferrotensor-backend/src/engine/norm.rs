@@ -412,11 +412,14 @@ impl ComputeEngine {
     pub fn softmax(&self, ctx: &WgpuContext, input: &UnifiedTensor, out: &UnifiedTensor) {
         let size = *input.shape.last().unwrap_or(&1);
         let rows = input.shape.iter().product::<usize>() / size;
+        let store = self.store(&[input, out], &[]);
         let params = uniform(ctx, bytemuck::cast_slice(&[size as u32, rows as u32]));
-        self.run(
+        self.run_act(
             ctx,
+            store,
             &self.softmax,
             &[(0, input.buffer()), (1, out.buffer()), (2, &params)],
+            None,
             grid(rows as u32),
         );
     }
@@ -432,9 +435,11 @@ impl ComputeEngine {
     ) {
         let size = *grad_out.shape.last().unwrap_or(&1);
         let rows = grad_out.shape.iter().product::<usize>() / size;
+        let store = self.store(&[grad_out, final_out, grad_in], &[]);
         let params = uniform(ctx, bytemuck::cast_slice(&[size as u32, rows as u32]));
-        self.run(
+        self.run_act(
             ctx,
+            store,
             &self.softmax_bw,
             &[
                 (2, &params),
@@ -442,6 +447,7 @@ impl ComputeEngine {
                 (4, final_out.buffer()),
                 (5, grad_in.buffer()),
             ],
+            None,
             grid(rows as u32),
         );
     }
