@@ -12,8 +12,9 @@
 //! writes a model as a GGUF file for llama.cpp,
 //! [`pissa`] starts an adapter from the top singular triplets of its weight,
 //! [`pretrain`] writes a randomly initialised model and exports trained
-//! weights as a Hugging Face checkpoint, and [`classify`] fine-tunes a decoder with LoRA as a sequence
-//! classifier ([`ClassifierTrainer`]).
+//! weights as a Hugging Face checkpoint, [`classify`] fine-tunes a decoder with LoRA as a sequence
+//! classifier ([`ClassifierTrainer`]), and [`snapshot`] saves a run while it
+//! trains and continues it exactly.
 
 use ferrotensor_autograd::{AutogradNode, FlatGrads, LRScheduler, Optimizer, Tensor};
 use ferrotensor_backend::{
@@ -39,6 +40,7 @@ pub mod peft;
 pub mod pissa;
 pub mod pretrain;
 pub mod scaler;
+pub mod snapshot;
 pub mod stall;
 
 pub use classify::{ClassifierStepStats, ClassifierTrainer};
@@ -152,6 +154,8 @@ pub struct Trainer {
     pub stall_guard: StallGuard,
     /// Optimizer steps skipped in a row for a non-finite gradient norm.
     skipped_in_a_row: u32,
+    /// Whether those skips turned the cooperative-matrix kernels off.
+    coop_disabled: bool,
     /// Per-row loss buffers of the current window, not yet read back.
     pending_rows: Vec<UnifiedTensor>,
     /// Stats of the sequences trained so far and not yet returned, in order.
@@ -192,6 +196,13 @@ pub fn padded_length(longest: usize, sequences: usize, length_bucket: usize) -> 
         bucket => bucket,
     };
     longest.div_ceil(bucket) * bucket
+}
+
+/// A sequence's mean loss over its `tokens` supervised positions, summed in
+/// f64 as [`masked_cross_entropy`] does.
+fn mean_loss(per_row: &[f32], tokens: usize) -> f32 {
+    let sum: f64 = per_row.iter().map(|&l| l as f64).sum();
+    (sum / tokens.max(1) as f64) as f32
 }
 
 /// Stats of a step with no supervised tokens.
@@ -246,6 +257,7 @@ impl Trainer {
             optimizer_step_count: 0,
             stall_guard: StallGuard::default(),
             skipped_in_a_row: 0,
+            coop_disabled: false,
             pending_rows: Vec::new(),
             deferred: Vec::new(),
             backward_mark: None,
@@ -670,8 +682,7 @@ impl Trainer {
             .expect("GPU device lost during readback");
         for d in &mut self.deferred {
             if let Some((index, rows)) = d.rows.take() {
-                let sum: f64 = losses[index][rows].iter().map(|&l| l as f64).sum();
-                d.stats.loss = (sum / d.stats.tokens.max(1) as f64) as f32;
+                d.stats.loss = mean_loss(&losses[index][rows], d.stats.tokens);
             }
         }
         self.pending_rows.clear();
@@ -732,6 +743,7 @@ impl Trainer {
             .is_some_and(|s| s.scale_factor() <= 1.0);
         if self.skipped_in_a_row >= COOP_FALLBACK_SKIPS || at_floor {
             self.engine.disable_coop();
+            self.coop_disabled = true;
             log::warn!(
                 "{} optimizer steps in a row were skipped for a non-finite gradient; \
                  the f16 cooperative-matrix kernels are off from now on and training \
