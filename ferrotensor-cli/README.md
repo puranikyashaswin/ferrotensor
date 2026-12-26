@@ -1184,9 +1184,18 @@ refused. A run that stops early (Ctrl-C, a crash) leaves no
 `pretrain --resume`; a resume with `--max-steps` at or below the step in
 `training_state.json` trains nothing and exports the weights saved at that
 step.
+`--held-out FRACTION` (above 0, below 1) takes that part of the tokens from
+the end of the text, writes it to `held_out.bin` (chat rows: the mask to
+`held_out_mask.bin`) and keeps it out of training. The loss on it is reported
+before training, every `--eval-every N` steps (0, the default: not during
+training) and at the end, over at most `--eval-samples` windows (default 64)
+of `--seq-len` tokens, as `eval_loss` in `metrics.jsonl` and as
+`eval_loss_before` and `eval_loss_after` in `--json`. A resume needs the same
+value and the same `--data`.
 `--json` prints every `train` key plus `parameters`, `vocab_size`,
 `tokenizer` (`"byte"` or `"bpe"`), `optimizer` (`"adamw"` or `"muon"`),
-`precision` (see [Mixed precision](#mixed-precision---precision-f16-mixed))
+`precision` (see [Mixed precision](#mixed-precision---precision-f16-mixed)
+and [Int8 weights](#int8-weights---precision-q8-train))
 and `shape` (`layers`, `hidden`, `heads`, `mlp_hidden` and `context` of the
 model that was built, also when the four size flags chose it).
 `--device`, `--checkpoint-blocks`, `--grad-clip`, `--weight-decay`,
@@ -1431,6 +1440,35 @@ and its two gradients with an f64 product on weights rounded by the `half`
 crate, one step of the mixed model with an f32 step, 30 steps of both, an
 injected overflow, and a resume. No run has measured the step time, the
 memory or the loss curve against `f32` on a real GPU.
+
+### Int8 weights: `--precision q8-train`
+
+With `--precision q8-train` the master weights and the optimizer state stay
+f32, and the forward pass and the input gradient read an int8 copy of each
+trained weight matrix: the linears of the blocks, the output head, and a tied
+embedding table where the head reads it. A copy holds one byte per weight and
+one f16 scale per 32 weights (the layout `--q8-weights` uses), about 1.06
+bytes per weight next to the 4 of the master. After every optimizer step the
+copies are redrawn from the masters on the GPU by stochastic rounding, so
+that on average a copy equals its master and small updates are not rounded
+away. The noise follows `--seed`, the step and the weight, so a resumed run
+repeats an unbroken one bit for bit. The weight gradient is the f32 product of
+the f32 input and dY, and lands on the master (straight-through). The
+embedding lookup, the norm scales, the biases, the activations, the gradients
+and the optimizer state stay f32. There is no loss scaling.
+
+`pretrain` takes it, and so does `train` or `finetune` of any model. A LoRA
+run keeps the frozen base in int8, rounded to nearest once, and trains f32
+adapters: it is the same run as with `--q8-weights`. Next to it, `--task dpo`
+exits with 2, and so do `--f32-weights`, `--f16-weights` and `--q4-weights`
+under LoRA, and `--q4-weights` and `--q8-weights` when the base weights train.
+`--resume` needs the precision of the first run. Without LoRA, `--json` adds
+`int8_copies` (`tensors`, `copy_bytes` and `master_bytes`).
+
+Activations are not quantized, so the activation memory does not shrink. The
+matmuls of `q8-train` run on plain compute shaders, not on cooperative
+matrices, so on an NVIDIA GPU that runs `f16-mixed` on those it is likely
+slower. No run has measured its step time, memory or loss on a real GPU.
 
 ### Muon: `--optimizer muon`
 

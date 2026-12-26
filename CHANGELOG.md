@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- `ferrotensor-cli`: `pretrain`, `train` and `finetune` take `--precision q8-train`: the master weights and the optimizer state stay f32, the forward pass and the input gradient read an int8 copy of each trained weight matrix with one f16 scale per 32 weights, redrawn every optimizer step by stochastic rounding from `--seed`, and the weight gradient goes straight through to the master. Under LoRA the frozen base is kept in int8, as with `--q8-weights`. No run has measured its speed or loss on a real GPU.
+- `ferrotensor-cli`: `pretrain --held-out FRACTION`, with `--eval-every` and `--eval-samples`, keeps the end of the text out of training and reports the loss on it.
+- `ferrotensor-backend`: `Q8Train`, with the kernels `q8_train.wgsl` (int8 quantization with stochastic rounding from a Philox generator, and dequantization) and `matmul_q8_train.wgsl` (the products with the int8 copy, summed in f32).
+- `ferrotensor-autograd` and `ferrotensor-trainer`: `Int8Weights` and `Trainer::enable_int8_weights` train any model on int8 copies of its weight matrices; preference pairs are refused.
+
 ## [0.7.6] - 2026-12-26
 
 ### Added
