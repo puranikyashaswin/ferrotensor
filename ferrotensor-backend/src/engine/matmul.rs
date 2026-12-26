@@ -1,6 +1,7 @@
 //! Matrix multiplication kernels.
 
-use super::act16::{assert_no_f16, no_f16};
+use super::act16::no_f16;
+use super::act_family::Acts;
 use super::coop::LoaderKind;
 use super::matvec_q4_fast::apple_subgroups;
 use super::skinny::SkinnyTile;
@@ -214,6 +215,14 @@ fn thin_params(layout: Layout, (m, k, n): (u32, u32, u32), thin: Thin) -> [u32; 
 
 impl ComputeEngine {
     /// `out[M, N] = a[M, K] @ b[K, N]`.
+    ///
+    /// `a` and `out` may be f16 activations, here and in the other matmul
+    /// methods that read an f32 or f16 `b`; every sum stays f32.
+    ///
+    /// # Panics
+    ///
+    /// When `a` or `out` is f16 and the device lacks `SHADER_F16` or `b` is
+    /// stored in 4 or 8 bits.
     pub fn matmul(
         &self,
         ctx: &WgpuContext,
@@ -379,8 +388,8 @@ impl ComputeEngine {
         self.matmul_run(ctx, Layout::TransposedB, dims, [a, b, out], ep);
     }
 
-    /// `out = alpha * a[K, M]^T @ b[K, N] + beta * out`, with f32 `b` (`ep`
-    /// holds alpha and beta).
+    /// `out = alpha * a[K, M]^T @ b[K, N] + beta * out`, with f32 or f16 `b`
+    /// (`ep` holds alpha and beta).
     pub fn matmul_at_into(
         &self,
         ctx: &WgpuContext,
@@ -431,7 +440,13 @@ impl ComputeEngine {
         path: MatmulPath,
         ep: Epilogue,
     ) -> Result<Option<SmallMLaunch>, String> {
-        no_f16("matmul_with_path", [("a", a), ("out", out)])?;
+        if let Some(why) = self.matmul_refusal("matmul_with_path", [a, b, out]) {
+            return Err(why);
+        }
+        // The paths that force one of the other kernels have no 16-bit form.
+        if !matches!(path, MatmulPath::Auto | MatmulPath::Previous) {
+            no_f16("matmul_with_path", [("a", a), ("out", out)])?;
+        }
         let ([m, k], [b0, b1]) = (a.shape.as_slice(), b.shape.as_slice()) else {
             return Err(format!(
                 "matmul_with_path: a and b must be 2-D, got {:?} and {:?}",
@@ -603,6 +618,23 @@ impl ComputeEngine {
         }
     }
 
+    /// Why `kernel`, a matmul of `a` and `b` into `out`, cannot run with the
+    /// f16 activations it was given; `None` when it can, and always without
+    /// them.
+    fn matmul_refusal(&self, kernel: &str, [a, b, out]: [&UnifiedTensor; 3]) -> Option<String> {
+        let (name, half) = [("a", a), ("out", out)]
+            .into_iter()
+            .find(|(_, t)| t.dtype == DType::FP16)?;
+        let why = match self.store_of(&[half], &[]) {
+            Err(why) => why.to_string(),
+            Ok(_) if !matches!(b.dtype, DType::FP32 | DType::FP16) => {
+                format!("a {:?} b has no 16-bit form", b.dtype)
+            }
+            Ok(_) => return None,
+        };
+        Some(format!("{kernel}: {name} is f16, and {why}"))
+    }
+
     /// Runs `out[M, N] = alpha * op(a) @ op(b) + beta * out` with the kernel
     /// that suits the shape and `b`'s storage, trying in order: the
     /// cooperative-matrix kernel for f16 weights when it is turned on, the
@@ -621,8 +653,14 @@ impl ComputeEngine {
     /// default; see `multirow::routes`), the small-M kernel when
     /// [`small_m::routes`] takes the shape, a tile fits the device and the
     /// device does not skip that kernel (Metal), else
-    /// [`matmul_previous`](Self::matmul_previous). Returns the small-M tile
-    /// and split when that kernel ran.
+    /// [`matmul_previous`](Self::matmul_previous). With f16 activations (`a`
+    /// or `out`) only the last of these runs. Returns the small-M tile and
+    /// split when that kernel ran.
+    ///
+    /// # Panics
+    ///
+    /// When [`matmul_refusal`](Self::matmul_refusal) has a reason, before
+    /// anything is recorded.
     fn matmul_run(
         &self,
         ctx: &WgpuContext,
@@ -631,7 +669,13 @@ impl ComputeEngine {
         [a, b, out]: [&UnifiedTensor; 3],
         ep: Epilogue,
     ) -> Option<SmallMLaunch> {
-        assert_no_f16("matmul", [("a", a), ("out", out)]);
+        let refused = self.matmul_refusal("matmul", [a, b, out]);
+        assert!(refused.is_none(), "{}", refused.unwrap_or_default());
+        // Every route below reads its activations as f32.
+        if Acts::of(a, out) != Acts::F32 {
+            self.matmul_previous(ctx, layout, (m, k, n), [a, b, out], ep);
+            return None;
+        }
         let coop_layout = match layout {
             Layout::Plain => Some(false),
             Layout::TransposedB => Some(true),
@@ -793,13 +837,15 @@ impl ComputeEngine {
             return;
         }
         if let Some(thin) = thin_route(layout, b.dtype, (m, n), self.transposed_a_skips_thin) {
-            let kernel = match b.dtype {
-                DType::FP16 => &self.matmul_thin_h,
-                _ => &self.matmul_thin,
-            };
             let (t, w) = match thin {
                 Thin::A => (a, b),
                 Thin::B => (b, a),
+            };
+            // The storage of the wide operand picks the entry point. With `b`
+            // thin it is `a`, an activation, and f16 there takes the same one.
+            let kernel = match w.dtype {
+                DType::FP16 => &self.matmul_thin_h,
+                _ => &self.matmul_thin,
             };
             let params = thin_params(layout, (m, k, n), thin);
             let (rows, cols) = (params[0], params[2]);
@@ -816,10 +862,11 @@ impl ComputeEngine {
             padded[..8].copy_from_slice(&params);
             padded[8..10].copy_from_slice(&[alpha, beta]);
             let params = uniform(ctx, bytemuck::cast_slice(&padded));
+            let kernel = self.family_kernel(ctx, Acts::of(t, out), kernel);
             // One 16x16 workgroup per 8 rows by 32 columns of the thin product.
             self.run_labeled(
                 ctx,
-                kernel,
+                &kernel,
                 label,
                 &[
                     (0, t.buffer()),
@@ -844,11 +891,13 @@ impl ComputeEngine {
             ctx,
             bytemuck::cast_slice(&[m, k, n, mode, alpha, beta, 0, 0]),
         );
+        let label = matmul_label(kernel, layout, m, k, n);
+        let kernel = self.family_kernel(ctx, Acts::of(a, out), kernel);
         // One 16x16 workgroup per 64x64 output tile.
         self.run_labeled(
             ctx,
-            kernel,
-            matmul_label(kernel, layout, m, k, n),
+            &kernel,
+            label,
             &[
                 (0, a.buffer()),
                 (1, b.buffer()),
@@ -898,9 +947,10 @@ impl ComputeEngine {
             DType::Q8 => unreachable!("Q8 products run in matmul_q8"),
         };
         let params = uniform(ctx, bytemuck::cast_slice(&[k, n, tail[0], tail[1]]));
+        let kernel = self.family_kernel(ctx, Acts::of(a, out), kernel);
         self.run(
             ctx,
-            kernel,
+            &kernel,
             &[
                 (0, a.buffer()),
                 (1, b.buffer()),

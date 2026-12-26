@@ -11,6 +11,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 use wgpu::{util::DeviceExt, Buffer};
 
 mod act16;
+mod act_family;
 mod attention;
 mod coop;
 mod decode_matvec;
@@ -96,22 +97,41 @@ fn shader_source() -> String {
     ]
     .join("\n");
     let kernels_src = include_str!("../shaders/kernels.wgsl");
-    // A Windows checkout with core.autocrlf has CRLF line ends, which the
-    // multi-line patterns of half_b_matmul and q4_b_matmul would not match.
-    let matmul_src = &include_str!("../shaders/matmul.wgsl").replace("\r\n", "\n");
+    let family_src = family_source();
+    let matmul_q4_src = q4_b_matmul(&matmul_wgsl());
+    let matvec_q4_src = include_str!("../shaders/matvec_q4.wgsl");
     let flash_v2_src = include_str!("../shaders/flash_attention_v2.wgsl");
     let flash_v2_bw_src = include_str!("../shaders/flash_attention_v2_backward.wgsl");
-    let matmul_h_src = half_b_matmul(matmul_src);
-    let matmul_q4_src = q4_b_matmul(matmul_src);
-    let matvec_src = &include_str!("../shaders/matvec.wgsl").replace("\r\n", "\n");
-    let matvec_h_src = half_w_matvec(matvec_src);
-    let matvec_q4_src = include_str!("../shaders/matvec_q4.wgsl");
-    let thin_src = &include_str!("../shaders/matmul_thin.wgsl").replace("\r\n", "\n");
-    let thin_h_src = half_w_thin_matmul(thin_src);
-    let split_reduce_src = include_str!("../shaders/matmul_split_reduce.wgsl");
     format!(
-        "{act_src}\n{kernels_src}\n{matmul_src}\n{matmul_h_src}\n{matmul_q4_src}\n{matvec_src}\n{matvec_h_src}\n{matvec_q4_src}\n{thin_src}\n{thin_h_src}\n{split_reduce_src}\n{flash_v2_src}\n{flash_v2_bw_src}"
+        "{act_src}\n{kernels_src}\n{family_src}\n{matmul_q4_src}\n{matvec_q4_src}\n{flash_v2_src}\n{flash_v2_bw_src}"
     )
+}
+
+/// matmul.wgsl with LF line ends.
+// A Windows checkout with core.autocrlf has CRLF line ends, which the
+// multi-line patterns of half_b_matmul and q4_b_matmul would not match.
+fn matmul_wgsl() -> String {
+    include_str!("../shaders/matmul.wgsl").replace("\r\n", "\n")
+}
+
+/// The matmul shaders that exist for every storage of their activations.
+// The core module holds them for f32 and `act_family` builds them for the
+// mixes with f16. The line ends matter for the same reason as in
+// `matmul_wgsl`.
+fn family_source() -> String {
+    let matmul_src = matmul_wgsl();
+    let matvec_src = include_str!("../shaders/matvec.wgsl").replace("\r\n", "\n");
+    let thin_src = include_str!("../shaders/matmul_thin.wgsl").replace("\r\n", "\n");
+    [
+        matmul_src.as_str(),
+        &half_b_matmul(&matmul_src),
+        &matvec_src,
+        &half_w_matvec(&matvec_src),
+        &thin_src,
+        &half_w_thin_matmul(&thin_src),
+        include_str!("../shaders/matmul_split_reduce.wgsl"),
+    ]
+    .join("\n")
 }
 
 /// Bytes of immediate data every module declares when kernel parameters go
@@ -388,7 +408,7 @@ impl ComputeEngine {
                 decode_mode decode_metal multirow multirow_mode decode_nk decode_split
                 decode_split_half kv_half embedding_half linear_attn qwen4_step q4_lanes q8
                 fused_decode qwen4_attn qwen4_idx moe moe_late moe_route coop skinny fused_ref
-                lora_group act16 immediates stub_read stub_rw_a stub_rw_b
+                lora_group act16 act_family immediates stub_read stub_rw_a stub_rw_b
         )
     }
 
@@ -718,6 +738,9 @@ pub struct ComputeEngine {
     lora_group: Mutex<HashMap<lora_group::Key, Arc<Kernel>>>,
     /// What runs the kernels on f16 activations.
     act16: act16::Act16,
+    /// The matmul kernels of the mixes with f16 activations, built the first
+    /// time each runs.
+    act_family: act_family::ActFamilies,
     /// Whether the kernels read their parameters from immediates.
     immediates: bool,
     /// Reusable 4-byte storage stubs bound where a kernel declares an optional
@@ -901,6 +924,7 @@ impl ComputeEngine {
             fused_ref: Mutex::new(HashMap::new()),
             lora_group: Mutex::new(HashMap::new()),
             act16: act16::Act16::new(ctx),
+            act_family: act_family::ActFamilies::default(),
             immediates,
             stub_read: OnceLock::new(),
             stub_rw_a: OnceLock::new(),

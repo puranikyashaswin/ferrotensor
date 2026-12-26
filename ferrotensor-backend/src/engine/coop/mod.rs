@@ -813,7 +813,7 @@ impl ComputeEngine {
         ep: Epilogue,
     ) -> Option<()> {
         let coop = self.coop.as_ref()?;
-        // An f16 output goes to `matmul_at_into`, which refuses it.
+        // An f16 activation goes to `matmul_at_into`, which has 16-bit kernels.
         if !self.coop_weight_gradient_active()
             || [x, dy, out].iter().any(|t| t.dtype != DType::FP32)
         {

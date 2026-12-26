@@ -134,42 +134,9 @@ fn matmul_entries_refuse() {
     let (_lock, gpu) = gpu();
     let (ctx, engine) = (&gpu.ctx, &gpu.engine);
     let operands: &[(&str, &[usize])] = &[("a", &[4, 8]), ("out", &[4, 4])];
-    let at: &[(&str, &[usize])] = &[("a", &[8, 4]), ("out", &[4, 4])];
     let b = f32s(ctx, &[8, 4]);
-    let bt = f32s(ctx, &[4, 8]);
-    let half_b = f16s(ctx, &[8, 4]);
-    let half_bt = f16s(ctx, &[4, 8]);
-    let matmul = || guard("matmul");
 
-    each_operand_of_unit(ctx, operands, matmul(), |t| {
-        engine.matmul(ctx, &t[0], &b, &t[1]);
-    });
-    each_operand_of_unit(ctx, operands, matmul(), |t| {
-        engine.matmul_into(ctx, &t[0], &b, &t[1], Epilogue::STORE);
-    });
-    each_operand_of_unit(ctx, operands, matmul(), |t| {
-        engine.matmul_bt(ctx, &t[0], &bt, &t[1]);
-    });
-    each_operand_of_unit(ctx, operands, matmul(), |t| {
-        engine.matmul_bt_into(ctx, &t[0], &bt, &t[1], Epilogue::STORE);
-    });
-    each_operand_of_unit(ctx, at, matmul(), |t| {
-        engine.matmul_at(ctx, &t[0], &b, &t[1]);
-    });
-    each_operand_of_unit(ctx, at, matmul(), |t| {
-        engine.matmul_at_into(ctx, &t[0], &b, &t[1], Epilogue::STORE);
-    });
-    // f16 `dy` is an operand the plain path reads, so only `x` and `out` are here.
-    each_operand_of_unit(ctx, at, matmul(), |t| {
-        engine.matmul_at_mixed_into(ctx, &t[0], &b, &t[1], Epilogue::STORE);
-    });
-    each_operand_of_unit(ctx, operands, matmul(), |t| {
-        engine.matmul_f16b(ctx, &t[0], &half_b, &t[1]);
-    });
-    each_operand_of_unit(ctx, operands, matmul(), |t| {
-        engine.matmul_bt_f16b(ctx, &t[0], &half_bt, &t[1]);
-    });
-
+    // A 4-bit or 8-bit weight has no 16-bit form, for `a` and for `out`.
     let wide: &[(&str, &[usize])] = &[("a", &[4, 64]), ("out", &[4, 4])];
     let weight: Vec<f32> = vec![0.5; 64 * 4];
     let group = ferrotensor_backend::q4::Q4Group::DEFAULT;
@@ -177,42 +144,70 @@ fn matmul_entries_refuse() {
     let q4 = UnifiedTensor::from_q4_words(ctx, &words, [64, 4], group).unwrap();
     let words = ferrotensor_backend::q8::quantize(&weight, 64, 4).unwrap();
     let q8 = UnifiedTensor::from_q8_words(ctx, &words, [64, 4]).unwrap();
-    each_operand_of_unit(ctx, wide, matmul(), |t| {
+    let quantised = |bits: &'static str| {
+        move |name: &str| format!("matmul: {name} is f16, and a {bits} b has no 16-bit form")
+    };
+    each_operand_of_unit(ctx, wide, quantised("Q4"), |t| {
         engine.matmul_q4b(ctx, &t[0], &q4, &t[1]);
     });
-    each_operand_of_unit(ctx, wide, matmul(), |t| {
+    each_operand_of_unit(ctx, wide, quantised("Q8"), |t| {
         engine.matmul_q8b(ctx, &t[0], &q8, &t[1]);
     });
-    each_operand_of_unit(ctx, wide, matmul(), |t| {
+    each_operand_of_unit(ctx, wide, quantised("Q4"), |t| {
         engine.matmul_bt_q4b(ctx, &t[0], &q4, &t[1]);
     });
-    each_operand_of_unit(ctx, wide, matmul(), |t| {
+    each_operand_of_unit(ctx, wide, quantised("Q8"), |t| {
         engine.matmul_bt_q8b(ctx, &t[0], &q8, &t[1]);
     });
 
-    // `matmul_with_path` hands on to `matmul_with_path_into`, which names itself.
-    each_operand(ctx, operands, guard("matmul_with_path"), |t| {
-        engine
-            .matmul_with_path(ctx, false, &t[0], &b, &t[1], MatmulPath::Auto)
-            .map(|_| ())
-    });
-    each_operand(ctx, operands, guard("matmul_with_path"), |t| {
-        engine
-            .matmul_with_path_into(
-                ctx,
-                false,
-                [&t[0], &b, &t[1]],
-                MatmulPath::Auto,
-                Epilogue::STORE,
-            )
-            .map(|_| ())
-    });
+    // A forced path whose kernel has no 16-bit form.
+    let paths = [
+        MatmulPath::SmallM {
+            tile: None,
+            split: None,
+        },
+        MatmulPath::DecodeMatvec { subgroup: false },
+        MatmulPath::DecodeMatvecSplit {
+            subgroup: false,
+            splits: 2,
+        },
+        MatmulPath::DecodeMatvecWide { cols: 32, rows: 4 },
+        MatmulPath::MultiRow {
+            cols: Some(32),
+            rows: Some(4),
+        },
+        MatmulPath::DecodeMatvecNk,
+    ];
+    for path in paths {
+        each_operand(ctx, operands, guard("matmul_with_path"), |t| {
+            engine
+                .matmul_with_path(ctx, false, &t[0], &b, &t[1], path)
+                .map(|_| ())
+        });
+    }
+
     each_operand(ctx, operands, guard("matmul_coop_into"), |t| {
         engine.matmul_coop_into(ctx, false, [&t[0], &b, &t[1]], Epilogue::STORE)
     });
     each_operand(ctx, operands, guard("matmul_coop_into"), |t| {
         engine
             .matmul_coop_config_into(ctx, false, [&t[0], &b, &t[1]], None, Epilogue::STORE)
+            .map(|_| ())
+    });
+
+    // On a device without SHADER_F16 the converted kernels refuse too.
+    let narrow = ComputeEngine::new(ctx).without_shader_f16();
+    let says = |kernel: &'static str| {
+        move |name: &str| {
+            format!("{kernel}: {name} is f16, and f16 activations need a device with SHADER_F16")
+        }
+    };
+    each_operand_of_unit(ctx, operands, says("matmul"), |t| {
+        narrow.matmul(ctx, &t[0], &b, &t[1]);
+    });
+    each_operand(ctx, operands, says("matmul_with_path"), |t| {
+        narrow
+            .matmul_with_path(ctx, false, &t[0], &b, &t[1], MatmulPath::Auto)
             .map(|_| ())
     });
 }
