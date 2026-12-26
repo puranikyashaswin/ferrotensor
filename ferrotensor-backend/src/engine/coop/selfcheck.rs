@@ -89,8 +89,8 @@ pub(super) fn load(path: &Path, header: &str) -> Option<Verdict> {
     }
 }
 
-/// Deterministic values in [-1, 1) from `seed`, so the check needs no RNG.
-fn values(n: usize, seed: u64) -> Vec<f32> {
+/// Deterministic values in [-1, 1) from `seed`, so checks and probes need no RNG.
+pub(crate) fn values(n: usize, seed: u64) -> Vec<f32> {
     let mut s = seed
         .wrapping_mul(6_364_136_223_846_793_005)
         .wrapping_add(1_442_695_040_888_963_407);

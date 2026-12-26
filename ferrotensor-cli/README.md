@@ -414,6 +414,22 @@ ferrotensor finetune --model ./data/models/SmolLM2-360M --data train.jsonl --seq
   difference in percent.
 - `--lite` is refused; it sets memory flags itself.
 
+## Calibrate to this GPU: `tune`
+
+`ferrotensor tune` runs four compute probes (memory roofline, verified
+matrix-core tiles, decode matvecs, and Flash attention / QKV / GateUp
+fusion) and caches the result in `calibrate.txt` beside `autotune.txt`
+(override with `--cache PATH` or `FERROTENSOR_CALIBRATE_CACHE`). Pass
+`--retune` to re-measure, `--json` for structured output, and
+`--allow-software` on a software Vulkan adapter.
+
+- `FERROTENSOR_CALIBRATE=0` disables loading cached calibration everywhere;
+  `FERROTENSOR_CALIBRATE=1` also seeds cooperative matmuls without
+  `FERROTENSOR_AUTOTUNE`. Explicit kernel environment variables always win
+  over cached calibration.
+- `ferrotensor info` and `ferrotensor info --json` also report host
+  `power_source`, `power_mode`, `thermal`, and `gpu_clock_mhz`.
+
 On one A10G (16 November 2026, 30 steps, no memory flags) it chose 8 × 1 for
 SmolLM2-135M and 360M, and 4 × 2 for SmolLM2-1.7B, which peaked at 15,064 MiB;
 a budget of 3,000 MiB on SmolLM2-1.7B was refused with exit code 2. A 250-step

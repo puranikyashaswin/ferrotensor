@@ -31,19 +31,19 @@ use super::{grid, immediate_params, uniform, ComputeEngine, Epilogue, Kernel};
 use crate::kernel_timing::KernelLabel;
 use crate::shader_checks::ShaderChecks;
 use crate::{DType, ReadbackError, UnifiedTensor, WgpuContext};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::Instant;
 
 mod autotune;
-mod autotune_cache;
+pub(crate) mod autotune_cache;
 mod epilogue;
 mod fused;
 mod loader;
 mod mainloop;
 mod plan;
-mod selfcheck;
+pub(crate) mod selfcheck;
 mod tiles;
 
 pub(crate) use autotune::autotune_requested;
@@ -236,6 +236,86 @@ pub(super) struct Coop {
     /// The autotuner; `None` unless `FERROTENSOR_AUTOTUNE` asks for it on a
     /// device that routes matmuls here and times dispatches.
     tuner: Option<Mutex<Tuner>>,
+    /// Verified per-row-bucket winners seeded from on-disk [`HardwareCalibration`](crate::calibrate::HardwareCalibration).
+    calibrated: BTreeMap<u32, CoopConfig>,
+    /// Whether `FERROTENSOR_CALIBRATE=1|on` permits seeding cooperative
+    /// matmuls directly when `FERROTENSOR_AUTOTUNE` is off.
+    seed_without_tuner: bool,
+}
+
+/// Whether a matmul falls inside Probe 2's measured regime: `f16` weight,
+/// non-transposed B (`!sb_t`), plain loader, `AlphaBeta` store epilogue
+/// (`beta == 0.0`), and `K >= 512 && N >= 512`.
+fn calibration_applies_to_matmul(
+    weight: WeightKind,
+    sb_t: bool,
+    kinds: (LoaderKind, EpilogueKind),
+    is_store: bool,
+    dims: (u32, u32, u32),
+) -> bool {
+    weight == WeightKind::F16
+        && !sb_t
+        && kinds == (LoaderKind::Plain, EpilogueKind::AlphaBeta)
+        && is_store
+        && dims.1 >= 512
+        && dims.2 >= 512
+}
+
+/// Extracts verified `(m_bucket -> CoopConfig)` entries from cached hardware calibration.
+fn calibrated_coop_buckets(
+    calibration: &crate::calibrate::HardwareCalibration,
+) -> BTreeMap<u32, CoopConfig> {
+    let mut out = BTreeMap::new();
+    for b in &calibration.matrix_cores.buckets {
+        if !b.verified || b.spoilt {
+            continue;
+        }
+        if let Some(tile) = CoopTile::by_name(&b.winning_kernel) {
+            out.insert(
+                b.m_bucket,
+                CoopConfig {
+                    tile,
+                    split: b.winning_split.max(1),
+                },
+            );
+        }
+    }
+    out
+}
+
+/// Maps `m` rows to its exact calibrated matrix-core bucket entry without
+/// borrowing a neighbour bucket's tile when the built-in rule won `target`.
+fn lookup_calibrated_bucket(calibrated: &BTreeMap<u32, CoopConfig>, m: u32) -> Option<CoopConfig> {
+    let target = if m <= 128 {
+        64
+    } else if m <= 384 {
+        256
+    } else if m <= 768 {
+        512
+    } else {
+        1024
+    };
+    calibrated.get(&target).copied()
+}
+
+/// Returns the calibrated matmul seed when `eligible` and `enabled`, falling
+/// back to `static_cfg` otherwise.
+fn select_calibrated_coop_config(
+    m: u32,
+    static_cfg: CoopConfig,
+    calibrated: &BTreeMap<u32, CoopConfig>,
+    eligible: bool,
+    enabled: bool,
+    usable: &dyn Fn(CoopConfig) -> bool,
+) -> CoopConfig {
+    if enabled && eligible {
+        if let Some(cfg) = lookup_calibrated_bucket(calibrated, m) {
+            if usable(cfg) {
+                return cfg;
+            }
+        }
+    }
+    static_cfg
 }
 
 /// The adapter line of the autotune cache file for `ctx`: what a cached
@@ -322,7 +402,11 @@ fn device_supports(ctx: &WgpuContext) -> Option<Frag> {
 
 impl Coop {
     /// The kernels for `ctx`, or `None` when its device cannot run them.
-    pub(super) fn new(ctx: &WgpuContext, target: u32) -> Option<Self> {
+    pub(super) fn new(
+        ctx: &WgpuContext,
+        target: u32,
+        calibration: Option<&crate::calibrate::HardwareCalibration>,
+    ) -> Option<Self> {
         let frag = device_supports(ctx)?;
         let policy = crate::adapters::CoopPolicy::current();
         if policy == crate::adapters::CoopPolicy::Off {
@@ -334,12 +418,15 @@ impl Coop {
             (true, ctx.has_timestamps()),
             || adapter_header(ctx),
         );
+        let calibrated = calibration.map(calibrated_coop_buckets).unwrap_or_default();
+        let seed_without_tuner =
+            crate::calibrate::CalibrateMode::current() == crate::calibrate::CalibrateMode::On;
         Some(Self {
             kernels: Mutex::new(HashMap::new()),
             fused_reduce: Mutex::new(HashMap::new()),
             overflows: UnifiedTensor::zeros(ctx, &[1]),
             frag,
-            flash: Some(super::flash_coop::FlashCoop::new(frag)),
+            flash: Some(super::flash_coop::FlashCoop::new(frag, calibration)),
             routed: AtomicBool::new(true),
             forced: policy == crate::adapters::CoopPolicy::Forced,
             refused: AtomicBool::new(false),
@@ -350,6 +437,8 @@ impl Coop {
             max_threads: profile.max_workgroup_threads,
             immediates: ctx.uses_immediates(),
             tuner: tuner.map(Mutex::new),
+            calibrated,
+            seed_without_tuner,
         })
     }
 
@@ -372,31 +461,56 @@ impl Coop {
         dims: (u32, u32, u32),
         static_cfg: CoopConfig,
     ) -> (CoopConfig, Option<u64>) {
-        self.autotuned_weight(ctx, transposed_b, WeightKind::F16, kinds, dims, static_cfg)
+        // Fused paths never match Probe 2's plain non-fused measurement.
+        self.autotuned_weight(
+            ctx,
+            transposed_b,
+            WeightKind::F16,
+            kinds,
+            false,
+            dims,
+            static_cfg,
+        )
     }
 
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "carries exact Probe 2 eligibility bits alongside tuner key inputs"
+    )]
     fn autotuned_weight(
         &self,
         ctx: &WgpuContext,
         sb_t: bool,
         weight: WeightKind,
         kinds: (LoaderKind, EpilogueKind),
+        is_store: bool,
         dims: (u32, u32, u32),
         static_cfg: CoopConfig,
     ) -> (CoopConfig, Option<u64>) {
+        let (m, _, n) = dims;
+        let eligible = calibration_applies_to_matmul(weight, sb_t, kinds, is_store, dims);
+        let usable = |c: CoopConfig| self.fits(c.tile, sb_t) && grid_fits(c.tile, m, n, c.split);
         let Some(mut tuner) = self.tuner() else {
-            return (static_cfg, None);
+            let picked = select_calibrated_coop_config(
+                m,
+                static_cfg,
+                &self.calibrated,
+                eligible,
+                self.seed_without_tuner,
+                &usable,
+            );
+            return (picked, None);
         };
+        let key = TuneKey::with_weight(sb_t, weight, kinds, dims);
         if tuner.wants_samples() {
             for (sample, time) in ctx.take_tune_samples() {
                 tuner.record(sample, time);
             }
         }
-        let (m, _, n) = dims;
-        let key = TuneKey::with_weight(sb_t, weight, kinds, dims);
-        let usable = |c: CoopConfig| self.fits(c.tile, sb_t) && grid_fits(c.tile, m, n, c.split);
+        let seeded_base =
+            select_calibrated_coop_config(m, static_cfg, &self.calibrated, eligible, true, &usable);
         let list = || candidates(dims, key.m_bucket(), self.target, &|t| self.fits(t, sb_t));
-        let pick = tuner.pick(key, m, static_cfg, &usable, &list);
+        let pick = tuner.pick(key, m, seeded_base, &usable, &list);
         (pick.config, pick.sample)
     }
 
@@ -743,6 +857,7 @@ impl ComputeEngine {
             sb_t,
             weight,
             (loader, EpilogueKind::AlphaBeta),
+            ep.beta == 0.0,
             dims,
             config,
         );
@@ -1898,5 +2013,178 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn calibrated_matrix_buckets_only_seed_probe_two_regime_when_enabled() {
+        use crate::calibrate::{HardwareCalibration, MatmulBucketResult};
+
+        let cal_tile = CoopTile::T128X64_W32X32_K32_PF;
+        let autotune_tile = CoopTile::T64X64_W16X32_K32_DB;
+        let static_tile = CoopTile::T32X32_W16X16_K32;
+        let mk_bucket = |m_bucket, kernel: String, split, verified, spoilt| MatmulBucketResult {
+            m_bucket,
+            k: 1024,
+            n: 1024,
+            winning_kernel: kernel,
+            winning_split: split,
+            time_us: 10.0,
+            achieved_tflops: 50.0,
+            sol_lower_bound_us: 5.0,
+            candidates_timed: 3,
+            max_abs_err: 1e-5,
+            verified,
+            spoilt,
+        };
+
+        let mut cal = HardwareCalibration::test_stub();
+        cal.matrix_cores.buckets = vec![
+            mk_bucket(256, cal_tile.name(), 2, true, false),
+            mk_bucket(512, autotune_tile.name(), 1, false, false),
+            mk_bucket(1024, autotune_tile.name(), 1, true, true),
+        ];
+
+        let buckets = super::calibrated_coop_buckets(&cal);
+        assert_eq!(buckets.len(), 1, "unverified bucket must not be admitted");
+        let expected_cal = super::CoopConfig {
+            tile: cal_tile,
+            split: 2,
+        };
+        assert_eq!(buckets.get(&256), Some(&expected_cal));
+
+        let static_cfg = super::CoopConfig {
+            tile: static_tile,
+            split: 1,
+        };
+        let plain_store = (LoaderKind::Plain, EpilogueKind::AlphaBeta);
+        // Strictly matches Probe 2's measured regime.
+        assert!(super::calibration_applies_to_matmul(
+            WeightKind::F16,
+            false,
+            plain_store,
+            true,
+            (256, 512, 512),
+        ));
+        // Rejects quantized weights, transposed B, TransposedA, non-store epilogues, and dims < 512.
+        assert!(!super::calibration_applies_to_matmul(
+            WeightKind::Q4,
+            false,
+            plain_store,
+            true,
+            (256, 1024, 1024),
+        ));
+        assert!(!super::calibration_applies_to_matmul(
+            WeightKind::Q8,
+            false,
+            plain_store,
+            true,
+            (256, 1024, 1024),
+        ));
+        assert!(!super::calibration_applies_to_matmul(
+            WeightKind::F16,
+            true,
+            plain_store,
+            true,
+            (256, 1024, 1024),
+        ));
+        assert!(!super::calibration_applies_to_matmul(
+            WeightKind::F16,
+            false,
+            (LoaderKind::TransposedA, EpilogueKind::AlphaBeta),
+            true,
+            (256, 1024, 1024),
+        ));
+        assert!(!super::calibration_applies_to_matmul(
+            WeightKind::F16,
+            false,
+            (LoaderKind::Plain, EpilogueKind::Residual),
+            true,
+            (256, 1024, 1024),
+        ));
+        assert!(!super::calibration_applies_to_matmul(
+            WeightKind::F16,
+            false,
+            plain_store,
+            false,
+            (256, 1024, 1024),
+        ));
+        assert!(!super::calibration_applies_to_matmul(
+            WeightKind::F16,
+            false,
+            plain_store,
+            true,
+            (256, 511, 1024),
+        ));
+        assert!(!super::calibration_applies_to_matmul(
+            WeightKind::F16,
+            false,
+            plain_store,
+            true,
+            (256, 1024, 511),
+        ));
+
+        // Disabled (auto mode without tuner): static rules stay intact.
+        assert_eq!(
+            super::select_calibrated_coop_config(256, static_cfg, &buckets, true, false, &|_| true),
+            static_cfg
+        );
+        // Enabled and eligible: uses calibrated winner.
+        assert_eq!(
+            super::select_calibrated_coop_config(256, static_cfg, &buckets, true, true, &|_| true),
+            expected_cal
+        );
+        // Enabled but ineligible: keeps static rules.
+        assert_eq!(
+            super::select_calibrated_coop_config(256, static_cfg, &buckets, false, true, &|_| true),
+            static_cfg
+        );
+    }
+
+    #[test]
+    fn non_coop_bucket_winner_does_not_borrow_neighbour_coop_tile() {
+        use crate::calibrate::{HardwareCalibration, MatmulBucketResult};
+
+        let large_tile = CoopTile::T128X64_W32X32_K32_PF;
+        let static_cfg = super::CoopConfig {
+            tile: CoopTile::T32X32_W16X16_K32,
+            split: 1,
+        };
+        let mut cal = HardwareCalibration::test_stub();
+        cal.matrix_cores.buckets = vec![
+            MatmulBucketResult {
+                m_bucket: 64,
+                k: 1024,
+                n: 1024,
+                winning_kernel: "auto_f16".to_owned(),
+                winning_split: 1,
+                time_us: 8.0,
+                achieved_tflops: 16.0,
+                sol_lower_bound_us: 4.0,
+                candidates_timed: 3,
+                max_abs_err: 1e-5,
+                verified: true,
+                spoilt: false,
+            },
+            MatmulBucketResult {
+                m_bucket: 1024,
+                k: 1024,
+                n: 1024,
+                winning_kernel: large_tile.name(),
+                winning_split: 1,
+                time_us: 30.0,
+                achieved_tflops: 70.0,
+                sol_lower_bound_us: 18.0,
+                candidates_timed: 3,
+                max_abs_err: 1e-5,
+                verified: true,
+                spoilt: false,
+            },
+        ];
+        let buckets = super::calibrated_coop_buckets(&cal);
+        assert_eq!(
+            super::select_calibrated_coop_config(64, static_cfg, &buckets, true, true, &|_| true),
+            static_cfg,
+            "M=64 won by built-in auto_f16 must not borrow M=1024's tile"
+        );
     }
 }
