@@ -308,6 +308,10 @@ impl Tensor {
     /// activation that nothing else holds makes room for the gradients still
     /// to come. The gradients have the same bits.
     ///
+    /// An op that gets no gradient in this pass is released too, such as every
+    /// op behind a tensor that had `requires_grad` turned off. A pass that
+    /// needs one of them has to run before this one.
+    ///
     /// A tensor held outside the graph (this one, or logits kept for a
     /// metric) keeps its values. The graph can still be walked, by
     /// [`zero_grad_graph`](Self::zero_grad_graph) for one, but not
@@ -323,9 +327,10 @@ impl Tensor {
     ///
     /// Returns [`GraphReleased`] when this pass needs an op that an earlier
     /// call released, in this graph or behind a tensor that a checkpointed
-    /// computation captured. No gradient has changed then. Only a computation
-    /// that reads other tensors on a replay than it read at first can meet
-    /// such an op after gradients were added: they are incomplete then.
+    /// computation captured. No gradient has changed then. Two cases show only
+    /// during the pass and leave the gradients incomplete: a computation that
+    /// reads other tensors on a replay than it read at first, and an op that
+    /// adds a gradient to a released tensor itself.
     ///
     /// # Panics
     ///

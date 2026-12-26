@@ -86,6 +86,29 @@ fn an_op_that_adds_a_gradient_itself_trains_whatever_its_inputs_require() {
     }
 }
 
+/// No input leads to `t`, so only the walk finds out that its op is needed.
+#[test]
+#[ignore = "needs a GPU"]
+fn a_gradient_added_to_a_released_tensor_is_an_error() {
+    let (ctx, engine) = setup();
+    let leaf = Tensor::new(ctx.clone(), values(&ctx, 0.1));
+    let t = Tensor::scale(&leaf, 0.5, &engine);
+    t.backward_release(&engine).expect("a fresh graph");
+    let once = grad_bits(&leaf);
+    // Behind the detached input, the walk still passes `t`, after the op.
+    let x = Tensor {
+        requires_grad: false,
+        ..Tensor::scale(&t, 2.0, &engine)
+    };
+    let node = AddsItself { x, w: t.clone() };
+    let y = Tensor {
+        requires_grad: true,
+        ..Tensor::with_creator(ctx.clone(), values(&ctx, 0.0), Arc::new(node))
+    };
+    assert_eq!(y.backward_release(&engine), Err(GraphReleased));
+    assert_eq!(grad_bits(&leaf), once);
+}
+
 /// Hands its gradient on `gradients` times.
 struct Copies {
     inputs: Vec<Tensor>,

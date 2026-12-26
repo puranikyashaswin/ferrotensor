@@ -58,6 +58,15 @@ fn frozen(shape: &[usize], seed: f32) -> Tensor {
     }
 }
 
+/// `t` with `requires_grad` turned off, as a caller writes it to stop a
+/// gradient: the same values, gradient slot and creator.
+fn detached(t: &Tensor) -> Tensor {
+    Tensor {
+        requires_grad: false,
+        ..t.clone()
+    }
+}
+
 fn bits(t: &UnifiedTensor) -> Vec<u32> {
     let v = pollster::block_on(t.to_vec(&gpu().0)).expect("GPU readback");
     v.iter().map(|x| x.to_bits()).collect()
@@ -587,6 +596,72 @@ fn a_released_graph_is_an_error_and_never_a_leaf() {
     // A new op on a released graph's output meets the same error.
     let z = Tensor::silu(&y, engine);
     assert_eq!(z.backward_release(engine), Err(GraphReleased));
+}
+
+/// `h * p` reads a detached copy of `h`, so it needs none of the ops an
+/// earlier pass released behind `h`: a state carried from step to step.
+#[test]
+#[ignore = "needs a GPU"]
+fn a_pass_needs_no_op_behind_a_detached_tensor() {
+    let Gpu(_, engine) = gpu();
+    for (captured, mode) in [
+        (false, Mode::Keep),
+        (false, Mode::Release),
+        (true, Mode::Keep),
+        (true, Mode::Release),
+    ] {
+        let [x, p] = [0.1, 0.7].map(|seed| leaf(&[N], seed));
+        let h = Tensor::silu(&Tensor::silu(&x, engine), engine);
+        h.backward_release(engine).expect("a fresh graph");
+        let once = grad_bits(std::slice::from_ref(&x));
+
+        let d = detached(&h);
+        let y = if captured {
+            checkpoint_single(p.clone(), move |p, e| Tensor::mul(&d, p, e), engine)
+        } else {
+            Tensor::mul(&d, &p, engine)
+        };
+        backward(&y, mode);
+        // The gradient of a product seeded with ones is its other factor.
+        assert_eq!(grad_bits(&[p]), [bits(&h.data)], "{captured}, {mode:?}");
+        assert_eq!(grad_bits(&[x]), once, "{captured}, {mode:?}");
+    }
+}
+
+/// The pass reads the detached copy first, but then `h` itself, whose op it
+/// needs.
+#[test]
+#[ignore = "needs a GPU"]
+fn a_released_tensor_read_next_to_its_detached_copy_is_an_error() {
+    let Gpu(_, engine) = gpu();
+    let [x, p] = [0.1, 0.7].map(|seed| leaf(&[N], seed));
+    let released = Tensor::silu(&x, engine);
+    released.backward_release(engine).expect("a fresh graph");
+    let once = grad_bits(std::slice::from_ref(&x));
+    for h in [released.clone(), Tensor::silu(&released, engine)] {
+        let y = Tensor::add(&Tensor::mul(&detached(&h), &p, engine), &h, engine);
+        assert_eq!(y.backward_release(engine), Err(GraphReleased));
+        assert!(p.grad.borrow().is_none(), "half a gradient");
+    }
+    assert_eq!(grad_bits(&[x]), once);
+}
+
+/// A gradient set by hand starts a walk as the root does, here behind a
+/// detached tensor.
+#[test]
+#[ignore = "needs a GPU"]
+fn a_gradient_set_on_a_released_tensor_is_an_error() {
+    let Gpu(_, engine) = gpu();
+    let [x, p] = [0.1, 0.7].map(|seed| leaf(&[N], seed));
+    let released = Tensor::silu(&x, engine);
+    released.backward_release(engine).expect("a fresh graph");
+    let once = grad_bits(std::slice::from_ref(&x));
+    let h = Tensor::silu(&released, engine);
+    let y = Tensor::mul(&detached(&h), &p, engine);
+    released.accumulate_grad(engine, &p.data);
+    assert_eq!(y.backward_release(engine), Err(GraphReleased));
+    assert!(p.grad.borrow().is_none(), "half a gradient");
+    assert_eq!(grad_bits(&[x]), once);
 }
 
 /// The inputs of a checkpointed op do not show the weights its computation

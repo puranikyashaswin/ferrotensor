@@ -85,11 +85,10 @@ impl Edge {
         Arc::as_ptr(&self.grad).cast()
     }
 
-    /// Whether a walk has to send a gradient through the op that made this
-    /// tensor and cannot, because an earlier walk released the op.
-    fn is_cut(&self) -> bool {
+    /// Whether an earlier walk released the op that made this tensor.
+    fn is_released(&self) -> bool {
         let op = self.creator.as_ref().and_then(|node| node.recorded());
-        self.requires_grad && op.is_some_and(RecordedNode::is_released)
+        op.is_some_and(RecordedNode::is_released)
     }
 }
 
@@ -239,13 +238,11 @@ impl AutogradNode for RecordedNode {
         }
     }
 
-    /// # Panics
-    ///
-    /// Panics when the node was dropped.
+    /// `false` once the node is dropped, which [`backward`](Self::backward)
+    /// then reports.
     fn backward_accumulate(&self, grad: &UnifiedTensor, engine: &ComputeEngine) -> bool {
-        let node = self.live();
-        assert!(node.is_some(), "{NODE_DROPPED}");
-        node.is_some_and(|node| node.backward_accumulate(grad, engine))
+        self.live()
+            .is_some_and(|node| node.backward_accumulate(grad, engine))
     }
 
     fn recorded(&self) -> Option<&RecordedNode> {
@@ -283,15 +280,38 @@ pub(crate) fn topological_order(root: Edge) -> Vec<Edge> {
     sorted
 }
 
+/// Whether a gradient that starts at the tensors of `from` has to pass an op
+/// that was released.
+///
+/// It goes on through the inputs that require one. Each edge counts by its own
+/// flag: a tensor can be read as it is and through a copy that had
+/// `requires_grad` turned off.
+fn needs_released(mut from: Vec<Edge>) -> bool {
+    let mut visited = HashSet::new();
+    while let Some(edge) = from.pop() {
+        let Some(creator) = edge.creator.as_ref().filter(|_| edge.requires_grad) else {
+            continue;
+        };
+        if edge.is_released() {
+            return true;
+        }
+        if visited.insert(node_id(creator)) {
+            from.extend(input_edges(creator));
+        }
+    }
+    false
+}
+
 /// Backpropagates from `root`; see [`Tensor::backward`]. With `release_from`,
 /// every op recorded at that serial or later is released once the walk is
 /// done with it; with `None` the graph keeps its values.
 ///
 /// # Errors
 ///
-/// Returns [`GraphReleased`], before it adds any gradient, when the graph
-/// holds a released op that requires a gradient. When only a replay finds
-/// one, gradients may have been added already (see [`keep_captured`]).
+/// Returns [`GraphReleased`], before it adds any gradient, when a gradient
+/// has to pass a released op. When only a replay finds one (see
+/// [`keep_captured`]), or an op adds a gradient to one itself, gradients may
+/// have been added already.
 ///
 /// # Panics
 ///
@@ -303,8 +323,13 @@ pub(crate) fn backward(
     engine: &ComputeEngine,
 ) -> Result<(), GraphReleased> {
     let sorted = topological_order(root.clone());
-    if sorted.iter().any(Edge::is_cut) {
-        return Err(GraphReleased);
+    if sorted.iter().any(Edge::is_released) {
+        // A walk starts at the root and wherever a gradient was set before.
+        let has_grad = |edge: &&Edge| edge.grad.borrow().is_some();
+        let starts = sorted.iter().filter(has_grad).chain([root]).cloned();
+        if needs_released(starts.collect()) {
+            return Err(GraphReleased);
+        }
     }
 
     // Tensors the walk has yet to pass per op: more than one only when a
@@ -388,7 +413,8 @@ pub(crate) fn backward(
 /// captured, instead of taking it as an input, through the ops that made it.
 /// The outer walk does not know that and may pass those ops before the replay
 /// runs, so they are kept: no walk releases them from here on. If a walk has
-/// released one already, no replay can run, and nothing is kept.
+/// released one already, no replay can run, and nothing is kept. Ops behind a
+/// tensor that requires no gradient get none from a replay either.
 pub(crate) fn keep_captured(output: &Tensor, inputs: &[Tensor], first: u64) -> bool {
     let inputs: HashSet<Id> = inputs.iter().map(|t| Edge::of(t).slot_id()).collect();
     let mut captured = Vec::new();
@@ -396,14 +422,14 @@ pub(crate) fn keep_captured(output: &Tensor, inputs: &[Tensor], first: u64) -> b
     // Each tensor, and whether the computation itself reads it.
     let mut stack = vec![(Edge::of(output), true)];
     while let Some((edge, inside)) = stack.pop() {
-        let Some(creator) = &edge.creator else {
+        let Some(creator) = edge.creator.as_ref().filter(|_| edge.requires_grad) else {
             continue;
         };
         // A replay reads a fresh leaf in place of an input.
         if inside && inputs.contains(&edge.slot_id()) {
             continue;
         }
-        if edge.is_cut() {
+        if edge.is_released() {
             return false;
         }
         let op = creator.recorded();
