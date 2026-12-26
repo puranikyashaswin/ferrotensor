@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- `train`, `finetune` and `pretrain` save and exit with code 0 on SIGTERM or SIGUSR1 (Unix), after the micro-batch that is running; with `--json` stdout carries `{"preempted", "step", "saved", "resume"}`. With `--world-size` above 1 the signals keep their default action.
+- `--resume` continues bit for bit with the same data and flags on the same machine: the checkpoint now holds the position in the data, the gradients of an open accumulation window, the log window, the loss scaler and the stall counters, so the next steps log the losses and train the weights of a run that never stopped.
+
+### Changed
+- Checkpoints are written on a second thread while training goes on, one write at a time; each file is written under a temporary name, synced and renamed. `<adapter>.state.safetensors` holds the whole checkpoint and is renamed first, so a kill during a write leaves the checkpoint before it; the weights are on disk twice. A checkpoint from 0.7.6 or earlier resumes as before, with a warning that the continuation is not bit for bit.
+
 ## [0.7.6] - 2026-12-26
 
 ### Added
