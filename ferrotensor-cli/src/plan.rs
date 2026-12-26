@@ -1060,6 +1060,7 @@ fn run_pretrain(
     let setup = Setup {
         size: &size,
         tied,
+        params: args.params,
         seq_len,
         precision: args.precision,
         optimizer: args.optimizer,

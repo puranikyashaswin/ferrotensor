@@ -142,6 +142,8 @@ pub(crate) struct PretrainRun<'a> {
     pub(crate) size: &'a LlamaSize,
     /// Whether the embedding table is also the output head.
     pub(crate) tied: bool,
+    /// The `--params` that picked `size`, when one did and the tie can still be chosen.
+    pub(crate) params: Option<usize>,
     pub(crate) seq_len: usize,
     pub(crate) precision: Precision,
     pub(crate) optimizer: OptimizerKind,
@@ -301,13 +303,44 @@ fn released_plan(run: &PretrainRun<'_>) -> Option<PretrainPlan> {
     released.fits.then_some(released)
 }
 
+/// The model that the same `--params` builds with a head of its own, as its parameter count and
+/// plan, when `run` is tied, `--params` picked its shape and that model fits the same flags.
+// A tied `--params` shape can have one block more than the untied one (1b at vocabulary 8192:
+// 28 against 27), and then it needs more memory.
+fn untied_fit(run: &PretrainRun<'_>) -> Option<(usize, PretrainPlan)> {
+    if !run.tied {
+        return None;
+    }
+    let size = shape_for(run.params?, run.size.vocab, false)
+        .ok()?
+        .size(run.size.context, run.size.vocab);
+    let plan = plan_pretrain(&PretrainRun {
+        size: &size,
+        tied: false,
+        ..*run
+    });
+    plan.fits.then_some((parameter_count(&size, false), plan))
+}
+
 /// The text of the exit-code-2 refusal of `pretrain` and of `plan`.
-// It gives the cause, the flag that is the reason when one is, the largest `--params` that fits,
-// and a shorter `--seq-len` when one fits.
+// It gives the cause, the flag that is the reason when one is, `--no-tie-embeddings` when the
+// same `--params` fits with it, the largest `--params` that fits, and a shorter `--seq-len` when
+// one fits.
 pub(crate) fn refusal_message(run: &PretrainRun<'_>, cause: &Cause<'_>) -> String {
+    let untied = match untied_fit(run) {
+        Some((parameters, plan)) => format!(
+            "; with --no-tie-embeddings the same --params builds a model of {} parameters that \
+             fits this budget ({} MiB needed)",
+            with_commas(parameters),
+            with_commas(plan.needed_budget_mib as usize),
+        ),
+        None => String::new(),
+    };
+    // Beside that model, the largest preset below is the largest tied one.
+    let kind = if untied.is_empty() { "" } else { "tied " };
     let shape = match largest_fitting_preset(run) {
         Some((name, parameters)) => format!(
-            "; the largest shape that fits is --params {name} ({} parameters)",
+            "; the largest {kind}shape that fits is --params {name} ({} parameters)",
             with_commas(parameters)
         ),
         None => String::new(),
@@ -319,7 +352,7 @@ pub(crate) fn refusal_message(run: &PretrainRun<'_>, cause: &Cause<'_>) -> Strin
             budget,
         } => format!(
             "a model of {} parameters needs at least {} MiB on the GPU for its weights, \
-             gradients and optimizer state alone, and the memory budget is {budget}{shape}; \
+             gradients and optimizer state alone, and the memory budget is {budget}{untied}{shape}; \
              pass --force to train anyway, or --memory-mib to set the budget",
             with_commas(*parameters),
             with_commas(*floor_mib as usize),
@@ -370,7 +403,7 @@ pub(crate) fn refusal_message(run: &PretrainRun<'_>, cause: &Cause<'_>) -> Strin
             };
             format!(
                 "no configuration fits the {} MiB budget; the smallest (--batch-size {}{checkpointing}) \
-                 needs {} MiB, which fits a budget of {} MiB or more{released}{shape}{seq}; \
+                 needs {} MiB, which fits a budget of {} MiB or more{released}{untied}{shape}{seq}; \
                  pass --force to train anyway",
                 with_commas(run.budget_mib as usize),
                 plan.batch_size,
@@ -425,6 +458,8 @@ pub(crate) struct Setup<'a> {
     pub(crate) size: &'a LlamaSize,
     /// Whether the embedding table is also the output head.
     pub(crate) tied: bool,
+    /// The `--params` that picked `size`, when one did and the tie can still be chosen.
+    pub(crate) params: Option<usize>,
     pub(crate) seq_len: usize,
     pub(crate) precision: Precision,
     pub(crate) optimizer: OptimizerKind,
@@ -441,6 +476,7 @@ impl<'a> Setup<'a> {
         PretrainRun {
             size: self.size,
             tied: self.tied,
+            params: self.params,
             seq_len: self.seq_len,
             precision: self.precision,
             optimizer: self.optimizer,
@@ -834,6 +870,7 @@ mod tests {
         PretrainRun {
             size,
             tied: false,
+            params: None,
             seq_len: 512,
             precision,
             optimizer: Adamw,
@@ -1166,6 +1203,7 @@ mod tests {
             budget,
             margin: MARGIN,
             tied: false,
+            params: None,
         }
     }
 
@@ -1632,11 +1670,27 @@ mod tests {
         let size = tied_preset(1_000_000_000);
         let mut r = run(&size, F16Mixed, 23_028);
         r.tied = true;
+        r.params = Some(1_000_000_000);
         let plan = plan_pretrain(&r);
         assert_eq!(
             (plan.estimate_mib, plan.needed_budget_mib, plan.fits),
             (19_134, 23_375, false)
         );
+        // With a head of its own `--params 1b` is 27 layers, 995,865,408
+        // parameters. At batch 1 with checkpointing its estimate is 18,711 and
+        // it needs 18,711 x 1.15 + 400 + 949.7 = 22,867.4 (23,075 at batch 2).
+        assert_eq!(
+            refusal_message(&r, &Cause::Plan(&plan)),
+            "no configuration fits the 23,028 MiB budget; the smallest (--batch-size 1 with \
+             --checkpoint-blocks) needs 19,134 MiB, which fits a budget of 23,375 MiB or more; \
+             with --no-tie-embeddings the same --params builds a model of 995,865,408 \
+             parameters that fits this budget (22,868 MiB needed); the largest tied shape that \
+             fits is --params 350m (348,621,120 parameters); pass --force to train anyway"
+        );
+        // A shape given by its own sizes has no other shape to offer.
+        r.params = None;
+        let message = refusal_message(&r, &Cause::Plan(&plan));
+        assert!(!message.contains("--no-tie-embeddings"), "{message}");
     }
 
     // Tied 2b: 40 layers of 2048, MLP 5440. One layer is 50,204,672, the

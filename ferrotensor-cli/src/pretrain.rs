@@ -967,6 +967,8 @@ fn plan_settings(
         budget,
         margin: margin_for(adapter),
         tied: !args.no_tie_embeddings,
+        // A resume keeps the saved run's embeddings, so it is offered no switch.
+        params: args.params.filter(|_| !args.resume),
     };
     let request = request_of(args);
     // A zero batch or accumulation is for `train` to refuse, as before; only

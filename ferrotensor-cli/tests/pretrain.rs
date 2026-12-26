@@ -643,6 +643,67 @@ fn pretrain_and_plan_print_the_same_refusal_for_the_same_flags() {
     }
 }
 
+/// When only the tied model of a `--params` does not fit, `pretrain` and `plan`
+/// name `--no-tie-embeddings`. For 1b in f16-mixed the budget that shows it
+/// follows the adapter's margin: 23,028 MiB at the measured 15% (22,868 MiB
+/// untied, 23,375 tied) and 25,000 at 25% (24,964 and 25,288).
+#[test]
+fn pretrain_and_plan_name_the_switch_when_only_the_tied_model_is_too_large() {
+    let dir = common::TempDir::new("pretrain-plan-tie-hint");
+    let corpus = dir.path().join("corpus.txt");
+    std::fs::write(&corpus, SENTENCE.repeat(4)).expect("write corpus");
+    let out = dir.path().join("model");
+    let shape = [
+        "--params",
+        "1b",
+        "--precision",
+        "f16-mixed",
+        "--tokenizer",
+        "bpe",
+        "--vocab-size",
+        "8192",
+        "--context",
+        "512",
+        "--json",
+    ];
+    let mut named = Vec::new();
+    for memory in ["23028", "25000"] {
+        let mut plan = vec!["plan", "--task", "pretrain", "--memory-mib", memory];
+        plan.extend(shape);
+        let planned = ferrotensor(&plan);
+        let reported: Value = serde_json::from_slice(&planned.stdout).expect("one JSON object");
+        let note = reported["notes"][0].as_str().unwrap_or_default();
+        if planned.status.code() == Some(2) && note.contains("--no-tie-embeddings") {
+            named.push((memory, note.to_string()));
+        }
+    }
+    let [(memory, refusal)] = named.as_slice() else {
+        panic!("one of the two budgets names the switch: {named:?}");
+    };
+    assert!(refusal.contains("995,865,408 parameters"), "{refusal}");
+    let mut train = vec!["pretrain", "--data", s(&corpus), "--out", s(&out)];
+    train.extend(["--memory-mib", *memory]);
+    train.extend(shape);
+    let trained = ferrotensor(&train);
+    assert_eq!(trained.status.code(), Some(2), "{}", text(&trained.stderr));
+    assert_eq!(&json_error(&trained), refusal);
+    // A resume keeps the saved run's embeddings, so it is offered no switch.
+    // Only the two files the checks before the memory decision read are there.
+    std::fs::create_dir_all(out.join("init")).expect("make init");
+    std::fs::write(
+        out.join("init/config.json"),
+        r#"{"tie_word_embeddings":true}"#,
+    )
+    .expect("write config");
+    std::fs::write(out.join("trained_weights.safetensors"), "").expect("write weights");
+    train.push("--resume");
+    let resumed = ferrotensor(&train);
+    assert_eq!(resumed.status.code(), Some(2), "{}", text(&resumed.stderr));
+    let error = json_error(&resumed);
+    assert!(error.starts_with("no configuration fits"), "{error}");
+    assert!(!error.contains("--no-tie-embeddings"), "{error}");
+}
+
 /// `plan` refuses a flag of the other task with exit code 2 and names the
 /// flag and the task, and a zero batch size or accumulation like `pretrain`.
 #[test]

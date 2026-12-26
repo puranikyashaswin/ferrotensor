@@ -1379,7 +1379,9 @@ over 512 MiB.
   the largest `--params` preset that fits, and a shorter `--seq-len` when one
   fits. When a given `--batch-size` or `--grad-accum` is the reason, because
   the run fits without it, the message names the flag and the settings that
-  fit. `plan --task pretrain` prints the same text. `--force` trains the
+  fit. When a new run is tied and the same `--params` fits with
+  `--no-tie-embeddings`, the message says so, with the count and the budget it
+  needs. `plan --task pretrain` prints the same text. `--force` trains the
   smallest configuration anyway.
 - One stderr line says what was chosen, and after the run another line gives
   the estimated and the measured peak. With `--json` the object gains
