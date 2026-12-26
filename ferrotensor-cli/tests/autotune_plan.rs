@@ -228,3 +228,97 @@ fn finetune_force_autotune_plan_trains_when_budget_is_too_small() {
     assert_eq!(json["steps"], 1, "{json}");
     assert_eq!(json["selected_plan"]["searched"], false, "{json}");
 }
+
+#[test]
+#[ignore = "needs a GPU or lavapipe; run with --ignored --test-threads=1"]
+fn finetune_autotune_plan_respects_calibrate_off_without_reading_or_writing_cache() {
+    let tmp = common::TempDir::new("finetune-autotune-cal-off");
+    let model_dir = tmp.path().join("model");
+    std::fs::create_dir_all(&model_dir).expect("create model dir");
+    common::write_tiny_llama(&model_dir);
+    common::write_tiny_chatml_tokenizer(&model_dir);
+
+    let data_path = tmp.path().join("train.jsonl");
+    write_sft_jsonl(&data_path, 32);
+
+    let cache_path = tmp.path().join("calibrate.txt");
+    let env = [
+        ("FERROTENSOR_CALIBRATE", "0"),
+        ("FERROTENSOR_CALIBRATE_CACHE", s(&cache_path)),
+    ];
+
+    let out_dir1 = tmp.path().join("run-cal-off-1");
+    let json1 = parse_stdout_json(&ferrotensor(
+        &[
+            "finetune",
+            "--model",
+            s(&model_dir),
+            "--data",
+            s(&data_path),
+            "--out",
+            s(&out_dir1),
+            "--memory-mib",
+            "8192",
+            "--seq-len",
+            "32",
+            "--lora-rank",
+            "4",
+            "--max-steps",
+            "30",
+            "--log-every",
+            "5",
+            "--autotune-plan",
+            "--autotune-budget-secs",
+            "60",
+            "--json",
+        ],
+        &env,
+    ));
+    assert!(
+        !cache_path.exists(),
+        "FERROTENSOR_CALIBRATE=0 must not create calibration cache {}",
+        cache_path.display()
+    );
+    assert!(
+        json1["calibration"].is_null(),
+        "FERROTENSOR_CALIBRATE=0 must emit null/omitted calibration: {json1}"
+    );
+    assert_eq!(json1["selected_plan"]["searched"], true, "{json1}");
+
+    let sentinel = "corrupt-sentinel-must-not-be-read\n";
+    std::fs::write(&cache_path, sentinel).expect("write sentinel cache");
+    let out_dir2 = tmp.path().join("run-cal-off-2");
+    let json2 = parse_stdout_json(&ferrotensor(
+        &[
+            "finetune",
+            "--model",
+            s(&model_dir),
+            "--data",
+            s(&data_path),
+            "--out",
+            s(&out_dir2),
+            "--memory-mib",
+            "8192",
+            "--seq-len",
+            "32",
+            "--lora-rank",
+            "4",
+            "--max-steps",
+            "30",
+            "--log-every",
+            "5",
+            "--autotune-plan",
+            "--autotune-budget-secs",
+            "60",
+            "--json",
+        ],
+        &env,
+    ));
+    assert_eq!(
+        std::fs::read_to_string(&cache_path).expect("read sentinel cache"),
+        sentinel,
+        "FERROTENSOR_CALIBRATE=0 must not overwrite existing calibration cache"
+    );
+    assert!(json2["calibration"].is_null(), "{json2}");
+    assert_eq!(json2["selected_plan"]["searched"], true, "{json2}");
+}

@@ -6,7 +6,10 @@ use crate::tune::{
     resolve_default_fuse_choice, FlashChoice,
 };
 use crate::{unmet, Result, TrainArgs, MIB};
-use ferrotensor_backend::calibrate::{calibrate_hardware, CalibrateOptions, HardwareCalibration};
+use ferrotensor_backend::calibrate::{
+    calibrate_hardware, AttentionFusionCalibration, CalibrateMode, CalibrateOptions,
+    HardwareCalibration,
+};
 use ferrotensor_backend::{
     ComputeEngine, KernelTiming, MemoryCategory, FLASH_COOP_ENV, FLASH_ROWS_ENV,
 };
@@ -45,10 +48,16 @@ pub struct PlanCandidate {
     pub fuse_gate_up: bool,
     /// Whether cooperative flash attention is enabled.
     pub flash_coop: bool,
-    /// Cooperative flash attention row override (`0` = auto, `32`, or `64`).
+    /// Cooperative flash attention row policy (`0` = auto, `32`, or `64`).
     pub flash_rows: u32,
     /// Analytical peak GPU memory estimate in MiB.
     pub estimated_peak_mib: u64,
+    /// Explicit row override from `FERROTENSOR_FLASH_ROWS` only (`0` = shape-scoped/auto).
+    #[serde(skip)]
+    forced_flash_rows: u32,
+    /// Shape-scoped calibration consulted when `forced_flash_rows == 0` and `flash_coop` is active.
+    #[serde(skip)]
+    calibrated_attention: Option<AttentionFusionCalibration>,
 }
 
 impl PlanCandidate {
@@ -63,6 +72,7 @@ impl PlanCandidate {
             && self.fuse_gate_up == other.fuse_gate_up
             && self.flash_coop == other.flash_coop
             && self.flash_rows == other.flash_rows
+            && self.forced_flash_rows == other.forced_flash_rows
     }
 
     /// Converts this candidate's fusion flags into a [`FuseChoice`].
@@ -87,8 +97,8 @@ impl PlanCandidate {
     pub(crate) fn flash_choice(&self) -> FlashChoice {
         FlashChoice {
             coop: self.flash_coop,
-            rows: self.flash_rows,
-            calibrated: None,
+            rows: self.forced_flash_rows,
+            calibrated: self.calibrated_attention.clone(),
         }
     }
 }
@@ -106,6 +116,44 @@ pub struct CandidateTrialResult {
     pub measured_peak_mib: u64,
     /// Whether `measured_peak_mib <= budget_mib`.
     pub fits_budget: bool,
+    /// Total supervised tokens processed during the timed window (test hook).
+    #[serde(skip)]
+    pub(crate) timed_tokens: usize,
+    /// Mean loss over the final completed optimizer window (test hook).
+    #[serde(skip)]
+    pub(crate) last_step_loss: f32,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum TrialStepVerdict {
+    Completed(usize),
+    SkippedSteps {
+        steps_done: usize,
+        steps_skipped: usize,
+    },
+    NoFullWindow,
+}
+
+fn classify_trial_steps(steps_done: usize, steps_skipped: usize) -> TrialStepVerdict {
+    if steps_skipped > 0 {
+        TrialStepVerdict::SkippedSteps {
+            steps_done,
+            steps_skipped,
+        }
+    } else if steps_done == 0 {
+        TrialStepVerdict::NoFullWindow
+    } else {
+        TrialStepVerdict::Completed(steps_done)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+enum TrialRunOutcome {
+    Measured(CandidateTrialResult),
+    SkippedByScaler {
+        steps_done: usize,
+        steps_skipped: usize,
+    },
 }
 
 /// Summary of the whole-plan trial search recorded in `finetune --json`.
@@ -144,6 +192,8 @@ fn make_plan_candidate(
     checkpoint_blocks: bool,
     estimated_peak_mib: u64,
     calibration: Option<&HardwareCalibration>,
+    flash_default_on: bool,
+    coop_refused: bool,
     get_env: &dyn Fn(&str) -> Option<String>,
 ) -> Option<PlanCandidate> {
     let rows = batch_size.checked_mul(seq_len)?;
@@ -160,7 +210,22 @@ fn make_plan_candidate(
         .and_then(|kv| shape.n_heads.checked_add(kv))
         .and_then(|heads| heads.checked_mul(shape.head_dim))?;
     let fuse = resolve_default_fuse_choice(get_env, rows, gate_up_width, calibration);
-    let flash = resolve_default_flash_choice(get_env, true, false, calibration);
+    let flash = resolve_default_flash_choice(get_env, flash_default_on, coop_refused, calibration);
+    let effective_flash_rows = if !flash.coop {
+        0
+    } else if flash.rows != 0 {
+        flash.rows
+    } else {
+        let b = u32::try_from(batch_size).ok();
+        let h = u32::try_from(shape.n_heads).ok();
+        let s = u32::try_from(seq_len).ok();
+        match (flash.calibrated.as_ref(), b, h, s) {
+            (Some(af), Some(b), Some(h), Some(s)) => {
+                af.recommended_flash_rows(b, h, s, s).unwrap_or(0)
+            }
+            _ => 0,
+        }
+    };
     Some(PlanCandidate {
         batch_size,
         grad_accum,
@@ -182,8 +247,10 @@ fn make_plan_candidate(
             },
         ),
         flash_coop: flash.coop,
-        flash_rows: flash.rows,
+        flash_rows: effective_flash_rows,
         estimated_peak_mib,
+        forced_flash_rows: flash.rows,
+        calibrated_attention: flash.calibrated,
     })
 }
 
@@ -284,40 +351,20 @@ pub(crate) fn trial_sequence_indices<D: Dataset>(
 
 /// Generates memory-feasible candidate plans holding effective sequences per
 /// optimizer update fixed at `effective_seqs`.
-#[must_use]
-pub fn build_plan_candidates(
-    shape: &ModelShape,
-    default_config: &TrainConfig,
-    budget_mib: u64,
-    pinned: Pinned,
-    lengths: Option<&LengthProfile>,
-    calibration: &HardwareCalibration,
-    effective_seqs: usize,
-) -> Vec<PlanCandidate> {
-    build_plan_candidates_with_env(
-        shape,
-        default_config,
-        budget_mib,
-        pinned,
-        lengths,
-        calibration,
-        effective_seqs,
-        &env_lookup,
-    )
-}
-
 #[expect(
     clippy::too_many_arguments,
-    reason = "pure testable candidate builder taking explicit environment lookup"
+    reason = "pure testable candidate builder taking engine flash state and env lookup"
 )]
-fn build_plan_candidates_with_env(
+fn build_plan_candidates_for_engine(
     shape: &ModelShape,
     default_config: &TrainConfig,
     budget_mib: u64,
     pinned: Pinned,
     lengths: Option<&LengthProfile>,
-    calibration: &HardwareCalibration,
+    calibration: Option<&HardwareCalibration>,
     effective_seqs: usize,
+    flash_default_on: bool,
+    coop_refused: bool,
     get_env: &dyn Fn(&str) -> Option<String>,
 ) -> Vec<PlanCandidate> {
     if effective_seqs == 0
@@ -348,7 +395,9 @@ fn build_plan_candidates_with_env(
             default_config.seq_len,
             default_config.checkpointing == Checkpointing::Blocks,
             default_est,
-            Some(calibration),
+            calibration,
+            flash_default_on,
+            coop_refused,
             get_env,
         ) else {
             return Vec::new();
@@ -410,7 +459,9 @@ fn build_plan_candidates_with_env(
                 default_config.seq_len,
                 checkpoint_blocks,
                 est,
-                Some(calibration),
+                calibration,
+                flash_default_on,
+                coop_refused,
                 get_env,
             ) else {
                 continue;
@@ -531,6 +582,8 @@ pub fn search_finetune_plan(
         .take()
         .ok_or("checkpoint weights unavailable for trial-step plan search")?;
 
+    let flash_default_on = base.engine.flash_coop_available();
+    let coop_refused = base.engine.coop_refused();
     let search_start = Instant::now();
     let fallback_plan = |cal: Option<&HardwareCalibration>| -> Result<PlanCandidate> {
         let est = plan::estimate_peak_mib(shape, default_config).peak_mib;
@@ -542,6 +595,8 @@ pub fn search_finetune_plan(
             default_config.checkpointing == Checkpointing::Blocks,
             est,
             cal,
+            flash_default_on,
+            coop_refused,
             &env_lookup,
         )
         .ok_or_else(|| unmet("invalid model dimensions for plan candidate"))
@@ -559,9 +614,11 @@ pub fn search_finetune_plan(
             trials,
         };
 
-    let calibration =
+    let calibration = if CalibrateMode::current() == CalibrateMode::Off {
+        None
+    } else {
         match calibrate_hardware(&base.ctx, &base.engine, &CalibrateOptions::default()) {
-            Ok(outcome) => outcome.calibration,
+            Ok(outcome) => Some(outcome.calibration),
             Err(err) => {
                 eprintln!(
                     "autotune-plan: hardware calibration failed ({err}); keeping default plan"
@@ -575,7 +632,8 @@ pub fn search_finetune_plan(
                     None,
                 ));
             }
-        };
+        }
+    };
 
     let effective_seqs = train_args
         .batch_size
@@ -588,14 +646,17 @@ pub fn search_finetune_plan(
         .unwrap_or(steps_per_epoch * train_args.epochs.max(1))
         .max(1);
 
-    let candidates = build_plan_candidates(
+    let candidates = build_plan_candidates_for_engine(
         shape,
         default_config,
         budget_mib,
         pinned,
         lengths,
-        &calibration,
+        calibration.as_ref(),
         effective_seqs,
+        flash_default_on,
+        coop_refused,
+        &env_lookup,
     );
     let default_candidate = match candidates.first().cloned() {
         Some(cand) => cand,
@@ -603,8 +664,8 @@ pub fn search_finetune_plan(
             let reason = format!("no candidate fits the {budget_mib} MiB budget");
             eprintln!("autotune-plan: skipping search ({reason}); keeping --force plan");
             return Ok((
-                skipped_report(reason, fallback_plan(Some(&calibration))?, Vec::new()),
-                Some(calibration),
+                skipped_report(reason, fallback_plan(calibration.as_ref())?, Vec::new()),
+                calibration,
             ));
         }
         None => return Err(unmet("no feasible default plan candidate available")),
@@ -617,7 +678,7 @@ pub fn search_finetune_plan(
         train_args.seed,
         crate::length_buckets_on(train_args, false),
     );
-    let default_trial = run_candidate_trial(
+    let default_trial = match run_candidate_trial(
         &base,
         &weights,
         &dataset,
@@ -625,7 +686,22 @@ pub fn search_finetune_plan(
         train_args,
         &default_candidate,
         budget_mib,
-    )?;
+    )? {
+        TrialRunOutcome::Measured(res) => res,
+        TrialRunOutcome::SkippedByScaler {
+            steps_done,
+            steps_skipped,
+        } => {
+            let reason = format!(
+                "loss scaler skipped {steps_skipped} timed step(s) on baseline plan ({steps_done} completed)"
+            );
+            eprintln!("autotune-plan: skipping search ({reason}); keeping default plan");
+            return Ok((
+                skipped_report(reason, default_candidate, Vec::new()),
+                calibration,
+            ));
+        }
+    };
 
     let remaining = candidates.len().saturating_sub(1);
     let remaining_budget = (clamped_budget - search_start.elapsed().as_secs_f64()).max(0.0);
@@ -639,7 +715,7 @@ pub fn search_finetune_plan(
         eprintln!("autotune-plan: skipping search ({reason}); keeping default plan");
         return Ok((
             skipped_report(reason, default_candidate, vec![default_trial]),
-            Some(calibration),
+            calibration,
         ));
     }
 
@@ -662,7 +738,7 @@ pub fn search_finetune_plan(
             cand,
             budget_mib,
         ) {
-            Ok(res) => {
+            Ok(TrialRunOutcome::Measured(res)) => {
                 eprintln!(
                     "autotune-plan: trial batch={} accum={} ckpt={} qkv={} gu={} flash={}/{} => {:.3}s/step, {} MiB (fits={})",
                     cand.batch_size,
@@ -677,6 +753,15 @@ pub fn search_finetune_plan(
                     res.fits_budget
                 );
                 trials.push(res);
+            }
+            Ok(TrialRunOutcome::SkippedByScaler {
+                steps_done,
+                steps_skipped,
+            }) => {
+                eprintln!(
+                    "autotune-plan: skipping candidate batch={} accum={} ckpt={}: loss scaler skipped {steps_skipped} timed step(s) ({steps_done} completed)",
+                    cand.batch_size, cand.grad_accum, cand.checkpoint_blocks
+                );
             }
             Err(err) => {
                 eprintln!(
@@ -712,7 +797,7 @@ pub fn search_finetune_plan(
             search_seconds: search_start.elapsed().as_secs_f64(),
             trials,
         },
-        Some(calibration),
+        calibration,
     ))
 }
 
@@ -724,6 +809,7 @@ struct TrialFlashGuard<'a> {
 
 impl Drop for TrialFlashGuard<'_> {
     fn drop(&mut self) {
+        self.engine.set_calibrated_attention(None);
         self.engine.set_flash_rows(self.was_rows);
         self.engine.set_flash_coop(self.was_coop);
     }
@@ -739,7 +825,7 @@ fn run_candidate_trial(
     train_args: &TrainArgs,
     candidate: &PlanCandidate,
     budget_mib: u64,
-) -> Result<CandidateTrialResult> {
+) -> Result<TrialRunOutcome> {
     let lora_on = train_args.train_modules.eq_ignore_ascii_case("lora");
     let meta = lora_on.then(|| ferrotensor_trainer::checkpoint::LoraMetadata {
         rank: train_args.lora_rank,
@@ -844,42 +930,68 @@ fn run_candidate_trial(
     let step_start = Instant::now();
     let mut micros_run = 0usize;
     let mut steps_done = 0usize;
+    let mut steps_skipped = 0usize;
     let mut tokens_seen = 0usize;
-    while micros_run < timed_max_micros && steps_done < TRIAL_TIMED_STEPS {
+    let mut cur_win_loss = 0.0f64;
+    let mut cur_win_tokens = 0usize;
+    let mut last_win_loss = 0.0f64;
+    let mut last_win_tokens = 0usize;
+    while micros_run < timed_max_micros && (steps_done + steps_skipped) < TRIAL_TIMED_STEPS {
         let Some(batch) = loader.next() else {
             break;
         };
         let stats = trainer.train_batch(&batch, &train_params)?;
         for s in stats {
             tokens_seen += s.tokens;
+            cur_win_loss += f64::from(s.loss) * (s.tokens as f64);
+            cur_win_tokens += s.tokens;
             if s.optimizer_step {
                 steps_done += 1;
+                last_win_loss = cur_win_loss;
+                last_win_tokens = cur_win_tokens;
+                cur_win_loss = 0.0;
+                cur_win_tokens = 0;
+            } else if s.grad_norm.is_some() {
+                steps_skipped += 1;
+                cur_win_loss = 0.0;
+                cur_win_tokens = 0;
             }
         }
         micros_run += 1;
     }
     base.ctx.try_synchronize()?;
-    if steps_done == 0 {
-        return Err(unmet(format!(
+    match classify_trial_steps(steps_done, steps_skipped) {
+        TrialStepVerdict::SkippedSteps {
+            steps_done,
+            steps_skipped,
+        } => Ok(TrialRunOutcome::SkippedByScaler {
+            steps_done,
+            steps_skipped,
+        }),
+        TrialStepVerdict::NoFullWindow => Err(unmet(format!(
             "autotune-plan candidate (batch_size={}, grad_accum={}) completed 0 optimizer steps (dataset produced no full batch)",
             candidate.batch_size, candidate.grad_accum
-        )));
+        ))),
+        TrialStepVerdict::Completed(done) => {
+            let elapsed = step_start.elapsed().as_secs_f64().max(1e-6);
+            let step_seconds = elapsed / done as f64;
+            let measured_peak_mib = base.ctx.memory().peak_total_bytes().div_ceil(MIB);
+            let last_step_loss = (last_win_loss / last_win_tokens.max(1) as f64) as f32;
+            Ok(TrialRunOutcome::Measured(CandidateTrialResult {
+                candidate: candidate.clone(),
+                step_seconds,
+                tokens_per_second: tokens_seen as f64 / elapsed,
+                measured_peak_mib,
+                fits_budget: measured_peak_mib <= budget_mib,
+                timed_tokens: tokens_seen,
+                last_step_loss,
+            }))
+        }
     }
-    let elapsed = step_start.elapsed().as_secs_f64().max(1e-6);
-    let step_seconds = elapsed / steps_done as f64;
-    let measured_peak_mib = base.ctx.memory().peak_total_bytes().div_ceil(MIB);
-
-    Ok(CandidateTrialResult {
-        candidate: candidate.clone(),
-        step_seconds,
-        tokens_per_second: tokens_seen as f64 / elapsed,
-        measured_peak_mib,
-        fits_budget: measured_peak_mib <= budget_mib,
-    })
 }
 
 #[cfg(test)]
-#[allow(clippy::expect_used)]
+#[allow(clippy::expect_used, clippy::panic)]
 mod tests {
     use super::*;
     use crate::plan::Precision;
@@ -899,6 +1011,8 @@ mod tests {
             flash_coop: true,
             flash_rows: 32,
             estimated_peak_mib: 2500,
+            forced_flash_rows: 0,
+            calibrated_attention: None,
         }
     }
 
@@ -915,20 +1029,43 @@ mod tests {
             checkpointing: Checkpointing::Off,
         };
         let cal = mock_calibration();
-        let cands = build_plan_candidates(
+        let cands = build_plan_candidates_for_engine(
             &shape,
             &default_cfg,
             16_000,
             Pinned::default(),
             None,
-            &cal,
+            Some(&cal),
             8,
+            true,
+            false,
+            &env_lookup,
         );
         assert!(cands.len() >= 4, "{cands:?}");
         for c in &cands {
             assert_eq!(c.batch_size * c.grad_accum, 8);
             assert!(c.estimated_peak_mib <= plan::usable_mib(16_000));
         }
+    }
+
+    #[test]
+    fn trial_step_classification_rejects_partial_or_full_scaler_skips() {
+        assert_eq!(classify_trial_steps(2, 0), TrialStepVerdict::Completed(2));
+        assert_eq!(
+            classify_trial_steps(1, 1),
+            TrialStepVerdict::SkippedSteps {
+                steps_done: 1,
+                steps_skipped: 1
+            }
+        );
+        assert_eq!(
+            classify_trial_steps(0, 2),
+            TrialStepVerdict::SkippedSteps {
+                steps_done: 0,
+                steps_skipped: 2
+            }
+        );
+        assert_eq!(classify_trial_steps(0, 0), TrialStepVerdict::NoFullWindow);
     }
 
     #[test]
@@ -951,6 +1088,8 @@ mod tests {
             tokens_per_second: 1000.0,
             measured_peak_mib: 3000,
             fits_budget: true,
+            timed_tokens: 0,
+            last_step_loss: 0.0,
         };
         let marginal = CandidateTrialResult {
             candidate: candidate(8, 1, false),
@@ -958,6 +1097,8 @@ mod tests {
             tokens_per_second: 1025.6,
             measured_peak_mib: 3500,
             fits_budget: true,
+            timed_tokens: 0,
+            last_step_loss: 0.0,
         };
         let (picked, pct) = select_winning_plan(
             &default,
@@ -974,6 +1115,8 @@ mod tests {
             tokens_per_second: 1111.1,
             measured_peak_mib: 5000,
             fits_budget: false,
+            timed_tokens: 0,
+            last_step_loss: 0.0,
         };
         let (picked, _) = select_winning_plan(
             &default,
@@ -989,6 +1132,8 @@ mod tests {
             tokens_per_second: 1052.6,
             measured_peak_mib: 2600,
             fits_budget: true,
+            timed_tokens: 0,
+            last_step_loss: 0.0,
         };
         let (picked, pct) = select_winning_plan(
             &default,
@@ -1005,6 +1150,8 @@ mod tests {
             tokens_per_second: 0.0,
             measured_peak_mib: 12_000,
             fits_budget: false,
+            timed_tokens: 0,
+            last_step_loss: 0.0,
         };
         let wrong_eff = CandidateTrialResult {
             candidate: candidate(1, 4, true),
@@ -1012,6 +1159,8 @@ mod tests {
             tokens_per_second: 900.0,
             measured_peak_mib: 2000,
             fits_budget: true,
+            timed_tokens: 0,
+            last_step_loss: 0.0,
         };
         let (picked, _) = select_winning_plan(
             &invalid_default,
@@ -1045,14 +1194,16 @@ mod tests {
             grad_accum: NonZeroUsize::new(2),
             ..Pinned::default()
         };
-        let cands = build_plan_candidates_with_env(
+        let cands = build_plan_candidates_for_engine(
             &shape,
             &default_cfg,
             16_000,
             pins,
             None,
-            &cal,
+            Some(&cal),
             8,
+            true,
+            false,
             &env_override,
         );
         assert!(!cands.is_empty());
@@ -1062,10 +1213,11 @@ mod tests {
             assert!(!c.fuse_qkv);
             assert!(c.fuse_gate_up);
             assert_eq!(c.flash_rows, 64);
+            assert_eq!(c.flash_choice().rows, 64);
         }
 
         // Non-dividing pin and overflowing ffn return empty.
-        assert!(build_plan_candidates_with_env(
+        assert!(build_plan_candidates_for_engine(
             &shape,
             &default_cfg,
             16_000,
@@ -1074,21 +1226,25 @@ mod tests {
                 ..Pinned::default()
             },
             None,
-            &cal,
+            Some(&cal),
             10,
+            true,
+            false,
             &|_| None,
         )
         .is_empty());
         let mut bad_shape = shape;
         bad_shape.ffn = 1usize << 31;
-        assert!(build_plan_candidates_with_env(
+        assert!(build_plan_candidates_for_engine(
             &bad_shape,
             &default_cfg,
             16_000,
             Pinned::default(),
             None,
-            &cal,
+            Some(&cal),
             8,
+            true,
+            false,
             &|_| None,
         )
         .is_empty());
@@ -1118,5 +1274,400 @@ mod tests {
         );
         assert_eq!(draw(8), draw(4));
         assert_eq!(draw(8), draw(1));
+    }
+
+    #[test]
+    fn plan_candidates_enforce_coop_refusal_and_shape_scoped_flash_rows() {
+        let shape = ModelShape::documented()[0].clone();
+        assert_eq!(shape.n_heads, 9);
+        let default_cfg = TrainConfig {
+            batch_size: 4,
+            grad_accum: 1,
+            seq_len: 256,
+            padded_len: 256,
+            lora_rank: 8,
+            precision: Precision::F16,
+            checkpointing: Checkpointing::Off,
+        };
+        let mut cal = mock_calibration();
+        cal.attention_fusion.flash_rows = 64;
+        cal.attention_fusion.flash_coop_preferred = Some(true);
+        cal.attention_fusion.buckets =
+            vec![ferrotensor_backend::calibrate::AttentionFusionBucket {
+                rows: 256,
+                attn_heads: 32,
+                flash_standard_us: 100.0,
+                flash_coop_32_us: Some(50.0),
+                flash_coop_64_us: Some(40.0),
+                winning_flash_rows: 64,
+                qkv_fused_us: 40.0,
+                qkv_separate_us: 60.0,
+                qkv_fused_wins: true,
+                gate_up_narrow: (3072, 40.0, 60.0),
+                gate_up_wide: (8192, 80.0, 100.0),
+                gate_up_xwide: None,
+                gate_up_max_fuse_width: 8192,
+                flash_spoilt: false,
+                qkv_spoilt: false,
+                gate_up_spoilt_widths: Vec::new(),
+            }];
+
+        let cands = build_plan_candidates_for_engine(
+            &shape,
+            &default_cfg,
+            16_000,
+            Pinned::default(),
+            None,
+            Some(&cal),
+            4,
+            true,
+            false,
+            &|_| None,
+        );
+        let b4 = cands
+            .iter()
+            .find(|c| c.batch_size == 4 && !c.checkpoint_blocks)
+            .expect("batch 4 candidate");
+        let b1 = cands
+            .iter()
+            .find(|c| c.batch_size == 1 && !c.checkpoint_blocks)
+            .expect("batch 1 candidate");
+        assert!(b4.flash_coop);
+        assert_eq!(b4.flash_rows, 64);
+        assert_eq!(b4.flash_choice().rows, 0);
+        assert!(b4.flash_choice().calibrated.is_some());
+        assert!(b1.flash_coop);
+        assert_eq!(b1.flash_rows, 0);
+        assert_eq!(b1.flash_choice().rows, 0);
+        assert!(b1.flash_choice().calibrated.is_some());
+
+        let env_force = |name: &str| match name {
+            FLASH_COOP_ENV => Some("1".to_owned()),
+            FLASH_ROWS_ENV => Some("64".to_owned()),
+            _ => None,
+        };
+        let refused = build_plan_candidates_for_engine(
+            &shape,
+            &default_cfg,
+            16_000,
+            Pinned::default(),
+            None,
+            Some(&cal),
+            4,
+            true,
+            true,
+            &env_force,
+        );
+        assert!(!refused.is_empty());
+        for c in &refused {
+            assert!(!c.flash_coop);
+            assert_eq!(c.flash_rows, 0);
+            assert_eq!(c.flash_choice().rows, 0);
+            assert!(c.flash_choice().calibrated.is_none());
+        }
+
+        let mut na_cal = cal;
+        na_cal.attention_fusion.flash_coop_preferred = None;
+        na_cal.attention_fusion.flash_rows = 0;
+        let na_on = build_plan_candidates_for_engine(
+            &shape,
+            &default_cfg,
+            16_000,
+            Pinned::default(),
+            None,
+            Some(&na_cal),
+            4,
+            true,
+            false,
+            &|_| None,
+        );
+        assert!(na_on.iter().all(|c| c.flash_coop));
+        let na_off = build_plan_candidates_for_engine(
+            &shape,
+            &default_cfg,
+            16_000,
+            Pinned::default(),
+            None,
+            Some(&na_cal),
+            4,
+            false,
+            false,
+            &|_| None,
+        );
+        assert!(na_off.iter().all(|c| !c.flash_coop));
+    }
+
+    fn write_tiny_llama_fixture(dir: &std::path::Path, norm: f32) {
+        const VOCAB: usize = 64;
+        const HIDDEN: usize = 32;
+        const HEADS: usize = 4;
+        const KV_HEADS: usize = 2;
+        const LAYERS: usize = 2;
+        const FFN: usize = 64;
+
+        let config = serde_json::json!({
+            "model_type": "llama",
+            "hidden_size": HIDDEN,
+            "intermediate_size": FFN,
+            "num_attention_heads": HEADS,
+            "num_key_value_heads": KV_HEADS,
+            "num_hidden_layers": LAYERS,
+            "vocab_size": VOCAB,
+            "rms_norm_eps": 1e-5,
+            "rope_theta": 10000.0,
+            "tie_word_embeddings": true,
+        });
+        std::fs::write(dir.join("config.json"), config.to_string()).expect("write config");
+
+        let pseudo_random = |n: usize, seed: u64, scale: f32| -> Vec<f32> {
+            let mut s = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
+            (0..n)
+                .map(|_| {
+                    s ^= s >> 12;
+                    s ^= s << 25;
+                    s ^= s >> 27;
+                    let u =
+                        (s.wrapping_mul(0x2545_F491_4F6C_DD1D) >> 40) as f32 / (1u64 << 24) as f32;
+                    (u * 2.0 - 1.0) * scale
+                })
+                .collect()
+        };
+
+        let kv = HIDDEN / HEADS * KV_HEADS;
+        let mut tensors: Vec<(String, Vec<usize>, Vec<f32>)> = Vec::new();
+        let mut seed = 1u64;
+        let mut add = |name: &str, shape: Vec<usize>, scale: f32| {
+            let n = shape.iter().product();
+            seed += 1;
+            let values = if scale == 0.0 {
+                vec![norm; n]
+            } else {
+                pseudo_random(n, seed, scale)
+            };
+            tensors.push((name.to_string(), shape, values));
+        };
+        add("model.embed_tokens.weight", vec![VOCAB, HIDDEN], 0.5);
+        for l in 0..LAYERS {
+            let p = format!("model.layers.{l}");
+            add(
+                &format!("{p}.self_attn.q_proj.weight"),
+                vec![HIDDEN, HIDDEN],
+                0.2,
+            );
+            add(
+                &format!("{p}.self_attn.k_proj.weight"),
+                vec![kv, HIDDEN],
+                0.2,
+            );
+            add(
+                &format!("{p}.self_attn.v_proj.weight"),
+                vec![kv, HIDDEN],
+                0.2,
+            );
+            add(
+                &format!("{p}.self_attn.o_proj.weight"),
+                vec![HIDDEN, HIDDEN],
+                0.2,
+            );
+            add(&format!("{p}.mlp.gate_proj.weight"), vec![FFN, HIDDEN], 0.2);
+            add(&format!("{p}.mlp.up_proj.weight"), vec![FFN, HIDDEN], 0.2);
+            add(&format!("{p}.mlp.down_proj.weight"), vec![HIDDEN, FFN], 0.2);
+            add(&format!("{p}.input_layernorm.weight"), vec![HIDDEN], 0.0);
+            add(
+                &format!("{p}.post_attention_layernorm.weight"),
+                vec![HIDDEN],
+                0.0,
+            );
+        }
+        add("model.norm.weight", vec![HIDDEN], 0.0);
+
+        let bytes: Vec<(String, Vec<usize>, Vec<u8>)> = tensors
+            .into_iter()
+            .map(|(n, s, v)| (n, s, v.iter().flat_map(|x| x.to_le_bytes()).collect()))
+            .collect();
+        let views: std::collections::HashMap<String, safetensors::tensor::TensorView<'_>> = bytes
+            .iter()
+            .map(|(n, s, b)| {
+                (
+                    n.clone(),
+                    safetensors::tensor::TensorView::new(safetensors::Dtype::F32, s.clone(), b)
+                        .expect("tensor view"),
+                )
+            })
+            .collect();
+        let data = safetensors::tensor::serialize(views, &None).expect("serialize");
+        std::fs::write(dir.join("model.safetensors"), data).expect("write weights");
+
+        let mut vocab = serde_json::Map::new();
+        for (id, tok) in ["<pad>", "<s>", "</s>", "<unk>"].iter().enumerate() {
+            vocab.insert((*tok).to_string(), serde_json::json!(id));
+        }
+        for id in 4..62 {
+            vocab.insert(format!("w{id}"), serde_json::json!(id));
+        }
+        let mut added = Vec::new();
+        for (id, tok) in [(62, "<|im_start|>"), (63, "<|im_end|>")] {
+            vocab.insert(tok.to_string(), serde_json::json!(id));
+            added.push(serde_json::json!({
+                "id": id, "content": tok, "single_word": false, "lstrip": false,
+                "rstrip": false, "normalized": false, "special": true
+            }));
+        }
+        let tokenizer = serde_json::json!({
+            "version": "1.0",
+            "truncation": null,
+            "padding": null,
+            "added_tokens": added,
+            "normalizer": null,
+            "pre_tokenizer": { "type": "Whitespace" },
+            "post_processor": null,
+            "decoder": null,
+            "model": { "type": "WordLevel", "vocab": vocab, "unk_token": "<unk>" }
+        });
+        std::fs::write(dir.join("tokenizer.json"), tokenizer.to_string()).expect("write tokenizer");
+    }
+
+    fn write_unequal_sft_jsonl(path: &std::path::Path, count: usize) {
+        let mut lines = String::new();
+        for i in 0..count {
+            let prompt_words: Vec<String> = (0..(1 + (i * 3) % 9))
+                .map(|j| format!("w{}", 4 + ((i + j) % 20)))
+                .collect();
+            let resp_words: Vec<String> = (0..(1 + (i * 5) % 7))
+                .map(|j| format!("w{}", 25 + ((i + j) % 20)))
+                .collect();
+            let row = serde_json::json!({
+                "prompt": prompt_words.join(" "),
+                "response": resp_words.join(" "),
+            });
+            lines.push_str(&row.to_string());
+            lines.push('\n');
+        }
+        std::fs::write(path, lines).expect("write sft jsonl");
+    }
+
+    #[test]
+    #[ignore = "needs a GPU or lavapipe; run with --ignored --test-threads=1"]
+    fn run_candidate_trial_matches_across_batch_sizes_and_handles_skipped_steps() {
+        use clap::Parser;
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos());
+        let tmp = std::env::temp_dir().join(format!(
+            "ferrotensor-autotune-trial-{}-{nanos}",
+            std::process::id()
+        ));
+        let model_ok = tmp.join("model-ok");
+        let model_ovf = tmp.join("model-ovf");
+        std::fs::create_dir_all(&model_ok).expect("mkdir ok");
+        std::fs::create_dir_all(&model_ovf).expect("mkdir ovf");
+        write_tiny_llama_fixture(&model_ok, 1.0);
+        write_tiny_llama_fixture(&model_ovf, 1.0e20);
+
+        let data_path = tmp.join("train.jsonl");
+        write_unequal_sft_jsonl(&data_path, 16);
+
+        let parse_train = |model_dir: &std::path::Path| -> TrainArgs {
+            let cli = crate::Cli::try_parse_from([
+                "ferrotensor",
+                "train",
+                "--model",
+                model_dir.to_str().expect("utf8"),
+                "--data",
+                data_path.to_str().expect("utf8"),
+                "--out",
+                tmp.join("out").to_str().expect("utf8"),
+                "--seq-len",
+                "64",
+                "--lora-rank",
+                "4",
+                "--batch-size",
+                "2",
+                "--grad-accum",
+                "2",
+                "--max-steps",
+                "10",
+                "--seed",
+                "7",
+            ])
+            .expect("parse train args");
+            match cli.command {
+                crate::Command::Train(t) => *t,
+                _ => panic!("expected train command"),
+            }
+        };
+
+        let train_args = parse_train(&model_ok);
+        let base = pollster::block_on(crate::load_base(&train_args.model, KernelTiming::Off))
+            .expect("load base");
+        let dataset = crate::load_dataset(&train_args.data, &base.tokenizer, &base.config)
+            .expect("load dataset");
+        let weights = base.weights.take().expect("weights");
+        let trial_indices =
+            trial_sequence_indices(&dataset, 4, 1 + TRIAL_TIMED_STEPS, train_args.seed, true);
+
+        let mut cand_b1 = candidate(1, 4, false);
+        cand_b1.flash_coop = false;
+        cand_b1.flash_rows = 0;
+        let mut cand_b2 = candidate(2, 2, false);
+        cand_b2.flash_coop = false;
+        cand_b2.flash_rows = 0;
+
+        let TrialRunOutcome::Measured(res1) = run_candidate_trial(
+            &base,
+            &weights,
+            &dataset,
+            &trial_indices,
+            &train_args,
+            &cand_b1,
+            8192,
+        )
+        .expect("trial batch 1") else {
+            panic!("expected measured result for batch 1");
+        };
+        let TrialRunOutcome::Measured(res2) = run_candidate_trial(
+            &base,
+            &weights,
+            &dataset,
+            &trial_indices,
+            &train_args,
+            &cand_b2,
+            8192,
+        )
+        .expect("trial batch 2") else {
+            panic!("expected measured result for batch 2");
+        };
+        assert!(res1.step_seconds > 0.0 && res2.step_seconds > 0.0);
+        assert!(res1.timed_tokens > 0);
+        assert_eq!(res1.timed_tokens, res2.timed_tokens);
+        assert!(
+            (res1.last_step_loss - res2.last_step_loss).abs() <= 1e-4,
+            "batch 1 loss {} vs batch 2 loss {} must match on identical sequences",
+            res1.last_step_loss,
+            res2.last_step_loss
+        );
+
+        let ovf_args = parse_train(&model_ovf);
+        let ovf_base = pollster::block_on(crate::load_base(&ovf_args.model, KernelTiming::Off))
+            .expect("load ovf base");
+        let ovf_weights = ovf_base.weights.take().expect("ovf weights");
+        let ovf_outcome = run_candidate_trial(
+            &ovf_base,
+            &ovf_weights,
+            &dataset,
+            &trial_indices,
+            &ovf_args,
+            &cand_b2,
+            8192,
+        )
+        .expect("skipped steps must not error blaming the dataset");
+        assert_eq!(
+            ovf_outcome,
+            TrialRunOutcome::SkippedByScaler {
+                steps_done: 0,
+                steps_skipped: TRIAL_TIMED_STEPS
+            }
+        );
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }
