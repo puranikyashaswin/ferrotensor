@@ -699,11 +699,13 @@ fn parse_vm_stat_free_mib(text: &str) -> std::result::Result<u64, String> {
     Ok(pages * page / MIB)
 }
 
-/// Free memory of a discrete GPU whose Linux driver reports it (amdgpu) under
-/// `cards`: that of the card at `bus_id`, so an integrated GPU's small share
-/// beside it does not count, or the smallest of the cards when none is known to
-/// be that one.
+/// Free memory of a discrete GPU whose Linux driver reports it (amdgpu): that
+/// of the card at `bus_id` under `cards`. Another card's figure is never taken,
+/// since it says nothing about the memory of this one.
 fn driver_free_mib(cards: &Path, bus_id: &str) -> std::result::Result<u64, String> {
+    if bus_id.is_empty() {
+        return Err("the graphics API gives no PCI address for this GPU".into());
+    }
     let bytes = |path: &Path| -> std::result::Result<u64, String> {
         std::fs::read_to_string(path)
             .map_err(|e| format!("{}: {e}", path.display()))?
@@ -712,13 +714,12 @@ fn driver_free_mib(cards: &Path, bus_id: &str) -> std::result::Result<u64, Strin
             .map_err(|e| format!("{}: {e}", path.display()))
     };
     let at_bus_id = |device: &Path| {
-        !bus_id.is_empty()
-            && std::fs::read_to_string(device.join("uevent")).is_ok_and(|uevent| {
-                uevent
-                    .lines()
-                    .filter_map(|line| line.strip_prefix("PCI_SLOT_NAME="))
-                    .any(|slot| slot.eq_ignore_ascii_case(bus_id))
-            })
+        std::fs::read_to_string(device.join("uevent")).is_ok_and(|uevent| {
+            uevent
+                .lines()
+                .filter_map(|line| line.strip_prefix("PCI_SLOT_NAME="))
+                .any(|slot| slot.eq_ignore_ascii_case(bus_id))
+        })
     };
     let listed = std::fs::read_dir(cards).map_err(|e| {
         format!(
@@ -726,25 +727,25 @@ fn driver_free_mib(cards: &Path, bus_id: &str) -> std::result::Result<u64, Strin
             cards.display()
         )
     })?;
-    let mut smallest: Option<u64> = None;
     for card in listed {
         let device = card
             .map_err(|e| format!("{}: {e}", cards.display()))?
             .path()
             .join("device");
+        if !at_bus_id(&device) {
+            continue;
+        }
         let total = device.join("mem_info_vram_total");
         let used = device.join("mem_info_vram_used");
-        if total.exists() && used.exists() {
-            let free = bytes(&total)?.saturating_sub(bytes(&used)?);
-            if at_bus_id(&device) {
-                return Ok(free / MIB);
-            }
-            smallest = Some(smallest.map_or(free, |s| s.min(free)));
+        if !total.exists() || !used.exists() {
+            return Err("this GPU's driver does not report its free memory".into());
         }
+        return Ok(bytes(&total)?.saturating_sub(bytes(&used)?) / MIB);
     }
-    smallest
-        .map(|free| free / MIB)
-        .ok_or_else(|| "this GPU's driver does not report its free memory".into())
+    Err(format!(
+        "no card under {} has this GPU's PCI address {bus_id}",
+        cards.display()
+    ))
 }
 
 /// The batches per pass worth trying, largest first: for every count of passes

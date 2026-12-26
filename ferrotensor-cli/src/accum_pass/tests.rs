@@ -358,7 +358,7 @@ fn a_budget_given_bounds_the_free_memory_and_the_reverse() {
 }
 
 /// An integrated GPU's small share beside a card: the card at the adapter's bus
-/// id is read, and the smallest of them when the id is unknown.
+/// id is read, and never another one in its place.
 #[test]
 fn the_driver_reading_is_of_the_card_the_run_uses() {
     let cards = std::env::temp_dir().join(format!("ft-pack-drm-{}", std::process::id()));
@@ -379,10 +379,20 @@ fn the_driver_reading_is_of_the_card_the_run_uses() {
     let read = |bus_id| driver_free_mib(&cards, bus_id);
     assert_eq!(read("0000:03:00.0"), Ok(16000));
     assert_eq!(read("0000:0B:00.0"), Ok(412));
-    assert_eq!(read(""), Ok(412));
-    assert_eq!(read("0000:07:00.0"), Ok(412));
+    // A card of the run that the driver does not list, or has no address.
+    assert!(read("0000:07:00.0").is_err());
+    assert!(read("").is_err());
+    // A card at its address that does not report its memory, as an Intel card
+    // does not, beside one that does.
+    let silent = cards.join("card2").join("device");
+    std::fs::create_dir_all(&silent).expect("a card directory");
+    std::fs::write(silent.join("uevent"), "PCI_SLOT_NAME=0000:07:00.0\n").expect("a sysfs file");
+    assert_eq!(
+        read("0000:07:00.0"),
+        Err("this GPU's driver does not report its free memory".into())
+    );
     std::fs::remove_dir_all(&cards).expect("remove the cards");
-    assert!(driver_free_mib(&cards, "").is_err());
+    assert!(driver_free_mib(&cards, "0000:03:00.0").is_err());
 }
 
 #[test]
