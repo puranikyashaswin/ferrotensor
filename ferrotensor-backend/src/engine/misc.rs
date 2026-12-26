@@ -47,9 +47,11 @@ impl ComputeEngine {
     ) {
         let dim = weight.shape[0];
         let seq_len = input.shape[input.shape.len() - 1];
+        let store = self.store(&[input, out], &[weight, bias]);
         let params = uniform(ctx, bytemuck::cast_slice(&[dim as u32, seq_len as u32]));
-        self.run(
+        self.run_act(
             ctx,
+            store,
             &self.conv1d,
             &[
                 (0, input.buffer()),
@@ -58,6 +60,7 @@ impl ComputeEngine {
                 (3, bias.buffer()),
                 (4, &params),
             ],
+            None,
             groups64(dim * seq_len),
         );
     }
@@ -79,9 +82,14 @@ impl ComputeEngine {
     ) {
         let dim = weight.shape[0];
         let seq_len = input.shape[input.shape.len() - 1];
+        let store = self.store(
+            &[input, grad_out, grad_input],
+            &[weight, grad_weight, grad_bias],
+        );
         let params = uniform(ctx, bytemuck::cast_slice(&[dim as u32, seq_len as u32]));
-        self.run(
+        self.run_act(
             ctx,
+            store,
             &self.conv1d_bw,
             &[
                 (0, input.buffer()),
@@ -92,6 +100,7 @@ impl ComputeEngine {
                 (5, grad_bias.buffer()),
                 (6, &params),
             ],
+            None,
             grid(dim as u32),
         );
     }

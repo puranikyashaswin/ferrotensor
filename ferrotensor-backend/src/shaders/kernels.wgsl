@@ -963,9 +963,9 @@ fn affine_dequantize(@builtin(global_invocation_id) global_id: vec3<u32>,
 }
 
 // --- 14. Conv1D (Width 3) ---
-@group(0) @binding(0) var<storage, read> conv_in: array<f32>;
+@group(0) @binding(0) var<storage, read> conv_in: array<ACT>;
 @group(0) @binding(1) var<storage, read> conv_weight: array<f32>; // [dim, kernel_size]
-@group(0) @binding(2) var<storage, read_write> conv_out: array<f32>;
+@group(0) @binding(2) var<storage, read_write> conv_out: array<ACT>;
 @group(0) @binding(3) var<storage, read> conv_bias_v: array<f32>;
 
 struct ConvParams {
@@ -990,12 +990,12 @@ fn conv1d(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_workgroups
     for (var k = 0u; k < 3u; k = k + 1u) {
         let i = s + k;
         if (i >= 1u && i - 1u < conv_p.seq_len) {
-            let in_val = conv_in[d * conv_p.seq_len + (i - 1u)];
+            let in_val = act_load(conv_in[d * conv_p.seq_len + (i - 1u)]);
             res = res + in_val * conv_weight[d * 3u + k];
         }
     }
     
-    conv_out[idx] = res;
+    conv_out[idx] = act_store(res);
 }
 
 // Conv1D backward, one 256-thread workgroup per channel so loads/stores along
@@ -1003,10 +1003,10 @@ fn conv1d(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_workgroups
 // out[d, s] = b[d] + sum_k w[d, k] * x[d, s + k - 1]:
 // gx[d, s] = sum_k g[d, s + 1 - k] * w[d, k],
 // gw[d, k] = sum_s g[d, s] * x[d, s + k - 1], gb[d] = sum_s g[d, s].
-@group(0) @binding(0) var<storage, read> convb_x: array<f32>;
+@group(0) @binding(0) var<storage, read> convb_x: array<ACT>;
 @group(0) @binding(1) var<storage, read> convb_w: array<f32>;
-@group(0) @binding(2) var<storage, read> convb_g: array<f32>;
-@group(0) @binding(3) var<storage, read_write> convb_gx: array<f32>;
+@group(0) @binding(2) var<storage, read> convb_g: array<ACT>;
+@group(0) @binding(3) var<storage, read_write> convb_gx: array<ACT>;
 @group(0) @binding(4) var<storage, read_write> convb_gw: array<f32>;
 @group(0) @binding(5) var<storage, read_write> convb_gb: array<f32>;
 @group(0) @binding(6) var<uniform> convb_p: ConvParams;
@@ -1027,19 +1027,19 @@ fn conv1d_backward(@builtin(local_invocation_index) lid: u32, @builtin(workgroup
     var gw2 = 0.0;
     var gb = 0.0;
     for (var s = lid; s < len; s += ROW_WG) {
-        let g = convb_g[off + s];
+        let g = act_load(convb_g[off + s]);
         gb += g;
         var gx = g * w1;
-        gw1 += g * convb_x[off + s];
+        gw1 += g * act_load(convb_x[off + s]);
         if (s > 0u) {
-            gw0 += g * convb_x[off + s - 1u];
-            gx += convb_g[off + s - 1u] * w2;
+            gw0 += g * act_load(convb_x[off + s - 1u]);
+            gx += act_load(convb_g[off + s - 1u]) * w2;
         }
         if (s + 1u < len) {
-            gw2 += g * convb_x[off + s + 1u];
-            gx += convb_g[off + s + 1u] * w0;
+            gw2 += g * act_load(convb_x[off + s + 1u]);
+            gx += act_load(convb_g[off + s + 1u]) * w0;
         }
-        convb_gx[off + s] = gx;
+        convb_gx[off + s] = act_store(gx);
     }
     let total_gw0 = row_sum(lid, gw0);
     let total_gw1 = row_sum(lid, gw1);

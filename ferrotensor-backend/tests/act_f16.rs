@@ -823,6 +823,70 @@ impl Cases<'_> {
         self.check_f32("masked_cross_entropy", &losses, &row_losses, &|_| 1e-5);
     }
 
+    /// The depthwise convolution over channels longer than a workgroup, and
+    /// its backward pass.
+    fn convolutions(&mut self) {
+        const DIM: usize = 5;
+        const SEQ: usize = 517;
+        const SHAPE: [usize; 2] = [DIM, SEQ];
+
+        let weight = values(DIM * 3, 27);
+        let bias = values(DIM, 28);
+        let tweight = UnifiedTensor::new(self.ctx, &weight, &[DIM, 3]);
+        let tbias = UnifiedTensor::new(self.ctx, &bias, &[DIM]);
+        let w = |d: usize, k: usize| f64::from(weight[d * 3 + k]);
+        let (x, grad) = (small(DIM * SEQ, 29), small(DIM * SEQ, 30));
+        let (tx, tgrad) = (self.act(&x, &SHAPE), self.act(&grad, &SHAPE));
+        let (x, grad) = (loaded(&x), loaded(&grad));
+        let (x, grad): (&[f64], &[f64]) = (&x, &grad);
+        // Element s + k - 1 of a channel, where there is one.
+        let around = |v: &[f64], d: usize, s: usize, k: usize| -> f64 {
+            (s + k)
+                .checked_sub(1)
+                .filter(|&at| at < SEQ)
+                .map_or(0.0, |at| v[d * SEQ + at])
+        };
+
+        let out = self.out(&SHAPE);
+        self.engine.conv1d(self.ctx, &tx, &tweight, &tbias, &out);
+        let terms = |i: usize| {
+            let (d, s) = (i / SEQ, i % SEQ);
+            (0..3).map(move |k| around(x, d, s, k) * w(d, k))
+        };
+        let want: Vec<f64> = (0..DIM * SEQ)
+            .map(|i| f64::from(bias[i / SEQ]) + terms(i).sum::<f64>())
+            .collect();
+        let near = |i: usize| {
+            (f64::from(bias[i / SEQ]).abs() + terms(i).map(f64::abs).sum::<f64>()) * 1e-6
+        };
+        self.check("conv1d", &out, &want, Bound::Near(&near));
+
+        let gx = self.out(&SHAPE);
+        let gw = UnifiedTensor::empty(self.ctx, &[DIM, 3]);
+        let gb = UnifiedTensor::empty(self.ctx, &[DIM]);
+        self.engine
+            .conv1d_backward(self.ctx, &tx, &tweight, &tgrad, &gx, &gw, &gb);
+        // gx[d, s] = sum over k of g[d, s + 1 - k] * w[d, k].
+        let into = |i: usize| {
+            let (d, s) = (i / SEQ, i % SEQ);
+            (0..3).map(move |k| around(grad, d, s, 2 - k) * w(d, k))
+        };
+        let want: Vec<f64> = (0..DIM * SEQ).map(|i| into(i).sum()).collect();
+        let near = |i: usize| into(i).map(f64::abs).sum::<f64>() * 1e-6;
+        self.check("conv1d_backward", &gx, &want, Bound::Near(&near));
+        let weight_terms = |i: usize| {
+            let (d, k) = (i / 3, i % 3);
+            (0..SEQ).map(move |s| grad[d * SEQ + s] * around(x, d, s, k))
+        };
+        let want: Vec<f64> = (0..DIM * 3).map(|i| weight_terms(i).sum()).collect();
+        let near = |i: usize| weight_terms(i).map(f64::abs).sum::<f64>() * 1e-5;
+        self.check_f32("conv1d_backward", &gw, &want, &near);
+        let channel = |d: usize| grad[d * SEQ..(d + 1) * SEQ].iter();
+        let want: Vec<f64> = (0..DIM).map(|d| channel(d).sum()).collect();
+        let near = |d: usize| channel(d).map(|g| g.abs()).sum::<f64>() * 1e-5;
+        self.check_f32("conv1d_backward", &gb, &want, &near);
+    }
+
     fn exp_gates(&mut self) {
         const HEADS: usize = 5;
         const SHAPE: [usize; 2] = [207, HEADS];
@@ -894,6 +958,7 @@ fn f16_kernels_match_the_host_reference() {
         cases.norms();
         cases.norm_gradients();
         cases.softmax_and_losses();
+        cases.convolutions();
         cases.exp_gates();
         assert!(engine.act16_module_built());
         assert!(
