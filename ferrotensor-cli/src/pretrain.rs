@@ -15,6 +15,7 @@ use clap::{Args, ValueEnum};
 use ferrotensor_autograd::{is_muon_param, AdamW, Muon, Optimizer, Tensor};
 use ferrotensor_backend::adapters::AdapterReport;
 use ferrotensor_backend::par::try_map;
+use ferrotensor_backend::q8::packed_words;
 use ferrotensor_backend::ComputeEngine;
 use ferrotensor_loader::tokenizer::{
     byte_level_tokenizer_json, train_byte_level_bpe, with_chatml_tokens, BpeCorpus, Tokenizer,
@@ -28,8 +29,8 @@ use ferrotensor_trainer::data::{
 use ferrotensor_trainer::merge::MERGED_WEIGHTS_FILE;
 use ferrotensor_trainer::pretrain::{write_hf_weights, write_random_llama, LlamaSize};
 use std::collections::HashMap;
-use std::fs::{self, File};
-use std::io::{BufRead as _, BufReader, BufWriter, Write as _};
+use std::fs::{self, File, OpenOptions};
+use std::io::{BufRead as _, BufReader, BufWriter, Read as _, Seek as _, SeekFrom, Write as _};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Instant;
@@ -76,6 +77,11 @@ const CHATML_TOKEN_COUNT: usize = 2;
 /// chat rows.
 const LOSS_MASK_FILE: &str = "loss_mask.bin";
 
+/// Files of `--out` with the tokens `--held-out` keeps from training and, for
+/// chat rows, their mask bytes.
+const HELD_OUT_FILE: &str = "held_out.bin";
+const HELD_OUT_MASK_FILE: &str = "held_out_mask.bin";
+
 /// Which optimizer updates the weights.
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq, ValueEnum, serde::Serialize)]
 #[serde(rename_all = "lowercase")]
@@ -113,6 +119,13 @@ pub(crate) enum Precision {
     #[value(name = "f16-mixed")]
     #[serde(rename = "f16-mixed")]
     F16Mixed,
+    /// f32 master weights, optimizer state, gradients and activations. The
+    /// forward and backward read an int8 copy of each trained weight matrix,
+    /// one f16 scale per 32 codes, redrawn by stochastic rounding every
+    /// optimizer step.
+    #[value(name = "q8-train")]
+    #[serde(rename = "q8-train")]
+    Q8Train,
 }
 
 impl Precision {
@@ -121,6 +134,7 @@ impl Precision {
         match self {
             Self::F32 => "f32",
             Self::F16Mixed => "f16-mixed",
+            Self::Q8Train => "q8-train",
         }
     }
 }
@@ -327,9 +341,24 @@ pub struct PretrainArgs {
     /// on an f16 copy of each projection weight (the copy is refreshed after
     /// every optimizer step), accumulates in f32 everywhere and scales the
     /// loss dynamically: a step with a non-finite gradient is skipped and the
-    /// scale halves. --resume needs the precision of the first run.
+    /// scale halves. `q8-train` also keeps f32 masters and runs the matmuls on
+    /// an int8 copy of each weight matrix, redrawn by stochastic rounding
+    /// every optimizer step from --seed, without loss scaling. --resume needs
+    /// the precision of the first run.
     #[arg(long, value_enum, default_value_t = Precision::F32)]
     precision: Precision,
+    /// Keep this fraction of the text (above 0, below 1), taken from its end,
+    /// out of training, and report the loss on it before training, every
+    /// --eval-every steps and at the end. --resume needs the same value.
+    #[arg(long, value_name = "FRACTION", allow_negative_numbers = true)]
+    held_out: Option<f32>,
+    /// Report the held-out loss every N optimizer steps too (0: only before
+    /// and after training).
+    #[arg(long, value_name = "N", default_value_t = 0, requires = "held_out")]
+    eval_every: usize,
+    /// Score at most this many held-out windows of --seq-len tokens.
+    #[arg(long, value_name = "N", default_value_t = 64, requires = "held_out")]
+    eval_samples: usize,
     /// Log every N optimizer steps.
     #[arg(long, default_value_t = 50)]
     log_every: usize,
@@ -768,7 +797,7 @@ pub(crate) fn vocab_for(
 // Every value has an f32 weight and an f32 gradient (8 bytes) and AdamW's two f32 moments (8
 // bytes); Muon keeps one moment (4 bytes) for each block projection, as [`is_muon_param`] selects
 // them. `--precision f16-mixed` adds an f16 copy (2 bytes) of each block projection and of the
-// output head.
+// output head, and `--precision q8-train` an int8 copy of each with its block scales.
 pub(crate) fn training_floor_bytes(
     size: &LlamaSize,
     optimizer: OptimizerKind,
@@ -784,13 +813,14 @@ pub(crate) fn training_floor_bytes(
             } else {
                 8
             };
-            let half_copy =
-                if precision == Precision::F16Mixed && (projection || name == "lm_head.weight") {
-                    2
-                } else {
-                    0
-                };
-            values * (8 + moments + half_copy)
+            let weight_matrix = projection || name == "lm_head.weight";
+            let copy = match (precision, shape.as_slice()) {
+                (Precision::F16Mixed, _) if weight_matrix => values * 2,
+                // Shapes are [out, in], and the codes run along the inputs.
+                (Precision::Q8Train, &[out, k]) if weight_matrix => packed_words(k, out) as u64 * 4,
+                _ => 0,
+            };
+            values * (8 + moments) + copy
         })
         .sum()
 }
@@ -1024,11 +1054,13 @@ fn train_args(args: &PretrainArgs, seq_len: usize, settings: &Settings) -> Train
         train_modules: "full".to_string(),
         log_every: args.log_every,
         save_every: args.save_every,
-        eval_data: None,
-        eval_every: 0,
+        eval_data: args.held_out.map(|_| args.out.join(HELD_OUT_FILE)),
+        eval_loss_mask: (args.held_out.is_some() && args.mode == Some(DataMode::Rows))
+            .then(|| args.out.join(HELD_OUT_MASK_FILE)),
+        eval_every: args.eval_every,
         keep_best: false,
         patience: None,
-        eval_samples: 64,
+        eval_samples: args.eval_samples,
         seed: args.seed,
         sample_prompt: None,
         lite: false,
@@ -1065,6 +1097,13 @@ fn check_memory(args: &PretrainArgs, size: &LlamaSize, seq_len: usize) -> Result
 /// trains, and exports the trained weights as `model.safetensors`.
 pub async fn run(mut args: PretrainArgs) -> Result<()> {
     check_adam_beta2(args.adam_beta2)?;
+    if let Some(fraction) = args.held_out {
+        if !(fraction > 0.0 && fraction < 1.0) {
+            return Err(unmet(format!(
+                "--held-out must be above 0 and below 1, got {fraction}"
+            )));
+        }
+    }
     // Everything up to the memory decision comes from the flags alone.
     let flag_size = model_size(&args, DataMode::Text)?;
     let seq_len = args.seq_len.unwrap_or(args.context);
@@ -1120,6 +1159,7 @@ pub async fn run(mut args: PretrainArgs) -> Result<()> {
         eprintln!("{note}");
     }
     tokenize_corpus(&args, &size)?;
+    hold_out(&args, seq_len)?;
 
     let summary = train(train_args(&args, seq_len, &settings)).await.map_err(
         |e| -> Box<dyn std::error::Error> {
@@ -1249,6 +1289,63 @@ fn tokenize_corpus(args: &PretrainArgs, size: &LlamaSize) -> Result<()> {
         tokens_path.display()
     );
     Ok(())
+}
+
+/// Under `--held-out`, moves the last part of the tokens [`tokenize_corpus`]
+/// wrote (and of their mask, for chat rows) into the files evaluation reads,
+/// so training never sees it.
+///
+/// # Errors
+///
+/// An exit-code-2 error when either part is shorter than one window of
+/// `seq_len` tokens, or when a resume does not hold out what the first run
+/// did.
+fn hold_out(args: &PretrainArgs, seq_len: usize) -> Result<()> {
+    let held_path = args.out.join(HELD_OUT_FILE);
+    let Some(fraction) = args.held_out else {
+        if args.resume && held_path.exists() {
+            return Err(unmet(format!(
+                "{} holds text the first run kept out of training; resume with its --held-out",
+                held_path.display()
+            )));
+        }
+        return Ok(());
+    };
+    let tokens_path = args.out.join("tokens.bin");
+    let total = fs::metadata(&tokens_path)?.len() / 4;
+    let held = (total as f64 * f64::from(fraction)) as u64;
+    let kept = total - held;
+    if held.min(kept) < seq_len as u64 {
+        return Err(unmet(format!(
+            "--held-out {fraction} leaves {kept} tokens to train on and holds out {held}; \
+             both need at least --seq-len {seq_len}"
+        )));
+    }
+    if args.resume && !fs::metadata(&held_path).is_ok_and(|m| m.len() == held * 4) {
+        return Err(unmet(format!(
+            "the first run did not hold out these {held} tokens in {}; \
+             resume with its --held-out and --data",
+            held_path.display()
+        )));
+    }
+    move_tail(&tokens_path, kept * 4, &held_path)?;
+    if args.mode == Some(DataMode::Rows) {
+        let mask_path = args.out.join(LOSS_MASK_FILE);
+        move_tail(&mask_path, kept, &args.out.join(HELD_OUT_MASK_FILE))?;
+    }
+    eprintln!("held out: the last {held} of {total} tokens, not trained on");
+    Ok(())
+}
+
+/// Writes the bytes of `from` past the first `keep` to `to` and cuts `from`
+/// to `keep` bytes.
+fn move_tail(from: &Path, keep: u64, to: &Path) -> std::io::Result<()> {
+    let mut file = OpenOptions::new().read(true).write(true).open(from)?;
+    file.seek(SeekFrom::Start(keep))?;
+    let mut tail = Vec::new();
+    file.read_to_end(&mut tail)?;
+    fs::write(to, tail)?;
+    file.set_len(keep)
 }
 
 /// Adds the words of `row` to `corpus`, as the encoder meets them: each turn is the segment

@@ -44,6 +44,7 @@ mod reply_text;
 mod serve;
 mod speculate;
 
+use clap::builder::TypedValueParser as _;
 use clap::{Args, CommandFactory, FromArgMatches, Parser, Subcommand, ValueEnum};
 use ferrotensor_autograd::{no_grad, OptimizerLoad, WarmupCosineScheduler};
 use ferrotensor_backend::q4::Q4Group;
@@ -539,9 +540,13 @@ struct TrainArgs {
     /// The optimizer; `pretrain` sets it, every other command uses AdamW.
     #[arg(skip)]
     optimizer: pretrain::OptimizerKind,
-    /// The number format of the matmuls; `pretrain` sets it, every other
-    /// command trains in f32.
-    #[arg(skip)]
+    /// Number format of the matmuls that train. `q8-train` keeps f32 master
+    /// weights and optimizer state and runs the matmuls of the trained weight
+    /// matrices on int8 copies, redrawn by stochastic rounding every
+    /// optimizer step from --seed. With --train-modules lora the frozen base
+    /// is quantized to int8 once, as --q8-weights does, and the adapters stay
+    /// f32. A resume must pass the same value.
+    #[arg(long, value_name = "FORMAT", default_value = "f32", value_parser = train_precision())]
     precision: pretrain::Precision,
     /// LoRA rank.
     #[arg(long, default_value_t = 8)]
@@ -601,6 +606,10 @@ struct TrainArgs {
     /// --eval-every steps).
     #[arg(long, value_name = "FILE")]
     eval_data: Option<PathBuf>,
+    /// The loss mask of --eval-data when it is pre-encoded tokens; `pretrain`
+    /// sets it for the chat rows it holds out.
+    #[arg(skip)]
+    eval_loss_mask: Option<PathBuf>,
     /// Evaluate on --eval-data every N optimizer steps (0 = start and end only).
     #[arg(long, default_value_t = 0)]
     eval_every: usize,
@@ -2562,6 +2571,17 @@ struct Q8Record {
     tensors: usize,
 }
 
+/// The int8 copies of a `--precision q8-train` run that trains base weights.
+#[derive(serde::Serialize, Debug, Clone, PartialEq, Eq)]
+struct Int8Record {
+    /// Weight matrices read as int8.
+    tensors: usize,
+    /// Bytes of the copies, codes and block scales.
+    copy_bytes: u64,
+    /// Bytes of their f32 masters; f16 copies would take half.
+    master_bytes: u64,
+}
+
 /// What `train --json` prints at the end of a run. A loss that was never
 /// measured is NaN, which serializes as null.
 #[derive(serde::Serialize, Debug)]
@@ -2583,6 +2603,10 @@ struct TrainSummary {
     /// The base weights stored at 8 bits; left out without `--q8-weights`.
     #[serde(skip_serializing_if = "Option::is_none")]
     q8_weights: Option<Q8Record>,
+    /// The int8 copies of the trained weights; left out unless
+    /// `--precision q8-train` trained base weights.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    int8_copies: Option<Int8Record>,
     /// The dynamic loss scaler; left out unless matmuls ran on f16
     /// cooperative matrices.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -2654,6 +2678,50 @@ struct LossScalerRecord {
     f16_overflows: u64,
 }
 
+/// `--precision` of `train` and `finetune`; `pretrain` has its own, which
+/// also takes `f16-mixed`.
+fn train_precision() -> impl clap::builder::TypedValueParser<Value = pretrain::Precision> {
+    clap::builder::PossibleValuesParser::new(["f32", "q8-train"]).map(|name| match name.as_str() {
+        "q8-train" => pretrain::Precision::Q8Train,
+        _ => pretrain::Precision::F32,
+    })
+}
+
+/// What `--precision q8-train` asks of the other flags. Under LoRA the frozen
+/// base is quantized once, so the run loads it as `--q8-weights` does;
+/// otherwise the trained weights get int8 copies of their f32 masters.
+///
+/// # Errors
+///
+/// An exit-code-2 error for `--task dpo` and for a weight format that
+/// contradicts that.
+fn check_q8_train(args: &mut TrainArgs) -> Result<()> {
+    if args.precision != pretrain::Precision::Q8Train {
+        return Ok(());
+    }
+    if args.data.task == Task::Dpo {
+        return Err(unmet(
+            "--precision q8-train does not train preference pairs (--task dpo) yet",
+        ));
+    }
+    let model = &mut args.model;
+    if args.train_modules.eq_ignore_ascii_case("lora") {
+        if model.f32_weights || model.f16_weights || model.q4_weights {
+            return Err(unmet(
+                "--precision q8-train with LoRA keeps the frozen base in int8; \
+                 drop --f32-weights, --f16-weights or --q4-weights",
+            ));
+        }
+        model.q8_weights = true;
+    } else if model.q4_weights || model.q8_weights {
+        return Err(unmet(
+            "--precision q8-train trains f32 master weights; \
+             --q4-weights and --q8-weights weights cannot train",
+        ));
+    }
+    Ok(())
+}
+
 /// Whether the batches of an SFT run are cut from examples sorted by length.
 /// Other tasks keep the plain shuffle: packed pretraining rows have one
 /// length, and a run of several processes does not shuffle.
@@ -2689,6 +2757,7 @@ async fn train_with_flag(
             args.grad_accum = 8;
         }
     }
+    check_q8_train(&mut args)?;
     keep_best::validate(
         args.keep_best,
         args.patience,
@@ -2788,6 +2857,9 @@ async fn train_with_flag(
                 let mut eval_args = args.data.clone();
                 eval_args.data = path.clone();
                 eval_args.max_samples = Some(args.eval_samples);
+                if let Some(mask) = &args.eval_loss_mask {
+                    eval_args.loss_mask = Some(mask.clone());
+                }
                 Some(load_dataset(&eval_args, &base.tokenizer, &base.config)?)
             }
             None => None,
@@ -3154,8 +3226,22 @@ async fn train_with_flag(
             resume.display()
         );
     }
-    // Attention-dropout masks follow the run seed (restored on resume).
+    // Attention-dropout masks follow the run seed (restored on resume), and so
+    // does the int8 rounding, so a resumed run repeats an unbroken one.
     trainer.dropout_seed = args.seed;
+    if args.precision == pretrain::Precision::Q8Train {
+        if lora_on {
+            // The base is already int8 (`check_q8_train`).
+            eprintln!(
+                "precision: q8-train, the frozen base is int8, quantized once; the adapters train in f32"
+            );
+        } else {
+            trainer.enable_int8_weights(args.seed)?;
+            eprintln!(
+                "precision: q8-train, the trained matrices are read as int8 copies of their f32 masters, redrawn every optimizer step"
+            );
+        }
+    }
 
     let sup = if dpo_task {
         pairs
@@ -3699,6 +3785,21 @@ async fn train_with_flag(
             record.shapes_tuned, record.shapes_cached, record.seconds
         );
     }
+    let int8_copies = trainer.int8_report().map(|report| Int8Record {
+        tensors: report.tensors,
+        copy_bytes: report.copy_bytes,
+        master_bytes: report.master_bytes,
+    });
+    if let Some(record) = &int8_copies {
+        let mib = |bytes: u64| bytes as f64 / MIB as f64;
+        eprintln!(
+            "q8-train: {} int8 copies of {:.2} MiB (f16 copies would take {:.2} MiB, the f32 masters take {:.2} MiB)",
+            record.tensors,
+            mib(record.copy_bytes),
+            mib(record.master_bytes / 2),
+            mib(record.master_bytes)
+        );
+    }
     Ok(TrainSummary {
         steps: step,
         first_loss,
@@ -3711,6 +3812,7 @@ async fn train_with_flag(
         adapter: is_root.then_some(adapter_path),
         q4_weights,
         q8_weights,
+        int8_copies,
         loss_scaler,
         f16_tensors,
         autotune,
@@ -4556,6 +4658,7 @@ mod tests {
             adapter: Some(PathBuf::from("runs/a/lora_adapters.safetensors")),
             q4_weights: None,
             q8_weights: None,
+            int8_copies: None,
             loss_scaler: None,
             f16_tensors: None,
             autotune: None,

@@ -161,6 +161,9 @@ pub fn run(args: FinetuneArgs, user_set: UserSet) -> Result<()> {
         ));
     }
     crate::pretrain::check_adam_beta2(train_args.adam_beta2)?;
+    // Before the weight format is read below: under LoRA it loads the base in
+    // int8.
+    crate::check_q8_train(&mut train_args)?;
     crate::lora_variants::validate(
         train_args.rslora,
         train_args.lora_plus_ratio,
@@ -442,6 +445,7 @@ mod tests {
                 adapter: Some("runs/a/lora_adapters.safetensors".into()),
                 q4_weights: None,
                 q8_weights: None,
+                int8_copies: None,
                 f16_tensors: None,
                 loss_scaler: None,
                 autotune: None,
