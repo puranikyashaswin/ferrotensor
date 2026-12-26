@@ -21,7 +21,9 @@ struct FusedParams {
     grad_scale: f32,
     start: u32,
     end: u32,
-    _pad: [u32; 2],
+    /// `1 - beta1` and `1 - beta2`, for the reason the shader gives.
+    one_minus_beta1: f32,
+    one_minus_beta2: f32,
 }
 
 /// An open [`with_fused_adamw`] scope.
@@ -143,7 +145,8 @@ impl ComputeEngine {
             grad_scale,
             start: bounds.0,
             end: bounds.1.min(len),
-            _pad: [0; 2],
+            one_minus_beta1: 1.0 - params.beta1,
+            one_minus_beta2: 1.0 - params.beta2,
         };
         let params_buf = uniform(ctx, bytemuck::bytes_of(&kernel_params));
         self.run(

@@ -17,8 +17,11 @@ struct AdamwFusedParams {
     // `end` within the weight.
     start: u32,
     end: u32,
-    _pad0: u32,
-    _pad1: u32,
+    // 1 - beta1 and 1 - beta2, subtracted on the host. With the subtraction
+    // here, Metal's fast math can rewrite the second moment as
+    // g * g + beta2 * (v - g * g), which loses about three digits of it.
+    one_minus_beta1: f32,
+    one_minus_beta2: f32,
 };
 
 @group(0) @binding(0) var<storage, read_write> adamw_fused_weight: array<f32>;
@@ -34,8 +37,8 @@ fn adamw_fused_step(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_
     if (i >= adamw_fused_params.end) { return; }
 
     let g = adamw_fused_grad[i] * adamw_fused_params.grad_scale;
-    let m = adamw_fused_m[i] * adamw_fused_params.beta1 + (1.0 - adamw_fused_params.beta1) * g;
-    let v = adamw_fused_v[i] * adamw_fused_params.beta2 + (1.0 - adamw_fused_params.beta2) * g * g;
+    let m = adamw_fused_m[i] * adamw_fused_params.beta1 + adamw_fused_params.one_minus_beta1 * g;
+    let v = adamw_fused_v[i] * adamw_fused_params.beta2 + adamw_fused_params.one_minus_beta2 * g * g;
 
     adamw_fused_m[i] = m;
     adamw_fused_v[i] = v;
