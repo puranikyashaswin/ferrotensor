@@ -85,6 +85,17 @@ fn assert_same(want: &Run, got: &Run, what: &str) {
     }
 }
 
+/// The peak the line that chose the pass size estimated, in MiB.
+fn chosen_peak(run: &Run) -> u64 {
+    run.stderr
+        .lines()
+        .filter(|line| line.starts_with("batches per pass: "))
+        .find_map(|line| line.split_once("(estimated peak "))
+        .and_then(|(_, rest)| rest.split_whitespace().next())
+        .and_then(|peak| peak.parse().ok())
+        .expect("a line with the estimated peak")
+}
+
 /// `count` prompts and responses of unlike length in the tiny tokenizer.
 fn write_sft(path: &Path, count: usize, salt: usize) {
     let words = |from: usize, n: usize| {
@@ -212,8 +223,8 @@ fn train_in_batches_logs_the_same_losses_with_merged_passes() {
     }
 }
 
-/// `finetune` takes the same choice, says that its memory estimate is for one
-/// batch per pass, and takes a budget flag.
+/// `finetune` takes the same choice within its budget flag, and reports the
+/// estimate of the passes it took.
 #[test]
 #[ignore = "needs a GPU"]
 fn finetune_logs_the_same_losses_with_merged_passes() {
@@ -237,10 +248,12 @@ fn finetune_logs_the_same_losses_with_merged_passes() {
     );
     assert!(
         auto.stderr
-            .contains("that estimate is for one batch per pass; this run took 4"),
+            .contains("that estimate is for passes of 4 batches"),
         "{}",
         auto.stderr
     );
+    assert_eq!(auto.summary["estimated_peak_mib"], chosen_peak(&auto));
+    assert_eq!(auto.summary["fits"], true);
     assert_same(&one, &auto, "finetune");
 }
 
@@ -369,13 +382,19 @@ fn pretrain_logs_the_same_losses_with_merged_passes() {
         "0",
     ];
     let out = |name: &str| dir.path().join(name);
-    let one = run(&args, &out("one"), &["--batches-per-pass", "1"]);
-    let auto = run(&args, &out("auto"), &[]);
+    let budget = ["--memory-mib", "4096"];
+    let one = run(
+        &args,
+        &out("one"),
+        &[&budget[..], &["--batches-per-pass", "1"]].concat(),
+    );
+    let auto = run(&args, &out("auto"), &budget);
     assert_eq!(one.losses.len(), 3, "{:?}", one.losses);
     assert!(
         auto.stderr.contains("batches per pass: 4 (estimated peak "),
         "{}",
         auto.stderr
     );
+    assert_eq!(auto.summary["estimated_peak_mib"], chosen_peak(&auto));
     assert_same(&one, &auto, "pretrain");
 }

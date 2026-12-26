@@ -2613,6 +2613,10 @@ struct TrainSummary {
     /// The batches each forward and backward pass took; left out at 1.
     #[serde(skip_serializing_if = "Option::is_none")]
     batches_per_pass: Option<usize>,
+    /// The planner's figures for passes of several batches, which `finetune`
+    /// and `pretrain` report instead of their plan's.
+    #[serde(skip)]
+    pass_estimate: Option<accum_pass::Need>,
     /// The reward means of the last logged window of `--task dpo`; left out
     /// for other tasks.
     #[serde(flatten)]
@@ -3333,7 +3337,10 @@ async fn train_with_flag(
     if length_buckets_on(&args, distributed) {
         loader = loader.with_length_buckets();
     }
-    let per_pass = accum_pass::choose(
+    let accum_pass::Chosen {
+        per_pass,
+        need: pass_estimate,
+    } = accum_pass::choose(
         &accum_pass::Run {
             resumed: resumed_per_pass,
             args: &args,
@@ -3781,6 +3788,7 @@ async fn train_with_flag(
         f16_tensors,
         autotune,
         batches_per_pass: (per_pass > 1).then_some(per_pass),
+        pass_estimate,
         dpo: last_dpo,
         keep_best: keep.as_ref().map(|t| t.record(stopped_early)),
     })
@@ -4630,6 +4638,7 @@ mod tests {
             f16_tensors: None,
             autotune: None,
             batches_per_pass: None,
+            pass_estimate: None,
             dpo: None,
             keep_best: None,
         };

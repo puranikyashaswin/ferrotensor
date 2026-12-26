@@ -1141,13 +1141,22 @@ pub async fn run(mut args: PretrainArgs) -> Result<()> {
             }
         },
     )?;
-    if let Some(plan) = &settings.summary {
+    // The plan counts one batch per pass; passes of several are reported by
+    // their own estimate.
+    let plan = settings.summary.map(|mut plan| {
+        if let Some(need) = summary.pass_estimate {
+            plan.estimated_peak_mib = need.peak;
+            plan.fits = need.budget <= plan.budget_mib;
+        }
+        plan
+    });
+    if let Some(plan) = &plan {
         eprintln!(
             "memory: {}",
             memory_line(plan.estimated_peak_mib, summary.measured_peak_mib)
         );
         if let Some(k) = summary.batches_per_pass {
-            eprintln!("memory: that estimate is for one batch per pass; this run took {k}");
+            eprintln!("memory: that estimate is for passes of {k} batches");
         }
     }
     let trained = load_lora_checkpoint(&trained_path)?;
@@ -1170,7 +1179,7 @@ pub async fn run(mut args: PretrainArgs) -> Result<()> {
             optimizer: args.optimizer,
             precision: args.precision,
             shape: ShapeSummary::from(&size),
-            plan: settings.summary,
+            plan,
             loss_on: (mode == DataMode::Rows).then(|| args.loss_on.unwrap_or(LossOn::Response)),
         });
     }

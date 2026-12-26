@@ -1213,7 +1213,8 @@ mod gpu {
                 pairs: &[],
                 total_steps: 3,
             };
-            assert_eq!(choose(&run, &mut loader()), want, "{budget} MiB");
+            let chosen = choose(&run, &mut loader());
+            assert_eq!(chosen.per_pass, want, "{budget} MiB");
         }
         std::fs::remove_dir_all(&dir).expect("remove the model");
     }

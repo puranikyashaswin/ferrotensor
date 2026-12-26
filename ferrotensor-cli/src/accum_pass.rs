@@ -375,9 +375,9 @@ fn attention_widths(config: &Lfm2Config) -> (usize, usize) {
 /// The estimated peak of a run at some pass size, and the memory it needs
 /// with the margin.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct Need {
-    peak: u64,
-    budget: u64,
+pub(crate) struct Need {
+    pub(crate) peak: u64,
+    pub(crate) budget: u64,
 }
 
 /// The planner's memory bound for this run.
@@ -817,13 +817,25 @@ fn pick(
     (1, refused)
 }
 
+/// What the passes of a run take.
+pub(crate) struct Chosen {
+    /// Loader batches in each pass.
+    pub(crate) per_pass: usize,
+    /// The planner's figures for such passes, when they take more than one.
+    pub(crate) need: Option<Need>,
+}
+
 /// The batches each pass of this run takes, chosen before its first step; the
 /// choice and its reason go to the log.
-pub(crate) fn choose(run: &Run<'_>, loader: &mut DataLoader<TextDataset>) -> usize {
+pub(crate) fn choose(run: &Run<'_>, loader: &mut DataLoader<TextDataset>) -> Chosen {
     let args = run.args;
     let accum = args.grad_accum;
+    let one = Chosen {
+        per_pass: 1,
+        need: None,
+    };
     if accum <= 1 {
-        return 1;
+        return one;
     }
     let say = |k: usize, why: &str| eprintln!("batches per pass: {k} ({why})");
     // A number that is not this run's to choose: asked for, or taken by the
@@ -842,11 +854,11 @@ pub(crate) fn choose(run: &Run<'_>, loader: &mut DataLoader<TextDataset>) -> usi
     };
     if let Some((1, why, _)) = set {
         say(1, why);
-        return 1;
+        return one;
     }
     if !run.trainer.model.supports_batching() {
         say(1, "this model runs its sequences one at a time");
-        return 1;
+        return one;
     }
     let cap = if args.data.task == Task::Dpo {
         accum.min((MAX_PAIRS_PER_PASS / args.batch_size.max(1)).max(1))
@@ -855,12 +867,12 @@ pub(crate) fn choose(run: &Run<'_>, loader: &mut DataLoader<TextDataset>) -> usi
     };
     if cap == 1 {
         say(1, "a DPO pass takes at most 4 pairs");
-        return 1;
+        return one;
     }
     let adapter = adapter_report(&run.base.ctx);
     let estimator = Estimator::new(run, adapter.as_ref());
     let worst = largest_passes(run, loader, cap);
-    match set {
+    let k = match set {
         Some((n, why, name)) => {
             let n = n.min(cap);
             let (k, refused) = estimator.at_most(&worst, n);
@@ -888,6 +900,10 @@ pub(crate) fn choose(run: &Run<'_>, loader: &mut DataLoader<TextDataset>) -> usi
             say(k, &why);
             k
         }
+    };
+    Chosen {
+        per_pass: k,
+        need: (k > 1).then(|| estimator.need(&worst, k).ok()).flatten(),
     }
 }
 

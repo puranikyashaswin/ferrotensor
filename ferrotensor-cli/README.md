@@ -626,6 +626,8 @@ needs more GPU memory.
   activations to f16.
 - A `batches per pass:` line on stderr says what was chosen and why, and the
   `--json` summary has `batches_per_pass` when a pass took more than one.
+  `finetune` and `pretrain` then report the `estimated_peak_mib` and `fits`
+  of the passes they took.
 
 On an NVIDIA L4 (Vulkan, cooperative matrices), a LoRA run of SmolLM2-1.7B
 with batch 1 × accum 8, sequence length 256, no length buckets and 60 steps

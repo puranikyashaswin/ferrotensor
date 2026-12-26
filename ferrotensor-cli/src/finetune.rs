@@ -233,13 +233,19 @@ pub fn run(args: FinetuneArgs, user_set: UserSet) -> Result<()> {
     train_args.memory_budget_mib = budget.memory_mib.or(budget.vram_mib);
     let train = pollster::block_on(crate::train(train_args))?;
     let measured_mib = train.measured_peak_mib;
+    // The plan counts one batch per pass; passes of several are reported by
+    // their own estimate.
+    let (estimated_mib, fits) = match train.pass_estimate {
+        Some(need) => (need.peak, need.budget <= planned.budget_mib),
+        None => (estimated_mib, planned.plan.fits),
+    };
     eprintln!(
         "memory: estimated peak {estimated_mib} MiB, measured {measured_mib} MiB ({:+.1}%); \
          measured counts the GPU buffers Ferrotensor tracks, not the driver context",
         (measured_mib as f64 - estimated_mib as f64) / estimated_mib as f64 * 100.0
     );
     if let Some(k) = train.batches_per_pass {
-        eprintln!("memory: that estimate is for one batch per pass; this run took {k}");
+        eprintln!("memory: that estimate is for passes of {k} batches");
     }
     if json {
         crate::print_json(&FinetuneSummary {
@@ -247,7 +253,7 @@ pub fn run(args: FinetuneArgs, user_set: UserSet) -> Result<()> {
             grad_accum,
             budget_mib: planned.budget_mib,
             estimated_peak_mib: estimated_mib,
-            fits: planned.plan.fits,
+            fits,
             train,
         })?;
     }
@@ -451,6 +457,7 @@ mod tests {
                 loss_scaler: None,
                 autotune: None,
                 batches_per_pass: None,
+                pass_estimate: None,
                 dpo: None,
                 keep_best: None,
             },
