@@ -199,11 +199,12 @@ pub(crate) fn run_chunked_head(
             .iter()
             .any(|&t| t != MASKED_CE_SKIP)
         {
-            let (chunk_grad, chunk_loss) = run_chunk(
-                head,
-                &table,
-                hidden.requires_grad,
-                start..end,
+            // The logits are dropped at the end of the chunk.
+            let (input, logits) =
+                forward_rows(head, &table, hidden.requires_grad, start..end, engine);
+            let (chunk_grad, chunk_loss) = backward_rows(
+                &input,
+                &logits,
                 (&spec.targets[start..end], &spec.weights[start..end]),
                 engine,
             );
@@ -223,18 +224,16 @@ pub(crate) fn run_chunked_head(
     })
 }
 
-/// One chunk: the logits of rows `rows` of `table` (`[all rows, width]`),
-/// their loss and gradient for `(targets, weights)`, and backward through
-/// `head`. Returns the gradient of the chunk's hidden states (when
-/// `needs_grad`) and the loss of each row. The logits are dropped on return.
-fn run_chunk(
+/// The rows `rows` of `table` (`[all rows, width]`) through `head`: a leaf
+/// that holds a copy of them, which takes a gradient when `needs_grad`, and
+/// their logits. Backward through the logits stops at the leaf.
+pub(crate) fn forward_rows(
     head: &Linear,
     table: &UnifiedTensor,
     needs_grad: bool,
     rows: std::ops::Range<usize>,
-    (targets, weights): (&[u32], &[f32]),
     engine: &ComputeEngine,
-) -> (Option<UnifiedTensor>, UnifiedTensor) {
+) -> (Tensor, Tensor) {
     let ctx = &head.weight.ctx;
     let width = table.shape.last().copied().unwrap_or(1);
     let n = rows.len();
@@ -260,15 +259,28 @@ fn run_chunk(
         head.forward(engine, &input)
     };
     logits.data.set_memory_category(MemoryCategory::Loss);
-    let (logits_grad, row_loss) = ce_kernel(&logits, targets, weights, engine);
+    (input, logits)
+}
+
+/// The loss of `logits` for `(targets, weights)` and backward from them
+/// through the head to `input`, their leaf from [`forward_rows`]. Returns the
+/// gradient of the leaf (when it takes one) and the loss of each row.
+pub(crate) fn backward_rows(
+    input: &Tensor,
+    logits: &Tensor,
+    (targets, weights): (&[u32], &[f32]),
+    engine: &ComputeEngine,
+) -> (Option<UnifiedTensor>, UnifiedTensor) {
+    let ctx = &logits.ctx;
+    let (logits_grad, row_loss) = ce_kernel(logits, targets, weights, engine);
     logits_grad.set_memory_category(MemoryCategory::Loss);
     // The weights already carry the seed, so the loss node returns its
     // gradient as it is (the value of the seed is not read).
     let value = UnifiedTensor::new(ctx, &[0.0], &[1]);
-    let loss = ce_loss_tensor(&logits, logits_grad, value, Some(1.0));
+    let loss = ce_loss_tensor(logits, logits_grad, value, Some(1.0));
     loss.backward(engine);
-    let chunk_grad = input.grad.borrow_mut().take();
-    (chunk_grad, row_loss)
+    let grad = input.grad.borrow_mut().take();
+    (grad, row_loss)
 }
 
 /// Mean cross-entropy of `head` applied to `hidden` (`[.., width]`, f32)

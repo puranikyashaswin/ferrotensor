@@ -13,9 +13,12 @@
 //! the head memory bound (see [`Trainer::with_head_memory_limit`]).
 
 use crate::data::PreferencePair;
-use crate::head_loss::{chunked_row_losses, head_bytes_bound, no_head_input, run_chunked_head};
+use crate::head_loss::{
+    backward_rows, chunked_row_losses, forward_rows, head_bytes_bound, no_head_input,
+    run_chunked_head,
+};
 use crate::{
-    ce_loss_tensor, head_chunk_rows_within, memory, padded_length, refuse_q8_trainable,
+    ce_kernel, ce_loss_tensor, head_chunk_rows_within, memory, padded_length, refuse_q8_trainable,
     GpuCrossEntropy, HeadRows, StepStats, TrainError, Trainer, HEAD_CHUNK_MIN_BYTES,
 };
 use ferrotensor_autograd::{no_grad, without_adapters, AutogradNode, Tensor};
@@ -691,11 +694,30 @@ fn run_frozen_head(
     Ok((ce, stand_in))
 }
 
+/// What `lm_head` did over one pass before the weights of its rows were
+/// known.
+enum PassRun {
+    /// The logits are kept, and the backward through them waits.
+    Kept { input: Tensor, logits: Tensor },
+    /// A head that does not train ran at a stand-in weight
+    /// (`run_frozen_head`), and each sequence's rows are scaled later.
+    StoodIn { grad: UnifiedTensor, stand_in: f32 },
+    /// Only the losses were read: the head runs again for the gradients.
+    Again,
+}
+
 /// The stats of the pairs of `passes` (the hidden states and scored positions
 /// of each forward pass, whose sequences taken in order alternate chosen and
-/// rejected) and `d (seed * mean loss) / d hidden` of each pass. `lm_head` and
-/// the loss run over chunks of rows whose logits and gradient stay within
-/// `limit` bytes, and the gradients of a head that trains are added here.
+/// rejected) and `d (seed * mean loss) / d hidden` of each pass. The logits of
+/// `lm_head` and their gradient stay within `limit` bytes, and the gradients
+/// of a head that trains are added here.
+///
+/// The weight of a row is known once the log-probabilities of every sequence
+/// are. When the rows of all passes fit `limit` together, the head runs once
+/// over each pass, and its logits are kept until then. Otherwise it runs over
+/// chunks of rows that fit: once for a head that does not train, and twice
+/// for one that trains, which adds its own gradients as it runs and so needs
+/// the final weights.
 fn head_dpo_grads(
     head: &Linear,
     passes: &[(Tensor, HeadRows)],
@@ -707,29 +729,35 @@ fn head_dpo_grads(
 ) -> Result<(Vec<DpoPairStats>, Vec<UnifiedTensor>), TrainError> {
     let vocab = head.out_features();
     let chunk_rows = |n: usize| head_chunk_rows_within(n, vocab, limit).unwrap_or(n);
-    // A head that does not train runs once, at a stand-in weight
-    // (`run_frozen_head`), and each sequence's rows are scaled when the
-    // log-probabilities are known. A head that trains adds its own gradients
-    // as it runs, so it needs the final weights, and the log-probabilities
-    // come first.
+    let all_rows: usize = passes.iter().map(|(_, rows)| rows.positions.len()).sum();
+    let whole = head_chunk_rows_within(all_rows, vocab, limit).is_none();
     let trains = head_trains(head);
     let sequences: usize = passes.iter().map(|(_, rows)| rows.ranges.len()).sum();
     let bound = (beta, seed, sequences / 2);
-    let mut stood_in = Vec::with_capacity(passes.len());
+    let ctx = &head.weight.ctx;
+    let mut runs = Vec::with_capacity(passes.len());
     let mut row_losses = Vec::with_capacity(passes.len());
     for (hidden, rows) in passes {
         let n = rows.positions.len();
-        if trains {
+        let (losses, run) = if whole {
+            let width = hidden.data.shape.last().copied().unwrap_or(1);
+            let table = hidden.data.reshaped(&[n, width]);
+            let (input, logits) = forward_rows(head, &table, hidden.requires_grad, 0..n, engine);
+            // Only the losses are read, and they do not depend on the weights.
+            let (grad, losses) = ce_kernel(&logits, &rows.targets, &vec![0.0; n], engine);
+            grad.set_memory_category(MemoryCategory::Loss);
+            (losses, PassRun::Kept { input, logits })
+        } else if trains {
             let losses = chunked_row_losses(head, hidden, &rows.targets, chunk_rows(n), engine)?;
-            row_losses.push(losses);
-            stood_in.push(None);
+            (losses, PassRun::Again)
         } else {
             let (ce, stand_in) = run_frozen_head(head, hidden, rows, bound, chunk_rows(n), engine)?;
-            row_losses.push(ce.row_loss);
-            stood_in.push(Some((ce.grad, stand_in)));
-        }
+            let grad = ce.grad;
+            (ce.row_loss, PassRun::StoodIn { grad, stand_in })
+        };
+        row_losses.push(losses);
+        runs.push(run);
     }
-    let ctx = &head.weight.ctx;
     let refs: Vec<&UnifiedTensor> = row_losses.iter().collect();
     let losses = pollster::block_on(UnifiedTensor::read_many(ctx, &refs))
         .map_err(|e| TrainError(format!("reading the log-probabilities failed: {e:?}")))?;
@@ -743,14 +771,24 @@ fn head_dpo_grads(
 
     let mut first_seq = 0;
     let mut grads = Vec::with_capacity(passes.len());
-    for ((hidden, rows), stood_in) in passes.iter().zip(stood_in) {
+    for ((hidden, rows), run) in passes.iter().zip(runs) {
         // The weight of a row is `-d loss / d logp` of its sequence, as in
         // [`row_weights`], times the seed.
         let d_log_prob = &d_log_prob[first_seq..first_seq + rows.ranges.len()];
         first_seq += rows.ranges.len();
         let weight = |s: usize| -d_log_prob[s] as f32 * seed;
-        grads.push(match stood_in {
-            Some((grad, stand_in)) => {
+        grads.push(match run {
+            PassRun::Kept { input, logits } => {
+                let spec = rows.weighted(weight);
+                let (grad, _) =
+                    backward_rows(&input, &logits, (&spec.targets, &spec.weights), engine);
+                match grad {
+                    Some(grad) => grad.reshaped(&hidden.data.shape),
+                    // A placeholder: nothing reads it.
+                    None => UnifiedTensor::empty(ctx, &[1]),
+                }
+            }
+            PassRun::StoodIn { grad, stand_in } => {
                 if hidden.requires_grad {
                     let weights: Vec<f32> = (0..rows.ranges.len())
                         .map(|s| weight(s) / stand_in)
@@ -759,7 +797,7 @@ fn head_dpo_grads(
                 }
                 grad
             }
-            None => {
+            PassRun::Again => {
                 let n = rows.positions.len();
                 let spec = rows.weighted(weight);
                 run_chunked_head(head, hidden, spec, chunk_rows(n), engine)?.grad
@@ -1463,11 +1501,54 @@ mod tests {
         }
     }
 
+    /// A head that trains runs once over each pass when the rows of all
+    /// passes fit the bound together, and twice when only each pass does.
+    #[test]
+    #[ignore = "needs a GPU"]
+    fn rows_that_fit_together_run_a_training_head_once() {
+        // Two passes of a chosen and a rejected sequence, four rows each.
+        let ctx = Arc::new(pollster::block_on(WgpuContext::new()));
+        let engine = ComputeEngine::new(&ctx);
+        let passes: Vec<(Tensor, HeadRows)> = (0..2)
+            .map(|p| {
+                let data = UnifiedTensor::new(&ctx, &values(4 * WIDTH, p), &[4, WIDTH]);
+                let rows = HeadRows::scored(&[1, 2, 3, 4], &[1; 4], 2, CLASSES).expect("rows");
+                (Tensor::new(ctx.clone(), data), rows)
+            })
+            .collect();
+        let dispatches = |run: &dyn Fn()| {
+            ctx.synchronize();
+            let before = ctx.gpu_counters();
+            run();
+            ctx.synchronize();
+            ctx.gpu_counters().since(&before).dispatches
+        };
+        let step = |rows: usize| {
+            // A head of its own, so that no earlier gradients are added to.
+            let head = test_head(&ctx, true);
+            let limit = (rows * CLASSES) as u64 * crate::HEAD_LOGIT_BYTES_PER_VALUE;
+            let reference = [-3.0, -4.0, -5.0, -6.0];
+            dispatches(&|| {
+                head_dpo_grads(&head, &passes, &reference, 0.5, 1.0, limit, &engine)
+                    .expect("gradients");
+            })
+        };
+        let head = test_head(&ctx, true);
+        let forwards = dispatches(&|| {
+            for (hidden, _) in &passes {
+                head.forward(&engine, hidden);
+            }
+        });
+        assert!(forwards > 0);
+        assert_eq!(step(8) + forwards, step(4));
+    }
+
     /// The chunked head of a DPO step gives the losses of the pairs, the
     /// gradient of the hidden states and those of a head that trains, as the
     /// whole logits of every position give them: for chunks of one row, of 7
-    /// and of all of them, with a frozen head (one run over the chunks) and
-    /// with one that trains (two).
+    /// and of a whole pass, with a frozen head (one run over the chunks) and
+    /// with one that trains (two), and for a bound that holds every row (one
+    /// run over each pass).
     #[test]
     #[ignore = "needs a GPU"]
     fn chunked_dpo_grads_equal_those_of_the_whole_logits() {
@@ -1517,7 +1598,8 @@ mod tests {
             let whole_head = grads_of(&ctx, &head);
             assert_eq!(whole_head.len(), if trains { 4 } else { 0 });
 
-            for chunk in [1, 7, 2 * SEQ_LEN] {
+            // The last bound holds every row of both passes: the whole path.
+            for chunk in [1, 7, 2 * SEQ_LEN, 4 * SEQ_LEN] {
                 let head = test_head(&ctx, trains);
                 let passes: Vec<(Tensor, HeadRows)> = (0..2)
                     .map(|p| {
