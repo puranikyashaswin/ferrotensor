@@ -29,6 +29,7 @@
 pub use wgpu; // Re-export wgpu for downstream crates
 
 pub mod adapters;
+pub mod arena;
 mod bind_cache;
 mod clock_hold;
 mod context;
@@ -54,6 +55,10 @@ mod slot_memory;
 mod staging;
 mod tensor;
 
+pub use arena::{
+    plan_arena, ArenaCandidate, ArenaError, ArenaItem, ArenaLimits, ArenaOrdering, ArenaPlacement,
+    ArenaPlan, ArenaReport, ARENA_ALIGNMENT,
+};
 pub use context::{
     gpu_stalled, record_gpu_stall, ContextError, HeldWork, WgpuContext, GPU_TIMEOUT_ENV,
     PASS_DISPATCHES_ENV, PENDING_OPS_ENV, UNIFORM_PARAMS_ENV, UPLOAD_RELEASE_BYTES,
