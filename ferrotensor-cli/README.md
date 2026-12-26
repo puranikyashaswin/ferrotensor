@@ -1462,7 +1462,9 @@ away. The noise follows `--seed`, the step and the weight, so a resumed run
 repeats an unbroken one bit for bit. The weight gradient is the f32 product of
 the f32 input and dY, and lands on the master (straight-through). The
 embedding lookup, the norm scales, the biases, the activations, the gradients
-and the optimizer state stay f32. There is no loss scaling.
+and the optimizer state stay f32. `q8-train` adds no loss scaling of its own:
+on a GPU whose matmuls run on cooperative matrices the loss is scaled as in an
+f32 run, and elsewhere it is not scaled.
 
 A held-out evaluation (`--held-out`, `--eval-data`) scores the weights the run
 trains with: the copies are redrawn from the masters as they are then, rounded

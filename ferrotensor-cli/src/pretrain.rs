@@ -343,8 +343,9 @@ pub struct PretrainArgs {
     /// loss dynamically: a step with a non-finite gradient is skipped and the
     /// scale halves. `q8-train` also keeps f32 masters and runs the matmuls on
     /// an int8 copy of each weight matrix, redrawn by stochastic rounding
-    /// every optimizer step from --seed, without loss scaling. --resume needs
-    /// the precision of the first run.
+    /// every optimizer step from --seed, adding no loss scaling of its own
+    /// (with cooperative matrices the loss is scaled as in an f32 run).
+    /// --resume needs the precision of the first run.
     #[arg(long, value_enum, default_value_t = Precision::F32)]
     precision: Precision,
     /// Keep this fraction of the text (above 0, below 1), taken from its end,
