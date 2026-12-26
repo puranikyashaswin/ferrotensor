@@ -406,15 +406,8 @@ fn a_packed_micro_batch_bigger_than_one_binding_runs_in_chunks() {
     );
 }
 
-/// A resumed `--pack` run goes on at the window where the first one stopped,
-/// across the end of an epoch too.
-#[test]
-#[ignore = "needs a GPU"]
-fn a_resumed_packed_run_trains_the_same_windows() {
-    let model = model_dir("seqpack-resume");
-    let tmp = common::TempDir::new("seqpack-resume-data");
-    let data = tmp.path().join("documents.txt");
-    // 12 documents of 3 to 13 words.
+/// 12 documents of 3 to 13 words, one a line.
+fn write_documents(path: &Path) {
     let lines: String = (0..12)
         .map(|i| {
             let words: Vec<String> = (0..3 + (i * 5) % 11)
@@ -423,7 +416,54 @@ fn a_resumed_packed_run_trains_the_same_windows() {
             words.join(" ") + "\n"
         })
         .collect();
-    std::fs::write(&data, lines).expect("write documents");
+    std::fs::write(path, lines).expect("write documents");
+}
+
+/// The saved epoch counts the steps each epoch has. With `--seed 5` the first
+/// epoch packs these documents into 7 windows and the second into 6, so two
+/// epochs are done after 13 steps.
+#[test]
+#[ignore = "needs a GPU"]
+fn the_saved_epoch_counts_packed_epochs_of_unequal_length() {
+    let model = model_dir("seqpack-epoch");
+    let tmp = common::TempDir::new("seqpack-epoch-data");
+    let data = tmp.path().join("documents.txt");
+    write_documents(&data);
+    let out = tmp.path().join("out");
+    let run = train(
+        model.path(),
+        &data,
+        &out,
+        &[
+            "--task",
+            "pretrain",
+            "--pack",
+            "--seed",
+            "5",
+            "--max-steps",
+            "13",
+        ],
+    );
+    assert_success(&run);
+    let stderr = text(&run.stderr);
+    assert!(
+        stderr.contains("pack:   12 examples in 7 windows of 16 tokens"),
+        "{stderr}"
+    );
+    let state = std::fs::read_to_string(out.join("training_state.json")).expect("state");
+    let state: serde_json::Value = serde_json::from_str(&state).expect("state json");
+    assert_eq!((&state["step"], &state["epoch"]), (&13.into(), &2.into()));
+}
+
+/// A resumed `--pack` run goes on at the window where the first one stopped,
+/// across the end of an epoch too.
+#[test]
+#[ignore = "needs a GPU"]
+fn a_resumed_packed_run_trains_the_same_windows() {
+    let model = model_dir("seqpack-resume");
+    let tmp = common::TempDir::new("seqpack-resume-data");
+    let data = tmp.path().join("documents.txt");
+    write_documents(&data);
 
     let flags = ["--task", "pretrain", "--pack", "--max-steps"];
     let straight = tmp.path().join("straight");

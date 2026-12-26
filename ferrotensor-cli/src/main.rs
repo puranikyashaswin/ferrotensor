@@ -3326,7 +3326,10 @@ async fn train_with_flag(
         total_steps,
         best_loss: best,
         lr: args.lr,
-        epoch: step / steps_per_epoch,
+        epoch: match &packing {
+            Some(p) => p.epochs_done(step),
+            None => step / steps_per_epoch,
+        },
         batch_size: args.batch_size,
         grad_accum_steps: args.grad_accum,
         sequence_length: args.data.seq_len,

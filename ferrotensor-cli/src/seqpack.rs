@@ -291,6 +291,20 @@ impl Packing {
         self.windows(epoch).len().div_ceil(self.windows_per_step())
     }
 
+    /// Whole epochs in the first `steps` optimizer steps. Each epoch shuffles
+    /// anew, so it may take more or fewer steps than the first.
+    pub(crate) fn epochs_done(&self, mut steps: usize) -> usize {
+        let mut epochs = 0;
+        loop {
+            let one = self.steps_in(epochs as u64);
+            if one == 0 || steps < one {
+                return epochs;
+            }
+            steps -= one;
+            epochs += 1;
+        }
+    }
+
     /// The micro batches of epoch `epoch`, one row per example. The first of
     /// every optimizer step comes with the number of examples in that step:
     /// the trainer counts each of them once toward it, so it needs the number
@@ -903,6 +917,22 @@ mod tests {
         };
         let other = Packing::new(&data, None, None, 24, &other);
         assert_ne!(other.windows(0), packing.windows(0));
+    }
+
+    #[test]
+    fn the_epochs_done_count_each_epochs_own_steps() {
+        let data = dataset(&[2, 7, 12, 6, 11, 5, 10, 4, 9, 3, 8, 2]);
+        let options = Options {
+            seed: 5,
+            ..options(1, 1)
+        };
+        let packing = Packing::new(&data, None, Some(1), 16, &options);
+        let steps: Vec<usize> = (0..3).map(|epoch| packing.steps_in(epoch)).collect();
+        assert_eq!(steps, [7, 6, 7]);
+        // Epochs end at steps 7, 13 and 20.
+        for (done, step) in [(0, 0), (0, 6), (1, 7), (1, 12), (2, 13), (2, 19), (3, 20)] {
+            assert_eq!(packing.epochs_done(step), done, "step {step}");
+        }
     }
 
     #[test]
