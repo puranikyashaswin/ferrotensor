@@ -136,6 +136,8 @@ pub(crate) struct RunShape {
     pub(crate) length_buckets: bool,
     pub(crate) examples: usize,
     pub(crate) supervised_tokens: usize,
+    /// A digest of the tokens and the mask of the data, in its order.
+    pub(crate) data_digest: u64,
 }
 
 /// A pair's [`DpoStats`], floats as bits so that JSON keeps them exactly.
@@ -381,6 +383,7 @@ mod tests {
             length_buckets: true,
             examples: 8,
             supervised_tokens: 100,
+            data_digest: u64::MAX - 1,
         };
         let position = Position::new(&shape, (2, 7), (0.1 + 0.2, 5, 3), &[pair], Some(0.3));
         let text = serde_json::to_value(&position).unwrap().to_string();

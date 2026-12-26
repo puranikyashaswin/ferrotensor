@@ -22,9 +22,32 @@ impl Digest {
         }
     }
 
-    /// Adds one number in a single step, for long lists of token ids.
+    /// Adds one number in a single step.
     pub fn write_u64(&mut self, value: u64) {
         self.0 = (self.0 ^ value).wrapping_mul(Self::PRIME);
+    }
+
+    /// Adds the length of `ids` and then the ids, two to a step.
+    // A data set can hold billions of them.
+    pub fn write_ids(&mut self, ids: &[u32]) {
+        self.write_u64(ids.len() as u64);
+        let (pairs, rest) = ids.as_chunks::<2>();
+        for &[low, high] in pairs {
+            self.write_u64(u64::from(low) | u64::from(high) << 32);
+        }
+        for &id in rest {
+            self.write_u64(u64::from(id));
+        }
+    }
+
+    /// Adds the length of `bytes` and then the bytes, eight to a step.
+    pub fn write_long(&mut self, bytes: &[u8]) {
+        self.write_u64(bytes.len() as u64);
+        let (words, rest) = bytes.as_chunks::<8>();
+        for &word in words {
+            self.write_u64(u64::from_le_bytes(word));
+        }
+        self.write(rest);
     }
 
     /// The digest of everything added.

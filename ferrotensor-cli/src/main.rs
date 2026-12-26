@@ -63,6 +63,7 @@ use ferrotensor_trainer::checkpoint::{
     upgrade_optimizer_names, KeepBestState, KeptBest, LoraCheckpoint, LoraMetadata, Q4Record,
     TrainingCheckpoint, TrainingState,
 };
+use ferrotensor_trainer::digest::Digest;
 use ferrotensor_trainer::peft::{export_peft_adapter, is_peft_adapter_dir, load_peft_adapter};
 use ferrotensor_trainer::pissa;
 use ferrotensor_trainer::snapshot::{read_state, CheckpointTarget};
@@ -3168,8 +3169,14 @@ async fn train_with_flag(
     } else {
         dataset.supervised_tokens()
     };
-    // What fixes the order of the micro-batches: a checkpoint's position in the
-    // data is taken up only by a run with the same one.
+    // What fixes the micro-batches and their order: a checkpoint's position in
+    // the data is taken up only by a run with the same one.
+    let mut data_digest = Digest::default();
+    if dpo_task {
+        pairs.iter().for_each(|pair| pair.digest(&mut data_digest));
+    } else {
+        dataset.digest(&mut data_digest);
+    }
     let shape = RunShape {
         task: args.data.task.as_str().to_string(),
         batch_size: args.batch_size,
@@ -3177,6 +3184,7 @@ async fn train_with_flag(
         length_buckets: length_buckets_on(&args, distributed),
         examples,
         supervised_tokens: sup,
+        data_digest: data_digest.finish(),
     };
     // The tensors a checkpoint holds: the adapters of a LoRA run, or exactly
     // the base weights that train.

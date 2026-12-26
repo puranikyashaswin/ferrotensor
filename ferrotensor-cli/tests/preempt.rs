@@ -610,3 +610,35 @@ fn a_resume_beside_files_of_another_run_changes_nothing() {
     assert!(error.contains(&format!("move {state} away")), "{error}");
     assert_eq!(files(), before);
 }
+
+/// The counts of the data do not tell it apart: a resume on the same tokens in
+/// another order does not take up the position, and says so.
+#[test]
+#[ignore = "needs a GPU"]
+fn a_resume_on_reordered_data_does_not_take_up_the_position() {
+    let fixture = Fixture::new("preempt-reordered");
+    let mut args = fixture.args("train", "out", &[]);
+    let stopped = preempt(&refs(&args), 4, &["TERM"]);
+    let saved = stopped["saved"].as_str().expect("the file").to_string();
+    let data = fixture.dir.path().join("tokens.bin");
+    let tokens = std::fs::read(&data).expect("tokens");
+    let reordered = tokens
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .rev()
+        .copied()
+        .collect::<Vec<_>>();
+    let reordered = reordered.concat();
+    assert_ne!(reordered, tokens);
+    std::fs::write(&data, reordered).expect("write tokens");
+
+    args.extend(["--resume".to_string(), saved]);
+    let done = run_to_the_end(&refs(&args));
+    assert!(
+        done.stderr
+            .contains("has no position in the data that this run can use"),
+        "{}",
+        done.stderr
+    );
+}
