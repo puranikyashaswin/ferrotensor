@@ -348,6 +348,14 @@ pub struct PretrainArgs {
     /// turns it on.
     #[arg(long)]
     checkpoint_blocks: bool,
+    /// Take each optimizer step's temporary tensors from one arena planned
+    /// from the first step, not from the buffer pool (the default). Results
+    /// are the same bit for bit.
+    #[arg(long, overrides_with = "no_static_arena")]
+    static_arena: bool,
+    /// Take every temporary tensor from the buffer pool.
+    #[arg(long, overrides_with = "static_arena")]
+    no_static_arena: bool,
     #[command(flatten)]
     budget: BudgetArgs,
     /// Train although the weights, gradients and optimizer state of the model
@@ -1037,6 +1045,8 @@ fn train_args(args: &PretrainArgs, seq_len: usize, settings: &Settings) -> Train
         world_size: 1,
         rank: 0,
         sync_dir: None,
+        static_arena: args.static_arena,
+        no_static_arena: args.no_static_arena,
         memory_report: None,
         profile: false,
         json: args.json,
@@ -1853,6 +1863,22 @@ mod tests {
         Cli::try_parse_from(std::iter::once("pretrain").chain(flags.iter().copied()))
             .expect("valid flags")
             .args
+    }
+
+    #[test]
+    fn the_static_arena_is_on_unless_switched_off() {
+        let off = |extra: &[&str]| {
+            let flags = [&["--data", "d.txt", "--out", "o"][..], extra].concat();
+            let args = parse(&flags);
+            let train = train_args(&args, 16, &Settings::asked(&args));
+            (args.no_static_arena, train.no_static_arena)
+        };
+        assert_eq!(off(&[]), (false, false));
+        assert_eq!(off(&["--no-static-arena"]), (true, true));
+        assert_eq!(
+            off(&["--no-static-arena", "--static-arena"]),
+            (false, false)
+        );
     }
 
     /// A fresh directory holding `data` as `name`, and the flags that train

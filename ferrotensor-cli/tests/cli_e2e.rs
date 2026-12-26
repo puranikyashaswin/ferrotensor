@@ -3829,3 +3829,138 @@ fn keep_best_and_patience_flag_errors_exit_with_2() {
         "nothing trained or was created"
     );
 }
+
+/// The static arena is on by default and changes no result: the same losses
+/// and the same saved weights with `--no-static-arena`, for pretraining with
+/// evaluations and block checkpointing, for SFT on examples of uneven length
+/// and for DPO.
+#[test]
+#[ignore = "needs a GPU"]
+fn the_static_arena_changes_no_result() {
+    let model = model_dir("arena-model");
+    let tmp = common::TempDir::new("arena-data");
+    let tokens = tmp.path().join("tokens.bin");
+    common::write_token_bin(&tokens, 400);
+    let examples = tmp.path().join("examples.jsonl");
+    let lines: String = (0..24)
+        .map(|i| {
+            let words: Vec<String> = (0..2 + i * 5 % 11)
+                .map(|w| format!("w{}", 4 + (i + 3 * w) % 50))
+                .collect();
+            format!(
+                "{{\"prompt\": \"{}\", \"response\": \"w{}\"}}\n",
+                words.join(" "),
+                4 + i
+            )
+        })
+        .collect();
+    std::fs::write(&examples, lines).expect("write examples");
+    let pairs = tmp.path().join("pairs.jsonl");
+    write_preferences(&pairs, 12);
+
+    let common_args = [
+        "train",
+        "--model",
+        s(model.path()),
+        "--lora-rank",
+        "4",
+        "--lr",
+        "1e-2",
+        "--warmup-steps",
+        "0",
+        "--log-every",
+        "1",
+        "--max-steps",
+        "8",
+        "--seq-len",
+        "16",
+    ];
+    let pretrain: &[&str] = &[
+        "--data",
+        s(&tokens),
+        "--task",
+        "pretrain",
+        "--batch-size",
+        "2",
+        "--grad-accum",
+        "2",
+        "--eval-data",
+        s(&tokens),
+        "--eval-every",
+        "3",
+        "--checkpoint-blocks",
+    ];
+    let sft: &[&str] = &[
+        "--data",
+        s(&examples),
+        "--no-chat-template",
+        "--batch-size",
+        "3",
+        "--grad-accum",
+        "1",
+    ];
+    let dpo: &[&str] = &[
+        "--data",
+        s(&pairs),
+        "--task",
+        "dpo",
+        "--no-chat-template",
+        "--batch-size",
+        "2",
+    ];
+    for (name, extra) in [("pretrain", pretrain), ("sft", sft), ("dpo", dpo)] {
+        let run = |switch: &[&str]| {
+            let out = common::TempDir::new(&format!("arena-{name}"));
+            let args = [&common_args[..], extra, &["--out", s(out.path())], switch].concat();
+            let output = ferrotensor(&args);
+            assert_success(&output);
+            // The losses, without the times.
+            let rows: Vec<serde_json::Value> =
+                std::fs::read_to_string(out.path().join("metrics.jsonl"))
+                    .expect("metrics")
+                    .lines()
+                    .map(|line| {
+                        let mut row: serde_json::Value =
+                            serde_json::from_str(line).expect("metrics row");
+                        let fields = row.as_object_mut().expect("object");
+                        fields.remove("seconds");
+                        fields.remove("elapsed");
+                        row
+                    })
+                    .collect();
+            // Tensor by tensor: the order of the file's metadata changes from
+            // run to run.
+            let file = std::fs::read(out.path().join("lora_adapters.safetensors"))
+                .expect("saved adapters");
+            let mut weights: Vec<(String, Vec<u8>)> = safetensors::SafeTensors::deserialize(&file)
+                .expect("safetensors")
+                .tensors()
+                .into_iter()
+                .map(|(name, view)| (name, view.data().to_vec()))
+                .collect();
+            weights.sort();
+            (rows, weights, text(&output.stderr))
+        };
+        let (rows, weights, stderr) = run(&[]);
+        let (pool_rows, pool_weights, pool_stderr) = run(&["--no-static-arena"]);
+        assert!(!rows.is_empty() && !weights.is_empty(), "{name}");
+        assert_eq!(rows, pool_rows, "{name}");
+        assert!(weights == pool_weights, "{name}: the saved weights differ");
+        let report = stderr
+            .lines()
+            .find(|line| line.starts_with("static arena: "))
+            .unwrap_or_else(|| panic!("{name}: the arena was not used: {stderr}"));
+        println!("{name}: {report}");
+        assert!(
+            !pool_stderr.contains("static arena"),
+            "{name}: {pool_stderr}"
+        );
+        // Every step of the pretraining run has the same shapes.
+        if name == "pretrain" {
+            assert!(
+                report.contains(" 0 buffers taken outside it after step 1, 0 replans"),
+                "{report}"
+            );
+        }
+    }
+}
