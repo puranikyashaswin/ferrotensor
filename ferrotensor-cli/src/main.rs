@@ -24,6 +24,7 @@ mod classify;
 mod dpo;
 mod export_gguf;
 mod finetune;
+mod fused_optim;
 mod http;
 mod info;
 mod keep_best;
@@ -524,6 +525,8 @@ struct TrainArgs {
     /// Batches per optimizer step.
     #[arg(long, default_value_t = 4)]
     grad_accum: usize,
+    #[command(flatten)]
+    fused: fused_optim::FusedOptimArgs,
     /// Clip the global gradient norm.
     #[arg(long, default_value_t = 1.0)]
     grad_clip: f32,
@@ -3032,6 +3035,7 @@ async fn train_with_flag(
     let scheduler = WarmupCosineScheduler::new(args.lr, args.lr * 0.1, warmup, total_steps);
     let mut trainer = Trainer::new(model, optimizer, base.ctx.clone(), base.engine.clone())
         .with_grad_accum_steps(micro_per_step)
+        .with_fused_optim(args.fused.enabled(args.grad_accum))
         .with_clip_grad_norm(args.grad_clip)
         .with_lr_scheduler(Box::new(scheduler))
         .with_deferred_loss_readback();

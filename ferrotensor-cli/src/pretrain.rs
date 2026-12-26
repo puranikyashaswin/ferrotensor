@@ -302,6 +302,8 @@ pub struct PretrainArgs {
     /// Batches per optimizer step [default: 1].
     #[arg(long)]
     grad_accum: Option<usize>,
+    #[command(flatten)]
+    fused: crate::fused_optim::FusedOptimArgs,
     /// Clip the global gradient norm.
     #[arg(long, default_value_t = 1.0)]
     grad_clip: f32,
@@ -1010,6 +1012,7 @@ fn train_args(args: &PretrainArgs, seq_len: usize, settings: &Settings) -> Train
         batch_size: settings.batch_size,
         no_length_buckets: true,
         grad_accum: settings.grad_accum,
+        fused: args.fused,
         grad_clip: args.grad_clip,
         weight_decay: args.weight_decay,
         adam_beta2: args.adam_beta2,

@@ -599,6 +599,19 @@ and pads little. MLX-LM batches the same way (`iterate_batches` in
   so does a run of several processes (`--world-size` above 1).
 - `eval` scores one example at a time and has no padding to save.
 
+## One dispatch per tensor: `--fused-optim`
+
+With `--grad-accum 1`, `train`, `finetune` and `pretrain` run the AdamW step
+fused: one dispatch per trained tensor reads the gradient, applies the
+`--grad-clip` factor and updates the weight and both moments in place. It makes
+no packed copy of the gradients and no copy of the weights. The weights are
+those of the standard step, up to rounding.
+
+`--no-fused-optim` takes the standard step, and `--fused-optim` asks for the
+fused one at a larger `--grad-accum` too. `train` defaults to `--grad-accum 4`
+and `pretrain` to 1, which its memory plan can raise; `finetune` takes it from
+its memory plan. `--optimizer muon` keeps its own step.
+
 ## Less GPU memory: `--checkpoint-blocks`
 
 `train --checkpoint-blocks` (off by default) keeps only each decoder
