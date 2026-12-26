@@ -20,8 +20,11 @@ use common::*;
 use ferrotensor_autograd::Tensor;
 use ferrotensor_backend::{DType, UnifiedTensor};
 use ferrotensor_graph::lfm::{Lfm2LayerOp, Lfm2Model};
+use ferrotensor_graph::model_builder::Lfm2ModelBuilder;
 use ferrotensor_graph::{Embedding, KvCacheDtype, Linear};
+use ferrotensor_loader::{ModelLoader, WeightsContext};
 use std::collections::HashMap;
+use std::sync::Arc;
 
 /// Tokens of the test prompt (every id is in the vocabulary).
 const IDS: [u32; 8] = [3, 17, 5, 29, 0, 11, 23, 8];
@@ -551,6 +554,89 @@ fn segment_attention_keeps_sequences_apart() {
                 "sequence {s} saw another sequence"
             );
         }
+    }
+}
+
+/// A head that trains as one tensor with the embedding table, as `pretrain`
+/// ties them by default: the packed pass adds the gradients of the lookup and
+/// of the head into that table as the sequences' own passes do.
+#[test]
+#[ignore = "needs a GPU"]
+fn segment_attention_matches_each_sequence_alone_with_a_shared_head() {
+    let sequences = random_sequences(&[17, 40, 1, 9, 33, 12], 13);
+    let tokens: usize = sequences.iter().map(Vec::len).sum();
+    let seed = pseudo_random(tokens * VOCAB, 5, 0.1);
+    let dir = TempDir::new("segments-shared");
+    let mut weights = tiny_llama_weights();
+    weights.remove("lm_head.weight");
+    write_tiny_llama(dir.path(), &weights);
+    let gpu = gpu();
+    let build = || {
+        let config = ModelLoader::load_config(dir.path().join("config.json")).expect("config");
+        let mut checkpoint = WeightsContext::new();
+        checkpoint.load_model_dir(dir.path()).expect("weights");
+        let model = Lfm2ModelBuilder::new(gpu.ctx.clone(), gpu.engine.clone(), &checkpoint, config)
+            .with_trainable_base(true)
+            .with_shared_head(true)
+            .build()
+            .expect("build")
+            // A built model keeps its table frozen until it is selected, as
+            // `train` and `pretrain` select it.
+            .with_trainable_base_weights(|_| true)
+            .expect("every weight trains");
+        assert!(model.embed_tokens.requires_grad);
+        assert!(Arc::ptr_eq(
+            &model.lm_head.weight.grad,
+            &model.embed_tokens.grad
+        ));
+        model
+    };
+    let gradients = |model: &Lfm2Model| -> Vec<Vec<f32>> {
+        model
+            .params()
+            .iter()
+            .map(|p| {
+                let gradient = p.grad.borrow();
+                let gradient = gradient.as_ref().expect("a gradient on every parameter");
+                pollster::block_on(gradient.to_vec(&gpu.ctx)).expect("GPU readback")
+            })
+            .collect()
+    };
+
+    let packed_model = build().with_segment_attention(true);
+    let out = packed_pass(&gpu, &packed_model, &sequences);
+    let packed = host(&gpu, &out);
+    out.accumulate_grad(
+        &gpu.engine,
+        &UnifiedTensor::new(&gpu.ctx, &seed, &out.data.shape),
+    );
+    out.backward(&gpu.engine);
+
+    let alone_model = build();
+    let mut start = 0;
+    for (s, ids) in sequences.iter().enumerate() {
+        let range = start * VOCAB..(start + ids.len()) * VOCAB;
+        start += ids.len();
+        let out = alone_model.forward_batch(&gpu.engine, &[ids]);
+        assert_close(
+            &packed[range.clone()],
+            &host(&gpu, &out),
+            1e-5,
+            &format!("logits of {s}"),
+        );
+        out.accumulate_grad(
+            &gpu.engine,
+            &UnifiedTensor::new(&gpu.ctx, &seed[range], &out.data.shape),
+        );
+        out.backward(&gpu.engine);
+    }
+
+    let (got, want) = (gradients(&packed_model), gradients(&alone_model));
+    assert_eq!(got.len(), want.len());
+    for (i, (got, want)) in got.iter().zip(&want).enumerate() {
+        let scale = want.iter().fold(1.0f32, |m, v| m.max(v.abs()));
+        assert_close(got, want, 1e-5 * scale, &format!("gradient {i}"));
+        assert!(want.iter().any(|v| *v != 0.0), "gradient {i} is zero");
     }
 }
 
