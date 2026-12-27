@@ -2341,3 +2341,81 @@ fn an_untied_run_resumes_untied_without_the_flag() {
     assert!(trained.contains_key(HEAD));
     assert!(trained[HEAD] != trained[TABLE]);
 }
+
+/// The tensors of a saved file as their shapes and bytes. The order of a
+/// file's metadata changes from run to run, so whole files are not compared.
+fn tensor_bytes(path: &Path) -> std::collections::BTreeMap<String, (Vec<usize>, Vec<u8>)> {
+    let bytes = std::fs::read(path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+    safetensors::SafeTensors::deserialize(&bytes)
+        .expect("safetensors")
+        .tensors()
+        .into_iter()
+        .map(|(name, view)| (name, (view.shape().to_vec(), view.data().to_vec())))
+        .collect()
+}
+
+/// The static arena changes no bit of a pretraining run, with the table tied
+/// to the output head and with a head of its own: the same losses and the
+/// same saved weights as with `--no-static-arena`.
+#[test]
+#[ignore = "needs a GPU"]
+fn the_static_arena_changes_no_result_tied_or_untied() {
+    let dir = common::TempDir::new("pretrain-arena");
+    let corpus = dir.path().join("corpus.txt");
+    std::fs::write(&corpus, SENTENCE.repeat(100)).expect("write corpus");
+    for (name, tie) in [("tied", &[][..]), ("untied", &["--no-tie-embeddings"])] {
+        let run = |arm: &str, switch: &[&str]| {
+            let model = dir.path().join(format!("{name}-{arm}"));
+            let flags = [
+                "--max-steps",
+                "8",
+                "--warmup-steps",
+                "0",
+                "--lr",
+                "3e-3",
+                "--log-every",
+                "1",
+                "--batch-size",
+                "2",
+                "--grad-accum",
+                "2",
+            ];
+            let out = pretrain(&corpus, &model, &[&flags[..], tie, switch].concat());
+            json_of(&out);
+            assert_eq!(tied_in_config(&model), tie.is_empty());
+            let losses: Vec<u64> = std::fs::read_to_string(model.join("metrics.jsonl"))
+                .expect("metrics")
+                .lines()
+                .filter_map(|line| {
+                    serde_json::from_str::<Value>(line).expect("json")["loss"].as_f64()
+                })
+                .map(f64::to_bits)
+                .collect();
+            assert_eq!(losses.len(), 8, "one loss a step");
+            let weights = ["trained_weights.safetensors", "model.safetensors"]
+                .map(|file| tensor_bytes(&model.join(file)));
+            (losses, weights, text(&out.stderr))
+        };
+        let (losses, weights, stderr) = run("arena", &[]);
+        let (pool_losses, pool_weights, pool_stderr) = run("pool", &["--no-static-arena"]);
+        assert_eq!(losses, pool_losses, "{name}");
+        assert!(weights == pool_weights, "{name}: the saved weights differ");
+        assert_eq!(weights[0].contains_key(HEAD), !tie.is_empty(), "{name}");
+        let report = stderr
+            .lines()
+            .find(|line| line.starts_with("static arena: "))
+            .unwrap_or_else(|| panic!("{name}: the arena was not used: {stderr}"));
+        println!("{name}: {report}");
+        assert!(
+            report.ends_with(
+                " 0 buffers taken outside it after step 1, 0 replans, \
+                 0 micro-batches left to the pool"
+            ),
+            "{report}"
+        );
+        assert!(
+            !pool_stderr.contains("static arena"),
+            "{name}: {pool_stderr}"
+        );
+    }
+}
