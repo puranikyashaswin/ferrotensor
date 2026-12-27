@@ -1438,17 +1438,21 @@ mod tests {
         // Large enough for a kernel on the first run.
         let n = CHAIN_NOW_ELEMENTS;
         let values: Vec<f32> = (0..n).map(|i| (i % 7) as f32 - 3.0).collect();
-        let want: Vec<f32> = values.iter().map(|v| (v * 3.0 + 1.0).max(0.0)).collect();
         let x = crate::Tensor::from_data(&values, &[n], &device);
-        let chain = || x.mul_scalar(3.0).add_scalar(1.0).relu().to_vec();
+        // Another factor on each run: a buffer left unwritten then holds the
+        // values of an earlier one. The chain's shape stays the same.
+        let check = |k: f32| {
+            let want: Vec<f32> = values.iter().map(|v| (v * k + 1.0).max(0.0)).collect();
+            assert_eq!(x.mul_scalar(k).add_scalar(1.0).relu().to_vec(), want);
+        };
         ctx.set_fusion(false);
-        assert_eq!(chain(), want);
+        check(3.0);
         ctx.set_fusion(true);
 
         ctx.engine.spoil_chains(true);
-        assert_eq!(chain(), want);
+        check(4.0);
         ctx.engine.spoil_chains(false);
-        assert_eq!(chain(), want);
+        check(5.0);
         assert_eq!((ctx.engine.compiled_chains(), ctx.chain_runs()), (0, 0));
         // Three runs of three ops, each op in its own dispatch.
         assert_eq!((ctx.step_runs(), device.dispatch_count()), (2, 9));
