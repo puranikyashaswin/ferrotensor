@@ -184,6 +184,104 @@ fn reference(p: &[Vec<f64>], spec: LoopSpec) -> Vec<f64> {
         .collect()
 }
 
+/// The gradients of `sum(cotangent * out)` of the reference by the chain rule,
+/// one for each input, for SiLU without the residual: rows of 1e16 are past
+/// what central differences can step.
+fn reference_gradients(p: &[Vec<f64>], cotangent: &[f64], spec: LoopSpec) -> Vec<Vec<f64>> {
+    assert!(spec.act == LoopAct::Silu && !spec.residual);
+    let sigmoid = |x: f64| 1.0 / (1.0 + (-x).exp());
+    let silu = |x: f64| x * sigmoid(x);
+    let slope = |x: f64| sigmoid(x) * (1.0 + x * (1.0 - sigmoid(x)));
+    let width = p[3].len();
+    let mut grads: Vec<Vec<f64>> = p.iter().map(|t| vec![0.0; t.len()]).collect();
+    let mut lambda = cotangent.to_vec();
+    for steps in (0..spec.steps).rev() {
+        // The input of the step being taken back.
+        let states = reference(p, LoopSpec { steps, ..spec });
+        for (h, lambda) in states
+            .chunks_exact(width)
+            .zip(lambda.chunks_exact_mut(width))
+        {
+            let mean = h.iter().map(|x| x * x).sum::<f64>() / width as f64;
+            let m = 1.0 / (mean + f64::from(spec.eps)).sqrt();
+            let n: Vec<f64> = h.iter().zip(&p[1]).map(|(h, s)| h * m * s).collect();
+            let mut dn = vec![0.0; width];
+            for j in 0..width {
+                // n W + b with the weights at `at`: 2 the linear, 4 the gate.
+                let linear = |at: usize| {
+                    let products = n.iter().enumerate().map(|(i, n)| n * p[at][i * width + j]);
+                    p[at + 1][j] + products.sum::<f64>()
+                };
+                let a = linear(2);
+                let g = (p.len() > 4).then(|| linear(4));
+                let dz = lambda[j] * slope(g.map_or(a, |g| silu(g) * a));
+                let mut back = |at: usize, d: f64| {
+                    for i in 0..width {
+                        grads[at][i * width + j] += n[i] * d;
+                        dn[i] += p[at][i * width + j] * d;
+                    }
+                    grads[at + 1][j] += d;
+                };
+                back(2, g.map_or(dz, |g| dz * silu(g)));
+                if let Some(g) = g {
+                    back(4, dz * slope(g) * a);
+                }
+            }
+            let shdn: f64 = (0..width).map(|i| p[1][i] * h[i] * dn[i]).sum();
+            for i in 0..width {
+                grads[1][i] += m * h[i] * dn[i];
+                lambda[i] = m * p[1][i] * dn[i] - m.powi(3) * h[i] * shdn / width as f64;
+            }
+        }
+    }
+    grads[0] = lambda;
+    grads
+}
+
+/// The largest difference of `got` from `want` and its element: absolute, or
+/// relative to that element of `want`. A NaN sorts above every number.
+fn worst(got: &[f32], want: &[f64], relative: bool) -> (f64, usize) {
+    got.iter()
+        .zip(want)
+        .map(|(&got, &want)| match (f64::from(got) - want).abs() {
+            off if relative && off != 0.0 => off / want.abs(),
+            off => off,
+        })
+        .zip(0..)
+        .max_by(|a, b| a.0.total_cmp(&b.0))
+        .expect("an element")
+}
+
+/// One tensor's lines of a report: the kernel's and the ops' values beside the
+/// f64 reference at the element furthest from it, absolutely and relative to
+/// it, and whether both are everywhere within `TOL` of the reference's largest
+/// value.
+///
+/// For the rows of 1e16 below: from h to its gradient lie 4 steps of about
+/// 2 H + 10 roundings forward and 2 H + 14 back, 224 roundings of 2^-24, and
+/// the two terms of dh cancel little (their sizes add up to at most 1.3 of its
+/// largest value), so f32 is good to about 2e-5 of that value. A lost
+/// projection term is 0.28 of it, 0.02 with the gate.
+fn compare(name: &str, kernel: &[f32], ops: &[f32], want: &[f64]) -> (bool, String) {
+    assert_eq!([kernel.len(), ops.len()], [want.len(); 2], "{name}: length");
+    let size = want.iter().fold(0.0f64, |size, w| size.max(w.abs()));
+    let bound = f64::from(TOL) * size;
+    let mut lines = format!("  {name}, allowed {bound:.2e}\n");
+    for (kind, relative) in [("absolute", false), ("relative", true)] {
+        let (k, at_k) = worst(kernel, want, relative);
+        let (o, at_o) = worst(ops, want, relative);
+        let i = if o.total_cmp(&k).is_gt() { at_o } else { at_k };
+        lines += &format!(
+            "    {kind}: kernel {k:.2e}, ops {o:.2e}; at {i}: kernel {:e}, ops {:e}, f64 {:e}\n",
+            kernel[i], ops[i], want[i]
+        );
+    }
+    let within = [kernel, ops]
+        .iter()
+        .all(|got| worst(got, want, false).0 <= bound);
+    (within, lines)
+}
+
 /// `sum(cotangent * out)` of the reference.
 fn loss(p: &[Vec<f64>], cotangent: &[f64], spec: LoopSpec) -> f64 {
     let out = reference(p, spec);
@@ -427,6 +525,8 @@ fn rows_too_large_to_cube_keep_the_projection_of_the_norm() {
         residual: false,
     };
     let large: Vec<f32> = values(2 * H, 0).into_iter().map(|x| x * 2e16).collect();
+    let cotangent: Vec<f64> = values(2 * H, 11).into_iter().map(f64::from).collect();
+    let (mut close, mut report) = (true, String::new());
     for gated in [false, true] {
         let inputs = || (leaf(&ctx, &large, &[2, H]), weights(&ctx, H, gated));
         let (h, w) = inputs();
@@ -434,22 +534,33 @@ fn rows_too_large_to_cube_keep_the_projection_of_the_norm() {
         let out = run(&h, &w, spec, &engine);
         assert_eq!(ctx.gpu_counters().since(&before).dispatches, 1);
         let (h_ops, w_ops) = inputs();
-        let want = as_ops(&h_ops, &w_ops, spec, &engine);
-        assert_close("out", &read(&ctx, &out.data), &read(&ctx, &want.data));
-
+        let ops = as_ops(&h_ops, &w_ops, spec, &engine);
         back(&out, &engine);
-        back(&want, &engine);
-        // The gradient of h is about 1e-16: compare against its own size.
-        let (got, want) = (gradient(&h), gradient(&h_ops));
-        let size = want.iter().fold(0.0f32, |size, w| size.max(w.abs()));
+        back(&ops, &engine);
+
+        // Both paths against f64: the output, then every gradient. That of h
+        // is about 1e-16, so each tensor is held to its own size.
+        let p = host_inputs(&h, &w);
+        let grads = reference_gradients(&p, &cotangent, spec);
+        let size = grads[0].iter().fold(0.0f64, |size, g| size.max(g.abs()));
         assert!(size > 0.0 && size < 1e-12, "gated {gated}: size {size}");
-        for (i, (g, w)) in got.iter().zip(&want).enumerate() {
-            assert!(
-                (g - w).abs() <= TOL * size,
-                "gated {gated}: grad of h element {i}: {g} is not {w}"
-            );
+        report += &format!("gated {gated}:\n");
+        let mut check = |name: &str, kernel: &[f32], ops: &[f32], want: &[f64]| {
+            let (within, lines) = compare(name, kernel, ops, want);
+            close &= within;
+            report += &lines;
+        };
+        let (kernel, ops) = (read(&ctx, &out.data), read(&ctx, &ops.data));
+        check("out", &kernel, &ops, &reference(&p, spec));
+        let leaves = std::iter::once(&h).chain(&w);
+        let leaves_ops = std::iter::once(&h_ops).chain(&w_ops);
+        let names = ["h", "norm", "linear", "bias", "gate", "gate bias"];
+        for (((kernel, ops), want), name) in leaves.zip(leaves_ops).zip(&grads).zip(names) {
+            let name = format!("grad of {name}");
+            check(&name, &gradient(kernel), &gradient(ops), want);
         }
     }
+    assert!(close, "off the f64 reference:\n{report}");
 }
 
 /// The tape runs the kernels only where measurement found them faster: rows of
