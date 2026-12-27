@@ -144,34 +144,39 @@ fn sl_step_back(lane: u32, at: u32, rows: u32, eps: f32) {
     workgroupBarrier();
     sl_sums(lane, at, rows);
     workgroupBarrier();
-    // dn takes over w_n: the normed rows are not needed again.
+    // dn takes over w_n and q = m h takes over w_h: neither the normed rows
+    // nor the state is needed again.
     for (var e = lane; e < size; e += WG) {
         w_n[e] = sl_pull(e);
+        w_h[e] *= w_m[e / H4];
     }
     workgroupBarrier();
-    // ds[j] += sum over rows of m h dn, and each row's sum of s h dn.
+    // ds[j] += sum over rows of q dn, and each row's sum of s q dn.
     for (var j = lane; j < H4; j += WG) {
         var ds = vec4<f32>(0.0);
         for (var r = 0u; r < rows; r++) {
-            ds += w_m[r] * w_h[r * H4 + j] * w_n[r * H4 + j];
+            ds += w_h[r * H4 + j] * w_n[r * H4 + j];
         }
         sl_part[at + AT_DS + j] += ds;
     }
     if lane < rows {
-        var shdn = 0.0;
+        var sqdn = 0.0;
         for (var j = 0u; j < H4; j++) {
-            shdn += dot(sl_s[j] * w_h[lane * H4 + j], w_n[lane * H4 + j]);
+            sqdn += dot(sl_s[j] * w_h[lane * H4 + j], w_n[lane * H4 + j]);
         }
-        w_dot[lane] = shdn;
+        w_dot[lane] = sqdn;
     }
     workgroupBarrier();
-    // dh = m s dn - (m^3 / H) h sum(s h dn), plus lambda itself if residual.
-    // m^3 alone is below f32 for rows of about 4e12 and more, so each factor m
-    // goes to what it brings near 1.
+    // dh = m (s dn - q sum(s q dn) / H), plus lambda itself if residual. A
+    // compiler may regroup the factors of one product (Metal compiles with
+    // fast math), and m^3 is below f32 for rows of about 4e12 and more: as
+    // m (m h) (m sum(s h dn)) / H the second term came out as 0 on Apple
+    // silicon. Here q and the sum come from memory, so a product holds one m,
+    // or two if q is forwarded, and m^2 is a normal f32 for every row whose
+    // sum of squares f32 holds.
     for (var e = lane; e < size; e += WG) {
         let r = e / H4;
-        let m = w_m[r];
-        let dh = m * sl_s[e % H4] * w_n[e] - m * (m * w_h[e]) * (m * w_dot[r]) / f32(H);
+        let dh = w_m[r] * (sl_s[e % H4] * w_n[e] - w_h[e] * w_dot[r] / f32(H));
         w_lam[e] = select(dh, w_lam[e] + dh, RESIDUAL);
     }
 }
