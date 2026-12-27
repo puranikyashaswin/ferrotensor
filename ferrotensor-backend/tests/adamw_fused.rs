@@ -13,6 +13,7 @@
 use ferrotensor_backend::{
     with_fused_adamw, AdamParams, ComputeEngine, UnifiedTensor, WgpuContext,
 };
+use std::io::Write as _;
 
 /// Error allowed between the f32 kernel and the f64 reference, relative to the
 /// expected value.
@@ -324,6 +325,93 @@ fn the_fused_step_matches_scaling_then_adamw_update() {
             assert_close(&gpu.read(got), &want, 1.0, &format!("{what}, step {step}"));
         }
     }
+}
+
+/// Values in [-1, 1) that use the whole mantissa, the same on every run.
+fn noise(len: usize, seed: u32) -> Vec<f32> {
+    let mut x = seed.wrapping_mul(0x9E37_79B9) | 1;
+    (0..len)
+        .map(|_| {
+            x ^= x << 13;
+            x ^= x >> 17;
+            x ^= x << 5;
+            (x >> 8) as f32 / 8_388_608.0 - 1.0
+        })
+        .collect()
+}
+
+/// The fused kernel gives the weights and moments of scaling the gradient and
+/// then `adamw_update` bit for bit, with factors whose products round, on
+/// random values: whole tensors whose last workgroup is partly filled, and a
+/// range that starts inside a workgroup. Bits that differ fail the test on
+/// Vulkan; elsewhere the line written below says how many do.
+#[test]
+#[ignore = "needs a GPU"]
+fn the_fused_kernel_has_the_bits_of_the_two_dispatches() {
+    let gpu = gpu();
+    let len = 64 * 40 + 13;
+    let range = 70..len - 5;
+    let tensor = |values: &[f32]| gpu.tensor(values, &[len]);
+    let mut differ = 0;
+    for (seed, scale) in [(1, 0.37), (11, 1.73), (21, 2.9e-3)] {
+        let (weight, m) = (noise(len, seed), noise(len, seed + 1));
+        let v: Vec<f32> = noise(len, seed + 2).iter().map(|x| x * x).collect();
+        let state = || [tensor(&weight), tensor(&m), tensor(&v)];
+        let (whole, two, ranged, two_ranged) = (state(), state(), state(), state());
+        for step in 1..=3 {
+            let grad = noise(len, seed + 2 + step);
+            let params = DECAY.params(step + 2);
+            let engine = &gpu.engine;
+            engine
+                .adamw_fused_step(
+                    &gpu.ctx,
+                    &whole[0],
+                    &tensor(&grad),
+                    &whole[1],
+                    &whole[2],
+                    &params,
+                    scale,
+                )
+                .unwrap();
+            let [w, m, v] = &ranged;
+            let raw = tensor(&grad);
+            with_fused_adamw(scale, || {
+                engine.adamw_update_range(&gpu.ctx, w, &raw, m, v, &params, range.clone())
+            })
+            .0
+            .unwrap();
+            let scaled = tensor(&grad);
+            engine.gradient_scale(&gpu.ctx, &scaled, scale);
+            let [w, m, v] = &two;
+            engine.adamw_update(&gpu.ctx, w, &scaled, m, v, &params);
+            let [w, m, v] = &two_ranged;
+            engine
+                .adamw_update_range(&gpu.ctx, w, &scaled, m, v, &params, range.clone())
+                .unwrap();
+        }
+        for (got, want) in [(&whole, &two), (&ranged, &two_ranged)] {
+            for (got, want) in got.iter().zip(want) {
+                let (got, want) = (gpu.read(got), gpu.read(want));
+                differ += got
+                    .iter()
+                    .zip(&want)
+                    .filter(|(got, want)| got.to_bits() != want.to_bits())
+                    .count();
+            }
+        }
+    }
+    // A passing run shows this line too: libtest holds back `eprintln!`, not a
+    // direct write.
+    writeln!(
+        std::io::stderr(),
+        "fused AdamW on {}: {differ} values differ from the two dispatches",
+        gpu.ctx.adapter_info()
+    )
+    .unwrap();
+    assert!(
+        differ == 0 || !gpu.ctx.adapter_info().contains("Vulkan"),
+        "{differ} values differ from the two dispatches"
+    );
 }
 
 /// Inside the scope every AdamW update of this thread is the fused kernel's,
