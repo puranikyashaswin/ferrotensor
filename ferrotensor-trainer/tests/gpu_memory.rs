@@ -187,6 +187,18 @@ fn check_memory_report(fused: bool) {
             r.peak_total_bytes
                 >= r.peak.live_bytes + r.peak.pool_idle_bytes + r.peak.awaiting_gpu_bytes
         );
+        // The breakdown at the total peak is of that moment: it adds up.
+        for (at, total) in [
+            (&r.at_total_peak, r.peak_total_bytes),
+            (&r.overall_at_total_peak, r.overall_peak_total_bytes),
+        ] {
+            assert_eq!(
+                at.live_bytes + at.pool_idle_bytes + at.awaiting_gpu_bytes,
+                total
+            );
+            let tensors: u64 = at.categories.iter().map(|c| c.allocated_bytes).sum();
+            assert_eq!(tensors + at.pool_slack_bytes, at.live_bytes);
+        }
         assert!(r.overall_peak_total_bytes >= r.peak_total_bytes);
         assert_eq!(r.live.awaiting_gpu_bytes, 0, "record waits for the GPU");
         assert_eq!(r.pool_cap_bytes, DEFAULT_MAX_POOLED_BYTES);

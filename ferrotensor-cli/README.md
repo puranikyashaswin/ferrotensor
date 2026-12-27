@@ -672,7 +672,10 @@ sequences) and at the highest point seen so far in the run. The rows:
 
 The rows down to pool idle are taken at the moment the live tensors peaked.
 The last three are the highest each value reached, so they can come from
-other moments and need not add up with the rows above.
+other moments and need not add up with the rows above. A second block below
+the table splits the moment the total incl. awaiting GPU was highest (its
+rows add up), which shows what fills that peak when it is not the moment the
+live tensors peaked (`at_total_peak` in the JSON).
 
 A buffer Ferrotensor drops stays on the GPU until wgpu destroys it, which
 it does only after the work using it has run and the device is maintained
