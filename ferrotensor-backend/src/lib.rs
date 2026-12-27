@@ -88,4 +88,6 @@ pub use profile::GpuCounterSnapshot;
 pub use shader_checks::{ShaderChecks, SHADER_CHECKS_ENV};
 pub use slot_memory::SlotMemory;
 pub use staging::MAX_UPLOADS_AHEAD;
-pub use tensor::{DType, PendingReadback, PendingReadbacks, ReadbackError, UnifiedTensor};
+pub use tensor::{
+    DType, PendingReadback, PendingReadbacks, ReadbackError, StagingPool, UnifiedTensor,
+};

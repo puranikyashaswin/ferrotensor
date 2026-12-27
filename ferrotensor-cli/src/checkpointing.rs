@@ -8,6 +8,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 
 use ferrotensor_autograd::Tensor;
+use ferrotensor_backend::StagingPool;
 use ferrotensor_trainer::snapshot::{
     finish_interrupted_save, write_checkpoint, CheckpointTarget, CheckpointWriter, SaveState,
 };
@@ -274,10 +275,17 @@ pub(crate) fn finish_save(adapter: &Path) -> Result<(), Box<dyn std::error::Erro
     Ok(())
 }
 
+/// Periodic saves at most this many steps apart keep their staging buffers for
+/// the next one. Making them costs about as much as a training step, so further
+/// apart it is under 1 percent, and the host memory is better given back.
+const KEEP_STAGING_UP_TO: usize = 100;
+
 /// Writes a run's checkpoints on a background thread, one at a time.
 #[derive(Default)]
 pub(crate) struct Saver {
     writer: CheckpointWriter,
+    /// The staging buffers kept from one save to the next, if they are.
+    staging: Option<StagingPool>,
     #[cfg(test)]
     delay: std::time::Duration,
     #[cfg(test)]
@@ -285,12 +293,17 @@ pub(crate) struct Saver {
 }
 
 impl Saver {
-    /// A saver whose writes take as long as `preemption` asks, in tests.
-    pub(crate) fn new(preemption: &Preemption) -> Self {
+    /// A saver for a run that saves every `save_every` steps, 0 for one with
+    /// no periodic save. Its writes take as long as `preemption` asks, in
+    /// tests.
+    pub(crate) fn new(preemption: &Preemption, save_every: usize) -> Self {
         #[cfg(not(test))]
         let _ = preemption;
         Self {
             writer: CheckpointWriter::default(),
+            staging: (1..=KEEP_STAGING_UP_TO)
+                .contains(&save_every)
+                .then(StagingPool::default),
             #[cfg(test)]
             delay: preemption.write_delay,
             #[cfg(test)]
@@ -322,7 +335,7 @@ impl Saver {
         if asked.elapsed() >= std::time::Duration::from_millis(100) {
             self.waited.fetch_add(1, Ordering::SeqCst);
         }
-        let pending = trainer.start_capture(params)?;
+        let pending = trainer.start_capture(params, self.staging.as_ref())?;
         #[cfg(test)]
         let delay = self.delay;
         self.writer.submit(move || {

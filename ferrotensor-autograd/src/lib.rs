@@ -15,7 +15,7 @@
 
 use ferrotensor_backend::{
     AdamParams, AttentionOptions, ComputeEngine, DType, Epilogue, FlatLayout, LayerNormError,
-    LoraGrad, PendingReadbacks, ReadbackError, RopeFreqs, UnifiedTensor, WgpuContext,
+    LoraGrad, PendingReadbacks, ReadbackError, RopeFreqs, StagingPool, UnifiedTensor, WgpuContext,
 };
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
@@ -2502,13 +2502,15 @@ pub trait Optimizer: Send + Sync {
     /// asks for the copies and returns, and
     /// [`finish`](PendingOptimizerState::finish) waits for them later, on this
     /// thread or another. The state is the one at this call, whatever trains
-    /// the parameters afterwards.
+    /// the parameters afterwards. With a `pool`, the staging buffers of the
+    /// copies come from it and go back to it (see [`StagingPool`]).
     ///
-    /// The default calls `save_state`, which waits here.
+    /// The default calls `save_state`, which waits here and uses no `pool`.
     fn start_save_state(
         &self,
         ctx: &Arc<WgpuContext>,
         named_params: &HashMap<String, Tensor>,
+        _pool: Option<&StagingPool>,
     ) -> Option<PendingOptimizerState> {
         self.save_state(ctx, named_params)
             .map(PendingOptimizerState::ready)
@@ -3084,7 +3086,7 @@ impl Optimizer for AdamW {
         ctx: &Arc<WgpuContext>,
         named_params: &HashMap<String, Tensor>,
     ) -> Option<OptimizerCheckpoint> {
-        let pending = self.start_save_state(ctx, named_params)?;
+        let pending = self.start_save_state(ctx, named_params, None)?;
         Some(
             pending
                 .finish(ctx)
@@ -3095,10 +3097,11 @@ impl Optimizer for AdamW {
         &self,
         ctx: &Arc<WgpuContext>,
         named_params: &HashMap<String, Tensor>,
+        pool: Option<&StagingPool>,
     ) -> Option<PendingOptimizerState> {
         let mut parts = Vec::new();
         let state = self.state_parts(named_params, &mut parts);
-        let copies = UnifiedTensor::start_readback_parts(ctx, &parts);
+        let copies = UnifiedTensor::start_readback_parts(ctx, &parts, pool);
         Some(PendingOptimizerState::new(copies, |values| {
             OptimizerCheckpoint::AdamW(state(values))
         }))

@@ -12,7 +12,7 @@ use crate::{SlotMemory, WgpuContext};
 use std::fmt;
 use std::ops::Range;
 use std::sync::atomic::{AtomicU8, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Instant;
 use wgpu::Buffer;
 
@@ -825,9 +825,13 @@ impl UnifiedTensor {
     /// of the tensor's buffer. All the copies are submitted together, into as
     /// few staging buffers as their sizes allow, and count as one readback.
     /// A range that ends past the buffer is cut at its end.
+    ///
+    /// With a `pool`, staging buffers left there by an earlier read-back are
+    /// used again, and [`PendingReadbacks::finish`] puts its own there.
     pub fn start_readback_parts(
         context: &WgpuContext,
         parts: &[(&UnifiedTensor, Range<usize>)],
+        pool: Option<&StagingPool>,
     ) -> PendingReadbacks {
         let limit = context.device.limits().max_buffer_size.min(STAGING_LIMIT);
         let sources: Vec<Range<u64>> = parts
@@ -849,6 +853,9 @@ impl UnifiedTensor {
         let buffers: Vec<(Buffer, Allocation)> = sizes
             .iter()
             .map(|&size| {
+                if let Some(idle) = pool.and_then(|pool| pool.take(size)) {
+                    return idle;
+                }
                 let buffer = context.device.create_buffer(&wgpu::BufferDescriptor {
                     label: Some("Staging"),
                     size,
@@ -882,11 +889,12 @@ impl UnifiedTensor {
                     Staged {
                         buffer,
                         state,
-                        _counted: counted,
+                        counted,
                     }
                 })
                 .collect(),
             parts: places,
+            pool: pool.cloned(),
         }
     }
 
@@ -1366,19 +1374,49 @@ fn staging_layout(sources: &[Range<u64>], limit: u64) -> (Vec<u64>, Vec<Place>) 
     (sizes, places)
 }
 
+/// Staging buffers of finished read-backs, kept for the next one. Making them
+/// anew can cost as much as the copy into them, which a read-back that repeats,
+/// such as a periodic checkpoint, then saves. A buffer stays, and its host
+/// memory with it, until a read-back of its size takes it or the last clone of
+/// the pool is dropped.
+#[derive(Clone, Default)]
+pub struct StagingPool {
+    idle: Arc<Mutex<Vec<(Buffer, Allocation)>>>,
+}
+
+impl StagingPool {
+    /// The bytes of the buffers that wait here for a read-back.
+    pub fn idle_bytes(&self) -> u64 {
+        self.idle().iter().map(|(buffer, _)| buffer.size()).sum()
+    }
+
+    fn take(&self, size: u64) -> Option<(Buffer, Allocation)> {
+        let mut idle = self.idle();
+        let at = idle.iter().position(|(buffer, _)| buffer.size() == size)?;
+        Some(idle.swap_remove(at))
+    }
+
+    fn idle(&self) -> MutexGuard<'_, Vec<(Buffer, Allocation)>> {
+        // The list is whole after a panic elsewhere: entries are only added
+        // and removed.
+        self.idle.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
 /// Copies of parts of tensors to host memory that the GPU has been asked to
 /// make, as [`UnifiedTensor::start_readback_parts`] returns them.
 #[must_use]
 pub struct PendingReadbacks {
     staging: Vec<Staged>,
     parts: Vec<Place>,
+    pool: Option<StagingPool>,
 }
 
 /// One staging buffer of [`PendingReadbacks`].
 struct Staged {
     buffer: Buffer,
     state: Arc<AtomicU8>,
-    _counted: Allocation,
+    counted: Allocation,
 }
 
 impl PendingReadbacks {
@@ -1420,6 +1458,10 @@ impl PendingReadbacks {
         drop(views);
         for staged in &self.staging {
             staged.buffer.unmap();
+        }
+        if let Some(pool) = &self.pool {
+            let handed_back = self.staging.into_iter().map(|s| (s.buffer, s.counted));
+            pool.idle().extend(handed_back);
         }
         Ok(values)
     }

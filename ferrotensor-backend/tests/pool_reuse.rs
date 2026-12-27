@@ -8,7 +8,9 @@
 #![allow(clippy::expect_used)]
 
 use ferrotensor_backend::memory::wgpu_buffer_size;
-use ferrotensor_backend::{wgpu, ComputeEngine, MemoryCategory, UnifiedTensor, WgpuContext};
+use ferrotensor_backend::{
+    wgpu, ComputeEngine, MemoryCategory, StagingPool, UnifiedTensor, WgpuContext,
+};
 use std::io::Write as _;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -357,4 +359,28 @@ fn an_idle_pool_holds_128_mib_by_default_and_a_set_cap_replaces_that() {
         assert_eq!(ctx.pool.buffers_created(), created + 1, "{cap:?}");
         drop(again);
     }
+}
+
+/// A second read-back through a pool takes the staging buffer the first one
+/// handed back, and gives the values of its own copy.
+#[test]
+#[ignore = "needs a GPU"]
+fn a_staging_pool_hands_its_buffer_to_the_next_read_back() {
+    let (ctx, _, src) = setup();
+    let other = UnifiedTensor::new(&ctx, &[2.0; N], &[N]);
+    let pool = StagingPool::default();
+
+    let first = UnifiedTensor::start_readback_parts(&ctx, &[(&src, 0..N)], Some(&pool));
+    assert_eq!(first.finish(&ctx).expect("the first"), [vec![1.0; N]]);
+    let kept = pool.idle_bytes();
+    assert_eq!(kept, N as u64 * 4);
+
+    let second = UnifiedTensor::start_readback_parts(&ctx, &[(&other, 0..N)], Some(&pool));
+    assert_eq!(
+        pool.idle_bytes(),
+        0,
+        "a buffer was made beside the one kept"
+    );
+    assert_eq!(second.finish(&ctx).expect("the second"), [vec![2.0; N]]);
+    assert_eq!(pool.idle_bytes(), kept);
 }

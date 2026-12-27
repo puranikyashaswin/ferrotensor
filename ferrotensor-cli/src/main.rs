@@ -3409,7 +3409,7 @@ async fn train_with_flag(
             progress: Some(args.out.join("training_state.json")),
         })
     };
-    let mut saver = Saver::new(preemption);
+    let mut saver = Saver::new(preemption, args.save_every);
 
     // A run of several processes cannot resume, so it keeps Ctrl-C as it was.
     if catch_signals && !distributed {

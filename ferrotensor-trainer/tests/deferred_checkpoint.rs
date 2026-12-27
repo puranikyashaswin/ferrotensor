@@ -120,7 +120,7 @@ fn a_snapshot_finished_after_more_steps_holds_the_state_of_its_start() {
         }
         let (weights_then, gradients_then) = live_bits(&gpu, &named);
         let at_once = trainer.capture(&named).expect("capture");
-        let pending = trainer.start_capture(&named).expect("start");
+        let pending = trainer.start_capture(&named, None).expect("start");
         let mut returned = Vec::new();
         for k in 3..8 {
             returned.extend(train(&mut trainer, k));

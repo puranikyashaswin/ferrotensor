@@ -23,7 +23,7 @@ use std::thread::JoinHandle;
 
 use ferrotensor_autograd::{OptimizerCheckpoint, PendingOptimizerState, Tensor};
 use ferrotensor_backend::{
-    DType, MemoryCategory, PendingReadbacks, ReadbackError, UnifiedTensor, WgpuContext,
+    DType, MemoryCategory, PendingReadbacks, ReadbackError, StagingPool, UnifiedTensor, WgpuContext,
 };
 use serde::{Deserialize, Serialize};
 
@@ -258,18 +258,21 @@ impl Trainer {
     /// # Errors
     /// A parameter that is not f32, or a failed readback.
     pub fn capture(&self, params: &HashMap<String, Tensor>) -> Result<Snapshot, TrainError> {
-        self.start_capture(params)?.finish()
+        self.start_capture(params, None)?.finish()
     }
 
     /// Asks the GPU to copy the weights and gradients of `params` and the
     /// optimizer state, and returns without waiting for it. Training can go
-    /// on: what it changes afterwards is not in the snapshot.
+    /// on: what it changes afterwards is not in the snapshot. With `staging`,
+    /// the buffers of the copies come from that pool and go back to it when
+    /// the snapshot is finished, so the next capture need not make them.
     ///
     /// # Errors
     /// A parameter that is not f32.
     pub fn start_capture(
         &self,
         params: &HashMap<String, Tensor>,
+        staging: Option<&StagingPool>,
     ) -> Result<PendingSnapshot, TrainError> {
         let f32_only = |name: &str, tensor: &UnifiedTensor| {
             if tensor.dtype != DType::FP32 {
@@ -297,8 +300,8 @@ impl Trainer {
             .chain(&self.pending_rows)
             .map(|t| (t, 0..(t.size_in_bytes() / 4) as usize))
             .collect();
-        let copies = UnifiedTensor::start_readback_parts(&self.ctx, &parts);
-        let optimizer = self.optimizer.start_save_state(&self.ctx, params);
+        let copies = UnifiedTensor::start_readback_parts(&self.ctx, &parts, staging);
+        let optimizer = self.optimizer.start_save_state(&self.ctx, params, staging);
         Ok(PendingSnapshot {
             ctx: self.ctx.clone(),
             tensors,

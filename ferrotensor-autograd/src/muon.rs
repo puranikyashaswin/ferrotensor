@@ -16,7 +16,7 @@ use crate::{
     PendingOptimizerState, Tensor,
 };
 use ferrotensor_backend::{
-    ComputeEngine, DType, Epilogue, UnifiedTensor, WgpuContext, SUM_SQUARES_CHUNK,
+    ComputeEngine, DType, Epilogue, StagingPool, UnifiedTensor, WgpuContext, SUM_SQUARES_CHUNK,
 };
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -363,7 +363,7 @@ impl Optimizer for Muon {
         ctx: &Arc<WgpuContext>,
         named_params: &HashMap<String, Tensor>,
     ) -> Option<OptimizerCheckpoint> {
-        let pending = self.start_save_state(ctx, named_params)?;
+        let pending = self.start_save_state(ctx, named_params, None)?;
         Some(
             pending
                 .finish(ctx)
@@ -375,6 +375,7 @@ impl Optimizer for Muon {
         &self,
         ctx: &Arc<WgpuContext>,
         named_params: &HashMap<String, Tensor>,
+        pool: Option<&StagingPool>,
     ) -> Option<PendingOptimizerState> {
         // The momentum buffers follow the AdamW moments in one readback.
         let mut parts = Vec::new();
@@ -388,7 +389,7 @@ impl Optimizer for Muon {
                 entries.push((name.clone(), buffer.shape.clone()));
             }
         }
-        let copies = UnifiedTensor::start_readback_parts(ctx, &parts);
+        let copies = UnifiedTensor::start_readback_parts(ctx, &parts, pool);
         let momentum = self.momentum;
         Some(PendingOptimizerState::new(copies, move |mut values| {
             let buffers = entries
