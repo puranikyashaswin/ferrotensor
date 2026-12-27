@@ -992,3 +992,315 @@ fn wrong_shapes_are_errors() {
         .input_grad(&g.ctx, &g.engine, &out, &copy, &a, Epilogue::STORE)
         .is_err());
 }
+
+const Q8B: usize = 32;
+fn block_quant(
+    data: &[f32],
+    rows: usize,
+    cols: usize,
+    col: usize,
+    blk: usize,
+) -> Result<([i8; 32], f32), ()> {
+    let (mut vals, mut amax) = ([0.0f32; 32], 0.0f32);
+    for (i, slot) in vals.iter_mut().enumerate() {
+        let row = blk * Q8B + i;
+        let v = if row < rows {
+            data[row * cols + col]
+        } else {
+            0.0
+        };
+        if !v.is_finite() {
+            return Err(());
+        }
+        *slot = v;
+        amax = amax.max(v.abs());
+    }
+    let scale = if amax == 0.0 {
+        0.0
+    } else {
+        f16_value(scale_bits(amax)) as f32
+    };
+    let mut codes = [0i8; 32];
+    if scale != 0.0 {
+        for (&v, c) in vals.iter().zip(codes.iter_mut()) {
+            *c = {
+                let m = ((f64::from(v) / f64::from(scale)).abs() + 0.5)
+                    .floor()
+                    .min(127.0) as i8;
+                if v.is_sign_negative() {
+                    -m
+                } else {
+                    m
+                }
+            };
+        }
+    }
+    Ok((codes, scale))
+}
+fn all_blocks(data: &[f32], rows: usize, cols: usize) -> Result<Vec<([i8; 32], f32)>, ()> {
+    let blocks = rows.div_ceil(Q8B);
+    (0..cols * blocks)
+        .map(|i| block_quant(data, rows, cols, i / blocks, i % blocks))
+        .collect()
+}
+fn pack_block(codes: &[i8; 32]) -> [u32; 8] {
+    std::array::from_fn(|w| {
+        (0..4).fold(0u32, |a, l| {
+            a | (u32::from(codes[4 * w + l] as u8) << (8 * l))
+        })
+    })
+}
+fn unpack_code(word: u32, lane: usize) -> i32 {
+    let byte = (word >> (8 * lane)) & 0xff;
+    (byte ^ 0x80) as i32 - 0x80
+}
+fn dequant_w(q: &[([i8; 32], f32)], k: usize, n: usize) -> Vec<f64> {
+    let b = k.div_ceil(Q8B);
+    (0..k * n)
+        .map(|i| {
+            let (c, s) = &q[(i % n) * b + (i / n) / Q8B];
+            f64::from(c[(i / n) % Q8B]) * f64::from(*s)
+        })
+        .collect()
+}
+fn ref_block(
+    x: &[f32],
+    y: &[f32],
+    q: &[([i8; 32], f32)],
+    [m, k, n]: [usize; 3],
+    orient: usize,
+) -> Vec<f64> {
+    let blocks = k.div_ceil(Q8B);
+    match orient {
+        0 => (0..m * n)
+            .map(|idx| {
+                let (row, col) = (idx / n, idx % n);
+                (0..blocks)
+                    .map(|blk| {
+                        let (codes, scale) = &q[col * blocks + blk];
+                        let dot: f64 = (0..Q8B)
+                            .filter(|&i| blk * Q8B + i < k)
+                            .map(|i| f64::from(x[row * k + blk * Q8B + i]) * f64::from(codes[i]))
+                            .sum();
+                        dot * f64::from(*scale)
+                    })
+                    .sum()
+            })
+            .collect(),
+        1 => (0..m * k)
+            .map(|idx| {
+                let (row, t) = (idx / k, idx % k);
+                (0..n)
+                    .map(|col| {
+                        let (c, s) = &q[col * blocks + t / Q8B];
+                        f64::from(y[row * n + col]) * f64::from(c[t % Q8B]) * f64::from(*s)
+                    })
+                    .sum()
+            })
+            .collect(),
+        2 | 3 => (0..k * n)
+            .map(|idx| {
+                let (t, col) = if orient == 2 {
+                    (idx / n, idx % n)
+                } else {
+                    (idx % k, idx / k)
+                };
+                (0..m)
+                    .map(|row| f64::from(x[row * k + t]) * f64::from(y[row * n + col]))
+                    .sum()
+            })
+            .collect(),
+        _ => Vec::new(),
+    }
+}
+fn close64(got: &[f64], want: &[f64], what: &str) {
+    assert_eq!(got.len(), want.len(), "{what}");
+    for (i, (&g, &w)) in got.iter().zip(want).enumerate() {
+        assert!(
+            (g - w).abs() <= 1e-11 * (1.0 + w.abs()),
+            "{what} {i}: {g} vs {w}"
+        );
+    }
+}
+#[test]
+fn q8_block_zero_extrema_ties_clipping() {
+    assert_eq!(
+        block_quant(&[0.0; 32], 32, 1, 0, 0).unwrap(),
+        ([0i8; 32], 0.0)
+    );
+    let mut data = [0.0f32; 32];
+    data[0] = 127.0;
+    for (i, v) in [0.5, -0.5, 1.5, -1.5, 2.5, -2.5, 126.5, -126.5]
+        .into_iter()
+        .enumerate()
+    {
+        data[i + 1] = v;
+    }
+    let (codes, scale) = block_quant(&data, 32, 1, 0, 0).unwrap();
+    assert_eq!(
+        (scale, &codes[..9]),
+        (1.0, &[127, 1, -1, 2, -2, 3, -3, 127, -127][..])
+    );
+    let mut huge = [1e30f32; 32];
+    huge[1] = -1e30;
+    let (clip, big) = block_quant(&huge, 32, 1, 0, 0).unwrap();
+    assert_eq!((big, clip[0], clip[1]), (65504.0, 127, -127));
+}
+#[test]
+fn q8_block_partial_width_720() {
+    for (rows, cols) in [(1, 1), (31, 3), (33, 2), (720, 3)] {
+        let (data, blocks) = (values(rows * cols, 70 + rows as u64), rows.div_ceil(32));
+        let q = all_blocks(&data, rows, cols).unwrap();
+        assert_eq!(q.len(), cols * blocks);
+        for col in 0..cols {
+            let real = rows - (blocks - 1) * 32;
+            let amax = (0..real)
+                .map(|i| data[((blocks - 1) * 32 + i) * cols + col].abs())
+                .fold(0.0f32, f32::max);
+            let (codes, scale) = &q[col * blocks + blocks - 1];
+            assert_eq!(
+                *scale,
+                f16_value(scale_bits(amax)) as f32,
+                "{rows}x{cols} c{col}"
+            );
+            assert!(
+                codes[real..].iter().all(|&c| c == 0),
+                "{rows}x{cols} c{col}"
+            );
+        }
+    }
+    let mut data = values(33 * 3, 75);
+    data[32 * 3 + 1] = 1e6;
+    let q = all_blocks(&data, 33, 3).unwrap();
+    assert!(q[1].1 < 1.0 && q[3].1 > 100.0 && q[5].1 < 1.0);
+}
+#[test]
+fn q8_block_nonfinite_rejection() {
+    for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+        for (row, col) in [(0usize, 0usize), (31, 1), (32, 0), (32, 1)] {
+            let mut data = values(33 * 2, 90);
+            data[row * 2 + col] = bad;
+            assert_eq!(all_blocks(&data, 33, 2), Err(()));
+            assert!(block_quant(&data, 33, 2, 1 - col, row / 32).is_ok());
+            assert!(block_quant(&data, 33, 2, col, usize::from(row < 32)).is_ok());
+        }
+    }
+}
+#[test]
+fn q8_block_alternating_scales() {
+    let w: Vec<f32> = [127.0f32; 32]
+        .into_iter()
+        .chain([130_048.0f32; 32])
+        .collect();
+    let q = all_blocks(&w, 64, 1).unwrap();
+    assert_eq!((q[0].1, q[1].1), (1.0, 1024.0));
+    assert!(q.iter().flat_map(|x| x.0).all(|c| c == 127));
+    let (x, y) = (vec![1.0f32; 64], vec![1.0f32]);
+    let fwd = ref_block(&x, &y, &q, [1, 64, 1], 0);
+    assert_eq!(fwd, vec![32.0 * 127.0 * 1025.0]);
+    assert_ne!(fwd, vec![32.0 * 127.0 * 2.0]);
+    let ing = ref_block(&x, &y, &q, [1, 64, 1], 1);
+    assert!(ing[..32].iter().all(|&v| v == 127.0) && ing[32..].iter().all(|&v| v == 130_048.0));
+}
+#[test]
+fn q8_block_product_orientations() {
+    let (m, k, n) = (3, 33, 5);
+    let (w, x, y) = (values(k * n, 11), values(m * k, 12), values(m * n, 13));
+    let q = all_blocks(&w, k, n).unwrap();
+    let wq = dequant_w(&q, k, n);
+    let sums = |v: Vec<(f64, f64)>| v.into_iter().map(|(s, _)| s).collect::<Vec<f64>>();
+    let fwd = sums(product(&wide(&x), &wq, [m, k, n], Epilogue::STORE, &[]));
+    close64(&ref_block(&x, &y, &q, [m, k, n], 0), &fwd, "forward");
+    let ing = sums(product(
+        &wide(&y),
+        &transpose64(&wq, k, n),
+        [m, n, k],
+        Epilogue::STORE,
+        &[],
+    ));
+    close64(&ref_block(&x, &y, &q, [m, k, n], 1), &ing, "input grad");
+    let dw = sums(product(
+        &transpose64(&wide(&x), m, k),
+        &wide(&y),
+        [k, m, n],
+        Epilogue::STORE,
+        &[],
+    ));
+    close64(
+        &ref_block(&x, &y, &q, [m, k, n], 2),
+        &dw,
+        "weight grad inputs first",
+    );
+    close64(
+        &ref_block(&x, &y, &q, [m, k, n], 3),
+        &transpose64(&dw, k, n),
+        "weight grad outputs first",
+    );
+}
+#[test]
+fn q8_block_max_accumulation() {
+    let (neg, plus) = (
+        block_quant(&[-127.0f32; 32], 32, 1, 0, 0).unwrap(),
+        block_quant(&[127.0f32; 32], 32, 1, 0, 0).unwrap(),
+    );
+    assert_eq!((neg.1, plus.1), (1.0, 1.0));
+    assert!(neg.0.iter().all(|&c| c == -127) && plus.0.iter().all(|&c| c == 127));
+    assert!(neg.0.iter().chain(plus.0.iter()).all(|&c| c != i8::MIN));
+    let same: i32 = (0..32)
+        .map(|i| i32::from(plus.0[i]) * i32::from(plus.0[i]))
+        .sum();
+    let cross: i32 = (0..32)
+        .map(|i| i32::from(neg.0[i]) * i32::from(plus.0[i]))
+        .sum();
+    assert_eq!((same, cross.abs()), (32 * 127 * 127, 32 * 127 * 127));
+}
+#[test]
+fn q8_block_packed_order_and_sign() {
+    let seq: [i8; 32] = std::array::from_fn(|i| (i as i8) - 16);
+    let words = pack_block(&seq);
+    assert_eq!(words[0], 0xf3f2_f1f0);
+    for (i, &c) in seq.iter().enumerate() {
+        assert_eq!(unpack_code(words[i / 4], i % 4), i32::from(c), "code {i}");
+    }
+    let neg = block_quant(&[-127.0f32; 32], 32, 1, 0, 0).unwrap().0;
+    assert!(pack_block(&neg).iter().all(|&w| w == 0x8181_8181));
+    assert_eq!(
+        (
+            unpack_code(0x80, 0),
+            unpack_code(0x7f, 0),
+            unpack_code(0xff, 0)
+        ),
+        (-128, 127, -1)
+    );
+}
+#[test]
+fn q8_block_dequantised_agreement() {
+    for (m, k, n) in [(2usize, 33usize, 4usize), (1, 65, 3)] {
+        let (w, x, y) = (
+            values(k * n, 200 + k as u64),
+            values(m * k, 201),
+            values(m * n, 202),
+        );
+        let q = all_blocks(&w, k, n).unwrap();
+        let wq = dequant_w(&q, k, n);
+        let sums = |v: Vec<(f64, f64)>| v.into_iter().map(|(s, _)| s).collect::<Vec<f64>>();
+        let fwd = sums(product(&wide(&x), &wq, [m, k, n], Epilogue::STORE, &[]));
+        close64(
+            &ref_block(&x, &y, &q, [m, k, n], 0),
+            &fwd,
+            "forward vs dequant",
+        );
+        let ing = sums(product(
+            &wide(&y),
+            &transpose64(&wq, k, n),
+            [m, n, k],
+            Epilogue::STORE,
+            &[],
+        ));
+        close64(
+            &ref_block(&x, &y, &q, [m, k, n], 1),
+            &ing,
+            "input grad vs dequant",
+        );
+    }
+}
