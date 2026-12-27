@@ -160,13 +160,14 @@ fn sl_sums(lane: u32, at: u32, rows: u32) {
     }
 }
 
-// Element e of dn = da W^T (+ dg Wg^T): four columns i of one row, from the
-// da and dg of the step that start at `place`.
-fn sl_pull(place: u32, e: u32) -> vec4<f32> {
+// One part of element e of dn = da W^T (+ dg Wg^T): four columns i of one
+// row, from the da and dg of the step that start at `place`. The parts
+// 0 .. share - 1 add up to the element.
+fn sl_pull(place: u32, e: u32, part: u32, share: u32) -> vec4<f32> {
     let row = place + (e / H4) * H4;
     let i = (e % H4) * 4u;
     var dn = vec4<f32>(0.0);
-    for (var j = 0u; j < H4; j++) {
+    for (var j = part; j < H4; j += share) {
         let at = i * H4 + j;
         let da = w_da[row + j];
         dn += vec4<f32>(dot(sl_w[at], da), dot(sl_w[at + H4], da), dot(sl_w[at + 2u * H4], da), dot(sl_w[at + 3u * H4], da));
@@ -223,12 +224,27 @@ fn sl_step_back(lane: u32, at: u32, rows: u32, base: u32, k: u32) {
     workgroupBarrier();
 //#end
     // dn takes over w_n and q = m h takes over w_h: neither the normed rows
-    // nor the state is needed again.
+    // nor the state is needed again. Where the rows of a chunk have fewer
+    // elements than the group has lanes, `share` lanes take a part of each
+    // element of dn, and its owner adds the parts.
+    let share = clamp(min(WG, R * H4) / size, 1u, H4);
+    for (var l = lane; l < size * share; l += WG) {
+        w_n[l] = sl_pull(place, l % size, l / size, share);
+    }
     for (var e = lane; e < size; e += WG) {
-        w_n[e] = sl_pull(place, e);
         w_h[e] *= w_m[e / H4];
     }
     workgroupBarrier();
+    if share > 1u {
+        for (var e = lane; e < size; e += WG) {
+            var dn = w_n[e];
+            for (var t = 1u; t < share; t++) {
+                dn += w_n[t * size + e];
+            }
+            w_n[e] = dn;
+        }
+        workgroupBarrier();
+    }
     // ds[j] += sum over rows of q dn, and each row's sum of s q dn.
     for (var j = lane; j < H4; j += WG) {
         var ds = vec4<f32>(0.0);
