@@ -4030,6 +4030,22 @@ fn qwen4_commands_refuse_ignored_flags_with_2() {
             "{args:?}: expected {flag_name:?} in stderr={stderr}"
         );
     }
+
+    let spec = ferrotensor(&[
+        "generate",
+        "--model",
+        pack_str,
+        "--raw",
+        "--prompt",
+        "Hi",
+        "--speculate",
+        "ngram",
+    ]);
+    let spec_err = text(&spec.stderr);
+    assert!(
+        spec_err.contains("--speculate ngram"),
+        "expected unused --speculate ngram notice on stderr, got: {spec_err}"
+    );
 }
 
 #[test]
