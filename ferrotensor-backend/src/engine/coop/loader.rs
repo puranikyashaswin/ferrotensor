@@ -401,6 +401,18 @@ fn load_b_q4(key: CoopKey, sb: &str) -> String {
 /// Each block holds 32 signed `i8` codes with one f16 scale, and rows are
 /// padded to a multiple of 32. With `b_vec8` all 8 consecutive codes sit in
 /// one block and share one scale load.
+/// Statements setting `sc` to the f32 value of the f16 scale of block `blk`,
+/// built from its bits as `q8t_f16` in q8_train.wgsl builds it:
+/// `unpack2x16float` may flush a subnormal scale to 0, and every block whose
+/// largest value is below about 0.0077 has one.
+const Q8_SCALE: &str =
+    "        let sh = (b[q8_scales + (blk >> 1u)] >> (16u * (blk & 1u))) & 0xffffu;
+        let se = (sh >> 10u) & 31u;
+        var su = bitcast<u32>(f32(sh & 1023u) * (1.0 / 16777216.0));
+        if (se != 0u) { su = (select(se + 112u, 255u, se == 31u) << 23u) | ((sh & 1023u) << 13u); }
+        sc = bitcast<f32>(su | ((sh & 0x8000u) << 16u));
+";
+
 fn load_b_q8(key: CoopKey, sb: &str) -> String {
     let nt = key.tile.threads();
     let (bn, bk) = (key.tile.bn, key.tile.bk);
@@ -438,8 +450,7 @@ fn load_b_q8(key: CoopKey, sb: &str) -> String {
         w0 = bitcast<i32>(b[wi]);
         w1 = bitcast<i32>(b[wi + 1u]);
         let blk = s >> 5u;
-        sc = unpack2x16float(b[q8_scales + (blk >> 1u)])[blk & 1u];
-      }}
+{Q8_SCALE}      }}
 {}    }}
 ",
             stage_q8_words(sb)
@@ -458,8 +469,8 @@ fn load_b_q8(key: CoopKey, sb: &str) -> String {
       if (gn < n && gk < k) {{
         let code = extractBits(bitcast<i32>(b[s >> 2u]), (s & 3u) * 8u, 8u);
         let blk = s >> 5u;
-        let sc = unpack2x16float(b[q8_scales + (blk >> 1u)])[blk & 1u];
-        v = f32(code) * sc;
+        var sc = 0.0;
+{Q8_SCALE}        v = f32(code) * sc;
       }}
       if (!(abs(v) <= F16_MAX)) {{ overflow = true; }}
       {sb}[o] = f16(clamp(v, -F16_MAX, F16_MAX));

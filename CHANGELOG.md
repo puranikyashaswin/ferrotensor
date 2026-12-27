@@ -14,6 +14,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `ferrotensor-backend`: `Q8Train`, with the kernels `q8_train.wgsl` (int8 quantization with stochastic rounding from a Philox generator or rounding to nearest, and dequantization) and `matmul_q8_train.wgsl` (the products with the int8 copy, summed in f32).
 - `ferrotensor-autograd` and `ferrotensor-trainer`: `Int8Weights` and `Trainer::enable_int8_weights` train any model on int8 copies of its weight matrices; preference pairs are refused.
 
+### Fixed
+- `ferrotensor-backend`: the cooperative-matrix kernels for 8-bit weights build an f16 scale from its bits. `unpack2x16float` may flush a subnormal scale to 0, and a block of weights below about 0.0077 in size has one.
+
 ## [0.7.6] - 2026-12-26
 
 ### Added
