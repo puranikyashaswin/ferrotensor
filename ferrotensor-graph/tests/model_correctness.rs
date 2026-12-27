@@ -607,10 +607,12 @@ fn segment_attention_takes_the_fused_qkv_group() {
 }
 
 /// Packed sequences against each one alone: within 1e-2 on the
-/// cooperative-matrix attention, which computes in f16, where the device has
-/// it, and within 1e-5 on the scalar kernels, with the separate projections
-/// and with the fused q, k and v group. Every sequence is long enough, and
-/// every head wide enough, for the cooperative kernels.
+/// cooperative-matrix kernels, which compute in f16, where the device has
+/// them, and within 1e-5 on the f32 scalar kernels, with the separate
+/// projections and with the fused q, k and v group. The scalar case turns the
+/// cooperative matmuls off too: they round their f16 inputs, and a packed
+/// product and one sequence's can take different kernels. Every sequence is
+/// long enough, and every head wide enough, for the cooperative attention.
 #[test]
 #[ignore = "needs a GPU"]
 fn segment_attention_matches_each_sequence_alone_on_either_kernel() {
@@ -621,14 +623,19 @@ fn segment_attention_matches_each_sequence_alone_on_either_kernel() {
     write_llama(dir.path(), &llama_weights(WIDE), WIDE);
     let gpu = gpu();
     gpu.engine.set_flash_coop(true);
-    let mut kernels = vec![(false, 1e-5)];
+    let mut kernels = Vec::new();
+    // First, with the matmul routing still at the device's default.
     if gpu.engine.flash_coop_active() {
         kernels.push((true, 1e-2));
     } else {
         eprintln!("no cooperative-matrix attention here: the scalar kernels only");
     }
+    kernels.push((false, 1e-5));
     for (coop, tol) in kernels {
         gpu.engine.set_flash_coop(coop);
+        if !coop {
+            gpu.engine.set_coop_routed(false);
+        }
         // The fused group needs f16 copies of the frozen weights.
         for fused in [false, true] {
             let kernel = if coop { "cooperative" } else { "scalar" };
