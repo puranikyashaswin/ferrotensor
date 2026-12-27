@@ -11,9 +11,9 @@
 // multiple of 4), H4 = H / 4, R (rows per workgroup), WG (lanes), RESIDUAL,
 // SAVED (the steps a training forward saves), KINDS (what it saves of each: h,
 // a and, gated, g), and the activation `loop_act` with its backward
-// `loop_back`. Lines from a `//#gated`, `//#plain`, `//#slots`, `//#saved` or
-// `//#unsaved` marker to its `//#end` are kept only for the matching kernel;
-// the blocks nest.
+// `loop_back`. Lines from a `//#gated`, `//#plain`, `//#slots`, `//#saved`,
+// `//#unsaved`, `//#once` or `//#stepwise` marker to its `//#end` are kept
+// only for the matching kernel; the blocks nest.
 //
 // The saved steps are one buffer of SAVED x KINDS places, each a state-sized
 // block of every row of the call: h, a and g of step k are the places

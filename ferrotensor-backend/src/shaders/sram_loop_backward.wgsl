@@ -5,7 +5,9 @@
 // `sram_loop_reduce` then adds the slices into the weight gradients.
 //
 // The `saved` kernel reads h_k, a_k and g_k from what the training forward
-// wrote, for K up to SAVED. The other stores no state per step: h0 comes from
+// wrote, for K up to SAVED; where the factors of every step fit in workgroup
+// memory, it writes each weight gradient once a chunk, after the last step,
+// instead of once a step. The other stores no state per step: h0 comes from
 // storage, up to SLOTS later states are kept in workgroup memory, the rest are
 // recomputed with the forward's own step (sram_loop_common.wgsl), and a_k and
 // g_k are taken again.
@@ -32,9 +34,22 @@ struct SlLoop {
 var<workgroup> w_ck: array<vec4<f32>, SLOTS * R * H4>;
 //#end
 var<workgroup> w_lam: array<vec4<f32>, R * H4>;
+//#once
+// The factors of the weight gradients of every step: the normed rows and the
+// gradients of the linear outputs of step k start at sl_place(k). ds is summed
+// into w_ds step by step.
+var<workgroup> w_nk: array<vec4<f32>, SAVED * R * H4>;
+var<workgroup> w_da: array<vec4<f32>, SAVED * R * H4>;
+//#gated
+var<workgroup> w_dg: array<vec4<f32>, SAVED * R * H4>;
+//#end
+var<workgroup> w_ds: array<vec4<f32>, H4>;
+//#end
+//#stepwise
 var<workgroup> w_da: array<vec4<f32>, R * H4>;
 //#gated
 var<workgroup> w_dg: array<vec4<f32>, R * H4>;
+//#end
 //#end
 var<workgroup> w_dot: array<f32, R>;
 
@@ -73,9 +88,27 @@ fn sl_zero(lane: u32, at: u32) {
     }
 }
 
-// Adds this step into the slice: dW[i, j] += sum over rows of n[r, i] da[r, j]
-// and db[j] += sum over rows of da[r, j], and the same for the gate.
+// Where step k's factors start in w_da and w_dg: each step has its own place
+// where they are summed once, else every step uses the first.
+fn sl_place(k: u32) -> u32 {
+//#once
+    return k * R * H4;
+//#end
+//#stepwise
+    return 0u;
+//#end
+}
+
+// Adds into the slice dW[i, j] += sum over rows of n[r, i] da[r, j] and
+// db[j] += sum over rows of da[r, j], and the same for the gate: of this step,
+// or of every step of the chunk where they are written once, ds with them.
 fn sl_sums(lane: u32, at: u32, rows: u32) {
+//#once
+    let steps = sl_p.steps;
+//#end
+//#stepwise
+    let steps = 1u;
+//#end
     for (var q = lane; q < H * H4; q += WG) {
         let i = q / H4;
         let j = q % H4;
@@ -83,12 +116,20 @@ fn sl_sums(lane: u32, at: u32, rows: u32) {
 //#gated
         var dwg = vec4<f32>(0.0);
 //#end
-        for (var r = 0u; r < rows; r++) {
-            let n = w_n[r * H4 + i / 4u][i % 4u];
-            dw += n * w_da[r * H4 + j];
-//#gated
-            dwg += n * w_dg[r * H4 + j];
+        for (var k = 0u; k < steps; k++) {
+            for (var r = 0u; r < rows; r++) {
+                let e = sl_place(k) + r * H4;
+//#once
+                let n = w_nk[e + i / 4u][i % 4u];
 //#end
+//#stepwise
+                let n = w_n[e + i / 4u][i % 4u];
+//#end
+                dw += n * w_da[e + j];
+//#gated
+                dwg += n * w_dg[e + j];
+//#end
+            }
         }
         sl_part[at + q] += dw;
 //#gated
@@ -100,22 +141,29 @@ fn sl_sums(lane: u32, at: u32, rows: u32) {
 //#gated
         var dbg = vec4<f32>(0.0);
 //#end
-        for (var r = 0u; r < rows; r++) {
-            db += w_da[r * H4 + j];
+        for (var k = 0u; k < steps; k++) {
+            for (var r = 0u; r < rows; r++) {
+                let e = sl_place(k) + r * H4;
+                db += w_da[e + j];
 //#gated
-            dbg += w_dg[r * H4 + j];
+                dbg += w_dg[e + j];
 //#end
+            }
         }
         sl_part[at + AT_DB + j] += db;
 //#gated
         sl_part[at + AT_DBG + j] += dbg;
 //#end
+//#once
+        sl_part[at + AT_DS + j] += w_ds[j];
+//#end
     }
 }
 
-// Element e of dn = da W^T (+ dg Wg^T): four columns i of one row.
-fn sl_pull(e: u32) -> vec4<f32> {
-    let row = (e / H4) * H4;
+// Element e of dn = da W^T (+ dg Wg^T): four columns i of one row, from the
+// da and dg of the step that start at `place`.
+fn sl_pull(place: u32, e: u32) -> vec4<f32> {
+    let row = place + (e / H4) * H4;
     let i = (e % H4) * 4u;
     var dn = vec4<f32>(0.0);
     for (var j = 0u; j < H4; j++) {
@@ -152,26 +200,32 @@ fn sl_linear(e: u32, k: u32, base: u32) -> SlUpdate {
 // weight gradients join the slice.
 fn sl_step_back(lane: u32, at: u32, rows: u32, base: u32, k: u32) {
     let size = rows * H4;
+    let place = sl_place(k);
     sl_norm(lane, rows, sl_p.eps);
     // da and dg: the gradients of the two linear outputs.
     for (var e = lane; e < size; e += WG) {
         let u = sl_linear(e, k, base);
         let dz = loop_back(w_lam[e], sl_input(u));
+//#once
+        w_nk[place + e] = w_n[e];
+//#end
 //#gated
-        w_da[e] = dz * sl_silu(u.g);
-        w_dg[e] = dz * sl_silu_slope(u.g) * u.a;
+        w_da[place + e] = dz * sl_silu(u.g);
+        w_dg[place + e] = dz * sl_silu_slope(u.g) * u.a;
 //#end
 //#plain
-        w_da[e] = dz;
+        w_da[place + e] = dz;
 //#end
     }
     workgroupBarrier();
+//#stepwise
     sl_sums(lane, at, rows);
     workgroupBarrier();
+//#end
     // dn takes over w_n and q = m h takes over w_h: neither the normed rows
     // nor the state is needed again.
     for (var e = lane; e < size; e += WG) {
-        w_n[e] = sl_pull(e);
+        w_n[e] = sl_pull(place, e);
         w_h[e] *= w_m[e / H4];
     }
     workgroupBarrier();
@@ -181,7 +235,12 @@ fn sl_step_back(lane: u32, at: u32, rows: u32, base: u32, k: u32) {
         for (var r = 0u; r < rows; r++) {
             ds += w_h[r * H4 + j] * w_n[r * H4 + j];
         }
+//#once
+        w_ds[j] += ds;
+//#end
+//#stepwise
         sl_part[at + AT_DS + j] += ds;
+//#end
     }
     if lane < rows {
         var sqdn = 0.0;
@@ -235,6 +294,12 @@ fn sl_chunk(lane: u32, at: u32, chunk: u32) {
     for (var e = lane; e < size; e += WG) {
         w_lam[e] = sl_dy[base + e];
     }
+//#once
+    // Each element of w_ds is added to by its own lane only.
+    for (var j = lane; j < H4; j += WG) {
+        w_ds[j] = vec4<f32>(0.0);
+    }
+//#end
 //#slots
     // Keeps the inputs of steps stride, 2 stride, ... below K.
     sl_reload(lane, size, base, 0u);
@@ -268,6 +333,9 @@ fn sl_chunk(lane: u32, at: u32, chunk: u32) {
 //#end
         sl_step_back(lane, at, rows, base, k);
     }
+//#once
+    sl_sums(lane, at, rows);
+//#end
     for (var e = lane; e < size; e += WG) {
         sl_dh[base + e] = w_lam[e];
     }

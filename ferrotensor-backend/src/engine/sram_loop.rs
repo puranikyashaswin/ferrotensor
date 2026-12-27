@@ -313,6 +313,9 @@ struct Plan {
     rows: u32,
     /// States the backward keeps besides h0; 0 for the forward.
     slots: u32,
+    /// The backward keeps the factors of every saved step in workgroup memory
+    /// and writes each weight gradient once a chunk.
+    once: bool,
 }
 
 /// Bytes the kernel's workgroup arrays take, counted as the workgroup storage
@@ -321,7 +324,12 @@ fn workgroup_bytes(plan: Plan, h4: u32, gated: bool, backward: bool) -> u64 {
     let rows = u64::from(plan.rows);
     let array = 16 * rows * u64::from(h4);
     let scalars = (4 * rows).div_ceil(16) * 16;
-    if backward {
+    if plan.once {
+        // w_h, w_n, w_lam, then w_nk, w_da, (w_dg) of every saved step, w_ds,
+        // w_m, w_dot
+        let factors = u64::from(SAVED_STEPS) * (2 + u64::from(gated));
+        array * (3 + factors) + 16 * u64::from(h4) + 2 * scalars
+    } else if backward {
         // w_ck, w_h, w_n, w_lam, w_da, (w_dg), w_m, w_dot
         array * (u64::from(plan.slots) + 4 + u64::from(gated)) + 2 * scalars
     } else {
@@ -336,7 +344,12 @@ fn workgroup_bytes(plan: Plan, h4: u32, gated: bool, backward: bool) -> u64 {
 fn plan(h4: u32, max_lanes: u32, max_bytes: u32, gated: bool, backward: bool) -> Option<Plan> {
     let lanes = max_lanes.clamp(1, LANES);
     let fits = |rows, slots| {
-        let plan = Plan { lanes, rows, slots };
+        let plan = Plan {
+            lanes,
+            rows,
+            slots,
+            once: false,
+        };
         workgroup_bytes(plan, h4, gated, backward) <= u64::from(max_bytes)
     };
     let wanted = lanes.div_ceil(h4.max(1));
@@ -346,7 +359,25 @@ fn plan(h4: u32, max_lanes: u32, max_bytes: u32, gated: bool, backward: bool) ->
     } else {
         0
     };
-    Some(Plan { lanes, rows, slots })
+    Some(Plan {
+        lanes,
+        rows,
+        slots,
+        once: false,
+    })
+}
+
+/// The plan of a backward that reads the saved steps: it recomputes none, so it
+/// keeps no state, and it writes the weight gradients once a chunk where the
+/// factors of every saved step fit.
+fn saved_plan(plan: Plan, h4: u32, gated: bool, max_bytes: u32) -> Plan {
+    let once = Plan {
+        slots: 0,
+        once: true,
+        ..plan
+    };
+    let fits = workgroup_bytes(once, h4, gated, true) <= u64::from(max_bytes);
+    Plan { once: fits, ..once }
 }
 
 /// Bytes of the buffer a training forward saves its steps into.
@@ -446,6 +477,8 @@ fn source(key: Key) -> String {
                 "//#slots" => open.push(key.plan.slots > 0),
                 "//#saved" => open.push(key.saved),
                 "//#unsaved" => open.push(!key.saved),
+                "//#once" => open.push(key.plan.once),
+                "//#stepwise" => open.push(!key.plan.once),
                 "//#end" => {
                     open.pop();
                 }
@@ -564,10 +597,9 @@ impl ComputeEngine {
                 dims.hidden, profile.max_workgroup_storage_bytes
             )));
         };
-        // A backward that reads the saved steps recomputes none, so it keeps
-        // no state and needs two products a step.
+        // A backward that reads the saved steps needs two products a step.
         let plan = if backward && saved {
-            Plan { slots: 0, ..plan }
+            saved_plan(plan, h4, dims.gated, profile.max_workgroup_storage_bytes)
         } else {
             plan
         };
@@ -1146,8 +1178,8 @@ impl ComputeEngine {
 #[allow(clippy::panic)]
 mod tests {
     use super::{
-        backward_matvecs, measured_faster, plan, slice_len, source, workgroup_bytes, Key, LoopAct,
-        Plan,
+        backward_matvecs, measured_faster, plan, saved_plan, slice_len, source, workgroup_bytes,
+        Key, LoopAct, Plan,
     };
 
     const ACTS: [LoopAct; 5] = [
@@ -1163,24 +1195,33 @@ mod tests {
         let mut keys = Vec::new();
         for (hidden, rows, slots) in [(4, 64, 3), (8, 1, 0), (64, 4, 1), (1024, 1, 3)] {
             for (backward, saved) in [(false, false), (false, true), (true, false), (true, true)] {
+                // Only a backward that reads the saved steps sums them once.
+                let sums: &[bool] = if backward && saved {
+                    &[false, true]
+                } else {
+                    &[false]
+                };
                 for gated in [false, true] {
                     for act in ACTS {
                         for residual in [false, true] {
-                            let slots = if backward && !saved { slots } else { 0 };
-                            let plan = Plan {
-                                lanes: 64,
-                                rows,
-                                slots,
-                            };
-                            keys.push(Key {
-                                backward,
-                                hidden,
-                                plan,
-                                gated,
-                                act,
-                                residual,
-                                saved,
-                            });
+                            for &once in sums {
+                                let slots = if backward && !saved { slots } else { 0 };
+                                let plan = Plan {
+                                    lanes: 64,
+                                    rows,
+                                    slots,
+                                    once,
+                                };
+                                keys.push(Key {
+                                    backward,
+                                    hidden,
+                                    plan,
+                                    gated,
+                                    act,
+                                    residual,
+                                    saved,
+                                });
+                            }
                         }
                     }
                 }
@@ -1283,13 +1324,41 @@ mod tests {
     #[test]
     fn narrow_rows_share_a_workgroup_and_keep_states() {
         let plan_of = |h4, backward| plan(h4, 256, 32_768, true, backward);
-        let at = |lanes, rows, slots| Some(Plan { lanes, rows, slots });
+        let at = |lanes, rows, slots| {
+            Some(Plan {
+                lanes,
+                rows,
+                slots,
+                once: false,
+            })
+        };
         assert_eq!(plan_of(1, false), at(64, 64, 0));
         assert_eq!(plan_of(2, true), at(64, 32, 3));
         assert_eq!(plan_of(16, true), at(64, 4, 3));
         // 16 * 409 * 5 bytes leave no room for a kept state.
         assert_eq!(plan_of(409, true), at(64, 1, 0));
         assert_eq!(plan(16, 16, 32_768, false, false), at(16, 1, 0));
+    }
+
+    #[test]
+    fn a_saved_backward_sums_once_where_every_steps_factors_fit() {
+        // (h4, gated, bytes, once)
+        for (h4, gated, bytes, once) in [
+            (16, true, 32_768, true),
+            (16, true, 16_384, false),
+            (64, true, 32_768, true),
+            (75, true, 32_768, false),
+            (75, true, 49_152, true),
+            (256, false, 32_768, false),
+        ] {
+            let got = plan(h4, 256, bytes, gated, true).map(|p| saved_plan(p, h4, gated, bytes));
+            let got = got.map(|p| (p.slots, p.once));
+            assert_eq!(
+                got,
+                Some((0, once)),
+                "h4 {h4}, gated {gated}, {bytes} bytes"
+            );
+        }
     }
 
     #[test]
