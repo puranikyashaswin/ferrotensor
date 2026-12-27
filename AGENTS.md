@@ -122,7 +122,10 @@ its `.state.json` and `.state.safetensors` for `--resume`, `metrics.jsonl` and
 one forward and backward pass takes N of the `--grad-accum` batches and the
 optimizer step is the same. `auto` takes the largest size whose estimated peak
 fits the free GPU memory, and on `--resume` the size the resumed run took;
-`1` runs one batch per pass. A hand-set size past a dispatch or binding limit
+`1` runs one batch per pass. Unless `FERROTENSOR_MEMORY_HINT=performance`,
+that peak is also held within 1.1 times that of one batch per pass, with block
+checkpointing turned on where 4 or more batches of at most 512 tokens need it,
+and a merged pass runs its head over chunks of one batch's rows. A hand-set size past a dispatch or binding limit
 of the GPU is lowered. If the first optimizer step runs out of memory with more
 than one, the run starts again with one. The `batches per pass:` line on stderr
 says what ran, and so does `batches_per_pass` in the JSON (left out at 1). See

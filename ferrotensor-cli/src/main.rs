@@ -533,7 +533,10 @@ struct TrainArgs {
     /// optimizer step takes the same sequences; its fewer passes need more GPU
     /// memory. auto takes what the free memory holds (on finetune, within
     /// --memory-mib or --vram-mib too), chosen before the first step, and on
-    /// --resume what the resumed run took; 1 turns this off.
+    /// --resume what the resumed run took; 1 turns this off. Unless
+    /// FERROTENSOR_MEMORY_HINT=performance, auto keeps the estimated peak
+    /// within 1.1 times that of one batch per pass, with block checkpointing
+    /// where needed.
     #[arg(long, value_name = "N", default_value = "auto", value_parser = accum_pass::parse_per_pass)]
     batches_per_pass: accum_pass::PerPass,
     /// `--memory-mib` or `--vram-mib` of `finetune` and `pretrain`.

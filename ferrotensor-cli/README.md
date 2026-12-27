@@ -603,13 +603,23 @@ and pads little. MLX-LM batches the same way (`iterate_batches` in
 
 `train`, `finetune` and `pretrain` can run one forward and backward pass over
 several of the `--grad-accum` batches. An optimizer step takes the same
-sequences and gives the same gradient in fewer passes, so it is faster and
-needs more GPU memory.
+sequences and gives the same gradient in fewer passes, so it is faster. A pass
+of more batches keeps more activations, so the default also holds its peak
+memory near that of one batch per pass.
 
 - `auto`, the default, chooses before the first step: the largest size whose
   estimated peak, with its margin, fits the free GPU memory, and
   `--memory-mib` or `--vram-mib` where given. When free memory cannot be read
   and no budget is given, it takes one batch per pass.
+- Unless `FERROTENSOR_MEMORY_HINT=performance` is set, the estimated peak of
+  the size `auto` takes is also at most 1.1 times that of one batch per pass.
+  Where the activations of 4 or more batches would pass that, block
+  checkpointing is turned on for the run (as with `--checkpoint-blocks`),
+  provided one batch holds at most 512 tokens. With longer batches the
+  recompute costs more than merging saves, so fewer batches are merged.
+- Also unless the hint asks for speed, the head of a merged pass runs over
+  chunks of one batch's rows, so the logits of the whole pass are never held
+  at once. DPO passes keep the whole head.
 - `--batches-per-pass N` takes N, at most `--grad-accum`. `1` runs one batch
   per pass, as earlier releases did. With `--task dpo` a pass holds at most 4
   pairs, and a model that runs its sequences one at a time takes one batch.
@@ -618,7 +628,8 @@ needs more GPU memory.
   largest size that fits, and the line on stderr says why.
 - With `--resume`, `auto` takes the number the resumed run took, which its
   `training_state.json` records as `batches_per_pass` (absent means one), so
-  the resumed run repeats the run it continues.
+  the resumed run repeats the run it continues. It turns block checkpointing
+  on where `auto` would.
 - If the first optimizer step in merged passes runs out of GPU memory or loses
   the device, the run starts again with one batch per pass.
 - The loss can differ from one batch per pass in the fourth significant digit:

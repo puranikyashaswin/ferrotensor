@@ -315,7 +315,9 @@ pub struct PretrainArgs {
     /// Batches one forward and backward pass takes, at most --grad-accum, as
     /// in `train`. auto takes what the free memory (and --memory-mib or
     /// --vram-mib) holds, and on --resume what the resumed run took; 1 turns
-    /// this off.
+    /// this off. Unless FERROTENSOR_MEMORY_HINT=performance, auto keeps the
+    /// estimated peak within 1.1 times that of one batch per pass, with block
+    /// checkpointing where needed.
     #[arg(long, value_name = "N", default_value = "auto", value_parser = crate::accum_pass::parse_per_pass)]
     batches_per_pass: crate::accum_pass::PerPass,
     /// Clip the global gradient norm.
