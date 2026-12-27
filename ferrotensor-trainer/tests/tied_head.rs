@@ -324,3 +324,54 @@ fn a_head_that_trains_or_is_quantised_or_has_an_adapter_keeps_its_own_copy() {
         );
     }
 }
+
+/// Fine-tuning every weight of a downloaded tied model unties it, as before
+/// there were heads built shared: the head trains as its own tensor.
+#[test]
+#[ignore = "needs a GPU"]
+fn training_a_downloaded_tied_model_copies_the_head_apart() {
+    let gpu = gpu();
+    let dir = TempDir::new("tied-download-train");
+    write_tiny_llama(&dir.0);
+    let model = build(&gpu, &dir.0, |b| b.with_trainable_base(true))
+        .with_trainable_base_weights(|_| true)
+        .expect("every weight trains");
+    assert!(!model.lm_head.transposed);
+    assert!(!Arc::ptr_eq(
+        &model.lm_head.weight.grad,
+        &model.embed_tokens.grad
+    ));
+    assert!(model.lm_head.weight.requires_grad);
+    let names = model.named_params();
+    assert!(names.contains_key("lm_head.weight"));
+    assert!(names.contains_key("model.embed_tokens.weight"));
+}
+
+/// A head built shared is one tensor with the table: selecting it for
+/// training copies nothing and lists the table alone.
+#[test]
+#[ignore = "needs a GPU"]
+fn a_head_built_shared_is_not_copied_apart_to_train() {
+    let gpu = gpu();
+    let dir = TempDir::new("tied-shared-train");
+    write_tiny_llama(&dir.0);
+    let mut model = build(&gpu, &dir.0, |b| {
+        b.with_trainable_base(true).with_shared_head(true)
+    })
+    .with_trainable_base_weights(|_| true)
+    .expect("every weight trains");
+    model.untie_head().expect("nothing to untie");
+    assert!(model.lm_head.transposed);
+    assert!(Arc::ptr_eq(
+        &model.lm_head.weight.data,
+        &model.embed_tokens.data
+    ));
+    assert!(Arc::ptr_eq(
+        &model.lm_head.weight.grad,
+        &model.embed_tokens.grad
+    ));
+    assert!(model.lm_head.weight.requires_grad);
+    let names = model.named_params();
+    assert!(!names.contains_key("lm_head.weight"));
+    assert!(names.contains_key("model.embed_tokens.weight"));
+}

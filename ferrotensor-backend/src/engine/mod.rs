@@ -50,6 +50,7 @@ mod qwen4_step;
 mod round_inputs;
 mod skinny;
 mod small_m;
+mod sram_loop;
 mod top_logits;
 mod training;
 
@@ -95,6 +96,7 @@ pub use qwen4_step::{
 };
 pub use skinny::SkinnyTile;
 pub use small_m::{SmallMLaunch, SmallMTile};
+pub use sram_loop::{LoopAct, LoopGrads, LoopSpec, LoopWeights, SramLoopError};
 pub use top_logits::{TopAsk, TopRow};
 pub use training::{
     AdamParams, CopyRange, FlatLayout, FLAT_MAX_ELEMS, MASKED_CE_SKIP, SUM_SQUARES_CHUNK,
@@ -393,8 +395,8 @@ impl ComputeEngine {
                 kv_half embedding_half linear_attn qwen4_step q4_lanes q8
                 fused_decode muse_layer deepseek_text delta_rows moe_picks paged
                 top_logits draft_conv round_inputs q4_blocks qwen4_attn qwen4_idx
-                moe moe_late moe_route coop skinny fused_ref lora_group immediates
-                stub_read stub_rw_a stub_rw_b
+                moe moe_late moe_route coop skinny fused_ref lora_group sram_loop
+                immediates stub_read stub_rw_a stub_rw_b
         )
     }
 
@@ -729,6 +731,8 @@ pub struct ComputeEngine {
     /// Grouped LoRA kernels, compiled the first time a kernel, group size and
     /// rank run.
     lora_group: Mutex<HashMap<lora_group::Key, Arc<Kernel>>>,
+    /// Persistent loop kernels, compiled the first time a shape runs.
+    sram_loop: sram_loop::Cache,
     /// Whether the kernels read their parameters from immediates.
     immediates: bool,
     /// Reusable 4-byte storage stubs bound where a kernel declares an optional
@@ -919,6 +923,7 @@ impl ComputeEngine {
             skinny: Mutex::new(HashMap::new()),
             fused_ref: Mutex::new(HashMap::new()),
             lora_group: Mutex::new(HashMap::new()),
+            sram_loop: sram_loop::Cache::default(),
             immediates,
             stub_read: OnceLock::new(),
             stub_rw_a: OnceLock::new(),

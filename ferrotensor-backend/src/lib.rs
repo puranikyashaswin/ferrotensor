@@ -29,6 +29,7 @@
 pub use wgpu; // Re-export wgpu for downstream crates
 
 pub mod adapters;
+mod allocator_view;
 mod bind_cache;
 mod clock_hold;
 mod context;
@@ -55,6 +56,9 @@ mod slot_memory;
 mod staging;
 mod tensor;
 
+pub use allocator_view::{
+    AllocatorBlock, AllocatorLabel, AllocatorView, LISTED_BLOCKS, LISTED_LABELS, MEMORY_HINT_ENV,
+};
 pub use context::{
     gpu_stalled, record_gpu_stall, ContextError, HeldWork, WgpuContext, GPU_TIMEOUT_ENV,
     PASS_DISPATCHES_ENV, PENDING_OPS_ENV, UNIFORM_PARAMS_ENV, UPLOAD_RELEASE_BYTES,
@@ -82,6 +86,7 @@ pub use engine::{
     CoopConfig, CoopTile, MatmulPath, Q4FastConfig, Q4LaneConfig, SkinnyTile, SmallMLaunch,
     SmallMTile, FLASH_COOP_ENV,
 };
+pub use engine::{LoopAct, LoopGrads, LoopSpec, LoopWeights, SramLoopError};
 pub use kernel_timing::{KernelTime, KernelTimes, KernelTiming, KernelTimingMode};
 pub use memory::{MemoryCategory, MemorySnapshot, MemoryTracker};
 pub use pin::{PinHold, PinOptions, PinnedBytes, PIN_ENV};

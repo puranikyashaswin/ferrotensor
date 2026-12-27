@@ -7,17 +7,22 @@
 
 use std::collections::HashMap;
 use std::num::NonZeroU64;
+#[cfg(test)]
+use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, TryRecvError};
-use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
+use std::sync::{Arc, Mutex, MutexGuard, Once, OnceLock};
 use std::time::{Duration, Instant};
 use wgpu::{
     Adapter, BindGroupEntry, BindingResource, Buffer, BufferBinding, BufferUsages, CommandEncoder,
     Device as WgpuDevice, Queue,
 };
 
-use crate::backend::{ComputeEngine, Dispatch, KernelId, FUSED_STORAGE_BINDINGS};
-use crate::tensor::Storage;
+use crate::backend::{
+    folds_on_one_value, may_fold_to_a_constant, ChainRun, ComputeEngine, Dispatch, Kernel,
+    KernelId, FUSED_LOAD, FUSED_STORAGE_BINDINGS, NO_STORE,
+};
+use crate::tensor::{alloc, Storage};
 
 /// Ops recorded before the pending commands are submitted anyway, so the GPU
 /// starts on long op sequences that never read back to the host.
@@ -62,6 +67,32 @@ fn gpu_timeout() -> Option<Duration> {
     static LIMIT: std::sync::OnceLock<Option<Duration>> = std::sync::OnceLock::new();
     *LIMIT
         .get_or_init(|| gpu_timeout_from_env_value(std::env::var(GPU_TIMEOUT_ENV).ok().as_deref()))
+}
+
+/// Environment variable that turns op fusion off with `0`, `false`, `off` or
+/// `no`, in any case; unset or any other value keeps it on. A value that is
+/// neither empty nor one of those or `1`, `true`, `on` or `yes` is reported
+/// once on stderr. Read when a GPU device is made.
+const FUSION_ENV: &str = "FERROTENSOR_FUSION";
+
+/// Whether the `value` of [`FUSION_ENV`] keeps op fusion on.
+fn fusion_from_env_value(value: Option<&str>) -> bool {
+    let value = value.map(|v| v.trim().to_ascii_lowercase());
+    !matches!(value.as_deref(), Some("0" | "false" | "off" | "no"))
+}
+
+/// What to say about a `value` of [`FUSION_ENV`] that is not empty and is
+/// neither an off value nor an on value.
+fn fusion_env_warning(value: Option<&str>) -> Option<String> {
+    let value = value?.trim();
+    let known = ["", "0", "false", "off", "no", "1", "true", "on", "yes"];
+    if known.iter().any(|k| value.eq_ignore_ascii_case(k)) {
+        return None;
+    }
+    Some(format!(
+        "{FUSION_ENV}={value:?} is not a known value and is ignored. In any case, \
+         0, false, off or no turn op fusion off, and 1, true, on or yes keep it on."
+    ))
 }
 
 /// Why [`wait_on_channel`] gave up.
@@ -123,12 +154,12 @@ const FUSED_SLOTS: usize = (FUSED_STORAGE_BINDINGS - 1) as usize;
 /// has a binding slot, so there are as many registers as slots.
 const FUSED_REGS: usize = FUSED_SLOTS;
 
-/// Kind of a `fused` instruction that loads an input into a register (0 and 1
-/// are the unary and binary steps).
-const FUSED_LOAD: u32 = 2;
-
-/// Last word of a `fused` instruction whose result is not stored.
-const NO_STORE: u32 = u32::MAX;
+/// A fused chain over at least this many elements gets a kernel of its shape
+/// on its first run, a smaller one on its second (see [`ComputeEngine::chain`]).
+/// Where the two costs met on llvmpipe: a compile takes about 3.5 ms per
+/// instruction, and `fused` about 50 ns more per element and instruction than
+/// a chain kernel.
+pub(crate) const CHAIN_NOW_ELEMENTS: usize = 1 << 16;
 
 /// One element-wise op for [`GpuContext::elementwise`].
 pub(crate) struct ElementwiseStep {
@@ -177,8 +208,43 @@ enum Value {
     Result { storage: Arc<Storage>, word: usize },
 }
 
+/// The instruction of a fused program that applies one op, with the slot of
+/// each operand. `None` when the program applies more than one.
+fn lone_step(program: &[u32]) -> Option<(&[u32; 8], [usize; 2])> {
+    let mut slot_of = [0; FUSED_REGS];
+    let mut steps = program.as_chunks::<8>().0.iter().filter(|word| {
+        let load = word[0] == FUSED_LOAD;
+        if load {
+            slot_of[word[4] as usize] = word[2] as usize;
+        }
+        !load
+    });
+    let (step, None) = (steps.next()?, steps.next()) else {
+        return None;
+    };
+    Some((step, [slot_of[step[2] as usize], slot_of[step[3] as usize]]))
+}
+
+/// The GPU buffer of an operand of a fusion group.
+fn group_buffer(storage: &Storage) -> &Buffer {
+    match storage {
+        Storage::Gpu(buffer) => buffer,
+        Storage::Cpu(_) => unreachable!("fused step on a CPU tensor"),
+    }
+}
+
+/// The GPU buffer of the value in register `reg`, as [`GpuContext::stage_steps`]
+/// holds them.
+fn register_buffer(held: &[Option<Arc<Storage>>], reg: u32) -> &Buffer {
+    match &held[reg as usize] {
+        Some(storage) => group_buffer(storage),
+        None => unreachable!("fused step reads a free register"),
+    }
+}
+
 /// Element-wise steps over the same element count, recorded as one `fused`
-/// dispatch when the group closes.
+/// dispatch when the group closes. A group of one op has nothing to merge and
+/// is recorded as the ordinary dispatch of that op.
 ///
 /// Values stay in the kernel's registers from step to step. A result is
 /// written to its buffer only when a tensor still holds it at the close: a
@@ -274,10 +340,34 @@ impl FusionGroup {
             .expect("no free register in a fusion group")
     }
 
-    /// Add `step` when it has the group's element count and fits.
+    /// Whether `step` is an op fast math could fold on two results of the
+    /// group that a compiler can see are one value, as in
+    /// `x.relu() - x.relu()`.
+    fn folds_two_results(&self, step: &ElementwiseStep) -> bool {
+        let [x, y] = step.inputs.as_slice() else {
+            return false;
+        };
+        let result = |s| {
+            self.register(s)
+                .filter(|&r| matches!(self.regs[r], Some(Value::Result { .. })))
+        };
+        let (true, Some(x), Some(y)) =
+            (folds_on_one_value(step.kind, step.op), result(x), result(y))
+        else {
+            return false;
+        };
+        let mut program = self.program.clone();
+        let step = [step.kind, step.op, x as u32, y as u32, x as u32];
+        program.extend_from_slice(&step);
+        program.extend_from_slice(&[0, 0, NO_STORE]);
+        may_fold_to_a_constant(&program)
+    }
+
+    /// Add `step` when it has the group's element count, fits, and gives fast
+    /// math nothing to fold there.
     fn join(&mut self, step: &ElementwiseStep) -> bool {
         self.release_dead();
-        let fits = self.n == step.n && self.fits(step);
+        let fits = self.n == step.n && self.fits(step) && !self.folds_two_results(step);
         if fits {
             self.push(step);
         }
@@ -418,7 +508,8 @@ pub(crate) struct GpuContext {
     align: usize,
     pending: Mutex<Pending>,
     pool: Arc<Mutex<BufferPool>>,
-    /// Whether element-wise ops are fused (`FERROTENSOR_FUSION=1`).
+    /// Whether element-wise ops are fused: on unless [`FUSION_ENV`] turns it
+    /// off, and only where the `fused` kernel can be bound.
     fusion: AtomicBool,
     /// Placeholders for the unused slots of a `fused` dispatch: allocated on
     /// first fused dispatch, one per slot so no buffer is bound twice as
@@ -427,6 +518,17 @@ pub(crate) struct GpuContext {
     /// The last `fused` dispatch recorded.
     #[cfg(test)]
     last_fused: Mutex<Option<GroupSummary>>,
+    /// Groups of two or more steps recorded, those that ran with a kernel of
+    /// their chain's shape, and those that ran one dispatch per step.
+    #[cfg(test)]
+    fused_runs: AtomicUsize,
+    #[cfg(test)]
+    chain_runs: AtomicUsize,
+    #[cfg(test)]
+    step_runs: AtomicUsize,
+    /// Steps on one tensor kept out of every group.
+    #[cfg(test)]
+    alone_runs: AtomicUsize,
 }
 
 /// Work recorded since the last submission.
@@ -440,6 +542,8 @@ struct Pending {
     ops: usize,
     /// Element-wise steps not yet recorded as a `fused` dispatch.
     group: Option<FusionGroup>,
+    /// Compute dispatches recorded since the device was made.
+    dispatched: u64,
 }
 
 impl GpuContext {
@@ -456,8 +560,12 @@ impl GpuContext {
             usage: BufferUsages::UNIFORM | BufferUsages::STORAGE | BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
-        let fusion =
-            engine.has("fused") && std::env::var("FERROTENSOR_FUSION").as_deref() == Ok("1");
+        let switch = std::env::var_os(FUSION_ENV).map(|v| v.to_string_lossy().into_owned());
+        if let Some(warning) = fusion_env_warning(switch.as_deref()) {
+            static WARNED: Once = Once::new();
+            WARNED.call_once(|| eprintln!("ferrotensor: {warning}"));
+        }
+        let fusion = engine.has("fused") && fusion_from_env_value(switch.as_deref());
         Self {
             adapter,
             device,
@@ -471,6 +579,14 @@ impl GpuContext {
             fused_dummies: OnceLock::new(),
             #[cfg(test)]
             last_fused: Mutex::default(),
+            #[cfg(test)]
+            fused_runs: AtomicUsize::new(0),
+            #[cfg(test)]
+            chain_runs: AtomicUsize::new(0),
+            #[cfg(test)]
+            step_runs: AtomicUsize::new(0),
+            #[cfg(test)]
+            alone_runs: AtomicUsize::new(0),
         }
     }
 
@@ -489,19 +605,34 @@ impl GpuContext {
 
     /// Record an element-wise op, joining the open fusion group when it has
     /// the same element count and room for the op's buffers.
+    ///
+    /// A step fast math could write a constant for is kept out of the groups
+    /// that would show a compiler its one value: `x - x` on one tensor is
+    /// dispatched on its own, as with fusion off, and two results computed
+    /// alike are written to their buffers before the step reads them.
     pub(crate) fn elementwise(&self, step: ElementwiseStep) {
         let mut pending = self.lock();
-        if !pending.group.as_mut().is_some_and(|g| g.join(&step)) {
+        let alone = folds_on_one_value(step.kind, step.op)
+            && matches!(step.inputs.as_slice(), [x, y] if Arc::ptr_eq(x, y));
+        if alone || !pending.group.as_mut().is_some_and(|g| g.join(&step)) {
             self.close_group(&mut pending);
             let mut group = FusionGroup::new(step.n);
             group.push(&step);
             pending.group = Some(group);
         }
+        if alone {
+            // A group of one step is recorded as that op's own dispatch.
+            self.close_group(&mut pending);
+            #[cfg(test)]
+            self.alone_runs.fetch_add(1, Ordering::Relaxed);
+        }
         self.count_op(&mut pending);
     }
 
-    /// Record the open fusion group, if any, as one `fused` dispatch. A
-    /// group whose results no tensor holds records nothing.
+    /// Record the open fusion group, if any: as one dispatch of `fused` or of
+    /// the kernel of its chain's shape, or as one `unary` or `binary` dispatch
+    /// per step for a single op and for a chain that gets no kernel. A group
+    /// whose results no tensor holds records nothing.
     fn close_group(&self, pending: &mut Pending) {
         let Some(group) = pending.group.take() else {
             return;
@@ -510,9 +641,32 @@ impl GpuContext {
         let Some((slots, program)) = group.finish() else {
             return;
         };
+        let workgroups = ComputeEngine::workgroups_1d(n);
+        if let Some((step, [x, y])) = lone_step(&program) {
+            let buffers = [x, y, step[7] as usize].map(|slot| group_buffer(&slots[slot]));
+            self.stage_step(pending, step, buffers, n, workgroups);
+            return;
+        }
         #[cfg(test)]
         if let Ok(mut last) = self.last_fused.lock() {
             *last = Some(GroupSummary::of(&program));
+        }
+        #[cfg(test)]
+        self.fused_runs.fetch_add(1, Ordering::Relaxed);
+        // A kernel of the chain's shape binds the same arguments as `fused`.
+        let chain = match self.engine.chain(&program, n >= CHAIN_NOW_ELEMENTS) {
+            ChainRun::Kernel(kernel) => Some(kernel),
+            ChainRun::Fused => None,
+            ChainRun::Steps => {
+                #[cfg(test)]
+                self.step_runs.fetch_add(1, Ordering::Relaxed);
+                self.stage_steps(pending, &slots, &program, n, workgroups);
+                return;
+            }
+        };
+        #[cfg(test)]
+        if chain.is_some() {
+            self.chain_runs.fetch_add(1, Ordering::Relaxed);
         }
         let dummies = self.fused_dummies.get_or_init(|| {
             std::array::from_fn(|_| {
@@ -526,23 +680,105 @@ impl GpuContext {
         });
         let args: [Arg<'_>; FUSED_SLOTS + 2] = std::array::from_fn(|i| {
             if i < FUSED_SLOTS {
-                let buffer = slots.get(i).map_or(&dummies[i], |s| match &**s {
-                    Storage::Gpu(buffer) => &**buffer,
-                    Storage::Cpu(_) => unreachable!("fused step on a CPU tensor"),
-                });
-                Arg::Buffer(buffer)
+                Arg::Buffer(slots.get(i).map_or(&dummies[i], |s| group_buffer(s)))
             } else if i == FUSED_SLOTS {
                 Arg::Meta(&program)
             } else {
                 Arg::Params([n as u32, (program.len() / 8) as u32, 0, 0])
             }
         });
-        self.stage(
-            pending,
-            KernelId::Fused,
-            &args,
-            ComputeEngine::workgroups_1d(n),
-        );
+        let kernel = chain
+            .as_deref()
+            .unwrap_or_else(|| self.engine.kernel(KernelId::Fused));
+        self.stage(pending, kernel, &args, workgroups);
+    }
+
+    /// Record one instruction of a fused program as the dispatch of its own
+    /// op: `unary` or `binary` over `n` elements of `x` (and `y`) into `out`.
+    fn stage_step(
+        &self,
+        pending: &mut Pending,
+        step: &[u32; 8],
+        [x, y, out]: [&Buffer; 3],
+        n: usize,
+        workgroups: (u32, u32, u32),
+    ) {
+        let &[kind, op, _, _, _, a, b, _] = step;
+        let n = n as u32;
+        let (x, out) = (Arg::Buffer(x), Arg::Buffer(out));
+        if kind == 0 {
+            let params = Arg::Params([op, n, a, b]);
+            let kernel = self.engine.kernel(KernelId::Unary);
+            self.stage(pending, kernel, &[x, out, params], workgroups);
+        } else {
+            // One axis of `n` elements with stride 1 on both sides.
+            let y = Arg::Buffer(y);
+            let meta = [n, 1, 1];
+            let args = [x, y, out, Arg::Params([op, n, 1, 0]), Arg::Meta(&meta)];
+            let kernel = self.engine.kernel(KernelId::Binary);
+            self.stage(pending, kernel, &args, workgroups);
+        }
+    }
+
+    /// Record every step of `program` as its own dispatch, as with fusion off.
+    /// `slots` holds the inputs and the stored results. A result no tensor
+    /// holds goes to a buffer from the pool, which returns there once its
+    /// register is used again or the group is recorded; the queue runs the
+    /// dispatches in order, so a later user of that buffer comes after.
+    fn stage_steps(
+        &self,
+        pending: &mut Pending,
+        slots: &[Arc<Storage>],
+        program: &[u32],
+        n: usize,
+        workgroups: (u32, u32, u32),
+    ) {
+        // The storage of the value in each register.
+        let mut held: [Option<Arc<Storage>>; FUSED_REGS] = Default::default();
+        for step in program.as_chunks::<8>().0 {
+            let &[kind, _, x, y, dst, _, _, store] = step;
+            if kind == FUSED_LOAD {
+                held[dst as usize] = Some(Arc::clone(&slots[x as usize]));
+                continue;
+            }
+            let out = match store {
+                NO_STORE => Arc::new(Storage::Gpu(alloc(self, n))),
+                slot => Arc::clone(&slots[slot as usize]),
+            };
+            let x = register_buffer(&held, x);
+            // A unary op has one operand.
+            let y = if kind == 0 {
+                x
+            } else {
+                register_buffer(&held, y)
+            };
+            self.stage_step(pending, step, [x, y, group_buffer(&out)], n, workgroups);
+            held[dst as usize] = Some(out);
+        }
+    }
+
+    /// Groups of two or more steps recorded so far.
+    #[cfg(test)]
+    pub(crate) fn fused_runs(&self) -> usize {
+        self.fused_runs.load(Ordering::Relaxed)
+    }
+
+    /// Groups recorded so far that ran with their chain's own kernel.
+    #[cfg(test)]
+    pub(crate) fn chain_runs(&self) -> usize {
+        self.chain_runs.load(Ordering::Relaxed)
+    }
+
+    /// Groups recorded so far that ran one dispatch per step.
+    #[cfg(test)]
+    pub(crate) fn step_runs(&self) -> usize {
+        self.step_runs.load(Ordering::Relaxed)
+    }
+
+    /// Steps on one tensor dispatched on their own so far.
+    #[cfg(test)]
+    pub(crate) fn alone_runs(&self) -> usize {
+        self.alone_runs.load(Ordering::Relaxed)
     }
 
     /// The last `fused` dispatch recorded since the previous call.
@@ -605,7 +841,7 @@ impl GpuContext {
     pub(crate) fn dispatch(&self, kernel: KernelId, args: &[Arg<'_>], workgroups: (u32, u32, u32)) {
         let mut pending = self.lock();
         self.close_group(&mut pending);
-        self.stage(&mut pending, kernel, args, workgroups);
+        self.stage(&mut pending, self.engine.kernel(kernel), args, workgroups);
         self.count_op(&mut pending);
     }
 
@@ -613,7 +849,7 @@ impl GpuContext {
     fn stage(
         &self,
         pending: &mut Pending,
-        kernel: KernelId,
+        kernel: &Kernel,
         args: &[Arg<'_>],
         workgroups: (u32, u32, u32),
     ) {
@@ -697,6 +933,7 @@ impl GpuContext {
             }
         };
         pending.dispatches.push(dispatch);
+        pending.dispatched += 1;
     }
 
     /// Record a copy of the first `bytes` bytes of `src` into `dst`.
@@ -807,6 +1044,18 @@ enum Kind {
 /// A compute device: the CPU or a GPU.
 ///
 /// Cloning is cheap; clones refer to the same GPU context.
+///
+/// On a GPU, element-wise ops that follow one another on tensors of one size
+/// run as one dispatch (op fusion), with the same results as one dispatch per
+/// op. `FERROTENSOR_FUSION=0` (or `false`, `off`, `no`, in any case), read
+/// when the device is made, turns this off; a GPU that cannot bind the fused
+/// kernel's buffers runs every op on its own.
+///
+/// Drop a GPU device and its tensors before the process exits, and do not keep
+/// them in a `static`, which is never dropped. The NVIDIA Vulkan driver
+/// recompiles busy kernels on a thread of its own, and on Linux an exit during
+/// such a compile can end in a segmentation fault after the program's last
+/// line. Dropping the device waits for that thread.
 ///
 /// # Example
 /// ```rust,no_run
@@ -938,6 +1187,14 @@ impl Device {
         true
     }
 
+    /// Compute dispatches recorded on this device since it was made (0 on the
+    /// CPU), for benchmarks; an open fusion group counts once it is recorded,
+    /// at the latest by [`Device::synchronize`].
+    #[doc(hidden)]
+    pub fn dispatch_count(&self) -> u64 {
+        self.gpu_ctx().map_or(0, |ctx| ctx.lock().dispatched)
+    }
+
     /// True when both handles refer to the same device.
     pub fn same_as(&self, other: &Device) -> bool {
         match (&self.kind, &other.kind) {
@@ -989,7 +1246,7 @@ impl std::fmt::Debug for Device {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     #![allow(clippy::expect_used, clippy::panic, clippy::unwrap_used)]
 
     use super::*;
@@ -1006,6 +1263,321 @@ mod tests {
             gpu_timeout_from_env_value(Some(" 30 ")),
             Some(Duration::from_secs(30))
         );
+    }
+
+    /// Every spelling of one off value turns fusion off.
+    fn assert_turns_fusion_off(spellings: &[&str]) {
+        for value in spellings {
+            assert!(!fusion_from_env_value(Some(value)), "{value:?}");
+        }
+    }
+
+    #[test]
+    fn fusion_env_value_0_turns_fusion_off() {
+        assert_turns_fusion_off(&["0", " 0\n"]);
+    }
+
+    #[test]
+    fn fusion_env_value_false_turns_fusion_off() {
+        assert_turns_fusion_off(&["false", "False", "FALSE", " false "]);
+    }
+
+    #[test]
+    fn fusion_env_value_off_turns_fusion_off() {
+        assert_turns_fusion_off(&["off", "Off", "OFF", " off\n"]);
+    }
+
+    #[test]
+    fn fusion_env_value_no_turns_fusion_off() {
+        assert_turns_fusion_off(&["no", "No", "NO", "\tno "]);
+    }
+
+    #[test]
+    fn other_fusion_env_values_keep_fusion_on() {
+        assert!(fusion_from_env_value(None), "unset");
+        for value in [
+            "", " ", "1", "on", "true", "yes", "00", "0.0", "none", "n", "offf", "disabled",
+        ] {
+            assert!(fusion_from_env_value(Some(value)), "{value:?}");
+        }
+    }
+
+    #[test]
+    fn unknown_fusion_env_values_are_named_with_the_accepted_ones() {
+        for value in ["disabled", "none", "00", "0.0", "n", "offf", "2", " maybe "] {
+            let warning = fusion_env_warning(Some(value)).expect(value);
+            for part in [
+                FUSION_ENV,
+                value.trim(),
+                "0, false, off or no",
+                "1, true, on or yes",
+            ] {
+                assert!(warning.contains(part), "{value:?}: {warning}");
+            }
+        }
+        for value in [
+            "", "  ", "0", "False", " off\n", "NO", "1", "true", "On", "yes",
+        ] {
+            assert_eq!(fusion_env_warning(Some(value)), None, "{value:?}");
+        }
+        assert_eq!(fusion_env_warning(None), None, "unset");
+    }
+
+    /// The warning reaches stderr, once however many GPU devices the process
+    /// makes. The test runs itself again with an unknown value.
+    #[test]
+    fn an_unknown_fusion_env_value_warns_once_on_gpu() {
+        if std::env::var("FERROTENSOR_RUN_GPU_TESTS").as_deref() != Ok("1") {
+            return;
+        }
+        const CHILD: &str = "FERROTENSOR_TEST_FUSION_CHILD";
+        if std::env::var_os(CHILD).is_some() {
+            let gpu = crate::tensor::tests::shared_gpu();
+            for _ in 0..2 {
+                assert!(another_device(&gpu, |_| {}).gpu_ctx().is_some());
+            }
+            return;
+        }
+        let this = std::env::current_exe().expect("this test binary");
+        let output = std::process::Command::new(this)
+            .args([
+                "--exact",
+                "device::tests::an_unknown_fusion_env_value_warns_once_on_gpu",
+                "--test-threads=1",
+                "--nocapture",
+            ])
+            .env(CHILD, "1")
+            .env(FUSION_ENV, "disabled")
+            .output()
+            .expect("run this test again");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(output.status.success(), "{stderr}");
+        let warnings = stderr
+            .lines()
+            .filter(|line| line.starts_with("ferrotensor: FERROTENSOR_FUSION="))
+            .count();
+        assert_eq!(warnings, 1, "{stderr}");
+    }
+
+    /// A second device on the shared adapter, with nothing compiled yet and
+    /// its limits changed by `limits`. The caller holds the shared device's
+    /// lock, so GPU tests still run one at a time.
+    fn another_device(shared: &Device, limits: impl FnOnce(&mut wgpu::Limits)) -> Device {
+        let adapter = &shared.gpu_ctx().expect("GPU device").adapter;
+        let mut required_limits = adapter.limits();
+        limits(&mut required_limits);
+        device_on(adapter, required_limits)
+    }
+
+    /// A new device on `adapter`.
+    pub(crate) fn device_on(adapter: &Adapter, required_limits: wgpu::Limits) -> Device {
+        let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+            required_limits,
+            ..Default::default()
+        }))
+        .expect("a device on this adapter");
+        Device {
+            kind: Kind::Gpu(Arc::new(GpuContext::new(adapter.clone(), device, queue))),
+        }
+    }
+
+    /// A new device fuses unless the environment says not to, and 1,000 runs
+    /// of one chain dispatch once each and compile its kernel once, on the
+    /// second run.
+    #[test]
+    fn a_thousand_runs_of_one_chain_compile_it_once_on_gpu() {
+        if std::env::var("FERROTENSOR_RUN_GPU_TESTS").as_deref() != Ok("1") {
+            return;
+        }
+        let gpu = crate::tensor::tests::shared_gpu();
+        let device = another_device(&gpu, |_| {});
+        let ctx = device.gpu_ctx().expect("GPU device");
+        let off = std::env::var("FERROTENSOR_FUSION").is_ok_and(|value| {
+            ["0", "false", "off", "no"].contains(&value.trim().to_ascii_lowercase().as_str())
+        });
+        assert_eq!(ctx.fusion(), !off && ctx.engine.has("fused"));
+        ctx.set_fusion(true);
+        if !ctx.fusion() {
+            return;
+        }
+
+        let x = crate::Tensor::from_data(&[-1.0, 0.5, 2.0, 3.0], &[4], &device);
+        let chain = |k: f32| x.mul_scalar(k).add_scalar(-1.0).relu().add(&x);
+        // `fused` runs a small chain the first time.
+        assert_eq!(chain(3.0).to_vec(), [-1.0, 1.0, 7.0, 11.0]);
+        assert_eq!(ctx.engine.compiled_chains(), 0);
+        for _ in 1..1000 {
+            assert_eq!(chain(3.0).to_vec(), [-1.0, 1.0, 7.0, 11.0]);
+        }
+        assert_eq!(device.dispatch_count(), 1000);
+        assert_eq!(
+            (ctx.engine.compiled_count(), ctx.engine.compiled_chains()),
+            (1, 1)
+        );
+        assert_eq!(ctx.chain_runs(), 999);
+        // The scalars are not part of the shape: one kernel serves them all.
+        assert_eq!(chain(5.0).to_vec(), [-1.0, 2.0, 11.0, 17.0]);
+        assert_eq!(ctx.engine.compiled_chains(), 1);
+
+        // A large chain gets its kernel on its first run.
+        let n = CHAIN_NOW_ELEMENTS;
+        let large = crate::Tensor::from_data(&vec![2.0; n], &[n], &device);
+        assert_eq!(large.neg().add_scalar(0.5).to_vec(), vec![-1.5; n]);
+        assert_eq!(ctx.engine.compiled_chains(), 2);
+        assert_eq!(ctx.chain_runs(), 1001);
+
+        ctx.set_fusion(false);
+        assert_eq!(chain(3.0).to_vec(), [-1.0, 1.0, 7.0, 11.0]);
+        assert_eq!(device.dispatch_count(), 1006);
+    }
+
+    /// A chain whose kernel does not compile runs one dispatch per step,
+    /// without a second try, and chains of other shapes still get their
+    /// kernels.
+    #[test]
+    fn a_chain_kernel_that_does_not_compile_runs_its_chain_step_by_step_on_gpu() {
+        if std::env::var("FERROTENSOR_RUN_GPU_TESTS").as_deref() != Ok("1") {
+            return;
+        }
+        let gpu = crate::tensor::tests::shared_gpu();
+        let device = another_device(&gpu, |_| {});
+        let ctx = device.gpu_ctx().expect("GPU device");
+        ctx.set_fusion(true);
+        if !ctx.fusion() {
+            return;
+        }
+
+        // Large enough for a kernel on the first run.
+        let n = CHAIN_NOW_ELEMENTS;
+        let values: Vec<f32> = (0..n).map(|i| (i % 7) as f32 - 3.0).collect();
+        let x = crate::Tensor::from_data(&values, &[n], &device);
+        // Another factor on each run: a buffer left unwritten then holds the
+        // values of an earlier one. The chain's shape stays the same.
+        let check = |k: f32| {
+            let want: Vec<f32> = values.iter().map(|v| (v * k + 1.0).max(0.0)).collect();
+            assert_eq!(x.mul_scalar(k).add_scalar(1.0).relu().to_vec(), want);
+        };
+        ctx.set_fusion(false);
+        check(3.0);
+        ctx.set_fusion(true);
+
+        ctx.engine.spoil_chains(true);
+        check(4.0);
+        ctx.engine.spoil_chains(false);
+        check(5.0);
+        assert_eq!((ctx.engine.compiled_chains(), ctx.chain_runs()), (0, 0));
+        // Three runs of three ops, each op in its own dispatch.
+        assert_eq!((ctx.step_runs(), device.dispatch_count()), (2, 9));
+
+        let negated: Vec<f32> = values.iter().map(|v| 0.5 - v).collect();
+        assert_eq!(x.neg().add_scalar(0.5).to_vec(), negated);
+        assert_eq!((ctx.engine.compiled_chains(), ctx.chain_runs()), (1, 1));
+        assert_eq!((ctx.step_runs(), device.dispatch_count()), (2, 10));
+    }
+
+    /// A device keeps at most 256 chain kernels and runs a new shape past
+    /// that one dispatch per step, not on `fused`. Shapes that ran once and
+    /// never again do not keep a later shape from its kernel.
+    #[test]
+    fn chain_shapes_past_the_cap_run_step_by_step_on_gpu() {
+        if std::env::var("FERROTENSOR_RUN_GPU_TESTS").as_deref() != Ok("1") {
+            return;
+        }
+        let gpu = crate::tensor::tests::shared_gpu();
+        let device = another_device(&gpu, |_| {});
+        let ctx = device.gpu_ctx().expect("GPU device");
+        ctx.set_fusion(true);
+        if !ctx.fusion() {
+            return;
+        }
+
+        let x = crate::Tensor::from_data(&[1.5; 4], &[4], &device);
+        let n = CHAIN_NOW_ELEMENTS;
+        let large = crate::Tensor::from_data(&vec![1.5; n], &[n], &device);
+        // Two unary ops, a different pair for every `shape` below 258.
+        let run = |x: &crate::Tensor, shape: u32| {
+            x.unary_raw(shape % 16, 0.5, 0.25)
+                .unary_raw(shape / 16, 0.5, 0.25)
+                .to_vec()
+        };
+        let counts = || {
+            (
+                ctx.engine.compiled_chains(),
+                ctx.chain_runs(),
+                ctx.step_runs(),
+                device.dispatch_count(),
+            )
+        };
+        // 256 shapes that run once, on `fused`, and one more that runs twice.
+        for shape in 0..=256 {
+            run(&x, shape);
+        }
+        run(&x, 256);
+        assert_eq!(counts(), (1, 1, 0, 258));
+        // Each of these runs twice in a row and gets its kernel.
+        for shape in 0..255 {
+            run(&x, shape);
+            run(&x, shape);
+        }
+        assert_eq!(counts(), (256, 256, 0, 768));
+        // All 256 kernels are taken: a new shape runs step by step, small or
+        // large, and a compiled one keeps its kernel.
+        run(&x, 255);
+        run(&large, 257);
+        run(&large, 0);
+        assert_eq!(counts(), (256, 257, 2, 773));
+    }
+
+    /// A group of one op has nothing to merge: it runs through `unary` or
+    /// `binary`, as with fusion off.
+    #[test]
+    fn a_lone_op_runs_through_its_own_kernel_on_gpu() {
+        if std::env::var("FERROTENSOR_RUN_GPU_TESTS").as_deref() != Ok("1") {
+            return;
+        }
+        let gpu = crate::tensor::tests::shared_gpu();
+        let device = another_device(&gpu, |_| {});
+        let ctx = device.gpu_ctx().expect("GPU device");
+        ctx.set_fusion(true);
+        if !ctx.fusion() {
+            return;
+        }
+        let tensor = |data: &[f32]| crate::Tensor::from_data(data, &[data.len()], &device);
+
+        let x = tensor(&[-1.0, 0.5, 2.0]);
+        let y = x.mul_scalar(3.0);
+        assert_eq!(y.to_vec(), [-3.0, 1.5, 6.0]);
+        assert_eq!(x.sub(&y).to_vec(), [2.0, -1.0, -4.0]);
+        assert_eq!(x.add(&x).to_vec(), [-2.0, 1.0, 4.0]);
+        assert_eq!(x.clamp(-0.5, 1.0).to_vec(), [-0.5, 0.5, 1.0]);
+        // The operand is dropped before the dispatch is recorded.
+        assert_eq!(tensor(&[1.0, 2.0]).add_scalar(1.0).to_vec(), [2.0, 3.0]);
+        assert_eq!(device.dispatch_count(), 5);
+        assert_eq!(ctx.last_fused(), None);
+        // `unary` and `binary`, not `fused`.
+        assert_eq!(ctx.engine.compiled_count(), 2);
+    }
+
+    /// A GPU that cannot bind the `fused` kernel's buffers runs every
+    /// element-wise op on its own, never an error, even with fusion asked for.
+    #[test]
+    fn a_gpu_without_room_for_the_fused_kernel_runs_unfused_on_gpu() {
+        if std::env::var("FERROTENSOR_RUN_GPU_TESTS").as_deref() != Ok("1") {
+            return;
+        }
+        let gpu = crate::tensor::tests::shared_gpu();
+        let small = another_device(&gpu, |limits| {
+            limits.max_storage_buffers_per_shader_stage = FUSED_STORAGE_BINDINGS - 1;
+        });
+        let ctx = small.gpu_ctx().expect("GPU device");
+        ctx.set_fusion(true);
+        assert!(!ctx.fusion());
+
+        let x = crate::Tensor::from_data(&[1.0, 2.0, 3.0], &[3], &small);
+        let y = x.add(&x).mul_scalar(3.0).sub(&x);
+        assert_eq!(y.to_vec(), vec![5.0, 10.0, 15.0]);
+        assert_eq!(small.dispatch_count(), 3);
+        assert_eq!(ctx.last_fused(), None);
     }
 
     #[test]
