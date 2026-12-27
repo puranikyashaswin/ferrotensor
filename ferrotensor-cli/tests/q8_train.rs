@@ -395,6 +395,8 @@ fn q8_train_scores_the_int8_copies_and_the_f32_masters() {
         "the model must tell the two apart: {int8_before} {f32_before}"
     );
 
+    // A small rate: q8-train closes the gap between its int8 copies and the
+    // masters as it trains, and the figures below must still tell them apart.
     let summary = run.train(
         "train",
         "out",
@@ -410,7 +412,7 @@ fn q8_train_scores_the_int8_copies_and_the_f32_masters() {
             "--grad-accum",
             "1",
             "--lr",
-            "1e-2",
+            "5e-3",
         ],
     );
     let figure = |name: &str| {
