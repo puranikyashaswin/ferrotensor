@@ -136,10 +136,11 @@ pub struct Tokenizer {
     /// else `<|im_start|>`, else `<s>`, else `<|begin_of_text|>`, else 1.
     pub bos_token_id: u32,
     /// End-of-sequence token id: the `eos_token` of `tokenizer_config.json`
-    /// when it names a token in the vocabulary, else the first in-vocabulary
-    /// `eos_token_id` in `config.json` (when loaded via [`from_file`](Self::from_file)
-    /// or [`from_json_text_with_config`](Self::from_json_text_with_config)),
-    /// else `<|im_end|>`, `</s>`, `<|eot_id|>`, `<|endoftext|>`, or `<|end|>`,
+    /// when it names a token in the vocabulary, else `<|im_end|>`, `</s>`,
+    /// `<|eot_id|>`, `<|endoftext|>`, or `<|end|>`, else the first
+    /// in-vocabulary `eos_token_id` in `config.json` (when loaded via
+    /// [`from_file`](Self::from_file) or
+    /// [`from_json_text_with_config`](Self::from_json_text_with_config)),
     /// else 2.
     pub eos_token_id: u32,
     /// Padding token id.
@@ -277,6 +278,11 @@ impl Tokenizer {
             .eos
             .as_deref()
             .and_then(|token| vocab.get(token).copied())
+            .or_else(|| vocab.get("<|im_end|>").copied())
+            .or_else(|| vocab.get("</s>").copied())
+            .or_else(|| vocab.get("<|eot_id|>").copied())
+            .or_else(|| vocab.get("<|endoftext|>").copied())
+            .or_else(|| vocab.get("<|end|>").copied())
             .or_else(|| {
                 specials
                     .config_eos_ids
@@ -284,11 +290,6 @@ impl Tokenizer {
                     .copied()
                     .find(|id| id_to_token.contains_key(id))
             })
-            .or_else(|| vocab.get("<|im_end|>").copied())
-            .or_else(|| vocab.get("</s>").copied())
-            .or_else(|| vocab.get("<|eot_id|>").copied())
-            .or_else(|| vocab.get("<|endoftext|>").copied())
-            .or_else(|| vocab.get("<|end|>").copied())
             .unwrap_or(2);
         let pad_token_id = *vocab.get("<pad>").unwrap_or(&0);
 
@@ -327,6 +328,12 @@ impl Tokenizer {
             .eos
             .as_deref()
             .and_then(|token| hf_tokenizer.token_to_id(token))
+            .or_else(|| hf_tokenizer.token_to_id("<|im_end|>"))
+            .or_else(|| hf_tokenizer.token_to_id("</s>"))
+            // Llama 3, GPT-2, and Phi-3 lack the markers above; id 2 can be a text token.
+            .or_else(|| hf_tokenizer.token_to_id("<|eot_id|>"))
+            .or_else(|| hf_tokenizer.token_to_id("<|endoftext|>"))
+            .or_else(|| hf_tokenizer.token_to_id("<|end|>"))
             .or_else(|| {
                 specials
                     .config_eos_ids
@@ -334,12 +341,6 @@ impl Tokenizer {
                     .copied()
                     .find(|id| id_to_token.contains_key(id))
             })
-            .or_else(|| hf_tokenizer.token_to_id("<|im_end|>"))
-            .or_else(|| hf_tokenizer.token_to_id("</s>"))
-            // Llama 3, GPT-2, and Phi-3 lack the markers above; id 2 can be a text token.
-            .or_else(|| hf_tokenizer.token_to_id("<|eot_id|>"))
-            .or_else(|| hf_tokenizer.token_to_id("<|endoftext|>"))
-            .or_else(|| hf_tokenizer.token_to_id("<|end|>"))
             .unwrap_or(2);
         let pad_token_id = hf_tokenizer.token_to_id("<pad>").unwrap_or(0);
 
@@ -1766,6 +1767,32 @@ mod tests {
             Some(r#"{"eos_token_id": 4}"#),
         )?;
         assert_eq!(tok_missing_eos.eos_token_id, 4);
+
+        // Without tokenizer_config.json, a known marker (<|im_end|>) takes precedence over
+        // config.json eos_token_id, while an explicit eos_token overrides <|im_end|>.
+        let vocab_chatml = serde_json::json!({
+            "!": 0, "\"": 1, "#": 2, "Hi": 3, "<|endoftext|>": 4, "<|im_end|>": 5
+        });
+        let json_chatml = serde_json::json!({
+            "version": "1.0", "truncation": null, "padding": null, "added_tokens": [],
+            "normalizer": null, "pre_tokenizer": { "type": "Whitespace" },
+            "post_processor": null, "decoder": null,
+            "model": { "type": "WordLevel", "vocab": vocab_chatml, "unk_token": "<|endoftext|>" }
+        });
+        let tok_chatml_no_cfg = Tokenizer::from_json_text_with_config(
+            Path::new("chatml.json"),
+            &json_chatml.to_string(),
+            None,
+            Some(r#"{"eos_token_id": [2, 0]}"#),
+        )?;
+        assert_eq!(tok_chatml_no_cfg.eos_token_id, 5);
+        let tok_chatml_declared = Tokenizer::from_json_text_with_config(
+            Path::new("chatml.json"),
+            &json_chatml.to_string(),
+            Some(r#"{"eos_token": "<|endoftext|>"}"#),
+            Some(r#"{"eos_token_id": [2, 0]}"#),
+        )?;
+        assert_eq!(tok_chatml_declared.eos_token_id, 4);
 
         // `<|end|>` fallback works when no config or higher-precedence marker is present.
         let vocab_end = serde_json::json!({"!": 0, "\"": 1, "#": 2, "Hi": 3, "<|end|>": 4});
