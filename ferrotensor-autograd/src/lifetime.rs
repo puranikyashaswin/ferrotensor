@@ -216,6 +216,9 @@ pub struct StaticArena {
     /// Whether [`release_slabs`](Self::release_slabs) freed the slabs of the
     /// plan, so that the next step has to make them again.
     released: bool,
+    /// Set when the slabs were released inside the open step, whose trace
+    /// then holds only what came after.
+    cut: bool,
     /// The largest size of each pass of a step, by its place in the step, as
     /// [`resume_sized`](Self::resume_sized) was told.
     largest: Vec<Vec<u64>>,
@@ -238,6 +241,7 @@ impl StaticArena {
             ctx,
             plan: None,
             released: false,
+            cut: false,
             largest: Vec::new(),
             passes: 0,
             retracing: false,
@@ -306,9 +310,11 @@ impl StaticArena {
     /// Frees the slabs and the pool's idle buffers and keeps the plan, so that
     /// other work, such as an evaluation, has their memory. The next
     /// [`resume`](Self::resume) makes the slabs again. Inside a step, a tensor
-    /// still held moves to a buffer of its own.
+    /// still held moves to a buffer of its own, and the plan is kept as it is
+    /// at the end of that step.
     pub fn release_slabs(&mut self) {
         if self.plan.is_some() && !self.released {
+            self.cut |= !self.ctx.arena_close().nodes.is_empty();
             self.ctx.arena_release();
             self.released = true;
             self.retracing = false;
@@ -332,15 +338,17 @@ impl StaticArena {
         let trace = self.ctx.arena_close();
         let passes = std::mem::take(&mut self.passes);
         self.retracing = false;
+        let cut = std::mem::take(&mut self.cut);
         if trace.nodes.is_empty() {
             return Ok(());
         }
         self.steps += 1;
         // A step that outgrew the plan freed its slabs, so it needs a new one
-        // however often the plan was made before.
+        // however often the plan was made before. What is left of a step cut
+        // by a release is too little to plan from.
         if self.plan.is_some()
             && !trace.retraced
-            && (trace.misfits == 0 || self.replans >= MAX_REPLANS)
+            && (cut || trace.misfits == 0 || self.replans >= MAX_REPLANS)
         {
             return Ok(());
         }

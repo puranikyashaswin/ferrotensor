@@ -177,6 +177,41 @@ fn released_slabs_are_freed_and_made_again() {
 
 #[test]
 #[ignore = "needs a GPU"]
+fn a_step_released_part_way_is_not_planned_from() {
+    let (ctx, engine) = gpu();
+    let short = input(64, 1);
+    let long = input(640, 2);
+    let expected = bits(&work(&ctx, &engine, &long));
+    let mut arena = StaticArena::new(Arc::clone(&ctx));
+    let whole_step = |arena: &mut StaticArena| {
+        arena.resume();
+        work(&ctx, &engine, &short);
+        assert_eq!(bits(&work(&ctx, &engine, &long)), expected);
+        arena.finish_step().unwrap();
+    };
+    whole_step(&mut arena);
+    let planned = arena.stats().arena_bytes;
+
+    arena.resume();
+    work(&ctx, &engine, &short);
+    arena.release_slabs();
+    arena.resume();
+    assert_eq!(bits(&work(&ctx, &engine, &long)), expected);
+    arena.finish_step().unwrap();
+    let cut = arena.stats();
+    assert_eq!((cut.replans, cut.arena_bytes), (0, planned), "{cut:?}");
+
+    whole_step(&mut arena);
+    let stats = arena.stats();
+    assert_eq!(
+        (stats.replans, stats.allocations_after_first_step),
+        (0, cut.allocations_after_first_step),
+        "{stats:?}"
+    );
+}
+
+#[test]
+#[ignore = "needs a GPU"]
 fn a_longer_step_takes_from_the_pool_and_is_planned_again() {
     let (ctx, engine) = gpu();
     let lengths = [64, 64, 640, 640, 64, 640];
