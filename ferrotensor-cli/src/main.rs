@@ -20,6 +20,7 @@
 
 mod chat;
 mod chat_tui;
+mod checkpointing;
 mod classify;
 mod dpo;
 mod export_gguf;
@@ -45,6 +46,7 @@ mod reply_text;
 mod serve;
 mod speculate;
 
+use checkpointing::{Position, Preempted, Preemption, RunShape, Saver};
 use clap::{Args, CommandFactory, FromArgMatches, Parser, Subcommand, ValueEnum};
 use ferrotensor_autograd::{no_grad, OptimizerLoad, WarmupCosineScheduler};
 use ferrotensor_backend::q4::Q4Group;
@@ -58,12 +60,14 @@ use ferrotensor_graph::model_builder::{module_matches, Lfm2ModelBuilder, LoRaCon
 use ferrotensor_graph::{FuseChoice, FusedMode, KVCache, KVCacheLayer, KvCacheDtype};
 use ferrotensor_loader::{Lfm2Config, Sampler, Tokenizer, WeightsContext};
 use ferrotensor_trainer::checkpoint::{
-    apply_checkpoint, load_lora_checkpoint, read_kept_best, save_lora_checkpoint,
-    save_lora_checkpoint_kept, upgrade_optimizer_names, KeepBestState, KeptBest, LoraCheckpoint,
-    LoraMetadata, Q4Record, TrainingCheckpoint, TrainingState,
+    apply_checkpoint, load_lora_checkpoint, moments_path, read_kept_best, save_lora_checkpoint,
+    upgrade_optimizer_names, KeepBestState, KeptBest, LoraCheckpoint, LoraMetadata, Q4Record,
+    TrainingCheckpoint, TrainingState,
 };
+use ferrotensor_trainer::digest::Digest;
 use ferrotensor_trainer::peft::{export_peft_adapter, is_peft_adapter_dir, load_peft_adapter};
 use ferrotensor_trainer::pissa;
+use ferrotensor_trainer::snapshot::{read_state, CheckpointTarget};
 use ferrotensor_trainer::{
     build_sft_example, chunked_head_loss, head_chunk_rows, masked_cross_entropy_from_logits,
     DataLoader, Dataset, FileGradSyncConfig, GradScaler, PreferencePair, TextDataset, Trainer,
@@ -85,7 +89,8 @@ const MIB: u64 = 1024 * 1024;
 /// exit with 2.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 enum Exit {
-    /// The command did what was asked.
+    /// The command did what was asked, or a training run saved and stopped on
+    /// SIGTERM or SIGUSR1.
     Success = 0,
     /// It failed while running: I/O, the GPU, a kernel out of tolerance.
     RuntimeError = 1,
@@ -104,7 +109,9 @@ impl Exit {
             error.downcast_ref::<ContextError>(),
             Some(ContextError::NoAdapter { .. })
         );
-        if error.is::<Interrupted>() {
+        if error.is::<checkpointing::Preempted>() {
+            Self::Success
+        } else if error.is::<Interrupted>() {
             Self::Interrupted
         } else if no_adapter || error.is::<Unmet>() {
             Self::Unmet
@@ -496,11 +503,12 @@ struct TrainArgs {
     /// --keep-best run the adapter and its state files are one checkpoint of
     /// the best step, so the run continues from the best step; to continue an
     /// interrupted run from its last step, resume from the .last file of its
-    /// --save-every or Ctrl-C save. With --keep-best again, the adapter file
-    /// brings back the best step and its held-out loss (it carries them in its
-    /// metadata; the state file adds the count for --patience), so the run keeps
-    /// the best of all its parts (use the same --eval-data and the same output
-    /// folder); an adapter without them starts that record empty and says so.
+    /// --save-every, Ctrl-C, SIGTERM or SIGUSR1 save. With --keep-best again,
+    /// the adapter file brings back the best step and its held-out loss (it
+    /// carries them in its metadata; the state file adds the count for
+    /// --patience), so the run keeps the best of all its parts (use the same
+    /// --eval-data and the same output folder); an adapter without them starts
+    /// that record empty and says so.
     #[arg(long, value_name = "FILE")]
     resume: Option<PathBuf>,
     /// Peak learning rate.
@@ -922,6 +930,12 @@ fn main() {
     }));
     let code = match outcome.unwrap_or_else(gpu_stall_or_resume) {
         Ok(code) => code,
+        Err(e) if e.is::<checkpointing::Preempted>() => {
+            if let Some(preempted) = e.downcast_ref::<checkpointing::Preempted>() {
+                preempted.report(json);
+            }
+            Exit::for_error(e.as_ref())
+        }
         Err(e) => {
             let interrupted = e.downcast_ref::<Interrupted>();
             if let Some(i) = interrupted {
@@ -2730,17 +2744,20 @@ fn length_buckets_on(args: &TrainArgs, distributed: bool) -> bool {
 /// Runs `train` and returns its summary.
 async fn train(args: TrainArgs) -> Result<TrainSummary> {
     let interrupted = Arc::new(std::sync::atomic::AtomicBool::new(false));
-    train_with_flag(args, &interrupted, true).await
+    train_with_flag(args, &interrupted, true, &Preemption::default()).await
 }
 
 /// [`train`] with the flag its loop reads after every optimizer step: when it
 /// is set, the loop saves as `--save-every` does and ends with
-/// [`Interrupted`]. `catch_sigint` makes a SIGINT set it, once the model is
-/// loaded and the loop is about to start.
+/// [`Interrupted`]. `catch_signals` makes a SIGINT set it, once the model is
+/// loaded and the loop is about to start, and SIGTERM and SIGUSR1 set
+/// `preemption`, after which the loop saves at the end of the next
+/// micro-batch and ends with [`Preempted`].
 async fn train_with_flag(
     mut args: TrainArgs,
     interrupted: &Arc<std::sync::atomic::AtomicBool>,
-    catch_sigint: bool,
+    catch_signals: bool,
+    preemption: &Preemption,
 ) -> Result<TrainSummary> {
     if args.lite {
         // Explicit flags win; only defaults are replaced.
@@ -2795,6 +2812,12 @@ async fn train_with_flag(
         return Err(unmet("--resume is not supported with --world-size > 1 yet"));
     }
     let is_root = args.rank == 0;
+    // Taken over before the model loads, so that a preemption during the load
+    // stops the run after its first micro-batch instead of killing it.
+    // Several processes cannot resume, so they keep the default.
+    if catch_signals && !distributed {
+        preemption.listen()?;
+    }
 
     // Preference files are read before the model loads, so a bad file or an
     // unsupported flag fails without a GPU.
@@ -2874,6 +2897,9 @@ async fn train_with_flag(
     let pissa_on = args.lora_init == lora_variants::LoraInit::Pissa;
     // The file to resume is read now: a PiSSA adapter says which residual
     // base weights it was trained on, and the model must be built on them.
+    if let Some(path) = &args.resume {
+        checkpointing::finish_save(path)?;
+    }
     let resume_file = match &args.resume {
         Some(path) => Some(read_adapter(path)?),
         None => None,
@@ -2909,6 +2935,15 @@ async fn train_with_flag(
         if let Some(saved) = &resumed_pissa_base {
             copy_residual(saved, residual)?;
         } else {
+            // The state of an earlier run in the same place goes first: a
+            // resume of this run must not load it over the new residual.
+            let state = state_path_for(&adapter_path);
+            for stale in [moments_path(&state), state] {
+                if stale.is_file() {
+                    fs::remove_file(&stale)
+                        .map_err(|e| format!("cannot remove {}: {e}", stale.display()))?;
+                }
+            }
             let started = Instant::now();
             let prepared = with_weights(&base, |weights| {
                 pissa::prepare(
@@ -3130,8 +3165,45 @@ async fn train_with_flag(
         trainer = trainer.with_file_grad_sync(cfg);
     }
 
-    // Resume: adapter or trained base weights, optimizer moments, step counter.
+    let sup = if dpo_task {
+        pairs
+            .iter()
+            .map(PreferencePair::supervised_tokens)
+            .sum::<usize>()
+    } else {
+        dataset.supervised_tokens()
+    };
+    // What fixes the micro-batches and their order: a checkpoint's position in
+    // the data is taken up only by a run with the same one.
+    let mut data_digest = Digest::default();
+    if dpo_task {
+        pairs.iter().for_each(|pair| pair.digest(&mut data_digest));
+    } else {
+        dataset.digest(&mut data_digest);
+    }
+    let shape = RunShape {
+        task: args.data.task.as_str().to_string(),
+        batch_size: args.batch_size,
+        sequences_per_step: micro_per_step,
+        length_buckets: length_buckets_on(&args, distributed),
+        examples,
+        supervised_tokens: sup,
+        data_digest: data_digest.finish(),
+    };
+    // The tensors a checkpoint holds: the adapters of a LoRA run, or exactly
+    // the base weights that train.
+    let saved_params = |trainer: &Trainer| {
+        if lora_on {
+            trainer.model.named_lora_params()
+        } else {
+            named_params.clone()
+        }
+    };
+
+    // Resume: adapter or trained base weights, optimizer moments, step counter,
+    // position in the data and open accumulation window.
     let mut start_step = 0usize;
+    let mut resumed_position: Option<Position> = None;
     // What --keep-best had found when the resumed checkpoint was written.
     let mut resumed_keep: Option<KeepBestState> = None;
     if let (Some(resume), Some(file)) = (&args.resume, &resume_file) {
@@ -3209,6 +3281,26 @@ async fn train_with_flag(
             start_step = ckpt.training_state.step;
             args.seed = ckpt.training_state.seed;
             trainer.set_optimizer_steps(start_step);
+            let run = read_state(&resume_state)?;
+            let position = match &run {
+                Some(run) => serde_json::from_value::<Option<Position>>(run.position.clone())
+                    .map_err(|e| format!("position in {}: {e}", resume_state.display()))?,
+                None => None,
+            };
+            match (run, position) {
+                (Some(run), Some(position)) if position.shape == shape => {
+                    let params = saved_params(&trainer);
+                    trainer.restore(&run.trainer, &run.gradients, &params)?;
+                    resumed_position = Some(position);
+                }
+                _ => eprintln!(
+                    "warning: {} has no position in the data that this run can use (it was saved \
+                     by 0.7.6 or earlier, or with other data or batch settings), so the run goes on \
+                     at step {start_step} by skipping the data of those steps, not bit for bit like \
+                     an uninterrupted run",
+                    resume.display()
+                ),
+            }
         } else if trainer.model.layers.iter().any(|l| {
             matches!(&l.op, ferrotensor_graph::lfm::Lfm2LayerOp::Attention(a) if a.dropout_prob > 0.0)
         }) {
@@ -3228,14 +3320,6 @@ async fn train_with_flag(
     // Attention-dropout masks follow the run seed (restored on resume).
     trainer.dropout_seed = args.seed;
 
-    let sup = if dpo_task {
-        pairs
-            .iter()
-            .map(PreferencePair::supervised_tokens)
-            .sum::<usize>()
-    } else {
-        dataset.supervised_tokens()
-    };
     if dpo_task {
         eprintln!("dpo:    beta {dpo_beta}, the reference is the base model with the adapter off");
     }
@@ -3309,47 +3393,30 @@ async fn train_with_flag(
         lora_plus_ratio: args.lora_plus_ratio.unwrap_or(1.0),
         precision: args.precision.as_str().to_string(),
     };
-    // Writes the adapter (or trained weights) to `adapter` with its state
-    // files, and the progress record. `adapter` is the adapter path, or with
-    // --keep-best the `.last` path when the adapter path holds the best step.
-    let save = |trainer: &Trainer,
-                step: usize,
-                best: Option<f32>,
-                adapter: &Path,
-                keep: Option<KeepBestState>,
-                kept: Option<KeptBest>|
-     -> Result<()> {
-        if !is_root {
-            return Ok(());
-        }
-        // LoRA runs save the adapters; runs that train base weights save
-        // exactly the tensors that train.
-        let saved_params = if lora_on {
-            trainer.model.named_lora_params()
-        } else {
-            named_params.clone()
-        };
-        pollster::block_on(save_lora_checkpoint_kept(
-            &base.ctx,
-            adapter,
-            &saved_params,
-            Some(&saved_meta),
+    // The files of one checkpoint: the adapter (or trained weights) at
+    // `adapter` with its state files, and the progress record.
+    let target = |adapter: &Path,
+                  step: usize,
+                  best: Option<f32>,
+                  keep: Option<KeepBestState>,
+                  kept: Option<KeptBest>,
+                  position: &Option<Position>|
+     -> Result<CheckpointTarget> {
+        Ok(CheckpointTarget {
+            adapter: adapter.to_path_buf(),
+            state: state_path_for(adapter),
+            metadata: saved_meta.clone(),
             kept,
-        ))?;
-        let state = training_state(step, best);
-        state.save(args.out.join("training_state.json"))?;
-        TrainingCheckpoint {
-            training_state: state,
-            optimizer_state: trainer.optimizer.save_state(&base.ctx, &named_params),
-            grad_scaler_state: trainer.scaler.as_ref().map(GradScaler::checkpoint),
+            training_state: training_state(step, best),
             keep_best: keep,
-        }
-        .save(state_path_for(adapter))?;
-        Ok(())
+            position: serde_json::to_value(position)?,
+            progress: Some(args.out.join("training_state.json")),
+        })
     };
+    let mut saver = Saver::new(preemption, args.save_every);
 
     // A run of several processes cannot resume, so it keeps Ctrl-C as it was.
-    if catch_sigint && !distributed {
+    if catch_signals && !distributed {
         catch_interrupt(interrupted)?;
     }
 
@@ -3365,12 +3432,26 @@ async fn train_with_flag(
         loader = loader.with_length_buckets();
     }
     let mut step = start_step;
-    let skip_micro = start_step * micro_per_step;
+    // With a position, the data goes on where the run stopped; without one the
+    // sequences of the steps done are skipped again.
+    let resumed = resumed_position.as_ref();
+    let (first_epoch, taken) = resumed.map_or((0, 0), |p| (p.epoch, p.batches));
+    let skip_micro = if resumed.is_some() {
+        0
+    } else {
+        start_step * micro_per_step
+    };
     let mut micro_seen = 0usize;
-    let (mut win_loss, mut win_tok, mut win_seq) = (0.0f64, 0usize, 0usize);
+    // The epoch and the micro-batches of it taken, for the next checkpoint. A
+    // resume without a position knows them once it has taken a micro-batch.
+    let mut cursor = match resumed {
+        Some(p) => Some((p.epoch, p.batches)),
+        None => args.resume.is_none().then_some((0, 0)),
+    };
+    let (mut win_loss, mut win_tok, mut win_seq) = resumed.map_or((0.0f64, 0, 0), Position::window);
     let mut win_start = Instant::now();
     let run_start = Instant::now();
-    let mut best: Option<f32> = None;
+    let mut best: Option<f32> = resumed.and_then(Position::best);
     // --keep-best: the tracker of held-out losses; the adapter path holds the
     // best step, so --save-every and Ctrl-C write the last step beside it.
     let mut keep = if args.keep_best {
@@ -3404,6 +3485,9 @@ async fn train_with_flag(
     let mut first_loss: Option<f32> = None;
     let mut last_loss = f32::NAN;
     let mut dpo_window = dpo::Window::default();
+    if let Some(p) = resumed {
+        p.pairs().for_each(|pair| dpo_window.push(pair));
+    }
     let mut last_dpo: Option<dpo::DpoRecord> = None;
     let mut last_norm = 0.0f32;
     let mut last_lr = 0.0f32;
@@ -3414,9 +3498,12 @@ async fn train_with_flag(
         .profile
         .then(|| profile_report::ProfileRun::start(&base.ctx));
 
-    'outer: for epoch in 0.. {
-        // A resume at or past --max-steps trains nothing and only saves.
-        if step >= total_steps {
+    #[cfg(test)]
+    let mut trained = 0;
+    'outer: for epoch in first_epoch.. {
+        // A resume at or past --max-steps, or past the last epoch, trains
+        // nothing and only saves.
+        if step >= total_steps || (args.max_steps.is_none() && epoch >= args.epochs.max(1)) {
             break;
         }
         loader.set_epoch(epoch as u64);
@@ -3430,8 +3517,12 @@ async fn train_with_flag(
         } else {
             Box::new((&mut loader).map(|b| dpo::Micro::Text(Box::new(b))))
         };
-        for micro in micro_batches {
+        for (index, micro) in micro_batches.enumerate() {
             any = true;
+            cursor = Some((epoch, index + 1));
+            if epoch == first_epoch && index < taken {
+                continue;
+            }
             let size = match &micro {
                 dpo::Micro::Text(batch) => batch.batch_size,
                 dpo::Micro::Pairs(chunk) => chunk.len(),
@@ -3451,6 +3542,12 @@ async fn train_with_flag(
                     stats.iter().map(dpo::step_stats).collect()
                 }
             };
+            // What this micro-batch made due; it is saved from one copy of
+            // the state once its last sequence is counted.
+            let mut best_save = None;
+            let mut periodic = false;
+            let mut stepped = false;
+            let mut done = false;
             for s in stats {
                 win_loss += s.loss as f64 * s.tokens as f64;
                 win_tok += s.tokens;
@@ -3465,6 +3562,7 @@ async fn train_with_flag(
                     continue;
                 }
                 step += 1;
+                stepped = true;
                 if let Some(p) = profile.as_mut() {
                     p.after_step();
                 }
@@ -3541,56 +3639,86 @@ async fn train_with_flag(
                 if let (Some(tracker), Some(loss)) = (keep.as_mut(), eval_now) {
                     last_eval = Some((step, loss));
                     if tracker.observe(step, loss) {
-                        save(
-                            &trainer,
+                        let kept = KeptBest {
                             step,
-                            best,
-                            &adapter_path,
-                            Some(tracker.state()),
-                            Some(KeptBest {
-                                step,
-                                eval_loss: loss,
-                            }),
-                        )?;
-                        eprintln!("best:   step {step}, eval loss {loss:.4}, saved");
+                            eval_loss: loss,
+                        };
+                        best_save = Some((tracker.state(), kept));
                     }
                 }
                 // After the evaluation, so that the state file of this step
                 // carries the record of this step.
-                if args.save_every > 0 && step.is_multiple_of(args.save_every) && step < total_steps
-                {
-                    save(
-                        &trainer,
-                        step,
-                        best,
-                        periodic_path,
-                        keep.as_ref().map(keep_best::Tracker::state),
-                        None,
-                    )?;
-                }
-                if interrupted.load(std::sync::atomic::Ordering::SeqCst) {
-                    save(
-                        &trainer,
-                        step,
-                        best,
-                        periodic_path,
-                        keep.as_ref().map(keep_best::Tracker::state),
-                        None,
-                    )?;
-                    return Err(Box::new(Interrupted::new(step, periodic_path.clone())));
-                }
+                periodic |= args.save_every > 0
+                    && step.is_multiple_of(args.save_every)
+                    && step < total_steps;
                 if let Some(tracker) = keep.as_ref().filter(|t| t.should_stop()) {
                     stopped_early = true;
+                    done = true;
                     eprintln!(
                         "stop:   {} evaluations in a row without a new best (step {}); ended at step {step}",
                         args.patience.unwrap_or(0),
                         tracker.best().map_or(0, |(s, _)| s)
                     );
-                    break 'outer;
                 }
-                if step >= total_steps {
-                    break 'outer;
+                done |= step >= total_steps;
+            }
+            #[cfg(test)]
+            {
+                trained += 1;
+                preemption.micro_batch_done(trained);
+            }
+            // A write that failed in the background ends the run here.
+            saver.poll()?;
+            let stop_for_sigint = stepped && interrupted.load(std::sync::atomic::Ordering::SeqCst);
+            // A run that is done anyway ends as it would have.
+            let signal = preemption.requested().filter(|_| !done);
+            let save_due = periodic || stop_for_sigint || signal.is_some();
+            if is_root && (best_save.is_some() || save_due) {
+                let position = cursor.map(|at| {
+                    let window = (win_loss, win_tok, win_seq);
+                    Position::new(&shape, at, window, dpo_window.pairs(), best)
+                });
+                let mut targets = Vec::new();
+                if let Some((state, kept)) = best_save {
+                    targets.push(target(
+                        &adapter_path,
+                        step,
+                        best,
+                        Some(state),
+                        Some(kept),
+                        &position,
+                    )?);
                 }
+                if save_due {
+                    let keep = keep.as_ref().map(keep_best::Tracker::state);
+                    targets.push(target(periodic_path, step, best, keep, None, &position)?);
+                }
+                let params = saved_params(&trainer);
+                saver.save(&trainer, &params, targets)?;
+            }
+            if let Some((_, kept)) = best_save {
+                eprintln!(
+                    "best:   step {}, eval loss {:.4}, saving",
+                    kept.step, kept.eval_loss
+                );
+            }
+            if stop_for_sigint {
+                saver.wait()?;
+                return Err(Box::new(Interrupted::new(step, periodic_path.clone())));
+            }
+            if let Some(signal) = signal {
+                saver.wait()?;
+                return Err(Box::new(Preempted {
+                    signal,
+                    step,
+                    sequences: trainer.step_in_accum,
+                    window: micro_per_step,
+                    saved: periodic_path.clone(),
+                    resume: format!("--resume {}", periodic_path.display()),
+                }));
+            }
+            if done {
+                break 'outer;
             }
         }
         if !any || epoch + 1 >= args.epochs.max(1) && args.max_steps.is_none() {
@@ -3610,6 +3738,11 @@ async fn train_with_flag(
         let json = is_root.then(|| args.out.join(profile_report::FILE_NAME));
         p.finish(json.as_deref())?;
     }
+    // Where a later resume of this run would go on.
+    let position = cursor.map(|at| {
+        let window = (win_loss, win_tok, win_seq);
+        Position::new(&shape, at, window, dpo_window.pairs(), best)
+    });
     // --keep-best: the last step is the last candidate. The adapter path keeps
     // the best step; the last step is saved there only when it is the best, or
     // when no evaluation gave a finite loss.
@@ -3629,42 +3762,41 @@ async fn train_with_flag(
                 )
                 .await?;
                 if let Some(loss) = loss {
-                    if tracker.observe(step, loss) {
-                        save(
-                            &trainer,
+                    if tracker.observe(step, loss) && is_root {
+                        let kept = KeptBest {
                             step,
-                            best,
-                            &adapter_path,
-                            Some(tracker.state()),
-                            Some(KeptBest {
-                                step,
-                                eval_loss: loss,
-                            }),
-                        )?;
+                            eval_loss: loss,
+                        };
+                        let keep = Some(tracker.state());
+                        let file = target(&adapter_path, step, best, keep, Some(kept), &position)?;
+                        let params = saved_params(&trainer);
+                        saver.save(&trainer, &params, vec![file])?;
                     }
                 }
                 loss
             }
         };
         if tracker.best().is_none() {
-            save(
-                &trainer,
-                step,
-                best,
-                &adapter_path,
-                Some(tracker.state()),
-                None,
-            )?;
+            if is_root {
+                let keep = Some(tracker.state());
+                let file = target(&adapter_path, step, best, keep, None, &position)?;
+                let params = saved_params(&trainer);
+                saver.save(&trainer, &params, vec![file])?;
+            }
             eprintln!("warning: no evaluation gave a finite held-out loss, so the adapter of the last step is saved");
         }
         // The progress record follows the run to its last step.
         if is_root {
+            saver.wait()?;
             training_state(step, best).save(args.out.join("training_state.json"))?;
         }
         kept_eval_after = Some(loss);
-    } else {
-        save(&trainer, step, best, &adapter_path, None, None)?;
+    } else if is_root {
+        let file = target(&adapter_path, step, best, None, None, &position)?;
+        let params = saved_params(&trainer);
+        saver.save(&trainer, &params, vec![file])?;
     }
+    saver.wait()?;
     eprintln!(
         "done:   {step} steps in {:.1}s; train loss {} -> {last_loss:.4}",
         elapsed.as_secs_f32(),
@@ -4595,8 +4727,9 @@ mod tests {
             panic!("not a train command");
         };
         let flag = Arc::new(std::sync::atomic::AtomicBool::new(true));
-        let error = pollster::block_on(train_with_flag(*args, &flag, false))
-            .expect_err("the flag is set, so the run stops");
+        let error =
+            pollster::block_on(train_with_flag(*args, &flag, false, &Preemption::default()))
+                .expect_err("the flag is set, so the run stops");
         let interrupted = error.downcast_ref::<Interrupted>().expect("Interrupted");
         let adapter = out.join("lora_adapters.safetensors");
         assert_eq!(interrupted.step, 1);
