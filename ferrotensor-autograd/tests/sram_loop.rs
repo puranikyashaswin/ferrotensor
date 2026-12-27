@@ -449,6 +449,15 @@ fn frozen_weights_and_no_grad() {
     assert_close("grad of h", &gradient(&h), &want);
     assert!(frozen.iter().all(|w| w.grad.borrow().is_none()));
 
+    // With a frozen state too there is nothing to train, and the node keeps
+    // no input's values, like every op of the crate.
+    let still = Tensor::frozen(ctx.clone(), (*h.data).clone());
+    let out = run(&still, &frozen, spec, &engine);
+    assert!(!out.requires_grad);
+    let saved = out.creator.expect("the loop's node").inputs();
+    assert_eq!(saved.len(), 6);
+    assert!(saved.iter().all(|t| read(&ctx, &t.data).len() == 1));
+
     let trainable = weights(&ctx, 8, true);
     let before = ctx.gpu_counters();
     let off = no_grad(|| run(&h, &trainable, spec, &engine));

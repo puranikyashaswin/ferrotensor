@@ -90,7 +90,7 @@ impl Tensor {
         let out = UnifiedTensor::empty(&h.ctx, &h.data.shape);
         engine.sram_loop_forward(&h.ctx, &h.data, &weights, spec, &out)?;
         let node = Arc::new(SramLoopOp { spec, inputs });
-        Ok(Tensor::with_creator(h.ctx.clone(), out, node))
+        Ok(Tensor::from_op(h.ctx.clone(), out, node))
     }
 }
 
