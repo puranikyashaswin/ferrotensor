@@ -182,6 +182,7 @@ enum Bound<'a> {
     Value,
     /// At most one unit of f16 apart, or, for element `i`, within `abs(i)` of
     /// the f64 value: the term for cancellation in the kernel's f32 arithmetic.
+    /// Where either is infinite, the same bits.
     Near(&'a dyn Fn(usize) -> f64),
 }
 
@@ -205,6 +206,10 @@ fn agrees(i: usize, got: u16, want: f64, bound: Bound<'_>) -> bool {
     match bound {
         Bound::Same => got == exact,
         Bound::Value => value == f16::from_bits(exact),
+        // Infinity is not near any number: there the bits are the same or wrong.
+        Bound::Near(_) if value.is_infinite() || f16::from_bits(exact).is_infinite() => {
+            got == exact
+        }
         Bound::Near(abs) => {
             !value.is_nan()
                 && ((place(got) - place(exact)).abs() <= 1
@@ -1769,5 +1774,28 @@ fn top_k_and_argmax_rows_never_read_padding() {
             engine.argmax_rows(&ctx, &x, &out);
             assert_eq!(indices(&out), largest, "argmax_rows, f16 {sixteen}");
         }
+    }
+}
+
+/// Needs no GPU: the comparison the cases above use, at the last finite half.
+#[test]
+fn near_takes_only_the_same_bits_at_infinity() {
+    // Infinity is one place from the largest half, and the absolute term here
+    // is wider than the distance between the two references.
+    let term = |_: usize| 1.0e6_f64;
+    let near = Bound::Near(&term);
+    for sign in [1.0, -1.0] {
+        let (max, past) = (sign * 65504.0, sign * 70000.0);
+        let (finite, infinite) = (stored(max), stored(past));
+        assert!(agrees(0, finite, max, near), "{sign}");
+        assert!(agrees(0, infinite, past, near), "{sign}");
+        assert!(
+            !agrees(0, finite, past, near),
+            "{sign}: finite for infinity"
+        );
+        assert!(
+            !agrees(0, infinite, max, near),
+            "{sign}: infinity for finite"
+        );
     }
 }
