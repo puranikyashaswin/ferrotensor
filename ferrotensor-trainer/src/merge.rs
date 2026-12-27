@@ -15,7 +15,7 @@
 use crate::checkpoint::LoraCheckpoint;
 use crate::peft::transpose;
 use ferrotensor_graph::lfm::llama_name_from_legacy;
-use ferrotensor_loader::WeightsContext;
+use ferrotensor_loader::{ChatTemplate, Tokenizer, WeightsContext};
 use safetensors::tensor::TensorInfo;
 use safetensors::Dtype;
 use std::collections::HashMap;
@@ -24,6 +24,53 @@ use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
+
+/// Returns the Jinja chat template that should replace or supply the base
+/// model's template when `adapter` records a chat template used in training.
+///
+/// Returns `Some(jinja)` when the adapter names a built-in training template
+/// and either the base model has no chat template (`!base_has_template`) or
+/// the base tokenizer does not detect that same template (for example a base
+/// model whose `tokenizer_config.json` carries a different template from the
+/// ChatML fallback used in training).
+pub(crate) fn resolve_training_chat_template(
+    model_dir: &Path,
+    adapter: Option<&LoraCheckpoint>,
+    base_has_template: bool,
+) -> Option<&'static str> {
+    let trained = adapter
+        .and_then(|a| a.metadata.as_ref())
+        .and_then(|m| m.chat_template.as_deref())
+        .and_then(ChatTemplate::from_slug)?;
+    if !base_has_template {
+        return Some(trained.jinja());
+    }
+    let detected = Tokenizer::from_file(model_dir.join("tokenizer.json"))
+        .ok()
+        .and_then(|t| t.chat_template());
+    (detected != Some(trained)).then_some(trained.jinja())
+}
+
+fn base_dir_has_chat_template(model_dir: &Path) -> bool {
+    if std::fs::read_to_string(model_dir.join("chat_template.jinja"))
+        .ok()
+        .is_some_and(|s| !s.trim().is_empty())
+    {
+        return true;
+    }
+    let cfg_path = model_dir.join("tokenizer_config.json");
+    let Ok(text) = std::fs::read_to_string(&cfg_path) else {
+        return false;
+    };
+    serde_json::from_str::<serde_json::Value>(&text)
+        .ok()
+        .and_then(|v| {
+            v.get("chat_template")
+                .and_then(serde_json::Value::as_str)
+                .map(|s| !s.is_empty())
+        })
+        .unwrap_or(false)
+}
 
 /// Name of the weights file [`merge_adapter`] writes.
 pub const MERGED_WEIGHTS_FILE: &str = "model.safetensors";
@@ -551,11 +598,36 @@ pub fn merge_adapter(
         write_weights(file, &header, &entries, &weights)
     })?;
 
+    let base_has_template = base_dir_has_chat_template(model_dir);
+    let override_jinja =
+        resolve_training_chat_template(model_dir, Some(adapter), base_has_template);
+
     for name in COPIED_FILES {
         let from = model_dir.join(name);
         if name == "config.json" && untie {
             config["tie_word_embeddings"] = serde_json::Value::Bool(false);
             std::fs::write(out_dir.join(name), serde_json::to_string_pretty(&config)?)?;
+        } else if let Some(jinja) = override_jinja.filter(|_| name == "tokenizer_config.json") {
+            let mut tok_cfg = if from.is_file() {
+                let text = std::fs::read_to_string(&from)
+                    .map_err(|e| format!("cannot read {}: {e}", from.display()))?;
+                serde_json::from_str::<serde_json::Value>(&text)
+                    .map_err(|e| format!("{}: {e}", from.display()))?
+            } else {
+                serde_json::json!({})
+            };
+            let Some(obj) = tok_cfg.as_object_mut() else {
+                return Err(format!("{}: expected a JSON object", from.display()).into());
+            };
+            obj.insert(
+                "chat_template".to_string(),
+                serde_json::Value::String(jinja.to_string()),
+            );
+            std::fs::write(out_dir.join(name), serde_json::to_string_pretty(&tok_cfg)?)?;
+        } else if matches!(name, "chat_template.jinja" | "chat_template.json")
+            && override_jinja.is_some()
+        {
+            // Omit stale base chat template files when writing the training template.
         } else if from.is_file() {
             std::fs::copy(&from, out_dir.join(name))?;
         }

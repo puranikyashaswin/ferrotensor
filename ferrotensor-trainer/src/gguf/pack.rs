@@ -317,11 +317,14 @@ pub fn pack(
     let tail_tensors = items.len();
     if let Some(adapter) = adapter {
         if let Some(meta) = &adapter.metadata {
-            let text = serde_json::json!({
+            let mut text = serde_json::json!({
                 "rank": meta.rank,
                 "alpha": meta.alpha,
                 "target_modules": meta.target_modules,
             });
+            if let Some(tpl) = meta.chat_template.as_deref().filter(|s| !s.is_empty()) {
+                text["chat_template"] = serde_json::Value::String(tpl.to_string());
+            }
             items.push(blob("lora", "lora.json", serde_json::to_vec(&text)?));
         }
     }
@@ -1119,7 +1122,8 @@ mod tests {
 
     #[test]
     fn s2_the_adapter_in_the_tail_is_the_adapter_that_was_packed() {
-        let adapter = rank2_adapter(&[("model.layers.0.self_attn.q_proj", 8, 8)]);
+        let mut adapter = rank2_adapter(&[("model.layers.0.self_attn.q_proj", 8, 8)]);
+        adapter.metadata.as_mut().unwrap().chat_template = Some("chatml".to_string());
         let (dir, file, _) = opened("pack_s2_lora", Some(&adapter));
         let pack = PackFile::open(&file).unwrap();
         let got = crate::checkpoint::lora_checkpoint_from_pack(&pack)

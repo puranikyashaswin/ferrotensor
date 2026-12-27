@@ -3829,3 +3829,16 @@ fn keep_best_and_patience_flag_errors_exit_with_2() {
         "nothing trained or was created"
     );
 }
+
+#[test]
+fn export_gguf_warns_when_base_has_no_chat_template() {
+    let model = packable_model("export-no-template");
+    let out = model.path().join("plain.gguf");
+    let run = ferrotensor(&["export-gguf", "--model", s(model.path()), "--out", s(&out)]);
+    assert_success(&run);
+    let stderr = text(&run.stderr);
+    assert!(
+        stderr.contains("warning:") && stderr.contains("chat_template"),
+        "expected missing chat_template warning on stderr, got: {stderr}"
+    );
+}

@@ -32,6 +32,7 @@ fn metadata() -> LoraMetadata {
         target_modules: Vec::new(),
         trained_modules: None,
         pissa_base: None,
+        chat_template: None,
     }
 }
 
@@ -284,6 +285,59 @@ fn build(gpu: &Gpu, dir: &Path, lora: Option<LoRaConfig>) -> Lfm2Model {
     }
     .build()
     .expect("build")
+}
+
+#[test]
+fn merge_writes_training_chat_template_when_missing_or_mismatched() {
+    let base_dir = TempDir::new("merge-chat-tpl-base");
+    write_tiny_llama(base_dir.path());
+    // Base without any chat_template (SmolLM2-base style).
+    std::fs::write(
+        base_dir.path().join("tokenizer_config.json"),
+        r#"{"bos_token": "<s>"}"#,
+    )
+    .unwrap();
+    let mut ckpt = adapter(&[("model.layers.0.self_attn.q_proj".into(), HIDDEN, HIDDEN)]);
+    ckpt.metadata.as_mut().unwrap().chat_template = Some("chatml".to_string());
+
+    let out_bare = TempDir::new("merge-chat-tpl-bare-out");
+    merge_adapter(base_dir.path(), &ckpt, out_bare.path()).expect("merge bare");
+    let cfg_bare: serde_json::Value = serde_json::from_str(
+        &std::fs::read_to_string(out_bare.path().join("tokenizer_config.json")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(cfg_bare["bos_token"], "<s>");
+    assert_eq!(
+        cfg_bare["chat_template"],
+        ferrotensor_loader::ChatTemplate::ChatMl.jinja()
+    );
+
+    // Base with a mismatched Zephyr chat_template and stale chat_template.jinja
+    // (TinyLlama-Chat style: vocabulary lacks ChatML/Zephyr special tokens, so training used ChatML).
+    std::fs::write(
+        base_dir.path().join("tokenizer_config.json"),
+        r#"{"bos_token": "<s>", "chat_template": "{% for m in messages %}<|user|>{{ m['content'] }}{% endfor %}"}"#,
+    )
+    .unwrap();
+    std::fs::write(
+        base_dir.path().join("chat_template.jinja"),
+        "{% for m in messages %}<|user|>{{ m['content'] }}{% endfor %}",
+    )
+    .unwrap();
+    let out_mismatch = TempDir::new("merge-chat-tpl-mismatch-out");
+    merge_adapter(base_dir.path(), &ckpt, out_mismatch.path()).expect("merge mismatch");
+    let cfg_mismatch: serde_json::Value = serde_json::from_str(
+        &std::fs::read_to_string(out_mismatch.path().join("tokenizer_config.json")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        cfg_mismatch["chat_template"],
+        ferrotensor_loader::ChatTemplate::ChatMl.jinja()
+    );
+    assert!(
+        !out_mismatch.path().join("chat_template.jinja").exists(),
+        "stale base chat_template.jinja must not override the training template"
+    );
 }
 
 #[test]

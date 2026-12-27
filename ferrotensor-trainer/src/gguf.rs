@@ -97,6 +97,8 @@ pub struct GgufReport {
     /// Tensors with an adapter added; for [`export_gguf_adapter`], the
     /// weights the adapter changes.
     pub merged: usize,
+    /// Whether the GGUF metadata carries `tokenizer.chat_template`.
+    pub has_chat_template: bool,
 }
 
 /// A metadata value, of the GGUF types this writer uses.
@@ -450,6 +452,7 @@ fn tokenizer_metadata(
     model_dir: &Path,
     config: &Lfm2Config,
     n_vocab: usize,
+    adapter: Option<&LoraCheckpoint>,
 ) -> Result<Vec<(String, MetaValue)>> {
     let tokenizer = read_json(&model_dir.join("tokenizer.json"))?;
     let config_path = model_dir.join("tokenizer_config.json");
@@ -604,14 +607,22 @@ fn tokenizer_metadata(
         ));
     }
     let jinja = model_dir.join("chat_template.jinja");
-    let template = match tokenizer_config["chat_template"].as_str() {
+    let base_template = match tokenizer_config["chat_template"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+    {
         Some(template) => Some(template.to_string()),
-        None if jinja.is_file() => Some(
-            std::fs::read_to_string(&jinja)
-                .map_err(|e| format!("cannot read {}: {e}", jinja.display()))?,
-        ),
+        None if jinja.is_file() => {
+            let text = std::fs::read_to_string(&jinja)
+                .map_err(|e| format!("cannot read {}: {e}", jinja.display()))?;
+            (!text.is_empty()).then_some(text)
+        }
         None => None,
     };
+    let template =
+        crate::merge::resolve_training_chat_template(model_dir, adapter, base_template.is_some())
+            .map(str::to_string)
+            .or(base_template);
     if let Some(template) = template {
         metadata.push((
             "tokenizer.chat_template".to_string(),
@@ -898,7 +909,7 @@ fn prepare_export<'a>(
         u32_of(&key("rope.dimension_count"), head_dim),
         u32_of(&key("vocab_size"), n_vocab),
     ];
-    metadata.extend(tokenizer_metadata(model_dir, &config, n_vocab)?);
+    metadata.extend(tokenizer_metadata(model_dir, &config, n_vocab, adapter)?);
     Ok(PreparedExport {
         weights,
         tensors,
@@ -935,6 +946,7 @@ pub fn export_gguf(
         tensors,
         metadata,
     } = prepare_export(model_dir, name, adapter, precision, ALIGNMENT)?;
+    let has_chat_template = metadata.iter().any(|(k, _)| k == "tokenizer.chat_template");
     let header = gguf_header(&metadata, &tensors, ALIGNMENT);
 
     write_through_temp_file(out, |file| {
@@ -953,6 +965,7 @@ pub fn export_gguf(
     Ok(GgufReport {
         tensors: tensors.len(),
         merged: tensors.iter().filter(|t| t.low_rank.is_some()).count(),
+        has_chat_template,
     })
 }
 
@@ -1117,6 +1130,7 @@ pub fn export_gguf_adapter(
     Ok(GgufReport {
         tensors: tensors.len(),
         merged: adapted.len(),
+        has_chat_template: false,
     })
 }
 
@@ -1525,7 +1539,8 @@ mod tests {
             report,
             GgufReport {
                 tensors: 12,
-                merged: 0
+                merged: 0,
+                has_chat_template: true,
             }
         );
         assert_eq!(check_export(&out, true, 0.0), expected_metadata(1));
@@ -1565,6 +1580,7 @@ mod tests {
                 target_modules: vec!["q_proj".to_string()],
                 trained_modules: None,
                 pissa_base: None,
+                chat_template: None,
             }),
         };
         let out = dir.join("tiny.gguf");
@@ -1573,7 +1589,8 @@ mod tests {
             report,
             GgufReport {
                 tensors: 12,
-                merged: 1
+                merged: 1,
+                has_chat_template: true,
             }
         );
         check_export(&out, true, 0.25);
@@ -1622,6 +1639,7 @@ mod tests {
                 target_modules: modules.iter().map(|m| m.0.to_string()).collect(),
                 trained_modules: None,
                 pissa_base: None,
+                chat_template: None,
             }),
         }
     }
@@ -1651,7 +1669,8 @@ mod tests {
             report,
             GgufReport {
                 tensors: 2 * weights.len(),
-                merged: weights.len()
+                merged: weights.len(),
+                has_chat_template: false,
             }
         );
         let read = |path: &Path| {
@@ -1883,10 +1902,10 @@ mod tests {
         write_tiny_tokenizer(&dir);
         let config: Lfm2Config = serde_json::from_value(tiny_config()).unwrap();
         assert_eq!(
-            tokenizer_metadata(&dir, &config, 8).unwrap(),
+            tokenizer_metadata(&dir, &config, 8, None).unwrap(),
             tiny_tokenizer_metadata()
         );
-        let err = tokenizer_metadata(&dir, &config, 6)
+        let err = tokenizer_metadata(&dir, &config, 6, None)
             .unwrap_err()
             .to_string();
         assert_eq!(
@@ -2227,7 +2246,8 @@ mod tests {
             report,
             GgufReport {
                 tensors: 14,
-                merged: 0
+                merged: 0,
+                has_chat_template: true,
             }
         );
         // No row moves: llama.cpp rotates qwen2 in the Hugging Face layout.
@@ -2275,6 +2295,7 @@ mod tests {
                 target_modules: vec!["q_proj".to_string()],
                 trained_modules: None,
                 pissa_base: None,
+                chat_template: None,
             }),
         };
         let merged = dir.join("merged.gguf");
@@ -2408,7 +2429,8 @@ mod tests {
             report,
             GgufReport {
                 tensors: 13,
-                merged: 0
+                merged: 0,
+                has_chat_template: true,
             }
         );
         let metadata = check_tensors(&out, true, qwen3_tensors(), &gguf_names, |_| None, 0.0);
@@ -2455,6 +2477,7 @@ mod tests {
                 target_modules: vec!["q_proj".to_string()],
                 trained_modules: None,
                 pissa_base: None,
+                chat_template: None,
             }),
         };
         let merged = dir.join("merged.gguf");
@@ -2469,7 +2492,8 @@ mod tests {
             adapter_report,
             GgufReport {
                 tensors: 2,
-                merged: 1
+                merged: 1,
+                has_chat_template: false,
             }
         );
         let adapter_bytes = std::fs::read(&adapter_out).unwrap();
@@ -2657,7 +2681,7 @@ mod tests {
         );
         let config: Lfm2Config = serde_json::from_value(tiny_config()).unwrap();
         assert_eq!(
-            tokenizer_metadata(&dir, &config, 9).unwrap(),
+            tokenizer_metadata(&dir, &config, 9, None).unwrap(),
             sentencepiece_metadata(9)
         );
 
@@ -2723,5 +2747,122 @@ mod tests {
             steps.remove(0);
         });
         assert!(err.ends_with(tail), "{err}");
+    }
+
+    #[test]
+    fn export_gguf_preserves_training_chat_template_or_reports_missing() {
+        let chatml_adapter = LoraCheckpoint {
+            tensors: HashMap::from([
+                (
+                    "model.layers.0.self_attn.q_proj.lora_A.weight".to_string(),
+                    (vec![8, 1], vec![0.1; 8]),
+                ),
+                (
+                    "model.layers.0.self_attn.q_proj.lora_B.weight".to_string(),
+                    (vec![1, 8], vec![0.1; 8]),
+                ),
+            ]),
+            metadata: Some(LoraMetadata {
+                rank: 1,
+                alpha: 1.0,
+                target_modules: vec!["q_proj".to_string()],
+                trained_modules: None,
+                pissa_base: None,
+                chat_template: Some("chatml".to_string()),
+            }),
+        };
+
+        // 1. Base model with no chat_template: bare export reports has_chat_template=false;
+        // exporting with a ChatML-trained adapter writes ChatML into tokenizer.chat_template.
+        let bare = write_tiny_model("chat-tpl-bare");
+        write_json(
+            &bare.join("tokenizer_config.json"),
+            &serde_json::json!({
+                "bos_token": "<|endoftext|>",
+                "eos_token": { "content": "<|im_end|>" },
+                "add_bos_token": false
+            }),
+        );
+        let bare_gguf = bare.join("bare.gguf");
+        let bare_report = export_gguf(&bare, "bare", None, &bare_gguf, GgufPrecision::F16).unwrap();
+        assert!(!bare_report.has_chat_template);
+        let bare_meta = parse(&std::fs::read(&bare_gguf).unwrap()).metadata;
+        assert!(!bare_meta
+            .iter()
+            .any(|(k, _)| k == "tokenizer.chat_template"));
+
+        let adapted_gguf = bare.join("adapted.gguf");
+        let adapted_report = export_gguf(
+            &bare,
+            "bare",
+            Some(&chatml_adapter),
+            &adapted_gguf,
+            GgufPrecision::F16,
+        )
+        .unwrap();
+        assert!(adapted_report.has_chat_template);
+        let adapted_meta = parse(&std::fs::read(&adapted_gguf).unwrap()).metadata;
+        assert_eq!(
+            adapted_meta
+                .iter()
+                .find(|(k, _)| k == "tokenizer.chat_template"),
+            Some(&(
+                "tokenizer.chat_template".to_string(),
+                MetaValue::Str(ferrotensor_loader::ChatTemplate::ChatMl.jinja().to_string())
+            ))
+        );
+        let no_tpl_adapter = crate::checkpoint::LoraCheckpoint {
+            tensors: chatml_adapter.tensors.clone(),
+            metadata: Some(crate::checkpoint::LoraMetadata {
+                chat_template: Some("none".to_string()),
+                ..chatml_adapter.metadata.clone().unwrap()
+            }),
+        };
+        let no_tpl_gguf = bare.join("no-tpl.gguf");
+        let no_tpl_report = export_gguf(
+            &bare,
+            "bare",
+            Some(&no_tpl_adapter),
+            &no_tpl_gguf,
+            GgufPrecision::F16,
+        )
+        .unwrap();
+        assert!(!no_tpl_report.has_chat_template);
+        std::fs::remove_dir_all(&bare).unwrap();
+
+        // 2. TinyLlama-style base: tokenizer_config.json carries a Zephyr template while the
+        // vocabulary lacks <|im_start|>/<|im_end|> and <|user|> special tokens, so training
+        // fell back to ChatML; export replaces the mismatched base template with ChatML.
+        let mismatch = write_tiny_model("chat-tpl-mismatch");
+        write_json(
+            &mismatch.join("tokenizer_config.json"),
+            &serde_json::json!({
+                "bos_token": "<|endoftext|>",
+                "eos_token": { "content": "<|im_end|>" },
+                "add_bos_token": false,
+                "chat_template": "{% for m in messages %}<|user|>{{ m['content'] }}{% endfor %}"
+            }),
+        );
+        let mismatch_gguf = mismatch.join("mismatch.gguf");
+        let mismatch_report = export_gguf(
+            &mismatch,
+            "mismatch",
+            Some(&chatml_adapter),
+            &mismatch_gguf,
+            GgufPrecision::F16,
+        )
+        .unwrap();
+        assert!(mismatch_report.has_chat_template);
+        let mismatch_meta = parse(&std::fs::read(&mismatch_gguf).unwrap()).metadata;
+        assert_eq!(
+            mismatch_meta
+                .iter()
+                .find(|(k, _)| k == "tokenizer.chat_template"),
+            Some(&(
+                "tokenizer.chat_template".to_string(),
+                MetaValue::Str(ferrotensor_loader::ChatTemplate::ChatMl.jinja().to_string())
+            ))
+        );
+        std::fs::remove_dir_all(&mismatch).unwrap();
     }
 }

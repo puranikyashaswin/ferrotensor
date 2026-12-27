@@ -454,6 +454,7 @@ pub async fn save_peft_adapter(
         target_modules: Vec::new(),
         trained_modules: None,
         pissa_base: None,
+        chat_template: None,
     };
     write_peft_checked(
         &checkpoint,
@@ -604,6 +605,7 @@ pub fn load_peft_adapter(dir: &Path) -> Result<LoraCheckpoint> {
             target_modules: targets.into_iter().map(str::to_string).collect(),
             trained_modules: None,
             pissa_base: None,
+            chat_template: None,
         }),
     })
 }
@@ -655,6 +657,7 @@ mod tests {
                 target_modules: vec!["q_proj".into(), "gate_proj".into(), "lm_head".into()],
                 trained_modules: None,
                 pissa_base: None,
+                chat_template: None,
             }),
         }
     }
