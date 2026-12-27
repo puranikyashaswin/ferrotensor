@@ -15,7 +15,7 @@ mod common;
 
 use common::*;
 use ferrotensor_autograd::{
-    is_muon_param, muon_scale, AdamW, FlatGrads, Muon, Optimizer, Tensor, MUON_MOMENTUM,
+    is_muon_param, muon_scale, AdamW, FlatGrads, Muon, Optimizer, Tensor, MUON_LR, MUON_MOMENTUM,
 };
 use ferrotensor_backend::{UnifiedTensor, WgpuContext};
 use ferrotensor_graph::lfm::Lfm2Model;
@@ -601,8 +601,8 @@ fn norm_of(grads: &[Vec<f64>]) -> f64 {
 }
 
 /// What each step of the swapped run should have written, in f64: two steps of
-/// AdamW (decay 0.1), then Muon over its matrices and its own AdamW (decay
-/// 0.01) over the rest, both new at the swap. A step starts from the weights
+/// AdamW (decay 0.1), then Muon over its matrices at its own rate and its own
+/// AdamW (decay 0.01) over the rest, both new at the swap. A step starts from the weights
 /// the run held, so the difference from the run is the error of that step.
 /// Also checks that the gradients of each step have the clip norm.
 fn reference(seen: &[Seen], params: &[(String, Vec<usize>)], fused: bool) -> Exact {
@@ -644,8 +644,10 @@ fn reference(seen: &[Seen], params: &[(String, Vec<usize>)], fused: bool) -> Exa
                     .zip(&m[i])
                     .map(|(g, m)| g + mu * m)
                     .collect();
-                let rate = lr * f64::from(muon_scale(shape[0], shape[1]));
-                let keep = 1.0 - lr * f64::from(0.01f32);
+                // The matrices step at Muon's own rate; no schedule changes it here.
+                let muon_lr = f64::from(MUON_LR);
+                let rate = muon_lr * f64::from(muon_scale(shape[0], shape[1]));
+                let keep = 1.0 - muon_lr * f64::from(0.01f32);
                 let update = newton_schulz(&nesterov, shape[0], shape[1]);
                 after.push(
                     weights
