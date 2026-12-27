@@ -97,6 +97,9 @@ pub struct StepTrace {
     pub apart: Vec<(usize, usize)>,
     /// Temporaries the installed layout had no free place for.
     pub misfits: u64,
+    /// Ranges bound or copied through a temporary because the installed layout
+    /// has two places that may not share a buffer in one slab.
+    pub moved: u64,
     /// Whether the step gave the installed layout up, see
     /// [`WgpuContext::arena_retrace`].
     pub retraced: bool,
@@ -199,6 +202,7 @@ struct Window {
     taken: BTreeMap<(usize, u64), u64>,
     apart: HashSet<(usize, usize)>,
     misfits: u64,
+    moved: u64,
     retraced: bool,
     /// Bytes of pool buffers dropped since the last wait, in a traced step.
     dropped: u64,
@@ -521,6 +525,9 @@ impl Arena {
         }
         inner.counters.moved += moved.len() as u64;
         inner.counters.allocated += moved.len() as u64;
+        if let Some(window) = inner.window.as_mut().filter(|_| capturing) {
+            window.moved += moved.len() as u64;
+        }
         moved
     }
 }
@@ -856,6 +863,7 @@ impl WgpuContext {
             nodes: window.nodes,
             apart,
             misfits: window.misfits,
+            moved: window.moved,
             retraced: window.retraced,
         }
     }
@@ -1028,6 +1036,9 @@ impl WgpuContext {
         let mut inner = self.arena.lock();
         inner.counters.moved += 1;
         inner.counters.allocated += 1;
+        if let Some(window) = inner.window.as_mut().filter(|_| self.arena.capturing()) {
+            window.moved += 1;
+        }
     }
 
     /// Records a clear of `size` bytes of a tensor's buffer.

@@ -402,3 +402,40 @@ fn unpooled_tensors_start_at_zero_and_writes_reach_their_place() {
     assert_eq!(stats.served, 4, "{stats:?}");
     assert_eq!(stats.allocations_after_first_step, 0, "{stats:?}");
 }
+
+#[test]
+#[ignore = "needs a GPU"]
+fn a_range_moved_in_a_later_step_is_planned_apart() {
+    let (ctx, engine) = gpu();
+    let x_in = input(64, 1);
+    // `b` comes from `x` in the first step and from `a` in the later ones, so
+    // the first plan has no reason to keep `a` and `b` apart.
+    let run = |chained: bool| {
+        let x = UnifiedTensor::new(&ctx, &x_in, &[64]);
+        let a = UnifiedTensor::empty(&ctx, &[64]);
+        engine.add(&ctx, &x, &x, &a);
+        let b = UnifiedTensor::empty(&ctx, &[64]);
+        let from = if chained { &a } else { &x };
+        engine.add(&ctx, from, from, &b);
+        (bits(&read(&ctx, &a)), bits(&read(&ctx, &b)))
+    };
+    let expected = [run(false), run(true)];
+
+    let mut arena = StaticArena::new(Arc::clone(&ctx));
+    let (mut moved, mut allocations) = (Vec::new(), Vec::new());
+    for (step, chained) in [false, true, true, true].into_iter().enumerate() {
+        ctx.arena_fill(0xFF);
+        arena.resume();
+        let out = run(chained);
+        arena.finish_step().unwrap();
+        assert_eq!(out, expected[usize::from(chained)], "step {step}");
+        moved.push(ctx.arena_counters().moved);
+        allocations.push(arena.stats().allocations_after_first_step);
+    }
+    let stats = arena.stats();
+    println!("{stats:?}, moved {moved:?}, allocations {allocations:?}");
+    // The second step moves one range and is planned again; no later one does.
+    assert_eq!(moved, [0, 1, 1, 1], "{stats:?}");
+    assert_eq!(stats.replans, 1, "{stats:?}");
+    assert_eq!(&allocations[1..], &[allocations[1]; 3], "{allocations:?}");
+}

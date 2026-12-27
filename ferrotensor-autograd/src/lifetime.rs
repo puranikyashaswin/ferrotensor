@@ -11,8 +11,10 @@
 //!
 //! A step with a tensor the plan has no free place for takes it from the buffer
 //! pool and is planned again when it ends, with every place as large as the
-//! larger of the two, at most [`MAX_REPLANS`] times. A shorter step mostly fits
-//! as it is, but one small enough to run other kernels may not. Before a pass
+//! larger of the two, at most [`MAX_REPLANS`] times. So is a step that had to
+//! move a range because two places of one slab were bound where they may not
+//! be; a new plan keeps apart every pair an earlier one did. A shorter step
+//! mostly fits as it is, but one small enough to run other kernels may not. Before a pass
 //! larger than any before at its place, [`StaticArena::resume_sized`] frees the
 //! slabs, traces the rest of the step and plans again. Work that runs other code
 //! than the plan was traced from, such as the one sequence left over at the end
@@ -23,7 +25,7 @@ use ferrotensor_backend::{
     plan_arena_apart, AllocSite, ArenaCounters, ArenaError, ArenaItem, ArenaLayout, ArenaLimits,
     LayoutSlot, SlabRange, StepTrace, WgpuContext, ARENA_ALIGNMENT,
 };
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 /// The most times a run plans its arena again: enough for the lengths of its
@@ -58,6 +60,9 @@ pub fn lifetimes(trace: &StepTrace) -> Vec<Lifetime> {
         .collect()
 }
 
+/// A temporary as the next step finds it: its site and its turn there.
+type Turn = (AllocSite, usize);
+
 /// Where the temporaries of one step go.
 #[derive(Debug, Clone, PartialEq)]
 pub struct StepPlan {
@@ -71,6 +76,9 @@ pub struct StepPlan {
     pub planned: usize,
     /// Tensors that outlived the step; they stay in the buffer pool.
     pub survivors: usize,
+    /// Pairs that may not share a GPU buffer, bound by this step or by one
+    /// planned before it.
+    apart: HashSet<(Turn, Turn)>,
 }
 
 impl StepPlan {
@@ -98,6 +106,8 @@ impl StepPlan {
         }
 
         let mut turns: HashMap<AllocSite, usize> = HashMap::new();
+        // The site and turn of each node.
+        let mut nth = Vec::with_capacity(trace.nodes.len());
         let mut items = Vec::new();
         // The item of each node, if it has one.
         let mut item_of = vec![None; trace.nodes.len()];
@@ -107,6 +117,7 @@ impl StepPlan {
             // the arena serves them.
             let turn = turns.entry(node.site).or_insert(0);
             let had = before.get(&node.site).and_then(|sizes| sizes.get(*turn));
+            nth.push((node.site, *turn));
             *turn += 1;
             let Some(death) = life.death_op else {
                 survivors += 1;
@@ -122,11 +133,26 @@ impl StepPlan {
                 shareable: true,
             });
         }
-        let apart: Vec<(usize, usize)> = trace
-            .apart
+        // A step that runs other kernels need not bind what an earlier one did,
+        // so the pairs of earlier plans stay.
+        let mut pairs = previous.map(|plan| plan.apart.clone()).unwrap_or_default();
+        pairs.extend(
+            trace
+                .apart
+                .iter()
+                .filter_map(|&(a, b)| nth.get(a).copied().zip(nth.get(b).copied())),
+        );
+        let item_at: HashMap<Turn, usize> = nth
             .iter()
-            .filter_map(|&(a, b)| item_of.get(a).copied()?.zip(item_of.get(b).copied()?))
+            .zip(&item_of)
+            .filter_map(|(&turn, &item)| Some((turn, item?)))
             .collect();
+        let mut apart: Vec<(usize, usize)> = pairs
+            .iter()
+            .filter_map(|(a, b)| item_at.get(a).copied().zip(item_at.get(b).copied()))
+            .collect();
+        // A set has no order of its own, and the same trace must give one plan.
+        apart.sort_unstable();
         let plan = plan_arena_apart(&items, &apart, limits)?;
 
         let slots = trace
@@ -157,6 +183,7 @@ impl StepPlan {
             arena_bytes: plan.arena_bytes,
             planned: items.len(),
             survivors,
+            apart: pairs,
         })
     }
 }
@@ -328,8 +355,8 @@ impl StaticArena {
     }
 
     /// Ends the open step. The first step is planned and the slabs are made; a
-    /// later one that had a tensor with no free place, or that outgrew the
-    /// plan, is planned again. Nothing happens when no step is open.
+    /// later one that had a tensor with no free place, that moved a range, or
+    /// that outgrew the plan, is planned again. Nothing happens when no step is open.
     ///
     /// # Errors
     ///
@@ -348,7 +375,7 @@ impl StaticArena {
         // by a release is too little to plan from.
         if self.plan.is_some()
             && !trace.retraced
-            && (cut || trace.misfits == 0 || self.replans >= MAX_REPLANS)
+            && (cut || (trace.misfits == 0 && trace.moved == 0) || self.replans >= MAX_REPLANS)
         {
             return Ok(());
         }
@@ -443,6 +470,7 @@ mod tests {
             ],
             apart: vec![(0, 1), (1, 3), (1, 2)],
             misfits: 0,
+            moved: 0,
             retraced: false,
         };
         let plan = StepPlan::new(&trace, None, &ArenaLimits::new(1 << 30)).unwrap();
@@ -477,6 +505,7 @@ mod tests {
             ],
             apart: Vec::new(),
             misfits: 1,
+            moved: 0,
             retraced: false,
         };
         let old = StepPlan::new(&trace(4096, 256, false), None, &limits).unwrap();
@@ -489,9 +518,37 @@ mod tests {
             nodes: vec![node(a, 64, 1, None), node(a, 64, 2, Some(3))],
             apart: Vec::new(),
             misfits: 1,
+            moved: 0,
             retraced: false,
         };
         let after = StepPlan::new(&kept, Some(&new), &limits).unwrap();
         assert_eq!(places(&after), [None, Some((0, 0, 1024))]);
+    }
+
+    #[test]
+    fn a_new_plan_keeps_apart_what_an_earlier_step_bound_together() {
+        let site = AllocSite::here(DType::FP32, 1);
+        let limits = ArenaLimits::new(1 << 30);
+        // Two tensors alive at once.
+        let trace = |apart: Vec<(usize, usize)>| StepTrace {
+            nodes: vec![node(site, 1000, 1, Some(3)), node(site, 1000, 2, Some(4))],
+            apart,
+            misfits: 1,
+            moved: 0,
+            retraced: false,
+        };
+        let slabs = |plan: &StepPlan| -> Vec<usize> {
+            places(plan).into_iter().flatten().map(|p| p.0).collect()
+        };
+        let free = StepPlan::new(&trace(Vec::new()), None, &limits).unwrap();
+        assert_eq!(slabs(&free), [0, 0]);
+        let mut plan = StepPlan::new(&trace(vec![(0, 1)]), Some(&free), &limits).unwrap();
+        // Two later steps that ran other kernels and did not bind the pair.
+        for _ in 0..2 {
+            plan = StepPlan::new(&trace(Vec::new()), Some(&plan), &limits).unwrap();
+            let found = slabs(&plan);
+            assert_eq!(found.len(), 2);
+            assert_ne!(found[0], found[1]);
+        }
     }
 }
