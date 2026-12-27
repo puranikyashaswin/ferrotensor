@@ -606,6 +606,101 @@ fn segment_attention_takes_the_fused_qkv_group() {
     }
 }
 
+/// Packed sequences against each one alone: within 1e-2 on the
+/// cooperative-matrix attention, which computes in f16, where the device has
+/// it, and within 1e-5 on the scalar kernels, with the separate projections
+/// and with the fused q, k and v group. Every sequence is long enough, and
+/// every head wide enough, for the cooperative kernels.
+#[test]
+#[ignore = "needs a GPU"]
+fn segment_attention_matches_each_sequence_alone_on_either_kernel() {
+    let sequences = random_sequences(&[40, 33, 64, 35], 17);
+    let tokens: usize = sequences.iter().map(Vec::len).sum();
+    let seed = pseudo_random(tokens * VOCAB, 5, 0.1);
+    let dir = TempDir::new("segments-kernels");
+    write_llama(dir.path(), &llama_weights(WIDE), WIDE);
+    let gpu = gpu();
+    gpu.engine.set_flash_coop(true);
+    let mut kernels = vec![(false, 1e-5)];
+    if gpu.engine.flash_coop_active() {
+        kernels.push((true, 1e-2));
+    } else {
+        eprintln!("no cooperative-matrix attention here: the scalar kernels only");
+    }
+    for (coop, tol) in kernels {
+        gpu.engine.set_flash_coop(coop);
+        // The fused group needs f16 copies of the frozen weights.
+        for fused in [false, true] {
+            let kernel = if coop { "cooperative" } else { "scalar" };
+            let case = format!("{kernel}, fused group {fused}");
+            let model = |packed: bool| {
+                let mut model = build_model(&gpu, dir.path(), Some(lora_everywhere()), fused)
+                    .with_segment_attention(packed);
+                set_lora_b(&gpu, &model);
+                if fused {
+                    let groups = model
+                        .enable_fused_projections_with(
+                            &gpu.engine,
+                            FusedMode::Force,
+                            QKV_ONLY,
+                            tokens,
+                        )
+                        .expect("enable");
+                    assert_eq!(groups, (LAYERS, 0), "{case}: a q, k and v group per block");
+                }
+                model
+            };
+            let (packed_model, alone_model) = (model(true), model(false));
+            let before = gpu.engine.flash_coop_runs();
+
+            let out = packed_pass(&gpu, &packed_model, &sequences);
+            let packed = host(&gpu, &out);
+            out.accumulate_grad(
+                &gpu.engine,
+                &UnifiedTensor::new(&gpu.ctx, &seed, &out.data.shape),
+            );
+            out.backward(&gpu.engine);
+            let mut start = 0;
+            for (s, ids) in sequences.iter().enumerate() {
+                let range = start * VOCAB..(start + ids.len()) * VOCAB;
+                start += ids.len();
+                let out = alone_model.forward_batch(&gpu.engine, &[ids]);
+                assert_close(
+                    &packed[range.clone()],
+                    &host(&gpu, &out),
+                    tol,
+                    &format!("logits of {s}, {case}"),
+                );
+                out.accumulate_grad(
+                    &gpu.engine,
+                    &UnifiedTensor::new(&gpu.ctx, &seed[range], &out.data.shape),
+                );
+                out.backward(&gpu.engine);
+            }
+
+            // Every attention call, forward and backward, ran on these kernels.
+            let calls = if coop {
+                (LAYERS * (1 + sequences.len())) as u64
+            } else {
+                0
+            };
+            let runs = gpu.engine.flash_coop_runs();
+            assert_eq!(
+                (runs.0 - before.0, runs.1 - before.1),
+                (calls, calls),
+                "{case}: attention calls on the cooperative kernels"
+            );
+            let got = adapter_gradients(&gpu, &packed_model);
+            let want = adapter_gradients(&gpu, &alone_model);
+            assert_eq!(got.len(), want.len());
+            for (i, (got, want)) in got.iter().zip(&want).enumerate() {
+                let scale = want.iter().fold(1.0f32, |m, v| m.max(v.abs()));
+                assert_close(got, want, tol * scale, &format!("gradient {i}, {case}"));
+            }
+        }
+    }
+}
+
 /// Changing one sequence of a packed row changes no bit of any other.
 #[test]
 #[ignore = "needs a GPU"]
