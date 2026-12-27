@@ -149,18 +149,20 @@ impl ModelSource {
                     unmet(format!("{} holds no tokenizer.json", origin.display()))
                 })?;
                 let config = text("tokenizer_config.json")?;
+                let model_config = text("config.json")?;
                 if config.is_none() {
                     eprintln!(
-                        "note: {} holds no tokenizer_config.json (it was written by an older ferrotensor), so the beginning-of-text token is guessed from the vocabulary",
+                        "note: {} holds no tokenizer_config.json (it was written by an older ferrotensor), so the beginning-of-text and end-of-sequence tokens fall back to config.json and the vocabulary",
                         origin.display()
                     );
                 }
-                Tokenizer::from_json_text(origin, tokenizer, config).map_err(|e| {
-                    unmet(format!(
-                        "cannot load the tokenizer of {}: {e}",
-                        origin.display()
-                    ))
-                })
+                Tokenizer::from_json_text_with_config(origin, tokenizer, config, model_config)
+                    .map_err(|e| {
+                        unmet(format!(
+                            "cannot load the tokenizer of {}: {e}",
+                            origin.display()
+                        ))
+                    })
             }
         }
     }

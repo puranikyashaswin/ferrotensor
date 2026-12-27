@@ -916,7 +916,7 @@ pub fn append_chat_row(
                 // the turn is encoded whole, as `chat` encodes it.
                 let header_len = header.iter().zip(&turn).take_while(|(a, b)| a == b).count();
                 let close = tokenizer.encode_continuation("<|im_end|>\n")?;
-                if close.first() != Some(&tokenizer.eos_token_id) || close.len() != 2 {
+                if close.first() != Some(&tokenizer.chat_stop_token_id()) || close.len() != 2 {
                     return Err(
                         "the tokenizer does not turn <|im_end|> and a line break into two ids"
                             .to_string(),
@@ -2060,6 +2060,51 @@ mod tests {
         )
         .expect("add the ChatML tokens");
         Tokenizer::from_json_text(Path::new("test"), &json.to_string(), None).expect("load")
+    }
+
+    #[test]
+    fn chatml_conversation_works_when_eos_token_is_endoftext() {
+        let mut json = ferrotensor_loader::tokenizer::with_chatml_tokens(
+            ferrotensor_loader::tokenizer::byte_level_tokenizer_json(),
+        )
+        .expect("add the ChatML tokens");
+        json["model"]["vocab"]["<|endoftext|>"] = serde_json::json!(261);
+        json["added_tokens"]
+            .as_array_mut()
+            .expect("added")
+            .push(serde_json::json!({
+                "id": 261, "content": "<|endoftext|>", "single_word": false,
+                "lstrip": false, "rstrip": false, "normalized": false, "special": true
+            }));
+        let tok = Tokenizer::from_json_text(
+            Path::new("qwen-base.json"),
+            &json.to_string(),
+            Some(r#"{"eos_token": "<|endoftext|>"}"#),
+        )
+        .expect("load");
+        assert_eq!(tok.eos_token_id, 261);
+        let msgs = vec![
+            ChatMessage {
+                role: ChatRole::User,
+                content: "hi".to_string(),
+            },
+            ChatMessage {
+                role: ChatRole::Assistant,
+                content: "ok".to_string(),
+            },
+        ];
+        let mut tokens = Vec::new();
+        let mut mask = Vec::new();
+        append_chat_row(
+            &tok,
+            &ChatRow::Conversation(msgs),
+            ChatLoss::Response,
+            &mut tokens,
+            &mut mask,
+        )
+        .expect("conversation row");
+        assert!(!tokens.is_empty());
+        assert_eq!(tokens.len(), mask.len());
     }
 
     fn byte_ids(text: &str) -> Vec<u32> {

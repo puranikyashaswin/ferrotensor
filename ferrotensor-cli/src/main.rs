@@ -4784,6 +4784,35 @@ mod tests {
         );
     }
 
+    #[test]
+    fn prompt_raw_for_gpt2_style_tokenizer_does_not_stop_at_token_2() {
+        let vocab = serde_json::json!({"!": 0, "\"": 1, "#": 2, "Notes:": 3, "<|endoftext|>": 4});
+        let tokenizer_json = serde_json::json!({
+            "version": "1.0", "truncation": null, "padding": null, "added_tokens": [],
+            "normalizer": null, "pre_tokenizer": { "type": "Whitespace" },
+            "post_processor": null, "decoder": null,
+            "model": { "type": "WordLevel", "vocab": vocab, "unk_token": "<|endoftext|>" },
+        });
+        let tokenizer = Tokenizer::from_json_text(
+            Path::new("gpt2.json"),
+            &tokenizer_json.to_string(),
+            Some(r#"{"eos_token": "<|endoftext|>"}"#),
+        )
+        .unwrap();
+        let config: Lfm2Config = serde_json::from_value(serde_json::json!({
+            "hidden_size": 8, "intermediate_size": 16, "num_attention_heads": 2,
+            "num_hidden_layers": 1, "vocab_size": 5, "eos_token_id": 4,
+        }))
+        .unwrap();
+        let prompt = Prompt::raw(&tokenizer, &config, vec![3]);
+        assert!(prompt.stop.contains(&4));
+        assert!(
+            !prompt.stop.contains(&2),
+            "token 2 is '#' in GPT-2, not an end token: {:?}",
+            prompt.stop
+        );
+    }
+
     fn decoded(new_tokens: usize, decode_steps: usize, decode_ms: u64) -> Decoded {
         Decoded {
             new_tokens,
