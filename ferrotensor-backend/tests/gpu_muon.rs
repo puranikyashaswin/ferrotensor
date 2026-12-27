@@ -399,3 +399,364 @@ fn a_product_of_the_wrong_shape_is_refused() {
         .momentum(&engine, &ctx, &x, &small, 0.9, true)
         .is_err());
 }
+
+fn positive_partials(count: usize, seed: u64) -> Vec<f32> {
+    values(count, seed)
+        .into_iter()
+        .map(|v| v * v + 0.001)
+        .collect()
+}
+
+/// Relative bound for the kernel's strided lane sum followed by its eight-level
+/// tree, then sqrt, add eps and reciprocal, all rounded to f32.
+fn inverse_tolerance(chunks: usize) -> f64 {
+    let u = 1.0f64 / 16_777_216.0; // 2^-24
+    let depth = chunks.div_ceil(256).saturating_sub(1) + 8;
+    let d = depth as f64;
+    let gamma = d * u / (1.0 - d * u);
+    (1.0 + gamma) * (1.0 + u).powi(3) - 1.0
+}
+
+/// Relative bound for muon_inverse_norm's serial sum over `chunks` partials.
+fn serial_tolerance(chunks: usize) -> f64 {
+    let u = 1.0f64 / 16_777_216.0;
+    let depth = chunks.saturating_sub(1);
+    let d = depth as f64;
+    let gamma = d * u / (1.0 - d * u);
+    (1.0 + gamma) * (1.0 + u).powi(3) - 1.0
+}
+
+fn assert_inverse_norms(
+    got: &[f32],
+    partials: &[f32],
+    chunks: usize,
+    matrices: usize,
+    eps: f32,
+    what: &str,
+) {
+    assert!(
+        got.len() >= matrices,
+        "{what}: {} results for {matrices}",
+        got.len()
+    );
+    assert_eq!(partials.len(), matrices * chunks, "{what}: partial count");
+    let tolerance = inverse_tolerance(chunks);
+    for matrix in 0..matrices {
+        let row = &partials[matrix * chunks..(matrix + 1) * chunks];
+        let sum = row.iter().map(|&p| f64::from(p)).sum::<f64>();
+        let want = 1.0 / (sum.sqrt() + f64::from(eps));
+        let got_value = f64::from(got[matrix]);
+        assert!(
+            got_value.is_finite(),
+            "{what}: matrix {matrix} is {got_value}"
+        );
+        let error = (got_value - want).abs() / want;
+        assert!(
+            error <= tolerance,
+            "{what}: matrix {matrix} is {got_value}, want {want}, relative error {error}, tolerance {tolerance}"
+        );
+    }
+}
+
+#[test]
+#[ignore = "needs a GPU"]
+fn finish_norms_matches_f64_for_partial_counts() {
+    let ctx = pollster::block_on(WgpuContext::new());
+    let engine = ComputeEngine::new(&ctx);
+    let kernels = MuonKernels::new(&engine, &ctx).unwrap();
+    let eps = 1e-3f32;
+    for (case, &chunks) in [1usize, 255, 256, 257, 4096].iter().enumerate() {
+        let partials = positive_partials(chunks, 100 + case as u64);
+        let p = UnifiedTensor::new(&ctx, &partials, &[chunks]);
+        let inverse = UnifiedTensor::empty(&ctx, &[1]);
+        kernels
+            .finish_norms(&engine, &ctx, &p, &inverse, chunks, 1, eps)
+            .unwrap();
+        let got = read(&ctx, &inverse);
+        assert_inverse_norms(
+            &got,
+            &partials,
+            chunks,
+            1,
+            eps,
+            &format!("{chunks} partials"),
+        );
+    }
+}
+
+#[test]
+#[ignore = "needs a GPU"]
+fn finish_norms_matches_f64_for_three_different_matrices() {
+    let ctx = pollster::block_on(WgpuContext::new());
+    let engine = ComputeEngine::new(&ctx);
+    let kernels = MuonKernels::new(&engine, &ctx).unwrap();
+    let chunks = 257usize;
+    let eps = 1e-4f32;
+    let mut partials = Vec::with_capacity(3 * chunks);
+    for case in 0..3u64 {
+        partials.extend(positive_partials(chunks, 20 + case));
+    }
+    let p = UnifiedTensor::new(&ctx, &partials, &[3, chunks]);
+    let inverse = UnifiedTensor::empty(&ctx, &[3]);
+    kernels
+        .finish_norms(&engine, &ctx, &p, &inverse, chunks, 3, eps)
+        .unwrap();
+    let got = read(&ctx, &inverse);
+    assert_inverse_norms(&got, &partials, chunks, 3, eps, "three matrices");
+}
+
+#[test]
+#[ignore = "needs a GPU"]
+fn finish_norms_writes_only_the_requested_batch_slots() {
+    let ctx = pollster::block_on(WgpuContext::new());
+    let engine = ComputeEngine::new(&ctx);
+    let kernels = MuonKernels::new(&engine, &ctx).unwrap();
+    let chunks = 256usize;
+    let matrices = 2usize;
+    let eps = 1e-3f32;
+    let mut partials = positive_partials(chunks, 31);
+    partials.extend(positive_partials(chunks, 32));
+    let p = UnifiedTensor::new(&ctx, &partials, &[matrices, chunks]);
+    let sentinel = [11.0f32, -5.5, 0.125, 42.0, 3.0];
+    let inverse = UnifiedTensor::new(&ctx, &sentinel, &[sentinel.len()]);
+    kernels
+        .finish_norms(&engine, &ctx, &p, &inverse, chunks, matrices, eps)
+        .unwrap();
+    let got = read(&ctx, &inverse);
+    assert_inverse_norms(&got, &partials, chunks, matrices, eps, "partial batch");
+    assert_eq!(&got[matrices..], &sentinel[matrices..], "tail changed");
+}
+
+#[test]
+#[ignore = "needs a GPU"]
+fn finish_norms_all_zero_matrix_uses_eps() {
+    let ctx = pollster::block_on(WgpuContext::new());
+    let engine = ComputeEngine::new(&ctx);
+    let kernels = MuonKernels::new(&engine, &ctx).unwrap();
+    let chunks = 257usize;
+    let partials = vec![0.0f32; chunks];
+    let eps = 0.3f32;
+    let p = UnifiedTensor::new(&ctx, &partials, &[chunks]);
+    let inverse = UnifiedTensor::empty(&ctx, &[1]);
+    kernels
+        .finish_norms(&engine, &ctx, &p, &inverse, chunks, 1, eps)
+        .unwrap();
+    let got = read(&ctx, &inverse);
+    assert_inverse_norms(&got, &partials, chunks, 1, eps, "all-zero matrix");
+    assert!(got[0] > 0.0, "all-zero inverse is {}", got[0]);
+}
+
+#[test]
+#[ignore = "needs a GPU"]
+fn finish_norms_handles_partials_of_very_different_magnitude() {
+    let ctx = pollster::block_on(WgpuContext::new());
+    let engine = ComputeEngine::new(&ctx);
+    let kernels = MuonKernels::new(&engine, &ctx).unwrap();
+    let chunks = 257usize;
+    let eps = 1e-4f32;
+    let mut partials = vec![0.25f32; chunks];
+    partials[0] = 1.0e12;
+    partials[1] = 1.0e-12;
+    partials[2] = 1.0e6;
+    partials[3] = 1.0e-6;
+    partials[256] = 1.0e-12;
+    let p = UnifiedTensor::new(&ctx, &partials, &[chunks]);
+    let inverse = UnifiedTensor::empty(&ctx, &[1]);
+    kernels
+        .finish_norms(&engine, &ctx, &p, &inverse, chunks, 1, eps)
+        .unwrap();
+    let got = read(&ctx, &inverse);
+    assert_inverse_norms(&got, &partials, chunks, 1, eps, "mixed magnitudes");
+}
+
+#[test]
+#[ignore = "needs a GPU"]
+fn finish_norms_agrees_with_the_serial_path_on_same_partials() {
+    let ctx = pollster::block_on(WgpuContext::new());
+    let engine = ComputeEngine::new(&ctx);
+    let kernels = MuonKernels::new(&engine, &ctx).unwrap();
+    let chunks = 3usize;
+    let chunk = ferrotensor_backend::SUM_SQUARES_CHUNK;
+    let length = chunks * chunk;
+    let mut x = vec![0.0f32; length];
+    x[0] = 1.0; // makes normalized[0] exactly the serial inverse.
+    x[1..].copy_from_slice(&values(length - 1, 77));
+    let eps = 1e-3f32;
+    let x_gpu = UnifiedTensor::new(&ctx, &x, &[length]);
+    let sums = UnifiedTensor::empty(&ctx, &[chunks]);
+    let written = engine.sum_squares_partial(&ctx, &x_gpu, &sums, 0);
+    assert_eq!(written, chunks, "chunk count");
+    let partials = read(&ctx, &sums);
+    let inverse = UnifiedTensor::empty(&ctx, &[1]);
+    kernels
+        .finish_norms(&engine, &ctx, &sums, &inverse, chunks, 1, eps)
+        .unwrap();
+    let got = read(&ctx, &inverse);
+    assert_inverse_norms(&got, &partials, chunks, 1, eps, "tree against f64");
+
+    let normalized = UnifiedTensor::empty(&ctx, &[length]);
+    kernels
+        .normalize_into(&engine, &ctx, &x_gpu, &normalized, 0, eps)
+        .unwrap();
+    let scaled = read(&ctx, &normalized);
+    let serial = scaled[0];
+    assert!(
+        f64::from(serial).is_finite() && serial > 0.0,
+        "serial inverse is {serial}"
+    );
+    let tree_tol = inverse_tolerance(chunks);
+    let serial_tol = serial_tolerance(chunks);
+    let combined = (tree_tol + serial_tol) / (1.0 - serial_tol);
+    let error = (f64::from(got[0]) - f64::from(serial)).abs() / f64::from(serial).abs();
+    assert!(
+        error <= combined,
+        "tree {} vs serial {serial}, relative error {error}, tolerance {combined}",
+        got[0]
+    );
+}
+
+#[test]
+#[ignore = "needs a GPU"]
+fn finish_norms_spills_batches_past_the_workgroup_grid_limit() {
+    let ctx = pollster::block_on(WgpuContext::new());
+    let engine = ComputeEngine::new(&ctx);
+    let kernels = MuonKernels::new(&engine, &ctx).unwrap();
+    let matrices = 65_536usize;
+    let chunks = 1usize;
+    let eps = 1e-3f32;
+    let partials: Vec<f32> = (0..matrices)
+        .map(|m| ((((m * 37 + 11) % 1000) as f32) + 1.0) * 1.0e-6)
+        .collect();
+    let p = UnifiedTensor::new(&ctx, &partials, &[matrices]);
+    let inverse = UnifiedTensor::empty(&ctx, &[matrices]);
+    kernels
+        .finish_norms(&engine, &ctx, &p, &inverse, chunks, matrices, eps)
+        .unwrap();
+    let got = read(&ctx, &inverse);
+    assert_inverse_norms(&got, &partials, chunks, matrices, eps, "65,536 matrices");
+}
+
+fn assert_err_unchanged(
+    result: Result<(), String>,
+    ctx: &WgpuContext,
+    inverse: &UnifiedTensor,
+    before: &[f32],
+    what: &str,
+) {
+    assert!(result.is_err(), "{what}: expected Err, got {result:?}");
+    assert_eq!(
+        read(ctx, inverse).as_slice(),
+        before,
+        "{what}: inverse was written"
+    );
+}
+
+#[test]
+#[ignore = "needs a GPU"]
+fn finish_norms_refuses_non_f32_partials() {
+    let ctx = pollster::block_on(WgpuContext::new());
+    let engine = ComputeEngine::new(&ctx);
+    let kernels = MuonKernels::new(&engine, &ctx).unwrap();
+    let partials = UnifiedTensor::from_f32_as_f16(&ctx, &[1.0, 2.0], &[2]);
+    let inverse = UnifiedTensor::new(&ctx, &[7.0f32, -2.0], &[2]);
+    let before = read(&ctx, &inverse);
+    let result = kernels.finish_norms(&engine, &ctx, &partials, &inverse, 2, 1, 1e-3);
+    assert_err_unchanged(result, &ctx, &inverse, &before, "non-f32 partials");
+}
+
+#[test]
+#[ignore = "needs a GPU"]
+fn finish_norms_refuses_non_f32_inverse() {
+    let ctx = pollster::block_on(WgpuContext::new());
+    let engine = ComputeEngine::new(&ctx);
+    let kernels = MuonKernels::new(&engine, &ctx).unwrap();
+    let partials = UnifiedTensor::new(&ctx, &[1.0f32], &[1]);
+    let inverse = UnifiedTensor::from_f32_as_f16(&ctx, &[7.0], &[1]);
+    let before = read(&ctx, &inverse);
+    let result = kernels.finish_norms(&engine, &ctx, &partials, &inverse, 1, 1, 1e-3);
+    assert_err_unchanged(result, &ctx, &inverse, &before, "non-f32 inverse");
+}
+
+#[test]
+#[ignore = "needs a GPU"]
+fn finish_norms_refuses_zero_chunks_with_matrices() {
+    let ctx = pollster::block_on(WgpuContext::new());
+    let engine = ComputeEngine::new(&ctx);
+    let kernels = MuonKernels::new(&engine, &ctx).unwrap();
+    let partials = UnifiedTensor::new(&ctx, &[1.0f32], &[1]);
+    let inverse = UnifiedTensor::new(&ctx, &[7.0f32], &[1]);
+    let before = read(&ctx, &inverse);
+    let result = kernels.finish_norms(&engine, &ctx, &partials, &inverse, 0, 1, 1e-3);
+    assert_err_unchanged(result, &ctx, &inverse, &before, "zero chunks");
+}
+
+#[test]
+#[ignore = "needs a GPU"]
+fn finish_norms_refuses_overflowing_range() {
+    let ctx = pollster::block_on(WgpuContext::new());
+    let engine = ComputeEngine::new(&ctx);
+    let kernels = MuonKernels::new(&engine, &ctx).unwrap();
+    let partials = UnifiedTensor::new(&ctx, &[1.0f32], &[1]);
+    let inverse = UnifiedTensor::new(&ctx, &[7.0f32, -2.0], &[2]);
+    let before = read(&ctx, &inverse);
+    let result = kernels.finish_norms(&engine, &ctx, &partials, &inverse, usize::MAX, 2, 1e-3);
+    assert_err_unchanged(result, &ctx, &inverse, &before, "range overflow");
+}
+
+#[test]
+#[ignore = "needs a GPU"]
+fn finish_norms_refuses_range_past_partials() {
+    let ctx = pollster::block_on(WgpuContext::new());
+    let engine = ComputeEngine::new(&ctx);
+    let kernels = MuonKernels::new(&engine, &ctx).unwrap();
+    let partials = UnifiedTensor::new(&ctx, &[1.0f32, 2.0, 3.0], &[3]);
+    let inverse = UnifiedTensor::new(&ctx, &[7.0f32, -2.0], &[2]);
+    let before = read(&ctx, &inverse);
+    let result = kernels.finish_norms(&engine, &ctx, &partials, &inverse, 2, 2, 1e-3);
+    assert_err_unchanged(result, &ctx, &inverse, &before, "past partials");
+}
+
+#[cfg(target_pointer_width = "64")]
+#[test]
+#[ignore = "needs a GPU"]
+fn finish_norms_refuses_range_past_u32() {
+    let ctx = pollster::block_on(WgpuContext::new());
+    let engine = ComputeEngine::new(&ctx);
+    let kernels = MuonKernels::new(&engine, &ctx).unwrap();
+    let chunks = u32::MAX as usize + 1;
+    let partials = UnifiedTensor::new(&ctx, &[1.0f32], &[chunks]);
+    let inverse = UnifiedTensor::new(&ctx, &[7.0f32], &[1]);
+    let before = read(&ctx, &inverse);
+    let result = kernels.finish_norms(&engine, &ctx, &partials, &inverse, chunks, 1, 1e-3);
+    assert_err_unchanged(result, &ctx, &inverse, &before, "past u32");
+}
+
+#[test]
+#[ignore = "needs a GPU"]
+fn finish_norms_refuses_batch_past_inverse() {
+    let ctx = pollster::block_on(WgpuContext::new());
+    let engine = ComputeEngine::new(&ctx);
+    let kernels = MuonKernels::new(&engine, &ctx).unwrap();
+    let partials = UnifiedTensor::new(&ctx, &[1.0f32, 2.0, 3.0], &[3]);
+    let inverse = UnifiedTensor::new(&ctx, &[7.0f32, -2.0], &[2]);
+    let before = read(&ctx, &inverse);
+    let result = kernels.finish_norms(&engine, &ctx, &partials, &inverse, 1, 3, 1e-3);
+    assert_err_unchanged(result, &ctx, &inverse, &before, "past inverse");
+}
+
+#[test]
+#[ignore = "needs a GPU"]
+fn finish_norms_with_no_matrices_dispatches_nothing() {
+    let ctx = pollster::block_on(WgpuContext::new());
+    let engine = ComputeEngine::new(&ctx);
+    let kernels = MuonKernels::new(&engine, &ctx).unwrap();
+    let partials = UnifiedTensor::new(&ctx, &[1.0f32, 2.0], &[2]);
+    let inverse = UnifiedTensor::new(&ctx, &[17.25f32; 3], &[3]);
+    let before = bits(&ctx, &inverse);
+    for chunks in [0usize, 2] {
+        assert!(kernels
+            .finish_norms(&engine, &ctx, &partials, &inverse, chunks, 0, 0.5)
+            .is_ok());
+        assert_eq!(bits(&ctx, &inverse), before);
+    }
+}
