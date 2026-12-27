@@ -713,7 +713,8 @@ impl GpuContext {
         } else {
             // One axis of `n` elements with stride 1 on both sides.
             let y = Arg::Buffer(y);
-            let args = [x, y, out, Arg::Params([op, n, 1, 0]), Arg::Meta(&[n, 1, 1])];
+            let meta = [n, 1, 1];
+            let args = [x, y, out, Arg::Params([op, n, 1, 0]), Arg::Meta(&meta)];
             let kernel = self.engine.kernel(KernelId::Binary);
             self.stage(pending, kernel, &args, workgroups);
         }
