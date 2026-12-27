@@ -30,7 +30,7 @@ pub use fused::{
     AttentionGeometry, FusedAttentionNode, FusedGateUpNode, FusedLora, FusedProjections,
 };
 mod muon;
-pub use muon::{is_muon_param, muon_scale, Muon, MuonCheckpoint, MUON_MOMENTUM};
+pub use muon::{is_muon_param, muon_scale, Muon, MuonCheckpoint, MUON_LR, MUON_MOMENTUM};
 mod sram_loop;
 pub use sram_loop::SramLoopOp;
 
